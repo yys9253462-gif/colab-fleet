@@ -17,6 +17,7 @@ marker="星穹算力台 VPS 安装器 1"
 action=menu repo='' tag='' port='' mode='' domain='' with_cli=0 offline='' dry=0
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
+nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
 
 say() { printf '%s\n' "$*"; }
 die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
@@ -28,6 +29,7 @@ help_text() {
                   [--mode live|simulation] [--with-cli] [--domain panel.example.com]
   bash install.sh --upgrade [--tag v版本]
   bash install.sh --bind-domain panel.example.com
+  bash install.sh --reload-certificate   核对其他 Nginx 站点配置，并加载已签发的面板证书
   bash install.sh --install-cli | --status | --remove
   --dry-run  检查参数和计划。--assets-dir 目录  从本地发行包及其 SHA256SUMS.txt 安装，须指定 --tag。
   --remove  移除本安装器的程序、服务和域名入口，保留业务数据、服务用户及升级备份。
@@ -38,7 +40,7 @@ value() { [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 需要参数"; }
 choose_action() { [[ $action == menu ]] || die '每次只能选择一个操作'; action=$1; }
 while (($#)); do
   case "$1" in
-    --install|--upgrade|--status|--install-cli|--remove) choose_action "${1#--}";;
+    --install|--upgrade|--status|--install-cli|--remove|--reload-certificate) choose_action "${1#--}";;
     --bind-domain) value "$@"; choose_action bind; domain=$2; shift;;
     --repo|--tag|--port|--mode|--domain|--assets-dir)
       value "$@"; case "$1" in
@@ -98,8 +100,13 @@ if [[ $action == install || $action == upgrade ]]; then [[ -n $repo ]] || die '�
 if ((dry)); then say "操作 $action，发行源 $repo，版本 ${tag:-最新稳定版}，回环端口 $port，模式 $mode，域名 ${domain:-无}"; exit 0; fi
 [[ $EUID == 0 ]] || die '请用 root 身份运行，例如 sudo bash install.sh'
 [[ -f /etc/debian_version && -d /run/systemd/system ]] || die '本安装器支持使用 systemd 启动的 Debian 和 Ubuntu'
+# 绑定流程已经持有安装锁，会在站点验证完成后统一平滑重载。
+if [[ $action == reload-certificate && ${COLAB_FLEET_NGINX_TRANSACTION:-} == 1 && -n ${RENEWED_LINEAGE:-} ]]; then exit 0; fi
 exec 9>/run/lock/colab-nexus-v2.install.lock
-flock -n 9 || die '已有安装菜单正在更改此服务'
+if ! flock -n 9; then
+  [[ $action != reload-certificate ]] || die '证书在磁盘上，安装菜单正在运行。待其退出后执行 sudo colab-fleet --reload-certificate 加载证书。'
+  die '已有安装菜单正在更改此服务'
+fi
 tmp=$(mktemp -d)
 cleanup() {
   local code=$?
@@ -135,13 +142,27 @@ occupied() { [[ -n $(ss -H -lnt "sport = :$1") ]]; }
 select_port() {
   local preferred=$port
   port=$(python3 - "$preferred" <<'PY'
-import errno, socket, sys
+import errno, socket, subprocess, sys
 start = 8765 if sys.argv[1] == "auto" else int(sys.argv[1])
+time_wait = None
 # 检查内核能否为面板真实绑定回环地址。连续候选都忙时，由内核分配空闲端口。
 for candidate in [*range(start, min(start + 101, 65536)), 0]:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
-            sock.bind(("127.0.0.1", candidate))
+            address = ("127.0.0.1", candidate)
+            try:
+                sock.bind(address)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE or not candidate:
+                    raise
+                if time_wait is None:
+                    rows = subprocess.check_output(["ss", "-Hnt4", "state", "time-wait", "src", "127.0.0.1"], text=True)
+                    time_wait = {row.split()[-2] for row in rows.splitlines()}
+                if f"127.0.0.1:{candidate}" not in time_wait:
+                    continue
+                # 只在旧连接退出时像 Go 监听器一样重用地址，避开其他服务已经预留的端口。
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(address)
             sock.listen()
         except OSError as exc:
             if exc.errno == errno.EADDRINUSE and candidate:
@@ -477,6 +498,89 @@ nginx_lineage() {
   printf 'colab-fleet-%s' "$(printf '%s' "$1" | sha256sum | cut -c1-24)"
 }
 
+nginx_certificate_loaded() {
+  python3 - "$1" "/etc/letsencrypt/live/$(nginx_lineage "$1")/cert.pem" <<'PY'
+import socket, ssl, sys
+from pathlib import Path
+domain, cert = sys.argv[1:]
+try:
+    expected = ssl.PEM_cert_to_DER_cert(Path(cert).read_text(encoding="ascii"))
+    with socket.create_connection(("127.0.0.1", 443), timeout=3) as sock:
+        with ssl.create_default_context().wrap_socket(sock, server_hostname=domain) as tls:
+            sys.exit(0 if tls.getpeercert(binary_form=True) == expected else 1)
+except (OSError, ValueError):
+    sys.exit(1)
+PY
+}
+
+nginx_migrate_renew_hook() {
+  local name=$1 lineage
+  lineage=$(nginx_lineage "$name")
+  local renewal=/etc/letsencrypt/renewal/$lineage.conf
+  [[ -e $renewal ]] || return 0
+  [[ ! -L $renewal && $(cat "/var/www/$lineage/.colab-fleet-owner" 2>/dev/null) == "$name" ]] ||
+    die "请先核对 $renewal 的归属，未更改续签钩子"
+  python3 - "$renewal" "$nginx_cert_hook" <<'PY'
+import fcntl, os, re, stat, sys, tempfile
+from pathlib import Path
+path, hook = Path(sys.argv[1]), sys.argv[2].encode()
+previous = (b'nginx -t && systemctl reload nginx',
+            b'test "${COLAB_FLEET_NGINX_TRANSACTION:-}" = 1 || { nginx -t && systemctl reload nginx; }')
+rule = re.compile(rb'^(renew_hook|deploy_hook)([ \t]*=[ \t]*)([^\r\n]*)$', re.M)
+def replacement(data):
+    matches = list(rule.finditer(data))
+    if len(matches) == 1 and matches[0][3] == hook:
+        return None
+    if len(matches) != 1 or matches[0][3] not in previous:
+        sys.exit(f"请核对 {path} 中自定义的续签钩子，并将面板证书的 renew_hook 设为 " + hook.decode())
+    start, end = matches[0].span(3)
+    return data[:start] + hook + data[end:]
+if replacement(path.read_bytes()) is None:
+    sys.exit()
+# Debian 12 的 Certbot 尚无 reconfigure 命令。沿用其配置锁，仅迁移本安装器的旧钩子。
+with (path.parent.parent / ".certbot.lock").open("a") as lock:
+    try:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Certbot 正在运行。请等待续签结束后重新绑定面板域名。")
+    updated = replacement(path.read_bytes())
+    if updated is not None:
+        metadata = path.stat()
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".colab-fleet-", delete=False) as new:
+            try:
+                os.fchmod(new.fileno(), stat.S_IMODE(metadata.st_mode))
+                os.fchown(new.fileno(), metadata.st_uid, metadata.st_gid)
+                new.write(updated)
+                new.flush()
+                os.fsync(new.fileno())
+                os.replace(new.name, path)
+            finally:
+                Path(new.name).unlink(missing_ok=True)
+PY
+}
+
+reload_certificate() {
+  require_managed
+  domain=$(saved domain)
+  nginx_site=$(saved nginx-site); nginx_expected_layout=$(saved nginx-layout-sha)
+  [[ -n $domain && -n $nginx_site && -n $nginx_expected_layout ]] || die '请先用安装菜单绑定 Nginx 面板域名。'
+  if [[ -n ${RENEWED_LINEAGE:-} && $RENEWED_LINEAGE != "/etc/letsencrypt/live/$(nginx_lineage "$domain")" ]]; then
+    die '本次 Certbot 续签谱系与当前面板域名不同，请核对 Certbot 钩子归属。'
+  fi
+  nginx_migrate_renew_hook "$domain"
+  if nginx_certificate_loaded "$domain"; then say 'Nginx 已提供磁盘上的面板证书。'; return; fi
+  local challenge=${nginx_site%/*}/zzzz-colab-fleet-challenge.conf attempt
+  if [[ ! -f $nginx_site || -L $nginx_site || -e $challenge || -L $challenge ]] ||
+      [[ $(sha256sum "$nginx_site" | cut -d' ' -f1) != "$(saved nginx-sha)" ]] || ! nginx_reload; then
+    die "新证书已在磁盘，Nginx 继续使用已加载的配置。请核对 $nginx_site 和其他站点。撤回待发布改动后执行 sudo colab-fleet --reload-certificate；若要发布这些改动，请审阅并运行 sudo nginx -t && sudo systemctl reload nginx，再执行 sudo colab-fleet --bind-domain $domain 更新记录。"
+  fi
+  for attempt in {1..15}; do
+    if nginx_certificate_loaded "$domain"; then say "已核对 $domain 的在线证书与磁盘证书一致。"; return; fi
+    sleep .2
+  done
+  die 'Nginx 已接受重载，在线证书仍未通过核对。请检查 sudo journalctl -u nginx，再执行 sudo colab-fleet --reload-certificate。'
+}
+
 nginx_transaction() {
   local operation=$1 old_domain layout nginx_v6_http nginx_v6_https webroot lineage challenge certfile key attempt
   local -a settings
@@ -493,6 +597,8 @@ nginx_transaction() {
   elif [[ -e $nginx_site || -L $nginx_site ]]; then die "已有其他站点使用 $nginx_site，请手工配置此域名"; fi
 
   if [[ $operation == add ]]; then
+    "$menu_cmd" --help | grep -F -- '--reload-certificate' >/dev/null ||
+      die '本机维护脚本尚未支持安全续签，请先使用新版安装脚本执行 --upgrade，再绑定域名。'
     command -v certbot >/dev/null || apt_install certbot || die '未能安装 Certbot，请检查 apt 源后运行 sudo apt-get install certbot，再重试绑定'
     lineage=$(nginx_lineage "$domain")
     webroot=/var/www/$lineage
@@ -533,9 +639,10 @@ nginx_transaction() {
     [[ $receipt == "${challenge##*/}" ]] || die 'Nginx 未提供本站的 HTTP 验证文件。请检查 80 的监听、server_name 和 include 后重试'
     if [[ $domain != "$old_domain" ]]; then nginx_new_renewal=$certfile; fi
     if [[ -f $certfile.paused && ! -e $certfile ]]; then mv -- "$certfile.paused" "$certfile"; fi
+    nginx_migrate_renew_hook "$domain"
     COLAB_FLEET_NGINX_TRANSACTION=1 certbot certonly --non-interactive --agree-tos --register-unsafely-without-email --webroot --webroot-path "$webroot" \
       --cert-name "$lineage" -d "$domain" --keep-until-expiring --no-directory-hooks \
-      --deploy-hook 'test "${COLAB_FLEET_NGINX_TRANSACTION:-}" = 1 || { nginx -t && systemctl reload nginx; }' >"$tmp/certbot.log" 2>&1 ||
+      --deploy-hook "$nginx_cert_hook" >"$tmp/certbot.log" 2>&1 ||
       die "签发失败。请核对 $domain 的 A/AAAA、安全组 TCP 80 和 /var/log/letsencrypt/letsencrypt.log，然后运行 sudo colab-fleet --bind-domain $domain"
     {
       printf '# %s\nmap $http_upgrade $colab_fleet_connection { default upgrade; "" ""; }\n' "$marker"
@@ -745,7 +852,13 @@ upgrade() {
   require_managed; base_tools
   [[ $repo == "$(saved repo)" && $port == "$(saved port)" && $mode == "$(saved mode)" ]] || die '升级应沿用已安装来源、端口与模式'
   fetch_binary
-  if cmp -s "$tmp/binary" "$app/colab-nexus" && cmp -s "$tmp/install.sh" "$app/install.sh" && health "$tag"; then say "当前已是 $tag"; return; fi
+  if [[ -f $conf/nginx-site ]] && ! bash "$tmp/install.sh" --help | grep -F -- '--reload-certificate' >/dev/null; then
+    die "目标版本 $tag 的维护菜单无法处理现有 Nginx 续签钩子。请保留当前版本，或选择支持 --reload-certificate 的发行版。"
+  fi
+  if cmp -s "$tmp/binary" "$app/colab-nexus" && cmp -s "$tmp/install.sh" "$app/install.sh" && health "$tag"; then
+    if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
+    say "当前已是 $tag"; return
+  fi
   check_database
   local dest
   install -d -m 0700 /var/backups/colab-nexus-v2
@@ -761,6 +874,7 @@ upgrade() {
   fi
   install -m 0755 "$tmp/install.sh" "$app/install.sh.new"; mv -fT "$app/install.sh.new" "$app/install.sh"
   save tag "$tag"; say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"
+  if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
 }
 remove_install() {
   require_managed
@@ -784,6 +898,10 @@ case "$action" in
              install_cli
            fi;;
   bind) bind_domain;; upgrade) upgrade;; install-cli) base_tools; install_cli;; remove) remove_install;;
+  reload-certificate) reload_certificate;;
   status) require_managed; say "版本 $(saved tag)，回环端口 $port，初装模式 $mode，域名 $(saved domain)"
-          systemctl is-active "$service" && health "$(saved tag)" || service_not_ready; say '本地服务就绪。';;
+          systemctl is-active "$service" && health "$(saved tag)" || service_not_ready; say '本地服务就绪。'
+          if [[ -f $conf/nginx-site ]] && ! nginx_certificate_loaded "$(saved domain)"; then
+            say '在线证书与磁盘证书未通过核对。可运行 sudo colab-fleet --reload-certificate 诊断并加载新证。'
+          fi;;
 esac

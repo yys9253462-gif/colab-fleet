@@ -130,11 +130,42 @@ echo '重复绑定、域名冲突、签发失败回滚通过。'
 # 真正强制续签一次；检查在线 Nginx 已切换新证书，而不仅是磁盘上的文件变化。
 cert_name=$(certbot certificates -d "$panel" | sed -n 's/^ *Certificate Name: //p')
 [[ -n $cert_name && $cert_name != *$'\n'* ]]
-certbot renew --non-interactive --force-renewal --no-random-sleep-on-renew --cert-name "$cert_name"
+renewal_file=/etc/letsencrypt/renewal/$cert_name.conf
+new_hook='renew_hook = /usr/local/bin/colab-fleet --reload-certificate'
+grep -Fxq "$new_hook" "$renewal_file"
+sed -i '/^renew_hook = /c\renew_hook = test "${COLAB_FLEET_NGINX_TRANSACTION:-}" = 1 || { nginx -t && systemctl reload nginx; }' "$renewal_file"
+run --bind-domain "$panel"
+grep -Fxq "$new_hook" "$renewal_file"
+[[ "$(fingerprint "$panel")" == "$prior_fingerprint" ]]
+echo '已迁移旧续签钩子，沿用当前证书。'
+renew() { certbot renew --non-interactive --force-renewal --no-random-sleep-on-renew --cert-name "$cert_name"; }
+renew
 changed_certificate() { [[ "$(fingerprint "$panel")" != "$prior_fingerprint" ]]; }
 wait_for changed_certificate
 panel_ready "$panel"; existing_sites
 echo 'Certbot 已续签并自动平滑加载新证书。'
+
+# 续期可能与运维准备站点配置同时发生，证书应落盘，外站的未发布变更仍需人工决定。
+prior_fingerprint=$(fingerprint "$panel")
+cp "$old_site" "$tmp/existing.loaded"
+sed -i 's/return 200 "existing-site"/return 200 "operator-draft"/' "$old_site"
+[[ "$(curl -fsS -H "Host: $previous" http://127.0.0.1/)" == existing-site ]]
+renew > "$tmp/renew-pending.log" 2>&1 || true
+issued_fingerprint=$(openssl x509 -in "/etc/letsencrypt/live/$cert_name/fullchain.pem" -noout -fingerprint -sha256)
+[[ $issued_fingerprint != "$prior_fingerprint" ]]
+for attempt in {1..10}; do
+  [[ "$(curl -fsS -H "Host: $previous" http://127.0.0.1/)" == existing-site ]]
+  [[ "$(fingerprint "$panel")" == "$prior_fingerprint" ]]
+  sleep .1
+done
+grep -F 'colab-fleet --reload-certificate' "$tmp/renew-pending.log" >/dev/null
+colab-fleet --status | grep -F 'colab-fleet --reload-certificate' >/dev/null
+cp "$tmp/existing.loaded" "$old_site"
+colab-fleet --reload-certificate
+serves_issued_certificate() { [[ "$(fingerprint "$panel")" == "$issued_fingerprint" ]]; }
+wait_for serves_issued_certificate
+panel_ready "$panel"; existing_sites
+echo '续签遇到原站待确认的修改时保留新证，管理员复核并重载后新证生效。'
 run --bind-domain "$replacement"
 panel_ready "$replacement"; existing_sites
 [[ "$(curl -ksS --resolve "$panel:443:127.0.0.1" "https://$panel/api/ready")" == "$unknown_https" ]]

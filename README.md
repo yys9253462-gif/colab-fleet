@@ -27,6 +27,8 @@ sudo colab-fleet --bind-domain panel.example.com
 - **共享网站或自定义入口**。如果目标域名已被其他站点或通配域名使用、Nginx 有待加载的修改、使用容器反代或无法确认 80/443 的归属，先运行 `sudo ss -lntp` 和 `sudo colab-fleet --status` 查监听地址。可以换用空闲域名，或在现有反代中为面板添加独立站点，将上游设为状态中显示的 `http://127.0.0.1:端口`。反代位于独立容器时，应通过可访问面板回环端口的宿主机入口转发。
 - **Nginx 签发或重载失败**。安装器会尝试撤回本次站点改动。签发失败可查 `/var/log/letsencrypt/letsencrypt.log`，确认每条 A/AAAA 记录和公网 80 均可用于域名验证。重载失败可运行 `sudo nginx -t` 和 `sudo journalctl -u nginx -n 50`。若自动恢复失败，终端会给出原配置副本的位置。修复后再运行绑定命令。在此期间仍可通过 SSH 转发使用本地面板。
 
+续签时如果其他网站有待发布的配置，安装器会保留已签发的新证，原网站继续使用当前已加载的配置。撤回草稿后执行 `sudo colab-fleet --reload-certificate`，即可加载已签发的新证。若这些改动也要上线，先审阅并运行 `sudo nginx -t && sudo systemctl reload nginx`，再用绑定域名命令更新安装器记录。`sudo colab-fleet --status` 可检查证书是否仍待加载。
+
 ### 从旧版升级
 
 已使用菜单安装的 VPS 可直接升级到 v2.0.1。命令成功后再次打开菜单即可使用新版域名绑定功能。
