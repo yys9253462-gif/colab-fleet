@@ -16,6 +16,7 @@ include="import $site"
 marker="星穹算力台 VPS 安装器 1"
 action=menu repo='' tag='' port='' mode='' domain='' with_cli=0 offline='' dry=0
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
+nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 
 say() { printf '%s\n' "$*"; }
 die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
@@ -103,20 +104,27 @@ tmp=$(mktemp -d)
 cleanup() {
   local code=$?
   trap - EXIT INT TERM
+  if ((rollback_nginx)); then nginx_restore; fi
   if ((rollback_proxy)); then
     cp -p -- "$tmp/Caddyfile.before" "$caddyfile"
     if ((had_site)); then cp -p -- "$tmp/site.before" "$site"; else rm -f -- "$site"; fi
     if ((previously_active)); then systemctl reload caddy || say '需要手工检查 Caddy 重载'; else systemctl stop caddy || true; fi
     say '已还原本次操作之前的反代配置。'
   fi
-  rm -rf -- "$tmp"
+  if ((!preserve_tmp)); then rm -rf -- "$tmp"; fi
   exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-apt_install() { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"; }
+apt_install() {
+  local options=(-o Acquire::Retries=2 -o DPkg::Lock::Timeout=60)
+  apt-get "${options[@]}" update -qq ||
+    die '软件源更新失败。请检查 DNS 和 Debian/Ubuntu 软件源，并等待其他 apt 任务完成，再重试本次菜单操作。'
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get "${options[@]}" install -y --no-install-recommends "$@" ||
+    die "安装依赖失败。请检查上方 apt 输出、磁盘空间和软件源，修复后重试安装 $*。"
+}
 base_tools() {
   local pkgs=() pair
   for pair in curl:curl python3:python3 ss:iproute2; do command -v "${pair%:*}" >/dev/null || pkgs+=("${pair#*:}"); done
@@ -125,31 +133,58 @@ base_tools() {
 }
 occupied() { [[ -n $(ss -H -lnt "sport = :$1") ]]; }
 select_port() {
-  if [[ $port == auto ]]; then
-    for ((port=8765; port<=8865; port++)); do if ! occupied "$port"; then return; fi; done
-    die '未找到空闲端口，请使用 --port 手工指定'
-  else
-    if occupied "$port"; then die "端口 $port 已占用"; fi
+  local preferred=$port
+  port=$(python3 - "$preferred" <<'PY'
+import errno, socket, sys
+start = 8765 if sys.argv[1] == "auto" else int(sys.argv[1])
+# 检查内核能否为面板真实绑定回环地址。连续候选都忙时，由内核分配空闲端口。
+for candidate in [*range(start, min(start + 101, 65536)), 0]:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", candidate))
+            sock.listen()
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE and candidate:
+                continue
+            sys.exit("无法绑定回环地址：" + str(exc))
+        print(sock.getsockname()[1])
+        break
+PY
+  ) || die '未找到可绑定的端口。请用 ss -lnt 检查监听，确认本机回环网卡可用，再用 --port 端口 重试。'
+  if [[ $preferred != "$port" && ( $preferred != auto || $port != 8765 ) ]]; then
+    say "首选端口 ${preferred/auto/8765} 正在使用，已自动选择 127.0.0.1:$port。"
   fi
 }
-https_get() { curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 300 --retry 2 "$@"; }
+https_get() { curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 300 --retry 2 --retry-connrefused "$@"; }
 fetch_binary() {
-  local arch asset base name
+  local arch asset base name attempt
   case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) die '当前发行包仅支持 amd64 和 arm64';; esac
   asset=colab-nexus-v2-linux-$arch
   if [[ -z $tag ]]; then
-    tag=$(https_get "https://api.github.com/repos/$repo/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+    tag=$(https_get "https://api.github.com/repos/$repo/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])') ||
+      die '无法读取最新版本。请检查到 api.github.com 的 HTTPS 连接，或用 --tag 指定发行页上的版本。'
     valid_tag "$tag" || die '发行源返回了无效的版本标签'
   fi
   base="https://github.com/$repo/releases/download/$tag"
-  for name in "$asset" install.sh SHA256SUMS.txt; do
-    if [[ -n $offline ]]; then cp -- "$offline/$name" "$tmp/$name"
-    else https_get "$base/$name" -o "$tmp/$name"; fi
+  for attempt in 1 2; do
+    for name in "$asset" install.sh SHA256SUMS.txt; do
+      if [[ -n $offline ]]; then
+        cp -- "$offline/$name" "$tmp/$name" || die "读取离线文件 $name 失败。请从同一发行版本补齐附件。"
+      else
+        https_get "$base/$name" -o "$tmp/$name" || die "下载 $name 失败。请确认版本 $tag、GitHub 连通性及临时目录的剩余空间。"
+      fi
+    done
+    : > "$tmp/check"
+    for name in "$asset" install.sh; do
+      awk -v name="$name" '$2==name && NF==2 && length($1)==64 && $1~/^[[:xdigit:]]+$/ {print tolower($1)"  "name;n++} END {if(n!=1)exit 1}' "$tmp/SHA256SUMS.txt" >> "$tmp/check" ||
+        die "发行版校验清单缺少唯一有效的 $name 条目。请核对同版本 SHA256SUMS.txt。"
+    done
+    if (cd "$tmp"; sha256sum --status -c check); then break; fi
+    if [[ -n $offline || $attempt == 2 ]]; then
+      die "发行文件 SHA-256 不匹配，已停止安装。请重新获取 $tag 的官方附件和校验清单。"
+    fi
+    say '下载内容校验失败，正在从同一发行标签重新下载一次。'
   done
-  for name in "$asset" install.sh; do
-    awk -v name="$name" '$2==name && NF==2 && length($1)==64 && $1~/^[[:xdigit:]]+$/ {print tolower($1)"  "name;n++} END {if(n!=1)exit 1}' "$tmp/SHA256SUMS.txt" >> "$tmp/check" || die '校验清单缺失或重复'
-  done
-  (cd "$tmp"; sha256sum --status -c check) || die '发行文件 SHA-256 不匹配'
   bash -n "$tmp/install.sh" || die '菜单脚本不完整'
   mv "$tmp/$asset" "$tmp/binary"
 }
@@ -177,6 +212,13 @@ install_cli() {
 }
 
 health() {
+  local pid
+  pid=$(systemctl show -p MainPID --value "$service") || return 1
+  [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+  # 别的服务可能恰好也提供 /api/health。先按本单元的实际进程核对监听归属。
+  # 使用服务用户查询，兼容没有跨 UID 进程检查权限的容器。
+  runuser -u "$user" -- ss -H -lntp "sport = :$port" |
+    awk -v addr="127.0.0.1:$port" -v owner="pid=$pid," '$4==addr && index($0,owner){ok=1} END{exit !ok}' || return 1
   curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/health" |
     python3 -c 'import json,sys; h=json.load(sys.stdin); norm=lambda v: v[1:] if v.startswith("v") else v; sys.exit(h["status"]!="ok" or (sys.argv[1]!="" and norm(h["version"])!=norm(sys.argv[1])))' "$1" &&
     curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/ready" >/dev/null
@@ -184,8 +226,12 @@ health() {
 wait_health() {
   local attempt; for attempt in {1..30}; do
     if systemctl is-active --quiet "$service" && health "$1" 2>/dev/null; then return 0; fi
+    if [[ ${2:-} == first && $(systemctl show -p SubState --value "$service") == auto-restart ]] && occupied "$port"; then return 1; fi
     sleep 1
   done; return 1
+}
+service_not_ready() {
+  die "面板在 127.0.0.1:$port 未就绪。先用 sudo ss -lntp 'sport = :$port' 查看端口归属，再用 sudo journalctl -u $service -n 50 查看日志。若原端口被占用，请协调占用者释放端口；排除故障后运行 sudo systemctl restart $service 和 sudo colab-fleet --status。"
 }
 access_hint() {
   printf '服务仅监听 http://127.0.0.1:%s 。在自己的电脑运行：\n' "$port"
@@ -220,7 +266,313 @@ if not initialized():
 PY
 }
 
+# 读取 Nginx 自己解析出的文件列表。只输出安装片段路径和监听族，不输出站点配置。
+nginx_layout() {
+  python3 - "$1" "$domain" "$(systemctl show -p MainPID --value nginx)" "$(saved nginx-site)" "$(saved nginx-layout-sha)" <<'PY'
+import fnmatch, glob, hashlib, os, re, subprocess, sys, time
+from pathlib import Path
+
+action, domain, pid, recorded_site, verified_layout = sys.argv[1:]
+def refuse(message):
+    sys.exit(message + "。请先核对 sudo nginx -t、sudo ss -lntp，或在现有站点中手工配置反向代理。")
+
+master = Path("/proc") / pid
+binary = Path("/usr/sbin/nginx")
+if not binary.is_file() or not master.exists() or not (master/"exe").samefile(binary):
+    refuse("80/443 的服务不属于系统 nginx.service")
+title = (master/"cmdline").read_bytes().rstrip(b"\0").replace(b"\0", b" ").decode()
+if not re.fullmatch(r"nginx: master process (?:/usr/sbin/)?nginx(?: -g daemon on;\s*master_process on;)?\s*", title):
+    refuse("Nginx 的启动参数不是标准 Debian/Ubuntu 配置")
+
+v6 = set()
+has_v4 = False
+listeners = subprocess.check_output(["ss", "-Hlntp", "( sport = :80 or sport = :443 )"], text=True)
+for row in listeners.splitlines():
+    address = row.split()[3]
+    host, port = address.rsplit(":", 1)
+    if set(re.findall(r'\("([^"]+)",pid=', row)) != {"nginx"} or not re.search(r'pid='+pid+r',', row):
+        refuse("检测到 Nginx 和其他进程分别持有公网监听端口")
+    if host == "0.0.0.0":
+        has_v4 = True
+    elif host in ("[::]", "*"):
+        v6.add(port)
+    else:
+        refuse("Nginx 使用专用 IP 监听")
+if not has_v4:
+    refuse("未找到 Nginx 的 IPv4 通配监听")
+
+check = subprocess.run([str(binary), "-T"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if check.returncode or b"conflicting server name" in check.stderr:
+    refuse("当前 Nginx 配置检查失败或已有重复域名")
+files = {}
+for line in check.stdout.decode(errors="surrogateescape").splitlines(keepends=True):
+    heading = re.fullmatch(r"# configuration file (/.+):\n?", line)
+    if heading:
+        current = Path(heading[1])
+        files[current] = []
+    elif files:
+        files[current].append(line)
+root = Path("/etc/nginx/nginx.conf")
+if not files or next(iter(files)) != root:
+    refuse("活动 Nginx 配置入口不是 /etc/nginx/nginx.conf")
+
+# 开放源码版 Nginx 无运行配置导出接口，拒绝加载时间晚于现有 worker 的配置改动。
+boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+started = []
+for child in (master/"task"/pid/"children").read_text().split():
+    try:
+        proc = Path("/proc")/child
+        if (proc/"cmdline").read_bytes().rstrip(b"\0") == b"nginx: worker process":
+            ticks = int((proc/"stat").read_text().rsplit(")", 1)[1].split()[19])
+            started.append(boot + ticks/os.sysconf("SC_CLK_TCK"))
+    except FileNotFoundError:
+        continue
+if not started:
+    refuse("无法确认 Nginx 运行配置的加载时间")
+
+tokenizer = re.compile(r"""(?:\\.|\$\{[^}]*\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;{}#'"\\])+|\#[^\n]*|[;{}]""")
+last = None
+check_times = set(files)
+managed_names = {"zzzz-colab-fleet.conf", "zzzz-colab-fleet-challenge.conf"}
+for path, lines in files.items():
+    stack, args = [], []
+    for match in tokenizer.finditer("".join(lines)):
+        token = match[0]
+        if token.startswith("#"):
+            continue
+        if token not in (";", "{", "}"):
+            args.append(token.strip("'\""))
+            continue
+        if token == "}":
+            if stack:
+                stack.pop()
+        elif args:
+            name = args[0]
+            if action != "snapshot" and str(path) != recorded_site and "$colab_fleet_connection" in args:
+                refuse("已有站点定义或引用同名的 WebSocket 连接变量")
+            if path == root and stack == ["http"] and name in ("server", "include"):
+                last = args[1] if name == "include" and len(args) == 2 else None
+            if name == "include" and len(args) == 2 and glob.has_magic(args[1]):
+                parent = Path(args[1]).parent
+                if not parent.is_absolute():
+                    parent = root.parent/parent
+                if parent.is_dir():
+                    check_times.add(parent)
+            if action == "add" and name == "server_name" and str(path) != recorded_site:
+                for value in args[1:]:
+                    value = value.lower().rstrip(".")
+                    if value.startswith("~") or "$" in value or "\\" in value:
+                        refuse("站点含动态或正则 server_name，无法排除域名冲突")
+                    if fnmatch.fnmatchcase(domain, value) or (value.startswith(".") and (domain==value[1:] or domain.endswith(value))):
+                        refuse("域名已由已有 Nginx 站点管理")
+            if token == "{":
+                stack.append(name)
+        args = []
+if last not in ("/etc/nginx/sites-enabled/*", "/etc/nginx/conf.d/*.conf"):
+    refuse("http 块末尾没有可独立添加站点的标准 include")
+folder = Path(last).parent
+if folder.is_symlink() or not folder.is_dir() or any(s.name > min(managed_names) and s.name not in managed_names for s in map(Path,glob.glob(last))):
+    refuse("无法在既有虚拟主机之后安全添加托管站点")
+digest = hashlib.sha256()
+for path, lines in sorted(files.items()):
+    if path.parent == folder and path.name in managed_names:
+        continue
+    digest.update(os.fsencode(path) + b"\0")
+    digest.update("".join(lines).encode(errors="surrogateescape") + b"\0")
+layout = digest.hexdigest()
+if action == "snapshot":
+    print(layout)
+    sys.exit()
+if not recorded_site or layout != verified_layout:
+    for entry in check_times:
+        if max(entry.stat().st_ctime, entry.lstat().st_ctime) > min(started):
+            refuse("Nginx 配置或包含目录已有尚未确认加载的修改，请先审阅并自行重载")
+print(folder/"zzzz-colab-fleet.conf")
+print("yes" if "80" in v6 or ("443" in v6 and not re.search(r":80\s", listeners)) else "no")
+print("yes" if "443" in v6 or ("80" in v6 and not re.search(r":443\s", listeners)) else "no")
+print(layout)
+PY
+}
+
+nginx_reload() {
+  local current
+  current=$(nginx_layout snapshot) && [[ $current == "$nginx_expected_layout" ]] || {
+    say '其他 Nginx 配置在操作期间发生变化，平滑重载已取消。请审阅现有配置，运行 sudo nginx -t 后自行重载。' >&2
+    return 1
+  }
+  nginx -t >"$tmp/nginx-test.log" 2>&1 && systemctl reload nginx
+}
+
+nginx_restore() {
+  local restored=1 key
+  if [[ -f $tmp/nginx.before ]]; then
+    install -m 0644 "$tmp/nginx.before" "$nginx_site" || restored=0
+  else
+    rm -f -- "$nginx_site" || restored=0
+  fi
+  rm -f -- "$nginx_challenge" || restored=0
+  if [[ -n $nginx_new_renewal && -f $nginx_new_renewal && ! -e $nginx_new_renewal.paused ]]; then
+    mv -- "$nginx_new_renewal" "$nginx_new_renewal.paused" || restored=0
+  fi
+  for key in domain nginx-site nginx-sha nginx-layout-sha; do
+    if [[ -f $tmp/nginx-records/$key ]]; then
+      cp -p -- "$tmp/nginx-records/$key" "$conf/$key" || restored=0
+    else
+      rm -f -- "$conf/$key" || restored=0
+    fi
+  done
+  if ((restored)) && nginx_reload; then
+    say '已还原原有 Nginx 站点并平滑重载。'
+  else
+    preserve_tmp=1
+    say "原站点未能自动恢复。安装器保留了 $tmp 中的现场及原配置副本。请核对 $nginx_site，运行 sudo nginx -t 并修正报错，再运行 sudo systemctl reload nginx。"
+  fi
+}
+
+nginx_http_site() {
+  printf 'server {\n    listen 80;\n'
+  if [[ $nginx_v6_http == yes ]]; then printf '    listen [::]:80;\n'; fi
+  cat <<NGINX
+    server_name $domain;
+    if (\$host != $domain) { return 404; }
+    if (\$http_host = "") { return 404; }
+    location ^~ /.well-known/acme-challenge/ { root $webroot; }
+NGINX
+  if [[ $1 == verify ]]; then
+    printf '    location / { return 404; }\n}\n'
+  else
+    printf '    location / { return 308 https://%s$request_uri; }\n}\n' "$domain"
+  fi
+}
+
+nginx_tls_site() {
+  printf 'server {\n    listen 443 ssl;\n'
+  if [[ $nginx_v6_https == yes ]]; then printf '    listen [::]:443 ssl;\n'; fi
+  cat <<NGINX
+    server_name $domain;
+    ssl_certificate /etc/letsencrypt/live/$lineage/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$lineage/privkey.pem;
+    if (\$host != $domain) { return 404; }
+    if (\$http_host = "") { return 404; }
+    client_max_body_size 0;
+    location / {
+        proxy_pass http://127.0.0.1:$port;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection \$colab_fleet_connection;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
+    }
+}
+NGINX
+}
+
+nginx_lineage() {
+  printf 'colab-fleet-%s' "$(printf '%s' "$1" | sha256sum | cut -c1-24)"
+}
+
+nginx_transaction() {
+  local operation=$1 old_domain layout nginx_v6_http nginx_v6_https webroot lineage challenge certfile key attempt
+  local -a settings
+  old_domain=$(saved domain)
+  layout=$(nginx_layout "$operation") || die "请在既有反代中将域名转发到 http://127.0.0.1:$port，面板仍可通过 SSH 转发访问"
+  mapfile -t settings <<<"$layout"
+  nginx_site=${settings[0]}; nginx_v6_http=${settings[1]}; nginx_v6_https=${settings[2]}; nginx_expected_layout=${settings[3]}
+  nginx_challenge=${nginx_site%/*}/zzzz-colab-fleet-challenge.conf
+  if [[ -e $nginx_challenge || -L $nginx_challenge ]]; then die "发现同名文件 $nginx_challenge，请先检查来源再重试"; fi
+  if [[ -n $old_domain ]]; then
+    [[ $(saved nginx-site) == "$nginx_site" && -f $nginx_site && ! -L $nginx_site ]] &&
+      [[ $(sha256sum "$nginx_site" | cut -d' ' -f1) == "$(saved nginx-sha)" ]] || die "托管站点 $nginx_site 与保存记录不同，请先核对并保留手工改动"
+    cp -p "$nginx_site" "$tmp/nginx.before"
+  elif [[ -e $nginx_site || -L $nginx_site ]]; then die "已有其他站点使用 $nginx_site，请手工配置此域名"; fi
+
+  if [[ $operation == add ]]; then
+    command -v certbot >/dev/null || apt_install certbot || die '未能安装 Certbot，请检查 apt 源后运行 sudo apt-get install certbot，再重试绑定'
+    lineage=$(nginx_lineage "$domain")
+    webroot=/var/www/$lineage
+    certfile=/etc/letsencrypt/renewal/$lineage.conf
+    if [[ ! -d $webroot ]]; then
+      [[ ! -e $webroot && ! -L $webroot && ! -e $certfile && ! -e $certfile.paused && ! -e /etc/letsencrypt/live/$lineage ]] ||
+        die "证书或验证目录已存在，请先核对 $lineage 的归属"
+      install -d -m 0755 "$webroot"
+      printf '%s\n' "$domain" > "$webroot/.colab-fleet-owner"
+    fi
+    [[ ! -L $webroot && $(cat "$webroot/.colab-fleet-owner" 2>/dev/null) == "$domain" ]] || die "验证目录 $webroot 已由其他站点管理"
+    install -d -m 0755 "$webroot/.well-known" "$webroot/.well-known/acme-challenge"
+  fi
+  mkdir "$tmp/nginx-records"
+  for key in domain nginx-site nginx-sha nginx-layout-sha; do
+    if [[ -f $conf/$key ]]; then cp -p -- "$conf/$key" "$tmp/nginx-records/$key"; fi
+  done
+  rollback_nginx=1
+  if [[ $operation == remove ]]; then
+    rm -- "$nginx_site"
+    nginx_reload || die '移除 Nginx 站点时重载失败，正在恢复原配置'
+  else
+    if [[ $domain != "$old_domain" ]]; then
+      nginx_http_site verify > "$tmp/challenge.conf"
+      install -m 0644 "$tmp/challenge.conf" "$nginx_challenge"
+      nginx_reload || die '验证站点未通过 Nginx 检查或重载，请检查 sudo nginx -t 与 sudo journalctl -u nginx'
+    fi
+    # 仅向确实转发到本验证目录的虚拟主机申请证书，避免错误站点消耗 CA 配额。
+    challenge=$(mktemp "$webroot/.well-known/acme-challenge/fleet-XXXXXXXX")
+    printf '%s' "${challenge##*/}" > "$challenge"; chmod 0644 "$challenge"
+    local receipt
+    for attempt in {1..20}; do
+      receipt=$(curl --noproxy '*' -fsS --max-time 2 -H "Host: $domain" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
+      if [[ $receipt == "${challenge##*/}" ]]; then break; fi
+      sleep .2
+    done
+    rm -f -- "$challenge"
+    [[ $receipt == "${challenge##*/}" ]] || die 'Nginx 未提供本站的 HTTP 验证文件。请检查 80 的监听、server_name 和 include 后重试'
+    if [[ $domain != "$old_domain" ]]; then nginx_new_renewal=$certfile; fi
+    if [[ -f $certfile.paused && ! -e $certfile ]]; then mv -- "$certfile.paused" "$certfile"; fi
+    COLAB_FLEET_NGINX_TRANSACTION=1 certbot certonly --non-interactive --agree-tos --register-unsafely-without-email --webroot --webroot-path "$webroot" \
+      --cert-name "$lineage" -d "$domain" --keep-until-expiring --no-directory-hooks \
+      --deploy-hook 'test "${COLAB_FLEET_NGINX_TRANSACTION:-}" = 1 || { nginx -t && systemctl reload nginx; }' >"$tmp/certbot.log" 2>&1 ||
+      die "签发失败。请核对 $domain 的 A/AAAA、安全组 TCP 80 和 /var/log/letsencrypt/letsencrypt.log，然后运行 sudo colab-fleet --bind-domain $domain"
+    {
+      printf '# %s\nmap $http_upgrade $colab_fleet_connection { default upgrade; "" ""; }\n' "$marker"
+      nginx_http_site redirect; nginx_tls_site
+    } > "$tmp/nginx.next"
+    rm -f -- "$nginx_challenge"
+    install -m 0644 "$tmp/nginx.next" "$nginx_site"
+    nginx_reload || die 'HTTPS 站点重载失败。请核对 sudo nginx -t 与 sudo journalctl -u nginx 后重试'
+    curl --noproxy '*' -fsS --retry 4 --retry-all-errors --max-time 4 --resolve "$domain:443:127.0.0.1" "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
+      python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json" ||
+      die 'HTTPS 证书或面板就绪检查失败。请核对证书链、面板监听端口及 sudo journalctl -u nginx，正在恢复原站点'
+    save nginx-site "$nginx_site"; save nginx-sha "$(sha256sum "$nginx_site" | cut -d' ' -f1)"
+    save nginx-layout-sha "$nginx_expected_layout"; save domain "$domain"
+  fi
+  if [[ $operation == remove ]]; then save domain ''; rm -f "$conf/nginx-site" "$conf/nginx-sha" "$conf/nginx-layout-sha"; fi
+  rollback_nginx=0
+  if [[ -n $old_domain && ( $operation == remove || $domain != "$old_domain" ) ]]; then
+    certfile=/etc/letsencrypt/renewal/$(nginx_lineage "$old_domain").conf
+    if [[ -f $certfile && ! -e $certfile.paused ]]; then mv -- "$certfile" "$certfile.paused"; fi
+  fi
+  if [[ $operation == add ]]; then
+    say "Nginx 已平滑加载本站，HTTPS 证书和面板就绪验证通过：https://$domain"
+    systemctl is-active --quiet certbot.timer || say '请确认已有 certbot renew 定时任务，或运行 sudo systemctl enable --now certbot.timer 开启续期。'
+  fi
+}
+
 proxy_transaction() {
+  local existing
+  existing=$(saved domain)
+  if [[ -f $conf/nginx-site ]] || { [[ -z $existing ]] && ss -Hlntp '( sport = :80 or sport = :443 )' | grep -F '"nginx"' >/dev/null; }; then
+    nginx_transaction "$1"
+  else
+    caddy_transaction "$1"
+  fi
+}
+
+caddy_transaction() {
   # 只接管由该安装器创建的单独文件。共享 Caddyfile 仅增删一行明确的 import。
   local operation=$1 old_domain current_pid
   old_domain=$(saved domain)
@@ -292,12 +644,13 @@ bind_domain() {
   health '' || die '本地应用尚未就绪，暂时不能绑定域名'
   ensure_admin || { access_hint; die '公网入口尚未启用'; }
   proxy_transaction add
+  if [[ -f $conf/nginx-site ]]; then return; fi
   if curl --noproxy '*' -fsS --resolve "$domain:443:127.0.0.1" --retry 3 --retry-all-errors --max-time 5 \
       "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
       python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json"; then
     say "HTTPS 证书和反代已通过本机 TLS 校验：https://$domain"
   else
-    say "域名已交给 Caddy 自动申请和续期，暂未验证证书。请核对 $domain 的 A/AAAA、入站 80/443 和 journalctl -u caddy。"
+    say "Caddy 仍在尝试签发，尚未验证 HTTPS。请核对 $domain 的 A/AAAA、云安全组入站 TCP 80/443 及 sudo journalctl -u caddy，然后运行 sudo colab-fleet --bind-domain $domain 复核。"
   fi
 }
 
@@ -333,10 +686,11 @@ UNIT
 }
 fresh_install() {
   if managed; then
-    [[ $port == "$(saved port)" && $mode == "$(saved mode)" && $repo == "$(saved repo)" ]] || die '已安装。升级请使用 --upgrade，运行模式可在面板修改'
+    [[ $mode == "$(saved mode)" && $repo == "$(saved repo)" ]] || die '已安装。升级请使用 --upgrade，运行模式可在面板修改'
     if [[ -n $tag && $tag != "$(saved tag)" ]]; then die '更换版本请使用 --upgrade --tag'; fi
-    health "$(saved tag)" || die '服务未就绪，请检查 systemctl status colab-nexus-v2'
-    say '已安装且运行正常。'; return
+    port=$(saved port)
+    health "$(saved tag)" || service_not_ready
+    say "已安装且运行正常，沿用原端口 $port。"; return
   fi
   local target retained=0
   for target in "$app" "$unit" "$conf" "$menu_cmd"; do [[ ! -e $target && ! -L $target ]] || die "检测到原有 $target，请沿用其维护方式"; done
@@ -356,13 +710,21 @@ fresh_install() {
   install -m 0755 "$tmp/binary" "$app/colab-nexus"
   install -m 0755 "$tmp/install.sh" "$app/install.sh"
   install -d -m 0755 /usr/local/bin; ln -s "$app/install.sh" "$menu_cmd"
-  save port "$port"; save mode "$mode"; save repo "$repo"; save tag "$tag"; save managed "$marker"
-  write_unit
-  if ! systemctl enable --now "$service" || ! wait_health "$tag"; then
-    systemctl disable --now "$service" || true
-    die "首次启动失败，日志见 journalctl -u $service。可运行 --remove 后重装，已有数据会保留"
-  fi
-  say "星穹算力台 $tag 已安装。下次可运行 sudo colab-fleet 打开菜单。"; access_hint
+  save mode "$mode"; save repo "$repo"; save tag "$tag"; save managed "$marker"
+  local attempt previous
+  for attempt in 1 2 3; do
+    save port "$port"; write_unit
+    if systemctl enable --now "$service" && wait_health "$tag" first; then
+      say "星穹算力台 $tag 已安装。下次可运行 sudo colab-fleet 打开菜单。"; access_hint; return
+    fi
+    systemctl stop "$service" || die "无法停止本次启动的服务，请检查 systemctl status $service 后重试。"
+    if ((attempt == 3)); then break; fi
+    previous=$port; select_port
+    [[ $port != "$previous" ]] || break
+    systemctl reset-failed "$service"
+  done
+  systemctl disable "$service"
+  die "首次启动失败。请用 journalctl -u $service -n 50 查日志、ss -lnt 检查端口。处理后执行 sudo systemctl enable --now $service，或用 --remove 后重装以重新选端口，原数据会保留。"
 }
 
 check_database() {
@@ -423,5 +785,5 @@ case "$action" in
            fi;;
   bind) bind_domain;; upgrade) upgrade;; install-cli) base_tools; install_cli;; remove) remove_install;;
   status) require_managed; say "版本 $(saved tag)，回环端口 $port，初装模式 $mode，域名 $(saved domain)"
-          systemctl is-active "$service"; health "$(saved tag)" || die '健康检查未通过'; say '本地服务就绪。';;
+          systemctl is-active "$service" && health "$(saved tag)" || service_not_ready; say '本地服务就绪。';;
 esac

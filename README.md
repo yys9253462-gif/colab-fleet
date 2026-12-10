@@ -7,18 +7,43 @@
 在使用 systemd 的 Debian 或 Ubuntu VPS 上运行下面这行命令。支持 x86-64 和 ARM64。已登录 root 的用户可以省略 `sudo`。
 
 ```bash
-curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.0/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --tag v2.0.0
+curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.1/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --tag v2.0.1
 ```
 
-在中文菜单中选择安装，设置面板端口和真实或演练模式。只想先看看面板可以选「演练」。在自己的终端完成管理员初始化后，再用菜单绑定域名。域名的 A 记录和已配置的 AAAA 记录都应指向这台 VPS，并允许外部访问 TCP 80、443。Caddy 会申请和续期 HTTPS 证书。安装器会保留回环监听，也可以先通过 SSH 隧道访问面板。
+在中文菜单选「1 安装服务」。想先体验面板可选 `simulation` 演练模式。域名可以留空，安装器会打印 SSH 转发命令。面板始终监听 `127.0.0.1`。
+
+首次安装默认从 8765 选端口，也可以填自己的首选端口。如果已被占用，安装器会顺次试用附近端口，最多检查 101 个，再由系统分配空闲端口。若在服务启动前被抢占，安装器最多尝试启动三次。用 `sudo colab-fleet --status` 可查到实际端口。重复安装和升级都沿用已保存的端口，以便原有 SSH 转发和反代继续使用。
+
+### 绑定域名与 HTTPS
+
+将域名的 A 记录及已有的 AAAA 记录指向本机，确认公网能访问 TCP 80 和 443。首次绑定时在安装终端设置管理员口令。已经通过 SSH 转发初始化的用户可以直接运行以下命令，把示例域名换成自己的域名。
+
+```bash
+sudo colab-fleet --bind-domain panel.example.com
+```
+
+- **已有 Nginx**。安装器可复用 Debian/Ubuntu 标准的 `nginx.service`，在已加载的站点目录添加单独的域名配置。它先验证 HTTP 验证文件能由新域名读取，再由 Certbot 签发证书。配置经 `nginx -t` 检查后平滑重载，最后使用该域名校验证书和面板就绪接口。若安装器提示续期定时器未启用，且本机没有其他 Certbot 续期任务，可运行 `sudo systemctl enable --now certbot.timer`。
+- **已有 Caddy 或 80/443 空闲**。安装器可复用标准 Caddyfile，需要时会安装 Caddy。Caddy 负责签发和续期。如果首次校验时仍在签发，先核对域名解析、防火墙和 `sudo journalctl -u caddy -n 50`，然后重跑绑定命令。
+- **共享网站或自定义入口**。如果目标域名已被其他站点或通配域名使用、Nginx 有待加载的修改、使用容器反代或无法确认 80/443 的归属，先运行 `sudo ss -lntp` 和 `sudo colab-fleet --status` 查监听地址。可以换用空闲域名，或在现有反代中为面板添加独立站点，将上游设为状态中显示的 `http://127.0.0.1:端口`。反代位于独立容器时，应通过可访问面板回环端口的宿主机入口转发。
+- **Nginx 签发或重载失败**。安装器会尝试撤回本次站点改动。签发失败可查 `/var/log/letsencrypt/letsencrypt.log`，确认每条 A/AAAA 记录和公网 80 均可用于域名验证。重载失败可运行 `sudo nginx -t` 和 `sudo journalctl -u nginx -n 50`。若自动恢复失败，终端会给出原配置副本的位置。修复后再运行绑定命令。在此期间仍可通过 SSH 转发使用本地面板。
+
+### 从旧版升级
+
+已使用菜单安装的 VPS 可直接升级到 v2.0.1。命令成功后再次打开菜单即可使用新版域名绑定功能。
+
+```bash
+sudo colab-fleet --upgrade --tag v2.0.1 && sudo colab-fleet --status
+```
+
+升级会检查进行中的抢卡和训练任务，遇到任务会退出，等任务结束后重试。升级前会备份旧程序、配置和数据库到 `/var/backups/colab-nexus-v2`。新版启动或健康检查失败时，安装器会尝试恢复原程序，并报告恢复结果和备份路径。
 
 ## 下载 Windows 版
 
-Windows 10/11 x64 用户可直接下载并双击程序。首次启动在本机浏览器设置管理员口令。程序和网页已经打包，无需安装 Go、Node.js 或 Docker。[下载 Windows 程序](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.0/colab-nexus-v2-windows-amd64.exe) · [下载含中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.0/colab-nexus-v2-windows-amd64.zip)
+Windows 10/11 x64 用户可直接下载并双击程序。首次启动在本机浏览器设置管理员口令。程序和网页已经打包，无需安装 Go、Node.js 或 Docker。[下载 Windows 程序](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.1/colab-nexus-v2-windows-amd64.exe) · [下载含中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.1/colab-nexus-v2-windows-amd64.zip)
 
 Google 官方 Colab CLI 支持 Linux 和 macOS。在 Windows 上需要真实账号授权、申请云端显卡时，可在启用 systemd 的 WSL2 Ubuntu 中按 VPS 方式运行整套服务，或使用 Linux VPS。演练面板可以直接使用 Windows 版。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/)
 
-各平台的下载文件及 SHA-256 校验清单见[发行页](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.0.0)。
+各平台的下载文件及 SHA-256 校验清单见[发行页](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.0.1)。
 
 ### 日常维护
 
@@ -122,7 +147,7 @@ pnpm run build
 cd ..
 go vet -tags "with_quic,with_utls" ./...
 go test -count=1 -tags "with_quic,with_utls" ./...
-pwsh -File scripts/build-release.ps1 -Version v2.0.0 -PublicRelease -SkipWeb -SkipOpenAPI
+pwsh -File scripts/build-release.ps1 -Version v2.0.1 -PublicRelease -SkipWeb -SkipOpenAPI
 ```
 
-Colab Fleet 在 GPL-3.0-or-later 下发布。发行页提供与程序对应的源码、第三方组件源码和许可声明。程序内嵌 sing-box 代理组件，界面使用 Vue 和 Lucide 图标。模型目录列出各模型的上游地址和许可，模型权重在部署时下载。本项目独立维护，与 Google Colab 无隶属关系。[项目许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.0/THIRD-PARTY-NOTICES.txt)
+Colab Fleet 在 GPL-3.0-or-later 下发布。发行页提供与程序对应的源码、第三方组件源码和许可声明。程序内嵌 sing-box 代理组件，界面使用 Vue 和 Lucide 图标。模型目录列出各模型的上游地址和许可，模型权重在部署时下载。本项目独立维护，与 Google Colab 无隶属关系。[项目许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.0.1/THIRD-PARTY-NOTICES.txt)
