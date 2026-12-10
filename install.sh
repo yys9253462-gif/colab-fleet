@@ -167,7 +167,7 @@ install_cli() {
   else
     "$app/cli-bootstrap/bin/pip" --disable-pip-version-check install uv
     export UV_PYTHON_INSTALL_DIR="$app/python" UV_CACHE_DIR="$tmp/uv-cache"
-    "$app/cli-bootstrap/bin/uv" python install 3.12
+    "$app/cli-bootstrap/bin/uv" python install --no-bin 3.12
     "$app/cli-bootstrap/bin/uv" venv --allow-existing --python 3.12 "$app/cli"
     "$app/cli-bootstrap/bin/uv" pip install --python "$app/cli/bin/python" 'google-colab-cli==0.8.1' keyrings.alt
   fi
