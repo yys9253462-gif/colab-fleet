@@ -1,0 +1,326 @@
+// 包 accounts 实现多账号并发限流批量同步与基于 bus.DistLock 的后台定时自动对账协程。
+package accounts
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+)
+
+const batchSyncMaxConcurrency = 3
+
+// SyncAllAccounts 并发限流一键批量同步多个账号（单号异常与超时严格隔离）。
+func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, actor string) (*SyncAllResult, error) {
+	start := time.Now()
+	mode := string(s.ResolveRuntimeMode(ctx))
+
+	type targetRow struct {
+		id     string
+		alias  string
+		role   string
+		status string
+		bal    float64
+		exists bool
+	}
+	targets := make([]targetRow, 0)
+
+	if len(input.AccountIDs) > 0 {
+		seen := make(map[string]bool, len(input.AccountIDs))
+		for _, raw := range input.AccountIDs {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			var r targetRow
+			r.id = id
+			err := s.store.Reader().QueryRowContext(ctx, `SELECT alias, role, status, cu_balance FROM accounts WHERE id = ?`, id).
+				Scan(&r.alias, &r.role, &r.status, &r.bal)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+			r.exists = err == nil
+			targets = append(targets, r)
+		}
+	} else {
+		rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, alias, role, status, cu_balance FROM accounts ORDER BY created_at ASC`)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var r targetRow
+			r.exists = true
+			if scanErr := rows.Scan(&r.id, &r.alias, &r.role, &r.status, &r.bal); scanErr != nil {
+				_ = rows.Close()
+				return nil, scanErr
+			}
+			targets = append(targets, r)
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	items := make([]SyncAllItem, len(targets))
+	sem := make(chan struct{}, batchSyncMaxConcurrency)
+	var wg sync.WaitGroup
+
+	for idx, t := range targets {
+		wg.Add(1)
+		go func(i int, row targetRow) {
+			defer wg.Done()
+			if !row.exists {
+				items[i] = SyncAllItem{AccountID: row.id, Alias: row.id, Status: "not_found", Error: "未找到账号"}
+				return
+			}
+			// 非活跃账号同步必然因冻结被拒，即使 include_disabled 也只能如实跳过，不再记为失败。
+			if row.status != "active" {
+				bal := round2(row.bal)
+				items[i] = SyncAllItem{AccountID: row.id, Alias: row.alias, OK: true, Skipped: true, CUBalance: &bal, Status: row.status, Error: "账号非活跃状态，已自动跳过"}
+				return
+			}
+			if !input.IncludeDisabled {
+				if row.status != "active" {
+					bal := round2(row.bal)
+					items[i] = SyncAllItem{AccountID: row.id, Alias: row.alias, OK: true, Skipped: true, CUBalance: &bal, Status: row.status, Error: "账号非活跃状态，已自动跳过"}
+					return
+				}
+				if row.role == "storage" {
+					bal := round2(row.bal)
+					items[i] = SyncAllItem{AccountID: row.id, Alias: row.alias, OK: true, Skipped: true, CUBalance: &bal, Status: row.status, Error: "纯存储角色账号无需同步云端算力，已跳过"}
+					return
+				}
+			}
+
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			callCtx, cancel := context.WithTimeout(ctx, s.perAccountTimeout)
+			defer cancel()
+
+			res, syncErr := s.SyncAccount(callCtx, row.id, actor)
+			if syncErr != nil {
+				bal := round2(row.bal)
+				items[i] = SyncAllItem{
+					AccountID: row.id,
+					Alias:     row.alias,
+					OK:        false,
+					CUBalance: &bal,
+					Status:    row.status,
+					Error:     colab.RedactSecrets(syncErr.Error()),
+				}
+				return
+			}
+			bal := round2(res.Account.CUBalance)
+			items[i] = SyncAllItem{
+				AccountID:        row.id,
+				Alias:            res.Account.Alias,
+				OK:               true,
+				CUBalance:        &bal,
+				Status:           res.Account.Status,
+				SyncedNodesCount: len(res.SyncedNodes),
+				LoggedCUConsumed: res.CCUInfo.LoggedCUConsumed,
+			}
+		}(idx, t)
+	}
+	wg.Wait()
+
+	succeeded, failed, skipped := 0, 0, 0
+	for _, item := range items {
+		switch {
+		case item.Skipped:
+			skipped++
+		case item.OK:
+			succeeded++
+		default:
+			failed++
+		}
+	}
+	return &SyncAllResult{
+		OK:         failed == 0,
+		Mode:       mode,
+		Total:      len(items),
+		Succeeded:  succeeded,
+		Failed:     failed,
+		Skipped:    skipped,
+		DurationMS: time.Since(start).Milliseconds(),
+		Items:      items,
+		Message:    fmt.Sprintf("批量同步完成：共 %d 个账号，成功 %d，跳过 %d，失败 %d", len(items), succeeded, skipped, failed),
+	}, nil
+}
+
+// ListActiveColabAccountIDsForReconcile 筛选仍有运行、预热或游离云端实例的活跃计算账号。
+// 离线演练（simulation）模式恒返回空列表，非 active 账号（frozen/paused/cooldown/expired）严格排除。
+func (s *Service) ListActiveColabAccountIDsForReconcile(ctx context.Context) ([]string, error) {
+	if s.ResolveRuntimeMode(ctx) != core.ModeLive {
+		return []string{}, nil
+	}
+	ids, _, err := s.reconcileSchedule(ctx, 0)
+	return ids, err
+}
+
+// reconcileSchedule 只将到期的账号交给后台；返回距下一账号到期的时间。interval=0 列出所有符合条件的账号。
+func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration) ([]string, time.Duration, error) {
+	now := s.now()
+	// 只需读取近期证据；额外保留一天兼容迁移记录的日期格式和时区。
+	since := now.Add(-interval - 24*time.Hour).UTC().Format("2006-01-02")
+	rows, err := s.store.SQL.QueryContext(ctx, `
+		SELECT a.id, COALESCE(recent.last_checked, '') FROM accounts a
+		LEFT JOIN (
+			SELECT resource, MAX(created_at) AS last_checked FROM audit_logs
+			WHERE created_at >= ? AND ((action = 'account.sync_live' AND status = 'ok')
+				OR (action = 'account.reconcile_failed' AND status = 'error'))
+			GROUP BY resource
+		) recent ON recent.resource = a.id
+		WHERE a.status = 'active' AND a.role IN ('compute', 'hybrid')
+		  AND EXISTS (SELECT 1 FROM pool_nodes p WHERE p.account_id = a.id
+			AND p.source_type = 'colab' AND p.mode = 'live' AND p.status IN ('running', 'warm', 'orphan'))
+		ORDER BY a.id`, since)
+	if err != nil {
+		return nil, interval, err
+	}
+	defer rows.Close()
+
+	ids := make([]string, 0)
+	next := interval
+	for rows.Next() {
+		var id, lastChecked string
+		if err := rows.Scan(&id, &lastChecked); err != nil {
+			return nil, interval, err
+		}
+		if last, ok := parseISOUTC(lastChecked); ok && interval > 0 {
+			if remaining := last.Add(interval).Sub(now); remaining > 0 {
+				next = min(next, remaining)
+				continue
+			}
+		}
+		ids = append(ids, id)
+	}
+	return ids, next, rows.Err()
+}
+
+// ReconcileActiveAccountsOnce 通过 bus.DistLock 互斥执行一轮活跃云端账号账单自动对账。
+func (s *Service) ReconcileActiveAccountsOnce(ctx context.Context) (*ReconcileRunResult, error) {
+	result, _, err := s.runReconcile(ctx, 0)
+	return result, err
+}
+
+func (s *Service) runReconcile(ctx context.Context, interval time.Duration) (*ReconcileRunResult, time.Duration, error) {
+	mode := s.ResolveRuntimeMode(ctx)
+	if mode != core.ModeLive {
+		return &ReconcileRunResult{OK: true, Skipped: true, Mode: string(mode), AccountIDs: []string{}}, interval, nil
+	}
+
+	if s.lock != nil {
+		ttl := s.reconcileInterval
+		if ttl < 30*time.Second {
+			ttl = 30 * time.Second
+		}
+		// 账号逐个同步（单个最长 45 秒），账号多时一轮会超过租期，持有期间自动续租（最长 2 小时）。
+		release, acquired, err := bus.TryLockRenewing(ctx, s.lock, BillingReconcileLockKey, ttl, 2*time.Hour)
+		if err != nil {
+			return nil, interval, fmt.Errorf("获取后台账单对账分布式锁失败: %w", err)
+		}
+		if !acquired {
+			return &ReconcileRunResult{OK: true, Skipped: true, SkippedLocked: true, Mode: string(mode), AccountIDs: []string{}}, interval, nil
+		}
+		defer release()
+	}
+
+	if err := s.cleanupCLIEnvironments(ctx); err != nil {
+		return nil, interval, err
+	}
+	targetIDs, next, err := s.reconcileSchedule(ctx, interval)
+	if err != nil {
+		return nil, interval, err
+	}
+	if len(targetIDs) == 0 {
+		return &ReconcileRunResult{OK: true, Mode: string(mode), AccountIDs: []string{}}, next, nil
+	}
+
+	succeeded, failed := 0, 0
+	for _, aid := range targetIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		callCtx, cancel := context.WithTimeout(ctx, s.perAccountTimeout)
+		_, syncErr := s.SyncAccount(callCtx, aid, "system_billing_reconcile")
+		cancel()
+		if syncErr != nil {
+			if interval > 0 && ctx.Err() == nil {
+				// 后台失败也保留重试间隔，避免服务反复重启时反复请求同一账号。
+				s.writeAuditLog(ctx, "system_billing_reconcile", "account.reconcile_failed", aid, "error", "后台云端对账失败，将在下个周期重试", nil)
+			}
+			failed++
+			slog.Warn("后台定时账单对账同步账号失败已跳过", "account_id", aid, "error", colab.RedactSecrets(syncErr.Error()))
+		} else {
+			succeeded++
+		}
+	}
+	return &ReconcileRunResult{
+		OK:         failed == 0,
+		Mode:       string(mode),
+		Checked:    len(targetIDs),
+		Succeeded:  succeeded,
+		Failed:     failed,
+		AccountIDs: targetIDs,
+	}, next, nil
+}
+
+func (s *Service) resolveReconcileInterval(ctx context.Context) time.Duration {
+	fallback := s.reconcileInterval
+	if fallback <= 0 {
+		fallback = DefaultBillingReconcileInterval
+	}
+	if s.store != nil && s.store.SQL != nil {
+		var raw string
+		if err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'billing_reconcile_interval_seconds'`).Scan(&raw); err == nil {
+			var sec int
+			if json.Unmarshal([]byte(raw), &sec) == nil && sec >= 60 && sec <= 86400 {
+				return time.Duration(sec) * time.Second
+			}
+		}
+	}
+	return fallback
+}
+
+// StartBillingReconciler 启动基于 bus.DistLock 的后台定时自动对账协程（支持热读取系统设置的对账周期，ctx 取消即优雅退出）。
+func (s *Service) StartBillingReconciler(ctx context.Context) {
+	slog.Info("谷歌官方账单定时自动对账协程已启动", "interval_seconds", s.resolveReconcileInterval(ctx).Seconds())
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		interval := s.resolveReconcileInterval(ctx)
+		started := time.Now()
+		_, next, err := s.runReconcile(ctx, interval)
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("后台定时账单对账执行异常，将在下个周期重试", "error", colab.RedactSecrets(err.Error()))
+		}
+		waitDur := max(0, next-time.Since(started))
+		// 单次休眠上限 60 秒以便及时感知系统设置里的对账周期热变更。
+		if waitDur > 60*time.Second {
+			waitDur = 60 * time.Second
+		}
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			slog.Info("谷歌官方账单定时自动对账协程已收到停止信号并优雅退出")
+			return
+		case <-timer.C:
+		}
+	}
+}

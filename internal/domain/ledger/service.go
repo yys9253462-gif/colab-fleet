@@ -1,0 +1,599 @@
+// 本文件实现算力账单聚合统计（今日已耗、近 30 天连续每日曲线、live/simulation 分口径）、流水查询与审计日志检索。
+package ledger
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+)
+
+const ledgerBalanceReportedSQL = `NOT EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
+  AND NOT EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id AND e.balance_synced=0)`
+
+// BillablePoolNodeSQL 筛选当前仍按计算单元计费的云端节点，调用方另按运行模式限定范围。
+const BillablePoolNodeSQL = `source_type = 'colab' AND status IN ('running', 'warm', 'orphan') AND cu_per_hour > 0`
+
+// Service 承载账单统计、审计日志、系统设置、新手向导、就绪体检与脱敏备份恢复业务。
+type Service struct {
+	store             *db.Store
+	vault             *core.Vault
+	settings          core.Settings
+	nowFunc           func() time.Time
+	customNow         bool
+	lockoutCounterFn        func() int
+	allowPrivateHooks       bool
+	webhookResolver         proxycore.DNSResolver
+	onGatewayConfigRestored func()
+
+	preflightMu    sync.Mutex
+	preflightCache map[string]preflightCacheEntry
+}
+
+// SetOnGatewayConfigRestored 注册配置快照恢复网关策略后的缓存失效回调（供应用层接通 gateway.InvalidateConfigCache）。
+func (s *Service) SetOnGatewayConfigRestored(fn func()) {
+	s.onGatewayConfigRestored = fn
+}
+
+// SetLockoutCounter 注入当前活跃防爆破锁定来源计数回调（供 /api/system/preflight 使用）。
+func (s *Service) SetLockoutCounter(fn func() int) {
+	s.lockoutCounterFn = fn
+}
+
+// SetAllowPrivateWebhooksForTest 仅用于离线单元测试放行本机 httptest 回调地址。
+func (s *Service) SetAllowPrivateWebhooksForTest(allow bool) {
+	s.allowPrivateHooks = allow
+}
+
+// SetWebhookDNSResolverForTest 仅用于离线单元测试注入自定义 DNS 解析器验证 Webhook Pinned IP 与防重绑定。
+func (s *Service) SetWebhookDNSResolverForTest(r proxycore.DNSResolver) {
+	s.webhookResolver = r
+}
+
+// NewService 创建账单与系统治理领域服务。
+func NewService(store *db.Store, vault *core.Vault, settings core.Settings) *Service {
+	if settings.Mode == "" {
+		settings.Mode = core.ModeLive
+	}
+	return &Service{
+		store:    store,
+		vault:    vault,
+		settings: settings,
+		nowFunc:  func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// SetNowFunc 注入自定义时钟供单元测试精确校验跨天与 30 天曲线补零逻辑。
+func (s *Service) SetNowFunc(fn func() time.Time) {
+	if fn != nil {
+		s.nowFunc = fn
+		s.customNow = true
+		s.InvalidatePreflightCache()
+	}
+}
+
+func (s *Service) nowUTC() time.Time {
+	if s.nowFunc != nil {
+		return s.nowFunc().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (s *Service) nowISO() string {
+	return s.nowUTC().Format("2006-01-02T15:04:05Z")
+}
+
+func (s *Service) resolveMode(ctx context.Context, requested string) string {
+	clean := strings.ToLower(strings.TrimSpace(requested))
+	if clean == string(core.ModeLive) || clean == string(core.ModeSimulation) {
+		return clean
+	}
+	return string(core.ResolveRuntimeMode(ctx, s.store.Reader(), s.settings.Mode))
+}
+
+// GetSummary 聚合指定口径（默认当前模式）的今日已耗、近 N 天连续每日曲线（默认 30 天）、总消耗与双口径对照。
+func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (LedgerSummaryOut, error) {
+	if days <= 0 {
+		days = 30
+	}
+	if days > 90 {
+		days = 90
+	}
+	mode := s.resolveMode(ctx, modeParam)
+	now := s.nowUTC()
+	todayPrefix := now.Format("2006-01-02")
+	startDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -(days - 1))
+	startISO := startDay.Format("2006-01-02T15:04:05Z")
+
+	out := LedgerSummaryOut{
+		Mode:       mode,
+		Days:       days,
+		DailyCurve: make([]DailyCurvePoint, 0, days),
+		ByAccount:  make([]AccountSpendStat, 0),
+		ByGPU:      make([]GPUSpendStat, 0),
+		CheckedAt:  now.Format("2006-01-02T15:04:05Z"),
+	}
+
+	// 1. 严格分口径统计 live 与 simulation 各自历史总消耗（排除手动余额校准调节项，绝不混算）。
+	reader := s.store.Reader()
+	err := querySummaryRows(
+		ctx,
+		reader,
+		`SELECT mode, COALESCE(SUM(cu_consumed), 0.0) FROM ledger_records WHERE balance_adjustment_cu = 0 GROUP BY mode`,
+		func(rows *sql.Rows) error {
+			var m string
+			var sumCU float64
+			if err := rows.Scan(&m, &sumCU); err != nil {
+				return err
+			}
+			switch m {
+			case string(core.ModeLive):
+				out.LiveTotalCU = RoundFloat(sumCU, 4)
+			case string(core.ModeSimulation):
+				out.SimulationTotalCU = RoundFloat(sumCU, 4)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("汇总分口径总消耗失败: %w", err)
+	}
+
+	if mode == string(core.ModeSimulation) {
+		out.TotalConsumedCU = out.SimulationTotalCU
+	} else {
+		out.TotalConsumedCU = out.LiveTotalCU
+	}
+
+	// 2. 统计今日已耗与近 N 天每日消耗（连续自然日空日自动补零）。
+	dayMap := make(map[string]DailyCurvePoint, days)
+	err = querySummaryRows(
+		ctx,
+		reader,
+		`SELECT substr(created_at, 1, 10) AS day_key,
+		        COALESCE(SUM(cu_consumed), 0.0),
+		        COALESCE(SUM(duration_minutes), 0.0),
+		        COUNT(1)
+		 FROM ledger_records
+		 WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0
+		 GROUP BY day_key
+		 ORDER BY day_key ASC`,
+		func(rows *sql.Rows) error {
+			var pt DailyCurvePoint
+			if err := rows.Scan(&pt.Date, &pt.ConsumedCU, &pt.DurationMinutes, &pt.RecordsCount); err != nil {
+				return err
+			}
+			pt.ConsumedCU = RoundFloat(pt.ConsumedCU, 4)
+			pt.DurationMinutes = RoundFloat(pt.DurationMinutes, 2)
+			dayMap[pt.Date] = pt
+			return nil
+		}, mode, startISO,
+	)
+	if err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("查询每日账单曲线失败: %w", err)
+	}
+
+	for i := 0; i < days; i++ {
+		dKey := startDay.AddDate(0, 0, i).Format("2006-01-02")
+		if pt, ok := dayMap[dKey]; ok {
+			out.DailyCurve = append(out.DailyCurve, pt)
+			out.WindowConsumedCU = RoundFloat(out.WindowConsumedCU+pt.ConsumedCU, 4)
+			if dKey == todayPrefix {
+				out.TodayConsumedCU = pt.ConsumedCU
+			}
+		} else {
+			out.DailyCurve = append(out.DailyCurve, DailyCurvePoint{Date: dKey})
+		}
+	}
+
+	// 3. 按账号与按显卡分布（近 N 天窗口，按当前口径隔离）。
+	err = querySummaryRows(
+		ctx,
+		reader,
+		`SELECT COALESCE(account_id, ''), COALESCE(account_alias, ''), COALESCE(SUM(cu_consumed), 0.0), COUNT(1)
+		 FROM ledger_records
+		 WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0
+		 GROUP BY COALESCE(account_id, ''), COALESCE(account_alias, '')
+		 ORDER BY SUM(cu_consumed) DESC`,
+		func(rows *sql.Rows) error {
+			var st AccountSpendStat
+			if err := rows.Scan(&st.AccountID, &st.AccountAlias, &st.ConsumedCU, &st.RecordsCount); err != nil {
+				return err
+			}
+			st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
+			out.ByAccount = append(out.ByAccount, st)
+			return nil
+		}, mode, startISO,
+	)
+	if err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("查询账号消耗分布失败: %w", err)
+	}
+
+	err = querySummaryRows(
+		ctx,
+		reader,
+		`SELECT gpu_type, COALESCE(SUM(cu_consumed), 0.0), COALESCE(SUM(duration_minutes), 0.0), COUNT(1)
+		 FROM ledger_records
+		 WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0
+		 GROUP BY gpu_type
+		 ORDER BY SUM(cu_consumed) DESC`,
+		func(rows *sql.Rows) error {
+			var st GPUSpendStat
+			if err := rows.Scan(&st.GPUType, &st.ConsumedCU, &st.DurationMinutes, &st.RecordsCount); err != nil {
+				return err
+			}
+			st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
+			st.DurationMinutes = RoundFloat(st.DurationMinutes, 2)
+			out.ByGPU = append(out.ByGPU, st)
+			return nil
+		}, mode, startISO,
+	)
+	if err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
+	}
+
+	// 4. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源）。
+	nowISO := now.Format("2006-01-02T15:04:05Z")
+	var totalPoolCU, dispatchableCU float64
+	if err := reader.QueryRowContext(
+		ctx,
+		`SELECT
+		     COALESCE(SUM(eff_cu), 0.0),
+		     COALESCE(SUM(CASE WHEN role IN ('compute', 'hybrid') THEN eff_cu ELSE 0.0 END), 0.0)
+		 FROM (
+		     SELECT role,
+		            CASE
+		              WHEN EXISTS (SELECT 1 FROM cu_batches b WHERE b.account_id = accounts.id)
+		              THEN COALESCE((SELECT SUM(b.remaining_cu) FROM cu_batches b WHERE b.account_id = accounts.id AND b.remaining_cu > 0 AND b.expires_at > ?), 0.0)
+		              ELSE CASE WHEN accounts.cu_balance > 0 THEN accounts.cu_balance ELSE 0.0 END
+		            END AS eff_cu
+		     FROM accounts
+		     WHERE status NOT IN ('frozen', 'paused', 'disabled', 'expired') AND `+ledgerBalanceReportedSQL+`
+		 ) AS active_accounts`,
+		nowISO,
+	).Scan(&totalPoolCU, &dispatchableCU); err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("查询全池有效算力余额失败: %w", err)
+	}
+	// 保留四位小数精度，彻底避免 0.001 CU 等合法微额余额被提前两位舍入抹零误判耗尽。
+	out.TotalCUBalance = RoundFloat(totalPoolCU, 4)
+	out.TotalCURemaining = out.TotalCUBalance
+	out.DispatchableCURemaining = RoundFloat(dispatchableCU, 4)
+
+	var rawBurnRate float64
+	if err := reader.QueryRowContext(
+		ctx,
+		`SELECT COALESCE(SUM(cu_per_hour), 0.0)
+		 FROM pool_nodes
+		 WHERE mode = ? AND `+BillablePoolNodeSQL,
+		mode,
+	).Scan(&rawBurnRate); err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("查询当前活跃显卡燃速失败: %w", err)
+	}
+	out.ActiveBurnRatePerHour = RoundFloat(rawBurnRate, 4)
+	out.EstimatedRunwayHours = EstimateRunwayHours(dispatchableCU, rawBurnRate)
+	return out, nil
+}
+
+func querySummaryRows(ctx context.Context, reader *sql.DB, query string, visit func(*sql.Rows) error, args ...any) error {
+	rows, err := reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := visit(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// EstimateRunwayHours 以可调度余额和当前节点燃速计算续航，微额正余额至少显示 0.0001 小时。
+func EstimateRunwayHours(dispatchableCU, rawBurnRate float64) *float64 {
+	if rawBurnRate <= 0 {
+		return nil
+	}
+	hours := 0.0
+	if dispatchableCU > 0 {
+		rawHours := dispatchableCU / rawBurnRate
+		if rawHours >= 0.1 {
+			hours = RoundFloat(rawHours, 1)
+		} else {
+			hours = max(0.0001, RoundFloat(rawHours, 4))
+		}
+	}
+	return &hours
+}
+
+// ListRecords 按模式、账号、显卡与近 N 天条件分页查询算力消耗账单流水（公开接口单页上限 500 条）。
+func (s *Service) ListRecords(
+	ctx context.Context,
+	modeParam, accountID, gpuType string,
+	days, limit, offset int,
+) ([]LedgerRecordOut, int, error) {
+	return s.listRecordsWithMaxLimit(ctx, modeParam, accountID, gpuType, days, limit, offset, 500)
+}
+
+func (s *Service) listRecordsWithMaxLimit(
+	ctx context.Context,
+	modeParam, accountID, gpuType string,
+	days, limit, offset, maxLimit int,
+) ([]LedgerRecordOut, int, error) {
+	mode := s.resolveMode(ctx, modeParam)
+	if maxLimit <= 0 {
+		maxLimit = 500
+	}
+	if limit <= 0 || limit > maxLimit {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	where := []string{"mode = ?"}
+	args := []any{mode}
+	if c := strings.TrimSpace(accountID); c != "" {
+		where = append(where, "account_id = ?")
+		args = append(args, c)
+	}
+	if c := strings.TrimSpace(gpuType); c != "" {
+		where = append(where, "gpu_type = ?")
+		args = append(args, c)
+	}
+	if days > 0 {
+		since := s.nowUTC().AddDate(0, 0, -days).Format("2006-01-02T15:04:05Z")
+		where = append(where, "created_at >= ?")
+		args = append(args, since)
+	}
+	whereClause := "WHERE " + strings.Join(where, " AND ")
+
+	var total int
+	reader := s.store.Reader()
+	if err := reader.QueryRowContext(ctx, "SELECT COUNT(1) FROM ledger_records "+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	qArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := reader.QueryContext(
+		ctx,
+		`SELECT id, account_id, account_alias, node_id, gpu_type,
+		        duration_minutes, cu_consumed, balance_adjustment_cu, mode, note, created_at
+		 FROM ledger_records `+whereClause+`
+		 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+		qArgs...,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	items := make([]LedgerRecordOut, 0)
+	for rows.Next() {
+		var (
+			r             LedgerRecordOut
+			accID, nodeID sql.NullString
+		)
+		if scanErr := rows.Scan(&r.ID, &accID, &r.AccountAlias, &nodeID, &r.GPUType,
+			&r.DurationMinutes, &r.CUConsumed, &r.BalanceAdjustmentCU, &r.Mode, &r.Note, &r.CreatedAt); scanErr != nil {
+			return nil, 0, scanErr
+		}
+		if accID.Valid && accID.String != "" {
+			v := accID.String
+			r.AccountID = &v
+		}
+		if nodeID.Valid && nodeID.String != "" {
+			v := nodeID.String
+			r.NodeID = &v
+		}
+		items = append(items, r)
+	}
+	return items, total, rows.Err()
+}
+
+// ExportRecordsCSV 导出符合筛选条件的算力账单明细为带 UTF-8 BOM 的安全 CSV 字节流（防电子表格公式注入，上限 5000 条）。
+func (s *Service) ExportRecordsCSV(ctx context.Context, modeParam, accountID, gpuType string, days int) ([]byte, string, error) {
+	items, _, err := s.listRecordsWithMaxLimit(ctx, modeParam, accountID, gpuType, days, 5000, 0, 5000)
+	if err != nil {
+		return nil, "", err
+	}
+	var buf bytes.Buffer
+	// 写入 UTF-8 BOM，确保 Excel 直接双击打开中文零乱码。
+	buf.Write([]byte{0xEF, 0xBB, 0xBF})
+	w := csv.NewWriter(&buf)
+	_ = w.Write([]string{"流水编号", "入账时间(UTC)", "所属账号", "显卡档位", "计费时长(分钟)", "消耗计算单元(CU)", "余额校准调整(CU)", "运行口径", "备注"})
+	for _, r := range items {
+		alias := r.AccountAlias
+		if alias == "" && r.AccountID != nil {
+			alias = *r.AccountID
+		}
+		_ = w.Write([]string{
+			sanitizeCSVCell(r.ID),
+			sanitizeCSVCell(r.CreatedAt),
+			sanitizeCSVCell(alias),
+			sanitizeCSVCell(r.GPUType),
+			fmt.Sprintf("%.2f", r.DurationMinutes),
+			fmt.Sprintf("%.4f", r.CUConsumed),
+			fmt.Sprintf("%.4f", r.BalanceAdjustmentCU),
+			sanitizeCSVCell(r.Mode),
+			sanitizeCSVCell(r.Note),
+		})
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return nil, "", err
+	}
+	filename := fmt.Sprintf("colab-nexus-ledger-%s.csv", s.nowUTC().Format("20060102"))
+	return buf.Bytes(), filename, nil
+}
+
+func sanitizeCSVCell(v string) string {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return ""
+	}
+	switch trimmed[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + trimmed
+	default:
+		return trimmed
+	}
+}
+
+const (
+	// liveBalanceSyncNotePrefix 与 pool.LiveBalanceSyncLedgerNotePrefix 保持一致（避免 ledger 反向依赖 pool）。
+	liveBalanceSyncNotePrefix = "谷歌官方账单余额同步实扣"
+	// settlementDedupWindow 与 pool 停机结算的最长回看窗口一致。
+	settlementDedupWindow = 72 * time.Hour
+)
+
+// PruneRecords 按保留天数清理过旧的历史账单流水（支持按口径仅清理演练模式记录）。
+func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam, actor string) (int64, error) {
+	if olderThanDays < 0 || olderThanDays > 3650 {
+		return 0, fmt.Errorf("%w: 保留天数必须在 0 至 3650 天之间", ErrInvalidLedgerInput)
+	}
+	cutoff := s.nowUTC().AddDate(0, 0, -olderThanDays).Format("2006-01-02T15:04:05Z")
+	cleanMode := strings.ToLower(strings.TrimSpace(modeParam))
+	if cleanMode != "" && cleanMode != string(core.ModeLive) && cleanMode != string(core.ModeSimulation) {
+		return 0, fmt.Errorf("%w: 运行口径仅允许 live、simulation 或留空", ErrInvalidLedgerInput)
+	}
+
+	// 停机结算依赖近 72 小时内的官方余额同步实扣流水与余额校准记录去重，清理时必须保留，否则停机会按全额估算重复扣费。
+	settleGuard := s.nowUTC().Add(-settlementDedupWindow).Format("2006-01-02T15:04:05Z")
+	const keepSettlementRefs = ` AND NOT (mode = 'live' AND created_at > ? AND (note LIKE ? OR balance_adjustment_cu <> 0))`
+	var deleted int64
+	err := db.RunWithRetry(ctx, 5, func() error {
+		var (
+			res sql.Result
+			e   error
+		)
+		if cleanMode != "" {
+			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE mode = ? AND created_at <= ?`+keepSettlementRefs,
+				cleanMode, cutoff, settleGuard, liveBalanceSyncNotePrefix+"%")
+		} else {
+			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE created_at <= ?`+keepSettlementRefs,
+				cutoff, settleGuard, liveBalanceSyncNotePrefix+"%")
+		}
+		if e != nil {
+			return e
+		}
+		deleted, _ = res.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("清理历史账单流水失败: %w", err)
+	}
+	s.writeAudit(ctx, actor, "ledger.records_pruned", "ledger_records", "ok",
+		fmt.Sprintf("已清理 %d 天前的历史账单流水 %d 条（口径：%s）", olderThanDays, deleted, cleanMode),
+		map[string]any{"older_than_days": olderThanDays, "mode": cleanMode, "deleted_count": deleted})
+	return deleted, nil
+}
+
+// ListAuditLogs 分页倒序检索系统安全与操作审计日志。
+func (s *Service) ListAuditLogs(
+	ctx context.Context,
+	action, actor, statusFilter string,
+	days, limit, offset int,
+) ([]AuditLogOut, int, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	where := make([]string, 0, 4)
+	args := make([]any, 0, 6)
+	if c := strings.TrimSpace(action); c != "" {
+		where = append(where, `LOWER(action) LIKE LOWER(?) ESCAPE '\'`)
+		args = append(args, "%"+escapeLikePattern(c)+"%")
+	}
+	if c := strings.TrimSpace(actor); c != "" {
+		where = append(where, "actor = ?")
+		args = append(args, c)
+	}
+	if c := strings.TrimSpace(statusFilter); c != "" {
+		where = append(where, "status = ?")
+		args = append(args, c)
+	}
+	if days > 0 {
+		since := s.nowUTC().AddDate(0, 0, -days).Format("2006-01-02T15:04:05Z")
+		where = append(where, "created_at >= ?")
+		args = append(args, since)
+	}
+
+	whereClause := ""
+	if len(where) > 0 {
+		whereClause = "WHERE " + strings.Join(where, " AND ")
+	}
+
+	var total int
+	reader := s.store.Reader()
+	if err := reader.QueryRowContext(ctx, "SELECT COUNT(1) FROM audit_logs "+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	qArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := reader.QueryContext(
+		ctx,
+		`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
+		 FROM audit_logs `+whereClause+`
+		 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+		qArgs...,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	items := make([]AuditLogOut, 0)
+	for rows.Next() {
+		var (
+			a       AuditLogOut
+			metaRaw string
+		)
+		if scanErr := rows.Scan(&a.ID, &a.Actor, &a.Action, &a.Resource, &a.Status, &a.Detail, &metaRaw, &a.CreatedAt); scanErr != nil {
+			return nil, 0, scanErr
+		}
+		a.Metadata = make(map[string]any)
+		_ = json.Unmarshal([]byte(metaRaw), &a.Metadata)
+		items = append(items, a)
+	}
+	return items, total, rows.Err()
+}
+
+func (s *Service) writeAudit(ctx context.Context, actor, action, resource, status, detail string, meta map[string]any) {
+	if actor == "" {
+		actor = "admin"
+	}
+	if status == "" {
+		status = "ok"
+	}
+	metaRaw := "{}"
+	if meta != nil {
+		if b, err := json.Marshal(meta); err == nil {
+			metaRaw = string(b)
+		}
+	}
+	_, _ = s.store.SQL.ExecContext(
+		ctx,
+		`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, metaRaw, s.nowISO(),
+	)
+}
+
+// escapeLikePattern 转义模糊匹配通配符（反斜杠、百分号与下划线），防止用户搜索词被当作 SQL 通配符扩大范围。
+func escapeLikePattern(raw string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(raw)
+}

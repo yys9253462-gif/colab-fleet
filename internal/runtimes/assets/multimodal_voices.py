@@ -1,0 +1,134 @@
+# 「我的音色」：参考录音克隆与训练音色（VoxCPM2 LoRA、OmniVoice 适配器、Qwen3-TTS 训练模型）按请求切换。
+# 本文件拼接在 multimodal_server.py 之前，共用其全局变量与导入。
+
+
+def _reference_wav_path(req: _AudReq) -> Optional[str]:
+    """把请求携带的参考录音写入私有缓存文件（按内容哈希复用），返回文件路径；无参考录音返回 None。"""
+    raw_b64 = (req.reference_audio_b64 or "").strip()
+    if not raw_b64:
+        return None
+    import hashlib
+
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=422, detail="参考录音不是有效的 base64")
+    if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
+        raise HTTPException(status_code=422, detail="参考录音必须是 WAV")
+    cache_dir = Path(tempfile.gettempdir()) / "nexus_voice_refs"
+    cache_dir.mkdir(mode=0o700, exist_ok=True)
+    path = cache_dir / (hashlib.sha256(raw).hexdigest()[:32] + ".wav")
+    if not path.is_file():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, path)
+    return str(path)
+
+
+def _require_clone_kwargs(fn: Any, kw: Dict[str, Any], required: List[str], model_label: str) -> Dict[str, Any]:
+    """过滤掉函数不认识的参数；若克隆所需参数被过滤掉则明确报错，绝不悄悄退回默认音色。"""
+    filtered = _filter_kwargs_for_callable(fn, kw)
+    if not any(k in filtered for k in required):
+        raise HTTPException(status_code=422, detail=f"当前安装的 {model_label} 版本不支持参考录音克隆，请重新部署以更新依赖")
+    return filtered
+
+
+def _apply_voxcpm_lora(pipe: Any, lora_id: Optional[str]) -> None:
+    """按请求切换 VoxCPM2 训练音色；未指定时关闭 LoRA 回到原始模型。调用方已持有显卡锁。"""
+    global _VOXCPM_LORA_CURRENT
+    lid = (lora_id or "").strip()
+    if not lid:
+        if _VOXCPM_LORA_READY and _VOXCPM_LORA_CURRENT:
+            pipe.set_lora_enabled(False)
+        return
+    if not _VOXCPM_LORA_READY:
+        raise HTTPException(status_code=422, detail="当前 VoxCPM 版本不支持训练音色，请重新部署 VoxCPM2")
+    lora_dir = Path(VOICE_LORA_DIR) / lid
+    if not (lora_dir / "lora_weights.safetensors").is_file():
+        raise HTTPException(status_code=409, detail="lora_missing")
+    if _VOXCPM_LORA_CURRENT != lid:
+        if _VOXCPM_LORA_CURRENT:
+            pipe.unload_lora()
+        _VOXCPM_LORA_CURRENT = ""
+        loaded = pipe.load_lora(str(lora_dir))
+        if isinstance(loaded, tuple) and loaded and not loaded[0]:
+            raise HTTPException(status_code=422, detail="训练音色文件与模型结构不匹配")
+        _VOXCPM_LORA_CURRENT = lid
+    pipe.set_lora_enabled(True)
+
+
+def _trained_dir(lora_id: str, weight_file: str) -> Path:
+    d = Path(VOICE_LORA_DIR) / lora_id
+    if not (d / weight_file).is_file():
+        raise HTTPException(status_code=409, detail="lora_missing")
+    return d
+
+
+def _omnivoice_adapter(pipe: Any, lora_id: Optional[str]) -> Any:
+    """返回包裹本次合成的上下文：指定训练音色时启用对应适配器，否则临时关闭全部适配器。"""
+    global _OMNI_PEFT
+    import contextlib
+
+    lid = (lora_id or "").strip()
+    if not lid:
+        return _OMNI_PEFT.disable_adapter() if _OMNI_PEFT is not None else contextlib.nullcontext()
+    d = _trained_dir(lid, "adapter_model.safetensors")
+    try:
+        from peft import PeftModel
+    except Exception:
+        raise HTTPException(status_code=422, detail="这张卡的 OmniVoice 环境缺少 peft，请重新部署 OmniVoice 后再使用训练音色")
+    if _OMNI_PEFT is None:
+        _OMNI_PEFT = PeftModel.from_pretrained(pipe, str(d), adapter_name=lid)
+        _OMNI_ADAPTERS.append(lid)
+    elif lid not in _OMNI_ADAPTERS:
+        _OMNI_PEFT.load_adapter(str(d), adapter_name=lid)
+        _OMNI_ADAPTERS.append(lid)
+    _OMNI_PEFT.set_adapter(lid)
+    while len(_OMNI_ADAPTERS) > 3:
+        old = _OMNI_ADAPTERS.pop(0)
+        if old != lid:
+            _OMNI_PEFT.delete_adapter(old)
+    _OMNI_ADAPTERS.remove(lid)
+    _OMNI_ADAPTERS.append(lid)
+    return contextlib.nullcontext()
+
+
+def _qwen_trained_pipe(lora_id: str) -> Any:
+    """加载 Qwen3-TTS 训练出的完整模型（辅助文件复用当前部署的同系列模型）。"""
+    if lora_id in _QWEN_TRAINED:
+        pipe = _QWEN_TRAINED.pop(lora_id)
+        _QWEN_TRAINED[lora_id] = pipe
+        return pipe
+    d = _trained_dir(lora_id, "model.safetensors")
+    if not (d / "config.json").is_file():
+        raise HTTPException(status_code=409, detail="lora_missing")
+    base = Path(MODEL_DIR)
+    for name in ("vocab.json", "merges.txt", "tokenizer_config.json", "preprocessor_config.json", "generation_config.json", "speech_tokenizer"):
+        src, dst = base / name, d / name
+        if src.exists() and not dst.exists():
+            try:
+                dst.symlink_to(src)
+            except OSError:
+                import shutil
+
+                shutil.copytree(src, dst) if src.is_dir() else shutil.copy2(src, dst)
+    while len(_QWEN_TRAINED) >= 2:
+        _QWEN_TRAINED.pop(next(iter(_QWEN_TRAINED)))
+        import gc
+
+        gc.collect()
+        try:
+            import torch
+
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+    import torch
+    from qwen_tts import Qwen3TTSModel
+
+    try:
+        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map="cuda:0", dtype=_pick_torch_dtype(), attn_implementation="sdpa")
+    except TypeError:
+        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map="cuda:0", dtype=_pick_torch_dtype())
+    _QWEN_TRAINED[lora_id] = pipe
+    return pipe

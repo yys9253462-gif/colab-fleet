@@ -1,0 +1,231 @@
+<script setup lang="ts">
+import { computed } from "vue";
+import { useRouter } from "vue-router";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { Activity, Compass, Globe, Moon, SlidersHorizontal, Sun } from "lucide-vue-next";
+import { apiFetch } from "@/shared/api/client";
+import type { components } from "@/shared/api/schema.generated";
+import StatusBadge from "@/shared/components/StatusBadge.vue";
+import { useAuthStore } from "@/shared/stores/authStore";
+import { useUiStore, FONT_SCALE_PRESETS } from "@/shared/stores/uiStore";
+import SettingsDraftForm from "./SettingsDraftForm.vue";
+import { useSettingsDraft } from "./useSettingsDraft";
+
+const { form } = useSettingsDraft();
+const router = useRouter();
+const ui = useUiStore();
+const auth = useAuthStore();
+const queryClient = useQueryClient();
+const preflightQuery = useQuery({
+  queryKey: ["system-preflight"],
+  queryFn: () => apiFetch<components["schemas"]["PreflightReportOut"]>("/api/system/preflight"),
+  staleTime: 30_000
+});
+
+const preflightScore = computed(() => {
+  const raw = preflightQuery.data.value?.ready_score;
+  return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : null;
+});
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "--";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+}
+
+const restoreOnboardingMutation = useMutation({
+  mutationFn: () =>
+    apiFetch("/api/settings/onboarding", {
+      method: "PATCH",
+      body: { dismissed: false }
+    }),
+  onSuccess: () => {
+    void queryClient.invalidateQueries({ queryKey: ["settings-onboarding"] });
+    ui.notify("success", "已重新开启新手引导进度条", "前往「算力总览」即可再次查看四步引导");
+  },
+  onError: (err) => {
+    ui.notify("error", "恢复新手引导失败", err instanceof Error ? err.message : "请稍后重试");
+  }
+});
+</script>
+
+<template>
+  <div class="space-y-4">
+    <SettingsDraftForm title="站点设置">
+      <label class="block space-y-1 text-xs text-nexus-muted">
+        <span>控制台站点名称</span>
+        <input v-model="form.site_title" type="text" maxlength="40" placeholder="例如：星穹算力台" class="nexus-input" />
+      </label>
+      <label class="flex cursor-pointer items-center gap-2.5 text-xs text-nexus-text">
+        <input
+          v-model="form.privacy_mask_default"
+          type="checkbox"
+          class="h-4 w-4 rounded accent-blue-600"
+        />
+        默认开启录屏与演示隐私打码（自动脱敏展示邮箱、账号别名、节点地址、代理与回调链接）
+      </label>
+    </SettingsDraftForm>
+
+    <section class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+      <div class="flex items-center gap-2">
+        <SlidersHorizontal class="h-4 w-4 text-blue-500" />
+        <span class="font-semibold text-nexus-text">外观、字号与排版密度</span>
+      </div>
+      <div class="flex flex-wrap items-center gap-2.5">
+        <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5">
+          <button
+            type="button"
+            class="rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :class="
+              ui.density === 'comfortable'
+                ? 'bg-nexus-surface text-nexus-text shadow-sm'
+                : 'text-nexus-muted hover:text-nexus-text'
+            "
+            @click="ui.density = 'comfortable'"
+          >
+            舒适标准
+          </button>
+          <button
+            type="button"
+            class="rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :class="
+              ui.density === 'compact'
+                ? 'bg-nexus-surface text-nexus-text shadow-sm'
+                : 'text-nexus-muted hover:text-nexus-text'
+            "
+            @click="ui.density = 'compact'"
+          >
+            高密紧凑
+          </button>
+        </div>
+        <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :class="
+              !ui.darkMode
+                ? 'bg-nexus-surface text-nexus-text shadow-sm'
+                : 'text-nexus-muted hover:text-nexus-text'
+            "
+            @click="ui.darkMode = false"
+          >
+            <Sun class="h-3.5 w-3.5 text-amber-500" />
+            云瓷浅色
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :class="
+              ui.darkMode
+                ? 'bg-nexus-surface text-nexus-text shadow-sm'
+                : 'text-nexus-muted hover:text-nexus-text'
+            "
+            @click="ui.darkMode = true"
+          >
+            <Moon class="h-3.5 w-3.5 text-indigo-400" />
+            黑曜石
+          </button>
+        </div>
+        <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5">
+          <button
+            v-for="preset in FONT_SCALE_PRESETS"
+            :key="preset.value"
+            type="button"
+            :title="preset.desc"
+            class="num-tabular rounded-lg px-2 py-1 text-[11px] font-medium transition"
+            :class="
+              ui.fontScale === preset.value
+                ? 'bg-nexus-surface text-blue-600 shadow-sm dark:text-blue-400'
+                : 'text-nexus-muted hover:text-nexus-text'
+            "
+            @click="ui.setFontScale(preset.value)"
+          >
+            {{ preset.value }}%
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section class="nexus-card flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5">
+      <div class="flex min-w-0 items-center gap-3.5">
+        <div
+          class="num-tabular flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border text-base font-bold"
+          :class="
+            preflightScore === null
+              ? 'border-nexus-border bg-nexus-elevated text-nexus-muted'
+              : preflightScore >= 85
+                ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-300'
+                : preflightScore >= 60
+                  ? 'border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                  : 'border-rose-500/40 bg-rose-500/12 text-rose-600 dark:text-rose-300'
+          "
+        >
+          {{ preflightScore ?? "--" }}
+        </div>
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h3 class="text-sm font-semibold text-nexus-text">关于与运行状态</h3>
+            <StatusBadge
+              :label="
+                preflightScore === null
+                  ? (preflightQuery.isError.value ? '读取失败' : '读取中')
+                  : preflightScore >= 85
+                    ? '基线优秀'
+                    : preflightScore >= 60
+                      ? '建议关注'
+                      : '存在隐患'
+              "
+              :tone="
+                preflightScore === null
+                  ? 'neutral'
+                  : preflightScore >= 85
+                    ? 'success'
+                    : preflightScore >= 60
+                      ? 'warning'
+                      : 'danger'
+              "
+              size="xs"
+              dot
+            />
+          </div>
+          <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted">
+            <span v-if="auth.version">版本：{{ auth.version }}</span>
+            <span>本地库体积：{{ formatBytes(preflightQuery.data.value?.db_size_bytes) }}</span>
+            <span>活跃会话：{{ preflightQuery.data.value?.active_sessions_count ?? "--" }} 台</span>
+            <span>锁定来源：{{ preflightQuery.data.value?.locked_sources_count ?? "--" }} 个</span>
+            <button
+              v-if="(preflightQuery.data.value?.expiring_soon_cu ?? 0) > 0"
+              type="button"
+              class="num-tabular inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/12 px-2 py-[1px] font-medium text-amber-800 transition hover:bg-amber-500/20 dark:text-amber-300"
+              title="点击查看 14 天内额度即将到期的账号"
+              @click="router.push('/accounts?filter=expiring')"
+            >
+              临期算力：{{ preflightQuery.data.value?.expiring_soon_cu?.toFixed(1) }} 计算单元 →
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <button type="button" class="nexus-btn-secondary py-1.5" @click="ui.openReverseProxyBuilder()">
+          <Globe class="h-3.5 w-3.5 text-indigo-500" />
+          反代配置器
+        </button>
+        <button
+          type="button"
+          :disabled="restoreOnboardingMutation.isPending.value"
+          class="nexus-btn-secondary py-2"
+          @click="restoreOnboardingMutation.mutate()"
+        >
+          <Compass class="h-3.5 w-3.5 text-blue-500" />
+          {{ restoreOnboardingMutation.isPending.value ? "恢复中..." : "重新展示新手引导进度条" }}
+        </button>
+
+        <button type="button" class="nexus-btn-primary py-1.5" @click="ui.openHealthCheck()">
+          <Activity class="h-3.5 w-3.5" />
+          打开全项体检
+        </button>
+      </div>
+    </section>
+  </div>
+</template>

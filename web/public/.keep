@@ -1,0 +1,1 @@
+Build bootstrap for go:embed. Vite copies the identical public marker on each build.

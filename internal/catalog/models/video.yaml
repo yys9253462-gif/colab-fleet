@@ -1,0 +1,233 @@
+# 星穹算力台二代内置模型清单：视频与音画同生模型（8 款，含 MiniMax-H3 最小 124 帧下限）
+models:
+  - id: "model-minimax-h3"
+    name: "MiniMax-H3（2026 音画同步视频旗舰）"
+    category: "video"
+    description: "MiniMax 开源公开免门控音画同步影视级视频生成旗舰（支持文生与首尾帧音画同生），已通过精准分支裁剪跳过 FL2VA/Ref2VA/transformer_ref 等 330 GB 冗余副本，实测仅需下载 134.16 GB（瘦身 71%，稳装 Colab 236GB 盘），原生走 ModularPipeline 与自动显存卸载，适配 G4 Blackwell 96GB。"
+    default_gpu: "G4-Blackwell-96GB"
+    estimated_vram_gb: 74
+    estimated_disk_gb: 145
+    model_repo: "MiniMaxAI/MiniMax-H3"
+    license_name: "MiniMax-H3-Community"
+    params_b: 33.1
+    default_quant: "bf16"
+    release_label: "2026-11 音画旗舰"
+    source_url: "https://huggingface.co/MiniMaxAI/MiniMax-H3"
+    supports_tuning: true
+    min_frames: 124
+    has_audio: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "MiniMaxAI/MiniMax-H3"
+      port: 8200
+      health_path: "/health"
+      pipeline_kind: "modular_minimax_h3"
+      frames: 124
+      fps: 24
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      ignore_patterns: ["FL2VA/*", "Ref2VA/*", "transformer_ref/*", "assets/*", "docs/*", "scripts/*"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "MiniMaxAI/MiniMax-H3"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 124}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-ltx25-diffusers"
+    name: "LTX-2.5 FP8（公开免门控音画视频）"
+    category: "video"
+    description: "Unsloth 开源公开免门控 LTX-2.5 FP8 音画视频生成模型（标准 LTX2Pipeline，免 HF_TOKEN），已精准跳过根目录 4 个共 76.64 GB 冗余单文件（LTX-2.5-*.safetensors）与样本图，实测仅需下载 66.20 GB，启用 CPU 显存卸载后 A100 40GB / 80GB / G4 96GB 均可稳跑并暴露标准视频生成接口。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 35
+    estimated_disk_gb: 72
+    model_repo: "unsloth/LTX-2.5-FP8"
+    license_name: "LTX-2.x-Community"
+    params_b: 19
+    default_quant: "fp8"
+    release_label: "2026-11 免门控"
+    source_url: "https://huggingface.co/unsloth/LTX-2.5-FP8"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "unsloth/LTX-2.5-FP8"
+      port: 8200
+      health_path: "/health"
+      frames: 49
+      fps: 24
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      ignore_patterns: ["LTX-2.5-*.safetensors", "samples/*"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/LTX-2.5-FP8"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-wan22-t2v-a14b"
+    name: "Wan2.2 T2V-A14B（通义万相电影级双专家旗舰）"
+    category: "video"
+    description: "阿里通义万相 Apache-2.0 高低噪双专家 MoE 电影级画质文生视频旗舰（14.3B，实测 117.53 GB），动态物理光影质感极强，适配 A100 80GB / G4 96GB。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 56
+    estimated_disk_gb: 126
+    model_repo: "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+    license_name: "Apache-2.0"
+    params_b: 14.3
+    default_quant: "bf16"
+    release_label: "2026 电影旗舰"
+    source_url: "https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+      port: 8200
+      health_path: "/health"
+      frames: 49
+      fps: 16
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Wan-AI/Wan2.2-T2V-A14B-Diffusers"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 16}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-helios-distilled"
+    name: "Helios-Distilled 14B（实时长视频生成爆款）"
+    category: "video"
+    description: "Apache-2.0 开源 14B 蒸馏实时长视频生成引擎（原生 HeliosPyramidPipeline，自动加载 float32 VAE 防伪影），已精准跳过 53.3 GB ODE 分支仅需 74.97 GB，适配 A100 80GB。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 44
+    estimated_disk_gb: 82
+    model_repo: "BestWishYsh/Helios-Distilled"
+    license_name: "Apache-2.0"
+    params_b: 14
+    default_quant: "bf16"
+    release_label: "2026 实时长视频"
+    source_url: "https://huggingface.co/BestWishYsh/Helios-Distilled"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "BestWishYsh/Helios-Distilled"
+      port: 8200
+      health_path: "/health"
+      frames: 49
+      fps: 24
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      ignore_patterns: ["transformer_ode/*"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "BestWishYsh/Helios-Distilled"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-wan22-ti2v-5b"
+    name: "Wan2.2 TI2V-5B Diffusers（单卡 24G 文/图生视频）"
+    category: "video"
+    description: "阿里通义万相 Apache-2.0 轻量级文生/图生视频双模引擎（5B，标准 Diffusers 管线，实测 31.85 GB），L4 24GB 启用 CPU 卸载无压力运行并暴露标准视频接口。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.5
+    estimated_disk_gb: 36
+    model_repo: "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    license_name: "Apache-2.0"
+    params_b: 5
+    default_quant: "bf16"
+    release_label: "2026 精选"
+    source_url: "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+      port: 8200
+      health_path: "/health"
+      frames: 49
+      fps: 24
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Wan-AI/Wan2.2-TI2V-5B-Diffusers"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-kandinsky5-t2v-lite"
+    name: "Kandinsky-5.0 T2V Lite（2026-10 轻快 5 秒高清视频）"
+    category: "video"
+    description: "Kandinsky 实验室 2026-10 MIT 开源轻快高清文生视频模型（2.0B，实测 27.01 GB，原生 Kandinsky5T2VPipeline，支持至 121 帧 768×512），单卡 L4 24GB 流畅出片。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18
+    estimated_disk_gb: 32
+    model_repo: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"
+    license_name: "MIT"
+    params_b: 2
+    default_quant: "bf16"
+    release_label: "2026-10 最新"
+    source_url: "https://huggingface.co/kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"
+      port: 8200
+      health_path: "/health"
+      frames: 49
+      fps: 24
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "kandinskylab/Kandinsky-5.0-T2V-Lite-sft-5s-Diffusers"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-ltx-video-2b"
+    name: "LTX-Video 2B（173万下极速轻量视频）"
+    category: "video"
+    description: "Lightricks 经典 173 万下载实时极速视频引擎（1.9B），已跳过 210 GB 历史单文件仅需拉取 26.47 GB 标准目录，单卡 L4 24GB 极速出片。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 16
+    estimated_disk_gb: 31
+    model_repo: "Lightricks/LTX-Video"
+    license_name: "LTX-Community"
+    params_b: 1.9
+    default_quant: "bf16"
+    release_label: "2026 极速视频"
+    source_url: "https://huggingface.co/Lightricks/LTX-Video"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "Lightricks/LTX-Video"
+      port: 8200
+      health_path: "/health"
+      frames: 49
+      fps: 24
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      ignore_patterns: ["ltx-video-*.safetensors", "ltxv-*.safetensors", "media/*"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Lightricks/LTX-Video"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 24}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}
+  - id: "model-wan21-t2v-13b"
+    name: "Wan2.1 T2V-1.3B（免费 T4 16G 入门文生视频）"
+    category: "video"
+    description: "阿里通义万相 44.2 万下载 Apache-2.0 超轻量入门文生视频引擎（1.4B，实测 26.94 GB），补齐免费 T4 16GB 视频空缺，小白用免费卡也能一键体验 AI 视频生成。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 12.5
+    estimated_disk_gb: 31
+    model_repo: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+    license_name: "Apache-2.0"
+    params_b: 1.4
+    default_quant: "bf16"
+    release_label: "2026 T4 入门"
+    source_url: "https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-video"
+      model_id: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+      port: 8200
+      health_path: "/health"
+      frames: 49
+      fps: 16
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "ftfy", "av", "imageio", "imageio-ffmpeg", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态视频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"}
+      - {key: "frames", label: "生成帧数", type: "number", default: 49}
+      - {key: "fps", label: "视频帧率", type: "number", default: 16}
+      - {key: "port", label: "服务端口", type: "number", default: 8200}

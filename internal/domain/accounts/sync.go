@@ -1,0 +1,582 @@
+// 包 accounts 实现单账号实时云端同步、活跃节点对齐与谷歌官方燃速动态反写。
+package accounts
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+// lockAccountSync 串行化同一账号的同步，等待者可在其上下文取消时退出。
+func (s *Service) lockAccountSync(ctx context.Context, accountID string) (func(), error) {
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		active, loaded := s.accountSyncs.LoadOrStore(accountID, done)
+		if !loaded {
+			return func() {
+				s.accountSyncs.Delete(accountID)
+				close(done)
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-active.(chan struct{}):
+		}
+	}
+}
+
+// truncateRunes 按字符截断并保证结果为合法 UTF-8（按字节截断中文会切出非法字节，PostgreSQL 会拒绝写入）。
+func truncateRunes(s string, max int) string {
+	s = strings.ToValidUTF8(s, "")
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+// accountEgressProxy 返回账号访问谷歌的有效出口：账号专属代理优先，其次系统默认代理；专属代理解密失败时报错而不是直连。
+func (s *Service) accountEgressProxy(ctx context.Context, accountID string) (string, error) {
+	var proxyEnc string
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(proxy_encrypted, '') FROM accounts WHERE id = ?`, accountID).Scan(&proxyEnc); err != nil {
+		return "", fmt.Errorf("读取账号 %s 出口代理失败: %w", accountID, err)
+	}
+	if strings.TrimSpace(proxyEnc) != "" {
+		plain, err := s.vault.Decrypt(proxyEnc)
+		if err != nil {
+			return "", fmt.Errorf("账号 %s 专属出口代理解密失败，已拒绝直连谷歌: %w", accountID, err)
+		}
+		if clean := strings.TrimSpace(plain); clean != "" {
+			return clean, nil
+		}
+	}
+	return s.resolveSystemDefaultProxy(ctx), nil
+}
+
+func (s *Service) resolveSystemDefaultProxy(ctx context.Context) string {
+	if s.store == nil || s.store.SQL == nil || s.vault == nil {
+		return ""
+	}
+	var raw string
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&raw); err != nil {
+		return ""
+	}
+	var enc string
+	if json.Unmarshal([]byte(raw), &enc) != nil || strings.TrimSpace(enc) == "" {
+		return ""
+	}
+	plain, err := s.vault.Decrypt(enc)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(plain)
+}
+
+// SyncAccount 同步指定账号的谷歌官方计算单元余额、小时燃速与活跃云端协作实例。
+func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*SyncAccountResult, error) {
+	var alias, status, email string
+	err := s.store.SQL.QueryRowContext(
+		ctx,
+		`SELECT alias, status,email FROM accounts WHERE id = ?`,
+		accountID,
+	).Scan(&alias, &status, &email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status != "active" {
+		return nil, fmt.Errorf("%w（当前状态：%s）", ErrAccountFrozen, status)
+	}
+
+	mode := s.ResolveRuntimeMode(ctx)
+	if mode == core.ModeSimulation {
+		accOut, err := s.GetAccount(ctx, accountID)
+		if err != nil {
+			return nil, err
+		}
+		nodes, err := s.listAccountColabNodes(ctx, accountID, string(core.ModeSimulation))
+		if err != nil {
+			return nil, err
+		}
+		return &SyncAccountResult{
+			OK:      true,
+			Mode:    string(core.ModeSimulation),
+			Account: *accOut,
+			CCUInfo: CCUInfoSummary{
+				CurrentBalance:        accOut.CUBalance,
+				ConsumptionRateHourly: accOut.BurnRatePerHour,
+				LoggedCUConsumed:      0,
+				AssignmentsCount:      len(nodes),
+			},
+			SyncedNodes: nodes,
+			Message:     "已完成账号余额与节点快照刷新（离线演练模式）",
+		}, nil
+	}
+
+	// 同一账号的手动同步、批量同步、绑定后同步与后台对账必须串行：两次快照交错提交会让旧快照把余额回补，
+	// 下一轮再按新余额扣一次，同一笔消耗被记两次。
+	unlockSync, err := s.lockAccountSync(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockSync()
+
+	profileDir, err := s.NativeCLIProfile(ctx, accountID)
+	if err != nil {
+		s.recordAccountLastError(ctx, accountID, err)
+		return nil, err
+	}
+	var colabClient ColabAPI
+	var accessToken, proxyPlain string
+	var publicV1Beta bool
+	if profileDir != "" {
+		// CLI 账号的身份核验、用量与会话同步与运行期调用保持同一出口，避免同一谷歌账号在服务器真实 IP 与代理 IP 间来回切换。
+		var egress string
+		if egress, err = s.accountEgressProxy(ctx, accountID); err == nil {
+			colabClient, err = s.cliSyncProvider(ctx, profileDir, email, egress)
+		}
+	} else {
+		accessToken, proxyPlain, publicV1Beta, err = s.EnsureAccountAccess(ctx, accountID)
+		if err == nil {
+			if strings.TrimSpace(proxyPlain) == "" {
+				proxyPlain = s.resolveSystemDefaultProxy(ctx)
+			}
+			colabClient, err = s.colabFactory(proxyPlain, publicV1Beta)
+		}
+	}
+	if err != nil {
+		s.recordAccountLastError(ctx, accountID, err)
+		return nil, err
+	}
+
+	snapshotStarted := formatISOUTC(s.now())
+	var cutoff string
+	if publicV1Beta || profileDir != "" {
+		cutoff = snapshotStarted
+	}
+	candidates, err := activeReconcileNodes(ctx, s.store.SQL, accountID, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	ccuInfo, err := colabClient.GetCCUInfo(ctx, accessToken)
+	if err != nil {
+		s.recordAccountLastError(ctx, accountID, err)
+		return nil, err
+	}
+	assignments, err := colabClient.ListAssignments(ctx, accessToken)
+	if err != nil {
+		s.recordAccountLastError(ctx, accountID, err)
+		return nil, err
+	}
+	if publicV1Beta {
+		assignments, err = confirmPublicListOmissions(ctx, colabClient, accessToken, assignments, candidates)
+	} else {
+		var endpoints map[string]bool
+		endpoints, err = colab.LegacyInventoryEndpoints(ccuInfo, assignments)
+		if err == nil {
+			for _, n := range candidates {
+				if n.ep != "" && !endpoints[n.ep] {
+					err = colab.ConfirmLegacyInventory(ctx, accessToken, ccuInfo, endpoints, colabClient.ListAssignments)
+					break
+				}
+			}
+		}
+	}
+	if err != nil {
+		s.recordAccountLastError(ctx, accountID, err)
+		return nil, err
+	}
+
+	now := s.now()
+	nowISO := formatISOUTC(now)
+	officialRate := round2(math.Max(0, ccuInfo.ConsumptionRateHourly))
+	loggedConsumed := 0.0
+
+	err = db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		if s.store.Dialect == db.DialectPostgres {
+			var lockedID string
+			if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id=? FOR UPDATE", accountID).Scan(&lockedID); err != nil {
+				return err
+			}
+		}
+
+		remoteEndpoints := make(map[string]bool, len(assignments))
+		for _, rt := range assignments {
+			ep := strings.TrimSpace(rt.Endpoint)
+			if ep == "" {
+				continue
+			}
+			remoteEndpoints[ep] = true
+			spec := colab.GetGPUSpec(rt.Accelerator)
+			if publicV1Beta || profileDir != "" {
+				spec = rt.PublicHardwareSpec()
+			}
+			gpuLabel := spec.Label
+			proxyURL := strings.TrimSpace(rt.RuntimeProxyInfo.URL)
+			pTokenEnc := ""
+			if tok := strings.TrimSpace(rt.RuntimeProxyInfo.Token); tok != "" {
+				pTokenEnc, err = s.vault.Encrypt(tok)
+				if err != nil {
+					return err
+				}
+			}
+			var pTokenExp any
+			if profileDir == "" {
+				pTokenExp = formatISOUTC(rt.RuntimeProxyInfo.ExpiresAt(now))
+			}
+
+			var existingID string
+			var nodeStatus, updatedAt string
+			legacyID := ""
+			if !publicV1Beta && profileDir == "" {
+				legacyID = ep
+			}
+			scanErr := tx.QueryRowContext(ctx, `SELECT id,status,updated_at FROM pool_nodes WHERE account_id=? AND mode='live' AND source_type='colab'
+				AND (colab_endpoint=? OR (id=? AND COALESCE(colab_endpoint,'')=''))
+				ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END,updated_at DESC LIMIT 1`, accountID, ep, legacyID).Scan(&existingID, &nodeStatus, &updatedAt)
+			if scanErr == nil && nodeStatus == "stopped" {
+				if updatedAt >= snapshotStarted {
+					continue
+				}
+				scanErr = sql.ErrNoRows
+			}
+			if scanErr == nil && existingID != "" {
+				if _, execErr := tx.ExecContext(
+					ctx,
+					`UPDATE pool_nodes
+					 SET account_id = ?, gpu_type = ?, vram_total_gb = ?, cu_per_hour = ?,
+					     colab_presence_revision = colab_presence_revision + 1,
+					     colab_endpoint = ?,
+					     cli_session_name = COALESCE(NULLIF(?,''),cli_session_name),
+					     proxy_url = CASE WHEN ? != '' THEN ? ELSE proxy_url END,
+					     endpoint_url = CASE WHEN ? != '' THEN ? ELSE endpoint_url END,
+					     proxy_token_encrypted = CASE WHEN ? != '' THEN ? ELSE proxy_token_encrypted END,
+					     proxy_token_expires_at = ?,
+					     mode = 'live', verified_stopped = 0,
+					     last_heartbeat_at = ?, updated_at = ?
+					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status<>'stopped'`,
+					accountID, gpuLabel, spec.VRAMGB, spec.CUPerHour,
+					ep, rt.CLISessionName,
+					proxyURL, proxyURL,
+					proxyURL, proxyURL,
+					pTokenEnc, pTokenEnc,
+					pTokenExp,
+					nowISO, nowISO, existingID, accountID,
+				); execErr != nil {
+					return execErr
+				}
+			} else if errors.Is(scanErr, sql.ErrNoRows) {
+				nodeID := "node-colab-" + uuid.NewString()[:10]
+				nodeName := fmt.Sprintf("云端实例 %s（%s）", gpuLabel, alias)
+				if _, execErr := tx.ExecContext(
+					ctx,
+					`INSERT INTO pool_nodes (
+						id, name, source_type, account_id, gpu_type,
+						vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
+						gpu_util_percent, cu_per_hour, status,
+						endpoint_url, colab_endpoint, proxy_url, proxy_token_encrypted, proxy_token_expires_at,cli_session_name,
+						keep_alive_enabled, keep_alive_interval_seconds, last_keep_alive_at, allocated_region,
+						mode, verified_stopped, last_heartbeat_at, created_at, updated_at
+					) VALUES (?, ?, 'colab', ?, ?, ?, 0.0, ?, 0.0, 0.0, ?, 'running', ?, ?, ?, ?, ?, NULLIF(?,''), 1, 300, ?, NULLIF(?, ''), 'live', 0, ?, ?, ?)`,
+					nodeID, nodeName, accountID, gpuLabel,
+					spec.VRAMGB, spec.DiskGB, spec.CUPerHour,
+					proxyURL, ep, proxyURL, pTokenEnc, pTokenExp, rt.CLISessionName,
+					// 同步发现的实例与抢卡胜出的卡一致：默认开启保活，并按机房标注区域。
+					nowISO, pool.RegionLabelFromEndpoint(ep),
+					nowISO, nowISO, nowISO,
+				); execErr != nil {
+					return execErr
+				}
+			} else {
+				return scanErr
+			}
+		}
+
+		// 将云端已终止消失的本地活跃节点标记停机并级联下线其模型部署。
+		if err := markVanishedNodesStoppedTx(ctx, tx, accountID, remoteEndpoints, candidates, nowISO); err != nil {
+			return err
+		}
+
+		if ccuInfo.BalanceUnavailable {
+			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET last_error=NULL, updated_at=? WHERE id=?`, nowISO, accountID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		// 用谷歌官方 consumptionRateHourly 动态校准活跃节点 cu_per_hour 与账号燃速。
+		if err := calibrateAccountBurnRatesTx(ctx, tx, accountID, officialRate, nowISO); err != nil {
+			return err
+		}
+
+		// 余额对齐与真实降幅 > 0.005 CU 自动记账（前缀「谷歌官方账单余额同步实扣」）。
+		// 跨实例兜底：本次快照取得之后已有更新的余额观测落库（另一实例的同步先提交），旧快照不得再对齐余额。
+		var observedAt sql.NullString
+		if qErr := tx.QueryRowContext(ctx, `SELECT last_cu_observed_at FROM accounts WHERE id = ?`, accountID).Scan(&observedAt); qErr != nil {
+			return qErr
+		}
+		if observedAt.Valid && strings.TrimSpace(observedAt.String) > snapshotStarted {
+			loggedConsumed = 0
+		} else {
+			loggedConsumed, err = reconcileLiveCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now)
+		}
+		if err != nil {
+			return err
+		}
+		if profileDir != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET balance_synced=1 WHERE account_id=? AND result_status='registered'`, accountID); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	accOut, err := s.GetAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	syncedNodes, err := s.listAccountColabNodes(ctx, accountID, string(core.ModeLive))
+	if err != nil {
+		return nil, err
+	}
+
+	detail := fmt.Sprintf("同步账号「%s」官方余额 %.2f 单元，活跃云端实例 %d 个", accOut.Alias, accOut.CUBalance, len(syncedNodes))
+	if ccuInfo.BalanceUnavailable {
+		detail = fmt.Sprintf("已同步 %d 个云端实例；Colab 公开接口未提供 CU 余额或实时费率。", len(assignments))
+	}
+	if loggedConsumed > 0 {
+		detail += fmt.Sprintf("，自动记录账单实扣 %.2f 单元", loggedConsumed)
+	}
+	audit := map[string]any{"assignments_count": len(assignments), "balance_unavailable": ccuInfo.BalanceUnavailable}
+	if !ccuInfo.BalanceUnavailable {
+		audit["current_balance"] = ccuInfo.CurrentBalance
+		audit["consumption_rate_hourly"] = officialRate
+		audit["logged_cu_consumed"] = loggedConsumed
+	}
+	s.writeAuditLog(ctx, actor, "account.sync_live", accountID, "ok", detail, audit)
+
+	return &SyncAccountResult{
+		OK:      true,
+		Mode:    string(core.ModeLive),
+		Account: *accOut,
+		CCUInfo: CCUInfoSummary{
+			BalanceUnavailable:    ccuInfo.BalanceUnavailable,
+			CurrentBalance:        accOut.CUBalance,
+			ConsumptionRateHourly: accOut.BurnRatePerHour,
+			LoggedCUConsumed:      round4(loggedConsumed),
+			AssignmentsCount:      len(assignments),
+		},
+		SyncedNodes: syncedNodes,
+		Message:     detail,
+	}, nil
+}
+
+type reconcileNode struct {
+	id, ep, updatedAt string
+	revision          int64
+}
+
+func activeReconcileNodes(ctx context.Context, store sqlExecutor, accountID, snapshotStarted string) ([]reconcileNode, error) {
+	rows, err := store.QueryContext(
+		ctx,
+		`SELECT id, colab_endpoint, updated_at,colab_presence_revision FROM pool_nodes
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
+		 AND (?='' OR created_at < ?)`,
+		accountID, snapshotStarted, snapshotStarted,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var locals []reconcileNode
+	for rows.Next() {
+		var item reconcileNode
+		var ep sql.NullString
+		if scanErr := rows.Scan(&item.id, &ep, &item.updatedAt, &item.revision); scanErr != nil {
+			return nil, scanErr
+		}
+		item.ep = strings.TrimSpace(ep.String)
+		locals = append(locals, item)
+	}
+	return locals, rows.Err()
+}
+
+// A partial public list cannot establish that a billable runtime was deleted.
+// Resolve omissions using its owner's GetRuntime before the write transaction.
+func confirmPublicListOmissions(ctx context.Context, client ColabAPI, token string, assignments []colab.ListedAssignment, candidates []reconcileNode) ([]colab.ListedAssignment, error) {
+	checked := make(map[string]bool, len(assignments))
+	for _, item := range assignments {
+		checked[item.Endpoint] = true
+	}
+	getter, ok := client.(interface {
+		GetAssignment(context.Context, string, string) (*colab.ListedAssignment, error)
+	})
+	for _, node := range candidates {
+		if node.ep == "" || checked[node.ep] {
+			continue
+		}
+		if !ok {
+			return nil, errors.New("当前 Colab 公开客户端无法核验单个运行时")
+		}
+		item, err := getter.GetAssignment(ctx, token, node.ep)
+		if err != nil {
+			return nil, err
+		}
+		checked[node.ep] = true
+		if item != nil {
+			if item.Endpoint != node.ep {
+				return nil, errors.New("Colab 公开接口返回的运行时与查询不符")
+			}
+			assignments = append(assignments, *item)
+		}
+	}
+	return assignments, nil
+}
+
+func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID string, remoteEndpoints map[string]bool, locals []reconcileNode, nowISO string) error {
+	for _, ln := range locals {
+		if ln.ep != "" && !remoteEndpoints[ln.ep] {
+			result, execErr := tx.ExecContext(
+				ctx,
+				`UPDATE pool_nodes
+				 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
+				     vram_used_gb = 0.0, gpu_util_percent = 0.0,
+				     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
+				     verified_stopped = 1, keep_alive_enabled=0, updated_at = ?
+				 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'
+				 AND status IN ('running','warm','orphan') AND updated_at=? AND colab_presence_revision=?`,
+				nowISO, ln.id, accountID, ln.ep, ln.updatedAt, ln.revision,
+			)
+			if execErr != nil {
+				return execErr
+			}
+			count, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				continue
+			}
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`UPDATE recipe_deployments SET status = 'stopped' WHERE node_id = ? AND mode = 'live' AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`,
+				ln.id,
+			); execErr != nil {
+				return execErr
+			}
+		}
+	}
+	return nil
+}
+
+func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID string, officialRate float64, nowISO string) error {
+	rows, err := tx.QueryContext(
+		ctx,
+		`SELECT id, gpu_type, cu_per_hour FROM pool_nodes
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
+		 ORDER BY id ASC`,
+		accountID,
+	)
+	if err != nil {
+		return err
+	}
+	active := make([]rateNode, 0)
+	for rows.Next() {
+		var n rateNode
+		if scanErr := rows.Scan(&n.ID, &n.GPUType, &n.CUPerHour); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		active = append(active, n)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	if officialRate > 0 {
+		allocated := DistributeOfficialBurnRate(active, officialRate)
+		for nid, rate := range allocated {
+			if _, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes SET cu_per_hour = ?, updated_at = ? WHERE id = ?`, rate, nowISO, nid); execErr != nil {
+				return execErr
+			}
+		}
+		_, err = tx.ExecContext(
+			ctx,
+			`UPDATE accounts SET burn_rate_per_hour = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
+			officialRate, nowISO, accountID,
+		)
+		return err
+	}
+
+	fallbackRate := 0.0
+	for _, n := range active {
+		fallbackRate += math.Max(0, n.CUPerHour)
+	}
+	_, err = tx.ExecContext(
+		ctx,
+		`UPDATE accounts SET burn_rate_per_hour = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
+		round2(fallbackRate), nowISO, accountID,
+	)
+	return err
+}
+
+func (s *Service) listAccountColabNodes(ctx context.Context, accountID, mode string) ([]SyncedNodeItem, error) {
+	rows, err := s.store.SQL.QueryContext(
+		ctx,
+		`SELECT id, name, account_id, gpu_type, vram_total_gb, cu_per_hour, status, COALESCE(colab_endpoint, ''), COALESCE(proxy_url, '')
+		 FROM pool_nodes
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = ? AND status != 'stopped'
+		 ORDER BY id ASC`,
+		accountID, mode,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]SyncedNodeItem, 0)
+	for rows.Next() {
+		var item SyncedNodeItem
+		if scanErr := rows.Scan(&item.ID, &item.Name, &item.AccountID, &item.GPUType, &item.VRAMTotalGB, &item.CUPerHour, &item.Status, &item.ColabEndpoint, &item.ProxyURL); scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) recordAccountLastError(ctx context.Context, accountID string, syncErr error) {
+	if syncErr == nil {
+		return
+	}
+	msg := colab.RedactSecrets(syncErr.Error())
+	msg = truncateRunes(msg, 280)
+	_ = db.RunWithRetry(ctx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?`, msg, formatISOUTC(s.now()), accountID)
+		return err
+	})
+}

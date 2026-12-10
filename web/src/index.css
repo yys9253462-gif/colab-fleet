@@ -1,0 +1,476 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =========================================================
+   星穹算力台高奢双主题变量体系（浅色云瓷极简 / 深色黑曜石玻璃）
+   ========================================================= */
+:root {
+  color-scheme: light;
+  --nexus-font-scale: 1;
+  --nexus-bg-rgb: 243 245 249;
+  --nexus-surface-rgb: 255 255 255;
+  --nexus-card-rgb: 255 255 255;
+  --nexus-elevated-rgb: 237 241 247;
+  --nexus-border-rgb: 15 23 42;
+  --nexus-border-alpha: 0.115;
+  --nexus-border-strong-alpha: 0.19;
+  --nexus-border-strong: rgba(15, 23, 42, 0.19);
+  --nexus-text-rgb: 15 23 42;
+  --nexus-secondary-rgb: 51 65 85;
+  --nexus-muted-rgb: 78 92 114;
+  --nexus-accent-rgb: 37 99 235;
+
+  /* 直接变量兼容引用 */
+  --nexus-bg: #f3f5f9;
+  --nexus-surface: #ffffff;
+  --nexus-elevated: #edf1f7;
+  --nexus-border: rgba(15, 23, 42, 0.115);
+  --nexus-text: #0f172a;
+  --nexus-secondary: #334155;
+  --nexus-muted: #4e5c72;
+  --nexus-accent: #2563eb;
+  --nexus-accent-soft: rgba(37, 99, 235, 0.085);
+  --nexus-glow-primary: rgba(37, 99, 235, 0.18);
+
+  /* 层次、光晕与浮雕阴影令牌 */
+  --nexus-card-bg: rgba(255, 255, 255, 0.98);
+  --nexus-glass-bg: rgba(255, 255, 255, 0.9);
+  --nexus-card-highlight: rgba(255, 255, 255, 0.98);
+  --nexus-grid-dot: rgba(15, 23, 42, 0.065);
+  --nexus-ambient-primary: rgba(37, 99, 235, 0.09);
+  --nexus-ambient-secondary: rgba(99, 102, 241, 0.065);
+  --nexus-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.045), 0 8px 24px -14px rgba(15, 23, 42, 0.12);
+  --nexus-shadow-card-hover: 0 3px 10px rgba(15, 23, 42, 0.065), 0 16px 34px -16px rgba(37, 99, 235, 0.2);
+  --nexus-shadow-glow: 0 0 0 1px rgba(37, 99, 235, 0.25), 0 12px 28px -12px rgba(37, 99, 235, 0.36);
+  --nexus-shadow-glass: 0 10px 32px -12px rgba(15, 23, 42, 0.16), 0 2px 6px -2px rgba(15, 23, 42, 0.07);
+  --nexus-skeleton-base: rgba(148, 163, 184, 0.16);
+  --nexus-skeleton-shine: rgba(255, 255, 255, 0.78);
+}
+
+html.dark {
+  color-scheme: dark;
+  --nexus-bg-rgb: 7 10 18;
+  --nexus-surface-rgb: 13 18 31;
+  --nexus-card-rgb: 16 22 36;
+  --nexus-elevated-rgb: 21 29 46;
+  --nexus-border-rgb: 148 163 184;
+  --nexus-border-alpha: 0.115;
+  --nexus-border-strong-alpha: 0.22;
+  --nexus-border-strong: rgba(148, 163, 184, 0.22);
+  --nexus-text-rgb: 243 246 251;
+  --nexus-secondary-rgb: 203 213 225;
+  --nexus-muted-rgb: 138 152 176;
+  --nexus-accent-rgb: 96 165 250;
+
+  --nexus-bg: #070a12;
+  --nexus-surface: #0d121f;
+  --nexus-elevated: #151d2e;
+  --nexus-border: rgba(148, 163, 184, 0.115);
+  --nexus-text: #f3f6fb;
+  --nexus-secondary: #cbd5e1;
+  --nexus-muted: #8a98b0;
+  --nexus-accent: #60a5fa;
+  --nexus-accent-soft: rgba(99, 102, 241, 0.12);
+  --nexus-glow-primary: rgba(99, 102, 241, 0.26);
+
+  --nexus-card-bg: rgba(16, 22, 36, 0.88);
+  --nexus-glass-bg: rgba(12, 17, 29, 0.8);
+  --nexus-card-highlight: rgba(255, 255, 255, 0.065);
+  --nexus-grid-dot: rgba(148, 163, 184, 0.11);
+  --nexus-ambient-primary: rgba(56, 189, 248, 0.09);
+  --nexus-ambient-secondary: rgba(99, 102, 241, 0.1);
+  --nexus-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.38), 0 12px 30px -18px rgba(0, 0, 0, 0.68);
+  --nexus-shadow-card-hover: 0 4px 14px rgba(0, 0, 0, 0.48), 0 18px 40px -18px rgba(99, 102, 241, 0.28);
+  --nexus-shadow-glow: 0 0 0 1px rgba(96, 165, 250, 0.34), 0 12px 30px -10px rgba(79, 70, 229, 0.42);
+  --nexus-shadow-glass: 0 14px 38px -12px rgba(0, 0, 0, 0.66), 0 2px 8px rgba(0, 0, 0, 0.36);
+  --nexus-skeleton-base: rgba(148, 163, 184, 0.1);
+  --nexus-skeleton-shine: rgba(255, 255, 255, 0.08);
+}
+
+@layer base {
+  html {
+    min-height: 100dvh;
+    /* 根元素严格保持 16px 标准基准，避免与 --nexus-font-scale 产生平方叠加 */
+    font-size: 16px;
+  }
+
+  body,
+  #app {
+    min-height: 100vh;
+    min-height: 100dvh;
+    background-color: var(--nexus-bg);
+    color: var(--nexus-text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", sans-serif;
+    font-size: calc(0.875rem * var(--nexus-font-scale, 1));
+    line-height: calc(1.38rem * var(--nexus-font-scale, 1));
+    transition: background-color 0.22s ease, color 0.18s ease;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  * {
+    border-color: var(--nexus-border);
+  }
+
+  /* 全站统一键盘无障碍柔光焦点环（覆盖链接、按钮、摘要、复选/单选与自定义焦点控件，亮暗双主题清晰可辨） */
+  a:focus-visible,
+  button:focus-visible,
+  summary:focus-visible,
+  input[type="checkbox"]:focus-visible,
+  input[type="radio"]:focus-visible,
+  [role="button"]:focus-visible,
+  [tabindex]:not([tabindex="-1"]):focus-visible {
+    outline: 2px solid rgba(59, 130, 246, 0.85);
+    outline-offset: 2px;
+  }
+
+  html.dark a:focus-visible,
+  html.dark button:focus-visible,
+  html.dark summary:focus-visible,
+  html.dark input[type="checkbox"]:focus-visible,
+  html.dark input[type="radio"]:focus-visible,
+  html.dark [role="button"]:focus-visible,
+  html.dark [tabindex]:not([tabindex="-1"]):focus-visible {
+    outline: 2px solid rgba(96, 165, 250, 0.9);
+    outline-offset: 2px;
+  }
+
+  /* 精致 6px 极细滚动条 */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--nexus-border-strong);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--nexus-muted);
+  }
+
+  /* 自定义极简蓝靛细轨滑块（保留亮暗双主题键盘柔光焦点环） */
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 5px;
+    border-radius: 9999px;
+    background: rgba(148, 163, 184, 0.28);
+    cursor: pointer;
+  }
+
+  input[type="range"]:focus-visible {
+    outline: 2px solid rgba(59, 130, 246, 0.85);
+    outline-offset: 4px;
+  }
+
+  html.dark input[type="range"]:focus-visible {
+    outline: 2px solid rgba(96, 165, 250, 0.9);
+    outline-offset: 4px;
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: linear-gradient(180deg, #3b82f6 0%, #4f46e5 100%);
+    border: 2px solid #ffffff;
+    box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  input[type="range"]::-webkit-slider-thumb:hover {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.2), 0 2px 8px rgba(37, 99, 235, 0.45);
+  }
+
+  .dark input[type="range"]::-webkit-slider-thumb {
+    border-color: #0d121f;
+  }
+
+  input[type="range"]::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: linear-gradient(180deg, #3b82f6 0%, #4f46e5 100%);
+    border: 2px solid #ffffff;
+    box-shadow: 0 2px 6px rgba(37, 99, 235, 0.35);
+    transition: transform 0.15s ease;
+  }
+
+  .dark input[type="range"]::-moz-range-thumb {
+    border-color: #0d121f;
+  }
+}
+
+/* 微字阶按缩放变量平滑跟随（不强行虚胖基准，保持 10px/11px 精致标签层次） */
+html .text-\[10px\] {
+  font-size: calc(0.625rem * var(--nexus-font-scale, 1));
+  line-height: calc(0.92rem * var(--nexus-font-scale, 1));
+}
+
+html .text-\[11px\] {
+  font-size: calc(0.6875rem * var(--nexus-font-scale, 1));
+  line-height: calc(1.02rem * var(--nexus-font-scale, 1));
+}
+
+html .text-\[15px\] {
+  font-size: calc(0.9375rem * var(--nexus-font-scale, 1));
+  line-height: calc(1.38rem * var(--nexus-font-scale, 1));
+}
+
+@layer components {
+  /* 顶部双层极柔和极光氛围背景 */
+  .nexus-ambient-bg {
+    background-image:
+      radial-gradient(ellipse 72% 38% at 50% -12%, var(--nexus-ambient-primary) 0%, transparent 72%),
+      radial-gradient(ellipse 46% 28% at 86% 0%, var(--nexus-ambient-secondary) 0%, transparent 70%);
+    background-repeat: no-repeat;
+  }
+
+  /* 极克制精密工程点阵底纹（供登录页与仪式感英雄区叠加） */
+  .nexus-dot-matrix {
+    background-image: radial-gradient(circle, var(--nexus-grid-dot) 1px, transparent 1px);
+    background-size: 24px 24px;
+    mask-image: radial-gradient(ellipse 68% 62% at 50% 44%, #000 18%, transparent 82%);
+    -webkit-mask-image: radial-gradient(ellipse 68% 62% at 50% 44%, #000 18%, transparent 82%);
+  }
+
+  /* 精密云瓷 / 黑曜石浮雕卡片（含顶部 1px 内高光折线与多层柔影） */
+  .nexus-card {
+    background-color: var(--nexus-card-bg);
+    box-shadow: inset 0 1px 0 var(--nexus-card-highlight), var(--nexus-shadow-card);
+    @apply rounded-2xl border border-nexus-border backdrop-blur-md transition-all duration-200;
+  }
+
+  .nexus-card-hover {
+    @apply nexus-card hover:-translate-y-0.5 hover:border-nexus-border-strong hover:shadow-card-hover;
+  }
+
+  /* 通透高奢磨砂玻璃容器（顶栏、弹窗、浮层、吐司） */
+  .nexus-glass {
+    background-color: var(--nexus-glass-bg);
+    box-shadow: inset 0 1px 0 var(--nexus-card-highlight), var(--nexus-shadow-glass);
+    @apply rounded-2xl border border-nexus-border backdrop-blur-xl transition-all duration-200;
+  }
+
+  /* 高浮雕数字指标卡 */
+  .nexus-kpi-card {
+    background-color: var(--nexus-card-bg);
+    box-shadow: inset 0 1px 0 var(--nexus-card-highlight), var(--nexus-shadow-card);
+    @apply relative overflow-hidden rounded-2xl border border-nexus-border backdrop-blur-md transition-all duration-200 hover:-translate-y-0.5 hover:border-nexus-border-strong hover:shadow-card-hover;
+  }
+
+  /* 等宽数字防抖动 */
+  .num-tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 通透高对比蓝靛渐变主动作按钮（全梯度白字对比度严格 >= 5.17，亮暗双主题清亮高奢） */
+  .nexus-btn-primary {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 1px 2px rgba(15, 23, 42, 0.16);
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-b from-blue-600 to-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:from-blue-500 hover:to-indigo-500 hover:shadow-glow focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-50 transition-all duration-150;
+  }
+
+  /* 温润中性次级按钮 */
+  .nexus-btn-secondary {
+    box-shadow: inset 0 1px 0 var(--nexus-card-highlight);
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl border border-nexus-border bg-nexus-surface px-3 py-2 text-xs font-medium text-nexus-text hover:border-nexus-border-strong hover:bg-nexus-elevated focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-45 transition-all duration-150;
+  }
+
+  /* 柔和危险动作按钮 */
+  .nexus-btn-danger {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 hover:border-rose-500/45 hover:bg-rose-500/15 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-500 active:scale-[0.985] disabled:cursor-not-allowed disabled:opacity-45 transition-all duration-150;
+  }
+
+  /* 统一表单输入与下拉控件 */
+  .nexus-input {
+    @apply w-full rounded-xl border border-nexus-border bg-nexus-elevated/80 px-3 py-2 text-xs text-nexus-text placeholder:text-nexus-muted/80 focus:border-blue-500/70 focus:bg-nexus-surface focus:outline-none focus:ring-2 focus:ring-blue-500/15 transition-all duration-150;
+  }
+
+  .nexus-select {
+    @apply w-full rounded-xl border border-nexus-border bg-nexus-elevated/80 px-3 py-2 text-xs text-nexus-text focus:border-blue-500/70 focus:bg-nexus-surface focus:outline-none focus:ring-2 focus:ring-blue-500/15 transition-all duration-150;
+  }
+
+  /* 流光骨架屏占位块 */
+  .nexus-skeleton {
+    position: relative;
+    overflow: hidden;
+    border-radius: 0.625rem;
+    background-color: var(--nexus-skeleton-base);
+  }
+
+  .nexus-skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      var(--nexus-skeleton-shine) 50%,
+      transparent 100%
+    );
+    animation: nexus-shimmer 1.6s ease-in-out infinite;
+  }
+
+  /* 隐私录屏防泄漏平滑模糊 */
+  .privacy-masked {
+    filter: blur(5.5px);
+    user-select: none;
+    transition: filter 0.18s ease;
+  }
+
+  /* 弹窗容器防滚动穿透 */
+  .modal-body-scroll {
+    overscroll-behavior: contain;
+  }
+
+  /* 移动端与平板底部快捷导航安全区垫高（96px + 系统安全区） */
+  .nexus-mobile-safe-bottom {
+    padding-bottom: calc(6rem + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+@keyframes nexus-page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes nexus-modal-in {
+  from {
+    opacity: 0;
+    transform: scale(0.975) translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes nexus-drawer-in {
+  from {
+    opacity: 0.65;
+    transform: translateX(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes nexus-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes nexus-route-bar {
+  0% {
+    transform: translateX(-100%) scaleX(0.35);
+  }
+  50% {
+    transform: translateX(25%) scaleX(0.7);
+  }
+  100% {
+    transform: translateX(220%) scaleX(0.45);
+  }
+}
+
+.nexus-route-bar {
+  animation: nexus-route-bar 1.15s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-pulse-dot {
+  animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* 使用 backwards 而非 both，动画完毕即释放 transform，绝不劫持子级 fixed 定位包含块 */
+.nexus-page-enter {
+  animation: nexus-page-enter 0.22s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.nexus-modal-in {
+  animation: nexus-modal-in 0.18s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.nexus-drawer-in {
+  animation: nexus-drawer-in 0.22s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+/* 吐司列表优雅滑入滑出与补位平滑过渡 */
+.nexus-toast-enter-active,
+.nexus-toast-leave-active {
+  transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.nexus-toast-enter-from,
+.nexus-toast-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.97);
+}
+.nexus-toast-move {
+  transition: transform 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* =========================================================
+   全局界面外观密度：紧凑高效模式（data-density="compact"）
+   ========================================================= */
+html[data-density="compact"] .nexus-card,
+html[data-density="compact"] .nexus-kpi-card {
+  border-radius: 0.875rem;
+}
+
+html[data-density="compact"] .nexus-card.p-5,
+html[data-density="compact"] .nexus-kpi-card.p-5,
+html[data-density="compact"] .nexus-glass.p-5 {
+  padding: 0.875rem;
+}
+
+html[data-density="compact"] .nexus-card.p-4,
+html[data-density="compact"] .nexus-kpi-card.p-4 {
+  padding: 0.75rem;
+}
+
+html[data-density="compact"] table th,
+html[data-density="compact"] table td {
+  padding-top: 0.45rem;
+  padding-bottom: 0.45rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,452 @@
+// 包 workbench 实现星穹算力台二代远程节点代码执行、历史记录与受控演练沙箱服务。
+package workbench
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+const (
+	// MaxSnippetsCount 单库允许保存的自定义常用命令书签上限。
+	MaxSnippetsCount = 100
+	// DefaultExecTimeoutSec 默认单次命令执行超时秒数。
+	DefaultExecTimeoutSec = 30
+	// MaxExecTimeoutSec 单次命令执行允许的最大超时秒数（与前端对齐 600 秒）。
+	MaxExecTimeoutSec = 600
+	// MaxRemoteFileSizeBytes 远程文件读写单次体积上限（10 MB）。
+	MaxRemoteFileSizeBytes = 10 * 1024 * 1024
+	// MaxSimFileNodes 演练模式内存文件沙箱最多保留的节点数量（超出时按最近访问时间淘汰）。
+	MaxSimFileNodes = 64
+	// MaxSimFilesPerNode 演练模式单个节点沙箱内最多允许存放的文件与目录总数。
+	MaxSimFilesPerNode = 200
+)
+
+var validSnippetCategories = map[string]bool{
+	"general": true,
+	"gpu":     true,
+	"model":   true,
+	"network": true,
+	"cleanup": true,
+}
+
+var (
+	// ErrNodeNotFound 目标算力节点不存在。
+	ErrNodeNotFound = errors.New("目标算力节点不存在")
+	// ErrNodeStopped 目标算力节点处于停机状态，无法执行远程命令。
+	ErrNodeStopped    = errors.New("目标节点已停机，请先启动或重新抢卡后再执行命令")
+	ErrSimulationNode = errors.New("该节点属于演练模式，请选择真实节点执行云端命令")
+	// ErrInvalidInput 请求参数校验未通过。
+	ErrInvalidInput = errors.New("请求参数不合法")
+	// ErrSnippetNotFound 目标命令书签不存在。
+	ErrSnippetNotFound = errors.New("命令书签不存在")
+	// ErrSnippetLimitReached 命令书签数量已达上限。
+	ErrSnippetLimitReached = errors.New("命令书签数量已达 100 条上限，请先清理旧书签")
+	// ErrExecutorUnavailable 实时云端模式下未配置远端节点执行器。
+	ErrExecutorUnavailable = errors.New("实时云端模式远端命令执行通道尚未就绪")
+)
+
+// NodeTarget 描述待执行命令的目标节点摘要。
+type NodeTarget struct {
+	ID            string
+	Name          string
+	SourceType    string
+	GPUType       string
+	Status        string
+	VRAMTotalGB   float64
+	VRAMUsedGB    float64
+	EndpointURL   string
+	ColabEndpoint string
+	SSHHost       string
+	SSHPort       int
+	SSHUser       string
+	Mode          string
+}
+
+// ExecOutput 表示底层远端执行器返回的标准输出、标准错误与退出码。
+type ExecOutput struct {
+	ExitCode int
+	Stdout   string
+	Stderr   string
+}
+
+// NodeExecutor 定义与 Colab 隧道或 SSH 执行层解耦的最小命令执行接口。
+type NodeExecutor interface {
+	Exec(ctx context.Context, node NodeTarget, language, code string, timeout time.Duration) (ExecOutput, error)
+}
+
+// NodeExecutorFunc 允许以函数字面量快速实现 NodeExecutor。
+type NodeExecutorFunc func(ctx context.Context, node NodeTarget, language, code string, timeout time.Duration) (ExecOutput, error)
+
+// Exec 满足 NodeExecutor 接口。
+func (f NodeExecutorFunc) Exec(ctx context.Context, node NodeTarget, language, code string, timeout time.Duration) (ExecOutput, error) {
+	return f(ctx, node, language, code, timeout)
+}
+
+// ExecRequest 表示远程节点代码或命令执行入参。
+type ExecRequest struct {
+	Language       string `json:"language,omitempty" default:"bash" doc:"执行语言（bash 或 python）"`
+	Code           string `json:"code" minLength:"1" doc:"待执行命令或脚本代码"`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" default:"30" minimum:"1" maximum:"600" doc:"执行超时秒数"`
+}
+
+// ExecutionRecord 表示持久化的单条节点执行结果记录。
+type ExecutionRecord struct {
+	ID         string `json:"id" doc:"执行记录编号"`
+	NodeID     string `json:"node_id" doc:"目标节点编号"`
+	Language   string `json:"language" doc:"执行语言"`
+	Code       string `json:"code" doc:"执行命令或代码片段"`
+	ExitCode   int    `json:"exit_code" doc:"进程退出码（0 代表成功）"`
+	Stdout     string `json:"stdout" doc:"标准输出内容"`
+	Stderr     string `json:"stderr" doc:"标准错误内容"`
+	DurationMS int64  `json:"duration_ms" doc:"执行耗时毫秒"`
+	Mode       string `json:"mode" doc:"运行模式"`
+	CreatedAt  string `json:"created_at" doc:"执行时间"`
+}
+
+// Option 定义构造工作台服务时的扩展选项。
+type Option func(*Service)
+
+// WithExecutor 注入远端真实命令执行器（如原生 Colab/SSH TunnelManager）。
+func WithExecutor(exec NodeExecutor) Option {
+	return func(s *Service) {
+		s.executor = exec
+	}
+}
+
+// WithDefaultMode 设置当 system_settings 未指定 mode 时的默认运行模式。
+func WithDefaultMode(mode core.RuntimeMode) Option {
+	return func(s *Service) {
+		if mode == core.ModeLive || mode == core.ModeSimulation {
+			s.defaultMode = mode
+		}
+	}
+}
+
+// Service 承载远程节点工作台与交互终端业务。
+type Service struct {
+	store       *db.Store
+	executor    NodeExecutor
+	defaultMode core.RuntimeMode
+
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+
+	simFilesMu    sync.Mutex
+	simFiles      map[string]map[string]*simFileEntry
+	simFilesOrder map[string]uint64
+	simFilesSeq   uint64
+}
+
+// NewService 创建远程节点工作台服务实例。
+func NewService(store *db.Store, opts ...Option) *Service {
+	s := &Service{
+		store:       store,
+		defaultMode: core.ModeLive,
+		shutdownCh:  make(chan struct{}),
+		simFiles:    make(map[string]map[string]*simFileEntry),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// ShutdownCh 返回服务停机广播通道，供交互终端 WebSocket 毫秒级安全退出。
+func (s *Service) ShutdownCh() <-chan struct{} {
+	if s.shutdownCh == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return s.shutdownCh
+}
+
+// CloseStreams 立即广播关闭全部工作台交互终端长连接，防止停机卡满超时。
+func (s *Service) CloseStreams() {
+	s.shutdownOnce.Do(func() {
+		if s.shutdownCh != nil {
+			close(s.shutdownCh)
+		}
+	})
+}
+
+// RuntimeMode 统一经由 core.ResolveRuntimeMode 读取当前系统运行模式（优先 runtime_mode，兜底 mode）。
+func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
+	if s.store == nil || s.store.SQL == nil {
+		return s.defaultMode
+	}
+	return core.ResolveRuntimeMode(ctx, s.store.SQL, s.defaultMode)
+}
+
+// GetNode 查询并校验指定节点是否存在。
+func (s *Service) GetNode(ctx context.Context, nodeID string) (NodeTarget, error) {
+	cleanID := strings.TrimSpace(nodeID)
+	if cleanID == "" {
+		return NodeTarget{}, ErrNodeNotFound
+	}
+	var n NodeTarget
+	err := s.store.SQL.QueryRowContext(
+		ctx,
+		`SELECT id, name, source_type, gpu_type, status, vram_total_gb, vram_used_gb,
+		        COALESCE(endpoint_url, ''), COALESCE(colab_endpoint, ''),
+		        COALESCE(ssh_host, ''), COALESCE(ssh_port, 22), COALESCE(ssh_user, ''), mode
+		 FROM pool_nodes WHERE id = ?`,
+		cleanID,
+	).Scan(
+		&n.ID, &n.Name, &n.SourceType, &n.GPUType, &n.Status,
+		&n.VRAMTotalGB, &n.VRAMUsedGB, &n.EndpointURL, &n.ColabEndpoint,
+		&n.SSHHost, &n.SSHPort, &n.SSHUser, &n.Mode,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NodeTarget{}, ErrNodeNotFound
+	}
+	if err != nil {
+		return NodeTarget{}, fmt.Errorf("查询节点档案失败: %w", err)
+	}
+	return n, nil
+}
+
+// ExecCode 在指定节点执行命令或脚本，并将标准输出、错误与耗时持久化到 workbench_executions。
+func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) (ExecutionRecord, error) {
+	node, err := s.GetNode(ctx, nodeID)
+	if err != nil {
+		return ExecutionRecord{}, err
+	}
+	if node.Status == "stopped" {
+		return ExecutionRecord{}, ErrNodeStopped
+	}
+	code := req.Code
+	if strings.TrimSpace(code) == "" {
+		return ExecutionRecord{}, fmt.Errorf("%w: 执行命令内容不能为空", ErrInvalidInput)
+	}
+	lang := strings.ToLower(strings.TrimSpace(req.Language))
+	if lang == "" {
+		lang = "bash"
+	}
+	if lang != "bash" && lang != "python" {
+		return ExecutionRecord{}, fmt.Errorf("%w: 仅支持 bash 或 python 执行语言", ErrInvalidInput)
+	}
+	timeoutSec := req.TimeoutSeconds
+	if timeoutSec <= 0 {
+		timeoutSec = DefaultExecTimeoutSec
+	}
+	if timeoutSec > MaxExecTimeoutSec {
+		timeoutSec = MaxExecTimeoutSec
+	}
+
+	mode := s.RuntimeMode(ctx)
+	if mode == core.ModeLive && node.Mode == string(core.ModeSimulation) {
+		return ExecutionRecord{}, ErrSimulationNode
+	}
+	started := time.Now()
+	var out ExecOutput
+
+	// BUG-V2-05：演练模式绝对优先走安全隔离沙箱回显，绝不误走真实远端 SSH/Colab 隧道导致报错
+	if mode == core.ModeSimulation {
+		out = simulateExec(node, lang, code)
+	} else if s.executor != nil {
+		out, err = s.executor.Exec(ctx, node, lang, code, time.Duration(timeoutSec)*time.Second)
+		if err != nil {
+			if out.ExitCode == 0 {
+				out.ExitCode = 1
+			}
+			if out.Stderr == "" {
+				out.Stderr = err.Error()
+			}
+		}
+	} else {
+		return ExecutionRecord{}, ErrExecutorUnavailable
+	}
+
+	rec := ExecutionRecord{
+		ID:         "wbe-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		NodeID:     node.ID,
+		Language:   lang,
+		Code:       code,
+		ExitCode:   out.ExitCode,
+		Stdout:     out.Stdout,
+		Stderr:     out.Stderr,
+		DurationMS: max(int64(1), time.Since(started).Milliseconds()),
+		Mode:       string(mode),
+		CreatedAt:  core.UTCNowISO(),
+	}
+
+	saveErr := db.RunWithRetry(ctx, 5, func() error {
+		_, e := s.store.SQL.ExecContext(
+			ctx,
+			`INSERT INTO workbench_executions (
+				id, node_id, language, code, exit_code, stdout, stderr, duration_ms, mode, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rec.ID, rec.NodeID, rec.Language, rec.Code, rec.ExitCode,
+			rec.Stdout, rec.Stderr, rec.DurationMS, rec.Mode, rec.CreatedAt,
+		)
+		return e
+	})
+	if saveErr != nil {
+		return rec, fmt.Errorf("保存工作台执行历史失败: %w", saveErr)
+	}
+	return rec, nil
+}
+
+// simulateExec 为离线演练模式提供安全可控、可验证的常用运维命令与基础 Python 仿真回显。
+func simulateExec(node NodeTarget, lang, code string) ExecOutput {
+	trimmed := unwrapTerminalCwd(strings.TrimSpace(code))
+	lower := strings.ToLower(trimmed)
+	if lang == "python" {
+		return simulatePythonExec(node, trimmed)
+	}
+	switch {
+	case lower == "nvidia-smi" || strings.HasPrefix(lower, "nvidia-smi "):
+		return ExecOutput{
+			ExitCode: 0,
+			Stdout: fmt.Sprintf(
+				"显卡型号: %s | 显存已用: %.1f / %.1f GB | 利用率: 12%% | 温度: 43°C | 节点: %s（演练遥测回显）\n",
+				node.GPUType, node.VRAMUsedGB, node.VRAMTotalGB, node.ID,
+			),
+		}
+	case strings.HasPrefix(lower, "df "):
+		return ExecOutput{
+			ExitCode: 0,
+			Stdout: "文件系统        容量  已用  可用 已用% 挂载点\n" +
+				"/dev/root       195G   32G  163G   17% /\n" +
+				"tmpfs            42G  1.2G   41G    3% /tmp\n",
+		}
+	case lower == "df":
+		return ExecOutput{
+			ExitCode: 0,
+			Stdout: "文件系统        容量  已用  可用 已用% 挂载点\n/dev/root       195G   32G  163G   17% /\n",
+		}
+	case lower == "free" || strings.HasPrefix(lower, "free "):
+		return ExecOutput{
+			ExitCode: 0,
+			Stdout: "              总内存     已用     空闲     共享  缓冲/缓存     可用\n" +
+				"内存:           83Gi    4.6Gi     68Gi    128Mi     10Gi     77Gi\n" +
+				"交换:             0B       0B       0B\n",
+		}
+	case lower == "ps" || strings.HasPrefix(lower, "ps "):
+		return ExecOutput{
+			ExitCode: 0,
+			Stdout: "  PID %CPU %MEM CMD\n" +
+				"    1  0.0  0.1 /sbin/init\n" +
+				"  142  1.2  2.4 python3 -m vllm.entrypoints.openai.api_server --port 8000\n" +
+				"  288  0.1  0.2 /usr/sbin/sshd -D\n",
+		}
+	case lower == "ls" || strings.HasPrefix(lower, "ls "):
+		return ExecOutput{
+			ExitCode: 0,
+			Stdout:   "README.md\nmodels/\nscripts/\n",
+		}
+	case strings.HasPrefix(lower, "echo "):
+		return ExecOutput{ExitCode: 0, Stdout: strings.TrimSpace(trimmed[5:]) + "\n"}
+	case lower == "whoami":
+		return ExecOutput{ExitCode: 0, Stdout: "nexus-sim-root\n"}
+	case lower == "pwd":
+		return ExecOutput{ExitCode: 0, Stdout: "/content\n"}
+	case lower == "uname -a" || lower == "uname":
+		return ExecOutput{ExitCode: 0, Stdout: "Linux colab-nexus-sim 6.8.0 x86_64 GNU/Linux\n"}
+	case strings.HasPrefix(lower, "cd "):
+		target := strings.TrimSpace(trimmed[3:])
+		if idx := strings.Index(target, "&&"); idx >= 0 {
+			rest := strings.TrimSpace(target[idx+2:])
+			if strings.EqualFold(rest, "pwd") {
+				dir := strings.Trim(strings.TrimSpace(target[:idx]), "'\"")
+				if dir == "" {
+					dir = "/content"
+				}
+				return ExecOutput{ExitCode: 0, Stdout: dir + "\n"}
+			}
+			return simulateExec(node, lang, rest)
+		}
+		return ExecOutput{ExitCode: 0, Stdout: ""}
+	default:
+		return ExecOutput{
+			ExitCode: 127,
+			Stderr:   "演练沙箱支持 nvidia-smi、df、free、ps、ls、echo、whoami、pwd、uname、cd 及受控 Python 体检，当前命令未执行。\n",
+		}
+	}
+}
+
+func simulatePythonExec(node NodeTarget, code string) ExecOutput {
+	lower := strings.ToLower(code)
+	// 严格禁止系统调用或未授权导入，避免演练模式假成功。
+	for _, banned := range []string{"os.system", "subprocess", "shutil", "open(", "__import__", "eval(", "exec("} {
+		if strings.Contains(lower, banned) {
+			return ExecOutput{
+				ExitCode: 127,
+				Stderr:   "演练沙箱安全策略禁止执行系统调用或高危 Python 语句，请切换真实运行时执行。\n",
+			}
+		}
+	}
+	var out strings.Builder
+	if strings.Contains(lower, "torch") {
+		freeGB := node.VRAMTotalGB - node.VRAMUsedGB
+		if freeGB < 0 {
+			freeGB = 0
+		}
+		fmt.Fprintf(&out, "PyTorch 版本：2.6.0+cu124（演练沙箱）\nCUDA 是否可用：True\n当前显卡：%s\n可用显存：%.2f GB / 总显存：%.2f GB\n",
+			node.GPUType, freeGB, node.VRAMTotalGB)
+		return ExecOutput{ExitCode: 0, Stdout: out.String()}
+	}
+	for _, rawLine := range strings.Split(code, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "print(") && strings.HasSuffix(line, ")") {
+			inner := strings.TrimSpace(line[len("print(") : len(line)-1])
+			inner = strings.Trim(inner, `"'`)
+			out.WriteString(inner + "\n")
+		}
+	}
+	if out.Len() == 0 {
+		return ExecOutput{
+			ExitCode: 127,
+			Stderr:   "演练沙箱仅支持 PyTorch/CUDA 体检与基础 print() 回显，复杂 Python 脚本请切换真实运行时。\n",
+		}
+	}
+	return ExecOutput{ExitCode: 0, Stdout: out.String()}
+}
+
+// ListExecHistory 查询指定节点最近的代码执行历史记录。
+func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int) ([]ExecutionRecord, error) {
+	if _, err := s.GetNode(ctx, nodeID); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 30
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.store.SQL.QueryContext(
+		ctx,
+		`SELECT id, node_id, language, code, exit_code, stdout, stderr, duration_ms, mode, created_at
+		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC LIMIT ?`,
+		strings.TrimSpace(nodeID), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]ExecutionRecord, 0)
+	for rows.Next() {
+		var r ExecutionRecord
+		if scanErr := rows.Scan(
+			&r.ID, &r.NodeID, &r.Language, &r.Code, &r.ExitCode,
+			&r.Stdout, &r.Stderr, &r.DurationMS, &r.Mode, &r.CreatedAt,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		items = append(items, r)
+	}
+	return items, rows.Err()
+}

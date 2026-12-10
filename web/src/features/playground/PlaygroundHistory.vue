@@ -1,0 +1,316 @@
+<script setup lang="ts">
+// 统一网关试验场历史归档列表（支持百条级模态筛选、关键词检索、星标置顶持久化、每页 10 条分页与一键复用复测）
+import { computed, ref, watch } from "vue";
+import { ChevronLeft, ChevronRight, RotateCcw, Search, Star, Trash2, X } from "lucide-vue-next";
+import type { components } from "@/shared/api/schema.generated";
+import { formatShortTime } from "@/shared/utils/format";
+import StatusBadge from "@/shared/components/StatusBadge.vue";
+import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
+import { isTranscriptionModelName } from "./audioCapabilities";
+
+type PlaygroundTask = components["schemas"]["PlaygroundTask"];
+
+const STARRED_TASKS_KEY = "nexus_v2_playground_starred_tasks";
+const PAGE_SIZE = 10;
+
+const MODALITY_FILTERS = [
+  { key: "all", label: "全部" },
+  { key: "chat", label: "对话" },
+  { key: "image", label: "生图" },
+  { key: "video", label: "视频" },
+  { key: "audio", label: "音频" },
+  { key: "transcription", label: "转写" }
+] as const;
+
+function readStarredTaskIds(): string[] {
+  try {
+    const raw = localStorage.getItem(STARRED_TASKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+const props = defineProps<{
+  tasks: PlaygroundTask[];
+}>();
+
+const emit = defineEmits<{
+  (e: "delete", id: string): void;
+  (e: "reuse", task: PlaygroundTask): void;
+}>();
+
+const pendingDelete = ref<PlaygroundTask | null>(null);
+const modalityFilter = ref<string>("all");
+const searchKeyword = ref("");
+const onlyStarred = ref(false);
+const starredIds = ref<string[]>(readStarredTaskIds());
+const currentPage = ref(1);
+
+watch(
+  starredIds,
+  (ids) => {
+    try {
+      localStorage.setItem(STARRED_TASKS_KEY, JSON.stringify(ids.slice(0, 200)));
+    } catch {
+      // 忽略本地存储受限
+    }
+  },
+  { deep: true }
+);
+
+watch([modalityFilter, searchKeyword, onlyStarred], () => {
+  currentPage.value = 1;
+});
+
+const starredSet = computed(() => new Set(starredIds.value));
+
+function effectiveTaskType(task: PlaygroundTask): string {
+  const raw = (task.task_type || "").toLowerCase();
+  const paramsObj = (task.params && typeof task.params === "object" ? task.params : {}) as Record<string, unknown>;
+  if (
+    raw === "transcription" ||
+    String(paramsObj.operation || "").toLowerCase() === "transcription" ||
+    (raw === "audio" && isTranscriptionModelName(task.model))
+  ) {
+    return "transcription";
+  }
+  return raw;
+}
+
+const filteredTasks = computed(() => {
+  const kw = searchKeyword.value.trim().toLowerCase();
+  const list = props.tasks.filter((task) => {
+    const typeKey = effectiveTaskType(task);
+    if (modalityFilter.value !== "all" && typeKey !== modalityFilter.value) return false;
+    if (onlyStarred.value && !starredSet.value.has(task.id)) return false;
+    if (kw) {
+      const hay = `${task.model} ${task.prompt} ${task.output_text || ""}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+  // 星标收藏置顶，同级保留服务端时间倒序
+  return [...list].sort((a, b) => {
+    const sa = starredSet.value.has(a.id) ? 1 : 0;
+    const sb = starredSet.value.has(b.id) ? 1 : 0;
+    return sb - sa;
+  });
+});
+
+const totalPages = computed(() => Math.max(1, Math.ceil(filteredTasks.value.length / PAGE_SIZE)));
+const safePage = computed(() => Math.min(currentPage.value, totalPages.value));
+const pagedTasks = computed(() => {
+  const start = (safePage.value - 1) * PAGE_SIZE;
+  return filteredTasks.value.slice(start, start + PAGE_SIZE);
+});
+
+function toggleStar(id: string): void {
+  if (starredSet.value.has(id)) {
+    starredIds.value = starredIds.value.filter((x) => x !== id);
+  } else {
+    starredIds.value = [id, ...starredIds.value];
+  }
+}
+
+const TASK_TYPE_LABEL: Record<string, string> = {
+  chat: "对话",
+  image: "生图",
+  video: "视频",
+  audio: "音频",
+  transcription: "转写",
+  embedding: "向量"
+};
+
+function labelOfTaskType(task: PlaygroundTask): string {
+  const key = effectiveTaskType(task);
+  return TASK_TYPE_LABEL[key] || key || "测试";
+}
+
+function toneOfTaskType(task: PlaygroundTask): "info" | "success" | "warning" | "neutral" {
+  const key = effectiveTaskType(task);
+  if (key === "audio" || key === "transcription") return "success";
+  if (key === "video") return "warning";
+  if (key === "chat" || key === "image") return "info";
+  return "neutral";
+}
+
+function confirmDelete(): void {
+  if (!pendingDelete.value) return;
+  const delId = pendingDelete.value.id;
+  starredIds.value = starredIds.value.filter((x) => x !== delId);
+  emit("delete", delId);
+  pendingDelete.value = null;
+}
+
+function resetFilters(): void {
+  modalityFilter.value = "all";
+  searchKeyword.value = "";
+  onlyStarred.value = false;
+  currentPage.value = 1;
+}
+</script>
+
+<template>
+  <section class="nexus-card space-y-3 rounded-2xl p-4 text-xs">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <h3 class="font-semibold text-nexus-text">试验场归档记录（{{ tasks.length }}）</h3>
+        <span class="text-[11px] text-nexus-muted">支持按模态/关键词检索、星标置顶与一键复用复测</span>
+      </div>
+      <div v-if="tasks.length > 0" class="flex flex-wrap items-center gap-1.5">
+        <div class="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-nexus-border bg-nexus-elevated p-0.5">
+          <button
+            v-for="m in MODALITY_FILTERS"
+            :key="m.key"
+            type="button"
+            class="whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium transition"
+            :class="
+              modalityFilter === m.key
+                ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400'
+                : 'text-nexus-muted hover:text-nexus-text'
+            "
+            @click="modalityFilter = m.key"
+          >
+            {{ m.label }}
+          </button>
+        </div>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition"
+          :class="
+            onlyStarred
+              ? 'border-amber-500/45 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+              : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:text-nexus-text'
+          "
+          @click="onlyStarred = !onlyStarred"
+        >
+          <Star class="h-3 w-3" :class="onlyStarred ? 'fill-amber-400 text-amber-500' : ''" />
+          收藏
+        </button>
+        <div class="relative min-w-[160px] flex-1 sm:w-44 sm:flex-none">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
+          <input
+            v-model="searchKeyword"
+            type="text"
+            placeholder="搜模型或提示词..."
+            class="nexus-input bg-nexus-bg py-1 pl-7 pr-6 text-[11px]"
+          />
+          <button
+            v-if="searchKeyword"
+            type="button"
+            aria-label="清空搜索"
+            class="absolute right-1.5 top-1/2 -translate-y-1/2 text-nexus-muted hover:text-nexus-text"
+            @click="searchKeyword = ''"
+          >
+            <X class="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="tasks.length === 0" class="py-6 text-center text-nexus-muted">
+      暂无试验场归档记录，完成一次对话或音视频生成后将自动展示于此。
+    </div>
+    <div v-else-if="filteredTasks.length === 0" class="space-y-2 py-6 text-center text-nexus-muted">
+      <p>当前筛选条件下没有匹配的归档记录。</p>
+      <button type="button" class="text-sky-600 hover:underline dark:text-sky-400" @click="resetFilters">
+        重置全部筛选
+      </button>
+    </div>
+    <template v-else>
+      <div class="divide-y divide-nexus-border">
+        <div
+          v-for="task in pagedTasks"
+          :key="task.id"
+          class="flex items-start justify-between gap-3 py-2.5"
+        >
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <StatusBadge :tone="toneOfTaskType(task)" :label="labelOfTaskType(task)" size="xs" />
+              <span class="truncate font-mono font-medium text-nexus-text">{{ task.model }}</span>
+              <span class="text-[11px] text-nexus-muted">{{ formatShortTime(task.created_at) }}</span>
+            </div>
+            <p class="line-clamp-1 text-nexus-muted">提示词：{{ task.prompt }}</p>
+            <p v-if="task.output_text" class="line-clamp-1 text-[11px] text-nexus-text">
+              结果：{{ task.output_text }}
+            </p>
+          </div>
+          <div class="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              :title="starredSet.has(task.id) ? '取消收藏' : '星标收藏置顶'"
+              class="rounded-lg p-1.5 transition"
+              :class="
+                starredSet.has(task.id)
+                  ? 'text-amber-500 hover:bg-amber-500/10'
+                  : 'text-nexus-muted hover:bg-nexus-elevated hover:text-amber-500'
+              "
+              @click="toggleStar(task.id)"
+            >
+              <Star class="h-3.5 w-3.5" :class="starredSet.has(task.id) ? 'fill-amber-400' : ''" />
+            </button>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-nexus-border bg-nexus-elevated px-2 py-1 text-[11px] text-nexus-muted transition hover:border-sky-500/40 hover:text-sky-600 dark:hover:text-sky-400"
+              title="复用该条记录的模态、模型与提示词"
+              @click="emit('reuse', task)"
+            >
+              <RotateCcw class="h-3 w-3" />
+              复用
+            </button>
+            <button
+              type="button"
+              class="rounded-lg p-1.5 text-nexus-muted hover:bg-rose-500/10 hover:text-rose-600"
+              title="删除记录"
+              @click="pendingDelete = task"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="totalPages > 1"
+        class="flex flex-wrap items-center justify-between gap-2 border-t border-nexus-border pt-2.5 text-[11px]"
+      >
+        <span class="font-mono text-nexus-muted tabular-nums">
+          第 {{ safePage }} / {{ totalPages }} 页 · 匹配 {{ filteredTasks.length }} 条
+        </span>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            :disabled="safePage <= 1"
+            class="nexus-btn-secondary px-2 py-1 text-[11px] disabled:opacity-45"
+            @click="currentPage = Math.max(1, safePage - 1)"
+          >
+            <ChevronLeft class="h-3 w-3" />
+            上一页
+          </button>
+          <button
+            type="button"
+            :disabled="safePage >= totalPages"
+            class="nexus-btn-secondary px-2 py-1 text-[11px] disabled:opacity-45"
+            @click="currentPage = Math.min(totalPages, safePage + 1)"
+          >
+            下一页
+            <ChevronRight class="h-3 w-3" />
+          </button>
+        </div>
+      </div>
+    </template>
+
+    <ConfirmActionModal
+      :open="Boolean(pendingDelete)"
+      title="确认删除该条试验场归档"
+      :description="`确定移除模型「${pendingDelete?.model || ''}」的测试留档记录吗？`"
+      tone="danger"
+      confirm-label="确认删除"
+      @update:open="(v) => { if (!v) pendingDelete = null; }"
+      @confirm="confirmDelete"
+    />
+  </section>
+</template>

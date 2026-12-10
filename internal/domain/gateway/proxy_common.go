@@ -1,0 +1,530 @@
+// 包 gateway 的数据面通用 HTTP 鉴权、JSON 响应编码、错误映射与词元提取工具。
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const maxV1JSONBodyBytes = 4 * 1024 * 1024 // 4 MiB 单次推理请求体保护上限
+
+// 在响应头提交前处理调用方取消。单次上游调用自身超时仍按原策略切换节点。
+func (s *Service) finishCanceledRequest(w http.ResponseWriter, r *http.Request, started time.Time, entry GatewayRequestLog) bool {
+	if r.Context().Err() == nil {
+		return false
+	}
+	entry.StatusCode = 499
+	entry.ErrorMessage = "客户端已取消请求"
+	entry.LatencyMS = time.Since(started).Milliseconds()
+	s.LogRequest(context.WithoutCancel(r.Context()), entry)
+	w.WriteHeader(entry.StatusCode)
+	return true
+}
+
+// extractGatewayAPIKeyForProtocol 按协议优先级提取网关密钥：Anthropic 优先读标准 x-api-key 并兼容 Bearer，其余优先读 Bearer 并兼容 x-api-key。
+func extractGatewayAPIKeyForProtocol(r *http.Request, protocol string) string {
+	readBearer := func() string {
+		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+			return strings.TrimSpace(authHeader[7:])
+		}
+		return ""
+	}
+	readXAPIKey := func() string {
+		return strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
+	if strings.EqualFold(strings.TrimSpace(protocol), "anthropic") {
+		if xKey := readXAPIKey(); xKey != "" {
+			return xKey
+		}
+		return readBearer()
+	}
+	if tok := readBearer(); tok != "" {
+		return tok
+	}
+	return readXAPIKey()
+}
+
+var allModelInferenceScopes = []string{"chat", "messages", "images", "videos", "audio", "embeddings"}
+
+// authenticateV1 校验数据面密钥、作用域与每分钟限流；失败时按协议标准输出错误结构与 Retry-After 头并落盘带 key_id 的审计日志。
+func (s *Service) authenticateV1(w http.ResponseWriter, r *http.Request, scope, protocol string) (GatewayKey, bool) {
+	var allowed []string
+	if strings.TrimSpace(scope) != "" {
+		allowed = []string{strings.TrimSpace(scope)}
+	}
+	return s.authenticateV1Scopes(w, r, allowed, protocol, true)
+}
+
+// authenticateV1AnyModelScope 允许任意推理模型作用域访问 /v1/models 元数据接口，且不扣减推理每分钟 RPM 配额。
+func (s *Service) authenticateV1AnyModelScope(w http.ResponseWriter, r *http.Request, protocol string) (GatewayKey, bool) {
+	return s.authenticateV1Scopes(w, r, allModelInferenceScopes, protocol, false)
+}
+
+func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, allowedScopes []string, protocol string, consumeRPM bool) (GatewayKey, bool) {
+	rawKey := extractGatewayAPIKeyForProtocol(r, protocol)
+	var (
+		key GatewayKey
+		err error
+	)
+	if consumeRPM {
+		key, err = s.VerifyGatewayKeyAnyScope(r.Context(), rawKey, allowedScopes)
+	} else {
+		key, err = s.VerifyGatewayKeyAnyScopeNoRPM(r.Context(), rawKey, allowedScopes)
+	}
+	if err == nil {
+		return key, true
+	}
+	writeError := writeOpenAIError
+	if protocol == "anthropic" {
+		writeError = func(w http.ResponseWriter, status int, message, _, code string) {
+			writeAnthropicErrorWithCode(w, status, message, code)
+		}
+	}
+	switch {
+	case errors.Is(err, ErrKeyExpired):
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: protocol, Model: "-", KeyID: key.ID, RoutingStrategy: DefaultRoutingStrategy,
+			StatusCode: http.StatusUnauthorized, ErrorMessage: err.Error(),
+		})
+		writeError(w, http.StatusUnauthorized, err.Error(), "authentication_error", "key_expired")
+	case errors.Is(err, ErrRateLimited):
+		retryAfter := 1
+		keyID := key.ID
+		var rlErr *RateLimitError
+		if errors.As(err, &rlErr) {
+			if rlErr.RetryAfterSeconds > 0 {
+				retryAfter = rlErr.RetryAfterSeconds
+			}
+			if keyID == "" {
+				keyID = rlErr.Key.ID
+			}
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+			Protocol: protocol, Model: "-", KeyID: keyID, RoutingStrategy: DefaultRoutingStrategy,
+			StatusCode: http.StatusTooManyRequests, ErrorMessage: err.Error(),
+		})
+		writeError(w, http.StatusTooManyRequests, err.Error(), "rate_limit_error", "rate_limit_exceeded")
+	case errors.Is(err, ErrKeyScopeDenied):
+		writeError(w, http.StatusForbidden, err.Error(), "permission_error", "insufficient_scope")
+	default:
+		writeError(w, http.StatusUnauthorized, ErrKeyUnauthorized.Error(), "authentication_error", "invalid_api_key")
+	}
+	return GatewayKey{}, false
+}
+
+// enforceKeyModelAccess 在路由前校验当前密钥的模型白名单；未命中严返 403 + code=model_not_allowed 并落审计含真实 key_id。
+func (s *Service) enforceKeyModelAccess(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	modelName, protocol string,
+	started time.Time,
+) bool {
+	if len(key.AllowedModels) == 0 || keyAllowsModelName(key.AllowedModels, modelName) {
+		return true
+	}
+	s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
+	return false
+}
+
+// filterTargetsForKey 在路由命中后按模型白名单二次收敛候选节点，防止短名调用漂移到未授权组织的同名模型。
+func (s *Service) filterTargetsForKey(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	modelName, protocol string,
+	targets []RouteTarget,
+	started time.Time,
+) ([]RouteTarget, bool) {
+	if len(key.AllowedModels) == 0 {
+		return targets, true
+	}
+	allowed := make([]RouteTarget, 0, len(targets))
+	for _, t := range targets {
+		if keyAllowsModelName(key.AllowedModels, t.ModelName) {
+			allowed = append(allowed, t)
+		}
+	}
+	if len(allowed) == 0 {
+		s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
+		return nil, false
+	}
+	return allowed, true
+}
+
+func (s *Service) rejectModelNotAllowed(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	modelName, protocol string,
+	started time.Time,
+) {
+	msg := fmt.Sprintf("%s：「%s」（该密钥仅授权访问：%s）", ErrModelNotAllowed.Error(), modelName, strings.Join(key.AllowedModels, "、"))
+	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+		Protocol:        protocol,
+		Model:           modelName,
+		KeyID:           key.ID,
+		RoutingStrategy: DefaultRoutingStrategy,
+		StatusCode:      http.StatusForbidden,
+		LatencyMS:       time.Since(started).Milliseconds(),
+		ErrorMessage:    msg,
+	})
+	if strings.EqualFold(strings.TrimSpace(protocol), "anthropic") {
+		writeAnthropicErrorWithCode(w, http.StatusForbidden, msg, "model_not_allowed")
+		return
+	}
+	writeOpenAIError(w, http.StatusForbidden, msg, "permission_error", "model_not_allowed")
+}
+
+// writeUpstreamStatusError 如实透传上游业务状态码（尤其是 4xx），绝不误包为 502。
+func writeUpstreamStatusError(w http.ResponseWriter, upErr *UpstreamStatusError) {
+	errType := strings.TrimSpace(upErr.ErrorType)
+	if errType == "" {
+		if upErr.StatusCode >= 400 && upErr.StatusCode < 500 {
+			errType = "invalid_request_error"
+		} else {
+			errType = "upstream_model_error"
+		}
+	}
+	errCode := strings.TrimSpace(upErr.ErrorCode)
+	if errCode == "" {
+		errCode = fmt.Sprintf("upstream_http_%d", upErr.StatusCode)
+	}
+	writeOpenAIError(w, upErr.StatusCode, upErr.Message, errType, errCode)
+}
+
+// EffectiveUpstreamTimeout 计算各模态实际生效的上游超时时长：视频模态强制保底 >= 600 秒。
+func EffectiveUpstreamTimeout(cfgTimeoutSec int, modality string) time.Duration {
+	sec := max(5, cfgTimeoutSec)
+	if strings.EqualFold(strings.TrimSpace(modality), "video") && sec < MinVideoTimeoutSeconds {
+		sec = MinVideoTimeoutSeconds
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (s *Service) effectiveStreamHeaderTimeout(cfgTimeoutSec int) time.Duration {
+	if s.streamHeaderTimeout > 0 {
+		return s.streamHeaderTimeout
+	}
+	return EffectiveUpstreamTimeout(cfgTimeoutSec, "chat")
+}
+
+func (s *Service) effectiveStreamIdleTimeout(cfgTimeoutSec int) time.Duration {
+	if s.streamIdleTimeout > 0 {
+		return s.streamIdleTimeout
+	}
+	return EffectiveUpstreamTimeout(cfgTimeoutSec, "chat")
+}
+
+// streamIdleWatchdog 基于单定时器实现零 goroutine 泄漏的流式逐帧空闲超时看门狗：
+// 只要上游持续吐出思考或正文词元，每次读到数据行即重置计时，绝不因总对话时长超过 timeout 误杀长思考流。
+type streamIdleWatchdog struct {
+	mu       sync.Mutex
+	timer    *time.Timer
+	duration time.Duration
+	stopped  bool
+	timedOut atomic.Bool
+}
+
+func newStreamIdleWatchdog(cancel context.CancelFunc, idleTimeout time.Duration) *streamIdleWatchdog {
+	w := &streamIdleWatchdog{duration: idleTimeout}
+	if idleTimeout <= 0 {
+		return w
+	}
+	w.timer = time.AfterFunc(idleTimeout, func() {
+		w.timedOut.Store(true)
+		cancel()
+	})
+	return w
+}
+
+func (w *streamIdleWatchdog) Reset() {
+	if w == nil || w.duration <= 0 {
+		return
+	}
+	w.mu.Lock()
+	if !w.stopped && w.timer != nil {
+		w.timer.Reset(w.duration)
+	}
+	w.mu.Unlock()
+}
+
+func (w *streamIdleWatchdog) Stop() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.stopped = true
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.mu.Unlock()
+}
+
+func (w *streamIdleWatchdog) TimedOut() bool {
+	return w != nil && w.timedOut.Load()
+}
+
+// openUpstreamStream 仅对建连与等待上游响应头阶段施加 headerTimeout；
+// 拿到响应头后立刻解除首响头定时器，后续读流由逐帧空闲看门狗接管，彻底消除长思考总时长硬杀 BUG。
+func (s *Service) openUpstreamStream(
+	parentCtx context.Context,
+	headerTimeout time.Duration,
+	buildReq func(context.Context) (*http.Request, error),
+) (*http.Response, context.CancelFunc, error) {
+	streamCtx, cancelStream := context.WithCancel(parentCtx)
+	var headerTimedOut atomic.Bool
+	var headerTimer *time.Timer
+	if headerTimeout > 0 {
+		headerTimer = time.AfterFunc(headerTimeout, func() {
+			headerTimedOut.Store(true)
+			cancelStream()
+		})
+	}
+	req, err := buildReq(streamCtx)
+	if err != nil {
+		if headerTimer != nil {
+			headerTimer.Stop()
+		}
+		cancelStream()
+		return nil, nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := s.httpClient.Do(req)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
+	if err != nil {
+		cancelStream()
+		if headerTimedOut.Load() {
+			return nil, nil, fmt.Errorf("上游流式推理首响头超时（超过 %s 未返回响应头）", headerTimeout)
+		}
+		return nil, nil, fmt.Errorf("上游流式推理连接异常：%s", RedactSecretText(err.Error()))
+	}
+	return resp, cancelStream, nil
+}
+
+// writeOpenAIError 输出 OpenAI 标准结构化错误 JSON，便于各类客户端清晰展示中文诊断。
+func writeOpenAIError(w http.ResponseWriter, statusCode int, message, errType, code string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"message": RedactSecretText(message),
+			"type":    errType,
+			"code":    code,
+		},
+	})
+}
+
+// writeRouteError 将路由与模态隔离错误统一映射为 404 / 503 标准结构化错误。
+func writeRouteError(w http.ResponseWriter, err error) int {
+	status, errType, code := classifyRouteError(err)
+	writeOpenAIError(w, status, err.Error(), errType, code)
+	return status
+}
+
+func classifyRouteError(err error) (int, string, string) {
+	var mmErr *ModalityMismatchError
+	if errors.As(err, &mmErr) {
+		return http.StatusNotFound, "invalid_request_error", "model_modality_mismatch"
+	}
+	if errors.Is(err, ErrModelNotFound) {
+		return http.StatusNotFound, "invalid_request_error", "model_not_found"
+	}
+	if errors.Is(err, ErrNoHealthyNodes) {
+		return http.StatusServiceUnavailable, "service_unavailable_error", "no_healthy_nodes"
+	}
+	return http.StatusBadGateway, "upstream_error", "routing_error"
+}
+
+func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// readJSONMap 通过标准 http.MaxBytesReader 限制单次 JSON 请求体 <= 4 MiB，超限时显式返回 ErrPayloadTooLarge 以输出 413。
+func readJSONMap(w http.ResponseWriter, r *http.Request) (map[string]any, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxV1JSONBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			return nil, fmt.Errorf("%w（上限 %d 字节）", ErrPayloadTooLarge, maxBytesErr.Limit)
+		}
+		return nil, fmt.Errorf("读取请求体失败: %w", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return nil, fmt.Errorf("请求体不是合法的 UTF-8 JSON 对象")
+	}
+	return payload, nil
+}
+
+// writeJSONBodyReadError 统一把请求体超限映射为标准 HTTP 413 Payload Too Large，其余解析错误映射为 400。
+func writeJSONBodyReadError(w http.ResponseWriter, protocol string, err error) {
+	status := http.StatusBadRequest
+	code := "invalid_json"
+	if errors.Is(err, ErrPayloadTooLarge) {
+		status = http.StatusRequestEntityTooLarge
+		code = "payload_too_large"
+	}
+	if strings.EqualFold(strings.TrimSpace(protocol), "anthropic") {
+		writeAnthropicError(w, status, err.Error())
+		return
+	}
+	writeOpenAIError(w, status, err.Error(), "invalid_request_error", code)
+}
+
+// readBodyWithLimit 采用 limit+1 策略读取响应体：一旦超出上限立即返回 ErrResponseTooLarge，绝不静默截断。
+func readBodyWithLimit(r io.Reader, maxBytes int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%w（上限 %d 字节）", ErrResponseTooLarge, maxBytes)
+	}
+	return raw, nil
+}
+
+// decodeChatCompletion checks the common upstream contract before either client protocol reports success.
+func decodeChatCompletion(body []byte) (map[string]any, error) {
+	var completion map[string]any
+	if err := json.Unmarshal(body, &completion); err != nil {
+		return nil, errors.New("上游返回了无效的对话 JSON")
+	}
+	if completion["error"] != nil {
+		if clientErr := classifyEmbeddedUpstreamClientError("对话推理引擎", completion["error"]); clientErr != nil {
+			return nil, clientErr
+		}
+		return nil, errors.New("上游对话响应缺少有效的 choices")
+	}
+	choices, _ := completion["choices"].([]any)
+	if len(choices) == 0 {
+		return nil, errors.New("上游对话响应缺少有效的 choices")
+	}
+	for _, item := range choices {
+		choice, _ := item.(map[string]any)
+		if _, ok := choice["message"].(map[string]any); !ok {
+			return nil, errors.New("上游对话选项缺少 message 对象")
+		}
+	}
+	MirrorChatReasoningResponse(completion)
+	return completion, nil
+}
+
+func validateStreamType(resp *http.Response) error {
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != "text/event-stream" {
+		return errors.New("上游未返回 SSE 事件流")
+	}
+	return nil
+}
+
+func decodeChatChunk(raw string) (map[string]any, error) {
+	var chunk map[string]any
+	if err := json.Unmarshal([]byte(raw), &chunk); err != nil {
+		return nil, errors.New("上游发送了无效的 SSE 对话事件")
+	}
+	if chunk["error"] != nil {
+		if clientErr := classifyEmbeddedUpstreamClientError("流式对话推理引擎", chunk["error"]); clientErr != nil {
+			return nil, clientErr
+		}
+		return nil, errors.New("上游报告流式推理失败")
+	}
+	if _, ok := chunk["choices"].([]any); ok {
+		return chunk, nil
+	}
+	// 放行 vLLM / llama-server stream_options.include_usage=true 返回的纯 usage 统计尾帧（choices 可能为 null 或省略）
+	if _, ok := chunk["usage"].(map[string]any); ok {
+		return chunk, nil
+	}
+	return nil, errors.New("上游 SSE 对话事件缺少 choices")
+}
+
+func cloneShallowMap(src map[string]any) map[string]any {
+	out := make(map[string]any, len(src))
+	maps.Copy(out, src)
+	if ctk, ok := src["chat_template_kwargs"].(map[string]any); ok {
+		nested := make(map[string]any, len(ctk))
+		maps.Copy(nested, ctk)
+		out["chat_template_kwargs"] = nested
+	}
+	return out
+}
+
+func setSSEHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("Connection", "keep-alive")
+}
+
+func extractUsageInts(payload map[string]any) (promptTokens, completionTokens int) {
+	usage, ok := payload["usage"].(map[string]any)
+	if !ok {
+		return 0, 0
+	}
+	if v, ok := usage["prompt_tokens"].(float64); ok {
+		promptTokens = int(v)
+	} else if v, ok := usage["input_tokens"].(float64); ok {
+		promptTokens = int(v)
+	}
+	if v, ok := usage["completion_tokens"].(float64); ok {
+		completionTokens = int(v)
+	} else if v, ok := usage["output_tokens"].(float64); ok {
+		completionTokens = int(v)
+	}
+	return promptTokens, completionTokens
+}
+
+func estimateChatPromptTokens(payload map[string]any) int {
+	msgs, ok := payload["messages"].([]any)
+	if !ok {
+		return 0
+	}
+	var sb strings.Builder
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok {
+			continue
+		}
+		if c, ok := mm["content"].(string); ok {
+			sb.WriteString(c)
+			sb.WriteByte(' ')
+		} else if parts, ok := mm["content"].([]any); ok {
+			for _, p := range parts {
+				if pm, ok := p.(map[string]any); ok {
+					if txt, ok := pm["text"].(string); ok {
+						sb.WriteString(txt)
+						sb.WriteByte(' ')
+					}
+				}
+			}
+		}
+	}
+	return estimateTokens(sb.String())
+}
+
+func (s *Service) upstreamTimeout(ctx context.Context) int {
+	cfg, err := s.GetConfig(ctx)
+	if err != nil || cfg.TimeoutSeconds <= 0 {
+		return DefaultTimeoutSeconds
+	}
+	return cfg.TimeoutSeconds
+}

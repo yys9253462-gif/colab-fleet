@@ -1,0 +1,535 @@
+// 包 mcp 实现星穹算力台二代原生 Streamable HTTP JSON-RPC 2.0 模型上下文协议服务端与方法分发。
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+const (
+	// ProtocolVersion 当前声明支持的模型上下文协议版本。
+	ProtocolVersion = "2025-03-26"
+	// ErrCodeForbidden 标记只读 MCP 密钥越权调用写操作/远端触达工具时的 JSON-RPC 服务端错误码。
+	ErrCodeForbidden = -32003
+)
+
+// ErrWriteScopeRequired 表示当前密钥仅拥有只读权限（mcp_read），被禁止调用写操作或远端触达工具。
+var ErrWriteScopeRequired = errors.New("当前密钥仅拥有只读 MCP 权限（mcp_read），禁止调用写操作或远端触达工具，请更换包含 mcp 作用域的密钥")
+
+type readOnlyScopeCtxKey struct{}
+
+// WithReadOnlyScope 在上下文中标记当前 MCP 请求是否处于只读作用域（mcp_read）。
+func WithReadOnlyScope(ctx context.Context, readOnly bool) context.Context {
+	return context.WithValue(ctx, readOnlyScopeCtxKey{}, readOnly)
+}
+
+func isReadOnlyScope(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(readOnlyScopeCtxKey{}).(bool)
+	return v
+}
+
+// KeyVerifier 定义可选的网关密钥鉴权回调（校验 sk-nexus-... 是否具备 mcp 作用域与限流配额）。
+type KeyVerifier func(ctx context.Context, rawKey, requiredScope string) (keyID string, statusCode int, err error)
+
+// ScopedKeyVerifier 定义支持读写作用域分权的网关密钥鉴权回调（同时识别完整 mcp 与只读 mcp_read 作用域）。
+type ScopedKeyVerifier func(ctx context.Context, rawKey string) (keyID string, readOnly bool, statusCode int, err error)
+
+// CodeRunner 定义可选的远程节点命令执行回调（供 exec_code 工具复用 workbench 服务）。
+type CodeRunner func(ctx context.Context, nodeID, language, code string, timeoutSec int) (map[string]any, error)
+
+// GPUClaimer 定义可选的智能领卡/并发抢卡回调（供 claim_or_race_gpu 工具复用 pool 与 racer 服务）。
+type GPUClaimer func(ctx context.Context, minVRAMGB float64, gpuPriority []string, holder string) (map[string]any, error)
+
+// NodeReleaser 定义可选的节点停机与锁释放回调（供 release_node 工具复用 pool 服务）。
+type NodeReleaser func(ctx context.Context, nodeID string, force bool, reason string) (map[string]any, error)
+
+// RecipeDeployer 定义可选的模型配方一键部署回调（供 deploy_recipe 工具复用 recipes 服务）。
+type RecipeDeployer func(ctx context.Context, recipeID string, nodeID *string, params map[string]any, forceOverride bool) (map[string]any, error)
+
+// RemoteFileLister 定义可选的远端节点目录列举回调（供 list_remote_files 工具复用 workbench 服务）。
+type RemoteFileLister func(ctx context.Context, nodeID, relPath string) (map[string]any, error)
+
+// RequestLogger 定义可选的 MCP 请求审计计量回调（未注入时默认自动直落 gateway_requests 流水表）。
+type RequestLogger func(ctx context.Context, keyID, method string, statusCode int, latencyMS int64, errMsg string)
+
+// Option 定义构造 MCP 服务时的可选扩展项。
+type Option func(*Service)
+
+// WithKeyVerifier 注入网关密钥校验器（用于 POST /mcp 鉴权）。
+func WithKeyVerifier(fn KeyVerifier) Option {
+	return func(s *Service) {
+		s.verifyKey = fn
+	}
+}
+
+// WithScopedKeyVerifier 注入支持 mcp / mcp_read 读写分权的网关密钥校验器（优先于 WithKeyVerifier 生效）。
+func WithScopedKeyVerifier(fn ScopedKeyVerifier) Option {
+	return func(s *Service) {
+		s.verifyScopedKey = fn
+	}
+}
+
+// WithTrustProxyHeaders 显式声明 /api/mcp/snippet 是否采信反向代理转发头（X-Forwarded-Host / X-Forwarded-Proto）。
+func WithTrustProxyHeaders(trust bool) Option {
+	return func(s *Service) {
+		s.trustProxyHeaders = trust
+		s.trustProxyHeadersSet = true
+	}
+}
+
+// WithCodeRunner 注入远程代码执行器（用于 exec_code 工具）。
+func WithCodeRunner(fn CodeRunner) Option {
+	return func(s *Service) {
+		s.runCode = fn
+	}
+}
+
+// WithGPUClaimer 注入智能领卡/并发抢卡回调（用于 claim_or_race_gpu 工具）。
+func WithGPUClaimer(fn GPUClaimer) Option {
+	return func(s *Service) {
+		s.claimGPU = fn
+	}
+}
+
+// WithNodeReleaser 注入节点释放/停机回调（用于 release_node 工具）。
+func WithNodeReleaser(fn NodeReleaser) Option {
+	return func(s *Service) {
+		s.releaseNode = fn
+	}
+}
+
+// WithRecipeDeployer 注入模型配方部署回调（用于 deploy_recipe 工具）。
+func WithRecipeDeployer(fn RecipeDeployer) Option {
+	return func(s *Service) {
+		s.deployRecipe = fn
+	}
+}
+
+// WithRemoteFileLister 注入远端目录浏览回调（用于 list_remote_files 工具）。
+func WithRemoteFileLister(fn RemoteFileLister) Option {
+	return func(s *Service) {
+		s.listFiles = fn
+	}
+}
+
+// WithRequestLogger 注入 MCP 请求计量日志回调（用于 POST /mcp 调用审计）。
+func WithRequestLogger(fn RequestLogger) Option {
+	return func(s *Service) {
+		s.logRequest = fn
+	}
+}
+
+// WithDefaultMode 设置当 system_settings 未指定 mode 时的默认运行模式。
+func WithDefaultMode(mode core.RuntimeMode) Option {
+	return func(s *Service) {
+		if mode == core.ModeLive || mode == core.ModeSimulation {
+			s.defaultMode = mode
+		}
+	}
+}
+
+// Service 承载 JSON-RPC 2.0 MCP 工具分发与实时算力池只读/受控操作能力。
+type Service struct {
+	store                *db.Store
+	verifyKey            KeyVerifier
+	verifyScopedKey      ScopedKeyVerifier
+	trustProxyHeaders    bool
+	trustProxyHeadersSet bool
+	runCode              CodeRunner
+	claimGPU             GPUClaimer
+	releaseNode          NodeReleaser
+	deployRecipe         RecipeDeployer
+	listFiles            RemoteFileLister
+	logRequest           RequestLogger
+	defaultMode          core.RuntimeMode
+}
+
+// NewService 初始化原生模型上下文协议服务。
+func NewService(store *db.Store, opts ...Option) *Service {
+	s := &Service{
+		store:       store,
+		defaultMode: core.ModeLive,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// ToolDefinition 描述暴露给编程智能体的单个 MCP 工具元数据。
+type ToolDefinition struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+}
+
+// IsWriteTool 判断目标 MCP 工具是否属于写操作或远端节点触达类工具（仅完整 mcp 作用域可调用，mcp_read 严禁调用）。
+func IsWriteTool(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "exec_code", "claim_or_race_gpu", "release_node", "deploy_recipe", "list_remote_files":
+		return true
+	default:
+		return false
+	}
+}
+
+// ToolsSchemaForScope 按密钥读写作用域返回可见的 MCP 工具清单：
+// 只读作用域（mcp_read）仅暴露 6 个控制面只读工具；完整作用域（mcp）返回全部 11 个工具。
+func ToolsSchemaForScope(readOnly bool) []ToolDefinition {
+	all := ToolsSchema()
+	if !readOnly {
+		return all
+	}
+	filtered := make([]ToolDefinition, 0, 6)
+	for _, item := range all {
+		if !IsWriteTool(item.Name) {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+// ToolsSchema 返回全部内置 MCP 工具声明列表。
+func ToolsSchema() []ToolDefinition {
+	return []ToolDefinition{
+		{
+			Name:        "pool_overview",
+			Description: "查询星穹算力池实时全局总览：多账号计算单元总余额、活跃燃烧速率、预计续航小时、在线节点与显存聚合及运行模型数。",
+			InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+		},
+		{
+			Name:        "list_accounts",
+			Description: "列出算力池中全部账号的脱敏状态、剩余计算单元余额与实时燃烧速率（绝不含明文凭据）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status": map[string]any{"type": "string", "description": "可选状态过滤：active/frozen/paused/expired"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "list_nodes",
+			Description: "列出混合算力池中的全部显卡节点及其显存占用、算力负载、运行状态与独占锁信息。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"status":      map[string]any{"type": "string", "description": "可选状态过滤：running/warm/stopped/orphan"},
+					"source_type": map[string]any{"type": "string", "description": "可选来源过滤：colab/ssh"},
+					"gpu_type":    map[string]any{"type": "string", "description": "可选显卡型号过滤，如 G4-Blackwell-96GB、L4、T4"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "list_models",
+			Description: "查询当前在线运行的全部多模态模型部署状态、归属节点、协议类型与推理接入地址。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"protocol": map[string]any{"type": "string", "description": "可选协议过滤：openai-chat/openai-image/openai-video/openai-audio"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "list_recipes",
+			Description: "查询模型配方库及六档显卡显存与官方参考费率矩阵（含 G4-Blackwell-96GB 基准 12.35 CU/h）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"category": map[string]any{"type": "string", "description": "可选分类过滤：llm/uncensored/image/video/audio/custom"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "get_billing_summary",
+			Description: "查询当前模式今日已耗计算单元、近 30 天累计消耗、账号总剩余额度与实时燃烧速率。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"days": map[string]any{"type": "integer", "default": 30, "description": "统计天数（1~365）"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "exec_code",
+			Description: "在指定活跃算力节点执行 Bash 或 Python 代码片段并返回标准输出、标准错误与耗时。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"node_id":         map[string]any{"type": "string", "description": "目标节点编号"},
+					"language":        map[string]any{"type": "string", "enum": []string{"bash", "python"}, "default": "bash"},
+					"code":            map[string]any{"type": "string", "description": "待执行命令或代码"},
+					"timeout_seconds": map[string]any{"type": "integer", "default": 30},
+				},
+				"required":             []string{"node_id", "code"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "claim_or_race_gpu",
+			Description: "按最低显存与显卡优先级认领空闲可用显卡节点，若暂无空闲卡则自动发起并发抢卡任务。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"min_vram_gb":  map[string]any{"type": "number", "default": 16, "description": "所需最低显存（GB）"},
+					"gpu_priority": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "优先显卡型号顺序，如 [\"G4-Blackwell-96GB\",\"A100-80GB\",\"L4\"]"},
+					"holder":       map[string]any{"type": "string", "description": "可选独占锁持有人标识（留空则不加独占锁）"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "release_node",
+			Description: "安全释放指定算力节点的独占锁或停机回收云端实例以停止计费。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"node_id": map[string]any{"type": "string", "description": "目标算力节点编号"},
+					"force":   map[string]any{"type": "boolean", "default": false, "description": "是否强制回收释放"},
+					"reason":  map[string]any{"type": "string", "description": "释放或停机说明"},
+				},
+				"required":             []string{"node_id"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "deploy_recipe",
+			Description: "按模型配方编号一键部署至空闲优先显卡节点（支持指定节点、可调参数与强行覆盖显存拦截）。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"recipe_id":      map[string]any{"type": "string", "description": "模型配方编号（可先通过 list_recipes 获取）"},
+					"node_id":        map[string]any{"type": "string", "description": "可选指定目标节点编号（留空自动优选空闲显卡）"},
+					"params":         map[string]any{"type": "object", "description": "可选部署参数覆盖（如 quantization/max_model_len/port）"},
+					"force_override": map[string]any{"type": "boolean", "default": false, "description": "是否强制忽略显存与磁盘安全防爆上限"},
+				},
+				"required":             []string{"recipe_id"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "list_remote_files",
+			Description: "只读浏览指定在线算力节点工作目录内的文件与子目录清单。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"node_id": map[string]any{"type": "string", "description": "目标算力节点编号"},
+					"path":    map[string]any{"type": "string", "default": "", "description": "相对工作目录路径（留空为默认根目录）"},
+				},
+				"required":             []string{"node_id"},
+				"additionalProperties": false,
+			},
+		},
+	}
+}
+
+// RateLimitError 携带触发 MCP 限流时的退避秒数，供 POST /mcp 下发标准 Retry-After 响应头。
+type RateLimitError struct {
+	RetryAfterSeconds int
+	Err               error
+}
+
+func (e *RateLimitError) Error() string {
+	if e != nil && e.Err != nil {
+		return e.Err.Error()
+	}
+	return "请求频率超出该密钥的每分钟配额限制，请稍后重试"
+}
+
+func (e *RateLimitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+func rpcOK(id any, result any) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  result,
+	})
+	return b
+}
+
+func rpcErr(id any, code int, message string) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
+		},
+	})
+	return b
+}
+
+// RuntimeMode 统一经由 core.ResolveRuntimeMode 读取当前生效运行模式（优先 runtime_mode，兜底 mode）。
+func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
+	if s.store == nil || s.store.SQL == nil {
+		return s.defaultMode
+	}
+	return core.ResolveRuntimeMode(ctx, s.store.SQL, s.defaultMode)
+}
+
+// HandleJSONRPC 解析并执行单条 JSON-RPC 2.0 MCP 请求，返回响应字节流及是否为无需回包的通知。
+// 严格遵循 JSON-RPC 2.0：仅当请求对象中完全缺少 "id" 字段时视为通知（返 202 空体）；显式 "id": null 仍视为请求并回显 "id": null。
+func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) ([]byte, bool) {
+	var req rpcRequest
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		return rpcErr(nil, -32700, "JSON-RPC 报文解析失败，请检查请求体格式"), false
+	}
+	hasID := len(req.ID) > 0
+	var idVal any
+	if hasID {
+		if err := json.Unmarshal(req.ID, &idVal); err != nil {
+			return rpcErr(nil, -32600, "无效的 JSON-RPC 2.0 请求（id 字段格式非法）"), false
+		}
+	}
+	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		return rpcErr(idVal, -32600, "无效的 JSON-RPC 2.0 请求（缺少 jsonrpc=2.0 或 method）"), false
+	}
+
+	// JSON-RPC 2.0 通知帧：请求对象中完全未提供 "id" 成员，服务端不得返回响应体（HTTP 202 Accepted）。
+	if !hasID {
+		return nil, true
+	}
+
+	switch req.Method {
+	case "initialize":
+		return rpcOK(idVal, map[string]any{
+			"protocolVersion": ProtocolVersion,
+			"capabilities": map[string]any{
+				"tools": map[string]any{"listChanged": false},
+			},
+			"serverInfo": map[string]any{
+				"name":    "colab-nexus-v2",
+				"version": core.Version,
+			},
+		}), false
+	case "ping":
+		return rpcOK(idVal, map[string]any{}), false
+	case "tools/list":
+		return rpcOK(idVal, map[string]any{
+			"tools": ToolsSchemaForScope(isReadOnlyScope(ctx)),
+		}), false
+	case "tools/call":
+		return s.handleToolCall(ctx, idVal, req.Params), false
+	default:
+		return rpcErr(idVal, -32601, fmt.Sprintf("不支持的 MCP 方法：%s", req.Method)), false
+	}
+}
+
+func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.RawMessage) []byte {
+	var params struct {
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
+	}
+	if len(rawParams) == 0 || json.Unmarshal(rawParams, &params) != nil || strings.TrimSpace(params.Name) == "" {
+		return rpcErr(id, -32602, "tools/call 必须提供非空工具名称 name")
+	}
+	if params.Arguments == nil {
+		params.Arguments = map[string]any{}
+	}
+
+	toolName := strings.TrimSpace(params.Name)
+	if isReadOnlyScope(ctx) && IsWriteTool(toolName) {
+		return rpcErr(id, ErrCodeForbidden, fmt.Sprintf("当前密钥仅拥有只读 MCP 权限（mcp_read），禁止调用写操作或远端触达工具「%s」，请更换包含完整 mcp 作用域的密钥", toolName))
+	}
+
+	var data map[string]any
+	var err error
+	switch toolName {
+	case "pool_overview":
+		data, err = s.toolPoolOverview(ctx)
+	case "list_accounts":
+		data, err = s.toolListAccounts(ctx, params.Arguments)
+	case "list_nodes":
+		data, err = s.toolListNodes(ctx, params.Arguments)
+	case "list_models":
+		data, err = s.toolListModels(ctx, params.Arguments)
+	case "list_recipes":
+		data, err = s.toolListRecipes(ctx, params.Arguments)
+	case "get_billing_summary":
+		data, err = s.toolBillingSummary(ctx, params.Arguments)
+	case "exec_code":
+		data, err = s.toolExecCode(ctx, params.Arguments)
+	case "claim_or_race_gpu":
+		data, err = s.toolClaimOrRaceGPU(ctx, params.Arguments)
+	case "release_node":
+		data, err = s.toolReleaseNode(ctx, params.Arguments)
+	case "deploy_recipe":
+		data, err = s.toolDeployRecipe(ctx, params.Arguments)
+	case "list_remote_files":
+		data, err = s.toolListRemoteFiles(ctx, params.Arguments)
+	default:
+		return rpcErr(id, -32602, fmt.Sprintf("未注册的 MCP 工具：%s", params.Name))
+	}
+
+	if err != nil {
+		return rpcOK(id, map[string]any{
+			"isError": true,
+			"content": []map[string]any{{"type": "text", "text": err.Error()}},
+		})
+	}
+	pretty, _ := json.MarshalIndent(data, "", "  ")
+	return rpcOK(id, map[string]any{
+		"isError":           false,
+		"content":           []map[string]any{{"type": "text", "text": string(pretty)}},
+		"structuredContent": data,
+	})
+}
+
+func (s *Service) recordMCPAudit(ctx context.Context, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
+	cleanMethod := strings.TrimSpace(method)
+	if cleanMethod == "" {
+		cleanMethod = "mcp"
+	}
+	if s.logRequest != nil {
+		s.logRequest(ctx, keyID, cleanMethod, statusCode, latencyMS, errMsg)
+		return
+	}
+	if s.store == nil || s.store.SQL == nil {
+		return
+	}
+	mode := string(s.RuntimeMode(ctx))
+	logID := "req-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	// 按字符截断：按字节截断会切出非法 UTF-8，PostgreSQL 会拒绝整条审计写入。
+	if r := []rune(strings.ToValidUTF8(errMsg, "")); len(r) > 400 {
+		errMsg = string(r[:400])
+	}
+	_ = db.RunWithRetry(ctx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(
+			ctx,
+			`INSERT INTO gateway_requests (
+				id, protocol, model, node_id, key_id, routing_strategy,
+				status_code, prompt_tokens, completion_tokens, latency_ms, mode, error_message, created_at
+			) VALUES (?, 'mcp', ?, NULL, NULLIF(?, ''), 'mcp_direct', ?, 0, 0, ?, ?, NULLIF(?, ''), ?)`,
+			logID, cleanMethod, strings.TrimSpace(keyID), statusCode, latencyMS, mode, strings.TrimSpace(errMsg), core.UTCNowISO(),
+		)
+		return err
+	})
+}

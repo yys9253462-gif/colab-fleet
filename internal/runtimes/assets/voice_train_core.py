@@ -1,0 +1,206 @@
+"""星穹算力台：专属音色训练节点脚本（整理录音、训练、导出、谷歌云盘保存）。
+
+支持三种官方训练方式：
+- voxcpm2  ：OpenBMB VoxCPM2 官方 LoRA（Apache-2.0）
+- omnivoice：k2-fsa OmniVoice 官方 LoRA（代码 Apache-2.0，权重 CC-BY-NC）
+- qwen3tts ：Qwen3-TTS 官方单说话人微调（基于 1.7B-Base，Apache-2.0）
+
+用法: python voice_train.py <prep|train|status|export|cancel|cleanup> <任务目录> [JSON 参数]
+每个子命令最后输出一行 __NEXUS_TRAIN__{json}，供控制面解析。训练代码固定到已验证的官方提交。
+"""
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MARK = "__NEXUS_TRAIN__"
+CACHE = Path(os.environ.get("NEXUS_MM_CACHE_DIR") or "/tmp/nexus_mm_models")
+LORA_CACHE = Path("/tmp/nexus_voice_loras")
+SRC_ROOT = Path("/content/nexus_train")
+SR = 24000
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF☀-➿️]")
+
+REPOS = {
+    "voxcpm2": ("https://github.com/OpenBMB/VoxCPM.git", "300e4260b509066151d623dc9c0aa922cf82232b", "_voxcpm_src"),
+    "omnivoice": ("https://github.com/k2-fsa/OmniVoice.git", "4d5ed0f0621507e8aebd4560bde316549e85c553", "_omnivoice_src"),
+    "qwen3tts": ("https://github.com/QwenLM/Qwen3-TTS.git", "022e286b98fbec7e1e916cb940cdf532cd9f488e", "_qwen3tts_src"),
+}
+# 训练结果中真正需要保存的文件（第一个为主权重文件）
+RESULT_FILES = {
+    "voxcpm2": ["lora_weights.safetensors", "lora_config.json"],
+    "omnivoice": ["adapter_model.safetensors", "adapter_config.json"],
+    "qwen3tts": ["model.safetensors", "config.json"],
+}
+MIN_FREE_GB = {"voxcpm2": 13, "omnivoice": 10, "qwen3tts": 24}
+QWEN_SPEAKER = "nexus_voice"
+QWEN_BASE = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+QWEN_TOKENIZER = "Qwen/Qwen3-TTS-Tokenizer-12Hz"
+LANG_NAMES = {"zh": "zh", "yue": "yue", "en": "en", "ja": "ja", "ko": "ko"}
+
+
+def emit(obj):
+    print(MARK + json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def fail(msg):
+    emit({"ok": False, "error": msg})
+    sys.exit(0)
+
+
+def read_json(p, default=None):
+    try:
+        return json.loads(Path(p).read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+# ---------------- 整理录音 ----------------
+
+
+def split_segments(y, min_sec=3.0, max_sec=10.0):
+    import librosa
+
+    intervals = librosa.effects.split(y, top_db=35, frame_length=2048, hop_length=512)
+    pieces = []
+    for s, e in intervals:
+        while (e - s) / SR > max_sec + 2:
+            pieces.append([s, s + int(max_sec * SR)])
+            s += int(max_sec * SR)
+        pieces.append([s, e])
+    segs, cur = [], None
+    for s, e in pieces:
+        if cur is None:
+            cur = [s, e]
+            continue
+        gap = (s - cur[1]) / SR
+        if (e - cur[0]) / SR <= max_sec and gap <= 1.0 and (cur[1] - cur[0]) / SR < min_sec:
+            cur[1] = e
+        elif (e - cur[0]) / SR <= max_sec and gap <= 0.5:
+            cur[1] = e
+        else:
+            segs.append(cur)
+            cur = [s, e]
+    if cur is not None:
+        segs.append(cur)
+    pad = int(0.15 * SR)
+    return [(max(0, s - pad), min(len(y), e + pad)) for s, e in segs if (e - s) / SR >= 1.5]
+
+
+def cmd_prep(job, args):
+    import librosa
+    import numpy as np
+    import soundfile as sf
+
+    src = job / "source.wav"
+    if not src.is_file():
+        fail("找不到上传的录音")
+    y, _ = librosa.load(str(src), sr=SR, mono=True)
+    y = np.asarray(y, dtype="float32")
+    total = len(y) / SR
+    if total < 60:
+        fail(f"录音只有 {total:.0f} 秒，训练至少需要 1 分钟，建议 5～10 分钟")
+    peak = float(np.max(np.abs(y))) if len(y) else 0.0
+    if peak > 0:
+        y = y * min(1.0, 0.95 / peak)
+    segs = split_segments(y)
+    if len(segs) < 10:
+        fail("切出的有效句子太少，请确认录音里有清晰的人声且没有长时间背景音乐")
+    clips = job / "clips"
+    shutil.rmtree(clips, ignore_errors=True)
+    clips.mkdir(parents=True)
+    paths = []
+    for i, (s, e) in enumerate(segs):
+        p = clips / f"{i:04d}.wav"
+        sf.write(str(p), y[s:e], SR, subtype="PCM_16")
+        paths.append(p)
+    from funasr import AutoModel
+    from funasr.utils.postprocess_utils import rich_transcription_postprocess
+
+    # 走 HuggingFace（Colab 在海外，ModelScope 下载极慢）
+    asr = AutoModel(model="FunAudioLLM/SenseVoiceSmall", hub="hf", device="cuda:0", disable_update=True, disable_pbar=True, log_level="ERROR")
+    lang = (args.get("language") or "auto").strip() or "auto"
+    texts = []
+    for i in range(0, len(paths), 16):
+        batch = [str(p) for p in paths[i : i + 16]]
+        for r in asr.generate(input=batch, language=lang, use_itn=True, batch_size=len(batch)):
+            texts.append(EMOJI_RE.sub("", rich_transcription_postprocess(r.get("text", ""))).strip())
+    items = [{"idx": i, "start": round(s / SR, 2), "end": round(e / SR, 2), "text": t} for i, ((s, e), t) in enumerate(zip(segs, texts))]
+    (job / "segments.json").write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+    emit({"ok": True, "total_sec": round(total, 1), "segments": items})
+
+
+# ---------------- 训练 ----------------
+
+
+def ensure_repo(model):
+    url, commit, name = REPOS[model]
+    repo = SRC_ROOT / name
+    marker = repo / ".nexus_commit"
+    if marker.is_file() and marker.read_text().strip() == commit:
+        return repo
+    tmp = repo.with_name(repo.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    run = lambda *a: subprocess.run(list(a), cwd=tmp, check=True, capture_output=True, text=True, timeout=600)
+    run("git", "init", "-q")
+    run("git", "remote", "add", "origin", url)
+    run("git", "fetch", "-q", "--depth", "1", "origin", commit)
+    run("git", "checkout", "-q", "FETCH_HEAD")
+    (tmp / ".nexus_commit").write_text(commit)
+    shutil.rmtree(repo, ignore_errors=True)
+    tmp.rename(repo)
+    return repo
+
+
+def find_model_dir(*names):
+    for n in names:
+        p = CACHE / n
+        if p.is_dir() and any(p.glob("*.safetensors")):
+            return p
+    return None
+
+
+def proc_alive(job):
+    try:
+        pid = int((job / "train.pid").read_text().strip())
+        os.kill(pid, 0)
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore")
+        return pid if "nexus_train_job" in cmdline else 0
+    except Exception:
+        return 0
+
+
+def pip_ensure(pkg, module):
+    try:
+        __import__(module)
+        return
+    except Exception:
+        pass
+    uv = shutil.which("uv")
+    cmd = [uv, "pip", "install", "-q", "--python", sys.executable, pkg] if uv else [sys.executable, "-m", "pip", "install", "-q", pkg]
+    subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=900)
+
+
+def load_manifest(job):
+    rows = [json.loads(l) for l in (job / "train_manifest.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    if len(rows) < 10:
+        fail("可用句子少于 10 条，无法训练")
+    return rows
+
+
+def write_runner(job, script_lines):
+    # 第一行注释带上任务标记，供 proc_alive 识别训练进程
+    body = "# nexus_train_job\nset -e -o pipefail\n" + "\n".join(script_lines) + "\n"
+    (job / "runner.sh").write_text(body, encoding="utf-8")
+    for f in ("train.log", "exit_code"):
+        (job / f).unlink(missing_ok=True)
+    runner = f'bash "{job}/runner.sh" nexus_train_job > "{job}/train.log" 2>&1; echo $? > "{job}/exit_code"'
+    p = subprocess.Popen(["bash", "-c", runner, "nexus_train_job"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (job / "train.pid").write_text(str(p.pid))

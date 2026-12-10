@@ -1,0 +1,162 @@
+// 强类型接口请求客户端（自动携带会话令牌、兼容反代相对路径与全量中文人话错误翻译）
+import {
+  extractValidationErrors,
+  translateHttpError,
+  translateNetworkError
+} from "@/shared/utils/friendlyErrors";
+import { changeLoginMarker, clearPendingOAuth, loginChangedEvent } from "@/shared/utils/pendingOAuth";
+
+const TOKEN_STORAGE_KEY = "nexus_v2_admin_token";
+
+window.addEventListener("storage", (event) => {
+  if (event.storageArea === localStorage && (event.key === TOKEN_STORAGE_KEY || event.key === null)) {
+    clearPendingOAuth();
+    window.dispatchEvent(new Event(loginChangedEvent));
+  }
+});
+
+let unauthorizedHook: (() => void) | null = null;
+
+export function getStoredToken(): string {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+}
+
+export function setStoredToken(token: string): void {
+  if (!token || token !== getStoredToken()) changeLoginMarker();
+  if (token) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } else {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+  }
+}
+
+export function onUnauthorized(cb: () => void): void {
+  unauthorizedHook = cb;
+}
+
+export class ApiError extends Error {
+  status: number;
+  detail: string;
+  fieldErrors: string[];
+  retryAfterSeconds?: number;
+
+  constructor(
+    status: number,
+    detail: string,
+    fieldErrors: string[] = [],
+    retryAfterSeconds?: number
+  ) {
+    super(detail);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.fieldErrors = fieldErrors;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+function parseRetryAfterSeconds(
+  headerVal: string | null,
+  parsed: Record<string, unknown> | null
+): number | undefined {
+  if (headerVal) {
+    const trimmed = headerVal.trim();
+    const numeric = Number(trimmed);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return Math.ceil(numeric);
+    }
+    const targetMs = Date.parse(trimmed);
+    if (Number.isFinite(targetMs)) {
+      const diffSec = Math.ceil((targetMs - Date.now()) / 1000);
+      if (diffSec > 0) return diffSec;
+    }
+  }
+  if (parsed) {
+    const rawBody = parsed.retry_after_seconds ?? parsed.retry_after;
+    const numeric = typeof rawBody === "number" ? rawBody : Number(rawBody);
+    if (Number.isFinite(numeric) && numeric > 0) {
+      return Math.ceil(numeric);
+    }
+  }
+  return undefined;
+}
+
+export function resolveApiUrl(path: string): string {
+  const clean = path.startsWith("/") ? path.slice(1) : path;
+  return `./${clean}`;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+// 远端执行、部署、重配、同步、扫描、抢卡、导入等后端本身可能运行数分钟（工作台命令最长 600 秒），给足 15 分钟。
+const LONG_REQUEST_TIMEOUT_MS = 15 * 60_000;
+const LONG_REQUEST_PATH_RE = /\/(exec|deploy|reconfigure|sync|sync-all|scan-orphans|allocate|import|restore|racer\/tasks|cli|oauth|whoami|terminal|files|upload|v1\/)/i;
+
+export async function apiFetch<T>(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    skipAuth?: boolean;
+    signal?: AbortSignal;
+    /** 请求超时毫秒数，默认 120 秒；传 0 关闭（长耗时操作自行传入 signal 控制）。 */
+    timeoutMs?: number;
+  } = {}
+): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: "application/json"
+  };
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (!options.skipAuth) {
+    const token = getStoredToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  // 默认超时：后端或网络挂起时，弹窗的 busy 状态会让关闭按钮失效，没有超时用户只能刷新页面。
+  const timeoutMs =
+    options.timeoutMs ?? (LONG_REQUEST_PATH_RE.test(path) ? LONG_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS);
+  let signal = options.signal;
+  if (timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    signal =
+      signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeoutSignal]) : signal ?? timeoutSignal;
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(resolveApiUrl(path), {
+      method: options.method || "GET",
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal
+    });
+  } catch (err) {
+    throw new ApiError(0, translateNetworkError(err));
+  }
+
+  if (res.status === 401 && !options.skipAuth && unauthorizedHook) {
+    unauthorizedHook();
+  }
+
+  const rawText = await res.text();
+  let parsed: Record<string, unknown> | null = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    const fieldErrors = extractValidationErrors(parsed);
+    const detail = translateHttpError(res.status, parsed, rawText);
+    const retryAfterSeconds = parseRetryAfterSeconds(res.headers.get("Retry-After"), parsed);
+    throw new ApiError(res.status, detail, fieldErrors, retryAfterSeconds);
+  }
+
+  return (parsed ?? {}) as T;
+}

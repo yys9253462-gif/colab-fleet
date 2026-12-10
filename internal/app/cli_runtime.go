@@ -1,0 +1,272 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+)
+
+// EvictAccountCLICache 在账号删除、变更代理或重新绑定 CLI 时主动驱逐其短期核验缓存，防止内存慢漏与陈旧凭据复用。
+func (b *colabRuntimeBridge) EvictAccountCLICache(accountID string) {
+	if b == nil || strings.TrimSpace(accountID) == "" {
+		return
+	}
+	b.cliVerifyMu.Lock()
+	delete(b.cliVerifyCache, strings.TrimSpace(accountID))
+	b.cliVerifyMu.Unlock()
+}
+
+func (b *colabRuntimeBridge) pruneExpiredCLICacheLocked(now time.Time) {
+	for id, entry := range b.cliVerifyCache {
+		if !now.Before(entry.expiresAt) {
+			delete(b.cliVerifyCache, id)
+		}
+	}
+}
+
+func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
+	if b.accounts == nil || accountID == "" {
+		return nil, nil
+	}
+	// 先查 60 秒短期核验缓存（目录与代理未变时免重复拉起外部 colab whoami 抢锁）。
+	now := time.Now()
+	b.cliVerifyMu.Lock()
+	if cached, ok := b.cliVerifyCache[accountID]; ok && now.Before(cached.expiresAt) {
+		b.cliVerifyMu.Unlock()
+		if cached.profile != nil {
+			cached.profile.SetDefaultProxy(b.resolveDefaultProxyForAccount(ctx, accountID))
+		}
+		return cached.profile, nil
+	}
+	if len(b.cliVerifyCache) > 32 {
+		b.pruneExpiredCLICacheLocked(now)
+	}
+	// 同账号同毫秒并发起飞的多区域探测共享一次真实 WhoAmI 核验与令牌预热，避免并发抢写密钥环。
+	if b.cliVerifyInflight == nil {
+		b.cliVerifyInflight = make(map[string]*cliVerifyFlight)
+	}
+	if flight, ok := b.cliVerifyInflight[accountID]; ok {
+		b.cliVerifyMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.profile, flight.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	flight := &cliVerifyFlight{done: make(chan struct{})}
+	b.cliVerifyInflight[accountID] = flight
+	b.cliVerifyMu.Unlock()
+
+	profile, dir, email, proxyURL, err := b.resolveVerifiedAccountCLI(ctx, accountID)
+	flight.profile, flight.err = profile, err
+	close(flight.done)
+
+	b.cliVerifyMu.Lock()
+	if b.cliVerifyInflight[accountID] == flight {
+		delete(b.cliVerifyInflight, accountID)
+	}
+	if err == nil {
+		if b.cliVerifyCache == nil {
+			b.cliVerifyCache = make(map[string]cliVerifyCacheEntry)
+		}
+		b.cliVerifyCache[accountID] = cliVerifyCacheEntry{
+			profile:   profile,
+			dir:       dir,
+			email:     email,
+			proxyURL:  proxyURL,
+			expiresAt: time.Now().Add(cliVerifyCacheTTL),
+		}
+	} else {
+		delete(b.cliVerifyCache, accountID)
+	}
+	b.cliVerifyMu.Unlock()
+	return profile, err
+}
+
+// accountCLIUnverifiedFast 供已有存活复用隧道的热路径快速加载原生 CLIProfile，跳过外部 WhoAmI 联网往返。
+func (b *colabRuntimeBridge) accountCLIUnverifiedFast(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
+	if b.accounts == nil || accountID == "" {
+		return nil, nil
+	}
+	dir, err := b.accounts.NativeCLIProfile(ctx, accountID)
+	if err != nil || dir == "" {
+		return nil, err
+	}
+	profile, err := colab.NewCLIProfile(os.Getenv("COLAB_NEXUS_CLI_BIN"), dir)
+	if err != nil {
+		return nil, err
+	}
+	if profile.UsesWebADC() {
+		return nil, errors.New("该 CLI 环境使用网页授权，但账号缺少对应的 Google 绑定，请重新绑定")
+	}
+	profile.SetDefaultProxy(b.resolveDefaultProxyForAccount(ctx, accountID))
+	return profile, nil
+}
+
+func (b *colabRuntimeBridge) resolveVerifiedAccountCLI(ctx context.Context, accountID string) (*colab.CLIProfile, string, string, string, error) {
+	// Browser-authorized CLI accounts manage runtimes through the public Colab API.
+	dir, err := b.accounts.NativeCLIProfile(ctx, accountID)
+	if err != nil || dir == "" {
+		return nil, "", "", "", err
+	}
+	profile, err := colab.NewCLIProfile(os.Getenv("COLAB_NEXUS_CLI_BIN"), dir)
+	if err != nil {
+		return nil, "", "", "", err
+	}
+	if profile.UsesWebADC() {
+		return nil, "", "", "", errors.New("该 CLI 环境使用网页授权，但账号缺少对应的 Google 绑定，请重新绑定")
+	}
+	proxyURL := b.resolveDefaultProxyForAccount(ctx, accountID)
+	profile.SetDefaultProxy(proxyURL)
+	var email string
+	if err := b.store.SQL.QueryRowContext(ctx, "SELECT email FROM accounts WHERE id=?", accountID).Scan(&email); err != nil {
+		return nil, "", "", "", err
+	}
+	identity, err := profile.WhoAmI(ctx)
+	if err != nil {
+		return nil, "", "", "", err
+	}
+	if !strings.EqualFold(identity.Email, email) {
+		return nil, "", "", "", errors.New("CLI 环境当前登录的账号与登记邮箱不同")
+	}
+	return profile, dir, email, proxyURL, nil
+}
+
+func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest) (*racer.AllocateResult, error) {
+	var dialFn colab.DialContextFunc
+	if req.DialContext != nil && !req.IsDirect {
+		dialFn = colab.DialContextFunc(req.DialContext)
+	}
+	var lastTimeoutErr error
+	for _, accel := range expandAcceleratorPriority(req.GPUPriority) {
+		name := "nexus-" + uuid.NewString()
+		session, err := cli.AllocateViaProxy(ctx, name, accel, false, dialFn)
+		if errors.Is(err, colab.ErrNoCapacity) {
+			continue
+		}
+		if errors.Is(err, colab.ErrCLIAllocationTimeout) {
+			// 谷歌机房分配慢/无库存等待超时（代理桥正常）：绝不包装为 ProxyRouteError，严防冤杀健康代理，继续试后续档位。
+			lastTimeoutErr = err
+			continue
+		}
+		if errors.Is(err, colab.ErrCLIProxyFailed) || (dialFn != nil && errors.Is(err, colab.ErrGeoRestricted)) {
+			return nil, &racer.ProxyRouteError{Message: err.Error()}
+		}
+		if errors.Is(err, colab.ErrRateLimit) || errors.Is(err, colab.ErrTooManyAssignments) {
+			code := http.StatusTooManyRequests
+			if errors.Is(err, colab.ErrTooManyAssignments) {
+				code = http.StatusPreconditionFailed
+			}
+			return nil, &racer.RateLimitError{StatusCode: code, CooldownSeconds: 90, Message: err.Error()}
+		}
+		if err != nil {
+			return nil, err
+		}
+		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
+		return &racer.AllocateResult{
+			ManagedCLI: true, RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
+			GPUType: spec.Label, VRAMTotalGB: spec.VRAMGB, VerifiedVRAMGB: spec.VRAMGB,
+			DiskTotalGB: spec.DiskGB, CUPerHour: spec.CUPerHour, Mode: string(core.ModeLive),
+			CLISessionName: session.Name, ColabEndpoint: session.Endpoint, AllocatedRegion: req.RegionLabel,
+		}, nil
+	}
+	if lastTimeoutErr != nil {
+		return nil, lastTimeoutErr
+	}
+	return nil, colab.ErrNoCapacity
+}
+
+// A single omitted session must never take a working GPU out of the pool.
+func findCLIRuntime(ctx context.Context, cli *colab.CLIProfile, endpoint string) (*colab.CLIListedSession, error) {
+	list, err := cli.Sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].Endpoint == endpoint {
+			return &list[i], nil
+		}
+	}
+	usage, err := cli.Usage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	recheck, err := cli.Sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range recheck {
+		if recheck[i].Endpoint == endpoint {
+			return &recheck[i], nil
+		}
+	}
+	first, err := colab.LegacyInventoryEndpoints(usage, colab.CLIAssignments(list))
+	if err != nil {
+		return nil, err
+	}
+	second, err := colab.LegacyInventoryEndpoints(usage, colab.CLIAssignments(recheck))
+	if err != nil {
+		return nil, err
+	}
+	if !maps.Equal(first, second) {
+		return nil, errors.New("官方 CLI 返回的两次实例清单不同，请稍后复核")
+	}
+	return nil, nil
+}
+
+func releaseCLI(ctx context.Context, cli *colab.CLIProfile, req pool.ReleaseRuntimeRequest) (bool, error) {
+	session, err := findCLIRuntime(ctx, cli, req.ColabEndpoint)
+	if err != nil {
+		return false, err
+	}
+	if session == nil {
+		return req.EnforceDoubleCheck, nil
+	}
+	if session.Name == "" || (req.CLISessionName != "" && req.CLISessionName != session.Name) {
+		return false, fmt.Errorf("%w: 本账号的 CLI 环境没有该实例的匹配会话", pool.ErrStopNotVerified)
+	}
+	if err := cli.Stop(ctx, session.Name, session.Endpoint); err != nil {
+		return false, err
+	}
+	return req.EnforceDoubleCheck, nil
+}
+
+func scanCLI(ctx context.Context, cli *colab.CLIProfile) ([]pool.RemoteAssignment, error) {
+	sessions, err := cli.Sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pool.RemoteAssignment, 0, len(sessions))
+	for _, session := range sessions {
+		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
+		createdAt := ""
+		if t, ok := cli.SessionCreatedAt(session.Name); ok {
+			createdAt = t.Format("2006-01-02T15:04:05Z")
+		}
+		out = append(out, pool.RemoteAssignment{
+			ColabEndpoint:  session.Endpoint,
+			CLISessionName: session.Name,
+			GPUType:        spec.Label,
+			VRAMTotalGB:    spec.VRAMGB,
+			CUPerHour:      spec.CUPerHour,
+			CreatedAt:      createdAt,
+		})
+	}
+	return out, nil
+}
+
+func canOpenColabTunnel(opts colab.TunnelConnectOptions) bool {
+	return opts.CLIProfile != nil || (opts.ProxyURL != "" && opts.ProxyToken != "")
+}

@@ -1,0 +1,246 @@
+<script setup lang="ts">
+import { computed, ref, watch } from "vue";
+import { useMutation, useQueryClient } from "@tanstack/vue-query";
+import { AlertCircle, CheckCircle2, Eye, EyeOff, KeyRound } from "lucide-vue-next";
+import { apiFetch } from "@/shared/api/client";
+import { useAuthStore } from "@/shared/stores/authStore";
+import { useUiStore } from "@/shared/stores/uiStore";
+
+interface PasswordStrength {
+  score: 0 | 1 | 2 | 3 | 4;
+  label: string;
+  barColor: string;
+  textColor: string;
+  tip: string;
+}
+
+const ui = useUiStore();
+const auth = useAuthStore();
+const queryClient = useQueryClient();
+
+const currentPassword = ref("");
+const newPassword = ref("");
+const confirmPassword = ref("");
+const showCurrentPwd = ref(false);
+const showNewPwd = ref(false);
+const showConfirmPwd = ref(false);
+const formError = ref("");
+
+watch([currentPassword, newPassword, confirmPassword], () => {
+  if (formError.value) formError.value = "";
+});
+
+const strength = computed<PasswordStrength>(() => {
+  const pwd = newPassword.value;
+  if (!pwd) {
+    return {
+      score: 0,
+      label: "待输入",
+      barColor: "bg-nexus-elevated",
+      textColor: "text-nexus-muted",
+      tip: "建议 12 位以上字母、数字与符号组合"
+    };
+  }
+  const len = Array.from(pwd).length;
+  let score = 0;
+  if (len >= 8) score += 1;
+  if (len >= 12) score += 1;
+  const kinds = [/[a-z]/.test(pwd), /[A-Z]/.test(pwd), /\d/.test(pwd), /[^a-zA-Z0-9]/.test(pwd)].filter(Boolean).length;
+  if (kinds >= 2) score += 1;
+  if (kinds >= 3) score += 1;
+  if (len < 8) score = Math.min(score, 1);
+
+  const clamped = Math.max(1, Math.min(4, score)) as 1 | 2 | 3 | 4;
+  if (clamped === 1) {
+    return { score: 1, label: "偏弱", barColor: "bg-rose-500", textColor: "text-rose-600 dark:text-rose-400", tip: len < 8 ? "至少 8 位字符" : "建议混用大小写与数字" };
+  }
+  if (clamped === 2) {
+    return { score: 2, label: "尚可", barColor: "bg-amber-500", textColor: "text-amber-600 dark:text-amber-300", tip: "满足基础安全要求" };
+  }
+  if (clamped === 3) {
+    return { score: 3, label: "良好", barColor: "bg-sky-500", textColor: "text-sky-600 dark:text-sky-300", tip: "防护强度良好" };
+  }
+  return { score: 4, label: "极佳", barColor: "bg-emerald-500", textColor: "text-emerald-600 dark:text-emerald-300", tip: "高强度管理员口令" };
+});
+
+const confirmMatched = computed(
+  () => confirmPassword.value.length > 0 && newPassword.value === confirmPassword.value
+);
+const confirmMismatch = computed(
+  () => confirmPassword.value.length > 0 && newPassword.value !== confirmPassword.value
+);
+
+const changePwdMutation = useMutation({
+  mutationFn: () =>
+    apiFetch<{ ok: boolean; message: string }>("/api/auth/change-password", {
+      method: "POST",
+      body: {
+        current_password: currentPassword.value,
+        new_password: newPassword.value
+      }
+    }),
+  onSuccess: (res) => {
+    ui.notify("success", res.message || "管理员口令修改成功");
+    currentPassword.value = "";
+    newPassword.value = "";
+    confirmPassword.value = "";
+    formError.value = "";
+    void auth.refreshStatus();
+    void queryClient.invalidateQueries({ queryKey: ["settings-auth-sessions"] });
+  },
+  onError: (err) => {
+    const msg = err instanceof Error ? err.message : "请核对原口令是否正确";
+    formError.value = msg;
+    ui.notify("error", "修改管理员口令失败", msg);
+  }
+});
+
+function handleChangePassword(): void {
+  formError.value = "";
+  if (!currentPassword.value) {
+    formError.value = "请输入当前管理员口令";
+    return;
+  }
+  if (Array.from(newPassword.value).length < 8) {
+    formError.value = "新口令长度至少需 8 位字符";
+    return;
+  }
+  if (newPassword.value !== confirmPassword.value) {
+    formError.value = "两次输入的新口令不一致，请重新核对";
+    return;
+  }
+  changePwdMutation.mutate();
+}
+</script>
+
+<template>
+  <section class="nexus-card p-5">
+    <div class="mb-4 flex items-center gap-2">
+      <KeyRound class="h-4 w-4 text-blue-600 dark:text-blue-400" />
+      <h3 class="text-sm font-semibold text-nexus-text">修改管理员口令</h3>
+    </div>
+
+    <form class="space-y-4" @submit.prevent="handleChangePassword">
+      <div class="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+        <div>
+          <label class="mb-1 block text-xs text-nexus-muted">当前口令</label>
+          <div class="relative">
+            <input
+              v-model="currentPassword"
+              :type="showCurrentPwd ? 'text' : 'password'"
+              autocomplete="current-password"
+              placeholder="输入当前登录口令"
+              class="nexus-input pr-9"
+            />
+            <button
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+              :aria-label="showCurrentPwd ? '隐藏当前口令' : '显示当前口令'"
+              @click="showCurrentPwd = !showCurrentPwd"
+            >
+              <EyeOff v-if="showCurrentPwd" class="h-3.5 w-3.5" />
+              <Eye v-else class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs text-nexus-muted">新管理员口令（至少 8 位）</label>
+          <div class="relative">
+            <input
+              v-model="newPassword"
+              :type="showNewPwd ? 'text' : 'password'"
+              autocomplete="new-password"
+              placeholder="建议字母、数字与符号组合"
+              class="nexus-input pr-9"
+            />
+            <button
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+              :aria-label="showNewPwd ? '隐藏新口令' : '显示新口令'"
+              @click="showNewPwd = !showNewPwd"
+            >
+              <EyeOff v-if="showNewPwd" class="h-3.5 w-3.5" />
+              <Eye v-else class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <!-- 4 格口令强度实时条 -->
+          <div class="mt-1.5 space-y-1">
+            <div class="grid grid-cols-4 gap-1">
+              <div
+                v-for="level in 4"
+                :key="level"
+                class="h-1 rounded-full transition-colors duration-200"
+                :class="strength.score >= level ? strength.barColor : 'bg-nexus-elevated'"
+              />
+            </div>
+            <div class="flex items-center justify-between text-[10px]">
+              <span class="truncate text-nexus-muted">{{ strength.tip }}</span>
+              <span class="shrink-0 font-medium" :class="strength.textColor">{{ strength.label }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="mb-1 flex items-center justify-between gap-2 text-xs">
+            <label class="text-nexus-muted">再次确认新口令</label>
+            <span v-if="confirmMatched" class="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              <CheckCircle2 class="h-3 w-3" />
+              一致
+            </span>
+            <span v-else-if="confirmMismatch" class="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+              不一致
+            </span>
+          </div>
+          <div class="relative">
+            <input
+              v-model="confirmPassword"
+              :type="showConfirmPwd ? 'text' : 'password'"
+              autocomplete="new-password"
+              placeholder="再次输入新口令"
+              class="nexus-input pr-9"
+              :class="
+                confirmMismatch
+                  ? 'border-rose-500/65 focus:border-rose-500 focus:ring-rose-500/20'
+                  : confirmMatched
+                    ? 'border-emerald-500/60 focus:border-emerald-500 focus:ring-emerald-500/20'
+                    : ''
+              "
+            />
+            <button
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-1 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+              :aria-label="showConfirmPwd ? '隐藏确认口令' : '显示确认口令'"
+              @click="showConfirmPwd = !showConfirmPwd"
+            >
+              <EyeOff v-if="showConfirmPwd" class="h-3.5 w-3.5" />
+              <Eye v-else class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div
+        v-if="formError"
+        role="alert"
+        class="flex items-center gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+      >
+        <AlertCircle class="h-4 w-4 shrink-0 text-rose-500" />
+        <span>{{ formError }}</span>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <span class="text-[11px] text-nexus-muted">
+          口令经高强度单向哈希保存，修改后其余历史登录会话将按安全策略立即失效。
+        </span>
+        <button
+          type="submit"
+          :disabled="changePwdMutation.isPending.value"
+          class="nexus-btn-primary py-2"
+        >
+          {{ changePwdMutation.isPending.value ? "保存中..." : "确认更新口令" }}
+        </button>
+      </div>
+    </form>
+  </section>
+</template>

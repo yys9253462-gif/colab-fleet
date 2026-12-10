@@ -1,0 +1,97 @@
+# 星穹算力台二代 · 进阶高并发双面分离编排（控制面 / 多副本推理网关 / 后台任务机 + PostgreSQL + Redis）
+x-ready-dependencies: &ready-dependencies
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
+x-runtime-env: &runtime-env
+  COLAB_NEXUS_HOST: "0.0.0.0"
+  COLAB_NEXUS_PORT: "8765"
+  COLAB_NEXUS_DATABASE_URL: "postgres://nexus@postgres:5432/colab_nexus?sslmode=disable"
+  PGPASSWORD: ${NEXUS_PG_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
+  COLAB_NEXUS_REDIS_URL: "redis://redis:6379/0"
+  COLAB_NEXUS_MASTER_KEY: "${COLAB_NEXUS_MASTER_KEY:?请设置共享加密主密钥}"
+  COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: colab_nexus
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: ${NEXUS_PG_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  control:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: colab-nexus-v2:latest
+    restart: unless-stopped
+    depends_on: *ready-dependencies
+    ports:
+      - "127.0.0.1:18765:8765"
+    environment:
+      <<: *runtime-env
+      COLAB_NEXUS_ROLE: "control"
+      COLAB_NEXUS_PUBLIC_BASE_URL: "${COLAB_NEXUS_PUBLIC_BASE_URL:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_TYPE: "${COLAB_NEXUS_GOOGLE_CLIENT_TYPE:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_ID: "${COLAB_NEXUS_GOOGLE_CLIENT_ID:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_SECRET: "${COLAB_NEXUS_GOOGLE_CLIENT_SECRET:-}"
+      COLAB_NEXUS_GOOGLE_REDIRECT_URI: "${COLAB_NEXUS_GOOGLE_REDIRECT_URI:-}"
+      COLAB_NEXUS_CLI_BIN: "${COLAB_NEXUS_CLI_BIN:-}"
+      COLAB_NEXUS_CLI_PROFILE_DIR: "${COLAB_NEXUS_CLI_PROFILE_DIR:-}"
+      COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
+
+  gateway:
+    image: colab-nexus-v2:latest
+    restart: unless-stopped
+    depends_on: *ready-dependencies
+    deploy:
+      mode: replicated
+      replicas: 2
+    environment:
+      <<: *runtime-env
+      COLAB_NEXUS_ROLE: "gateway"
+      COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
+
+  gateway-proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [gateway]
+    ports:
+      - "127.0.0.1:18766:8765"
+    volumes:
+      - ./gateway.Caddyfile:/etc/caddy/Caddyfile:ro
+
+  worker:
+    image: colab-nexus-v2:latest
+    restart: unless-stopped
+    depends_on: *ready-dependencies
+    environment:
+      <<: *runtime-env
+      COLAB_NEXUS_ROLE: "worker"
+
+volumes:
+  pg_data:
+  redis_data:

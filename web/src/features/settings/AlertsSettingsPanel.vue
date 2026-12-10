@@ -1,0 +1,373 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from "vue";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { AlertCircle, Bell, Pencil, Plus, Send, Trash2 } from "lucide-vue-next";
+import { apiFetch } from "@/shared/api/client";
+import type { components } from "@/shared/api/schema.generated";
+import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
+import EmptyState from "@/shared/components/EmptyState.vue";
+import ModalDialog from "@/shared/components/ModalDialog.vue";
+import StatusBadge from "@/shared/components/StatusBadge.vue";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { maskSensitive } from "@/shared/utils/format";
+
+type SystemSettingsOut = components["schemas"]["SystemSettingsOut"];
+type WebhookItem = components["schemas"]["WebhookItem"];
+
+interface WebhookTestResult {
+  ok: boolean;
+  status_code?: number;
+  latency_ms?: number;
+  message?: string;
+}
+
+const CHANNEL_LABELS: Record<string, string> = {
+  generic: "通用回调",
+  feishu: "飞书机器人",
+  dingtalk: "钉钉机器人",
+  telegram: "Telegram 机器人",
+  discord: "Discord 频道"
+};
+
+const ui = useUiStore();
+const queryClient = useQueryClient();
+
+// 告警通道新增/编辑弹窗、内联报错、删除确认与测试状态
+const webhookModalOpen = ref(false);
+const editingWebhookTarget = ref<WebhookItem | null>(null);
+const webhookFormError = ref("");
+const pendingDeleteWebhook = ref<WebhookItem | null>(null);
+const testingWebhookId = ref<string | null>(null);
+const webhookForm = reactive({
+  name: "",
+  channel: "generic",
+  url: "",
+  enabled: true
+});
+
+watch(
+  () => [webhookForm.name, webhookForm.channel, webhookForm.url, webhookForm.enabled],
+  () => {
+    if (webhookFormError.value) webhookFormError.value = "";
+  }
+);
+
+function openCreateWebhookModal(): void {
+  editingWebhookTarget.value = null;
+  webhookForm.name = "";
+  webhookForm.channel = "generic";
+  webhookForm.url = "";
+  webhookForm.enabled = true;
+  webhookFormError.value = "";
+  webhookModalOpen.value = true;
+}
+
+function openEditWebhookModal(wh: WebhookItem): void {
+  editingWebhookTarget.value = wh;
+  webhookForm.name = wh.name || "";
+  webhookForm.channel = wh.channel || "generic";
+  webhookForm.url = wh.url || "";
+  webhookForm.enabled = Boolean(wh.enabled);
+  webhookFormError.value = "";
+  webhookModalOpen.value = true;
+}
+
+const settingsQuery = useQuery({
+  queryKey: ["system-settings"],
+  queryFn: () => apiFetch<SystemSettingsOut>("/api/settings")
+});
+const webhooks = computed<WebhookItem[]>(() => settingsQuery.data.value?.webhooks ?? []);
+
+const updateWebhooksMutation = useMutation({
+  mutationFn: (nextList: WebhookItem[]) =>
+    apiFetch<SystemSettingsOut>("/api/settings", {
+      method: "PATCH",
+      body: { webhooks: nextList }
+    }),
+  onSuccess: (saved) => {
+    queryClient.setQueryData(["system-settings"], saved);
+    webhookModalOpen.value = false;
+    editingWebhookTarget.value = null;
+    webhookFormError.value = "";
+    pendingDeleteWebhook.value = null;
+    webhookForm.name = "";
+    webhookForm.url = "";
+    webhookForm.channel = "generic";
+    webhookForm.enabled = true;
+    ui.notify("success", "告警通知通道列表已更新");
+    void queryClient.invalidateQueries({ queryKey: ["system-settings"] });
+  },
+  onError: (err) => {
+    const msg = err instanceof Error ? err.message : "请核对回调地址格式";
+    webhookFormError.value = msg;
+    ui.notify("error", "保存告警通道失败", msg);
+  }
+});
+
+const testWebhookMutation = useMutation({
+  mutationFn: (wh: WebhookItem) => {
+    testingWebhookId.value = wh.id || wh.name;
+    return apiFetch<WebhookTestResult>("/api/settings/webhooks/test", {
+      method: "POST",
+      body: {
+        id: wh.id || undefined,
+        name: wh.name,
+        channel: wh.channel || "generic",
+        url: wh.url
+      }
+    });
+  },
+  onSuccess: (res, wh) => {
+    const latency = typeof res.latency_ms === "number" ? ` · 耗时 ${res.latency_ms}ms` : "";
+    if (res.ok) {
+      ui.notify("success", `「${wh.name}」测试派发成功`, `${res.message || "远端已接收"}${latency}`);
+    } else {
+      ui.notify(
+        "error",
+        `「${wh.name}」测试未通过`,
+        `${res.message || `状态码 ${res.status_code ?? "--"}`}${latency}`
+      );
+    }
+  },
+  onError: (err) => {
+    ui.notify("error", "测试告警通道失败", err instanceof Error ? err.message : "请检查网络与地址");
+  },
+  onSettled: () => {
+    testingWebhookId.value = null;
+  }
+});
+
+function submitWebhookForm(): void {
+  const cleanName = webhookForm.name.trim();
+  const cleanUrl = webhookForm.url.trim();
+  if (!cleanName) {
+    webhookFormError.value = "请填写告警通道名称";
+    return;
+  }
+  if (!/^https?:\/\//i.test(cleanUrl)) {
+    webhookFormError.value = "回调地址必须以 http:// 或 https:// 开头";
+    return;
+  }
+  webhookFormError.value = "";
+  const editing = editingWebhookTarget.value;
+  if (editing) {
+    const nextList = webhooks.value.map((item) =>
+      (editing.id && item.id === editing.id) || item === editing
+        ? {
+            ...item,
+            name: cleanName,
+            channel: webhookForm.channel,
+            url: cleanUrl,
+            enabled: webhookForm.enabled
+          }
+        : item
+    );
+    updateWebhooksMutation.mutate(nextList);
+    return;
+  }
+  const nextList: WebhookItem[] = [
+    ...webhooks.value,
+    {
+      name: cleanName,
+      channel: webhookForm.channel,
+      url: cleanUrl,
+      enabled: webhookForm.enabled
+    }
+  ];
+  updateWebhooksMutation.mutate(nextList);
+}
+
+function toggleWebhookEnabled(target: WebhookItem): void {
+  const nextList = webhooks.value.map((item) =>
+    (target.id && item.id === target.id) || item === target
+      ? { ...item, enabled: !item.enabled }
+      : item
+  );
+  updateWebhooksMutation.mutate(nextList);
+}
+
+function deleteWebhookItem(target: WebhookItem): void {
+  const nextList = webhooks.value.filter(
+    (item) => !((target.id && item.id === target.id) || item === target)
+  );
+  updateWebhooksMutation.mutate(nextList);
+}
+</script>
+
+<template>
+  <div class="space-y-5">
+    <section v-if="!settingsQuery.data.value" class="nexus-card p-5 text-sm text-nexus-muted" aria-live="polite">
+      <template v-if="settingsQuery.isError.value">
+        <p role="alert">读取告警通道失败，请重试。</p>
+        <button type="button" class="nexus-btn-secondary mt-3" @click="settingsQuery.refetch()">重新加载</button>
+      </template>
+      <p v-else>正在读取告警通道…</p>
+    </section>
+    <section v-else class="nexus-card space-y-3.5 p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <Bell class="h-4 w-4 text-amber-500" />
+          <h3 class="text-sm font-semibold text-nexus-text">外部告警通知通道</h3>
+          <span class="num-tabular rounded-full bg-nexus-elevated px-2 py-0.5 text-[10px] text-nexus-muted">
+            {{ webhooks.length }} 条
+          </span>
+        </div>
+        <button type="button" class="nexus-btn-secondary py-1.5 text-xs" @click="openCreateWebhookModal">
+          <Plus class="h-3.5 w-3.5 text-blue-500" />
+          新增告警通道
+        </button>
+      </div>
+
+      <EmptyState
+        v-if="webhooks.length === 0"
+        compact
+        illustration="shield"
+        title="尚未配置外部告警通知通道"
+        description="支持接入飞书、钉钉、Telegram、Discord 或自定义回调地址，在节点失联、游离卡漏费或算力临期时第一时间送达提醒。"
+        primary-label="新增首个告警通道"
+        @primary="openCreateWebhookModal"
+      />
+
+      <div v-else class="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+        <div
+          v-for="wh in webhooks"
+          :key="wh.id || wh.name"
+          class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/50 px-3.5 py-2.5 text-xs"
+        >
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="truncate font-semibold text-nexus-text">{{ wh.name }}</span>
+              <StatusBadge
+                :label="CHANNEL_LABELS[wh.channel || 'generic'] || wh.channel || '通用回调'"
+                tone="info"
+                size="xs"
+              />
+              <StatusBadge
+                :tone="wh.enabled ? 'success' : 'neutral'"
+                :label="wh.enabled ? '已启用' : '已停用'"
+                size="xs"
+              />
+            </div>
+            <div
+              class="mt-0.5 truncate font-mono text-[11px] text-nexus-muted"
+              :title="maskSensitive(wh.url, ui.privacyMask, 18, 6)"
+            >
+              {{ maskSensitive(wh.url, ui.privacyMask, 18, 6) }}
+            </div>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              :disabled="testingWebhookId === (wh.id || wh.name)"
+              class="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-nexus-text transition hover:border-blue-500/40 disabled:opacity-45 sm:min-h-0 sm:px-2"
+              @click="testWebhookMutation.mutate(wh)"
+            >
+              <Send class="h-3 w-3 text-blue-500" />
+              {{ testingWebhookId === (wh.id || wh.name) ? "派发中" : "测试" }}
+            </button>
+            <button
+              type="button"
+              :disabled="updateWebhooksMutation.isPending.value"
+              class="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-secondary transition hover:border-blue-500/40 hover:text-nexus-text sm:min-h-0 sm:px-2"
+              title="编辑通道名称、平台或回调地址"
+              @click="openEditWebhookModal(wh)"
+            >
+              <Pencil class="h-3 w-3" />
+              编辑
+            </button>
+            <button
+              type="button"
+              :disabled="updateWebhooksMutation.isPending.value"
+              class="min-h-[32px] rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-muted transition hover:text-nexus-text sm:min-h-0 sm:px-2"
+              @click="toggleWebhookEnabled(wh)"
+            >
+              {{ wh.enabled ? "停用" : "启用" }}
+            </button>
+            <button
+              type="button"
+              :disabled="updateWebhooksMutation.isPending.value"
+              class="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 p-1 text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-400 sm:min-h-0 sm:min-w-0 sm:p-1.5"
+              title="删除通道"
+              aria-label="删除该告警通道"
+              @click="pendingDeleteWebhook = wh"
+            >
+              <Trash2 class="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 新增 / 编辑告警通道弹窗 -->
+    <ModalDialog
+      v-model:open="webhookModalOpen"
+      :title="editingWebhookTarget ? '编辑外部告警通知通道' : '新增外部告警通知通道'"
+      subtitle="回调地址入库后自动脱敏保存，支持即时测试连通性"
+      size="sm"
+      :busy="updateWebhooksMutation.isPending.value"
+    >
+      <form class="space-y-3.5 text-xs" @submit.prevent="submitWebhookForm">
+        <label class="block space-y-1">
+          <span class="font-medium text-nexus-muted">通道名称</span>
+          <input
+            v-model="webhookForm.name"
+            data-autofocus
+            type="text"
+            maxlength="40"
+            placeholder="例如：运维飞书值班群"
+            class="nexus-input"
+          />
+        </label>
+        <label class="block space-y-1">
+          <span class="font-medium text-nexus-muted">通知平台类型</span>
+          <select v-model="webhookForm.channel" class="nexus-select">
+            <option value="generic">通用 HTTP 回调（JSON）</option>
+            <option value="feishu">飞书群机器人</option>
+            <option value="dingtalk">钉钉群机器人</option>
+            <option value="telegram">Telegram 机器人</option>
+            <option value="discord">Discord 频道回调</option>
+          </select>
+        </label>
+        <label class="block space-y-1">
+          <span class="font-medium text-nexus-muted">回调地址（HTTP / HTTPS）</span>
+          <input
+            v-model="webhookForm.url"
+            type="url"
+            placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+            class="nexus-input font-mono"
+          />
+        </label>
+        <label class="flex cursor-pointer items-center gap-2 text-nexus-text">
+          <input v-model="webhookForm.enabled" type="checkbox" class="h-4 w-4 rounded accent-blue-600" />
+          {{ editingWebhookTarget ? "启用此告警通道派发" : "创建后立即启用告警派发" }}
+        </label>
+
+        <div
+          v-if="webhookFormError"
+          role="alert"
+          class="flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300"
+        >
+          <AlertCircle class="h-3.5 w-3.5 shrink-0 text-rose-500" />
+          <span>{{ webhookFormError }}</span>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="nexus-btn-secondary py-1.5" @click="webhookModalOpen = false">取消</button>
+          <button type="submit" :disabled="updateWebhooksMutation.isPending.value" class="nexus-btn-primary py-1.5">
+            {{ updateWebhooksMutation.isPending.value ? "保存中..." : editingWebhookTarget ? "更新通道" : "保存通道" }}
+          </button>
+        </div>
+      </form>
+    </ModalDialog>
+
+    <ConfirmActionModal
+      :open="pendingDeleteWebhook !== null"
+      title="确认删除告警通知通道"
+      :description="`确定移除告警通道「${pendingDeleteWebhook?.name || ''}」？移除后该通道将不再接收节点异常与临期算力提醒。`"
+      confirm-label="确认删除"
+      :loading="updateWebhooksMutation.isPending.value"
+      @update:open="(v) => { if (!v) pendingDeleteWebhook = null; }"
+      @confirm="pendingDeleteWebhook && deleteWebhookItem(pendingDeleteWebhook)"
+    />
+  </div>
+</template>

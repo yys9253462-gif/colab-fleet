@@ -1,0 +1,235 @@
+// 包 proxies 的多区域多候选槽位检索与按节点懒建连拨号能力（支撑多区域抢卡备胎热切与零实例泄漏）。
+package proxies
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+)
+
+// RegionCandidateMeta 描述某国家槽位内的单个候选代理节点轻量元数据（不提前拉起内嵌 sing-box 实例）。
+type RegionCandidateMeta struct {
+	NodeID      string
+	NodeName    string
+	Protocol    string
+	RegionCode  string
+	RegionLabel string
+	RegionFlag  string
+	LatencyMs   int
+	IsDirect    bool
+}
+
+// RegionSlotMeta 描述单个国家/地区槽位及其按健康度与延迟排序的多备胎候选节点列表。
+type RegionSlotMeta struct {
+	RegionCode  string
+	RegionLabel string
+	RegionFlag  string
+	IsDirect    bool
+	Candidates  []RegionCandidateMeta
+}
+
+// ListRegionCandidates 按请求国家列表返回每个国家下全部可用的多备胎候选元数据（纯只读不启动内核，避免零用泄漏）。
+func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string, includeDirect bool) ([]RegionSlotMeta, error) {
+	wantCodes := make([]string, 0, len(regionCodes))
+	wantSet := make(map[string]struct{}, len(regionCodes))
+	wantDirect := includeDirect
+	for _, raw := range regionCodes {
+		c := strings.ToUpper(strings.TrimSpace(raw))
+		if c == "" {
+			continue
+		}
+		if c == "DIRECT" {
+			wantDirect = true
+			continue
+		}
+		if _, dup := wantSet[c]; !dup {
+			wantSet[c] = struct{}{}
+			wantCodes = append(wantCodes, c)
+		}
+	}
+
+	rows, err := s.store.SQL.QueryContext(ctx, `
+		SELECT n.id, n.name, n.protocol, n.region_code, n.region_label, n.region_flag,
+		       n.colab_recommended, n.latency_ms
+		FROM proxy_nodes n
+		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
+		WHERE n.enabled = 1
+		  AND COALESCE(s.enabled, 1) = 1
+		  AND (n.last_test_ok IS NULL OR n.last_test_ok = 1)
+		ORDER BY
+			CASE WHEN n.last_test_ok = 1 THEN 0 ELSE 1 END ASC,
+			n.colab_recommended DESC,
+			COALESCE(n.latency_ms, 999999) ASC,
+			n.id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("检索多区域候选代理槽位失败: %w", err)
+	}
+	defer rows.Close()
+
+	grouped := make(map[string]*RegionSlotMeta)
+	recFlag := make(map[string]bool)
+	for rows.Next() {
+		var (
+			c   RegionCandidateMeta
+			rec int
+			lat sql.NullInt64
+		)
+		if scanErr := rows.Scan(&c.NodeID, &c.NodeName, &c.Protocol, &c.RegionCode, &c.RegionLabel, &c.RegionFlag, &rec, &lat); scanErr != nil {
+			return nil, scanErr
+		}
+		rc := strings.ToUpper(strings.TrimSpace(c.RegionCode))
+		if rc == "" {
+			rc = "UN"
+		}
+		c.RegionCode = rc
+		if len(wantSet) > 0 {
+			if _, ok := wantSet[rc]; !ok {
+				continue
+			}
+		}
+		if lat.Valid {
+			c.LatencyMs = int(lat.Int64)
+		}
+		slot, exists := grouped[rc]
+		if !exists {
+			slot = &RegionSlotMeta{
+				RegionCode:  rc,
+				RegionLabel: c.RegionLabel,
+				RegionFlag:  c.RegionFlag,
+				IsDirect:    false,
+				Candidates:  make([]RegionCandidateMeta, 0, 4),
+			}
+			grouped[rc] = slot
+			recFlag[rc] = rec == 1
+		}
+		slot.Candidates = append(slot.Candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	order := make([]string, 0, len(grouped))
+	if len(wantCodes) > 0 {
+		for _, c := range wantCodes {
+			if _, ok := grouped[c]; ok {
+				order = append(order, c)
+			}
+		}
+	} else {
+		for rc := range grouped {
+			order = append(order, rc)
+		}
+		sort.Slice(order, func(i, j int) bool {
+			ri, rj := recFlag[order[i]], recFlag[order[j]]
+			if ri != rj {
+				return ri
+			}
+			li := grouped[order[i]].Candidates[0].LatencyMs
+			lj := grouped[order[j]].Candidates[0].LatencyMs
+			if li == 0 {
+				li = 999999
+			}
+			if lj == 0 {
+				lj = 999999
+			}
+			if li != lj {
+				return li < lj
+			}
+			return order[i] < order[j]
+		})
+	}
+
+	slots := make([]RegionSlotMeta, 0, len(order)+1)
+	for _, rc := range order {
+		slots = append(slots, *grouped[rc])
+	}
+	if wantDirect {
+		slots = append(slots, RegionSlotMeta{
+			RegionCode:  "DIRECT",
+			RegionLabel: "本机直连",
+			RegionFlag:  "🏠",
+			IsDirect:    true,
+			Candidates: []RegionCandidateMeta{{
+				NodeID:      "direct",
+				NodeName:    "本机直连出口",
+				Protocol:    "direct",
+				RegionCode:  "DIRECT",
+				RegionLabel: "本机直连",
+				RegionFlag:  "🏠",
+				IsDirect:    true,
+			}},
+		})
+	}
+	return slots, nil
+}
+
+// DialNodeByID 按指定代理节点编号按需懒创建单个内嵌 sing-box 拨号器，调用方务必在任务结束时调用 Close() 回收。
+func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDialer, error) {
+	cleanID := strings.TrimSpace(nodeID)
+	if cleanID == "" || strings.EqualFold(cleanID, "direct") {
+		directDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		zero := 0
+		return &RegionDialer{
+			DialContext: directDialer.DialContext,
+			NodeID:      "direct",
+			NodeName:    "本机直连出口",
+			Protocol:    "direct",
+			RegionCode:  "DIRECT",
+			RegionLabel: "本机直连",
+			RegionFlag:  "🏠",
+			LatencyMs:   &zero,
+			IsDirect:    true,
+		}, nil
+	}
+
+	var (
+		name, protocol, rc, rLabel, rFlag, cfgEnc string
+		lat                                       sql.NullInt64
+	)
+	err := s.store.SQL.QueryRowContext(ctx, `
+		SELECT n.name, n.protocol, n.region_code, n.region_label, n.region_flag, n.config_encrypted, n.latency_ms
+		FROM proxy_nodes n
+		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
+		WHERE n.id = ? AND n.enabled = 1 AND COALESCE(s.enabled, 1) = 1
+	`, cleanID).Scan(&name, &protocol, &rc, &rLabel, &rFlag, &cfgEnc, &lat)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w：节点 %s 不存在或已停用", ErrNoAvailableNode, cleanID)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var nodeCfg proxycore.NodeConfig
+	if decErr := s.vault.DecryptJSON(cfgEnc, &nodeCfg); decErr != nil {
+		return nil, fmt.Errorf("%w：节点配置解密失败", ErrNoAvailableNode)
+	}
+	dialer, dErr := proxycore.NewDialer(ctx, nodeCfg, s.cfg.dialerOpts...)
+	if dErr != nil {
+		return nil, fmt.Errorf("%w：%s", ErrNoAvailableNode, proxycore.ScrubSecrets(dErr.Error(), nodeCfg))
+	}
+	var latPtr *int
+	if lat.Valid {
+		v := int(lat.Int64)
+		latPtr = &v
+	}
+	return s.trackDialer(&RegionDialer{
+		Dialer:      dialer,
+		DialContext: dialer.DialContext,
+		NodeID:      cleanID,
+		NodeName:    name,
+		Protocol:    protocol,
+		RegionCode:  strings.ToUpper(strings.TrimSpace(rc)),
+		RegionLabel: rLabel,
+		RegionFlag:  rFlag,
+		LatencyMs:   latPtr,
+		IsDirect:    false,
+	}), nil
+}

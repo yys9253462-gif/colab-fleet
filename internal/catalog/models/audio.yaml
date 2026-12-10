@@ -1,0 +1,225 @@
+# 星穹算力台二代内置模型清单：语音克隆、全曲音乐与语音转写模型（9 款，含 VoxCPM2、MiniMax-Music3 与 Whisper Large V3 Turbo）
+models:
+  - id: "model-voxcpm2"
+    name: "VoxCPM2（2026-11 零样本克隆 + 少量语音训练）"
+    category: "audio"
+    description: "面壁智能 Apache-2.0 开源 2B 端到端语音合成模型（可商用，支持中文与 9 种方言）。可在「我的音色」上传 10～30 秒录音直接克隆声音，官方支持用 5～10 分钟录音做 LoRA 训练专属音色，T4 16GB 即可拉起标准 `/v1/audio/speech` 服务。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 7.5
+    estimated_disk_gb: 8
+    model_repo: "openbmb/VoxCPM2"
+    license_name: "Apache-2.0"
+    params_b: 2.3
+    default_quant: "bf16"
+    release_label: "2026-11 最新"
+    source_url: "https://huggingface.co/openbmb/VoxCPM2"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      model_id: "openbmb/VoxCPM2"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "voxcpm", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "openbmb/VoxCPM2"}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
+  - id: "model-qwen3-tts-customvoice"
+    name: "Qwen3-TTS 1.7B CustomVoice（多语种情感配音）"
+    category: "audio"
+    description: "通义千问 Apache-2.0 开源 12Hz 低延迟高自然度语音合成与自定义音色情感配音模型（实测仅 4.21 GB），低显存 T4 16GB 轻松承载标准 `/v1/audio/speech` 批量配音服务。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 6.5
+    estimated_disk_gb: 7.5
+    model_repo: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    license_name: "Apache-2.0"
+    params_b: 1.9
+    default_quant: "bf16"
+    release_label: "2026 精选"
+    source_url: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      model_id: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
+  - id: "model-omnivoice"
+    name: "OmniVoice（2026-11 423万下多语种指令语音爆款）"
+    category: "audio"
+    description: "k2-fsa 开源 0.6B 多语种语音合成与零样本克隆模型（410 万+下载，覆盖 600+ 语种）。代码为 Apache-2.0，但模型权重为 CC-BY-NC（不可商用）。支持语速与音色指令控制，可在「我的音色」上传 3～10 秒录音直接克隆，T4 16GB 秒级合成。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 5
+    estimated_disk_gb: 5.5
+    model_repo: "k2-fsa/OmniVoice"
+    license_name: "CC-BY-NC-4.0（权重）"
+    params_b: 0.61
+    default_quant: "bf16"
+    release_label: "2026-11 423万下"
+    source_url: "https://huggingface.co/k2-fsa/OmniVoice"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      model_id: "k2-fsa/OmniVoice"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "omnivoice", "peft", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "k2-fsa/OmniVoice"}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
+  - id: "model-qwen3-tts-voicedesign"
+    name: "Qwen3-TTS 1.7B VoiceDesign（一句话声音设计捏音色）"
+    category: "audio"
+    description: "通义千问 78.3 万下载 Apache-2.0 声音设计专用模型（1.9B，实测仅 4.21 GB），用自然语言描述即可凭空捏出指定年龄、情绪与风格的拟真情感配音，复用隔离环境零冲突。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 6.5
+    estimated_disk_gb: 7.5
+    model_repo: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    license_name: "Apache-2.0"
+    params_b: 1.9
+    default_quant: "bf16"
+    release_label: "2026 声音设计"
+    source_url: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      model_id: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
+  - id: "model-chatterbox-mtl"
+    name: "Chatterbox Multilingual v3（363万下 23 语种高表现力语音）"
+    category: "audio"
+    description: "ResembleAI MIT 开源 23 语种高表现力语音合成（0.5B，自动按中英文切换语种），可在「我的音色」上传约 10 秒录音直接克隆。注意：官方已于 2026-08 停止维护，新部署建议优先选 VoxCPM2。已跳过 7.0 GB 冗余旧权重仅拉取 5.96 GB，T4 16GB 稳跑。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 6.5
+    estimated_disk_gb: 8.5
+    model_repo: "ResembleAI/chatterbox"
+    license_name: "MIT"
+    params_b: 0.5
+    default_quant: "bf16"
+    release_label: "2026 23语种"
+    source_url: "https://huggingface.co/ResembleAI/chatterbox"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      model_id: "ResembleAI/chatterbox"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "chatterbox-tts", "soundfile", "fastapi", "uvicorn"]
+      ignore_patterns: ["s3gen.pt", "s3gen_v3.pt", "t3_cfg.pt", "ve.pt", "t3_23lang.safetensors", "t3_mtl23ls_v2.safetensors"]
+      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ResembleAI/chatterbox"}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
+  - id: "model-minimax-music3"
+    name: "MiniMax-Music3（2026-10 开源完整带唱腔 AI 歌曲旗舰）"
+    category: "audio"
+    description: "MiniMax 2026-10 开源完整带唱腔 AI 歌曲与音乐生成旗舰（2.43B，原生 MiniMaxMusic3ModularPipeline 复用 Diffusers 隔离环境），已精准跳过 26.8 GB 冗余仅拉取 26.56 GB，A100 40GB 一键作词作曲出歌。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 24
+    estimated_disk_gb: 31
+    model_repo: "MiniMaxAI/MiniMax-Music3"
+    license_name: "MiniMax-Music3-Community"
+    params_b: 2.43
+    default_quant: "bf16"
+    release_label: "2026-10 AI 歌曲"
+    source_url: "https://huggingface.co/MiniMaxAI/MiniMax-Music3"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      model_id: "MiniMaxAI/MiniMax-Music3"
+      port: 8090
+      health_path: "/health"
+      pipeline_kind: "modular_minimax_music3"
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "einops", "sentencepiece", "protobuf", "soundfile", "fastapi", "uvicorn"]
+      ignore_patterns: ["qwen_7B/*", "flowmatching_vae.pth", "dav.pth", "assets/*", "figures/*", "scripts/*"]
+      start_command: "echo '由平台级多模态音频引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "MiniMaxAI/MiniMax-Music3"}
+      - {key: "port", label: "音频服务端口", type: "number", default: 8090}
+  - id: "model-kokoro-82m"
+    name: "Kokoro-82M（1369万下 0.34GB 极速轻量配音）"
+    category: "audio"
+    description: "全网 1369 万下载 Apache-2.0 极速轻量中英文语音合成神器（82M 参数，全仓仅 0.34 GB），平台自动分配兼容 Python 3.12 独立隔离环境，免费 T4 16GB 毫秒级实时出声。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 2.5
+    estimated_disk_gb: 2
+    model_repo: "hexgrad/Kokoro-82M"
+    license_name: "Apache-2.0"
+    params_b: 0.08
+    default_quant: "bf16"
+    release_label: "2026 极速轻量"
+    source_url: "https://huggingface.co/hexgrad/Kokoro-82M"
+    supports_tuning: true
+    workflow:
+      engine: "tts-server"
+      model_id: "hexgrad/Kokoro-82M"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "kokoro", "soundfile", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "hexgrad/Kokoro-82M"}
+      - {key: "port", label: "语音服务端口", type: "number", default: 8090}
+  - id: "model-whisper-large-v3-turbo"
+    name: "Whisper Large V3 Turbo（OpenAI 极速 99 语种语音转写）"
+    category: "audio"
+    description: "OpenAI MIT 开源 809M 极速多语种自动语音识别（ASR）与字幕转写标杆（中英日韩等 99 语种高精度识别），免费 T4 16GB 秒级拉起标准 OpenAI `/v1/audio/transcriptions` 接口，支持 JSON、纯文本与 SRT/VTT 字幕导出。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 4.5
+    estimated_disk_gb: 3.5
+    model_repo: "openai/whisper-large-v3-turbo"
+    license_name: "MIT"
+    params_b: 0.81
+    default_quant: "fp16"
+    release_label: "2026 语音转写标杆"
+    source_url: "https://huggingface.co/openai/whisper-large-v3-turbo"
+    supports_tuning: true
+    workflow:
+      engine: "transformers-audio"
+      gateway_protocol: "audio-transcriptions"
+      pipeline_kind: "whisper_asr"
+      model_id: "openai/whisper-large-v3-turbo"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
+      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart transformers accelerate soundfile && python3 -c \"import io,os,torch,soundfile as sf,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from transformers import pipeline; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); pipe=pipeline('automatic-speech-recognition',model=mid,torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,device=0 if torch.cuda.is_available() else -1); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n data=await file.read(); arr,sr=sf.read(io.BytesIO(data)); res=pipe({'array':arr,'sampling_rate':sr}); txt=(res.get('text') or '').strip(); return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='0.0.0.0',port={port})\""
+    extracted_params:
+      - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "openai/whisper-large-v3-turbo"}
+      - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}
+  - id: "model-funasr-sensevoice-small"
+    name: "SenseVoice-Small（阿里通义超快中英粤日韩语音转写）"
+    category: "audio"
+    description: "阿里通义实验室 MIT 开源超轻量多语种语音识别与情感事件检测模型（234M 参数，比传统转写快 15 倍，中文与方言准确率极高），免费 T4 16GB 仅占约 3GB 显存即可稳定提供 `/v1/audio/transcriptions` 实时转写服务。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 3
+    estimated_disk_gb: 2
+    model_repo: "FunAudioLLM/SenseVoiceSmall"
+    license_name: "MIT"
+    params_b: 0.23
+    default_quant: "fp16"
+    release_label: "2026 中文转写极速"
+    source_url: "https://huggingface.co/FunAudioLLM/SenseVoiceSmall"
+    supports_tuning: true
+    workflow:
+      engine: "transformers-audio"
+      gateway_protocol: "audio-transcriptions"
+      pipeline_kind: "sensevoice_asr"
+      model_id: "FunAudioLLM/SenseVoiceSmall"
+      port: 8090
+      health_path: "/health"
+      packages: ["huggingface_hub", "funasr", "modelscope", "soundfile", "fastapi", "uvicorn", "python-multipart"]
+      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart funasr soundfile && python3 -c \"import os,tempfile,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from funasr import AutoModel; from funasr.utils.postprocess_utils import rich_transcription_postprocess; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); m=AutoModel(model=mid,trust_remote_code=True,device='cuda:0'); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n raw=await file.read();\n with tempfile.NamedTemporaryFile(suffix='.wav',delete=True) as tf:\n  tf.write(raw); tf.flush(); out=m.generate(input=tf.name,cache={},language='auto',use_itn=True)\n txt=rich_transcription_postprocess(out[0].get('text','')) if out else ''; return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='0.0.0.0',port={port})\""
+    extracted_params:
+      - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "FunAudioLLM/SenseVoiceSmall"}
+      - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}

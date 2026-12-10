@@ -1,0 +1,14 @@
+:8765 {
+	reverse_proxy {
+		flush_interval -1
+		dynamic a gateway 8765 {
+			refresh 5s
+		}
+		lb_policy round_robin
+		lb_try_duration 3s
+		fail_duration 10s
+		transport http {
+			dial_timeout 1s
+		}
+	}
+}

@@ -1,0 +1,316 @@
+package colab
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// These shapes match colaboratory.googleapis.com's v1beta discovery document.
+type publicRuntimeSpec struct {
+	Variant     string `json:"variant"`
+	Accelerator string `json:"accelerator"`
+	Shape       string `json:"shape"`
+}
+
+type publicRuntime struct {
+	Name       string            `json:"name"`
+	Spec       publicRuntimeSpec `json:"runtimeSpec"`
+	Connection struct {
+		URL     string    `json:"url"`
+		Token   string    `json:"token"`
+		Expires time.Time `json:"expireTime"`
+	} `json:"connectionInfo"`
+}
+
+type publicOperation struct {
+	Name  string `json:"name"`
+	Done  bool   `json:"done"`
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+var publicResourceSegment = regexp.MustCompile(`^[[:alnum:]_][[:alnum:]_.-]*$`)
+
+// ErrRuntimeCleanupUnconfirmed stops additional allocations until the exact
+// previous runtime has been checked with the public API.
+var ErrRuntimeCleanupUnconfirmed = errors.New("Google 尚未确认上一次运行时申请已清理")
+
+func (c *Client) publicRequest(ctx context.Context, method, path string, query url.Values, token string, payload, destination any) error {
+	if strings.TrimSpace(token) == "" {
+		return ErrAuth
+	}
+	var body io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(data)
+	}
+	endpoint := c.baseURL + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/json")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("Colab REST %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var response struct {
+			Error struct {
+				Code            int
+				Status, Message string
+			}
+		}
+		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&response)
+		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, response.Error.Status+" "+response.Error.Message)
+		if decodeErr == nil && resp.StatusCode == http.StatusNotFound {
+			status, code := response.Error.Status, response.Error.Code
+			apiErr.publicNotFound = (status == "NOT_FOUND" && (code == 0 || code == http.StatusNotFound)) ||
+				(status == "" && code == http.StatusNotFound)
+		}
+		return apiErr
+	}
+	if destination == nil {
+		return nil
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(destination); err != nil {
+		return fmt.Errorf("Colab REST %s 响应无效: %w", path, err)
+	}
+	return nil
+}
+
+func (r publicRuntime) assignment() (ListedAssignment, error) {
+	id, ok := strings.CutPrefix(r.Name, "runtimes/")
+	if !ok || !publicResourceSegment.MatchString(id) || r.Spec.Variant == "" {
+		return ListedAssignment{}, errors.New("Colab REST 返回无效运行时标识或规格")
+	}
+	proxy := RuntimeProxyInfo{URL: r.Connection.URL, Token: r.Connection.Token, TokenExpiresInSeconds: int(time.Until(r.Connection.Expires).Seconds())}
+	if proxy.TokenExpiresInSeconds < 0 {
+		proxy.TokenExpiresInSeconds = 0
+	}
+	accelerator := r.Spec.Accelerator
+	switch r.Spec.Variant {
+	case "VARIANT_CPU":
+		accelerator = "CPU"
+	case "VARIANT_GPU", "VARIANT_TPU":
+		if accelerator == "" {
+			return ListedAssignment{}, errors.New("Colab REST 的加速运行时缺少型号")
+		}
+	default:
+		return ListedAssignment{}, errors.New("Colab REST 返回不支持的运行时规格")
+	}
+	return ListedAssignment{Endpoint: id, Accelerator: accelerator, RuntimeProxyInfo: proxy}, nil
+}
+
+// Public runtimes include ordinary CPU notebooks and new accelerator SKUs. A
+// missing local hardware baseline must not turn these into a billable T4.
+func (a ListedAssignment) PublicHardwareSpec() GPUSpec {
+	if known, ok := OfficialGPUSpecs[a.Accelerator]; ok {
+		return known
+	}
+	return GPUSpec{Label: a.Accelerator, Accelerator: a.Accelerator}
+}
+
+func (c *Client) publicList(ctx context.Context, token string) ([]ListedAssignment, error) {
+	var list struct {
+		Runtimes []publicRuntime `json:"runtimes"`
+	}
+	if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes", nil, token, nil, &list); err != nil {
+		return nil, err
+	}
+	out := make([]ListedAssignment, 0, len(list.Runtimes))
+	for _, runtime := range list.Runtimes {
+		assignment, err := runtime.assignment()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, assignment)
+	}
+	return out, nil
+}
+
+func (c *Client) publicDelete(ctx context.Context, token, id string) error {
+	if !publicResourceSegment.MatchString(id) {
+		return errors.New("无效的 Colab REST 运行时标识")
+	}
+	return c.publicRequest(ctx, http.MethodDelete, "/v1beta/runtimes/"+id, url.Values{"allowMissing": {"true"}}, token, nil, nil)
+}
+
+// GetAssignment refreshes a single website runtime's connection information.
+// Legacy credentials retain their original assignments-list lookup.
+func (c *Client) GetAssignment(ctx context.Context, token, id string) (*ListedAssignment, error) {
+	if c.publicV1Beta {
+		if !publicResourceSegment.MatchString(id) {
+			return nil, errors.New("无效的 Colab REST 运行时标识")
+		}
+		var runtime publicRuntime
+		if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+id, nil, token, nil, &runtime); err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) && apiErr.publicNotFound {
+				return nil, nil
+			}
+			return nil, err
+		}
+		item, err := runtime.assignment()
+		if err != nil {
+			return nil, err
+		}
+		if item.Endpoint != id {
+			return nil, errors.New("Colab 查询运行时标识不匹配")
+		}
+		return &item, nil
+	}
+	list, err := c.ListAssignments(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item.Endpoint), strings.TrimSpace(id)) {
+			return &item, nil
+		}
+	}
+	return nil, nil
+}
+
+func (c *Client) UsesPublicAPI() bool { return c.publicV1Beta }
+
+func (c *Client) publicAssign(ctx context.Context, token string, options AssignOptions) (*AssignResult, error) {
+	spec := publicRuntimeSpec{Variant: "VARIANT_GPU", Accelerator: ToAccelerator(options.Accelerator), Shape: "SHAPE_STANDARD"}
+	if options.HighMem {
+		spec.Shape = "SHAPE_HIGHMEM"
+	}
+	var catalog struct {
+		Specs []struct {
+			Key      publicRuntimeSpec
+			Eligible bool
+		} `json:"runtimeSpecs"`
+	}
+	if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimespecs", nil, token, nil, &catalog); err != nil {
+		return nil, err
+	}
+	eligible := false
+	for _, entry := range catalog.Specs {
+		if entry.Key == spec && entry.Eligible {
+			eligible = true
+			break
+		}
+	}
+	if !eligible {
+		return nil, fmt.Errorf("%w: %s", ErrAcceleratorRejected, spec.Accelerator)
+	}
+	id := "nexus-" + uuid.NewString()
+	query := url.Values{"runtimeId": {id}, "requestId": {uuid.NewString()}}
+	var op publicOperation
+	if err := c.publicRequest(ctx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode < 500 {
+			return nil, err
+		}
+		return nil, c.abandonPublicCreate(token, id, op, err)
+	}
+	op, err := c.waitPublicOperation(ctx, token, op)
+	if err != nil {
+		return nil, c.abandonPublicCreate(token, id, op, err)
+	}
+	if op.Error != nil {
+		return nil, fmt.Errorf("Colab 创建失败 (Google RPC %d): %s", op.Error.Code, RedactSecrets(op.Error.Message))
+	}
+	var runtime publicRuntime
+	if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+id, nil, token, nil, &runtime); err != nil {
+		return nil, c.abandonPublicCreate(token, id, op, err)
+	}
+	assignment, err := runtime.assignment()
+	if err != nil || assignment.Endpoint != id || assignment.Accelerator != spec.Accelerator || assignment.RuntimeProxyInfo.URL == "" || assignment.RuntimeProxyInfo.Token == "" || assignment.RuntimeProxyInfo.TokenExpiresInSeconds <= 0 {
+		return nil, c.abandonPublicCreate(token, id, op, errors.New("Colab 新运行时的标识、加速器或连接信息与请求不符"))
+	}
+	return &AssignResult{Endpoint: id, NotebookHash: options.NotebookHash, Accelerator: assignment.Accelerator, RuntimeProxyInfo: assignment.RuntimeProxyInfo}, nil
+}
+
+func (c *Client) waitPublicOperation(ctx context.Context, token string, op publicOperation) (publicOperation, error) {
+	if op.Done {
+		return op, nil
+	}
+	segments := strings.Split(op.Name, "/")
+	if len(segments) < 2 || segments[0] != "operations" {
+		return op, errors.New("Colab 返回无效的后台操作标识")
+	}
+	for _, segment := range segments {
+		if !publicResourceSegment.MatchString(segment) {
+			return op, errors.New("Colab 后台操作标识包含非法路径")
+		}
+	}
+	path := "/v1/" + op.Name
+	for !op.Done {
+		var next publicOperation
+		if err := c.publicRequest(ctx, http.MethodGet, path, nil, token, nil, &next); err != nil {
+			return op, err
+		}
+		if next.Name != op.Name {
+			return op, errors.New("Colab 后台操作标识不匹配")
+		}
+		op = next
+		if op.Done {
+			break
+		}
+		wait := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return op, ctx.Err()
+		case <-wait.C:
+		}
+	}
+	return op, nil
+}
+
+// A canceled HTTP client may have already created a billable runtime. Its unique
+// user-supplied id lets us remove only this request's runtime after its operation settles.
+func (c *Client) abandonPublicCreate(token, id string, op publicOperation, cause error) error {
+	cleanup, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	if op.Name != "" && !op.Done {
+		settled, err := c.waitPublicOperation(cleanup, token, op)
+		op = settled
+		if err != nil {
+			cause = errors.Join(cause, err)
+		}
+		if settled.Done && settled.Error != nil {
+			return cause
+		}
+	}
+	removeCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
+	defer stop()
+	err := c.publicDelete(removeCtx, token, id)
+	if err == nil && op.Done {
+		remaining, getErr := c.GetAssignment(removeCtx, token, id)
+		if getErr == nil && remaining == nil {
+			return cause
+		}
+		err = getErr
+	}
+	return errors.Join(cause, err, fmt.Errorf("%w；请检查 runtimes/%s", ErrRuntimeCleanupUnconfirmed, id))
+}

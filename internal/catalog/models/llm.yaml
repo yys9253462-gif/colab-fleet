@@ -1,0 +1,438 @@
+# 星穹算力台二代内置模型清单：主流大语言模型（16 款，2026-12 实测核准）
+models:
+  - id: "model-qwen4-35b-a3b-fp8"
+    name: "Qwen4-35B-A3B FP8（最新混合专家旗舰）"
+    category: "llm"
+    description: "通义千问最新开源混合专家多模态大模型（总参 35B / 激活 3B，官方 FP8 权重约 56.1 GB，百万级长上下文），兼具高推理吞吐与视觉理解，一键拉起 OpenAI 兼容 vLLM 网关。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 64
+    estimated_disk_gb: 68
+    model_repo: "Qwen/Qwen4-35B-A3B-FP8"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "fp8"
+    release_label: "2026-12 最新"
+    source_url: "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "Qwen/Qwen4-35B-A3B-FP8"
+      port: 8000
+      health_path: "/v1/models"
+      max_model_len: 16384
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_qwen4_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen4-35B-A3B-FP8"}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen4-35b-a3b-gguf"
+    name: "Qwen4-35B-A3B GGUF（1705万下全网热榜第一）"
+    category: "llm"
+    description: "Unsloth 精调 Qwen4-35B-A3B GGUF 量化版（实测 Q4_K_M 双片共 32.77 GB，Apache-2.0），原生 CUDA 加速 llama-server 智能选片低显存量化直拉，A100 40GB 及以上极速稳跑。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 35.5
+    estimated_disk_gb: 38
+    model_repo: "unsloth/Qwen4-35B-A3B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 35
+    default_quant: "gguf_q4"
+    release_label: "2026-12 热榜#1"
+    source_url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Qwen4-35B-A3B-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_qwen4_gguf_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_gguf_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen4-35B-A3B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "IQ4_XS", "Q3_K_XL", "IQ2_XXS", "Q5_K_M"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen38-27b-fp8"
+    name: "Qwen3.8-27B FP8（新代际稠密多模态旗舰）"
+    category: "llm"
+    description: "通义千问 2026-11 新代际 27.8B 原生 FP8 稠密视觉理解与代码推理旗舰（563 万下载，实测仅 28.77 GB，256K 长上下文），A100 40GB 满速直跑 vLLM。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 33
+    estimated_disk_gb: 34
+    model_repo: "Qwen/Qwen3.8-27B-FP8"
+    license_name: "Apache-2.0"
+    params_b: 27.8
+    default_quant: "fp8"
+    release_label: "2026-11 旗舰"
+    source_url: "https://huggingface.co/Qwen/Qwen3.8-27B-FP8"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "Qwen/Qwen3.8-27B-FP8"
+      port: 8000
+      health_path: "/v1/models"
+      max_model_len: 16384
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_qwen38_fp8_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen38_fp8_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3.8-27B-FP8"}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen36-27b"
+    name: "Qwen3.6-27B（单卡 24G 可跑旗舰大模型）"
+    category: "llm"
+    description: "通义千问高赞稠密多模态大模型（27.8B，原始权重 51.8 GB），默认启用动态 4-bit 量化即可稳跑 L4 24GB 或 A100 40GB，适合代码生成、智能体与长文分析。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 21
+    estimated_disk_gb: 56
+    model_repo: "Qwen/Qwen3.6-27B"
+    license_name: "Apache-2.0"
+    params_b: 27.8
+    default_quant: "int4"
+    release_label: "2026-11 热门"
+    source_url: "https://huggingface.co/Qwen/Qwen3.6-27B"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "Qwen/Qwen3.6-27B"
+      port: 8000
+      health_path: "/v1/models"
+      quantization: "bitsandbytes"
+      max_model_len: 8192
+      packages: ["vllm", "bitsandbytes"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_qwen36_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen36_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3.6-27B"}
+      - {key: "quantization", label: "量化方式", type: "select", default: "bitsandbytes", options: ["bitsandbytes", "fp8", "awq", "bf16"]}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 8192}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-qwen3-coder-next-gguf"
+    name: "Qwen3-Coder-Next 80B（代码推理编程旗舰）"
+    category: "llm"
+    description: "通义千问 80B 编程与代码推理旗舰 GGUF 量化版（实测 Q4_K_M 单片 45.20 GB，支持 32K+ 长上下文），专为自主写码、重构与终端智能体打造，A100 80GB 满血畅跑。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 52
+    estimated_disk_gb: 52
+    model_repo: "unsloth/Qwen3-Coder-Next-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 79.7
+    default_quant: "gguf_q4"
+    release_label: "2026 代码旗舰"
+    source_url: "https://huggingface.co/unsloth/Qwen3-Coder-Next-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Qwen3-Coder-Next-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 32768
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_qwen3_coder_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen3_coder_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Qwen3-Coder-Next-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "IQ4_XS", "Q3_K_M", "IQ3_S", "Q5_K_M", "Q6_K", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 32768}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-31b-it"
+    name: "Gemma 4 31B-IT（谷歌开源推理旗舰）"
+    category: "llm"
+    description: "谷歌 Apache-2.0 宽松开源旗舰图文多模态模型（31.3B，权重约 58.3 GB），原精度 BF16 适配 H100 80GB / G4 96GB，支持高精深度推理与视觉问答。"
+    default_gpu: "H100-80GB"
+    estimated_vram_gb: 68
+    estimated_disk_gb: 68
+    model_repo: "google/gemma-4-31B-it"
+    license_name: "Apache-2.0"
+    params_b: 31.3
+    default_quant: "bf16"
+    release_label: "2026 旗舰"
+    source_url: "https://huggingface.co/google/gemma-4-31B-it"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "google/gemma-4-31B-it"
+      port: 8000
+      health_path: "/v1/models"
+      max_model_len: 16384
+      packages: ["vllm", "transformers"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --dtype bfloat16 --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_gemma4_31b_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_gemma4_31b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "google/gemma-4-31B-it"}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-26b-a4b-gguf"
+    name: "Gemma 4 26B-A4B MoE（谷歌混合专家 24G 高速版）"
+    category: "llm"
+    description: "谷歌 548 万下载人气混合专家模型 GGUF 版（总参 25.8B / 激活 4B，实测 Q4_K_M 单片仅 15.78 GB，Apache-2.0），单张 L4 24GB 极速推理兼顾视觉理解与长文。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19
+    estimated_disk_gb: 20
+    model_repo: "unsloth/gemma-4-26B-A4B-it-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 25.8
+    default_quant: "gguf_q4"
+    release_label: "2026 谷歌MoE"
+    source_url: "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/gemma-4-26B-A4B-it-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_gemma4_26b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_26b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/gemma-4-26B-A4B-it-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q3_K_XL", "Q5_K_M", "Q6_K", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gemma4-e4b-it"
+    name: "Gemma 4 E4B-IT（全模态轻量高速版）"
+    category: "llm"
+    description: "谷歌超高下载全模态（文本/图像/音频）轻量模型（权重实测 14.9 GB），推荐 L4 24GB 流畅满速部署（若在旧卡 T4 运行将自动适配 FP16）。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 16.5
+    estimated_disk_gb: 18
+    model_repo: "google/gemma-4-E4B-it"
+    license_name: "Apache-2.0"
+    params_b: 8
+    default_quant: "bf16"
+    release_label: "2026-11 爆款"
+    source_url: "https://huggingface.co/google/gemma-4-E4B-it"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "google/gemma-4-E4B-it"
+      port: 8000
+      health_path: "/v1/models"
+      max_model_len: 8192
+      packages: ["vllm", "transformers"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_gemma4_e4b_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_gemma4_e4b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "google/gemma-4-E4B-it"}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 8192}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-inkling2-mini-gguf"
+    name: "Inkling-2-Mini 26B（ThinkingMachines 深度推理爆款）"
+    category: "llm"
+    description: "ThinkingMachines 2026-11 现象级深度思考与代码推理新星（654 万下载，26.4B，实测 Q4_K_M 单片 15.47 GB），单张 L4 24GB 高速稳跑。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.8
+    estimated_disk_gb: 20
+    model_repo: "unsloth/Inkling-2-Mini-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 26.4
+    default_quant: "gguf_q4"
+    release_label: "2026-11 爆款"
+    source_url: "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/Inkling-2-Mini-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_inkling2_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_inkling2_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/Inkling-2-Mini-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q3_K_XL", "Q2_K_XL", "UD-Q4_K_XL"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-minicpm5-15b-a25b-gguf"
+    name: "MiniCPM5-15B-A2.5B（面壁 12 月新品 · T4 可跑长上下文）"
+    category: "llm"
+    description: "面壁智能 2026-12 热榜前三高效混合专家模型（总参 15B / 激活 2.5B，原仓支持 512K 超长上下文，实测 Q4_K_M 仅 8.49 GB），免费 T4 16GB 即可满速飙车。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 11
+    estimated_disk_gb: 12
+    model_repo: "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 15
+    default_quant: "gguf_q4"
+    release_label: "2026-12 热榜#3"
+    source_url: "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "openbmb/MiniCPM5-15B-A2.5B-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_minicpm5_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_minicpm5_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "openbmb/MiniCPM5-15B-A2.5B-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-glm47-flash-gguf"
+    name: "GLM-4.7-Flash 31B（智谱中文长文与工具调用旗舰）"
+    category: "llm"
+    description: "智谱 MIT 宽松开源 31.2B-A3B 高速混合专家模型 GGUF 版（实测 Q4_K_M 单片 17.05 GB），中文写作、智能体工具调用与代码推理表现均衡，单卡 L4 24GB 稳跑。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 20.2
+    estimated_disk_gb: 21
+    model_repo: "unsloth/GLM-4.7-Flash-GGUF"
+    license_name: "MIT"
+    params_b: 31.2
+    default_quant: "gguf_q4"
+    release_label: "2026 智谱旗舰"
+    source_url: "https://huggingface.co/unsloth/GLM-4.7-Flash-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/GLM-4.7-Flash-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_glm47_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_glm47_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/GLM-4.7-Flash-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q3_K_M", "Q5_K_M", "Q6_K", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-deepseek-r1-qwen3-8b"
+    name: "DeepSeek-R1-0528-Qwen3-8B（深度求索官方深度思考）"
+    category: "llm"
+    description: "深度求索官方 MIT 开源蒸馏深度思考推理模型（8.2B，实测 BF16 原版仅 15.26 GB，支持 128K 长上下文），数学逻辑与代码推理出众，单卡 L4 24GB 走 vLLM 秒级响应。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.5
+    estimated_disk_gb: 20
+    model_repo: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"
+    license_name: "MIT"
+    params_b: 8.2
+    default_quant: "bf16"
+    release_label: "2026 深度思考"
+    source_url: "https://huggingface.co/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"
+      port: 8000
+      health_path: "/v1/models"
+      max_model_len: 16384
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_ds_r1_8b_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_ds_r1_8b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B"}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gpt-oss-20b-gguf"
+    name: "OpenAI gpt-oss-20B（T4 可跑开源深度推理）"
+    category: "llm"
+    description: "OpenAI Apache-2.0 开源 20.9B 混合专家推理模型 GGUF 版（实测 Q4_K_M 单片仅 10.83 GB），兼容免费 T4 16GB 极速推理，擅长逻辑拆解、函数调用与代码分析。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 13.2
+    estimated_disk_gb: 14
+    model_repo: "unsloth/gpt-oss-20b-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 20.9
+    default_quant: "gguf_q4"
+    release_label: "2026 开源推理"
+    source_url: "https://huggingface.co/unsloth/gpt-oss-20b-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/gpt-oss-20b-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_gpt_oss20b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gpt_oss20b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/gpt-oss-20b-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "Q5_K_M", "Q6_K", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-ministral3-14b-reasoning-gguf"
+    name: "Ministral-3 14B Reasoning（Mistral 官方轻量推理）"
+    category: "llm"
+    description: "Mistral AI 官方纯净 GGUF 14B 深度推理模型（实测 Q4_K_M 单片仅 7.67 GB，Apache-2.0），免费 T4 16GB 轻松满速运行，专注思维链逻辑与代码推理。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 10.5
+    estimated_disk_gb: 11
+    model_repo: "mistralai/Ministral-3-14B-Reasoning-2512-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 14
+    default_quant: "gguf_q4"
+    release_label: "2026 轻量推理"
+    source_url: "https://huggingface.co/mistralai/Ministral-3-14B-Reasoning-2512-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "mistralai/Ministral-3-14B-Reasoning-2512-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_ministral3_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_ministral3_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "mistralai/Ministral-3-14B-Reasoning-2512-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q5_K_M", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-gpt-oss-120b-gguf"
+    name: "OpenAI gpt-oss-120B（120B 开源巨模推理旗舰）"
+    category: "llm"
+    description: "OpenAI Apache-2.0 开源 120B 混合专家满血旗舰 GGUF 版（实测 Q4_K_M 双片 58.46 GB），A100 80GB / G4 96GB 单卡全层卸载畅跑复杂代码推理与深度思考。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 64
+    estimated_disk_gb: 65
+    model_repo: "unsloth/gpt-oss-120b-GGUF"
+    license_name: "Apache-2.0"
+    params_b: 120
+    default_quant: "gguf_q4"
+    release_label: "2026 120B 旗舰"
+    source_url: "https://huggingface.co/unsloth/gpt-oss-120b-GGUF"
+    supports_tuning: true
+    workflow:
+      engine: "llama-server"
+      model_id: "unsloth/gpt-oss-120b-GGUF"
+      port: 8000
+      health_path: "/v1/models"
+      quant_tag: "Q4_K_M"
+      ctx_size: 16384
+      packages: ["huggingface_hub"]
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 0.0.0.0 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_gpt_oss120b_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gpt_oss120b_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "unsloth/gpt-oss-120b-GGUF"}
+      - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "Q3_K_M", "Q5_K_M", "Q6_K", "Q8_0"]}
+      - {key: "ctx_size", label: "上下文窗口", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}
+  - id: "model-nemotron3-nano-30b-a3b-bf16"
+    name: "Nemotron-3 Nano 30B-A3B（英伟达混合状态空间 MoE）"
+    category: "llm"
+    description: "NVIDIA 2026-08 开源 31.6B-A3B 混合架构长上下文旗舰（实测 BF16 原版 58.84 GB，支持 256K 超长上下文，原生 NemotronHForCausalLM），适配 A100 80GB / G4 96GB。"
+    default_gpu: "A100-80GB"
+    estimated_vram_gb: 66
+    estimated_disk_gb: 65
+    model_repo: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+    license_name: "NVIDIA-Open"
+    params_b: 31.6
+    default_quant: "bf16"
+    release_label: "2026-08 英伟达"
+    source_url: "https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+    supports_tuning: true
+    workflow:
+      engine: "vllm"
+      model_id: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"
+      port: 8000
+      health_path: "/v1/models"
+      max_model_len: 16384
+      packages: ["vllm"]
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --dtype bfloat16 --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_nemotron3_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_nemotron3_{port}.log"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"}
+      - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 16384}
+      - {key: "port", label: "推理监听端口", type: "number", default: 8000}

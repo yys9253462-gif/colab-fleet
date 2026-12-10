@@ -1,0 +1,4 @@
+# pnpm v11 显式放行前端编译所需原生脚本
+allowBuilds:
+  esbuild: true
+  vue-demi: true

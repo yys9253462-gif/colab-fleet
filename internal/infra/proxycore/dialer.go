@@ -1,0 +1,350 @@
+// 包 proxycore 的原生零外部子进程拨号器：代码级内嵌 sing-box v1.14.8，直接提供 DialContext 与 HTTPTransport。
+package proxycore
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"time"
+
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
+)
+
+// DialerOption 控制原生拨号器的安全边界与测试行为。
+type DialerOption func(*dialerOptions)
+
+type dialerOptions struct {
+	allowPrivateServerForTest  bool
+	allowPrivateTargetForTest  bool
+	enableHysteria2PortHopping bool
+	resolver                   DNSResolver
+}
+
+// WithAllowPrivateServerForTest 仅允许离线单测将代理服务器指向 127.0.0.1 模拟代理，生产严禁调用。
+func WithAllowPrivateServerForTest() DialerOption {
+	return func(o *dialerOptions) { o.allowPrivateServerForTest = true }
+}
+
+// WithAllowPrivateTargetForTest 仅允许离线单测经由代理访问本地 httptest 目标服务，生产严禁调用。
+func WithAllowPrivateTargetForTest() DialerOption {
+	return func(o *dialerOptions) { o.allowPrivateTargetForTest = true }
+}
+
+// WithHysteria2PortHopping 显式启用 Hysteria2 端口跳跃（默认关闭，严格回退主 server_port）。
+func WithHysteria2PortHopping() DialerOption {
+	return func(o *dialerOptions) { o.enableHysteria2PortHopping = true }
+}
+
+// WithDNSResolver 注入自定义 DNS 解析器供离线单测验证 SSRF DNS 复核。
+func WithDNSResolver(r DNSResolver) DialerOption {
+	return func(o *dialerOptions) { o.resolver = r }
+}
+
+// Dialer 封装单出站轻量级原生 sing-box 实例，彻底消除外部二进制子进程与端口抢占开销。
+type Dialer struct {
+	mu               sync.RWMutex
+	instance         *box.Box
+	outbound         adapter.Outbound
+	cfg              NodeConfig
+	allowPrivateDest bool
+	closed           bool
+}
+
+// NewDialer 基于单个节点配置初始化原生内嵌 sing-box 拨号器（拨号层再次执行全量安全与协议红线校验）。
+func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dialer, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var dOpts dialerOptions
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&dOpts)
+		}
+	}
+
+	// 拨号层（第三层防线）：严格拦杀 VLESS 非法后量子加密与不安全代理主机地址。
+	if strings.EqualFold(strings.TrimSpace(cfg.Protocol), "vless") && IsUnsupportedVLESSEncryption(cfg.Encryption) {
+		return nil, ErrUnsupportedVLESSEncryption
+	}
+
+	buildOpts := OutboundBuildOptions{
+		AllowPrivateServerForTest:  dOpts.allowPrivateServerForTest,
+		EnableHysteria2PortHopping: dOpts.enableHysteria2PortHopping,
+	}
+	normCfg, err := ValidateAndNormalizeConfig(cfg, buildOpts)
+	if err != nil {
+		return nil, err
+	}
+	if !dOpts.allowPrivateServerForTest {
+		// 生产环境无条件执行公网 IP / DNS SSRF 实解析复核（未注入自定义 resolver 时默认走系统解析器），
+		// 并将域名节点锁死为经校验的公网 IP 建连，彻底杜绝 DNS 重绑定 TOCTOU 绕过。
+		pinnedAddrs, ssrfErr := AssertHostDNSSSRFSafe(ctx, normCfg.Server, dOpts.resolver)
+		if ssrfErr != nil {
+			return nil, ssrfErr
+		}
+		if _, isIP := ParseObfuscatedIP(normCfg.Server); !isIP && len(pinnedAddrs) > 0 {
+			origHost := normCfg.Server
+			needsTLS := normCfg.TLS ||
+				normCfg.Protocol == "trojan" ||
+				normCfg.Protocol == "hysteria2" ||
+				normCfg.Protocol == "tuic" ||
+				normCfg.Protocol == "anytls" ||
+				normCfg.Protocol == "https" ||
+				strings.TrimSpace(normCfg.RealityPublicKey) != ""
+			if needsTLS && strings.TrimSpace(normCfg.SNI) == "" {
+				normCfg.SNI = origHost
+			}
+			switch strings.ToLower(strings.TrimSpace(normCfg.Network)) {
+			case "ws":
+				if strings.TrimSpace(normCfg.WSHost) == "" {
+					normCfg.WSHost = origHost
+				}
+			case "httpupgrade":
+				if strings.TrimSpace(normCfg.HTTPUpgradeHost) == "" {
+					normCfg.HTTPUpgradeHost = origHost
+				}
+			case "http", "h2":
+				if len(normCfg.HTTPHosts) == 0 {
+					normCfg.HTTPHosts = []string{origHost}
+				}
+			}
+			if chosen, ok := selectPreferredPublicAddr(pinnedAddrs); ok {
+				normCfg.Server = chosen.String()
+			}
+		}
+	}
+
+	proxyOut, err := BuildSingboxOutbound("proxy", normCfg, buildOpts)
+	if err != nil {
+		return nil, err
+	}
+
+	boxOpts := option.Options{
+		Log: &option.LogOptions{
+			Disabled: true,
+		},
+		DNS: &option.DNSOptions{
+			RawDNSOptions: option.RawDNSOptions{
+				Servers: []option.DNSServerOptions{
+					{
+						Type:    C.DNSTypeLocal,
+						Tag:     "dns-local",
+						Options: &option.LocalDNSServerOptions{},
+					},
+				},
+				Final: "dns-local",
+			},
+		},
+		Outbounds: []option.Outbound{
+			proxyOut,
+			{
+				Type:    C.TypeDirect,
+				Tag:     "direct",
+				Options: &option.DirectOutboundOptions{},
+			},
+		},
+		Route: &option.RouteOptions{
+			Final: "proxy",
+			DefaultDomainResolver: &option.DomainResolveOptions{
+				Server: "dns-local",
+			},
+		},
+	}
+
+	// 采用独立根上下文托管 sing-box 生命周期，避免单次调用 ctx 取消拖死复用的拨号器实例。
+	boxCtx := buildBoxContext(context.Background())
+	inst, err := box.New(box.Options{
+		Context: boxCtx,
+		Options: boxOpts,
+	})
+	if err != nil {
+		return nil, translateSingboxError(err, normCfg)
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		return nil, translateSingboxError(err, normCfg)
+	}
+
+	out, loaded := inst.Outbound().Outbound("proxy")
+	if !loaded || out == nil {
+		_ = inst.Close()
+		return nil, errors.New("内嵌代理出站初始化失败：未找到主出站句柄")
+	}
+
+	return &Dialer{
+		instance:         inst,
+		outbound:         out,
+		cfg:              normCfg,
+		allowPrivateDest: dOpts.allowPrivateTargetForTest,
+	}, nil
+}
+
+// DialContext 实现标准 net.Dialer / http.Transport.DialContext 接口，经由内嵌代理出站建立加密连接。
+func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d == nil {
+		return nil, errors.New("代理拨号器为空")
+	}
+	d.mu.RLock()
+	if d.closed || d.outbound == nil {
+		d.mu.RUnlock()
+		return nil, errors.New("代理拨号器已关闭")
+	}
+	out := d.outbound
+	cfg := d.cfg
+	allowPrivateDest := d.allowPrivateDest
+	d.mu.RUnlock()
+
+	host, _, splitErr := net.SplitHostPort(addr)
+	if splitErr != nil {
+		return nil, fmt.Errorf("目标地址格式不合法：%s", SanitizeError(addr, 80))
+	}
+	if !allowPrivateDest {
+		if err := ValidateServerSafe(host); err != nil {
+			return nil, fmt.Errorf("%w：禁止经代理探测内网或云元数据目标地址", err)
+		}
+	}
+
+	dest := M.ParseSocksaddr(addr)
+	if !dest.IsValid() {
+		return nil, fmt.Errorf("目标连接地址无效：%s", SanitizeError(addr, 80))
+	}
+	conn, err := out.DialContext(ctx, network, dest)
+	if err != nil {
+		return nil, fmt.Errorf("经由代理连接失败：%s", ScrubSecrets(err.Error(), cfg))
+	}
+	return conn, nil
+}
+
+// HTTPTransport 返回已注入本原生拨号器的安全 *http.Transport（严禁读取系统环境代理）。
+func (d *Dialer) HTTPTransport(base *http.Transport) *http.Transport {
+	var tr *http.Transport
+	if base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			IdleConnTimeout:       60 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		}
+	}
+	tr.Proxy = nil
+	tr.DialContext = d.DialContext
+	return tr
+}
+
+// ProbeHTTP 经由本原生拨号器探测目标网址连通性，返回毫秒延迟、HTTP 状态码与脱敏错误。
+func (d *Dialer) ProbeHTTP(ctx context.Context, targetURL string, timeout time.Duration) (int, int, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	target := strings.TrimSpace(targetURL)
+	if target == "" {
+		target = ColabHealthTestURL
+	}
+	tr := d.HTTPTransport(nil)
+	tr.DisableKeepAlives = true
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, target, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("构造测活请求失败：%s", SanitizeError(err.Error(), 120))
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; colab-nexus-v2-probe/2.0)")
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	elapsedMs := int(time.Since(start).Milliseconds())
+	if elapsedMs < 1 {
+		elapsedMs = 1
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || osTimeout(err) {
+			return 0, 0, fmt.Errorf("经代理探测超时（超过 %.0f 秒）", timeout.Seconds())
+		}
+		return 0, 0, fmt.Errorf("代理连通失败：%s", ScrubSecrets(err.Error(), d.cfg))
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+
+	return elapsedMs, resp.StatusCode, nil
+}
+
+// Config 返回当前拨号器正在使用的规范化配置副本。
+func (d *Dialer) Config() NodeConfig {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.cfg
+}
+
+// Close 幂等关闭内嵌 sing-box 实例并释放所有协程与套接字资源。
+func (d *Dialer) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	inst := d.instance
+	d.instance = nil
+	d.outbound = nil
+	d.mu.Unlock()
+	if inst != nil {
+		return inst.Close()
+	}
+	return nil
+}
+
+// selectPreferredPublicAddr 从已通过 SSRF 校验的解析结果中严格优先选择公网 IPv4（防止仅 IPv4 云主机锁死 IPv6 秒报 network is unreachable），
+// 仅当全部解析地址均为 IPv6 时才退回首个 IPv6 地址。
+func selectPreferredPublicAddr(addrs []netip.Addr) (netip.Addr, bool) {
+	if len(addrs) == 0 {
+		return netip.Addr{}, false
+	}
+	for _, a := range addrs {
+		u := a.Unmap()
+		if u.Is4() {
+			return u, true
+		}
+	}
+	return addrs[0].Unmap(), true
+}
+
+func translateSingboxError(err error, cfg NodeConfig) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, C.ErrQUICNotIncluded) || strings.Contains(err.Error(), "QUIC is not included") {
+		return errors.New("当前二进制未启用 with_quic 构建标签，暂无法直接拨号 Hysteria2/TUIC（请使用 -tags \"with_quic,with_utls\" 编译）")
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "utls") && strings.Contains(strings.ToLower(err.Error()), "not included") {
+		return errors.New("当前二进制未启用 with_utls 构建标签，暂不支持 uTLS/Reality 指纹伪装（请使用 -tags \"with_quic,with_utls\" 编译）")
+	}
+	return fmt.Errorf("初始化原生代理拨号器失败：%s", ScrubSecrets(err.Error(), cfg))
+}

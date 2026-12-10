@@ -1,0 +1,647 @@
+<script setup lang="ts">
+// 模型训练：上传 5～10 分钟录音 → 显卡上自动切句与识别文字 → 检查修改 → VoxCPM2 LoRA 训练 → 保存到服务器 / 谷歌云盘。
+import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { useRouter } from "vue-router";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
+import { CheckCircle2, Cloud, Download, Loader2, Mic, Pause, Play, RefreshCw, Square, Trash2, Upload, XCircle } from "lucide-vue-next";
+import type { components } from "@/shared/api/schema.generated";
+import { apiFetch, getStoredToken, resolveApiUrl } from "@/shared/api/client";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { base64ToBlobUrl, blobToMonoWav, bytesToBase64 } from "./audioPrep";
+
+type Job = components["schemas"]["Job"];
+type Segment = components["schemas"]["Segment"];
+type DriveStatus = components["schemas"]["DriveStatus"];
+type ListNodesOutputBody = components["schemas"]["ListNodesOutputBody"];
+type DeploymentListResponse = components["schemas"]["DeploymentListResponse"];
+
+const ui = useUiStore();
+const router = useRouter();
+const qc = useQueryClient();
+const MAX_SEC = 15 * 60;
+const ACTIVE = ["preparing", "training", "saving"];
+
+const nodesQ = useQuery({ queryKey: ["pool-nodes"], queryFn: () => apiFetch<ListNodesOutputBody>("/api/pool/nodes") });
+const depsQ = useQuery({ queryKey: ["recipe-deployments"], queryFn: () => apiFetch<DeploymentListResponse>("/api/recipes/deployments") });
+const jobsQ = useQuery({
+  queryKey: ["training-jobs"],
+  queryFn: () => apiFetch<{ items: Job[] | null }>("/api/training/jobs"),
+  refetchInterval: (q) => ((q.state.data?.items ?? []).some((j) => ACTIVE.includes(j.status)) ? 5000 : false)
+});
+const jobs = computed(() => jobsQ.data.value?.items ?? []);
+
+interface TrainModel {
+  id: "voxcpm2" | "omnivoice" | "qwen3tts";
+  label: string;
+  deployPattern: RegExp;
+  deployHint: string;
+  desc: string;
+  vram: number;
+  stepsLabel: string;
+  stepOptions: { value: number; label: string }[];
+  defaultSteps: number;
+  resultSize: string;
+}
+const MODELS: TrainModel[] = [
+  {
+    id: "voxcpm2",
+    label: "VoxCPM2（推荐）",
+    deployPattern: /voxcpm2/i,
+    deployHint: "VoxCPM2",
+    desc: "官方 LoRA 训练，可商用（Apache-2.0），中文与方言效果好。训练结果约 70 MB。",
+    vram: 16,
+    stepsLabel: "训练步数",
+    stepOptions: [
+      { value: 500, label: "500 步（快，约 8 分钟）" },
+      { value: 1000, label: "1000 步（推荐，约 15 分钟）" },
+      { value: 2000, label: "2000 步（约 30 分钟）" }
+    ],
+    defaultSteps: 1000,
+    resultSize: "约 70 MB"
+  },
+  {
+    id: "omnivoice",
+    label: "OmniVoice",
+    deployPattern: /omnivoice/i,
+    deployHint: "OmniVoice",
+    desc: "官方 LoRA 训练，速度最快，支持 600+ 语种。注意：模型权重为 CC-BY-NC，训练出的音色不可商用。训练结果约 110 MB。",
+    vram: 12,
+    stepsLabel: "训练步数",
+    stepOptions: [
+      { value: 1000, label: "1000 步（快，约 3 分钟）" },
+      { value: 2000, label: "2000 步（推荐，约 6 分钟）" },
+      { value: 4000, label: "4000 步（约 12 分钟）" }
+    ],
+    defaultSteps: 2000,
+    resultSize: "约 110 MB"
+  },
+  {
+    id: "qwen3tts",
+    label: "Qwen3-TTS",
+    deployPattern: /qwen3-tts-12hz-1\.7b-/i,
+    deployHint: "Qwen3-TTS CustomVoice 或 VoiceDesign",
+    desc: "官方单说话人完整微调（基于 1.7B-Base，Apache-2.0 可商用）。训练结果是完整模型，约 4 GB；首次训练会下载约 5 GB 基础模型，换卡使用时需约 10 分钟传输。",
+    vram: 24,
+    stepsLabel: "训练轮数",
+    stepOptions: [
+      { value: 2, label: "2 轮（快）" },
+      { value: 3, label: "3 轮（推荐）" },
+      { value: 5, label: "5 轮（更像，可能过拟合）" }
+    ],
+    defaultSteps: 3,
+    resultSize: "约 4 GB"
+  }
+];
+const modelId = ref<TrainModel["id"]>("voxcpm2");
+const modelOf = (id?: string) => MODELS.find((m) => m.id === id) ?? MODELS[0];
+const curModel = computed(() => modelOf(modelId.value));
+
+const voxNodes = computed(() => {
+  const pat = curModel.value.deployPattern;
+  const deps = (depsQ.data.value?.items ?? []).filter(
+    (d) => pat.test(d.model_name || "") && ["running", "deployed", "starting", "loading", "downloading", "deploying"].includes(d.status)
+  );
+  return (nodesQ.data.value?.items ?? [])
+    .filter((n) => n.status === "running")
+    .map((n) => ({ id: n.id, name: n.name, gpu: n.gpu_type, ready: deps.some((d) => d.node_id === n.id) }));
+});
+
+// ---------- 新建 ----------
+const name = ref("");
+const nodeId = ref("");
+const language = ref("auto");
+const wavB64 = ref("");
+const wavSeconds = ref(0);
+const wavTrimmed = ref(false);
+const previewUrl = ref("");
+const creating = ref(false);
+const converting = ref(false);
+const recording = ref(false);
+const recordSec = ref(0);
+let recorder: MediaRecorder | null = null;
+let recStream: MediaStream | null = null;
+let recChunks: Blob[] = [];
+let recTimer = 0;
+
+watch(voxNodes, (list) => {
+  if (!list.find((n) => n.id === nodeId.value)?.ready) nodeId.value = list.find((n) => n.ready)?.id ?? "";
+});
+
+async function useBlob(blob: Blob) {
+  converting.value = true;
+  try {
+    const r = await blobToMonoWav(blob, 24000, MAX_SEC);
+    if (r.seconds < 60) {
+      ui.notify("error", "录音太短", "训练至少需要 1 分钟，建议 5～10 分钟清晰人声");
+      return;
+    }
+    wavB64.value = bytesToBase64(r.wav);
+    wavSeconds.value = Math.round(r.seconds);
+    wavTrimmed.value = r.trimmed;
+    if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+    previewUrl.value = URL.createObjectURL(new Blob([r.wav], { type: "audio/wav" }));
+  } catch {
+    ui.notify("error", "无法读取该录音", "请换成 mp3、m4a、wav 或 ogg 格式");
+  } finally {
+    converting.value = false;
+  }
+}
+
+function onFile(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const f = input.files?.[0];
+  input.value = "";
+  if (!f) return;
+  if (f.size > 300 * 1024 * 1024) {
+    ui.notify("error", "文件过大", "请选择 300 MB 以内的录音");
+    return;
+  }
+  void useBlob(f);
+}
+
+async function toggleRecord() {
+  if (recording.value && recorder) {
+    recorder.stop();
+    return;
+  }
+  try {
+    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    ui.notify("error", "无法使用麦克风", "请在浏览器地址栏允许本站使用麦克风");
+    return;
+  }
+  recChunks = [];
+  recorder = new MediaRecorder(recStream);
+  recorder.ondataavailable = (ev) => ev.data.size > 0 && recChunks.push(ev.data);
+  recorder.onstop = () => {
+    recording.value = false;
+    window.clearInterval(recTimer);
+    recStream?.getTracks().forEach((t) => t.stop());
+    recStream = null;
+    void useBlob(new Blob(recChunks, { type: recorder?.mimeType || "audio/webm" }));
+  };
+  recorder.start(1000);
+  recording.value = true;
+  recordSec.value = 0;
+  recTimer = window.setInterval(() => {
+    recordSec.value++;
+    if (recordSec.value >= MAX_SEC && recorder?.state === "recording") recorder.stop();
+  }, 1000);
+}
+
+const canCreate = computed(() => name.value.trim() && nodeId.value && wavB64.value && !creating.value && voxNodes.value.find((n) => n.id === nodeId.value)?.ready);
+
+async function create() {
+  if (!canCreate.value) return;
+  creating.value = true;
+  try {
+    const j = await apiFetch<Job>("/api/training/jobs", {
+      method: "POST",
+      body: { name: name.value.trim(), model: modelId.value, node_id: nodeId.value, audio_b64: wavB64.value, language: language.value },
+      timeoutMs: 10 * 60 * 1000
+    });
+    ui.notify("success", "录音已上传", "正在显卡上切句并识别文字，约 1～3 分钟");
+    name.value = "";
+    wavB64.value = "";
+    wavSeconds.value = 0;
+    if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+    previewUrl.value = "";
+    selectedId.value = j.id;
+    await qc.invalidateQueries({ queryKey: ["training-jobs"] });
+  } catch (err) {
+    ui.notify("error", "新建训练失败", err instanceof Error ? err.message : "");
+  } finally {
+    creating.value = false;
+  }
+}
+
+// ---------- 任务详情 ----------
+const selectedId = ref("");
+watch(jobs, (list) => {
+  if (!selectedId.value && list.length) selectedId.value = list[0].id;
+});
+const detailQ = useQuery({
+  queryKey: computed(() => ["training-job", selectedId.value]),
+  queryFn: () => apiFetch<Job>(`/api/training/jobs/${encodeURIComponent(selectedId.value)}`),
+  enabled: computed(() => Boolean(selectedId.value)),
+  refetchInterval: (q) => (q.state.data && ACTIVE.includes(q.state.data.status) ? 5000 : false)
+});
+const job = computed(() => detailQ.data.value);
+
+const edits = ref<Segment[]>([]);
+let editsFor = "";
+watch(job, (j) => {
+  if (j?.status === "review" && editsFor !== j.id) {
+    edits.value = (j.segments ?? []).map((s) => ({ ...s }));
+    editsFor = j.id;
+    steps.value = modelOf(j.model).defaultSteps;
+    saveServer.value = true;
+  }
+  if (j && j.status !== "review") editsFor = "";
+});
+const usedCount = computed(() => edits.value.filter((s) => s.enabled && s.text.trim()).length);
+const usedSeconds = computed(() => Math.round(edits.value.filter((s) => s.enabled && s.text.trim()).reduce((a, s) => a + (s.end - s.start), 0)));
+
+const steps = ref(1000);
+const jobModel = computed(() => modelOf(job.value?.model));
+const saveServer = ref(true);
+const saveDrive = ref(false);
+const driveDataset = ref(false);
+const drive = ref<DriveStatus | null>(null);
+const driveBusy = ref(false);
+const starting = ref(false);
+
+watch(
+  () => job.value?.node_id,
+  () => {
+    drive.value = null;
+    saveDrive.value = false;
+  }
+);
+
+async function checkDrive() {
+  if (!job.value) return;
+  driveBusy.value = true;
+  try {
+    drive.value = await apiFetch<DriveStatus>(`/api/training/nodes/${encodeURIComponent(job.value.node_id)}/drive`);
+  } catch (err) {
+    ui.notify("error", "查询云盘状态失败", err instanceof Error ? err.message : "");
+  } finally {
+    driveBusy.value = false;
+  }
+}
+
+async function beginDrive() {
+  if (!job.value) return;
+  driveBusy.value = true;
+  try {
+    drive.value = await apiFetch<DriveStatus>(`/api/training/nodes/${encodeURIComponent(job.value.node_id)}/drive/begin`, { method: "POST", timeoutMs: 180000 });
+    if (drive.value.auth_url) window.open(drive.value.auth_url, "_blank", "noopener");
+  } catch (err) {
+    ui.notify("error", "挂载谷歌云盘失败", err instanceof Error ? err.message : "");
+  } finally {
+    driveBusy.value = false;
+  }
+}
+
+async function finishDrive() {
+  if (!job.value) return;
+  driveBusy.value = true;
+  try {
+    drive.value = await apiFetch<DriveStatus>(`/api/training/nodes/${encodeURIComponent(job.value.node_id)}/drive/finish`, { method: "POST", timeoutMs: 180000 });
+    if (drive.value.mounted) {
+      saveDrive.value = true;
+      ui.notify("success", "谷歌云盘已挂载", "训练结果会同时保存到「我的云端硬盘/星穹训练」");
+    }
+  } catch (err) {
+    ui.notify("error", "挂载谷歌云盘失败", err instanceof Error ? err.message : "");
+  } finally {
+    driveBusy.value = false;
+  }
+}
+
+watch(saveDrive, (v) => {
+  if (v && !drive.value) void checkDrive();
+});
+
+async function start() {
+  if (!job.value) return;
+  starting.value = true;
+  try {
+    await apiFetch(`/api/training/jobs/${encodeURIComponent(job.value.id)}/start`, {
+      method: "POST",
+      body: {
+        segments: edits.value.map((s) => ({ idx: s.idx, text: s.text, enabled: s.enabled })),
+        steps: steps.value,
+        save_server: saveServer.value,
+        save_drive: saveDrive.value,
+        drive_dataset: saveDrive.value && driveDataset.value
+      },
+      timeoutMs: 16 * 60 * 1000
+    });
+    ui.notify("success", "已开始训练", "训练在显卡上独立运行，关掉页面也不会中断");
+    await refreshAll();
+  } catch (err) {
+    ui.notify("error", "开始训练失败", err instanceof Error ? err.message : "");
+  } finally {
+    starting.value = false;
+  }
+}
+
+async function refreshAll() {
+  await Promise.all([qc.invalidateQueries({ queryKey: ["training-jobs"] }), qc.invalidateQueries({ queryKey: ["training-job"] })]);
+}
+
+const pendingAction = ref("");
+async function cancelJob() {
+  if (!job.value) return;
+  if (pendingAction.value !== "cancel") {
+    pendingAction.value = "cancel";
+    window.setTimeout(() => pendingAction.value === "cancel" && (pendingAction.value = ""), 4000);
+    return;
+  }
+  pendingAction.value = "";
+  try {
+    await apiFetch(`/api/training/jobs/${encodeURIComponent(job.value.id)}/cancel`, { method: "POST" });
+    await refreshAll();
+  } catch (err) {
+    ui.notify("error", "停止失败", err instanceof Error ? err.message : "");
+  }
+}
+
+async function deleteJob() {
+  if (!job.value) return;
+  if (pendingAction.value !== "delete") {
+    pendingAction.value = "delete";
+    window.setTimeout(() => pendingAction.value === "delete" && (pendingAction.value = ""), 4000);
+    return;
+  }
+  pendingAction.value = "";
+  try {
+    await apiFetch(`/api/training/jobs/${encodeURIComponent(job.value.id)}`, { method: "DELETE", timeoutMs: 120000 });
+    selectedId.value = "";
+    await refreshAll();
+  } catch (err) {
+    ui.notify("error", "删除失败", err instanceof Error ? err.message : "");
+  }
+}
+
+// ---------- 试听 ----------
+const playing = ref("");
+let player: HTMLAudioElement | null = null;
+const urls: string[] = [];
+async function play(key: string, path: string) {
+  if (playing.value === key) {
+    player?.pause();
+    playing.value = "";
+    return;
+  }
+  try {
+    playing.value = key;
+    const res = await apiFetch<{ audio_b64: string }>(path);
+    const url = base64ToBlobUrl(res.audio_b64);
+    urls.push(url);
+    player?.pause();
+    player = new Audio(url);
+    player.onended = () => (playing.value = "");
+    await player.play();
+  } catch (err) {
+    playing.value = "";
+    ui.notify("error", "试听失败", err instanceof Error ? err.message : "");
+  }
+}
+
+async function downloadLora() {
+  if (!job.value) return;
+  try {
+    const res = await fetch(resolveApiUrl(`/api/training/jobs/${encodeURIComponent(job.value.id)}/lora`), {
+      headers: { Authorization: `Bearer ${getStoredToken()}` }
+    });
+    if (!res.ok) throw new Error(`下载失败（${res.status}）`);
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${job.value.name}-${job.value.model}.safetensors`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (err) {
+    ui.notify("error", "下载失败", err instanceof Error ? err.message : "");
+  }
+}
+
+onBeforeUnmount(() => {
+  player?.pause();
+  urls.forEach((u) => URL.revokeObjectURL(u));
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+  if (recorder?.state === "recording") recorder.stop();
+  recStream?.getTracks().forEach((t) => t.stop());
+  window.clearInterval(recTimer);
+});
+
+const statusText: Record<string, string> = {
+  preparing: "整理录音中",
+  review: "待检查文字",
+  training: "训练中",
+  saving: "保存中",
+  done: "已完成",
+  failed: "失败",
+  cancelled: "已停止"
+};
+const statusClass = (s: string) =>
+  s === "done" ? "text-emerald-600" : s === "failed" ? "text-rose-600" : ACTIVE.includes(s) ? "text-blue-600" : "text-nexus-muted";
+const fmtSec = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒` : `${Math.round(s)} 秒`);
+const progressPct = computed(() => (job.value && job.value.progress_total ? Math.min(100, Math.round((job.value.progress_step / job.value.progress_total) * 100)) : 0));
+</script>
+
+<template>
+  <div class="mx-auto max-w-7xl space-y-5 p-4 text-sm md:p-6">
+    <header class="space-y-1">
+      <h1 class="text-xl font-semibold text-nexus-text">模型训练</h1>
+      <p class="text-nexus-muted">
+        上传 5～10 分钟自己的录音，在你的显卡上训练专属音色（支持 VoxCPM2、OmniVoice、Qwen3-TTS 三种官方训练方式）。训练好后可保存到服务器（在语音接口里直接用）或该账号的谷歌云盘。仅可使用你本人或已获授权的声音。
+      </p>
+    </header>
+
+    <section class="space-y-3 rounded-2xl border border-nexus-border bg-nexus-surface p-4">
+      <h2 class="font-semibold text-nexus-text">新建专属音色训练</h2>
+      <div class="grid gap-2 md:grid-cols-3">
+        <button
+          v-for="m in MODELS"
+          :key="m.id"
+          type="button"
+          class="rounded-xl border p-2.5 text-left"
+          :class="modelId === m.id ? 'border-blue-500/60 bg-blue-500/5' : 'border-nexus-border hover:bg-nexus-elevated/60'"
+          @click="modelId = m.id"
+        >
+          <div class="font-medium text-nexus-text">{{ m.label }}</div>
+          <div class="mt-0.5 text-[11px] leading-snug text-nexus-muted">{{ m.desc }}</div>
+        </button>
+      </div>
+      <div class="grid gap-3 md:grid-cols-3">
+        <label class="space-y-1">
+          <span class="text-xs text-nexus-muted">音色名（训练好后在 voice 参数里填它）</span>
+          <input v-model="name" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-xs text-nexus-muted">在哪张卡上训练（需先部署 {{ curModel.deployHint }}，剩余显存 ≥ {{ curModel.vram }} GB）</span>
+          <select v-model="nodeId" class="nexus-select">
+            <option value="" disabled>选择显卡</option>
+            <option v-for="n in voxNodes" :key="n.id" :value="n.id" :disabled="!n.ready">
+              {{ n.name }} · {{ n.gpu }}{{ n.ready ? "" : `（未部署 ${curModel.deployHint}）` }}
+            </option>
+          </select>
+          <button v-if="voxNodes.length && !voxNodes.some((n) => n.ready)" type="button" class="text-xs text-blue-600 hover:underline" @click="router.push('/recipes')">
+            先去部署 {{ curModel.deployHint }} →
+          </button>
+          <span v-if="!voxNodes.length" class="text-xs text-nexus-muted">没有运行中的显卡，请先抢卡</span>
+        </label>
+        <label class="space-y-1">
+          <span class="text-xs text-nexus-muted">录音语言</span>
+          <select v-model="language" class="nexus-select">
+            <option value="auto">自动识别</option>
+            <option value="zh">普通话</option>
+            <option value="yue">粤语</option>
+            <option value="en">英语</option>
+            <option value="ja">日语</option>
+            <option value="ko">韩语</option>
+          </select>
+        </label>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="nexus-btn-secondary cursor-pointer py-1.5">
+          <Upload class="h-3.5 w-3.5" />选择录音文件
+          <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="hidden" @change="onFile" />
+        </label>
+        <button type="button" class="nexus-btn-secondary py-1.5" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
+          <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
+        </button>
+        <span v-if="converting" class="text-xs text-nexus-muted">正在转换录音…</span>
+        <span v-else-if="wavSeconds" class="text-xs text-nexus-muted">已就绪 {{ fmtSec(wavSeconds) }}{{ wavTrimmed ? "（超过 15 分钟，已截取前 15 分钟）" : "" }}</span>
+      </div>
+      <audio v-if="previewUrl" :src="previewUrl" controls class="h-9 w-full" />
+      <p class="text-xs text-nexus-muted">建议：安静环境、只有你一个人说话、没有背景音乐，语气自然、内容多样。录音会在显卡上自动切成短句并识别文字，下一步可以逐句检查修改。</p>
+      <div class="flex justify-end">
+        <button type="button" class="nexus-btn-primary py-1.5" :disabled="!canCreate" @click="create">
+          <Loader2 v-if="creating" class="h-3.5 w-3.5 animate-spin" />{{ creating ? "上传中…" : "上传并整理录音" }}
+        </button>
+      </div>
+    </section>
+
+    <div class="grid gap-4 lg:grid-cols-[18rem_1fr]">
+      <aside class="space-y-2">
+        <div class="flex items-center justify-between">
+          <h2 class="font-semibold text-nexus-text">训练任务</h2>
+          <button type="button" class="nexus-btn-secondary px-2 py-1" title="刷新" @click="refreshAll"><RefreshCw class="h-3.5 w-3.5" /></button>
+        </div>
+        <p v-if="!jobs.length" class="text-xs text-nexus-muted">还没有训练任务。</p>
+        <button
+          v-for="j in jobs"
+          :key="j.id"
+          type="button"
+          class="w-full rounded-xl border px-3 py-2 text-left"
+          :class="j.id === selectedId ? 'border-blue-500/60 bg-blue-500/5' : 'border-nexus-border hover:bg-nexus-elevated/60'"
+          @click="selectedId = j.id"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="truncate font-medium text-nexus-text">{{ j.name }}</span>
+            <span class="shrink-0 text-xs" :class="statusClass(j.status)">{{ statusText[j.status] || j.status }}</span>
+          </div>
+          <div class="truncate text-[11px] text-nexus-muted">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ j.node_name || j.node_id }} · {{ fmtSec(j.source_seconds) }}</div>
+          <div v-if="j.status === 'training' && j.progress_total" class="mt-1 h-1 overflow-hidden rounded bg-nexus-elevated">
+            <div class="h-full bg-blue-500" :style="{ width: `${Math.round((j.progress_step / j.progress_total) * 100)}%` }" />
+          </div>
+        </button>
+      </aside>
+
+      <section v-if="job" class="space-y-4 rounded-2xl border border-nexus-border bg-nexus-surface p-4">
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 class="text-base font-semibold text-nexus-text">{{ job.name }}</h2>
+            <p class="text-xs text-nexus-muted">{{ jobModel.label }} · {{ job.node_name || job.node_id }} · 录音 {{ fmtSec(job.source_seconds) }} · {{ job.segment_count }} 句</p>
+          </div>
+          <span class="text-sm font-medium" :class="statusClass(job.status)">{{ statusText[job.status] || job.status }}</span>
+        </div>
+        <p v-if="job.message" class="text-nexus-text">{{ job.message }}</p>
+        <p v-if="job.error" class="whitespace-pre-wrap rounded-lg border border-rose-500/30 bg-rose-500/5 p-2 text-xs text-rose-600">{{ job.error }}</p>
+
+        <div v-if="job.status === 'preparing' || job.status === 'saving'" class="flex items-center gap-2 text-nexus-muted">
+          <Loader2 class="h-4 w-4 animate-spin" />请稍候，页面会自动刷新
+        </div>
+
+        <template v-if="job.status === 'review'">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-nexus-muted">
+            <span>已选 {{ usedCount }} 句，共 {{ fmtSec(usedSeconds) }}。听一下每句，把识别错的字改对；有杂音、多人说话或读错的句子取消勾选。</span>
+          </div>
+          <div class="max-h-[28rem] space-y-1.5 overflow-y-auto pr-1">
+            <div v-for="s in edits" :key="s.idx" class="flex items-center gap-2 rounded-lg border border-nexus-border px-2 py-1.5" :class="s.enabled ? '' : 'opacity-50'">
+              <input v-model="s.enabled" type="checkbox" class="h-4 w-4 shrink-0" :title="s.enabled ? '取消勾选则不参与训练' : '勾选参与训练'" />
+              <button type="button" class="nexus-btn-secondary shrink-0 px-1.5 py-1" @click="play(`seg-${s.idx}`, `/api/training/jobs/${job.id}/segments/${s.idx}/audio`)">
+                <component :is="playing === `seg-${s.idx}` ? Pause : Play" class="h-3 w-3" />
+              </button>
+              <span class="w-12 shrink-0 font-mono text-[11px] text-nexus-muted">{{ (s.end - s.start).toFixed(1) }}s</span>
+              <input v-model="s.text" maxlength="300" class="nexus-input min-w-0 flex-1 py-1 text-xs" />
+            </div>
+          </div>
+
+          <div class="grid gap-3 rounded-xl border border-nexus-border p-3 md:grid-cols-2">
+            <label class="space-y-1">
+              <span class="text-xs text-nexus-muted">{{ jobModel.stepsLabel }}（越多越像，也越久）</span>
+              <select v-model.number="steps" class="nexus-select">
+                <option v-for="o in jobModel.stepOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+              </select>
+              <span class="text-[11px] text-nexus-muted">时间按 G4 显卡估算，训练期间按显卡正常计费</span>
+            </label>
+            <div class="space-y-1.5">
+              <span class="text-xs text-nexus-muted">训练结果保存到</span>
+              <label class="flex items-center gap-2"><input v-model="saveServer" type="checkbox" class="h-4 w-4" />服务器（登记为「我的音色」，任何卡部署 {{ jobModel.deployHint }} 都能用；{{ jobModel.resultSize }}）</label>
+              <label class="flex items-center gap-2"><input v-model="saveDrive" type="checkbox" class="h-4 w-4" /><Cloud class="h-3.5 w-3.5" />该账号的谷歌云盘</label>
+              <div v-if="saveDrive" class="ml-6 space-y-1.5 text-xs">
+                <div v-if="driveBusy" class="flex items-center gap-1 text-nexus-muted"><Loader2 class="h-3 w-3 animate-spin" />处理中…</div>
+                <template v-else-if="drive?.mounted">
+                  <div class="flex items-center gap-1 text-emerald-600"><CheckCircle2 class="h-3.5 w-3.5" />云盘已挂载，会保存到「我的云端硬盘/星穹训练」</div>
+                  <label class="flex items-center gap-2"><input v-model="driveDataset" type="checkbox" class="h-3.5 w-3.5" />同时保存切好的录音和文字（训练数据）</label>
+                </template>
+                <template v-else-if="drive?.pending">
+                  <p class="text-nexus-muted">已打开谷歌授权页（没弹出就<a :href="drive.auth_url" target="_blank" rel="noopener" class="text-blue-600 underline">点这里</a>），登录这个账号并点「允许」，然后：</p>
+                  <button type="button" class="nexus-btn-primary px-2 py-1" @click="finishDrive">我已授权</button>
+                </template>
+                <template v-else>
+                  <p class="text-nexus-muted">每张新卡需要授权一次才能写入云盘。</p>
+                  <button type="button" class="nexus-btn-secondary px-2 py-1" @click="beginDrive"><Cloud class="h-3.5 w-3.5" />挂载谷歌云盘</button>
+                </template>
+              </div>
+            </div>
+          </div>
+          <div class="flex justify-end gap-2">
+            <button type="button" class="nexus-btn-secondary py-1.5" @click="deleteJob">
+              <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : "删除任务" }}
+            </button>
+            <button type="button" class="nexus-btn-primary py-1.5" :disabled="starting || usedCount < 10 || (!saveServer && !saveDrive) || (saveDrive && !drive?.mounted)" @click="start">
+              <Loader2 v-if="starting" class="h-3.5 w-3.5 animate-spin" />{{ starting ? "启动中（首次需下载训练代码）…" : "开始训练" }}
+            </button>
+          </div>
+        </template>
+
+        <template v-if="job.status === 'training'">
+          <div class="space-y-1">
+            <div class="flex justify-between text-xs text-nexus-muted">
+              <span>第 {{ job.progress_step }} / {{ job.progress_total }} 步</span>
+              <span v-if="job.loss">损失 {{ job.loss.toFixed(3) }}</span>
+            </div>
+            <div class="h-2 overflow-hidden rounded bg-nexus-elevated"><div class="h-full bg-blue-500 transition-all" :style="{ width: `${progressPct}%` }" /></div>
+          </div>
+          <p v-if="!job.progress_step" class="text-xs text-nexus-muted">首次训练需要下载官方训练代码{{ job.model === "qwen3tts" ? "和约 5 GB 基础模型" : job.model === "omnivoice" ? "和录音编码模型" : "" }}，进度会在几分钟后开始走。</p>
+          <p class="text-xs text-nexus-muted">训练在显卡上独立运行，关掉页面或重启服务都不会中断。请保持这张卡在线。</p>
+          <div class="flex justify-end">
+            <button type="button" class="nexus-btn-secondary py-1.5" :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''" @click="cancelJob">
+              <XCircle class="h-3.5 w-3.5" />{{ pendingAction === "cancel" ? "再点一次停止" : "停止训练" }}
+            </button>
+          </div>
+        </template>
+
+        <template v-if="job.status === 'done'">
+          <div class="flex flex-wrap gap-2">
+            <button v-if="job.has_sample" type="button" class="nexus-btn-primary py-1.5" @click="play('sample', `/api/training/jobs/${job.id}/sample`)">
+              <component :is="playing === 'sample' ? Pause : Play" class="h-3.5 w-3.5" />试听训练效果
+            </button>
+            <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" @click="downloadLora">
+              <Download class="h-3.5 w-3.5" />下载训练结果（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
+            </button>
+            <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" @click="router.push('/playground')">去试验场使用</button>
+          </div>
+          <p v-if="job.voice_id" class="text-xs text-nexus-muted">
+            调用 {{ jobModel.deployHint }} 的 /v1/audio/speech 时把 voice 设为「{{ job.name }}」即可。换别的卡部署同一模型也能用，首次调用会自动把训练结果传到那张卡{{ job.model === "qwen3tts" ? "（约 4 GB，需要约 10 分钟，期间接口会提示稍后重试）" : "" }}。
+          </p>
+          <p v-if="job.drive_path" class="text-xs text-nexus-muted">谷歌云盘位置：{{ job.drive_path }}</p>
+        </template>
+
+        <div v-if="['done', 'failed', 'cancelled'].includes(job.status)" class="flex justify-end">
+          <button type="button" class="nexus-btn-secondary py-1.5" @click="deleteJob">
+            <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : job.voice_id ? "删除任务（音色保留）" : "删除任务" }}
+          </button>
+        </div>
+      </section>
+      <section v-else class="rounded-2xl border border-dashed border-nexus-border p-8 text-center text-nexus-muted">选择左侧任务查看详情</section>
+    </div>
+  </div>
+</template>

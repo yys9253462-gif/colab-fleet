@@ -1,0 +1,555 @@
+// 包 accounts 提供多账号安全保险库核心领域服务构造、查询、删除与全池燃烧预测。
+package accounts
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+// ServiceOption 允许测试或上层装配注入自定义客户端工厂、时钟与定时对账间隔。
+type ServiceOption func(*Service)
+
+// WithColabClientFactory 注入自定义谷歌 Colab 控制面客户端工厂（供代理池或 httptest 单测使用）。
+func WithColabClientFactory(fn ColabClientFactory) ServiceOption {
+	return func(s *Service) {
+		if fn != nil {
+			s.colabFactory = func(proxy string, _ bool) (ColabAPI, error) { return fn(proxy) }
+		}
+	}
+}
+
+// WithOAuthClientFactory 注入自定义谷歌开放授权客户端工厂。
+func WithOAuthClientFactory(fn OAuthClientFactory) ServiceOption {
+	return func(s *Service) {
+		if fn != nil {
+			s.oauthFactory = fn
+		}
+	}
+}
+
+// WithOAuthConfigOverride 显式覆盖谷歌 OAuth 客户端配置（便于无环境变量单测）。
+func WithOAuthConfigOverride(cfg colab.OAuthConfig) ServiceOption {
+	return func(s *Service) {
+		c := cfg
+		s.oauthConfigOverride = &c
+	}
+}
+
+// WithReconcileInterval 覆盖后台账单自动对账周期（单测可设为毫秒级验证周期执行）。
+func WithReconcileInterval(d time.Duration) ServiceOption {
+	return func(s *Service) {
+		if d > 0 {
+			s.reconcileInterval = d
+		}
+	}
+}
+
+// WithClock 注入自定义时钟便于时间敏感单测。
+func WithClock(fn func() time.Time) ServiceOption {
+	return func(s *Service) {
+		if fn != nil {
+			s.clock = fn
+		}
+	}
+}
+
+// Service 承载多账号保险库、90 天批次、官方账单校准与后台自动对账全部业务。
+type Service struct {
+	store               *db.Store
+	vault               *core.Vault
+	lock                bus.DistLock
+	settings            core.Settings
+	colabFactory        func(string, bool) (ColabAPI, error)
+	oauthFactory        OAuthClientFactory
+	oauthConfigOverride *colab.OAuthConfig
+	reconcileInterval   time.Duration
+	perAccountTimeout   time.Duration
+	clock               func() time.Time
+
+	accountSyncs     sync.Map // 仅保存正在同步的账号及其完成通知
+	cliVerification  sync.Mutex
+	cliWebMu         sync.Mutex
+	cliWebSessions   map[string]*managedCLIWebLogin
+	cliWebReserved   int // 已预占、尚未写入 cliWebSessions 的网页登录名额（受 cliWebMu 保护）
+	mutateCbMu       sync.RWMutex
+	onAccountMutated func(accountID string)
+	onBatchesChanged func()
+}
+
+// SetOnAccountMutated 注册账号删除或变更后的下游缓存驱逐回调（如驱逐原生 CLI 核验缓存）。
+func (s *Service) SetOnAccountMutated(fn func(accountID string)) {
+	s.mutateCbMu.Lock()
+	s.onAccountMutated = fn
+	s.mutateCbMu.Unlock()
+}
+
+// SetOnBatchesChanged 注册 90 天算力批次新增、删除或清理后的下游缓存失效回调（如清理系统体检微缓存）。
+func (s *Service) SetOnBatchesChanged(fn func()) {
+	s.mutateCbMu.Lock()
+	s.onBatchesChanged = fn
+	s.mutateCbMu.Unlock()
+}
+
+func (s *Service) notifyBatchesChanged() {
+	s.mutateCbMu.RLock()
+	fn := s.onBatchesChanged
+	s.mutateCbMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *Service) notifyAccountMutated(accountID string) {
+	if strings.TrimSpace(accountID) == "" {
+		return
+	}
+	s.mutateCbMu.RLock()
+	fn := s.onAccountMutated
+	s.mutateCbMu.RUnlock()
+	if fn != nil {
+		fn(accountID)
+	}
+}
+
+// NewService 创建多账号领域服务实例。
+func NewService(store *db.Store, vault *core.Vault, lock bus.DistLock, settings core.Settings, opts ...ServiceOption) *Service {
+	interval := DefaultBillingReconcileInterval
+	if settings.BillingReconcileIntervalSec > 0 {
+		d := time.Duration(settings.BillingReconcileIntervalSec) * time.Second
+		if d < MinBillingReconcileInterval {
+			d = MinBillingReconcileInterval
+		}
+		interval = d
+	}
+	svc := &Service{
+		store:             store,
+		vault:             vault,
+		lock:              lock,
+		settings:          settings,
+		reconcileInterval: interval,
+		perAccountTimeout: 45 * time.Second,
+		clock:             func() time.Time { return time.Now().UTC() },
+		cliWebSessions:    make(map[string]*managedCLIWebLogin),
+		colabFactory: func(proxyURL string, publicV1Beta bool) (ColabAPI, error) {
+			return colab.NewClient(colab.ClientOptions{ProxyURL: proxyURL, PublicV1Beta: publicV1Beta})
+		},
+		oauthFactory: func(cfg colab.OAuthConfig, proxyURL string) (OAuthAPI, error) {
+			cfg.ProxyURL = proxyURL
+			return colab.NewOAuthClient(cfg)
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(svc)
+		}
+	}
+	return svc
+}
+
+func (s *Service) now() time.Time {
+	return s.clock().UTC()
+}
+
+// ResolveRuntimeMode 统一委托 core.ResolveRuntimeMode 读取当前生效的运行模式（兼容 runtime_mode 与 mode 双键）。
+func (s *Service) ResolveRuntimeMode(ctx context.Context) core.RuntimeMode {
+	if s.store == nil || s.store.SQL == nil {
+		return core.ResolveRuntimeMode(ctx, nil, s.settings.Mode)
+	}
+	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.settings.Mode)
+}
+
+// ListAccounts 列出所有脱敏账号并汇总当前模式全池燃速；默认纯只读零事务查询，仅在检测到已过期批次或余额偏差时按需落库。
+func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error) {
+	mode := string(s.ResolveRuntimeMode(ctx))
+	now := s.now()
+
+	reader := s.store.Reader()
+	rows, qErr := reader.QueryContext(
+		ctx,
+		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
+		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
+		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+		 FROM accounts
+		 ORDER BY created_at ASC`,
+	)
+	if qErr != nil {
+		return nil, qErr
+	}
+	type rawAcc struct {
+		balanceReported, cliManaged, publicBinding                                 bool
+		id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
+		storageID, proxyMasked, cooldownUntil, lastError                           sql.NullString
+		cuBalance, cuTotalGranted, burnRate                                        float64
+	}
+	raws := make([]rawAcc, 0)
+	for rows.Next() {
+		var r rawAcc
+		if scanErr := rows.Scan(
+			&r.id, &r.alias, &r.email, &r.tier, &r.role, &r.storageID, &r.status, &r.note,
+			&r.proxyMasked, &r.credsEnc, &r.cuBalance, &r.cuTotalGranted,
+			&r.burnRate, &r.cooldownUntil, &r.lastError, &r.createdAt, &r.updatedAt, &r.balanceReported, &r.cliManaged, &r.publicBinding,
+		); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		raws = append(raws, r)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// 单次批量预取全池账号计算单元批次并在内存中装配，将 1+N 查库压降至恒定 1 次。
+	batchesByAccount := map[string][]cuBatchRawRow{}
+	if len(raws) > 0 {
+		var batchErr error
+		batchesByAccount, batchErr = loadAllAccountBatchesMap(ctx, reader)
+		if batchErr != nil {
+			return nil, batchErr
+		}
+	}
+
+	items := make([]AccountOut, 0, len(raws))
+	dirtyAccountIDs := make([]string, 0)
+	totalCU := 0.0
+	usableCU := 0.0
+	for _, r := range raws {
+		bal, expSoon, batches, needsPersist := evaluateAccountBatchesReadOnly(batchesByAccount[r.id], r.cuBalance, now)
+		if needsPersist {
+			dirtyAccountIDs = append(dirtyAccountIDs, r.id)
+		}
+		estHours, recGPU := ComputeRunwayMetrics(bal, r.tier, r.role)
+		item := AccountOut{
+			ID:                  r.id,
+			Alias:               r.alias,
+			Email:               r.email,
+			EmailMasked:         MaskEmail(r.email),
+			Tier:                r.tier,
+			Role:                r.role,
+			StorageAccountID:    nullStringPtr(r.storageID),
+			Status:              r.status,
+			Note:                r.note,
+			ProxyURLMasked:      nullStringPtr(r.proxyMasked),
+			CUBalanceReported:   r.balanceReported,
+			HasCredentials:      strings.TrimSpace(r.credsEnc) != "" || r.cliManaged,
+			CLIManaged:          r.cliManaged,
+			CLIWebOAuth:         r.cliManaged && r.publicBinding,
+			CUBalance:           bal,
+			CUTotalGranted:      round4(r.cuTotalGranted),
+			ExpiringSoonCU:      expSoon,
+			BurnRatePerHour:     round2(r.burnRate),
+			EstimatedHoursByGPU: estHours,
+			RecommendedGPU:      recGPU,
+			CooldownUntil:       nullStringPtr(r.cooldownUntil),
+			LastError:           nullStringPtr(r.lastError),
+			Batches:             batches,
+			CreatedAt:           r.createdAt,
+			UpdatedAt:           r.updatedAt,
+		}
+		items = append(items, item)
+		// 全池剩余与可调度余额统一口径：排除冻结/暂停/禁用/过期与未公开余额账号，与 /api/ledger/summary 保持 100% 同源一致。
+		isDisabled := r.status == "frozen" || r.status == "paused" || r.status == "disabled" || r.status == "expired"
+		if !isDisabled && r.balanceReported {
+			totalCU += bal
+			if r.role == "compute" || r.role == "hybrid" {
+				usableCU += bal
+			}
+		}
+	}
+
+	activeBillingCnt, totalBurnRate, forecastErr := queryPoolBurnStatsExec(ctx, reader, mode)
+	if forecastErr != nil {
+		return nil, forecastErr
+	}
+
+	// 仅当确实检出过期批次或余额漂移时按需落库，避免日常只读 GET 争抢 SQLite 单写锁。
+	if len(dirtyAccountIDs) > 0 {
+		_ = s.persistDirtyAccountBatches(ctx, dirtyAccountIDs, now)
+	}
+
+	// 严格使用全精度 usableCU 测算续航，杜绝 0.001 CU 等合法微余额因提前 round2 被抹零误判耗尽。
+	runway, forecastText := formatBurnForecast(activeBillingCnt, totalBurnRate, usableCU)
+	return &AccountListSummary{
+		Items:                        items,
+		Total:                        len(items),
+		Mode:                         mode,
+		TotalCUBalance:               round4(totalCU),
+		UsableCUBalance:              round4(usableCU),
+		ActiveBillingNodesCount:      activeBillingCnt,
+		TotalBurnRateCUPerHour:       totalBurnRate,
+		PoolRunwayHoursAtCurrentBurn: runway,
+		BurnForecastText:             forecastText,
+	}, nil
+}
+
+// GetAccount 查询单个脱敏账号视图（默认纯只读零写锁，仅当存在过期批次或偏差时按需落库）。
+func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut, error) {
+	now := s.now()
+	var id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
+	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
+	var balanceReported, cliManaged, publicBinding bool
+	var cuBalance, cuTotalGranted, burnRate float64
+	reader := s.store.Reader()
+	err := reader.QueryRowContext(
+		ctx,
+		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
+		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
+		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+		 FROM accounts WHERE id = ?`,
+		accountID,
+	).Scan(
+		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
+		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
+		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	bal, expSoon, batches, needsPersist, syncErr := inspectAccountCUFromBatchesReadOnly(ctx, reader, id, cuBalance, now)
+	if syncErr != nil {
+		return nil, syncErr
+	}
+	if needsPersist {
+		_ = s.persistDirtyAccountBatches(ctx, []string{id}, now)
+	}
+	estHours, recGPU := ComputeRunwayMetrics(bal, tier, role)
+	return &AccountOut{
+		ID:                  id,
+		Alias:               alias,
+		Email:               email,
+		EmailMasked:         MaskEmail(email),
+		Tier:                tier,
+		Role:                role,
+		StorageAccountID:    nullStringPtr(storageID),
+		Status:              status,
+		Note:                note,
+		ProxyURLMasked:      nullStringPtr(proxyMasked),
+		CUBalanceReported:   balanceReported,
+		HasCredentials:      strings.TrimSpace(credsEnc) != "" || cliManaged,
+		CLIManaged:          cliManaged,
+		CLIWebOAuth:         cliManaged && publicBinding,
+		CUBalance:           bal,
+		CUTotalGranted:      round4(cuTotalGranted),
+		ExpiringSoonCU:      expSoon,
+		BurnRatePerHour:     round2(burnRate),
+		EstimatedHoursByGPU: estHours,
+		RecommendedGPU:      recGPU,
+		CooldownUntil:       nullStringPtr(cooldownUntil),
+		LastError:           nullStringPtr(lastError),
+		Batches:             batches,
+		CreatedAt:           createdAt,
+		UpdatedAt:           updatedAt,
+	}, nil
+}
+
+func (s *Service) persistDirtyAccountBatches(ctx context.Context, accountIDs []string, now time.Time) error {
+	err := db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		for _, id := range accountIDs {
+			if _, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, id, now); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+	if err == nil {
+		s.notifyBatchesChanged()
+	}
+	return err
+}
+
+func getAccountExec(ctx context.Context, exec sqlExecutor, accountID string, now time.Time) (*AccountOut, error) {
+	return readAccountView(ctx, exec, accountID, now, true)
+}
+
+func readAccountView(ctx context.Context, exec sqlExecutor, accountID string, now time.Time, persistBatches bool) (*AccountOut, error) {
+	var id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
+	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
+	var balanceReported, cliManaged, publicBinding bool
+	var cuBalance, cuTotalGranted, burnRate float64
+	err := exec.QueryRowContext(
+		ctx,
+		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
+		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
+		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+		 FROM accounts WHERE id = ?`,
+		accountID,
+	).Scan(
+		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
+		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
+		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	var bal, expSoon float64
+	var batches []CUBatchOut
+	var syncErr error
+	if persistBatches {
+		bal, expSoon, batches, syncErr = syncAccountCUFromBatchesExec(ctx, exec, id, now)
+	} else {
+		bal, expSoon, batches, _, syncErr = inspectAccountCUFromBatchesReadOnly(ctx, exec, id, cuBalance, now)
+	}
+	if syncErr != nil {
+		return nil, syncErr
+	}
+	estHours, recGPU := ComputeRunwayMetrics(bal, tier, role)
+	return &AccountOut{
+		ID:                  id,
+		Alias:               alias,
+		Email:               email,
+		EmailMasked:         MaskEmail(email),
+		Tier:                tier,
+		Role:                role,
+		StorageAccountID:    nullStringPtr(storageID),
+		Status:              status,
+		Note:                note,
+		ProxyURLMasked:      nullStringPtr(proxyMasked),
+		CUBalanceReported:   balanceReported,
+		HasCredentials:      strings.TrimSpace(credsEnc) != "" || cliManaged,
+		CLIManaged:          cliManaged,
+		CLIWebOAuth:         cliManaged && publicBinding,
+		CUBalance:           bal,
+		CUTotalGranted:      round4(cuTotalGranted),
+		ExpiringSoonCU:      expSoon,
+		BurnRatePerHour:     round2(burnRate),
+		EstimatedHoursByGPU: estHours,
+		RecommendedGPU:      recGPU,
+		CooldownUntil:       nullStringPtr(cooldownUntil),
+		LastError:           nullStringPtr(lastError),
+		Batches:             batches,
+		CreatedAt:           createdAt,
+		UpdatedAt:           updatedAt,
+	}, nil
+}
+
+// DeleteAccount 删除指定账号及其关联的 90 天计算单元批次记录。
+func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) error {
+	var deletedAlias string
+	err := db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		if scanErr := tx.QueryRowContext(ctx, `SELECT alias FROM accounts WHERE id = ?`, accountID).Scan(&deletedAlias); scanErr != nil {
+			if errors.Is(scanErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return scanErr
+		}
+		if _, execErr := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, accountID); execErr != nil {
+			return execErr
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return err
+	}
+	s.notifyAccountMutated(accountID)
+	s.writeAuditLog(ctx, actor, "account.delete", accountID, "ok", fmt.Sprintf("删除账号「%s」", deletedAlias), nil)
+	return nil
+}
+
+func (s *Service) ensureAccountExists(ctx context.Context, accountID string) (string, error) {
+	var alias string
+	err := s.store.SQL.QueryRowContext(ctx, `SELECT alias FROM accounts WHERE id = ?`, accountID).Scan(&alias)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return alias, err
+}
+
+func (s *Service) writeAuditLog(ctx context.Context, actor, action, resource, status, detail string, meta map[string]any) {
+	if s.store == nil || s.store.SQL == nil {
+		return
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "admin"
+	}
+	metaJSON := "{}"
+	if len(meta) > 0 {
+		if b, err := json.Marshal(meta); err == nil {
+			metaJSON = string(b)
+		}
+	}
+	_ = db.RunWithRetry(ctx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(
+			ctx,
+			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, metaJSON, formatISOUTC(s.now()),
+		)
+		return err
+	})
+}
+
+func queryPoolBurnStatsExec(ctx context.Context, exec sqlExecutor, mode string) (activeCount int, totalBurnRate float64, err error) {
+	err = exec.QueryRowContext(
+		ctx,
+		`SELECT COUNT(1), COALESCE(SUM(cu_per_hour), 0.0)
+		 FROM pool_nodes
+		 WHERE source_type = 'colab' AND mode = ? AND status IN ('running', 'warm', 'orphan') AND cu_per_hour > 0`,
+		mode,
+	).Scan(&activeCount, &totalBurnRate)
+	return activeCount, round2(math.Max(0, totalBurnRate)), err
+}
+
+func formatBurnForecast(activeCount int, totalBurnRate, usableCU float64) (*float64, string) {
+	if activeCount == 0 || totalBurnRate <= 0.0001 {
+		return nil, "当前暂无正在计费的运行中显卡，算力零消耗"
+	}
+	if usableCU < 0.0001 {
+		zero := 0.0
+		return &zero, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.2f 单元，可用算力余额已耗尽（0.0 单元），请及时充值或停机", activeCount, totalBurnRate)
+	}
+	rawHours := usableCU / totalBurnRate
+	if rawHours < 0.1 {
+		runway := round4(rawHours)
+		if runway <= 0 {
+			runway = 0.0001
+		}
+		return &runway, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.2f 单元，现有余额预计不足 0.1 小时，请及时充值或停机", activeCount, totalBurnRate)
+	}
+	runway := round1(rawHours)
+	return &runway, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.2f 单元，现有余额预计可连续运行 %.1f 小时", activeCount, totalBurnRate, runway)
+}
+
+func nullStringPtr(ns sql.NullString) *string {
+	if !ns.Valid || strings.TrimSpace(ns.String) == "" {
+		return nil
+	}
+	v := ns.String
+	return &v
+}
+
+func stringPtrToNull(p *string) sql.NullString {
+	if p == nil || strings.TrimSpace(*p) == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: strings.TrimSpace(*p), Valid: true}
+}

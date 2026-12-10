@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# 星穹算力台二代：平台级多模态（生图/音画视频/语音与音乐）隔离虚拟环境与防毒扩展补装启动脚本
+set -e
+
+export NEXUS_MM_MODALITY="{{MODALITY}}"
+export NEXUS_MM_REPO="{{MODEL_ID}}"
+export NEXUS_MM_PIPELINE_KIND="{{PIPELINE_KIND}}"
+export NEXUS_MM_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"
+export NEXUS_MM_PORT="{{PORT}}"
+export NEXUS_MM_STEPS="{{STEPS}}"
+export NEXUS_MM_FRAMES="{{FRAMES}}"
+export NEXUS_MM_FPS="{{FPS}}"
+export NEXUS_MM_RESOLUTION="{{RESOLUTION}}"
+export NEXUS_MM_IGNORE_PATTERNS="{{IGNORE_PATTERNS}}"
+export NEXUS_MM_PREFER_FP16_VARIANT="{{PREFER_FP16}}"
+export NEXUS_MM_EAGER_LOAD="1"
+export NEXUS_MM_ENV_PROFILE="{{ENV_PROFILE}}"
+export HF_XET_HIGH_PERFORMANCE="1"
+if "${NEXUS_MM_PY:-python3}" -c "import hf_transfer" >/dev/null 2>&1; then
+  export HF_HUB_ENABLE_HF_TRANSFER="1"
+else
+  export HF_HUB_ENABLE_HF_TRANSFER="0"
+fi
+export HF_HUB_DOWNLOAD_TIMEOUT="60"
+export HF_HUB_DISABLE_PROGRESS_BARS="1"
+export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+NEXUS_HF_ENDPOINT="{{HF_ENDPOINT}}"
+NEXUS_HF_TOKEN="{{HF_TOKEN}}"
+if [ -n "${NEXUS_HF_ENDPOINT:-}" ]; then
+  export HF_ENDPOINT="$NEXUS_HF_ENDPOINT"
+fi
+if [ -n "${NEXUS_HF_TOKEN:-}" ]; then
+  export HF_TOKEN="$NEXUS_HF_TOKEN"
+  export HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN"
+fi
+
+# 阶段 A：先写入多模态 FastAPI/Uvicorn 服务端源码与独立后台 runner（把重型依赖安装全部并入后台，避免 180s 前台 SSH 超时）
+SERVER_SCRIPT="/tmp/nexus_mm_server_${NEXUS_MM_PORT}.py"
+RUNNER_SCRIPT="/tmp/nexus_mm_runner_${NEXUS_MM_PORT}.sh"
+LOG_FILE="/tmp/nexus_mm_${NEXUS_MM_PORT}.log"
+rm -f "$SERVER_SCRIPT" "$RUNNER_SCRIPT"
+cat <<'__NEXUS_MM_SERVER__' > "$SERVER_SCRIPT"
+{{MULTIMODAL_SERVER_PY}}
+__NEXUS_MM_SERVER__
+chmod 700 "$SERVER_SCRIPT"
+
+cat <<'__NEXUS_MM_RUNNER__' > "$RUNNER_SCRIPT"
+#!/usr/bin/env bash
+set -e
+export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+export HF_XET_HIGH_PERFORMANCE="1"
+export HF_HUB_DOWNLOAD_TIMEOUT="60"
+export HF_HUB_DISABLE_PROGRESS_BARS="1"
+
+# 按引擎家族准备独立隔离虚拟环境，彻底防跨引擎依赖冲突
+if [ "$NEXUS_MM_ENV_PROFILE" = "qwen-tts" ]; then
+  command -v sox >/dev/null 2>&1 || (command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sox libsox-fmt-all) || true
+elif [ "$NEXUS_MM_ENV_PROFILE" = "kokoro" ]; then
+  command -v espeak-ng >/dev/null 2>&1 || (command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq espeak-ng) || true
+fi
+
+NEXUS_ENV_ROOT="/opt/nexus-envs/${NEXUS_MM_ENV_PROFILE}"
+mkdir -p "/opt/nexus-envs" 2>/dev/null || NEXUS_ENV_ROOT="$HOME/.local/opt/nexus-envs/${NEXUS_MM_ENV_PROFILE}"
+mkdir -p "$(dirname "$NEXUS_ENV_ROOT")" 2>/dev/null || true
+NEXUS_MM_PY="python3"
+NEXUS_USE_ISOLATED_VENV="0"
+NEXUS_USE_SYS_SITE_PKGS="0"
+
+if [ ! -x "$NEXUS_ENV_ROOT/bin/python" ]; then
+  if [ "$NEXUS_MM_ENV_PROFILE" = "chatterbox" ]; then
+    python3 -m venv "$NEXUS_ENV_ROOT" 2>/dev/null || true
+  else
+    python3 -m venv --system-site-packages "$NEXUS_ENV_ROOT" 2>/dev/null || true
+  fi
+fi
+if [ -x "$NEXUS_ENV_ROOT/bin/python" ]; then
+  NEXUS_MM_PY="$NEXUS_ENV_ROOT/bin/python"
+  NEXUS_USE_ISOLATED_VENV="1"
+  # BUG-V2-P3-04：显式导出 VIRTUAL_ENV 与 PATH，确保安装期及运行期 spacy/uv 等子进程正确识别隔离虚拟环境
+  export VIRTUAL_ENV="$NEXUS_ENV_ROOT"
+  export PATH="$NEXUS_ENV_ROOT/bin:$PATH"
+  if [ -f "$NEXUS_ENV_ROOT/pyvenv.cfg" ] && grep -qiE '^include-system-site-packages[[:space:]]*=[[:space:]]*true' "$NEXUS_ENV_ROOT/pyvenv.cfg"; then
+    NEXUS_USE_SYS_SITE_PKGS="1"
+  fi
+fi
+
+NEXUS_MISSING_PKGS=$("$NEXUS_MM_PY" - {{INSTALL_PKGS}} <<'__NEXUS_MM_PKG_CHK__'
+import importlib.metadata as md, re, sys
+missing = []
+for pkg in sys.argv[1:]:
+    # 支持 name==1.2 / name>=1 / name[extra] 写法：先取包名查已装版本，再按版本约束比对，避免每次都判缺失重复安装。
+    name = re.split(r"[\[<>=!~;\s]", pkg, maxsplit=1)[0]
+    try:
+        installed = md.version(name)
+    except Exception:
+        missing.append(pkg)
+        continue
+    try:
+        from packaging.requirements import Requirement
+        spec = Requirement(pkg).specifier
+        if spec and not spec.contains(installed, prereleases=True):
+            missing.append(pkg)
+    except Exception:
+        pass
+print(" ".join(missing))
+__NEXUS_MM_PKG_CHK__
+)
+if [ -n "${NEXUS_MISSING_PKGS:-}" ]; then
+  echo "[星穹多模态] 正在隔离环境补装缺失依赖：${NEXUS_MISSING_PKGS}"
+  # BUG-V2-P3-05：uv pip install 不感知 --system-site-packages 会重复下载 2GB+ torch/CUDA；
+  # 共用宿主机包的虚拟环境一律走原生 pip 秒装真正缺失的轻量包，仅完全隔离环境（如 chatterbox）使用 uv
+  if [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ "$NEXUS_USE_SYS_SITE_PKGS" = "0" ] && command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$NEXUS_MM_PY" $NEXUS_MISSING_PKGS || "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q -U --upgrade-strategy only-if-needed $NEXUS_MISSING_PKGS
+  else
+    "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed $NEXUS_MISSING_PKGS
+  fi
+fi
+
+# BUG-V2-P3-04：Kokoro 启动前主动预检并安装英文词法包 en_core_web_sm，杜绝运行期临时调 spacy/uv 崩盘
+if [ "$NEXUS_MM_ENV_PROFILE" = "kokoro" ]; then
+  if ! "$NEXUS_MM_PY" -c "import en_core_web_sm" >/dev/null 2>&1; then
+    echo "[星穹多模态] 正在为 Kokoro 预装英文词法包 en_core_web_sm..."
+    NEXUS_SPACY_MM=$("$NEXUS_MM_PY" -c "import spacy; p=spacy.__version__.split('.'); print(f'{p[0]}.{p[1]}.0')" 2>/dev/null || echo "3.8.0")
+    "$NEXUS_MM_PY" -m pip install --disable-pip-version-check --no-input -q --no-deps "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-${NEXUS_SPACY_MM}/en_core_web_sm-${NEXUS_SPACY_MM}-py3-none-any.whl" \
+      || "$NEXUS_MM_PY" -m spacy download en_core_web_sm \
+      || true
+  fi
+fi
+
+# 阶段 A.5：防毒视觉/音频扩展安全补装（BUG-90，严禁覆盖降级宿主机 CUDA torch）
+if [ "$NEXUS_MM_MODALITY" = "image" ] || [ "$NEXUS_MM_MODALITY" = "video" ]; then
+  NEXUS_EXT_NEEDED="torchvision"
+  if [ "$NEXUS_MM_MODALITY" = "video" ]; then
+    NEXUS_EXT_NEEDED="torchvision torchaudio"
+  fi
+  NEXUS_TORCH_CUDA_BEFORE=$("$NEXUS_MM_PY" -c "import torch; print(1 if torch.cuda.is_available() else 0)" 2>/dev/null || echo "0")
+  NEXUS_TORCH_VER=$("$NEXUS_MM_PY" -c "import torch; print(torch.__version__)" 2>/dev/null || echo "")
+  NEXUS_TORCH_CU_TAG=$("$NEXUS_MM_PY" -c "import torch; c=(torch.version.cuda or '').replace('.', ''); print('cu'+c if c else '')" 2>/dev/null || echo "")
+  NEXUS_MISSING_EXT=$("$NEXUS_MM_PY" - $NEXUS_EXT_NEEDED <<'__NEXUS_EXT_CHK__'
+import importlib, sys
+miss = []
+for mod in sys.argv[1:]:
+    try:
+        importlib.import_module(mod)
+    except Exception:
+        miss.append(mod)
+print(" ".join(miss))
+__NEXUS_EXT_CHK__
+  )
+  if [ -n "${NEXUS_MISSING_EXT:-}" ] && [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ -f "$NEXUS_ENV_ROOT/pyvenv.cfg" ]; then
+    NEXUS_VENV_PY_MM=$("$NEXUS_MM_PY" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "")
+    NEXUS_SYS_PY_MM=$(python3 -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "")
+    NEXUS_SYS_TORCH_VER=$(python3 -c "import torch; print(torch.__version__)" 2>/dev/null || echo "")
+    if [ -n "$NEXUS_VENV_PY_MM" ] && [ "$NEXUS_VENV_PY_MM" = "$NEXUS_SYS_PY_MM" ] && [ -n "$NEXUS_TORCH_VER" ] && [ "$NEXUS_TORCH_VER" = "$NEXUS_SYS_TORCH_VER" ]; then
+      if python3 -c "import ${NEXUS_MISSING_EXT// /, }" >/dev/null 2>&1; then
+        "$NEXUS_MM_PY" - "$NEXUS_ENV_ROOT/pyvenv.cfg" <<'__NEXUS_FLIP_CFG__'
+import sys
+from pathlib import Path
+cfg = Path(sys.argv[1])
+txt = cfg.read_text(encoding="utf-8")
+lines = [("include-system-site-packages = true" if l.strip().startswith("include-system-site-packages") else l) for l in txt.splitlines()]
+if not any(l.strip().startswith("include-system-site-packages") for l in lines):
+    lines.append("include-system-site-packages = true")
+cfg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+__NEXUS_FLIP_CFG__
+        NEXUS_MISSING_EXT=$("$NEXUS_MM_PY" - $NEXUS_EXT_NEEDED <<'__NEXUS_EXT_CHK2__'
+import importlib, sys
+miss = []
+for mod in sys.argv[1:]:
+    try:
+        importlib.import_module(mod)
+    except Exception:
+        miss.append(mod)
+print(" ".join(miss))
+__NEXUS_EXT_CHK2__
+        )
+      fi
+    fi
+  fi
+  if [ -n "${NEXUS_MISSING_EXT:-}" ]; then
+    if [ -n "${NEXUS_TORCH_CU_TAG:-}" ]; then
+      NEXUS_PT_IDX="https://download.pytorch.org/whl/${NEXUS_TORCH_CU_TAG}"
+      if command -v uv >/dev/null 2>&1 && [ "$NEXUS_USE_ISOLATED_VENV" = "1" ]; then
+        uv pip install --python "$NEXUS_MM_PY" --no-deps --index-url "$NEXUS_PT_IDX" $NEXUS_MISSING_EXT || uv pip install --python "$NEXUS_MM_PY" --no-deps $NEXUS_MISSING_EXT || true
+      else
+        "$NEXUS_MM_PY" -m pip install -q --no-deps --index-url "$NEXUS_PT_IDX" $NEXUS_MISSING_EXT || "$NEXUS_MM_PY" -m pip install -q --no-deps $NEXUS_MISSING_EXT || true
+      fi
+    else
+      "$NEXUS_MM_PY" -m pip install -q --no-deps $NEXUS_MISSING_EXT || true
+    fi
+  fi
+  if [ "$NEXUS_TORCH_CUDA_BEFORE" = "1" ]; then
+    "$NEXUS_MM_PY" -c "import torch; assert torch.cuda.is_available(), 'torch CUDA 被覆盖降级'" || { echo "[星穹多模态] 严重拦截：补装扩展后 torch CUDA 异常！" >&2; exit 1; }
+  fi
+fi
+
+export NEXUS_MM_PY="$NEXUS_MM_PY"
+if ! "$NEXUS_MM_PY" -c "import hf_transfer" >/dev/null 2>&1; then
+  (command -v uv >/dev/null 2>&1 && uv pip install --python "$NEXUS_MM_PY" hf_transfer) || "$NEXUS_MM_PY" -m pip install -q hf_transfer || true
+fi
+export HF_XET_HIGH_PERFORMANCE="1"
+if "$NEXUS_MM_PY" -c "import hf_transfer" >/dev/null 2>&1; then
+  export HF_HUB_ENABLE_HF_TRANSFER="1"
+else
+  export HF_HUB_ENABLE_HF_TRANSFER="0"
+fi
+if ! "$NEXUS_MM_PY" -c "import {{VERIFY_IMPORTS}}" >/dev/null 2>&1; then
+  echo "[星穹多模态] 错误：核心依赖导入失败（需要 {{VERIFY_IMPORTS}}）" >&2
+  "$NEXUS_MM_PY" -c "import {{VERIFY_IMPORTS}}" >&2
+  exit 1
+fi
+
+export NEXUS_MM_PATH_FILE="/tmp/nexus_mm_path_${NEXUS_MM_PORT}.txt"
+rm -f "$NEXUS_MM_PATH_FILE"
+"$NEXUS_MM_PY" - <<'__NEXUS_MM_DOWNLOADER__'
+{{MM_DOWNLOADER_PY}}
+__NEXUS_MM_DOWNLOADER__
+export NEXUS_MM_LOCAL_DIR="$(cat "$NEXUS_MM_PATH_FILE")"
+if [ -z "$NEXUS_MM_LOCAL_DIR" ] || [ ! -d "$NEXUS_MM_LOCAL_DIR" ]; then
+  echo "[星穹多模态] 错误：未能获取有效本地模型权重目录" >&2
+  exit 1
+fi
+
+# 阶段 B.5：前沿 Diffusers 模块化管线专属组件自检（含 MiniMaxMusic3ConditionEncoder）
+if [ "$NEXUS_MM_MODALITY" = "image" ] || [ "$NEXUS_MM_MODALITY" = "video" ] || [ "$NEXUS_MM_ENV_PROFILE" = "diffusers" ]; then
+  NEXUS_DF_RC=0
+  "$NEXUS_MM_PY" - <<'__NEXUS_DIFFUSERS_PREFLIGHT__' || NEXUS_DF_RC=$?
+import json, os, sys
+from pathlib import Path
+hint = (os.environ.get("NEXUS_MM_PIPELINE_KIND") or "").strip().lower()
+repo_low = (os.environ.get("NEXUS_MM_REPO") or "").strip().lower()
+model_dir = (os.environ.get("NEXUS_MM_LOCAL_DIR") or "").strip()
+cls_name, docs = "", []
+for fn in ("model_index.json", "modular_model_index.json"):
+    p = Path(model_dir) / fn
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                docs.append(d)
+                cls_name = cls_name or str(d.get("_class_name") or "").strip()
+        except Exception:
+            pass
+try:
+    import diffusers
+except Exception:
+    sys.exit(15)
+is_mod = hint in {"modular_minimax_h3", "modular_minimax_music3"} or cls_name in {"MiniMaxH3ModularPipeline", "MiniMaxMusic3ModularPipeline"}
+if is_mod:
+    if not (hasattr(diffusers, "ModularPipeline") and hasattr(diffusers, "ComponentsManager")):
+        sys.exit(15)
+    for d in docs:
+        for _k, spec in d.items():
+            if isinstance(spec, list) and len(spec) >= 2 and str(spec[0] or "").strip() == "diffusers":
+                cc = str(spec[1] or "").strip()
+                if cc and not hasattr(diffusers, cc):
+                    sys.exit(15)
+    if ("minimax-music" in repo_low or hint == "modular_minimax_music3") and not hasattr(diffusers, "MiniMaxMusic3ConditionEncoder"):
+        sys.exit(15)
+elif cls_name and not hasattr(diffusers, cls_name):
+    sys.exit(15)
+sys.exit(0)
+__NEXUS_DIFFUSERS_PREFLIGHT__
+  if [ "$NEXUS_DF_RC" -eq 15 ]; then
+    echo "[星穹多模态] 正在隔离环境按需安装官方主干 diffusers（--no-deps 保护 torch）..."
+    if command -v uv >/dev/null 2>&1; then
+      uv pip install --python "$NEXUS_MM_PY" --no-deps -U "git+https://github.com/huggingface/diffusers.git" || "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git" || true
+    else
+      "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git" || true
+    fi
+  fi
+fi
+
+echo "[星穹多模态] 权重已就绪，正在拉起并预加载 HTTP 服务（端口 ${NEXUS_MM_PORT}）..."
+exec "$NEXUS_MM_PY" "/tmp/nexus_mm_server_${NEXUS_MM_PORT}.py"
+__NEXUS_MM_RUNNER__
+chmod 700 "$RUNNER_SCRIPT"
+[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
+{{PORT_GUARD_BLOCK}}
+nohup bash "$RUNNER_SCRIPT" > "$LOG_FILE" 2>&1 &
+sleep 2
+tail -n 25 "$LOG_FILE" 2>/dev/null || true

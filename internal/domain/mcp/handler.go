@@ -1,0 +1,280 @@
+// 包 mcp 的 chi POST /mcp 端点挂载与控制面一键接入配置 Huma 路由实现。
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/go-chi/chi/v5"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
+)
+
+const maxMCPBodyBytes = 1 * 1024 * 1024 // 1 MB 单次 JSON-RPC 请求体保护上限
+
+func extractAPIKey(r *http.Request) string {
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		if tok := strings.TrimSpace(authHeader[7:]); tok != "" {
+			return tok
+		}
+	}
+	return strings.TrimSpace(r.Header.Get("x-api-key"))
+}
+
+// MountMCP 将标准 Streamable HTTP JSON-RPC 2.0 MCP 服务挂载到 POST /mcp，
+// GET /mcp 默认隐藏工具清单，且对 Accept: text/event-stream 的 SSE 探测按规范返回 405 Method Not Allowed。
+// 当构造 Service 时注入了 KeyVerifier，POST /mcp 将严格核验网关密钥与 mcp 作用域。
+func MountMCP(r chi.Router, svc *Service) {
+	r.Get("/mcp", func(w http.ResponseWriter, req *http.Request) {
+		if strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/event-stream") {
+			w.Header().Set("Allow", http.MethodPost)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":      false,
+				"message": "当前 MCP 端点仅支持无状态 POST /mcp JSON-RPC 2.0 调用，不提供 GET 事件流通道",
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":               true,
+			"service":          "星穹算力台（colab-nexus-v2）原生模型上下文协议服务端（MCP）",
+			"protocol":         "Streamable HTTP JSON-RPC 2.0",
+			"protocol_version": ProtocolVersion,
+			"method_required":  "POST /mcp",
+			"auth_header":      "Authorization: Bearer <sk-nexus-... 需包含 mcp（完整）或 mcp_read（只读）作用域>",
+			"message":          "当前地址仅用于智能体协议对接，请使用 POST /mcp 提交标准 JSON-RPC 2.0 请求（如 initialize、tools/list、tools/call）。",
+		})
+	})
+
+	r.Post("/mcp", func(w http.ResponseWriter, req *http.Request) {
+		started := time.Now()
+		var keyID string
+		readOnly := false
+		if svc.verifyScopedKey != nil || svc.verifyKey != nil {
+			rawKey := extractAPIKey(req)
+			var statusCode int
+			var err error
+			if svc.verifyScopedKey != nil {
+				keyID, readOnly, statusCode, err = svc.verifyScopedKey(req.Context(), rawKey)
+			} else {
+				keyID, statusCode, err = svc.verifyKey(req.Context(), rawKey, "mcp")
+			}
+			if err != nil {
+				if statusCode <= 0 {
+					statusCode = http.StatusUnauthorized
+				}
+				svc.recordMCPAudit(req.Context(), keyID, "mcp.auth", statusCode, time.Since(started).Milliseconds(), err.Error())
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				if statusCode == http.StatusTooManyRequests {
+					retrySec := 60
+					var rlErr *RateLimitError
+					if errors.As(err, &rlErr) && rlErr.RetryAfterSeconds > 0 {
+						retrySec = rlErr.RetryAfterSeconds
+					}
+					w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+				}
+				w.WriteHeader(statusCode)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      nil,
+					"error": map[string]any{
+						"code":    -32001,
+						"message": err.Error(),
+					},
+				})
+				return
+			}
+		}
+
+		req.Body = http.MaxBytesReader(w, req.Body, maxMCPBodyBytes)
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				errMsg := "请求体超过 1 MB 安全上限，请精简 JSON-RPC 参数后重试"
+				svc.recordMCPAudit(req.Context(), keyID, "mcp.parse", http.StatusRequestEntityTooLarge, time.Since(started).Milliseconds(), errMsg)
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write(rpcErr(nil, -32600, errMsg))
+				return
+			}
+			errMsg := "读取 JSON-RPC 报文失败"
+			svc.recordMCPAudit(req.Context(), keyID, "mcp.parse", http.StatusBadRequest, time.Since(started).Milliseconds(), errMsg)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(rpcErr(nil, -32700, errMsg))
+			return
+		}
+
+		methodTag := extractRPCMethodTag(body)
+		reqCtx := WithReadOnlyScope(req.Context(), readOnly)
+		respBody, isNotification := svc.HandleJSONRPC(reqCtx, body)
+		if isNotification {
+			svc.recordMCPAudit(req.Context(), keyID, methodTag, http.StatusAccepted, time.Since(started).Milliseconds(), "")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		auditCode, auditErr := inspectRPCResponseStatus(respBody)
+		svc.recordMCPAudit(req.Context(), keyID, methodTag, auditCode, time.Since(started).Milliseconds(), auditErr)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if auditCode == http.StatusForbidden {
+			w.WriteHeader(http.StatusForbidden)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
+		_, _ = w.Write(respBody)
+	})
+}
+
+func extractRPCMethodTag(rawBody []byte) string {
+	var probe struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(rawBody, &probe) != nil || strings.TrimSpace(probe.Method) == "" {
+		return "mcp.invalid"
+	}
+	m := strings.TrimSpace(probe.Method)
+	if m == "tools/call" && len(probe.Params) > 0 {
+		var tp struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(probe.Params, &tp) == nil && strings.TrimSpace(tp.Name) != "" {
+			return "tools/call:" + strings.TrimSpace(tp.Name)
+		}
+	}
+	return m
+}
+
+func inspectRPCResponseStatus(respBody []byte) (int, string) {
+	var parsed struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Result *struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(respBody, &parsed) != nil {
+		return http.StatusOK, ""
+	}
+	if parsed.Error != nil {
+		if parsed.Error.Code == ErrCodeForbidden {
+			return http.StatusForbidden, parsed.Error.Message
+		}
+		return http.StatusBadRequest, parsed.Error.Message
+	}
+	if parsed.Result != nil && parsed.Result.IsError {
+		msg := "MCP 工具执行返回业务错误"
+		if len(parsed.Result.Content) > 0 && strings.TrimSpace(parsed.Result.Content[0].Text) != "" {
+			msg = parsed.Result.Content[0].Text
+		}
+		return http.StatusBadRequest, msg
+	}
+	return http.StatusOK, ""
+}
+
+type snippetReq struct {
+	Authorization  string `header:"Authorization" doc:"管理员会话令牌"`
+	Host           string `header:"Host" doc:"请求主机头（反代自动推导公网接入地址）"`
+	ForwardedHost  string `header:"X-Forwarded-Host" doc:"反向代理透传的公网主机头"`
+	ForwardedProto string `header:"X-Forwarded-Proto" doc:"反向代理透传的协议头（http/https）"`
+	directHost     string
+	directProto    string
+}
+
+func (in *snippetReq) Resolve(ctx huma.Context) []error {
+	// net/http 将网络请求的 Host 保存到 Request.Host，普通头映射中没有这个值。
+	in.directHost = ctx.Host()
+	if ctx.TLS() != nil {
+		in.directProto = "https"
+	}
+	return nil
+}
+
+// RegisterRoutes 注册 MCP 一键接入配置片段控制面接口（统一走管理员会话鉴权）。
+func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service, publicBaseURL string) {
+	type snippetOut struct {
+		Body struct {
+			ProtocolVersion string           `json:"protocol_version" doc:"MCP 协议版本号"`
+			Endpoint        string           `json:"endpoint" doc:"MCP 接入地址"`
+			Tools           []ToolDefinition `json:"tools" doc:"可用工具声明列表"`
+			ClientConfig    map[string]any   `json:"client_config" doc:"可直接复制至编程智能体的配置片段"`
+		}
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "get-mcp-snippet",
+		Method:      http.MethodGet,
+		Path:        "/api/mcp/snippet",
+		Summary:     "获取一键复制的智能体 MCP 接入配置与工具清单",
+		Tags:        []string{"智能体协议（MCP）"},
+	}, func(ctx context.Context, input *snippetReq) (*snippetOut, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		// 仅在开启可信代理转发头（或历史未显式设置该选项时保持兼容）才采信 X-Forwarded-* 头；
+		// 显式关闭 TrustProxyHeaders 时严禁信任伪造的转发头，优先使用显式配置的 PublicBaseURL，再回退直连 Host。
+		trustForwarded := true
+		if svc != nil && svc.trustProxyHeadersSet {
+			trustForwarded = svc.trustProxyHeaders
+		}
+		var base string
+		if trustForwarded {
+			reqHost := strings.TrimSpace(input.ForwardedHost)
+			if reqHost == "" {
+				reqHost = strings.TrimSpace(input.Host)
+			}
+			base = core.ResolveOriginFromHeaders(reqHost, input.ForwardedProto)
+			if base == "" {
+				base = strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
+			}
+		} else {
+			base = strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
+			if base == "" {
+				base = core.ResolveOriginFromHeaders(strings.TrimSpace(input.Host), "")
+			}
+		}
+		if base == "" {
+			proto := input.directProto
+			if trustForwarded && strings.TrimSpace(input.ForwardedProto) != "" {
+				proto = input.ForwardedProto
+			}
+			base = core.ResolveOriginFromHeaders(input.directHost, proto)
+		}
+		if base == "" {
+			base = "http://127.0.0.1:8765"
+		}
+		endpoint := base + "/mcp"
+		out := &snippetOut{}
+		out.Body.ProtocolVersion = ProtocolVersion
+		out.Body.Endpoint = endpoint
+		out.Body.Tools = ToolsSchema()
+		out.Body.ClientConfig = map[string]any{
+			"mcpServers": map[string]any{
+				"colab-nexus": map[string]any{
+					"type": "http",
+					"url":  endpoint,
+					"headers": map[string]string{
+						"Authorization": "Bearer <替换为您的 sk-nexus-... 网关密钥>",
+					},
+				},
+			},
+		}
+		return out, nil
+	})
+}

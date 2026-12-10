@@ -1,0 +1,522 @@
+// 包 gateway 的思维链双向镜像、四模态运行时调优参数注入、凭据脱敏与 BUG-87 上游状态码分级工具。
+package gateway
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var secretRedactRe = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]{8,}|hf_[A-Za-z0-9]{8,}|Bearer\s+\S+)`)
+
+// RedactSecretText 清洗错误日志中的密钥与令牌片段，严防凭据经接口响应或数据库泄露。
+func RedactSecretText(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = secretRedactRe.ReplaceAllString(cleaned, "[已脱敏]")
+	runes := []rune(cleaned)
+	if len(runes) > 400 {
+		return string(runes[:400])
+	}
+	return cleaned
+}
+
+// ExtractUpstreamErrorMessage 从上游 JSON 或纯文本错误体中提取可读中文/原文根因并脱敏。
+func ExtractUpstreamErrorMessage(statusCode int, rawBody []byte) string {
+	raw := strings.TrimSpace(string(rawBody))
+	extracted := ""
+	if strings.HasPrefix(raw, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(raw), &obj) == nil {
+			if errVal, ok := obj["error"]; ok {
+				switch ev := errVal.(type) {
+				case map[string]any:
+					if msg, ok := ev["message"].(string); ok && strings.TrimSpace(msg) != "" {
+						extracted = strings.TrimSpace(msg)
+					}
+				case string:
+					if strings.TrimSpace(ev) != "" {
+						extracted = strings.TrimSpace(ev)
+					}
+				}
+			}
+			if extracted == "" {
+				if detail, ok := obj["detail"].(string); ok && strings.TrimSpace(detail) != "" {
+					extracted = strings.TrimSpace(detail)
+				} else if msg, ok := obj["message"].(string); ok && strings.TrimSpace(msg) != "" {
+					extracted = strings.TrimSpace(msg)
+				}
+			}
+		}
+	}
+	if extracted == "" {
+		if raw != "" {
+			extracted = raw
+		} else {
+			extracted = fmt.Sprintf("HTTP %d", statusCode)
+		}
+	}
+	return RedactSecretText(extracted)
+}
+
+// ClassifyUpstreamHTTPStatus 按 BUG-87 铁律对上游 HTTP 状态码分级：
+// 4xx（客户端参数/超上下文/模型名不匹配/限流）与 500 属于单模型业务异常，原样透传状态码且严禁熔断整张显卡节点；
+// 仅 502/503/504 网关级失联才计入熔断。
+func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []byte) *UpstreamStatusError {
+	reason := ExtractUpstreamErrorMessage(statusCode, rawBody)
+	low := strings.ToLower(reason)
+	shouldTrip := statusCode == 502 || statusCode == 503 || statusCode == 504
+
+	errType := "upstream_model_error"
+	errCode := fmt.Sprintf("upstream_http_%d", statusCode)
+	friendlyHint := ""
+
+	switch {
+	case statusCode == 400:
+		errType = "invalid_request_error"
+		if strings.Contains(low, "maximum context length") ||
+			strings.Contains(low, "exceeds the maximum") ||
+			strings.Contains(low, "exceeds context") ||
+			strings.Contains(low, "context_length_exceeded") ||
+			strings.Contains(low, "too many tokens") {
+			errCode = "context_length_exceeded"
+			friendlyHint = "（输入超出模型当前上下文上限，请精简对话历史或在「我的在线模型」调大上下文窗口）"
+		} else {
+			errCode = "invalid_request"
+		}
+	case statusCode == 404:
+		errType = "invalid_request_error"
+		errCode = "model_not_found"
+		friendlyHint = "（上游推理引擎未找到目标模型别名或端点，请核对已部署模型名称）"
+	case statusCode == 413:
+		errType = "invalid_request_error"
+		errCode = "payload_too_large"
+	case statusCode == 422:
+		errType = "invalid_request_error"
+		errCode = "unprocessable_entity"
+	case statusCode == 429:
+		errType = "rate_limit_error"
+		errCode = "upstream_rate_limited"
+	case statusCode >= 400 && statusCode < 500:
+		errType = "invalid_request_error"
+	}
+
+	msg := fmt.Sprintf("%s返回 HTTP %d%s：%s", serviceLabel, statusCode, friendlyHint, reason)
+	return &UpstreamStatusError{
+		StatusCode:        statusCode,
+		Message:           msg,
+		ErrorType:         errType,
+		ErrorCode:         errCode,
+		ShouldTripCircuit: shouldTrip,
+	}
+}
+
+// classifyEmbeddedUpstreamClientError 识别上游在 HTTP 200 JSON/SSE 体内嵌返回明确 4xx 客户端错误的场景，
+// 防止超上下文或模型不存在等 4xx 业务错被错包为 502 并误熔断健康节点。
+func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *UpstreamStatusError {
+	if errVal == nil {
+		return nil
+	}
+	errMap, ok := errVal.(map[string]any)
+	if !ok {
+		return nil
+	}
+	codeNum := 0
+	switch c := errMap["code"].(type) {
+	case float64:
+		codeNum = int(c)
+	case int:
+		codeNum = c
+	}
+	if codeNum == 0 {
+		if sc, ok := errMap["status"].(float64); ok {
+			codeNum = int(sc)
+		}
+	}
+	typ := strings.ToLower(strings.TrimSpace(fmt.Sprint(errMap["type"])))
+	msg := strings.TrimSpace(fmt.Sprint(errMap["message"]))
+	lowMsg := strings.ToLower(msg)
+
+	if codeNum < 400 || codeNum >= 500 {
+		switch {
+		case typ == "exceed_context_size_error" || typ == "context_length_exceeded" ||
+			strings.Contains(lowMsg, "maximum context length") ||
+			strings.Contains(lowMsg, "exceeds the maximum") ||
+			strings.Contains(lowMsg, "exceeds context"):
+			codeNum = 400
+		case typ == "not_found_error" || typ == "model_not_found":
+			codeNum = 404
+		case typ == "invalid_request_error":
+			codeNum = 400
+		default:
+			return nil
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{"error": errMap})
+	return ClassifyUpstreamHTTPStatus(serviceLabel, codeNum, raw)
+}
+
+// MirrorChatReasoningResponse 对非流式 OpenAI 对话响应执行 reasoning <-> reasoning_content 双向镜像补齐。
+func MirrorChatReasoningResponse(payload map[string]any) {
+	choices, ok := payload["choices"].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range choices {
+		choice, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		msg, ok := choice["message"].(map[string]any)
+		if !ok {
+			continue
+		}
+		mirrorReasoningMap(msg)
+	}
+}
+
+// MirrorChatSSEReasoningLine 对单行 SSE data 报文执行轻量 reasoning <-> reasoning_content 双向镜像。
+// 不含思维链字段的普通正文行零 JSON 解析开销原样透传。
+func MirrorChatSSEReasoningLine(line string) (string, string) {
+	if !strings.HasPrefix(line, "data:") {
+		return line, ""
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if raw == "" || raw == "[DONE]" {
+		return line, ""
+	}
+	hasR := strings.Contains(raw, `"reasoning"`)
+	hasRC := strings.Contains(raw, `"reasoning_content"`)
+	if !hasR && !hasRC {
+		return line, extractDeltaText(raw)
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(raw), &obj) != nil {
+		return line, ""
+	}
+	choices, ok := obj["choices"].([]any)
+	if !ok {
+		return line, ""
+	}
+	changed := false
+	var chunkText strings.Builder
+	for _, item := range choices {
+		choice, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		delta, ok := choice["delta"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if c, ok := delta["content"].(string); ok {
+			chunkText.WriteString(c)
+		}
+		if mirrorReasoningMap(delta) {
+			changed = true
+		}
+		// 思维链词元仅计入一次，避免镜像后双倍统计。
+		if r, ok := delta["reasoning_content"].(string); ok && r != "" {
+			chunkText.WriteString(r)
+		}
+	}
+	if !changed {
+		return line, chunkText.String()
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return line, chunkText.String()
+	}
+	return "data: " + string(encoded), chunkText.String()
+}
+
+// mirrorChatChunk 在已解码的对话流片段上就地镜像思维链字段并提取增量文本，供流式转发复用同一次解码结果。
+func mirrorChatChunk(obj map[string]any) (changed bool, text string) {
+	choices, ok := obj["choices"].([]any)
+	if !ok {
+		return false, ""
+	}
+	var sb strings.Builder
+	for _, item := range choices {
+		choice, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		delta, ok := choice["delta"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if c, ok := delta["content"].(string); ok {
+			sb.WriteString(c)
+		}
+		if mirrorReasoningMap(delta) {
+			changed = true
+		}
+		if r, ok := delta["reasoning_content"].(string); ok && r != "" {
+			sb.WriteString(r)
+		}
+	}
+	return changed, sb.String()
+}
+
+func mirrorReasoningMap(m map[string]any) bool {
+	rVal, _ := m["reasoning"].(string)
+	rcVal, _ := m["reasoning_content"].(string)
+	if rVal != "" && rcVal == "" {
+		m["reasoning_content"] = rVal
+		return true
+	}
+	if rcVal != "" && rVal == "" {
+		m["reasoning"] = rcVal
+		return true
+	}
+	return false
+}
+
+func extractDeltaText(rawJSON string) string {
+	if !strings.Contains(rawJSON, `"content"`) {
+		return ""
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(rawJSON), &obj) != nil {
+		return ""
+	}
+	choices, ok := obj["choices"].([]any)
+	if !ok {
+		return ""
+	}
+	var sb strings.Builder
+	for _, item := range choices {
+		if ch, ok := item.(map[string]any); ok {
+			if delta, ok := ch["delta"].(map[string]any); ok {
+				if c, ok := delta["content"].(string); ok {
+					sb.WriteString(c)
+				}
+			}
+		}
+	}
+	return sb.String()
+}
+
+// isNeutralTuning 判断热调配置是否处于全中性态（全中性态下绝不向客户端请求注入任何额外参数）。
+func isNeutralTuning(t *RuntimeTuning) bool {
+	if t == nil {
+		return true
+	}
+	mode := strings.ToLower(strings.TrimSpace(t.ThinkingMode))
+	return (mode == "" || mode == "auto") &&
+		t.Temperature == nil && t.TopP == nil && t.TopK == nil &&
+		t.PresencePenalty == nil && t.MaxTokens == nil &&
+		t.Steps == nil && t.GuidanceScale == nil && t.Seed == nil &&
+		strings.TrimSpace(t.Resolution) == "" &&
+		t.Frames == nil && t.FPS == nil && t.N == nil &&
+		strings.TrimSpace(t.Voice) == "" && t.Speed == nil &&
+		strings.TrimSpace(t.ResponseFormat) == ""
+}
+
+func parseResolutionWH(res string) (int, int, bool) {
+	raw := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(res)), "×", "x")
+	parts := strings.SplitN(raw, "x", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	w, errW := strconv.Atoi(strings.TrimSpace(parts[0]))
+	h, errH := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errW != nil || errH != nil || w < 256 || w > 2048 || h < 256 || h > 2048 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+// ApplyTuningToChatPayload 将对话运行期热调配置注入 OpenAI 载荷（全中性态零干预，严禁强塞 max_tokens/temperature）。
+func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
+	if isNeutralTuning(tuning) {
+		return
+	}
+	ov := tuning.OverrideClient
+	setFloat := func(k string, v *float64) {
+		if v == nil {
+			return
+		}
+		if _, exists := payload[k]; ov || !exists {
+			payload[k] = *v
+		}
+	}
+	setFloat("temperature", tuning.Temperature)
+	setFloat("top_p", tuning.TopP)
+	setFloat("presence_penalty", tuning.PresencePenalty)
+	if tuning.TopK != nil {
+		if _, exists := payload["top_k"]; ov || !exists {
+			payload["top_k"] = *tuning.TopK
+		}
+	}
+	if tuning.MaxTokens != nil {
+		_, hasMT := payload["max_tokens"]
+		_, hasMCT := payload["max_completion_tokens"]
+		if ov {
+			delete(payload, "max_completion_tokens")
+			payload["max_tokens"] = *tuning.MaxTokens
+		} else if !hasMT && !hasMCT {
+			payload["max_tokens"] = *tuning.MaxTokens
+		}
+	}
+	tm := strings.ToLower(strings.TrimSpace(tuning.ThinkingMode))
+	if tm == "off" || tm == "on" {
+		ctk, _ := payload["chat_template_kwargs"].(map[string]any)
+		if ctk == nil {
+			ctk = map[string]any{}
+		}
+		effort := "high"
+		enabled := true
+		if tm == "off" {
+			effort = "off"
+			enabled = false
+		}
+		if _, ok := ctk["reasoning_effort"]; ov || !ok {
+			ctk["reasoning_effort"] = effort
+		}
+		if _, ok := ctk["enable_thinking"]; ov || !ok {
+			ctk["enable_thinking"] = enabled
+		}
+		payload["chat_template_kwargs"] = ctk
+	}
+}
+
+// ApplyTuningToImagePayload 将图像运行期热调参数注入 /v1/images/generations 载荷。
+func ApplyTuningToImagePayload(payload map[string]any, tuning *RuntimeTuning) {
+	if isNeutralTuning(tuning) {
+		return
+	}
+	ov := tuning.OverrideClient
+	if tuning.Steps != nil {
+		_, has1 := payload["steps"]
+		_, has2 := payload["num_inference_steps"]
+		if ov || (!has1 && !has2) {
+			delete(payload, "num_inference_steps")
+			payload["steps"] = *tuning.Steps
+		}
+	}
+	if tuning.GuidanceScale != nil {
+		if _, ok := payload["guidance_scale"]; ov || !ok {
+			payload["guidance_scale"] = *tuning.GuidanceScale
+		}
+	}
+	if tuning.Seed != nil {
+		if _, ok := payload["seed"]; ov || !ok {
+			payload["seed"] = *tuning.Seed
+		}
+	}
+	if tuning.N != nil {
+		if _, ok := payload["n"]; ov || !ok {
+			payload["n"] = *tuning.N
+		}
+	}
+	if w, h, ok := parseResolutionWH(tuning.Resolution); ok {
+		_, hasS := payload["size"]
+		_, hasW := payload["width"]
+		_, hasH := payload["height"]
+		if ov || (!hasS && !hasW && !hasH) {
+			payload["size"] = fmt.Sprintf("%dx%d", w, h)
+			payload["width"] = w
+			payload["height"] = h
+		}
+	}
+}
+
+// ApplyTuningToVideoPayload 将视频运行期热调参数注入 /v1/videos/generations 载荷（保留客户端 num_frames/steps 优先权）。
+func ApplyTuningToVideoPayload(payload map[string]any, tuning *RuntimeTuning) {
+	if isNeutralTuning(tuning) {
+		return
+	}
+	ov := tuning.OverrideClient
+	if tuning.Frames != nil {
+		_, has1 := payload["frames"]
+		_, has2 := payload["num_frames"]
+		if ov || (!has1 && !has2) {
+			delete(payload, "num_frames")
+			payload["frames"] = *tuning.Frames
+		}
+	}
+	if tuning.FPS != nil {
+		if _, ok := payload["fps"]; ov || !ok {
+			payload["fps"] = *tuning.FPS
+		}
+	}
+	if tuning.Steps != nil {
+		_, has1 := payload["steps"]
+		_, has2 := payload["num_inference_steps"]
+		if ov || (!has1 && !has2) {
+			delete(payload, "num_inference_steps")
+			payload["steps"] = *tuning.Steps
+		}
+	}
+	if tuning.GuidanceScale != nil {
+		if _, ok := payload["guidance_scale"]; ov || !ok {
+			payload["guidance_scale"] = *tuning.GuidanceScale
+		}
+	}
+	if tuning.Seed != nil {
+		if _, ok := payload["seed"]; ov || !ok {
+			payload["seed"] = *tuning.Seed
+		}
+	}
+	if w, h, ok := parseResolutionWH(tuning.Resolution); ok {
+		_, hasR := payload["resolution"]
+		_, hasW := payload["width"]
+		_, hasH := payload["height"]
+		if ov || (!hasR && !hasW && !hasH) {
+			payload["width"] = w
+			payload["height"] = h
+			payload["resolution"] = fmt.Sprintf("%dx%d", w, h)
+		}
+	}
+}
+
+// ApplyTuningToAudioPayload 将语音与音乐运行期热调参数注入 /v1/audio/speech 载荷。
+func ApplyTuningToAudioPayload(payload map[string]any, tuning *RuntimeTuning) {
+	if isNeutralTuning(tuning) {
+		return
+	}
+	ov := tuning.OverrideClient
+	cleanVoice := strings.TrimSpace(tuning.Voice)
+	curVoice, _ := payload["voice"].(string)
+	if cleanVoice != "" && (ov || strings.TrimSpace(curVoice) == "" || strings.EqualFold(strings.TrimSpace(curVoice), "default")) {
+		payload["voice"] = cleanVoice
+	}
+	if tuning.Speed != nil {
+		if _, ok := payload["speed"]; ov || !ok {
+			payload["speed"] = *tuning.Speed
+		}
+	}
+	rf := strings.ToLower(strings.TrimSpace(tuning.ResponseFormat))
+	if (rf == "wav" || rf == "mp3") && (ov || payload["response_format"] == nil) {
+		payload["response_format"] = rf
+	}
+	if tuning.Steps != nil {
+		_, has1 := payload["steps"]
+		_, has2 := payload["num_inference_steps"]
+		if ov || (!has1 && !has2) {
+			delete(payload, "num_inference_steps")
+			payload["steps"] = *tuning.Steps
+		}
+	}
+	if tuning.Seed != nil {
+		if _, ok := payload["seed"]; ov || !ok {
+			payload["seed"] = *tuning.Seed
+		}
+	}
+}
+
+// estimateTokens 轻量估算中英文混排文本词元数（当上游未返回 usage 时兜底）。
+func estimateTokens(text string) int {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return 0
+	}
+	runes := len([]rune(trimmed))
+	return max(1, (runes+2)/3)
+}

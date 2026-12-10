@@ -1,0 +1,251 @@
+// 包 core 提供星穹算力台二代的强类型配置、加密保险箱与基础运行设施。
+package core
+
+import (
+	"bufio"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// 版本常量（编译期亦可通过 ldflags 覆盖）。
+var (
+	Version   = "2.0.0-alpha.1"
+	BuildTime = "dev"
+)
+
+// ProcessRole 表示当前单二进制进程的运行角色（支持单机全能与高并发分离双模）。
+type ProcessRole string
+
+const (
+	RoleAll     ProcessRole = "all"
+	RoleControl ProcessRole = "control"
+	RoleGateway ProcessRole = "gateway"
+	RoleWorker  ProcessRole = "worker"
+)
+
+// RuntimeMode 表示系统运行模式（真实云端或仿真测试）。
+type RuntimeMode string
+
+const (
+	ModeLive       RuntimeMode = "live"
+	ModeSimulation RuntimeMode = "simulation"
+)
+
+// Settings 定义全局不可变运行配置。
+type Settings struct {
+	Host                        string
+	Port                        int
+	Role                        ProcessRole
+	Mode                        RuntimeMode
+	DataDir                     string
+	DBPath                      string
+	VaultDir                    string
+	DatabaseURL                 string
+	RedisURL                    string
+	MasterKeyEnv                string
+	RootPath                    string
+	PublicBaseURL               string
+	TrustProxyHeaders           bool
+	TrustedProxies              []string
+	BillingReconcileIntervalSec int
+	AdminSessionTTLHours        int
+	EnablePublicDocs            bool
+}
+
+// LoadDotEnv 从指定路径静默加载键值对（已存在的进程环境变量优先，绝不覆写）。
+func LoadDotEnv(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		idx := strings.IndexByte(line, '=')
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		val := strings.TrimSpace(line[idx+1:])
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		}
+		if key == "" {
+			continue
+		}
+		if _, exists := os.LookupEnv(key); !exists {
+			_ = os.Setenv(key, val)
+		}
+	}
+}
+
+// LoadSettings 解析环境变量与默认值，生成校验后的全局运行配置。
+func LoadSettings() Settings {
+	LoadDotEnv(".env")
+
+	dataDir := getEnvString("COLAB_NEXUS_DATA_DIR", "./data")
+	absDataDir, err := filepath.Abs(dataDir)
+	if err == nil {
+		dataDir = absDataDir
+	}
+
+	roleRaw := strings.ToLower(strings.TrimSpace(getEnvString("COLAB_NEXUS_ROLE", "all")))
+	role := RoleAll
+	switch ProcessRole(roleRaw) {
+	case RoleAll, RoleControl, RoleGateway, RoleWorker:
+		role = ProcessRole(roleRaw)
+	}
+
+	modeRaw := strings.ToLower(strings.TrimSpace(getEnvString("COLAB_NEXUS_MODE", "live")))
+	mode := ModeLive
+	if modeRaw == string(ModeSimulation) {
+		mode = ModeSimulation
+	}
+
+	masterKey := strings.TrimSpace(os.Getenv("COLAB_NEXUS_MASTER_KEY"))
+	if masterKey == "" {
+		masterKey = strings.TrimSpace(os.Getenv("COLAB_NEXUS_VAULT_MASTER_KEY"))
+	}
+
+	dbPath := getEnvString("COLAB_NEXUS_DB_PATH", filepath.Join(dataDir, "nexus_v2.db"))
+	if absDB, err := filepath.Abs(dbPath); err == nil {
+		dbPath = absDB
+	}
+
+	return Settings{
+		Host:                        getEnvString("COLAB_NEXUS_HOST", "127.0.0.1"),
+		Port:                        getEnvInt("COLAB_NEXUS_PORT", 8765, 1, 65535),
+		Role:                        role,
+		Mode:                        mode,
+		DataDir:                     dataDir,
+		DBPath:                      dbPath,
+		VaultDir:                    filepath.Join(dataDir, "vault"),
+		DatabaseURL:                 strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATABASE_URL")),
+		RedisURL:                    strings.TrimSpace(os.Getenv("COLAB_NEXUS_REDIS_URL")),
+		MasterKeyEnv:                masterKey,
+		RootPath:                    normalizeRootPath(os.Getenv("COLAB_NEXUS_ROOT_PATH")),
+		PublicBaseURL:               strings.TrimRight(strings.TrimSpace(os.Getenv("COLAB_NEXUS_PUBLIC_BASE_URL")), "/"),
+		TrustProxyHeaders:           getEnvBool("COLAB_NEXUS_TRUST_PROXY_HEADERS", false),
+		TrustedProxies:              parseCSV(getEnvString("COLAB_NEXUS_TRUSTED_PROXIES", "127.0.0.1,::1")),
+		BillingReconcileIntervalSec: getEnvInt("COLAB_NEXUS_BILLING_RECONCILE_INTERVAL_SECONDS", 900, 60, 86400),
+		AdminSessionTTLHours:        getEnvInt("COLAB_NEXUS_SESSION_TTL_HOURS", 168, 1, 720),
+		EnablePublicDocs:            getEnvBool("COLAB_NEXUS_ENABLE_PUBLIC_DOCS", false),
+	}
+}
+
+// ListenAddr 返回完整监听地址。
+func (s Settings) ListenAddr() string {
+	host := strings.TrimPrefix(strings.TrimSuffix(s.Host, "]"), "[")
+	return net.JoinHostPort(host, strconv.Itoa(s.Port))
+}
+
+// IsTrustedProxyAddr 判断指定 IP 地址是否命中可信反向代理清单（支持单个 IP 与 CIDR 网段）；
+// 若未显式配置 TrustedProxies，默认仅信任本机环回地址（127.0.0.1 与 ::1），绝不信任公网直连伪造头。
+func (s Settings) IsTrustedProxyAddr(rawIP string) bool {
+	addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(rawIP), "[]"))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	entries := s.TrustedProxies
+	if len(entries) == 0 {
+		entries = []string{"127.0.0.1", "::1"}
+	}
+	for _, entry := range entries {
+		clean := strings.TrimSpace(entry)
+		if clean == "" {
+			continue
+		}
+		if strings.Contains(clean, "/") {
+			if pfx, pErr := netip.ParsePrefix(clean); pErr == nil && pfx.Contains(addr) {
+				return true
+			}
+			continue
+		}
+		if target, aErr := netip.ParseAddr(strings.Trim(clean, "[]")); aErr == nil && target.Unmap() == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// HasControl 判断当前进程角色是否承载控制面管理接口。
+func (s Settings) HasControl() bool {
+	return s.Role == RoleAll || s.Role == RoleControl
+}
+
+// HasGateway 判断当前进程角色是否承载统一推理转发数据面。
+func (s Settings) HasGateway() bool {
+	return s.Role == RoleAll || s.Role == RoleGateway
+}
+
+// HasWorker 判断当前进程角色是否承载后台定时调度器。
+func (s Settings) HasWorker() bool {
+	return s.Role == RoleAll || s.Role == RoleWorker
+}
+
+func getEnvString(key, fallback string) string {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	return val
+}
+
+func getEnvInt(key string, fallback, minVal, maxVal int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	if parsed < minVal {
+		return minVal
+	}
+	if parsed > maxVal {
+		return maxVal
+	}
+	return parsed
+}
+
+func getEnvBool(key string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func parseCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func normalizeRootPath(raw string) string {
+	cleaned := strings.Trim(strings.TrimSpace(raw), "/")
+	if cleaned == "" {
+		return ""
+	}
+	return "/" + cleaned
+}

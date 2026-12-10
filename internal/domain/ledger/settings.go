@@ -1,0 +1,371 @@
+// 本文件实现系统全局设置（含默认出口代理加密脱敏存储）与新手引导向导进度持久化读写。
+package ledger
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+)
+
+const (
+	minKeepAliveIntervalSeconds = 60
+	maxKeepAliveIntervalSeconds = 1800
+)
+
+// GetSettings 读取系统设置并保证所有敏感代理与告警 Webhook 字段仅在视图层输出脱敏掩码。
+func (s *Service) GetSettings(ctx context.Context) (SystemSettingsOut, error) {
+	out := SystemSettingsOut{
+		Mode:                            s.resolveMode(ctx, ""),
+		SiteTitle:                       "星穹算力台",
+		PrivacyMaskDefault:              false,
+		BillingReconcileIntervalSeconds: s.settings.BillingReconcileIntervalSec,
+		KeepAliveDefaultIntervalSeconds: 300,
+		Webhooks:                        make([]WebhookItem, 0),
+		UpdatedAt:                       s.nowISO(),
+	}
+	if out.BillingReconcileIntervalSeconds <= 0 {
+		out.BillingReconcileIntervalSeconds = 900
+	}
+
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT key, value_json, updated_at FROM system_settings`)
+	if err != nil {
+		return out, fmt.Errorf("读取系统设置失败: %w", err)
+	}
+	defer rows.Close()
+
+	var latestUpdated string
+	for rows.Next() {
+		var k, raw, upd string
+		if scanErr := rows.Scan(&k, &raw, &upd); scanErr != nil {
+			return out, scanErr
+		}
+		if upd > latestUpdated {
+			latestUpdated = upd
+		}
+		switch k {
+		case "site_title":
+			var v string
+			if json.Unmarshal([]byte(raw), &v) == nil && strings.TrimSpace(v) != "" {
+				out.SiteTitle = strings.TrimSpace(v)
+			}
+		case "privacy_mask_default":
+			var v bool
+			if json.Unmarshal([]byte(raw), &v) == nil {
+				out.PrivacyMaskDefault = v
+			}
+		case "default_proxy_encrypted":
+			var enc string
+			if json.Unmarshal([]byte(raw), &enc) == nil && strings.TrimSpace(enc) != "" {
+				out.HasDefaultProxy = true
+				if s.vault != nil {
+					if plain, decErr := s.vault.Decrypt(enc); decErr == nil && plain != "" {
+						out.DefaultProxyMasked = MaskProxyURL(plain)
+					} else {
+						out.DefaultProxyMasked = "***"
+					}
+				}
+			}
+		case "billing_reconcile_interval_seconds":
+			var v int
+			if json.Unmarshal([]byte(raw), &v) == nil && v >= 60 && v <= 86400 {
+				out.BillingReconcileIntervalSeconds = v
+			}
+		case "keep_alive_default_interval_seconds":
+			var v int
+			if json.Unmarshal([]byte(raw), &v) == nil && v >= minKeepAliveIntervalSeconds && v <= maxKeepAliveIntervalSeconds {
+				out.KeepAliveDefaultIntervalSeconds = v
+			}
+		case "webhooks":
+			var stored []storedWebhookItem
+			if json.Unmarshal([]byte(raw), &stored) == nil {
+				out.Webhooks = s.toWebhookViews(stored)
+			}
+		}
+	}
+	if latestUpdated != "" {
+		out.UpdatedAt = latestUpdated
+	}
+	return out, rows.Err()
+}
+
+// UpdateSettings 校验并原子更新系统全局设置（代理地址入库加密，严禁非法协议与越界周期）。
+func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest, actor string) (SystemSettingsOut, error) {
+	updates := make(map[string]any)
+
+	if req.Mode != nil {
+		m := strings.ToLower(strings.TrimSpace(*req.Mode))
+		if m != string(core.ModeLive) && m != string(core.ModeSimulation) {
+			return SystemSettingsOut{}, fmt.Errorf("%w: 运行模式仅允许 live 或 simulation", ErrInvalidLedgerInput)
+		}
+		updates["runtime_mode"] = m
+	}
+	if req.SiteTitle != nil {
+		title := strings.TrimSpace(*req.SiteTitle)
+		if title == "" || len([]rune(title)) > 60 {
+			return SystemSettingsOut{}, fmt.Errorf("%w: 站点标题不能为空且不得超过 60 字", ErrInvalidLedgerInput)
+		}
+		updates["site_title"] = title
+	}
+	if req.PrivacyMaskDefault != nil {
+		updates["privacy_mask_default"] = *req.PrivacyMaskDefault
+	}
+	if req.DefaultProxyURL != nil {
+		rawProxy := strings.TrimSpace(*req.DefaultProxyURL)
+		if rawProxy == "" {
+			updates["default_proxy_encrypted"] = ""
+		} else {
+			if err := validateProxyURL(rawProxy); err != nil {
+				return SystemSettingsOut{}, err
+			}
+			if s.vault == nil {
+				return SystemSettingsOut{}, errors.New("加密保险箱未就绪，无法安全保存出口代理")
+			}
+			enc, err := s.vault.Encrypt(rawProxy)
+			if err != nil {
+				return SystemSettingsOut{}, fmt.Errorf("加密默认出口代理失败: %w", err)
+			}
+			updates["default_proxy_encrypted"] = enc
+		}
+	}
+	if req.BillingReconcileIntervalSeconds != nil {
+		v := *req.BillingReconcileIntervalSeconds
+		if v < 60 || v > 86400 {
+			return SystemSettingsOut{}, fmt.Errorf("%w: 账单对账周期必须在 60~86400 秒之间", ErrInvalidLedgerInput)
+		}
+		updates["billing_reconcile_interval_seconds"] = v
+	}
+	if req.KeepAliveDefaultIntervalSeconds != nil {
+		v := *req.KeepAliveDefaultIntervalSeconds
+		if v < minKeepAliveIntervalSeconds || v > maxKeepAliveIntervalSeconds {
+			return SystemSettingsOut{}, fmt.Errorf("%w: 默认保活周期必须在 60~1800 秒之间", ErrInvalidLedgerInput)
+		}
+		updates["keep_alive_default_interval_seconds"] = v
+	}
+	if req.Webhooks != nil {
+		existing := s.loadStoredWebhooks(ctx)
+		encryptedList, encErr := s.encodeWebhooksForStorage(*req.Webhooks, existing)
+		if encErr != nil {
+			return SystemSettingsOut{}, encErr
+		}
+		updates["webhooks"] = encryptedList
+	}
+
+	if len(updates) > 0 {
+		nowISO := s.nowISO()
+		err := db.RunWithRetry(ctx, 5, func() error {
+			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+			if txErr != nil {
+				return txErr
+			}
+			defer tx.Rollback()
+			for k, v := range updates {
+				if err := upsertSettingInTx(ctx, tx, k, v, nowISO); err != nil {
+					return err
+				}
+			}
+			return tx.Commit()
+		})
+		if err != nil {
+			return SystemSettingsOut{}, fmt.Errorf("写入系统设置失败: %w", err)
+		}
+		changedKeys := make([]string, 0, len(updates))
+		for k := range updates {
+			changedKeys = append(changedKeys, k)
+		}
+		s.writeAudit(ctx, actor, "settings.updated", "system_settings", "ok",
+			fmt.Sprintf("更新系统全局设置（共 %d 项）", len(changedKeys)),
+			map[string]any{"keys": changedKeys})
+	}
+	return s.GetSettings(ctx)
+}
+
+type storedOnboarding struct {
+	Completed      bool     `json:"completed"`
+	Dismissed      bool     `json:"dismissed"`
+	CurrentStep    int      `json:"current_step"`
+	CompletedSteps []string `json:"completed_steps"`
+	UpdatedAt      string   `json:"updated_at"`
+}
+
+// GetOnboarding 查询新手向导进度并结合库内实时资产返回自动探测状态。
+func (s *Service) GetOnboarding(ctx context.Context) (OnboardingStateOut, error) {
+	st := storedOnboarding{
+		CurrentStep:    1,
+		CompletedSteps: []string{},
+		UpdatedAt:      s.nowISO(),
+	}
+	var raw, upd string
+	err := s.store.SQL.QueryRowContext(
+		ctx,
+		`SELECT value_json, updated_at FROM system_settings WHERE key = 'onboarding_state'`,
+	).Scan(&raw, &upd)
+	if err == nil {
+		_ = json.Unmarshal([]byte(raw), &st)
+		if upd != "" {
+			st.UpdatedAt = upd
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return OnboardingStateOut{}, err
+	}
+	if st.CurrentStep < 1 || st.CurrentStep > 5 {
+		st.CurrentStep = 1
+	}
+	if st.CompletedSteps == nil {
+		st.CompletedSteps = []string{}
+	}
+
+	mode := s.resolveMode(ctx, "")
+	var hasAccount, hasSource, hasNode, hasDeployment, hasProxy, hasInference bool
+	err = s.store.SQL.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM accounts),
+		(EXISTS (SELECT 1 FROM accounts WHERE role IN ('compute','hybrid') AND status = 'active'
+		         AND (? = 'simulation'
+		              OR credentials_encrypted <> ''
+		              OR EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status = 'registered' AND e.id = accounts.cli_profile_dir AND e.account_id = accounts.id)))
+		 OR EXISTS (SELECT 1 FROM pool_nodes WHERE source_type = 'ssh' AND mode = ? AND status IN ('running','warm'))),
+		EXISTS (SELECT 1 FROM pool_nodes WHERE mode = ? AND status IN ('running','warm')),
+		EXISTS (SELECT 1 FROM recipe_deployments WHERE mode = ? AND status = 'running'),
+		EXISTS (SELECT 1 FROM proxy_subscriptions),
+		EXISTS (SELECT 1 FROM gateway_requests WHERE mode = ? AND status_code BETWEEN 200 AND 299
+		        AND COALESCE(node_id, '') <> '' AND COALESCE(error_message, '') = '')`,
+		mode, mode, mode, mode, mode).Scan(&hasAccount, &hasSource, &hasNode, &hasDeployment, &hasProxy, &hasInference)
+	if err != nil {
+		return OnboardingStateOut{}, fmt.Errorf("读取新手引导进度失败: %w", err)
+	}
+
+	return OnboardingStateOut{
+		Completed:      st.Completed,
+		Dismissed:      st.Dismissed,
+		CurrentStep:    st.CurrentStep,
+		CompletedSteps: st.CompletedSteps,
+		DetectedSteps: map[string]bool{
+			"has_account":        hasAccount,
+			"has_compute_source": hasSource,
+			"has_active_node":    hasNode,
+			"has_deployment":     hasDeployment,
+			"has_proxy_sources":  hasProxy,
+			"has_inference":      hasInference,
+		},
+		UpdatedAt: st.UpdatedAt,
+	}, nil
+}
+
+// UpdateOnboarding 更新新手引导向导完成态、关闭态与步骤列表。
+func (s *Service) UpdateOnboarding(ctx context.Context, req UpdateOnboardingRequest, actor string) (OnboardingStateOut, error) {
+	cur, err := s.GetOnboarding(ctx)
+	if err != nil {
+		return OnboardingStateOut{}, err
+	}
+	next := storedOnboarding{
+		Completed:      cur.Completed,
+		Dismissed:      cur.Dismissed,
+		CurrentStep:    cur.CurrentStep,
+		CompletedSteps: cur.CompletedSteps,
+		UpdatedAt:      s.nowISO(),
+	}
+	if req.Completed != nil {
+		next.Completed = *req.Completed
+	}
+	if req.Dismissed != nil {
+		next.Dismissed = *req.Dismissed
+	}
+	if req.CurrentStep != nil {
+		if *req.CurrentStep < 1 || *req.CurrentStep > 5 {
+			return OnboardingStateOut{}, fmt.Errorf("%w: 向导步骤序号必须在 1~5 之间", ErrInvalidLedgerInput)
+		}
+		next.CurrentStep = *req.CurrentStep
+	}
+	if req.CompletedSteps != nil {
+		dedup := make([]string, 0, len(*req.CompletedSteps))
+		seen := make(map[string]struct{})
+		for _, item := range *req.CompletedSteps {
+			c := strings.TrimSpace(item)
+			if c == "" || len(c) > 48 {
+				continue
+			}
+			if _, ok := seen[c]; !ok {
+				seen[c] = struct{}{}
+				dedup = append(dedup, c)
+			}
+		}
+		next.CompletedSteps = dedup
+	}
+
+	err = db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		if err := upsertSettingInTx(ctx, tx, "onboarding_state", next, next.UpdatedAt); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return OnboardingStateOut{}, fmt.Errorf("保存新手向导状态失败: %w", err)
+	}
+	s.writeAudit(ctx, actor, "settings.onboarding_updated", "onboarding_state", "ok",
+		fmt.Sprintf("更新新手引导状态（completed=%v, dismissed=%v, step=%d）", next.Completed, next.Dismissed, next.CurrentStep), nil)
+	return s.GetOnboarding(ctx)
+}
+
+func upsertSettingInTx(ctx context.Context, tx *sql.Tx, key string, val any, nowISO string) error {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO system_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		key, string(raw), nowISO,
+	)
+	return err
+}
+
+func validateProxyURL(raw string) error {
+	if strings.ContainsAny(raw, "\r\n\x00 ") {
+		return fmt.Errorf("%w: 代理地址包含非法空白或控制字符", ErrInvalidLedgerInput)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("%w: 代理地址格式不合法", ErrInvalidLedgerInput)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
+		return fmt.Errorf("%w: 代理协议仅支持 http/https/socks5/socks5h", ErrInvalidLedgerInput)
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "[]")), ".")
+	if host == "" {
+		return fmt.Errorf("%w: 代理地址缺少有效主机名", ErrInvalidLedgerInput)
+	}
+	if isCloudMetadataProxyHost(host) {
+		return fmt.Errorf("%w: 安全策略禁止将云厂商元数据地址配置为默认出口代理", ErrInvalidLedgerInput)
+	}
+	return nil
+}
+
+func isCloudMetadataProxyHost(host string) bool {
+	switch host {
+	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
+		"metadata.azure.internal", "metadata.tencentyun.com",
+		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254":
+		return true
+	}
+	if addr, ok := proxycore.ParseObfuscatedIP(host); ok {
+		a := addr.Unmap()
+		if a.IsLinkLocalUnicast() || a.String() == "100.100.100.200" || strings.EqualFold(a.String(), "fd00:ec2::254") {
+			return true
+		}
+	}
+	return false
+}

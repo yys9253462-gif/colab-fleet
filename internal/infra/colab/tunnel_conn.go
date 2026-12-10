@@ -1,0 +1,363 @@
+// 包 colab 实现 Colab WebSocket-SSH 隧道的底层密钥生成、连接握手与双向字节流桥接。
+package colab
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"golang.org/x/crypto/ssh"
+)
+
+const (
+	colabSSHClientAgent         = "vscode"
+	defaultTunnelTimeout        = 20 * time.Second
+	defaultSSHKeepAliveInterval = 25 * time.Second
+	defaultSSHKeepAliveTimeout  = 8 * time.Second
+	defaultSSHKeepAliveMaxFails = 2
+	sshKeepAliveRequestName     = "keepalive@openssh.com"
+)
+
+var (
+	// ErrTunnelAuth 表示 Colab 隧道鉴权失败（HTTP 401/403），需要刷新运行时代理令牌。
+	ErrTunnelAuth = errors.New("Colab 隧道鉴权失败，需要刷新运行时代理令牌")
+	// ErrTunnelTooMany 表示 Colab 运行时并发 SSH 隧道数触达上限（HTTP 429）。
+	ErrTunnelTooMany = errors.New("Colab 运行时 SSH 并发隧道数达到上限（HTTP 429），请关闭多余远程连接后重试")
+	// ErrTunnelUnsupported 表示当前 Colab 运行时未开放 /colab/ssh 端点（HTTP 404）。
+	ErrTunnelUnsupported = errors.New("当前 Colab 运行时未开放官方 /colab/ssh 隧道（HTTP 404），请重新分配新显卡节点")
+)
+
+var (
+	ephemeralKeyOnce   sync.Once
+	ephemeralSSHSigner ssh.Signer
+	ephemeralSSHPubKey string
+	ephemeralKeyErr    error
+)
+
+func getEphemeralSSHKey() (ssh.Signer, string, error) {
+	ephemeralKeyOnce.Do(func() {
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			ephemeralKeyErr = fmt.Errorf("生成内存级 Ed25519 隧道密钥失败: %w", err)
+			return
+		}
+		signer, err := ssh.NewSignerFromKey(priv)
+		if err != nil {
+			ephemeralKeyErr = fmt.Errorf("构造 SSH 签名器失败: %w", err)
+			return
+		}
+		ephemeralSSHSigner = signer
+		ephemeralSSHPubKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+	})
+	return ephemeralSSHSigner, ephemeralSSHPubKey, ephemeralKeyErr
+}
+
+// BuildSSHWSURL 构造 Google Colab 官方 /colab/ssh WebSocket 隧道连接地址。
+func BuildSSHWSURL(proxyURL, proxyToken string) (string, error) {
+	parsed, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil || strings.TrimSpace(parsed.Host) == "" {
+		return "", errors.New("Colab 运行时代理地址无效，无法建立模型端口隧道")
+	}
+	wsScheme := "ws"
+	if strings.EqualFold(parsed.Scheme, "https") || strings.EqualFold(parsed.Scheme, "wss") {
+		wsScheme = "wss"
+	}
+	safeToken := url.QueryEscape(strings.TrimSpace(proxyToken))
+	return fmt.Sprintf(
+		"%s://%s/colab/ssh?colab-runtime-proxy-token=%s&colab-client-agent=%s&colab-client-agent=ssh-mode-proxy",
+		wsScheme,
+		parsed.Host,
+		safeToken,
+		colabSSHClientAgent,
+	), nil
+}
+
+// RedactWSTarget 返回不含任何查询令牌的脱敏隧道目标，专供日志与报错展示。
+func RedactWSTarget(proxyURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil || strings.TrimSpace(parsed.Host) == "" {
+		return "<unknown-colab-runtime>"
+	}
+	wsScheme := "ws"
+	if strings.EqualFold(parsed.Scheme, "https") || strings.EqualFold(parsed.Scheme, "wss") {
+		wsScheme = "wss"
+	}
+	return fmt.Sprintf("%s://%s/colab/ssh", wsScheme, parsed.Host)
+}
+
+func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel, error) {
+	if opts.CLIProfile != nil || opts.PublicV1Beta {
+		return openPublicCLITunnel(ctx, opts)
+	}
+	signer, pubKey, err := getEphemeralSSHKey()
+	if err != nil {
+		return nil, err
+	}
+	wsURL, err := BuildSSHWSURL(opts.ProxyURL, opts.ProxyToken)
+	if err != nil {
+		return nil, err
+	}
+	safeTarget := RedactWSTarget(opts.ProxyURL)
+
+	timeout := opts.HandshakeTimeout
+	if timeout <= 0 {
+		timeout = defaultTunnelTimeout
+	}
+	hc := opts.HTTPClient
+	if hc == nil {
+		hc, err = BuildHTTPClient(opts.DialContext, opts.OutboundProxyURL, timeout)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
+	defer dialCancel()
+
+	wsConn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+		HTTPClient: hc,
+		HTTPHeader: http.Header{
+			"X-Colab-Ssh-Pubkey":   []string{pubKey},
+			HeaderColabClientAgent: []string{colabSSHClientAgent},
+		},
+	})
+	if err != nil {
+		if resp != nil {
+			switch resp.StatusCode {
+			case http.StatusUnauthorized, http.StatusForbidden:
+				return nil, fmt.Errorf("%w（HTTP %d，目标 %s）", ErrTunnelAuth, resp.StatusCode, safeTarget)
+			case http.StatusTooManyRequests:
+				return nil, fmt.Errorf("%w（目标 %s）", ErrTunnelTooMany, safeTarget)
+			case http.StatusNotFound:
+				return nil, fmt.Errorf("%w（目标 %s）", ErrTunnelUnsupported, safeTarget)
+			}
+		}
+		return nil, fmt.Errorf("连接 Colab 官方隧道 %s 失败: %s", safeTarget, RedactSecrets(err.Error()))
+	}
+	// 关闭单帧大小上限，避免模型大输出或长日志触发 WebSocket 读限制断连。
+	wsConn.SetReadLimit(-1)
+
+	// 隧道生命周期绑定独立背景上下文，避免单次调用 ctx 结束时误杀复用隧道。
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	netConn := websocket.NetConn(lifeCtx, wsConn, websocket.MessageBinary)
+
+	sshUser := strings.TrimSpace(opts.SSHUser)
+	if sshUser == "" {
+		sshUser = "root"
+	}
+	sshCfg := &ssh.ClientConfig{
+		User:            sshUser,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // Colab 临时运行时每次重建均动态生成主机密钥
+		Timeout:         timeout,
+	}
+
+	// ssh.ClientConfig.Timeout 只作用于 ssh.Dial 的 TCP 拨号，对 NewClientConn 无效；运行时 sshd 卡住时握手会永久阻塞并占住节点锁。
+	_ = netConn.SetDeadline(time.Now().Add(timeout))
+	stopWatch := context.AfterFunc(dialCtx, func() { _ = netConn.SetDeadline(time.Now()) })
+	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, "colab-runtime", sshCfg)
+	stopWatch()
+	if err == nil {
+		_ = netConn.SetDeadline(time.Time{})
+	}
+	if err != nil {
+		lifeCancel()
+		_ = wsConn.Close(websocket.StatusInternalError, "ssh handshake failed")
+		return nil, fmt.Errorf("Colab 官方 SSH 隧道握手失败（%s）: %s", safeTarget, RedactSecrets(err.Error()))
+	}
+	client := ssh.NewClient(sshConn, chans, reqs)
+
+	tun := &nodeTunnel{
+		nodeID:    opts.NodeID,
+		proxyURL:  strings.TrimRight(strings.TrimSpace(opts.ProxyURL), "/"),
+		targetKey: tunnelTargetKey(opts),
+		ctx:       lifeCtx,
+		cancel:    lifeCancel,
+		wsConn:    wsConn,
+		sshClient: client,
+		closed:    make(chan struct{}),
+		forwards:  make(map[int]*forwardEntry),
+		lastUsed:  time.Now(),
+	}
+	startTunnelWatchers(tun, opts.KeepAliveInterval, opts.KeepAliveTimeout, opts.KeepAliveMaxFailures)
+	return tun, nil
+}
+
+// startTunnelWatchers 启动底层连接退出监听与 25 秒 SSH Keepalive 心跳协程（连续 2 次超时或失败主动关闭死链，退出零协程泄漏）。
+func startTunnelWatchers(tun *nodeTunnel, interval, reqTimeout time.Duration, maxFails int) {
+	if interval <= 0 {
+		interval = defaultSSHKeepAliveInterval
+	}
+	if reqTimeout <= 0 {
+		reqTimeout = defaultSSHKeepAliveTimeout
+	}
+	if reqTimeout > interval {
+		reqTimeout = interval
+	}
+	if maxFails <= 0 {
+		maxFails = defaultSSHKeepAliveMaxFails
+	}
+
+	go func() {
+		_ = tun.sshClient.Wait()
+		tun.close()
+	}()
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		consecutiveFails := 0
+		for {
+			select {
+			case <-tun.ctx.Done():
+				return
+			case <-tun.closed:
+				return
+			case <-ticker.C:
+				if !tun.isAlive() {
+					return
+				}
+				if sendSSHKeepAliveOnce(tun, reqTimeout) {
+					consecutiveFails = 0
+					continue
+				}
+				consecutiveFails++
+				if consecutiveFails >= maxFails {
+					// 连续多次保活失败/超时说明隧道已成半开死链，主动彻底关闭触发上层重建。
+					tun.close()
+					return
+				}
+			}
+		}
+	}()
+}
+
+// sendSSHKeepAliveOnce 发送一次带硬超时的标准 OpenSSH 保活探针，防止半开死连接永久阻塞心跳协程。
+func sendSSHKeepAliveOnce(tun *nodeTunnel, timeout time.Duration) bool {
+	if tun == nil || !tun.isAlive() {
+		return false
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := tun.sshClient.SendRequest(sshKeepAliveRequestName, true, nil)
+		errCh <- err
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-errCh:
+		return err == nil
+	case <-timer.C:
+		return false
+	case <-tun.ctx.Done():
+		return false
+	case <-tun.closed:
+		return false
+	}
+}
+
+const defaultLocalForwardDialTimeout = 10 * time.Second
+
+func dialSSHWithTimeout(tun *nodeTunnel, remoteAddr string, timeout time.Duration) (net.Conn, bool, error) {
+	if timeout <= 0 {
+		timeout = defaultLocalForwardDialTimeout
+	}
+	type dialRes struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan dialRes, 1)
+	go func() {
+		c, err := tun.sshClient.Dial("tcp", remoteAddr)
+		ch <- dialRes{conn: c, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res.conn, false, res.err
+	case <-timer.C:
+		go func() {
+			if res := <-ch; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+		return nil, true, errors.New("经由 SSH 隧道拨号远端端口超时")
+	case <-tun.closed:
+		return nil, false, errors.New("SSH 隧道已关闭")
+	case <-tun.ctx.Done():
+		return nil, false, tun.ctx.Err()
+	}
+}
+
+func serveLocalForward(tun *nodeTunnel, ln net.Listener, remotePort int) {
+	remoteAddr := fmt.Sprintf("127.0.0.1:%d", remotePort)
+	for {
+		localConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(lc net.Conn) {
+			defer lc.Close()
+			if !tun.isAlive() {
+				return
+			}
+			tun.adjustActiveForwards(1)
+			defer tun.adjustActiveForwards(-1)
+
+			remoteConn, timedOut, dialErr := dialSSHWithTimeout(tun, remoteAddr, defaultLocalForwardDialTimeout)
+			if dialErr != nil {
+				// 若因超时或底层运输层断链失败（而非远端模型端口拒绝 ConnectionFailed），立即关闭旧隧道触发下一次请求秒级重建。
+				var openChErr *ssh.OpenChannelError
+				if timedOut || !errors.As(dialErr, &openChErr) {
+					tun.close()
+				}
+				return
+			}
+			defer remoteConn.Close()
+			bridgeDuplex(lc, remoteConn)
+		}(localConn)
+	}
+}
+
+func bridgeDuplex(a, b net.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	copySide := func(dst, src net.Conn) {
+		defer wg.Done()
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}
+	go copySide(a, b)
+	go copySide(b, a)
+	wg.Wait()
+}
+
+func validateTunnelOptions(opts TunnelConnectOptions) error {
+	if strings.TrimSpace(opts.NodeID) == "" {
+		return errors.New("节点标识不能为空，无法建立 Colab 隧道")
+	}
+	if opts.CLIProfile != nil {
+		if !cliName.MatchString(opts.CLISessionName) || opts.RuntimeID == "" {
+			return errCLIWrongSession
+		}
+		return nil
+	}
+	if strings.TrimSpace(opts.ProxyURL) == "" || strings.TrimSpace(opts.ProxyToken) == "" {
+		return fmt.Errorf("节点 %s 缺少 Colab 运行时代理地址或访问令牌，无法建立隧道", opts.NodeID)
+	}
+	return nil
+}

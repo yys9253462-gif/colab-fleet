@@ -1,0 +1,374 @@
+// 包 proxycore 的规范化校验层与 sing-box v1.14.8 强类型出站构造器（三层安全红线第二层）。
+package proxycore
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
+)
+
+var (
+	// ErrUnsupportedVLESSEncryption 标识拦截了当前内核不支持的 VLESS 后量子或非 none 原生加密。
+	ErrUnsupportedVLESSEncryption = errors.New("安全与兼容性拦截：VLESS 非法或后量子原生加密（encryption != none）暂不支持")
+	// ErrUnsupportedProtocol 标识节点协议不受支持或必填凭据不完整。
+	ErrUnsupportedProtocol = errors.New("节点协议不受支持或必填配置缺失")
+)
+
+// OutboundBuildOptions 控制 sing-box 出站构造时的安全与回退行为。
+type OutboundBuildOptions struct {
+	// AllowPrivateServerForTest 仅限本地单元测试指向 127.0.0.1 模拟代理时显式开启，生产严禁开启。
+	AllowPrivateServerForTest bool
+	// EnableHysteria2PortHopping 默认为 false：强制回退主 server_port，严防随机跳跃到未放行端口导致 100% 假死。
+	EnableHysteria2PortHopping bool
+}
+
+// ValidateAndNormalizeConfig 对单个节点配置执行规范化校验，严守 SSRF、VLESS 后量子加密、白名单与端口回退红线。
+func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (NodeConfig, error) {
+	norm := cfg
+	norm.Protocol = strings.ToLower(strings.TrimSpace(norm.Protocol))
+	norm.Server = strings.Trim(strings.TrimSpace(norm.Server), "[]")
+	if norm.Server == "" {
+		return NodeConfig{}, fmt.Errorf("%w：缺少代理服务器地址", ErrUnsupportedProtocol)
+	}
+	if !opts.AllowPrivateServerForTest {
+		if err := ValidateServerSafe(norm.Server); err != nil {
+			return NodeConfig{}, err
+		}
+	}
+
+	// Hysteria2 若仅提供了 server_ports/hop_ports 而无主端口，自动提取首个合法端口作为主 server_port。
+	if norm.Protocol == "hysteria2" || norm.Protocol == "hy2" {
+		norm.Protocol = "hysteria2"
+		if norm.Port < 1 || norm.Port > 65535 {
+			_, first := ParseServerPortsList(append(append([]string{}, norm.ServerPorts...), norm.HopPorts...))
+			if first > 0 {
+				norm.Port = first
+			}
+		}
+	}
+	if norm.Port < 1 || norm.Port > 65535 {
+		return NodeConfig{}, fmt.Errorf("%w：代理端口号超出合法范围（1~65535）", ErrUnsupportedProtocol)
+	}
+
+	switch norm.Protocol {
+	case "vless":
+		if IsUnsupportedVLESSEncryption(norm.Encryption) {
+			return NodeConfig{}, ErrUnsupportedVLESSEncryption
+		}
+		norm.Encryption = ""
+		norm.UUID = strings.TrimSpace(norm.UUID)
+		if norm.UUID == "" {
+			return NodeConfig{}, fmt.Errorf("%w：VLESS 缺少 uuid", ErrUnsupportedProtocol)
+		}
+		norm.Flow = SanitizeVLESSFlow(norm.Flow)
+		pe := strings.ToLower(strings.TrimSpace(norm.PacketEncoding))
+		if pe != "packetaddr" && pe != "xudp" {
+			norm.PacketEncoding = ""
+		} else {
+			norm.PacketEncoding = pe
+		}
+	case "vmess":
+		norm.UUID = strings.TrimSpace(norm.UUID)
+		if norm.UUID == "" {
+			return NodeConfig{}, fmt.Errorf("%w：VMess 缺少 uuid", ErrUnsupportedProtocol)
+		}
+		norm.Security = firstNonEmpty(norm.Security, "auto")
+		if norm.AlterID < 0 {
+			norm.AlterID = 0
+		}
+	case "trojan":
+		norm.Password = strings.TrimSpace(norm.Password)
+		if norm.Password == "" {
+			return NodeConfig{}, fmt.Errorf("%w：Trojan 缺少密码", ErrUnsupportedProtocol)
+		}
+		norm.TLS = true
+	case "shadowsocks", "ss":
+		norm.Protocol = "shadowsocks"
+		norm.Method = strings.TrimSpace(norm.Method)
+		norm.Password = strings.TrimSpace(norm.Password)
+		if norm.Method == "" || norm.Password == "" {
+			return NodeConfig{}, fmt.Errorf("%w：Shadowsocks 缺少加密方式或密码", ErrUnsupportedProtocol)
+		}
+		norm.Plugin, norm.PluginOpts = SanitizeSSPlugin(norm.Plugin, norm.PluginOpts)
+	case "hysteria2":
+		norm.Password = strings.TrimSpace(norm.Password)
+		if norm.Password == "" {
+			return NodeConfig{}, fmt.Errorf("%w：Hysteria2 缺少认证密码", ErrUnsupportedProtocol)
+		}
+		norm.TLS = true
+		// 严格执行主端口默认回退红线：把历史 server_ports 转移到备用 hop_ports，清空 server_ports 防盲目跳跃。
+		if !opts.EnableHysteria2PortHopping && len(norm.ServerPorts) > 0 {
+			valid, _ := ParseServerPortsList(norm.ServerPorts)
+			if len(valid) > 0 && len(norm.HopPorts) == 0 {
+				norm.HopPorts = valid
+			}
+			norm.ServerPorts = nil
+			norm.Hy2SinglePortFallback = true
+		}
+	case "tuic":
+		norm.UUID = strings.TrimSpace(norm.UUID)
+		if norm.UUID == "" {
+			return NodeConfig{}, fmt.Errorf("%w：TUIC 缺少 uuid", ErrUnsupportedProtocol)
+		}
+		norm.CongestionControl = sanitizeTUICCC(norm.CongestionControl)
+		norm.UDPRelayMode = sanitizeTUICUDPMode(norm.UDPRelayMode)
+		norm.TLS = true
+	case "anytls":
+		norm.Password = strings.TrimSpace(norm.Password)
+		if norm.Password == "" {
+			return NodeConfig{}, fmt.Errorf("%w：AnyTLS 缺少认证密码", ErrUnsupportedProtocol)
+		}
+		norm.TLS = true
+	case "socks5", "socks":
+		norm.Protocol = "socks5"
+	case "http", "https":
+		if norm.Protocol == "https" {
+			norm.TLS = true
+		}
+	default:
+		return NodeConfig{}, fmt.Errorf("%w：不支持的代理协议 %s", ErrUnsupportedProtocol, norm.Protocol)
+	}
+
+	return norm, nil
+}
+
+// BuildSingboxOutbound 将规范化节点配置构造为 sing-box v1.14.8 标准 option.Outbound。
+func BuildSingboxOutbound(tag string, cfg NodeConfig, opts OutboundBuildOptions) (option.Outbound, error) {
+	norm, err := ValidateAndNormalizeConfig(cfg, opts)
+	if err != nil {
+		return option.Outbound{}, err
+	}
+	if tag == "" {
+		tag = "proxy"
+	}
+	srv := option.ServerOptions{
+		Server:     norm.Server,
+		ServerPort: uint16(norm.Port),
+	}
+
+	switch norm.Protocol {
+	case "vless":
+		vOpts := &option.VLESSOutboundOptions{
+			ServerOptions: srv,
+			UUID:          norm.UUID,
+			Flow:          norm.Flow,
+			Transport:     buildV2RayTransport(norm),
+		}
+		if norm.PacketEncoding != "" {
+			pe := norm.PacketEncoding
+			vOpts.PacketEncoding = &pe
+		}
+		vOpts.TLS = buildOutboundTLS(norm, norm.RealityPublicKey != "")
+		return option.Outbound{Type: C.TypeVLESS, Tag: tag, Options: vOpts}, nil
+
+	case "vmess":
+		mOpts := &option.VMessOutboundOptions{
+			ServerOptions: srv,
+			UUID:          norm.UUID,
+			Security:      norm.Security,
+			AlterId:       norm.AlterID,
+			Transport:     buildV2RayTransport(norm),
+		}
+		mOpts.TLS = buildOutboundTLS(norm, false)
+		return option.Outbound{Type: C.TypeVMess, Tag: tag, Options: mOpts}, nil
+
+	case "trojan":
+		tOpts := &option.TrojanOutboundOptions{
+			ServerOptions: srv,
+			Password:      norm.Password,
+			Transport:     buildV2RayTransport(norm),
+		}
+		tOpts.TLS = buildOutboundTLS(norm, true)
+		return option.Outbound{Type: C.TypeTrojan, Tag: tag, Options: tOpts}, nil
+
+	case "shadowsocks":
+		sOpts := &option.ShadowsocksOutboundOptions{
+			ServerOptions: srv,
+			Method:        norm.Method,
+			Password:      norm.Password,
+			Plugin:        norm.Plugin,
+			PluginOptions: norm.PluginOpts,
+		}
+		return option.Outbound{Type: C.TypeShadowsocks, Tag: tag, Options: sOpts}, nil
+
+	case "hysteria2":
+		hOpts := &option.Hysteria2OutboundOptions{
+			ServerOptions: srv,
+			Password:      norm.Password,
+			UpMbps:        norm.UpMbps,
+			DownMbps:      norm.DownMbps,
+		}
+		// 仅在显式开启端口跳跃且存在合法区间时才切换为 server_ports，默认始终用主 server_port。
+		if opts.EnableHysteria2PortHopping {
+			ranges, _ := ParseServerPortsList(append(append([]string{}, norm.ServerPorts...), norm.HopPorts...))
+			if len(ranges) > 0 {
+				hOpts.ServerPort = 0
+				hOpts.ServerPorts = badoption.Listable[string](ranges)
+				if d, dErr := time.ParseDuration(norm.HopInterval); dErr == nil && d > 0 {
+					hOpts.HopInterval = badoption.Duration(d)
+				}
+			}
+		}
+		if strings.EqualFold(norm.Obfs, C.Hysteria2ObfsTypeSalamander) && norm.ObfsPassword != "" {
+			hOpts.Obfs = &option.Hysteria2Obfs{
+				Type:     C.Hysteria2ObfsTypeSalamander,
+				Password: norm.ObfsPassword,
+			}
+		}
+		hOpts.TLS = buildOutboundTLS(norm, true)
+		return option.Outbound{Type: C.TypeHysteria2, Tag: tag, Options: hOpts}, nil
+
+	case "tuic":
+		tuOpts := &option.TUICOutboundOptions{
+			ServerOptions:     srv,
+			UUID:              norm.UUID,
+			Password:          norm.Password,
+			CongestionControl: norm.CongestionControl,
+			UDPRelayMode:      norm.UDPRelayMode,
+			ZeroRTTHandshake:  norm.ZeroRTTHandshake,
+		}
+		tuOpts.TLS = buildOutboundTLS(norm, true)
+		return option.Outbound{Type: C.TypeTUIC, Tag: tag, Options: tuOpts}, nil
+
+	case "anytls":
+		aOpts := &option.AnyTLSOutboundOptions{
+			ServerOptions: srv,
+			Password:      norm.Password,
+		}
+		aOpts.TLS = buildOutboundTLS(norm, true)
+		return option.Outbound{Type: C.TypeAnyTLS, Tag: tag, Options: aOpts}, nil
+
+	case "socks5":
+		skOpts := &option.SOCKSOutboundOptions{
+			ServerOptions: srv,
+			Version:       "5",
+			Username:      norm.Username,
+			Password:      norm.Password,
+		}
+		return option.Outbound{Type: C.TypeSOCKS, Tag: tag, Options: skOpts}, nil
+
+	case "http", "https":
+		httpOpts := &option.HTTPOutboundOptions{
+			ServerOptions: srv,
+			Username:      norm.Username,
+			Password:      norm.Password,
+			Path:          norm.HTTPPath,
+			Headers:       toBadHTTPHeader(norm.HTTPHeaders),
+		}
+		if norm.Protocol == "https" || norm.TLS {
+			httpOpts.TLS = buildOutboundTLS(norm, true)
+		}
+		return option.Outbound{Type: C.TypeHTTP, Tag: tag, Options: httpOpts}, nil
+	}
+
+	return option.Outbound{}, fmt.Errorf("%w：不支持的代理协议 %s", ErrUnsupportedProtocol, norm.Protocol)
+}
+
+func buildOutboundTLS(cfg NodeConfig, forceEnabled bool) *option.OutboundTLSOptions {
+	if !forceEnabled && !cfg.TLS {
+		return nil
+	}
+	tlsOpts := &option.OutboundTLSOptions{
+		Enabled:    true,
+		ServerName: firstNonEmpty(cfg.SNI, cfg.Server),
+		Insecure:   cfg.Insecure,
+	}
+	if len(cfg.ALPN) > 0 {
+		tlsOpts.ALPN = badoption.Listable[string](cfg.ALPN)
+	}
+	fp := strings.TrimSpace(cfg.Fingerprint)
+	if fp != "" && HasUTLSSupport {
+		tlsOpts.UTLS = &option.OutboundUTLSOptions{
+			Enabled:     true,
+			Fingerprint: fp,
+		}
+	}
+	if pbk := strings.TrimSpace(cfg.RealityPublicKey); pbk != "" {
+		tlsOpts.Reality = &option.OutboundRealityOptions{
+			Enabled:   true,
+			PublicKey: pbk,
+			ShortID:   strings.TrimSpace(cfg.RealityShortID),
+		}
+		if tlsOpts.UTLS == nil && HasUTLSSupport {
+			tlsOpts.UTLS = &option.OutboundUTLSOptions{
+				Enabled:     true,
+				Fingerprint: "chrome",
+			}
+		}
+	}
+	return tlsOpts
+}
+
+func buildV2RayTransport(cfg NodeConfig) *option.V2RayTransportOptions {
+	switch strings.ToLower(strings.TrimSpace(cfg.Network)) {
+	case "ws":
+		headers := cloneHeaders(cfg.WSHeaders)
+		if cfg.WSHost != "" && findHeaderIgnoreCase(headers, "host") == "" {
+			headers["Host"] = cfg.WSHost
+		}
+		ws := option.V2RayWebsocketOptions{
+			Path:                firstNonEmpty(cfg.WSPath, "/"),
+			Headers:             toBadHTTPHeader(headers),
+			EarlyDataHeaderName: cfg.WSEarlyDataHeaderName,
+		}
+		if cfg.WSMaxEarlyData > 0 {
+			ws.MaxEarlyData = uint32(cfg.WSMaxEarlyData)
+		}
+		return &option.V2RayTransportOptions{
+			Type:             C.V2RayTransportTypeWebsocket,
+			WebsocketOptions: ws,
+		}
+	case "grpc":
+		return &option.V2RayTransportOptions{
+			Type: C.V2RayTransportTypeGRPC,
+			GRPCOptions: option.V2RayGRPCOptions{
+				ServiceName: cfg.GRPCServiceName,
+			},
+		}
+	case "httpupgrade":
+		return &option.V2RayTransportOptions{
+			Type: C.V2RayTransportTypeHTTPUpgrade,
+			HTTPUpgradeOptions: option.V2RayHTTPUpgradeOptions{
+				Host:    cfg.HTTPUpgradeHost,
+				Path:    firstNonEmpty(cfg.HTTPUpgradePath, "/"),
+				Headers: toBadHTTPHeader(cfg.HTTPUpgradeHeaders),
+			},
+		}
+	case "http", "h2":
+		return &option.V2RayTransportOptions{
+			Type: C.V2RayTransportTypeHTTP,
+			HTTPOptions: option.V2RayHTTPOptions{
+				Host:    badoption.Listable[string](cfg.HTTPHosts),
+				Path:    firstNonEmpty(cfg.HTTPPath, "/"),
+				Method:  cfg.HTTPMethod,
+				Headers: toBadHTTPHeader(cfg.HTTPHeaders),
+			},
+		}
+	default:
+		return nil
+	}
+}
+
+func toBadHTTPHeader(headers map[string]string) badoption.HTTPHeader {
+	if len(headers) == 0 {
+		return nil
+	}
+	out := make(badoption.HTTPHeader, len(headers))
+	for k, v := range headers {
+		out[k] = badoption.Listable[string]{v}
+	}
+	return out
+}
+
+func cloneHeaders(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src)+1)
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}

@@ -1,0 +1,297 @@
+// 包 catalog 负责编译期内嵌、解析并启动期强校验星穹算力台全部 54 款全模态模型声明式清单。
+package catalog
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+)
+
+// ValidateInferenceSteps checks model-specific scheduler limits.
+func ValidateInferenceSteps(model string, steps int) error {
+	if strings.EqualFold(strings.TrimSpace(model), "MiniMaxAI/MiniMax-H3") && steps < 2 {
+		return errors.New("MiniMax-H3 视频生成至少需要 2 个推理步数，请将 steps 或 num_inference_steps 设为 2 或以上")
+	}
+	return nil
+}
+
+// Category 表示模型所属业务分类。
+type Category string
+
+const (
+	CategoryLLM        Category = "llm"
+	CategoryUncensored Category = "uncensored"
+	CategoryImage      Category = "image"
+	CategoryVideo      Category = "video"
+	CategoryAudio      Category = "audio"
+	CategoryCustom     Category = "custom"
+)
+
+// Engine 表示远端算力节点使用的推理引擎类型。
+type Engine string
+
+const (
+	EngineVLLM           Engine = "vllm"
+	EngineLlamaServer    Engine = "llama-server"
+	EngineDiffusersImage Engine = "diffusers-image"
+	EngineDiffusersVideo Engine = "diffusers-video"
+	EngineTTSServer      Engine = "tts-server"
+	EngineAudioServer    Engine = "transformers-audio"
+)
+
+// Protocol 表示统一网关对外暴露的推理协议类型。
+type Protocol string
+
+const (
+	ProtocolChat                Protocol = "openai-chat"
+	ProtocolImage               Protocol = "openai-image"
+	ProtocolVideo               Protocol = "openai-video"
+	ProtocolAudio               Protocol = "openai-audio"
+	ProtocolAudioSpeech         Protocol = "audio-speech"
+	ProtocolAudioTranscriptions Protocol = "audio-transcriptions"
+)
+
+// ParamSpec 描述一个可供部署弹窗动态渲染的可调参数条目。
+type ParamSpec struct {
+	Key     string   `json:"key"`
+	Label   string   `json:"label"`
+	Type    string   `json:"type"`
+	Default any      `json:"default"`
+	Options []string `json:"options,omitempty"`
+}
+
+// WorkflowSpec 描述单个模型的远端引擎启动与依赖配置。
+type WorkflowSpec struct {
+	Engine         string   `json:"engine"`
+	ModelID        string   `json:"model_id"`
+	Port           int      `json:"port"`
+	ServicePort    int      `json:"service_port,omitempty"`
+	HealthPath     string   `json:"health_path"`
+	Quantization   string   `json:"quantization,omitempty"`
+	QuantTag       string   `json:"quant_tag,omitempty"`
+	MaxModelLen    int      `json:"max_model_len,omitempty"`
+	CtxSize        int      `json:"ctx_size,omitempty"`
+	GPULayers      int      `json:"gpu_layers,omitempty"`
+	Steps          int      `json:"steps,omitempty"`
+	Frames         int      `json:"frames,omitempty"`
+	FPS            int      `json:"fps,omitempty"`
+	Resolution     string   `json:"resolution,omitempty"`
+	PipelineKind    string   `json:"pipeline_kind,omitempty"`
+	GatewayProtocol string   `json:"gateway_protocol,omitempty"`
+	Packages        []string `json:"packages,omitempty"`
+	IgnorePatterns []string `json:"ignore_patterns,omitempty"`
+	StartCommand   string   `json:"start_command,omitempty"`
+}
+
+// ToMap 将工作流结构转换为兼容一代数据库与前端的通用映射对象。
+func (w WorkflowSpec) ToMap() map[string]any {
+	m := map[string]any{
+		"engine":       w.Engine,
+		"model_id":     w.ModelID,
+		"port":         w.Port,
+		"service_port": w.EffectivePort(),
+		"health_path":  w.HealthPath,
+	}
+	if w.Quantization != "" {
+		m["quantization"] = w.Quantization
+	}
+	if w.QuantTag != "" {
+		m["quant_tag"] = w.QuantTag
+	}
+	if w.MaxModelLen > 0 {
+		m["max_model_len"] = w.MaxModelLen
+	}
+	if w.CtxSize > 0 {
+		m["ctx_size"] = w.CtxSize
+	}
+	if w.GPULayers > 0 {
+		m["gpu_layers"] = w.GPULayers
+	}
+	if w.Steps > 0 {
+		m["steps"] = w.Steps
+	}
+	if w.Frames > 0 {
+		m["frames"] = w.Frames
+	}
+	if w.FPS > 0 {
+		m["fps"] = w.FPS
+	}
+	if w.Resolution != "" {
+		m["resolution"] = w.Resolution
+	}
+	if w.PipelineKind != "" {
+		m["pipeline_kind"] = w.PipelineKind
+	}
+	if w.GatewayProtocol != "" {
+		m["gateway_protocol"] = w.GatewayProtocol
+	}
+	if len(w.Packages) > 0 {
+		m["packages"] = append([]string(nil), w.Packages...)
+	}
+	if len(w.IgnorePatterns) > 0 {
+		m["ignore_patterns"] = append([]string(nil), w.IgnorePatterns...)
+	}
+	if w.StartCommand != "" {
+		m["start_command"] = w.StartCommand
+	}
+	return m
+}
+
+// EffectivePort 返回生效的服务监听端口。
+func (w WorkflowSpec) EffectivePort() int {
+	if w.ServicePort > 0 {
+		return w.ServicePort
+	}
+	if w.Port > 0 {
+		return w.Port
+	}
+	return 8000
+}
+
+// ModelSpec 表示内置模型目录中的单条完整声明式模型定义。
+type ModelSpec struct {
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	Category        Category     `json:"category"`
+	Description     string       `json:"description"`
+	DefaultGPU      string       `json:"default_gpu"`
+	EstimatedVRAMGB float64      `json:"estimated_vram_gb"`
+	EstimatedDiskGB float64      `json:"estimated_disk_gb"`
+	ModelRepo       string       `json:"model_repo"`
+	LicenseName     string       `json:"license_name"`
+	ParamsB         float64      `json:"params_b"`
+	DefaultQuant    string       `json:"default_quant"`
+	ReleaseLabel    string       `json:"release_label"`
+	SourceURL       string       `json:"source_url"`
+	SupportsTuning  bool         `json:"supports_tuning"`
+	MinFrames       int          `json:"min_frames,omitempty"`
+	HasAudio        bool         `json:"has_audio,omitempty"`
+	Workflow        WorkflowSpec `json:"workflow"`
+	ExtractedParams []ParamSpec  `json:"extracted_params"`
+}
+
+// NormalizeDeclaredProtocol 将声明式工作流中的协议别名归一化为标准网关协议常量。
+func NormalizeDeclaredProtocol(raw string) Protocol {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(ProtocolAudioTranscriptions), "openai-transcription", "openai-audio-transcriptions", "asr":
+		return ProtocolAudioTranscriptions
+	case string(ProtocolAudioSpeech), "openai-tts":
+		return ProtocolAudioSpeech
+	case string(ProtocolAudio):
+		return ProtocolAudio
+	case string(ProtocolImage):
+		return ProtocolImage
+	case string(ProtocolVideo):
+		return ProtocolVideo
+	case string(ProtocolChat):
+		return ProtocolChat
+	default:
+		return ""
+	}
+}
+
+// Protocol 根据显式声明协议、引擎与分类推导该模型对应的统一网关推理协议。
+func (m ModelSpec) Protocol() Protocol {
+	if declared := NormalizeDeclaredProtocol(m.Workflow.GatewayProtocol); declared != "" {
+		return declared
+	}
+	return ResolveProtocol(string(m.Category), m.Workflow.Engine)
+}
+
+// WorkflowJSON 将工作流序列化为紧凑 JSON 字符串用于落库。
+func (m ModelSpec) WorkflowJSON() (string, error) {
+	raw, err := json.Marshal(m.Workflow.ToMap())
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ExtractedParamsJSON 将可调参数定义序列化为紧凑 JSON 字符串用于落库。
+func (m ModelSpec) ExtractedParamsJSON() (string, error) {
+	params := m.ExtractedParams
+	if params == nil {
+		params = []ParamSpec{}
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ResolveProtocol 根据分类与引擎标识统一推导网关协议。
+func ResolveProtocol(category, engine string) Protocol {
+	eng := strings.ToLower(strings.TrimSpace(engine))
+	cat := strings.ToLower(strings.TrimSpace(category))
+	switch eng {
+	case string(EngineDiffusersImage):
+		return ProtocolImage
+	case string(EngineDiffusersVideo), "video-diffusers":
+		return ProtocolVideo
+	case string(EngineTTSServer), string(EngineAudioServer), "audio":
+		return ProtocolAudio
+	}
+	switch cat {
+	case string(CategoryImage):
+		return ProtocolImage
+	case string(CategoryVideo):
+		return ProtocolVideo
+	case string(CategoryAudio):
+		return ProtocolAudio
+	default:
+		return ProtocolChat
+	}
+}
+
+// SupportsTuningProtocol 返回全模态核心协议是否开放免重启运行期调优或统一网关托管能力。
+func SupportsTuningProtocol(proto Protocol) bool {
+	switch proto {
+	case ProtocolChat, ProtocolImage, ProtocolVideo, ProtocolAudio, ProtocolAudioSpeech, ProtocolAudioTranscriptions:
+		return true
+	default:
+		return false
+	}
+}
+
+// Catalog 持有启动期校验完成的只读全量内置模型目录与索引。
+type Catalog struct {
+	models []ModelSpec
+	byID   map[string]int
+}
+
+// All 返回按清单顺序排列的全部内置模型副本。
+func (c *Catalog) All() []ModelSpec {
+	out := make([]ModelSpec, len(c.models))
+	copy(out, c.models)
+	return out
+}
+
+// Len 返回内置模型总数。
+func (c *Catalog) Len() int {
+	return len(c.models)
+}
+
+// Get 按唯一模型配方编号查找内置模型。
+func (c *Catalog) Get(id string) (ModelSpec, bool) {
+	idx, ok := c.byID[strings.TrimSpace(id)]
+	if !ok {
+		return ModelSpec{}, false
+	}
+	return c.models[idx], true
+}
+
+// ByCategory 按分类筛选内置模型；传入空串或 all 返回全部。
+func (c *Catalog) ByCategory(category string) []ModelSpec {
+	cat := strings.ToLower(strings.TrimSpace(category))
+	if cat == "" || cat == "all" {
+		return c.All()
+	}
+	out := make([]ModelSpec, 0, len(c.models))
+	for _, m := range c.models {
+		if strings.ToLower(string(m.Category)) == cat {
+			out = append(out, m)
+		}
+	}
+	return out
+}

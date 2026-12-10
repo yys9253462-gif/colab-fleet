@@ -1,0 +1,571 @@
+// 本文件实现多账号多区域并发抢卡核心状态机：显存防降级拦截、首胜即取消其余协程并释放重复卡。
+package racer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+)
+
+type candidateAccount struct {
+	id            string
+	alias         string
+	tier          string
+	role          string
+	status        string
+	cuBalance     float64
+	cooldownUntil string
+	managedCLI    bool
+}
+
+type probeOutcome struct {
+	target DispatchTarget
+	res    *AllocateResult
+	err    error
+}
+
+type winnerEntry struct {
+	account candidateAccount
+	res     *AllocateResult
+}
+
+func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartRacerRequest, regionCodes []string, actor string) {
+	defer s.unregisterActiveTask(taskID)
+
+	dPool := newDialerPool()
+	defer dPool.closeAll()
+
+	mode := string(s.effectiveMode(taskCtx))
+	priorities := req.GPUPriority
+	if len(priorities) == 0 {
+		priorities = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
+	}
+	untilSuccess := req.MaxAttempts == 0
+	interval := time.Duration(req.IntervalSeconds * float64(time.Second))
+	// 实机 live 模式强制轮询间隔不低于 1 秒以防高频探测触发谷歌风控封号；仅演练模式允许下探至 50ms 加速演示与单测。
+	minInterval := 50 * time.Millisecond
+	if mode == string(core.ModeLive) {
+		minInterval = time.Second
+	}
+	if interval < minInterval {
+		interval = minInterval
+	}
+	includeDirect := true
+	if req.IncludeDirectRegion != nil {
+		includeDirect = *req.IncludeDirectRegion
+	}
+	autoKeepAlive := true
+	if req.AutoKeepAlive != nil {
+		autoKeepAlive = *req.AutoKeepAlive
+	}
+	kaInterval := req.KeepAliveIntervalSec
+	if kaInterval < 60 || kaInterval > 1800 {
+		kaInterval = s.resolveDefaultKeepAliveInterval(taskCtx)
+	}
+	concurrency := req.RegionProbeConcurrency
+	if concurrency < 1 {
+		concurrency = 3
+	}
+	if concurrency > 6 {
+		concurrency = 6
+	}
+
+	var (
+		logs               []RacerLogEntry
+		cancelledPeers     int
+		releasedDuplicates int
+		downgradeRejects   int
+		cooldownSkips      int
+		trippedProxyNodes  = make(map[string]struct{})
+		regionCursor       = 0
+	)
+
+	appendLog := func(entry RacerLogEntry) {
+		logs = append(logs, entry)
+		if len(logs) > MaxTaskLogEntries {
+			logs = logs[len(logs)-MaxTaskLogEntries:]
+		}
+	}
+
+	emitWithCtx := func(pubCtx context.Context, evType, msg, accID, nodeID, region string, attempt int) {
+		entry := s.publishEvent(pubCtx, RacerLogEntry{
+			Type:      evType,
+			TaskID:    taskID,
+			AccountID: accID,
+			NodeID:    nodeID,
+			Region:    region,
+			Attempt:   attempt,
+			Message:   msg,
+		})
+		appendLog(entry)
+	}
+	emit := func(evType, msg, accID, nodeID, region string, attempt int) {
+		emitWithCtx(taskCtx, evType, msg, accID, nodeID, region, attempt)
+	}
+	emitFinal := func(evType, msg, accID, nodeID, region string, attempt int) {
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(taskCtx), 3*time.Second)
+		defer cancel()
+		emitWithCtx(pubCtx, evType, msg, accID, nodeID, region, attempt)
+	}
+
+	slots := s.resolveRegionSlots(taskCtx, req.MultiRegionEnabled, regionCodes, includeDirect)
+	dPool.registerSlotClosers(slots)
+	multiRegionActive := req.MultiRegionEnabled && len(slots) > 0
+
+	modeText := "实机"
+	if strings.EqualFold(mode, string(core.ModeSimulation)) {
+		modeText = "演练"
+	}
+	multiRegionText := "关闭"
+	if multiRegionActive {
+		multiRegionText = "开启"
+	}
+	minVRAMPart := ""
+	if req.MinVRAMGB > 0 {
+		minVRAMPart = fmt.Sprintf("，最低显存：%.0fGB", req.MinVRAMGB)
+	}
+	emit("task_started",
+		fmt.Sprintf("启动多账号并发抢卡任务「%s」（模式：%s，显卡优先级：%s%s，多区域：%s）",
+			req.Name, modeText, strings.Join(priorities, " > "), minVRAMPart, multiRegionText),
+		"", "", "", 0)
+	s.persistTaskState(context.Background(), taskID, "running", logs, nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, "")
+
+	var winner *winnerEntry
+	attempt := 0
+	finalStatus := "failed"
+	var cleanupWarning string
+	releaseAllocated := func(accID string, result *AllocateResult) bool {
+		verified, err := s.releaseWithGuard(taskCtx, ReleaseRequest{
+			AccountID: accID, RuntimeID: result.RuntimeID, ColabEndpoint: result.ColabEndpoint,
+			EndpointURL: result.EndpointURL, CLISessionName: result.CLISessionName, EnforceDoubleCheck: true, Mode: mode,
+		})
+		if !verified || err != nil {
+			untilSuccess = false
+			req.MaxAttempts = attempt
+			cleanupWarning = fmt.Sprintf("Google 尚未确认释放运行时 %s，请同步该账号后核对。", result.ColabEndpoint)
+			emitFinal("release_unconfirmed", cleanupWarning, accID, result.ColabEndpoint, result.AllocatedRegion, attempt)
+			return false
+		}
+		return true
+	}
+
+	// 每个账号连续"全部区域都返回 503"的轮数：达到阈值时给出一次明确原因提示，
+	// 避免日志里只有一长串同样的 503 而看不出是新号未接受服务条款还是真没库存。
+	probedAccounts := make(map[string]bool) // 本任务实际发起过分配请求的账号，任务结束后做兜底核对
+	noCapacityStreak := make(map[string]int)
+	noCapacityHinted := make(map[string]bool)
+
+	for untilSuccess || attempt < req.MaxAttempts {
+		if taskCtx.Err() != nil {
+			finalStatus = "cancelled"
+			break
+		}
+		var storedStatus string
+		if err := s.store.SQL.QueryRowContext(taskCtx, "SELECT status FROM racer_tasks WHERE id=?", taskID).Scan(&storedStatus); err != nil {
+			if taskCtx.Err() != nil {
+				finalStatus = "cancelled"
+			} else {
+				emitFinal("task_failed", "读取申请任务状态失败。", "", "", "", attempt)
+			}
+			break
+		}
+		if storedStatus == "cancelled" {
+			finalStatus = "cancelled"
+			break
+		}
+		attempt++
+
+		eligible, coolingCount, loadErr := s.loadEligibleAccounts(taskCtx, req.AccountIDs, &cooldownSkips, emit, attempt)
+		if loadErr != nil {
+			emit("task_failed", "加载候选算力账号异常："+FormatProbeErrorCN(loadErr.Error()), "", "", "", attempt)
+			break
+		}
+		if len(eligible) == 0 {
+			if coolingCount > 0 && (untilSuccess || attempt < req.MaxAttempts) {
+				emit("round_waiting", fmt.Sprintf("第 %d 轮：暂无立即可探测账号（%d 个处于限流冷却），等待下一轮", attempt, coolingCount), "", "", "", attempt)
+				if !sleepWithCancel(taskCtx, interval) {
+					finalStatus = "cancelled"
+					break
+				}
+				continue
+			}
+			emit("task_failed", "所有候选账号均不可用（冻结、零余额、纯存储或冷却未恢复），抢卡终止", "", "", "", attempt)
+			break
+		}
+
+		var targets []DispatchTarget
+		if multiRegionActive {
+			targets, regionCursor = PlanRegionDispatch(eligible, slots, concurrency, regionCursor, trippedProxyNodes)
+		}
+		if len(targets) == 0 {
+			for _, acc := range eligible {
+				targets = append(targets, DispatchTarget{Account: acc})
+			}
+		}
+
+		routeSummaries := make([]string, 0, min(len(targets), 4))
+		for i, tg := range targets {
+			if i >= 4 {
+				routeSummaries = append(routeSummaries, fmt.Sprintf("等共 %d 路", len(targets)))
+				break
+			}
+			channel := "服务器直连"
+			if tg.Slot != nil && !tg.Slot.IsDirect {
+				channel = tg.Slot.DisplayLabel()
+			}
+			routeSummaries = append(routeSummaries, fmt.Sprintf("%s·%s", tg.Account.alias, channel))
+		}
+		emit("probe", fmt.Sprintf("第 %d 轮：同时派发 %d 路并发探测协程（%s → %s）", attempt, len(targets), strings.Join(routeSummaries, " / "), priorities[0]), "", "", "", attempt)
+
+		roundCtx, roundCancel := context.WithCancel(taskCtx)
+		outcomeCh := make(chan probeOutcome, len(targets)*3+4)
+		var wg sync.WaitGroup
+		usedBySlotAcc := make(map[string]map[string]struct{})
+
+		launchTarget := func(target DispatchTarget) {
+			probedAccounts[target.Account.id] = true
+			if target.Slot != nil && target.Candidate != nil {
+				key := target.Account.id + "|" + target.Slot.RegionCode
+				if usedBySlotAcc[key] == nil {
+					usedBySlotAcc[key] = make(map[string]struct{})
+				}
+				usedBySlotAcc[key][target.Candidate.NodeID] = struct{}{}
+			}
+			wg.Add(1)
+			go func(tg DispatchTarget) {
+				defer wg.Done()
+				dial, dialErr := dPool.acquireDial(roundCtx, tg.Candidate)
+				if dialErr != nil {
+					outcomeCh <- probeOutcome{target: tg, err: dialErr}
+					return
+				}
+				allocReq := AllocateRequest{
+					AccountID:      tg.Account.id,
+					AccountAlias:   tg.Account.alias,
+					AccountTier:    tg.Account.tier,
+					GPUPriority:    priorities,
+					MinVRAMGB:      req.MinVRAMGB,
+					AttemptIndex:   attempt,
+					CLIBackoffMode: req.CLIBackoffMode,
+					Mode:           mode,
+				}
+				if tg.Slot != nil {
+					allocReq.RegionCode = tg.Slot.RegionCode
+					allocReq.RegionLabel = tg.Slot.DisplayLabel()
+					allocReq.IsDirect = tg.Slot.IsDirect
+				}
+				if tg.Candidate != nil {
+					allocReq.CandidateID = tg.Candidate.NodeID
+					allocReq.DialContext = dial
+				}
+				res, err := s.allocator.Allocate(roundCtx, allocReq)
+				outcomeCh <- probeOutcome{target: tg, res: res, err: err}
+			}(target)
+		}
+
+		for _, tg := range targets {
+			launchTarget(tg)
+		}
+
+		var qualified []winnerEntry
+		remaining := len(targets)
+		roundNoCapacity := make(map[string]bool) // 账号 -> 本轮是否全部为 503
+		roundAlias := make(map[string]string)
+		type allocationKey struct{ accountID, endpoint string }
+		acknowledged := make(map[allocationKey]bool)
+		roundCancelled := false
+
+		for remaining > 0 {
+			out := <-outcomeCh
+			remaining--
+
+			regionLabel := ""
+			if out.target.Slot != nil {
+				regionLabel = out.target.Slot.DisplayLabel()
+			}
+
+			if out.target.Account.id != "" {
+				roundAlias[out.target.Account.id] = out.target.Account.alias
+				isNoCap := out.err != nil && isNoCapacityErr(out.err)
+				if prev, seen := roundNoCapacity[out.target.Account.id]; !seen {
+					roundNoCapacity[out.target.Account.id] = isNoCap
+				} else {
+					roundNoCapacity[out.target.Account.id] = prev && isNoCap
+				}
+			}
+			if out.err != nil {
+				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
+					// The provider may still be provisioning a billable runtime. Do not
+					// start another attempt until the original ID has been reconciled.
+					untilSuccess = false
+					req.MaxAttempts = attempt
+					cleanupWarning = out.err.Error()
+					emitFinal("release_unconfirmed", cleanupWarning, out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				if errors.Is(out.err, context.Canceled) {
+					if roundCancelled || taskCtx.Err() != nil {
+						cancelledPeers++
+						continue
+					}
+					emit("probe_error", fmt.Sprintf("账号「%s」探测被提前中断：%s",
+						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
+						out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				if errors.Is(out.err, context.DeadlineExceeded) {
+					if roundCancelled || taskCtx.Err() != nil {
+						cancelledPeers++
+						continue
+					}
+					if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+						trippedProxyNodes[out.target.Candidate.NodeID] = struct{}{}
+						if out.target.Slot != nil {
+							usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
+							if backup := pickCandidateFromSlot(*out.target.Slot, trippedProxyNodes, usedBySlotAcc[usedKey]); backup != nil {
+								emit("region_failover",
+									fmt.Sprintf("区域 %s 代理「%s」请求超时，已熔断并立即热切同国备胎「%s」",
+										regionLabel, out.target.Candidate.NodeName, backup.NodeName),
+									out.target.Account.id, "", regionLabel, attempt)
+								nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
+								remaining++
+								launchTarget(nextTarget)
+								continue
+							}
+						}
+						emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」探测超时已任务内熔断",
+							regionLabel, out.target.Candidate.NodeName),
+							out.target.Account.id, "", regionLabel, attempt)
+						continue
+					}
+					emit("probe_error", fmt.Sprintf("账号「%s」单路探测超时（将自动继续下一轮或轮换区域）",
+						out.target.Account.alias),
+						out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				var rlErr *RateLimitError
+				if errors.As(out.err, &rlErr) {
+					cooldownSkips++
+					s.markAccountCooldown(context.Background(), out.target.Account.id, rlErr.CooldownSeconds)
+					emit("rate_limited", fmt.Sprintf("账号「%s」触发限流（HTTP %d），已独立冷却隔离 %d 秒",
+						out.target.Account.alias, rlErr.StatusCode, rlErr.CooldownSeconds),
+						out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				var proxyErr *ProxyRouteError
+				if errors.As(out.err, &proxyErr) && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+					trippedProxyNodes[out.target.Candidate.NodeID] = struct{}{}
+					if !roundCancelled && out.target.Slot != nil {
+						usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
+						if backup := pickCandidateFromSlot(*out.target.Slot, trippedProxyNodes, usedBySlotAcc[usedKey]); backup != nil {
+							emit("region_failover",
+								fmt.Sprintf("区域 %s 代理「%s」异常（%s），已熔断并立即热切同国备胎「%s」",
+									regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN(proxyErr.Error()), backup.NodeName),
+								out.target.Account.id, "", regionLabel, attempt)
+							nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
+							remaining++
+							launchTarget(nextTarget)
+							continue
+						}
+					}
+					// 该国只有这一个代理节点时，下一轮仍会重试它（见 pickCandidateFromSlot），提示里如实说明。
+					tripNote := "已在本任务内熔断"
+					if out.target.Slot != nil && len(out.target.Slot.Candidates) <= 1 {
+						tripNote = "该地区无备用节点，下一轮将重试"
+					}
+					emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」本轮连接失败（%s）：%s",
+						regionLabel, out.target.Candidate.NodeName, tripNote, FormatProbeErrorCN(proxyErr.Error())),
+						out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
+					out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
+					out.target.Account.id, "", regionLabel, attempt)
+				continue
+			}
+
+			if out.res == nil {
+				continue
+			}
+			// Only the account and endpoint acknowledged by this allocation can
+			// be claimed or released. Parallel probes can report the same handle.
+			key := allocationKey{out.res.AccountID, strings.TrimSpace(out.res.ColabEndpoint)}
+			if key.accountID != out.target.Account.id || key.endpoint == "" {
+				untilSuccess = false
+				req.MaxAttempts = attempt
+				cleanupWarning = "Google 返回的分配结果缺少可核对的账号或运行时标识。请同步该账号后检查。"
+				emitFinal("release_unconfirmed", cleanupWarning, out.target.Account.id, "", regionLabel, attempt)
+				continue
+			}
+			if acknowledged[key] {
+				continue
+			}
+			acknowledged[key] = true
+			if regionLabel != "" && out.res.AllocatedRegion == "" {
+				out.res.AllocatedRegion = regionLabel
+			}
+			if taskCtx.Err() != nil {
+				if releaseAllocated(out.target.Account.id, out.res) {
+					emitFinal("cancelled_runtime_released", "已确认释放取消时刚创建的运行时。", out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
+				}
+				continue
+			}
+
+			if req.MinVRAMGB > 0 && out.res.VerifiedVRAMGB < req.MinVRAMGB {
+				downgradeRejects++
+				if !releaseAllocated(out.target.Account.id, out.res) {
+					continue
+				}
+				emit("downgrade_rejected",
+					fmt.Sprintf("账号「%s」分配到 %s（实测显存 %.1fGB）低于下限 %.1fGB，已拦截并自动释放",
+						out.target.Account.alias, out.res.GPUType, out.res.VerifiedVRAMGB, req.MinVRAMGB),
+					out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
+				continue
+			}
+
+			if roundCancelled {
+				if !releaseAllocated(out.target.Account.id, out.res) {
+					continue
+				}
+				releasedDuplicates++
+				emit("duplicate_released",
+					fmt.Sprintf("取消边界捕获账号「%s」多余显卡 %s，已自动二次复核释放防双扣费",
+						out.target.Account.alias, out.res.GPUType),
+					out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
+				continue
+			}
+
+			qualified = append(qualified, winnerEntry{account: out.target.Account, res: out.res})
+			roundCancelled = true
+			roundCancel()
+		}
+
+		wg.Wait()
+		roundCancel()
+
+		for accID, allNoCap := range roundNoCapacity {
+			if !allNoCap {
+				noCapacityStreak[accID] = 0
+				continue
+			}
+			noCapacityStreak[accID]++
+			if noCapacityStreak[accID] >= noCapacityHintRounds && !noCapacityHinted[accID] {
+				noCapacityHinted[accID] = true
+				emit("no_capacity_hint", fmt.Sprintf(
+					"账号「%s」已连续 %d 轮在所有区域都收到谷歌 503（%s 无空闲库存）。如果是新绑定或首次用于抢卡的 Colab 账号，"+
+						"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元；否则就是该显卡当前确实无库存，"+
+						"任务会继续重试，也可以在显卡优先级里加入 A100/L4 等其他档位提高成功率。",
+					roundAlias[accID], noCapacityStreak[accID], priorities[0]), accID, "", "", attempt)
+			}
+		}
+
+		if len(qualified) > 0 {
+			sort.Slice(qualified, func(i, j int) bool {
+				return rankAllocation(qualified[i].res, priorities) < rankAllocation(qualified[j].res, priorities)
+			})
+			chosen := qualified[0]
+			winner = &chosen
+			for _, dup := range qualified[1:] {
+				if !releaseAllocated(dup.account.id, dup.res) {
+					continue
+				}
+				releasedDuplicates++
+				emit("duplicate_released",
+					fmt.Sprintf("同轮并发多余显卡 %s 已自动释放，保留最优显卡 %s", dup.res.GPUType, chosen.res.GPUType),
+					dup.account.id, dup.res.ColabEndpoint, dup.res.AllocatedRegion, attempt)
+			}
+			if cancelledPeers > 0 {
+				emit("peer_cancelled", fmt.Sprintf("已有达标显卡胜出，已立刻取消 %d 个在途并发探测协程", cancelledPeers), "", "", "", attempt)
+			}
+			finalStatus = "succeeded"
+			break
+		}
+
+		if taskCtx.Err() != nil {
+			finalStatus = "cancelled"
+			break
+		}
+		if untilSuccess || attempt < req.MaxAttempts {
+			if !sleepWithCancel(taskCtx, interval) {
+				finalStatus = "cancelled"
+				break
+			}
+		}
+	}
+
+	nowISO := core.UTCNowISO()
+	if winner != nil && finalStatus == "succeeded" {
+		saveCtx := context.Background()
+		if winner.res.PublicV1Beta || winner.res.ManagedCLI {
+			saveCtx = taskCtx
+		}
+		nodeID, saveErr := s.persistWinnerNode(saveCtx, taskID, winner, req, autoKeepAlive, kaInterval, nowISO)
+		if saveErr != nil {
+			finalStatus = "failed"
+			if errors.Is(saveErr, context.Canceled) || saveCtx.Err() != nil {
+				finalStatus = "cancelled"
+			}
+			message := "显卡未入池，已释放云端运行时。" + FormatProbeErrorCN(saveErr.Error())
+			if !releaseAllocated(winner.account.id, winner.res) {
+				message = cleanupWarning
+			}
+			emitFinal("task_"+finalStatus, message, winner.account.id, winner.res.ColabEndpoint, winner.res.AllocatedRegion, attempt)
+			winner = nil
+		} else {
+			winner.res.RuntimeID = nodeID
+			regionDisplay := strings.TrimSpace(winner.res.AllocatedRegion)
+			if regionDisplay == "" {
+				regionDisplay = "本机直连"
+			}
+			emitFinal("winner_locked",
+				fmt.Sprintf("第 %d 轮抢卡成功！账号「%s」锁定 %s（%.1fGB，区域：%s）",
+					attempt, winner.account.alias, winner.res.GPUType, winner.res.VerifiedVRAMGB, regionDisplay),
+				winner.account.id, nodeID, regionDisplay, attempt)
+		}
+	} else if finalStatus == "cancelled" {
+		emitFinal("task_cancelled", fmt.Sprintf("抢卡任务「%s」已停止。%s", req.Name, cleanupWarning), "", "", "", attempt)
+	} else if cleanupWarning != "" {
+		emitFinal("task_failed", cleanupWarning, "", "", "", attempt)
+	} else {
+		emitFinal("task_failed", fmt.Sprintf("抢卡任务「%s」完成 %d 轮探测后暂未抢到达标显卡", req.Name, attempt), "", "", "", attempt)
+	}
+
+	s.persistTaskState(context.Background(), taskID, finalStatus, logs, winner, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, nowISO)
+	if mode == string(core.ModeLive) && len(probedAccounts) > 0 {
+		s.mu.RLock()
+		hook := s.onTaskFinished
+		s.mu.RUnlock()
+		if hook != nil {
+			ids := make([]string, 0, len(probedAccounts))
+			for id := range probedAccounts {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			// 兜底：任何一路"已在谷歌侧建出但本站没锁住"的运行时，都会在这里被发现并纳管为正常卡，不会悄悄计费。
+			go hook(ids)
+		}
+	}
+	s.writeAudit(context.Background(), actor, "racer."+finalStatus, taskID, finalStatus,
+		fmt.Sprintf("抢卡任务「%s」结束（状态：%s，轮次：%d，取消并发：%d，释放重复：%d，降级拦截：%d）",
+			req.Name, finalStatus, attempt, cancelledPeers, releasedDuplicates, downgradeRejects), nowISO)
+
+}
+
+// noCapacityHintRounds 连续多少轮全部 503 后提示可能原因。
+const noCapacityHintRounds = 3
+
+// isNoCapacityErr 判断探测错误是否为谷歌机房无空闲资源（HTTP 502/503/504）。
+func isNoCapacityErr(err error) bool {
+	if errors.Is(err, colab.ErrNoCapacity) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "503") || strings.Contains(lower, "service unavailable")
+}

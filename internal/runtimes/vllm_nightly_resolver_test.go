@@ -1,0 +1,260 @@
+// 包 runtimes 的 vLLM 夜间版精确轮子解析与 PEP 440 版本倒挂修复专项单元测试。
+package runtimes
+
+import (
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// TestVLLMNightlyWheelResolverAndCooperativeSelfHeal 验证直链强装、域名白名单、版本打印、tiktoken 兜底与协同复检逻辑。
+func TestVLLMNightlyWheelResolverAndCooperativeSelfHeal(t *testing.T) {
+	script, err := RenderVLLMLauncher(VLLMParams{
+		ModelID:       "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+		Port:          8000,
+		MaxModelLen:   131072,
+		SelectedQuant: "bf16",
+	})
+	if err != nil {
+		t.Fatalf("渲染 vLLM 启动脚本失败：%v", err)
+	}
+	if strings.ContainsRune(script, '\r') {
+		t.Fatal("渲染后的 vLLM 启动脚本包含非法 CR 回车字节（必须为纯 LF）")
+	}
+
+	// 1. 核验脚本关键契约锚点：直链强装、pip 降级、版本打印、tiktoken 兜底、transformers 协同升级与二次原生复检
+	requiredAnchors := []string{
+		"__NEXUS_NIGHTLY_WHL_RESOLVE__",
+		"https://wheels.vllm.ai/nightly/vllm/",
+		"--reinstall-package vllm \"$NEXUS_NIGHTLY_WHL_URL\"",
+		"--force-reinstall --no-deps \"$NEXUS_NIGHTLY_WHL_URL\"",
+		`__nexus_print_vllm_versions "升级前"`,
+		`__nexus_print_vllm_versions "升级后"`,
+		`__nexus_print_vllm_versions "transformers协同升级后"`,
+		"import tiktoken",
+		"__nexus_run_uv_pip tiktoken",
+		"__nexus_run_uv_pip --no-deps -U transformers",
+		`NEXUS_VLLM_EXTRA_ARGS=""`,
+		`NEXUS_VLLM_EXTRA_ARGS="--model-impl transformers"`,
+		"https://wheels.vllm.ai/*.whl",
+	}
+	for _, anchor := range requiredAnchors {
+		if !strings.Contains(script, anchor) {
+			t.Errorf("vLLM 启动脚本缺少关键防回归锚点：%s", anchor)
+		}
+	}
+
+	// 校验复检通过后保持原生启动、仅复检非零才回退 --model-impl transformers 的顺序关系
+	recheckIdx := strings.Index(script, `if [ "$NEXUS_RECHECK_RC" -eq 10 ]; then`)
+	nativeIdx := strings.Index(script, `if [ "$NEXUS_RECHECK_RC" -eq 0 ]; then`)
+	fallbackIdx := strings.Index(script, `NEXUS_VLLM_EXTRA_ARGS="--model-impl transformers"`)
+	if recheckIdx < 0 || nativeIdx <= recheckIdx || fallbackIdx <= nativeIdx {
+		t.Fatalf("阶段 B 协同升级与二次复检顺序异常：recheck=%d native=%d fallback=%d", recheckIdx, nativeIdx, fallbackIdx)
+	}
+
+	// 2. 使用本机真实 Python 解释器抽取并实跑内嵌的 __NEXUS_NIGHTLY_WHL_RESOLVE__ 解析块
+	py, err := exec.LookPath("python")
+	if err != nil {
+		py, err = exec.LookPath("python3")
+	}
+	if err != nil {
+		t.Skip("当前环境未找到 Python 解释器，跳过脚本实跑校验")
+	}
+
+	pyTestDriver := `
+import ast, sys
+
+script = sys.stdin.read()
+marker = "__NEXUS_NIGHTLY_WHL_RESOLVE__"
+start = script.index("<<'" + marker + "'")
+body_start = script.index("\n", start) + 1
+body_end = script.index("\n" + marker + "\n", body_start)
+body = script[body_start:body_end]
+
+# 先做语法树完整性校验
+ast.parse(body)
+
+ns = {"__name__": "nexus_nightly_test"}
+exec(compile(body, "vllm_nightly_resolver.py", "exec"), ns)
+resolve = ns["resolve_nightly_wheel"]
+
+# 场景一：真实 PEP 503 夜间索引 HTML，包含相对路径 ../../<sha>/... 与多架构/多版本/带 #sha256 锚点，
+# 同时混入高版本号的外域/非HTTPS/带query/命令注入恶意链接，检验全部被安全过滤并精准选中官方轮子
+sample_html = """<!DOCTYPE html>
+<html><body>
+  <a href="https://evil.example/vllm-9.9.9.dev999-cp38-abi3-manylinux_2_31_x86_64.whl">外域高版本投毒</a>
+  <a href="https://wheels.vllm.ai.evil.com/vllm-9.9.9.dev999-cp38-abi3-manylinux_2_31_x86_64.whl">域名后缀伪装</a>
+  <a href="//evil.example/vllm-9.9.9.dev999-cp38-abi3-manylinux_2_31_x86_64.whl">协议相对外域</a>
+  <a href="http://wheels.vllm.ai/6a80b7463/vllm-9.9.9.dev999-cp38-abi3-manylinux_2_31_x86_64.whl">明文HTTP降级</a>
+  <a href="https://wheels.vllm.ai/6a80b7463/vllm-9.9.9.dev999-cp38-abi3-manylinux_2_31_x86_64.whl?evil=1">带查询参数</a>
+  <a href="https://wheels.vllm.ai/6a80b7463/vllm-9.9.9-cp38-abi3-manylinux_2_31_x86_64.whl;id">命令注入</a>
+  <a href="../../old000001/vllm-0.35.0rc1.dev695%2Bgold000001-cp38-abi3-manylinux_2_31_x86_64.whl">旧dev695</a>
+  <a href="../../6a80b7463/vllm-0.35.0rc1.dev696%2Bg6a80b7463-cp38-abi3-manylinux_2_31_x86_64.whl#sha256=deadbeef">最新x86_64</a>
+  <a href="../../6a80b7463/vllm-0.35.0rc1.dev696%2Bg6a80b7463-cp38-abi3-manylinux_2_31_aarch64.whl#sha256=cafebabe">最新aarch64</a>
+  <a href="../../6a80b7463/vllm-0.35.0rc1.dev700%2Bcpu-cp38-abi3-manylinux_2_31_x86_64.whl">CPU特殊轮子应降权</a>
+</body></html>"""
+
+got_x86 = resolve(sample_html, arch="x86_64", py_ver=(3, 12))
+want_x86 = "https://wheels.vllm.ai/6a80b7463/vllm-0.35.0rc1.dev696%2Bg6a80b7463-cp38-abi3-manylinux_2_31_x86_64.whl"
+assert got_x86 == want_x86, f"x86_64 解析错误：got={got_x86!r} want={want_x86!r}"
+
+got_arm = resolve(sample_html, arch="aarch64", py_ver=(3, 12))
+want_arm = "https://wheels.vllm.ai/6a80b7463/vllm-0.35.0rc1.dev696%2Bg6a80b7463-cp38-abi3-manylinux_2_31_aarch64.whl"
+assert got_arm == want_arm, f"aarch64 解析错误：got={got_arm!r} want={want_arm!r}"
+
+# 场景二：仅含当前 Python 精确 ABI 轮子时按 cp<主><次> 精准匹配并忽略其他 Python 版本
+exact_abi_html = """
+<a href="../../abc1234/vllm-0.35.0rc1.dev696%2Bgabc1234-cp311-cp311-manylinux_2_31_x86_64.whl">py311</a>
+<a href="../../abc1234/vllm-0.35.0rc1.dev696%2Bgabc1234-cp312-cp312-manylinux_2_31_x86_64.whl">py312</a>
+"""
+got_cp312 = resolve(exact_abi_html, arch="x86_64", py_ver=(3, 12))
+assert got_cp312.endswith("-cp312-cp312-manylinux_2_31_x86_64.whl"), f"cp312 精确匹配失败：{got_cp312!r}"
+
+# 场景三：纯恶意外域 HTML 必须彻底拒绝并返回空串
+malicious_only_html = """
+<a href="https://evil.example/vllm-0.35.0rc1.dev696-cp38-abi3-manylinux_2_31_x86_64.whl">外域</a>
+<a href="http://wheels.vllm.ai/6a80b7463/vllm-0.35.0rc1.dev696-cp38-abi3-manylinux_2_31_x86_64.whl">非HTTPS</a>
+<a href="https://wheels.vllm.ai/6a80b7463/not-a-wheel.tar.gz">非whl</a>
+<a href="https://wheels.vllm.ai/6a80b7463/vllm-0.35.0rc1.dev696-cp38-abi3-manylinux_2_31_x86_64.whl?x=1">带query</a>
+"""
+got_bad = resolve(malicious_only_html, arch="x86_64", py_ver=(3, 12))
+assert got_bad == "", f"纯恶意索引必须返回空串，实际={got_bad!r}"
+
+# 场景四：抽取并实跑 __nexus_print_vllm_versions 内联脚本，确保兼容任意 Python 3.8~3.14 无语法错误
+v_start = script.index("__nexus_print_vllm_versions()")
+v_q1 = script.index("python3 -c '", v_start) + len("python3 -c '")
+v_q2 = script.index("' \"$1\"", v_q1)
+ver_snippet = script[v_q1:v_q2]
+ast.parse(ver_snippet)
+old_argv = sys.argv
+try:
+    sys.argv = ["ver_check", "升级前"]
+    exec(compile(ver_snippet, "vllm_version_snapshot.py", "exec"), {})
+finally:
+    sys.argv = old_argv
+
+print("NIGHTLY_RESOLVER_PY_OK")
+`
+
+	cmd := exec.Command(py, "-X", "utf8", "-c", pyTestDriver)
+	cmd.Stdin = strings.NewReader(script)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("真实 Python 解释器执行夜间版轮子解析校验失败：%v\n输出：\n%s", runErr, string(out))
+	}
+	if !strings.Contains(string(out), "[版本快照] 升级前：vllm=") || !strings.Contains(string(out), "NIGHTLY_RESOLVER_PY_OK") {
+		t.Fatalf("未观察到版本快照与 Python 校验成功标记，实际输出：%s", string(out))
+	}
+}
+
+// TestVLLMSpeedupFlashInferHFTransferFrontierOneShotAndStageTiming 验证四项极速部署优化与阶段耗时输出。
+func TestVLLMSpeedupFlashInferHFTransferFrontierOneShotAndStageTiming(t *testing.T) {
+	script, err := RenderVLLMLauncher(VLLMParams{
+		ModelID:       "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+		Port:          8000,
+		MaxModelLen:   131072,
+		SelectedQuant: "bf16",
+	})
+	if err != nil {
+		t.Fatalf("渲染 vLLM 极速启动脚本失败：%v", err)
+	}
+
+	// 1. 核验动态 MAX_JOBS、FLASHINFER_NVCC_THREADS=2、flashinfer download-kernels、hf_transfer 装后激活、前沿直装与阶段耗时日志
+	required := []string{
+		"33554432",
+		"MAX_JOBS=12",
+		`FLASHINFER_NVCC_THREADS="${FLASHINFER_NVCC_THREADS:-2}"`,
+		"timeout 120 flashinfer download-kernels",
+		"--disable-flashinfer-autotune",
+		"__nexus_is_frontier_model",
+		`qwen[-_]?4|qwen[-_]?3\.8|step[-_]?5`,
+		"__nexus_install_nightly_vllm",
+		"__nexus_run_uv_pip hf_transfer",
+		`export HF_HUB_ENABLE_HF_TRANSFER="1"`,
+		"[阶段 1/4 安装与加速]",
+		"[阶段 2/4 架构自检与核函数预热]",
+		"[阶段 3/4 启动引擎拉取权重与加载显存]",
+		"[阶段耗时]",
+	}
+	for _, needle := range required {
+		if !strings.Contains(script, needle) {
+			t.Errorf("vLLM 极速启动脚本缺少关键提速锚点：%s", needle)
+		}
+	}
+
+	// 校验 hf_transfer 激活必须位于补装之后（避免原脚本在装前检查导致恒为 0 的缺陷）
+	installIdx := strings.Index(script, "__nexus_run_uv_pip hf_transfer")
+	enableIdx := strings.Index(script, `export HF_HUB_ENABLE_HF_TRANSFER="1"`)
+	if installIdx < 0 || enableIdx <= installIdx {
+		t.Fatalf("HF_HUB_ENABLE_HF_TRANSFER=1 必须在补装 hf_transfer 之后复查激活：install=%d enable=%d", installIdx, enableIdx)
+	}
+
+	// 2. 核验 GGUF 与多模态启动脚本也已具备 hf_transfer 补装与装后激活
+	llamaS, err := RenderLlamaLauncher(LlamaParams{ModelID: "unsloth/GLM-4.7-Flash-GGUF", Port: 8001})
+	if err != nil || !strings.Contains(llamaS, "uv pip install --system hf_transfer") {
+		t.Fatalf("llama_launcher.sh 缺少 hf_transfer 补装加速：err=%v", err)
+	}
+	mmS, err := RenderMultimodalLauncher(MultimodalParams{Modality: "image", ModelID: "black-forest-labs/FLUX.1-dev", Port: 8188})
+	if err != nil || !strings.Contains(mmS, `uv pip install --python "$NEXUS_MM_PY" hf_transfer`) {
+		t.Fatalf("multimodal_launcher.sh 缺少 hf_transfer 补装加速：err=%v", err)
+	}
+
+	// 3. 真实 Python 解释器实跑阶段 E __NEXUS_VLLM_PARSER_PROBE__，验证 --disable-flashinfer-autotune 对普通模型与 Qwen4 均精准自动附加且不重复
+	py, err := exec.LookPath("python")
+	if err != nil {
+		py, err = exec.LookPath("python3")
+	}
+	if err != nil {
+		t.Skip("当前环境未找到 Python 解释器，跳过阶段 E 实跑校验")
+	}
+
+	pyProbeDriver := `
+import io, os, subprocess, sys
+from contextlib import redirect_stdout
+
+script = sys.stdin.read()
+marker = "__NEXUS_VLLM_PARSER_PROBE__"
+start = script.index("<<'" + marker + "'")
+body_start = script.index("\n", start) + 1
+body_end = script.index("\n" + marker + "\n", body_start)
+body = script[body_start:body_end]
+
+class FakeHelp:
+    stdout = "--reasoning-parser {qwen4,qwen3} --enable-auto-tool-choice --tool-call-parser {qwen4,hermes} --enable-prefix-caching --disable-flashinfer-autotune"
+    stderr = ""
+
+subprocess.run = lambda *a, **kw: FakeHelp()
+
+def run_probe(model_id, extra=""):
+    os.environ["NEXUS_CHECK_MODEL_ID"] = model_id
+    os.environ["NEXUS_VLLM_EXTRA_ARGS"] = extra
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        exec(compile(body, "vllm_parser_probe.py", "exec"), {})
+    return buf.getvalue().strip()
+
+# 普通模型（无推理/工具解析器需求）也必须自动探测并附加 --disable-flashinfer-autotune
+out_plain = run_probe("meta-llama/Llama-3.1-8B-Instruct")
+assert "--disable-flashinfer-autotune" in out_plain, f"普通模型未附加 --disable-flashinfer-autotune：{out_plain!r}"
+
+# Qwen4 前沿模型同时获得解析器、前缀缓存与 --disable-flashinfer-autotune
+out_q4 = run_probe("OpenUncensored/Qwen4-35B-A3B-Uncensored")
+for flag in ("--reasoning-parser qwen4", "--tool-call-parser qwen4", "--enable-prefix-caching", "--disable-flashinfer-autotune"):
+    assert flag in out_q4, f"Qwen4 缺少预期参数 {flag}：{out_q4!r}"
+
+# 已显式指定时不重复追加
+out_dup = run_probe("meta-llama/Llama-3.1-8B-Instruct", "--disable-flashinfer-autotune")
+assert "--disable-flashinfer-autotune" not in out_dup, f"显式指定时不应重复追加：{out_dup!r}"
+
+print("SPEEDUP_PROBE_PY_OK")
+`
+	cmd := exec.Command(py, "-X", "utf8", "-c", pyProbeDriver)
+	cmd.Stdin = strings.NewReader(script)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("真实 Python 解释器实跑阶段 E 提速参数探测失败：%v\n输出：\n%s", runErr, string(out))
+	}
+	if !strings.Contains(string(out), "SPEEDUP_PROBE_PY_OK") {
+		t.Fatalf("未观察到阶段 E 提速实跑成功标记：%s", string(out))
+	}
+}

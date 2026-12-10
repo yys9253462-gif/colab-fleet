@@ -1,0 +1,18 @@
+# 星穹算力台二代 Caddy 自动 HTTPS 反向代理示例
+# 单机全能模式直接转发 127.0.0.1:8765；高并发分离模式可将 /v1/* 与 /mcp 分流至独立推理网关集群
+your-domain.example.com {
+    encode zstd gzip
+
+    # 大体积视频与音频推理接口、实时事件流及交互终端放宽缓冲与超时
+    @streaming path /v1/* /api/racer/stream /api/workbench/ws/* /api/workbench/*/terminal /mcp
+    reverse_proxy @streaming 127.0.0.1:8765 {
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+
+    reverse_proxy 127.0.0.1:8765 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}

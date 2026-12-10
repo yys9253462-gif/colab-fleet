@@ -1,0 +1,530 @@
+// 本文件实现脱敏系统配置快照导出与「先全量预校验后单事务原子恢复」逻辑（严禁泄露密文及覆写官方内置配方）。
+package ledger
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+var validRecipeCategories = map[string]struct{}{
+	"llm":        {},
+	"uncensored": {},
+	"image":      {},
+	"video":      {},
+	"audio":      {},
+	"notebook":   {},
+	"custom":     {},
+}
+
+// ExportBackup 导出严格脱敏的系统配置快照（绝不包含任何凭据、密码、私钥、令牌、口令哈希或密文）。
+func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBackupSnapshot, error) {
+	settingsView, err := s.GetSettings(ctx)
+	if err != nil {
+		return RedactedBackupSnapshot{}, err
+	}
+
+	privacyMask := settingsView.PrivacyMaskDefault
+	snap := RedactedBackupSnapshot{
+		SchemaVersion: "v2",
+		ExportedAt:    s.nowISO(),
+		Version:       core.Version,
+		Redacted:      true,
+		Settings: &BackupSettingsSection{
+			Mode:                            settingsView.Mode,
+			SiteTitle:                       settingsView.SiteTitle,
+			PrivacyMaskDefault:              &privacyMask,
+			DefaultProxyMasked:              settingsView.DefaultProxyMasked,
+			BillingReconcileIntervalSeconds: settingsView.BillingReconcileIntervalSeconds,
+			KeepAliveDefaultIntervalSeconds: settingsView.KeepAliveDefaultIntervalSeconds,
+			Webhooks:                        settingsView.Webhooks,
+		},
+	}
+
+	// 尚未设置网关策略时沿用与推理网关相同的默认值。
+	reader := s.store.Reader()
+	gw := BackupGatewayConfigSection{
+		RoutingStrategy:               "lowest_latency",
+		CircuitBreakerThreshold:       3,
+		CircuitBreakerCooldownSeconds: 60,
+		MaxRetries:                    2,
+		TimeoutSeconds:                300,
+	}
+	err = reader.QueryRowContext(ctx, `
+		SELECT routing_strategy, circuit_breaker_threshold, circuit_breaker_cooldown_seconds, max_retries, timeout_seconds
+		FROM gateway_config WHERE id = 1`,
+	).Scan(&gw.RoutingStrategy, &gw.CircuitBreakerThreshold, &gw.CircuitBreakerCooldownSeconds, &gw.MaxRetries, &gw.TimeoutSeconds)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RedactedBackupSnapshot{}, fmt.Errorf("读取网关策略失败: %w", err)
+	}
+	if normalized, ok := core.NormalizeRoutingStrategy(gw.RoutingStrategy); ok {
+		gw.RoutingStrategy = normalized
+	}
+	snap.GatewayConfig = &gw
+
+	snap.RacerPresets, err = readBackupItems(ctx, reader, `
+		SELECT id, name, description, gpu_tiers_json, min_vram_gb, COALESCE(account_ids_json, '[]'), poll_interval_seconds, max_rounds, continuous
+		FROM racer_presets ORDER BY updated_at DESC`, func(rows *sql.Rows, item *BackupPresetItem) error {
+		var tiersJSON, accountsJSON string
+		var continuous int
+		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &tiersJSON, &item.MinVRAMGB,
+			&accountsJSON, &item.PollIntervalSeconds, &item.MaxRounds, &continuous); err != nil {
+			return err
+		}
+		item.Continuous = continuous == 1
+		if err := json.Unmarshal([]byte(tiersJSON), &item.GPUTiers); err != nil {
+			return fmt.Errorf("解析显卡档位失败: %w", err)
+		}
+		if item.GPUTiers == nil {
+			item.GPUTiers = []string{}
+		}
+		if err := json.Unmarshal([]byte(accountsJSON), &item.AccountIDs); err != nil {
+			return fmt.Errorf("解析账号列表失败: %w", err)
+		}
+		if item.AccountIDs == nil {
+			item.AccountIDs = []string{}
+		}
+		return nil
+	})
+	if err != nil {
+		return RedactedBackupSnapshot{}, fmt.Errorf("读取抢卡预设失败: %w", err)
+	}
+
+	snap.WorkbenchSnippets, err = readBackupItems(ctx, reader, `
+		SELECT id, title, command, category, description FROM workbench_snippets ORDER BY updated_at DESC`,
+		func(rows *sql.Rows, item *BackupSnippetItem) error {
+			return rows.Scan(&item.ID, &item.Title, &item.Command, &item.Category, &item.Description)
+		})
+	if err != nil {
+		return RedactedBackupSnapshot{}, fmt.Errorf("读取工作台书签失败: %w", err)
+	}
+
+	snap.CustomRecipes, err = readBackupItems(ctx, reader, `
+		SELECT id, name, category, description, default_gpu, estimated_vram_gb, estimated_disk_gb, model_repo, license_name,
+		       params_b, default_quant, release_label, source_url, workflow_json, extracted_params_json
+		FROM recipes WHERE builtin = 0 ORDER BY created_at DESC`, func(rows *sql.Rows, item *BackupCustomRecipeItem) error {
+		var workflowJSON, paramsJSON string
+		if err := rows.Scan(&item.ID, &item.Name, &item.Category, &item.Description, &item.DefaultGPU,
+			&item.EstimatedVRAMGB, &item.EstimatedDiskGB, &item.ModelRepo, &item.LicenseName,
+			&item.ParamsB, &item.DefaultQuant, &item.ReleaseLabel, &item.SourceURL, &workflowJSON, &paramsJSON); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(workflowJSON), &item.Workflow); err != nil {
+			return fmt.Errorf("解析工作流失败: %w", err)
+		}
+		return json.Unmarshal([]byte(paramsJSON), &item.ExtractedParams)
+	})
+	if err != nil {
+		return RedactedBackupSnapshot{}, fmt.Errorf("读取自定义配方失败: %w", err)
+	}
+
+	snap.AccountsSummary, err = readBackupItems(ctx, reader, `
+		SELECT id, alias, email, tier, role, status, COALESCE(proxy_url_masked, ''),
+		       CASE WHEN credentials_encrypted <> '' THEN 1 ELSE 0 END
+		FROM accounts ORDER BY created_at ASC`, func(rows *sql.Rows, item *BackupAccountSummaryItem) error {
+		var email string
+		var hasCredentials int
+		if err := rows.Scan(&item.ID, &item.Alias, &email, &item.Tier, &item.Role, &item.Status, &item.ProxyMasked, &hasCredentials); err != nil {
+			return err
+		}
+		item.EmailMasked = MaskEmail(email)
+		item.HasCredentials = hasCredentials == 1
+		return nil
+	})
+	if err != nil {
+		return RedactedBackupSnapshot{}, fmt.Errorf("读取账号摘要失败: %w", err)
+	}
+
+	s.writeAudit(ctx, actor, "system.backup_exported", "system_backup", "ok",
+		fmt.Sprintf("导出脱敏系统配置快照（策略预设 %d 套，工作台书签 %d 条，自定义配方 %d 条，脱敏账号摘要 %d 条）",
+			len(snap.RacerPresets), len(snap.WorkbenchSnippets), len(snap.CustomRecipes), len(snap.AccountsSummary)), nil)
+	return snap, nil
+}
+
+func readBackupItems[T any](ctx context.Context, reader *sql.DB, query string, scan func(*sql.Rows, *T) error) ([]T, error) {
+	rows, err := reader.QueryContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]T, 0)
+	for rows.Next() {
+		var item T
+		if err := scan(rows, &item); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+// RestoreBackup 先全量预校验后单事务原子恢复脱敏配置快照，铁血保护官方内置配方（builtin=1）绝不被覆写。
+func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot, actor string) (BackupRestoreResult, error) {
+	if !snap.Redacted {
+		return BackupRestoreResult{}, ErrUnredactedBackup
+	}
+
+	// 阶段一：全量静态预校验（零写库，任何异常立即返回 400 杜绝半落库撕裂）。
+	if snap.Settings != nil {
+		m := strings.ToLower(strings.TrimSpace(snap.Settings.Mode))
+		if m != "" && m != "live" && m != "simulation" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照运行模式不合法：%s", ErrInvalidLedgerInput, m)
+		}
+		if snap.Settings.BillingReconcileIntervalSeconds != 0 &&
+			(snap.Settings.BillingReconcileIntervalSeconds < 60 || snap.Settings.BillingReconcileIntervalSeconds > 86400) {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照对账周期超出 60~86400 合法范围", ErrInvalidLedgerInput)
+		}
+		if snap.Settings.KeepAliveDefaultIntervalSeconds != 0 &&
+			(snap.Settings.KeepAliveDefaultIntervalSeconds < 60 || snap.Settings.KeepAliveDefaultIntervalSeconds > 1800) {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照默认保活周期超出 60~1800 合法范围", ErrInvalidLedgerInput)
+		}
+	}
+
+	var normalizedStrategy string
+	if snap.GatewayConfig != nil {
+		gw := snap.GatewayConfig
+		var ok bool
+		normalizedStrategy, ok = core.NormalizeRoutingStrategy(gw.RoutingStrategy)
+		if !ok {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照网关路由策略不受支持：%s", ErrInvalidLedgerInput, gw.RoutingStrategy)
+		}
+		// 与网关配置接口的上下限保持一致，防止导入手改快照造成重试风暴或超长超时。
+		if gw.CircuitBreakerThreshold < 1 || gw.CircuitBreakerThreshold > 50 ||
+			gw.CircuitBreakerCooldownSeconds < 5 || gw.CircuitBreakerCooldownSeconds > 3600 ||
+			gw.MaxRetries < 0 || gw.MaxRetries > 10 ||
+			gw.TimeoutSeconds < 5 || gw.TimeoutSeconds > 3600 {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照网关熔断或超时参数越界", ErrInvalidLedgerInput)
+		}
+	}
+
+	if len(snap.RacerPresets) > MaxBackupPresets {
+		return BackupRestoreResult{}, fmt.Errorf("%w: 单次恢复最多允许 %d 套抢卡策略预设", ErrInvalidLedgerInput, MaxBackupPresets)
+	}
+	for idx, p := range snap.RacerPresets {
+		if strings.TrimSpace(p.ID) == "" || strings.TrimSpace(p.Name) == "" || len(p.GPUTiers) == 0 {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 套抢卡策略预设缺少必填编号、名称或显卡档位", ErrInvalidLedgerInput, idx+1)
+		}
+		// 与抢卡预设接口的取值范围一致（0 表示沿用默认间隔）。过小的轮询间隔会高频请求谷歌，有账号风控风险。
+		if len(p.GPUTiers) > 12 || p.MinVRAMGB < 0 || p.MinVRAMGB > 128 || p.MaxRounds < 0 || p.MaxRounds > 10000 ||
+			(p.PollIntervalSeconds != 0 && (p.PollIntervalSeconds < 0.5 || p.PollIntervalSeconds > 600)) || len(p.AccountIDs) > 500 {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 套抢卡策略预设参数越界（轮询间隔 0.5~600 秒、显存 0~128 GB、最多 12 个显卡档位）", ErrInvalidLedgerInput, idx+1)
+		}
+	}
+
+	if len(snap.WorkbenchSnippets) > MaxBackupSnippets {
+		return BackupRestoreResult{}, fmt.Errorf("%w: 单次恢复最多允许 %d 条工作台命令书签", ErrInvalidLedgerInput, MaxBackupSnippets)
+	}
+	for idx, sn := range snap.WorkbenchSnippets {
+		if strings.TrimSpace(sn.ID) == "" || strings.TrimSpace(sn.Title) == "" || strings.TrimSpace(sn.Command) == "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 条工作台命令书签缺少必填编号、标题或命令内容", ErrInvalidLedgerInput, idx+1)
+		}
+	}
+
+	if len(snap.CustomRecipes) > MaxBackupRecipes {
+		return BackupRestoreResult{}, fmt.Errorf("%w: 单次恢复最多允许 %d 条自定义模型配方", ErrInvalidLedgerInput, MaxBackupRecipes)
+	}
+	for idx, r := range snap.CustomRecipes {
+		if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Name) == "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 条自定义配方缺少编号或名称", ErrInvalidLedgerInput, idx+1)
+		}
+		// model- 前缀保留给官方内置目录：自定义配方占用后，以后同编号的内置模型会被同步逻辑静默跳过。
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.ID)), "model-") {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 自定义配方「%s」不能使用内置配方保留前缀 model-", ErrInvalidLedgerInput, r.Name)
+		}
+		cat := strings.ToLower(strings.TrimSpace(r.Category))
+		if cat == "" {
+			cat = "custom"
+		}
+		if _, ok := validRecipeCategories[cat]; !ok {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 自定义配方「%s」分类不合法：%s", ErrInvalidLedgerInput, r.Name, cat)
+		}
+		if r.EstimatedVRAMGB <= 0 || r.EstimatedDiskGB <= 0 || r.ParamsB < 0 {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 自定义配方「%s」显存、磁盘或参数量越界", ErrInvalidLedgerInput, r.Name)
+		}
+	}
+
+	// 阶段二：单事务原子恢复（重试闭包首行重置结果集，防止锁冲突重试时重复累加计数与分节列表）。
+	nowISO := s.nowISO()
+	warnings := buildBackupRestoreWarnings(snap)
+	var res BackupRestoreResult
+	gatewayRestored := false
+
+	err := db.RunWithRetry(ctx, 5, func() error {
+		res = BackupRestoreResult{
+			OK:                      true,
+			RestoredSections:        make([]string, 0, 5),
+			SkippedBuiltinRecipeIDs: make([]string, 0),
+			Warnings:                warnings,
+		}
+		gatewayRestored = false
+
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		if snap.Settings != nil {
+			if m := strings.ToLower(strings.TrimSpace(snap.Settings.Mode)); m == "live" || m == "simulation" {
+				if err := upsertSettingInTx(ctx, tx, "runtime_mode", m, nowISO); err != nil {
+					return err
+				}
+			}
+			if title := strings.TrimSpace(snap.Settings.SiteTitle); title != "" {
+				if err := upsertSettingInTx(ctx, tx, "site_title", title, nowISO); err != nil {
+					return err
+				}
+			}
+			// 旧快照缺少该字段时保留当前设置，不把已开启的录屏遮罩悄悄关掉。
+			if snap.Settings.PrivacyMaskDefault != nil {
+				if err := upsertSettingInTx(ctx, tx, "privacy_mask_default", *snap.Settings.PrivacyMaskDefault, nowISO); err != nil {
+					return err
+				}
+			}
+			if snap.Settings.BillingReconcileIntervalSeconds >= 60 {
+				if err := upsertSettingInTx(ctx, tx, "billing_reconcile_interval_seconds", snap.Settings.BillingReconcileIntervalSeconds, nowISO); err != nil {
+					return err
+				}
+			}
+			if snap.Settings.KeepAliveDefaultIntervalSeconds >= 60 {
+				if err := upsertSettingInTx(ctx, tx, "keep_alive_default_interval_seconds", snap.Settings.KeepAliveDefaultIntervalSeconds, nowISO); err != nil {
+					return err
+				}
+			}
+			res.RestoredSections = append(res.RestoredSections, "settings")
+		}
+
+		if snap.GatewayConfig != nil {
+			gw := snap.GatewayConfig
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`INSERT INTO gateway_config (
+					id, routing_strategy, circuit_breaker_threshold,
+					circuit_breaker_cooldown_seconds, max_retries, timeout_seconds, updated_at
+				) VALUES (1, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(id) DO UPDATE SET
+					routing_strategy = excluded.routing_strategy,
+					circuit_breaker_threshold = excluded.circuit_breaker_threshold,
+					circuit_breaker_cooldown_seconds = excluded.circuit_breaker_cooldown_seconds,
+					max_retries = excluded.max_retries,
+					timeout_seconds = excluded.timeout_seconds,
+					updated_at = excluded.updated_at`,
+				normalizedStrategy, gw.CircuitBreakerThreshold, gw.CircuitBreakerCooldownSeconds,
+				gw.MaxRetries, gw.TimeoutSeconds, nowISO,
+			); execErr != nil {
+				return execErr
+			}
+			res.RestoredSections = append(res.RestoredSections, "gateway_config")
+			gatewayRestored = true
+		}
+
+		if len(snap.RacerPresets) > 0 {
+			for _, p := range snap.RacerPresets {
+				cleanID := strings.TrimSpace(p.ID)
+				cleanName := strings.TrimSpace(p.Name)
+				tiersRaw, _ := json.Marshal(p.GPUTiers)
+				accs := p.AccountIDs
+				if accs == nil {
+					accs = []string{}
+				}
+				accsRaw, _ := json.Marshal(accs)
+				contInt := 0
+				if p.Continuous {
+					contInt = 1
+				}
+				interval := p.PollIntervalSeconds
+				if interval <= 0 {
+					interval = 15.0
+				}
+				// 严守抢卡预设同名唯一不变量：若目标库已存在同名异编号预设，优先按名称就地更新绝不产生双胞胎。
+				var existingByNameID string
+				nameLookupErr := tx.QueryRowContext(
+					ctx,
+					`SELECT id FROM racer_presets WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1`,
+					cleanName,
+				).Scan(&existingByNameID)
+				if nameLookupErr == nil && existingByNameID != "" && existingByNameID != cleanID {
+					if _, execErr := tx.ExecContext(
+						ctx,
+						`UPDATE racer_presets SET
+							name = ?, description = ?, gpu_tiers_json = ?, min_vram_gb = ?,
+							account_ids_json = ?, poll_interval_seconds = ?, max_rounds = ?,
+							continuous = ?, updated_at = ?
+						 WHERE id = ?`,
+						cleanName, strings.TrimSpace(p.Description), string(tiersRaw), p.MinVRAMGB,
+						string(accsRaw), interval, p.MaxRounds, contInt, nowISO, existingByNameID,
+					); execErr != nil {
+						return execErr
+					}
+					res.RestoredPresetsCount++
+					continue
+				}
+				if nameLookupErr != nil && !errors.Is(nameLookupErr, sql.ErrNoRows) {
+					return nameLookupErr
+				}
+				if _, execErr := tx.ExecContext(
+					ctx,
+					`INSERT INTO racer_presets (
+						id, name, description, gpu_tiers_json, min_vram_gb,
+						account_ids_json, poll_interval_seconds, max_rounds, continuous,
+						created_at, updated_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(id) DO UPDATE SET
+						name = excluded.name,
+						description = excluded.description,
+						gpu_tiers_json = excluded.gpu_tiers_json,
+						min_vram_gb = excluded.min_vram_gb,
+						account_ids_json = excluded.account_ids_json,
+						poll_interval_seconds = excluded.poll_interval_seconds,
+						max_rounds = excluded.max_rounds,
+						continuous = excluded.continuous,
+						updated_at = excluded.updated_at`,
+					cleanID, cleanName, strings.TrimSpace(p.Description),
+					string(tiersRaw), p.MinVRAMGB, string(accsRaw), interval, p.MaxRounds, contInt, nowISO, nowISO,
+				); execErr != nil {
+					return execErr
+				}
+				res.RestoredPresetsCount++
+			}
+			res.RestoredSections = append(res.RestoredSections, "racer_presets")
+		}
+
+		if len(snap.WorkbenchSnippets) > 0 {
+			for _, sn := range snap.WorkbenchSnippets {
+				cleanID := strings.TrimSpace(sn.ID)
+				cleanTitle := strings.TrimSpace(sn.Title)
+				cat := strings.ToLower(strings.TrimSpace(sn.Category))
+				if cat == "" {
+					cat = "general"
+				}
+				if _, execErr := tx.ExecContext(
+					ctx,
+					`INSERT INTO workbench_snippets (id, title, command, category, description, created_at, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						title = excluded.title,
+						command = excluded.command,
+						category = excluded.category,
+						description = excluded.description,
+						updated_at = excluded.updated_at`,
+					cleanID, cleanTitle, strings.TrimSpace(sn.Command), cat, strings.TrimSpace(sn.Description), nowISO, nowISO,
+				); execErr != nil {
+					return execErr
+				}
+				res.RestoredSnippetsCount++
+			}
+			res.RestoredSections = append(res.RestoredSections, "workbench_snippets")
+		}
+
+		if len(snap.CustomRecipes) > 0 {
+			for _, r := range snap.CustomRecipes {
+				rid := strings.TrimSpace(r.ID)
+				var isBuiltin int
+				chkErr := tx.QueryRowContext(ctx, `SELECT builtin FROM recipes WHERE id = ?`, rid).Scan(&isBuiltin)
+				if chkErr == nil && isBuiltin == 1 {
+					// 铁血保护官方内置模型配方，绝不允许被备份快照覆写！
+					res.SkippedBuiltinRecipeIDs = append(res.SkippedBuiltinRecipeIDs, rid)
+					continue
+				}
+				if chkErr != nil && !errors.Is(chkErr, sql.ErrNoRows) {
+					return chkErr
+				}
+				cat := strings.ToLower(strings.TrimSpace(r.Category))
+				if cat == "" {
+					cat = "custom"
+				}
+				wfVal := r.Workflow
+				if wfVal == nil {
+					wfVal = map[string]any{}
+				}
+				epVal := r.ExtractedParams
+				if epVal == nil {
+					epVal = []any{}
+				}
+				wfRaw, _ := json.Marshal(wfVal)
+				epRaw, _ := json.Marshal(epVal)
+				if _, execErr := tx.ExecContext(
+					ctx,
+					`INSERT INTO recipes (
+						id, name, category, description, builtin, default_gpu,
+						estimated_vram_gb, estimated_disk_gb, model_repo, license_name,
+						params_b, default_quant, release_label, source_url,
+						workflow_json, extracted_params_json, created_at, updated_at
+					) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(id) DO UPDATE SET
+						name = excluded.name,
+						category = excluded.category,
+						description = excluded.description,
+						default_gpu = excluded.default_gpu,
+						estimated_vram_gb = excluded.estimated_vram_gb,
+						estimated_disk_gb = excluded.estimated_disk_gb,
+						model_repo = excluded.model_repo,
+						license_name = excluded.license_name,
+						params_b = excluded.params_b,
+						default_quant = excluded.default_quant,
+						release_label = excluded.release_label,
+						source_url = excluded.source_url,
+						workflow_json = excluded.workflow_json,
+						extracted_params_json = excluded.extracted_params_json,
+						updated_at = excluded.updated_at
+					WHERE recipes.builtin = 0`,
+					rid, strings.TrimSpace(r.Name), cat, strings.TrimSpace(r.Description),
+					strings.TrimSpace(r.DefaultGPU), r.EstimatedVRAMGB, r.EstimatedDiskGB,
+					strings.TrimSpace(r.ModelRepo), strings.TrimSpace(r.LicenseName),
+					r.ParamsB, strings.TrimSpace(r.DefaultQuant), strings.TrimSpace(r.ReleaseLabel),
+					strings.TrimSpace(r.SourceURL), string(wfRaw), string(epRaw), nowISO, nowISO,
+				); execErr != nil {
+					return execErr
+				}
+				res.RestoredRecipesCount++
+			}
+			res.RestoredSections = append(res.RestoredSections, "custom_recipes")
+		}
+
+		return tx.Commit()
+	})
+	if err != nil {
+		return BackupRestoreResult{}, fmt.Errorf("原子恢复配置快照失败: %w", err)
+	}
+
+	if gatewayRestored && s.onGatewayConfigRestored != nil {
+		s.onGatewayConfigRestored()
+	}
+
+	res.Message = fmt.Sprintf("脱敏配置快照已原子恢复（生效分节：%s，策略预设 %d 套，工作台书签 %d 条，自定义配方 %d 条）",
+		strings.Join(res.RestoredSections, "、"), res.RestoredPresetsCount, res.RestoredSnippetsCount, res.RestoredRecipesCount)
+	s.writeAudit(ctx, actor, "system.backup_restored", "system_backup", "ok", res.Message, map[string]any{
+		"restored_sections":         res.RestoredSections,
+		"restored_presets_count":    res.RestoredPresetsCount,
+		"restored_snippets_count":   res.RestoredSnippetsCount,
+		"restored_recipes_count":    res.RestoredRecipesCount,
+		"skipped_builtin_recipe_id": res.SkippedBuiltinRecipeIDs,
+		"warnings_count":            len(res.Warnings),
+	})
+	return res, nil
+}
+
+func buildBackupRestoreWarnings(snap RedactedBackupSnapshot) []string {
+	warnings := make([]string, 0, 4)
+	if snap.Settings != nil && len(snap.Settings.Webhooks) > 0 {
+		warnings = append(warnings, fmt.Sprintf("原快照包含 %d 条外部告警通道（webhooks），因安全脱敏未携带回调密钥，请在「系统设置 → 外部告警」手动重新配置。", len(snap.Settings.Webhooks)))
+	} else {
+		warnings = append(warnings, "因安全脱敏策略，配置快照不包含外部告警通道密钥、默认出口代理账密、算力账号凭据与代理订阅源，跨机恢复后请按需手动补充。")
+	}
+	if snap.Settings != nil && strings.TrimSpace(snap.Settings.DefaultProxyMasked) != "" {
+		warnings = append(warnings, "原快照记录过全局默认出口代理（已脱敏为掩码），请在「系统设置」重新填写完整代理地址。")
+	}
+	if len(snap.AccountsSummary) > 0 {
+		warnings = append(warnings, fmt.Sprintf("原快照含 %d 个算力账号只读摘要（不含 OAuth/CLI 凭据），请在「账号」重新授权绑定或使用 migrate-v1 迁移。", len(snap.AccountsSummary)))
+	}
+	return warnings
+}

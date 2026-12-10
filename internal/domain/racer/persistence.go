@@ -1,0 +1,386 @@
+// 本文件封装抢卡胜出节点落库、任务状态持久化、候选账号筛选、冷却标记与默认零依赖仿真分配器。
+package racer
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/accounts"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+func (s *Service) persistWinnerNode(
+	ctx context.Context,
+	taskID string,
+	w *winnerEntry,
+	req StartRacerRequest,
+	autoKeepAlive bool,
+	kaInterval int,
+	nowISO string,
+) (string, error) {
+	nodeID := "node-race-" + uuid.NewString()[:10]
+	nodeName := fmt.Sprintf("竞速胜出 %s（%s）", w.res.GPUType, w.account.alias)
+	holder := strings.TrimSpace(req.AutoLockHolder)
+	var holderArg, lockedAtArg any
+	if holder != "" {
+		holderArg = holder
+		lockedAtArg = nowISO
+	}
+	encToken := ""
+	if w.res.ProxyToken != "" && s.vault != nil {
+		if enc, err := s.vault.Encrypt(w.res.ProxyToken); err == nil {
+			encToken = enc
+		}
+	}
+	kaFlag := 0
+	var kaInit any
+	if autoKeepAlive {
+		kaFlag = 1
+		kaInit = nowISO
+	}
+	var regionArg any
+	if r := strings.TrimSpace(w.res.AllocatedRegion); r != "" {
+		if len([]rune(r)) > 64 {
+			r = string([]rune(r)[:64])
+		}
+		regionArg = r
+	}
+	mode := w.res.Mode
+	if mode == "" {
+		mode = string(s.effectiveMode(ctx))
+	}
+
+	err := db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		// Publishing the winner and admitting its node share the transaction.
+		// A stop on any service instance competes for the same pending/running row.
+		commitWinner := func(id string) error {
+			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?
+				WHERE id=? AND status IN ('pending','running')`, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID)
+			if err != nil {
+				return err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected == 0 {
+				return context.Canceled
+			}
+			return tx.Commit()
+		}
+		if w.res.PublicV1Beta || w.res.ManagedCLI {
+			if s.store.Dialect == db.DialectPostgres {
+				var lockedID string
+				if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id=? FOR UPDATE", w.account.id).Scan(&lockedID); err != nil {
+					return err
+				}
+			}
+			// The reconciliation worker or orphan scanner can have already seen
+			// this assignment while its create operation was being polled.
+			var existing string
+			err := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode='live' AND source_type='colab' AND status!='stopped' LIMIT 1`, w.account.id, w.res.ColabEndpoint).Scan(&existing)
+			if err == nil {
+				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=?, proxy_url=?, proxy_token_encrypted=?, proxy_token_expires_at=?, notebook_hash=?, cli_session_name=COALESCE(NULLIF(?, ''),cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, w.res.ProxyTokenExpiresAt, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
+				if err != nil {
+					return err
+				}
+				nodeID = existing
+				return commitWinner(nodeID)
+			}
+			if err != sql.ErrNoRows {
+				return err
+			}
+		}
+		_, execErr := tx.ExecContext(
+			ctx,
+			`INSERT INTO pool_nodes (
+				id, name, note, source_type, account_id, gpu_type,
+				vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
+				gpu_util_percent, cu_per_hour, status, lock_holder, locked_at,
+				endpoint_url, colab_endpoint, proxy_url, proxy_token_encrypted,
+				proxy_token_expires_at, jupyter_kernel_id, notebook_hash, cli_session_name,
+				keep_alive_enabled, keep_alive_interval_seconds, last_keep_alive_at,
+				allocated_region, mode, verified_stopped, last_heartbeat_at, created_at, updated_at
+			) VALUES (
+				?, ?, '', 'colab', ?, ?,
+				?, 0.0, ?, 0.0,
+				0.0, ?, 'running', ?, ?,
+				?, ?, ?, ?,
+				?, ?, ?, ?,
+				?, ?, ?,
+				?, ?, 0, ?, ?, ?
+			)`,
+			nodeID, nodeName, w.account.id, w.res.GPUType,
+			w.res.VerifiedVRAMGB, math.Max(100, w.res.DiskTotalGB),
+			w.res.CUPerHour, holderArg, lockedAtArg,
+			w.res.EndpointURL, w.res.ColabEndpoint, w.res.ProxyURL, encToken,
+			w.res.ProxyTokenExpiresAt, w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
+			kaFlag, kaInterval, kaInit,
+			regionArg, mode, nowISO, nowISO, nowISO,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		return commitWinner(nodeID)
+	})
+	return nodeID, err
+}
+
+func (s *Service) persistTaskState(
+	ctx context.Context,
+	taskID, status string,
+	logs []RacerLogEntry,
+	winner *winnerEntry,
+	cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips int,
+	finishedAt string,
+) {
+	rawLogs, _ := json.Marshal(logs)
+	tail := logs
+	if len(tail) > listHistoryTaskMaxLogs {
+		tail = tail[len(tail)-listHistoryTaskMaxLogs:]
+	}
+	rawTail, _ := json.Marshal(tail)
+	var winAcc, winNode, winGPU, finArg any
+	var winVRAM any
+	if winner != nil && winner.res != nil {
+		winAcc = winner.account.id
+		winNode = winner.res.RuntimeID
+		winGPU = winner.res.GPUType
+		winVRAM = winner.res.VerifiedVRAMGB
+	}
+	if finishedAt != "" {
+		finArg = finishedAt
+	}
+	_ = db.RunWithRetry(ctx, 5, func() error {
+		_, err := s.store.SQL.ExecContext(
+			ctx,
+			`UPDATE racer_tasks
+			 SET status = CASE WHEN status='cancelled' THEN status ELSE ? END, winner_account_id = ?, winner_node_id = ?,
+			     winner_gpu_type = ?, winner_vram_gb = ?,
+			     cancelled_peers_count = ?, released_duplicates_count = ?,
+			     downgrade_rejections = ?, cooldown_skips = ?,
+			     logs_json = ?, logs_tail_json = ?, finished_at = ?
+			 WHERE id = ? AND (status IN ('pending','running') OR status=? OR (status='cancelled' AND ?='failed'))`,
+			status, winAcc, winNode, winGPU, winVRAM,
+			cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
+			string(rawLogs), string(rawTail), finArg, taskID, status, status,
+		)
+		return err
+	})
+}
+
+func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
+	var (
+		t                                   RacerTaskOut
+		accJSON, gpuJSON, regJSON, logsJSON string
+		probeConcurrency, includeDirectInt  int
+		winAcc, winNode, winGPU, finAt      sql.NullString
+		winVRAM                             sql.NullFloat64
+	)
+	err := rows.Scan(
+		&t.ID, &t.Name, &t.Status, &accJSON, &gpuJSON,
+		&t.MinVRAMGB, &t.MaxAttempts, &t.IntervalSeconds, &t.CLIBackoffMode,
+		&regJSON, &probeConcurrency, &includeDirectInt,
+		&winAcc, &winNode, &winGPU, &winVRAM,
+		&t.CancelledPeersCount, &t.ReleasedDuplicatesCount,
+		&t.DowngradeRejections, &t.CooldownSkips,
+		&logsJSON, &t.Mode, &t.CreatedAt, &finAt,
+	)
+	if err != nil {
+		return RacerTaskOut{}, err
+	}
+	if probeConcurrency <= 0 {
+		probeConcurrency = 3
+	}
+	t.RegionProbeConcurrency = probeConcurrency
+	incDirect := includeDirectInt != 0
+	t.IncludeDirectRegion = &incDirect
+	t.UntilSuccess = t.MaxAttempts == 0
+	_ = json.Unmarshal([]byte(accJSON), &t.AccountIDs)
+	_ = json.Unmarshal([]byte(gpuJSON), &t.GPUPriority)
+	_ = json.Unmarshal([]byte(regJSON), &t.RegionCodes)
+	_ = json.Unmarshal([]byte(logsJSON), &t.Logs)
+	if t.AccountIDs == nil {
+		t.AccountIDs = []string{}
+	}
+	if t.GPUPriority == nil {
+		t.GPUPriority = []string{}
+	}
+	if t.RegionCodes == nil {
+		t.RegionCodes = []string{}
+	}
+	if t.Logs == nil {
+		t.Logs = []RacerLogEntry{}
+	}
+	if winAcc.Valid && winAcc.String != "" {
+		v := winAcc.String
+		t.WinnerAccountID = &v
+	}
+	if winNode.Valid && winNode.String != "" {
+		v := winNode.String
+		t.WinnerNodeID = &v
+	}
+	if winGPU.Valid && winGPU.String != "" {
+		v := winGPU.String
+		t.WinnerGPUType = &v
+	}
+	if winVRAM.Valid {
+		v := winVRAM.Float64
+		t.WinnerVRAMGB = &v
+	}
+	if finAt.Valid && finAt.String != "" {
+		v := finAt.String
+		t.FinishedAt = &v
+	}
+	return t, nil
+}
+
+func (s *Service) loadEligibleAccounts(
+	ctx context.Context,
+	filterIDs []string,
+	cooldownSkips *int,
+	emit func(string, string, string, string, string, int),
+	attempt int,
+) ([]candidateAccount, int, error) {
+	rows, err := s.store.SQL.QueryContext(
+		ctx,
+		`SELECT id, alias, tier, role, status, cu_balance, COALESCE(cooldown_until, ''), `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
+		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
+			 FROM accounts ORDER BY created_at ASC`,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	filterSet := make(map[string]struct{}, len(filterIDs))
+	for _, id := range filterIDs {
+		if c := strings.TrimSpace(id); c != "" {
+			filterSet[c] = struct{}{}
+		}
+	}
+
+	nowISO := core.UTCNowISO()
+	eligible := make([]candidateAccount, 0)
+	cooling := 0
+
+	for rows.Next() {
+		var a candidateAccount
+		var balanceReported, publicGrant bool
+		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &a.managedCLI, &publicGrant); scanErr != nil {
+			return nil, 0, scanErr
+		}
+		if len(filterSet) > 0 {
+			if _, ok := filterSet[a.id]; !ok {
+				continue
+			}
+		}
+		// 公开网页授权账号受上游 API 限制需显式单选；原生命令行账号即使尚未首次同步余额也允许参与全池/多号抢卡。
+		if a.status != "active" || a.role == "storage" {
+			continue
+		}
+		if publicGrant && len(filterSet) != 1 {
+			continue
+		}
+		if balanceReported && a.cuBalance <= 0 {
+			continue
+		}
+		if !balanceReported && !a.managedCLI && !publicGrant {
+			continue
+		}
+		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {
+			cooling++
+			*cooldownSkips++
+			emit("account_cooldown_skip", fmt.Sprintf("账号「%s」处于限流冷却期，已自动跳过", a.alias), a.id, "", "", attempt)
+			continue
+		}
+		eligible = append(eligible, a)
+	}
+	return eligible, cooling, rows.Err()
+}
+
+func (s *Service) markAccountCooldown(ctx context.Context, accountID string, cooldownSec int) {
+	if cooldownSec < 5 {
+		cooldownSec = 30
+	}
+	until := time.Now().UTC().Add(time.Duration(cooldownSec) * time.Second).Format("2006-01-02T15:04:05Z")
+	_ = db.RunWithRetry(ctx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET cooldown_until = ?, updated_at = ? WHERE id = ?`, until, core.UTCNowISO(), accountID)
+		return err
+	})
+}
+
+func (s *Service) writeAudit(ctx context.Context, actor, action, resource, status, detail, nowISO string) {
+	if actor == "" {
+		actor = "admin"
+	}
+	_, _ = s.store.SQL.ExecContext(
+		ctx,
+		`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, '{}', ?)`,
+		"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, nowISO,
+	)
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+// defaultSimulationAllocator 为未注入外部驱动时的内置安全仿真分配器（零外部网络请求）。
+type defaultSimulationAllocator struct{}
+
+func (defaultSimulationAllocator) Allocate(_ context.Context, req AllocateRequest) (*AllocateResult, error) {
+	gpu := "L4-24GB"
+	if len(req.GPUPriority) > 0 {
+		gpu = req.GPUPriority[0]
+	}
+	vram := 24.0
+	rate := 4.82
+	upper := strings.ToUpper(gpu)
+	switch {
+	case strings.Contains(upper, "H100"):
+		vram, rate = 80.0, 22.0
+	case strings.Contains(upper, "G4"), strings.Contains(upper, "BLACKWELL"):
+		vram, rate = 96.0, 12.35
+	case strings.Contains(upper, "A100") && strings.Contains(upper, "80"):
+		vram, rate = 80.0, 13.08
+	case strings.Contains(upper, "A100"):
+		vram, rate = 40.0, 13.08
+	case strings.Contains(upper, "T4"):
+		vram, rate = 16.0, 1.96
+	}
+	rtID := "sim-rt-" + uuid.NewString()[:8]
+	return &AllocateResult{
+		RuntimeID:       rtID,
+		AccountID:       req.AccountID,
+		GPUType:         gpu,
+		VRAMTotalGB:     vram,
+		VerifiedVRAMGB:  vram,
+		DiskTotalGB:     195.0,
+		CUPerHour:       rate,
+		EndpointURL:     "http://127.0.0.1:8765/sim/" + rtID,
+		ColabEndpoint:   "m-s-" + rtID,
+		CLISessionName:  "sim-" + rtID,
+		AllocatedRegion: req.RegionLabel,
+		Mode:            string(core.ModeSimulation),
+	}, nil
+}
+
+func (defaultSimulationAllocator) Release(_ context.Context, _ ReleaseRequest) (bool, error) {
+	return true, nil
+}

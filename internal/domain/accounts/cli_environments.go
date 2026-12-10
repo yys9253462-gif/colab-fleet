@@ -1,0 +1,477 @@
+package accounts
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+var cliEnvironmentID = regexp.MustCompile(`^cli-[a-f0-9]{32}$`)
+
+const ManagedCLIAccountSQL = `EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id)`
+const publicAccountBindingSQL = `EXISTS (SELECT 1 FROM google_account_bindings b WHERE b.account_id=accounts.id AND b.mode='live')`
+const BalanceReportedSQL = `NOT EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
+  AND NOT EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id AND e.balance_synced=0)`
+
+type CLIEnvironmentStart struct {
+	EnvironmentID   string `json:"environment_id"`
+	TerminalCommand string `json:"terminal_command"`
+	ExpiresAt       string `json:"expires_at"`
+}
+
+type CLIEnvironmentCompletion struct {
+	Status    string `json:"status" enum:"login_required,registered,already_registered"`
+	Message   string `json:"message"`
+	AccountID string `json:"account_id,omitempty"`
+}
+
+type CLIEnvironmentStatus struct {
+	Status        string `json:"status" enum:"pending,authenticating,registered,already_registered,expired"`
+	LoginRevision int    `json:"login_revision"`
+	ExpiresAt     string `json:"expires_at"`
+}
+
+func cliProfilesRoot(dataDir string, create bool) (string, error) {
+	root, err := filepath.Abs(filepath.Join(dataDir, "cli_profiles"))
+	if err != nil {
+		return "", err
+	}
+	if create {
+		if err := os.Mkdir(root, 0700); err != nil && !os.IsExist(err) {
+			return "", err
+		}
+	}
+	info, err := os.Lstat(root)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0 {
+		return "", errors.New("CLI 环境根目录权限不正确")
+	}
+	return root, nil
+}
+
+func checkedCLIProfile(dataDir, id string) (string, error) {
+	if !cliEnvironmentID.MatchString(id) {
+		return "", ErrNotFound
+	}
+	root, err := cliProfilesRoot(dataDir, false)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(root, id)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return "", errors.New("CLI 环境目录或权限不正确")
+	}
+	return path, nil
+}
+
+func cliExecutable() (string, error) {
+	bin := strings.TrimSpace(os.Getenv("COLAB_NEXUS_CLI_BIN"))
+	if bin == "" {
+		bin = "colab"
+	}
+	path, err := exec.LookPath(bin)
+	if err != nil || !filepath.IsAbs(path) {
+		return "", fmt.Errorf("%w：尚未配置可执行的官方 Colab CLI", ErrInvalidInput)
+	}
+	return path, nil
+}
+
+func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnvironmentStart, error) {
+	var out CLIEnvironmentStart
+	if s.ResolveRuntimeMode(ctx) != core.ModeLive {
+		return out, fmt.Errorf("%w：请切换到真实云端模式", ErrConflict)
+	}
+	alias, err := sanitizeAlias(alias)
+	if err != nil {
+		return out, err
+	}
+	if _, err := cliExecutable(); err != nil {
+		return out, err
+	}
+	root, err := cliProfilesRoot(s.settings.DataDir, true)
+	if err != nil {
+		return out, err
+	}
+	if err := s.cleanupCLIEnvironments(ctx); err != nil {
+		return out, err
+	}
+	id := "cli-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	path := filepath.Join(root, id)
+	if err := os.Mkdir(path, 0700); err != nil {
+		return out, err
+	}
+	expires := formatISOUTC(s.now().Add(30 * time.Minute))
+	var saved string
+	err = s.store.SQL.QueryRowContext(ctx, `INSERT INTO cli_account_environments(id,alias,expires_at) VALUES(?,?,?)
+		ON CONFLICT (alias) WHERE result_status IN ('pending','authenticating') DO UPDATE SET alias=excluded.alias
+		RETURNING id,expires_at`, id, alias, expires).Scan(&saved, &expires)
+	if err != nil || saved != id {
+		_ = os.Remove(path)
+	}
+	if err != nil {
+		return out, err
+	}
+	command := "colab-nexus cli-login --environment " + saved
+	if wd, err := os.Getwd(); runtime.GOOS == "linux" && err == nil && wd == "/opt/colab-nexus-v2" {
+		command = "cd /opt/colab-nexus-v2 && sudo -u colab-nexus ./colab-nexus cli-login --environment " + saved
+	}
+	return CLIEnvironmentStart{saved, command, expires}, nil
+}
+
+// BeginCLIProfileLogin leases a pending environment exclusively to the interactive terminal.
+func BeginCLIProfileLogin(ctx context.Context, store *db.Store, dataDir, id string) (string, func() error, error) {
+	dir, err := checkedCLIProfile(dataDir, id)
+	if err != nil {
+		return "", nil, err
+	}
+	lease, ok, err := colab.TryCLIEnvironmentLease(dir + ".login.lock")
+	if err != nil {
+		return "", nil, err
+	}
+	if !ok {
+		return "", nil, fmt.Errorf("%w：登录环境正在使用", ErrConflict)
+	}
+	res, err := store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='authenticating',login_revision=login_revision+1
+		WHERE id=? AND result_status IN ('pending','authenticating') AND expires_at>?`, id, formatISOUTC(time.Now()))
+	if err != nil {
+		lease.Close()
+		return "", nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		lease.Close()
+		return "", nil, err
+	}
+	if n != 1 {
+		lease.Close()
+		return "", nil, fmt.Errorf("%w：登录环境已过期、已完成或正在登录", ErrConflict)
+	}
+	finish := func() error {
+		defer lease.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := store.SQL.ExecContext(ctx, "UPDATE cli_account_environments SET result_status='pending' WHERE id=? AND result_status='authenticating'", id)
+		return err
+	}
+	return dir, finish, nil
+}
+
+func (s *Service) ManagedCLIProfile(ctx context.Context, accountID string) (string, error) {
+	return s.managedCLIProfile(ctx, accountID, false)
+}
+
+// NativeCLIProfile selects only profiles with native CLI authorization for legacy CLI operations.
+func (s *Service) NativeCLIProfile(ctx context.Context, accountID string) (string, error) {
+	return s.managedCLIProfile(ctx, accountID, true)
+}
+
+func (s *Service) managedCLIProfile(ctx context.Context, accountID string, nativeOnly bool) (string, error) {
+	var id string
+	query := `SELECT cli_profile_dir FROM accounts WHERE id=? AND ` + ManagedCLIAccountSQL
+	if nativeOnly {
+		query += " AND NOT " + publicAccountBindingSQL
+	}
+	err := s.store.SQL.QueryRowContext(ctx, query, accountID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return checkedCLIProfile(s.settings.DataDir, id)
+}
+
+type cliSyncAPI struct{ profile *colab.CLIProfile }
+
+func (s *Service) cliSyncProvider(ctx context.Context, dir, email, egressProxy string) (ColabAPI, error) {
+	bin, err := cliExecutable()
+	if err != nil {
+		return nil, err
+	}
+	profile, err := colab.NewCLIProfile(bin, dir)
+	if err != nil {
+		return nil, err
+	}
+	// 身份核验与后续用量/会话同步都走账号的有效出口，与运行期调用一致。
+	profile.SetDefaultProxy(egressProxy)
+	identity, err := profile.WhoAmI(ctx)
+	if err != nil {
+		return nil, errors.New("官方 Colab CLI 身份验证失败，请检查该账号的终端授权")
+	}
+	if !strings.EqualFold(identity.Email, email) {
+		return nil, fmt.Errorf("%w：CLI 环境当前身份与登记邮箱不同", ErrConflict)
+	}
+	return cliSyncAPI{profile}, nil
+}
+func (p cliSyncAPI) GetCCUInfo(ctx context.Context, _ string) (*colab.CCUInfo, error) {
+	return p.profile.Usage(ctx)
+}
+func (p cliSyncAPI) ListAssignments(ctx context.Context, _ string) ([]colab.ListedAssignment, error) {
+	list, err := p.profile.Sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return colab.CLIAssignments(list), nil
+}
+
+type cliEnvironmentRecord struct {
+	alias, status, accountID, expires string
+	revision                          int
+}
+type cliRegistration struct {
+	id       string
+	revision int
+}
+
+func (s *Service) lockEmailRegistration(ctx context.Context, tx *sql.Tx, email string) error {
+	if s.store.Dialect != db.DialectPostgres {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended(LOWER(TRIM(?)),0))", email)
+	return err
+}
+
+func (r cliRegistration) claim(ctx context.Context, tx *sql.Tx, email, now string) (string, error) {
+	res, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='pending'
+		WHERE id=? AND result_status='pending' AND login_revision=? AND expires_at>?`, r.id, r.revision, now)
+	if err != nil {
+		return "", err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if n != 1 {
+		record, err := readCLIEnvironment(ctx, tx, r.id)
+		if err != nil {
+			return "", err
+		}
+		if record.accountID != "" && (record.status == "registered" || record.status == "already_registered") {
+			return record.accountID, nil
+		}
+		return "", fmt.Errorf("%w：登录环境已更新或过期，请重新验证", ErrConflict)
+	}
+	var count int
+	var existing string
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(id),'') FROM accounts WHERE LOWER(TRIM(email))=LOWER(TRIM(?))
+		OR id IN (SELECT account_id FROM google_account_bindings WHERE email_key=LOWER(TRIM(?)))`, email, email).Scan(&count, &existing); err != nil {
+		return "", err
+	}
+	if count > 1 {
+		return "", fmt.Errorf("%w：此邮箱有多条历史账号记录，请核实账号身份", ErrConflict)
+	}
+	if count == 1 {
+		_, err := tx.ExecContext(ctx, "UPDATE cli_account_environments SET account_id=?,result_status='already_registered' WHERE id=?", existing, r.id)
+		return existing, err
+	}
+	return "", nil
+}
+func readCLIEnvironment(ctx context.Context, exec sqlExecutor, id string) (cliEnvironmentRecord, error) {
+	var r cliEnvironmentRecord
+	if !cliEnvironmentID.MatchString(id) {
+		return r, ErrNotFound
+	}
+	err := exec.QueryRowContext(ctx, "SELECT alias,result_status,COALESCE(account_id,''),expires_at,login_revision FROM cli_account_environments WHERE id=?", id).Scan(&r.alias, &r.status, &r.accountID, &r.expires, &r.revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return r, err
+}
+
+func (r cliEnvironmentRecord) completion() CLIEnvironmentCompletion {
+	switch r.status {
+	case "registered":
+		return CLIEnvironmentCompletion{r.status, "官方 CLI 身份已验证，账号已添加。", r.accountID}
+	case "already_registered":
+		return CLIEnvironmentCompletion{r.status, "此 Google 账号已在账号池中。", r.accountID}
+	default:
+		return CLIEnvironmentCompletion{"login_required", "请先完成官方 Colab CLI 授权，再核验登记账号。", ""}
+	}
+}
+
+// Polling for the terminal to finish must not launch a second CLI process.
+func (s *Service) cliEnvironmentStatus(ctx context.Context, id string) (CLIEnvironmentStatus, error) {
+	record, err := readCLIEnvironment(ctx, s.store.SQL, id)
+	if err != nil {
+		return CLIEnvironmentStatus{}, err
+	}
+	if (record.status == "pending" || record.status == "authenticating") && record.expires <= formatISOUTC(s.now()) {
+		record.status = "expired"
+	}
+	return CLIEnvironmentStatus{Status: record.status, LoginRevision: record.revision, ExpiresAt: record.expires}, nil
+}
+
+func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnvironmentCompletion, error) {
+	var out CLIEnvironmentCompletion
+	if s.ResolveRuntimeMode(ctx) != core.ModeLive {
+		return out, fmt.Errorf("%w：请切换到真实云端模式", ErrConflict)
+	}
+	record, err := readCLIEnvironment(ctx, s.store.SQL, id)
+	if err != nil {
+		return out, err
+	}
+	if record.status == "registered" || record.status == "already_registered" {
+		if record.accountID == "" {
+			return out, ErrNotFound
+		}
+		return record.completion(), nil
+	}
+	if record.status == "expired" || record.expires <= formatISOUTC(s.now()) {
+		if err := s.cleanupCLIEnvironments(ctx); err != nil {
+			return out, err
+		}
+		return out, fmt.Errorf("%w：CLI 登录环境已过期，请重新创建", ErrConflict)
+	}
+	if record.status == "authenticating" {
+		return record.completion(), nil
+	}
+	dir, err := checkedCLIProfile(s.settings.DataDir, id)
+	if err != nil {
+		if current, e := readCLIEnvironment(ctx, s.store.SQL, id); e == nil && current.accountID != "" {
+			return current.completion(), nil
+		}
+		return out, err
+	}
+	lease, ok, err := colab.TryCLIEnvironmentLease(dir + ".login.lock")
+	if err != nil {
+		return out, err
+	}
+	if !ok {
+		current, e := readCLIEnvironment(ctx, s.store.SQL, id)
+		if e != nil {
+			return out, e
+		}
+		return current.completion(), nil
+	}
+	defer lease.Close()
+	bin, err := cliExecutable()
+	if err != nil {
+		return out, err
+	}
+	profile, err := colab.NewCLIProfile(bin, dir)
+	if err != nil {
+		return out, err
+	}
+	check, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	identity, err := profile.WhoAmI(check)
+	if errors.Is(err, colab.ErrAuth) {
+		return record.completion(), nil
+	}
+	if err != nil {
+		return out, errors.New("官方 Colab CLI 身份查询失败，请检查服务器连接后重试")
+	}
+	_, err = s.createAccount(ctx, AccountCreateInput{Alias: record.alias, Email: identity.Email, Role: "compute", Tier: "free"}, "admin", nil, &cliRegistration{id, record.revision})
+	if err != nil {
+		return out, err
+	}
+	record, err = readCLIEnvironment(ctx, s.store.SQL, id)
+	if err != nil {
+		return out, err
+	}
+	if record.status == "already_registered" {
+		if err := s.removeCLIProfile(id); err != nil {
+			return out, err
+		}
+	} else if record.status == "registered" {
+		out = record.completion()
+		if _, err := s.SyncAccount(ctx, record.accountID, "admin"); err != nil {
+			out.Message = "CLI 账号已添加。余额与实例尚未同步，请在账号卡片重试同步。"
+		} else {
+			out.Message = "CLI 账号已添加，官方余额与实例已同步。"
+		}
+		return out, nil
+	}
+	return record.completion(), nil
+}
+
+func (s *Service) removeCLIProfile(id string) error {
+	if !cliEnvironmentID.MatchString(id) {
+		return ErrInvalidInput
+	}
+	root, err := cliProfilesRoot(s.settings.DataDir, false)
+	if err != nil {
+		return err
+	}
+	handle, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer handle.Close()
+	return handle.RemoveAll(id)
+}
+
+func (s *Service) cleanupCLIEnvironments(ctx context.Context) error {
+	now := formatISOUTC(s.now())
+	_, err := s.store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired'
+		WHERE expires_at<=? AND (result_status IN ('pending','authenticating','already_registered') OR account_id IS NULL AND result_status='registered')`, now)
+	if err != nil {
+		return err
+	}
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id FROM cli_account_environments WHERE result_status='expired'
+		AND NOT EXISTS(SELECT 1 FROM accounts WHERE accounts.cli_profile_dir=cli_account_environments.id)`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		root, err := cliProfilesRoot(s.settings.DataDir, false)
+		if err != nil {
+			return err
+		}
+		if !cliEnvironmentID.MatchString(id) {
+			return ErrInvalidInput
+		}
+		lockPath := filepath.Join(root, id+".login.lock")
+		lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if err := s.removeCLIProfile(id); err != nil {
+			lease.Close()
+			return err
+		}
+		if _, err := s.store.SQL.ExecContext(ctx, "DELETE FROM cli_account_environments WHERE id=? AND result_status='expired'", id); err != nil {
+			lease.Close()
+			return err
+		}
+		lease.Close()
+		_ = os.Remove(lockPath)
+	}
+	return nil
+}

@@ -1,0 +1,255 @@
+# 星穹算力台二代内置模型清单：图像生成模型（9 款，全系支持运行期参数热调）
+models:
+  - id: "model-qwen-image-21-turbo"
+    name: "Qwen-Image 2.1 Turbo（中文排版极速出图）"
+    category: "image"
+    description: "通义极速文生图模型（7.1B，实测权重 30.2 GB），汉字海报与复杂构图渲染精度出众，自动启用 CPU 卸载与标准 OpenAI 生图 HTTP 服务（A100 40GB 推荐）。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 22
+    estimated_disk_gb: 35
+    model_repo: "Qwen/Qwen-Image-2.1-Turbo"
+    license_name: "Qwen-Research"
+    params_b: 7.1
+    default_quant: "bf16"
+    release_label: "2026-10 最新"
+    source_url: "https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "Qwen/Qwen-Image-2.1-Turbo"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 8
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2.1-Turbo"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 8}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-qwen-image-21"
+    name: "Qwen-Image 2.1（通义完整非蒸馏中文海报旗舰）"
+    category: "image"
+    description: "通义 30.4 万下载完整非蒸馏文生图旗舰（7.1B，实测 30.86 GB），支持 40 步高精中文海报排版与至多 2048×2048 超清画质，A100 40GB 稳跑标准生图接口。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 22
+    estimated_disk_gb: 36
+    model_repo: "Qwen/Qwen-Image-2.1"
+    license_name: "Qwen-Research"
+    params_b: 7.1
+    default_quant: "bf16"
+    release_label: "2026-09 旗舰"
+    source_url: "https://huggingface.co/Qwen/Qwen-Image-2.1"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "Qwen/Qwen-Image-2.1"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 40
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2.1"}
+      - {key: "steps", label: "默认采样步数", type: "number", default: 40}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-flux2-klein-4b"
+    name: "FLUX.2 [klein] 4B（黑森林轻量免门禁生图）"
+    category: "image"
+    description: "黑森林实验室 Apache-2.0 完全开放轻量版图像生成模型（3.9B，官方 4 步极速蒸馏），已自动跳过 7.2 GB 重复单文件，仅需拉取 14.9 GB，T4 16GB 即可拉起标准生图接口。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 12
+    estimated_disk_gb: 18
+    model_repo: "black-forest-labs/FLUX.2-klein-4B"
+    license_name: "Apache-2.0"
+    params_b: 3.9
+    default_quant: "bf16"
+    release_label: "2026 轻量"
+    source_url: "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "black-forest-labs/FLUX.2-klein-4B"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 4
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["flux-2-klein-4b.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/FLUX.2-klein-4B"}
+      - {key: "steps", label: "推理步数", type: "number", default: 4}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-z-image-turbo"
+    name: "Z-Image-Turbo（亚秒级高写实文生图）"
+    category: "image"
+    description: "通义 MAI 实验室高星标极速蒸馏文生图模型（6.2B，实测权重 30.6 GB，Apache-2.0），9 步（8 次前向）极速出图兼具逼真光影质感与双语文字能力，自动配置 CFG=0 与标准生图网关。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18
+    estimated_disk_gb: 34
+    model_repo: "Tongyi-MAI/Z-Image-Turbo"
+    license_name: "Apache-2.0"
+    params_b: 6.2
+    default_quant: "bf16"
+    release_label: "2026 爆款"
+    source_url: "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "Tongyi-MAI/Z-Image-Turbo"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 9
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Tongyi-MAI/Z-Image-Turbo"}
+      - {key: "steps", label: "采样步数", type: "number", default: 9}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-z-image-base"
+    name: "Z-Image 原版（高精写实非蒸馏文生图）"
+    category: "image"
+    description: "通义 MAI 实验室非蒸馏原版写实文生图模型（6.2B，实测仅 19.14 GB，Apache-2.0），50 步精细采样与自动 CFG=4.0 呈现细腻写实光影质感，单张 L4 24GB 流畅出图。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 16.5
+    estimated_disk_gb: 24
+    model_repo: "Tongyi-MAI/Z-Image"
+    license_name: "Apache-2.0"
+    params_b: 6.2
+    default_quant: "bf16"
+    release_label: "2026 高精原版"
+    source_url: "https://huggingface.co/Tongyi-MAI/Z-Image"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "Tongyi-MAI/Z-Image"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 50
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Tongyi-MAI/Z-Image"}
+      - {key: "steps", label: "采样步数", type: "number", default: 50}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-glm-image"
+    name: "GLM-Image（智谱中文长指令海报旗舰）"
+    category: "image"
+    description: "智谱 MIT 开源自回归+扩散混合生图模型（6.9B，实测 33.33 GB），擅长超长中文提示词理解、信息图与中文海报精细排版，自动对齐 32 倍数分辨率，A100 40GB 推荐。"
+    default_gpu: "A100-40GB"
+    estimated_vram_gb: 24
+    estimated_disk_gb: 38
+    model_repo: "zai-org/GLM-Image"
+    license_name: "MIT"
+    params_b: 6.9
+    default_quant: "bf16"
+    release_label: "2026 中文海报"
+    source_url: "https://huggingface.co/zai-org/GLM-Image"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "zai-org/GLM-Image"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 50
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "zai-org/GLM-Image"}
+      - {key: "steps", label: "采样步数", type: "number", default: 50}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-longcat-image"
+    name: "LongCat-Image（美团中文摄影写实标杆）"
+    category: "image"
+    description: "美团 Apache-2.0 开源 6.0B 摄影写实与中文海报标杆模型（实测 27.30 GB），自动启用显存卸载与 CFG 重归一，单卡 L4 24GB 即可输出东方人像与自然光影大片。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 18.5
+    estimated_disk_gb: 32
+    model_repo: "meituan-longcat/LongCat-Image"
+    license_name: "Apache-2.0"
+    params_b: 6
+    default_quant: "bf16"
+    release_label: "2026 摄影写实"
+    source_url: "https://huggingface.co/meituan-longcat/LongCat-Image"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "meituan-longcat/LongCat-Image"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 50
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "meituan-longcat/LongCat-Image"}
+      - {key: "steps", label: "采样步数", type: "number", default: 50}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-chroma1-hd"
+    name: "Chroma1-HD（8.9B 开放高美学写实艺术）"
+    category: "image"
+    description: "社区 11.5 万下载 Apache-2.0 高美学写实与创意艺术生图模型（8.9B），已跳过 16.6 GB 冗余单文件仅拉取 25.61 GB，单卡 L4 24GB 即可免门控高质出图。"
+    default_gpu: "L4-24GB"
+    estimated_vram_gb: 19
+    estimated_disk_gb: 30
+    model_repo: "lodestones/Chroma1-HD"
+    license_name: "Apache-2.0"
+    params_b: 8.9
+    default_quant: "bf16"
+    release_label: "2026 艺术美学"
+    source_url: "https://huggingface.co/lodestones/Chroma1-HD"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "lodestones/Chroma1-HD"
+      port: 8188
+      health_path: "/health"
+      resolution: "1024x1024"
+      steps: 40
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["Chroma1-HD.safetensors"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "lodestones/Chroma1-HD"}
+      - {key: "steps", label: "采样步数", type: "number", default: 40}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "1024x1024"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}
+  - id: "model-sdxl-turbo"
+    name: "SDXL-Turbo（T4 文生图）"
+    category: "image"
+    description: "蒸馏文生图模型，默认使用 4 步生成 512×512 图像。下载时优先保留 FP16 组件权重，跳过同名全精度副本、根目录整模型文件及 ONNX、BIN 文件。"
+    default_gpu: "T4-16GB"
+    estimated_vram_gb: 9.5
+    estimated_disk_gb: 16
+    model_repo: "stabilityai/sdxl-turbo"
+    license_name: "Stability-Non-Commercial"
+    params_b: 2.6
+    default_quant: "fp16"
+    release_label: "蒸馏文生图"
+    source_url: "https://huggingface.co/stabilityai/sdxl-turbo"
+    supports_tuning: true
+    workflow:
+      engine: "diffusers-image"
+      model_id: "stabilityai/sdxl-turbo"
+      port: 8188
+      health_path: "/health"
+      resolution: "512x512"
+      steps: 4
+      packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
+      ignore_patterns: ["sd_xl_turbo_1.0.safetensors", "sd_xl_turbo_1.0_fp16.safetensors", "*.onnx", "*.onnx_data", "*.bin", "vae_decoder/*", "vae_encoder/*"]
+      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+    extracted_params:
+      - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "stabilityai/sdxl-turbo"}
+      - {key: "steps", label: "采样步数", type: "number", default: 4}
+      - {key: "resolution", label: "默认分辨率", type: "string", default: "512x512"}
+      - {key: "port", label: "服务端口", type: "number", default: 8188}

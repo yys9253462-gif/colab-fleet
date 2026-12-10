@@ -1,0 +1,566 @@
+// 包 recipes 的四大推理引擎部署适配器（vLLM / GGUF / Diffusers / Audio）与三模态客户端接入模板生成器。
+package recipes
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
+)
+
+// DeployAdapter 定义各推理引擎将模型配方与用户参数渲染为远端启动脚本的标准接口。
+type DeployAdapter interface {
+	EngineKind() string
+	RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error)
+}
+
+// VLLMAdapter 负责 vLLM 大语言推理引擎脚本渲染。
+type VLLMAdapter struct{}
+
+// EngineKind 返回适配器对应的引擎标识。
+func (VLLMAdapter) EngineKind() string { return string(catalog.EngineVLLM) }
+
+// RenderScript 生成 vLLM 高速安装、架构预检、PTX 自愈与动态解析器启动脚本。
+func (VLLMAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return (VLLMAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+}
+
+func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+	modelID := resolveModelName(recipe, mergedParams)
+	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
+	maxLen := extractIntParam(mergedParams, recipe.WorkflowJSON, "max_model_len", 16384)
+	quant := extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", recipe.DefaultQuant)
+	pkgs := extractStringSlice(recipe.WorkflowJSON, "packages")
+	return runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
+		ModelID:       modelID,
+		Port:          port,
+		MaxModelLen:   maxLen,
+		SelectedQuant: quant,
+		Packages:      pkgs,
+		HFEndpoint:    hfEndpoint,
+		HFToken:       hfToken,
+	})
+}
+
+// GGUFAdapter 负责 llama-server GGUF 量化推理引擎脚本渲染。
+type GGUFAdapter struct{}
+
+// EngineKind 返回适配器对应的引擎标识。
+func (GGUFAdapter) EngineKind() string { return string(catalog.EngineLlamaServer) }
+
+// RenderScript 生成原生 CUDA llama-server 自动安装、智能选片与 --reasoning-format 自动识别启动脚本。
+func (GGUFAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return (GGUFAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+}
+
+func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+	modelID := resolveModelName(recipe, mergedParams)
+	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
+	quantTag := extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", "Q4_K_M")
+	ctxSize := extractIntParam(mergedParams, recipe.WorkflowJSON, "ctx_size", 16384)
+	// BUG-V2-10：同时兼容 ngl 与内置清单中使用的 gpu_layers 参数名
+	ngl := extractIntParamAny(mergedParams, recipe.WorkflowJSON, []string{"ngl", "gpu_layers"}, 99)
+	return runtimes.RenderLlamaLauncher(runtimes.LlamaParams{
+		ModelID:    modelID,
+		QuantTag:   quantTag,
+		CtxSize:    ctxSize,
+		NGL:        ngl,
+		Port:       port,
+		HFEndpoint: hfEndpoint,
+		HFToken:    hfToken,
+	})
+}
+
+// DiffusersAdapter 负责图像与视频（含 MiniMax-H3 音画同生）Diffusers 引擎脚本渲染。
+type DiffusersAdapter struct {
+	Modality string // "image" | "video"
+}
+
+// EngineKind 返回适配器对应的引擎标识。
+func (d DiffusersAdapter) EngineKind() string {
+	if d.Modality == "video" {
+		return string(catalog.EngineDiffusersVideo)
+	}
+	return string(catalog.EngineDiffusersImage)
+}
+
+// RenderScript 生成隔离虚拟环境、防毒视觉/音频扩展补装与多模态 HTTP 推理服务端启动脚本。
+func (d DiffusersAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return d.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+}
+
+func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+	defaultPort := 8188
+	defaultRes := "1024x1024"
+	if d.Modality == "video" {
+		defaultPort = 8200
+		defaultRes = ""
+	}
+	modelID := resolveModelName(recipe, mergedParams)
+	steps := extractIntParam(mergedParams, recipe.WorkflowJSON, "steps", 8)
+	if err := catalog.ValidateInferenceSteps(modelID, steps); err != nil {
+		return "", err
+	}
+	return runtimes.RenderMultimodalLauncher(runtimes.MultimodalParams{
+		Modality:        d.Modality,
+		ModelID:         modelID,
+		PipelineKind:    extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
+		Port:            extractPort(mergedParams, recipe.WorkflowJSON, defaultPort),
+		Steps:           steps,
+		Frames:          extractIntParam(mergedParams, recipe.WorkflowJSON, "frames", 49),
+		FPS:             extractIntParam(mergedParams, recipe.WorkflowJSON, "fps", 24),
+		Resolution:      extractStringParam(mergedParams, recipe.WorkflowJSON, "resolution", defaultRes),
+		Packages:        extractStringSlice(recipe.WorkflowJSON, "packages"),
+		IgnorePatterns:  extractStringSlice(recipe.WorkflowJSON, "ignore_patterns"),
+		HFEndpoint:      hfEndpoint,
+		HFToken:         hfToken,
+		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+	})
+}
+
+// AudioAdapter 负责语音合成、语音克隆与全曲 AI 音乐（含 MiniMax-Music3）引擎脚本渲染。
+type AudioAdapter struct{}
+
+// EngineKind 返回适配器对应的引擎标识。
+func (AudioAdapter) EngineKind() string { return string(catalog.EngineTTSServer) }
+
+// RenderScript 生成隔离虚拟环境音频与音乐推理服务启动脚本。
+func (AudioAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return (AudioAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+}
+
+func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+	return runtimes.RenderMultimodalLauncher(runtimes.MultimodalParams{
+		Modality:        "audio",
+		ModelID:         resolveModelName(recipe, mergedParams),
+		PipelineKind:    extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
+		Port:            extractPort(mergedParams, recipe.WorkflowJSON, 8090),
+		Steps:           extractIntParam(mergedParams, recipe.WorkflowJSON, "steps", 8),
+		Packages:        extractStringSlice(recipe.WorkflowJSON, "packages"),
+		IgnorePatterns:  extractStringSlice(recipe.WorkflowJSON, "ignore_patterns"),
+		HFEndpoint:      hfEndpoint,
+		HFToken:         hfToken,
+		TrustRemoteCode: recipe.Builtin || extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
+	})
+}
+
+// CustomAdapter 负责将自定义配方的 workflow_json["start_command"] 安全包装为后台拉起脚本。
+type CustomAdapter struct{}
+
+// EngineKind 返回自定义命令适配器标识。
+func (CustomAdapter) EngineKind() string { return "custom" }
+
+// RenderScript 安全渲染自定义配方的启动命令脚本（默认不注入 HuggingFace 令牌）。
+func (CustomAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return (CustomAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+}
+
+func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+	rawCmd := strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"]))
+	if rawCmd == "" {
+		return "", fmt.Errorf("自定义配方缺少非空的 workflow_json.start_command")
+	}
+	if hasDisallowedControl(rawCmd, true) {
+		return "", fmt.Errorf("自定义 start_command 包含非法控制字符，已拦截")
+	}
+	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
+	modelID, err := runtimes.SanitizeShellValue(resolveModelName(recipe, mergedParams), "model_id")
+	if err != nil {
+		return "", err
+	}
+	safeEndpoint, err := runtimes.SanitizeHTTPSURL(hfEndpoint)
+	if err != nil {
+		return "", err
+	}
+	safeToken, err := runtimes.SanitizeShellValue(hfToken, "hf_token")
+	if err != nil {
+		return "", err
+	}
+	portGuard, err := runtimes.RenderPortCleanup(port)
+	if err != nil {
+		return "", err
+	}
+
+	renderedCmd := strings.ReplaceAll(strings.ReplaceAll(rawCmd, "\r\n", "\n"), "\r", "\n")
+	renderedCmd = strings.ReplaceAll(renderedCmd, "{port}", strconv.Itoa(port))
+	renderedCmd = strings.ReplaceAll(renderedCmd, "{model_id}", modelID)
+	for k, v := range mergedParams {
+		placeholder := "{" + strings.TrimSpace(k) + "}"
+		if !strings.Contains(renderedCmd, placeholder) {
+			continue
+		}
+		safeVal, sErr := runtimes.SanitizeShellValue(toString(v), k)
+		if sErr != nil {
+			return "", sErr
+		}
+		renderedCmd = strings.ReplaceAll(renderedCmd, placeholder, safeVal)
+	}
+
+	var b strings.Builder
+	b.WriteString("#!/usr/bin/env bash\n")
+	b.WriteString("# 星穹算力台二代：自定义配方工作流后台安全启动脚本\n")
+	b.WriteString("set -e\n")
+	b.WriteString(fmt.Sprintf("export PORT=%d\n", port))
+	b.WriteString(fmt.Sprintf("export NEXUS_CUSTOM_PORT=%d\n", port))
+	b.WriteString(fmt.Sprintf("export MODEL_ID=\"%s\"\n", modelID))
+	b.WriteString(fmt.Sprintf("NEXUS_HF_ENDPOINT=\"%s\"\n", safeEndpoint))
+	b.WriteString(fmt.Sprintf("NEXUS_HF_TOKEN=\"%s\"\n", safeToken))
+	b.WriteString("if [ -n \"${NEXUS_HF_ENDPOINT:-}\" ]; then export HF_ENDPOINT=\"$NEXUS_HF_ENDPOINT\"; fi\n")
+	b.WriteString("if [ -n \"${NEXUS_HF_TOKEN:-}\" ]; then export HF_TOKEN=\"$NEXUS_HF_TOKEN\"; export HUGGING_FACE_HUB_TOKEN=\"$NEXUS_HF_TOKEN\"; fi\n")
+	b.WriteString(fmt.Sprintf("RUNNER_SCRIPT=\"/tmp/nexus_custom_runner_%d.sh\"\n", port))
+	b.WriteString(fmt.Sprintf("LOG_FILE=\"/tmp/nexus_custom_%d.log\"\n", port))
+	heredocDelim := randomHeredocDelimiter("__NEXUS_CUSTOM_RUNNER_", renderedCmd)
+	b.WriteString("rm -f \"$RUNNER_SCRIPT\"\n")
+	b.WriteString(fmt.Sprintf("cat <<'%s' > \"$RUNNER_SCRIPT\"\n", heredocDelim))
+	b.WriteString("#!/usr/bin/env bash\n")
+	b.WriteString("set -e\n")
+	b.WriteString(strings.TrimRight(renderedCmd, "\n") + "\n")
+	b.WriteString(heredocDelim + "\n")
+	b.WriteString("chmod 700 \"$RUNNER_SCRIPT\"\n")
+	b.WriteString("[ -L \"$LOG_FILE\" ] && rm -f \"$LOG_FILE\"\n")
+	b.WriteString(strings.TrimRight(portGuard, "\n") + "\n")
+	b.WriteString("nohup bash \"$RUNNER_SCRIPT\" > \"$LOG_FILE\" 2>&1 &\n")
+	b.WriteString("sleep 2\n")
+	b.WriteString("tail -n 25 \"$LOG_FILE\" 2>/dev/null || true\n")
+	return b.String(), nil
+}
+
+// randomHeredocDelimiter 生成带 24 位密码学随机十六进制后缀的多行文本分隔符，彻底杜绝自定义脚本正文提前闭合注入。
+func randomHeredocDelimiter(prefix, body string) string {
+	for i := 0; i < 8; i++ {
+		var buf [12]byte
+		if _, err := rand.Read(buf[:]); err == nil {
+			cand := prefix + hex.EncodeToString(buf[:]) + "__"
+			if !strings.Contains(body, cand) {
+				return cand
+			}
+		}
+	}
+	return prefix + "FALLBACK_SAFE_END__"
+}
+
+func shouldUseCustomStartCommand(recipe RecipeOut) bool {
+	if recipe.Builtin || recipe.WorkflowJSON == nil {
+		return false
+	}
+	cmd := strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"]))
+	if cmd == "" {
+		return false
+	}
+	if v, ok := recipe.WorkflowJSON["use_custom_start_command"].(bool); ok && v {
+		return true
+	}
+	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
+	switch eng {
+	case string(catalog.EngineVLLM), string(catalog.EngineLlamaServer), "gguf", "llama.cpp",
+		string(catalog.EngineDiffusersImage), "image",
+		string(catalog.EngineDiffusersVideo), "video-diffusers", "video",
+		string(catalog.EngineTTSServer), string(catalog.EngineAudioServer), "audio":
+		return false
+	default:
+		return true
+	}
+}
+
+// ResolveAdapter 根据模型工作流引擎、自定义启动命令与分类精准匹配部署适配器。
+func ResolveAdapter(recipe RecipeOut) DeployAdapter {
+	if declaredGatewayProtocol(recipe.WorkflowJSON) == catalog.ProtocolAudioTranscriptions {
+		// 内置与自定义语音转写（ASR）均执行其声明的 OpenAI 兼容 /v1/audio/transcriptions 启动命令。
+		return CustomAdapter{}
+	}
+	if shouldUseCustomStartCommand(recipe) {
+		return CustomAdapter{}
+	}
+	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
+	switch eng {
+	case string(catalog.EngineVLLM):
+		return VLLMAdapter{}
+	case string(catalog.EngineLlamaServer), "gguf", "llama.cpp":
+		return GGUFAdapter{}
+	case string(catalog.EngineDiffusersImage), "image":
+		return DiffusersAdapter{Modality: "image"}
+	case string(catalog.EngineDiffusersVideo), "video-diffusers", "video":
+		return DiffusersAdapter{Modality: "video"}
+	case string(catalog.EngineTTSServer), string(catalog.EngineAudioServer), "audio":
+		return AudioAdapter{}
+	}
+	switch strings.ToLower(strings.TrimSpace(recipe.Category)) {
+	case "image":
+		return DiffusersAdapter{Modality: "image"}
+	case "video":
+		return DiffusersAdapter{Modality: "video"}
+	case "audio":
+		return AudioAdapter{}
+	default:
+		if strings.Contains(strings.ToLower(recipe.ModelRepo), "gguf") {
+			return GGUFAdapter{}
+		}
+		return VLLMAdapter{}
+	}
+}
+
+func declaredGatewayProtocol(workflow map[string]any) catalog.Protocol {
+	return catalog.NormalizeDeclaredProtocol(extractStringParam(nil, workflow, "gateway_protocol", ""))
+}
+
+func validateAudioStartCommand(workflow map[string]any) error {
+	if declaredGatewayProtocol(workflow) == catalog.ProtocolAudioTranscriptions && strings.TrimSpace(toString(workflow["start_command"])) == "" {
+		return fmt.Errorf("%w: 自定义语音转写配方需要在 start_command 中填写启动转写服务的命令", ErrBadRequest)
+	}
+	return nil
+}
+
+type envAwareAdapter interface {
+	renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error)
+}
+
+// RenderDeployScript 通过对应引擎适配器为任意配方生成完整可执行的远端部署脚本。
+func RenderDeployScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
+	return RenderDeployScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+}
+
+// RenderDeployScriptWithEnv 在渲染远端部署脚本时同步透传安全校验后的 HF_ENDPOINT 与 HF_TOKEN。
+func RenderDeployScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+	adapter := ResolveAdapter(recipe)
+	if aware, ok := adapter.(envAwareAdapter); ok {
+		return aware.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, hfToken)
+	}
+	return adapter.RenderScript(recipe, mergedParams, hfEndpoint)
+}
+
+func resolveModelName(recipe RecipeOut, params map[string]any) string {
+	for _, k := range []string{"model_id", "model_name"} {
+		if v := strings.TrimSpace(toString(params[k])); v != "" {
+			return v
+		}
+	}
+	if recipe.WorkflowJSON != nil {
+		if v := strings.TrimSpace(toString(recipe.WorkflowJSON["model_id"])); v != "" {
+			return v
+		}
+	}
+	if strings.TrimSpace(recipe.ModelRepo) != "" {
+		return strings.TrimSpace(recipe.ModelRepo)
+	}
+	return recipe.ID
+}
+
+func resolveProtocolAndScopes(recipe RecipeOut) (protocol string, scopes []string) {
+	if declared := declaredGatewayProtocol(recipe.WorkflowJSON); declared == catalog.ProtocolAudioTranscriptions {
+		return string(declared), scopesForProtocol(string(declared))
+	}
+	eng := extractStringParam(nil, recipe.WorkflowJSON, "engine", "")
+	proto := catalog.ResolveProtocol(recipe.Category, eng)
+	if recipe.Builtin && proto == catalog.ProtocolAudio {
+		proto = catalog.ProtocolAudioSpeech
+	} else if !recipe.Builtin {
+		switch declared := declaredGatewayProtocol(recipe.WorkflowJSON); declared {
+		case catalog.ProtocolAudio, catalog.ProtocolAudioSpeech, catalog.ProtocolAudioTranscriptions:
+			proto = declared
+		}
+	}
+	return string(proto), scopesForProtocol(string(proto))
+}
+
+// scopesForProtocol 严格遵循最小权限原则，为各模态专属密钥仅签发对应模态作用域，严禁图像/视频/音频越权附赠 chat。
+func scopesForProtocol(protocol string) []string {
+	switch protocol {
+	case string(catalog.ProtocolImage):
+		return []string{"images"}
+	case string(catalog.ProtocolVideo):
+		return []string{"videos"}
+	case string(catalog.ProtocolAudio), string(catalog.ProtocolAudioSpeech), string(catalog.ProtocolAudioTranscriptions):
+		return []string{"audio"}
+	default:
+		return []string{"chat", "messages", "embeddings"}
+	}
+}
+
+func endpointPathForProtocol(protocol string) string {
+	switch protocol {
+	case string(catalog.ProtocolImage):
+		return "/v1/images/generations"
+	case string(catalog.ProtocolVideo):
+		return "/v1/videos/generations"
+	case string(catalog.ProtocolAudio), string(catalog.ProtocolAudioSpeech):
+		return "/v1/audio/speech"
+	case string(catalog.ProtocolAudioTranscriptions):
+		return "/v1/audio/transcriptions"
+	default:
+		return "/v1/chat/completions"
+	}
+}
+
+func buildGatewayExamples(baseURL, endpointURL, protocol, modelName, keyPlaceholder string) (curlEx, pyEx string, presets []map[string]any) {
+	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
+	switch protocol {
+	case string(catalog.ProtocolImage):
+		curlEx = fmt.Sprintf(`curl -sS "%s" -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d '{"model":"%s","prompt":"夕阳下的海崖灯塔，超清摄影","size":"1024x1024","response_format":"b64_json"}'`, endpointURL, keyPlaceholder, modelName)
+		pyEx = fmt.Sprintf("import base64\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=%q, api_key=%q)\nresp = client.images.generate(model=%q, prompt=\"夕阳下的海崖灯塔\", size=\"1024x1024\", response_format=\"b64_json\")\nopen(\"output.png\", \"wb\").write(base64.b64decode(resp.data[0].b64_json))\nprint(\"已保存 output.png\")", baseURL, keyPlaceholder, modelName)
+		presets = []map[string]any{
+			{"client": "Cherry Studio（绘图栏）", "base_url": baseURL, "model": modelName, "tip": "在绘图设置中填入接口地址、密钥与模型标识即可出图"},
+		}
+	case string(catalog.ProtocolVideo):
+		framesHint := 49
+		if strings.Contains(strings.ToLower(modelName), "minimax-h3") {
+			framesHint = 124
+		}
+		curlEx = fmt.Sprintf(`curl -sS --max-time 600 "%s" -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d '{"model":"%s","prompt":"日落海浪拍打沙滩，海鸥飞过天空","frames":%d,"fps":24}'`, endpointURL, keyPlaceholder, modelName, framesHint)
+		pyEx = fmt.Sprintf("import base64, httpx\n\nresp = httpx.post(%q, headers={\"Authorization\": \"Bearer %s\"}, json={\"model\": %q, \"prompt\": \"日落海浪拍打沙滩\", \"frames\": %d, \"fps\": 24}, timeout=600.0)\nresp.raise_for_status()\nopen(\"output.mp4\", \"wb\").write(base64.b64decode(resp.json()[\"data\"][0][\"b64_json\"]))\nprint(\"已保存 output.mp4\")", endpointURL, keyPlaceholder, modelName, framesHint)
+		presets = []map[string]any{
+			{"client": "星穹试验场（视频工坊）", "base_url": baseURL, "endpoint": endpointURL, "model": modelName, "tip": "在控制台「网关试验场 → 视频生成」选择该模型即可一键出片并归档"},
+			{"client": "OpenAI 兼容 HTTP / 脚本", "base_url": baseURL, "endpoint": endpointURL, "model": modelName, "tip": "POST /v1/videos/generations 并设置至少 600 秒超时，返回 base64 MP4 音画视频"},
+		}
+	case string(catalog.ProtocolAudioTranscriptions):
+		curlEx = fmt.Sprintf("curl --fail-with-body -sS %s -H %s --form-string %s -F 'file=@audio.wav' --form-string 'response_format=json'", quote(endpointURL), quote("Authorization: Bearer "+keyPlaceholder), quote("model="+modelName))
+		pyEx = fmt.Sprintf("from openai import OpenAI\n\nclient = OpenAI(base_url=%q, api_key=%q)\nwith open(\"audio.wav\", \"rb\") as audio:\n    result = client.audio.transcriptions.create(model=%q, file=audio, response_format=\"json\")\nprint(result.text)", baseURL, keyPlaceholder, modelName)
+		presets = []map[string]any{{"client": "OpenAI 兼容转写接口", "base_url": baseURL, "endpoint": endpointURL, "model": modelName, "tip": "将待转写的录音保存为 audio.wav，再运行示例。"}}
+	case string(catalog.ProtocolAudio), string(catalog.ProtocolAudioSpeech):
+		payload := map[string]string{"model": modelName, "input": "The audio test is complete.", "response_format": "wav"}
+		outFile := "output.wav"
+		presetTip := "填写网关地址与密钥，将要朗读的文本放在 input 字段。"
+		if strings.EqualFold(modelName, "MiniMaxAI/MiniMax-Music3") || strings.EqualFold(modelName, "MiniMax-Music3") {
+			payload["input"] = "[Verse]\n夜风轻拂霓虹海岸线\n[Chorus]\n迎接清晨第一束曙光"
+			payload["voice"] = "pop ballad, warm female vocal, acoustic guitar, 95 BPM"
+			outFile = "music.wav"
+			presetTip = "在 voice 字段填入曲风/乐器/人声描述，在 input 传入分段歌词即可生成整曲 WAV"
+		}
+		body, _ := json.Marshal(payload)
+		curlEx = fmt.Sprintf("curl -fsS %s -H %s -H 'Content-Type: application/json' -d %s --output %s", quote(endpointURL), quote("Authorization: Bearer "+keyPlaceholder), quote(string(body)), outFile)
+		pyEx = fmt.Sprintf("import httpx\n\nresp = httpx.post(%q, headers={\"Authorization\": %q}, json=%s, timeout=300.0)\nresp.raise_for_status()\nopen(%q, \"wb\").write(resp.content)\nprint(\"已保存 %s\")", endpointURL, "Bearer "+keyPlaceholder, body, outFile, outFile)
+		presets = []map[string]any{
+			{"client": "星穹试验场（音频工坊）", "base_url": baseURL, "endpoint": endpointURL, "model": modelName, "tip": presetTip},
+			{"client": "OpenAI TTS / Cherry Studio", "base_url": baseURL, "endpoint": endpointURL, "model": modelName, "tip": "选择 OpenAI 兼容语音接口 POST /v1/audio/speech，填入网关基础地址与专属密钥"},
+		}
+	default:
+		curlEx = fmt.Sprintf(`curl -sS "%s" -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d '{"model":"%s","messages":[{"role":"user","content":"你好，请简短自我介绍"}]}'`, endpointURL, keyPlaceholder, modelName)
+		pyEx = fmt.Sprintf("from openai import OpenAI\n\nclient = OpenAI(base_url=%q, api_key=%q)\nresp = client.chat.completions.create(model=%q, messages=[{\"role\": \"user\", \"content\": \"你好，请简短自我介绍\"}])\nprint(resp.choices[0].message.content)", baseURL, keyPlaceholder, modelName)
+		presets = []map[string]any{
+			{"client": "Cherry Studio", "base_url": baseURL, "model": modelName, "tip": "选择 OpenAI 兼容渠道，填入地址、密钥与模型标识"},
+			{"client": "ChatBox", "base_url": baseURL, "model": modelName, "tip": "接口模式选择自定义 OpenAI 兼容服务"},
+			{"client": "Cursor / Cline", "base_url": baseURL, "model": modelName, "tip": "开启覆盖基础地址并填入本网关地址与专属密钥"},
+		}
+	}
+	return curlEx, pyEx, presets
+}
+
+func extractPort(params, wf map[string]any, fallback int) int {
+	for _, src := range []map[string]any{params, wf} {
+		for _, k := range []string{"port", "service_port"} {
+			if n := toInt(src[k]); n >= 1 && n <= 65535 {
+				return n
+			}
+		}
+	}
+	return fallback
+}
+
+func extractIntParam(params, wf map[string]any, key string, fallback int) int {
+	return extractIntParamAny(params, wf, []string{key}, fallback)
+}
+
+func extractIntParamAny(params, wf map[string]any, keys []string, fallback int) int {
+	for _, key := range keys {
+		if n := toInt(params[key]); n > 0 {
+			return n
+		}
+	}
+	for _, key := range keys {
+		if n := toInt(wf[key]); n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
+func extractStringParam(params, wf map[string]any, key, fallback string) string {
+	if v := strings.TrimSpace(toString(params[key])); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(toString(wf[key])); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func extractStringSlice(wf map[string]any, key string) []string {
+	if wf == nil {
+		return nil
+	}
+	raw, ok := wf[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return append([]string(nil), v...)
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, it := range v {
+			if s := strings.TrimSpace(toString(it)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func toString(v any) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		if x == float64(int64(x)) {
+			return strconv.FormatInt(int64(x), 10)
+		}
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case bool:
+		return strconv.FormatBool(x)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func toInt(v any) int {
+	if v == nil {
+		return 0
+	}
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(x))
+		return n
+	default:
+		return 0
+	}
+}
+
+// extractBoolParam 读取配方工作流中的布尔开关（仅接受 JSON 布尔 true 或字符串 "true"/"1"）。
+func extractBoolParam(wf map[string]any, key string) bool {
+	switch v := wf[key].(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true" || v == "1"
+	}
+	return false
+}

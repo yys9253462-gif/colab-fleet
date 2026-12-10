@@ -1,0 +1,767 @@
+// 包 migratev1 提供星穹算力台一代数据目录（nexus.db、Fernet 密文保险箱与隔离账号钥匙串）向二代的只读无损迁移器。
+package migratev1
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	_ "modernc.org/sqlite"
+)
+
+// AllV1Tables 按外键依赖顺序列出一代全部 22 张业务表。
+var AllV1Tables = []string{
+	"admin_auth",
+	"admin_sessions",
+	"system_settings",
+	"accounts",
+	"oauth_pkce_sessions",
+	"cu_batches",
+	"pool_nodes",
+	"racer_tasks",
+	"guard_policies",
+	"ledger_records",
+	"gateway_keys",
+	"gateway_config",
+	"gateway_requests",
+	"workbench_executions",
+	"recipes",
+	"recipe_deployments",
+	"playground_tasks",
+	"audit_logs",
+	"racer_presets",
+	"workbench_snippets",
+	"proxy_subscriptions",
+	"proxy_nodes",
+}
+
+// encryptedColumnsByTable 记录需要从一代 Fernet 解密并转存为二代 AES-256-GCM 的密文字段。
+var encryptedColumnsByTable = map[string]map[string]bool{
+	"accounts": {
+		"proxy_encrypted":       true,
+		"credentials_encrypted": true,
+	},
+	"pool_nodes": {
+		"ssh_credential_encrypted": true,
+		"proxy_token_encrypted":    true,
+	},
+	"proxy_subscriptions": {
+		"url_encrypted": true,
+	},
+	"proxy_nodes": {
+		"config_encrypted": true,
+	},
+}
+
+// Options 控制一代无损迁移行为。
+type Options struct {
+	SourceDataDir string
+	V1MasterKey   string
+	DryRun        bool
+}
+
+// TableReport 记录单张业务表的迁移前后行数与密文转换统计。
+type TableReport struct {
+	Table              string `json:"table"`
+	SourcePresent      bool   `json:"source_present"`
+	SourceRows         int    `json:"source_rows"`
+	MigratedRows       int    `json:"migrated_rows"`
+	SecretsReencrypted int    `json:"secrets_reencrypted"`
+}
+
+// Report 汇总整次一代无损迁移的核验结论。
+type Report struct {
+	SourceDir              string        `json:"source_dir"`
+	DryRun                 bool          `json:"dry_run"`
+	TablesTotal            int           `json:"tables_total"`
+	TablesMigrated         int           `json:"tables_migrated"`
+	RowsMigrated           int           `json:"rows_migrated"`
+	SecretsReencrypted     int           `json:"secrets_reencrypted"`
+	KeyringTokensRecovered int           `json:"keyring_tokens_recovered"`
+	VaultFilesRecovered    int           `json:"vault_files_recovered"`
+	IntegrityOK            bool          `json:"integrity_ok"`
+	Tables                 []TableReport `json:"tables"`
+}
+
+// Run 以严格只读模式读取一代目录并原子无损导入二代数据库。
+func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Options) (*Report, error) {
+	srcDir, err := filepath.Abs(strings.TrimSpace(opts.SourceDataDir))
+	if err != nil {
+		return nil, fmt.Errorf("解析一代数据目录路径失败: %w", err)
+	}
+	srcDBPath := filepath.Join(srcDir, "nexus.db")
+	if _, statErr := os.Stat(srcDBPath); statErr != nil {
+		return nil, fmt.Errorf("未找到一代数据库文件 %s: %w", srcDBPath, statErr)
+	}
+
+	v1Secret, err := resolveV1MasterKey(srcDir, opts.V1MasterKey)
+	if err != nil {
+		return nil, err
+	}
+	var srcVault *core.Vault
+	if v1Secret != "" {
+		srcVault = core.NewVaultWithSecret(filepath.Join(srcDir, "vault"), v1Secret)
+	}
+
+	// 只读方式打开一代库（采用 url.URL 安全编码路径，确保兼容含特殊字符路径且零修改源目录任何字节）。
+	srcSlash := filepath.ToSlash(srcDBPath)
+	if !strings.HasPrefix(srcSlash, "/") {
+		srcSlash = "/" + srcSlash
+	}
+	srcURL := url.URL{
+		Scheme:   "file",
+		Path:     srcSlash,
+		RawQuery: url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)"}}.Encode(),
+	}
+	srcDB, err := sql.Open("sqlite", srcURL.String())
+	if err != nil {
+		return nil, fmt.Errorf("只读打开一代数据库失败: %w", err)
+	}
+	defer srcDB.Close()
+
+	report := &Report{
+		SourceDir:   srcDir,
+		DryRun:      opts.DryRun,
+		TablesTotal: len(AllV1Tables),
+		Tables:      make([]TableReport, 0, len(AllV1Tables)),
+	}
+
+	// 提前在开启写事务前探测目标库各表列清单；纯只读干跑（dry-run 且 dstStore == nil）时完全不触碰二代目标库。
+	dstColsByTable := make(map[string][]string, len(AllV1Tables))
+	if dstStore != nil && dstStore.SQL != nil {
+		for _, table := range AllV1Tables {
+			dstCols, err := targetColumns(ctx, dstStore.SQL, table)
+			if err != nil {
+				return nil, fmt.Errorf("检查二代目标表 %s 失败: %w", table, err)
+			}
+			dstColsByTable[table] = dstCols
+		}
+	} else if !opts.DryRun {
+		return nil, errors.New("正式迁移模式必须提供已初始化的二代数据库连接")
+	}
+
+	var tx *sql.Tx
+	if !opts.DryRun {
+		if dstVault == nil {
+			return nil, errors.New("正式迁移模式必须提供二代加密保险箱")
+		}
+		tx, err = dstStore.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, fmt.Errorf("开启二代迁移事务失败: %w", err)
+		}
+		defer tx.Rollback()
+	}
+
+	for _, table := range AllV1Tables {
+		srcCols, exists, err := inspectTableColumns(ctx, srcDB, table)
+		if err != nil {
+			return nil, fmt.Errorf("探测一代数据表 %s 结构失败: %w", table, err)
+		}
+		if !exists {
+			report.Tables = append(report.Tables, TableReport{Table: table, SourcePresent: false})
+			continue
+		}
+		var commonCols []string
+		if dstStore != nil && dstStore.SQL != nil {
+			commonCols = intersectColumns(srcCols, dstColsByTable[table])
+		} else {
+			commonCols = srcCols
+		}
+		if len(commonCols) == 0 {
+			continue
+		}
+
+		tr, recoveredTokens, recoveredVaults, err := migrateTable(
+			ctx, srcDB, tx, table, commonCols, srcDir, srcVault, dstVault, opts.DryRun,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("迁移数据表 %s 失败: %w", table, err)
+		}
+		report.Tables = append(report.Tables, tr)
+		report.TablesMigrated++
+		report.RowsMigrated += tr.MigratedRows
+		report.SecretsReencrypted += tr.SecretsReencrypted
+		report.KeyringTokensRecovered += recoveredTokens
+		report.VaultFilesRecovered += recoveredVaults
+	}
+
+	report.IntegrityOK = true
+	for _, tr := range report.Tables {
+		if tr.SourcePresent && tr.SourceRows != tr.MigratedRows {
+			report.IntegrityOK = false
+			break
+		}
+	}
+
+	if !opts.DryRun {
+		reportJSON, _ := json.Marshal(report)
+		nowISO := core.UTCNowISO()
+		runID := "mig-" + uuid.NewString()[:12]
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO v1_migration_runs (id, source_dir, tables_migrated, rows_migrated, secrets_reencrypted, keyring_tokens_recovered, report_json, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			runID, srcDir, report.TablesMigrated, report.RowsMigrated, report.SecretsReencrypted, report.KeyringTokensRecovered, string(reportJSON), nowISO,
+		); err != nil {
+			return nil, fmt.Errorf("记录一代迁移报告失败: %w", err)
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			 VALUES (?, 'migrator', 'migrate_v1', ?, 'ok', ?, ?, ?)`,
+			"aud-"+uuid.NewString()[:12],
+			srcDir,
+			fmt.Sprintf("一代无损迁移完成：%d 张表、%d 行记录、%d 处密文转加密", report.TablesMigrated, report.RowsMigrated, report.SecretsReencrypted),
+			string(reportJSON),
+			nowISO,
+		); err != nil {
+			return nil, fmt.Errorf("写入迁移审计日志失败: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("提交一代迁移事务失败: %w", err)
+		}
+	}
+
+	return report, nil
+}
+
+func migrateTable(
+	ctx context.Context,
+	srcDB *sql.DB,
+	dstTx *sql.Tx,
+	table string,
+	cols []string,
+	srcDir string,
+	srcVault *core.Vault,
+	dstVault *core.Vault,
+	dryRun bool,
+) (TableReport, int, int, error) {
+	tr := TableReport{Table: table, SourcePresent: true}
+	colList := strings.Join(cols, ", ")
+	rows, err := srcDB.QueryContext(ctx, fmt.Sprintf("SELECT %s FROM %s", colList, table))
+	if err != nil {
+		return tr, 0, 0, err
+	}
+	defer rows.Close()
+
+	encCols := encryptedColumnsByTable[table]
+	placeholders := make([]string, len(cols))
+	for i := range cols {
+		placeholders[i] = "?"
+	}
+	primaryKey := "id"
+	switch table {
+	case "admin_sessions":
+		primaryKey = "token_hash"
+	case "system_settings":
+		primaryKey = "key"
+	case "oauth_pkce_sessions":
+		primaryKey = "session_id"
+	}
+	updates := make([]string, 0, len(cols))
+	for _, column := range cols {
+		if column != primaryKey {
+			updates = append(updates, column+" = excluded."+column)
+		}
+	}
+	conflictAction := "DO NOTHING"
+	if len(updates) > 0 {
+		conflictAction = "DO UPDATE SET " + strings.Join(updates, ", ")
+		// 铁血保护二代 54 款官方内置模型配方：迁移一代旧 recipes 表时严禁覆写 builtin=1 官方配方。
+		if table == "recipes" {
+			conflictAction += " WHERE recipes.builtin = 0"
+		}
+	}
+	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) %s", table, colList,
+		strings.Join(placeholders, ", "), primaryKey, conflictAction)
+
+	colIndex := make(map[string]int, len(cols))
+	for i, c := range cols {
+		colIndex[c] = i
+	}
+
+	recoveredTokens := 0
+	recoveredVaults := 0
+
+	for rows.Next() {
+		tr.SourceRows++
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return tr, recoveredTokens, recoveredVaults, err
+		}
+
+		// 将密文字段从一代 Fernet 解密并转存为二代 AES-256-GCM。
+		for colName := range encCols {
+			idx, ok := colIndex[colName]
+			if !ok {
+				continue
+			}
+			rawStr := anyToString(vals[idx])
+			if strings.TrimSpace(rawStr) == "" {
+				continue
+			}
+			if srcVault == nil {
+				return tr, recoveredTokens, recoveredVaults, errors.New("检测到一代加密字段，但未找到一代主密钥（请检查源目录 vault/master.key 或传入 --v1-master-key）")
+			}
+			plain, decErr := srcVault.Decrypt(rawStr)
+			if decErr != nil {
+				return tr, recoveredTokens, recoveredVaults, fmt.Errorf("表 %s 字段 %s 解密失败: %w", table, colName, decErr)
+			}
+			if !dryRun && dstVault != nil {
+				reEnc, encErr := dstVault.Encrypt(plain)
+				if encErr != nil {
+					return tr, recoveredTokens, recoveredVaults, encErr
+				}
+				vals[idx] = reEnc
+			}
+			tr.SecretsReencrypted++
+		}
+
+		// 针对 system_settings 递归解密并重加密嵌套密文（default_proxy_encrypted 与 webhooks[].url_encrypted）。
+		if table == "system_settings" {
+			keyIdx, hasKey := colIndex["key"]
+			valIdx, hasVal := colIndex["value_json"]
+			if hasKey && hasVal {
+				settingKey := strings.TrimSpace(anyToString(vals[keyIdx]))
+				rawValJSON := anyToString(vals[valIdx])
+				nextJSON, reencCnt, secErr := reencryptSystemSettingValue(settingKey, rawValJSON, srcVault, dstVault, dryRun)
+				if secErr != nil {
+					return tr, recoveredTokens, recoveredVaults, secErr
+				}
+				if reencCnt > 0 {
+					if !dryRun {
+						vals[valIdx] = nextJSON
+					}
+					tr.SecretsReencrypted += reencCnt
+				}
+			}
+		}
+
+		// 针对账号表额外恢复独立保险箱文件与隔离 CLI 钥匙串中的谷歌 OAuth 凭据。
+		if table == "accounts" {
+			idIdx, hasID := colIndex["id"]
+			credIdx, hasCred := colIndex["credentials_encrypted"]
+			if hasID && hasCred {
+				accID := anyToString(vals[idIdx])
+				mergedCred, fromVault, fromKeyring, recErr := recoverAccountExternalCredentials(srcDir, accID, anyToString(vals[credIdx]), srcVault, dstVault)
+				if recErr != nil {
+					return tr, recoveredTokens, recoveredVaults, recErr
+				}
+				if fromVault {
+					recoveredVaults++
+				}
+				if fromKeyring {
+					recoveredTokens++
+				}
+				if mergedCred != "" && mergedCred != anyToString(vals[credIdx]) {
+					vals[credIdx] = mergedCred
+					tr.SecretsReencrypted++
+				}
+			}
+		}
+
+		if !dryRun && dstTx != nil {
+			if _, execErr := dstTx.ExecContext(ctx, insertSQL, vals...); execErr != nil {
+				return tr, recoveredTokens, recoveredVaults, execErr
+			}
+		}
+		tr.MigratedRows++
+	}
+	return tr, recoveredTokens, recoveredVaults, rows.Err()
+}
+
+func recoverAccountExternalCredentials(
+	srcDir, accID, currentV2Cipher string,
+	srcVault, dstVault *core.Vault,
+) (updatedV2Cipher string, fromVault bool, fromKeyring bool, err error) {
+	if accID == "" {
+		return currentV2Cipher, false, false, nil
+	}
+	merged := make(map[string]any)
+	// 原凭据非 JSON 对象时不能静默丢弃：能解密则原文保留到保留键；都解不开时，若确有外部凭据要合并则中止，避免覆盖原凭据。
+	var baseErr error
+	if currentV2Cipher != "" {
+		decoded := false
+		for _, v := range []*core.Vault{dstVault, srcVault} {
+			if v == nil {
+				continue
+			}
+			if v.DecryptJSON(currentV2Cipher, &merged) == nil {
+				decoded = true
+				break
+			}
+			merged = make(map[string]any)
+			if plain, decErr := v.Decrypt(currentV2Cipher); decErr == nil {
+				if strings.TrimSpace(plain) != "" {
+					merged["v1_credentials_raw"] = plain
+				}
+				decoded = true
+				break
+			}
+		}
+		if !decoded && (dstVault != nil || srcVault != nil) {
+			baseErr = fmt.Errorf("账号 %s 现有凭据密文无法解密，已中止合并以免覆盖", accID)
+		}
+	}
+
+	// 1. 尝试恢复一代 data/vault/account_<id>.enc
+	vaultFile := filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", sanitizeIdent(accID)))
+	if rawBytes, readErr := os.ReadFile(vaultFile); readErr == nil && len(strings.TrimSpace(string(rawBytes))) > 0 {
+		if srcVault == nil {
+			return "", false, false, fmt.Errorf("发现一代保险箱文件 %s 但缺少一代主密钥", vaultFile)
+		}
+		var filePayload map[string]any
+		if decErr := srcVault.DecryptJSON(strings.TrimSpace(string(rawBytes)), &filePayload); decErr != nil {
+			return "", false, false, fmt.Errorf("解密一代保险箱文件 %s 失败: %w", vaultFile, decErr)
+		}
+		for k, v := range filePayload {
+			if _, exists := merged[k]; !exists {
+				merged[k] = v
+			}
+		}
+		fromVault = true
+	}
+
+	// 2. 尝试恢复一代隔离目录 keyring.enc 与原生 keyring_pass.cfg 中的 OAuth 令牌
+	profileDir := filepath.Join(srcDir, "cli_profiles", sanitizeIdent(accID))
+	if tokJSON, ok, kErr := readV1ProfileOAuthToken(profileDir, srcVault); kErr != nil {
+		return "", fromVault, false, kErr
+	} else if ok && tokJSON != "" {
+		var parsed map[string]any
+		if json.Unmarshal([]byte(tokJSON), &parsed) == nil && len(parsed) > 0 {
+			for k, v := range parsed {
+				merged[k] = v
+			}
+		} else {
+			merged["oauth_token_raw"] = tokJSON
+		}
+		fromKeyring = true
+	}
+
+	if !fromVault && !fromKeyring {
+		return currentV2Cipher, false, false, nil
+	}
+	if baseErr != nil {
+		return "", fromVault, fromKeyring, baseErr
+	}
+	if dstVault == nil {
+		// 纯只读干跑模式无需写入二代密文，仅回传非空哨兵值以统计重加密计数。
+		return "dry-run-verified", fromVault, fromKeyring, nil
+	}
+	enc, encErr := dstVault.EncryptJSON(merged)
+	if encErr != nil {
+		return "", fromVault, fromKeyring, encErr
+	}
+	return enc, fromVault, fromKeyring, nil
+}
+
+// reencryptSystemSettingValue 递归解密并重加密 system_settings 中的嵌套密文（默认出口代理与外部告警通道回调地址）。
+func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.Vault, dryRun bool) (string, int, error) {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return rawJSON, 0, nil
+	}
+	switch key {
+	case "default_proxy_encrypted":
+		var encVal string
+		if err := json.Unmarshal([]byte(trimmed), &encVal); err != nil {
+			return rawJSON, 0, nil
+		}
+		encVal = strings.TrimSpace(encVal)
+		if encVal == "" {
+			return rawJSON, 0, nil
+		}
+		if srcVault == nil {
+			return "", 0, errors.New("检测到一代加密默认出口代理（default_proxy_encrypted），但未找到一代主密钥")
+		}
+		plain, err := srcVault.Decrypt(encVal)
+		if err != nil {
+			return "", 0, fmt.Errorf("解密 system_settings.default_proxy_encrypted 失败: %w", err)
+		}
+		if dryRun || dstVault == nil {
+			return rawJSON, 1, nil
+		}
+		reEnc, err := dstVault.Encrypt(plain)
+		if err != nil {
+			return "", 0, err
+		}
+		outBytes, err := json.Marshal(reEnc)
+		if err != nil {
+			return "", 0, err
+		}
+		return string(outBytes), 1, nil
+
+	case "webhooks":
+		var items []map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil || len(items) == 0 {
+			return rawJSON, 0, nil
+		}
+		reencCount := 0
+		for i := range items {
+			for _, field := range []string{"url_encrypted", "secret_encrypted"} {
+				rawEnc, _ := items[i][field].(string)
+				rawEnc = strings.TrimSpace(rawEnc)
+				if rawEnc == "" {
+					continue
+				}
+				if srcVault == nil {
+					return "", 0, fmt.Errorf("检测到一代加密告警通道（webhooks.%s），但未找到一代主密钥", field)
+				}
+				plain, err := srcVault.Decrypt(rawEnc)
+				if err != nil {
+					return "", 0, fmt.Errorf("解密 system_settings.webhooks[%d].%s 失败: %w", i, field, err)
+				}
+				reencCount++
+				if !dryRun && dstVault != nil {
+					reEnc, err := dstVault.Encrypt(plain)
+					if err != nil {
+						return "", 0, err
+					}
+					items[i][field] = reEnc
+				}
+			}
+		}
+		if reencCount == 0 || dryRun || dstVault == nil {
+			return rawJSON, reencCount, nil
+		}
+		outBytes, err := json.Marshal(items)
+		if err != nil {
+			return "", 0, err
+		}
+		return string(outBytes), reencCount, nil
+	default:
+		return rawJSON, 0, nil
+	}
+}
+
+func readV1ProfileOAuthToken(profileDir string, srcVault *core.Vault) (string, bool, error) {
+	// 2a. Fernet 加密版 keyring.enc（键名 google-colab-cli\x1foauth_token）
+	encPath := filepath.Join(profileDir, "keyring.enc")
+	if rawBytes, err := os.ReadFile(encPath); err == nil && strings.TrimSpace(string(rawBytes)) != "" {
+		if srcVault == nil {
+			return "", false, fmt.Errorf("发现加密隔离钥匙串 %s 但缺少一代主密钥", encPath)
+		}
+		var kv map[string]string
+		if decErr := srcVault.DecryptJSON(strings.TrimSpace(string(rawBytes)), &kv); decErr != nil {
+			return "", false, fmt.Errorf("解密隔离钥匙串 %s 失败: %w", encPath, decErr)
+		}
+		if val := strings.TrimSpace(kv["google-colab-cli\x1foauth_token"]); val != "" {
+			return val, true, nil
+		}
+	}
+
+	// 2b. 原生明文/编码版 keyring_pass.cfg（兼容 Linux 与 Windows 两种隔离路径）
+	candidates := []string{
+		filepath.Join(profileDir, ".local", "share", "python_keyring", "keyring_pass.cfg"),
+		filepath.Join(profileDir, "AppData", "Local", "Python Keyring", "keyring_pass.cfg"),
+	}
+	for _, p := range candidates {
+		if val, ok := parseKeyringPassINI(p, "google-colab-cli", "oauth_token"); ok {
+			return val, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// parseKeyringPassINI 解析 Python keyrings.alt PlaintextKeyring 的 INI 键值对，完整兼容多行折行续写与十六进制转义（如 _2D / _5F）。
+func parseKeyringPassINI(path, section, key string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+
+	inSection := false
+	capturing := false
+	var valBuilder strings.Builder
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		rawLine := scanner.Text()
+		trimmed := strings.TrimSpace(rawLine)
+
+		// Python configparser 续行以空格或制表符缩进开头，需拼接到上一个键的值中。
+		if capturing {
+			if len(rawLine) > 0 && (rawLine[0] == ' ' || rawLine[0] == '\t') {
+				if trimmed != "" {
+					valBuilder.WriteString(trimmed)
+				}
+				continue
+			}
+			// 遇到新节、新键或空行结束当前多行值收集。
+			break
+		}
+
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			secName := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+			inSection = strings.EqualFold(secName, section) || strings.EqualFold(decodeKeyringEscaped(secName), section)
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		idx := strings.IndexByte(trimmed, '=')
+		if idx <= 0 {
+			continue
+		}
+		k := strings.TrimSpace(trimmed[:idx])
+		if !strings.EqualFold(k, key) && !strings.EqualFold(decodeKeyringEscaped(k), key) {
+			continue
+		}
+		valBuilder.WriteString(strings.TrimSpace(trimmed[idx+1:]))
+		capturing = true
+	}
+
+	val := strings.TrimSpace(valBuilder.String())
+	if val == "" {
+		return "", false
+	}
+	// keyrings.alt 对长值常存标准 Base64（可能带换行折行），解码后为合法 JSON 则直接还原。
+	compact := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, val)
+	if decoded, decErr := base64.StdEncoding.DecodeString(compact); decErr == nil {
+		decStr := strings.TrimSpace(string(decoded))
+		if strings.HasPrefix(decStr, "{") && strings.HasSuffix(decStr, "}") {
+			return decStr, true
+		}
+	}
+	return val, true
+}
+
+// decodeKeyringEscaped 按 keyrings.alt.escape 规则将任意 _XX（不区分大小写十六进制编码，如 _2D/-、_5F/_）还原为原字符。
+func decodeKeyringEscaped(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '_' && i+2 < len(s) {
+			if hi, ok1 := hexDigit(s[i+1]); ok1 {
+				if lo, ok2 := hexDigit(s[i+2]); ok2 {
+					b.WriteByte(byte(hi<<4 | lo))
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hexDigit(c byte) (int, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10, true
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func resolveV1MasterKey(srcDir, explicitKey string) (string, error) {
+	if clean := strings.TrimSpace(explicitKey); clean != "" {
+		return clean, nil
+	}
+	keyPath := filepath.Join(srcDir, "vault", "master.key")
+	if b, err := os.ReadFile(keyPath); err == nil {
+		if clean := strings.TrimSpace(string(b)); clean != "" {
+			return clean, nil
+		}
+	}
+	return "", nil
+}
+
+func targetColumns(ctx context.Context, conn *sql.DB, table string) ([]string, error) {
+	// table comes from AllV1Tables. Both PostgreSQL and SQLite return column
+	// metadata for an empty result without reading application rows.
+	rows, err := conn.QueryContext(ctx, "SELECT * FROM "+table+" LIMIT 0")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return rows.Columns()
+}
+
+func inspectTableColumns(ctx context.Context, conn *sql.DB, table string) ([]string, bool, error) {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	var cols []string
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return nil, false, err
+		}
+		cols = append(cols, name)
+	}
+	return cols, len(cols) > 0, rows.Err()
+}
+
+func intersectColumns(src, dst []string) []string {
+	dstSet := make(map[string]bool, len(dst))
+	for _, c := range dst {
+		dstSet[c] = true
+	}
+	out := make([]string, 0, len(src))
+	for _, c := range src {
+		if dstSet[c] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func anyToString(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	default:
+		return fmt.Sprint(t)
+	}
+}
+
+func sanitizeIdent(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}

@@ -1,0 +1,32 @@
+{
+  "name": "colab-nexus-v2-web",
+  "private": true,
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "星穹算力台二代（Vue 3 组合式强类型前端控制面板）",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "gen:api": "openapi-typescript src/shared/api/openapi.json -o src/shared/api/schema.generated.ts",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 4173"
+  },
+  "dependencies": {
+    "@tanstack/vue-query": "^5.66.0",
+    "lucide-vue-next": "^0.475.0",
+    "pinia": "^3.0.1",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@vitejs/plugin-vue": "^5.2.1",
+    "autoprefixer": "^10.4.20",
+    "openapi-typescript": "^7.6.1",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "vue-tsc": "^2.2.0"
+  }
+}

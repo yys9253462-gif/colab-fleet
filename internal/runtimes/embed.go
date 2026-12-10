@@ -1,0 +1,463 @@
+// 包 runtimes 编译期内嵌全部远端推理服务端与启动/探针脚本，并提供防命令注入的安全渲染器。
+package runtimes
+
+import (
+	"embed"
+	"fmt"
+	"io/fs"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+//go:embed assets/*.py assets/*.sh
+var embeddedAssetsFS embed.FS
+
+const shellForbiddenChars = ";|&$`<>!\"'\\\n\r\x00"
+
+var (
+	safeHTTPSURLRe = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
+	safePipPkgRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:==[A-Za-z0-9.+_-]{1,32})?$`)
+	safeHealthRe   = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
+	safeLogFileRe  = regexp.MustCompile(`^/tmp/nexus_[A-Za-z0-9._-]{1,80}\.log$`)
+	safeIgnoreRe   = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
+)
+
+// VLLMParams 描述渲染 vLLM 启动脚本所需的强类型参数。
+type VLLMParams struct {
+	ModelID       string
+	Port          int
+	MaxModelLen   int
+	SelectedQuant string
+	Packages      []string
+	HFEndpoint    string
+	HFToken       string
+}
+
+// LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
+type LlamaParams struct {
+	ModelID    string
+	QuantTag   string
+	CtxSize    int
+	NGL        int
+	Port       int
+	HFEndpoint string
+	HFToken    string
+}
+
+// MultimodalParams 描述渲染图像/音画视频/语音与音乐多模态推理服务启动脚本的参数。
+type MultimodalParams struct {
+	Modality       string // image | video | audio
+	ModelID        string
+	PipelineKind   string
+	Port           int
+	Steps          int
+	Frames         int
+	FPS            int
+	Resolution     string
+	Packages       []string
+	IgnorePatterns []string
+	HFEndpoint     string
+	HFToken        string
+	// TrustRemoteCode 是否允许加载模型仓库自带的 Python 代码（trust_remote_code）。
+	// 仅内置配方或自定义配方显式声明 trust_remote_code=true 时开启。
+	TrustRemoteCode bool
+}
+
+// HealthProbeParams 描述渲染远端模型存活与显卡遥测探针脚本的参数。
+type HealthProbeParams struct {
+	Port            int
+	HealthPath      string
+	ExpectedLogFile string
+}
+
+func mustReadAsset(name string) string {
+	raw, err := fs.ReadFile(embeddedAssetsFS, "assets/"+name)
+	if err != nil {
+		panic(fmt.Sprintf("读取内嵌运行时资产 assets/%s 失败: %v", name, err))
+	}
+	return strings.TrimRight(string(raw), "\n")
+}
+
+// AllAssets 返回全部内嵌资产文件名与原始字节内容（供静态零 CR 与行数上限单测审计）。
+func AllAssets() (map[string][]byte, error) {
+	entries, err := fs.ReadDir(embeddedAssetsFS, "assets")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]byte, len(entries))
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		raw, err := fs.ReadFile(embeddedAssetsFS, "assets/"+ent.Name())
+		if err != nil {
+			return nil, err
+		}
+		out[ent.Name()] = raw
+	}
+	return out, nil
+}
+
+// MultimodalServerSource 将四段 <=500 行内嵌 Python 模块无缝拼装为完整的远端多模态服务端源码。
+func MultimodalServerSource() string {
+	parts := []string{
+		mustReadAsset("multimodal_core.py"),
+		mustReadAsset("multimodal_pipelines.py"),
+		mustReadAsset("multimodal_video_image.py"),
+		mustReadAsset("multimodal_voices.py"),
+		mustReadAsset("multimodal_server.py"),
+	}
+	return strings.Join(parts, "\n") + "\n"
+}
+
+// SanitizeShellValue 严格校验传入 Shell 环境变量的参数，拦截命令注入与换行控制符。
+func SanitizeShellValue(val, fieldName string) (string, error) {
+	s := strings.TrimSpace(val)
+	if strings.ContainsAny(s, shellForbiddenChars) {
+		return "", fmt.Errorf("参数 %s 含非法 Shell 元字符，已安全拦截", fieldName)
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7F {
+			return "", fmt.Errorf("参数 %s 含不可见控制字符，已安全拦截", fieldName)
+		}
+	}
+	return s, nil
+}
+
+// SanitizeHTTPSURL 仅放行安全 https 镜像地址，拦截非加密或含注入字符的链接。
+func SanitizeHTTPSURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(s, shellForbiddenChars) || !safeHTTPSURLRe.MatchString(s) {
+		return "", fmt.Errorf("镜像地址仅允许合法 https 链接且不得含注入元字符")
+	}
+	return s, nil
+}
+
+// NormalizeVLLMQuantFlags 将量化模式归一化为安全无冲突的 vLLM 命令行参数。
+func NormalizeVLLMQuantFlags(quantMode string) (flags string, requireBNB bool, normalized string) {
+	q := strings.ToLower(strings.TrimSpace(quantMode))
+	switch q {
+	case "bitsandbytes", "bnb", "int4":
+		return "--quantization bitsandbytes --load-format bitsandbytes", true, "bitsandbytes"
+	case "fp8":
+		return "--quantization fp8", false, "fp8"
+	case "awq":
+		return "--quantization awq", false, "awq"
+	case "gptq":
+		return "--quantization gptq", false, "gptq"
+	case "bf16", "fp16":
+		return "", false, q
+	default:
+		return "", false, ""
+	}
+}
+
+// ResolveMultimodalEnvProfile 根据多模态家族分配独立虚拟环境目录名与核心导入核验模块列表。
+func ResolveMultimodalEnvProfile(modality, repoID string, packages []string) (profile, verifyImports string) {
+	sig := strings.ToLower(strings.TrimSpace(repoID) + " " + strings.Join(packages, " "))
+	switch modality {
+	case "video":
+		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, PIL, einops, torchvision, torchaudio"
+	case "image":
+		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, PIL, einops, torchvision"
+	}
+	switch {
+	case strings.Contains(sig, "minimax-music"):
+		return "diffusers", "diffusers, transformers, accelerate, fastapi, uvicorn, soundfile, einops"
+	case strings.Contains(sig, "qwen-tts"), strings.Contains(sig, "qwen3-tts"), strings.Contains(sig, "qwen_tts"):
+		return "qwen-tts", "qwen_tts, fastapi, uvicorn, soundfile"
+	case strings.Contains(sig, "voxcpm"):
+		return "voxcpm", "voxcpm, fastapi, uvicorn, soundfile"
+	case strings.Contains(sig, "omnivoice"):
+		return "omnivoice", "omnivoice, fastapi, uvicorn, soundfile"
+	case strings.Contains(sig, "chatterbox"):
+		return "chatterbox", "chatterbox, fastapi, uvicorn, soundfile"
+	case strings.Contains(sig, "f5-tts"), strings.Contains(sig, "f5_tts"):
+		return "f5-tts", "f5_tts, fastapi, uvicorn, soundfile"
+	case strings.Contains(sig, "kokoro"):
+		return "kokoro", "kokoro, fastapi, uvicorn, soundfile"
+	default:
+		return "audio", "transformers, accelerate, fastapi, uvicorn, soundfile"
+	}
+}
+
+// RenderPortCleanup 渲染按指定端口精准清理旧推理进程的安全脚本。
+// PortGuardDoneMarker 端口守卫成功清理目标端口后输出的标记行。
+const PortGuardDoneMarker = "__NEXUS_PORT_GUARD_DONE__"
+
+func RenderPortCleanup(port int) (string, error) {
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("端口号 %d 越界（允许 1..65535）", port)
+	}
+	tpl := mustReadAsset("port_cleanup.sh")
+	return strings.ReplaceAll(tpl, "{{PORT}}", strconv.Itoa(port)) + "\n", nil
+}
+
+// NodeResetDoneMarker 一键重置脚本执行完毕后输出的标记行。
+const NodeResetDoneMarker = "__NEXUS_RESET_DONE__"
+
+// RenderNodeReset 渲染一键重置显卡节点脚本。killAllGPU 仅用于 Colab 云卡（整机专供本站）；
+// 自有主机只结束本站拉起的进程，绝不触碰用户机器上的其他显卡任务。
+func RenderNodeReset(killAllGPU, clearCache bool) string {
+	return strings.NewReplacer(
+		"{{KILL_ALL_GPU}}", boolFlag(killAllGPU),
+		"{{CLEAR_CACHE}}", boolFlag(clearCache),
+	).Replace(mustReadAsset("node_reset.sh")) + "\n"
+}
+
+// RenderVLLMLauncher 渲染平台级 vLLM 安全部署启动脚本。
+func RenderVLLMLauncher(p VLLMParams) (string, error) {
+	modelID, err := SanitizeShellValue(p.ModelID, "model_id")
+	if err != nil || modelID == "" {
+		return "", fmt.Errorf("model_id 非法或为空: %v", err)
+	}
+	port := p.Port
+	if port == 0 {
+		port = 8000
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("vLLM 监听端口越界: %d", port)
+	}
+	maxLen := p.MaxModelLen
+	if maxLen <= 0 {
+		maxLen = 16384
+	}
+	if maxLen < 256 || maxLen > 4194304 {
+		return "", fmt.Errorf("max_model_len 越界: %d", maxLen)
+	}
+	hfEndpoint, err := SanitizeHTTPSURL(p.HFEndpoint)
+	if err != nil {
+		return "", err
+	}
+	hfToken, err := SanitizeShellValue(p.HFToken, "hf_token")
+	if err != nil {
+		return "", err
+	}
+	quantFlags, reqBNB, normQuant := NormalizeVLLMQuantFlags(p.SelectedQuant)
+	isNativeFP8 := isNativeFP8ModelRepo(modelID)
+	if normQuant == "" && isNativeFP8 {
+		normQuant = "fp8"
+	}
+	// BUG-V2-10：原生 -FP8 权重仓已自带量化元数据，绝不强塞 --quantization fp8 避免 vLLM 报错冲突。
+	if isNativeFP8 && normQuant == "fp8" {
+		quantFlags = ""
+	}
+	pkgs := sanitizePipList(append([]string{"vllm"}, p.Packages...))
+	portGuard, err := RenderPortCleanup(port)
+	if err != nil {
+		return "", err
+	}
+	bnbFlag := "0"
+	if reqBNB {
+		bnbFlag = "1"
+	}
+
+	r := strings.NewReplacer(
+		"{{MODEL_ID}}", modelID,
+		"{{PORT}}", strconv.Itoa(port),
+		"{{MAX_MODEL_LEN}}", strconv.Itoa(maxLen),
+		"{{SELECTED_QUANT}}", normQuant,
+		"{{QUANT_FLAGS}}", quantFlags,
+		"{{REQUIRE_BNB}}", bnbFlag,
+		"{{HF_ENDPOINT}}", hfEndpoint,
+		"{{HF_TOKEN}}", hfToken,
+		"{{INSTALL_PKGS}}", quoteShellArgs(pkgs),
+		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
+	)
+	return r.Replace(mustReadAsset("vllm_launcher.sh")) + "\n", nil
+}
+
+// RenderLlamaLauncher 渲染平台级 GGUF / llama-server 安全部署启动脚本。
+func RenderLlamaLauncher(p LlamaParams) (string, error) {
+	modelID, err := SanitizeShellValue(p.ModelID, "model_id")
+	if err != nil || modelID == "" {
+		return "", fmt.Errorf("model_id 非法或为空: %v", err)
+	}
+	quantTag, err := SanitizeShellValue(p.QuantTag, "quant_tag")
+	if err != nil {
+		return "", err
+	}
+	port := p.Port
+	if port == 0 {
+		port = 8000
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("llama-server 监听端口越界: %d", port)
+	}
+	ctxSize := p.CtxSize
+	if ctxSize <= 0 {
+		ctxSize = 16384
+	}
+	ngl := p.NGL
+	if ngl <= 0 {
+		ngl = 99
+	}
+	hfEndpoint, err := SanitizeHTTPSURL(p.HFEndpoint)
+	if err != nil {
+		return "", err
+	}
+	hfToken, err := SanitizeShellValue(p.HFToken, "hf_token")
+	if err != nil {
+		return "", err
+	}
+	portGuard, err := RenderPortCleanup(port)
+	if err != nil {
+		return "", err
+	}
+
+	r := strings.NewReplacer(
+		"{{MODEL_ID}}", modelID,
+		"{{QUANT_TAG}}", quantTag,
+		"{{CTX_SIZE}}", strconv.Itoa(ctxSize),
+		"{{NGL}}", strconv.Itoa(ngl),
+		"{{PORT}}", strconv.Itoa(port),
+		"{{HF_ENDPOINT}}", hfEndpoint,
+		"{{HF_TOKEN}}", hfToken,
+		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),
+		"{{GGUF_RESOLVER_PY}}", mustReadAsset("gguf_resolver.py"),
+		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
+	)
+	return r.Replace(mustReadAsset("llama_launcher.sh")) + "\n", nil
+}
+
+// RenderMultimodalLauncher 渲染图像/音画视频/语音与音乐多模态推理服务安全启动脚本。
+func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
+	modality := strings.ToLower(strings.TrimSpace(p.Modality))
+	if modality != "image" && modality != "video" && modality != "audio" {
+		return "", fmt.Errorf("不支持的多模态类型: %q", p.Modality)
+	}
+	modelID, err := SanitizeShellValue(p.ModelID, "model_id")
+	if err != nil || modelID == "" {
+		return "", fmt.Errorf("model_id 非法或为空: %v", err)
+	}
+	port := p.Port
+	if port == 0 {
+		switch modality {
+		case "video":
+			port = 8200
+		case "audio":
+			port = 8090
+		default:
+			port = 8188
+		}
+	}
+	if port < 1 || port > 65535 {
+		return "", fmt.Errorf("多模态监听端口越界: %d", port)
+	}
+	steps := p.Steps
+	if steps <= 0 {
+		steps = 8
+	}
+	frames := p.Frames
+	if frames <= 0 {
+		frames = 49
+	}
+	if strings.EqualFold(modelID, "MiniMaxAI/MiniMax-H3") && frames < 124 {
+		frames = 124
+	}
+	fps := p.FPS
+	if fps <= 0 {
+		fps = 24
+	}
+	res, err := SanitizeShellValue(p.Resolution, "resolution")
+	if err != nil {
+		return "", err
+	}
+	if res == "" && modality == "image" {
+		res = "1024x1024"
+	}
+	hfEndpoint, err := SanitizeHTTPSURL(p.HFEndpoint)
+	if err != nil {
+		return "", err
+	}
+	hfToken, err := SanitizeShellValue(p.HFToken, "hf_token")
+	if err != nil {
+		return "", err
+	}
+
+	pipeKind := strings.ToLower(strings.TrimSpace(p.PipelineKind))
+	if pipeKind == "" {
+		low := strings.ToLower(modelID)
+		if low == "minimaxai/minimax-h3" {
+			pipeKind = "modular_minimax_h3"
+		} else if strings.Contains(low, "minimax-music") {
+			pipeKind = "modular_minimax_music3"
+		}
+	}
+	preferFP16 := "0"
+	if modality == "image" && (strings.Contains(strings.ToLower(modelID), "sdxl") || strings.Contains(strings.ToLower(modelID), "xl-turbo")) {
+		preferFP16 = "1"
+	}
+
+	basePkgs := defaultMultimodalPackages(modality, pipeKind, modelID)
+	allPkgs := sanitizePipList(append(basePkgs, p.Packages...))
+	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs)
+	ignores := sanitizeIgnorePatterns(p.IgnorePatterns, preferFP16 == "1")
+	portGuard, err := RenderPortCleanup(port)
+	if err != nil {
+		return "", err
+	}
+
+	r := strings.NewReplacer(
+		"{{MODALITY}}", modality,
+		"{{MODEL_ID}}", modelID,
+		"{{PIPELINE_KIND}}", pipeKind,
+		"{{PORT}}", strconv.Itoa(port),
+		"{{STEPS}}", strconv.Itoa(steps),
+		"{{FRAMES}}", strconv.Itoa(frames),
+		"{{FPS}}", strconv.Itoa(fps),
+		"{{RESOLUTION}}", res,
+		"{{IGNORE_PATTERNS}}", strings.Join(ignores, ","),
+		"{{PREFER_FP16}}", preferFP16,
+		"{{ENV_PROFILE}}", envProfile,
+		"{{HF_ENDPOINT}}", hfEndpoint,
+		"{{HF_TOKEN}}", hfToken,
+		"{{INSTALL_PKGS}}", quoteShellArgs(allPkgs),
+		"{{VERIFY_IMPORTS}}", verifyImports,
+		"{{MULTIMODAL_SERVER_PY}}", strings.TrimRight(MultimodalServerSource(), "\n"),
+		"{{MM_DOWNLOADER_PY}}", mustReadAsset("mm_downloader.py"),
+		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
+		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
+	)
+	return r.Replace(mustReadAsset("multimodal_launcher.sh")) + "\n", nil
+}
+
+// RenderHealthProbe 渲染纯只读远端模型探针与实时显卡遥测脚本。
+func RenderHealthProbe(p HealthProbeParams) (string, error) {
+	if p.Port < 1 || p.Port > 65535 {
+		return "", fmt.Errorf("探针端口越界: %d", p.Port)
+	}
+	hpath := strings.TrimSpace(p.HealthPath)
+	if hpath == "" {
+		hpath = "/v1/models"
+	}
+	if !safeHealthRe.MatchString(hpath) {
+		return "", fmt.Errorf("健康检查路径含非法字符: %q", hpath)
+	}
+	expLog := strings.TrimSpace(p.ExpectedLogFile)
+	if expLog != "" && !safeLogFileRe.MatchString(expLog) {
+		expLog = ""
+	}
+	r := strings.NewReplacer(
+		"{{PORT}}", strconv.Itoa(p.Port),
+		"{{HEALTH_PATH}}", hpath,
+		"{{EXPECTED_LOG}}", expLog,
+	)
+	return r.Replace(mustReadAsset("health_probe.sh")) + "\n", nil
+}
+
+func boolFlag(v bool) string {
+	if v {
+		return "1"
+	}
+	return "0"
+}
+
+// VoiceTrainScript 返回 VoxCPM2 专属音色训练节点脚本（整理录音、LoRA 训练、导出、云盘保存）。
+func VoiceTrainScript() string {
+	return mustReadAsset("voice_train_core.py") + "\n" + mustReadAsset("voice_train.py") + "\n"
+}

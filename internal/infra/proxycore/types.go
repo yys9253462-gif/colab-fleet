@@ -1,0 +1,412 @@
+// 包 proxycore 实现零外部子进程的原生代理拨号、全格式订阅解析、地区识别与安全防护。
+package proxycore
+
+import (
+	"fmt"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	// EngineName 为原生内嵌代理内核名称。
+	EngineName = "sing-box"
+	// EngineVersion 为当前代码级集成的 sing-box 版本号。
+	EngineVersion = "1.14.8"
+
+	// MaxSubscriptionBytes 限制远程订阅响应最大下载体积为 4 MB，防范内存耗尽攻击。
+	MaxSubscriptionBytes = 4 * 1024 * 1024
+	// SubscriptionFetchTimeout 为远程订阅拉取总超时上限。
+	SubscriptionFetchTimeout = 15 * time.Second
+	// MaxSubscriptionRedirects 限制远程订阅手工重定向最大跳数（每跳均复核 SSRF）。
+	MaxSubscriptionRedirects = 3
+	// MaxNodesPerSubscription 限制单条订阅源最多入库节点数。
+	MaxNodesPerSubscription = 600
+	// ColabHealthTestURL 为默认谷歌 Colab 连通性测活地址。
+	ColabHealthTestURL = "https://colab.research.google.com/favicon.ico"
+
+	ssPluginOptsMaxLen = 512
+)
+
+// BuildInfo 描述原生代理内核的编译特性与版本信息。
+type BuildInfo struct {
+	EngineName    string `json:"engine_name"`
+	EngineVersion string `json:"engine_version"`
+	QUICEnabled   bool   `json:"quic_enabled"`
+	UTLSEnabled   bool   `json:"utls_enabled"`
+}
+
+// CurrentBuildInfo 返回当前二进制内置代理内核的版本与特性标签状态。
+func CurrentBuildInfo() BuildInfo {
+	return BuildInfo{
+		EngineName:    EngineName,
+		EngineVersion: EngineVersion,
+		QUICEnabled:   HasQUICSupport,
+		UTLSEnabled:   HasUTLSSupport,
+	}
+}
+
+// NodeConfig 存储单个代理节点规范化后的完整协议与传输配置（加密落库，绝不明文回传前端）。
+type NodeConfig struct {
+	Protocol string `json:"protocol"`
+	Server   string `json:"server"`
+	Port     int    `json:"port"`
+
+	UUID           string `json:"uuid,omitempty"`
+	Flow           string `json:"flow,omitempty"`
+	Encryption     string `json:"encryption,omitempty"`
+	PacketEncoding string `json:"packet_encoding,omitempty"`
+
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+
+	Method     string `json:"method,omitempty"`
+	Plugin     string `json:"plugin,omitempty"`
+	PluginOpts string `json:"plugin_opts,omitempty"`
+
+	Security string `json:"security,omitempty"`
+	AlterID  int    `json:"alter_id,omitempty"`
+
+	TLS              bool     `json:"tls,omitempty"`
+	SNI              string   `json:"sni,omitempty"`
+	Insecure         bool     `json:"insecure,omitempty"`
+	ALPN             []string `json:"alpn,omitempty"`
+	Fingerprint      string   `json:"fingerprint,omitempty"`
+	RealityPublicKey string   `json:"reality_public_key,omitempty"`
+	RealityShortID   string   `json:"reality_short_id,omitempty"`
+
+	Network               string            `json:"network,omitempty"`
+	WSPath                string            `json:"ws_path,omitempty"`
+	WSHost                string            `json:"ws_host,omitempty"`
+	WSHeaders             map[string]string `json:"ws_headers,omitempty"`
+	WSMaxEarlyData        int               `json:"ws_max_early_data,omitempty"`
+	WSEarlyDataHeaderName string            `json:"ws_early_data_header_name,omitempty"`
+
+	GRPCServiceName string `json:"grpc_service_name,omitempty"`
+
+	HTTPUpgradePath    string            `json:"httpupgrade_path,omitempty"`
+	HTTPUpgradeHost    string            `json:"httpupgrade_host,omitempty"`
+	HTTPUpgradeHeaders map[string]string `json:"httpupgrade_headers,omitempty"`
+
+	HTTPPath    string            `json:"http_path,omitempty"`
+	HTTPHosts   []string          `json:"http_hosts,omitempty"`
+	HTTPMethod  string            `json:"http_method,omitempty"`
+	HTTPHeaders map[string]string `json:"http_headers,omitempty"`
+
+	Obfs                  string   `json:"obfs,omitempty"`
+	ObfsPassword          string   `json:"obfs_password,omitempty"`
+	UpMbps                int      `json:"up_mbps,omitempty"`
+	DownMbps              int      `json:"down_mbps,omitempty"`
+	ServerPorts           []string `json:"server_ports,omitempty"`
+	HopPorts              []string `json:"hop_ports,omitempty"`
+	HopInterval           string   `json:"hop_interval,omitempty"`
+	Hy2SinglePortFallback bool     `json:"hy2_single_port_fallback,omitempty"`
+
+	CongestionControl string `json:"congestion_control,omitempty"`
+	UDPRelayMode      string `json:"udp_relay_mode,omitempty"`
+	ZeroRTTHandshake  bool   `json:"zero_rtt_handshake,omitempty"`
+}
+
+// NormalizedNode 表示通过安全校验与地区归类后的统一代理节点模型。
+type NormalizedNode struct {
+	Name             string     `json:"name"`
+	Protocol         string     `json:"protocol"`
+	RegionCode       string     `json:"region_code"`
+	RegionLabel      string     `json:"region_label"`
+	RegionFlag       string     `json:"region_flag"`
+	ColabRecommended bool       `json:"colab_recommended"`
+	Server           string     `json:"server"`
+	Port             int        `json:"port"`
+	Config           NodeConfig `json:"config"`
+}
+
+// ParseResult 汇总一次订阅解析的节点列表与分项跳过统计，用于精准中文诊断。
+type ParseResult struct {
+	Nodes                  []NormalizedNode
+	DetectedFormat         string
+	DetectedFormatLabel    string
+	TotalCandidates        int
+	SkippedTotal           int
+	SkippedPolicyGroups    int
+	SkippedFakeNodes       int
+	SkippedUnsafeNodes     int
+	SkippedUnsupported     int
+	SkippedVLESSEncryption int
+}
+
+var (
+	validDurationRE = regexp.MustCompile(`^\d+(?:ms|s|m|h)$`)
+	portRangeRE     = regexp.MustCompile(`^(\d{1,5})\s*[:\-]\s*(\d{1,5})$`)
+	httpMethodRE    = regexp.MustCompile(`^[A-Z]{2,12}$`)
+
+	sensitiveErrRules = []struct {
+		re   *regexp.Regexp
+		repl string
+	}{
+		{regexp.MustCompile(`(https?://)[^/\s:@]+:[^/\s@]+@`), `${1}***:***@`},
+		{regexp.MustCompile(`(socks5?://)[^/\s:@]+:[^/\s@]+@`), `${1}***:***@`},
+		{regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`), `***-uuid-***`},
+		{regexp.MustCompile(`(?i)\b((?:Bearer|Basic|Token)\s+)[A-Za-z0-9\-_.=+/]{6,}`), `${1}***`},
+		{regexp.MustCompile(`(?i)\b((?:password|passwd|pwd|secret|token|uuid|pbk|auth|key|api[_-]?key)\s*[:=]\s*['"]?)([^\s'",;&}{]+)`), `${1}***`},
+		{regexp.MustCompile(`(密码\s*[:：]?\s*)([^\s'",;，。]+)`), `${1}***`},
+		{regexp.MustCompile(`[A-Za-z]:\\[^\s'",;]+`), `[已脱敏路径]`},
+		{regexp.MustCompile(`(?:/opt/colab-nexus|/root|/home/[^/\s'",;]+|/Users/[^/\s'",;]+)(?:/[^\s'",;]*)?`), `[已脱敏路径]`},
+	}
+)
+
+// IsUnsupportedVLESSEncryption 判定 VLESS 节点是否配置了不支持的后量子或非 none 原生加密。
+func IsUnsupportedVLESSEncryption(raw string) bool {
+	cleaned := strings.TrimSpace(raw)
+	return cleaned != "" && !strings.EqualFold(cleaned, "none")
+}
+
+// SanitizeVLESSFlow 严格按白名单校验 VLESS 流控参数，仅放行 xtls-rprx-vision。
+func SanitizeVLESSFlow(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "xtls-rprx-vision" {
+		return cleaned
+	}
+	return ""
+}
+
+// SanitizeSSPlugin 严格按白名单校验 Shadowsocks SIP003 插件，严防任意可执行路径注入。
+func SanitizeSSPlugin(pluginRaw, optsRaw string) (string, string) {
+	plugin := strings.ToLower(strings.TrimSpace(pluginRaw))
+	if plugin != "obfs-local" && plugin != "v2ray-plugin" {
+		return "", ""
+	}
+	opts := strings.TrimSpace(optsRaw)
+	if opts == "" || len(opts) > ssPluginOptsMaxLen || hasControlChars(opts) {
+		return plugin, ""
+	}
+	return plugin, opts
+}
+
+// ParseServerPortsList 解析 Hysteria2 端口跳跃区间列表，返回规范化区间（start:end）及首个合法端口。
+func ParseServerPortsList(items []string) ([]string, int) {
+	var valid []string
+	firstPort := 0
+	for _, raw := range items {
+		for _, seg := range strings.Split(raw, ",") {
+			item := strings.TrimSpace(seg)
+			if item == "" {
+				continue
+			}
+			if m := portRangeRE.FindStringSubmatch(item); len(m) == 3 {
+				p1, ok1 := parsePortString(m[1])
+				p2, ok2 := parsePortString(m[2])
+				if ok1 && ok2 && p1 <= p2 {
+					valid = append(valid, fmt.Sprintf("%d:%d", p1, p2))
+					if firstPort == 0 {
+						firstPort = p1
+					}
+				}
+				continue
+			}
+			if single, ok := parsePortString(item); ok {
+				valid = append(valid, fmt.Sprintf("%d:%d", single, single))
+				if firstPort == 0 {
+					firstPort = single
+				}
+			}
+		}
+	}
+	return valid, firstPort
+}
+
+// SanitizeError 对代理拉取、校验、拨号或测活中的异常文案执行强脱敏，严防敏感凭据和路径泄露。
+func SanitizeError(raw string, maxLen int) string {
+	if maxLen <= 0 {
+		maxLen = 220
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range strings.TrimSpace(raw) {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	text := strings.Join(strings.Fields(b.String()), " ")
+	if text == "" {
+		return ""
+	}
+	for _, rule := range sensitiveErrRules {
+		text = rule.re.ReplaceAllString(text, rule.repl)
+	}
+	runes := []rune(text)
+	if len(runes) > maxLen {
+		if maxLen > 3 {
+			return string(runes[:maxLen-3]) + "..."
+		}
+		return string(runes[:maxLen])
+	}
+	return text
+}
+
+// ScrubSecrets 从错误文本中主动抹除节点自身凭据后再执行通用脱敏。
+func ScrubSecrets(raw string, cfg NodeConfig) string {
+	text := raw
+	for _, secret := range []string{
+		cfg.Password,
+		cfg.UUID,
+		cfg.Username,
+		cfg.ObfsPassword,
+		cfg.RealityPublicKey,
+		cfg.RealityShortID,
+	} {
+		s := strings.TrimSpace(secret)
+		if len(s) >= 3 {
+			text = strings.ReplaceAll(text, s, "***")
+		}
+	}
+	return SanitizeError(text, 220)
+}
+
+// MaskSubscriptionURL 脱敏订阅链接：保留协议与主机，隐去内嵌账密、查询令牌与敏感路径段。
+func MaskSubscriptionURL(rawURL string) string {
+	clean := strings.TrimSpace(rawURL)
+	if clean == "" {
+		return ""
+	}
+	u, err := url.Parse(clean)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return "***"
+	}
+	host := u.Hostname()
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	portPart := ""
+	if p := u.Port(); p != "" {
+		portPart = ":" + p
+	}
+	maskedPath := ""
+	if u.Path != "" && u.Path != "/" {
+		var segs []string
+		for _, s := range strings.Split(u.Path, "/") {
+			if s != "" {
+				segs = append(segs, s)
+			}
+		}
+		if len(segs) >= 2 {
+			maskedPath = "/" + segs[0] + "/***"
+		} else if len(segs) == 1 {
+			first := []rune(segs[0])
+			if len(first) > 4 {
+				maskedPath = "/" + string(first[:4]) + "***"
+			} else {
+				maskedPath = "/***"
+			}
+		}
+	}
+	queryHint := ""
+	if u.RawQuery != "" {
+		queryHint = "?***"
+	}
+	return fmt.Sprintf("%s://%s%s%s%s", u.Scheme, host, portPart, maskedPath, queryHint)
+}
+
+// MaskServer 脱敏代理服务器地址：IPv4 隐去后两段，IPv6 隐去后段，域名隐去前缀主机段。
+func MaskServer(server string) string {
+	clean := strings.Trim(strings.TrimSpace(server), "[]")
+	if clean == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(clean); err == nil {
+		if addr.Is4() {
+			b := addr.As4()
+			return fmt.Sprintf("%d.%d.*.*", b[0], b[1])
+		}
+		segs := strings.Split(addr.String(), ":")
+		if len(segs) >= 2 {
+			return segs[0] + ":" + segs[1] + ":****"
+		}
+		return "****"
+	}
+	labels := strings.Split(clean, ".")
+	if len(labels) >= 3 {
+		head := maskHead(labels[0])
+		return head + "." + strings.Join(labels[len(labels)-2:], ".")
+	}
+	if len(labels) == 2 {
+		return maskHead(labels[0]) + "." + labels[1]
+	}
+	return maskHead(clean)
+}
+
+// BuildEmptySubscriptionDiagnostic 为空解析结果生成可读中文诊断文案，帮助快速定位原因。
+func BuildEmptySubscriptionDiagnostic(res ParseResult, isSync bool) string {
+	prefix := ""
+	if isSync {
+		prefix = "远程订阅同步失败："
+	}
+	switch res.DetectedFormat {
+	case "empty":
+		return prefix + "订阅返回内容为空，未获取到任何节点。请检查订阅链接是否有效、套餐是否过期或网络是否被阻断。"
+	case "html":
+		return prefix + "订阅地址返回了 HTML 网页内容而非节点配置（常见原因：机场开启防爬校验、链接需登录或订阅已失效）。请先在浏览器核对订阅链接，或直接复制节点文本粘贴导入。"
+	case "unknown_json":
+		return prefix + "识别为非节点 JSON 响应（未包含 sing-box/Xray 的 outbounds 节点列表或节点数组），疑似订阅令牌失效或机场返回错误提示。"
+	}
+
+	var parts []string
+	if res.SkippedPolicyGroups > 0 {
+		parts = append(parts, fmt.Sprintf("策略组/内置出站 %d 条", res.SkippedPolicyGroups))
+	}
+	if res.SkippedFakeNodes > 0 {
+		parts = append(parts, fmt.Sprintf("机场公告/流量伪节点 %d 条", res.SkippedFakeNodes))
+	}
+	if res.SkippedUnsafeNodes > 0 {
+		parts = append(parts, fmt.Sprintf("私网/回环/云元数据安全拦截 %d 条", res.SkippedUnsafeNodes))
+	}
+	if res.SkippedVLESSEncryption > 0 {
+		parts = append(parts, fmt.Sprintf("VLESS 原生后量子加密（encryption 参数）暂不支持 %d 条", res.SkippedVLESSEncryption))
+	}
+	other := res.SkippedUnsupported - res.SkippedVLESSEncryption
+	if other > 0 {
+		parts = append(parts, fmt.Sprintf("不支持协议或畸形条目 %d 条", other))
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf(
+			"%s未解析到任何安全可用的公网代理节点（识别格式：%s；已跳过：%s）。支持格式：sing-box JSON、Xray JSON、Clash YAML、Base64 订阅及主流分享链接。",
+			prefix,
+			res.DetectedFormatLabel,
+			strings.Join(parts, "、"),
+		)
+	}
+	return fmt.Sprintf(
+		"%s未解析到任何安全可用的公网代理节点（识别格式：%s，有效节点列表为空）。请确认订阅格式为 sing-box JSON、Xray JSON、Clash YAML、Base64 或主流节点分享链接。",
+		prefix,
+		res.DetectedFormatLabel,
+	)
+}
+
+func maskHead(s string) string {
+	runes := []rune(s)
+	if len(runes) > 2 {
+		return string(runes[:2]) + "***"
+	}
+	return "***"
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePortString(raw string) (int, bool) {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 1 || v > 65535 {
+		return 0, false
+	}
+	return v, true
+}

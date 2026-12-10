@@ -1,0 +1,476 @@
+// 包 proxies 的区域优选拨号器调度与内部仓储查询辅助（供抢卡引擎与测活共用）。
+package proxies
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+)
+
+// RegionDialer 封装按区域选中的出口拨号能力，可直接将 DialContext 注入 http.Transport。
+type RegionDialer struct {
+	Dialer      *proxycore.Dialer
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	NodeID      string
+	NodeName    string
+	Protocol    string
+	RegionCode  string
+	RegionLabel string
+	RegionFlag  string
+	LatencyMs   *int
+	IsDirect    bool
+
+	onClose   func()
+	closeOnce sync.Once
+}
+
+// Close 幂等释放底层原生内嵌代理实例；本机直连时为空操作。
+func (r *RegionDialer) Close() error {
+	if r == nil || r.Dialer == nil {
+		return nil
+	}
+	r.closeOnce.Do(func() {
+		if r.onClose != nil {
+			r.onClose()
+		}
+	})
+	return r.Dialer.Close()
+}
+
+// PickRegionDialer 按指定国家/地区代码挑选最优可用代理节点并构造原生拨号器，供抢卡引擎直接调用。
+// 传入 "DIRECT" 时返回本机直连拨号器；传入空字符串时优先从 Colab 推荐地区挑选最优节点。
+func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*RegionDialer, error) {
+	rc := strings.ToUpper(strings.TrimSpace(regionCode))
+	if rc == "DIRECT" {
+		directDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		zero := 0
+		return &RegionDialer{
+			DialContext: directDialer.DialContext,
+			NodeID:      "direct",
+			NodeName:    "本机直连出口",
+			Protocol:    "direct",
+			RegionCode:  "DIRECT",
+			RegionLabel: "本机直连",
+			RegionFlag:  "🏠",
+			LatencyMs:   &zero,
+			IsDirect:    true,
+		}, nil
+	}
+
+	where := `n.enabled = 1 AND COALESCE(s.enabled, 1) = 1 AND (n.last_test_ok IS NULL OR n.last_test_ok = 1)`
+	args := []any{}
+	if rc != "" {
+		where += ` AND UPPER(n.region_code) = ?`
+		args = append(args, rc)
+	}
+
+	query := fmt.Sprintf(`
+		SELECT n.id, n.name, n.protocol, n.region_code, n.region_label, n.region_flag,
+		       n.config_encrypted, n.latency_ms
+		FROM proxy_nodes n
+		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
+		WHERE %s
+		ORDER BY
+			n.colab_recommended DESC,
+			CASE WHEN n.last_test_ok = 1 THEN 0 ELSE 1 END ASC,
+			COALESCE(n.latency_ms, 999999) ASC,
+			n.id ASC
+	`, where)
+
+	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("检索区域可用代理节点失败: %w", err)
+	}
+	defer rows.Close()
+
+	type candidate struct {
+		id, name, protocol, regionCode, regionLabel, regionFlag, cfgEnc string
+		latency                                                         sql.NullInt64
+	}
+	var cands []candidate
+	for rows.Next() {
+		var c candidate
+		if scanErr := rows.Scan(&c.id, &c.name, &c.protocol, &c.regionCode, &c.regionLabel, &c.regionFlag, &c.cfgEnc, &c.latency); scanErr != nil {
+			return nil, scanErr
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(cands) == 0 {
+		if rc != "" {
+			return nil, fmt.Errorf("%w（地区：%s）", ErrNoAvailableNode, rc)
+		}
+		return nil, ErrNoAvailableNode
+	}
+
+	var lastErr error
+	for _, c := range cands {
+		var nodeCfg proxycore.NodeConfig
+		if decErr := s.vault.DecryptJSON(c.cfgEnc, &nodeCfg); decErr != nil {
+			lastErr = errors.New("节点配置解密失败")
+			continue
+		}
+		dialer, dErr := proxycore.NewDialer(ctx, nodeCfg, s.cfg.dialerOpts...)
+		if dErr != nil {
+			lastErr = dErr
+			continue
+		}
+		var latPtr *int
+		if c.latency.Valid {
+			v := int(c.latency.Int64)
+			latPtr = &v
+		}
+		return s.trackDialer(&RegionDialer{
+			Dialer:      dialer,
+			DialContext: dialer.DialContext,
+			NodeID:      c.id,
+			NodeName:    c.name,
+			Protocol:    c.protocol,
+			RegionCode:  c.regionCode,
+			RegionLabel: c.regionLabel,
+			RegionFlag:  c.regionFlag,
+			LatencyMs:   latPtr,
+			IsDirect:    false,
+		}), nil
+	}
+
+	if lastErr != nil {
+		return nil, fmt.Errorf("%w：%s", ErrNoAvailableNode, proxycore.SanitizeError(lastErr.Error(), 180))
+	}
+	return nil, ErrNoAvailableNode
+}
+
+// ---------- 内部仓储与测活辅助 ----------
+
+type subStat struct {
+	nodes   int
+	regions map[string]struct{}
+	healthy int
+}
+
+type probeTarget struct {
+	id         string
+	name       string
+	protocol   string
+	regionCode string
+	cfgEnc     string
+}
+
+type singleProbeOutcome struct {
+	item            NodeProbeItem
+	disableNode     bool
+	cancelled       bool
+	sanitizedErrMsg string
+	cfgEnc          string
+}
+
+func (s *Service) probeSingleNode(ctx context.Context, target probeTarget, timeout time.Duration) singleProbeOutcome {
+	var res singleProbeOutcome
+	res.item = NodeProbeItem{
+		NodeID:     target.id,
+		NodeName:   target.name,
+		RegionCode: target.regionCode,
+	}
+
+	var nodeCfg proxycore.NodeConfig
+	if err := s.vault.DecryptJSON(target.cfgEnc, &nodeCfg); err != nil {
+		msg := "节点配置解密失败，请重新同步或删除该节点"
+		res.item.Error = &msg
+		res.sanitizedErrMsg = msg
+		return res
+	}
+	if strings.EqualFold(nodeCfg.Protocol, "vless") && proxycore.IsUnsupportedVLESSEncryption(nodeCfg.Encryption) {
+		msg := proxycore.ErrUnsupportedVLESSEncryption.Error() + "，已自动停用"
+		res.item.Error = &msg
+		res.sanitizedErrMsg = msg
+		res.disableNode = true
+		return res
+	}
+
+	// 将拨号器初始化（含 DNS SSRF 复核）与 HTTP 探活整体约束在单节点 timeout 预算内，严防拨号卡死拖垮批量测活。
+	probeCtx, cancelProbe := context.WithTimeout(ctx, timeout)
+	defer cancelProbe()
+
+	dialer, err := proxycore.NewDialer(probeCtx, nodeCfg, s.cfg.dialerOpts...)
+	if err != nil {
+		if ctx.Err() != nil {
+			msg := "测活任务已取消"
+			res.item.Error = &msg
+			res.sanitizedErrMsg = msg
+			res.cancelled = true
+			return res
+		}
+		msg := formatProxyProbeErrorCN(proxycore.ScrubSecrets(err.Error(), nodeCfg))
+		res.item.Error = &msg
+		res.sanitizedErrMsg = msg
+		return res
+	}
+	defer func() { _ = dialer.Close() }()
+
+	latMs, statusCode, probeErr := dialer.ProbeHTTP(probeCtx, s.cfg.testTargetURL, timeout)
+	if probeErr != nil {
+		if ctx.Err() != nil {
+			msg := "测活任务已取消"
+			res.item.Error = &msg
+			res.sanitizedErrMsg = msg
+			res.cancelled = true
+			return res
+		}
+		msg := formatProxyProbeErrorCN(proxycore.ScrubSecrets(probeErr.Error(), nodeCfg))
+		res.item.Error = &msg
+		res.sanitizedErrMsg = msg
+		return res
+	}
+	res.item.LatencyMs = &latMs
+	switch statusCode {
+	case 200, 204, 301, 302, 304:
+		res.item.OK = true
+		return res
+	case 403:
+		msg := "目标出口访问目标服务被地区受限拒绝（HTTP 403）"
+		res.item.Error = &msg
+		res.sanitizedErrMsg = msg
+		return res
+	default:
+		msg := fmt.Sprintf("探测连通性返回异常状态码 HTTP %d", statusCode)
+		res.item.Error = &msg
+		res.sanitizedErrMsg = msg
+		return res
+	}
+}
+
+func (s *Service) loadProbeTargets(ctx context.Context, nodeIDs, regionCodes []string) ([]probeTarget, error) {
+	wantIDs := make(map[string]struct{}, len(nodeIDs))
+	for _, id := range nodeIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			wantIDs[t] = struct{}{}
+		}
+	}
+	wantRegions := make(map[string]struct{}, len(regionCodes))
+	for _, rc := range regionCodes {
+		if t := strings.ToUpper(strings.TrimSpace(rc)); t != "" {
+			wantRegions[t] = struct{}{}
+		}
+	}
+
+	// 调用方显式指定 node_ids 时允许对已停用节点进行定向测活；仅全池/按地区批量测活时默认跳过已停用节点。
+	query := `
+		SELECT n.id, n.name, n.protocol, n.region_code, n.config_encrypted
+		FROM proxy_nodes n
+		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
+		WHERE n.enabled = 1 AND COALESCE(s.enabled, 1) = 1
+		ORDER BY n.region_code ASC, n.id ASC
+	`
+	if len(wantIDs) > 0 {
+		query = `
+			SELECT n.id, n.name, n.protocol, n.region_code, n.config_encrypted
+			FROM proxy_nodes n
+			ORDER BY n.region_code ASC, n.id ASC
+		`
+	}
+
+	rows, err := s.store.SQL.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("查询待测活代理节点失败: %w", err)
+	}
+	defer rows.Close()
+
+	var targets []probeTarget
+	for rows.Next() {
+		var t probeTarget
+		if err := rows.Scan(&t.id, &t.name, &t.protocol, &t.regionCode, &t.cfgEnc); err != nil {
+			return nil, err
+		}
+		if len(wantIDs) > 0 {
+			if _, ok := wantIDs[t.id]; !ok {
+				continue
+			}
+		}
+		if len(wantRegions) > 0 {
+			if _, ok := wantRegions[strings.ToUpper(t.regionCode)]; !ok {
+				continue
+			}
+		}
+		targets = append(targets, t)
+	}
+	return targets, rows.Err()
+}
+
+func formatProxyProbeErrorCN(raw string) string {
+	clean := proxycore.SanitizeError(raw, 200)
+	lower := strings.ToLower(clean)
+	switch {
+	case strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "client.timeout"):
+		return "连接代理节点或访问谷歌测活超时（请检查线路是否在线）"
+	case strings.Contains(lower, "connection refused"):
+		return "代理服务器端口拒绝连接（节点可能已下线或端口失效）"
+	case strings.Contains(lower, "connection reset") || strings.Contains(lower, "broken pipe") || strings.Contains(lower, "unexpected eof") || lower == "eof":
+		return "连接被远端重置或中途断开（协议认证失败或线路被拦截）"
+	case strings.Contains(lower, "tls") || strings.Contains(lower, "x509:") || strings.Contains(lower, "certificate"):
+		return "安全传输握手失败（证书校验未通过或 SNI 配置异常）"
+	case strings.Contains(lower, "no such host") || strings.Contains(lower, "lookup "):
+		return "代理节点域名解析失败（请检查 DNS 或同步最新订阅）"
+	case strings.Contains(lower, "authentication") || strings.Contains(lower, "invalid user") || strings.Contains(lower, "bad password"):
+		return "代理节点鉴权失败（密码或令牌可能已失效，请重新同步订阅）"
+	default:
+		return clean
+	}
+}
+
+func (s *Service) loadSubscriptionStats(ctx context.Context) (map[string]*subStat, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT subscription_id, region_code, enabled, last_test_ok FROM proxy_nodes`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stats := make(map[string]*subStat)
+	for rows.Next() {
+		var subID, rc string
+		var enabledInt int
+		var ok sql.NullInt64
+		if err := rows.Scan(&subID, &rc, &enabledInt, &ok); err != nil {
+			return nil, err
+		}
+		st, exists := stats[subID]
+		if !exists {
+			st = &subStat{regions: make(map[string]struct{})}
+			stats[subID] = st
+		}
+		st.nodes++
+		st.regions[rc] = struct{}{}
+		if enabledInt == 1 && ok.Valid && ok.Int64 == 1 {
+			st.healthy++
+		}
+	}
+	return stats, rows.Err()
+}
+
+func (s *Service) saveSubscriptionError(ctx context.Context, subID, rawErr, nowISO string) {
+	_, _ = s.store.SQL.ExecContext(ctx,
+		`UPDATE proxy_subscriptions SET last_error = ?, updated_at = ? WHERE id = ?`,
+		proxycore.SanitizeError(rawErr, 220), nowISO, subID,
+	)
+}
+
+func (s *Service) getSubscriptionByID(ctx context.Context, subID string) (*SubscriptionOut, error) {
+	subs, err := s.ListSubscriptions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range subs {
+		if subs[i].ID == subID {
+			return &subs[i], nil
+		}
+	}
+	return nil, fmt.Errorf("%w：指定的代理订阅源不存在", ErrNotFound)
+}
+
+func (s *Service) getNodeByID(ctx context.Context, nodeID string) (*NodeOut, error) {
+	row := s.store.SQL.QueryRowContext(ctx, `
+		SELECT id, subscription_id, name, protocol, region_code, region_label,
+		       region_flag, colab_recommended, server, port, enabled,
+		       latency_ms, last_test_ok, last_tested_at, last_error, created_at, updated_at
+		FROM proxy_nodes WHERE id = ?
+	`, nodeID)
+	item, err := scanNodeOut(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w：指定的代理节点不存在", ErrNotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanNodeOut(sc rowScanner) (NodeOut, error) {
+	var (
+		n                                                         NodeOut
+		serverRaw                                                 string
+		recInt, enabledInt                                        int
+		latNull, okNull                                           sql.NullInt64
+		testedNull, errNull                                       sql.NullString
+		createdAt, updatedAt                                      string
+	)
+	if err := sc.Scan(
+		&n.ID, &n.SubscriptionID, &n.Name, &n.Protocol, &n.RegionCode, &n.RegionLabel,
+		&n.RegionFlag, &recInt, &serverRaw, &n.Port, &enabledInt,
+		&latNull, &okNull, &testedNull, &errNull, &createdAt, &updatedAt,
+	); err != nil {
+		return NodeOut{}, err
+	}
+	n.ColabRecommended = recInt == 1
+	n.ServerMasked = proxycore.MaskServer(serverRaw)
+	n.Enabled = enabledInt == 1
+	n.CreatedAt = createdAt
+	n.UpdatedAt = updatedAt
+	if latNull.Valid {
+		v := int(latNull.Int64)
+		n.LatencyMs = &v
+	}
+	if okNull.Valid {
+		v := okNull.Int64 == 1
+		n.LastTestOK = &v
+	}
+	if testedNull.Valid && testedNull.String != "" {
+		v := testedNull.String
+		n.LastTestedAt = &v
+	}
+	if errNull.Valid && strings.TrimSpace(errNull.String) != "" {
+		v := proxycore.SanitizeError(errNull.String, 220)
+		n.LastError = &v
+	}
+	return n, nil
+}
+
+func nodeIdentityKey(proto, server string, port int, name string) string {
+	return fmt.Sprintf("%s|%s|%d|%s", strings.ToLower(strings.TrimSpace(proto)), strings.ToLower(strings.TrimSpace(server)), port, strings.TrimSpace(name))
+}
+
+func nodeEndpointKey(proto, server string, port int) string {
+	return fmt.Sprintf("%s|%s|%d", strings.ToLower(strings.TrimSpace(proto)), strings.ToLower(strings.TrimSpace(server)), port)
+}
+
+func computeNormalizedNodesFingerprint(nodes []proxycore.NormalizedNode) string {
+	keys := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		keys = append(keys, nodeIdentityKey(n.Protocol, n.Server, n.Port, n.Name))
+	}
+	return computeNodeKeysFingerprint(keys)
+}
+
+func computeNodeKeysFingerprint(keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	cp := append([]string(nil), keys...)
+	sort.Strings(cp)
+	sum := sha256.Sum256([]byte(strings.Join(cp, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+func maxPositive(v, fallback int) int {
+	if v > 0 {
+		return v
+	}
+	return fallback
+}
+
+// 确保 core.UTCNowISO 导入在全文件一致。
+var _ = core.UTCNowISO

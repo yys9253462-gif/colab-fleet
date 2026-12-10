@@ -1,0 +1,20 @@
+[Unit]
+Description=星穹算力台二代（colab-nexus-v2）全原生单文件服务
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexus
+Group=nexus
+WorkingDirectory=/opt/colab-nexus-v2
+EnvironmentFile=-/opt/colab-nexus-v2/.env
+ExecStart=/opt/colab-nexus-v2/colab-nexus serve
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

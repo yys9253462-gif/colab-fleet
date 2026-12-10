@@ -1,0 +1,150 @@
+// 包 core 提供跨领域共享的运行模式解析、路由策略归一化、反代源址清洗与活跃部署状态契约常量。
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"strings"
+)
+
+// ActiveDeploymentStatuses 列出全部视为活跃占位（占用显存且节点停机时须级联下线）的模型部署状态。
+var ActiveDeploymentStatuses = []string{
+	"running",
+	"deployed",
+	"deploying",
+	"starting",
+	"loading",
+	"downloading",
+}
+
+// ActiveDeploymentStatusSQLIn 是可直接用于 SQL `status IN (...)` 的活跃部署状态静态字面量片段。
+const ActiveDeploymentStatusSQLIn = "'running', 'deployed', 'deploying', 'starting', 'loading', 'downloading'"
+
+// IsActiveDeploymentStatus 判断给定部署状态是否属于活跃占位状态。
+func IsActiveDeploymentStatus(status string) bool {
+	s := strings.ToLower(strings.TrimSpace(status))
+	for _, item := range ActiveDeploymentStatuses {
+		if s == item {
+			return true
+		}
+	}
+	return false
+}
+
+// ResolveRuntimeMode 统一解析当前生效的系统运行模式：
+// 优先查 system_settings 中 key='runtime_mode'，空则兜底查 key='mode'；
+// 合法值为 live 或 simulation，均缺失或无效时返回 fallback（若为空则默认 ModeLive）。
+func ResolveRuntimeMode(
+	ctx context.Context,
+	q interface {
+		QueryRowContext(context.Context, string, ...any) *sql.Row
+	},
+	fallback RuntimeMode,
+) RuntimeMode {
+	if q != nil {
+		// 单次往返取两个键：该函数在每个推理请求上会被调用多次，原先 runtime_mode 缺失时要查两次。
+		var primary, legacy sql.NullString
+		if err := q.QueryRowContext(ctx, `SELECT
+			(SELECT value_json FROM system_settings WHERE key = 'runtime_mode'),
+			(SELECT value_json FROM system_settings WHERE key = 'mode')`).Scan(&primary, &legacy); err == nil {
+			for _, raw := range []sql.NullString{primary, legacy} {
+				if raw.Valid {
+					if parsed, ok := parseRuntimeModeJSON(raw.String); ok {
+						return parsed
+					}
+				}
+			}
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(string(fallback)), string(ModeSimulation)) {
+		return ModeSimulation
+	}
+	return ModeLive
+}
+
+func parseRuntimeModeJSON(raw string) (RuntimeMode, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	// 1. 兼容标准 JSON 字符串（如 "live" / "simulation"）。
+	var strVal string
+	if json.Unmarshal([]byte(trimmed), &strVal) == nil {
+		if m, ok := normalizeRuntimeModeLiteral(strVal); ok {
+			return m, true
+		}
+	}
+	// 2. 兼容 JSON 对象封装（如 {"mode":"simulation"}）。
+	var objVal struct {
+		Mode string `json:"mode"`
+	}
+	if json.Unmarshal([]byte(trimmed), &objVal) == nil {
+		if m, ok := normalizeRuntimeModeLiteral(objVal.Mode); ok {
+			return m, true
+		}
+	}
+	// 3. 兼容直接写入的裸文本值。
+	return normalizeRuntimeModeLiteral(trimmed)
+}
+
+func normalizeRuntimeModeLiteral(val string) (RuntimeMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case string(ModeLive):
+		return ModeLive, true
+	case string(ModeSimulation):
+		return ModeSimulation, true
+	default:
+		return "", false
+	}
+}
+
+// NormalizeRoutingStrategy 统一校验并平滑归一化统一网关路由策略：
+// 认可五种标准策略 round_robin、lowest_latency、lowest_cost、highest_balance、failover；
+// 对一代遗留值 health_first、least_loaded、priority 及空值平滑映射为 lowest_latency 并返回 (mapped, true)；
+// 其余非法策略返回 ("", false)。
+func NormalizeRoutingStrategy(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "round_robin":
+		return "round_robin", true
+	case "lowest_latency":
+		return "lowest_latency", true
+	case "lowest_cost":
+		return "lowest_cost", true
+	case "highest_balance":
+		return "highest_balance", true
+	case "failover":
+		return "failover", true
+	case "", "health_first", "least_loaded", "priority":
+		return "lowest_latency", true
+	default:
+		return "", false
+	}
+}
+
+// ResolveOriginFromHeaders 从 Host 与 X-Forwarded-Proto 安全解析公网源址（如 https://example.com）：
+// 对逗号分隔的多级反代 X-Forwarded-Proto 仅取首段并严格校验 http/https，严防协议与头注入污染。
+func ResolveOriginFromHeaders(host, forwardedProto string) string {
+	cleanHost := strings.TrimSpace(host)
+	if idx := strings.IndexByte(cleanHost, ','); idx >= 0 {
+		cleanHost = strings.TrimSpace(cleanHost[:idx])
+	}
+	if cleanHost == "" || strings.ContainsAny(cleanHost, " \t\r\n/\\@?#") {
+		return ""
+	}
+
+	proto := "http"
+	rawProto := strings.TrimSpace(forwardedProto)
+	if rawProto != "" {
+		if idx := strings.IndexByte(rawProto, ','); idx >= 0 {
+			rawProto = rawProto[:idx]
+		}
+		switch strings.ToLower(strings.TrimSpace(rawProto)) {
+		case "https":
+			proto = "https"
+		case "http":
+			proto = "http"
+		}
+	}
+	return proto + "://" + cleanHost
+}

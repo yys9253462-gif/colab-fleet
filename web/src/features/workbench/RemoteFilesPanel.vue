@@ -1,0 +1,927 @@
+<script setup lang="ts">
+// 远端工作台安全文件管理器子组件（双序列号防竞态、零依赖八语言高亮阅读/编辑双视图、未保存保护、Ctrl+S 保存与深路径截断防护）
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  CornerDownRight,
+  Download,
+  Edit3,
+  Eye,
+  FileCode2,
+  FilePlus2,
+  Folder,
+  FolderPlus,
+  RefreshCw,
+  Save,
+  Search,
+  Terminal,
+  Trash2
+} from "lucide-vue-next";
+import { apiFetch } from "@/shared/api/client";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { formatBytes, formatShortTime } from "@/shared/utils/format";
+import ModalDialog from "@/shared/components/ModalDialog.vue";
+import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
+import EmptyState from "@/shared/components/EmptyState.vue";
+import CopyButton from "@/shared/components/CopyButton.vue";
+import HighlightedCodeBlock from "../playground/HighlightedCodeBlock.vue";
+import { normalizeCodeLang } from "../playground/codeHighlight";
+import { isSshSourceType } from "../recipes/nodeSource";
+
+interface RemoteFileItem {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  modified_at: string;
+}
+
+interface RemoteFilesListRes {
+  node_id: string;
+  path: string;
+  items: RemoteFileItem[] | null;
+  total: number;
+}
+
+interface RemoteFileContentRes {
+  node_id: string;
+  path: string;
+  content: string;
+  size: number;
+}
+
+// 在线文本编辑体积上限（2 MiB）与常见二进制权重/媒体后缀拦截清单
+const MAX_EDITABLE_BYTES = 2 * 1024 * 1024;
+const BINARY_EXT_PATTERN =
+  /\.(safetensors|bin|gguf|pt|pth|ckpt|onnx|pb|h5|mp4|mov|mkv|webm|avi|png|jpe?g|webp|gif|bmp|ico|wav|mp3|flac|ogg|m4a|zip|tar|gz|tgz|bz2|xz|7z|rar|so|dll|exe|whl|pdf|pyc)$/i;
+
+const NEW_FILE_PRESETS = [
+  { label: "Python 脚本", name: "check_gpu.py" },
+  { label: "Bash 脚本", name: "run.sh" },
+  { label: "JSON 配置", name: "config.json" },
+  { label: "空白文本", name: "notes.txt" }
+] as const;
+
+const props = defineProps<{
+  nodeId: string;
+  nodeLabel: string;
+  sourceType?: string;
+  canAccess: boolean;
+}>();
+
+const isSshTarget = computed(() => isSshSourceType(props.sourceType));
+
+const emit = defineEmits<{
+  (e: "inspect-in-terminal", command: string): void;
+}>();
+
+const ui = useUiStore();
+
+const currentPath = ref("");
+const items = ref<RemoteFileItem[]>([]);
+const loading = ref(false);
+const errorText = ref("");
+const filterKeyword = ref("");
+const downloadingPath = ref("");
+const pathJumpOpen = ref(false);
+const pathJumpInput = ref("");
+const recentDirs = ref<string[]>([]);
+const sortField = ref<"name" | "size" | "modified_at">("name");
+const sortOrder = ref<"asc" | "desc">("asc");
+
+// 新建目录弹窗
+const mkdirOpen = ref(false);
+const mkdirName = ref("");
+const mkdirSaving = ref(false);
+const mkdirInputRef = ref<HTMLInputElement | null>(null);
+const editorPathInputRef = ref<HTMLInputElement | null>(null);
+const editorTextareaRef = ref<HTMLTextAreaElement | null>(null);
+
+// 文件读写编辑弹窗 + 双视图阅读/编辑 + 脏态保护
+const editorOpen = ref(false);
+const editorIsNew = ref(false);
+const editorMode = ref<"preview" | "edit">("preview");
+const editorPath = ref("");
+const editorContent = ref("");
+const editorOrigContent = ref("");
+const editorLoading = ref(false);
+const editorSaving = ref(false);
+const discardConfirmOpen = ref(false);
+
+const editorExtLang = computed(() => {
+  const clean = editorPath.value.trim().toLowerCase();
+  const dot = clean.lastIndexOf(".");
+  if (dot <= 0) return "";
+  return clean.slice(dot + 1);
+});
+
+const editorLangLabel = computed(() => normalizeCodeLang(editorExtLang.value).label);
+const editorLineCount = computed(() => (editorContent.value ? editorContent.value.replace(/\r\n?/g, "\n").split("\n").length : 0));
+const editorByteCount = computed(() => new Blob([editorContent.value || ""]).size);
+
+// 删除确认
+const deleteTarget = ref<RemoteFileItem | null>(null);
+const deleting = ref(false);
+
+// 双独立防竞态序列号（目录拉取与文件读取分离）
+let dirReqSeq = 0;
+let fileReqSeq = 0;
+
+const editorDirty = computed(
+  () => editorOpen.value && !editorLoading.value && editorContent.value !== editorOrigContent.value
+);
+
+const breadcrumbs = computed(() => {
+  const clean = currentPath.value.replace(/^\/+|\/+$/g, "");
+  if (!clean) return [];
+  const parts = clean.split("/").filter(Boolean);
+  return parts.map((seg, idx) => ({
+    label: seg,
+    path: parts.slice(0, idx + 1).join("/")
+  }));
+});
+
+const dirStats = computed(() => {
+  let dirs = 0;
+  let files = 0;
+  let totalBytes = 0;
+  for (const it of items.value) {
+    if (it.is_dir) dirs += 1;
+    else {
+      files += 1;
+      totalBytes += Number(it.size) || 0;
+    }
+  }
+  return { dirs, files, totalBytes };
+});
+
+function toggleSort(field: "name" | "size" | "modified_at"): void {
+  if (sortField.value === field) {
+    sortOrder.value = sortOrder.value === "asc" ? "desc" : "asc";
+  } else {
+    sortField.value = field;
+    sortOrder.value = field === "name" ? "asc" : "desc";
+  }
+}
+
+const filteredItems = computed(() => {
+  const kw = filterKeyword.value.trim().toLowerCase();
+  const base = kw ? items.value.filter((i) => i.name.toLowerCase().includes(kw)) : items.value;
+  const dir = sortOrder.value === "asc" ? 1 : -1;
+  return [...base].sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    if (sortField.value === "size") {
+      return ((a.size || 0) - (b.size || 0)) * dir || a.name.localeCompare(b.name, "zh-CN");
+    }
+    if (sortField.value === "modified_at") {
+      return (a.modified_at || "").localeCompare(b.modified_at || "") * dir || a.name.localeCompare(b.name, "zh-CN");
+    }
+    return a.name.localeCompare(b.name, "zh-CN") * dir;
+  });
+});
+
+function isBinaryOrTooLarge(item: RemoteFileItem): string | null {
+  if (item.is_dir) return null;
+  if (BINARY_EXT_PATTERN.test(item.name)) {
+    return `「${item.name}」为模型权重、压缩包或音视频二进制文件，不支持在线文本编辑，建议通过交互终端处理。`;
+  }
+  if (item.size > MAX_EDITABLE_BYTES) {
+    return `「${item.name}」体积达 ${formatBytes(item.size)}（超过 2 MiB 在线编辑上限），请改用终端脚本按行排查。`;
+  }
+  return null;
+}
+
+async function loadDir(targetPath: string): Promise<void> {
+  if (!props.nodeId || !props.canAccess) {
+    items.value = [];
+    currentPath.value = "";
+    return;
+  }
+  const mySeq = ++dirReqSeq;
+  loading.value = true;
+  errorText.value = "";
+  try {
+    const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
+    const res = await apiFetch<RemoteFilesListRes>(
+      `/api/workbench/${encodeURIComponent(props.nodeId)}/files${qs}`
+    );
+    if (mySeq !== dirReqSeq) return;
+    const resolvedPath = (res.path || targetPath).replace(/^\/+|\/+$/g, "");
+    currentPath.value = resolvedPath;
+    items.value = res.items || [];
+    if (resolvedPath) {
+      recentDirs.value = [resolvedPath, ...recentDirs.value.filter((d) => d !== resolvedPath)].slice(0, 3);
+    }
+  } catch (err) {
+    if (mySeq !== dirReqSeq) return;
+    errorText.value = err instanceof Error ? err.message : "加载远端目录失败";
+  } finally {
+    if (mySeq === dirReqSeq) loading.value = false;
+  }
+}
+
+watch(
+  () => [props.nodeId, props.canAccess] as const,
+  () => {
+    fileReqSeq += 1;
+    editorOpen.value = false;
+    discardConfirmOpen.value = false;
+    currentPath.value = "";
+    filterKeyword.value = "";
+    recentDirs.value = [];
+    pathJumpOpen.value = false;
+    void loadDir("");
+  },
+  { immediate: true }
+);
+
+function openPathJump(): void {
+  pathJumpInput.value = currentPath.value;
+  pathJumpOpen.value = !pathJumpOpen.value;
+}
+
+function submitPathJump(): void {
+  const clean = pathJumpInput.value.trim().replace(/^\/+|\/+$/g, "");
+  pathJumpOpen.value = false;
+  void loadDir(clean);
+}
+
+function applyNewFilePreset(fileName: string): void {
+  editorPath.value = joinRelPath(currentPath.value, fileName);
+}
+
+function goParentDir(): void {
+  const clean = currentPath.value.replace(/^\/+|\/+$/g, "");
+  if (!clean) return;
+  const parts = clean.split("/").filter(Boolean);
+  parts.pop();
+  void loadDir(parts.join("/"));
+}
+
+function joinRelPath(base: string, child: string): string {
+  const cleanChild = child.replace(/^\/+|\/+$/g, "");
+  const cleanBase = base.replace(/^\/+|\/+$/g, "");
+  return cleanBase ? `${cleanBase}/${cleanChild}` : cleanChild;
+}
+
+async function openItem(item: RemoteFileItem): Promise<void> {
+  if (item.is_dir) {
+    await loadDir(item.path);
+    return;
+  }
+  const blockedReason = isBinaryOrTooLarge(item);
+  if (blockedReason) {
+    ui.notify("info", "已拦截非文本或超大文件在线读取", blockedReason);
+    return;
+  }
+  const myFileSeq = ++fileReqSeq;
+  editorIsNew.value = false;
+  editorMode.value = "preview";
+  editorPath.value = item.path;
+  editorContent.value = "";
+  editorOrigContent.value = "";
+  editorOpen.value = true;
+  editorLoading.value = true;
+  try {
+    const res = await apiFetch<RemoteFileContentRes>(
+      `/api/workbench/${encodeURIComponent(props.nodeId)}/files/content?path=${encodeURIComponent(item.path)}`
+    );
+    if (myFileSeq !== fileReqSeq) return;
+    const text = res.content ?? "";
+    editorContent.value = text;
+    editorOrigContent.value = text;
+  } catch (err) {
+    if (myFileSeq !== fileReqSeq) return;
+    ui.notify("error", "读取文件内容失败", err instanceof Error ? err.message : undefined);
+    editorOpen.value = false;
+  } finally {
+    if (myFileSeq === fileReqSeq) editorLoading.value = false;
+  }
+}
+
+async function downloadTextFile(item: RemoteFileItem): Promise<void> {
+  const blockedReason = isBinaryOrTooLarge(item);
+  if (blockedReason) {
+    ui.notify("info", "暂不支持直接下载大型二进制文件", blockedReason);
+    return;
+  }
+  if (downloadingPath.value) return;
+  downloadingPath.value = item.path;
+  try {
+    const res = await apiFetch<RemoteFileContentRes>(
+      `/api/workbench/${encodeURIComponent(props.nodeId)}/files/content?path=${encodeURIComponent(item.path)}`
+    );
+    const blob = new Blob([res.content ?? ""], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = item.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    ui.notify("success", `已下载文本文件「${item.name}」`);
+  } catch (err) {
+    ui.notify("error", "下载文件失败", err instanceof Error ? err.message : undefined);
+  } finally {
+    downloadingPath.value = "";
+  }
+}
+
+function openCreateFile(): void {
+  fileReqSeq += 1;
+  editorIsNew.value = true;
+  editorMode.value = "edit";
+  editorPath.value = joinRelPath(currentPath.value, "notes.txt");
+  editorContent.value = "";
+  editorOrigContent.value = "";
+  editorLoading.value = false;
+  editorOpen.value = true;
+}
+
+function requestCloseEditor(): void {
+  if (editorSaving.value) return;
+  if (editorDirty.value) {
+    discardConfirmOpen.value = true;
+    return;
+  }
+  editorOpen.value = false;
+}
+
+function handleEditorOpenChange(nextOpen: boolean): void {
+  if (!nextOpen) {
+    requestCloseEditor();
+  } else {
+    editorOpen.value = true;
+  }
+}
+
+function handleEditorGlobalKeydown(ev: KeyboardEvent): void {
+  if (!editorOpen.value || discardConfirmOpen.value) return;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "s") {
+    ev.preventDefault();
+    if (editorIsNew.value || editorMode.value === "edit" || editorDirty.value) {
+      void saveFileContent();
+    }
+  }
+}
+
+watch(editorOpen, (isOpen) => {
+  if (typeof window === "undefined") return;
+  if (isOpen) {
+    window.addEventListener("keydown", handleEditorGlobalKeydown);
+    void nextTick(() => {
+      if (editorIsNew.value) editorPathInputRef.value?.focus();
+      else if (editorMode.value === "edit") editorTextareaRef.value?.focus();
+    });
+  } else {
+    window.removeEventListener("keydown", handleEditorGlobalKeydown);
+  }
+});
+
+watch(editorMode, (mode) => {
+  if (editorOpen.value && mode === "edit") {
+    void nextTick(() => editorTextareaRef.value?.focus());
+  }
+});
+
+watch(mkdirOpen, (isOpen) => {
+  if (isOpen) {
+    void nextTick(() => mkdirInputRef.value?.focus());
+  }
+});
+
+onBeforeUnmount(() => {
+  if (typeof window !== "undefined") {
+    window.removeEventListener("keydown", handleEditorGlobalKeydown);
+  }
+});
+
+function handlePathJumpEnter(ev: KeyboardEvent): void {
+  if (ev.isComposing || ev.keyCode === 229) return;
+  ev.preventDefault();
+  submitPathJump();
+}
+
+function handleMkdirEnter(ev: KeyboardEvent): void {
+  if (ev.isComposing || ev.keyCode === 229) return;
+  ev.preventDefault();
+  void createDirectory();
+}
+
+function confirmDiscardChanges(): void {
+  discardConfirmOpen.value = false;
+  editorOrigContent.value = editorContent.value;
+  editorOpen.value = false;
+}
+
+async function saveFileContent(): Promise<void> {
+  const target = editorPath.value.trim();
+  if (!target || editorSaving.value || editorLoading.value) return;
+  editorSaving.value = true;
+  try {
+    const res = await apiFetch<{ ok: boolean; message?: string }>(
+      `/api/workbench/${encodeURIComponent(props.nodeId)}/files/content`,
+      {
+        method: "PUT",
+        body: { path: target, content: editorContent.value }
+      }
+    );
+    editorOrigContent.value = editorContent.value;
+    ui.notify("success", res.message || `已保存远端文件「${target}」`);
+    editorOpen.value = false;
+    await loadDir(currentPath.value);
+  } catch (err) {
+    ui.notify("error", "保存远端文件失败", err instanceof Error ? err.message : undefined);
+  } finally {
+    editorSaving.value = false;
+  }
+}
+
+async function createDirectory(): Promise<void> {
+  const name = mkdirName.value.trim();
+  if (!name || mkdirSaving.value) return;
+  mkdirSaving.value = true;
+  try {
+    const fullPath = joinRelPath(currentPath.value, name);
+    const res = await apiFetch<{ ok: boolean; message?: string }>(
+      `/api/workbench/${encodeURIComponent(props.nodeId)}/files/mkdir`,
+      {
+        method: "POST",
+        body: { path: fullPath }
+      }
+    );
+    ui.notify("success", res.message || `目录「${name}」已创建`);
+    mkdirOpen.value = false;
+    mkdirName.value = "";
+    await loadDir(currentPath.value);
+  } catch (err) {
+    ui.notify("error", "新建目录失败", err instanceof Error ? err.message : undefined);
+  } finally {
+    mkdirSaving.value = false;
+  }
+}
+
+async function confirmDelete(): Promise<void> {
+  const target = deleteTarget.value;
+  if (!target || deleting.value) return;
+  deleting.value = true;
+  try {
+    const res = await apiFetch<{ ok: boolean; message?: string }>(
+      `/api/workbench/${encodeURIComponent(props.nodeId)}/files?path=${encodeURIComponent(target.path)}`,
+      { method: "DELETE" }
+    );
+    ui.notify("success", res.message || `已删除「${target.name}」`);
+    deleteTarget.value = null;
+    await loadDir(currentPath.value);
+  } catch (err) {
+    ui.notify("error", "删除失败", err instanceof Error ? err.message : undefined);
+  } finally {
+    deleting.value = false;
+  }
+}
+</script>
+
+<template>
+  <section class="nexus-card space-y-3.5 p-5 text-xs">
+    <!-- 工具栏：面包屑路径 + 新建文件/目录/刷新 -->
+    <div class="flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          :disabled="!currentPath || loading"
+          title="返回上级目录"
+          class="nexus-btn-secondary px-2 py-1 text-[11px]"
+          @click="goParentDir"
+        >
+          <ArrowUp class="h-3.5 w-3.5" />
+          上级
+        </button>
+        <div class="flex flex-wrap items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated px-2.5 py-1 font-mono text-[11px]">
+          <button
+            type="button"
+            class="text-sky-600 hover:underline dark:text-sky-400"
+            @click="void loadDir('')"
+          >
+            工作根目录
+          </button>
+          <template v-for="crumb in breadcrumbs" :key="crumb.path">
+            <span class="text-nexus-muted">/</span>
+            <button
+              type="button"
+              class="text-nexus-text hover:text-sky-500"
+              @click="void loadDir(crumb.path)"
+            >
+              {{ crumb.label }}
+            </button>
+          </template>
+        </div>
+        <button
+          type="button"
+          :disabled="!canAccess"
+          title="手动输入工作区相对路径快速直达"
+          class="nexus-btn-secondary px-2 py-1 text-[11px]"
+          @click="openPathJump"
+        >
+          <CornerDownRight class="h-3 w-3 text-sky-500" />
+          直达
+        </button>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5">
+        <div class="relative w-40">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
+          <input
+            v-model="filterKeyword"
+            type="text"
+            placeholder="过滤文件名..."
+            class="nexus-input py-1 pl-7 pr-2 text-[11px]"
+          />
+        </div>
+        <button
+          type="button"
+          :disabled="!canAccess"
+          class="nexus-btn-secondary py-1 text-[11px]"
+          @click="mkdirName = ''; mkdirOpen = true"
+        >
+          <FolderPlus class="h-3.5 w-3.5 text-amber-500" />
+          建目录
+        </button>
+        <button
+          type="button"
+          :disabled="!canAccess"
+          class="nexus-btn-secondary py-1 text-[11px]"
+          @click="openCreateFile"
+        >
+          <FilePlus2 class="h-3.5 w-3.5 text-sky-500" />
+          新建文件
+        </button>
+        <button
+          type="button"
+          :disabled="!canAccess || loading"
+          class="nexus-btn-secondary px-2 py-1 text-[11px]"
+          title="刷新当前目录"
+          @click="void loadDir(currentPath)"
+        >
+          <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin text-sky-500' : ''" />
+        </button>
+      </div>
+    </div>
+
+    <!-- 手输相对路径跳转条（按需展开） -->
+    <div
+      v-if="pathJumpOpen && canAccess"
+      class="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-nexus-elevated/70 px-3 py-2"
+    >
+      <span class="text-[11px] text-nexus-muted">相对工作区路径：</span>
+      <input
+        v-model="pathJumpInput"
+        type="text"
+        placeholder="例如 scripts 或 models（留空回到根目录）"
+        class="nexus-input min-w-[180px] flex-1 bg-nexus-bg py-1 font-mono text-[11px]"
+        @keydown.enter="handlePathJumpEnter"
+      />
+      <button type="button" class="nexus-btn-primary px-2.5 py-1 text-[11px]" @click="submitPathJump">跳转</button>
+      <button type="button" class="nexus-btn-secondary px-2 py-1 text-[11px]" @click="pathJumpOpen = false">取消</button>
+    </div>
+
+    <!-- 快捷锚点条：最近访问子目录 + 安全联动终端排查 /tmp 推理日志 + 目录统计 -->
+    <div
+      v-if="canAccess"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border/70 bg-nexus-elevated/45 px-3 py-1.5 text-[11px]"
+    >
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="text-nexus-muted">快捷锚点：</span>
+        <button
+          type="button"
+          class="inline-flex min-h-[32px] items-center rounded-md border border-nexus-border bg-nexus-surface px-2.5 py-1 font-mono text-[11px] text-nexus-text hover:border-sky-500/40 sm:min-h-[26px] sm:px-2 sm:py-0.5 sm:text-[10px]"
+          @click="void loadDir('')"
+        >
+          工作区根
+        </button>
+        <button
+          v-for="dir in recentDirs"
+          :key="dir"
+          type="button"
+          class="inline-flex min-h-[32px] items-center rounded-md border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-700 hover:bg-sky-500/20 dark:text-sky-300 sm:min-h-[26px] sm:px-2 sm:py-0.5 sm:text-[10px]"
+          @click="void loadDir(dir)"
+        >
+          /{{ dir }}
+        </button>
+        <button
+          type="button"
+          title="文件管理器受工作区沙箱保护；点击前往交互终端安全查看 /tmp 推理日志与系统目录"
+          class="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-500/20 dark:text-indigo-300 sm:min-h-[26px] sm:px-2 sm:py-0.5 sm:text-[10px]"
+          @click="emit('inspect-in-terminal', 'ls -lht /tmp/nexus* /var/log/ 2>/dev/null | head -n 30')"
+        >
+          <Terminal class="h-3 w-3" />
+          终端查 /tmp 日志
+        </button>
+      </div>
+      <span class="font-mono text-[10px] text-nexus-muted tabular-nums">
+        {{ dirStats.dirs }} 文件夹 · {{ dirStats.files }} 文件 · 共 {{ formatBytes(dirStats.totalBytes) }}
+      </span>
+    </div>
+
+    <div v-if="!canAccess" class="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-200">
+      {{
+        isSshTarget
+          ? `自有主机「${nodeLabel || "未选定"}」当前已停用或离线，请先在「显卡池」恢复启用后再浏览与管理远端文件。`
+          : `当前节点「${nodeLabel || "未选定"}」已停机，请切换到运行中的在线算力节点以浏览与管理远端文件。`
+      }}
+    </div>
+
+    <div v-else-if="errorText" class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
+      {{ errorText }}
+    </div>
+
+    <!-- 目录加载骨架屏（统一全站 nexus-skeleton 光扫，对齐真实行高防跳动） -->
+    <div v-else-if="loading && items.length === 0" class="space-y-2 rounded-xl border border-nexus-border p-3">
+      <div v-for="i in 5" :key="i" class="flex items-center justify-between gap-3 py-1.5">
+        <div class="nexus-skeleton h-5 w-48 rounded-md" />
+        <div class="flex items-center gap-2">
+          <div class="nexus-skeleton h-4 w-16 rounded-md" />
+          <div class="nexus-skeleton h-7 w-20 rounded-lg" />
+        </div>
+      </div>
+    </div>
+
+    <EmptyState
+      v-else-if="!loading && filteredItems.length === 0"
+      title="当前目录为空"
+      description="可点击右上角「建目录」或「新建文件」在远端节点工作区创建配置与脚本文件。"
+      illustration="nodes"
+      compact
+    />
+
+    <div v-else class="overflow-x-auto rounded-xl border border-nexus-border">
+      <table class="w-full text-left text-xs">
+        <thead class="border-b border-nexus-border bg-nexus-elevated text-nexus-muted">
+          <tr>
+            <th class="px-3 py-2 font-medium">
+              <button type="button" class="inline-flex items-center gap-1 hover:text-nexus-text" @click="toggleSort('name')">
+                名称
+                <ArrowUp v-if="sortField === 'name' && sortOrder === 'asc'" class="h-3 w-3 text-sky-500" />
+                <ArrowDown v-else-if="sortField === 'name' && sortOrder === 'desc'" class="h-3 w-3 text-sky-500" />
+                <ArrowUpDown v-else class="h-3 w-3 opacity-50" />
+              </button>
+            </th>
+            <th class="px-3 py-2 text-right font-medium">
+              <button type="button" class="inline-flex items-center gap-1 hover:text-nexus-text" @click="toggleSort('size')">
+                大小
+                <ArrowUp v-if="sortField === 'size' && sortOrder === 'asc'" class="h-3 w-3 text-sky-500" />
+                <ArrowDown v-else-if="sortField === 'size' && sortOrder === 'desc'" class="h-3 w-3 text-sky-500" />
+                <ArrowUpDown v-else class="h-3 w-3 opacity-50" />
+              </button>
+            </th>
+            <th class="hidden px-3 py-2 font-medium sm:table-cell">
+              <button type="button" class="inline-flex items-center gap-1 hover:text-nexus-text" @click="toggleSort('modified_at')">
+                修改时间
+                <ArrowUp v-if="sortField === 'modified_at' && sortOrder === 'asc'" class="h-3 w-3 text-sky-500" />
+                <ArrowDown v-else-if="sortField === 'modified_at' && sortOrder === 'desc'" class="h-3 w-3 text-sky-500" />
+                <ArrowUpDown v-else class="h-3 w-3 opacity-50" />
+              </button>
+            </th>
+            <th class="px-3 py-2 text-right font-medium">操作</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-nexus-border/70">
+          <tr v-for="item in filteredItems" :key="item.path" class="hover:bg-nexus-elevated/45">
+            <td class="px-3 py-2">
+              <button
+                type="button"
+                :title="item.path"
+                class="inline-flex min-h-[34px] max-w-[160px] items-center gap-2 font-mono text-nexus-text hover:text-sky-600 dark:hover:text-sky-400 sm:min-h-0 sm:max-w-[300px]"
+                @click="void openItem(item)"
+              >
+                <Folder v-if="item.is_dir" class="h-4 w-4 shrink-0 text-amber-500" />
+                <FileCode2 v-else class="h-4 w-4 shrink-0 text-sky-500" />
+                <span class="truncate">{{ item.name }}</span>
+              </button>
+            </td>
+            <td class="whitespace-nowrap px-2.5 py-2 text-right font-mono text-[11px] text-nexus-muted tabular-nums sm:px-3">
+              {{ item.is_dir ? "--" : formatBytes(item.size) }}
+            </td>
+            <td class="hidden whitespace-nowrap px-3 py-2 font-mono text-[11px] text-nexus-muted sm:table-cell">
+              {{ item.modified_at ? formatShortTime(item.modified_at) : "--" }}
+            </td>
+            <td class="whitespace-nowrap px-2.5 py-2 text-right sm:px-3">
+              <div class="inline-flex items-center gap-1.5 sm:gap-1">
+                <CopyButton :text="item.path" label="路径" toast-target="远端路径" variant="ghost" size="xs" class="hidden sm:inline-flex" />
+                <button
+                  type="button"
+                  class="inline-flex min-h-[36px] items-center rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text hover:border-sky-500/40 sm:min-h-[28px] sm:px-2 sm:py-0.5"
+                  @click="void openItem(item)"
+                >
+                  {{ item.is_dir ? "进入" : "查看" }}<span class="hidden sm:inline">{{ item.is_dir ? "" : "/编辑" }}</span>
+                </button>
+                <button
+                  v-if="!item.is_dir && !isBinaryOrTooLarge(item)"
+                  type="button"
+                  :disabled="downloadingPath === item.path"
+                  title="下载该文本文件到本地"
+                  class="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-nexus-border bg-nexus-surface p-2 text-nexus-muted hover:border-sky-500/40 hover:text-sky-600 disabled:opacity-45 dark:hover:text-sky-400 sm:min-h-[28px] sm:min-w-[28px] sm:p-1"
+                  @click="void downloadTextFile(item)"
+                >
+                  <Download class="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="删除"
+                  class="ml-0.5 inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-600 hover:bg-rose-500/20 dark:text-rose-400 sm:ml-0 sm:min-h-[28px] sm:min-w-[28px] sm:p-1"
+                  @click="deleteTarget = item"
+                >
+                  <Trash2 class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- 新建目录弹窗 -->
+    <ModalDialog
+      v-model:open="mkdirOpen"
+      title="新建远端目录"
+      :subtitle="`当前所在目录：/${currentPath || ''}`"
+      size="sm"
+      :busy="mkdirSaving"
+    >
+      <label class="block space-y-1.5 text-xs">
+        <span class="text-nexus-muted">目录名称</span>
+        <input
+          ref="mkdirInputRef"
+          v-model="mkdirName"
+          type="text"
+          placeholder="例如：scripts 或 outputs"
+          class="nexus-input font-mono"
+          @keydown.enter="handleMkdirEnter"
+        />
+      </label>
+      <template #footer>
+        <button type="button" class="nexus-btn-secondary" @click="mkdirOpen = false">取消</button>
+        <button
+          type="button"
+          :disabled="!mkdirName.trim() || mkdirSaving"
+          class="nexus-btn-primary"
+          @click="void createDirectory()"
+        >
+          {{ mkdirSaving ? "创建中..." : "确认创建" }}
+        </button>
+      </template>
+    </ModalDialog>
+
+    <!-- 文件查看与编辑弹窗（支持八语言高亮阅读/编辑双视图、深路径截断防撑爆与 Ctrl+S 快捷保存） -->
+    <ModalDialog
+      :open="editorOpen"
+      :title="editorIsNew ? '新建远端文本文件' : '远端文本文件阅读与编辑'"
+      subtitle="支持按后缀自动语法高亮阅读与在线修改，任意焦点按 Ctrl+S 快捷写入目标节点安全工作区"
+      size="xl"
+      :close-on-backdrop="!editorDirty"
+      :close-on-esc="!editorDirty"
+      :busy="editorSaving"
+      @update:open="handleEditorOpenChange"
+      @blocked-close="requestCloseEditor"
+    >
+      <div class="space-y-3 text-xs">
+        <div class="space-y-2">
+          <!-- 已有文件：安全截断完整路径 + 行数体积统计 + 阅读/编辑双视图切换 -->
+          <div
+            v-if="!editorIsNew"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3 py-2"
+          >
+            <div class="flex min-w-0 flex-1 items-center gap-2">
+              <FileCode2 class="h-3.5 w-3.5 shrink-0 text-sky-500" />
+              <span class="truncate font-mono font-medium text-nexus-text" :title="editorPath">{{ editorPath }}</span>
+              <CopyButton :text="editorPath" label="复制路径" toast-target="远端路径" size="xs" />
+            </div>
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <span class="font-mono text-[10px] tabular-nums text-nexus-muted">
+                {{ editorLangLabel }} · {{ editorLineCount }} 行 · {{ formatBytes(editorByteCount) }}
+              </span>
+              <div class="inline-flex rounded-lg border border-nexus-border bg-nexus-surface p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition"
+                  :class="editorMode === 'preview' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'text-nexus-muted hover:text-nexus-text'"
+                  @click="editorMode = 'preview'"
+                >
+                  <Eye class="h-3 w-3" />
+                  高亮阅读
+                </button>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition"
+                  :class="editorMode === 'edit' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'text-nexus-muted hover:text-nexus-text'"
+                  @click="editorMode = 'edit'"
+                >
+                  <Edit3 class="h-3 w-3" />
+                  编辑修改
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label v-if="editorIsNew" class="flex-1 space-y-1">
+              <span class="text-nexus-muted">相对工作目录路径（支持直接保存空文件）</span>
+              <input ref="editorPathInputRef" v-model="editorPath" type="text" class="nexus-input font-mono" placeholder="例如：check.py" />
+            </label>
+            <span
+              v-if="editorDirty"
+              class="rounded-full border border-amber-500/40 bg-amber-500/12 px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              有未保存更改 · 按 Ctrl+S 保存
+            </span>
+          </div>
+          <div v-if="editorIsNew" class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span class="text-nexus-muted">快速模板：</span>
+            <button
+              v-for="preset in NEW_FILE_PRESETS"
+              :key="preset.name"
+              type="button"
+              class="rounded-md border border-nexus-border bg-nexus-elevated px-2 py-0.5 text-[10px] text-nexus-text hover:border-sky-500/40"
+              @click="applyNewFilePreset(preset.name)"
+            >
+              {{ preset.label }}（{{ preset.name }}）
+            </button>
+          </div>
+        </div>
+        <div v-if="editorLoading" class="py-10 text-center text-nexus-muted">正在读取远端文件内容...</div>
+        <!-- 零依赖八语言语法高亮阅读视图（亮色柔化外框 + 深色语法画布） -->
+        <div
+          v-else-if="!editorIsNew && editorMode === 'preview'"
+          class="overflow-hidden rounded-xl border border-slate-300/80 bg-slate-950 shadow-sm dark:border-slate-800"
+        >
+          <div class="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-400">
+            <span class="font-mono text-sky-300">{{ editorLangLabel }} · 只读高亮预览</span>
+            <div class="flex items-center gap-1.5">
+              <CopyButton :text="editorContent" label="复制全文" toast-target="文件内容" variant="dark" size="xs" />
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/90 px-2 py-0.5 text-[10px] text-slate-200 hover:border-sky-500/50 hover:text-white"
+                @click="editorMode = 'edit'"
+              >
+                <Edit3 class="h-3 w-3" />
+                切到编辑
+              </button>
+            </div>
+          </div>
+          <div class="max-h-[380px] overflow-auto px-3 py-2.5">
+            <HighlightedCodeBlock
+              :code="editorContent || '# 文件当前为空'"
+              :lang="editorExtLang"
+              show-line-numbers
+            />
+          </div>
+        </div>
+        <textarea
+          v-else
+          ref="editorTextareaRef"
+          v-model="editorContent"
+          rows="14"
+          class="w-full rounded-xl border border-slate-300/80 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-100 shadow-sm outline-none focus:border-sky-500 dark:border-slate-800"
+          @keydown.ctrl.s.prevent="void saveFileContent()"
+          @keydown.meta.s.prevent="void saveFileContent()"
+        />
+      </div>
+      <template #footer>
+        <button type="button" class="nexus-btn-secondary" @click="requestCloseEditor">关闭</button>
+        <button
+          v-if="editorIsNew || editorMode === 'edit' || editorDirty"
+          type="button"
+          :disabled="editorSaving || editorLoading || !editorPath.trim()"
+          class="nexus-btn-primary"
+          @click="void saveFileContent()"
+        >
+          <Save class="h-3.5 w-3.5" />
+          {{ editorSaving ? "保存中..." : "保存文件（Ctrl+S）" }}
+        </button>
+      </template>
+    </ModalDialog>
+
+    <ConfirmActionModal
+      :open="discardConfirmOpen"
+      title="放弃未保存的文件修改"
+      description="当前编辑框内容尚未保存到远端节点，直接关闭将丢失本次修改，确定要放弃吗？"
+      tone="warning"
+      confirm-label="放弃修改并关闭"
+      @update:open="(v) => { discardConfirmOpen = v; }"
+      @confirm="confirmDiscardChanges"
+    />
+
+    <ConfirmActionModal
+      :open="Boolean(deleteTarget)"
+      title="确认删除远端路径"
+      :description="`即将永久删除「${deleteTarget?.path || ''}」，此操作不可撤销。`"
+      tone="danger"
+      confirm-label="确认删除"
+      :loading="deleting"
+      @update:open="(v) => { if (!v) deleteTarget = null; }"
+      @confirm="void confirmDelete()"
+    />
+  </section>
+</template>
