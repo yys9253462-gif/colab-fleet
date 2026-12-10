@@ -210,6 +210,21 @@ const selectedDep = computed(
     onlineDeployments.value.find((d) => d.model_name === selectedModel.value) ??
     null
 );
+const audioDeployment = computed(() => {
+  const model = selectedModel.value.trim().toLowerCase();
+  const available = currentTabOnlineDeps.value;
+  const exact = available.filter(dep => dep.model_name.trim().toLowerCase() === model);
+  const matches = exact.length || model.includes("/") || !model
+    ? exact
+    : available.filter(dep => dep.model_name.trim().toLowerCase().endsWith("/" + model));
+  const first = matches[0];
+  if (!first) return undefined;
+  // 多张卡可以部署同一配方；只有不同模型或配方共享标识时才无法确定音色能力。
+  const unique = matches.every(dep =>
+    dep.recipe_id === first.recipe_id && dep.model_name.trim().toLowerCase() === first.model_name.trim().toLowerCase()
+  );
+  return unique ? first : null;
+});
 const unavailableModel = computed(
   () =>
     !selectedDep.value &&
@@ -823,8 +838,8 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
-      :recipe-id="selectedDep?.recipe_id"
-      :protocol="deploymentAudioProtocol(selectedDep?.gateway_access?.protocol, selectedDep?.tuning_protocol)"
+      :recipe-id="audioDeployment === null ? null : audioDeployment?.recipe_id"
+      :protocol="deploymentAudioProtocol(audioDeployment?.gateway_access?.protocol, audioDeployment?.tuning_protocol)"
       :prefill-prompt="prefillPrompt"
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"

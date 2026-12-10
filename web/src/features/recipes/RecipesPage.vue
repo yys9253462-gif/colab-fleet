@@ -502,7 +502,8 @@ const filteredRecipes = computed(() => {
     list = list.filter((r) => getVramFit(r.estimated_vram_gb).fits);
   }
   if (q) {
-    const tokens = q.split(/\s+/).filter(Boolean);
+    // 允许直接粘贴 Markdown 标题或「发布者/模型名」，同时保留发布者和模型名两项条件。
+    const tokens = q.replace(/^#{1,6}\s+/, "").split(/[\s/]+/).filter(Boolean);
     list = list.filter((r) => {
       const hay = searchIndexMap.value.get(r.id) || "";
       return tokens.every((t) => hay.includes(t));

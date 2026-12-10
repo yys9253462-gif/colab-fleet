@@ -17,10 +17,11 @@ import { resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatBytes } from "@/shared/utils/format";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
-import { audioCapabilities, musicSample, musicStyle, speakerOptions, speechSample, validSpeaker } from "./audioCapabilities";
+import { audioCapabilities, musicSample, speechSample, validSpeaker } from "./audioCapabilities";
 import TranscriptionPanel from "./TranscriptionPanel.vue";
 import VoiceLibraryModal from "./VoiceLibraryModal.vue";
-import { apiFetch } from "@/shared/api/client";
+import OmniVoiceAttributes from "./OmniVoiceAttributes.vue";
+import { useSpeechVoice } from "./useSpeechVoice";
 import { buildReadableDownloadName } from "./downloadName";
 import { classifyPlaygroundError, type PlaygroundErrorGuide } from "./errorGuidance";
 
@@ -39,7 +40,7 @@ const props = defineProps<{
   apiKey: string;
   issuingKey?: boolean;
   protocol: string;
-  recipeId?: string;
+  recipeId?: string | null;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
 }>();
 
@@ -54,32 +55,9 @@ const ui = useUiStore();
 const capabilities = computed(() => audioCapabilities(props.model, props.protocol, props.recipeId));
 const operation = ref<"speech" | "transcription">("speech");
 const inputText = ref("");
-const voiceDesc = ref("");
-// 「我的音色」：选中后请求里的 voice 填音色名，由网关下发参考录音给支持克隆的模型
-const cloneVoice = ref("");
-const myVoices = ref<{ id: string; name: string; kind: string; train_model: string }[]>([]);
-const usableVoices = computed(() =>
-  myVoices.value.filter((v) => (v.kind === "lora" ? v.train_model === capabilities.value.trainFamily : capabilities.value.clone))
-);
-const voicesEnabled = computed(() => capabilities.value.clone || Boolean(capabilities.value.trainFamily));
 const voiceLibraryOpen = ref(false);
-async function loadMyVoices(): Promise<void> {
-  try {
-    const res = await apiFetch<{ items: { id: string; name: string; kind: string; train_model: string }[] | null }>("/api/gateway/voices");
-    myVoices.value = res.items ?? [];
-    if (cloneVoice.value && !usableVoices.value.some((v) => v.name === cloneVoice.value)) cloneVoice.value = "";
-  } catch {
-    myVoices.value = [];
-  }
-}
-watch(
-  voicesEnabled,
-  (c) => {
-    if (c) void loadMyVoices();
-    else cloneVoice.value = "";
-  },
-  { immediate: true }
-);
+const { selection, editorText, speakerGroups, designs, customAllowed, customLabel, compatible,
+  libraryEnabled, libraryState, savedVoice, select, loadVoices, resolve, restore } = useSpeechVoice(capabilities);
 // 默认中性留空，不覆盖在线模型热调设置的默认语速和音频格式
 const speedInput = ref("");
 const responseFormat = ref<"" | "wav" | "mp3">("");
@@ -93,13 +71,13 @@ let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
 let isUnmounted = false;
 
-const hasOverride = computed(() => Boolean(speedInput.value.trim() || responseFormat.value));
+const hasOverride = computed(() => Boolean(selection.value || speedInput.value.trim() || responseFormat.value));
 
 watch(
-  () => [props.model, props.protocol],
+  () => [props.model, props.protocol, props.recipeId],
   () => {
     operation.value = capabilities.value.speech ? "speech" : "transcription";
-    voiceDesc.value = "";
+    select("");
     inputText.value = "";
     speedInput.value = "";
     responseFormat.value = "";
@@ -117,8 +95,8 @@ watch(
     if (p.text) {
       inputText.value = p.text;
     }
+    restore(p.params);
     if (p.params) {
-      if (typeof p.params.voice === "string") voiceDesc.value = p.params.voice;
       const spd = Number(p.params.speed);
       speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? String(spd) : "";
       const fmt = typeof p.params.response_format === "string" ? p.params.response_format.toLowerCase() : "";
@@ -191,6 +169,7 @@ function cancelGenerate(): void {
 }
 
 function resetNeutral(): void {
+  select("");
   speedInput.value = "";
   responseFormat.value = "";
 }
@@ -202,7 +181,7 @@ function reuseText(text: string): void {
 
 function fillSample(): void {
   inputText.value = capabilities.value.music ? musicSample : speechSample;
-  voiceDesc.value = capabilities.value.music ? musicStyle : "";
+  if (capabilities.value.music && !selection.value) select("design:folk");
 }
 
 function handleErrorAction(): void {
@@ -249,7 +228,16 @@ async function generateAudio(): Promise<void> {
     };
     return;
   }
-  if (!cloneVoice.value && !validSpeaker(capabilities.value.voice, voiceDesc.value)) {
+  if (selection.value.startsWith("saved:") && !savedVoice.value) {
+    errorText.value = "所选个人音色暂不可用，请重新读取或选择其他音色。";
+    return;
+  }
+  if (selection.value === "custom" && !editorText.value.trim()) {
+    errorText.value = "请填写音色，或选择模型默认选项。";
+    return;
+  }
+  const speech = resolve(input);
+  if (!savedVoice.value && !validSpeaker(capabilities.value.voice, speech.voice)) {
     errorText.value = "请填写该模型的说话人音色标识，或留空使用默认音色。";
     return;
   }
@@ -270,15 +258,11 @@ async function generateAudio(): Promise<void> {
   try {
     const body: Record<string, unknown> = {
       model: props.model.trim(),
-      input
+      input: speech.input
     };
     if (responseFormat.value) body.response_format = responseFormat.value;
     if (capabilities.value.speed && parsedSpeed !== undefined) body.speed = parsedSpeed;
-    if (voicesEnabled.value && cloneVoice.value) {
-      body.voice = cloneVoice.value;
-    } else if (capabilities.value.voice !== "none" && voiceDesc.value.trim()) {
-      body.voice = voiceDesc.value.trim().slice(0, 512);
-    }
+    if (speech.voice) body.voice = speech.voice;
 
     const res = await fetch(resolveApiUrl("/v1/audio/speech"), {
       method: "POST",
@@ -322,7 +306,7 @@ async function generateAudio(): Promise<void> {
       prompt: input.slice(0, 500),
       outputText: simulated ? meta : `${resultLabel}（${meta}）`,
       params: {
-        ...(body.voice ? { voice: body.voice } : {}),
+        ...speech.params,
         ...(parsedSpeed !== undefined ? { speed: parsedSpeed } : {}),
         response_format: ext,
         ...(simulated ? { mode: "simulation" } : {})
@@ -424,57 +408,39 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <div v-if="voicesEnabled" class="space-y-1">
+      <div class="space-y-1.5">
         <div class="flex items-center justify-between text-nexus-muted">
-          <span>我的音色（用自己的声音）</span>
-          <button type="button" class="text-blue-600 hover:underline dark:text-blue-400" @click="voiceLibraryOpen = true">管理音色</button>
+          <label for="playground-speaker">{{ capabilities.music ? "人声与曲风" : "说话人音色" }}</label>
+          <button v-if="libraryEnabled" type="button" class="text-blue-600 hover:underline dark:text-blue-400" @click="voiceLibraryOpen = true">管理音色</button>
         </div>
-        <select v-model="cloneVoice" class="nexus-select">
-          <option value="">不使用（模型默认音色）</option>
-          <option v-for="v in usableVoices" :key="v.id" :value="v.name">{{ v.name }}{{ v.kind === "lora" ? "（训练音色）" : "" }}</option>
+        <select id="playground-speaker" :value="selection" class="nexus-select" @change="select(($event.target as HTMLSelectElement).value)">
+          <option value="">{{ capabilities.music ? "模型默认曲风" : "模型默认音色" }}</option>
+          <optgroup v-for="group in speakerGroups" :key="group.label" :label="group.label">
+            <option v-for="s in group.speakers" :key="s.value" :value="s.value">{{ s.label }}{{ capabilities.voice === "kokoro" ? " · " + s.value : "" }}</option>
+          </optgroup>
+          <optgroup v-if="designs.length" :label="capabilities.music ? '曲风示例' : '音色设计示例'">
+            <option v-for="d in designs" :key="d.key" :value="'design:' + d.key">{{ d.label }}</option>
+          </optgroup>
+          <optgroup v-if="libraryEnabled && compatible.length" label="我的音色">
+            <option v-for="v in compatible" :key="v.id" :value="'saved:' + v.id">{{ v.name }}{{ v.kind === "lora" ? "（训练音色）" : "" }}</option>
+          </optgroup>
+          <option v-if="selection.startsWith('saved:') && !savedVoice" :value="selection" disabled>所选个人音色暂不可用</option>
+          <option v-if="capabilities.trainFamily === 'omnivoice'" value="attributes">组合声音属性</option>
+          <option v-if="customAllowed" value="custom">{{ customLabel }}</option>
         </select>
-        <p v-if="usableVoices.length === 0" class="text-[11px] text-nexus-muted">
-          {{ capabilities.clone ? "还没有音色，点「管理音色」上传一段 10～30 秒的录音即可克隆，或到「模型训练」训练专属音色。" : "这个模型不支持录音克隆，可以到「模型训练」用几分钟录音训练专属音色。" }}
+        <OmniVoiceAttributes v-if="selection === 'attributes'" v-model="editorText" />
+        <textarea v-if="selection === 'custom' || selection.startsWith('design:')" v-model="editorText" :aria-label="capabilities.voice === 'kokoro' ? '自定义或混合音色' : capabilities.music ? '人声与曲风描述' : '音色设计'"
+          rows="2" maxlength="512" class="nexus-input resize-none bg-nexus-bg"
+          :placeholder="capabilities.voice === 'kokoro' ? '输入音色标识，用英文逗号混合，例如 zf_xiaoni,zm_yunxi' : customLabel" />
+        <p v-if="libraryEnabled && libraryState === 'error'" role="status" class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+          <span>读取我的音色失败</span>
+          <button type="button" class="underline" @click="loadVoices">重试</button>
+        </p>
+        <p v-else-if="libraryEnabled && libraryState === 'ready' && !compatible.length" class="text-[11px] text-nexus-muted">
+          {{ capabilities.clone ? "点「管理音色」上传参考录音，即可选用自己的声音。" : "训练完成的兼容音色会出现在这里。" }}
         </p>
       </div>
-      <VoiceLibraryModal v-model:open="voiceLibraryOpen" @changed="loadMyVoices" />
-
-      <label v-if="capabilities.voice !== 'none' && !cloneVoice" class="block space-y-1">
-        <div class="flex justify-between text-nexus-muted">
-          <span>{{
-            capabilities.music
-              ? "曲风、乐器与人声"
-              : ["kokoro", "qwen"].includes(capabilities.voice)
-              ? "说话人音色"
-              : "音色指令"
-          }}</span>
-          <span v-if="!['kokoro', 'qwen'].includes(capabilities.voice)" class="font-mono">{{ voiceDesc.length }} / 512</span>
-        </div>
-        <template v-if="capabilities.voice === 'kokoro'">
-          <input
-            v-model="voiceDesc"
-            list="playground-kokoro-speakers"
-            maxlength="512"
-            class="nexus-input"
-            placeholder="留空自动选择中英文音色，或填音色标识"
-          />
-          <datalist id="playground-kokoro-speakers">
-            <option v-for="voice in speakerOptions.kokoro" :key="voice" :value="voice" />
-          </datalist>
-        </template>
-        <select v-else-if="capabilities.voice === 'qwen'" v-model="voiceDesc" class="nexus-select">
-          <option value="">模型默认音色</option>
-          <option v-for="voice in speakerOptions.qwen" :key="voice" :value="voice">{{ voice }}</option>
-        </select>
-        <textarea
-          v-else
-          v-model="voiceDesc"
-          rows="2"
-          maxlength="512"
-          :placeholder="capabilities.music ? '例如：木吉他、温暖女声、96 BPM' : '选填：描述音色、语气或填入上游支持的音色标识'"
-          class="nexus-input resize-none bg-nexus-bg"
-        />
-      </label>
+      <VoiceLibraryModal v-model:open="voiceLibraryOpen" @changed="loadVoices" />
 
       <div class="grid grid-cols-2 gap-3">
         <label v-if="capabilities.speed" class="space-y-1">

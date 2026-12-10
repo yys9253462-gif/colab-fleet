@@ -1,3 +1,5 @@
+import { kokoroSpeakerGroups } from "./kokoroSpeakers";
+
 type VoiceControl = "none" | "kokoro" | "qwen" | "description" | "style";
 interface AudioControls {
   voice: VoiceControl;
@@ -44,10 +46,10 @@ export function isTranscriptionModelName(modelName?: string | null): boolean {
   return TRANSCRIPTION_MODEL_PATTERN.test((modelName || "").trim());
 }
 
-export function audioCapabilities(model: string, protocol: string, recipeId?: string) {
+export function audioCapabilities(model: string, protocol: string, recipeId?: string | null) {
   const name = model.trim().toLowerCase();
   const known = builtin[name] ?? (!name.includes("/") ? Object.entries(builtin).find(([id]) => id.split("/")[1] === name)?.[1] : undefined);
-  const controls = recipeId?.startsWith("recipe-") ? undefined : known;
+  const controls = recipeId === null || recipeId?.startsWith("recipe-") ? undefined : known;
   const onlyTranscription = isTranscriptionProtocol(protocol) || (!controls && isTranscriptionModelName(name));
   const onlySpeech = SPEECH_PROTOCOLS.has((protocol || "").trim().toLowerCase());
   const music = controls?.voice === "style";
@@ -94,7 +96,7 @@ export const speechSample = "欢迎来到星穹算力台二代。";
 export const musicSample = "[verse]\n夜风掠过海岸线，星光落在浪花间\n[chorus]\n扬起风帆奔向明天";
 export const musicStyle = "indie folk, acoustic guitar, warm female vocal, 96 BPM";
 export const speakerOptions = {
-  kokoro: ["zf_xiaobei", "zm_yunxi", "af_heart", "am_michael"],
+  kokoro: kokoroSpeakerGroups.flatMap(group => group.speakers.map(speaker => speaker.value)),
   qwen: ["Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric", "Ryan", "Aiden", "Ono_Anna", "Sohee"]
 };
 
