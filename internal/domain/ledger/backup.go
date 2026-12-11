@@ -51,6 +51,9 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 			Webhooks:                        settingsView.Webhooks,
 		},
 	}
+	if settingsView.Webhooks == nil {
+		snap.Warnings = append(snap.Warnings, "已跳过告警通道配置：已存 JSON 无法解析为通道列表。")
+	}
 
 	// 尚未设置网关策略时沿用与推理网关相同的默认值。
 	gw := BackupGatewayConfigSection{

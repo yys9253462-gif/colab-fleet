@@ -169,6 +169,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Path:        "/api/settings",
 		Summary:     "更新系统全局设置",
 		Tags:        []string{"账单与系统治理"},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusConflict, http.StatusInternalServerError},
 	}, func(ctx context.Context, input *patchSettingsInput) (*settingsOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
@@ -395,6 +396,8 @@ func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 
 func mapLedgerError(err error) error {
 	switch {
+	case errors.Is(err, errWebhookRevisionConflict):
+		return huma.Error409Conflict(errWebhookRevisionConflict.Error())
 	case errors.Is(err, ErrInvalidLedgerInput), errors.Is(err, ErrUnredactedBackup):
 		return huma.Error400BadRequest(err.Error())
 	default:

@@ -32,6 +32,7 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 		BillingReconcileIntervalSeconds: s.settings.BillingReconcileIntervalSec,
 		KeepAliveDefaultIntervalSeconds: 300,
 		Webhooks:                        make([]WebhookItem, 0),
+		WebhooksRevision:                initialWebhookRevision,
 		UpdatedAt:                       s.nowISO(),
 	}
 	if out.BillingReconcileIntervalSeconds <= 0 {
@@ -91,10 +92,15 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 				out.KeepAliveDefaultIntervalSeconds = v
 			}
 		case "webhooks":
-			var stored []storedWebhookItem
-			if json.Unmarshal([]byte(raw), &stored) == nil {
-				out.Webhooks = s.toWebhookViews(stored)
+			stored, err := s.decodeStoredWebhooks(raw)
+			if err != nil {
+				// 通道配置损坏时，其余设置仍可使用；null 区别于合法空列表 []。
+				out.Webhooks = nil
+				continue
 			}
+			out.Webhooks = s.toWebhookViews(stored)
+		case webhookRevisionKey:
+			out.WebhooksRevision = decodeWebhookRevision(raw)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -160,29 +166,37 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 		}
 		updates["keep_alive_default_interval_seconds"] = v
 	}
-	if req.Webhooks != nil {
-		existing := s.loadStoredWebhooks(ctx)
-		encryptedList, encErr := s.encodeWebhooksForStorage(*req.Webhooks, existing)
-		if encErr != nil {
-			return SystemSettingsOut{}, encErr
-		}
-		updates["webhooks"] = encryptedList
-	}
-
-	if len(updates) > 0 {
+	if len(updates) > 0 || req.Webhooks != nil {
 		nowISO := s.nowISO()
+		var saved SystemSettingsOut
 		err := db.RunWithRetry(ctx, 5, func() error {
 			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 			if txErr != nil {
 				return txErr
 			}
 			defer tx.Rollback()
+			if req.Webhooks != nil {
+				channels, err := s.prepareWebhooksInTx(ctx, tx, *req.Webhooks, req.ExpectedWebhooksRevision, nowISO)
+				if err != nil {
+					return err
+				}
+				updates["webhooks"] = channels
+			}
 			for k, v := range updates {
 				if err := upsertSettingInTx(ctx, tx, k, v, nowISO); err != nil {
 					return err
 				}
 			}
-			return tx.Commit()
+			// 回执和写入来自同一事务，配置无法读出时也不会留下已提交的部分修改。
+			view, err := s.readSettings(ctx, tx)
+			if err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			saved = view
+			return nil
 		})
 		if err != nil {
 			return SystemSettingsOut{}, fmt.Errorf("写入系统设置失败: %w", err)
@@ -194,6 +208,7 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 		s.writeAudit(ctx, actor, "settings.updated", "system_settings", "ok",
 			fmt.Sprintf("更新系统全局设置（共 %d 项）", len(changedKeys)),
 			map[string]any{"keys": changedKeys})
+		return saved, nil
 	}
 	return s.GetSettings(ctx)
 }

@@ -135,7 +135,8 @@ type SystemSettingsOut struct {
 	DefaultProxyMasked              string        `json:"default_proxy_masked" doc:"脱敏后的全局默认出口代理"`
 	BillingReconcileIntervalSeconds int           `json:"billing_reconcile_interval_seconds" doc:"后台官方账单对账周期（秒）"`
 	KeepAliveDefaultIntervalSeconds int           `json:"keep_alive_default_interval_seconds" doc:"新卡默认自动保活周期（秒）"`
-	Webhooks                        []WebhookItem `json:"webhooks" doc:"告警通知通道列表"`
+	Webhooks                        []WebhookItem `json:"webhooks" doc:"告警通知通道列表。空数组表示尚未配置，null 表示已存通道配置不可读。"`
+	WebhooksRevision                string        `json:"webhooks_revision" doc:"当前告警通道列表的修订号，提交列表时可用它检查编辑冲突。"`
 	UpdatedAt                       string        `json:"updated_at" doc:"最近更新时间"`
 }
 
@@ -148,6 +149,7 @@ type UpdateSettingsRequest struct {
 	BillingReconcileIntervalSeconds *int           `json:"billing_reconcile_interval_seconds,omitempty" doc:"对账周期（60~86400 秒）"`
 	KeepAliveDefaultIntervalSeconds *int           `json:"keep_alive_default_interval_seconds,omitempty" doc:"默认保活周期（60~1800 秒）"`
 	Webhooks                        *[]WebhookItem `json:"webhooks,omitempty" doc:"更新告警通道列表"`
+	ExpectedWebhooksRevision        *string        `json:"expected_webhooks_revision,omitempty" maxLength:"64" doc:"编辑这份告警通道列表时读取的修订号。已被其他请求更新时返回 409。"`
 }
 
 // OnboardingStateOut 新手引导向导持久化状态与自动探测进展。

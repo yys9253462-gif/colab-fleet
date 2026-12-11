@@ -8020,7 +8020,7 @@
             "type": "string"
           },
           "webhooks": {
-            "description": "告警通知通道列表",
+            "description": "告警通知通道列表。空数组表示尚未配置，null 表示已存通道配置不可读。",
             "items": {
               "$ref": "#/components/schemas/WebhookItem"
             },
@@ -8028,6 +8028,10 @@
               "array",
               "null"
             ]
+          },
+          "webhooks_revision": {
+            "description": "当前告警通道列表的修订号，提交列表时可用它检查编辑冲突。",
+            "type": "string"
           }
         },
         "required": [
@@ -8039,6 +8043,7 @@
           "billing_reconcile_interval_seconds",
           "keep_alive_default_interval_seconds",
           "webhooks",
+          "webhooks_revision",
           "updated_at"
         ],
         "type": "object"
@@ -8348,6 +8353,11 @@
           "default_proxy_url": {
             "description": "全局默认出口代理（空串清空，非空加密存储）",
             "maxLength": 512,
+            "type": "string"
+          },
+          "expected_webhooks_revision": {
+            "description": "编辑这份告警通道列表时读取的修订号。已被其他请求更新时返回 409。",
+            "maxLength": 64,
             "type": "string"
           },
           "keep_alive_default_interval_seconds": {
@@ -15649,7 +15659,7 @@
             },
             "description": "OK"
           },
-          "default": {
+          "400": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -15657,7 +15667,47 @@
                 }
               }
             },
-            "description": "Error"
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error"
           }
         },
         "summary": "更新系统全局设置",

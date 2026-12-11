@@ -167,6 +167,25 @@ func OpenVault(vaultDir, envMasterKey string) (*Vault, error) {
 	return NewVaultWithSecret(vaultDir, secret), nil
 }
 
+// OpaqueRecordID 为旧数据生成跨实例可识别的公开编号，按用途派生独立的 HMAC 密钥。
+// 没有可用主密钥时返回空串，调用方仍可展示脱敏数据。
+func (v *Vault) OpaqueRecordID(purpose string, record []byte) string {
+	if v == nil {
+		return ""
+	}
+	v.mu.RLock()
+	secret := v.rawMasterKey
+	v.mu.RUnlock()
+	if secret == "" {
+		return ""
+	}
+	derive := hmac.New(sha256.New, []byte(secret))
+	derive.Write([]byte("colab-nexus-v2-record-id:" + purpose))
+	mac := hmac.New(sha256.New, derive.Sum(nil))
+	mac.Write(record)
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
 // NewVaultWithSecret 使用显式主密钥字符串构造加密保险箱（供迁移器与隔离单测使用）。
 func NewVaultWithSecret(vaultDir, rawMasterSecret string) *Vault {
 	v := &Vault{

@@ -27,6 +27,7 @@ import {
 } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { panelUpdateQuery } from "@/shared/api/panelUpdates";
+import { onboardingStepCount, resolveOnboardingProgress } from "@/features/onboarding/progress";
 import type { components } from "@/shared/api/schema.generated";
 import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -148,12 +149,11 @@ const unavailableBalanceLabel = computed(() => {
   return items.some((account) => account.cli_managed && !account.cli_web_oauth) ? "待核实" : "未公开";
 });
 
-const activeNodesCount = computed(
-  () =>
-    (nodesQuery.data.value?.items ?? []).filter(
-      (n) => n.status === "running" || n.status === "warm"
-    ).length
-);
+const activeNodes = computed(() => {
+  const list = nodesQuery.data.value;
+  return list ? (list.items ?? []).filter(n => n.status === "running" || n.status === "warm") : undefined;
+});
+const activeNodesCount = computed(() => activeNodes.value?.length ?? 0);
 
 const runningDeploymentsCount = computed(
   () =>
@@ -173,40 +173,38 @@ const isApplePlatform =
   /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || "");
 const cmdShortcutLabel = isApplePlatform ? "⌘K" : "Ctrl K";
 
-// 结合后端实测态与前端实时共享池状态（杜绝加号/抢卡/部署后顶栏滞留 0/4）
 const onboardingCompletedCount = computed(() => {
-  const detected = onboardingQuery.data.value?.detected_steps ?? {};
-  const manual = new Set(onboardingQuery.data.value?.completed_steps ?? []);
-  const hasAccountsNow = (accountsSummaryQuery.data.value?.items?.length ?? 0) > 0;
-  const hasActiveNodesNow = activeNodesCount.value > 0;
-  const hasDeploymentsNow = (deploymentsQuery.data.value?.items?.length ?? 0) > 0;
-
-  const doneList = [
-    Boolean(detected.has_compute_source) || hasAccountsNow || manual.has("account"),
-    Boolean(detected.has_active_node) || hasActiveNodesNow || manual.has("node"),
-    Boolean(detected.has_deployment) || hasDeploymentsNow || manual.has("deployment"),
-    Boolean(detected.has_inference) || manual.has("inference")
-  ];
-  return doneList.filter(Boolean).length;
+  const state = onboardingQuery.data.value;
+  return state ? resolveOnboardingProgress(state).filter(step => step.done).length : null;
 });
+const onboardingComplete = computed(() => onboardingCompletedCount.value === onboardingStepCount);
+const onboardingFraction = computed(() =>
+  onboardingCompletedCount.value === null ? "" : `${onboardingCompletedCount.value}/${onboardingStepCount}`
+);
 
-// 当实时账号/节点/部署数量跃迁时，顺手后台刷新服务端向导状态保持两端一致
+// 资源摘要只触发重新检测。步骤是否达成以服务端引导结果为准。
+const activeComputeAccounts = computed(() => {
+  const list = accountsSummaryQuery.data.value;
+  return list ? (list.items ?? []).filter(a => a.status === "active" && (a.role === "compute" || a.role === "hybrid")) : undefined;
+});
 watch(
-  () => [
-    accountsSummaryQuery.data.value?.total ?? 0,
-    activeNodesCount.value,
-    deploymentsQuery.data.value?.total ?? 0
+  [
+    () => accountsSummaryQuery.data.value?.mode,
+    () => activeComputeAccounts.value?.length,
+    () => activeComputeAccounts.value?.some(a => a.cli_managed || a.has_credentials),
+    () => activeNodes.value?.length,
+    () => activeNodes.value?.some(n => n.source_type === "ssh"),
+    () => deploymentsQuery.data.value ? (deploymentsQuery.data.value.items ?? []).some(d => d.status === "running") : undefined
   ],
   (next, prev) => {
-    if (!prev) return;
-    if (next[0] !== prev[0] || next[1] !== prev[1] || next[2] !== prev[2]) {
+    if (next.some((value, index) => prev[index] !== undefined && value !== prev[index])) {
       void queryClient.invalidateQueries({ queryKey: ["settings-onboarding"] });
     }
   }
 );
 
 function handleOnboardingBadgeClick(): void {
-  if (onboardingCompletedCount.value < 4) {
+  if (!onboardingComplete.value) {
     ui.revealOnboardingGuide();
     if (route.path !== "/dashboard") {
       void router.push("/dashboard");
@@ -620,7 +618,7 @@ onBeforeUnmount(() => {
                 @click="ui.mobileNavOpen = false; ui.openHealthCheck()"
               >
                 <Compass class="h-3.5 w-3.5 text-blue-500" />
-                体检 {{ onboardingCompletedCount }}/4
+                体检 {{ onboardingFraction }}
               </button>
               <button
                 type="button"
@@ -746,21 +744,19 @@ onBeforeUnmount(() => {
               type="button"
               class="hidden h-8 min-w-[82px] items-center justify-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition sm:inline-flex"
               :class="
-                onboardingCompletedCount < 4
+                !onboardingComplete
                   ? 'border-sky-500/35 bg-sky-500/10 text-sky-600 hover:bg-sky-500/18 dark:text-sky-300'
                   : 'border-nexus-border bg-nexus-surface/85 text-nexus-secondary hover:border-nexus-border-strong hover:text-nexus-text'
               "
               :title="
-                onboardingCompletedCount < 4
-                  ? `当前上手进度 ${onboardingCompletedCount}/4，点击前往总览展开四步快速上手路线图`
-                  : '打开系统安全与就绪体检'
+                onboardingComplete ? '打开系统安全与就绪体检' : '前往总览查看四步快速上手路线图'
               "
-              :aria-label="onboardingCompletedCount < 4 ? `上手进度 ${onboardingCompletedCount}/4` : '系统安全体检'"
+              :aria-label="onboardingComplete ? '系统安全体检' : onboardingFraction ? `上手进度 ${onboardingFraction}` : '上手指南'"
               @click="handleOnboardingBadgeClick"
             >
               <Compass class="h-3.5 w-3.5 shrink-0" />
               <span class="whitespace-nowrap font-mono text-[11px] num-tabular">
-                {{ onboardingCompletedCount < 4 ? `上手 ${onboardingCompletedCount}/4` : "安全体检" }}
+                {{ onboardingComplete ? "安全体检" : onboardingFraction ? `上手 ${onboardingFraction}` : "上手指南" }}
               </span>
             </button>
 

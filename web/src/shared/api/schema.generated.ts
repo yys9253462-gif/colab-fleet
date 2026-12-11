@@ -5655,8 +5655,10 @@ export interface components {
             site_title: string;
             /** @description 最近更新时间 */
             updated_at: string;
-            /** @description 告警通知通道列表 */
+            /** @description 告警通知通道列表。空数组表示尚未配置，null 表示已存通道配置不可读。 */
             webhooks: components["schemas"]["WebhookItem"][] | null;
+            /** @description 当前告警通道列表的修订号，提交列表时可用它检查编辑冲突。 */
+            webhooks_revision: string;
         };
         TemplatesOutBody: {
             /** @description 内置高频排障运维脚本模板列表 */
@@ -5799,6 +5801,8 @@ export interface components {
             billing_reconcile_interval_seconds?: number;
             /** @description 全局默认出口代理（空串清空，非空加密存储） */
             default_proxy_url?: string;
+            /** @description 编辑这份告警通道列表时读取的修订号。已被其他请求更新时返回 409。 */
+            expected_webhooks_revision?: string;
             /**
              * Format: int64
              * @description 默认保活周期（60~1800 秒）
@@ -10363,8 +10367,44 @@ export interface operations {
                     "application/json": components["schemas"]["SystemSettingsOut"];
                 };
             };
-            /** @description Error */
-            default: {
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

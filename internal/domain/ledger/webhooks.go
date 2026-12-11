@@ -4,6 +4,7 @@ package ledger
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
@@ -45,31 +48,131 @@ func validateWebhookURL(raw string) error {
 	return nil
 }
 
-func (s *Service) loadStoredWebhooks(ctx context.Context) []storedWebhookItem {
-	var raw string
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'webhooks'`).Scan(&raw); err != nil {
-		return nil
-	}
+func (s *Service) decodeStoredWebhooks(raw string) ([]storedWebhookItem, error) {
 	var list []storedWebhookItem
-	if json.Unmarshal([]byte(raw), &list) != nil {
-		return nil
+	if err := json.Unmarshal([]byte(raw), &list); err != nil || list == nil {
+		return nil, errors.New("已存告警通道配置无法解析为列表")
 	}
-	return list
+	ids := make(map[string]int, len(list))
+	for i := range list {
+		list[i].ID = strings.TrimSpace(list[i].ID)
+		ids[list[i].ID]++
+	}
+	// 历史无编号记录只读时也要能被识别。完整记录由保险箱做键控派生，
+	// 无关条目换位不改变编号；仅内容完全相同的副本需要顺延后缀。
+	suffix := make(map[string]int)
+	for i, item := range list {
+		if item.ID != "" && ids[item.ID] == 1 {
+			continue
+		}
+		record, err := json.Marshal(item)
+		if err != nil {
+			return nil, err
+		}
+		digest := s.vault.OpaqueRecordID("legacy-webhooks-v1", record)
+		if digest == "" {
+			continue
+		}
+		base := "wh-legacy-" + digest
+		id := base
+		for ids[id] > 0 {
+			suffix[base]++
+			id = fmt.Sprintf("%s-%d", base, suffix[base])
+		}
+		ids[id] = 1
+		list[i].ID = id
+	}
+	return list, nil
+}
+
+func (s *Service) readStoredWebhooks(row *sql.Row) ([]storedWebhookItem, error) {
+	var raw string
+	err := row.Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取告警通道配置失败: %w", err)
+	}
+	return s.decodeStoredWebhooks(raw)
+}
+
+const (
+	webhookRowQuery        = "SELECT value_json FROM system_settings WHERE key='webhooks'"
+	webhookRevisionKey     = "webhooks_revision"
+	initialWebhookRevision = "initial"
+)
+
+var errWebhookRevisionConflict = errors.New("告警通道列表已更新，请核对最新内容后重新保存")
+
+func decodeWebhookRevision(raw string) string {
+	var revision uuid.UUID
+	if err := json.Unmarshal([]byte(raw), &revision); err != nil || revision == uuid.Nil {
+		// 旧客户端的修订已失效，同时维持普通设置可读，下次保存会生成新的修订。
+		return "invalid"
+	}
+	return revision.String()
+}
+
+func checkWebhookRevision(ctx context.Context, tx *sql.Tx, expected string) error {
+	current := initialWebhookRevision
+	var raw string
+	err := tx.QueryRowContext(ctx, "SELECT value_json FROM system_settings WHERE key=?", webhookRevisionKey).Scan(&raw)
+	if err == nil {
+		current = decodeWebhookRevision(raw)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if current != expected {
+		return errWebhookRevisionConflict
+	}
+	return nil
+}
+
+func (s *Service) prepareWebhooksInTx(ctx context.Context, tx *sql.Tx, incoming []WebhookItem, expected *string, now string) ([]storedWebhookItem, error) {
+	query := webhookRowQuery
+	if s.store.Dialect == db.DialectPostgres {
+		// 首次写入也须有可以锁定的行。校验失败会连这条空记录一同回滚。
+		if _, err := tx.ExecContext(ctx, `INSERT INTO system_settings(key,value_json,updated_at)
+			VALUES('webhooks','[]',?) ON CONFLICT(key) DO NOTHING`, now); err != nil {
+			return nil, err
+		}
+		query += " FOR UPDATE"
+	}
+	existing, err := s.readStoredWebhooks(tx.QueryRowContext(ctx, query))
+	if err != nil {
+		return nil, err
+	}
+	// 已取得通道行写锁。PG 等待前一个事务提交后，用新语句读取其最新修订。
+	if expected != nil {
+		if err := checkWebhookRevision(ctx, tx, *expected); err != nil {
+			return nil, err
+		}
+	}
+	channels, err := s.encodeWebhooksForStorage(incoming, existing)
+	if err != nil {
+		return nil, err
+	}
+	if err := upsertSettingInTx(ctx, tx, webhookRevisionKey, uuid.NewString(), now); err != nil {
+		return nil, err
+	}
+	return channels, nil
 }
 
 func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []storedWebhookItem) ([]storedWebhookItem, error) {
 	byID := make(map[string]storedWebhookItem, len(existing))
-	byName := make(map[string]storedWebhookItem, len(existing))
+	byName := make(map[string][]storedWebhookItem, len(existing))
 	for _, old := range existing {
 		if id := strings.TrimSpace(old.ID); id != "" {
 			byID[id] = old
 		}
 		if name := strings.TrimSpace(old.Name); name != "" {
-			byName[name] = old
+			byName[name] = append(byName[name], old)
 		}
 	}
 
 	out := make([]storedWebhookItem, 0, len(incoming))
+	savedIDs := make(map[string]bool, len(incoming))
 	for _, wh := range incoming {
 		name := strings.TrimSpace(wh.Name)
 		if name == "" {
@@ -89,22 +192,25 @@ func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []st
 		}
 		rawURL := strings.TrimSpace(wh.URL)
 		if rawURL != "" {
-			// 若前端编辑其他字段时回传脱敏占位串（含 ***），无损保留该通道已有密文，严防清空原 URL。
 			if strings.Contains(rawURL, "***") {
 				prev, found := byID[rec.ID]
-				if !found || rec.ID == "" {
-					prev, found = byName[name]
+				// 旧客户端可能没有发送编号。只在名称唯一时兼容原有的切换开关等操作。
+				if rec.ID == "" && len(byName[name]) == 1 {
+					prev, found = byName[name][0], true
 				}
-				if found && strings.TrimSpace(prev.URLEncrypted) != "" {
-					rec.URLEncrypted = prev.URLEncrypted
-					// 重新脱敏历史掩码：旧版本会在掩码里保留第一段路径（可能是机器人令牌）。
-					rec.URLMasked = MaskWebhookURL(prev.URLMasked)
-					if rec.URLMasked == "" {
-						rec.URLMasked = MaskWebhookURL(rawURL)
-					}
-					out = append(out, rec)
-					continue
+				if !found {
+					return nil, fmt.Errorf("%w: 无法确认脱敏地址对应的通道，请刷新列表或重新填写完整地址", ErrInvalidLedgerInput)
 				}
+				full, err := s.storedWebhookAddress(prev)
+				if err != nil {
+					return nil, err
+				}
+				if full == "" || strings.Contains(full, "***") || (rec.ID == "" && MaskWebhookURL(rawURL) != MaskWebhookURL(full)) {
+					return nil, fmt.Errorf("%w: 无法确认原告警地址，请刷新列表或重新填写完整地址", ErrInvalidLedgerInput)
+				}
+				rec.ID = prev.ID
+				rec.URLEncrypted = prev.URLEncrypted
+				rawURL = full
 			}
 			if err := validateWebhookURL(rawURL); err != nil {
 				return nil, err
@@ -112,13 +218,22 @@ func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []st
 			if s.vault == nil {
 				return nil, errors.New("加密保险箱未就绪，无法安全保存告警 Webhook 地址")
 			}
-			enc, err := s.vault.Encrypt(rawURL)
-			if err != nil {
-				return nil, fmt.Errorf("加密告警 Webhook 地址失败: %w", err)
+			if rec.URLEncrypted == "" {
+				enc, err := s.vault.Encrypt(rawURL)
+				if err != nil {
+					return nil, fmt.Errorf("加密告警 Webhook 地址失败: %w", err)
+				}
+				rec.URLEncrypted = enc
 			}
-			rec.URLEncrypted = enc
 			rec.URLMasked = MaskWebhookURL(rawURL)
 		}
+		if rec.ID == "" {
+			rec.ID = "wh-" + uuid.NewString()
+		}
+		if savedIDs[rec.ID] {
+			return nil, fmt.Errorf("%w: 告警通道编号重复，请刷新列表后重试", ErrInvalidLedgerInput)
+		}
+		savedIDs[rec.ID] = true
 		out = append(out, rec)
 	}
 	return out, nil
@@ -161,21 +276,15 @@ func (s *Service) toWebhookViews(stored []storedWebhookItem) []WebhookItem {
 
 // GetDecryptedWebhooks 解密读取全部完整告警通道 URL（仅限服务端告警派发器与内部校验调用）。
 func (s *Service) GetDecryptedWebhooks(ctx context.Context) ([]DecryptedWebhookItem, error) {
-	stored := s.loadStoredWebhooks(ctx)
+	stored, err := s.readStoredWebhooks(s.store.Reader().QueryRowContext(ctx, webhookRowQuery))
+	if err != nil {
+		return nil, err
+	}
 	out := make([]DecryptedWebhookItem, 0, len(stored))
 	for _, item := range stored {
-		fullURL := ""
-		if strings.TrimSpace(item.URLEncrypted) != "" {
-			if s.vault == nil {
-				return nil, errors.New("加密保险箱未就绪，无法解密告警 Webhook 地址")
-			}
-			plain, err := s.vault.Decrypt(item.URLEncrypted)
-			if err != nil {
-				return nil, fmt.Errorf("解密告警通道「%s」地址失败: %w", item.Name, err)
-			}
-			fullURL = plain
-		} else {
-			fullURL = strings.TrimSpace(item.URL)
+		fullURL, err := s.storedWebhookAddress(item)
+		if err != nil {
+			return nil, err
 		}
 		out = append(out, DecryptedWebhookItem{
 			ID:        item.ID,
@@ -188,6 +297,20 @@ func (s *Service) GetDecryptedWebhooks(ctx context.Context) ([]DecryptedWebhookI
 		})
 	}
 	return out, nil
+}
+
+func (s *Service) storedWebhookAddress(item storedWebhookItem) (string, error) {
+	if strings.TrimSpace(item.URLEncrypted) == "" {
+		return strings.TrimSpace(item.URL), nil
+	}
+	if s.vault == nil {
+		return "", errors.New("加密保险箱未就绪，无法解密告警 Webhook 地址")
+	}
+	plain, err := s.vault.Decrypt(item.URLEncrypted)
+	if err != nil {
+		return "", fmt.Errorf("解密告警通道地址失败: %w", err)
+	}
+	return plain, nil
 }
 
 // WebhookTestRequest 表示发起一次告警通知钩子实测投递的请求参数。

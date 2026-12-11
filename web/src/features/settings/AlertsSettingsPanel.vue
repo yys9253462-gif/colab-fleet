@@ -2,7 +2,7 @@
 import { computed, reactive, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { AlertCircle, Bell, Pencil, Plus, Send, Trash2 } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
@@ -36,7 +36,11 @@ const queryClient = useQueryClient();
 const webhookModalOpen = ref(false);
 const editingWebhookTarget = ref<WebhookItem | null>(null);
 const webhookFormError = ref("");
+const unresolvedTarget = ref(false);
+let formSession = 0;
+let formRevision = 0;
 const pendingDeleteWebhook = ref<WebhookItem | null>(null);
+const deleteConflict = ref("");
 const testingWebhookId = ref<string | null>(null);
 const webhookForm = reactive({
   name: "",
@@ -48,11 +52,15 @@ const webhookForm = reactive({
 watch(
   () => [webhookForm.name, webhookForm.channel, webhookForm.url, webhookForm.enabled],
   () => {
-    if (webhookFormError.value) webhookFormError.value = "";
-  }
+    formRevision++;
+    if (!unresolvedTarget.value) webhookFormError.value = "";
+  },
+  { flush: "sync" }
 );
 
 function openCreateWebhookModal(): void {
+  formSession++;
+  unresolvedTarget.value = false;
   editingWebhookTarget.value = null;
   webhookForm.name = "";
   webhookForm.channel = "generic";
@@ -63,6 +71,8 @@ function openCreateWebhookModal(): void {
 }
 
 function openEditWebhookModal(wh: WebhookItem): void {
+  formSession++;
+  unresolvedTarget.value = false;
   editingWebhookTarget.value = wh;
   webhookForm.name = wh.name || "";
   webhookForm.channel = wh.channel || "generic";
@@ -77,29 +87,121 @@ const settingsQuery = useQuery({
   queryFn: () => apiFetch<SystemSettingsOut>("/api/settings")
 });
 const webhooks = computed<WebhookItem[]>(() => settingsQuery.data.value?.webhooks ?? []);
+const unreadableChannels = computed(() => !!settingsQuery.data.value &&
+  (!settingsQuery.data.value.webhooks || !settingsQuery.data.value.webhooks_revision));
+
+type WebhookFields = typeof webhookForm;
+
+function fieldsOf(item: WebhookItem): WebhookFields {
+  return { name: item.name, channel: item.channel || "generic", url: item.url, enabled: Boolean(item.enabled) };
+}
+
+function changedFields(draft: WebhookFields, baseline: WebhookFields): Partial<WebhookFields> {
+  const changes: Partial<WebhookFields> = {};
+  for (const key of ["name", "channel", "url"] as const) {
+    if (draft[key] !== baseline[key]) changes[key] = draft[key];
+  }
+  if (draft.enabled !== baseline.enabled) changes.enabled = draft.enabled;
+  return changes;
+}
+
+function rebaseEditor(target: WebhookItem, previous: WebhookFields) {
+  const edits = changedFields(webhookForm, previous);
+  editingWebhookTarget.value = target;
+  Object.assign(webhookForm, fieldsOf(target), edits);
+}
+
+function snapshotForWrite() {
+  const config = settingsQuery.data.value;
+  if (!config?.webhooks || !config.webhooks_revision) {
+    const note = "暂时无法读取告警通道的最新版本，请重新加载。";
+    if (webhookModalOpen.value) webhookFormError.value = note;
+    else ui.notify("error", "无法保存告警通道", note);
+    return;
+  }
+  return { items: [...config.webhooks], expectedRevision: config.webhooks_revision };
+}
+
+interface WebhookChange {
+  items: WebhookItem[];
+  expectedRevision: string;
+  editor?: { session: number; revision: number; index: number; submitted: WebhookFields };
+  deleting?: WebhookItem;
+}
+
+function savedEditorTarget(rows: WebhookItem[], items: WebhookItem[], index: number): WebhookItem | undefined {
+  const submitted = items[index];
+  if (submitted.id) return rows.find(row => row.id === submitted.id);
+  const oldIds = new Set(items.filter(item => item !== submitted).map(item => item.id));
+  const added = rows.filter(row =>
+    row.id && !oldIds.has(row.id) && row.name === submitted.name && row.channel === submitted.channel
+  );
+  return added.length === 1 ? added[0] : undefined;
+}
 
 const updateWebhooksMutation = useMutation({
-  mutationFn: (nextList: WebhookItem[]) =>
+  mutationFn: ({ items, expectedRevision }: WebhookChange) =>
     apiFetch<SystemSettingsOut>("/api/settings", {
       method: "PATCH",
-      body: { webhooks: nextList }
+      body: { webhooks: items, expected_webhooks_revision: expectedRevision }
     }),
-  onSuccess: (saved) => {
+  onSuccess: (saved, { items, editor, deleting }) => {
     queryClient.setQueryData(["system-settings"], saved);
-    webhookModalOpen.value = false;
-    editingWebhookTarget.value = null;
-    webhookFormError.value = "";
-    pendingDeleteWebhook.value = null;
-    webhookForm.name = "";
-    webhookForm.url = "";
-    webhookForm.channel = "generic";
-    webhookForm.enabled = true;
+    if (deleting && pendingDeleteWebhook.value === deleting) pendingDeleteWebhook.value = null;
+    if (editor && webhookModalOpen.value && editor.session === formSession) {
+      if (editor.revision === formRevision) {
+        webhookModalOpen.value = false;
+        editingWebhookTarget.value = null;
+        webhookForm.url = "";
+      } else {
+        const savedTarget = savedEditorTarget(saved.webhooks ?? [], items, editor.index);
+        if (savedTarget) {
+          rebaseEditor(savedTarget, editor.submitted);
+        } else {
+          unresolvedTarget.value = true;
+          webhookFormError.value = "上一版已保存，但无法确认对应的通道。请复制需要保留的修改，再从列表重新打开目标通道。";
+        }
+      }
+    }
     ui.notify("success", "告警通知通道列表已更新");
     void queryClient.invalidateQueries({ queryKey: ["system-settings"] });
   },
-  onError: (err) => {
+  onError: async (err, { editor, deleting }) => {
+    if (err instanceof ApiError && err.status === 409) {
+      const refreshed = await settingsQuery.refetch();
+      const latest = refreshed.isSuccess && refreshed.data?.webhooks_revision ? refreshed.data.webhooks : null;
+      let note = latest
+        ? "其他操作已更改告警通道。已加载最新列表，请核对后重试。"
+        : "告警通道已更改，读取最新列表失败，请稍后重试。";
+      if (editor) {
+        if (!webhookModalOpen.value || editor.session !== formSession) return;
+        const sameDraft = editor.revision === formRevision;
+        const target = editingWebhookTarget.value;
+        if (target && latest) {
+          const current = latest.find(row => row.id === target.id);
+          if (!current) {
+            unresolvedTarget.value = true;
+            webhookFormError.value = "最新列表中已没有此通道。当前草稿已保留，可复制需要的修改。";
+            return;
+          }
+          rebaseEditor(current, fieldsOf(target));
+        }
+        if (sameDraft) webhookFormError.value = note;
+      } else {
+        if (deleting) {
+          if (pendingDeleteWebhook.value !== deleting) return;
+          const current = latest?.find(row => row.id === deleting.id);
+          if (current) pendingDeleteWebhook.value = current;
+          else if (latest) note = "最新列表中已没有此通道，可以关闭确认窗口。";
+          deleteConflict.value = note;
+        }
+        ui.notify("error", "告警通道未更新", note);
+      }
+      return;
+    }
+    if (editor && (!webhookModalOpen.value || editor.session !== formSession || editor.revision !== formRevision)) return;
     const msg = err instanceof Error ? err.message : "请核对回调地址格式";
-    webhookFormError.value = msg;
+    if (editor) webhookFormError.value = msg;
     ui.notify("error", "保存告警通道失败", msg);
   }
 });
@@ -138,6 +240,7 @@ const testWebhookMutation = useMutation({
 });
 
 function submitWebhookForm(): void {
+  if (unresolvedTarget.value || updateWebhooksMutation.isPending.value) return;
   const cleanName = webhookForm.name.trim();
   const cleanUrl = webhookForm.url.trim();
   if (!cleanName) {
@@ -150,56 +253,50 @@ function submitWebhookForm(): void {
   }
   webhookFormError.value = "";
   const editing = editingWebhookTarget.value;
-  if (editing) {
-    const nextList = webhooks.value.map((item) =>
-      (editing.id && item.id === editing.id) || item === editing
-        ? {
-            ...item,
-            name: cleanName,
-            channel: webhookForm.channel,
-            url: cleanUrl,
-            enabled: webhookForm.enabled
-          }
-        : item
-    );
-    updateWebhooksMutation.mutate(nextList);
+  const snapshot = snapshotForWrite();
+  if (!snapshot) return;
+  const { items } = snapshot;
+  const index = editing
+    ? items.findIndex(item => editing.id ? item.id === editing.id : item === editing)
+    : items.length;
+  if (index < 0) {
+    webhookFormError.value = "列表中已找不到原通道，请重新选择要编辑的通道。";
     return;
   }
-  const nextList: WebhookItem[] = [
-    ...webhooks.value,
-    {
-      name: cleanName,
-      channel: webhookForm.channel,
-      url: cleanUrl,
-      enabled: webhookForm.enabled
-    }
-  ];
-  updateWebhooksMutation.mutate(nextList);
+  const submitted = { ...webhookForm };
+  const clean = { ...submitted, name: cleanName, url: cleanUrl };
+  items[index] = editing ? { ...items[index], ...changedFields(clean, fieldsOf(editing)) } : clean;
+  updateWebhooksMutation.mutate({ ...snapshot, editor: { session: formSession, revision: formRevision, index, submitted } });
 }
 
 function toggleWebhookEnabled(target: WebhookItem): void {
-  const nextList = webhooks.value.map((item) =>
-    (target.id && item.id === target.id) || item === target
-      ? { ...item, enabled: !item.enabled }
-      : item
-  );
-  updateWebhooksMutation.mutate(nextList);
+  const snapshot = snapshotForWrite();
+  if (!snapshot) return;
+  const index = snapshot.items.findIndex(item => item.id === target.id);
+  if (index < 0) return;
+  snapshot.items[index] = { ...snapshot.items[index], enabled: !target.enabled };
+  updateWebhooksMutation.mutate(snapshot);
 }
 
 function deleteWebhookItem(target: WebhookItem): void {
-  const nextList = webhooks.value.filter(
-    (item) => !((target.id && item.id === target.id) || item === target)
-  );
-  updateWebhooksMutation.mutate(nextList);
+  const snapshot = snapshotForWrite();
+  if (!snapshot) return;
+  const index = snapshot.items.findIndex(item => item.id === target.id);
+  if (index < 0) {
+    deleteConflict.value = "最新列表中已没有此通道，可以关闭确认窗口。";
+    return;
+  }
+  snapshot.items.splice(index, 1);
+  updateWebhooksMutation.mutate({ ...snapshot, deleting: target });
 }
 </script>
 
 <template>
   <div class="space-y-5">
-    <section v-if="!settingsQuery.data.value" class="nexus-card p-5 text-sm text-nexus-muted" aria-live="polite">
-      <template v-if="settingsQuery.isError.value">
-        <p role="alert">读取告警通道失败，请重试。</p>
-        <button type="button" class="nexus-btn-secondary mt-3" @click="settingsQuery.refetch()">重新加载</button>
+    <section v-if="!settingsQuery.data.value || unreadableChannels" class="nexus-card p-5 text-sm text-nexus-muted" aria-live="polite">
+      <template v-if="unreadableChannels || settingsQuery.isError.value">
+        <p role="alert">{{ unreadableChannels ? "告警通道配置无法读取。原配置已保留，修复后可重新加载。" : "读取告警通道失败，请重试。" }}</p>
+        <button type="button" class="nexus-btn-secondary mt-3" :disabled="settingsQuery.isFetching.value" @click="settingsQuery.refetch()">重新加载</button>
       </template>
       <p v-else>正在读取告警通道…</p>
     </section>
@@ -289,7 +386,7 @@ function deleteWebhookItem(target: WebhookItem): void {
               class="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 p-1 text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-400 sm:min-h-0 sm:min-w-0 sm:p-1.5"
               title="删除通道"
               aria-label="删除该告警通道"
-              @click="pendingDeleteWebhook = wh"
+              @click="deleteConflict = ''; pendingDeleteWebhook = wh"
             >
               <Trash2 class="h-3 w-3" />
             </button>
@@ -353,7 +450,7 @@ function deleteWebhookItem(target: WebhookItem): void {
 
         <div class="flex justify-end gap-2 pt-1">
           <button type="button" class="nexus-btn-secondary py-1.5" @click="webhookModalOpen = false">取消</button>
-          <button type="submit" :disabled="updateWebhooksMutation.isPending.value" class="nexus-btn-primary py-1.5">
+          <button type="submit" :disabled="updateWebhooksMutation.isPending.value || unresolvedTarget" class="nexus-btn-primary py-1.5">
             {{ updateWebhooksMutation.isPending.value ? "保存中..." : editingWebhookTarget ? "更新通道" : "保存通道" }}
           </button>
         </div>
@@ -363,7 +460,7 @@ function deleteWebhookItem(target: WebhookItem): void {
     <ConfirmActionModal
       :open="pendingDeleteWebhook !== null"
       title="确认删除告警通知通道"
-      :description="`确定移除告警通道「${pendingDeleteWebhook?.name || ''}」？移除后该通道将不再接收节点异常与临期算力提醒。`"
+      :description="`确定移除告警通道「${pendingDeleteWebhook?.name || ''}」？移除后该通道将不再接收节点异常与临期算力提醒。${deleteConflict}`"
       confirm-label="确认删除"
       :loading="updateWebhooksMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteWebhook = null; }"

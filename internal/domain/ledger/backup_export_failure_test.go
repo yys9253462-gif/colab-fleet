@@ -141,6 +141,76 @@ func TestExportBackupCancellationAfterSettings(t *testing.T) {
 	}
 }
 
+func TestExportBackupWarnsWhenOnlyWebhookConfigIsDamaged(t *testing.T) {
+	e := newLedgerTestEnv(t)
+	ctx := t.Context()
+	const title = "其他设置仍可导出"
+	if res := e.doJSON(t, http.MethodPatch, "/api/settings", map[string]any{"site_title": title}, true); res.Code != http.StatusOK {
+		t.Fatalf("准备演练配置失败：HTTP %d", res.Code)
+	}
+	if _, err := e.store.SQL.ExecContext(ctx, `INSERT INTO workbench_snippets(id,title,command,created_at,updated_at)
+		VALUES('snapshot-fixture','演练书签','仅用于导出的文本','','')`); err != nil {
+		t.Fatal(err)
+	}
+	// 故意缺失数组结尾。标记和地址只用于确认不会被带入备份。
+	const marker = "不可导出的演练标记"
+	const host = "notice.example.invalid"
+	for _, tc := range []struct {
+		name, raw string
+		damaged   bool
+	}{
+		{"没有告警记录", "", false},
+		{"显式空列表", "[]", false},
+		{"仅告警记录损坏", `[{"name":"` + marker + `","url":"https://` + host + `/fixture"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.raw != "" {
+				if _, err := e.store.SQL.ExecContext(ctx, `INSERT INTO system_settings(key,value_json,updated_at) VALUES('webhooks',?,'')
+					ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, tc.raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res := e.doJSON(t, http.MethodGet, "/api/system/backup", nil, true)
+			if res.Code != http.StatusOK {
+				t.Fatalf("脱敏备份返回 HTTP %d", res.Code)
+			}
+			var out RedactedBackupSnapshot
+			if err := json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+			if !out.Redacted || out.Settings == nil || out.Settings.SiteTitle != title || out.GatewayConfig == nil || len(out.WorkbenchSnippets) != 1 || out.WorkbenchSnippets[0].ID != "snapshot-fixture" {
+				t.Error("仍可读取的设置、网关或书签没有完整导出")
+			}
+			if !tc.damaged {
+				if len(out.Warnings) != 0 {
+					t.Errorf("合法空告警不应警告，实际 %d 条", len(out.Warnings))
+				}
+				return
+			}
+			var raw struct{ Settings map[string]json.RawMessage }
+			if err := json.Unmarshal(res.Body.Bytes(), &raw); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := raw.Settings["webhooks"]; ok {
+				t.Error("损坏的告警配置不应出现在快照设置中")
+			}
+			if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "告警通道配置") || !strings.Contains(out.Warnings[0], "JSON") {
+				t.Errorf("备份漏报已跳过的告警通道配置或原因，警告数 %d", len(out.Warnings))
+			}
+			if strings.Contains(res.Body.String(), marker) || strings.Contains(res.Body.String(), host) {
+				t.Error("备份不应包含损坏原文或测试回调地址")
+			}
+		})
+	}
+	if _, err := e.store.SQL.ExecContext(ctx, "ALTER TABLE system_settings RENAME TO fixture_unavailable_settings"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.doJSON(t, http.MethodGet, "/api/system/backup", nil, true).Code; got != http.StatusInternalServerError {
+		t.Errorf("设置表读取失败应返回 HTTP 500，实际 %d", got)
+	}
+	assertBackupAuditCount(t, e, 3)
+}
+
 func TestExportBackupEmptySectionsKeepDefaultGateway(t *testing.T) {
 	env := newLedgerTestEnv(t)
 	if _, err := env.store.SQL.Exec("DELETE FROM gateway_config WHERE id = 1"); err != nil {

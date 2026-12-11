@@ -3,7 +3,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 // 四步新手引导进度条组件（满 4/4 自动收折为单行翠绿胶囊释放首屏 210px 视野，支持手动展开回看、顶栏一键唤出与后端持久关闭）
 import { computed, nextTick, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { useRouter } from "vue-router";
+import { onBeforeRouteLeave, useRouter } from "vue-router";
 import {
   ArrowRight,
   Blocks,
@@ -20,13 +20,11 @@ import {
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import type { components } from "@/shared/api/schema.generated";
+import { onboardingStepCount, resolveOnboardingProgress, type OnboardingStepId } from "./progress";
 
 type OnboardingStateOut = components["schemas"]["OnboardingStateOut"];
 
 interface StepDefinition {
-  id: string;
-  order: number;
-  detectKey: "has_compute_source" | "has_active_node" | "has_deployment" | "has_inference";
   title: string;
   subtitle: string;
   actionLabel: string;
@@ -49,66 +47,37 @@ const queryClient = useQueryClient();
 // manualExpanded 为 null 表示遵循自动策略：全部 4/4 完成默认折叠释放首屏，未完成则默认展开
 const manualExpanded = ref<boolean | null>(null);
 const sectionRef = ref<HTMLElement | null>(null);
-const forceRevealed = ref(false);
 
-// 响应顶栏「上手 X/4」一键直达：自动展开路线图并平滑滚动入视口（若曾关闭则自动恢复显示）
-watch(
-  () => ui.onboardingRevealToken,
-  (token) => {
-    if (!token) return;
-    forceRevealed.value = true;
-    manualExpanded.value = true;
-    if (state.value?.dismissed) {
-      patchMutation.mutate({ dismissed: false });
-    }
-    void nextTick(() => {
-      sectionRef.value?.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
-  }
-);
-
-const STEPS: StepDefinition[] = [
-  {
-    id: "account",
-    order: 1,
-    detectKey: "has_compute_source",
+const stepDetails: Record<OnboardingStepId, StepDefinition> = {
+  account: {
     title: "连接算力来源",
     subtitle: "接入 Colab 时先填写账号别名，再到 Google 授权。使用自有主机请前往「显卡池」。",
     actionLabel: "去接入账号",
     route: "/accounts?connect=colab",
     icon: Users
   },
-  {
-    id: "node",
-    order: 2,
-    detectKey: "has_active_node",
+  node: {
     title: "准备一台在线显卡",
     subtitle: "选择账号和卡型，申请一次；自有主机上线后可直接部署",
     actionLabel: "去申请显卡",
     route: "/racer?single=1",
     icon: Zap
   },
-  {
-    id: "deployment",
-    order: 3,
-    detectKey: "has_deployment",
+  deployment: {
     title: "部署第一个模型",
     subtitle: "选择适合显存的配方，等模型就绪后复制接口密钥",
     actionLabel: "去模型广场",
     route: "/recipes",
     icon: Blocks
   },
-  {
-    id: "inference",
-    order: 4,
-    detectKey: "has_inference",
+  inference: {
     title: "首次调用模型接口",
     subtitle: "在试验场选择模型，发出第一条请求并查看结果",
     actionLabel: "去试验场",
     route: "/playground",
     icon: Sparkles
   }
-];
+};
 
 const onboardingQuery = useQuery({
   queryKey: ["settings-onboarding"],
@@ -139,20 +108,38 @@ const patchMutation = useMutation({
 });
 
 const state = computed(() => onboardingQuery.data.value);
-const manualSet = computed(() => new Set(state.value?.completed_steps ?? []));
+// 跨页点击先于总览挂载。等到有可信的进度且在途保存结束，再消费这次请求。
+watch(
+  () => {
+    if (!ui.onboardingRevealToken || !onboardingQuery.isSuccess.value ||
+        onboardingQuery.isFetching.value || patchMutation.isPending.value) return;
+    return state.value;
+  },
+  async (saved) => {
+    if (!saved) return;
+    ui.onboardingRevealToken = 0;
+    if (saved.dismissed) {
+      try {
+        await patchMutation.mutateAsync({ dismissed: false });
+      } catch {
+        return; // 保存错误已显示，保留原有关闭选择。
+      }
+    }
+    manualExpanded.value = true;
+    await nextTick();
+    sectionRef.value?.scrollIntoView({ behavior: "smooth", block: "center" });
+  },
+  { immediate: true }
+);
+onBeforeRouteLeave(() => { ui.onboardingRevealToken = 0; });
 
-const resolvedSteps = computed(() => {
-  const detected = state.value?.detected_steps ?? {};
-  return STEPS.map((step) => {
-    const autoDone = Boolean(detected[step.detectKey]);
-    const manualDone = manualSet.value.has(step.id);
-    return { ...step, autoDone, done: autoDone || manualDone };
-  });
-});
+const resolvedSteps = computed(() =>
+  resolveOnboardingProgress(state.value).map((step, index) => ({ ...stepDetails[step.id], ...step, order: index + 1 }))
+);
 
 const completedCount = computed(() => resolvedSteps.value.filter((s) => s.done).length);
-const allCompleted = computed(() => completedCount.value === STEPS.length);
-const progressPercent = computed(() => Math.round((completedCount.value / STEPS.length) * 100));
+const allCompleted = computed(() => completedCount.value === onboardingStepCount);
+const progressPercent = computed(() => Math.round((completedCount.value / onboardingStepCount) * 100));
 const nextRecommendedStep = computed(() => resolvedSteps.value.find((s) => !s.done) ?? null);
 
 const isExpanded = computed(() => {
@@ -161,7 +148,7 @@ const isExpanded = computed(() => {
 });
 
 const shouldRender = computed(() => {
-  if (props.forceShow || forceRevealed.value) return true;
+  if (props.forceShow) return true;
   if (onboardingQuery.isLoading.value) return false;
   if (state.value?.dismissed) return false;
   return true;
@@ -186,6 +173,7 @@ function toggleManualStep(stepId: string, autoDone: boolean): void {
 }
 
 function handleDismiss(): void {
+  ui.onboardingRevealToken = 0;
   patchMutation.mutate({ dismissed: true, completed: allCompleted.value });
   ui.notify("info", "已收起新手入门进度条", "后续随时可在「系统设置」重新唤出");
 }
@@ -198,7 +186,7 @@ function goStep(route: string, order: number): void {
 
 <template>
   <QueryErrorBanner
-    v-if="shouldRender && onboardingQuery.isError.value"
+    v-if="(shouldRender || ui.onboardingRevealToken) && onboardingQuery.isError.value"
     :title="state ? '新手引导刷新失败，当前显示上次进度' : '新手引导读取失败'"
     :message="onboardingQuery.error.value?.message"
     :retrying="onboardingQuery.isFetching.value"
@@ -271,7 +259,7 @@ function goStep(route: string, order: number): void {
               <span
                 class="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-700 tabular-nums dark:text-sky-300"
               >
-                已完成 {{ completedCount }} / {{ STEPS.length }}（{{ progressPercent }}%）
+                已完成 {{ completedCount }} / {{ onboardingStepCount }}（{{ progressPercent }}%）
               </span>
             </div>
             <p class="mt-0.5 truncate text-xs text-nexus-muted">
