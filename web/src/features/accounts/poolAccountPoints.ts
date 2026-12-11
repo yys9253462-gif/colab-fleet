@@ -11,6 +11,7 @@ export interface AccountPoints {
   remainingNote: string;
   estimateNote: string;
   rate: number | null;
+  runwayHours: number | null;
 }
 
 function validAmount(value: number | undefined): value is number {
@@ -30,7 +31,7 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
   const result: AccountPoints = {
     alias: account.alias, remaining, estimated: null,
     observedAt: known ? account.cu_balance_observed_at : undefined,
-    remainingNote: unavailable, estimateNote: simulation ? "—" : unavailable, rate: null
+    remainingNote: unavailable, estimateNote: simulation ? "—" : unavailable, rate: null, runwayHours: null
   };
   if (!known || !validAmount(account.cu_balance)) return result;
 
@@ -59,6 +60,10 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
   }
   result.rate = rate;
   result.estimated = Math.max(0, account.cu_balance - consumed);
+  if (rate > 0) {
+    const hours = result.estimated / rate;
+    if (Number.isFinite(hours)) result.runwayHours = hours;
+  }
   return result;
 }
 

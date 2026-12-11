@@ -16,6 +16,25 @@ function formatPoints(value: number | null | undefined, fallback: string): strin
   if (value > 0 && value < 0.01) return "<0.01 CU";
   return `${numberFormat.format(value)} CU`;
 }
+
+function formatRunway(account?: AccountPoints): string {
+  if (!account) return "—";
+  if (account.rate === 0) return "暂无消耗";
+  const hours = account.runwayHours;
+  if (hours == null) return account.estimateNote;
+  if (hours === 0) return "0 分钟";
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    const rest = Math.floor(hours % 24);
+    return rest ? `${days} 天 ${rest} 小时` : `${days} 天`;
+  }
+  const minutes = Math.floor(hours * 60);
+  if (minutes === 0) return "不足 1 分钟";
+  if (minutes < 60) return `${minutes} 分钟`;
+  const wholeHours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${wholeHours} 小时 ${rest} 分钟` : `${wholeHours} 小时`;
+}
 </script>
 
 <template>
@@ -28,6 +47,10 @@ function formatPoints(value: number | null | undefined, fallback: string): strin
       <div class="flex flex-wrap items-baseline gap-x-1">
         <dt>预计可用计算点</dt>
         <dd class="num-tabular font-semibold text-indigo-700 dark:text-indigo-300">{{ formatPoints(account?.estimated, account?.estimateNote ?? "—") }}</dd>
+      </div>
+      <div class="flex flex-wrap items-baseline gap-x-1">
+        <dt>账号预计可用时长</dt>
+        <dd class="num-tabular font-semibold text-nexus-text">{{ formatRunway(account) }}</dd>
       </div>
     </dl>
     <details class="group/points mt-0.5">
@@ -43,7 +66,7 @@ function formatPoints(value: number | null | undefined, fallback: string): strin
         <template v-else-if="account.remaining == null">{{ account.remainingNote === "未公开" ? "上游未提供该账号的计算点余额。" : "账号完成首次余额同步后显示计算点。" }}</template>
         <template v-else>
           剩余计算点取自最近一次官方余额同步。预计可用计算点按有效账面余额扣减同步后仍在用的云卡消耗，新开卡从开卡时起算。
-          <template v-if="account.rate != null">账号当前合计费率 {{ formatCuRate(account.rate) }}。</template>
+          <template v-if="account.rate != null">账号当前合计费率 {{ formatCuRate(account.rate) }}。可用时长按预计可用计算点除以该账号所有在线云卡的合计小时消耗估算。</template>
           <template v-else-if="account.estimateNote === '待核对费率'">部分在用显卡的费率尚待核对。</template>
           <template v-else>批次到期或卡的起始时间不明确时，请重新同步账号余额。</template>
         </template>

@@ -137,15 +137,11 @@ function nodeExpiryInfo(node: PoolNodeOut): { text: string; at: string; tone: "o
   return { text: formatDuration(leftMs / 1000), at, tone: hours < 1 ? "danger" : hours < 3 ? "warn" : "ok" };
 }
 
-/** 账号余额撑不到 24 小时销卡时，额外提示按余额估算的可运行时长。 */
-function nodeBalanceWarning(node: PoolNodeOut): string {
-  if (node.source_type === "ssh" || !node.account_id) return "";
-  const budget = nodePoints(node);
-  if (!budget || budget.estimated == null || budget.estimated <= 0 || !budget.rate) return "";
-  const balanceMs = (budget.estimated / budget.rate) * 3600_000;
+function balanceRunsOutBeforeExpiry(node: PoolNodeOut): boolean {
+  const hours = node.source_type === "colab" ? nodePoints(node)?.runwayHours : null;
+  if (hours == null || hours <= 0) return false;
   const expiry = Date.parse(node.created_at) + CLOUD_MAX_LIFETIME_MS - nowMs.value;
-  if (!Number.isFinite(expiry) || balanceMs >= expiry) return "";
-  return `账号余额仅够约 ${formatDuration(balanceMs / 1000)}，会早于销卡时间耗尽`;
+  return hours * 3_600_000 < expiry;
 }
 const sourceFilter = ref<"all" | "colab" | "ssh">("all");
 const stateFilter = ref<"all" | "online" | "attention">("all");
@@ -454,7 +450,7 @@ function submitEditMeta(): void {
                   <span class="text-nexus-muted/80">（{{ isGrabTimeExact(node) ? "" : "最晚 " }}{{ nodeExpiryInfo(node)!.at }} 销卡）</span>
                 </span>
                 <span v-else-if="node.source_type === 'ssh'">自有主机 · 不限时</span>
-                <span v-if="nodeBalanceWarning(node)" class="w-full text-amber-600 dark:text-amber-400">{{ nodeBalanceWarning(node) }}</span>
+                <span v-if="balanceRunsOutBeforeExpiry(node)" class="w-full text-amber-600 dark:text-amber-400">账号余额预计先于本卡自动销卡耗尽</span>
               </div>
               <div
                 v-if="node.status === 'running' || node.status === 'warm' || nodeDeployments(node.id).length > 0"
