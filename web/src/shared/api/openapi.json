@@ -4699,6 +4699,124 @@
         ],
         "type": "object"
       },
+      "PanelInstallInputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "tag": {
+            "description": "管理员确认的正式版本标签",
+            "maxLength": 48,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag"
+        ],
+        "type": "object"
+      },
+      "PanelReleaseInfo": {
+        "additionalProperties": false,
+        "properties": {
+          "notes": {
+            "description": "GitHub 发行说明原文，仅按文本显示",
+            "type": "string"
+          },
+          "published_at": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag",
+          "title",
+          "notes",
+          "published_at",
+          "url"
+        ],
+        "type": "object"
+      },
+      "PanelUpdateStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "check_error": {
+            "type": "string"
+          },
+          "checked_at": {
+            "type": "string"
+          },
+          "checking": {
+            "type": "boolean"
+          },
+          "comparison": {
+            "enum": [
+              "unknown",
+              "current",
+              "available",
+              "ahead"
+            ],
+            "type": "string"
+          },
+          "current_version": {
+            "type": "string"
+          },
+          "install_hint": {
+            "type": "string"
+          },
+          "install_message": {
+            "type": "string"
+          },
+          "install_state": {
+            "enum": [
+              "idle",
+              "queued",
+              "running",
+              "succeeded",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "install_supported": {
+            "type": "boolean"
+          },
+          "install_tag": {
+            "type": "string"
+          },
+          "latest": {
+            "$ref": "#/components/schemas/PanelReleaseInfo"
+          },
+          "releases": {
+            "items": {
+              "$ref": "#/components/schemas/PanelReleaseInfo"
+            },
+            "type": "array"
+          },
+          "releases_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "current_version",
+          "comparison",
+          "releases",
+          "releases_url",
+          "checked_at",
+          "check_error",
+          "checking",
+          "install_supported",
+          "install_hint",
+          "install_state",
+          "install_tag",
+          "install_message"
+        ],
+        "type": "object"
+      },
       "PgListOutBody": {
         "additionalProperties": false,
         "properties": {
@@ -15291,6 +15409,142 @@
           }
         },
         "summary": "执行系统开箱就绪评分、分项健康体检、临期预警与存储占用概览",
+        "tags": [
+          "账单与系统治理"
+        ]
+      }
+    },
+    "/api/system/updates": {
+      "get": {
+        "operationId": "get-panel-updates",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelUpdateStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "查看程序版本、发行说明和安装进度",
+        "tags": [
+          "账单与系统治理"
+        ]
+      }
+    },
+    "/api/system/updates/check": {
+      "post": {
+        "operationId": "check-panel-updates",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelUpdateStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "检查 GitHub 正式发行版本",
+        "tags": [
+          "账单与系统治理"
+        ]
+      }
+    },
+    "/api/system/updates/install": {
+      "post": {
+        "operationId": "install-panel-update",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PanelInstallInputBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelUpdateStatus"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "安装管理员确认的正式发行版本",
         "tags": [
           "账单与系统治理"
         ]

@@ -127,12 +127,12 @@ func runServe(args []string) error {
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %w", settings.ListenAddr(), err)
 	}
-	return serveOnListener(settings, listener, nil)
+	return serveOnListener(context.Background(), settings, listener, nil)
 }
 
-func serveOnListener(settings core.Settings, listener net.Listener, onReady func()) error {
+func serveOnListener(parent context.Context, settings core.Settings, listener net.Listener, onReady func()) error {
 	defer listener.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	application, err := app.New(ctx, settings)

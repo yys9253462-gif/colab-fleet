@@ -18,6 +18,11 @@ action=menu repo='' tag='' port='' mode='' domain='' with_cli=0 offline='' dry=0
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
+official_repo=yys9253462-gif/colab-fleet
+update_run=/run/colab-fleet-update
+update_state=/var/lib/colab-fleet-updater
+update_unit=/etc/systemd/system/colab-fleet-update
+update_tmpfiles=/etc/tmpfiles.d/colab-fleet-update.conf
 
 say() { printf '%s\n' "$*"; }
 die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
@@ -31,6 +36,7 @@ help_text() {
   bash install.sh --bind-domain panel.example.com
   bash install.sh --reload-certificate   核对其他 Nginx 站点配置，并加载已签发的面板证书
   bash install.sh --install-cli | --status | --remove
+  bash install.sh --enable-panel-updates   为已有官方安装启用面板内一键更新
   --dry-run  检查参数和计划。--assets-dir 目录  从本地发行包及其 SHA256SUMS.txt 安装，须指定 --tag。
   --remove  移除本安装器的程序、服务和域名入口，保留业务数据、服务用户及升级备份。
 首次公网访问前需在安装终端设置管理员口令，或通过 SSH 转发在浏览器中完成初始化。
@@ -40,7 +46,7 @@ value() { [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 需要参数"; }
 choose_action() { [[ $action == menu ]] || die '每次只能选择一个操作'; action=$1; }
 while (($#)); do
   case "$1" in
-    --install|--upgrade|--status|--install-cli|--remove|--reload-certificate) choose_action "${1#--}";;
+    --install|--upgrade|--status|--install-cli|--remove|--reload-certificate|--enable-panel-updates|--process-panel-update|--finish-panel-update) choose_action "${1#--}";;
     --bind-domain) value "$@"; choose_action bind; domain=$2; shift;;
     --repo|--tag|--port|--mode|--domain|--assets-dir)
       value "$@"; case "$1" in
@@ -102,11 +108,14 @@ if ((dry)); then say "操作 $action，发行源 $repo，版本 ${tag:-最新稳
 [[ -f /etc/debian_version && -d /run/systemd/system ]] || die '本安装器支持使用 systemd 启动的 Debian 和 Ubuntu'
 # 绑定流程已经持有安装锁，会在站点验证完成后统一平滑重载。
 if [[ $action == reload-certificate && ${COLAB_FLEET_NGINX_TRANSACTION:-} == 1 && -n ${RENEWED_LINEAGE:-} ]]; then exit 0; fi
-exec 9>/run/lock/colab-nexus-v2.install.lock
-if ! flock -n 9; then
-  [[ $action != reload-certificate ]] || die '证书在磁盘上，安装菜单正在运行。待其退出后执行 sudo colab-fleet --reload-certificate 加载证书。'
-  die '已有安装菜单正在更改此服务'
-fi
+lock_installer() {
+  exec 9>/run/lock/colab-nexus-v2.install.lock
+  if ! flock -n 9; then
+    [[ $action != reload-certificate ]] || die '证书在磁盘上，安装菜单正在运行。待其退出后执行 sudo colab-fleet --reload-certificate 加载证书。'
+    die '已有安装菜单正在更改此服务，请在操作结束后重试。'
+  fi
+}
+if [[ $action != process-panel-update && $action != finish-panel-update ]]; then lock_installer; fi
 tmp=$(mktemp -d)
 cleanup() {
   local code=$?
@@ -852,6 +861,9 @@ upgrade() {
   require_managed; base_tools
   [[ $repo == "$(saved repo)" && $port == "$(saved port)" && $mode == "$(saved mode)" ]] || die '升级应沿用已安装来源、端口与模式'
   fetch_binary
+  if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$tmp/install.sh"; then
+    die '目标版本的维护菜单不支持面板更新，请通过终端升级。'
+  fi
   if [[ -f $conf/nginx-site ]] && ! bash "$tmp/install.sh" --help | grep -F -- '--reload-certificate' >/dev/null; then
     die "目标版本 $tag 的维护菜单无法处理现有 Nginx 续签钩子。请保留当前版本，或选择支持 --reload-certificate 的发行版。"
   fi
@@ -876,10 +888,181 @@ upgrade() {
   save tag "$tag"; say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"
   if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
 }
+# 更新请求只能包含稳定版本号。下载地址、维护程序、锁、状态和 systemd 单元均由 root 管理。
+enable_panel_updates() {
+  require_managed
+  [[ $(saved repo) == "$official_repo" ]] || die '面板内更新仅支持官方发行源，请使用原安装方式升级。'
+  grep -Fq -- '--process-panel-update' "$app/install.sh" ||
+    die '请先用终端将维护菜单升级到支持面板更新的版本。'
+  local file
+  if [[ $(saved panel-updates) != 1 ]]; then
+    for file in "$update_unit.path" "$update_unit.service" "$update_tmpfiles" "$update_state" "$update_run"; do
+      [[ ! -e $file && ! -L $file ]] || die "检测到已有 $file，请检查归属后再启用面板更新。"
+    done
+    for file in colab-fleet-update.path colab-fleet-update.service; do
+      [[ $(systemctl show -p LoadState --value "$file") == not-found ]] || die "已有同名 systemd 单元 $file，无法启用面板更新。"
+    done
+    save panel-updates 1
+  fi
+  install -d -m 0755 "$update_state"
+  cat > "$tmp/update-dirs" <<DIRS
+d $update_run 0755 root root -
+d $update_run/inbox 0770 root $user -
+f $update_run/enabled 0444 root root -
+DIRS
+  cat > "$tmp/update-path" <<UNIT
+[Unit]
+Description=监听星穹算力台管理员提交的升级请求
+After=systemd-tmpfiles-setup.service
+[Path]
+PathExists=$update_run/inbox/request
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat > "$tmp/update-service" <<UNIT
+[Unit]
+Description=升级星穹算力台并核对新版本
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=$menu_cmd --process-panel-update
+ExecStopPost=$menu_cmd --finish-panel-update
+TimeoutStartSec=30min
+UMask=0077
+PrivateTmp=true
+UNIT
+  install -m 0644 "$tmp/update-dirs" "$update_tmpfiles"
+  install -m 0644 "$tmp/update-path" "$update_unit.path"
+  install -m 0644 "$tmp/update-service" "$update_unit.service"
+  systemd-tmpfiles --create "$update_tmpfiles"
+  systemctl daemon-reload
+  systemctl enable --now colab-fleet-update.path || { rm -f -- "$update_run/enabled"; die '请运行 systemctl status colab-fleet-update.path 检查更新服务后重试。'; }
+}
+
+disable_panel_updates() {
+  [[ $(saved panel-updates) == 1 ]] || return 0
+  systemctl disable --now colab-fleet-update.path
+  rm -f -- "$update_run/enabled" "$update_run/inbox/request" "$update_unit.path" "$update_unit.service" "$update_tmpfiles"
+  rmdir -- "$update_run/inbox" "$update_run" 2>/dev/null || true
+  rm -f -- "$update_state/status.json"
+  rmdir -- "$update_state" 2>/dev/null || true
+  rm -f -- "$conf/panel-updates"
+  systemctl daemon-reload
+}
+
+sync_panel_updates() {
+  if [[ $(saved repo) == "$official_repo" ]] && grep -Fq -- '--process-panel-update' "$app/install.sh"; then
+    enable_panel_updates
+  else
+    disable_panel_updates
+  fi
+}
+
+update_result() {
+  python3 - "$update_state" "$1" "$2" "$3" <<'PY'
+from datetime import datetime, timezone
+import json, os, sys, tempfile
+from pathlib import Path
+directory, status, tag, message = sys.argv[1:]
+record = dict(status=status, tag=tag, message=message,
+              updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
+    json.dump(record, file, ensure_ascii=False)
+    file.flush()
+    os.fchmod(file.fileno(), 0o644)
+    os.fsync(file.fileno())
+os.replace(file.name, Path(directory)/"status.json")
+PY
+}
+
+read_update_request() {
+  python3 - "$update_run/inbox/request" "$user" <<'PY'
+import os, pwd, re, stat, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as request:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != pwd.getpwnam(sys.argv[2]).pw_uid:
+            sys.exit(1)
+        value = request.read(82)
+except OSError:
+    sys.exit(1)
+if len(value) > 81 or not re.fullmatch(rb"v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\n?", value):
+    sys.exit(1)
+print(value.decode("ascii").rstrip("\n"))
+PY
+}
+
+consume_update_request() {
+  if [[ -d $update_run/inbox/request && ! -L $update_run/inbox/request ]]; then
+    mv -T -- "$update_run/inbox/request" "$update_run/inbox/rejected-$(date +%s%N)"
+  else
+    rm -f -- "$update_run/inbox/request"
+  fi
+}
+
+process_panel_update() {
+  require_managed
+  [[ $(saved panel-updates) == 1 ]] || die '面板更新服务尚未启用。'
+  [[ -e $update_run/inbox/request || -L $update_run/inbox/request ]] || return 0
+  local requested result detail
+  if ! requested=$(read_update_request); then
+    update_result failed '' '升级请求无效。请刷新版本信息后重新操作。'
+    consume_update_request; return
+  fi
+  exec 9>/run/lock/colab-nexus-v2.install.lock
+  if ! flock -n 9; then
+    update_result failed "$requested" '其他维护操作正在进行。请等它结束后重新检查更新。'
+    consume_update_request; return
+  fi
+  update_result running "$requested" '正在核对发行版本、备份数据并安装，服务稍后将重启。'
+  # 独立子进程保留升级过程的 errexit 语义，并让父进程在失败后发布最终状态。
+  set +e
+  (
+    set -e
+    require_managed
+    [[ $(saved repo) == "$official_repo" ]] || die '此实例应通过原安装方式更新。'
+    repo=$official_repo; tag=$requested; port=$(saved port); mode=$(saved mode); offline=''
+    python3 - "$(saved tag)" "$tag" <<'PY' || die '请重新检查更新，面板只接受比已安装版本更高的正式版。'
+import re, sys
+def version(tag):
+    parts = (tag[1:] if tag.startswith("v") else tag).split(".")
+    if len(parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]*", part) for part in parts):
+        raise SystemExit(1)
+    return tuple(map(int, parts))
+sys.exit(not version(sys.argv[2]) > version(sys.argv[1]))
+PY
+    https_get "https://api.github.com/repos/$official_repo/releases/latest" -o "$tmp/latest" ||
+      die '读取官方发行版失败，请检查 GitHub 连通性后重试。'
+    python3 - "$tmp/latest" "$tag" <<'PY' || die '官方最新正式版已变化，请重新检查更新。'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as file:
+    release = json.load(file)
+sys.exit(not (release.get("tag_name") == sys.argv[2] and release.get("draft") is False and release.get("prerelease") is False))
+PY
+    check_database
+    upgrade
+    sync_panel_updates
+  ) > "$tmp/progress" 2>&1
+  result=$?
+  set -e
+  cat -- "$tmp/progress"
+  if ((result == 0)); then
+    update_result succeeded "$requested" "已更新至 $requested，服务健康检查通过。"
+  else
+    detail=$(awk '/^安装器：|^存在进行中的抢卡或训练任务/ {last=$0} END {print substr(last,1,350)}' "$tmp/progress")
+    update_result failed "$requested" "${detail:-更新未完成。请运行 sudo journalctl -u colab-fleet-update.service -n 40 查看原因。}"
+  fi
+  consume_update_request
+}
+
 remove_install() {
   require_managed
   if [[ -f $data/nexus_v2.db ]]; then check_database; fi
   if [[ -n $(saved domain) ]]; then proxy_transaction remove; fi
+  disable_panel_updates
   systemctl disable --now "$service"; rm -f "$unit"; systemctl daemon-reload
   if [[ -L $menu_cmd && $(readlink "$menu_cmd") == "$app/install.sh" ]]; then rm -f "$menu_cmd"; fi
   local dir
@@ -891,13 +1074,20 @@ remove_install() {
   say "服务已卸载。原数据保留在 $data，同机重装会重新使用。"
 }
 case "$action" in
-  install) fresh_install
+  install) fresh_install; sync_panel_updates
            if [[ -n $domain ]]; then bind_domain; fi
            if ((with_cli)); then
              say '面板已可用。官方 CLI 可独立重试：sudo colab-fleet --install-cli'
              install_cli
            fi;;
-  bind) bind_domain;; upgrade) upgrade;; install-cli) base_tools; install_cli;; remove) remove_install;;
+  bind) bind_domain;; upgrade) upgrade; sync_panel_updates;; install-cli) base_tools; install_cli;; remove) remove_install;;
+  enable-panel-updates) enable_panel_updates; say '面板更新服务已启用。';;
+  process-panel-update) process_panel_update;;
+  finish-panel-update)
+    if [[ ${SERVICE_RESULT:-success} != success && -d $update_state && -e $update_run/inbox/request ]]; then
+      update_result failed "$(read_update_request || true)" '更新进程已中断。请检查服务状态及更新日志后重试。'
+      consume_update_request
+    fi;;
   reload-certificate) reload_certificate;;
   status) require_managed; say "版本 $(saved tag)，回环端口 $port，初装模式 $mode，域名 $(saved domain)"
           systemctl is-active "$service" && health "$(saved tag)" || service_not_ready; say '本地服务就绪。'

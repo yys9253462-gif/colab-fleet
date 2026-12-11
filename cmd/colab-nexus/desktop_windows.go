@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
+
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/app"
 	"log"
 	"net"
 	"os"
@@ -32,6 +35,9 @@ func launchedFromExplorer() bool {
 }
 
 func handleDesktopLaunch(args []string) (bool, error) {
+	if len(args) > 0 && args[0] == "desktop-apply-update" {
+		return true, app.ApplyDesktopUpdate(args[1:])
+	}
 	doubleClick := len(args) == 0 && launchedFromExplorer()
 	// 下载栏也能直接启动发行文件，其父进程可能是浏览器。
 	releaseDefault := len(args) == 0 && strings.EqualFold(filepath.Base(os.Args[0]), "colab-nexus-v2-windows-amd64.exe")
@@ -112,7 +118,10 @@ func runDesktop(noBrowser bool) error {
 		listener.Close()
 		return fmt.Errorf("保存桌面端口失败：%w", err)
 	}
-	return serveOnListener(settings, listener, func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	settings.RequestDesktopShutdown = cancel
+	return serveOnListener(ctx, settings, listener, func() {
 		url := "http://" + listener.Addr().String() + "/"
 		log.Printf("请在本机打开 %s  首次使用请设置管理员口令。数据目录：%s；按 Ctrl+C 退出。", url, dataDir)
 		if !noBrowser {

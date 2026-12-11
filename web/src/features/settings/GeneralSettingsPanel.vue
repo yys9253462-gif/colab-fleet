@@ -6,15 +6,14 @@ import { Activity, Compass, Globe, Moon, SlidersHorizontal, Sun } from "lucide-v
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
-import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore, FONT_SCALE_PRESETS } from "@/shared/stores/uiStore";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
+import SoftwareUpdatePanel from "./SoftwareUpdatePanel.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
 
 const { form } = useSettingsDraft();
 const router = useRouter();
 const ui = useUiStore();
-const auth = useAuthStore();
 const queryClient = useQueryClient();
 const preflightQuery = useQuery({
   queryKey: ["system-preflight"],
@@ -52,6 +51,7 @@ const restoreOnboardingMutation = useMutation({
 
 <template>
   <div class="space-y-4">
+    <SoftwareUpdatePanel />
     <SettingsDraftForm title="站点设置">
       <label class="block space-y-1 text-xs text-nexus-muted">
         <span>控制台站点名称</span>
@@ -190,7 +190,6 @@ const restoreOnboardingMutation = useMutation({
             />
           </div>
           <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted">
-            <span v-if="auth.version">版本：{{ auth.version }}</span>
             <span>本地库体积：{{ formatBytes(preflightQuery.data.value?.db_size_bytes) }}</span>
             <span>活跃会话：{{ preflightQuery.data.value?.active_sessions_count ?? "--" }} 台</span>
             <span>锁定来源：{{ preflightQuery.data.value?.locked_sources_count ?? "--" }} 个</span>

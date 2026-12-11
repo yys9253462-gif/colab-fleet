@@ -60,6 +60,7 @@ type Application struct {
 	MCP       *mcp.Service
 	Router    chi.Router
 	API       huma.API
+	updates   *panelUpdateChecker
 
 	startedAt     time.Time
 	shuttingDown  atomic.Bool
@@ -363,6 +364,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 
 	a := &Application{
 		Settings:   settings,
+		updates:    newPanelUpdateChecker(core.Version, core.BuildTime, settings.DataDir),
 		Store:      store,
 		Vault:      vault,
 		Bus:        evBus,
@@ -491,6 +493,7 @@ func (a *Application) startClusterControlLoop() {
 func NewOpenAPIOnly() *Application {
 	a := &Application{
 		Settings:  core.Settings{Role: core.RoleAll, Mode: core.ModeLive},
+		updates:   newPanelUpdateChecker(core.Version, core.BuildTime, ""),
 		startedAt: time.Now(),
 	}
 	a.mountRoutes()
@@ -568,6 +571,7 @@ func (a *Application) mountRoutes() {
 	// 2. 控制面角色（all / control）：挂载全部业务管理接口、实时流、交互终端与内嵌前端单页应用。
 	if a.Settings.HasControl() {
 		r.Get(colab.OAuthCallbackPath, a.Accounts.OAuthCallback)
+		a.registerPanelUpdateRoutes(api)
 		accounts.RegisterRoutes(api, a.Accounts, a.Auth)
 		proxies.RegisterRoutes(api, a.Proxies, a.Auth)
 		pool.RegisterRoutes(api, a.Pool, a.Auth)
@@ -620,6 +624,9 @@ func (a *Application) mountRoutes() {
 
 // StartWorkers 在后台任务角色（all / worker）下启动账单对账、节点保活与配方启动态巡检协程。
 func (a *Application) StartWorkers(ctx context.Context) {
+	if a.Settings.HasControl() && a.updates != nil {
+		go a.updates.run(ctx)
+	}
 	if !a.Settings.HasWorker() {
 		return
 	}

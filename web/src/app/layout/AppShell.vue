@@ -26,6 +26,7 @@ import {
   X
 } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
+import { panelUpdateQuery } from "@/shared/api/panelUpdates";
 import type { components } from "@/shared/api/schema.generated";
 import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -72,6 +73,10 @@ const router = useRouter();
 const auth = useAuthStore();
 const ui = useUiStore();
 const queryClient = useQueryClient();
+const updateSummary = useQuery({
+  ...panelUpdateQuery,
+  refetchInterval: ({ state }) => state.data?.checking ? 5_000 : 10 * 60_000
+});
 
 const sidebarCollapsed = ref(
   typeof window !== "undefined" && localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1"
@@ -685,6 +690,12 @@ onBeforeUnmount(() => {
             <h1 class="min-w-0 truncate whitespace-nowrap text-[15px] font-semibold tracking-tight text-nexus-text">
               {{ currentTitle }}
             </h1>
+            <RouterLink v-if="updateSummary.data.value?.comparison === 'available' && (route.path !== '/settings' || route.query.tab)"
+              :to="{ path: '/settings', hash: '#software-updates' }"
+              :aria-label="`有新版本 ${updateSummary.data.value.latest?.tag || ''}，查看软件更新`"
+              class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2 py-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300">
+              有更新
+            </RouterLink>
           </div>
 
           <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">

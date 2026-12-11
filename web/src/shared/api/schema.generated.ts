@@ -1789,6 +1789,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/system/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看程序版本、发行说明和安装进度 */
+        get: operations["get-panel-updates"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/updates/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 检查 GitHub 正式发行版本 */
+        post: operations["check-panel-updates"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/system/updates/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 安装管理员确认的正式发行版本 */
+        post: operations["install-panel-update"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/training/jobs": {
         parameters: {
             query?: never;
@@ -4095,6 +4146,35 @@ export interface components {
             session_id: string;
             /** @description 防跨站伪造状态校验码 */
             state: string;
+        };
+        PanelInstallInputBody: {
+            /** @description 管理员确认的正式版本标签 */
+            tag: string;
+        };
+        PanelReleaseInfo: {
+            /** @description GitHub 发行说明原文，仅按文本显示 */
+            notes: string;
+            published_at: string;
+            tag: string;
+            title: string;
+            url: string;
+        };
+        PanelUpdateStatus: {
+            check_error: string;
+            checked_at: string;
+            checking: boolean;
+            /** @enum {string} */
+            comparison: "unknown" | "current" | "available" | "ahead";
+            current_version: string;
+            install_hint: string;
+            install_message: string;
+            /** @enum {string} */
+            install_state: "idle" | "queued" | "running" | "succeeded" | "failed";
+            install_supported: boolean;
+            install_tag: string;
+            latest?: components["schemas"]["PanelReleaseInfo"];
+            releases: components["schemas"]["PanelReleaseInfo"][];
+            releases_url: string;
         };
         PgListOutBody: {
             /** @description 试验场历史任务列表 */
@@ -10079,6 +10159,106 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PreflightReportOut"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "get-panel-updates": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PanelUpdateStatus"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "check-panel-updates": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PanelUpdateStatus"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "install-panel-update": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PanelInstallInputBody"];
+            };
+        };
+        responses: {
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PanelUpdateStatus"];
                 };
             };
             /** @description Error */

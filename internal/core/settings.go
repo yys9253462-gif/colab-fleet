@@ -37,6 +37,8 @@ const (
 
 // Settings 定义全局不可变运行配置。
 type Settings struct {
+	// RequestDesktopShutdown 只在 Windows 桌面入口设置，供已校验的升级触发优雅停机。
+	RequestDesktopShutdown      func() `json:"-"`
 	Host                        string
 	Port                        int
 	Role                        ProcessRole
