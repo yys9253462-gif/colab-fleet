@@ -3,13 +3,54 @@ package accounts
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/danielgtaylor/huma/v2"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
+
+func TestCLIWebLoginNetworkFailureStatusAndRetry(t *testing.T) {
+	ctx := t.Context()
+	svc, _, _, _ := newTestEnv(t, core.ModeLive)
+	t.Cleanup(svc.Shutdown)
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COLAB_NEXUS_CLI_BIN", bin)
+	env, err := svc.startCLIEnvironment(ctx, "换证网络故障")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := checkedCLIProfile(svc.settings.DataDir, env.EnvironmentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const input = "fixture-network-code"
+	writeCLIReply(t, dir, "web-login", input+"|timeout@example.invalid")
+	if _, err := svc.StartCLIWebLogin(ctx, env.EnvironmentID, false); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.SubmitCLIWebLoginCode(ctx, env.EnvironmentID, input)
+	if err == nil {
+		t.Fatal("上游换证失败不能登记账号")
+	}
+	var response huma.StatusError
+	if !errors.As(mapAccountError(err), &response) || response.GetStatus() != http.StatusBadGateway {
+		t.Fatal("上游网络故障应返回 502，不能把输入有效的用户报为请求错误")
+	}
+	if !strings.Contains(err.Error(), "网络") || strings.Contains(err.Error(), input) || strings.Contains(err.Error(), "https://") {
+		t.Fatal("上游失败应给出脱敏后的网络提示")
+	}
+	state, err := svc.cliEnvironmentStatus(ctx, env.EnvironmentID)
+	if err != nil || state.Status != "pending" {
+		t.Fatal("换证失败应结束旧进程并允许重新获取链接")
+	}
+}
 
 func TestCLIWebLoginFullFlowRetryAndShutdown(t *testing.T) {
 	ctx := context.Background()

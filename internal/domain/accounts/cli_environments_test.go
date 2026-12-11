@@ -63,6 +63,10 @@ func runAccountsWebLoginFixture(home, config string) int {
 		fmt.Fprintln(os.Stderr, "invalid_grant: Malformed auth code")
 		return 1
 	}
+	if email == "timeout@example.invalid" {
+		fmt.Fprintln(os.Stderr, "Connection to token service timed out (network timeout)")
+		return 1
+	}
 	identity := fmt.Sprintf("Email: %s\nScopes:\n - https://www.googleapis.com/auth/colaboratory\n - https://www.googleapis.com/auth/userinfo.email\n", email)
 	if writeErr := os.WriteFile(filepath.Join(home, "fixture-whoami"), []byte(identity), 0600); writeErr != nil {
 		return 2

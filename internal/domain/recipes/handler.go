@@ -525,6 +525,8 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		Method:      http.MethodPatch,
 		Path:        "/api/recipes/deployments/{deployment_id}/tuning",
 		Summary:     "全四大模态免重启运行期参数热调（保存即生效）",
+		Description: "保存到当前活跃部署。部署已停服、被替换或节点正处理其他部署操作时返回 409。",
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable},
 		Tags:        []string{"模型部署"},
 	}, func(ctx context.Context, input *tuningInput) (*struct{ Body RecipeDeploymentOut }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -549,6 +551,8 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		Method:      http.MethodPost,
 		Path:        "/api/recipes/deployments/{deployment_id}/reconfigure",
 		Summary:     "保密钥原地调整精度/上下文或热调参数",
+		Description: "基于当前活跃部署调整参数。部署已停服、被替换或节点正处理其他部署操作时返回 409。",
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusConflict, http.StatusServiceUnavailable},
 		Tags:        []string{"模型部署"},
 	}, func(ctx context.Context, input *reconfigInput) (*struct{ Body DeploymentReconfigureResponse }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {

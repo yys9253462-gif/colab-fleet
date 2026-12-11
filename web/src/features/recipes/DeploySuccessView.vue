@@ -68,6 +68,7 @@ const emit = defineEmits<{
 const router = useRouter();
 const ui = useUiStore();
 const polling = ref(false);
+const pollError = ref("");
 const liveStatus = ref<LiveStatus | null>(null);
 const logsExpanded = ref(true);
 const logBoxRef = ref<HTMLElement | null>(null);
@@ -185,7 +186,7 @@ function stopElapsedTimer(): void {
 
 function startElapsedTimer(): void {
   stopElapsedTimer();
-  if (isReady.value || isFailed.value) return;
+  if (!props.deployment.id || isReady.value || isFailed.value) return;
   nowTickMs.value = Date.now();
   elapsedTimer = window.setInterval(() => {
     nowTickMs.value = Date.now();
@@ -236,12 +237,9 @@ function abortInflightPoll(): void {
   }
 }
 
-async function pollLiveStatus(scheduleNext = true, forceManual = false): Promise<void> {
-  if (stoppedPolling || !props.deployment?.id) return;
-  if (polling.value) {
-    if (!forceManual) return;
-    abortInflightPoll();
-  }
+async function pollLiveStatus(): Promise<void> {
+  if (stoppedPolling || !props.deployment?.id || polling.value) return;
+  clearPollTimer();
   const mySeq = ++pollSeq;
   const ctrl = new AbortController();
   pollAbortCtrl = ctrl;
@@ -253,43 +251,43 @@ async function pollLiveStatus(scheduleNext = true, forceManual = false): Promise
     );
     if (stoppedPolling || mySeq !== pollSeq) return;
     liveStatus.value = res;
-    if (res.ready || ["failed", "error", "stopped"].includes((res.stage || "").toLowerCase())) {
-      clearPollTimer();
-      return;
-    }
-  } catch {
-    // 轮询期间网络抖动或主动中止不打断用户复制密钥
+    pollError.value = "";
+  } catch (err) {
     if (stoppedPolling || mySeq !== pollSeq) return;
+    pollError.value = err instanceof Error ? err.message : "请稍后重试。";
   } finally {
     if (pollAbortCtrl === ctrl) pollAbortCtrl = null;
     if (mySeq === pollSeq) polling.value = false;
   }
-  if (scheduleNext && !stoppedPolling && mySeq === pollSeq) {
-    clearPollTimer();
-    pollTimer = window.setTimeout(() => {
-      void pollLiveStatus(true, false);
-    }, 4500);
+  if (!stoppedPolling && mySeq === pollSeq && !liveStatus.value?.ready && !isFailed.value) {
+    pollTimer = window.setTimeout(() => void pollLiveStatus(), 4500);
   }
 }
 
 watch(
   () => props.deployment.id,
-  () => {
+  (id) => {
     pollSeq += 1;
     abortInflightPoll();
+    polling.value = false;
+    pollError.value = "";
     liveStatus.value = null;
     frozenEndMs.value = null;
     nowTickMs.value = Date.now();
     clearPollTimer();
+    if (!id) {
+      stopElapsedTimer();
+      return;
+    }
     startElapsedTimer();
-    void pollLiveStatus(true, true);
+    void pollLiveStatus();
   }
 );
 
 onMounted(() => {
   stoppedPolling = false;
   startElapsedTimer();
-  void pollLiveStatus(true, false);
+  void pollLiveStatus();
 });
 
 onBeforeUnmount(() => {
@@ -372,7 +370,7 @@ function handleDiagnosisAction(): void {
             type="button"
             :disabled="polling"
             class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-nexus-text hover:border-sky-500/40 disabled:opacity-50"
-            @click="void pollLiveStatus(false, true)"
+            @click="void pollLiveStatus()"
           >
             <RefreshCw class="h-3 w-3" :class="polling ? 'animate-spin text-sky-500' : ''" />
             刷新进度
@@ -389,6 +387,9 @@ function handleDiagnosisAction(): void {
 
       <p class="text-[11px] leading-relaxed opacity-90">
         {{ adaptedStatus.hint }}
+      </p>
+      <p v-if="pollError" role="alert" class="break-words text-xs text-amber-800 dark:text-amber-300">
+        部署进度刷新失败。{{ pollError }}
       </p>
 
       <!-- 四阶段可视化搭建进度轨（下发装引擎 → 架构与核函数 → 拉取权重与显存加载 → 端口就绪） -->

@@ -8967,6 +8967,7 @@
     },
     "/api/accounts/cli/environments/{id}/login/code": {
       "post": {
+        "description": "授权码格式错误或被拒绝时返回 400。官方 CLI 连接上游换证失败时返回 502，可重新生成授权链接。",
         "operationId": "submit-cli-web-login-code",
         "parameters": [
           {
@@ -9018,7 +9019,7 @@
               }
             }
           },
-          "default": {
+          "400": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9026,7 +9027,67 @@
                 }
               }
             },
-            "description": "Error"
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Bad Gateway"
           }
         },
         "summary": "向等待中的官方命令行提交一次性授权码并自动登记账号",
@@ -14314,6 +14375,7 @@
     },
     "/api/recipes/deployments/{deployment_id}/reconfigure": {
       "post": {
+        "description": "基于当前活跃部署调整参数。部署已停服、被替换或节点正处理其他部署操作时返回 409。",
         "operationId": "post-deployment-reconfigure",
         "parameters": [
           {
@@ -14367,7 +14429,7 @@
             },
             "description": "OK"
           },
-          "default": {
+          "400": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -14375,7 +14437,67 @@
                 }
               }
             },
-            "description": "Error"
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
         "summary": "保密钥原地调整精度/上下文或热调参数",
@@ -14508,6 +14630,7 @@
     },
     "/api/recipes/deployments/{deployment_id}/tuning": {
       "patch": {
+        "description": "保存到当前活跃部署。部署已停服、被替换或节点正处理其他部署操作时返回 409。",
         "operationId": "patch-deployment-tuning",
         "parameters": [
           {
@@ -14561,7 +14684,7 @@
             },
             "description": "OK"
           },
-          "default": {
+          "400": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -14569,7 +14692,67 @@
                 }
               }
             },
-            "description": "Error"
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Service Unavailable"
           }
         },
         "summary": "全四大模态免重启运行期参数热调（保存即生效）",

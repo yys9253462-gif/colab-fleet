@@ -147,6 +147,8 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Method:      http.MethodPost,
 		Path:        "/api/accounts/cli/environments/{id}/login/code",
 		Summary:     "向等待中的官方命令行提交一次性授权码并自动登记账号",
+		Description: "授权码格式错误或被拒绝时返回 400。官方 CLI 连接上游换证失败时返回 502，可重新生成授权链接。",
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound, http.StatusConflict, http.StatusBadGateway},
 		Tags:        []string{"账号保险库"},
 	}, func(ctx context.Context, input *cliWebLoginCodeInput) (*cliWebLoginCodeResponse, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
@@ -525,6 +527,8 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 
 func mapAccountError(err error) error {
 	switch {
+	case errors.Is(err, colab.ErrCLILoginNetwork):
+		return huma.Error502BadGateway(err.Error())
 	case errors.Is(err, ErrNotFound):
 		return huma.Error404NotFound(err.Error())
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrPKCEInvalid), errors.Is(err, ErrOAuthConfigMissing), errors.Is(err, colab.ErrInvalidTokenURI):

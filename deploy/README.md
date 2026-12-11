@@ -83,7 +83,7 @@ PostgreSQL 使用服务原有的 `COLAB_NEXUS_DATABASE_URL`，省略 `--db-path`
 
 ## 从源码构建
 
-在源码根目录执行。构建 v2.1.18 使用 Go 1.26.10、Node.js 24、pnpm 11.25。发行打包还需要 Python 3.11 或更高版本。
+在源码根目录执行。构建 v2.1.19 使用 Go 1.26.10、Node.js 24、pnpm 11.25。发行打包还需要 Python 3.11 或更高版本。
 
 ```bash
 (cd web && pnpm install --frozen-lockfile --ignore-scripts --prefer-offline && pnpm run build)
@@ -96,4 +96,4 @@ CGO_ENABLED=0 go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o
 
 接口变更后先运行 `go run -tags "with_quic,with_utls" ./cmd/colab-nexus openapi --out web/src/shared/api/openapi.json`，再到 `web` 目录执行 `pnpm run gen:api` 和 `pnpm run typecheck`。Go 测试依赖编译好的前端资源。
 
-从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.1.18 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
+从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.1.19 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。

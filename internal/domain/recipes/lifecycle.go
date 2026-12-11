@@ -17,15 +17,67 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
+var errDeploymentNoLongerActive = fmt.Errorf("%w: 部署已不再运行，请刷新在线模型后重试", ErrConflict)
+
+// 先定位目标节点以取得与停服、替换操作相同的锁，再读取本次可以修改的部署。
+func (s *Service) lockTuningDeployment(ctx context.Context, depID, publicOrigin string) (context.Context, func(), RecipeDeploymentOut, error) {
+	var nodeID, mode string
+	err := s.store.Reader().QueryRowContext(ctx, "SELECT node_id, mode FROM recipe_deployments WHERE id=?", strings.TrimSpace(depID)).Scan(&nodeID, &mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, RecipeDeploymentOut{}, ErrNotFound
+	}
+	if err != nil {
+		return nil, nil, RecipeDeploymentOut{}, err
+	}
+	if mode != s.currentMode(ctx) {
+		return nil, nil, RecipeDeploymentOut{}, ErrNotFound
+	}
+	ctx, release, err := s.lockNodeOperation(ctx, mode, nodeID)
+	if err != nil {
+		return nil, nil, RecipeDeploymentOut{}, err
+	}
+	dep, err := s.getDeploymentOut(ctx, depID, publicOrigin, nil)
+	if err == nil && !core.IsActiveDeploymentStatus(dep.Status) {
+		err = errDeploymentNoLongerActive
+	}
+	if err != nil {
+		release()
+		return nil, nil, RecipeDeploymentOut{}, err
+	}
+	return ctx, release, dep, nil
+}
+
+func (s *Service) writeActiveDeploymentTuning(ctx context.Context, depID string, tuning []byte) error {
+	return db.RunWithRetry(ctx, 5, func() error {
+		result, err := s.store.SQL.ExecContext(ctx, `UPDATE recipe_deployments SET runtime_tuning_json=?
+			WHERE id=? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, string(tuning), depID)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err == nil && count == 0 {
+			return errDeploymentNoLongerActive
+		}
+		return err
+	})
+}
+
+func (s *Service) checkReloadTarget(ctx context.Context, id string) error {
+	var status string
+	err := s.store.Reader().QueryRowContext(ctx, "SELECT status FROM recipe_deployments WHERE id=?", id).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !core.IsActiveDeploymentStatus(status) {
+		return errDeploymentNoLongerActive
+	}
+	return err
+}
+
 // UpdateDeploymentTuning 在运行期免重启更新全四大模态在线模型的调优参数，保存即生效。
 func (s *Service) UpdateDeploymentTuning(ctx context.Context, depID string, cfg RuntimeTuningConfig, publicOrigin, actor string) (RecipeDeploymentOut, error) {
-	dep, err := s.getDeploymentOut(ctx, depID, publicOrigin, nil)
+	ctx, release, dep, err := s.lockTuningDeployment(ctx, depID, publicOrigin)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
-	if dep.Mode != s.currentMode(ctx) {
-		return RecipeDeploymentOut{}, ErrNotFound
-	}
+	defer release()
 	if !dep.SupportsTuning {
 		return RecipeDeploymentOut{}, fmt.Errorf("%w: 当前部署协议不支持运行期参数热调", ErrBadRequest)
 	}
@@ -45,11 +97,7 @@ func (s *Service) UpdateDeploymentTuning(ctx context.Context, depID string, cfg 
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("序列化调优参数失败: %w", err)
 	}
-	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(ctx, `
-UPDATE recipe_deployments SET runtime_tuning_json = ? WHERE id = ?`, string(raw), dep.ID)
-		return execErr
-	})
+	err = s.writeActiveDeploymentTuning(ctx, dep.ID, raw)
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("写入运行期调优参数失败: %w", err)
 	}
@@ -84,22 +132,11 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 
 // ReconfigureDeployment 原地调整精度/上下文或热调参数：仅热调变更零重启；改引擎参数时原地重载并 100% 保留原专属密钥。
 func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req DeploymentReconfigureRequest, publicOrigin, actor string) (DeploymentReconfigureResponse, error) {
-	dep, err := s.getDeploymentOut(ctx, depID, publicOrigin, nil)
-	if err != nil {
-		return DeploymentReconfigureResponse{}, err
-	}
-	if dep.Mode != s.currentMode(ctx) {
-		return DeploymentReconfigureResponse{}, ErrNotFound
-	}
-	ctx, release, err := s.lockNodeOperation(ctx, dep.Mode, dep.NodeID)
+	ctx, release, dep, err := s.lockTuningDeployment(ctx, depID, publicOrigin)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
 	defer release()
-	dep, err = s.getDeploymentOut(ctx, depID, publicOrigin, nil)
-	if err != nil {
-		return DeploymentReconfigureResponse{}, err
-	}
 	if req.RuntimeTuning != nil {
 		if err := validateRuntimeTuning(req.RuntimeTuning, dep.TuningProtocol); err != nil {
 			return DeploymentReconfigureResponse{}, err
@@ -138,10 +175,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 				return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 			}
 		}
-		if err := db.RunWithRetry(ctx, 5, func() error {
-			_, execErr := s.store.SQL.ExecContext(ctx, `UPDATE recipe_deployments SET runtime_tuning_json = ? WHERE id = ?`, string(tuningBytes), dep.ID)
-			return execErr
-		}); err != nil {
+		if err := s.writeActiveDeploymentTuning(ctx, dep.ID, tuningBytes); err != nil {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("原地更新热调参数失败: %w", err)
 		}
 		updated, err := s.getDeploymentOut(ctx, dep.ID, publicOrigin, nil)
@@ -195,8 +229,11 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			return DeploymentReconfigureResponse{}, fmt.Errorf("实时模式未挂载远端执行器，无法原地重建")
 		}
 		// 端口变更时必须先精准清理旧端口推理进程，防止双进程占卡引发 OOM 或孤儿进程常驻
-		if port != oldPort && core.IsActiveDeploymentStatus(dep.Status) {
+		if port != oldPort {
 			if err := s.checkNodePort(ctx, dep.NodeID, dep.Mode, dep.ID, oldPort); err != nil {
+				return DeploymentReconfigureResponse{}, err
+			}
+			if err := s.checkReloadTarget(ctx, dep.ID); err != nil {
 				return DeploymentReconfigureResponse{}, err
 			}
 			if err := s.cleanDeploymentPort(ctx, dep.NodeID, oldPort); err != nil {
@@ -204,11 +241,14 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			}
 			logs = append(logs, fmt.Sprintf("[%s] 检测到端口变更（%d -> %d），已先行清理旧端口推理进程", core.UTCNowISO(), oldPort, port))
 		}
+		if err := s.checkReloadTarget(ctx, dep.ID); err != nil {
+			return DeploymentReconfigureResponse{}, err
+		}
 		if reloadOut, _, code, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, script, 180*time.Second); execErr != nil || code != 0 {
 			// 旧进程确定已不在时落为 failed；否则退回 starting，交给巡检按真实探活结果恢复或判失败，避免误杀健康部署。
 			// 只有端口变更时已主动清理旧端口，或脚本里的端口守卫确实执行完毕（输出完成标记）时，才能断定旧进程已不在；
 			// 脚本在守卫之前就失败时旧进程仍健康，不能落为 failed。
-			oldKilled := (port != oldPort && core.IsActiveDeploymentStatus(dep.Status)) || strings.Contains(reloadOut, runtimes.PortGuardDoneMarker)
+			oldKilled := port != oldPort || strings.Contains(reloadOut, runtimes.PortGuardDoneMarker)
 			s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, fmt.Sprintf("原地重载下发失败（退出码 %d）", code))
 			return DeploymentReconfigureResponse{}, fmt.Errorf("远端原地重载失败（退出码 %d）: %v", code, execErr)
 		}
@@ -218,10 +258,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		logs = append(logs, fmt.Sprintf("[%s] 离线演练原地重建成功（已保留原专属密钥）", core.UTCNowISO()))
 	}
 
-	// 读取原专属密钥 ID 与前缀以原封保留
-	var oldKeyID sql.NullString
 	var oldKeyPref string
-	_ = s.store.SQL.QueryRowContext(ctx, `SELECT api_key_id, api_key_prefix FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&oldKeyID, &oldKeyPref)
 
 	newDepID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	paramsBytes, _ := json.Marshal(mergedParams)
@@ -238,8 +275,16 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		if _, execErr := tx.ExecContext(ctx, `UPDATE recipe_deployments SET status = 'stopped' WHERE id = ?`, dep.ID); execErr != nil {
-			return execErr
+		// 与继承密钥、新部署记录在同一事务内确认旧部署仍然活跃。
+		var oldKeyID sql.NullString
+		err := tx.QueryRowContext(ctx, `UPDATE recipe_deployments SET status='stopped'
+			WHERE id=? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+			RETURNING api_key_id, COALESCE(api_key_prefix,'')`, dep.ID).Scan(&oldKeyID, &oldKeyPref)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errDeploymentNoLongerActive
+		}
+		if err != nil {
+			return err
 		}
 		var keyIDArg any
 		if oldKeyID.Valid && oldKeyID.String != "" {
@@ -277,6 +322,9 @@ INSERT INTO recipe_deployments (
 		return tx.Commit()
 	})
 	if err != nil {
+		if dep.Mode == string(core.ModeLive) && errors.Is(err, errDeploymentNoLongerActive) {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 节点已接收重载，原部署的状态已改变，本次没有发布新部署。请到远端工作台核对节点 %s 的端口 %d", ErrConflict, dep.NodeID, port)
+		}
 		return DeploymentReconfigureResponse{}, fmt.Errorf("保存原地重建部署记录失败: %w", err)
 	}
 

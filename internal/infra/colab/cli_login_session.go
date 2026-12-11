@@ -27,9 +27,26 @@ var (
 	ErrCLILoginSessionClosed = errors.New("官方命令行授权会话已失效或已超时，请重新生成授权链接")
 	// ErrCLILoginInvalidCode 表示用户提交的授权码格式不合法或被谷歌拒绝。
 	ErrCLILoginInvalidCode = errors.New("授权码无效、已过期或与本次授权链接不匹配，请重新生成授权链接并再试一次")
+	// ErrCLILoginNetwork 表示换证期间发生网络错误或等待上游超时。
+	ErrCLILoginNetwork = errors.New("服务器连接谷歌换取令牌时网络异常，请稍后重新生成授权链接再试")
 
 	officialCLIAuthURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?[^\s"'<>]+`)
 )
+
+type cliLoginWaitError struct{ cause error }
+
+func (e cliLoginWaitError) Error() string {
+	if e.cause == context.Canceled {
+		return "本次授权换证已取消"
+	}
+	return "向谷歌换取登录凭据超时，请检查服务器网络后重新生成链接再试"
+}
+
+func (e cliLoginWaitError) Unwrap() error { return e.cause }
+
+func (e cliLoginWaitError) Is(target error) bool {
+	return e.cause == context.DeadlineExceeded && target == ErrCLILoginNetwork
+}
 
 // lockedCLIOutput 为并发安全的有界输出缓冲区，供托管子进程流式捕获标准输出与标准错误。
 type lockedCLIOutput struct {
@@ -395,6 +412,8 @@ func (s *CLILoginSession) SubmitCode(ctx context.Context, rawInput string) (CLII
 	if stdin == nil {
 		return CLIIdentity{}, ErrCLILoginSessionClosed
 	}
+	// 两条输出流此前已有授权链接和输入提示。只用交码后的输出判断这次换证为何失败。
+	stdoutStart, stderrStart := len(s.stdout.String()), len(s.stderr.String())
 	if _, err := io.WriteString(stdin, code+"\n"); err != nil {
 		_ = stdin.Close()
 		return CLIIdentity{}, ErrCLILoginSessionClosed
@@ -406,17 +425,17 @@ func (s *CLILoginSession) SubmitCode(ctx context.Context, rawInput string) (CLII
 
 	select {
 	case <-s.waitDone:
-		stdoutText := strings.ReplaceAll(s.stdout.String(), "\r\n", "\n")
+		stdoutText := s.stdout.String()
 		if s.waitErr == nil {
-			identity, parseErr := parseCLIIdentity(stdoutText)
+			identity, parseErr := parseCLIIdentity(strings.ReplaceAll(stdoutText, "\r\n", "\n"))
 			if parseErr != nil {
 				return CLIIdentity{}, parseErr
 			}
 			return identity, nil
 		}
-		return CLIIdentity{}, mapCLILoginCodeError(s.stderr.String() + "\n" + stdoutText)
+		return CLIIdentity{}, mapCLILoginCodeError(s.stderr.String()[stderrStart:] + "\n" + stdoutText[stdoutStart:])
 	case <-waitCtx.Done():
-		return CLIIdentity{}, errors.New("向谷歌换取登录凭据超时，请检查服务器网络后重新生成链接再试")
+		return CLIIdentity{}, cliLoginWaitError{waitCtx.Err()}
 	}
 }
 
@@ -424,26 +443,33 @@ func mapCLILoginCodeError(diag string) error {
 	lower := strings.ToLower(diag)
 	switch {
 	case strings.Contains(lower, "invalid_grant"),
-		strings.Contains(lower, "malformed"),
-		strings.Contains(lower, "invalid_request"),
-		strings.Contains(lower, "unauthorized"),
-		strings.Contains(lower, "forbidden"),
-		strings.Contains(lower, "access_denied"),
-		strings.Contains(lower, "http 400"),
-		strings.Contains(lower, "http 401"),
-		strings.Contains(lower, "http 403"),
-		strings.Contains(lower, "400 bad request"),
-		strings.Contains(lower, "authorization code"),
-		strings.Contains(lower, "oauth"):
+		strings.Contains(lower, "invalid authorization code"),
+		strings.Contains(lower, "malformed auth code"),
+		strings.Contains(lower, "expired authorization code"):
+		return ErrCLILoginInvalidCode
+	// requests 的上游拒绝与代理 CONNECT 拒绝都可能含 403；代理未连通时尚未向上游交码。
+	case strings.Contains(lower, "proxyerror"), strings.Contains(lower, "tunnel connection failed"):
+		return ErrCLILoginNetwork
+	case strings.Contains(lower, "access_denied"),
+		strings.Contains(lower, "http 401"), strings.Contains(lower, "401 client error"), strings.Contains(lower, "401 unauthorized"),
+		strings.Contains(lower, "http 403"), strings.Contains(lower, "403 client error"), strings.Contains(lower, "403 forbidden"):
 		return ErrCLILoginInvalidCode
 	case strings.Contains(lower, "timeout"),
+		strings.Contains(lower, "timed out"),
 		strings.Contains(lower, "connection"),
 		strings.Contains(lower, "network"),
 		strings.Contains(lower, "ssl"),
+		strings.Contains(lower, "tls"),
 		strings.Contains(lower, "proxy"):
-		return errors.New("服务器连接谷歌换取令牌时网络异常，请稍后重新生成授权链接再试")
-	default:
+		return ErrCLILoginNetwork
+	case strings.Contains(lower, "invalid_request"),
+		strings.Contains(lower, "unauthorized"),
+		strings.Contains(lower, "forbidden"),
+		strings.Contains(lower, "http 400"),
+		strings.Contains(lower, "400 bad request"):
 		return ErrCLILoginInvalidCode
+	default:
+		return errors.New("官方命令行换取登录凭据失败，请检查服务器上的官方工具配置后重新生成授权链接")
 	}
 }
 

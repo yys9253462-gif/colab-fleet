@@ -68,7 +68,10 @@ func (m *TunnelManager) EnsureForwardSSH(ctx context.Context, opts SSHDirectOpti
 		return "", err
 	}
 
-	unlock := m.acquireNodeLock(opts.NodeID)
+	unlock, err := m.acquireNodeLockContext(ctx, opts.NodeID)
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 
 	tun, err := m.getOrOpenSSHLocked(ctx, opts, false)
@@ -129,7 +132,10 @@ func (m *TunnelManager) ExecCommandSSHIO(ctx context.Context, opts SSHDirectOpti
 		return nil, err
 	}
 
-	unlock := m.acquireNodeLock(opts.NodeID)
+	unlock, err := m.acquireNodeLockContext(ctx, opts.NodeID)
+	if err != nil {
+		return nil, err
+	}
 	tun, err := m.getOrOpenSSHLocked(ctx, opts, false)
 	if err != nil {
 		unlock()

@@ -51,6 +51,11 @@ Emit 'activity' 'cli' '正在下载 ipython'
 [Console]::WriteLine('此行是未经筛选的标准输出')
 [Console]::Error.WriteLine('此行是未经筛选的标准错误')
 while (-not (Test-Path (Join-Path $PSScriptRoot 'finish'))) { Start-Sleep -Milliseconds 100 }
+if (-not (Test-Path (Join-Path $PSScriptRoot 'lost'))) {
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'lost'),'1')
+    Emit 'error' 'ready' 'Windows 在安装 CLI 后无法连接面板'
+    exit 1
+}
 Emit 'ready' 'ready' '面板和官方 CLI 均已就绪' 'http://127.0.0.1:18765/'
 [void][Console]::In.ReadToEnd()
 '@
@@ -82,6 +87,9 @@ Emit 'ready' 'ready' '面板和官方 CLI 均已就绪' 'http://127.0.0.1:18765/
     $details = (Control 'Details').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
     if ($details -notmatch 'ipython' -or $details -match '未经筛选') { throw '进度明细过滤错误' }
     [IO.File]::WriteAllText((Join-Path $directory 'finish'),'1')
+    Wait-For { (Control 'Action').Current.Name -eq '重试' -and (Control 'Action').Current.IsEnabled } | Out-Null
+    if ((Control 'Message').Current.Name -ne 'Windows 在安装 CLI 后无法连接面板') { throw '面板失联后仍显示过期入口或隐藏了失败原因' }
+    Click 'Action'
     Wait-For { (Control 'Heading').Current.Name -eq '云卡面板已就绪' } | Out-Null
     if ((Control 'Elapsed').Current.Name -notmatch '4/4') { throw '完成后停留在旧的阶段标记' }
     $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
@@ -103,7 +111,7 @@ Emit 'ready' 'ready' '面板和官方 CLI 均已就绪' 'http://127.0.0.1:18765/
         if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }
         $process.Dispose()
     }
-    foreach ($file in 'once','finish','restart','wsl2-window.ps1','install-wsl2.ps1') {
+    foreach ($file in 'once','finish','lost','restart','wsl2-window.ps1','install-wsl2.ps1') {
         $path = Join-Path $directory $file
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
     }

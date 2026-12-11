@@ -185,7 +185,7 @@ func (t *nodeTunnel) close() {
 }
 
 type nodeLockSlot struct {
-	mu   sync.Mutex
+	held chan struct{}
 	refs int
 }
 
@@ -292,33 +292,49 @@ func (m *TunnelManager) ReapIdle(now time.Time) int {
 	return len(expired)
 }
 
-// acquireNodeLock 获取指定节点的带引用计数分段锁；释放时若已无活跃隧道且无并发等待者则自动回收锁槽，杜绝长期内存慢漏。
+// 主动失效与回收必须等已有的节点操作结束。
 func (m *TunnelManager) acquireNodeLock(nodeID string) func() {
+	release, _ := m.acquireNodeLockContext(context.Background(), nodeID)
+	return release
+}
+
+func (m *TunnelManager) acquireNodeLockContext(ctx context.Context, nodeID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	slot, ok := m.nodeLocks[nodeID]
 	if !ok {
-		slot = &nodeLockSlot{}
+		slot = &nodeLockSlot{held: make(chan struct{}, 1)}
 		m.nodeLocks[nodeID] = slot
 	}
 	slot.refs++
 	m.mu.Unlock()
 
-	slot.mu.Lock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			slot.mu.Unlock()
-			m.mu.Lock()
-			slot.refs--
-			if slot.refs <= 0 {
-				tun := m.tunnels[nodeID]
-				if (tun == nil || !tun.isAlive()) && m.nodeLocks[nodeID] == slot {
-					delete(m.nodeLocks, nodeID)
-				}
-			}
-			m.mu.Unlock()
-		})
+	dropRef := func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		slot.refs--
+		if slot.refs == 0 && m.nodeLocks[nodeID] == slot && !m.tunnels[nodeID].isAlive() {
+			delete(m.nodeLocks, nodeID)
+		}
 	}
+	select {
+	case slot.held <- struct{}{}:
+	case <-ctx.Done():
+		dropRef()
+		return nil, ctx.Err()
+	}
+	release := sync.OnceFunc(func() {
+		<-slot.held
+		dropRef()
+	})
+	// 锁和取消可能同时就绪；进入缓存或打开远端通道之前，再核对一次请求。
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // NodeLockCount 返回当前驻留在内存中的节点分段锁槽数量（用于监控与内存止漏测试）。
@@ -340,7 +356,10 @@ func (m *TunnelManager) EnsureForward(ctx context.Context, opts TunnelConnectOpt
 		return "", err
 	}
 
-	unlock := m.acquireNodeLock(opts.NodeID)
+	unlock, err := m.acquireNodeLockContext(ctx, opts.NodeID)
+	if err != nil {
+		return "", err
+	}
 	defer unlock()
 
 	tun, err := m.getOrOpenLocked(ctx, opts, false)
@@ -399,7 +418,10 @@ func (m *TunnelManager) ExecCommandIO(ctx context.Context, opts TunnelConnectOpt
 		return nil, err
 	}
 
-	unlock := m.acquireNodeLock(opts.NodeID)
+	unlock, err := m.acquireNodeLockContext(ctx, opts.NodeID)
+	if err != nil {
+		return nil, err
+	}
 	tun, err := m.getOrOpenLocked(ctx, opts, false)
 	if err != nil {
 		unlock()

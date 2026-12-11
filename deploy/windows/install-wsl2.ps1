@@ -381,7 +381,8 @@ function Install-NexusGuest([int]$preferredPort) {
             if ($failure) { throw $failure }
             throw "发行版「$script:NexusDistro」未能完成准备（退出码 $($process.ExitCode)）。请检查磁盘空间、网络和正在进行的安装任务，再重试。"
         }
-        if (-not $published) { Publish-NexusPanel $port }
+        Write-NexusEvent stage ready '正在核对 Windows 是否仍能访问云卡面板。'
+        if ($published) { Confirm-NexusGuest $port } else { Publish-NexusPanel $port }
         return $port
     } finally { $process.Dispose() }
 }

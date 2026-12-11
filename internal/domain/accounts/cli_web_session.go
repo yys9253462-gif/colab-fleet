@@ -339,6 +339,8 @@ func (s *Service) SubmitCLIWebLoginCode(ctx context.Context, id, rawCode string)
 
 	if submitErr != nil {
 		switch {
+		case errors.Is(submitErr, colab.ErrCLILoginNetwork):
+			return out, submitErr
 		case errors.Is(submitErr, colab.ErrCLILoginInvalidCode):
 			return out, fmt.Errorf("%w：%s", ErrInvalidInput, submitErr.Error())
 		case errors.Is(submitErr, colab.ErrCLILoginSessionClosed):

@@ -192,16 +192,49 @@ public class WslFixture {
     $GuiWorker = $true
     Assert-Equal (Install-NexusGuest 18765) 18765
     Assert-Equal $script:verifiedPort 18765
-    Assert-Equal ($script:events -join ' ') 'panel stage activity activity activity activity'
+    Assert-Equal ($script:events -join ' ') 'panel stage activity activity activity activity stage'
     Assert-Equal $script:messages[3] '正在下载 test_wheel（4.9 MB）'
     Assert-Equal $script:messages[4] '使用本地缓存 test_wheel'
     Assert-Equal $script:messages[5] '下载已完成，正在安装 Python 依赖。'
+    $script:events = @()
     $script:verifyAttempts = 0
     function Confirm-NexusGuest([int]$port) {
         if (++$script:verifyAttempts -eq 1) { throw '首次转发尚未准备好' }
     }
     Assert-Equal (Install-NexusGuest 18765) 18765
     Assert-Equal $script:verifyAttempts 2
+    Assert-Equal (@($script:events -eq 'panel').Count) 1
+
+    # 本地假进程报告 CLI 完成。模拟用户已打开面板，随后 Windows 回环失联或继续正常。
+    $GuiWorker = $false
+    function Start-Process([string]$FilePath) { $script:openedUrls += $FilePath }
+    function Confirm-NexusGuest([int]$port) {
+        Assert-Equal $port 18765
+        $script:verifyAttempts++
+        if ($script:verifyAttempts -eq 2) {
+            Assert-Equal $script:messages[-2] '下载已完成，正在安装 Python 依赖。'
+            Assert-Equal $script:messages[-1] '正在核对 Windows 是否仍能访问云卡面板。'
+            if ($script:failFinal) { throw '模拟：CLI 安装完成后 Windows 已无法访问面板' }
+        }
+    }
+    foreach ($script:failFinal in @($true, $false)) {
+        $script:openedUrls = @()
+        $script:events = @()
+        $script:messages = @()
+        $script:verifyAttempts = 0
+        $reason = ''
+        try { $resultPort = Install-NexusGuest 18765 } catch { $reason = $_.Exception.Message }
+        if ($script:failFinal) {
+            if (-not $reason) { throw '面板提前开放后已失联，安装器仍然返回就绪端口' }
+            Assert-Equal $reason '模拟：CLI 安装完成后 Windows 已无法访问面板'
+        } else {
+            Assert-Equal $reason ''
+            Assert-Equal $resultPort 18765
+        }
+        Assert-Equal $script:verifyAttempts 2
+        Assert-Equal (@($script:events -eq 'panel').Count) 1
+        Assert-Equal ($script:openedUrls -join ' ') 'http://127.0.0.1:18765/'
+    }
     $env:NEXUS_WSL_TEST_FAIL = '1'
     try { Install-NexusGuest 18765; throw '子进程错误未传递' } catch {
         if ($_.Exception.Message -notmatch '退出码 4') { throw }
@@ -212,4 +245,4 @@ public class WslFixture {
     [IO.File]::Delete($fake)
     [IO.Directory]::Delete($fixtureDir)
 }
-Write-Host 'Windows 安装流程、重启续跑、权限取消、WSL1 和端口冲突回归通过。'
+Write-Host 'Windows 安装流程、重启续跑、权限取消、WSL1、端口冲突、CLI 完成后宿主复核和单次打开回归通过。'
