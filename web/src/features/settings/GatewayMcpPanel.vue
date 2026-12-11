@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
 import { ArrowRight, Bot, KeyRound, Lock, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Terminal } from "lucide-vue-next";
@@ -7,6 +7,7 @@ import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
+import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import GatewayRoutingPanel from "./GatewayRoutingPanel.vue";
 
@@ -82,7 +83,8 @@ const customApiKey = ref("");
 
 const mcpSnippetQuery = useQuery({
   queryKey: ["settings-mcp-snippet"],
-  queryFn: () => apiFetch<McpSnippetRes>("/api/mcp/snippet")
+  queryFn: ({ signal }) => apiFetch<McpSnippetRes>("/api/mcp/snippet", { signal }),
+  retry: false
 });
 
 const browserOriginEndpoint = computed(() => {
@@ -90,15 +92,16 @@ const browserOriginEndpoint = computed(() => {
   return `${window.location.origin.replace(/\/+$/, "")}/mcp`;
 });
 
-const serverReportedEndpoint = computed(
-  () => (mcpSnippetQuery.data.value?.endpoint || "").trim() || "/mcp"
-);
-
-const effectiveEndpoint = computed(() => {
-  if (endpointSource.value === "browser" && browserOriginEndpoint.value) {
-    return browserOriginEndpoint.value;
+const serverReportedEndpoint = computed(() => {
+  const raw = mcpSnippetQuery.data.value?.endpoint?.trim();
+  if (!raw) return "";
+  try {
+    const endpoint = new URL(raw);
+    return ["http:", "https:"].includes(endpoint.protocol) && endpoint.hostname && !endpoint.username && !endpoint.password
+      ? endpoint.href : "";
+  } catch {
+    return "";
   }
-  return serverReportedEndpoint.value;
 });
 
 const hasDistinctServerEndpoint = computed(
@@ -106,6 +109,15 @@ const hasDistinctServerEndpoint = computed(
     Boolean(browserOriginEndpoint.value) &&
     Boolean(serverReportedEndpoint.value) &&
     browserOriginEndpoint.value !== serverReportedEndpoint.value
+);
+
+watch(hasDistinctServerEndpoint, distinct => {
+  if (!distinct) endpointSource.value = "browser";
+});
+
+const effectiveEndpoint = computed(() =>
+  endpointSource.value === "server" && serverReportedEndpoint.value
+    ? serverReportedEndpoint.value : browserOriginEndpoint.value || serverReportedEndpoint.value
 );
 
 const sessionStoredKey = computed(() => {
@@ -273,6 +285,14 @@ const writeControlTools = computed(() => {
           </button>
         </div>
       </div>
+
+      <QueryErrorBanner
+        v-if="mcpSnippetQuery.isError.value"
+        :title="mcpSnippetQuery.data.value ? 'MCP 接入信息刷新失败，显示上次读取的声明' : 'MCP 接入信息读取失败'"
+        :message="mcpSnippetQuery.error.value instanceof Error ? mcpSnippetQuery.error.value.message : undefined"
+        :retrying="mcpSnippetQuery.isFetching.value"
+        @retry="mcpSnippetQuery.refetch()"
+      />
 
       <!-- 接入端点 + 来源切换 + 密钥即时代入工具条 -->
       <div class="grid gap-3 lg:grid-cols-2">

@@ -3,6 +3,7 @@ package mcp
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/ledger"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/recipes"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) {
@@ -128,6 +130,67 @@ func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (ma
 	return map[string]any{"items": items, "total": len(items)}, nil
 }
 
+const maxListPageSize = 200
+
+type listQuery struct {
+	columns, from, orderBy string
+	args                   []any
+}
+
+func (s *Service) readListPage(ctx context.Context, mode string, input map[string]any, q listQuery, scan func(*sql.Rows) (map[string]any, error)) (map[string]any, error) {
+	limit, offset := int64(maxListPageSize), int64(0)
+	if raw, present := input["limit"]; present {
+		n, ok := raw.(float64)
+		if !ok || n != math.Trunc(n) || n < 1 || n > maxListPageSize {
+			return nil, fmt.Errorf("limit 必须是 1 到 %d 之间的整数", maxListPageSize)
+		}
+		limit = int64(n)
+	}
+	if raw, present := input["offset"]; present {
+		n, ok := raw.(float64)
+		if !ok || n != math.Trunc(n) || n < 0 || n >= 1<<63 {
+			return nil, fmt.Errorf("offset 必须是非负的 64 位整数")
+		}
+		offset = int64(n)
+	}
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.store.Reader().BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "SELECT "+q.columns+q.from+" ORDER BY "+q.orderBy+" LIMIT ? OFFSET ?", append(q.args, limit, offset)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		item, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 不满一页且末项存在时，偏移加实际行数就是总数。满页或越过末尾要在同一快照计数。
+	total := offset + int64(len(items))
+	if int64(len(items)) == limit || (len(items) == 0 && offset > 0) {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+q.from, q.args...).Scan(&total); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"mode": mode, "items": items, "total": total}, nil
+}
+
 func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[string]any, error) {
 	mode := string(s.RuntimeMode(ctx))
 	clauses := []string{"mode = ?"}
@@ -145,24 +208,21 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 		qArgs = append(qArgs, strings.TrimSpace(v))
 	}
 
-	q := `SELECT id, name, source_type, COALESCE(account_id, ''), gpu_type,
+	q := listQuery{
+		columns: `id, name, source_type, COALESCE(account_id, ''), gpu_type,
 	             vram_total_gb, vram_used_gb, gpu_util_percent, cu_per_hour,
-	             status, COALESCE(lock_holder, ''), updated_at
-	      FROM pool_nodes WHERE ` + strings.Join(clauses, " AND ") + ` ORDER BY updated_at DESC LIMIT 200`
-	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
-	if err != nil {
-		return nil, err
+	             status, COALESCE(lock_holder, ''), updated_at`,
+		from:    " FROM pool_nodes WHERE " + strings.Join(clauses, " AND "),
+		orderBy: "updated_at DESC, id DESC",
+		args:    qArgs,
 	}
-	defer rows.Close()
-
-	items := make([]map[string]any, 0)
-	for rows.Next() {
+	return s.readListPage(ctx, mode, args, q, func(rows *sql.Rows) (map[string]any, error) {
 		var id, name, src, accID, gpu, st, holder, updatedAt string
 		var vt, vu, util, rate float64
 		if scanErr := rows.Scan(&id, &name, &src, &accID, &gpu, &vt, &vu, &util, &rate, &st, &holder, &updatedAt); scanErr != nil {
 			return nil, scanErr
 		}
-		items = append(items, map[string]any{
+		return map[string]any{
 			"id":               id,
 			"name":             name,
 			"source_type":      src,
@@ -175,9 +235,8 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 			"status":           st,
 			"lock_holder":      holder,
 			"updated_at":       updatedAt,
-		})
-	}
-	return map[string]any{"mode": mode, "items": items, "total": len(items)}, rows.Err()
+		}, nil
+	})
 }
 
 func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[string]any, error) {
@@ -185,31 +244,25 @@ func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[
 	protoFilter, _ := args["protocol"].(string)
 	protoFilter = strings.TrimSpace(protoFilter)
 
-	q := `SELECT d.id, d.model_name, d.recipe_name, d.node_id, COALESCE(n.gpu_type, ''),
-	             d.status, d.gateway_protocol, COALESCE(d.gateway_endpoint_url, ''), d.created_at
-	      FROM recipe_deployments d
+	q := listQuery{
+		columns: `d.id, d.model_name, d.recipe_name, d.node_id, COALESCE(n.gpu_type, ''),
+	             d.status, d.gateway_protocol, COALESCE(d.gateway_endpoint_url, ''), d.created_at`,
+		from: ` FROM recipe_deployments d
 	      LEFT JOIN pool_nodes n ON n.id = d.node_id
-	      WHERE d.mode = ? AND d.status IN ('running', 'deployed')`
-	qArgs := []any{mode}
+	      WHERE d.mode = ? AND d.status IN ('running', 'deployed')`,
+		orderBy: "d.created_at DESC, d.id DESC",
+		args:    []any{mode},
+	}
 	if protoFilter != "" {
-		q += ` AND d.gateway_protocol = ?`
-		qArgs = append(qArgs, protoFilter)
+		q.from += ` AND d.gateway_protocol = ?`
+		q.args = append(q.args, protoFilter)
 	}
-	q += ` ORDER BY d.created_at DESC LIMIT 200`
-
-	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]map[string]any, 0)
-	for rows.Next() {
+	return s.readListPage(ctx, mode, args, q, func(rows *sql.Rows) (map[string]any, error) {
 		var id, model, rname, nid, gpu, st, proto, ep, createdAt string
 		if scanErr := rows.Scan(&id, &model, &rname, &nid, &gpu, &st, &proto, &ep, &createdAt); scanErr != nil {
 			return nil, scanErr
 		}
-		items = append(items, map[string]any{
+		return map[string]any{
 			"deployment_id":    id,
 			"model_name":       model,
 			"recipe_name":      rname,
@@ -219,9 +272,8 @@ func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[
 			"gateway_protocol": proto,
 			"endpoint_url":     ep,
 			"created_at":       createdAt,
-		})
-	}
-	return map[string]any{"mode": mode, "items": items, "total": len(items)}, rows.Err()
+		}, nil
+	})
 }
 
 func (s *Service) toolListRecipes(ctx context.Context, args map[string]any) (map[string]any, error) {

@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { Clock3, LogOut, Monitor, RefreshCw, ShieldAlert, ShieldCheck, Unlock, XCircle } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -41,7 +41,8 @@ const sessionsQuery = useQuery({
 
 const lockoutsQuery = useQuery({
   queryKey: ["settings-auth-lockouts"],
-  queryFn: () => apiFetch<LockoutsRes>("/api/auth/lockouts")
+  queryFn: ({ signal }) => apiFetch<LockoutsRes>("/api/auth/lockouts", { signal }),
+  retry: false
 });
 
 function sessionDeadline(item: SessionItemModel): number {
@@ -52,8 +53,44 @@ function sessionDeadline(item: SessionItemModel): number {
 
 const reportedSessions = computed(() => sessionsQuery.data.value?.items ?? []);
 const sessions = computed(() => reportedSessions.value.filter(item => sessionDeadline(item) > nowMs.value));
-const lockouts = computed<LockoutEntry[]>(() => lockoutsQuery.data.value?.items ?? []);
+const lockoutNowMs = ref(Date.now());
+const lockouts = computed(() => {
+  const ageSeconds = Math.max(0, Math.floor((lockoutNowMs.value - lockoutsQuery.dataUpdatedAt.value) / 1000));
+  return (lockoutsQuery.data.value?.items ?? []).map(row => ({
+    ...row,
+    retry_after_seconds: Math.max(0, row.retry_after_seconds - ageSeconds)
+  }));
+});
 const otherSessionCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
+
+watch([lockoutsQuery.data, lockoutsQuery.dataUpdatedAt], ([snapshot, receivedAt], _, onCleanup) => {
+  const deadlines = (snapshot?.items ?? [])
+    .filter(row => row.is_locked && row.retry_after_seconds > 0)
+    .map(row => receivedAt + row.retry_after_seconds * 1000);
+  if (!deadlines.length) return;
+
+  let timer: number | undefined;
+  let checkedThrough = receivedAt;
+  function tick() {
+    window.clearTimeout(timer);
+    if (document.hidden) return;
+    const now = Date.now();
+    lockoutNowMs.value = now;
+    if (deadlines.some(at => at > checkedThrough && at <= now)) {
+      checkedThrough = now;
+      if (!lockoutsQuery.isError.value) void lockoutsQuery.refetch({ cancelRefetch: false });
+    }
+    if (deadlines.some(at => at > now)) {
+      timer = window.setTimeout(tick, 1000 - Math.max(0, now - receivedAt) % 1000);
+    }
+  }
+  tick();
+  document.addEventListener("visibilitychange", tick);
+  onCleanup(() => {
+    window.clearTimeout(timer);
+    document.removeEventListener("visibilitychange", tick);
+  });
+}, { immediate: true });
 
 watch(reportedSessions, (items, _, onCleanup) => {
   let timer: number | undefined;
@@ -108,7 +145,15 @@ const revokeSingleMutation = useMutation({
     void auth.refreshStatus();
     void queryClient.invalidateQueries({ queryKey: ["settings-auth-sessions"] });
   },
-  onError: (err) => {
+  onError: async (err, prefix) => {
+    if (err instanceof ApiError && err.status === 404) {
+      const refreshed = await sessionsQuery.refetch();
+      if (refreshed.isSuccess && !refreshed.data.items?.some((item) => item.token_prefix === prefix)) {
+        if (pendingRevokeSession.value?.token_prefix === prefix) pendingRevokeSession.value = null;
+        ui.notify("info", "该设备会话已结束");
+        return;
+      }
+    }
     ui.notify("error", "吊销该设备会话失败", err instanceof Error ? err.message : "请稍后重试");
   },
   onSettled: () => {
@@ -402,13 +447,13 @@ const clearLockoutsMutation = useMutation({
               </td>
               <td class="px-3.5 py-2.5">
                 <StatusBadge
-                  :tone="row.is_locked ? 'danger' : 'warning'"
-                  :label="row.is_locked ? '已触发锁定' : '观察计数中'"
+                  :tone="row.is_locked && row.retry_after_seconds > 0 ? 'danger' : 'warning'"
+                  :label="!row.is_locked ? '观察计数中' : row.retry_after_seconds > 0 ? '已触发锁定' : '到期待核对'"
                   size="xs"
                 />
               </td>
               <td class="num-tabular px-3.5 py-2.5 text-right text-nexus-muted">
-                {{ row.retry_after_seconds > 0 ? formatDuration(row.retry_after_seconds) : "--" }}
+                {{ row.is_locked ? formatDuration(row.retry_after_seconds) : "--" }}
               </td>
             </tr>
           </tbody>

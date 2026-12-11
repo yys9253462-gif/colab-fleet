@@ -124,14 +124,6 @@ func (s *Service) CreateSnippet(ctx context.Context, in SnippetCreateInput) (Sni
 		return Snippet{}, fmt.Errorf("%w: 不支持的书签分类「%s」", ErrInvalidInput, cat)
 	}
 
-	var cnt int
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(1) FROM workbench_snippets`).Scan(&cnt); err != nil {
-		return Snippet{}, err
-	}
-	if cnt >= MaxSnippetsCount {
-		return Snippet{}, ErrSnippetLimitReached
-	}
-
 	nowISO := core.UTCNowISO()
 	item := Snippet{
 		ID:          "snp-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
@@ -143,15 +135,40 @@ func (s *Service) CreateSnippet(ctx context.Context, in SnippetCreateInput) (Sni
 		UpdatedAt:   nowISO,
 	}
 	err := db.RunWithRetry(ctx, 5, func() error {
-		_, e := s.store.SQL.ExecContext(
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		// SQLite 的写事务串行。PostgreSQL 先锁书签表，让名额检查与实际新增不可分割。
+		// 备份按 ID 恢复时持有的表写锁也与此锁互斥。
+		if s.store.Dialect == db.DialectPostgres {
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE workbench_snippets IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return err
+			}
+		}
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM workbench_snippets").Scan(&count); err != nil {
+			return err
+		}
+		if count >= MaxSnippetsCount {
+			return ErrSnippetLimitReached
+		}
+		_, err = tx.ExecContext(
 			ctx,
 			`INSERT INTO workbench_snippets (id, title, command, category, description, created_at, updated_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 			item.ID, item.Title, item.Command, item.Category, item.Description, item.CreatedAt, item.UpdatedAt,
 		)
-		return e
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 	if err != nil {
+		if errors.Is(err, ErrSnippetLimitReached) {
+			return Snippet{}, ErrSnippetLimitReached
+		}
 		return Snippet{}, fmt.Errorf("保存命令书签失败: %w", err)
 	}
 	return item, nil
@@ -160,58 +177,59 @@ func (s *Service) CreateSnippet(ctx context.Context, in SnippetCreateInput) (Sni
 // UpdateSnippet 局部编辑指定命令书签。
 func (s *Service) UpdateSnippet(ctx context.Context, id string, patch SnippetPatchInput) (Snippet, error) {
 	cleanID := strings.TrimSpace(id)
-	var cur Snippet
-	err := s.store.SQL.QueryRowContext(
-		ctx,
-		`SELECT id, title, command, category, description, created_at, updated_at
-		 FROM workbench_snippets WHERE id = ?`,
-		cleanID,
-	).Scan(&cur.ID, &cur.Title, &cur.Command, &cur.Category, &cur.Description, &cur.CreatedAt, &cur.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Snippet{}, ErrSnippetNotFound
-	}
-	if err != nil {
-		return Snippet{}, err
-	}
-
+	var title, command, category, description any
 	if patch.Title != nil {
 		t := strings.TrimSpace(*patch.Title)
 		if t == "" {
-			return Snippet{}, fmt.Errorf("%w: 书签标题不能为空", ErrInvalidInput)
+			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, "书签标题不能为空")
 		}
-		cur.Title = t
+		title = t
 	}
 	if patch.Command != nil {
 		c := strings.TrimSpace(*patch.Command)
 		if c == "" {
-			return Snippet{}, fmt.Errorf("%w: 命令正文不能为空", ErrInvalidInput)
+			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, "命令正文不能为空")
 		}
-		cur.Command = c
+		command = c
 	}
 	if patch.Category != nil {
 		cat := normalizeSnippetCategory(*patch.Category)
 		if !validSnippetCategories[cat] {
-			return Snippet{}, fmt.Errorf("%w: 不支持的书签分类「%s」", ErrInvalidInput, cat)
+			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, fmt.Sprintf("不支持的书签分类「%s」", cat))
 		}
-		cur.Category = cat
+		category = cat
 	}
 	if patch.Description != nil {
-		cur.Description = strings.TrimSpace(*patch.Description)
+		description = strings.TrimSpace(*patch.Description)
 	}
-	cur.UpdatedAt = core.UTCNowISO()
-
-	err = db.RunWithRetry(ctx, 5, func() error {
-		_, e := s.store.SQL.ExecContext(
-			ctx,
-			`UPDATE workbench_snippets SET title = ?, command = ?, category = ?, description = ?, updated_at = ? WHERE id = ?`,
-			cur.Title, cur.Command, cur.Category, cur.Description, cur.UpdatedAt, cur.ID,
-		)
-		return e
+	var cur Snippet
+	err := db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE workbench_snippets SET
+			title=COALESCE(?,title), command=COALESCE(?,command), category=COALESCE(?,category),
+			description=COALESCE(?,description), updated_at=? WHERE id=?
+			RETURNING id,title,command,category,description,created_at,updated_at`,
+			title, command, category, description, core.UTCNowISO(), cleanID).
+			Scan(&cur.ID, &cur.Title, &cur.Command, &cur.Category, &cur.Description, &cur.CreatedAt, &cur.UpdatedAt)
 	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return Snippet{}, ErrSnippetNotFound
+	}
 	if err != nil {
 		return Snippet{}, fmt.Errorf("更新命令书签失败: %w", err)
 	}
 	return cur, nil
+}
+
+// 旧调用先报告目标不存在；仅在字段无效时查询这一点，正常编辑只需一次 UPDATE。
+func (s *Service) invalidSnippetPatch(ctx context.Context, id, message string) error {
+	var exists bool
+	if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM workbench_snippets WHERE id=?)", id).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrSnippetNotFound
+	}
+	return fmt.Errorf("%w: %s", ErrInvalidInput, message)
 }
 
 // DeleteSnippet 删除指定常用命令书签。

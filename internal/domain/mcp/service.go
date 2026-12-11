@@ -201,6 +201,12 @@ func ToolsSchemaForScope(readOnly bool) []ToolDefinition {
 	return filtered
 }
 
+func paginatedListSchema(filters map[string]any) map[string]any {
+	filters["limit"] = map[string]any{"type": "integer", "minimum": 1, "maximum": maxListPageSize, "default": maxListPageSize, "description": "本页最多返回的条数"}
+	filters["offset"] = map[string]any{"type": "integer", "minimum": 0, "default": 0, "description": "跳过前多少条符合条件的记录，从 0 开始"}
+	return map[string]any{"type": "object", "properties": filters, "additionalProperties": false}
+}
+
 // ToolsSchema 返回全部内置 MCP 工具声明列表。
 func ToolsSchema() []ToolDefinition {
 	return []ToolDefinition{
@@ -222,27 +228,19 @@ func ToolsSchema() []ToolDefinition {
 		},
 		{
 			Name:        "list_nodes",
-			Description: "列出混合算力池中的全部显卡节点及其显存占用、算力负载、运行状态与独占锁信息。",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"status":      map[string]any{"type": "string", "description": "可选状态过滤：running/warm/stopped/orphan"},
-					"source_type": map[string]any{"type": "string", "description": "可选来源过滤：colab/ssh"},
-					"gpu_type":    map[string]any{"type": "string", "description": "可选显卡型号过滤，如 G4-Blackwell-96GB、L4、T4"},
-				},
-				"additionalProperties": false,
-			},
+			Description: "分页列出显卡节点的显存、负载、状态与独占锁。默认最多返回 200 条，total 是筛选后的总数。按更新时间及节点编号倒序排列。",
+			InputSchema: paginatedListSchema(map[string]any{
+				"status":      map[string]any{"type": "string", "description": "可选状态过滤：running/warm/stopped/orphan"},
+				"source_type": map[string]any{"type": "string", "description": "可选来源过滤：colab/ssh"},
+				"gpu_type":    map[string]any{"type": "string", "description": "可选显卡型号过滤，如 G4-Blackwell-96GB、L4-24GB、T4-16GB"},
+			}),
 		},
 		{
 			Name:        "list_models",
-			Description: "查询当前在线运行的全部多模态模型部署状态、归属节点、协议类型与推理接入地址。",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"protocol": map[string]any{"type": "string", "description": "可选协议过滤：openai-chat/openai-image/openai-video/openai-audio"},
-				},
-				"additionalProperties": false,
-			},
+			Description: "分页查询在线模型部署的节点、协议和接入地址。默认最多返回 200 条，total 是筛选后的总数。按创建时间及部署编号倒序排列。",
+			InputSchema: paginatedListSchema(map[string]any{
+				"protocol": map[string]any{"type": "string", "description": "可选协议过滤：openai-chat/openai-image/openai-video/openai-audio"},
+			}),
 		},
 		{
 			Name:        "list_recipes",

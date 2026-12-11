@@ -13,6 +13,14 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 
 export type SnippetItem = components["schemas"]["Snippet"];
+type SnippetPatch = components["schemas"]["SnippetPatchInput"];
+
+interface SnippetSaveRequest {
+  id?: string;
+  revision: number;
+  title: string;
+  body: SnippetPatch;
+}
 
 type SnippetCategoryKey = "general" | "gpu" | "model" | "network" | "cleanup";
 
@@ -88,7 +96,8 @@ const queryClient = useQueryClient();
 const categoryFilter = ref<string>("all");
 const searchKeyword = ref<string>("");
 const editorOpen = ref(false);
-const editingId = ref<string | null>(null);
+const editingSnippet = ref<SnippetItem | null>(null);
+let editorRevision = 0;
 const deleteTarget = ref<SnippetItem | null>(null);
 
 const formTitle = ref("");
@@ -125,7 +134,8 @@ const filteredSnippets = computed(() => {
 });
 
 function openCreateModal(prefillCommand?: string): void {
-  editingId.value = null;
+  editorRevision++;
+  editingSnippet.value = null;
   formTitle.value = "";
   formCategory.value = prefillCommand ? guessCategoryFromCommand(prefillCommand) : "general";
   formCommand.value = prefillCommand || "";
@@ -143,7 +153,8 @@ watch(
 );
 
 function openEditModal(item: SnippetItem): void {
-  editingId.value = item.id;
+  editorRevision++;
+  editingSnippet.value = { ...item };
   formTitle.value = item.title;
   formCategory.value = normalizeCategoryKey(item.category);
   formCommand.value = item.command;
@@ -152,27 +163,21 @@ function openEditModal(item: SnippetItem): void {
 }
 
 const saveMutation = useMutation({
-  mutationFn: async () => {
-    const payload = {
-      title: formTitle.value.trim(),
-      category: normalizeCategoryKey(formCategory.value),
-      command: formCommand.value.trim(),
-      description: formDescription.value.trim()
-    };
-    if (editingId.value) {
+  mutationFn: (request: SnippetSaveRequest) => {
+    if (request.id) {
       return apiFetch<SnippetItem>(
-        `/api/workbench/snippets/${encodeURIComponent(editingId.value)}`,
-        { method: "PATCH", body: payload }
+        `/api/workbench/snippets/${encodeURIComponent(request.id)}`,
+        { method: "PATCH", body: request.body }
       );
     }
     return apiFetch<SnippetItem>("/api/workbench/snippets", {
       method: "POST",
-      body: payload
+      body: request.body
     });
   },
-  onSuccess: () => {
-    ui.notify("success", editingId.value ? "命令书签已更新" : "命令书签已保存");
-    editorOpen.value = false;
+  onSuccess: (_, request) => {
+    ui.notify("success", request.id ? "命令书签已更新" : "命令书签已保存", request.title);
+    if (editorRevision === request.revision) editorOpen.value = false;
     void queryClient.invalidateQueries({ queryKey: ["workbench-snippets"] });
   },
   onError: (err) => {
@@ -197,11 +202,27 @@ const deleteMutation = useMutation({
 });
 
 function handleSaveSubmit(): void {
-  if (!formTitle.value.trim() || !formCommand.value.trim()) {
+  if (saveMutation.isPending.value) return;
+  const title = formTitle.value.trim();
+  const command = formCommand.value.trim();
+  if (!title || !command) {
     ui.notify("error", "请填写书签名称与命令内容");
     return;
   }
-  saveMutation.mutate();
+  const category = normalizeCategoryKey(formCategory.value);
+  const description = formDescription.value.trim();
+  const original = editingSnippet.value;
+  const body: SnippetPatch = {};
+  if (!original || title !== original.title.trim()) body.title = title;
+  if (!original || command !== original.command.trim()) body.command = command;
+  if (!original || category !== normalizeCategoryKey(original.category)) body.category = category;
+  if (!original || description !== (original.description || "").trim()) body.description = description;
+  if (original && Object.keys(body).length === 0) {
+    ui.notify("info", "书签内容没有变化");
+    editorOpen.value = false;
+    return;
+  }
+  saveMutation.mutate({ id: original?.id, revision: editorRevision, title, body });
 }
 </script>
 
@@ -353,7 +374,7 @@ function handleSaveSubmit(): void {
     <!-- 新建/编辑书签弹窗 -->
     <ModalDialog
       v-model:open="editorOpen"
-      :title="editingId ? '编辑命令书签' : '新建命令书签'"
+      :title="editingSnippet ? '编辑命令书签' : '新建命令书签'"
       subtitle="保存高频运维脚本或诊断命令，随时复用"
       :busy="saveMutation.isPending.value"
     >

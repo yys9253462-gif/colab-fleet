@@ -22,6 +22,7 @@ import {
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatBytes, formatShortTime } from "@/shared/utils/format";
+import { triggerBlobDownload } from "@/shared/utils/download";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
@@ -84,7 +85,7 @@ const items = ref<RemoteFileItem[]>([]);
 const loading = ref(false);
 const errorText = ref("");
 const filterKeyword = ref("");
-const downloadingPath = ref("");
+const downloadingFiles = ref(new Set<string>());
 const pathJumpOpen = ref(false);
 const pathJumpInput = ref("");
 const recentDirs = ref<string[]>([]);
@@ -315,32 +316,33 @@ async function openItem(item: RemoteFileItem): Promise<void> {
   }
 }
 
+function downloadKey(nodeId: string, path: string): string {
+  return JSON.stringify([nodeId, path]);
+}
+
 async function downloadTextFile(item: RemoteFileItem): Promise<void> {
+  const nodeId = props.nodeId;
+  if (!nodeId || !props.canAccess || item.is_dir) return;
   const blockedReason = isBinaryOrTooLarge(item);
   if (blockedReason) {
     ui.notify("info", "暂不支持直接下载大型二进制文件", blockedReason);
     return;
   }
-  if (downloadingPath.value) return;
-  downloadingPath.value = item.path;
+  const key = downloadKey(nodeId, item.path);
+  if (downloadingFiles.value.has(key)) return;
+  downloadingFiles.value.add(key);
+  const source = `${props.nodeLabel || nodeId} · ${item.path}`;
   try {
     const res = await apiFetch<RemoteFileContentRes>(
-      `/api/workbench/${encodeURIComponent(props.nodeId)}/files/content?path=${encodeURIComponent(item.path)}`
+      `/api/workbench/${encodeURIComponent(nodeId)}/files/content?path=${encodeURIComponent(item.path)}`
     );
     const blob = new Blob([res.content ?? ""], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = item.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    ui.notify("success", `已下载文本文件「${item.name}」`);
+    triggerBlobDownload(blob, item.name, 1000);
+    ui.notify("success", `已下载文本文件「${item.name}」`, source);
   } catch (err) {
-    ui.notify("error", "下载文件失败", err instanceof Error ? err.message : undefined);
+    ui.notify("error", `下载文本文件「${item.name}」失败`, err instanceof Error ? `${source} · ${err.message}` : source);
   } finally {
-    downloadingPath.value = "";
+    downloadingFiles.value.delete(key);
   }
 }
 
@@ -748,7 +750,7 @@ async function confirmDelete(): Promise<void> {
                 <button
                   v-if="!item.is_dir && !isBinaryOrTooLarge(item)"
                   type="button"
-                  :disabled="downloadingPath === item.path"
+                  :disabled="downloadingFiles.has(downloadKey(nodeId, item.path))"
                   title="下载该文本文件到本地"
                   class="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-nexus-border bg-nexus-surface p-2 text-nexus-muted hover:border-sky-500/40 hover:text-sky-600 disabled:opacity-45 dark:hover:text-sky-400 sm:min-h-[28px] sm:min-w-[28px] sm:p-1"
                   @click="void downloadTextFile(item)"
