@@ -19,6 +19,12 @@ import (
 // when checking plausibility; this tolerance is never charged as runtime.
 const balancePostingGrace = 30 * time.Minute
 
+// 同时兼容旧版同步审计的余额字段；缺失或未公开的余额不能当成 0。
+type officialBalanceSnapshot struct {
+	Amount      *float64 `json:"current_balance"`
+	Unavailable bool     `json:"balance_unavailable,omitempty"`
+}
+
 // reconcileLiveCUBalanceTx 同一事务内对齐批次余额、保存采样并记录超过微抖阈值的余额下降。
 // 返回值只包括有节点用量依据的部分。
 func reconcileLiveCUBalanceTx(
@@ -111,13 +117,18 @@ func reconcileLiveCUBalanceTx(
 		}
 	}
 
+	snapshot, err := json.Marshal(officialBalanceSnapshot{Amount: &target})
+	if err != nil {
+		return 0, err
+	}
+
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE accounts
 		 SET cu_balance = ?, cu_total_granted = CASE WHEN cu_total_granted > ? THEN cu_total_granted ELSE ? END,
-		     last_cu_observed_at = ?, last_cu_observed_balance = ?, last_cu_observed_rate = ?, updated_at = ?
+		     last_cu_observed_at = ?, last_cu_observed_balance = ?, last_cu_observed_rate = ?, last_cu_official_snapshot = ?, updated_at = ?
 		 WHERE id = ?`,
-		target, target, target, nowISO, target, officialRate, nowISO, accountID,
+		target, target, target, nowISO, target, officialRate, string(snapshot), nowISO, accountID,
 	); err != nil {
 		return 0, err
 	}

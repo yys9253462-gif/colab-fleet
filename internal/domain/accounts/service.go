@@ -188,7 +188,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
+		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
 		 FROM accounts
 		 ORDER BY created_at ASC`, mode,
 	)
@@ -201,6 +201,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
 		storageID, proxyMasked, cooldownUntil, lastError                           sql.NullString
 		cuBalance, cuTotalGranted, burnRate                                        float64
+		observedAt, officialSnapshot                                               sql.NullString
 	}
 	raws := make([]rawAcc, 0)
 	for rows.Next() {
@@ -208,7 +209,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		if scanErr := rows.Scan(
 			&r.id, &r.alias, &r.email, &r.tier, &r.role, &r.storageID, &r.status, &r.note,
 			&r.proxyMasked, &r.credsEnc, &r.cuBalance, &r.cuTotalGranted,
-			&r.burnRate, &r.cooldownUntil, &r.lastError, &r.createdAt, &r.updatedAt, &r.balanceReported, &r.cliManaged, &r.publicBinding, &r.activeGPUCount,
+			&r.observedAt, &r.officialSnapshot, &r.burnRate, &r.cooldownUntil, &r.lastError, &r.createdAt, &r.updatedAt, &r.balanceReported, &r.cliManaged, &r.publicBinding, &r.activeGPUCount,
 		); scanErr != nil {
 			_ = rows.Close()
 			return nil, scanErr
@@ -268,6 +269,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 			CreatedAt:           r.createdAt,
 			UpdatedAt:           r.updatedAt,
 		}
+		item.setBalanceObservation(mode, r.observedAt, r.officialSnapshot)
 		items = append(items, item)
 		// 全池剩余与可调度余额统一口径：排除冻结/暂停/禁用/过期与未公开余额账号，与 /api/ledger/summary 保持 100% 同源一致。
 		isDisabled := r.status == "frozen" || r.status == "paused" || r.status == "disabled" || r.status == "expired"
@@ -312,18 +314,20 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
 	var balanceReported, cliManaged, publicBinding bool
 	var cuBalance, cuTotalGranted, burnRate float64
+	var observedAt, officialSnapshot sql.NullString
 	reader := s.store.Reader()
+	mode := string(s.ResolveRuntimeMode(ctx))
 	err := reader.QueryRowContext(
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
+		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
 		 FROM accounts WHERE id = ?`,
-		s.ResolveRuntimeMode(ctx), accountID,
+		mode, accountID,
 	).Scan(
 		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
 		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
-		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount,
+		&observedAt, &officialSnapshot, &burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -339,7 +343,7 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 		_ = s.persistDirtyAccountBatches(ctx, []string{id}, now)
 	}
 	estHours, recGPU := ComputeRunwayMetrics(bal, tier, role)
-	return &AccountOut{
+	item := &AccountOut{
 		ActiveGPUCount:      activeGPUCount,
 		ID:                  id,
 		Alias:               alias,
@@ -366,7 +370,9 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 		Batches:             batches,
 		CreatedAt:           createdAt,
 		UpdatedAt:           updatedAt,
-	}, nil
+	}
+	item.setBalanceObservation(mode, observedAt, officialSnapshot)
+	return item, nil
 }
 
 func (s *Service) persistDirtyAccountBatches(ctx context.Context, accountIDs []string, now time.Time) error {
@@ -395,17 +401,19 @@ func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, account
 	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
 	var balanceReported, cliManaged, publicBinding bool
 	var cuBalance, cuTotalGranted, burnRate float64
+	var observedAt, officialSnapshot sql.NullString
+	mode := string(core.ResolveRuntimeMode(ctx, exec, s.settings.Mode))
 	err := exec.QueryRowContext(
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
+		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
 		 FROM accounts WHERE id = ?`,
-		core.ResolveRuntimeMode(ctx, exec, s.settings.Mode), accountID,
+		mode, accountID,
 	).Scan(
 		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
 		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
-		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount,
+		&observedAt, &officialSnapshot, &burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -425,7 +433,7 @@ func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, account
 		return nil, syncErr
 	}
 	estHours, recGPU := ComputeRunwayMetrics(bal, tier, role)
-	return &AccountOut{
+	item := &AccountOut{
 		ActiveGPUCount:      activeGPUCount,
 		ID:                  id,
 		Alias:               alias,
@@ -452,7 +460,27 @@ func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, account
 		Batches:             batches,
 		CreatedAt:           createdAt,
 		UpdatedAt:           updatedAt,
-	}, nil
+	}
+	item.setBalanceObservation(mode, observedAt, officialSnapshot)
+	return item, nil
+}
+
+// 只对实际取得过官方余额的账号返回采样；默认数值 0 本身无法区分未采样和真实零余额。
+func (a *AccountOut) setBalanceObservation(mode string, at, snapshot sql.NullString) {
+	if mode != string(core.ModeLive) || !a.CUBalanceReported || !at.Valid || !snapshot.Valid {
+		return
+	}
+	when, ok := parseISOUTC(at.String)
+	if !ok {
+		return
+	}
+	stamp := formatISOUTC(when)
+	var sample officialBalanceSnapshot
+	if json.Unmarshal([]byte(snapshot.String), &sample) != nil || sample.Unavailable || sample.Amount == nil || *sample.Amount < 0 {
+		return
+	}
+	a.CUBalanceObservedAt = &stamp
+	a.CUBalanceObserved = sample.Amount
 }
 
 // DeleteAccount 删除指定账号及其关联的 90 天计算单元批次记录。

@@ -45,8 +45,8 @@ const heartbeatingNodeId = ref<string | null>(null);
 const startingNodeId = ref<string | null>(null);
 const batchHeartbeating = ref(false);
 
-const accountsQuery = useAccountSummary();
-const nodesQuery = usePoolNodes();
+const accountsQuery = useAccountSummary(60_000);
+const nodesQuery = usePoolNodes(60_000);
 const invalidateAll = useInvalidatePoolData();
 
 const activeDeploymentsQuery = useQuery({
@@ -199,14 +199,6 @@ const clearStoppedMutation = useMutation({
 });
 
 const accounts = computed(() => accountsQuery.data.value?.items ?? []);
-// 账号剩余计算单元与当前总燃速，供节点卡片估算还能运行多久。
-const accountBudgets = computed<Record<string, { balance: number; burnPerHour: number }>>(() => {
-  const map: Record<string, { balance: number; burnPerHour: number }> = {};
-  for (const acc of accounts.value) {
-    map[acc.id] = { balance: acc.cu_balance ?? 0, burnPerHour: acc.burn_rate_per_hour ?? 0 };
-  }
-  return map;
-});
 const nodes = computed(() => nodesQuery.data.value?.items ?? []);
 
 const stats = computed(() => nodesQuery.data.value?.stats);
@@ -434,7 +426,8 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         :enable-ssh-restart="true"
         :batch-heartbeating="batchHeartbeating"
         :deployments-by-node="activeDeploymentsByNode"
-        :account-budgets="accountBudgets"
+        :accounts="accounts"
+        :account-mode="accountsQuery.data.value?.mode"
         :updating-meta="updateNodeMetaMutation.isPending.value"
         :clearing-stopped="clearStoppedMutation.isPending.value"
         :account-filter-id="accountFilterId"

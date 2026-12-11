@@ -1,0 +1,79 @@
+import type { components } from "@/shared/api/schema.generated";
+
+type Account = components["schemas"]["AccountOut"];
+type Node = components["schemas"]["PoolNodeOut"];
+
+export interface AccountPoints {
+  alias: string;
+  remaining: number | null;
+  estimated: number | null;
+  observedAt?: string;
+  remainingNote: string;
+  estimateNote: string;
+  rate: number | null;
+}
+
+function validAmount(value: number | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+// 账号账面余额已经反映停卡结算。这里只估自上次官方观测以来、仍在用的云卡。
+function summarize(account: Account, active: Node[], mode: string, now: number): AccountPoints {
+  const observedAt = Date.parse(account.cu_balance_observed_at ?? "");
+  const known = mode === "live" && account.cu_balance_reported === true &&
+    Number.isFinite(observedAt) && validAmount(account.cu_balance_observed);
+  const simulation = mode === "simulation";
+  const remaining = known ? account.cu_balance_observed! :
+    simulation && validAmount(account.cu_balance) ? account.cu_balance : null;
+  const unavailable = account.cu_balance_reported === false && (!account.cli_managed || account.cli_web_oauth)
+    ? "未公开" : "待同步";
+  const result: AccountPoints = {
+    alias: account.alias, remaining, estimated: null,
+    observedAt: known ? account.cu_balance_observed_at : undefined,
+    remainingNote: unavailable, estimateNote: simulation ? "—" : unavailable, rate: null
+  };
+  if (!known || !validAmount(account.cu_balance)) return result;
+
+  // 在一次快照与下一次之间可能有批次到期；缺少这期间的逐笔消耗就无法准确区分过期和用量。
+  let latestExpiry = 0;
+  for (const batch of account.batches ?? []) {
+    const expiry = Date.parse(batch.expires_at);
+    if (expiry > observedAt && expiry <= now) latestExpiry = Math.max(latestExpiry, expiry);
+  }
+  let rate = 0;
+  let consumed = 0;
+  for (const node of active) {
+    if (!validAmount(node.cu_per_hour) || node.cu_per_hour === 0) {
+      result.estimateNote = "待核对费率";
+      if (account.cu_balance === 0) result.estimated = 0;
+      return result;
+    }
+    const started = Date.parse(node.created_at);
+    if (!Number.isFinite(started) || latestExpiry > Math.max(observedAt, started)) {
+      result.estimateNote = "待同步";
+      if (account.cu_balance === 0) result.estimated = 0;
+      return result;
+    }
+    rate += node.cu_per_hour;
+    consumed += node.cu_per_hour * Math.max(0, now - Math.max(observedAt, started)) / 3_600_000;
+  }
+  result.rate = rate;
+  result.estimated = Math.max(0, account.cu_balance - consumed);
+  return result;
+}
+
+export function poolAccountPoints(accounts: Account[], nodes: Node[], mode: string, now: number) {
+  const byAccount = new Map<string, Node[]>();
+  for (const node of nodes) {
+    if (!node.account_id || node.mode !== mode || node.source_type !== "colab" ||
+        !["running", "warm", "orphan"].includes(node.status)) continue;
+    const active = byAccount.get(node.account_id);
+    if (active) active.push(node);
+    else byAccount.set(node.account_id, [node]);
+  }
+  const summaries = new Map<string, AccountPoints>();
+  for (const account of accounts) {
+    summaries.set(account.id, summarize(account, byAccount.get(account.id) ?? [], mode, now));
+  }
+  return summaries;
+}

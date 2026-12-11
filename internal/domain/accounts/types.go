@@ -95,6 +95,8 @@ type AccountOut struct {
 	Note                string             `json:"note" doc:"账号备注"`
 	ProxyURLMasked      *string            `json:"proxy_url_masked,omitempty" doc:"脱敏后的独立出口代理地址"`
 	HasCredentials      bool               `json:"has_credentials" doc:"是否已加密托管开放授权凭据"`
+	CUBalanceObserved   *float64           `json:"cu_balance_observed,omitempty" doc:"上次成功同步的官方剩余计算单元，未观测或不可读时省略"`
+	CUBalanceObservedAt *string            `json:"cu_balance_observed_at,omitempty" doc:"上次成功取得官方余额的时间（UTC），与官方余额一起返回"`
 	CUBalance           float64            `json:"cu_balance" doc:"经 90 天批次校准后的当前可用计算单元余额"`
 	CUTotalGranted      float64            `json:"cu_total_granted" doc:"历史累计授信计算单元总量"`
 	ExpiringSoonCU      float64            `json:"expiring_soon_cu" doc:"14 天内即将过期的计算单元数量"`

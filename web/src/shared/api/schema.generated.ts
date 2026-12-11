@@ -2268,6 +2268,13 @@ export interface components {
              * @description 经 90 天批次校准后的当前可用计算单元余额
              */
             cu_balance: number;
+            /**
+             * Format: double
+             * @description 上次成功同步的官方剩余计算单元，未观测或不可读时省略
+             */
+            cu_balance_observed?: number;
+            /** @description 上次成功取得官方余额的时间（UTC），与官方余额一起返回 */
+            cu_balance_observed_at?: string;
             /** @description 当前 Colab 接口是否提供真实 CU 余额和燃速 */
             cu_balance_reported: boolean;
             /**

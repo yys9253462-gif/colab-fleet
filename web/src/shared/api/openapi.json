@@ -208,6 +208,15 @@
             "format": "double",
             "type": "number"
           },
+          "cu_balance_observed": {
+            "description": "上次成功同步的官方剩余计算单元，未观测或不可读时省略",
+            "format": "double",
+            "type": "number"
+          },
+          "cu_balance_observed_at": {
+            "description": "上次成功取得官方余额的时间（UTC），与官方余额一起返回",
+            "type": "string"
+          },
           "cu_balance_reported": {
             "description": "当前 Colab 接口是否提供真实 CU 余额和燃速",
             "type": "boolean"

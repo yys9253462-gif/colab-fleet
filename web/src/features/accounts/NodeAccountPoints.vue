@@ -1,0 +1,53 @@
+<script setup lang="ts">
+import { ChevronDown } from "lucide-vue-next";
+import { formatCuRate, formatShortTime } from "@/shared/utils/format";
+import type { AccountPoints } from "./poolAccountPoints";
+
+defineProps<{
+  account?: AccountPoints;
+  label?: string;
+  linked: boolean;
+  simulation: boolean;
+}>();
+
+const numberFormat = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+function formatPoints(value: number | null | undefined, fallback: string): string {
+  if (value == null) return fallback;
+  if (value > 0 && value < 0.01) return "<0.01 CU";
+  return `${numberFormat.format(value)} CU`;
+}
+</script>
+
+<template>
+  <div class="mt-2 border-l-2 border-indigo-400/40 pl-2.5 text-[11px] leading-relaxed text-nexus-muted">
+    <dl class="flex flex-wrap items-baseline gap-x-4 gap-y-0.5">
+      <div class="flex flex-wrap items-baseline gap-x-1">
+        <dt>剩余计算点</dt>
+        <dd class="num-tabular font-semibold text-nexus-text">{{ formatPoints(account?.remaining, account?.remainingNote ?? (linked ? "待同步" : "—")) }}</dd>
+      </div>
+      <div class="flex flex-wrap items-baseline gap-x-1">
+        <dt>预计可用计算点</dt>
+        <dd class="num-tabular font-semibold text-indigo-700 dark:text-indigo-300">{{ formatPoints(account?.estimated, account?.estimateNote ?? "—") }}</dd>
+      </div>
+    </dl>
+    <details class="group/points mt-0.5">
+      <summary class="flex w-fit max-w-full cursor-pointer list-none items-center gap-1.5 rounded focus-visible:outline focus-visible:outline-indigo-400 [&::-webkit-details-marker]:hidden">
+        <span class="min-w-0 break-all">{{ account?.alias || label ? `账号 ${account?.alias || label}` : linked ? "所属账号待核对" : "未关联账号" }}</span>
+        <span v-if="account?.observedAt" class="shrink-0">· {{ formatShortTime(account.observedAt) }} 同步</span>
+        <span v-else-if="simulation && account" class="shrink-0">· 演练账面</span>
+        <ChevronDown aria-hidden="true" class="h-3 w-3 shrink-0 group-open/points:rotate-180" />
+      </summary>
+      <p class="mt-1">
+        <template v-if="simulation">演练模式显示本地账面余额。</template>
+        <template v-else-if="!account">核对节点关联的账号后，可查看计算点。</template>
+        <template v-else-if="account.remaining == null">{{ account.remainingNote === "未公开" ? "上游未提供该账号的计算点余额。" : "账号完成首次余额同步后显示计算点。" }}</template>
+        <template v-else>
+          剩余计算点取自最近一次官方余额同步。预计可用计算点按有效账面余额扣减同步后仍在用的云卡消耗，新开卡从开卡时起算。
+          <template v-if="account.rate != null">账号当前合计费率 {{ formatCuRate(account.rate) }}。</template>
+          <template v-else-if="account.estimateNote === '待核对费率'">部分在用显卡的费率尚待核对。</template>
+          <template v-else>批次到期或卡的起始时间不明确时，请重新同步账号余额。</template>
+        </template>
+      </p>
+    </details>
+  </div>
+</template>

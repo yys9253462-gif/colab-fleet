@@ -2,15 +2,17 @@ import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 
-export function useAccountSummary() {
+export function useAccountSummary(refetchInterval: number | false = false) {
   return useQuery({
+    refetchInterval,
     queryKey: ["accounts-summary"],
     queryFn: () => apiFetch<components["schemas"]["AccountListSummary"]>("/api/accounts")
   });
 }
 
-export function usePoolNodes() {
+export function usePoolNodes(refetchInterval: number | false = false) {
   return useQuery({
+    refetchInterval,
     queryKey: ["pool-nodes"],
     queryFn: () => apiFetch<components["schemas"]["ListNodesOutputBody"]>("/api/pool/nodes")
   });

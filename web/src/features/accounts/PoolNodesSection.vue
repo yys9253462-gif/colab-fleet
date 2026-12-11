@@ -10,6 +10,8 @@ import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vu
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCuRate, formatDuration, maskSensitive } from "@/shared/utils/format";
 import { needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
+import NodeAccountPoints from "./NodeAccountPoints.vue";
+import { poolAccountPoints } from "./poolAccountPoints";
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 
@@ -47,8 +49,8 @@ const props = withDefaults(
     enableSshRestart?: boolean;
     batchHeartbeating?: boolean;
     deploymentsByNode?: Record<string, NodeDeploymentBrief[]>;
-    /** 账号余额与当前总燃速（每小时计算单元），用于估算云卡还能运行多久 */
-    accountBudgets?: Record<string, { balance: number; burnPerHour: number }>;
+    accounts: components["schemas"]["AccountOut"][];
+    accountMode?: string;
     updatingMeta?: boolean;
     clearingStopped: boolean;
     accountFilterId?: string | null;
@@ -60,7 +62,6 @@ const props = withDefaults(
     enableSshRestart: true,
     batchHeartbeating: false,
     deploymentsByNode: () => ({}),
-    accountBudgets: () => ({}),
     updatingMeta: false,
     accountFilterId: null,
     accountFilterLabel: ""
@@ -93,6 +94,11 @@ const runtimeTimer = window.setInterval(() => {
   nowMs.value = Date.now();
 }, 30_000);
 onBeforeUnmount(() => window.clearInterval(runtimeTimer));
+
+const points = computed(() => poolAccountPoints(props.accounts, props.nodes, props.accountMode ?? "", nowMs.value));
+function nodePoints(node: PoolNodeOut) {
+  return node.account_id && node.mode === props.accountMode ? points.value.get(node.account_id) : undefined;
+}
 
 function nodeUptimeText(node: PoolNodeOut): string {
   const started = Date.parse(node.created_at);
@@ -134,12 +140,9 @@ function nodeExpiryInfo(node: PoolNodeOut): { text: string; at: string; tone: "o
 /** 账号余额撑不到 24 小时销卡时，额外提示按余额估算的可运行时长。 */
 function nodeBalanceWarning(node: PoolNodeOut): string {
   if (node.source_type === "ssh" || !node.account_id) return "";
-  const budget = props.accountBudgets[node.account_id];
-  if (!budget) return "";
-  const burn = budget.burnPerHour > 0 ? budget.burnPerHour : node.cu_per_hour;
-  if (!(burn > 0)) return "";
-  if (budget.balance <= 0) return "账号余额已耗尽";
-  const balanceMs = (budget.balance / burn) * 3600_000;
+  const budget = nodePoints(node);
+  if (!budget || budget.estimated == null || budget.estimated <= 0 || !budget.rate) return "";
+  const balanceMs = (budget.estimated / budget.rate) * 3600_000;
   const expiry = Date.parse(node.created_at) + CLOUD_MAX_LIFETIME_MS - nowMs.value;
   if (!Number.isFinite(expiry) || balanceMs >= expiry) return "";
   return `账号余额仅够约 ${formatDuration(balanceMs / 1000)}，会早于销卡时间耗尽`;
@@ -422,6 +425,13 @@ function submitEditMeta(): void {
               <div v-if="node.note" class="mt-1 truncate text-[11px] text-nexus-muted/85">
                 备注：{{ node.note }}
               </div>
+              <NodeAccountPoints
+                v-if="node.source_type === 'colab'"
+                :account="nodePoints(node)"
+                :label="node.account_alias"
+                :linked="Boolean(node.account_id)"
+                :simulation="node.mode === 'simulation'"
+              />
               <div
                 v-if="node.status === 'running' || node.status === 'warm'"
                 class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted"
