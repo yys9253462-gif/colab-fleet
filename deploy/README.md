@@ -45,7 +45,7 @@ Nginx 签发或重载失败时，安装器会尝试撤回本次站点改动。�
 在「系统设置 → 常规与关于 → 软件更新」查看新版。官方 VPS 安装和 Windows x64 桌面版支持在面板内安装更新。用菜单安装的 VPS 也可直接执行以下命令。
 
 ```bash
-sudo colab-fleet --upgrade --tag v2.1.7 && sudo colab-fleet --status
+sudo colab-fleet --upgrade --tag v2.1.8 && sudo colab-fleet --status
 ```
 
 升级前会检查抢卡和训练任务，备份程序、配置及数据库。新版无法启动或未通过健康检查时，安装器会尝试恢复旧程序。v2.0.1 及更早的官方 VPS 安装在首次升级后需运行一次 `sudo colab-fleet --enable-panel-updates`。Windows 可退出程序再更换 EXE。手工安装及容器部署沿用原有升级方式。
@@ -81,7 +81,7 @@ PostgreSQL 使用服务原有的 `COLAB_NEXUS_DATABASE_URL`，省略 `--db-path`
 
 ## 从源码构建
 
-在源码根目录执行。构建 v2.1.7 使用 Go 1.26.10、Node.js 24、pnpm 11.25。发行打包还需要 Python 3.11 或更高版本。
+在源码根目录执行。构建 v2.1.8 使用 Go 1.26.10、Node.js 24、pnpm 11.25。发行打包还需要 Python 3.11 或更高版本。
 
 ```bash
 (cd web && pnpm install --frozen-lockfile --ignore-scripts --prefer-offline && pnpm run build)
@@ -94,4 +94,4 @@ CGO_ENABLED=0 go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o
 
 接口变更后先运行 `go run -tags "with_quic,with_utls" ./cmd/colab-nexus openapi --out web/src/shared/api/openapi.json`，再到 `web` 目录执行 `pnpm run gen:api` 和 `pnpm run typecheck`。Go 测试依赖编译好的前端资源。
 
-从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.1.7 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
+从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.1.8 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。

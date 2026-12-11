@@ -83,7 +83,7 @@ grep -Fxq 'NEXUS_WSL_FILE=download|pip|' "$t/output"
 grep -Fxq 'NEXUS_WSL_ACTION=cli-unpack' "$t/output"
 if grep -Eq 'mirror.invalid|example=query' "$t/output"; then echo '软件源下载地址进入进度'; exit 1; fi
 [[ $(tail -n1 "$t/output") == NEXUS_WSL_READY=18082 ]]
-grep -Fxq -- '--install --tag v2.1.7 --mode live --without-cli --port 18080' "$t/actions"
+grep -Fxq -- '--install --tag v2.1.8 --mode live --without-cli --port 18080' "$t/actions"
 run 18080
 [[ $(wc -l < "$t/actions") == 2 ]]
 mv "$t/conf" "$t/original-conf"
