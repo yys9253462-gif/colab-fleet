@@ -107,6 +107,19 @@ type AllocateRequest struct {
 	DialContext    DialFunc
 	CLIBackoffMode string
 	Mode           string
+	OnAttempt      func(AllocationAttempt)
+}
+
+// AllocationAttempt 是分配器对当前出口一次卡型尝试的观察结果。HTTPStatus 为 0 时没有可归属的 HTTP 状态。
+type AllocationAttempt struct {
+	Accelerator     string
+	Position        int
+	Total           int
+	Outcome         string
+	HTTPStatus      int
+	Detail          string
+	NextAccelerator string
+	Remaining       []string
 }
 
 // AllocateResult 为单次成功抢到显卡的运行时结果。

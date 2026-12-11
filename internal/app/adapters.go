@@ -431,6 +431,7 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 		if spec.Label == "" {
 			spec = colab.OfficialGPUSpecs["L4-24GB"]
 		}
+		req.ReportSimulatedAllocation(tier, spec.Label)
 		return &racer.AllocateResult{
 			RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
 			GPUType: spec.Label, VRAMTotalGB: spec.VRAMGB, VerifiedVRAMGB: spec.VRAMGB,
@@ -441,6 +442,7 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 
 	profile, err := b.accountCLI(ctx, req.AccountID)
 	if err != nil {
+		skipCardAttempts(req, racer.AcceleratorPriority(req.GPUPriority), 0, "账号授权准备未完成，未发出显卡申请")
 		return nil, err
 	}
 	var allocated *racer.AllocateResult
@@ -449,6 +451,7 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 	} else {
 		cli, tok, clientErr := b.newColabClientForAccount(ctx, req.AccountID, req.DialContext)
 		if clientErr != nil {
+			skipCardAttempts(req, racer.AcceleratorPriority(req.GPUPriority), 0, "账号连接准备未完成，未发出显卡申请")
 			return nil, clientErr
 		}
 		allocated, err = allocateWithColabClient(ctx, cli, tok, req)
@@ -460,52 +463,38 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 }
 
 func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string, req racer.AllocateRequest) (*racer.AllocateResult, error) {
-	accels := expandAcceleratorPriority(req.GPUPriority)
+	accels := racer.AcceleratorPriority(req.GPUPriority)
 	var (
 		res       *colab.AssignResult
 		chosenNBH string
 		lastErr   error
 	)
-	for _, accel := range accels {
+	for i, accel := range accels {
 		if ctx.Err() != nil {
+			skipCardAttempts(req, accels, i, "当前出口已取消，尚未开始此档申请")
 			return nil, ctx.Err()
 		}
+		attempt := beginCardAttempt(req, accels, i)
 		nbh := colab.GenerateNotebookHash()
 		assignRes, assignErr := cli.Assign(ctx, tok, colab.AssignOptions{
-			NotebookHash: nbh, Variant: "GPU", Accelerator: accel, HighMem: false,
+			NotebookHash: nbh, Variant: "GPU", Accelerator: accel, HighMem: false, Receipt: &attempt.receipt,
 		})
 		if assignErr == nil && assignRes != nil {
 			if assignRes.ReusedExisting {
+				attempt.report("error", "预检返回已有运行时，未创建新实例", false)
 				return nil, errors.New("Google 返回了已经存在的运行时，本次申请没有新建实例。请在账号池同步后查看。")
 			}
 			// 即使同毫秒 ctx 恰好已被其他胜出路取消，也必须返回已拿到的 assignRes 交由上层立刻补释并计入重复释放统计！
+			attempt.allocated(assignRes.Accelerator, "官方创建回执")
 			res, chosenNBH, lastErr = assignRes, nbh, nil
 			break
 		}
-		if errors.Is(assignErr, colab.ErrRuntimeCleanupUnconfirmed) {
-			return nil, assignErr
+		reason, retry := colabAllocationFailure(req, assignErr)
+		attempt.failed(assignErr, retry)
+		if !retry {
+			return nil, reason
 		}
-		if errors.Is(assignErr, context.Canceled) || errors.Is(assignErr, context.DeadlineExceeded) {
-			return nil, assignErr
-		}
-		var apiErr *colab.APIError
-		if errors.As(assignErr, &apiErr) {
-			if apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode == http.StatusPreconditionFailed {
-				return nil, &racer.RateLimitError{StatusCode: apiErr.StatusCode, CooldownSeconds: 90, Message: apiErr.Error()}
-			}
-			if errors.Is(assignErr, colab.ErrGeoRestricted) && !req.IsDirect && req.DialContext != nil {
-				return nil, &racer.ProxyRouteError{Message: apiErr.Error()}
-			}
-			if errors.Is(assignErr, colab.ErrAuth) || errors.Is(assignErr, colab.ErrBillingRestricted) {
-				return nil, assignErr
-			}
-			lastErr = assignErr
-			continue
-		}
-		if !req.IsDirect && req.DialContext != nil {
-			return nil, &racer.ProxyRouteError{Message: assignErr.Error()}
-		}
-		return nil, assignErr
+		lastErr = reason
 	}
 	if res == nil {
 		if lastErr != nil {
@@ -547,6 +536,28 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 	}, nil
 }
 
+// 保留原有换档策略，同时把实际决策交给本次卡型的日志。
+func colabAllocationFailure(req racer.AllocateRequest, err error) (reason error, retry bool) {
+	if errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err, false
+	}
+	proxied := !req.IsDirect && req.DialContext != nil
+	var apiErr *colab.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode == http.StatusPreconditionFailed {
+			return &racer.RateLimitError{StatusCode: apiErr.StatusCode, CooldownSeconds: 90, Message: apiErr.Error()}, false
+		}
+		if errors.Is(err, colab.ErrGeoRestricted) && proxied {
+			return &racer.ProxyRouteError{Message: apiErr.Error()}, false
+		}
+		return err, !errors.Is(err, colab.ErrAuth) && !errors.Is(err, colab.ErrBillingRestricted)
+	}
+	if proxied {
+		return &racer.ProxyRouteError{Message: err.Error()}, false
+	}
+	return err, false
+}
+
 func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) string {
 	device := ""
 	for _, item := range items {
@@ -559,38 +570,6 @@ func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) s
 		device = strings.TrimSpace(item.Accelerator)
 	}
 	return device
-}
-
-// expandAcceleratorPriority 将抢卡优先级列表展开并去重为谷歌标准加速器队列（兼容历史混合写法 A100/H100）。
-func expandAcceleratorPriority(priority []string) []string {
-	seen := make(map[string]struct{}, len(priority)+1)
-	out := make([]string, 0, len(priority)+1)
-	add := func(accel string) {
-		if accel == "" || accel == "NONE" {
-			return
-		}
-		if _, ok := seen[accel]; ok {
-			return
-		}
-		seen[accel] = struct{}{}
-		out = append(out, accel)
-	}
-	for _, raw := range priority {
-		upper := strings.ToUpper(strings.TrimSpace(raw))
-		if upper == "" {
-			continue
-		}
-		if strings.Contains(upper, "A100/H100") || strings.Contains(upper, "H100/A100") {
-			add("H100")
-			add("A100")
-			continue
-		}
-		add(colab.ToAccelerator(raw))
-	}
-	if len(out) == 0 {
-		out = append(out, "G4")
-	}
-	return out
 }
 
 // Release 满足 racer.RuntimeAllocator：释放降级拦截或竞速多余实例。

@@ -18,10 +18,25 @@ type RacerTaskLogs struct {
 	Logs []RacerLogEntry `json:"logs" doc:"该任务已保存的事件，最多 500 条"`
 }
 
+// 仅在任务存活期间共享引擎原有的日志缓冲。读快照受 Service.mu 保护，终态持久化后立即移除。
+type activeTaskLog struct {
+	mode    string
+	entries []RacerLogEntry
+}
+
 func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, error) {
+	id = strings.TrimSpace(id)
+	mode := string(s.effectiveMode(ctx))
+	s.mu.RLock()
+	if run := s.activeLogs[id]; run != nil && run.mode == mode {
+		result := RacerTaskLogs{Logs: append([]RacerLogEntry{}, run.entries...)}
+		s.mu.RUnlock()
+		return result, nil
+	}
+	s.mu.RUnlock()
 	var raw string
 	err := s.store.Reader().QueryRowContext(ctx, "SELECT logs_json FROM racer_tasks WHERE id=? AND mode=?",
-		strings.TrimSpace(id), string(s.effectiveMode(ctx))).Scan(&raw)
+		id, mode).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RacerTaskLogs{}, ErrTaskNotFound
 	}

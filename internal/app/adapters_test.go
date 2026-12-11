@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
 	"io"
 	"net"
 	"net/http"
@@ -67,7 +68,7 @@ func TestExpandAcceleratorPriority(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		got := expandAcceleratorPriority(tc.input)
+		got := racer.AcceleratorPriority(tc.input)
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("用例「%s」不匹配：got=%v want=%v", tc.name, got, tc.want)
 		}

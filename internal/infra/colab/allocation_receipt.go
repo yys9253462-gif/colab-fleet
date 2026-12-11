@@ -1,0 +1,42 @@
+package colab
+
+import (
+	"errors"
+	"net/http"
+)
+
+// AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
+type AllocationReceipt struct {
+	Started    bool
+	HTTPStatus int
+}
+
+func (r *AllocationReceipt) send(client *http.Client, req *http.Request) (*http.Response, error) {
+	if r != nil {
+		r.Started = true
+	}
+	resp, err := client.Do(req)
+	if r != nil && err == nil {
+		r.HTTPStatus = resp.StatusCode
+	}
+	return resp, err
+}
+
+// 官方 CLI 有些分配命令只回传会话，没有给出成功的 HTTP 状态码。
+func (r *AllocationReceipt) observeCLI(err error) {
+	if r == nil || errors.Is(err, errCLINotStarted) {
+		return
+	}
+	r.Started = true
+	var apiErr *APIError
+	switch {
+	case errors.As(err, &apiErr):
+		if apiErr.Method != http.MethodGet {
+			r.HTTPStatus = apiErr.StatusCode
+		}
+	case errors.Is(err, ErrNoCapacity):
+		r.HTTPStatus = http.StatusServiceUnavailable
+	case errors.Is(err, ErrTooManyAssignments):
+		r.HTTPStatus = http.StatusPreconditionFailed
+	}
+}

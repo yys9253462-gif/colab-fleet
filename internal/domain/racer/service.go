@@ -40,6 +40,7 @@ type Service struct {
 
 	mu                  sync.RWMutex
 	activeCancels       map[string]context.CancelFunc
+	activeLogs          map[string]*activeTaskLog
 	recentEvents        []RacerLogEntry
 	recentStarts        map[string]time.Time
 	recentAccountStarts map[string]time.Time
@@ -127,6 +128,7 @@ func NewService(
 		allocator:           allocator,
 		regionProvider:      regionProvider,
 		activeCancels:       make(map[string]context.CancelFunc),
+		activeLogs:          make(map[string]*activeTaskLog),
 		recentEvents:        make([]RacerLogEntry, 0, DefaultReplayBufferSize),
 		recentStarts:        make(map[string]time.Time),
 		recentAccountStarts: make(map[string]time.Time),
@@ -650,6 +652,7 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 func (s *Service) unregisterActiveTask(taskID string) {
 	s.mu.Lock()
 	delete(s.activeCancels, taskID)
+	delete(s.activeLogs, taskID)
 	s.mu.Unlock()
 }
 
@@ -792,6 +795,12 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 		ev.Timestamp = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	}
 	s.mu.Lock()
+	if run := s.activeLogs[ev.TaskID]; run != nil {
+		run.entries = append(run.entries, ev)
+		if len(run.entries) > MaxTaskLogEntries {
+			run.entries = run.entries[len(run.entries)-MaxTaskLogEntries:]
+		}
+	}
 	if len(s.recentEvents) >= DefaultReplayBufferSize {
 		copy(s.recentEvents, s.recentEvents[1:])
 		s.recentEvents[len(s.recentEvents)-1] = ev

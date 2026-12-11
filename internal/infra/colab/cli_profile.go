@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"net/mail"
 	"os"
 	"os/exec"
@@ -84,7 +85,7 @@ var (
 	cliBalance         = regexp.MustCompile(`(?m)^Current balance:\s*([0-9]+(?:\.[0-9]+)?) compute units[ \t]*$`)
 	cliRate            = regexp.MustCompile(`(?m)^Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr[ \t]*$`)
 	cliCount           = regexp.MustCompile(`(?m)^Active assignments:\s*(\d+)[ \t]*$`)
-	cliAssignHTTPError = regexp.MustCompile(`(?m)^(?:colab_cli\.client\.)?ColabRequestError:\s+Failed to issue request (?:GET|POST)\s+https://colab\.research\.google\.com/tun/m/assign(?:\?[a-zA-Z0-9%_=&.\s+-]*)?:\s*(?i:(Too\s+Many\s+Requests|Unauthorized|Forbidden))(?:[ \t]*\(|[ \t]*\r?$)`)
+	cliAssignHTTPError = regexp.MustCompile(`(?m)^(?:colab_cli\.client\.)?ColabRequestError:\s+Failed to issue request (GET|POST)\s+https://colab\.research\.google\.com/tun/m/assign(?:\?[a-zA-Z0-9%_=&.\s+-]*)?:\s*(?i:(Too\s+Many\s+Requests|Unauthorized|Forbidden))(?:[ \t]*\(|[ \t]*\r?$)`)
 	errCLIReply        = errors.New("官方 Colab CLI 未返回可核对的结果")
 	errCLINotStarted   = errors.New("未能启动官方 Colab CLI 进程")
 	errCLISessionReply = fmt.Errorf("%w：无法确认会话列表，请稍后重试", errCLIReply)
@@ -310,10 +311,15 @@ func cliAllocationReply(stderr string) error {
 	}
 	// 401/403/429 由官方 CLI 以 ColabRequestError 抛出，必须核实方法、端点和原因。
 	if match := cliAssignHTTPError.FindStringSubmatch(stderr); match != nil {
-		if strings.EqualFold(strings.Join(strings.Fields(match[1]), " "), "Too Many Requests") {
-			return ErrRateLimit
+		code := http.StatusUnauthorized
+		err := ErrAuth
+		switch strings.ToLower(strings.Join(strings.Fields(match[2]), " ")) {
+		case "too many requests":
+			code, err = http.StatusTooManyRequests, ErrRateLimit
+		case "forbidden":
+			code = http.StatusForbidden
 		}
-		return ErrAuth
+		return &APIError{Method: match[1], StatusCode: code, Err: err, Message: err.Error()}
 	}
 	return nil
 }
@@ -643,6 +649,11 @@ func cliAllocationRejected(err error) bool {
 // AllocateViaProxy 通过官方命令行申请显卡；当传入区域代理拨号函数 dialFn 时，自动拉起短命本机回环代理桥
 // 将官方命令行流量经由代理池指定国家节点发出，支持同账号多国家真并发探测且严格按会话名核验防双扣费。
 func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator string, highMem bool, dialFn DialContextFunc) (*CLIListedSession, error) {
+	return p.AllocateViaProxyWithReceipt(ctx, name, accelerator, highMem, dialFn, nil)
+}
+
+// AllocateViaProxyWithReceipt 仅记录本次 new 的回执，清单、预检或代理诊断不能据此推定分配 HTTP 状态。
+func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, accelerator string, highMem bool, dialFn DialContextFunc, receipt *AllocationReceipt) (*CLIListedSession, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -676,6 +687,7 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 			args = append(args, "--high-mem")
 		}
 		_, attemptErr := p.run(ctx, args...)
+		receipt.observeCLI(attemptErr)
 		if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
 			return nil, attemptErr
 		}
@@ -723,6 +735,7 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 		args = append(args, "--high-mem")
 	}
 	_, attemptErr := p.runWithEnv(ctx, proxyEnv, args...)
+	receipt.observeCLI(attemptErr)
 	// 先关闭并等待全部转发协程，确保判断涵盖本次 CLI 的所有连接。
 	_ = bridge.Close()
 	if errors.Is(attemptErr, errCLINotStarted) {

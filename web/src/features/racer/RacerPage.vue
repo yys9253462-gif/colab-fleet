@@ -529,8 +529,9 @@ function describeTask(t?: RacerTaskOut | null): string {
 }
 const activeTerminalSummary = computed(() => describeTask(activeRunningTask.value));
 const selectedTask = computed(() => tasks.value.find((task) => task.id === selectedTaskId.value));
-// 列表保留普通历史的最后 12 条。只有用户选中了可能被截短的记录才读取详情。
-const historyKey = computed(() => selectedTask.value && (selectedTask.value.logs?.length ?? 0) >= 12
+// 运行中的细节可能早于 SSE 回放窗口，已结束任务的列表摘要最多 12 条。
+const selectedTaskActive = computed(() => selectedTask.value?.status === "running" || selectedTask.value?.status === "pending");
+const historyKey = computed(() => selectedTask.value && (selectedTaskActive.value || (selectedTask.value.logs?.length ?? 0) >= 12)
   ? selectedTask.value.id : "");
 const taskLogsQuery = useQuery({
   queryKey: computed(() => ["racer-task-logs", historyKey.value, selectedTask.value?.mode, selectedTask.value?.status]),
@@ -538,8 +539,11 @@ const taskLogsQuery = useQuery({
   queryFn: ({ queryKey, signal }) => apiFetch<components["schemas"]["RacerTaskLogs"]>(
     `/api/racer/tasks/${encodeURIComponent(String(queryKey[1]))}/logs`, { signal }
   ),
-  staleTime: 60_000,
+  staleTime: computed(() => selectedTaskActive.value ? 0 : 60_000),
 });
+function refreshActiveTaskLogs(): void {
+  if (selectedTaskActive.value) void taskLogsQuery.refetch({ cancelRefetch: false });
+}
 const taskListWithHistory = computed(() => {
   const full = taskLogsQuery.data.value?.logs;
   if (!full || !historyKey.value) return tasks.value;
@@ -1197,6 +1201,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :clearing="clearHistoryMutation.isPending.value"
             :clear-token="terminalClearToken"
             @task-event="handleStreamEvent"
+            @stream-ready="refreshActiveTaskLogs"
             @show-all="selectedTaskId = null"
             @clear-events="clearHistoryMutation.mutate({ clear_events: true, clear_finished_tasks: false })"
           />

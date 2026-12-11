@@ -27,6 +27,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "task-event", entry: RacerLogEntry): void;
+  (e: "stream-ready"): void;
   (e: "clear-events"): void;
   (e: "show-all"): void;
 }>();
@@ -47,9 +48,26 @@ interface DisplayLogLine {
 const liveLines = ref<DisplayLogLine[]>([]);
 let nextInsertOrder = 1;
 const filterKeyword = ref("");
-type OutcomeFilter = "pending" | "capacity";
+const outcomeLabels = {
+  pending: "待核对",
+  capacity: "无库存",
+  allocated: "分配成功",
+  skipped: "未执行"
+} as const;
+type OutcomeFilter = keyof typeof outcomeLabels;
+const cardEventLabels: Record<string, string | undefined> = {
+  gpu_attempt: "开始尝试",
+  gpu_no_capacity: outcomeLabels.capacity,
+  gpu_receipt: outcomeLabels.allocated,
+  gpu_error: "申请异常",
+  gpu_skipped: outcomeLabels.skipped
+};
 const outcomeFilter = ref<OutcomeFilter | null>(null);
-watch(() => props.taskId, () => { outcomeFilter.value = null; });
+const selectedRegion = ref("");
+watch(() => props.taskId, () => {
+  outcomeFilter.value = null;
+  selectedRegion.value = "";
+});
 const autoScroll = ref(true);
 const logViewport = ref<HTMLElement | null>(null);
 const nowTick = ref(Date.now());
@@ -132,6 +150,7 @@ const stream = useEventStream<Partial<RacerLogEntry>>({
     }
     const data = env.data;
     if (!data || typeof data !== "object") return;
+    if (env.event === "ready") emit("stream-ready");
     pushLine(data, env.event === "ready" ? "stream_ready" : "probe");
     if (env.event === "racer" && typeof data.message === "string") {
       emit("task-event", {
@@ -163,15 +182,28 @@ const scopedLines = computed(() => {
   return sorted.slice(props.taskId ? -500 : -400);
 });
 
+const regionOptions = computed(() => Array.from(new Set(scopedLines.value.flatMap(line =>
+  line.region && cardEventLabels[line.type] ? [line.region] : []
+))));
+watch(regionOptions, regions => {
+  if (regions.length < 2 || !regions.includes(selectedRegion.value)) selectedRegion.value = "";
+});
+const regionLines = computed(() => selectedRegion.value
+  ? scopedLines.value.filter(line => line.region === selectedRegion.value)
+  : scopedLines.value);
+
 function outcomeOf(line: DisplayLogLine): OutcomeFilter | null {
+  if (line.type === "gpu_receipt") return "allocated";
+  if (line.type === "gpu_skipped") return "skipped";
+  if (line.type === "gpu_no_capacity") return "capacity";
   if (line.type === "release_unconfirmed") return "pending";
   if (line.type === "no_capacity" || (line.type === "probe_error" && /无空闲|没有空闲|无库存|暂无库存/.test(line.message))) return "capacity";
   return null;
 }
 
 const outcomes = computed(() => {
-  const counts = { pending: 0, capacity: 0 };
-  for (const line of scopedLines.value) {
+  const counts = { pending: 0, capacity: 0, allocated: 0, skipped: 0 };
+  for (const line of regionLines.value) {
     const outcome = outcomeOf(line);
     if (outcome) counts[outcome]++;
   }
@@ -187,15 +219,14 @@ function toggleOutcome(value: OutcomeFilter): void {
 }
 
 const visibleLines = computed(() => {
-  const kw = filterKeyword.value.trim().toLowerCase();
-  const scoped = outcomeFilter.value ? scopedLines.value.filter(line => outcomeOf(line) === outcomeFilter.value) : scopedLines.value;
-  if (!kw) return scoped;
-  return scoped.filter(
-    (line) =>
-      line.message.toLowerCase().includes(kw) ||
-      (line.region && line.region.toLowerCase().includes(kw)) ||
-      line.type.toLowerCase().includes(kw)
-  );
+  const search = filterKeyword.value.trim().toLowerCase();
+  const scoped = outcomeFilter.value ? regionLines.value.filter(line => outcomeOf(line) === outcomeFilter.value) : regionLines.value;
+  if (!search) return scoped;
+  const terms = search.split(/\s+/);
+  return scoped.filter(line => {
+    const text = [line.region, line.message, line.type, cardEventLabels[line.type]].join(" ").toLowerCase();
+    return terms.every(term => text.includes(term));
+  });
 });
 
 watch(
@@ -249,19 +280,22 @@ const streamBadge = computed(() => {
 
 function lineMeta(type: string): { textClass: string; dotClass: string } {
   const t = type.toLowerCase();
-  if (t.includes("won") || t.includes("winner") || t.includes("success") || t.includes("ready")) {
+  if (t === "gpu_receipt" || t.includes("won") || t.includes("winner") || t.includes("success") || t.includes("ready")) {
     return { textClass: "text-emerald-300", dotClass: "bg-emerald-400" };
   }
   if (t.includes("error") || t.includes("fail") || t.includes("reject") || t.includes("unconfirmed")) {
     return { textClass: "text-rose-300", dotClass: "bg-rose-400" };
   }
-  if (t.includes("hint")) {
+  if (t === "gpu_no_capacity" || t.includes("hint")) {
     return { textClass: "text-amber-200 font-medium", dotClass: "bg-amber-400" };
   }
   if (t.includes("warn") || t.includes("cooldown") || t.includes("rate_limited") || t.includes("stop") || t.includes("cancel") || t.includes("tripped")) {
     return { textClass: "text-amber-200", dotClass: "bg-amber-400" };
   }
-  if (t.includes("started")) {
+  if (t === "gpu_skipped") {
+    return { textClass: "text-slate-400", dotClass: "bg-slate-500" };
+  }
+  if (t === "gpu_attempt" || t.includes("started")) {
     return { textClass: "text-sky-300 font-medium", dotClass: "bg-sky-400" };
   }
   return { textClass: "text-slate-200", dotClass: "bg-slate-500" };
@@ -361,7 +395,7 @@ watch(
         <input
           v-model="filterKeyword"
           type="text"
-          placeholder="过滤日志关键词、账号别名、国家代码或事件类型..."
+          placeholder="过滤日志，如「韩国 T4」"
           class="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 py-1.5 pl-8 pr-7 text-xs text-slate-100 placeholder:text-slate-400 transition focus:border-sky-400/80 focus:outline-none focus:ring-2 focus:ring-sky-500/20 dark:border-slate-800 dark:bg-slate-950/90 dark:text-slate-200 dark:placeholder:text-slate-500"
         />
         <button
@@ -381,15 +415,20 @@ watch(
       </div>
     </div>
 
-    <div v-if="outcomes.pending || outcomes.capacity" role="group" aria-label="按申请结果筛选当前日志"
+    <div v-if="regionOptions.length > 1 || Object.values(outcomes).some(Boolean)" role="group" aria-label="按出口和申请结果筛选当前日志"
       class="flex flex-wrap items-center gap-2 border-b border-slate-800 px-3.5 py-2 text-xs">
-      <span class="text-slate-400">按结果筛选</span>
-      <button v-if="outcomes.pending" type="button" :aria-pressed="outcomeFilter === 'pending'"
-        class="rounded-md border border-amber-400/40 px-2 py-1 text-amber-200 aria-pressed:bg-amber-400/25"
-        @click="toggleOutcome('pending')">待核对 {{ outcomes.pending }} 条</button>
-      <button v-if="outcomes.capacity" type="button" :aria-pressed="outcomeFilter === 'capacity'"
-        class="rounded-md border border-slate-500 px-2 py-1 text-slate-200 aria-pressed:bg-slate-600"
-        @click="toggleOutcome('capacity')">无库存 {{ outcomes.capacity }} 条</button>
+      <select v-if="regionOptions.length > 1" v-model="selectedRegion" aria-label="按出口筛选日志"
+        class="max-w-full rounded-md border border-slate-500 bg-slate-900 px-2 py-1 text-slate-200">
+        <option value="">全部出口</option>
+        <option v-for="region in regionOptions" :key="region" :value="region">{{ region }}</option>
+      </select>
+      <span v-if="Object.values(outcomes).some(Boolean)" class="text-slate-400">按结果筛选</span>
+      <template v-for="(label, key) in outcomeLabels" :key="key">
+        <button v-if="outcomes[key]" type="button" :aria-pressed="outcomeFilter === key"
+          class="rounded-md border px-2 py-1"
+          :class="key === 'pending' ? 'border-amber-400/40 text-amber-200 aria-pressed:bg-amber-400/25' : 'border-slate-500 text-slate-200 aria-pressed:bg-slate-600'"
+          @click="toggleOutcome(key)">{{ label }} {{ outcomes[key] }} 条</button>
+      </template>
     </div>
 
     <!-- 日志滚动视口 -->
@@ -422,7 +461,7 @@ watch(
       <div
         v-for="line in visibleLines"
         :key="line.uid"
-        class="group flex items-start gap-2 rounded-md px-1.5 py-0.5 transition hover:bg-slate-900/75"
+        class="group flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-md px-1.5 py-0.5 transition hover:bg-slate-900/75 sm:flex-nowrap"
       >
         <span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full" :class="lineMeta(line.type).dotClass" />
         <span class="shrink-0 select-none text-[11px] text-slate-400 num-tabular dark:text-slate-500">[{{ shortClock(line.timestamp) }}]</span>
@@ -432,7 +471,10 @@ watch(
         >
           {{ line.region }}
         </span>
-        <span class="min-w-0 break-words" :class="lineMeta(line.type).textClass">
+        <span v-if="cardEventLabels[line.type]" class="shrink-0 text-[11px] font-semibold" :class="lineMeta(line.type).textClass">
+          <span v-if="line.attempt" class="font-normal text-slate-400">第 {{ line.attempt }} 轮 · </span>{{ cardEventLabels[line.type] }}
+        </span>
+        <span class="min-w-0 basis-full [overflow-wrap:anywhere] sm:basis-auto" :class="lineMeta(line.type).textClass">
           {{ cleanLogMessage(line.message) }}
         </span>
       </div>

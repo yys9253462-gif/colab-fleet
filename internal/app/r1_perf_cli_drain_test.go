@@ -74,6 +74,11 @@ func runAppCLIFixture(args []string) int {
 		}
 		modeBytes, _ := os.ReadFile(filepath.Join(dir, "fixture-new-mode"))
 		switch strings.TrimSpace(string(modeBytes)) {
+		case "empty-g4":
+			if args[6] == "G4" {
+				fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating G4. capacity temporarily unavailable.")
+				return 1
+			}
 		case "timeout-first":
 			if args[6] == "G4" {
 				fmt.Fprintln(os.Stderr, "[colab] Allocation request for G4 GPU timed out (timeout=45). Run colab sessions to check.")

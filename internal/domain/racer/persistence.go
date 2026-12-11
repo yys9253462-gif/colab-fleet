@@ -401,6 +401,7 @@ func (defaultSimulationAllocator) Allocate(_ context.Context, req AllocateReques
 		vram, rate = 16.0, 1.96
 	}
 	rtID := "sim-rt-" + uuid.NewString()[:8]
+	req.ReportSimulatedAllocation(gpu, gpu)
 	return &AllocateResult{
 		RuntimeID:       rtID,
 		AccountID:       req.AccountID,

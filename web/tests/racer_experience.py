@@ -278,6 +278,103 @@ class RacerBrowserTest(unittest.TestCase):
                 finally:
                     context.close()
 
+    def test_card_receipts_and_skipped_routes_live_and_history(self):
+        task = history_item("route-detail", "出口逐卡回放", "succeeded", "开始申请", "probe")
+        sequence = [
+            ("gpu_attempt", "新加坡", "A5 申请 G4"),
+            ("gpu_no_capacity", "新加坡", "A5 申请 G4 无库存（HTTP 503），下一张尝试 L4"),
+            ("gpu_attempt", "新加坡", "A5 申请 L4"),
+            ("gpu_receipt", "新加坡", "A5 申请 L4 获得分配（HTTP 200）"),
+            ("winner_locked", "新加坡", "A5 锁定 L4-24GB"),
+            ("gpu_skipped", "新加坡", "A5 同出口已有显卡胜出，跳过 T4"),
+            ("gpu_skipped", "韩国", "A5 新加坡出口已胜出，跳过 G4"),
+            ("gpu_skipped", "韩国", "A5 新加坡出口已胜出，跳过 L4"),
+            ("gpu_skipped", "韩国", "A5 新加坡出口已胜出，跳过 T4"),
+        ]
+        events = [dict(task["logs"][0], seq=i, type=kind, region=region, message=msg)
+                  for i, (kind, region, msg) in enumerate(sequence, 1)]
+        with simulation(BINARY) as (origin, password, browser, _, _, data):
+            fixture_sql(data, "INSERT INTO racer_tasks(id,name,status,mode,created_at,logs_json) VALUES(?,?,?,?,?,?)",
+                        (task["id"], task["name"], task["status"], task["mode"], task["created_at"], json.dumps(events)))
+            for width in (1440, 390):
+                for live in (True, False):
+                    with self.subTest(width=width, source="实时" if live else "历史"):
+                        context = login(browser, width, origin, password)
+                        try:
+                            page = context.new_page()
+                            errors = []
+                            page.on("pageerror", lambda exc: errors.append(str(exc)))
+                            if live:
+                                # 空列表避免静态历史混入；通过真实 EventSource 接收本地合成的回执。
+                                page.route("**/api/racer/tasks?*", lambda r: r.fulfill(json={
+                                    "items": [], "running_count": 0, "total": 0, "won_count": 0}))
+                            # 完整实时事件或与历史重叠的重播。重复的同一事件都只应计一次。
+                            streamed = [events[1], events[0], *events[2:], events[1]] if live else [events[1]]
+                            stream = "".join("event: racer\ndata: " + json.dumps(e) + "\n\n" for e in streamed)
+                            page.route("**/api/racer/stream?*", lambda r: r.fulfill(
+                                content_type="text/event-stream", body=stream))
+                            page.goto(origin + "/#/racer")
+                            if not live:
+                                page.get_by_text(task["name"], exact=True).last.click()
+                            expect(page.get_by_text(events[1]["message"], exact=True)).to_be_visible(timeout=3000)
+                            unavailable = page.get_by_role("button", name="无库存 1 条", exact=True)
+                            expect(unavailable).to_be_visible(timeout=1000)
+                            unavailable.click()
+                            expect(page.get_by_text(events[1]["message"], exact=True)).to_be_visible()
+                            expect(page.get_by_text(events[3]["message"], exact=True)).to_have_count(0)
+                            allocated = page.get_by_role("button", name="分配成功 1 条", exact=True)
+                            allocated.click()
+                            expect(page.get_by_text(events[3]["message"], exact=True)).to_be_visible()
+                            expect(page.get_by_text(events[4]["message"], exact=True)).to_have_count(0)
+                            skipped = page.get_by_role("button", name="未执行 4 条", exact=True)
+                            skipped.click()
+                            search = page.get_by_placeholder(re.compile("过滤日志"))
+                            search.fill("韩国 T4")
+                            expect(page.get_by_text(events[-1]["message"], exact=True)).to_be_visible()
+                            expect(page.get_by_text(events[5]["message"], exact=True)).to_have_count(0)
+                            expect(page.get_by_text(events[-2]["message"], exact=True)).to_have_count(0)
+                            search.fill("")
+                            by_region = page.get_by_label("按出口筛选日志")
+                            by_region.select_option("韩国")
+                            expect(page.get_by_role("button", name="未执行 3 条", exact=True)).to_be_visible()
+                            expect(allocated).to_have_count(0)
+                            expect(page.get_by_text(events[5]["message"], exact=True)).to_have_count(0)
+                            by_region.select_option("")
+                            skipped.click()
+                            rendered = page.locator("div.group > span:last-child").all_text_contents()
+                            messages = [e["message"] for e in events]
+                            self.assertEqual([m.strip() for m in rendered if m.strip() in messages], messages)
+                            row = page.get_by_text(events[-1]["message"], exact=True).locator("..")
+                            self.assertTrue(row.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+                            self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                            self.assertEqual(errors, [])
+                        finally:
+                            context.close()
+
+    def test_active_log_selection_and_stream_reconnect_fetch_details(self):
+        task = history_item("active-detail", "运行中的验收任务", "running", "已启动", "task_started")
+        # 列表只有开始记录；模拟超出 SSE 回放窗口的两份回执。
+        def receipt(seq):
+            return dict(task["logs"][0], seq=seq, type="gpu_no_capacity", message=f"第 {seq} 个旧回执")
+
+        with simulation(BINARY) as (origin, password, browser, _, _, _):
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                full = [*task["logs"], receipt(2)]
+                page.route("**/api/racer/tasks?*", lambda r: r.fulfill(json={
+                    "items": [task], "running_count": 1, "total": 1, "won_count": 0}))
+                page.route("**/api/racer/tasks/active-detail/logs", lambda r: r.fulfill(json={"logs": full}))
+                page.goto(origin + "/#/racer")
+                page.get_by_text(task["name"], exact=True).last.click()
+                expect(page.get_by_text(full[-1]["message"], exact=True)).to_be_visible(timeout=2000)
+                full.append(receipt(33))
+                page.get_by_role("button", name="重连", exact=True).click()
+                expect(page.get_by_text(full[-1]["message"], exact=True)).to_be_visible(timeout=2000)
+                expect(page.get_by_role("button", name="无库存 2 条", exact=True)).to_be_visible()
+            finally:
+                context.close()
+
     def test_cleanup_and_capacity_filters(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, data):
             task = history_item("test-routes", "地区结果", "failed", "本次 CLI 会话待核对", "release_unconfirmed")

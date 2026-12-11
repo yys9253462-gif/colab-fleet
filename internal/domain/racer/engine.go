@@ -26,9 +26,11 @@ type candidateAccount struct {
 }
 
 type probeOutcome struct {
-	target DispatchTarget
-	res    *AllocateResult
-	err    error
+	target           DispatchTarget
+	res              *AllocateResult
+	err              error
+	step             *AllocationAttempt
+	detailedCapacity bool
 }
 
 type winnerEntry struct {
@@ -38,6 +40,10 @@ type winnerEntry struct {
 
 func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartRacerRequest, regionCodes []string, actor, mode string) {
 	defer s.unregisterActiveTask(taskID)
+	runLog := &activeTaskLog{mode: mode}
+	s.mu.Lock()
+	s.activeLogs[taskID] = runLog
+	s.mu.Unlock()
 
 	dPool := newDialerPool()
 	defer dPool.closeAll()
@@ -46,6 +52,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	if len(priorities) == 0 {
 		priorities = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
 	}
+	cards := AcceleratorPriority(priorities)
 	untilSuccess := req.MaxAttempts == 0
 	interval := time.Duration(req.IntervalSeconds * float64(time.Second))
 	// 实机 live 模式强制轮询间隔不低于 1 秒以防高频探测触发谷歌风控封号；仅演练模式允许下探至 50ms 加速演示与单测。
@@ -77,7 +84,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 
 	var (
-		logs               []RacerLogEntry
 		cancelledPeers     int
 		releasedDuplicates int
 		downgradeRejects   int
@@ -86,15 +92,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		regionCursor       = 0
 	)
 
-	appendLog := func(entry RacerLogEntry) {
-		logs = append(logs, entry)
-		if len(logs) > MaxTaskLogEntries {
-			logs = logs[len(logs)-MaxTaskLogEntries:]
-		}
-	}
-
 	emitWithCtx := func(pubCtx context.Context, evType, msg, accID, nodeID, region string, attempt int) {
-		entry := s.publishEvent(pubCtx, RacerLogEntry{
+		s.publishEvent(pubCtx, RacerLogEntry{
 			Type:      evType,
 			TaskID:    taskID,
 			AccountID: accID,
@@ -103,7 +102,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			Attempt:   attempt,
 			Message:   msg,
 		})
-		appendLog(entry)
 	}
 	emit := func(evType, msg, accID, nodeID, region string, attempt int) {
 		emitWithCtx(taskCtx, evType, msg, accID, nodeID, region, attempt)
@@ -134,7 +132,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		fmt.Sprintf("启动多账号并发抢卡任务「%s」（模式：%s，显卡优先级：%s%s，多区域：%s）",
 			req.Name, modeText, strings.Join(priorities, " > "), minVRAMPart, multiRegionText),
 		"", "", "", 0)
-	s.persistTaskState(context.Background(), taskID, "running", logs, nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, "")
+	s.persistTaskState(context.Background(), taskID, "running", runLog.entries, nil, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, "")
 
 	var winner *winnerEntry
 	attempt := 0
@@ -266,6 +264,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				defer wg.Done()
 				dial, dialErr := dPool.acquireDial(roundCtx, tg.Candidate)
 				if dialErr != nil {
+					reason := "出口连接未就绪，尚未发起申请"
+					if roundCtx.Err() != nil {
+						reason = "出口连接时本轮已取消，尚未发起申请"
+					}
+					outcomeCh <- probeOutcome{target: tg, step: &AllocationAttempt{
+						Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: reason,
+					}}
 					outcomeCh <- probeOutcome{target: tg, err: dialErr}
 					return
 				}
@@ -279,6 +284,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					CLIBackoffMode: req.CLIBackoffMode,
 					Mode:           mode,
 				}
+				// 逐卡回执与最终结果共用通道，只有调度协程写日志；同一出口的序号和先后次序保持一致。
+				detailedCapacity := false
+				allocReq.OnAttempt = func(step AllocationAttempt) {
+					detailedCapacity = step.Outcome == "no_capacity"
+					outcomeCh <- probeOutcome{target: tg, step: &step}
+				}
 				if tg.Slot != nil {
 					allocReq.RegionCode = tg.Slot.RegionCode
 					allocReq.RegionLabel = tg.Slot.DisplayLabel()
@@ -289,7 +300,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					allocReq.DialContext = dial
 				}
 				res, err := s.allocator.Allocate(roundCtx, allocReq)
-				outcomeCh <- probeOutcome{target: tg, res: res, err: err}
+				outcomeCh <- probeOutcome{target: tg, res: res, err: err, detailedCapacity: detailedCapacity}
 			}(target)
 		}
 
@@ -314,6 +325,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 		for remaining > 0 {
 			out := <-outcomeCh
+			if out.step != nil {
+				logAllocationAttempt(emitFinal, out.target, attempt, *out.step)
+				continue
+			}
 			remaining--
 
 			regionLabel := ""
@@ -415,9 +430,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					launchNextCLIRegion(out.target.Account.id)
 					continue
 				}
-				emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
-					out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
-					out.target.Account.id, "", regionLabel, attempt)
+				if !out.detailedCapacity || !isNoCapacityErr(out.err) {
+					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
+						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
+						out.target.Account.id, "", regionLabel, attempt)
+				}
 				if isNoCapacityErr(out.err) {
 					launchNextCLIRegion(out.target.Account.id)
 				}
@@ -485,6 +502,25 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		wg.Wait()
 		roundCancel()
 		cancelPending = nil
+
+		// 已交给分配器的出口由各自的观察回调报告；只有仍在队列的出口可确认为从未启动。
+		for _, account := range eligible {
+			for _, target := range queued[account.id] {
+				reason := "上一出口未满足继续派发的条件，本轮未启动此出口"
+				switch {
+				case len(qualified) > 0:
+					reason = "已有符合条件的显卡，本轮未启动此出口"
+				case cleanupWarning != "":
+					reason = "云端申请或释放仍待核对，本轮未启动此出口"
+				case taskCtx.Err() != nil:
+					reason = "任务已停止，本轮未启动此出口"
+				}
+				logSkippedCards(emitFinal, target, attempt, cards, 1, len(cards), reason)
+			}
+		}
+		if len(qualified) > 0 && multiRegionActive {
+			logUnscheduledWinnerExits(emitFinal, attempt, eligible, slots, targets, cards, regionCodes)
+		}
 
 		for accID, allNoCap := range roundNoCapacity {
 			if !allNoCap {
@@ -575,7 +611,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		emitFinal("task_failed", fmt.Sprintf("抢卡任务「%s」完成 %d 轮探测后暂未抢到达标显卡", req.Name, attempt), "", "", "", attempt)
 	}
 
-	s.persistTaskState(context.Background(), taskID, finalStatus, logs, winner, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, nowISO)
+	s.persistTaskState(context.Background(), taskID, finalStatus, runLog.entries, winner, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, nowISO)
 	if mode == string(core.ModeLive) && len(probedAccounts) > 0 {
 		s.mu.RLock()
 		hook := s.onTaskFinished

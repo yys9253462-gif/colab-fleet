@@ -149,9 +149,18 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 	if req.DialContext != nil && !req.IsDirect {
 		dialFn = colab.DialContextFunc(req.DialContext)
 	}
-	for _, accel := range expandAcceleratorPriority(req.GPUPriority) {
+	accels := racer.AcceleratorPriority(req.GPUPriority)
+	for i, accel := range accels {
+		if err := ctx.Err(); err != nil {
+			skipCardAttempts(req, accels, i, "当前出口已取消，尚未开始此档申请")
+			return nil, err
+		}
+		attempt := beginCardAttempt(req, accels, i)
 		name := "nexus-" + uuid.NewString()
-		session, err := cli.AllocateViaProxy(ctx, name, accel, false, dialFn)
+		session, err := cli.AllocateViaProxyWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
+		if err != nil {
+			attempt.failed(err, errors.Is(err, colab.ErrNoCapacity))
+		}
 		if errors.Is(err, colab.ErrNoCapacity) {
 			continue
 		}
@@ -168,6 +177,7 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 		if err != nil {
 			return nil, err
 		}
+		attempt.allocated(session.Accelerator, "官方 CLI 会话")
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
 		spec = allocationHardwareSpec(spec)
 		return &racer.AllocateResult{

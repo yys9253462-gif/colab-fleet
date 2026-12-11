@@ -109,6 +109,7 @@ type ListedAssignment struct {
 
 // AssignOptions 描述一次 /tun/m/assign 显卡分配请求参数。
 type AssignOptions struct {
+	Receipt      *AllocationReceipt
 	NotebookHash string
 	Variant      string
 	Accelerator  string
@@ -300,7 +301,7 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	headers := map[string]string{
 		HeaderColabXSRFToken: xsrfToken,
 	}
-	postRaw, err := c.doTunnelRequest(ctx, http.MethodPost, "/tun/m/assign", query, headers, accessToken)
+	postRaw, err := c.doTunnelRequestWithReceipt(ctx, http.MethodPost, "/tun/m/assign", query, headers, accessToken, opts.Receipt)
 	if err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode != http.StatusBadGateway && apiErr.StatusCode != http.StatusGatewayTimeout {
@@ -374,6 +375,10 @@ func (c *Client) doTunnelRequest(
 	extraHeaders map[string]string,
 	accessToken string,
 ) ([]byte, error) {
+	return c.doTunnelRequestWithReceipt(ctx, method, path, query, extraHeaders, accessToken, nil)
+}
+
+func (c *Client) doTunnelRequestWithReceipt(ctx context.Context, method, path string, query url.Values, extraHeaders map[string]string, accessToken string, receipt *AllocationReceipt) ([]byte, error) {
 	tok := strings.TrimSpace(accessToken)
 	if tok == "" {
 		return nil, ErrAuth
@@ -412,7 +417,7 @@ func (c *Client) doTunnelRequest(
 		req.Header.Set(k, v)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := receipt.send(c.httpClient, req)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			return nil, fmt.Errorf("调用谷歌隧道接口 %s %s 已取消: %w", method, path, context.Canceled)

@@ -49,6 +49,10 @@ var publicResourceSegment = regexp.MustCompile(`^[[:alnum:]_][[:alnum:]_.-]*$`)
 var ErrRuntimeCleanupUnconfirmed = errors.New("本次云端运行时的分配或释放结果尚未确认")
 
 func (c *Client) publicRequest(ctx context.Context, method, path string, query url.Values, token string, payload, destination any) error {
+	return c.publicRequestWithReceipt(ctx, method, path, query, token, payload, destination, nil)
+}
+
+func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path string, query url.Values, token string, payload, destination any, receipt *AllocationReceipt) error {
 	if strings.TrimSpace(token) == "" {
 		return ErrAuth
 	}
@@ -73,7 +77,7 @@ func (c *Client) publicRequest(ctx context.Context, method, path string, query u
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.httpClient.Do(req)
+	resp, err := receipt.send(c.httpClient, req)
 	if err != nil {
 		return fmt.Errorf("Colab REST %s %s: %w", method, path, err)
 	}
@@ -198,6 +202,16 @@ func (c *Client) GetAssignment(ctx context.Context, token, id string) (*ListedAs
 
 func (c *Client) UsesPublicAPI() bool { return c.publicV1Beta }
 
+// RuntimeOperationError 保留后台操作的 RPC 状态码，与创建请求的 HTTP 响应分开记录。
+type RuntimeOperationError struct {
+	Code    int
+	Message string
+}
+
+func (e *RuntimeOperationError) Error() string {
+	return fmt.Sprintf("Colab 创建失败 (Google RPC %d): %s", e.Code, e.Message)
+}
+
 func (c *Client) publicAssign(ctx context.Context, token string, options AssignOptions) (*AssignResult, error) {
 	spec := publicRuntimeSpec{Variant: "VARIANT_GPU", Accelerator: ToAccelerator(options.Accelerator), Shape: "SHAPE_STANDARD"}
 	if options.HighMem {
@@ -225,7 +239,7 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 	id := "nexus-" + uuid.NewString()
 	query := url.Values{"runtimeId": {id}, "requestId": {uuid.NewString()}}
 	var op publicOperation
-	if err := c.publicRequest(ctx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op); err != nil {
+	if err := c.publicRequestWithReceipt(ctx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op, options.Receipt); err != nil {
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode < 500 {
 			return nil, err
@@ -237,7 +251,7 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 		return nil, c.abandonPublicCreate(token, id, op, err)
 	}
 	if op.Error != nil {
-		return nil, fmt.Errorf("Colab 创建失败 (Google RPC %d): %s", op.Error.Code, RedactSecrets(op.Error.Message))
+		return nil, &RuntimeOperationError{Code: op.Error.Code, Message: RedactSecrets(op.Error.Message)}
 	}
 	var runtime publicRuntime
 	if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+id, nil, token, nil, &runtime); err != nil {
