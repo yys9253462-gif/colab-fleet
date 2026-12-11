@@ -4,7 +4,6 @@ package proxies
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -18,6 +17,10 @@ import (
 
 // ListNodes 按条件筛选查询全量脱敏代理节点列表。
 func (s *Service) ListNodes(ctx context.Context, filter NodeFilter) ([]NodeOut, error) {
+	return listNodes(ctx, s.store.Reader(), filter)
+}
+
+func listNodes(ctx context.Context, reader subscriptionReader, filter NodeFilter) ([]NodeOut, error) {
 	where := []string{"1=1"}
 	args := []any{}
 	if id := strings.TrimSpace(filter.SubscriptionID); id != "" {
@@ -53,7 +56,7 @@ func (s *Service) ListNodes(ctx context.Context, filter NodeFilter) ([]NodeOut, 
 			name ASC
 	`, strings.Join(where, " AND "))
 
-	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
+	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("查询代理节点列表失败: %w", err)
 	}
@@ -70,81 +73,56 @@ func (s *Service) ListNodes(ctx context.Context, filter NodeFilter) ([]NodeOut, 
 	return out, rows.Err()
 }
 
-// UpdateNode 切换单个代理节点启用状态或更新展示名称（改名时同步重算地区四字段并刷新所属订阅地区数）。
+// UpdateNode 在写事务内读取当前节点，仅更改显式提交的不同字段。
 func (s *Service) UpdateNode(ctx context.Context, nodeID string, input UpdateNodeInput, actor string) (*NodeOut, error) {
-	cleanID := strings.TrimSpace(nodeID)
-	var (
-		subID, curName, curRegionCode, curRegionLabel, curRegionFlag string
-		curEnabled, curRecommended                                   int
-	)
-	err := s.store.SQL.QueryRowContext(ctx, `
-		SELECT subscription_id, name, enabled, region_code, region_label, region_flag, colab_recommended
-		FROM proxy_nodes WHERE id = ?
-	`, cleanID).Scan(&subID, &curName, &curEnabled, &curRegionCode, &curRegionLabel, &curRegionFlag, &curRecommended)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w：指定的代理节点不存在", ErrNotFound)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	newName := curName
-	newRegionCode := curRegionCode
-	newRegionLabel := curRegionLabel
-	newRegionFlag := curRegionFlag
-	newRecommended := curRecommended
-	nameChanged := false
+	id := strings.TrimSpace(nodeID)
+	var name string
 	if input.Name != nil {
-		trimmed := strings.TrimSpace(*input.Name)
-		if trimmed == "" {
+		name = strings.TrimSpace(*input.Name)
+		if name == "" {
 			return nil, fmt.Errorf("%w：节点名称不能为空", ErrInvalidInput)
 		}
-		if trimmed != curName {
-			nameChanged = true
-			newName = trimmed
-			meta := proxycore.DetectRegion(newName)
-			newRegionCode = meta.Code
-			newRegionLabel = meta.Label
-			newRegionFlag = meta.Flag
-			if meta.ColabRecommended {
-				newRecommended = 1
-			} else {
-				newRecommended = 0
-			}
-		}
 	}
-	newEnabled := curEnabled
-	// 未传入 enabled 时写 NULL 由 COALESCE 保留库内当前值，避免与批量停用或测活自动停用并发时把节点重新启用。
-	var enabledArg any
-	if input.Enabled != nil {
-		if *input.Enabled {
-			newEnabled = 1
-		} else {
-			newEnabled = 0
+	var node *NodeOut
+	changed := false
+	err := db.RunWithRetry(ctx, 5, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
 		}
-		enabledArg = newEnabled
-	}
-
-	nowISO := core.UTCNowISO()
-	err = db.RunWithRetry(ctx, 5, func() error {
-		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
-		if txErr != nil {
-			return txErr
+		defer tx.Rollback()
+		node, err = s.nodeForMutation(ctx, tx, id)
+		if err != nil {
+			return err
 		}
-		defer func() { _ = tx.Rollback() }()
-
-		if _, e := tx.ExecContext(ctx, `
-			UPDATE proxy_nodes
-			SET name = ?, enabled = COALESCE(?, enabled), region_code = ?, region_label = ?, region_flag = ?, colab_recommended = ?, updated_at = ?
-			WHERE id = ?
-		`, newName, enabledArg, newRegionCode, newRegionLabel, newRegionFlag, newRecommended, nowISO, cleanID); e != nil {
-			return e
+		rename := input.Name != nil && name != node.Name
+		toggle := input.Enabled != nil && *input.Enabled != node.Enabled
+		changed = rename || toggle
+		if !changed {
+			return nil
 		}
-		if nameChanged && subID != "" {
-			var rCnt int
-			_ = tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT region_code) FROM proxy_nodes WHERE subscription_id = ?`, subID).Scan(&rCnt)
-			if _, e := tx.ExecContext(ctx, `UPDATE proxy_subscriptions SET region_count = ?, updated_at = ? WHERE id = ?`, rCnt, nowISO, subID); e != nil {
-				return e
+		node.UpdatedAt = core.UTCNowISO()
+		sets := []string{"updated_at=?"}
+		args := []any{node.UpdatedAt}
+		if rename {
+			meta := proxycore.DetectRegion(name)
+			node.Name, node.RegionCode, node.RegionLabel, node.RegionFlag = name, meta.Code, meta.Label, meta.Flag
+			node.ColabRecommended = meta.ColabRecommended
+			sets = append(sets, "name=?, region_code=?, region_label=?, region_flag=?, colab_recommended=?")
+			args = append(args, name, meta.Code, meta.Label, meta.Flag, boolToInt(meta.ColabRecommended))
+		}
+		if toggle {
+			node.Enabled = *input.Enabled
+			sets = append(sets, "enabled=?")
+			args = append(args, boolToInt(node.Enabled))
+		}
+		args = append(args, id)
+		if _, err := tx.ExecContext(ctx, "UPDATE proxy_nodes SET "+strings.Join(sets, ", ")+" WHERE id=?", args...); err != nil {
+			return err
+		}
+		if rename {
+			if err := recountSubscription(ctx, tx, node.SubscriptionID, node.UpdatedAt); err != nil {
+				return err
 			}
 		}
 		return tx.Commit()
@@ -153,48 +131,38 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, input UpdateNod
 		return nil, fmt.Errorf("更新代理节点失败: %w", err)
 	}
 	if input.Enabled != nil && !*input.Enabled {
-		s.closeLiveDialers(cleanID)
+		s.closeLiveDialers(id)
+	}
+	if !changed {
+		return node, nil
 	}
 	stateText := "停用"
-	if newEnabled == 1 {
+	if node.Enabled {
 		stateText = "启用"
 	}
-	s.writeAudit(ctx, actor, "proxies.node_updated", "proxy_node:"+cleanID,
-		fmt.Sprintf("已更新代理节点「%s」（状态：%s，地区：%s）", newName, stateText, newRegionCode), nil)
-	return s.getNodeByID(ctx, cleanID)
+	s.writeAudit(ctx, actor, "proxies.node_updated", "proxy_node:"+id,
+		fmt.Sprintf("已更新代理节点「%s」（状态：%s，地区：%s）", node.Name, stateText, node.RegionCode), nil)
+	return node, nil
 }
 
 // DeleteNode 删除单个代理节点并同步回算所属订阅的节点数与地区数。
-func (s *Service) DeleteNode(ctx context.Context, nodeID string, actor string) error {
-	cleanID := strings.TrimSpace(nodeID)
-	var subID, name string
-	err := s.store.SQL.QueryRowContext(ctx, `SELECT subscription_id, name FROM proxy_nodes WHERE id = ?`, cleanID).Scan(&subID, &name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w：指定的代理节点不存在", ErrNotFound)
-	}
-	if err != nil {
-		return err
-	}
-
-	nowISO := core.UTCNowISO()
-	err = db.RunWithRetry(ctx, 5, func() error {
+func (s *Service) DeleteNode(ctx context.Context, nodeID, actor string) error {
+	id := strings.TrimSpace(nodeID)
+	var node *NodeOut
+	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		defer func() { _ = tx.Rollback() }()
-		if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_nodes WHERE id = ?`, cleanID); err != nil {
+		defer tx.Rollback()
+		node, err = s.nodeForMutation(ctx, tx, id)
+		if err != nil {
 			return err
 		}
-		var nCnt, rCnt int
-		_ = tx.QueryRowContext(ctx,
-			`SELECT COUNT(*), COUNT(DISTINCT region_code) FROM proxy_nodes WHERE subscription_id = ?`,
-			subID,
-		).Scan(&nCnt, &rCnt)
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE proxy_subscriptions SET node_count = ?, region_count = ?, updated_at = ? WHERE id = ?`,
-			nCnt, rCnt, nowISO, subID,
-		); err != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM proxy_nodes WHERE id=?", id); err != nil {
+			return err
+		}
+		if err := recountSubscription(ctx, tx, node.SubscriptionID, core.UTCNowISO()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -202,10 +170,27 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID string, actor string) e
 	if err != nil {
 		return fmt.Errorf("删除代理节点失败: %w", err)
 	}
-	s.closeLiveDialers(cleanID)
-	s.writeAudit(ctx, actor, "proxies.node_deleted", "proxy_node:"+cleanID,
-		fmt.Sprintf("已删除代理节点「%s」", name), nil)
+	s.closeLiveDialers(id)
+	s.writeAudit(ctx, actor, "proxies.node_deleted", "proxy_node:"+id,
+		fmt.Sprintf("已删除代理节点「%s」", node.Name), nil)
 	return nil
+}
+
+func recountSubscription(ctx context.Context, tx *sql.Tx, subID, updatedAt string) error {
+	var nodes, regions int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(DISTINCT region_code)
+		FROM proxy_nodes WHERE subscription_id=?`, subID).Scan(&nodes, &regions); err != nil {
+		return fmt.Errorf("读取订阅节点与地区数失败: %w", err)
+	}
+	_, err := tx.ExecContext(ctx, "UPDATE proxy_subscriptions SET node_count=?, region_count=?, updated_at=? WHERE id=?", nodes, regions, updatedAt, subID)
+	return err
+}
+
+func boolToInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 // TestNodes 并发受控批量测活已启用代理节点，落库延迟与脱敏诊断并返回汇总结果。

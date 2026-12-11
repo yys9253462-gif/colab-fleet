@@ -26,6 +26,7 @@ import { useDraftStore } from "@/shared/stores/draftStore";
 import { formatLatencyMs, formatShortTime } from "@/shared/utils/format";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import ChatPanel from "./ChatPanel.vue";
+import type { PlaygroundArchiveResult } from "./archiveResult";
 import PlaygroundHistory from "./PlaygroundHistory.vue";
 import {
   deploymentAudioProtocol,
@@ -399,13 +400,13 @@ const pingMutation = useMutation({
 });
 
 const archiveMutation = useMutation({
-  mutationFn: (payload: { prompt: string; outputText: string; params: Record<string, unknown> }) =>
+  mutationFn: (payload: PlaygroundArchiveResult & { taskType: Exclude<PlaygroundTabKey, "transcription"> }) =>
     apiFetch<PlaygroundTask>("/api/gateway/playground/tasks", {
       method: "POST",
       body: {
-        task_type: activeTab.value === "transcription" ? "audio" : activeTab.value,
-        model: selectedModel.value.trim() || "unknown",
-        node_id: selectedDep.value?.node_id || undefined,
+        task_type: payload.taskType,
+        model: payload.model,
+        node_id: payload.nodeId,
         prompt: payload.prompt,
         output_text: payload.outputText,
         params: payload.params,
@@ -806,10 +807,9 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
-      :node-id="selectedDep?.node_id"
       :prefill-prompt="prefillPrompt"
       @request-quick-key="handleRequestQuickKey"
-      @archive="(p) => archiveMutation.mutate(p)"
+      @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'chat' })"
     />
     <ImagePanel
       v-else-if="activeTab === 'image'"
@@ -820,7 +820,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"
       @go-deploy="goDeployCurrentModality"
-      @archive="(p) => archiveMutation.mutate(p)"
+      @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'image' })"
     />
     <VideoPanel
       v-else-if="activeTab === 'video'"
@@ -831,7 +831,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"
       @go-deploy="goDeployCurrentModality"
-      @archive="(p) => archiveMutation.mutate(p)"
+      @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'video' })"
     />
     <AudioPanel
       v-else-if="activeTab === 'audio'"
@@ -844,7 +844,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"
       @go-deploy="goDeployCurrentModality"
-      @archive="(p) => archiveMutation.mutate(p)"
+      @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'audio' })"
     />
     <TranscriptionPanel
       v-else
@@ -855,7 +855,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"
       @go-deploy="goDeployCurrentModality"
-      @archive="(p) => archiveMutation.mutate(p)"
+      @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'audio' })"
     />
 
     <!-- 历史归档记录（支持一键复用复测） -->

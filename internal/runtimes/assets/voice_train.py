@@ -235,6 +235,30 @@ def place(src, dst):
         shutil.copy2(src, dst)
 
 
+def save_sample(response, out):
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir=out) as scratch:
+        pending = Path(scratch) / "sample.wav"
+        with pending.open("wb") as dst:
+            shutil.copyfileobj(response, dst)
+        length = response.headers.get("Content-Length")
+        size = pending.stat().st_size
+        if length is not None and size != int(length):
+            raise ValueError("试听响应长度与声明不符")
+        with pending.open("rb") as src:
+            header = src.read(12)
+        if len(header) < 12:
+            raise ValueError("试听文件为空或未传输完整")
+        container = header[:4]
+        if container not in (b"RIFF", b"RIFX", b"RF64", b"BW64") or header[8:] != b"WAVE":
+            raise ValueError("试听响应缺少 WAV 容器头")
+        declared = int.from_bytes(header[4:8], "big" if container == b"RIFX" else "little")
+        if declared != 0xffffffff and declared + 8 > size:
+            raise ValueError("试听 WAV 未传输完整")
+        pending.replace(out / "sample.wav")
+
+
 def cmd_export(job, args):
     import hashlib
     import urllib.request
@@ -242,7 +266,7 @@ def cmd_export(job, args):
     meta = read_json(job / "train_meta.json", {}) or {}
     model = meta.get("model", "voxcpm2")
     rdir = result_dir(job, model, meta)
-    files = RESULT_FILES[model]
+    files = list(RESULT_FILES[model])
     if not (rdir / files[0]).is_file():
         fail("训练结果不存在")
     out = job / "out"
@@ -264,16 +288,19 @@ def cmd_export(job, args):
             req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/audio/speech",
                                          data=json.dumps({"input": text, "response_format": "wav", "lora_id": voice_id}).encode(),
                                          headers={"Content-Type": "application/json"})
-            (out / "sample.wav").write_bytes(urllib.request.urlopen(req, timeout=600).read())
+            with urllib.request.urlopen(req, timeout=600) as response:
+                save_sample(response, out)
+            files.append("sample.wav")
         except Exception as e:
             detail = ""
             if hasattr(e, "read"):
                 try:
-                    detail = e.read().decode(errors="ignore")[:200]
+                    detail = e.read(200).decode(errors="ignore")
                 except Exception:
                     pass
             result["sample_error"] = (str(e) + " " + detail)[:300]
-    for f in sorted(out.iterdir()):
+    for name in sorted(files):
+        f = out / name
         h = hashlib.sha256()
         with open(f, "rb") as fh:
             for chunk in iter(lambda: fh.read(8 << 20), b""):
@@ -289,8 +316,8 @@ def cmd_export(job, args):
                 name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", drive)[:80]
                 dst = root / "星穹训练" / name
                 dst.mkdir(parents=True, exist_ok=True)
-                for f in out.iterdir():
-                    shutil.copy2(f, dst / f.name)
+                for f in files:
+                    shutil.copy2(out / f, dst / f)
                 (dst / "说明.txt").write_text(f"训练模型：{model}\n说话人名（仅 Qwen3-TTS）：{QWEN_SPEAKER}\n", encoding="utf-8")
                 if args.get("drive_dataset"):
                     shutil.copytree(job / "clips", dst / "clips", dirs_exist_ok=True)

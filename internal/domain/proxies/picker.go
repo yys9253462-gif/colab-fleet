@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
@@ -159,6 +160,19 @@ type subStat struct {
 	nodes   int
 	regions map[string]struct{}
 	healthy int
+}
+
+func addNodeStat(stats map[string]*subStat, subID, region string, healthy bool) {
+	st := stats[subID]
+	if st == nil {
+		st = &subStat{regions: make(map[string]struct{})}
+		stats[subID] = st
+	}
+	st.nodes++
+	st.regions[region] = struct{}{}
+	if healthy {
+		st.healthy++
+	}
 }
 
 type probeTarget struct {
@@ -344,16 +358,7 @@ func (s *Service) loadSubscriptionStats(ctx context.Context) (map[string]*subSta
 		if err := rows.Scan(&subID, &rc, &enabledInt, &ok); err != nil {
 			return nil, err
 		}
-		st, exists := stats[subID]
-		if !exists {
-			st = &subStat{regions: make(map[string]struct{})}
-			stats[subID] = st
-		}
-		st.nodes++
-		st.regions[rc] = struct{}{}
-		if enabledInt == 1 && ok.Valid && ok.Int64 == 1 {
-			st.healthy++
-		}
+		addNodeStat(stats, subID, rc, enabledInt == 1 && ok.Valid && ok.Int64 == 1)
 	}
 	return stats, rows.Err()
 }
@@ -390,14 +395,24 @@ func (s *Service) getSubscriptionByID(ctx context.Context, subID string) (*Subsc
 	return nil, fmt.Errorf("%w：指定的代理订阅源不存在", ErrNotFound)
 }
 
-func (s *Service) getNodeByID(ctx context.Context, nodeID string) (*NodeOut, error) {
-	row := s.store.SQL.QueryRowContext(ctx, `
+// 先锁订阅再锁节点，与订阅刷新保持相同顺序；同一订阅的地区数需跨节点串行更新。
+func (s *Service) nodeForMutation(ctx context.Context, tx *sql.Tx, nodeID string) (*NodeOut, error) {
+	query := `
 		SELECT id, subscription_id, name, protocol, region_code, region_label,
 		       region_flag, colab_recommended, server, port, enabled,
 		       latency_ms, last_test_ok, last_tested_at, last_error, created_at, updated_at
 		FROM proxy_nodes WHERE id = ?
-	`, nodeID)
-	item, err := scanNodeOut(row)
+	`
+	if s.store.Dialect == db.DialectPostgres {
+		var parent string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM proxy_subscriptions WHERE id =
+			(SELECT subscription_id FROM proxy_nodes WHERE id=?) FOR UPDATE`, nodeID).Scan(&parent)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		query += " FOR UPDATE"
+	}
+	item, err := scanNodeOut(tx.QueryRowContext(ctx, query, nodeID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w：指定的代理节点不存在", ErrNotFound)
 	}
@@ -413,12 +428,12 @@ type rowScanner interface {
 
 func scanNodeOut(sc rowScanner) (NodeOut, error) {
 	var (
-		n                                                         NodeOut
-		serverRaw                                                 string
-		recInt, enabledInt                                        int
-		latNull, okNull                                           sql.NullInt64
-		testedNull, errNull                                       sql.NullString
-		createdAt, updatedAt                                      string
+		n                    NodeOut
+		serverRaw            string
+		recInt, enabledInt   int
+		latNull, okNull      sql.NullInt64
+		testedNull, errNull  sql.NullString
+		createdAt, updatedAt string
 	)
 	if err := sc.Scan(
 		&n.ID, &n.SubscriptionID, &n.Name, &n.Protocol, &n.RegionCode, &n.RegionLabel,

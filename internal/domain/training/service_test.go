@@ -78,7 +78,7 @@ func (f *fakeNode) ExecNodeCommand(_ context.Context, _ string, cmd string, _ ti
 		return `__NEXUS_TRAIN__{"ok":true,"state":"done","step":200,"total":200,"loss":0.6}` + "\n", "", 0, nil
 	case "export":
 		f.files["/content/nexus_train/x/out/lora_weights.safetensors"] = []byte("LORA")
-		return `__NEXUS_TRAIN__{"ok":true,"files":{"lora_weights.safetensors":{"size":4},"lora_config.json":{"size":2},"sample.wav":{"size":10}}}` + "\n", "", 0, nil
+		return fmt.Sprintf(`__NEXUS_TRAIN__{"ok":true,"files":{"lora_weights.safetensors":{"size":4},"lora_config.json":{"size":2},"sample.wav":{"size":%d}}}`, len(wav(1, 16000))) + "\n", "", 0, nil
 	case "cancel", "cleanup":
 		return `__NEXUS_TRAIN__{"ok":true}` + "\n", "", 0, nil
 	}

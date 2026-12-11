@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 视频生成试验场面板（Blob 上限 8 段自动淘汰释放、卸载防漏、分级排障补救、直播裸 MP4 与可读命名下载）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import {
   Clock,
   Download,
@@ -53,7 +54,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: "archive", payload: { prompt: string; outputText: string; params: Record<string, unknown> }): void;
+  (e: "archive", payload: PlaygroundArchiveResult): void;
   (e: "request-quick-key"): void;
   (e: "open-key-editor"): void;
   (e: "go-deploy"): void;
@@ -64,7 +65,7 @@ const promptText = ref("");
 // 默认全量中性留空：不覆盖 LTX-2.5 等蒸馏 8 步最优配置，也不拦截在线模型热调参数
 const frames = ref<number | null>(null);
 const fps = ref<number | null>(null);
-const steps = ref<string>("");
+const steps = ref<number | "">("");
 const resolution = ref("");
 const loading = ref(false);
 const elapsedSec = ref(0);
@@ -78,7 +79,7 @@ let isUnmounted = false;
 
 const isMiniMaxH3 = computed(() => /minimax[-_]?h3/i.test(props.model || ""));
 const minSteps = computed(() => (isMiniMaxH3.value ? 2 : 1));
-const hasOverride = computed(() => Boolean(frames.value !== null || fps.value !== null || steps.value.trim() || resolution.value));
+const hasOverride = computed(() => Boolean(frames.value !== null || fps.value !== null || steps.value !== "" || resolution.value));
 
 watch(
   () => props.prefillPrompt?.id,
@@ -94,7 +95,7 @@ watch(
       const f = Number(p.params.fps);
       fps.value = Number.isFinite(f) && f > 0 ? Math.round(f) : null;
       const st = Number(p.params.steps);
-      steps.value = Number.isFinite(st) && st > 0 ? String(Math.round(st)) : "";
+      steps.value = Number.isFinite(st) && st > 0 ? Math.round(st) : "";
       resolution.value = typeof p.params.resolution === "string" ? p.params.resolution : "";
     }
   },
@@ -184,6 +185,7 @@ function cancelGenerate(): void {
   if (abortCtrl) {
     abortCtrl.abort();
     abortCtrl = null;
+    if (!isUnmounted) ui.notify("info", "已中止视频生成等待");
   }
   stopTimer();
   loading.value = false;
@@ -191,9 +193,10 @@ function cancelGenerate(): void {
 
 async function generateVideo(): Promise<void> {
   const prompt = promptText.value.trim();
+  const model = props.model.trim();
   if (!prompt || loading.value) return;
   errorGuide.value = null;
-  if (!props.model.trim()) {
+  if (!model) {
     errorText.value = "请先在上方选择或输入在线视频生成模型标识";
     errorGuide.value = {
       kind: "no_model",
@@ -214,8 +217,7 @@ async function generateVideo(): Promise<void> {
     return;
   }
 
-  const trimmedSteps = steps.value.trim();
-  const requestedSteps = trimmedSteps === "" ? undefined : Number(trimmedSteps);
+  const requestedSteps = steps.value === "" ? undefined : steps.value;
   if (
     requestedSteps !== undefined &&
     (!Number.isInteger(requestedSteps) || requestedSteps < minSteps.value || requestedSteps > 200)
@@ -227,22 +229,18 @@ async function generateVideo(): Promise<void> {
   loading.value = true;
   errorText.value = "";
   startTimer();
-  abortCtrl = new AbortController();
+  const controller = new AbortController();
+  abortCtrl = controller;
   let lastHttpStatus = 0;
 
   try {
-    const body: Record<string, unknown> = {
-      model: props.model.trim(),
-      prompt
+    const requestedFrames = frames.value !== null && isMiniMaxH3.value ? Math.max(124, frames.value) : frames.value;
+    const params = {
+      ...(requestedFrames !== null ? { frames: requestedFrames } : {}),
+      ...(fps.value !== null ? { fps: fps.value } : {}),
+      ...(requestedSteps !== undefined ? { steps: requestedSteps } : {}),
+      ...(resolution.value ? { resolution: resolution.value } : {})
     };
-    if (frames.value !== null) {
-      const safeFrames = isMiniMaxH3.value ? Math.max(124, frames.value) : frames.value;
-      body.frames = safeFrames;
-      body.num_frames = safeFrames;
-    }
-    if (fps.value !== null) body.fps = fps.value;
-    if (requestedSteps !== undefined) body.steps = requestedSteps;
-    if (resolution.value) body.resolution = resolution.value;
 
     const res = await fetch(resolveApiUrl("/v1/videos/generations"), {
       method: "POST",
@@ -250,8 +248,8 @@ async function generateVideo(): Promise<void> {
         "Content-Type": "application/json",
         Authorization: `Bearer ${props.apiKey.trim()}`
       },
-      body: JSON.stringify(body),
-      signal: abortCtrl.signal
+      body: JSON.stringify({ model, prompt, ...params, num_frames: params.frames }),
+      signal: controller.signal
     });
 
     lastHttpStatus = res.status;
@@ -260,7 +258,7 @@ async function generateVideo(): Promise<void> {
 
     if (!res.ok) {
       const rawErr = await res.text();
-      if (isUnmounted) return;
+      if (isUnmounted || controller.signal.aborted) return;
       let parsedErr: Record<string, unknown> | null = null;
       try {
         parsedErr = JSON.parse(rawErr) as Record<string, unknown>;
@@ -273,7 +271,7 @@ async function generateVideo(): Promise<void> {
     // 路径一：上游直接返回裸 video/mp4 或二进制视频流
     if (contentType.startsWith("video/") || contentType.includes("application/octet-stream")) {
       const blob = await res.blob();
-      if (isUnmounted) return;
+      if (isUnmounted || controller.signal.aborted) return;
       if (blob.size === 0) throw new Error("服务端返回了空的视频二进制流");
       const videoUrl = URL.createObjectURL(blob);
       const resultLabel = simulated ? "演练样片（未调用真实模型）" : "直出 MP4 视频流";
@@ -281,13 +279,12 @@ async function generateVideo(): Promise<void> {
       pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob: true, prompt, meta });
       ui.notify("success", simulated ? "已取得演练样片" : "视频渲染完成", meta);
       emit("archive", {
+        model,
+        nodeId: archiveNodeId(res),
         prompt,
         outputText: meta,
         params: {
-          ...(body.frames ? { frames: body.frames } : {}),
-          ...(body.fps ? { fps: body.fps } : {}),
-          ...(requestedSteps !== undefined ? { steps: requestedSteps } : {}),
-          ...(resolution.value ? { resolution: resolution.value } : {}),
+          ...params,
           ...(simulated ? { mode: "simulation" } : {})
         }
       });
@@ -296,7 +293,7 @@ async function generateVideo(): Promise<void> {
 
     // 路径二：JSON 响应
     const raw = await res.text();
-    if (isUnmounted) return;
+    if (isUnmounted || controller.signal.aborted) return;
     const parsed = JSON.parse(raw) as {
       id?: string;
       task_id?: string;
@@ -353,18 +350,17 @@ async function generateVideo(): Promise<void> {
     pushVideoWithCap({ id: `vid-${Date.now()}`, url: videoUrl, isBlob, prompt, meta });
     ui.notify("success", simulated ? "已取得演练样片" : "视频渲染完成", meta);
     emit("archive", {
+      model,
+      nodeId: archiveNodeId(res),
       prompt,
       outputText: simulated ? meta : `${resultLabel}（${meta}）`,
       params: {
-        ...(body.frames ? { frames: body.frames } : {}),
-        ...(body.fps ? { fps: body.fps } : {}),
-        ...(requestedSteps !== undefined ? { steps: requestedSteps } : {}),
-        ...(resolution.value ? { resolution: resolution.value } : {}),
+        ...params,
         ...(simulated ? { mode: "simulation" } : {})
       }
     });
   } catch (err) {
-    if (isUnmounted) return;
+    if (isUnmounted || controller.signal.aborted) return;
     if (err instanceof DOMException && err.name === "AbortError") {
       ui.notify("info", "已中止视频生成等待");
     } else {
@@ -373,9 +369,11 @@ async function generateVideo(): Promise<void> {
       errorGuide.value = classifyPlaygroundError(lastHttpStatus, msg);
     }
   } finally {
-    stopTimer();
-    abortCtrl = null;
-    loading.value = false;
+    if (abortCtrl === controller) {
+      stopTimer();
+      abortCtrl = null;
+      loading.value = false;
+    }
   }
 }
 
@@ -445,7 +443,7 @@ onBeforeUnmount(() => {
         <label class="space-y-1">
           <span class="text-nexus-muted">步数（{{ minSteps }}–200）</span>
           <input
-            v-model="steps"
+            v-model.number="steps"
             type="number"
             :min="minSteps"
             max="200"

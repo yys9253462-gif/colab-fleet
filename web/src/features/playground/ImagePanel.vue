@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 图像生成试验场面板（Base64 自动转轻量 Blob URL 止漏、上限 16 张淘汰回收、分级排障补救、高清灯箱与可读下载命名）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import {
   Download,
   Image as ImageIcon,
@@ -58,7 +59,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: "archive", payload: { prompt: string; outputText: string; params: Record<string, unknown> }): void;
+  (e: "archive", payload: PlaygroundArchiveResult): void;
   (e: "request-quick-key"): void;
   (e: "open-key-editor"): void;
   (e: "go-deploy"): void;
@@ -153,6 +154,7 @@ function cancelGenerate(): void {
   if (abortCtrl) {
     abortCtrl.abort();
     abortCtrl = null;
+    if (!isUnmounted) ui.notify("info", "已取消本次绘图等待");
   }
   stopTimer();
   loading.value = false;
@@ -179,9 +181,10 @@ function handleErrorAction(): void {
 
 async function generateImage(): Promise<void> {
   const prompt = promptText.value.trim();
+  const model = props.model.trim();
   if (!prompt || loading.value) return;
   errorGuide.value = null;
-  if (!props.model.trim()) {
+  if (!model) {
     errorText.value = "请先在上方选择或输入在线图像生成模型标识";
     errorGuide.value = {
       kind: "no_model",
@@ -205,19 +208,17 @@ async function generateImage(): Promise<void> {
   loading.value = true;
   errorText.value = "";
   startTimer();
-  abortCtrl = new AbortController();
+  const controller = new AbortController();
+  abortCtrl = controller;
   const started = performance.now();
   let lastHttpStatus = 0;
 
   try {
-    const body: Record<string, unknown> = {
-      model: props.model.trim(),
-      prompt,
-      response_format: "b64_json"
+    const params = {
+      ...(size.value ? { size: size.value } : {}),
+      ...(count.value !== null && count.value > 0 ? { n: count.value } : {}),
+      ...(steps.value !== null && steps.value > 0 ? { steps: steps.value } : {})
     };
-    if (size.value) body.size = size.value;
-    if (count.value !== null && count.value > 0) body.n = count.value;
-    if (steps.value !== null && steps.value > 0) body.steps = steps.value;
 
     const res = await fetch(resolveApiUrl("/v1/images/generations"), {
       method: "POST",
@@ -225,13 +226,13 @@ async function generateImage(): Promise<void> {
         "Content-Type": "application/json",
         Authorization: `Bearer ${props.apiKey.trim()}`
       },
-      body: JSON.stringify(body),
-      signal: abortCtrl.signal
+      body: JSON.stringify({ model, prompt, response_format: "b64_json", ...params }),
+      signal: controller.signal
     });
 
     lastHttpStatus = res.status;
     const raw = await res.text();
-    if (isUnmounted) return;
+    if (isUnmounted || controller.signal.aborted) return;
     if (!res.ok) {
       let parsedErr: Record<string, unknown> | null = null;
       try {
@@ -245,7 +246,7 @@ async function generateImage(): Promise<void> {
     const parsed = JSON.parse(raw) as { data?: Array<{ b64_json?: string; url?: string }> };
     const simulated = res.headers.get("X-Nexus-Mode") === "simulation";
     const elapsed = ((performance.now() - started) / 1000).toFixed(2);
-    const displaySize = size.value || "模型最优画幅";
+    const displaySize = params.size || "模型最优画幅";
     const items: GeneratedImageItem[] = [];
     for (let idx = 0; idx < (parsed.data || []).length; idx += 1) {
       const entry = (parsed.data || [])[idx];
@@ -291,17 +292,17 @@ async function generateImage(): Promise<void> {
     const resultLabel = simulated ? "演练样图（未调用真实模型）" : `生成 ${items.length} 张图片`;
     ui.notify("success", resultLabel, `耗时 ${elapsed} 秒`);
     emit("archive", {
+      model,
+      nodeId: archiveNodeId(res),
       prompt,
       outputText: `${resultLabel} · 耗时 ${elapsed} 秒`,
       params: {
-        ...(size.value ? { size: size.value } : {}),
-        ...(count.value !== null ? { n: count.value } : {}),
-        ...(steps.value !== null ? { steps: steps.value } : {}),
+        ...params,
         ...(simulated ? { mode: "simulation" } : {})
       }
     });
   } catch (err) {
-    if (isUnmounted) return;
+    if (isUnmounted || controller.signal.aborted) return;
     if (err instanceof DOMException && err.name === "AbortError") {
       ui.notify("info", "已取消本次绘图等待");
     } else {
@@ -310,9 +311,11 @@ async function generateImage(): Promise<void> {
       errorGuide.value = classifyPlaygroundError(lastHttpStatus, msg);
     }
   } finally {
-    stopTimer();
-    abortCtrl = null;
-    loading.value = false;
+    if (abortCtrl === controller) {
+      stopTimer();
+      abortCtrl = null;
+      loading.value = false;
+    }
   }
 }
 

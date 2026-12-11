@@ -22,6 +22,7 @@ import TranscriptionPanel from "./TranscriptionPanel.vue";
 import VoiceLibraryModal from "./VoiceLibraryModal.vue";
 import OmniVoiceAttributes from "./OmniVoiceAttributes.vue";
 import { useSpeechVoice } from "./useSpeechVoice";
+import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import { buildReadableDownloadName } from "./downloadName";
 import { classifyPlaygroundError, type PlaygroundErrorGuide } from "./errorGuidance";
 
@@ -45,7 +46,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: "archive", payload: { prompt: string; outputText: string; params: Record<string, unknown> }): void;
+  (e: "archive", payload: PlaygroundArchiveResult): void;
   (e: "request-quick-key"): void;
   (e: "open-key-editor"): void;
   (e: "go-deploy"): void;
@@ -59,7 +60,7 @@ const voiceLibraryOpen = ref(false);
 const { selection, editorText, speakerGroups, designs, customAllowed, customLabel, compatible,
   libraryEnabled, libraryState, savedVoice, select, loadVoices, resolve, restore } = useSpeechVoice(capabilities);
 // 默认中性留空，不覆盖在线模型热调设置的默认语速和音频格式
-const speedInput = ref("");
+const speedInput = ref<number | "">("");
 const responseFormat = ref<"" | "wav" | "mp3">("");
 const loading = ref(false);
 const elapsedSec = ref(0);
@@ -71,7 +72,7 @@ let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
 let isUnmounted = false;
 
-const hasOverride = computed(() => Boolean(selection.value || speedInput.value.trim() || responseFormat.value));
+const hasOverride = computed(() => Boolean(selection.value || speedInput.value !== "" || responseFormat.value));
 
 watch(
   () => [props.model, props.protocol, props.recipeId],
@@ -98,7 +99,7 @@ watch(
     restore(p.params);
     if (p.params) {
       const spd = Number(p.params.speed);
-      speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? String(spd) : "";
+      speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? spd : "";
       const fmt = typeof p.params.response_format === "string" ? p.params.response_format.toLowerCase() : "";
       responseFormat.value = fmt === "wav" || fmt === "mp3" ? fmt : "";
     }
@@ -206,9 +207,10 @@ async function verifyAudio(blob: Blob): Promise<void> {
 
 async function generateAudio(): Promise<void> {
   const input = inputText.value.trim();
+  const model = props.model.trim();
   if (!input || loading.value) return;
   errorGuide.value = null;
-  if (!props.model.trim()) {
+  if (!model) {
     errorText.value = "请先在上方选择或输入在线语音或音乐模型标识";
     errorGuide.value = {
       kind: "no_model",
@@ -242,7 +244,8 @@ async function generateAudio(): Promise<void> {
     return;
   }
 
-  const parsedSpeed = speedInput.value.trim() === "" ? undefined : Number(speedInput.value);
+  const parsedSpeed = capabilities.value.speed && speedInput.value !== "" ? speedInput.value : undefined;
+  const requestedFormat = responseFormat.value;
   if (parsedSpeed !== undefined && (!Number.isFinite(parsedSpeed) || parsedSpeed < 0.25 || parsedSpeed > 4.0)) {
     errorText.value = "语速倍率须在 0.25 ~ 4.0 之间，留空将跟随在线热调默认。";
     return;
@@ -257,11 +260,11 @@ async function generateAudio(): Promise<void> {
 
   try {
     const body: Record<string, unknown> = {
-      model: props.model.trim(),
+      model,
       input: speech.input
     };
-    if (responseFormat.value) body.response_format = responseFormat.value;
-    if (capabilities.value.speed && parsedSpeed !== undefined) body.speed = parsedSpeed;
+    if (requestedFormat) body.response_format = requestedFormat;
+    if (parsedSpeed !== undefined) body.speed = parsedSpeed;
     if (speech.voice) body.voice = speech.voice;
 
     const res = await fetch(resolveApiUrl("/v1/audio/speech"), {
@@ -303,12 +306,14 @@ async function generateAudio(): Promise<void> {
     pushAudioWithCap({ id: `aud-${Date.now()}`, url, text: input, ext, meta });
     ui.notify("success", simulated ? "已取得示例音频" : resultLabel, meta);
     emit("archive", {
-      prompt: input.slice(0, 500),
+      model,
+      nodeId: archiveNodeId(res),
+      prompt: input,
       outputText: simulated ? meta : `${resultLabel}（${meta}）`,
       params: {
         ...speech.params,
         ...(parsedSpeed !== undefined ? { speed: parsedSpeed } : {}),
-        response_format: ext,
+        ...(requestedFormat ? { response_format: requestedFormat } : {}),
         ...(simulated ? { mode: "simulation" } : {})
       }
     });

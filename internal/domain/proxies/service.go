@@ -43,12 +43,29 @@ func NewService(store *db.Store, vault *core.Vault, opts ...ServiceOption) *Serv
 
 // Overview 只读查询代理池全景概览、按地区聚合健康状态与全量脱敏节点清单。
 func (s *Service) Overview(ctx context.Context) (*OverviewOut, error) {
-	subs, err := s.ListSubscriptions(ctx)
+	// 订阅和节点可能随时同步。整份总览使用同一个已提交快照。
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.store.Reader().BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	nodes, err := s.ListNodes(ctx, NodeFilter{})
+	defer tx.Rollback()
+	nodes, err := listNodes(ctx, tx, NodeFilter{})
 	if err != nil {
+		return nil, err
+	}
+	stats := make(map[string]*subStat)
+	for _, n := range nodes {
+		addNodeStat(stats, n.SubscriptionID, n.RegionCode, n.Enabled && n.LastTestOK != nil && *n.LastTestOK)
+	}
+	subs, err := s.listSubscriptionDetails(ctx, tx, stats)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 
@@ -77,7 +94,11 @@ func (s *Service) ListSubscriptions(ctx context.Context) ([]SubscriptionOut, err
 		return nil, err
 	}
 
-	subRows, err := s.store.Reader().QueryContext(ctx, `
+	return s.listSubscriptionDetails(ctx, s.store.Reader(), statMap)
+}
+
+func (s *Service) listSubscriptionDetails(ctx context.Context, reader subscriptionReader, statMap map[string]*subStat) ([]SubscriptionOut, error) {
+	subRows, err := reader.QueryContext(ctx, `
 		SELECT id, name, source_type, url_encrypted, node_count, region_count,
 		       enabled, last_synced_at, last_error, created_at, updated_at
 		FROM proxy_subscriptions
@@ -716,22 +737,40 @@ func (s *Service) findDuplicateContentSubscription(ctx context.Context, reader s
 func (s *Service) DeleteSubscription(ctx context.Context, subID string, actor string) error {
 	cleanID := strings.TrimSpace(subID)
 	var name string
-	err := s.store.SQL.QueryRowContext(ctx, `SELECT name FROM proxy_subscriptions WHERE id = ?`, cleanID).Scan(&name)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w：指定的代理订阅源不存在", ErrNotFound)
-	}
-	if err != nil {
-		return err
-	}
-
-	subNodeIDs := s.nodeIDsWhere(ctx, `subscription_id = ?`, cleanID)
-	err = db.RunWithRetry(ctx, 5, func() error {
+	var subNodeIDs []string
+	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
-		if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_nodes WHERE subscription_id = ?`, cleanID); err != nil {
+		query := "SELECT name FROM proxy_subscriptions WHERE id=?"
+		if s.store.Dialect == db.DialectPostgres {
+			query += " FOR UPDATE"
+		}
+		if err := tx.QueryRowContext(ctx, query, cleanID).Scan(&name); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w：指定的代理订阅源不存在", ErrNotFound)
+			}
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `DELETE FROM proxy_nodes WHERE subscription_id=? RETURNING id`, cleanID)
+		if err != nil {
+			return err
+		}
+		subNodeIDs = subNodeIDs[:0]
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			subNodeIDs = append(subNodeIDs, id)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_subscriptions WHERE id = ?`, cleanID); err != nil {

@@ -8,6 +8,7 @@ import { formatBytes } from "@/shared/utils/format";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import { classifyPlaygroundError, type PlaygroundErrorGuide } from "./errorGuidance";
+import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 
 const props = defineProps<{
   model: string;
@@ -16,7 +17,7 @@ const props = defineProps<{
   prefillLanguage?: { id: number; language: string } | null;
 }>();
 const emit = defineEmits<{
-  (e: "archive", value: { prompt: string; outputText: string; params: Record<string, unknown> }): void;
+  (e: "archive", value: PlaygroundArchiveResult): void;
   (e: "request-quick-key"): void;
   (e: "open-key-editor"): void;
   (e: "go-deploy"): void;
@@ -132,7 +133,8 @@ function handleDrop(ev: DragEvent): void {
 async function transcribe(): Promise<void> {
   if (!file.value || loading.value) return;
   errorGuide.value = null;
-  if (!props.model.trim()) {
+  const model = props.model.trim();
+  if (!model) {
     error.value = "请先在顶部选定或手动输入兼容语音转写的模型标识（如 whisper）。";
     errorGuide.value = {
       kind: "no_model",
@@ -154,9 +156,10 @@ async function transcribe(): Promise<void> {
   }
   const form = new FormData();
   form.append("file", file.value);
-  form.append("model", props.model.trim());
+  form.append("model", model);
   form.append("response_format", "json");
-  if (language.value.trim()) form.append("language", language.value.trim());
+  const requestedLanguage = language.value.trim();
+  if (requestedLanguage) form.append("language", requestedLanguage);
   const filename = file.value.name;
 
   loading.value = true;
@@ -188,11 +191,13 @@ async function transcribe(): Promise<void> {
     simulated.value = res.headers.get("X-Nexus-Mode") === "simulation";
     ui.notify("success", simulated.value ? "已完成演练转写" : "语音转写完成", `耗时 ${elapsedSec.value} 秒`);
     emit("archive", {
+      model,
+      nodeId: archiveNodeId(res),
       prompt: filename,
       outputText: simulated.value ? "演练转写（未调用真实模型）" + parsed.text : parsed.text,
       params: {
         operation: "transcription",
-        ...(language.value.trim() ? { language: language.value.trim() } : {}),
+        ...(requestedLanguage ? { language: requestedLanguage } : {}),
         ...(simulated.value ? { mode: "simulation" } : {})
       }
     });

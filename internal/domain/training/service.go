@@ -373,7 +373,7 @@ func (s *Service) prepare(ctx context.Context, id, nodeID, lang string) {
 
 const jobCols = `j.id, j.kind, j.model, j.language, j.name, j.node_id, COALESCE(n.name, ''), j.status, j.message, j.source_seconds, j.segments_json, j.steps,
 	j.save_server, j.save_drive, j.drive_dataset, j.progress_step, j.progress_total, j.loss, j.error, j.voice_id, j.drive_path,
-	j.lora_bytes, j.started_at, j.finished_at, j.created_at, j.updated_at`
+	j.lora_bytes, j.started_at, j.finished_at, j.created_at, j.updated_at, j.sample_available`
 
 func (s *Service) scanJob(row interface{ Scan(...any) error }, withSegments bool) (Job, error) {
 	var j Job
@@ -381,7 +381,7 @@ func (s *Service) scanJob(row interface{ Scan(...any) error }, withSegments bool
 	var ss, sd, dd int
 	err := row.Scan(&j.ID, &j.Kind, &j.Model, &j.Language, &j.Name, &j.NodeID, &j.NodeName, &j.Status, &j.Message, &j.SourceSeconds, &segs, &j.Steps,
 		&ss, &sd, &dd, &j.ProgressStep, &j.ProgressTotal, &j.Loss, &j.Error, &j.VoiceID, &j.DrivePath,
-		&j.LoraBytes, &j.StartedAt, &j.FinishedAt, &j.CreatedAt, &j.UpdatedAt)
+		&j.LoraBytes, &j.StartedAt, &j.FinishedAt, &j.CreatedAt, &j.UpdatedAt, &j.samplePublished)
 	if err != nil {
 		return j, err
 	}
@@ -392,9 +392,7 @@ func (s *Service) scanJob(row interface{ Scan(...any) error }, withSegments bool
 	if withSegments {
 		j.Segments = list
 	}
-	if _, err := os.Stat(filepath.Join(s.jobDir(j.ID), "sample.wav")); err == nil {
-		j.HasSample = true
-	}
+	j.HasSample = j.Status == StatusDone && s.hasSavedSample(j)
 	return j, nil
 }
 
@@ -651,6 +649,9 @@ func (s *Service) save(ctx context.Context, j Job) {
 			}
 			if size > 0 {
 				var notes []string
+				if !s.hasSavedSample(j) {
+					notes = append(notes, "该任务的本地试听不可用")
+				}
 				if j.SaveDrive && j.DrivePath == "" {
 					notes = append(notes, "重启前的云盘保存结果未能确认，请到云盘核对")
 				}
@@ -677,23 +678,17 @@ func (s *Service) save(ctx context.Context, j Job) {
 	if de, _ := out["drive_error"].(string); de != "" {
 		notes = append(notes, "云盘保存失败："+de)
 	}
-	if se, _ := out["sample_error"].(string); se != "" {
-		notes = append(notes, "试听生成失败")
-	}
 	if registered && j.SaveDrive && j.DrivePath == "" {
 		notes = append(notes, "重启前的云盘保存结果未能确认，请到云盘核对")
 	}
-	dir := s.jobDir(j.ID)
-	var sample []byte
-	if f, err := os.Create(filepath.Join(dir, "sample.wav.part")); err == nil {
-		dErr := s.nodes.DownloadFromNode(ctx, j.NodeID, remoteJobDir(j.ID)+"/out/sample.wav", f)
-		_ = f.Close()
-		if dErr == nil {
-			_ = os.Rename(filepath.Join(dir, "sample.wav.part"), filepath.Join(dir, "sample.wav"))
-			sample, _ = os.ReadFile(filepath.Join(dir, "sample.wav"))
-		} else {
-			_ = os.Remove(filepath.Join(dir, "sample.wav.part"))
-		}
+	sample, sampleErr := s.publishTrainingSample(ctx, j, out)
+	if sampleErr != nil {
+		notes = append(notes, sampleErr.Error())
+	}
+	// 音色登记后即使进程重启，快速恢复也能辨别此次试听是否发布成功。
+	if err := s.update(ctx, j.ID, "sample_available = ?", sampleErr == nil); err != nil {
+		s.fail(ctx, j.ID, "记录训练试听状态失败："+err.Error())
+		return
 	}
 	var loraBytes int64
 	if files, ok := out["files"].(map[string]any); ok {
@@ -893,11 +888,15 @@ func (s *Service) SegmentAudio(ctx context.Context, id string, idx int) ([]byte,
 
 // Sample 返回训练完成后的试听录音。
 func (s *Service) Sample(ctx context.Context, id string) ([]byte, error) {
-	if !jobIDRe.MatchString(id) {
+	job, err := s.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !job.HasSample {
 		return nil, ErrNotFound
 	}
 	b, err := os.ReadFile(filepath.Join(s.jobDir(id), "sample.wav"))
-	if err != nil {
+	if err != nil || len(b) == 0 {
 		return nil, ErrNotFound
 	}
 	return b, nil

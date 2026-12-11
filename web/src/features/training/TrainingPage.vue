@@ -7,6 +7,7 @@ import { CheckCircle2, Cloud, Download, Loader2, Mic, Pause, Play, RefreshCw, Sq
 import type { components } from "@/shared/api/schema.generated";
 import { apiFetch, getStoredToken, resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
+import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { base64ToBlobUrl, blobToMonoWav, bytesToBase64 } from "./audioPrep";
 
 type Job = components["schemas"]["Job"];
@@ -243,7 +244,10 @@ const detailQ = useQuery({
   queryKey: computed(() => ["training-job", selectedId.value]),
   queryFn: () => apiFetch<Job>(`/api/training/jobs/${encodeURIComponent(selectedId.value)}`),
   enabled: computed(() => Boolean(selectedId.value)),
-  refetchInterval: (q) => (q.state.data && ACTIVE.includes(q.state.data.status) ? 5000 : false)
+  refetchInterval: (q) => {
+    const status = q.state.data?.status ?? jobs.value.find(item => item.id === q.queryKey[1])?.status;
+    return status && ACTIVE.includes(status) ? 5000 : false;
+  }
 });
 const job = computed(() => detailQ.data.value);
 
@@ -387,25 +391,61 @@ async function deleteJob() {
 
 // ---------- 试听 ----------
 const playing = ref("");
-let player: HTMLAudioElement | null = null;
-const urls: string[] = [];
-async function play(key: string, path: string) {
+interface AudioPreview {
+  controller: AbortController;
+  player?: HTMLAudioElement;
+  url?: string;
+}
+let preview: AudioPreview | undefined;
+
+function stopPreview() {
+  const current = preview;
+  preview = undefined;
+  playing.value = "";
+  if (!current) return;
+  current.controller.abort();
+  if (current.player) {
+    current.player.onended = null;
+    current.player.onerror = null;
+    current.player.pause();
+    current.player.removeAttribute("src");
+    current.player.load();
+  }
+  if (current.url) URL.revokeObjectURL(current.url);
+}
+
+watch(selectedId, stopPreview, { flush: "sync" });
+
+async function play(jobId: string, part: number | "sample") {
+  if (jobId !== selectedId.value) return;
+  const key = `${jobId}:${part}`;
   if (playing.value === key) {
-    player?.pause();
-    playing.value = "";
+    stopPreview();
     return;
   }
+  stopPreview();
+  const current: AudioPreview = { controller: new AbortController() };
+  preview = current;
+  playing.value = key;
   try {
-    playing.value = key;
-    const res = await apiFetch<{ audio_b64: string }>(path);
-    const url = base64ToBlobUrl(res.audio_b64);
-    urls.push(url);
-    player?.pause();
-    player = new Audio(url);
-    player.onended = () => (playing.value = "");
-    await player.play();
+    const suffix = part === "sample" ? "sample" : `segments/${part}/audio`;
+    const res = await apiFetch<{ audio_b64: string }>(`/api/training/jobs/${encodeURIComponent(jobId)}/${suffix}`, {
+      signal: current.controller.signal
+    });
+    if (preview !== current) return;
+    current.url = base64ToBlobUrl(res.audio_b64);
+    const audio = new Audio(current.url);
+    current.player = audio;
+    audio.onended = () => { if (preview === current) stopPreview(); };
+    audio.onerror = () => {
+      if (preview !== current) return;
+      stopPreview();
+      ui.notify("error", "试听失败", "浏览器无法播放这段音频。");
+    };
+    await audio.play();
   } catch (err) {
-    playing.value = "";
+    if (preview !== current) return;
+    stopPreview();
     ui.notify("error", "试听失败", err instanceof Error ? err.message : "");
   }
 }
@@ -429,8 +469,7 @@ async function downloadLora() {
 }
 
 onBeforeUnmount(() => {
-  player?.pause();
-  urls.forEach((u) => URL.revokeObjectURL(u));
+  stopPreview();
   clearAudio();
   if (recorder?.state === "recording") recorder.stop();
   recorder?.stream.getTracks().forEach((t) => t.stop());
@@ -532,7 +571,15 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
           <h2 class="font-semibold text-nexus-text">训练任务</h2>
           <button type="button" class="nexus-btn-secondary px-2 py-1" title="刷新" @click="refreshAll"><RefreshCw class="h-3.5 w-3.5" /></button>
         </div>
-        <p v-if="!jobs.length" class="text-xs text-nexus-muted">还没有训练任务。</p>
+        <QueryErrorBanner
+          v-if="jobsQ.isError.value"
+          :title="jobsQ.data.value ? '训练任务列表刷新失败，当前显示上次记录' : '训练任务列表读取失败'"
+          :message="jobsQ.error.value?.message"
+          :retrying="jobsQ.isFetching.value"
+          @retry="jobsQ.refetch()"
+        />
+        <p v-else-if="jobsQ.isLoading.value" class="text-xs text-nexus-muted">正在读取训练任务…</p>
+        <p v-else-if="!jobs.length" class="text-xs text-nexus-muted">还没有训练任务。</p>
         <button
           v-for="j in jobs"
           :key="j.id"
@@ -553,6 +600,13 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
       </aside>
 
       <section v-if="job" class="space-y-4 rounded-2xl border border-nexus-border bg-nexus-surface p-4">
+        <QueryErrorBanner
+          v-if="detailQ.isError.value"
+          title="训练任务详情刷新失败，当前显示上次进度"
+          :message="detailQ.error.value?.message"
+          :retrying="detailQ.isFetching.value"
+          @retry="detailQ.refetch()"
+        />
         <div class="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h2 class="text-base font-semibold text-nexus-text">{{ job.name }}</h2>
@@ -574,8 +628,9 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
           <div class="max-h-[28rem] space-y-1.5 overflow-y-auto pr-1">
             <div v-for="s in edits" :key="s.idx" class="flex items-center gap-2 rounded-lg border border-nexus-border px-2 py-1.5" :class="s.enabled ? '' : 'opacity-50'">
               <input v-model="s.enabled" type="checkbox" class="h-4 w-4 shrink-0" :title="s.enabled ? '取消勾选则不参与训练' : '勾选参与训练'" />
-              <button type="button" class="nexus-btn-secondary shrink-0 px-1.5 py-1" @click="play(`seg-${s.idx}`, `/api/training/jobs/${job.id}/segments/${s.idx}/audio`)">
-                <component :is="playing === `seg-${s.idx}` ? Pause : Play" class="h-3 w-3" />
+              <button type="button" class="nexus-btn-secondary shrink-0 px-1.5 py-1"
+                :aria-label="playing === `${job.id}:${s.idx}` ? '暂停试听' : '试听此句'" @click="play(job.id, s.idx)">
+                <component :is="playing === `${job.id}:${s.idx}` ? Pause : Play" class="h-3 w-3" />
               </button>
               <span class="w-12 shrink-0 font-mono text-[11px] text-nexus-muted">{{ (s.end - s.start).toFixed(1) }}s</span>
               <input v-model="s.text" maxlength="300" class="nexus-input min-w-0 flex-1 py-1 text-xs" />
@@ -643,8 +698,8 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
 
         <template v-if="job.status === 'done'">
           <div class="flex flex-wrap gap-2">
-            <button v-if="job.has_sample" type="button" class="nexus-btn-primary py-1.5" @click="play('sample', `/api/training/jobs/${job.id}/sample`)">
-              <component :is="playing === 'sample' ? Pause : Play" class="h-3.5 w-3.5" />试听训练效果
+            <button v-if="job.has_sample" type="button" class="nexus-btn-primary py-1.5" @click="play(job.id, 'sample')">
+              <component :is="playing === `${job.id}:sample` ? Pause : Play" class="h-3.5 w-3.5" />试听训练效果
             </button>
             <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" @click="downloadLora">
               <Download class="h-3.5 w-3.5" />下载训练结果（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
@@ -663,7 +718,16 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
           </button>
         </div>
       </section>
-      <section v-else class="rounded-2xl border border-dashed border-nexus-border p-8 text-center text-nexus-muted">选择左侧任务查看详情</section>
+      <QueryErrorBanner
+        v-else-if="selectedId && detailQ.isError.value"
+        title="训练任务详情读取失败"
+        :message="detailQ.error.value?.message"
+        :retrying="detailQ.isFetching.value"
+        @retry="detailQ.refetch()"
+      />
+      <section v-else-if="selectedId || jobs.length" class="rounded-2xl border border-dashed border-nexus-border p-8 text-center text-nexus-muted">
+        {{ selectedId ? "正在读取任务详情…" : "选择左侧任务查看详情" }}
+      </section>
     </div>
   </div>
 </template>

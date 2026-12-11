@@ -36,7 +36,7 @@ const props = withDefaults(
     subscriptions?: SubscriptionOut[];
     selectedSubscriptionId?: string;
     testingScope: string | null;
-    togglingNodeId: string | null;
+    togglingNodeIds: ReadonlySet<string>;
     togglingRegionCode?: string | null;
     batchBusy?: boolean;
     initialStatus?: ProxyStatusFilter;
@@ -621,7 +621,7 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
               </button>
               <button
                 type="button"
-                :disabled="togglingNodeId === node.id"
+                :disabled="togglingNodeIds.has(node.id)"
                 class="inline-flex min-h-[36px] items-center justify-center gap-1 rounded-xl border border-nexus-border bg-nexus-surface px-2 py-1.5 text-xs font-medium text-nexus-secondary transition hover:text-nexus-text disabled:opacity-40"
                 @click="emit('toggle-node', node)"
               >
@@ -705,7 +705,7 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
                     </button>
                     <button
                       type="button"
-                      :disabled="togglingNodeId === node.id"
+                      :disabled="togglingNodeIds.has(node.id)"
                       class="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-muted transition hover:text-nexus-text disabled:opacity-40"
                       @click="emit('toggle-node', node)"
                     >

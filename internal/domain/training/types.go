@@ -65,6 +65,8 @@ type Job struct {
 	FinishedAt    string    `json:"finished_at"`
 	CreatedAt     string    `json:"created_at"`
 	UpdatedAt     string    `json:"updated_at"`
+
+	samplePublished *bool // nil 表示旧版归档没有记录试听发布结果。
 }
 
 // CreateInput 新建训练任务：录音须为 16 位 PCM WAV（网页会自动转成 16kHz 单声道）。

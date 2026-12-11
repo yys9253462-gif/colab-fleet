@@ -27,6 +27,7 @@ import { copyToClipboard } from "@/shared/utils/format";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
+import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import ChatMarkdownView from "./ChatMarkdownView.vue";
 import { buildReadableDownloadName } from "./downloadName";
 
@@ -108,12 +109,11 @@ const props = defineProps<{
   model: string;
   apiKey: string;
   issuingKey?: boolean;
-  nodeId?: string;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
 }>();
 
 const emit = defineEmits<{
-  (e: "archive", payload: { prompt: string; outputText: string; params: Record<string, unknown> }): void;
+  (e: "archive", payload: PlaygroundArchiveResult): void;
   (e: "request-quick-key"): void;
 }>();
 
@@ -122,9 +122,9 @@ const messages = ref<ChatMessage[]>([]);
 const inputText = ref("");
 const systemPrompt = ref("");
 // 默认中性留空，不向网关强传 temperature / top_p / max_tokens，确保在线模型热调生效且绝不截断思考链
-const temperatureInput = ref("");
-const topPInput = ref("");
-const maxTokensInput = ref("");
+const temperatureInput = ref<string | number>("");
+const topPInput = ref<string | number>("");
+const maxTokensInput = ref<string | number>("");
 const streaming = ref(false);
 const errorText = ref("");
 const missingKeyError = ref(false);
@@ -141,7 +141,7 @@ let scrollRafId: number | null = null;
 let copyAllTimer: number | null = null;
 
 const hasCustomParams = computed(() =>
-  Boolean(temperatureInput.value.trim() || topPInput.value.trim() || maxTokensInput.value.trim())
+  [temperatureInput.value, topPInput.value, maxTokensInput.value].some((value) => value !== "")
 );
 const activePresetKey = computed(() => {
   const cur = systemPrompt.value.trim();
@@ -187,9 +187,9 @@ watch(
       void nextTick(() => inputEl.value?.focus());
     }
     if (p.params) {
-      temperatureInput.value = p.params.temperature !== undefined ? String(p.params.temperature) : "";
-      topPInput.value = p.params.top_p !== undefined ? String(p.params.top_p) : "";
-      maxTokensInput.value = p.params.max_tokens !== undefined ? String(p.params.max_tokens) : "";
+      temperatureInput.value = String(p.params.temperature ?? "").trim();
+      topPInput.value = String(p.params.top_p ?? "").trim();
+      maxTokensInput.value = String(p.params.max_tokens ?? "").trim();
     }
   },
   { immediate: true }
@@ -438,7 +438,8 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   const prompt = (overrideText ?? inputText.value).trim();
   if (!prompt || streaming.value) return;
   missingKeyError.value = false;
-  if (!props.model.trim()) {
+  const model = props.model.trim();
+  if (!model) {
     errorText.value = "请先在上方选择或输入目标在线模型标识";
     return;
   }
@@ -448,17 +449,17 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
     return;
   }
 
-  const parsedTemp = temperatureInput.value.trim() === "" ? undefined : Number(temperatureInput.value);
+  const parsedTemp = temperatureInput.value === "" ? undefined : Number(temperatureInput.value);
   if (parsedTemp !== undefined && (!Number.isFinite(parsedTemp) || parsedTemp < 0 || parsedTemp > 2)) {
     errorText.value = "采样温度须在 0 ~ 2 之间，留空则跟随在线模型热调默认。";
     return;
   }
-  const parsedTopP = topPInput.value.trim() === "" ? undefined : Number(topPInput.value);
+  const parsedTopP = topPInput.value === "" ? undefined : Number(topPInput.value);
   if (parsedTopP !== undefined && (!Number.isFinite(parsedTopP) || parsedTopP <= 0 || parsedTopP > 1)) {
     errorText.value = "核采样（Top-P）须在 0 ~ 1 之间（不含 0），留空则跟随在线模型热调默认。";
     return;
   }
-  const parsedMaxTokens = maxTokensInput.value.trim() === "" ? undefined : Math.round(Number(maxTokensInput.value));
+  const parsedMaxTokens = maxTokensInput.value === "" ? undefined : Math.round(Number(maxTokensInput.value));
   if (parsedMaxTokens !== undefined && (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 1)) {
     errorText.value = "最大输出词元数须为正整数，留空则不截断输出。";
     return;
@@ -482,7 +483,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
     id: `a-${Date.now() + 1}`,
     role: "assistant",
     content: "",
-    modelName: props.model.trim() || undefined,
+    modelName: model,
     reasoning: "",
     reasoningOpen: true,
     userToggledReasoning: false,
@@ -500,7 +501,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   }
 
   const reqBody: Record<string, unknown> = {
-    model: props.model.trim(),
+    model,
     messages: reqMessages,
     stream: true
   };
@@ -590,6 +591,8 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
     assistantMsg.latencyMs = Math.round(performance.now() - started);
     if (assistantMsg.content || (assistantMsg.toolCalls?.length ?? 0) > 0) {
       emit("archive", {
+        model,
+        nodeId: archiveNodeId(res),
         prompt,
         outputText: (assistantMsg.content || "[触发工具调用]").slice(0, 2000),
         params: {

@@ -78,7 +78,7 @@ const addModalOpen = ref(false);
 const editingRawSub = ref<SubscriptionOut | null>(null);
 const activeSubFilterId = ref<string>("ALL");
 const syncingSubIds = ref(new Set<string>());
-const togglingNodeId = ref<string | null>(null);
+const togglingNodeIds = ref(new Set<string>());
 const togglingRegionCode = ref<string | null>(null);
 const testingScope = ref<string | null>(null);
 const pendingDeleteSub = ref<SubscriptionOut | null>(null);
@@ -90,8 +90,8 @@ const overviewQuery = useQuery({
   queryFn: () => apiFetch<OverviewOut>("/api/proxies/overview")
 });
 
-function refreshOverview(): void {
-  void queryClient.invalidateQueries({ queryKey: ["proxies-overview"] });
+function refreshOverview() {
+  return queryClient.invalidateQueries({ queryKey: ["proxies-overview"] });
 }
 
 const syncSubMutation = useMutation({
@@ -172,22 +172,28 @@ const toggleRegionMutation = useMutation({
 });
 
 const toggleNodeMutation = useMutation({
-  mutationFn: (node: ProxyNodeOut) => {
-    togglingNodeId.value = node.id;
-    return apiFetch<ProxyNodeOut>(`/api/proxies/nodes/${encodeURIComponent(node.id)}`, {
+  mutationFn: (node: ProxyNodeOut) =>
+    apiFetch<ProxyNodeOut>(`/api/proxies/nodes/${encodeURIComponent(node.id)}`, {
       method: "PATCH",
       body: { enabled: !node.enabled }
-    });
-  },
+    }),
   onSuccess: (updated) => {
     ui.notify("info", `节点「${updated.name}」已${updated.enabled ? "启用" : "停用"}`);
-    refreshOverview();
+    return refreshOverview();
   },
-  onError: (err) => ui.notify("error", "切换节点状态失败", err instanceof Error ? err.message : ""),
-  onSettled: () => {
-    togglingNodeId.value = null;
+  onError: (err, node) => {
+    ui.notify("error", `节点「${node.name}」${node.enabled ? "停用" : "启用"}失败`, err instanceof Error ? err.message : "");
+  },
+  onSettled: (_updated, _error, node) => {
+    togglingNodeIds.value.delete(node.id);
   }
 });
+
+function toggleNode(node: ProxyNodeOut): void {
+  if (togglingNodeIds.value.has(node.id)) return;
+  togglingNodeIds.value.add(node.id);
+  toggleNodeMutation.mutate(node);
+}
 
 const deleteNodeMutation = useMutation({
   mutationFn: (id: string) =>
@@ -548,7 +554,7 @@ function runTestNode(node: ProxyNodeOut): void {
         :subscriptions="subscriptions"
         :selected-subscription-id="activeSubFilterId"
         :testing-scope="testingScope"
-        :toggling-node-id="togglingNodeId"
+        :toggling-node-ids="togglingNodeIds"
         :toggling-region-code="togglingRegionCode"
         :batch-busy="batchDisableFailedMutation.isPending.value || batchDeleteFailedMutation.isPending.value"
         :initial-status="initialProxyStatus"
@@ -557,7 +563,7 @@ function runTestNode(node: ProxyNodeOut): void {
         @test-region="runTestRegion"
         @toggle-region="(p) => toggleRegionMutation.mutate(p)"
         @test-node="runTestNode"
-        @toggle-node="(n) => toggleNodeMutation.mutate(n)"
+        @toggle-node="toggleNode"
         @request-delete="(n) => (pendingDeleteNode = n)"
         @batch-disable-failed="(list) => batchDisableFailedMutation.mutate(list)"
         @batch-delete-failed="(list) => (pendingBatchDeleteNodes = list)"
