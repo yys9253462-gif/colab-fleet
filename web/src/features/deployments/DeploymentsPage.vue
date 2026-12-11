@@ -19,6 +19,8 @@ import OnlineNodesBanner, { type MergedNodeStatus } from "./OnlineNodesBanner.vu
 const TuningReconfigureModal = defineAsyncComponent(() => import("./TuningReconfigureModal.vue"));
 import { buildParamBadges, resolveCardTelemetry } from "./deploymentHelpers";
 import { isSshNode } from "../recipes/nodeSource";
+import { useAccountSummary, usePoolNodes } from "../accounts/poolQueries";
+import { useNodeAccountPoints } from "../accounts/useNodeAccountPoints";
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
@@ -85,10 +87,8 @@ const depsQuery = useQuery({
   queryFn: () =>
     apiFetch<DeploymentsListRes>("/api/recipes/deployments?limit=100")
 });
-const nodesQuery = useQuery({
-  queryKey: ["pool-nodes"],
-  queryFn: () => apiFetch<{ items: PoolNodeOut[] | null; total: number }>("/api/pool/nodes")
-});
+const accountsQuery = useAccountSummary(60_000);
+const nodesQuery = usePoolNodes(60_000);
 const recipesQuery = useQuery({
   queryKey: ["recipes-catalog"],
   queryFn: () => apiFetch<{ items: RecipeOut[] | null; total: number }>("/api/recipes")
@@ -99,6 +99,16 @@ const nodes = computed(() => nodesQuery.data.value?.items || []);
 const recipes = computed(() => recipesQuery.data.value?.items || []);
 const nodeById = computed(() => new Map(nodes.value.map((n) => [n.id, n])));
 const recipeById = computed(() => new Map(recipes.value.map((r) => [r.id, r])));
+const { nowMs, nodePoints } = useNodeAccountPoints(
+  () => accountsQuery.data.value?.items ?? [],
+  () => nodes.value,
+  () => accountsQuery.data.value?.mode
+);
+
+function hostNodeFor(deployment: RecipeDeploymentOut) {
+  const node = nodeById.value.get(deployment.node_id);
+  return node?.mode === deployment.mode ? node : undefined;
+}
 
 function isActiveStatus(st: string): boolean {
   const s = (st || "").toLowerCase();
@@ -479,7 +489,7 @@ function handleRedeploy(dep: RecipeDeploymentOut): void {
 }
 
 function refreshAll(): void {
-  void Promise.all([depsQuery.refetch(), nodesQuery.refetch()]);
+  void Promise.all([depsQuery.refetch(), nodesQuery.refetch(), accountsQuery.refetch()]);
 }
 </script>
 
@@ -493,6 +503,20 @@ function refreshAll(): void {
     @retry="depsQuery.refetch()"
   />
   <div v-if="depsQuery.data.value || !depsQuery.isError.value" class="space-y-4">
+    <QueryErrorBanner
+      v-if="nodesQuery.isError.value"
+      title="承载显卡信息加载失败"
+      :message="nodesQuery.error.value?.message"
+      :retrying="nodesQuery.isFetching.value"
+      @retry="nodesQuery.refetch()"
+    />
+    <QueryErrorBanner
+      v-if="accountsQuery.isError.value"
+      title="显卡所属账号和余额加载失败"
+      :message="accountsQuery.error.value?.message"
+      :retrying="accountsQuery.isFetching.value"
+      @retry="accountsQuery.refetch()"
+    />
     <!-- 精简页头工具条（手机端压缩顶部间距与统计条，确保首张运行中模型卡在 390×844 首屏直接可见） -->
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
       <p class="hidden text-nexus-muted sm:block">
@@ -694,7 +718,9 @@ function refreshAll(): void {
         :key="dep.id"
         :deployment="dep"
         :active="isActiveStatus(dep.status)"
-        :host-node="nodeById.get(dep.node_id)"
+        :host-node="hostNodeFor(dep)"
+        :account-points="nodePoints(hostNodeFor(dep))"
+        :account-now-ms="nowMs"
         :live-status="liveMap[dep.id]"
         :telemetry="getTelemetry(dep)"
         :param-badges="buildParamBadges(dep)"

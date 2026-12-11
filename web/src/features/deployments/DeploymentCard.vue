@@ -32,6 +32,9 @@ import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ClientConnectDrawer from "./ClientConnectDrawer.vue";
 import ModelSpeedReadout from "./ModelSpeedReadout.vue";
+import NodeAccountPoints from "../accounts/NodeAccountPoints.vue";
+import NodeExpiryCountdown from "../accounts/NodeExpiryCountdown.vue";
+import type { AccountPoints } from "../accounts/poolAccountPoints";
 import { deploymentAudioProtocol } from "../playground/audioCapabilities";
 import {
   adaptLiveStatusTextForModality,
@@ -76,6 +79,8 @@ const props = defineProps<{
   deployment: RecipeDeploymentOut;
   active: boolean;
   hostNode?: PoolNodeOut;
+  accountPoints?: AccountPoints;
+  accountNowMs: number;
   liveStatus?: LiveStatus;
   telemetry: CardTelemetry;
   paramBadges: string[];
@@ -494,6 +499,17 @@ onBeforeUnmount(() => {
         {{ bundleCopied ? "已复制" : freshKey ? "复制完整三件套" : "复制地址与模型" }}
       </button>
     </div>
+
+    <div v-if="hostNode?.source_type === 'colab'" class="space-y-1 text-[11px] text-nexus-muted">
+      <NodeAccountPoints
+        :account="accountPoints"
+        :label="hostNode.account_alias"
+        :linked="Boolean(hostNode.account_id)"
+        :simulation="hostNode.mode === 'simulation'"
+      />
+      <NodeExpiryCountdown :node="hostNode" :now-ms="accountNowMs" />
+    </div>
+    <p v-else-if="!hostNode" class="text-[11px] text-nexus-muted">暂无承载显卡信息</p>
 
     <!-- 实时显卡占用率监控条 -->
     <GpuTelemetryBar

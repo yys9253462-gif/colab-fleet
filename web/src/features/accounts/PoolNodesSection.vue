@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 显卡池节点列表（来源筛选、立即心跳、工作台直达、编辑名称备注、保活开关与停机结算）
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, ref } from "vue";
 import { Activity, ArrowUpRight, Boxes, HeartPulse, Pencil, Play, PowerOff, Rocket, RotateCcw, Server, Terminal, Trash2, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
@@ -8,10 +8,11 @@ import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCuRate, formatDuration, maskSensitive } from "@/shared/utils/format";
-import { needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
+import { formatCuRate, formatDuration, formatShortTime, maskSensitive } from "@/shared/utils/format";
+import { cloudNodeExpiryAt, isGrabTimeExact, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
 import NodeAccountPoints from "./NodeAccountPoints.vue";
-import { poolAccountPoints } from "./poolAccountPoints";
+import NodeExpiryCountdown from "./NodeExpiryCountdown.vue";
+import { useNodeAccountPoints } from "./useNodeAccountPoints";
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 
@@ -88,17 +89,7 @@ const emit = defineEmits<{
 
 const ui = useUiStore();
 
-// 运行时长每 30 秒刷新一次（卸载时清理定时器）。
-const nowMs = ref(Date.now());
-const runtimeTimer = window.setInterval(() => {
-  nowMs.value = Date.now();
-}, 30_000);
-onBeforeUnmount(() => window.clearInterval(runtimeTimer));
-
-const points = computed(() => poolAccountPoints(props.accounts, props.nodes, props.accountMode ?? "", nowMs.value));
-function nodePoints(node: PoolNodeOut) {
-  return node.account_id && node.mode === props.accountMode ? points.value.get(node.account_id) : undefined;
-}
+const { nowMs, nodePoints } = useNodeAccountPoints(() => props.accounts, () => props.nodes, () => props.accountMode);
 
 function nodeUptimeText(node: PoolNodeOut): string {
   const started = Date.parse(node.created_at);
@@ -106,42 +97,10 @@ function nodeUptimeText(node: PoolNodeOut): string {
   return formatDuration(Math.max(0, (nowMs.value - started) / 1000));
 }
 
-// Colab 云卡自开卡起最长运行 24 小时，到点由谷歌自动回收销卡。
-const CLOUD_MAX_LIFETIME_MS = 24 * 3600 * 1000;
-
-// 只有抢卡胜出写入的节点 created_at 就是谷歌分配时间；同步或游离卡巡检纳管的节点记录的是发现时间，实际销卡可能更早。
-function isGrabTimeExact(node: PoolNodeOut): boolean {
-  // 抢卡胜出（node-race-）与按官方 CLI 历史取到真实分配时间的纳管卡（node-adopt-）开卡时间准确；名称可被用户改掉，不能据名称判断。
-  return node.id.startsWith("node-race-") || node.id.startsWith("node-adopt-");
-}
-
-function nodeStartedAtText(node: PoolNodeOut): string {
-  const started = new Date(node.created_at);
-  if (Number.isNaN(started.getTime())) return "--";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(started.getMonth() + 1)}-${pad(started.getDate())} ${pad(started.getHours())}:${pad(started.getMinutes())}`;
-}
-
-/** 距 24 小时自动销卡还剩多久；不足 3 小时显示黄色、不足 1 小时显示红色。 */
-function nodeExpiryInfo(node: PoolNodeOut): { text: string; at: string; tone: "ok" | "warn" | "danger" } | null {
-  if (node.source_type === "ssh") return null;
-  const started = Date.parse(node.created_at);
-  if (!Number.isFinite(started)) return null;
-  const expiresAt = started + CLOUD_MAX_LIFETIME_MS;
-  const leftMs = expiresAt - nowMs.value;
-  const d = new Date(expiresAt);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const at = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  if (leftMs <= 0) return { text: "已到 24 小时，即将被自动销卡", at, tone: "danger" };
-  const hours = leftMs / 3600_000;
-  return { text: formatDuration(leftMs / 1000), at, tone: hours < 1 ? "danger" : hours < 3 ? "warn" : "ok" };
-}
-
 function balanceRunsOutBeforeExpiry(node: PoolNodeOut): boolean {
-  const hours = node.source_type === "colab" ? nodePoints(node)?.runwayHours : null;
-  if (hours == null || hours <= 0) return false;
-  const expiry = Date.parse(node.created_at) + CLOUD_MAX_LIFETIME_MS - nowMs.value;
-  return hours * 3_600_000 < expiry;
+  const expiresAt = cloudNodeExpiryAt(node);
+  const hours = nodePoints(node)?.runwayHours;
+  return expiresAt != null && hours != null && hours > 0 && hours * 3_600_000 < expiresAt - nowMs.value;
 }
 const sourceFilter = ref<"all" | "colab" | "ssh">("all");
 const stateFilter = ref<"all" | "online" | "attention">("all");
@@ -434,21 +393,10 @@ function submitEditMeta(): void {
               >
                 <span :title="isGrabTimeExact(node) ? '抢到卡的时间' : '本站纳管这张卡的时间（同步或巡检发现），实际开卡可能更早'">
                   {{ isGrabTimeExact(node) ? "开卡" : "纳管" }}
-                  <span class="num-tabular font-medium text-nexus-text">{{ nodeStartedAtText(node) }}</span>
+                  <span class="num-tabular font-medium text-nexus-text">{{ formatShortTime(node.created_at) }}</span>
                 </span>
                 <span>已运行 <span class="num-tabular font-medium text-nexus-text">{{ nodeUptimeText(node) }}</span></span>
-                <span v-if="nodeExpiryInfo(node)" :title="`开卡满 24 小时（${nodeExpiryInfo(node)!.at}）谷歌会自动回收销卡`">
-                  距自动销卡还剩
-                  <span
-                    class="num-tabular font-medium"
-                    :class="{
-                      'text-emerald-600 dark:text-emerald-400': nodeExpiryInfo(node)!.tone === 'ok',
-                      'text-amber-600 dark:text-amber-400': nodeExpiryInfo(node)!.tone === 'warn',
-                      'text-rose-600 dark:text-rose-400': nodeExpiryInfo(node)!.tone === 'danger'
-                    }"
-                  >{{ nodeExpiryInfo(node)!.text }}</span>
-                  <span class="text-nexus-muted/80">（{{ isGrabTimeExact(node) ? "" : "最晚 " }}{{ nodeExpiryInfo(node)!.at }} 销卡）</span>
-                </span>
+                <NodeExpiryCountdown v-if="node.source_type === 'colab'" :node="node" :now-ms="nowMs" />
                 <span v-else-if="node.source_type === 'ssh'">自有主机 · 不限时</span>
                 <span v-if="balanceRunsOutBeforeExpiry(node)" class="w-full text-amber-600 dark:text-amber-400">账号余额预计先于本卡自动销卡耗尽</span>
               </div>

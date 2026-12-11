@@ -2,6 +2,17 @@ import type { components } from "@/shared/api/schema.generated";
 
 type Node = components["schemas"]["PoolNodeOut"];
 
+/** 抢卡回执或官方会话历史提供开卡时间，其他云卡只记录本站发现时间。 */
+export function isGrabTimeExact(node: Node): boolean {
+  return node.id.startsWith("node-race-") || node.id.startsWith("node-adopt-");
+}
+
+export function cloudNodeExpiryAt(node: Node): number | null {
+  if (node.source_type !== "colab" || (node.status !== "running" && node.status !== "warm")) return null;
+  const started = Date.parse(node.created_at);
+  return Number.isFinite(started) ? started + 24 * 3_600_000 : null;
+}
+
 export function needsReleaseCheck(node: Node): boolean {
   return node.source_type === "colab" && node.status === "stopped" && !node.verified_stopped;
 }
