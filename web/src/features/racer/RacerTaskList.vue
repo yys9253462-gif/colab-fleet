@@ -37,6 +37,9 @@ const expandedAll = ref(false);
 const finishedCount = computed(
   () => props.tasks.filter((t) => t.status !== "running" && t.status !== "pending").length
 );
+const unconfirmedTasks = computed(() => new Set(
+  props.tasks.filter((task) => task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
+));
 
 function isRunningTask(task: RacerTaskOut): boolean {
   return task.status === "running" || task.status === "pending";
@@ -77,6 +80,9 @@ function taskStatusMeta(task: RacerTaskOut): { label: string; tone: StatusTone; 
   if (st === "stopped" || st === "cancelled") {
     return { label: "已停止", tone: "neutral", pulse: false, barClass: "bg-slate-400/70" };
   }
+  if (unconfirmedTasks.value.has(task.id)) {
+    return { label: "待核对云端实例", tone: "warning", pulse: false, barClass: "bg-amber-500" };
+  }
   return { label: "未中签", tone: "danger", pulse: false, barClass: "bg-rose-500/80" };
 }
 
@@ -101,7 +107,7 @@ function taskRounds(task: RacerTaskOut): number {
         </div>
         <div>
           <h3 class="text-sm font-semibold leading-tight text-nexus-text">近期竞速任务</h3>
-          <p class="text-[11px] text-nexus-muted">点击任意卡片可在上方终端回看该任务详细日志</p>
+          <p class="text-[11px] text-nexus-muted">选择任务可回看该任务最近的日志</p>
         </div>
       </div>
       <div class="flex shrink-0 items-center gap-2">
@@ -190,7 +196,7 @@ function taskRounds(task: RacerTaskOut): number {
 
         <div class="min-w-0 flex-1 space-y-1.5">
           <div class="flex flex-wrap items-center gap-1.5">
-            <span class="truncate font-semibold text-nexus-text">{{ task.name }}</span>
+            <button type="button" class="truncate text-left font-semibold text-nexus-text hover:underline" @click.stop="emit('select', task.id)">{{ task.name }}</button>
             <StatusBadge
               :label="taskStatusMeta(task).label"
               :tone="taskStatusMeta(task).tone"
@@ -223,6 +229,10 @@ function taskRounds(task: RacerTaskOut): number {
               <Clock class="h-3 w-3 opacity-70" />
               {{ formatShortTime(task.created_at) }}
             </span>
+          </div>
+          <div v-if="unconfirmedTasks.has(task.id)" class="space-y-1 rounded-lg bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200" @click.stop>
+            <p>云端尚未确认清理结果。再次申请前，请扫描游离卡并核对是否仍在计费。</p>
+            <RouterLink to="/gpu-pool" class="inline-block font-semibold underline">前往显卡池核对</RouterLink>
           </div>
         </div>
 

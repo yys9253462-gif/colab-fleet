@@ -335,8 +335,12 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 			return "", wrapProxyErr()
 		case strings.Contains(line, "authorization code"), strings.Contains(line, "http 401"), strings.Contains(line, "http 403"), strings.Contains(line, "unauthorized"), strings.Contains(line, "forbidden"):
 			return "", ErrAuth
-		case strings.Contains(line, "http 502"), strings.Contains(line, "http 503"), strings.Contains(line, "http 504"),
-			strings.Contains(line, "service unavailable"), strings.Contains(line, "temporarily unavailable"), strings.Contains(line, "no capacity"):
+		case strings.Contains(line, "http 502"), strings.Contains(line, "502 bad gateway"):
+			return "", &APIError{StatusCode: 502, Message: "上游网关返回 HTTP 502"}
+		case strings.Contains(line, "http 504"), strings.Contains(line, "504 gateway timeout"):
+			return "", &APIError{StatusCode: 504, Message: "上游网关返回 HTTP 504"}
+		case strings.Contains(line, "http 503"),
+			strings.Contains(line, "503 service unavailable"), strings.Contains(line, "no capacity"):
 			return "", ErrNoCapacity
 		case strings.Contains(line, "http 429"), strings.Contains(line, "429 too many requests"):
 			return "", ErrRateLimit
@@ -546,9 +550,20 @@ func (p *CLIProfile) Allocate(ctx context.Context, name, accelerator string, hig
 	return p.AllocateViaProxy(ctx, name, accelerator, highMem, nil)
 }
 
+func unconfirmedCLIAllocation(name string, attemptErr error, detail string) error {
+	var gateway *APIError
+	if errors.As(attemptErr, &gateway) {
+		detail = fmt.Sprintf("上游网关返回 HTTP %d；%s", gateway.StatusCode, detail)
+	}
+	return fmt.Errorf("%w；%s，请核对本次 CLI 会话 %s", ErrRuntimeCleanupUnconfirmed, detail, name)
+}
+
 // AllocateViaProxy 通过官方命令行申请显卡；当传入区域代理拨号函数 dialFn 时，自动拉起短命本机回环代理桥
 // 将官方命令行流量经由代理池指定国家节点发出，支持同账号多国家真并发探测且严格按会话名核验防双扣费。
 func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator string, highMem bool, dialFn DialContextFunc) (*CLIListedSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if p.UsesWebADC() {
 		return nil, errCLIWebCommand
 	}
@@ -596,12 +611,12 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 			}
 			if !unattributed && (errors.Is(attemptErr, ErrNoCapacity) || errors.Is(attemptErr, ErrCLIAllocationTimeout) || errors.Is(attemptErr, ErrAuth) || errors.Is(attemptErr, ErrRateLimit) || errors.Is(attemptErr, ErrAcceleratorRejected) || errors.Is(attemptErr, ErrTooManyAssignments)) {
 				if errors.Is(attemptErr, ErrCLIAllocationTimeout) {
-					return nil, fmt.Errorf("%w：谷歌机房分配 %s 等待超时（%d 秒），将自动继续下一轮探测", ErrCLIAllocationTimeout, accelerator, cliRequestTimeoutSeconds())
+					return nil, fmt.Errorf("%w：谷歌机房分配 %s 等待超时（%d 秒）", ErrCLIAllocationTimeout, accelerator, cliRequestTimeoutSeconds())
 				}
 				return nil, attemptErr
 			}
 		}
-		return nil, fmt.Errorf("%w；请核对本次 CLI 会话 %s", ErrRuntimeCleanupUnconfirmed, name)
+		return nil, unconfirmedCLIAllocation(name, attemptErr, "会话清单未能确认本次申请")
 	}
 
 	// 多区域代理并发模式：为本路探测拉起独立本机回环临时代理桥，用完立即关闭。
@@ -609,8 +624,6 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 	if err != nil {
 		return nil, fmt.Errorf("%w：%s", ErrCLIProxyFailed, err.Error())
 	}
-	defer bridge.Close()
-
 	proxyURL := bridge.ProxyURL()
 	proxyEnv := []string{
 		"HTTP_PROXY=" + proxyURL,
@@ -628,12 +641,18 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 		args = append(args, "--high-mem")
 	}
 	_, attemptErr := p.runWithEnv(ctx, proxyEnv, args...)
+	// 先关闭并等待全部转发协程，确保判断涵盖本次 CLI 的所有连接。
+	_ = bridge.Close()
 	if dialErr := bridge.LastDialError(); dialErr != nil && attemptErr != nil {
 		// 仅当本地代理桥确实录到拨号、懒握手或 403/407 故障时，才归类为代理故障并附真实底层错因。
 		attemptErr = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
+		if !bridge.connectedUpstream.Load() {
+			// 本次代理桥从未连接上游，没有云端申请需要核对。
+			return nil, attemptErr
+		}
 	} else if errors.Is(attemptErr, ErrCLIAllocationTimeout) {
 		// 代理桥无任何错误且官方 CLI 返回分配读超时：请求已送达谷歌机房，绝不误判为代理故障。
-		attemptErr = fmt.Errorf("%w：谷歌机房分配 %s 等待超时（%d 秒），代理通道正常，将自动继续下一轮探测", ErrCLIAllocationTimeout, accelerator, cliRequestTimeoutSeconds())
+		attemptErr = fmt.Errorf("%w：谷歌机房分配 %s 等待超时（%d 秒），代理通道正常", ErrCLIAllocationTimeout, accelerator, cliRequestTimeoutSeconds())
 	}
 
 	// 官方 CLI 只有在谷歌返回分配成功后才把会话写入本地 sessions.json（含运行时端点）。
@@ -656,10 +675,17 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 		defer unlock()
 		after, listErr := p.sessions(reconcile)
 		if listErr == nil {
+			unattributed := false
 			for _, s := range after {
 				if s.Name == name {
 					return &s, nil
 				}
+				if s.Name == "" {
+					unattributed = true
+				}
+			}
+			if unattributed {
+				return nil, unconfirmedCLIAllocation(name, attemptErr, "云端存在无法归属的实例")
 			}
 			if errors.Is(attemptErr, ErrCLIProxyFailed) ||
 				errors.Is(attemptErr, ErrCLIAllocationTimeout) ||
@@ -675,10 +701,7 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 			}
 		}
 	}
-	if errors.Is(attemptErr, ErrCLIProxyFailed) {
-		return nil, attemptErr
-	}
-	return nil, fmt.Errorf("%w；请核对本次 CLI 会话 %s", ErrRuntimeCleanupUnconfirmed, name)
+	return nil, unconfirmedCLIAllocation(name, attemptErr, "会话清单未能确认本次申请")
 }
 
 func cliOwner(rows []CLIListedSession, name, endpoint string) (bool, error) {

@@ -28,11 +28,12 @@ var ErrCLIAllocationTimeout = errors.New("谷歌机房分配显卡等待超时")
 // cliProxyBridge 在 127.0.0.1 随机端口上为单次官方命令行探测提供轻量、短命、带一次性随机鉴权的 HTTP CONNECT 代理桥，
 // 底层直接复用代理池内嵌 sing-box 拨号器（DialContextFunc），用完即关、零端口与协程泄漏。
 type cliProxyBridge struct {
-	listener        net.Listener
-	proxyURL        string
-	expectedAuth    string
-	dial            DialContextFunc
-	allowTestTarget bool
+	listener          net.Listener
+	proxyURL          string
+	expectedAuth      string
+	dial              DialContextFunc
+	allowTestTarget   bool
+	connectedUpstream atomic.Bool
 
 	mu          sync.Mutex
 	closed      bool
@@ -263,6 +264,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 			return
 		}
+		b.connectedUpstream.Store(true)
 		if !b.trackConn(upstream) {
 			_ = upstream.Close()
 			return
@@ -311,6 +313,8 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 			c, dErr := b.dial(ctx, network, target)
 			if dErr != nil {
 				b.recordDialError(dErr)
+			} else {
+				b.connectedUpstream.Store(true)
 			}
 			return c, dErr
 		},

@@ -303,7 +303,7 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	postRaw, err := c.doTunnelRequest(ctx, http.MethodPost, "/tun/m/assign", query, headers, accessToken)
 	if err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) {
+		if errors.As(err, &apiErr) && apiErr.StatusCode != http.StatusBadGateway && apiErr.StatusCode != http.StatusGatewayTimeout {
 			return nil, err
 		}
 		// A lost POST response can conceal a newly running instance. The
@@ -322,13 +322,9 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	if strings.TrimSpace(step2.Endpoint) == "" {
 		return nil, fmt.Errorf("%w：谷歌分配响应缺少有效运行时标识，请同步申请账号后核对", ErrRuntimeCleanupUnconfirmed)
 	}
-	resAccel := strings.TrimSpace(step2.Accelerator)
-	if resAccel == "" {
-		resAccel = accel
-	}
 	return &AssignResult{
 		NotebookHash:     nbh,
-		Accelerator:      resAccel,
+		Accelerator:      strings.TrimSpace(step2.Accelerator),
 		Endpoint:         strings.TrimSpace(step2.Endpoint),
 		Variant:          step2.Variant,
 		RuntimeProxyInfo: step2.RuntimeProxyInfo,

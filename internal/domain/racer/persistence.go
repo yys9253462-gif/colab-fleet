@@ -92,7 +92,12 @@ func (s *Service) persistWinnerNode(
 			var existing string
 			err := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode='live' AND source_type='colab' AND status!='stopped' LIMIT 1`, w.account.id, w.res.ColabEndpoint).Scan(&existing)
 			if err == nil {
-				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=?, proxy_url=?, proxy_token_encrypted=?, proxy_token_expires_at=?, notebook_hash=?, cli_session_name=COALESCE(NULLIF(?, ''),cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, w.res.ProxyTokenExpiresAt, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
+				// 同步可能已按 A100 的目录默认规格登记，胜出入池必须采用本轮核对的实测档位。
+				var measuredLabel, measuredGB any
+				if strings.HasPrefix(w.res.GPUType, "A100-") && w.res.VerifiedVRAMGB > 0 {
+					measuredLabel, measuredGB = w.res.GPUType, w.res.VerifiedVRAMGB
+				}
+				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, gpu_type=COALESCE(?, gpu_type), vram_total_gb=COALESCE(?, vram_total_gb), note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=?, proxy_url=?, proxy_token_encrypted=?, proxy_token_expires_at=?, notebook_hash=?, cli_session_name=COALESCE(NULLIF(?, ''),cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, measuredLabel, measuredGB, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, w.res.ProxyTokenExpiresAt, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
 				if err != nil {
 					return err
 				}
@@ -138,6 +143,24 @@ func (s *Service) persistWinnerNode(
 	return nodeID, err
 }
 
+// taskLogTail 为列表保留最后的任务结果，也让有待核对实例的任务在历史列表中仍有提示。
+func taskLogTail(logs []RacerLogEntry, limit int) []RacerLogEntry {
+	if len(logs) <= limit {
+		return logs
+	}
+	cut := len(logs) - limit
+	tail := append([]RacerLogEntry(nil), logs[cut:]...)
+	for i := len(logs) - 1; i >= 0; i-- {
+		if logs[i].Type == "release_unconfirmed" {
+			if i < cut {
+				tail[0] = logs[i]
+			}
+			break
+		}
+	}
+	return tail
+}
+
 func (s *Service) persistTaskState(
 	ctx context.Context,
 	taskID, status string,
@@ -147,11 +170,7 @@ func (s *Service) persistTaskState(
 	finishedAt string,
 ) {
 	rawLogs, _ := json.Marshal(logs)
-	tail := logs
-	if len(tail) > listHistoryTaskMaxLogs {
-		tail = tail[len(tail)-listHistoryTaskMaxLogs:]
-	}
-	rawTail, _ := json.Marshal(tail)
+	rawTail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
 	var winAcc, winNode, winGPU, finArg any
 	var winVRAM any
 	if winner != nil && winner.res != nil {
@@ -196,7 +215,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 		&winAcc, &winNode, &winGPU, &winVRAM,
 		&t.CancelledPeersCount, &t.ReleasedDuplicatesCount,
 		&t.DowngradeRejections, &t.CooldownSkips,
-		&logsJSON, &t.Mode, &t.CreatedAt, &finAt,
+		&t.autoKeepAlive, &t.keepAliveIntervalSec, &logsJSON, &t.Mode, &t.CreatedAt, &finAt,
 	)
 	if err != nil {
 		return RacerTaskOut{}, err

@@ -8,10 +8,11 @@ import (
 )
 
 // TelemetryProbeCommand 为 8 秒短超时单次采集 nvidia-smi 显存/利用率/温度与磁盘占用的极简命令。
-const TelemetryProbeCommand = `nvidia-smi --query-gpu=memory.total,memory.used,utilization.gpu,temperature.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1; echo "__NEXUS_DISK__"; df -BG /content 2>/dev/null || df -BG / 2>/dev/null`
+const TelemetryProbeCommand = `nvidia-smi --query-gpu=memory.total,memory.used,utilization.gpu,temperature.gpu,name --format=csv,noheader,nounits 2>/dev/null | head -n 1; echo "__NEXUS_DISK__"; df -BG /content 2>/dev/null || df -BG / 2>/dev/null`
 
 // NodeTelemetry 表示一次远端轻探针解析出的显卡与磁盘实时遥测数据。
 type NodeTelemetry struct {
+	GPUName         string
 	VRAMTotalGB     float64
 	VRAMUsedGB      float64
 	GPUUtilPercent  float64
@@ -67,6 +68,9 @@ func ParseTelemetryProbeOutput(stdout string) *NodeTelemetry {
 				out.GPUTemperatureC = &v
 				hasAny = true
 			}
+		}
+		if len(cols) >= 5 {
+			out.GPUName = strings.TrimSpace(cols[4])
 		}
 		break
 	}

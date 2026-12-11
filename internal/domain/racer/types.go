@@ -237,6 +237,8 @@ type ClearRacerHistoryResult struct {
 
 // RacerTaskOut 抢卡任务状态与过程明细输出。
 type RacerTaskOut struct {
+	autoKeepAlive           bool
+	keepAliveIntervalSec    int
 	ID                      string          `json:"id" doc:"任务编号"`
 	Name                    string          `json:"name" doc:"任务名称"`
 	Status                  string          `json:"status" doc:"任务状态：pending/running/succeeded/failed/cancelled"`

@@ -46,7 +46,7 @@ var publicResourceSegment = regexp.MustCompile(`^[[:alnum:]_][[:alnum:]_.-]*$`)
 
 // ErrRuntimeCleanupUnconfirmed stops additional allocations until the exact
 // previous runtime has been checked with the public API.
-var ErrRuntimeCleanupUnconfirmed = errors.New("Google 尚未确认上一次运行时申请已清理")
+var ErrRuntimeCleanupUnconfirmed = errors.New("本次云端运行时的分配或释放结果尚未确认")
 
 func (c *Client) publicRequest(ctx context.Context, method, path string, query url.Values, token string, payload, destination any) error {
 	if strings.TrimSpace(token) == "" {

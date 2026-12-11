@@ -1359,6 +1359,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/racer/tasks/{id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看当前模式下单个抢卡任务的保留日志 */
+        get: operations["get-racer-task-logs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/racer/tasks/{id}/retry": {
         parameters: {
             query?: never;
@@ -4601,6 +4618,10 @@ export interface components {
             timestamp: string;
             /** @description 事件类型 */
             type: string;
+        };
+        RacerTaskLogs: {
+            /** @description 该任务已保存的事件，最多 500 条 */
+            logs: components["schemas"]["RacerLogEntry"][] | null;
         };
         RacerTaskOut: {
             /** @description 指定账号列表 */
@@ -9080,6 +9101,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeleteTaskOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "get-racer-task-logs": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 抢卡任务编号 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RacerTaskLogs"];
                 };
             };
             /** @description Error */

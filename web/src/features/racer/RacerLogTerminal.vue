@@ -11,6 +11,8 @@ type RacerLogEntry = components["schemas"]["RacerLogEntry"];
 const props = defineProps<{
   /** 外部注入的历史任务日志（用于切换任务回看） */
   seedLogs?: RacerLogEntry[];
+  taskId: string | null;
+  taskName?: string;
   /** 当前运行中的抢卡任务数量 */
   runningCount?: number;
   /** 当前活跃任务摘要（如目标卡型与通道） */
@@ -26,6 +28,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "task-event", entry: RacerLogEntry): void;
   (e: "clear-events"): void;
+  (e: "show-all"): void;
 }>();
 
 interface DisplayLogLine {
@@ -44,6 +47,9 @@ interface DisplayLogLine {
 const liveLines = ref<DisplayLogLine[]>([]);
 let nextInsertOrder = 1;
 const filterKeyword = ref("");
+type OutcomeFilter = "pending" | "capacity";
+const outcomeFilter = ref<OutcomeFilter | null>(null);
+watch(() => props.taskId, () => { outcomeFilter.value = null; });
 const autoScroll = ref(true);
 const logViewport = ref<HTMLElement | null>(null);
 const nowTick = ref(Date.now());
@@ -77,33 +83,34 @@ function sortLinesStable(list: DisplayLogLine[]): void {
   });
 }
 
-function pushLine(entry: Partial<RacerLogEntry>, fallbackType = "info", deferSort = false): void {
+function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType = "info"): DisplayLogLine | undefined {
   const msg = typeof entry.message === "string" ? entry.message.trim() : "";
   if (!msg) return;
   const seq = typeof entry.seq === "number" ? entry.seq : 0;
   const ts = entry.timestamp || new Date().toISOString();
   const parsedMs = Date.parse(ts);
   const timeMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
-  const uid = `${seq}-${ts}-${msg.slice(0, 32)}`;
-  if (liveLines.value.some((l) => l.uid === uid)) return;
-  liveLines.value.push({
+  const uid = JSON.stringify([entry.task_id, seq, ts, entry.type, entry.account_id, entry.region, msg]);
+  return {
     uid,
     seq,
     timeMs,
-    insertOrder: nextInsertOrder++,
+    insertOrder,
     type: entry.type || fallbackType,
     message: msg,
     region: entry.region || undefined,
     taskId: entry.task_id || undefined,
     attempt: typeof entry.attempt === "number" ? entry.attempt : undefined,
     timestamp: ts
-  });
-  if (!deferSort) {
-    sortLinesStable(liveLines.value);
-    if (liveLines.value.length > 400) {
-      liveLines.value.splice(0, liveLines.value.length - 400);
-    }
-  }
+  };
+}
+
+function pushLine(entry: Partial<RacerLogEntry>, fallbackType: string): void {
+  const line = toLine(entry, nextInsertOrder++, fallbackType);
+  if (!line || liveLines.value.some((item) => item.uid === line.uid)) return;
+  liveLines.value.push(line);
+  sortLinesStable(liveLines.value);
+  if (liveLines.value.length > 400) liveLines.value.shift();
 }
 
 const stream = useEventStream<Partial<RacerLogEntry>>({
@@ -142,25 +149,48 @@ const stream = useEventStream<Partial<RacerLogEntry>>({
   }
 });
 
-watch(
-  () => props.seedLogs,
-  (logs) => {
-    if (!logs || logs.length === 0) return;
-    for (const item of logs) {
-      pushLine(item, item.type || "info", true);
-    }
-    sortLinesStable(liveLines.value);
-    if (liveLines.value.length > 400) {
-      liveLines.value.splice(0, liveLines.value.length - 400);
-    }
-  },
-  { immediate: true }
-);
+const scopedLines = computed(() => {
+  const lines = new Map<string, DisplayLogLine>();
+  for (const [index, entry] of (props.seedLogs ?? []).entries()) {
+    const line = toLine(entry, index);
+    if (line) lines.set(line.uid, line);
+  }
+  for (const line of liveLines.value) {
+    if (!props.taskId || line.taskId === props.taskId) lines.set(line.uid, line);
+  }
+  const sorted = Array.from(lines.values());
+  sortLinesStable(sorted);
+  return sorted.slice(props.taskId ? -500 : -400);
+});
+
+function outcomeOf(line: DisplayLogLine): OutcomeFilter | null {
+  if (line.type === "release_unconfirmed") return "pending";
+  if (line.type === "no_capacity" || (line.type === "probe_error" && /无空闲|没有空闲|无库存|暂无库存/.test(line.message))) return "capacity";
+  return null;
+}
+
+const outcomes = computed(() => {
+  const counts = { pending: 0, capacity: 0 };
+  for (const line of scopedLines.value) {
+    const outcome = outcomeOf(line);
+    if (outcome) counts[outcome]++;
+  }
+  return counts;
+});
+
+watch(outcomes, counts => {
+  if (outcomeFilter.value && !counts[outcomeFilter.value]) outcomeFilter.value = null;
+});
+
+function toggleOutcome(value: OutcomeFilter): void {
+  outcomeFilter.value = outcomeFilter.value === value ? null : value;
+}
 
 const visibleLines = computed(() => {
   const kw = filterKeyword.value.trim().toLowerCase();
-  if (!kw) return liveLines.value;
-  return liveLines.value.filter(
+  const scoped = outcomeFilter.value ? scopedLines.value.filter(line => outcomeOf(line) === outcomeFilter.value) : scopedLines.value;
+  if (!kw) return scoped;
+  return scoped.filter(
     (line) =>
       line.message.toLowerCase().includes(kw) ||
       (line.region && line.region.toLowerCase().includes(kw)) ||
@@ -247,7 +277,7 @@ function shortClock(iso: string): string {
 function cleanLogMessage(raw: string): string {
   return raw
     .replace(/!!1\s*503\.\s*That's an error\.\s*That's all we know\.?/gi, "")
-    .replace(/Error\s*503\s*\(Service Unavailable\)/gi, "谷歌机房当前售罄，将自动重试")
+    .replace(/Error\s*503\s*\(Service Unavailable\)/gi, "Colab 暂时无法分配（503）")
     .replace(/:\s*$/g, "")
     .trim();
 }
@@ -267,10 +297,6 @@ watch(
   }
 );
 
-function clearLogs(): void {
-  liveLines.value = [];
-  emit("clear-events");
-}
 </script>
 
 <template>
@@ -283,7 +309,8 @@ function clearLogs(): void {
           <span class="h-2.5 w-2.5 rounded-full bg-amber-400/85 shadow-sm shadow-amber-400/40" />
           <span class="h-2.5 w-2.5 rounded-full bg-emerald-400/85 shadow-sm shadow-emerald-400/40" />
         </div>
-        <span class="text-xs font-semibold tracking-wide text-slate-100">并发抢卡实时事件流</span>
+        <span class="break-all text-xs font-semibold tracking-wide text-slate-100">{{ taskId ? `任务日志 · ${taskName || taskId}` : "并发抢卡实时事件流" }}</span>
+        <button v-if="taskId" type="button" class="rounded-md px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-slate-700" @click="emit('show-all')">查看全部日志</button>
         <span
           class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
           :class="streamBadge.pillClass"
@@ -319,7 +346,7 @@ function clearLogs(): void {
           :disabled="clearing"
           class="inline-flex items-center gap-1 rounded-lg border border-slate-700/90 bg-slate-800/90 px-2 py-1 font-medium text-slate-200 transition hover:border-rose-500/45 hover:bg-slate-800 hover:text-rose-200 disabled:opacity-50"
           title="一键清空当前终端与服务端实时事件回放"
-          @click="clearLogs"
+          @click="emit('clear-events')"
         >
           <Trash2 class="h-3 w-3" />
           {{ clearing ? "清空中…" : "一键清空" }}
@@ -354,7 +381,18 @@ function clearLogs(): void {
       </div>
     </div>
 
-    <!-- 日志滚动视口（低日志态适度收紧避免亮色模式底部黑洞，高日志态流畅扩展至 410px） -->
+    <div v-if="outcomes.pending || outcomes.capacity" role="group" aria-label="按申请结果筛选当前日志"
+      class="flex flex-wrap items-center gap-2 border-b border-slate-800 px-3.5 py-2 text-xs">
+      <span class="text-slate-400">按结果筛选</span>
+      <button v-if="outcomes.pending" type="button" :aria-pressed="outcomeFilter === 'pending'"
+        class="rounded-md border border-amber-400/40 px-2 py-1 text-amber-200 aria-pressed:bg-amber-400/25"
+        @click="toggleOutcome('pending')">待核对 {{ outcomes.pending }} 条</button>
+      <button v-if="outcomes.capacity" type="button" :aria-pressed="outcomeFilter === 'capacity'"
+        class="rounded-md border border-slate-500 px-2 py-1 text-slate-200 aria-pressed:bg-slate-600"
+        @click="toggleOutcome('capacity')">无库存 {{ outcomes.capacity }} 条</button>
+    </div>
+
+    <!-- 日志滚动视口 -->
     <div
       ref="logViewport"
       class="min-h-[220px] max-h-[340px] space-y-1.5 overflow-y-auto px-4 py-3.5 font-mono text-[12px] leading-relaxed sm:min-h-[260px] sm:max-h-[410px]"
@@ -376,8 +414,9 @@ function clearLogs(): void {
 
       <div v-if="visibleLines.length === 0" class="flex h-full flex-col items-center justify-center gap-2 text-center text-slate-400">
         <Activity class="h-6 w-6 text-slate-600" />
-        <p class="text-xs">等待并发抢卡实时日志推送…</p>
-        <p class="text-[11px] text-slate-500">点击左侧「启动并发抢卡」后，将实时回显每轮通道分配与机房库存状态</p>
+        <p v-if="filterKeyword.trim()" class="text-xs">没有匹配的日志</p>
+        <p v-else-if="taskId" class="text-xs">该任务暂无可回看的日志</p>
+        <p v-else class="text-xs">等待并发抢卡实时日志推送…</p>
       </div>
 
       <div

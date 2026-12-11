@@ -147,3 +147,31 @@ func TestLegacyUnownedOrUnknownAssignmentReturnsNoReleaseHandle(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyGatewayAfterAllocationStopsBeforeSecondTier(t *testing.T) {
+	for _, tc := range []struct {
+		status, expectedPosts int
+		uncertain             bool
+	}{{502, 1, true}, {504, 1, true}, {503, 2, false}} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			posts := 0
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					posts++
+					w.WriteHeader(tc.status)
+					return
+				}
+				fmt.Fprint(w, `{"token":"only-a-test"}`)
+			}))
+			defer provider.Close()
+			cli, err := colab.NewClient(colab.ClientOptions{BaseURL: provider.URL, HTTPClient: provider.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := allocateWithColabClient(context.Background(), cli, "test-owner", racer.AllocateRequest{AccountID: "fixture", GPUPriority: []string{"T4", "L4"}})
+			if got != nil || err == nil || errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) != tc.uncertain || posts != tc.expectedPosts {
+				t.Fatalf("上游返回 %d 后发出了 %d 次创建，结果=%v，错误=%v", tc.status, posts, got, err)
+			}
+		})
+	}
+}

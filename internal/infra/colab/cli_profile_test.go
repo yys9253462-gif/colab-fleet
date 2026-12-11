@@ -97,6 +97,20 @@ func runProfileCLIFixture(args []string) int {
 		if len(args) < 7 || args[3] != "-s" || args[5] != "--gpu" {
 			return 2
 		}
+		if strings.HasPrefix(args[4], "gateway-") {
+			parts := strings.Split(args[4], "-")
+			if len(parts) != 3 {
+				return 2
+			}
+			if parts[2] == "owned" {
+				line := fmt.Sprintf("[%s] endpoint-%s | Hardware: %s | Shape: STANDARD | Variant: GPU", args[4], args[4], args[6])
+				if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+					return 2
+				}
+			}
+			fmt.Fprintf(os.Stderr, "[colab] Backend returned HTTP %s while allocating %s. capacity for this runtime may be temporarily unavailable.\n", parts[1], args[6])
+			return 1
+		}
 		switch args[4] {
 		case "capacity":
 			fmt.Fprintln(os.Stderr, "HTTP 503 Service Unavailable")
@@ -106,7 +120,7 @@ func runProfileCLIFixture(args []string) int {
 				fmt.Fprintln(os.Stderr, "missing fast-fail retry env")
 				return 2
 			}
-			fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 502 while allocating G4. capacity for this runtime may be temporarily unavailable; wait and retry.")
+			fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating G4. capacity for this runtime may be temporarily unavailable; wait and retry.")
 			return 1
 		case "precondition081":
 			fmt.Fprintln(os.Stderr, "[colab] Allocation refused (precondition failed). This can mean too many active sessions.")
@@ -322,7 +336,7 @@ func TestCLIProfileOwnershipAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = p.Allocate(ctx, "capacity081", "G4", false); !errors.Is(err, ErrNoCapacity) {
-		t.Fatalf("official 0.8.1 502 capacity error not recognized: %v", err)
+		t.Fatalf("official 0.8.1 503 capacity error not recognized: %v", err)
 	}
 	if _, err = p.Allocate(ctx, "precondition081", "G4", false); !errors.Is(err, ErrTooManyAssignments) {
 		t.Fatalf("official 0.8.1 precondition error not recognized: %v", err)

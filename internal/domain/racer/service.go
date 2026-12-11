@@ -120,12 +120,12 @@ func NewService(
 		allocator = defaultSimulationAllocator{}
 	}
 	return &Service{
-		store:          store,
-		vault:          vault,
-		bus:            eventBus,
-		mode:           mode,
-		allocator:      allocator,
-		regionProvider: regionProvider,
+		store:               store,
+		vault:               vault,
+		bus:                 eventBus,
+		mode:                mode,
+		allocator:           allocator,
+		regionProvider:      regionProvider,
 		activeCancels:       make(map[string]context.CancelFunc),
 		recentEvents:        make([]RacerLogEntry, 0, DefaultReplayBufferSize),
 		recentStarts:        make(map[string]time.Time),
@@ -287,6 +287,10 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	accJSON, _ := json.Marshal(nonNilStrings(req.AccountIDs))
 	gpuJSON, _ := json.Marshal(req.GPUPriority)
 	regJSON, _ := json.Marshal(normRegions)
+	autoKeepAliveFlag := 1
+	if req.AutoKeepAlive != nil && !*req.AutoKeepAlive {
+		autoKeepAliveFlag = 0
+	}
 
 	err := db.RunWithRetry(ctx, 5, func() error {
 		_, execErr := s.store.SQL.ExecContext(
@@ -295,11 +299,11 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 				id, name, status, account_ids_json, gpu_priority_json,
 				min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
 				region_codes_json, region_probe_concurrency, include_direct_region,
-				logs_json, mode, created_at
-			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+				auto_keep_alive, keep_alive_interval_seconds, logs_json, mode, created_at
+			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
 			taskID, name, string(accJSON), string(gpuJSON),
 			req.MinVRAMGB, req.MaxAttempts, req.IntervalSeconds, req.CLIBackoffMode,
-			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, activeMode, nowISO,
+			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, activeMode, nowISO,
 		)
 		return execErr
 	})
@@ -617,7 +621,6 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 	if !strings.HasSuffix(name, "（重试）") {
 		name += "（重试）"
 	}
-	autoKA := true
 	includeDirect := true
 	if orig.IncludeDirectRegion != nil {
 		includeDirect = *orig.IncludeDirectRegion
@@ -638,7 +641,8 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		RegionCodes:            orig.RegionCodes,
 		IncludeDirectRegion:    &includeDirect,
 		RegionProbeConcurrency: concurrency,
-		AutoKeepAlive:          &autoKA,
+		AutoKeepAlive:          &orig.autoKeepAlive,
+		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
 	}
 	return s.StartTask(ctx, req, actor)
 }
@@ -681,6 +685,7 @@ func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, err
 		        winner_account_id, winner_node_id,
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
+		        auto_keep_alive, keep_alive_interval_seconds,
 		        CASE WHEN status IN ('pending', 'running') OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
 		        mode, created_at, finished_at
 		 FROM racer_tasks
@@ -706,9 +711,7 @@ func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, err
 		if len(items) == 0 || t.Status == "pending" || t.Status == "running" {
 			capLogs = listRecentTaskMaxLogs
 		}
-		if len(t.Logs) > capLogs {
-			t.Logs = append([]RacerLogEntry(nil), t.Logs[len(t.Logs)-capLogs:]...)
-		}
+		t.Logs = taskLogTail(t.Logs, capLogs)
 		items = append(items, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -722,10 +725,7 @@ func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, err
 		}
 		var logs []RacerLogEntry
 		if json.Unmarshal([]byte(full), &logs) == nil {
-			if len(logs) > listRecentTaskMaxLogs {
-				logs = logs[len(logs)-listRecentTaskMaxLogs:]
-			}
-			items[0].Logs = logs
+			items[0].Logs = taskLogTail(logs, listRecentTaskMaxLogs)
 		}
 	}
 	return items, nil
@@ -772,7 +772,7 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 		        winner_account_id, winner_node_id,
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
-		        logs_json, mode, created_at, finished_at
+		        auto_keep_alive, keep_alive_interval_seconds, logs_json, mode, created_at, finished_at
 		 FROM racer_tasks WHERE id = ? LIMIT 1`,
 		strings.TrimSpace(taskID),
 	)

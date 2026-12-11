@@ -1,0 +1,308 @@
+"""抢卡面板本地 Chromium 演练。运行：python web/tests/racer_experience.py <二进制路径>。"""
+
+import json
+import re
+import sqlite3
+import sys
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from playwright.sync_api import expect
+
+from browser_simulation import login, simulation
+
+
+def add_account(api, headers, alias):
+    result = api.post("/api/accounts", headers=headers, data={
+        "alias": alias, "email": alias + "@example.invalid", "tier": "pro",
+        "role": "compute", "cu_balance": 100,
+    })
+    assert result.ok, f"创建演练账号失败 HTTP {result.status}"
+    return result.json()["id"]
+
+
+def fixture_sql(data, query, args=()):
+    with closing(sqlite3.connect(Path(data, "nexus_v2.db"))) as conn, conn:
+        conn.execute(query, args)
+
+
+def history_item(key, name, status, message, event):
+    time_iso = "2026-05-01T04:00:00Z"
+    return dict(id=key, name=name, status=status, mode="simulation", gpu_priority=["T4-16GB"],
+                created_at=time_iso, logs=[dict(seq=1, task_id=key, attempt=1, timestamp=time_iso,
+                                               type=event, message=message, region="JP")])
+
+
+TIERS = [
+    ("G4-Blackwell", "G4-Blackwell-96GB", 96),
+    ("H100", "H100-80GB", 80),
+    ("A100-80G", "A100-80GB", 80),
+    ("A100-40G", "A100-40GB", 40),
+    ("L4", "L4-24GB", 24),
+    ("T4", "T4-16GB", 16),
+]
+
+
+def click_post(page, button, path):
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(path)) as req:
+        button.click()
+    result = req.value
+    assert result.ok, f"{path} 返回 HTTP {result.status}"
+    return result.json(), result.request.post_data_json
+
+
+def wait_for_task(api, headers, task_id, status):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        res = api.get("/api/racer/tasks?limit=50", headers=headers)
+        assert res.ok
+        task = next((t for t in res.json()["items"] if t["id"] == task_id), None)
+        if task and task["status"] == status:
+            return task
+        if task and task["status"] in ("failed", "succeeded", "cancelled"):
+            raise AssertionError(f"预期 {status}，实际 {task['status']}，日志 {[e['message'] for e in task['logs']]}")
+        time.sleep(.1)
+    raise AssertionError(f"任务没有进入 {status}")
+
+
+class RacerBrowserTest(unittest.TestCase):
+    def test_six_gpu_types_and_task_controls(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, data):
+            # 仅导入用于区域选择的元数据，关闭测活。演练分配器直接返回，不使用代理发起连接。
+            raw = ("proxies:\n"
+                   "  - {name: '日本东京测试', type: socks5, server: 93.184.216.34, port: 1080}\n"
+                   "  - {name: '美国纽约测试', type: socks5, server: 93.184.216.35, port: 1080}")
+            imported = api.post("/api/proxies/subscriptions", headers=headers, data={
+                "name": "本地演练", "raw_content": raw, "auto_test": False,
+            })
+            self.assertTrue(imported.ok)
+            self.assertEqual(imported.json()["imported_nodes"], 2)
+            accounts = [add_account(api, headers, f"testgpu{i}") for i in range(6)]
+            cooling = add_account(api, headers, "cooling")
+
+            for width in (1440, 390):
+                context = login(browser, width, origin, password)
+                try:
+                    page = context.new_page()
+                    errors = []
+                    page.on("pageerror", lambda err: errors.append(str(err)))
+                    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+                    page.goto(origin + "/#/racer")
+                    expect(page.get_by_role("button", name=re.compile("日本"))).to_be_visible()
+                    page.get_by_role("button", name="全选推荐", exact=True).click()
+                    direct = page.get_by_role("checkbox", name=re.compile("本机直连"))
+                    direct.uncheck()
+                    for country in ("日本", "美国"):
+                        page.get_by_role("button", name=re.compile(country)).click()
+                    start = page.get_by_role("button", name="启动并发抢卡")
+                    with self.subTest(width=width, case="全部出口取消后不能偷偷直连"):
+                        expect(start).to_be_disabled(timeout=900)
+                        expect(page.get_by_text(re.compile("请选择至少一个地区，或允许本机直连"))).to_be_visible(timeout=900)
+                    direct.check()
+                    expect(start).to_be_enabled()
+                    direct.uncheck()
+                    page.get_by_role("button", name="全选推荐", exact=True).click()
+                    page.get_by_title("单个账号同时探测 2 个国家/区域").click()
+                    page.get_by_role("checkbox", name=re.compile("胜出自动")).uncheck()
+                    page.get_by_role("spinbutton").nth(1).fill("1")
+                    previous_account = None
+                    for i, (short, gpu, vram) in enumerate(TIERS):
+                        # 点掉旧优先队列后再选择该卡型；每一轮由 UI 提交并核对真实演练任务与节点。
+                        remove = page.get_by_role("button", name="移出队列")
+                        while remove.count():
+                            remove.first.click()
+                        start = page.get_by_role("button", name="启动并发抢卡")
+                        expect(start).to_be_disabled()
+                        page.get_by_role("button", name=re.compile(r"^" + short + r"\s")).click()
+                        if previous_account is not None:
+                            previous_account.click()
+                        previous_account = page.get_by_role("button", name=re.compile(f"^testgpu{i} "))
+                        previous_account.click()
+                        started, payload = click_post(page, start, "/api/racer/start")
+                        self.assertEqual(payload["gpu_priority"], [gpu])
+                        self.assertEqual(payload["account_ids"], [accounts[i]])
+                        self.assertEqual(set(payload["region_codes"]), {"US", "JP"})
+                        self.assertTrue(payload["multi_region_enabled"])
+                        self.assertFalse(payload["include_direct_region"])
+                        self.assertEqual(payload["region_probe_concurrency"], 2)
+                        task = wait_for_task(api, headers, started["id"], "succeeded")
+                        self.assertEqual((task["winner_gpu_type"], task["winner_vram_gb"]), (gpu, vram))
+                        res = api.get("/api/pool/nodes", headers=headers)
+                        self.assertTrue(res.ok)
+                        node = next(n for n in res.json()["items"] if n["id"] == task["winner_node_id"])
+                        self.assertEqual((node["mode"], node["account_id"], node["gpu_type"], node["vram_total_gb"]),
+                                         ("simulation", accounts[i], gpu, vram))
+                        self.assertRegex(node["allocated_region"], "美国|日本")
+                        self.assertFalse(node["keep_alive_enabled"])
+                        winner = page.get_by_text(re.compile("胜出 " + re.escape(gpu))).first
+                        expect(winner).to_be_visible(timeout=9000)
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                    # 通过浏览器重排两个型号，再用冷却中的临时账号验证停止与恢复原参数。
+                    page.get_by_role("button", name=re.compile(r"^L4\s")).click()
+                    page.get_by_role("button", name="上移优先级").nth(1).click()
+                    previous_account.click()
+                    page.get_by_role("button", name=re.compile("^cooling ")).click()
+                    page.get_by_role("spinbutton").nth(1).fill("0")
+                    # 故障夹具在 StartTask 的准入后生效，给浏览器留出稳定可复现的取消窗口。
+                    fixture_sql(data, """CREATE TRIGGER test_reversible_cooldown AFTER INSERT ON racer_tasks
+                        BEGIN UPDATE accounts SET cooldown_until='2099-01-01T00:00:00Z' WHERE alias='cooling'; END""")
+                    started, payload = click_post(page, start, "/api/racer/start")
+                    self.assertEqual(payload["gpu_priority"], ["L4-24GB", "T4-16GB"])
+                    click_post(page, page.get_by_role("button", name="立即停止"), "/api/racer/stop")
+                    task = wait_for_task(api, headers, started["id"], "cancelled")
+                    self.assertFalse(task.get("winner_node_id"))
+                    # 显式清除本地夹具的冷却，再从已停止的历史任务独立重试。
+                    fixture_sql(data, "DROP TRIGGER test_reversible_cooldown")
+                    fixture_sql(data, "UPDATE accounts SET cooldown_until=NULL WHERE id=?", (cooling,))
+                    stopped = page.locator("div.group").filter(has=page.get_by_text("已停止", exact=True))
+                    retried, _ = click_post(page, stopped.first.get_by_role("button", name="重试"), "/retry")
+                    retry = wait_for_task(api, headers, retried["id"], "succeeded")
+                    self.assertEqual(retry["gpu_priority"], payload["gpu_priority"])
+                    self.assertEqual(retry["winner_gpu_type"], "L4-24GB")
+                    self.assertEqual(set(retry["region_codes"]), {"US", "JP"})
+                    res = api.get("/api/pool/nodes", headers=headers)
+                    retry_node = next(n for n in res.json()["items"] if n["id"] == retry["winner_node_id"])
+                    with self.subTest(width=width, case="重试保持胜出保活关闭"):
+                        self.assertFalse(retry_node["keep_alive_enabled"])
+                    self.assertEqual(errors, [])
+                finally:
+                    context.close()
+
+    def test_cleanup_and_capacity_filters(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, data):
+            task = history_item("test-routes", "地区结果", "failed", "本次 CLI 会话待核对", "release_unconfirmed")
+            denied = dict(task["logs"][0], seq=2, type="probe_error", message="没有空闲显卡库存（503）")
+            failed = dict(task["logs"][0], seq=3, type="task_failed", message="任务已结束")
+            fixture_sql(data, "INSERT INTO racer_tasks(id,name,status,mode,created_at,logs_json) VALUES(?,?,?,?,?,?)",
+                        (task["id"], task["name"], task["status"], task["mode"], task["created_at"],
+                         json.dumps([*task["logs"], denied, failed])))
+            for width in (1440, 390):
+                with self.subTest(width=width):
+                    context = login(browser, width, origin, password)
+                    try:
+                        page = context.new_page()
+                        page.goto(origin + "/#/racer")
+                        page.get_by_text(task["name"], exact=True).last.click()
+                        pending = page.get_by_role("button", name="待核对 1 条", exact=True)
+                        unavailable = page.get_by_role("button", name="无库存 1 条", exact=True)
+                        expect(pending).to_be_visible(timeout=1000)
+                        pending.click()
+                        expect(page.get_by_text(denied["message"], exact=True)).to_have_count(0)
+                        unavailable.click()
+                        expect(page.get_by_text(denied["message"], exact=True)).to_be_visible()
+                        expect(page.get_by_text(task["logs"][0]["message"], exact=True)).to_have_count(0)
+                        unavailable.click()
+                        expect(page.get_by_text(failed["message"], exact=True)).to_be_visible()
+                    finally:
+                        context.close()
+
+    def test_long_saved_history_with_winner_and_cleanup_warning(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, data):
+            task = history_item("saved", "旧演练任务", "succeeded", "首轮运行时释放待核对", "release_unconfirmed")
+            events = task["logs"] + [dict(seq=i, task_id="saved", attempt=i, type="probe", message=f"历史事件 {i}",
+                                          timestamp=task["created_at"]) for i in range(2, 451)]
+            statement = """INSERT INTO racer_tasks(id,name,status,mode,created_at,logs_json,logs_tail_json)
+                VALUES(?,?,'succeeded',?,?,?,?)"""
+            fixture_sql(data, statement, ("saved", task["name"], "simulation", "2026-05-01", json.dumps(events),
+                                          json.dumps(events[-12:])))
+            fixture_sql(data, statement, ("newer", "新演练任务", "simulation", "2026-05-02", "[]", "[]"))
+            fixture_sql(data, statement, ("other", "其他模式任务", "live", "2026-05-02", "[]", "[]"))
+            listed = api.get("/api/racer/tasks", headers=headers).json()["items"]
+            short = next(t for t in listed if t["id"] == "saved")
+            self.assertEqual(len(short["logs"]), 12)
+            with self.subTest(case="详情只读取当前模式且要求登录"):
+                endpoint = "/api/racer/tasks/saved/logs"
+                self.assertEqual(api.get(endpoint).status, 401)
+                self.assertEqual(api.get("/api/racer/tasks/other/logs", headers=headers).status, 404)
+                self.assertEqual(api.get("/api/racer/tasks/missing/logs", headers=headers).status, 404)
+                full = api.get(endpoint, headers=headers)
+                self.assertTrue(full.ok)
+                self.assertEqual(len(full.json()["logs"]), len(events))
+            for width in (1440, 390):
+                with self.subTest(width=width, case="历史中签任务可查第一条释放告警"):
+                    context = login(browser, width, origin, password)
+                    try:
+                        page = context.new_page()
+                        page.goto(origin + "/#/racer")
+                        card = page.locator("div.group").filter(has=page.get_by_text(task["name"], exact=True))
+                        # 切换到新任务后才返回旧任务详情，旧请求不得覆盖当前终端。
+                        pattern = "**/api/racer/tasks/saved/logs"
+                        held = []
+                        page.route(pattern, lambda route: held.append(route))
+                        with page.expect_request(pattern, timeout=2500):
+                            card.get_by_text(task["name"], exact=True).click()
+                        page.get_by_text("新演练任务", exact=True).click()
+                        held[0].fulfill(json={"logs": events})
+                        expect(page.get_by_text(events[0]["message"], exact=True)).to_have_count(0)
+                        page.unroute(pattern)
+                        card.get_by_text(task["name"], exact=True).click()
+                        expect(card.get_by_text("抢卡胜出", exact=True)).to_be_visible()
+                        page.get_by_placeholder(re.compile("过滤日志")).fill("首轮运行时")
+                        expect(page.get_by_text(events[0]["message"], exact=True)).to_be_visible(timeout=2500)
+                        expect(card.get_by_role("link", name="前往显卡池核对")).to_be_visible()
+                    finally:
+                        context.close()
+
+    def test_replay_validation_and_deep_links(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            targets = {390: add_account(api, headers, "alpha"), 1440: add_account(api, headers, "bravo")}
+            tasks = [
+                history_item("a", "进行中样本", "running", "仅属于进行中任务的探测记录", "probe"),
+                history_item("b", "清理待核对样本", "failed", "仅属于待核对任务的清理记录", "release_unconfirmed"),
+            ]
+            for width in (1440, 390):
+                context = login(browser, width, origin, password)
+                try:
+                    page = context.new_page()
+                    page.route("**/api/racer/tasks?*", lambda r: r.fulfill(json={
+                        "items": tasks, "running_count": 1, "total": 2, "won_count": 0,
+                    }))
+                    page.goto(origin + "/#/racer")
+                    page.get_by_text("进行中样本", exact=True).click()
+                    previous = page.get_by_text(tasks[0]["logs"][0]["message"], exact=True)
+                    expect(previous).to_be_visible()
+                    page.get_by_text("清理待核对样本", exact=True).click()
+                    expect(page.get_by_text(tasks[1]["logs"][0]["message"], exact=True)).to_be_visible()
+                    with self.subTest(width=width, case="历史日志隔离"):
+                        expect(previous).to_have_count(0, timeout=900)
+                    with self.subTest(width=width, case="回看时隐藏其他任务探测进度"):
+                        expect(page.get_by_text(re.compile("正在持续向谷歌机房发起探测"))).to_have_count(0, timeout=900)
+                    with self.subTest(width=width, case="需要核对的实例有明确状态与入口"):
+                        expect(page.get_by_text("待核对云端实例", exact=True).first).to_be_visible(timeout=900)
+                        link = page.get_by_role("link", name="前往显卡池核对", exact=True)
+                        expect(link).to_have_attribute("href", re.compile("gpu-pool"), timeout=900)
+                    page.get_by_placeholder(re.compile("过滤日志")).fill("无匹配样本")
+                    with self.subTest(width=width, case="过滤无匹配"):
+                        expect(page.get_by_text(re.compile("没有匹配的日志"))).to_be_visible(timeout=900)
+                    page.get_by_role("button", name="清空过滤词").click()
+                    page.route("**/api/racer/history/clear", lambda r: r.fulfill(
+                        status=500, json={"detail": "演练清空失败"}))
+                    with page.expect_response("**/api/racer/history/clear"):
+                        page.get_by_title("一键清空当前终端与服务端实时事件回放").click()
+                    with self.subTest(width=width, case="清空失败保留回看内容"):
+                        expect(page.get_by_text(tasks[1]["logs"][0]["message"], exact=True)).to_be_visible(timeout=900)
+                    page.get_by_role("spinbutton").nth(1).fill("-1")
+                    with self.subTest(width=width, case="负数轮次禁止启动"):
+                        expect(page.get_by_role("button", name="启动并发抢卡")).to_be_disabled(timeout=900)
+
+                    target = targets[width]
+                    page.goto(origin + "/#/racer?single=1&gpu=L4&account=" + target)
+                    with self.subTest(width=width, case="单次链接选中指定账号和卡型"):
+                        expect(page.get_by_label("算力账号", exact=True)).to_have_value(target, timeout=1000)
+                        expect(page.get_by_label("显卡型号", exact=True)).to_have_value("L4-24GB", timeout=1000)
+                        started, payload = click_post(page, page.get_by_role("button", name="提交单次申请"),
+                                                      "/api/racer/start")
+                        self.assertEqual(payload["account_ids"], [target])
+                        self.assertFalse(payload["multi_region_enabled"])
+                        self.assertEqual(payload["max_attempts"], 1)
+                        won = wait_for_task(api, headers, started["id"], "succeeded")
+                        self.assertEqual((won["winner_account_id"], won["winner_gpu_type"]), (target, "L4-24GB"))
+                finally:
+                    context.close()
+
+
+if __name__ == "__main__":
+    BINARY = sys.argv.pop(1)
+    unittest.main()

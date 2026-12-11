@@ -13,6 +13,7 @@ import (
 
 // RegisterRoutes 向 Huma 注册抢卡任务列表、启动、停止与策略预设库 CRUD 路由。
 func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
+	registerTaskLogs(api, svc, authSvc)
 	type listTasksInput struct {
 		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		Limit         int    `query:"limit" default:"50" minimum:"1" maximum:"200" doc:"返回历史条数上限"`

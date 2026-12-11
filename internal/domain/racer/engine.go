@@ -140,17 +140,26 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	var winner *winnerEntry
 	attempt := 0
 	finalStatus := "failed"
-	var cleanupWarning string
+	var cleanupWarning, failureReason string
+	var unconfirmed int
+	var cancelPending context.CancelFunc
+	recordUnconfirmed := func(detail, accID, endpoint, region string) {
+		unconfirmed++
+		untilSuccess = false
+		req.MaxAttempts = attempt
+		if cancelPending != nil {
+			cancelPending()
+		}
+		cleanupWarning = fmt.Sprintf("有 %d 次云端申请或释放尚待核对。请在「账号」同步涉及的账号，再到「显卡池」扫描游离卡，核对后再重试。", unconfirmed)
+		emitFinal("release_unconfirmed", detail, accID, endpoint, region, attempt)
+	}
 	releaseAllocated := func(accID string, result *AllocateResult) bool {
 		verified, err := s.releaseWithGuard(taskCtx, ReleaseRequest{
 			AccountID: accID, RuntimeID: result.RuntimeID, ColabEndpoint: result.ColabEndpoint,
 			EndpointURL: result.EndpointURL, CLISessionName: result.CLISessionName, EnforceDoubleCheck: true, Mode: mode,
 		})
 		if !verified || err != nil {
-			untilSuccess = false
-			req.MaxAttempts = attempt
-			cleanupWarning = fmt.Sprintf("Google 尚未确认释放运行时 %s，请同步该账号后核对。", result.ColabEndpoint)
-			emitFinal("release_unconfirmed", cleanupWarning, accID, result.ColabEndpoint, result.AllocatedRegion, attempt)
+			recordUnconfirmed(fmt.Sprintf("Google 尚未确认释放运行时 %s。", result.ColabEndpoint), accID, result.ColabEndpoint, result.AllocatedRegion)
 			return false
 		}
 		return true
@@ -168,7 +177,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			break
 		}
 		var storedStatus string
-		if err := s.store.SQL.QueryRowContext(taskCtx, "SELECT status FROM racer_tasks WHERE id=?", taskID).Scan(&storedStatus); err != nil {
+		if err := s.store.Reader().QueryRowContext(taskCtx, "SELECT status FROM racer_tasks WHERE id=?", taskID).Scan(&storedStatus); err != nil {
 			if taskCtx.Err() != nil {
 				finalStatus = "cancelled"
 			} else {
@@ -204,6 +213,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		if multiRegionActive {
 			targets, regionCursor = PlanRegionDispatch(eligible, slots, concurrency, regionCursor, trippedProxyNodes)
 		}
+		if len(targets) == 0 && req.MultiRegionEnabled && !includeDirect {
+			failureReason = "所选地区当前没有可用代理，已按设置停止申请。请在「代理节点池」检查线路，或重新选择可用地区。"
+			break
+		}
 		if len(targets) == 0 {
 			for _, acc := range eligible {
 				targets = append(targets, DispatchTarget{Account: acc})
@@ -225,6 +238,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		emit("probe", fmt.Sprintf("第 %d 轮：同时派发 %d 路并发探测协程（%s → %s）", attempt, len(targets), strings.Join(routeSummaries, " / "), priorities[0]), "", "", "", attempt)
 
 		roundCtx, roundCancel := context.WithCancel(taskCtx)
+		cancelPending = roundCancel
 		outcomeCh := make(chan probeOutcome, len(targets)*3+4)
 		var wg sync.WaitGroup
 		usedBySlotAcc := make(map[string]map[string]struct{})
@@ -304,10 +318,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
 					// The provider may still be provisioning a billable runtime. Do not
 					// start another attempt until the original ID has been reconciled.
-					untilSuccess = false
-					req.MaxAttempts = attempt
-					cleanupWarning = out.err.Error()
-					emitFinal("release_unconfirmed", cleanupWarning, out.target.Account.id, "", regionLabel, attempt)
+					recordUnconfirmed(fmt.Sprintf("账号「%s」：%s", out.target.Account.alias, out.err), out.target.Account.id, "", regionLabel)
+					continue
+				}
+				var rlErr *RateLimitError
+				if errors.As(out.err, &rlErr) {
+					cooldownSkips++
+					s.markAccountCooldown(context.Background(), out.target.Account.id, rlErr.CooldownSeconds)
+					emit("rate_limited", fmt.Sprintf("账号「%s」触发限流（HTTP %d），已独立冷却隔离 %d 秒",
+						out.target.Account.alias, rlErr.StatusCode, rlErr.CooldownSeconds),
+						out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				if cleanupWarning != "" {
+					// 其余已发出的申请仍需收取结果，但本轮不可再派发替补。
 					continue
 				}
 				if errors.Is(out.err, context.Canceled) {
@@ -345,17 +369,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							out.target.Account.id, "", regionLabel, attempt)
 						continue
 					}
-					emit("probe_error", fmt.Sprintf("账号「%s」单路探测超时（将自动继续下一轮或轮换区域）",
+					emit("probe_error", fmt.Sprintf("账号「%s」单路探测超时",
 						out.target.Account.alias),
-						out.target.Account.id, "", regionLabel, attempt)
-					continue
-				}
-				var rlErr *RateLimitError
-				if errors.As(out.err, &rlErr) {
-					cooldownSkips++
-					s.markAccountCooldown(context.Background(), out.target.Account.id, rlErr.CooldownSeconds)
-					emit("rate_limited", fmt.Sprintf("账号「%s」触发限流（HTTP %d），已独立冷却隔离 %d 秒",
-						out.target.Account.alias, rlErr.StatusCode, rlErr.CooldownSeconds),
 						out.target.Account.id, "", regionLabel, attempt)
 					continue
 				}
@@ -367,7 +382,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						if backup := pickCandidateFromSlot(*out.target.Slot, trippedProxyNodes, usedBySlotAcc[usedKey]); backup != nil {
 							emit("region_failover",
 								fmt.Sprintf("区域 %s 代理「%s」异常（%s），已熔断并立即热切同国备胎「%s」",
-									regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN(proxyErr.Error()), backup.NodeName),
+									regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN("代理出口："+proxyErr.Error()), backup.NodeName),
 								out.target.Account.id, "", regionLabel, attempt)
 							nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
 							remaining++
@@ -375,13 +390,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							continue
 						}
 					}
-					// 该国只有这一个代理节点时，下一轮仍会重试它（见 pickCandidateFromSlot），提示里如实说明。
+					// 无备用节点时只记录本轮结果。
 					tripNote := "已在本任务内熔断"
 					if out.target.Slot != nil && len(out.target.Slot.Candidates) <= 1 {
-						tripNote = "该地区无备用节点，下一轮将重试"
+						tripNote = "该地区无备用节点"
 					}
 					emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」本轮连接失败（%s）：%s",
-						regionLabel, out.target.Candidate.NodeName, tripNote, FormatProbeErrorCN(proxyErr.Error())),
+						regionLabel, out.target.Candidate.NodeName, tripNote, FormatProbeErrorCN("代理出口："+proxyErr.Error())),
 						out.target.Account.id, "", regionLabel, attempt)
 					continue
 				}
@@ -398,10 +413,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			// be claimed or released. Parallel probes can report the same handle.
 			key := allocationKey{out.res.AccountID, strings.TrimSpace(out.res.ColabEndpoint)}
 			if key.accountID != out.target.Account.id || key.endpoint == "" {
-				untilSuccess = false
-				req.MaxAttempts = attempt
-				cleanupWarning = "Google 返回的分配结果缺少可核对的账号或运行时标识。请同步该账号后检查。"
-				emitFinal("release_unconfirmed", cleanupWarning, out.target.Account.id, "", regionLabel, attempt)
+				recordUnconfirmed("Google 返回的分配结果缺少可核对的账号或运行时标识。", out.target.Account.id, "", regionLabel)
 				continue
 			}
 			if acknowledged[key] {
@@ -418,14 +430,18 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				continue
 			}
 
-			if req.MinVRAMGB > 0 && out.res.VerifiedVRAMGB < req.MinVRAMGB {
+			if reason := allocationRejection(priorities, req.MinVRAMGB, out.res); reason != "" {
 				downgradeRejects++
 				if !releaseAllocated(out.target.Account.id, out.res) {
 					continue
 				}
+				if strings.TrimSpace(out.res.GPUType) == "" || (out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0) {
+					untilSuccess = false
+					req.MaxAttempts = attempt
+					failureReason = reason + "，本次实例已确认释放。请检查云端运行时连接后重试。"
+				}
 				emit("downgrade_rejected",
-					fmt.Sprintf("账号「%s」分配到 %s（实测显存 %.1fGB）低于下限 %.1fGB，已拦截并自动释放",
-						out.target.Account.alias, out.res.GPUType, out.res.VerifiedVRAMGB, req.MinVRAMGB),
+					fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason),
 					out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
 				continue
 			}
@@ -449,6 +465,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 		wg.Wait()
 		roundCancel()
+		cancelPending = nil
 
 		for accID, allNoCap := range roundNoCapacity {
 			if !allNoCap {
@@ -460,8 +477,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				noCapacityHinted[accID] = true
 				emit("no_capacity_hint", fmt.Sprintf(
 					"账号「%s」已连续 %d 轮在所有区域都收到谷歌 503（%s 无空闲库存）。如果是新绑定或首次用于抢卡的 Colab 账号，"+
-						"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元；否则就是该显卡当前确实无库存，"+
-						"任务会继续重试，也可以在显卡优先级里加入 A100/L4 等其他档位提高成功率。",
+						"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
+						"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
 					roundAlias[accID], noCapacityStreak[accID], priorities[0]), accID, "", "", attempt)
 			}
 		}
@@ -533,6 +550,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		emitFinal("task_cancelled", fmt.Sprintf("抢卡任务「%s」已停止。%s", req.Name, cleanupWarning), "", "", "", attempt)
 	} else if cleanupWarning != "" {
 		emitFinal("task_failed", cleanupWarning, "", "", "", attempt)
+	} else if failureReason != "" {
+		emitFinal("task_failed", failureReason, "", "", "", attempt)
 	} else {
 		emitFinal("task_failed", fmt.Sprintf("抢卡任务「%s」完成 %d 轮探测后暂未抢到达标显卡", req.Name, attempt), "", "", "", attempt)
 	}
@@ -561,11 +580,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 // noCapacityHintRounds 连续多少轮全部 503 后提示可能原因。
 const noCapacityHintRounds = 3
 
-// isNoCapacityErr 判断探测错误是否为谷歌机房无空闲资源（HTTP 502/503/504）。
+// 判断机房库存只采用分配驱动的分类，代理 503 和无回执的申请单独核对。
 func isNoCapacityErr(err error) bool {
-	if errors.Is(err, colab.ErrNoCapacity) {
-		return true
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "503") || strings.Contains(lower, "service unavailable")
+	return errors.Is(err, colab.ErrNoCapacity) && !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed)
 }

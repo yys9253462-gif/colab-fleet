@@ -326,6 +326,10 @@ func confirmedAssignment(ctx context.Context, cli *colab.Client, token, endpoint
 }
 
 func (b *colabRuntimeBridge) probeColabTelemetryQuick(ctx context.Context, opts colab.TunnelConnectOptions) *pool.TelemetrySnapshot {
+	return b.convertTelemetry(opts.NodeID, b.readColabTelemetry(ctx, opts))
+}
+
+func (b *colabRuntimeBridge) readColabTelemetry(ctx context.Context, opts colab.TunnelConnectOptions) *colab.NodeTelemetry {
 	if b.tunnels == nil || opts.NodeID == "" || !canOpenColabTunnel(opts) {
 		return nil
 	}
@@ -340,7 +344,7 @@ func (b *colabRuntimeBridge) probeColabTelemetryQuick(ctx context.Context, opts 
 	if err != nil || res == nil {
 		return nil
 	}
-	return b.convertTelemetry(opts.NodeID, colab.ParseTelemetryProbeOutput(res.Stdout))
+	return colab.ParseTelemetryProbeOutput(res.Stdout)
 }
 
 func (b *colabRuntimeBridge) probeSSHNodeTelemetry(ctx context.Context, nodeID string) (*pool.TelemetrySnapshot, error) {
@@ -435,16 +439,24 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 		}, nil
 	}
 
-	if profile, err := b.accountCLI(ctx, req.AccountID); err != nil {
-		return nil, err
-	} else if profile != nil {
-		return allocateCLI(ctx, profile, req)
-	}
-	cli, tok, err := b.newColabClientForAccount(ctx, req.AccountID, req.DialContext)
+	profile, err := b.accountCLI(ctx, req.AccountID)
 	if err != nil {
 		return nil, err
 	}
-	return allocateWithColabClient(ctx, cli, tok, req)
+	var allocated *racer.AllocateResult
+	if profile != nil {
+		allocated, err = allocateCLI(ctx, profile, req)
+	} else {
+		cli, tok, clientErr := b.newColabClientForAccount(ctx, req.AccountID, req.DialContext)
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		allocated, err = allocateWithColabClient(ctx, cli, tok, req)
+	}
+	if err == nil && allocated != nil && allocated.GPUType == "A100" {
+		b.measureAllocatedA100(ctx, req, profile, allocated)
+	}
+	return allocated, err
 }
 
 func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string, req racer.AllocateRequest) (*racer.AllocateResult, error) {
@@ -501,10 +513,21 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 		}
 		return nil, colab.ErrNoCapacity
 	}
-	label := colab.NormalizeGPULabel(res.Accelerator, 0)
-	spec := colab.OfficialGPUSpecs[label]
-	if spec.Label == "" {
-		spec = colab.OfficialGPUSpecs["T4-16GB"]
+	accelerator := strings.TrimSpace(res.Accelerator)
+	if accelerator == "" && !cli.UsesPublicAPI() && ctx.Err() == nil {
+		// 旧式创建接口可省略卡型。即使补读清单失败，仍须把此实例句柄交给引擎释放。
+		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		items, listErr := cli.ListAssignments(readCtx, tok)
+		cancel()
+		if listErr == nil {
+			accelerator = assignedEndpointHardware(items, res.Endpoint)
+		}
+	}
+	spec := colab.GPUSpec{Label: accelerator}
+	if accelerator != "" {
+		if known, ok := colab.OfficialGPUSpecs[colab.NormalizeGPULabel(accelerator, 0)]; ok {
+			spec = allocationHardwareSpec(known)
+		}
 	}
 	expAt := ""
 	if res.RuntimeProxyInfo.TokenExpiresInSeconds > 0 {
@@ -522,6 +545,20 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 		PublicV1Beta:        cli.UsesPublicAPI(),
 		ProxyTokenExpiresAt: expAt, NotebookHash: chosenNBH, AllocatedRegion: allocatedRegion, Mode: string(core.ModeLive),
 	}, nil
+}
+
+func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) string {
+	device := ""
+	for _, item := range items {
+		if item.Endpoint != endpoint {
+			continue
+		}
+		if device != "" || strings.TrimSpace(item.Accelerator) == "" {
+			return ""
+		}
+		device = strings.TrimSpace(item.Accelerator)
+	}
+	return device
 }
 
 // expandAcceleratorPriority 将抢卡优先级列表展开并去重为谷歌标准加速器队列（兼容历史混合写法 A100/H100）。

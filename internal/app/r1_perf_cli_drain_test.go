@@ -78,7 +78,7 @@ func runAppCLIFixture(args []string) int {
 			fmt.Fprintln(os.Stderr, "[colab] Allocation refused (precondition failed). This can mean too many active sessions.")
 			return 1
 		case "nocap":
-			fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 502 while allocating L4. capacity temporarily unavailable.")
+			fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating L4. capacity temporarily unavailable.")
 			return 1
 		}
 		f, err := os.OpenFile(statePath, os.O_APPEND|os.O_WRONLY, 0600)

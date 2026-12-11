@@ -131,6 +131,10 @@ const confirmClearTasksOpen = ref(false);
 const confirmStopAllOpen = ref(false);
 const pendingDeleteTask = ref<RacerTaskOut | null>(null);
 const selectedTaskId = ref<string | null>(null);
+const terminalSection = ref<HTMLElement | null>(null);
+const singleMode = computed(() => route.query.single === "1");
+const singleAccount = ref("");
+const singleGpu = ref("T4-16GB");
 const suppressSeedLogs = ref(false);
 const terminalClearToken = ref(0);
 const autoSelectedRegionsDone = ref(hasSavedRegionCodes);
@@ -218,10 +222,12 @@ watch(
       .filter(Boolean);
     if (resolvedTiers.length > 0) {
       form.gpuPriority = Array.from(new Set(resolvedTiers));
+      if (singleMode.value) singleGpu.value = form.gpuPriority[0];
       parts.push(`显卡档位 ${form.gpuPriority.join(" / ")}`);
     }
     if (draft.accountIds && draft.accountIds.length > 0) {
       form.accountIds = Array.from(new Set(draft.accountIds));
+      if (singleMode.value) singleAccount.value = form.accountIds[0];
       parts.push(`预选 ${form.accountIds.length} 个参与账号`);
     }
     if (draft.regionCodes && draft.regionCodes.length > 0) {
@@ -249,10 +255,12 @@ watch(
     const parts: string[] = [];
     if (gpuList.length > 0) {
       form.gpuPriority = gpuList;
+      if (singleMode.value) singleGpu.value = gpuList[0];
       parts.push(`显卡档位 ${gpuList.join(" / ")}`);
     }
     if (accountList.length > 0) {
       form.accountIds = accountList;
+      if (singleMode.value) singleAccount.value = accountList[0];
       parts.push(`预选 ${accountList.length} 个参与账号`);
     }
     if (regionList.length > 0) {
@@ -272,13 +280,19 @@ watch(
   { immediate: true }
 );
 
-const singleMode = computed(() => route.query.single === "1");
-const singleAccount = ref("");
-const singleGpu = ref("T4-16GB");
+const numericInputError = computed(() => {
+  if (!Number.isFinite(form.intervalSeconds) || form.intervalSeconds < 1 || form.intervalSeconds > 3600) {
+    return "轮询间隔须为 1 至 3600 秒。";
+  }
+  if (!Number.isInteger(form.maxAttempts) || form.maxAttempts < 0 || form.maxAttempts > 100000) {
+    return "最大轮数须为 0 至 100000 的整数，填 0 表示持续抢卡。";
+  }
+  return "";
+});
 
 function buildRequest(): StartRacerRequest {
   if (singleMode.value) {
-    if (!singleAccount.value) throw new Error("请选择一个算力账号");
+    if (!singleSelected.value) throw new Error("请选择一个算力账号");
     return {
       name: "单账号单次申请",
       gpu_priority: [singleGpu.value],
@@ -297,17 +311,20 @@ function buildRequest(): StartRacerRequest {
     throw new Error("请先前往「账号」接入至少一个算力账号");
   }
   if (mixedPublicAccounts.value) throw new Error("请单独选择一个通过云端公开接口申请的账号");
+  if (numericInputError.value) throw new Error(numericInputError.value);
+  if (regionInputError.value) throw new Error(regionInputError.value);
+  const useRegions = !directOnly.value && form.multiRegionEnabled && form.regionCodes.length > 0;
   return {
     name: form.name.trim() || "多区域并发抢卡",
     gpu_priority: [...form.gpuPriority],
     min_vram_gb: 0,
-    interval_seconds: Math.max(1, Number(form.intervalSeconds) || 5),
-    max_attempts: Math.max(0, Math.round(form.maxAttempts || 0)),
+    interval_seconds: form.intervalSeconds,
+    max_attempts: form.maxAttempts,
     account_ids: form.accountIds.length > 0 ? [...form.accountIds] : undefined,
-    multi_region_enabled: !directOnly.value && form.multiRegionEnabled && form.regionCodes.length > 0,
-    region_codes: !directOnly.value && form.regionCodes.length > 0 ? [...form.regionCodes] : undefined,
-    include_direct_region: directOnly.value || form.includeDirectRegion,
-    region_probe_concurrency: directOnly.value ? 1 : Math.max(1, Math.min(6, Math.round(form.regionProbeConcurrency || 3))),
+    multi_region_enabled: useRegions,
+    region_codes: useRegions ? [...form.regionCodes] : undefined,
+    include_direct_region: !useRegions || form.includeDirectRegion,
+    region_probe_concurrency: !useRegions ? 1 : Math.max(1, Math.min(6, Math.round(form.regionProbeConcurrency || 3))),
     auto_keep_alive: form.autoKeepAlive
   };
 }
@@ -335,10 +352,10 @@ const startMutation = useMutation({
 
 function triggerStartRacer(): void {
   if (startDispatchLocked || startMutation.isPending.value) return;
-  if (!singleMode.value && (isZeroAccounts.value || mixedPublicAccounts.value || form.gpuPriority.length === 0)) {
+  if (!singleMode.value && !canStartRace.value) {
     return;
   }
-  if (singleMode.value && !singleAccount.value) return;
+  if (singleMode.value && !singleSelected.value) return;
   startDispatchLocked = true;
   startMutation.mutate();
 }
@@ -423,6 +440,7 @@ const deleteTaskMutation = useMutation({
 function selectTaskForReplay(taskId: string): void {
   suppressSeedLogs.value = false;
   selectedTaskId.value = taskId;
+  terminalSection.value?.scrollIntoView({ block: "start" });
 }
 
 const accounts = computed(() => (accountsQuery.data.value?.items ?? []).filter((a) => a.role !== "storage"));
@@ -467,6 +485,14 @@ const totalComputeCu = computed(() => {
 const selectedPublicAccount = computed(() => form.accountIds.length > 0 && participating.value.some(publicBalanceUnreported));
 const directOnly = computed(() => selectedPublicAccount.value);
 const mixedPublicAccounts = computed(() => selectedPublicAccount.value && form.accountIds.length > 1);
+const regionInputError = computed(() =>
+  !directOnly.value && form.multiRegionEnabled && !form.regionCodes.length && !form.includeDirectRegion
+    ? "请选择至少一个地区，或允许本机直连。" : ""
+);
+const canStartRace = computed(() =>
+  accounts.value.length > 0 && !mixedPublicAccounts.value && form.gpuPriority.length > 0 &&
+  !numericInputError.value && !regionInputError.value
+);
 
 const regions = computed(() => proxiesQuery.data.value?.regions ?? []);
 const healthyRegionsCount = computed(() => regions.value.filter((r) => r.healthy_nodes > 0).length);
@@ -487,18 +513,42 @@ const wonTasks = computed(() =>
 const totalWonCount = computed(() => tasksQuery.data.value?.won_count ?? wonTasks.value.length);
 const latestWonTask = computed(() => wonTasks.value[0] ?? null);
 
-const activeTerminalSummary = computed(() => {
-  const t = activeRunningTask.value;
+function describeTask(t?: RacerTaskOut | null): string {
   if (!t) return "";
   const gpus = (t.gpu_priority ?? []).slice(0, 2).join(" / ");
   const regionsCount = t.region_codes?.length ?? 0;
   const channel = regionsCount > 0 ? `${regionsCount} 区域并发` : "服务器直连";
   return `${gpus || t.name} · ${channel}`;
+}
+const activeTerminalSummary = computed(() => describeTask(activeRunningTask.value));
+const selectedTask = computed(() => tasks.value.find((task) => task.id === selectedTaskId.value));
+// 列表保留普通历史的最后 12 条。只有用户选中了可能被截短的记录才读取详情。
+const historyKey = computed(() => selectedTask.value && (selectedTask.value.logs?.length ?? 0) >= 12
+  ? selectedTask.value.id : "");
+const taskLogsQuery = useQuery({
+  queryKey: computed(() => ["racer-task-logs", historyKey.value, selectedTask.value?.mode, selectedTask.value?.status]),
+  enabled: computed(() => Boolean(historyKey.value)),
+  queryFn: ({ queryKey, signal }) => apiFetch<components["schemas"]["RacerTaskLogs"]>(
+    `/api/racer/tasks/${encodeURIComponent(String(queryKey[1]))}/logs`, { signal }
+  ),
+  staleTime: 60_000,
+});
+const taskListWithHistory = computed(() => {
+  const full = taskLogsQuery.data.value?.logs;
+  if (!full || !historyKey.value) return tasks.value;
+  return tasks.value.map(task => task.id === historyKey.value
+    ? { ...task, logs: [...full, ...(task.logs ?? [])] } : task);
+});
+
+const terminalRunningTask = computed(() => {
+  if (!selectedTaskId.value) return activeRunningTask.value;
+  return runningTasks.value.find((task) => task.id === selectedTaskId.value);
 });
 
 const activeSeedLogs = computed<RacerLogEntry[]>(() => {
   if (suppressSeedLogs.value) return [];
-  const picked = tasks.value.find((t) => t.id === selectedTaskId.value) ?? tasks.value[0];
+  const picked = selectedTaskId.value
+    ? taskListWithHistory.value.find(task => task.id === selectedTaskId.value) : tasks.value[0];
   return picked?.logs ?? [];
 });
 
@@ -718,7 +768,7 @@ function deployWonTask(task: RacerTaskOut): void {
         </div>
       </div>
 
-      <button type="button" class="nexus-btn-secondary py-1.5" @click="presetModalOpen = true">
+      <button type="button" class="nexus-btn-secondary py-1.5" :disabled="Boolean(numericInputError) || !form.gpuPriority.length" @click="presetModalOpen = true">
         <BookmarkPlus class="h-3.5 w-3.5 text-amber-500" />
         保存当前方案
       </button>
@@ -749,7 +799,7 @@ function deployWonTask(task: RacerTaskOut): void {
             <option v-for="gpu in GPU_TIERS" :key="gpu.id" :value="gpu.id">{{ gpu.shortName }} ({{ gpu.vram }})</option>
           </select>
         </label>
-        <button type="button" class="nexus-btn-primary" :disabled="!singleAccount || startMutation.isPending.value" @click="triggerStartRacer">
+        <button type="button" class="nexus-btn-primary" :disabled="!singleSelected || startMutation.isPending.value" @click="triggerStartRacer">
           {{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
         </button>
         <RouterLink to="/racer" class="block text-xs text-sky-600 underline">打开完整抢卡配置</RouterLink>
@@ -798,6 +848,7 @@ function deployWonTask(task: RacerTaskOut): void {
                 v-for="tier in GPU_TIERS"
                 :key="tier.id"
                 type="button"
+                :aria-pressed="gpuTierIndex(tier.id) >= 0"
                 class="group relative flex min-w-0 flex-col items-start rounded-xl border px-3 py-2.5 text-left transition-all"
                 :class="
                   gpuTierIndex(tier.id) >= 0
@@ -875,20 +926,21 @@ function deployWonTask(task: RacerTaskOut): void {
             <!-- 核心参数两列输入 -->
             <div class="grid grid-cols-2 gap-3 pt-0.5">
               <div>
-                <label class="mb-1 block text-[11px] font-medium text-nexus-muted">轮询间隔</label>
+                <label for="racer-interval" class="mb-1 block text-[11px] font-medium text-nexus-muted">轮询间隔</label>
                 <div class="relative">
-                  <input v-model.number="form.intervalSeconds" type="number" min="1" class="nexus-input py-1.5 pl-3 pr-8 font-mono num-tabular" />
+                  <input id="racer-interval" v-model.number="form.intervalSeconds" type="number" min="1" max="3600" step="any" class="nexus-input py-1.5 pl-3 pr-8 font-mono num-tabular" />
                   <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-nexus-muted">秒</span>
                 </div>
               </div>
               <div>
-                <label class="mb-1 block text-[11px] font-medium text-nexus-muted">最大轮数</label>
+                <label for="racer-rounds" class="mb-1 block text-[11px] font-medium text-nexus-muted">最大轮数</label>
                 <div class="relative">
-                  <input v-model.number="form.maxAttempts" type="number" min="0" class="nexus-input py-1.5 pl-3 pr-12 font-mono" />
+                  <input id="racer-rounds" v-model.number="form.maxAttempts" type="number" min="0" max="100000" step="1" class="nexus-input py-1.5 pl-3 pr-12 font-mono" />
                   <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-nexus-muted">0=持续</span>
                 </div>
               </div>
             </div>
+            <p v-if="numericInputError" role="alert" class="text-xs text-rose-600 dark:text-rose-400">{{ numericInputError }}</p>
           </div>
 
           <hr class="border-nexus-border/60" />
@@ -943,6 +995,7 @@ function deployWonTask(task: RacerTaskOut): void {
                 v-for="acc in accounts"
                 :key="acc.id"
                 type="button"
+                :aria-pressed="form.accountIds.includes(acc.id)"
                 class="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] transition-all"
                 :class="
                   form.accountIds.includes(acc.id)
@@ -1014,6 +1067,7 @@ function deployWonTask(task: RacerTaskOut): void {
             <RacerRegionPicker
               v-else
               :regions="regions"
+              :input-error="regionInputError"
               :multi-region-enabled="form.multiRegionEnabled"
               :region-codes="form.regionCodes"
               :include-direct-region="form.includeDirectRegion"
@@ -1051,7 +1105,7 @@ function deployWonTask(task: RacerTaskOut): void {
           <div class="flex items-center gap-2.5 pt-0.5">
             <button
               type="button"
-              :disabled="isZeroAccounts || mixedPublicAccounts || startMutation.isPending.value || form.gpuPriority.length === 0"
+              :disabled="!canStartRace || startMutation.isPending.value"
               class="nexus-btn-primary flex-1 py-2.5 text-xs font-semibold shadow-md shadow-sky-500/20"
               @click="triggerStartRacer"
             >
@@ -1078,19 +1132,28 @@ function deployWonTask(task: RacerTaskOut): void {
       </section>
 
       <!-- 右侧：深空实时事件流终端 + 近期竞速任务 -->
-      <div class="space-y-5 xl:col-span-7">
-        <RacerLogTerminal
-          :seed-logs="activeSeedLogs"
-          :running-count="runningTasksCount"
-          :active-summary="activeTerminalSummary"
-          :active-started-at="activeRunningTask?.created_at"
-          :clearing="clearHistoryMutation.isPending.value"
-          :clear-token="terminalClearToken"
-          @task-event="handleStreamEvent"
-          @clear-events="clearHistoryMutation.mutate({ clear_events: true, clear_finished_tasks: false })"
-        />
+      <div class="min-w-0 space-y-5 xl:col-span-7">
+        <div ref="terminalSection" class="scroll-mt-16">
+          <div v-if="historyKey && taskLogsQuery.isError.value" role="alert" class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+            <span>完整任务日志读取失败，当前显示已有记录。</span>
+            <button type="button" class="nexus-btn-secondary" @click="taskLogsQuery.refetch()">重新加载</button>
+          </div>
+          <RacerLogTerminal
+            :seed-logs="activeSeedLogs"
+            :task-id="selectedTaskId"
+            :task-name="selectedTask?.name"
+            :running-count="selectedTaskId ? (terminalRunningTask ? 1 : 0) : runningTasksCount"
+            :active-summary="describeTask(terminalRunningTask)"
+            :active-started-at="terminalRunningTask?.created_at"
+            :clearing="clearHistoryMutation.isPending.value"
+            :clear-token="terminalClearToken"
+            @task-event="handleStreamEvent"
+            @show-all="selectedTaskId = null"
+            @clear-events="clearHistoryMutation.mutate({ clear_events: true, clear_finished_tasks: false })"
+          />
+        </div>
         <RacerTaskList
-          :tasks="tasks"
+          :tasks="taskListWithHistory"
           :selected-task-id="selectedTaskId"
           :loading="tasksQuery.isLoading.value"
           :clearing="clearHistoryMutation.isPending.value"

@@ -113,8 +113,11 @@ func FormatProbeErrorCN(raw string) string {
 	}
 	lower := strings.ToLower(sanitized)
 	switch {
-	case strings.Contains(lower, "503") || strings.Contains(lower, "service unavailable") || strings.Contains(lower, "cannot connect to gpu backend") || strings.Contains(lower, "暂无空闲"):
-		return "目标机房当前无空闲显卡库存（503），将自动轮换下一区域或继续重试"
+	case (strings.Contains(lower, "代理") || strings.Contains(lower, "proxy")) &&
+		(strings.Contains(lower, "503") || strings.Contains(lower, "service unavailable")):
+		return "代理出口暂时不可用（503）"
+	case strings.Contains(lower, "http 503") || strings.Contains(lower, "503 service unavailable"):
+		return "目标机房当前无空闲显卡库存（503）"
 	case strings.Contains(lower, "400") && (strings.Contains(lower, "accelerator") || strings.Contains(lower, "bad request") || strings.Contains(lower, "invalid") || strings.Contains(lower, "unsupported")):
 		return "当前账号暂不支持所选显卡档位或机型参数（400），建议核对账号订阅档位或更换显卡优先级"
 	case strings.Contains(lower, "not available in your country") || strings.Contains(lower, "geo") || strings.Contains(lower, "地区受限"):
@@ -124,11 +127,11 @@ func FormatProbeErrorCN(raw string) string {
 	case strings.Contains(lower, "401") || strings.Contains(lower, "unauthenticated") || strings.Contains(lower, "invalid_grant"):
 		return "账号授权令牌已失效，请前往账号管理重新完成开放授权"
 	case strings.Contains(lower, "deadline exceeded") || strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "timed out"):
-		return "连接目标机房或出口代理超时，将自动轮换下一节点或继续重试"
+		return "连接目标机房或出口代理超时"
 	case strings.Contains(lower, "tls handshake") || strings.Contains(lower, "x509:") || strings.Contains(lower, "sslerror"):
 		return "安全传输握手失败，建议排查代理节点连通性或切换其他国家线路"
 	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "connection reset") || strings.Contains(lower, "broken pipe") || strings.Contains(lower, "unexpected eof") || lower == "eof":
-		return "远端连接被中断或拒绝，已自动回退切换可用线路"
+		return "远端连接被中断或拒绝"
 	case strings.Contains(lower, "no such host") || strings.Contains(lower, "lookup "):
 		return "域名解析失败，请检查服务器网络或代理节点配置"
 	default:

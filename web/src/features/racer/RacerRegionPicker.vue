@@ -10,6 +10,7 @@ type RegionItem = NonNullable<components["schemas"]["OverviewOut"]["regions"]>[n
 const props = withDefaults(
   defineProps<{
     regions: RegionItem[];
+    inputError: string;
     multiRegionEnabled: boolean;
     regionCodes: string[];
     includeDirectRegion: boolean;
@@ -69,8 +70,10 @@ function latencyDotClass(r: RegionItem): string {
     </div>
 
     <div v-if="props.multiRegionEnabled" class="space-y-2.5">
+      <p class="text-[11px] text-nexus-muted">所选地区是请求出口，实际机房由 Colab 分配。</p>
+      <p v-if="props.inputError" role="alert" class="text-xs text-amber-700 dark:text-amber-300">{{ props.inputError }}</p>
       <div v-if="props.regions.length === 0" class="rounded-xl border border-dashed border-nexus-border px-3 py-2 text-[11px] leading-relaxed text-nexus-muted">
-        尚未导入代理订阅，默认直连探测；前往「代理节点池」导入即可解锁多国分流抢卡。
+        尚无可选代理地区。{{ props.includeDirectRegion ? "当前将使用本机直连。" : "" }}可到「代理节点池」导入订阅。
       </div>
       <template v-else>
         <div class="flex flex-wrap gap-1.5">
@@ -78,6 +81,7 @@ function latencyDotClass(r: RegionItem): string {
             v-for="r in props.regions"
             :key="r.region_code"
             type="button"
+            :aria-pressed="props.regionCodes.includes(r.region_code)"
             class="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] transition-all"
             :class="
               props.regionCodes.includes(r.region_code)
@@ -98,12 +102,12 @@ function latencyDotClass(r: RegionItem): string {
 
         <!-- 防静默退化提醒：开启多区域但未勾选任何国家 -->
         <div
-          v-if="props.regionCodes.length === 0"
+          v-if="props.regionCodes.length === 0 && props.includeDirectRegion"
           class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200"
         >
           <span class="inline-flex items-center gap-1.5">
             <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
-            未勾选具体国家，启动时将自动退回本机直连
+            已允许本机直连。本次将从服务器直接申请。
           </span>
           <button
             type="button"
@@ -125,6 +129,7 @@ function latencyDotClass(r: RegionItem): string {
               v-for="num in CONCURRENCY_OPTIONS"
               :key="num"
               type="button"
+              :aria-pressed="props.regionProbeConcurrency === num"
               class="num-tabular flex h-9 w-9 items-center justify-center rounded-lg border text-xs font-semibold transition sm:h-7 sm:w-7 sm:text-[11px]"
               :class="
                 props.regionProbeConcurrency === num

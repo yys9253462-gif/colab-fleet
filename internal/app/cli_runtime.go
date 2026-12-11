@@ -175,6 +175,7 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 			return nil, err
 		}
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
+		spec = allocationHardwareSpec(spec)
 		return &racer.AllocateResult{
 			ManagedCLI: true, RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
 			GPUType: spec.Label, VRAMTotalGB: spec.VRAMGB, VerifiedVRAMGB: spec.VRAMGB,

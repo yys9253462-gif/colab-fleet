@@ -5644,6 +5644,25 @@
         ],
         "type": "object"
       },
+      "RacerTaskLogs": {
+        "additionalProperties": false,
+        "properties": {
+          "logs": {
+            "description": "该任务已保存的事件，最多 500 条",
+            "items": {
+              "$ref": "#/components/schemas/RacerLogEntry"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "logs"
+        ],
+        "type": "object"
+      },
       "RacerTaskOut": {
         "additionalProperties": false,
         "properties": {
@@ -13656,6 +13675,59 @@
           }
         },
         "summary": "删除单条已结束的抢卡历史任务",
+        "tags": [
+          "并发抢卡"
+        ]
+      }
+    },
+    "/api/racer/tasks/{id}/logs": {
+      "get": {
+        "operationId": "get-racer-task-logs",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "抢卡任务编号",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "抢卡任务编号",
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RacerTaskLogs"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "查看当前模式下单个抢卡任务的保留日志",
         "tags": [
           "并发抢卡"
         ]

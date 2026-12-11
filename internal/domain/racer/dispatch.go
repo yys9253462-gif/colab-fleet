@@ -46,7 +46,7 @@ func PlanRegionDispatch(
 	}
 
 	targets := make([]DispatchTarget, 0, len(accounts)*perAccConcurrency)
-	dispatchedProxy := 0
+	proxyStride := 0
 
 	for accIdx, acc := range accounts {
 		chosen := 0
@@ -63,9 +63,11 @@ func PlanRegionDispatch(
 					Candidate: cand,
 				})
 				chosen++
-				dispatchedProxy++
 			}
 		}
+
+		// 游标按单个账号已用的地区数前进。累加所有账号会在整除地区数时永远停在原位。
+		proxyStride = max(proxyStride, chosen)
 
 		for _, dSlot := range directSlots {
 			if chosen >= perAccConcurrency {
@@ -93,8 +95,8 @@ func PlanRegionDispatch(
 	}
 
 	nextCursor := regionCursor
-	if len(proxySlots) > 0 && dispatchedProxy > 0 {
-		nextCursor = (regionCursor + dispatchedProxy) % len(proxySlots)
+	if len(proxySlots) > 0 && proxyStride > 0 {
+		nextCursor = (regionCursor + proxyStride) % len(proxySlots)
 	}
 	return targets, nextCursor
 }
