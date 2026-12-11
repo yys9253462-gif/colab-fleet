@@ -17,6 +17,53 @@ def subscriptions(overview):
 
 
 class ProxySubscriptionFeedbackTest(unittest.TestCase):
+    def test_card_tracks_latest_sync_result(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            path = "/api/proxies/overview"
+            base = subscriptions(api.get(path, headers=headers).json())
+            for width in (1440, 390):
+                with self.subTest(width=width):
+                    context = login(browser, width, origin, password)
+                    try:
+                        page = context.new_page()
+                        first, peer = (dict(row) for row in base["subscriptions"])
+                        first.update(node_count=3, last_error="先前读取超时")
+                        peer.update(node_count=2, last_error="乙的既有诊断")
+                        count = 0
+                        page.route(origin + path, lambda r: r.fulfill(json=dict(base, subscriptions=[first, peer])))
+                        url = origin + "/api/proxies/subscriptions/alpha/sync"
+                        def sync(route):
+                            nonlocal count
+                            count += 1
+                            if count == 1:
+                                first["last_error"] = "测试源这次暂不可用"
+                                route.fulfill(status=400, json={"detail": "本次同步未完成"})
+                            else:
+                                first["last_error"] = None
+                                route.fulfill(json=first)
+                        page.route(url, sync)
+                        page.goto(origin + "/#/proxies")
+                        heading = page.get_by_text("甲测试订阅", exact=True)
+                        card = heading.locator("../../..")
+                        btn = card.get_by_role("button", name="同步", exact=True)
+                        expect(card.get_by_text("先前读取超时")).to_be_visible()
+                        with page.expect_response(lambda r: r.url == url and r.request.method == "POST") as failed:
+                            btn.click()
+                        self.assertEqual(failed.value.status, 400)
+                        expect(card.get_by_text("测试源这次暂不可用")).to_be_visible(timeout=1500)
+                        expect(card.get_by_text("先前读取超时")).to_have_count(0)
+                        expect(card).to_contain_text("3 点")
+                        with page.expect_response(lambda r: r.url == url and r.request.method == "POST") as recovered:
+                            btn.click()
+                        self.assertTrue(recovered.value.ok)
+                        expect(card.get_by_text("测试源这次暂不可用")).to_have_count(0)
+                        expect(card).to_contain_text("3 点")
+                        expect(page.get_by_text("乙的既有诊断", exact=True)).to_be_visible()
+                        self.assertEqual(count, 2)
+                        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))
+                    finally:
+                        context.close()
+
     def test_each_sync_remains_busy_until_its_own_completion(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, _):
             path = "/api/proxies/overview"

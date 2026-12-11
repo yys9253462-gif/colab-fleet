@@ -415,19 +415,25 @@ const archiveMutation = useMutation({
     }),
   onSuccess: () => {
     void queryClient.invalidateQueries({ queryKey: ["playground-tasks"] });
+  },
+  onError: (err) => {
+    ui.notify("error", "本次结果已生成，保存归档失败", err.message);
   }
 });
 
-const deleteTaskMutation = useMutation({
-  mutationFn: (id: string) =>
-    apiFetch<{ message: string }>(`/api/gateway/playground/tasks/${encodeURIComponent(id)}`, {
+async function deleteTask(id: string): Promise<boolean> {
+  try {
+    await apiFetch<{ message: string }>(`/api/gateway/playground/tasks/${encodeURIComponent(id)}`, {
       method: "DELETE"
-    }),
-  onSuccess: () => {
+    });
     ui.notify("success", "已删除该条试验场归档记录");
     void queryClient.invalidateQueries({ queryKey: ["playground-tasks"] });
+    return true;
+  } catch (err) {
+    ui.notify("error", "删除归档失败", err instanceof Error ? err.message : undefined);
+    return false;
   }
-});
+}
 
 function switchTab(tab: ActiveTab): void {
   if (activeTab.value === tab) return;
@@ -861,8 +867,12 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     <!-- 历史归档记录（支持一键复用复测） -->
     <PlaygroundHistory
       :tasks="historyTasks"
+      :has-history="Boolean(tasksQuery.data.value)"
+      :loading="tasksQuery.isFetching.value"
+      :error="tasksQuery.error.value?.message"
+      :delete-task="deleteTask"
+      @retry="tasksQuery.refetch()"
       @reuse="handleReuseTask"
-      @delete="(id) => deleteTaskMutation.mutate(id)"
     />
 
     <!-- 密钥管理与调用统计抽屉（按需懒加载） -->

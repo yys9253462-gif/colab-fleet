@@ -38,7 +38,6 @@ const fileInputRef = ref<HTMLInputElement | null>(null);
 
 let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
-let isUnmounted = false;
 
 watch(
   () => props.prefillLanguage?.id,
@@ -90,17 +89,20 @@ function stopTimer(): void {
   }
 }
 
-function cancelTranscribe(): void {
+function cancelTranscribe(notify = true): void {
   if (abortCtrl) {
     abortCtrl.abort();
     abortCtrl = null;
+    if (notify) ui.notify("info", "已取消本次语音转写");
   }
   stopTimer();
   loading.value = false;
 }
 
 function applyFile(selection?: File | null): void {
+  cancelTranscribe(false);
   error.value = "";
+  errorGuide.value = null;
   text.value = null;
   revokePreview();
   file.value = null;
@@ -166,7 +168,8 @@ async function transcribe(): Promise<void> {
   error.value = "";
   text.value = null;
   startTimer();
-  abortCtrl = new AbortController();
+  const controller = new AbortController();
+  abortCtrl = controller;
   let lastHttpStatus = 0;
 
   try {
@@ -174,11 +177,12 @@ async function transcribe(): Promise<void> {
       method: "POST",
       headers: { Authorization: "Bearer " + props.apiKey.trim() },
       body: form,
-      signal: abortCtrl.signal
+      signal: controller.signal
     });
+    if (abortCtrl !== controller) return;
     lastHttpStatus = res.status;
     const raw = await res.text();
-    if (isUnmounted) return;
+    if (abortCtrl !== controller) return;
     let parsed: { text?: unknown } | null = null;
     try {
       parsed = JSON.parse(raw) as { text?: unknown };
@@ -202,7 +206,7 @@ async function transcribe(): Promise<void> {
       }
     });
   } catch (exc) {
-    if (isUnmounted) return;
+    if (abortCtrl !== controller) return;
     if (exc instanceof DOMException && exc.name === "AbortError") {
       ui.notify("info", "已取消本次语音转写");
     } else {
@@ -211,15 +215,16 @@ async function transcribe(): Promise<void> {
       errorGuide.value = classifyPlaygroundError(lastHttpStatus, msg);
     }
   } finally {
-    stopTimer();
-    abortCtrl = null;
-    loading.value = false;
+    if (abortCtrl === controller) {
+      stopTimer();
+      abortCtrl = null;
+      loading.value = false;
+    }
   }
 }
 
 onBeforeUnmount(() => {
-  isUnmounted = true;
-  cancelTranscribe();
+  cancelTranscribe(false);
   revokePreview();
 });
 </script>
@@ -331,7 +336,7 @@ onBeforeUnmount(() => {
           v-if="loading"
           type="button"
           class="inline-flex shrink-0 items-center gap-1 rounded-xl border border-rose-500/40 bg-rose-500/15 px-3 py-2.5 text-xs font-semibold text-rose-600 transition hover:bg-rose-500/25 dark:text-rose-300"
-          @click="cancelTranscribe"
+          @click="cancelTranscribe()"
         >
           <Square class="h-3.5 w-3.5" />
           取消

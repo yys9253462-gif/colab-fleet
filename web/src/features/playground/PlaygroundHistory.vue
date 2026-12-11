@@ -6,6 +6,7 @@ import type { components } from "@/shared/api/schema.generated";
 import { formatShortTime } from "@/shared/utils/format";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
+import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { isTranscriptionModelName } from "./audioCapabilities";
 
 type PlaygroundTask = components["schemas"]["PlaygroundTask"];
@@ -35,14 +36,19 @@ function readStarredTaskIds(): string[] {
 
 const props = defineProps<{
   tasks: PlaygroundTask[];
+  hasHistory: boolean;
+  loading: boolean;
+  error?: string;
+  deleteTask: (id: string) => Promise<boolean>;
 }>();
 
 const emit = defineEmits<{
-  (e: "delete", id: string): void;
+  (e: "retry"): void;
   (e: "reuse", task: PlaygroundTask): void;
 }>();
 
 const pendingDelete = ref<PlaygroundTask | null>(null);
+const deleting = ref(false);
 const modalityFilter = ref<string>("all");
 const searchKeyword = ref("");
 const onlyStarred = ref(false);
@@ -137,12 +143,18 @@ function toneOfTaskType(task: PlaygroundTask): "info" | "success" | "warning" | 
   return "neutral";
 }
 
-function confirmDelete(): void {
-  if (!pendingDelete.value) return;
-  const delId = pendingDelete.value.id;
-  starredIds.value = starredIds.value.filter((x) => x !== delId);
-  emit("delete", delId);
-  pendingDelete.value = null;
+async function confirmDelete(): Promise<void> {
+  const target = pendingDelete.value;
+  if (!target || deleting.value) return;
+  deleting.value = true;
+  try {
+    if (await props.deleteTask(target.id)) {
+      starredIds.value = starredIds.value.filter(id => id !== target.id);
+      pendingDelete.value = null;
+    }
+  } finally {
+    deleting.value = false;
+  }
 }
 
 function resetFilters(): void {
@@ -157,7 +169,7 @@ function resetFilters(): void {
   <section class="nexus-card space-y-3 rounded-2xl p-4 text-xs">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
-        <h3 class="font-semibold text-nexus-text">试验场归档记录（{{ tasks.length }}）</h3>
+        <h3 class="font-semibold text-nexus-text">试验场归档记录<span v-if="hasHistory">（{{ tasks.length }}）</span></h3>
         <span class="text-[11px] text-nexus-muted">支持按模态/关键词检索、星标置顶与一键复用复测</span>
       </div>
       <div v-if="tasks.length > 0" class="flex flex-wrap items-center gap-1.5">
@@ -211,16 +223,24 @@ function resetFilters(): void {
       </div>
     </div>
 
-    <div v-if="tasks.length === 0" class="py-6 text-center text-nexus-muted">
+    <QueryErrorBanner
+      v-if="error"
+      :title="hasHistory ? '归档刷新失败，当前显示上次记录' : '归档记录读取失败'"
+      :message="error"
+      :retrying="loading"
+      @retry="emit('retry')"
+    />
+    <p v-if="loading && !hasHistory && !error" class="py-6 text-center text-nexus-muted">正在读取归档记录…</p>
+    <div v-else-if="hasHistory && tasks.length === 0 && !error" class="py-6 text-center text-nexus-muted">
       暂无试验场归档记录，完成一次对话或音视频生成后将自动展示于此。
     </div>
-    <div v-else-if="filteredTasks.length === 0" class="space-y-2 py-6 text-center text-nexus-muted">
+    <div v-else-if="tasks.length > 0 && filteredTasks.length === 0" class="space-y-2 py-6 text-center text-nexus-muted">
       <p>当前筛选条件下没有匹配的归档记录。</p>
       <button type="button" class="text-sky-600 hover:underline dark:text-sky-400" @click="resetFilters">
         重置全部筛选
       </button>
     </div>
-    <template v-else>
+    <template v-else-if="pagedTasks.length">
       <div class="divide-y divide-nexus-border">
         <div
           v-for="task in pagedTasks"
@@ -305,6 +325,7 @@ function resetFilters(): void {
 
     <ConfirmActionModal
       :open="Boolean(pendingDelete)"
+      :loading="deleting"
       title="确认删除该条试验场归档"
       :description="`确定移除模型「${pendingDelete?.model || ''}」的测试留档记录吗？`"
       tone="danger"

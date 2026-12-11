@@ -440,11 +440,15 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 	if limit > 200 {
 		limit = 200
 	}
-	mode := string(s.RuntimeMode(ctx))
+	reader := s.store.Reader()
+	mode, err := core.ReadRuntimeMode(ctx, reader, s.defaultMode)
+	if err != nil {
+		return nil, fmt.Errorf("读取试验场归档运行模式失败: %w", err)
+	}
 	query := `SELECT id, task_type, model, prompt, params_json, status, output_text,
 	                 artifact_meta_json, COALESCE(node_id, ''), mode, created_at
 	          FROM playground_tasks WHERE mode = ?`
-	args := []any{mode}
+	args := []any{string(mode)}
 	if cleanType := strings.ToLower(strings.TrimSpace(taskType)); cleanType != "" && cleanType != "all" {
 		query += ` AND task_type = ?`
 		args = append(args, cleanType)
@@ -452,7 +456,7 @@ func (s *Service) ListPlaygroundTasks(ctx context.Context, taskType string, limi
 	query += ` ORDER BY created_at DESC LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
+	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -573,11 +577,20 @@ func (s *Service) CreatePlaygroundTask(ctx context.Context, in PlaygroundTaskCre
 		OutputText:   in.OutputText,
 		ArtifactMeta: meta,
 		NodeID:       strings.TrimSpace(in.NodeID),
-		Mode:         string(s.RuntimeMode(ctx)),
 		CreatedAt:    core.UTCNowISO(),
 	}
 	err := db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		mode, err := core.ReadRuntimeMode(ctx, tx, s.defaultMode)
+		if err != nil {
+			return fmt.Errorf("读取试验场归档运行模式失败: %w", err)
+		}
+		task.Mode = string(mode)
+		_, execErr := tx.ExecContext(
 			ctx,
 			`INSERT INTO playground_tasks (
 				id, task_type, model, prompt, params_json, status,
@@ -587,7 +600,10 @@ func (s *Service) CreatePlaygroundTask(ctx context.Context, in PlaygroundTaskCre
 			task.Status, task.OutputText, string(metaBytes), task.NodeID,
 			task.Mode, task.CreatedAt,
 		)
-		return execErr
+		if execErr != nil {
+			return execErr
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return PlaygroundTask{}, fmt.Errorf("保存试验场任务历史失败: %w", err)

@@ -10,7 +10,54 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
+
+var errIncompleteWeight = errors.New("训练结果归档不完整")
+
+type weightDownload struct {
+	file *os.File
+	info os.FileInfo
+	name string
+}
+
+func (s *Service) openWeightDownload(ctx context.Context, id string) (weightDownload, error) {
+	job, err := s.Get(ctx, id)
+	if err != nil {
+		return weightDownload{}, err
+	}
+	if s.voices == nil {
+		return weightDownload{}, ErrNotFound
+	}
+	dir := s.voices.VoiceLoraDir(job.VoiceID)
+	if dir == "" {
+		return weightDownload{}, ErrNotFound
+	}
+	weight := specOf(job.Model).WeightFile
+	// 即使路径已变成命名管道也不会等待写端；仅在打开后按同一文件句柄检查类型和长度。
+	f, err := os.OpenFile(filepath.Join(dir, weight), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return weightDownload{}, ErrNotFound
+	}
+	if err != nil {
+		return weightDownload{}, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return weightDownload{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		f.Close()
+		return weightDownload{}, fmt.Errorf("%w：权重不是有效的非空文件", errIncompleteWeight)
+	}
+	// 旧任务可能没有长度；已登记的字节数只对应权重，不包括同目录的配置或试听。
+	if job.LoraBytes > 0 && info.Size() != job.LoraBytes {
+		f.Close()
+		return weightDownload{}, fmt.Errorf("%w：权重有 %d 字节，记录为 %d 字节", errIncompleteWeight, info.Size(), job.LoraBytes)
+	}
+	return weightDownload{file: f, info: info, name: job.Name + "-" + job.Model + "-" + weight}, nil
+}
 
 // registeredArchive 在接触已有的本地权重或显卡缓存前核对归属。
 // 首版只有 VoxCPM2，登记备注以「训练任务」开头；多模型版另有模型标签。

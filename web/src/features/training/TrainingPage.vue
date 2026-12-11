@@ -1,11 +1,13 @@
 <script setup lang="ts">
 // 模型训练：上传 5～10 分钟录音 → 显卡上自动切句与识别文字 → 检查修改 → VoxCPM2 LoRA 训练 → 保存到服务器 / 谷歌云盘。
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { CheckCircle2, Cloud, Download, Loader2, Mic, Pause, Play, RefreshCw, Square, Trash2, Upload, XCircle } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { apiFetch, getStoredToken, resolveApiUrl } from "@/shared/api/client";
+import { triggerBlobDownload } from "@/shared/utils/download";
+import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import { useUiStore } from "@/shared/stores/uiStore";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { base64ToBlobUrl, blobToMonoWav, bytesToBase64 } from "./audioPrep";
@@ -251,45 +253,78 @@ const detailQ = useQuery({
 });
 const job = computed(() => detailQ.data.value);
 
-const edits = ref<Segment[]>([]);
-let editsFor = "";
-watch(job, (j) => {
-  if (j?.status === "review" && editsFor !== j.id) {
-    edits.value = (j.segments ?? []).map((s) => ({ ...s }));
-    editsFor = j.id;
-    steps.value = modelOf(j.model).defaultSteps;
-    saveServer.value = true;
+interface ReviewDraft {
+  id: string;
+  source: string;
+  segments: Segment[];
+  steps: number;
+  saveServer: boolean;
+  saveDrive: boolean;
+  driveDataset: boolean;
+}
+
+const reviewDrafts = new Map<string, ReviewDraft>();
+const review = shallowRef<ReviewDraft>();
+function discardDraft(id: string) {
+  reviewDrafts.delete(id);
+  if (review.value?.id === id) review.value = undefined;
+}
+watch(jobs, (list) => {
+  const pending = new Set(list.filter(j => j.status === "review").map(j => j.id));
+  for (const id of reviewDrafts.keys()) {
+    if (!pending.has(id)) discardDraft(id);
   }
-  if (j && j.status !== "review") editsFor = "";
 });
+function reviewRevision(j: Job): string {
+  return JSON.stringify([j.created_at, j.updated_at, j.model, j.language, j.node_id, j.source_seconds, j.segment_count]);
+}
+const listedJob = computed(() => jobs.value.find(j => j.id === selectedId.value));
+watch([selectedId, job, listedJob], ([id, j, listed]) => {
+  if (j?.id !== id || j.status !== "review" || listed?.status !== "review") {
+    if (j?.id === id && j.status !== "review") discardDraft(id);
+    review.value = undefined;
+    return;
+  }
+  const revision = reviewRevision(j);
+  if (reviewRevision(listed) !== revision) {
+    review.value = undefined;
+    if (!detailQ.isFetching.value) void detailQ.refetch();
+    if (!jobsQ.isFetching.value) void jobsQ.refetch();
+    return;
+  }
+  // 旧任务没有独立的切句版本号，同一秒内重切也可能只有片段时间或原文发生变化。
+  const source = revision + JSON.stringify(j.segments ?? []);
+  let draft = reviewDrafts.get(id);
+  if (!draft || draft.source !== source) {
+    draft = reactive({
+      id, source, segments: (j.segments ?? []).map(s => ({ ...s })),
+      steps: modelOf(j.model).defaultSteps, saveServer: true, saveDrive: false, driveDataset: false
+    });
+    reviewDrafts.set(id, draft);
+  }
+  review.value = draft;
+}, { immediate: true });
+const edits = computed(() => review.value?.segments ?? []);
 const usedCount = computed(() => edits.value.filter((s) => s.enabled && s.text.trim()).length);
 const usedSeconds = computed(() => Math.round(edits.value.filter((s) => s.enabled && s.text.trim()).reduce((a, s) => a + (s.end - s.start), 0)));
 
-const steps = ref(1000);
 const jobModel = computed(() => modelOf(job.value?.model));
-const saveServer = ref(true);
-const saveDrive = ref(false);
-const driveDataset = ref(false);
 const drive = ref<DriveStatus | null>(null);
 const driveBusy = ref(false);
 const starting = ref(false);
 
 let driveRequest = 0;
-watch(
-  [selectedId, () => job.value?.node_id],
-  () => {
-    driveRequest++;
-    drive.value = null;
-    driveBusy.value = false;
-    saveDrive.value = false;
-    driveDataset.value = false;
-  }
-);
+watch([review, () => review.value?.saveDrive], ([draft]) => {
+  driveRequest++;
+  drive.value = null;
+  driveBusy.value = false;
+  if (draft?.saveDrive) void updateDrive("check");
+});
 onBeforeUnmount(() => { driveRequest++; });
 
 async function updateDrive(action: "check" | "begin" | "finish") {
   const currentJob = job.value;
-  if (!currentJob || !saveDrive.value) return;
+  if (!currentJob || review.value?.id !== currentJob.id || !review.value.saveDrive) return;
   const request = ++driveRequest;
   const path = `/api/training/nodes/${encodeURIComponent(currentJob.node_id)}/drive`;
   driveBusy.value = true;
@@ -297,14 +332,14 @@ async function updateDrive(action: "check" | "begin" | "finish") {
     const result = action === "check"
       ? await apiFetch<DriveStatus>(path)
       : await apiFetch<DriveStatus>(`${path}/${action}`, { method: "POST", timeoutMs: 180000 });
-    if (request !== driveRequest || !saveDrive.value) return;
+    if (request !== driveRequest || !review.value?.saveDrive) return;
     drive.value = result;
     if (action === "begin" && result.auth_url) window.open(result.auth_url, "_blank", "noopener");
     if (action === "finish" && result.mounted) {
       ui.notify("success", "谷歌云盘已挂载", "训练结果会同时保存到「我的云端硬盘/星穹训练」");
     }
   } catch (err) {
-    if (request === driveRequest && saveDrive.value) {
+    if (request === driveRequest && review.value?.saveDrive) {
       ui.notify("error", action === "check" ? "查询云盘状态失败" : "挂载谷歌云盘失败", err instanceof Error ? err.message : "");
     }
   } finally {
@@ -312,25 +347,23 @@ async function updateDrive(action: "check" | "begin" | "finish") {
   }
 }
 
-watch(saveDrive, (v) => {
-  if (v && !drive.value) void updateDrive("check");
-});
-
 async function start() {
-  if (!job.value) return;
+  const draft = review.value;
+  if (!draft || draft.id !== selectedId.value || starting.value) return;
   starting.value = true;
   try {
-    await apiFetch(`/api/training/jobs/${encodeURIComponent(job.value.id)}/start`, {
+    await apiFetch(`/api/training/jobs/${encodeURIComponent(draft.id)}/start`, {
       method: "POST",
       body: {
-        segments: edits.value.map((s) => ({ idx: s.idx, text: s.text, enabled: s.enabled })),
-        steps: steps.value,
-        save_server: saveServer.value,
-        save_drive: saveDrive.value,
-        drive_dataset: saveDrive.value && driveDataset.value
+        segments: draft.segments.map((s) => ({ idx: s.idx, text: s.text, enabled: s.enabled })),
+        steps: draft.steps,
+        save_server: draft.saveServer,
+        save_drive: draft.saveDrive,
+        drive_dataset: draft.saveDrive && draft.driveDataset
       },
       timeoutMs: 16 * 60 * 1000
     });
+    if (reviewDrafts.get(draft.id) === draft) discardDraft(draft.id);
     ui.notify("success", "已开始训练", "训练在显卡上独立运行，关掉页面也不会中断");
     await refreshAll();
   } catch (err) {
@@ -382,6 +415,7 @@ async function deleteJob() {
   if (!id || id !== selectedId.value || !confirmAction("delete")) return;
   try {
     await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}`, { method: "DELETE", timeoutMs: 120000 });
+    discardDraft(id);
     if (selectedId.value === id) selectedId.value = "";
     await refreshAll();
   } catch (err) {
@@ -450,21 +484,31 @@ async function play(jobId: string, part: number | "sample") {
   }
 }
 
+const downloadingJobs = ref(new Set<string>());
+
 async function downloadLora() {
-  if (!job.value) return;
+  const selected = job.value;
+  if (!selected || downloadingJobs.value.has(selected.id)) return;
+  const { id, name, model, lora_bytes: expectedBytes } = selected;
+  downloadingJobs.value.add(id);
   try {
-    const res = await fetch(resolveApiUrl(`/api/training/jobs/${encodeURIComponent(job.value.id)}/lora`), {
+    const res = await fetch(resolveApiUrl(`/api/training/jobs/${encodeURIComponent(id)}/lora`), {
       headers: { Authorization: `Bearer ${getStoredToken()}` }
     });
-    if (!res.ok) throw new Error(`下载失败（${res.status}）`);
-    const url = URL.createObjectURL(await res.blob());
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${job.value.name}-${job.value.model}.safetensors`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+    if (!res.ok) {
+      const detail = await res.json().catch(() => null);
+      throw new Error(translateHttpError(res.status, detail));
+    }
+    const blob = await res.blob();
+    if (blob.size === 0) throw new Error("下载内容为空，请刷新任务后重试。");
+    if (expectedBytes > 0 && blob.size !== expectedBytes) {
+      throw new Error("下载文件大小与归档记录不符，请刷新任务后重试。");
+    }
+    triggerBlobDownload(blob, `${name}-${model}.safetensors`, 10000);
   } catch (err) {
-    ui.notify("error", "下载失败", err instanceof Error ? err.message : "");
+    ui.notify("error", `下载「${name}」训练结果失败`, translateNetworkError(err));
+  } finally {
+    downloadingJobs.value.delete(id);
   }
 }
 
@@ -621,7 +665,10 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
           <Loader2 class="h-4 w-4 animate-spin" />请稍候，页面会自动刷新
         </div>
 
-        <template v-if="job.status === 'review'">
+        <p v-if="job.status === 'review' && listedJob?.status === 'review' && !review" class="text-xs text-nexus-muted">
+          正在核对最新录音和切句…
+        </p>
+        <template v-if="job.status === 'review' && review">
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-nexus-muted">
             <span>已选 {{ usedCount }} 句，共 {{ fmtSec(usedSeconds) }}。听一下每句，把识别错的字改对；有杂音、多人说话或读错的句子取消勾选。</span>
           </div>
@@ -640,20 +687,20 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
           <div class="grid gap-3 rounded-xl border border-nexus-border p-3 md:grid-cols-2">
             <label class="space-y-1">
               <span class="text-xs text-nexus-muted">{{ jobModel.stepsLabel }}（越多越像，也越久）</span>
-              <select v-model.number="steps" class="nexus-select">
+              <select v-model.number="review.steps" class="nexus-select">
                 <option v-for="o in jobModel.stepOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
               </select>
               <span class="text-[11px] text-nexus-muted">时间按 G4 显卡估算，训练期间按显卡正常计费</span>
             </label>
             <div class="space-y-1.5">
               <span class="text-xs text-nexus-muted">训练结果保存到</span>
-              <label class="flex items-center gap-2"><input v-model="saveServer" type="checkbox" class="h-4 w-4" />服务器（登记为「我的音色」，任何卡部署 {{ jobModel.deployHint }} 都能用；{{ jobModel.resultSize }}）</label>
-              <label class="flex items-center gap-2"><input v-model="saveDrive" type="checkbox" class="h-4 w-4" /><Cloud class="h-3.5 w-3.5" />该账号的谷歌云盘</label>
-              <div v-if="saveDrive" class="ml-6 space-y-1.5 text-xs">
+              <label class="flex items-center gap-2"><input v-model="review.saveServer" type="checkbox" class="h-4 w-4" />服务器（登记为「我的音色」，任何卡部署 {{ jobModel.deployHint }} 都能用；{{ jobModel.resultSize }}）</label>
+              <label class="flex items-center gap-2"><input v-model="review.saveDrive" type="checkbox" class="h-4 w-4" /><Cloud class="h-3.5 w-3.5" />该账号的谷歌云盘</label>
+              <div v-if="review.saveDrive" class="ml-6 space-y-1.5 text-xs">
                 <div v-if="driveBusy" class="flex items-center gap-1 text-nexus-muted"><Loader2 class="h-3 w-3 animate-spin" />处理中…</div>
                 <template v-else-if="drive?.mounted">
                   <div class="flex items-center gap-1 text-emerald-600"><CheckCircle2 class="h-3.5 w-3.5" />云盘已挂载，会保存到「我的云端硬盘/星穹训练」</div>
-                  <label class="flex items-center gap-2"><input v-model="driveDataset" type="checkbox" class="h-3.5 w-3.5" />同时保存切好的录音和文字（训练数据）</label>
+                  <label class="flex items-center gap-2"><input v-model="review.driveDataset" type="checkbox" class="h-3.5 w-3.5" />同时保存切好的录音和文字（训练数据）</label>
                 </template>
                 <template v-else-if="drive?.pending">
                   <p class="text-nexus-muted">已打开谷歌授权页（没弹出就<a :href="drive.auth_url" target="_blank" rel="noopener" class="text-blue-600 underline">点这里</a>），登录这个账号并点「允许」，然后：</p>
@@ -673,7 +720,7 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
             <button type="button" class="nexus-btn-secondary py-1.5" @click="deleteJob">
               <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : "删除任务" }}
             </button>
-            <button type="button" class="nexus-btn-primary py-1.5" :disabled="starting || usedCount < 10 || (!saveServer && !saveDrive) || (saveDrive && !drive?.mounted)" @click="start">
+            <button type="button" class="nexus-btn-primary py-1.5" :disabled="starting || usedCount < 10 || (!review.saveServer && !review.saveDrive) || (review.saveDrive && !drive?.mounted)" @click="start">
               <Loader2 v-if="starting" class="h-3.5 w-3.5 animate-spin" />{{ starting ? "启动中（首次需下载训练代码）…" : "开始训练" }}
             </button>
           </div>
@@ -701,8 +748,9 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
             <button v-if="job.has_sample" type="button" class="nexus-btn-primary py-1.5" @click="play(job.id, 'sample')">
               <component :is="playing === `${job.id}:sample` ? Pause : Play" class="h-3.5 w-3.5" />试听训练效果
             </button>
-            <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" @click="downloadLora">
-              <Download class="h-3.5 w-3.5" />下载训练结果（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
+            <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" :disabled="downloadingJobs.has(job.id)" @click="downloadLora">
+              <component :is="downloadingJobs.has(job.id) ? Loader2 : Download" class="h-3.5 w-3.5" :class="{ 'animate-spin': downloadingJobs.has(job.id) }" />
+              {{ downloadingJobs.has(job.id) ? "正在下载" : "下载训练结果" }}（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
             </button>
             <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" @click="router.push('/playground')">去试验场使用</button>
           </div>

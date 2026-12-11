@@ -3,11 +3,12 @@ package training
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -223,27 +224,33 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 // MountDownloads 挂载训练结果文件下载（二进制流，避免大文件走 JSON）。
 func MountDownloads(r chi.Router, svc *Service, authSvc *auth.Service) {
 	r.Get("/api/training/jobs/{id}/lora", func(w http.ResponseWriter, req *http.Request) {
-		ok, err := authSvc.VerifySession(req.Context(), auth.ExtractBearerToken(req.Header.Get("Authorization")))
-		if err != nil || !ok {
-			http.Error(w, `{"detail":"会话无效或已过期，请重新登录"}`, http.StatusUnauthorized)
-			return
-		}
-		path, name, err := svc.LoraFile(req.Context(), chi.URLParam(req, "id"))
-		if err != nil {
-			http.Error(w, `{"detail":"训练结果不存在（只有保存到服务器的结果可以下载）"}`, http.StatusNotFound)
-			return
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			http.Error(w, `{"detail":"读取文件失败"}`, http.StatusInternalServerError)
-			return
-		}
-		defer f.Close()
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="voice.safetensors"; filename*=UTF-8''%s`, url.PathEscape(name)))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		st, _ := f.Stat()
-		http.ServeContent(w, req, "voice.safetensors", st.ModTime(), f)
+		fail := func(code int, detail string) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(map[string]string{"detail": detail})
+		}
+		ok, err := authSvc.VerifySession(req.Context(), auth.ExtractBearerToken(req.Header.Get("Authorization")))
+		if err != nil || !ok {
+			fail(http.StatusUnauthorized, "会话无效或已过期，请重新登录")
+			return
+		}
+		archive, err := svc.openWeightDownload(req.Context(), chi.URLParam(req, "id"))
+		switch {
+		case errors.Is(err, ErrNotFound):
+			fail(http.StatusNotFound, "训练结果不存在（只有保存到服务器的结果可以下载）")
+			return
+		case errors.Is(err, errIncompleteWeight):
+			fail(http.StatusConflict, err.Error())
+			return
+		case err != nil:
+			fail(http.StatusInternalServerError, "读取训练结果失败")
+			return
+		}
+		defer archive.file.Close()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="voice.safetensors"; filename*=UTF-8''%s`, url.PathEscape(archive.name)))
+		http.ServeContent(w, req, "voice.safetensors", archive.info.ModTime(), io.NewSectionReader(archive.file, 0, archive.info.Size()))
 	})
 }

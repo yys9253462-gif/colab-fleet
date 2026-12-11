@@ -87,7 +87,7 @@ const pendingBatchDeleteNodes = ref<ProxyNodeOut[]>([]);
 
 const overviewQuery = useQuery({
   queryKey: ["proxies-overview"],
-  queryFn: () => apiFetch<OverviewOut>("/api/proxies/overview")
+  queryFn: ({ signal }) => apiFetch<OverviewOut>("/api/proxies/overview", { signal })
 });
 
 function refreshOverview() {
@@ -103,11 +103,11 @@ const syncSubMutation = useMutation({
   },
   onSuccess: (sub) => {
     ui.notify("success", `订阅「${sub.name}」已同步`, `共 ${sub.node_count} 个节点`);
-    refreshOverview();
   },
   onError: (err) => ui.notify("error", "同步订阅失败", err instanceof Error ? err.message : ""),
   onSettled: (_sub, _error, id) => {
     syncingSubIds.value.delete(id);
+    void refreshOverview();
   }
 });
 

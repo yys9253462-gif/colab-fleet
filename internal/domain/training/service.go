@@ -904,19 +904,11 @@ func (s *Service) Sample(ctx context.Context, id string) ([]byte, error) {
 
 // LoraFile 返回训练结果文件路径（供下载）。
 func (s *Service) LoraFile(ctx context.Context, id string) (string, string, error) {
-	j, err := s.Get(ctx, id)
+	archive, err := s.openWeightDownload(ctx, id)
 	if err != nil {
 		return "", "", err
 	}
-	dir := s.voices.VoiceLoraDir(j.VoiceID)
-	p := filepath.Join(dir, specOf(j.Model).WeightFile)
-	if dir == "" {
-		return "", "", ErrNotFound
-	}
-	if _, err := os.Stat(p); err != nil {
-		return "", "", ErrNotFound
-	}
-	return p, j.Name + "-" + j.Model + "-" + specOf(j.Model).WeightFile, nil
+	return archive.file.Name(), archive.name, archive.file.Close()
 }
 
 type limitedWriter struct {
