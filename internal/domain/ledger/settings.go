@@ -23,7 +23,6 @@ const (
 // GetSettings 读取系统设置并保证所有敏感代理与告警 Webhook 字段仅在视图层输出脱敏掩码。
 func (s *Service) GetSettings(ctx context.Context) (SystemSettingsOut, error) {
 	out := SystemSettingsOut{
-		Mode:                            s.resolveMode(ctx, ""),
 		SiteTitle:                       "星穹算力台",
 		PrivacyMaskDefault:              false,
 		BillingReconcileIntervalSeconds: s.settings.BillingReconcileIntervalSec,
@@ -35,22 +34,26 @@ func (s *Service) GetSettings(ctx context.Context) (SystemSettingsOut, error) {
 		out.BillingReconcileIntervalSeconds = 900
 	}
 
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT key, value_json, updated_at FROM system_settings`)
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT key, value_json, updated_at FROM system_settings`)
 	if err != nil {
-		return out, fmt.Errorf("读取系统设置失败: %w", err)
+		return SystemSettingsOut{}, fmt.Errorf("读取系统设置失败: %w", err)
 	}
 	defer rows.Close()
 
-	var latestUpdated string
+	var latestUpdated, runtimeMode, legacyMode string
 	for rows.Next() {
 		var k, raw, upd string
 		if scanErr := rows.Scan(&k, &raw, &upd); scanErr != nil {
-			return out, scanErr
+			return SystemSettingsOut{}, scanErr
 		}
 		if upd > latestUpdated {
 			latestUpdated = upd
 		}
 		switch k {
+		case "runtime_mode":
+			runtimeMode = raw
+		case "mode":
+			legacyMode = raw
 		case "site_title":
 			var v string
 			if json.Unmarshal([]byte(raw), &v) == nil && strings.TrimSpace(v) != "" {
@@ -90,10 +93,14 @@ func (s *Service) GetSettings(ctx context.Context) (SystemSettingsOut, error) {
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return SystemSettingsOut{}, err
+	}
+	out.Mode = string(core.RuntimeModeFromSettings(runtimeMode, legacyMode, s.settings.Mode))
 	if latestUpdated != "" {
 		out.UpdatedAt = latestUpdated
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // UpdateSettings 校验并原子更新系统全局设置（代理地址入库加密，严禁非法协议与越界周期）。
@@ -197,23 +204,33 @@ type storedOnboarding struct {
 
 // GetOnboarding 查询新手向导进度并结合库内实时资产返回自动探测状态。
 func (s *Service) GetOnboarding(ctx context.Context) (OnboardingStateOut, error) {
-	st := storedOnboarding{
-		CurrentStep:    1,
-		CompletedSteps: []string{},
-		UpdatedAt:      s.nowISO(),
-	}
-	var raw, upd string
-	err := s.store.SQL.QueryRowContext(
-		ctx,
-		`SELECT value_json, updated_at FROM system_settings WHERE key = 'onboarding_state'`,
-	).Scan(&raw, &upd)
-	if err == nil {
-		_ = json.Unmarshal([]byte(raw), &st)
-		if upd != "" {
-			st.UpdatedAt = upd
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	reader := s.store.Reader()
+	st, err := readOnboardingProgress(reader.QueryRowContext(ctx, onboardingProgressSQL), s.nowISO())
+	if err != nil {
 		return OnboardingStateOut{}, err
+	}
+	return s.onboardingView(ctx, reader, st)
+}
+
+const onboardingProgressSQL = `SELECT value_json, updated_at FROM system_settings WHERE key = 'onboarding_state'`
+
+func readOnboardingProgress(row *sql.Row, nowISO string) (storedOnboarding, error) {
+	var raw, updated string
+	err := row.Scan(&raw, &updated)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storedOnboarding{CurrentStep: 1, CompletedSteps: []string{}, UpdatedAt: nowISO}, nil
+	}
+	if err != nil {
+		return storedOnboarding{}, err
+	}
+	var st *storedOnboarding
+	if err := json.Unmarshal([]byte(raw), &st); err != nil || st == nil {
+		return storedOnboarding{}, errors.New("已保存的新手引导进度无法解析")
+	}
+	if updated != "" {
+		st.UpdatedAt = updated
+	} else if st.UpdatedAt == "" {
+		st.UpdatedAt = nowISO
 	}
 	if st.CurrentStep < 1 || st.CurrentStep > 5 {
 		st.CurrentStep = 1
@@ -221,10 +238,18 @@ func (s *Service) GetOnboarding(ctx context.Context) (OnboardingStateOut, error)
 	if st.CompletedSteps == nil {
 		st.CompletedSteps = []string{}
 	}
+	return *st, nil
+}
 
-	mode := s.resolveMode(ctx, "")
+func (s *Service) onboardingView(ctx context.Context, reader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, st storedOnboarding) (OnboardingStateOut, error) {
+	mode, err := core.ReadRuntimeMode(ctx, reader, s.settings.Mode)
+	if err != nil {
+		return OnboardingStateOut{}, fmt.Errorf("读取新手引导运行模式失败: %w", err)
+	}
 	var hasAccount, hasSource, hasNode, hasDeployment, hasProxy, hasInference bool
-	err = s.store.SQL.QueryRowContext(ctx, `SELECT
+	err = reader.QueryRowContext(ctx, `SELECT
 		EXISTS (SELECT 1 FROM accounts),
 		(EXISTS (SELECT 1 FROM accounts WHERE role IN ('compute','hybrid') AND status = 'active'
 		         AND (? = 'simulation'
@@ -260,28 +285,8 @@ func (s *Service) GetOnboarding(ctx context.Context) (OnboardingStateOut, error)
 
 // UpdateOnboarding 更新新手引导向导完成态、关闭态与步骤列表。
 func (s *Service) UpdateOnboarding(ctx context.Context, req UpdateOnboardingRequest, actor string) (OnboardingStateOut, error) {
-	cur, err := s.GetOnboarding(ctx)
-	if err != nil {
-		return OnboardingStateOut{}, err
-	}
-	next := storedOnboarding{
-		Completed:      cur.Completed,
-		Dismissed:      cur.Dismissed,
-		CurrentStep:    cur.CurrentStep,
-		CompletedSteps: cur.CompletedSteps,
-		UpdatedAt:      s.nowISO(),
-	}
-	if req.Completed != nil {
-		next.Completed = *req.Completed
-	}
-	if req.Dismissed != nil {
-		next.Dismissed = *req.Dismissed
-	}
-	if req.CurrentStep != nil {
-		if *req.CurrentStep < 1 || *req.CurrentStep > 5 {
-			return OnboardingStateOut{}, fmt.Errorf("%w: 向导步骤序号必须在 1~5 之间", ErrInvalidLedgerInput)
-		}
-		next.CurrentStep = *req.CurrentStep
+	if req.CurrentStep != nil && (*req.CurrentStep < 1 || *req.CurrentStep > 5) {
+		return OnboardingStateOut{}, fmt.Errorf("%w: 向导步骤序号必须在 1~5 之间", ErrInvalidLedgerInput)
 	}
 	if req.CompletedSteps != nil {
 		dedup := make([]string, 0, len(*req.CompletedSteps))
@@ -296,16 +301,48 @@ func (s *Service) UpdateOnboarding(ctx context.Context, req UpdateOnboardingRequ
 				dedup = append(dedup, c)
 			}
 		}
-		next.CompletedSteps = dedup
+		req.CompletedSteps = &dedup
 	}
 
-	err = db.RunWithRetry(ctx, 5, func() error {
+	nowISO := s.nowISO()
+	var out OnboardingStateOut
+	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
-		if err := upsertSettingInTx(ctx, tx, "onboarding_state", next, next.UpdatedAt); err != nil {
+		query := onboardingProgressSQL
+		if s.store.Dialect == db.DialectPostgres {
+			// 首次保存也要有可锁定的行。SQLite 已在 BeginTx 时取得即时写锁。
+			if _, err := tx.ExecContext(ctx, `INSERT INTO system_settings (key,value_json,updated_at)
+				VALUES ('onboarding_state','{}',?) ON CONFLICT(key) DO NOTHING`, nowISO); err != nil {
+				return err
+			}
+			query += " FOR UPDATE"
+		}
+		next, err := readOnboardingProgress(tx.QueryRowContext(ctx, query), nowISO)
+		if err != nil {
+			return err
+		}
+		if req.Completed != nil {
+			next.Completed = *req.Completed
+		}
+		if req.Dismissed != nil {
+			next.Dismissed = *req.Dismissed
+		}
+		if req.CurrentStep != nil {
+			next.CurrentStep = *req.CurrentStep
+		}
+		if req.CompletedSteps != nil {
+			next.CompletedSteps = *req.CompletedSteps
+		}
+		next.UpdatedAt = nowISO
+		if err := upsertSettingInTx(ctx, tx, "onboarding_state", next, nowISO); err != nil {
+			return err
+		}
+		out, err = s.onboardingView(ctx, tx, next)
+		if err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -314,8 +351,8 @@ func (s *Service) UpdateOnboarding(ctx context.Context, req UpdateOnboardingRequ
 		return OnboardingStateOut{}, fmt.Errorf("保存新手向导状态失败: %w", err)
 	}
 	s.writeAudit(ctx, actor, "settings.onboarding_updated", "onboarding_state", "ok",
-		fmt.Sprintf("更新新手引导状态（completed=%v, dismissed=%v, step=%d）", next.Completed, next.Dismissed, next.CurrentStep), nil)
-	return s.GetOnboarding(ctx)
+		fmt.Sprintf("更新新手引导状态（completed=%v, dismissed=%v, step=%d）", out.Completed, out.Dismissed, out.CurrentStep), nil)
+	return out, nil
 }
 
 func upsertSettingInTx(ctx context.Context, tx *sql.Tx, key string, val any, nowISO string) error {

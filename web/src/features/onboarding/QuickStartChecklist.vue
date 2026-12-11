@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 // 四步新手引导进度条组件（满 4/4 自动收折为单行翠绿胶囊释放首屏 210px 视野，支持手动展开回看、顶栏一键唤出与后端持久关闭）
 import { computed, nextTick, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -196,8 +197,15 @@ function goStep(route: string, order: number): void {
 </script>
 
 <template>
+  <QueryErrorBanner
+    v-if="shouldRender && onboardingQuery.isError.value"
+    :title="state ? '新手引导刷新失败，当前显示上次进度' : '新手引导读取失败'"
+    :message="onboardingQuery.error.value?.message"
+    :retrying="onboardingQuery.isFetching.value"
+    @retry="onboardingQuery.refetch()"
+  />
   <section
-    v-if="shouldRender"
+    v-if="shouldRender && (state || !onboardingQuery.isError.value)"
     ref="sectionRef"
     data-testid="quickstart-checklist"
     class="nexus-card overflow-hidden"

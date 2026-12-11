@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { Clock3, LogOut, Monitor, RefreshCw, ShieldAlert, ShieldCheck, Unlock, XCircle } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
@@ -33,17 +33,6 @@ const revokeConfirmOpen = ref(false);
 const pendingRevokeSession = ref<SessionItemModel | null>(null);
 const revokingPrefix = ref<string | null>(null);
 const nowMs = ref(Date.now());
-let countdownTimer: number | undefined;
-
-onMounted(() => {
-  countdownTimer = window.setInterval(() => {
-    nowMs.value = Date.now();
-  }, 60_000);
-});
-
-onBeforeUnmount(() => {
-  window.clearInterval(countdownTimer);
-});
 
 const sessionsQuery = useQuery({
   queryKey: ["settings-auth-sessions"],
@@ -55,14 +44,47 @@ const lockoutsQuery = useQuery({
   queryFn: () => apiFetch<LockoutsRes>("/api/auth/lockouts")
 });
 
-const sessions = computed<SessionItemModel[]>(() => sessionsQuery.data.value?.items ?? []);
+function sessionDeadline(item: SessionItemModel): number {
+  const deadline = Date.parse(item.expires_at);
+  // 保留服务端返回、但本机无法解析到期时间的旧记录，倒计时显示「未知」。
+  return Number.isFinite(deadline) ? deadline : Infinity;
+}
+
+const reportedSessions = computed(() => sessionsQuery.data.value?.items ?? []);
+const sessions = computed(() => reportedSessions.value.filter(item => sessionDeadline(item) > nowMs.value));
 const lockouts = computed<LockoutEntry[]>(() => lockoutsQuery.data.value?.items ?? []);
 const otherSessionCount = computed(() => sessions.value.filter((s) => !s.is_current).length);
+
+watch(reportedSessions, (items, _, onCleanup) => {
+  let timer: number | undefined;
+  function tick() {
+    const now = Date.now();
+    nowMs.value = now;
+    let next = Infinity;
+    for (const item of items) {
+      const deadline = sessionDeadline(item);
+      if (deadline > now && deadline < next) next = deadline;
+    }
+    if (Number.isFinite(next)) {
+      timer = window.setTimeout(tick, Math.min(60_000, next - now));
+    }
+  }
+  tick();
+  onCleanup(() => window.clearTimeout(timer));
+}, { immediate: true });
+
+watch(sessions, active => {
+  const target = pendingRevokeSession.value;
+  if (target && !active.some(item => item.token_prefix === target.token_prefix && !item.is_current)) {
+    pendingRevokeSession.value = null;
+  }
+  if (otherSessionCount.value === 0) revokeConfirmOpen.value = false;
+});
 
 function formatRemainingExpiry(expiresAt: string): { text: string; urgent: boolean } {
   const ts = Date.parse(expiresAt);
   if (!Number.isFinite(ts)) return { text: "未知", urgent: false };
-  const diffSec = Math.floor((ts - nowMs.value) / 1000);
+  const diffSec = Math.ceil((ts - nowMs.value) / 1000);
   if (diffSec <= 0) return { text: "已过期", urgent: true };
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);

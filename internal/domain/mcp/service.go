@@ -211,7 +211,7 @@ func ToolsSchema() []ToolDefinition {
 		},
 		{
 			Name:        "list_accounts",
-			Description: "列出算力池中全部账号的脱敏状态、剩余计算单元余额与实时燃烧速率（绝不含明文凭据）。",
+			Description: "列出最多 200 个账号的状态、有效批次余额和每小时消耗。已上报余额按从高到低排序，cu_balance_reported 为 false 表示当前没有官方确认的余额。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -257,7 +257,7 @@ func ToolsSchema() []ToolDefinition {
 		},
 		{
 			Name:        "get_billing_summary",
-			Description: "查询当前模式今日已耗计算单元、近 30 天累计消耗、账号总剩余额度与实时燃烧速率。",
+			Description: "按 UTC 自然日查询当前模式今日及近 N 天消耗、账号有效余额与每小时消耗；默认近 30 天。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

@@ -46,27 +46,30 @@ func ResolveRuntimeMode(ctx context.Context, q runtimeModeQuery, fallback Runtim
 
 // ReadRuntimeMode 同时返回查询错误，让按模式停止或删除数据的调用方先确认操作范围。
 func ReadRuntimeMode(ctx context.Context, q runtimeModeQuery, fallback RuntimeMode) (RuntimeMode, error) {
-	var readErr error
+	var primary, legacy sql.NullString
 	if q != nil {
 		// 单次往返取两个键：该函数在每个推理请求上会被调用多次，原先 runtime_mode 缺失时要查两次。
-		var primary, legacy sql.NullString
-		readErr = q.QueryRowContext(ctx, `SELECT
+		err := q.QueryRowContext(ctx, `SELECT
 			(SELECT value_json FROM system_settings WHERE key = 'runtime_mode'),
 			(SELECT value_json FROM system_settings WHERE key = 'mode')`).Scan(&primary, &legacy)
-		if readErr == nil {
-			for _, raw := range []sql.NullString{primary, legacy} {
-				if raw.Valid {
-					if parsed, ok := parseRuntimeModeJSON(raw.String); ok {
-						return parsed, nil
-					}
-				}
-			}
+		if err != nil {
+			return RuntimeModeFromSettings("", "", fallback), err
+		}
+	}
+	return RuntimeModeFromSettings(primary.String, legacy.String, fallback), nil
+}
+
+// RuntimeModeFromSettings 从同一份已读配置中选择有效模式，依次采用 runtime_mode、旧键 mode、启动默认值。
+func RuntimeModeFromSettings(primary, legacy string, fallback RuntimeMode) RuntimeMode {
+	for _, raw := range [...]string{primary, legacy} {
+		if mode, ok := parseRuntimeModeJSON(raw); ok {
+			return mode
 		}
 	}
 	if strings.EqualFold(strings.TrimSpace(string(fallback)), string(ModeSimulation)) {
-		return ModeSimulation, readErr
+		return ModeSimulation
 	}
-	return ModeLive, readErr
+	return ModeLive
 }
 
 func parseRuntimeModeJSON(raw string) (RuntimeMode, bool) {

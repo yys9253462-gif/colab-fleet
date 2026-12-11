@@ -6,21 +6,20 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 // TestR7LedgerTinyBalanceCSVOver50AndLikeEscape 验证微余额防抹零、CSV 导出 >50 条不截断及审计 LIKE 通配符转义。
 func TestR7LedgerTinyBalanceCSVOver50AndLikeEscape(t *testing.T) {
-	// 0. PostgreSQL 派生子查询别名守卫：确认 service.go 中 FROM ( ... ) 必带 AS active_accounts 别名
-	srcRaw, err := os.ReadFile("service.go")
-	if err != nil {
-		t.Fatalf("读取 ledger/service.go 源码失败：%v", err)
-	}
-	if !strings.Contains(string(srcRaw), ") AS active_accounts") {
-		t.Fatalf("PostgreSQL 派生子查询缺少强制别名 AS active_accounts")
+	// 使用实际余额查询核对 PostgreSQL 方言，包括所有派生表的别名。
+	for _, filtered := range []bool{false, true} {
+		if err := db.ValidateDialectCompatibility(db.DialectPostgres, accountBalanceQuery(filtered)); err != nil {
+			t.Fatalf("余额查询不兼容 PostgreSQL：%v", err)
+		}
 	}
 
 	env := newLedgerTestEnv(t)
@@ -30,7 +29,7 @@ func TestR7LedgerTinyBalanceCSVOver50AndLikeEscape(t *testing.T) {
 	nowISO := fixedNow.Format("2006-01-02T15:04:05Z")
 
 	// 1. 微余额 0.001 CU 挂卡 6.5 CU/h：不得因提前 round2 抹零成 0 或把续航算成 0；同时验证负燃速节点不干扰汇总
-	_, err = env.store.SQL.ExecContext(ctx, `
+	_, err := env.store.SQL.ExecContext(ctx, `
 		INSERT INTO accounts (id, alias, email, tier, role, status, cli_profile_dir, cu_balance, cu_total_granted, created_at, updated_at)
 		VALUES ('acc-r7-tiny', '微额号', 'tiny@example.invalid', 'pro', 'compute', 'active', '', 0.001, 0.001, ?, ?)
 	`, nowISO, nowISO)

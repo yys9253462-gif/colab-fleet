@@ -246,6 +246,9 @@ func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) 
 	}
 
 	mode := s.RuntimeMode(ctx)
+	if err := ctx.Err(); err != nil {
+		return ExecutionRecord{}, err
+	}
 	if mode == core.ModeLive && node.Mode == string(core.ModeSimulation) {
 		return ExecutionRecord{}, ErrSimulationNode
 	}
@@ -282,9 +285,18 @@ func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) 
 		CreatedAt:  core.UTCNowISO(),
 	}
 
-	saveErr := db.RunWithRetry(ctx, 5, func() error {
+	saveCtx := ctx
+	if err == nil {
+		// 进程正常返回了退出码（包括非零退出）；只让结果落库独立于浏览器连接。
+		var cancelSave context.CancelFunc
+		saveCtx, cancelSave = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancelSave()
+	} else if ctx.Err() != nil {
+		return rec, ctx.Err()
+	}
+	saveErr := db.RunWithRetry(saveCtx, 5, func() error {
 		_, e := s.store.SQL.ExecContext(
-			ctx,
+			saveCtx,
 			`INSERT INTO workbench_executions (
 				id, node_id, language, code, exit_code, stdout, stderr, duration_ms, mode, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -325,7 +337,7 @@ func simulateExec(node NodeTarget, lang, code string) ExecOutput {
 	case lower == "df":
 		return ExecOutput{
 			ExitCode: 0,
-			Stdout: "文件系统        容量  已用  可用 已用% 挂载点\n/dev/root       195G   32G  163G   17% /\n",
+			Stdout:   "文件系统        容量  已用  可用 已用% 挂载点\n/dev/root       195G   32G  163G   17% /\n",
 		}
 	case lower == "free" || strings.HasPrefix(lower, "free "):
 		return ExecOutput{

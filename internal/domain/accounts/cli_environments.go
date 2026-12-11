@@ -23,8 +23,7 @@ var cliEnvironmentID = regexp.MustCompile(`^cli-[a-f0-9]{32}$`)
 
 const ManagedCLIAccountSQL = `EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id)`
 const publicAccountBindingSQL = `EXISTS (SELECT 1 FROM google_account_bindings b WHERE b.account_id=accounts.id AND b.mode='live')`
-const BalanceReportedSQL = `NOT EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
-  AND NOT EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id AND e.balance_synced=0)`
+const BalanceReportedSQL = core.AccountBalanceReportedSQL
 
 type CLIEnvironmentStart struct {
 	EnvironmentID   string `json:"environment_id"`

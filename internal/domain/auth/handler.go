@@ -265,6 +265,8 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		Method:      http.MethodPost,
 		Path:        "/api/auth/change-password",
 		Summary:     "修改管理员口令并吊销其余历史会话",
+		Description: "当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401。",
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized},
 		Tags:        []string{"管理员鉴权"},
 	}, func(ctx context.Context, input *changePwdInput) (*simpleOkOutput, error) {
 		raw, err := MustAuth(ctx, svc, input.Authorization)
@@ -273,7 +275,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		}
 		if err := svc.ChangePassword(ctx, input.Body.CurrentPassword, input.Body.NewPassword, raw); err != nil {
 			if errors.Is(err, ErrInvalidCredentials) {
-				return nil, huma.Error401Unauthorized(err.Error())
+				return nil, huma.Error400BadRequest("当前管理员口令不正确，请重新输入")
 			}
 			if errors.Is(err, ErrWeakPassword) {
 				return nil, huma.Error400BadRequest(err.Error())

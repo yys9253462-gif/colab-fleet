@@ -104,10 +104,13 @@ const editorOpen = ref(false);
 const editorIsNew = ref(false);
 const editorMode = ref<"preview" | "edit">("preview");
 const editorPath = ref("");
+const editorOrigPath = ref("");
 const editorContent = ref("");
 const editorOrigContent = ref("");
 const editorLoading = ref(false);
-const editorSaving = ref(false);
+const editorSession = ref(0);
+const savingSession = ref<number>();
+const editorSaving = computed(() => savingSession.value === editorSession.value);
 const discardConfirmOpen = ref(false);
 
 const editorExtLang = computed(() => {
@@ -125,12 +128,13 @@ const editorByteCount = computed(() => new Blob([editorContent.value || ""]).siz
 const deleteTarget = ref<RemoteFileItem | null>(null);
 const deleting = ref(false);
 
-// 双独立防竞态序列号（目录拉取与文件读取分离）
+// 目录请求与当前编辑会话分别跟踪。
 let dirReqSeq = 0;
-let fileReqSeq = 0;
+let nodeViewRevision = 0;
 
 const editorDirty = computed(
-  () => editorOpen.value && !editorLoading.value && editorContent.value !== editorOrigContent.value
+  () => editorOpen.value && !editorLoading.value &&
+    (editorContent.value !== editorOrigContent.value || editorPath.value.trim() !== editorOrigPath.value)
 );
 
 const breadcrumbs = computed(() => {
@@ -194,12 +198,14 @@ function isBinaryOrTooLarge(item: RemoteFileItem): string | null {
 }
 
 async function loadDir(targetPath: string): Promise<void> {
+  const mySeq = ++dirReqSeq;
   if (!props.nodeId || !props.canAccess) {
     items.value = [];
     currentPath.value = "";
+    loading.value = false;
+    errorText.value = "";
     return;
   }
-  const mySeq = ++dirReqSeq;
   loading.value = true;
   errorText.value = "";
   try {
@@ -225,10 +231,17 @@ async function loadDir(targetPath: string): Promise<void> {
 watch(
   () => [props.nodeId, props.canAccess] as const,
   () => {
-    fileReqSeq += 1;
+    nodeViewRevision++;
+    editorSession.value += 1;
     editorOpen.value = false;
     discardConfirmOpen.value = false;
+    deleteTarget.value = null;
+    deleting.value = false;
+    mkdirOpen.value = false;
+    mkdirName.value = "";
+    mkdirSaving.value = false;
     currentPath.value = "";
+    items.value = [];
     filterKeyword.value = "";
     recentDirs.value = [];
     pathJumpOpen.value = false;
@@ -276,10 +289,11 @@ async function openItem(item: RemoteFileItem): Promise<void> {
     ui.notify("info", "已拦截非文本或超大文件在线读取", blockedReason);
     return;
   }
-  const myFileSeq = ++fileReqSeq;
+  const session = ++editorSession.value;
   editorIsNew.value = false;
   editorMode.value = "preview";
   editorPath.value = item.path;
+  editorOrigPath.value = item.path.trim();
   editorContent.value = "";
   editorOrigContent.value = "";
   editorOpen.value = true;
@@ -288,16 +302,16 @@ async function openItem(item: RemoteFileItem): Promise<void> {
     const res = await apiFetch<RemoteFileContentRes>(
       `/api/workbench/${encodeURIComponent(props.nodeId)}/files/content?path=${encodeURIComponent(item.path)}`
     );
-    if (myFileSeq !== fileReqSeq) return;
+    if (session !== editorSession.value) return;
     const text = res.content ?? "";
     editorContent.value = text;
     editorOrigContent.value = text;
   } catch (err) {
-    if (myFileSeq !== fileReqSeq) return;
+    if (session !== editorSession.value) return;
     ui.notify("error", "读取文件内容失败", err instanceof Error ? err.message : undefined);
     editorOpen.value = false;
   } finally {
-    if (myFileSeq === fileReqSeq) editorLoading.value = false;
+    if (session === editorSession.value) editorLoading.value = false;
   }
 }
 
@@ -331,10 +345,11 @@ async function downloadTextFile(item: RemoteFileItem): Promise<void> {
 }
 
 function openCreateFile(): void {
-  fileReqSeq += 1;
+  editorSession.value += 1;
   editorIsNew.value = true;
   editorMode.value = "edit";
   editorPath.value = joinRelPath(currentPath.value, "notes.txt");
+  editorOrigPath.value = editorPath.value;
   editorContent.value = "";
   editorOrigContent.value = "";
   editorLoading.value = false;
@@ -394,6 +409,7 @@ watch(mkdirOpen, (isOpen) => {
 });
 
 onBeforeUnmount(() => {
+  editorSession.value += 1;
   if (typeof window !== "undefined") {
     window.removeEventListener("keydown", handleEditorGlobalKeydown);
   }
@@ -419,30 +435,39 @@ function confirmDiscardChanges(): void {
 
 async function saveFileContent(): Promise<void> {
   const target = editorPath.value.trim();
-  if (!target || editorSaving.value || editorLoading.value) return;
-  editorSaving.value = true;
+  if (!editorOpen.value || !target || editorSaving.value || editorLoading.value) return;
+  const session = editorSession.value;
+  const nodeId = props.nodeId;
+  const content = editorContent.value;
+  savingSession.value = session;
   try {
     const res = await apiFetch<{ ok: boolean; message?: string }>(
-      `/api/workbench/${encodeURIComponent(props.nodeId)}/files/content`,
+      `/api/workbench/${encodeURIComponent(nodeId)}/files/content`,
       {
         method: "PUT",
-        body: { path: target, content: editorContent.value }
+        body: { path: target, content }
       }
     );
-    editorOrigContent.value = editorContent.value;
-    ui.notify("success", res.message || `已保存远端文件「${target}」`);
-    editorOpen.value = false;
-    await loadDir(currentPath.value);
+    if (session !== editorSession.value || nodeId !== props.nodeId) return;
+    editorOrigPath.value = target;
+    editorOrigContent.value = content;
+    const changedSinceSave = editorDirty.value;
+    ui.notify("success", res.message || `已保存远端文件「${target}」`, changedSinceSave ? "后续更改尚未保存" : undefined);
+    if (!changedSinceSave) editorOpen.value = false;
+    void loadDir(currentPath.value);
   } catch (err) {
-    ui.notify("error", "保存远端文件失败", err instanceof Error ? err.message : undefined);
+    if (session === editorSession.value && nodeId === props.nodeId) {
+      ui.notify("error", "保存远端文件失败", err instanceof Error ? err.message : undefined);
+    }
   } finally {
-    editorSaving.value = false;
+    if (savingSession.value === session) savingSession.value = undefined;
   }
 }
 
 async function createDirectory(): Promise<void> {
   const name = mkdirName.value.trim();
   if (!name || mkdirSaving.value) return;
+  const view = nodeViewRevision;
   mkdirSaving.value = true;
   try {
     const fullPath = joinRelPath(currentPath.value, name);
@@ -453,33 +478,36 @@ async function createDirectory(): Promise<void> {
         body: { path: fullPath }
       }
     );
+    if (view !== nodeViewRevision) return;
     ui.notify("success", res.message || `目录「${name}」已创建`);
     mkdirOpen.value = false;
     mkdirName.value = "";
     await loadDir(currentPath.value);
   } catch (err) {
-    ui.notify("error", "新建目录失败", err instanceof Error ? err.message : undefined);
+    if (view === nodeViewRevision) ui.notify("error", "新建目录失败", err instanceof Error ? err.message : undefined);
   } finally {
-    mkdirSaving.value = false;
+    if (view === nodeViewRevision) mkdirSaving.value = false;
   }
 }
 
 async function confirmDelete(): Promise<void> {
   const target = deleteTarget.value;
   if (!target || deleting.value) return;
+  const view = nodeViewRevision;
   deleting.value = true;
   try {
     const res = await apiFetch<{ ok: boolean; message?: string }>(
       `/api/workbench/${encodeURIComponent(props.nodeId)}/files?path=${encodeURIComponent(target.path)}`,
       { method: "DELETE" }
     );
+    if (view !== nodeViewRevision) return;
     ui.notify("success", res.message || `已删除「${target.name}」`);
     deleteTarget.value = null;
     await loadDir(currentPath.value);
   } catch (err) {
-    ui.notify("error", "删除失败", err instanceof Error ? err.message : undefined);
+    if (view === nodeViewRevision) ui.notify("error", "删除失败", err instanceof Error ? err.message : undefined);
   } finally {
-    deleting.value = false;
+    if (view === nodeViewRevision) deleting.value = false;
   }
 }
 </script>

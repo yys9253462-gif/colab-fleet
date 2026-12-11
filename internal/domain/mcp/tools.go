@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,57 +14,23 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/recipes"
 )
 
-const mcpBalanceReportedSQL = `NOT EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
-  AND NOT EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id AND e.balance_synced=0)`
-
 func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) {
 	mode := string(s.RuntimeMode(ctx))
-	nowISO := time.Now().UTC().Format("2006-01-02T15:04:05Z")
-	var totalAccounts, activeAccounts, frozenAccounts int
-	var totalBalance, dispatchableBalance float64
 	reader := s.store.Reader()
-
-	// 与账本汇总、账号列表严格保持 100% 同源口径：排除冻结/暂停/禁用/过期、未上报余额账号及已过期批次。
-	accRows, err := reader.QueryContext(ctx, `
-		SELECT status, role,
-		       CASE
-		         WHEN EXISTS (SELECT 1 FROM cu_batches b WHERE b.account_id = accounts.id)
-		         THEN COALESCE((SELECT SUM(b.remaining_cu) FROM cu_batches b WHERE b.account_id = accounts.id AND b.remaining_cu > 0 AND b.expires_at > ?), 0.0)
-		         ELSE CASE WHEN accounts.cu_balance > 0 THEN accounts.cu_balance ELSE 0.0 END
-		       END AS eff_cu,
-		       `+mcpBalanceReportedSQL+` AS balance_reported
-		FROM accounts`,
-		nowISO,
-	)
+	balances, err := ledger.ReadAccountBalances(ctx, reader, time.Now().UTC(), "")
 	if err != nil {
 		return nil, fmt.Errorf("读取账号总览失败: %w", err)
 	}
-	for accRows.Next() {
-		var st, role string
-		var effCU float64
-		var balanceReported bool
-		if scanErr := accRows.Scan(&st, &role, &effCU, &balanceReported); scanErr != nil {
-			_ = accRows.Close()
-			return nil, scanErr
-		}
-		totalAccounts++
-		isDisabled := st == "frozen" || st == "paused" || st == "disabled" || st == "expired"
-		if !isDisabled && balanceReported {
-			totalBalance += effCU
-			if role == "compute" || role == "hybrid" {
-				dispatchableBalance += effCU
-			}
-		}
-		switch st {
+	totalAccounts := len(balances)
+	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
+	var activeAccounts, frozenAccounts int
+	for _, account := range balances {
+		switch account.Status {
 		case "active":
 			activeAccounts++
 		case "frozen":
 			frozenAccounts++
 		}
-	}
-	_ = accRows.Close()
-	if err := accRows.Err(); err != nil {
-		return nil, fmt.Errorf("读取账号总览失败: %w", err)
 	}
 
 	var totalNodes, runningNodes, warmNodes, lockedNodes int
@@ -123,53 +90,42 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
 		"total_burn_rate_per_hour":  ledger.RoundFloat(nodeBurnRate, 4),
 		"estimated_runway_hours":    ledger.EstimateRunwayHours(dispatchableBalance, nodeBurnRate),
-		"total_nodes":              totalNodes,
-		"running_nodes":            runningNodes,
-		"warm_nodes":               warmNodes,
-		"locked_nodes":             lockedNodes,
-		"vram_total_gb":            math.Round(totalVRAM*10) / 10,
-		"vram_used_gb":             math.Round(usedVRAM*10) / 10,
-		"online_models_count":      onlineModels,
-		"checked_at":               core.UTCNowISO(),
+		"total_nodes":               totalNodes,
+		"running_nodes":             runningNodes,
+		"warm_nodes":                warmNodes,
+		"locked_nodes":              lockedNodes,
+		"vram_total_gb":             math.Round(totalVRAM*10) / 10,
+		"vram_used_gb":              math.Round(usedVRAM*10) / 10,
+		"online_models_count":       onlineModels,
+		"checked_at":                core.UTCNowISO(),
 	}, nil
 }
 
 func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (map[string]any, error) {
 	statusFilter, _ := args["status"].(string)
 	statusFilter = strings.TrimSpace(statusFilter)
-	q := `SELECT id, alias, tier, role, status, cu_balance, burn_rate_per_hour, updated_at FROM accounts`
-	var qArgs []any
-	if statusFilter != "" {
-		q += ` WHERE status = ?`
-		qArgs = append(qArgs, statusFilter)
-	}
-	q += ` ORDER BY cu_balance DESC LIMIT 200` // 智能体上下文有限，列表封顶 200 条
-
-	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
+	balances, err := ledger.ReadAccountBalances(ctx, s.store.Reader(), time.Now().UTC(), statusFilter)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	items := make([]map[string]any, 0)
-	for rows.Next() {
-		var id, alias, tier, role, status, updatedAt string
-		var bal, burn float64
-		if scanErr := rows.Scan(&id, &alias, &tier, &role, &status, &bal, &burn, &updatedAt); scanErr != nil {
-			return nil, scanErr
+	sort.SliceStable(balances, func(i, j int) bool {
+		if balances[i].CUBalanceReported != balances[j].CUBalanceReported {
+			return balances[i].CUBalanceReported
 		}
+		return balances[i].CUBalance > balances[j].CUBalance
+	})
+	if len(balances) > 200 {
+		balances = balances[:200]
+	}
+	items := make([]map[string]any, 0, len(balances))
+	for _, a := range balances {
 		items = append(items, map[string]any{
-			"id":                 id,
-			"alias":              alias,
-			"tier":               tier,
-			"role":               role,
-			"status":             status,
-			"cu_balance":         math.Round(bal*100) / 100,
-			"burn_rate_per_hour": math.Round(burn*100) / 100,
-			"updated_at":         updatedAt,
+			"id": a.ID, "alias": a.Alias, "tier": a.Tier, "role": a.Role,
+			"status": a.Status, "cu_balance": a.CUBalance, "cu_balance_reported": a.CUBalanceReported,
+			"burn_rate_per_hour": math.Round(a.BurnRatePerHour*100) / 100, "updated_at": a.UpdatedAt,
 		})
 	}
-	return map[string]any{"items": items, "total": len(items)}, rows.Err()
+	return map[string]any{"items": items, "total": len(items)}, nil
 }
 
 func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[string]any, error) {
@@ -327,46 +283,26 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 	}
 	mode := string(s.RuntimeMode(ctx))
 	now := time.Now().UTC()
-	todayPrefix := now.Format("2006-01-02")
-	cutoff := now.AddDate(0, 0, -days).Format("2006-01-02T15:04:05Z")
+	startDay, endDay := ledger.UTCDayWindow(now, days)
 
 	nowISO := now.Format("2006-01-02T15:04:05Z")
-	var todaySpent, windowSpent, totalBalance, dispatchableBalance, totalBurn float64
+	var todaySpent, windowSpent, totalBurn float64
 	if err := s.store.Reader().QueryRowContext(
 		ctx,
-		// 用时间范围代替 substr(created_at)，才能命中 (mode, created_at) 索引。
-		`SELECT COALESCE(SUM(cu_consumed), 0.0) FROM ledger_records WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0`,
-		mode, todayPrefix+"T00:00:00Z", now.AddDate(0, 0, 1).Format("2006-01-02")+"T00:00:00Z",
-	).Scan(&todaySpent); err != nil {
-		return nil, fmt.Errorf("查询今日算力消耗失败: %w", err)
-	}
-	if err := s.store.Reader().QueryRowContext(
-		ctx,
-		`SELECT COALESCE(SUM(cu_consumed), 0.0) FROM ledger_records WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0`,
-		mode, cutoff,
-	).Scan(&windowSpent); err != nil {
+		`SELECT COALESCE(SUM(CASE WHEN created_at >= ? THEN cu_consumed ELSE 0 END), 0.0),
+		        COALESCE(SUM(cu_consumed), 0.0),
+		        COALESCE((SELECT SUM(cu_per_hour) FROM pool_nodes WHERE mode = ? AND `+ledger.BillablePoolNodeSQL+`), 0.0)
+		 FROM ledger_records
+		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0`,
+		now.Format(time.DateOnly), mode, mode, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly),
+	).Scan(&todaySpent, &windowSpent, &totalBurn); err != nil {
 		return nil, fmt.Errorf("查询统计窗口算力消耗失败: %w", err)
 	}
-	if err := s.store.Reader().QueryRowContext(
-		ctx,
-		`SELECT
-		     COALESCE(SUM(eff_cu), 0.0),
-		     COALESCE(SUM(CASE WHEN role IN ('compute', 'hybrid') THEN eff_cu ELSE 0.0 END), 0.0),
-		     COALESCE((SELECT SUM(cu_per_hour) FROM pool_nodes WHERE mode = ? AND `+ledger.BillablePoolNodeSQL+`), 0.0)
-		 FROM (
-		     SELECT role,
-		            CASE
-		              WHEN EXISTS (SELECT 1 FROM cu_batches b WHERE b.account_id = accounts.id)
-		              THEN COALESCE((SELECT SUM(b.remaining_cu) FROM cu_batches b WHERE b.account_id = accounts.id AND b.remaining_cu > 0 AND b.expires_at > ?), 0.0)
-		              ELSE CASE WHEN accounts.cu_balance > 0 THEN accounts.cu_balance ELSE 0.0 END
-		            END AS eff_cu
-		     FROM accounts
-		     WHERE status NOT IN ('frozen', 'paused', 'disabled', 'expired') AND `+mcpBalanceReportedSQL+`
-		 ) AS active_accounts`,
-		mode, nowISO,
-	).Scan(&totalBalance, &dispatchableBalance, &totalBurn); err != nil {
-		return nil, fmt.Errorf("查询全池有效算力余额与燃速失败: %w", err)
+	balances, err := ledger.ReadAccountBalances(ctx, s.store.Reader(), now, "")
+	if err != nil {
+		return nil, fmt.Errorf("查询全池有效算力余额失败: %w", err)
 	}
+	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
 
 	return map[string]any{
 		"mode":                      mode,
@@ -376,7 +312,7 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
 		"burn_rate_per_hour":        ledger.RoundFloat(totalBurn, 4),
-		"checked_at":                core.UTCNowISO(),
+		"checked_at":                nowISO,
 	}, nil
 }
 

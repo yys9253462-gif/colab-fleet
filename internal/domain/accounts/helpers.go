@@ -14,6 +14,8 @@ import (
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 var (
@@ -366,24 +368,8 @@ func ComputeRunwayMetrics(cuBalance float64, tier, role string) (map[string]floa
 	return hours, &rec
 }
 
-// parseISOUTC 兼容解析常见协调世界时时间戳格式。
 func parseISOUTC(raw string) (time.Time, bool) {
-	clean := strings.TrimSpace(raw)
-	if clean == "" {
-		return time.Time{}, false
-	}
-	layouts := []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02T15:04:05Z",
-		"2006-01-02 15:04:05",
-	}
-	for _, layout := range layouts {
-		if t, err := time.Parse(layout, clean); err == nil {
-			return t.UTC(), true
-		}
-	}
-	return time.Time{}, false
+	return core.ParseUTCTimestamp(raw)
 }
 
 func formatISOUTC(t time.Time) string {

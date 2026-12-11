@@ -9920,6 +9920,7 @@
     },
     "/api/auth/change-password": {
       "post": {
+        "description": "当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401。",
         "operationId": "post-auth-change-password",
         "parameters": [
           {
@@ -9954,7 +9955,7 @@
             },
             "description": "OK"
           },
-          "default": {
+          "400": {
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -9962,7 +9963,37 @@
                 }
               }
             },
-            "description": "Error"
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error"
           }
         },
         "summary": "修改管理员口令并吊销其余历史会话",

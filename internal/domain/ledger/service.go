@@ -18,19 +18,16 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
-const ledgerBalanceReportedSQL = `NOT EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
-  AND NOT EXISTS (SELECT 1 FROM cli_account_environments e WHERE e.result_status='registered' AND e.id=accounts.cli_profile_dir AND e.account_id=accounts.id AND e.balance_synced=0)`
-
 // BillablePoolNodeSQL 筛选当前仍按计算单元计费的云端节点，调用方另按运行模式限定范围。
 const BillablePoolNodeSQL = `source_type = 'colab' AND status IN ('running', 'warm', 'orphan') AND cu_per_hour > 0`
 
 // Service 承载账单统计、审计日志、系统设置、新手向导、就绪体检与脱敏备份恢复业务。
 type Service struct {
-	store             *db.Store
-	vault             *core.Vault
-	settings          core.Settings
-	nowFunc           func() time.Time
-	customNow         bool
+	store                   *db.Store
+	vault                   *core.Vault
+	settings                core.Settings
+	nowFunc                 func() time.Time
+	customNow               bool
 	lockoutCounterFn        func() int
 	allowPrivateHooks       bool
 	webhookResolver         proxycore.DNSResolver
@@ -93,6 +90,14 @@ func (s *Service) nowISO() string {
 	return s.nowUTC().Format("2006-01-02T15:04:05Z")
 }
 
+// UTCDayWindow 返回包含今天的 N 个 UTC 自然日，终点为明日零点（不含）。
+// 查询使用 YYYY-MM-DD 日期前缀作为边界，旧的空格分隔和 RFC3339 流水都可使用 created_at 索引。
+func UTCDayWindow(now time.Time, days int) (time.Time, time.Time) {
+	utc := now.UTC()
+	end := time.Date(utc.Year(), utc.Month(), utc.Day()+1, 0, 0, 0, 0, time.UTC)
+	return end.AddDate(0, 0, -days), end
+}
+
 func (s *Service) resolveMode(ctx context.Context, requested string) string {
 	clean := strings.ToLower(strings.TrimSpace(requested))
 	if clean == string(core.ModeLive) || clean == string(core.ModeSimulation) {
@@ -112,8 +117,8 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	mode := s.resolveMode(ctx, modeParam)
 	now := s.nowUTC()
 	todayPrefix := now.Format("2006-01-02")
-	startDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -(days - 1))
-	startISO := startDay.Format("2006-01-02T15:04:05Z")
+	startDay, endDay := UTCDayWindow(now, days)
+	startDate, endDate := startDay.Format(time.DateOnly), endDay.Format(time.DateOnly)
 
 	out := LedgerSummaryOut{
 		Mode:       mode,
@@ -165,7 +170,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		        COALESCE(SUM(duration_minutes), 0.0),
 		        COUNT(1)
 		 FROM ledger_records
-		 WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0
+		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0
 		 GROUP BY day_key
 		 ORDER BY day_key ASC`,
 		func(rows *sql.Rows) error {
@@ -177,7 +182,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 			pt.DurationMinutes = RoundFloat(pt.DurationMinutes, 2)
 			dayMap[pt.Date] = pt
 			return nil
-		}, mode, startISO,
+		}, mode, startDate, endDate,
 	)
 	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询每日账单曲线失败: %w", err)
@@ -200,11 +205,22 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	err = querySummaryRows(
 		ctx,
 		reader,
-		`SELECT COALESCE(account_id, ''), COALESCE(account_alias, ''), COALESCE(SUM(cu_consumed), 0.0), COUNT(1)
-		 FROM ledger_records
-		 WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0
-		 GROUP BY COALESCE(account_id, ''), COALESCE(account_alias, '')
-		 ORDER BY SUM(cu_consumed) DESC`,
+		`WITH spend AS (
+			SELECT COALESCE(account_id, '') AS account_key,
+			       CASE WHEN COALESCE(account_id, '') = '' THEN COALESCE(account_alias, '') ELSE '' END AS legacy_alias,
+			       SUM(cu_consumed) AS consumed, COUNT(*) AS entries
+			FROM ledger_records
+			WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0
+			GROUP BY account_key, legacy_alias
+		)
+		SELECT s.account_key,
+		       CASE WHEN s.account_key = '' THEN s.legacy_alias ELSE COALESCE(NULLIF(a.alias, ''),
+		           (SELECT h.account_alias FROM ledger_records h
+		            WHERE h.account_id = s.account_key AND h.mode = ? AND h.created_at < ? AND h.account_alias <> ''
+		            ORDER BY REPLACE(h.created_at, ' ', 'T') DESC, h.id DESC LIMIT 1), '') END,
+		       s.consumed, s.entries
+		FROM spend s LEFT JOIN accounts a ON a.id = s.account_key
+		ORDER BY s.consumed DESC, s.account_key, s.legacy_alias`,
 		func(rows *sql.Rows) error {
 			var st AccountSpendStat
 			if err := rows.Scan(&st.AccountID, &st.AccountAlias, &st.ConsumedCU, &st.RecordsCount); err != nil {
@@ -213,7 +229,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 			st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
 			out.ByAccount = append(out.ByAccount, st)
 			return nil
-		}, mode, startISO,
+		}, mode, startDate, endDate, mode, endDate,
 	)
 	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询账号消耗分布失败: %w", err)
@@ -224,7 +240,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		reader,
 		`SELECT gpu_type, COALESCE(SUM(cu_consumed), 0.0), COALESCE(SUM(duration_minutes), 0.0), COUNT(1)
 		 FROM ledger_records
-		 WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0
+		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0
 		 GROUP BY gpu_type
 		 ORDER BY SUM(cu_consumed) DESC`,
 		func(rows *sql.Rows) error {
@@ -236,34 +252,18 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 			st.DurationMinutes = RoundFloat(st.DurationMinutes, 2)
 			out.ByGPU = append(out.ByGPU, st)
 			return nil
-		}, mode, startISO,
+		}, mode, startDate, endDate,
 	)
 	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
 	}
 
 	// 4. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源）。
-	nowISO := now.Format("2006-01-02T15:04:05Z")
-	var totalPoolCU, dispatchableCU float64
-	if err := reader.QueryRowContext(
-		ctx,
-		`SELECT
-		     COALESCE(SUM(eff_cu), 0.0),
-		     COALESCE(SUM(CASE WHEN role IN ('compute', 'hybrid') THEN eff_cu ELSE 0.0 END), 0.0)
-		 FROM (
-		     SELECT role,
-		            CASE
-		              WHEN EXISTS (SELECT 1 FROM cu_batches b WHERE b.account_id = accounts.id)
-		              THEN COALESCE((SELECT SUM(b.remaining_cu) FROM cu_batches b WHERE b.account_id = accounts.id AND b.remaining_cu > 0 AND b.expires_at > ?), 0.0)
-		              ELSE CASE WHEN accounts.cu_balance > 0 THEN accounts.cu_balance ELSE 0.0 END
-		            END AS eff_cu
-		     FROM accounts
-		     WHERE status NOT IN ('frozen', 'paused', 'disabled', 'expired') AND `+ledgerBalanceReportedSQL+`
-		 ) AS active_accounts`,
-		nowISO,
-	).Scan(&totalPoolCU, &dispatchableCU); err != nil {
+	balances, err := ReadAccountBalances(ctx, reader, now, "")
+	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询全池有效算力余额失败: %w", err)
 	}
+	totalPoolCU, dispatchableCU := SummarizeAccountBalances(balances)
 	// 保留四位小数精度，彻底避免 0.001 CU 等合法微额余额被提前两位舍入抹零误判耗尽。
 	out.TotalCUBalance = RoundFloat(totalPoolCU, 4)
 	out.TotalCURemaining = out.TotalCUBalance
@@ -351,9 +351,9 @@ func (s *Service) listRecordsWithMaxLimit(
 		args = append(args, c)
 	}
 	if days > 0 {
-		since := s.nowUTC().AddDate(0, 0, -days).Format("2006-01-02T15:04:05Z")
-		where = append(where, "created_at >= ?")
-		args = append(args, since)
+		start, end := UTCDayWindow(s.nowUTC(), days)
+		where = append(where, "created_at >= ? AND created_at < ?")
+		args = append(args, start.Format(time.DateOnly), end.Format(time.DateOnly))
 	}
 	whereClause := "WHERE " + strings.Join(where, " AND ")
 
@@ -526,9 +526,9 @@ func (s *Service) ListAuditLogs(
 		args = append(args, c)
 	}
 	if days > 0 {
-		since := s.nowUTC().AddDate(0, 0, -days).Format("2006-01-02T15:04:05Z")
-		where = append(where, "created_at >= ?")
-		args = append(args, since)
+		start, end := UTCDayWindow(s.nowUTC(), days)
+		where = append(where, "created_at >= ? AND created_at < ?")
+		args = append(args, start.Format(time.DateOnly), end.Format(time.DateOnly))
 	}
 
 	whereClause := ""

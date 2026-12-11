@@ -56,7 +56,7 @@ func TestLedgerViewsReadCommittedDataWhileWriterIsBusy(t *testing.T) {
 }
 
 func TestLedgerSummaryFailsWhenASectionCannotBeRead(t *testing.T) {
-	cols := []string{"mode", "cu_consumed", "created_at", "balance_adjustment_cu", "account_id", "account_alias", "gpu_type", "duration_minutes"}
+	cols := []string{"id", "mode", "cu_consumed", "created_at", "balance_adjustment_cu", "account_id", "account_alias", "gpu_type", "duration_minutes"}
 	for _, tc := range []struct {
 		name, field, expression, section string
 	}{

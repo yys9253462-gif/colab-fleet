@@ -188,7 +188,7 @@ function buildCopyText(row: LedgerRecordOut): string {
         >
           <option value="">全部账号</option>
           <option v-for="acc in accounts" :key="acc.account_id" :value="acc.account_id">
-            {{ ui.privacyMask ? maskSensitive(acc.account_alias, true, 2, 1) : acc.account_alias }}
+            {{ maskSensitive(acc.account_alias || acc.account_id, ui.privacyMask, 2, 1) }}
             （{{ acc.records_count }} 笔）
           </option>
         </select>

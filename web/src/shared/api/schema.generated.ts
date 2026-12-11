@@ -356,7 +356,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 修改管理员口令并吊销其余历史会话 */
+        /**
+         * 修改管理员口令并吊销其余历史会话
+         * @description 当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401。
+         */
         post: operations["post-auth-change-password"];
         delete?: never;
         options?: never;
@@ -6743,8 +6746,35 @@ export interface operations {
                     "application/json": components["schemas"]["SimpleOkOutputBody"];
                 };
             };
-            /** @description Error */
-            default: {
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

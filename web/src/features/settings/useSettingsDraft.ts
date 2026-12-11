@@ -20,6 +20,15 @@ function editableFields(saved?: Settings) {
 type Fields = ReturnType<typeof editableFields>;
 const keys = Object.keys(editableFields()) as (keyof Fields)[];
 
+function normalizedFields(fields: Fields): Fields {
+  return {
+    ...fields,
+    site_title: fields.site_title.trim() || "星穹算力台",
+    keep_alive_default_interval_seconds: Math.max(60, Math.min(1800, Math.round(fields.keep_alive_default_interval_seconds || 300))),
+    billing_reconcile_interval_seconds: Math.max(60, Math.min(86400, Math.round(fields.billing_reconcile_interval_seconds || 900)))
+  };
+}
+
 function createSettingsDraft(enabled: Ref<boolean>) {
   const ui = useUiStore();
   const queryClient = useQueryClient();
@@ -34,10 +43,11 @@ function createSettingsDraft(enabled: Ref<boolean>) {
   // 告警或备份也会刷新配置。保留用户正在编辑的字段，其余字段跟随最新服务端值。
   watch(query.data, (saved, previous) => {
     if (!saved) return;
-    const before = editableFields(previous);
+    const before = normalizedFields(editableFields(previous));
+    const draft = normalizedFields(form);
     const after = editableFields(saved);
     function merge<K extends keyof Fields>(key: K) {
-      if (!previous || form[key] === before[key]) form[key] = after[key];
+      if (!previous || draft[key] === before[key]) form[key] = after[key];
     }
     keys.forEach(merge);
   }, { immediate: true, flush: "sync" });
@@ -48,23 +58,25 @@ function createSettingsDraft(enabled: Ref<boolean>) {
     proxyInput.value = "";
   }
 
-  const dirty = computed(() => {
-    if (!query.data.value) return false;
-    const saved = editableFields(query.data.value);
-    return Boolean(proxyInput.value.trim()) || keys.some(key => form[key] !== saved[key]);
+  const changes = computed(() => {
+    if (!query.data.value) return {};
+    const saved = normalizedFields(editableFields(query.data.value));
+    const draft = normalizedFields(form);
+    const patch: Partial<Fields> = {};
+    function includeChanged<K extends keyof Fields>(key: K) {
+      if (draft[key] !== saved[key]) patch[key] = draft[key];
+    }
+    keys.forEach(includeChanged);
+    const proxy = proxyInput.value.trim();
+    return proxy ? { ...patch, default_proxy_url: proxy } : patch;
   });
+  const dirty = computed(() => Object.keys(changes.value).length > 0);
 
   const save = useMutation({
     mutationFn: () => {
       if (!query.data.value) throw new Error("请先重新读取设置");
-      const body = {
-        ...form,
-        site_title: form.site_title.trim() || "星穹算力台",
-        keep_alive_default_interval_seconds: Math.max(60, Math.min(1800, Math.round(form.keep_alive_default_interval_seconds || 300))),
-        billing_reconcile_interval_seconds: Math.max(60, Math.min(86400, Math.round(form.billing_reconcile_interval_seconds || 900))),
-        ...(proxyInput.value.trim() ? { default_proxy_url: proxyInput.value.trim() } : {})
-      };
-      return apiFetch<Settings>("/api/settings", { method: "PATCH", body });
+      if (!dirty.value) return Promise.resolve(query.data.value);
+      return apiFetch<Settings>("/api/settings", { method: "PATCH", body: changes.value });
     },
     onSuccess: saved => {
       const modeChanged = saved.mode !== query.data.value?.mode;

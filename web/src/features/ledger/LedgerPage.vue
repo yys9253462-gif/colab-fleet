@@ -134,6 +134,7 @@ const curveData = computed<ChartDataPoint[]>(() =>
 
 const byGpuList = computed(() => summary.value?.by_gpu ?? []);
 const byAccountList = computed(() => summary.value?.by_account ?? []);
+const filterableAccounts = computed(() => byAccountList.value.filter(item => item.account_id));
 
 const maxGpuSpend = computed(() => Math.max(0.01, ...byGpuList.value.map((x) => x.consumed_cu)));
 const maxAccountSpend = computed(() =>
@@ -588,25 +589,29 @@ const pruneMutation = useMutation({
             @primary="router.push('/accounts')"
             @secondary="selectMode(mode === 'live' ? 'simulation' : 'live')"
           />
-          <button
+          <component
             v-for="item in byAccountList"
-            :key="item.account_id"
-            type="button"
+            :is="item.account_id ? 'button' : 'div'"
+            :key="item.account_id ? `id:${item.account_id}` : `alias:${item.account_alias}`"
+            :type="item.account_id ? 'button' : undefined"
+            :aria-pressed="item.account_id ? drillAccountId === item.account_id : undefined"
             class="block w-full space-y-1 rounded-xl border px-2.5 py-2 text-left transition"
             :class="
-              drillAccountId === item.account_id
+              !item.account_id
+                ? 'border-transparent'
+                : drillAccountId === item.account_id
                 ? 'border-emerald-500/45 bg-emerald-500/8 ring-1 ring-emerald-500/20'
                 : 'border-transparent hover:border-nexus-border hover:bg-nexus-elevated/60'
             "
-            :title="drillAccountId === item.account_id ? '再次点击取消账号筛选' : '点击联动筛选该账号的算力消耗流水'"
-            @click="toggleAccountDrill(item.account_id)"
+            :title="!item.account_id ? '历史流水未保存账号编号' : drillAccountId === item.account_id ? '再次点击取消账号筛选' : '点击联动筛选该账号的算力消耗流水'"
+            v-on="item.account_id ? { click: () => toggleAccountDrill(item.account_id) } : {}"
           >
             <div class="flex items-center justify-between gap-2 text-xs">
               <span class="truncate font-medium text-nexus-text">
                 {{
-                  ui.privacyMask
-                    ? maskSensitive(item.account_alias || item.account_id, true, 2, 1)
-                    : item.account_alias || item.account_id
+                  item.account_alias || item.account_id
+                    ? maskSensitive(item.account_alias || item.account_id, ui.privacyMask, 2, 1)
+                    : "未知账号"
                 }}
               </span>
               <span class="num-tabular shrink-0 text-[11px] text-nexus-muted">
@@ -619,7 +624,7 @@ const pruneMutation = useMutation({
                 :style="{ width: `${Math.max(4, (item.consumed_cu / maxAccountSpend) * 100)}%` }"
               />
             </div>
-          </button>
+          </component>
         </div>
       </section>
     </div>
@@ -673,7 +678,7 @@ const pruneMutation = useMutation({
         v-model:gpu-filter="drillGpuType"
         :mode="mode"
         :days="days"
-        :accounts="byAccountList"
+        :accounts="filterableAccounts"
         :gpu-types="byGpuList"
         @go-racer="router.push('/racer')"
         @switch-mode="selectMode($event)"

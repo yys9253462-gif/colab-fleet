@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -187,7 +188,7 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		 INNER JOIN accounts ON accounts.id = b.account_id
 		 WHERE b.remaining_cu > 0 AND b.expires_at > ? AND b.expires_at <= ?
 		   AND accounts.status = 'active'
-		   AND `+ledgerBalanceReportedSQL,
+		   AND `+core.AccountBalanceReportedSQL,
 		nowISO, soonCutoff,
 	).Scan(&report.ExpiringSoonCU, &report.ExpiringAccountsCount)
 	report.ExpiringSoonCU = RoundFloat(report.ExpiringSoonCU, 4)
