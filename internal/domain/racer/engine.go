@@ -127,7 +127,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 	minVRAMPart := ""
 	if req.MinVRAMGB > 0 {
-		minVRAMPart = fmt.Sprintf("，最低显存：%.0fGB", req.MinVRAMGB)
+		minVRAMPart = fmt.Sprintf("，最低显存：%gGB", req.MinVRAMGB)
 	}
 	emit("task_started",
 		fmt.Sprintf("启动多账号并发抢卡任务「%s」（模式：%s，显卡优先级：%s%s，多区域：%s）",

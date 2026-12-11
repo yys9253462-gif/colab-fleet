@@ -121,23 +121,24 @@ const saveMutation = useMutation({
   mutationFn: async () => {
     const cleanAlias = form.alias.trim();
     const cleanEmail = form.email.trim();
-    if (props.editing) {
-      const payload: AccountUpdateInput & { clear_proxy?: boolean } = {
-        alias: cleanAlias,
-        email: cleanEmail,
-        tier: form.tier,
-        role: form.role,
-        status: form.status,
-        note: form.note.trim(),
-        clear_cooldown: form.clear_cooldown
-      };
+    const original = props.editing;
+    if (original) {
+      const payload: AccountUpdateInput = {};
+      if (cleanAlias !== original.alias.trim()) payload.alias = cleanAlias;
+      if (cleanEmail !== original.email.trim()) payload.email = cleanEmail;
+      if (form.tier !== (original.tier || "pro")) payload.tier = form.tier;
+      if (form.role !== (original.role || "compute")) payload.role = form.role;
+      if (form.status !== (original.status || "active")) payload.status = form.status;
+      if (form.note.trim() !== (original.note || "").trim()) payload.note = form.note.trim();
+      if (form.clear_cooldown) payload.clear_cooldown = true;
       if (form.clear_proxy) {
         payload.proxy_url = "";
         payload.clear_proxy = true;
       } else if (form.proxy_url.trim()) {
         payload.proxy_url = form.proxy_url.trim();
       }
-      return apiFetch<AccountOut>(`/api/accounts/${encodeURIComponent(props.editing.id)}`, {
+      if (Object.keys(payload).length === 0) return;
+      return apiFetch<AccountOut>(`/api/accounts/${encodeURIComponent(original.id)}`, {
         method: "PATCH",
         body: payload
       });
@@ -156,8 +157,9 @@ const saveMutation = useMutation({
       body: payload
     });
   },
-  onSuccess: () => {
-    ui.notify("success", isEdit.value ? "账号信息已更新" : "账号已添加至保险库");
+  onSuccess: (saved) => {
+    if (saved) ui.notify("success", isEdit.value ? "账号信息已更新" : "账号已添加至保险库");
+    else ui.notify("info", "账号信息没有变化");
     emit("update:open", false);
     emit("saved");
   },

@@ -15,17 +15,33 @@ done
 cat > /usr/local/bin/curl <<'SH'
 #!/usr/bin/env bash
 set -eu
-endpoint='' out=''
+endpoint='' out='' headers='' format=''
 while (($#)); do
   case "$1" in
     https://api.github.com/repos/yys9253462-gif/colab-fleet/releases/latest) endpoint=latest;;
+    https://github.com/yys9253462-gif/colab-fleet/releases/latest) endpoint=redirect;;
     https://github.com/yys9253462-gif/colab-fleet/releases/download/*) endpoint=$1;;
     -o) out=$2; shift;;
+    -D) headers=$2; shift;;
+    -w) format=$2; shift;;
     http://127.0.0.1:*) exec /usr/bin/curl -fsS --max-time 2 "$1";;
   esac; shift
 done
 [[ -n $out && -n $endpoint ]]
-if [[ $endpoint == latest ]]; then cp /opt/fleet-update-fixture/release.json "$out"; exit; fi
+if [[ $endpoint == latest ]]; then
+  code=200
+  [[ ! -f /opt/fleet-update-fixture/ratelimited ]] || code=429
+  [[ -z $headers ]] || printf 'HTTP/1.1 %s Fixture\r\n\r\n' "$code" > "$headers"
+  cp /opt/fleet-update-fixture/release.json "$out"
+  printf '%s' "${format//'%{http_code}'/$code}"
+  exit
+fi
+if [[ $endpoint == redirect ]]; then
+  tag=$(cat /opt/fleet-update-fixture/ratelimited)
+  format=${format//'%{http_code}'/302}
+  printf '%s' "${format//'%{redirect_url}'/https://github.com/yys9253462-gif/colab-fleet/releases/tag/$tag}"
+  exit
+fi
 cp "/opt/fleet-update-fixture/new/${endpoint##*/}" "$out"
 SH
 chmod 0755 /usr/local/bin/curl
@@ -67,6 +83,7 @@ PY
 printf '{"tag_name":"%s","prerelease":true,"draft":false}\n' "$next" > "$fixture/release.json"
 submit "$next"; expect failed '正式版已变化'
 printf '{"tag_name":"%s","prerelease":false,"draft":false}\n' "$next" > "$fixture/release.json"
+printf '%s\n' "$next" > "$fixture/ratelimited"
 submit "$next"; expect succeeded "$next"
 test "$(cat /etc/colab-nexus-v2/tag)" = "$next"
 systemctl is-active --quiet colab-nexus-v2

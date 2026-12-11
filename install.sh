@@ -229,14 +229,75 @@ PY
   fi
 }
 https_get() { curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 300 --retry 2 --retry-connrefused "$@"; }
+
+latest_release_tag() {
+  local source=$1 status redirect location path slug value
+  status=$(https_get --no-location --no-fail --retry-max-time 15 --max-time 15 \
+    -D "$tmp/latest.headers" -o "$tmp/latest.json" -w '%{http_code}' "https://api.github.com/repos/$source/releases/latest") ||
+    die '读取 GitHub 发行版失败。请检查网络连接，或在终端用 --tag 指定发行版本。'
+  case "$status" in
+    200)
+      value=$(python3 - "$tmp/latest.json" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as file:
+        release = json.load(file)
+    if release["draft"] is not False or release["prerelease"] is not False:
+        raise ValueError()
+    tag = release["tag_name"]
+    if not isinstance(tag, str) or not tag.isascii() or not tag.isprintable():
+        raise ValueError()
+    print(tag)
+except (ValueError, TypeError, KeyError, OSError):
+    sys.exit(1)
+PY
+      ) || die '官方最新正式版已变化或发行信息无效，请重新检查版本。'
+      if [[ ${source,,} != "${official_repo,,}" ]]; then
+        valid_tag "$value" || die '发行源返回了无效的版本标签。'
+        printf '%s\n' "$value"
+        return
+      fi;;
+    403|429)
+      if [[ $status == 403 ]]; then
+        python3 - "$tmp/latest.headers" "$tmp/latest.json" <<'PY' || die 'GitHub 拒绝读取发行信息，请检查仓库和访问权限。'
+import json, re, sys
+from pathlib import Path
+
+# 代理 CONNECT 回执与 curl 重试可留下多组响应头，只使用最终响应。
+headers = Path(sys.argv[1]).read_bytes().replace(b"\r\n", b"\n").rstrip(b"\n").rsplit(b"\n\n", 1)[-1]
+if re.search(rb"^(?:x-ratelimit-remaining:[ \t]*0|retry-after:[ \t]*[0-9]+)[ \t]*$", headers, re.I | re.M):
+    sys.exit(0)
+try:
+    message = json.loads(Path(sys.argv[2]).read_bytes())["message"].lower()
+except (ValueError, TypeError, KeyError, AttributeError):
+    sys.exit(1)
+sys.exit(not (message.startswith(("api rate limit exceeded", "secondary rate limit exceeded")) or "exceeded a secondary rate limit" in message))
+PY
+      fi
+      # 只取 GitHub 同一仓库 latest 的第一跳；下载始终使用解析后的具体标签。
+      redirect=$(https_get --no-location --no-fail --retry-max-time 15 --max-time 15 --head -o /dev/null \
+        -w '%{http_code} %{redirect_url}' "https://github.com/$source/releases/latest") ||
+        die 'GitHub API 已限流，查询官方发行页失败，请稍后重试。'
+      case ${redirect%% *} in 301|302|303|307|308) ;; *) die 'GitHub 发行页未返回最新正式版标签。';; esac
+      location=${redirect#* }
+      [[ $location == https://github.com/* ]] || die 'GitHub 发行页未指向同一仓库的正式版标签。'
+      path=${location#https://github.com/}
+      slug=${path%%/releases/tag/*}
+      [[ ${slug,,} == "${source,,}" && $path == "$slug/releases/tag/"* ]] || die 'GitHub 发行页未指向同一仓库的正式版标签。'
+      value=${path#"$slug/releases/tag/"};;
+    *) die "读取 GitHub 发行版失败（HTTP $status），请检查仓库或稍后重试。";;
+  esac
+  [[ ${#value} -le 48 && $value =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+    die 'GitHub 返回了无效的正式版标签。'
+  printf '%s\n' "$value"
+}
+
 fetch_binary() {
   local arch asset base name attempt
   case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) die '当前发行包仅支持 amd64 和 arm64';; esac
   asset=colab-nexus-v2-linux-$arch
   if [[ -z $tag ]]; then
-    tag=$(https_get "https://api.github.com/repos/$repo/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])') ||
-      die '无法读取最新版本。请检查到 api.github.com 的 HTTPS 连接，或用 --tag 指定发行页上的版本。'
-    valid_tag "$tag" || die '发行源返回了无效的版本标签'
+    tag=$(latest_release_tag "$repo") || exit 1
   fi
   base="https://github.com/$repo/releases/download/$tag"
   for attempt in 1 2; do
@@ -249,7 +310,14 @@ fetch_binary() {
     done
     : > "$tmp/check"
     for name in "$asset" install.sh; do
-      awk -v name="$name" '$2==name && NF==2 && length($1)==64 && $1~/^[[:xdigit:]]+$/ {print tolower($1)"  "name;n++} END {if(n!=1)exit 1}' "$tmp/SHA256SUMS.txt" >> "$tmp/check" ||
+      awk -v name="$name" '
+        $2==name || $2=="*"name {
+          n++
+          if (NF!=2 || length($1)!=64 || $1!~/^[[:xdigit:]]+$/) invalid=1
+          hash=tolower($1)
+        }
+        END { if (n!=1 || invalid) exit 1; print hash"  "name }
+      ' "$tmp/SHA256SUMS.txt" >> "$tmp/check" ||
         die "发行版校验清单缺少唯一有效的 $name 条目。请核对同版本 SHA256SUMS.txt。"
     done
     if (cd "$tmp"; sha256sum --status -c check); then break; fi
@@ -1078,14 +1146,9 @@ def version(tag):
     return tuple(map(int, parts))
 sys.exit(not version(sys.argv[2]) > version(sys.argv[1]))
 PY
-    https_get "https://api.github.com/repos/$official_repo/releases/latest" -o "$tmp/latest" ||
-      die '读取官方发行版失败，请检查 GitHub 连通性后重试。'
-    python3 - "$tmp/latest" "$tag" <<'PY' || die '官方最新正式版已变化，请重新检查更新。'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as file:
-    release = json.load(file)
-sys.exit(not (release.get("tag_name") == sys.argv[2] and release.get("draft") is False and release.get("prerelease") is False))
-PY
+    local latest
+    latest=$(latest_release_tag "$official_repo") || exit 1
+    [[ $latest == "$tag" ]] || die '官方最新正式版已变化，请重新检查更新。'
     check_database
     upgrade
     sync_panel_updates

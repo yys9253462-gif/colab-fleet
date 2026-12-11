@@ -76,6 +76,12 @@ func (s *Service) CreatePreset(ctx context.Context, req CreatePresetRequest, act
 		}
 		defer tx.Rollback()
 
+		// SQLite 使用即时写事务。PostgreSQL 在检查总数与名称前和其他新增、恢复操作互斥。
+		if s.store.Dialect == db.DialectPostgres {
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE racer_presets IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return err
+			}
+		}
 		var totalCount int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM racer_presets`).Scan(&totalCount); err != nil {
 			return err

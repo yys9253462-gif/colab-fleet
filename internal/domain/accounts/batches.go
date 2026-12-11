@@ -355,6 +355,16 @@ func deductCUFIFOExec(ctx context.Context, exec sqlExecutor, accountID string, a
 	return nextBal, nil
 }
 
+// 先锁账号，再计算需要写回的批次余额。普通的只读展示无需调用。
+func (s *Service) lockBatchAccount(ctx context.Context, tx *sql.Tx, accountID string) error {
+	var id string
+	err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id=?"+s.accountWriteLock(), accountID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
 // ListBatches 查询指定账号的全部 90 天计算单元批次并自动清理过期额度。
 func (s *Service) ListBatches(ctx context.Context, accountID string) (*AccountBatchesSummary, error) {
 	reader := s.store.Reader()
@@ -378,6 +388,9 @@ func (s *Service) ListBatches(ctx context.Context, accountID string) (*AccountBa
 				return txErr
 			}
 			defer tx.Rollback()
+			if err := s.lockBatchAccount(ctx, tx, accountID); err != nil {
+				return err
+			}
 			var syncErr error
 			activeBal, expiringSoon, items, syncErr = syncAccountCUFromBatchesExec(ctx, tx, accountID, s.now())
 			if syncErr != nil {
@@ -440,7 +453,7 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 		var curBal, totalGranted float64
 		scanErr := tx.QueryRowContext(
 			ctx,
-			`SELECT cu_balance, cu_total_granted FROM accounts WHERE id = ?`,
+			`SELECT cu_balance, cu_total_granted FROM accounts WHERE id = ?`+s.accountWriteLock(),
 			accountID,
 		).Scan(&curBal, &totalGranted)
 		if errors.Is(scanErr, sql.ErrNoRows) {
@@ -528,23 +541,23 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 		}
 		defer tx.Rollback()
 
+		var curTotalGranted float64
 		if scanErr := tx.QueryRowContext(
 			ctx,
-			`SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`,
-			cleanBatch, cleanAcc,
-		).Scan(&deletedGranted); scanErr != nil {
+			`SELECT cu_total_granted FROM accounts WHERE id = ?`+s.accountWriteLock(),
+			cleanAcc,
+		).Scan(&curTotalGranted); scanErr != nil {
 			if errors.Is(scanErr, sql.ErrNoRows) {
 				return ErrNotFound
 			}
 			return scanErr
 		}
 
-		var curTotalGranted float64
 		if scanErr := tx.QueryRowContext(
 			ctx,
-			`SELECT cu_total_granted FROM accounts WHERE id = ?`,
-			cleanAcc,
-		).Scan(&curTotalGranted); scanErr != nil {
+			`SELECT granted_cu FROM cu_batches WHERE id = ? AND account_id = ?`,
+			cleanBatch, cleanAcc,
+		).Scan(&deletedGranted); scanErr != nil {
 			if errors.Is(scanErr, sql.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -600,10 +613,6 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 	if cleanAcc == "" {
 		return 0, ErrNotFound
 	}
-	if _, err := s.ensureAccountExists(ctx, cleanAcc); err != nil {
-		return 0, err
-	}
-
 	now := s.now()
 	nowISO := formatISOUTC(now)
 	deleted := 0
@@ -615,6 +624,9 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 			return txErr
 		}
 		defer tx.Rollback()
+		if err := s.lockBatchAccount(ctx, tx, cleanAcc); err != nil {
+			return err
+		}
 
 		rows, qErr := tx.QueryContext(
 			ctx,

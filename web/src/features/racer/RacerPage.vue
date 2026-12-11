@@ -154,6 +154,7 @@ const deletingTaskId = ref<string | null>(null);
 const form = reactive({
   name: "多区域并发抢卡",
   gpuPriority: ["G4-Blackwell-96GB", "A100-40GB", "L4-24GB"] as string[],
+  minVramGB: 0 as number | "",
   intervalSeconds: 5,
   maxAttempts: 0,
   // null 表示全池。手动取消最后一个账号后，保留空名单直到用户明确恢复全池。
@@ -291,7 +292,11 @@ watch(
   { immediate: true }
 );
 
+const minVramGB = computed(() => form.minVramGB === "" ? 0 : form.minVramGB);
 const numericInputError = computed(() => {
+  if (!Number.isFinite(minVramGB.value) || minVramGB.value < 0 || minVramGB.value > 128) {
+    return "最低显存须为 0 至 128 GB。";
+  }
   if (!Number.isFinite(form.intervalSeconds) || form.intervalSeconds < 1 || form.intervalSeconds > 3600) {
     return "轮询间隔须为 1 至 3600 秒。";
   }
@@ -329,7 +334,7 @@ function buildRequest(): StartRacerRequest {
   return {
     name: form.name.trim() || "多区域并发抢卡",
     gpu_priority: [...form.gpuPriority],
-    min_vram_gb: 0,
+    min_vram_gb: minVramGB.value,
     interval_seconds: form.intervalSeconds,
     max_attempts: form.maxAttempts,
     account_ids: selectedAccountIds.value ?? undefined,
@@ -690,6 +695,7 @@ function applyQuickScene(scene: (typeof BUILTIN_QUICK_SCENES)[number]): void {
 
 function applyPreset(preset: PresetOut): void {
   form.gpuPriority = [...(preset.gpu_tiers ?? [])];
+  form.minVramGB = preset.min_vram_gb ?? 0;
   form.intervalSeconds = preset.poll_interval_seconds;
   form.maxAttempts = preset.continuous ? 0 : preset.max_rounds;
   form.accountIds = preset.account_ids?.length ? [...preset.account_ids] : null;
@@ -1049,8 +1055,16 @@ function deployWonTask(task: RacerTaskOut): void {
               </div>
             </div>
 
-            <!-- 核心参数两列输入 -->
-            <div class="grid grid-cols-2 gap-3 pt-0.5">
+            <div class="grid grid-cols-2 gap-3 pt-0.5 sm:grid-cols-3">
+              <div>
+                <label for="racer-min-vram" class="mb-1 block text-[11px] font-medium text-nexus-muted">最低显存</label>
+                <div class="relative">
+                  <input id="racer-min-vram" v-model.number="form.minVramGB" type="number" min="0" max="128" step="any"
+                    aria-describedby="racer-min-vram-hint" class="nexus-input py-1.5 pl-3 pr-8 font-mono num-tabular" />
+                  <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-nexus-muted">GB</span>
+                </div>
+                <span id="racer-min-vram-hint" class="text-[10px] text-nexus-muted">0 或留空均不限</span>
+              </div>
               <div>
                 <label for="racer-interval" class="mb-1 block text-[11px] font-medium text-nexus-muted">轮询间隔</label>
                 <div class="relative">
@@ -1317,6 +1331,7 @@ function deployWonTask(task: RacerTaskOut): void {
     <RacerPresetsModal
       v-model:open="presetModalOpen"
       :gpu-tiers="form.gpuPriority"
+      :min-vram-gb="minVramGB"
       :poll-interval-seconds="form.intervalSeconds"
       :max-rounds="form.maxAttempts"
       :account-ids="selectedAccountIds"

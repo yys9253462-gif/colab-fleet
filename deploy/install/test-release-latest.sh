@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# 用 GitHub 的本地响应夹具运行实际下载、哈希校验和面板更新复核，不启动服务。
+set -euo pipefail
+script=$(realpath "${1:-install.sh}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+repo=yys9253462-gif/colab-fleet official_repo=yys9253462-gif/colab-fleet
+case $(uname -m) in x86_64) asset=colab-nexus-v2-linux-amd64;; aarch64|arm64) asset=colab-nexus-v2-linux-arm64;; *) exit 77;; esac
+mkdir "$work/release"
+printf 'fixture binary\n' > "$work/release/$asset"
+printf '#!/bin/bash\nexit 0\n' > "$work/release/install.sh"
+(cd "$work/release"; sha256sum "$asset" install.sh > SHA256SUMS.txt)
+source <(sed -n '/^valid_tag()/p; /^https_get()/,/^install_cli()/ { /^install_cli()/!p; }' "$script")
+source <(sed -n '/^process_panel_update()/,/^}$/p' "$script" | sed "s@/run/lock/colab-nexus-v2.install.lock@$work/install.lock@")
+say() { printf '%s\n' "$*"; }
+die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
+require_managed() { :; }
+saved() { case "$1" in repo) echo "$repo";; tag) echo v1.0.0;; panel-updates) echo 1;; port) echo 8765;; mode) echo simulation;; esac; }
+read_update_request() { echo "$requested_tag"; }
+update_result() { printf '%s\n' "$1" > "$tmp/result"; }
+consume_update_request() { :; }
+check_database() { :; }
+upgrade() { fetch_binary; }
+sync_panel_updates() { :; }
+
+# 模拟 curl 对 -f、-L、-o、-D 和 -w 的常规语义，所有 URL 只读取本地夹具。
+curl() {
+  local url='' out='' headers='' format='' code=200 location='' body='' fail=0 follow=0
+  while (($#)); do
+    case "$1" in
+      -fsSL) fail=1; follow=1;;
+      --no-location) follow=0;;
+      --no-fail) fail=0;;
+      -D|--dump-header) headers=$2; shift;;
+      -o|--output) out=$2; shift;;
+      -w|--write-out) format=$2; shift;;
+      https://*) url=$1;;
+    esac
+    shift
+  done
+  printf '%s\n' "$url" >> "$tmp/urls"
+  case "$url" in
+    "https://api.github.com/repos/$repo/releases/latest")
+      code=$api_status
+      [[ $code != 000 ]] || return 7
+      body=$api_body
+      if [[ -n $headers ]]; then
+        printf 'HTTP/1.1 %s Fixture\r\n%b\r\n' "$code" "$api_headers" > "$headers"
+      fi;;
+    "https://github.com/$repo/releases/latest")
+      code=$page_status; location=$page_location
+      if ((follow)); then printf 'unexpected follow\n' >> "$tmp/urls"; return 47; fi;;
+    "https://github.com/$repo/releases/download/$fixture_tag/"*)
+      local name=${url##*/}
+      case "$name" in "$asset"|install.sh|SHA256SUMS.txt) ;; *) return 22;; esac
+      cp "$work/release/$name" "$out"
+      if [[ $name == "$asset" && $bad_download == 1 ]]; then echo broken >> "$out"; fi
+      return;;
+    *) return 22;;
+  esac
+  if [[ -n $out ]]; then printf '%s' "$body" > "$out"; else printf '%s' "$body"; fi
+  format=${format//'%{http_code}'/$code}
+  printf '%s' "${format//'%{redirect_url}'/$location}"
+  if ((fail && 10#$code >= 400)); then return 22; fi
+}
+
+requested_tag=v2.1.9 fixture_tag=v2.1.9
+api_ok='{"tag_name":"v2.1.9","draft":false,"prerelease":false}'
+full="https://github.com/$repo/releases/tag/v2.1.9"
+expect_case() {
+  local scenario=$1 outcome=$2 wants_page=$3 entry=${4:-install}
+  tmp="$work/$scenario"; mkdir "$tmp"
+  tag='' offline='' update_run="$tmp/run"
+  if [[ $entry == panel ]]; then
+    mkdir -p "$update_run/inbox"; touch "$update_run/inbox/request"
+    (process_panel_update) > "$tmp/log" 2>&1
+    [[ $(cat "$tmp/result") == "$outcome" ]] || { cat "$tmp/log"; return 1; }
+  elif (set -e; fetch_binary) > "$tmp/log" 2>&1; then
+    [[ $outcome == succeeded ]] || { echo "意外下载成功：$scenario"; return 1; }
+  else
+    [[ $outcome == failed ]] || { cat "$tmp/log"; return 1; }
+  fi
+  [[ $(grep -Fc "https://github.com/$repo/releases/latest" "$tmp/urls" || :) == "$wants_page" ]]
+  if [[ $outcome == succeeded ]]; then
+    cmp "$tmp/binary" "$work/release/$asset"
+    cmp "$tmp/install.sh" "$work/release/install.sh"
+  else
+    [[ ! -e $tmp/binary ]]
+  fi
+  echo "通过 $scenario"
+}
+api_status=200 api_body=$api_ok api_headers='' page_status=302 page_location=$full bad_download=0
+expect_case 正常API succeeded 0
+api_status=403 api_body='{}' api_headers='X-RateLimit-Remaining: 0\r\n'
+expect_case 首装限流 succeeded 1
+expect_case 更新时重新核对 succeeded 1 panel
+requested_tag=v2.1.8
+expect_case 最新版已经变化 failed 1 panel
+requested_tag=v2.1.9
+bad_download=1
+expect_case 固定标签内容校验失败 failed 1
+bad_download=0
+api_headers='' api_status=429
+expect_case 明确429 succeeded 1
+api_status=403 api_body='{"message":"API rate limit exceeded for 192.0.2.1."}'
+expect_case 官方限流消息 succeeded 1
+api_body='{"message":"You have exceeded a secondary rate limit."}'
+expect_case 二级限流提示 succeeded 1
+api_body='{}' api_headers='Retry-After: 60\r\n'
+expect_case 限流等待时间 succeeded 1
+api_headers=''
+expect_case 普通403 failed 0
+api_headers='X-RateLimit-Remaining: 0\r\n\r\nHTTP/1.1 403 Forbidden\r\n'
+expect_case 仅中间回执声称限流 failed 0
+api_headers=''
+for api_status in 401 500 000; do expect_case "API-$api_status" failed 0; done
+api_status=200 api_body='not-json'
+expect_case 元数据错误 failed 0
+api_body='{"tag_name":"v2.1.9","draft":false,"prerelease":true}'
+expect_case 预发布 failed 0
+api_body='{"tag_name":"v2.1.9"}'
+expect_case 缺少正式版标记 failed 0
+api_status=429
+page_location=https://github.com/other/project/releases/tag/v2.1.9
+expect_case 非同仓标签 failed 1
+page_location="https://example.invalid/$repo/releases/tag/v2.1.9"
+expect_case 非同源标签 failed 1
+page_location="$full-rc.1"
+expect_case 候选标签 failed 1
+page_location="$full?view=1"
+expect_case 标签附加查询参数 failed 1
+page_location=$full page_status=200
+expect_case 缺少跳转 failed 1
+page_status=302
+cp "$work/release/SHA256SUMS.txt" "$work/sums"
+printf 'invalid-digest  %s\n' "$asset" >> "$work/release/SHA256SUMS.txt"
+expect_case 一个正确和一个无效摘要 failed 1
+awk '$2!="install.sh"' "$work/sums" > "$work/release/SHA256SUMS.txt"
+expect_case 安装脚本缺少摘要 failed 1
+cat "$work/sums" "$work/sums" > "$work/release/SHA256SUMS.txt"
+expect_case 重复的有效摘要 failed 1
+sed 's/  / */' "$work/sums" > "$work/release/SHA256SUMS.txt"
+expect_case 标准二进制摘要 succeeded 1
+repo=YYS9253462-GIF/COLAB-FLEET
+expect_case 同仓名称大小写 succeeded 1
+repo=example/project api_status=200 fixture_tag=2026.12
+api_body='{"tag_name":"2026.12","draft":false,"prerelease":false}'
+expect_case 自定义仓已有正式标签 succeeded 0

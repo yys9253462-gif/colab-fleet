@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -376,6 +377,8 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 }
 
 func (s *Service) persistDirtyAccountBatches(ctx context.Context, accountIDs []string, now time.Time) error {
+	// 两个页面可能按不同的显示顺序发现多个待校准账号。
+	slices.Sort(accountIDs)
 	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -383,6 +386,12 @@ func (s *Service) persistDirtyAccountBatches(ctx context.Context, accountIDs []s
 		}
 		defer tx.Rollback()
 		for _, id := range accountIDs {
+			if err := s.lockBatchAccount(ctx, tx, id); err != nil {
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				return err
+			}
 			if _, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, id, now); err != nil {
 				return err
 			}

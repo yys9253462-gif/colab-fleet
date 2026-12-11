@@ -43,6 +43,37 @@ installer_progress() {
   return 0
 }
 valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ && $1 -ge 1024 && $1 -le 65535 ]]; }
+release_api_limited() {
+  [[ $1 != 429 ]] || return 0
+  [[ $1 == 403 ]] || return 1
+  python3 - "$2" "$3" <<'PY'
+import json
+import re
+import sys
+
+# curl -D 可能先写入代理 CONNECT 或中间响应。只看最后一组响应头。
+status = ""
+headers = {}
+with open(sys.argv[1], encoding="iso-8859-1") as stream:
+    for line in stream:
+        if line.startswith("HTTP/"):
+            parts = line.split()
+            status = parts[1] if len(parts) > 1 else ""
+            headers.clear()
+        elif ":" in line:
+            name, value = line.split(":", 1)
+            headers[name.lower()] = value.strip()
+if status == "403" and (headers.get("x-ratelimit-remaining") == "0" or re.fullmatch(r"[0-9]+", headers.get("retry-after", ""))):
+    sys.exit(0)
+try:
+    with open(sys.argv[2], encoding="utf-8") as stream:
+        message = json.load(stream)["message"].lower()
+except (ValueError, KeyError, TypeError, AttributeError):
+    sys.exit(1)
+limited = message.startswith(("api rate limit exceeded", "secondary rate limit exceeded")) or "exceeded a secondary rate limit" in message
+sys.exit(0 if limited else 1)
+PY
+}
 [[ $# == 1 ]] && valid_port "$1" || die '需要 1024 至 65535 之间的建议端口。'
 [[ -d /run/systemd/system && $(< /proc/1/comm) == systemd ]] ||
   die "请在「${WSL_DISTRO_NAME:-当前发行版}」的 /etc/wsl.conf 中将 [boot] 下的 systemd 设为 true。保存工作并重启该发行版后，再次打开云卡启动器。"
@@ -67,11 +98,15 @@ if [[ ! -e $conf/managed ]]; then
       die '无法安装系统工具，请检查软件源和网络后重试。'
   fi
   echo 'NEXUS_WSL_ACTION=panel-download'
-  fetch=(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 150 --retry 2)
-  "${fetch[@]}" --max-filesize 2097152 "https://api.github.com/repos/$repo/releases/latest" -o "$tmp/release.json" ||
+  request=(curl -q --proto '=https' --proto-redir '=https' -sS --connect-timeout 10 --max-time 150)
+  fetch=("${request[@]}" --fail --location --retry 2 --max-filesize 2097152)
+  api_status=$("${request[@]}" --max-filesize 2097152 --dump-header "$tmp/api.headers" --write-out '%{http_code}' \
+    "https://api.github.com/repos/$repo/releases/latest" -o "$tmp/release.json") ||
     die '无法从 GitHub 查询最新正式版，请检查网络或稍后重试。'
-  # 标签和安装器摘要必须来自同一份正式发行回执。后续下载始终使用这个标签。
-  release_info=$(python3 - "$tmp/release.json" 2>/dev/null <<'PY'
+  release_root="https://github.com/$repo/releases"
+  if [[ $api_status == 200 ]]; then
+    # 标签和安装器摘要必须来自同一份正式发行回执。
+    release_info=$(python3 - "$tmp/release.json" 2>/dev/null <<'PY'
 import json
 import re
 import sys
@@ -91,9 +126,35 @@ if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
     sys.exit(1)
 print(tag, digest[7:].lower())
 PY
-  ) || die 'GitHub 正式版信息无效或缺少唯一可校验的安装器 SHA-256，已取消安装。'
-  read -r release installer_sha <<< "$release_info"
-  "${fetch[@]}" "https://github.com/$repo/releases/download/$release/install.sh" -o "$tmp/install.sh" ||
+    ) || die 'GitHub 正式版信息无效或缺少唯一可校验的安装器 SHA-256，已取消安装。'
+    read -r release installer_sha <<< "$release_info"
+  elif release_api_limited "$api_status" "$tmp/api.headers" "$tmp/release.json"; then
+    redirect=$("${request[@]}" --head -o /dev/null --write-out '%{http_code} %{redirect_url}' "$release_root/latest") ||
+      die 'GitHub API 已限流，无法读取该仓库正式发行页，请稍后重试。'
+    case "${redirect%% *}" in
+      301|302|303|307|308) ;;
+      *) die 'GitHub 正式发行页没有返回版本重定向，已取消安装。';;
+    esac
+    location=${redirect#* }
+    release=${location#"$release_root/tag/"}
+    number='(0|[1-9][0-9]*)'
+    if [[ $location == "$release" || ${#release} -gt 48 || ! $release =~ ^v$number\.$number\.$number$ ]]; then
+      die 'GitHub 正式发行页未指向同一仓库的正式版本，已取消安装。'
+    fi
+    "${fetch[@]}" "$release_root/download/$release/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" ||
+      die '无法下载该正式版本的 SHA-256 清单，请稍后重试。'
+    installer_sha=$(awk '
+      { sub(/\r$/, "") }
+      $2 == "install.sh" || $2 == "*install.sh" {
+        n++; if (NF != 2 || length($1) != 64 || $1 !~ /^[[:xdigit:]]+$/) bad=1
+        digest=tolower($1)
+      }
+      END { if (n != 1 || bad) exit 1; print digest }
+    ' "$tmp/SHA256SUMS.txt") || die '正式版清单缺少唯一有效的安装器 SHA-256，已取消安装。'
+  else
+    die "GitHub 正式版查询返回 HTTP $api_status，请稍后重试。"
+  fi
+  "${fetch[@]}" "$release_root/download/$release/install.sh" -o "$tmp/install.sh" ||
     die '从 GitHub 下载安装器失败，请检查网络，然后重新打开云卡安装器。'
   printf '%s  %s\n' "$installer_sha" "$tmp/install.sh" | sha256sum --check --status ||
     die '安装器文件的 SHA-256 与正式发行不符，请重新下载。'

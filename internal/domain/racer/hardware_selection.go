@@ -13,7 +13,7 @@ func allocationRejection(priorities []string, minGB float64, result *AllocateRes
 		return "未能核对云端返回的显卡型号"
 	}
 	if minGB > 0 && result.VerifiedVRAMGB < minGB {
-		return fmt.Sprintf("分配到 %s，显存 %.1f GB 低于下限 %.1f GB", result.GPUType, result.VerifiedVRAMGB, minGB)
+		return fmt.Sprintf("分配到 %s，显存 %g GB 低于下限 %g GB", result.GPUType, result.VerifiedVRAMGB, minGB)
 	}
 	spec, known := colab.OfficialGPUSpecs[device]
 	if !known {

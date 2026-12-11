@@ -7,6 +7,8 @@ t=$(mktemp -d)
 trap 'rm -rf -- "$t"' EXIT
 export T=$t
 mkdir -p "$t/bin" "$t/systemd"
+touch "$t/ca.crt"
+printf '#!/bin/bash\nexec %q "$@"\n' "$(command -v python3)" > "$t/bin/python3"
 cat > "$t/download" <<'FIXTURE'
 #!/bin/bash
 set -eu
@@ -19,7 +21,7 @@ if [[ $1 == --install-cli ]]; then
   echo 'Using cached https://mirror.invalid/packages/jedi-0.19.2-py2.py3-none-any.whl (1.6 MB)'
   echo 'Downloading pip-26.0.0-py3-none-any.whl'
   echo 'Installing collected packages: many, packages'
-  touch "$T/app/cli/bin/colab"
+  printf '#!/bin/sh\nexit 0\n' > "$T/app/cli/bin/colab"
   chmod +x "$T/app/cli/bin/colab"
   exit
 fi
@@ -29,10 +31,10 @@ echo 'yys9253462-gif/colab-fleet' > "$T/conf/repo"
 echo 'live' > "$T/conf/mode"
 echo 18082 > "$T/conf/port"
 cp "$0" "$T/app/install.sh"
-touch "$T/app/cli/bin/python"
+printf '#!/bin/sh\nexit 0\n' > "$T/app/cli/bin/python"
 chmod +x "$T/app/cli/bin/python"
 if [[ " $* " == *" --with-cli "* ]]; then
-  touch "$T/app/cli/bin/colab"
+  printf '#!/bin/sh\nexit 0\n' > "$T/app/cli/bin/colab"
   chmod +x "$T/app/cli/bin/colab"
 fi
 FIXTURE
@@ -77,6 +79,7 @@ release_fixture
 sed -e "s|^export PATH=.*|export PATH=$t/bin:/usr/sbin:/usr/bin:/bin|" \
     -e "s|^app=.*|app=$t/app|" -e "s|^conf=.*|conf=$t/conf|" \
     -e "s|/var/lib/colab-nexus-v2-retained|$t/retained|g" \
+    -e "s|/etc/ssl/certs/ca-certificates.crt|$t/ca.crt|g" \
     -e "s|/run/systemd/system|$t/systemd|g" -e "s|/proc/1/comm|$t/init|g" "$guest" > "$t/guest"
 echo systemd > "$t/init"
 cat > "$t/bin/systemctl" <<'MOCK'
@@ -90,26 +93,58 @@ MOCK
 cat > "$t/bin/curl" <<'MOCK'
 #!/bin/bash
 set -eu
-url='' output=''
+url='' output='' headers='' format='' fail=0 follow=0
 while (($#)); do
     case $1 in
         -o|--output) output=$2; shift;;
+        -D|--dump-header) headers=$2; shift;;
+        -w|--write-out) format=$2; shift;;
+        -f|--fail) fail=1;;
+        -L|--location) follow=1;;
+        -fsSL) fail=1; follow=1;;
         http://*|https://*) url=$1;;
     esac
     shift
 done
 repo=yys9253462-gif/colab-fleet
+status=200
+redirect=''
 [[ $url != https://* ]] || echo "$url" >> "$T/requests"
 case "$url" in
     "https://api.github.com/repos/$repo/releases/latest")
         [[ ${API_DOWN:-0} != 1 ]] || exit 22
-        cp "$T/release.json" "$output";;
+        status=${API_STATUS:-200}
+        if [[ $status == 200 ]]; then cp "$T/release.json" "$output"
+        else printf '{"message":"%s"}' "${API_MESSAGE:-Forbidden}" > "$output"; fi
+        if [[ -n $headers ]]; then
+            # 前置代理握手不属于 API 回执，不能借用上一块响应头作为限流依据。
+            printf 'HTTP/1.1 200 Connection established\r\nx-ratelimit-remaining: 0\r\n\r\nHTTP/2 %s\r\n' "$status" > "$headers"
+            [[ -z ${API_REMAINING:-} ]] || printf 'X-RateLimit-Remaining: %s\r\n' "$API_REMAINING" >> "$headers"
+            [[ -z ${API_RETRY:-} ]] || printf 'Retry-After: %s\r\n' "$API_RETRY" >> "$headers"
+            printf '\r\n' >> "$headers"
+        fi;;
+    "https://github.com/$repo/releases/latest")
+        [[ $follow == 0 ]] || { echo '不应跟随 latest 的下一跳' >&2; exit 2; }
+        status=${PAGE_STATUS:-302}
+        redirect=${PAGE_LOCATION:-https://github.com/$repo/releases/tag/$(cat "$T/tag")}
+        ;;
+    "https://github.com/$repo/releases/download/$(cat "$T/tag")/SHA256SUMS.txt")
+        [[ ${SUMS_DOWN:-0} != 1 ]] || exit 22
+        cp "$T/sums" "$output";;
     "https://github.com/$repo/releases/download/$(cat "$T/tag")/install.sh")
+        [[ ${INSTALL_DOWN:-0} != 1 ]] || exit 22
         cp "$T/download" "$output";;
     http://127.0.0.1:18082/api/ready) echo '{"ready":true}';;
     http://127.0.0.1:18082/api/health) printf '{"mode":"%s","status":"ok","role":"all","version":"2.1.6"}\n' "${MODE:-live}";;
     *) exit 2;;
 esac
+case $format in
+    '%{http_code}') printf '%s' "$status";;
+    '%{http_code} %{redirect_url}') printf '%s %s' "$status" "$redirect";;
+    '') ;;
+    *) exit 2;;
+esac
+if ((fail && status >= 400)); then exit 22; fi
 MOCK
 cat > "$t/bin/runuser" <<'MOCK'
 #!/bin/bash
@@ -195,3 +230,58 @@ echo v91.2.4 > "$t/tag"
 release_fixture
 check_fresh_install
 echo '通过：动态选择正式版本及摘要、拒绝错误元数据和损坏附件、实际端口、无网络复用、演练模式、监听归属、补装 CLI、重新启动、缺少 systemd、端口校验'
+
+page="https://github.com/$repo/releases/latest"
+tag=$(cat "$t/tag")
+base="https://github.com/$repo/releases/download/$tag"
+digest=$(sha256sum "$t/download" | cut -d' ' -f1)
+printf '%s  install.sh\n' "$digest" > "$t/sums"
+reset_install() {
+    rm -f -- "$t/conf/managed"
+    : > "$t/actions"
+    : > "$t/requests"
+}
+check_limited() {
+    reset_install
+    run 18080 || { echo "限流后未能从正式发行页完成安装（$1）" >&2; return 1; }
+    check_requests "$api" "$page" "$base/SHA256SUMS.txt" "$base/install.sh" || return 1
+    grep -Fxq -- "--install --tag $tag --mode live --without-cli --port 18080" "$t/actions" || return 1
+    echo "通过：$1"
+}
+reject_limited() {
+    reset_install
+    if run 18080 || [[ -e $t/conf/managed || -s $t/actions ]]; then
+        echo "不应执行安装脚本：$1" >&2; return 1
+    fi
+    grep -q '^NEXUS_WSL_ERROR=.' "$t/output"
+    shift
+    check_requests "$@"
+}
+failed=0
+API_STATUS=403 API_REMAINING=0 check_limited '主限流 403' || failed=$((failed+1))
+API_STATUS=403 API_RETRY=25 check_limited '次级限流 403 等待头' || failed=$((failed+1))
+API_STATUS=403 API_MESSAGE='API rate limit exceeded for 192.0.2.1.' check_limited '主限流 403 消息' || failed=$((failed+1))
+API_STATUS=403 API_MESSAGE='You have exceeded a secondary rate limit.' check_limited '次级限流 403 回执' || failed=$((failed+1))
+printf '%s *install.sh\r\n' "$digest" > "$t/sums"
+API_STATUS=429 check_limited '429 回执' || failed=$((failed+1))
+((failed == 0)) || exit 1
+API_STATUS=403 reject_limited '普通 403' "$api"
+API_STATUS=403 API_RETRY=invalid API_REMAINING=58 reject_limited '无有效限流依据' "$api"
+API_STATUS=500 API_REMAINING=0 reject_limited '服务不可用' "$api"
+API_STATUS=429 PAGE_STATUS=200 reject_limited '网页没有重定向' "$api" "$page"
+for location in "https://github.com/other/repo/releases/tag/$tag" "https://example.invalid/$repo/releases/tag/$tag" \
+    "https://github.com/$repo/releases/tag/v91.2.4-beta" "https://github.com/$repo/releases/tag/v91.2.04" \
+    "https://github.com/$repo/releases/tag/$tag?preview=1"; do
+    API_STATUS=429 PAGE_LOCATION="$location" reject_limited '不是同仓正式标签' "$api" "$page"
+done
+API_STATUS=429 SUMS_DOWN=1 reject_limited '清单下载失败' "$api" "$page" "$base/SHA256SUMS.txt"
+for entries in "$digest  other.sh" "bad-hash  install.sh" "$digest  install.sh\n$digest *install.sh" \
+    "$digest  install.sh\nbad-hash  install.sh"; do
+    printf '%b\n' "$entries" > "$t/sums"
+    API_STATUS=429 reject_limited '清单项无效或不唯一' "$api" "$page" "$base/SHA256SUMS.txt"
+done
+printf '%064d  install.sh\n' 0 > "$t/sums"
+API_STATUS=429 reject_limited '安装器摘要不符' "$api" "$page" "$base/SHA256SUMS.txt" "$base/install.sh"
+printf '%s  install.sh\n' "$digest" > "$t/sums"
+API_STATUS=429 INSTALL_DOWN=1 reject_limited '安装器下载失败' "$api" "$page" "$base/SHA256SUMS.txt" "$base/install.sh"
+echo '通过：限流与普通错误区分、第一跳锁定同仓标签、同一版本清单和脚本校验'

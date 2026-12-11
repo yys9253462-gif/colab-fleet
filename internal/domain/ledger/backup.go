@@ -340,6 +340,12 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		}
 
 		if len(snap.RacerPresets) > 0 {
+			// 按名称就地恢复时，与普通预设保存共用写锁，避免并发插入同名异编号的记录。
+			if s.store.Dialect == db.DialectPostgres {
+				if _, err := tx.ExecContext(ctx, "LOCK TABLE racer_presets IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+					return err
+				}
+			}
 			for _, p := range snap.RacerPresets {
 				cleanID := strings.TrimSpace(p.ID)
 				cleanName := strings.TrimSpace(p.Name)

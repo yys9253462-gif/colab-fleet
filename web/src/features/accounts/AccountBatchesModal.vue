@@ -13,13 +13,19 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu, formatShortTime } from "@/shared/utils/format";
+import { formatShortTime } from "@/shared/utils/format";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type AccountBatchesSummary = components["schemas"]["AccountBatchesSummary"];
 type AddBatchInput = components["schemas"]["AddBatchInput"];
 type CUBatchOut = components["schemas"]["CUBatchOut"];
 type DeleteExpiredBatchesOutputBody = components["schemas"]["DeleteExpiredBatchesOutputBody"];
+
+const MAX_BATCH_CU = 1_000_000;
+const batchAmountFormat = new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 4
+});
 
 const props = defineProps<{
   open: boolean;
@@ -116,11 +122,15 @@ const addBatchMutation = useMutation({
   mutationFn: async () => {
     if (!accountId.value) throw new Error("未选定账号");
     const granted = Number(form.granted_cu);
-    if (!Number.isFinite(granted) || granted < 0.01) {
-      throw new Error("补录额度必须大于等于 0.01 计算单元");
+    if (!Number.isFinite(granted) || granted <= 0) {
+      throw new Error("请输入大于 0 的有效补录额度");
     }
-    if (granted > 100000) {
-      throw new Error("单笔补录额度不能超过 100,000 计算单元");
+    const rounded = Math.round(granted * 10_000) / 10_000;
+    if (rounded === 0) {
+      throw new Error("补录额度保留四位小数后至少需要 0.0001 计算单元");
+    }
+    if (rounded > MAX_BATCH_CU) {
+      throw new Error(`单笔补录额度不能超过 ${MAX_BATCH_CU.toLocaleString("zh-CN")} 计算单元`);
     }
     const validDays = Math.round(Number(form.valid_days));
     if (!Number.isFinite(validDays) || validDays < 1 || validDays > 365) {
@@ -240,11 +250,7 @@ function formatBatchNote(note?: string): string {
 }
 
 function formatBatchAmount(val: number): string {
-  if (!Number.isFinite(val)) return "0.0";
-  if (val > 0 && val < 0.05) {
-    return val.toFixed(3);
-  }
-  return val.toFixed(1);
+  return Number.isFinite(val) ? batchAmountFormat.format(val) : "--";
 }
 
 function daysLeft(item: CUBatchOut): number {
@@ -363,7 +369,7 @@ function goConsumeInRacer(): void {
       <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
         <div class="text-nexus-muted">{{ account?.cu_balance_reported === false ? "本地批次余额" : "当前活跃余额" }}</div>
         <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold num-tabular">
-          {{ formatCu(summary.active_balance, 1) }}
+          {{ formatBatchAmount(summary.active_balance) }} 计算单元
         </div>
       </div>
 
@@ -382,7 +388,7 @@ function goConsumeInRacer(): void {
           </button>
         </div>
         <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold text-amber-600 dark:text-amber-400 num-tabular">
-          {{ formatCu(summary.expiring_soon_cu, 1) }}
+          {{ formatBatchAmount(summary.expiring_soon_cu) }} 计算单元
         </div>
       </div>
 
@@ -413,18 +419,21 @@ function goConsumeInRacer(): void {
     >
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
-          <label class="mb-1 block whitespace-nowrap text-[11px] font-medium text-nexus-muted">
+          <label for="batch-granted-cu" class="mb-1 block whitespace-nowrap text-[11px] font-medium text-nexus-muted">
             新增额度（计算单元）
           </label>
           <input
+            id="batch-granted-cu"
             ref="grantedInputRef"
             v-model.number="form.granted_cu"
             type="number"
-            min="0.01"
-            max="100000"
             step="any"
+            aria-describedby="batch-granted-hint"
             class="nexus-input bg-nexus-surface px-2.5 py-1.5 font-mono num-tabular"
           />
+          <p id="batch-granted-hint" class="mt-1 text-[11px] text-nexus-muted">
+            保留四位小数，单笔上限 {{ MAX_BATCH_CU.toLocaleString("zh-CN") }} 计算单元
+          </p>
         </div>
 
         <div>

@@ -14,6 +14,7 @@ type PresetOut = components["schemas"]["PresetOut"];
 const props = defineProps<{
   open: boolean;
   gpuTiers: string[];
+  minVramGb: number;
   pollIntervalSeconds: number;
   maxRounds: number;
   accountIds: string[] | null;
@@ -49,7 +50,7 @@ const saveMutation = useMutation({
       name: cleanName,
       description: form.description.trim() || undefined,
       gpu_tiers: [...props.gpuTiers],
-      min_vram_gb: 0,
+      min_vram_gb: props.minVramGb,
       poll_interval_seconds: Math.max(1, Number(props.pollIntervalSeconds) || 5),
       max_rounds: Math.max(0, Math.round(props.maxRounds || 0)),
       continuous: props.maxRounds === 0,
@@ -108,6 +109,7 @@ const saveMutation = useMutation({
       </div>
       <div class="space-y-1 rounded-xl border border-nexus-border bg-nexus-elevated p-3 text-[11px] text-nexus-muted">
         <div>优先卡型：<span class="font-medium text-nexus-text">{{ gpuTiers.join(" → ") || "未选" }}</span></div>
+        <div>最低显存：<span class="font-medium text-nexus-text">{{ minVramGb > 0 ? `${minVramGb} GB` : "不限" }}</span></div>
         <div class="num-tabular">
           探测间隔：<span class="font-mono font-medium text-nexus-text">{{ pollIntervalSeconds }}</span> 秒 · 轮数：<span class="font-medium text-nexus-text">{{
             maxRounds === 0 ? "持续抢到成功" : `${maxRounds} 轮`

@@ -243,6 +243,14 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 	return created, nil
 }
 
+// PostgreSQL 在读取账号旧值时锁定该行；SQLite 写事务已由单写连接串行化。
+func (s *Service) accountWriteLock() string {
+	if s.store.Dialect == db.DialectPostgres {
+		return " FOR NO KEY UPDATE OF accounts"
+	}
+	return ""
+}
+
 // UpdateAccount 局部更新指定账号的配置、状态、独立代理或加密凭据。
 func (s *Service) UpdateAccount(ctx context.Context, accountID string, input AccountUpdateInput, actor string) (*AccountOut, error) {
 	now := s.now()
@@ -256,6 +264,12 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 		}
 		defer tx.Rollback()
 
+		// 原生授权也是先按邮箱登记，再写账号。各入口保持相同的取锁顺序。
+		if input.Email != nil {
+			if err := s.lockEmailRegistration(ctx, tx, strings.TrimSpace(*input.Email)); err != nil {
+				return err
+			}
+		}
 		var alias, email, tier, role, status, note, proxyEnc, credsEnc string
 		var cliManaged bool
 		var storageID, proxyMasked, cooldownUntil sql.NullString
@@ -263,7 +277,7 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			ctx,
 			`SELECT alias, email, tier, role, storage_account_id, status, note,
 			        proxy_encrypted, proxy_url_masked, credentials_encrypted, cooldown_until, `+ManagedCLIAccountSQL+`
-			 FROM accounts WHERE id = ?`,
+			 FROM accounts WHERE id = ?`+s.accountWriteLock(),
 			accountID,
 		).Scan(&alias, &email, &tier, &role, &storageID, &status, &note, &proxyEnc, &proxyMasked, &credsEnc, &cooldownUntil, &cliManaged)
 		if errors.Is(scanErr, sql.ErrNoRows) {
@@ -286,9 +300,6 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 		if input.Email != nil {
 			v, err := sanitizeEmail(*input.Email)
 			if err != nil {
-				return err
-			}
-			if err := s.lockEmailRegistration(ctx, tx, v); err != nil {
 				return err
 			}
 			var duplicate bool
