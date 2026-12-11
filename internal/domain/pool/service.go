@@ -5,9 +5,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,10 +33,6 @@ type Service struct {
 	onNodeInvalidated       func(nodeID string)
 	sshReachabilityProbe    func(ctx context.Context, opts colab.SSHDirectOptions) error
 	allowLoopbackSSHForTest bool
-
-	mu              sync.RWMutex
-	gpuTempCache    map[string]float64
-	keepAliveFailAt map[string]time.Time
 }
 
 // NewService 创建混合算力池领域服务（operator 允许为 nil，未注入时使用内置零依赖默认操作器）。
@@ -55,15 +51,13 @@ func NewService(
 		operator = defaultLocalOperator{}
 	}
 	return &Service{
-		store:           store,
-		vault:           vault,
-		bus:             eventBus,
-		distLock:        distLock,
-		mode:            mode,
-		operator:        operator,
-		nowFunc:         func() time.Time { return time.Now().UTC() },
-		gpuTempCache:    make(map[string]float64),
-		keepAliveFailAt: make(map[string]time.Time),
+		store:    store,
+		vault:    vault,
+		bus:      eventBus,
+		distLock: distLock,
+		mode:     mode,
+		operator: operator,
+		nowFunc:  func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -101,28 +95,22 @@ func (s *Service) nowISO() string {
 	return s.nowUTC().Format("2006-01-02T15:04:05Z")
 }
 
-// SetNodeTemperature 缓存节点最新显卡温度遥测（单位：摄氏度）。
+// SetNodeTemperature 保存配方探针单独上报的温度。心跳的温度随其余采样一并提交。
 func (s *Service) SetNodeTemperature(nodeID string, tempC float64) {
-	s.mu.Lock()
-	s.gpuTempCache[nodeID] = RoundFloat(tempC, 1)
-	s.mu.Unlock()
-}
-
-func (s *Service) getNodeTemperature(nodeID string) *float64 {
-	s.mu.RLock()
-	val, ok := s.gpuTempCache[nodeID]
-	s.mu.RUnlock()
-	if !ok {
-		return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tempC = RoundFloat(tempC, 1)
+	if _, err := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET gpu_temperature_c=?
+		WHERE id=? AND status IN ('running','warm') AND (gpu_temperature_c IS NULL OR gpu_temperature_c<>?)`,
+		tempC, nodeID, tempC); err != nil {
+		log.Printf("保存节点温度失败：%s", SanitizeLogError(err.Error(), 200))
 	}
-	cp := val
-	return &cp
 }
 
 const nodeSelectColumns = `
 	SELECT n.id, n.name, n.note, n.source_type, n.account_id, COALESCE(a.alias, ''),
 	       n.gpu_type, n.vram_total_gb, n.vram_used_gb, n.vram_used_observed, n.gpu_util_observed, n.disk_total_gb, n.disk_used_gb,
-	       n.gpu_util_percent, n.cu_per_hour, n.status, n.lock_holder, n.locked_at,
+	       n.gpu_util_percent, n.gpu_temperature_c, n.cu_per_hour, n.status, n.lock_holder, n.locked_at,
 	       n.warm_ttl_seconds, n.idle_seconds, n.endpoint_url,
 	       n.ssh_host, n.ssh_port, n.ssh_user, n.ssh_auth_type, n.ssh_credential_encrypted,
 	       n.colab_endpoint, n.cli_session_name,
@@ -305,7 +293,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 	err := rows.Scan(
 		&n.ID, &n.Name, &n.Note, &n.SourceType, &accountID, &n.AccountAlias,
 		&n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.vramUsedObserved, &n.gpuUtilObserved, &n.DiskTotalGB, &n.DiskUsedGB,
-		&n.GPUUtilPercent, &n.CUPerHour, &n.Status, &lockHolder, &lockedAt,
+		&n.GPUUtilPercent, &n.GPUTemperatureC, &n.CUPerHour, &n.Status, &lockHolder, &lockedAt,
 		&n.WarmTTLSeconds, &n.IdleSeconds, &endpointURL,
 		&sshHost, &n.SSHPort, &sshUser, &sshAuthType, &sshCredEnc,
 		&colabEp, &cliSess,
@@ -333,7 +321,6 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 	n.VerifiedStopped = verifiedInt == 1
 	n.CanClearStoppedGPU = n.SourceType == "colab" && n.Status == "stopped" && n.VerifiedStopped && knownGPU(n.GPUType)
 	n.VRAMPercent = CalcVRAMPercent(n.VRAMUsedGB, n.VRAMTotalGB)
-	n.GPUTemperatureC = s.getNodeTemperature(n.ID)
 	return n, nil
 }
 
@@ -520,7 +507,8 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		if *req.GPUTemperatureC < 0 || *req.GPUTemperatureC > 130 {
 			return NodeOut{}, fmt.Errorf("%w: 显卡温度数值超出合法范围", ErrInvalidInput)
 		}
-		s.SetNodeTemperature(existing.ID, *req.GPUTemperatureC)
+		sets = append(sets, "gpu_temperature_c = ?")
+		args = append(args, *req.GPUTemperatureC)
 	}
 	if req.LockHolder != nil {
 		holder := strings.TrimSpace(*req.LockHolder)
@@ -540,8 +528,12 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		needInvalidateTunnel = sshChanged
 	}
 
-	sets = append(sets, "last_heartbeat_at = ?", "updated_at = ?")
-	args = append(args, nowISO, nowISO, existing.ID)
+	if req.VRAMTotalGB != nil || req.VRAMUsedGB != nil || req.GPUUtilPercent != nil || req.GPUTemperatureC != nil {
+		sets = append(sets, "last_heartbeat_at = ?")
+		args = append(args, nowISO)
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, nowISO, existing.ID)
 
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)

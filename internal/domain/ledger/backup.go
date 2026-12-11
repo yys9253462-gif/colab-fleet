@@ -25,7 +25,12 @@ var validRecipeCategories = map[string]struct{}{
 
 // ExportBackup 导出严格脱敏的系统配置快照（绝不包含任何凭据、密码、私钥、令牌、口令哈希或密文）。
 func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBackupSnapshot, error) {
-	settingsView, err := s.GetSettings(ctx)
+	reader, err := s.beginReadSnapshot(ctx)
+	if err != nil {
+		return RedactedBackupSnapshot{}, err
+	}
+	defer reader.Rollback()
+	settingsView, err := s.readSettings(ctx, reader)
 	if err != nil {
 		return RedactedBackupSnapshot{}, err
 	}
@@ -48,7 +53,6 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 	}
 
 	// 尚未设置网关策略时沿用与推理网关相同的默认值。
-	reader := s.store.Reader()
 	gw := BackupGatewayConfigSection{
 		RoutingStrategy:               "lowest_latency",
 		CircuitBreakerThreshold:       3,
@@ -143,6 +147,9 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取账号摘要失败: %w", err)
 	}
+	if err := reader.Commit(); err != nil {
+		return RedactedBackupSnapshot{}, err
+	}
 
 	s.writeAudit(ctx, actor, "system.backup_exported", "system_backup", "ok",
 		fmt.Sprintf("导出脱敏系统配置快照（策略预设 %d 套，工作台书签 %d 条，自定义配方 %d 条，脱敏账号摘要 %d 条）",
@@ -154,7 +161,7 @@ func invalidBackupJSONWarning(section, id, field string) string {
 	return fmt.Sprintf("已跳过%s %q，%s字段的 JSON 无法解析。", section, id, field)
 }
 
-func readBackupItems[T any](ctx context.Context, reader *sql.DB, warnings *[]string, query string, scan func(*sql.Rows, *T) (string, error)) ([]T, error) {
+func readBackupItems[T any](ctx context.Context, reader *sql.Tx, warnings *[]string, query string, scan func(*sql.Rows, *T) (string, error)) ([]T, error) {
 	rows, err := reader.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err

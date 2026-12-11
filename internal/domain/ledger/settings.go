@@ -22,6 +22,10 @@ const (
 
 // GetSettings 读取系统设置并保证所有敏感代理与告警 Webhook 字段仅在视图层输出脱敏掩码。
 func (s *Service) GetSettings(ctx context.Context) (SystemSettingsOut, error) {
+	return s.readSettings(ctx, s.store.Reader())
+}
+
+func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (SystemSettingsOut, error) {
 	out := SystemSettingsOut{
 		SiteTitle:                       "星穹算力台",
 		PrivacyMaskDefault:              false,
@@ -34,7 +38,7 @@ func (s *Service) GetSettings(ctx context.Context) (SystemSettingsOut, error) {
 		out.BillingReconcileIntervalSeconds = 900
 	}
 
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT key, value_json, updated_at FROM system_settings`)
+	rows, err := reader.QueryContext(ctx, `SELECT key, value_json, updated_at FROM system_settings`)
 	if err != nil {
 		return SystemSettingsOut{}, fmt.Errorf("读取系统设置失败: %w", err)
 	}

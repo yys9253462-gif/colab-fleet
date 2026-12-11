@@ -334,7 +334,7 @@ func confirmedAssignment(ctx context.Context, cli *colab.Client, token, endpoint
 }
 
 func (b *colabRuntimeBridge) probeColabTelemetryQuick(ctx context.Context, opts colab.TunnelConnectOptions) *pool.TelemetrySnapshot {
-	return b.convertTelemetry(opts.NodeID, b.readColabTelemetry(ctx, opts))
+	return poolTelemetry(b.readColabTelemetry(ctx, opts))
 }
 
 func (b *colabRuntimeBridge) readColabTelemetry(ctx context.Context, opts colab.TunnelConnectOptions) *colab.NodeTelemetry {
@@ -372,15 +372,12 @@ func (b *colabRuntimeBridge) probeSSHNodeTelemetry(ctx context.Context, nodeID s
 	if res == nil {
 		return nil, nil
 	}
-	return b.convertTelemetry(nodeID, colab.ParseTelemetryProbeOutput(res.Stdout)), nil
+	return poolTelemetry(colab.ParseTelemetryProbeOutput(res.Stdout)), nil
 }
 
-func (b *colabRuntimeBridge) convertTelemetry(nodeID string, raw *colab.NodeTelemetry) *pool.TelemetrySnapshot {
+func poolTelemetry(raw *colab.NodeTelemetry) *pool.TelemetrySnapshot {
 	if raw == nil {
 		return nil
-	}
-	if raw.VRAMTotalGB > 0 && raw.GPUTemperatureC != nil {
-		b.emitNodeTemperature(nodeID, *raw.GPUTemperatureC)
 	}
 	return &pool.TelemetrySnapshot{
 		VRAMTotalGB:     raw.VRAMTotalGB,

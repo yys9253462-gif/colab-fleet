@@ -269,8 +269,13 @@ func TestColabRuntimeBridgeDirectSSHExecForwardAndKeepAlive(t *testing.T) {
 	mu.Lock()
 	tempCount := len(gotTemps)
 	mu.Unlock()
-	if tempCount < 2 {
-		t.Fatalf("预期 ExecNodeCommand 与 PingKeepAlive 共触发至少 2 次温度同步，实际 %d", tempCount)
+	if tempCount != 1 {
+		t.Fatalf("配方探针应上报一次温度，心跳采样须等回执确认后再发布，实际回调 %d 次", tempCount)
+	}
+	poolSvc := pool.NewService(store, vault, nil, nil, core.ModeLive, bridge)
+	hb, err := poolSvc.HeartbeatNode(ctx, "node-ssh-e2e", "test")
+	if err != nil || !hb.OK || hb.GPUTemperatureC == nil || *hb.GPUTemperatureC != 62 {
+		t.Fatalf("节点心跳未保存已确认的 SSH 温度：%v", err)
 	}
 
 	// 7. 反向验证：篡改 SSH 口令为错误密文后 PingKeepAlive 必须返回 Alive=false 且携带报错信息

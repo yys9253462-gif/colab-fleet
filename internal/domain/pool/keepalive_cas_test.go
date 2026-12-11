@@ -40,6 +40,9 @@ func TestOlderHeartbeatCannotStopNewerConfirmedRuntime(t *testing.T) {
 	if err != nil || result.SessionGone || result.OK {
 		t.Fatal("outdated absence was applied")
 	}
+	if result.KeepAliveCount != 1 {
+		t.Fatalf("迟到回收回执应反映最近成功心跳，实得 %d", result.KeepAliveCount)
+	}
 	n, err := env.svc.GetNode(ctx, "node")
 	if err != nil || n.Status != "running" || n.VerifiedStopped || !n.KeepAliveEnabled || n.KeepAliveCount != 1 {
 		t.Fatal("newer heartbeat changed")

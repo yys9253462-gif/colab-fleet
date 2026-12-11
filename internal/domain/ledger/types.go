@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
@@ -50,22 +51,22 @@ type GPUSpendStat struct {
 
 // LedgerSummaryOut 汇总今日已耗、近 30 天每日曲线、总消耗与 live/simulation 双口径对照。
 type LedgerSummaryOut struct {
-	Mode                  string             `json:"mode" doc:"当前统计主口径：live 或 simulation"`
-	Days                  int                `json:"days" doc:"每日曲线窗口天数（默认 30）"`
-	TodayConsumedCU       float64            `json:"today_consumed_cu" doc:"今日（UTC）当前口径累计已耗计算单元"`
-	WindowConsumedCU      float64            `json:"window_consumed_cu" doc:"近 N 天窗口内当前口径累计消耗"`
-	TotalConsumedCU       float64            `json:"total_consumed_cu" doc:"当前口径历史总消耗计算单元"`
+	Mode                    string             `json:"mode" doc:"当前统计主口径：live 或 simulation"`
+	Days                    int                `json:"days" doc:"每日曲线窗口天数（默认 30）"`
+	TodayConsumedCU         float64            `json:"today_consumed_cu" doc:"今日（UTC）当前口径累计已耗计算单元"`
+	WindowConsumedCU        float64            `json:"window_consumed_cu" doc:"近 N 天窗口内当前口径累计消耗"`
+	TotalConsumedCU         float64            `json:"total_consumed_cu" doc:"当前口径历史总消耗计算单元"`
 	LiveTotalCU             float64            `json:"live_total_cu" doc:"真实云端（live）历史总消耗（严格独立口径）"`
 	SimulationTotalCU       float64            `json:"simulation_total_cu" doc:"仿真演练（simulation）历史总消耗（严格独立口径）"`
 	TotalCUBalance          float64            `json:"total_cu_balance" doc:"全池非禁用已知余额账号剩余总计算单元（与 /api/accounts 的 total_cu_balance 同源一致）"`
 	TotalCURemaining        float64            `json:"total_cu_remaining" doc:"全池剩余计算单元（与 total_cu_balance 同源同值）"`
 	DispatchableCURemaining float64            `json:"dispatchable_cu_remaining" doc:"可调度健康算力号剩余计算单元（与 /api/accounts 的 usable_cu_balance 同源一致）"`
 	ActiveBurnRatePerHour   float64            `json:"active_burn_rate_per_hour" doc:"当前口径活跃计费显卡每小时燃烧速率"`
-	EstimatedRunwayHours  *float64           `json:"estimated_runway_hours,omitempty" doc:"按当前燃烧率预计剩余续航小时数"`
-	DailyCurve            []DailyCurvePoint  `json:"daily_curve" doc:"连续近 N 天每日算力消耗曲线（空日补零）"`
-	ByAccount             []AccountSpendStat `json:"by_account" doc:"按账号消耗分布"`
-	ByGPU                 []GPUSpendStat     `json:"by_gpu" doc:"按显卡档位消耗分布"`
-	CheckedAt             string             `json:"checked_at" doc:"统计生成时间"`
+	EstimatedRunwayHours    *float64           `json:"estimated_runway_hours,omitempty" doc:"按当前燃烧率预计剩余续航小时数"`
+	DailyCurve              []DailyCurvePoint  `json:"daily_curve" doc:"连续近 N 天每日算力消耗曲线（空日补零）"`
+	ByAccount               []AccountSpendStat `json:"by_account" doc:"按账号消耗分布"`
+	ByGPU                   []GPUSpendStat     `json:"by_gpu" doc:"按显卡档位消耗分布"`
+	CheckedAt               string             `json:"checked_at" doc:"统计生成时间"`
 }
 
 // LedgerRecordOut 单条算力消耗账单流水。
@@ -93,6 +94,25 @@ type AuditLogOut struct {
 	Detail    string         `json:"detail" doc:"中文详情说明"`
 	Metadata  map[string]any `json:"metadata" doc:"结构化扩展元数据"`
 	CreatedAt string         `json:"created_at" doc:"发生时间"`
+}
+
+// AuditExportItem 保留脱敏审计文件公开的六个字段。
+type AuditExportItem struct {
+	CreatedAt string `json:"created_at" doc:"发生时间"`
+	Actor     string `json:"actor" doc:"操作者"`
+	Action    string `json:"action" doc:"动作标识"`
+	Resource  string `json:"resource" doc:"目标资源"`
+	Status    string `json:"status" doc:"执行结果状态"`
+	Detail    string `json:"detail" doc:"中文详情说明"`
+}
+
+// AuditExportOut 是单次导出的审计快照。
+type AuditExportOut struct {
+	ExportedAt time.Time         `json:"exported_at" doc:"生成文件的 UTC 时间"`
+	WindowDays int               `json:"window_days" doc:"筛选的 UTC 自然日天数，0 表示全部历史"`
+	Total      int               `json:"total" doc:"满足筛选条件的总记录数"`
+	Sanitized  bool              `json:"sanitized" doc:"已排除审计编号和扩展元数据"`
+	Items      []AuditExportItem `json:"items" nullable:"false" doc:"按时间倒序导出的审计明细，最多一万条"`
 }
 
 // WebhookItem 描述脱敏后的告警通知通道（绝不含密钥明文）。

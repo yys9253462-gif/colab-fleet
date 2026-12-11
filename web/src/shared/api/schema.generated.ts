@@ -868,6 +868,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/ledger/audit/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 按当前筛选导出最多一万条脱敏审计记录 */
+        get: operations["export-ledger-audit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/ledger/records": {
         parameters: {
             query?: never;
@@ -2388,6 +2405,41 @@ export interface components {
         };
         AudioOutBody: {
             audio_b64: string;
+        };
+        AuditExportItem: {
+            /** @description 动作标识 */
+            action: string;
+            /** @description 操作者 */
+            actor: string;
+            /** @description 发生时间 */
+            created_at: string;
+            /** @description 中文详情说明 */
+            detail: string;
+            /** @description 目标资源 */
+            resource: string;
+            /** @description 执行结果状态 */
+            status: string;
+        };
+        AuditExportOut: {
+            /**
+             * Format: date-time
+             * @description 生成文件的 UTC 时间
+             */
+            exported_at: string;
+            /** @description 按时间倒序导出的审计明细，最多一万条 */
+            items: components["schemas"]["AuditExportItem"][];
+            /** @description 已排除审计编号和扩展元数据 */
+            sanitized: boolean;
+            /**
+             * Format: int64
+             * @description 满足筛选条件的总记录数
+             */
+            total: number;
+            /**
+             * Format: int64
+             * @description 筛选的 UTC 自然日天数，0 表示全部历史
+             */
+            window_days: number;
         };
         AuditLogOut: {
             /** @description 动作标识 */
@@ -8027,6 +8079,65 @@ export interface operations {
             };
             /** @description Error */
             default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "export-ledger-audit": {
+        parameters: {
+            query?: {
+                /** @description 按审计动作标识过滤 */
+                action?: string;
+                /** @description 按操作者过滤 */
+                actor?: string;
+                /** @description 按状态过滤 */
+                status?: string;
+                /** @description 按最近 N 天筛选 */
+                days?: number;
+            };
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditExportOut"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

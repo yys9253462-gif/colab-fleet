@@ -77,14 +77,17 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return out, nil
 	})
 
-	type auditInput struct {
+	type AuditQuery struct {
 		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		Action        string `query:"action" doc:"按审计动作标识过滤"`
 		Actor         string `query:"actor" doc:"按操作者过滤"`
 		Status        string `query:"status" doc:"按状态过滤"`
 		Days          int    `query:"days" minimum:"0" maximum:"365" doc:"按最近 N 天筛选"`
-		Limit         int    `query:"limit" default:"50" minimum:"1" maximum:"200" doc:"分页条数"`
-		Offset        int    `query:"offset" default:"0" minimum:"0" maximum:"100000" doc:"分页偏移量"`
+	}
+	type auditInput struct {
+		AuditQuery
+		Limit  int `query:"limit" default:"50" minimum:"1" maximum:"200" doc:"分页条数"`
+		Offset int `query:"offset" default:"0" minimum:"0" maximum:"100000" doc:"分页偏移量"`
 	}
 	type auditOutput struct {
 		Body struct {
@@ -110,6 +113,27 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		out.Body.Items = items
 		out.Body.Total = total
 		return out, nil
+	})
+
+	type auditExportOutput struct {
+		Body AuditExportOut
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "export-ledger-audit",
+		Method:      http.MethodGet,
+		Path:        "/api/ledger/audit/export",
+		Summary:     "按当前筛选导出最多一万条脱敏审计记录",
+		Tags:        []string{"账单与系统治理"},
+		Errors:      []int{http.StatusUnauthorized, http.StatusInternalServerError},
+	}, func(ctx context.Context, input *AuditQuery) (*auditExportOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		out, err := svc.ExportAuditLogs(ctx, input.Action, input.Actor, input.Status, input.Days)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("导出审计日志失败")
+		}
+		return &auditExportOutput{Body: out}, nil
 	})
 
 	type authHeaderInput struct {
@@ -320,6 +344,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 }
 
 // MountCSVExport 在 chi 路由器上挂载带 UTF-8 BOM 的算力账单 CSV 附件导出端点 GET /api/ledger/export.csv。
+// X-Nexus-Exported-Rows 和 X-Nexus-Matched-Rows 分别表示 CSV 数据行数和同一快照下的匹配总数。
 func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 	r.Get("/api/ledger/export.csv", func(w http.ResponseWriter, req *http.Request) {
 		if authSvc == nil {
@@ -344,7 +369,7 @@ func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 				days = v
 			}
 		}
-		csvBytes, filename, expErr := svc.ExportRecordsCSV(
+		export, expErr := svc.exportRecordsCSV(
 			req.Context(),
 			q.Get("mode"),
 			q.Get("account_id"),
@@ -358,11 +383,13 @@ func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, export.filename))
+		w.Header().Set("X-Nexus-Exported-Rows", strconv.Itoa(export.exported))
+		w.Header().Set("X-Nexus-Matched-Rows", strconv.Itoa(export.matched))
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(csvBytes)
+		_, _ = w.Write(export.body)
 	})
 }
 

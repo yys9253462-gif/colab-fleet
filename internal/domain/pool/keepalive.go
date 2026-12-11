@@ -140,7 +140,8 @@ func (s *Service) RunKeepAliveTick(ctx context.Context) (int, error) {
 		ctx,
 		`SELECT id, name, account_id, colab_endpoint, cli_session_name,
 		        keep_alive_interval_seconds, keep_alive_count,
-		        COALESCE(last_keep_alive_at, CASE WHEN zero_cu_t4=1 THEN created_at ELSE last_heartbeat_at END, created_at), mode
+		        COALESCE(last_keep_alive_at, CASE WHEN zero_cu_t4=1 THEN created_at ELSE last_heartbeat_at END, created_at), mode,
+		        COALESCE(heartbeat_failed_at,'')
 		 FROM pool_nodes
 		 WHERE mode = ? AND source_type IN ('colab', 'ssh')
 		   AND status IN ('running', 'warm') AND keep_alive_enabled = 1`,
@@ -150,14 +151,14 @@ func (s *Service) RunKeepAliveTick(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	type dueCandidate struct {
-		id, name, accountID, colabEp, cliSess, lastAt, mode string
-		intervalSec, count                                  int
+		id, name, accountID, colabEp, cliSess, lastAt, mode, failedAt string
+		intervalSec, count                                            int
 	}
 	var due []dueCandidate
 	for rows.Next() {
 		var c dueCandidate
 		var accID, ep, sess *string
-		if scanErr := rows.Scan(&c.id, &c.name, &accID, &ep, &sess, &c.intervalSec, &c.count, &c.lastAt, &c.mode); scanErr != nil {
+		if scanErr := rows.Scan(&c.id, &c.name, &accID, &ep, &sess, &c.intervalSec, &c.count, &c.lastAt, &c.mode, &c.failedAt); scanErr != nil {
 			_ = rows.Close()
 			return 0, scanErr
 		}
@@ -172,7 +173,7 @@ func (s *Service) RunKeepAliveTick(ctx context.Context) (int, error) {
 				continue
 			}
 		}
-		if s.isKeepAliveCoolingDown(c.id, c.intervalSec, now) {
+		if failed, ok := parseISOUTC(c.failedAt); ok && now.Sub(failed) < min(time.Duration(c.intervalSec)*time.Second, 5*time.Minute) {
 			continue
 		}
 		due = append(due, c)
@@ -264,35 +265,6 @@ func (s *Service) resolveDefaultKeepAliveInterval(ctx context.Context) int {
 	return DefaultKeepAliveIntervalSec
 }
 
-func (s *Service) isKeepAliveCoolingDown(nodeID string, intervalSec int, now time.Time) bool {
-	s.mu.RLock()
-	lastFail, exists := s.keepAliveFailAt[nodeID]
-	s.mu.RUnlock()
-	if !exists {
-		return false
-	}
-	backoff := time.Duration(intervalSec) * time.Second
-	if backoff > 5*time.Minute {
-		backoff = 5 * time.Minute
-	}
-	return now.Sub(lastFail) < backoff
-}
-
-func (s *Service) markKeepAliveFailed(nodeID string, now time.Time) {
-	s.mu.Lock()
-	if len(s.keepAliveFailAt) >= 512 {
-		clear(s.keepAliveFailAt)
-	}
-	s.keepAliveFailAt[nodeID] = now
-	s.mu.Unlock()
-}
-
-func (s *Service) clearKeepAliveFailure(nodeID string) {
-	s.mu.Lock()
-	delete(s.keepAliveFailAt, nodeID)
-	s.mu.Unlock()
-}
-
 func (s *Service) executeKeepAliveForNode(
 	ctx context.Context,
 	nodeID, nodeName, accountID, colabEp, cliSess, mode string,
@@ -303,14 +275,20 @@ func (s *Service) executeKeepAliveForNode(
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 
 	var sourceType string
-	var revision int64
+	var presence, ticket int64
 	var zeroCUT4 bool
-	if err := s.store.Reader().QueryRowContext(ctx, `SELECT source_type, colab_presence_revision, zero_cu_t4 FROM pool_nodes WHERE id=? AND mode=?
-		AND (NOT ? OR keep_alive_enabled=1)
-		AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`,
-		nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &revision, &zeroCUT4); err != nil {
+	// 数据库签发顺序在不同服务和同一秒内也唯一；网络探测不持有事务或锁。
+	if err := db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE pool_nodes SET heartbeat_revision=heartbeat_revision+1
+			WHERE id=? AND mode=? AND (NOT ? OR keep_alive_enabled=1)
+			AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
+			RETURNING source_type, colab_presence_revision, heartbeat_revision, zero_cu_t4, keep_alive_count`,
+			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &zeroCUT4, &prevCount)
+	}); err != nil {
 		return heartbeatSaveFailure(nodeID, prevCount, err)
 	}
+	// 每个成功心跳将 presence 与计数各加一。两者之差变化表示另外的账号同步已经确认会话。
+	externalAtStart := presence - int64(prevCount)
 	sessionOnly := automatic && zeroCUT4 && mode == string(core.ModeLive)
 	res, err := s.operator.PingKeepAlive(ctx, KeepAliveRequest{
 		CheckCLISessionOnly: sessionOnly,
@@ -327,27 +305,27 @@ func (s *Service) executeKeepAliveForNode(
 
 	// 场景 A：云端明确确认会话已终止回收 → 自动置 stopped + 关闭保活 + 级联下线关联推理部署 + 广播告警。
 	if res.SessionGone {
-		s.clearKeepAliveFailure(nodeID)
 		saveErr := db.RunWithRetry(ctx, 5, func() error {
 			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 			if txErr != nil {
 				return txErr
 			}
 			defer tx.Rollback()
-			row, execErr := tx.ExecContext(
+			err := tx.QueryRowContext(
 				ctx,
 				`UPDATE pool_nodes
 				 SET status = 'stopped', keep_alive_enabled = 0, verified_stopped = 1,
 				     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
-				     last_keep_alive_error = '云端会话已终止回收', updated_at = ?
+				     last_keep_alive_error = '云端会话已终止回收', heartbeat_failed_at=NULL, gpu_temperature_c=NULL, updated_at = ?
 				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=?
-				   AND status IN ('running','warm') AND colab_presence_revision=?`,
-				nowISO, nodeID, mode, accountID, colabEp, revision,
-			)
-			if execErr != nil {
-				return execErr
+				   AND status IN ('running','warm') AND heartbeat_revision=? AND colab_presence_revision-keep_alive_count=?
+				 RETURNING keep_alive_count`,
+				nowISO, nodeID, mode, accountID, colabEp, ticket, externalAtStart,
+			).Scan(&prevCount)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errHeartbeatNotApplied
 			}
-			if err := heartbeatRowChanged(row); err != nil {
+			if err != nil {
 				return err
 			}
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, nodeID, "云端会话已终止回收", nowISO); err != nil {
@@ -361,6 +339,11 @@ func (s *Service) executeKeepAliveForNode(
 			return tx.Commit()
 		})
 		if saveErr != nil {
+			if errors.Is(saveErr, errHeartbeatNotApplied) {
+				if readErr := s.store.Reader().QueryRowContext(ctx, "SELECT keep_alive_count FROM pool_nodes WHERE id=?", nodeID).Scan(&prevCount); readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
+					saveErr = readErr
+				}
+			}
 			return heartbeatSaveFailure(nodeID, prevCount, saveErr)
 		}
 		s.publishPoolEvent(ctx, map[string]any{
@@ -387,16 +370,20 @@ func (s *Service) executeKeepAliveForNode(
 		if safeErr == "" {
 			safeErr = "保活探测瞬时超时，将在退避后自动重试"
 		}
-		s.markKeepAliveFailed(nodeID, now)
-		_ = db.RunWithRetry(ctx, 3, func() error {
-			_, execErr := s.store.SQL.ExecContext(
-				ctx,
-				`UPDATE pool_nodes SET last_keep_alive_error = ?, updated_at = ? WHERE id = ? AND mode=?
-				 AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm') AND colab_presence_revision=?`,
-				safeErr, nowISO, nodeID, mode, accountID, colabEp, revision,
-			)
-			return execErr
+		saveErr := db.RunWithRetry(ctx, 3, func() error {
+			err := s.store.SQL.QueryRowContext(ctx, `UPDATE pool_nodes
+				SET last_keep_alive_error=?, heartbeat_result_revision=?, heartbeat_failed_at=?, updated_at=?
+				WHERE id=? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
+				AND colab_presence_revision-keep_alive_count=? AND heartbeat_result_revision<? RETURNING keep_alive_count`,
+				safeErr, ticket, nowISO, nowISO, nodeID, mode, accountID, colabEp, externalAtStart, ticket).Scan(&prevCount)
+			if errors.Is(err, sql.ErrNoRows) {
+				return s.store.Reader().QueryRowContext(ctx, "SELECT keep_alive_count FROM pool_nodes WHERE id=?", nodeID).Scan(&prevCount)
+			}
+			return err
 		})
+		if saveErr != nil {
+			return heartbeatSaveFailure(nodeID, prevCount, saveErr)
+		}
 		aliveOnFailure := sourceType != "ssh"
 		msg := fmt.Sprintf("节点「%s」本次心跳探测失败：%s", nodeName, safeErr)
 		if sourceType == "ssh" {
@@ -413,124 +400,121 @@ func (s *Service) executeKeepAliveForNode(
 	}
 
 	// 场景 C：保活成功 → 无论有无 Telemetry 均强制落库刷新后的 proxy_url / proxy_token_encrypted / proxy_token_expires_at（BUG-V2-03）。
-	s.clearKeepAliveFailure(nodeID)
 	encProxyToken := ""
 	if res.ProxyToken != "" && s.vault != nil {
-		if enc, encErr := s.vault.Encrypt(res.ProxyToken); encErr == nil {
-			encProxyToken = enc
+		enc, err := s.vault.Encrypt(res.ProxyToken)
+		if err != nil {
+			return heartbeatSaveFailure(nodeID, prevCount, err)
 		}
+		encProxyToken = enc
 	}
-	if res.Telemetry != nil && res.Telemetry.VRAMTotalGB > 0 && res.Telemetry.GPUTemperatureC != nil {
-		s.SetNodeTemperature(nodeID, *res.Telemetry.GPUTemperatureC)
-	}
-	nextCount := prevCount + 1
-	var saved TelemetrySnapshot
 
+	hb := HeartbeatResult{NodeID: nodeID}
 	saveErr := db.RunWithRetry(ctx, 5, func() error {
-		const returningReadings = " RETURNING vram_total_gb, vram_used_gb, gpu_util_percent, disk_total_gb, disk_used_gb"
-		var row *sql.Row
-		if res.Telemetry != nil {
-			// df 可以单独成功。缺少 GPU 总量时用 NULL 保留库中的 GPU 观测，完整采样的零值照常保存。
-			var gpuTotal, gpuUsed, gpuUtil any
-			if total := RoundFloat(res.Telemetry.VRAMTotalGB, 2); total > 0 {
-				gpuTotal = total
-				gpuUsed = min(RoundFloat(res.Telemetry.VRAMUsedGB, 2), total)
-				gpuUtil = RoundFloat(res.Telemetry.GPUUtilPercent, 1)
-			}
-			diskTot := RoundFloat(res.Telemetry.DiskTotalGB, 2)
-			diskUsed := RoundFloat(res.Telemetry.DiskUsedGB, 2)
-			var diskTotalValue any
-			if diskTot > 0 {
-				diskTotalValue = diskTot
-				diskUsed = min(diskUsed, diskTot)
-			}
-			row = s.store.SQL.QueryRowContext(
-				ctx,
-				`UPDATE pool_nodes
-				 SET keep_alive_count = ?, last_keep_alive_at = ?, last_heartbeat_at = ?,
-				     last_keep_alive_error = NULL, idle_seconds = 0,
-				     vram_total_gb = COALESCE(?, vram_total_gb),
-				     vram_used_gb = COALESCE(?, vram_used_gb),
-				     gpu_util_percent = COALESCE(?, gpu_util_percent),
-				     vram_used_observed = vram_used_observed OR ?,
-				     gpu_util_observed = gpu_util_observed OR ?,
-				     disk_total_gb = COALESCE(?, disk_total_gb),
-				     disk_used_gb = CASE
-				       WHEN ? THEN ?
-				       WHEN ? THEN CASE WHEN disk_total_gb > 0 AND disk_total_gb < ? THEN disk_total_gb ELSE ? END
-				       ELSE disk_used_gb
-				     END,
-				     proxy_url = CASE WHEN ? <> '' THEN ? ELSE proxy_url END,
-				     proxy_token_encrypted = CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
-				     proxy_token_expires_at = CASE WHEN ? <> '' THEN ? ELSE proxy_token_expires_at END,
-				     updated_at = ?,colab_presence_revision=colab_presence_revision+1
-				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`+returningReadings,
-				nextCount, nowISO, nowISO,
-				gpuTotal, gpuUsed, gpuUtil,
-				gpuUsed != nil, gpuUtil != nil,
-				diskTotalValue, diskTot > 0, diskUsed,
-				diskUsed > 0, diskUsed, diskUsed,
-				res.ProxyURL, res.ProxyURL,
-				encProxyToken, encProxyToken,
-				res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt,
-				nowISO, nodeID, mode, accountID, colabEp,
-			)
-		} else {
-			row = s.store.SQL.QueryRowContext(
-				ctx,
-				`UPDATE pool_nodes
-				 SET keep_alive_count = ?, last_keep_alive_at = ?, last_heartbeat_at = ?,
-				     last_keep_alive_error = NULL, idle_seconds = CASE WHEN ? THEN idle_seconds ELSE 0 END,
-				     proxy_url = CASE WHEN ? <> '' THEN ? ELSE proxy_url END,
-				     proxy_token_encrypted = CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
-				     proxy_token_expires_at = CASE WHEN ? <> '' THEN ? ELSE proxy_token_expires_at END,
-				     updated_at = ?,colab_presence_revision=colab_presence_revision+1
-				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`+returningReadings,
-				nextCount, nowISO, nowISO, sessionOnly,
-				res.ProxyURL, res.ProxyURL,
-				encProxyToken, encProxyToken,
-				res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt,
-				nowISO, nodeID, mode, accountID, colabEp,
-			)
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
 		}
-		err := row.Scan(&saved.VRAMTotalGB, &saved.VRAMUsedGB, &saved.GPUUtilPercent, &saved.DiskTotalGB, &saved.DiskUsedGB)
+		defer tx.Rollback()
+		var externalPresence, applied int64
+		var times heartbeatTimes
+		err = tx.QueryRowContext(ctx, `UPDATE pool_nodes
+			SET keep_alive_count=keep_alive_count+1, colab_presence_revision=colab_presence_revision+1
+			WHERE id=? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
+			RETURNING keep_alive_count, colab_presence_revision-keep_alive_count, heartbeat_sample_revision,
+				COALESCE(last_keep_alive_at,''), last_heartbeat_at, updated_at`,
+			nodeID, mode, accountID, colabEp).Scan(&hb.KeepAliveCount, &externalPresence, &applied, &times.keepAlive, &times.heartbeat, &times.updated)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errHeartbeatNotApplied
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		// 已确认的迟到成功也计数。采样仅在同一云端状态下按签发序号推进。
+		adopt := ticket > applied && externalPresence == externalAtStart
+		if adopt {
+			times.advance(now)
+			if err := saveHeartbeatSample(ctx, tx, nodeID, ticket, times, sessionOnly, res, encProxyToken); err != nil {
+				return err
+			}
+		}
+		hb.TokenRefreshed = adopt && encProxyToken != ""
+		err = tx.QueryRowContext(ctx, `SELECT last_keep_alive_at, vram_total_gb, vram_used_gb, gpu_util_percent,
+			gpu_temperature_c, disk_total_gb, disk_used_gb FROM pool_nodes WHERE id=?`, nodeID).Scan(
+			&hb.LastKeepAliveAt, &hb.VRAMTotalGB, &hb.VRAMUsedGB, &hb.GPUUtilPercent,
+			&hb.GPUTemperatureC, &hb.DiskTotalGB, &hb.DiskUsedGB)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
-
 	if saveErr != nil {
 		return heartbeatSaveFailure(nodeID, prevCount, saveErr)
 	}
-	hb := HeartbeatResult{
-		OK:              true,
-		Alive:           true,
-		NodeID:          nodeID,
-		TokenRefreshed:  encProxyToken != "",
-		KeepAliveCount:  nextCount,
-		LastKeepAliveAt: &nowISO,
-		Message:         fmt.Sprintf("节点「%s」保活心跳成功（累计 %d 次）", nodeName, nextCount),
-	}
-	hb.VRAMTotalGB = saved.VRAMTotalGB
-	hb.VRAMUsedGB = saved.VRAMUsedGB
-	hb.VRAMPercent = CalcVRAMPercent(saved.VRAMUsedGB, saved.VRAMTotalGB)
-	hb.GPUUtilPercent = saved.GPUUtilPercent
-	hb.GPUTemperatureC = s.getNodeTemperature(nodeID)
-	hb.DiskTotalGB = saved.DiskTotalGB
-	hb.DiskUsedGB = saved.DiskUsedGB
+	hb.OK, hb.Alive = true, true
+	hb.VRAMPercent = CalcVRAMPercent(hb.VRAMUsedGB, hb.VRAMTotalGB)
+	hb.Message = fmt.Sprintf("节点「%s」保活心跳成功（累计 %d 次）", nodeName, hb.KeepAliveCount)
 	return hb
 }
 
-var errHeartbeatNotApplied = errors.New("节点状态已被其他云端观测更新，本次心跳结果未应用")
+type heartbeatTimes struct{ keepAlive, heartbeat, updated string }
 
-func heartbeatRowChanged(row sql.Result) error {
-	n, err := row.RowsAffected()
-	if err == nil && n == 0 {
-		return errHeartbeatNotApplied
+func (times *heartbeatTimes) advance(now time.Time) {
+	// 新心跳沿用秒精度；历史值可能有小数秒、时区偏移或 SQLite 空格分隔符。
+	now = now.UTC().Truncate(time.Second)
+	later := func(stored string) string {
+		if at, ok := parseISOUTC(stored); ok && at.After(now) {
+			return at.Format(time.RFC3339Nano)
+		}
+		return now.Format(time.RFC3339)
 	}
+	times.keepAlive = later(times.keepAlive)
+	times.heartbeat = later(times.heartbeat)
+	times.updated = later(times.updated)
+}
+
+func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket int64, times heartbeatTimes, sessionOnly bool, res KeepAliveResult, encProxyToken string) error {
+	// df 可以单独成功。缺少 GPU 总量时用 NULL 保留已保存的 GPU 观测，完整采样的零值照常写入。
+	var gpuTotal, gpuUsed, gpuUtil, temp, diskTotal any
+	var diskUsed float64
+	if sample := res.Telemetry; sample != nil {
+		if total := RoundFloat(sample.VRAMTotalGB, 2); total > 0 {
+			gpuTotal = total
+			gpuUsed = min(RoundFloat(sample.VRAMUsedGB, 2), total)
+			gpuUtil = RoundFloat(sample.GPUUtilPercent, 1)
+			if sample.GPUTemperatureC != nil {
+				temp = RoundFloat(*sample.GPUTemperatureC, 1)
+			}
+		}
+		diskUsed = RoundFloat(sample.DiskUsedGB, 2)
+		if total := RoundFloat(sample.DiskTotalGB, 2); total > 0 {
+			diskTotal = total
+			diskUsed = min(diskUsed, total)
+		}
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE pool_nodes SET heartbeat_sample_revision=?, last_keep_alive_at=?, last_heartbeat_at=?,
+		last_keep_alive_error=CASE WHEN heartbeat_result_revision<? THEN NULL ELSE last_keep_alive_error END,
+		heartbeat_failed_at=CASE WHEN heartbeat_result_revision<? THEN NULL ELSE heartbeat_failed_at END,
+		updated_at=CASE WHEN heartbeat_result_revision<? THEN ? ELSE updated_at END,
+		heartbeat_result_revision=CASE WHEN heartbeat_result_revision<? THEN ? ELSE heartbeat_result_revision END,
+		idle_seconds=CASE WHEN ? THEN idle_seconds ELSE 0 END,
+		vram_total_gb=COALESCE(?,vram_total_gb), vram_used_gb=COALESCE(?,vram_used_gb),
+		gpu_util_percent=COALESCE(?,gpu_util_percent), gpu_temperature_c=COALESCE(?,gpu_temperature_c),
+		vram_used_observed=vram_used_observed OR ?, gpu_util_observed=gpu_util_observed OR ?,
+		disk_total_gb=COALESCE(?,disk_total_gb),
+		disk_used_gb=CASE WHEN ? THEN ? WHEN ? THEN CASE WHEN disk_total_gb>0 AND disk_total_gb<? THEN disk_total_gb ELSE ? END ELSE disk_used_gb END,
+		proxy_url=CASE WHEN ?<>'' THEN ? ELSE proxy_url END,
+		proxy_token_encrypted=CASE WHEN ?<>'' THEN ? ELSE proxy_token_encrypted END,
+		proxy_token_expires_at=CASE WHEN ?<>'' THEN ? ELSE proxy_token_expires_at END
+		WHERE id=?`, ticket, times.keepAlive, times.heartbeat,
+		ticket, ticket, ticket, times.updated, ticket, ticket, sessionOnly && res.Telemetry == nil,
+		gpuTotal, gpuUsed, gpuUtil, temp, gpuUsed != nil, gpuUtil != nil,
+		diskTotal, diskTotal != nil, diskUsed, diskUsed > 0, diskUsed, diskUsed,
+		res.ProxyURL, res.ProxyURL, encProxyToken, encProxyToken, res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt, nodeID)
 	return err
 }
+
+var errHeartbeatNotApplied = errors.New("节点状态已被其他云端观测更新，本次心跳结果未应用")
 
 func heartbeatSaveFailure(nodeID string, count int, err error) HeartbeatResult {
 	message := "心跳结果未保存：" + SanitizeLogError(err.Error(), 200)

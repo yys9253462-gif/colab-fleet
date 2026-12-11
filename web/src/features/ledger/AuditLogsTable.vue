@@ -48,9 +48,9 @@ const props = defineProps<{
 const pageSize = ref<number>(15);
 const page = ref(1);
 const jumpPageInput = ref("");
-const actionFilter = ref("");
-const debouncedAction = ref("");
-const statusFilter = ref("");
+const actionFilter = defineModel<string>("actionFilter", { default: "" });
+const debouncedAction = ref(actionFilter.value.trim());
+const statusFilter = defineModel<string>("statusFilter", { default: "" });
 const expandedRowId = ref<string | null>(null);
 const sectionRef = ref<HTMLElement | null>(null);
 

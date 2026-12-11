@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, shallowRef } from "vue";
 import { useRouter } from "vue-router";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { AlertTriangle, ArchiveRestore, ArrowRight, CheckCircle2, Download, FileJson, ShieldCheck, ShieldOff, Trash2, Upload } from "lucide-vue-next";
@@ -45,12 +45,15 @@ const exportedSnapshot = ref<RedactedBackupSnapshot | null>(null);
 const importRawText = ref("");
 const importFileName = ref("");
 const isDraggingFile = ref(false);
-const parsedSnapshot = ref<RedactedBackupSnapshot | null>(null);
+const parsedSnapshot = shallowRef<RedactedBackupSnapshot | null>(null);
 const parseError = ref("");
 const sensitiveWarning = ref("");
-const restoreConfirmOpen = ref(false);
+type RestoreSelection = { snapshot: RedactedBackupSnapshot; filename: string };
+const restoreSelection = shallowRef<RestoreSelection | null>(null);
 const lastRestoreResult = ref<BackupRestoreResult | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
+const readingFile = ref(false);
+let activeReader: FileReader | null = null;
 
 const exportMutation = useMutation({
   mutationFn: () => apiFetch<RedactedBackupSnapshot>("/api/system/backup"),
@@ -72,15 +75,17 @@ const exportMutation = useMutation({
 });
 
 const restoreMutation = useMutation({
-  mutationFn: (snapshot: RedactedBackupSnapshot) =>
+  mutationFn: (selection: RestoreSelection) =>
     apiFetch<BackupRestoreResult>("/api/system/backup", {
       method: "POST",
-      body: snapshot
+      body: selection.snapshot
     }),
-  onSuccess: (res) => {
-    lastRestoreResult.value = res;
-    restoreConfirmOpen.value = false;
-    ui.notify("success", res.message || "脱敏配置快照已原子恢复");
+  onSuccess: (res, selection) => {
+    if (restoreSelection.value === selection) {
+      lastRestoreResult.value = res;
+      restoreSelection.value = null;
+      ui.notify("success", res.message || "脱敏配置快照已原子恢复");
+    }
     // 完整失效所有受恢复影响的查询缓存，根治切回抢卡/配方广场/工作台看到过期旧数据问题
     void queryClient.invalidateQueries({ queryKey: ["system-settings"] });
     void queryClient.invalidateQueries({ queryKey: ["settings-gateway-config"] });
@@ -91,7 +96,8 @@ const restoreMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: ["accounts-summary"] });
     void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
   },
-  onError: (err) => {
+  onError: (err, selection) => {
+    if (restoreSelection.value !== selection) return;
     ui.notify(
       "error",
       "恢复配置快照失败",
@@ -100,18 +106,15 @@ const restoreMutation = useMutation({
   }
 });
 
-function validateBackupText(raw: string): RedactedBackupSnapshot | null {
+function validateBackupText(raw: string): void {
   parseError.value = "";
   sensitiveWarning.value = "";
+  parsedSnapshot.value = null;
   const clean = raw.trim();
-  if (!clean) {
-    parsedSnapshot.value = null;
-    return null;
-  }
+  if (!clean) return;
   if (new Blob([clean]).size > MAX_IMPORT_BYTES) {
     parseError.value = "导入文本体积超过 2MB 上限，请确认选择了正确的脱敏配置快照文件。";
-    parsedSnapshot.value = null;
-    return null;
+    return;
   }
   if (SENSITIVE_FIELD_RE.test(clean)) {
     sensitiveWarning.value =
@@ -121,39 +124,51 @@ function validateBackupText(raw: string): RedactedBackupSnapshot | null {
     const obj = JSON.parse(clean) as Partial<RedactedBackupSnapshot>;
     if (!obj || typeof obj !== "object" || !obj.schema_version) {
       parseError.value = "快照缺少版本号字段（schema_version），请确认选择了星穹算力台导出的备份文件。";
-      parsedSnapshot.value = null;
-      return null;
+      return;
     }
     if (obj.redacted !== true) {
       parseError.value =
         "安全拦截：该文件未显式标注脱敏标记（redacted: true），为防止明文凭据意外导入，仅接受系统导出的合规脱敏快照。";
-      parsedSnapshot.value = null;
-      return null;
+      return;
     }
     parsedSnapshot.value = obj as RedactedBackupSnapshot;
-    return parsedSnapshot.value;
   } catch {
     parseError.value = "配置文本不是合法的 JSON 格式，请检查是否完整复制。";
-    parsedSnapshot.value = null;
-    return null;
   }
 }
 
 function loadBackupFile(file: File): void {
+  clearImportDraft();
+  importFileName.value = file.name;
   if (file.size > MAX_IMPORT_BYTES) {
     parseError.value = `所选文件大小 ${(file.size / 1024 / 1024).toFixed(2)} MB，超过 2MB 安全上限，已拦截读取。`;
-    parsedSnapshot.value = null;
     ui.notify("error", "备份文件体积超限", "脱敏配置快照通常不超过 2MB，请检查是否误选了数据库文件");
     return;
   }
-  importFileName.value = file.name;
   const reader = new FileReader();
+  activeReader = reader;
+  readingFile.value = true;
   reader.onload = () => {
+    if (activeReader !== reader) return;
+    activeReader = null;
+    readingFile.value = false;
     const text = String(reader.result || "");
     importRawText.value = text;
     validateBackupText(text);
   };
-  reader.readAsText(file, "utf-8");
+  function readFailed() {
+    if (activeReader !== reader) return;
+    activeReader = null;
+    readingFile.value = false;
+    parseError.value = "无法读取所选备份文件，请重新选择文件或直接粘贴快照 JSON。";
+  }
+  reader.onerror = readFailed;
+  reader.onabort = readFailed;
+  try {
+    reader.readAsText(file, "utf-8");
+  } catch {
+    readFailed();
+  }
 }
 
 function handleFileSelect(ev: Event): void {
@@ -171,6 +186,12 @@ function handleDropFile(ev: DragEvent): void {
 }
 
 function clearImportDraft(): void {
+  const reader = activeReader;
+  activeReader = null;
+  readingFile.value = false;
+  if (reader?.readyState === FileReader.LOADING) reader.abort();
+  restoreSelection.value = null;
+  lastRestoreResult.value = null;
   importRawText.value = "";
   importFileName.value = "";
   parsedSnapshot.value = null;
@@ -178,19 +199,26 @@ function clearImportDraft(): void {
   sensitiveWarning.value = "";
 }
 
+onBeforeUnmount(clearImportDraft);
+
+function editImportText(event: Event): void {
+  const text = (event.target as HTMLTextAreaElement).value;
+  clearImportDraft();
+  importRawText.value = text;
+  validateBackupText(text);
+}
+
 function requestRestore(): void {
-  const snap = validateBackupText(importRawText.value);
-  if (!snap) {
-    ui.notify("error", "无法发起恢复", parseError.value || "请先选择或粘贴有效的脱敏备份文件");
-    return;
-  }
-  restoreConfirmOpen.value = true;
+  if (readingFile.value || !parsedSnapshot.value || parseError.value || restoreMutation.isPending.value) return;
+  restoreSelection.value = { snapshot: parsedSnapshot.value, filename: importFileName.value };
 }
 
 const restorePreviewBullets = computed(() => {
-  const snap = parsedSnapshot.value;
-  if (!snap) return [];
+  const selection = restoreSelection.value;
+  if (!selection) return [];
+  const snap = selection.snapshot;
   const list = [
+    selection.filename ? `所选文件「${selection.filename}」` : "来源为粘贴的快照文本",
     `快照版本：${snap.schema_version}（导出于 ${formatDateTime(snap.exported_at)} · 已脱敏认证）`,
     `自定义模型配方：${snap.custom_recipes?.length ?? 0} 款（内置官方配方自动跳过保护）`,
     `抢卡策略预设：${snap.racer_presets?.length ?? 0} 条`,
@@ -316,7 +344,7 @@ const restoreWarnings = computed(() => {
               @change="handleFileSelect"
             />
             <button
-              v-if="importRawText.trim()"
+              v-if="importRawText || importFileName"
               type="button"
               class="nexus-btn-secondary py-1.5"
               @click="clearImportDraft"
@@ -340,11 +368,11 @@ const restoreWarnings = computed(() => {
           :class="isDraggingFile ? 'border-sky-500 bg-sky-500/10' : 'border-nexus-border-strong/60 bg-nexus-elevated/35'"
         >
           <textarea
-            v-model="importRawText"
+            :value="importRawText"
             rows="4"
             placeholder="将 .json 脱敏备份文件拖入此处，或点击右上角选择文件 / 直接粘贴快照 JSON 内容..."
             class="nexus-input border-0 bg-transparent p-3 font-mono text-[11px] focus:bg-transparent focus:ring-0"
-            @input="validateBackupText(importRawText)"
+            @input="editImportText"
           />
           <div
             v-if="importFileName"
@@ -470,12 +498,12 @@ const restoreWarnings = computed(() => {
 
         <button
           type="button"
-          :disabled="!parsedSnapshot || Boolean(parseError) || restoreMutation.isPending.value"
+          :disabled="readingFile || !parsedSnapshot || Boolean(parseError) || restoreMutation.isPending.value"
           class="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/12 px-4 py-2.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-indigo-300"
           @click="requestRestore"
         >
           <ArchiveRestore class="h-4 w-4" />
-          {{ parsedSnapshot ? "确认并原子恢复上方配置快照" : "请先选择或粘贴有效的脱敏备份文件" }}
+          {{ readingFile ? "正在读取备份文件…" : parsedSnapshot ? "确认并原子恢复上方配置快照" : "请先选择或粘贴有效的脱敏备份文件" }}
         </button>
       </section>
     </div>
@@ -483,7 +511,7 @@ const restoreWarnings = computed(() => {
     <MigrationCommandPanel />
 
     <ConfirmActionModal
-      v-model:open="restoreConfirmOpen"
+      :open="restoreSelection !== null"
       title="确认原子恢复脱敏配置快照"
       description="系统将在单事务内预校验并恢复选中的配置项，恢复过程不会清空您现有的账号登录凭据。"
       :bullets="restorePreviewBullets"
@@ -491,7 +519,8 @@ const restoreWarnings = computed(() => {
       confirm-label="确认执行原子恢复"
       require-check-text="我已核对快照来源可靠，确认覆盖对应设置项与自定义配方"
       :loading="restoreMutation.isPending.value"
-      @confirm="parsedSnapshot && restoreMutation.mutate(parsedSnapshot)"
+      @update:open="open => { if (!open) restoreSelection = null; }"
+      @confirm="restoreSelection && restoreMutation.mutate(restoreSelection)"
     />
   </div>
 </template>

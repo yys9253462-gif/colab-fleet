@@ -321,15 +321,20 @@ func (s *Service) ListRecords(
 	modeParam, accountID, gpuType string,
 	days, limit, offset int,
 ) ([]LedgerRecordOut, int, error) {
-	return s.listRecordsWithMaxLimit(ctx, modeParam, accountID, gpuType, days, limit, offset, 500)
+	return s.listRecordsWithMaxLimit(ctx, s.store.Reader(), s.resolveMode(ctx, modeParam), accountID, gpuType, days, limit, offset, 500)
+}
+
+type ledgerReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 func (s *Service) listRecordsWithMaxLimit(
 	ctx context.Context,
-	modeParam, accountID, gpuType string,
+	reader ledgerReader,
+	mode, accountID, gpuType string,
 	days, limit, offset, maxLimit int,
 ) ([]LedgerRecordOut, int, error) {
-	mode := s.resolveMode(ctx, modeParam)
 	if maxLimit <= 0 {
 		maxLimit = 500
 	}
@@ -358,7 +363,6 @@ func (s *Service) listRecordsWithMaxLimit(
 	whereClause := "WHERE " + strings.Join(where, " AND ")
 
 	var total int
-	reader := s.store.Reader()
 	if err := reader.QueryRowContext(ctx, "SELECT COUNT(1) FROM ledger_records "+whereClause, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
@@ -402,9 +406,40 @@ func (s *Service) listRecordsWithMaxLimit(
 
 // ExportRecordsCSV 导出符合筛选条件的算力账单明细为带 UTF-8 BOM 的安全 CSV 字节流（防电子表格公式注入，上限 5000 条）。
 func (s *Service) ExportRecordsCSV(ctx context.Context, modeParam, accountID, gpuType string, days int) ([]byte, string, error) {
-	items, _, err := s.listRecordsWithMaxLimit(ctx, modeParam, accountID, gpuType, days, 5000, 0, 5000)
+	export, err := s.exportRecordsCSV(ctx, modeParam, accountID, gpuType, days)
+	return export.body, export.filename, err
+}
+
+type ledgerCSV struct {
+	body     []byte
+	filename string
+	exported int
+	matched  int
+}
+
+// 多次查询组成同一份导出时，PostgreSQL 需要可重复读，SQLite 的只读事务会固定 WAL 快照。
+func (s *Service) beginReadSnapshot(ctx context.Context) (*sql.Tx, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	return s.store.Reader().BeginTx(ctx, opts)
+}
+
+func (s *Service) exportRecordsCSV(ctx context.Context, modeParam, accountID, gpuType string, days int) (ledgerCSV, error) {
+	const maxExportRows = 5000
+	mode := s.resolveMode(ctx, modeParam)
+	tx, err := s.beginReadSnapshot(ctx)
 	if err != nil {
-		return nil, "", err
+		return ledgerCSV{}, err
+	}
+	defer tx.Rollback()
+	items, matched, err := s.listRecordsWithMaxLimit(ctx, tx, mode, accountID, gpuType, days, maxExportRows, 0, maxExportRows)
+	if err != nil {
+		return ledgerCSV{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return ledgerCSV{}, err
 	}
 	var buf bytes.Buffer
 	// 写入 UTF-8 BOM，确保 Excel 直接双击打开中文零乱码。
@@ -430,10 +465,10 @@ func (s *Service) ExportRecordsCSV(ctx context.Context, modeParam, accountID, gp
 	}
 	w.Flush()
 	if err := w.Error(); err != nil {
-		return nil, "", err
+		return ledgerCSV{}, err
 	}
 	filename := fmt.Sprintf("colab-nexus-ledger-%s.csv", s.nowUTC().Format("20060102"))
-	return buf.Bytes(), filename, nil
+	return ledgerCSV{body: buf.Bytes(), filename: filename, exported: len(items), matched: matched}, nil
 }
 
 func sanitizeCSVCell(v string) string {
@@ -498,19 +533,7 @@ func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam
 	return deleted, nil
 }
 
-// ListAuditLogs 分页倒序检索系统安全与操作审计日志。
-func (s *Service) ListAuditLogs(
-	ctx context.Context,
-	action, actor, statusFilter string,
-	days, limit, offset int,
-) ([]AuditLogOut, int, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	if offset < 0 {
-		offset = 0
-	}
-
+func auditLogFilter(now time.Time, action, actor, statusFilter string, days int) (string, []any) {
 	where := make([]string, 0, 4)
 	args := make([]any, 0, 6)
 	if c := strings.TrimSpace(action); c != "" {
@@ -526,7 +549,7 @@ func (s *Service) ListAuditLogs(
 		args = append(args, c)
 	}
 	if days > 0 {
-		start, end := UTCDayWindow(s.nowUTC(), days)
+		start, end := UTCDayWindow(now, days)
 		where = append(where, "created_at >= ? AND created_at < ?")
 		args = append(args, start.Format(time.DateOnly), end.Format(time.DateOnly))
 	}
@@ -535,6 +558,23 @@ func (s *Service) ListAuditLogs(
 	if len(where) > 0 {
 		whereClause = "WHERE " + strings.Join(where, " AND ")
 	}
+	return whereClause, args
+}
+
+// ListAuditLogs 分页倒序检索系统安全与操作审计日志。
+func (s *Service) ListAuditLogs(
+	ctx context.Context,
+	action, actor, statusFilter string,
+	days, limit, offset int,
+) ([]AuditLogOut, int, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	whereClause, args := auditLogFilter(s.nowUTC(), action, actor, statusFilter, days)
 
 	var total int
 	reader := s.store.Reader()
@@ -547,7 +587,7 @@ func (s *Service) ListAuditLogs(
 		ctx,
 		`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
 		 FROM audit_logs `+whereClause+`
-		 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+		 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
 		qArgs...,
 	)
 	if err != nil {
@@ -569,6 +609,33 @@ func (s *Service) ListAuditLogs(
 		items = append(items, a)
 	}
 	return items, total, rows.Err()
+}
+
+// ExportAuditLogs 从同一份已提交快照取得总数和最多一万条可导出的审计字段。
+func (s *Service) ExportAuditLogs(ctx context.Context, action, actor, statusFilter string, days int) (AuditExportOut, error) {
+	now := s.nowUTC()
+	filter, args := auditLogFilter(now, action, actor, statusFilter, days)
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT created_at, actor, action, resource, status, detail, COUNT(*) OVER()
+		FROM audit_logs `+filter+` ORDER BY created_at DESC, id DESC LIMIT 10000`, args...)
+	if err != nil {
+		return AuditExportOut{}, err
+	}
+	defer rows.Close()
+	out := AuditExportOut{ExportedAt: now, WindowDays: days, Sanitized: true, Items: []AuditExportItem{}}
+	for rows.Next() {
+		var item AuditExportItem
+		if err := rows.Scan(&item.CreatedAt, &item.Actor, &item.Action, &item.Resource, &item.Status, &item.Detail, &out.Total); err != nil {
+			return AuditExportOut{}, err
+		}
+		if item.Actor == "" {
+			item.Actor = "系统"
+		}
+		out.Items = append(out.Items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return AuditExportOut{}, err
+	}
+	return out, nil
 }
 
 func (s *Service) writeAudit(ctx context.Context, actor, action, resource, status, detail string, meta map[string]any) {

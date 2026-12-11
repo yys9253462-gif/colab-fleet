@@ -314,7 +314,7 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 		if _, execErr := tx.ExecContext(
 			ctx,
 			`UPDATE pool_nodes
-			 SET status = 'running', verified_stopped = 0, last_keep_alive_error = NULL,
+			 SET status = 'running', verified_stopped = 0, last_keep_alive_error = NULL, heartbeat_failed_at=NULL,
 			     last_heartbeat_at = ?, updated_at = ?
 			 WHERE id = ? AND source_type = 'ssh'`,
 			nowISO, nowISO, node.ID,
@@ -327,7 +327,6 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 	}); err != nil {
 		return NodeOut{}, fmt.Errorf("重新启用自有 SSH 节点失败: %w", err)
 	}
-	s.clearKeepAliveFailure(node.ID)
 	return s.GetNode(ctx, node.ID)
 }
 

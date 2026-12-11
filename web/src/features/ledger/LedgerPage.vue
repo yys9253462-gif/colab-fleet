@@ -32,7 +32,7 @@ import AuditLogsTable from "./AuditLogsTable.vue";
 import LedgerRecordsTable from "./LedgerRecordsTable.vue";
 
 type LedgerSummaryOut = components["schemas"]["LedgerSummaryOut"];
-type AuditLogOut = components["schemas"]["AuditLogOut"];
+type AuditExportOut = components["schemas"]["AuditExportOut"];
 type SystemSettingsOut = components["schemas"]["SystemSettingsOut"];
 
 interface PruneLedgerResult {
@@ -75,6 +75,8 @@ const days = ref<7 | 30 | 90>(30);
 const chartVariant = ref<"line" | "bar">("bar");
 const breakdownTab = ref<"gpu" | "account">("gpu");
 const detailTab = ref<"records" | "audit">(route.query.tab === "audit" ? "audit" : "records");
+const auditAction = ref("");
+const auditStatus = ref("");
 const drillAccountId = ref<string>(typeof route.query.account === "string" ? route.query.account : "");
 const drillGpuType = ref<string>(typeof route.query.gpu === "string" ? route.query.gpu : "");
 
@@ -163,6 +165,8 @@ function todayStamp(): string {
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
 }
 
+const hasLedgerFilters = computed(() => Boolean(drillAccountId.value || drillGpuType.value));
+
 async function exportLedgerCsv(): Promise<void> {
   if (exportingCsv.value) return;
   exportingCsv.value = true;
@@ -171,6 +175,17 @@ async function exportLedgerCsv(): Promise<void> {
       mode: mode.value,
       days: String(days.value)
     });
+    const scope = [mode.value === "live" ? "真实云端" : "仿真演练", `近 ${days.value} 天`];
+    if (drillAccountId.value) {
+      qs.set("account_id", drillAccountId.value);
+      const alias = filterableAccounts.value.find(item => item.account_id === drillAccountId.value)?.account_alias;
+      scope.push(`账号筛选「${maskSensitive(alias || drillAccountId.value, ui.privacyMask, 2, 1)}」`);
+    }
+    if (drillGpuType.value) {
+      qs.set("gpu_type", drillGpuType.value);
+      scope.push(`显卡筛选「${drillGpuType.value}」`);
+    }
+    const filename = `算力账单-${mode.value}-${days.value}天${hasLedgerFilters.value ? "-已筛选" : ""}-${todayStamp()}.csv`;
     const headers: Record<string, string> = {};
     const token = getStoredToken();
     if (token) headers.Authorization = `Bearer ${token}`;
@@ -184,8 +199,20 @@ async function exportLedgerCsv(): Promise<void> {
     const text = await res.text();
     const bomText = text.startsWith("\ufeff") ? text : `\ufeff${text}`;
     const blob = new Blob([bomText], { type: "text/csv;charset=utf-8;" });
-    triggerBlobDownload(blob, `算力账单-${mode.value}-${days.value}天-${todayStamp()}.csv`);
-    ui.notify("success", "中文算力账单已导出", "已包含 UTF-8 表格头，可直接用电子表格软件打开");
+    triggerBlobDownload(blob, filename);
+    const exported = Number(res.headers.get("X-Nexus-Exported-Rows") || NaN);
+    const matched = Number(res.headers.get("X-Nexus-Matched-Rows") || NaN);
+    if (Number.isSafeInteger(exported) && Number.isSafeInteger(matched) && exported >= 0 && matched >= exported) {
+      const partial = exported < matched;
+      const counts = `匹配 ${matched} 条，已导出 ${exported} 条。`;
+      ui.notify(
+        partial ? "info" : "success",
+        partial ? "中文算力账单已部分导出" : "中文算力账单已导出",
+        `${scope.join(" · ")}。${counts}${partial ? "请收窄筛选范围后分批导出。" : ""}`
+      );
+    } else {
+      ui.notify("info", "中文算力账单已导出", `${scope.join(" · ")}。服务未提供行数统计，请核对下载记录。`);
+    }
   } catch (err) {
     ui.notify("error", "导出中文账单失败", err instanceof Error ? err.message : "");
   } finally {
@@ -195,43 +222,29 @@ async function exportLedgerCsv(): Promise<void> {
 
 async function exportSanitizedAudit(): Promise<void> {
   if (exportingAudit.value) return;
+  const query = new URLSearchParams({ days: String(days.value) });
+  if (auditAction.value.trim()) query.set("action", auditAction.value.trim());
+  if (auditStatus.value) query.set("status", auditStatus.value);
+  const stamp = todayStamp();
   exportingAudit.value = true;
   try {
-    // 接口单页最多 200 条，分页拉全（上限 50 页即 1 万条），避免窗口内审计超过 200 条时被静默截断。
-    const allItems: AuditLogOut[] = [];
-    let serverTotal = 0;
-    for (let pageNo = 0; pageNo < 50; pageNo++) {
-      const data = await apiFetch<{ items: AuditLogOut[] | null; total: number }>(
-        `/api/ledger/audit?days=${days.value}&limit=200&offset=${pageNo * 200}`
-      );
-      serverTotal = data.total ?? 0;
-      const batch = data.items ?? [];
-      allItems.push(...batch);
-      if (batch.length < 200 || allItems.length >= serverTotal) break;
-    }
+    const data = await apiFetch<AuditExportOut>(`/api/ledger/audit/export?${query}`);
     const payload = {
-      exported_at: new Date().toISOString(),
-      window_days: days.value,
-      total: serverTotal,
-      sanitized: true,
-      items: allItems.map((row) => ({
-        created_at: row.created_at,
-        actor: row.actor || "系统",
-        action: row.action,
-        resource: row.resource || "",
-        status: row.status,
-        detail: row.detail || ""
-      }))
+      exported_at: data.exported_at,
+      window_days: data.window_days,
+      total: data.total,
+      sanitized: data.sanitized,
+      items: data.items ?? []
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: "application/json;charset=utf-8"
     });
-    triggerBlobDownload(blob, `脱敏审计日志-${days.value}天-${todayStamp()}.json`);
+    triggerBlobDownload(blob, `脱敏审计日志-${payload.window_days}天-${stamp}.json`);
     ui.notify(
-      payload.items.length < serverTotal ? "info" : "success",
+      payload.items.length < payload.total ? "info" : "success",
       "脱敏审计记录已导出",
-      payload.items.length < serverTotal
-        ? `已导出 ${payload.items.length} 条（窗口内共 ${serverTotal} 条，超出单次导出上限，请缩短时间窗口）`
+      payload.items.length < payload.total
+        ? `已导出 ${payload.items.length} 条（符合条件的共有 ${payload.total} 条，请收窄筛选范围后再导出）`
         : `共导出 ${payload.items.length} 条记录`
     );
   } catch (err) {
@@ -330,7 +343,7 @@ const pruneMutation = useMutation({
           @click="exportLedgerCsv"
         >
           <Download class="h-3.5 w-3.5 text-blue-500" />
-          {{ exportingCsv ? "导出中..." : "导出账单" }}
+          {{ exportingCsv ? "导出中..." : hasLedgerFilters ? "导出筛选账单" : "导出账单" }}
         </button>
 
         <button
@@ -340,7 +353,7 @@ const pruneMutation = useMutation({
           @click="exportSanitizedAudit"
         >
           <FileJson class="h-3.5 w-3.5 text-indigo-500" />
-          {{ exportingAudit ? "导出中..." : "导出审计" }}
+          {{ exportingAudit ? "导出中..." : auditAction.trim() || auditStatus ? "导出筛选审计" : "导出审计" }}
         </button>
 
         <button
@@ -369,7 +382,7 @@ const pruneMutation = useMutation({
       summary="真实云端与仿真演练严格分库计量 · 支持峰值柱图切换与中文表格导出"
       :tips="[
         '真实云端与仿真演练流水严格隔离，演练压测绝不污染真实算力消耗统计。',
-        '清理历史流水前建议先点右上角「导出账单」留档；系统操作审计日志独立留痕。'
+        '账单 CSV 按当前口径、天数及筛选条件导出。清理历史前，请核对备份是否覆盖待清理的流水。'
       ]"
     />
 
@@ -683,7 +696,7 @@ const pruneMutation = useMutation({
         @go-racer="router.push('/racer')"
         @switch-mode="selectMode($event)"
       />
-      <AuditLogsTable v-else :days="days" />
+      <AuditLogsTable v-else v-model:action-filter="auditAction" v-model:status-filter="auditStatus" :days="days" />
     </div>
 
     <!-- 清理历史流水弹窗 -->
@@ -697,7 +710,7 @@ const pruneMutation = useMutation({
     >
       <div class="space-y-4 text-xs">
         <p class="leading-relaxed text-nexus-muted">
-          建议在导出中文账单备份后再执行清理；操作审计留痕、账号凭据与在线节点不会受到任何影响。
+          CSV 只导出所选口径和时间窗口内符合筛选条件的流水。清理前请确认待清理的流水已有完整备份。
         </p>
         <div class="space-y-1.5">
           <div class="font-medium text-nexus-text">清理早于多少天前的记录</div>
