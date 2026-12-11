@@ -1131,7 +1131,7 @@ func deriveTuningParamMeta(out *RecipeDeploymentOut, rec RecipeOut) {
 }
 
 func (s *Service) currentMode(ctx context.Context) string {
-	return string(core.ResolveRuntimeMode(ctx, s.store.SQL, s.settings.Mode))
+	return string(core.ResolveRuntimeMode(ctx, s.store.Reader(), s.settings.Mode))
 }
 
 func (s *Service) buildGatewayURLs(publicOrigin, protocol string) (baseURL, endpointURL string) {

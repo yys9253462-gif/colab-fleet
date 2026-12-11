@@ -244,7 +244,7 @@ FROM recipes`
 
 // GetRecipe 按编号查询单个模型配方详情。
 func (s *Service) GetRecipe(ctx context.Context, recipeID string) (RecipeOut, error) {
-	row := s.store.SQL.QueryRowContext(ctx, `
+	row := s.store.Reader().QueryRowContext(ctx, `
 SELECT id, name, category, description, builtin, default_gpu,
        estimated_vram_gb, estimated_disk_gb, model_repo, license_name,
        params_b, default_quant, release_label, source_url,
