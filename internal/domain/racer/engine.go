@@ -26,11 +26,12 @@ type candidateAccount struct {
 }
 
 type probeOutcome struct {
-	target           DispatchTarget
-	res              *AllocateResult
-	err              error
-	step             *AllocationAttempt
-	detailedCapacity bool
+	target             DispatchTarget
+	res                *AllocateResult
+	err                error
+	step               *AllocationAttempt
+	reportedAttempts   bool
+	allCardsNoCapacity bool
 }
 
 type winnerEntry struct {
@@ -271,7 +272,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					outcomeCh <- probeOutcome{target: tg, step: &AllocationAttempt{
 						Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: reason,
 					}}
-					outcomeCh <- probeOutcome{target: tg, err: dialErr}
+					outcomeCh <- probeOutcome{target: tg, err: dialErr, reportedAttempts: true}
 					return
 				}
 				allocReq := AllocateRequest{
@@ -285,9 +286,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					Mode:           mode,
 				}
 				// 逐卡回执与最终结果共用通道，只有调度协程写日志；同一出口的序号和先后次序保持一致。
-				detailedCapacity := false
+				reportedAttempts := false
+				capacityReceipts := 0
 				allocReq.OnAttempt = func(step AllocationAttempt) {
-					detailedCapacity = step.Outcome == "no_capacity"
+					reportedAttempts = true
+					if step.Outcome == "no_capacity" && step.HTTPStatus == 503 {
+						capacityReceipts++
+					}
 					outcomeCh <- probeOutcome{target: tg, step: &step}
 				}
 				if tg.Slot != nil {
@@ -300,7 +305,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					allocReq.DialContext = dial
 				}
 				res, err := s.allocator.Allocate(roundCtx, allocReq)
-				outcomeCh <- probeOutcome{target: tg, res: res, err: err, detailedCapacity: detailedCapacity}
+				outcomeCh <- probeOutcome{target: tg, res: res, err: err, reportedAttempts: reportedAttempts, allCardsNoCapacity: capacityReceipts == len(cards)}
 			}(target)
 		}
 
@@ -338,7 +343,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 			if out.target.Account.id != "" {
 				roundAlias[out.target.Account.id] = out.target.Account.alias
-				isNoCap := out.err != nil && isNoCapacityErr(out.err)
+				// 分配器可对预检失败与创建失败返回同一错误；有逐卡明细时，统计只认实际创建回执。
+				isNoCap := isNoCapacityErr(out.err) && (!out.reportedAttempts || out.allCardsNoCapacity)
 				if prev, seen := roundNoCapacity[out.target.Account.id]; !seen {
 					roundNoCapacity[out.target.Account.id] = isNoCap
 				} else {
@@ -430,7 +436,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					launchNextCLIRegion(out.target.Account.id)
 					continue
 				}
-				if !out.detailedCapacity || !isNoCapacityErr(out.err) {
+				if !out.reportedAttempts || !isNoCapacityErr(out.err) {
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
 						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
 						out.target.Account.id, "", regionLabel, attempt)
