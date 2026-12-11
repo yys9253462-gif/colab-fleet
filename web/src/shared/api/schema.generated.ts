@@ -2934,6 +2934,22 @@ export interface components {
             node_id: string;
             status: string;
         };
+        DeploymentInferenceSpeed: {
+            /**
+             * Format: double
+             * @description 生成速度（token/s）
+             */
+            generation_tokens_per_second?: number;
+            /**
+             * Format: double
+             * @description 提示词处理速度（token/s）
+             */
+            prompt_tokens_per_second?: number;
+            /** @description 请求原生计时对应的完成时间，UTC */
+            sampled_at?: string;
+            /** @description 采样来源与口径 */
+            source: string;
+        };
         DeploymentListResponse: {
             /** Format: int64 */
             failed_count: number;
@@ -2961,6 +2977,8 @@ export interface components {
             /** Format: double */
             gpu_util_percent?: number;
             hint: string;
+            /** @description 引擎已报告的速度，缺失的阶段没有可用样本 */
+            inference_speed?: components["schemas"]["DeploymentInferenceSpeed"];
             /** Format: int64 */
             latency_ms: number;
             mode: string;

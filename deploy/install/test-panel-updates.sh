@@ -30,7 +30,7 @@ cp "/opt/fleet-update-fixture/new/${endpoint##*/}" "$out"
 SH
 chmod 0755 /usr/local/bin/curl
 printf '{"tag_name":"%s","prerelease":false,"draft":false}\n' "$next" > "$fixture/release.json"
-bash "$script" --install --tag "$previous" --assets-dir "$fixture/old" --mode simulation
+bash "$script" --install --tag "$previous" --assets-dir "$fixture/old"
 state=/var/lib/colab-fleet-updater/status.json
 inbox=/run/colab-fleet-update/inbox
 test -f /run/colab-fleet-update/enabled

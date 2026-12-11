@@ -2,17 +2,37 @@
 
 用中文网页面板管理 Colab 账号、云端显卡和自有主机，部署模型，查看训练进度、请求记录与算力账单。Go 程序内嵌 Vue 面板，单机使用 SQLite。
 
+## 第一次安装选哪种方式
+
+| 你要做什么 | 从哪里开始 |
+| --- | --- |
+| 绑定 Google 账号，使用 Colab 云端显卡 | 在 Debian 或 Ubuntu VPS 上按下节安装。Windows 用户也可以在启用了 systemd 的 WSL2 Ubuntu 终端执行同一套步骤。 |
+| 在 Windows 本机运行面板、管理自有显卡主机 | 下载并完整解压下方的 Windows ZIP。 |
+| 已有 Docker，准备从本仓库源码构建 | 使用下方的单机 Compose 命令。 |
+
+新装面板使用**真实模式**。安装和设置管理员口令不会申请显卡。登录后可从总览接入第一个 Google 账号，已有自有显卡服务器的用户可以直接进入「显卡池」。
+
 ## 安装到 VPS
 
-在使用 systemd 的 Debian 或 Ubuntu VPS 上运行下面这行命令。支持 x86-64 和 ARM64。已登录 root 的用户可以省略 `sudo`。
+在使用 systemd 的 Debian 或 Ubuntu 上执行，支持 x86-64 和 ARM64。以下命令用于**全新安装**，同时安装官方 Colab CLI。已经安装过的用户请使用下方「从旧版升级」。以 root 登录时可以省略 `sudo`。
 
 ```bash
-curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.5/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --tag v2.1.5
+curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.6/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --install --tag v2.1.6
 ```
 
-在中文菜单选「1 安装服务」。想先体验面板可选 `simulation` 演练模式。域名可以留空，安装器会打印 SSH 转发命令。面板始终监听 `127.0.0.1`。
+1. 安装完成后运行 `sudo colab-fleet --status`，看到「本地服务就绪」并记下实际端口。默认从 8765 开始，遇到占用会自动避让。面板只监听服务器的回环地址。
+2. 从自己的电脑访问 VPS 时，在本机终端执行安装结果里的 SSH 转发命令，填入平时登录 VPS 的用户名和地址，保持终端打开，再访问输出的网址。装在 WSL2 时，在同一台 Windows 电脑的浏览器打开 `http://localhost:实际端口`。要让其他设备直接通过域名访问，请按下一节绑定 HTTPS。
+3. 在浏览器中设置管理员口令。总览中选择「去接入账号」，按提示完成 Google 授权。回到「账号」点击「同步」查看余额。
 
-首次安装默认从 8765 选端口，也可以填自己的首选端口。如果已被占用，安装器会顺次试用附近端口，最多检查 101 个，再由系统分配空闲端口。若在服务启动前被抢占，安装器最多尝试启动三次。用 `sudo colab-fleet --status` 可查到实际端口。重复安装和升级都沿用已保存的端口，以便原有 SSH 转发和反代继续使用。
+### 安装卡住时
+
+| 终端或浏览器提示 | 处理方法 |
+| --- | --- |
+| 找不到 `curl`，或下载脚本失败 | Debian / Ubuntu 可先执行 `sudo apt-get update && sudo apt-get install -y curl ca-certificates`，再运行安装命令。下载失败时检查 VPS 到 GitHub 的网络。 |
+| 不支持当前系统或 systemd 未启动 | 在目标 Linux 终端执行 `ps -p 1 -o comm=`，应显示 `systemd`。WSL2 用户可先启用 systemd 并重启 WSL，再执行安装。 |
+| 面板已就绪，浏览器却打不开 | 先查 `sudo colab-fleet --status`。SSH 转发需要在自己的电脑上运行。如果本机 8765 已占用，可用 `ssh -N -L 18765:127.0.0.1:服务端口 用户@VPS地址`，再打开 `http://127.0.0.1:18765`。 |
+| 官方 Colab CLI 安装失败或账号页提示找不到 CLI | 检查服务器能访问 Python 软件源，再运行 `sudo colab-fleet --install-cli`。已装好的面板可继续使用。 |
+| 服务未就绪或发行文件校验失败 | 服务报错可用 `sudo journalctl -u colab-nexus-v2 -n 50 --no-pager` 查看原因。校验失败时重新下载同一版本的附件与校验清单。 |
 
 ### 绑定域名与 HTTPS
 
@@ -34,26 +54,26 @@ sudo colab-fleet --bind-domain panel.example.com
 自 v2.1.0 起，面板每 6 小时检查一次本项目的 GitHub 正式发行版。登录后，发现新版时顶栏会出现「有更新」。点击提示或打开「系统设置 → 常规与关于 → 软件更新」，可以手动检查、按版本查看更新说明，再选择并确认安装。短暂离线时仍可查看上次成功取得的说明。
 
 - 官方 VPS 安装和 Windows x64 桌面版支持点击升级。安装前会检查抢卡和训练任务，保存程序、数据库备份并验证新服务；若新版启动失败，会尝试恢复原程序。Windows 需要以普通用户身份启动桌面版，并对程序所在目录有写权限。
-- 当前使用 v2.0.1 或更早版本时，先使用下面的命令或新的 Windows 程序升级到 v2.1.5。官方 VPS 升级后运行一次 `sudo colab-fleet --enable-panel-updates`；Windows 退出旧版本，换用新的桌面程序。之后发布的新版即可在面板内安装。
+- 当前使用 v2.0.1 或更早版本时，先使用下面的命令或新的 Windows 程序升级到 v2.1.6。官方 VPS 升级后运行一次 `sudo colab-fleet --enable-panel-updates`；Windows 退出旧版本，换用新的桌面程序。之后发布的新版即可在面板内安装。
 - 手工部署、容器与多实例部署也能查看发行说明，安装请沿用各自的部署流程。
 
 ### 从旧版升级
 
-已使用菜单安装的 VPS 可直接升级到 v2.1.5。本版修复 vLLM 安装成功后提前退出的问题。部署诊断只在日志含有对应错误时标记命中行。
+已使用菜单安装的 VPS 可直接升级到 v2.1.6。本版将全新安装统一为真实模式，联网首装默认包含官方 Colab CLI。已有实例升级时沿用原来的模式和数据。「在线模型」新增文本模型的生成速度和提示词处理速度。
 
 ```bash
-sudo colab-fleet --upgrade --tag v2.1.5 && sudo colab-fleet --status
+sudo colab-fleet --upgrade --tag v2.1.6 && sudo colab-fleet --status
 ```
 
 升级会检查进行中的抢卡和训练任务，遇到任务会退出，等任务结束后重试。升级前会备份旧程序、配置和数据库到 `/var/backups/colab-nexus-v2`。新版启动或健康检查失败时，安装器会尝试恢复原程序，并报告恢复结果和备份路径。
 
 ## 下载 Windows 版
 
-Windows 10/11 x64 用户可直接下载并双击程序。首次启动在本机浏览器设置管理员口令。程序和网页已经打包，无需安装 Go、Node.js 或 Docker。[下载 Windows 程序](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.5/colab-nexus-v2-windows-amd64.exe) · [下载含中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.5/colab-nexus-v2-windows-amd64.zip)
+Windows 10/11 x64 用户可直接下载并双击程序。首次启动在本机浏览器设置管理员口令。程序和网页已经打包，无需安装 Go、Node.js 或 Docker。[下载 Windows 程序](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.6/colab-nexus-v2-windows-amd64.exe) · [下载含中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.6/colab-nexus-v2-windows-amd64.zip)
 
-Google 官方 Colab CLI 支持 Linux 和 macOS。在 Windows 上需要真实账号授权、申请云端显卡时，可在启用 systemd 的 WSL2 Ubuntu 中按 VPS 方式运行整套服务，或使用 Linux VPS。演练面板可以直接使用 Windows 版。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/)
+Google 官方 Colab CLI 支持 Linux 和 macOS。在 Windows 上需要真实账号授权、申请云端显卡时，可在启用 systemd 的 WSL2 Ubuntu 中按 VPS 方式运行整套服务，或使用 Linux VPS。原生桌面版可在真实模式下管理自有显卡主机。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/)
 
-各平台的下载文件及 SHA-256 校验清单见[发行页](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.1.5)。
+各平台的下载文件及 SHA-256 校验清单见[发行页](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.1.6)。
 
 ### 日常维护
 
@@ -108,17 +128,19 @@ unset nexus_recovery_password
 3. 将 Google 返回的一次性授权码粘回刚才的绑定窗口，点「提交授权码并完成绑定」。如果链接过期，在窗口内重新生成链接并使用新授权码。
 4. 绑定完成后，在账号卡片点「同步」核对官方计算单元余额。点在线显卡数量可进入该账号的显卡池。
 
-存量账号卡片若显示「重新授权」，从该卡片发起更新。使用本站 Web OAuth 的存量账号需要保留原客户端的 ID、Secret 和已登记的完整回调地址。演练模式可通过「手动建档（演练）」测试账号页面。
+存量账号卡片若显示「重新授权」，从该卡片发起更新。使用本站 Web OAuth 的存量账号需要保留原客户端的 ID、Secret 和已登记的完整回调地址。
 
-## 快速启动（Docker 一键部署或源码单二进制）
+## 使用 Docker Compose 安装
 
 ```bash
-# 方式一：Docker Compose 单机一键启动（零外置数据库，自动解决非 root 数据卷权限）
+# 单机安装。在源码根目录执行，首次构建需要连接镜像仓库、Go 模块源及 Python 软件源。
 docker compose -f deploy/docker-compose.yml up -d --build
-
-# 方式二：高并发双面分离集群（控制面 + 多副本推理网关 + 后台任务机 + PostgreSQL + Redis）
-COLAB_NEXUS_MASTER_KEY="替换为随机强密钥" docker compose -f deploy/docker-compose.scaled.yml up -d --build
+docker compose -f deploy/docker-compose.yml ps
 ```
+
+单机 Compose 启动后，在 Docker 主机打开 `http://127.0.0.1:8765` 完成首次设密。远程主机使用上文的 SSH 转发。源码构建的镜像内包含官方 Colab CLI 与 SSH 客户端；账号环境和面板数据保存在 `nexus_data` 命名卷中。
+
+需要将控制面、网关和后台任务分开运行时，先为集群配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用 [多实例 Compose 配置](deploy/docker-compose.scaled.yml)。
 
 ## 常用开发与构建指令
 
@@ -157,7 +179,7 @@ pnpm run build
 cd ..
 go vet -tags "with_quic,with_utls" ./...
 go test -count=1 -tags "with_quic,with_utls" ./...
-pwsh -File scripts/build-release.ps1 -Version v2.1.5 -PublicRelease -SkipWeb -SkipOpenAPI
+pwsh -File scripts/build-release.ps1 -Version v2.1.6 -PublicRelease -SkipWeb -SkipOpenAPI
 ```
 
-Colab Fleet 在 GPL-3.0-or-later 下发布。发行页提供与程序对应的源码、第三方组件源码和许可声明。程序内嵌 sing-box 代理组件，界面使用 Vue 和 Lucide 图标。模型目录列出各模型的上游地址和许可，模型权重在部署时下载。本项目独立维护，与 Google Colab 无隶属关系。[项目许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.5/THIRD-PARTY-NOTICES.txt)
+Colab Fleet 在 GPL-3.0-or-later 下发布。发行页提供与程序对应的源码、第三方组件源码和许可声明。程序内嵌 sing-box 代理组件，界面使用 Vue 和 Lucide 图标。模型目录列出各模型的上游地址和许可，模型权重在部署时下载。本项目独立维护，与 Google Colab 无隶属关系。[项目许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.6/THIRD-PARTY-NOTICES.txt)

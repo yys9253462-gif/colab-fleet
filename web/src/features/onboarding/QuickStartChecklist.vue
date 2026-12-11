@@ -72,9 +72,9 @@ const STEPS: StepDefinition[] = [
     order: 1,
     detectKey: "has_compute_source",
     title: "连接算力来源",
-    subtitle: "在「账号」授权接入 Colab，或到「显卡池」纳管自有主机",
+    subtitle: "接入 Colab 时先填写账号别名，再到 Google 授权。使用自有主机请前往「显卡池」。",
     actionLabel: "去接入账号",
-    route: "/accounts",
+    route: "/accounts?connect=colab",
     icon: Users
   },
   {

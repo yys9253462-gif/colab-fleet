@@ -225,6 +225,7 @@ type RouteTarget struct {
 
 // GatewayRequestLog 表示单条网关请求计量流水。
 type GatewayRequestLog struct {
+	timings          nativeTimings
 	ID               string `json:"id" doc:"请求流水编号"`
 	Protocol         string `json:"protocol" doc:"请求协议"`
 	Model            string `json:"model" doc:"目标模型标识"`

@@ -11,6 +11,8 @@
 *.sh text eol=lf
 *.py text eol=lf
 *.ps1 text eol=crlf
+# ZIP 和公开源码直接打包 Git 文件内容；保留 cmd.exe 解析多字节中文所需的 CRLF。
+deploy/windows/start.cmd -text whitespace=cr-at-eol
 *.png binary
 *.jpg binary
 *.ico binary

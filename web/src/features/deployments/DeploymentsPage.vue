@@ -214,6 +214,9 @@ async function probeOne(depId: string, silent = true, invalidateNodes = true): P
     if (!silent) ui.notify("success", `「${res.model_name}」实时遥测已刷新`, res.stage_label);
     return true;
   } catch (err) {
+    if (!isUnmounted && liveMap[depId]?.inference_speed) {
+      liveMap[depId] = { ...liveMap[depId], inference_speed: undefined };
+    }
     if (!silent && !isUnmounted) ui.notify("error", "探活刷新失败", err instanceof Error ? err.message : undefined);
     return false;
   } finally {

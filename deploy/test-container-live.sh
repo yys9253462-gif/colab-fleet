@@ -1,0 +1,36 @@
+#!/bin/sh
+# 在一次性容器中执行：podman run --rm -i --entrypoint sh <镜像> -s < deploy/test-container-live.sh
+set -eu
+command -v colab >/dev/null || { echo '镜像内缺少官方 Colab CLI' >&2; exit 1; }
+command -v ssh >/dev/null
+python -c 'import keyrings.alt.file'
+colab version
+[ "$(id -u)" != 0 ]
+[ -w "$COLAB_NEXUS_DATA_DIR" ]
+export COLAB_NEXUS_DATA_DIR="$(mktemp -d)"
+colab-nexus serve >/dev/null 2>&1 &
+panel_pid=$!
+trap 'kill "$panel_pid" 2>/dev/null || true; wait "$panel_pid" 2>/dev/null || true' EXIT
+python - <<'PY'
+import json
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+
+def get(path):
+    with urlopen("http://127.0.0.1:8765" + path, timeout=2) as response:
+        return json.load(response)
+
+for _ in range(80):
+    try:
+        if get("/api/ready")["ready"]:
+            break
+    except URLError:
+        pass
+    time.sleep(0.25)
+else:
+    raise SystemExit("容器服务未就绪")
+assert get("/api/health")["mode"] == "live"
+assert not get("/api/auth/status")["initialized"]
+print("非 root 首装通过：真实模式、待初始化、官方 CLI 和 SSH 可用")
+PY

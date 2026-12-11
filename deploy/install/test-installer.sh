@@ -15,7 +15,7 @@ trap 'rm -rf "$tmp"' EXIT
 run() { bash "$script" "$@"; }
 refuse() { if run "$@" </dev/null > "$tmp/refusal" 2>&1; then echo "应当拒绝：$1" >&2; exit 1; fi; }
 local_url="http://127.0.0.1:$port"
-install_args=(--install --mode simulation --port "$port" --tag "$version" --assets-dir "$assets")
+install_args=(--install --port "$port" --tag "$version" --assets-dir "$assets")
 
 mkdir -p "$app"
 refuse "${install_args[@]}"; rmdir "$app"
@@ -23,6 +23,7 @@ cp -a "$assets" "$tmp/bad"; sed -i 's/^./fX/' "$tmp/bad/SHA256SUMS.txt"
 refuse --install --assets-dir "$tmp/bad" --tag "$version"
 [[ ! -e $app && ! -e $state ]]
 run "${install_args[@]}"
+curl -fsS "$local_url/api/health" | python3 -c 'import json,sys; assert json.load(sys.stdin)["mode"] == "live"'
 systemctl is-enabled --quiet "$unit"
 colab-fleet --status
 printf '3\n' | script -qec colab-fleet /dev/null > "$tmp/menu"

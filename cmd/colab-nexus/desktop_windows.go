@@ -106,6 +106,16 @@ func runDesktop(noBrowser bool) error {
 	settings := core.LoadSettings()
 	settings.Host, settings.Role = "127.0.0.1", core.RoleAll
 	settings.DBPath = filepath.Join(dataDir, "nexus_v2.db")
+	// 旧桌面库可能仅靠进程环境维持演练模式，升级时应沿用它的配置。
+	if settings.Mode == core.ModeSimulation {
+		info, statErr := os.Stat(settings.DBPath)
+		switch {
+		case errors.Is(statErr, os.ErrNotExist), statErr == nil && info.Size() == 0:
+			return errors.New("桌面版首次安装使用真实模式，但当前 COLAB_NEXUS_MODE 为 simulation。请将 COLAB_NEXUS_MODE 设为 live，然后重新打开启动程序。")
+		case statErr != nil:
+			return fmt.Errorf("无法检查桌面数据库 %s：%w", settings.DBPath, statErr)
+		}
+	}
 	settings.DatabaseURL, settings.RedisURL = "", ""
 	settings.PublicBaseURL, settings.RootPath = "", ""
 	settings.TrustProxyHeaders = false

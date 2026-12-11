@@ -6,6 +6,7 @@ x-ready-dependencies: &ready-dependencies
     condition: service_healthy
 
 x-runtime-env: &runtime-env
+  COLAB_NEXUS_MODE: "live"
   COLAB_NEXUS_HOST: "0.0.0.0"
   COLAB_NEXUS_PORT: "8765"
   COLAB_NEXUS_DATABASE_URL: "postgres://nexus@postgres:5432/colab_nexus?sslmode=disable"

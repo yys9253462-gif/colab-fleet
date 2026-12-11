@@ -113,12 +113,7 @@ func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayReques
 		}
 		defer func() { _ = tx.Rollback() }()
 		for _, entry := range entries {
-			if _, err := tx.ExecContext(ctx, insertRequestLogSQL,
-				entry.ID, entry.Protocol, entry.Model, entry.NodeID, entry.KeyID,
-				entry.RoutingStrategy, entry.StatusCode, entry.PromptTokens,
-				entry.CompletionTokens, entry.LatencyMS, entry.Mode,
-				RedactSecretText(entry.ErrorMessage), entry.CreatedAt,
-			); err != nil {
+			if _, err := tx.ExecContext(ctx, insertRequestLogSQL, entry.insertArgs()...); err != nil {
 				return err
 			}
 		}
@@ -129,5 +124,14 @@ func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayReques
 const insertRequestLogSQL = `INSERT INTO gateway_requests (
 	id, protocol, model, node_id, key_id, routing_strategy,
 	status_code, prompt_tokens, completion_tokens, latency_ms,
-	mode, error_message, created_at
-) VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?)`
+	mode, error_message, created_at, timings_deployment_id, timings_prompt_tps,
+	timings_generation_tps, timings_observed_at
+) VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, NULLIF(?, ''), ?, ?, NULLIF(?, ''))`
+
+func (e GatewayRequestLog) insertArgs() []any {
+	return []any{
+		e.ID, e.Protocol, e.Model, e.NodeID, e.KeyID, e.RoutingStrategy, e.StatusCode,
+		e.PromptTokens, e.CompletionTokens, e.LatencyMS, e.Mode, RedactSecretText(e.ErrorMessage),
+		e.CreatedAt, e.timings.deploymentID, e.timings.promptTPS, e.timings.generationTPS, e.timings.observedAt,
+	}
+}

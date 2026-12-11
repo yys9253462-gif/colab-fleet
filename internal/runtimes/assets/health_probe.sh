@@ -12,29 +12,9 @@ if [ "$HTTP_CODE" = "404" ] || [ "$HTTP_CODE" = "405" ]; then
 fi
 echo "__NEXUS_HTTP__:${HTTP_CODE}"
 if [ "$HTTP_CODE" = "200" ] && [ -s "$RESP_FILE" ]; then
-  SERVED_MODELS=$(NEXUS_RESP_FILE="$RESP_FILE" python3 - <<'__NEXUS_PARSE_MODELS__' 2>/dev/null || true
-import json, os
-fp = os.environ.get('NEXUS_RESP_FILE') or ''
-ids = []
-try:
-    with open(fp, 'r', encoding='utf-8', errors='replace') as f:
-        data = json.loads(f.read(65536))
-    if isinstance(data, dict):
-        if isinstance(data.get('data'), list):
-            for it in data['data'][:10]:
-                if isinstance(it, dict) and it.get('id'):
-                    ids.append(str(it['id']).replace(',', ' ').strip())
-        elif data.get('model'):
-            ids.append(str(data['model']).replace(',', ' ').strip())
-except Exception:
-    pass
-if ids:
-    print(','.join(ids))
+  NEXUS_RESP_FILE="$RESP_FILE" NEXUS_SPEED_PORT="$PORT" NEXUS_SPEED_ENGINE='{{SPEED_ENGINE}}' NEXUS_SPEED_MODEL='{{SPEED_MODEL}}' python3 - <<'__NEXUS_PARSE_MODELS__' 2>/dev/null || true
+{{MODEL_SPEED_PROBE_PY}}
 __NEXUS_PARSE_MODELS__
-  )
-  if [ -n "$SERVED_MODELS" ]; then
-    echo "__NEXUS_SERVED_MODELS__:${SERVED_MODELS}"
-  fi
 fi
 rm -f "$RESP_FILE" 2>/dev/null || true
 PROC_ALIVE=0

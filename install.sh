@@ -14,7 +14,7 @@ caddyfile=/etc/caddy/Caddyfile
 site=/etc/caddy/colab-nexus-v2.caddy
 include="import $site"
 marker="星穹算力台 VPS 安装器 1"
-action=menu repo='' tag='' port='' mode='' domain='' with_cli=0 offline='' dry=0
+action=menu repo='' tag='' port='' mode='' domain='' with_cli='' offline='' dry=0
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
@@ -31,12 +31,14 @@ help_text() {
 星穹算力台 VPS 安装菜单（Debian / Ubuntu，systemd，x86_64 或 ARM64）
   bash install.sh
   bash install.sh --install [--repo 所有者/仓库] [--tag v版本] [--port 8765]
-                  [--mode live|simulation] [--with-cli] [--domain panel.example.com]
+                  [--without-cli] [--domain panel.example.com]
   bash install.sh --upgrade [--tag v版本]
   bash install.sh --bind-domain panel.example.com
   bash install.sh --reload-certificate   核对其他 Nginx 站点配置，并加载已签发的面板证书
   bash install.sh --install-cli | --status | --remove
   bash install.sh --enable-panel-updates   为已有官方安装启用面板内一键更新
+  全新安装使用真实模式。联网首装默认安装官方 Colab CLI，自有主机可传 --without-cli。
+  离线附件默认只安装面板。可在联网后运行 sudo colab-fleet --install-cli，或首装时显式传 --with-cli。
   --dry-run  检查参数和计划。--assets-dir 目录  从本地发行包及其 SHA256SUMS.txt 安装，须指定 --tag。
   --remove  移除本安装器的程序、服务和域名入口，保留业务数据、服务用户及升级备份。
 首次公网访问前需在安装终端设置管理员口令，或通过 SSH 转发在浏览器中完成初始化。
@@ -53,7 +55,11 @@ while (($#)); do
         --repo) repo=$2;; --tag) tag=$2;; --port) port=$2;; --mode) mode=$2;;
         --domain) domain=$2;; --assets-dir) offline=$2;;
       esac; shift;;
-    --with-cli) with_cli=1;; --dry-run) dry=1;; -h|--help) help_text; exit 0;;
+    --with-cli|--without-cli)
+      cli_value=1; [[ $1 != --without-cli ]] || cli_value=0
+      [[ -z $with_cli || $with_cli == "$cli_value" ]] || die '--with-cli 与 --without-cli 只能选择一个'
+      with_cli=$cli_value;;
+    --dry-run) dry=1;; -h|--help) help_text; exit 0;;
     *) die "未知参数 $1，请使用 --help";;
   esac; shift
 done
@@ -63,6 +69,11 @@ require_managed() { managed || die '没有找到由本安装器管理的实例';
 saved() { if [[ -f $conf/"$1" ]]; then cat "$conf/$1"; fi; }
 save() { printf '%s\n' "$2" > "$conf/$1.new"; mv -fT "$conf/$1.new" "$conf/$1"; }
 ask() { local answer; printf '%s [%s]：' "$1" "$2" >&2; IFS= read -r answer || die '已取消输入'; printf '%s\n' "${answer:-$2}"; }
+
+retained_marker=/var/lib/colab-nexus-v2-retained
+retained_mode=/var/lib/colab-nexus-v2-retained-mode
+retained=0
+if ! managed && [[ -d $data && -f $retained_marker && $(cat "$retained_marker") == "$marker" ]]; then retained=1; fi
 
 if [[ $action == menu ]]; then
   [[ -t 0 ]] || die '交互菜单需要终端。请先下载脚本再执行，自动安装可传 --install'
@@ -77,10 +88,13 @@ MENU
   case "$choice" in
     1) action=install
        if ! managed; then
+         if (( ! retained )); then say '本次首装使用真实模式。接入 Google 账号或自有主机后即可使用显卡。'; fi
          domain=${domain:-$(ask '访问域名，直接回车使用 SSH 本地转发' '')}
-         mode=${mode:-$(ask '运行模式，live 连接云端，simulation 用于演练' live)}
          port=${port:-$(ask '本地监听端口，auto 自动避开占用' auto)}
-         if [[ $mode == live && $with_cli == 0 && $(ask '同时安装官方 Colab CLI？y/n' y) == y ]]; then with_cli=1; fi
+         if [[ -z $with_cli && -z $offline && $retained == 0 ]]; then
+           answer=$(ask '接入 Google 账号需要官方 Colab CLI，是否一起安装？仅使用自有主机可选 n（y/n）' y)
+           case ${answer,,} in y|yes) with_cli=1;; n|no) with_cli=0;; *) die '请输入 y 或 n，然后重新运行安装菜单';; esac
+         fi
        fi;;
     2) action=bind; domain=${domain:-$(ask '访问域名' "$(saved domain)")};;
     3) action=status;; 4) action=upgrade;; 5) action=install-cli;;
@@ -89,11 +103,34 @@ MENU
   esac
 fi
 
-if managed; then repo=${repo:-$(saved repo)}; port=${port:-$(saved port)}; mode=${mode:-$(saved mode)}; fi
+saved_mode=''
+if managed; then
+  repo=${repo:-$(saved repo)}; port=${port:-$(saved port)}; saved_mode=$(saved mode)
+elif [[ $action == install && $retained == 1 ]]; then
+  if [[ -f $retained_mode ]]; then
+    saved_mode=$(cat "$retained_mode")
+  elif [[ -z $mode ]]; then
+    die '发现旧版卸载保留的数据，但未记录初装模式。请核对旧实例，用 --install --mode live 恢复真实实例，或用 --install --mode simulation 恢复原演练实例。'
+  fi
+fi
+if [[ -n $saved_mode ]]; then
+  [[ $saved_mode == live || $saved_mode == simulation ]] || die '已有实例的模式记录无效，请核对安装记录'
+  if [[ $action == install || $action == upgrade ]]; then
+    [[ -z $mode || $mode == "$saved_mode" ]] || die "已有实例使用 $saved_mode，安装和升级将沿用该模式。请移除 --mode 参数重试。"
+  fi
+fi
+mode=${mode:-${saved_mode:-live}}
 repo=${repo:-yys9253462-gif/colab-fleet}
-port=${port:-auto}; mode=${mode:-live}
+port=${port:-auto}
 [[ $port == auto || ( $port =~ ^[1-9][0-9]{0,4}$ && $port -ge 1024 && $port -le 65535 ) ]] || die '端口应为 auto 或 1024 至 65535'
-[[ $mode == live || $mode == simulation ]] || die '运行模式应为 live 或 simulation'
+[[ $mode == live || $mode == simulation ]] || die '请移除 --mode 参数。全新安装使用真实模式（live）。'
+if [[ $action == install && $mode == simulation && $retained == 0 ]] && ! managed; then
+  die '全新安装使用真实模式（live）。请移除 --mode simulation 后重新安装。'
+fi
+if [[ -z $with_cli ]]; then
+  with_cli=0
+  if [[ $action == install && $mode == live && -z $offline ]] && ! managed; then with_cli=1; fi
+fi
 valid_tag() { [[ $1 =~ ^[vV]?[0-9][A-Za-z0-9.+_-]{0,79}$ ]]; }
 [[ -z $tag ]] || valid_tag "$tag" || die '发行标签格式不正确'
 [[ -z $repo || $repo =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die '仓库应填写 GitHub 的所有者/仓库名'
@@ -103,7 +140,13 @@ if [[ -n $domain || $action == bind ]]; then
   [[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die '请输入完整公网域名，例如 panel.example.com'
 fi
 if [[ $action == install || $action == upgrade ]]; then [[ -n $repo ]] || die '请通过 --repo 所有者/仓库名指定发行来源'; fi
-if ((dry)); then say "操作 $action，发行源 $repo，版本 ${tag:-最新稳定版}，回环端口 $port，模式 $mode，域名 ${domain:-无}"; exit 0; fi
+if ((dry)); then
+  say "操作 $action，发行源 $repo，版本 ${tag:-最新稳定版}，回环端口 $port，模式 $mode，域名 ${domain:-无}"
+  if [[ $action == install ]]; then
+    if ((with_cli)); then say '安装官方 Colab CLI（需要联网）'; else say '跳过官方 Colab CLI 安装'; fi
+  fi
+  exit 0
+fi
 [[ $EUID == 0 ]] || die '请用 root 身份运行，例如 sudo bash install.sh'
 [[ -f /etc/debian_version && -d /run/systemd/system ]] || die '本安装器支持使用 systemd 启动的 Debian 和 Ubuntu'
 # 绑定流程已经持有安装锁，会在站点验证完成后统一平滑重载。
@@ -239,6 +282,7 @@ install_cli() {
   chmod -R a+rX "$app/cli"
   if [[ -d $app/python ]]; then chmod -R a+rX "$app/python"; fi
   runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version
+  say '官方 Colab CLI 已就绪。登录面板后，在「账号」中选择「原生命令行授权」添加 Google 账号。'
 }
 
 health() {
@@ -265,8 +309,9 @@ service_not_ready() {
 }
 access_hint() {
   printf '服务仅监听 http://127.0.0.1:%s 。在自己的电脑运行：\n' "$port"
-  printf '  ssh -N -L %s:127.0.0.1:%s 用户@VPS地址\n' "$port" "$port"
-  printf '保持 SSH 连接，在本机浏览器打开 http://127.0.0.1:%s 。\n' "$port"
+  printf '  ssh -o ExitOnForwardFailure=yes -N -L %s:127.0.0.1:%s 用户@VPS地址\n' "$port" "$port"
+  printf '保持 SSH 连接，在本机浏览器打开 http://127.0.0.1:%s 。首次打开时设置管理员口令。\n' "$port"
+  printf '若电脑提示本地端口已占用，可将 -L 后第一个 %s 换成其他空闲端口，浏览器也打开新端口。\n' "$port"
 }
 ensure_admin() {
   python3 - "$port" <<'PY'
@@ -808,13 +853,12 @@ fresh_install() {
     health "$(saved tag)" || service_not_ready
     say "已安装且运行正常，沿用原端口 $port。"; return
   fi
-  local target retained=0
+  local target
   for target in "$app" "$unit" "$conf" "$menu_cmd"; do [[ ! -e $target && ! -L $target ]] || die "检测到原有 $target，请沿用其维护方式"; done
   [[ "$(systemctl show -p LoadState --value "$service")" == not-found ]] || die '检测到同名 systemd 服务，拒绝接管'
   if [[ -e $data || -L $data ]] || id "$user" >/dev/null 2>&1; then
-    [[ -f /var/lib/colab-nexus-v2-retained && $(cat /var/lib/colab-nexus-v2-retained) == "$marker" && ! -L $data && -d $data ]] &&
+    [[ $retained == 1 && ! -L $data ]] &&
       [[ $(stat -c %U "$data") == "$user" && $(id -gn "$user") == "$user" ]] || die '已有同名数据目录或系统用户，拒绝接管'
-    retained=1
   fi
   base_tools; select_port; fetch_binary
   if ((!retained)); then
@@ -822,7 +866,7 @@ fresh_install() {
   fi
   install -d -m 0700 -o "$user" -g "$user" "$data"
   install -d -m 0755 "$app"; install -d -m 0700 "$conf"
-  printf '%s\n' "$marker" > /var/lib/colab-nexus-v2-retained
+  printf '%s\n' "$marker" > "$retained_marker"
   install -m 0755 "$tmp/binary" "$app/colab-nexus"
   install -m 0755 "$tmp/install.sh" "$app/install.sh"
   install -d -m 0755 /usr/local/bin; ln -s "$app/install.sh" "$menu_cmd"
@@ -1062,6 +1106,7 @@ remove_install() {
   require_managed
   if [[ -f $data/nexus_v2.db ]]; then check_database; fi
   if [[ -n $(saved domain) ]]; then proxy_transaction remove; fi
+  printf '%s\n' "$(saved mode)" > "$retained_mode"
   disable_panel_updates
   systemctl disable --now "$service"; rm -f "$unit"; systemctl daemon-reload
   if [[ -L $menu_cmd && $(readlink "$menu_cmd") == "$app/install.sh" ]]; then rm -f "$menu_cmd"; fi
@@ -1079,6 +1124,8 @@ case "$action" in
            if ((with_cli)); then
              say '面板已可用。官方 CLI 可独立重试：sudo colab-fleet --install-cli'
              install_cli
+           elif [[ $mode == live && ! -x $app/cli/bin/colab ]]; then
+             say '使用自有主机可直接进入「显卡池」。要添加 Google 账号，请先联网运行 sudo colab-fleet --install-cli。'
            fi;;
   bind) bind_domain;; upgrade) upgrade; sync_panel_updates;; install-cli) base_tools; install_cli;; remove) remove_install;;
   enable-panel-updates) enable_panel_updates; say '面板更新服务已启用。';;

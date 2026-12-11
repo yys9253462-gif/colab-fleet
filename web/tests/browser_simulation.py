@@ -1,4 +1,4 @@
-"""浏览器回归共用的本地演练服务与独立登录会话。"""
+"""浏览器回归共用的隔离服务与独立登录会话。"""
 
 import os
 import secrets
@@ -13,7 +13,7 @@ from playwright.sync_api import Error, sync_playwright
 
 
 @contextmanager
-def simulation(binary):
+def empty_service(binary, mode):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -21,7 +21,7 @@ def simulation(binary):
     binary = str(Path(binary).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="nexus-browser-") as data, sync_playwright() as pw:
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("COLAB_NEXUS_")}
-        env.update(COLAB_NEXUS_HOST="127.0.0.1", COLAB_NEXUS_MODE="simulation",
+        env.update(COLAB_NEXUS_HOST="127.0.0.1", COLAB_NEXUS_MODE=mode,
                    COLAB_NEXUS_PORT=str(port), COLAB_NEXUS_DATA_DIR=data)
         service = subprocess.Popen([binary, "serve"], cwd=data, env=env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -29,27 +29,33 @@ def simulation(binary):
             api = pw.request.new_context(base_url=origin)
             for _ in range(100):
                 if service.poll() is not None:
-                    raise RuntimeError("本地演练服务提前退出")
+                    raise RuntimeError("本地测试服务提前退出")
                 try:
                     health = api.get("/api/health", timeout=1000)
-                    if health.ok and health.json().get("mode") == "simulation":
+                    if health.ok and health.json().get("mode") == mode:
                         break
                 except Error:
                     pass
                 time.sleep(.1)
             else:
-                raise RuntimeError("本地演练服务未就绪")
+                raise RuntimeError("本地测试服务未就绪")
 
-            password = secrets.token_urlsafe(24)
-            setup = api.post("/api/auth/setup", data={"password": password})
-            assert setup.ok, "无法初始化本地演练口令"
-            headers = {"Authorization": "Bearer " + setup.json()["access_token"]}
             with pw.chromium.launch() as browser:
-                yield origin, password, browser, api, headers, data
+                yield origin, browser, api, data
             api.dispose()
         finally:
             service.terminate()
             service.wait(timeout=10)
+
+
+@contextmanager
+def simulation(binary):
+    with empty_service(binary, "simulation") as (origin, browser, api, data):
+        password = secrets.token_urlsafe(24)
+        setup = api.post("/api/auth/setup", data={"password": password})
+        assert setup.ok, "无法初始化本地演练口令"
+        headers = {"Authorization": "Bearer " + setup.json()["access_token"]}
+        yield origin, password, browser, api, headers, data
 
 
 def login(browser, width, origin, password):

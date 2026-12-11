@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -248,5 +249,23 @@ func TestCLIEnvironmentConcurrentIdentityAndExpiry(t *testing.T) {
 	}
 	if _, _, err := BeginCLIProfileLogin(ctx, store, s.settings.DataDir, "../escape"); !errors.Is(err, ErrNotFound) {
 		t.Fatal("accepted invalid id", err)
+	}
+}
+
+func TestMissingCLIExplainsHowToFinishInstallation(t *testing.T) {
+	t.Setenv("COLAB_NEXUS_CLI_BIN", filepath.Join(t.TempDir(), "missing-cli"))
+	_, err := cliExecutable()
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("缺少可执行文件应报告输入错误，实际为 %v", err)
+	}
+	hint := "COLAB_NEXUS_CLI_BIN"
+	switch runtime.GOOS {
+	case "windows":
+		hint = "WSL2"
+	case "linux":
+		hint = "colab-fleet --install-cli"
+	}
+	if !strings.Contains(err.Error(), hint) {
+		t.Fatalf("缺少适用于 %s 的恢复步骤：%s", runtime.GOOS, err)
 	}
 }

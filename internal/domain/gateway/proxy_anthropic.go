@@ -60,7 +60,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
 		text := fmt.Sprintf("【星穹 Anthropic 演练回显】模型 %s 已由节点 %s 完成回答。", modelName, targets[0].NodeID)
 		thinking := "正在基于 Anthropic 消息协议分析上下文。"
-		s.writeAnthropicUnary(w, r, key, targets[0], strategy, modelName, thinking, text, nil, "end_turn", 12, estimateTokens(text), isStream, started)
+		s.writeAnthropicUnary(w, r, key, targets[0], strategy, modelName, thinking, text, nil, "end_turn", 12, estimateTokens(text), isStream, started, nativeTimings{})
 		return
 	}
 
@@ -97,7 +97,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				if cTok == 0 {
 					cTok = estimateTokens(thinking + text)
 				}
-				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started)
+				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started, engineTimings(target.DeploymentID, oaiResp))
 				return
 			}
 			lastErr = callErr

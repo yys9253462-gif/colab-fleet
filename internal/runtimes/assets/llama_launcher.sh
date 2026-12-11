@@ -91,6 +91,9 @@ if command -v llama-server >/dev/null 2>&1; then
   llama-server --list-devices 2>/dev/null | head -n 6 || true
   LLAMA_HELP="$(llama-server --help 2>&1 || true)"
   LLAMA_EXTRA_FLAGS=("-np" "1")
+  if printf "%s" "$LLAMA_HELP" | grep -q -- "--metrics"; then
+    LLAMA_EXTRA_FLAGS+=("--metrics")
+  fi
   if printf "%s" "$LLAMA_HELP" | grep -q -- "--jinja"; then
     LLAMA_EXTRA_FLAGS+=("--jinja")
   fi

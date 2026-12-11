@@ -31,6 +31,7 @@ import StatusBadge from "@/shared/components/StatusBadge.vue";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ClientConnectDrawer from "./ClientConnectDrawer.vue";
+import ModelSpeedReadout from "./ModelSpeedReadout.vue";
 import { deploymentAudioProtocol } from "../playground/audioCapabilities";
 import {
   adaptLiveStatusTextForModality,
@@ -507,6 +508,11 @@ onBeforeUnmount(() => {
       show-refresh
       :refreshing="Boolean(probing)"
       @refresh="emit('refresh-telemetry', deployment.id)"
+    />
+
+    <ModelSpeedReadout
+      v-if="active && modalityMeta.kind === 'chat' && ['deployed', 'running'].includes(deployment.status)"
+      :live-status="liveStatus"
     />
 
     <!-- 启动中内嵌实时权重下载进度条（非就绪且日志出现下载进度时展示） -->

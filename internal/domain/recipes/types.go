@@ -324,28 +324,37 @@ type DeploymentReconfigureResponse struct {
 	Message         string              `json:"message"`
 }
 
+// DeploymentInferenceSpeed 是推理引擎实际报告的分阶段 token 速率。
+type DeploymentInferenceSpeed struct {
+	SampledAt                 string   `json:"sampled_at,omitempty" doc:"请求原生计时对应的完成时间，UTC"`
+	Source                    string   `json:"source" doc:"采样来源与口径"`
+	GenerationTokensPerSecond *float64 `json:"generation_tokens_per_second,omitempty" doc:"生成速度（token/s）"`
+	PromptTokensPerSecond     *float64 `json:"prompt_tokens_per_second,omitempty" doc:"提示词处理速度（token/s）"`
+}
+
 // DeploymentLiveStatusResponse 表示单个部署的实时启动阶段、脱敏日志与单卡遥测状态。
 type DeploymentLiveStatusResponse struct {
-	DeploymentID    string   `json:"deployment_id"`
-	NodeID          string   `json:"node_id"`
-	ModelName       string   `json:"model_name"`
-	Mode            string   `json:"mode"`
-	Stage           string   `json:"stage"` // ready | loading | downloading | starting | failed | stopped | unknown
-	StageLabel      string   `json:"stage_label"`
-	Ready           bool     `json:"ready"`
-	ProcessAlive    bool     `json:"process_alive"`
-	Port            int      `json:"port"`
-	LatencyMS       int      `json:"latency_ms"`
-	RecentLogs      []string `json:"recent_logs"`
-	Hint            string   `json:"hint"`
-	VRAMUsedGB      *float64 `json:"vram_used_gb,omitempty"`
-	VRAMTotalGB     *float64 `json:"vram_total_gb,omitempty"`
-	VRAMPercent     *float64 `json:"vram_percent,omitempty"`
-	GPUUtilPercent  *float64 `json:"gpu_util_percent,omitempty"`
-	GPUTemperatureC *float64 `json:"gpu_temperature_c,omitempty"`
-	ReadyAt         string   `json:"ready_at,omitempty"`
-	ElapsedSeconds  int      `json:"elapsed_seconds"`
-	CheckedAt       string   `json:"checked_at"`
+	InferenceSpeed  *DeploymentInferenceSpeed `json:"inference_speed,omitempty" doc:"引擎已报告的速度，缺失的阶段没有可用样本"`
+	DeploymentID    string                    `json:"deployment_id"`
+	NodeID          string                    `json:"node_id"`
+	ModelName       string                    `json:"model_name"`
+	Mode            string                    `json:"mode"`
+	Stage           string                    `json:"stage"` // ready | loading | downloading | starting | failed | stopped | unknown
+	StageLabel      string                    `json:"stage_label"`
+	Ready           bool                      `json:"ready"`
+	ProcessAlive    bool                      `json:"process_alive"`
+	Port            int                       `json:"port"`
+	LatencyMS       int                       `json:"latency_ms"`
+	RecentLogs      []string                  `json:"recent_logs"`
+	Hint            string                    `json:"hint"`
+	VRAMUsedGB      *float64                  `json:"vram_used_gb,omitempty"`
+	VRAMTotalGB     *float64                  `json:"vram_total_gb,omitempty"`
+	VRAMPercent     *float64                  `json:"vram_percent,omitempty"`
+	GPUUtilPercent  *float64                  `json:"gpu_util_percent,omitempty"`
+	GPUTemperatureC *float64                  `json:"gpu_temperature_c,omitempty"`
+	ReadyAt         string                    `json:"ready_at,omitempty"`
+	ElapsedSeconds  int                       `json:"elapsed_seconds"`
+	CheckedAt       string                    `json:"checked_at"`
 }
 
 // DeploymentHealthResponse 表示单部署只读存活探测结果。

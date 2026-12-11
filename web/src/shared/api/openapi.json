@@ -1887,6 +1887,33 @@
         ],
         "type": "object"
       },
+      "DeploymentInferenceSpeed": {
+        "additionalProperties": false,
+        "properties": {
+          "generation_tokens_per_second": {
+            "description": "生成速度（token/s）",
+            "format": "double",
+            "type": "number"
+          },
+          "prompt_tokens_per_second": {
+            "description": "提示词处理速度（token/s）",
+            "format": "double",
+            "type": "number"
+          },
+          "sampled_at": {
+            "description": "请求原生计时对应的完成时间，UTC",
+            "type": "string"
+          },
+          "source": {
+            "description": "采样来源与口径",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "type": "object"
+      },
       "DeploymentListResponse": {
         "additionalProperties": false,
         "properties": {
@@ -1963,6 +1990,10 @@
           },
           "hint": {
             "type": "string"
+          },
+          "inference_speed": {
+            "$ref": "#/components/schemas/DeploymentInferenceSpeed",
+            "description": "引擎已报告的速度，缺失的阶段没有可用样本"
           },
           "latency_ms": {
             "format": "int64",

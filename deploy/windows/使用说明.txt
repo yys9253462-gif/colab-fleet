@@ -1,22 +1,23 @@
 星穹算力台 · Windows 桌面版
 
-首次启动
-将压缩包全部解压到任意文件夹，然后双击「启动星穹算力台.cmd」。在 Windows 资源管理器中直接双击同目录的 EXE 也会启动桌面版。浏览器打开后，按页面提示创建自己的管理员口令。使用本地面板无需安装 Go、Node.js 或数据库。
+先选安装位置
+Windows 10/11 x64 桌面版以真实模式运行。要通过 Google 官方 Colab CLI 绑定账号、申请云端显卡，请在启用 systemd 的 WSL2 Ubuntu 或 Linux VPS 中按项目首页的「安装到 VPS」步骤安装整个面板，再用 Windows 浏览器访问。
+https://github.com/yys9253462-gif/colab-fleet#安装到-vps
 
-访问和退出
-服务只监听本机。浏览器未自动打开时，复制控制台显示的网址。首次使用优先选 8765 端口，端口被占用时自动选择可用端口。请保留控制台窗口，结束使用时回到窗口按 Ctrl+C。
+首次启动 Windows 桌面版
+右键点击下载的 ZIP，选择「全部解压缩」，解压到自己可写的文件夹，双击「启动星穹算力台.cmd」。也可以在资源管理器中双击同目录的 EXE。浏览器打开后，按提示设置管理员口令。使用本机面板无需安装 Go、Node.js 或数据库。
+
+重新打开与退出
+服务启动后请保留控制台窗口。如果浏览器没有自动打开或标签页被关闭，复制控制台显示的完整网址，在本机浏览器打开。首次启动优先使用 8765，端口被占用时会选择空闲端口。回到控制台按 Ctrl+C 可退出。
+
+遇到启动问题
+• 提示找不到 EXE：确认启动脚本和 colab-nexus-v2-windows-amd64.exe 在同一个解压后的目录，缺失时重新下载完整 ZIP。
+• 提示该数据目录正在使用：查看原来的控制台，打开其显示的网址。
+• 首次启动报告 COLAB_NEXUS_MODE 为 simulation：将 Windows 用户环境变量 COLAB_NEXUS_MODE 设为 live，保存后重新打开启动程序。
+• 提示数据目录无法创建或写入：确认当前 Windows 用户对该目录有写入权限。
 
 数据和升级
-默认数据目录是 %LOCALAPPDATA%\ColabNexus\data。下次启动会沿用原数据和端口。升级前按 Ctrl+C 等程序退出，备份整个数据目录，然后解压新版并启动。备份包含账号凭据和数据库，请保存在私有位置。
-
-演练
-在解压目录打开 PowerShell，使用下面三行启动独立的本地演练，演练模式不需要真实显卡。
-$env:COLAB_NEXUS_MODE = "simulation"
-$env:COLAB_NEXUS_DATA_DIR = "$env:LOCALAPPDATA\ColabNexus\simulation"
-.\colab-nexus-v2-windows-amd64.exe desktop
-
-真实 Colab 账号
-Google 官方 Colab CLI 目前支持 Linux 和 macOS。在 Windows 电脑上使用真实 Colab 账号时，请在 WSL2 的 Linux 环境中运行 Linux 版算力台和官方 CLI，或采用 Linux VPS 版，随后在 Windows 浏览器中访问。
+默认数据目录是 %LOCALAPPDATA%\ColabNexus\data。重启后会优先沿用原端口。手动升级前按 Ctrl+C 等程序退出，备份整个数据目录，再解压新版并启动。备份含账号凭据和数据库，请保存在私有位置。
 
 源码与许可
 项目以 GNU GPL 第 3 版或任何更高版本发布。LICENSE 为完整许可。请在对应版本的 Release 中下载项目源码包（Source code）、THIRD-PARTY-NOTICES.txt 及第三方源码包 colab-nexus-v2-third-party-sources.zip。

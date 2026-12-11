@@ -40,7 +40,7 @@ hold() {
   for ((i=0;i<50;i++)); do [[ ! -f $tmp/ready ]] || return 0; sleep .1; done
   echo '占端口的测试进程未就绪' >&2; exit 1
 }
-fresh() { bash "$script" --install --mode simulation --tag "$version" --assets-dir "$assets" --port "$1"; }
+fresh() { bash "$script" --install --tag "$version" --assets-dir "$assets" --port "$1"; }
 verify() {
   actual=$(cat /etc/colab-nexus-v2/port)
   [[ $(curl --noproxy '*' -fsS "http://127.0.0.1:$1/") == original ]]

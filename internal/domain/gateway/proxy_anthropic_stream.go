@@ -125,6 +125,7 @@ func (s *Service) forwardAnthropicStream(
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
 	sawChoices := false
+	var timings nativeTimings
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 
 	for !writeFailed {
@@ -150,6 +151,7 @@ func (s *Service) forwardAnthropicStream(
 					}
 					break
 				}
+				timings.observeChunk(target.DeploymentID, chunk, sawChoices)
 				if pt, ct := extractUsageInts(chunk); pt > 0 || ct > 0 {
 					if pt > 0 {
 						promptTok = pt
@@ -267,12 +269,16 @@ func (s *Service) forwardAnthropicStream(
 			"usage": map[string]any{"output_tokens": compTok},
 		})
 		emit("message_stop", map[string]any{"type": "message_stop"})
+		if writeFailed || r.Context().Err() != nil {
+			streamStatus, streamErrMsg = 499, "客户端在 Anthropic 流式输出途中断开连接"
+		}
 	}
 
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: streamStatus,
 		PromptTokens: promptTok, CompletionTokens: compTok,
+		timings:   timings,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
 	})
 	if streamStatus != http.StatusOK {
@@ -292,12 +298,14 @@ func (s *Service) writeAnthropicUnary(
 	inTok, outTok int,
 	isStream bool,
 	started time.Time,
+	timings nativeTimings,
 ) {
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: http.StatusOK,
 		PromptTokens: inTok, CompletionTokens: outTok,
+		timings:   timings,
 		LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 	})
 

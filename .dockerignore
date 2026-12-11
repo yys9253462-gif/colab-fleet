@@ -1,0 +1,17 @@
+# 构建仅使用下列源码，避免打包本机配置、数据和依赖。
+**
+!go.mod
+!go.sum
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!web/
+!web/**
+!deploy/
+!deploy/Dockerfile
+**/.env
+**/.env.*
+**/__pycache__
+web/node_modules
+web/dist

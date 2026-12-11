@@ -1,0 +1,113 @@
+<script setup lang="ts">
+import { computed, ref, watch } from "vue";
+import { Gauge } from "lucide-vue-next";
+import type { components } from "@/shared/api/schema.generated";
+import { formatDateTime, formatShortTime } from "@/shared/utils/format";
+
+type LiveStatus = components["schemas"]["DeploymentLiveStatusResponse"];
+const props = defineProps<{ liveStatus?: LiveStatus }>();
+
+const sample = computed(() => props.liveStatus?.ready ? props.liveStatus.inference_speed : undefined);
+const sourceLabel = computed(() => {
+  switch (sample.value?.source) {
+    case "llamacpp_metrics": return "llama.cpp · 引擎累计均值";
+    case "llamacpp_response": return "llama.cpp · 最近一次有计时的请求";
+    case "vllm_metrics": return "vLLM · 引擎累计均值";
+    default: return sample.value ? "引擎统计" : "暂无数据";
+  }
+});
+
+const fromResponse = computed(() => sample.value?.source === "llamacpp_response");
+const sourceHint = computed(() => {
+  if (fromResponse.value) return "最近一次成功请求中，引擎返回的生成速度与提示词处理速度";
+  if (sample.value) return "引擎记录的各阶段 token 数除以对应阶段的累计处理耗时";
+  return "本次没有可用的速度样本";
+});
+const measuredAt = computed(() => fromResponse.value ? sample.value?.sampled_at : props.liveStatus?.checked_at);
+
+const formatter = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
+function formatRate(value?: number | null) {
+  if (value == null || !Number.isFinite(value) || value < 0) return null;
+  if (value > 0 && value < 0.1) return "<0.1";
+  return formatter.format(value);
+}
+
+const rates = computed(() => [
+  { name: "生成", value: formatRate(sample.value?.generation_tokens_per_second) },
+  { name: "提示词处理", value: formatRate(sample.value?.prompt_tokens_per_second) }
+]);
+type SpeedPoint = { time: number; rate: number };
+const history = ref<SpeedPoint[]>([]);
+watch(
+  [sample, measuredAt, () => props.liveStatus?.deployment_id, () => props.liveStatus?.ready_at],
+  ([speed, measured, id, ready], [previous, , previousId, previousReady]) => {
+    const time = Date.parse(measured ?? "");
+    const rate = speed?.generation_tokens_per_second;
+    if (!Number.isFinite(time) || rate == null || !Number.isFinite(rate) || rate < 0) {
+      history.value = [];
+      return;
+    }
+    const last = history.value[history.value.length - 1];
+    if (!last || speed?.source !== previous?.source || id !== previousId || ready !== previousReady || time < last.time) {
+      history.value = [{ time, rate }];
+    } else if (time === last.time) {
+      last.rate = rate;
+    } else {
+      history.value = [...history.value.slice(-11), { time, rate }];
+    }
+  },
+  { immediate: true }
+);
+
+const trend = computed(() => {
+  const samples = history.value;
+  if (samples.length < 2) return null;
+  const first = samples[0].time;
+  const last = samples[samples.length - 1].time;
+  const values = samples.map(p => p.rate);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  // 手动刷新间隔不固定，横坐标按两次观测之间的实际时差计算。
+  const points = samples.map(({ time, rate }) => {
+    const x = 2 + 112 * (time - first) / (last - first);
+    const y = max === min ? 12 : 22 - 20 * (rate - min) / (max - min);
+    return `${x.toFixed(2)},${y.toFixed(2)}`;
+  }).join(" ");
+  const label = `生成速度趋势 · ${samples.length} 次观测 · ${formatRate(min)}–${formatRate(max)} token/s`;
+  return { points, label, timeRange: `${formatDateTime(first)} 至 ${formatDateTime(last)}` };
+});
+</script>
+
+<template>
+  <section aria-label="推理速度" class="rounded-xl border border-nexus-border bg-nexus-elevated/60 px-3 py-2 sm:flex sm:flex-wrap sm:items-center sm:gap-x-6">
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+      <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
+        <Gauge aria-hidden="true" class="h-3.5 w-3.5 text-sky-500" />推理速度
+      </span>
+      <span class="text-nexus-muted" :title="sourceHint">{{ sourceLabel }}</span>
+    </div>
+    <dl class="mt-2 flex flex-wrap items-baseline gap-x-5 gap-y-1 sm:mt-0">
+      <div v-for="rate in rates" :key="rate.name" class="inline-flex items-baseline gap-1.5">
+        <dt class="text-[11px] text-nexus-muted">{{ rate.name }}</dt>
+        <dd class="whitespace-nowrap">
+          <template v-if="rate.value !== null">
+            <strong class="font-mono text-base font-semibold tabular-nums text-nexus-text">{{ rate.value }}</strong>
+            <span class="ml-1 text-[10px] text-nexus-muted">token/s</span>
+          </template>
+          <span v-else class="text-nexus-muted" aria-label="暂无数据">—</span>
+        </dd>
+      </div>
+    </dl>
+    <figure v-if="trend" class="mt-2 flex items-center gap-2 text-[10px] text-nexus-muted sm:mt-0">
+      <figcaption>生成趋势</figcaption>
+      <svg role="img" :aria-label="trend.label" viewBox="0 0 116 24" class="h-6 w-24 text-sky-500">
+        <title>{{ trend.label }} · {{ trend.timeRange }}</title>
+        <polyline :points="trend.points" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </figure>
+    <time v-if="measuredAt" :datetime="measuredAt"
+      class="mt-1 block text-[10px] tabular-nums text-nexus-muted sm:ml-auto sm:mt-0">
+      {{ fromResponse ? "请求完成" : "采样" }} {{ formatShortTime(measuredAt) }}
+    </time>
+  </section>
+</template>

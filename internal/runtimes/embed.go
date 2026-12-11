@@ -3,6 +3,7 @@ package runtimes
 
 import (
 	"embed"
+	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"regexp"
@@ -72,6 +73,8 @@ type HealthProbeParams struct {
 	Port            int
 	HealthPath      string
 	ExpectedLogFile string
+	SpeedEngine     string
+	SpeedModel      string
 }
 
 func mustReadAsset(name string) string {
@@ -453,10 +456,21 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 	if expLog != "" && !safeLogFileRe.MatchString(expLog) {
 		expLog = ""
 	}
+	speedEngine := p.SpeedEngine
+	if (speedEngine != "llama-server" && speedEngine != "vllm") || len(p.SpeedModel) == 0 || len(p.SpeedModel) > 512 {
+		speedEngine = ""
+	}
+	speedModel := ""
+	if speedEngine != "" {
+		speedModel = base64.StdEncoding.EncodeToString([]byte(p.SpeedModel))
+	}
 	r := strings.NewReplacer(
 		"{{PORT}}", strconv.Itoa(p.Port),
 		"{{HEALTH_PATH}}", hpath,
 		"{{EXPECTED_LOG}}", expLog,
+		"{{SPEED_ENGINE}}", speedEngine,
+		"{{SPEED_MODEL}}", speedModel,
+		"{{MODEL_SPEED_PROBE_PY}}", mustReadAsset("model_speed_probe.py"),
 	)
 	return r.Replace(mustReadAsset("health_probe.sh")) + "\n", nil
 }

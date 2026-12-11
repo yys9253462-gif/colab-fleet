@@ -16,6 +16,7 @@ import (
 
 // LiveProbeParsed 表示从远端探针标准输出解析出的结构化状态与显卡遥测。
 type LiveProbeParsed struct {
+	InferenceSpeed  *DeploymentInferenceSpeed
 	HTTPCode        int
 	hasHTTPStatus   bool
 	ProcessAlive    bool
@@ -53,7 +54,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if dep.Mode == string(core.ModeSimulation) {
 		total := 24.0
 		used := 0.0
-		_ = s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(vram_total_gb, 0), COALESCE(vram_used_gb, 0) FROM pool_nodes WHERE id = ?`, dep.NodeID).Scan(&total, &used)
+		_ = s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(vram_total_gb, 0), COALESCE(vram_used_gb, 0) FROM pool_nodes WHERE id = ?`, dep.NodeID).Scan(&total, &used)
 		if total <= 0 {
 			total = 24.0
 		}
@@ -89,11 +90,17 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if dep.TuningProtocol != string(catalog.ProtocolChat) {
 		healthPath = "/health"
 	}
+	var speedEngine string
+	if dep.TuningProtocol == string(catalog.ProtocolChat) && (dep.EngineType == string(catalog.EngineLlamaServer) || dep.EngineType == string(catalog.EngineVLLM)) {
+		speedEngine = dep.EngineType
+	}
 	expectedLog := expectedLogFileForDeployment(dep, port)
 	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{
 		Port:            port,
 		HealthPath:      healthPath,
 		ExpectedLogFile: expectedLog,
+		SpeedEngine:     speedEngine,
+		SpeedModel:      dep.ModelName,
 	})
 	if err != nil {
 		return DeploymentLiveStatusResponse{}, err
@@ -179,16 +186,25 @@ WHERE id = ? AND status = ?`, nextStatus, now, dep.ID, dep.Status)
 		if shouldStampReady && readyAt == "" {
 			var saved string
 			// 条件更新可能因并发停服影响 0 行：只回显真正落库的时间，不凭空填 now。
-			if qErr := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&saved); qErr == nil && saved != "" {
+			if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&saved); qErr == nil && saved != "" {
 				readyAt = saved
 			}
+		}
+	}
+	// 只有当前端口已确认部署模型身份，才向用户报告该模型的速度。
+	var speed *DeploymentInferenceSpeed
+	if ready && parsed.ProcessAlive {
+		if speedSourceMatchesEngine(parsed.InferenceSpeed, speedEngine) {
+			speed = parsed.InferenceSpeed
+		} else if speedEngine == string(catalog.EngineLlamaServer) {
+			speed = s.latestLlamaResponseSpeed(ctx, dep.ID)
 		}
 	}
 	// 状态未跃迁（升级前已在线或已失败的历史记录）不补写 ready_at，否则首次探活会把耗时记成"升级至今"。
 	return DeploymentLiveStatusResponse{
 		DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
 		Stage: stage, StageLabel: label, Ready: ready, ProcessAlive: parsed.ProcessAlive,
-		Port: port, LatencyMS: latMS, RecentLogs: parsed.Logs, Hint: hint,
+		Port: port, LatencyMS: latMS, RecentLogs: parsed.Logs, Hint: hint, InferenceSpeed: speed,
 		VRAMUsedGB: parsed.VRAMUsedGB, VRAMTotalGB: parsed.VRAMTotalGB, VRAMPercent: parsed.VRAMPercent,
 		GPUUtilPercent: parsed.GPUUtilPercent, GPUTemperatureC: parsed.GPUTemperatureC,
 		ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, nextStatus, nowTime),
@@ -208,7 +224,7 @@ WHERE id = ? AND COALESCE(ready_at, '') = ''`, nowISO, depID)
 		return "", err
 	}
 	var saved string
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, depID).Scan(&saved); err != nil {
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, depID).Scan(&saved); err != nil {
 		return nowISO, nil
 	}
 	return saved, nil
@@ -280,6 +296,8 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 					out.ServedModels = append(out.ServedModels, cm)
 				}
 			}
+		case !logStarted && out.InferenceSpeed == nil && strings.HasPrefix(line, "__NEXUS_SPEED__:"):
+			out.InferenceSpeed = parseInferenceSpeed(strings.TrimPrefix(line, "__NEXUS_SPEED__:"))
 		case line == "__NEXUS_LOG_START__":
 			inLog, logStarted = true, true
 		case strings.HasPrefix(line, "__NEXUS_GPU__:"):

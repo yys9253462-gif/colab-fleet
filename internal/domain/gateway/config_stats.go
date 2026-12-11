@@ -167,18 +167,15 @@ func (s *Service) LogRequest(ctx context.Context, entry GatewayRequestLog) {
 		entry.Mode = string(s.RuntimeMode(ctx))
 	}
 	entry.Protocol = strings.ToLower(strings.TrimSpace(entry.Protocol))
+	if entry.StatusCode != 200 || entry.Mode != string(core.ModeLive) {
+		entry.timings = nativeTimings{}
+	}
 	if s.logWriter != nil {
 		s.logWriter.enqueue(entry)
 		return
 	}
 	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(
-			ctx, insertRequestLogSQL,
-			entry.ID, entry.Protocol, entry.Model, entry.NodeID, entry.KeyID,
-			entry.RoutingStrategy, entry.StatusCode, entry.PromptTokens,
-			entry.CompletionTokens, entry.LatencyMS, entry.Mode,
-			RedactSecretText(entry.ErrorMessage), entry.CreatedAt,
-		)
+		_, err := s.store.SQL.ExecContext(ctx, insertRequestLogSQL, entry.insertArgs()...)
 		return err
 	})
 }

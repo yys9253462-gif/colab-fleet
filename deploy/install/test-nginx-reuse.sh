@@ -99,7 +99,7 @@ unknown=unmatched.example.test
 unknown_http=$(curl -s -H "Host: $unknown" http://127.0.0.1/api/ready)
 # 未知名称必定与原站证书不匹配，仅在这一个负面用例中检查应用层默认站点。
 unknown_https=$(curl -ksS --resolve "$unknown:443:127.0.0.1" "https://$unknown/api/ready")
-run --install --mode simulation --port "$port" --tag "$version" --assets-dir "$assets"
+run --install --port "$port" --tag "$version" --assets-dir "$assets"
 python3 - "$port" <<'PY'
 import json, secrets, sys, urllib.request
 url = f"http://127.0.0.1:{sys.argv[1]}/api/auth/setup"
@@ -181,7 +181,7 @@ sed -i '/listen 443 ssl;/d; /ssl_certificate/d' "$old_site"
 systemctl reload nginx
 no_https() { [[ -z $(ss -Hln 'sport = :443') ]]; }
 wait_for no_https
-run --install --mode simulation --port "$port" --tag "$version" --assets-dir "$assets"
+run --install --port "$port" --tag "$version" --assets-dir "$assets"
 run --bind-domain "$panel"
 panel_ready "$panel"
 [[ "$(curl -fsS -H "Host: $previous" http://127.0.0.1/)" == existing-site ]]

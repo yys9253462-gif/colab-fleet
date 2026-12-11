@@ -8,7 +8,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {
-    ".gitattributes", ".gitignore", "LICENSE", "Makefile", "README.md",
+    ".dockerignore", ".gitattributes", ".gitignore", "LICENSE", "Makefile", "README.md",
     "go.mod", "go.sum", "install.sh",
 }
 PUBLIC_DOCS = {"docs/ADD_MODEL_GUIDE.md", "docs/ARCHITECTURE_V2.md", "docs/MIGRATION_FROM_V1.md"}

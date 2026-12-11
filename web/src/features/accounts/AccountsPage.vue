@@ -210,6 +210,16 @@ const deleteAccountMutation = useMutation({
 const accounts = computed(() => accountsQuery.data.value?.items ?? []);
 const batchesAccount = computed(() => accounts.value.find((acc) => acc.id === batchesAccountId.value) ?? null);
 const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simulation");
+// 入门引导直达现有表单。打开表单本身不会创建授权环境，刷新和返回也不会再次弹窗。
+watch([() => route.query.connect, () => accountsQuery.data.value?.mode], ([connect, mode]) => {
+  if (connect !== "colab" || !mode) return;
+  if (mode === "live" && !pendingRestore && !oauthOpen.value && !route.query.cli_oauth) {
+    cliAccountOpen.value = true;
+  }
+  const { connect: _, ...query } = route.query;
+  void router.replace({ path: route.path, query, hash: route.hash });
+}, { immediate: true });
+
 const cooldownCount = computed(() => accounts.value.filter((acc) => acc.status === "cooldown").length);
 
 const reportedAccounts = computed(() => accounts.value.filter((acc) => acc.cu_balance_reported !== false));

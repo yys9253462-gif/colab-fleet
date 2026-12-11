@@ -290,6 +290,7 @@ func (s *Service) forwardChatUnary(
 		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		LatencyMS: latency,
+		timings:   engineTimings(target.DeploymentID, respObj),
 	})
 	return nil
 }
@@ -341,6 +342,7 @@ func (s *Service) forwardChatStream(
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
 	sawChoices, sawDone := false, false
+	var timings nativeTimings
 	for {
 		line, readErr := reader.ReadString('\n')
 		if len(line) > 0 {
@@ -371,6 +373,7 @@ func (s *Service) forwardChatStream(
 					}
 					choices, _ := chunk["choices"].([]any)
 					sawChoices = sawChoices || len(choices) > 0
+					timings.observeChunk(target.DeploymentID, chunk, sawChoices)
 					pt, ct := extractUsageInts(chunk)
 					if pt > 0 {
 						usagePrompt = pt
@@ -447,6 +450,7 @@ func (s *Service) forwardChatStream(
 		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 		RoutingStrategy: strategy, StatusCode: streamStatus,
 		PromptTokens: usagePrompt, CompletionTokens: usageComp,
+		timings:   timings,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
 	})
 	if streamStatus != http.StatusOK {

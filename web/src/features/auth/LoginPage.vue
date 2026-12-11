@@ -73,6 +73,14 @@ const lockoutFormatted = computed(() => {
   return rem > 0 ? `${min} 分 ${rem} 秒` : `${min} 分钟`;
 });
 
+const setupLengthError = computed(() => {
+  // 服务端用去掉首尾 Unicode 空白后的字符数判断最短长度，总长度按原值计算。
+  const trimmed = password.value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+  if (Array.from(trimmed).length < 8) return "请设置至少 8 个字符的口令，首尾空白不计入最少字符数";
+  if (Array.from(password.value).length > 128) return "管理员口令最多可输入 128 个字符";
+  return "";
+});
+
 const strength = computed<PasswordStrength>(() => {
   const pwd = password.value;
   if (!pwd) {
@@ -81,8 +89,11 @@ const strength = computed<PasswordStrength>(() => {
       label: "待输入",
       barColor: "bg-nexus-elevated",
       textColor: "text-nexus-muted",
-      tip: "至少 8 位字符"
+      tip: "可设置 8～128 个字符"
     };
+  }
+  if (setupLengthError.value) {
+    return { score: 1, label: "长度不符", barColor: "bg-rose-500", textColor: "text-rose-500 dark:text-rose-400", tip: setupLengthError.value };
   }
   const len = Array.from(pwd).length;
   let score = 0;
@@ -91,11 +102,10 @@ const strength = computed<PasswordStrength>(() => {
   const kinds = [/[a-z]/.test(pwd), /[A-Z]/.test(pwd), /\d/.test(pwd), /[^a-zA-Z0-9]/.test(pwd)].filter(Boolean).length;
   if (kinds >= 2) score += 1;
   if (kinds >= 3) score += 1;
-  if (len < 8) score = Math.min(score, 1);
 
   const clamped = Math.max(1, Math.min(4, score)) as 1 | 2 | 3 | 4;
   if (clamped === 1) {
-    return { score: 1, label: "偏弱", barColor: "bg-rose-500", textColor: "text-rose-500 dark:text-rose-400", tip: len < 8 ? "需至少 8 位" : "建议混用字母与数字" };
+    return { score: 1, label: "偏弱", barColor: "bg-rose-500", textColor: "text-rose-500 dark:text-rose-400", tip: "建议混用字母与数字" };
   }
   if (clamped === 2) {
     return { score: 2, label: "尚可", barColor: "bg-amber-500", textColor: "text-amber-600 dark:text-amber-300", tip: "满足基础安全要求" };
@@ -162,8 +172,8 @@ async function handleSubmit() {
     return;
   }
   if (isSetupMode.value) {
-    if (Array.from(password.value).length < 8) {
-      errorText.value = "首次设置的管理员口令不能少于 8 位";
+    if (setupLengthError.value) {
+      errorText.value = setupLengthError.value;
       passwordInputRef.value?.focus();
       return;
     }
@@ -185,6 +195,18 @@ async function handleSubmit() {
     await router.replace(safeRedirectTarget.value || { name: "dashboard" });
   } catch (err) {
     if (err instanceof ApiError) {
+      if (isSetupMode.value && err.status === 409) {
+        // 安装终端或另一标签已完成设密，改用登录表单并保留原来的目标页。
+        auth.initialized = true;
+        password.value = "";
+        confirmPassword.value = "";
+        showPassword.value = false;
+        showConfirmPassword.value = false;
+        await nextTick();
+        errorText.value = "管理员口令已设置。请输入已设置的口令登录。";
+        passwordInputRef.value?.focus();
+        return;
+      }
       errorText.value = err.detail;
       if (err.status === 429) {
         const fallbackSec = Number(err.detail.match(/(\d+)\s*秒/)?.[1] || 0);
@@ -276,7 +298,7 @@ async function handleSubmit() {
             <div class="flex items-center gap-2 text-sm font-semibold text-nexus-text">
               <KeyRound v-if="isSetupMode" class="h-4 w-4 text-emerald-500" />
               <ShieldCheck v-else class="h-4 w-4 text-sky-500" />
-              <span>{{ isSetupMode ? "初始化本地管理口令" : "管理员登录" }}</span>
+              <span>{{ isSetupMode ? "首次设置管理员口令" : "管理员登录" }}</span>
             </div>
             <span
               v-if="safeRedirectTarget && !isSetupMode"
@@ -286,14 +308,14 @@ async function handleSubmit() {
             </span>
           </div>
           <p class="mt-1 text-xs text-nexus-muted">
-            {{ isSetupMode ? "仅用于锁定本控制台，与谷歌账号密码无关" : "输入本控制台的本地管理口令以进入工作台" }}
+            {{ isSetupMode ? "设置以后，每次登录这个面板都使用此口令。" : "输入本控制台的本地管理口令以进入工作台" }}
           </p>
         </div>
 
         <form class="space-y-4" novalidate @submit.prevent="handleSubmit">
           <div>
             <label for="admin-password" class="mb-1.5 block text-xs font-medium text-nexus-secondary">
-              {{ isSetupMode ? "管理口令（至少 8 位）" : "管理口令" }}
+              {{ isSetupMode ? "管理口令（8～128 个字符）" : "管理口令" }}
             </label>
             <div class="relative">
               <Lock class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-nexus-muted" />
@@ -304,7 +326,7 @@ async function handleSubmit() {
                 :type="showPassword ? 'text' : 'password'"
                 :autocomplete="isSetupMode ? 'new-password' : 'current-password'"
                 :disabled="isLockedOut"
-                :placeholder="isSetupMode ? '设置至少 8 位管理口令' : '输入管理员口令'"
+                :placeholder="isSetupMode ? '设置面板管理员口令' : '输入管理员口令'"
                 class="nexus-input py-2.5 pl-10 pr-10 text-sm focus:shadow-[0_0_0_3px_rgba(59,130,246,0.14)] disabled:cursor-not-allowed disabled:opacity-55"
                 @keydown="handleCapsCheck"
                 @keyup="handleCapsCheck"
