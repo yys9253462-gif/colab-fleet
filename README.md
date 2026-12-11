@@ -8,7 +8,7 @@
 
 **使用 Colab 云卡**（Windows 10/11 x64）　[下载 Windows 图形云卡安装器](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-nexus-v2-windows-wsl2-amd64.exe)
 
-双击下载的 EXE，在窗口点「开始安装或打开」。安装器会优先使用已有的 WSL2 Ubuntu 或 Debian，没有个人发行版时才下载 Ubuntu 24.04。「打开面板」可用后就可以设置口令，等窗口显示云卡面板已就绪，再到「账号」完成 Google 授权。今后双击同一个 EXE 即可重新打开。[云卡安装说明](deploy/windows/使用说明.txt)
+双击下载的 EXE，在窗口点「开始安装或打开」。安装器会优先使用已有的 WSL2 Ubuntu 或 Debian，没有个人发行版时才下载 Ubuntu 24.04。首次安装面板会联网获取 GitHub 最新正式版，校验 SHA-256 后安装。「打开面板」可用后就可以设置口令，等窗口显示云卡面板已就绪，再到「账号」完成 Google 授权。今后双击同一个 EXE 即可重新打开。[云卡安装说明](deploy/windows/使用说明.txt)
 
 **使用自己的 GPU 服务器**（Windows 10/11 x64）　[下载 Windows 桌面版](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-nexus-v2-windows-amd64.exe)
 

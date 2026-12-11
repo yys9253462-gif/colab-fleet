@@ -36,12 +36,48 @@ if [[ " $* " == *" --with-cli "* ]]; then
   chmod +x "$T/app/cli/bin/colab"
 fi
 FIXTURE
-digest=$(sha256sum "$t/download" | cut -d' ' -f1)
+# 伪造 GitHub 公开发行回执，用两组标签和不同的附件内容验证同一启动器。
+repo=yys9253462-gif/colab-fleet
+api="https://api.github.com/repos/$repo/releases/latest"
+release_fixture() {
+    python3 - "$t" "${1:-valid}" > "$t/release.json" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+root, case = Path(sys.argv[1]), sys.argv[2]
+asset = {"name": "install.sh", "state": "uploaded",
+         "digest": "sha256:" + hashlib.sha256((root / "download").read_bytes()).hexdigest()}
+release = {"tag_name": (root / "tag").read_text().strip(), "draft": False,
+           "prerelease": False, "assets": [asset]}
+if case == "missing-asset":
+    release["assets"] = []
+elif case == "duplicate":
+    release["assets"].append(asset.copy())
+elif case == "no-digest":
+    del asset["digest"]
+elif case == "bad-digest":
+    asset["digest"] = "sha256:" + "g" * 64
+elif case == "incomplete":
+    asset["state"] = "starter"
+elif case in ("draft", "prerelease"):
+    release[case] = True
+elif case == "unknown-status":
+    del release["prerelease"]
+elif case == "unsafe-tag":
+    release["tag_name"] = "../latest"
+elif case != "valid":
+    sys.exit("未知的测试场景")
+json.dump(release, sys.stdout)
+PY
+}
+echo v91.2.3 > "$t/tag"
+release_fixture
 sed -e "s|^export PATH=.*|export PATH=$t/bin:/usr/sbin:/usr/bin:/bin|" \
     -e "s|^app=.*|app=$t/app|" -e "s|^conf=.*|conf=$t/conf|" \
     -e "s|/var/lib/colab-nexus-v2-retained|$t/retained|g" \
-    -e "s|/run/systemd/system|$t/systemd|g" -e "s|/proc/1/comm|$t/init|g" \
-    -e "s|^installer_sha=.*|installer_sha=$digest|" "$guest" > "$t/guest"
+    -e "s|/run/systemd/system|$t/systemd|g" -e "s|/proc/1/comm|$t/init|g" "$guest" > "$t/guest"
 echo systemd > "$t/init"
 cat > "$t/bin/systemctl" <<'MOCK'
 #!/bin/bash
@@ -53,10 +89,25 @@ esac
 MOCK
 cat > "$t/bin/curl" <<'MOCK'
 #!/bin/bash
-case "$*" in
-    *releases/download*) cp "$T/download" "${!#}";;
-    */api/ready) echo '{"ready":true}';;
-    */api/health) printf '{"mode":"%s","status":"ok","role":"all","version":"2.1.6"}\n' "${MODE:-live}";;
+set -eu
+url='' output=''
+while (($#)); do
+    case $1 in
+        -o|--output) output=$2; shift;;
+        http://*|https://*) url=$1;;
+    esac
+    shift
+done
+repo=yys9253462-gif/colab-fleet
+[[ $url != https://* ]] || echo "$url" >> "$T/requests"
+case "$url" in
+    "https://api.github.com/repos/$repo/releases/latest")
+        [[ ${API_DOWN:-0} != 1 ]] || exit 22
+        cp "$T/release.json" "$output";;
+    "https://github.com/$repo/releases/download/$(cat "$T/tag")/install.sh")
+        cp "$T/download" "$output";;
+    http://127.0.0.1:18082/api/ready) echo '{"ready":true}';;
+    http://127.0.0.1:18082/api/health) printf '{"mode":"%s","status":"ok","role":"all","version":"2.1.6"}\n' "${MODE:-live}";;
     *) exit 2;;
 esac
 MOCK
@@ -74,7 +125,18 @@ chmod +x "$t/bin/"*
 ln -s /bin/true "$t/bin/ss"
 ln -s /bin/true "$t/bin/sleep"
 run() { bash "$t/guest" "$@" > "$t/output" 2>&1; }
-run 18080 || { cat "$t/output"; exit 1; }
+check_requests() {
+    diff -u <(printf '%s\n' "$@") "$t/requests"
+}
+check_fresh_install() {
+    local tag
+    tag=$(cat "$t/tag")
+    : > "$t/requests"
+    run 18080 || { cat "$t/output" "$t/requests"; return 1; }
+    check_requests "$api" "https://github.com/$repo/releases/download/$tag/install.sh"
+    grep -Fxq -- "--install --tag $tag --mode live --without-cli --port 18080" "$t/actions"
+}
+check_fresh_install
 grep -Fxq 'NEXUS_WSL_PANEL=18082' "$t/output" || { echo 'CLI 完成前未单独报告面板就绪'; exit 1; }
 grep -Fxq 'NEXUS_WSL_PACKAGE=demo-package' "$t/output" && ! grep -q 'mirror.invalid' "$t/output" || { echo '依赖安装信息未正确筛选'; exit 1; }
 grep -Fxq 'NEXUS_WSL_FILE=download|pycparser|62 kB' "$t/output" || { echo '实际下载的 wheel 未显示'; exit 1; }
@@ -83,13 +145,32 @@ grep -Fxq 'NEXUS_WSL_FILE=download|pip|' "$t/output"
 grep -Fxq 'NEXUS_WSL_ACTION=cli-unpack' "$t/output"
 if grep -Eq 'mirror.invalid|example=query' "$t/output"; then echo '软件源下载地址进入进度'; exit 1; fi
 [[ $(tail -n1 "$t/output") == NEXUS_WSL_READY=18082 ]]
-grep -Fxq -- '--install --tag v2.1.11 --mode live --without-cli --port 18080' "$t/actions"
-run 18080
+: > "$t/requests"
+API_DOWN=1 run 18080
 [[ $(wc -l < "$t/actions") == 2 ]]
+[[ ! -s $t/requests ]] || { echo '复用已有面板时仍在查询发行版本' >&2; exit 1; }
 mv "$t/conf" "$t/original-conf"
+expect_refusal() {
+    : > "$t/requests"
+    if run 18080 || [[ -e $t/conf || $(wc -l < "$t/actions") != 2 ]]; then
+        echo "错误地接受了场景：$1" >&2; return 1
+    fi
+    grep -q '^NEXUS_WSL_ERROR=.' "$t/output" || { echo "缺少错误提示：$1" >&2; return 1; }
+}
+for case in missing-asset duplicate no-digest bad-digest incomplete draft prerelease unknown-status unsafe-tag; do
+    release_fixture "$case"
+    expect_refusal "$case"
+    check_requests "$api"
+done
+printf 'not json\n' > "$t/release.json"
+expect_refusal '无效的发行元数据'
+check_requests "$api"
+release_fixture
+API_DOWN=1 expect_refusal '发行 API 离线'
+check_requests "$api"
 printf '# 附件被替换\n' >> "$t/download"
-if run 18080; then echo '错误地执行了摘要不匹配的安装器' >&2; exit 1; fi
-[[ $(wc -l < "$t/actions") == 2 ]]
+expect_refusal '下载件与官方 SHA-256 不一致'
+check_requests "$api" "https://github.com/$repo/releases/download/$(cat "$t/tag")/install.sh"
 mv "$t/original-conf" "$t/conf"
 if MODE=simulation run 18080; then echo '错误地接受了演练模式' >&2; exit 1; fi
 if OWNER=9876 run 18080; then echo '错误地接受了其他进程占用的端口' >&2; exit 1; fi
@@ -107,4 +188,10 @@ grep -q '/etc/wsl.conf' "$t/output"
 grep -q '开发环境' "$t/output" || { echo 'systemd 提示缺少实际选中的发行版名'; exit 1; }
 if run 70000; then echo '错误地接受了越界端口' >&2; exit 1; fi
 if run '08888'; then echo '错误地接受了不规范的端口' >&2; exit 1; fi
-echo '通过：首装、实际端口、重复打开、损坏附件、演练模式、监听归属、补装 CLI、重新启动、缺少 systemd、端口校验'
+mv "$t/conf" "$t/reused-conf"
+rm "$t/stopped"
+echo systemd > "$t/init"
+echo v91.2.4 > "$t/tag"
+release_fixture
+check_fresh_install
+echo '通过：动态选择正式版本及摘要、拒绝错误元数据和损坏附件、实际端口、无网络复用、演练模式、监听归属、补装 CLI、重新启动、缺少 systemd、端口校验'

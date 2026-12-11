@@ -4,7 +4,7 @@
 双击普通 Windows EXE，或解压 ZIP 后双击「启动星穹算力台.cmd」。打开面板后，在「显卡池」添加自己的主机。
 
 使用 Google Colab 云卡
-双击 colab-nexus-v2-windows-wsl2-amd64.exe，或在完整解压的 ZIP 中双击「安装或打开 Colab 云卡.exe」。在图形窗口点击「开始安装或打开」。启动器会检查当前 Windows 用户的 WSL 发行版。已有可用的 WSL2 Ubuntu 或 Debian 时，会在其中运行面板，并按需安装面板和官方 Colab CLI。没有个人发行版时，才会下载 Ubuntu 24.04。Windows 首次启用组件时可能要求管理员授权或重启。按提示重启后，再次双击同一个入口即可继续。
+双击 colab-nexus-v2-windows-wsl2-amd64.exe，或在完整解压的 ZIP 中双击「安装或打开 Colab 云卡.exe」。在图形窗口点击「开始安装或打开」。启动器会检查当前 Windows 用户的 WSL 发行版。已有可用的 WSL2 Ubuntu 或 Debian 时，会在其中运行面板，并按需安装面板和官方 Colab CLI。面板首次联网安装时自动选择 GitHub 最新正式版，并校验安装脚本和面板程序的 SHA-256。以后再次打开时会复用已有面板。没有个人发行版时，才会下载 Ubuntu 24.04。Windows 首次启用组件时可能要求管理员授权或重启。按提示重启后，再次双击同一个入口即可继续。
 「打开面板」可用后，就可以进入面板设置口令。首次运行时，官方 Colab CLI 还可能在后台安装。窗口显示云卡面板已就绪时，再到「账号」完成 Google 授权。平时也用同一入口打开云卡面板，使用期间保留启动器窗口。云卡面板和原生桌面版分别保存账号与设置。
 也可以在 Linux VPS 上安装面板，再从 Windows 浏览器访问。
 https://github.com/yys9253462-gif/colab-fleet#安装到-vps

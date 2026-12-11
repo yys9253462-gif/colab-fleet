@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# 由 Windows 启动器送入所选 WSL 发行版的 bash。更新目标版本时，一并核对正式发行附件 install.sh 的 SHA-256。
+# 由 Windows 启动器送入所选 WSL 发行版的 bash。
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /
 umask 077
 
-release=v2.1.11
-installer_sha=a7add79552d3d0148c7d84c85b168785dcb3d4e6dd4470b6484cd173019e8be0
 repo=yys9253462-gif/colab-fleet
 app=/opt/colab-nexus-v2
 conf=/etc/colab-nexus-v2
@@ -69,8 +67,33 @@ if [[ ! -e $conf/managed ]]; then
       die '无法安装系统工具，请检查软件源和网络后重试。'
   fi
   echo 'NEXUS_WSL_ACTION=panel-download'
-  curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 150 --retry 2 \
-    "https://github.com/$repo/releases/download/$release/install.sh" -o "$tmp/install.sh" ||
+  fetch=(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 150 --retry 2)
+  "${fetch[@]}" --max-filesize 2097152 "https://api.github.com/repos/$repo/releases/latest" -o "$tmp/release.json" ||
+    die '无法从 GitHub 查询最新正式版，请检查网络或稍后重试。'
+  # 标签和安装器摘要必须来自同一份正式发行回执。后续下载始终使用这个标签。
+  release_info=$(python3 - "$tmp/release.json" 2>/dev/null <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as file:
+    release = json.load(file)
+tag = release["tag_name"]
+number = r"(?:0|[1-9][0-9]*)"
+if (release["draft"] is not False or release["prerelease"] is not False
+        or len(tag) > 48 or not re.fullmatch(rf"v{number}\.{number}\.{number}", tag)):
+    sys.exit(1)
+assets = [asset for asset in release["assets"] if asset["name"] == "install.sh"]
+if len(assets) != 1 or assets[0]["state"] != "uploaded":
+    sys.exit(1)
+digest = assets[0]["digest"]
+if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+    sys.exit(1)
+print(tag, digest[7:].lower())
+PY
+  ) || die 'GitHub 正式版信息无效或缺少唯一可校验的安装器 SHA-256，已取消安装。'
+  read -r release installer_sha <<< "$release_info"
+  "${fetch[@]}" "https://github.com/$repo/releases/download/$release/install.sh" -o "$tmp/install.sh" ||
     die '从 GitHub 下载安装器失败，请检查网络，然后重新打开云卡安装器。'
   printf '%s  %s\n' "$installer_sha" "$tmp/install.sh" | sha256sum --check --status ||
     die '安装器文件的 SHA-256 与正式发行不符，请重新下载。'
