@@ -7,6 +7,72 @@ import (
 	"testing"
 )
 
+// 用真实 Bash 执行夜间版安装函数，模拟官方索引只提供轮子地址、没有 SHA256 的情况。
+func TestVLLMNightlyInstallWithoutHash(t *testing.T) {
+	var bash string
+	for _, candidate := range []string{`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files\Git\usr\bin\bash.exe`, "bash"} {
+		if path, err := exec.LookPath(candidate); err == nil {
+			bash = path
+			break
+		}
+	}
+	if bash == "" {
+		t.Skip("未找到 Bash，跳过夜间版安装流程实测")
+	}
+	launcher, err := RenderVLLMLauncher(VLLMParams{
+		ModelID: "OpenUncensored/Qwen4-35B-A3B-Uncensored", Port: 8000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const signature = "__nexus_install_nightly_vllm() {"
+	_, body, ok := strings.Cut(launcher, signature)
+	if !ok {
+		t.Fatal("找不到夜间版安装函数")
+	}
+	body, _, ok = strings.Cut(body, "\n}\n")
+	if !ok {
+		t.Fatal("夜间版安装函数不完整")
+	}
+	const commands = `set -e
+unset NEXUS_WHL_LOCAL
+uv() { :; }
+__nexus_run_uv_pip() { echo uv-install; return "$uv_result"; }
+python3() {
+  case "$1" in
+    -) printf '%s\n' 'https://wheels.vllm.ai/test/vllm-nightly.whl' ;;
+    -m) echo pip-install; return "$pip_result" ;;
+    *) return 99 ;;
+  esac
+}
+uv_result=$1
+pip_result=$2
+`
+	for _, tc := range []struct {
+		name, uv, pip string
+		wantPip       bool
+		wantCode      int
+	}{
+		{"uv安装成功", "0", "42", false, 0},
+		{"回退pip安装成功", "1", "0", true, 0},
+		{"两种安装均失败", "1", "42", true, 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(bash, "-s", "--", tc.uv, tc.pip)
+			cmd.Stdin = strings.NewReader(commands + signature + body + "\n}\n__nexus_install_nightly_vllm\necho next-stage\n")
+			out, err := cmd.CombinedOutput()
+			if err != nil && cmd.ProcessState == nil {
+				t.Fatal(err)
+			}
+			logs := string(out)
+			if cmd.ProcessState.ExitCode() != tc.wantCode || !strings.Contains(logs, "uv-install") ||
+				strings.Contains(logs, "pip-install") != tc.wantPip || strings.Contains(logs, "next-stage") != (tc.wantCode == 0) {
+				t.Fatalf("退出码 %d（期望 %d），安装日志：\n%s", cmd.ProcessState.ExitCode(), tc.wantCode, logs)
+			}
+		})
+	}
+}
+
 // TestVLLMNightlyWheelResolverAndCooperativeSelfHeal 验证直链强装、域名白名单、版本打印、tiktoken 兜底与协同复检逻辑。
 func TestVLLMNightlyWheelResolverAndCooperativeSelfHeal(t *testing.T) {
 	script, err := RenderVLLMLauncher(VLLMParams{

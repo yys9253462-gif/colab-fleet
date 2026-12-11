@@ -15,6 +15,9 @@ var embeddedAssetsFS embed.FS
 
 const shellForbiddenChars = ";|&$`<>!\"'\\\n\r\x00"
 
+const Qwen4NativeKVProfile = "bf16_nvfp4_kv"
+const Qwen4NativeKVModel = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
+
 var (
 	safeHTTPSURLRe = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
 	safePipPkgRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:==[A-Za-z0-9.+_-]{1,32})?$`)
@@ -238,6 +241,13 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		return "", err
 	}
 	quantFlags, reqBNB, normQuant := NormalizeVLLMQuantFlags(p.SelectedQuant)
+	if strings.EqualFold(strings.TrimSpace(p.SelectedQuant), Qwen4NativeKVProfile) {
+		if !strings.EqualFold(modelID, Qwen4NativeKVModel) {
+			return "", fmt.Errorf("BF16 权重与 NVFP4 缓存组合仅适用于 %s", Qwen4NativeKVModel)
+		}
+		normQuant = Qwen4NativeKVProfile
+		quantFlags = "--kv-cache-dtype nvfp4 --attention-config.indexer_kv_dtype fp8"
+	}
 	isNativeFP8 := isNativeFP8ModelRepo(modelID)
 	if normQuant == "" && isNativeFP8 {
 		normQuant = "fp8"
@@ -262,6 +272,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{MAX_MODEL_LEN}}", strconv.Itoa(maxLen),
 		"{{SELECTED_QUANT}}", normQuant,
 		"{{QUANT_FLAGS}}", quantFlags,
+		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
 		"{{REQUIRE_BNB}}", bnbFlag,
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", hfToken,

@@ -72,7 +72,7 @@ __nexus_is_frontier_model() {
 }
 __nexus_install_nightly_vllm() {
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q -U uv || true
-  NIGHTLY_URL="https://wheels.vllm.ai/nightly"
+  local NIGHTLY_URL="https://wheels.vllm.ai/nightly" NEXUS_WHL_LOCAL="" install_rc=0
   NEXUS_NIGHTLY_WHL_URL=$(python3 - <<'__NEXUS_NIGHTLY_WHL_RESOLVE__'
 from html.parser import HTMLParser
 import platform, re, sys, urllib.parse, urllib.request
@@ -176,15 +176,15 @@ __NEXUS_NIGHTLY_WHL_RESOLVE__
     echo "[自动升级] 已解析夜间版精确轮子直链：${NEXUS_NIGHTLY_WHL_URL}"
     if ! __nexus_run_uv_pip --prerelease=allow --reinstall-package vllm "$NEXUS_NIGHTLY_WHL_URL" --torch-backend=auto --extra-index-url "$NIGHTLY_URL" --index-strategy unsafe-best-match; then
       echo "[自动升级] uv 直链安装异常，降级使用 pip 强制覆写夜间版轮子（不重装 torch）..."
-      python3 -m pip install -q --force-reinstall --no-deps "$NEXUS_NIGHTLY_WHL_URL" || true
+      python3 -m pip install -q --force-reinstall --no-deps "$NEXUS_NIGHTLY_WHL_URL" || install_rc=$?
     fi
-    [ -n "${NEXUS_WHL_LOCAL:-}" ] && rm -rf "${NEXUS_WHL_LOCAL%/*}"
+    if [ -n "$NEXUS_WHL_LOCAL" ]; then rm -rf "${NEXUS_WHL_LOCAL%/*}"; fi
+    return "$install_rc"
   else
     echo "[自动升级] 未解析到夜间版直链，回退通过官方夜间索引尝试升级..."
     __nexus_run_uv_pip --prerelease=allow -U vllm --torch-backend=auto --extra-index-url "$NIGHTLY_URL" --index-strategy unsafe-best-match || true
   fi
 }
-
 # 阶段 A：[阶段 1/4 安装与加速] 空白新卡极速安装（前沿模型一步直装夜间版防双装）并激活 hf_transfer
 NEXUS_T_S1=$(date +%s 2>/dev/null || echo 0)
 echo "[阶段 1/4 安装与加速] 正在检测推理引擎与高速权重下载器..."
@@ -339,17 +339,9 @@ fi
 # 阶段 C：旧架构显卡（sm < 8.0，如 T4）自动切换 float16 并拦截不支持的 FP8
 NEXUS_GPU_SM_RC=0
 python3 - <<'__NEXUS_GPU_CAP_CHECK__' || NEXUS_GPU_SM_RC=$?
-import sys
-try:
-    import torch
-    if torch.cuda.is_available():
-        major, _ = torch.cuda.get_device_capability(0)
-        if major < 8:
-            sys.exit(20)
-except Exception:
-    pass
-sys.exit(0)
+{{GPU_CAP_CHECK}}
 __NEXUS_GPU_CAP_CHECK__
+if [ "$NEXUS_GPU_SM_RC" -eq 21 ]; then exit 21; fi
 if [ "$NEXUS_GPU_SM_RC" -eq 20 ]; then
   if [ "${NEXUS_VLLM_SELECTED_QUANT:-}" = "fp8" ]; then
     echo "[显卡不兼容] 当前旧架构显卡不支持 FP8 量化，请切换 bitsandbytes / GGUF 或换用 L4/A100/G4" >&2

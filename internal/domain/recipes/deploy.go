@@ -20,6 +20,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 type candidateNode struct {
@@ -143,7 +144,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	mergedParams["port"] = port
 	requiredVRAMGB := EstimateDynamicVRAMGB(rec, mergedParams)
 
-	node, err := s.selectTargetNode(ctx, rec, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, requiredVRAMGB, port)
+	node, err := s.selectTargetNode(ctx, rec, mergedParams, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, requiredVRAMGB, port)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
@@ -154,7 +155,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	}
 	defer release()
 	// 节点加锁后再次校验，避免锁等待期间并发操作改变显存或端口占用状态
-	node, err = s.selectTargetNode(ctx, rec, &node.ID, mode, req.ForceOverride, req.ReplaceExisting, requiredVRAMGB, port)
+	node, err = s.selectTargetNode(ctx, rec, mergedParams, &node.ID, mode, req.ForceOverride, req.ReplaceExisting, requiredVRAMGB, port)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
@@ -384,7 +385,7 @@ WHERE d.node_id = ? AND d.mode = ? AND d.id != ?
 }
 
 // selectTargetNode 按「空闲卡绝对优先 → 扣除已占显存后 92% 显存安全够用 → 最小够用显存 → 最新上线卡」精准选卡。
-func (s *Service) selectTargetNode(ctx context.Context, rec RecipeOut, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, requiredVRAMGB float64, port int) (candidateNode, error) {
+func (s *Service) selectTargetNode(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, requiredVRAMGB float64, port int) (candidateNode, error) {
 	query := fmt.Sprintf(`
 SELECT n.id, n.name, n.gpu_type, n.vram_total_gb, COALESCE(n.vram_used_gb, 0), n.disk_total_gb, n.status, n.mode, n.created_at,
        (SELECT COUNT(*) FROM recipe_deployments d
@@ -445,7 +446,7 @@ WHERE n.mode = ? AND n.status IN ('running', 'warm')`, core.ActiveDeploymentStat
 					// 替换模式下将清掉该节点全部活跃旧部署，核算时扣除其占用的显存，且放行同端口替换
 					evalNode.OccupiedVRAMGB = 0
 				}
-				if err := checkNodeResourceGuard(evalNode, rec, requiredVRAMGB, forceOverride); err != nil {
+				if err := checkNodeResourceGuard(evalNode, rec, params, requiredVRAMGB, forceOverride); err != nil {
 					return candidateNode{}, err
 				}
 				if replaceExisting {
@@ -464,7 +465,7 @@ WHERE n.mode = ? AND n.status IN ('running', 'warm')`, core.ActiveDeploymentStat
 		if replaceExisting && evalNode.ActiveDepCount > 0 {
 			evalNode.OccupiedVRAMGB = 0
 		}
-		if checkNodeResourceGuard(evalNode, rec, requiredVRAMGB, forceOverride) == nil {
+		if checkNodeResourceGuard(evalNode, rec, params, requiredVRAMGB, forceOverride) == nil {
 			suitable = append(suitable, n)
 		}
 	}
@@ -585,7 +586,10 @@ func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID str
 	return rows.Err()
 }
 
-func checkNodeResourceGuard(node candidateNode, rec RecipeOut, requiredVRAMGB float64, forceOverride bool) error {
+func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string]any, requiredVRAMGB float64, forceOverride bool) error {
+	if usesQwen4NativeKV(rec, params) && (!supportsQwen4NativeKVRecipe(rec, params) || !supportsQwen4NativeKVGPU(node.GPUType)) {
+		return fmt.Errorf("%w: NVFP4 缓存档仅支持 %s 的 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡", ErrBadRequest, runtimes.Qwen4NativeKVModel)
+	}
 	if forceOverride {
 		return nil
 	}

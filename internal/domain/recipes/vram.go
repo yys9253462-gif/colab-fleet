@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 const (
@@ -143,6 +145,10 @@ func EstimateDynamicVRAMGB(rec RecipeOut, params map[string]any) float64 {
 	if effCtx <= 0 {
 		effCtx = baseCtx
 	}
+	if usesQwen4NativeKV(rec, params) && supportsQwen4NativeKVRecipe(rec, params) {
+		weights, cache, runtime := qwen4NativeKVMemory(rec, effCtx, 1, 2)
+		return roundTo(weights+cache+runtime, 2)
+	}
 
 	baseFactor, baseNorm := resolveQuantBytesFactor(baseQuantRaw)
 	effFactor, effNorm := resolveQuantBytesFactor(effQuantRaw)
@@ -179,6 +185,10 @@ func EstimateDynamicVRAMGB(rec RecipeOut, params map[string]any) float64 {
 
 // EvaluateVRAMMatrix 核算权重、上下文缓存、运行开销与 195GB 磁盘上限在六档显卡下的安全状态。
 func EvaluateVRAMMatrix(req VRAMMatrixRequest) VRAMMatrixResponse {
+	return evaluateVRAMMatrix(req, nil)
+}
+
+func evaluateVRAMMatrix(req VRAMMatrixRequest, nativeKVRecipe *RecipeOut) VRAMMatrixResponse {
 	if req.ModelParamsB <= 0 {
 		req.ModelParamsB = 14.0
 	}
@@ -196,7 +206,10 @@ func EvaluateVRAMMatrix(req VRAMMatrixRequest) VRAMMatrixResponse {
 	}
 	quantKey := strings.ToLower(strings.TrimSpace(req.Quantization))
 	bytesFactor, ok := quantBytesPerParam[quantKey]
-	if !ok {
+	nativeKV := quantKey == runtimes.Qwen4NativeKVProfile
+	if nativeKV {
+		bytesFactor = 2
+	} else if !ok {
 		quantKey = "int8"
 		bytesFactor = 1.05
 	}
@@ -205,6 +218,9 @@ func EvaluateVRAMMatrix(req VRAMMatrixRequest) VRAMMatrixResponse {
 	weightsGB := roundTo(req.ModelParamsB*bytesFactor, 2)
 	kvCacheGB := roundTo((float64(req.ContextLength)/1024.0)*float64(req.BatchSize)*(0.08+req.ModelParamsB*0.012), 2)
 	runtimeOverheadGB := roundTo(req.ExtraOverheadGB+1.2, 2)
+	if nativeKV && nativeKVRecipe != nil {
+		weightsGB, kvCacheGB, runtimeOverheadGB = qwen4NativeKVMemory(*nativeKVRecipe, req.ContextLength, req.BatchSize, req.ExtraOverheadGB)
+	}
 	requiredVRAMGB := roundTo(weightsGB+kvCacheGB+runtimeOverheadGB, 2)
 	diskExceeded := req.EstimatedDiskGB > DiskLimitGB
 
@@ -218,6 +234,8 @@ func EvaluateVRAMMatrix(req VRAMMatrixRequest) VRAMMatrixResponse {
 
 		var status, reason string
 		switch {
+		case nativeKV && (nativeKVRecipe == nil || !supportsQwen4NativeKVGPU(tier.GPUType)):
+			status, reason = "blocked", "NVFP4 缓存档仅支持本款 Qwen4 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡"
 		case diskExceeded:
 			status = "blocked"
 			reason = fmt.Sprintf("预计磁盘占用 %.1f GB 超出协作笔记本安全上限 %.0f GB，已触发硬拦截", req.EstimatedDiskGB, DiskLimitGB)
@@ -299,6 +317,9 @@ func (s *Service) EvaluateVRAMMatrixWithRecipe(ctx context.Context, req VRAMMatr
 			if ctxLen := extractIntParamAny(nil, rec.WorkflowJSON, []string{"max_model_len", "ctx_size"}, 0); ctxLen > 0 {
 				req.ContextLength = ctxLen
 			}
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Quantization), runtimes.Qwen4NativeKVProfile) && supportsQwen4NativeKVRecipe(rec, nil) {
+			return evaluateVRAMMatrix(req, &rec), nil
 		}
 	}
 	return EvaluateVRAMMatrix(req), nil

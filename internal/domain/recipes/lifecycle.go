@@ -171,7 +171,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		return DeploymentReconfigureResponse{}, err
 	}
 	requiredVRAMGB := EstimateDynamicVRAMGB(rec, mergedParams)
-	if err := checkNodeResourceGuard(guardNode, rec, requiredVRAMGB, req.ForceOverride); err != nil {
+	if err := checkNodeResourceGuard(guardNode, rec, mergedParams, requiredVRAMGB, req.ForceOverride); err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
 

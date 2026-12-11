@@ -8,11 +8,13 @@ import type { components } from "@/shared/api/schema.generated";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
+import { QWEN4_NATIVE_KV, QUANT_LABELS } from "./vramEstimate";
 
 type VRAMMatrixResponse = components["schemas"]["VRAMMatrixResponse"];
 type GPUTierEvaluation = components["schemas"]["GPUTierEvaluation"];
 
 export interface VramMatrixInitial {
+  recipeId?: string;
   name?: string;
   paramsB?: number;
   quantization?: string;
@@ -90,6 +92,7 @@ async function runEvaluate(): Promise<void> {
     result.value = await apiFetch<VRAMMatrixResponse>("/api/recipes/vram-matrix", {
       method: "POST",
       body: {
+        recipe_id: form.quantization === QWEN4_NATIVE_KV ? props.initial?.recipeId : undefined,
         model_params_b: Math.max(0.5, Number(form.model_params_b) || 7),
         quantization: form.quantization,
         context_length: Math.max(1024, Math.round(Number(form.context_length) || 8192)),
@@ -220,6 +223,9 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
             <option v-for="opt in QUANT_OPTIONS" :key="opt.value" :value="opt.value">
               {{ opt.label }}
             </option>
+            <option v-if="initial?.recipeId === 'model-qwen4-35b-a3b-uncensored'" :value="QWEN4_NATIVE_KV">
+              {{ QUANT_LABELS[QWEN4_NATIVE_KV] }}
+            </option>
           </select>
         </label>
         <label class="space-y-1">
@@ -235,6 +241,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
             <option :value="65536">64K</option>
             <option :value="131072">128K</option>
             <option :value="200000">200K</option>
+            <option v-if="initial?.recipeId === 'model-qwen4-35b-a3b-uncensored'" :value="1048576">1M（1,048,576）</option>
           </select>
         </label>
         <label class="space-y-1">

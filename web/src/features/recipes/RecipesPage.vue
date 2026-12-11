@@ -648,6 +648,7 @@ const exportMutation = useMutation({
 function openMatrixFor(rec?: RecipeOut): void {
   matrixInitial.value = rec
     ? {
+        recipeId: rec.id,
         name: rec.name,
         paramsB: rec.params_b > 0 ? rec.params_b : Math.max(2, rec.estimated_vram_gb / 1.4),
         quantization: rec.default_quant,

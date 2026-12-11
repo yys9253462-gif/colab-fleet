@@ -26,6 +26,8 @@ import DeploySuccessView from "./DeploySuccessView.vue";
 import {
   CONTEXT_PRESETS,
   estimateDynamicVramGb,
+  QWEN4_NATIVE_KV,
+  supportsQwen4NativeKvGpu,
   formatQuantLabel,
   matchesContextPreset
 } from "./vramEstimate";
@@ -124,12 +126,15 @@ const otherParams = computed(() =>
   )
 );
 
+const selectedQuant = computed(() =>
+  quantParam.value ? String(formParams[quantParam.value.key] || "") : props.recipe?.default_quant
+);
+const nativeKv = computed(() => selectedQuant.value === QWEN4_NATIVE_KV);
 const dynamicVramGb = computed(() => {
   if (!props.recipe) return 0;
-  const qVal = quantParam.value ? String(formParams[quantParam.value.key] || "") : props.recipe.default_quant;
   const ctxVal = contextParam.value ? Number(formParams[contextParam.value.key]) : 0;
   const defCtx = contextParam.value ? Number(contextParam.value.default) : 0;
-  return estimateDynamicVramGb(props.recipe, qVal, ctxVal, defCtx);
+  return estimateDynamicVramGb(props.recipe, selectedQuant.value, ctxVal, defCtx);
 });
 
 // 排序优先级：1) 能装下显存 > 装不下；2) 空闲 > 忙碌；3) 显存大 > 小
@@ -150,6 +155,7 @@ const onlineNodes = computed(() => {
 });
 
 const chosenNode = computed(() => onlineNodes.value.find((n) => n.id === selectedNodeId.value) ?? null);
+const hardwareMismatch = computed(() => nativeKv.value && !!chosenNode.value && !supportsQwen4NativeKvGpu(chosenNode.value.gpu_type));
 const chosenNodeBusyModel = computed(() =>
   chosenNode.value ? activeModelByNode.value.get(chosenNode.value.id) || "" : ""
 );
@@ -158,7 +164,8 @@ const chosenNodeBusyModel = computed(() =>
 const idleFitNode = computed(() => {
   const est = dynamicVramGb.value || props.recipe?.estimated_vram_gb || 0;
   return (
-    onlineNodes.value.find((n) => !activeModelByNode.value.has(n.id) && n.vram_total_gb * 0.92 >= est) ||
+    onlineNodes.value.find((n) => !activeModelByNode.value.has(n.id) && n.vram_total_gb * 0.92 >= est &&
+      (!nativeKv.value || supportsQwen4NativeKvGpu(n.gpu_type))) ||
     null
   );
 });
@@ -193,6 +200,7 @@ const vramSegments = computed(() => {
 
 const vramStatus = computed(() => {
   if (!chosenNode.value || !props.recipe) return null;
+  if (hardwareMismatch.value) return { level: "blocked" as const, text: "当前显卡无法运行 NVFP4 缓存档，请选择 G4 或切回 BF16。" };
   const total = Math.max(1, chosenNode.value.vram_total_gb);
   const req = effectiveTotalNeededGb.value;
   const ratio = req / total;
@@ -218,7 +226,7 @@ const vramStatus = computed(() => {
   };
 });
 
-const blockedByVram = computed(() => vramStatus.value?.level === "blocked" && !forceOverride.value);
+const blockedByVram = computed(() => hardwareMismatch.value || (vramStatus.value?.level === "blocked" && !forceOverride.value));
 const needsReplaceConfirm = computed(
   () => Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "replace" && !confirmReplaceBusy.value
 );
@@ -321,7 +329,7 @@ function goRacer(): void {
   if (props.recipe) {
     const targetVram = Math.ceil(dynamicVramGb.value || props.recipe.estimated_vram_gb);
     draftStore.setRacerDraft({
-      gpuTiers:
+      gpuTiers: nativeKv.value ? ["G4-Blackwell-96GB"] :
         targetVram > 40
           ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
           : [props.recipe.default_gpu || "G4-Blackwell-96GB"],
@@ -507,7 +515,7 @@ function goRacer(): void {
             </div>
           </div>
 
-          <label v-if="vramStatus.level === 'blocked'" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
+          <label v-if="vramStatus.level === 'blocked' && !hardwareMismatch" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
             <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
             <span>我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续部署</span>
           </label>

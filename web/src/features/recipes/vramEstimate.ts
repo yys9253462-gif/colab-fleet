@@ -3,8 +3,16 @@ import type { components } from "@/shared/api/schema.generated";
 
 type RecipeOut = components["schemas"]["RecipeOut"];
 
+export const QWEN4_NATIVE_KV = "bf16_nvfp4_kv";
+
+export function supportsQwen4NativeKvGpu(gpu: string | undefined): boolean {
+  const label = (gpu || "").trim().toUpperCase().replace(/^NVIDIA /, "");
+  return ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(label);
+}
+
 export const QUANT_LABELS: Record<string, string> = {
   bf16: "原版无损 BF16（高精度推荐大卡）",
+  bf16_nvfp4_kv: "BF16 权重 + NVFP4 缓存（G4 长上下文）",
   fp16: "半精度 FP16（通用加速）",
   fp8: "八比特 FP8（显存减半接近无损）",
   int8: "八比特 INT8（节省显存）",
@@ -85,6 +93,13 @@ export function estimateDynamicVramGb(
   selectedContext?: number,
   defaultContext?: number
 ): number {
+  if (selectedQuant === QWEN4_NATIVE_KV) {
+    const tokens = selectedContext || defaultContext || 131072;
+    // 以原配方 128K BF16 实测基线替换缓存，单序列固定状态和 BF16 权重保持不变。
+    const bytesPerToken = 10 * 2 * 2 * (256 / 16 * 9) + 10 * 128 / 4;
+    const cacheDelta = (tokens * bytesPerToken - 131072 * 21120) / 2 ** 30;
+    return Number(((recipe.estimated_vram_gb || 72) + cacheDelta).toFixed(2));
+  }
   const baseVram = Math.max(1, Number(recipe.estimated_vram_gb) || 1);
   const defFactor = quantBytesPerParam(recipe.default_quant);
   const curFactor = quantBytesPerParam(selectedQuant || recipe.default_quant);
@@ -116,6 +131,7 @@ export function formatCompactQuantTag(raw?: string | null): string {
   const clean = (raw || "").trim();
   if (!clean) return "";
   const lower = clean.toLowerCase();
+  if (lower === QWEN4_NATIVE_KV) return "BF16 / NVFP4 KV";
   if (lower === "bf16") return "BF16";
   if (lower === "fp16") return "FP16";
   if (lower === "fp8") return "FP8";

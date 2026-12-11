@@ -53,7 +53,7 @@ models:
       start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 0.0.0.0 --port {port} --max-model-len {max_model_len} --trust-remote-code > /tmp/nexus_qwen4_unc_vllm_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_unc_vllm_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "OpenUncensored/Qwen4-35B-A3B-Uncensored"}
-      - {key: "quantization", label: "动态量化方式", type: "select", default: "bf16", options: ["bf16", "fp8", "bitsandbytes"]}
+      - {key: "quantization", label: "权重与缓存精度", type: "select", default: "bf16", options: ["bf16", "bf16_nvfp4_kv", "fp8", "bitsandbytes"]}
       - {key: "max_model_len", label: "最大上下文长度", type: "number", default: 131072}
       - {key: "port", label: "推理监听端口", type: "number", default: 8000}
   - id: "model-qwen38-27b-abliterated-gguf"

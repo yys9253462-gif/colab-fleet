@@ -327,6 +327,9 @@ func RenderDeployScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoin
 // RenderDeployScriptWithEnv 在渲染远端部署脚本时同步透传安全校验后的 HF_ENDPOINT 与 HF_TOKEN。
 func RenderDeployScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
 	adapter := ResolveAdapter(recipe)
+	if usesQwen4NativeKV(recipe, mergedParams) && adapter.EngineKind() != string(catalog.EngineVLLM) {
+		return "", fmt.Errorf("BF16 权重与 NVFP4 缓存组合需要 vLLM 引擎")
+	}
 	if aware, ok := adapter.(envAwareAdapter); ok {
 		return aware.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, hfToken)
 	}

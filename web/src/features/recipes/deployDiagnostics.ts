@@ -25,6 +25,7 @@ export interface DeploymentDiagnosis {
 interface DiagnosisRule {
   code: DeploymentDiagnosis["code"];
   pattern: RegExp;
+  errorContext?: RegExp;
   title: string;
   summary: string;
   suggestions: string[];
@@ -86,7 +87,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "cuda_arch",
     pattern:
-      /(compute\s+capability|fp8\s+is\s+not\s+supported|requires?\s+sm_?(?:80|86|89|90|100)|cuda\s+driver\s+version\s+is\s+insufficient|no\s+kernel\s+image\s+is\s+available|flash_?attn.*not\s+supported|bfloat16\s+is\s+only\s+supported\s+on\s+gpus)/i,
+      /((?:unsupported|insufficient|requires?)[^\n]*compute\s+capability|compute\s+capability[^\n]*(?:not\s+supported|too\s+low|insufficient)|fp8\s+is\s+not\s+supported|requires?\s+sm_?(?:80|86|89|90|100)|cuda\s+driver\s+version\s+is\s+insufficient|no\s+kernel\s+image\s+is\s+available|flash_?attn.*not\s+supported|bfloat16\s+is\s+only\s+supported\s+on\s+gpus)/i,
     title: "显卡计算架构与当前精度不兼容",
     summary: "所选精度（如原生 FP8 / BF16 / FlashAttention）需要较新的 L4 / A100 / G4 架构显卡支持。",
     suggestions: [
@@ -111,7 +112,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "dep_missing",
-    pattern: /(modulenotfounderror|importerror:|no\s+module\s+named|pip.*(?:failed|error)|command\s+not\s+found.*(?:vllm|sglang|llama))/i,
+    pattern: /(\b(?:modulenotfounderror|importerror)\s*:|no\s+module\s+named|\bpip3?\s+(?:install(?:ation)?\s+)?(?:failed|error)\b|command\s+not\s+found.*(?:vllm|sglang|llama))/i,
     title: "推理引擎依赖缺失或安装中断",
     summary: "承载节点初始化阶段部分 Python 依赖包或推理引擎未能安装完整。",
     suggestions: [
@@ -123,7 +124,8 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "multimodal_arch_compat",
-    pattern: /(_get_num_multimodal_tokens|transformers\/multimodal\.py|qwen4vlprocessor|qwen4moeforconditionalgeneration)/i,
+    pattern: /(_get_num_multimodal_tokens|qwen4vlprocessor|qwen4moeforconditionalgeneration)/i,
+    errorContext: /\b(?:has no attribute|not implemented|not supported|unsupported|not registered|does not (?:support|recognize)|unrecognized|cannot import)\b/i,
     title: "多模态新架构与旧版推理后端不兼容（千问四代 / 视觉语言架构）",
     summary: "当前节点安装的稳定版推理后端尚未原生收录该新架构，回退到通用加载层时触发多模态处理器方法缺失。",
     suggestions: [
@@ -147,12 +149,25 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   }
 ];
 
-/** 从远端启动/运行日志尾部识别 8 类高频故障并产出中文排障诊断卡 */
+// uv 用带符号的包名和版本记录安装、升级与卸载，包名或来源 URL 也可能含有 error 等字样。
+const PACKAGE_CHANGE = /^\s*[+~-]\s+[\w.-]+(?:==\S+|\s+@\s+\S+)/;
+const PYTHON_STACK_FRAME = /\bFile "[^"]+", line \d+(?:, in .*)?\s*$/;
+const NON_BLOCKING_PREFLIGHT = /\[自检警告\].*不阻塞启动|\[自检提示\].*按默认启动/;
+
+function isErrorMessage(line: string): boolean {
+  return /(?:^|\s|\[)(?:ERROR|FATAL)(?:\s|[:\]]|$)/.test(line) ||
+    /\b(?:[\w.]+(?:Error|Exception)\s*:|traceback\s*\(|(?:error|fatal|exception)\s*[:\]]|failed\s+to\b|(?:startup|install(?:ation)?|command|worker|process)\s+failed\b)/i.test(line);
+}
+
+/** 从远端启动和运行日志尾部识别已知故障。 */
 export function diagnoseDeploymentLogs(
   logs?: string[] | null,
   status?: string
 ): DeploymentDiagnosis | null {
-  const safeLines = Array.isArray(logs) ? logs.slice(-120) : [];
+  const safeLines = Array.isArray(logs)
+    ? logs.slice(-120).filter((line) =>
+      !PACKAGE_CHANGE.test(line) && !PYTHON_STACK_FRAME.test(line) && !NON_BLOCKING_PREFLIGHT.test(line))
+    : [];
   const lowerStatus = (status || "").toLowerCase();
   const statusFailed = lowerStatus === "failed" || lowerStatus === "error";
 
@@ -161,7 +176,7 @@ export function diagnoseDeploymentLogs(
     for (let i = safeLines.length - 1; i >= 0; i -= 1) {
       const line = String(safeLines[i] || "").trim();
       if (!line) continue;
-      if (rule.pattern.test(line)) {
+      if (rule.pattern.test(line) && (!rule.errorContext || rule.errorContext.test(line))) {
         return {
           code: rule.code,
           title: rule.title,
@@ -176,23 +191,19 @@ export function diagnoseDeploymentLogs(
   }
 
   if (statusFailed) {
-    const lastErrorLine =
-      [...safeLines]
-        .reverse()
-        .find((l) => /(error|exception|traceback|failed|fatal)/i.test(l)) ||
-      safeLines[safeLines.length - 1] ||
-      "";
+    const lastErrorLine = [...safeLines].reverse().find(isErrorMessage);
     return {
       code: "generic_fail",
       title: "远端模型进程异常退出",
-      summary: "服务未能完成启动或运行中意外退出，可查看下方红色报错日志并调整配置重试。",
+      summary: lastErrorLine
+        ? "进程已退出，最近的启动日志记录了以下错误。"
+        : "进程已退出，最近的启动日志没有给出具体错误原因。",
       suggestions: [
-        "优先检查节点显卡是否仍在线且剩余显存充裕，必要时勾选「替换旧模型」重新部署。",
-        "可复制下方启动日志或在远端工作台查看节点状态以定位详情。"
+        "在远端工作台查看完整启动日志，核对进程退出前的输出。"
       ],
-      matchedLine: String(lastErrorLine).trim().slice(0, 220),
-      actionKind: "redeploy",
-      actionLabel: "调整参数重新部署"
+      matchedLine: lastErrorLine?.trim().slice(0, 220) || "",
+      actionKind: "workbench",
+      actionLabel: "查看远端工作台"
     };
   }
 
@@ -201,8 +212,10 @@ export function diagnoseDeploymentLogs(
 
 /** 统一日志行分级语义着色（供部署向导与在线模型卡片共用） */
 export function classifyLogLineTone(line: string): string {
+  if (PACKAGE_CHANGE.test(line) || PYTHON_STACK_FRAME.test(line)) return "text-slate-300";
+  if (NON_BLOCKING_PREFLIGHT.test(line)) return "text-amber-300";
   const lower = (line || "").toLowerCase();
-  if (/(error|exception|traceback|failed|fatal|oom|out of memory|killed|exit code 137|address already in use|no space left)/.test(lower)) {
+  if (isErrorMessage(line) || /\b(oom|oomkilled|out of memory|killed|sigkill|exit code 137|address already in use|no space left)\b/.test(lower)) {
     return "text-rose-300";
   }
   if (/(warn|warning|retry|timeout|slow|401|403)/.test(lower)) {

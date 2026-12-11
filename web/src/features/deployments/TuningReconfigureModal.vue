@@ -21,6 +21,8 @@ import { audioCapabilities, deploymentAudioProtocol, validSpeaker } from "../pla
 import {
   CONTEXT_PRESETS,
   estimateDynamicVramGb,
+  QWEN4_NATIVE_KV,
+  supportsQwen4NativeKvGpu,
   formatQuantLabel,
   matchesContextPreset
 } from "../recipes/vramEstimate";
@@ -125,12 +127,14 @@ const reconfigQuant = ref("");
 const reconfigCtx = ref<number | null>(null);
 const origQuant = ref("");
 const origCtx = ref<number | null>(null);
+const nativeKv = computed(() => reconfigQuant.value === QWEN4_NATIVE_KV);
+const hardwareMismatch = computed(() => nativeKv.value && !!props.hostNode && !supportsQwen4NativeKvGpu(props.hostNode.gpu_type));
 
 // 重配动态显存红绿灯预检
 const reconfigEstimatedVramGb = computed<number | null>(() => {
   if (!props.deployment || !hasReconfigureTab.value) return null;
   const baseRecipe = props.recipe ?? {
-    estimated_vram_gb: Math.max(8, (props.hostNode?.vram_total_gb || 24) * 0.55),
+    estimated_vram_gb: nativeKv.value ? 72 : Math.max(8, (props.hostNode?.vram_total_gb || 24) * 0.55),
     default_quant: origQuant.value || "bf16",
     params_b: 14
   };
@@ -150,6 +154,7 @@ const reconfigVramPercent = computed(() => {
 });
 
 const reconfigVramCheck = computed(() => {
+  if (hardwareMismatch.value) return { level: "blocked" as const, text: "当前显卡不支持 G4 专属 NVFP4 缓存，请切回 BF16。" };
   const req = reconfigEstimatedVramGb.value;
   const total = props.hostNode?.vram_total_gb || 0;
   if (req === null || total <= 0) return null;
@@ -173,7 +178,7 @@ const reconfigVramCheck = computed(() => {
 });
 
 const reconfigBlocked = computed(
-  () => activeTab.value === "reconfigure" && reconfigVramCheck.value?.level === "blocked" && !forceOverrideReconfig.value
+  () => activeTab.value === "reconfigure" && (hardwareMismatch.value || (reconfigVramCheck.value?.level === "blocked" && !forceOverrideReconfig.value))
 );
 
 function resetFromDeployment(dep: RecipeDeploymentOut): void {
@@ -583,7 +588,7 @@ const engineBadgeLabel = computed(() => {
             </div>
           </div>
           <label
-            v-if="reconfigVramCheck.level === 'blocked'"
+            v-if="reconfigVramCheck.level === 'blocked' && !hardwareMismatch"
             class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium"
           >
             <input v-model="forceOverrideReconfig" type="checkbox" class="h-4 w-4 accent-rose-600" />
