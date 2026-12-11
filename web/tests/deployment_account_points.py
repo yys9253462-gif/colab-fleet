@@ -69,7 +69,8 @@ class DeploymentAccountPointsTest(unittest.TestCase):
                         page.route(re.compile(re.escape(origin) + r"/api/recipes/deployments(?:\?.*)?$"),
                                    lambda r: r.fulfill(json=dict(total=len(models), items=models)))
                         page.route("**/api/recipes/deployments/*/live-status", lambda r: r.fulfill(json=dict(
-                            mode="live", ready=True, stage="ready", stage_label="已就绪", recent_logs=[])))
+                            mode="live", ready=True, stage="ready", stage_label="已就绪", latency_ms=183,
+                            recent_logs=[])))
                         page.goto(origin + "/#/deployments")
 
                         def card(name):
@@ -99,8 +100,12 @@ class DeploymentAccountPointsTest(unittest.TestCase):
                         self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
                         if SCREENSHOTS:
                             SCREENSHOTS.mkdir(parents=True, exist_ok=True)
-                            card("模型甲").scroll_into_view_if_needed()
+                            viewport = page.viewport_size
+                            height = int(card("模型甲").bounding_box()["height"]) + 180
+                            page.set_viewport_size(dict(width=width, height=max(height, viewport["height"])))
+                            card("模型甲").evaluate("element => element.scrollIntoView({block: 'center'})")
                             card("模型甲").screenshot(path=str(SCREENSHOTS / f"模型账号时长-{width}.png"))
+                            page.set_viewport_size(viewport)
                         page.get_by_role("button", name="下一页", exact=True).click()
                         check_shared("分页样本-5")
                         search = page.get_by_placeholder(re.compile("搜索模型名"))
