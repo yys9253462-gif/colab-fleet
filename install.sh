@@ -891,7 +891,7 @@ check_database() {
   python3 - "$data/nexus_v2.db" "${1:-}" <<'PY'
 import sqlite3,sys
 db=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=5)
-busy=db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
+busy=db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
 if busy:
     sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
 if sys.argv[2]:

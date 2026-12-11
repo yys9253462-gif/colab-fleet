@@ -102,6 +102,32 @@ def check_selected_account_can_mount(page):
 
 
 class TrainingDriveSelectionTest(unittest.TestCase):
+    def test_drive_check_shows_reason_and_retries_same_node(self):
+        with simulation(BINARY) as (origin, password, browser, _, _, data):
+            seed_jobs(data)
+            for width in (1440, 390):
+                with self.subTest(width=width):
+                    context = login(browser, width, origin, password)
+                    try:
+                        page = context.new_page()
+                        reason = "连接显卡失败：运行时暂时不可达"
+                        states = iter([{"mounted": False, "pending": False, "message": reason},
+                                       {"mounted": True, "pending": False, "message": "谷歌云盘已挂载"}])
+                        path = "/api/training/nodes/node-a/drive"
+                        page.route("**" + path, lambda route: route.fulfill(json=next(states)))
+                        page.goto(origin + "/#/training")
+                        select_job(page, "甲云盘草稿")
+                        with page.expect_response(lambda res: res.url.endswith(path)):
+                            page.get_by_role("checkbox", name="该账号的谷歌云盘").check()
+                        page.get_by_role("button", name="挂载谷歌云盘").wait_for()
+                        self.assertTrue(page.get_by_text(reason, exact=True).is_visible(), "探测失败原因未在训练页显示")
+                        with page.expect_response(lambda res: res.url.endswith(path)):
+                            page.get_by_role("button", name="重新查询云盘状态").click()
+                        expect(page.get_by_text("云盘已挂载，会保存到", exact=False)).to_be_visible()
+                        self.assertFalse(page.get_by_text(reason, exact=True).is_visible())
+                    finally:
+                        context.close()
+
     def test_drive_replies_and_dataset_choice_belong_to_selected_job(self):
         with simulation(BINARY) as (origin, password, browser, _, _, data):
             seed_jobs(data)

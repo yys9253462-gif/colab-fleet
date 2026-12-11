@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 
 func runAppCLIFixture(args []string) int {
 	dir := filepath.Dir(args[1])
+	if len(args) == 6 && args[2] == "drivemount" {
+		return runDriveFixture(dir)
+	}
 	statePath := filepath.Join(dir, "fixture-sessions")
 	body, err := os.ReadFile(statePath)
 	if err != nil {

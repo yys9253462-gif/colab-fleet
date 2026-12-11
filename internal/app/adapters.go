@@ -46,7 +46,8 @@ type colabRuntimeBridge struct {
 	cliVerifyInflight map[string]*cliVerifyFlight
 	cliVerifyCache    map[string]cliVerifyCacheEntry
 
-	routeCache routeCache
+	routeCache  routeCache
+	driveMounts driveMounts
 }
 
 const cliVerifyCacheTTL = 60 * time.Second

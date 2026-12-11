@@ -107,6 +107,9 @@ func (s *Service) Start(ctx context.Context) {
 
 // Shutdown 停止后台监控（训练进程在显卡上独立运行，不受影响，重启后自动接着监控）。
 func (s *Service) Shutdown() {
+	if mounts, ok := s.drive.(interface{ CloseDriveMounts() }); ok {
+		mounts.CloseDriveMounts()
+	}
 	select {
 	case <-s.stop:
 	default:

@@ -5,10 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +22,8 @@ const (
 	maxConcurrentRacerTasks = 5
 	// racerDuplicateStartWindow 相同参数抢卡请求防双击重复提交窗口。
 	racerDuplicateStartWindow = 3 * time.Second
+	// ActiveTaskStatusesSQL 用于任务统计、历史清理和面板升级门禁，包含旧版 queued 排队状态。
+	ActiveTaskStatusesSQL = "('pending', 'running', 'queued')"
 )
 
 // Service 管理抢卡任务生命周期、策略预设与事件流广播。
@@ -33,12 +35,11 @@ type Service struct {
 	allocator      RuntimeAllocator
 	regionProvider RegionDialerProvider
 
-	eventSeq atomic.Int64
-
 	// startMu 串行保护 StartTask 的并发上限核验、同参/同账号防重窗口与原子插库，彻底根治多路并发穿透刷卡竞态。
 	startMu sync.Mutex
 
 	mu                  sync.RWMutex
+	eventSeq            int64
 	activeCancels       map[string]context.CancelFunc
 	activeLogs          map[string]*activeTaskLog
 	recentEvents        []RacerLogEntry
@@ -363,12 +364,16 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 	cleanID := strings.TrimSpace(taskID)
 	filter, target := "id = ?", cleanID
 	if cleanID == "" {
-		filter, target = "mode = ?", string(s.effectiveMode(ctx))
+		mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+		if err != nil {
+			return StopRacerResult{}, fmt.Errorf("核对停止任务的运行模式失败：%w", err)
+		}
+		filter, target = "mode = ?", string(mode)
 	}
 	var stopped []string
 	err := db.RunWithRetry(ctx, 5, func() error {
 		rows, err := s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=?
-			WHERE `+filter+` AND status IN ('pending','running') RETURNING id`, core.UTCNowISO(), target)
+			WHERE `+filter+` AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), target)
 		if err != nil {
 			return err
 		}
@@ -436,42 +441,53 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 	var res ClearRacerHistoryResult
 	res.OK = true
 
+	var lastEvent int64
 	if clearEvents {
-		s.mu.Lock()
-		res.ClearedEvents = len(s.recentEvents)
-		s.recentEvents = s.recentEvents[:0]
-		s.mu.Unlock()
+		s.mu.RLock()
+		lastEvent = s.eventSeq
+		s.mu.RUnlock()
 	}
 
 	if clearTasks {
-		mode := string(s.effectiveMode(ctx))
-		var deleted int64
 		err := db.RunWithRetry(ctx, 5, func() error {
-			execRes, delErr := s.store.SQL.ExecContext(
-				ctx,
-				`DELETE FROM racer_tasks WHERE mode = ? AND status NOT IN ('pending', 'running')`,
-				mode,
-			)
-			if delErr != nil {
-				return delErr
+			tx, err := s.store.SQL.BeginTx(ctx, nil)
+			if err != nil {
+				return err
 			}
-			n, _ := execRes.RowsAffected()
-			deleted = n
+			defer tx.Rollback()
+			mode, err := core.ReadRuntimeMode(ctx, tx, s.mode)
+			if err != nil {
+				return fmt.Errorf("核对清理历史的运行模式失败：%w", err)
+			}
+			rows, err := tx.ExecContext(ctx, `DELETE FROM racer_tasks WHERE mode = ? AND status NOT IN `+ActiveTaskStatusesSQL, mode)
+			if err != nil {
+				return err
+			}
+			deleted, err := rows.RowsAffected()
+			if err != nil {
+				return err
+			}
+			var running int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM racer_tasks WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL, mode).Scan(&running); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			res.DeletedTasks, res.KeptRunningTasks = int(deleted), running
 			return nil
 		})
 		if err != nil {
 			return ClearRacerHistoryResult{}, fmt.Errorf("清空历史竞速任务失败: %w", err)
 		}
-		res.DeletedTasks = int(deleted)
+	}
 
-		var running int
-		if qErr := s.store.SQL.QueryRowContext(
-			ctx,
-			`SELECT COUNT(*) FROM racer_tasks WHERE mode = ? AND status IN ('pending', 'running')`,
-			mode,
-		).Scan(&running); qErr == nil {
-			res.KeptRunningTasks = running
-		}
+	if clearEvents {
+		// 删除任务提交后，仅移除这次调用开始时已发布、且仍在回放缓冲内的条目。
+		s.mu.Lock()
+		res.ClearedEvents = sort.Search(len(s.recentEvents), func(i int) bool { return s.recentEvents[i].Seq > lastEvent })
+		s.recentEvents = slices.Delete(s.recentEvents, 0, res.ClearedEvents)
+		s.mu.Unlock()
 	}
 
 	switch {
@@ -560,7 +576,7 @@ func (s *Service) Shutdown() {
 	}
 }
 
-// RecoverInterruptedTasks 在单机（role=all）启动时把上次进程遗留的 pending/running 任务标记为 cancelled。
+// RecoverInterruptedTasks 在单机（role=all）启动时把上次进程遗留的在途任务标记为 cancelled。
 // 这些任务的执行协程已随旧进程消失，若不回收会永久占用并发上限与账号冲突检查。集群角色下无法区分归属实例，不应调用。
 func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 	if s.store == nil || s.store.SQL == nil {
@@ -568,7 +584,7 @@ func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 	}
 	var n int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE status IN ('pending','running')`, core.UTCNowISO())
+		res, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE status IN `+ActiveTaskStatusesSQL, core.UTCNowISO())
 		if err != nil {
 			return err
 		}
@@ -601,15 +617,19 @@ func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
 	if err != nil {
 		return err
 	}
-	if task.Status == "pending" || task.Status == "running" {
+	switch task.Status {
+	case "pending", "running", "queued":
 		return fmt.Errorf("%w: 任务仍在运行中，请先停止后再删除", ErrTaskConflict)
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND status NOT IN ('pending', 'running')`, cleanID)
+		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND status NOT IN `+ActiveTaskStatusesSQL, cleanID)
 		if execErr != nil {
 			return execErr
 		}
-		n, _ := res.RowsAffected()
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
 		if n == 0 {
 			return fmt.Errorf("%w: 任务已变更，请刷新后再删除", ErrTaskConflict)
 		}
@@ -771,7 +791,7 @@ func (s *Service) CountTasksSummary(ctx context.Context) (RacerTaskCounts, error
 		`SELECT
 		     COUNT(1),
 		     COALESCE(SUM(CASE WHEN status IN ('succeeded', 'won') THEN 1 ELSE 0 END), 0),
-		     COALESCE(SUM(CASE WHEN status IN ('pending', 'running', 'queued') THEN 1 ELSE 0 END), 0)
+		     COALESCE(SUM(CASE WHEN status IN `+ActiveTaskStatusesSQL+` THEN 1 ELSE 0 END), 0)
 		 FROM racer_tasks
 		 WHERE mode = ?`,
 		string(s.effectiveMode(ctx)),
@@ -807,11 +827,12 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 }
 
 func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEntry {
-	ev.Seq = s.eventSeq.Add(1)
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	}
 	s.mu.Lock()
+	s.eventSeq++
+	ev.Seq = s.eventSeq
 	if run := s.activeLogs[ev.TaskID]; run != nil {
 		run.entries = append(run.entries, ev)
 		if len(run.entries) > MaxTaskLogEntries {

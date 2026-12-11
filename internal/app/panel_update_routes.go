@@ -9,6 +9,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -79,7 +80,7 @@ func panelUpdateTasksIdle(ctx context.Context, store *db.Store) error {
 		return errors.New("无法核对抢卡和训练任务，请稍后重试")
 	}
 	var busy bool
-	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE status IN ('pending','running'))
+	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE status IN `+racer.ActiveTaskStatusesSQL+`)
  OR EXISTS(SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving'))`).Scan(&busy)
 	if err != nil {
 		return errors.New("无法核对抢卡和训练任务，请稍后重试")

@@ -16,7 +16,7 @@ import (
 
 // ListPresets 按更新时间倒序列出全部已保存的抢卡策略方案预设。
 func (s *Service) ListPresets(ctx context.Context) ([]PresetOut, error) {
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, name, description, gpu_tiers_json, min_vram_gb,
 		        account_ids_json, poll_interval_seconds, max_rounds, continuous,

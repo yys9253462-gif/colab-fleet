@@ -455,16 +455,6 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 			account = &syncRes.Account
 		} else if syncErr != nil {
 			message = "账号授权已保存，首次同步云端余额和实例失败。请在账号页查看原因并重试同步。"
-			safeErr := colab.RedactSecrets(syncErr.Error())
-			safeErr = truncateRunes(safeErr, 280)
-			_ = db.RunWithRetry(ctx, 3, func() error {
-				_, uErr := s.store.SQL.ExecContext(
-					ctx,
-					`UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?`,
-					"初次同步云端余额失败："+safeErr, formatISOUTC(s.now()), account.ID,
-				)
-				return uErr
-			})
 			if reloaded, rErr := s.GetAccount(ctx, account.ID); rErr == nil {
 				account = reloaded
 			}

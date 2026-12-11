@@ -154,10 +154,9 @@ func (m *TunnelManager) ExecCommandSSHIO(ctx context.Context, opts SSHDirectOpti
 			return nil, fmt.Errorf("在自有 SSH 主机上打开会话失败: %w", err)
 		}
 	}
-	tun.mu.Lock()
-	tun.lastUsed = time.Now()
-	tun.mu.Unlock()
+	tun.adjustActiveChannels(1)
 	unlock()
+	defer tun.adjustActiveChannels(-1)
 	defer sess.Close()
 
 	stdoutBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)

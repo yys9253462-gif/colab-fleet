@@ -159,6 +159,8 @@ func TestPanelInstallRequiresAdminConfirmedVersionAndIdleTasks(t *testing.T) {
 	}
 	exec("INSERT INTO racer_tasks(id,name,status,created_at) VALUES('update-race','演练','pending','2026-01-01')")
 	install(tag, 409)
+	exec("UPDATE racer_tasks SET status='queued' WHERE id='update-race'")
+	install(tag, 409)
 	exec("UPDATE racer_tasks SET status='cancelled' WHERE id='update-race'")
 	exec("INSERT INTO training_jobs(id,name,node_id,status,created_at,updated_at) VALUES('update-train','演练','local','training','2026-01-01','2026-01-01')")
 	install(tag, 409)

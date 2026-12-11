@@ -198,11 +198,11 @@ func TestR6SSHCredentialRotationTargetKeyHandshakeCancelAndIdleReap(t *testing.T
 	mgr.mu.Lock()
 	tun := mgr.tunnels[opts1.NodeID]
 	mgr.mu.Unlock()
-	tun.adjustActiveForwards(1)
+	tun.adjustActiveChannels(1)
 	if reaped := mgr.ReapIdle(time.Now().Add(30 * time.Minute)); reaped != 0 || !tun.isAlive() {
 		t.Fatalf("存在活跃转发连接时不应误杀隧道: reaped=%d alive=%v", reaped, tun.isAlive())
 	}
-	tun.adjustActiveForwards(-1)
+	tun.adjustActiveChannels(-1)
 	if reaped := mgr.ReapIdle(time.Now().Add(30 * time.Minute)); reaped != 1 || tun.isAlive() {
 		t.Fatalf("空闲超 15 分钟隧道必须被回收: reaped=%d alive=%v", reaped, tun.isAlive())
 	}

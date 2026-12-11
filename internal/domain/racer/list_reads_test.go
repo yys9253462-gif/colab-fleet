@@ -98,6 +98,38 @@ func TestRacerListAndSummaryReadWhileWriterIsBusy(t *testing.T) {
 	})
 }
 
+func TestRacerPresetsReadCommittedPlanWhileWriterIsBusy(t *testing.T) {
+	env := newRacerTestEnv(t, nil, nil)
+	plan, err := env.svc.CreatePreset(t.Context(), CreatePresetRequest{Name: "原策略", GPUTiers: []string{"T4"}}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := env.store.SQL.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE racer_presets SET name='未提交的名称' WHERE id=?", plan.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/racer/presets", nil)
+	req.Header.Set("Authorization", "Bearer "+env.token)
+	w := httptest.NewRecorder()
+	env.router.ServeHTTP(w, req)
+	var result struct{ Items []PresetOut }
+	if w.Code != http.StatusOK {
+		t.Fatalf("写事务期间读取预设失败，HTTP %d", w.Code)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Items) != 1 || result.Items[0].ID != plan.ID || result.Items[0].Name != "原策略" {
+		t.Fatal("未读到最后一次提交的预设")
+	}
+}
+
 func TestRacerListReturnsHistoryReadError(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	seedListReadTasks(t, env)

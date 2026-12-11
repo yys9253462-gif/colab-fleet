@@ -87,7 +87,7 @@ func (s *Service) resolveSystemDefaultProxy(ctx context.Context) string {
 }
 
 // SyncAccount 同步指定账号的谷歌官方计算单元余额、小时燃速与活跃云端协作实例。
-func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*SyncAccountResult, error) {
+func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (result *SyncAccountResult, resultErr error) {
 	var alias, status, email string
 	err := s.store.SQL.QueryRowContext(
 		ctx,
@@ -137,9 +137,25 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 	}
 	defer unlockSync()
 
+	// 短写操作预订请求顺序，跨进程也有序；访问上游时不占用数据库写连接。
+	var revision int64
+	err = db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE accounts SET sync_revision=sync_revision+1
+			WHERE id=? RETURNING sync_revision`, accountID).Scan(&revision)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr != nil && ctx.Err() == nil {
+			s.recordAccountLastError(ctx, accountID, revision, resultErr)
+		}
+	}()
 	profileDir, err := s.NativeCLIProfile(ctx, accountID)
 	if err != nil {
-		s.recordAccountLastError(ctx, accountID, err)
 		return nil, err
 	}
 	var colabClient ColabAPI
@@ -161,7 +177,6 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 		}
 	}
 	if err != nil {
-		s.recordAccountLastError(ctx, accountID, err)
 		return nil, err
 	}
 
@@ -176,12 +191,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 	}
 	ccuInfo, err := colabClient.GetCCUInfo(ctx, accessToken)
 	if err != nil {
-		s.recordAccountLastError(ctx, accountID, err)
 		return nil, err
 	}
 	assignments, err := colabClient.ListAssignments(ctx, accessToken)
 	if err != nil {
-		s.recordAccountLastError(ctx, accountID, err)
 		return nil, err
 	}
 	if publicV1Beta {
@@ -199,7 +212,6 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 		}
 	}
 	if err != nil {
-		s.recordAccountLastError(ctx, accountID, err)
 		return nil, err
 	}
 
@@ -208,6 +220,8 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 	officialRate := round2(math.Max(0, ccuInfo.ConsumptionRateHourly))
 	officialZeroRate := !ccuInfo.BalanceUnavailable && ccuInfo.ConsumptionRateHourly == 0
 	loggedConsumed := 0.0
+	superseded := false
+	unavailable := ccuInfo.BalanceUnavailable
 
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
@@ -215,11 +229,25 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 			return txErr
 		}
 		defer tx.Rollback()
-		if s.store.Dialect == db.DialectPostgres {
-			var lockedID string
-			if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id=? FOR UPDATE", accountID).Scan(&lockedID); err != nil {
-				return err
+		// 在触碰节点、余额、批次或账本前确认这是最新的成功快照。
+		// 更新的请求若只取得失败回执，仍可接纳这里的成功数据，但保留它的诊断。
+		claim, err := tx.ExecContext(ctx, `UPDATE accounts SET sync_applied_revision=?, sync_balance_unavailable=?,
+			last_error=CASE WHEN sync_revision=? THEN NULL ELSE last_error END, updated_at=?
+			WHERE id=? AND sync_applied_revision<?`, revision, unavailable, revision, nowISO, accountID, revision)
+		if err != nil {
+			return err
+		}
+		applied, err := claim.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if applied == 0 {
+			superseded = true
+			err := tx.QueryRowContext(ctx, `SELECT sync_balance_unavailable FROM accounts WHERE id=?`, accountID).Scan(&unavailable)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
 			}
+			return err
 		}
 
 		remoteEndpoints := make(map[string]bool, len(assignments))
@@ -321,9 +349,6 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 		}
 
 		if ccuInfo.BalanceUnavailable {
-			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET last_error=NULL, updated_at=? WHERE id=?`, nowISO, accountID); err != nil {
-				return err
-			}
 			return tx.Commit()
 		}
 		// 用谷歌官方 consumptionRateHourly 动态校准活跃节点 cu_per_hour 与账号燃速。
@@ -332,16 +357,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 		}
 
 		// 余额对齐与真实降幅 > 0.005 CU 自动记账（前缀「谷歌官方账单余额同步实扣」）。
-		// 跨实例兜底：本次快照取得之后已有更新的余额观测落库（另一实例的同步先提交），旧快照不得再对齐余额。
-		var observedAt sql.NullString
-		if qErr := tx.QueryRowContext(ctx, `SELECT last_cu_observed_at FROM accounts WHERE id = ?`, accountID).Scan(&observedAt); qErr != nil {
-			return qErr
-		}
-		if observedAt.Valid && strings.TrimSpace(observedAt.String) > snapshotStarted {
-			loggedConsumed = 0
-		} else {
-			loggedConsumed, err = reconcileLiveCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now)
-		}
+		loggedConsumed, err = reconcileLiveCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now)
 		if err != nil {
 			return err
 		}
@@ -365,31 +381,37 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 		return nil, err
 	}
 
+	count := len(assignments)
 	detail := fmt.Sprintf("同步账号「%s」官方余额 %.2f 单元，活跃云端实例 %d 个", accOut.Alias, accOut.CUBalance, len(syncedNodes))
-	if ccuInfo.BalanceUnavailable {
+	if superseded {
+		detail = "已返回该账号更新的同步结果"
+		count, loggedConsumed = len(syncedNodes), 0
+	} else if unavailable {
 		detail = fmt.Sprintf("已同步 %d 个云端实例；Colab 公开接口未提供 CU 余额或实时费率。", len(assignments))
 	}
 	if loggedConsumed > 0 {
 		detail += fmt.Sprintf("，自动记录账单实扣 %.2f 单元", loggedConsumed)
 	}
-	audit := map[string]any{"assignments_count": len(assignments), "balance_unavailable": ccuInfo.BalanceUnavailable}
-	if !ccuInfo.BalanceUnavailable {
-		audit["current_balance"] = ccuInfo.CurrentBalance
-		audit["consumption_rate_hourly"] = officialRate
-		audit["logged_cu_consumed"] = loggedConsumed
+	if !superseded {
+		audit := map[string]any{"assignments_count": count, "balance_unavailable": unavailable}
+		if !unavailable {
+			audit["current_balance"] = ccuInfo.CurrentBalance
+			audit["consumption_rate_hourly"] = officialRate
+			audit["logged_cu_consumed"] = loggedConsumed
+		}
+		s.writeAuditLog(ctx, actor, "account.sync_live", accountID, "ok", detail, audit)
 	}
-	s.writeAuditLog(ctx, actor, "account.sync_live", accountID, "ok", detail, audit)
 
 	return &SyncAccountResult{
 		OK:      true,
 		Mode:    string(core.ModeLive),
 		Account: *accOut,
 		CCUInfo: CCUInfoSummary{
-			BalanceUnavailable:    ccuInfo.BalanceUnavailable,
+			BalanceUnavailable:    unavailable,
 			CurrentBalance:        accOut.CUBalance,
 			ConsumptionRateHourly: accOut.BurnRatePerHour,
 			LoggedCUConsumed:      round4(loggedConsumed),
-			AssignmentsCount:      len(assignments),
+			AssignmentsCount:      count,
 		},
 		SyncedNodes: syncedNodes,
 		Message:     detail,
@@ -528,7 +550,7 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 		}
 		_, err = tx.ExecContext(
 			ctx,
-			`UPDATE accounts SET burn_rate_per_hour = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
+			`UPDATE accounts SET burn_rate_per_hour = ?, updated_at = ? WHERE id = ?`,
 			officialRate, nowISO, accountID,
 		)
 		return err
@@ -540,7 +562,7 @@ func calibrateAccountBurnRatesTx(ctx context.Context, tx *sql.Tx, accountID stri
 	}
 	_, err = tx.ExecContext(
 		ctx,
-		`UPDATE accounts SET burn_rate_per_hour = ?, last_error = NULL, updated_at = ? WHERE id = ?`,
+		`UPDATE accounts SET burn_rate_per_hour = ?, updated_at = ? WHERE id = ?`,
 		round2(fallbackRate), nowISO, accountID,
 	)
 	return err
@@ -571,14 +593,15 @@ func (s *Service) listAccountColabNodes(ctx context.Context, accountID, mode str
 	return out, rows.Err()
 }
 
-func (s *Service) recordAccountLastError(ctx context.Context, accountID string, syncErr error) {
+func (s *Service) recordAccountLastError(ctx context.Context, accountID string, revision int64, syncErr error) {
 	if syncErr == nil {
 		return
 	}
 	msg := colab.RedactSecrets(syncErr.Error())
 	msg = truncateRunes(msg, 280)
 	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?`, msg, formatISOUTC(s.now()), accountID)
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET last_error=?, updated_at=?
+			WHERE id=? AND sync_revision=? AND sync_applied_revision<?`, msg, formatISOUTC(s.now()), accountID, revision, revision)
 		return err
 	})
 }

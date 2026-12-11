@@ -605,8 +605,11 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
                   <button type="button" class="nexus-btn-primary px-2 py-1" @click="updateDrive('finish')">我已授权</button>
                 </template>
                 <template v-else>
-                  <p class="text-nexus-muted">每张新卡需要授权一次才能写入云盘。</p>
-                  <button type="button" class="nexus-btn-secondary px-2 py-1" @click="updateDrive('begin')"><Cloud class="h-3.5 w-3.5" />挂载谷歌云盘</button>
+                  <p class="text-nexus-muted">{{ drive?.message || "挂载前需要完成该账号的谷歌授权。" }}</p>
+                  <div class="flex flex-wrap gap-2">
+                    <button type="button" class="nexus-btn-secondary px-2 py-1" @click="updateDrive('begin')"><Cloud class="h-3.5 w-3.5" />挂载谷歌云盘</button>
+                    <button type="button" class="nexus-btn-secondary px-2 py-1" @click="updateDrive('check')"><RefreshCw class="h-3.5 w-3.5" />重新查询云盘状态</button>
+                  </div>
                 </template>
               </div>
             </div>

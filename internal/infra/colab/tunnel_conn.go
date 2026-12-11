@@ -313,8 +313,8 @@ func serveLocalForward(tun *nodeTunnel, ln net.Listener, remotePort int) {
 			if !tun.isAlive() {
 				return
 			}
-			tun.adjustActiveForwards(1)
-			defer tun.adjustActiveForwards(-1)
+			tun.adjustActiveChannels(1)
+			defer tun.adjustActiveChannels(-1)
 
 			remoteConn, timedOut, dialErr := dialSSHWithTimeout(tun, remoteAddr, defaultLocalForwardDialTimeout)
 			if dialErr != nil {

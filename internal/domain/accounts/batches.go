@@ -357,26 +357,37 @@ func deductCUFIFOExec(ctx context.Context, exec sqlExecutor, accountID string, a
 
 // ListBatches 查询指定账号的全部 90 天计算单元批次并自动清理过期额度。
 func (s *Service) ListBatches(ctx context.Context, accountID string) (*AccountBatchesSummary, error) {
-	if _, err := s.ensureAccountExists(ctx, accountID); err != nil {
-		return nil, err
+	reader := s.store.Reader()
+	var currentBalance float64
+	err := reader.QueryRowContext(ctx, "SELECT cu_balance FROM accounts WHERE id=?", accountID).Scan(&currentBalance)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
 	}
-	var activeBal, expiringSoon float64
-	var items []CUBatchOut
-	err := db.RunWithRetry(ctx, 5, func() error {
-		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
-		if txErr != nil {
-			return txErr
-		}
-		defer tx.Rollback()
-		var syncErr error
-		activeBal, expiringSoon, items, syncErr = syncAccountCUFromBatchesExec(ctx, tx, accountID, s.now())
-		if syncErr != nil {
-			return syncErr
-		}
-		return tx.Commit()
-	})
 	if err != nil {
 		return nil, err
+	}
+	activeBal, expiringSoon, items, needsPersist, err := inspectAccountCUFromBatchesReadOnly(ctx, reader, accountID, currentBalance, s.now())
+	if err != nil {
+		return nil, err
+	}
+	if needsPersist {
+		// 等待写连接期间可能收到充值或官方同步，进入事务后重新计算。
+		err = db.RunWithRetry(ctx, 5, func() error {
+			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+			if txErr != nil {
+				return txErr
+			}
+			defer tx.Rollback()
+			var syncErr error
+			activeBal, expiringSoon, items, syncErr = syncAccountCUFromBatchesExec(ctx, tx, accountID, s.now())
+			if syncErr != nil {
+				return syncErr
+			}
+			return tx.Commit()
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &AccountBatchesSummary{
 		AccountID:      accountID,

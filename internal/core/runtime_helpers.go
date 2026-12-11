@@ -32,35 +32,41 @@ func IsActiveDeploymentStatus(status string) bool {
 	return false
 }
 
+type runtimeModeQuery interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // ResolveRuntimeMode 统一解析当前生效的系统运行模式：
 // 优先查 system_settings 中 key='runtime_mode'，空则兜底查 key='mode'；
 // 合法值为 live 或 simulation，均缺失或无效时返回 fallback（若为空则默认 ModeLive）。
-func ResolveRuntimeMode(
-	ctx context.Context,
-	q interface {
-		QueryRowContext(context.Context, string, ...any) *sql.Row
-	},
-	fallback RuntimeMode,
-) RuntimeMode {
+func ResolveRuntimeMode(ctx context.Context, q runtimeModeQuery, fallback RuntimeMode) RuntimeMode {
+	mode, _ := ReadRuntimeMode(ctx, q, fallback)
+	return mode
+}
+
+// ReadRuntimeMode 同时返回查询错误，让按模式停止或删除数据的调用方先确认操作范围。
+func ReadRuntimeMode(ctx context.Context, q runtimeModeQuery, fallback RuntimeMode) (RuntimeMode, error) {
+	var readErr error
 	if q != nil {
 		// 单次往返取两个键：该函数在每个推理请求上会被调用多次，原先 runtime_mode 缺失时要查两次。
 		var primary, legacy sql.NullString
-		if err := q.QueryRowContext(ctx, `SELECT
+		readErr = q.QueryRowContext(ctx, `SELECT
 			(SELECT value_json FROM system_settings WHERE key = 'runtime_mode'),
-			(SELECT value_json FROM system_settings WHERE key = 'mode')`).Scan(&primary, &legacy); err == nil {
+			(SELECT value_json FROM system_settings WHERE key = 'mode')`).Scan(&primary, &legacy)
+		if readErr == nil {
 			for _, raw := range []sql.NullString{primary, legacy} {
 				if raw.Valid {
 					if parsed, ok := parseRuntimeModeJSON(raw.String); ok {
-						return parsed
+						return parsed, nil
 					}
 				}
 			}
 		}
 	}
 	if strings.EqualFold(strings.TrimSpace(string(fallback)), string(ModeSimulation)) {
-		return ModeSimulation
+		return ModeSimulation, readErr
 	}
-	return ModeLive
+	return ModeLive, readErr
 }
 
 func parseRuntimeModeJSON(raw string) (RuntimeMode, bool) {

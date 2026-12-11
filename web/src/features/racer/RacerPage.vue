@@ -34,6 +34,7 @@ import RacerLogTerminal from "./RacerLogTerminal.vue";
 import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerTaskList from "./RacerTaskList.vue";
+import { isActiveRacerTask } from "./taskStatus";
 import ZeroCUT4Form from "./ZeroCUT4Form.vue";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
@@ -545,8 +546,9 @@ const canStartRace = computed(() =>
 const regions = computed(() => proxiesQuery.data.value?.regions ?? []);
 const healthyRegionsCount = computed(() => regions.value.filter((r) => r.healthy_nodes > 0).length);
 const presets = computed(() => presetsQuery.data.value?.items ?? []);
+const hasTaskList = computed(() => tasksQuery.data.value !== undefined);
 const tasks = computed(() => tasksQuery.data.value?.items ?? []);
-const runningTasks = computed(() => tasks.value.filter((t) => t.status === "running" || t.status === "pending"));
+const runningTasks = computed(() => tasks.value.filter(isActiveRacerTask));
 const runningTasksCount = computed(
   () => tasksQuery.data.value?.running_count ?? runningTasks.value.length
 );
@@ -571,7 +573,7 @@ function describeTask(t?: RacerTaskOut | null): string {
 const activeTerminalSummary = computed(() => describeTask(activeRunningTask.value));
 const selectedTask = computed(() => tasks.value.find((task) => task.id === selectedTaskId.value));
 // 运行中的细节可能早于 SSE 回放窗口，已结束任务的列表摘要最多 12 条。
-const selectedTaskActive = computed(() => selectedTask.value?.status === "running" || selectedTask.value?.status === "pending");
+const selectedTaskActive = computed(() => isActiveRacerTask(selectedTask.value));
 const historyKey = computed(() => selectedTask.value && (selectedTaskActive.value || (selectedTask.value.logs?.length ?? 0) >= 12)
   ? selectedTask.value.id : "");
 const taskLogsQuery = useQuery({
@@ -596,7 +598,7 @@ const retryBlockReasons = computed(() => {
   const reasons: Record<string, string> = {};
   const occupied = accounts.value.filter((acc) => acc.active_gpu_count > 0);
   for (const task of tasks.value) {
-    if (task.status === "running" || task.status === "pending") continue;
+    if (isActiveRacerTask(task)) continue;
     if (task.zero_cu_t4 && accountsQuery.data.value && !zeroCUAccounts.value.some((acc) => task.account_ids?.includes(acc.id))) {
       reasons[task.id] = "原账号当前不符合零余额 T4 的申请条件。";
     } else if (task.account_ids?.length) {
@@ -733,6 +735,13 @@ function deployWonTask(task: RacerTaskOut): void {
       :retrying="accountsQuery.isFetching.value"
       @retry="accountsQuery.refetch()"
     />
+    <QueryErrorBanner
+      v-if="tasksQuery.isError.value"
+      :title="hasTaskList ? '抢卡任务刷新失败，当前显示上次读取的记录' : '抢卡任务列表读取失败'"
+      :message="tasksQuery.error.value instanceof Error ? tasksQuery.error.value.message : undefined"
+      :retrying="tasksQuery.isFetching.value"
+      @retry="tasksQuery.refetch()"
+    />
     <nav aria-label="申请方式" class="flex flex-wrap gap-1 rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs sm:w-fit">
       <RouterLink
         v-for="link in modeLinks"
@@ -760,9 +769,9 @@ function deployWonTask(task: RacerTaskOut): void {
     <div v-if="fullMode" class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
       <MetricCard
         label="当前竞速状态"
-        :value="runningTasksCount > 0 ? runningTasksCount : '待命'"
+        :value="!hasTaskList ? '状态未知' : runningTasksCount > 0 ? runningTasksCount : '待命'"
         :unit="runningTasksCount > 0 ? '个任务' : ''"
-        :subtitle="runningTasksCount > 0 ? activeTerminalSummary : '配置好显卡与账号即可启动秒级探测'"
+        :subtitle="!hasTaskList ? '' : runningTasksCount > 0 ? activeTerminalSummary : '配置好显卡与账号即可启动秒级探测'"
         :loading="tasksQuery.isLoading.value"
         :tone="runningTasksCount > 0 ? 'sky' : 'default'"
       >
@@ -797,9 +806,9 @@ function deployWonTask(task: RacerTaskOut): void {
 
       <MetricCard
         label="近期抢卡战绩"
-        :value="totalWonCount"
-        unit="次胜出"
-        :subtitle="latestWonTask?.winner_gpu_type ? `最近锁定 ${latestWonTask.winner_gpu_type}` : '首胜即自动取消冗余探测防双扣费'"
+        :value="hasTaskList ? totalWonCount : '—'"
+        :unit="hasTaskList ? '次胜出' : ''"
+        :subtitle="!hasTaskList ? '' : latestWonTask?.winner_gpu_type ? `最近锁定 ${latestWonTask.winner_gpu_type}` : '首胜即自动取消冗余探测防双扣费'"
         :loading="tasksQuery.isLoading.value"
         tone="amber"
       >
@@ -808,6 +817,13 @@ function deployWonTask(task: RacerTaskOut): void {
     </div>
 
     <!-- 快捷抢卡场景与自存策略预设条 -->
+    <QueryErrorBanner
+      v-if="fullMode && presetsQuery.isError.value"
+      title="保存的策略预设读取失败"
+      :message="presetsQuery.error.value instanceof Error ? presetsQuery.error.value.message : undefined"
+      :retrying="presetsQuery.isFetching.value"
+      @retry="presetsQuery.refetch()"
+    />
     <div v-if="fullMode" class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
       <div class="flex flex-wrap items-center gap-2">
         <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
@@ -934,7 +950,7 @@ function deployWonTask(task: RacerTaskOut): void {
             </div>
           </div>
           <StatusBadge
-            :label="runningTasksCount > 0 ? `${runningTasksCount} 任务竞速中` : '待命'"
+            :label="!hasTaskList ? (tasksQuery.isLoading.value ? '读取中' : '状态未知') : runningTasksCount > 0 ? `${runningTasksCount} 任务竞速中` : '待命'"
             :tone="runningTasksCount > 0 ? 'info' : 'neutral'"
             :pulse="runningTasksCount > 0"
             dot
@@ -1245,7 +1261,7 @@ function deployWonTask(task: RacerTaskOut): void {
             </button>
             <button
               type="button"
-              :disabled="stopMutation.isPending.value || runningTasksCount === 0"
+              :disabled="stopMutation.isPending.value || (!tasksQuery.isError.value && runningTasksCount === 0)"
               class="nexus-btn-danger shrink-0 whitespace-nowrap py-2.5 font-semibold"
               @click="confirmStopAllOpen = true"
             >
@@ -1269,6 +1285,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :task-name="selectedTask?.name"
             :running-count="selectedTaskId ? (terminalRunningTask ? 1 : 0) : runningTasksCount"
             :active-summary="describeTask(terminalRunningTask)"
+            :queued="terminalRunningTask?.status === 'queued'"
             :active-started-at="terminalRunningTask?.created_at"
             :clearing="clearHistoryMutation.isPending.value"
             :clear-token="terminalClearToken"
@@ -1279,6 +1296,7 @@ function deployWonTask(task: RacerTaskOut): void {
           />
         </div>
         <RacerTaskList
+          v-if="hasTaskList || tasksQuery.isLoading.value"
           :tasks="taskListWithHistory"
           :selected-task-id="selectedTaskId"
           :loading="tasksQuery.isLoading.value"
@@ -1318,7 +1336,7 @@ function deployWonTask(task: RacerTaskOut): void {
     <ConfirmActionModal
       :open="confirmStopAllOpen"
       title="停止全部抢卡任务"
-      :description="`确定立即停止全部 ${runningTasksCount} 个正在竞速的任务？已分到的运行时会按规则释放。`"
+      :description="tasksQuery.isError.value ? '当前无法确认任务数量。确定停止当前模式下全部正在竞速的任务？' : `确定立即停止全部 ${runningTasksCount} 个正在竞速的任务？已分到的运行时会按规则释放。`"
       confirm-label="确认停止"
       :loading="stopMutation.isPending.value"
       @update:open="(v) => (confirmStopAllOpen = v)"

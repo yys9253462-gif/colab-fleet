@@ -6,6 +6,7 @@ import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { formatShortTime } from "@/shared/utils/format";
+import { isActiveRacerTask } from "./taskStatus";
 
 type RacerTaskOut = components["schemas"]["RacerTaskOut"];
 
@@ -36,15 +37,11 @@ const statusFilter = ref<"all" | "running" | "won" | "failed">("all");
 const expandedAll = ref(false);
 
 const finishedCount = computed(
-  () => props.tasks.filter((t) => t.status !== "running" && t.status !== "pending").length
+  () => props.tasks.filter((t) => !isActiveRacerTask(t)).length
 );
 const unconfirmedTasks = computed(() => new Set(
   props.tasks.filter((task) => task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
 ));
-
-function isRunningTask(task: RacerTaskOut): boolean {
-  return task.status === "running" || task.status === "pending";
-}
 
 function isWonTask(task: RacerTaskOut): boolean {
   const st = (task.status || "").toLowerCase();
@@ -53,16 +50,16 @@ function isWonTask(task: RacerTaskOut): boolean {
 
 const taskCounts = computed(() => ({
   all: props.tasks.length,
-  running: props.tasks.filter(isRunningTask).length,
+  running: props.tasks.filter(isActiveRacerTask).length,
   won: props.tasks.filter(isWonTask).length,
-  failed: props.tasks.filter((t) => !isRunningTask(t) && !isWonTask(t)).length
+  failed: props.tasks.filter((t) => !isActiveRacerTask(t) && !isWonTask(t)).length
 }));
 
 const filteredTasks = computed(() => {
   if (statusFilter.value === "all") return props.tasks;
-  if (statusFilter.value === "running") return props.tasks.filter(isRunningTask);
+  if (statusFilter.value === "running") return props.tasks.filter(isActiveRacerTask);
   if (statusFilter.value === "won") return props.tasks.filter(isWonTask);
-  return props.tasks.filter((t) => !isRunningTask(t) && !isWonTask(t));
+  return props.tasks.filter((t) => !isActiveRacerTask(t) && !isWonTask(t));
 });
 
 const visibleTasks = computed(() =>
@@ -72,8 +69,8 @@ const hiddenCount = computed(() => Math.max(0, filteredTasks.value.length - visi
 
 function taskStatusMeta(task: RacerTaskOut): { label: string; tone: StatusTone; pulse: boolean; barClass: string } {
   const st = (task.status || "").toLowerCase();
-  if (st === "running" || st === "pending") {
-    return { label: "竞速中", tone: "info", pulse: true, barClass: "bg-blue-500" };
+  if (isActiveRacerTask(task)) {
+    return { label: st === "queued" ? "排队中" : "竞速中", tone: "info", pulse: true, barClass: "bg-blue-500" };
   }
   if (isWonTask(task)) {
     return { label: "抢卡胜出", tone: "success", pulse: false, barClass: "bg-emerald-500" };
@@ -243,7 +240,7 @@ function taskRounds(task: RacerTaskOut): number {
 
         <div class="flex shrink-0 flex-wrap items-center gap-1.5">
           <button
-            v-if="isRunningTask(task)"
+            v-if="isActiveRacerTask(task)"
             type="button"
             class="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-400"
             @click.stop="emit('stop', task.id)"

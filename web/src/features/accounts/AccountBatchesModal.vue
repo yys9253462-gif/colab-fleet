@@ -9,6 +9,7 @@ import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
+import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -197,7 +198,8 @@ const cleanExpiredMutation = useMutation({
   }
 });
 
-const batches = computed(() => batchesQuery.data.value?.items ?? []);
+const summary = computed(() => batchesQuery.data.value);
+const batches = computed(() => summary.value?.items ?? []);
 
 function isBatchExpired(item: CUBatchOut): boolean {
   const expMs = Date.parse(item.expires_at);
@@ -347,12 +349,21 @@ function goConsumeInRacer(): void {
       </div>
     </template>
 
+    <QueryErrorBanner
+      v-if="batchesQuery.isError.value"
+      class="mb-4"
+      :title="summary ? '批次刷新失败，当前显示上次读取的记录' : '计算单元批次读取失败'"
+      :message="batchesQuery.error.value instanceof Error ? batchesQuery.error.value.message : undefined"
+      :retrying="batchesQuery.isFetching.value"
+      @retry="batchesQuery.refetch()"
+    />
+
     <!-- 顶部 3 格汇总（不折行防挤压布局） -->
-    <div class="mb-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
+    <div v-if="summary" class="mb-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
       <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
         <div class="text-nexus-muted">{{ account?.cu_balance_reported === false ? "本地批次余额" : "当前活跃余额" }}</div>
         <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold num-tabular">
-          {{ formatCu(batchesQuery.data.value?.active_balance ?? account?.cu_balance ?? 0, 1) }}
+          {{ formatCu(summary.active_balance, 1) }}
         </div>
       </div>
 
@@ -360,7 +371,7 @@ function goConsumeInRacer(): void {
         <div class="flex items-center justify-between gap-2">
           <span class="whitespace-nowrap text-nexus-muted">14 天内临期</span>
           <button
-            v-if="(batchesQuery.data.value?.expiring_soon_cu ?? 0) > 0 && account?.role !== 'storage'"
+            v-if="summary.expiring_soon_cu > 0 && account?.role !== 'storage'"
             type="button"
             class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-300"
             :disabled="Boolean(account?.active_gpu_count)"
@@ -371,7 +382,7 @@ function goConsumeInRacer(): void {
           </button>
         </div>
         <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold text-amber-600 dark:text-amber-400 num-tabular">
-          {{ formatCu(batchesQuery.data.value?.expiring_soon_cu ?? 0, 1) }}
+          {{ formatCu(summary.expiring_soon_cu, 1) }}
         </div>
       </div>
 
@@ -396,6 +407,7 @@ function goConsumeInRacer(): void {
 
     <!-- 补录批次表单（两行舒展栅格：彻底杜绝字段标题与 30/60/90 天芯片折行错位） -->
     <form
+      v-if="summary"
       class="mb-4 space-y-2.5 rounded-xl border border-nexus-border bg-nexus-elevated p-3.5 text-xs"
       @submit.prevent="addBatchMutation.mutate()"
     >
@@ -489,7 +501,7 @@ function goConsumeInRacer(): void {
 
     <!-- 空状态 -->
     <EmptyState
-      v-else-if="batches.length === 0"
+      v-else-if="summary && batches.length === 0"
       compact
       illustration="inbox"
       title="暂无算力批次记录"
@@ -499,7 +511,7 @@ function goConsumeInRacer(): void {
     />
 
     <!-- 四级紧急度可视化批次列表（带 FIFO 先进先出扣减顺位 + 一键清理过期/已耗尽批次） -->
-    <div v-else class="space-y-2.5 text-xs">
+    <div v-else-if="batches.length" class="space-y-2.5 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-[11px] font-medium text-nexus-muted">
           批次明细（按到期先后自动顺位扣减）

@@ -17,6 +17,7 @@ const props = defineProps<{
   runningCount?: number;
   /** 当前活跃任务摘要（如目标卡型与通道） */
   activeSummary?: string;
+  queued?: boolean;
   /** 最近一条活跃任务的创建时间（用于实时计时） */
   activeStartedAt?: string;
   /** 服务端正在清空实时事件流 */
@@ -491,7 +492,7 @@ watch(
           <span class="relative inline-flex h-2 w-2 rounded-full bg-sky-400" />
         </span>
         <span class="truncate font-medium">
-          正在持续向谷歌机房发起探测{{ activeSummary ? ` · ${activeSummary}` : "" }}
+          {{ queued ? "任务排队中" : "正在持续向谷歌机房发起探测" }}{{ activeSummary ? ` · ${activeSummary}` : "" }}
         </span>
       </div>
       <span v-if="elapsedText" class="shrink-0 font-mono text-sky-300/90 num-tabular">已持续 {{ elapsedText }}</span>

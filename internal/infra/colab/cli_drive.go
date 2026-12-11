@@ -13,6 +13,8 @@ import (
 
 var driveAuthURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/[^\s"']+`)
 
+var ErrDriveMountPending = errors.New("挂载仍在进行，请稍后再点「我已授权」查看结果")
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -38,14 +40,22 @@ type DriveMount struct {
 	AuthURL string
 	stdin   io.WriteCloser
 	out     *syncBuffer
-	done    chan error
+	done    chan struct{}
+	waitErr error
+	confirm sync.Once
+	sendErr error
 	cancel  context.CancelFunc
 	Started time.Time
 }
 
 // StartDriveMount 在指定会话上启动挂载；若无需授权直接挂载成功，返回的 AuthURL 为空且已结束。
 func (p *CLIProfile) StartDriveMount(session, mountPath string) (*DriveMount, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	return p.StartDriveMountContext(context.Background(), session, mountPath)
+}
+
+// StartDriveMountContext 由服务生命周期管理交互进程；单个网页请求离开不会中断其他等待者。
+func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, mountPath string) (*DriveMount, error) {
+	ctx, cancel := context.WithTimeout(owner, 15*time.Minute)
 	cmd := p.command(ctx, "drivemount", "-s", session, mountPath)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -58,43 +68,89 @@ func (p *CLIProfile) StartDriveMount(session, mountPath string) (*DriveMount, er
 		cancel()
 		return nil, err
 	}
-	m := &DriveMount{stdin: stdin, out: out, done: make(chan error, 1), cancel: cancel, Started: time.Now()}
-	go func() { m.done <- cmd.Wait(); close(m.done) }()
-	deadline := time.After(90 * time.Second)
+	m := &DriveMount{stdin: stdin, out: out, done: make(chan struct{}), cancel: cancel, Started: time.Now()}
+	go func() {
+		m.waitErr = cmd.Wait()
+		close(m.done)
+		cancel()
+	}()
+	deadline := time.NewTimer(90 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		if u := driveAuthURLRe.FindString(out.String()); u != "" {
 			m.AuthURL = u
 			return m, nil
 		}
 		select {
-		case err := <-m.done:
-			cancel()
-			if err != nil {
-				return nil, errors.New("挂载谷歌云盘失败：" + truncateCLIDiag(strings.TrimSpace(out.String()), 300))
+		case <-m.done:
+			if owner.Err() != nil {
+				return nil, owner.Err()
+			}
+			if err := m.result(); err != nil {
+				return nil, err
 			}
 			return m, nil
-		case <-deadline:
+		case <-deadline.C:
 			m.Close()
-			return nil, errors.New("等待谷歌授权链接超时：" + truncateCLIDiag(strings.TrimSpace(out.String()), 300))
-		case <-time.After(300 * time.Millisecond):
+			<-m.done
+			return nil, errors.New("等待谷歌授权链接超时：" + m.diagnostic())
+		case <-tick.C:
 		}
+	}
+}
+
+func (m *DriveMount) Done() <-chan struct{} { return m.done }
+
+func (m *DriveMount) diagnostic() string {
+	clean := driveAuthURLRe.ReplaceAllString(m.out.String(), "[已隐藏授权链接]")
+	return truncateCLIDiag(RedactSecrets(lastLines(clean, 4)), 300)
+}
+
+// result 在 done 关闭后读取，以便每位等待者都收到同一个结果。
+func (m *DriveMount) result() error {
+	if m.waitErr != nil {
+		return errors.New("挂载谷歌云盘失败：" + m.diagnostic())
+	}
+	return nil
+}
+
+// Finished 表示 CLI 已经退出，其授权链接也已失效。
+func (m *DriveMount) Finished() bool {
+	select {
+	case <-m.done:
+		return true
+	default:
+		return false
 	}
 }
 
 // Continue 用户在浏览器授权后，向 CLI 发送回车并等待挂载结束。
 func (m *DriveMount) Continue(wait time.Duration) error {
-	if _, err := io.WriteString(m.stdin, "\n"); err != nil {
+	return m.ContinueContext(context.Background(), wait)
+}
+
+func (m *DriveMount) ContinueContext(ctx context.Context, wait time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.Finished() {
+		return m.result()
+	}
+	m.confirm.Do(func() { _, m.sendErr = io.WriteString(m.stdin, "\n") })
+	if m.sendErr != nil {
 		return errors.New("挂载进程已结束，请重新开始授权")
 	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
-	case err := <-m.done:
-		m.cancel()
-		if err != nil {
-			return errors.New("挂载谷歌云盘失败：" + truncateCLIDiag(lastLines(m.out.String(), 4), 300))
-		}
-		return nil
-	case <-time.After(wait):
-		return errors.New("挂载仍在进行，请稍后刷新状态")
+	case <-m.done:
+		return m.result()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ErrDriveMountPending
 	}
 }
 

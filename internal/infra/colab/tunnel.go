@@ -122,17 +122,17 @@ type nodeTunnel struct {
 	mu             sync.Mutex
 	forwards       map[int]*forwardEntry
 	lastUsed       time.Time
-	activeForwards int
+	activeChannels int
 }
 
-func (t *nodeTunnel) adjustActiveForwards(delta int) {
+func (t *nodeTunnel) adjustActiveChannels(delta int) {
 	if t == nil {
 		return
 	}
 	t.mu.Lock()
-	t.activeForwards += delta
-	if t.activeForwards < 0 {
-		t.activeForwards = 0
+	t.activeChannels += delta
+	if t.activeChannels < 0 {
+		t.activeChannels = 0
 	}
 	t.lastUsed = time.Now()
 	t.mu.Unlock()
@@ -251,7 +251,7 @@ func (m *TunnelManager) idleReapLoop() {
 	}
 }
 
-// ReapIdle 扫描并回收超过 idleTTL 未使用的闲置持久隧道（有活跃流式转发连接时跳过不误杀），返回回收数量。
+// ReapIdle 回收超过 idleTTL 且没有命令、端口转发或正在建立的通道的连接。
 func (m *TunnelManager) ReapIdle(now time.Time) int {
 	if m == nil {
 		return 0
@@ -270,8 +270,11 @@ func (m *TunnelManager) ReapIdle(now time.Time) int {
 			}
 			continue
 		}
+		if slot := m.nodeLocks[id]; slot != nil && slot.refs > 0 {
+			continue
+		}
 		tun.mu.Lock()
-		idle := tun.activeForwards == 0 && !tun.lastUsed.IsZero() && now.Sub(tun.lastUsed) >= ttl
+		idle := tun.activeChannels == 0 && !tun.lastUsed.IsZero() && now.Sub(tun.lastUsed) >= ttl
 		tun.mu.Unlock()
 		if idle {
 			delete(m.tunnels, id)
@@ -421,10 +424,9 @@ func (m *TunnelManager) ExecCommandIO(ctx context.Context, opts TunnelConnectOpt
 			return nil, fmt.Errorf("在 Colab SSH 隧道上打开会话失败: %w", err)
 		}
 	}
-	tun.mu.Lock()
-	tun.lastUsed = time.Now()
-	tun.mu.Unlock()
+	tun.adjustActiveChannels(1)
 	unlock()
+	defer tun.adjustActiveChannels(-1)
 	defer sess.Close()
 
 	stdoutBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
