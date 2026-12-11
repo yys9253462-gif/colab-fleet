@@ -31,7 +31,7 @@ class LedgerCSVSelectionTest(unittest.TestCase):
                             page = context.new_page()
                             page.set_default_timeout(6500)
                             page.goto(origin + "/#/ledger")
-                            page.get_by_role("button", name="仿真演练", exact=True).click()
+                            page.get_by_role("main").get_by_role("button", name="仿真演练", exact=True).click()
                             page.get_by_role("button", name="近 7 天", exact=True).click()
                             if owner:
                                 page.get_by_label("按账号筛选账单流水").select_option(owner)
@@ -100,7 +100,7 @@ class LedgerCSVSelectionTest(unittest.TestCase):
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         page.goto(origin + "/#/ledger")
-        page.get_by_role("button", name="仿真演练", exact=True).click()
+        page.get_by_role("main").get_by_role("button", name="仿真演练", exact=True).click()
         page.get_by_role("button", name="近 7 天", exact=True).click()
         account_select = page.get_by_label("按账号筛选账单流水")
         gpu_select = page.get_by_label("按显卡档位筛选账单流水")
@@ -130,7 +130,7 @@ class LedgerCSVSelectionTest(unittest.TestCase):
             if account or gpu:
                 page.get_by_role("button", name="重置筛选", exact=True).click()
             page.get_by_role("button", name="近 90 天", exact=True).click()
-            page.get_by_role("button", name="真实云端", exact=True).click()
+            page.get_by_role("main").get_by_role("button", name="真实云端", exact=True).click()
             page.clock.set_fixed_time(datetime.fromisoformat(midnight.replace("Z", "+00:00")) + timedelta(seconds=2))
         route, resp = pending[0]
         self.assertTrue(resp.ok)
