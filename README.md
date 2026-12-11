@@ -2,24 +2,24 @@
 
 用中文面板管理 Colab 账号和自有显卡主机，从 54 款内置配方部署模型，通过兼容 OpenAI 和 Anthropic 的网关调用。面板也支持语音克隆、模型训练和算力账单。
 
-新安装默认使用**真实模式**。安装面板和设置口令不会申请显卡。[v2.1.10 发行说明与下载](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.1.10)
+新安装默认使用**真实模式**。安装面板和设置口令不会申请显卡。[v2.1.11 发行说明与下载](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.1.11)
 
 ## 下载 Windows 版
 
-**使用 Colab 云卡**（Windows 10/11 x64）　[下载 Windows 图形云卡安装器](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.10/colab-nexus-v2-windows-wsl2-amd64.exe)
+**使用 Colab 云卡**（Windows 10/11 x64）　[下载 Windows 图形云卡安装器](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.11/colab-nexus-v2-windows-wsl2-amd64.exe)
 
 双击下载的 EXE，在窗口点「开始安装或打开」。安装器会优先使用已有的 WSL2 Ubuntu 或 Debian，没有个人发行版时才下载 Ubuntu 24.04。「打开面板」可用后就可以设置口令，等窗口显示云卡面板已就绪，再到「账号」完成 Google 授权。今后双击同一个 EXE 即可重新打开。[云卡安装说明](deploy/windows/使用说明.txt)
 
-**使用自己的 GPU 服务器**（Windows 10/11 x64）　[下载 Windows 桌面版](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.10/colab-nexus-v2-windows-amd64.exe)
+**使用自己的 GPU 服务器**（Windows 10/11 x64）　[下载 Windows 桌面版](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.11/colab-nexus-v2-windows-amd64.exe)
 
-双击 EXE，在打开的面板设置口令，到「显卡池」添加自己的主机。使用期间保持程序窗口打开。[下载含两种启动器和中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.10/colab-nexus-v2-windows-amd64.zip)
+双击 EXE，在打开的面板设置口令，到「显卡池」添加自己的主机。使用期间保持程序窗口打开。[下载含两种启动器和中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.11/colab-nexus-v2-windows-amd64.zip)
 
 ## 安装到 VPS
 
 要使用 Colab 云端显卡，在启用 systemd 的 Debian 或 Ubuntu 上运行下面的命令。支持 x86-64 和 ARM64，联网首装会一起安装官方 Colab CLI。Windows 用户也可以在启用了 systemd 的 WSL2 Ubuntu 终端中运行。已用 root 登录时，省略命令中的 `sudo`。
 
 ```bash
-curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.10/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --install --tag v2.1.10
+curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.11/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --install --tag v2.1.11
 ```
 
 - 装在 **VPS** 时，在自己的电脑上执行安装器给出的 SSH 转发命令，保持终端打开，再访问提示的网址。默认端口是 8765，实际端口可用 `sudo colab-fleet --status` 查看。
@@ -27,7 +27,7 @@ curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/downlo
 
 ## 使用 Docker Compose 安装
 
-下载并解压源码，在包含 `deploy` 目录的项目根目录运行下面的命令。[下载 v2.1.10 源码](https://github.com/yys9253462-gif/colab-fleet/archive/refs/tags/v2.1.10.zip)
+下载并解压源码，在包含 `deploy` 目录的项目根目录运行下面的命令。[下载 v2.1.11 源码](https://github.com/yys9253462-gif/colab-fleet/archive/refs/tags/v2.1.11.zip)
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d --build
@@ -46,4 +46,4 @@ docker compose -f deploy/docker-compose.yml up -d --build
 - [安装排错、域名配置与升级](deploy/README.md) · [恢复管理员口令](deploy/README.md#恢复管理员口令)
 - [添加模型配方](docs/ADD_MODEL_GUIDE.md) · [从一代迁移](docs/MIGRATION_FROM_V1.md) · [系统架构](docs/ARCHITECTURE_V2.md) · [从源码构建](deploy/README.md#从源码构建)
 
-本项目独立维护，采用 GPL-3.0-or-later 许可证，与 Google Colab 无隶属关系。[许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.10/THIRD-PARTY-NOTICES.txt)
+本项目独立维护，采用 GPL-3.0-or-later 许可证，与 Google Colab 无隶属关系。[许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.11/THIRD-PARTY-NOTICES.txt)

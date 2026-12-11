@@ -5,7 +5,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /
 umask 077
 
-release=v2.1.10
+release=v2.1.11
 installer_sha=a7add79552d3d0148c7d84c85b168785dcb3d4e6dd4470b6484cd173019e8be0
 repo=yys9253462-gif/colab-fleet
 app=/opt/colab-nexus-v2
