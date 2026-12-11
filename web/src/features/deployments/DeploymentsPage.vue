@@ -350,17 +350,17 @@ const rotateKeyMutation = useMutation({
 const heartbeatMutation = useMutation({
   mutationFn: (nodeId: string) => {
     heartbeatingNodeId.value = nodeId;
-    return apiFetch<{ message?: string; gpu_temperature_c?: number }>(
+    return apiFetch<components["schemas"]["HeartbeatResult"]>(
       `/api/pool/nodes/${encodeURIComponent(nodeId)}/heartbeat`,
       { method: "POST" }
     );
   },
   onSuccess: (res, nodeId) => {
-    const targetNode = nodeById.value.get(nodeId);
-    if (isSshNode(targetNode)) {
-      ui.notify("success", res?.message || "自有主机连通自检通过", "已刷新最新显存与核心温度遥测");
+    if (res.ok) {
+      ui.notify("success", res.message || "心跳探测成功", res.token_refreshed ? "已刷新云端代理令牌" : undefined);
     } else {
-      ui.notify("success", res?.message || "承载显卡保活心跳探测成功", "已刷新云端代理令牌与实时负载");
+      const title = isSshNode(nodeById.value.get(nodeId)) ? "自有主机连通自检失败" : "节点心跳探测失败";
+      ui.notify("error", title, res.message || res.error_message);
     }
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
   },

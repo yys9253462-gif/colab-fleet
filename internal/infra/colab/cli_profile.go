@@ -79,11 +79,13 @@ func CLIAssignments(sessions []CLIListedSession) []ListedAssignment {
 
 var (
 	cliName            = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	cliPrunedSessions  = regexp.MustCompile(`^\[colab\] Pruned [1-9][0-9]* stale local session\(s\)\.$`)
 	cliSessionLine     = regexp.MustCompile(`^\[([^\]]+)\]\s+([A-Za-z0-9][A-Za-z0-9_.-]{0,255})\s+\|\s+Hardware:\s*([^|]+?)\s+\|\s+Shape:\s*[^|]+\s+\|\s+Variant:\s*[^|]+$`)
 	cliBalance         = regexp.MustCompile(`(?m)^Current balance:\s*([0-9]+(?:\.[0-9]+)?) compute units[ \t]*$`)
 	cliRate            = regexp.MustCompile(`(?m)^Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr[ \t]*$`)
 	cliCount           = regexp.MustCompile(`(?m)^Active assignments:\s*(\d+)[ \t]*$`)
 	errCLIReply        = errors.New("官方 Colab CLI 未返回可核对的结果")
+	errCLISessionReply = fmt.Errorf("%w：无法确认会话列表，请稍后重试", errCLIReply)
 	errCLIWrongSession = errors.New("该 CLI 环境中的会话名称与目标云端实例不匹配")
 )
 
@@ -455,6 +457,9 @@ func (p *CLIProfile) Sessions(ctx context.Context) ([]CLIListedSession, error) {
 
 func (p *CLIProfile) sessions(ctx context.Context) ([]CLIListedSession, error) {
 	output, err := p.run(ctx, "sessions")
+	if errors.Is(err, errCLIReply) {
+		return nil, errCLISessionReply
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -511,6 +516,10 @@ var cliEndpointValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{2,200}$`)
 
 func parseCLISessions(output string) ([]CLIListedSession, error) {
 	output = strings.TrimSpace(output)
+	// CLI 0.8.1 清理本地别名时在清单前输出这一行。清单本身仍须完整通过校验。
+	if first, rest, ok := strings.Cut(output, "\n"); ok && cliPrunedSessions.MatchString(strings.TrimSuffix(first, "\r")) {
+		output = rest
+	}
 	if output == "[colab] No active sessions found on server." {
 		return []CLIListedSession{}, nil
 	}
@@ -519,13 +528,13 @@ func parseCLISessions(output string) ([]CLIListedSession, error) {
 	for _, line := range strings.Split(output, "\n") {
 		match := cliSessionLine.FindStringSubmatch(strings.TrimSpace(line))
 		if match == nil || endpoints[match[2]] {
-			return nil, errCLIReply
+			return nil, errCLISessionReply
 		}
 		name := match[1]
 		if name == "?" {
 			name = ""
 		} else if names[name] {
-			return nil, errCLIReply
+			return nil, errCLISessionReply
 		}
 		names[name], endpoints[match[2]] = true, true
 		rows = append(rows, CLIListedSession{name, match[2], strings.TrimSpace(match[3])})

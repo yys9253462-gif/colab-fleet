@@ -116,7 +116,11 @@ const isReadyNow = computed(() => {
   const st = (props.deployment.status || "").toLowerCase();
   return (st === "running" || st === "deployed") && Boolean(props.deployment.ready_at);
 });
-const isStarting = computed(() => props.active && !isReadyNow.value);
+// 已运行模型的远端探针可能暂时不可达，仍保留首次就绪时的启动耗时。
+const runningWithUnknownProbe = computed(() =>
+  props.liveStatus?.stage === "unknown" && ["running", "deployed"].includes(props.deployment.status)
+);
+const isStarting = computed(() => props.active && !isReadyNow.value && !runningWithUnknownProbe.value);
 const startupElapsedSeconds = computed(() =>
   computeElapsedSeconds(props.deployment.created_at, frozenReadyEndMs.value, nowTickMs.value)
 );
@@ -138,9 +142,9 @@ function stopStartupTimer(): void {
 }
 
 watch(
-  () => [props.active, isReadyNow.value] as const,
-  ([isActive, isReady]) => {
-    if (isActive && !isReady) {
+  () => [isStarting.value, isReadyNow.value] as const,
+  ([starting, ready]) => {
+    if (starting) {
       frozenReadyEndMs.value = null;
       nowTickMs.value = Date.now();
       if (startupTimer === null && typeof window !== "undefined") {
@@ -149,7 +153,7 @@ watch(
         }, 1000);
       }
     } else {
-      if (isActive && isReady && startupTimer !== null && frozenReadyEndMs.value === null) {
+      if (props.active && ready && startupTimer !== null && frozenReadyEndMs.value === null) {
         frozenReadyEndMs.value = Date.now();
       }
       stopStartupTimer();
@@ -349,7 +353,7 @@ onBeforeUnmount(() => {
             已耗时 {{ formatTimerClock(startupElapsedSeconds) }}
           </span>
           <span
-            v-else-if="active && isReadyNow && persistedReadySeconds !== null"
+            v-else-if="active && persistedReadySeconds !== null"
             class="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums text-emerald-700 dark:text-emerald-300"
             title="本次模型拉起至端口就绪累计启动耗时（已持久化记录）"
           >
@@ -415,13 +419,13 @@ onBeforeUnmount(() => {
               />
               {{
                 hostNode.keep_alive_enabled
-                  ? `自动保活 · 每 ${keepAliveMinutes} 分 · ${hostNode.keep_alive_count || 0} 次`
+                  ? `自动保活 · 每 ${keepAliveMinutes} 分 · 成功 ${hostNode.keep_alive_count || 0} 次`
                   : "自动保活未开启"
               }}
             </span>
 
             <span v-if="hostNode.last_keep_alive_at" class="font-mono text-[10px] text-nexus-muted tabular-nums">
-              最近心跳 {{ formatShortTime(hostNode.last_keep_alive_at) }}
+              上次成功心跳 {{ formatShortTime(hostNode.last_keep_alive_at) }}
             </span>
 
             <button
@@ -462,7 +466,7 @@ onBeforeUnmount(() => {
               class="inline-flex max-w-full items-center gap-1 break-words text-[10px] text-amber-700 dark:text-amber-300"
             >
               <AlertTriangle class="h-3 w-3 shrink-0" />
-              <span class="truncate">{{ hostNode.last_keep_alive_error }}</span>
+              <span class="truncate">上次保活告警：{{ hostNode.last_keep_alive_error }}</span>
             </span>
           </template>
         </div>

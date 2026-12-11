@@ -354,6 +354,51 @@ func TestCLIProfileOwnershipAndLifecycle(t *testing.T) {
 	}
 }
 
+// 0.8.1 的 sessions 在清理过期本地别名后，先在标准输出打印清理数量，再打印云端清单。
+func TestCLISessionsAfterPruningLocalAliases(t *testing.T) {
+	const prune = "[colab] Pruned 1 stale local session(s)."
+	const row = "[?] online-endpoint | Hardware: G4 | Shape: Standard | Variant: GPU"
+	const empty = "[colab] No active sessions found on server."
+	p := fixtureCLIProfile(t)
+	for _, tc := range []struct {
+		name, output string
+		want         []CLIListedSession
+	}{
+		{"仍有在线实例", prune + "\n" + row, []CLIListedSession{{Name: "", Endpoint: "online-endpoint", Accelerator: "G4"}}},
+		{"明确没有实例", "[colab] Pruned 12 stale local session(s).\n" + empty, []CLIListedSession{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeCLIState(t, p, "sessions", tc.output)
+			got, err := p.Sessions(context.Background())
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("实例列表 %v，错误 %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCLISessionsRejectUnverifiedInventoryWithoutEchoingOutput(t *testing.T) {
+	const prune = "[colab] Pruned 1 stale local session(s)."
+	const row = "[active] online-endpoint | Hardware: G4 | Shape: Standard | Variant: GPU"
+	const empty = "[colab] No active sessions found on server."
+	const private = "untrusted-fixture-detail"
+	p := fixtureCLIProfile(t)
+	for _, tc := range []struct{ name, output string }{
+		{"只有清理提示", prune}, {"重复提示", prune + "\n" + prune + "\n" + empty},
+		{"清单自相矛盾", prune + "\n" + empty + "\n" + row}, {"重复实例", prune + "\n" + row + "\n" + row},
+		{"未知诊断", "[colab] Notice: " + private + "\n" + empty}, {"清理提示中夹带其他文本", prune + private + "\n" + row},
+		{"截断输出", row + "\n" + strings.Repeat(private, 20000)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeCLIState(t, p, "sessions", tc.output)
+			got, err := p.Sessions(context.Background())
+			if got != nil || !errors.Is(err, errCLIReply) || !strings.Contains(err.Error(), "会话列表") || strings.Contains(err.Error(), private) {
+				t.Fatal("未返回可定位且不回显输出的会话列表校验错误")
+			}
+		})
+	}
+}
+
 func TestCLIProfileMalformedEvidence(t *testing.T) {
 	if _, err := parseCLIUsage("Current balance: 0 compute units\nUsage rate: 0/hr"); err == nil {
 		t.Fatal("missing count accepted")

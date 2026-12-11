@@ -326,3 +326,41 @@ func TestR1DrainingRejectsNewSSEAndWSWith503AndCSPHeader(t *testing.T) {
 		t.Fatalf("停机排水态新连 WebSocket 应严返 503，实际 %d body=%s", recWS.Code, recWS.Body.String())
 	}
 }
+
+func TestFindCLIRuntimeAfterSessionPrune(t *testing.T) {
+	const notice = "[colab] Pruned 1 stale local session(s)."
+	const endpoint = "gpu-test-running"
+	const active = "[owner] " + endpoint + " | Hardware: G4 | Shape: STANDARD | Variant: GPU"
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		reply     string
+		wantFound bool
+	}{
+		{"仍有目标实例", notice + "\n" + active, true},
+		{"只有清理提示", notice, false},
+		{"目标行之后清单截断", notice + "\n" + active + "\n[other] incomplete", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "fixture-sessions"), []byte(tc.reply), 0600); err != nil {
+				t.Fatal(err)
+			}
+			profile, err := colab.NewCLIProfile(executable, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found, err := findCLIRuntime(t.Context(), profile, endpoint)
+			if tc.wantFound {
+				if err != nil || found == nil || found.Name != "owner" || found.Endpoint != endpoint {
+					t.Fatalf("有效清单未找到在线实例：found=%v err=%v", found, err)
+				}
+			} else if err == nil || found != nil {
+				t.Fatalf("不完整清单应返回核验错误：found=%v err=%v", found, err)
+			}
+		})
+	}
+}
