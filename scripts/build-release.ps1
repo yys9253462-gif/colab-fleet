@@ -132,6 +132,7 @@ function Write-WindowsPackage {
     $files = [ordered]@{
         $binary = Join-Path $Dir $binary
         "启动星穹算力台.cmd" = Join-Path $RepoRoot "deploy/windows/start.cmd"
+        "安装或打开 Colab 云卡.exe" = Join-Path $Dir "colab-nexus-v2-windows-wsl2-amd64.exe"
         "使用说明.txt" = Join-Path $RepoRoot "deploy/windows/使用说明.txt"
         "LICENSE" = Join-Path $RepoRoot "LICENSE"
     }
@@ -201,10 +202,12 @@ if (-not $DryRun -and -not (Test-Path -LiteralPath $DistPath)) {
 }
 
 $ldFlags = "-s -w -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.Version=$ResolvedVersion -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.BuildTime=$BuildTime"
+$cloudLauncher = "colab-nexus-v2-windows-wsl2-amd64.exe"
 $targets = @(
     @{ OS = "windows"; Arch = "amd64"; File = "colab-nexus-v2-windows-amd64.exe" },
     @{ OS = "linux";   Arch = "amd64"; File = "colab-nexus-v2-linux-amd64" },
-    @{ OS = "linux";   Arch = "arm64"; File = "colab-nexus-v2-linux-arm64" }
+    @{ OS = "linux";   Arch = "arm64"; File = "colab-nexus-v2-linux-arm64" },
+    @{ OS = "windows"; Arch = "amd64"; File = $cloudLauncher }
 )
 
 $builtFiles = New-Object System.Collections.Generic.List[string]
@@ -213,12 +216,18 @@ if ($PublicRelease) { $vcsFlags = @("-buildvcs=false") }
 foreach ($t in $targets) {
     $outFile = Join-Path $DistPath $t.File
     Write-Host "  目标平台：$($t.OS)/$($t.Arch) -> $($t.File)" -ForegroundColor Yellow
+    $package = "./cmd/colab-nexus"
+    $flags = $ldFlags
+    if ($t.File -eq $cloudLauncher) {
+        $package = "./cmd/colab-nexus-wsl2"
+        $flags = "-s -w -H=windowsgui -X main.version=$ResolvedVersion -X main.buildTime=$BuildTime"
+    }
     $buildArgs = @("build") + $vcsFlags + @(
         "-trimpath",
         "-tags", $BuildTags,
-        "-ldflags", $ldFlags,
+        "-ldflags", $flags,
         "-o", $outFile,
-        "./cmd/colab-nexus"
+        $package
     )
     Invoke-Checked -WorkDir $RepoRoot -FilePath "go" -Arguments $buildArgs -ExtraEnv @{
         "CGO_ENABLED" = "0"

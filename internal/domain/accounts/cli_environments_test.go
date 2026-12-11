@@ -258,14 +258,16 @@ func TestMissingCLIExplainsHowToFinishInstallation(t *testing.T) {
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("缺少可执行文件应报告输入错误，实际为 %v", err)
 	}
-	hint := "COLAB_NEXUS_CLI_BIN"
+	hints := []string{"COLAB_NEXUS_CLI_BIN"}
 	switch runtime.GOOS {
 	case "windows":
-		hint = "WSL2"
+		hints = []string{"输入 W 并按回车", "安装或打开 Colab 云卡.exe", "WSL2"}
 	case "linux":
-		hint = "colab-fleet --install-cli"
+		hints = []string{"colab-fleet --install-cli"}
 	}
-	if !strings.Contains(err.Error(), hint) {
-		t.Fatalf("缺少适用于 %s 的恢复步骤：%s", runtime.GOOS, err)
+	for _, hint := range hints {
+		if !strings.Contains(err.Error(), hint) {
+			t.Fatalf("缺少适用于 %s 的恢复步骤 %q：%s", runtime.GOOS, hint, err)
+		}
 	}
 }

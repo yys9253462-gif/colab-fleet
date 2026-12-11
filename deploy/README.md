@@ -26,7 +26,8 @@ sudo colab-fleet --bind-domain panel.example.com
 | 提示需要 systemd | 在目标 Linux 终端运行 `ps -p 1 -o comm=`，预期为 `systemd`。WSL2 用户先启用 systemd，重启 WSL 后重试。 |
 | 安装包下载或校验失败 | 检查服务器到 GitHub 的连通性。离线安装需重新获取同一版本的 Linux 程序、`install.sh` 和 `SHA256SUMS.txt`。 |
 | 面板未就绪或浏览器打不开 | 先查 `sudo colab-fleet --status`。未就绪时看 `sudo journalctl -u colab-nexus-v2 -n 50 --no-pager`。已就绪时按上文核对 SSH 转发的两个端口。 |
-| 账号页提示找不到官方 CLI | 在使用安装器的 VPS 上运行 `sudo colab-fleet --install-cli`。安装时需要访问 Python 软件源。原生 Windows 用户可在 WSL2 Ubuntu 或 Linux VPS 上运行整个面板。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/) |
+| 账号页提示找不到官方 CLI | 在使用安装器的 VPS 上运行 `sudo colab-fleet --install-cli`。安装时需要访问 Python 软件源。Windows 用户可从[项目首页](../README.md#下载-windows-版)下载云卡图形安装器，待窗口显示云卡面板已就绪后再授权。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/) |
+| 云卡窗口还在下载依赖 | 首次安装官方 CLI 需要下载 Python 软件包。窗口中「打开面板」可用后即可先设口令。窗口显示云卡面板已就绪后，可到「账号」完成授权。 |
 | Windows 启动脚本找不到 EXE | 完整解压 ZIP，将 EXE 和启动脚本放在同一目录。浏览器未自动打开时，复制控制台显示的网址。 |
 
 VPS 首选端口默认为 8765，遇到占用会尝试附近端口，再由系统分配。重复安装和升级沿用已保存的端口。源码构建的单机 Docker 镜像已包含官方 CLI 和 SSH，构建时需要连接镜像仓库、Go 模块源和 Python 软件源。
@@ -44,7 +45,7 @@ Nginx 签发或重载失败时，安装器会尝试撤回本次站点改动。�
 在「系统设置 → 常规与关于 → 软件更新」查看新版。官方 VPS 安装和 Windows x64 桌面版支持在面板内安装更新。用菜单安装的 VPS 也可直接执行以下命令。
 
 ```bash
-sudo colab-fleet --upgrade --tag v2.1.6 && sudo colab-fleet --status
+sudo colab-fleet --upgrade --tag v2.1.7 && sudo colab-fleet --status
 ```
 
 升级前会检查抢卡和训练任务，备份程序、配置及数据库。新版无法启动或未通过健康检查时，安装器会尝试恢复旧程序。v2.0.1 及更早的官方 VPS 安装在首次升级后需运行一次 `sudo colab-fleet --enable-panel-updates`。Windows 可退出程序再更换 EXE。手工安装及容器部署沿用原有升级方式。
@@ -52,6 +53,7 @@ sudo colab-fleet --upgrade --tag v2.1.6 && sudo colab-fleet --status
 | 安装方式 | 数据位置 |
 | --- | --- |
 | VPS 安装器 | 数据位于 `/var/lib/colab-nexus-v2`，升级备份位于 `/var/backups/colab-nexus-v2`。卸载菜单会保留业务数据。 |
+| Windows 云卡安装器 | 面板在所选 WSL2 发行版中运行，数据和升级备份的位置与 VPS 安装器相同。 |
 | Windows 桌面版 | `%LOCALAPPDATA%\ColabNexus\data`。退出程序后可备份整个目录，包含 SQLite 数据及本机保险库文件。 |
 | 单机 Compose | `nexus_data` 命名卷保存账号环境和面板数据。 |
 
@@ -79,7 +81,7 @@ PostgreSQL 使用服务原有的 `COLAB_NEXUS_DATABASE_URL`，省略 `--db-path`
 
 ## 从源码构建
 
-在源码根目录执行。构建 v2.1.6 使用 Go 1.26.10、Node.js 24、pnpm 11.25。发行打包还需要 Python 3.11 或更高版本。
+在源码根目录执行。构建 v2.1.7 使用 Go 1.26.10、Node.js 24、pnpm 11.25。发行打包还需要 Python 3.11 或更高版本。
 
 ```bash
 (cd web && pnpm install --frozen-lockfile --ignore-scripts --prefer-offline && pnpm run build)
@@ -92,4 +94,4 @@ CGO_ENABLED=0 go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o
 
 接口变更后先运行 `go run -tags "with_quic,with_utls" ./cmd/colab-nexus openapi --out web/src/shared/api/openapi.json`，再到 `web` 目录执行 `pnpm run gen:api` 和 `pnpm run typecheck`。Go 测试依赖编译好的前端资源。
 
-从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.1.6 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
+从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.1.7 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。

@@ -1,0 +1,509 @@
+﻿# 由 Windows 桌面启动器以当前用户身份运行。适用于 Windows PowerShell 5.1。
+param([switch]$CheckOnly, [switch]$GuiWorker)
+
+$ErrorActionPreference = 'Stop'
+$script:NexusDistro = 'Ubuntu-24.04'
+$script:NexusDistroId = $null
+$script:NexusWSL = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
+
+$script:NexusStage = 'wsl'
+
+function Write-NexusEvent([string]$type, [string]$stage, [string]$message, [string]$url) {
+    $script:NexusStage = $stage
+    if (-not $GuiWorker) { Write-Host $message; return }
+    $event = @{ type=$type; stage=$stage; message=$message }
+    if ($url) { $event.url = $url }
+    [Console]::Out.WriteLine('NEXUS_EVENT ' + ($event | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+}
+
+function Test-NexusWSLExecutable { Test-Path -LiteralPath $script:NexusWSL -PathType Leaf }
+
+function Get-NexusRegistrations {
+    $root = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss'
+    if (-not (Test-Path -LiteralPath $root -ErrorAction Stop)) { return }
+    $default = (Get-Item -LiteralPath $root -ErrorAction Stop).GetValue('DefaultDistribution')
+    foreach ($distro in (Get-ChildItem -LiteralPath $root -ErrorAction Stop)) {
+        if ($distro.PSChildName -notmatch '^\{[0-9a-f-]{36}\}$') { continue }
+        $name = [string]$distro.GetValue('DistributionName')
+        if ([string]::IsNullOrWhiteSpace($name)) { throw 'WSL 正在更改发行版注册信息，请稍后再试。' }
+        [pscustomobject]@{
+            Name = $name
+            Id = $distro.PSChildName
+            Version = [int]$distro.GetValue('Version')
+            State = [int]$distro.GetValue('State')
+            Default = $distro.PSChildName -eq $default
+            Flavor = [string]$distro.GetValue('Flavor')
+        }
+    }
+}
+
+# Windows PowerShell 5.1 的 ProcessStartInfo 只接受一条命令行。
+function Format-NexusArgument([string]$value) {
+    if ($value -ne '' -and $value -notmatch '[\s"]') { return $value }
+    return '"' + ($value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Get-NexusTarget([string]$name, [string]$registrationId) {
+    # 部分 WSL 会将 --distribution 参数上的引号视为名称本身。
+    if ($registrationId -and $name -notmatch '^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$') { return '--distribution-id', $registrationId }
+    return '--distribution', $name
+}
+
+function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
+    # 新系统上的 wsl.exe 存根可能显示交互式安装提示。探测过程使用已关闭的输入。
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $script:NexusWSL
+    $info.Arguments = $arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    # WSL 的管理命令默认输出 UTF-16LE，Linux 程序输出 UTF-8。名称可能含中文。
+    if ($GuestOutput) { $info.StandardOutputEncoding = [Text.Encoding]::UTF8 }
+    else {
+        $info.StandardOutputEncoding = [Text.Encoding]::Unicode
+        [void]$info.EnvironmentVariables.Remove('WSL_UTF8')
+    }
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $process.StandardInput.Close()
+        $out = $process.StandardOutput.ReadToEndAsync()
+        $err = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw '等待 Windows 报告 WSL 状态超时，请稍后重新打开云卡安装入口。'
+        }
+        $out.Wait()
+        $err.Wait()
+        return [pscustomobject]@{ExitCode=$process.ExitCode; Text=$out.Result.TrimStart([char]0xFEFF)}
+    } finally { $process.Dispose() }
+}
+
+function Get-NexusRunningDistros {
+    $list = Read-NexusWSLCommand '--list --running --quiet'
+    if ($list.ExitCode -ne 0) { throw '无法读取 WSL 正在运行的发行版，请用 wsl --list --verbose 检查后重试。' }
+    $list.Text -split '[\r\n]+' | Where-Object { $_ }
+}
+
+function Get-NexusGuestKind([string]$name, [string]$registrationId) {
+    # 仅检查发行版标识、启动系统与面板安装标记，绝不执行 os-release 的内容。
+    $probe = @'
+if ! test -r /etc/os-release; then exit 1; fi
+if ! grep -Eq '^ID="?(debian|ubuntu)"?$' /etc/os-release || ! test -x /usr/bin/apt-get; then echo unsupported
+elif ! test -d /run/systemd/system || ! grep -qx systemd /proc/1/comm; then echo needs-systemd
+elif test -f /etc/colab-nexus-v2/managed && grep -Fxq '星穹算力台 VPS 安装器 1' /etc/colab-nexus-v2/managed && grep -Fxq 'yys9253462-gif/colab-fleet' /etc/colab-nexus-v2/repo; then echo managed
+else echo ready; fi
+'@
+    $target = Get-NexusTarget $name $registrationId
+    $command = '{0} {1} --user root --cd / --exec /bin/sh -c {2}' -f $target[0], (Format-NexusArgument $target[1]), (Format-NexusArgument ($probe.Replace("`r`n","`n")))
+    $result = Read-NexusWSLCommand $command -GuestOutput
+    $kind = $result.Text.Trim()
+    if ($result.ExitCode -ne 0 -or $kind -notin 'ready','managed','unsupported','needs-systemd') {
+        throw "无法检查发行版「$name」，请确认它能在 WSL 中正常启动。"
+    }
+    return $kind
+}
+
+function Find-NexusDistro([switch]$Preview) {
+    # 容器引擎的内部发行版由对应工具维护。
+    $items = @(Get-NexusRegistrations | Where-Object {
+        $_.Name -notmatch '^(docker-desktop|rancher-desktop|podman-machine)(-|$)' -and
+        $_.Flavor -notin 'docker-desktop','rancher-desktop','podman'
+    })
+    if ($items.Count -eq 0) { return }
+    $running = @(Get-NexusRunningDistros)
+    $items = $items | Sort-Object -Property @{Expression={ $running -contains $_.Name }; Descending=$true}, @{Expression='Default'; Descending=$true}, Name
+    $chosen = $null
+    $deferred = @()
+    $reasons = @()
+    foreach ($item in $items) {
+        $name = $item.Name
+        if ($item.State -notin 1,2) { $reasons += "「$name」正在变更，请等待安装或维护完成"; continue }
+        if ($item.Version -ne 2) { $reasons += "「$name」需要 WSL2（当前 WSL$($item.Version)），请先确认是否转换"; continue }
+        if ($running -notcontains $name) {
+            if ($Preview) { $deferred += $name; continue }
+            if ($chosen -and -not $item.Default) { continue }
+        }
+        try { $kind = Get-NexusGuestKind $name $item.Id }
+        catch { $reasons += $_.Exception.Message; continue }
+        if ($kind -eq 'managed') { return [pscustomobject]@{Name=$name; Id=$item.Id; Confirmed=$true} }
+        if ($kind -eq 'ready') {
+            if (-not $chosen -or $item.Default) { $chosen = $item }
+        } elseif ($kind -eq 'needs-systemd') {
+            $reasons += "「$name」需要在 /etc/wsl.conf 的 [boot] 中启用 systemd"
+        } else { $reasons += "「$name」需要使用含 apt 的 Ubuntu 或 Debian" }
+    }
+    if ($deferred.Count -gt 0) {
+        Write-Host "已发现停止的发行版「$($deferred -join '、')」。正式打开时会按需启动并检查。"
+        if (-not $chosen) { return [pscustomobject]@{Name=$deferred[0]; Confirmed=$false} }
+    }
+    if ($chosen) { return [pscustomobject]@{Name=$chosen.Name; Id=$chosen.Id; Confirmed=$true} }
+    throw ("已发现 WSL 发行版。{0}。" -f (($reasons | ForEach-Object { $_.TrimEnd('。') }) -join '。'))
+}
+
+function Test-NexusWSLStatus { return (Read-NexusWSLCommand '--status').ExitCode -eq 0 }
+
+function Use-NexusExistingDistro {
+    $existing = Find-NexusDistro
+    if (-not $existing) { return $false }
+    $script:NexusDistro = $existing.Name
+    $script:NexusDistroId = $existing.Id
+    Write-NexusEvent activity wsl "正在复用已有的 WSL2 发行版「$script:NexusDistro」。"
+    return $true
+}
+
+function Get-NexusInstallHelp {
+    $help = Read-NexusWSLCommand '--help'
+    $section = [regex]::Match($help.Text,'(?ms)^(?<indent>[ \t]*)--install\b(?<body>.*?)(?=^\k<indent>--[a-z]|\z)')
+    return $section.Groups['body'].Value
+}
+
+function Test-NexusInstallOptions {
+    $installHelp = Get-NexusInstallHelp
+    return $installHelp.Contains('--version') -and $installHelp.Contains('--no-launch')
+}
+
+function Invoke-NexusSystemSetup([string]$systemTool,[string[]]$options) {
+    try {
+        # Ubuntu 必须由当前 Windows 用户注册。另一个管理员只负责启用系统组件。
+        $style = if ($GuiWorker) { 'Hidden' } else { 'Normal' }
+        $process = Start-Process -FilePath $systemTool -ArgumentList $options -Verb RunAs -WindowStyle $style -WorkingDirectory ([Environment]::SystemDirectory) -PassThru -Wait
+        try { return $process.ExitCode } finally { $process.Dispose() }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) {
+            throw '管理员授权已取消。准备好后，可再次打开云卡安装入口。'
+        }
+        throw
+    }
+}
+
+function Enable-NexusWindowsFeatures {
+    Write-NexusEvent activity wsl '正在用系统自带的 DISM 启用 Linux 子系统和虚拟机平台。请在 Windows 授权窗口中确认。'
+    $dism = Join-Path ([Environment]::SystemDirectory) 'dism.exe'
+    $pendingRestart = $false
+    foreach ($feature in 'Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform') {
+        $code = Invoke-NexusSystemSetup $dism @('/Online','/Enable-Feature',"/FeatureName:$feature",'/All','/NoRestart')
+        if ($code -eq 3010) { $pendingRestart = $true }
+        elseif ($code -ne 0) { return $code }
+    }
+    if ($pendingRestart) { return 3010 }
+    return 0
+}
+
+function Install-NexusWSLPlatform {
+    if (-not (Get-NexusInstallHelp).Contains('--no-distribution')) { return Enable-NexusWindowsFeatures }
+    Write-NexusEvent activity wsl '正在启用 Windows 的 WSL2 组件。请在 Windows 授权窗口中确认。'
+    return Invoke-NexusSystemSetup $script:NexusWSL @('--install','--no-distribution')
+}
+
+function Invoke-NexusWSLSetup([string[]]$options) {
+    if (-not $GuiWorker) {
+        $process = Start-Process -FilePath $script:NexusWSL -ArgumentList $options -NoNewWindow -PassThru -Wait
+        try { return $process.ExitCode } finally { $process.Dispose() }
+    }
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $script:NexusWSL
+    $info.Arguments = ($options | ForEach-Object { Format-NexusArgument $_ }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $out = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $process.WaitForExit()
+        $out.Wait()
+        $err.Wait()
+        return $process.ExitCode
+    } finally { $process.Dispose() }
+}
+
+function Update-NexusWSL {
+    if (@(Get-NexusRegistrations).Count -gt 0 -and @(Get-NexusRunningDistros).Count -gt 0) {
+        throw '当前 WSL 需要更新。请保存现有 Linux 任务并正常关闭正在使用的发行版，再次打开云卡入口。也可自行运行 wsl --update。'
+    }
+    Write-NexusEvent activity wsl '现有 WSL 版本缺少安装 Ubuntu 所需的选项，正在通过微软的 wsl --update 更新。'
+    return Invoke-NexusWSLSetup @('--update')
+}
+
+function Install-NexusUbuntu {
+    Write-NexusEvent activity wsl "正在为当前 Windows 用户下载 $script:NexusDistro。"
+    return Invoke-NexusWSLSetup @('--install','--distribution',$script:NexusDistro,'--version','2','--no-launch')
+}
+
+function Show-NexusWSLPlan {
+    if (-not (Test-NexusWSLExecutable)) {
+        Write-Host "未找到系统 wsl.exe。打开云卡安装入口将用 Windows 自带的 DISM 启用 Linux 子系统及虚拟机平台。系统提示重启时，保存工作并重启，再次打开即可继续。"
+        return
+    }
+    $existing = Find-NexusDistro -Preview
+    if ($existing) {
+        if ($existing.Confirmed) { Write-Host "已检测到可复用的 WSL2 发行版「$($existing.Name)」。直接在已有系统中检查面板和官方 Colab CLI，无需下载 Ubuntu。" }
+        return
+    }
+    if (Test-NexusWSLStatus) {
+        if (-not (Test-NexusInstallOptions)) {
+            Write-Host "当前 WSL 缺少安装选项。打开云卡入口将先检查是否有运行中的发行版，空闲时调用 wsl --update，然后安装 $script:NexusDistro 和面板。"
+            return
+        }
+        Write-Host "WSL 已可用。打开云卡安装入口将为当前用户安装 WSL2 $script:NexusDistro，再安装面板和官方 Colab CLI。"
+    } else {
+        Write-Host "打开云卡安装入口将首先请求 Windows 管理员授权，启用系统 WSL2 组件，然后为当前用户安装 $script:NexusDistro。系统可能需要重启。"
+    }
+}
+
+function Initialize-NexusWSL {
+    if (-not (Test-NexusWSLExecutable)) {
+        $result = Enable-NexusWindowsFeatures
+        if ($result -eq 3010) { return 3010 }
+        if ($result -ne 0) { throw "启用 Windows 可选功能失败（DISM 退出码 $result）。请检查 Windows 更新或联系设备管理员，再次打开云卡入口。" }
+        if (-not (Test-NexusWSLExecutable)) { throw 'Windows 已处理可选功能，但系统 wsl.exe 仍不可用。请重启并安装 Windows 更新，再次打开云卡入口。' }
+    }
+    if (Use-NexusExistingDistro) { return 0 }
+    if (-not (Test-NexusWSLStatus)) {
+        $result = Install-NexusWSLPlatform
+        if ($result -eq 3010) { return 3010 }
+        if ($result -ne 0) { throw "启用 WSL2 失败（退出码 $result）。请检查 Windows 更新、系统策略及 BIOS/UEFI 的硬件虚拟化设置，再次打开云卡安装入口。" }
+        if (-not (Test-NexusWSLStatus) -and (Test-NexusInstallOptions)) { return 3010 }
+    }
+    if (-not (Test-NexusInstallOptions)) {
+        $result = Update-NexusWSL
+        if ($result -eq 3010) { return 3010 }
+        if ($result -ne 0 -or -not (Test-NexusInstallOptions)) {
+            throw "当前 WSL 缺少 Ubuntu 安装功能，自动更新后仍未就绪（退出码 $result）。请通过 Windows 更新及 Microsoft Store 将「适用于 Linux 的 Windows 子系统」更新后，再次打开云卡入口。"
+        }
+    }
+    # 启用或更新系统组件期间，其他程序可能已经注册了发行版。
+    if (Use-NexusExistingDistro) { return 0 }
+    $script:NexusDistro = 'Ubuntu-24.04'
+    $script:NexusDistroId = $null
+    $result = Install-NexusUbuntu
+    if ($result -eq 3010) { return 3010 }
+    if ($result -ne 0) { throw "安装 Ubuntu 失败（退出码 $result）。请检查网络和硬件虚拟化。如果 wsl 不识别安装选项，请先用 wsl --update 更新，再次打开云卡安装入口。" }
+    if (-not (Get-NexusRegistrations | Where-Object { $_.Name -eq $script:NexusDistro -and $_.Version -eq 2 -and $_.State -in 1,2 })) {
+        throw "尚未检测到当前 Windows 用户就绪的 WSL2 $script:NexusDistro。请先用 wsl --list --verbose 核对安装状态，再次打开云卡安装入口。"
+    }
+    return 0
+}
+
+function Get-NexusPreferredPort {
+    foreach ($port in 8765, 0) {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $port)
+        try {
+            $listener.Server.ExclusiveAddressUse = $true
+            $listener.Start()
+            return $listener.LocalEndpoint.Port
+        } catch [Net.Sockets.SocketException] {
+            if ($port -eq 0) { throw }
+        } finally { $listener.Stop() }
+    }
+}
+
+function Publish-NexusPanel([int]$port) {
+    Confirm-NexusGuest $port
+    $url = "http://127.0.0.1:$port/"
+    Write-NexusEvent panel panel "面板已就绪，可以打开 $url 设置管理员口令。" $url
+    if (-not $GuiWorker) {
+        try { Start-Process -FilePath $url } catch { Write-Host "请在浏览器打开 $url" }
+    }
+}
+
+function Install-NexusGuest([int]$preferredPort) {
+    $file = Join-Path $PSScriptRoot 'install-wsl2-guest.sh'
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $guest = [IO.File]::ReadAllText($file, $utf8).Replace("`r`n", "`n")
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $script:NexusWSL
+    $target = Get-NexusTarget $script:NexusDistro $script:NexusDistroId
+    $info.Arguments = '{0} {1} --user root --cd / --exec /bin/bash -s -- {2}' -f $target[0], (Format-NexusArgument $target[1]), $preferredPort
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = $utf8
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        # WSL 本身可能打印包含本机网络信息的诊断。界面只接收客体脚本的受控事件。
+        $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $bytes = $utf8.GetBytes($guest)
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.Close()
+        $port = 0
+        $published = $false
+        $complete = $false
+        $failure = ''
+        $hintText = ''
+        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+            switch -CaseSensitive -Regex ($line) {
+                '^NEXUS_WSL_PANEL=([1-9][0-9]{0,4})$' {
+                    $candidate = [int]$Matches[1]
+                    if ($candidate -gt 65535 -or $port -ne 0) { $failure = '客体返回了无效的面板端口。'; continue }
+                    $port = $candidate
+                    try {
+                        Publish-NexusPanel $port
+                        $published = $true
+                    } catch {
+                        # Windows 回环转发可能尚未建立。让客体完成正在进行的系统安装，再次核验。
+                        Write-NexusEvent activity panel 'Linux 面板已启动，正在等待 Windows 本机转发生效。'
+                    }
+                }
+                '^NEXUS_WSL_ACTION=system-tools$' { Write-NexusEvent activity panel '正在安装面板所需的 Linux 系统工具。' }
+                '^NEXUS_WSL_ACTION=panel-download$' { Write-NexusEvent activity panel '正在下载正式版面板并校验安装文件。' }
+                '^NEXUS_WSL_ACTION=panel-check$' { Write-NexusEvent activity panel '正在核对面板服务与本机访问地址。' }
+                '^NEXUS_WSL_ACTION=cli-check$' { Write-NexusEvent stage cli '正在检查已有的官方 Colab CLI。' }
+                '^NEXUS_WSL_ACTION=cli-install$' { Write-NexusEvent stage cli '正在准备官方 Colab CLI 和 Python 依赖。' }
+                '^NEXUS_WSL_PACKAGE=([A-Za-z0-9][A-Za-z0-9._-]{0,100})$' {
+                    Write-NexusEvent activity cli "正在处理依赖 $($Matches[1])"
+                }
+                '^NEXUS_WSL_FILE=(download|cache)\|([A-Za-z0-9][A-Za-z0-9._]{0,100})\|([0-9]+(?:\.[0-9]+)? (?:bytes|kB|MB|GB|KiB|MiB|GiB))?$' {
+                    $verb = if ($Matches[1] -eq 'cache') { '使用本地缓存' } else { '正在下载' }
+                    $label = "$verb $($Matches[2])"
+                    if ($Matches[3]) { $label += "（$($Matches[3])）" }
+                    Write-NexusEvent activity cli $label
+                }
+                '^NEXUS_WSL_ACTION=cli-unpack$' { Write-NexusEvent activity cli '下载已完成，正在安装 Python 依赖。' }
+                '^NEXUS_WSL_HINT=space$' { $hintText = '请先为 Linux 发行版释放磁盘空间，再重试。' }
+                '^NEXUS_WSL_HINT=lock$' { $hintText = '另一个安装进程正在运行，请等待它结束再重试。' }
+                '^NEXUS_WSL_ERROR=(.{1,320})$' { $failure = $Matches[1] }
+                '^NEXUS_WSL_READY=([1-9][0-9]{0,4})$' { $complete = $port -gt 0 -and $port -eq [int]$Matches[1] }
+            }
+        }
+        $process.WaitForExit()
+        [void]$discard.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0 -or -not $complete -or $failure) {
+            if ($hintText) { throw $hintText }
+            if ($failure) { throw $failure }
+            throw "发行版「$script:NexusDistro」未能完成准备（退出码 $($process.ExitCode)）。请检查磁盘空间、网络和正在进行的安装任务，再重试。"
+        }
+        if (-not $published) { Publish-NexusPanel $port }
+        return $port
+    } finally { $process.Dispose() }
+}
+
+function Test-NexusSamePanel($guest, $hostPanel) {
+    if ($guest.status -ne 'ok' -or $guest.mode -ne 'live' -or $guest.version -ne $hostPanel.version -or
+        $hostPanel.status -ne 'ok' -or $hostPanel.mode -ne $guest.mode -or $hostPanel.role -ne $guest.role) { return $false }
+    $guestStart = ([DateTimeOffset]$guest.checked_at).AddSeconds(-[double]$guest.uptime_sec)
+    $hostStart = ([DateTimeOffset]$hostPanel.checked_at).AddSeconds(-[double]$hostPanel.uptime_sec)
+    return [Math]::Abs(($guestStart - $hostStart).TotalSeconds) -le 2
+}
+
+function Read-NexusLoopbackJson([string]$url) {
+    $request = [Net.HttpWebRequest]::Create($url)
+    $request.Proxy = $null
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 2000
+    $request.ReadWriteTimeout = 2000
+    $response = $request.GetResponse()
+    try {
+        if ([int]$response.StatusCode -ne 200) { throw '面板未返回 200' }
+        $reader = [IO.StreamReader]::new($response.GetResponseStream())
+        try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
+    } finally { $response.Dispose() }
+}
+
+function Start-NexusGuestSession {
+    # 管道的写端由本安装器持有。关闭窗口时 WSL 中的 cat 收到 EOF，自行退出。
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $script:NexusWSL
+    $target = Get-NexusTarget $script:NexusDistro $script:NexusDistroId
+    $info.Arguments = '{0} {1} --user nobody --cd / --exec /usr/bin/cat' -f $target[0], (Format-NexusArgument $target[1])
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    return [Diagnostics.Process]::Start($info)
+}
+
+function Test-NexusForeignListener([int]$port) {
+    # 镜像网络可能没有 Windows 监听套接字。NAT 转发由 WSL 或系统服务持有。
+    $listeners = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
+    foreach ($listener in $listeners) {
+        if ($listener.LocalAddress -notin '0.0.0.0','127.0.0.1','::' -or $listener.OwningProcess -eq 4) { continue }
+        $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+        if ($owner -and $owner.ProcessName -notin 'wsl','wslhost','wslrelay','wslservice','svchost','vmmem','vmmemWSL') { return $true }
+    }
+    return $false
+}
+
+function Confirm-NexusGuest([int]$port) {
+    $url = "http://127.0.0.1:$port"
+    if (Test-NexusForeignListener $port) { throw "Windows 的端口 $port 已被其他程序占用。请先释放该端口，或调整「$script:NexusDistro」中的面板端口，再次打开云卡安装入口。" }
+    $target = Get-NexusTarget $script:NexusDistro $script:NexusDistroId
+    $probe = '{0} {1} --user root --cd / --exec /usr/bin/curl -fsS --max-time 4 --noproxy * {2}/api/health' -f $target[0], (Format-NexusArgument $target[1]), $url
+    $health = Read-NexusWSLCommand $probe -GuestOutput
+    if ($health.ExitCode -ne 0) { throw "读取「$script:NexusDistro」内的面板状态失败。请重新打开云卡安装入口。" }
+    $guest = $health.Text | ConvertFrom-Json
+    $verified = $false
+    for ($i = 0; $i -lt 15; $i++) {
+        try {
+            $hostPanel = Read-NexusLoopbackJson "$url/api/health"
+            $ready = Read-NexusLoopbackJson "$url/api/ready"
+            if ((Test-NexusSamePanel $guest $hostPanel) -and $ready.ready -eq $true) { $verified = $true; break }
+        } catch { }
+        Start-Sleep -Milliseconds 700
+    }
+    if (-not $verified) { throw "「$script:NexusDistro」中的面板已运行，Windows 尚未在端口 $port 连到这个面板。请检查该端口是否被本机程序占用，以及 WSL 的 localhost 转发设置，再次打开云卡入口。" }
+}
+
+if ($MyInvocation.InvocationName -ne '.') {
+    try {
+        if ($GuiWorker) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+        $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber
+        if ([int]$os.CurrentBuildNumber -lt 19041) {
+            throw '自动安装需要 Windows 10 2004（内部版本 19041）或更新版本，或 Windows 11。请先更新 Windows。'
+        }
+        if ($CheckOnly) {
+            Write-Host "Windows 内部版本 $($os.CurrentBuildNumber) 支持 WSL2。"
+            Show-NexusWSLPlan
+            exit 0
+        }
+        Write-NexusEvent stage wsl '正在检查 Windows 和现有的 Linux 发行版。'
+        $result = Initialize-NexusWSL
+        if ($result -eq 3010) {
+            Write-NexusEvent restart wsl '请保存工作并重新启动 Windows，登录后再次打开云卡安装入口即可继续。'
+            exit 3010
+        }
+        # systemd 服务本身无法让 WSL 保持运行。安装、验证、打开浏览器期间共用一个会话。
+        $session = Start-NexusGuestSession
+        try {
+            Write-NexusEvent stage panel "正在「$script:NexusDistro」中准备真实模式面板。"
+            $port = Install-NexusGuest (Get-NexusPreferredPort)
+            if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
+            $url = "http://127.0.0.1:$port/"
+            Write-NexusEvent ready ready '面板和官方 Colab CLI 均已就绪，可以接入 Google 账号。' $url
+            if ($GuiWorker) {
+                # 窗口保留标准输入管道。窗口关闭（包括意外退出）时 EOF 通知本进程释放 WSL 保活。
+                $inputPipe = [Console]::OpenStandardInput()
+                try {
+                    $signal = $inputPipe.ReadAsync((New-Object byte[] 1), 0, 1)
+                    while (-not $signal.Wait(500)) {
+                        if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
+                    }
+                } finally { $inputPipe.Dispose() }
+            } else {
+                Write-Host '使用云卡面板期间请保留本窗口。'
+                while (-not $session.WaitForExit(1000)) {}
+            }
+        } finally {
+            $session.StandardInput.Close()
+            $session.Dispose()
+        }
+    } catch {
+        if ($GuiWorker) {
+            # 手动抛出的安装提示已限定来源。框架异常可能包含远程响应正文或文件内容。
+            $reason = 'Windows 未能完成这个步骤。请检查系统权限和网络后重试。'
+            if ($_.Exception -is [Management.Automation.RuntimeException] -and $_.Exception.WasThrownFromThrowStatement) {
+                $reason = $_.Exception.Message -replace '[\r\n\x00-\x1f]+',' '
+                $reason = $reason -replace '(?i)https?://[^\s]+','（网络地址）'
+            }
+            Write-NexusEvent error $script:NexusStage $reason
+        } else { [Console]::Error.WriteLine($_.Exception.Message) }
+        exit 1
+    }
+}

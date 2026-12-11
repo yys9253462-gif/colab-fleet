@@ -14,11 +14,12 @@ import (
 	"strconv"
 	"strings"
 
+	windowssetup "github.com/yys9253462-gif/colab-nexus-v2/deploy/windows"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"golang.org/x/sys/windows"
 )
 
-const desktopCLIUsage = "  desktop               在本机启动 Windows 桌面版并打开浏览器（可加 --no-browser）\n"
+const desktopCLIUsage = "  desktop               在本机启动 Windows 桌面版并打开浏览器（可加 --no-browser）\n  desktop-wsl2          安装或打开 WSL2 云卡面板（--gui 图形窗口，--check 仅检查环境）\n"
 
 func launchedFromExplorer() bool {
 	parent, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(os.Getppid()))
@@ -35,6 +36,12 @@ func launchedFromExplorer() bool {
 }
 
 func handleDesktopLaunch(args []string) (bool, error) {
+	if len(args) > 0 && args[0] == "desktop-wsl2" {
+		return true, windowssetup.Run(args[1:], false)
+	}
+	if isWSL2Launcher(os.Args[0]) && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
+		return true, windowssetup.Run(args, true)
+	}
 	if len(args) > 0 && args[0] == "desktop-apply-update" {
 		return true, app.ApplyDesktopUpdate(args[1:])
 	}
@@ -135,6 +142,7 @@ func runDesktop(noBrowser bool) error {
 		url := "http://" + listener.Addr().String() + "/"
 		log.Printf("请在本机打开 %s  首次使用请设置管理员口令。数据目录：%s；按 Ctrl+C 退出。", url, dataDir)
 		if !noBrowser {
+			watchDesktopCloudShortcut()
 			target, _ := windows.UTF16PtrFromString(url)
 			if err := windows.ShellExecute(0, nil, target, nil, nil, windows.SW_SHOWNORMAL); err != nil {
 				log.Printf("打开默认浏览器失败，请手动打开 %s", url)
