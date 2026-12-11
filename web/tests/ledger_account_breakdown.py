@@ -66,7 +66,7 @@ class LedgerAccountBreakdownTest(unittest.TestCase):
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         page.goto(origin + "/#/ledger")
-        page.get_by_role("button", name="仿真演练", exact=True).click()
+        page.locator("#main-content").get_by_role("button", name="仿真演练", exact=True).click()
         page.get_by_role("button", name="近 7 天", exact=True).click()
         page.get_by_role("tab", name="按账号", exact=True).click()
         panel = page.locator("section").filter(has=page.get_by_role("heading", name="消耗结构分布", exact=True))
