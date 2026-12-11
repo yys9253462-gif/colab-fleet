@@ -32,6 +32,7 @@ func TestR1ListTasksLogSlimmingAndRetryPreservesPreferences(t *testing.T) {
 		t.Fatalf("原始任务偏好未持久化: concurrency=%d include_direct=%v", orig.RegionProbeConcurrency, orig.IncludeDirectRegion)
 	}
 
+	confirmFixtureWinnerStopped(t, env, orig)
 	retried, err := env.svc.RetryTask(ctx, orig.ID, "admin")
 	if err != nil {
 		t.Fatalf("任务重试失败: %v", err)

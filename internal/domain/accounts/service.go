@@ -171,6 +171,13 @@ func (s *Service) ResolveRuntimeMode(ctx context.Context) core.RuntimeMode {
 	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.settings.Mode)
 }
 
+// OccupiedGPUCountSQL 在账号列表和抢卡调度中共用，以 accounts.id 关联，参数为运行模式。
+const OccupiedGPUCountSQL = `(SELECT COUNT(*) FROM pool_nodes AS n
+	WHERE n.account_id = accounts.id AND n.mode = ? AND n.source_type = 'colab'
+	AND n.status IN ('running', 'warm', 'orphan')
+	AND UPPER(TRIM(n.gpu_type)) NOT IN ('CPU', 'V5E1', 'V6E1')
+	AND UPPER(TRIM(n.gpu_type)) NOT LIKE '%TPU%')`
+
 // ListAccounts 列出所有脱敏账号并汇总当前模式全池燃速；默认纯只读零事务查询，仅在检测到已过期批次或余额偏差时按需落库。
 func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error) {
 	mode := string(s.ResolveRuntimeMode(ctx))
@@ -181,14 +188,15 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
 		 FROM accounts
-		 ORDER BY created_at ASC`,
+		 ORDER BY created_at ASC`, mode,
 	)
 	if qErr != nil {
 		return nil, qErr
 	}
 	type rawAcc struct {
+		activeGPUCount                                                             int
 		balanceReported, cliManaged, publicBinding                                 bool
 		id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
 		storageID, proxyMasked, cooldownUntil, lastError                           sql.NullString
@@ -200,7 +208,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		if scanErr := rows.Scan(
 			&r.id, &r.alias, &r.email, &r.tier, &r.role, &r.storageID, &r.status, &r.note,
 			&r.proxyMasked, &r.credsEnc, &r.cuBalance, &r.cuTotalGranted,
-			&r.burnRate, &r.cooldownUntil, &r.lastError, &r.createdAt, &r.updatedAt, &r.balanceReported, &r.cliManaged, &r.publicBinding,
+			&r.burnRate, &r.cooldownUntil, &r.lastError, &r.createdAt, &r.updatedAt, &r.balanceReported, &r.cliManaged, &r.publicBinding, &r.activeGPUCount,
 		); scanErr != nil {
 			_ = rows.Close()
 			return nil, scanErr
@@ -233,6 +241,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		}
 		estHours, recGPU := ComputeRunwayMetrics(bal, r.tier, r.role)
 		item := AccountOut{
+			ActiveGPUCount:      r.activeGPUCount,
 			ID:                  r.id,
 			Alias:               r.alias,
 			Email:               r.email,
@@ -298,6 +307,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 // GetAccount 查询单个脱敏账号视图（默认纯只读零写锁，仅当存在过期批次或偏差时按需落库）。
 func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut, error) {
 	now := s.now()
+	var activeGPUCount int
 	var id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
 	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
 	var balanceReported, cliManaged, publicBinding bool
@@ -307,13 +317,13 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
 		 FROM accounts WHERE id = ?`,
-		accountID,
+		s.ResolveRuntimeMode(ctx), accountID,
 	).Scan(
 		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
 		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
-		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding,
+		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -330,6 +340,7 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 	}
 	estHours, recGPU := ComputeRunwayMetrics(bal, tier, role)
 	return &AccountOut{
+		ActiveGPUCount:      activeGPUCount,
 		ID:                  id,
 		Alias:               alias,
 		Email:               email,
@@ -378,11 +389,8 @@ func (s *Service) persistDirtyAccountBatches(ctx context.Context, accountIDs []s
 	return err
 }
 
-func getAccountExec(ctx context.Context, exec sqlExecutor, accountID string, now time.Time) (*AccountOut, error) {
-	return readAccountView(ctx, exec, accountID, now, true)
-}
-
-func readAccountView(ctx context.Context, exec sqlExecutor, accountID string, now time.Time, persistBatches bool) (*AccountOut, error) {
+func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, accountID string, now time.Time, persistBatches bool) (*AccountOut, error) {
+	var activeGPUCount int
 	var id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
 	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
 	var balanceReported, cliManaged, publicBinding bool
@@ -391,13 +399,13 @@ func readAccountView(ctx context.Context, exec sqlExecutor, accountID string, no
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`
+		        burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`
 		 FROM accounts WHERE id = ?`,
-		accountID,
+		core.ResolveRuntimeMode(ctx, exec, s.settings.Mode), accountID,
 	).Scan(
 		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
 		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
-		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding,
+		&burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -418,6 +426,7 @@ func readAccountView(ctx context.Context, exec sqlExecutor, accountID string, no
 	}
 	estHours, recGPU := ComputeRunwayMetrics(bal, tier, role)
 	return &AccountOut{
+		ActiveGPUCount:      activeGPUCount,
 		ID:                  id,
 		Alias:               alias,
 		Email:               email,

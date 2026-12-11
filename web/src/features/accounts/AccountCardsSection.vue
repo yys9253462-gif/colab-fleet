@@ -16,7 +16,6 @@ export type AccountCardFilter = "all" | "active" | "cooldown" | "expiring" | "un
 const props = withDefaults(
   defineProps<{
     accounts: AccountOut[];
-    onlineCountByAccount?: Record<string, number>;
     loading: boolean;
     simulationMode?: boolean;
     syncingAccountIds: ReadonlySet<string>;
@@ -25,7 +24,6 @@ const props = withDefaults(
     initialKeyword?: string;
   }>(),
   {
-    onlineCountByAccount: () => ({}),
     simulationMode: false,
     clearingCooldownId: null,
     initialFilter: "all",
@@ -330,14 +328,14 @@ function formatRunwayHours(cu: number, rate: number): string {
                   size="xs"
                 />
                 <button
-                  v-if="(onlineCountByAccount[acc.id] || 0) > 0"
+                  v-if="acc.active_gpu_count > 0"
                   type="button"
                   class="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-500/20 dark:text-emerald-300"
                   title="在显卡池查看此账号的显卡"
                   @click="emit('view-nodes', acc)"
                 >
                   <Cpu class="h-3 w-3" />
-                  {{ onlineCountByAccount[acc.id] }} 张在线显卡
+                  {{ acc.active_gpu_count }} 张显卡
                 </button>
               </div>
               <div class="mt-1 truncate font-mono text-xs text-nexus-muted">
@@ -401,9 +399,10 @@ function formatRunwayHours(cu: number, rate: number): string {
                 v-for="tier in resolveRunwayTiersForAccount(acc)"
                 :key="tier.tier"
                 type="button"
-                class="group/tier min-w-0 cursor-pointer rounded-lg px-1 py-0.5 text-center transition hover:bg-sky-500/12 hover:ring-1 hover:ring-sky-500/40 active:scale-[0.97]"
+                :disabled="acc.active_gpu_count > 0"
+                class="group/tier min-w-0 cursor-pointer disabled:cursor-not-allowed rounded-lg px-1 py-0.5 text-center transition hover:bg-sky-500/12 hover:ring-1 hover:ring-sky-500/40 active:scale-[0.97]"
                 :class="tier.recommended ? 'bg-sky-500/12 ring-1 ring-sky-500/35' : ''"
-                :title="`点击以「${acc.alias}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
+                :title="acc.active_gpu_count > 0 ? '此账号已有显卡' : `点击以「${acc.alias}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
                 @click="emit('race-account', { account: acc, gpuTier: tier.tier })"
               >
                 <div
@@ -424,12 +423,13 @@ function formatRunwayHours(cu: number, rate: number): string {
           <button
             v-if="acc.status === 'active'"
             type="button"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-700 transition hover:border-sky-500/55 hover:bg-sky-500/18 dark:text-sky-300 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
-            :title="`使用「${acc.alias}」预选进入多区域抢卡`"
+            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60 font-medium text-sky-700 transition hover:border-sky-500/55 hover:bg-sky-500/18 dark:text-sky-300 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
+            :disabled="acc.active_gpu_count > 0"
+            :title="acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${acc.alias}」预选进入多区域抢卡`"
             @click="emit('race-account', { account: acc })"
           >
             <Zap class="h-3 w-3 shrink-0" />
-            去抢卡
+            {{ acc.active_gpu_count > 0 ? "已有显卡" : "去抢卡" }}
           </button>
           <button
             v-if="acc.status === 'cooldown'"

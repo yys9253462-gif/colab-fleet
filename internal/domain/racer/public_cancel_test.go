@@ -65,6 +65,11 @@ func TestPublicCompletionAndStopCompeteAcrossServiceInstances(t *testing.T) {
 		t.Fatal("first worker did not start")
 	}
 	req.ExecuteSync = true
+	if _, err := env.store.SQL.ExecContext(ctx, `INSERT INTO accounts (id,alias,email,tier,role,status,cu_balance,created_at,updated_at)
+		VALUES ('second','独立账号','second@example.test','pro','compute','active',300,'2026-01-01','2026-01-01')`); err != nil {
+		t.Fatal(err)
+	}
+	req.AccountIDs = []string{"second"}
 	second, err := env.svc.StartTask(ctx, req, "test")
 	if err != nil || second.Status != "succeeded" {
 		t.Fatalf("independent second task: %v", err)

@@ -14,7 +14,7 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu } from "@/shared/utils/format";
 import { clearPendingOAuth, loginChangedEvent, readPendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
-import { useAccountSummary, useInvalidatePoolData, usePoolNodes } from "./poolQueries";
+import { useAccountSummary, useInvalidatePoolData } from "./poolQueries";
 
 const AccountBatchesModal = defineAsyncComponent(() => import("./AccountBatchesModal.vue"));
 const AccountFormModal = defineAsyncComponent(() => import("./AccountFormModal.vue"));
@@ -38,7 +38,6 @@ const router = useRouter();
 const ui = useUiStore();
 const draftStore = useDraftStore();
 const accountsQuery = useAccountSummary();
-const nodesQuery = usePoolNodes();
 const invalidateAll = useInvalidatePoolData();
 
 function parseAccountFilterQuery(raw: unknown): AccountCardFilter {
@@ -57,7 +56,7 @@ const oauthOpen = ref(false);
 const oauthAccount = ref<AccountOut | null>(null);
 const resumedStep = ref<OAuthStep | null>(null);
 let pendingRestore = readPendingOAuth();
-const batchesAccount = ref<AccountOut | null>(null);
+const batchesAccountId = ref("");
 const batchesOpen = ref(false);
 const pendingDeleteAccount = ref<AccountOut | null>(null);
 const syncingAccountIds = ref(new Set<string>());
@@ -209,7 +208,7 @@ const deleteAccountMutation = useMutation({
 });
 
 const accounts = computed(() => accountsQuery.data.value?.items ?? []);
-const nodes = computed(() => nodesQuery.data.value?.items ?? []);
+const batchesAccount = computed(() => accounts.value.find((acc) => acc.id === batchesAccountId.value) ?? null);
 const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simulation");
 const cooldownCount = computed(() => accounts.value.filter((acc) => acc.status === "cooldown").length);
 
@@ -241,19 +240,12 @@ const totalBalanceDisplay = computed(() => {
   };
 });
 
-const onlineCountByAccount = computed<Record<string, number>>(() => {
-  const map: Record<string, number> = {};
-  for (const n of nodes.value) {
-    if ((n.status === "running" || n.status === "warm") && n.account_id) {
-      map[n.account_id] = (map[n.account_id] || 0) + 1;
-    }
-  }
-  return map;
-});
-
 const expiringAccounts = computed(() =>
   accounts.value.filter((acc) => Number.isFinite(acc.expiring_soon_cu) && acc.expiring_soon_cu > 0)
 );
+const expiringRaceAccounts = computed(() => expiringAccounts.value.filter(
+  (acc) => acc.active_gpu_count === 0 && acc.status === "active" && acc.role !== "storage"
+));
 const expiringTotalCu = computed(() =>
   expiringAccounts.value.reduce((sum, acc) => sum + acc.expiring_soon_cu, 0)
 );
@@ -263,9 +255,8 @@ function focusExpiringAccounts(): void {
 }
 
 function consumeExpiringAccounts(): void {
-  if (expiringAccounts.value.length === 0) return;
-  const healthy = expiringAccounts.value.filter((acc) => acc.status === "active");
-  const targets = healthy.length > 0 ? healthy : expiringAccounts.value;
+  const targets = expiringRaceAccounts.value;
+  if (!targets.length) return;
   const preferredTier = targets[0]?.recommended_gpu || "L4-24GB";
   draftStore.setRacerDraft({
     gpuTiers: [preferredTier],
@@ -286,12 +277,13 @@ function openEditAccount(acc: AccountOut): void {
 }
 
 function openBatches(acc: AccountOut): void {
-  batchesAccount.value = acc;
+  batchesAccountId.value = acc.id;
   batchesOpen.value = true;
 }
 
 function raceWithAccount(payload: { account: AccountOut; gpuTier?: string }): void {
   const { account, gpuTier } = payload;
+  if (account.active_gpu_count > 0) return;
   const chosenTier = gpuTier || account.recommended_gpu || "L4-24GB";
   draftStore.setRacerDraft({
     gpuTiers: [chosenTier],
@@ -322,7 +314,7 @@ function viewNodesForAccount(acc: AccountOut): void {
       summary="通过官方原生命令行接入账号，可单独或批量同步余额。"
       :tips="[
         '账号凭据在本地加密保存。可在顶栏开启隐私模式，隐藏邮箱与代理信息。',
-        '点击账号卡片上的「批次」查看计算单元到期时间，点击在线显卡数量查看该账号的显卡。'
+        '点击账号卡片上的「批次」查看计算单元到期时间，点击显卡数量查看该账号的显卡。'
       ]"
     />
 
@@ -439,7 +431,9 @@ function viewNodesForAccount(acc: AccountOut): void {
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl bg-amber-600 px-3 py-1.5 font-medium text-white shadow-sm transition hover:bg-amber-500"
+          class="inline-flex items-center gap-1 rounded-xl bg-amber-600 px-3 py-1.5 font-medium text-white shadow-sm transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
+          :disabled="!expiringRaceAccounts.length"
+          :title="expiringRaceAccounts.length ? undefined : '没有可参与抢卡的空闲临期账号'"
           @click="consumeExpiringAccounts"
         >
           <Zap class="h-3.5 w-3.5" />
@@ -479,7 +473,6 @@ function viewNodesForAccount(acc: AccountOut): void {
 
       <AccountCardsSection
         :accounts="accounts"
-        :online-count-by-account="onlineCountByAccount"
         :loading="accountsQuery.isLoading.value"
         :simulation-mode="isSimulationMode"
         :syncing-account-ids="syncingAccountIds"

@@ -16,6 +16,7 @@ const props = withDefaults(
     loading?: boolean;
     clearing?: boolean;
     retryingTaskId?: string | null;
+    retryBlockReasons: Record<string, string>;
     deletingTaskId?: string | null;
   }>(),
   { loading: false, clearing: false, retryingTaskId: null, deletingTaskId: null }
@@ -230,6 +231,7 @@ function taskRounds(task: RacerTaskOut): number {
               {{ formatShortTime(task.created_at) }}
             </span>
           </div>
+          <p v-if="retryBlockReasons[task.id]" class="text-[11px] text-nexus-muted">{{ retryBlockReasons[task.id] }}</p>
           <div v-if="unconfirmedTasks.has(task.id)" class="space-y-1 rounded-lg bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200" @click.stop>
             <p>云端尚未确认清理结果。再次申请前，请扫描游离卡并核对是否仍在计费。</p>
             <RouterLink to="/gpu-pool" class="inline-block font-semibold underline">前往显卡池核对</RouterLink>
@@ -258,9 +260,9 @@ function taskRounds(task: RacerTaskOut): number {
             </button>
             <button
               type="button"
-              :disabled="retryingTaskId === task.id"
+              :disabled="retryingTaskId === task.id || Boolean(retryBlockReasons[task.id])"
               class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5 text-[11px] font-medium text-nexus-muted transition hover:border-blue-500/40 hover:text-nexus-text disabled:opacity-50"
-              title="按原参数再抢一次"
+              :title="retryBlockReasons[task.id] || '按原参数再抢一次'"
               @click.stop="emit('retry', task)"
             >
               <RotateCcw class="h-3 w-3" :class="retryingTaskId === task.id ? 'animate-spin text-blue-500' : ''" />

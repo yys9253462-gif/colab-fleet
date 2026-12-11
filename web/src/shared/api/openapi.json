@@ -163,6 +163,11 @@
       "AccountOut": {
         "additionalProperties": false,
         "properties": {
+          "active_gpu_count": {
+            "description": "当前模式下该账号在显卡池中运行、预热或待回收的云端显卡数量",
+            "format": "int64",
+            "type": "integer"
+          },
           "alias": {
             "description": "账号展示别名",
             "type": "string"
@@ -279,6 +284,7 @@
           }
         },
         "required": [
+          "active_gpu_count",
           "cli_managed",
           "cli_web_oauth",
           "cu_balance_reported",

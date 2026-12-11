@@ -392,10 +392,13 @@ function openPlaygroundWithDeployment(dep: RecipeDeploymentOut): void {
   });
 }
 
+const expiringRaceAccounts = computed(() => accountItems.value.filter(
+  (acc) => acc.expiring_soon_cu > 0 && acc.active_gpu_count === 0 && acc.status === "active" && acc.role !== "storage"
+));
+
 function consumeExpiringInRacer(): void {
-  const expiringAll = accountItems.value.filter((a) => (a.expiring_soon_cu || 0) > 0);
-  const expiringHealthy = expiringAll.filter((a) => a.status === "active");
-  const targetAccounts = expiringHealthy.length > 0 ? expiringHealthy : expiringAll;
+  const targetAccounts = expiringRaceAccounts.value;
+  if (!targetAccounts.length) return;
   const gpuSet = new Set<string>();
   for (const acc of targetAccounts) {
     if (acc.recommended_gpu) gpuSet.add(acc.recommended_gpu);
@@ -591,7 +594,9 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         <button type="button" class="nexus-btn-secondary py-1" @click="router.push('/accounts?filter=expiring')">查看批次</button>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/18 px-3 py-1 font-medium text-amber-800 transition hover:bg-amber-500/25 dark:text-amber-200"
+          class="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/18 px-3 py-1 font-medium text-amber-800 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-200"
+          :disabled="!expiringRaceAccounts.length"
+          :title="expiringRaceAccounts.length ? undefined : '没有可参与抢卡的空闲临期账号'"
           @click="consumeExpiringInRacer"
         >
           <Zap class="h-3 w-3" />

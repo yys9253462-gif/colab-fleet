@@ -36,13 +36,12 @@ type winnerEntry struct {
 	res     *AllocateResult
 }
 
-func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartRacerRequest, regionCodes []string, actor string) {
+func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartRacerRequest, regionCodes []string, actor, mode string) {
 	defer s.unregisterActiveTask(taskID)
 
 	dPool := newDialerPool()
 	defer dPool.closeAll()
 
-	mode := string(s.effectiveMode(taskCtx))
 	priorities := req.GPUPriority
 	if len(priorities) == 0 {
 		priorities = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
@@ -191,21 +190,25 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 		attempt++
 
-		eligible, coolingCount, loadErr := s.loadEligibleAccounts(taskCtx, req.AccountIDs, &cooldownSkips, emit, attempt)
+		eligible, skipped, loadErr := s.loadEligibleAccounts(taskCtx, mode, req.AccountIDs, &cooldownSkips, emit, attempt)
 		if loadErr != nil {
 			emit("task_failed", "加载候选算力账号异常："+FormatProbeErrorCN(loadErr.Error()), "", "", "", attempt)
 			break
 		}
 		if len(eligible) == 0 {
-			if coolingCount > 0 && (untilSuccess || attempt < req.MaxAttempts) {
-				emit("round_waiting", fmt.Sprintf("第 %d 轮：暂无立即可探测账号（%d 个处于限流冷却），等待下一轮", attempt, coolingCount), "", "", "", attempt)
+			if skipped.cooling > 0 && (untilSuccess || attempt < req.MaxAttempts) {
+				emit("round_waiting", fmt.Sprintf("第 %d 轮：暂无立即可探测账号（%d 个处于限流冷却），等待下一轮", attempt, skipped.cooling), "", "", "", attempt)
 				if !sleepWithCancel(taskCtx, interval) {
 					finalStatus = "cancelled"
 					break
 				}
 				continue
 			}
-			emit("task_failed", "所有候选账号均不可用（冻结、零余额、纯存储或冷却未恢复），抢卡终止", "", "", "", attempt)
+			if len(skipped.occupied) > 0 {
+				failureReason = fmt.Sprintf("账号「%s」已持有显卡，当前没有可申请的账号，抢卡已停止。", strings.Join(skipped.occupied, "、"))
+			} else {
+				failureReason = "所有候选账号均不可用（冻结、零余额、纯存储或冷却未恢复），抢卡终止"
+			}
 			break
 		}
 

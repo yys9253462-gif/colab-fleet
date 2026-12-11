@@ -2241,6 +2241,11 @@ export interface components {
             usable_cu_balance: number;
         };
         AccountOut: {
+            /**
+             * Format: int64
+             * @description 当前模式下该账号在显卡池中运行、预热或待回收的云端显卡数量
+             */
+            active_gpu_count: number;
             /** @description 账号展示别名 */
             alias: string;
             /** @description 账号关联的计算单元批次明细 */

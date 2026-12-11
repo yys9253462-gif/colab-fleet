@@ -75,7 +75,7 @@ func TestPhase2RacerTimeoutFailoverNativeCLIEligibilityAndTaskCRUD(t *testing.T)
 		t.Fatal(err)
 	}
 	skips := 0
-	eligible, _, err := env.svc.loadEligibleAccounts(ctx, nil, &skips, func(string, string, string, string, string, int) {}, 1)
+	eligible, _, err := env.svc.loadEligibleAccounts(ctx, string(env.svc.effectiveMode(ctx)), nil, &skips, func(string, string, string, string, string, int) {}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +123,7 @@ func TestPhase2RacerTimeoutFailoverNativeCLIEligibilityAndTaskCRUD(t *testing.T)
 	}
 
 	// 3. 验证单条任务重试与删除（正向 + 删运行中任务返回 409 负向）。
+	confirmFixtureWinnerStopped(t, env, task)
 	retried, err := env.svc.RetryTask(ctx, task.ID, "admin")
 	if err != nil || !strings.HasSuffix(retried.Name, "（重试）") {
 		t.Fatalf("任务重试失败: retried=%+v err=%v", retried, err)

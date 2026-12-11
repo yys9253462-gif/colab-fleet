@@ -24,7 +24,7 @@ var (
 	// ErrTaskNotFound 表示指定抢卡任务不存在。
 	ErrTaskNotFound = errors.New("未找到指定的抢卡任务")
 	// ErrTaskConflict 表示抢卡任务当前状态不允许该操作（例如尝试删除运行中任务）。
-	ErrTaskConflict = errors.New("抢卡任务仍在运行中，请先停止后再删除")
+	ErrTaskConflict = errors.New("抢卡任务状态冲突")
 	// ErrPresetNotFound 表示指定抢卡策略预设不存在。
 	ErrPresetNotFound = errors.New("未找到指定的抢卡策略预设")
 	// ErrPresetConflict 表示存在同名策略预设。

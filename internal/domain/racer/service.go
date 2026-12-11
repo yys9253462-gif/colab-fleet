@@ -201,19 +201,6 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 
 	activeMode := string(s.effectiveMode(ctx))
-	// 启动前置检查：0 个健康可用候选账号时直接返回 400 中文拦截，杜绝产生「启动成功→秒死垃圾任务」假阳性。
-	tmpCooldownSkips := 0
-	eligible, cooling, eligErr := s.loadEligibleAccounts(ctx, req.AccountIDs, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0)
-	if eligErr != nil {
-		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", eligErr)
-	}
-	if len(eligible) == 0 {
-		if cooling > 0 {
-			return RacerTaskOut{}, fmt.Errorf("%w: 当前所选算力账号均处于限流冷却期（%d 个冷却中），请先解除冷却或稍后重试", ErrInvalidRacerInput, cooling)
-		}
-		return RacerTaskOut{}, fmt.Errorf("%w: 当前暂无可用的健康算力账号，请先在「账号」页接入账号后再启动抢卡", ErrInvalidRacerInput)
-	}
-
 	// 进程内互斥临界区：将并发上限校验、3 秒同参防重、单账号在途冲突检查与原子落库合并为严格串行操作，
 	// 彻底消除 20 路并发请求同时读到 runningCount=0 穿透刷出多张冗余卡的竞态；落库后立即释放，绝不在锁内做网络探测。
 	s.startMu.Lock()
@@ -226,13 +213,11 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 	defer unlockStart()
 
-	var runningCount int
-	_ = s.store.SQL.QueryRowContext(
-		ctx,
-		`SELECT COUNT(1) FROM racer_tasks WHERE mode = ? AND status IN ('pending', 'running')`,
-		activeMode,
-	).Scan(&runningCount)
-	if runningCount >= maxConcurrentRacerTasks {
+	runningSets, err := s.runningAccountSets(ctx, activeMode)
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("检查运行中抢卡任务失败: %w", err)
+	}
+	if len(runningSets) >= maxConcurrentRacerTasks {
 		return RacerTaskOut{}, fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请先停止旧任务后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
 	}
 
@@ -273,13 +258,28 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 		}
 		s.mu.Unlock()
 
-		// 检查数据库内是否已有针对同一账号的 pending/running 在途抢卡任务。
-		if conflictAcc, hasConflict := s.findRunningAccountConflict(ctx, activeMode, reqAccSet); hasConflict {
-			if conflictAcc != "" {
-				return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict, conflictAcc)
-			}
-			return RacerTaskOut{}, fmt.Errorf("%w: 全池已有正在执行中的并发抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict)
+	}
+
+	// 先检查在途任务，再查其可能刚入池的赢家。任务结束与赢家节点入库在同一事务中提交。
+	tmpCooldownSkips := 0
+	eligible, skipped, err := s.loadEligibleAccounts(ctx, activeMode, req.AccountIDs, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0)
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
+	}
+	if len(skipped.occupied) > 0 && (len(reqAccSet) > 0 || len(eligible) == 0 && skipped.cooling == 0) {
+		return RacerTaskOut{}, fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(skipped.occupied, "、"))
+	}
+	if len(eligible) == 0 {
+		if skipped.cooling > 0 {
+			return RacerTaskOut{}, fmt.Errorf("%w: 当前暂无可用的空闲算力账号（%d 个处于限流冷却期），请先解除冷却或稍后重试", ErrInvalidRacerInput, skipped.cooling)
 		}
+		return RacerTaskOut{}, fmt.Errorf("%w: 当前暂无可用的健康算力账号，请先在「账号」页接入账号后再启动抢卡", ErrInvalidRacerInput)
+	}
+	if conflictAcc, conflict := findRunningAccountConflict(runningSets, reqAccSet, skipped.publicOnly); conflict {
+		if conflictAcc != "" {
+			return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict, conflictAcc)
+		}
+		return RacerTaskOut{}, fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict)
 	}
 
 	taskID := "race-" + uuid.NewString()[:10]
@@ -292,7 +292,7 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 		autoKeepAliveFlag = 0
 	}
 
-	err := db.RunWithRetry(ctx, 5, func() error {
+	err = db.RunWithRetry(ctx, 5, func() error {
 		_, execErr := s.store.SQL.ExecContext(
 			ctx,
 			`INSERT INTO racer_tasks (
@@ -332,14 +332,14 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	unlockStart()
 
 	if req.ExecuteSync {
-		s.executeTask(taskCtx, taskID, req, normRegions, actor)
+		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
 		return s.GetTask(ctx, taskID)
 	}
 
 	s.tasksWG.Add(1)
 	go func() {
 		defer s.tasksWG.Done()
-		s.executeTask(taskCtx, taskID, req, normRegions, actor)
+		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
 	}()
 	return s.GetTask(ctx, taskID)
 }
@@ -588,7 +588,7 @@ func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
 		return err
 	}
 	if task.Status == "pending" || task.Status == "running" {
-		return ErrTaskConflict
+		return fmt.Errorf("%w: 任务仍在运行中，请先停止后再删除", ErrTaskConflict)
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
 		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND status NOT IN ('pending', 'running')`, cleanID)
@@ -597,7 +597,7 @@ func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
-			return ErrTaskConflict
+			return fmt.Errorf("%w: 任务已变更，请刷新后再删除", ErrTaskConflict)
 		}
 		return nil
 	})
@@ -843,32 +843,44 @@ func normalizeAccountIDSet(ids []string) map[string]struct{} {
 	return out
 }
 
-func (s *Service) findRunningAccountConflict(ctx context.Context, mode string, reqAccs map[string]struct{}) (string, bool) {
-	rows, err := s.store.SQL.QueryContext(
+func (s *Service) runningAccountSets(ctx context.Context, mode string) ([]map[string]struct{}, error) {
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT account_ids_json FROM racer_tasks WHERE mode = ? AND status IN ('pending', 'running')`,
 		mode,
 	)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
 	defer rows.Close()
+	var sets []map[string]struct{}
 	for rows.Next() {
 		var rawJSON string
-		if rows.Scan(&rawJSON) != nil {
-			continue
+		if err := rows.Scan(&rawJSON); err != nil {
+			return nil, err
 		}
 		var existing []string
-		_ = json.Unmarshal([]byte(rawJSON), &existing)
-		existSet := normalizeAccountIDSet(existing)
-		if len(reqAccs) == 0 && len(existSet) == 0 {
+		if err := json.Unmarshal([]byte(rawJSON), &existing); err != nil {
+			return nil, err
+		}
+		sets = append(sets, normalizeAccountIDSet(existing))
+	}
+	return sets, rows.Err()
+}
+
+func findRunningAccountConflict(running []map[string]struct{}, requested map[string]struct{}, publicOnly map[string]bool) (string, bool) {
+	for _, active := range running {
+		if len(requested) == 0 && len(active) == 0 {
 			return "", true
 		}
-		if len(reqAccs) > 0 && len(existSet) > 0 {
-			for accID := range reqAccs {
-				if _, ok := existSet[accID]; ok {
-					return accID, true
-				}
+		// 全池会在每轮重新收集账号。只有单选才可申请的公开授权账号始终排除在全池之外。
+		explicit, other := requested, active
+		if len(explicit) == 0 {
+			explicit, other = active, requested
+		}
+		for id := range explicit {
+			if _, listed := other[id]; listed || (len(other) == 0 && !publicOnly[id]) {
+				return id, true
 			}
 		}
 	}

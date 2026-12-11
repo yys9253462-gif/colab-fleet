@@ -16,7 +16,7 @@ const props = defineProps<{
   gpuTiers: string[];
   pollIntervalSeconds: number;
   maxRounds: number;
-  accountIds: string[];
+  accountIds: string[] | null;
 }>();
 
 const emit = defineEmits<{
@@ -44,6 +44,7 @@ const saveMutation = useMutation({
     const cleanName = form.name.trim();
     if (!cleanName) throw new Error("请填写策略预设名称");
     if (props.gpuTiers.length === 0) throw new Error("请至少勾选一个优先显卡档位");
+    if (props.accountIds?.length === 0) throw new Error("请先选择空闲账号或恢复全池");
     const payload: CreatePresetRequest = {
       name: cleanName,
       description: form.description.trim() || undefined,
@@ -52,7 +53,7 @@ const saveMutation = useMutation({
       poll_interval_seconds: Math.max(1, Number(props.pollIntervalSeconds) || 5),
       max_rounds: Math.max(0, Math.round(props.maxRounds || 0)),
       continuous: props.maxRounds === 0,
-      account_ids: props.accountIds.length > 0 ? [...props.accountIds] : undefined
+      account_ids: props.accountIds ?? undefined
     };
     return apiFetch<PresetOut>("/api/racer/presets", {
       method: "POST",
@@ -114,10 +115,11 @@ const saveMutation = useMutation({
         </div>
         <div class="num-tabular">
           参与账号：<span class="font-medium text-nexus-text">{{
-            accountIds.length > 0 ? `已指定 ${accountIds.length} 个账号` : "全池健康账号自动轮询"
+            accountIds === null ? "全池空闲账号自动轮询" : `已指定 ${accountIds.length} 个账号`
           }}</span>
         </div>
       </div>
+      <p v-if="accountIds?.length === 0" role="status" class="text-xs text-nexus-muted">指定范围内没有空闲账号，请返回重新选择。</p>
     </form>
 
     <template #footer>
@@ -131,7 +133,7 @@ const saveMutation = useMutation({
       <button
         type="submit"
         form="preset-form"
-        :disabled="saveMutation.isPending.value"
+        :disabled="saveMutation.isPending.value || accountIds?.length === 0"
         class="nexus-btn-primary py-2"
       >
         {{ saveMutation.isPending.value ? "保存中..." : "保存预设" }}

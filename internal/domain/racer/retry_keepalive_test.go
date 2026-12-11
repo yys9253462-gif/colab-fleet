@@ -26,6 +26,7 @@ func TestRetryPreservesWinnerKeepAlivePolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			confirmFixtureWinnerStopped(t, env, orig)
 			retry, err := env.svc.RetryTask(ctx, orig.ID, "admin")
 			if err != nil {
 				t.Fatal(err)

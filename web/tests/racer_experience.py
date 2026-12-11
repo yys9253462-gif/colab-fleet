@@ -67,7 +67,89 @@ def wait_for_task(api, headers, task_id, status):
     raise AssertionError(f"任务没有进入 {status}")
 
 
+def stop_simulated_winner(api, headers, task):
+    result = api.post(f"/api/pool/nodes/{task['winner_node_id']}/stop", headers=headers,
+                      data={"reason": "浏览器演练结束"})
+    assert result.ok, f"停止演练节点失败 HTTP {result.status}"
+
+
 class RacerBrowserTest(unittest.TestCase):
+    def test_accounts_with_cards_cannot_race_until_released(self):
+        for width in (1440, 390):
+            with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):
+                owner = add_account(api, headers, "owner")
+                spare = add_account(api, headers, "spare")
+                context = login(browser, width, origin, password)
+                try:
+                    page = context.new_page()
+                    errors = []
+                    page.on("pageerror", lambda err: errors.append(str(err)))
+                    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+                    page.goto(origin + "/#/racer?gpu=T4&account=" + owner)
+                    owner_chip = page.get_by_role("button", name=re.compile(r"^owner\b"))
+                    spare_chip = page.get_by_role("button", name=re.compile(r"^spare\b"))
+                    start = page.get_by_role("button", name="启动并发抢卡")
+                    expect(owner_chip).to_be_enabled()
+                    started, payload = click_post(page, start, "/api/racer/start")
+                    # 同一账号两次正常启动之间需经过服务端的三秒防双击窗口。
+                    owner_next_start = time.monotonic() + 3
+                    self.assertEqual(payload["account_ids"], [owner])
+                    won = wait_for_task(api, headers, started["id"], "succeeded")
+                    self.assertEqual((won["winner_account_id"], won["winner_gpu_type"]), (owner, "T4-16GB"))
+
+                    # 同一页面收到中签事件后立即反映占用；另一账号仍然空闲。
+                    expect(owner_chip).to_be_disabled(timeout=8000)
+                    expect(owner_chip).to_contain_text(re.compile(r"已有显卡.*1\s*张"))
+                    expect(owner_chip).to_have_attribute("aria-pressed", "false")
+                    expect(spare_chip).to_be_enabled()
+                    expect(page.get_by_role("button", name="重试", exact=True)).to_be_disabled()
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                    page.goto(origin + "/#/racer?single=1&account=" + owner)
+                    selector = page.get_by_role("combobox", name="算力账号")
+                    occupied = selector.locator(f'option[value="{owner}"]')
+                    expect(occupied).to_have_js_property("disabled", True)
+                    expect(occupied).to_contain_text("已有显卡")
+                    expect(page.get_by_role("button", name="提交单次申请")).to_be_disabled()
+                    selector.select_option(value=spare)
+                    selector.press("Home")
+                    expect(selector).to_have_value(spare)
+                    expect(page.get_by_role("button", name="提交单次申请")).to_be_enabled()
+
+                    # 显式传入的唯一账号已占卡，只有用户主动恢复全池才可选用其他账号。
+                    page.goto(origin + "/#/racer?account=" + owner)
+                    expect(owner_chip).to_be_disabled()
+                    expect(start).to_be_disabled()
+                    spare_chip.click()
+                    expect(start).to_be_enabled()
+                    spare_chip.click()
+                    expect(start).to_be_disabled()
+                    page.get_by_role("button", name="恢复全池").click()
+                    expect(page.get_by_text("默认全池 1 个", exact=True)).to_be_visible()
+                    started, _ = click_post(page, start, "/api/racer/start")
+                    second = wait_for_task(api, headers, started["id"], "succeeded")
+                    self.assertEqual(second["winner_account_id"], spare)
+                    expect(spare_chip).to_be_disabled(timeout=8000)
+                    expect(start).to_be_disabled()
+                    expect(page.get_by_text("默认全池 0 个", exact=True)).to_be_visible()
+
+                    stop_simulated_winner(api, headers, won)
+                    page.reload()
+                    expect(owner_chip).to_be_enabled()
+                    expect(owner_chip).not_to_contain_text("已有显卡")
+                    expect(spare_chip).to_be_disabled()
+                    owner_chip.click()
+                    expect(owner_chip).to_have_attribute("aria-pressed", "true")
+                    expect(start).to_be_enabled()
+                    page.goto(origin + f"/#/racer?accounts={spare},{owner}")
+                    time.sleep(max(0, owner_next_start - time.monotonic()))
+                    started, payload = click_post(page, start, "/api/racer/start")
+                    self.assertEqual(payload["account_ids"], [owner])
+                    reclaimed = wait_for_task(api, headers, started["id"], "succeeded")
+                    self.assertEqual(reclaimed["winner_account_id"], owner)
+                    self.assertEqual(errors, [])
+                finally:
+                    context.close()
+
     def test_six_gpu_types_and_task_controls(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, data):
             # 仅导入用于区域选择的元数据，关闭测活。演练分配器直接返回，不使用代理发起连接。
@@ -107,7 +189,6 @@ class RacerBrowserTest(unittest.TestCase):
                     page.get_by_title("单个账号同时探测 2 个国家/区域").click()
                     page.get_by_role("checkbox", name=re.compile("胜出自动")).uncheck()
                     page.get_by_role("spinbutton").nth(1).fill("1")
-                    previous_account = None
                     for i, (short, gpu, vram) in enumerate(TIERS):
                         # 点掉旧优先队列后再选择该卡型；每一轮由 UI 提交并核对真实演练任务与节点。
                         remove = page.get_by_role("button", name="移出队列")
@@ -116,10 +197,9 @@ class RacerBrowserTest(unittest.TestCase):
                         start = page.get_by_role("button", name="启动并发抢卡")
                         expect(start).to_be_disabled()
                         page.get_by_role("button", name=re.compile(r"^" + short + r"\s")).click()
-                        if previous_account is not None:
-                            previous_account.click()
-                        previous_account = page.get_by_role("button", name=re.compile(f"^testgpu{i} "))
-                        previous_account.click()
+                        if i > 0:
+                            page.get_by_role("button", name="恢复全池").click()
+                        page.get_by_role("button", name=re.compile(f"^testgpu{i} ")).click()
                         started, payload = click_post(page, start, "/api/racer/start")
                         self.assertEqual(payload["gpu_priority"], [gpu])
                         self.assertEqual(payload["account_ids"], [accounts[i]])
@@ -138,11 +218,12 @@ class RacerBrowserTest(unittest.TestCase):
                         self.assertFalse(node["keep_alive_enabled"])
                         winner = page.get_by_text(re.compile("胜出 " + re.escape(gpu))).first
                         expect(winner).to_be_visible(timeout=9000)
+                        stop_simulated_winner(api, headers, task)
                     self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
                     # 通过浏览器重排两个型号，再用冷却中的临时账号验证停止与恢复原参数。
                     page.get_by_role("button", name=re.compile(r"^L4\s")).click()
                     page.get_by_role("button", name="上移优先级").nth(1).click()
-                    previous_account.click()
+                    page.get_by_role("button", name="恢复全池").click()
                     page.get_by_role("button", name=re.compile("^cooling ")).click()
                     page.get_by_role("spinbutton").nth(1).fill("0")
                     # 故障夹具在 StartTask 的准入后生效，给浏览器留出稳定可复现的取消窗口。
@@ -166,6 +247,7 @@ class RacerBrowserTest(unittest.TestCase):
                     retry_node = next(n for n in res.json()["items"] if n["id"] == retry["winner_node_id"])
                     with self.subTest(width=width, case="重试保持胜出保活关闭"):
                         self.assertFalse(retry_node["keep_alive_enabled"])
+                    stop_simulated_winner(api, headers, retry)
                     self.assertEqual(errors, [])
                 finally:
                     context.close()

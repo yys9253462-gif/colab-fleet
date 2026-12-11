@@ -266,21 +266,30 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	return t, nil
 }
 
+type accountAvailability struct {
+	cooling    int
+	occupied   []string
+	publicOnly map[string]bool
+}
+
 func (s *Service) loadEligibleAccounts(
 	ctx context.Context,
+	mode string,
 	filterIDs []string,
 	cooldownSkips *int,
 	emit func(string, string, string, string, string, int),
 	attempt int,
-) ([]candidateAccount, int, error) {
-	rows, err := s.store.SQL.QueryContext(
+) ([]candidateAccount, accountAvailability, error) {
+	skipped := accountAvailability{publicOnly: make(map[string]bool)}
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, alias, tier, role, status, cu_balance, COALESCE(cooldown_until, ''), `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
-		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live')
-			 FROM accounts ORDER BY created_at ASC`,
+		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live'),
+		        `+accounts.OccupiedGPUCountSQL+`
+			 FROM accounts ORDER BY created_at ASC, id`, mode,
 	)
 	if err != nil {
-		return nil, 0, err
+		return nil, skipped, err
 	}
 	defer rows.Close()
 
@@ -293,18 +302,25 @@ func (s *Service) loadEligibleAccounts(
 
 	nowISO := core.UTCNowISO()
 	eligible := make([]candidateAccount, 0)
-	cooling := 0
 
 	for rows.Next() {
 		var a candidateAccount
 		var balanceReported, publicGrant bool
-		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &a.managedCLI, &publicGrant); scanErr != nil {
-			return nil, 0, scanErr
+		var occupiedGPUs int
+		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &a.managedCLI, &publicGrant, &occupiedGPUs); scanErr != nil {
+			return nil, skipped, scanErr
 		}
 		if len(filterSet) > 0 {
 			if _, ok := filterSet[a.id]; !ok {
 				continue
 			}
+		}
+		if publicGrant {
+			skipped.publicOnly[a.id] = true
+		}
+		if occupiedGPUs > 0 {
+			skipped.occupied = append(skipped.occupied, a.alias)
+			continue
 		}
 		// 公开网页授权账号受上游 API 限制需显式单选；原生命令行账号即使尚未首次同步余额也允许参与全池/多号抢卡。
 		if a.status != "active" || a.role == "storage" {
@@ -320,14 +336,14 @@ func (s *Service) loadEligibleAccounts(
 			continue
 		}
 		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {
-			cooling++
+			skipped.cooling++
 			*cooldownSkips++
 			emit("account_cooldown_skip", fmt.Sprintf("账号「%s」处于限流冷却期，已自动跳过", a.alias), a.id, "", "", attempt)
 			continue
 		}
 		eligible = append(eligible, a)
 	}
-	return eligible, cooling, rows.Err()
+	return eligible, skipped, rows.Err()
 }
 
 func (s *Service) markAccountCooldown(ctx context.Context, accountID string, cooldownSec int) {

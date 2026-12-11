@@ -80,6 +80,7 @@ type CUBatchOut struct {
 
 // AccountOut 描述对前端安全脱敏后的单个账号视图（严禁回传密文凭据与明文代理账密）。
 type AccountOut struct {
+	ActiveGPUCount      int                `json:"active_gpu_count" doc:"当前模式下该账号在显卡池中运行、预热或待回收的云端显卡数量"`
 	CLIManaged          bool               `json:"cli_managed" doc:"账号通过独立的官方 Colab CLI 环境管理"`
 	CLIWebOAuth         bool               `json:"cli_web_oauth" doc:"官方 CLI 环境使用本站 Web 授权"`
 	CUBalanceReported   bool               `json:"cu_balance_reported" doc:"当前 Colab 接口是否提供真实 CU 余额和燃速"`

@@ -111,7 +111,7 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 						return err
 					}
 				}
-				item, err := readAccountView(ctx, tx, existingID, now, false)
+				item, err := s.readAccountView(ctx, tx, existingID, now, false)
 				if err != nil {
 					return err
 				}
@@ -166,7 +166,7 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET credentials_encrypted=?,updated_at=? WHERE id=?`, credsEnc, nowISO, binding.targetID); err != nil {
 					return err
 				}
-				item, err := readAccountView(ctx, tx, binding.targetID, now, false)
+				item, err := s.readAccountView(ctx, tx, binding.targetID, now, false)
 				if err != nil {
 					return err
 				}
@@ -221,7 +221,7 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 				return err
 			}
 		}
-		item, qErr := getAccountExec(ctx, tx, accID, now)
+		item, qErr := s.readAccountView(ctx, tx, accID, now, true)
 		if qErr != nil {
 			return qErr
 		}
@@ -381,7 +381,7 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			return execErr
 		}
 
-		item, qErr := getAccountExec(ctx, tx, accountID, now)
+		item, qErr := s.readAccountView(ctx, tx, accountID, now, true)
 		if qErr != nil {
 			return qErr
 		}

@@ -321,7 +321,7 @@ function remainingPct(item: CUBatchOut): number {
 }
 
 function goConsumeInRacer(): void {
-  if (!props.account) return;
+  if (!props.account || props.account.active_gpu_count > 0) return;
   draftStore.setRacerDraft({
     gpuTiers: [props.account.recommended_gpu || "L4-24GB", "T4-16GB"],
     accountIds: [props.account.id],
@@ -362,11 +362,12 @@ function goConsumeInRacer(): void {
           <button
             v-if="(batchesQuery.data.value?.expiring_soon_cu ?? 0) > 0 && account?.role !== 'storage'"
             type="button"
-            class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/25 dark:text-amber-300"
+            class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-300"
+            :disabled="Boolean(account?.active_gpu_count)"
             @click="goConsumeInRacer"
           >
             <Zap class="h-3 w-3 shrink-0" />
-            去消纳
+            {{ account?.active_gpu_count ? "已有显卡" : "去消纳" }}
           </button>
         </div>
         <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold text-amber-600 dark:text-amber-400 num-tabular">
