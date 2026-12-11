@@ -17,7 +17,7 @@ func TestPublicUnreportedCURequiresOneExplicitAccount(t *testing.T) {
 	check := func(ids []string, n int) {
 		t.Helper()
 		skips := 0
-		accounts, _, err := env.svc.loadEligibleAccounts(ctx, string(env.svc.effectiveMode(ctx)), ids, &skips, func(string, string, string, string, string, int) {}, 1)
+		accounts, _, err := env.svc.loadEligibleAccounts(ctx, string(env.svc.effectiveMode(ctx)), ids, false, &skips, func(string, string, string, string, string, int) {}, 1)
 		if err != nil || len(accounts) != n {
 			t.Fatalf("account filtering returned %d, want %d: %v", len(accounts), n, err)
 		}

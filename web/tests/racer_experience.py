@@ -14,10 +14,10 @@ from playwright.sync_api import expect
 from browser_simulation import login, simulation
 
 
-def add_account(api, headers, alias):
+def add_account(api, headers, alias, balance=100):
     result = api.post("/api/accounts", headers=headers, data={
         "alias": alias, "email": alias + "@example.invalid", "tier": "pro",
-        "role": "compute", "cu_balance": 100,
+        "role": "compute", "cu_balance": balance,
     })
     assert result.ok, f"创建演练账号失败 HTTP {result.status}"
     return result.json()["id"]
@@ -74,6 +74,94 @@ def stop_simulated_winner(api, headers, task):
 
 
 class RacerBrowserTest(unittest.TestCase):
+    def test_zero_cu_live_eligibility_and_quota_message(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            add_account(api, headers, "sample")
+            view = api.get("/api/accounts", headers=headers).json()
+            view["mode"] = "live"
+            template = dict(view["items"][0], cli_managed=True, cu_balance_reported=True, cu_balance=0)
+            states = {
+                "zero": {}, "paid": {"cu_balance": 0.5}, "unknown": {"cu_balance_reported": False},
+                "public": {"cli_web_oauth": True}, "unmanaged": {"cli_managed": False},
+                "storage": {"role": "storage"}, "busy": {"active_gpu_count": 1},
+                "frozen": {"status": "frozen"}, "cooling": {"cooldown_until": "2099-01-01T00:00:00Z"},
+            }
+            view["items"] = [dict(template, id=key, alias=key, **changes) for key, changes in states.items()]
+            reason = "Google 返回 T4 配额不足，本次申请已停止。"
+            history = history_item("zero-quota", "上次 T4 申请", "failed", reason, "task_failed")
+            history.update(zero_cu_t4=True, account_ids=["zero"])
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                page.route("**/api/accounts", lambda r: r.fulfill(json=view))
+                page.route("**/api/racer/tasks?*", lambda r: r.fulfill(json={"items": [history], "total": 1}))
+                page.goto(origin + "/#/racer?zero_cu_t4=1")
+                selector = page.get_by_label("零余额账号", exact=True)
+                expect(selector.locator("option")).to_have_count(2)
+                expect(selector.locator('option[value="zero"]')).to_have_count(1)
+                expect(page.get_by_text("官方接口无法锁定免费配额", exact=False)).to_be_visible()
+                expect(page.locator("p").filter(has_text=reason).first).to_be_visible()
+                selector.select_option("zero")
+                submit = page.get_by_role("button", name="申请一次 T4")
+                mismatch = "运行模式已切换，请刷新后重新确认。"
+                page.route("**/api/racer/start", lambda r: r.fulfill(status=409, json={"detail": mismatch}))
+                with page.expect_request(lambda req: req.method == "POST" and req.url.endswith("/api/racer/start")) as attempt:
+                    submit.click()
+                self.assertEqual(attempt.value.post_data_json["expected_mode"], "live")
+                expect(page.get_by_text(mismatch, exact=True)).to_be_visible()
+                view["items"][0]["cu_balance"] = 1
+                page.reload()
+                expect(selector).to_be_disabled()
+                expect(page.get_by_role("button", name="申请一次 T4")).to_be_disabled()
+                expect(page.get_by_role("button", name="重试", exact=True)).to_be_disabled()
+                expect(page.get_by_text("原账号当前不符合零余额 T4 的申请条件。")).to_be_visible()
+            finally:
+                context.close()
+
+    def test_zero_cu_t4_single_attempt_and_retry(self):
+        for width, entry in ((1440, "/#/racer"), (390, "/#/racer?single=1")):
+            with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):
+                account = add_account(api, headers, "zero", balance=0)
+                context = login(browser, width, origin, password)
+                try:
+                    page = context.new_page()
+                    errors = []
+                    page.on("pageerror", lambda exc: errors.append(str(exc)))
+                    page.goto(origin + entry)
+                    if width == 1440:
+                        expect(page.get_by_role("button", name="启动并发抢卡")).to_be_disabled(timeout=2000)
+                    page.get_by_role("link", name="0 CU · 尝试 T4", exact=True).click(timeout=3000)
+                    submit = page.get_by_role("button", name="申请一次 T4", exact=True)
+                    selector = page.get_by_label("零余额账号", exact=True)
+                    expect(submit).to_be_disabled()
+                    selector.select_option(account)
+                    expect(page.get_by_text("当前为演练模式，仅模拟本次申请。")).to_be_visible()
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                    started, payload = click_post(page, submit, "/api/racer/start")
+                    self.assertTrue(payload["zero_cu_t4"])
+                    self.assertEqual(payload["expected_mode"], "simulation")
+                    self.assertEqual(payload["account_ids"], [account])
+                    self.assertEqual(payload["gpu_priority"], ["T4-16GB"])
+                    self.assertEqual(payload["max_attempts"], 1)
+                    self.assertFalse(payload["multi_region_enabled"])
+                    self.assertFalse(payload.get("region_codes"))
+                    self.assertTrue(payload["include_direct_region"])
+                    self.assertFalse(payload["auto_keep_alive"])
+                    won = wait_for_task(api, headers, started["id"], "succeeded")
+                    self.assertTrue(won["zero_cu_t4"])
+                    self.assertEqual((won["winner_account_id"], won["winner_gpu_type"]), (account, "T4-16GB"))
+                    stop_simulated_winner(api, headers, won)
+                    page.reload()
+                    retry = page.get_by_role("button", name="重试", exact=True)
+                    expect(retry).to_be_enabled()
+                    next_task, _ = click_post(page, retry, "/retry")
+                    self.assertTrue(next_task["zero_cu_t4"])
+                    second = wait_for_task(api, headers, next_task["id"], "succeeded")
+                    self.assertEqual(second["account_ids"], [account])
+                    self.assertEqual(errors, [])
+                finally:
+                    context.close()
+
     def test_native_cli_region_limit_explains_sequential_requests(self):
         for width in (1440, 390):
             with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):

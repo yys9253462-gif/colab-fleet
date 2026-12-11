@@ -21,6 +21,9 @@ import (
 
 // TestMain 在子进程被模拟为官方 colab CLI 执行时拦截 --config 参数，跨平台免外部依赖运行 cli_runtime.go 全路径。
 func TestMain(m *testing.M) {
+	if len(os.Args) >= 3 && os.Args[1] == "-I" && os.Args[2] == "-c" {
+		os.Exit(runExactUsageFixture())
+	}
 	if len(os.Args) >= 4 && os.Args[1] == "--config" {
 		os.Exit(runAppCLIFixture(os.Args[1:]))
 	}

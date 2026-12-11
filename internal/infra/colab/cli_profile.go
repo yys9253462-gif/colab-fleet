@@ -23,6 +23,7 @@ import (
 // CLIProfile runs the unmodified upstream CLI with the operator-selected binary and private home.
 type CLIProfile struct {
 	bin, home, webADC string
+	directOnly        bool
 	// proxyMu 保护 defaultProxy：同一 profile 会被 60 秒缓存共享给并发的多区域探测、扫描与释放调用。
 	proxyMu      sync.RWMutex
 	defaultProxy string
@@ -207,7 +208,11 @@ func (p *CLIProfile) commandWithEnv(ctx context.Context, extraEnv []string, args
 	if p.UsesWebADC() {
 		options = append(options, "--auth", "adc", "--public-api")
 	}
-	cmd := exec.CommandContext(ctx, p.bin, append(options, args...)...)
+	return p.profileCommand(ctx, p.bin, append(options, args...), extraEnv)
+}
+
+func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, extraEnv []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, program, args...)
 	bindCLIToParent(cmd)
 	cmd.Dir, cmd.WaitDelay = p.home, time.Second
 	data := filepath.Join(p.home, ".local", "share")
@@ -233,7 +238,9 @@ func (p *CLIProfile) commandWithEnv(ctx context.Context, extraEnv []string, args
 			break
 		}
 	}
-	if !hasExplicitProxy {
+	if p.directOnly {
+		cmd.Env = append(cmd.Env, "NO_PROXY=*", "no_proxy=*")
+	} else if !hasExplicitProxy {
 		if dp := p.currentDefaultProxy(); dp != "" {
 			cmd.Env = append(cmd.Env,
 				"HTTP_PROXY="+dp,
@@ -413,6 +420,10 @@ func (p *CLIProfile) WhoAmI(ctx context.Context) (CLIIdentity, error) {
 		return CLIIdentity{}, err
 	}
 	defer unlock()
+	return p.whoAmI(ctx)
+}
+
+func (p *CLIProfile) whoAmI(ctx context.Context) (CLIIdentity, error) {
 	output, err := p.run(ctx, "whoami")
 	if err != nil {
 		return CLIIdentity{}, err
@@ -675,42 +686,7 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		if err != nil {
 			return nil, err
 		}
-		known := map[string]bool{}
-		for _, s := range before {
-			if s.Name == name {
-				return nil, fmt.Errorf("%w；会话 %s 已存在", ErrRuntimeCleanupUnconfirmed, name)
-			}
-			known[s.Endpoint] = true
-		}
-		args := []string{"new", "-s", name, "--gpu", accelerator}
-		if highMem {
-			args = append(args, "--high-mem")
-		}
-		_, attemptErr := p.run(ctx, args...)
-		receipt.observeCLI(attemptErr)
-		if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
-			return nil, attemptErr
-		}
-		// A deadline during new does not prove the provider rejected the allocation.
-		// Inspect the same profile once even when the request's caller disconnected.
-		reconcile, done := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer done()
-		after, err := p.sessions(reconcile)
-		if err == nil {
-			unattributed := false
-			for _, s := range after {
-				if s.Name == name && !known[s.Endpoint] {
-					return &s, nil
-				}
-				if !known[s.Endpoint] {
-					unattributed = true
-				}
-			}
-			if unattributed {
-				return nil, unconfirmedCLIAllocation(name, attemptErr, "云端存在无法归属的实例")
-			}
-		}
-		return nil, unconfirmedCLIAllocation(name, attemptErr, cliInventoryOutcome(err))
+		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before)
 	}
 
 	// 多区域代理并发模式：为本路探测拉起独立本机回环临时代理桥，用完立即关闭。
@@ -781,6 +757,46 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		return nil, unconfirmedCLIAllocation(name, attemptErr, cliInventoryOutcome(listErr))
 	}
 	return nil, unconfirmedCLIAllocation(name, attemptErr, "未能取得账号锁以查询会话清单")
+}
+
+// 调用方持有该账号的 CLI 文件锁，已有端点永远不能作为本次申请结果。
+func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator string, highMem bool, receipt *AllocationReceipt, before []CLIListedSession) (*CLIListedSession, error) {
+	known := map[string]bool{}
+	for _, s := range before {
+		if s.Name == name {
+			return nil, fmt.Errorf("%w；会话 %s 已存在", ErrRuntimeCleanupUnconfirmed, name)
+		}
+		known[s.Endpoint] = true
+	}
+	args := []string{"new", "-s", name, "--gpu", accelerator}
+	if highMem {
+		args = append(args, "--high-mem")
+	}
+	_, attemptErr := p.run(ctx, args...)
+	receipt.observeCLI(attemptErr)
+	if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
+		return nil, attemptErr
+	}
+	// A deadline during new does not prove the provider rejected the allocation.
+	// Inspect the same profile once even when the request's caller disconnected.
+	reconcile, done := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer done()
+	after, err := p.sessions(reconcile)
+	if err == nil {
+		unattributed := false
+		for _, s := range after {
+			if s.Name == name && !known[s.Endpoint] {
+				return &s, nil
+			}
+			if !known[s.Endpoint] {
+				unattributed = true
+			}
+		}
+		if unattributed {
+			return nil, unconfirmedCLIAllocation(name, attemptErr, "云端存在无法归属的实例")
+		}
+	}
+	return nil, unconfirmedCLIAllocation(name, attemptErr, cliInventoryOutcome(err))
 }
 
 func cliOwner(rows []CLIListedSession, name, endpoint string) (bool, error) {

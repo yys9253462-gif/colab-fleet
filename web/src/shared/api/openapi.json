@@ -5835,6 +5835,10 @@
             "description": "胜出显卡实测显存",
             "format": "double",
             "type": "number"
+          },
+          "zero_cu_t4": {
+            "description": "是否为 0 CU 标准 T4 单次申请",
+            "type": "boolean"
           }
         },
         "required": [
@@ -7300,6 +7304,14 @@
             "description": "是否同步等待任务结束后再返回（主要用于冒烟与单测）",
             "type": "boolean"
           },
+          "expected_mode": {
+            "description": "界面显示的运行模式，与提交时实际模式不符则停止申请",
+            "enum": [
+              "live",
+              "simulation"
+            ],
+            "type": "string"
+          },
           "gpu_priority": {
             "description": "目标显卡优先级队列",
             "items": {
@@ -7367,6 +7379,10 @@
             "maximum": 6,
             "minimum": 1,
             "type": "integer"
+          },
+          "zero_cu_t4": {
+            "description": "对单个已同步为 0 CU 的账号单次直连申请标准 T4，提交前复核官方余额",
+            "type": "boolean"
           }
         },
         "type": "object"

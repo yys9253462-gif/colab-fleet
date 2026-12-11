@@ -431,6 +431,10 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 		if spec.Label == "" {
 			spec = colab.OfficialGPUSpecs["L4-24GB"]
 		}
+		if req.ZeroCUT4 {
+			// 演练使用虚拟资源，不产生计算单元费用。
+			spec.CUPerHour = 0
+		}
 		req.ReportSimulatedAllocation(tier, spec.Label)
 		return &racer.AllocateResult{
 			RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
@@ -438,6 +442,24 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 			DiskTotalGB: 195, CUPerHour: spec.CUPerHour, EndpointURL: "http://127.0.0.1:8000",
 			ColabEndpoint: "sim-ep-" + uuid.NewString()[:8], AllocatedRegion: req.RegionLabel, Mode: string(core.ModeSimulation),
 		}, nil
+	}
+
+	if req.ZeroCUT4 {
+		if req.Mode != string(core.ModeLive) || b.accounts == nil || req.AccountID == "" {
+			return nil, errors.New("0 CU 档位需要真实模式下的一个原生 CLI 账号")
+		}
+		profile, err := b.accountCLIUnverifiedFast(ctx, req.AccountID)
+		if err != nil {
+			return nil, err
+		}
+		if profile == nil {
+			return nil, errors.New("无法确认原生 CLI 账号绑定，未提交 T4 申请")
+		}
+		email, err := b.registeredCLIEmail(ctx, req.AccountID)
+		if err != nil {
+			return nil, err
+		}
+		return allocateCLIForIdentity(ctx, profile, req, email)
 	}
 
 	profile, err := b.accountCLI(ctx, req.AccountID)

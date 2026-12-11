@@ -130,8 +130,8 @@ func (b *colabRuntimeBridge) resolveVerifiedAccountCLI(ctx context.Context, acco
 	}
 	proxyURL := b.resolveDefaultProxyForAccount(ctx, accountID)
 	profile.SetDefaultProxy(proxyURL)
-	var email string
-	if err := b.store.SQL.QueryRowContext(ctx, "SELECT email FROM accounts WHERE id=?", accountID).Scan(&email); err != nil {
+	email, err := b.registeredCLIEmail(ctx, accountID)
+	if err != nil {
 		return nil, "", "", "", err
 	}
 	identity, err := profile.WhoAmI(ctx)
@@ -144,12 +144,27 @@ func (b *colabRuntimeBridge) resolveVerifiedAccountCLI(ctx context.Context, acco
 	return profile, dir, email, proxyURL, nil
 }
 
+func (b *colabRuntimeBridge) registeredCLIEmail(ctx context.Context, accountID string) (string, error) {
+	var email string
+	err := b.store.Reader().QueryRowContext(ctx, "SELECT email FROM accounts WHERE id=?", accountID).Scan(&email)
+	return email, err
+}
+
 func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest) (*racer.AllocateResult, error) {
+	return allocateCLIForIdentity(ctx, cli, req, "")
+}
+
+func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest, registeredEmail string) (*racer.AllocateResult, error) {
 	var dialFn colab.DialContextFunc
 	if req.DialContext != nil && !req.IsDirect {
 		dialFn = colab.DialContextFunc(req.DialContext)
 	}
 	accels := racer.AcceleratorPriority(req.GPUPriority)
+	if req.ZeroCUT4 {
+		if !req.IsDirect || req.DialContext != nil || len(req.GPUPriority) != 1 || (req.GPUPriority[0] != "T4" && req.GPUPriority[0] != "T4-16GB") {
+			return nil, errors.New("0 CU 档位只支持直连申请标准 T4")
+		}
+	}
 	for i, accel := range accels {
 		if err := ctx.Err(); err != nil {
 			skipCardAttempts(req, accels, i, "当前出口已取消，尚未开始此档申请")
@@ -157,11 +172,18 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 		}
 		attempt := beginCardAttempt(req, accels, i)
 		name := "nexus-" + uuid.NewString()
-		session, err := cli.AllocateViaProxyWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
-		if err != nil {
-			attempt.failed(err, errors.Is(err, colab.ErrNoCapacity))
+		var session *colab.CLIListedSession
+		var err error
+		var officialRate float64
+		if req.ZeroCUT4 {
+			session, officialRate, err = cli.AllocateZeroCUT4(ctx, name, registeredEmail, &attempt.receipt)
+		} else {
+			session, err = cli.AllocateViaProxyWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
 		}
-		if errors.Is(err, colab.ErrNoCapacity) {
+		if err != nil {
+			attempt.failed(err, !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity))
+		}
+		if !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity) {
 			continue
 		}
 		if errors.Is(err, colab.ErrCLIProxyFailed) || (dialFn != nil && errors.Is(err, colab.ErrGeoRestricted)) {
@@ -180,6 +202,9 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 		attempt.allocated(session.Accelerator, "官方 CLI 会话")
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
 		spec = allocationHardwareSpec(spec)
+		if req.ZeroCUT4 {
+			spec.CUPerHour = officialRate
+		}
 		return &racer.AllocateResult{
 			ManagedCLI: true, RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
 			GPUType: spec.Label, VRAMTotalGB: spec.VRAMGB, VerifiedVRAMGB: spec.VRAMGB,

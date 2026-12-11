@@ -34,6 +34,7 @@ import RacerLogTerminal from "./RacerLogTerminal.vue";
 import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerTaskList from "./RacerTaskList.vue";
+import ZeroCUT4Form from "./ZeroCUT4Form.vue";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
 type Account = components["schemas"]["AccountOut"];
@@ -133,6 +134,14 @@ const pendingDeleteTask = ref<RacerTaskOut | null>(null);
 const selectedTaskId = ref<string | null>(null);
 const terminalSection = ref<HTMLElement | null>(null);
 const singleMode = computed(() => route.query.single === "1");
+const zeroCUMode = computed(() => route.query.zero_cu_t4 === "1");
+const fullMode = computed(() => !singleMode.value && !zeroCUMode.value);
+const modeLinks = [
+  { name: "多区域抢卡", to: "/racer" },
+  { name: "单账号单次", to: "/racer?single=1" },
+  { name: "0 CU · 尝试 T4", to: "/racer?zero_cu_t4=1" }
+];
+const currentModeLink = computed(() => modeLinks[zeroCUMode.value ? 2 : singleMode.value ? 1 : 0].to);
 const singleAccount = ref("");
 const singleGpu = ref("T4-16GB");
 const suppressSeedLogs = ref(false);
@@ -339,11 +348,11 @@ const isZeroAccounts = computed(
 );
 
 const startMutation = useMutation({
-  mutationFn: () => apiFetch<RacerTaskOut>("/api/racer/start", { method: "POST", body: buildRequest() }),
-  onSuccess: (task) => {
+  mutationFn: (body: StartRacerRequest) => apiFetch<RacerTaskOut>("/api/racer/start", { method: "POST", body }),
+  onSuccess: (task, request) => {
     suppressSeedLogs.value = false;
     selectedTaskId.value = task.id;
-    ui.notify("success", "并发抢卡任务已启动", `任务号 ${task.id}`);
+    ui.notify("success", request.zero_cu_t4 ? "已提交零余额 T4 申请" : "抢卡任务已启动", `任务号 ${task.id}`);
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
   },
   onError: (err) => {
@@ -356,13 +365,31 @@ const startMutation = useMutation({
 });
 
 function triggerStartRacer(): void {
+  if (zeroCUMode.value || !(singleMode.value ? canStartSingle.value : canStartRace.value)) return;
+  dispatchStart(buildRequest());
+}
+
+function submitZeroCUT4(accountID: string): void {
+  const mode = accountsQuery.data.value?.mode;
+  if (!zeroCUMode.value || (mode !== "simulation" && mode !== "live") || !zeroCUAccounts.value.some((acc) => acc.id === accountID)) return;
+  dispatchStart({
+    name: "零余额 T4 单次申请",
+    zero_cu_t4: true,
+    expected_mode: mode,
+    account_ids: [accountID],
+    gpu_priority: ["T4-16GB"],
+    max_attempts: 1,
+    multi_region_enabled: false,
+    include_direct_region: true,
+    region_probe_concurrency: 1,
+    auto_keep_alive: false
+  });
+}
+
+function dispatchStart(request: StartRacerRequest): void {
   if (startDispatchLocked || startMutation.isPending.value) return;
-  if (!singleMode.value && !canStartRace.value) {
-    return;
-  }
-  if (singleMode.value && !canStartSingle.value) return;
   startDispatchLocked = true;
-  startMutation.mutate();
+  startMutation.mutate(request);
 }
 
 const stopMutation = useMutation({
@@ -453,9 +480,23 @@ function selectTaskForReplay(taskId: string): void {
 
 const accounts = computed(() => (accountsQuery.data.value?.items ?? []).filter((a) => a.role !== "storage"));
 const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gpu_count === 0));
-const healthyAccounts = computed(() => freeAccounts.value.filter((acc) => acc.status === "active"));
+const healthyAccounts = computed(() => freeAccounts.value.filter(canRaceNormally));
+const zeroCUAccounts = computed(() => {
+  const mode = accountsQuery.data.value?.mode;
+  if (accountsQuery.isError.value || (mode !== "simulation" && mode !== "live")) return [];
+  const checkedAt = accountsQuery.dataUpdatedAt.value;
+  return freeAccounts.value.filter((acc) =>
+    acc.status === "active" && acc.cu_balance_reported && acc.cu_balance === 0 &&
+    (!acc.cooldown_until || Date.parse(acc.cooldown_until) <= checkedAt) &&
+    (mode === "simulation" || (acc.cli_managed && !acc.cli_web_oauth))
+  );
+});
 const singleSelected = computed(() => accounts.value.find((acc) => acc.id === singleAccount.value));
-const canStartSingle = computed(() => singleSelected.value?.active_gpu_count === 0);
+const canStartSingle = computed(() => singleSelected.value && canRaceNormally(singleSelected.value));
+
+function canRaceNormally(acc: Account): boolean {
+  return acc.active_gpu_count === 0 && acc.status === "active" && !(acc.cu_balance_reported && acc.cu_balance <= 0);
+}
 
 function publicBalanceUnreported(acc: Account): boolean {
   return acc.cu_balance_reported === false && (!acc.cli_managed || acc.cli_web_oauth);
@@ -473,7 +514,7 @@ function accountChannelTag(acc: Account): string {
 
 const participating = computed(() => {
   const ids = form.accountIds;
-  return ids === null ? healthyAccounts.value : freeAccounts.value.filter((acc) => ids.includes(acc.id));
+  return ids === null ? healthyAccounts.value : healthyAccounts.value.filter((acc) => ids.includes(acc.id));
 });
 const selectedAccountIds = computed(() =>
   form.accountIds === null ? null : participating.value.map((acc) => acc.id)
@@ -556,7 +597,9 @@ const retryBlockReasons = computed(() => {
   const occupied = accounts.value.filter((acc) => acc.active_gpu_count > 0);
   for (const task of tasks.value) {
     if (task.status === "running" || task.status === "pending") continue;
-    if (task.account_ids?.length) {
+    if (task.zero_cu_t4 && accountsQuery.data.value && !zeroCUAccounts.value.some((acc) => task.account_ids?.includes(acc.id))) {
+      reasons[task.id] = "原账号当前不符合零余额 T4 的申请条件。";
+    } else if (task.account_ids?.length) {
       const aliases = occupied.filter((acc) => task.account_ids?.includes(acc.id)).map((acc) => acc.alias);
       if (aliases.length) reasons[task.id] = `${aliases.join("、")} 已有显卡，请重新选择参与账号。`;
     } else if (accountsQuery.data.value && !healthyAccounts.value.length) {
@@ -604,7 +647,7 @@ function toggleSelection(list: string[], id: string): void {
 }
 
 function toggleAccount(acc: Account): void {
-  if (acc.active_gpu_count !== 0) return;
+  if (!canRaceNormally(acc)) return;
   const ids = [...(selectedAccountIds.value ?? [])];
   toggleSelection(ids, acc.id);
   form.accountIds = ids;
@@ -690,6 +733,20 @@ function deployWonTask(task: RacerTaskOut): void {
       :retrying="accountsQuery.isFetching.value"
       @retry="accountsQuery.refetch()"
     />
+    <nav aria-label="申请方式" class="flex flex-wrap gap-1 rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs sm:w-fit">
+      <RouterLink
+        v-for="link in modeLinks"
+        :key="link.to"
+        :to="link.to"
+        custom
+        v-slot="{ href, navigate }"
+      >
+        <a :href="href" :aria-current="currentModeLink === link.to ? 'page' : undefined"
+           class="inline-flex min-h-9 items-center justify-center rounded-lg px-3 font-medium"
+           :class="currentModeLink === link.to ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300' : 'text-nexus-muted hover:bg-nexus-elevated'"
+           @click="navigate">{{ link.name }}</a>
+      </RouterLink>
+    </nav>
     <!-- 来源页预填提示横幅 -->
     <div
       v-if="draftSourceBanner"
@@ -700,7 +757,7 @@ function deployWonTask(task: RacerTaskOut): void {
     </div>
 
     <!-- 顶部 4 格调度态势概览 -->
-    <div v-if="!singleMode" class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
+    <div v-if="fullMode" class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
       <MetricCard
         label="当前竞速状态"
         :value="runningTasksCount > 0 ? runningTasksCount : '待命'"
@@ -751,7 +808,7 @@ function deployWonTask(task: RacerTaskOut): void {
     </div>
 
     <!-- 快捷抢卡场景与自存策略预设条 -->
-    <div v-if="!singleMode" class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+    <div v-if="fullMode" class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
       <div class="flex flex-wrap items-center gap-2">
         <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
           <Flame class="h-3.5 w-3.5 text-amber-500" />
@@ -809,8 +866,18 @@ function deployWonTask(task: RacerTaskOut): void {
 
     <!-- 主体双栏（宽屏 5:7 黄金比例，左右自然流畅随页滚动不截断） -->
     <div class="grid items-start gap-5 xl:grid-cols-12">
+      <ZeroCUT4Form
+        v-if="zeroCUMode"
+        :accounts="zeroCUAccounts"
+        :simulation="accountsQuery.data.value?.mode === 'simulation'"
+        :loading="accountsQuery.isLoading.value"
+        :unavailable="accountsQuery.isError.value"
+        :pending="startMutation.isPending.value"
+        class="xl:col-span-5"
+        @submit="submitZeroCUT4"
+      />
       <!-- 单账号单次申请精简视图 -->
-      <section v-if="singleMode" class="nexus-card space-y-4 p-5 text-sm xl:col-span-5">
+      <section v-else-if="singleMode" class="nexus-card space-y-4 p-5 text-sm xl:col-span-5">
         <div>
           <h2 class="text-base font-semibold">申请一台显卡</h2>
           <p class="mt-1 text-xs leading-relaxed text-nexus-muted">选一个账号和显卡型号，仅尝试一轮。申请成功后可在「显卡池」查看或停止节点。</p>
@@ -819,7 +886,7 @@ function deployWonTask(task: RacerTaskOut): void {
           <span id="single-account-label">算力账号</span>
           <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-input">
             <option value="" disabled>选择用于本次申请的账号</option>
-            <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="acc.active_gpu_count > 0">
+            <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc)">
               {{ acc.alias }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : balanceLabel(acc, true) }}
             </option>
           </select>
@@ -829,6 +896,9 @@ function deployWonTask(task: RacerTaskOut): void {
         </p>
         <p v-else-if="accounts.length && !freeAccounts.length" role="status" class="text-xs text-nexus-muted">
           全部账号已有显卡，可到<RouterLink to="/gpu-pool" class="text-sky-600 underline">显卡池</RouterLink>查看和释放。
+        </p>
+        <p v-else-if="zeroCUAccounts.length && (!singleSelected || !canStartSingle)" role="status" class="text-xs text-nexus-muted">
+          已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-sky-600 underline">零余额档位</RouterLink>单次申请标准 T4。
         </p>
         <p v-else-if="singleSelected?.cli_web_oauth" class="text-xs leading-relaxed text-nexus-muted">云端未公开该账号的计算单元余额，控制台将通过云端公开接口申请显卡。</p>
         <p v-else-if="singleSelected?.cli_managed" class="text-xs leading-relaxed text-nexus-muted">原生命令行通道使用服务器直连。</p>
@@ -843,7 +913,6 @@ function deployWonTask(task: RacerTaskOut): void {
         <button type="button" class="nexus-btn-primary" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
           {{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
         </button>
-        <RouterLink to="/racer" class="block text-xs text-sky-600 underline">打开完整抢卡配置</RouterLink>
       </section>
 
       <!-- 完整三步精雕竞速配置面板（随页面自然流畅滚动，绝不吸顶截断底部按钮） -->
@@ -1036,7 +1105,7 @@ function deployWonTask(task: RacerTaskOut): void {
                 v-for="acc in accounts"
                 :key="acc.id"
                 type="button"
-                :disabled="acc.active_gpu_count > 0"
+                :disabled="!canRaceNormally(acc)"
                 :aria-pressed="selectedAccountIds?.includes(acc.id) ?? false"
                 class="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] transition-all disabled:cursor-not-allowed disabled:border-dashed disabled:text-nexus-muted"
                 :class="
@@ -1069,7 +1138,10 @@ function deployWonTask(task: RacerTaskOut): void {
               </button>
             </div>
 
-            <p v-if="accounts.length && !participating.length" role="status" class="text-[11px] leading-relaxed text-nexus-muted">
+            <p v-if="zeroCUAccounts.length && !participating.length" role="status" class="text-[11px] leading-relaxed text-nexus-muted">
+              已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-sky-600 underline">零余额档位</RouterLink>单次申请标准 T4。
+            </p>
+            <p v-else-if="accounts.length && !participating.length" role="status" class="text-[11px] leading-relaxed text-nexus-muted">
               {{ form.accountIds === null ? "当前没有可参与抢卡的空闲账号。" : "指定范围内没有可参与的空闲账号，请重新选择或恢复全池。" }}
               <RouterLink to="/gpu-pool" class="text-sky-600 underline dark:text-sky-400">查看显卡池</RouterLink>
             </p>

@@ -4724,6 +4724,8 @@ export interface components {
              * @description 胜出显卡实测显存
              */
             winner_vram_gb?: number;
+            /** @description 是否为 0 CU 标准 T4 单次申请 */
+            zero_cu_t4?: boolean;
         };
         ReadyOutputBody: {
             /** @description 检查时间 */
@@ -5281,6 +5283,11 @@ export interface components {
             cli_backoff_mode?: string;
             /** @description 是否同步等待任务结束后再返回（主要用于冒烟与单测） */
             execute_sync?: boolean;
+            /**
+             * @description 界面显示的运行模式，与提交时实际模式不符则停止申请
+             * @enum {string}
+             */
+            expected_mode?: "live" | "simulation";
             /** @description 目标显卡优先级队列 */
             gpu_priority?: string[] | null;
             /** @description 并发槽位富余时是否补充本机直连（默认 true，绝不挤占已选国家） */
@@ -5316,6 +5323,8 @@ export interface components {
              * @description 单号每轮并发区域数（1~6，默认 3）
              */
             region_probe_concurrency?: number;
+            /** @description 对单个已同步为 0 CU 的账号单次直连申请标准 T4，提交前复核官方余额 */
+            zero_cu_t4?: boolean;
         };
         StopNodeRequest: {
             /** @description 是否强制执行云端停费二次复核（默认 true） */

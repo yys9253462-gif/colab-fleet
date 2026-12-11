@@ -232,6 +232,9 @@ function taskRounds(task: RacerTaskOut): number {
             </span>
           </div>
           <p v-if="retryBlockReasons[task.id]" class="text-[11px] text-nexus-muted">{{ retryBlockReasons[task.id] }}</p>
+          <p v-if="task.zero_cu_t4 && task.status === 'failed'" class="break-words text-[11px] text-amber-800 dark:text-amber-300">
+            {{ task.logs?.find(entry => entry.type === "task_failed")?.message }}
+          </p>
           <div v-if="unconfirmedTasks.has(task.id)" class="space-y-1 rounded-lg bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200" @click.stop>
             <p>云端尚未确认清理结果。再次申请前，请扫描游离卡并核对是否仍在计费。</p>
             <RouterLink to="/gpu-pool" class="inline-block font-semibold underline">前往显卡池核对</RouterLink>
@@ -262,7 +265,7 @@ function taskRounds(task: RacerTaskOut): number {
               type="button"
               :disabled="retryingTaskId === task.id || Boolean(retryBlockReasons[task.id])"
               class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5 text-[11px] font-medium text-nexus-muted transition hover:border-blue-500/40 hover:text-nexus-text disabled:opacity-50"
-              :title="retryBlockReasons[task.id] || '按原参数再抢一次'"
+              :title="retryBlockReasons[task.id] || (task.zero_cu_t4 ? '重新核对原账号余额并单次申请标准 T4' : '按原参数再抢一次')"
               @click.stop="emit('retry', task)"
             >
               <RotateCcw class="h-3 w-3" :class="retryingTaskId === task.id ? 'animate-spin text-blue-500' : ''" />

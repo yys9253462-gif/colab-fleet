@@ -94,6 +94,7 @@ type MultiSlotRegionProvider interface {
 
 // AllocateRequest 为单路抢卡探测参数。
 type AllocateRequest struct {
+	ZeroCUT4       bool
 	AccountID      string
 	AccountAlias   string
 	AccountTier    string
@@ -203,6 +204,8 @@ type RacerLogEntry struct {
 
 // StartRacerRequest 发起多账号多区域并发抢卡任务请求。
 type StartRacerRequest struct {
+	ExpectedMode           string   `json:"expected_mode,omitempty" enum:"live,simulation" doc:"界面显示的运行模式，与提交时实际模式不符则停止申请"`
+	ZeroCUT4               bool     `json:"zero_cu_t4,omitempty" doc:"对单个已同步为 0 CU 的账号单次直连申请标准 T4，提交前复核官方余额"`
 	Name                   string   `json:"name,omitempty" maxLength:"100" doc:"抢卡任务名称"`
 	AccountIDs             []string `json:"account_ids,omitempty" doc:"参与账号编号列表（留空自动选取全部健康有余额算力号）"`
 	GPUPriority            []string `json:"gpu_priority,omitempty" doc:"目标显卡优先级队列"`
@@ -250,6 +253,7 @@ type ClearRacerHistoryResult struct {
 
 // RacerTaskOut 抢卡任务状态与过程明细输出。
 type RacerTaskOut struct {
+	ZeroCUT4                bool `json:"zero_cu_t4,omitempty" doc:"是否为 0 CU 标准 T4 单次申请"`
 	autoKeepAlive           bool
 	keepAliveIntervalSec    int
 	ID                      string          `json:"id" doc:"任务编号"`

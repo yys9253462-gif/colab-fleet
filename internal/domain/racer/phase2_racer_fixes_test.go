@@ -75,7 +75,7 @@ func TestPhase2RacerTimeoutFailoverNativeCLIEligibilityAndTaskCRUD(t *testing.T)
 		t.Fatal(err)
 	}
 	skips := 0
-	eligible, _, err := env.svc.loadEligibleAccounts(ctx, string(env.svc.effectiveMode(ctx)), nil, &skips, func(string, string, string, string, string, int) {}, 1)
+	eligible, _, err := env.svc.loadEligibleAccounts(ctx, string(env.svc.effectiveMode(ctx)), nil, false, &skips, func(string, string, string, string, string, int) {}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

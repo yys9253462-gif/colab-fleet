@@ -157,6 +157,11 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	if req.MinVRAMGB < 0 {
 		return RacerTaskOut{}, fmt.Errorf("%w: 最低显存门槛不能为负数", ErrInvalidRacerInput)
 	}
+	if req.ZeroCUT4 {
+		if err := prepareZeroCUT4(&req); err != nil {
+			return RacerTaskOut{}, err
+		}
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = "多账号并发抢卡任务"
@@ -203,6 +208,9 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 
 	activeMode := string(s.effectiveMode(ctx))
+	if req.ExpectedMode != "" && req.ExpectedMode != activeMode {
+		return RacerTaskOut{}, fmt.Errorf("%w: 面板运行模式已切换，请刷新页面并确认当前模式后再申请", ErrTaskConflict)
+	}
 	// 进程内互斥临界区：将并发上限校验、3 秒同参防重、单账号在途冲突检查与原子落库合并为严格串行操作，
 	// 彻底消除 20 路并发请求同时读到 runningCount=0 穿透刷出多张冗余卡的竞态；落库后立即释放，绝不在锁内做网络探测。
 	s.startMu.Lock()
@@ -264,7 +272,7 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 
 	// 先检查在途任务，再查其可能刚入池的赢家。任务结束与赢家节点入库在同一事务中提交。
 	tmpCooldownSkips := 0
-	eligible, skipped, err := s.loadEligibleAccounts(ctx, activeMode, req.AccountIDs, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0)
+	eligible, skipped, err := s.loadEligibleAccounts(ctx, activeMode, req.AccountIDs, req.ZeroCUT4, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0)
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
 	}
@@ -275,7 +283,7 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 		if skipped.cooling > 0 {
 			return RacerTaskOut{}, fmt.Errorf("%w: 当前暂无可用的空闲算力账号（%d 个处于限流冷却期），请先解除冷却或稍后重试", ErrInvalidRacerInput, skipped.cooling)
 		}
-		return RacerTaskOut{}, fmt.Errorf("%w: 当前暂无可用的健康算力账号，请先在「账号」页接入账号后再启动抢卡", ErrInvalidRacerInput)
+		return RacerTaskOut{}, fmt.Errorf("%w: %s", ErrInvalidRacerInput, skipped.reason(req.ZeroCUT4))
 	}
 	if conflictAcc, conflict := findRunningAccountConflict(runningSets, reqAccSet, skipped.publicOnly); conflict {
 		if conflictAcc != "" {
@@ -289,6 +297,10 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	accJSON, _ := json.Marshal(nonNilStrings(req.AccountIDs))
 	gpuJSON, _ := json.Marshal(req.GPUPriority)
 	regJSON, _ := json.Marshal(normRegions)
+	zeroCUFlag := 0
+	if req.ZeroCUT4 {
+		zeroCUFlag = 1
+	}
 	autoKeepAliveFlag := 1
 	if req.AutoKeepAlive != nil && !*req.AutoKeepAlive {
 		autoKeepAliveFlag = 0
@@ -301,11 +313,11 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 				id, name, status, account_ids_json, gpu_priority_json,
 				min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
 				region_codes_json, region_probe_concurrency, include_direct_region,
-				auto_keep_alive, keep_alive_interval_seconds, logs_json, mode, created_at
-			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at
+			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
 			taskID, name, string(accJSON), string(gpuJSON),
 			req.MinVRAMGB, req.MaxAttempts, req.IntervalSeconds, req.CLIBackoffMode,
-			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, activeMode, nowISO,
+			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO,
 		)
 		return execErr
 	})
@@ -632,6 +644,7 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		concurrency = 3
 	}
 	req := StartRacerRequest{
+		ZeroCUT4:               orig.ZeroCUT4,
 		Name:                   name,
 		AccountIDs:             orig.AccountIDs,
 		GPUPriority:            orig.GPUPriority,
@@ -645,6 +658,9 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		RegionProbeConcurrency: concurrency,
 		AutoKeepAlive:          &orig.autoKeepAlive,
 		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
+	}
+	if orig.ZeroCUT4 {
+		req.ExpectedMode = orig.Mode
 	}
 	return s.StartTask(ctx, req, actor)
 }
@@ -661,7 +677,7 @@ func buildRacerStartFingerprint(mode string, req StartRacerRequest, normRegions 
 	sort.Strings(accs)
 	regs := append([]string(nil), normRegions...)
 	sort.Strings(regs)
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%.1f|%d|%d|%d",
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%.1f|%d|%d|%d|%t",
 		mode,
 		strings.TrimSpace(req.Name),
 		strings.Join(accs, ","),
@@ -671,6 +687,7 @@ func buildRacerStartFingerprint(mode string, req StartRacerRequest, normRegions 
 		req.MaxAttempts,
 		req.RegionProbeConcurrency,
 		includeDirectFlag,
+		req.ZeroCUT4,
 	)
 }
 
@@ -688,7 +705,7 @@ func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, err
 		        winner_account_id, winner_node_id,
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
-		        auto_keep_alive, keep_alive_interval_seconds,
+		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4,
 		        CASE WHEN status IN ('pending', 'running') OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
 		        mode, created_at, finished_at
 		 FROM racer_tasks
@@ -767,7 +784,7 @@ func (s *Service) CountTasksSummary(ctx context.Context) (RacerTaskCounts, error
 
 // GetTask 查询单条抢卡任务详情。
 func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, error) {
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, name, status, account_ids_json, gpu_priority_json,
 		        min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
@@ -775,7 +792,7 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 		        winner_account_id, winner_node_id,
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
-		        auto_keep_alive, keep_alive_interval_seconds, logs_json, mode, created_at, finished_at
+		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at, finished_at
 		 FROM racer_tasks WHERE id = ? LIMIT 1`,
 		strings.TrimSpace(taskID),
 	)

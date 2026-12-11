@@ -39,6 +39,13 @@ func (s *Service) persistWinnerNode(
 			encToken = enc
 		}
 	}
+	zeroCUFlag := 0
+	var refreshedRate any
+	if req.ZeroCUT4 {
+		zeroCUFlag = 1
+		refreshedRate = w.res.CUPerHour
+		autoKeepAlive = false
+	}
 	kaFlag := 0
 	var kaInit any
 	if autoKeepAlive {
@@ -97,7 +104,7 @@ func (s *Service) persistWinnerNode(
 				if strings.HasPrefix(w.res.GPUType, "A100-") && w.res.VerifiedVRAMGB > 0 {
 					measuredLabel, measuredGB = w.res.GPUType, w.res.VerifiedVRAMGB
 				}
-				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, gpu_type=COALESCE(?, gpu_type), vram_total_gb=COALESCE(?, vram_total_gb), note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=?, proxy_url=?, proxy_token_encrypted=?, proxy_token_expires_at=?, notebook_hash=?, cli_session_name=COALESCE(NULLIF(?, ''),cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, measuredLabel, measuredGB, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, w.res.ProxyTokenExpiresAt, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
+				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, zero_cu_t4=?, cu_per_hour=COALESCE(?, cu_per_hour), gpu_type=COALESCE(?, gpu_type), vram_total_gb=COALESCE(?, vram_total_gb), note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=?, proxy_url=?, proxy_token_encrypted=?, proxy_token_expires_at=?, notebook_hash=?, cli_session_name=COALESCE(NULLIF(?, ''),cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, w.res.ProxyTokenExpiresAt, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
 				if err != nil {
 					return err
 				}
@@ -113,7 +120,7 @@ func (s *Service) persistWinnerNode(
 			`INSERT INTO pool_nodes (
 				id, name, note, source_type, account_id, gpu_type,
 				vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
-				gpu_util_percent, cu_per_hour, status, lock_holder, locked_at,
+				gpu_util_percent, cu_per_hour, zero_cu_t4, status, lock_holder, locked_at,
 				endpoint_url, colab_endpoint, proxy_url, proxy_token_encrypted,
 				proxy_token_expires_at, jupyter_kernel_id, notebook_hash, cli_session_name,
 				keep_alive_enabled, keep_alive_interval_seconds, last_keep_alive_at,
@@ -121,7 +128,7 @@ func (s *Service) persistWinnerNode(
 			) VALUES (
 				?, ?, '', 'colab', ?, ?,
 				?, 0.0, ?, 0.0,
-				0.0, ?, 'running', ?, ?,
+				0.0, ?, ?, 'running', ?, ?,
 				?, ?, ?, ?,
 				?, ?, ?, ?,
 				?, ?, ?,
@@ -129,7 +136,7 @@ func (s *Service) persistWinnerNode(
 			)`,
 			nodeID, nodeName, w.account.id, w.res.GPUType,
 			w.res.VerifiedVRAMGB, math.Max(100, w.res.DiskTotalGB),
-			w.res.CUPerHour, holderArg, lockedAtArg,
+			w.res.CUPerHour, zeroCUFlag, holderArg, lockedAtArg,
 			w.res.EndpointURL, w.res.ColabEndpoint, w.res.ProxyURL, encToken,
 			w.res.ProxyTokenExpiresAt, w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
 			kaFlag, kaInterval, kaInit,
@@ -215,7 +222,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 		&winAcc, &winNode, &winGPU, &winVRAM,
 		&t.CancelledPeersCount, &t.ReleasedDuplicatesCount,
 		&t.DowngradeRejections, &t.CooldownSkips,
-		&t.autoKeepAlive, &t.keepAliveIntervalSec, &logsJSON, &t.Mode, &t.CreatedAt, &finAt,
+		&t.autoKeepAlive, &t.keepAliveIntervalSec, &t.ZeroCUT4, &logsJSON, &t.Mode, &t.CreatedAt, &finAt,
 	)
 	if err != nil {
 		return RacerTaskOut{}, err
@@ -267,15 +274,17 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 }
 
 type accountAvailability struct {
-	cooling    int
-	occupied   []string
-	publicOnly map[string]bool
+	zeroBalance int
+	cooling     int
+	occupied    []string
+	publicOnly  map[string]bool
 }
 
 func (s *Service) loadEligibleAccounts(
 	ctx context.Context,
 	mode string,
 	filterIDs []string,
+	zeroCUT4 bool,
 	cooldownSkips *int,
 	emit func(string, string, string, string, string, int),
 	attempt int,
@@ -329,7 +338,14 @@ func (s *Service) loadEligibleAccounts(
 		if publicGrant && len(filterSet) != 1 {
 			continue
 		}
-		if balanceReported && a.cuBalance <= 0 {
+		if zeroCUT4 {
+			if !balanceReported || a.cuBalance != 0 || publicGrant || (mode == string(core.ModeLive) && !managedCLI) {
+				continue
+			}
+		} else if balanceReported && a.cuBalance <= 0 {
+			if a.cuBalance == 0 {
+				skipped.zeroBalance++
+			}
 			continue
 		}
 		if !balanceReported && !managedCLI && !publicGrant {
@@ -399,6 +415,9 @@ func (defaultSimulationAllocator) Allocate(_ context.Context, req AllocateReques
 		vram, rate = 40.0, 13.08
 	case strings.Contains(upper, "T4"):
 		vram, rate = 16.0, 1.96
+	}
+	if req.ZeroCUT4 {
+		rate = 0
 	}
 	rtID := "sim-rt-" + uuid.NewString()[:8]
 	req.ReportSimulatedAllocation(gpu, gpu)

@@ -189,7 +189,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 		attempt++
 
-		eligible, skipped, loadErr := s.loadEligibleAccounts(taskCtx, mode, req.AccountIDs, &cooldownSkips, emit, attempt)
+		eligible, skipped, loadErr := s.loadEligibleAccounts(taskCtx, mode, req.AccountIDs, req.ZeroCUT4, &cooldownSkips, emit, attempt)
 		if loadErr != nil {
 			emit("task_failed", "加载候选算力账号异常："+FormatProbeErrorCN(loadErr.Error()), "", "", "", attempt)
 			break
@@ -206,7 +206,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if len(skipped.occupied) > 0 {
 				failureReason = fmt.Sprintf("账号「%s」已持有显卡，当前没有可申请的账号，抢卡已停止。", strings.Join(skipped.occupied, "、"))
 			} else {
-				failureReason = "所有候选账号均不可用（冻结、零余额、纯存储或冷却未恢复），抢卡终止"
+				failureReason = skipped.reason(req.ZeroCUT4)
 			}
 			break
 		}
@@ -276,6 +276,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 				allocReq := AllocateRequest{
+					ZeroCUT4:       req.ZeroCUT4,
+					IsDirect:       req.ZeroCUT4,
 					AccountID:      tg.Account.id,
 					AccountAlias:   tg.Account.alias,
 					AccountTier:    tg.Account.tier,
@@ -352,6 +354,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 			}
 			if out.err != nil {
+				if req.ZeroCUT4 {
+					failureReason = SanitizeErrorText(out.err.Error(), 280)
+				}
 				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
 					// The provider may still be provisioning a billable runtime. Do not
 					// start another attempt until the original ID has been reconciled.
@@ -476,7 +481,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if !releaseAllocated(out.target.Account.id, out.res) {
 					continue
 				}
-				if strings.TrimSpace(out.res.GPUType) == "" || (out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0) {
+				if req.ZeroCUT4 || strings.TrimSpace(out.res.GPUType) == "" || (out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0) {
 					untilSuccess = false
 					req.MaxAttempts = attempt
 					failureReason = reason + "，本次实例已确认释放。请检查云端运行时连接后重试。"

@@ -206,6 +206,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 	now := s.now()
 	nowISO := formatISOUTC(now)
 	officialRate := round2(math.Max(0, ccuInfo.ConsumptionRateHourly))
+	officialZeroRate := !ccuInfo.BalanceUnavailable && ccuInfo.ConsumptionRateHourly == 0
 	loggedConsumed := 0.0
 
 	err = db.RunWithRetry(ctx, 5, func() error {
@@ -265,7 +266,8 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 				if _, execErr := tx.ExecContext(
 					ctx,
 					`UPDATE pool_nodes
-					 SET account_id = ?, gpu_type = ?, vram_total_gb = ?, cu_per_hour = ?,
+					 SET account_id = ?, gpu_type = ?, vram_total_gb = ?,
+					     cu_per_hour = CASE WHEN zero_cu_t4=0 THEN ? WHEN ? THEN 0 ELSE cu_per_hour END,
 					     colab_presence_revision = colab_presence_revision + 1,
 					     colab_endpoint = ?,
 					     cli_session_name = COALESCE(NULLIF(?,''),cli_session_name),
@@ -276,7 +278,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*Sy
 					     mode = 'live', verified_stopped = 0,
 					     last_heartbeat_at = ?, updated_at = ?
 					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status<>'stopped'`,
-					accountID, gpuLabel, spec.VRAMGB, spec.CUPerHour,
+					accountID, gpuLabel, spec.VRAMGB, spec.CUPerHour, officialZeroRate,
 					ep, rt.CLISessionName,
 					proxyURL, proxyURL,
 					proxyURL, proxyURL,
