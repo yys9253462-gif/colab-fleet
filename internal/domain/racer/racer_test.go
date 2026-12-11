@@ -76,6 +76,11 @@ type racerTestEnv struct {
 	token   string
 }
 
+// 旧回归用例用它构造已知模式的数据，正式任务入口需显式处理模式读取错误。
+func (s *Service) effectiveMode(ctx context.Context) core.RuntimeMode {
+	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.mode)
+}
+
 func newRacerTestEnv(t *testing.T, alloc RuntimeAllocator, regProv RegionDialerProvider) *racerTestEnv {
 	t.Helper()
 	ctx := context.Background()

@@ -58,17 +58,19 @@ func (s *Service) persistWinnerNode(
 		}
 		regionArg = r
 	}
-	mode := w.res.Mode
-	if mode == "" {
-		mode = string(s.effectiveMode(ctx))
-	}
-
 	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
+		mode := w.res.Mode
+		if mode == "" {
+			// 旧分配器不返回模式。胜卡属于已经登记的任务，面板可在等待分配期间切换。
+			if err := tx.QueryRowContext(ctx, "SELECT mode FROM racer_tasks WHERE id=?", taskID).Scan(&mode); err != nil {
+				return err
+			}
+		}
 		// Publishing the winner and admitting its node share the transaction.
 		// A stop on any service instance competes for the same pending/running row.
 		commitWinner := func(id string) error {

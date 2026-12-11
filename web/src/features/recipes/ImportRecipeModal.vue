@@ -99,6 +99,7 @@ const formError = ref("");
 const envelopeTip = ref("");
 const advancedWorkflowOpen = ref(false);
 const origWorkflowText = ref("");
+const initialStartCommand = ref("");
 
 // 社区联网搜索状态（对接 GET /api/recipes/hub/search 与 POST /api/recipes/hub/import）
 const hubQuery = ref("");
@@ -169,6 +170,7 @@ watch(
       form.source_url = rec.source_url || "";
       const wf = rec.workflow_json as Record<string, unknown> | undefined;
       form.start_command = typeof wf?.start_command === "string" ? wf.start_command : "";
+      initialStartCommand.value = form.start_command.trim();
       const serialized = JSON.stringify(rec.workflow_json || {}, null, 2);
       form.workflow_text = serialized;
       origWorkflowText.value = serialized;
@@ -176,6 +178,7 @@ watch(
       activeTab.value = props.initialTab || "manual";
       advancedWorkflowOpen.value = false;
       origWorkflowText.value = "";
+      initialStartCommand.value = "";
       resetForm();
     }
   },
@@ -299,6 +302,7 @@ async function handleSubmit(): Promise<void> {
   try {
     let saved: RecipeOut;
     if (isEdit.value && props.editingRecipe) {
+      const shortcutCommand = form.start_command.trim();
       let editedWorkflow: Record<string, unknown> | undefined;
       if (form.workflow_text.trim() !== origWorkflowText.value.trim()) {
         try {
@@ -329,7 +333,7 @@ async function handleSubmit(): Promise<void> {
             estimated_disk_gb: Number(form.estimated_disk_gb) || 24,
             license_name: form.license_name.trim(),
             source_url: form.source_url.trim(),
-            start_command: form.start_command.trim() || undefined,
+            start_command: shortcutCommand && shortcutCommand !== initialStartCommand.value ? shortcutCommand : undefined,
             ...(editedWorkflow ? { workflow_json: editedWorkflow } : {})
           }
         }

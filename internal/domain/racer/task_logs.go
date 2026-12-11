@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
 )
 
@@ -26,17 +27,20 @@ type activeTaskLog struct {
 
 func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, error) {
 	id = strings.TrimSpace(id)
-	mode := string(s.effectiveMode(ctx))
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil {
+		return RacerTaskLogs{}, err
+	}
 	s.mu.RLock()
-	if run := s.activeLogs[id]; run != nil && run.mode == mode {
+	if run := s.activeLogs[id]; run != nil && run.mode == string(mode) {
 		result := RacerTaskLogs{Logs: append([]RacerLogEntry{}, run.entries...)}
 		s.mu.RUnlock()
 		return result, nil
 	}
 	s.mu.RUnlock()
 	var raw string
-	err := s.store.Reader().QueryRowContext(ctx, "SELECT logs_json FROM racer_tasks WHERE id=? AND mode=?",
-		id, mode).Scan(&raw)
+	err = s.store.Reader().QueryRowContext(ctx, "SELECT logs_json FROM racer_tasks WHERE id=? AND mode=?",
+		id, string(mode)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RacerTaskLogs{}, ErrTaskNotFound
 	}

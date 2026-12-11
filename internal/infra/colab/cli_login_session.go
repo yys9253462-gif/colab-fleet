@@ -50,24 +50,19 @@ func (e cliLoginWaitError) Is(target error) bool {
 
 // lockedCLIOutput 为并发安全的有界输出缓冲区，供托管子进程流式捕获标准输出与标准错误。
 type lockedCLIOutput struct {
-	mu       sync.Mutex
-	buf      strings.Builder
-	overflow bool
+	mu         sync.Mutex
+	buf        cliOutput
+	afterWrite func()
 }
 
 func (o *lockedCLIOutput) Write(b []byte) (int, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	limit := 256*1024 - o.buf.Len()
-	if limit <= 0 {
-		o.overflow = true
-		return len(b), nil
+	n, err := o.buf.Write(b)
+	o.mu.Unlock()
+	if o.afterWrite != nil {
+		o.afterWrite()
 	}
-	if len(b) > limit {
-		o.overflow = true
-	}
-	o.buf.Write(b[:min(limit, len(b))])
-	return len(b), nil
+	return n, err
 }
 
 func (o *lockedCLIOutput) String() string {
@@ -213,31 +208,6 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 		unlock()
 		return nil, fmt.Errorf("建立官方命令行输入管道失败: %w", err)
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		cancel()
-		unlock()
-		return nil, fmt.Errorf("建立官方命令行输出管道失败: %w", err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		cancel()
-		unlock()
-		return nil, fmt.Errorf("建立官方命令行错误输出管道失败: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
-		_ = stdoutPipe.Close()
-		_ = stderrPipe.Close()
-		cancel()
-		unlock()
-		return nil, fmt.Errorf("启动官方命令行登录进程失败: %w", err)
-	}
-
 	session := &CLILoginSession{
 		cmd:      cmd,
 		cancel:   cancel,
@@ -257,28 +227,23 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 		}
 	}
 
-	var ioWG sync.WaitGroup
-	pump := func(r io.Reader, dst *lockedCLIOutput) {
-		defer ioWG.Done()
-		buf := make([]byte, 4096)
-		for {
-			n, readErr := r.Read(buf)
-			if n > 0 {
-				_, _ = dst.Write(buf[:n])
-				scanOutput()
-			}
-			if readErr != nil {
-				return
-			}
-		}
+	session.stdout.afterWrite = scanOutput
+	session.stderr.afterWrite = scanOutput
+	cmd.Stdout, cmd.Stderr = &session.stdout, &session.stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		cancel()
+		unlock()
+		return nil, fmt.Errorf("启动官方命令行登录进程失败: %w", err)
 	}
-
-	ioWG.Add(2)
-	go pump(stdoutPipe, &session.stdout)
-	go pump(stderrPipe, &session.stderr)
 	go func() {
-		ioWG.Wait()
-		session.waitErr = cmd.Wait()
+		// 让 os/exec 在主进程退出后排空输出。助手继承写端时，已有 WaitDelay 会结束排空。
+		err := cmd.Wait()
+		if errors.Is(err, exec.ErrWaitDelay) && sessionCtx.Err() == nil {
+			// 此错误表示主进程正常退出；成功身份仍须由下游从已缓存的完整回执解析。
+			err = nil
+		}
+		session.waitErr = err
 		close(session.waitDone)
 	}()
 

@@ -74,6 +74,8 @@ const ui = useUiStore();
 const draftStore = useDraftStore();
 
 const selectedNodeId = ref("");
+const mustReselectNode = ref(false);
+let hasExplicitTarget = false;
 const forceOverride = ref(false);
 // 忙碌显卡部署策略：coexist（同卡混部保留旧模型）vs replace（替换停用旧模型腾显存）
 const busyStrategy = ref<"coexist" | "replace">("replace");
@@ -241,6 +243,25 @@ watch(
   }
 );
 
+function chooseNode(id: string) {
+  hasExplicitTarget = true;
+  mustReselectNode.value = false;
+  selectedNodeId.value = id;
+}
+
+watch(onlineNodes, (nodes, previousNodes) => {
+  if (!props.open || deployResult.value || chosenNode.value) return;
+  if (hasExplicitTarget) {
+    const id = selectedNodeId.value;
+    if (id && (props.nodes.length || previousNodes.some(node => node.id === id))) {
+      selectedNodeId.value = "";
+      mustReselectNode.value = true;
+    }
+    return;
+  }
+  selectedNodeId.value = (idleFitNode.value || nodes[0])?.id || "";
+});
+
 watch(
   () => [props.open, props.recipe?.id] as const,
   ([isOpen]) => {
@@ -254,11 +275,10 @@ watch(
     for (const p of extractedParams.value) {
       if (p.default !== undefined && p.default !== null) formParams[p.key] = p.default;
     }
-    const est = dynamicVramGb.value || props.recipe.estimated_vram_gb || 0;
-    const pref = onlineNodes.value.find((n) => n.id === props.preferredNodeId);
-    const prefFits = pref && pref.vram_total_gb * 0.92 >= est;
-    // 优先级：空闲且够显存 > 参考卡且够显存 > 第一张够显存卡 > 显存最大卡
-    selectedNodeId.value = (idleFitNode.value || (prefFits ? pref : null) || onlineNodes.value[0])?.id || "";
+    selectedNodeId.value = props.preferredNodeId || (idleFitNode.value || onlineNodes.value[0])?.id || "";
+    hasExplicitTarget = Boolean(props.preferredNodeId);
+    mustReselectNode.value = hasExplicitTarget && props.nodes.length > 0 && !chosenNode.value;
+    if (mustReselectNode.value) selectedNodeId.value = "";
     if (chosenNodeBusyModel.value) {
       busyStrategy.value = canCoexistOnBusyNode.value ? "coexist" : "replace";
     }
@@ -280,7 +300,7 @@ function formatNodeOption(n: PoolNodeOut): string {
 }
 
 async function handleSubmit(): Promise<void> {
-  if (!props.recipe || deploying.value || blockedByVram.value) return;
+  if (!props.recipe || !chosenNode.value || deploying.value || blockedByVram.value) return;
   if (needsReplaceConfirm.value) {
     deployError.value = "请先勾选下方替换确认，或切换为「同卡混部」/「改用空闲显卡」";
     return;
@@ -293,7 +313,7 @@ async function handleSubmit(): Promise<void> {
       method: "POST",
       body: {
         recipe_id: props.recipe.id,
-        node_id: selectedNodeId.value || undefined,
+        node_id: chosenNode.value.id,
         params: { ...formParams },
         force_override: forceOverride.value,
         replace_existing: shouldReplace
@@ -399,7 +419,7 @@ function goRacer(): void {
               v-if="idleFitNode"
               type="button"
               class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-              @click="selectedNodeId = idleFitNode.id; confirmReplaceBusy = false"
+              @click="chooseNode(idleFitNode.id); confirmReplaceBusy = false"
             >
               改用空闲大卡（{{ idleFitNode.vram_total_gb.toFixed(0) }}G）→
             </button>
@@ -523,7 +543,9 @@ function goRacer(): void {
 
         <label class="block space-y-1.5">
           <span class="font-medium text-nexus-text">目标算力节点（优先锁定显存充裕的空闲显卡）</span>
-          <select v-model="selectedNodeId" class="nexus-select w-full truncate bg-nexus-bg">
+          <select :value="selectedNodeId" class="nexus-select w-full truncate bg-nexus-bg"
+            @change="chooseNode(($event.target as HTMLSelectElement).value)">
+            <option v-if="mustReselectNode" disabled value="">原目标显卡已离线，请重新选择</option>
             <option v-for="node in onlineNodes" :key="node.id" :value="node.id">{{ formatNodeOption(node) }}</option>
           </select>
         </label>
@@ -647,7 +669,7 @@ function goRacer(): void {
       <button
         v-if="onlineNodes.length > 0"
         type="button"
-        :disabled="deploying || blockedByVram || needsReplaceConfirm"
+        :disabled="deploying || !chosenNode || blockedByVram || needsReplaceConfirm"
         class="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-45"
         :class="chosenNodeBusyModel && busyStrategy === 'replace' ? 'bg-amber-600 hover:bg-amber-500' : 'nexus-btn-primary'"
         @click="void handleSubmit()"
@@ -656,6 +678,8 @@ function goRacer(): void {
         {{
           deploying
             ? "正在下发部署..."
+            : mustReselectNode
+            ? "请重新选择目标显卡"
             : blockedByVram
             ? "显存超红线（请换卡或勾选覆盖）"
             : chosenNodeBusyModel && busyStrategy === "replace"

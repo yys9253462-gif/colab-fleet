@@ -3,6 +3,7 @@ package racer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -137,13 +138,6 @@ func NewService(
 	}
 }
 
-func (s *Service) effectiveMode(ctx context.Context) core.RuntimeMode {
-	if s.store == nil || s.store.SQL == nil {
-		return s.mode
-	}
-	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.mode)
-}
-
 // StartTask 校验并创建一条新的并发抢卡任务（带 0 账号拦截 400、负参防呆、3 秒短窗防双击 409 与并发上限护栏）。
 func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor string) (RacerTaskOut, error) {
 	select {
@@ -208,10 +202,6 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 		normRegions = []string{}
 	}
 
-	activeMode := string(s.effectiveMode(ctx))
-	if req.ExpectedMode != "" && req.ExpectedMode != activeMode {
-		return RacerTaskOut{}, fmt.Errorf("%w: 面板运行模式已切换，请刷新页面并确认当前模式后再申请", ErrTaskConflict)
-	}
 	// 进程内互斥临界区：将并发上限校验、3 秒同参防重、单账号在途冲突检查与原子落库合并为严格串行操作，
 	// 彻底消除 20 路并发请求同时读到 runningCount=0 穿透刷出多张冗余卡的竞态；落库后立即释放，绝不在锁内做网络探测。
 	s.startMu.Lock()
@@ -224,6 +214,14 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 	defer unlockStart()
 
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("读取抢卡运行模式失败: %w", err)
+	}
+	activeMode := string(mode)
+	if req.ExpectedMode != "" && req.ExpectedMode != activeMode {
+		return RacerTaskOut{}, racerModeConflict()
+	}
 	runningSets, err := s.runningAccountSets(ctx, activeMode)
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("检查运行中抢卡任务失败: %w", err)
@@ -308,7 +306,26 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 
 	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if s.store.Dialect == db.DialectPostgres {
+			// 模式可能来自旧键或进程默认值，单个设置行不一定存在。
+			// 只在登记的短事务内阻止设置写入；SQLite 写事务已串行。
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE system_settings IN SHARE MODE"); err != nil {
+				return err
+			}
+		}
+		current, err := core.ReadRuntimeMode(ctx, tx, s.mode)
+		if err != nil {
+			return err
+		}
+		if current != mode {
+			return racerModeConflict()
+		}
+		_, err = tx.ExecContext(
 			ctx,
 			`INSERT INTO racer_tasks (
 				id, name, status, account_ids_json, gpu_priority_json,
@@ -320,7 +337,10 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 			req.MinVRAMGB, req.MaxAttempts, req.IntervalSeconds, req.CLIBackoffMode,
 			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO,
 		)
-		return execErr
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("创建抢卡任务记录失败: %w", err)
@@ -679,10 +699,12 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		AutoKeepAlive:          &orig.autoKeepAlive,
 		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
 	}
-	if orig.ZeroCUT4 {
-		req.ExpectedMode = orig.Mode
-	}
+	req.ExpectedMode = orig.Mode
 	return s.StartTask(ctx, req, actor)
+}
+
+func racerModeConflict() error {
+	return fmt.Errorf("%w: 面板运行模式已切换，请刷新页面并确认当前模式后再申请", ErrTaskConflict)
 }
 
 func (s *Service) unregisterActiveTask(taskID string) {
@@ -713,10 +735,23 @@ func buildRacerStartFingerprint(mode string, req StartRacerRequest, normRegions 
 
 // ListTasks 按创建时间倒序查询当前运行模式下的抢卡历史任务。
 func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, error) {
+	reader := s.store.Reader()
+	mode, err := core.ReadRuntimeMode(ctx, reader, s.mode)
+	if err != nil {
+		return nil, err
+	}
+	return listTasksForMode(ctx, reader, mode, limit)
+}
+
+type taskHistoryReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.RuntimeMode, limit int) ([]RacerTaskOut, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	reader := s.store.Reader()
 	rows, err := reader.QueryContext(
 		ctx,
 		`SELECT id, name, status, account_ids_json, gpu_priority_json,
@@ -731,7 +766,7 @@ func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, err
 		 FROM racer_tasks
 		 WHERE mode = ?
 		 ORDER BY created_at DESC LIMIT ?`,
-		string(s.effectiveMode(ctx)), limit,
+		string(mode), limit,
 	)
 	if err != nil {
 		return nil, err
@@ -785,8 +820,17 @@ type RacerTaskCounts struct {
 
 // CountTasksSummary 聚合当前运行模式全库抢卡任务总数、累计胜出次数与进行中任务数。
 func (s *Service) CountTasksSummary(ctx context.Context) (RacerTaskCounts, error) {
+	reader := s.store.Reader()
+	mode, err := core.ReadRuntimeMode(ctx, reader, s.mode)
+	if err != nil {
+		return RacerTaskCounts{}, err
+	}
+	return countTasksForMode(ctx, reader, mode)
+}
+
+func countTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.RuntimeMode) (RacerTaskCounts, error) {
 	var counts RacerTaskCounts
-	err := s.store.Reader().QueryRowContext(
+	err := reader.QueryRowContext(
 		ctx,
 		`SELECT
 		     COUNT(1),
@@ -794,12 +838,38 @@ func (s *Service) CountTasksSummary(ctx context.Context) (RacerTaskCounts, error
 		     COALESCE(SUM(CASE WHEN status IN `+ActiveTaskStatusesSQL+` THEN 1 ELSE 0 END), 0)
 		 FROM racer_tasks
 		 WHERE mode = ?`,
-		string(s.effectiveMode(ctx)),
+		string(mode),
 	).Scan(&counts.Total, &counts.WonCount, &counts.RunningCount)
 	if err != nil {
 		return RacerTaskCounts{}, err
 	}
 	return counts, nil
+}
+
+// 列表、尾部日志和汇总须对应同一份已提交的模式与任务记录。
+func (s *Service) taskPage(ctx context.Context, limit int) ([]RacerTaskOut, RacerTaskCounts, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.store.Reader().BeginTx(ctx, opts)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	defer tx.Rollback()
+	mode, err := core.ReadRuntimeMode(ctx, tx, s.mode)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	items, err := listTasksForMode(ctx, tx, mode, limit)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	counts, err := countTasksForMode(ctx, tx, mode)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	return items, counts, tx.Commit()
 }
 
 // GetTask 查询单条抢卡任务详情。

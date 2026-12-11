@@ -244,6 +244,10 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 			}
 			return RecipeDeploymentOut{}, fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %v", exitCode, execErr)
 		}
+		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。
+		var finish context.CancelFunc
+		ctx, finish = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer finish()
 		status = "starting"
 		logs = append(logs, fmt.Sprintf("[%s] 远端启动脚本下发成功，后台正拉取权重并加载显存", core.UTCNowISO()))
 	} else {

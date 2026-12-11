@@ -16,6 +16,8 @@ const fixtureOfficialAuthURL = "https://accounts.google.com/o/oauth2/auth?respon
 
 func runProfileCLIWebLoginFixture(dir, mode string) int {
 	switch mode {
+	case "pipe-cached", "pipe-success", "pipe-rejected", "pipe-cancel", "pipe-close":
+		return runInheritedLoginFixture(dir, mode)
 	case "phishing":
 		fmt.Fprintln(os.Stderr, "Go to the following link in your browser:")
 		fmt.Fprintln(os.Stderr, "https://evil.example.invalid/o/oauth2/auth?response_type=code&client_id=x&redirect_uri=https%3A%2F%2Fevil.example.invalid&scope=openid")

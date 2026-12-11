@@ -36,13 +36,9 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		items, err := svc.ListTasks(ctx, input.Limit)
+		items, counts, err := svc.taskPage(ctx, input.Limit)
 		if err != nil {
 			return nil, huma.Error500InternalServerError(core.HumanizeInternalError("读取抢卡任务列表失败", err))
-		}
-		counts, countErr := svc.CountTasksSummary(ctx)
-		if countErr != nil {
-			return nil, huma.Error500InternalServerError(core.HumanizeInternalError("汇总抢卡全量战绩统计失败", countErr))
 		}
 		out := &listTasksOutput{}
 		out.Body.Items = items

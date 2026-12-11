@@ -311,30 +311,12 @@ const onlineNodes = computed(() =>
 
 const currentGuideNode = computed(() => {
   if (selectedGuideNodeId.value) {
-    const matched = onlineNodes.value.find((n) => n.id === selectedGuideNodeId.value);
-    if (matched) return matched;
+    return onlineNodes.value.find(n => n.id === selectedGuideNodeId.value) ?? null;
   }
   return onlineNodes.value[0] ?? null;
 });
 
-const maxActiveVramGb = computed(() => {
-  if (currentGuideNode.value) return currentGuideNode.value.vram_total_gb;
-  return onlineNodes.value.reduce((max, n) => Math.max(max, n.vram_total_gb || 0), 0);
-});
-
-watch(
-  onlineNodes,
-  (list) => {
-    if (list.length === 0) {
-      selectedGuideNodeId.value = "";
-      return;
-    }
-    if (!selectedGuideNodeId.value || !list.some((n) => n.id === selectedGuideNodeId.value)) {
-      selectedGuideNodeId.value = list[0].id;
-    }
-  },
-  { immediate: true }
-);
+const maxActiveVramGb = computed(() => currentGuideNode.value?.vram_total_gb ?? 0);
 
 const visibleCategoryTabs = computed(() => {
   const hasCustom = recipes.value.some((r) => r.category === "custom");
@@ -781,6 +763,8 @@ function refreshAll(): void {
           aria-label="选择参考在线显卡"
           class="nexus-select w-full min-w-0 max-w-full py-1.5 sm:w-auto sm:min-w-[260px]"
         >
+          <option value="">自动参考 · {{ onlineNodes[0] ? formatNodeTag(onlineNodes[0]) : "暂无在线显卡" }}</option>
+          <option v-if="selectedGuideNodeId && !currentGuideNode" :value="selectedGuideNodeId" disabled>所选显卡已离线，请重新选择</option>
           <option v-for="n in onlineNodes" :key="n.id" :value="n.id">{{ formatNodeTag(n) }}</option>
         </select>
         <button
@@ -1067,7 +1051,7 @@ function refreshAll(): void {
       :recipe="deployTarget"
       :nodes="nodes"
       :active-deployments="activeDeployments"
-      :preferred-node-id="currentGuideNode?.id"
+      :preferred-node-id="selectedGuideNodeId || undefined"
       @deployed="() => { void queryClient.invalidateQueries({ queryKey: ['recipe-deployments'] }); void queryClient.invalidateQueries({ queryKey: ['pool-nodes'] }); void queryClient.invalidateQueries({ queryKey: ['gateway-keys'] }); }"
     />
     <ImportRecipeModal

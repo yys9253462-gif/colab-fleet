@@ -23,7 +23,7 @@ import {
   X,
   Zap
 } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import MetricCard from "@/shared/components/MetricCard.vue";
@@ -192,6 +192,10 @@ watch(
 );
 
 const accountsQuery = useQuery({ queryKey: ["accounts-summary"], queryFn: () => apiFetch<AccountListSummary>("/api/accounts"), refetchInterval: 15_000 });
+const requestMode = computed(() => {
+  const mode = accountsQuery.data.value?.mode;
+  return !accountsQuery.isError.value && (mode === "simulation" || mode === "live") ? mode : undefined;
+});
 const proxiesQuery = useQuery({ queryKey: ["proxies-overview"], queryFn: () => apiFetch<OverviewOut>("/api/proxies/overview") });
 const presetsQuery = useQuery({ queryKey: ["racer-presets"], queryFn: () => apiFetch<ListPresetsOutputBody>("/api/racer/presets") });
 const tasksQuery = useQuery({ queryKey: ["racer-tasks"], queryFn: () => apiFetch<ListTasksOutputBody>("/api/racer/tasks?limit=40"), refetchInterval: 6_000 });
@@ -353,6 +357,17 @@ const isZeroAccounts = computed(
   () => !accountsQuery.isLoading.value && !accountsQuery.isError.value && accounts.value.length === 0
 );
 
+async function refreshAfterRequestError(err: unknown) {
+  if (err instanceof ApiError && err.status === 409) {
+    await Promise.all([
+      accountsQuery.refetch(), tasksQuery.refetch(),
+      queryClient.invalidateQueries({ queryKey: ["system-settings"] })
+    ]);
+  } else {
+    await accountsQuery.refetch();
+  }
+}
+
 const startMutation = useMutation({
   mutationFn: (body: StartRacerRequest) => apiFetch<RacerTaskOut>("/api/racer/start", { method: "POST", body }),
   onSuccess: (task, request) => {
@@ -363,7 +378,7 @@ const startMutation = useMutation({
   },
   onError: (err) => {
     ui.notify("error", "启动抢卡失败", err instanceof Error ? err.message : "");
-    void accountsQuery.refetch();
+    return refreshAfterRequestError(err);
   },
   onSettled: () => {
     startDispatchLocked = false;
@@ -376,12 +391,10 @@ function triggerStartRacer(): void {
 }
 
 function submitZeroCUT4(accountID: string, autoKeepAlive: boolean): void {
-  const mode = accountsQuery.data.value?.mode;
-  if (!zeroCUMode.value || (mode !== "simulation" && mode !== "live") || !zeroCUAccounts.value.some((acc) => acc.id === accountID)) return;
+  if (!zeroCUMode.value || !zeroCUAccounts.value.some((acc) => acc.id === accountID)) return;
   dispatchStart({
     name: "零余额 T4 单次申请",
     zero_cu_t4: true,
-    expected_mode: mode,
     account_ids: [accountID],
     gpu_priority: ["T4-16GB"],
     max_attempts: 1,
@@ -393,9 +406,10 @@ function submitZeroCUT4(accountID: string, autoKeepAlive: boolean): void {
 }
 
 function dispatchStart(request: StartRacerRequest): void {
-  if (startDispatchLocked || startMutation.isPending.value) return;
+  const mode = requestMode.value;
+  if (!mode || startDispatchLocked || startMutation.isPending.value) return;
   startDispatchLocked = true;
-  startMutation.mutate(request);
+  startMutation.mutate({ ...request, expected_mode: mode });
 }
 
 const stopMutation = useMutation({
@@ -450,7 +464,7 @@ const retryTaskMutation = useMutation({
   },
   onError: (err) => {
     ui.notify("error", "重试抢卡失败", err instanceof Error ? err.message : "");
-    void accountsQuery.refetch();
+    return refreshAfterRequestError(err);
   },
   onSettled: () => {
     retryingTaskId.value = null;
@@ -488,8 +502,8 @@ const accounts = computed(() => (accountsQuery.data.value?.items ?? []).filter((
 const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gpu_count === 0));
 const healthyAccounts = computed(() => freeAccounts.value.filter(canRaceNormally));
 const zeroCUAccounts = computed(() => {
-  const mode = accountsQuery.data.value?.mode;
-  if (accountsQuery.isError.value || (mode !== "simulation" && mode !== "live")) return [];
+  const mode = requestMode.value;
+  if (!mode) return [];
   const checkedAt = accountsQuery.dataUpdatedAt.value;
   return freeAccounts.value.filter((acc) =>
     acc.status === "active" && acc.cu_balance_reported && acc.cu_balance === 0 &&
@@ -498,7 +512,7 @@ const zeroCUAccounts = computed(() => {
   );
 });
 const singleSelected = computed(() => accounts.value.find((acc) => acc.id === singleAccount.value));
-const canStartSingle = computed(() => singleSelected.value && canRaceNormally(singleSelected.value));
+const canStartSingle = computed(() => requestMode.value && singleSelected.value && canRaceNormally(singleSelected.value));
 
 function canRaceNormally(acc: Account): boolean {
   return acc.active_gpu_count === 0 && acc.status === "active" && !(acc.cu_balance_reported && acc.cu_balance <= 0);
@@ -544,7 +558,7 @@ const regionInputError = computed(() =>
     ? "请选择至少一个地区，或允许本机直连。" : ""
 );
 const canStartRace = computed(() =>
-  participating.value.length > 0 && !mixedPublicAccounts.value && form.gpuPriority.length > 0 &&
+  Boolean(requestMode.value) && participating.value.length > 0 && !mixedPublicAccounts.value && form.gpuPriority.length > 0 &&
   !numericInputError.value && !regionInputError.value
 );
 
@@ -611,6 +625,9 @@ const retryBlockReasons = computed(() => {
       if (aliases.length) reasons[task.id] = `${aliases.join("、")} 已有显卡，请重新选择参与账号。`;
     } else if (accountsQuery.data.value && !healthyAccounts.value.length) {
       reasons[task.id] = "当前全池没有空闲账号。";
+    }
+    if (!reasons[task.id] && (!requestMode.value || (task.mode && task.mode !== requestMode.value))) {
+      reasons[task.id] = "请先核对当前运行模式及对应的任务记录。";
     }
   }
   return reasons;
@@ -748,20 +765,25 @@ function deployWonTask(task: RacerTaskOut): void {
       :retrying="tasksQuery.isFetching.value"
       @retry="tasksQuery.refetch()"
     />
-    <nav aria-label="申请方式" class="flex flex-wrap gap-1 rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs sm:w-fit">
-      <RouterLink
-        v-for="link in modeLinks"
-        :key="link.to"
-        :to="link.to"
-        custom
-        v-slot="{ href, navigate }"
-      >
-        <a :href="href" :aria-current="currentModeLink === link.to ? 'page' : undefined"
-           class="inline-flex min-h-9 items-center justify-center rounded-lg px-3 font-medium"
-           :class="currentModeLink === link.to ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300' : 'text-nexus-muted hover:bg-nexus-elevated'"
-           @click="navigate">{{ link.name }}</a>
-      </RouterLink>
-    </nav>
+    <div class="flex flex-wrap items-center gap-2">
+      <nav aria-label="申请方式" class="flex flex-wrap gap-1 rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs sm:w-fit">
+        <RouterLink
+          v-for="link in modeLinks"
+          :key="link.to"
+          :to="link.to"
+          custom
+          v-slot="{ href, navigate }"
+        >
+          <a :href="href" :aria-current="currentModeLink === link.to ? 'page' : undefined"
+             class="inline-flex min-h-9 items-center justify-center rounded-lg px-3 font-medium"
+             :class="currentModeLink === link.to ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300' : 'text-nexus-muted hover:bg-nexus-elevated'"
+             @click="navigate">{{ link.name }}</a>
+        </RouterLink>
+      </nav>
+      <span role="status" aria-label="本次申请运行模式" class="text-xs text-nexus-muted">
+        {{ requestMode === "live" ? "真实云端申请" : requestMode === "simulation" ? "演练申请" : "尚未确认申请模式" }}
+      </span>
+    </div>
     <!-- 来源页预填提示横幅 -->
     <div
       v-if="draftSourceBanner"

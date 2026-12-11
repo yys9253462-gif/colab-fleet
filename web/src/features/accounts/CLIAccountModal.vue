@@ -37,6 +37,8 @@ const authUrl = ref("");
 const authCode = ref("");
 const busy = ref(false);
 const restarting = ref(false);
+const waitingForLink = ref(false);
+const closeLocked = computed(() => busy.value && !waitingForLink.value);
 const feedback = ref("");
 const feedbackTone = ref<"info" | "warn">("warn");
 const statusError = ref("");
@@ -44,6 +46,29 @@ const showTerminalFallback = ref(false);
 
 let expiryTimer: number | undefined;
 let request: AbortController | undefined;
+
+function finishRequest(controller: AbortController): void {
+  if (request !== controller) return;
+  request = undefined;
+  busy.value = false;
+  restarting.value = false;
+  waitingForLink.value = false;
+}
+
+function stopWaiting(): void {
+  const controller = request;
+  if (!controller) return;
+  controller.abort();
+  finishRequest(controller);
+}
+
+function changeOpen(open: boolean): void {
+  if (!open) {
+    if (closeLocked.value) return;
+    stopWaiting();
+  }
+  emit("update:open", open);
+}
 
 // 严格二次校验谷歌官方开放授权链接，防止非官方域名被渲染为可点击外链。
 function officialCLIAuthLink(raw: unknown): string | undefined {
@@ -185,6 +210,7 @@ async function resumeActiveLink(envId: string): Promise<void> {
   if (busy.value || restarting.value) return;
   const login = currentLoginMarker();
   busy.value = true;
+  waitingForLink.value = true;
   const controller = new AbortController();
   request = controller;
   try {
@@ -197,12 +223,12 @@ async function resumeActiveLink(envId: string): Promise<void> {
     }
     setMessage(err instanceof Error ? err.message : "暂时未能恢复官方授权链接，请点击重新生成。");
   } finally {
-    busy.value = false;
+    finishRequest(controller);
   }
 }
 
 function closeForLoginChange(): void {
-  request?.abort();
+  stopWaiting();
   clearEnvironment();
   alias.value = "";
   setMessage("");
@@ -236,44 +262,37 @@ async function handleRegenerateLink(): Promise<void> {
     }
     setMessage(err instanceof Error ? err.message : "重新生成授权链接失败，请重试。");
   } finally {
-    restarting.value = false;
+    finishRequest(controller);
   }
 }
 
-async function handleResetFlow(): Promise<void> {
+async function releaseWebLogin(action: "reset" | "terminal"): Promise<void> {
   const pending = environment.value;
-  if (busy.value || restarting.value) return;
+  if (!pending || busy.value || restarting.value) return;
+  const login = currentLoginMarker();
+  const controller = new AbortController();
+  request = controller;
   busy.value = true;
   setMessage("");
   try {
-    if (pending) {
-      await apiFetch<WebLoginCancel>(
-        `/api/accounts/cli/environments/${encodeURIComponent(pending.environment_id)}/login`,
-        { method: "DELETE" }
-      ).catch(() => undefined);
+    const result = await apiFetch<WebLoginCancel>(
+      `/api/accounts/cli/environments/${encodeURIComponent(pending.environment_id)}/login`,
+      { method: "DELETE", signal: controller.signal }
+    );
+    if (controller.signal.aborted || currentLoginMarker() !== login || environment.value?.environment_id !== pending.environment_id) return;
+    if (!result.ok) throw new Error(result.message || "暂未确认释放网页授权，请重试。");
+    if (action === "reset") {
       clearEnvironment(pending.environment_id);
     } else {
-      clearEnvironment();
+      authUrl.value = "";
+      authCode.value = "";
+      setMessage("已释放网页托管链接，您现在可以直接在服务器终端运行上方命令完成登录。", "info");
     }
+  } catch (err) {
+    if (controller.signal.aborted || currentLoginMarker() !== login || environment.value?.environment_id !== pending.environment_id) return;
+    setMessage(err instanceof Error ? err.message : "暂未确认释放网页授权，请重试。");
   } finally {
-    busy.value = false;
-  }
-}
-
-async function handleSwitchToTerminalFallback(): Promise<void> {
-  const pending = environment.value;
-  if (!pending || busy.value || restarting.value) return;
-  busy.value = true;
-  try {
-    await apiFetch<WebLoginCancel>(
-      `/api/accounts/cli/environments/${encodeURIComponent(pending.environment_id)}/login`,
-      { method: "DELETE" }
-    ).catch(() => undefined);
-    authUrl.value = "";
-    authCode.value = "";
-    setMessage("已释放网页托管链接，您现在可以直接在服务器终端运行上方命令完成登录。", "info");
-  } finally {
-    busy.value = false;
+    finishRequest(controller);
   }
 }
 
@@ -307,7 +326,7 @@ async function handleManualComplete(): Promise<void> {
     }
     setMessage(err instanceof Error ? err.message : "核验失败，请重试。");
   } finally {
-    busy.value = false;
+    finishRequest(controller);
   }
 }
 
@@ -331,6 +350,7 @@ async function submit(): Promise<void> {
   }
 
   busy.value = true;
+  waitingForLink.value = !pending;
   const controller = new AbortController();
   request = controller;
   setMessage("");
@@ -387,8 +407,10 @@ async function submit(): Promise<void> {
       } else {
         // 核对后端会话是否已结束（例如谷歌拒绝该授权码），若已回到 pending 则清空失效链接提示一键重生成。
         const st = await apiFetch<Status>(
-          `/api/accounts/cli/environments/${encodeURIComponent(pending.environment_id)}/status`
+          `/api/accounts/cli/environments/${encodeURIComponent(pending.environment_id)}/status`,
+          { signal: controller.signal }
         ).catch(() => null);
+        if (controller.signal.aborted || currentLoginMarker() !== login || environment.value?.environment_id !== pending.environment_id) return;
         if (st && st.status === "pending") {
           authUrl.value = "";
         }
@@ -396,13 +418,13 @@ async function submit(): Promise<void> {
     }
     setMessage(err instanceof Error ? err.message : "请求失败，请重试。");
   } finally {
-    busy.value = false;
+    finishRequest(controller);
   }
 }
 
 const primaryButtonLabel = computed(() => {
   if (busy.value) {
-    return environment.value ? "正在提交并核验…" : "正在生成官方链接…";
+    return waitingForLink.value ? "正在生成官方链接…" : "正在提交并核验…";
   }
   if (!environment.value) return "获取谷歌官方授权链接";
   if (!safeAuthUrl.value) return "重新生成官方授权链接";
@@ -416,7 +438,7 @@ const primaryButtonDisabled = computed(() => {
   return !authCode.value.trim();
 });
 
-watch(() => props.open, open => { if (open) restore(); }, { immediate: true });
+watch(() => props.open, open => { if (open) restore(); else stopWaiting(); }, { immediate: true });
 watch([() => props.open, () => environment.value?.environment_id], ([open, id], _, onCleanup) => {
   if (!open || !id) return;
   const pendingId = id;
@@ -483,7 +505,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  request?.abort();
+  stopWaiting();
   window.removeEventListener(loginChangedEvent, closeForLoginChange);
   window.removeEventListener("storage", syncPending);
   window.clearTimeout(expiryTimer);
@@ -491,7 +513,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <ModalDialog :open="open" title="Colab CLI 原生授权" :busy="busy || restarting" size="md" @update:open="emit('update:open', $event)">
+  <ModalDialog :open="open" title="Colab CLI 原生授权" :busy="closeLocked" size="md" @update:open="changeOpen">
     <template #icon><KeyRound class="h-4 w-4 text-sky-600" aria-hidden="true" /></template>
 
     <form id="colab-cli-account" class="space-y-4 text-xs" @submit.prevent="submit">
@@ -546,7 +568,7 @@ onBeforeUnmount(() => {
             type="button"
             class="nexus-btn-secondary px-2.5 py-1 text-[11px]"
             :disabled="busy || restarting"
-            @click="handleResetFlow"
+            @click="releaseWebLogin('reset')"
           >
             <RotateCcw class="h-3 w-3" aria-hidden="true" />
             换个别名
@@ -641,7 +663,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="nexus-btn-secondary py-1 text-[11px]"
                   :disabled="busy || restarting"
-                  @click="handleSwitchToTerminalFallback"
+                  @click="releaseWebLogin('terminal')"
                 >
                   释放网页链接
                 </button>
@@ -674,7 +696,7 @@ onBeforeUnmount(() => {
     </form>
 
     <template #footer>
-      <button type="button" class="nexus-btn-secondary" :disabled="busy || restarting" @click="emit('update:open', false)">
+      <button type="button" class="nexus-btn-secondary" :disabled="closeLocked" @click="changeOpen(false)">
         关闭
       </button>
       <button type="submit" form="colab-cli-account" class="nexus-btn-primary" :disabled="primaryButtonDisabled">
