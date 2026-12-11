@@ -149,16 +149,10 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 	if req.DialContext != nil && !req.IsDirect {
 		dialFn = colab.DialContextFunc(req.DialContext)
 	}
-	var lastTimeoutErr error
 	for _, accel := range expandAcceleratorPriority(req.GPUPriority) {
 		name := "nexus-" + uuid.NewString()
 		session, err := cli.AllocateViaProxy(ctx, name, accel, false, dialFn)
 		if errors.Is(err, colab.ErrNoCapacity) {
-			continue
-		}
-		if errors.Is(err, colab.ErrCLIAllocationTimeout) {
-			// 谷歌机房分配慢/无库存等待超时（代理桥正常）：绝不包装为 ProxyRouteError，严防冤杀健康代理，继续试后续档位。
-			lastTimeoutErr = err
 			continue
 		}
 		if errors.Is(err, colab.ErrCLIProxyFailed) || (dialFn != nil && errors.Is(err, colab.ErrGeoRestricted)) {
@@ -182,9 +176,6 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 			DiskTotalGB: spec.DiskGB, CUPerHour: spec.CUPerHour, Mode: string(core.ModeLive),
 			CLISessionName: session.Name, ColabEndpoint: session.Endpoint, AllocatedRegion: req.RegionLabel,
 		}, nil
-	}
-	if lastTimeoutErr != nil {
-		return nil, lastTimeoutErr
 	}
 	return nil, colab.ErrNoCapacity
 }

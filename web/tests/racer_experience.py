@@ -74,6 +74,32 @@ def stop_simulated_winner(api, headers, task):
 
 
 class RacerBrowserTest(unittest.TestCase):
+    def test_native_cli_region_limit_explains_sequential_requests(self):
+        for width in (1440, 390):
+            with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):
+                owner = add_account(api, headers, "cli-owner")
+                imported = api.post("/api/proxies/subscriptions", headers=headers, data={
+                    "name": "演练出口", "auto_test": False,
+                    "raw_content": "proxies:\n  - {name: '日本测试', type: socks5, server: 93.184.216.34, port: 1080}",
+                })
+                self.assertTrue(imported.ok)
+                view = api.get("/api/accounts", headers=headers).json()
+                view["mode"] = "live"
+                view["items"][0].update(cli_managed=True, cli_web_oauth=False)
+                context = login(browser, width, origin, password)
+                try:
+                    page = context.new_page()
+                    page.route("**/api/accounts", lambda route: route.fulfill(json=view))
+                    page.goto(origin + "/#/racer?account=" + owner)
+                    expect(page.get_by_text("每号每轮出口数", exact=True)).to_be_visible()
+                    expect(page.get_by_text("同一 CLI 账号按顺序尝试出口", exact=False)).to_be_visible()
+                    limit = page.get_by_title("每个账号每轮最多尝试 2 个出口")
+                    limit.click()
+                    expect(limit).to_have_attribute("aria-pressed", "true")
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                finally:
+                    context.close()
+
     def test_accounts_with_cards_cannot_race_until_released(self):
         for width in (1440, 390):
             with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):

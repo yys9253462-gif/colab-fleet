@@ -116,8 +116,12 @@ func (c *failingEarlyConn) Close() error {
 	}
 	return nil
 }
-func (c *failingEarlyConn) LocalAddr() net.Addr                { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
-func (c *failingEarlyConn) RemoteAddr() net.Addr               { return &net.TCPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 443} }
+func (c *failingEarlyConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+}
+func (c *failingEarlyConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 443}
+}
 func (c *failingEarlyConn) SetDeadline(_ time.Time) error      { return nil }
 func (c *failingEarlyConn) SetReadDeadline(_ time.Time) error  { return nil }
 func (c *failingEarlyConn) SetWriteDeadline(_ time.Time) error { return nil }
@@ -158,7 +162,7 @@ func TestR5AllocationTimeoutNotMisclassifiedAsProxyFailure(t *testing.T) {
 		return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dCtx, "tcp", slowGoogleLn.Addr().String())
 	}
 
-	// 强断言：代理健康、谷歌分配等待超时必须返回 ErrCLIAllocationTimeout，绝不可返回 ErrCLIProxyFailed 冤杀熔断健康代理！
+	// 请求已发出且未获分配回执，即使清单暂时为空也保留待核对状态，避免轮换卡型时再次申请。
 	_, err = p.AllocateViaProxy(ctx, "alloc-timeout", "G4", false, goodDial)
 	if err == nil {
 		t.Fatal("预期返回分配等待超时错误，实际为 nil")
@@ -166,10 +170,10 @@ func TestR5AllocationTimeoutNotMisclassifiedAsProxyFailure(t *testing.T) {
 	if errors.Is(err, ErrCLIProxyFailed) {
 		t.Fatalf("代理桥正常时的谷歌分配超时绝不可归类为 ErrCLIProxyFailed（会误杀熔断健康代理），实际: %v", err)
 	}
-	if !errors.Is(err, ErrCLIAllocationTimeout) {
-		t.Fatalf("应归类为 ErrCLIAllocationTimeout，实际: %v", err)
+	if !errors.Is(err, ErrRuntimeCleanupUnconfirmed) || errors.Is(err, ErrCLIAllocationTimeout) {
+		t.Fatalf("发出申请后发生读超时，空清单不能证明云端未分配：%v", err)
 	}
-	if !strings.Contains(err.Error(), "谷歌机房分配 G4 等待超时") || !strings.Contains(err.Error(), "代理通道正常") {
+	if !strings.Contains(err.Error(), "等待分配回执超时") || !strings.Contains(err.Error(), "alloc-timeout") {
 		t.Fatalf("中文提示不清晰: %v", err)
 	}
 }

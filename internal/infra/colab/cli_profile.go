@@ -84,7 +84,9 @@ var (
 	cliBalance         = regexp.MustCompile(`(?m)^Current balance:\s*([0-9]+(?:\.[0-9]+)?) compute units[ \t]*$`)
 	cliRate            = regexp.MustCompile(`(?m)^Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr[ \t]*$`)
 	cliCount           = regexp.MustCompile(`(?m)^Active assignments:\s*(\d+)[ \t]*$`)
+	cliAssignHTTPError = regexp.MustCompile(`(?m)^(?:colab_cli\.client\.)?ColabRequestError:\s+Failed to issue request (?:GET|POST)\s+https://colab\.research\.google\.com/tun/m/assign(?:\?[a-zA-Z0-9%_=&.\s+-]*)?:\s*(?i:(Too\s+Many\s+Requests|Unauthorized|Forbidden))(?:[ \t]*\(|[ \t]*\r?$)`)
 	errCLIReply        = errors.New("官方 Colab CLI 未返回可核对的结果")
+	errCLINotStarted   = errors.New("未能启动官方 Colab CLI 进程")
 	errCLISessionReply = fmt.Errorf("%w：无法确认会话列表，请稍后重试", errCLIReply)
 	errCLIWrongSession = errors.New("该 CLI 环境中的会话名称与目标云端实例不匹配")
 )
@@ -289,6 +291,33 @@ func (p *CLIProfile) run(ctx context.Context, args ...string) (string, error) {
 	return p.runWithEnv(ctx, nil, args...)
 }
 
+// 官方 0.8.1 的 new 将申请回执写入 stderr。stdout 可能包含更新检查和公告。
+func cliAllocationReply(stderr string) error {
+	for _, line := range strings.Split(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "[colab] Backend returned HTTP 503 while allocating "):
+			return ErrNoCapacity
+		case strings.HasPrefix(line, "[colab] Backend returned HTTP 502 while allocating "):
+			return &APIError{StatusCode: 502, Message: "上游网关返回 HTTP 502"}
+		case strings.HasPrefix(line, "[colab] Backend returned HTTP 504 while allocating "):
+			return &APIError{StatusCode: 504, Message: "上游网关返回 HTTP 504"}
+		case strings.HasPrefix(line, "[colab] Allocation refused (precondition failed)."):
+			return ErrTooManyAssignments
+		case strings.HasPrefix(line, "[colab] Backend rejected accelerator '"):
+			return ErrAcceleratorRejected
+		}
+	}
+	// 401/403/429 由官方 CLI 以 ColabRequestError 抛出，必须核实方法、端点和原因。
+	if match := cliAssignHTTPError.FindStringSubmatch(stderr); match != nil {
+		if strings.EqualFold(strings.Join(strings.Fields(match[1]), " "), "Too Many Requests") {
+			return ErrRateLimit
+		}
+		return ErrAuth
+	}
+	return nil
+}
+
 func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...string) (string, error) {
 	outerTimeout := max(75*time.Second, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 	check, cancel := context.WithTimeout(ctx, outerTimeout)
@@ -297,6 +326,18 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 	var out, diag cliOutput
 	cmd.Stdout, cmd.Stderr = &out, &diag
 	err := cmd.Run()
+	allocating := len(args) > 0 && args[0] == "new"
+	if err != nil && allocating {
+		if reply := cliAllocationReply(diag.String()); reply != nil {
+			return "", reply
+		}
+	}
+	if err != nil && cmd.Process == nil {
+		if check.Err() != nil {
+			return "", fmt.Errorf("%w：%w", errCLINotStarted, check.Err())
+		}
+		return "", fmt.Errorf("%w：请检查安装路径和执行权限", errCLINotStarted)
+	}
 	if check.Err() != nil {
 		return "", check.Err()
 	}
@@ -333,22 +374,19 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 			strings.Contains(line, "connection aborted") ||
 			strings.Contains(line, "failed to establish a new connection")):
 			return "", wrapProxyErr()
-		case strings.Contains(line, "authorization code"), strings.Contains(line, "http 401"), strings.Contains(line, "http 403"), strings.Contains(line, "unauthorized"), strings.Contains(line, "forbidden"):
+		case !allocating && (strings.Contains(line, "authorization code") || strings.Contains(line, "http 401") || strings.Contains(line, "http 403") || strings.Contains(line, "unauthorized") || strings.Contains(line, "forbidden")):
 			return "", ErrAuth
-		case strings.Contains(line, "http 502"), strings.Contains(line, "502 bad gateway"):
+		case !allocating && (strings.Contains(line, "http 502") || strings.Contains(line, "502 bad gateway")):
 			return "", &APIError{StatusCode: 502, Message: "上游网关返回 HTTP 502"}
-		case strings.Contains(line, "http 504"), strings.Contains(line, "504 gateway timeout"):
+		case !allocating && (strings.Contains(line, "http 504") || strings.Contains(line, "504 gateway timeout")):
 			return "", &APIError{StatusCode: 504, Message: "上游网关返回 HTTP 504"}
-		case strings.Contains(line, "http 503"),
-			strings.Contains(line, "503 service unavailable"), strings.Contains(line, "no capacity"):
+		case !allocating && (strings.Contains(line, "http 503") || strings.Contains(line, "503 service unavailable") || strings.Contains(line, "no capacity")):
 			return "", ErrNoCapacity
-		case strings.Contains(line, "http 429"), strings.Contains(line, "429 too many requests"):
+		case !allocating && (strings.Contains(line, "http 429") || strings.Contains(line, "429 too many requests")):
 			return "", ErrRateLimit
-		case strings.Contains(line, "http 412"), strings.Contains(line, "precondition failed"),
-			strings.Contains(line, "too many active sessions"), strings.Contains(line, "allocation refused"):
+		case !allocating && (strings.Contains(line, "http 412") || strings.Contains(line, "precondition failed") || strings.Contains(line, "too many active sessions") || strings.Contains(line, "allocation refused")):
 			return "", ErrTooManyAssignments
-		case strings.Contains(line, "http 400"), strings.Contains(line, "400 bad request"),
-			strings.Contains(line, "backend rejected accelerator"), strings.Contains(line, "not have quota or entitlement"):
+		case !allocating && (strings.Contains(line, "http 400") || strings.Contains(line, "400 bad request") || strings.Contains(line, "backend rejected accelerator") || strings.Contains(line, "not have quota or entitlement")):
 			return "", ErrAcceleratorRejected
 		default:
 			if summary != "" {
@@ -519,7 +557,21 @@ func (p *CLIProfile) localSession(name string) (*CLIListedSession, bool) {
 var cliEndpointValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{2,200}$`)
 
 func parseCLISessions(output string) ([]CLIListedSession, error) {
-	output = strings.TrimSpace(output)
+	output = strings.TrimSpace(strings.ReplaceAll(output, "\r\n", "\n"))
+	// 上游 0.8.1 的全局检查会在 sessions 的 stdout 前输出一段或两段公告。
+	// 仅跳过以空行收尾、且每行都有官方前缀的完整公告；后续清单仍须逐行通过。
+	for strings.HasPrefix(output, "[colab] A new version of Colab CLI is available: ") || strings.HasPrefix(output, "[colab] Notice: ") {
+		block, rest, ok := strings.Cut(output, "\n\n")
+		if !ok {
+			return nil, errCLISessionReply
+		}
+		for line := range strings.SplitSeq(block, "\n") {
+			if !strings.HasPrefix(line, "[colab] ") {
+				return nil, errCLISessionReply
+			}
+		}
+		output = strings.TrimLeft(rest, "\n")
+	}
 	// CLI 0.8.1 清理本地别名时在清单前输出这一行。清单本身仍须完整通过校验。
 	if first, rest, ok := strings.Cut(output, "\n"); ok && cliPrunedSessions.MatchString(strings.TrimSuffix(first, "\r")) {
 		output = rest
@@ -552,10 +604,40 @@ func (p *CLIProfile) Allocate(ctx context.Context, name, accelerator string, hig
 
 func unconfirmedCLIAllocation(name string, attemptErr error, detail string) error {
 	var gateway *APIError
-	if errors.As(attemptErr, &gateway) {
-		detail = fmt.Sprintf("上游网关返回 HTTP %d；%s", gateway.StatusCode, detail)
+	var cause string
+	switch {
+	case errors.As(attemptErr, &gateway):
+		cause = fmt.Sprintf("上游网关返回 HTTP %d", gateway.StatusCode)
+	case errors.Is(attemptErr, ErrCLIAllocationTimeout), errors.Is(attemptErr, context.DeadlineExceeded):
+		cause = "等待分配回执超时"
+	case errors.Is(attemptErr, ErrCLIProxyFailed):
+		cause = "代理连接中断，未收到分配回执"
+	case errors.Is(attemptErr, context.Canceled):
+		cause = "等待分配回执时申请被取消"
+	default:
+		cause = "CLI 未返回可确认的分配回执"
 	}
-	return fmt.Errorf("%w；%s，请核对本次 CLI 会话 %s", ErrRuntimeCleanupUnconfirmed, detail, name)
+	return fmt.Errorf("%w；%s；%s，请核对本次 CLI 会话 %s", ErrRuntimeCleanupUnconfirmed, cause, detail, name)
+}
+
+func cliInventoryOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "云端清单暂未列出本次会话"
+	case errors.Is(err, errCLISessionReply):
+		return "未能识别云端会话清单格式"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "查询云端会话清单超时"
+	case errors.Is(err, ErrAuth):
+		return "查询云端会话清单时认证失败"
+	default:
+		return "查询云端会话清单失败"
+	}
+}
+
+func cliAllocationRejected(err error) bool {
+	return errors.Is(err, ErrNoCapacity) || errors.Is(err, ErrRateLimit) || errors.Is(err, ErrAuth) ||
+		errors.Is(err, ErrAcceleratorRejected) || errors.Is(err, ErrTooManyAssignments)
 }
 
 // AllocateViaProxy 通过官方命令行申请显卡；当传入区域代理拨号函数 dialFn 时，自动拉起短命本机回环代理桥
@@ -594,6 +676,9 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 			args = append(args, "--high-mem")
 		}
 		_, attemptErr := p.run(ctx, args...)
+		if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
+			return nil, attemptErr
+		}
 		// A deadline during new does not prove the provider rejected the allocation.
 		// Inspect the same profile once even when the request's caller disconnected.
 		reconcile, done := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
@@ -609,14 +694,11 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 					unattributed = true
 				}
 			}
-			if !unattributed && (errors.Is(attemptErr, ErrNoCapacity) || errors.Is(attemptErr, ErrCLIAllocationTimeout) || errors.Is(attemptErr, ErrAuth) || errors.Is(attemptErr, ErrRateLimit) || errors.Is(attemptErr, ErrAcceleratorRejected) || errors.Is(attemptErr, ErrTooManyAssignments)) {
-				if errors.Is(attemptErr, ErrCLIAllocationTimeout) {
-					return nil, fmt.Errorf("%w：谷歌机房分配 %s 等待超时（%d 秒）", ErrCLIAllocationTimeout, accelerator, cliRequestTimeoutSeconds())
-				}
-				return nil, attemptErr
+			if unattributed {
+				return nil, unconfirmedCLIAllocation(name, attemptErr, "云端存在无法归属的实例")
 			}
 		}
-		return nil, unconfirmedCLIAllocation(name, attemptErr, "会话清单未能确认本次申请")
+		return nil, unconfirmedCLIAllocation(name, attemptErr, cliInventoryOutcome(err))
 	}
 
 	// 多区域代理并发模式：为本路探测拉起独立本机回环临时代理桥，用完立即关闭。
@@ -643,28 +725,23 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 	_, attemptErr := p.runWithEnv(ctx, proxyEnv, args...)
 	// 先关闭并等待全部转发协程，确保判断涵盖本次 CLI 的所有连接。
 	_ = bridge.Close()
-	if dialErr := bridge.LastDialError(); dialErr != nil && attemptErr != nil {
-		// 仅当本地代理桥确实录到拨号、懒握手或 403/407 故障时，才归类为代理故障并附真实底层错因。
-		attemptErr = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
-		if !bridge.connectedUpstream.Load() {
-			// 本次代理桥从未连接上游，没有云端申请需要核对。
-			return nil, attemptErr
-		}
-	} else if errors.Is(attemptErr, ErrCLIAllocationTimeout) {
-		// 代理桥无任何错误且官方 CLI 返回分配读超时：请求已送达谷歌机房，绝不误判为代理故障。
-		attemptErr = fmt.Errorf("%w：谷歌机房分配 %s 等待超时（%d 秒），代理通道正常", ErrCLIAllocationTimeout, accelerator, cliRequestTimeoutSeconds())
+	if errors.Is(attemptErr, errCLINotStarted) {
+		return nil, attemptErr
 	}
-
-	// 官方 CLI 只有在谷歌返回分配成功后才把会话写入本地 sessions.json（含运行时端点）。
-	// 先直接读本地记录：多区域并发时，同一环境的其他探测路会在这一刻排队做远程核对，
-	// 成功路若也去排队，20 秒内拿不到锁就会被误判为"无法确认"，已抢到的卡既不登记也不释放。
 	if local, ok := p.localSession(name); ok {
 		return local, nil
 	}
-	// 谷歌明确拒绝（503/400/412/429/鉴权失败）时 CLI 不会写入会话，云端也不会有新实例，无需再排队远程核对。
-	if errors.Is(attemptErr, ErrNoCapacity) || errors.Is(attemptErr, ErrAuth) || errors.Is(attemptErr, ErrRateLimit) ||
-		errors.Is(attemptErr, ErrAcceleratorRejected) || errors.Is(attemptErr, ErrTooManyAssignments) {
+	if cliAllocationRejected(attemptErr) {
 		return nil, attemptErr
+	}
+	var gateway *APIError
+	if dialErr := bridge.LastDialError(); dialErr != nil && attemptErr != nil && !errors.As(attemptErr, &gateway) {
+		// 仅当本地代理桥确实录到拨号、懒握手或 403/407 故障时，才归类为代理故障并附真实底层错因。
+		attemptErr = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
+		if !bridge.forwardedUpstream.Load() {
+			// 本次代理桥从未连接上游，没有云端申请需要核对。
+			return nil, attemptErr
+		}
 	}
 
 	// 超时、代理中断或未知错误时，请求可能已在谷歌侧建出实例：持锁做一次远程核对，以便上层立刻补释防双扣费。
@@ -687,21 +764,10 @@ func (p *CLIProfile) AllocateViaProxy(ctx context.Context, name, accelerator str
 			if unattributed {
 				return nil, unconfirmedCLIAllocation(name, attemptErr, "云端存在无法归属的实例")
 			}
-			if errors.Is(attemptErr, ErrCLIProxyFailed) ||
-				errors.Is(attemptErr, ErrCLIAllocationTimeout) ||
-				errors.Is(attemptErr, ErrNoCapacity) ||
-				errors.Is(attemptErr, ErrAuth) ||
-				errors.Is(attemptErr, ErrRateLimit) ||
-				errors.Is(attemptErr, ErrAcceleratorRejected) ||
-				errors.Is(attemptErr, ErrTooManyAssignments) {
-				return nil, attemptErr
-			}
-			if errors.Is(attemptErr, context.Canceled) {
-				return nil, context.Canceled
-			}
 		}
+		return nil, unconfirmedCLIAllocation(name, attemptErr, cliInventoryOutcome(listErr))
 	}
-	return nil, unconfirmedCLIAllocation(name, attemptErr, "会话清单未能确认本次申请")
+	return nil, unconfirmedCLIAllocation(name, attemptErr, "未能取得账号锁以查询会话清单")
 }
 
 func cliOwner(rows []CLIListedSession, name, endpoint string) (bool, error) {

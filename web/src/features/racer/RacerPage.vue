@@ -482,6 +482,8 @@ const skippedAccountCount = computed(() =>
   form.accountIds === null ? 0 : form.accountIds.length - participating.value.length
 );
 const participatingHealthy = computed(() => participating.value.filter((acc) => acc.status === "active"));
+const hasNativeCLI = computed(() => accountsQuery.data.value?.mode === "live" &&
+  participating.value.some((acc) => acc.cli_managed && !acc.cli_web_oauth));
 
 const totalComputeCu = computed(() => participatingHealthy.value.reduce(
   (sum, acc) => sum + (acc.cu_balance_reported === false ? 0 : acc.cu_balance),
@@ -1113,6 +1115,7 @@ function deployWonTask(task: RacerTaskOut): void {
             <RacerRegionPicker
               v-else
               :regions="regions"
+              :has-native-cli="hasNativeCLI"
               :input-error="regionInputError"
               :multi-region-enabled="form.multiRegionEnabled"
               :region-codes="form.regionCodes"

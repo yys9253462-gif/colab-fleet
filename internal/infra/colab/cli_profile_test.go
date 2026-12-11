@@ -97,6 +97,13 @@ func runProfileCLIFixture(args []string) int {
 		if len(args) < 7 || args[3] != "-s" || args[5] != "--gpu" {
 			return 2
 		}
+		if report, readErr := os.ReadFile(filepath.Join(dir, "fixture-assign-stderr")); readErr == nil {
+			fmt.Fprintln(os.Stderr, string(report))
+			if args[4] == "late-exit" {
+				time.Sleep(10 * time.Second)
+			}
+			return 1
+		}
 		if strings.HasPrefix(args[4], "gateway-") {
 			parts := strings.Split(args[4], "-")
 			if len(parts) != 3 {
@@ -112,8 +119,16 @@ func runProfileCLIFixture(args []string) int {
 			return 1
 		}
 		switch args[4] {
+		case "update-and-reject":
+			// 上游 CLI 在 new 之前会检查非 Google 更新地址；分配回执来自单独的请求。
+			runProfileCLIR5ProxyFixture("blocked-host", args[6])
+			fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating G4. wait and retry.")
+			return 1
+		case "unrelated-503":
+			fmt.Fprintln(os.Stderr, "Could not check notices: HTTP 503 Service Unavailable")
+			return 1
 		case "capacity":
-			fmt.Fprintln(os.Stderr, "HTTP 503 Service Unavailable")
+			fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating G4. wait and retry.")
 			return 1
 		case "capacity081":
 			if os.Getenv("COLAB_CLI_ASSIGN_RETRIES") != "0" || os.Getenv("COLAB_CLI_RETRY_BACKOFF") != "0" {

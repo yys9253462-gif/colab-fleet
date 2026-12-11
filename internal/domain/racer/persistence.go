@@ -305,9 +305,9 @@ func (s *Service) loadEligibleAccounts(
 
 	for rows.Next() {
 		var a candidateAccount
-		var balanceReported, publicGrant bool
+		var balanceReported, managedCLI, publicGrant bool
 		var occupiedGPUs int
-		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &a.managedCLI, &publicGrant, &occupiedGPUs); scanErr != nil {
+		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &managedCLI, &publicGrant, &occupiedGPUs); scanErr != nil {
 			return nil, skipped, scanErr
 		}
 		if len(filterSet) > 0 {
@@ -332,7 +332,7 @@ func (s *Service) loadEligibleAccounts(
 		if balanceReported && a.cuBalance <= 0 {
 			continue
 		}
-		if !balanceReported && !a.managedCLI && !publicGrant {
+		if !balanceReported && !managedCLI && !publicGrant {
 			continue
 		}
 		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {
@@ -341,6 +341,7 @@ func (s *Service) loadEligibleAccounts(
 			emit("account_cooldown_skip", fmt.Sprintf("账号「%s」处于限流冷却期，已自动跳过", a.alias), a.id, "", "", attempt)
 			continue
 		}
+		a.nativeCLI = managedCLI && !publicGrant
 		eligible = append(eligible, a)
 	}
 	return eligible, skipped, rows.Err()

@@ -74,6 +74,11 @@ func runAppCLIFixture(args []string) int {
 		}
 		modeBytes, _ := os.ReadFile(filepath.Join(dir, "fixture-new-mode"))
 		switch strings.TrimSpace(string(modeBytes)) {
+		case "timeout-first":
+			if args[6] == "G4" {
+				fmt.Fprintln(os.Stderr, "[colab] Allocation request for G4 GPU timed out (timeout=45). Run colab sessions to check.")
+				return 1
+			}
 		case "ratelimit":
 			fmt.Fprintln(os.Stderr, "[colab] Allocation refused (precondition failed). This can mean too many active sessions.")
 			return 1
@@ -272,6 +277,27 @@ func TestR1CLIRuntimeFullCoverageCacheAndEviction(t *testing.T) {
 	}
 	if !canOpenColabTunnel(colab.TunnelConnectOptions{CLIProfile: cli1}) {
 		t.Fatal("带 CLIProfile 的参数 canOpenColabTunnel 应返 true")
+	}
+}
+
+func TestCLITimeoutDoesNotStartSecondGPU(t *testing.T) {
+	dir := t.TempDir()
+	for name, value := range map[string]string{"fixture-new-mode": "timeout-first", "fixture-sessions": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile, err := colab.NewCLIProfile(bin, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := allocateCLI(t.Context(), profile, racer.AllocateRequest{GPUPriority: []string{"G4-Blackwell-96GB", "L4-24GB"}})
+	if result != nil || !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+		t.Fatalf("首选 G4 未收到回执时应停止申请，实际中签=%t，错误=%v", result != nil, err)
 	}
 }
 

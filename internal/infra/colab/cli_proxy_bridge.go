@@ -33,7 +33,7 @@ type cliProxyBridge struct {
 	expectedAuth      string
 	dial              DialContextFunc
 	allowTestTarget   bool
-	connectedUpstream atomic.Bool
+	forwardedUpstream atomic.Bool
 
 	mu          sync.Mutex
 	closed      bool
@@ -264,7 +264,6 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 			return
 		}
-		b.connectedUpstream.Store(true)
 		if !b.trackConn(upstream) {
 			_ = upstream.Close()
 			return
@@ -313,10 +312,9 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 			c, dErr := b.dial(ctx, network, target)
 			if dErr != nil {
 				b.recordDialError(dErr)
-			} else {
-				b.connectedUpstream.Store(true)
+				return nil, dErr
 			}
-			return c, dErr
+			return upstreamDeliveryConn{Conn: c, forwarded: &b.forwardedUpstream}, nil
 		},
 		DisableCompression:    true,
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -331,6 +329,20 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 	}
 	defer resp.Body.Close()
 	_ = resp.Write(client)
+}
+
+// 懒握手拨号可能在首次写入时才失败。只要写出过字节，就不能仅凭本机连接错误排除云端收到申请。
+type upstreamDeliveryConn struct {
+	net.Conn
+	forwarded *atomic.Bool
+}
+
+func (c upstreamDeliveryConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.forwarded.Store(true)
+	}
+	return n, err
 }
 
 // writeErrorRecorder 包裹上游写入端，仅记录真实写往上游（如 sing-box 懒握手首包失败）产生的错误，
@@ -365,7 +377,7 @@ func (b *cliProxyBridge) pipeBiDirectional(client, upstream net.Conn, bufferedCl
 	}
 
 	go func() {
-		rec := &writeErrorRecorder{dst: upstream}
+		rec := &writeErrorRecorder{dst: upstreamDeliveryConn{Conn: upstream, forwarded: &b.forwardedUpstream}}
 		_, _ = io.Copy(rec, bufferedClient)
 		// 仅记录真实上游写错误（含 sing-box 懒握手失败），本地客户端读 RST 绝不误记为代理故障。
 		recordIfUpstreamBroken(rec.writeErr)

@@ -12,6 +12,7 @@ const props = withDefaults(
     regions: RegionItem[];
     inputError: string;
     multiRegionEnabled: boolean;
+    hasNativeCli: boolean;
     regionCodes: string[];
     includeDirectRegion: boolean;
     regionProbeConcurrency?: number;
@@ -122,7 +123,7 @@ function latencyDotClass(r: RegionItem): string {
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border/75 bg-nexus-surface/70 px-3 py-2">
           <span class="inline-flex items-center gap-1.5 text-[11px] font-medium text-nexus-text">
             <Gauge class="h-3.5 w-3.5 text-indigo-500" />
-            单号并发区域数
+            {{ props.hasNativeCli ? "每号每轮出口数" : "单号并发区域数" }}
           </span>
           <div class="inline-flex items-center gap-1.5 sm:gap-1">
             <button
@@ -136,13 +137,16 @@ function latencyDotClass(r: RegionItem): string {
                   ? 'border-blue-500/50 bg-gradient-to-b from-blue-600 to-indigo-600 text-white shadow-sm'
                   : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:border-blue-500/40 hover:text-nexus-text'
               "
-              :title="`单个账号同时探测 ${num} 个国家/区域`"
+              :title="props.hasNativeCli ? `每个账号每轮最多尝试 ${num} 个出口` : `单个账号同时探测 ${num} 个国家/区域`"
               @click="emit('update:regionProbeConcurrency', num)"
             >
               {{ num }}
             </button>
           </div>
         </div>
+        <p v-if="props.hasNativeCli" class="text-[11px] leading-relaxed text-nexus-muted">
+          同一 CLI 账号按顺序尝试出口，不同账号可同时申请。遇到待核对的回执，本次任务会暂停派发新申请。
+        </p>
       </template>
     </div>
 

@@ -15,6 +15,27 @@ type DispatchTarget struct {
 	Candidate *RegionCandidate
 }
 
+// 本轮地区选择和顺序不变。同一个原生 CLI 账号的出口共用会话文件，后续出口须等上一份明确回执。
+func initialRegionTargets(targets []DispatchTarget, live bool) ([]DispatchTarget, map[string][]DispatchTarget) {
+	if !live {
+		return targets, nil
+	}
+	initial := make([]DispatchTarget, 0, len(targets))
+	queued := make(map[string][]DispatchTarget)
+	for _, target := range targets {
+		if target.Account.nativeCLI {
+			id := target.Account.id
+			if rest, started := queued[id]; started {
+				queued[id] = append(rest, target)
+				continue
+			}
+			queued[id] = nil
+		}
+		initial = append(initial, target)
+	}
+	return initial, queued
+}
+
 // PlanRegionDispatch 严格执行「防本机直连挤占多区域」调度策略：
 // 第一优先用全部非直连国家代理槽位（按游标轮换错峰覆盖）填满 perAccConcurrency；
 // 第二优先仅在并发槽位仍有富余（或代理槽位耗尽）且存在直连槽位时，才补充派发本机直连。

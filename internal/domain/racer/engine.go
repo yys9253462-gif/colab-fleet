@@ -22,7 +22,7 @@ type candidateAccount struct {
 	status        string
 	cuBalance     float64
 	cooldownUntil string
-	managedCLI    bool
+	nativeCLI     bool
 }
 
 type probeOutcome struct {
@@ -226,10 +226,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 		}
 
-		routeSummaries := make([]string, 0, min(len(targets), 4))
-		for i, tg := range targets {
+		initial, queued := initialRegionTargets(targets, mode == string(core.ModeLive))
+		routeSummaries := make([]string, 0, min(len(initial), 4))
+		for i, tg := range initial {
 			if i >= 4 {
-				routeSummaries = append(routeSummaries, fmt.Sprintf("等共 %d 路", len(targets)))
+				routeSummaries = append(routeSummaries, fmt.Sprintf("等共 %d 路", len(initial)))
 				break
 			}
 			channel := "服务器直连"
@@ -238,15 +239,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			routeSummaries = append(routeSummaries, fmt.Sprintf("%s·%s", tg.Account.alias, channel))
 		}
-		emit("probe", fmt.Sprintf("第 %d 轮：同时派发 %d 路并发探测协程（%s → %s）", attempt, len(targets), strings.Join(routeSummaries, " / "), priorities[0]), "", "", "", attempt)
+		planNote := ""
+		if len(initial) < len(targets) {
+			planNote = fmt.Sprintf("；另有 %d 路等待同账号上一份申请结果", len(targets)-len(initial))
+		}
+		emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s → %s）%s", attempt, len(initial), strings.Join(routeSummaries, " / "), priorities[0], planNote), "", "", "", attempt)
 
 		roundCtx, roundCancel := context.WithCancel(taskCtx)
 		cancelPending = roundCancel
 		outcomeCh := make(chan probeOutcome, len(targets)*3+4)
 		var wg sync.WaitGroup
 		usedBySlotAcc := make(map[string]map[string]struct{})
-
+		remaining := 0
 		launchTarget := func(target DispatchTarget) {
+			remaining++
 			probedAccounts[target.Account.id] = true
 			if target.Slot != nil && target.Candidate != nil {
 				key := target.Account.id + "|" + target.Slot.RegionCode
@@ -287,12 +293,19 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}(target)
 		}
 
-		for _, tg := range targets {
+		launchNextCLIRegion := func(accountID string) {
+			pending := queued[accountID]
+			if len(pending) == 0 || roundCtx.Err() != nil || cleanupWarning != "" || failureReason != "" {
+				return
+			}
+			queued[accountID] = pending[1:]
+			launchTarget(pending[0])
+		}
+		for _, tg := range initial {
 			launchTarget(tg)
 		}
 
 		var qualified []winnerEntry
-		remaining := len(targets)
 		roundNoCapacity := make(map[string]bool) // 账号 -> 本轮是否全部为 503
 		roundAlias := make(map[string]string)
 		type allocationKey struct{ accountID, endpoint string }
@@ -362,7 +375,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 										regionLabel, out.target.Candidate.NodeName, backup.NodeName),
 									out.target.Account.id, "", regionLabel, attempt)
 								nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
-								remaining++
 								launchTarget(nextTarget)
 								continue
 							}
@@ -388,7 +400,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 									regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN("代理出口："+proxyErr.Error()), backup.NodeName),
 								out.target.Account.id, "", regionLabel, attempt)
 							nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
-							remaining++
 							launchTarget(nextTarget)
 							continue
 						}
@@ -401,11 +412,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」本轮连接失败（%s）：%s",
 						regionLabel, out.target.Candidate.NodeName, tripNote, FormatProbeErrorCN("代理出口："+proxyErr.Error())),
 						out.target.Account.id, "", regionLabel, attempt)
+					launchNextCLIRegion(out.target.Account.id)
 					continue
 				}
 				emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
 					out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
 					out.target.Account.id, "", regionLabel, attempt)
+				if isNoCapacityErr(out.err) {
+					launchNextCLIRegion(out.target.Account.id)
+				}
 				continue
 			}
 
@@ -446,6 +461,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				emit("downgrade_rejected",
 					fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason),
 					out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
+				launchNextCLIRegion(out.target.Account.id)
 				continue
 			}
 
