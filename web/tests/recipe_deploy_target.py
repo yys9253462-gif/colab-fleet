@@ -41,6 +41,15 @@ def open_kokoro(page):
     expect(page.get_by_role("dialog")).to_be_visible()
 
 
+def refresh_nodes(page, origin):
+    # 与用户离开再回到窗口相同，通过正常的过期查询刷新，不操作应用内部状态。
+    page.clock.install()
+    page.clock.fast_forward(65_000)
+    with page.expect_response(lambda r: r.url == origin + "/api/pool/nodes" and r.ok):
+        page.evaluate("window.dispatchEvent(new Event('visibilitychange'))")
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+
+
 class RecipeDeployTargetTest(unittest.TestCase):
     def test_explicit_target_survives_recommendation_and_refresh(self):
         for width in (1440, 390):
@@ -49,8 +58,6 @@ class RecipeDeployTargetTest(unittest.TestCase):
                 with self.subTest(width=width, case=case), simulation(BINARY) as (origin, password, browser, _, _, data):
                     with closing(sqlite3.connect(Path(data, "nexus_v2.db"))) as db, db:
                         seed_nodes(db)
-                        if case == "指定乙显存不足":
-                            db.execute("UPDATE pool_nodes SET vram_total_gb=0.25 WHERE id=?", (BETA,))
                         if case in ("自动参考卡已占满", "乙可混部"):
                             busy_node = ALPHA if case == "自动参考卡已占满" else BETA
                             busy_name = "甲演练卡" if busy_node == ALPHA else "乙演练卡"
@@ -66,7 +73,7 @@ class RecipeDeployTargetTest(unittest.TestCase):
                         context.close()
                     with closing(sqlite3.connect(Path(data, "nexus_v2.db"))) as db:
                         self.assertEqual(db.execute("SELECT COUNT(*) FROM recipe_deployments").fetchone()[0],
-                                         int(case == "乙可混部"), "浏览器提交不应真正创建部署")
+                                         int(case in ("自动参考卡已占满", "乙可混部")), "浏览器提交不应真正创建部署")
                 self.assertFalse(Path(data).exists())
 
     def check(self, page, origin, data, case):
@@ -98,6 +105,10 @@ class RecipeDeployTargetTest(unittest.TestCase):
             expect(dialog.get_by_role("button", name=re.compile("同卡混部.*部署"))).to_be_enabled()
         expected = ALPHA if case == "默认推荐" else BETA
         if case == "指定乙显存不足":
+            # 广场会在显存明显不足时隐藏部署按钮；先打开目标向导，再通过正常刷新更新卡容量。
+            with closing(sqlite3.connect(Path(data, "nexus_v2.db"))) as db, db:
+                db.execute("UPDATE pool_nodes SET vram_total_gb=0.25 WHERE id=?", (BETA,))
+            refresh_nodes(page, origin)
             self.assertEqual(target.input_value(), BETA, "指定卡显存不足时被自动换成了另一张卡")
             expect(dialog.get_by_role("button", name=re.compile("显存超红线"))).to_be_disabled()
             target.select_option(ALPHA)
@@ -114,12 +125,7 @@ class RecipeDeployTargetTest(unittest.TestCase):
                     db.execute("UPDATE pool_nodes SET status='orphan' WHERE id=?", (BETA,))
                 else:
                     db.execute("UPDATE pool_nodes SET vram_total_gb=16 WHERE id=?", (ALPHA,))
-            # 与用户离开再回到窗口相同，通过正常的过期查询刷新，不操作应用内部状态。
-            page.clock.install()
-            page.clock.fast_forward(65_000)
-            with page.expect_response(lambda r: r.url == origin + "/api/pool/nodes" and r.ok):
-                page.evaluate("window.dispatchEvent(new Event('visibilitychange'))")
-            page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+            refresh_nodes(page, origin)
             if case == "乙掉线后重选":
                 self.assertFalse(target.input_value() == ALPHA or (button.is_visible() and button.is_enabled()),
                                  "原显卡离线后，向导改到了其他显卡并允许直接提交")
