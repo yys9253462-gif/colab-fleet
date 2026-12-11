@@ -69,7 +69,8 @@ watch(statusFilter, () => {
 });
 
 const probingAll = ref(false);
-const probingMap = reactive<Record<string, boolean>>({});
+const pendingProbes = reactive(new Map<string, Promise<boolean>>());
+const probeErrors = reactive<Record<string, string>>({});
 const liveMap = reactive<Record<string, LiveStatus>>({});
 // 仅保存在页面内存的重签一次性明文密钥（刷新即清）
 const freshKeyMap = reactive<Record<string, string>>({});
@@ -204,9 +205,7 @@ const mergedNodeItems = computed<MergedNodeStatus[]>(() =>
   })
 );
 
-async function probeOne(depId: string, silent = true, invalidateNodes = true): Promise<boolean> {
-  if (probingMap[depId] || isUnmounted) return false;
-  probingMap[depId] = true;
+async function readProbe(depId: string): Promise<boolean> {
   try {
     const res = await apiFetch<LiveStatus>(`/api/recipes/deployments/${encodeURIComponent(depId)}/live-status`);
     if (isUnmounted) return false;
@@ -218,33 +217,61 @@ async function probeOne(depId: string, silent = true, invalidateNodes = true): P
     if (nextStatus && prevStatus && prevStatus !== nextStatus && !sameOnline) {
       void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
     }
-    if (invalidateNodes) {
-      void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
+    if (res.stage === "unknown" || res.stage === "failed") {
+      probeErrors[depId] = res.hint || res.stage_label;
+      return false;
     }
-    if (!silent) ui.notify("success", `「${res.model_name}」实时遥测已刷新`, res.stage_label);
+    delete probeErrors[depId];
     return true;
   } catch (err) {
-    if (!isUnmounted && liveMap[depId]?.inference_speed) {
-      liveMap[depId] = { ...liveMap[depId], inference_speed: undefined };
+    if (!isUnmounted) {
+      delete liveMap[depId];
+      probeErrors[depId] = err instanceof Error ? err.message : "暂时无法读取模型状态";
     }
-    if (!silent && !isUnmounted) ui.notify("error", "探活刷新失败", err instanceof Error ? err.message : undefined);
     return false;
-  } finally {
-    probingMap[depId] = false;
+  }
+}
+
+function probeOne(depId: string): Promise<boolean> {
+  const pending = pendingProbes.get(depId);
+  if (pending) return pending;
+  const request = readProbe(depId).finally(() => pendingProbes.delete(depId));
+  pendingProbes.set(depId, request);
+  return request;
+}
+
+async function refreshProbe(depId: string): Promise<void> {
+  const success = await probeOne(depId);
+  if (isUnmounted) return;
+  const name = deployments.value.find(d => d.id === depId)?.model_name || depId;
+  if (success) {
+    void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
+    ui.notify("success", `「${name}」实时遥测已刷新`, liveMap[depId]?.stage_label);
+  } else {
+    ui.notify("error", `「${name}」探活失败`, probeErrors[depId]);
   }
 }
 
 async function probeAllActive(silent = false): Promise<void> {
-  const targets = activeDeployments.value.map((d) => d.id);
+  const targets = activeDeployments.value;
   if (targets.length === 0 || isUnmounted) return;
   probingAll.value = true;
   try {
-    const results = await Promise.all(targets.map((id) => probeOne(id, true, false)));
-    if (!isUnmounted && results.some(Boolean)) {
+    const results = await Promise.all(targets.map((d) => probeOne(d.id)));
+    if (isUnmounted) return;
+    const failed = targets.filter((_, index) => !results[index]);
+    const succeeded = targets.length - failed.length;
+    if (succeeded > 0) {
       // 整批探活完毕仅统一失效 1 次节点缓存，彻底消除 N 连重复刷新风暴
       void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
     }
-    if (!silent && !isUnmounted) ui.notify("success", `已完成 ${targets.length} 个在线模型的实时探活与显卡遥测`);
+    if (!silent) {
+      if (failed.length) {
+        ui.notify("error", `探活成功 ${succeeded} 个，失败 ${failed.length} 个`, failed.map(d => d.model_name).join("、"));
+      } else {
+        ui.notify("success", `${succeeded} 个模型探活成功`);
+      }
+    }
   } finally {
     probingAll.value = false;
   }
@@ -275,7 +302,7 @@ function syncStartingPoll(): void {
       clearStartingPoll();
       return;
     }
-    void Promise.all(startingDeploymentIds.value.map((id) => probeOne(id, true, false))).then((res) => {
+    void Promise.all(startingDeploymentIds.value.map(probeOne)).then((res) => {
       if (!isUnmounted && res.some(Boolean)) {
         void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
       }
@@ -726,11 +753,12 @@ function refreshAll(): void {
         :param-badges="buildParamBadges(dep)"
         :default-base-url="defaultGatewayBaseUrl"
         :fresh-key="freshKeyMap[dep.id]"
-        :probing="Boolean(probingMap[dep.id])"
+        :probing="pendingProbes.has(dep.id)"
+        :probe-error="probeErrors[dep.id]"
         :rotating="rotateKeyMutation.isPending.value"
         :heartbeating="heartbeatingNodeId === dep.node_id"
         :toggling-keep-alive="togglingKeepAliveNodeId === dep.node_id"
-        @refresh-telemetry="(id) => void probeOne(id, false, true)"
+        @refresh-telemetry="refreshProbe"
         @open-playground="goPlayground"
         @open-tuning="(d) => { tuningTarget = d; tuningOpen = true; }"
         @request-rotate-key="(d) => { rotateTarget = d; }"

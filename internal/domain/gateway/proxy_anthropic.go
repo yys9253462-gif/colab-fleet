@@ -90,13 +90,8 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			oaiResp, callErr := s.callOpenAIForAnthropic(r.Context(), target, oaiPayload, timeout)
 			if callErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
-				thinking, text, toolUses, stopReason, pTok, cTok := extractOpenAIAssistantParts(oaiResp)
-				if pTok == 0 {
-					pTok = estimateChatPromptTokens(oaiPayload)
-				}
-				if cTok == 0 {
-					cTok = estimateTokens(thinking + text)
-				}
+				thinking, text, toolUses, stopReason := extractOpenAIAssistantParts(oaiResp)
+				pTok, cTok := unaryChatUsage(oaiPayload, oaiResp)
 				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started, engineTimings(target.DeploymentID, oaiResp))
 				return
 			}
@@ -420,12 +415,11 @@ func (s *Service) callOpenAIForAnthropic(
 	return decodeChatCompletion(rawBody)
 }
 
-func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, toolUses []map[string]any, stopReason string, promptTok, compTok int) {
-	promptTok, compTok = extractUsageInts(resp)
+func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, toolUses []map[string]any, stopReason string) {
 	stopReason = "end_turn"
 	choices, ok := resp["choices"].([]any)
 	if !ok || len(choices) == 0 {
-		return "", "", nil, stopReason, promptTok, compTok
+		return "", "", nil, stopReason
 	}
 	ch, _ := choices[0].(map[string]any)
 	if fr, _ := ch["finish_reason"].(string); fr == "tool_calls" {
@@ -435,7 +429,7 @@ func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, to
 	}
 	msg, _ := ch["message"].(map[string]any)
 	if msg == nil {
-		return "", "", nil, stopReason, promptTok, compTok
+		return "", "", nil, stopReason
 	}
 	text, _ = msg["content"].(string)
 	thinking, _ = msg["reasoning_content"].(string)
@@ -465,5 +459,5 @@ func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, to
 			})
 		}
 	}
-	return thinking, text, toolUses, stopReason, promptTok, compTok
+	return thinking, text, toolUses, stopReason
 }

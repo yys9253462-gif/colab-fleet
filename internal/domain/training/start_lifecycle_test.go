@@ -17,11 +17,13 @@ import (
 
 type launchNode struct {
 	*fakeNode
-	launches   atomic.Int32
-	onTrain    func(int32) error
-	onStatus   func() string
-	onCleanup  func()
-	onManifest func() error
+	launches     atomic.Int32
+	onTrain      func(int32) error
+	onStatus     func() string
+	onCancel     func()
+	cancelResult string
+	onCleanup    func()
+	onManifest   func() error
 }
 
 func (n *launchNode) UploadToNode(ctx context.Context, node, path string, content io.Reader) error {
@@ -45,6 +47,12 @@ func (n *launchNode) ExecNodeCommand(ctx context.Context, node, command string, 
 	}
 	if strings.Contains(command, "voice_train.py status ") && n.onStatus != nil {
 		output = "__NEXUS_TRAIN__" + n.onStatus()
+	}
+	if strings.Contains(command, "voice_train.py cancel ") && n.onCancel != nil {
+		n.onCancel()
+	}
+	if strings.Contains(command, "voice_train.py cancel ") && n.cancelResult != "" {
+		output = "__NEXUS_TRAIN__" + n.cancelResult
 	}
 	if strings.Contains(command, "voice_train.py cleanup ") && n.onCleanup != nil {
 		n.onCleanup()

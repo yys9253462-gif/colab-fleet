@@ -315,6 +315,22 @@ func (s *Service) update(ctx context.Context, id, set string, args ...any) error
 	})
 }
 
+// 轮询和停止命令的回执都可能迟到，只允许它们修改仍在训练中的任务。
+func (s *Service) updateTraining(ctx context.Context, id, set string, args ...any) error {
+	args = append(args, core.UTCNowISO(), id, StatusTraining)
+	return db.RunWithRetry(ctx, 3, func() error {
+		res, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET `+set+`, updated_at = ? WHERE id = ? AND status = ?`, args...)
+		if err != nil {
+			return err
+		}
+		changed, err := res.RowsAffected()
+		if err == nil && changed == 0 {
+			return fmt.Errorf("%w: 训练状态已变化，请刷新查看", ErrConflict)
+		}
+		return err
+	})
+}
+
 func (s *Service) fail(ctx context.Context, id, msg string) {
 	slog.Warn("训练任务失败", "job", id, "error", msg)
 	s.update(ctx, id, "status = ?, error = ?, message = '', finished_at = ?", StatusFailed, msg, core.UTCNowISO())
@@ -535,11 +551,12 @@ func (s *Service) monitor(id string) {
 			return
 		}
 		out, err := s.runScript(ctx, j.NodeID, "status", id, specOf(j.Model), nil, 2*time.Minute)
+		var writeErr error
+		var failure string
 		if err != nil {
 			failures++
 			if failures >= 9 {
-				s.fail(ctx, id, "连续 3 分钟连不上显卡，训练中断（显卡可能已被回收）："+err.Error())
-				return
+				failure = "连续 3 分钟连不上显卡，训练中断（显卡可能已被回收）：" + err.Error()
 			}
 		} else {
 			failures = 0
@@ -552,14 +569,18 @@ func (s *Service) monitor(id string) {
 				if stage == "" {
 					stage = "训练中"
 				}
-				s.update(ctx, id, "progress_step = ?, progress_total = ?, loss = ?, message = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
+				writeErr = s.updateTraining(ctx, id, "progress_step = ?, progress_total = ?, loss = ?, message = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
 					int(step), int(total), loss, specOf(j.Model).Label+" "+stage, core.UTCNowISO())
 			case "done":
-				s.update(ctx, id, "status = ?, message = ?, progress_step = ?, loss = ?", StatusSaving, "训练完成，正在保存结果", int(total), loss)
-				if cur, err := s.Get(ctx, id); err == nil {
-					s.save(ctx, cur)
+				writeErr = s.updateTraining(ctx, id, "status = ?, message = ?, progress_step = ?, loss = ?", StatusSaving, "训练完成，正在保存结果", int(total), loss)
+				if writeErr == nil {
+					continue // 下一轮从已持久化的 saving 状态进入归档。
 				}
-				return
+			case "cancelled":
+				writeErr = s.recordStopped(ctx, id)
+				if writeErr == nil {
+					return
+				}
 			default:
 				if out["state"] == "idle" && j.StartedAt == "" {
 					// 回执丢失后引导命令可能仍在准备模型。等启动时限过去并确认空闲，再允许重试。
@@ -567,7 +588,8 @@ func (s *Service) monitor(id string) {
 					if err == nil && time.Since(reservedAt) < launchTimeout {
 						break
 					}
-					if err := s.finishPendingLaunch(ctx, id, StatusReview, "显卡未启动训练，可以重试", ""); err == nil {
+					writeErr = s.finishPendingLaunch(ctx, id, StatusReview, "显卡未启动训练，可以重试", "")
+					if writeErr == nil {
 						return
 					}
 					break
@@ -576,9 +598,21 @@ func (s *Service) monitor(id string) {
 				if tail == "" {
 					tail = "训练进程意外结束"
 				}
-				s.fail(ctx, id, "训练失败："+tailText(tail, 1200))
+				failure = "训练失败：" + tailText(tail, 1200)
+			}
+		}
+		if failure != "" {
+			writeErr = s.updateTraining(ctx, id, "status = ?, error = ?, message = '', finished_at = ?", StatusFailed, failure, core.UTCNowISO())
+			if writeErr == nil {
+				slog.Warn("训练任务失败", "job", id, "error", failure)
 				return
 			}
+		}
+		if errors.Is(writeErr, ErrConflict) {
+			return
+		}
+		if writeErr != nil {
+			slog.Warn("训练回执写入失败，将重新巡检", "job", id, "error", writeErr)
 		}
 		select {
 		case <-s.stop:
@@ -780,11 +814,35 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 	if j.StartedAt == "" {
 		return fmt.Errorf("%w: 正在确认训练是否启动，请稍后重试", ErrConflict)
 	}
-	if _, err := s.runScript(ctx, j.NodeID, "cancel", id, specOf(j.Model), nil, 2*time.Minute); err != nil {
+	out, err := s.runScript(ctx, j.NodeID, "cancel", id, specOf(j.Model), nil, 2*time.Minute)
+	if err != nil {
 		return err
 	}
-	s.update(ctx, id, "status = ?, message = '已停止', finished_at = ?", StatusCancelled, core.UTCNowISO())
-	return nil
+	if stopped, ok := out["stopped"].(bool); ok && !stopped {
+		return fmt.Errorf("%w: 显卡上的训练已结束，请刷新查看结果", ErrConflict)
+	}
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	err = s.recordStopped(dbCtx, id)
+	if err != nil && !errors.Is(err, ErrConflict) {
+		return fmt.Errorf("显卡已确认停止训练，记录停止状态失败：%w", err)
+	}
+	return err
+}
+
+func (s *Service) recordStopped(ctx context.Context, id string) error {
+	err := s.updateTraining(ctx, id, "status = ?, message = '已停止', finished_at = ?", StatusCancelled, core.UTCNowISO())
+	if errors.Is(err, ErrConflict) {
+		// 轮询可能已在停止请求返回前记录了同一份停止回执。
+		job, readErr := s.Get(ctx, id)
+		if readErr != nil {
+			return readErr
+		}
+		if job.Status == StatusCancelled {
+			return nil
+		}
+	}
+	return err
 }
 
 // Delete 删除任务记录、服务器上的录音与试听，并尽力清理显卡上的临时文件；已登记的音色不受影响。

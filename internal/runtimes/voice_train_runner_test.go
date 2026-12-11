@@ -11,6 +11,23 @@ import (
 	"time"
 )
 
+func TestTrainingNodeCancellationReceipts(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		python, err = exec.LookPath("python")
+	}
+	if err != nil {
+		t.Skip("未找到 Python，跳过训练节点停止回执测试")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	t.Setenv("PYTHONIOENCODING", "utf-8")
+	cmd := exec.CommandContext(ctx, python, "-B", "testdata/voice_train_cancel.py", "-v")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("训练节点停止回执不正确：%v\n%s", err, out)
+	}
+}
+
 func TestTrainingRunnerPreservesStageExitStatus(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {

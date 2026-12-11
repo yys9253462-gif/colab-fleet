@@ -676,7 +676,7 @@ SELECT id, name, category, description, builtin, default_gpu,
        params_b, default_quant, release_label, source_url,
        workflow_json, extracted_params_json, created_at, updated_at
 FROM recipes WHERE id IN (%s)`, placeholders)
-	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
+	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("批量查询模型配方失败: %w", err)
 	}
@@ -746,7 +746,7 @@ LEFT JOIN gateway_keys k ON k.id = d.api_key_id`
 	args = append(args, limit, offset)
 
 	var sqlCount int64 = 1
-	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
+	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, sqlCount, fmt.Errorf("查询部署列表失败: %w", err)
 	}
@@ -855,7 +855,7 @@ FROM recipe_deployments`, core.ActiveDeploymentStatusSQLIn, core.ActiveDeploymen
 	}
 	var total, runningCount, failedCount, stoppedCount int
 	sqlCount++
-	if scanErr := s.store.SQL.QueryRowContext(ctx, statsQuery, statsArgs...).Scan(&total, &runningCount, &failedCount, &stoppedCount); scanErr != nil {
+	if scanErr := s.store.Reader().QueryRowContext(ctx, statsQuery, statsArgs...).Scan(&total, &runningCount, &failedCount, &stoppedCount); scanErr != nil {
 		return DeploymentListResponse{}, fmt.Errorf("统计模型部署全量概览失败: %w", scanErr)
 	}
 
@@ -883,7 +883,7 @@ FROM recipe_deployments`, core.ActiveDeploymentStatusSQLIn, core.ActiveDeploymen
 		cntArgs = append(cntArgs, statusArgs...)
 		cntQuery += strings.Join(cntConds, " AND ")
 		sqlCount++
-		if cntErr := s.store.SQL.QueryRowContext(ctx, cntQuery, cntArgs...).Scan(&filteredTotal); cntErr != nil {
+		if cntErr := s.store.Reader().QueryRowContext(ctx, cntQuery, cntArgs...).Scan(&filteredTotal); cntErr != nil {
 			return DeploymentListResponse{}, fmt.Errorf("统计筛选后部署条数失败: %w", cntErr)
 		}
 	}
@@ -949,7 +949,7 @@ WHERE mode = ? AND status IN ('stopped', 'failed') AND created_at < ?`, mode, cu
 }
 
 func (s *Service) getDeploymentOut(ctx context.Context, depID, publicOrigin string, oneTimeRawKey *string) (RecipeDeploymentOut, error) {
-	row := s.store.SQL.QueryRowContext(ctx, `
+	row := s.store.Reader().QueryRowContext(ctx, `
 SELECT d.id, d.recipe_id, d.recipe_name, d.node_id, d.node_name, d.status,
        d.params_json, d.access_url, d.logs_json, d.model_name,
        d.gateway_base_url, d.gateway_endpoint_url, d.gateway_protocol,

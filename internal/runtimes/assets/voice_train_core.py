@@ -8,6 +8,7 @@
 用法: python voice_train.py <prep|train|status|export|cancel|cleanup> <任务目录> [JSON 参数]
 每个子命令最后输出一行 __NEXUS_TRAIN__{json}，供控制面解析。训练代码固定到已验证的官方提交。
 """
+import errno
 import json
 import math
 import os
@@ -169,11 +170,70 @@ def find_model_dir(*names):
 def proc_alive(job):
     try:
         pid = int((job / "train.pid").read_text().strip())
-        os.kill(pid, 0)
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore")
-        return pid if "nexus_train_job" in cmdline else 0
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+        runner = str(job / "runner.sh")
+        owns = "nexus_train_job" in argv and (runner in argv or any(f'bash "{runner}" nexus_train_job' in arg for arg in argv))
+        return pid if owns and group_member(pid, pid) is not None else 0
     except Exception:
         return 0
+
+
+def group_member(pid, group):
+    """返回独立训练会话中活进程的启动时刻，排除僵尸及已复用的进程号。"""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        if fields[0] != b"Z" and int(fields[2]) == group and int(fields[3]) == group:
+            return int(fields[19])
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        pass
+    return None
+
+
+def live_group(group):
+    members = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            born = group_member(entry.name, group)
+            if born is not None:
+                members[entry.name] = born
+    return members
+
+
+def stop_members(ticket):
+    if not ticket or ticket["boot"] != Path("/proc/sys/kernel/random/boot_id").read_text():
+        return {}
+    members = live_group(ticket["group"])
+    if members and not any(ticket["members"].get(pid) == born for pid, born in members.items()):
+        raise RuntimeError("无法核实当前进程组是否仍属于原训练任务")
+    return members
+
+
+def write_stop_ticket(job, ticket):
+    tmp = job / f".stop_requested.{os.getpid()}"
+    tmp.write_text(json.dumps(ticket))
+    tmp.replace(job / "stop_requested")
+
+
+def signal_members(group, members, sig):
+    for pid, born in members.items():
+        try:
+            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                try:
+                    fd = os.pidfd_open(int(pid))
+                    try:
+                        if group_member(pid, group) == born:
+                            signal.pidfd_send_signal(fd, sig)
+                    finally:
+                        os.close(fd)
+                    continue
+                except OSError as e:
+                    if e.errno not in (errno.ENOSYS, errno.ENODEV, errno.ENOTSUP):
+                        raise
+            # 旧内核/解释器逐个向已核对会话、进程组和启动时刻的成员发信号。
+            if group_member(pid, group) == born:
+                os.kill(int(pid), sig)
+        except ProcessLookupError:
+            pass
 
 
 def pip_ensure(pkg, module):
@@ -198,7 +258,7 @@ def write_runner(job, script_lines):
     # 第一行注释带上任务标记，供 proc_alive 识别训练进程
     body = "# nexus_train_job\nset -e -o pipefail\n" + "\n".join(script_lines) + "\n"
     (job / "runner.sh").write_text(body, encoding="utf-8")
-    for f in ("train.log", "exit_code"):
+    for f in ("train.log", "exit_code", "stop_requested"):
         (job / f).unlink(missing_ok=True)
     runner = f'bash "{job}/runner.sh" nexus_train_job > "{job}/train.log" 2>&1; echo $? > "{job}/exit_code"'
     p = subprocess.Popen(["bash", "-c", runner, "nexus_train_job"], start_new_session=True,

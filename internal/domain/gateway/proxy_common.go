@@ -317,6 +317,14 @@ func (s *Service) openUpstreamStream(
 	return resp, cancelStream, nil
 }
 
+func readStreamUpstreamError(label string, resp *http.Response, cancelStream context.CancelFunc, timeout time.Duration) error {
+	// 上游已给出错误状态。只在限定时间内补读诊断；正文中断时仍按原状态和已读内容分类。
+	watchdog := newStreamIdleWatchdog(cancelStream, timeout)
+	defer watchdog.Stop()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	return ClassifyUpstreamHTTPStatus(label, resp.StatusCode, body)
+}
+
 // writeOpenAIError 输出 OpenAI 标准结构化错误 JSON，便于各类客户端清晰展示中文诊断。
 func writeOpenAIError(w http.ResponseWriter, statusCode int, message, errType, code string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -476,21 +484,9 @@ func setSSEHeaders(w http.ResponseWriter) {
 }
 
 func extractUsageInts(payload map[string]any) (promptTokens, completionTokens int) {
-	usage, ok := payload["usage"].(map[string]any)
-	if !ok {
-		return 0, 0
-	}
-	if v, ok := usage["prompt_tokens"].(float64); ok {
-		promptTokens = int(v)
-	} else if v, ok := usage["input_tokens"].(float64); ok {
-		promptTokens = int(v)
-	}
-	if v, ok := usage["completion_tokens"].(float64); ok {
-		completionTokens = int(v)
-	} else if v, ok := usage["output_tokens"].(float64); ok {
-		completionTokens = int(v)
-	}
-	return promptTokens, completionTokens
+	usage, _ := payload["usage"].(map[string]any)
+	prompt, output := reportedChatCounts(usage)
+	return max(0, prompt), max(0, output)
 }
 
 func estimateChatPromptTokens(payload map[string]any) int {

@@ -82,6 +82,7 @@ const props = defineProps<{
   accountPoints?: AccountPoints;
   accountNowMs: number;
   liveStatus?: LiveStatus;
+  probeError?: string;
   telemetry: CardTelemetry;
   paramBadges: string[];
   defaultBaseUrl: string;
@@ -329,11 +330,14 @@ onBeforeUnmount(() => {
             {{ deployment.model_name }}
           </h3>
           <StatusBadge
+            :title="probeError"
             :tone="
               !active
                 ? deployment.status === 'failed'
                   ? 'danger'
                   : 'neutral'
+                : probeError
+                ? 'danger'
                 : liveStatus?.ready
                 ? 'success'
                 : 'info'
@@ -347,6 +351,8 @@ onBeforeUnmount(() => {
                   : '已下线'
                 : liveStatus?.ready
                 ? `已就绪 · ${liveStatus.latency_ms}ms`
+                : probeError && !liveStatus
+                ? '探活失败'
                 : adaptedStage.stageLabel
             "
           />

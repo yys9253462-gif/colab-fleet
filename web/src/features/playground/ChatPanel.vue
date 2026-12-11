@@ -576,9 +576,13 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       buffer += decoder.decode();
       if (!finished && buffer.trim()) {
         for (const tailLine of buffer.split(/\r?\n/)) {
-          if (processSseLine(tailLine, assistantMsg, started, thinkState)) break;
+          if (processSseLine(tailLine, assistantMsg, started, thinkState)) {
+            finished = true;
+            break;
+          }
         }
       }
+      if (!finished) throw new Error("流式回复提前结束。请重试。");
       flushThinkStream(assistantMsg, started, thinkState);
       scheduleScrollToBottom(false);
     }

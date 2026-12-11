@@ -116,21 +116,33 @@ const wavTrimmed = ref(false);
 const previewUrl = ref("");
 const creating = ref(false);
 const converting = ref(false);
+const requestingMic = ref(false);
 const recording = ref(false);
 const recordSec = ref(0);
+let audioSelection = 0;
 let recorder: MediaRecorder | null = null;
-let recStream: MediaStream | null = null;
-let recChunks: Blob[] = [];
 let recTimer = 0;
 
 watch(voxNodes, (list) => {
   if (!list.find((n) => n.id === nodeId.value)?.ready) nodeId.value = list.find((n) => n.ready)?.id ?? "";
 });
 
-async function useBlob(blob: Blob) {
+function clearAudio() {
+  audioSelection++;
+  converting.value = false;
+  wavB64.value = "";
+  wavSeconds.value = 0;
+  wavTrimmed.value = false;
+  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+  previewUrl.value = "";
+  return audioSelection;
+}
+
+async function useBlob(blob: Blob, selection: number) {
   converting.value = true;
   try {
     const r = await blobToMonoWav(blob, 24000, MAX_SEC);
+    if (selection !== audioSelection) return;
     if (r.seconds < 60) {
       ui.notify("error", "录音太短", "训练至少需要 1 分钟，建议 5～10 分钟清晰人声");
       return;
@@ -138,12 +150,11 @@ async function useBlob(blob: Blob) {
     wavB64.value = bytesToBase64(r.wav);
     wavSeconds.value = Math.round(r.seconds);
     wavTrimmed.value = r.trimmed;
-    if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
     previewUrl.value = URL.createObjectURL(new Blob([r.wav], { type: "audio/wav" }));
   } catch {
-    ui.notify("error", "无法读取该录音", "请换成 mp3、m4a、wav 或 ogg 格式");
+    if (selection === audioSelection) ui.notify("error", "无法读取该录音", "请换成 mp3、m4a、wav 或 ogg 格式");
   } finally {
-    converting.value = false;
+    if (selection === audioSelection) converting.value = false;
   }
 }
 
@@ -152,41 +163,52 @@ function onFile(e: Event) {
   const f = input.files?.[0];
   input.value = "";
   if (!f) return;
+  const selection = clearAudio();
   if (f.size > 300 * 1024 * 1024) {
     ui.notify("error", "文件过大", "请选择 300 MB 以内的录音");
     return;
   }
-  void useBlob(f);
+  void useBlob(f, selection);
 }
 
 async function toggleRecord() {
   if (recording.value && recorder) {
-    recorder.stop();
+    if (recorder.state === "recording") recorder.stop();
     return;
   }
+  const selection = clearAudio();
+  requestingMic.value = true;
+  let stream: MediaStream | undefined;
   try {
-    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (selection !== audioSelection) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    const current = new MediaRecorder(stream);
+    const chunks: Blob[] = [];
+    current.ondataavailable = (ev) => ev.data.size > 0 && chunks.push(ev.data);
+    current.onstop = () => {
+      current.stream.getTracks().forEach((t) => t.stop());
+      window.clearInterval(recTimer);
+      recording.value = false;
+      recorder = null;
+      if (selection === audioSelection) void useBlob(new Blob(chunks, { type: current.mimeType || "audio/webm" }), selection);
+    };
+    current.start(1000);
+    recorder = current;
+    recording.value = true;
+    recordSec.value = 0;
+    recTimer = window.setInterval(() => {
+      recordSec.value++;
+      if (recordSec.value >= MAX_SEC && current.state === "recording") current.stop();
+    }, 1000);
   } catch {
-    ui.notify("error", "无法使用麦克风", "请在浏览器地址栏允许本站使用麦克风");
-    return;
+    stream?.getTracks().forEach((t) => t.stop());
+    if (selection === audioSelection) ui.notify("error", "无法使用麦克风", "请检查麦克风及浏览器录音权限");
+  } finally {
+    requestingMic.value = false;
   }
-  recChunks = [];
-  recorder = new MediaRecorder(recStream);
-  recorder.ondataavailable = (ev) => ev.data.size > 0 && recChunks.push(ev.data);
-  recorder.onstop = () => {
-    recording.value = false;
-    window.clearInterval(recTimer);
-    recStream?.getTracks().forEach((t) => t.stop());
-    recStream = null;
-    void useBlob(new Blob(recChunks, { type: recorder?.mimeType || "audio/webm" }));
-  };
-  recorder.start(1000);
-  recording.value = true;
-  recordSec.value = 0;
-  recTimer = window.setInterval(() => {
-    recordSec.value++;
-    if (recordSec.value >= MAX_SEC && recorder?.state === "recording") recorder.stop();
-  }, 1000);
 }
 
 const canCreate = computed(() => name.value.trim() && nodeId.value && wavB64.value && !creating.value && voxNodes.value.find((n) => n.id === nodeId.value)?.ready);
@@ -202,10 +224,7 @@ async function create() {
     });
     ui.notify("success", "录音已上传", "正在显卡上切句并识别文字，约 1～3 分钟");
     name.value = "";
-    wavB64.value = "";
-    wavSeconds.value = 0;
-    if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
-    previewUrl.value = "";
+    clearAudio();
     selectedId.value = j.id;
     await qc.invalidateQueries({ queryKey: ["training-jobs"] });
   } catch (err) {
@@ -251,57 +270,46 @@ const drive = ref<DriveStatus | null>(null);
 const driveBusy = ref(false);
 const starting = ref(false);
 
+let driveRequest = 0;
 watch(
-  () => job.value?.node_id,
+  [selectedId, () => job.value?.node_id],
   () => {
+    driveRequest++;
     drive.value = null;
+    driveBusy.value = false;
     saveDrive.value = false;
+    driveDataset.value = false;
   }
 );
+onBeforeUnmount(() => { driveRequest++; });
 
-async function checkDrive() {
-  if (!job.value) return;
+async function updateDrive(action: "check" | "begin" | "finish") {
+  const currentJob = job.value;
+  if (!currentJob || !saveDrive.value) return;
+  const request = ++driveRequest;
+  const path = `/api/training/nodes/${encodeURIComponent(currentJob.node_id)}/drive`;
   driveBusy.value = true;
   try {
-    drive.value = await apiFetch<DriveStatus>(`/api/training/nodes/${encodeURIComponent(job.value.node_id)}/drive`);
-  } catch (err) {
-    ui.notify("error", "查询云盘状态失败", err instanceof Error ? err.message : "");
-  } finally {
-    driveBusy.value = false;
-  }
-}
-
-async function beginDrive() {
-  if (!job.value) return;
-  driveBusy.value = true;
-  try {
-    drive.value = await apiFetch<DriveStatus>(`/api/training/nodes/${encodeURIComponent(job.value.node_id)}/drive/begin`, { method: "POST", timeoutMs: 180000 });
-    if (drive.value.auth_url) window.open(drive.value.auth_url, "_blank", "noopener");
-  } catch (err) {
-    ui.notify("error", "挂载谷歌云盘失败", err instanceof Error ? err.message : "");
-  } finally {
-    driveBusy.value = false;
-  }
-}
-
-async function finishDrive() {
-  if (!job.value) return;
-  driveBusy.value = true;
-  try {
-    drive.value = await apiFetch<DriveStatus>(`/api/training/nodes/${encodeURIComponent(job.value.node_id)}/drive/finish`, { method: "POST", timeoutMs: 180000 });
-    if (drive.value.mounted) {
-      saveDrive.value = true;
+    const result = action === "check"
+      ? await apiFetch<DriveStatus>(path)
+      : await apiFetch<DriveStatus>(`${path}/${action}`, { method: "POST", timeoutMs: 180000 });
+    if (request !== driveRequest || !saveDrive.value) return;
+    drive.value = result;
+    if (action === "begin" && result.auth_url) window.open(result.auth_url, "_blank", "noopener");
+    if (action === "finish" && result.mounted) {
       ui.notify("success", "谷歌云盘已挂载", "训练结果会同时保存到「我的云端硬盘/星穹训练」");
     }
   } catch (err) {
-    ui.notify("error", "挂载谷歌云盘失败", err instanceof Error ? err.message : "");
+    if (request === driveRequest && saveDrive.value) {
+      ui.notify("error", action === "check" ? "查询云盘状态失败" : "挂载谷歌云盘失败", err instanceof Error ? err.message : "");
+    }
   } finally {
-    driveBusy.value = false;
+    if (request === driveRequest) driveBusy.value = false;
   }
 }
 
 watch(saveDrive, (v) => {
-  if (v && !drive.value) void checkDrive();
+  if (v && !drive.value) void updateDrive("check");
 });
 
 async function start() {
@@ -332,17 +340,33 @@ async function refreshAll() {
   await Promise.all([qc.invalidateQueries({ queryKey: ["training-jobs"] }), qc.invalidateQueries({ queryKey: ["training-job"] })]);
 }
 
-const pendingAction = ref("");
-async function cancelJob() {
-  if (!job.value) return;
-  if (pendingAction.value !== "cancel") {
-    pendingAction.value = "cancel";
-    window.setTimeout(() => pendingAction.value === "cancel" && (pendingAction.value = ""), 4000);
-    return;
+type JobAction = "cancel" | "delete";
+const pendingAction = ref<JobAction>();
+let confirmationTimer: number | undefined;
+
+function clearConfirmation() {
+  window.clearTimeout(confirmationTimer);
+  pendingAction.value = undefined;
+}
+
+watch(selectedId, clearConfirmation, { flush: "sync" });
+onBeforeUnmount(clearConfirmation);
+
+function confirmAction(action: JobAction) {
+  const confirmed = pendingAction.value === action;
+  clearConfirmation();
+  if (!confirmed) {
+    pendingAction.value = action;
+    confirmationTimer = window.setTimeout(clearConfirmation, 4000);
   }
-  pendingAction.value = "";
+  return confirmed;
+}
+
+async function cancelJob() {
+  const id = job.value?.id;
+  if (!id || id !== selectedId.value || !confirmAction("cancel")) return;
   try {
-    await apiFetch(`/api/training/jobs/${encodeURIComponent(job.value.id)}/cancel`, { method: "POST" });
+    await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
     await refreshAll();
   } catch (err) {
     ui.notify("error", "停止失败", err instanceof Error ? err.message : "");
@@ -350,16 +374,11 @@ async function cancelJob() {
 }
 
 async function deleteJob() {
-  if (!job.value) return;
-  if (pendingAction.value !== "delete") {
-    pendingAction.value = "delete";
-    window.setTimeout(() => pendingAction.value === "delete" && (pendingAction.value = ""), 4000);
-    return;
-  }
-  pendingAction.value = "";
+  const id = job.value?.id;
+  if (!id || id !== selectedId.value || !confirmAction("delete")) return;
   try {
-    await apiFetch(`/api/training/jobs/${encodeURIComponent(job.value.id)}`, { method: "DELETE", timeoutMs: 120000 });
-    selectedId.value = "";
+    await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}`, { method: "DELETE", timeoutMs: 120000 });
+    if (selectedId.value === id) selectedId.value = "";
     await refreshAll();
   } catch (err) {
     ui.notify("error", "删除失败", err instanceof Error ? err.message : "");
@@ -412,9 +431,9 @@ async function downloadLora() {
 onBeforeUnmount(() => {
   player?.pause();
   urls.forEach((u) => URL.revokeObjectURL(u));
-  if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
+  clearAudio();
   if (recorder?.state === "recording") recorder.stop();
-  recStream?.getTracks().forEach((t) => t.stop());
+  recorder?.stream.getTracks().forEach((t) => t.stop());
   window.clearInterval(recTimer);
 });
 
@@ -488,12 +507,12 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
         </label>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <label class="nexus-btn-secondary cursor-pointer py-1.5">
+        <label class="nexus-btn-secondary py-1.5" :class="creating || recording ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
           <Upload class="h-3.5 w-3.5" />选择录音文件
-          <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="hidden" @change="onFile" />
+          <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="hidden" :disabled="creating || recording" @change="onFile" />
         </label>
-        <button type="button" class="nexus-btn-secondary py-1.5" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
-          <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
+        <button type="button" class="nexus-btn-secondary py-1.5" :disabled="creating || requestingMic" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
+          <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ requestingMic ? "正在打开麦克风…" : recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
         </button>
         <span v-if="converting" class="text-xs text-nexus-muted">正在转换录音…</span>
         <span v-else-if="wavSeconds" class="text-xs text-nexus-muted">已就绪 {{ fmtSec(wavSeconds) }}{{ wavTrimmed ? "（超过 15 分钟，已截取前 15 分钟）" : "" }}</span>
@@ -583,11 +602,11 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
                 </template>
                 <template v-else-if="drive?.pending">
                   <p class="text-nexus-muted">已打开谷歌授权页（没弹出就<a :href="drive.auth_url" target="_blank" rel="noopener" class="text-blue-600 underline">点这里</a>），登录这个账号并点「允许」，然后：</p>
-                  <button type="button" class="nexus-btn-primary px-2 py-1" @click="finishDrive">我已授权</button>
+                  <button type="button" class="nexus-btn-primary px-2 py-1" @click="updateDrive('finish')">我已授权</button>
                 </template>
                 <template v-else>
                   <p class="text-nexus-muted">每张新卡需要授权一次才能写入云盘。</p>
-                  <button type="button" class="nexus-btn-secondary px-2 py-1" @click="beginDrive"><Cloud class="h-3.5 w-3.5" />挂载谷歌云盘</button>
+                  <button type="button" class="nexus-btn-secondary px-2 py-1" @click="updateDrive('begin')"><Cloud class="h-3.5 w-3.5" />挂载谷歌云盘</button>
                 </template>
               </div>
             </div>

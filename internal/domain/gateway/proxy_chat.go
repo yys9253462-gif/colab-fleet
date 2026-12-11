@@ -271,10 +271,7 @@ func (s *Service) forwardChatUnary(
 		return err
 	}
 
-	promptTok, compTok := extractUsageInts(respObj)
-	if promptTok == 0 {
-		promptTok = estimateChatPromptTokens(origPayload)
-	}
+	promptTok, compTok := unaryChatUsage(origPayload, respObj)
 	modelName, _ := origPayload["model"].(string)
 	latency := time.Since(started).Milliseconds()
 
@@ -316,8 +313,7 @@ func (s *Service) forwardChatStream(
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-		return false, ClassifyUpstreamHTTPStatus("流式对话推理引擎", resp.StatusCode, errBody)
+		return false, readStreamUpstreamError("流式对话推理引擎", resp, cancelStream, idleTimeout)
 	}
 	if err := validateStreamType(resp); err != nil {
 		return false, err

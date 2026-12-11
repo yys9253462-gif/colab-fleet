@@ -311,17 +311,13 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 	if err != nil {
 		return DeploymentStopResponse{}, err
 	}
+	alreadyStopped := DeploymentStopResponse{
+		OK: true, DeploymentID: dep.ID, RecipeName: dep.RecipeName, ModelName: dep.ModelName,
+		PreviousStatus: "stopped", CurrentStatus: "stopped", AlreadyStopped: true,
+		Message: "该模型部署已处于停服状态（幂等返回）",
+	}
 	if dep.Status == "stopped" {
-		return DeploymentStopResponse{
-			OK:             true,
-			DeploymentID:   dep.ID,
-			RecipeName:     dep.RecipeName,
-			ModelName:      dep.ModelName,
-			PreviousStatus: dep.Status,
-			CurrentStatus:  "stopped",
-			AlreadyStopped: true,
-			Message:        "该模型部署已处于停服状态（幂等返回）",
-		}, nil
+		return alreadyStopped, nil
 	}
 
 	port := extractPort(dep.Params, nil, defaultPortForProtocol(dep.TuningProtocol))
@@ -332,8 +328,13 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		if err := s.cleanDeploymentPort(ctx, dep.NodeID, port); err != nil {
 			return DeploymentStopResponse{}, err
 		}
+		// 显卡已确认清理。调用方断线后仍需在持有节点锁期间回写路由、孤立密钥和审计。
+		var done context.CancelFunc
+		ctx, done = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer done()
 	}
 
+	changed := false
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -341,26 +342,43 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		// 在停服事务内读取当前专属密钥，避免与重签交叉时只停用旧密钥而漏掉新密钥。
+		// 节点结算可能已同步停服。只对本次真正改变的部署处理路由和密钥。
 		var depKeyID sql.NullString
-		if scanErr := tx.QueryRowContext(ctx, `SELECT api_key_id FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&depKeyID); scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
-			return scanErr
+		updateErr := tx.QueryRowContext(ctx, `UPDATE recipe_deployments SET status = 'stopped'
+			WHERE id = ? AND status <> 'stopped' RETURNING api_key_id`, dep.ID).Scan(&depKeyID)
+		if errors.Is(updateErr, sql.ErrNoRows) {
+			var current string
+			err := tx.QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if err == nil && current != "stopped" {
+				return ErrConflict
+			}
+			return err
 		}
-		if _, execErr := tx.ExecContext(ctx, `UPDATE recipe_deployments SET status = 'stopped' WHERE id = ?`, dep.ID); execErr != nil {
-			return execErr
+		if updateErr != nil {
+			return updateErr
 		}
 		if depKeyID.Valid && strings.TrimSpace(depKeyID.String) != "" {
 			if err := disableOrphanedDeploymentKeysInTx(ctx, tx, []string{depKeyID.String}); err != nil {
 				return err
 			}
 		}
-		return tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		changed = true
+		return nil
 	})
 	if err != nil {
 		return DeploymentStopResponse{}, fmt.Errorf("更新部署停服状态失败: %w", err)
 	}
+	if !changed {
+		return alreadyStopped, nil
+	}
 	s.resetProbeFailure(dep.ID)
-	s.writeAudit(ctx, actor, "deployment.stop", dep.ID, "ok", fmt.Sprintf("下线模型 %s（节点 %s 端口 %d）并自动停用专属密钥", dep.ModelName, dep.NodeID, port))
+	s.writeAudit(ctx, actor, "deployment.stop", dep.ID, "ok", fmt.Sprintf("下线模型 %s（节点 %s 端口 %d），仅停用无其他活跃部署引用的专属密钥", dep.ModelName, dep.NodeID, port))
 	return DeploymentStopResponse{
 		OK:                  true,
 		DeploymentID:        dep.ID,

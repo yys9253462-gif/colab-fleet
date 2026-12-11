@@ -198,12 +198,17 @@ def cmd_status(job, args):
             step, loss = min(total, int(e) * per + int(s)), float(l)
         prune_qwen_epochs(job)
     alive = bool(proc_alive(job))
+    marker = job / "stop_requested"
+    if not alive and marker.is_file():
+        alive = bool(stop_members(read_json(marker, {})))
     code = (job / "exit_code").read_text().strip() if (job / "exit_code").is_file() else ""
     weights = result_dir(job, model, meta) / RESULT_FILES[model][0]
     if alive:
         state = "running"
     elif code == "0" and weights.is_file():
         state, step = "done", total
+    elif marker.is_file():
+        state = "cancelled"
     elif code or meta:
         state = "failed"
     else:
@@ -310,14 +315,36 @@ def kill_job(job, sig):
 
 
 def cmd_cancel(job, args):
-    if kill_job(job, signal.SIGTERM):
-        for _ in range(20):
-            if not proc_alive(job):
+    marker = job / "stop_requested"
+    pid = proc_alive(job)
+    ticket = read_json(marker, {})
+    if pid and not ticket:
+        # 老版本的运行器也把任务目录写在命令行，并以自己的 PID 创建独立会话。
+        members = live_group(pid)
+        born = members.get(str(pid))
+        if born is not None and proc_alive(job) == pid and group_member(pid, pid) == born:
+            ticket = {"group": pid, "members": members, "boot": Path("/proc/sys/kernel/random/boot_id").read_text()}
+            write_stop_ticket(job, ticket)
+    if ticket:
+        for sig, delay in ((signal.SIGTERM, 1), (signal.SIGKILL, 0.1)):
+            members = stop_members(ticket)
+            if not members:
                 break
-            time.sleep(1)
-        kill_job(job, signal.SIGKILL)
-    (job / "exit_code").write_text("143")
-    emit({"ok": True})
+            signal_members(ticket["group"], members, sig)
+            for _ in range(20):
+                members = stop_members(ticket)
+                if not members:
+                    break
+                if members != ticket["members"]:
+                    ticket["members"] = members
+                    write_stop_ticket(job, ticket)
+                time.sleep(delay)
+        if stop_members(ticket):
+            fail("显卡上的训练进程仍在运行，请稍后重试")
+        write_stop_ticket(job, {})
+    exit_file = job / "exit_code"
+    completed = exit_file.is_file() and exit_file.read_text().strip() == "0"
+    emit({"ok": True, "stopped": marker.is_file() and not completed})
 
 
 def cmd_cleanup(job, args):

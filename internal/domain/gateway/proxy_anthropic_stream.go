@@ -40,8 +40,7 @@ func (s *Service) forwardAnthropicStream(
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-		return false, ClassifyUpstreamHTTPStatus("Anthropic 流式转译上游", resp.StatusCode, errBody)
+		return false, readStreamUpstreamError("Anthropic 流式转译上游", resp, cancelStream, idleTimeout)
 	}
 	if err := validateStreamType(resp); err != nil {
 		return false, err
