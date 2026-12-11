@@ -487,7 +487,7 @@ func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID strin
 				ctx,
 				`UPDATE pool_nodes
 				 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
-				     vram_used_gb = 0.0, gpu_util_percent = 0.0,
+				     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
 				     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
 				     verified_stopped = 1, keep_alive_enabled=0, updated_at = ?
 				 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'

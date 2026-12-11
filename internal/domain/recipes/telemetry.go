@@ -405,8 +405,10 @@ UPDATE pool_nodes SET
 	vram_used_gb = COALESCE(?, vram_used_gb),
 	vram_total_gb = COALESCE(?, vram_total_gb),
 	gpu_util_percent = COALESCE(?, gpu_util_percent),
+	vram_used_observed = vram_used_observed OR ?,
+	gpu_util_observed = gpu_util_observed OR ?,
 	updated_at = ?
-WHERE id = ?`, usedGB, totalGB, utilPct, core.UTCNowISO(), nodeID)
+WHERE id = ?`, usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO(), nodeID)
 		return err
 	})
 }

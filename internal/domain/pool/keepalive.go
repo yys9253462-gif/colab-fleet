@@ -338,7 +338,7 @@ func (s *Service) executeKeepAliveForNode(
 				ctx,
 				`UPDATE pool_nodes
 				 SET status = 'stopped', keep_alive_enabled = 0, verified_stopped = 1,
-				     vram_used_gb = 0.0, gpu_util_percent = 0.0,
+				     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
 				     last_keep_alive_error = '云端会话已终止回收', updated_at = ?
 				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=?
 				   AND status IN ('running','warm') AND colab_presence_revision=?`,
@@ -439,6 +439,11 @@ func (s *Service) executeKeepAliveForNode(
 			}
 			diskTot := RoundFloat(res.Telemetry.DiskTotalGB, 2)
 			diskUsed := RoundFloat(res.Telemetry.DiskUsedGB, 2)
+			var diskTotalValue any
+			if diskTot > 0 {
+				diskTotalValue = diskTot
+				diskUsed = min(diskUsed, diskTot)
+			}
 			row = s.store.SQL.QueryRowContext(
 				ctx,
 				`UPDATE pool_nodes
@@ -447,11 +452,13 @@ func (s *Service) executeKeepAliveForNode(
 				     vram_total_gb = COALESCE(?, vram_total_gb),
 				     vram_used_gb = COALESCE(?, vram_used_gb),
 				     gpu_util_percent = COALESCE(?, gpu_util_percent),
-				     disk_total_gb = CASE WHEN ? > 0 THEN ? ELSE disk_total_gb END,
+				     vram_used_observed = vram_used_observed OR ?,
+				     gpu_util_observed = gpu_util_observed OR ?,
+				     disk_total_gb = COALESCE(?, disk_total_gb),
 				     disk_used_gb = CASE
-				       WHEN ? > 0 AND ? > ? THEN ?
-				       WHEN ? <= 0 AND disk_total_gb > 0 AND ? > disk_total_gb THEN disk_total_gb
-				       ELSE ?
+				       WHEN ? THEN ?
+				       WHEN ? THEN CASE WHEN disk_total_gb > 0 AND disk_total_gb < ? THEN disk_total_gb ELSE ? END
+				       ELSE disk_used_gb
 				     END,
 				     proxy_url = CASE WHEN ? <> '' THEN ? ELSE proxy_url END,
 				     proxy_token_encrypted = CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
@@ -460,10 +467,9 @@ func (s *Service) executeKeepAliveForNode(
 				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`+returningReadings,
 				nextCount, nowISO, nowISO,
 				gpuTotal, gpuUsed, gpuUtil,
-				diskTot, diskTot,
-				diskTot, diskUsed, diskTot, diskTot,
-				diskTot, diskUsed,
-				diskUsed,
+				gpuUsed != nil, gpuUtil != nil,
+				diskTotalValue, diskTot > 0, diskUsed,
+				diskUsed > 0, diskUsed, diskUsed,
 				res.ProxyURL, res.ProxyURL,
 				encProxyToken, encProxyToken,
 				res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt,
@@ -506,23 +512,13 @@ func (s *Service) executeKeepAliveForNode(
 		LastKeepAliveAt: &nowISO,
 		Message:         fmt.Sprintf("节点「%s」保活心跳成功（累计 %d 次）", nodeName, nextCount),
 	}
-	if updated, getErr := s.GetNode(ctx, nodeID); getErr == nil {
-		hb.VRAMTotalGB = updated.VRAMTotalGB
-		hb.VRAMUsedGB = updated.VRAMUsedGB
-		hb.VRAMPercent = updated.VRAMPercent
-		hb.GPUUtilPercent = updated.GPUUtilPercent
-		hb.GPUTemperatureC = updated.GPUTemperatureC
-		hb.DiskTotalGB = updated.DiskTotalGB
-		hb.DiskUsedGB = updated.DiskUsedGB
-	} else {
-		hb.VRAMTotalGB = saved.VRAMTotalGB
-		hb.VRAMUsedGB = saved.VRAMUsedGB
-		hb.VRAMPercent = CalcVRAMPercent(hb.VRAMUsedGB, hb.VRAMTotalGB)
-		hb.GPUUtilPercent = saved.GPUUtilPercent
-		hb.GPUTemperatureC = s.getNodeTemperature(nodeID)
-		hb.DiskTotalGB = saved.DiskTotalGB
-		hb.DiskUsedGB = saved.DiskUsedGB
-	}
+	hb.VRAMTotalGB = saved.VRAMTotalGB
+	hb.VRAMUsedGB = saved.VRAMUsedGB
+	hb.VRAMPercent = CalcVRAMPercent(saved.VRAMUsedGB, saved.VRAMTotalGB)
+	hb.GPUUtilPercent = saved.GPUUtilPercent
+	hb.GPUTemperatureC = s.getNodeTemperature(nodeID)
+	hb.DiskTotalGB = saved.DiskTotalGB
+	hb.DiskUsedGB = saved.DiskUsedGB
 	return hb
 }
 

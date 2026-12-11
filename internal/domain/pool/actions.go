@@ -22,13 +22,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		return StopNodeResult{}, err
 	}
 	if node.Status == "stopped" && node.VerifiedStopped {
-		return StopNodeResult{
-			OK:              true,
-			NodeID:          node.ID,
-			Status:          "stopped",
-			VerifiedStopped: true,
-			Message:         nodeStopMessage(node, true) + "，无需重复操作",
-		}, nil
+		return existingStopReceipt(node, true), nil
 	}
 	if node.LockHolder != nil && *node.LockHolder != "" && !req.Force {
 		return StopNodeResult{}, fmt.Errorf("%w: 节点当前被「%s」独占锁定，请先解锁或传入 force=true 强制释放", ErrNodeStateConflict, *node.LockHolder)
@@ -61,6 +55,12 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			return StopNodeResult{}, ErrStopNotVerified
 		}
 		verifiedStopped = verified
+		if node.Mode == string(core.ModeLive) {
+			// 云端已返回本次策略所需的释放回执。浏览器断线后仍应关闭路由并完成本地结算。
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+		}
 	} else {
 		// 停用自有 SSH 节点时同步断开底层持久隧道与本机端口转发，根治连接与监听端口泄漏。
 		s.invalidateNodeTunnel(node.ID)
@@ -75,6 +75,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 
 	var plan SettlementPlan
 	var cascaded int
+	var alreadyRecorded bool
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -90,7 +91,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			`UPDATE pool_nodes
 			 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
 			     keep_alive_enabled = 0, verified_stopped = ?,
-			     vram_used_gb = 0.0, gpu_util_percent = 0.0, updated_at = ?
+			     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE, updated_at = ?
 			 WHERE id = ? AND status <> 'stopped'`, verifiedFlag, nowISO, node.ID)
 		if err != nil {
 			return err
@@ -100,9 +101,34 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			return err
 		}
 		plan = SettlementPlan{}
-		if changed == 0 && verifiedStopped {
-			if _, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET verified_stopped = 1, updated_at = ? WHERE id = ? AND verified_stopped = 0", nowISO, node.ID); err != nil {
-				return err
+		cascaded = 0
+		if changed == 0 {
+			var confirmed int64
+			if verifiedStopped {
+				upgrade, err := tx.ExecContext(ctx, `UPDATE pool_nodes SET verified_stopped = 1, updated_at = ?
+					WHERE id = ? AND status = 'stopped' AND verified_stopped = 0`, nowISO, node.ID)
+				if err != nil {
+					return err
+				}
+				confirmed, err = upgrade.RowsAffected()
+				if err != nil {
+					return err
+				}
+			}
+			if confirmed == 0 {
+				// 并发停机或自动清理已经完成，迟到的回执不能再次结算、下线模型或降低确认级别。
+				var stored bool
+				err := tx.QueryRowContext(ctx, `SELECT verified_stopped FROM pool_nodes WHERE id=? AND status='stopped'`, node.ID).Scan(&stored)
+				if errors.Is(err, sql.ErrNoRows) {
+					if !verifiedStopped {
+						return ErrNodeNotFound
+					}
+				} else if err != nil {
+					return err
+				}
+				verifiedStopped = verifiedStopped || stored
+				alreadyRecorded = true
+				return nil
 			}
 		}
 		if changed == 1 && node.SourceType == "colab" && node.AccountID != nil && *node.AccountID != "" {
@@ -137,15 +163,16 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			}
 		}
 
-		var casErr error
-		cascaded, casErr = CascadeStopNodeDeploymentsInTx(ctx, tx, node.ID, reason, nowISO)
-		if casErr != nil {
-			return casErr
-		}
-
-		if node.AccountID != nil && *node.AccountID != "" {
-			if err := RecalculateAccountBurnRateInTx(ctx, tx, *node.AccountID, node.Mode, nowISO); err != nil {
+		if changed == 1 {
+			cascaded, err = CascadeStopNodeDeploymentsInTx(ctx, tx, node.ID, reason, nowISO)
+			if err != nil {
 				return err
+			}
+
+			if node.AccountID != nil && *node.AccountID != "" {
+				if err := RecalculateAccountBurnRateInTx(ctx, tx, *node.AccountID, node.Mode, nowISO); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -163,6 +190,9 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 	})
 	if err != nil {
 		return StopNodeResult{}, err
+	}
+	if alreadyRecorded {
+		return existingStopReceipt(node, verifiedStopped), nil
 	}
 	s.invalidateNodeTunnel(node.ID)
 
@@ -190,6 +220,13 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		CascadedDeployments: cascaded,
 		Message:             msg,
 	}, nil
+}
+
+func existingStopReceipt(node NodeOut, verified bool) StopNodeResult {
+	return StopNodeResult{
+		OK: true, NodeID: node.ID, Status: "stopped", VerifiedStopped: verified,
+		Message: nodeStopMessage(node, verified) + "，本次未重复结算",
+	}
 }
 
 // StartNode 重新启用已停用的自有 SSH 显卡节点（非 SSH 节点拒绝 400；已运行幂等返回；实机模式先执行短超时探活）。

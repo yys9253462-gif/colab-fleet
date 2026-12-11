@@ -121,7 +121,7 @@ func (s *Service) getNodeTemperature(nodeID string) *float64 {
 
 const nodeSelectColumns = `
 	SELECT n.id, n.name, n.note, n.source_type, n.account_id, COALESCE(a.alias, ''),
-	       n.gpu_type, n.vram_total_gb, n.vram_used_gb, n.disk_total_gb, n.disk_used_gb,
+	       n.gpu_type, n.vram_total_gb, n.vram_used_gb, n.vram_used_observed, n.gpu_util_observed, n.disk_total_gb, n.disk_used_gb,
 	       n.gpu_util_percent, n.cu_per_hour, n.status, n.lock_holder, n.locked_at,
 	       n.warm_ttl_seconds, n.idle_seconds, n.endpoint_url,
 	       n.ssh_host, n.ssh_port, n.ssh_user, n.ssh_auth_type, n.ssh_credential_encrypted,
@@ -137,7 +137,7 @@ func (s *Service) effectiveMode(ctx context.Context) core.RuntimeMode {
 	if s.store == nil || s.store.SQL == nil {
 		return s.mode
 	}
-	return core.ResolveRuntimeMode(ctx, s.store.SQL, s.mode)
+	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.mode)
 }
 
 // ListNodes 按可选来源与状态过滤查询当前运行模式下的混合算力节点列表及全局统计。
@@ -146,7 +146,7 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 	// 先独立完成只读聚合再打开节点主游标，严防 SQLite 单连接池嵌套 QueryContext 引发死锁。
 	depOverlay := s.loadActiveDeploymentOverlayByNode(ctx, mode)
 
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		nodeSelectColumns+`WHERE n.mode = ?
 		 ORDER BY
@@ -203,8 +203,8 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 }
 
 type nodeDeploymentOverlay struct {
-	depCount   int
-	estVRAMGB  float64
+	depCount  int
+	estVRAMGB float64
 }
 
 func (s *Service) loadActiveDeploymentOverlayByNode(ctx context.Context, mode string) map[string]nodeDeploymentOverlay {
@@ -212,7 +212,7 @@ func (s *Service) loadActiveDeploymentOverlayByNode(ctx context.Context, mode st
 	if s.store == nil || s.store.SQL == nil {
 		return out
 	}
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT d.node_id, COUNT(1), COALESCE(SUM(COALESCE(r.estimated_vram_gb, 4.0)), 0.0)
 		 FROM recipe_deployments d
@@ -235,8 +235,7 @@ func (s *Service) loadActiveDeploymentOverlayByNode(ctx context.Context, mode st
 	return out
 }
 
-// applyNodeDeploymentTelemetryOverlay 当在线节点已有活跃模型部署且库内实时显存/负载仍为 0 时（如演练模式或首次探活到达前），
-// 按关联部署估算值补全只读展示，确保「算力总览」与「我的在线模型」口径完全一致；已有真实非零遥测时绝不覆盖。
+// applyNodeDeploymentTelemetryOverlay 为尚无观测的指标展示活跃部署估算，已观测的零值也原样保留。
 func applyNodeDeploymentTelemetryOverlay(node *NodeOut, ov nodeDeploymentOverlay, mode string) {
 	if node == nil || ov.depCount <= 0 {
 		return
@@ -244,7 +243,7 @@ func applyNodeDeploymentTelemetryOverlay(node *NodeOut, ov nodeDeploymentOverlay
 	if node.Status != "running" && node.Status != "warm" {
 		return
 	}
-	if node.VRAMUsedGB <= 0.01 && node.VRAMTotalGB > 0 {
+	if !node.vramUsedObserved && node.VRAMUsedGB <= 0.01 && node.VRAMTotalGB > 0 {
 		est := ov.estVRAMGB
 		if est <= 0 {
 			est = float64(ov.depCount) * 4.0
@@ -256,7 +255,7 @@ func applyNodeDeploymentTelemetryOverlay(node *NodeOut, ov nodeDeploymentOverlay
 		node.VRAMUsedGB = RoundFloat(est, 1)
 		node.VRAMPercent = RoundFloat((node.VRAMUsedGB/node.VRAMTotalGB)*100.0, 1)
 	}
-	if node.GPUUtilPercent <= 0.01 {
+	if !node.gpuUtilObserved && node.GPUUtilPercent <= 0.01 {
 		baseUtil := 16.0 + float64(ov.depCount)*8.0
 		maxUtil := 85.0
 		if mode != string(core.ModeSimulation) {
@@ -276,7 +275,7 @@ func (s *Service) GetNode(ctx context.Context, nodeID string) (NodeOut, error) {
 	if cleanID == "" {
 		return NodeOut{}, ErrNodeNotFound
 	}
-	rows, err := s.store.SQL.QueryContext(ctx, nodeSelectColumns+`WHERE n.id = ? LIMIT 1`, cleanID)
+	rows, err := s.store.Reader().QueryContext(ctx, nodeSelectColumns+`WHERE n.id = ? LIMIT 1`, cleanID)
 	if err != nil {
 		return NodeOut{}, err
 	}
@@ -305,7 +304,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 	)
 	err := rows.Scan(
 		&n.ID, &n.Name, &n.Note, &n.SourceType, &accountID, &n.AccountAlias,
-		&n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.DiskTotalGB, &n.DiskUsedGB,
+		&n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.vramUsedObserved, &n.gpuUtilObserved, &n.DiskTotalGB, &n.DiskUsedGB,
 		&n.GPUUtilPercent, &n.CUPerHour, &n.Status, &lockHolder, &lockedAt,
 		&n.WarmTTLSeconds, &n.IdleSeconds, &endpointURL,
 		&sshHost, &n.SSHPort, &sshUser, &sshAuthType, &sshCredEnc,
@@ -507,14 +506,14 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		if *req.VRAMUsedGB < 0 || *req.VRAMUsedGB > 1024 {
 			return NodeOut{}, fmt.Errorf("%w: 已用显存超出合法范围", ErrInvalidInput)
 		}
-		sets = append(sets, "vram_used_gb = ?")
+		sets = append(sets, "vram_used_gb = ?", "vram_used_observed = TRUE")
 		args = append(args, RoundFloat(*req.VRAMUsedGB, 2))
 	}
 	if req.GPUUtilPercent != nil {
 		if *req.GPUUtilPercent < 0 || *req.GPUUtilPercent > 100 {
 			return NodeOut{}, fmt.Errorf("%w: 显卡利用率必须在 0~100 之间", ErrInvalidInput)
 		}
-		sets = append(sets, "gpu_util_percent = ?")
+		sets = append(sets, "gpu_util_percent = ?", "gpu_util_observed = TRUE")
 		args = append(args, RoundFloat(*req.GPUUtilPercent, 1))
 	}
 	if req.GPUTemperatureC != nil {

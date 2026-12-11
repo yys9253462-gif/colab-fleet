@@ -80,7 +80,7 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID string, 
 			defer tx.Rollback()
 			res, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes
 				SET status = 'stopped', verified_stopped = 1, keep_alive_enabled = 0, lock_holder = NULL, locked_at = NULL,
-				    vram_used_gb = 0.0, gpu_util_percent = 0.0, proxy_token_encrypted = '', jupyter_kernel_id = NULL, updated_at = ?
+				    vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE, proxy_token_encrypted = '', jupyter_kernel_id = NULL, updated_at = ?
 				WHERE id = ? AND status IN ('running', 'warm', 'orphan')`, nowISO, c.id)
 			if execErr != nil {
 				return execErr

@@ -121,10 +121,12 @@ const heartbeatMutation = useMutation({
     );
   },
   onSuccess: (res, node) => {
-    if (res.alive) {
-      ui.notify("success", `「${node.name}」心跳正常`, "已刷新代理令牌与最新显卡遥测数据");
+    if (res.ok) {
+      ui.notify("success", res.message || `「${node.name}」心跳探测成功`, res.token_refreshed ? "已刷新代理令牌" : undefined);
+    } else if (res.session_gone) {
+      ui.notify("info", `「${node.name}」云端会话已回收`, res.message || res.error_message);
     } else {
-      ui.notify("info", `「${node.name}」心跳未响应`, res.error_message || "建议排查节点网络或重新拉起");
+      ui.notify("error", `「${node.name}」心跳探测失败`, res.error_message || res.message);
     }
     invalidateAll();
   },
@@ -254,8 +256,8 @@ async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
     return;
   }
   batchHeartbeating.value = true;
-  let aliveCount = 0;
-  let unresponsiveCount = 0;
+  let successCount = 0;
+  let sessionGoneCount = 0;
   let failedCount = 0;
   try {
     // 限流分批探活（每批 3 台），避免并发打满远端会话接口
@@ -270,22 +272,20 @@ async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
         )
       );
       for (const result of settled) {
-        if (result.status === "fulfilled") {
-          if (result.value.alive) {
-            aliveCount += 1;
-          } else {
-            unresponsiveCount += 1;
-          }
+        if (result.status === "fulfilled" && result.value.ok) {
+          successCount += 1;
+        } else if (result.status === "fulfilled" && result.value.session_gone) {
+          sessionGoneCount += 1;
         } else {
           failedCount += 1;
         }
       }
     }
-    const tone = failedCount > 0 || unresponsiveCount > 0 ? "info" : "success";
+    const tone = failedCount > 0 ? "error" : sessionGoneCount > 0 ? "info" : "success";
     ui.notify(
       tone,
       `批量心跳探活完成（共 ${candidates.length} 台）`,
-      `在线正常 ${aliveCount} 台 · 未响应 ${unresponsiveCount} 台 · 异常 ${failedCount} 台`
+      `成功 ${successCount} 台 · 会话已回收 ${sessionGoneCount} 台 · 失败 ${failedCount} 台`
     );
     invalidateAll();
   } finally {

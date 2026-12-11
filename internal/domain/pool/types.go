@@ -48,6 +48,8 @@ type TelemetrySnapshot struct {
 
 // NodeOut 为混合算力池单节点对外脱敏视图（绝不包含明文私钥、SSH 密码或代理令牌）。
 type NodeOut struct {
+	vramUsedObserved         bool
+	gpuUtilObserved          bool
 	ID                       string   `json:"id" doc:"节点唯一编号"`
 	Name                     string   `json:"name" doc:"节点展示名称"`
 	Note                     string   `json:"note" doc:"节点备注"`
@@ -92,16 +94,16 @@ type NodeOut struct {
 
 // PoolStats 汇总当前算力池核心规模与实时燃烧率指标。
 type PoolStats struct {
-	TotalNodes          int     `json:"total_nodes" doc:"节点总数"`
-	RunningNodes        int     `json:"running_nodes" doc:"运行中节点数"`
-	WarmNodes           int     `json:"warm_nodes" doc:"热池待命节点数"`
-	OrphanNodes         int     `json:"orphan_nodes" doc:"游离告警节点数"`
-	SSHNodes            int     `json:"ssh_nodes" doc:"自有安全外壳显卡节点数"`
-	ActiveBillingNodes  int     `json:"active_billing_nodes" doc:"当前正在计费的云端显卡节点数"`
-	TotalBurnRatePerHr  float64 `json:"total_burn_rate_per_hour" doc:"当前全池每小时总算力燃烧速率（CU/h）"`
-	TotalVRAMGB         float64 `json:"total_vram_gb" doc:"在线显卡总显存容量（GB）"`
-	UsedVRAMGB          float64 `json:"used_vram_gb" doc:"在线显卡已占用显存（GB）"`
-	Mode                string  `json:"mode" doc:"当前运行模式"`
+	TotalNodes         int     `json:"total_nodes" doc:"节点总数"`
+	RunningNodes       int     `json:"running_nodes" doc:"运行中节点数"`
+	WarmNodes          int     `json:"warm_nodes" doc:"热池待命节点数"`
+	OrphanNodes        int     `json:"orphan_nodes" doc:"游离告警节点数"`
+	SSHNodes           int     `json:"ssh_nodes" doc:"自有安全外壳显卡节点数"`
+	ActiveBillingNodes int     `json:"active_billing_nodes" doc:"当前正在计费的云端显卡节点数"`
+	TotalBurnRatePerHr float64 `json:"total_burn_rate_per_hour" doc:"当前全池每小时总算力燃烧速率（CU/h）"`
+	TotalVRAMGB        float64 `json:"total_vram_gb" doc:"在线显卡总显存容量（GB）"`
+	UsedVRAMGB         float64 `json:"used_vram_gb" doc:"在线显卡已占用显存（GB）"`
+	Mode               string  `json:"mode" doc:"当前运行模式"`
 }
 
 // CreateSSHNodeRequest 新增自有 SSH 显卡服务器纳管请求。
@@ -147,23 +149,23 @@ type ClearStoppedNodesResult struct {
 
 // StopNodeRequest 停止并释放节点请求。
 type StopNodeRequest struct {
-	Force                bool   `json:"force,omitempty" doc:"是否强制释放已加锁节点"`
-	EnforceDoubleCheck   *bool  `json:"enforce_double_check,omitempty" doc:"是否强制执行云端停费二次复核（默认 true）"`
-	Reason               string `json:"reason,omitempty" maxLength:"200" doc:"停机原因说明"`
+	Force              bool   `json:"force,omitempty" doc:"是否强制释放已加锁节点"`
+	EnforceDoubleCheck *bool  `json:"enforce_double_check,omitempty" doc:"是否强制执行云端停费二次复核（默认 true）"`
+	Reason             string `json:"reason,omitempty" maxLength:"200" doc:"停机原因说明"`
 }
 
 // StopNodeResult 停止节点与防双重记账结算回执。
 type StopNodeResult struct {
-	OK                     bool    `json:"ok" doc:"是否成功停机释放"`
-	NodeID                 string  `json:"node_id" doc:"节点编号"`
-	Status                 string  `json:"status" doc:"停机后节点状态"`
-	VerifiedStopped        bool    `json:"verified_stopped" doc:"是否已通过停费二次复核"`
-	SettledCU              float64 `json:"settled_cu" doc:"本次停机实际补记的算力单元数（已防双重记账）"`
-	AlreadySyncedCU        float64 `json:"already_synced_cu" doc:"本会话窗口内已通过谷歌官方同步实扣的算力单元数"`
-	SettledMinutes         float64 `json:"settled_minutes" doc:"本次补记折算时长（分钟）"`
-	DedupSkipped           bool    `json:"dedup_skipped" doc:"是否因已被官方同步全额覆盖而跳过重复记账"`
-	CascadedDeployments    int     `json:"cascaded_deployments" doc:"同事务级联下线的关联推理部署数量"`
-	Message                string  `json:"message" doc:"中文操作回执"`
+	OK                  bool    `json:"ok" doc:"是否成功停机释放"`
+	NodeID              string  `json:"node_id" doc:"节点编号"`
+	Status              string  `json:"status" doc:"停机后节点状态"`
+	VerifiedStopped     bool    `json:"verified_stopped" doc:"是否已通过停费二次复核"`
+	SettledCU           float64 `json:"settled_cu" doc:"本次停机实际补记的算力单元数（已防双重记账）"`
+	AlreadySyncedCU     float64 `json:"already_synced_cu" doc:"本会话窗口内已通过谷歌官方同步实扣的算力单元数"`
+	SettledMinutes      float64 `json:"settled_minutes" doc:"本次补记折算时长（分钟）"`
+	DedupSkipped        bool    `json:"dedup_skipped" doc:"是否因已被官方同步全额覆盖而跳过重复记账"`
+	CascadedDeployments int     `json:"cascaded_deployments" doc:"同事务级联下线的关联推理部署数量"`
+	Message             string  `json:"message" doc:"中文操作回执"`
 }
 
 // KeepAliveToggleRequest 节点保活开关与周期调整请求。

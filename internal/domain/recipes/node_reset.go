@@ -91,7 +91,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		}
 	}
 	if out.VRAMUsedGB != nil {
-		_, _ = s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = ?, updated_at = ? WHERE id = ?`, *out.VRAMUsedGB, core.UTCNowISO(), cleanID)
+		_, _ = s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = ?, vram_used_observed = TRUE, updated_at = ? WHERE id = ?`, *out.VRAMUsedGB, core.UTCNowISO(), cleanID)
 	}
 	out.OK = true
 	out.StoppedDeployments = len(deps)
