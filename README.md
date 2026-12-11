@@ -4,6 +4,14 @@
 
 新安装默认使用**真实模式**。安装面板和设置口令不会申请显卡。[v2.1.6 发行说明与下载](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.1.6)
 
+## 下载 Windows 版
+
+[直接下载 Windows EXE（Windows 10/11 x64）](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.6/colab-nexus-v2-windows-amd64.exe) · [下载 ZIP（含启动脚本和中文说明）](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.6/colab-nexus-v2-windows-amd64.zip)
+
+双击 EXE，浏览器会打开本机面板。首次使用时设置管理员口令，然后到「显卡池」添加自己的 GPU 服务器。使用期间保持程序窗口打开。如果浏览器没有自动打开，复制窗口中显示的网址即可。
+
+如果要绑定 Google 账号、申请 Colab 云端显卡，请在 WSL2 Ubuntu 或 Linux VPS 上安装面板，再用 Windows 浏览器访问。[安装步骤](#安装到-vps)
+
 ## 安装到 VPS
 
 要使用 Colab 云端显卡，在启用 systemd 的 Debian 或 Ubuntu 上运行下面的命令。支持 x86-64 和 ARM64，联网首装会一起安装官方 Colab CLI。Windows 用户也可以在启用了 systemd 的 WSL2 Ubuntu 终端中运行。已用 root 登录时，省略命令中的 `sudo`。
@@ -14,10 +22,6 @@ curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/downlo
 
 - 装在 **VPS** 时，在自己的电脑上执行安装器给出的 SSH 转发命令，保持终端打开，再访问提示的网址。默认端口是 8765，实际端口可用 `sudo colab-fleet --status` 查看。
 - 装在 **WSL2** 时，在同一台 Windows 电脑打开 `http://localhost:8765`。若安装器分配了其他端口，使用它显示的网址。
-
-## 下载 Windows 版
-
-Windows 10/11 x64 桌面版适合管理自有显卡主机。完整解压 ZIP，双击「启动星穹算力台.cmd」，浏览器会自动打开面板。要绑定 Google 账号并申请 Colab 显卡，请使用上面的 WSL2 或 VPS 安装方式。[下载 Windows ZIP（含中文说明）](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.6/colab-nexus-v2-windows-amd64.zip)
 
 ## 使用 Docker Compose 安装
 
