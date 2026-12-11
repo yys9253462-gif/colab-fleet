@@ -2,12 +2,66 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestExportBackupSkipsInvalidJSONWithWarnings(t *testing.T) {
+	env := newLedgerTestEnv(t)
+	const preset = "INSERT INTO racer_presets(id,name,gpu_tiers_json,account_ids_json,created_at,updated_at) VALUES(?,?,?,?,'','')"
+	const recipe = "INSERT INTO recipes(id,name,category,description,workflow_json,extracted_params_json,created_at,updated_at) VALUES(?,?,'custom','',?,?,'','')"
+	if _, err := env.store.SQL.Exec(preset, "keep-preset", "正常预设", `["T4-16GB"]`, "[]"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.store.SQL.Exec(recipe, "keep-recipe", "正常配方", "{}", "[]"); err != nil {
+		t.Fatal(err)
+	}
+	const marker = "不应进入快照的测试内容"
+	tests := []struct{ id, insert, first, second, section, field string }{
+		{"bad-tiers", preset, "[" + marker, "[]", "抢卡预设", "显卡档位"},
+		{"bad-accounts", preset, `["T4-16GB"]`, "{" + marker, "抢卡预设", "账号列表"},
+		{"bad-workflow", recipe, "{" + marker, "[]", "自定义配方", "工作流"},
+		{"bad-params", recipe, "{}", `{"test":"` + marker + `"}`, "自定义配方", "提取参数"},
+	}
+	for i, tc := range tests {
+		if _, err := env.store.SQL.Exec(tc.insert, tc.id, "损坏记录", tc.first, tc.second); err != nil {
+			t.Fatal(err)
+		}
+		res := env.doJSON(t, http.MethodGet, "/api/system/backup", nil, true)
+		if res.Code != http.StatusOK {
+			t.Fatalf("含 %s 的脱敏备份应成功导出，实际 HTTP %d", tc.id, res.Code)
+		}
+		var got struct {
+			Presets  []BackupPresetItem       `json:"racer_presets"`
+			Recipes  []BackupCustomRecipeItem `json:"custom_recipes"`
+			Warnings []string                 `json:"warnings"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Presets) != 1 || got.Presets[0].ID != "keep-preset" || len(got.Recipes) != 1 || got.Recipes[0].ID != "keep-recipe" {
+			t.Fatal("未正确保留正常条目或跳过损坏条目")
+		}
+		if len(got.Warnings) != i+1 || strings.Contains(res.Body.String(), marker) {
+			t.Fatalf("导出警告数量或脱敏内容异常，警告数 %d", len(got.Warnings))
+		}
+		for _, bad := range tests[:i+1] {
+			found := slices.ContainsFunc(got.Warnings, func(warning string) bool {
+				return strings.Contains(warning, bad.id) && strings.Contains(warning, bad.section) &&
+					strings.Contains(warning, bad.field) && strings.Contains(warning, "JSON")
+			})
+			if !found {
+				t.Errorf("缺少 %s %s 的 %s JSON 解析警告", bad.section, bad.id, bad.field)
+			}
+		}
+	}
+}
 
 func assertBackupAuditCount(t *testing.T, env *ledgerTestEnv, want int) {
 	t.Helper()
@@ -51,13 +105,8 @@ func TestExportBackupRejectsUnreadableSection(t *testing.T) {
 
 func TestExportBackupRejectsUnreadableRow(t *testing.T) {
 	const insertPreset = "INSERT INTO racer_presets (id,name,gpu_tiers_json,account_ids_json,min_vram_gb,created_at,updated_at) "
-	const insertRecipe = "INSERT INTO recipes (id,name,category,description,workflow_json,extracted_params_json,created_at,updated_at) "
 	tests := []struct{ name, setup string }{
 		{"scan", insertPreset + "VALUES ('p','测试','[]','[]','非数值','','')"},
-		{"preset_tiers", insertPreset + "VALUES ('p','测试','[','[]',0,'','')"},
-		{"preset_accounts", insertPreset + "VALUES ('p','测试','[]','[',0,'','')"},
-		{"recipe_workflow", insertRecipe + "VALUES ('r','测试','custom','','{','[]','','')"},
-		{"recipe_params", insertRecipe + "VALUES ('r','测试','custom','','{}','[','','')"},
 		{"cursor", `ALTER TABLE workbench_snippets RENAME TO original_snippets;
 			CREATE VIEW workbench_snippets AS
 			SELECT 's' AS id, '巡检' AS title, '' AS command, 'general' AS category,

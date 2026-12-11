@@ -194,7 +194,12 @@ func (s *Service) SetupAdmin(ctx context.Context, password string) (token string
 	}
 	now := core.UTCNowISO()
 	err = db.RunWithRetry(ctx, 5, func() error {
-		result, execErr := s.store.SQL.ExecContext(
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		result, execErr := tx.ExecContext(
 			ctx,
 			`INSERT INTO admin_auth (id, password_hash, password_salt, using_default_password, updated_at)
 			 VALUES (1, ?, ?, 0, ?) ON CONFLICT (id) DO NOTHING`,
@@ -207,12 +212,19 @@ func (s *Service) SetupAdmin(ctx context.Context, password string) (token string
 		if execErr == nil && changed == 0 {
 			return ErrAlreadyInitialized
 		}
-		return execErr
+		if execErr != nil {
+			return execErr
+		}
+		token, expiresAt, execErr = s.insertVerifiedSession(ctx, hashHex, salt, tx.ExecContext)
+		if execErr != nil {
+			return execErr
+		}
+		return tx.Commit()
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("写入管理员初始口令失败: %w", err)
+		return "", "", fmt.Errorf("保存管理员初始口令和首个会话失败: %w", err)
 	}
-	return s.createSession(ctx, hashHex, salt)
+	return token, expiresAt, nil
 }
 
 // Login 校验管理员口令并实施滑动窗口防爆破保护。
@@ -254,7 +266,17 @@ func (s *Service) Login(ctx context.Context, password, clientKey string) (token 
 	return tok, exp, 0, err
 }
 
-func (s *Service) createSession(ctx context.Context, verifiedHash, verifiedSalt string) (string, string, error) {
+func (s *Service) createSession(ctx context.Context, verifiedHash, verifiedSalt string) (token, expiresAt string, err error) {
+	err = db.RunWithRetry(ctx, 5, func() error {
+		var insertErr error
+		token, expiresAt, insertErr = s.insertVerifiedSession(ctx, verifiedHash, verifiedSalt, s.store.SQL.ExecContext)
+		return insertErr
+	})
+	return token, expiresAt, err
+}
+
+// 首装在创建管理员的事务内签发，普通登录沿用独立的受保护写入。
+func (s *Service) insertVerifiedSession(ctx context.Context, verifiedHash, verifiedSalt string, exec func(context.Context, string, ...any) (sql.Result, error)) (string, string, error) {
 	rawToken, err := core.GenerateSessionToken()
 	if err != nil {
 		return "", "", err
@@ -270,17 +292,14 @@ func (s *Service) createSession(ctx context.Context, verifiedHash, verifiedSalt 
 	if s.store.Dialect == db.DialectPostgres {
 		query += " FOR SHARE"
 	}
-	err = db.RunWithRetry(ctx, 5, func() error {
-		res, err := s.store.SQL.ExecContext(ctx, query, tokenHash, nowISO, expISO, verifiedHash, verifiedSalt)
-		if err != nil {
-			return err
+	res, err := exec(ctx, query, tokenHash, nowISO, expISO, verifiedHash, verifiedSalt)
+	if err == nil {
+		var changed int64
+		changed, err = res.RowsAffected()
+		if err == nil && changed == 0 {
+			err = ErrInvalidCredentials
 		}
-		n, err := res.RowsAffected()
-		if err == nil && n == 0 {
-			return ErrInvalidCredentials
-		}
-		return err
-	})
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("创建管理员会话失败: %w", err)
 	}

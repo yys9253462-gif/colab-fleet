@@ -142,14 +142,6 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 	if s.vault == nil {
 		return nil, errors.New("加密保险箱未初始化")
 	}
-	var existingCount int
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM proxy_subscriptions`).Scan(&existingCount); err != nil {
-		return nil, fmt.Errorf("统计订阅数量失败: %w", err)
-	}
-	if existingCount >= MaxTotalSubscriptions {
-		return nil, fmt.Errorf("%w：代理订阅源数量已达上限（%d 个），请先删除旧订阅", ErrLimitExceeded, MaxTotalSubscriptions)
-	}
-
 	rawURL := strings.TrimSpace(input.URL)
 	rawContent := strings.TrimSpace(input.RawContent)
 	if rawContent == "" {
@@ -171,11 +163,9 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 				return nil, fmt.Errorf("%w：%s", ErrInvalidInput, err.Error())
 			}
 		}
-		// 远程 URL 订阅去重拦截（在发起外部网络拉取前先行核验，杜绝连点双击双倍入库）。
-		if dupName, dupErr := s.findDuplicateSubscriptionURL(ctx, rawURL); dupErr != nil {
-			return nil, dupErr
-		} else if dupName != "" {
-			return nil, fmt.Errorf("%w：该远程订阅链接已托管于「%s」，请直接点击刷新同步无需重复添加", ErrConflict, dupName)
+		// 已经满额或已托管的 URL 无需重新下载；提交时仍要核实并发导入的结果。
+		if err := s.checkImportAdmission(ctx, s.store.Reader(), rawURL, ""); err != nil {
+			return nil, err
 		}
 		fetched, suggested, err := proxycore.FetchSubscription(ctx, rawURL, s.cfg.fetchOpts)
 		if err != nil {
@@ -196,13 +186,9 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 	if len(parseRes.Nodes) == 0 {
 		return nil, fmt.Errorf("%w：%s", ErrInvalidInput, proxycore.BuildEmptySubscriptionDiagnostic(parseRes, false))
 	}
+	var contentFingerprint string
 	if sourceType == "content" {
-		wantFP := computeNormalizedNodesFingerprint(parseRes.Nodes)
-		if dupName, dupErr := s.findDuplicateContentSubscription(ctx, wantFP); dupErr != nil {
-			return nil, dupErr
-		} else if dupName != "" {
-			return nil, fmt.Errorf("%w：已存在节点清单完全相同的订阅「%s」，请直接使用更新正文覆盖而非重复导入", ErrConflict, dupName)
-		}
+		contentFingerprint = computeNormalizedNodesFingerprint(parseRes.Nodes)
 	}
 
 	subID := "psub-" + uuid.NewString()[:10]
@@ -225,6 +211,16 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		// SQLite 写事务使用 BEGIN IMMEDIATE。PostgreSQL 显式串行化订阅导入；
+		// 在取得锁后的新快照里核对名额和重复项，远端下载此前已完成。
+		if s.store.Dialect == db.DialectPostgres {
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE proxy_subscriptions IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return err
+			}
+		}
+		if err := s.checkImportAdmission(ctx, tx, rawURL, contentFingerprint); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO proxy_subscriptions (
 				id, name, source_type, url_encrypted, node_count, region_count,
@@ -259,6 +255,9 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 		return tx.Commit()
 	})
 	if err != nil {
+		if errors.Is(err, ErrConflict) || errors.Is(err, ErrLimitExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("写入代理订阅与节点失败: %w", err)
 	}
 
@@ -299,7 +298,7 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 func (s *Service) SyncSubscription(ctx context.Context, subID string, actor string) (*SubscriptionOut, error) {
 	cleanID := strings.TrimSpace(subID)
 	var name, sourceType, urlEnc string
-	err := s.store.SQL.QueryRowContext(ctx,
+	err := s.store.Reader().QueryRowContext(ctx,
 		`SELECT name, source_type, url_encrypted FROM proxy_subscriptions WHERE id = ?`,
 		cleanID,
 	).Scan(&name, &sourceType, &urlEnc)
@@ -318,18 +317,28 @@ func (s *Service) SyncSubscription(ctx context.Context, subID string, actor stri
 		return nil, errors.New("订阅链接解密失败，请删除后重新导入")
 	}
 
-	nowISO := core.UTCNowISO()
+	// 先为本次刷新分配序号，然后释放写连接进行下载；成功和失败的回写均须匹配此序号。
+	var revision int64
+	err = db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE proxy_subscriptions SET sync_revision=sync_revision+1
+			WHERE id=? RETURNING sync_revision`, cleanID).Scan(&revision)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("登记订阅同步失败: %w", err)
+	}
 	rawText, _, fetchErr := proxycore.FetchSubscription(ctx, rawURL, s.cfg.fetchOpts)
+	nowISO := core.UTCNowISO()
 	if fetchErr != nil {
-		s.saveSubscriptionError(ctx, cleanID, fetchErr.Error(), nowISO)
-		return nil, fmt.Errorf("%w：%s", ErrInvalidInput, fetchErr.Error())
+		return nil, s.subscriptionSyncFailure(ctx, cleanID, fetchErr.Error(), nowISO, revision)
 	}
 
 	parseRes := proxycore.ParseSubscription(rawText)
 	if len(parseRes.Nodes) == 0 {
 		diag := proxycore.BuildEmptySubscriptionDiagnostic(parseRes, true)
-		s.saveSubscriptionError(ctx, cleanID, diag, nowISO)
-		return nil, fmt.Errorf("%w：%s", ErrInvalidInput, diag)
+		return nil, s.subscriptionSyncFailure(ctx, cleanID, diag, nowISO, revision)
 	}
 
 	regionSet := make(map[string]struct{})
@@ -337,7 +346,7 @@ func (s *Service) SyncSubscription(ctx context.Context, subID string, actor stri
 		regionSet[n.RegionCode] = struct{}{}
 	}
 
-	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO); err != nil {
+	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO, revision); err != nil {
 		return nil, fmt.Errorf("同步写入代理节点失败: %w", err)
 	}
 
@@ -387,7 +396,7 @@ func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, r
 	for _, n := range parseRes.Nodes {
 		regionSet[n.RegionCode] = struct{}{}
 	}
-	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO); err != nil {
+	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO, 0); err != nil {
 		return nil, fmt.Errorf("原位更新粘贴订阅节点失败: %w", err)
 	}
 
@@ -402,7 +411,7 @@ func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, r
 // ① 精确身份 (protocol, server, port, name) 优先复用既有节点 ID 与全部运行态；
 // ② 其次按同订阅唯一 (protocol, server, port) 兜底复用（防机场改名丢 enabled=0 与历史延迟）；
 // ③ 仅对新增节点执行 INSERT，仅对真正下线的幽灵节点执行差量 DELETE，绝不删表重建打断并发抢卡与测活。
-func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, newNodes []proxycore.NormalizedNode, nowISO string) error {
+func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, newNodes []proxycore.NormalizedNode, nowISO string, revision int64) error {
 	regionSet := make(map[string]struct{}, len(newNodes))
 	for _, n := range newNodes {
 		regionSet[n.RegionCode] = struct{}{}
@@ -414,6 +423,27 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+
+		query := `UPDATE proxy_subscriptions SET node_count=?, region_count=?, last_synced_at=?, last_error=NULL, updated_at=? WHERE id=?`
+		args := []any{len(newNodes), len(regionSet), nowISO, nowISO, subID}
+		if revision != 0 {
+			query += " AND sync_revision=?"
+			args = append(args, revision)
+		}
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		rowsChanged, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rowsChanged == 0 {
+			if revision != 0 {
+				return errSyncSuperseded
+			}
+			return ErrNotFound
+		}
 
 		type existingRow struct {
 			id       string
@@ -572,13 +602,6 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 			removedIDs = append(removedIDs, er.id)
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE proxy_subscriptions
-			SET node_count = ?, region_count = ?, last_synced_at = ?, last_error = NULL, updated_at = ?
-			WHERE id = ?
-		`, len(newNodes), len(regionSet), nowISO, nowISO, subID); err != nil {
-			return err
-		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -589,11 +612,44 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 	})
 }
 
-func (s *Service) findDuplicateContentSubscription(ctx context.Context, wantFingerprint string) (string, error) {
+type subscriptionReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func (s *Service) checkImportAdmission(ctx context.Context, reader subscriptionReader, rawURL, contentFingerprint string) error {
+	var count int
+	if err := reader.QueryRowContext(ctx, "SELECT COUNT(*) FROM proxy_subscriptions").Scan(&count); err != nil {
+		return fmt.Errorf("统计订阅数量失败: %w", err)
+	}
+	if count >= MaxTotalSubscriptions {
+		return fmt.Errorf("%w：代理订阅源数量已达上限（%d 个），请先删除旧订阅", ErrLimitExceeded, MaxTotalSubscriptions)
+	}
+	if rawURL != "" {
+		name, err := s.findDuplicateSubscriptionURL(ctx, reader, rawURL)
+		if err != nil {
+			return err
+		}
+		if name != "" {
+			return fmt.Errorf("%w：该远程订阅链接已托管于「%s」，请直接点击刷新同步无需重复添加", ErrConflict, name)
+		}
+		return nil
+	}
+	name, err := s.findDuplicateContentSubscription(ctx, reader, contentFingerprint)
+	if err != nil {
+		return err
+	}
+	if name != "" {
+		return fmt.Errorf("%w：已存在节点清单完全相同的订阅「%s」，请直接使用更新正文覆盖而非重复导入", ErrConflict, name)
+	}
+	return nil
+}
+
+func (s *Service) findDuplicateContentSubscription(ctx context.Context, reader subscriptionReader, wantFingerprint string) (string, error) {
 	if wantFingerprint == "" {
 		return "", nil
 	}
-	subRows, err := s.store.SQL.QueryContext(ctx, `SELECT id, name FROM proxy_subscriptions WHERE source_type = 'content' ORDER BY created_at ASC`)
+	subRows, err := reader.QueryContext(ctx, `SELECT id, name FROM proxy_subscriptions WHERE source_type = 'content' ORDER BY created_at ASC`)
 	if err != nil {
 		return "", fmt.Errorf("检查重复粘贴订阅失败: %w", err)
 	}
@@ -621,7 +677,7 @@ func (s *Service) findDuplicateContentSubscription(ctx context.Context, wantFing
 	}
 
 	// 单次查询全量节点，避免在单连接池下嵌套查询或 N+1 循环
-	nodeRows, err := s.store.SQL.QueryContext(ctx, `
+	nodeRows, err := reader.QueryContext(ctx, `
 		SELECT n.subscription_id, n.protocol, n.server, n.port, n.name
 		FROM proxy_nodes n
 		INNER JOIN proxy_subscriptions s ON s.id = n.subscription_id
@@ -692,7 +748,7 @@ func (s *Service) DeleteSubscription(ctx context.Context, subID string, actor st
 	return nil
 }
 
-func (s *Service) findDuplicateSubscriptionURL(ctx context.Context, candidateURL string) (string, error) {
+func (s *Service) findDuplicateSubscriptionURL(ctx context.Context, reader subscriptionReader, candidateURL string) (string, error) {
 	if s.vault == nil {
 		return "", nil
 	}
@@ -700,7 +756,7 @@ func (s *Service) findDuplicateSubscriptionURL(ctx context.Context, candidateURL
 	if want == "" {
 		return "", nil
 	}
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT name, url_encrypted FROM proxy_subscriptions WHERE source_type = 'url' AND url_encrypted <> ''`)
+	rows, err := reader.QueryContext(ctx, `SELECT name, url_encrypted FROM proxy_subscriptions WHERE source_type = 'url' AND url_encrypted <> ''`)
 	if err != nil {
 		return "", fmt.Errorf("检查重复代理订阅失败: %w", err)
 	}

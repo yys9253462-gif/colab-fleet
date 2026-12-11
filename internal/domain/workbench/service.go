@@ -186,7 +186,7 @@ func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
 	if s.store == nil || s.store.SQL == nil {
 		return s.defaultMode
 	}
-	return core.ResolveRuntimeMode(ctx, s.store.SQL, s.defaultMode)
+	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
 }
 
 // GetNode 查询并校验指定节点是否存在。
@@ -196,7 +196,7 @@ func (s *Service) GetNode(ctx context.Context, nodeID string) (NodeTarget, error
 		return NodeTarget{}, ErrNodeNotFound
 	}
 	var n NodeTarget
-	err := s.store.SQL.QueryRowContext(
+	err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT id, name, source_type, gpu_type, status, vram_total_gb, vram_used_gb,
 		        COALESCE(endpoint_url, ''), COALESCE(colab_endpoint, ''),
@@ -426,7 +426,7 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 	if limit > 200 {
 		limit = 200
 	}
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, node_id, language, code, exit_code, stdout, stderr, duration_ms, mode, created_at
 		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC LIMIT ?`,

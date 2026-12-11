@@ -233,6 +233,7 @@ type RedactedBackupSnapshot struct {
 	WorkbenchSnippets []BackupSnippetItem         `json:"workbench_snippets,omitempty" doc:"无密钥工作台常用命令书签清单"`
 	CustomRecipes     []BackupCustomRecipeItem    `json:"custom_recipes,omitempty" doc:"用户自定义模型配方清单"`
 	AccountsSummary   []BackupAccountSummaryItem  `json:"accounts_summary,omitempty" doc:"只读账号脱敏清单（不自动写回）"`
+	Warnings          []string                    `json:"warnings,omitempty" doc:"导出时跳过的条目编号及原因"`
 }
 
 // BackupRestoreResult 脱敏配置快照原子恢复结果回执。

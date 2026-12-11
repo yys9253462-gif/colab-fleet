@@ -204,15 +204,17 @@ func releaseAssignedRuntime(ctx context.Context, cli *colab.Client, tok, endpoin
 func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAliveRequest) (pool.KeepAliveResult, error) {
 	if strings.EqualFold(req.Mode, string(core.ModeSimulation)) {
 		temp := 41.5
+		var vramTotal float64
 		usedVRAM := 2.4
 		usedDisk := 28.0
 		if b.store != nil && b.store.SQL != nil && strings.TrimSpace(req.NodeID) != "" {
 			var origVRAMTotal, origVRAMUsed, origDiskTotal, origDiskUsed float64
-			if qErr := b.store.SQL.QueryRowContext(
+			if qErr := b.store.Reader().QueryRowContext(
 				ctx,
 				`SELECT vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb FROM pool_nodes WHERE id = ?`,
 				req.NodeID,
 			).Scan(&origVRAMTotal, &origVRAMUsed, &origDiskTotal, &origDiskUsed); qErr == nil {
+				vramTotal = origVRAMTotal
 				if origVRAMUsed > usedVRAM {
 					usedVRAM = origVRAMUsed
 				}
@@ -227,11 +229,11 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 				}
 			}
 		}
-		// 演练模式 VRAMTotalGB / DiskTotalGB 传 0，绝不覆盖节点既有显存/磁盘总量（BUG-V2-P3-03）。
+		// 演练 GPU 采样沿用节点的显存规格，磁盘总量保留原值。
 		return pool.KeepAliveResult{
 			Alive: true,
 			Telemetry: &pool.TelemetrySnapshot{
-				VRAMTotalGB: 0, VRAMUsedGB: usedVRAM,
+				VRAMTotalGB: vramTotal, VRAMUsedGB: usedVRAM,
 				GPUUtilPercent: 8.0, GPUTemperatureC: &temp, DiskTotalGB: 0, DiskUsedGB: usedDisk,
 			},
 		}, nil
@@ -376,7 +378,7 @@ func (b *colabRuntimeBridge) convertTelemetry(nodeID string, raw *colab.NodeTele
 	if raw == nil {
 		return nil
 	}
-	if raw.GPUTemperatureC != nil {
+	if raw.VRAMTotalGB > 0 && raw.GPUTemperatureC != nil {
 		b.emitNodeTemperature(nodeID, *raw.GPUTemperatureC)
 	}
 	return &pool.TelemetrySnapshot{

@@ -221,12 +221,12 @@ func TestSimulationHeartbeatPreserves96GBVRAMTotalAndClampsUsage(t *testing.T) {
 		t.Fatalf("96GB 演练节点落库显存异常: total=%.2f used=%.2f err=%v", node1.VRAMTotalGB, node1.VRAMUsedGB, err)
 	}
 
-	// 2. 反向边界：当心跳上报 VRAMTotalGB=0 且 VRAMUsedGB=150.0（故意超限）时，仍保持 96.0 总量并夹紧已用显存 <= 96.0
+	// 2. 完整 GPU 采样的已用量故意超过 96GB，仍须夹紧到已报告的总量。
 	temp := 45.0
 	env.op.keepAliveResult = KeepAliveResult{
 		Alive: true,
 		Telemetry: &TelemetrySnapshot{
-			VRAMTotalGB:     0,
+			VRAMTotalGB:     96,
 			VRAMUsedGB:      150.0,
 			GPUUtilPercent:  50.0,
 			GPUTemperatureC: &temp,

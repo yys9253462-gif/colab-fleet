@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
@@ -406,6 +407,9 @@ print(base64.b64encode(raw).decode('ascii'))
 	decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(out.Stdout))
 	if decErr != nil {
 		return RemoteFileContentResult{}, fmt.Errorf("解码远端文件内容失败: %w", decErr)
+	}
+	if !utf8.Valid(decoded) {
+		return RemoteFileContentResult{}, fmt.Errorf("%w: 工作台仅支持 UTF-8 文本，请先将文件副本转换为 UTF-8 编码", ErrInvalidInput)
 	}
 	return RemoteFileContentResult{
 		NodeID:  node.ID,

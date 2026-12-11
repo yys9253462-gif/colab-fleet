@@ -358,11 +358,23 @@ func (s *Service) loadSubscriptionStats(ctx context.Context) (map[string]*subSta
 	return stats, rows.Err()
 }
 
-func (s *Service) saveSubscriptionError(ctx context.Context, subID, rawErr, nowISO string) {
-	_, _ = s.store.SQL.ExecContext(ctx,
-		`UPDATE proxy_subscriptions SET last_error = ?, updated_at = ? WHERE id = ?`,
-		proxycore.SanitizeError(rawErr, 220), nowISO, subID,
+func (s *Service) subscriptionSyncFailure(ctx context.Context, subID, rawErr, nowISO string, revision int64) error {
+	message := proxycore.SanitizeError(rawErr, 220)
+	result, err := s.store.SQL.ExecContext(ctx,
+		`UPDATE proxy_subscriptions SET last_error = ?, updated_at = ? WHERE id = ? AND sync_revision = ?`,
+		message, nowISO, subID, revision,
 	)
+	if err != nil {
+		return fmt.Errorf("保存订阅同步错误失败: %w", err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return errSyncSuperseded
+	}
+	return fmt.Errorf("%w：%s", ErrInvalidInput, message)
 }
 
 func (s *Service) getSubscriptionByID(ctx context.Context, subID string) (*SubscriptionOut, error) {

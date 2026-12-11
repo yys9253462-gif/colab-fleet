@@ -25,7 +25,8 @@ var (
 	// ErrLimitExceeded 表示订阅源数量超过系统安全上限。
 	ErrLimitExceeded = errors.New("已达到系统数量上限")
 	// ErrConflict 表示目标代理订阅源已存在（重复导入拦截）。
-	ErrConflict = errors.New("代理订阅源已存在")
+	ErrConflict       = errors.New("代理订阅源已存在")
+	errSyncSuperseded = errors.New("订阅已移除或已开始新的同步，本次结果已忽略")
 	// ErrNoAvailableNode 表示指定地区暂无可用的已启用代理节点。
 	ErrNoAvailableNode = errors.New("指定地区暂无可用的代理节点")
 )

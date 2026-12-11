@@ -145,7 +145,7 @@ func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (ma
 	}
 	q += ` ORDER BY cu_balance DESC LIMIT 200` // 智能体上下文有限，列表封顶 200 条
 
-	rows, err := s.store.SQL.QueryContext(ctx, q, qArgs...)
+	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +193,7 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 	             vram_total_gb, vram_used_gb, gpu_util_percent, cu_per_hour,
 	             status, COALESCE(lock_holder, ''), updated_at
 	      FROM pool_nodes WHERE ` + strings.Join(clauses, " AND ") + ` ORDER BY updated_at DESC LIMIT 200`
-	rows, err := s.store.SQL.QueryContext(ctx, q, qArgs...)
+	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +241,7 @@ func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[
 	}
 	q += ` ORDER BY d.created_at DESC LIMIT 200`
 
-	rows, err := s.store.SQL.QueryContext(ctx, q, qArgs...)
+	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +279,7 @@ func (s *Service) toolListRecipes(ctx context.Context, args map[string]any) (map
 	}
 	q += ` ORDER BY category ASC, name ASC LIMIT 100`
 
-	rows, err := s.store.SQL.QueryContext(ctx, q, qArgs...)
+	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +332,7 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 	var todaySpent, windowSpent, totalBalance, dispatchableBalance, totalBurn float64
-	if err := s.store.SQL.QueryRowContext(
+	if err := s.store.Reader().QueryRowContext(
 		ctx,
 		// 用时间范围代替 substr(created_at)，才能命中 (mode, created_at) 索引。
 		`SELECT COALESCE(SUM(cu_consumed), 0.0) FROM ledger_records WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0`,
@@ -340,21 +340,21 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 	).Scan(&todaySpent); err != nil {
 		return nil, fmt.Errorf("查询今日算力消耗失败: %w", err)
 	}
-	if err := s.store.SQL.QueryRowContext(
+	if err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT COALESCE(SUM(cu_consumed), 0.0) FROM ledger_records WHERE mode = ? AND created_at >= ? AND balance_adjustment_cu = 0`,
 		mode, cutoff,
 	).Scan(&windowSpent); err != nil {
 		return nil, fmt.Errorf("查询统计窗口算力消耗失败: %w", err)
 	}
-	if err := s.store.SQL.QueryRowContext(
+	if err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT
 		     COALESCE(SUM(eff_cu), 0.0),
 		     COALESCE(SUM(CASE WHEN role IN ('compute', 'hybrid') THEN eff_cu ELSE 0.0 END), 0.0),
-		     COALESCE(SUM(CASE WHEN role IN ('compute', 'hybrid') AND burn_rate_per_hour > 0 THEN burn_rate_per_hour ELSE 0.0 END), 0.0)
+		     COALESCE((SELECT SUM(cu_per_hour) FROM pool_nodes WHERE mode = ? AND `+ledger.BillablePoolNodeSQL+`), 0.0)
 		 FROM (
-		     SELECT role, burn_rate_per_hour,
+		     SELECT role,
 		            CASE
 		              WHEN EXISTS (SELECT 1 FROM cu_batches b WHERE b.account_id = accounts.id)
 		              THEN COALESCE((SELECT SUM(b.remaining_cu) FROM cu_batches b WHERE b.account_id = accounts.id AND b.remaining_cu > 0 AND b.expires_at > ?), 0.0)
@@ -363,7 +363,7 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		     FROM accounts
 		     WHERE status NOT IN ('frozen', 'paused', 'disabled', 'expired') AND `+mcpBalanceReportedSQL+`
 		 ) AS active_accounts`,
-		nowISO,
+		mode, nowISO,
 	).Scan(&totalBalance, &dispatchableBalance, &totalBurn); err != nil {
 		return nil, fmt.Errorf("查询全池有效算力余额与燃速失败: %w", err)
 	}
@@ -375,7 +375,7 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		"window_cu_spent":           math.Round(windowSpent*10000) / 10000,
 		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
-		"burn_rate_per_hour":        math.Round(totalBurn*100) / 100,
+		"burn_rate_per_hour":        ledger.RoundFloat(totalBurn, 4),
 		"checked_at":                core.UTCNowISO(),
 	}, nil
 }

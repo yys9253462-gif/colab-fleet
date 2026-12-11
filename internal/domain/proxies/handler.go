@@ -373,7 +373,7 @@ func mapServiceError(err error) error {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return huma.Error404NotFound(err.Error())
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrConflict), errors.Is(err, errSyncSuperseded):
 		return huma.Error409Conflict(err.Error())
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrLimitExceeded):
 		return huma.Error400BadRequest(err.Error())

@@ -300,8 +300,8 @@ func TestColabRuntimeBridgeDirectSSHExecForwardAndKeepAlive(t *testing.T) {
 	if err != nil || !simKA.Alive || simKA.Telemetry == nil {
 		t.Fatalf("演练心跳调用失败: res=%+v err=%v", simKA, err)
 	}
-	if simKA.Telemetry.VRAMTotalGB != 0 || simKA.Telemetry.DiskTotalGB != 0 {
-		t.Fatalf("演练心跳绝不可硬编码覆盖节点显存/磁盘总量，期望 0 实际 vram=%.2f disk=%.2f", simKA.Telemetry.VRAMTotalGB, simKA.Telemetry.DiskTotalGB)
+	if simKA.Telemetry.VRAMTotalGB != 96 || simKA.Telemetry.DiskTotalGB != 0 {
+		t.Fatalf("演练心跳应沿用节点 96GB 显存并保留磁盘总量，实际 vram=%.2f disk=%.2f", simKA.Telemetry.VRAMTotalGB, simKA.Telemetry.DiskTotalGB)
 	}
 	if simKA.Telemetry.VRAMUsedGB != 18.4 || simKA.Telemetry.VRAMUsedGB > 96.0 {
 		t.Fatalf("演练心跳应保留既有模型显存占用且不超总量，实际 %.2f", simKA.Telemetry.VRAMUsedGB)

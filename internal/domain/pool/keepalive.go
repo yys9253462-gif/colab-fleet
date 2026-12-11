@@ -420,29 +420,33 @@ func (s *Service) executeKeepAliveForNode(
 			encProxyToken = enc
 		}
 	}
-	if res.Telemetry != nil && res.Telemetry.GPUTemperatureC != nil {
+	if res.Telemetry != nil && res.Telemetry.VRAMTotalGB > 0 && res.Telemetry.GPUTemperatureC != nil {
 		s.SetNodeTemperature(nodeID, *res.Telemetry.GPUTemperatureC)
 	}
 	nextCount := prevCount + 1
+	var saved TelemetrySnapshot
 
 	saveErr := db.RunWithRetry(ctx, 5, func() error {
+		const returningReadings = " RETURNING vram_total_gb, vram_used_gb, gpu_util_percent, disk_total_gb, disk_used_gb"
+		var row *sql.Row
 		if res.Telemetry != nil {
-			vramTot := RoundFloat(res.Telemetry.VRAMTotalGB, 2)
-			vramUsed := RoundFloat(res.Telemetry.VRAMUsedGB, 2)
+			// df 可以单独成功。缺少 GPU 总量时用 NULL 保留库中的 GPU 观测，完整采样的零值照常保存。
+			var gpuTotal, gpuUsed, gpuUtil any
+			if total := RoundFloat(res.Telemetry.VRAMTotalGB, 2); total > 0 {
+				gpuTotal = total
+				gpuUsed = min(RoundFloat(res.Telemetry.VRAMUsedGB, 2), total)
+				gpuUtil = RoundFloat(res.Telemetry.GPUUtilPercent, 1)
+			}
 			diskTot := RoundFloat(res.Telemetry.DiskTotalGB, 2)
 			diskUsed := RoundFloat(res.Telemetry.DiskUsedGB, 2)
-			row, execErr := s.store.SQL.ExecContext(
+			row = s.store.SQL.QueryRowContext(
 				ctx,
 				`UPDATE pool_nodes
 				 SET keep_alive_count = ?, last_keep_alive_at = ?, last_heartbeat_at = ?,
 				     last_keep_alive_error = NULL, idle_seconds = 0,
-				     vram_total_gb = CASE WHEN ? > 0 THEN ? ELSE vram_total_gb END,
-				     vram_used_gb = CASE
-				       WHEN ? > 0 AND ? > ? THEN ?
-				       WHEN ? <= 0 AND vram_total_gb > 0 AND ? > vram_total_gb THEN vram_total_gb
-				       ELSE ?
-				     END,
-				     gpu_util_percent = ?,
+				     vram_total_gb = COALESCE(?, vram_total_gb),
+				     vram_used_gb = COALESCE(?, vram_used_gb),
+				     gpu_util_percent = COALESCE(?, gpu_util_percent),
 				     disk_total_gb = CASE WHEN ? > 0 THEN ? ELSE disk_total_gb END,
 				     disk_used_gb = CASE
 				       WHEN ? > 0 AND ? > ? THEN ?
@@ -453,13 +457,9 @@ func (s *Service) executeKeepAliveForNode(
 				     proxy_token_encrypted = CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
 				     proxy_token_expires_at = CASE WHEN ? <> '' THEN ? ELSE proxy_token_expires_at END,
 				     updated_at = ?,colab_presence_revision=colab_presence_revision+1
-				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`,
+				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`+returningReadings,
 				nextCount, nowISO, nowISO,
-				vramTot, vramTot,
-				vramTot, vramUsed, vramTot, vramTot,
-				vramTot, vramUsed,
-				vramUsed,
-				RoundFloat(res.Telemetry.GPUUtilPercent, 1),
+				gpuTotal, gpuUsed, gpuUtil,
 				diskTot, diskTot,
 				diskTot, diskUsed, diskTot, diskTot,
 				diskTot, diskUsed,
@@ -469,31 +469,29 @@ func (s *Service) executeKeepAliveForNode(
 				res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt,
 				nowISO, nodeID, mode, accountID, colabEp,
 			)
-			if execErr != nil {
-				return execErr
-			}
-			return heartbeatRowChanged(row)
+		} else {
+			row = s.store.SQL.QueryRowContext(
+				ctx,
+				`UPDATE pool_nodes
+				 SET keep_alive_count = ?, last_keep_alive_at = ?, last_heartbeat_at = ?,
+				     last_keep_alive_error = NULL, idle_seconds = CASE WHEN ? THEN idle_seconds ELSE 0 END,
+				     proxy_url = CASE WHEN ? <> '' THEN ? ELSE proxy_url END,
+				     proxy_token_encrypted = CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
+				     proxy_token_expires_at = CASE WHEN ? <> '' THEN ? ELSE proxy_token_expires_at END,
+				     updated_at = ?,colab_presence_revision=colab_presence_revision+1
+				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`+returningReadings,
+				nextCount, nowISO, nowISO, sessionOnly,
+				res.ProxyURL, res.ProxyURL,
+				encProxyToken, encProxyToken,
+				res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt,
+				nowISO, nodeID, mode, accountID, colabEp,
+			)
 		}
-		row, execErr := s.store.SQL.ExecContext(
-			ctx,
-			`UPDATE pool_nodes
-			 SET keep_alive_count = ?, last_keep_alive_at = ?, last_heartbeat_at = ?,
-			     last_keep_alive_error = NULL, idle_seconds = CASE WHEN ? THEN idle_seconds ELSE 0 END,
-			     proxy_url = CASE WHEN ? <> '' THEN ? ELSE proxy_url END,
-			     proxy_token_encrypted = CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
-			     proxy_token_expires_at = CASE WHEN ? <> '' THEN ? ELSE proxy_token_expires_at END,
-			     updated_at = ?,colab_presence_revision=colab_presence_revision+1
-			 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`,
-			nextCount, nowISO, nowISO, sessionOnly,
-			res.ProxyURL, res.ProxyURL,
-			encProxyToken, encProxyToken,
-			res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt,
-			nowISO, nodeID, mode, accountID, colabEp,
-		)
-		if execErr != nil {
-			return execErr
+		err := row.Scan(&saved.VRAMTotalGB, &saved.VRAMUsedGB, &saved.GPUUtilPercent, &saved.DiskTotalGB, &saved.DiskUsedGB)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errHeartbeatNotApplied
 		}
-		return heartbeatRowChanged(row)
+		return err
 	})
 
 	if saveErr != nil {
@@ -516,22 +514,24 @@ func (s *Service) executeKeepAliveForNode(
 		hb.GPUTemperatureC = updated.GPUTemperatureC
 		hb.DiskTotalGB = updated.DiskTotalGB
 		hb.DiskUsedGB = updated.DiskUsedGB
-	} else if res.Telemetry != nil {
-		hb.VRAMTotalGB = RoundFloat(res.Telemetry.VRAMTotalGB, 2)
-		hb.VRAMUsedGB = RoundFloat(res.Telemetry.VRAMUsedGB, 2)
+	} else {
+		hb.VRAMTotalGB = saved.VRAMTotalGB
+		hb.VRAMUsedGB = saved.VRAMUsedGB
 		hb.VRAMPercent = CalcVRAMPercent(hb.VRAMUsedGB, hb.VRAMTotalGB)
-		hb.GPUUtilPercent = RoundFloat(res.Telemetry.GPUUtilPercent, 1)
-		hb.GPUTemperatureC = res.Telemetry.GPUTemperatureC
-		hb.DiskTotalGB = RoundFloat(res.Telemetry.DiskTotalGB, 2)
-		hb.DiskUsedGB = RoundFloat(res.Telemetry.DiskUsedGB, 2)
+		hb.GPUUtilPercent = saved.GPUUtilPercent
+		hb.GPUTemperatureC = s.getNodeTemperature(nodeID)
+		hb.DiskTotalGB = saved.DiskTotalGB
+		hb.DiskUsedGB = saved.DiskUsedGB
 	}
 	return hb
 }
 
+var errHeartbeatNotApplied = errors.New("节点状态已被其他云端观测更新，本次心跳结果未应用")
+
 func heartbeatRowChanged(row sql.Result) error {
 	n, err := row.RowsAffected()
 	if err == nil && n == 0 {
-		return errors.New("节点状态已被其他云端观测更新，本次心跳结果未应用")
+		return errHeartbeatNotApplied
 	}
 	return err
 }

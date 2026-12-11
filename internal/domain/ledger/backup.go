@@ -68,74 +68,77 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 	}
 	snap.GatewayConfig = &gw
 
-	snap.RacerPresets, err = readBackupItems(ctx, reader, `
+	snap.RacerPresets, err = readBackupItems(ctx, reader, &snap.Warnings, `
 		SELECT id, name, description, gpu_tiers_json, min_vram_gb, COALESCE(account_ids_json, '[]'), poll_interval_seconds, max_rounds, continuous
-		FROM racer_presets ORDER BY updated_at DESC`, func(rows *sql.Rows, item *BackupPresetItem) error {
+		FROM racer_presets ORDER BY updated_at DESC`, func(rows *sql.Rows, item *BackupPresetItem) (string, error) {
 		var tiersJSON, accountsJSON string
 		var continuous int
 		if err := rows.Scan(&item.ID, &item.Name, &item.Description, &tiersJSON, &item.MinVRAMGB,
 			&accountsJSON, &item.PollIntervalSeconds, &item.MaxRounds, &continuous); err != nil {
-			return err
+			return "", err
 		}
 		item.Continuous = continuous == 1
 		if err := json.Unmarshal([]byte(tiersJSON), &item.GPUTiers); err != nil {
-			return fmt.Errorf("解析显卡档位失败: %w", err)
+			return invalidBackupJSONWarning("抢卡预设", item.ID, "显卡档位"), nil
 		}
 		if item.GPUTiers == nil {
 			item.GPUTiers = []string{}
 		}
 		if err := json.Unmarshal([]byte(accountsJSON), &item.AccountIDs); err != nil {
-			return fmt.Errorf("解析账号列表失败: %w", err)
+			return invalidBackupJSONWarning("抢卡预设", item.ID, "账号列表"), nil
 		}
 		if item.AccountIDs == nil {
 			item.AccountIDs = []string{}
 		}
-		return nil
+		return "", nil
 	})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取抢卡预设失败: %w", err)
 	}
 
-	snap.WorkbenchSnippets, err = readBackupItems(ctx, reader, `
+	snap.WorkbenchSnippets, err = readBackupItems(ctx, reader, &snap.Warnings, `
 		SELECT id, title, command, category, description FROM workbench_snippets ORDER BY updated_at DESC`,
-		func(rows *sql.Rows, item *BackupSnippetItem) error {
-			return rows.Scan(&item.ID, &item.Title, &item.Command, &item.Category, &item.Description)
+		func(rows *sql.Rows, item *BackupSnippetItem) (string, error) {
+			return "", rows.Scan(&item.ID, &item.Title, &item.Command, &item.Category, &item.Description)
 		})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取工作台书签失败: %w", err)
 	}
 
-	snap.CustomRecipes, err = readBackupItems(ctx, reader, `
+	snap.CustomRecipes, err = readBackupItems(ctx, reader, &snap.Warnings, `
 		SELECT id, name, category, description, default_gpu, estimated_vram_gb, estimated_disk_gb, model_repo, license_name,
 		       params_b, default_quant, release_label, source_url, workflow_json, extracted_params_json
-		FROM recipes WHERE builtin = 0 ORDER BY created_at DESC`, func(rows *sql.Rows, item *BackupCustomRecipeItem) error {
+		FROM recipes WHERE builtin = 0 ORDER BY created_at DESC`, func(rows *sql.Rows, item *BackupCustomRecipeItem) (string, error) {
 		var workflowJSON, paramsJSON string
 		if err := rows.Scan(&item.ID, &item.Name, &item.Category, &item.Description, &item.DefaultGPU,
 			&item.EstimatedVRAMGB, &item.EstimatedDiskGB, &item.ModelRepo, &item.LicenseName,
 			&item.ParamsB, &item.DefaultQuant, &item.ReleaseLabel, &item.SourceURL, &workflowJSON, &paramsJSON); err != nil {
-			return err
+			return "", err
 		}
 		if err := json.Unmarshal([]byte(workflowJSON), &item.Workflow); err != nil {
-			return fmt.Errorf("解析工作流失败: %w", err)
+			return invalidBackupJSONWarning("自定义配方", item.ID, "工作流"), nil
 		}
-		return json.Unmarshal([]byte(paramsJSON), &item.ExtractedParams)
+		if err := json.Unmarshal([]byte(paramsJSON), &item.ExtractedParams); err != nil {
+			return invalidBackupJSONWarning("自定义配方", item.ID, "提取参数"), nil
+		}
+		return "", nil
 	})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取自定义配方失败: %w", err)
 	}
 
-	snap.AccountsSummary, err = readBackupItems(ctx, reader, `
+	snap.AccountsSummary, err = readBackupItems(ctx, reader, &snap.Warnings, `
 		SELECT id, alias, email, tier, role, status, COALESCE(proxy_url_masked, ''),
 		       CASE WHEN credentials_encrypted <> '' THEN 1 ELSE 0 END
-		FROM accounts ORDER BY created_at ASC`, func(rows *sql.Rows, item *BackupAccountSummaryItem) error {
+		FROM accounts ORDER BY created_at ASC`, func(rows *sql.Rows, item *BackupAccountSummaryItem) (string, error) {
 		var email string
 		var hasCredentials int
 		if err := rows.Scan(&item.ID, &item.Alias, &email, &item.Tier, &item.Role, &item.Status, &item.ProxyMasked, &hasCredentials); err != nil {
-			return err
+			return "", err
 		}
 		item.EmailMasked = MaskEmail(email)
 		item.HasCredentials = hasCredentials == 1
-		return nil
+		return "", nil
 	})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取账号摘要失败: %w", err)
@@ -143,11 +146,15 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 
 	s.writeAudit(ctx, actor, "system.backup_exported", "system_backup", "ok",
 		fmt.Sprintf("导出脱敏系统配置快照（策略预设 %d 套，工作台书签 %d 条，自定义配方 %d 条，脱敏账号摘要 %d 条）",
-			len(snap.RacerPresets), len(snap.WorkbenchSnippets), len(snap.CustomRecipes), len(snap.AccountsSummary)), nil)
+			len(snap.RacerPresets), len(snap.WorkbenchSnippets), len(snap.CustomRecipes), len(snap.AccountsSummary)), map[string]any{"warnings_count": len(snap.Warnings)})
 	return snap, nil
 }
 
-func readBackupItems[T any](ctx context.Context, reader *sql.DB, query string, scan func(*sql.Rows, *T) error) ([]T, error) {
+func invalidBackupJSONWarning(section, id, field string) string {
+	return fmt.Sprintf("已跳过%s %q，%s字段的 JSON 无法解析。", section, id, field)
+}
+
+func readBackupItems[T any](ctx context.Context, reader *sql.DB, warnings *[]string, query string, scan func(*sql.Rows, *T) (string, error)) ([]T, error) {
 	rows, err := reader.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
@@ -156,8 +163,13 @@ func readBackupItems[T any](ctx context.Context, reader *sql.DB, query string, s
 	items := make([]T, 0)
 	for rows.Next() {
 		var item T
-		if err := scan(rows, &item); err != nil {
+		warning, err := scan(rows, &item)
+		if err != nil {
 			return nil, err
+		}
+		if warning != "" {
+			*warnings = append(*warnings, warning)
+			continue
 		}
 		items = append(items, item)
 	}

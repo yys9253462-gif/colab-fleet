@@ -92,7 +92,7 @@ func (s *Service) ListSnippets(ctx context.Context, category string) ([]Snippet,
 	}
 	query += ` ORDER BY updated_at DESC`
 
-	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
+	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -819,7 +819,7 @@ onBeforeUnmount(() => {
               <div class="flex flex-wrap items-center gap-2">
                 <History class="h-4 w-4 text-indigo-500" />
                 <h3 class="text-sm font-semibold text-nexus-text">最近执行历史</h3>
-                <span class="rounded-full bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] text-nexus-muted">
+                <span v-if="historyQuery.data.value" class="rounded-full bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] text-nexus-muted">
                   {{ historyItems.length }}
                 </span>
                 <div v-if="historyItems.length > 0" class="inline-flex rounded-lg border border-nexus-border bg-nexus-elevated p-0.5 text-[10px]">
@@ -850,14 +850,21 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div v-if="filteredHistoryItems.length === 0" class="py-6 text-center text-xs text-nexus-muted">
+            <QueryErrorBanner
+              v-if="historyQuery.isError.value"
+              title="执行历史加载失败"
+              :message="historyQuery.error.value?.message"
+              :retrying="historyQuery.isFetching.value"
+              @retry="historyQuery.refetch()"
+            />
+            <div v-if="historyQuery.data.value && !historyQuery.isError.value && filteredHistoryItems.length === 0" class="py-6 text-center text-xs text-nexus-muted">
               {{
                 historyOnlyFailed
                   ? "当前节点暂无非零退出码的失败执行记录。"
                   : "当前节点尚无历史执行记录，点击上方「运行」即可留存审计轨迹。"
               }}
             </div>
-            <div v-else class="divide-y divide-nexus-border">
+            <div v-if="filteredHistoryItems.length" class="divide-y divide-nexus-border">
               <button
                 v-for="rec in visibleHistoryItems"
                 :key="rec.id"

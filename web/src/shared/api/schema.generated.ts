@@ -4981,6 +4981,8 @@ export interface components {
             settings?: components["schemas"]["BackupSettingsSection"];
             /** @description 导出程序版本 */
             version: string;
+            /** @description 导出时跳过的条目编号及原因 */
+            warnings?: string[] | null;
             /** @description 无密钥工作台常用命令书签清单 */
             workbench_snippets?: components["schemas"]["BackupSnippetItem"][] | null;
         };

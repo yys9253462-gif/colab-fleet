@@ -77,7 +77,7 @@ watch(
 const addModalOpen = ref(false);
 const editingRawSub = ref<SubscriptionOut | null>(null);
 const activeSubFilterId = ref<string>("ALL");
-const syncingSubId = ref<string | null>(null);
+const syncingSubIds = ref(new Set<string>());
 const togglingNodeId = ref<string | null>(null);
 const togglingRegionCode = ref<string | null>(null);
 const testingScope = ref<string | null>(null);
@@ -96,7 +96,7 @@ function refreshOverview(): void {
 
 const syncSubMutation = useMutation({
   mutationFn: (id: string) => {
-    syncingSubId.value = id;
+    syncingSubIds.value.add(id);
     return apiFetch<SubscriptionOut>(`/api/proxies/subscriptions/${encodeURIComponent(id)}/sync`, {
       method: "POST"
     });
@@ -106,8 +106,8 @@ const syncSubMutation = useMutation({
     refreshOverview();
   },
   onError: (err) => ui.notify("error", "同步订阅失败", err instanceof Error ? err.message : ""),
-  onSettled: () => {
-    syncingSubId.value = null;
+  onSettled: (_sub, _error, id) => {
+    syncingSubIds.value.delete(id);
   }
 });
 
@@ -262,7 +262,7 @@ const subscriptions = computed(() => overview.value?.subscriptions ?? []);
 const regions = computed(() => overview.value?.regions ?? []);
 const allNodes = computed(() => overview.value?.nodes ?? []);
 const isTotallyEmpty = computed(
-  () => !overviewQuery.isLoading.value && subscriptions.value.length === 0 && allNodes.value.length === 0
+  () => Boolean(overview.value) && subscriptions.value.length === 0 && allNodes.value.length === 0
 );
 
 function openAddSubModal(): void {
@@ -300,7 +300,7 @@ function runTestNode(node: ProxyNodeOut): void {
 <template>
   <div class="space-y-5">
     <QueryErrorBanner
-      v-if="overviewQuery.isError.value && !overviewQuery.data.value"
+      v-if="overviewQuery.isError.value"
       title="代理节点池概览加载失败"
       :message="overviewQuery.error.value instanceof Error ? overviewQuery.error.value.message : undefined"
       :retrying="overviewQuery.isFetching.value"
@@ -369,7 +369,7 @@ function runTestNode(node: ProxyNodeOut): void {
     />
 
     <!-- 手机端紧凑 2×2 统计条带（压缩顶部高度，让国家墙与节点在 390×844 首屏即露脸） -->
-    <div class="grid grid-cols-2 gap-2 sm:hidden">
+    <div v-if="overview" class="grid grid-cols-2 gap-2 sm:hidden">
       <div class="nexus-card flex items-center justify-between px-3 py-2.5">
         <div class="min-w-0">
           <div class="text-[11px] text-nexus-muted">托管订阅源</div>
@@ -410,7 +410,7 @@ function runTestNode(node: ProxyNodeOut): void {
     </div>
 
     <!-- 平板及桌面端四格完整指标卡 -->
-    <div class="hidden gap-4 sm:grid sm:grid-cols-2 xl:grid-cols-4">
+    <div v-if="overview || overviewQuery.isLoading.value" class="hidden gap-4 sm:grid sm:grid-cols-2 xl:grid-cols-4">
       <MetricCard label="托管订阅源" :value="overview?.total_subscriptions ?? 0" unit="个" :loading="overviewQuery.isLoading.value" tone="indigo">
         <template #icon><Link2 class="h-4 w-4" /></template>
       </MetricCard>
@@ -441,7 +441,7 @@ function runTestNode(node: ProxyNodeOut): void {
 
     <!-- 单一聚焦空态引导（彻底消除双虚线框叠罗汉） -->
     <EmptyState
-      v-else-if="isTotallyEmpty"
+      v-else-if="isTotallyEmpty && !overviewQuery.isError.value"
       illustration="nodes"
       title="尚未导入多国家代理订阅"
       description="粘贴订阅链接或节点文本，自动按国家归类并并发探测真实延迟；若暂不需要多国线路，也可以直接前往抢卡页使用本机直连模式。"
@@ -452,7 +452,7 @@ function runTestNode(node: ProxyNodeOut): void {
     />
 
     <!-- 有订阅或节点时再展示订阅源 + 大号国旗墙 + 节点明细 -->
-    <template v-else>
+    <template v-else-if="overview && !isTotallyEmpty">
       <section v-if="subscriptions.length > 0" class="nexus-card p-4 sm:p-5">
         <div class="mb-3 flex items-center justify-between">
           <h2 class="text-sm font-semibold text-nexus-text">代理订阅源（{{ subscriptions.length }}）</h2>
@@ -512,11 +512,11 @@ function runTestNode(node: ProxyNodeOut): void {
               <button
                 v-if="sub.source_type === 'url'"
                 type="button"
-                :disabled="syncingSubId === sub.id"
+                :disabled="syncingSubIds.has(sub.id)"
                 class="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:border-blue-500/40 disabled:opacity-50 sm:min-h-0"
                 @click="syncSubMutation.mutate(sub.id)"
               >
-                <RefreshCw class="h-3 w-3 text-blue-500" :class="syncingSubId === sub.id ? 'animate-spin' : ''" />
+                <RefreshCw class="h-3 w-3 text-blue-500" :class="syncingSubIds.has(sub.id) ? 'animate-spin' : ''" />
                 同步
               </button>
               <button

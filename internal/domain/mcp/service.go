@@ -392,7 +392,7 @@ func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
 	if s.store == nil || s.store.SQL == nil {
 		return s.defaultMode
 	}
-	return core.ResolveRuntimeMode(ctx, s.store.SQL, s.defaultMode)
+	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
 }
 
 // HandleJSONRPC 解析并执行单条 JSON-RPC 2.0 MCP 请求，返回响应字节流及是否为无需回包的通知。

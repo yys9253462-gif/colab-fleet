@@ -47,16 +47,16 @@ export const useAuthStore = defineStore("auth", () => {
   onUnauthorized(() => {
     setStoredToken("");
     authenticated.value = false;
+    sessionCount.value = 0;
   });
 
-  async function refreshStatus(force = false): Promise<boolean> {
-    if (inFlightStatus && !force) {
-      return inFlightStatus;
-    }
-    loading.value = true;
-    const req = (async () => {
+  async function readCurrentStatus(): Promise<boolean> {
+    // 其他标签页可能在等待服务响应时完成登录或退出。
+    for (;;) {
+      const requestToken = getStoredToken();
       try {
         const data = await apiFetch<AuthStatusModel>("/api/auth/status");
+        if (requestToken !== getStoredToken()) continue;
         if (typeof data.authenticated !== "boolean" || typeof data.initialized !== "boolean") {
           throw new Error("服务返回了无法识别的会话状态");
         }
@@ -71,15 +71,26 @@ export const useAuthStore = defineStore("auth", () => {
         }
         return true;
       } catch {
+        if (requestToken !== getStoredToken()) continue;
         statusError.value = "暂时无法连接管理服务，请检查网络或稍后重试。";
         return false;
-      } finally {
+      }
+    }
+  }
+
+  async function refreshStatus(force = false): Promise<boolean> {
+    if (inFlightStatus && !force) return inFlightStatus;
+    loading.value = true;
+    const req = readCurrentStatus();
+    inFlightStatus = req;
+    try {
+      return await req;
+    } finally {
+      if (inFlightStatus === req) {
         loading.value = false;
         inFlightStatus = null;
       }
-    })();
-    inFlightStatus = req;
-    return req;
+    }
   }
 
   async function setup(password: string) {
@@ -113,15 +124,18 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   async function logout(): Promise<boolean> {
+    const requestToken = getStoredToken();
     try {
       const result = await apiFetch<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
       return result.ok === true;
     } catch {
       return false;
     } finally {
-      setStoredToken("");
-      authenticated.value = false;
-      sessionCount.value = 0;
+      if (requestToken === getStoredToken()) {
+        setStoredToken("");
+        authenticated.value = false;
+        sessionCount.value = 0;
+      }
     }
   }
 

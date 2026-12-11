@@ -9,6 +9,7 @@ import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
+import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 
 export type SnippetItem = components["schemas"]["Snippet"];
@@ -210,7 +211,7 @@ function handleSaveSubmit(): void {
       <div class="flex items-center gap-2">
         <Bookmark class="h-4 w-4 text-sky-600 dark:text-sky-400" />
         <h3 class="text-sm font-semibold text-nexus-text">常用命令书签库</h3>
-        <span class="rounded-full bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] text-nexus-muted">
+        <span v-if="snippetsQuery.data.value" class="rounded-full bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] text-nexus-muted">
           {{ allSnippets.length }}
         </span>
       </div>
@@ -267,8 +268,15 @@ function handleSaveSubmit(): void {
 
     <!-- 书签列表 -->
     <div class="mt-3 max-h-[540px] space-y-2 overflow-y-auto pr-0.5">
+      <QueryErrorBanner
+        v-if="snippetsQuery.isError.value"
+        title="命令书签加载失败"
+        :message="snippetsQuery.error.value?.message"
+        :retrying="snippetsQuery.isFetching.value"
+        @retry="snippetsQuery.refetch()"
+      />
       <EmptyState
-        v-if="!snippetsQuery.isLoading.value && filteredSnippets.length === 0"
+        v-if="snippetsQuery.data.value && !snippetsQuery.isError.value && filteredSnippets.length === 0"
         title="暂无命令书签"
         description="把常用显卡排查、日志查看或磁盘清理命令存成书签，下次一键填入或直接执行。"
         illustration="terminal"

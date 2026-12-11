@@ -60,7 +60,11 @@ const exportMutation = useMutation({
       type: "application/json;charset=utf-8"
     });
     triggerBlobDownload(blob, `星穹二代脱敏配置备份_${new Date().toISOString().slice(0, 10)}.json`);
-    ui.notify("success", "脱敏配置备份已导出下载", "不含任何账号口令、访问令牌或密钥明文");
+    if (snap.warnings?.length) {
+      ui.notify("info", `备份已导出，跳过 ${snap.warnings.length} 项`, "请在导出摘要中查看原因");
+    } else {
+      ui.notify("success", "脱敏配置备份已导出下载", "不含任何账号口令、访问令牌或密钥明文");
+    }
   },
   onError: (err) => {
     ui.notify("error", "导出配置备份失败", err instanceof Error ? err.message : "请稍后重试");
@@ -255,7 +259,10 @@ const restoreWarnings = computed(() => {
 
           <div
             v-if="exportedSnapshot"
-            class="space-y-1 rounded-xl border border-emerald-500/30 bg-emerald-500/8 p-3 text-[11px] text-emerald-700 dark:text-emerald-300"
+            class="space-y-1 rounded-xl border p-3 text-[11px]"
+            :class="exportedSnapshot.warnings?.length
+              ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+              : 'border-emerald-500/30 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'"
           >
             <div class="font-semibold">最近一次导出摘要：</div>
             <div class="num-tabular">导出时间：{{ formatDateTime(exportedSnapshot.exported_at) }}</div>
@@ -266,6 +273,12 @@ const restoreWarnings = computed(() => {
               <template v-if="exportedSnapshot.workbench_snippets">
                 · 命令书签 {{ exportedSnapshot.workbench_snippets.length }} 条
               </template>
+            </div>
+            <div v-if="exportedSnapshot.warnings?.length" role="status">
+              <div class="font-semibold">本次导出跳过 {{ exportedSnapshot.warnings.length }} 项</div>
+              <ul class="list-disc space-y-1 break-words pl-4">
+                <li v-for="warning in exportedSnapshot.warnings" :key="warning">{{ warning }}</li>
+              </ul>
             </div>
           </div>
         </div>

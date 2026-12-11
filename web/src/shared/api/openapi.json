@@ -6539,6 +6539,16 @@
             "description": "导出程序版本",
             "type": "string"
           },
+          "warnings": {
+            "description": "导出时跳过的条目编号及原因",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "workbench_snippets": {
             "description": "无密钥工作台常用命令书签清单",
             "items": {

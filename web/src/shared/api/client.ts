@@ -108,11 +108,9 @@ export async function apiFetch<T>(
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
-  if (!options.skipAuth) {
-    const token = getStoredToken();
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
+  const requestToken = options.skipAuth ? "" : getStoredToken();
+  if (requestToken) {
+    headers.Authorization = `Bearer ${requestToken}`;
   }
 
   // 默认超时：后端或网络挂起时，弹窗的 busy 状态会让关闭按钮失效，没有超时用户只能刷新页面。
@@ -137,8 +135,8 @@ export async function apiFetch<T>(
     throw new ApiError(0, translateNetworkError(err));
   }
 
-  if (res.status === 401 && !options.skipAuth && unauthorizedHook) {
-    unauthorizedHook();
+  if (res.status === 401 && !options.skipAuth && requestToken === getStoredToken()) {
+    unauthorizedHook?.();
   }
 
   const rawText = await res.text();
