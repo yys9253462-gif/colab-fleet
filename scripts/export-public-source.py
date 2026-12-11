@@ -3,7 +3,12 @@
 import argparse
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shutil
 import subprocess
+import tempfile
+from urllib.request import urlopen
+from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,10 +46,13 @@ def is_public(name):
     return True
 
 
-def export(ref, destination):
-    commit = subprocess.check_output(
+def resolve_commit(ref):
+    return subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], cwd=ROOT, text=True,
     ).strip()
+
+
+def public_entries(commit, *, require_all=False):
     listing = subprocess.check_output(["git", "ls-tree", "-rz", commit], cwd=ROOT)
     entries = []
     for record in listing.split(b"\0"):
@@ -57,6 +65,14 @@ def export(ref, destination):
             if kind != b"blob" or mode not in {b"100644", b"100755"}:
                 raise ValueError(f"请先审查链接或特殊文件：{name}")
             entries.append((name, mode, sha))
+        elif require_all:
+            raise ValueError(f"公开发行提交含未列入公开范围的路径：{name}")
+    return entries
+
+
+def export(ref, destination):
+    commit = resolve_commit(ref)
+    entries = public_entries(commit)
 
     destination.mkdir(parents=True, exist_ok=False)
     with subprocess.Popen(["git", "cat-file", "--batch"], cwd=ROOT,
@@ -80,9 +96,59 @@ def export(ref, destination):
     print(f"已从 {commit[:12]} 导出 {len(entries)} 个文件到 {destination}")
 
 
+def archive_release(ref, version, destination):
+    if not re.fullmatch(r"v?[0-9][A-Za-z0-9._+-]{0,79}", version):
+        raise ValueError("请指定有效的公开发行版本号")
+    tag = version if version.startswith("v") else "v" + version
+    prefix = f"colab-fleet-{tag[1:]}/"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        archive = Path(tmp) / "source.zip"
+        if (ROOT / ".git").exists():
+            # 匹配官方远端，只查询配置项名称，避免输出地址中的认证信息。
+            origin = r"^(https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)yys9253462-gif/colab-fleet([.]git)?/?$"
+            if subprocess.run(["git", "config", "--local", "--name-only", "--get-regexp", r"^remote\..*\.url$", origin],
+                              cwd=ROOT, stdout=subprocess.DEVNULL).returncode:
+                raise ValueError("请从有官方 colab-fleet 远端的公开工作树构建项目源码包")
+            commit = resolve_commit(ref)
+            if resolve_commit("HEAD") != commit or subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT).returncode:
+                raise ValueError("公开工作树有未提交的源码变化，或构建期间提交发生变动")
+            tag_ref = f"refs/tags/{tag}"
+            if subprocess.run(["git", "show-ref", "--verify", "--quiet", tag_ref], cwd=ROOT).returncode == 0:
+                if resolve_commit(tag_ref) != commit:
+                    raise ValueError(f"已有发行标签 {tag} 与本次构建提交不一致")
+            public_entries(commit, require_all=True)
+            subprocess.run(["git", "archive", "--format=zip", "--prefix=" + prefix, "-o", str(archive), commit],
+                           cwd=ROOT, check=True)
+        else:
+            # 从标签源码 ZIP 构建时没有 Git 对象。使用同版本官方归档，核对其中的源码。
+            url = f"https://github.com/yys9253462-gif/colab-fleet/archive/refs/tags/{tag}.zip"
+            with urlopen(url, timeout=60) as response, archive.open("wb") as output:
+                shutil.copyfileobj(response, output)
+            with ZipFile(archive) as source:
+                commit = source.comment.decode("ascii")
+                if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                    raise ValueError("官方标签源码缺少提交标识")
+                for entry in source.infolist():
+                    if entry.is_dir():
+                        continue
+                    rel = entry.filename.removeprefix(prefix)
+                    if rel == entry.filename or not is_public(rel):
+                        raise ValueError("官方标签归档内包含意外路径")
+                    local = ROOT / rel
+                    if local.resolve() != local or local.read_bytes() != source.read(entry):
+                        raise ValueError(f"当前源码与官方 {tag} 不一致：{rel}")
+        archive.replace(destination)
+    print(f"项目源码 ZIP 已生成：{tag}，公开提交 {commit[:12]}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="尚不存在的目标目录")
+    parser.add_argument("destination", type=Path, help="尚不存在的导出目录，或项目源码 ZIP 的输出路径")
     parser.add_argument("--ref", default="HEAD", help="需要导出的已提交版本")
+    parser.add_argument("--release-zip", metavar="VERSION", help="生成指定公开版本的项目源码 ZIP")
     args = parser.parse_args()
-    export(args.ref, args.directory.resolve())
+    if args.release_zip:
+        archive_release(args.ref, args.release_zip, args.destination.resolve())
+    else:
+        export(args.ref, args.destination.resolve())

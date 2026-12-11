@@ -2,7 +2,7 @@
 
 用中文面板管理 Colab 账号和自有显卡主机，从 54 款内置配方部署模型，通过兼容 OpenAI 和 Anthropic 的网关调用。面板也支持语音克隆、模型训练和算力账单。
 
-新安装默认使用**真实模式**。安装面板和设置口令不会申请显卡。[v2.1.11 发行说明与下载](https://github.com/yys9253462-gif/colab-fleet/releases/tag/v2.1.11)
+新安装默认使用**真实模式**。安装面板和设置口令不会申请显卡。[最新正式版发行说明与下载](https://github.com/yys9253462-gif/colab-fleet/releases/latest)
 
 ## 下载 Windows 版
 
@@ -27,7 +27,7 @@ curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/latest
 
 ## 使用 Docker Compose 安装
 
-下载并解压源码，在包含 `deploy` 目录的项目根目录运行下面的命令。[下载 v2.1.11 源码](https://github.com/yys9253462-gif/colab-fleet/archive/refs/tags/v2.1.11.zip)
+下载并解压源码，在包含 `deploy` 目录的项目根目录运行下面的命令。[下载最新正式版源码 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-fleet-source.zip)
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d --build
@@ -46,4 +46,4 @@ docker compose -f deploy/docker-compose.yml up -d --build
 - [安装排错、域名配置与升级](deploy/README.md) · [恢复管理员口令](deploy/README.md#恢复管理员口令)
 - [添加模型配方](docs/ADD_MODEL_GUIDE.md) · [从一代迁移](docs/MIGRATION_FROM_V1.md) · [系统架构](docs/ARCHITECTURE_V2.md) · [从源码构建](deploy/README.md#从源码构建)
 
-本项目独立维护，采用 GPL-3.0-or-later 许可证，与 Google Colab 无隶属关系。[许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.11/THIRD-PARTY-NOTICES.txt)
+本项目独立维护，采用 GPL-3.0-or-later 许可证，与 Google Colab 无隶属关系。[许可证](LICENSE) · [第三方声明](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/THIRD-PARTY-NOTICES.txt)

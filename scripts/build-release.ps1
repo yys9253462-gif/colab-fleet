@@ -166,6 +166,17 @@ function Write-WindowsPackage {
 $ResolvedVersion = Resolve-ReleaseVersion -InputVersion $Version
 Write-Stage "开始星穹算力台二代跨平台发布（版本=$ResolvedVersion，时间=$BuildTime，标签=$BuildTags）"
 
+$sourceRef = "HEAD"
+if ($PublicRelease -and -not $DryRun) {
+    if (Test-Path -LiteralPath (Join-Path $RepoRoot ".git")) {
+        Assert-CommandExists -CommandName "git" -Hint "公开发行需确认源码对应的 Git 提交"
+        $sourceRef = & git -C $RepoRoot rev-parse --verify "HEAD^{commit}"
+        if ($LASTEXITCODE -ne 0) { throw "无法确认公开工作树的构建提交" }
+    } elseif ([string]::IsNullOrWhiteSpace($Version)) {
+        throw "从无 Git 的标签源码构建公开发行包时，请用 -Version 指定该标签"
+    }
+}
+
 Assert-CommandExists -CommandName "go" -Hint "需要 Go 1.26+"
 if (-not $SkipOpenAPI -or -not $SkipWeb) {
     Assert-CommandExists -CommandName "pnpm" -Hint "需要 pnpm 10/11 与 Node 22+"
@@ -241,6 +252,12 @@ foreach ($t in $targets) {
 Write-Stage "步骤 4/4：打包 Windows 桌面版并计算发布产物 SHA-256 校验和"
 if ($PublicRelease) {
     Assert-CommandExists -CommandName "python" -Hint "公开发行需生成第三方许可及对应源码归档"
+    $projectSource = "colab-fleet-source.zip"
+    Invoke-Checked -WorkDir $RepoRoot -FilePath "python" -Arguments @(
+        "scripts/export-public-source.py", (Join-Path $DistPath $projectSource),
+        "--ref", $sourceRef, "--release-zip", $ResolvedVersion
+    )
+    $builtFiles.Add($projectSource)
     Invoke-Checked -WorkDir $RepoRoot -FilePath "python" -Arguments @("scripts/package-third-party.py", $DistPath)
     foreach ($name in @("LICENSE", "install.sh")) {
         if (-not $DryRun) {
