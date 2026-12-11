@@ -28,7 +28,7 @@ func TestZeroCUT4StartAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !task.ZeroCUT4 || task.MaxAttempts != 1 || task.autoKeepAlive || attempts.Load() != 1 || task.Status != "failed" || !strings.Contains(task.Logs[len(task.Logs)-1].Message, "今日的 T4 额度已用尽") {
+	if !task.ZeroCUT4 || task.MaxAttempts != 1 || !task.autoKeepAlive || attempts.Load() != 1 || task.Status != "failed" || !strings.Contains(task.Logs[len(task.Logs)-1].Message, "今日的 T4 额度已用尽") {
 		t.Fatalf("预期单次 T4 派发并保留配额提示，收到 %d 次，任务 %+v", attempts.Load(), task)
 	}
 	listed, err := env.svc.ListTasks(t.Context(), 5)
@@ -60,7 +60,7 @@ func setZeroCUT4Fixture(t *testing.T, env *racerTestEnv) {
 }
 
 func TestZeroCUT4RejectsIncompatibleOptions(t *testing.T) {
-	yes, no := true, false
+	no := false
 	for _, test := range []struct {
 		name string
 		edit func(*StartRacerRequest)
@@ -75,7 +75,6 @@ func TestZeroCUT4RejectsIncompatibleOptions(t *testing.T) {
 		{"关闭直连", func(q *StartRacerRequest) { q.IncludeDirectRegion = &no }},
 		{"后台重试", func(q *StartRacerRequest) { q.MaxAttempts = 2 }},
 		{"并发", func(q *StartRacerRequest) { q.RegionProbeConcurrency = 2 }},
-		{"自动保活", func(q *StartRacerRequest) { q.AutoKeepAlive = &yes }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			req := StartRacerRequest{ZeroCUT4: true, AccountIDs: []string{"acc-r1"}}
@@ -139,7 +138,7 @@ func TestZeroCUT4WinnerAndWrongGPU(t *testing.T) {
 			}
 			var zero, keepAlive bool
 			var rate float64
-			if err = env.store.Reader().QueryRow("SELECT zero_cu_t4, keep_alive_enabled, cu_per_hour FROM pool_nodes WHERE id=?", *task.WinnerNodeID).Scan(&zero, &keepAlive, &rate); err != nil || !zero || keepAlive || rate != 0 {
+			if err = env.store.Reader().QueryRow("SELECT zero_cu_t4, keep_alive_enabled, cu_per_hour FROM pool_nodes WHERE id=?", *task.WinnerNodeID).Scan(&zero, &keepAlive, &rate); err != nil || !zero || !keepAlive || rate != 0 {
 				t.Fatalf("节点策略错误: zero=%t 保活=%t 费率=%g 错误=%v", zero, keepAlive, rate, err)
 			}
 		})

@@ -39,6 +39,10 @@ func runAppCLIFixture(args []string) int {
 	}
 	sessions := strings.TrimSpace(string(body))
 	subCmd := args[2]
+	if trace, err := os.OpenFile(filepath.Join(dir, "fixture-command-log"), os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+		fmt.Fprintln(trace, subCmd)
+		trace.Close()
+	}
 
 	// 计数调用次数，供测试断言 60 秒核验缓存生效及驱逐后重新调用。
 	if subCmd == "whoami" {

@@ -238,7 +238,7 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 	}
 
 	// 支持自有 SSH 显卡节点立即心跳与遥测采集（BUG-V2-05 / OPS-P1-01）。
-	if req.NodeID != "" && b.isSSHNode(ctx, req.NodeID) {
+	if !req.CheckCLISessionOnly && req.NodeID != "" && b.isSSHNode(ctx, req.NodeID) {
 		tel, sshErr := b.probeSSHNodeTelemetry(ctx, req.NodeID)
 		if sshErr != nil {
 			return pool.KeepAliveResult{Alive: false, ErrorMessage: sshErr.Error()}, nil
@@ -249,9 +249,14 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.ColabEndpoint) == "" {
 		return pool.KeepAliveResult{ErrorMessage: "缺少账号或远端端点标识，无法核实云端会话状态"}, nil
 	}
-	if profile, err := b.accountCLI(ctx, req.AccountID); err != nil {
+	profile, err := b.accountCLI(ctx, req.AccountID)
+	if err != nil {
 		return pool.KeepAliveResult{}, err
-	} else if profile != nil {
+	}
+	if req.CheckCLISessionOnly && (profile == nil || profile.UsesWebADC()) {
+		return pool.KeepAliveResult{}, errors.New("无法从原生命令行账号核对零余额 T4 会话")
+	}
+	if profile != nil {
 		session, err := findCLIRuntime(ctx, profile, req.ColabEndpoint)
 		if err != nil {
 			return pool.KeepAliveResult{}, err
@@ -264,7 +269,7 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 			return pool.KeepAliveResult{SessionGone: true, ErrorMessage: "官方 CLI 已确认该实例离线"}, nil
 		}
 		result := pool.KeepAliveResult{Alive: true}
-		if session.Name != "" {
+		if !req.CheckCLISessionOnly && session.Name != "" {
 			result.Telemetry = b.probeColabTelemetryQuick(ctx, colab.TunnelConnectOptions{
 				NodeID: req.NodeID, CLIProfile: profile, CLISessionName: session.Name, RuntimeID: session.Endpoint,
 			})

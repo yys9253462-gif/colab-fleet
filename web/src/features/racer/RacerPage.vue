@@ -369,7 +369,7 @@ function triggerStartRacer(): void {
   dispatchStart(buildRequest());
 }
 
-function submitZeroCUT4(accountID: string): void {
+function submitZeroCUT4(accountID: string, autoKeepAlive: boolean): void {
   const mode = accountsQuery.data.value?.mode;
   if (!zeroCUMode.value || (mode !== "simulation" && mode !== "live") || !zeroCUAccounts.value.some((acc) => acc.id === accountID)) return;
   dispatchStart({
@@ -382,7 +382,7 @@ function submitZeroCUT4(accountID: string): void {
     multi_region_enabled: false,
     include_direct_region: true,
     region_probe_concurrency: 1,
-    auto_keep_alive: false
+    auto_keep_alive: autoKeepAlive
   });
 }
 

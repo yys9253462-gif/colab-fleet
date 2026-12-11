@@ -44,7 +44,6 @@ func (s *Service) persistWinnerNode(
 	if req.ZeroCUT4 {
 		zeroCUFlag = 1
 		refreshedRate = w.res.CUPerHour
-		autoKeepAlive = false
 	}
 	kaFlag := 0
 	var kaInit any

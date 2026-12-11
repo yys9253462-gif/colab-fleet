@@ -16,8 +16,8 @@ func prepareZeroCUT4(req *StartRacerRequest) error {
 	if req.MultiRegionEnabled || len(req.RegionCodes) != 0 || (req.IncludeDirectRegion != nil && !*req.IncludeDirectRegion) {
 		return fmt.Errorf("%w: 0 CU 档位仅支持本机直连", ErrInvalidRacerInput)
 	}
-	if req.MaxAttempts > 1 || req.RegionProbeConcurrency > 1 || req.MinVRAMGB != 0 || (req.AutoKeepAlive != nil && *req.AutoKeepAlive) {
-		return fmt.Errorf("%w: 0 CU 档位仅支持单次申请标准 T4，使用该档位时请关闭自动保活", ErrInvalidRacerInput)
+	if req.MaxAttempts > 1 || req.RegionProbeConcurrency > 1 || req.MinVRAMGB != 0 {
+		return fmt.Errorf("%w: 0 CU 档位仅支持单次申请标准 T4", ErrInvalidRacerInput)
 	}
 	if strings.TrimSpace(req.Name) == "" {
 		req.Name = "0 CU · 尝试 T4"
@@ -26,8 +26,6 @@ func prepareZeroCUT4(req *StartRacerRequest) error {
 	req.GPUPriority = []string{"T4-16GB"}
 	req.MaxAttempts = 1
 	req.RegionProbeConcurrency = 1
-	keepAlive := false
-	req.AutoKeepAlive = &keepAlive
 	return nil
 }
 

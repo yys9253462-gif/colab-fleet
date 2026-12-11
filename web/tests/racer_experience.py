@@ -119,7 +119,7 @@ class RacerBrowserTest(unittest.TestCase):
                 context.close()
 
     def test_zero_cu_t4_single_attempt_and_retry(self):
-        for width, entry in ((1440, "/#/racer"), (390, "/#/racer?single=1")):
+        for width, entry, monitor in ((1440, "/#/racer", True), (390, "/#/racer?single=1", False)):
             with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):
                 account = add_account(api, headers, "zero", balance=0)
                 context = login(browser, width, origin, password)
@@ -136,6 +136,10 @@ class RacerBrowserTest(unittest.TestCase):
                     expect(submit).to_be_disabled()
                     selector.select_option(account)
                     expect(page.get_by_text("当前为演练模式，仅模拟本次申请。")).to_be_visible()
+                    check = page.get_by_role("checkbox", name="自动保活", exact=True)
+                    expect(check).to_be_checked(timeout=2000)
+                    if not monitor:
+                        check.uncheck()
                     self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
                     started, payload = click_post(page, submit, "/api/racer/start")
                     self.assertTrue(payload["zero_cu_t4"])
@@ -146,10 +150,12 @@ class RacerBrowserTest(unittest.TestCase):
                     self.assertFalse(payload["multi_region_enabled"])
                     self.assertFalse(payload.get("region_codes"))
                     self.assertTrue(payload["include_direct_region"])
-                    self.assertFalse(payload["auto_keep_alive"])
+                    self.assertEqual(payload["auto_keep_alive"], monitor)
                     won = wait_for_task(api, headers, started["id"], "succeeded")
                     self.assertTrue(won["zero_cu_t4"])
                     self.assertEqual((won["winner_account_id"], won["winner_gpu_type"]), (account, "T4-16GB"))
+                    nodes = api.get("/api/pool/nodes", headers=headers).json()["items"]
+                    self.assertEqual(next(n["keep_alive_enabled"] for n in nodes if n["id"] == won["winner_node_id"]), monitor)
                     stop_simulated_winner(api, headers, won)
                     page.reload()
                     retry = page.get_by_role("button", name="重试", exact=True)
@@ -158,6 +164,8 @@ class RacerBrowserTest(unittest.TestCase):
                     self.assertTrue(next_task["zero_cu_t4"])
                     second = wait_for_task(api, headers, next_task["id"], "succeeded")
                     self.assertEqual(second["account_ids"], [account])
+                    nodes = api.get("/api/pool/nodes", headers=headers).json()["items"]
+                    self.assertEqual(next(n["keep_alive_enabled"] for n in nodes if n["id"] == second["winner_node_id"]), monitor)
                     self.assertEqual(errors, [])
                 finally:
                     context.close()

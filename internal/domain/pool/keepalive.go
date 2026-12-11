@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
@@ -135,11 +136,11 @@ func (s *Service) RunKeepAliveTick(ctx context.Context) (int, error) {
 
 	activeMode := string(s.effectiveMode(ctx))
 	now := s.nowUTC()
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, name, account_id, colab_endpoint, cli_session_name,
 		        keep_alive_interval_seconds, keep_alive_count,
-		        COALESCE(last_keep_alive_at, last_heartbeat_at, created_at), mode
+		        COALESCE(last_keep_alive_at, CASE WHEN zero_cu_t4=1 THEN created_at ELSE last_heartbeat_at END, created_at), mode
 		 FROM pool_nodes
 		 WHERE mode = ? AND source_type IN ('colab', 'ssh')
 		   AND status IN ('running', 'warm') AND keep_alive_enabled = 1`,
@@ -176,6 +177,10 @@ func (s *Service) RunKeepAliveTick(ctx context.Context) (int, error) {
 		}
 		due = append(due, c)
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
+	}
 	_ = rows.Close()
 
 	// 受控并发（并发度 4）执行多卡保活心跳，避免原生 CLI 冷启 25 秒×多卡串行击穿 90 秒分布式锁租约。
@@ -203,7 +208,7 @@ dispatch:
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_ = s.executeKeepAliveForNode(ctx, cand.id, cand.name, cand.accountID, cand.colabEp, cand.cliSess, cand.mode, cand.count)
+			_ = s.executeKeepAliveForNode(ctx, cand.id, cand.name, cand.accountID, cand.colabEp, cand.cliSess, cand.mode, cand.count, true)
 		}()
 	}
 	wg.Wait()
@@ -230,6 +235,7 @@ func (s *Service) HeartbeatNode(ctx context.Context, nodeID, actor string) (Hear
 		derefStr(node.CLISessionName),
 		node.Mode,
 		node.KeepAliveCount,
+		false,
 	)
 	statusText := "ok"
 	if !res.OK {
@@ -291,23 +297,28 @@ func (s *Service) executeKeepAliveForNode(
 	ctx context.Context,
 	nodeID, nodeName, accountID, colabEp, cliSess, mode string,
 	prevCount int,
+	automatic bool,
 ) HeartbeatResult {
 	now := s.nowUTC()
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 
 	var sourceType string
 	var revision int64
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT source_type, colab_presence_revision FROM pool_nodes WHERE id=? AND mode=?
+	var zeroCUT4 bool
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT source_type, colab_presence_revision, zero_cu_t4 FROM pool_nodes WHERE id=? AND mode=?
+		AND (NOT ? OR keep_alive_enabled=1)
 		AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`,
-		nodeID, mode, accountID, colabEp).Scan(&sourceType, &revision); err != nil {
+		nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &revision, &zeroCUT4); err != nil {
 		return heartbeatSaveFailure(nodeID, prevCount, err)
 	}
+	sessionOnly := automatic && zeroCUT4 && mode == string(core.ModeLive)
 	res, err := s.operator.PingKeepAlive(ctx, KeepAliveRequest{
-		NodeID:         nodeID,
-		AccountID:      accountID,
-		ColabEndpoint:  colabEp,
-		CLISessionName: cliSess,
-		Mode:           mode,
+		CheckCLISessionOnly: sessionOnly,
+		NodeID:              nodeID,
+		AccountID:           accountID,
+		ColabEndpoint:       colabEp,
+		CLISessionName:      cliSess,
+		Mode:                mode,
 	})
 	if err != nil {
 		res.SessionGone = false
@@ -467,13 +478,13 @@ func (s *Service) executeKeepAliveForNode(
 			ctx,
 			`UPDATE pool_nodes
 			 SET keep_alive_count = ?, last_keep_alive_at = ?, last_heartbeat_at = ?,
-			     last_keep_alive_error = NULL, idle_seconds = 0,
+			     last_keep_alive_error = NULL, idle_seconds = CASE WHEN ? THEN idle_seconds ELSE 0 END,
 			     proxy_url = CASE WHEN ? <> '' THEN ? ELSE proxy_url END,
 			     proxy_token_encrypted = CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
 			     proxy_token_expires_at = CASE WHEN ? <> '' THEN ? ELSE proxy_token_expires_at END,
 			     updated_at = ?,colab_presence_revision=colab_presence_revision+1
 			 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')`,
-			nextCount, nowISO, nowISO,
+			nextCount, nowISO, nowISO, sessionOnly,
 			res.ProxyURL, res.ProxyURL,
 			encProxyToken, encProxyToken,
 			res.ProxyTokenExpiresAt, res.ProxyTokenExpiresAt,

@@ -232,11 +232,12 @@ type ReleaseRuntimeRequest struct {
 
 // KeepAliveRequest 为最小解耦驱动执行单次保活心跳的参数。
 type KeepAliveRequest struct {
-	NodeID         string
-	AccountID      string
-	ColabEndpoint  string
-	CLISessionName string
-	Mode           string
+	CheckCLISessionOnly bool
+	NodeID              string
+	AccountID           string
+	ColabEndpoint       string
+	CLISessionName      string
+	Mode                string
 }
 
 // KeepAliveResult 为保活心跳返回结果。

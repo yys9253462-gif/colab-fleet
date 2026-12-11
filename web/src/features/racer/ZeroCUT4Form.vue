@@ -9,17 +9,18 @@ const props = defineProps<{
   unavailable: boolean;
   pending: boolean;
 }>();
-const emit = defineEmits<{ submit: [accountId: string] }>();
+const emit = defineEmits<{ submit: [accountId: string, autoKeepAlive: boolean] }>();
 const accountId = ref("");
+const autoKeepAlive = ref(true);
 const selected = computed(() => props.accounts.find((account) => account.id === accountId.value));
 </script>
 
 <template>
-  <form class="nexus-card min-w-0 space-y-4 p-5 text-sm" @submit.prevent="selected && !pending && emit('submit', selected.id)">
+  <form class="nexus-card min-w-0 space-y-4 p-5 text-sm" @submit.prevent="selected && !pending && emit('submit', selected.id, autoKeepAlive)">
     <div>
       <h2 class="text-base font-semibold">零余额 T4 单次申请</h2>
       <p class="mt-1 text-xs leading-relaxed text-nexus-muted">
-        提交前会核对所选账号的余额。确认是 0 CU 后，直连申请一次标准 T4。配额不足即停止，成功后默认关闭自动保活。
+        提交前会核对所选账号的余额。确认是 0 CU 后，直连申请一次标准 T4。配额不足即停止。
       </p>
     </div>
     <label class="block space-y-1.5">
@@ -29,6 +30,13 @@ const selected = computed(() => props.accounts.find((account) => account.id === 
         <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.alias }} · 0 CU</option>
       </select>
     </label>
+    <div>
+      <label class="inline-flex items-center gap-2">
+        <input v-model="autoKeepAlive" type="checkbox" aria-describedby="zero-cu-monitor-help" class="h-4 w-4 rounded accent-emerald-600" :disabled="pending" />
+        自动保活
+      </label>
+      <p id="zero-cu-monitor-help" class="mt-1 text-xs text-nexus-muted">获卡后定期查看 Google 官方会话是否在线。Google 仍可回收空闲实例。</p>
+    </div>
     <p v-if="!loading && !unavailable && !accounts.length" role="status" class="text-xs leading-relaxed text-nexus-muted">
       暂无符合条件的账号。请在<RouterLink to="/accounts" class="text-sky-600 underline">账号页</RouterLink>同步余额。账号须健康、空闲且余额为 0 CU<span v-if="!simulation">，并已通过原生命令行授权</span>。
     </p>
