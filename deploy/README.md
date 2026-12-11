@@ -42,11 +42,13 @@ Nginx 签发或重载失败时，安装器会尝试撤回本次站点改动。�
 
 ## 升级与数据位置
 
-在「系统设置 → 常规与关于 → 软件更新」查看新版。官方 VPS 安装和 Windows x64 桌面版支持在面板内安装更新。用菜单安装的 VPS 也可直接执行以下命令。
+在「系统设置 → 常规与关于 → 软件更新」查看新版。官方 VPS 安装和 Windows x64 桌面版支持在面板内安装更新。用菜单安装的 VPS 也可运行以下命令升级到 GitHub 最新正式版。
 
 ```bash
-sudo colab-fleet --upgrade --tag v2.1.11 && sudo colab-fleet --status
+sudo colab-fleet --upgrade && sudo colab-fleet --status
 ```
+
+需要固定版本时，在 `--install` 或 `--upgrade` 后加上 `--tag` 和对应的发行标签。使用 `--assets-dir` 离线安装或升级时，须指定与附件一致的标签。
 
 升级前会检查抢卡和训练任务，备份程序、配置及数据库。新版无法启动或未通过健康检查时，安装器会尝试恢复旧程序。v2.0.1 及更早的官方 VPS 安装在首次升级后需运行一次 `sudo colab-fleet --enable-panel-updates`。Windows 可退出程序再更换 EXE。手工安装及容器部署沿用原有升级方式。
 

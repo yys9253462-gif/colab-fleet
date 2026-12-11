@@ -16,10 +16,10 @@
 
 ## 安装到 VPS
 
-要使用 Colab 云端显卡，在启用 systemd 的 Debian 或 Ubuntu 上运行下面的命令。支持 x86-64 和 ARM64，联网首装会一起安装官方 Colab CLI。Windows 用户也可以在启用了 systemd 的 WSL2 Ubuntu 终端中运行。已用 root 登录时，省略命令中的 `sudo`。
+要使用 Colab 云端显卡，在启用 systemd 的 Debian 或 Ubuntu 上运行下面的命令。支持 x86-64 和 ARM64，联网首装会自动选择 GitHub 最新正式版，并安装官方 Colab CLI。Windows 用户也可以在启用了 systemd 的 WSL2 Ubuntu 终端中运行。已用 root 登录时，省略命令中的 `sudo`。
 
 ```bash
-curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/download/v2.1.11/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --install --tag v2.1.11
+curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --install
 ```
 
 - 装在 **VPS** 时，在自己的电脑上执行安装器给出的 SSH 转发命令，保持终端打开，再访问提示的网址。默认端口是 8765，实际端口可用 `sudo colab-fleet --status` 查看。
