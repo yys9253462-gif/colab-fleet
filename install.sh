@@ -292,6 +292,15 @@ PY
   printf '%s\n' "$value"
 }
 
+fetch_release_file() {
+  local base=$1 name=$2
+  if [[ -n $offline ]]; then
+    cp -- "$offline/$name" "$tmp/$name" || die "读取离线文件 $name 失败。请从同一发行版本补齐附件。"
+  else
+    https_get "$base/$name" -o "$tmp/$name" || die "下载 $name 失败。请确认版本 $tag、GitHub 连通性及临时目录的剩余空间。"
+  fi
+}
+
 fetch_binary() {
   local arch asset base name attempt
   case "$(uname -m)" in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) die '当前发行包仅支持 amd64 和 arm64';; esac
@@ -301,13 +310,7 @@ fetch_binary() {
   fi
   base="https://github.com/$repo/releases/download/$tag"
   for attempt in 1 2; do
-    for name in "$asset" install.sh SHA256SUMS.txt; do
-      if [[ -n $offline ]]; then
-        cp -- "$offline/$name" "$tmp/$name" || die "读取离线文件 $name 失败。请从同一发行版本补齐附件。"
-      else
-        https_get "$base/$name" -o "$tmp/$name" || die "下载 $name 失败。请确认版本 $tag、GitHub 连通性及临时目录的剩余空间。"
-      fi
-    done
+    fetch_release_file "$base" SHA256SUMS.txt
     : > "$tmp/check"
     for name in "$asset" install.sh; do
       awk -v name="$name" '
@@ -320,6 +323,17 @@ fetch_binary() {
       ' "$tmp/SHA256SUMS.txt" >> "$tmp/check" ||
         die "发行版校验清单缺少唯一有效的 $name 条目。请核对同版本 SHA256SUMS.txt。"
     done
+    # 同版在线升级先用固定标签的两条摘要检查已安装文件，连同正在运行的版本一起确认。
+    if [[ ${1:-} == check-installed && -z $offline && $tag == "$(saved tag)" &&
+          -x $app/colab-nexus && -x $app/install.sh ]] && (
+      cd "$app" && awk -v asset="$asset" '{print $1 "  " ($2 == asset ? "colab-nexus" : $2)}' "$tmp/check" | sha256sum --status -c -
+    ) && health "$tag"; then
+      bash -n "$app/install.sh" || die '菜单脚本不完整'
+      verified_installed=1
+      return
+    fi
+    fetch_release_file "$base" "$asset"
+    fetch_release_file "$base" install.sh
     if (cd "$tmp"; sha256sum --status -c check); then break; fi
     if [[ -n $offline || $attempt == 2 ]]; then
       die "发行文件 SHA-256 不匹配，已停止安装。请重新获取 $tag 的官方附件和校验清单。"
@@ -972,14 +986,16 @@ PY
 upgrade() {
   require_managed; base_tools
   [[ $repo == "$(saved repo)" && $port == "$(saved port)" && $mode == "$(saved mode)" ]] || die '升级应沿用已安装来源、端口与模式'
-  fetch_binary
-  if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$tmp/install.sh"; then
+  local verified_installed=0 target_menu="$tmp/install.sh"
+  fetch_binary check-installed
+  if ((verified_installed)); then target_menu="$app/install.sh"; fi
+  if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$target_menu"; then
     die '目标版本的维护菜单不支持面板更新，请通过终端升级。'
   fi
-  if [[ -f $conf/nginx-site ]] && ! bash "$tmp/install.sh" --help | grep -F -- '--reload-certificate' >/dev/null; then
+  if [[ -f $conf/nginx-site ]] && ! bash "$target_menu" --help | grep -F -- '--reload-certificate' >/dev/null; then
     die "目标版本 $tag 的维护菜单无法处理现有 Nginx 续签钩子。请保留当前版本，或选择支持 --reload-certificate 的发行版。"
   fi
-  if cmp -s "$tmp/binary" "$app/colab-nexus" && cmp -s "$tmp/install.sh" "$app/install.sh" && health "$tag"; then
+  if ((verified_installed)) || { cmp -s "$tmp/binary" "$app/colab-nexus" && cmp -s "$tmp/install.sh" "$app/install.sh" && health "$tag"; }; then
     if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
     say "当前已是 $tag"; return
   fi

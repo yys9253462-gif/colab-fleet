@@ -3584,6 +3584,8 @@ export interface components {
         HealthOutputBody: {
             /** @description 检查时间 */
             checked_at: string;
+            /** @description 本次面板启动的公开随机编号，供安装器核对目标实例。 */
+            instance_id?: string;
             /** @description 当前运行模式 */
             mode: string;
             /** @description 当前进程角色 */

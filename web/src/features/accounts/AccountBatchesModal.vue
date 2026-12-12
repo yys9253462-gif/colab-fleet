@@ -22,6 +22,9 @@ type CUBatchOut = components["schemas"]["CUBatchOut"];
 type DeleteExpiredBatchesOutputBody = components["schemas"]["DeleteExpiredBatchesOutputBody"];
 
 const MAX_BATCH_CU = 1_000_000;
+const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
+const EXPIRING_WINDOW_MS = 14 * DAY_MS;
 const batchAmountFormat = new Intl.NumberFormat("zh-CN", {
   minimumFractionDigits: 1,
   maximumFractionDigits: 4
@@ -41,7 +44,7 @@ const router = useRouter();
 const ui = useUiStore();
 const draftStore = useDraftStore();
 const queryClient = useQueryClient();
-const deletingBatchId = ref<string | null>(null);
+const deletingBatchIds = reactive(new Set<string>());
 const confirmDeleteBatchId = ref<string | null>(null);
 const cleanExpiredConfirmOpen = ref(false);
 const grantedInputRef = ref<HTMLInputElement | null>(null);
@@ -65,10 +68,12 @@ onBeforeUnmount(() => {
 });
 
 function requestDeleteBatch(batchId: string): void {
+  if (deletingBatchIds.has(batchId) || !accountId.value) return;
   if (confirmDeleteBatchId.value === batchId) {
     confirmDeleteBatchId.value = null;
     window.clearTimeout(confirmResetTimer);
-    deleteBatchMutation.mutate(batchId);
+    deletingBatchIds.add(batchId);
+    deleteBatchMutation.mutate({ account: accountId.value, batch: batchId });
     return;
   }
   confirmDeleteBatchId.value = batchId;
@@ -109,8 +114,8 @@ const batchesQuery = useQuery({
   enabled: computed(() => props.open && Boolean(accountId.value))
 });
 
-function invalidateBatchRelatedQueries(): void {
-  void queryClient.invalidateQueries({ queryKey: ["account-batches", accountId.value] });
+function invalidateBatchRelatedQueries(account = accountId.value): void {
+  void queryClient.invalidateQueries({ queryKey: ["account-batches", account] });
   // 账号卡余额来自 accounts-summary，总览与账本页来自 ledger-summary*（旧键 accounts / dashboard-overview 无任何查询使用）。
   void queryClient.invalidateQueries({ queryKey: ["accounts-summary"] });
   void queryClient.invalidateQueries({ queryKey: ["ledger-summary"] });
@@ -161,23 +166,22 @@ const addBatchMutation = useMutation({
 });
 
 const deleteBatchMutation = useMutation({
-  mutationFn: (batchId: string) => {
-    deletingBatchId.value = batchId;
+  mutationFn: ({ account, batch }: { account: string; batch: string }) => {
     return apiFetch<{ ok?: boolean; message?: string }>(
-      `/api/accounts/${encodeURIComponent(accountId.value)}/batches/${encodeURIComponent(batchId)}`,
+      `/api/accounts/${encodeURIComponent(account)}/batches/${encodeURIComponent(batch)}`,
       { method: "DELETE" }
     );
   },
-  onSuccess: (res) => {
+  onSuccess: (res, { account }) => {
     ui.notify("success", res?.message || "算力批次已删除");
-    invalidateBatchRelatedQueries();
+    invalidateBatchRelatedQueries(account);
     emit("changed");
   },
   onError: (err) => {
     ui.notify("error", "删除算力批次失败", err instanceof Error ? err.message : "");
   },
-  onSettled: () => {
-    deletingBatchId.value = null;
+  onSettled: (_res, _err, { batch }) => {
+    deletingBatchIds.delete(batch);
   }
 });
 
@@ -210,11 +214,61 @@ const cleanExpiredMutation = useMutation({
 
 const summary = computed(() => batchesQuery.data.value);
 const batches = computed(() => summary.value?.items ?? []);
+const clock = ref(Date.now());
+
+watch([() => props.open, accountId, batches], ([open, id, items], _, onCleanup) => {
+  if (!open || !id) return;
+  const expiries = items.map(item => ({ at: Date.parse(item.expires_at), hasBalance: item.remaining_cu > 0 }))
+    .filter(expiry => Number.isFinite(expiry.at));
+  const boundaries = expiries.flatMap(({ at, hasBalance }) => hasBalance ? [at - EXPIRING_WINDOW_MS, at] : [at])
+    .sort((a, b) => a - b);
+  let previous = batchesQuery.dataUpdatedAt.value || Date.now();
+  let timer: number | undefined;
+  function tick() {
+    const now = Date.now();
+    clock.value = now;
+    if (boundaries.some(at => at > previous && at <= now)) {
+      void batchesQuery.refetch({ cancelRefetch: false });
+      void queryClient.invalidateQueries({ queryKey: ["accounts-summary"] });
+    }
+    previous = now;
+    let next = boundaries.find(at => at > now) ?? Infinity;
+    for (const { at, hasBalance } of expiries) {
+      const remaining = at - now;
+      if (remaining <= 0 || !hasBalance) continue;
+      const unit = remaining <= DAY_MS ? HOUR_MS : DAY_MS;
+      // 文字从 N 天（或小时）变为 N-1 时只更新本地时钟，不请求接口。
+      next = Math.min(next, at - (Math.ceil(remaining / unit) - 1) * unit);
+    }
+    // 长于浏览器定时器上限时先唤醒重算，只有确实跨过窗口才重新取数。
+    if (Number.isFinite(next)) timer = window.setTimeout(tick, Math.min(next - now, 2_147_483_647));
+  }
+  tick();
+  onCleanup(() => window.clearTimeout(timer));
+}, { immediate: true });
+
+// 保留服务器的汇总及无批次账号的余额，只校正缓存快照中已跨过时间边界的额度。
+const displayTotals = computed(() => {
+  let active = summary.value?.active_balance ?? 0;
+  let expiring = summary.value?.expiring_soon_cu ?? 0;
+  for (const item of batches.value) {
+    const remainingMs = Date.parse(item.expires_at) - clock.value;
+    if (!Number.isFinite(remainingMs) || item.remaining_cu <= 0) continue;
+    if (remainingMs <= 0) active -= item.remaining_cu;
+    const wasExpiring = item.days_left <= 14;
+    const nowExpiring = remainingMs > 0 && remainingMs <= EXPIRING_WINDOW_MS;
+    if (wasExpiring !== nowExpiring) expiring += nowExpiring ? item.remaining_cu : -item.remaining_cu;
+  }
+  return {
+    active: Math.max(0, Math.round(active * 10_000) / 10_000),
+    expiring: Math.max(0, Math.round(expiring * 10_000) / 10_000)
+  };
+});
 
 function isBatchExpired(item: CUBatchOut): boolean {
   const expMs = Date.parse(item.expires_at);
   if (Number.isFinite(expMs)) {
-    return expMs <= Date.now();
+    return expMs <= clock.value;
   }
   return typeof item.days_left === "number" && item.days_left <= 0 && item.remaining_cu <= 0;
 }
@@ -254,11 +308,8 @@ function formatBatchAmount(val: number): string {
 }
 
 function daysLeft(item: CUBatchOut): number {
-  if (typeof item.days_left === "number" && Number.isFinite(item.days_left)) {
-    return Math.max(0, item.days_left);
-  }
-  const ms = Date.parse(item.expires_at) - Date.now();
-  return Math.max(0, Math.ceil(ms / 86_400_000));
+  const ms = Date.parse(item.expires_at) - clock.value;
+  return Number.isFinite(ms) ? Math.max(0, Math.ceil(ms / DAY_MS)) : Math.max(0, item.days_left || 0);
 }
 
 // 精准状态分色：优先区分「已过期」与「已耗尽」，不足 24 小时精确按小时展示，四级紧急度清晰分层
@@ -275,12 +326,12 @@ function urgencyMeta(item: CUBatchOut): {
     return { tone: "neutral", label: "已耗尽", bar: "bg-slate-400", dimmed: true };
   }
   const expMs = Date.parse(item.expires_at);
-  const remainMs = Number.isFinite(expMs) ? expMs - Date.now() : Number.NaN;
-  if (Number.isFinite(remainMs) && remainMs > 0 && remainMs < 86_400_000) {
+  const remainMs = Number.isFinite(expMs) ? expMs - clock.value : Number.NaN;
+  if (Number.isFinite(remainMs) && remainMs > 0 && remainMs <= DAY_MS) {
     const label =
-      remainMs < 3_600_000
+      remainMs <= HOUR_MS
         ? "危急 · 不足 1 小时"
-        : `危急 · 剩 ${Math.max(1, Math.ceil(remainMs / 3_600_000))} 小时`;
+        : `危急 · 剩 ${Math.max(1, Math.ceil(remainMs / HOUR_MS))} 小时`;
     return {
       tone: "danger",
       label,
@@ -346,7 +397,7 @@ function goConsumeInRacer(): void {
     :title="`90 天算力批次 · ${account?.alias || ''}`"
     subtitle="按先进先出追踪每笔额度剩余天数与四级紧急度，支持一键删除误录批次或直达抢卡消纳"
     size="lg"
-    :busy="addBatchMutation.isPending.value || Boolean(deletingBatchId) || cleanExpiredMutation.isPending.value"
+    :busy="addBatchMutation.isPending.value || deletingBatchIds.size > 0 || cleanExpiredMutation.isPending.value"
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
@@ -369,7 +420,7 @@ function goConsumeInRacer(): void {
       <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
         <div class="text-nexus-muted">{{ account?.cu_balance_reported === false ? "本地批次余额" : "当前活跃余额" }}</div>
         <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold num-tabular">
-          {{ formatBatchAmount(summary.active_balance) }} 计算单元
+          {{ formatBatchAmount(displayTotals.active) }} 计算单元
         </div>
       </div>
 
@@ -377,7 +428,7 @@ function goConsumeInRacer(): void {
         <div class="flex items-center justify-between gap-2">
           <span class="whitespace-nowrap text-nexus-muted">14 天内临期</span>
           <button
-            v-if="summary.expiring_soon_cu > 0 && account?.role !== 'storage'"
+            v-if="displayTotals.expiring > 0 && account?.role !== 'storage'"
             type="button"
             class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-300"
             :disabled="Boolean(account?.active_gpu_count)"
@@ -388,7 +439,7 @@ function goConsumeInRacer(): void {
           </button>
         </div>
         <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold text-amber-600 dark:text-amber-400 num-tabular">
-          {{ formatBatchAmount(summary.expiring_soon_cu) }} 计算单元
+          {{ formatBatchAmount(displayTotals.expiring) }} 计算单元
         </div>
       </div>
 
@@ -566,7 +617,7 @@ function goConsumeInRacer(): void {
             </span>
 
             <span class="whitespace-nowrap font-mono font-semibold text-nexus-text num-tabular">
-              {{ formatBatchAmount(item.remaining_cu) }} / {{ formatBatchAmount(item.granted_cu) }} 计算单元
+              {{ formatBatchAmount(isBatchExpired(item) ? 0 : item.remaining_cu) }} / {{ formatBatchAmount(item.granted_cu) }} 计算单元
             </span>
             <StatusBadge :tone="urgencyMeta(item).tone" :label="urgencyMeta(item).label" size="xs" />
             <span class="truncate text-[11px] text-nexus-muted" :title="formatBatchNote(item.note)">
@@ -580,7 +631,7 @@ function goConsumeInRacer(): void {
             </span>
             <button
               type="button"
-              :disabled="deletingBatchId === item.id"
+              :disabled="deletingBatchIds.has(item.id)"
               :title="confirmDeleteBatchId === item.id ? '再次点击将永久删除该批次' : '删除该算力批次（需二次点击确认）'"
               class="inline-flex min-h-[28px] items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-45"
               :class="
@@ -591,7 +642,7 @@ function goConsumeInRacer(): void {
               @click="requestDeleteBatch(item.id)"
             >
               <Trash2 class="h-3 w-3" />
-              {{ deletingBatchId === item.id ? "删除中" : confirmDeleteBatchId === item.id ? "确认删除？" : "删除" }}
+              {{ deletingBatchIds.has(item.id) ? "删除中" : confirmDeleteBatchId === item.id ? "确认删除？" : "删除" }}
             </button>
           </div>
         </div>

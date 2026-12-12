@@ -123,10 +123,8 @@ function Find-NexusDistro([switch]$Preview) {
         $name = $item.Name
         if ($item.State -notin 1,2) { $reasons += "「$name」正在变更，请等待安装或维护完成"; continue }
         if ($item.Version -ne 2) { $reasons += "「$name」需要 WSL2（当前 WSL$($item.Version)），请先确认是否转换"; continue }
-        if ($running -notcontains $name) {
-            if ($Preview) { $deferred += $name; continue }
-            if ($chosen -and -not $item.Default) { continue }
-        }
+        # 预检不唤醒停止的系统；正式打开时仍须检查它是否存有用户原来的面板。
+        if ($Preview -and $running -notcontains $name) { $deferred += $name; continue }
         try { $kind = Get-NexusGuestKind $name $item.Id }
         catch { $reasons += $_.Exception.Message; continue }
         if ($kind -eq 'managed') { return [pscustomobject]@{Name=$name; Id=$item.Id; Confirmed=$true} }
@@ -390,6 +388,14 @@ function Install-NexusGuest([int]$preferredPort) {
 function Test-NexusSamePanel($guest, $hostPanel) {
     if ($guest.status -ne 'ok' -or $guest.mode -ne 'live' -or $guest.version -ne $hostPanel.version -or
         $hostPanel.status -ne 'ok' -or $hostPanel.mode -ne $guest.mode -or $hostPanel.role -ne $guest.role) { return $false }
+    $guestId = $guest.PSObject.Properties['instance_id']
+    $hostId = $hostPanel.PSObject.Properties['instance_id']
+    if ($null -ne $guestId -or $null -ne $hostId) {
+        if ($null -eq $guestId -or $null -eq $hostId) { return $false }
+        return $guestId.Value -is [string] -and $hostId.Value -is [string] -and
+            -not [string]::IsNullOrWhiteSpace($guestId.Value) -and $guestId.Value -ceq $hostId.Value
+    }
+    # 旧版两端均未提供实例编号时，继续兼容其秒级启动时间。
     $guestStart = ([DateTimeOffset]$guest.checked_at).AddSeconds(-[double]$guest.uptime_sec)
     $hostStart = ([DateTimeOffset]$hostPanel.checked_at).AddSeconds(-[double]$hostPanel.uptime_sec)
     return [Math]::Abs(($guestStart - $hostStart).TotalSeconds) -le 2
@@ -437,19 +443,27 @@ function Confirm-NexusGuest([int]$port) {
     if (Test-NexusForeignListener $port) { throw "Windows 的端口 $port 已被其他程序占用。请先释放该端口，或调整「$script:NexusDistro」中的面板端口，再次打开云卡安装入口。" }
     $target = Get-NexusTarget $script:NexusDistro $script:NexusDistroId
     $probe = '{0} {1} --user root --cd / --exec /usr/bin/curl -fsS --max-time 4 --noproxy * {2}/api/health' -f $target[0], (Format-NexusArgument $target[1]), $url
-    $health = Read-NexusWSLCommand $probe -GuestOutput
-    if ($health.ExitCode -ne 0) { throw "读取「$script:NexusDistro」内的面板状态失败。请重新打开云卡安装入口。" }
-    $guest = $health.Text | ConvertFrom-Json
-    $verified = $false
+    $lastMismatch = $null
+    $guestUnavailable = $false
     for ($i = 0; $i -lt 15; $i++) {
+        if ($i -gt 0) { Start-Sleep -Milliseconds 700 }
         try {
             $hostPanel = Read-NexusLoopbackJson "$url/api/health"
             $ready = Read-NexusLoopbackJson "$url/api/ready"
-            if ((Test-NexusSamePanel $guest $hostPanel) -and $ready.ready -eq $true) { $verified = $true; break }
+            if ($ready.ready -ne $true -or $hostPanel.status -ne 'ok' -or $hostPanel.mode -ne 'live') { continue }
+            # 同一不匹配的实例不反复启动 WSL 探针，最后一次仍重新核对两端。
+            if ($lastMismatch -and $i -lt 14 -and (Test-NexusSamePanel $lastMismatch $hostPanel)) { continue }
+            $guestUnavailable = $true
+            $health = Read-NexusWSLCommand $probe -GuestOutput
+            if ($health.ExitCode -ne 0) { continue }
+            $guest = $health.Text | ConvertFrom-Json -ErrorAction Stop
+            $guestUnavailable = $false
+            if (Test-NexusSamePanel $guest $hostPanel) { return }
+            $lastMismatch = $hostPanel
         } catch { }
-        Start-Sleep -Milliseconds 700
     }
-    if (-not $verified) { throw "「$script:NexusDistro」中的面板已运行，Windows 尚未在端口 $port 连到这个面板。请检查该端口是否被本机程序占用，以及 WSL 的 localhost 转发设置，再次打开云卡入口。" }
+    if ($guestUnavailable) { throw "读取「$script:NexusDistro」内的面板状态失败。请重新打开云卡安装入口。" }
+    throw "Windows 尚未在端口 $port 连到「$script:NexusDistro」中的真实面板。请检查该端口是否被本机程序占用，以及 WSL 的 localhost 转发设置，再次打开云卡入口。"
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

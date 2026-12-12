@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
@@ -28,12 +29,13 @@ type ReadinessProvider struct {
 // HealthOutput 定义公开存活探针返回结构。
 type HealthOutput struct {
 	Body struct {
-		Status    string `json:"status" doc:"服务存活状态"`
-		Version   string `json:"version" doc:"程序版本号"`
-		Role      string `json:"role" doc:"当前进程角色"`
-		Mode      string `json:"mode" doc:"当前运行模式"`
-		UptimeSec int64  `json:"uptime_sec" doc:"已连续运行秒数"`
-		CheckedAt string `json:"checked_at" doc:"检查时间"`
+		Status     string `json:"status" doc:"服务存活状态"`
+		InstanceID string `json:"instance_id,omitempty" doc:"本次面板启动的公开随机编号，供安装器核对目标实例。"`
+		Version    string `json:"version" doc:"程序版本号"`
+		Role       string `json:"role" doc:"当前进程角色"`
+		Mode       string `json:"mode" doc:"当前运行模式"`
+		UptimeSec  int64  `json:"uptime_sec" doc:"已连续运行秒数"`
+		CheckedAt  string `json:"checked_at" doc:"检查时间"`
 	}
 }
 
@@ -67,6 +69,7 @@ func clientSourceFromCtx(ctx context.Context) string {
 
 // RegisterRoutes 向 Huma 注册健康探针与完整管理员认证路由。
 func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
+	instanceID := uuid.NewString()
 	if svc != nil {
 		svc.SetDefaultMode(ready.Settings.Mode)
 	}
@@ -79,10 +82,11 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 	}, func(ctx context.Context, _ *struct{}) (*HealthOutput, error) {
 		mode := ready.Settings.Mode
 		if ready.Store != nil && ready.Store.SQL != nil {
-			mode = core.ResolveRuntimeMode(ctx, ready.Store.SQL, mode)
+			mode = core.ResolveRuntimeMode(ctx, ready.Store.Reader(), mode)
 		}
 		out := &HealthOutput{}
 		out.Body.Status = "ok"
+		out.Body.InstanceID = instanceID
 		out.Body.Version = core.Version
 		out.Body.Role = string(ready.Settings.Role)
 		out.Body.Mode = string(mode)

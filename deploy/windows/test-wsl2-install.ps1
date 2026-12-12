@@ -129,12 +129,91 @@ $second.uptime_sec = 16
 $second.mode = 'simulation'
 Assert-Equal (Test-NexusSamePanel $first $second) $false
 
+# 两个面板可以在同一秒启动。使用公开的实例编号区分；旧版健康回执继续按时间比对。
+& {
+    Set-StrictMode -Version Latest
+    function New-PanelSample([string]$Instance, [int]$Uptime=20) {
+        $fields = @{status='ok'; mode='live'; role='all'; version='sample'
+            checked_at='2026-12-12T08:02:00Z'; uptime_sec=$Uptime}
+        if ($PSBoundParameters.ContainsKey('Instance')) { $fields.instance_id = $Instance }
+        return [pscustomobject]$fields
+    }
+    $mismatches = [Collections.Generic.List[string]]::new()
+    function Check-PanelPair([string]$name, $guest, $hostPanel, [bool]$expected) {
+        if ((Test-NexusSamePanel $guest $hostPanel) -ne $expected) { $mismatches.Add($name) }
+    }
+    $sampleA = New-PanelSample -Instance 'fixture-a'
+    $sampleB = New-PanelSample -Instance 'fixture-b'
+    $legacy = New-PanelSample
+    Check-PanelPair '同秒不同实例' $sampleA $sampleB $false
+    Check-PanelPair '同一实例编号' $sampleA (New-PanelSample -Instance 'fixture-a' -Uptime 45) $true
+    Check-PanelPair '只有客体有编号' $sampleA $legacy $false
+    Check-PanelPair '只有宿主有编号' $legacy $sampleA $false
+    Check-PanelPair '空白编号' (New-PanelSample -Instance ' ') (New-PanelSample -Instance ' ') $false
+    Check-PanelPair '旧版同一进程' $legacy (New-PanelSample -Uptime 21) $true
+    Check-PanelPair '旧版不同进程' $legacy (New-PanelSample -Uptime 40) $false
+    foreach ($field in 'status','mode','role','version') {
+        $changed = New-PanelSample -Instance 'fixture-a'
+        $changed.$field = 'other'
+        Check-PanelPair "编号相同但 $field 不符" $sampleA $changed $false
+    }
+    if ($mismatches.Count) { throw "健康回执实例编号比对不符：$($mismatches -join '、')" }
+}
+
 function Get-NetTCPConnection { return [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=11111} }
 function Get-Process { return [pscustomobject]@{ProcessName=$script:portOwner} }
 $script:portOwner = 'colab-nexus-v2-windows-amd64'
 Assert-Equal (Test-NexusForeignListener 8765) $true
 $script:portOwner = 'wslrelay'
 Assert-Equal (Test-NexusForeignListener 8765) $false
+
+# 只传递合成健康回执，覆盖客体在 Windows 转发等待期间重启的两个方向。
+& {
+    $script:NexusDistro = '样本 Debian'
+    $script:NexusDistroId = '{00000000-0000-0000-0000-000000000059}'
+    $state = @{ guestReads=0; hostReads=0; scenario='' }
+    function Sample-Panel([bool]$newProcess) {
+        [pscustomobject]@{status='ok'; mode='live'; role='all'; version='sample'
+            checked_at='2026-12-12T08:02:00Z'; uptime_sec=$(if ($newProcess) { 20 } else { 120 })}
+    }
+    function Start-Sleep([int]$Milliseconds) {}
+    function Test-NexusForeignListener([int]$port) { return $false }
+    function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
+        if (-not $GuestOutput -or -not $arguments.Contains("--distribution-id $script:NexusDistroId ") -or
+            -not $arguments.EndsWith('http://127.0.0.1:18765/api/health')) { throw '未读取指定发行版和端口的健康状态' }
+        $state.guestReads++
+        if ($state.scenario -eq '客体重启短暂失联' -and $state.guestReads -eq 1) {
+            return [pscustomobject]@{ExitCode=7; Text=''}
+        }
+        $restarted = $state.hostReads -ge 2 -and $state.scenario -in '已转发到新进程','仍转发到旧进程'
+        return [pscustomobject]@{ExitCode=0; Text=((Sample-Panel $restarted) | ConvertTo-Json -Compress)}
+    }
+    function Read-NexusLoopbackJson([string]$url) {
+        if ($url -eq 'http://127.0.0.1:18765/api/health') {
+            $state.hostReads++
+            return Sample-Panel ($state.scenario -eq '始终是其他面板' -or
+                ($state.scenario -eq '转发先错后恢复' -and $state.hostReads -eq 1) -or
+                ($state.scenario -eq '已转发到新进程' -and $state.hostReads -ge 2))
+        }
+        if ($url -ne 'http://127.0.0.1:18765/api/ready') { throw '不应访问其他地址' }
+        return [pscustomobject]@{ready=($state.scenario -in '同一健康面板','转发先错后恢复','客体重启短暂失联' -or $state.hostReads -ge 2)}
+    }
+    $failures = @()
+    foreach ($scenario in '同一健康面板','已转发到新进程','转发先错后恢复','客体重启短暂失联','仍转发到旧进程','始终是其他面板') {
+        $state.scenario = $scenario
+        $state.hostReads = 0
+        $state.guestReads = 0
+        $reason = ''
+        try { Confirm-NexusGuest 18765 } catch { $reason = $_.Exception.Message }
+        $expected = $scenario -notin '仍转发到旧进程','始终是其他面板'
+        if (($reason -eq '') -ne $expected -or $state.guestReads -eq 0 -or $state.hostReads -eq 0 -or
+            ($scenario -eq '同一健康面板' -and $state.guestReads -ne 1) -or
+            ($scenario -eq '转发先错后恢复' -and $state.hostReads -ne 2) -or
+            ($scenario -eq '始终是其他面板' -and $state.guestReads -gt 2) -or
+            ($reason -and $reason -notmatch 'Windows 尚未在端口')) { $failures += $scenario }
+    }
+    if ($failures.Count) { throw "Windows 转发身份复核结果不符：$($failures -join '、')" }
+}
 
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,8765)
 try {

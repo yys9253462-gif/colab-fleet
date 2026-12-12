@@ -78,6 +78,29 @@ Assert-Selected 'Debian'
 $script:guestKinds['Debian'] = 'ready'
 Assert-Selected '我的 Ubuntu'
 
+# 开发用默认系统仍在运行，原有面板在已经停止的非默认系统中。
+Reset-Case
+$script:registrations = @((New-Registration 'Ubuntu' $true), (New-Registration 'Debian' $false 2 1 'debian'))
+$script:runningNames = @('Ubuntu')
+$script:guestKinds = @{'Ubuntu'='ready'; 'Debian'='managed'}
+$plan = Show-NexusWSLPlan 6>&1 | Out-String
+if (($script:probed -join ',') -ne 'Ubuntu' -or $script:downloads -ne 0 -or $plan -notmatch 'Debian') {
+    throw '只读预检应提示仍有停止的系统，并且只探测运行中的 Ubuntu'
+}
+$script:probed = @()
+Assert-Selected 'Debian'
+if (($script:probed -join ',') -ne 'Ubuntu,Debian') { throw '正式打开应先复用原有面板，再考虑新装' }
+$script:probed = @()
+$script:guestKinds['Ubuntu'] = 'managed'
+Assert-Selected 'Ubuntu'
+if (($script:probed -join ',') -ne 'Ubuntu') { throw '已经找到运行中的面板时不应再唤醒其他系统' }
+$script:runningNames = @()
+$script:guestKinds['Ubuntu'] = 'ready'
+$script:probed = @()
+$plan = Show-NexusWSLPlan 6>&1 | Out-String
+if ($script:probed.Count -ne 0 -or $plan -notmatch 'Ubuntu' -or $plan -notmatch 'Debian') { throw '全部停止时预检不能唤醒任一系统' }
+Assert-Selected 'Debian'
+
 # 自定义名称的导入发行版没有 Flavor 元数据，仍应通过客体探测识别。
 Reset-Case
 $script:registrations = @(New-Registration 'Research Linux' $true 2 1 '')

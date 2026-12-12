@@ -23,6 +23,8 @@ const balancePostingGrace = 30 * time.Minute
 type officialBalanceSnapshot struct {
 	Amount      *float64 `json:"current_balance"`
 	Unavailable bool     `json:"balance_unavailable,omitempty"`
+	// nil 是没有边界证据的旧观测；空数组表示采样时确认该秒尚无停机估算。
+	ObservedStopIDs []string `json:"observed_stop_ids"`
 }
 
 // reconcileLiveCUBalanceTx 同一事务内对齐批次余额、保存采样并记录超过微抖阈值的余额下降。
@@ -41,8 +43,8 @@ func reconcileLiveCUBalanceTx(
 	expiresISO := formatISOUTC(now.AddDate(0, 0, 90))
 	loggedConsumed := 0.0
 
-	var batchCnt int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM cu_batches WHERE account_id = ?`, accountID).Scan(&batchCnt); err != nil {
+	batchCnt, observedStops, err := readBalanceSyncInputs(ctx, tx, accountID, nowISO)
+	if err != nil {
 		return 0, err
 	}
 
@@ -117,7 +119,7 @@ func reconcileLiveCUBalanceTx(
 		}
 	}
 
-	snapshot, err := json.Marshal(officialBalanceSnapshot{Amount: &target})
+	snapshot, err := json.Marshal(officialBalanceSnapshot{Amount: &target, ObservedStopIDs: observedStops})
 	if err != nil {
 		return 0, err
 	}
@@ -135,20 +137,52 @@ func reconcileLiveCUBalanceTx(
 	return loggedConsumed, nil
 }
 
+// 常规同步仍只进行原有的一次批次数查询，附带读取同一账号、本秒已经存在的停机估算编号。
+// 当前事务只可能新增官方实扣、调整或冲回，这些都不是停机估算。
+func readBalanceSyncInputs(ctx context.Context, tx *sql.Tx, accountID, nowISO string) (int, []string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT batches.n, stop.id
+		FROM (SELECT COUNT(*) AS n FROM cu_batches WHERE account_id=?) batches
+		LEFT JOIN ledger_records stop ON stop.mode='live' AND stop.created_at=? AND stop.account_id=? AND stop.note LIKE ?`,
+		accountID, nowISO, accountID, settlementNotePrefix+"%")
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	var count int
+	seen := []string{}
+	for rows.Next() {
+		var id sql.NullString
+		if err := rows.Scan(&count, &id); err != nil {
+			return 0, nil, err
+		}
+		if id.Valid {
+			seen = append(seen, id.String)
+		}
+	}
+	return count, seen, rows.Err()
+}
+
 type balanceObservation struct {
-	at      time.Time
-	balance float64
-	rate    float64
+	at              time.Time
+	balance         float64
+	rate            float64
+	observedStopIDs []string
 }
 
 // On upgrade, the most recent successful numeric balance audit can establish the first interval.
 func previousBalanceObservation(ctx context.Context, tx *sql.Tx, accountID string) (balanceObservation, error) {
-	var at sql.NullString
+	var at, snapshot sql.NullString
 	var obs balanceObservation
-	if err := tx.QueryRowContext(ctx, `SELECT last_cu_observed_at, last_cu_observed_balance, last_cu_observed_rate FROM accounts WHERE id = ?`, accountID).Scan(&at, &obs.balance, &obs.rate); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT last_cu_observed_at, last_cu_observed_balance, last_cu_observed_rate, last_cu_official_snapshot
+		FROM accounts WHERE id = ?`, accountID).Scan(&at, &obs.balance, &obs.rate, &snapshot); err != nil {
 		return obs, err
 	}
-	if !at.Valid {
+	if at.Valid {
+		var saved officialBalanceSnapshot
+		if snapshot.Valid && json.Unmarshal([]byte(snapshot.String), &saved) == nil && saved.Amount != nil && !saved.Unavailable {
+			obs.observedStopIDs = saved.ObservedStopIDs
+		}
+	} else {
 		var metadata string
 		err := tx.QueryRowContext(ctx, `SELECT created_at, metadata_json FROM audit_logs WHERE resource = ? AND action = 'account.sync_live' AND status = 'ok' ORDER BY created_at DESC LIMIT 1`, accountID).Scan(&at, &metadata)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -194,15 +228,40 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 		return err
 	}
 	sinceISO := formatISOUTC(previous.at)
-	var settled, offset float64
-	if err := tx.QueryRowContext(ctx, `SELECT
-		COALESCE(SUM(CASE WHEN note LIKE ? THEN cu_consumed ELSE 0 END), 0.0),
-		COALESCE(SUM(CASE WHEN note LIKE ? THEN -cu_consumed ELSE 0 END), 0.0)
-		FROM ledger_records WHERE account_id = ? AND mode = 'live' AND created_at > ?`,
-		settlementNotePrefix+"%", settlementOffsetNotePrefix+"%", accountID, sinceISO).Scan(&settled, &offset); err != nil {
+	query := `SELECT NULL, COALESCE(SUM(cu_consumed),0) FROM ledger_records
+		WHERE account_id=? AND mode='live' AND created_at>? AND (note LIKE ? OR note LIKE ?)`
+	args := []any{accountID, sinceISO, settlementNotePrefix + "%", settlementOffsetNotePrefix + "%"}
+	seen := make(map[string]bool, len(previous.observedStopIDs))
+	if previous.observedStopIDs != nil {
+		// 同秒冲回与其观测一起提交。只需找出上次观测后才登记的同秒停机估算；
+		// 已从账本清理的旧编号不会产生差额。
+		query += ` UNION ALL SELECT id,cu_consumed FROM ledger_records
+			WHERE account_id=? AND mode='live' AND created_at=? AND note LIKE ?`
+		args = append(args, accountID, sinceISO, settlementNotePrefix+"%")
+		for _, id := range previous.observedStopIDs {
+			seen[id] = true
+		}
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
 		return err
 	}
-	amount := round4(math.Min(positiveDiff, settled-offset))
+	defer rows.Close()
+	var pending float64
+	for rows.Next() {
+		var id sql.NullString
+		var cu float64
+		if err := rows.Scan(&id, &cu); err != nil {
+			return err
+		}
+		if !id.Valid || !seen[id.String] {
+			pending += cu
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	amount := round4(math.Min(positiveDiff, pending))
 	if amount <= LiveBalanceSyncLedgerMinDelta {
 		return nil
 	}

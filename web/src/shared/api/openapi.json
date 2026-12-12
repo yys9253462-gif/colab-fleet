@@ -3225,6 +3225,10 @@
             "description": "检查时间",
             "type": "string"
           },
+          "instance_id": {
+            "description": "本次面板启动的公开随机编号，供安装器核对目标实例。",
+            "type": "string"
+          },
           "mode": {
             "description": "当前运行模式",
             "type": "string"
