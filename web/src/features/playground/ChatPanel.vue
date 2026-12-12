@@ -406,7 +406,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(16rem,29%)_minmax(0,1fr)]">
+  <div class="chat-workspace grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-[minmax(16rem,28%)_minmax(0,1fr)] lg:gap-4">
     <ChatSamplingPanel
       v-model:temperature="temperatureInput"
       v-model:top-p="topPInput"
@@ -417,19 +417,20 @@ onBeforeUnmount(() => {
       @send="sendMessage"
     />
 
-    <div class="nexus-card relative flex h-[calc(100dvh-424px)] min-h-[350px] min-w-0 flex-col sm:h-[480px] lg:h-[calc(100dvh-278px)] lg:min-h-[380px] lg:max-h-[680px]">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border px-4 py-2 text-xs">
+    <div class="chat-pane nexus-card relative flex min-w-0 flex-col rounded-2xl">
+      <div class="chat-head flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-nexus-border px-3 py-2 text-xs sm:px-4 sm:py-3">
         <div class="flex min-w-0 items-center gap-2">
-          <span class="truncate text-sm font-semibold text-nexus-text">{{ model || "未选择对话模型" }}</span>
+          <ModelMark kind="chat" class="h-7 w-7" />
+          <span class="truncate text-sm font-semibold text-nexus-text" :title="model">{{ model || "未选择对话模型" }}</span>
           <span
             v-if="messages.length > 0 || contextStats.chars > 0"
             :title="`启发式上下文估算（共 ${contextStats.chars} 字），仅供参考，助您预判是否接近上下文窗口上限`"
-            class="shrink-0 rounded-full border border-nexus-border bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] tabular-nums text-nexus-muted"
+            class="nexus-display shrink-0 rounded-md bg-nexus-elevated px-2 py-0.5 text-xs text-nexus-secondary"
           >
             {{ contextStats.turns }} 轮 · 约 {{ contextStats.tokenLabel }} 词元
           </span>
         </div>
-        <div class="flex shrink-0 items-center gap-1 max-sm:[&_button]:min-h-11 max-sm:[&_button]:min-w-11 max-sm:[&_button]:justify-center">
+        <div class="chat-tools flex shrink-0 items-center gap-1 max-sm:[&_button]:min-h-11 max-sm:[&_button]:min-w-11 max-sm:[&_button]:justify-center">
           <button
             type="button"
             :disabled="messages.length === 0"
@@ -469,31 +470,35 @@ onBeforeUnmount(() => {
 
       <div
         ref="listEl"
-        class="relative min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2 text-sm sm:p-4"
+        class="chat-thread relative min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-3 text-sm sm:p-5"
         @scroll="handleListScroll"
       >
         <div v-if="messages.length === 0" class="flex min-h-full flex-col items-center justify-center gap-3 text-center sm:gap-4">
-          <ModelMark kind="chat" class="hidden h-12 w-12 sm:block" />
+          <div aria-hidden="true" class="dialog-mark hidden items-center justify-center sm:flex">
+            <Sparkles class="h-6 w-6 text-nexus-accent" />
+          </div>
           <div>
             <p class="text-sm font-semibold text-nexus-text sm:text-lg">开始一次对话</p>
             <p class="mt-1 text-xs text-nexus-muted">点击示例直接发送，或在下方输入问题</p>
           </div>
-          <div class="grid w-full max-w-xl grid-cols-2 gap-2 sm:gap-3">
+          <div class="chat-prompts grid w-full max-w-2xl grid-cols-2 gap-2 sm:gap-3">
             <button
               v-for="qp in QUICK_PROMPTS"
               :key="qp.label"
               type="button"
               :disabled="streaming"
               :title="qp.text"
-              class="group flex min-h-11 min-w-0 items-center gap-2 rounded-lg border border-nexus-border bg-nexus-elevated/35 px-2 py-2 text-left hover:border-nexus-accent/40 hover:bg-nexus-accent-soft disabled:opacity-50 sm:gap-3 sm:p-3"
+              class="group flex min-h-11 min-w-0 items-center gap-2 rounded-xl border border-nexus-border bg-nexus-surface px-2 py-2 text-left hover:border-nexus-accent/40 hover:bg-nexus-accent-soft disabled:opacity-50 sm:items-start sm:gap-2.5 sm:p-3.5"
               @click="void sendMessage(qp.text)"
             >
-              <component :is="qp.icon" aria-hidden="true" class="h-4 w-4 shrink-0 text-nexus-accent sm:h-5 sm:w-5" />
+              <span class="prompt-symbol inline-flex shrink-0 items-center justify-center text-nexus-accent">
+                <component :is="qp.icon" aria-hidden="true" class="h-4 w-4 sm:h-[18px] sm:w-[18px]" />
+              </span>
               <span class="min-w-0 flex-1">
                 <span class="block text-xs font-semibold text-nexus-text group-hover:text-nexus-accent sm:text-sm">{{ qp.label }}</span>
                 <span class="mt-1 hidden text-xs text-nexus-muted sm:block">{{ qp.desc }}</span>
               </span>
-              <ArrowUpRight class="h-3.5 w-3.5 shrink-0 text-nexus-muted group-hover:text-nexus-accent" />
+              <ArrowUpRight class="hidden h-3.5 w-3.5 shrink-0 text-nexus-muted group-hover:text-nexus-accent sm:block" />
             </button>
           </div>
         </div>
@@ -505,11 +510,11 @@ onBeforeUnmount(() => {
           :class="msg.role === 'user' ? 'justify-end' : 'justify-start'"
         >
           <div
-            class="max-w-[90%] space-y-2 rounded-2xl px-3.5 py-2.5"
+            class="message min-w-0 max-w-[94%] space-y-2 rounded-2xl px-3.5 py-3 sm:max-w-[90%]"
             :class="
               msg.role === 'user'
-                ? 'bg-blue-700 text-white'
-                : 'bg-nexus-elevated/70 text-nexus-text'
+                ? 'message-user rounded-br-md text-white'
+                : 'message-assistant rounded-bl-md border border-nexus-border bg-nexus-surface text-nexus-text'
             "
           >
             <!-- 助手回复所属模型微徽章（多轮切换对比模型时归属清晰） -->
@@ -574,7 +579,7 @@ onBeforeUnmount(() => {
 
             <!-- 用户消息原位编辑态 vs 普通展示态 -->
             <template v-if="msg.role === 'user'">
-              <div v-if="editingMsgId === msg.id" class="min-w-[240px] space-y-2">
+              <div v-if="editingMsgId === msg.id" class="edit-prompt space-y-2">
                 <textarea
                   v-model="editingDraft"
                   data-chat-inline-edit="true"
@@ -723,8 +728,8 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div class="shrink-0 space-y-1.5 border-t border-nexus-border p-2.5">
-        <div class="flex items-end gap-2">
+      <div class="composer shrink-0 space-y-1.5 p-2.5 sm:px-4 sm:pb-3">
+        <div class="composer-input flex items-end gap-2">
           <textarea
             ref="inputEl"
             v-model="inputText"
@@ -736,7 +741,7 @@ onBeforeUnmount(() => {
           <button
             v-if="streaming"
             type="button"
-            class="inline-flex shrink-0 items-center gap-1 rounded-xl bg-rose-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-rose-500"
+            class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-xl bg-rose-600 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-rose-500"
             @click="stopStreaming"
           >
             <Square class="h-3.5 w-3.5" />
@@ -753,7 +758,7 @@ onBeforeUnmount(() => {
             发送
           </button>
         </div>
-        <div class="flex flex-wrap items-center justify-between px-0.5 text-[11px] text-nexus-muted">
+        <div class="composer-footer flex flex-wrap items-center justify-between gap-x-2 px-0.5 text-nexus-muted">
           <span>Enter 发送 · Shift+Enter 换行<span class="hidden sm:inline"> · Esc 停止 · Alt+I 聚焦</span></span>
           <span class="num-tabular">已输入 {{ inputCharCount }} 字</span>
         </div>
@@ -771,3 +776,67 @@ onBeforeUnmount(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.chat-workspace { --chat-height: clamp(27rem, calc(100dvh - 18.5rem), 44rem); }
+.chat-pane { height: var(--chat-height); container-type: inline-size; }
+.chat-head > :first-child { flex: 1 1 9rem; }
+.chat-tools { margin-left: auto; }
+.chat-tools button { font-size: calc(.75rem * var(--nexus-font-scale)); min-height: 2rem; }
+.chat-thread {
+  background: rgb(var(--nexus-bg-rgb) / .62);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.dialog-mark {
+  width: 2.875rem;
+  height: 2.875rem;
+  border-radius: 1rem;
+  background: var(--nexus-accent-soft);
+}
+.prompt-symbol { height: 1.45rem; }
+.message { overflow-wrap: anywhere; line-height: 1.7; }
+.message-user { background: var(--nexus-primary); }
+.message-assistant { box-shadow: var(--nexus-shadow-card); }
+.edit-prompt { width: min(26rem, 68cqi); }
+.composer { background: rgb(var(--nexus-bg-rgb) / .62); border-radius: 0 0 var(--nexus-radius) var(--nexus-radius); }
+.composer-input {
+  padding: .5rem;
+  background: var(--nexus-surface);
+  border-radius: .875rem;
+  border: 1px solid var(--nexus-border-strong);
+  box-shadow: var(--nexus-shadow-card);
+}
+.composer-input:focus-within {
+  border-color: var(--nexus-accent);
+  box-shadow: 0 0 0 3px var(--nexus-glow-primary);
+}
+.composer-input textarea {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: .375rem;
+  line-height: 1.55;
+}
+.composer-footer { font-size: calc(.75rem * var(--nexus-font-scale)); }
+@container (max-width: 36rem) {
+  .chat-head > :first-child { flex-basis: 6rem; flex-wrap: wrap; gap: .25rem; }
+  .chat-head > :first-child > svg { display: none; }
+  .chat-head > :first-child > span { max-width: 100%; }
+  .chat-prompts button { padding: .6rem; gap: .375rem; align-items: center; }
+}
+/* 小屏有固定底栏，给输入框和发送按钮留出底部安全区。 */
+@media (max-width: 1023px) {
+  .chat-workspace {
+    --chat-height: clamp(22rem, calc(100dvh - 25rem - env(safe-area-inset-bottom, 0px)), 36rem);
+  }
+  .composer { scroll-margin-bottom: calc(6rem + env(safe-area-inset-bottom, 0px)); }
+}
+@media (max-width: 639px) {
+  .chat-workspace {
+    --chat-height: clamp(21rem, calc(100dvh - 26rem - (var(--nexus-font-scale) - 1) * 7rem - env(safe-area-inset-bottom, 0px)), 35rem);
+  }
+  .chat-tools button, .message :deep(button) { min-height: 44px; min-width: 44px; }
+  .message :deep(button) { max-width: 100%; }
+}
+</style>

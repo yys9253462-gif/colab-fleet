@@ -1,21 +1,30 @@
 /* 账号与显卡共用的筛选分组和卡片操作。按卡宽换行，兼顾侧栏展开及多列布局。 */
+.resource-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 30rem), 1fr));
+  gap: 1rem;
+}
+.resource-toolbar { border-radius: 1rem; }
 .resource-filters {
-  @apply flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-xl bg-nexus-elevated p-1;
+  @apply flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-xl bg-nexus-elevated/75 p-1;
 }
 .resource-filters > button {
-  @apply min-h-10 flex-1 whitespace-nowrap rounded-lg px-2.5 font-medium text-nexus-muted transition-colors hover:text-nexus-text sm:min-h-8 sm:flex-none;
+  @apply min-h-11 flex-1 rounded-lg px-2 font-medium text-nexus-secondary transition-colors hover:text-nexus-text sm:min-h-9 sm:flex-none sm:px-3;
 }
 .resource-filters > button[aria-pressed="true"] {
-  @apply bg-nexus-surface text-nexus-accent shadow-sm;
+  @apply bg-nexus-surface font-semibold text-nexus-accent;
+  box-shadow: 0 1px 3px var(--nexus-border), inset 0 0 0 1px var(--nexus-border);
 }
 .resource-item {
   container-type: inline-size;
+  border-radius: 1rem;
 }
 .action-group {
   @apply grid grid-cols-3 gap-1 border-t border-nexus-border pt-3 text-xs text-nexus-secondary;
 }
 .action-group > button {
   @apply inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-lg px-1.5 py-1 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60;
+  overflow-wrap: anywhere;
 }
 .action-group > button.plain-action:enabled:hover {
   @apply bg-nexus-elevated text-nexus-text;
@@ -23,16 +32,31 @@
 .action-group > button > svg {
   @apply h-3.5 w-3.5 shrink-0;
 }
-@container (min-width: 32rem) {
+@container (max-width: 19rem) {
+  .action-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (min-width: 35rem) {
   .action-group {
     @apply flex flex-wrap items-center justify-end;
   }
   .action-group > button {
-    @apply min-h-9 px-1.5;
+    @apply min-h-9 px-2.5;
   }
   .action-group .lead-action {
-    @apply mr-auto px-3;
+    @apply mr-auto px-4;
   }
+}
+@container (min-width: 29rem) and (max-width: 35rem) {
+  .account-card .action-group {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+  }
+  .account-card .action-group > button { min-height: 2.375rem; }
+}
+@container (min-width: 49rem) {
+  .action-group > button { @apply min-h-10 gap-2 px-3.5 text-sm; }
+  .action-group > button > svg { @apply h-4 w-4; }
 }
 @media (pointer: coarse) {
   .resource-filters > button,

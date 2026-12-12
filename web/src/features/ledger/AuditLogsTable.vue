@@ -167,15 +167,16 @@ function buildCopyAudit(row: AuditLogOut): string {
 </script>
 
 <template>
-  <section ref="sectionRef" class="nexus-card space-y-4 rounded-2xl p-5">
+  <section ref="sectionRef" class="ledger-table nexus-card space-y-4 rounded-2xl p-5">
     <!-- 顶部筛选栏（加宽搜索框确保占位提示完整可见） -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="table-tools flex flex-wrap items-center justify-between gap-3">
       <div class="flex w-full flex-wrap items-center gap-2 text-xs sm:w-auto">
         <div class="relative w-full sm:w-auto sm:min-w-[280px]">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
           <input
             v-model="actionFilter"
             type="text"
+            aria-label="按动作标识筛选审计日志"
             placeholder="按动作标识筛选（如 auth / settings）..."
             class="nexus-input bg-nexus-bg py-1.5 pl-8 pr-3"
           />
@@ -207,7 +208,7 @@ function buildCopyAudit(row: AuditLogOut): string {
         <span class="font-mono tabular-nums">共 {{ total }} 条审计</span>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated px-2.5 py-1.5 text-xs text-nexus-muted transition hover:text-nexus-text"
+          class="nexus-btn-secondary px-2.5 py-1.5"
           @click="auditQuery.refetch()"
         >
           <RefreshCw class="h-3.5 w-3.5" :class="auditQuery.isFetching.value ? 'animate-spin' : ''" />
@@ -245,12 +246,13 @@ function buildCopyAudit(row: AuditLogOut): string {
         <div
           v-for="row in items"
           :key="row.id"
-          class="rounded-2xl border border-nexus-border bg-nexus-elevated/45 p-3.5 text-xs transition"
+          class="mobile-entry rounded-xl border border-nexus-border bg-nexus-elevated/35 p-3.5 text-xs transition-colors"
           :class="expandedRowId === row.id ? 'border-sky-500/45 bg-sky-500/5' : ''"
         >
           <button
             type="button"
             class="w-full text-left"
+            :aria-expanded="expandedRowId === row.id"
             @click="toggleExpand(row.id)"
           >
             <div class="flex items-start justify-between gap-2">
@@ -302,7 +304,7 @@ function buildCopyAudit(row: AuditLogOut): string {
         class="hidden overflow-x-auto rounded-xl border border-nexus-border transition-opacity duration-150 md:block"
         :class="auditQuery.isPlaceholderData.value ? 'opacity-65' : 'opacity-100'"
       >
-      <table class="w-full min-w-[760px] border-collapse text-left text-xs">
+      <table aria-label="系统操作审计" class="w-full min-w-[760px] border-collapse text-left text-xs">
         <thead>
           <tr class="border-b border-nexus-border bg-nexus-elevated/60 text-nexus-muted">
             <th class="w-8 px-2 py-2.5 font-medium" aria-label="展开" />
@@ -317,7 +319,11 @@ function buildCopyAudit(row: AuditLogOut): string {
         <tbody class="divide-y divide-nexus-border/70">
           <template v-for="row in items" :key="row.id">
             <tr
-              class="cursor-pointer transition hover:bg-nexus-elevated/45"
+              class="cursor-pointer transition-colors hover:bg-nexus-elevated/45"
+              tabindex="0"
+              :aria-expanded="expandedRowId === row.id"
+              @keydown.enter.prevent="toggleExpand(row.id)"
+              @keydown.space.prevent="toggleExpand(row.id)"
               :class="expandedRowId === row.id ? 'bg-sky-500/6' : ''"
               @click="toggleExpand(row.id)"
             >
@@ -378,7 +384,7 @@ function buildCopyAudit(row: AuditLogOut): string {
     </template>
 
     <!-- 分页器（支持 15/30/50 每页条数切换、首末页与直达跳页） -->
-    <div v-if="total > 15" class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-nexus-muted">
+    <div v-if="total > 15" class="flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-nexus-border pt-3 text-xs text-nexus-muted">
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-mono tabular-nums">第 {{ page }} / {{ totalPages }} 页（共 {{ total }} 条）</span>
         <select

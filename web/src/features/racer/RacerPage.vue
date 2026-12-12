@@ -536,7 +536,7 @@ function deployWonTask(task: RacerTaskOut): void {
       @retry="tasksQuery.refetch()"
     />
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <nav aria-label="申请方式" class="grid w-full grid-cols-3 gap-1 rounded-xl bg-nexus-elevated p-1 text-xs sm:flex sm:w-auto sm:text-sm">
+      <nav aria-label="申请方式" class="race-modes grid w-full grid-cols-3 gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/80 p-1 text-xs sm:flex sm:w-auto sm:text-sm">
         <RouterLink
           v-for="link in modeLinks"
           :key="link.to"
@@ -553,8 +553,8 @@ function deployWonTask(task: RacerTaskOut): void {
       <span
         role="status"
         aria-label="本次申请运行模式"
-        class="inline-flex items-center gap-2 text-xs font-semibold"
-        :class="requestMode === 'live' ? 'text-amber-800 dark:text-amber-300' : 'text-nexus-secondary'"
+        class="inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold"
+        :class="requestMode === 'live' ? 'border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300' : 'border-nexus-border bg-nexus-surface text-nexus-secondary'"
       >
         <span class="h-2 w-2 rounded-full" :class="requestMode === 'live' ? 'bg-amber-500' : 'bg-nexus-muted'" aria-hidden="true" />
         {{ requestMode === "live" ? "真实云端申请" : requestMode === "simulation" ? "演练申请" : "尚未确认申请模式" }}
@@ -563,7 +563,7 @@ function deployWonTask(task: RacerTaskOut): void {
     <!-- 来源页预填提示横幅 -->
     <div
       v-if="draftSourceBanner"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-sky-500/35 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-700 dark:text-sky-300"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-nexus-accent/25 bg-nexus-accent-soft px-4 py-2.5 text-xs text-nexus-accent"
     >
       <span>{{ draftSourceBanner }}</span>
       <button type="button" class="font-medium underline" @click="draftSourceBanner = ''">知道了</button>
@@ -628,7 +628,7 @@ function deployWonTask(task: RacerTaskOut): void {
       :retrying="presetsQuery.isFetching.value"
       @retry="presetsQuery.refetch()"
     />
-    <div v-if="fullMode" class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+    <div v-if="fullMode" class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 text-xs sm:px-5">
       <div class="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full">
         <span class="inline-flex items-center gap-2 text-sm font-semibold text-nexus-text max-sm:w-full sm:mr-2">
           <Flame class="h-4 w-4 text-nexus-accent" />
@@ -645,13 +645,13 @@ function deployWonTask(task: RacerTaskOut): void {
             :class="
               isSceneMatched(scene)
                 ? 'border-nexus-accent/50 bg-nexus-accent-soft font-semibold text-nexus-accent'
-                : 'border-transparent bg-nexus-elevated/80 text-nexus-text hover:border-nexus-accent/40'
+                : 'border-nexus-border bg-nexus-surface text-nexus-text hover:border-nexus-accent/40 hover:bg-nexus-elevated'
             "
             @click="applyQuickScene(scene)"
           >
             <Check class="hidden h-3.5 w-3.5 shrink-0 sm:block" :class="{ invisible: !isSceneMatched(scene) }" aria-hidden="true" />
             <span>{{ scene.name }}</span>
-            <span class="hidden text-xs font-normal text-nexus-muted sm:inline">· {{ scene.subtitle }}</span>
+            <span class="hidden text-xs font-normal text-nexus-muted lg:inline">· {{ scene.subtitle }}</span>
           </button>
         </template>
 
@@ -737,7 +737,7 @@ function deployWonTask(task: RacerTaskOut): void {
       </section>
 
       <!-- 完整三步精雕竞速配置面板（随页面自然流畅滚动，绝不吸顶截断底部按钮） -->
-      <section v-else class="nexus-card min-w-0 p-4 text-xs sm:p-5 xl:col-span-5">
+      <section v-else class="nexus-card race-config min-w-0 p-4 text-xs sm:p-5 xl:col-span-5">
         <div class="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-4">
           <div class="flex items-center gap-2.5">
             <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
@@ -757,7 +757,7 @@ function deployWonTask(task: RacerTaskOut): void {
           />
         </div>
 
-        <div class="space-y-4">
+        <div class="space-y-5">
           <RacerGpuPriority
             v-model:gpu-priority="form.gpuPriority"
             v-model:minVramGB="form.minVramGB"
@@ -795,7 +795,7 @@ function deployWonTask(task: RacerTaskOut): void {
               class="space-y-2.5 rounded-xl bg-nexus-elevated/60 p-3.5"
             >
               <div class="flex items-start gap-2.5">
-                <div class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400">
+                <div class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
                   <Terminal class="h-3.5 w-3.5" />
                 </div>
                 <div class="space-y-0.5 leading-relaxed">
@@ -835,7 +835,7 @@ function deployWonTask(task: RacerTaskOut): void {
           <!-- 竞速中快捷状态条 -->
           <div
             v-if="activeRunningTask"
-            class="flex items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300"
+            class="flex items-center justify-between gap-2 rounded-xl border border-nexus-accent/25 bg-nexus-accent-soft px-3 py-2 text-xs text-nexus-accent"
           >
             <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
               <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
@@ -851,7 +851,7 @@ function deployWonTask(task: RacerTaskOut): void {
           </div>
 
           <!-- 底部主行动栏（零账号禁用防撞报错 + 同步双击锁防重复派发） -->
-          <div class="flex items-center gap-2.5 pt-0.5">
+          <div class="race-submit flex flex-wrap items-center gap-2.5 border-t border-nexus-border pt-4">
             <button
               type="button"
               :disabled="!canStartRace || startMutation.isPending.value"
@@ -973,3 +973,18 @@ function deployWonTask(task: RacerTaskOut): void {
     />
   </div>
 </template>
+
+<style scoped>
+.race-modes a[aria-current="page"] {
+  box-shadow: inset 0 0 0 1px var(--nexus-border), 0 1px 3px var(--nexus-border);
+}
+@media (max-width: 40rem) {
+  .race-modes { grid-template-columns: 1fr 1fr 1.2fr; }
+  .race-modes a { min-width: 0; padding-inline: .125rem; text-wrap: balance; }
+}
+.race-config { container-type: inline-size; }
+.race-submit > button:first-child { flex-basis: 10rem; }
+@container (max-width: 20rem) {
+  .race-submit > button { width: 100%; }
+}
+</style>

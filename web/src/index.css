@@ -2,71 +2,81 @@
 @tailwind components;
 @tailwind utilities;
 
-/* 控制台的色板、表面和字号。以 RGB 分量为准，普通变量和 Tailwind 共享同一套值。 */
+/* 以色阶、层级和交互状态为基础，组件与 Tailwind 共享颜色。 */
 :root {
   color-scheme: light;
   --nexus-font-scale: 1;
-  --nexus-sans: "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  --nexus-display: "Bahnschrift", "DIN Alternate", "PingFang SC", "Microsoft YaHei UI", sans-serif;
-  --nexus-bg-rgb: 245 247 251;
+  --nexus-sans: "Noto Sans SC", "Source Han Sans CN", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --nexus-display: "Bahnschrift", "DIN Alternate", "IBM Plex Mono", var(--nexus-sans);
+  --nexus-bg-rgb: 242 246 251;
   --nexus-surface-rgb: 255 255 255;
   --nexus-card-rgb: 255 255 255;
-  --nexus-elevated-rgb: 239 243 249;
-  --nexus-text-rgb: 19 33 57;
-  --nexus-secondary-rgb: 57 73 98;
-  --nexus-muted-rgb: 88 105 130;
-  --nexus-border-rgb: 32 57 94;
-  --nexus-border-alpha: .115;
-  --nexus-border-strong-alpha: .21;
-  --nexus-accent-rgb: 35 88 216;
-  --nexus-accent-soft: #eaf0ff;
-  --nexus-glow-primary: rgb(36 90 221 / .14);
-  --nexus-glass-bg: rgb(255 255 255 / .96);
-  --nexus-card-highlight: rgb(255 255 255 / .6);
-  --nexus-grid-dot: rgb(40 83 156 / .11);
-  --nexus-shadow-card: 0 1px 2px rgb(18 41 75 / .035), 0 4px 14px -9px rgb(18 41 75 / .12);
-  --nexus-shadow-card-hover: 0 5px 18px -7px rgb(21 51 92 / .16);
-  --nexus-shadow-glow: 0 3px 9px rgb(24 76 200 / .17);
-  --nexus-shadow-glass: 0 16px 56px -15px rgb(18 36 72 / .22), 0 3px 9px rgb(18 36 72 / .05);
-  --nexus-skeleton-base: rgb(124 146 182 / .14);
+  --nexus-elevated-rgb: 239 244 251;
+  --nexus-text-rgb: 16 31 56;
+  --nexus-secondary-rgb: 55 73 99;
+  --nexus-muted-rgb: 83 102 128;
+  --nexus-border-rgb: 42 77 122;
+  --nexus-border-alpha: .13;
+  --nexus-border-strong-alpha: .22;
+  --nexus-accent-rgb: 30 82 202;
+  --nexus-accent-soft: #eaf1ff;
+  --nexus-glow-primary: rgb(42 93 230 / .16);
+  --nexus-glass-bg: rgb(255 255 255 / .9);
+  --nexus-card-highlight: rgb(255 255 255 / .8);
+  --nexus-grid-dot: rgb(42 88 145 / .13);
+  --nexus-shadow-card: 0 1px 2px rgb(15 38 80 / .035), 0 5px 16px -10px rgb(27 54 103 / .15);
+  --nexus-shadow-card-hover: 0 2px 4px rgb(15 38 80 / .04), 0 9px 26px -12px rgb(27 62 130 / .22);
+  --nexus-shadow-control: 0 1px 2px rgb(20 46 86 / .06), inset 0 1px 0 rgb(255 255 255 / .34);
+  --nexus-shadow-glow: 0 5px 14px -4px rgb(30 81 216 / .42);
+  --nexus-shadow-glass: 0 24px 72px -20px rgb(8 24 56 / .26), 0 2px 6px rgb(8 24 56 / .06);
+  --nexus-skeleton-base: rgb(115 143 184 / .13);
   --nexus-skeleton-shine: rgb(255 255 255 / .78);
-  --nexus-radius: 14px;
-  --nexus-control-radius: 9px;
-  --nexus-control-size: 36px;
-  --nexus-ease: cubic-bezier(.2,.7,.25,1);
-  --nexus-speed: 160ms;
-  --nexus-primary: #235bdd;
-  --nexus-primary-hover: #1949bd;
+  --nexus-radius: 16px;
+  --nexus-control-radius: 10px;
+  --nexus-control-size: 38px;
+  --nexus-ease: cubic-bezier(.16,1,.3,1);
+  --nexus-speed: 170ms;
+  --nexus-primary: #245be0;
+  --nexus-primary-hover: #174ac6;
+  --nexus-positive: #047857;
+  --nexus-chart-end: #077caf;
+  --nexus-focus: #2563eb;
+  --nexus-section-gap: clamp(14px, 1.25vw, 22px);
+  --nexus-label-size: calc(.8125rem * var(--nexus-font-scale));
+  --nexus-heading-size: calc(1.0625rem * var(--nexus-font-scale));
 }
 
 html.dark {
   color-scheme: dark;
-  --nexus-bg-rgb: 11 18 32;
-  --nexus-surface-rgb: 22 32 51;
-  --nexus-card-rgb: 22 32 51;
-  --nexus-elevated-rgb: 32 46 69;
-  --nexus-text-rgb: 237 243 255;
-  --nexus-secondary-rgb: 198 211 231;
-  --nexus-muted-rgb: 159 178 206;
-  --nexus-border-rgb: 167 191 225;
-  --nexus-border-alpha: .155;
-  --nexus-border-strong-alpha: .3;
-  --nexus-accent-rgb: 134 177 255;
-  --nexus-accent-soft: rgb(76 133 255 / .17);
-  --nexus-glow-primary: rgb(60 126 255 / .16);
-  --nexus-glass-bg: rgb(20 31 50 / .96);
-  --nexus-card-highlight: rgb(255 255 255 / .02);
-  --nexus-grid-dot: rgb(124 156 201 / .15);
-  --nexus-shadow-card: 0 2px 5px rgb(0 6 16 / .13);
-  --nexus-shadow-card-hover: 0 6px 22px -8px rgb(0 6 16 / .46);
-  --nexus-shadow-glow: 0 3px 12px rgb(13 43 119 / .25);
-  --nexus-shadow-glass: 0 18px 56px rgb(0 6 16 / .5);
+  --nexus-bg-rgb: 10 17 30;
+  --nexus-surface-rgb: 19 31 50;
+  --nexus-card-rgb: 19 31 50;
+  --nexus-elevated-rgb: 29 44 67;
+  --nexus-text-rgb: 239 245 255;
+  --nexus-secondary-rgb: 200 215 236;
+  --nexus-muted-rgb: 157 178 206;
+  --nexus-border-rgb: 161 192 237;
+  --nexus-border-alpha: .145;
+  --nexus-border-strong-alpha: .28;
+  --nexus-accent-rgb: 137 186 255;
+  --nexus-accent-soft: rgb(61 133 255 / .16);
+  --nexus-glow-primary: rgb(72 132 255 / .16);
+  --nexus-glass-bg: rgb(15 25 43 / .91);
+  --nexus-card-highlight: rgb(232 244 255 / .035);
+  --nexus-grid-dot: rgb(125 170 224 / .14);
+  --nexus-shadow-control: 0 1px 3px rgb(0 5 22 / .22), inset 0 1px 0 rgb(232 244 255 / .035);
+  --nexus-shadow-card: inset 0 1px 0 var(--nexus-card-highlight), 0 4px 10px rgb(0 6 16 / .09);
+  --nexus-shadow-card-hover: 0 8px 22px -8px rgb(0 6 16 / .5);
+  --nexus-shadow-glow: 0 6px 14px -6px rgb(32 88 235 / .55);
+  --nexus-shadow-glass: 0 24px 70px rgb(0 6 16 / .54);
   --nexus-skeleton-base: rgb(175 197 230 / .11);
-  --nexus-skeleton-shine: rgb(255 255 255 / .08);
-  --nexus-primary: #2d63e3;
-  --nexus-primary-hover: #2153cd;
+  --nexus-skeleton-shine: rgb(255 255 255 / .09);
+  --nexus-primary: #2a60de;
+  --nexus-primary-hover: #2455c9;
+  --nexus-positive: #52e4bb;
+  --nexus-chart-end: #53d9dc;
+  --nexus-focus: #84b7ff;
 }
-
 :root, .nexus-sidebar {
   --nexus-bg: rgb(var(--nexus-bg-rgb));
   --nexus-surface: rgb(var(--nexus-surface-rgb));
@@ -81,20 +91,30 @@ html.dark {
 }
 
 .nexus-sidebar {
-  --nexus-surface-rgb: 15 27 49;
-  --nexus-elevated-rgb: 37 54 81;
+  --nexus-surface-rgb: 13 27 49;
+  --nexus-elevated-rgb: 36 56 86;
   --nexus-text-rgb: 248 251 255;
-  --nexus-secondary-rgb: 202 216 239;
-  --nexus-muted-rgb: 153 176 209;
+  --nexus-secondary-rgb: 206 222 245;
+  --nexus-muted-rgb: 154 178 210;
   --nexus-border-rgb: 189 211 247;
   --nexus-border-alpha: .13;
   --nexus-border-strong-alpha: .27;
   --nexus-accent-rgb: 126 188 255;
   color: var(--nexus-text);
-  background: radial-gradient(ellipse 120% 23% at 30% 0%, #1a3155 0, transparent 100%), #101d34;
+  --nexus-focus: #a4dbff;
+  --rail-base: #0c1b33;
+  --rail-halo: rgb(52 103 202 / .26);
+  --rail-active: #2461e3;
+  --rail-current: #7af0d9;
+  background:
+    radial-gradient(ellipse 120% 35% at 10% 0%, var(--rail-halo), transparent 90%),
+    radial-gradient(ellipse 100% 36% at 0% 102%, rgb(21 93 160 / .16), transparent 80%),
+    var(--rail-base);
+  box-shadow: inset -1px 0 0 rgb(148 187 248 / .08);
 }
 html.dark .nexus-sidebar {
-  background: radial-gradient(ellipse 120% 30% at 20% 0%, #152844 0, transparent 100%), #0d172a;
+  --rail-base: #081326;
+  --rail-halo: rgb(38 86 172 / .16);
 }
 
 html[data-density="compact"] { --nexus-control-size: 32px; }
@@ -121,6 +141,10 @@ html[data-density="compact"] { --nexus-control-size: 32px; }
     text-rendering: optimizeLegibility;
   }
 
+  ::selection { background-color: rgb(var(--nexus-accent-rgb) / .22); }
+  button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
+  input:is([type="checkbox"],[type="radio"]) { accent-color: var(--nexus-primary); }
+  :is(input,textarea):disabled { cursor: not-allowed; }
   * {
     border-color: var(--nexus-border);
   }
@@ -133,7 +157,7 @@ html[data-density="compact"] { --nexus-control-size: 32px; }
   input[type="radio"]:focus-visible,
   [role="button"]:focus-visible,
   [tabindex]:not([tabindex="-1"]):focus-visible {
-    outline: 2px solid rgba(59, 130, 246, 0.85);
+    outline: 2px solid var(--nexus-focus);
     outline-offset: 2px;
   }
 
@@ -144,7 +168,7 @@ html[data-density="compact"] { --nexus-control-size: 32px; }
   html.dark input[type="radio"]:focus-visible,
   html.dark [role="button"]:focus-visible,
   html.dark [tabindex]:not([tabindex="-1"]):focus-visible {
-    outline: 2px solid rgba(96, 165, 250, 0.9);
+    outline: 2px solid var(--nexus-focus);
     outline-offset: 2px;
   }
 
@@ -338,18 +362,20 @@ html .text-\[15px\] {
   }
 
   .nexus-btn-primary {
-    background: var(--nexus-primary);
-    box-shadow: 0 1px 2px rgb(12 49 128 / .12);
+    background-color: var(--nexus-primary);
+    background-image: linear-gradient(to bottom, rgb(255 255 255 / .065), transparent 78%);
+    box-shadow: 0 2px 4px rgb(19 56 156 / .14), inset 0 1px 0 rgb(255 255 255 / .18), inset 0 -1px 0 rgb(6 29 110 / .18);
     @apply px-3.5 text-white font-semibold;
   }
   .nexus-btn-primary:hover:not(:disabled) {
-    background: var(--nexus-primary-hover);
+    background-color: var(--nexus-primary-hover);
     box-shadow: var(--nexus-shadow-glow);
   }
   .nexus-btn-primary:active:not(:disabled) { box-shadow: inset 0 2px 4px rgb(6 25 61 / .24); }
 
   .nexus-btn-secondary {
     @apply border border-nexus-border-strong bg-nexus-surface text-nexus-secondary;
+    box-shadow: var(--nexus-shadow-control);
   }
   .nexus-btn-secondary:hover:not(:disabled) {
     @apply border-blue-500/40 text-blue-700 dark:text-blue-300;
@@ -367,7 +393,33 @@ html .text-\[15px\] {
     transition: border-color var(--nexus-speed), box-shadow var(--nexus-speed);
   }
 
-  @media (max-width: 640px) {
+  .nexus-input:not(:disabled):hover, .nexus-select:not(:disabled):hover {
+    border-color: rgb(var(--nexus-accent-rgb) / .48);
+  }
+  .nexus-input:focus, .nexus-select:focus {
+    border-color: var(--nexus-accent);
+    box-shadow: 0 0 0 3px var(--nexus-glow-primary);
+  }
+  .nexus-input[aria-invalid="true"], .nexus-select[aria-invalid="true"] { border-color: #dc4161; }
+  .nexus-select:not([multiple]):not([size]) {
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18' fill='none' stroke='%236881a4' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 7 4 4 4-4'/%3E%3C/svg%3E");
+    background-size: 18px 18px;
+    background-position: right .55rem center;
+    background-repeat: no-repeat;
+    padding-right: 2rem;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .nexus-select:disabled, .nexus-input:disabled { background-color: var(--nexus-elevated); opacity: .75; }
+  .nexus-btn-primary > svg, .nexus-btn-secondary > svg, .nexus-btn-danger > svg { flex: none; }
+  .nexus-btn-secondary:active:not(:disabled), .nexus-btn-danger:active:not(:disabled) {
+    box-shadow: inset 0 2px 3px rgb(12 36 71 / .08);
+  }
+  .nexus-btn-primary, .nexus-btn-secondary, .nexus-btn-danger, .nexus-input, .nexus-select {
+    font-size: var(--nexus-label-size);
+  }
+  @media (max-width: 640px), (pointer: coarse) {
     :root, html[data-density="compact"] { --nexus-control-size: 44px; }
   }
 
@@ -484,7 +536,7 @@ html .text-\[15px\] {
 
 /* 使用 backwards 而非 both，动画完毕即释放 transform，绝不劫持子级 fixed 定位包含块 */
 .nexus-page-enter {
-  animation: nexus-page-enter 0.22s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+  animation: nexus-page-enter 260ms var(--nexus-ease) backwards;
 }
 
 .nexus-modal-in {
@@ -514,6 +566,17 @@ html:where(:not(.dark)) :where(#main-content) .text-sky-600 { color: #075f9e; }
 html:where(:not(.dark)) :where(#main-content) .text-emerald-600 { color: #067257; }
 html:where(:not(.dark)) :where(#main-content) .text-amber-600 { color: #975007; }
 html:where(:not(.dark)) :where(#main-content) .text-rose-600 { color: #be123c; }
+
+/* 触控模式允许表单和危险按钮保持完整触控面积。 */
+@media (forced-colors: active) {
+  .nexus-select:not([multiple]):not([size]) { appearance: auto; background-image: none; }
+  button:focus-visible, a:focus-visible { outline: 2px solid Highlight; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :is(.nexus-btn-primary,.nexus-btn-secondary,.nexus-btn-danger):active:not(:disabled) {
+    transform: translateY(1px);
+  }
+}
 
 /* 紧凑排版 */
 html[data-density="compact"] .nexus-card,

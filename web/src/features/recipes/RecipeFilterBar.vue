@@ -26,9 +26,9 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; label: string;
 </script>
 
 <template>
-  <div class="nexus-card text-xs">
-    <div class="flex flex-wrap items-center justify-between gap-x-3 border-b border-nexus-border px-3 sm:px-4">
-      <div class="flex min-w-0 max-w-full items-center gap-3 overflow-x-auto sm:flex-wrap sm:gap-5" role="group" aria-label="模型类型">
+  <div class="nexus-card recipe-filters rounded-2xl text-xs">
+    <div class="filter-top flex flex-wrap items-center justify-between gap-x-4 border-b border-nexus-border px-3 sm:px-4">
+      <div class="model-types flex min-w-0 max-w-full items-center gap-3 overflow-x-auto sm:gap-4" role="group" aria-label="模型类型">
         <button
           v-for="tab in visibleCategoryTabs"
           :key="tab.key"
@@ -39,11 +39,11 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; label: string;
           @click="activeCategory = tab.key"
         >
           {{ tab.label }}
-          <span v-if="!initialLoading" class="num-tabular text-xs">{{ categoryCounts[tab.key] || 0 }}</span>
+          <span v-if="!initialLoading" class="type-count num-tabular">{{ categoryCounts[tab.key] || 0 }}</span>
         </button>
       </div>
-      <div class="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2 py-2 sm:flex-none">
-        <div class="relative min-w-0 basis-full sm:w-72 sm:basis-auto">
+      <div class="filter-search flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2 py-2.5 sm:flex-none">
+        <div class="relative min-w-0 basis-full sm:basis-auto sm:flex-1">
           <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-nexus-muted" />
           <input
             ref="searchInputRef"
@@ -84,7 +84,7 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; label: string;
       </div>
     </div>
 
-    <div id="recipe-advanced" class="space-y-1.5 px-3 py-2.5 sm:px-4" :class="{ 'hidden sm:block': !mobileFiltersOpen }">
+    <div id="recipe-advanced" class="space-y-2 px-3 py-3 sm:px-4" :class="{ 'hidden sm:block': !mobileFiltersOpen }">
       <div class="flex flex-wrap items-center justify-between gap-1.5">
         <div class="filter-row" role="group" aria-label="显卡档位">
           <span class="filter-label"><Cpu class="h-3.5 w-3.5" />显卡档位</span>
@@ -122,16 +122,41 @@ const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; label: string;
 </template>
 
 <style scoped>
+.recipe-filters { container-type: inline-size; }
+.type-count {
+  min-width: 1.4rem;
+  padding: .05rem .35rem;
+  border-radius: .4rem;
+  background: var(--nexus-elevated);
+  font: 600 calc(.75rem * var(--nexus-font-scale))/1.45 var(--nexus-display);
+}
+.model-types [aria-pressed="true"] .type-count { background: var(--nexus-accent-soft); }
+.filter-search { width: 100%; }
+.filter-search input { background: var(--nexus-bg); }
+.filter-search input:focus { background: var(--nexus-surface); }
+@container (min-width: 68rem) {
+  .filter-search { width: 39%; }
+  .model-types { flex: 1; }
+  .model-types button { min-height: 3.625rem; }
+}
+@container (max-width: 67.99rem) {
+  .model-types { width: 100%; border-bottom: 1px solid var(--nexus-border); }
+}
 .filter-row {
   @apply flex flex-wrap items-center gap-x-1.5 gap-y-1;
 }
 .filter-label {
-  @apply mr-2 inline-flex items-center gap-1.5 text-nexus-muted;
+  @apply mr-2 inline-flex items-center gap-1.5 font-medium text-nexus-muted;
 }
 .filter-row button {
-  @apply inline-flex min-h-11 items-center gap-1 rounded-md px-2 font-medium text-nexus-secondary hover:bg-nexus-elevated sm:min-h-8 sm:px-2.5;
+  @apply inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-transparent px-2 font-medium text-nexus-secondary hover:bg-nexus-elevated sm:min-h-8 sm:px-2.5;
 }
 .filter-row button[aria-pressed="true"] {
-  @apply bg-nexus-accent-soft text-nexus-accent;
+  @apply border-nexus-accent/20 bg-nexus-accent-soft text-nexus-accent;
+}
+.filter-row .num-tabular { font-family: var(--nexus-display); color: var(--nexus-muted); }
+.filter-row [aria-pressed="true"] .num-tabular { color: inherit; }
+@media (max-width: 639px) {
+  .filter-row .filter-label { width: 100%; margin-block: .35rem; }
 }
 </style>

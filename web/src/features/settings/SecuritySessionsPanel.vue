@@ -208,7 +208,7 @@ const clearLockoutsMutation = useMutation({
 
     <!-- 二、活跃管理会话管理（剩余有效倒计时 + 当前本机柔光高亮 + 移动端堆叠卡片） -->
     <section class="nexus-card p-5">
-      <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div class="panel-heading mb-4 flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <ShieldCheck class="h-4 w-4 text-emerald-500" />
           <h3 class="text-sm font-semibold text-nexus-text">活跃管理会话</h3>
@@ -382,7 +382,7 @@ const clearLockoutsMutation = useMutation({
 
     <!-- 三、防爆破登录锁定列表 -->
     <section class="nexus-card p-5">
-      <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <div class="panel-heading mb-4 flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
           <ShieldAlert class="h-4 w-4 text-amber-500" />
           <h3 class="text-sm font-semibold text-nexus-text">登录防爆破锁定监控</h3>

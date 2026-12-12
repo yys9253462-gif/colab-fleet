@@ -75,9 +75,9 @@ const restoreOnboardingMutation = useMutation({
     </SettingsDraftForm>
 
     <section class="nexus-card appearance-panel min-w-0 space-y-4 p-4 text-xs sm:p-5">
-      <div class="flex items-center gap-2">
+      <div class="panel-heading flex items-center gap-2">
         <SlidersHorizontal class="h-4 w-4 text-blue-500" />
-        <span class="text-base font-semibold text-nexus-text">外观、字号与排版密度</span>
+        <h3 class="text-base font-semibold text-nexus-text">外观、字号与排版密度</h3>
       </div>
       <div class="preference-rows">
         <span>排版密度</span>
@@ -85,6 +85,7 @@ const restoreOnboardingMutation = useMutation({
           <button
             type="button"
             class="rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :aria-pressed="ui.density === 'comfortable'"
             :class="
               ui.density === 'comfortable'
                 ? 'bg-nexus-surface text-nexus-text shadow-sm'
@@ -97,6 +98,7 @@ const restoreOnboardingMutation = useMutation({
           <button
             type="button"
             class="rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :aria-pressed="ui.density === 'compact'"
             :class="
               ui.density === 'compact'
                 ? 'bg-nexus-surface text-nexus-text shadow-sm'
@@ -112,6 +114,7 @@ const restoreOnboardingMutation = useMutation({
           <button
             type="button"
             class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :aria-pressed="!ui.darkMode"
             :class="
               !ui.darkMode
                 ? 'bg-nexus-surface text-nexus-text shadow-sm'
@@ -125,6 +128,7 @@ const restoreOnboardingMutation = useMutation({
           <button
             type="button"
             class="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
+            :aria-pressed="ui.darkMode"
             :class="
               ui.darkMode
                 ? 'bg-nexus-surface text-nexus-text shadow-sm'
@@ -144,6 +148,7 @@ const restoreOnboardingMutation = useMutation({
             type="button"
             :title="preset.desc"
             class="num-tabular rounded-lg px-2 py-1 text-[11px] font-medium transition"
+            :aria-pressed="ui.fontScale === preset.value"
             :class="
               ui.fontScale === preset.value
                 ? 'bg-nexus-surface text-blue-600 shadow-sm dark:text-blue-400'
@@ -157,10 +162,10 @@ const restoreOnboardingMutation = useMutation({
       </div>
     </section>
 
-    <section class="nexus-card flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5 lg:col-span-2">
+    <section class="nexus-card status-panel flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5 lg:col-span-2">
       <div class="flex min-w-0 items-center gap-3.5">
         <div
-          class="num-tabular flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border text-base font-bold"
+          class="nexus-display flex size-14 shrink-0 items-center justify-center rounded-full border-2 text-xl font-semibold"
           :class="
             preflightScore === null
               ? 'border-nexus-border bg-nexus-elevated text-nexus-muted'
@@ -199,7 +204,7 @@ const restoreOnboardingMutation = useMutation({
               dot
             />
           </div>
-          <div class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted">
+          <div class="num-tabular mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-nexus-secondary">
             <span>本地库体积：{{ formatBytes(preflightQuery.data.value?.db_size_bytes) }}</span>
             <span>活跃会话：{{ preflightQuery.data.value?.active_sessions_count ?? "--" }} 台</span>
             <span>锁定来源：{{ preflightQuery.data.value?.locked_sources_count ?? "--" }} 个</span>
@@ -241,26 +246,49 @@ const restoreOnboardingMutation = useMutation({
 </template>
 
 <style scoped>
-.general-panels { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.general-panels { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr); }
+.appearance-panel { container-type: inline-size; display: flex; flex-direction: column; }
 .preference-rows {
   display: grid;
-  grid-template-columns: minmax(max-content, 1fr) auto;
+  flex: 1;
+  grid-template-columns: minmax(max-content, .64fr) minmax(0, 1fr);
+  align-content: space-evenly;
   align-items: center;
   gap: 12px 16px;
   color: var(--nexus-secondary);
+  font-size: var(--panel-caption);
+  font-weight: 500;
 }
-.preference-rows > div { justify-self: end; padding: 3px; border-radius: 10px; }
-.preference-rows button { min-width: 50px; min-height: 32px; justify-content: center; }
+.preference-rows > div {
+  justify-self: stretch;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 12px;
+}
+.preference-rows button {
+  flex: 1;
+  justify-content: center;
+  min-height: var(--nexus-control-size);
+  min-width: 0;
+  white-space: nowrap;
+  padding-inline: 6px;
+}
+.preference-rows button[aria-pressed="true"] {
+  color: var(--nexus-accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .24), 0 1px 3px var(--nexus-border);
+}
 @media (min-width: 1024px) {
-  .general-panels { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+  .general-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 415px) {
+  .preference-rows { grid-template-columns: max-content minmax(0, 1fr); column-gap: 12px; }
+  .preference-rows button { padding-inline: 3px; }
+}
+@container (max-width: 307px) {
+  .preference-rows { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
 }
 @media (max-width: 639px) {
-  .preference-rows button { min-height: 44px; }
-  .preference-rows { column-gap: 5px; }
-}
-@media (max-width: 389px) {
-  .preference-rows { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
-  .preference-rows > div { justify-self: stretch; }
-  .preference-rows button { flex: 1; }
+  .status-panel > div:last-child, .status-panel button { flex: 1 1 auto; }
 }
 </style>

@@ -207,77 +207,26 @@ function selectRegionCard(code: string): void {
   selectedRegion.value = selectedRegion.value === code ? "ALL" : code;
 }
 
-/** 多协议语义分色徽标与紧凑简称（根治 SHADOWSOCKS 截断并一眼识别传输代差） */
-function protocolBadgeMeta(raw: string): { label: string; cls: string; title: string } {
-  const p = (raw || "").trim().toLowerCase();
-  if (p === "hysteria2" || p === "hy2") {
-    return {
-      label: "HY2",
-      cls: "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-      title: "Hysteria2（高速抗丢包 QUIC 传输）"
-    };
-  }
-  if (p === "tuic") {
-    return {
-      label: "TUIC",
-      cls: "border-teal-500/35 bg-teal-500/12 text-teal-700 dark:text-teal-300",
-      title: "TUIC（低延迟 QUIC 复用协议）"
-    };
-  }
-  if (p === "vless") {
-    return {
-      label: "VLESS",
-      cls: "border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300",
-      title: "VLESS 现代轻量化传输协议"
-    };
-  }
-  if (p === "trojan") {
-    return {
-      label: "TROJAN",
-      cls: "border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300",
-      title: "Trojan 伪装传输协议"
-    };
-  }
-  if (p === "vmess") {
-    return {
-      label: "VMESS",
-      cls: "border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300",
-      title: "VMess 加密传输协议"
-    };
-  }
-  if (p === "shadowsocks" || p === "ss") {
-    return {
-      label: "SS",
-      cls: "border-orange-500/35 bg-orange-500/12 text-orange-700 dark:text-orange-300",
-      title: "Shadowsocks 轻量代理协议"
-    };
-  }
-  if (p === "anytls") {
-    return {
-      label: "ANYTLS",
-      cls: "border-cyan-500/35 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300",
-      title: "AnyTLS 安全传输协议"
-    };
-  }
-  if (p === "socks5" || p === "socks") {
-    return {
-      label: "SOCKS5",
-      cls: "border-nexus-border bg-nexus-elevated text-nexus-secondary",
-      title: "SOCKS5 通用代理协议"
-    };
-  }
-  if (p === "http" || p === "https") {
-    return {
-      label: p.toUpperCase(),
-      cls: "border-nexus-border bg-nexus-elevated text-nexus-secondary",
-      title: "HTTP 代理协议"
-    };
-  }
-  return {
-    label: (raw || "未知").toUpperCase().slice(0, 8),
-    cls: "border-nexus-border bg-nexus-elevated text-nexus-muted",
-    title: raw || "代理协议"
-  };
+// 以简称和完整名称识别协议，状态色只用于健康与操作结果。
+const protocols: Record<string, { label: string; title: string }> = {
+  hysteria2: { label: "HY2", title: "Hysteria2（高速抗丢包 QUIC 传输）" },
+  tuic: { label: "TUIC", title: "TUIC（低延迟 QUIC 复用协议）" },
+  vless: { label: "VLESS", title: "VLESS 现代轻量化传输协议" },
+  trojan: { label: "TROJAN", title: "Trojan 伪装传输协议" },
+  vmess: { label: "VMESS", title: "VMess 加密传输协议" },
+  shadowsocks: { label: "SS", title: "Shadowsocks 轻量代理协议" },
+  anytls: { label: "ANYTLS", title: "AnyTLS 安全传输协议" },
+  socks5: { label: "SOCKS5", title: "SOCKS5 通用代理协议" },
+  http: { label: "HTTP", title: "HTTP 代理协议" },
+  https: { label: "HTTPS", title: "HTTP 代理协议" }
+};
+const protocolAliases = new Map([["hy2", "hysteria2"], ["ss", "shadowsocks"], ["socks", "socks5"]]);
+function protocolBadgeMeta(raw: string) {
+  const value = (raw || "").trim().toLowerCase();
+  const key = protocolAliases.get(value) ?? value;
+  return Object.prototype.hasOwnProperty.call(protocols, key)
+    ? protocols[key]
+    : { label: (raw || "未知").toUpperCase().slice(0, 8), title: raw || "代理协议" };
 }
 </script>
 
@@ -318,14 +267,14 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
           <div
             v-for="(r, idx) in regions"
             :key="r.region_code"
-            class="group relative min-w-0 cursor-pointer flex-col justify-between gap-2 rounded-xl border px-2.5 pb-1.5 pt-3 transition-colors sm:gap-3 sm:px-3.5 sm:pt-3.5"
+            class="region-card group relative min-w-0 cursor-pointer flex-col justify-between gap-2 rounded-xl border px-2.5 pb-1.5 pt-3 transition-colors sm:gap-3 sm:px-3.5 sm:pt-3.5"
             :class="[
               idx >= MOBILE_REGION_COLLAPSE_LIMIT && !showAllRegionsMobile && selectedRegion !== r.region_code
                 ? 'hidden sm:flex'
                 : 'flex',
               selectedRegion === r.region_code
                 ? 'border-nexus-accent/65 bg-nexus-accent-soft'
-                : 'border-transparent bg-nexus-elevated/55 hover:border-nexus-accent/40'
+                : 'border-nexus-border bg-nexus-surface hover:border-nexus-accent/40 hover:bg-nexus-elevated/40'
             ]"
             @click="selectRegionCard(r.region_code)"
           >
@@ -377,13 +326,13 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
                   <span class="num-tabular">健康 {{ r.healthy_nodes }}/{{ r.total_nodes }}</span>
                   <span class="num-tabular">启用 {{ r.enabled_nodes }}</span>
                 </div>
-                <div class="h-1.5 w-full overflow-hidden rounded-full bg-nexus-surface">
+                <div class="h-1 w-full overflow-hidden rounded-full bg-nexus-elevated" aria-hidden="true">
                   <div
                     class="h-full rounded-full transition-[width] duration-300"
                     :class="
                       r.healthy_nodes > 0
-                        ? 'bg-emerald-500'
-                        : 'bg-slate-400/50'
+                        ? 'bg-teal-500'
+                        : 'bg-nexus-muted/50'
                     "
                     :style="{ width: `${regionHealthPercent(r)}%` }"
                   />
@@ -391,7 +340,7 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center gap-1 text-xs sm:gap-1.5">
+            <div class="region-actions flex flex-wrap items-center gap-1 border-t border-nexus-border pt-1 text-xs sm:gap-1.5">
               <button
                 type="button"
                 :disabled="togglingRegionCode === r.region_code"
@@ -575,8 +524,7 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
                   <div class="break-words text-sm font-semibold text-nexus-text [overflow-wrap:anywhere]">{{ node.name }}</div>
                   <div class="mt-1 flex flex-wrap items-center gap-1.5">
                     <span
-                      class="inline-flex items-center rounded-md border px-1.5 py-[1px] font-mono text-xs font-semibold"
-                      :class="protocolBadgeMeta(node.protocol).cls"
+                      class="protocol-badge inline-flex items-center rounded-md border px-1.5 py-0.5 text-xs font-semibold"
                       :title="protocolBadgeMeta(node.protocol).title"
                     >
                       {{ protocolBadgeMeta(node.protocol).label }}
@@ -678,8 +626,7 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
                     <RegionFlag :code="node.region_code" size="xs" />
                     <span class="whitespace-nowrap">{{ node.region_label }}</span>
                     <span
-                      class="inline-flex shrink-0 items-center rounded-md border px-1.5 py-[1px] font-mono text-xs font-semibold"
-                      :class="protocolBadgeMeta(node.protocol).cls"
+                      class="protocol-badge inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-xs font-semibold"
                       :title="protocolBadgeMeta(node.protocol).title"
                     >
                       {{ protocolBadgeMeta(node.protocol).label }}
@@ -798,3 +745,18 @@ function protocolBadgeMeta(raw: string): { label: string; cls: string; title: st
     </section>
   </div>
 </template>
+
+<style scoped>
+.protocol-badge {
+  background: var(--nexus-elevated);
+  border-color: var(--nexus-border);
+  color: var(--nexus-secondary);
+  font-family: var(--nexus-display);
+  letter-spacing: .025em;
+}
+.region-card .num-tabular { font-family: var(--nexus-display); }
+.region-actions > button { min-width: 0; }
+@media (pointer: coarse) {
+  .region-actions > button { min-height: 2.75rem; }
+}
+</style>

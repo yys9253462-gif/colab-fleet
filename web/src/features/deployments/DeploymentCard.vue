@@ -295,16 +295,16 @@ onBeforeUnmount(() => {
 
 <template>
   <article
-    class="nexus-card min-w-0 space-y-3.5 p-4 text-xs sm:p-5"
+    class="deployment nexus-card min-w-0 space-y-4 rounded-2xl p-4 text-xs sm:p-5"
     :class="leftBorderClass"
   >
     <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="min-w-0 flex-auto space-y-2 sm:flex-1">
+      <div class="min-w-0 flex-auto space-y-2.5 sm:flex-1">
         <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
           <div class="flex min-w-0 items-center gap-2.5">
-            <ModelMark :kind="modalityMeta.kind" class="h-9 w-9" />
+            <ModelMark :kind="modalityMeta.kind" class="h-11 w-11" />
             <div class="min-w-0">
-              <h3 class="break-words text-base font-semibold text-nexus-text" :title="deployment.model_name">
+              <h3 class="break-words text-base font-semibold leading-snug text-nexus-text sm:text-lg" :title="deployment.model_name">
                 {{ deployment.model_name }}
               </h3>
               <span class="text-nexus-muted">{{ modalityMeta.label }}</span>
@@ -434,7 +434,7 @@ onBeforeUnmount(() => {
             <!-- 保活周期快切（3 分 / 5 分 / 10 分，移动端热区放大防误触） -->
             <div
               v-if="hostNode.keep_alive_enabled"
-              class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated p-0.5 text-[11px] sm:gap-0.5 sm:rounded-md sm:text-[10px]"
+              class="keep-presets inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-nexus-border bg-nexus-bg p-0.5 text-xs sm:gap-0.5"
             >
               <button
                 v-for="p in KEEP_ALIVE_PRESETS"
@@ -468,7 +468,7 @@ onBeforeUnmount(() => {
           <span
             v-for="b in paramBadges"
             :key="b"
-            class="max-w-full break-words rounded-md bg-nexus-elevated px-2 py-1 text-[11px] text-nexus-secondary"
+            class="max-w-full break-words rounded-md border border-nexus-border bg-nexus-bg px-2 py-0.5 text-xs text-nexus-secondary"
           >
             {{ b }}
           </span>
@@ -585,7 +585,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 网关接入信息 -->
-    <div class="grid grid-cols-1 divide-y divide-nexus-border rounded-xl border border-nexus-border bg-nexus-elevated/35 md:grid-cols-3 md:divide-x md:divide-y-0">
+    <div class="endpoint-grid grid grid-cols-1 divide-y divide-nexus-border rounded-xl border border-nexus-border bg-nexus-bg md:grid-cols-3 md:divide-x md:divide-y-0">
       <div class="min-w-0 px-3 py-2.5">
         <div class="mb-1 flex flex-wrap items-center justify-between gap-1 text-nexus-muted">
           <span>接口地址</span>
@@ -619,7 +619,7 @@ onBeforeUnmount(() => {
               type="button"
               :disabled="rotating"
               title="原地重签新明文密钥并加密存档（旧密钥立即失效，重签后永久直接回显明文）"
-              class="inline-flex items-center gap-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+              class="inline-flex items-center gap-0.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
               @click="emit('request-rotate-key', deployment)"
             >
               <KeyRound class="h-2.5 w-2.5" />
@@ -642,7 +642,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 快捷操作栏（按模态精准命名主动作按钮） -->
-    <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5 max-sm:[&>div]:grid max-sm:[&>div]:w-full max-sm:[&>div]:grid-cols-2 max-sm:[&_button]:min-h-11">
+    <div class="deployment-actions flex flex-wrap items-center justify-between gap-2 border-t border-nexus-border pt-4 max-sm:[&>div]:grid max-sm:[&>div]:w-full max-sm:[&>div]:grid-cols-2 max-sm:[&_button]:min-h-11">
       <div class="flex flex-wrap items-center gap-2">
         <button
           v-if="active"
@@ -782,3 +782,21 @@ onBeforeUnmount(() => {
     </div>
   </article>
 </template>
+
+<style scoped>
+.deployment { container-type: inline-size; }
+.deployment h3 { overflow-wrap: anywhere; }
+.keep-presets button { min-width: 2.75rem; font-family: var(--nexus-display); }
+.endpoint-grid > div { padding-inline: 1rem; }
+.endpoint-grid > div > :first-child { color: var(--nexus-secondary); font-weight: 500; }
+.deployment-actions button[aria-expanded="true"] { color: var(--nexus-accent); background: var(--nexus-accent-soft); }
+@container (max-width: 50rem) {
+  .deployment-actions > div { width: 100%; }
+  .deployment-actions button { flex: 1 1 auto; min-width: 0; padding-inline: .375rem; }
+  .deployment-actions svg { flex-shrink: 0; }
+}
+@media (max-width: 639px) {
+  .endpoint-grid > div { padding: .5rem .8rem .75rem; }
+  .endpoint-grid :deep(button) { min-height: 44px; min-width: 44px; justify-content: center; }
+}
+</style>

@@ -34,17 +34,17 @@ const props = withDefaults(
 
 const TONE_CLASS_MAP: Record<StatusTone, string> = {
   success:
-    "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300",
+    "border-emerald-500/20 bg-emerald-500/10 text-emerald-800 dark:border-emerald-400/30 dark:bg-emerald-500/15 dark:text-emerald-300",
   info:
-    "border-sky-500/20 bg-sky-500/10 text-sky-700 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300",
+    "border-sky-500/20 bg-sky-500/10 text-sky-800 dark:border-sky-400/30 dark:bg-sky-500/15 dark:text-sky-300",
   warning:
-    "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300",
+    "border-amber-500/20 bg-amber-500/10 text-amber-800 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300",
   danger:
-    "border-rose-500/20 bg-rose-500/10 text-rose-700 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-300",
+    "border-rose-500/20 bg-rose-500/10 text-rose-800 dark:border-rose-400/30 dark:bg-rose-500/15 dark:text-rose-300",
   neutral:
     "border-nexus-border bg-nexus-elevated/85 text-nexus-muted dark:text-slate-300",
   accent:
-    "border-indigo-500/20 bg-indigo-500/10 text-indigo-700 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+    "border-indigo-500/20 bg-blue-500/10 text-blue-800 dark:border-indigo-400/30 dark:bg-indigo-500/15 dark:text-indigo-300"
 };
 
 const DOT_CLASS_MAP: Record<StatusTone, string> = {
@@ -70,7 +70,7 @@ const dotClass = computed(() => DOT_CLASS_MAP[props.tone]);
 
 <template>
   <span
-    class="inline-flex shrink-0 items-center whitespace-nowrap rounded-md border font-medium leading-tight transition-colors"
+    class="inline-flex max-w-full shrink-0 items-center whitespace-nowrap rounded-full border font-medium leading-tight transition-colors"
     :class="badgeClass"
   >
     <span v-if="dot" class="relative flex h-1.5 w-1.5 shrink-0">

@@ -37,7 +37,7 @@ async function viewUpdates() {
 </script>
 
 <template>
-  <div class="flex min-w-0 items-center gap-1.5 text-xs" :class="collapsed ? 'justify-center' : 'justify-between'">
+  <div class="update-row flex min-w-0 items-center gap-1.5 text-xs" :class="collapsed ? 'justify-center' : 'justify-between'">
     <a
       v-if="!collapsed"
       :href="router.resolve(updatePage).href"
@@ -71,3 +71,8 @@ async function viewUpdates() {
     </button>
   </div>
 </template>
+
+<style scoped>
+.update-row:has(a) { padding-top: 6px; margin-top: 4px; border-top: 1px solid var(--nexus-border); }
+.update-row button:hover:not(:disabled) { background: rgb(72 132 245 / .22); }
+</style>

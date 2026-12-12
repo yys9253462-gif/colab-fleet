@@ -324,7 +324,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
       <p v-else>正在读取告警通道…</p>
     </section>
     <section v-else class="nexus-card space-y-3.5 p-5">
-      <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
           <Bell class="h-4 w-4 text-amber-500" />
           <h3 class="text-sm font-semibold text-nexus-text">外部告警通知通道</h3>
@@ -348,15 +348,15 @@ function deleteWebhookItem(target: DeleteRequest): void {
         @primary="openCreateWebhookModal"
       />
 
-      <div v-else class="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+      <div v-else class="channel-grid grid gap-3">
         <div
           v-for="wh in webhooks"
           :key="wh.id || wh.name"
-          class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/50 px-3.5 py-2.5 text-xs"
+          class="min-w-0 space-y-3 rounded-xl border border-nexus-border bg-nexus-elevated/40 p-3.5 text-xs"
         >
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-1.5">
-              <span class="truncate font-semibold text-nexus-text">{{ wh.name }}</span>
+              <span class="truncate text-sm font-semibold text-nexus-text">{{ wh.name }}</span>
               <StatusBadge
                 :label="CHANNEL_LABELS[wh.channel || 'generic'] || wh.channel || '通用回调'"
                 tone="info"
@@ -369,13 +369,13 @@ function deleteWebhookItem(target: DeleteRequest): void {
               />
             </div>
             <div
-              class="mt-0.5 truncate font-mono text-[11px] text-nexus-muted"
+              class="mt-1.5 truncate font-mono text-xs text-nexus-muted"
               :title="maskSensitive(wh.url, ui.privacyMask, 18, 6)"
             >
               {{ maskSensitive(wh.url, ui.privacyMask, 18, 6) }}
             </div>
           </div>
-          <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          <div class="channel-actions flex flex-wrap items-center gap-2 border-t border-nexus-border pt-3">
             <button
               type="button"
               :disabled="testingWebhookIds.has(wh.id || wh.name)"
@@ -491,3 +491,17 @@ function deleteWebhookItem(target: DeleteRequest): void {
     />
   </div>
 </template>
+
+<style scoped>
+.channel-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+.channel-actions button {
+  min-height: var(--nexus-control-size);
+  justify-content: center;
+}
+.channel-actions button:first-child { color: var(--nexus-accent); }
+.channel-actions button:last-child { margin-inline-start: auto; min-width: var(--nexus-control-size); }
+@media (max-width: 639px) {
+  .channel-actions { gap: 6px; }
+  .channel-actions button:not(:last-child) { flex: 1 1 auto; padding-inline: 5px; }
+}
+</style>

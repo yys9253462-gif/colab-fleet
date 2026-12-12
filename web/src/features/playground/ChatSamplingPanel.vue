@@ -39,7 +39,7 @@ function resetNeutralParams(): void {
 </script>
 
 <template>
-  <div class="nexus-card min-w-0 text-xs lg:max-h-[max(380px,calc(100dvh-278px))] lg:overflow-y-auto lg:p-4">
+  <div class="sampling nexus-card min-w-0 rounded-2xl text-xs lg:overflow-y-auto lg:p-4">
     <!-- 移动端单行可展开摘要条 -->
     <button
       type="button"
@@ -47,11 +47,11 @@ function resetNeutralParams(): void {
       class="flex min-h-11 w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left lg:hidden"
       @click="mobileParamsOpen = !mobileParamsOpen"
     >
-      <div class="flex min-w-0 items-center gap-2">
+      <div class="sampling-summary flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <SlidersHorizontal class="h-3.5 w-3.5 shrink-0 text-sky-500" />
-        <span class="font-semibold text-nexus-text">采样参数与人设</span>
+        <span class="whitespace-nowrap font-semibold text-nexus-text">采样参数与人设</span>
         <span
-          class="truncate rounded-full px-2 py-0.5 text-[10px] font-medium"
+          class="whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium"
           :class="
             hasCustomParams
               ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
@@ -73,7 +73,9 @@ function resetNeutralParams(): void {
       :class="mobileParamsOpen ? 'border-t border-nexus-border p-3.5 lg:border-0 lg:p-0' : 'hidden lg:block'"
     >
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-3">
-        <span class="hidden text-sm font-semibold text-nexus-text lg:inline">采样参数与人设预设</span>
+        <span class="hidden items-center gap-1.5 text-sm font-semibold text-nexus-text lg:inline-flex">
+          <SlidersHorizontal class="h-4 w-4 text-nexus-accent" />采样参数与人设预设
+        </span>
         <span class="text-xs text-nexus-muted lg:hidden">参数微调</span>
         <button
           v-if="hasCustomParams"
@@ -89,7 +91,7 @@ function resetNeutralParams(): void {
         </span>
       </div>
 
-      <div class="grid grid-cols-3 items-end gap-2 lg:grid-cols-1 xl:grid-cols-3">
+      <div class="sampling-grid grid grid-cols-3 items-end gap-2">
         <label class="block min-w-0 space-y-1">
           <span class="text-xs text-nexus-muted">温度（0~2）</span>
           <input
@@ -129,7 +131,7 @@ function resetNeutralParams(): void {
 
       <div class="space-y-2">
         <span class="block font-medium text-nexus-secondary">系统指令</span>
-        <div class="flex flex-wrap gap-1.5">
+        <div class="preset-grid grid grid-cols-2 gap-1.5">
           <button
             v-for="p in ROLE_PRESETS"
             :key="p.key"
@@ -151,7 +153,7 @@ function resetNeutralParams(): void {
           rows="2"
           placeholder="选填：自定义系统角色指令..."
           aria-label="系统指令"
-          class="nexus-input resize-y leading-relaxed lg:min-h-40"
+          class="nexus-input resize-y bg-nexus-bg leading-relaxed lg:min-h-32"
         />
       </div>
 
@@ -172,3 +174,21 @@ function resetNeutralParams(): void {
     </div>
   </div>
 </template>
+
+<style scoped>
+.sampling { container-type: inline-size; }
+@container (max-width: 24rem) {
+  .sampling-summary svg { display: none; }
+  .sampling-summary { column-gap: .375rem; }
+}
+.preset-grid button { overflow-wrap: anywhere; padding-block: .375rem; }
+.preset-grid button:first-child { grid-column: 1/-1; }
+.sampling-grid input { font-family: var(--nexus-display); }
+@media (min-width: 1024px) {
+  .sampling { height: var(--chat-height, auto); }
+}
+@container (max-width: 20rem) {
+  .sampling-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sampling-grid label:last-child { grid-column: 1/-1; }
+}
+</style>

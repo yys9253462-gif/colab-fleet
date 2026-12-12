@@ -286,8 +286,8 @@ function runTestNode(node: ProxyNodeOut): void {
     />
 
     <!-- 顶部内核状态与订阅操作 -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex flex-wrap items-center gap-2">
+    <div class="nexus-card flex flex-wrap items-center justify-between gap-3 p-3.5 sm:px-5">
+      <div class="proxy-engine flex flex-wrap items-center gap-2">
         <StatusBadge
           :label="overview?.engine_available ? `${overview.engine_name} 内核就绪` : '检查拨号核中'"
           :tone="overview?.engine_available ? 'success' : 'warning'"
@@ -311,7 +311,7 @@ function runTestNode(node: ProxyNodeOut): void {
         </span>
       </div>
 
-      <div class="grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+      <div class="proxy-actions grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
         <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="overviewQuery.refetch()">
           <RefreshCw class="h-3.5 w-3.5" :class="overviewQuery.isFetching.value ? 'animate-spin text-blue-500' : ''" />
           刷新
@@ -443,24 +443,25 @@ function runTestNode(node: ProxyNodeOut): void {
           </button>
         </div>
 
-        <div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
+        <div class="subscription-grid grid gap-3">
           <div
             v-for="sub in subscriptions"
             :key="sub.id"
-            class="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-nexus-elevated/55 p-3.5 text-xs"
+            class="subscription-card flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-nexus-border bg-nexus-elevated/35 p-3.5 text-xs"
+            :class="{ 'is-selected': activeSubFilterId === sub.id }"
           >
             <div class="min-w-0 flex-[1_1_14rem] space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="truncate text-sm font-semibold text-nexus-text">{{ sub.name }}</span>
+                <span class="min-w-0 text-sm font-semibold text-nexus-text [overflow-wrap:anywhere]">{{ sub.name }}</span>
                 <StatusBadge :label="sub.source_type === 'url' ? '订阅链接' : '节点文本'" tone="neutral" size="xs" />
                 <span class="num-tabular text-xs text-nexus-muted">
                   {{ sub.region_count }} 区 · {{ sub.node_count }} 点 · {{ sub.healthy_node_count }} 健康
                 </span>
               </div>
-              <div class="flex flex-wrap items-center gap-x-3 text-xs text-nexus-muted">
+              <div class="flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-nexus-muted">
                 <span
                   v-if="sub.url_masked"
-                  class="truncate font-mono"
+                  class="max-w-full truncate font-mono"
                   :title="maskSensitive(sub.url_masked, ui.privacyMask)"
                 >
                   {{ maskSensitive(sub.url_masked, ui.privacyMask) }}
@@ -581,3 +582,20 @@ function runTestNode(node: ProxyNodeOut): void {
     />
   </div>
 </template>
+
+<style scoped>
+.subscription-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 31rem), 1fr)); }
+.subscription-card.is-selected {
+  border-color: rgb(var(--nexus-accent-rgb) / .55);
+  background: var(--nexus-accent-soft);
+}
+.subscription-card .num-tabular { font-family: var(--nexus-display); }
+@media (max-width: 27rem) {
+  .proxy-engine { column-gap: .35rem; }
+  .proxy-actions > button { min-width: 0; padding-inline: .375rem; }
+}
+@media (min-width: 40rem) and (max-width: 55rem) {
+  .proxy-actions { width: 100%; }
+  .proxy-actions > button { flex: 1 1 auto; }
+}
+</style>

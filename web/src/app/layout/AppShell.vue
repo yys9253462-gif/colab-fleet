@@ -31,7 +31,7 @@ import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import BrandMark from "@/shared/components/BrandMark.vue";
 import NavigationMenu from "./NavigationMenu.vue";
-import { mobilePrimaryNav, navGroups, shortcutRoutes } from "./navigation";
+import { mobilePrimaryNav, navGroups, overviewItem, shortcutRoutes } from "./navigation";
 import FontScaleControl from "@/shared/components/FontScaleControl.vue";
 import MobileNavigationDrawer from "./MobileNavigationDrawer.vue";
 import ShellDialogs from "./ShellDialogs.vue";
@@ -192,6 +192,9 @@ const shortVersion = computed(() => {
 });
 
 const currentGroup = computed(() => navGroups.find(group => group.items.some(item => item.to === route.path))?.title);
+const pageIcon = computed(() => route.path === overviewItem.to
+  ? overviewItem.icon
+  : navGroups.flatMap(group => group.items).find(item => item.to === route.path)?.icon);
 const currentTitle = computed(() => String(route.meta.title || ui.siteTitle));
 
 const isOverflowMobilePage = computed(() => !mobilePrimaryNav.some((item) => item.to === route.path));
@@ -328,7 +331,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="flex min-h-[100dvh] bg-nexus-bg text-nexus-text">
+  <div class="console-shell flex min-h-[100dvh] bg-nexus-bg text-nexus-text">
     <!-- 键盘无障碍直达主内容跳链（仅键盘 Tab 聚焦时浮现） -->
     <a
       href="#main-content"
@@ -344,13 +347,13 @@ onBeforeUnmount(() => {
       <div class="sticky top-0 flex h-[100dvh] flex-col">
         <!-- 品牌与侧栏开关 -->
         <div
-          class="flex h-[68px] shrink-0 items-center border-b border-nexus-border"
+          class="rail-brand flex h-[72px] shrink-0 items-center border-b border-nexus-border"
           :class="sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4'"
         >
           <div class="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
-              class="size-9 shrink-0 rounded-xl transition hover:brightness-110"
+              class="rail-logo size-10 shrink-0 rounded-xl transition hover:brightness-110"
               :title="sidebarCollapsed ? '展开侧边栏' : '返回总览'"
               @click="sidebarCollapsed ? toggleSidebar() : router.push('/dashboard')"
             >
@@ -359,7 +362,7 @@ onBeforeUnmount(() => {
             <button
               v-if="!sidebarCollapsed"
               type="button"
-              class="truncate text-[17px] font-semibold tracking-wide text-nexus-text transition hover:text-nexus-accent"
+              class="truncate text-[18px] font-semibold tracking-wide text-nexus-text transition hover:text-nexus-accent"
               @click="router.push('/dashboard')"
             >
               {{ ui.siteTitle }}
@@ -386,7 +389,7 @@ onBeforeUnmount(() => {
         />
 
         <!-- 运行模式、当前版本和更新入口 -->
-        <div class="shrink-0 border-t border-nexus-border px-3.5 py-3">
+        <div class="rail-footer shrink-0 border-nexus-border" :class="sidebarCollapsed ? 'p-2' : 'mx-3 mb-3 rounded-2xl border p-2.5'">
           <div v-if="sidebarCollapsed" class="flex flex-col items-center gap-2">
             <button
               type="button"
@@ -474,7 +477,7 @@ onBeforeUnmount(() => {
     />
 
     <!-- 主内容区 -->
-    <div class="flex min-w-0 flex-1 flex-col">
+    <div class="workspace flex min-w-0 flex-1 flex-col">
       <!-- 当前页、余额与全局工具 -->
       <header class="app-topbar sticky top-0 z-30 border-b border-nexus-border bg-nexus-glass backdrop-blur-xl">
         <!-- 跨国路由切页顶部柔和极光进度细条（彻底消灭分包加载期静默黑屏错觉） -->
@@ -485,7 +488,7 @@ onBeforeUnmount(() => {
         >
           <div class="nexus-route-bar h-full w-2/5 rounded-full bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 shadow-[0_0_10px_rgba(59,130,246,0.65)]" />
         </div>
-        <div class="mx-auto flex min-h-[60px] max-w-[1540px] flex-nowrap items-center justify-between gap-1.5 px-2.5 sm:gap-2 sm:px-5 lg:min-h-[68px] lg:px-7">
+        <div class="mx-auto flex min-h-[60px] max-w-[1540px] flex-nowrap items-center justify-between gap-1.5 px-2.5 sm:gap-2 sm:px-5 lg:min-h-[72px] lg:px-7">
           <div class="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
@@ -502,10 +505,13 @@ onBeforeUnmount(() => {
               class="h-2 w-2 shrink-0 rounded-full sm:hidden animate-pulse-dot"
               :class="currentMode === 'live' ? 'bg-emerald-500' : 'bg-amber-500'"
             />
-            <span v-if="currentGroup" aria-hidden="true" class="hidden shrink-0 items-center gap-3 text-sm text-nexus-muted min-[1320px]:inline-flex">
+            <span v-if="pageIcon" aria-hidden="true" class="section-mark hidden size-9 shrink-0 items-center justify-center rounded-xl text-nexus-accent lg:inline-flex">
+              <component :is="pageIcon" class="size-[19px]" />
+            </span>
+            <span v-if="currentGroup" aria-hidden="true" class="hidden shrink-0 items-center gap-2.5 text-sm text-nexus-muted min-[1380px]:inline-flex">
               {{ currentGroup }} <span class="text-nexus-muted/60">/</span>
             </span>
-            <h1 class="min-w-0 truncate whitespace-nowrap text-[16px] font-semibold tracking-tight text-nexus-text sm:text-[19px]">
+            <h1 class="min-w-0 truncate whitespace-nowrap text-[16px] font-semibold tracking-tight text-nexus-text sm:text-[20px]">
               {{ currentTitle }}
             </h1>
             <RouterLink v-if="updateAvailable && (route.path !== '/settings' || route.query.tab)"
@@ -520,7 +526,7 @@ onBeforeUnmount(() => {
             <!-- 1. 全局余额紧凑胶囊（定宽防冷加载数字变更横跳） -->
             <button
               type="button"
-              class="hidden h-9 items-center gap-2 rounded-lg px-2 text-sm hover:bg-nexus-elevated md:inline-flex"
+              class="balance-link hidden h-9 items-center gap-2 rounded-lg px-2 text-sm hover:bg-nexus-elevated md:inline-flex"
               :title="unavailableBalanceLabel ? `账号余额${unavailableBalanceLabel}（点击查看账号）` : `账号总余额：${totalCuBalance.toFixed(1)} 计算单元（点击查看账号）`"
               @click="router.push('/accounts')"
             >
@@ -533,7 +539,7 @@ onBeforeUnmount(() => {
             <!-- 2. 在线显卡绿点胶囊（定宽防节点数加载横跳） -->
             <button
               type="button"
-              class="hidden h-9 items-center gap-1.5 rounded-lg px-2 text-sm hover:bg-nexus-elevated md:inline-flex"
+              class="node-link hidden h-9 items-center gap-1.5 rounded-lg px-2 text-sm hover:bg-nexus-elevated md:inline-flex"
               :title="`当前在线及热池显卡：${activeNodesCount} 台（点击查看显卡池）`"
               @click="router.push('/gpu-pool')"
             >
@@ -548,7 +554,7 @@ onBeforeUnmount(() => {
             <!-- 3. 紧凑跨平台命令面板搜索框 -->
             <button
               type="button"
-              class="inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-[9px] px-2 text-xs text-nexus-muted transition hover:border-nexus-border-strong hover:text-nexus-text sm:h-9 sm:min-w-0 sm:border sm:border-nexus-border sm:bg-nexus-bg sm:px-2.5 xl:w-44"
+              class="quick-find inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-[9px] px-2 text-xs text-nexus-muted transition hover:border-nexus-border-strong hover:text-nexus-text sm:h-9 sm:min-w-0 sm:border sm:border-nexus-border sm:bg-nexus-bg sm:px-2.5 xl:w-44"
               :title="`打开全局超级指令面板（${cmdShortcutLabel}）`"
               aria-label="快捷跳转"
               @click="ui.openCommandPalette()"
@@ -581,10 +587,10 @@ onBeforeUnmount(() => {
               </span>
             </button>
 
-            <span aria-hidden="true" class="mx-0.5 hidden h-4 w-px bg-nexus-border sm:inline-block" />
+            <span aria-hidden="true" class="mx-1 hidden h-5 w-px bg-nexus-border sm:inline-block" />
 
             <!-- 5. 轻图标操作组（手机端精简保留隐私与主题两钮，为标题留足 180px+） -->
-            <div class="flex items-center sm:gap-1">
+            <div class="utility-bar flex items-center sm:gap-1">
               <div class="hidden sm:block">
                 <FontScaleControl />
               </div>
@@ -783,9 +789,55 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.app-topbar { box-shadow: 0 1px 3px rgb(29 51 94 / .02); }
+.workspace {
+  background: radial-gradient(ellipse 84% 470px at 58% -185px, rgb(var(--nexus-accent-rgb) / .085), transparent);
+}
+.rail-brand { position: relative; isolation: isolate; }
+.rail-brand::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  content: "";
+  background: radial-gradient(ellipse 108px 66px at 55% -10%, transparent 96%, rgb(134 186 255 / .13) 97%, transparent 98%),
+              radial-gradient(ellipse 125px 78px at 55% -10%, transparent 96%, rgb(134 186 255 / .10) 97%, transparent 98%);
+  mask-image: linear-gradient(90deg,transparent 28%, black);
+}
+.rail-logo { filter: drop-shadow(0 3px 9px rgb(25 105 255 / .28)); }
+.rail-footer {
+  background-color: rgb(142 184 239 / .06);
+  box-shadow: inset 0 1px 0 rgb(233 246 255 / .045);
+}
+.rail-footer > div:first-child > button:first-child span:first-child { box-shadow: 0 0 0 4px rgb(148 186 246 / .09); }
+.rail-footer :deep(a) { padding-left: 6px; }
+.app-topbar { box-shadow: 0 1px 6px rgb(18 45 84 / .025); }
+.section-mark {
+  background: var(--nexus-accent-soft);
+  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .07);
+}
+@media (min-width: 768px) {
+  .quick-find { box-shadow: inset 0 1px 3px rgb(31 55 92 / .025); }
+  .quick-find:hover { background: var(--nexus-surface); border-color: var(--nexus-accent); }
+  .quick-find kbd { box-shadow: 0 1px 1px rgb(8 23 53 / .12); }
+  .node-link { margin-inline-start: -.25rem; }
+  .node-link > span:first-child { box-shadow: 0 0 0 4px rgb(16 185 129 / .10); }
+  .balance-link, .node-link { transition: background-color var(--nexus-speed); }
+  .balance-link .nexus-display, .node-link .nexus-display { font-size: calc(1rem * var(--nexus-font-scale)); }
+}
+@media (min-width: 1024px) and (max-width: 1279px) {
+  .app-tools { gap: 3px; }
+  .utility-bar { gap: 0; }
+}
+@media (min-width: 640px) and (max-width: 767px) {
+  .app-tools { gap: 2px; }
+}
+@media (max-width: 767px) {
+  .app-tabbar { border-radius: 17px 17px 0 0; }
+}
+.app-tabbar a[aria-current="page"] > span:nth-child(2) { box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .09); }
+.utility-bar > button { border-radius: var(--nexus-control-radius); }
 .app-tools > div > button > svg { width: 17px; height: 17px; }
-.app-tabbar { box-shadow: 0 -4px 20px rgb(17 39 80 / .05); }
+.app-tabbar { box-shadow: 0 -7px 26px rgb(17 39 80 / .075); }
 .app-tabbar svg { width: 19px; height: 19px; }
 @media (max-width: 639px) {
   .app-topbar > div > div:first-child { gap: 6px; }

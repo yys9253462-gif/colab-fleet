@@ -101,7 +101,7 @@ const saveGatewayMutation = useMutation({
 
 <template>
   <section class="nexus-card space-y-4 rounded-2xl p-5">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
         <Network class="h-4 w-4 text-sky-600 dark:text-sky-400" />
         <h3 class="text-sm font-semibold text-nexus-text">统一网关路由策略与熔断参数</h3>
@@ -138,29 +138,30 @@ const saveGatewayMutation = useMutation({
         v-for="opt in ROUTING_OPTIONS"
         :key="opt.key"
         type="button"
-        class="flex flex-col items-start rounded-xl border p-3 text-left transition"
+        :aria-pressed="routingStrategy === opt.key"
+        class="flex min-w-0 flex-col items-start rounded-xl border p-3.5 text-left transition"
         :class="
           routingStrategy === opt.key
-            ? 'border-sky-500/60 bg-sky-500/10 ring-1 ring-sky-500/25'
+            ? 'border-nexus-accent bg-nexus-accent-soft'
             : 'border-nexus-border bg-nexus-elevated/45 hover:border-sky-500/35'
         "
         @click="routingStrategy = opt.key"
       >
         <div class="flex w-full items-center justify-between gap-2">
-          <span class="text-xs font-semibold text-nexus-text">{{ opt.name }}</span>
+          <span class="text-sm font-semibold text-nexus-text">{{ opt.name }}</span>
           <CheckCircle2
             v-if="routingStrategy === opt.key"
             class="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400"
           />
         </div>
-        <p class="mt-1 text-[11px] leading-relaxed text-nexus-muted">
+        <p class="mt-1.5 text-xs leading-relaxed text-nexus-secondary">
           {{ opt.desc }}
         </p>
       </button>
     </div>
 
     <!-- 熔断与超时数值参数（与后端 1~50 / 5~3600s 校验范围 100% 对齐） -->
-    <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+    <div class="grid grid-cols-2 gap-3 border-t border-nexus-border pt-4 lg:grid-cols-4 [&>div]:flex [&>div]:min-w-0 [&>div]:flex-col [&>div]:justify-between">
       <div>
         <label class="mb-1 block text-xs text-nexus-muted">连续失败熔断阈值（1~50 次）</label>
         <input

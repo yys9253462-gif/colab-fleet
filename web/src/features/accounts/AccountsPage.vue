@@ -430,7 +430,7 @@ function viewNodesForAccount(acc: AccountOut): void {
             {{ isSimulationMode ? "演练模式支持手动建档。接入真实账号前，请先切换到真实云端。" : "通过官方 Colab 命令行授权，统一管理抢卡、保活与释放。" }}
           </p>
         </div>
-        <div class="grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+        <div class="account-actions grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
           <button
             type="button"
             :disabled="syncAllMutation.isPending.value"
@@ -522,3 +522,10 @@ function viewNodesForAccount(acc: AccountOut): void {
     />
   </div>
 </template>
+
+<style scoped>
+@media (max-width: 27rem) {
+  .account-actions > button { padding-inline: .25rem; gap: .25rem; text-wrap: balance; }
+  .account-actions > button > svg { display: none; }
+}
+</style>

@@ -587,7 +587,7 @@ function refreshAll(): void {
       @retry="accountsQuery.refetch()"
     />
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-      <div class="relative min-w-0 w-full sm:w-80">
+      <div class="relative min-w-0 w-full sm:max-w-md sm:flex-1">
         <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
         <input
           ref="searchInputRef"
@@ -608,7 +608,7 @@ function refreshAll(): void {
           <X class="h-3.5 w-3.5" />
         </button>
       </div>
-      <div class="flex w-full flex-wrap items-center justify-between gap-1.5 sm:w-auto sm:justify-end sm:gap-2">
+      <div class="deployment-tools flex w-full flex-wrap items-center justify-between gap-1.5 sm:w-auto sm:justify-end sm:gap-2">
         <div class="flex items-center gap-1.5">
           <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="refreshAll">
             <RefreshCw class="h-3.5 w-3.5" :class="depsQuery.isFetching.value ? 'animate-spin' : ''" />
@@ -632,7 +632,7 @@ function refreshAll(): void {
     </div>
 
     <!-- 移动端紧凑汇总条（大幅释放首屏空间，让首张运行中模型卡直接入屏） -->
-    <div class="nexus-card space-y-2 p-3 text-xs md:hidden">
+    <div class="mobile-deployment-stats nexus-card space-y-2 rounded-2xl p-3 text-xs md:hidden">
       <div class="grid grid-cols-3 divide-x divide-nexus-border text-center">
         <div class="px-1 py-1">
           <div class="text-xs text-nexus-muted">在线模型</div>
@@ -659,7 +659,7 @@ function refreshAll(): void {
     </div>
 
     <!-- 平板与桌面三联指标卡 -->
-    <div class="hidden grid-cols-1 gap-4 md:grid md:grid-cols-3">
+    <div class="hidden gap-4 md:grid md:grid-cols-[1fr_1fr_1.4fr]">
       <MetricCard
         label="在线模型服务"
         :value="activeDeployments.length"
@@ -674,7 +674,7 @@ function refreshAll(): void {
           <span class="inline-flex items-center gap-1.5"><Link2 class="h-3.5 w-3.5 text-nexus-accent" />统一网关基址</span>
           <CopyButton :text="defaultGatewayBaseUrl" toast-target="统一网关基址" size="xs" />
         </div>
-        <div class="mt-2 break-all font-mono text-sm font-semibold text-nexus-text" :title="defaultGatewayBaseUrl">
+        <div class="mt-2 break-all rounded-lg border border-nexus-border bg-nexus-bg px-2.5 py-2 font-mono text-xs font-medium text-nexus-text" :title="defaultGatewayBaseUrl">
           {{ defaultGatewayBaseUrl }}
         </div>
         <div class="mt-1.5 text-xs text-nexus-muted">兼容 OpenAI、Cherry Studio、ChatBox 和 Cursor</div>
@@ -716,7 +716,7 @@ function refreshAll(): void {
           ]"
           @click="statusFilter = tab.k as 'active' | 'failed' | 'ended' | 'all'"
         >
-          {{ tab.l }} <span class="num-tabular ml-1">{{ tab.c }}</span>
+          {{ tab.l }} <span class="nexus-display ml-1 inline-block min-w-5 rounded-md bg-nexus-elevated px-1 text-xs">{{ tab.c }}</span>
         </button>
       </div>
 
@@ -876,3 +876,13 @@ function refreshAll(): void {
     />
   </div>
 </template>
+
+<style scoped>
+[aria-label="部署状态"] button[aria-pressed="true"] { font-weight: 650; }
+[aria-label="部署状态"] button[aria-pressed="true"] span { background: var(--nexus-accent-soft); }
+.mobile-deployment-stats .num-tabular { font-family: var(--nexus-display); }
+@media (max-width: 639px) {
+  .deployment-tools > div { display: contents; }
+  .deployment-tools button { flex: 1 1 auto; padding-inline: .4rem; }
+}
+</style>

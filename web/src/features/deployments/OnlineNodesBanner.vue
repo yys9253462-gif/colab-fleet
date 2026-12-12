@@ -54,11 +54,11 @@ function vramBarTone(pct: number): string {
       </span>
       <span class="hidden text-[11px] text-nexus-muted sm:inline">同卡模型合并显示，部署时优先选择空闲卡</span>
     </div>
-    <div class="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
+    <div class="node-grid grid gap-3">
       <div
         v-for="item in items"
         :key="item.node.id"
-        class="grid min-w-0 items-center gap-2 rounded-lg bg-nexus-elevated/60 px-3 py-2.5 sm:grid-cols-[minmax(0,1fr)_auto]"
+        class="node-summary grid min-w-0 items-center gap-3 rounded-xl border border-nexus-border bg-nexus-bg px-3.5 py-3"
       >
         <div class="min-w-0 space-y-1.5">
           <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -70,12 +70,12 @@ function vramBarTone(pct: number): string {
               {{ nodeSourceShortLabel(item.node) }}
             </span>
             <span class="truncate font-semibold text-nexus-text" :title="item.node.name">{{ item.node.name }}</span>
-            <span class="whitespace-nowrap num-tabular ml-auto text-xs text-nexus-secondary">
+            <span class="nexus-display ml-auto text-sm font-semibold text-nexus-secondary">
               {{ item.usedGb.toFixed(1) }} / {{ item.totalGb.toFixed(1) }} GB
               <template v-if="item.tempC"> · {{ item.tempC }}°C</template>
             </span>
           </div>
-          <div class="h-1 w-full overflow-hidden rounded-full bg-nexus-border">
+          <div class="h-1.5 w-full overflow-hidden rounded-full bg-nexus-border">
             <div
               class="h-full rounded-full transition-all duration-300"
               :class="vramBarTone(vramPct(item))"
@@ -130,3 +130,12 @@ function vramBarTone(pct: number): string {
     </div>
   </div>
 </template>
+
+<style scoped>
+.node-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 29rem), 1fr)); }
+.node-summary { grid-template-columns: minmax(0, 1fr) auto; container-type: inline-size; }
+@container (max-width: 28rem) {
+  .node-summary > div { grid-column: 1/-1; }
+  .node-summary > div:last-child { justify-content: space-between; }
+}
+</style>

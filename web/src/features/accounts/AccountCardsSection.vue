@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 多账号保险库卡片网格子组件（搜索/状态快筛/余额临期排序、余额进度条、多档显卡续航速览与单号解冷）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { Clock3, Cpu, KeyRound, Pencil, RefreshCw, RotateCcw, Search, Trash2, X, Zap } from "lucide-vue-next";
+import { Clock3, Cpu, KeyRound, Pencil, RefreshCw, RotateCcw, Search, Trash2, UserRound, X, Zap } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
@@ -220,7 +220,7 @@ function formatRunwayHours(cu: number, rate: number): string {
       <!-- 多账号轻量搜索、状态快筛与排序栏（账号数 >= 4 或存在筛选项时自动浮现，解决 25+ 账号翻找慢） -->
       <div
         v-if="accounts.length >= 4 || hasActiveFilter"
-        class="flex min-w-0 flex-wrap items-center justify-between gap-2.5 text-xs"
+        class="nexus-card resource-toolbar flex min-w-0 flex-wrap items-center justify-between gap-2.5 p-3 text-xs"
       >
         <div class="relative min-w-0 flex-[1_1_14rem] sm:max-w-xs">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
@@ -294,15 +294,16 @@ function formatRunwayHours(cu: number, rate: number): string {
         @primary="resetFilters"
       />
 
-      <div v-else class="grid gap-4 min-[1110px]:grid-cols-2">
+      <div v-else class="resource-grid">
         <div
           v-for="acc in filteredAccounts"
           :key="acc.id"
-          class="nexus-card-hover resource-item flex min-w-0 flex-col justify-between gap-4 p-4 sm:p-5"
+          class="nexus-card-hover resource-item account-card flex min-w-0 flex-col justify-between gap-4 p-4 sm:p-5"
         >
           <div class="space-y-4">
-            <div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
-              <div class="min-w-0 flex-[1_1_15rem]">
+            <div class="account-header">
+              <div class="account-symbol" aria-hidden="true"><UserRound class="h-5 w-5" /></div>
+              <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="truncate text-base font-semibold text-nexus-text">{{ displayAlias(acc.alias) }}</span>
                   <StatusBadge
@@ -334,9 +335,9 @@ function formatRunwayHours(cu: number, rate: number): string {
                   </span>
                 </div>
               </div>
-              <div class="flex max-w-full flex-auto flex-wrap items-baseline justify-between gap-x-2 text-right num-tabular sm:flex-none sm:flex-col sm:items-end">
+              <div class="account-credit num-tabular">
                 <div
-                  class="break-words font-semibold tracking-tight text-nexus-text"
+                  class="nexus-display break-words font-semibold tracking-tight text-nexus-text"
                   :class="acc.cu_balance_reported === false ? 'text-sm' : 'text-xl'"
                 >
                   <template v-if="acc.cu_balance_reported !== false">{{ formatCu(acc.cu_balance, 1) }}</template>
@@ -371,7 +372,7 @@ function formatRunwayHours(cu: number, rate: number): string {
                   <span v-if="acc.recommended_gpu"> · 推荐 {{ acc.recommended_gpu }}</span>
                 </span>
               </div>
-              <div class="h-1.5 w-full overflow-hidden rounded-full bg-nexus-elevated">
+              <div class="h-1 w-full overflow-hidden rounded-full bg-nexus-elevated" aria-hidden="true">
                 <div
                   class="h-full rounded-full transition-[width] duration-300"
                   :class="balanceBarTone(acc.cu_balance)"
@@ -381,8 +382,9 @@ function formatRunwayHours(cu: number, rate: number): string {
               <!-- 多档主力显卡预计续航微型速览（可点击携该账号+目标卡型一键直达抢卡） -->
               <div
                 v-if="acc.cu_balance > 0"
-                class="grid gap-1 rounded-xl bg-nexus-elevated/65 p-1.5 text-center"
-                :class="resolveRunwayTiersForAccount(acc).length >= 5 ? 'grid-cols-3 sm:grid-cols-5' : 'grid-cols-4'"
+                class="account-tiers grid gap-1 rounded-xl bg-nexus-elevated/65 p-1.5 text-center"
+                :class="{ 'has-five': resolveRunwayTiersForAccount(acc).length >= 5 }"
+                role="group" aria-label="各显卡档位预计可用时长"
               >
                 <button
                   v-for="tier in resolveRunwayTiersForAccount(acc)"
@@ -400,7 +402,7 @@ function formatRunwayHours(cu: number, rate: number): string {
                   >
                     {{ tier.label }}
                   </div>
-                  <div class="num-tabular text-sm font-semibold">
+                  <div class="nexus-display num-tabular text-base font-semibold">
                     {{ formatRunwayHours(acc.cu_balance, tier.rate) }}
                   </div>
                 </button>
@@ -480,3 +482,39 @@ function formatRunwayHours(cu: number, rate: number): string {
 </template>
 
 <style scoped src="./resourceControls.css"></style>
+<style scoped>
+.account-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
+  align-items: start;
+  gap: .75rem;
+}
+.account-symbol {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  width: 2.625rem;
+  height: 2.625rem;
+  color: var(--nexus-accent);
+  background: var(--nexus-accent-soft);
+}
+.account-credit { text-align: end; overflow-wrap: anywhere; }
+.account-tiers { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.account-tiers.has-five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.account-tiers button { padding-block: .5rem; overflow-wrap: anywhere; }
+@container (max-width: 26rem) {
+  .account-header { grid-template-columns: auto minmax(0, 1fr); }
+  .account-credit {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: .5rem;
+    flex-wrap: wrap;
+  }
+  .account-tiers.has-five { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 19rem) {
+  .account-tiers:not(.has-five) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+</style>

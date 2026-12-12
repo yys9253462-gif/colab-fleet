@@ -351,6 +351,15 @@ function goStep(route: string, order: number): void {
 <style scoped>
 .guide { container: guide / inline-size; }
 .guide-heading {
+  background: linear-gradient(108deg, rgb(var(--nexus-accent-rgb) / .055), transparent 65%);
+}
+.step-link { font-weight: 550; }
+.step-note { text-wrap: pretty; }
+@media (prefers-reduced-motion: no-preference) {
+  .step-link svg { transition: transform .2s var(--nexus-ease); }
+  .step-link:hover svg { transform: translateX(2px); }
+}
+.guide-heading {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: .5rem;
@@ -385,7 +394,8 @@ function goStep(route: string, order: number): void {
   background: var(--nexus-surface);
 }
 .step[aria-current] {
-  background: linear-gradient(var(--nexus-accent-soft), var(--nexus-accent-soft)), var(--nexus-surface);
+  background: linear-gradient(110deg, var(--nexus-accent-soft), transparent), var(--nexus-surface);
+  box-shadow: inset 0 3px 0 var(--nexus-accent);
 }
 .step[aria-current] .step-toggle, .step-toggle:enabled:hover { color: var(--nexus-accent); }
 .step-toggle { grid-area: name; }

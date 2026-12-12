@@ -40,30 +40,30 @@ function moveGpuTier(id: string, delta: -1 | 1): void {
       <span class="text-xs text-nexus-muted">点击勾选 · 可下方调序</span>
     </div>
 
-    <div class="grid grid-cols-2 gap-2.5">
+    <div class="gpu-priorities grid grid-cols-2 gap-2.5">
       <button
         v-for="tier in GPU_TIERS"
         :key="tier.id"
         type="button"
         :aria-pressed="gpuTierIndex(tier.id) >= 0"
-        class="group relative flex min-w-0 flex-col items-start rounded-xl border px-2.5 py-2.5 text-left transition-colors sm:px-3"
+        class="gpu-priority group relative flex min-w-0 flex-col items-start justify-between gap-2 rounded-xl border p-3 text-left transition-colors"
         :class="
           gpuTierIndex(tier.id) >= 0
-            ? 'border-nexus-accent bg-nexus-accent-soft'
+            ? 'border-nexus-accent/70 bg-nexus-accent-soft'
             : 'border-nexus-border bg-nexus-surface hover:border-nexus-accent/50 hover:bg-nexus-elevated/40'
         "
         @click="toggleGpuTier(tier.id)"
       >
         <div class="flex w-full flex-wrap items-center justify-between gap-1">
           <span
-            class="min-w-0 break-words text-sm font-semibold [overflow-wrap:anywhere]"
+            class="nexus-display min-w-0 break-words text-base font-semibold [overflow-wrap:anywhere]"
             :class="gpuTierIndex(tier.id) >= 0 ? 'text-nexus-accent' : 'text-nexus-text'"
           >
             {{ tier.shortName }}
           </span>
           <span
             v-if="gpuTierIndex(tier.id) >= 0"
-            class="num-tabular inline-flex h-5 min-w-6 items-center justify-center rounded-md bg-nexus-accent px-1.5 text-xs font-bold text-white dark:text-slate-950"
+            class="priority-rank nexus-display inline-flex h-5 min-w-6 items-center justify-center rounded-md px-1.5 text-xs font-semibold"
           >
             #{{ gpuTierIndex(tier.id) + 1 }}
           </span>
@@ -74,17 +74,17 @@ function moveGpuTier(id: string, delta: -1 | 1): void {
             {{ tier.badge }}
           </span>
         </div>
-        <span class="num-tabular mt-1 text-xs text-nexus-muted">显存 {{ tier.vram }}</span>
+        <span class="num-tabular text-xs text-nexus-secondary">显存 {{ tier.vram }}</span>
       </button>
     </div>
 
     <!-- 选中顺序微调条 -->
-    <div v-if="gpuPriority.length > 0" class="grid grid-cols-1 gap-1 rounded-xl bg-nexus-elevated/65 p-2">
+    <div v-if="gpuPriority.length > 0" class="grid grid-cols-1 gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/50 p-2">
       <span class="pl-1 text-xs font-medium text-nexus-muted">顺序：</span>
       <div
         v-for="(tid, idx) in gpuPriority"
         :key="tid"
-        class="num-tabular flex min-w-0 flex-wrap items-center rounded-lg bg-nexus-surface pl-2 text-xs text-nexus-text"
+        class="num-tabular flex min-w-0 flex-wrap items-center rounded-lg border border-nexus-border bg-nexus-surface pl-2 text-xs text-nexus-text"
       >
         <span class="mr-2 font-semibold text-nexus-accent">#{{ idx + 1 }}</span>
         <span class="mr-auto min-w-0 break-words font-medium">{{ tid }}</span>
@@ -148,3 +148,16 @@ function moveGpuTier(id: string, delta: -1 | 1): void {
     <p v-if="numericInputError" role="alert" class="text-xs text-rose-600 dark:text-rose-400">{{ numericInputError }}</p>
   </div>
 </template>
+
+<style scoped>
+.priority-rank { background: var(--nexus-primary); color: white; }
+.gpu-priority[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .14);
+}
+@container (min-width: 35rem) {
+  .gpu-priorities { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 23rem) {
+  .gpu-priority { padding: .625rem; gap: .25rem; }
+}
+</style>

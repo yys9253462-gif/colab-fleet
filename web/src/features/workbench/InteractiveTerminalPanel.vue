@@ -592,10 +592,10 @@ const statusMeta = computed(() => {
 </script>
 
 <template>
-  <div class="relative flex flex-col overflow-hidden rounded-2xl border border-nexus-border bg-nexus-surface">
+  <div class="interactive-console nexus-card relative flex min-w-0 flex-col overflow-hidden">
     <!-- 顶部终端工具条 -->
     <div
-      class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border bg-nexus-elevated/60 px-4 py-3"
+      class="console-tools flex flex-wrap items-center justify-between gap-3 border-b border-nexus-border px-4 py-3"
     >
       <div class="flex min-w-0 items-center gap-2">
         <Terminal class="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
@@ -629,6 +629,7 @@ const statusMeta = computed(() => {
                 ? 'bg-sky-500/15 font-semibold text-sky-600 dark:text-sky-300'
                 : 'text-nexus-muted hover:text-nexus-text'
             "
+            :aria-pressed="language === lang"
             @click="language = lang"
           >
             {{ lang === "bash" ? "脚本（bash）" : "脚本（python）" }}
@@ -811,10 +812,10 @@ const statusMeta = computed(() => {
     <div class="relative border-t border-slate-300/70 dark:border-slate-800">
       <div
         ref="scrollBoxRef"
-        class="h-[300px] space-y-2 overflow-y-auto bg-slate-950 p-4 font-mono text-xs leading-relaxed text-slate-200 xl:h-[380px]"
+        class="console-screen space-y-2 overflow-y-auto p-4 font-mono text-xs leading-relaxed text-slate-200"
         @scroll="handleTerminalScroll"
       >
-        <div v-if="lines.length === 0" class="text-slate-500">
+        <div v-if="lines.length === 0" class="max-w-prose text-sm leading-relaxed text-slate-300">
           {{
             isSshTarget
               ? "点击右上角「连接终端」，系统将通过自有主机安全加密通道建立实时交互会话；切换至「远程文件管理」时本终端保持不断开。"
@@ -860,7 +861,8 @@ const statusMeta = computed(() => {
         type="text"
         :disabled="connState !== 'connected'"
         placeholder="输入远端命令并回车发送（↑/↓ 翻历史 · Ctrl+R 反搜 · Ctrl+L 清屏）..."
-        class="min-w-0 flex-1 rounded-xl border border-nexus-border bg-nexus-bg px-3 py-2 font-mono text-xs text-nexus-text outline-none transition focus:border-sky-500 disabled:opacity-50"
+        class="nexus-input min-w-0 flex-1 bg-nexus-bg font-mono text-xs disabled:opacity-50"
+        spellcheck="false" autocapitalize="off"
         @keydown="handleInputKeydown"
       />
       <button
@@ -875,3 +877,18 @@ const statusMeta = computed(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.console-screen {
+  height: clamp(18rem, 43dvh, 32rem);
+  background: var(--console-bg);
+  scrollbar-color: #415673 var(--console-bg);
+}
+.console-tools > div { min-width: 0; }
+.console-tools button { min-height: var(--nexus-control-size); }
+@media (max-width: 639px), (pointer: coarse) {
+  .interactive-console button { min-height: 44px; min-width: 44px; }
+  .console-tools button[aria-pressed] { padding-inline: 6px; }
+  .console-tools > div:first-child { flex-wrap: wrap; }
+}
+</style>

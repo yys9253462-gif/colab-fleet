@@ -79,7 +79,7 @@ const trend = computed(() => {
 </script>
 
 <template>
-  <section aria-label="推理速度" class="rounded-xl border border-nexus-border bg-nexus-elevated/45 px-3 py-2.5 sm:flex sm:flex-wrap sm:items-center sm:gap-x-6">
+  <section aria-label="推理速度" class="rounded-xl border border-nexus-border bg-nexus-bg px-3.5 py-3 sm:flex sm:flex-wrap sm:items-center sm:gap-x-5 sm:gap-y-2">
     <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
       <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
         <Gauge aria-hidden="true" class="h-3.5 w-3.5 text-nexus-accent" />推理速度
@@ -91,7 +91,7 @@ const trend = computed(() => {
         <dt class="text-xs text-nexus-muted">{{ rate.name }}</dt>
         <dd class="whitespace-nowrap">
           <template v-if="rate.value !== null">
-            <strong class="num-tabular text-lg font-semibold text-nexus-text">{{ rate.value }}</strong>
+            <strong class="nexus-display text-lg font-semibold text-nexus-text">{{ rate.value }}</strong>
             <span class="ml-1 text-[11px] text-nexus-muted">token/s</span>
           </template>
           <span v-else class="text-nexus-muted" aria-label="暂无数据">—</span>
@@ -100,8 +100,9 @@ const trend = computed(() => {
     </dl>
     <figure v-if="trend" class="mt-2 flex items-center gap-2 text-[11px] text-nexus-muted sm:mt-0">
       <figcaption>生成趋势</figcaption>
-      <svg role="img" :aria-label="trend.label" viewBox="0 0 116 24" class="h-6 w-24 text-nexus-accent">
+      <svg role="img" :aria-label="trend.label" viewBox="0 0 116 24" class="h-7 w-32 text-nexus-accent">
         <title>{{ trend.label }} · {{ trend.timeRange }}</title>
+        <polygon :points="`2,24 ${trend.points} 114,24`" fill="currentColor" opacity=".09" />
         <polyline :points="trend.points" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </figure>

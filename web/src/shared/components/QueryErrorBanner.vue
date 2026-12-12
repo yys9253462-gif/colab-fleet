@@ -26,7 +26,7 @@ const emit = defineEmits<{
 <template>
   <div
     role="alert"
-    class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-200"
+    class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/25 bg-rose-500/5 px-4 py-3.5 text-xs text-rose-700 dark:text-rose-200"
   >
     <div class="flex min-w-0 items-start gap-2.5">
       <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
@@ -40,7 +40,7 @@ const emit = defineEmits<{
     <button
       type="button"
       :disabled="retrying"
-      class="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-rose-500/40 bg-nexus-surface px-3 py-1.5 text-xs font-medium text-rose-600 transition hover:bg-rose-500/15 disabled:opacity-50 dark:text-rose-300"
+      class="inline-flex shrink-0 items-center min-h-11 gap-1.5 rounded-lg border border-rose-500/25 sm:min-h-9 bg-nexus-surface px-3 py-1.5 text-xs font-medium text-rose-600 transition hover:bg-rose-500/15 disabled:opacity-50 dark:text-rose-300"
       @click="emit('retry')"
     >
       <RefreshCw class="h-3.5 w-3.5" :class="retrying ? 'animate-spin' : ''" />

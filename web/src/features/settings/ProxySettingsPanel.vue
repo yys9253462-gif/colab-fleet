@@ -10,7 +10,7 @@ const { query, proxyInput, clearProxy } = useSettingsDraft();
   <div class="space-y-4">
     <SettingsDraftForm title="默认出口代理">
       <div>
-        <div class="mb-1 flex items-center justify-between gap-2 text-xs">
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <label for="settings-proxy" class="text-nexus-muted">全局默认出口代理（留空则保持现值不变）</label>
           <button
             v-if="query.data.value?.has_default_proxy"
@@ -30,7 +30,7 @@ const { query, proxyInput, clearProxy } = useSettingsDraft();
         />
         <div
           v-if="query.data.value?.has_default_proxy"
-          class="mt-1 font-mono text-[11px] text-nexus-muted"
+          class="mt-2 break-all font-mono text-xs text-nexus-muted"
         >
           当前已加密托管：{{ query.data.value.default_proxy_masked }}
         </div>

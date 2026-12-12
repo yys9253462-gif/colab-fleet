@@ -19,7 +19,7 @@ const activeMigrateCommand = computed(() => {
 
 <template>
   <section class="nexus-card space-y-4 p-5">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
         <Database class="h-4 w-4 text-emerald-500" />
         <h3 class="text-sm font-semibold text-nexus-text">一代数据无损迁移指引</h3>

@@ -69,10 +69,10 @@ const vramBarClass = computed(() => {
 
 <template>
   <article
-    class="nexus-card-hover flex min-w-0 flex-col gap-2.5 p-4 text-xs"
+    class="recipe-card nexus-card-hover flex min-w-0 flex-col gap-3 rounded-2xl p-4 text-xs"
     :class="{ 'border-nexus-accent ring-1 ring-nexus-accent/30': compared }"
   >
-    <header class="flex items-start gap-2.5">
+    <header class="flex items-start gap-3">
       <ModelMark :kind="isAsrRecipe ? 'transcription' : recipe.category" class="h-10 w-10" />
       <div class="min-w-0 flex-1">
         <h3 :title="recipe.name" class="line-clamp-2 break-words text-base font-semibold leading-snug text-nexus-text">
@@ -109,7 +109,7 @@ const vramBarClass = computed(() => {
       </div>
     </header>
 
-    <div v-if="recipe.model_repo || recipe.params_b > 0" class="flex items-center gap-2 text-nexus-muted">
+    <div v-if="recipe.model_repo || recipe.params_b > 0" class="flex min-w-0 items-center gap-2 text-nexus-muted">
       <a
         v-if="recipe.model_repo"
         :href="safeHref(recipe.source_url) || `https://huggingface.co/${recipe.model_repo}`"
@@ -121,10 +121,10 @@ const vramBarClass = computed(() => {
         <span class="truncate">{{ recipe.model_repo }}</span>
         <ExternalLink class="h-3 w-3 shrink-0" />
       </a>
-      <span v-if="recipe.params_b > 0" class="num-tabular shrink-0 border-l border-nexus-border pl-2">{{ recipe.params_b }}B</span>
+      <span v-if="recipe.params_b > 0" class="nexus-display ml-auto shrink-0 rounded-md bg-nexus-elevated px-2 py-0.5 font-semibold text-nexus-secondary">{{ recipe.params_b }}B</span>
     </div>
 
-    <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-nexus-secondary">
+    <div class="model-tags flex flex-wrap items-center gap-1.5 font-medium text-nexus-secondary">
       <span class="text-nexus-muted">{{ displayCategoryLabel }}</span>
       <span v-if="isFlagship" title="同类模型中的旗舰推荐" class="inline-flex items-center gap-0.5 text-amber-700 dark:text-amber-300">
         <Sparkles class="h-3 w-3" />旗舰
@@ -150,10 +150,10 @@ const vramBarClass = computed(() => {
       </button>
     </div>
 
-    <p :title="recipe.description" class="line-clamp-2 break-words leading-relaxed text-nexus-muted">{{ recipe.description }}</p>
+    <p :title="recipe.description" class="line-clamp-2 break-words leading-relaxed text-nexus-secondary">{{ recipe.description }}</p>
 
-    <div class="mt-auto space-y-2 border-t border-nexus-border pt-2.5">
-      <dl class="num-tabular flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-nexus-muted">
+    <div class="mt-auto space-y-2.5">
+      <dl class="specs num-tabular text-nexus-muted">
         <div title="预计显存需求">
           <dt>显存</dt><dd>{{ recipe.estimated_vram_gb }} GB</dd>
         </div>
@@ -171,8 +171,11 @@ const vramBarClass = computed(() => {
         <span class="absolute inset-y-0 w-0.5 bg-rose-500/80" style="left: 92%" title="92% 安全显存红线" />
       </div>
       <div class="flex flex-wrap items-center justify-between gap-1.5">
-        <span class="truncate text-nexus-muted" :title="recipe.default_gpu">{{ recipe.default_gpu }}</span>
-        <StatusBadge :tone="fitTone" dot :label="fitLabel" size="xs" />
+        <span class="min-w-0 truncate text-nexus-secondary" :title="recipe.default_gpu">{{ recipe.default_gpu }}</span>
+        <span class="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+          <span v-if="vramPercent !== null" class="nexus-display text-nexus-muted" :title="`预计占参考卡显存的 ${vramPercent}%`">{{ vramPercent }}%</span>
+          <StatusBadge :tone="fitTone" dot :label="fitLabel" size="xs" />
+        </span>
       </div>
     </div>
 
@@ -184,10 +187,10 @@ const vramBarClass = computed(() => {
         <Trash2 class="h-3.5 w-3.5" />删除配方
       </button>
     </div>
-    <footer class="flex flex-wrap items-center gap-1.5">
+    <footer class="model-actions" :class="{ 'needs-gpu': fitLevel === 'blocked' }">
       <button
         type="button" title="导出脱敏配方模板（JSON）" aria-label="导出脱敏配方模板"
-        class="icon-action -ml-1.5 hover:text-nexus-accent" @click="emit('export', recipe)"
+        class="icon-action border border-nexus-border hover:text-nexus-accent" @click="emit('export', recipe)"
       >
         <Download class="h-4 w-4" />
       </button>
@@ -224,10 +227,45 @@ const vramBarClass = computed(() => {
 .icon-action {
   @apply inline-flex h-11 w-11 items-center justify-center rounded-md text-nexus-muted hover:bg-nexus-elevated sm:h-8 sm:w-8;
 }
-dl > div {
-  @apply inline-flex items-baseline gap-1.5;
+.recipe-card { container-type: inline-size; }
+.recipe-card h3 { overflow-wrap: anywhere; }
+.model-tags { font-size: calc(.75rem * var(--nexus-font-scale)); }
+.specs {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  padding: .65rem 0;
+  background: var(--nexus-bg);
+  border: 1px solid var(--nexus-border);
+  border-radius: .75rem;
 }
+.specs > div { padding-inline: clamp(.375rem, 3.4cqi, .875rem); }
+.specs > div + div { border-inline-start: 1px solid var(--nexus-border); }
+dt { font-size: calc(.75rem * var(--nexus-font-scale)); }
 dd {
-  @apply text-sm font-semibold text-nexus-text;
+  margin-top: .15rem;
+  font: 600 calc(.9375rem * var(--nexus-font-scale))/1.3 var(--nexus-display);
+  color: var(--nexus-text);
+  overflow-wrap: anywhere;
+}
+.model-actions {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr 1.55fr;
+  align-items: stretch;
+  gap: .4rem;
+  border-top: 1px solid var(--nexus-border);
+  padding-top: .8rem;
+}
+.model-actions button { min-width: 0; white-space: nowrap; }
+.model-actions .icon-action { height: auto; }
+.model-actions.needs-gpu { grid-template-columns: auto 1fr 1fr 1.4fr 1.15fr; }
+@container (max-width: 21rem) {
+  .model-actions > button:not(:first-child) { padding-inline: .25rem; }
+  .model-actions > button:nth-child(2) svg, .model-actions > button:nth-child(3) svg { display: none; }
+  .model-actions.needs-gpu { grid-template-columns: auto 1fr 1fr 1.55fr; }
+  .model-actions.needs-gpu > button:last-child { grid-column: 1/-1; }
+}
+@media (max-width: 639px) {
+  .model-tags button { min-height: 44px; }
 }
 </style>

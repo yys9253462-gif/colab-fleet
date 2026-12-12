@@ -252,7 +252,7 @@ const writeControlTools = computed(() => {
     <GatewayRoutingPanel />
 
     <section class="nexus-card space-y-4 rounded-2xl p-5">
-      <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
           <Bot class="h-4 w-4 text-indigo-500" />
           <h3 class="text-sm font-semibold text-nexus-text">

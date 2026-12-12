@@ -248,7 +248,7 @@ const restoreWarnings = computed(() => {
       <!-- 导出卡片 -->
       <section class="nexus-card flex flex-col justify-between space-y-4 p-5">
         <div class="space-y-3.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <Download class="h-4 w-4 text-blue-600 dark:text-blue-400" />
               <h3 class="text-sm font-semibold text-nexus-text">一键导出脱敏配置备份</h3>
@@ -257,7 +257,7 @@ const restoreWarnings = computed(() => {
           </div>
 
           <!-- 包含项 / 安全剔除项清晰对照清单 -->
-          <div class="grid gap-2.5 sm:grid-cols-2 text-[11px]">
+          <div class="grid gap-3 text-xs leading-relaxed sm:grid-cols-2">
             <div class="space-y-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/6 p-3">
               <div class="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300">
                 <ShieldCheck class="h-3.5 w-3.5 shrink-0" />
@@ -323,13 +323,13 @@ const restoreWarnings = computed(() => {
 
       <!-- 导入恢复卡片（支持拖拽 + 导入前实时摘要预览 + 导入后 4 格回执与告警提醒） -->
       <section
-        class="nexus-card space-y-3.5 p-5 transition-colors"
+        class="nexus-card min-w-0 space-y-3.5 p-5 transition-colors"
         :class="isDraggingFile ? 'border-sky-500 bg-sky-500/5 ring-2 ring-sky-500/25' : ''"
         @dragover.prevent="isDraggingFile = true"
         @dragleave.prevent="isDraggingFile = false"
         @drop.prevent="handleDropFile"
       >
-        <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <ArchiveRestore class="h-4 w-4 text-indigo-500" />
             <h3 class="text-sm font-semibold text-nexus-text">导入备份并原子恢复</h3>
@@ -370,7 +370,7 @@ const restoreWarnings = computed(() => {
             :value="importRawText"
             rows="4"
             placeholder="将 .json 脱敏备份文件拖入此处，或点击右上角选择文件 / 直接粘贴快照 JSON 内容..."
-            class="nexus-input border-0 bg-transparent p-3 font-mono text-[11px] focus:bg-transparent focus:ring-0"
+            class="nexus-input min-h-32 border-0 bg-transparent p-3 font-mono text-xs leading-relaxed focus:bg-transparent"
             @input="editImportText"
           />
           <div

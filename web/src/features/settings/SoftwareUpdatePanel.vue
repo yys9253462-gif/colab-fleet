@@ -89,7 +89,7 @@ function reloadPanel() {
 
 <template>
   <section id="software-updates" ref="section" tabindex="-1" class="nexus-card min-w-0 scroll-mt-16 space-y-4 p-4 text-xs sm:p-5" aria-labelledby="software-update-title">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="panel-heading flex flex-wrap items-center justify-between gap-3">
       <div class="flex min-w-0 items-center gap-2">
         <ArrowUpCircle class="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
         <h3 id="software-update-title" class="text-sm font-semibold text-nexus-text">软件更新</h3>
@@ -108,9 +108,9 @@ function reloadPanel() {
       </div>
     </div>
 
-    <dl class="grid grid-cols-2 gap-3 rounded-[10px] bg-nexus-elevated/60 px-4 py-3.5 sm:grid-cols-3">
-      <div><dt class="text-nexus-muted">当前版本</dt><dd class="nexus-display mt-1.5 break-all text-sm font-semibold text-nexus-text">{{ status?.current_version || auth.version || "读取中" }}</dd></div>
-      <div><dt class="text-nexus-muted">最新稳定版</dt><dd class="nexus-display mt-1.5 break-all text-sm font-semibold text-nexus-text">{{ status?.latest?.tag || "待获取" }}</dd></div>
+    <dl class="grid grid-cols-2 gap-4 rounded-xl border border-nexus-border bg-nexus-elevated/50 p-4 sm:grid-cols-3 sm:gap-6">
+      <div><dt class="text-nexus-muted">当前版本</dt><dd class="nexus-display mt-1.5 break-all text-base font-semibold text-nexus-text">{{ status?.current_version || auth.version || "读取中" }}</dd></div>
+      <div><dt class="text-nexus-muted">最新稳定版</dt><dd class="nexus-display mt-1.5 break-all text-base font-semibold text-nexus-text">{{ status?.latest?.tag || "待获取" }}</dd></div>
       <div class="col-span-2 sm:col-span-1"><dt class="text-nexus-muted">上次成功检查</dt><dd class="mt-1.5 text-sm text-nexus-text">{{ status?.checked_at ? formatDateTime(status.checked_at) : "暂无记录" }}</dd></div>
     </dl>
     <p class="text-nexus-muted">后台每 6 小时自动检查一次，安装更新需由管理员确认。</p>
@@ -140,7 +140,7 @@ function reloadPanel() {
           class="inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400">全部发行记录 <ExternalLink class="h-3 w-3" /></a>
       </div>
       <details v-for="(release, i) in releases" :key="release.tag" :open="i === 0 && status?.comparison === 'available'"
-        class="min-w-0 rounded-xl border border-nexus-border px-3 py-2.5">
+        class="min-w-0 rounded-xl border border-nexus-border px-3.5 py-3 transition-colors hover:border-nexus-border-strong">
         <summary class="cursor-pointer break-words text-nexus-text">
           <span class="font-semibold">{{ release.tag }}</span>
           <span v-if="release.title && release.title !== release.tag" class="ml-2">{{ release.title }}</span>

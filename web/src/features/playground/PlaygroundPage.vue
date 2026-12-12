@@ -547,13 +547,13 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 </script>
 
 <template>
-  <div class="space-y-3">
-    <div class="nexus-card px-3 pb-2.5 text-xs sm:px-4 sm:pb-3">
-      <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-1 gap-y-2 sm:gap-x-4 sm:gap-y-2.5">
+  <div class="space-y-4">
+    <div class="nexus-card playground-controls min-w-0 rounded-2xl px-3 pb-3 text-xs sm:px-4">
+      <div class="toolbar-grid grid items-center">
         <div
           role="tablist"
           aria-label="试验场五模态切换"
-          class="col-span-2 flex min-w-0 items-center justify-between gap-1 overflow-x-auto border-b border-nexus-border sm:col-span-1 sm:justify-start sm:gap-5 sm:border-0"
+          class="modality-tabs flex min-w-0 items-center gap-1 overflow-x-auto py-2 sm:gap-1.5"
         >
           <button
             v-for="(tab, tabIdx) in MODALITY_TABS"
@@ -562,11 +562,11 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
             role="tab"
             :aria-selected="activeTab === tab.key"
             :tabindex="activeTab === tab.key ? 0 : -1"
-            class="inline-flex min-h-11 shrink-0 items-center gap-1 whitespace-nowrap border-b-2 px-0.5 font-medium focus-visible:-outline-offset-2 sm:min-h-12 sm:gap-1.5 sm:text-sm"
+            class="inline-flex min-h-11 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 font-medium focus-visible:-outline-offset-2 sm:min-h-9 sm:gap-1.5 sm:px-3 sm:text-sm"
             :class="
               activeTab === tab.key
-                ? 'border-nexus-accent text-nexus-accent'
-                : 'border-transparent text-nexus-muted hover:text-nexus-text'
+                ? 'bg-nexus-accent-soft text-nexus-accent'
+                : 'text-nexus-secondary hover:bg-nexus-elevated hover:text-nexus-text'
             "
             @click="switchTab(tab.key)"
             @keydown="handleModalityTabKeydown($event, tabIdx)"
@@ -579,13 +579,13 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
             <span>{{ tab.label }}</span>
             <span
               v-if="countsByTab[tab.key] > 0"
-              class="num-tabular text-[11px] text-emerald-700 dark:text-emerald-300"
+              class="nexus-display rounded-md bg-emerald-500/10 px-1 text-xs text-emerald-800 dark:text-emerald-300"
             >
               {{ countsByTab[tab.key] }}
             </span>
           </button>
         </div>
-        <div class="col-span-2 flex min-w-0 items-center gap-2 sm:col-span-1 sm:max-w-2xl">
+        <div class="model-choice flex min-w-0 items-center gap-2 sm:gap-3">
           <span class="hidden shrink-0 font-medium text-nexus-secondary sm:inline">测试模型</span>
           <select
             v-if="onlineDeployments.length > 0 && !customModelMode"
@@ -665,7 +665,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
             {{ keyEditorOpen ? "收起" : "粘贴" }}
           </button>
         </div>
-        <div class="flex flex-wrap items-center justify-end gap-0.5 sm:col-start-2 sm:row-start-1 sm:gap-1.5">
+        <div class="gateway-actions flex flex-wrap items-center justify-end gap-0.5 sm:gap-1.5">
           <button
             type="button"
             :disabled="pingMutation.isPending.value"
@@ -883,6 +883,44 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 </template>
 
 <style scoped>
+.playground-controls { container-type: inline-size; }
+.toolbar-grid {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .7rem 1rem;
+}
+.modality-tabs, .gateway-actions { grid-row: 1; }
+.modality-tabs { grid-column: 1; }
+.gateway-actions { grid-column: 2; }
+.model-choice { grid-column: 1; }
+.modality-tabs button[aria-selected="true"] { font-weight: 650; }
+.model-choice input, .model-choice select { background-color: var(--nexus-bg); }
+.model-choice input:focus, .model-choice select:focus { background-color: var(--nexus-surface); }
+@container (min-width: 52rem) {
+  .toolbar-grid { row-gap: 0; }
+  .modality-tabs { padding-block: .7rem; }
+  .toolbar-grid > :nth-child(2), .toolbar-grid > :nth-child(3) { padding-top: .75rem; }
+  .toolbar-grid::after {
+    content: "";
+    grid-column: 1/-1;
+    grid-row: 1;
+    align-self: end;
+    border-bottom: 1px solid var(--nexus-border);
+  }
+}
+@container (max-width: 51.99rem) {
+  .toolbar-grid { column-gap: .5rem; row-gap: .5rem; }
+  .modality-tabs, .model-choice { grid-column: 1/-1; }
+  .modality-tabs { border-bottom: 1px solid var(--nexus-border); }
+  .modality-tabs button { flex-grow: 1; }
+  .gateway-actions { grid-row: 3; }
+}
+@container (max-width: 24rem) {
+  .modality-tabs button { padding-inline: .25rem; flex-shrink: 1; }
+  .modality-tabs button > svg { display: none; }
+  .toolbar-grid { grid-template-columns: minmax(0, 1fr) auto; }
+  .gateway-actions { gap: 0; }
+  .toolbar-grid > :nth-child(3) { gap: .25rem; }
+}
 .gateway-tool {
   @apply inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-md px-1 text-nexus-secondary hover:bg-nexus-elevated disabled:opacity-50 sm:min-h-9 sm:gap-1.5 sm:px-2.5;
 }

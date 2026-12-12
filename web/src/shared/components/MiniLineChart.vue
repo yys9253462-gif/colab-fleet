@@ -52,7 +52,7 @@ const props = withDefaults(
 const COLOR_MAP: Record<ChartTone, { start: string; end: string; fill: string; badge: string }> = {
   sky: {
     start: "var(--nexus-accent)",
-    end: "var(--nexus-accent)",
+    end: "var(--nexus-chart-end, #168cbf)",
     fill: "var(--nexus-accent)",
     badge: "text-nexus-accent"
   },
@@ -363,7 +363,7 @@ function handleChartKeydown(ev: KeyboardEvent): void {
             <span class="h-2 w-2 rounded-sm bg-amber-500" />
             峰值日
           </span>
-          <span>峰值 {{ formatVal(rawPeak) }}</span>
+          <span class="inline-flex items-center gap-1.5 font-medium"><i class="size-1.5 rounded-full" :style="{ background: palette.start }" />峰值 {{ formatVal(rawPeak) }}</span>
         </div>
       </div>
 
@@ -468,6 +468,10 @@ function handleChartKeydown(ev: KeyboardEvent): void {
                 stroke-linejoin="round"
               />
 
+              <g v-if="!activePoint && !allZero && coords.length" aria-hidden="true" pointer-events="none">
+                <circle :cx="coords.at(-1)?.x" :cy="coords.at(-1)?.y" r="7" :fill="palette.end" fill-opacity=".14" />
+                <circle :cx="coords.at(-1)?.x" :cy="coords.at(-1)?.y" r="3.8" :fill="palette.end" stroke="var(--nexus-card-bg)" stroke-width="1.6" />
+              </g>
               <!-- 悬停/锁定十字微光辅助线与发光焦点环 -->
               <g v-if="activePoint">
                 <line

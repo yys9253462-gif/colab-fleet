@@ -70,13 +70,13 @@ const hiddenCount = computed(() => Math.max(0, filteredTasks.value.length - visi
 function taskStatusMeta(task: RacerTaskOut): { label: string; tone: StatusTone; pulse: boolean; barClass: string } {
   const st = (task.status || "").toLowerCase();
   if (isActiveRacerTask(task)) {
-    return { label: st === "queued" ? "排队中" : "竞速中", tone: "info", pulse: true, barClass: "bg-blue-500" };
+    return { label: st === "queued" ? "排队中" : "竞速中", tone: "info", pulse: true, barClass: "bg-nexus-accent" };
   }
   if (isWonTask(task)) {
     return { label: "抢卡胜出", tone: "success", pulse: false, barClass: "bg-emerald-500" };
   }
   if (st === "stopped" || st === "cancelled") {
-    return { label: "已停止", tone: "neutral", pulse: false, barClass: "bg-slate-400/70" };
+    return { label: "已停止", tone: "neutral", pulse: false, barClass: "bg-nexus-muted/60" };
   }
   if (unconfirmedTasks.value.has(task.id)) {
     return { label: "待核对云端实例", tone: "warning", pulse: false, barClass: "bg-amber-500" };
@@ -98,7 +98,7 @@ function taskRounds(task: RacerTaskOut): number {
 
 <template>
   <section class="nexus-card p-4 sm:p-5">
-    <div class="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+    <div class="mb-3.5 flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-3.5">
       <div class="flex items-center gap-2">
         <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
           <History class="h-3.5 w-3.5" />

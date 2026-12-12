@@ -331,13 +331,13 @@ function refreshAll(): void {
   />
   <div v-if="recipesQuery.data.value || !recipesQuery.isError.value" class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <p v-if="recipesQuery.isLoading.value && recipes.length === 0" class="nexus-skeleton h-5 w-36" />
+      <p v-if="recipesQuery.isLoading.value && recipes.length === 0" class="nexus-skeleton h-6 w-36" />
       <p v-else class="hidden items-baseline gap-2 text-xs text-nexus-muted sm:flex" aria-live="polite">
-        <strong class="num-tabular text-lg font-semibold text-nexus-text">{{ filteredRecipes.length }}</strong>
+        <strong class="nexus-display text-2xl font-semibold text-nexus-text">{{ filteredRecipes.length }}</strong>
         款配方
         <span v-if="filteredRecipes.length !== recipes.length">共 {{ recipes.length }} 款</span>
       </p>
-      <div class="grid w-full grid-cols-3 items-center gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:gap-2">
+      <div class="recipe-toolbar grid w-full grid-cols-3 items-stretch gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:gap-2">
         <button
           type="button"
           class="nexus-btn-secondary min-h-11 min-w-0 px-1.5 sm:min-h-9 sm:px-3"
@@ -403,7 +403,7 @@ function refreshAll(): void {
       @clear="compareIds = []"
     >
       <template #reference>
-        <div class="flex flex-wrap items-center gap-2 rounded-b-[inherit] border-t border-nexus-border bg-nexus-elevated/40 px-3 py-2.5 text-xs sm:px-4">
+        <div class="reference-controls flex flex-wrap items-center gap-2 rounded-b-[inherit] border-t border-nexus-border bg-nexus-elevated/40 px-3 py-2.5 text-xs sm:px-4">
           <span class="inline-flex items-center gap-1.5 font-medium text-nexus-secondary">
             <Cpu class="h-4 w-4 text-nexus-accent" />参考显卡
           </span>
@@ -419,7 +419,7 @@ function refreshAll(): void {
           </select>
           <span
             v-if="currentGuideNode"
-            class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+            class="reference-source inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
             :class="nodeSourceBadgeClass(currentGuideNode)"
           >
             <Server v-if="isSshNode(currentGuideNode)" class="h-3 w-3" />
@@ -427,6 +427,7 @@ function refreshAll(): void {
           </span>
           <StatusBadge
             v-if="currentGuideNode"
+            class="reference-budget"
             :tone="busyNodeMap.has(currentGuideNode.id) ? 'warning' : 'success'"
             dot
             :label="`${currentGuideNode.gpu_type} · 安全显存约 ${(currentGuideNode.vram_total_gb * 0.92).toFixed(1)} GB`"
@@ -458,7 +459,7 @@ function refreshAll(): void {
     </p>
 
     <!-- 冷加载占位 -->
-    <div v-if="recipesQuery.isLoading.value && recipes.length === 0" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+    <div v-if="recipesQuery.isLoading.value && recipes.length === 0" class="recipe-grid grid gap-4">
       <div
         v-for="i in 6"
         :key="i"
@@ -505,7 +506,7 @@ function refreshAll(): void {
     />
 
     <!-- 模型卡片网格 -->
-    <div v-else class="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+    <div v-else class="recipe-grid grid gap-4">
       <RecipeCard
         v-for="rec in filteredRecipes"
         :key="rec.id"
@@ -662,3 +663,30 @@ function refreshAll(): void {
     />
   </div>
 </template>
+
+<style scoped>
+.recipe-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(18.75rem * var(--nexus-font-scale))), 1fr));
+}
+.recipe-toolbar > button { overflow-wrap: anywhere; }
+.reference-controls .reference-budget {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.reference-controls select { flex: 1 1 min(20rem, 100%); }
+@container (max-width: 54rem) {
+  .reference-controls select { max-width: none; flex-basis: 65%; }
+  .reference-controls .reference-budget { margin-right: auto; }
+}
+@container (max-width: 33rem) {
+  .reference-controls select { order: 1; flex-basis: 100%; }
+  .reference-controls .reference-source { margin-left: auto; }
+  .reference-controls .reference-budget { order: 2; }
+  .reference-controls button { order: 3; flex: 1 1 auto; }
+}
+@media (max-width: 639px) {
+  .recipe-toolbar > button { gap: .25rem; padding-inline: .25rem; }
+  .recipe-toolbar > button:first-child svg, .recipe-toolbar > button:nth-child(2) svg { display: none; }
+}
+</style>

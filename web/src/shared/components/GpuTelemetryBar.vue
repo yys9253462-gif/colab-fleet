@@ -122,7 +122,7 @@ const tempToneClass = computed(() => {
 <template>
   <div
     data-testid="gpu-telemetry-bar"
-    class="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-x-3 gap-y-1.5 overflow-hidden rounded-[10px] bg-nexus-elevated/75 text-xs"
+    class="telemetry flex min-w-0 max-w-full flex-wrap items-center justify-between gap-x-3 gap-y-2 overflow-hidden rounded-xl bg-nexus-elevated/75 text-xs"
     :class="compact ? 'px-3 py-2' : 'px-3.5 py-2.5'"
   >
     <!-- 左侧：显存水位、算力负载与温度指标 -->
@@ -139,7 +139,7 @@ const tempToneClass = computed(() => {
         </span>
         <div
           class="h-2 shrink-0 overflow-hidden rounded-full bg-slate-200/90 dark:bg-slate-800"
-          :class="compact ? 'w-14 sm:w-16' : 'w-20 sm:w-24'"
+          :class="compact ? 'w-14 sm:w-20' : 'w-20 sm:w-24'"
           role="progressbar"
           :aria-valuenow="Math.round(resolvedVramPct)"
           aria-valuemin="0"
@@ -214,3 +214,12 @@ const tempToneClass = computed(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.telemetry { box-shadow: inset 0 0 0 1px rgb(var(--nexus-border-rgb) / .05); }
+.telemetry .nexus-display { font-size: var(--nexus-label-size); }
+.telemetry [role="progressbar"] { height: 7px; }
+.telemetry [role="progressbar"] > div {
+  mask-image: repeating-linear-gradient(90deg, black 0 7px, rgb(0 0 0 / .4) 7px 8px);
+}
+</style>

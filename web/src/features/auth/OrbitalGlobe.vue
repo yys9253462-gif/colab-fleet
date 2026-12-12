@@ -1,65 +1,100 @@
 <script setup lang="ts">
-// 使用固定坐标，缩放与切换主题时保持星图稳定。
-const stars = Array.from({ length: 80 }, (_, i) => ({
+// 星点与轨道使用固定坐标，切换主题、窗口大小时画面保持稳定。
+const stars = Array.from({ length: 96 }, (_, i) => ({
   x: (i * 373 + i * i * 13) % 520, y: (i * 269 + i * i * 7) % 394,
-  r: i % 9 === 0 ? 1.5 : .75
+  r: i % 9 === 0 ? 1.5 : .85
 }));
+
+// 经纬线上的采样点按球面投影。合并成两条路径，避免为每个点创建 DOM。
+function pointField(bright: boolean) {
+  let path = "";
+  for (let row = -28; row <= 28; row++) {
+    const latitude = row * Math.PI / 60;
+    const radius = 112 * Math.cos(latitude);
+    const steps = Math.floor(radius * .62);
+    for (let col = 0; col < steps; col++) {
+      const lon = Math.PI * (col + .5) / steps;
+      const wave = Math.sin(4 * lon + 3 * latitude) + Math.cos(7 * lon - 5 * latitude) + Math.sin(10 * latitude + lon);
+      if ((wave > .12) !== bright) continue;
+      const x = radius * Math.cos(lon);
+      const y = 112 * Math.sin(latitude);
+      path += `M${x.toFixed(1)} ${y.toFixed(1)}h.1`;
+    }
+  }
+  return path;
+}
+const ocean = pointField(false);
+const clusters = pointField(true);
 </script>
 
 <template>
   <svg viewBox="0 0 520 394" aria-hidden="true" fill="none">
     <defs>
       <radialGradient id="orbit-haze">
-        <stop stop-color="#1662ff" stop-opacity=".86"/>
-        <stop offset=".62" stop-color="#1552de" stop-opacity=".4"/>
-        <stop offset="1" stop-color="#133fa9" stop-opacity="0"/>
+        <stop stop-color="#226aff" stop-opacity=".92"/>
+        <stop offset=".52" stop-color="#195eff" stop-opacity=".41"/>
+        <stop offset="1" stop-color="#1642bf" stop-opacity="0"/>
       </radialGradient>
-      <radialGradient id="orbit-core" cx=".69" cy=".28" r=".79">
-        <stop stop-color="#619dff"/>
-        <stop offset=".44" stop-color="#1b64ee"/>
-        <stop offset=".78" stop-color="#103688"/>
-        <stop offset="1" stop-color="#0c2354"/>
+      <radialGradient id="orbit-core" cx=".25" cy=".82" r=".88">
+        <stop stop-color="#061a42"/>
+        <stop offset=".5" stop-color="#0b3586"/>
+        <stop offset=".8" stop-color="#1e68fa"/>
+        <stop offset=".95" stop-color="#55abff"/>
+        <stop offset="1" stop-color="#d3fbff"/>
       </radialGradient>
-      <linearGradient id="orbit-trail" x2=".88" y2=".4">
-        <stop stop-color="#628fff" stop-opacity=".25"/>
-        <stop offset=".55" stop-color="#60b7ff"/>
-        <stop offset="1" stop-color="#95fff5"/>
+      <linearGradient id="orbit-trail" x2=".93" y2=".08">
+        <stop stop-color="#347dff" stop-opacity=".12"/>
+        <stop offset=".44" stop-color="#65c8ff"/>
+        <stop offset=".82" stop-color="#b7fff7"/>
+        <stop offset="1" stop-color="#3da6ff" stop-opacity=".48"/>
       </linearGradient>
-      <pattern id="orbit-mesh" width="5" height="5" patternUnits="userSpaceOnUse">
-        <circle r=".92" cx="2" cy="2" fill="#c3f9ff" opacity=".63"/>
-      </pattern>
-      <clipPath id="orbit-clip"><circle r="114"/></clipPath>
+      <linearGradient id="orbit-dust" x2=".6" y2="1">
+        <stop stop-color="white"/>
+        <stop offset="1" stop-color="#548fff"/>
+      </linearGradient>
+      <path id="orbital-flare" d="M0 -12Q1 -1 12 0Q1 1 0 12Q-1 1 -12 0Q-1 -1 0 -12" fill="#e2fbff"/>
     </defs>
-    <circle v-for="(s,i) in stars" :key="i" :cx="s.x" :cy="s.y" :r="s.r" fill="#a5ccff" :opacity=".3 + i % 6 / 10"/>
+    <circle v-for="(s,i) in stars" :key="i" :cx="s.x" :cy="s.y" :r="s.r" fill="#a5ccff" :opacity=".22 + i % 6 / 10"/>
     <g transform="translate(260 196)">
-      <circle r="225" fill="url(#orbit-haze)"/>
-      <g stroke="#87b8ff" stroke-width=".8">
-        <circle r="158" opacity=".28" stroke-dasharray="3 7"/>
-        <circle r="196" opacity=".17"/>
-        <ellipse rx="231" ry="65" transform="rotate(-21)" opacity=".65"/>
-        <ellipse rx="186" ry="81" transform="rotate(40)" opacity=".52"/>
-        <ellipse rx="172" ry="77" transform="rotate(-65)" opacity=".64"/>
+      <circle r="235" fill="url(#orbit-haze)"/>
+      <g stroke="#87b8ff" stroke-width=".85">
+        <circle r="157" opacity=".32" stroke-dasharray="2 8"/>
+        <circle r="171" opacity=".22"/>
+        <circle r="176" opacity=".36" stroke-width="5" stroke-dasharray=".7 12"/>
+        <ellipse rx="248" ry="52" transform="rotate(-24)" opacity=".86"/>
+        <ellipse rx="193" ry="66" transform="rotate(37)" opacity=".45"/>
+        <ellipse rx="224" ry="72" transform="rotate(-24)" opacity=".5"/>
       </g>
-      <circle r="114" fill="url(#orbit-core)" stroke="#6aa7ff"/>
-      <g clip-path="url(#orbit-clip)" transform="rotate(24)">
-        <circle r="113" fill="url(#orbit-mesh)" opacity=".48"/>
-        <g stroke="#a1e4ff" stroke-width=".7" opacity=".6">
-          <ellipse v-for="i in 12" :key="i" :rx="114 * Math.sin(i * Math.PI / 26)" ry="114"/>
-          <path v-for="i in 23" :key="'lat'+i"
-            :d="`M-115 ${(i-12)*11}q115 ${(i-12)*-4+20} 230 0`"/>
+      <g transform="rotate(15)">
+        <circle r="114" fill="url(#orbit-core)" stroke="#92dbff"/>
+        <g stroke-linecap="round">
+          <path :d="ocean" stroke="url(#orbit-dust)" opacity=".42" stroke-width="1.2"/>
+          <path :d="clusters" stroke="url(#orbit-dust)" opacity=".95" stroke-width="2.15"/>
+        </g>
+        <g stroke="#c3efff" opacity=".25" stroke-width=".8">
+          <ellipse v-for="i in 5" :key="i" :rx="114 * Math.sin(i * Math.PI / 12)" ry="114"/>
+          <ellipse v-for="i in 3" :key="'eq'+i" rx="114" :ry="i*18" />
         </g>
       </g>
-      <g stroke="url(#orbit-trail)" stroke-width="1.6">
-        <path d="M-231 0a231 65 0 0 0 462 0" transform="rotate(-21)"/>
-        <path d="M-186 0a186 81 0 0 0 372 0" transform="rotate(40)"/>
-        <path d="M-172 0a172 77 0 0 0 344 0" transform="rotate(-65)"/>
+      <g stroke="url(#orbit-trail)" stroke-linecap="round">
+        <path d="M-248 0a248 52 0 0 0 496 0" stroke-width="2.2" transform="rotate(-24)"/>
+        <path d="M-224 0a224 72 0 0 0 448 0" opacity=".78" transform="rotate(-24)"/>
+        <path d="M-193 0a193 66 0 0 0 386 0" stroke-width="1.3" transform="rotate(37)"/>
       </g>
-      <g v-for="(p,i) in [[-179,110],[208,-60],[-90,-134],[72,125]]" :key="i" :transform="`translate(${p[0]} ${p[1]})`">
-        <circle r="12" fill="#50dfff" opacity=".12"/>
-        <circle r="6" fill="#8ceafa" opacity=".32"/>
-        <circle r="3.2" fill="white"/>
+      <g v-for="(p,i) in [[-170,111],[206,-55],[-120,-122],[74,137]]" :key="i" :transform="`translate(${p[0]} ${p[1]})`">
+        <circle class="pulse" r="12" fill="#4addff" opacity=".18" :style="{ animationDelay: i * -1.4 + 's' }"/>
+        <circle r="6" fill="#8ceafa" opacity=".42"/>
+        <circle r="3.4" fill="white"/>
       </g>
-      <path d="M147-152q1 12 12 13-11 1-12 13-1-12-12-13 11-1 12-13ZM-164-63q1 9 9 10-8 1-9 10-1-9-9-10 8-1 9-10Z" fill="#eafaff"/>
+      <use href="#orbital-flare" x="141" y="-112"/>
+      <use href="#orbital-flare" transform="translate(-178 -51) scale(.6)"/>
     </g>
   </svg>
 </template>
+
+<style scoped>
+@media (prefers-reduced-motion: no-preference) {
+  .pulse { animation: glint 6s ease-in-out infinite; transform-origin: center; transform-box: fill-box; }
+}
+@keyframes glint { 50% { opacity: .48; transform: scale(1.35); } }
+</style>

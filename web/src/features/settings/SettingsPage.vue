@@ -52,15 +52,15 @@ function switchTab(next: SettingsTab) {
 </script>
 
 <template>
-  <div class="settings-page space-y-5">
+  <div class="settings-page min-w-0 space-y-4">
     <div role="tablist" aria-label="系统设置功能分组"
-      class="settings-tabs flex min-w-0 items-center gap-2 overflow-x-auto border-b border-nexus-border text-sm lg:gap-3">
+      class="settings-tabs nexus-card flex min-w-0 items-center gap-1 overflow-x-auto p-1.5">
       <button v-for="tab in tabs" :id="`settings-tab-${tab.key}`" :key="tab.key" type="button" role="tab"
         :aria-selected="activeTab === tab.key" :aria-controls="`settings-panel-${tab.key}`"
         :tabindex="activeTab === tab.key ? 0 : -1"
-        class="relative inline-flex min-h-12 shrink-0 items-center justify-center gap-2 whitespace-nowrap px-2 font-medium text-nexus-muted hover:text-nexus-text sm:px-3"
+        class="inline-flex items-center justify-center gap-2 whitespace-nowrap font-medium"
         @click="switchTab(tab.key)" @keydown="handleTabListKeydown($event, tabKeys, activeTab, switchTab)">
-        <component :is="tab.icon" class="h-4 w-4 shrink-0" />
+        <component :is="tab.icon" aria-hidden="true" class="h-4 w-4 shrink-0" />
         {{ tab.label }}
       </button>
     </div>
@@ -85,22 +85,78 @@ function switchTab(next: SettingsTab) {
 </template>
 
 <style scoped>
-.settings-tabs { scrollbar-width: thin; scrollbar-color: var(--nexus-border) transparent; }
-.settings-tabs button { transition: color var(--nexus-speed); }
-.settings-tabs button[aria-selected="true"] { color: var(--nexus-accent); font-weight: 600; }
-.settings-tabs button[aria-selected="true"]::after {
-  content: "";
-  position: absolute;
-  inset: auto 5px 0;
-  height: 3px;
-  background: currentColor;
-  border-radius: 3px 3px 0 0;
+.settings-page {
+  --panel-gutter: clamp(14px, 1.5vw, 22px);
+  --panel-caption: calc(.8125rem * var(--nexus-font-scale));
 }
-.settings-tabs button:focus-visible { outline-offset: -3px; border-radius: 6px; }
-.settings-page :deep(section.nexus-card h3) { font-size: calc(1rem * var(--nexus-font-scale)); }
+.settings-tabs {
+  scrollbar-width: thin;
+  scrollbar-color: var(--nexus-border-strong) transparent;
+  overscroll-behavior-inline: contain;
+  scroll-padding-inline: 6px;
+}
+.settings-tabs button {
+  flex: 1 0 max-content;
+  min-height: 44px;
+  padding-inline: clamp(12px, 1vw, 18px);
+  border-radius: calc(var(--nexus-radius) - 5px);
+  font-size: var(--panel-caption);
+  color: var(--nexus-secondary);
+  transition: color var(--nexus-speed), background-color var(--nexus-speed);
+}
+.settings-tabs button:hover { color: var(--nexus-accent); background: var(--nexus-accent-soft); }
+.settings-tabs button[aria-selected="true"] {
+  background: var(--nexus-primary);
+  color: white;
+  font-weight: 600;
+  box-shadow: var(--nexus-shadow-glow);
+}
+.settings-tabs button:focus-visible { outline-color: var(--nexus-accent); }
+.settings-page :deep(section.nexus-card) {
+  min-inline-size: 0;
+  padding: var(--panel-gutter);
+  overflow-wrap: anywhere;
+}
+.settings-page :deep(section.nexus-card h3) {
+  font-size: calc(1rem * var(--nexus-font-scale));
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.settings-page :deep(.panel-heading) {
+  padding-bottom: .875rem;
+  border-bottom: 1px solid var(--nexus-border);
+  row-gap: .75rem;
+}
+.settings-page :deep(.panel-heading svg:first-child:not(button svg)) {
+  flex-shrink: 0;
+  width: 1.125rem;
+  height: 1.125rem;
+  color: var(--nexus-accent);
+}
+.settings-page :deep(.nexus-card :is(.nexus-input, .nexus-select, label, p.text-xs)) {
+  font-size: var(--panel-caption);
+  line-height: 1.6;
+}
+.settings-page :deep(.num-tabular:not(.font-mono)) {
+  font-family: var(--nexus-display);
+  font-variant-numeric: tabular-nums;
+}
 .settings-page :deep(input[type="checkbox"]) { accent-color: var(--nexus-primary); }
-@media (max-width: 639px) {
-  .settings-tabs { gap: 6px; font-size: calc(13px * var(--nexus-font-scale)); }
-  .settings-tabs button { gap: 5px; }
+.settings-page :deep(thead th) {
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--nexus-secondary);
+  background: var(--nexus-elevated);
+}
+.settings-page :deep(tbody tr:hover) { background: var(--nexus-accent-soft); }
+.settings-page :deep(details[open]) { background: rgb(var(--nexus-elevated-rgb) / .4); }
+@media (min-width: 640px) and (max-width: 1023px) {
+  .settings-tabs button { gap: 5px; padding-inline: 8px; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .settings-tabs button { gap: 5px; padding-inline: 9px; }
+  .settings-page :deep(.nexus-card button:not(.absolute)) { min-height: 44px; }
+  .settings-page :deep(.nexus-card .panel-heading > div) { flex-wrap: wrap; }
+  .settings-page :deep(.nexus-card .panel-heading button) { flex-grow: 1; }
 }
 </style>

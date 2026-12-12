@@ -17,8 +17,8 @@
         <stop offset=".68" stop-color="#a2edff"/>
         <stop offset="1" stop-color="#5695ff"/>
       </linearGradient>
-      <pattern id="nexus-orbit-dots" width="13" height="13" patternUnits="userSpaceOnUse">
-        <circle cx="4" cy="4" r=".88" fill="#91c6ff" opacity=".44"/>
+      <pattern id="nexus-orbit-dots" width="11" height="11" patternUnits="userSpaceOnUse">
+        <circle cx="4" cy="4" r=".88" fill="#91c6ff" opacity=".29"/>
       </pattern>
       <path id="nexus-orbit-star" d="M0 -6 Q.65 -.65 6 0 Q.65 .65 0 6 Q-.65 .65 -6 0 Q-.65 -.65 0 -6" fill="#d4f9ff"/>
     </defs>
@@ -31,6 +31,7 @@
         <ellipse rx="86" ry="24" opacity=".75"/>
         <circle r="62" opacity=".4" stroke-dasharray="1 5"/>
       </g>
+      <circle r="57" stroke="#8ed2ff" stroke-dasharray=".7 4" stroke-width="3" opacity=".56" />
       <circle r="47" fill="url(#nexus-orbit-globe)" stroke="#9ddcff" stroke-opacity=".43"/>
       <g stroke="#90d6ff" stroke-width=".85" opacity=".35">
         <ellipse rx="21" ry="47"/>

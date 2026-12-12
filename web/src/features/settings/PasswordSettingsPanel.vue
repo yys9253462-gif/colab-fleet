@@ -115,7 +115,7 @@ function handleChangePassword(): void {
 
 <template>
   <section class="nexus-card p-5">
-    <div class="mb-4 flex items-center gap-2">
+    <div class="panel-heading mb-4 flex items-center gap-2">
       <KeyRound class="h-4 w-4 text-blue-600 dark:text-blue-400" />
       <h3 class="text-sm font-semibold text-nexus-text">修改管理员口令</h3>
     </div>

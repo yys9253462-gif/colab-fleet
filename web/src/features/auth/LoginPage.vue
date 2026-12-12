@@ -251,7 +251,7 @@ async function handleSubmit() {
 
       <section class="entry-form">
         <div class="mb-6">
-          <div class="mb-4 flex items-center gap-2 text-xs text-nexus-muted">
+          <div class="entry-mode mb-5 inline-flex items-center gap-2 text-xs text-nexus-secondary">
             <span class="size-2 rounded-full" :class="auth.runtimeMode === 'simulation' ? 'bg-amber-500' : 'bg-emerald-500'" />
             {{ modeLabel }} <span aria-hidden="true">·</span><span class="nexus-display">{{ shortVersion }}</span>
           </div>
@@ -424,7 +424,9 @@ async function handleSubmit() {
   display: grid;
   place-items: center;
   background-color: var(--nexus-bg);
-  background-image: radial-gradient(ellipse at 50% 30%, var(--nexus-accent-soft), transparent 72%);
+  background-image:
+    radial-gradient(ellipse at 22% 35%, rgb(var(--nexus-accent-rgb) / .09), transparent 54%),
+    radial-gradient(ellipse at 80% 90%, rgb(33 180 202 / .07), transparent 55%);
 }
 .auth-stage::before {
   content: "";
@@ -438,8 +440,8 @@ async function handleSubmit() {
 .theme-switch { position: absolute; right: 24px; top: 20px; }
 .login-panel {
   display: grid;
-  width: min(100%, 1000px);
-  min-height: 554px;
+  width: min(100%, 1024px);
+  min-height: 572px;
   grid-template-columns: 1fr 1.06fr;
   border-radius: 26px;
   overflow: hidden;
@@ -454,21 +456,24 @@ async function handleSubmit() {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  background: linear-gradient(145deg,#132a52,#0d2044 52%,#142f5d);
+  background: radial-gradient(ellipse at 60% 33%, #123b8c, transparent 62%), linear-gradient(140deg,#0d2245,#061531 75%,#082854);
 }
 .brand-scene::before {
   content: "";
   position: absolute;
   inset: 0;
   background-image: linear-gradient(#91baff0c 1px,transparent 1px),linear-gradient(90deg,#91baff0c 1px,transparent 1px);
-  background-size: 36px 36px;
+  background-size: 40px 40px;
+  mask-image: linear-gradient(transparent, black 24%, black 74%, transparent);
   pointer-events: none;
 }
 .globe {
+  /* 外圈光晕延伸到品牌画布边缘，避免 SVG 视口切出直线。 */
+  overflow: visible;
   position: absolute;
-  top: 48%;
+  top: 47%;
   left: 50%;
-  width: 106%;
+  width: 104%;
   max-width: none;
   transform: translate(-50%, -50%);
   pointer-events: none;
@@ -477,7 +482,25 @@ async function handleSubmit() {
 .brand-footer span { display: inline-flex; gap: 6px; align-items: center; }
 .brand-footer svg { width: 16px; height: 16px; color: #8ddfff; }
 .entry-form { align-self: center; padding: 54px clamp(42px, 5vw, 76px); min-width: 0; }
-.entry-form input { min-height: 48px; padding-right: 46px; }
+.entry-mode {
+  border-radius: 999px;
+  padding: 5px 11px;
+  background: var(--nexus-elevated);
+  border: 1px solid var(--nexus-border);
+}
+.entry-form input { min-height: 52px; padding-right: 46px; border-radius: 12px; }
+.entry-form h2 { font-size: clamp(1.5rem, 2.1vw, 1.875rem); letter-spacing: -.025em; line-height: 1.4; }
+.entry-form label { font-size: var(--nexus-label-size); }
+.entry-form .nexus-btn-primary { min-height: 50px; border-radius: 12px; font-size: calc(.9375rem * var(--nexus-font-scale)); }
+.entry-form > p { padding-top: 18px; border-top: 1px solid var(--nexus-border); line-height: 1.7; }
+.entry-form > p svg { color: var(--nexus-positive); }
+.brand-scene > div:first-child { z-index: 1; }
+.brand-footer p { font-size: calc(1.26rem * var(--nexus-font-scale)); letter-spacing: .025em; }
+.brand-footer span { font-size: var(--nexus-label-size); }
+@media (max-width: 480px) {
+  .entry-form input { font-size: 16px; }
+  .entry-form > p { margin-top: 16px; padding-top: 14px; }
+}
 @media (max-width: 840px) {
   .login-panel { max-width: 452px; min-height: auto; grid-template-columns: minmax(0, 1fr); border-radius: 20px; }
   .brand-scene { justify-content: center; min-height: 124px; padding: 24px; }

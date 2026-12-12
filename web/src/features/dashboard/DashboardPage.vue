@@ -430,7 +430,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
       @retry="void refreshAll()"
     />
 
-    <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+    <div class="dashboard-toolbar flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
       <div class="tools flex flex-wrap items-center text-xs text-nexus-secondary">
         <button
           type="button"
@@ -618,7 +618,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
     <div class="activity">
       <section class="nexus-card min-w-0 p-4 sm:p-5">
         <div class="panel-heading">
-          <h2>近 30 天每日算力消耗</h2>
+          <h2><Activity class="size-[18px]" aria-hidden="true" />近 30 天每日算力消耗</h2>
           <button type="button" @click="router.push('/ledger')">
             完整账本 <ArrowRight class="h-4 w-4" />
           </button>
@@ -646,7 +646,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
 
       <section class="nexus-card flex min-w-0 flex-col p-4 sm:p-5">
         <div class="panel-heading">
-          <h2>在线模型速览</h2>
+          <h2><Boxes class="size-[18px]" aria-hidden="true" />在线模型速览</h2>
           <button type="button" @click="router.push('/deployments')">
             管理模型 <ArrowRight class="h-4 w-4" />
           </button>
@@ -670,20 +670,21 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           </button>
         </div>
 
-        <ul v-else class="divide-y divide-nexus-border">
+        <ul v-else class="model-rows divide-y divide-nexus-border" :class="{ single: runningDeployments.length === 1 }">
           <li
             v-for="dep in runningDeployments.slice(0, 4)"
             :key="dep.id"
             class="flex items-center gap-3 py-3 first:pt-1 last:pb-1"
           >
-            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-nexus-elevated">
+            <span class="model-symbol grid size-10 shrink-0 place-items-center rounded-xl bg-nexus-accent-soft">
               <component :is="resolveDeploymentAction(dep).icon" class="h-4 w-4" :class="resolveDeploymentAction(dep).iconClass" />
             </span>
             <div class="min-w-0 flex-1">
-              <div class="truncate text-sm font-semibold" :title="dep.model_name || dep.recipe_name">
+              <div class="model-name truncate text-sm font-semibold" :title="dep.model_name || dep.recipe_name">
                 {{ dep.model_name || dep.recipe_name }}
               </div>
               <div
+                v-if="runningDeployments.length > 1"
                 class="mt-1 truncate text-xs text-nexus-muted"
                 :title="`${dep.node_name} · ${formatEngineLabel(dep)} · ${formatShortTime(dep.created_at)}`"
               >
@@ -695,8 +696,13 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
               class="service-link"
               @click="openPlaygroundWithDeployment(dep)"
             >
-              {{ resolveDeploymentAction(dep).label }}
+              {{ resolveDeploymentAction(dep).label }} <ArrowUpRight aria-hidden="true" class="size-3.5" />
             </button>
+            <dl v-if="runningDeployments.length === 1" class="model-details">
+              <div><dt>承载显卡</dt><dd>{{ dep.node_name || "未关联" }}</dd></div>
+              <div><dt>推理引擎</dt><dd>{{ formatEngineLabel(dep) }}</dd></div>
+              <div><dt>部署时间</dt><dd class="num-tabular">{{ formatShortTime(dep.created_at) }}</dd></div>
+            </dl>
           </li>
         </ul>
       </section>
@@ -704,7 +710,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
 
     <section class="nexus-card min-w-0 p-4 sm:p-5">
       <div class="panel-heading">
-        <h2>在线显卡池实时负载</h2>
+        <h2><Cpu class="size-[18px]" aria-hidden="true" />在线显卡池实时负载</h2>
         <button type="button" @click="router.push('/gpu-pool')">
           全部节点（{{ allNodes.length }}）<ArrowRight class="h-4 w-4" />
         </button>
@@ -739,7 +745,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         <article
           v-for="node in onlineNodes"
           :key="node.id"
-          class="min-w-0 space-y-3 rounded-xl border border-nexus-border p-3 sm:p-4"
+          class="dashboard-node min-w-0 space-y-3 rounded-xl border border-nexus-border p-3 sm:p-4"
         >
           <div class="node-heading">
             <div class="min-w-0">
@@ -793,10 +799,56 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
   container: dashboard / inline-size;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 1rem;
+  gap: var(--nexus-section-gap);
 }
 
-.tools { gap: 0 1rem; }
+.dashboard-toolbar { row-gap: .65rem; }
+.tools {
+  gap: 0 .35rem;
+  padding: 2px;
+  border-radius: 12px;
+  border: 1px solid var(--nexus-border);
+  background: rgb(var(--nexus-surface-rgb) / .76);
+}
+.tools button { padding-inline: .55rem; border-radius: 9px; font-size: var(--nexus-label-size); }
+.tools button:hover { background: var(--nexus-accent-soft); }
+.tools :deep(svg) { flex: none; }
+.panel-heading h2 > svg { color: var(--nexus-accent); flex: none; }
+.model-rows { min-width: 0; }
+.model-rows.single {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  border-radius: 13px;
+  border: 1px solid var(--nexus-border);
+  background: linear-gradient(118deg, rgb(var(--nexus-accent-rgb) / .035), transparent 82%);
+}
+.model-rows.single li { flex: 1; flex-wrap: wrap; align-content: center; padding: clamp(14px, 1.4vw, 22px); }
+.single .model-name { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; font-size: calc(.975rem * var(--nexus-font-scale)); }
+.single .model-symbol { background: var(--nexus-surface); border: 1px solid var(--nexus-border); box-shadow: var(--nexus-shadow-control); }
+.model-details {
+  width: 100%;
+  display: grid;
+  gap: .6rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--nexus-border);
+  font-size: var(--nexus-label-size);
+}
+.model-details div { display: flex; justify-content: space-between; gap: 14px; }
+.model-details dt { color: var(--nexus-muted); flex: none; }
+.model-details dd { color: var(--nexus-secondary); font-weight: 550; overflow-wrap: anywhere; text-align: right; }
+.dashboard-node { background: rgb(var(--nexus-elevated-rgb) / .26); }
+.dashboard-node [data-testid="gpu-telemetry-bar"] { background: var(--nexus-surface); }
+@container dashboard (min-width: 58rem) {
+  .dashboard-node:only-child { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(0, .95fr); gap: 16px; }
+  .dashboard-node:only-child > :last-child { margin-top: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .metrics > * { animation: nexus-page-enter .32s var(--nexus-ease) backwards; }
+  .metrics > :nth-child(2) { animation-delay: 60ms; }
+  .metrics > :nth-child(3) { animation-delay: 120ms; }
+  .metrics > :nth-child(4) { animation-delay: 180ms; }
+}
 .tools button {
   display: inline-flex;
   align-items: center;
@@ -808,7 +860,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
 
 .metrics, .activity, .nodes {
   display: grid;
-  gap: 1rem;
+  gap: var(--nexus-section-gap);
   grid-template-columns: minmax(0, 1fr);
 }
 .metrics > * { min-width: 0; }
@@ -825,8 +877,8 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
 
 /* 星轨只在右半边显现，数字区保留稳定的深蓝底色。 */
 .balance {
-  --orbit-base: #102a56;
-  --orbit-blue: #154596;
+  --orbit-base: #0b2354;
+  --orbit-blue: #114db7;
   --orbit-label: #dfedff;
   --orbit-value: #fff;
   --nexus-skeleton-base: rgb(255 255 255 / .14);
@@ -841,7 +893,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
   min-height: 9.5rem;
   padding: 1.25rem;
   color: var(--orbit-label);
-  background: linear-gradient(112deg, var(--orbit-base) 18%, var(--orbit-blue));
+  background: radial-gradient(ellipse 74% 105% at 95% 20%, rgb(29 130 255 / .55), transparent), linear-gradient(118deg, var(--orbit-base), var(--orbit-blue));
   border-color: rgb(117 176 255 / .23);
   box-shadow: var(--nexus-shadow-card);
 }
@@ -858,7 +910,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
 }
 .balance-value {
   color: var(--orbit-value);
-  font: 600 calc(2.375rem * var(--nexus-font-scale))/1.12 Bahnschrift, "Microsoft YaHei", "PingFang SC", sans-serif;
+  font: 600 calc(2.55rem * var(--nexus-font-scale))/1.12 var(--nexus-display);
   font-variant-numeric: tabular-nums;
   letter-spacing: -.025em;
   overflow-wrap: anywhere;
@@ -872,8 +924,11 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
   margin-bottom: 1rem;
 }
 .panel-heading h2 {
-  font-size: calc(1rem * var(--nexus-font-scale));
-  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: var(--nexus-heading-size);
+  font-weight: 650;
 }
 .panel-heading p {
   grid-column: 1 / -1;
@@ -932,7 +987,8 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
   .metrics > :first-child, .metrics > :last-child { grid-column: 1 / -1; }
   .actions { width: 100%; }
   .actions button { flex: 1 0 auto; padding-inline: .625rem; }
-  .tools { gap: 0 .875rem; }
+  .tools { gap: 0; width: 100%; justify-content: space-around; }
+  .tools button { padding-inline: .3rem; font-size: calc(.75rem * var(--nexus-font-scale)); }
   .dashboard button { min-height: 2.75rem; }
   .dashboard .balance { min-height: 9rem; }
 }

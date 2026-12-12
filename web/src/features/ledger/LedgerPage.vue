@@ -278,7 +278,7 @@ const pruneMutation = useMutation({
 </script>
 
 <template>
-  <div class="ledger-page space-y-5">
+  <div class="ledger-page min-w-0 space-y-4">
     <QueryErrorBanner
       v-if="summaryQuery.isError.value && !summaryQuery.data.value"
       title="算力账本汇总加载失败"
@@ -288,9 +288,9 @@ const pruneMutation = useMutation({
     />
 
     <!-- 顶栏：口径切换 + 统计窗口 + 导出与治理（去除与顶栏重复的大 H2 标题释放首屏高度） -->
-    <div class="ledger-tools flex flex-wrap items-center justify-between gap-3">
+    <div class="ledger-tools nexus-card flex flex-wrap items-center justify-between gap-3 p-3">
       <div class="flex flex-wrap items-center gap-2 text-xs">
-        <div class="nexus-card inline-flex rounded-[10px] p-1">
+        <div class="ledger-switch inline-flex rounded-xl border border-nexus-border bg-nexus-elevated/65 p-1">
           <button
             type="button"
             class="rounded-lg px-3 py-1 font-medium transition"
@@ -299,6 +299,7 @@ const pruneMutation = useMutation({
                 ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                 : 'text-nexus-muted hover:text-nexus-text'
             "
+            :aria-pressed="mode === 'live'"
             @click="selectMode('live')"
           >
             真实云端
@@ -311,13 +312,14 @@ const pruneMutation = useMutation({
                 ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                 : 'text-nexus-muted hover:text-nexus-text'
             "
+            :aria-pressed="mode === 'simulation'"
             @click="selectMode('simulation')"
           >
             仿真演练
           </button>
         </div>
 
-        <div class="nexus-card inline-flex rounded-[10px] p-1">
+        <div class="ledger-switch inline-flex rounded-xl border border-nexus-border bg-nexus-elevated/65 p-1">
           <button
             v-for="d in ([7, 30, 90] as const)"
             :key="d"
@@ -328,6 +330,7 @@ const pruneMutation = useMutation({
                 ? 'bg-blue-500/15 text-blue-600 dark:text-blue-300'
                 : 'text-nexus-muted hover:text-nexus-text'
             "
+            :aria-pressed="days === d"
             @click="days = d"
           >
             近 {{ d }} 天
@@ -339,10 +342,10 @@ const pruneMutation = useMutation({
         <button
           type="button"
           :disabled="exportingCsv"
-          class="nexus-btn-secondary py-1.5"
+          class="nexus-btn-primary py-1.5"
           @click="exportLedgerCsv"
         >
-          <Download class="h-3.5 w-3.5 text-blue-500" />
+          <Download class="h-3.5 w-3.5" />
           {{ exportingCsv ? "导出中..." : hasLedgerFilters ? "导出筛选账单" : "导出账单" }}
         </button>
 
@@ -387,7 +390,7 @@ const pruneMutation = useMutation({
     />
 
     <!-- 顶部四枚核心账单指标卡 -->
-    <div class="grid grid-cols-1 gap-3 min-[360px]:grid-cols-2 sm:gap-4 xl:grid-cols-4">
+    <div class="ledger-metrics grid min-w-0 grid-cols-1 min-[360px]:grid-cols-2 xl:grid-cols-4">
       <MetricCard
         label="今日已耗算力"
         :value="formatLedgerAmount(summary?.today_consumed_cu ?? 0)"
@@ -434,7 +437,7 @@ const pruneMutation = useMutation({
     </div>
 
     <!-- 中段：近 N 天消耗趋势图（折线/峰值柱状双模） + 显卡/账号分布 -->
-    <div class="grid grid-cols-1 gap-5 xl:grid-cols-12">
+    <div class="ledger-analysis grid grid-cols-1 gap-4 xl:grid-cols-12">
       <section class="nexus-card min-w-0 p-4 sm:p-5 xl:col-span-7">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -489,7 +492,7 @@ const pruneMutation = useMutation({
             <div class="nexus-skeleton h-3.5 w-44" />
             <div class="nexus-skeleton h-3.5 w-20" />
           </div>
-          <div class="nexus-skeleton h-[196px] w-full rounded-xl" />
+          <div class="nexus-skeleton h-[216px] w-full rounded-xl" />
           <div class="flex h-[15px] items-center justify-between pl-11">
             <div v-for="i in 5" :key="i" class="nexus-skeleton h-3 w-10" />
           </div>
@@ -497,7 +500,7 @@ const pruneMutation = useMutation({
         <MiniLineChart
           v-else
           :data="curveData"
-          :height="196"
+          :height="216"
           :variant="chartVariant"
           tone="sky"
           unit="计算单元"
@@ -506,7 +509,7 @@ const pruneMutation = useMutation({
       </section>
 
       <section class="nexus-card min-w-0 p-4 sm:p-5 xl:col-span-5">
-        <div class="mb-3 flex items-center justify-between gap-2">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-base font-semibold text-nexus-text">消耗结构分布</h3>
           <div
             role="tablist"
@@ -548,7 +551,7 @@ const pruneMutation = useMutation({
           </div>
         </div>
 
-        <div v-if="breakdownTab === 'gpu'" class="space-y-3">
+        <div v-if="breakdownTab === 'gpu'" class="distribution space-y-1.5">
           <EmptyState
             v-if="byGpuList.length === 0"
             compact
@@ -564,7 +567,7 @@ const pruneMutation = useMutation({
             v-for="item in byGpuList"
             :key="item.gpu_type"
             type="button"
-            class="block w-full space-y-1 rounded-xl border px-2.5 py-2 text-left transition"
+            class="distribution-row block w-full min-w-0 space-y-2 rounded-xl border px-2.5 py-2.5 text-left transition-colors"
             :class="
               drillGpuType === (item.gpu_type || null)
                 ? 'border-blue-500/45 bg-blue-500/8 ring-1 ring-blue-500/20'
@@ -578,20 +581,20 @@ const pruneMutation = useMutation({
               <span class="truncate font-mono font-medium text-nexus-text">
                 {{ item.gpu_type || "未关联显卡" }}
               </span>
-              <span class="num-tabular shrink-0 text-[11px] text-nexus-muted">
-                {{ formatLedgerAmount(item.consumed_cu) }} 计算单元 · {{ item.duration_minutes.toFixed(0) }} 分钟
+              <span class="num-tabular text-xs text-nexus-secondary">
+                <span class="distribution-amount">{{ formatLedgerAmount(item.consumed_cu) }}</span> 计算单元 · {{ item.duration_minutes.toFixed(0) }} 分钟
               </span>
             </div>
             <div class="h-1.5 overflow-hidden rounded-full bg-nexus-elevated">
               <div
-                class="h-full rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 transition-all"
+                class="h-full rounded-full bg-nexus-accent"
                 :style="{ width: `${Math.max(4, (item.consumed_cu / maxGpuSpend) * 100)}%` }"
               />
             </div>
           </button>
         </div>
 
-        <div v-else class="space-y-3">
+        <div v-else class="distribution space-y-1.5">
           <EmptyState
             v-if="byAccountList.length === 0"
             compact
@@ -609,7 +612,7 @@ const pruneMutation = useMutation({
             :key="item.account_id ? `id:${item.account_id}` : `alias:${item.account_alias}`"
             :type="item.account_id ? 'button' : undefined"
             :aria-pressed="item.account_id ? drillAccountId === item.account_id : undefined"
-            class="block w-full space-y-1 rounded-xl border px-2.5 py-2 text-left transition"
+            class="distribution-row block w-full min-w-0 space-y-2 rounded-xl border px-2.5 py-2.5 text-left transition-colors"
             :class="
               !item.account_id
                 ? 'border-transparent'
@@ -628,13 +631,13 @@ const pruneMutation = useMutation({
                     : "未知账号"
                 }}
               </span>
-              <span class="num-tabular shrink-0 text-[11px] text-nexus-muted">
-                {{ formatLedgerAmount(item.consumed_cu) }} 计算单元 · {{ item.records_count }} 笔
+              <span class="num-tabular text-xs text-nexus-secondary">
+                <span class="distribution-amount">{{ formatLedgerAmount(item.consumed_cu) }}</span> 计算单元 · {{ item.records_count }} 笔
               </span>
             </div>
             <div class="h-1.5 overflow-hidden rounded-full bg-nexus-elevated">
               <div
-                class="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all"
+                class="h-full rounded-full bg-emerald-500"
                 :style="{ width: `${Math.max(4, (item.consumed_cu / maxAccountSpend) * 100)}%` }"
               />
             </div>
@@ -644,11 +647,11 @@ const pruneMutation = useMutation({
     </div>
 
     <!-- 底部双页签：算力消耗流水表 vs 系统操作审计表 -->
-    <div class="space-y-3">
+    <div class="ledger-detail min-w-0">
       <div
         role="tablist"
         aria-label="账本与审计明细视图"
-        class="inline-flex max-w-full rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs"
+        class="detail-tabs inline-flex max-w-full gap-1 rounded-xl border border-nexus-border bg-nexus-surface p-1 text-sm"
       >
         <button
           type="button"
@@ -750,15 +753,125 @@ const pruneMutation = useMutation({
 </template>
 
 <style scoped>
-.ledger-tools > div:first-child button { min-height: 30px; }
-.ledger-page :deep(thead tr) { color: var(--nexus-secondary); background: rgb(var(--nexus-elevated-rgb) / .8); }
-.ledger-page :deep(thead th) { font-weight: 600; white-space: nowrap; }
-.ledger-page :deep(tbody tr:hover) { background: var(--nexus-accent-soft); }
+.ledger-page { --ledger-font: calc(.8125rem * var(--nexus-font-scale)); }
+.ledger-switch { gap: 3px; }
+.ledger-switch button {
+  min-height: calc(var(--nexus-control-size) - 4px);
+  font-size: var(--ledger-font);
+  white-space: nowrap;
+}
+.ledger-switch button[aria-pressed="true"] {
+  font-weight: 600;
+  box-shadow: var(--nexus-shadow-card);
+  background: var(--nexus-surface);
+}
+.ledger-switch:last-child button[aria-pressed="true"] { color: var(--nexus-accent); }
+.ledger-metrics {
+  border-radius: var(--nexus-radius);
+  overflow: hidden;
+  gap: 1px;
+  background-color: var(--nexus-border);
+  border: 1px solid var(--nexus-border);
+  box-shadow: var(--nexus-shadow-card);
+}
+.ledger-metrics :deep(.metric-card) {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: clamp(12px, 1.35vw, 20px);
+  overflow-wrap: anywhere;
+}
+.ledger-metrics :deep(.metric-detail) { margin-top: auto; padding-top: 6px; }
+.ledger-analysis > section > div:first-child {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--nexus-border);
+}
+.ledger-analysis [role="tablist"] { padding: 3px; gap: 2px; border-radius: 10px; }
+.ledger-analysis [role="tab"] {
+  min-height: 32px;
+  border-radius: 7px;
+  justify-content: center;
+}
+.ledger-analysis [aria-selected="true"] { color: var(--nexus-accent); font-weight: 600; }
+.distribution {
+  max-height: 19rem;
+  overflow-y: auto;
+  padding: 2px 4px;
+  scrollbar-width: thin;
+}
+.distribution-row { min-height: 50px; }
+.distribution-row > div:first-child { flex-wrap: wrap; row-gap: 3px; font-size: var(--ledger-font); }
+.distribution-row .num-tabular { font-family: var(--nexus-display); overflow-wrap: anywhere; }
+.distribution-amount { color: var(--nexus-text); font-weight: 600; }
+@media (min-width: 1280px) {
+  /* 单一档位时把金额和时长放在图表中部，保留整行下钻入口。 */
+  .ledger-analysis > section:last-child { display: flex; flex-direction: column; }
+  .distribution:has(> .distribution-row:only-child) {
+    display: grid;
+    align-items: center;
+    flex-grow: 1;
+  }
+  .distribution-row:only-child { padding: 1.25rem; background-color: rgb(var(--nexus-elevated-rgb) / .38); }
+  .distribution-row:only-child > div:first-child { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; margin-bottom: 1.25rem; }
+  .distribution-row:only-child > div:first-child > span:first-child { font-size: calc(1rem * var(--nexus-font-scale)); }
+  .distribution-row:only-child .num-tabular { font-size: var(--ledger-font); }
+  .distribution-row:only-child .distribution-amount {
+    display: inline-block;
+    font-size: calc(2rem * var(--nexus-font-scale));
+    line-height: 1.25;
+  }
+  .distribution-row:only-child:hover { border-color: var(--nexus-border-strong); }
+}
+.distribution-row[aria-pressed="true"] { background: var(--nexus-accent-soft); border-color: var(--nexus-accent); }
+.detail-tabs { margin-block-end: .75rem; }
+.detail-tabs button { min-height: 38px; justify-content: center; }
+.detail-tabs button[aria-selected="true"] { font-weight: 600; }
+.ledger-detail :deep(.ledger-table) { min-width: 0; padding: clamp(12px, 1.5vw, 20px); }
+.ledger-detail :deep(.table-tools) { padding-bottom: 14px; border-bottom: 1px solid var(--nexus-border); }
+.ledger-detail :deep(.table-tools > div) { min-width: 0; max-width: 100%; }
+.ledger-detail :deep(.table-tools select) { min-width: 0; max-width: min(100%, 18rem); }
+.ledger-detail :deep(.table-tools .tabular-nums) {
+  color: var(--nexus-secondary);
+  font-family: var(--nexus-display);
+  font-size: var(--ledger-font);
+}
+.ledger-detail :deep(thead th) {
+  color: var(--nexus-secondary);
+  background: var(--nexus-elevated);
+  font-size: var(--ledger-font);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ledger-detail :deep(tbody td) { font-variant-numeric: tabular-nums; }
+.ledger-detail :deep(tbody tr[aria-expanded="true"]),
+.ledger-detail :deep(tbody tr[tabindex]:is(:focus-visible, :hover)) { background: var(--nexus-accent-soft); }
+.ledger-detail :deep(tbody tr:focus-visible) { outline: 2px solid var(--nexus-accent); outline-offset: -2px; }
+.ledger-detail :deep(tbody tr[aria-expanded="true"] td:first-child) { box-shadow: inset 3px 0 var(--nexus-accent); }
+.ledger-detail :deep(.mobile-entry) { overflow-wrap: anywhere; }
+.ledger-detail :deep(.mobile-entry:has([aria-expanded="true"])) { border-color: var(--nexus-accent); }
+@media (min-width: 640px) and (max-width: 890px) {
+  .ledger-tools { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ledger-tools > div { display: grid; }
+  .ledger-tools > div:last-child { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ledger-tools > div:last-child button { min-height: 44px; padding-inline: 6px; }
+  .ledger-switch button { flex: 1; padding-inline: 4px; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .ledger-page [role="tab"], .ledger-switch button, .ledger-detail :deep(button) { min-height: 44px; }
+}
 @media (max-width: 639px) {
   .ledger-tools > div { flex: 1 0 100%; min-width: 0; }
-  .ledger-tools > div:first-child > div { flex-grow: 1; }
-  .ledger-tools > div:first-child button { flex-grow: 1; min-height: 44px; padding-inline: 7px; }
-  .ledger-tools > div:last-child { display: grid; grid-template-columns: 1fr 1fr; }
-  .ledger-page [role="tab"] { min-height: 44px; }
+  .ledger-metrics :deep(.metric-detail p) { text-wrap: balance; }
+  .ledger-switch { flex-grow: 1; }
+  .ledger-switch button { flex-grow: 1; padding-inline: 6px; }
+  .ledger-tools > div:last-child { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ledger-tools > div:last-child button { min-height: 44px; padding-inline: 6px; }
+  .ledger-analysis [role="tablist"], .detail-tabs { display: flex; width: 100%; }
+  .ledger-analysis [role="tab"], .detail-tabs button { flex: 1; padding-inline: 4px; }
+  .detail-tabs { font-size: var(--ledger-font); }
+  .ledger-detail :deep(.table-tools > div) { width: 100%; justify-content: space-between; }
+  .ledger-detail :deep(.table-tools select) { flex: 1 1 7rem; max-width: 100%; }
+  .ledger-detail :deep(.mobile-entry > button > div) { flex-wrap: wrap; }
+  .ledger-detail :deep(.mobile-entry > button > div > .shrink-0) { margin-inline-start: auto; }
 }
 </style>

@@ -189,7 +189,7 @@ onBeforeUnmount(deactivateDialog);
       >
         <!-- 半透明磨砂背景遮罩 -->
         <div
-          class="fixed inset-0 bg-slate-950/45 backdrop-blur-[3px]"
+          class="fixed inset-0 bg-slate-950/45 backdrop-blur-[5px]"
           @click="handleBackdropClick"
         />
 
@@ -200,12 +200,12 @@ onBeforeUnmount(deactivateDialog);
         >
           <!-- 吸顶页头（手机端精简内边距释放正文视野，关闭按钮保底 36x36px 触控热区） -->
           <div
-            class="flex shrink-0 items-start justify-between gap-2.5 border-b border-nexus-border px-4 py-3 sm:gap-3 sm:px-5 sm:py-4"
+            class="modal-heading flex shrink-0 items-start justify-between gap-2.5 border-b border-nexus-border px-4 py-3 sm:gap-3 sm:px-5 sm:py-4"
           >
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 <slot name="icon" />
-                <h3 :id="titleId" class="truncate text-[15px] font-semibold tracking-tight text-nexus-text sm:text-base">
+                <h3 :id="titleId" class="min-w-0 break-words text-base font-semibold tracking-tight text-nexus-text sm:text-lg">
                   {{ title }}
                 </h3>
                 <slot name="badge" />
@@ -219,7 +219,7 @@ onBeforeUnmount(deactivateDialog);
               type="button"
               :disabled="busy"
               aria-label="关闭弹窗"
-              class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-nexus-muted transition-colors hover:bg-nexus-elevated hover:text-nexus-text disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8"
+              class="modal-close inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-nexus-muted transition-colors hover:bg-nexus-elevated hover:text-nexus-text disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8"
               @click="requestClose"
             >
               <X class="h-4 w-4" />
@@ -244,3 +244,14 @@ onBeforeUnmount(deactivateDialog);
     </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+.nexus-modal-in { border-radius: calc(var(--nexus-radius) + 4px); }
+.modal-heading { background: linear-gradient(110deg, rgb(var(--nexus-accent-rgb) / .055), transparent 55%); }
+.modal-close { border: 1px solid var(--nexus-border); background: var(--nexus-surface); border-radius: 10px; }
+.modal-body-scroll { scrollbar-gutter: stable; }
+@media (max-width: 639px) {
+  .modal-body-scroll { scrollbar-gutter: auto; }
+  .nexus-modal-in { border-radius: var(--nexus-radius); }
+}
+</style>

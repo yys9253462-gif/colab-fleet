@@ -471,12 +471,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div class="workbench min-w-0 space-y-4">
     <!-- 顶栏：节点切换 + 三合一页签切换（脚本执行 / 远程文件 / 交互终端） -->
     <section
-      class="nexus-card flex min-w-0 flex-col justify-between gap-3 p-3.5 xl:flex-row xl:items-center xl:px-4"
+      class="workspace-tools nexus-card flex min-w-0 flex-wrap items-center justify-between gap-3 p-3.5 sm:px-4"
     >
-      <div class="node-picker flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
+      <div class="node-picker flex min-w-0 flex-wrap items-center gap-2">
         <div
           class="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-nexus-accent-soft text-nexus-accent"
         >
@@ -497,7 +497,8 @@ onBeforeUnmount(() => {
           v-if="nodes.length > 0"
           v-model="selectedNodeId"
           aria-label="选择目标算力节点"
-          class="nexus-select min-w-0 flex-1 sm:max-w-[380px]"
+          :title="selectedNode ? formatNodeDisplay(selectedNode) : undefined"
+          class="nexus-select min-w-0 flex-1 truncate"
         >
           <option v-if="selectedNodeId && !selectedNode" :value="selectedNodeId" disabled>原节点不可用，请重新选择</option>
           <option v-for="node in nodes" :key="node.id" :value="node.id">
@@ -516,11 +517,12 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div class="work-tabs grid shrink-0 grid-cols-[1fr_1.22fr_1fr] gap-1 rounded-xl bg-nexus-elevated/75 p-1 text-xs sm:flex">
+      <div role="group" aria-label="工作台工具" class="work-tabs grid min-w-0 grid-cols-[1fr_1.22fr_1fr] gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/75 p-1 text-xs">
         <button
           type="button"
           class="inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[9px] px-0.5 font-medium transition sm:min-h-9 sm:px-3"
           :class="activeTab === 'exec' ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
+          :aria-pressed="activeTab === 'exec'"
           @click="switchWorkTab('exec')"
         >
           <Code2 class="h-3.5 w-3.5" />脚本执行
@@ -529,6 +531,7 @@ onBeforeUnmount(() => {
           type="button"
           class="inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[9px] px-0.5 font-medium transition sm:min-h-9 sm:px-3"
           :class="activeTab === 'files' ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
+          :aria-pressed="activeTab === 'files'"
           @click="switchWorkTab('files')"
         >
           <FolderOpen class="h-3.5 w-3.5" />远程文件管理
@@ -537,6 +540,7 @@ onBeforeUnmount(() => {
           type="button"
           class="inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[9px] px-0.5 font-medium transition sm:min-h-9 sm:px-3"
           :class="activeTab === 'terminal' ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
+          :aria-pressed="activeTab === 'terminal'"
           @click="switchWorkTab('terminal')"
         >
           <Terminal class="h-3.5 w-3.5" />交互式终端
@@ -571,11 +575,11 @@ onBeforeUnmount(() => {
     />
 
     <!-- 主工作区：左侧执行/文件/终端 + 右侧命令书签库 -->
-    <div v-else class="grid grid-cols-1 gap-4 xl:grid-cols-12">
-      <div class="space-y-4 xl:col-span-8">
+    <div v-else class="workspace-body grid min-w-0 grid-cols-1 items-start gap-4">
+      <div class="min-w-0 space-y-4">
         <!-- 模式一：命令与脚本一键执行 + 内置 6 格高频运维模板 + 历史回看（v-show 切换保活） -->
         <div v-show="activeTab === 'exec'" class="space-y-4">
-          <section class="nexus-card min-w-0 space-y-4 p-3.5 sm:p-5">
+          <section class="script-panel nexus-card min-w-0 space-y-3.5 p-3.5 sm:p-5">
             <div class="editor-tools flex flex-wrap items-center justify-between gap-3">
               <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5 text-xs">
                 <button
@@ -588,6 +592,7 @@ onBeforeUnmount(() => {
                       ? 'bg-nexus-surface text-nexus-accent shadow-sm'
                       : 'text-nexus-muted hover:text-nexus-text'
                   "
+                  :aria-pressed="language === lang"
                   @click="language = lang"
                 >
                   {{ lang === "bash" ? "终端脚本（Bash）" : "Python 代码" }}
@@ -646,21 +651,17 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <!-- 仿终端三色窗头脚本编辑框（亮色柔化外框，深色画布护对比度） -->
-            <div class="overflow-hidden rounded-xl border border-slate-800 bg-[#0e1b31] shadow-sm">
+            <!-- 编辑区始终显示目标节点，切换主题时保持终端对比度。 -->
+            <div class="script-editor overflow-hidden rounded-xl border border-slate-800 bg-[#0e1b31] shadow-sm">
               <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#172943] px-3.5 py-2.5 text-[11px] text-slate-300">
                 <div class="flex items-center gap-2">
-                  <span class="flex items-center gap-1.5" aria-hidden="true">
-                    <span class="h-2.5 w-2.5 rounded-full bg-rose-500/80" />
-                    <span class="h-2.5 w-2.5 rounded-full bg-amber-400/80" />
-                    <span class="h-2.5 w-2.5 rounded-full bg-emerald-400/80" />
-                  </span>
+                  <Terminal aria-hidden="true" class="size-4 shrink-0" :class="canExecute ? 'text-emerald-300' : 'text-slate-400'" />
                   <span class="break-all font-mono text-slate-200">
                     {{ selectedNode ? formatNodeDisplay(selectedNode) : "未选定节点" }}
                   </span>
                 </div>
                 <div class="flex items-center gap-2">
-                  <span class="hidden font-mono text-[10px] text-slate-300 sm:inline">Ctrl + Enter 立即执行</span>
+                  <span class="hidden rounded-md border border-white/15 px-1.5 py-0.5 font-mono text-[11px] text-slate-300 sm:inline">Ctrl + Enter 立即执行</span>
                   <button
                     type="button"
                     class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/90 px-2 py-0.5 text-[10px] text-slate-200 transition hover:border-sky-500/50 hover:text-white"
@@ -674,6 +675,9 @@ onBeforeUnmount(() => {
               </div>
               <textarea
                 v-model="codeText"
+                aria-label="脚本编辑器"
+                spellcheck="false"
+                autocapitalize="off"
                 rows="6"
                 placeholder="输入要在目标节点执行的脚本或 Python 代码（按 Ctrl + Enter 立即运行）..."
                 class="block min-h-44 w-full resize-y bg-transparent p-4 font-mono text-sm leading-6 text-slate-100 outline-none placeholder:text-slate-400 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400"
@@ -685,7 +689,8 @@ onBeforeUnmount(() => {
             <div
               v-if="latestRecord"
               ref="outputSectionRef"
-              class="space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/45 p-3.5"
+              class="script-receipt space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/45 p-3.5"
+              :class="latestRecord.exit_code === 0 ? 'border-l-emerald-500' : 'border-l-rose-500'"
             >
               <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div class="flex flex-wrap items-center gap-2">
@@ -730,7 +735,7 @@ onBeforeUnmount(() => {
               >{{ latestRecord.stdout }}</pre>
               <pre
                 v-if="latestRecord.stderr"
-                class="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-rose-500/30 bg-rose-950/50 p-3 font-mono text-[11px] leading-relaxed text-rose-200"
+                class="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-rose-500/30 bg-rose-950 p-3 font-mono text-[11px] leading-relaxed text-rose-200"
               >{{ latestRecord.stderr }}</pre>
               <div v-if="!latestRecord.stdout && !latestRecord.stderr" class="text-xs text-nexus-muted">
                 命令已结束，无标准输出或错误输出。
@@ -748,7 +753,7 @@ onBeforeUnmount(() => {
               <span class="text-[11px] text-nexus-muted">可先填入编辑器或直接运行，自动使用建议超时</span>
             </div>
             <!-- 双列舒展布局，彻底消除 1440×900 下模板标题被右侧徽章挤断省略号 -->
-            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div class="ops-templates grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div
                 v-for="tpl in opsTemplates"
                 :key="tpl.id"
@@ -773,7 +778,7 @@ onBeforeUnmount(() => {
                     {{ tpl.description }}
                   </p>
                 </div>
-                <div class="flex items-center justify-end gap-1.5 pt-0.5">
+                <div class="flex flex-wrap items-center justify-end gap-2 border-t border-nexus-border pt-2">
                   <button
                     type="button"
                     class="rounded-md border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text hover:border-sky-500/40"
@@ -784,7 +789,7 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     :disabled="!canExecute || execMutation.isPending.value"
-                    class="inline-flex items-center gap-0.5 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-45"
+                    class="inline-flex items-center gap-1 rounded-lg bg-nexus-accent-soft px-2.5 py-1 text-xs font-semibold text-nexus-accent hover:ring-1 hover:ring-inset hover:ring-nexus-accent disabled:opacity-45"
                     @click="applyOpsTemplate(tpl, true)"
                   >
                     <Play class="h-2.5 w-2.5" />
@@ -906,7 +911,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 右侧命令书签库 -->
-      <div class="xl:col-span-4">
+      <div class="min-w-0">
         <SnippetLibraryPanel
           :can-run-now="canExecute"
           :draft-command="draftSnippetCommand"
@@ -919,14 +924,68 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.workbench {
+  --console-bg: #0d1b30;
+  --console-bar: #172941;
+}
+.workspace-tools { container-type: inline-size; }
+.node-picker { flex: 1 1 32rem; }
+.work-tabs { flex: 0 1 calc(22rem * var(--nexus-font-scale)); }
+.work-tabs button { padding-inline: 4px; font-size: calc(.8125rem * var(--nexus-font-scale)); }
+.work-tabs button[aria-pressed="true"] {
+  font-weight: 600;
+  color: white;
+  background: var(--nexus-primary);
+  box-shadow: var(--nexus-shadow-glow);
+}
+@container (max-width: 56rem) {
+  .node-picker, .work-tabs { flex-basis: 100%; }
+}
+@media (min-width: 1280px) {
+  .workspace-body { grid-template-columns: minmax(0, 1fr) clamp(315px, 25vw, 420px); }
+}
+.editor-tools > div:first-child { padding: 3px; gap: 2px; }
+.editor-tools button { min-height: var(--nexus-control-size); }
+.editor-tools button[aria-pressed="true"] { color: var(--nexus-accent); font-weight: 600; }
+.quick-commands button { border: 1px solid var(--nexus-border); }
+.quick-commands button:hover { border-color: rgb(var(--nexus-accent-rgb) / .35); }
+.script-editor {
+  background: var(--console-bg);
+  border-color: var(--console-bar);
+}
+.script-editor > div { background: var(--console-bar); }
+.script-editor > div > div:first-child { min-width: 0; flex: 1; }
+.script-editor > div > div:last-child { flex: none; }
+.script-editor button { min-height: 30px; padding-inline: .625rem; }
+.script-editor:focus-within { box-shadow: 0 0 0 3px var(--nexus-glow-primary); }
+.script-editor textarea {
+  line-height: 1.75;
+  tab-size: 4;
+  caret-color: #72e1c4;
+}
+.script-receipt { border-left-width: 3px; }
+.ops-templates > div { background: rgb(var(--nexus-elevated-rgb) / .44); }
+.ops-templates p { font-size: calc(.8125rem * var(--nexus-font-scale)); line-height: 1.58; }
+.ops-templates button { min-height: var(--nexus-control-size); }
+@media (max-width: 639px), (pointer: coarse) {
+  .workbench button { min-height: 44px; }
+  .work-tabs button { flex-direction: column; gap: 4px; padding-block: 6px; }
+  .editor-tools > div, .editor-tools > div > button { flex-grow: 1; justify-content: center; }
+}
 @media (max-width: 639px) {
   .node-picker select { order: 1; flex: 1 0 100%; }
-  .node-picker button { margin-inline-start: auto; min-height: 44px; }
-  .work-tabs button { flex-direction: column; gap: 3px; padding-block: 6px; }
-  .editor-tools > div, .editor-tools > div > button { flex-grow: 1; justify-content: center; }
-  .editor-tools button { min-height: 44px; }
+  .node-picker button { margin-inline-start: auto; }
+  .work-tabs button { font-size: calc(.75rem * var(--nexus-font-scale)); text-wrap: balance; }
+  .editor-tools > div:last-child label { width: 100%; gap: 8px; }
+  .editor-tools > div:last-child input { margin-inline-start: auto; min-height: 44px; }
+  .script-editor > div { padding: 6px 10px; }
+  .script-editor > div > div:first-child { gap: 5px; }
+  .script-editor button { padding-inline: 6px; }
+  .editor-tools > div:last-child button { width: 100%; }
   .quick-commands { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .quick-commands > span { grid-column: 1 / -1; }
-  .quick-commands button { min-height: 44px; }
+  .quick-commands button { padding-inline: 4px; }
+  .script-editor textarea { font-size: max(16px, calc(.875rem * var(--nexus-font-scale))); }
+  .ops-templates button { flex: 1 1 auto; }
 }
 </style>

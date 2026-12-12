@@ -172,7 +172,7 @@ const oauthLabel: Record<string, string> = {
 <template>
   <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
     <section class="nexus-card space-y-3.5 p-5">
-      <div class="flex items-center gap-2">
+      <div class="panel-heading flex items-center gap-2">
         <KeyRound class="h-4 w-4 text-amber-600 dark:text-amber-400" />
         <h3 class="text-sm font-semibold text-nexus-text">导出账号凭证（迁移到新服务器）</h3>
       </div>
@@ -195,7 +195,7 @@ const oauthLabel: Record<string, string> = {
     </section>
 
     <section class="nexus-card space-y-3.5 p-5">
-      <div class="flex items-center gap-2">
+      <div class="panel-heading flex items-center gap-2">
         <Upload class="h-4 w-4 text-blue-600 dark:text-blue-400" />
         <h3 class="text-sm font-semibold text-nexus-text">导入账号凭证</h3>
       </div>

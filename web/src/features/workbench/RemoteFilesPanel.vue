@@ -527,10 +527,10 @@ async function confirmDelete(): Promise<void> {
 </script>
 
 <template>
-  <section class="nexus-card space-y-3.5 p-5 text-xs">
+  <section class="file-workspace nexus-card min-w-0 space-y-3.5 p-3.5 text-xs sm:p-5">
     <!-- 工具栏：面包屑路径 + 新建文件/目录/刷新 -->
-    <div class="flex flex-wrap items-center justify-between gap-2.5">
-      <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+    <div class="file-tools flex flex-wrap items-center justify-between gap-3">
+      <div class="path-tools flex min-w-0 flex-wrap items-center gap-2">
         <button
           type="button"
           :disabled="!currentPath || loading"
@@ -541,7 +541,7 @@ async function confirmDelete(): Promise<void> {
           <ArrowUp class="h-3.5 w-3.5" />
           上级
         </button>
-        <div class="flex flex-wrap items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated px-2.5 py-1 font-mono text-[11px]">
+        <div class="file-path flex min-w-0 flex-wrap items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/60 px-3 font-mono text-xs">
           <button
             type="button"
             class="text-sky-600 hover:underline dark:text-sky-400"
@@ -572,12 +572,13 @@ async function confirmDelete(): Promise<void> {
         </button>
       </div>
 
-      <div class="flex flex-wrap items-center gap-1.5">
-        <div class="relative w-40">
+      <div class="file-actions flex min-w-0 flex-wrap items-center gap-2">
+        <div class="relative min-w-0 flex-1">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
           <input
             v-model="filterKeyword"
             type="text"
+            aria-label="过滤文件名"
             placeholder="过滤文件名..."
             class="nexus-input py-1 pl-7 pr-2 text-[11px]"
           />
@@ -594,10 +595,10 @@ async function confirmDelete(): Promise<void> {
         <button
           type="button"
           :disabled="!canAccess"
-          class="nexus-btn-secondary py-1 text-[11px]"
+          class="nexus-btn-primary py-1 text-xs"
           @click="openCreateFile"
         >
-          <FilePlus2 class="h-3.5 w-3.5 text-sky-500" />
+          <FilePlus2 class="h-3.5 w-3.5" />
           新建文件
         </button>
         <button
@@ -632,7 +633,7 @@ async function confirmDelete(): Promise<void> {
     <!-- 快捷锚点条：最近访问子目录 + 安全联动终端排查 /tmp 推理日志 + 目录统计 -->
     <div
       v-if="canAccess"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border/70 bg-nexus-elevated/45 px-3 py-1.5 text-[11px]"
+      class="file-shortcuts flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-nexus-border pt-3 text-xs"
     >
       <div class="flex flex-wrap items-center gap-1.5">
         <span class="text-nexus-muted">快捷锚点：</span>
@@ -698,11 +699,11 @@ async function confirmDelete(): Promise<void> {
       compact
     />
 
-    <div v-else class="overflow-x-auto rounded-xl border border-nexus-border">
-      <table class="w-full text-left text-xs">
+    <div v-else class="file-list overflow-x-auto rounded-xl border border-nexus-border">
+      <table aria-label="远程文件列表" class="w-full text-left text-xs">
         <thead class="border-b border-nexus-border bg-nexus-elevated text-nexus-muted">
           <tr>
-            <th class="px-3 py-2 font-medium">
+            <th :aria-sort="sortField === 'name' ? (sortOrder === 'asc' ? 'ascending' : 'descending') : 'none'" class="px-3 py-2 font-medium">
               <button type="button" class="inline-flex items-center gap-1 hover:text-nexus-text" @click="toggleSort('name')">
                 名称
                 <ArrowUp v-if="sortField === 'name' && sortOrder === 'asc'" class="h-3 w-3 text-sky-500" />
@@ -710,7 +711,7 @@ async function confirmDelete(): Promise<void> {
                 <ArrowUpDown v-else class="h-3 w-3 opacity-50" />
               </button>
             </th>
-            <th class="px-3 py-2 text-right font-medium">
+            <th :aria-sort="sortField === 'size' ? (sortOrder === 'asc' ? 'ascending' : 'descending') : 'none'" class="px-3 py-2 text-right font-medium">
               <button type="button" class="inline-flex items-center gap-1 hover:text-nexus-text" @click="toggleSort('size')">
                 大小
                 <ArrowUp v-if="sortField === 'size' && sortOrder === 'asc'" class="h-3 w-3 text-sky-500" />
@@ -718,7 +719,7 @@ async function confirmDelete(): Promise<void> {
                 <ArrowUpDown v-else class="h-3 w-3 opacity-50" />
               </button>
             </th>
-            <th class="hidden px-3 py-2 font-medium sm:table-cell">
+            <th :aria-sort="sortField === 'modified_at' ? (sortOrder === 'asc' ? 'ascending' : 'descending') : 'none'" class="hidden px-3 py-2 font-medium sm:table-cell">
               <button type="button" class="inline-flex items-center gap-1 hover:text-nexus-text" @click="toggleSort('modified_at')">
                 修改时间
                 <ArrowUp v-if="sortField === 'modified_at' && sortOrder === 'asc'" class="h-3 w-3 text-sky-500" />
@@ -967,3 +968,51 @@ async function confirmDelete(): Promise<void> {
     />
   </section>
 </template>
+
+<style scoped>
+.file-workspace { container-type: inline-size; }
+.path-tools, .file-actions { flex: 1 1 100%; }
+.file-path {
+  flex: 1 1 12rem;
+  min-height: var(--nexus-control-size);
+  overflow-wrap: anywhere;
+}
+.file-path button, .file-shortcuts button {
+  max-inline-size: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.file-actions > button:last-child { min-width: var(--nexus-control-size); }
+.file-shortcuts > div { min-width: 0; }
+.file-list th { font-weight: 600; color: var(--nexus-secondary); }
+.file-list th[aria-sort]:not([aria-sort="none"]) { color: var(--nexus-accent); }
+.file-list th button { white-space: nowrap; }
+.file-list tbody tr:is(:hover, :focus-within) { background: var(--nexus-accent-soft); }
+.file-list tbody tr button { min-height: var(--nexus-control-size); }
+.file-list tbody td:first-child > button { max-width: min(34cqw, 22rem); }
+@container (max-width: 650px) {
+  .file-list :is(th, td):nth-child(3) { display: none; }
+  .file-actions > div { flex-basis: 100%; }
+  .file-actions > button:not(:last-child) { flex-grow: 1; }
+}
+@container (max-width: 470px) {
+  .file-path { order: 1; flex-basis: 100%; }
+  .path-tools > button:last-child { margin-inline-start: auto; }
+  .file-list table, .file-list thead, .file-list tbody { display: block; }
+  .file-list tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding: 4px;
+  }
+  .file-list :is(th, td) { padding: 2px 8px; }
+  .file-list th:last-child { display: none; }
+  .file-list tbody td:first-child > button { max-width: 100%; }
+  .file-list td:last-child { grid-column: 1 / -1; }
+  .file-list td:last-child button:not(.hidden) { min-width: 44px; justify-content: center; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .file-workspace button { min-height: 44px; }
+  .file-actions > button:last-child { min-width: 44px; }
+}
+</style>

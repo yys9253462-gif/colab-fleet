@@ -69,6 +69,7 @@ function handleClick(): void {
 <template>
   <component
     :is="clickable ? 'button' : 'div'"
+    :data-tone="tone"
     :type="clickable ? 'button' : undefined"
     class="metric-card nexus-card-hover group relative flex w-full min-w-0 flex-col overflow-hidden p-3.5 text-left sm:p-5"
     :class="
@@ -78,11 +79,12 @@ function handleClick(): void {
     "
     @click="handleClick"
   >
-    <div class="metric-caption flex items-center justify-between gap-1 sm:min-h-7 sm:gap-2">
-      <span class="text-xs font-medium text-nexus-secondary">{{ label }}</span>
+    <div class="metric-caption flex min-w-0 items-center justify-between gap-1 sm:min-h-7 sm:gap-2">
+      <span class="metric-label text-xs font-medium text-nexus-secondary">{{ label }}</span>
       <div
         v-if="$slots.icon"
-        class="metric-mark flex size-6 shrink-0 items-center justify-center rounded-lg sm:size-8 sm:rounded-[10px] [&>svg]:size-[15px] sm:[&>svg]:size-[17px]"
+        aria-hidden="true"
+        class="metric-mark relative flex size-6 shrink-0 items-center justify-center rounded-lg sm:size-8 sm:rounded-[10px] [&>svg]:size-[15px] sm:[&>svg]:size-[17px]"
         :class="iconWrapClass"
       >
         <slot name="icon" />
@@ -93,7 +95,7 @@ function handleClick(): void {
       <div v-if="loading" class="nexus-skeleton h-8 w-28" />
       <div v-else class="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
         <div class="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-          <span class="nexus-display break-words text-[1.5rem] font-semibold leading-tight text-nexus-text tabular-nums sm:text-[2rem]">
+          <span class="metric-value nexus-display break-words text-[1.5rem] font-semibold leading-tight text-nexus-text tabular-nums sm:text-[2rem]">
             {{ value }}
           </span>
           <span v-if="unit" class="shrink-0 whitespace-nowrap text-[11px] font-medium text-nexus-muted sm:text-xs">
@@ -121,3 +123,50 @@ function handleClick(): void {
     </div>
   </component>
 </template>
+
+<style scoped>
+.metric-card { --mark: var(--nexus-accent-rgb); }
+.metric-card[data-tone="emerald"] { --mark: 13 163 126; }
+.metric-card[data-tone="sky"] { --mark: 12 141 201; }
+.metric-card[data-tone="amber"] { --mark: 229 136 26; }
+.metric-card[data-tone="rose"] { --mark: 231 73 112; }
+.metric-card[data-tone="indigo"] { --mark: 83 105 227; }
+.metric-mark {
+  background-color: rgb(var(--mark) / .105);
+  box-shadow: inset 0 0 0 1px rgb(var(--mark) / .13);
+}
+.metric-mark :deep(svg) { stroke-width: 1.85; }
+.metric-value { overflow-wrap: anywhere; }
+@media (min-width: 640px) {
+  .metric-label { font-size: var(--nexus-label-size); font-weight: 550; }
+  .metric-caption { position: relative; }
+  .metric-mark { border-radius: 11px; height: 34px; width: 34px; }
+  .metric-mark::after {
+    position: absolute;
+    content: "";
+    pointer-events: none;
+    inset: -32px -35px -18px -56px;
+    background-image: radial-gradient(rgb(var(--mark) / .26) 1px, transparent 1.2px);
+    background-size: 7px 7px;
+    mask-image: radial-gradient(ellipse 66% 70% at 58% 58%, transparent 26%, black 58%, transparent 100%);
+    opacity: .68;
+  }
+  .metric-card::before {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+    top: 0;
+    right: 0;
+    width: 168px;
+    height: 112px;
+    background: radial-gradient(ellipse 100% 100% at 100% 0, rgb(var(--mark) / .085),transparent 83%);
+  }
+  .metric-amount { margin-block: 6px 4px; }
+  .metric-detail { font-size: var(--nexus-label-size); }
+  .metric-value { font-size: calc(2.125rem * var(--nexus-font-scale)); letter-spacing: -.035em; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  button.metric-card .metric-mark { transition: transform .26s var(--nexus-ease); }
+  button.metric-card:hover .metric-mark { transform: translateY(-2px); }
+}
+</style>

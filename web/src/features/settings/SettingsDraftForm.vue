@@ -8,8 +8,8 @@ const { query, dirty, save, reset, busy } = useSettingsDraft();
 </script>
 
 <template>
-  <section class="nexus-card space-y-4 p-4 sm:p-5">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+  <section class="draft-panel nexus-card flex min-w-0 flex-col gap-4 p-4 sm:p-5">
+    <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
       <h3 class="text-sm font-semibold text-nexus-text">{{ title }}</h3>
       <span v-if="query.data.value?.updated_at" class="num-tabular text-xs text-nexus-muted">
         最近保存：{{ formatDateTime(query.data.value.updated_at) }}
@@ -21,9 +21,9 @@ const { query, dirty, save, reset, busy } = useSettingsDraft();
     </div>
     <p v-else-if="!query.data.value" role="status" class="text-sm text-nexus-muted">正在读取系统设置…</p>
     <template v-else>
-      <fieldset :disabled="busy" class="min-w-0 space-y-4"><slot /></fieldset>
+      <fieldset :disabled="busy" class="min-w-0 flex-1 space-y-4"><slot /></fieldset>
       <div class="flex flex-wrap items-center justify-end gap-2 border-t border-nexus-border pt-3 text-xs">
-        <span v-if="dirty" class="mr-auto text-amber-700 dark:text-amber-300">有未保存改动</span>
+        <span v-if="dirty" role="status" class="mr-auto rounded-md bg-amber-500/10 px-2 py-1 text-amber-800 dark:text-amber-300">有未保存改动</span>
         <button v-if="dirty" type="button" :disabled="busy" class="nexus-btn-secondary" @click="reset">
           <RotateCcw class="h-3.5 w-3.5" />还原更改
         </button>
@@ -34,3 +34,21 @@ const { query, dirty, save, reset, busy } = useSettingsDraft();
     </template>
   </section>
 </template>
+
+<style scoped>
+.draft-panel :deep(fieldset > label:has(input[type="checkbox"])) {
+  align-items: flex-start;
+  padding: 12px;
+  border: 1px solid var(--nexus-border);
+  border-radius: 12px;
+  background: rgb(var(--nexus-elevated-rgb) / .48);
+}
+.draft-panel :deep(fieldset > label:has(input:checked)) {
+  background: var(--nexus-accent-soft);
+  border-color: rgb(var(--nexus-accent-rgb) / .24);
+}
+@media (max-width: 479px) {
+  .draft-panel [role="status"] { flex-basis: 100%; }
+  .draft-panel > div:last-child > button { flex: 1 1 auto; }
+}
+</style>

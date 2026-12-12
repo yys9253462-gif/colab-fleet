@@ -114,7 +114,7 @@ function handleToastAction(item: ToastMessage) {
         <div
           v-for="item in visibleToasts"
           :key="item.id"
-          class="pointer-events-auto relative flex items-start justify-between gap-2.5 overflow-hidden rounded-2xl border border-nexus-border-strong bg-nexus-surface/95 py-3 pl-4 pr-3 shadow-2xl backdrop-blur-xl"
+          class="pointer-events-auto relative flex items-start justify-between gap-2.5 overflow-hidden rounded-2xl border border-nexus-border-strong bg-nexus-surface/95 py-3.5 pl-4 pr-3 shadow-glass backdrop-blur-xl"
         >
           <span
             aria-hidden="true"
@@ -136,10 +136,10 @@ function handleToastAction(item: ToastMessage) {
             />
             <Info v-else class="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
             <div class="min-w-0">
-              <div class="text-xs font-semibold leading-snug text-nexus-text">{{ item.title }}</div>
+              <div class="text-sm font-semibold leading-snug text-nexus-text">{{ item.title }}</div>
               <div
                 v-if="item.detail"
-                class="mt-0.5 break-words text-[11px] leading-relaxed text-nexus-muted"
+                class="mt-1 break-words text-[11px] leading-relaxed text-nexus-muted"
               >
                 {{ item.detail }}
               </div>

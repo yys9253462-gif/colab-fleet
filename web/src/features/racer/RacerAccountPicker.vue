@@ -71,14 +71,14 @@ function accountChannelTag(acc: Account): string {
       </div>
     </div>
 
-    <div v-else class="flex flex-wrap gap-2">
+    <div v-else class="account-options grid gap-2">
       <button
         v-for="acc in accounts"
         :key="acc.id"
         type="button"
         :disabled="!canRaceNormally(acc)"
         :aria-pressed="selectedAccountIds?.includes(acc.id) ?? false"
-        class="flex min-h-11 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors [overflow-wrap:anywhere] disabled:cursor-not-allowed disabled:text-nexus-muted max-sm:w-full"
+        class="flex min-h-11 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border px-3 py-2.5 text-left text-xs transition-colors [overflow-wrap:anywhere] disabled:cursor-not-allowed disabled:text-nexus-muted"
         :class="
           selectedAccountIds?.includes(acc.id)
             ? 'border-nexus-accent bg-nexus-accent-soft font-medium text-nexus-accent'
@@ -90,7 +90,7 @@ function accountChannelTag(acc: Account): string {
           class="h-1.5 w-1.5 shrink-0 rounded-full"
           :class="acc.active_gpu_count > 0 || acc.status !== 'active' ? 'bg-amber-400' : 'bg-emerald-500'"
         />
-        <span class="font-semibold">{{ acc.alias }}</span>
+        <span class="min-w-0 text-sm font-semibold">{{ acc.alias }}</span>
         <span v-if="acc.active_gpu_count > 0" class="rounded-md bg-amber-500/12 px-1.5 py-0.5 font-medium text-amber-800 dark:text-amber-300">
           已有显卡 · {{ acc.active_gpu_count }} 张
         </span>
@@ -105,7 +105,7 @@ function accountChannelTag(acc: Account): string {
         >
           {{ accountChannelTag(acc) }}
         </span>
-        <Check v-if="selectedAccountIds?.includes(acc.id)" class="h-3 w-3 shrink-0 text-sky-500" />
+        <Check v-if="selectedAccountIds?.includes(acc.id)" class="h-3.5 w-3.5 shrink-0 text-nexus-accent" />
       </button>
     </div>
 
@@ -128,3 +128,7 @@ function accountChannelTag(acc: Account): string {
     </p>
   </div>
 </template>
+
+<style scoped>
+.account-options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+</style>

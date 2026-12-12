@@ -44,7 +44,7 @@ const emit = defineEmits<{
 
 <template>
   <div
-    class="relative flex flex-col items-center justify-center overflow-hidden rounded-xl border border-nexus-border bg-nexus-surface text-center"
+    class="empty-surface relative flex flex-col items-center justify-center overflow-hidden rounded-xl border border-nexus-border bg-nexus-surface text-center"
     :class="compact ? 'px-5 py-7' : 'px-6 py-11'"
   >
     <div
@@ -53,7 +53,7 @@ const emit = defineEmits<{
     />
 
     <div
-      class="relative flex items-center justify-center rounded-2xl bg-nexus-accent-soft ring-4 ring-nexus-surface"
+      class="empty-art relative flex items-center justify-center rounded-2xl bg-nexus-accent-soft ring-4 ring-nexus-surface"
       :class="compact ? 'h-12 w-12' : 'h-16 w-16'"
     >
       <slot name="icon">
@@ -163,3 +163,22 @@ const emit = defineEmits<{
     </p>
   </div>
 </template>
+
+<style scoped>
+.empty-surface { border-radius: var(--nexus-radius); }
+.empty-art {
+  box-shadow: 0 0 0 5px var(--nexus-surface), 0 0 0 6px var(--nexus-border), 0 10px 25px -8px var(--nexus-glow-primary);
+}
+.empty-art::before, .empty-art::after {
+  content: "";
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  top: 18%;
+  right: -22px;
+  border-radius: 50%;
+  background-color: var(--nexus-accent);
+  opacity: .55;
+}
+.empty-art::after { top: 70%; left: -23px; height: 4px; width: 4px; }
+</style>
