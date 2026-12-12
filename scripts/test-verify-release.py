@@ -65,6 +65,23 @@ class Verification(unittest.TestCase):
         self.enterContext(redirect_stderr(io.StringIO()))
         self.enterContext(patch.object(vr.subprocess, "Popen", side_effect=AssertionError("禁止执行测试包")))
 
+    def test_linker_version_after_binary_data(self):
+        # 链接器写入的带 v 版本串紧接上一只读常量，不保证起始位置前有空字节。
+        binary = self.folder / vr.AMD64
+        marker = b"\0v" + self.version.encode() + b"\0"
+        template = binary.read_bytes()
+        for prefix in (b"\0\0\x60?", b"\0\0\xa0D", b"\xbb\0\0\xc0"):
+            with self.subTest(prefix=prefix):
+                binary.write_bytes(template.replace(marker, prefix + marker[1:]))
+                write_manifest(self.folder)
+                vr.main(self.args)
+        for wrong in (b"v12.0.1\0", b"v2.0.10\0", b"v2.0.1-dev\0", b"2.0.1x\0"):
+            with self.subTest(wrong=wrong):
+                binary.write_bytes(template.replace(marker, wrong))
+                write_manifest(self.folder)
+                with self.assertRaisesRegex(ValueError, "内嵌版本"):
+                    vr.main(self.args)
+
     def test_static_comparison_never_starts_program(self):
         second = self.root / "compare"
         shutil.copytree(self.folder, second)

@@ -192,7 +192,11 @@ def verify(folder, version, *, trusted=None, compare=None, repo=None, commit=Non
         require(path.stat().st_size <= 256 << 20, f"程序大小超出验收范围 {name}")
         data = path.read_bytes()
         require(matches_platform(name, data), f"程序平台或架构不符 {name}")
-        require(any(b"\0" + tag.encode() + b"\0" in data for tag in (version, "v" + version)),
+        # Go 的 -X 字符串以 NUL 结束，但前一个字节可以属于相邻常量。
+        # 发行标签的 v 本身分隔版本数字。兼容无 v 的旧版时仍要求左侧 NUL，
+        # 防止把 12.0.1 的数字后缀当作 2.0.1。
+        suffix = version.encode("ascii") + b"\0"
+        require(b"v" + suffix in data or b"\0" + suffix in data,
                 f"程序内嵌版本标记不符 {name}")
     print("附件 11/11、ZIP 3/3 完整" + ("，两个目录一致" if compare else "")
           + f"，清单 SHA-256 {digest}", flush=True)
