@@ -30,6 +30,7 @@ import { formatCu, formatCuRate, maskSensitive } from "@/shared/utils/format";
 import { handleTabListKeydown } from "@/shared/utils/useTabKeyboard";
 import AuditLogsTable from "./AuditLogsTable.vue";
 import LedgerRecordsTable from "./LedgerRecordsTable.vue";
+import { formatLedgerAmount, ledgerRecordParams, type LedgerGpuFilter } from "./ledgerRecords";
 
 type LedgerSummaryOut = components["schemas"]["LedgerSummaryOut"];
 type AuditExportOut = components["schemas"]["AuditExportOut"];
@@ -78,11 +79,14 @@ const detailTab = ref<"records" | "audit">(route.query.tab === "audit" ? "audit"
 const auditAction = ref("");
 const auditStatus = ref("");
 const drillAccountId = ref<string>(typeof route.query.account === "string" ? route.query.account : "");
-const drillGpuType = ref<string>(typeof route.query.gpu === "string" ? route.query.gpu : "");
+const routeGpu = computed<LedgerGpuFilter>(() =>
+  typeof route.query.gpu === "string" && route.query.gpu ? route.query.gpu : route.query.gpu_unassigned === "true" ? null : ""
+);
+const drillGpuType = ref<LedgerGpuFilter>(routeGpu.value);
 
 watch(
-  () => [route.query.tab, route.query.account, route.query.gpu] as const,
-  ([rawTab, rawAcc, rawGpu]) => {
+  () => [route.query.tab, route.query.account] as const,
+  ([rawTab, rawAcc]) => {
     if (rawTab === "audit" || rawTab === "records") {
       detailTab.value = rawTab;
     }
@@ -90,14 +94,15 @@ watch(
       drillAccountId.value = rawAcc;
       detailTab.value = "records";
     }
-    if (typeof rawGpu === "string" && rawGpu) {
-      drillGpuType.value = rawGpu;
-      detailTab.value = "records";
-    }
   }
 );
 
-function toggleGpuDrill(gpuType: string): void {
+watch(routeGpu, (gpu) => {
+  drillGpuType.value = gpu;
+  if (gpu !== "") detailTab.value = "records";
+});
+
+function toggleGpuDrill(gpuType: LedgerGpuFilter): void {
   drillGpuType.value = drillGpuType.value === gpuType ? "" : gpuType;
   detailTab.value = "records";
 }
@@ -165,25 +170,20 @@ function todayStamp(): string {
   return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
 }
 
-const hasLedgerFilters = computed(() => Boolean(drillAccountId.value || drillGpuType.value));
+const hasLedgerFilters = computed(() => Boolean(drillAccountId.value) || drillGpuType.value !== "");
 
 async function exportLedgerCsv(): Promise<void> {
   if (exportingCsv.value) return;
   exportingCsv.value = true;
   try {
-    const qs = new URLSearchParams({
-      mode: mode.value,
-      days: String(days.value)
-    });
+    const qs = ledgerRecordParams(mode.value, days.value, drillAccountId.value, drillGpuType.value);
     const scope = [mode.value === "live" ? "真实云端" : "仿真演练", `近 ${days.value} 天`];
     if (drillAccountId.value) {
-      qs.set("account_id", drillAccountId.value);
       const alias = filterableAccounts.value.find(item => item.account_id === drillAccountId.value)?.account_alias;
       scope.push(`账号筛选「${maskSensitive(alias || drillAccountId.value, ui.privacyMask, 2, 1)}」`);
     }
-    if (drillGpuType.value) {
-      qs.set("gpu_type", drillGpuType.value);
-      scope.push(`显卡筛选「${drillGpuType.value}」`);
+    if (drillGpuType.value !== "") {
+      scope.push(`显卡筛选「${drillGpuType.value ?? "未关联显卡"}」`);
     }
     const filename = `算力账单-${mode.value}-${days.value}天${hasLedgerFilters.value ? "-已筛选" : ""}-${todayStamp()}.csv`;
     const headers: Record<string, string> = {};
@@ -390,7 +390,7 @@ const pruneMutation = useMutation({
     <div class="grid grid-cols-1 gap-3 min-[360px]:grid-cols-2 sm:gap-4 xl:grid-cols-4">
       <MetricCard
         label="今日已耗算力"
-        :value="(summary?.today_consumed_cu ?? 0).toFixed(2)"
+        :value="formatLedgerAmount(summary?.today_consumed_cu ?? 0)"
         unit="计算单元"
         :subtitle="`当前口径：${mode === 'live' ? '真实云端实扣' : '仿真演练'}`"
         tone="amber"
@@ -401,7 +401,7 @@ const pruneMutation = useMutation({
 
       <MetricCard
         :label="`近 ${days} 天窗口消耗`"
-        :value="(summary?.window_consumed_cu ?? 0).toFixed(2)"
+        :value="formatLedgerAmount(summary?.window_consumed_cu ?? 0)"
         unit="计算单元"
         :subtitle="`日均 ${((summary?.window_consumed_cu ?? 0) / days).toFixed(2)} 计算单元/天`"
         tone="sky"
@@ -566,19 +566,20 @@ const pruneMutation = useMutation({
             type="button"
             class="block w-full space-y-1 rounded-xl border px-2.5 py-2 text-left transition"
             :class="
-              drillGpuType === (item.gpu_type || '')
+              drillGpuType === (item.gpu_type || null)
                 ? 'border-blue-500/45 bg-blue-500/8 ring-1 ring-blue-500/20'
                 : 'border-transparent hover:border-nexus-border hover:bg-nexus-elevated/60'
             "
-            :title="drillGpuType === (item.gpu_type || '') ? '再次点击取消显卡筛选' : `点击联动筛选「${item.gpu_type || '未知显卡'}」账单流水`"
-            @click="toggleGpuDrill(item.gpu_type || '')"
+            :aria-pressed="drillGpuType === (item.gpu_type || null)"
+            :title="drillGpuType === (item.gpu_type || null) ? '再次点击取消显卡筛选' : `点击联动筛选「${item.gpu_type || '未关联显卡'}」账单流水`"
+            @click="toggleGpuDrill(item.gpu_type || null)"
           >
             <div class="flex items-center justify-between gap-2 text-xs">
               <span class="truncate font-mono font-medium text-nexus-text">
-                {{ item.gpu_type || "未知显卡" }}
+                {{ item.gpu_type || "未关联显卡" }}
               </span>
               <span class="num-tabular shrink-0 text-[11px] text-nexus-muted">
-                {{ formatCu(item.consumed_cu, 2) }} · {{ item.duration_minutes.toFixed(0) }} 分钟
+                {{ formatLedgerAmount(item.consumed_cu) }} 计算单元 · {{ item.duration_minutes.toFixed(0) }} 分钟
               </span>
             </div>
             <div class="h-1.5 overflow-hidden rounded-full bg-nexus-elevated">
@@ -628,7 +629,7 @@ const pruneMutation = useMutation({
                 }}
               </span>
               <span class="num-tabular shrink-0 text-[11px] text-nexus-muted">
-                {{ formatCu(item.consumed_cu, 2) }} · {{ item.records_count }} 笔
+                {{ formatLedgerAmount(item.consumed_cu) }} 计算单元 · {{ item.records_count }} 笔
               </span>
             </div>
             <div class="h-1.5 overflow-hidden rounded-full bg-nexus-elevated">

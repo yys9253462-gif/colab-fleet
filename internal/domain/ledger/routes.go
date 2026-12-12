@@ -3,6 +3,7 @@ package ledger
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -47,6 +48,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Mode          string `query:"mode" doc:"口径过滤：live 或 simulation"`
 		AccountID     string `query:"account_id" doc:"按账号编号过滤"`
 		GPUType       string `query:"gpu_type" doc:"按显卡档位过滤"`
+		GPUUnassigned bool   `query:"gpu_unassigned" doc:"仅筛选未关联显卡档位的流水；不能与非空 gpu_type 同时使用"`
 		Days          int    `query:"days" minimum:"0" maximum:"365" doc:"按最近 N 天筛选（0 表示不限）"`
 		Limit         int    `query:"limit" default:"50" minimum:"1" maximum:"500" doc:"分页条数"`
 		Offset        int    `query:"offset" default:"0" minimum:"0" maximum:"100000" doc:"分页偏移量"`
@@ -63,12 +65,19 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Path:        "/api/ledger/records",
 		Summary:     "分页查询算力消耗账单流水",
 		Tags:        []string{"账单与系统治理"},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusInternalServerError},
 	}, func(ctx context.Context, input *recordsInput) (*recordsOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		items, total, err := svc.ListRecords(ctx, input.Mode, input.AccountID, input.GPUType, input.Days, input.Limit, input.Offset)
+		items, total, err := svc.listFilteredRecords(ctx, ledgerRecordFilter{
+			mode: input.Mode, accountID: input.AccountID, gpuType: input.GPUType,
+			days: input.Days, gpuUnassigned: input.GPUUnassigned,
+		}, input.Limit, input.Offset)
 		if err != nil {
+			if errors.Is(err, ErrInvalidLedgerInput) {
+				return nil, mapLedgerError(err)
+			}
 			return nil, huma.Error500InternalServerError("查询算力账单流水失败")
 		}
 		out := &recordsOutput{}
@@ -345,6 +354,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 }
 
 // MountCSVExport 在 chi 路由器上挂载带 UTF-8 BOM 的算力账单 CSV 附件导出端点 GET /api/ledger/export.csv。
+// mode、account_id、days、gpu_type、gpu_unassigned 与明细查询一致。仅未关联显卡与指定档位互斥（HTTP 400）。
 // X-Nexus-Exported-Rows 和 X-Nexus-Matched-Rows 分别表示 CSV 数据行数和同一快照下的匹配总数。
 func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 	r.Get("/api/ledger/export.csv", func(w http.ResponseWriter, req *http.Request) {
@@ -370,15 +380,27 @@ func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 				days = v
 			}
 		}
-		export, expErr := svc.exportRecordsCSV(
-			req.Context(),
-			q.Get("mode"),
-			q.Get("account_id"),
-			q.Get("gpu_type"),
-			days,
-		)
+		var unassigned bool
+		if raw := strings.TrimSpace(q.Get("gpu_unassigned")); raw != "" {
+			var err error
+			if unassigned, err = strconv.ParseBool(raw); err != nil {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"detail":"gpu_unassigned 需要布尔值 true 或 false"}`))
+				return
+			}
+		}
+		export, expErr := svc.exportRecordsCSV(req.Context(), ledgerRecordFilter{
+			mode: q.Get("mode"), accountID: q.Get("account_id"), gpuType: q.Get("gpu_type"),
+			days: days, gpuUnassigned: unassigned,
+		})
 		if expErr != nil {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			if errors.Is(expErr, ErrInvalidLedgerInput) {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"detail": expErr.Error()})
+				return
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"detail":"导出算力账单表格失败"}`))
 			return

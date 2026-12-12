@@ -217,7 +217,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		       CASE WHEN s.account_key = '' THEN s.legacy_alias ELSE COALESCE(NULLIF(a.alias, ''),
 		           (SELECT h.account_alias FROM ledger_records h
 		            WHERE h.account_id = s.account_key AND h.mode = ? AND h.created_at < ? AND h.account_alias <> ''
-		            ORDER BY REPLACE(h.created_at, ' ', 'T') DESC, h.id DESC LIMIT 1), '') END,
+		            ORDER BY `+utcTimelineOrderSQL+` LIMIT 1), '') END,
 		       s.consumed, s.entries
 		FROM spend s LEFT JOIN accounts a ON a.id = s.account_key
 		ORDER BY s.consumed DESC, s.account_key, s.legacy_alias`,
@@ -321,7 +321,30 @@ func (s *Service) ListRecords(
 	modeParam, accountID, gpuType string,
 	days, limit, offset int,
 ) ([]LedgerRecordOut, int, error) {
-	return s.listRecordsWithMaxLimit(ctx, s.store.Reader(), s.resolveMode(ctx, modeParam), accountID, gpuType, days, limit, offset, 500)
+	return s.listFilteredRecords(ctx, ledgerRecordFilter{mode: modeParam, accountID: accountID, gpuType: gpuType, days: days}, limit, offset)
+}
+
+type ledgerRecordFilter struct {
+	mode, accountID, gpuType string
+	days                     int
+	gpuUnassigned            bool
+}
+
+func (s *Service) resolveRecordFilter(ctx context.Context, filter ledgerRecordFilter) (ledgerRecordFilter, error) {
+	filter.gpuType = strings.TrimSpace(filter.gpuType)
+	if filter.gpuUnassigned && filter.gpuType != "" {
+		return ledgerRecordFilter{}, fmt.Errorf("%w：不能同时筛选指定显卡档位和未关联显卡的流水", ErrInvalidLedgerInput)
+	}
+	filter.mode = s.resolveMode(ctx, filter.mode)
+	return filter, nil
+}
+
+func (s *Service) listFilteredRecords(ctx context.Context, query ledgerRecordFilter, limit, offset int) ([]LedgerRecordOut, int, error) {
+	filter, err := s.resolveRecordFilter(ctx, query)
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.listRecordsWithMaxLimit(ctx, s.store.Reader(), filter, limit, offset, 500)
 }
 
 type ledgerReader interface {
@@ -332,8 +355,8 @@ type ledgerReader interface {
 func (s *Service) listRecordsWithMaxLimit(
 	ctx context.Context,
 	reader ledgerReader,
-	mode, accountID, gpuType string,
-	days, limit, offset, maxLimit int,
+	filter ledgerRecordFilter,
+	limit, offset, maxLimit int,
 ) ([]LedgerRecordOut, int, error) {
 	if maxLimit <= 0 {
 		maxLimit = 500
@@ -346,18 +369,20 @@ func (s *Service) listRecordsWithMaxLimit(
 	}
 
 	where := []string{"mode = ?"}
-	args := []any{mode}
-	if c := strings.TrimSpace(accountID); c != "" {
+	args := []any{filter.mode}
+	if c := strings.TrimSpace(filter.accountID); c != "" {
 		where = append(where, "account_id = ?")
 		args = append(args, c)
 	}
-	if c := strings.TrimSpace(gpuType); c != "" {
+	if filter.gpuUnassigned {
+		where = append(where, "gpu_type = ''")
+	} else if filter.gpuType != "" {
 		where = append(where, "gpu_type = ?")
-		args = append(args, c)
+		args = append(args, filter.gpuType)
 	}
-	if days > 0 {
-		start, end := UTCDayWindow(s.nowUTC(), days)
-		where = append(where, "created_at >= ? AND created_at < ?")
+	if filter.days > 0 {
+		start, end := UTCDayWindow(s.nowUTC(), filter.days)
+		where = append(where, utcTimelineWindowSQL)
 		args = append(args, start.Format(time.DateOnly), end.Format(time.DateOnly))
 	}
 	whereClause := "WHERE " + strings.Join(where, " AND ")
@@ -373,7 +398,7 @@ func (s *Service) listRecordsWithMaxLimit(
 		`SELECT id, account_id, account_alias, node_id, gpu_type,
 		        duration_minutes, cu_consumed, balance_adjustment_cu, mode, note, created_at
 		 FROM ledger_records `+whereClause+`
-		 ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+		 ORDER BY `+utcTimelineOrderSQL+` LIMIT ? OFFSET ?`,
 		qArgs...,
 	)
 	if err != nil {
@@ -406,7 +431,7 @@ func (s *Service) listRecordsWithMaxLimit(
 
 // ExportRecordsCSV 导出符合筛选条件的算力账单明细为带 UTF-8 BOM 的安全 CSV 字节流（防电子表格公式注入，上限 5000 条）。
 func (s *Service) ExportRecordsCSV(ctx context.Context, modeParam, accountID, gpuType string, days int) ([]byte, string, error) {
-	export, err := s.exportRecordsCSV(ctx, modeParam, accountID, gpuType, days)
+	export, err := s.exportRecordsCSV(ctx, ledgerRecordFilter{mode: modeParam, accountID: accountID, gpuType: gpuType, days: days})
 	return export.body, export.filename, err
 }
 
@@ -426,15 +451,18 @@ func (s *Service) beginReadSnapshot(ctx context.Context) (*sql.Tx, error) {
 	return s.store.Reader().BeginTx(ctx, opts)
 }
 
-func (s *Service) exportRecordsCSV(ctx context.Context, modeParam, accountID, gpuType string, days int) (ledgerCSV, error) {
+func (s *Service) exportRecordsCSV(ctx context.Context, query ledgerRecordFilter) (ledgerCSV, error) {
 	const maxExportRows = 5000
-	mode := s.resolveMode(ctx, modeParam)
+	filter, err := s.resolveRecordFilter(ctx, query)
+	if err != nil {
+		return ledgerCSV{}, err
+	}
 	tx, err := s.beginReadSnapshot(ctx)
 	if err != nil {
 		return ledgerCSV{}, err
 	}
 	defer tx.Rollback()
-	items, matched, err := s.listRecordsWithMaxLimit(ctx, tx, mode, accountID, gpuType, days, maxExportRows, 0, maxExportRows)
+	items, matched, err := s.listRecordsWithMaxLimit(ctx, tx, filter, maxExportRows, 0, maxExportRows)
 	if err != nil {
 		return ledgerCSV{}, err
 	}
@@ -550,7 +578,7 @@ func auditLogFilter(now time.Time, action, actor, statusFilter string, days int)
 	}
 	if days > 0 {
 		start, end := UTCDayWindow(now, days)
-		where = append(where, "created_at >= ? AND created_at < ?")
+		where = append(where, utcTimelineWindowSQL)
 		args = append(args, start.Format(time.DateOnly), end.Format(time.DateOnly))
 	}
 
@@ -587,7 +615,7 @@ func (s *Service) ListAuditLogs(
 		ctx,
 		`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
 		 FROM audit_logs `+whereClause+`
-		 ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
+		 ORDER BY `+utcTimelineOrderSQL+` LIMIT ? OFFSET ?`,
 		qArgs...,
 	)
 	if err != nil {
@@ -616,7 +644,7 @@ func (s *Service) ExportAuditLogs(ctx context.Context, action, actor, statusFilt
 	now := s.nowUTC()
 	filter, args := auditLogFilter(now, action, actor, statusFilter, days)
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT created_at, actor, action, resource, status, detail, COUNT(*) OVER()
-		FROM audit_logs `+filter+` ORDER BY created_at DESC, id DESC LIMIT 10000`, args...)
+		FROM audit_logs `+filter+` ORDER BY `+utcTimelineOrderSQL+` LIMIT 10000`, args...)
 	if err != nil {
 		return AuditExportOut{}, err
 	}

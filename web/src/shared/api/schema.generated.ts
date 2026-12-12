@@ -8164,6 +8164,8 @@ export interface operations {
                 account_id?: string;
                 /** @description 按显卡档位过滤 */
                 gpu_type?: string;
+                /** @description 仅筛选未关联显卡档位的流水；不能与非空 gpu_type 同时使用 */
+                gpu_unassigned?: boolean;
                 /** @description 按最近 N 天筛选（0 表示不限） */
                 days?: number;
                 /** @description 分页条数 */
@@ -8189,8 +8191,35 @@ export interface operations {
                     "application/json": components["schemas"]["RecordsOutputBody"];
                 };
             };
-            /** @description Error */
-            default: {
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

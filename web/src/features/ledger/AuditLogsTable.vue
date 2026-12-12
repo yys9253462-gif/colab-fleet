@@ -5,7 +5,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { keepPreviousData, useQuery } from "@tanstack/vue-query";
 import { ChevronDown, ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
-import { formatDateTime } from "@/shared/utils/format";
+import { formatRecordTime } from "./ledgerRecords";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
@@ -156,7 +156,7 @@ function resolveAuditStatusMeta(raw: string): {
 
 function buildCopyAudit(row: AuditLogOut): string {
   return [
-    `时间：${formatDateTime(row.created_at)}`,
+    `时间：${formatRecordTime(row.created_at)}`,
     `主体：${row.actor || "系统"}`,
     `动作：${resolveActionLabel(row.action)}（${row.action}）`,
     `资源：${row.resource || "--"}`,
@@ -273,7 +273,7 @@ function buildCopyAudit(row: AuditLogOut): string {
 
             <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-nexus-muted">
               <span class="truncate">主体：{{ row.actor || "系统" }}</span>
-              <span class="shrink-0 font-mono num-tabular">{{ formatDateTime(row.created_at) }}</span>
+              <span class="shrink-0 font-mono num-tabular">{{ formatRecordTime(row.created_at) }}</span>
             </div>
             <p class="mt-1 line-clamp-2 break-words text-[11px] text-nexus-secondary">
               {{ row.detail || row.resource || "点击展开查看详情" }}
@@ -328,7 +328,7 @@ function buildCopyAudit(row: AuditLogOut): string {
                 />
               </td>
               <td class="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-nexus-muted tabular-nums">
-                {{ formatDateTime(row.created_at) }}
+                {{ formatRecordTime(row.created_at) }}
               </td>
               <td class="whitespace-nowrap px-3 py-2.5 font-medium text-nexus-text">
                 {{ row.actor || "系统" }}

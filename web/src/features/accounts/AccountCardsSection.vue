@@ -46,6 +46,12 @@ const emit = defineEmits<{
 }>();
 
 const ui = useUiStore();
+function displayAlias(alias: string): string {
+  if (!ui.privacyMask) return alias;
+  const letters = Array.from(alias);
+  if (letters.length < 4) return (letters.length > 1 ? letters[0] : "") + "****";
+  return letters.slice(0, 2).join("") + "****" + letters[letters.length - 1];
+}
 const searchKeyword = ref(props.initialKeyword || "");
 const debouncedKeyword = ref((props.initialKeyword || "").trim().toLowerCase());
 const statusFilter = ref<AccountCardFilter>(props.initialFilter || "all");
@@ -315,7 +321,7 @@ function formatRunwayHours(cu: number, rate: number): string {
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5">
-                <span class="truncate text-sm font-semibold tracking-tight text-nexus-text">{{ acc.alias }}</span>
+                <span class="truncate text-sm font-semibold tracking-tight text-nexus-text">{{ displayAlias(acc.alias) }}</span>
                 <StatusBadge
                   :label="accountStatusMeta(acc.status).label"
                   :tone="accountStatusMeta(acc.status).tone"
@@ -402,7 +408,7 @@ function formatRunwayHours(cu: number, rate: number): string {
                 :disabled="acc.active_gpu_count > 0"
                 class="group/tier min-w-0 cursor-pointer disabled:cursor-not-allowed rounded-lg px-1 py-0.5 text-center transition hover:bg-sky-500/12 hover:ring-1 hover:ring-sky-500/40 active:scale-[0.97]"
                 :class="tier.recommended ? 'bg-sky-500/12 ring-1 ring-sky-500/35' : ''"
-                :title="acc.active_gpu_count > 0 ? '此账号已有显卡' : `点击以「${acc.alias}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
+                :title="acc.active_gpu_count > 0 ? '此账号已有显卡' : `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
                 @click="emit('race-account', { account: acc, gpuTier: tier.tier })"
               >
                 <div
@@ -425,7 +431,7 @@ function formatRunwayHours(cu: number, rate: number): string {
             type="button"
             class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 text-xs disabled:cursor-not-allowed disabled:opacity-60 font-medium text-sky-700 transition hover:border-sky-500/55 hover:bg-sky-500/18 dark:text-sky-300 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
             :disabled="acc.active_gpu_count > 0"
-            :title="acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${acc.alias}」预选进入多区域抢卡`"
+            :title="acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
             @click="emit('race-account', { account: acc })"
           >
             <Zap class="h-3 w-3 shrink-0" />

@@ -65,6 +65,10 @@ const restoreOnboardingMutation = useMutation({
         />
         默认开启录屏与演示隐私打码（自动脱敏展示邮箱、账号别名、节点地址、代理与回调链接）
       </label>
+      <div v-if="ui.hasManualPrivacy" class="ml-6 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-nexus-muted">
+        <span>本浏览器已单独{{ ui.privacyMask ? "开启" : "关闭" }}隐私打码。</span>
+        <button type="button" class="nexus-btn-secondary py-1" @click="ui.setPrivacyPreference(null)">跟随站点默认</button>
+      </div>
     </SettingsDraftForm>
 
     <section class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">

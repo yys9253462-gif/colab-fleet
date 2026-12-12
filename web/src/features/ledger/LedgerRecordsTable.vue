@@ -6,11 +6,8 @@ import { keepPreviousData, useQuery } from "@tanstack/vue-query";
 import { ChevronDown, ChevronLeft, ChevronRight, RefreshCw } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
-import {
-  formatCu,
-  formatDateTime,
-  maskSensitive
-} from "@/shared/utils/format";
+import { maskSensitive } from "@/shared/utils/format";
+import { formatLedgerAmount, formatRecordTime, ledgerRecordParams, type LedgerGpuFilter } from "./ledgerRecords";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
@@ -38,7 +35,7 @@ const props = withDefaults(
     /** 外部双向联动钻取的账号编号 */
     accountFilter?: string;
     /** 外部双向联动钻取的显卡档位 */
-    gpuFilter?: string;
+    gpuFilter?: LedgerGpuFilter;
   }>(),
   { accountFilter: "", gpuFilter: "" }
 );
@@ -47,7 +44,7 @@ const emit = defineEmits<{
   (e: "go-racer"): void;
   (e: "switch-mode", next: "live" | "simulation"): void;
   (e: "update:accountFilter", val: string): void;
-  (e: "update:gpuFilter", val: string): void;
+  (e: "update:gpuFilter", val: LedgerGpuFilter): void;
 }>();
 
 const ui = useUiStore();
@@ -55,7 +52,20 @@ const pageSize = ref<number>(15);
 const page = ref(1);
 const jumpPageInput = ref("");
 const selectedAccountId = ref(props.accountFilter || "");
-const selectedGpuType = ref(props.gpuFilter || "");
+const selectedGpuType = ref<LedgerGpuFilter>(props.gpuFilter);
+const namedGpuTypes = computed(() => props.gpuTypes.filter(gpu => gpu.gpu_type));
+// 原有选项值保留实际卡型名；额外的表单选项不能占用任何历史卡型的值。
+const unassignedOption = computed(() => {
+  const names = new Set(namedGpuTypes.value.map(gpu => gpu.gpu_type));
+  if (selectedGpuType.value) names.add(selectedGpuType.value);
+  let option = "未关联显卡";
+  while (names.has(option)) option += "_";
+  return option;
+});
+const gpuSelection = computed({
+  get: () => selectedGpuType.value ?? unassignedOption.value,
+  set: (value: string) => { selectedGpuType.value = value === unassignedOption.value ? null : value; }
+});
 const expandedRowId = ref<string | null>(null);
 const sectionRef = ref<HTMLElement | null>(null);
 
@@ -70,8 +80,7 @@ watch(
 watch(
   () => props.gpuFilter,
   (val) => {
-    const next = val || "";
-    if (next !== selectedGpuType.value) selectedGpuType.value = next;
+    if (val !== selectedGpuType.value) selectedGpuType.value = val;
   }
 );
 
@@ -80,10 +89,10 @@ watch(selectedAccountId, (val) => {
 });
 
 watch(selectedGpuType, (val) => {
-  if (val !== (props.gpuFilter || "")) emit("update:gpuFilter", val);
+  if (val !== props.gpuFilter) emit("update:gpuFilter", val);
 });
 
-const hasActiveFilter = computed(() => Boolean(selectedAccountId.value || selectedGpuType.value));
+const hasActiveFilter = computed(() => Boolean(selectedAccountId.value) || selectedGpuType.value !== "");
 
 watch(
   () => [props.mode, props.days, selectedAccountId.value, selectedGpuType.value, pageSize.value],
@@ -94,14 +103,9 @@ watch(
 );
 
 const queryUrl = computed(() => {
-  const qs = new URLSearchParams({
-    mode: props.mode,
-    days: String(props.days),
-    limit: String(pageSize.value),
-    offset: String((page.value - 1) * pageSize.value)
-  });
-  if (selectedAccountId.value) qs.set("account_id", selectedAccountId.value);
-  if (selectedGpuType.value) qs.set("gpu_type", selectedGpuType.value);
+  const qs = ledgerRecordParams(props.mode, props.days, selectedAccountId.value, selectedGpuType.value);
+  qs.set("limit", String(pageSize.value));
+  qs.set("offset", String((page.value - 1) * pageSize.value));
   return `/api/ledger/records?${qs.toString()}`;
 });
 
@@ -111,7 +115,7 @@ const recordsQuery = useQuery({
   placeholderData: keepPreviousData
 });
 
-const items = computed<LedgerRecordOut[]>(() => recordsQuery.data.value?.items ?? []);
+const items = computed(() => (recordsQuery.data.value?.items ?? []).map(row => ({ ...row, amount: resolveAmountDisplay(row) })));
 const total = computed(() => recordsQuery.data.value?.total ?? 0);
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 // 清理或筛选后总页数变少时把当前页拉回范围内，避免停在越界空页。
@@ -144,35 +148,28 @@ function toggleExpand(id: string): void {
   expandedRowId.value = expandedRowId.value === id ? null : id;
 }
 
-function resolveAmountDisplay(row: LedgerRecordOut): { text: string; toneClass: string; kindLabel: string } {
-  const adj = row.balance_adjustment_cu;
-  if (typeof adj === "number" && adj !== 0) {
-    if (adj > 0) {
-      return {
-        text: `+${formatCu(adj, 2)}`,
-        toneClass: "text-emerald-600 dark:text-emerald-400",
-        kindLabel: "额度补录 / 回正"
-      };
-    }
-    return {
-      text: formatCu(adj, 2),
-      toneClass: "text-amber-600 dark:text-amber-400",
-      kindLabel: "余额核减调整"
-    };
-  }
+function resolveAmountDisplay(row: LedgerRecordOut) {
+  const adjustment = row.balance_adjustment_cu ?? 0;
+  let kind = "";
+  if (adjustment > 0) kind = "余额调增";
+  else if (adjustment < 0) kind = "余额调减";
+  else if (row.cu_consumed < 0) kind = row.note?.startsWith("停机估算冲回") ? "停机估算冲回" : "用量冲回";
+  else if (row.cu_consumed > 0 && row.duration_minutes === 0) kind = "余额实扣";
   return {
-    text: formatCu(row.cu_consumed, 2),
-    toneClass: "text-amber-600 dark:text-amber-400",
-    kindLabel: row.gpu_type || "--"
+    text: `${adjustment > 0 ? "+" : ""}${formatLedgerAmount(adjustment || row.cu_consumed)} 计算单元`,
+    toneClass: adjustment > 0 || (!adjustment && row.cu_consumed < 0)
+      ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400",
+    kindLabel: [row.gpu_type, kind].filter(Boolean).join(" · ") || "未关联显卡",
+    duration: !adjustment && row.duration_minutes > 0 ? `${row.duration_minutes.toFixed(1)} 分钟` : ""
   };
 }
 
-function buildCopyText(row: LedgerRecordOut): string {
+function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolveAmountDisplay> }): string {
   const accName = ui.privacyMask
     ? maskSensitive(row.account_alias || row.account_id || "未知账号", true, 2, 1)
     : row.account_alias || row.account_id || "未知账号";
-  const amount = resolveAmountDisplay(row);
-  return `[${formatDateTime(row.created_at)}] ${accName} | ${amount.kindLabel} | ${amount.text} | ${row.note || "无备注"}`;
+  const amount = row.amount;
+  return `[${formatRecordTime(row.created_at)}] ${accName} | ${amount.kindLabel} | ${amount.text} | ${row.note || "无备注"}`;
 }
 </script>
 
@@ -194,12 +191,13 @@ function buildCopyText(row: LedgerRecordOut): string {
         </select>
 
         <select
-          v-model="selectedGpuType"
+          v-model="gpuSelection"
           aria-label="按显卡档位筛选账单流水"
           class="nexus-select w-auto bg-nexus-bg px-3 py-1.5"
         >
           <option value="">全部显卡档位</option>
-          <option v-for="gpu in gpuTypes" :key="gpu.gpu_type" :value="gpu.gpu_type">
+          <option :value="unassignedOption">未关联显卡</option>
+          <option v-for="gpu in namedGpuTypes" :key="gpu.gpu_type" :value="gpu.gpu_type">
             {{ gpu.gpu_type }}（{{ gpu.records_count }} 笔）
           </option>
         </select>
@@ -283,14 +281,16 @@ function buildCopyText(row: LedgerRecordOut): string {
                   />
                 </div>
                 <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-nexus-muted num-tabular">
-                  <span class="text-nexus-secondary">{{ resolveAmountDisplay(row).kindLabel }}</span>
-                  <span>·</span>
-                  <span>{{ row.balance_adjustment_cu ? "余额校准" : row.duration_minutes > 0 ? `${row.duration_minutes.toFixed(1)} 分钟` : "余额实扣" }}</span>
+                  <span class="text-nexus-secondary">{{ row.amount.kindLabel }}</span>
+                  <template v-if="row.amount.duration">
+                    <span>·</span>
+                    <span>{{ row.amount.duration }}</span>
+                  </template>
                 </div>
               </div>
               <div class="flex shrink-0 items-center gap-1.5">
-                <span class="font-mono text-sm font-semibold num-tabular" :class="resolveAmountDisplay(row).toneClass">
-                  {{ resolveAmountDisplay(row).text }}
+                <span class="font-mono text-sm font-semibold num-tabular" :class="row.amount.toneClass">
+                  {{ row.amount.text }}
                 </span>
                 <ChevronDown
                   class="h-4 w-4 text-nexus-muted transition-transform duration-150"
@@ -300,7 +300,7 @@ function buildCopyText(row: LedgerRecordOut): string {
             </div>
             <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
               <span class="truncate">{{ row.note || "无备注" }}</span>
-              <span class="shrink-0 font-mono num-tabular">{{ formatDateTime(row.created_at) }}</span>
+              <span class="shrink-0 font-mono num-tabular">{{ formatRecordTime(row.created_at) }}</span>
             </div>
           </button>
 
@@ -351,7 +351,7 @@ function buildCopyText(row: LedgerRecordOut): string {
                 />
               </td>
               <td class="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-nexus-muted tabular-nums">
-                {{ formatDateTime(row.created_at) }}
+                {{ formatRecordTime(row.created_at) }}
               </td>
               <td class="whitespace-nowrap px-3 py-2.5 font-medium text-nexus-text">
                 {{
@@ -361,16 +361,16 @@ function buildCopyText(row: LedgerRecordOut): string {
                 }}
               </td>
               <td class="whitespace-nowrap px-3 py-2.5 font-mono text-[11px] text-nexus-text">
-                {{ resolveAmountDisplay(row).kindLabel }}
+                {{ row.amount.kindLabel }}
               </td>
               <td class="whitespace-nowrap px-3 py-2.5 text-right font-mono text-nexus-muted tabular-nums">
-                {{ row.balance_adjustment_cu ? "—" : row.duration_minutes > 0 ? `${row.duration_minutes.toFixed(1)} 分钟` : "余额实扣" }}
+                {{ row.amount.duration || "—" }}
               </td>
               <td
                 class="whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold tabular-nums"
-                :class="resolveAmountDisplay(row).toneClass"
+                :class="row.amount.toneClass"
               >
-                {{ resolveAmountDisplay(row).text }}
+                {{ row.amount.text }}
               </td>
               <td class="whitespace-nowrap px-3 py-2.5">
                 <StatusBadge
@@ -391,7 +391,7 @@ function buildCopyText(row: LedgerRecordOut): string {
                     <div class="flex flex-wrap items-center gap-2 text-[11px] text-nexus-muted">
                       <span class="font-mono">流水编号：{{ row.id }}</span>
                       <span>·</span>
-                      <span>入账时间：{{ formatDateTime(row.created_at) }}</span>
+                      <span>入账时间：{{ formatRecordTime(row.created_at) }}</span>
                     </div>
                     <p class="whitespace-pre-wrap break-words leading-relaxed text-nexus-text">
                       {{ row.note || "该条流水未附带额外备注说明。" }}

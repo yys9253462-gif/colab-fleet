@@ -1,6 +1,6 @@
 // 全局轻量界面状态仓（黑曜石/云瓷双主题、外观密度、字号无级调控、热同步站点标题、共享高频弹窗宿主与防遮挡吐司）
 import { defineStore } from "pinia";
-import { computed, ref, watch } from "vue";
+import { computed, onScopeDispose, ref, watch } from "vue";
 
 export interface ToastAction {
   label: string;
@@ -89,18 +89,24 @@ function readInitialDensity(): UiDensity {
   }
 }
 
-function readInitialPrivacy(): boolean {
+function readStoredPrivacy(): boolean | null | undefined {
   try {
-    return localStorage.getItem(PRIVACY_STORAGE_KEY) === "1";
+    const value = localStorage.getItem(PRIVACY_STORAGE_KEY);
+    if (value === "1") return true;
+    if (value === "0") return false;
+    return null;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
 export const useUiStore = defineStore("ui", () => {
   const darkMode = ref<boolean>(readInitialDarkMode());
   const density = ref<UiDensity>(readInitialDensity());
-  const privacyMask = ref<boolean>(readInitialPrivacy());
+  const manualPrivacy = ref<boolean | null>(readStoredPrivacy() ?? null);
+  const defaultPrivacy = ref<boolean | null>(null);
+  const privacyMask = computed(() => manualPrivacy.value ?? defaultPrivacy.value ?? true);
+  const hasManualPrivacy = computed(() => manualPrivacy.value !== null);
   const fontScale = ref<number>(readStoredFontScale());
   const siteTitle = ref<string>("星穹算力台");
   const mobileNavOpen = ref<boolean>(false);
@@ -158,13 +164,20 @@ export const useUiStore = defineStore("ui", () => {
     applyDensityToDocument(val);
   });
 
-  watch(privacyMask, (val) => {
-    try {
-      localStorage.setItem(PRIVACY_STORAGE_KEY, val ? "1" : "0");
-    } catch {
-      // 忽略存储受限
-    }
-  });
+  if (typeof window !== "undefined") {
+    const syncPrivacy = (event: StorageEvent) => {
+      if (event.key !== PRIVACY_STORAGE_KEY && event.key !== null) return;
+      try {
+        if (event.storageArea !== window.localStorage) return;
+      } catch {
+        return;
+      }
+      const stored = readStoredPrivacy();
+      if (stored !== undefined) manualPrivacy.value = stored;
+    };
+    window.addEventListener("storage", syncPrivacy);
+    onScopeDispose(() => window.removeEventListener("storage", syncPrivacy));
+  }
 
   watch(fontScale, (val) => {
     const safe = clampFontScale(val);
@@ -219,8 +232,18 @@ export const useUiStore = defineStore("ui", () => {
     density.value = density.value === "compact" ? "comfortable" : "compact";
   }
 
+  function setPrivacyPreference(value: boolean | null) {
+    manualPrivacy.value = value;
+    try {
+      if (value === null) localStorage.removeItem(PRIVACY_STORAGE_KEY);
+      else localStorage.setItem(PRIVACY_STORAGE_KEY, value ? "1" : "0");
+    } catch {
+      // 存储受限时，这次手动选择仍在当前页面生效。
+    }
+  }
+
   function togglePrivacyMask() {
-    privacyMask.value = !privacyMask.value;
+    setPrivacyPreference(!privacyMask.value);
   }
 
   /**
@@ -231,14 +254,7 @@ export const useUiStore = defineStore("ui", () => {
       siteTitle.value = opts.siteTitle.trim();
     }
     if (typeof opts.privacyMaskDefault === "boolean") {
-      try {
-        const hasManualPref = localStorage.getItem(PRIVACY_STORAGE_KEY) !== null;
-        if (!hasManualPref) {
-          privacyMask.value = opts.privacyMaskDefault;
-        }
-      } catch {
-        privacyMask.value = opts.privacyMaskDefault;
-      }
+      defaultPrivacy.value = opts.privacyMaskDefault;
     }
   }
 
@@ -359,6 +375,7 @@ export const useUiStore = defineStore("ui", () => {
     darkMode,
     density,
     privacyMask,
+    hasManualPrivacy,
     fontScale,
     fontScaleLabel,
     siteTitle,
@@ -382,6 +399,7 @@ export const useUiStore = defineStore("ui", () => {
     toggleDarkMode,
     toggleDensity,
     togglePrivacyMask,
+    setPrivacyPreference,
     applySystemSettings,
     closeAllUtilityModals,
     openCommandPalette,
