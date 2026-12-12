@@ -166,11 +166,11 @@ function resetFilters(): void {
 </script>
 
 <template>
-  <section class="nexus-card space-y-3 rounded-2xl p-4 text-xs">
+  <section class="nexus-card min-w-0 space-y-3 p-4 text-xs">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
-        <h3 class="font-semibold text-nexus-text">试验场归档记录<span v-if="hasHistory">（{{ tasks.length }}）</span></h3>
-        <span class="text-[11px] text-nexus-muted">支持按模态/关键词检索、星标置顶与一键复用复测</span>
+        <h3 class="text-sm font-semibold text-nexus-text">试验场归档记录<span v-if="hasHistory">（{{ tasks.length }}）</span></h3>
+        <span v-if="tasks.length" class="text-xs text-nexus-muted">可按类型和关键词检索，收藏或复用历史记录。</span>
       </div>
       <div v-if="tasks.length > 0" class="flex flex-wrap items-center gap-1.5">
         <div class="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-nexus-border bg-nexus-elevated p-0.5">
@@ -178,10 +178,11 @@ function resetFilters(): void {
             v-for="m in MODALITY_FILTERS"
             :key="m.key"
             type="button"
-            class="whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium transition"
+            :aria-pressed="modalityFilter === m.key"
+            class="min-h-11 whitespace-nowrap rounded-md px-2 font-medium sm:min-h-8"
             :class="
               modalityFilter === m.key
-                ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400'
+                ? 'bg-nexus-surface text-nexus-accent shadow-sm'
                 : 'text-nexus-muted hover:text-nexus-text'
             "
             @click="modalityFilter = m.key"
@@ -191,7 +192,8 @@ function resetFilters(): void {
         </div>
         <button
           type="button"
-          class="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-[11px] font-medium transition"
+          :aria-pressed="onlyStarred"
+          class="nexus-btn-secondary min-h-11 sm:min-h-9"
           :class="
             onlyStarred
               ? 'border-amber-500/45 bg-amber-500/15 text-amber-700 dark:text-amber-300'
@@ -208,7 +210,7 @@ function resetFilters(): void {
             v-model="searchKeyword"
             type="text"
             placeholder="搜模型或提示词..."
-            class="nexus-input bg-nexus-bg py-1 pl-7 pr-6 text-[11px]"
+            aria-label="搜索归档记录" class="nexus-input pl-8 pr-7"
           />
           <button
             v-if="searchKeyword"
@@ -232,7 +234,7 @@ function resetFilters(): void {
     />
     <p v-if="loading && !hasHistory && !error" class="py-6 text-center text-nexus-muted">正在读取归档记录…</p>
     <div v-else-if="hasHistory && tasks.length === 0 && !error" class="py-6 text-center text-nexus-muted">
-      暂无试验场归档记录，完成一次对话或音视频生成后将自动展示于此。
+      暂无试验场归档记录，完成对话、生成或转写后，可在这里查看和复用。
     </div>
     <div v-else-if="tasks.length > 0 && filteredTasks.length === 0" class="space-y-2 py-6 text-center text-nexus-muted">
       <p>当前筛选条件下没有匹配的归档记录。</p>

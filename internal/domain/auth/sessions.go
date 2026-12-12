@@ -1,0 +1,275 @@
+package auth
+
+import (
+	"context"
+	"crypto/subtle"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+func (s *Service) createSession(ctx context.Context, verifiedHash, verifiedSalt string) (token, expiresAt string, err error) {
+	err = db.RunWithRetry(ctx, 5, func() error {
+		var insertErr error
+		token, expiresAt, insertErr = s.insertVerifiedSession(ctx, verifiedHash, verifiedSalt, s.store.SQL.ExecContext)
+		return insertErr
+	})
+	return token, expiresAt, err
+}
+
+// 首装在创建管理员的事务内签发，普通登录沿用独立的受保护写入。
+func (s *Service) insertVerifiedSession(ctx context.Context, verifiedHash, verifiedSalt string, exec func(context.Context, string, ...any) (sql.Result, error)) (string, string, error) {
+	rawToken, err := core.GenerateSessionToken()
+	if err != nil {
+		return "", "", err
+	}
+	tokenHash := core.HashToken(rawToken)
+	now := time.Now().UTC()
+	nowISO := now.Format("2006-01-02T15:04:05Z")
+	expISO := now.Add(s.sessionTTL).Format("2006-01-02T15:04:05Z")
+
+	// Do not issue a session against a password that changed after verification.
+	query := `INSERT INTO admin_sessions (token_hash, created_at, expires_at, revoked)
+		SELECT ?,?,?,0 FROM admin_auth WHERE id=1 AND password_hash=? AND password_salt=?`
+	if s.store.Dialect == db.DialectPostgres {
+		query += " FOR SHARE"
+	}
+	res, err := exec(ctx, query, tokenHash, nowISO, expISO, verifiedHash, verifiedSalt)
+	if err == nil {
+		var changed int64
+		changed, err = res.RowsAffected()
+		if err == nil && changed == 0 {
+			err = ErrInvalidCredentials
+		}
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("创建管理员会话失败: %w", err)
+	}
+	return rawToken, expISO, nil
+}
+
+// VerifySession 校验会话令牌是否有效且未吊销、未过期。
+func (s *Service) VerifySession(ctx context.Context, rawToken string) (bool, error) {
+	clean := strings.TrimSpace(rawToken)
+	if clean == "" {
+		return false, nil
+	}
+	tokenHash := core.HashToken(clean)
+	return s.verifySessionHash(ctx, tokenHash)
+}
+
+func (s *Service) verifySessionHash(ctx context.Context, tokenHash string) (bool, error) {
+	var expiresAt string
+	var revoked int
+	err := s.store.Reader().QueryRowContext(
+		ctx,
+		`SELECT expires_at, revoked FROM admin_sessions WHERE token_hash = ?`,
+		tokenHash,
+	).Scan(&expiresAt, &revoked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if revoked != 0 {
+		return false, nil
+	}
+	return expiresAt > core.UTCNowISO(), nil
+}
+
+// Logout 吊销指定会话令牌，同时清理该会话关联的内存流票据并写入安全审计。
+// 仅当确实命中一条尚未吊销的真实会话（RowsAffected > 0）时才写审计，彻底杜绝伪造随机 Bearer 淹没审计日志表。
+func (s *Service) Logout(ctx context.Context, rawToken string) error {
+	clean := strings.TrimSpace(rawToken)
+	if clean == "" {
+		return nil
+	}
+	tokenHash := core.HashToken(clean)
+	var affected int64
+	err := db.RunWithRetry(ctx, 5, func() error {
+		res, execErr := s.store.SQL.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE token_hash = ? AND revoked = 0`, tokenHash)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.evictTicketsBySessionHash(tokenHash, false)
+	if affected > 0 {
+		prefix := tokenHash
+		if len(prefix) > 12 {
+			prefix = prefix[:12]
+		}
+		s.writeAuthAudit(ctx, "auth.logout", prefix, "ok", "管理员主动注销当前登录会话")
+	}
+	return nil
+}
+
+// SessionItem 描述单条脱敏的活跃管理员会话。
+type SessionItem struct {
+	TokenPrefix string `json:"token_prefix" doc:"脱敏会话哈希前缀"`
+	CreatedAt   string `json:"created_at" doc:"创建时间"`
+	ExpiresAt   string `json:"expires_at" doc:"到期时间"`
+	IsCurrent   bool   `json:"is_current" doc:"是否为当前登录设备会话"`
+}
+
+// ListSessions 列出当前所有有效未吊销会话。
+func (s *Service) ListSessions(ctx context.Context, currentRawToken string) ([]SessionItem, error) {
+	currentHash := core.HashToken(strings.TrimSpace(currentRawToken))
+	rows, err := s.store.Reader().QueryContext(
+		ctx,
+		`SELECT token_hash, created_at, expires_at FROM admin_sessions WHERE revoked = 0 AND expires_at > ? ORDER BY created_at DESC`,
+		core.UTCNowISO(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]SessionItem, 0)
+	for rows.Next() {
+		var h, createdAt, expiresAt string
+		if scanErr := rows.Scan(&h, &createdAt, &expiresAt); scanErr != nil {
+			return nil, scanErr
+		}
+		prefix := h
+		if len(prefix) > 12 {
+			prefix = prefix[:12]
+		}
+		items = append(items, SessionItem{
+			TokenPrefix: prefix,
+			CreatedAt:   createdAt,
+			ExpiresAt:   expiresAt,
+			IsCurrent:   subtle.ConstantTimeCompare([]byte(h), []byte(currentHash)) == 1,
+		})
+	}
+	return items, rows.Err()
+}
+
+// RevokeSessionByPrefix 按脱敏哈希前缀吊销单个会话（仅接受十六进制字符防通配符注入）。
+func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int64, error) {
+	clean := strings.ToLower(strings.TrimSpace(prefix))
+	if len(clean) < 8 || len(clean) > 64 {
+		return 0, errSessionPrefixLength
+	}
+	for _, ch := range clean {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return 0, errSessionPrefixFormat
+		}
+	}
+	var affected int64
+	err := db.RunWithRetry(ctx, 5, func() error {
+		res, execErr := s.store.SQL.ExecContext(ctx,
+			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ?`,
+			core.UTCNowISO(), clean+"%")
+		if execErr != nil {
+			return execErr
+		}
+		affected, execErr = res.RowsAffected()
+		return execErr
+	})
+	return affected, err
+}
+
+// CleanupStaleSessions 清理已过期或已吊销超过 24 小时的历史管理员会话行，防数据库膨胀。
+func (s *Service) CleanupStaleSessions(ctx context.Context) (int64, error) {
+	return s.CleanupExpiredAndRevokedSessions(ctx, 24*time.Hour)
+}
+
+// CleanupExpiredAndRevokedSessions 安全清理已自然过期的会话以及已吊销超过指定保留期的历史会话，绝不触碰有效会话。
+func (s *Service) CleanupExpiredAndRevokedSessions(ctx context.Context, revokedRetention time.Duration) (int64, error) {
+	if s.store == nil || s.store.SQL == nil {
+		return 0, nil
+	}
+	if revokedRetention <= 0 {
+		revokedRetention = 7 * 24 * time.Hour
+	}
+	now := time.Now().UTC()
+	nowISO := now.Format("2006-01-02T15:04:05Z")
+	revokedCutoff := now.Add(-revokedRetention).Format("2006-01-02T15:04:05Z")
+	var affected int64
+	err := db.RunWithRetry(ctx, 3, func() error {
+		res, execErr := s.store.SQL.ExecContext(
+			ctx,
+			`DELETE FROM admin_sessions WHERE expires_at < ? OR (revoked = 1 AND created_at < ?)`,
+			nowISO, revokedCutoff,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	return affected, err
+}
+
+// runScheduledSessionCleanupOnce 在分布式互斥锁保护下执行单轮过期/历史吊销会话清理（锁被他机占用时跳过）。
+func (s *Service) runScheduledSessionCleanupOnce(ctx context.Context) (int64, bool, error) {
+	if s.distLock != nil {
+		release, acquired, lockErr := s.distLock.TryLock(ctx, "auth:session_cleanup", 2*time.Minute)
+		if lockErr != nil || !acquired {
+			return 0, false, lockErr
+		}
+		defer release()
+	}
+	affected, err := s.CleanupExpiredAndRevokedSessions(ctx, 7*24*time.Hour)
+	return affected, true, err
+}
+
+// StartSessionCleanupWorker 后台定期清理已过期与超 7 天已吊销的管理员会话，收到上下文取消时优雅退出。
+func (s *Service) StartSessionCleanupWorker(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	_, _, _ = s.runScheduledSessionCleanupOnce(ctx)
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _, _ = s.runScheduledSessionCleanupOnce(ctx)
+		}
+	}
+}
+
+// RevokeOtherSessions 吊销除当前会话外的全部其余设备会话，同步清理其余会话内存流票据并写入审计日志。
+func (s *Service) RevokeOtherSessions(ctx context.Context, currentRawToken string) (int64, error) {
+	keepHash := core.HashToken(strings.TrimSpace(currentRawToken))
+	var affected int64
+	err := db.RunWithRetry(ctx, 5, func() error {
+		res, execErr := s.store.SQL.ExecContext(ctx,
+			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash <> ?`,
+			core.UTCNowISO(), keepHash)
+		if execErr != nil {
+			return execErr
+		}
+		affected, execErr = res.RowsAffected()
+		return execErr
+	})
+	if err != nil {
+		return 0, err
+	}
+	s.evictTicketsBySessionHash(keepHash, true)
+	s.writeAuthAudit(ctx, "auth.sessions_revoked_others", "sessions", "ok", fmt.Sprintf("已一键吊销其余 %d 台设备登录会话", affected))
+	return affected, nil
+}
+
+// VerifySessionHash 按会话令牌哈希复核会话是否仍有效（未过期、未吊销）。
+func (s *Service) VerifySessionHash(ctx context.Context, tokenHash string) (bool, error) {
+	if strings.TrimSpace(tokenHash) == "" {
+		return false, nil
+	}
+	return s.verifySessionHash(ctx, tokenHash)
+}

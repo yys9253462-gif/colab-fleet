@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 模型配方广场主页面（54 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
@@ -8,21 +9,13 @@ import {
   AlertTriangle,
   ArrowRight,
   Calculator,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Cpu,
-  Flame,
   Globe,
-  Layers,
   RefreshCw,
   Scale,
-  Search,
   Server,
-  SlidersHorizontal,
-  Star,
-  Upload,
-  X
+  Upload
 } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
@@ -40,15 +33,9 @@ const DeployWizardModal = defineAsyncComponent(() => import("./DeployWizardModal
 const ImportRecipeModal = defineAsyncComponent(() => import("./ImportRecipeModal.vue"));
 const ModelCompareDrawer = defineAsyncComponent(() => import("./ModelCompareDrawer.vue"));
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
-import {
-  computeRecipeRecommendRank,
-  extractRecipeCapabilityBadges,
-  isTranscriptionRecipe,
-  matchesRecipeGpuTier,
-  RECIPE_GPU_TIER_OPTIONS,
-  triggerJsonDownload,
-  type RecipeGpuTierFilter
-} from "./vramEstimate";
+import { triggerJsonDownload } from "./vramEstimate";
+import { CATEGORY_LABEL_MAP, useRecipeFilters } from "./useRecipeFilters";
+import RecipeFilterBar from "./RecipeFilterBar.vue";
 import {
   isSshNode,
   nodeSourceBadgeClass,
@@ -60,49 +47,7 @@ type RecipeOut = components["schemas"]["RecipeOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 
-const STARRED_STORAGE_KEY = "nexus_v2_starred_recipes";
 const MAX_COMPARE_MODELS = 3;
-
-const BASE_CATEGORY_TABS = [
-  { key: "all", label: "全部最新" },
-  { key: "llm", label: "大语言模型" },
-  { key: "uncensored", label: "无审查模型" },
-  { key: "image", label: "图像生成" },
-  { key: "video", label: "视频生成" },
-  { key: "audio", label: "语音与音乐" }
-];
-const CATEGORY_LABEL_MAP: Record<string, string> = {
-  llm: "大语言模型",
-  uncensored: "无审查模型",
-  image: "图像生成",
-  video: "视频生成",
-  audio: "语音与音乐",
-  custom: "自定义配方"
-};
-
-function readStarredIds(): string[] {
-  try {
-    const raw = localStorage.getItem(STARRED_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-type NoviceSceneFilter = "all" | "light16" | "coding" | "thinking" | "media" | "asr";
-
-const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; label: string; hint: string }> = [
-  { key: "light16", label: "≤16G 轻量入门", hint: "显存需求不超过 16GB，T4/L4 轻松畅跑" },
-  { key: "coding", label: "代码编程", hint: "擅长写代码、排障与架构生成" },
-  { key: "thinking", label: "深度思考", hint: "具备慢思考链与复杂数学逻辑推理" },
-  { key: "media", label: "视觉与音画", hint: "中文海报绘图、音画同生视频与声音克隆" },
-  { key: "asr", label: "语音转写", hint: "Whisper 与 SenseVoice 多语种极速语音识别与字幕导出" }
-] as const;
-
-const VALID_SCENE_KEYS = new Set<NoviceSceneFilter>(["light16", "coding", "thinking", "media", "asr"]);
-const VALID_CATEGORY_KEYS = new Set(["all", "llm", "uncensored", "image", "video", "audio", "custom"]);
 
 const route = useRoute();
 const router = useRouter();
@@ -110,66 +55,9 @@ const ui = useUiStore();
 const draftStore = useDraftStore();
 const queryClient = useQueryClient();
 
-const activeCategory = ref<string>("all");
-const gpuTierFilter = ref<RecipeGpuTierFilter>("all");
-const sceneFilter = ref<NoviceSceneFilter>("all");
-const onlyStarred = ref(false);
-const onlyCustom = ref(false);
-const mobileFiltersOpen = ref(false);
-const activeAdvancedFilterCount = computed(() => {
-  let n = 0;
-  if (gpuTierFilter.value !== "all") n += 1;
-  if (onlyStarred.value) n += 1;
-  if (onlyCustom.value) n += 1;
-  if (sceneFilter.value !== "all") n += 1;
-  return n;
-});
-const recentCustomId = ref("");
-const starredIds = ref<string[]>(readStarredIds());
 const compareIds = ref<string[]>([]);
 const compareOpen = ref(false);
-const searchQuery = ref("");
-const debouncedSearch = ref("");
-const searchInputRef = ref<HTMLInputElement | null>(null);
 const cloneInputRef = ref<HTMLInputElement | null>(null);
-let searchTimer: number | null = null;
-watch(searchQuery, (val) => {
-  if (searchTimer !== null) window.clearTimeout(searchTimer);
-  if (!val.trim()) {
-    debouncedSearch.value = "";
-    return;
-  }
-  searchTimer = window.setTimeout(() => {
-    debouncedSearch.value = val;
-    searchTimer = null;
-  }, 120);
-});
-
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
-}
-
-function handlePageKeydown(ev: KeyboardEvent): void {
-  if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (isEditableElement(ev.target)) return;
-  if (typeof document !== "undefined" && document.querySelector('[role="dialog"]')) return;
-  ev.preventDefault();
-  searchInputRef.value?.focus();
-  searchInputRef.value?.select();
-}
-
-function handleSearchEscape(ev: KeyboardEvent): void {
-  if (ev.isComposing || ev.keyCode === 229) return;
-  ev.stopPropagation();
-  if (searchQuery.value) {
-    searchQuery.value = "";
-    debouncedSearch.value = "";
-  }
-  searchInputRef.value?.blur();
-}
-
 function handleCloneEnter(ev: KeyboardEvent): void {
   if (ev.isComposing || ev.keyCode === 229) return;
   ev.preventDefault();
@@ -178,15 +66,6 @@ function handleCloneEnter(ev: KeyboardEvent): void {
   }
 }
 
-onMounted(() => {
-  window.addEventListener("keydown", handlePageKeydown);
-});
-onBeforeUnmount(() => {
-  if (searchTimer !== null) window.clearTimeout(searchTimer);
-  window.removeEventListener("keydown", handlePageKeydown);
-});
-const sortBy = ref<"default" | "vram_asc" | "vram_desc" | "params_desc">("default");
-const onlyFitCurrentGpu = ref(false);
 const selectedGuideNodeId = ref("");
 
 const matrixOpen = ref(false);
@@ -201,20 +80,6 @@ const cloneTarget = ref<RecipeOut | null>(null);
 const cloneNameInput = ref("");
 const cloneOpenEditorAfter = ref(true);
 
-watch(
-  starredIds,
-  (ids) => {
-    try {
-      localStorage.setItem(STARRED_STORAGE_KEY, JSON.stringify(ids));
-    } catch {
-      // 忽略浏览器本地存储受限
-    }
-  },
-  { deep: true }
-);
-
-const starredSet = computed(() => new Set(starredIds.value));
-
 const recipesQuery = useQuery({
   queryKey: ["recipes-catalog"],
   queryFn: () => apiFetch<{ items: RecipeOut[] | null; total: number }>("/api/recipes")
@@ -223,11 +88,7 @@ const nodesQuery = useQuery({
   queryKey: ["pool-nodes"],
   queryFn: () => apiFetch<{ items: PoolNodeOut[] | null; total: number }>("/api/pool/nodes")
 });
-const deploymentsQuery = useQuery({
-  queryKey: ["recipe-deployments"],
-  queryFn: () =>
-    apiFetch<{ items: RecipeDeploymentOut[] | null; total: number }>("/api/recipes/deployments")
-});
+const deploymentsQuery = useQuery(deploymentListQuery());
 
 const recipes = computed(() => recipesQuery.data.value?.items || []);
 const nodes = computed(() => nodesQuery.data.value?.items || []);
@@ -284,19 +145,6 @@ function openRunningRecipe(rec: RecipeOut): void {
   void router.push({ path: "/playground", query: { tab, model: first.model_name } });
 }
 
-function handlePickCapability(label: string): void {
-  activeCategory.value = "all";
-  gpuTierFilter.value = "all";
-  sceneFilter.value = "all";
-  searchQuery.value = label;
-  debouncedSearch.value = label;
-  ui.notify("info", `已按能力标签「${label}」筛选同类模型`);
-}
-
-function toggleSceneFilter(key: NoviceSceneFilter): void {
-  sceneFilter.value = sceneFilter.value === key ? "all" : key;
-}
-
 const onlineNodes = computed(() =>
   nodes.value
     .filter((n) => n.status === "running" || n.status === "warm")
@@ -318,57 +166,10 @@ const currentGuideNode = computed(() => {
 
 const maxActiveVramGb = computed(() => currentGuideNode.value?.vram_total_gb ?? 0);
 
-const visibleCategoryTabs = computed(() => {
-  const hasCustom = recipes.value.some((r) => r.category === "custom");
-  return hasCustom
-    ? [...BASE_CATEGORY_TABS, { key: "custom", label: "自定义配方" }]
-    : BASE_CATEGORY_TABS;
-});
-
-function applyRouteFilterQuery(): void {
-  const rawCat = typeof route.query.category === "string" ? route.query.category.trim().toLowerCase() : "";
-  if (rawCat && VALID_CATEGORY_KEYS.has(rawCat)) {
-    activeCategory.value = rawCat;
-  }
-  const rawScene = typeof route.query.scene === "string" ? route.query.scene.trim().toLowerCase() : "";
-  if (rawScene && VALID_SCENE_KEYS.has(rawScene as NoviceSceneFilter)) {
-    sceneFilter.value = rawScene as NoviceSceneFilter;
-    if (rawScene === "asr" && !rawCat) {
-      activeCategory.value = "audio";
-    }
-  }
-  if (typeof route.query.search === "string" && route.query.search.trim()) {
-    searchQuery.value = route.query.search.trim();
-    debouncedSearch.value = route.query.search.trim();
-  }
-}
-
-onMounted(() => {
-  const draft = draftStore.consumeDeployNodeDraft();
-  if (draft) {
-    if (draft.nodeId) {
-      selectedGuideNodeId.value = draft.nodeId;
-      onlyFitCurrentGpu.value = true;
-    }
-    if (draft.category && VALID_CATEGORY_KEYS.has(draft.category)) {
-      activeCategory.value = draft.category;
-    }
-    ui.notify(
-      "info",
-      draft.nodeId
-        ? `已为您锁定显卡「${draft.nodeName || draft.nodeId}」并筛选可稳跑模型`
-        : `已为您定位至「${CATEGORY_LABEL_MAP[draft.category || ""] || "目标"}」模型分区`
-    );
-  }
-  applyRouteFilterQuery();
-});
-
-watch(
-  () => [route.query.category, route.query.scene, route.query.search] as const,
-  () => {
-    applyRouteFilterQuery();
-  }
-);
+const {
+  controls, onlyFitCurrentGpu, recentCustomId, starredSet, filteredRecipes, getVramFit,
+  handlePickCapability, toggleStar, resetAllFilters
+} = useRecipeFilters(recipes, currentGuideNode, selectedGuideNodeId);
 
 // 支持从「我的在线模型」失败卡片一键直达重新弹出对应模型的部署向导
 watch(
@@ -385,147 +186,15 @@ watch(
   { immediate: true }
 );
 
-const categoryCounts = computed(() => {
-  const counts: Record<string, number> = { all: recipes.value.length };
-  for (const r of recipes.value) counts[r.category] = (counts[r.category] || 0) + 1;
-  return counts;
-});
-
-const categoryFiltered = computed(() =>
-  activeCategory.value === "all"
-    ? recipes.value
-    : recipes.value.filter((r) => r.category === activeCategory.value)
-);
-
-const gpuTierCounts = computed<Record<RecipeGpuTierFilter, number>>(() => {
-  const map: Record<RecipeGpuTierFilter, number> = {
-    all: categoryFiltered.value.length,
-    t4: 0,
-    l4: 0,
-    a100: 0,
-    g4: 0
-  };
-  for (const r of categoryFiltered.value) {
-    if (matchesRecipeGpuTier(r, "t4")) map.t4 += 1;
-    if (matchesRecipeGpuTier(r, "l4")) map.l4 += 1;
-    if (matchesRecipeGpuTier(r, "a100")) map.a100 += 1;
-    if (matchesRecipeGpuTier(r, "g4")) map.g4 += 1;
-  }
-  return map;
-});
-
-function getVramFit(reqVram: number): {
-  fits: boolean;
-  level: "safe" | "tight" | "blocked" | "none";
-  tone: "success" | "warning" | "danger" | "neutral";
-  label: string;
-} {
-  const node = currentGuideNode.value;
-  if (!node || node.vram_total_gb <= 0) {
-    return { fits: false, level: "none", tone: "neutral", label: "暂无在线卡" };
-  }
-  const total = node.vram_total_gb;
-  const ratio = reqVram / total;
-  if (ratio <= 0.78) {
-    return { fits: true, level: "safe", tone: "success", label: `可稳跑 · 余 ${Math.max(0, total - reqVram).toFixed(0)}G` };
-  }
-  if (ratio <= 0.92) {
-    return { fits: true, level: "tight", tone: "warning", label: `紧凑 · 余 ${Math.max(0, total - reqVram).toFixed(1)}G` };
-  }
-  return { fits: false, level: "blocked", tone: "danger", label: `缺显存 · 差 ${Math.ceil(reqVram - total * 0.92)}G` };
-}
-
-// 预构建全量配方检索索引，避免每次按键重复运行 55+ 次能力标签正则
-const searchIndexMap = computed(() => {
-  const map = new Map<string, string>();
-  for (const r of recipes.value) {
-    const capLabels = extractRecipeCapabilityBadges(r)
-      .map((b) => b.label)
-      .join(" ");
-    const asrHint = isTranscriptionRecipe(r) ? "语音转写 语音识别 asr whisper sensevoice" : "";
-    map.set(
-      r.id,
-      `${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${capLabels} ${asrHint} ${r.estimated_vram_gb}g ${r.params_b}b`.toLowerCase()
-    );
-  }
-  return map;
-});
-
-const customRecipesCount = computed(() => recipes.value.filter((r) => !r.builtin).length);
-
 const deleteTargetRunningDeps = computed(() =>
   deleteTarget.value ? getRunningDepsForRecipe(deleteTarget.value) : []
 );
-
-const filteredRecipes = computed(() => {
-  const q = debouncedSearch.value.trim().toLowerCase();
-  let list = categoryFiltered.value;
-  if (gpuTierFilter.value !== "all") {
-    list = list.filter((r) => matchesRecipeGpuTier(r, gpuTierFilter.value));
-  }
-  if (sceneFilter.value === "light16") {
-    list = list.filter((r) => (r.estimated_vram_gb || 0) <= 16);
-  } else if (sceneFilter.value === "coding") {
-    list = list.filter((r) => /(代码|coder|编程|sql)/i.test(searchIndexMap.value.get(r.id) || ""));
-  } else if (sceneFilter.value === "thinking") {
-    list = list.filter((r) => /(深度思考|thinking|qwq|r1-|逻辑推理|reasoning)/i.test(searchIndexMap.value.get(r.id) || ""));
-  } else if (sceneFilter.value === "media") {
-    list = list.filter((r) => ["image", "video", "audio"].includes(r.category));
-  } else if (sceneFilter.value === "asr") {
-    list = list.filter((r) => isTranscriptionRecipe(r));
-  }
-  if (onlyStarred.value) {
-    list = list.filter((r) => starredSet.value.has(r.id));
-  }
-  if (onlyCustom.value) {
-    list = list.filter((r) => !r.builtin);
-  }
-  if (onlyFitCurrentGpu.value && currentGuideNode.value) {
-    list = list.filter((r) => getVramFit(r.estimated_vram_gb).fits);
-  }
-  if (q) {
-    // 允许直接粘贴 Markdown 标题或「发布者/模型名」，同时保留发布者和模型名两项条件。
-    const tokens = q.replace(/^#{1,6}\s+/, "").split(/[\s/]+/).filter(Boolean);
-    list = list.filter((r) => {
-      const hay = searchIndexMap.value.get(r.id) || "";
-      return tokens.every((t) => hay.includes(t));
-    });
-  }
-  const sorted = [...list];
-  if (sortBy.value === "vram_asc") {
-    sorted.sort((a, b) => a.estimated_vram_gb - b.estimated_vram_gb);
-  } else if (sortBy.value === "vram_desc") {
-    sorted.sort((a, b) => b.estimated_vram_gb - a.estimated_vram_gb);
-  } else if (sortBy.value === "params_desc") {
-    sorted.sort((a, b) => (b.params_b || 0) - (a.params_b || 0) || b.estimated_vram_gb - a.estimated_vram_gb);
-  } else {
-    // 推荐默认排序：刚新建/克隆的自定义副本 > 收藏星标置顶 > 旗舰大语言模型优先
-    sorted.sort((a, b) => {
-      const recentDiff = (b.id === recentCustomId.value ? 1 : 0) - (a.id === recentCustomId.value ? 1 : 0);
-      if (recentDiff !== 0) return recentDiff;
-      const starDiff = (starredSet.value.has(b.id) ? 1 : 0) - (starredSet.value.has(a.id) ? 1 : 0);
-      if (starDiff !== 0) return starDiff;
-      return computeRecipeRecommendRank(a) - computeRecipeRecommendRank(b);
-    });
-  }
-  return sorted;
-});
 
 const comparedModels = computed(() =>
   compareIds.value
     .map((id) => recipes.value.find((r) => r.id === id))
     .filter((r): r is RecipeOut => Boolean(r))
 );
-
-function toggleStar(rec: RecipeOut): void {
-  if (starredSet.value.has(rec.id)) {
-    starredIds.value = starredIds.value.filter((id) => id !== rec.id);
-    ui.notify("info", `已取消收藏「${rec.name}」`);
-  } else {
-    starredIds.value = [rec.id, ...starredIds.value];
-    ui.notify("success", `已收藏「${rec.name}」并置顶`);
-  }
-}
 
 function toggleCompare(rec: RecipeOut): void {
   if (compareIds.value.includes(rec.id)) {
@@ -555,17 +224,6 @@ function goRaceForRecipe(rec: RecipeOut): void {
   void router.push("/racer");
 }
 
-function resetAllFilters(): void {
-  searchQuery.value = "";
-  debouncedSearch.value = "";
-  activeCategory.value = "all";
-  gpuTierFilter.value = "all";
-  sceneFilter.value = "all";
-  onlyStarred.value = false;
-  onlyCustom.value = false;
-  onlyFitCurrentGpu.value = false;
-}
-
 function requestCloneRecipe(rec: RecipeOut): void {
   cloneTarget.value = rec;
   cloneNameInput.value = `${rec.name}（自定义副本）`;
@@ -589,8 +247,8 @@ const cloneMutation = useMutation({
     const shouldEdit = cloneOpenEditorAfter.value;
     cloneTarget.value = null;
     recentCustomId.value = res.recipe.id;
-    activeCategory.value = "all";
-    onlyCustom.value = true;
+    controls.activeCategory.value = "all";
+    controls.onlyCustom.value = true;
     ui.notify(
       "success",
       res.message || `已克隆自定义配方「${res.recipe.name}」`,
@@ -648,7 +306,7 @@ function formatNodeTag(node: PoolNodeOut): string {
       ? `[忙·${models.length}模型]`
       : `[忙·${models[0].split("/").pop()?.slice(0, 10)}]`
     : "[空闲]";
-  return `${srcTag}${tag} ${node.name} (${node.vram_total_gb.toFixed(0)}G)`;
+  return `${srcTag}${tag} ${node.name} (${node.vram_total_gb.toFixed(1)} GB)`;
 }
 
 function refreshAll(): void {
@@ -666,65 +324,64 @@ function refreshAll(): void {
     @retry="recipesQuery.refetch()"
   />
   <div v-if="recipesQuery.data.value || !recipesQuery.isError.value" class="space-y-4">
-    <!-- 精简页头工具条（移动端单行横滑减负，消除与顶栏重复大标题） -->
-    <div class="flex flex-col gap-2 text-xs sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2.5">
-      <p v-if="recipesQuery.isLoading.value && recipes.length === 0" class="inline-flex items-center gap-2 text-nexus-muted">
-        <span class="nexus-skeleton inline-block h-4 w-56 rounded" />
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <p v-if="recipesQuery.isLoading.value && recipes.length === 0" class="nexus-skeleton h-5 w-36" />
+      <p v-else class="hidden items-baseline gap-2 text-xs text-nexus-muted sm:flex" aria-live="polite">
+        <strong class="num-tabular text-lg font-semibold text-nexus-text">{{ filteredRecipes.length }}</strong>
+        款配方
+        <span v-if="filteredRecipes.length !== recipes.length">共 {{ recipes.length }} 款</span>
       </p>
-      <p v-else class="text-nexus-muted">
-        精选 <strong class="font-mono text-nexus-text">{{ recipes.length }}</strong> 款全模态开源旗舰与自定义工作流<span class="hidden sm:inline">，一键部署自动签发网关三件套</span>
-      </p>
-      <div class="flex max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:gap-2 sm:overflow-visible sm:pb-0">
+      <div class="grid w-full grid-cols-3 items-center gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:gap-2">
         <button
           type="button"
-          class="nexus-btn-secondary min-h-[36px] shrink-0 whitespace-nowrap sm:min-h-0"
+          class="nexus-btn-secondary min-h-11 min-w-0 px-1.5 sm:min-h-9 sm:px-3"
           @click="void router.push('/deployments')"
         >
-          <Activity class="h-3.5 w-3.5 text-emerald-500" />
+          <Activity class="h-3.5 w-3.5" />
           在线模型
-          <span class="rounded-full bg-emerald-500/15 px-1.5 font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
+          <span class="num-tabular text-emerald-700 dark:text-emerald-300">
             {{ activeDeployments.length }}
           </span>
         </button>
         <button
           type="button"
-          class="nexus-btn-secondary min-h-[36px] shrink-0 whitespace-nowrap sm:min-h-0"
+          class="nexus-btn-secondary min-h-11 min-w-0 px-1.5 sm:min-h-9 sm:px-3"
           :class="comparedModels.length > 0 ? 'border-sky-500/50 text-sky-600 dark:text-sky-300' : ''"
           @click="compareOpen = true"
         >
-          <Scale class="h-3.5 w-3.5 text-sky-500" />
+          <Scale class="h-3.5 w-3.5" />
           模型对比
           <span
             v-if="comparedModels.length > 0"
-            class="rounded-full bg-sky-500/15 px-1.5 font-mono text-[11px] text-sky-600 dark:text-sky-300"
+            class="rounded-full bg-sky-500/15 px-1.5 num-tabular text-xs text-sky-600 dark:text-sky-300"
           >
             {{ comparedModels.length }}/3
           </span>
         </button>
-        <button type="button" class="nexus-btn-secondary min-h-[36px] shrink-0 whitespace-nowrap sm:min-h-0" @click="openMatrixFor()">
-          <Calculator class="h-3.5 w-3.5 text-indigo-500" />
+        <button type="button" class="nexus-btn-secondary min-h-11 min-w-0 px-1.5 sm:min-h-9 sm:px-3" @click="openMatrixFor()">
+          <Calculator class="h-3.5 w-3.5" />
           显存矩阵
         </button>
         <button
           type="button"
-          class="nexus-btn-secondary min-h-[36px] shrink-0 whitespace-nowrap sm:min-h-0"
+          class="nexus-btn-secondary min-h-11 min-w-0 px-1.5 sm:min-h-9 sm:px-3"
           @click="editingRecipe = null; importInitialTab = 'hub'; importOpen = true"
         >
-          <Globe class="h-3.5 w-3.5 text-emerald-500" />
+          <Globe class="h-3.5 w-3.5" />
           社区搜索
         </button>
         <button
           type="button"
-          class="nexus-btn-secondary min-h-[36px] shrink-0 whitespace-nowrap sm:min-h-0"
+          class="nexus-btn-primary min-h-11 min-w-0 px-1.5 sm:min-h-9 sm:px-3"
           @click="editingRecipe = null; importInitialTab = 'manual'; importOpen = true"
         >
-          <Upload class="h-3.5 w-3.5 text-sky-500" />
+          <Upload class="h-3.5 w-3.5" />
           导入配方
         </button>
         <button
           type="button"
-          class="nexus-btn-secondary min-h-[36px] min-w-[36px] shrink-0 px-2.5 sm:min-h-0 sm:min-w-0"
-          title="刷新模型列表"
+          class="nexus-btn-secondary min-h-11 min-w-11 px-2 sm:min-h-9 sm:min-w-9"
+          title="刷新模型列表" aria-label="刷新模型列表"
           @click="refreshAll"
         >
           <RefreshCw class="h-3.5 w-3.5" :class="recipesQuery.isFetching.value ? 'animate-spin' : ''" />
@@ -732,236 +389,74 @@ function refreshAll(): void {
       </div>
     </div>
 
-    <!-- 参考显卡与显存红绿灯条 -->
-    <div class="nexus-card flex flex-wrap items-center justify-between gap-2.5 rounded-2xl px-3.5 py-2.5 text-xs sm:px-4">
-      <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
-        <span class="inline-flex items-center gap-1.5 font-medium text-nexus-text">
-          <Cpu class="h-4 w-4 text-sky-500" />
-          参考显卡
-        </span>
-        <span
-          v-if="currentGuideNode"
-          class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
-          :class="nodeSourceBadgeClass(currentGuideNode)"
-        >
-          <Server v-if="isSshNode(currentGuideNode)" class="h-3 w-3" />
-          {{ nodeSourceShortLabel(currentGuideNode) }}
-        </span>
-        <StatusBadge
-          v-if="currentGuideNode"
-          :tone="busyNodeMap.has(currentGuideNode.id) ? 'warning' : 'success'"
-          dot
-          :label="`${currentGuideNode.gpu_type} · 安全显存约 ${(currentGuideNode.vram_total_gb * 0.92).toFixed(0)} GB`"
-        />
-        <span v-else class="text-nexus-muted">当前暂无在线显卡，部署前请先抢卡或纳管自有主机</span>
-      </div>
-
-      <div class="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
-        <select
-          v-if="onlineNodes.length > 0"
-          v-model="selectedGuideNodeId"
-          aria-label="选择参考在线显卡"
-          class="nexus-select w-full min-w-0 max-w-full py-1.5 sm:w-auto sm:min-w-[260px]"
-        >
-          <option value="">自动参考 · {{ onlineNodes[0] ? formatNodeTag(onlineNodes[0]) : "暂无在线显卡" }}</option>
-          <option v-if="selectedGuideNodeId && !currentGuideNode" :value="selectedGuideNodeId" disabled>所选显卡已离线，请重新选择</option>
-          <option v-for="n in onlineNodes" :key="n.id" :value="n.id">{{ formatNodeTag(n) }}</option>
-        </select>
-        <button
-          v-if="onlineNodes.length > 0"
-          type="button"
-          class="min-h-[36px] rounded-xl border px-3 py-1.5 font-medium transition sm:min-h-0"
-          :class="
-            onlyFitCurrentGpu
-              ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-              : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:text-nexus-text'
-          "
-          @click="onlyFitCurrentGpu = !onlyFitCurrentGpu"
-        >
-          仅看当前卡可跑
-        </button>
-        <button
-          v-else
-          type="button"
-          class="nexus-btn-primary min-h-[36px] py-1.5 sm:min-h-0"
-          @click="void router.push('/racer')"
-        >
-          去多区域抢卡 →
-        </button>
-      </div>
-    </div>
-
-    <!-- 分类页签 + 搜索排序（手机端单行横滑 + 高级筛选可折叠，确保首张卡片直接入屏） -->
-    <div class="space-y-2">
-      <div class="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
-        <div class="nexus-card flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-xl p-1 text-xs sm:flex-wrap sm:overflow-visible">
-          <button
-            v-for="tab in visibleCategoryTabs"
-            :key="tab.key"
-            type="button"
-            class="inline-flex min-h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 font-medium transition sm:min-h-0"
-            :class="
-              activeCategory === tab.key
-                ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
-                : 'text-nexus-muted hover:bg-nexus-elevated hover:text-nexus-text'
-            "
-            @click="activeCategory = tab.key"
-          >
-            <Flame v-if="tab.key === 'uncensored'" class="h-3 w-3 text-rose-500" />
-            {{ tab.label }}
-            <span
-              v-if="!(recipesQuery.isLoading.value && recipes.length === 0)"
-              class="font-mono text-[10px] opacity-75"
-            >{{ categoryCounts[tab.key] || 0 }}</span>
-          </button>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-1.5 text-xs sm:gap-2">
-          <div class="relative min-w-[160px] flex-1 sm:w-60">
-            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
-            <input
-              ref="searchInputRef"
-              v-model="searchQuery"
-              type="text"
-              placeholder="搜模型名、仓库、标签或显存（按 / 聚焦）..."
-              class="nexus-input bg-nexus-surface py-1.5 pl-8 pr-8"
-              @keydown.escape="handleSearchEscape"
-            />
-            <button
-              v-if="searchQuery"
-              type="button"
-              aria-label="清空搜索"
-              class="absolute right-1 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-nexus-muted hover:text-nexus-text"
-              @click="searchQuery = ''"
-            >
-              <X class="h-3.5 w-3.5" />
-            </button>
-          </div>
+    <RecipeFilterBar
+      :controls="controls"
+      :initial-loading="recipesQuery.isLoading.value && recipes.length === 0"
+      :compare-count="comparedModels.length"
+      @compare="compareOpen = true"
+      @clear="compareIds = []"
+    >
+      <template #reference>
+        <div class="flex flex-wrap items-center gap-2 rounded-b-[inherit] border-t border-nexus-border bg-nexus-elevated/40 px-3 py-2.5 text-xs sm:px-4">
+          <span class="inline-flex items-center gap-1.5 font-medium text-nexus-secondary">
+            <Cpu class="h-4 w-4 text-nexus-accent" />参考显卡
+          </span>
           <select
-            v-model="sortBy"
-            aria-label="排序方式"
-            class="nexus-select w-auto bg-nexus-surface py-1.5"
+            v-if="onlineNodes.length > 0"
+            v-model="selectedGuideNodeId"
+            aria-label="选择参考在线显卡"
+            class="nexus-select min-h-11 w-full min-w-0 sm:min-h-9 sm:w-auto sm:max-w-[28rem] sm:flex-1"
           >
-            <option value="default">旗舰推荐置顶</option>
-            <option value="params_desc">参数量从大到小</option>
-            <option value="vram_asc">显存从小到大</option>
-            <option value="vram_desc">显存从大到小</option>
+            <option value="">自动参考 · {{ onlineNodes[0] ? formatNodeTag(onlineNodes[0]) : "暂无在线显卡" }}</option>
+            <option v-if="selectedGuideNodeId && !currentGuideNode" :value="selectedGuideNodeId" disabled>所选显卡已离线，请重新选择</option>
+            <option v-for="n in onlineNodes" :key="n.id" :value="n.id">{{ formatNodeTag(n) }}</option>
           </select>
-          <button
-            type="button"
-            class="nexus-btn-secondary inline-flex min-h-[36px] shrink-0 items-center gap-1 px-2.5 text-[11px] sm:hidden"
-            :class="
-              mobileFiltersOpen || activeAdvancedFilterCount > 0
-                ? 'border-sky-500/45 bg-sky-500/12 text-sky-600 dark:text-sky-300'
-                : ''
-            "
-            @click="mobileFiltersOpen = !mobileFiltersOpen"
+          <span
+            v-if="currentGuideNode"
+            class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+            :class="nodeSourceBadgeClass(currentGuideNode)"
           >
-            <SlidersHorizontal class="h-3.5 w-3.5" />
-            <span>高级筛选</span>
-            <span
-              v-if="activeAdvancedFilterCount > 0"
-              class="rounded-full bg-sky-600 px-1.5 font-mono text-[10px] font-semibold text-white"
-            >
-              {{ activeAdvancedFilterCount }}
-            </span>
-            <ChevronUp v-if="mobileFiltersOpen" class="h-3.5 w-3.5" />
-            <ChevronDown v-else class="h-3.5 w-3.5" />
+            <Server v-if="isSshNode(currentGuideNode)" class="h-3 w-3" />
+            {{ nodeSourceShortLabel(currentGuideNode) }}
+          </span>
+          <StatusBadge
+            v-if="currentGuideNode"
+            :tone="busyNodeMap.has(currentGuideNode.id) ? 'warning' : 'success'"
+            dot
+            :label="`${currentGuideNode.gpu_type} · 安全显存约 ${(currentGuideNode.vram_total_gb * 0.92).toFixed(1)} GB`"
+          />
+          <span v-if="!currentGuideNode && !onlineNodes.length" class="text-nexus-muted">当前暂无在线显卡，部署前请先抢卡或纳管自有主机</span>
+          <button
+            v-if="onlineNodes.length > 0"
+            type="button"
+            class="nexus-btn-secondary min-h-11 sm:ml-auto sm:min-h-9"
+            :class="{ 'border-nexus-accent/40 bg-nexus-accent-soft text-nexus-accent': onlyFitCurrentGpu }"
+            :aria-pressed="onlyFitCurrentGpu"
+            @click="onlyFitCurrentGpu = !onlyFitCurrentGpu"
+          >
+            仅看当前卡可跑
+          </button>
+          <button v-else type="button" class="nexus-btn-primary sm:ml-auto" @click="void router.push('/racer')">
+            去多区域抢卡 <ArrowRight class="h-3.5 w-3.5" />
           </button>
         </div>
-      </div>
+      </template>
+    </RecipeFilterBar>
 
-      <!-- 显卡档位快筛 + 星标收藏快筛 + 常用场景 + 对比提示（手机默认折叠，平板与桌面常驻平铺） -->
-      <div
-        class="flex-wrap items-center justify-between gap-2 text-xs"
-        :class="mobileFiltersOpen ? 'flex rounded-xl border border-nexus-border bg-nexus-surface/80 p-2.5 sm:border-0 sm:bg-transparent sm:p-0' : 'hidden sm:flex'"
-      >
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="text-[11px] text-nexus-muted">显卡档位：</span>
-          <button
-            v-for="opt in RECIPE_GPU_TIER_OPTIONS"
-            :key="opt.key"
-            type="button"
-            :title="opt.hint"
-            class="inline-flex min-h-[34px] items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0"
-            :class="
-              gpuTierFilter === opt.key
-                ? 'border-sky-500/50 bg-sky-500/15 text-sky-600 dark:text-sky-300'
-                : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:border-sky-500/35 hover:text-nexus-text'
-            "
-            @click="gpuTierFilter = opt.key"
-          >
-            <span>{{ opt.label }}</span>
-            <span class="font-mono text-[10px] opacity-75">{{ gpuTierCounts[opt.key] }}</span>
-          </button>
+    <p v-if="currentGuideNode" class="flex items-center gap-2 text-xs text-nexus-muted">
+      <span class="relative h-1.5 w-9 shrink-0 rounded-full bg-nexus-border" aria-hidden="true">
+        <span class="absolute inset-y-0 left-0 w-3/5 rounded-full bg-emerald-500"></span>
+        <span class="absolute inset-y-0 left-[92%] w-0.5 bg-rose-500"></span>
+      </span>
+      按配方预估显存筛选，红线为参考卡容量的 92%。部署时另计同卡占用。
+    </p>
 
-          <button
-            type="button"
-            class="inline-flex min-h-[34px] items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0"
-            :class="
-              onlyStarred
-                ? 'border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:border-amber-500/35 hover:text-nexus-text'
-            "
-            @click="onlyStarred = !onlyStarred"
-          >
-            <Star class="h-3 w-3" :class="onlyStarred ? 'fill-amber-400 text-amber-500' : ''" />
-            仅看收藏
-            <span class="font-mono text-[10px] tabular-nums opacity-75">{{ starredIds.length }}</span>
-          </button>
-
-          <button
-            type="button"
-            title="集中查看全部克隆副本与手工/社区导入的自定义模型配方"
-            class="inline-flex min-h-[34px] items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0"
-            :class="
-              onlyCustom
-                ? 'border-amber-500/55 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:border-amber-500/35 hover:text-nexus-text'
-            "
-            @click="onlyCustom = !onlyCustom"
-          >
-            <Layers class="h-3 w-3" />
-            仅看自定义
-            <span class="font-mono text-[10px] tabular-nums opacity-75">{{ customRecipesCount }}</span>
-          </button>
-
-          <span class="mx-0.5 hidden h-3.5 w-px bg-nexus-border sm:inline-block" aria-hidden="true" />
-          <span class="text-[11px] text-nexus-muted">常用场景：</span>
-          <button
-            v-for="sc in NOVICE_SCENE_CHIPS"
-            :key="sc.key"
-            type="button"
-            :title="sc.hint"
-            class="inline-flex min-h-[34px] items-center rounded-full border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0"
-            :class="
-              sceneFilter === sc.key
-                ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:border-indigo-500/35 hover:text-nexus-text'
-            "
-            @click="toggleSceneFilter(sc.key)"
-          >
-            {{ sc.label }}
-          </button>
-        </div>
-
-        <div
-          v-if="comparedModels.length > 0"
-          class="flex items-center gap-2 rounded-full border border-sky-500/35 bg-sky-500/10 px-3 py-1 text-[11px] text-sky-700 dark:text-sky-300"
-        >
-          <span>已选 {{ comparedModels.length }} 款模型待对比</span>
-          <button type="button" class="font-semibold underline" @click="compareOpen = true">立即并排对比</button>
-          <button type="button" class="text-nexus-muted hover:text-rose-500" @click="compareIds = []">清空</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 1:1 等高骨架屏（对齐真实模型卡 ~290px 高度，消除冷加载切换纵跳 CLS） -->
+    <!-- 冷加载占位 -->
     <div v-if="recipesQuery.isLoading.value && recipes.length === 0" class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
       <div
         v-for="i in 6"
         :key="i"
-        class="nexus-card flex min-h-[288px] flex-col justify-between rounded-2xl p-4"
+        class="nexus-card flex min-h-[318px] flex-col justify-between rounded-2xl p-4"
       >
         <div class="space-y-2.5">
           <div class="flex items-start justify-between gap-2">

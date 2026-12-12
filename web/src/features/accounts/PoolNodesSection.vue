@@ -206,27 +206,20 @@ function submitEditMeta(): void {
 
 <template>
   <section class="space-y-3.5">
-    <div class="flex flex-wrap items-center gap-2 text-xs">
-      <div class="inline-flex flex-wrap items-center gap-1.5">
+    <div class="nexus-card flex flex-wrap items-center gap-2 p-3 text-xs">
+      <div class="resource-filters w-full sm:w-auto" role="group" aria-label="显卡来源">
         <button
           v-for="tab in ([{ k: 'all', l: '全部节点' }, { k: 'colab', l: '云端协作卡' }, { k: 'ssh', l: '自有主机' }] as const)"
           :key="tab.k"
           type="button"
-          class="rounded-full border px-3 py-1 font-medium transition"
-          :class="
-            sourceFilter === tab.k
-              ? 'border-blue-500/40 bg-blue-500/12 text-blue-700 dark:text-blue-300'
-              : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-          "
+          :aria-pressed="sourceFilter === tab.k"
           @click="sourceFilter = tab.k"
         >
           {{ tab.l }}
         </button>
       </div>
 
-      <span class="hidden h-4 w-px bg-nexus-border sm:inline-block" aria-hidden="true" />
-
-      <div class="inline-flex flex-wrap items-center gap-1.5">
+      <div class="resource-filters w-full sm:w-auto" role="group" aria-label="显卡状态">
         <button
           v-for="st in ([
             { k: 'all', l: '全部状态' },
@@ -235,12 +228,7 @@ function submitEditMeta(): void {
           ] as const)"
           :key="st.k"
           type="button"
-          class="rounded-full border px-2.5 py-1 text-[11px] font-medium transition"
-          :class="
-            stateFilter === st.k
-              ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-              : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-          "
+          :aria-pressed="stateFilter === st.k"
           @click="stateFilter = st.k"
         >
           {{ st.l }}
@@ -249,12 +237,12 @@ function submitEditMeta(): void {
 
       <span
         v-if="accountFilterId"
-        class="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+        class="inline-flex min-w-0 items-center gap-1.5 rounded-lg bg-nexus-accent-soft px-2.5 py-1 font-medium text-nexus-accent [overflow-wrap:anywhere]"
       >
         <span>已定位账号「{{ accountFilterLabel || accountFilterId }}」名下节点</span>
         <button
           type="button"
-          class="rounded-full p-0.5 transition hover:bg-emerald-500/20"
+          class="grid h-8 w-8 shrink-0 place-items-center rounded-lg hover:bg-nexus-accent/10 max-sm:h-11 max-sm:w-11"
           title="显示全部账号节点"
           aria-label="清除账号节点筛选"
           @click="emit('clear-account-filter')"
@@ -263,21 +251,21 @@ function submitEditMeta(): void {
         </button>
       </span>
 
-      <div class="ml-auto flex flex-wrap items-center gap-2">
+      <div class="ml-auto flex w-full flex-wrap items-center justify-end gap-x-2 gap-y-2 sm:w-auto sm:gap-x-4 max-sm:[&>button]:min-h-11 max-sm:[&>button]:flex-1">
         <div
           v-if="onlineSummary.count > 0"
-          class="hidden items-center gap-2 rounded-xl border border-nexus-border/80 bg-nexus-elevated/60 px-2.5 py-1 text-[11px] text-nexus-muted md:inline-flex"
+          class="hidden flex-wrap items-center gap-x-2 gap-y-1 text-nexus-muted md:inline-flex"
         >
           <span>
-            在线 <strong class="font-mono font-semibold text-nexus-text num-tabular">{{ onlineSummary.count }}</strong> 台
+            在线 <strong class="font-semibold text-nexus-text num-tabular">{{ onlineSummary.count }}</strong> 台
           </span>
-          <span class="text-nexus-border">·</span>
+          <span aria-hidden="true">·</span>
           <span>
-            总显存 <strong class="font-mono font-semibold text-nexus-text num-tabular">{{ onlineSummary.totalVramGb.toFixed(0) }}</strong> GB
+            总显存 <strong class="font-semibold text-nexus-text num-tabular">{{ onlineSummary.totalVramGb.toFixed(0) }}</strong> GB
           </span>
-          <span class="text-nexus-border">·</span>
+          <span aria-hidden="true">·</span>
           <span>
-            总燃速 <strong class="font-mono font-semibold text-amber-700 num-tabular dark:text-amber-300">{{ onlineSummary.totalBurnPerHour.toFixed(2) }}</strong> 计算单元/时
+            总燃速 <strong class="font-semibold text-amber-700 num-tabular dark:text-amber-300">{{ onlineSummary.totalBurnPerHour.toFixed(2) }}</strong> 计算单元/时
           </span>
         </div>
 
@@ -285,19 +273,21 @@ function submitEditMeta(): void {
           v-if="onlineFilteredNodes.length > 0"
           type="button"
           :disabled="loading || batchHeartbeating"
-          class="nexus-btn-secondary py-1.5"
+          class="nexus-btn-secondary"
+          :aria-label="batchHeartbeating ? '批量探活中...' : `全部在线卡一键心跳（${onlineFilteredNodes.length}）`"
           title="依次对当前筛选下的全部在线与热池节点发送真实心跳并刷新显存遥测"
           @click="emit('batch-heartbeat', onlineFilteredNodes)"
         >
           <Activity class="h-3.5 w-3.5 text-emerald-500" :class="batchHeartbeating ? 'animate-spin' : ''" />
-          {{ batchHeartbeating ? "批量探活中..." : `全部在线卡一键心跳（${onlineFilteredNodes.length}）` }}
+          <span v-if="batchHeartbeating">批量探活中...</span>
+          <span v-else><span class="hidden sm:inline">全部在线卡</span>一键心跳（{{ onlineFilteredNodes.length }}）</span>
         </button>
 
         <button
           v-if="sourceFilter !== 'ssh'"
           type="button"
           :disabled="loading || clearingStopped || !stoppedCloudIds.length"
-          class="nexus-btn-secondary py-1.5 enabled:hover:text-rose-600"
+          class="inline-flex min-h-9 items-center justify-center gap-1 rounded-lg px-2 font-medium text-nexus-muted enabled:hover:bg-rose-500/10 enabled:hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-60 dark:enabled:hover:text-rose-300"
           @click="emit('request-clear-stopped', stoppedCloudIds)"
         >
           <Trash2 class="h-3.5 w-3.5" />
@@ -306,7 +296,7 @@ function submitEditMeta(): void {
       </div>
     </div>
 
-    <div v-if="loading && filteredNodes.length === 0" class="grid gap-3.5 lg:grid-cols-2">
+    <div v-if="loading && filteredNodes.length === 0" class="grid gap-4 min-[1110px]:grid-cols-2">
       <div v-for="i in 2" :key="i" class="nexus-card space-y-3 p-4">
         <div class="nexus-skeleton h-5 w-44" />
         <div class="nexus-skeleton h-3.5 w-60" />
@@ -325,23 +315,17 @@ function submitEditMeta(): void {
       @secondary="emit('open-ssh')"
     />
 
-    <div v-else class="grid gap-3.5 lg:grid-cols-2">
+    <div v-else class="grid gap-4 min-[1110px]:grid-cols-2">
       <div
         v-for="node in filteredNodes"
         :key="node.id"
-        class="nexus-card-hover relative flex min-w-0 flex-col justify-between gap-3 overflow-hidden p-4"
-        :class="node.source_type === 'ssh' ? 'border-indigo-500/30 dark:border-indigo-400/25' : ''"
+        class="nexus-card-hover resource-item flex min-w-0 flex-col justify-between gap-4 p-4 sm:p-5"
       >
-        <span
-          v-if="node.source_type === 'ssh'"
-          aria-hidden="true"
-          class="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-indigo-500/70 via-violet-500/60 to-sky-500/60"
-        />
         <div class="space-y-3">
           <div class="flex items-start justify-between gap-2.5">
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5">
-                <span class="truncate text-sm font-semibold text-nexus-text">{{ node.name }}</span>
+                <span class="break-words text-base font-semibold text-nexus-text [overflow-wrap:anywhere]">{{ node.name }}</span>
                 <StatusBadge
                   :label="nodeStatusMeta(node).label"
                   :tone="nodeStatusMeta(node).tone"
@@ -351,7 +335,7 @@ function submitEditMeta(): void {
                 />
                 <span
                   v-if="node.source_type === 'ssh'"
-                  class="inline-flex items-center gap-1 rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300"
+                  class="inline-flex items-center gap-1 rounded-md bg-nexus-elevated px-2 py-0.5 text-xs font-semibold text-nexus-secondary"
                 >
                   <Server class="h-3 w-3 shrink-0" />
                   自有主机
@@ -366,7 +350,7 @@ function submitEditMeta(): void {
                   v-if="nodeDeployments(node.id).length > 0"
                   type="button"
                   :title="nodeDeploymentsTooltip(node.id)"
-                  class="inline-flex items-center gap-1 rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-500/20 dark:text-indigo-300"
+                  class="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-xs font-medium text-nexus-accent hover:bg-nexus-accent-soft max-sm:min-h-11"
                   @click="emit('view-deployments', node)"
                 >
                   <Boxes class="h-3 w-3" />
@@ -374,67 +358,71 @@ function submitEditMeta(): void {
                   <ArrowUpRight class="h-3 w-3" />
                 </button>
               </div>
-              <div class="mt-1 truncate text-xs text-nexus-muted">
+              <div class="mt-1 break-words text-xs text-nexus-muted [overflow-wrap:anywhere]">
                 {{ formatNodeMetaLine(node) }}
               </div>
-              <div v-if="node.note" class="mt-1 truncate text-[11px] text-nexus-muted/85">
+              <div v-if="node.note" class="mt-1 truncate text-xs text-nexus-muted">
                 备注：{{ node.note }}
-              </div>
-              <NodeAccountPoints
-                v-if="node.source_type === 'colab'"
-                :account="nodePoints(node)"
-                :label="node.account_alias"
-                :linked="Boolean(node.account_id)"
-                :simulation="node.mode === 'simulation'"
-              />
-              <div
-                v-if="node.status === 'running' || node.status === 'warm'"
-                class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted"
-              >
-                <span :title="nodeStartInfo(node, nowMs).exact ? '抢卡回执或官方会话记录确认的开卡时间' : '本站纳管这张卡的时间（同步或巡检发现），实际开卡可能更早'">
-                  {{ nodeStartInfo(node, nowMs).exact ? "开卡" : "纳管" }}
-                  <span class="num-tabular font-medium text-nexus-text">{{ formatShortTime(nodeStartInfo(node, nowMs).at) }}</span>
-                </span>
-                <span>已运行 <span class="num-tabular font-medium text-nexus-text">{{ nodeUptimeText(node) }}</span></span>
-                <NodeExpiryCountdown v-if="node.source_type === 'colab'" :node="node" :now-ms="nowMs" />
-                <span v-else-if="node.source_type === 'ssh'">自有主机 · 不限时</span>
-                <span v-if="balanceRunsOutBeforeExpiry(node)" class="w-full text-amber-600 dark:text-amber-400">账号余额预计先于本卡自动销卡耗尽</span>
-              </div>
-              <div
-                v-if="node.status === 'running' || node.status === 'warm' || nodeDeployments(node.id).length > 0"
-                class="mt-2 flex flex-wrap items-center gap-1.5"
-              >
-                <span class="text-[11px] text-nexus-muted">当前模型</span>
-                <template v-if="nodeDeployments(node.id).length > 0">
-                  <button
-                    v-for="dep in nodeDeployments(node.id)"
-                    :key="dep.id"
-                    type="button"
-                    class="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border border-nexus-border bg-nexus-elevated/60 px-2 py-0.5 text-[11px] text-nexus-text transition hover:border-indigo-500/40"
-                    :title="`${dep.name}（${isDeploymentOnline(dep.status) ? '运行中' : '启动中'}），点击前往我的在线模型`"
-                    @click="emit('view-deployments', node)"
-                  >
-                    <span
-                      class="h-1.5 w-1.5 shrink-0 rounded-full"
-                      :class="isDeploymentOnline(dep.status) ? 'bg-emerald-500' : 'animate-pulse bg-amber-500'"
-                    />
-                    <span class="truncate font-mono">{{ dep.name }}</span>
-                    <span v-if="deploymentKindLabel(dep.protocol)" class="shrink-0 text-nexus-muted">· {{ deploymentKindLabel(dep.protocol) }}</span>
-                    <span v-if="!isDeploymentOnline(dep.status)" class="shrink-0 text-amber-600 dark:text-amber-400">启动中</span>
-                  </button>
-                </template>
-                <span v-else class="text-[11px] text-nexus-muted/80">未搭建模型（显卡空闲）</span>
               </div>
             </div>
             <button
               type="button"
-              class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-nexus-border bg-nexus-elevated/50 text-nexus-muted transition hover:border-blue-500/40 hover:text-nexus-text sm:h-7 sm:w-7"
+              class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-nexus-muted transition-colors hover:bg-nexus-elevated hover:text-nexus-accent sm:h-9 sm:w-9"
               title="编辑节点名称与备注"
               aria-label="编辑节点名称与备注"
               @click="openEditMeta(node)"
             >
               <Pencil class="h-3.5 w-3.5" />
             </button>
+          </div>
+
+          <NodeAccountPoints
+            v-if="node.source_type === 'colab'"
+            :account="nodePoints(node)"
+            :label="node.account_alias"
+            :linked="Boolean(node.account_id)"
+            :simulation="node.mode === 'simulation'"
+          />
+
+          <div>
+            <div
+              v-if="node.status === 'running' || node.status === 'warm'"
+              class="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-nexus-muted"
+            >
+              <span :title="nodeStartInfo(node, nowMs).exact ? '抢卡回执或官方会话记录确认的开卡时间' : '本站纳管这张卡的时间（同步或巡检发现），实际开卡可能更早'">
+                {{ nodeStartInfo(node, nowMs).exact ? "开卡" : "纳管" }}
+                <span class="num-tabular font-medium text-nexus-text">{{ formatShortTime(nodeStartInfo(node, nowMs).at) }}</span>
+              </span>
+              <span>已运行 <span class="num-tabular font-medium text-nexus-text">{{ nodeUptimeText(node) }}</span></span>
+              <NodeExpiryCountdown v-if="node.source_type === 'colab'" :node="node" :now-ms="nowMs" />
+              <span v-else-if="node.source_type === 'ssh'">自有主机 · 不限时</span>
+              <span v-if="balanceRunsOutBeforeExpiry(node)" class="w-full text-amber-800 dark:text-amber-300">账号余额预计先于本卡自动销卡耗尽</span>
+            </div>
+            <div
+              v-if="node.status === 'running' || node.status === 'warm' || nodeDeployments(node.id).length > 0"
+              class="mt-2 flex flex-wrap items-center gap-2"
+            >
+              <span class="text-xs text-nexus-muted">当前模型</span>
+              <template v-if="nodeDeployments(node.id).length > 0">
+                <button
+                  v-for="dep in nodeDeployments(node.id)"
+                  :key="dep.id"
+                  type="button"
+                  class="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg bg-nexus-elevated/75 px-2 py-1 text-xs text-nexus-text hover:bg-nexus-accent-soft hover:text-nexus-accent max-sm:min-h-11"
+                  :title="`${dep.name}（${isDeploymentOnline(dep.status) ? '运行中' : '启动中'}），点击前往我的在线模型`"
+                  @click="emit('view-deployments', node)"
+                >
+                  <span
+                    class="h-1.5 w-1.5 shrink-0 rounded-full"
+                    :class="isDeploymentOnline(dep.status) ? 'bg-emerald-500' : 'animate-pulse bg-amber-500'"
+                  />
+                  <span class="truncate font-mono">{{ dep.name }}</span>
+                  <span v-if="deploymentKindLabel(dep.protocol)" class="shrink-0 text-nexus-muted">· {{ deploymentKindLabel(dep.protocol) }}</span>
+                  <span v-if="!isDeploymentOnline(dep.status)" class="shrink-0 text-amber-800 dark:text-amber-300">启动中</span>
+                </button>
+              </template>
+              <span v-else class="text-xs text-nexus-muted">未搭建模型（显卡空闲）</span>
+            </div>
           </div>
 
           <GpuTelemetryBar
@@ -448,11 +436,11 @@ function submitEditMeta(): void {
           />
         </div>
 
-        <div class="flex flex-wrap items-center justify-end gap-1.5 border-t border-nexus-border/80 pt-3">
+        <div class="action-group">
           <button
             v-if="node.status === 'running' || node.status === 'warm'"
             type="button"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg bg-blue-600/12 px-3 py-1.5 text-xs font-medium text-blue-700 transition hover:bg-blue-600/20 dark:text-blue-300 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
+            class="lead-action bg-nexus-accent-soft text-nexus-accent enabled:hover:bg-nexus-accent/15"
             @click="emit('deploy', node)"
           >
             <Rocket class="h-3 w-3" />
@@ -461,32 +449,33 @@ function submitEditMeta(): void {
           <button
             v-if="node.status === 'running' || node.status === 'warm'"
             type="button"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated/60 px-3 py-1.5 text-xs font-medium text-nexus-muted transition hover:border-indigo-500/40 hover:text-nexus-text sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
+            class="plain-action"
             @click="emit('open-workbench', node)"
           >
-            <Terminal class="h-3 w-3 text-indigo-500" />
+            <Terminal class="h-3 w-3" />
             工作台
           </button>
           <button
             v-if="node.status === 'running' || node.status === 'warm'"
             type="button"
             :disabled="heartbeatingNodeId === node.id"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated/60 px-3 py-1.5 text-xs font-medium text-nexus-muted transition hover:border-emerald-500/40 hover:text-nexus-text disabled:opacity-50 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
+            class="plain-action"
             :title="node.source_type === 'ssh' ? '立即探测自有主机连通性与显存状态' : '立即发送真实心跳并刷新显卡遥测'"
             @click="emit('heartbeat', node)"
           >
-            <Activity class="h-3 w-3 text-emerald-500" :class="heartbeatingNodeId === node.id ? 'animate-spin' : ''" />
+            <Activity class="h-3 w-3" :class="heartbeatingNodeId === node.id ? 'animate-spin' : ''" />
             {{ node.source_type === "ssh" ? "探活自检" : "立即心跳" }}
           </button>
           <button
             v-if="node.source_type !== 'ssh' && (node.status === 'running' || node.status === 'warm')"
             type="button"
             :disabled="togglingNodeId === node.id"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition sm:min-h-0 sm:px-2 sm:py-1 sm:text-[11px]"
+            :aria-pressed="node.keep_alive_enabled"
+            class="num-tabular"
             :class="
               node.keep_alive_enabled
-                ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                : 'border-nexus-border text-nexus-muted hover:text-nexus-text'
+                ? 'bg-emerald-500/10 text-emerald-800 enabled:hover:bg-emerald-500/20 dark:text-emerald-300'
+                : 'plain-action'
             "
             @click="emit('toggle-keep-alive', node)"
           >
@@ -497,7 +486,7 @@ function submitEditMeta(): void {
             v-if="enableSshRestart && node.source_type === 'ssh' && node.status === 'stopped'"
             type="button"
             :disabled="startingNodeId === node.id"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-45 dark:text-emerald-300 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
+            class="lead-action bg-emerald-500/10 text-emerald-800 enabled:hover:bg-emerald-500/20 dark:text-emerald-300"
             @click="emit('request-start', node)"
           >
             <Play class="h-3 w-3" />
@@ -506,7 +495,7 @@ function submitEditMeta(): void {
           <button
             v-if="node.status === 'running' || node.status === 'warm'"
             type="button"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-700 transition hover:bg-amber-500/20 dark:text-amber-300 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
+            class="text-amber-800 hover:bg-amber-500/10 dark:text-amber-300"
             title="下线全部模型并清空显存，恢复到刚抢到时的纯净状态（不释放显卡）"
             @click="emit('request-reset', node)"
           >
@@ -516,7 +505,7 @@ function submitEditMeta(): void {
           <button
             v-if="node.status !== 'stopped' || needsReleaseCheck(node)"
             type="button"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-400 sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[11px]"
+            class="text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
             @click="emit('request-stop', node)"
           >
             <PowerOff class="h-3 w-3" />
@@ -525,7 +514,7 @@ function submitEditMeta(): void {
           <button
             v-else
             type="button"
-            class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-nexus-border px-2.5 py-1.5 text-xs text-nexus-muted transition hover:text-rose-500 sm:min-h-0 sm:px-2 sm:py-1 sm:text-[11px]"
+            class="text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
             @click="emit('request-delete', node)"
           >
             <Trash2 class="h-3 w-3" />
@@ -575,3 +564,5 @@ function submitEditMeta(): void {
     </ModalDialog>
   </section>
 </template>
+
+<style scoped src="./resourceControls.css"></style>

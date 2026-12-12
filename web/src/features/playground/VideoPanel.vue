@@ -1,11 +1,11 @@
 <script setup lang="ts">
+import ModelMark from "../recipes/ModelMark.vue";
 // 视频生成试验场面板（Blob 上限 8 段自动淘汰释放、卸载防漏、分级排障补救、直播裸 MP4 与可读命名下载）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import {
   Clock,
   Download,
-  Film,
   KeyRound,
   RefreshCw,
   Rocket,
@@ -387,9 +387,9 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-    <div class="nexus-card space-y-4 rounded-2xl p-4 text-xs lg:col-span-5">
+    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="font-semibold text-nexus-text">视频时长与采样参数</span>
+        <span class="text-sm font-semibold text-nexus-text">视频时长与采样参数</span>
         <button
           v-if="hasOverride"
           type="button"
@@ -413,7 +413,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="rounded-xl border px-2.5 py-1.5 transition"
-            :class="frames === null ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+            :class="frames === null ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
             @click="frames = null"
           >
             跟随默认
@@ -423,7 +423,7 @@ onBeforeUnmount(() => {
             :key="f"
             type="button"
             class="rounded-xl border px-2.5 py-1.5 font-mono transition"
-            :class="frames === f ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+            :class="frames === f ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
             @click="frames = f"
           >
             {{ f }} 帧 (~{{ (f / (fps || 24)).toFixed(1) }}秒)
@@ -488,7 +488,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="loading" class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-700 dark:text-sky-300">
-        推理显卡正在逐帧渲染视频，已耗时 <strong class="font-mono">{{ elapsedSec }}</strong> 秒（通常需 30 秒 ~ 4 分钟，请勿刷新页面）
+        正在逐帧渲染视频，已耗时 <strong class="font-mono">{{ elapsedSec }}</strong> 秒（通常需 30 秒 ~ 4 分钟，请勿刷新页面）
       </div>
 
       <div
@@ -536,7 +536,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右侧双主题自适应视频放映舞台（云瓷柔和画室 + 黑曜石深邃影棚 + 加载脉冲码表，上限 8 段自动回收内存） -->
-    <div class="nexus-card space-y-3 rounded-2xl p-4 text-xs lg:col-span-7">
+    <div class="nexus-card flex min-w-0 flex-col space-y-3 p-4 text-xs lg:col-span-7">
       <div v-if="videos.length > 0" class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
         <span class="font-mono tabular-nums">本会话视频舞台（{{ videos.length }} / {{ MAX_VIDEOS }} 段，超限自动回收内存）</span>
         <button
@@ -551,22 +551,17 @@ onBeforeUnmount(() => {
 
       <div
         v-if="videos.length === 0"
-        class="flex h-full min-h-[360px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-gradient-to-b from-slate-50 via-white to-amber-50/45 px-6 text-center text-slate-600 shadow-inner dark:border-slate-800/80 dark:from-slate-950 dark:via-slate-900/95 dark:to-slate-950 dark:text-slate-400"
+        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
       >
-        <div
-          class="flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-500/30 bg-amber-500/12 shadow-sm"
-          :class="loading ? 'animate-pulse ring-4 ring-amber-500/20' : ''"
-        >
-          <Film class="h-6 w-6 text-amber-600 dark:text-amber-400" />
-        </div>
-        <p class="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-100">
-          {{ loading ? "推理显卡正在逐帧渲染视频" : "等待视频渲染产物" }}
+        <ModelMark kind="video" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <p class="mt-3 text-base font-semibold text-nexus-text">
+          {{ loading ? "推理显卡正在逐帧渲染视频" : "等待视频生成结果" }}
         </p>
-        <p class="mt-1 max-w-xs text-slate-500 dark:text-slate-400">
+        <p class="mt-1.5 max-w-xs leading-relaxed text-nexus-muted">
           {{
             loading
               ? "长帧视频通常耗时 30 秒 ~ 4 分钟，完成后将在此直接流畅播放并开放下载"
-              : "支持直播裸 MP4 二进制流、内联编码（Base64）音画双轨视频与异步任务状态展示"
+              : "生成后可在这里查看任务状态、播放或下载视频。"
           }}
         </p>
         <div

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { computed, defineAsyncComponent, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -25,7 +26,6 @@ type HeartbeatResult = components["schemas"]["HeartbeatResult"];
 type OrphanScanResult = components["schemas"]["OrphanScanResult"];
 type DeleteNodeOutputBody = components["schemas"]["DeleteNodeOutputBody"];
 type ClearStoppedNodesResult = components["schemas"]["ClearStoppedNodesResult"];
-type DeploymentListResponse = components["schemas"]["DeploymentListResponse"];
 
 const route = useRoute();
 const router = useRouter();
@@ -50,8 +50,7 @@ const nodesQuery = usePoolNodes(60_000);
 const invalidateAll = useInvalidatePoolData();
 
 const activeDeploymentsQuery = useQuery({
-  queryKey: ["recipe-deployments-active"],
-  queryFn: () => apiFetch<DeploymentListResponse>("/api/recipes/deployments?status=active&limit=200"),
+  ...deploymentListQuery({ status: "active", limit: 200 }),
   staleTime: 20_000,
   retry: 1
 });
@@ -335,7 +334,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
       @retry="activeDeploymentsQuery.refetch()"
     />
 
-    <div v-if="stats || nodesQuery.isLoading.value" class="grid gap-3 sm:grid-cols-3 sm:gap-4">
+    <div v-if="stats || nodesQuery.isLoading.value" class="resource-metrics grid min-[360px]:grid-cols-2 sm:grid-cols-3 sm:gap-4">
       <MetricCard
         label="运行中显卡"
         :value="stats?.running_nodes ?? 0"
@@ -357,6 +356,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         <template #icon><MemoryStick class="h-4 w-4" /></template>
       </MetricCard>
       <MetricCard
+        class="min-[360px]:col-span-2 sm:col-span-1"
         label="显卡总费率"
         :value="(stats?.total_burn_rate_per_hour ?? 0).toFixed(2)"
         unit="计算单元/时"
@@ -384,34 +384,35 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
     </div>
 
     <div class="space-y-3.5">
-      <div class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <h2 class="text-sm font-semibold text-nexus-text">显卡列表</h2>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <h2 class="text-base font-semibold text-nexus-text max-sm:sr-only">显卡列表</h2>
+        <div class="node-actions grid w-full grid-cols-3 gap-1.5 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:gap-2">
           <button
             type="button"
-            class="nexus-btn-secondary py-1.5"
+            class="nexus-btn-secondary min-h-11 sm:min-h-9"
             title="查找已开卡但尚未登记到显卡池的云端实例"
             :disabled="scanOrphansMutation.isPending.value"
             @click="scanOrphansMutation.mutate()"
           >
-            <Radar class="h-3.5 w-3.5 text-amber-500" :class="scanOrphansMutation.isPending.value ? 'animate-spin' : ''" />
+            <Radar class="h-3.5 w-3.5 text-nexus-muted" :class="scanOrphansMutation.isPending.value ? 'animate-spin' : ''" />
             扫描游离卡
           </button>
           <button
             type="button"
-            class="nexus-btn-primary py-1.5"
-            @click="router.push('/racer')"
+            class="nexus-btn-secondary min-h-11 sm:min-h-9"
+            @click="sshModalOpen = true"
           >
-            <Flame class="h-3.5 w-3.5" />
-            前往多区域抢卡
+            <Server class="h-3.5 w-3.5 text-nexus-muted" />
+            纳管自有主机
           </button>
           <button
             type="button"
-            class="nexus-btn-secondary py-1.5"
-            @click="sshModalOpen = true"
+            class="nexus-btn-primary min-h-11 sm:min-h-9"
+            aria-label="前往多区域抢卡"
+            @click="router.push('/racer')"
           >
-            <Server class="h-3.5 w-3.5 text-indigo-500" />
-            纳管自有主机
+            <Flame class="h-3.5 w-3.5" />
+            <span><span class="hidden sm:inline">前往</span>多区域抢卡</span>
           </button>
         </div>
       </div>

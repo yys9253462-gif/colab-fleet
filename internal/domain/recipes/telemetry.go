@@ -12,6 +12,7 @@ import (
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
@@ -225,7 +226,7 @@ WHERE id = ? AND status = ? RETURNING COALESCE(ready_at, '')`, nextStatus, stamp
 			return err
 		}
 		if nextStatus == "failed" {
-			if err := disableDeploymentKeyInTx(ctx, tx, dep.ID); err != nil {
+			if err := deployments.DisableEndedKeysInTx(ctx, tx, dep.ID); err != nil {
 				return err
 			}
 		}

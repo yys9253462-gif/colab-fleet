@@ -128,16 +128,16 @@ function reloadPanel() {
       </div>
     </div>
 
-    <dl class="grid grid-cols-2 gap-3 rounded-xl bg-nexus-elevated px-3.5 py-3 sm:grid-cols-3">
-      <div><dt class="text-nexus-muted">当前版本</dt><dd class="mt-1 break-all font-mono font-semibold text-nexus-text">{{ status?.current_version || auth.version || "读取中" }}</dd></div>
-      <div><dt class="text-nexus-muted">最新稳定版</dt><dd class="mt-1 break-all font-mono font-semibold text-nexus-text">{{ status?.latest?.tag || "待获取" }}</dd></div>
-      <div class="col-span-2 sm:col-span-1"><dt class="text-nexus-muted">上次成功检查</dt><dd class="mt-1 text-nexus-text">{{ status?.checked_at ? formatDateTime(status.checked_at) : "暂无记录" }}</dd></div>
+    <dl class="grid grid-cols-2 gap-3 rounded-[10px] bg-nexus-elevated/60 px-4 py-3.5 sm:grid-cols-3">
+      <div><dt class="text-nexus-muted">当前版本</dt><dd class="nexus-display mt-1.5 break-all text-sm font-semibold text-nexus-text">{{ status?.current_version || auth.version || "读取中" }}</dd></div>
+      <div><dt class="text-nexus-muted">最新稳定版</dt><dd class="nexus-display mt-1.5 break-all text-sm font-semibold text-nexus-text">{{ status?.latest?.tag || "待获取" }}</dd></div>
+      <div class="col-span-2 sm:col-span-1"><dt class="text-nexus-muted">上次成功检查</dt><dd class="mt-1.5 text-sm text-nexus-text">{{ status?.checked_at ? formatDateTime(status.checked_at) : "暂无记录" }}</dd></div>
     </dl>
     <p class="text-nexus-muted">后台每 6 小时自动检查一次，安装更新需由管理员确认。</p>
 
     <QueryErrorBanner v-if="query.isError.value && !waiting" title="读取更新状态失败" :message="query.error.value?.message"
       :retrying="query.isFetching.value" @retry="query.refetch()" />
-    <p v-if="checkError" role="alert" class="break-words text-amber-700 dark:text-amber-300">
+    <p v-if="checkError" role="alert" class="break-words rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2.5 text-amber-800 dark:text-amber-200">
       检查新版本失败。{{ checkError }}<span v-if="status?.latest"> 当前显示上次成功检查的结果。</span>
     </p>
     <div v-if="waiting || status?.install_message || installError" aria-live="polite"

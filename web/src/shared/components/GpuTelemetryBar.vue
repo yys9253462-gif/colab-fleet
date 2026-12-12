@@ -122,7 +122,7 @@ const tempToneClass = computed(() => {
 <template>
   <div
     data-testid="gpu-telemetry-bar"
-    class="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-x-3 gap-y-1.5 overflow-hidden rounded-xl border border-nexus-border bg-nexus-elevated/80 text-xs"
+    class="flex min-w-0 max-w-full flex-wrap items-center justify-between gap-x-3 gap-y-1.5 overflow-hidden rounded-[10px] bg-nexus-elevated/75 text-xs"
     :class="compact ? 'px-3 py-2' : 'px-3.5 py-2.5'"
   >
     <!-- 左侧：显存水位、算力负载与温度指标 -->
@@ -132,7 +132,7 @@ const tempToneClass = computed(() => {
         <Cpu class="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
         <span class="shrink-0 text-nexus-muted">显存</span>
         <span
-          class="shrink-0 font-mono font-semibold tabular-nums"
+          class="shrink-0 nexus-display font-semibold tabular-nums"
           :class="hasVramData ? vramTone.text : 'text-nexus-muted'"
         >
           {{ hasVramData ? `${Math.round(resolvedVramPct)}%` : "--" }}
@@ -152,7 +152,7 @@ const tempToneClass = computed(() => {
             :style="{ width: `${hasVramData ? resolvedVramPct : 0}%` }"
           />
         </div>
-        <span v-if="vramText !== '--'" class="shrink-0 font-mono text-[11px] text-nexus-muted tabular-nums">
+        <span v-if="vramText !== '--'" class="shrink-0 nexus-display text-[11px] text-nexus-muted tabular-nums">
           {{ vramText }}
         </span>
       </div>
@@ -171,7 +171,7 @@ const tempToneClass = computed(() => {
         </span>
         <span class="text-nexus-muted">{{ compact ? "负载" : "算力负载" }}</span>
         <span
-          class="font-mono font-semibold tabular-nums"
+          class="nexus-display font-semibold tabular-nums"
           :class="roundedUtil > 0 ? 'text-sky-600 dark:text-sky-400' : 'text-nexus-text'"
         >
           {{ roundedUtil }}%
@@ -182,7 +182,7 @@ const tempToneClass = computed(() => {
       <!-- 显卡核心温度 -->
       <div v-if="hasTemp" class="flex items-center gap-1">
         <Thermometer class="h-3.5 w-3.5 shrink-0 text-nexus-muted" />
-        <span class="font-mono font-medium tabular-nums" :class="tempToneClass">
+        <span class="nexus-display font-medium tabular-nums" :class="tempToneClass">
           {{ roundedTemp }}°C
         </span>
       </div>
@@ -205,7 +205,7 @@ const tempToneClass = computed(() => {
         v-if="showRefresh"
         type="button"
         :disabled="refreshing"
-        class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2 py-1 text-[11px] font-medium text-nexus-muted transition hover:border-sky-500/40 hover:text-nexus-text disabled:cursor-not-allowed disabled:opacity-50"
+        class="inline-flex min-h-11 items-center gap-1 rounded-lg border sm:min-h-7 border-nexus-border bg-nexus-surface px-2 py-1 text-[11px] font-medium text-nexus-muted transition hover:border-sky-500/40 hover:text-nexus-text disabled:cursor-not-allowed disabled:opacity-50"
         @click="emit('refresh')"
       >
         <RefreshCw class="h-3 w-3 shrink-0" :class="refreshing ? 'animate-spin' : ''" />

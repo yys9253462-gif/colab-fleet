@@ -11,14 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"golang.org/x/crypto/argon2"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -424,162 +421,6 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 		fmt.Sprintf("导入账号迁移文件：新建 %d 个、跳过 %d 个、失败 %d 个", out.Created, out.Skipped, out.Failed),
 		map[string]any{"created": out.Created, "skipped": out.Skipped, "failed": out.Failed, "oauth_client": out.OAuthClient})
 	return out, nil
-}
-
-func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc transferAccount, staged *[]string) (string, string, error) {
-	alias, err := sanitizeAlias(acc.Alias)
-	if err != nil {
-		return "", "", err
-	}
-	email, err := sanitizeEmail(acc.Email)
-	if err != nil {
-		return "", "", err
-	}
-	tier, err := normalizeTier(acc.Tier)
-	if err != nil {
-		return "", "", err
-	}
-	role, err := normalizeRole(acc.Role)
-	if err != nil {
-		return "", "", err
-	}
-	note, err := sanitizeNote(acc.Note)
-	if err != nil {
-		return "", "", err
-	}
-	status := acc.Status
-	switch status {
-	case "active", "frozen", "paused", "expired":
-	default:
-		status = "active" // 冷却状态与原服务器的请求节奏有关，到新服务器重新开始
-	}
-	for _, v := range []float64{acc.CUBalance, acc.CUTotalGranted} {
-		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			return "", "", fmt.Errorf("%w：计算单元余额无效", ErrInvalidInput)
-		}
-	}
-	var exists bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)))`, email).Scan(&exists); err != nil {
-		return "", "", err
-	}
-	if exists {
-		return "", "本机已有同一邮箱的账号，保持原样未覆盖", nil
-	}
-	var proxyEnc string
-	var proxyMasked sql.NullString
-	if strings.TrimSpace(acc.ProxyURL) != "" {
-		clean, err := validateProxyURL(acc.ProxyURL)
-		if err != nil {
-			return "", "", err
-		}
-		if proxyEnc, err = s.vault.Encrypt(clean); err != nil {
-			return "", "", err
-		}
-		proxyMasked = sql.NullString{String: MaskProxyURL(clean), Valid: true}
-	}
-	credsEnc := ""
-	if len(acc.Credentials) > 0 {
-		if credsEnc, err = s.vault.EncryptJSON(acc.Credentials); err != nil {
-			return "", "", err
-		}
-	}
-	// 官方 CLI 环境：先在本机写好目录，事务提交失败再删除。
-	cliID, cliDir := "", ""
-	if len(acc.CLIFiles) > 0 {
-		root, err := cliProfilesRoot(s.settings.DataDir, true)
-		if err != nil {
-			return "", "", err
-		}
-		cliID = "cli-" + strings.ReplaceAll(uuid.NewString(), "-", "")
-		cliDir = filepath.Join(root, cliID)
-		if err := os.Mkdir(cliDir, 0o700); err != nil {
-			return "", "", err
-		}
-		names := make([]string, 0, len(acc.CLIFiles))
-		for name := range acc.CLIFiles {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		total := 0
-		for _, name := range names {
-			rel, ok := safeTransferPath(name)
-			raw, decErr := base64.StdEncoding.DecodeString(acc.CLIFiles[name])
-			total += len(raw)
-			if !ok || decErr != nil || total > transferMaxCLIBytes {
-				_ = os.RemoveAll(cliDir)
-				return "", "", fmt.Errorf("%w：CLI 环境文件 %q 无效", ErrInvalidInput, name)
-			}
-			target := filepath.Join(cliDir, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-				_ = os.RemoveAll(cliDir)
-				return "", "", err
-			}
-			if err := os.WriteFile(target, raw, 0o600); err != nil {
-				_ = os.RemoveAll(cliDir)
-				return "", "", err
-			}
-		}
-		// 会话清单属于原服务器的在用实例，新环境从空清单开始。
-		if err := os.WriteFile(filepath.Join(cliDir, "sessions.json"), []byte("{}"), 0o600); err != nil {
-			_ = os.RemoveAll(cliDir)
-			return "", "", err
-		}
-	}
-	now := s.now()
-	nowISO := formatISOUTC(now)
-	accID := "acc-" + uuid.NewString()[:10]
-	err = func() error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO accounts (
-				id, alias, email, tier, role, status, note, proxy_encrypted, proxy_url_masked, credentials_encrypted,
-				cu_balance, cu_total_granted, burn_rate_per_hour, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)`,
-			accID, alias, email, tier, role, status, note, proxyEnc, proxyMasked, credsEnc,
-			round4(acc.CUBalance), round4(acc.CUTotalGranted), nowISO, nowISO); err != nil {
-			return err
-		}
-		for _, b := range acc.Batches {
-			granted, ok := parseISOUTC(b.GrantedAt)
-			expires, valid := parseISOUTC(b.ExpiresAt)
-			if !ok || !valid || !expires.After(granted) || b.GrantedCU < 0 || b.RemainingCU < 0 || b.RemainingCU > b.GrantedCU || math.IsNaN(b.GrantedCU+b.RemainingCU) || math.IsInf(b.GrantedCU+b.RemainingCU, 0) {
-				return fmt.Errorf("%w：计算单元批次的发放量、剩余量或有效期无效", ErrInvalidInput)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				"batch-"+uuid.NewString()[:10], accID, round4(b.GrantedCU), round4(b.RemainingCU), b.GrantedAt, b.ExpiresAt, truncateRunes(b.Note, 200)); err != nil {
-				return err
-			}
-		}
-		if cliID != "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO cli_account_environments (id, alias, expires_at, result_status, account_id,balance_synced) VALUES (?, ?, ?, 'registered', ?,?)`,
-				cliID, cliID, nowISO, accID, acc.BalanceSynced); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cli_profile_dir = ? WHERE id = ?`, cliID, accID); err != nil {
-				return err
-			}
-		}
-		return acc.restoreTransferOrigin(ctx, tx, accID, email)
-	}()
-	if err != nil {
-		if cliDir != "" {
-			_ = os.RemoveAll(cliDir)
-		}
-		return "", "", err
-	}
-	if cliDir != "" {
-		*staged = append(*staged, cliDir)
-	}
-	msg := "已导入"
-	switch {
-	case cliID != "" && acc.BalanceSynced == 0 && !acc.needsTransferClient():
-		msg = "已导入官方命令行环境，余额未确认，请先同步再抢卡"
-	case cliID != "":
-		msg = "已导入官方命令行授权环境，可直接同步余额和抢卡"
-	case credsEnc != "":
-		msg = "已导入网页授权令牌"
-	default:
-		msg = "已导入（原账号没有授权凭据，需要重新授权后才能使用）"
-	}
-	return accID, msg, nil
 }
 
 // adoptTransferOAuthClient 本机未配置谷歌 OAuth 客户端时保存迁移文件里的客户端（加密存入系统设置）。

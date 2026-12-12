@@ -310,7 +310,8 @@ class RacerBrowserTest(unittest.TestCase):
                     page.get_by_role("button", name="全选推荐", exact=True).click()
                     page.get_by_title("单个账号同时探测 2 个国家/区域").click()
                     page.get_by_role("checkbox", name=re.compile("胜出自动")).uncheck()
-                    page.get_by_role("spinbutton").nth(1).fill("1")
+                    rounds = page.get_by_role("spinbutton", name="最大轮数")
+                    rounds.fill("1")
                     for i, (short, gpu, vram) in enumerate(TIERS):
                         # 点掉旧优先队列后再选择该卡型；每一轮由 UI 提交并核对真实演练任务与节点。
                         remove = page.get_by_role("button", name="移出队列")
@@ -324,6 +325,7 @@ class RacerBrowserTest(unittest.TestCase):
                         page.get_by_role("button", name=re.compile(f"^testgpu{i} ")).click()
                         started, payload = click_post(page, start, "/api/racer/start")
                         self.assertEqual(payload["gpu_priority"], [gpu])
+                        self.assertEqual(payload["max_attempts"], 1)
                         self.assertEqual(payload["account_ids"], [accounts[i]])
                         self.assertEqual(set(payload["region_codes"]), {"US", "JP"})
                         self.assertTrue(payload["multi_region_enabled"])
@@ -347,12 +349,13 @@ class RacerBrowserTest(unittest.TestCase):
                     page.get_by_role("button", name="上移优先级").nth(1).click()
                     page.get_by_role("button", name="恢复全池").click()
                     page.get_by_role("button", name=re.compile("^cooling ")).click()
-                    page.get_by_role("spinbutton").nth(1).fill("0")
+                    rounds.fill("0")
                     # 故障夹具在 StartTask 的准入后生效，给浏览器留出稳定可复现的取消窗口。
                     fixture_sql(data, """CREATE TRIGGER test_reversible_cooldown AFTER INSERT ON racer_tasks
                         BEGIN UPDATE accounts SET cooldown_until='2099-01-01T00:00:00Z' WHERE alias='cooling'; END""")
                     started, payload = click_post(page, start, "/api/racer/start")
                     self.assertEqual(payload["gpu_priority"], ["L4-24GB", "T4-16GB"])
+                    self.assertEqual(payload["max_attempts"], 0)
                     click_post(page, page.get_by_role("button", name="立即停止"), "/api/racer/stop")
                     task = wait_for_task(api, headers, started["id"], "cancelled")
                     self.assertFalse(task.get("winner_node_id"))
@@ -584,7 +587,7 @@ class RacerBrowserTest(unittest.TestCase):
                         page.get_by_title("一键清空当前终端与服务端实时事件回放").click()
                     with self.subTest(width=width, case="清空失败保留回看内容"):
                         expect(page.get_by_text(tasks[1]["logs"][0]["message"], exact=True)).to_be_visible(timeout=900)
-                    page.get_by_role("spinbutton").nth(1).fill("-1")
+                    page.get_by_role("spinbutton", name="最大轮数").fill("-1")
                     with self.subTest(width=width, case="负数轮次禁止启动"):
                         expect(page.get_by_role("button", name="启动并发抢卡")).to_be_disabled(timeout=900)
 

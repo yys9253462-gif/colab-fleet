@@ -7,13 +7,15 @@ import (
 	"math"
 	"regexp"
 	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 )
 
 const (
 	// LiveBalanceSyncLedgerNotePrefix 谷歌官方账单余额同步实扣流水备注统一前缀（供余额同步与停机结算防重扣共享识别）。
-	LiveBalanceSyncLedgerNotePrefix = "谷歌官方账单余额同步实扣"
+	LiveBalanceSyncLedgerNotePrefix = cu.LiveBalanceSyncLedgerNotePrefix
 	// LiveBalanceSyncLedgerMinDelta 最小有效结算尾差阈值（过滤浮点微抖，仅大于 0.005 CU 才记账）。
-	LiveBalanceSyncLedgerMinDelta = 0.005
+	LiveBalanceSyncLedgerMinDelta = cu.LiveBalanceSyncLedgerMinDelta
 	// DefaultKeepAliveIntervalSec 节点自动保活默认心跳间隔（秒）。
 	DefaultKeepAliveIntervalSec = 300
 	// MinKeepAliveIntervalSec 节点自动保活最小间隔（秒）。

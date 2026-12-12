@@ -189,7 +189,7 @@ onBeforeUnmount(deactivateDialog);
       >
         <!-- 半透明磨砂背景遮罩 -->
         <div
-          class="fixed inset-0 bg-slate-950/60 backdrop-blur-sm"
+          class="fixed inset-0 bg-slate-950/45 backdrop-blur-[3px]"
           @click="handleBackdropClick"
         />
 
@@ -210,7 +210,7 @@ onBeforeUnmount(deactivateDialog);
                 </h3>
                 <slot name="badge" />
               </div>
-              <p v-if="subtitle" class="mt-0.5 text-[11px] leading-relaxed text-nexus-muted sm:mt-1 sm:text-xs">
+              <p v-if="subtitle" class="mt-1 text-[11px] leading-relaxed text-nexus-muted sm:mt-1 sm:text-xs">
                 {{ subtitle }}
               </p>
             </div>
@@ -219,7 +219,7 @@ onBeforeUnmount(deactivateDialog);
               type="button"
               :disabled="busy"
               aria-label="关闭弹窗"
-              class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-nexus-muted transition-colors hover:bg-nexus-elevated hover:text-nexus-text disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8"
+              class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-nexus-muted transition-colors hover:bg-nexus-elevated hover:text-nexus-text disabled:cursor-not-allowed disabled:opacity-40 sm:h-8 sm:w-8"
               @click="requestClose"
             >
               <X class="h-4 w-4" />
@@ -234,7 +234,7 @@ onBeforeUnmount(deactivateDialog);
           <!-- 可选吸底页脚（兼容底部安全区防裁切提交按钮） -->
           <div
             v-if="$slots.footer"
-            class="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-nexus-border bg-nexus-elevated/80 px-4 py-3 sm:px-5 sm:py-3.5"
+            class="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-nexus-border bg-nexus-elevated/40 px-4 py-3 sm:px-5 sm:py-3.5"
             style="padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px))"
           >
             <slot name="footer" />

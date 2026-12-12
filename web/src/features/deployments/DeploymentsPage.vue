@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 我的在线模型管理中心主页面（多模型态势条 + 3 指标卡 + 实时探活 + 自动保活切换 + 停服/清理与四模态调优挂载）
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -23,17 +24,9 @@ import { useAccountSummary, usePoolNodes } from "../accounts/poolQueries";
 import { useNodeAccountPoints } from "../accounts/useNodeAccountPoints";
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
-type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type RecipeOut = components["schemas"]["RecipeOut"];
+type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type LiveStatus = components["schemas"]["DeploymentLiveStatusResponse"];
-
-interface DeploymentsListRes {
-  items: RecipeDeploymentOut[] | null;
-  total: number;
-  running_count?: number;
-  failed_count?: number;
-  stopped_count?: number;
-}
 
 const PAGE_SIZE = 12;
 
@@ -83,11 +76,7 @@ const pruneOpen = ref(false);
 const heartbeatingNodeId = ref<string | null>(null);
 const togglingKeepAliveNodeId = ref<string | null>(null);
 
-const depsQuery = useQuery({
-  queryKey: ["recipe-deployments"],
-  queryFn: () =>
-    apiFetch<DeploymentsListRes>("/api/recipes/deployments?limit=100")
-});
+const depsQuery = useQuery(deploymentListQuery({ limit: 100 }));
 const accountsQuery = useAccountSummary(60_000);
 const nodesQuery = usePoolNodes(60_000);
 const recipesQuery = useQuery({
@@ -205,6 +194,16 @@ const mergedNodeItems = computed<MergedNodeStatus[]>(() =>
   })
 );
 
+// 同一轮经常有多个部署同时就绪。首个状态变化启动短计时，慢探测不会推迟已有的刷新。
+let listRefreshTimer: number | undefined;
+
+function flushListRefresh() {
+  if (listRefreshTimer === undefined) return;
+  window.clearTimeout(listRefreshTimer);
+  listRefreshTimer = undefined;
+  void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+}
+
 async function readProbe(depId: string): Promise<boolean> {
   try {
     const res = await apiFetch<LiveStatus>(`/api/recipes/deployments/${encodeURIComponent(depId)}/live-status`);
@@ -215,7 +214,7 @@ async function readProbe(depId: string): Promise<boolean> {
     const nextStatus = res.stage === "failed" ? "failed" : res.ready ? "running" : null;
     const sameOnline = nextStatus === "running" && prevStatus === "deployed";
     if (nextStatus && prevStatus && prevStatus !== nextStatus && !sameOnline) {
-      void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+      listRefreshTimer ??= window.setTimeout(flushListRefresh, 150);
     }
     if (res.stage === "unknown" || res.stage === "failed") {
       probeErrors[depId] = res.hint || res.stage_label;
@@ -350,6 +349,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  flushListRefresh();
   clearStartingPoll();
   if (searchTimer !== null) {
     window.clearTimeout(searchTimer);
@@ -544,28 +544,45 @@ function refreshAll(): void {
       :retrying="accountsQuery.isFetching.value"
       @retry="accountsQuery.refetch()"
     />
-    <!-- 精简页头工具条（手机端压缩顶部间距与统计条，确保首张运行中模型卡在 390×844 首屏直接可见） -->
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-      <p class="hidden text-nexus-muted sm:block">
-        单卡显存/算力/温度实时遥测、托管状态自检、全五模态免重启热调优与统一网关三件套管理
-      </p>
+      <div class="relative min-w-0 w-full sm:w-80">
+        <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
+        <input
+          ref="searchInputRef"
+          v-model="searchQuery"
+          type="text"
+          placeholder="搜索模型名或承载显卡（按 / 聚焦）..."
+          aria-label="搜索模型名或承载显卡"
+          class="nexus-input min-h-11 pl-9 pr-9 sm:min-h-9"
+          @keydown.escape="handleSearchEscape"
+        />
+        <button
+          v-if="searchQuery"
+          type="button"
+          aria-label="清空搜索"
+          class="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center sm:h-8 sm:w-8 text-nexus-muted hover:text-nexus-text"
+          @click="searchQuery = ''"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
+      </div>
       <div class="flex w-full flex-wrap items-center justify-between gap-1.5 sm:w-auto sm:justify-end sm:gap-2">
         <div class="flex items-center gap-1.5">
-          <button type="button" class="nexus-btn-secondary min-h-[36px] sm:min-h-0" @click="refreshAll">
+          <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="refreshAll">
             <RefreshCw class="h-3.5 w-3.5" :class="depsQuery.isFetching.value ? 'animate-spin' : ''" />
             刷新
           </button>
           <button
             type="button"
             :disabled="probingAll || activeDeployments.length === 0"
-            class="nexus-btn-secondary min-h-[36px] min-w-[94px] justify-center sm:min-h-0"
+            class="nexus-btn-secondary min-h-11 sm:min-h-9"
             @click="void probeAllActive(false)"
           >
             <Activity class="h-3.5 w-3.5 text-emerald-500" />
             {{ probingAll ? "探活中..." : "全量探活" }}
           </button>
         </div>
-        <button type="button" class="nexus-btn-primary min-h-[36px] sm:min-h-0" @click="void router.push('/recipes')">
+        <button type="button" class="nexus-btn-primary min-h-11 sm:min-h-9" @click="void router.push('/recipes')">
           <Rocket class="h-3.5 w-3.5" />
           部署新模型
         </button>
@@ -573,24 +590,24 @@ function refreshAll(): void {
     </div>
 
     <!-- 移动端紧凑汇总条（大幅释放首屏空间，让首张运行中模型卡直接入屏） -->
-    <div class="nexus-card space-y-2 rounded-2xl p-3 text-xs md:hidden">
-      <div class="grid grid-cols-3 gap-2 text-center">
-        <div class="rounded-xl bg-nexus-elevated px-2 py-1.5">
-          <div class="text-[10px] text-nexus-muted">在线模型</div>
-          <div class="font-mono text-base font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">{{ activeDeployments.length }}</div>
+    <div class="nexus-card space-y-2 p-3 text-xs md:hidden">
+      <div class="grid grid-cols-3 divide-x divide-nexus-border text-center">
+        <div class="px-1 py-1">
+          <div class="text-xs text-nexus-muted">在线模型</div>
+          <div class="num-tabular mt-1 text-lg font-semibold text-nexus-text">{{ activeDeployments.length }}</div>
         </div>
-        <div class="rounded-xl bg-nexus-elevated px-2 py-1.5">
-          <div class="text-[10px] text-nexus-muted">在线 / 空闲</div>
-          <div class="font-mono text-base font-bold text-nexus-text tabular-nums">{{ onlineNodes.length }}/{{ idleOnlineCount }}</div>
+        <div class="px-1 py-1">
+          <div class="text-xs text-nexus-muted">在线 / 空闲</div>
+          <div class="num-tabular mt-1 text-lg font-semibold text-nexus-text tabular-nums">{{ onlineNodes.length }}/{{ idleOnlineCount }}</div>
         </div>
-        <div class="rounded-xl bg-nexus-elevated px-2 py-1.5">
-          <div class="text-[10px] text-nexus-muted">专属密钥</div>
-          <div class="font-mono text-base font-bold text-amber-600 dark:text-amber-400 tabular-nums">
+        <div class="px-1 py-1">
+          <div class="text-xs text-nexus-muted">专属密钥</div>
+          <div class="num-tabular mt-1 text-lg font-semibold text-nexus-text">
             {{ activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length }}/{{ activeDeployments.length }}
           </div>
         </div>
       </div>
-      <div class="flex items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/60 px-2.5 py-1.5">
+      <div class="flex items-center justify-between gap-2 border-t border-nexus-border px-2 pt-2">
         <div class="flex min-w-0 items-center gap-1.5">
           <Link2 class="h-3.5 w-3.5 shrink-0 text-sky-500" />
           <span class="truncate font-mono text-[11px] font-medium text-nexus-text">{{ defaultGatewayBaseUrl }}</span>
@@ -610,21 +627,21 @@ function refreshAll(): void {
         <template #icon><Activity class="h-4 w-4" /></template>
       </MetricCard>
 
-      <div class="nexus-card flex flex-col justify-between rounded-2xl p-5">
+      <div class="nexus-card flex min-w-0 flex-col justify-between p-5 md:order-last">
         <div class="flex items-center justify-between text-xs text-nexus-muted">
-          <span class="inline-flex items-center gap-1.5"><Link2 class="h-3.5 w-3.5 text-sky-500" />统一网关基址</span>
+          <span class="inline-flex items-center gap-1.5"><Link2 class="h-3.5 w-3.5 text-nexus-accent" />统一网关基址</span>
           <CopyButton :text="defaultGatewayBaseUrl" toast-target="统一网关基址" size="xs" />
         </div>
-        <div class="mt-2 truncate font-mono text-sm font-semibold text-nexus-text" :title="defaultGatewayBaseUrl">
+        <div class="mt-2 break-all font-mono text-sm font-semibold text-nexus-text" :title="defaultGatewayBaseUrl">
           {{ defaultGatewayBaseUrl }}
         </div>
-        <div class="mt-1.5 text-xs text-nexus-muted">兼容 OpenAI / Cherry Studio / ChatBox / Cursor</div>
+        <div class="mt-1.5 text-xs text-nexus-muted">兼容 OpenAI、Cherry Studio、ChatBox 和 Cursor</div>
       </div>
 
       <MetricCard
         label="专属密钥覆盖"
         :value="`${activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length} / ${activeDeployments.length}`"
-        subtitle="服务端仅存不可逆哈希 · 下线停服自动吊销专属密钥"
+        subtitle="下线停服后自动吊销专属密钥"
         tone="amber"
       >
         <template #icon><KeyRound class="h-4 w-4" /></template>
@@ -638,8 +655,8 @@ function refreshAll(): void {
       @open-workbench="(n) => void router.push({ path: '/workbench', query: { nodeId: n.id } })"
     />
 
-    <div class="flex flex-wrap items-center justify-between gap-2.5 text-xs">
-      <div class="inline-flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-xl border border-nexus-border bg-nexus-surface p-1 sm:flex-wrap sm:overflow-visible">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border text-xs">
+      <div role="group" aria-label="部署状态" class="inline-flex w-full max-w-full items-center justify-between gap-2 overflow-x-auto sm:w-auto sm:flex-wrap sm:gap-6">
         <button
           v-for="tab in [
             { k: 'active', l: '运行中', c: totalRunningCount, danger: false },
@@ -649,53 +666,25 @@ function refreshAll(): void {
           ]"
           :key="tab.k"
           type="button"
-          class="min-h-[34px] shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 font-medium transition sm:min-h-0"
-          :class="
-            statusFilter === tab.k
-              ? tab.danger
-                ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
-                : 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
-              : tab.danger
-              ? 'text-rose-600/80 hover:text-rose-600 dark:text-rose-400/80 dark:hover:text-rose-300'
-              : 'text-nexus-muted hover:text-nexus-text'
-          "
+          :aria-pressed="statusFilter === tab.k"
+          class="min-h-11 shrink-0 whitespace-nowrap border-b-2 px-1 font-medium focus-visible:-outline-offset-2 sm:text-sm"
+          :class="[
+            statusFilter === tab.k ? 'border-nexus-accent text-nexus-accent' : 'border-transparent text-nexus-muted hover:text-nexus-text',
+            { 'text-rose-700 dark:text-rose-300': tab.danger }
+          ]"
           @click="statusFilter = tab.k as 'active' | 'failed' | 'ended' | 'all'"
         >
-          {{ tab.l }} <span class="font-mono opacity-80">{{ tab.c }}</span>
+          {{ tab.l }} <span class="num-tabular ml-1">{{ tab.c }}</span>
         </button>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="relative min-w-[200px] flex-1 sm:w-56 sm:flex-none">
-          <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
-          <input
-            ref="searchInputRef"
-            v-model="searchQuery"
-            type="text"
-            placeholder="搜索模型名或承载显卡（按 / 聚焦）..."
-            class="nexus-input bg-nexus-surface py-1.5 pl-8 pr-7"
-            @keydown.escape="handleSearchEscape"
-          />
-          <button
-            v-if="searchQuery"
-            type="button"
-            aria-label="清空搜索"
-            class="absolute right-2 top-1/2 -translate-y-1/2 text-nexus-muted hover:text-nexus-text"
-            @click="searchQuery = ''"
-          >
-            <X class="h-3.5 w-3.5" />
-          </button>
-        </div>
-        <button
-          v-if="endedDeployments.length > 0"
-          type="button"
-          class="nexus-btn-secondary whitespace-nowrap py-1.5 text-nexus-muted hover:border-amber-500/40 hover:text-amber-600"
-          @click="pruneOpen = true"
-        >
-          <Trash2 class="h-3.5 w-3.5" />
-          清理历史
-        </button>
-      </div>
+      <button
+        v-if="endedDeployments.length > 0"
+        type="button" class="nexus-btn-secondary text-nexus-muted hover:text-amber-700 dark:hover:text-amber-300"
+        @click="pruneOpen = true"
+      >
+        <Trash2 class="h-3.5 w-3.5" />清理历史
+      </button>
     </div>
 
     <!-- 首屏 1:1 等高加载骨架屏（对齐真实部署卡高度与底部操作栏，消灭冷启 CLS 跳动） -->
@@ -734,7 +723,7 @@ function refreshAll(): void {
       v-else-if="filteredDeployments.length === 0"
       illustration="models"
       :title="statusFilter === 'active' ? '当前没有运行中的在线模型' : '暂无匹配的模型部署记录'"
-      description="前往模型配方广场挑选任意大语言、生图、视频或音频旗舰模型，一键部署即可在此实时监控显卡负载与调优参数。"
+      description="从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。"
       primary-label="前往模型配方广场"
       @primary="void router.push('/recipes')"
     />

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 实时抢卡日志流终端（深空统一质感、高对比连通徽章、实时探测脉冲底栏与关键词筛选）
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { Activity, RefreshCw, Search, Trash2, Wifi, WifiOff, X } from "lucide-vue-next";
+import { Activity, RefreshCw, Search, Terminal, Trash2, Wifi, WifiOff, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useEventStream } from "@/shared/api/useEventStream";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -335,19 +335,14 @@ watch(
 </script>
 
 <template>
-  <div class="flex flex-col overflow-hidden rounded-2xl border border-slate-300/90 bg-slate-900 text-slate-100 shadow-card ring-1 ring-slate-900/5 dark:border-slate-800/90 dark:bg-slate-950 dark:shadow-[0_14px_38px_-14px_rgba(2,6,23,0.65)] dark:ring-white/5">
-    <!-- 经典三色圆点深空终端窗头（云瓷亮色采用温和石板深灰，黑曜石保持深邃黑底） -->
-    <div class="flex flex-wrap items-center justify-between gap-2.5 border-b border-slate-700/80 bg-gradient-to-r from-slate-800 via-slate-800/95 to-slate-800/90 px-4 py-3 dark:border-slate-800/90 dark:from-slate-900 dark:via-slate-900/95 dark:to-slate-900/90">
-      <div class="flex flex-wrap items-center gap-2.5">
-        <div class="flex items-center gap-1.5" aria-hidden="true">
-          <span class="h-2.5 w-2.5 rounded-full bg-rose-500/85 shadow-sm shadow-rose-500/40" />
-          <span class="h-2.5 w-2.5 rounded-full bg-amber-400/85 shadow-sm shadow-amber-400/40" />
-          <span class="h-2.5 w-2.5 rounded-full bg-emerald-400/85 shadow-sm shadow-emerald-400/40" />
-        </div>
-        <span class="break-all text-xs font-semibold tracking-wide text-slate-100">{{ taskId ? `任务日志 · ${taskName || taskId}` : "并发抢卡实时事件流" }}</span>
-        <button v-if="taskId" type="button" class="rounded-md px-2 py-1 text-[11px] font-medium text-sky-300 hover:bg-slate-700" @click="emit('show-all')">查看全部日志</button>
+  <div class="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 text-slate-100 shadow-card dark:bg-slate-950">
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-slate-700/80 bg-slate-800 px-4 py-3 dark:bg-slate-900">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <Terminal class="h-4 w-4 shrink-0 text-blue-300" aria-hidden="true" />
+        <span class="break-all text-sm font-semibold text-slate-100">{{ taskId ? `任务日志 · ${taskName || taskId}` : "并发抢卡实时事件流" }}</span>
+        <button v-if="taskId" type="button" class="rounded-md px-2 py-1 text-xs font-medium text-blue-200 hover:bg-slate-700 max-sm:min-h-11" @click="emit('show-all')">查看全部日志</button>
         <span
-          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+          class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
           :class="streamBadge.pillClass"
         >
           <span class="h-1.5 w-1.5 rounded-full" :class="streamBadge.dotClass" />
@@ -355,7 +350,7 @@ watch(
         </span>
       </div>
 
-      <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+      <div class="flex flex-wrap items-center gap-1.5 text-xs max-sm:[&>*]:min-h-11">
         <label class="mr-1 inline-flex cursor-pointer select-none items-center gap-1.5 text-slate-300 hover:text-white">
           <input v-model="autoScroll" type="checkbox" class="h-3.5 w-3.5 rounded accent-sky-500" />
           自动滚屏
@@ -390,26 +385,27 @@ watch(
     </div>
 
     <!-- 关键词筛选与连接计数器 -->
-    <div class="flex items-center justify-between gap-2.5 border-b border-slate-800/75 bg-slate-800/50 px-3.5 py-2 text-xs dark:border-slate-800/80 dark:bg-slate-900/55">
-      <div class="relative flex-1">
+    <div class="flex items-center justify-between gap-3 px-4 pb-1.5 pt-3 text-xs">
+      <div class="relative min-w-0 flex-1">
         <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
         <input
           v-model="filterKeyword"
           type="text"
           placeholder="过滤日志，如「韩国 T4」"
-          class="w-full rounded-lg border border-slate-700/80 bg-slate-900/90 py-1.5 pl-8 pr-7 text-xs text-slate-100 placeholder:text-slate-400 transition focus:border-sky-400/80 focus:outline-none focus:ring-2 focus:ring-sky-500/20 dark:border-slate-800 dark:bg-slate-950/90 dark:text-slate-200 dark:placeholder:text-slate-500"
+          aria-label="过滤日志"
+          class="w-full rounded-lg border border-slate-700 bg-slate-800/70 py-2 pl-8 pr-11 text-xs text-slate-100 placeholder:text-slate-400 focus:border-blue-400 focus:outline-none focus:ring-2 focus:ring-blue-400/25 max-sm:min-h-11"
         />
         <button
           v-if="filterKeyword"
           type="button"
-          class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-500 hover:text-slate-200"
+          class="absolute inset-y-0 right-0 grid w-11 place-items-center rounded-md text-slate-400 hover:text-slate-100"
           aria-label="清空过滤词"
           @click="filterKeyword = ''"
         >
           <X class="h-3 w-3" />
         </button>
       </div>
-      <div class="flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-700/80 bg-slate-900/80 px-2.5 py-1 font-mono text-[11px] text-slate-200 num-tabular dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-300">
+      <div class="num-tabular flex shrink-0 items-center gap-1.5 text-xs text-slate-200">
         <Wifi v-if="stream.status.value === 'open'" class="h-3.5 w-3.5 text-emerald-400" />
         <WifiOff v-else class="h-3.5 w-3.5 text-amber-400" />
         <span>{{ visibleLines.length }} 条</span>
@@ -417,17 +413,17 @@ watch(
     </div>
 
     <div v-if="regionOptions.length > 1 || Object.values(outcomes).some(Boolean)" role="group" aria-label="按出口和申请结果筛选当前日志"
-      class="flex flex-wrap items-center gap-2 border-b border-slate-800 px-3.5 py-2 text-xs">
+      class="flex flex-wrap items-center gap-2 border-b border-slate-800 px-4 pb-3 pt-1 text-xs">
       <select v-if="regionOptions.length > 1" v-model="selectedRegion" aria-label="按出口筛选日志"
-        class="max-w-full rounded-md border border-slate-500 bg-slate-900 px-2 py-1 text-slate-200">
+        class="max-w-full rounded-md border border-slate-500 bg-slate-900 px-2 py-1 text-slate-200 max-sm:min-h-11">
         <option value="">全部出口</option>
         <option v-for="region in regionOptions" :key="region" :value="region">{{ region }}</option>
       </select>
       <span v-if="Object.values(outcomes).some(Boolean)" class="text-slate-400">按结果筛选</span>
       <template v-for="(label, key) in outcomeLabels" :key="key">
         <button v-if="outcomes[key]" type="button" :aria-pressed="outcomeFilter === key"
-          class="rounded-md border px-2 py-1"
-          :class="key === 'pending' ? 'border-amber-400/40 text-amber-200 aria-pressed:bg-amber-400/25' : 'border-slate-500 text-slate-200 aria-pressed:bg-slate-600'"
+          class="rounded-md border px-2 py-1 max-sm:min-h-11"
+          :class="key === 'pending' ? 'border-amber-400/40 text-amber-200 aria-pressed:bg-amber-400/25' : 'border-slate-600 text-slate-200 hover:bg-slate-800 aria-pressed:border-blue-400 aria-pressed:bg-blue-500/25'"
           @click="toggleOutcome(key)">{{ label }} {{ outcomes[key] }} 条</button>
       </template>
     </div>
@@ -435,7 +431,7 @@ watch(
     <!-- 日志滚动视口 -->
     <div
       ref="logViewport"
-      class="min-h-[220px] max-h-[340px] space-y-1.5 overflow-y-auto px-4 py-3.5 font-mono text-[12px] leading-relaxed sm:min-h-[260px] sm:max-h-[410px]"
+      class="min-h-[220px] max-h-[340px] space-y-1 overflow-y-auto px-3 py-3.5 font-mono text-xs leading-relaxed sm:min-h-[260px] sm:max-h-[410px]"
     >
       <div
         v-if="stream.errorMessage.value"
@@ -444,7 +440,7 @@ watch(
         <span class="min-w-0 flex-1 break-words">{{ stream.errorMessage.value }}</span>
         <button
           type="button"
-          class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-100 transition hover:bg-rose-500/35"
+          class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-xs font-medium text-rose-100 transition hover:bg-rose-500/35"
           @click="stream.reconnect()"
         >
           <RefreshCw class="h-3 w-3" />
@@ -452,8 +448,8 @@ watch(
         </button>
       </div>
 
-      <div v-if="visibleLines.length === 0" class="flex h-full flex-col items-center justify-center gap-2 text-center text-slate-400">
-        <Activity class="h-6 w-6 text-slate-600" />
+      <div v-if="visibleLines.length === 0" class="flex min-h-48 flex-col items-center justify-center gap-3 text-center text-slate-300">
+        <Activity class="h-7 w-7 text-blue-300" />
         <p v-if="filterKeyword.trim()" class="text-xs">没有匹配的日志</p>
         <p v-else-if="taskId" class="text-xs">该任务暂无可回看的日志</p>
         <p v-else class="text-xs">等待并发抢卡实时日志推送…</p>
@@ -462,20 +458,20 @@ watch(
       <div
         v-for="line in visibleLines"
         :key="line.uid"
-        class="group flex flex-wrap items-baseline gap-x-2 gap-y-0.5 rounded-md px-1.5 py-0.5 transition hover:bg-slate-900/75 sm:flex-nowrap"
+        class="group flex flex-wrap items-baseline gap-x-2 gap-y-1 rounded-md px-1 py-1 hover:bg-slate-800/80"
       >
         <span class="mt-2 h-1.5 w-1.5 shrink-0 rounded-full" :class="lineMeta(line.type).dotClass" />
-        <span class="shrink-0 select-none text-[11px] text-slate-400 num-tabular dark:text-slate-500">[{{ shortClock(line.timestamp) }}]</span>
+        <span class="shrink-0 select-none text-xs text-slate-400 num-tabular">[{{ shortClock(line.timestamp) }}]</span>
         <span
           v-if="line.region"
-          class="shrink-0 rounded-md border border-sky-400/25 bg-sky-500/15 px-1.5 py-[2px] text-[10px] font-medium text-sky-300"
+          class="max-w-full rounded bg-blue-400/15 px-1.5 text-xs font-medium text-blue-200 [overflow-wrap:anywhere]"
         >
           {{ line.region }}
         </span>
-        <span v-if="cardEventLabels[line.type]" class="shrink-0 text-[11px] font-semibold" :class="lineMeta(line.type).textClass">
+        <span v-if="cardEventLabels[line.type]" class="shrink-0 text-xs font-semibold" :class="lineMeta(line.type).textClass">
           <span v-if="line.attempt" class="font-normal text-slate-400">第 {{ line.attempt }} 轮 · </span>{{ cardEventLabels[line.type] }}
         </span>
-        <span class="min-w-0 basis-full [overflow-wrap:anywhere] sm:basis-auto" :class="lineMeta(line.type).textClass">
+        <span class="min-w-0 basis-full [overflow-wrap:anywhere] sm:flex-[1_1_13rem]" :class="lineMeta(line.type).textClass">
           {{ cleanLogMessage(line.message) }}
         </span>
       </div>
@@ -484,7 +480,7 @@ watch(
     <!-- 竞速活跃实时脉冲底栏（消除探测耗时期间的静默等待焦虑） -->
     <div
       v-if="(runningCount ?? 0) > 0"
-      class="flex flex-wrap items-center justify-between gap-2 border-t border-sky-500/25 bg-sky-500/10 px-4 py-2 text-[11px] text-sky-200"
+      class="flex flex-wrap items-center justify-between gap-2 border-t border-sky-500/25 bg-sky-500/10 px-4 py-2 text-xs text-sky-200"
     >
       <div class="flex min-w-0 items-center gap-2">
         <span class="relative flex h-2 w-2 shrink-0">

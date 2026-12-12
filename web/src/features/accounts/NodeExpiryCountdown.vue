@@ -20,13 +20,13 @@ const expiry = computed(() => {
     <span
       class="num-tabular font-medium"
       :class="{
-        'text-rose-600 dark:text-rose-400': expiry.leftMs < 3_600_000,
-        'text-amber-600 dark:text-amber-400': expiry.leftMs >= 3_600_000 && expiry.leftMs < 3 * 3_600_000,
-        'text-emerald-600 dark:text-emerald-400': expiry.leftMs >= 3 * 3_600_000
+        'text-rose-700 dark:text-rose-300': expiry.leftMs < 3_600_000,
+        'text-amber-800 dark:text-amber-300': expiry.leftMs >= 3_600_000 && expiry.leftMs < 3 * 3_600_000,
+        'text-emerald-700 dark:text-emerald-300': expiry.leftMs >= 3 * 3_600_000
       }"
     >
       {{ expiry.leftMs > 0 ? formatDuration(expiry.leftMs / 1000) : "已到预计销卡时间" }}
     </span>
-    <span class="text-nexus-muted/80">（{{ expiry.exact ? "" : "最晚 " }}{{ expiry.time }} 销卡）</span>
+    <span class="text-nexus-muted">（{{ expiry.exact ? "" : "最晚 " }}{{ expiry.time }} 销卡）</span>
   </span>
 </template>

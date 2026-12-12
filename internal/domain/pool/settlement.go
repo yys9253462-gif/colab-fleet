@@ -7,11 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
 )
 
 // SettlementPlan 描述一次停机释放前计算出的防重扣结算方案。
@@ -164,113 +165,11 @@ func DeductAccountCUBatchesInTx(ctx context.Context, tx *sql.Tx, accountID strin
 		return nil
 	}
 
-	nowTime, hasNow := parseISOUTC(nowISO)
-	if !hasNow {
+	nowTime, ok := core.ParseUTCTimestamp(nowISO)
+	if !ok {
 		nowTime = time.Now().UTC()
-		nowISO = nowTime.Format("2006-01-02T15:04:05Z")
 	}
-
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT id, remaining_cu, expires_at
-		 FROM cu_batches
-		 WHERE account_id = ?
-		 ORDER BY expires_at ASC, granted_at ASC, id ASC`,
-		accountID,
-	)
-	if err != nil {
-		return fmt.Errorf("查询账号算力批次失败: %w", err)
-	}
-	type batchItem struct {
-		id        string
-		rem       float64
-		expiresAt string
-		normExp   string
-		expired   bool
-	}
-	var allBatches []batchItem
-	for rows.Next() {
-		var b batchItem
-		if scanErr := rows.Scan(&b.id, &b.rem, &b.expiresAt); scanErr != nil {
-			_ = rows.Close()
-			return scanErr
-		}
-		if expTime, ok := parseISOUTC(b.expiresAt); ok {
-			b.normExp = expTime.Format("2006-01-02T15:04:05Z")
-			b.expired = !expTime.After(nowTime)
-		} else {
-			b.normExp = b.expiresAt
-			b.expired = b.expiresAt <= nowISO
-		}
-		allBatches = append(allBatches, b)
-	}
-	if closeErr := rows.Close(); closeErr != nil {
-		return closeErr
-	}
-	if rErr := rows.Err(); rErr != nil {
-		return rErr
-	}
-
-	if len(allBatches) > 0 {
-		// 先对所有已过期未归零残批执行归零结算，并统一规范化历史非标准空格时间戳。
-		activeBatches := make([]batchItem, 0, len(allBatches))
-		for _, b := range allBatches {
-			if b.normExp != b.expiresAt {
-				if _, execErr := tx.ExecContext(ctx, `UPDATE cu_batches SET expires_at = ? WHERE id = ?`, b.normExp, b.id); execErr != nil {
-					return execErr
-				}
-			}
-			if b.expired {
-				if b.rem > 0 {
-					if _, execErr := tx.ExecContext(ctx, `UPDATE cu_batches SET remaining_cu = 0.0 WHERE id = ?`, b.id); execErr != nil {
-						return execErr
-					}
-				}
-				continue
-			}
-			if b.rem > 0 {
-				activeBatches = append(activeBatches, b)
-			}
-		}
-
-		need := consumedCU
-		totalRem := 0.0
-		for _, b := range activeBatches {
-			nextRem := b.rem
-			if need > 0.00001 {
-				take := math.Min(b.rem, need)
-				nextRem = RoundFloat(math.Max(0.0, b.rem-take), 4)
-				if _, execErr := tx.ExecContext(
-					ctx,
-					`UPDATE cu_batches SET remaining_cu = ? WHERE id = ?`,
-					nextRem, b.id,
-				); execErr != nil {
-					return execErr
-				}
-				need = RoundFloat(math.Max(0.0, need-take), 4)
-			}
-			totalRem += nextRem
-		}
-
-		_, err = tx.ExecContext(
-			ctx,
-			`UPDATE accounts SET cu_balance = ?, updated_at = ? WHERE id = ?`,
-			RoundFloat(math.Max(0.0, totalRem), 4), nowISO, accountID,
-		)
-		return err
-	}
-
-	// 仅在账号完全无批次记录时直接扣减裸余额并下限夹紧至 0。
-	var curBal float64
-	if err := tx.QueryRowContext(ctx, `SELECT cu_balance FROM accounts WHERE id = ?`, accountID).Scan(&curBal); err != nil {
-		return err
-	}
-	nextBal := RoundFloat(math.Max(0.0, curBal-RoundFloat(consumedCU, 4)), 4)
-	_, err = tx.ExecContext(
-		ctx,
-		`UPDATE accounts SET cu_balance = ?, updated_at = ? WHERE id = ?`,
-		nextBal, nowISO, accountID,
-	)
+	_, _, _, err := cu.Settle(ctx, tx, accountID, consumedCU, nowTime)
 	return err
 }
 
@@ -332,73 +231,34 @@ func RecalculateAccountBurnRateInTx(ctx context.Context, tx *sql.Tx, accountID, 
 func CascadeStopNodeDeploymentsInTx(ctx context.Context, tx *sql.Tx, nodeID, reason, nowISO string) (int, error) {
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id, logs_json, COALESCE(api_key_id, '')
-		 FROM recipe_deployments
+		`SELECT id, logs_json FROM recipe_deployments
 		 WHERE node_id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`,
 		nodeID,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("查询关联推理部署失败: %w", err)
 	}
-	type depRow struct {
-		id       string
-		logsJSON string
-		apiKeyID string
-	}
-	var deps []depRow
-	for rows.Next() {
-		var d depRow
-		if scanErr := rows.Scan(&d.id, &d.logsJSON, &d.apiKeyID); scanErr != nil {
-			_ = rows.Close()
-			return 0, scanErr
-		}
-		deps = append(deps, d)
-	}
-	_ = rows.Close()
-
-	if len(deps) == 0 {
-		return 0, nil
-	}
-
+	defer rows.Close()
 	appendLine := fmt.Sprintf("[%s] 所属显卡节点已停机下线（%s），模型推理服务已同事务级联停止", nowISO, reason)
-	seenKeys := make(map[string]struct{}, len(deps))
-	for _, d := range deps {
+	var targets []deployments.StopTarget
+	for rows.Next() {
+		var id, logsJSON string
+		if err := rows.Scan(&id, &logsJSON); err != nil {
+			return 0, err
+		}
 		var logs []string
-		_ = json.Unmarshal([]byte(d.logsJSON), &logs)
+		_ = json.Unmarshal([]byte(logsJSON), &logs)
 		logs = append(logs, appendLine)
 		if len(logs) > 50 {
 			logs = logs[len(logs)-50:]
 		}
 		rawLogs, _ := json.Marshal(logs)
-		if _, execErr := tx.ExecContext(
-			ctx,
-			`UPDATE recipe_deployments SET status = 'stopped', logs_json = ? WHERE id = ?`,
-			string(rawLogs), d.id,
-		); execErr != nil {
-			return 0, execErr
-		}
-		if keyID := strings.TrimSpace(d.apiKeyID); keyID != "" {
-			seenKeys[keyID] = struct{}{}
-		}
+		targets = append(targets, deployments.StopTarget{ID: id, LogsJSON: string(rawLogs)})
 	}
-
-	// 同事务定向停用已无其他活跃部署引用的专属网关密钥（recipe_deployments.api_key_id 仅存自动签发绑定密钥，不伤手工通用密钥）。
-	for keyID := range seenKeys {
-		if _, keyErr := tx.ExecContext(
-			ctx,
-			`UPDATE gateway_keys
-			 SET enabled = 0
-			 WHERE id = ? AND enabled = 1
-			   AND NOT EXISTS (
-			     SELECT 1 FROM recipe_deployments
-			     WHERE api_key_id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
-			   )`,
-			keyID, keyID,
-		); keyErr != nil {
-			return 0, fmt.Errorf("级联停用部署专属网关密钥失败: %w", keyErr)
-		}
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
-	return len(deps), nil
+	return deployments.StopActiveInTx(ctx, tx, targets)
 }
 
 // writeAuditInTx 在同一事务或独立连接中写入操作审计日志。

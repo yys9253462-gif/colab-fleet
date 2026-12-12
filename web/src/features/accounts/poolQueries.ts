@@ -24,7 +24,7 @@ export function useInvalidatePoolData() {
     // 同步或释放显卡后，账号余额、账本和关联部署也可能发生变化。
     for (const key of [
       "accounts-summary", "pool-nodes", "ledger-summary", "ledger-summary-30d",
-      "ledger-records", "recipe-deployments-active", "recipe-deployments"
+      "ledger-records", "recipe-deployments"
     ]) {
       void client.invalidateQueries({ queryKey: [key] });
     }

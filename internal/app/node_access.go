@@ -1,0 +1,268 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/workbench"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+func (b *colabRuntimeBridge) isSSHNode(ctx context.Context, nodeID string) bool {
+	if b.store == nil || b.store.SQL == nil || nodeID == "" {
+		return false
+	}
+	var src sql.NullString
+	if err := b.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab') FROM pool_nodes WHERE id = ?`, nodeID).Scan(&src); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(src.String), "ssh")
+}
+
+func (b *colabRuntimeBridge) loadSSHDirectOpts(ctx context.Context, nodeID string) (colab.SSHDirectOptions, error) {
+	var host, user, authType, credEnc sql.NullString
+	var port int
+	err := b.store.SQL.QueryRowContext(
+		ctx,
+		`SELECT ssh_host, COALESCE(ssh_port, 22), ssh_user, COALESCE(ssh_auth_type, 'password'), COALESCE(ssh_credential_encrypted, '')
+		 FROM pool_nodes WHERE id = ?`,
+		nodeID,
+	).Scan(&host, &port, &user, &authType, &credEnc)
+	if err != nil {
+		return colab.SSHDirectOptions{}, fmt.Errorf("未找到自有 SSH 节点 %s 连接配置: %w", nodeID, err)
+	}
+	credPlain := ""
+	if strings.TrimSpace(credEnc.String) != "" && b.vault != nil {
+		dec, decErr := b.vault.Decrypt(credEnc.String)
+		if decErr != nil {
+			return colab.SSHDirectOptions{}, fmt.Errorf("解密自有 SSH 节点凭据失败: %w", decErr)
+		}
+		credPlain = dec
+	}
+	return colab.SSHDirectOptions{
+		NodeID: nodeID, Host: strings.TrimSpace(host.String), Port: port,
+		User: strings.TrimSpace(user.String), AuthType: strings.TrimSpace(authType.String), Credential: credPlain,
+	}, nil
+}
+
+func (b *colabRuntimeBridge) loadTunnelOpts(ctx context.Context, nodeID string, forceRefresh bool) (colab.TunnelConnectOptions, string, error) {
+	var sourceType, proxyURL, tokenEnc, tokenExp, accountID, colabEndpoint, cliName sql.NullString
+	var publicV1Beta bool
+	err := b.store.Reader().QueryRowContext(
+		ctx,
+		`SELECT COALESCE(source_type, 'colab'), proxy_url, proxy_token_encrypted, proxy_token_expires_at, account_id, colab_endpoint, cli_session_name,
+		EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=pool_nodes.account_id AND gb.mode='live')
+		 FROM pool_nodes WHERE id = ?`,
+		nodeID,
+	).Scan(&sourceType, &proxyURL, &tokenEnc, &tokenExp, &accountID, &colabEndpoint, &cliName, &publicV1Beta)
+	if err != nil {
+		return colab.TunnelConnectOptions{}, "", fmt.Errorf("未找到算力节点 %s 隧道参数: %w", nodeID, err)
+	}
+	src := strings.ToLower(strings.TrimSpace(sourceType.String))
+	if src == "ssh" {
+		return colab.TunnelConnectOptions{NodeID: nodeID}, src, nil
+	}
+	// 已有存活复用隧道且非强制刷新时，免拉起外部 colab whoami 核验直接复构 CLIProfile 命中复用隧道。
+	var profile *colab.CLIProfile
+	if !forceRefresh && b.tunnels != nil && b.tunnels.HasAliveTunnel(nodeID) && strings.TrimSpace(cliName.String) != "" {
+		profile, err = b.accountCLIUnverifiedFast(ctx, accountID.String)
+		if err != nil {
+			profile, err = b.accountCLI(ctx, accountID.String)
+		}
+	} else {
+		profile, err = b.accountCLI(ctx, accountID.String)
+	}
+	if err != nil {
+		return colab.TunnelConnectOptions{}, src, err
+	} else if profile != nil {
+		name := cliName.String
+		if name == "" || forceRefresh {
+			session, err := findCLIRuntime(ctx, profile, colabEndpoint.String)
+			if err != nil {
+				return colab.TunnelConnectOptions{}, src, err
+			}
+			if session == nil || session.Name == "" {
+				return colab.TunnelConnectOptions{}, src, errors.New("此实例没有可连接的官方 CLI 会话")
+			}
+			name = session.Name
+		}
+		return colab.TunnelConnectOptions{NodeID: nodeID, CLIProfile: profile, CLISessionName: name, RuntimeID: colabEndpoint.String}, src, nil
+	}
+	pURL, tokenPlain := strings.TrimSpace(proxyURL.String), ""
+	if tokenEnc.Valid && strings.TrimSpace(tokenEnc.String) != "" && b.vault != nil {
+		if dec, decErr := b.vault.Decrypt(tokenEnc.String); decErr == nil {
+			tokenPlain = strings.TrimSpace(dec)
+		}
+	}
+	needRefresh := forceRefresh || tokenPlain == "" || pURL == ""
+	if !needRefresh && tokenExp.Valid && strings.TrimSpace(tokenExp.String) != "" {
+		if expTime, ok := parseRFC3339Flexible(tokenExp.String); ok && !expTime.After(time.Now().UTC().Add(5*time.Minute)) {
+			needRefresh = true
+		}
+	}
+	if needRefresh && src == "colab" && strings.TrimSpace(accountID.String) != "" && strings.TrimSpace(colabEndpoint.String) != "" {
+		if rURL, rTok, expiry, refErr := b.refreshNodeProxyToken(ctx, nodeID, accountID.String, colabEndpoint.String); refErr == nil {
+			pURL, tokenPlain = rURL, rTok
+			tokenExp = sql.NullString{String: expiry, Valid: true}
+		} else if publicV1Beta {
+			return colab.TunnelConnectOptions{}, src, refErr
+		}
+	}
+	expires, _ := parseRFC3339Flexible(tokenExp.String)
+	return colab.TunnelConnectOptions{NodeID: nodeID, ProxyURL: pURL, ProxyToken: tokenPlain, SSHUser: "root", PublicV1Beta: publicV1Beta, RuntimeID: colabEndpoint.String, ProxyTokenExpiresAt: expires}, src, nil
+}
+
+func (b *colabRuntimeBridge) refreshNodeProxyToken(ctx context.Context, nodeID, accountID, colabEndpoint string) (string, string, string, error) {
+	cli, tok, err := b.newColabClientForAccount(ctx, accountID, nil)
+	if err != nil {
+		return "", "", "", err
+	}
+	item, err := cli.GetAssignment(ctx, tok, colabEndpoint)
+	if err != nil {
+		return "", "", "", err
+	}
+	if item != nil {
+		pURL, pTok := strings.TrimSpace(item.RuntimeProxyInfo.URL), strings.TrimSpace(item.RuntimeProxyInfo.Token)
+		if pURL == "" || pTok == "" {
+			return "", "", "", errors.New("谷歌返回的运行时代理令牌为空")
+		}
+		expAt := item.RuntimeProxyInfo.ExpiresAt(time.Now().UTC()).Format("2006-01-02T15:04:05Z")
+		if encTok, encErr := b.vault.Encrypt(pTok); encErr == nil {
+			_ = db.RunWithRetry(ctx, 3, func() error {
+				_, uErr := b.store.SQL.ExecContext(ctx,
+					`UPDATE pool_nodes SET proxy_url = ?, proxy_token_encrypted = ?, proxy_token_expires_at = ?, updated_at = ? WHERE id = ?`,
+					pURL, encTok, expAt, core.UTCNowISO(), nodeID)
+				return uErr
+			})
+		}
+		return pURL, pTok, expAt, nil
+	}
+	return "", "", "", fmt.Errorf("谷歌云端未找到活跃运行时 %s", colabEndpoint)
+}
+
+func parseRFC3339Flexible(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05Z"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ExecNodeCommand 满足 recipes.RemoteExecutor：支持 Colab 持久隧道与自有 SSH 显卡服务器双通道命令执行。
+func (b *colabRuntimeBridge) ExecNodeCommand(ctx context.Context, nodeID, command string, timeout time.Duration) (string, string, int, error) {
+	return b.execNodeIO(ctx, nodeID, command, timeout, nil, nil)
+}
+
+// UploadToNode 把本地数据流式写到节点上的文件（先写临时文件再改名，避免半截文件）。
+func (b *colabRuntimeBridge) UploadToNode(ctx context.Context, nodeID, remotePath string, r io.Reader) error {
+	if !safeRemoteFileRe.MatchString(remotePath) {
+		return fmt.Errorf("远端路径不合法: %s", remotePath)
+	}
+	q := "'" + remotePath + "'"
+	cmd := `mkdir -p "$(dirname ` + q + `)" && cat > ` + q + `.part && mv -f ` + q + `.part ` + q
+	_, stderr, code, err := b.execNodeIO(ctx, nodeID, cmd, 0, r, nil)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("写入远端文件失败（%d）：%s", code, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+// DownloadFromNode 把节点上的文件流式读到 w。
+func (b *colabRuntimeBridge) DownloadFromNode(ctx context.Context, nodeID, remotePath string, w io.Writer) error {
+	if !safeRemoteFileRe.MatchString(remotePath) {
+		return fmt.Errorf("远端路径不合法: %s", remotePath)
+	}
+	_, stderr, code, err := b.execNodeIO(ctx, nodeID, "cat '"+remotePath+"'", 0, nil, w)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("读取远端文件失败（%d）：%s", code, strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func (b *colabRuntimeBridge) execNodeIO(ctx context.Context, nodeID, command string, timeout time.Duration, stdin io.Reader, stdout io.Writer) (string, string, int, error) {
+	opts, src, err := b.loadTunnelOpts(ctx, nodeID, false)
+	if err != nil {
+		return "", err.Error(), 1, err
+	}
+	execCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	var res *colab.ExecResult
+	if src == "ssh" {
+		sshOpts, sshErr := b.loadSSHDirectOpts(ctx, nodeID)
+		if sshErr != nil {
+			return "", sshErr.Error(), 1, sshErr
+		}
+		res, err = b.tunnels.ExecCommandSSHIO(execCtx, sshOpts, command, stdin, stdout)
+	} else {
+		if !canOpenColabTunnel(opts) {
+			return "", "节点缺少实时隧道连接令牌", 1, errors.New("节点缺少实时隧道连接令牌")
+		}
+		res, err = b.tunnels.ExecCommandIO(execCtx, opts, command, stdin, stdout)
+		if err != nil && errors.Is(err, colab.ErrTunnelAuth) && stdin == nil && stdout == nil {
+			b.tunnels.InvalidateNode(nodeID)
+			b.routeCache.dropNode(nodeID)
+			if freshOpts, _, rErr := b.loadTunnelOpts(ctx, nodeID, true); rErr == nil && canOpenColabTunnel(freshOpts) {
+				res, err = b.tunnels.ExecCommand(execCtx, freshOpts, command)
+			}
+		}
+	}
+	if err != nil {
+		return "", err.Error(), 1, err
+	}
+	// 顺便从配方健康探针 JSON 输出提取显卡温度同步回算力池缓存（OPS-P1-01）。
+	if m := probeTempJSONRe.FindStringSubmatch(res.Stdout); len(m) == 2 {
+		if tc, pErr := strconv.ParseFloat(m[1], 64); pErr == nil {
+			b.emitNodeTemperature(nodeID, tc)
+		}
+	}
+	return res.Stdout, res.Stderr, res.ExitCode, nil
+}
+
+// buildPythonHeredocCommand 使用每次随机生成的 128 位十六进制后缀构造安全多行脚本分隔符，彻底阻断正文闭合注入。
+// safeRemoteFileRe 限定可传输的远端文件路径（训练目录与训练音色缓存目录）。
+var safeRemoteFileRe = regexp.MustCompile(`^/(content/nexus_train|tmp/nexus_voice_loras)/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,5}$`)
+
+func buildPythonHeredocCommand(code string) string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		marker := "__NEXUS_PY_" + strings.ReplaceAll(uuid.NewString(), "-", "") + "__"
+		return "python3 - <<'" + marker + "'\n" + code + "\n" + marker
+	}
+	marker := "__NEXUS_PY_" + hex.EncodeToString(raw[:]) + "__"
+	return "python3 - <<'" + marker + "'\n" + code + "\n" + marker
+}
+
+// Exec 满足 workbench.NodeExecutor：复用 Colab 隧道或自有 SSH 通道在远端节点执行 bash/python 脚本。
+func (b *colabRuntimeBridge) Exec(ctx context.Context, node workbench.NodeTarget, language, code string, timeout time.Duration) (workbench.ExecOutput, error) {
+	cmd := code
+	if strings.EqualFold(strings.TrimSpace(language), "python") {
+		cmd = buildPythonHeredocCommand(code)
+	}
+	stdout, stderr, exitCode, err := b.ExecNodeCommand(ctx, node.ID, cmd, timeout)
+	return workbench.ExecOutput{ExitCode: exitCode, Stdout: stdout, Stderr: stderr}, err
+}

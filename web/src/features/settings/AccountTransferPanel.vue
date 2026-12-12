@@ -146,7 +146,11 @@ async function doImport() {
     if (!active()) return;
     importResult.value = out;
     importPass.value = "";
-    await qc.invalidateQueries();
+    // 账号摘要变化会由导航统一重查引导进度，避免重复请求。导入只会新建账号，不会修改显卡与部署。
+    const affected = ["ledger-audit"];
+    if (out.created) affected.push("accounts-summary", "ledger-summary", "ledger-summary-30d", "system-preflight");
+    if (out.oauth_client === "saved") affected.push("accounts-oauth-config", "system-settings");
+    await Promise.all(affected.map(key => qc.invalidateQueries({ queryKey: [key] })));
     if (!active()) return;
     ui.notify(out.failed ? "info" : "success", `新建 ${out.created} 个、跳过 ${out.skipped} 个${out.failed ? `、失败 ${out.failed} 个` : ""}`, "详情见下方导入结果");
   } catch (err) {

@@ -1,0 +1,392 @@
+package racer
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+// StartTask 校验并创建一条新的并发抢卡任务（带 0 账号拦截 400、负参防呆、3 秒短窗防双击 409 与并发上限护栏）。
+func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor string) (RacerTaskOut, error) {
+	select {
+	case <-s.ShutdownCh():
+		// 停机后不再接新任务：其执行协程不会被取消，会在存储关闭后继续运行。
+		return RacerTaskOut{}, fmt.Errorf("%w: 服务正在停机，请稍后重试", ErrInvalidRacerInput)
+	default:
+	}
+	if req.MaxAttempts < 0 {
+		return RacerTaskOut{}, fmt.Errorf("%w: 最大探测轮数不能为负数", ErrInvalidRacerInput)
+	}
+	if req.MinVRAMGB < 0 {
+		return RacerTaskOut{}, fmt.Errorf("%w: 最低显存门槛不能为负数", ErrInvalidRacerInput)
+	}
+	if req.ZeroCUT4 {
+		if err := prepareZeroCUT4(&req); err != nil {
+			return RacerTaskOut{}, err
+		}
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "多账号并发抢卡任务"
+	}
+	req.Name = name
+
+	if len(req.GPUPriority) == 0 {
+		req.GPUPriority = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
+	}
+	if req.IntervalSeconds <= 0 {
+		req.IntervalSeconds = 2.0
+	}
+	if req.CLIBackoffMode != "official" {
+		req.CLIBackoffMode = "fast"
+	}
+	if req.RegionProbeConcurrency <= 0 {
+		req.RegionProbeConcurrency = 3
+	} else if req.RegionProbeConcurrency > 6 {
+		req.RegionProbeConcurrency = 6
+	}
+	includeDirectFlag := 1
+	if req.IncludeDirectRegion != nil && !*req.IncludeDirectRegion {
+		includeDirectFlag = 0
+	}
+
+	var normRegions []string
+	if req.MultiRegionEnabled {
+		if len(req.AccountIDs) == 1 {
+			var webAccount bool
+			if err := s.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM google_account_bindings WHERE account_id=? AND mode='live')`, strings.TrimSpace(req.AccountIDs[0])).Scan(&webAccount); err != nil {
+				return RacerTaskOut{}, err
+			}
+			if webAccount {
+				return RacerTaskOut{}, fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发", ErrInvalidRacerInput)
+			}
+		}
+		var err error
+		normRegions, err = NormalizeRegionCodes(req.RegionCodes)
+		if err != nil {
+			return RacerTaskOut{}, fmt.Errorf("%w: %s", ErrInvalidRacerInput, err.Error())
+		}
+	} else {
+		normRegions = []string{}
+	}
+
+	// 进程内互斥临界区：将并发上限校验、3 秒同参防重、单账号在途冲突检查与原子落库合并为严格串行操作，
+	// 彻底消除 20 路并发请求同时读到 runningCount=0 穿透刷出多张冗余卡的竞态；落库后立即释放，绝不在锁内做网络探测。
+	s.startMu.Lock()
+	startLocked := true
+	unlockStart := func() {
+		if startLocked {
+			startLocked = false
+			s.startMu.Unlock()
+		}
+	}
+	defer unlockStart()
+
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("读取抢卡运行模式失败: %w", err)
+	}
+	activeMode := string(mode)
+	if req.ExpectedMode != "" && req.ExpectedMode != activeMode {
+		return RacerTaskOut{}, racerModeConflict()
+	}
+	runningSets, err := s.runningAccountSets(ctx, activeMode)
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("检查运行中抢卡任务失败: %w", err)
+	}
+	if len(runningSets) >= maxConcurrentRacerTasks {
+		return RacerTaskOut{}, fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请先停止旧任务后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
+	}
+
+	reqAccSet := normalizeAccountIDSet(req.AccountIDs)
+	now := time.Now()
+	fp := ""
+	if !req.ExecuteSync {
+		fp = buildRacerStartFingerprint(activeMode, req, normRegions, includeDirectFlag)
+		s.mu.Lock()
+		if s.recentStarts == nil {
+			s.recentStarts = make(map[string]time.Time)
+		}
+		for k, ts := range s.recentStarts {
+			if now.Sub(ts) > racerDuplicateStartWindow*2 {
+				delete(s.recentStarts, k)
+			}
+		}
+		if prevAt, ok := s.recentStarts[fp]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
+			s.mu.Unlock()
+			return RacerTaskOut{}, fmt.Errorf("%w: 检测到重复提交，请勿短时间内连续双击启动相同抢卡任务", ErrTaskConflict)
+		}
+		// 对显式指定账号的异步抢卡，检查是否同账号正处于短窗并发提交期（防不同任务名并发轰炸同一账号）。
+		if len(reqAccSet) > 0 && !strings.HasSuffix(req.Name, "（重试）") {
+			if s.recentAccountStarts == nil {
+				s.recentAccountStarts = make(map[string]time.Time)
+			}
+			for k, ts := range s.recentAccountStarts {
+				if now.Sub(ts) > racerDuplicateStartWindow*2 {
+					delete(s.recentAccountStarts, k)
+				}
+			}
+			for accID := range reqAccSet {
+				if prevAt, ok := s.recentAccountStarts[activeMode+"|"+accID]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
+					s.mu.Unlock()
+					return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 正在处理并发抢卡请求，请勿短时间内重复触发", ErrTaskConflict, accID)
+				}
+			}
+		}
+		s.mu.Unlock()
+
+	}
+
+	// 先检查在途任务，再查其可能刚入池的赢家。任务结束与赢家节点入库在同一事务中提交。
+	tmpCooldownSkips := 0
+	eligible, skipped, err := s.loadEligibleAccounts(ctx, activeMode, req.AccountIDs, req.ZeroCUT4, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0)
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
+	}
+	if len(skipped.occupied) > 0 && (len(reqAccSet) > 0 || len(eligible) == 0 && skipped.cooling == 0) {
+		return RacerTaskOut{}, fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(skipped.occupied, "、"))
+	}
+	if len(eligible) == 0 {
+		if skipped.cooling > 0 {
+			return RacerTaskOut{}, fmt.Errorf("%w: 当前暂无可用的空闲算力账号（%d 个处于限流冷却期），请先解除冷却或稍后重试", ErrInvalidRacerInput, skipped.cooling)
+		}
+		return RacerTaskOut{}, fmt.Errorf("%w: %s", ErrInvalidRacerInput, skipped.reason(req.ZeroCUT4))
+	}
+	if conflictAcc, conflict := findRunningAccountConflict(runningSets, reqAccSet, skipped.publicOnly); conflict {
+		if conflictAcc != "" {
+			return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict, conflictAcc)
+		}
+		return RacerTaskOut{}, fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict)
+	}
+
+	taskID := "race-" + uuid.NewString()[:10]
+	nowISO := core.UTCNowISO()
+	accJSON, _ := json.Marshal(nonNilStrings(req.AccountIDs))
+	gpuJSON, _ := json.Marshal(req.GPUPriority)
+	regJSON, _ := json.Marshal(normRegions)
+	zeroCUFlag := 0
+	if req.ZeroCUT4 {
+		zeroCUFlag = 1
+	}
+	autoKeepAliveFlag := 1
+	if req.AutoKeepAlive != nil && !*req.AutoKeepAlive {
+		autoKeepAliveFlag = 0
+	}
+
+	err = db.RunWithRetry(ctx, 5, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if s.store.Dialect == db.DialectPostgres {
+			// 模式可能来自旧键或进程默认值，单个设置行不一定存在。
+			// 只在登记的短事务内阻止设置写入；SQLite 写事务已串行。
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE system_settings IN SHARE MODE"); err != nil {
+				return err
+			}
+		}
+		current, err := core.ReadRuntimeMode(ctx, tx, s.mode)
+		if err != nil {
+			return err
+		}
+		if current != mode {
+			return racerModeConflict()
+		}
+		_, err = tx.ExecContext(
+			ctx,
+			`INSERT INTO racer_tasks (
+				id, name, status, account_ids_json, gpu_priority_json,
+				min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
+				region_codes_json, region_probe_concurrency, include_direct_region,
+				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at
+			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+			taskID, name, string(accJSON), string(gpuJSON),
+			req.MinVRAMGB, req.MaxAttempts, req.IntervalSeconds, req.CLIBackoffMode,
+			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO,
+		)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		return RacerTaskOut{}, fmt.Errorf("创建抢卡任务记录失败: %w", err)
+	}
+
+	taskCtx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	s.activeCancels[taskID] = cancel
+	if !req.ExecuteSync && fp != "" {
+		if s.recentStarts == nil {
+			s.recentStarts = make(map[string]time.Time)
+		}
+		s.recentStarts[fp] = now
+		if len(reqAccSet) > 0 {
+			if s.recentAccountStarts == nil {
+				s.recentAccountStarts = make(map[string]time.Time)
+			}
+			for accID := range reqAccSet {
+				s.recentAccountStarts[activeMode+"|"+accID] = now
+			}
+		}
+	}
+	s.mu.Unlock()
+	unlockStart()
+
+	if req.ExecuteSync {
+		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
+		return s.GetTask(ctx, taskID)
+	}
+
+	s.tasksWG.Add(1)
+	go func() {
+		defer s.tasksWG.Done()
+		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
+	}()
+	return s.GetTask(ctx, taskID)
+}
+
+func (s *Service) resolveDefaultKeepAliveInterval(ctx context.Context) int {
+	if s.store != nil && s.store.SQL != nil {
+		var raw string
+		if err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'keep_alive_default_interval_seconds'`).Scan(&raw); err == nil {
+			var v int
+			if json.Unmarshal([]byte(raw), &v) == nil && v >= 60 && v <= 1800 {
+				return v
+			}
+		}
+	}
+	return 300
+}
+
+// RetryTask 复制原抢卡任务配置立即创建并启动一条新抢卡任务。
+func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTaskOut, error) {
+	orig, err := s.GetTask(ctx, strings.TrimSpace(taskID))
+	if err != nil {
+		return RacerTaskOut{}, err
+	}
+	name := strings.TrimSpace(orig.Name)
+	if name == "" {
+		name = "多账号并发抢卡任务"
+	}
+	if !strings.HasSuffix(name, "（重试）") {
+		name += "（重试）"
+	}
+	includeDirect := true
+	if orig.IncludeDirectRegion != nil {
+		includeDirect = *orig.IncludeDirectRegion
+	}
+	concurrency := orig.RegionProbeConcurrency
+	if concurrency <= 0 {
+		concurrency = 3
+	}
+	req := StartRacerRequest{
+		ZeroCUT4:               orig.ZeroCUT4,
+		Name:                   name,
+		AccountIDs:             orig.AccountIDs,
+		GPUPriority:            orig.GPUPriority,
+		MinVRAMGB:              orig.MinVRAMGB,
+		MaxAttempts:            orig.MaxAttempts,
+		IntervalSeconds:        orig.IntervalSeconds,
+		CLIBackoffMode:         orig.CLIBackoffMode,
+		MultiRegionEnabled:     len(orig.RegionCodes) > 0,
+		RegionCodes:            orig.RegionCodes,
+		IncludeDirectRegion:    &includeDirect,
+		RegionProbeConcurrency: concurrency,
+		AutoKeepAlive:          &orig.autoKeepAlive,
+		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
+	}
+	req.ExpectedMode = orig.Mode
+	return s.StartTask(ctx, req, actor)
+}
+
+func racerModeConflict() error {
+	return fmt.Errorf("%w: 面板运行模式已切换，请刷新页面并确认当前模式后再申请", ErrTaskConflict)
+}
+
+func buildRacerStartFingerprint(mode string, req StartRacerRequest, normRegions []string, includeDirectFlag int) string {
+	accs := append([]string(nil), req.AccountIDs...)
+	sort.Strings(accs)
+	regs := append([]string(nil), normRegions...)
+	sort.Strings(regs)
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%.1f|%d|%d|%d|%t",
+		mode,
+		strings.TrimSpace(req.Name),
+		strings.Join(accs, ","),
+		strings.Join(req.GPUPriority, ","),
+		strings.Join(regs, ","),
+		req.MinVRAMGB,
+		req.MaxAttempts,
+		req.RegionProbeConcurrency,
+		includeDirectFlag,
+		req.ZeroCUT4,
+	)
+}
+
+func normalizeAccountIDSet(ids []string) map[string]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		if clean := strings.TrimSpace(raw); clean != "" {
+			out[clean] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *Service) runningAccountSets(ctx context.Context, mode string) ([]map[string]struct{}, error) {
+	rows, err := s.store.Reader().QueryContext(
+		ctx,
+		`SELECT account_ids_json FROM racer_tasks WHERE mode = ? AND status IN ('pending', 'running')`,
+		mode,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sets []map[string]struct{}
+	for rows.Next() {
+		var rawJSON string
+		if err := rows.Scan(&rawJSON); err != nil {
+			return nil, err
+		}
+		var existing []string
+		if err := json.Unmarshal([]byte(rawJSON), &existing); err != nil {
+			return nil, err
+		}
+		sets = append(sets, normalizeAccountIDSet(existing))
+	}
+	return sets, rows.Err()
+}
+
+func findRunningAccountConflict(running []map[string]struct{}, requested map[string]struct{}, publicOnly map[string]bool) (string, bool) {
+	for _, active := range running {
+		if len(requested) == 0 && len(active) == 0 {
+			return "", true
+		}
+		// 全池会在每轮重新收集账号。只有单选才可申请的公开授权账号始终排除在全池之外。
+		explicit, other := requested, active
+		if len(explicit) == 0 {
+			explicit, other = active, requested
+		}
+		for id := range explicit {
+			if _, listed := other[id]; listed || (len(other) == 0 && !publicOnly[id]) {
+				return id, true
+			}
+		}
+	}
+	return "", false
+}

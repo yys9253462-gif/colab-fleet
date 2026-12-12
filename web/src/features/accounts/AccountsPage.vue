@@ -328,7 +328,7 @@ function viewNodesForAccount(acc: AccountOut): void {
       ]"
     />
 
-    <div class="grid gap-3 min-[360px]:grid-cols-2 sm:grid-cols-3 sm:gap-4">
+    <div class="resource-metrics grid min-[360px]:grid-cols-2 sm:grid-cols-3 sm:gap-4">
       <MetricCard
         label="托管算力账号"
         :value="accounts.length"
@@ -370,36 +370,6 @@ function viewNodesForAccount(acc: AccountOut): void {
       </MetricCard>
     </div>
 
-    <div class="flex flex-wrap items-center justify-end gap-2 text-xs">
-      <button
-        type="button"
-        :disabled="syncAllMutation.isPending.value"
-        class="nexus-btn-secondary min-h-[36px] py-2 sm:min-h-0 sm:py-1.5"
-        @click="syncAllMutation.mutate()"
-      >
-        <RefreshCw class="h-3.5 w-3.5" :class="syncAllMutation.isPending.value ? 'animate-spin text-blue-500' : ''" />
-        批量同步
-      </button>
-      <button
-        type="button"
-        class="nexus-btn-secondary min-h-[36px] py-2 sm:min-h-0 sm:py-1.5"
-        @click="ui.openQuotaCalc()"
-      >
-        <Calculator class="h-3.5 w-3.5 text-indigo-500" />
-        算力换算器
-      </button>
-      <button
-        v-if="cooldownCount > 0"
-        type="button"
-        :disabled="clearAllCooldownsMutation.isPending.value"
-        class="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3 py-1.5 font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
-        @click="clearAllCooldownsMutation.mutate()"
-      >
-        <RotateCcw class="h-3.5 w-3.5" :class="clearAllCooldownsMutation.isPending.value ? 'animate-spin' : ''" />
-        批量解除冷却（{{ cooldownCount }}）
-      </button>
-    </div>
-
     <details
       v-if="failedSyncItems.length"
       class="rounded-xl border border-rose-500/30 bg-rose-500/5 px-4 py-3 text-xs"
@@ -426,12 +396,12 @@ function viewNodesForAccount(acc: AccountOut): void {
             <span class="font-mono num-tabular">{{ formatCu(expiringTotalCu, 1) }}</span>
             计算单元到期（涉及 <span class="font-mono num-tabular">{{ expiringAccounts.length }}</span> 个账号）
           </div>
-          <p class="mt-0.5 text-[11px] text-amber-800/85 dark:text-amber-200/80">
+          <p class="mt-0.5 text-xs text-amber-800 dark:text-amber-200">
             系统遵循先进先出扣减顺序，建议优先调度临期账号进行模型推理或批处理消纳，避免计算单元过期清零。
           </p>
         </div>
       </div>
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2 max-sm:[&>button]:min-h-11">
         <button
           type="button"
           class="rounded-xl border border-amber-500/40 bg-nexus-surface px-3 py-1.5 font-medium text-amber-800 transition hover:bg-amber-500/15 dark:text-amber-200"
@@ -441,7 +411,7 @@ function viewNodesForAccount(acc: AccountOut): void {
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl bg-amber-600 px-3 py-1.5 font-medium text-white shadow-sm transition hover:bg-amber-500 disabled:cursor-not-allowed disabled:opacity-60"
+          class="inline-flex items-center gap-1 rounded-xl bg-amber-700 px-3 py-1.5 font-medium text-white shadow-sm transition hover:bg-amber-800 disabled:cursor-not-allowed disabled:opacity-60"
           :disabled="!expiringRaceAccounts.length"
           :title="expiringRaceAccounts.length ? undefined : '没有可参与抢卡的空闲临期账号'"
           @click="consumeExpiringAccounts"
@@ -453,30 +423,58 @@ function viewNodesForAccount(acc: AccountOut): void {
     </div>
 
     <div class="space-y-3.5">
-      <div class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-        <div class="min-w-0">
-          <h2 class="text-sm font-semibold text-nexus-text">接入算力账号</h2>
-          <p class="mt-0.5 text-xs text-nexus-muted">
-            {{ isSimulationMode ? "当前为仿真演练模式，可手动建档体验全链路；真实账号请切换到真实运行模式后用原生命令行授权接入。" : "通过官方 Colab 原生命令行授权接入，抢卡、保活与释放全程走同一条通道。" }}
+      <div class="nexus-card flex flex-wrap items-center justify-between gap-x-5 gap-y-3 p-4">
+        <div class="min-w-0 flex-[1_1_20rem]">
+          <h2 class="text-base font-semibold text-nexus-text">接入算力账号</h2>
+          <p class="mt-1 text-xs leading-relaxed text-nexus-muted">
+            {{ isSimulationMode ? "演练模式支持手动建档。接入真实账号前，请先切换到真实云端。" : "通过官方 Colab 命令行授权，统一管理抢卡、保活与释放。" }}
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-2 text-xs">
+        <div class="grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
           <button
             type="button"
-            class="nexus-btn-primary py-1.5"
-            @click="cliAccountOpen = true"
+            :disabled="syncAllMutation.isPending.value"
+            class="nexus-btn-secondary min-h-11 sm:min-h-9"
+            @click="syncAllMutation.mutate()"
           >
-            <Terminal class="h-3.5 w-3.5" aria-hidden="true" />
-            原生命令行授权
+            <RefreshCw class="h-3.5 w-3.5" :class="syncAllMutation.isPending.value ? 'animate-spin text-blue-500' : ''" />
+            批量同步
+          </button>
+          <button
+            type="button"
+            class="nexus-btn-secondary min-h-11 sm:min-h-9"
+            @click="ui.openQuotaCalc()"
+          >
+            <Calculator class="h-3.5 w-3.5 text-nexus-muted" />
+            算力换算器
+          </button>
+          <button
+            v-if="cooldownCount > 0"
+            type="button"
+            :disabled="clearAllCooldownsMutation.isPending.value"
+            class="col-span-2 inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/12 px-3 py-1.5 font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300 sm:min-h-9"
+            @click="clearAllCooldownsMutation.mutate()"
+          >
+            <RotateCcw class="h-3.5 w-3.5" :class="clearAllCooldownsMutation.isPending.value ? 'animate-spin' : ''" />
+            批量解除冷却（{{ cooldownCount }}）
           </button>
           <button
             v-if="isSimulationMode"
             type="button"
-            class="nexus-btn-secondary py-1.5"
+            class="nexus-btn-secondary min-h-11 sm:min-h-9"
             @click="openCreateAccount"
           >
-            <Plus class="h-3.5 w-3.5 text-indigo-500" />
+            <Plus class="h-3.5 w-3.5 text-nexus-muted" />
             手动建档（演练）
+          </button>
+          <button
+            type="button"
+            class="nexus-btn-primary min-h-11 sm:min-h-9"
+            :class="{ 'col-span-2': !isSimulationMode }"
+            @click="cliAccountOpen = true"
+          >
+            <Terminal class="h-3.5 w-3.5" aria-hidden="true" />
+            原生命令行授权
           </button>
         </div>
       </div>

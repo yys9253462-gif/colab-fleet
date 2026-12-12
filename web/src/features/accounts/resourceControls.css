@@ -1,0 +1,42 @@
+/* 账号与显卡共用的筛选分组和卡片操作。按卡宽换行，兼顾侧栏展开及多列布局。 */
+.resource-filters {
+  @apply flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-xl bg-nexus-elevated p-1;
+}
+.resource-filters > button {
+  @apply min-h-10 flex-1 whitespace-nowrap rounded-lg px-2.5 font-medium text-nexus-muted transition-colors hover:text-nexus-text sm:min-h-8 sm:flex-none;
+}
+.resource-filters > button[aria-pressed="true"] {
+  @apply bg-nexus-surface text-nexus-accent shadow-sm;
+}
+.resource-item {
+  container-type: inline-size;
+}
+.action-group {
+  @apply grid grid-cols-3 gap-1 border-t border-nexus-border pt-3 text-xs text-nexus-secondary;
+}
+.action-group > button {
+  @apply inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-lg px-1.5 py-1 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60;
+}
+.action-group > button.plain-action:enabled:hover {
+  @apply bg-nexus-elevated text-nexus-text;
+}
+.action-group > button > svg {
+  @apply h-3.5 w-3.5 shrink-0;
+}
+@container (min-width: 32rem) {
+  .action-group {
+    @apply flex flex-wrap items-center justify-end;
+  }
+  .action-group > button {
+    @apply min-h-9 px-1.5;
+  }
+  .action-group .lead-action {
+    @apply mr-auto px-3;
+  }
+}
+@media (pointer: coarse) {
+  .resource-filters > button,
+  .action-group > button {
+    @apply min-h-11;
+  }
+}

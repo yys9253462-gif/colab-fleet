@@ -1,0 +1,291 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+)
+
+// ReleaseRuntime 满足 pool.ColabRuntimeOperator：执行原生谷歌运行时卸载与二次停费复核。
+func (b *colabRuntimeBridge) ReleaseRuntime(ctx context.Context, req pool.ReleaseRuntimeRequest) (bool, error) {
+	if req.NodeID != "" && b.tunnels != nil {
+		b.tunnels.InvalidateNode(req.NodeID)
+		b.routeCache.dropNode(req.NodeID)
+	}
+	if strings.EqualFold(req.Mode, string(core.ModeSimulation)) {
+		return true, nil
+	}
+	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.ColabEndpoint) == "" {
+		return false, fmt.Errorf("%w: 缺少账号或远端端点标识", pool.ErrStopNotVerified)
+	}
+	if profile, err := b.accountCLI(ctx, req.AccountID); err != nil {
+		return false, err
+	} else if profile != nil {
+		return releaseCLI(ctx, profile, req)
+	}
+	cli, tok, err := b.newColabClientForAccount(ctx, req.AccountID, nil)
+	if err != nil {
+		return false, err
+	}
+	return releaseAssignedRuntime(ctx, cli, tok, req.ColabEndpoint, req.EnforceDoubleCheck)
+}
+
+func releaseAssignedRuntime(ctx context.Context, cli *colab.Client, tok, endpoint string, doubleCheck bool) (bool, error) {
+	if err := cli.Unassign(ctx, tok, endpoint); err != nil {
+		return false, err
+	}
+	if !doubleCheck {
+		return false, nil
+	}
+	item, err := confirmedAssignment(ctx, cli, tok, endpoint)
+	if err != nil {
+		return false, err
+	}
+	if item != nil {
+		return false, pool.ErrStopNotVerified
+	}
+	if !cli.UsesPublicAPI() {
+		// The legacy absence check already matched two inventories and CCU usage.
+		return true, nil
+	}
+	// An idempotent public DELETE also needs absence from the owner's list.
+	list, err := cli.ListAssignments(ctx, tok)
+	if err != nil {
+		return false, err
+	}
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item.Endpoint), strings.TrimSpace(endpoint)) {
+			return false, pool.ErrStopNotVerified
+		}
+	}
+	return true, nil
+}
+
+// PingKeepAlive 满足 pool.ColabRuntimeOperator：确认在线、刷新代理令牌并复用隧道以 8 秒短超时采集显存/利用率/温度/磁盘。
+func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAliveRequest) (pool.KeepAliveResult, error) {
+	if strings.EqualFold(req.Mode, string(core.ModeSimulation)) {
+		temp := 41.5
+		var vramTotal float64
+		usedVRAM := 2.4
+		usedDisk := 28.0
+		if b.store != nil && b.store.SQL != nil && strings.TrimSpace(req.NodeID) != "" {
+			var origVRAMTotal, origVRAMUsed, origDiskTotal, origDiskUsed float64
+			if qErr := b.store.Reader().QueryRowContext(
+				ctx,
+				`SELECT vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb FROM pool_nodes WHERE id = ?`,
+				req.NodeID,
+			).Scan(&origVRAMTotal, &origVRAMUsed, &origDiskTotal, &origDiskUsed); qErr == nil {
+				vramTotal = origVRAMTotal
+				if origVRAMUsed > usedVRAM {
+					usedVRAM = origVRAMUsed
+				}
+				if origVRAMTotal > 0 && usedVRAM > origVRAMTotal {
+					usedVRAM = origVRAMTotal
+				}
+				if origDiskUsed > usedDisk {
+					usedDisk = origDiskUsed
+				}
+				if origDiskTotal > 0 && usedDisk > origDiskTotal {
+					usedDisk = origDiskTotal
+				}
+			}
+		}
+		// 演练 GPU 采样沿用节点的显存规格，磁盘总量保留原值。
+		return pool.KeepAliveResult{
+			Alive: true,
+			Telemetry: &pool.TelemetrySnapshot{
+				VRAMTotalGB: vramTotal, VRAMUsedGB: usedVRAM,
+				GPUUtilPercent: 8.0, GPUTemperatureC: &temp, DiskTotalGB: 0, DiskUsedGB: usedDisk,
+			},
+		}, nil
+	}
+
+	// 支持自有 SSH 显卡节点立即心跳与遥测采集（BUG-V2-05 / OPS-P1-01）。
+	if !req.CheckCLISessionOnly && req.NodeID != "" && b.isSSHNode(ctx, req.NodeID) {
+		tel, sshErr := b.probeSSHNodeTelemetry(ctx, req.NodeID)
+		if sshErr != nil {
+			return pool.KeepAliveResult{Alive: false, ErrorMessage: sshErr.Error()}, nil
+		}
+		return pool.KeepAliveResult{Alive: true, Telemetry: tel}, nil
+	}
+
+	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.ColabEndpoint) == "" {
+		return pool.KeepAliveResult{ErrorMessage: "缺少账号或远端端点标识，无法核实云端会话状态"}, nil
+	}
+	profile, err := b.accountCLI(ctx, req.AccountID)
+	if err != nil {
+		return pool.KeepAliveResult{}, err
+	}
+	if req.CheckCLISessionOnly && (profile == nil || profile.UsesWebADC()) {
+		return pool.KeepAliveResult{}, errors.New("无法从原生命令行账号核对零余额 T4 会话")
+	}
+	if profile != nil {
+		session, err := findCLIRuntime(ctx, profile, req.ColabEndpoint)
+		if err != nil {
+			return pool.KeepAliveResult{}, err
+		}
+		if session == nil {
+			if b.tunnels != nil {
+				b.tunnels.InvalidateNode(req.NodeID)
+				b.routeCache.dropNode(req.NodeID)
+			}
+			return pool.KeepAliveResult{SessionGone: true, ErrorMessage: "官方 CLI 已确认该实例离线"}, nil
+		}
+		result := pool.KeepAliveResult{Alive: true}
+		if !req.CheckCLISessionOnly && session.Name != "" {
+			result.Telemetry = b.probeColabTelemetryQuick(ctx, colab.TunnelConnectOptions{
+				NodeID: req.NodeID, CLIProfile: profile, CLISessionName: session.Name, RuntimeID: session.Endpoint,
+			})
+		}
+		return result, nil
+	}
+	cli, tok, err := b.newColabClientForAccount(ctx, req.AccountID, nil)
+	if err != nil {
+		return pool.KeepAliveResult{Alive: false, ErrorMessage: err.Error()}, err
+	}
+	item, err := confirmedAssignment(ctx, cli, tok, req.ColabEndpoint)
+	if err != nil {
+		return pool.KeepAliveResult{Alive: false, ErrorMessage: err.Error()}, err
+	}
+	if item != nil {
+		expAt := ""
+		if item.RuntimeProxyInfo.TokenExpiresInSeconds > 0 {
+			expAt = time.Now().UTC().Add(time.Duration(item.RuntimeProxyInfo.TokenExpiresInSeconds) * time.Second).Format("2006-01-02T15:04:05Z")
+		}
+		expires, _ := parseRFC3339Flexible(expAt)
+		tel := b.probeColabTelemetryQuick(ctx, colab.TunnelConnectOptions{NodeID: req.NodeID, ProxyURL: item.RuntimeProxyInfo.URL, ProxyToken: item.RuntimeProxyInfo.Token, SSHUser: "root", PublicV1Beta: cli.UsesPublicAPI(), RuntimeID: item.Endpoint, ProxyTokenExpiresAt: expires})
+		return pool.KeepAliveResult{
+			Alive:               true,
+			Telemetry:           tel,
+			ProxyURL:            item.RuntimeProxyInfo.URL,
+			ProxyToken:          item.RuntimeProxyInfo.Token,
+			ProxyTokenExpiresAt: expAt,
+		}, nil
+	}
+	if b.tunnels != nil && req.NodeID != "" {
+		b.tunnels.InvalidateNode(req.NodeID)
+		b.routeCache.dropNode(req.NodeID)
+	}
+	return pool.KeepAliveResult{Alive: false, SessionGone: true, ErrorMessage: "远端运行时已释放或断开"}, nil
+}
+
+func confirmedAssignment(ctx context.Context, cli *colab.Client, token, endpoint string) (*colab.ListedAssignment, error) {
+	if cli.UsesPublicAPI() {
+		return cli.GetAssignment(ctx, token, endpoint)
+	}
+	items, err := cli.ListAssignments(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item.Endpoint) == endpoint {
+			return &item, nil
+		}
+	}
+	info, err := cli.GetCCUInfo(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	first, err := colab.LegacyInventoryEndpoints(info, items)
+	if err != nil {
+		return nil, err
+	}
+	return nil, colab.ConfirmLegacyInventory(ctx, token, info, first, cli.ListAssignments)
+}
+
+func (b *colabRuntimeBridge) probeColabTelemetryQuick(ctx context.Context, opts colab.TunnelConnectOptions) *pool.TelemetrySnapshot {
+	return poolTelemetry(b.readColabTelemetry(ctx, opts))
+}
+
+func (b *colabRuntimeBridge) readColabTelemetry(ctx context.Context, opts colab.TunnelConnectOptions) *colab.NodeTelemetry {
+	if b.tunnels == nil || opts.NodeID == "" || !canOpenColabTunnel(opts) {
+		return nil
+	}
+	timeout := 8 * time.Second
+	// 原生命令行节点首次冷启隧道需要串行拉起 CLI 并完成 SSH 握手，放宽至 25 秒避免遥测永远超时为空。
+	if opts.CLIProfile != nil && !b.tunnels.HasAliveTunnel(opts.NodeID) {
+		timeout = 25 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	res, err := b.tunnels.ExecCommand(probeCtx, opts, colab.TelemetryProbeCommand)
+	if err != nil || res == nil {
+		return nil
+	}
+	return colab.ParseTelemetryProbeOutput(res.Stdout)
+}
+
+func (b *colabRuntimeBridge) probeSSHNodeTelemetry(ctx context.Context, nodeID string) (*pool.TelemetrySnapshot, error) {
+	if b.tunnels == nil {
+		return nil, errors.New("未初始化 SSH 隧道管理器")
+	}
+	sshOpts, err := b.loadSSHDirectOpts(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	res, err := b.tunnels.ExecCommandSSH(probeCtx, sshOpts, colab.TelemetryProbeCommand)
+	if err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, nil
+	}
+	return poolTelemetry(colab.ParseTelemetryProbeOutput(res.Stdout)), nil
+}
+
+func poolTelemetry(raw *colab.NodeTelemetry) *pool.TelemetrySnapshot {
+	if raw == nil {
+		return nil
+	}
+	return &pool.TelemetrySnapshot{
+		VRAMTotalGB:     raw.VRAMTotalGB,
+		VRAMUsedGB:      raw.VRAMUsedGB,
+		VRAMPercent:     pool.CalcVRAMPercent(raw.VRAMUsedGB, raw.VRAMTotalGB),
+		GPUUtilPercent:  raw.GPUUtilPercent,
+		GPUTemperatureC: raw.GPUTemperatureC,
+		DiskTotalGB:     raw.DiskTotalGB,
+		DiskUsedGB:      raw.DiskUsedGB,
+	}
+}
+
+// ScanRemoteAssignments 满足 pool.ColabRuntimeOperator：拉取账号云端活跃运行时用于游离卡扫描。
+func (b *colabRuntimeBridge) ScanRemoteAssignments(ctx context.Context, accountID string) ([]pool.RemoteAssignment, error) {
+	if profile, err := b.accountCLI(ctx, accountID); err != nil {
+		return nil, err
+	} else if profile != nil {
+		return scanCLI(ctx, profile)
+	}
+	cli, tok, err := b.newColabClientForAccount(ctx, accountID, nil)
+	if err != nil {
+		return nil, err
+	}
+	list, err := cli.ListAssignments(ctx, tok)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pool.RemoteAssignment, 0, len(list))
+	for _, item := range list {
+		label := colab.NormalizeGPULabel(item.Accelerator, 0)
+		spec := colab.OfficialGPUSpecs[label]
+		if spec.Label == "" {
+			spec = colab.OfficialGPUSpecs["T4-16GB"]
+		}
+		if cli.UsesPublicAPI() {
+			spec = item.PublicHardwareSpec()
+			label = spec.Label
+		}
+		out = append(out, pool.RemoteAssignment{
+			ColabEndpoint: item.Endpoint, GPUType: spec.Label,
+			VRAMTotalGB: spec.VRAMGB, CUPerHour: spec.CUPerHour, EndpointURL: item.RuntimeProxyInfo.URL,
+		})
+	}
+	return out, nil
+}

@@ -7,16 +7,17 @@ import (
 	"errors"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
 const (
 	// LiveBalanceSyncLedgerNotePrefix 是谷歌官方账单余额同步实扣流水的统一备注前缀（与停机防重记账联动）。
-	LiveBalanceSyncLedgerNotePrefix = "谷歌官方账单余额同步实扣"
+	LiveBalanceSyncLedgerNotePrefix = cu.LiveBalanceSyncLedgerNotePrefix
 	// LiveBalanceSyncLedgerMinDelta 是触发真实余额降幅自动落账的最小阈值（过滤浮点微抖）。
-	LiveBalanceSyncLedgerMinDelta = 0.005
+	LiveBalanceSyncLedgerMinDelta = cu.LiveBalanceSyncLedgerMinDelta
 	// ExpiringSoonDays 定义即将到期计算单元预警窗口天数。
-	ExpiringSoonDays = 14
+	ExpiringSoonDays = cu.ExpiringSoonDays
 	// DefaultBillingReconcileInterval 是后台官方账单自动对账默认间隔（15 分钟）。
 	DefaultBillingReconcileInterval = 900 * time.Second
 	// MinBillingReconcileInterval 是生产环境允许配置的最小对账保护间隔。

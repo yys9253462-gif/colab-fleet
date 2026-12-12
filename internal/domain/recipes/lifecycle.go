@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
@@ -412,7 +413,7 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 			return updateErr
 		}
 		if depKeyID.Valid && strings.TrimSpace(depKeyID.String) != "" {
-			if err := disableOrphanedDeploymentKeysInTx(ctx, tx, []string{depKeyID.String}); err != nil {
+			if err := deployments.DisableEndedKeysInTx(ctx, tx, dep.ID); err != nil {
 				return err
 			}
 		}

@@ -27,7 +27,14 @@ func runDriveFixture(dir string) int {
 		return 2
 	}
 	defer listener.Close()
-	os.WriteFile(file(fmt.Sprintf("started-%d", pid)), []byte(listener.Addr().String()), 0600)
+	// 地址全部写完后再发布启动信号。父进程不能把刚创建的空文件当作有效地址。
+	pending := file(fmt.Sprintf("pending-%d", pid))
+	if err := os.WriteFile(pending, []byte(listener.Addr().String()), 0600); err != nil {
+		return 2
+	}
+	if err := os.Rename(pending, file(fmt.Sprintf("started-%d", pid))); err != nil {
+		return 2
+	}
 	exists := func(name string) bool { _, err := os.Stat(file(name)); return err == nil }
 	defer os.WriteFile(file(fmt.Sprintf("exited-%d", pid)), nil, 0600)
 	if exists("already-mounted") {
@@ -106,12 +113,43 @@ func waitDriveSignal(t *testing.T, dir, pattern string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if driveCount(dir, pattern) > 0 {
+		if pattern == "started-*" {
+			files, err := filepath.Glob(filepath.Join(dir, pattern))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range files {
+				addr, err := os.ReadFile(path)
+				if err == nil && len(addr) > 0 {
+					return
+				}
+			}
+		} else if driveCount(dir, pattern) > 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("模拟 CLI 未到达预期阶段")
+}
+
+func TestDriveStartSignalWaitsForAddress(t *testing.T) {
+	dir := t.TempDir()
+	// 模拟测试子进程已创建信号文件、尚未写完监听地址的窗口。
+	driveSignal(t, dir, "started-1")
+	const addr = "127.0.0.1:12345"
+	ready := make(chan error, 1)
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		ready <- os.WriteFile(filepath.Join(dir, "started-1"), []byte(addr), 0600)
+	}()
+	waitDriveSignal(t, dir, "started-*")
+	got, err := os.ReadFile(filepath.Join(dir, "started-1"))
+	if writeErr := <-ready; writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if err != nil || string(got) != addr {
+		t.Fatal("未等到测试 CLI 地址写完就报告启动")
+	}
 }
 
 func TestDriveMountBeginSharesPendingCLI(t *testing.T) {

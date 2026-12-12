@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent } from "vue";
+import { computed, defineAsyncComponent, watchPostEffect } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ArchiveRestore, Bell, Cpu, Globe, Network, Settings, ShieldCheck } from "lucide-vue-next";
 import { handleTabListKeydown } from "@/shared/utils/useTabKeyboard";
@@ -30,6 +30,18 @@ const router = useRouter();
 const activeTab = computed(() => tabs.find(tab => tab.key === route.query.tab)?.key ?? "general");
 provideSettingsDraft(computed(() => ["general", "compute", "proxy"].includes(activeTab.value)));
 
+// 从深链进入或使用键盘切换时，只移动分组栏，保留页面滚动位置。
+watchPostEffect(() => {
+  const active = document.getElementById(`settings-tab-${activeTab.value}`);
+  const list = active?.parentElement;
+  if (!active || !list || list.scrollWidth <= list.clientWidth) return;
+  const item = active.getBoundingClientRect();
+  const bounds = list.getBoundingClientRect();
+  if (item.left < bounds.left || item.right > bounds.right) {
+    list.scrollLeft += item.left - bounds.left - (bounds.width - item.width) / 2;
+  }
+});
+
 function switchTab(next: SettingsTab) {
   if (activeTab.value === next) return;
   const query = { ...route.query };
@@ -40,16 +52,13 @@ function switchTab(next: SettingsTab) {
 </script>
 
 <template>
-  <div class="space-y-4">
+  <div class="settings-page space-y-5">
     <div role="tablist" aria-label="系统设置功能分组"
-      class="nexus-card grid grid-cols-2 gap-1 p-1 text-xs sm:grid-cols-4 xl:grid-cols-7">
+      class="settings-tabs flex min-w-0 items-center gap-2 overflow-x-auto border-b border-nexus-border text-sm lg:gap-3">
       <button v-for="tab in tabs" :id="`settings-tab-${tab.key}`" :key="tab.key" type="button" role="tab"
         :aria-selected="activeTab === tab.key" :aria-controls="`settings-panel-${tab.key}`"
         :tabindex="activeTab === tab.key ? 0 : -1"
-        class="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg px-2 py-2 font-medium transition"
-        :class="activeTab === tab.key
-          ? 'bg-gradient-to-b from-blue-600 to-indigo-600 text-white shadow-sm'
-          : 'text-nexus-muted hover:bg-nexus-elevated hover:text-nexus-text'"
+        class="relative inline-flex min-h-12 shrink-0 items-center justify-center gap-2 whitespace-nowrap px-2 font-medium text-nexus-muted hover:text-nexus-text sm:px-3"
         @click="switchTab(tab.key)" @keydown="handleTabListKeydown($event, tabKeys, activeTab, switchTab)">
         <component :is="tab.icon" class="h-4 w-4 shrink-0" />
         {{ tab.label }}
@@ -74,3 +83,24 @@ function switchTab(next: SettingsTab) {
     </div>
   </div>
 </template>
+
+<style scoped>
+.settings-tabs { scrollbar-width: thin; scrollbar-color: var(--nexus-border) transparent; }
+.settings-tabs button { transition: color var(--nexus-speed); }
+.settings-tabs button[aria-selected="true"] { color: var(--nexus-accent); font-weight: 600; }
+.settings-tabs button[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 5px 0;
+  height: 3px;
+  background: currentColor;
+  border-radius: 3px 3px 0 0;
+}
+.settings-tabs button:focus-visible { outline-offset: -3px; border-radius: 6px; }
+.settings-page :deep(section.nexus-card h3) { font-size: calc(1rem * var(--nexus-font-scale)); }
+.settings-page :deep(input[type="checkbox"]) { accent-color: var(--nexus-primary); }
+@media (max-width: 639px) {
+  .settings-tabs { gap: 6px; font-size: calc(13px * var(--nexus-font-scale)); }
+  .settings-tabs button { gap: 5px; }
+}
+</style>

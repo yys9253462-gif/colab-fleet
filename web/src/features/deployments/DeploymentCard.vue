@@ -9,13 +9,8 @@ import {
   Check,
   ClipboardCopy,
   Clock,
-  Film,
   HeartPulse,
-  Image as ImageIcon,
   KeyRound,
-  MessageSquare,
-  Mic,
-  Music,
   PowerOff,
   RefreshCw,
   RotateCcw,
@@ -31,6 +26,7 @@ import StatusBadge from "@/shared/components/StatusBadge.vue";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ClientConnectDrawer from "./ClientConnectDrawer.vue";
+import ModelMark from "../recipes/ModelMark.vue";
 import ModelSpeedReadout from "./ModelSpeedReadout.vue";
 import NodeAccountPoints from "../accounts/NodeAccountPoints.vue";
 import NodeExpiryCountdown from "../accounts/NodeExpiryCountdown.vue";
@@ -189,7 +185,7 @@ const adaptedStage = computed(() =>
 
 const leftBorderClass = computed(() => {
   if (!props.active) return "";
-  return props.liveStatus?.ready ? "border-l-[3px] border-l-emerald-500" : "border-l-[3px] border-l-sky-500";
+  return props.liveStatus?.ready ? "border-l-[3px] border-l-emerald-500" : "border-l-[3px] border-l-nexus-accent";
 });
 
 const logLines = computed<string[]>(() => {
@@ -299,36 +295,21 @@ onBeforeUnmount(() => {
 
 <template>
   <article
-    class="nexus-card relative min-w-0 space-y-3.5 overflow-hidden rounded-2xl p-5 text-xs"
+    class="nexus-card min-w-0 space-y-3.5 p-4 text-xs sm:p-5"
     :class="leftBorderClass"
   >
-    <!-- 顶栏：模态专属图标徽章、模型名、就绪态、自动保活心跳态势与安全复制三件套 -->
     <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="min-w-0 flex-1 space-y-1.5">
-        <div class="flex flex-wrap items-center gap-2">
-          <span
-            v-if="active"
-            class="h-2 w-2 shrink-0 animate-pulse rounded-full"
-            :class="
-              liveStatus?.ready
-                ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.8)]'
-                : 'bg-sky-500 shadow-[0_0_8px_rgba(56,189,248,0.8)]'
-            "
-          />
-          <span
-            class="inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium"
-            :class="modalityMeta.badgeClass"
-          >
-            <ImageIcon v-if="modalityMeta.kind === 'image'" class="h-2.5 w-2.5" />
-            <Film v-else-if="modalityMeta.kind === 'video'" class="h-2.5 w-2.5" />
-            <Music v-else-if="modalityMeta.kind === 'audio'" class="h-2.5 w-2.5" />
-            <Mic v-else-if="modalityMeta.kind === 'transcription'" class="h-2.5 w-2.5" />
-            <MessageSquare v-else class="h-2.5 w-2.5" />
-            {{ modalityMeta.label }}
-          </span>
-          <h3 class="min-w-0 max-w-full truncate font-mono text-sm font-bold text-nexus-text" :title="deployment.model_name">
-            {{ deployment.model_name }}
-          </h3>
+      <div class="min-w-0 flex-auto space-y-2 sm:flex-1">
+        <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          <div class="flex min-w-0 items-center gap-2.5">
+            <ModelMark :kind="modalityMeta.kind" class="h-9 w-9" />
+            <div class="min-w-0">
+              <h3 class="break-words text-base font-semibold text-nexus-text" :title="deployment.model_name">
+                {{ deployment.model_name }}
+              </h3>
+              <span class="text-nexus-muted">{{ modalityMeta.label }}</span>
+            </div>
+          </div>
           <StatusBadge
             :title="probeError"
             :tone="
@@ -358,7 +339,7 @@ onBeforeUnmount(() => {
           />
           <span
             v-if="isStarting"
-            class="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/12 px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-sky-700 dark:text-sky-300"
+            class="num-tabular inline-flex items-center gap-1 text-nexus-accent"
             title="从部署创建时刻实时累计启动耗时"
           >
             <Clock class="h-3 w-3 shrink-0 animate-pulse" />
@@ -366,24 +347,24 @@ onBeforeUnmount(() => {
           </span>
           <span
             v-else-if="active && persistedReadySeconds !== null"
-            class="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium tabular-nums text-emerald-700 dark:text-emerald-300"
+            class="num-tabular inline-flex items-center gap-1 text-nexus-muted"
             title="本次模型拉起至端口就绪累计启动耗时（已持久化记录）"
           >
             <Clock class="h-3 w-3 shrink-0" />
             启动耗时 {{ formatHumanDuration(persistedReadySeconds) }}
           </span>
         </div>
-        <div class="flex flex-wrap items-center gap-2 text-[11px] text-nexus-muted">
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-nexus-muted">
           <span class="truncate">{{ deployment.recipe_name }}</span>
           <span>·</span>
           <button
             type="button"
             title="直达远端工作台并锁定该承载显卡节点"
-            class="inline-flex min-h-[32px] items-center gap-1 rounded-md px-1.5 py-1 text-sky-600 transition hover:bg-sky-500/10 hover:underline dark:text-sky-400 sm:min-h-0 sm:px-1 sm:py-0.5"
+            class="inline-flex min-h-11 min-w-0 max-w-full items-center gap-1 rounded-md py-1 text-nexus-accent hover:underline sm:min-h-0"
             @click="emit('navigate-fix', '/workbench')"
           >
             <Terminal class="h-3 w-3 shrink-0" />
-            <span>{{ deployment.node_name }}</span>
+            <span class="truncate">{{ deployment.node_name }}</span>
           </button>
           <span
             v-if="hostNode"
@@ -394,11 +375,11 @@ onBeforeUnmount(() => {
             {{ nodeSourceShortLabel(hostNode) }}
           </span>
           <span>·</span>
-          <span class="font-mono tabular-nums">{{ formatShortTime(deployment.created_at) }}</span>
+          <span class="num-tabular">{{ formatShortTime(deployment.created_at) }}</span>
         </div>
 
         <!-- 承载节点托管状态栏：自有主机展示常驻直连徽标，云端算力展示防空闲回收保活开关与周期快切 -->
-        <div v-if="showKeepAliveBar && hostNode" class="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+        <div v-if="showKeepAliveBar && hostNode" class="flex flex-wrap items-center gap-2">
           <template v-if="hostIsSsh">
             <span class="inline-flex items-center gap-1.5 rounded-full border border-indigo-500/35 bg-indigo-500/12 px-2.5 py-0.5 font-medium text-indigo-700 dark:text-indigo-300">
               <Server class="h-3 w-3 shrink-0" />
@@ -411,7 +392,7 @@ onBeforeUnmount(() => {
             >
               {{ hostSshEndpoint }}
             </span>
-            <span v-if="hostNode.last_heartbeat_at" class="font-mono text-[10px] text-nexus-muted tabular-nums">
+            <span v-if="hostNode.last_heartbeat_at" class="num-tabular text-nexus-muted">
               最近连通 {{ formatShortTime(hostNode.last_heartbeat_at) }}
             </span>
           </template>
@@ -436,7 +417,7 @@ onBeforeUnmount(() => {
               }}
             </span>
 
-            <span v-if="hostNode.last_keep_alive_at" class="font-mono text-[10px] text-nexus-muted tabular-nums">
+            <span v-if="hostNode.last_keep_alive_at" class="num-tabular text-nexus-muted">
               上次成功心跳 {{ formatShortTime(hostNode.last_keep_alive_at) }}
             </span>
 
@@ -444,7 +425,7 @@ onBeforeUnmount(() => {
               type="button"
               :disabled="togglingKeepAlive"
               :title="hostNode.keep_alive_enabled ? '关闭承载显卡周期自动保活' : '开启承载显卡周期自动保活，防云端空闲回收'"
-              class="inline-flex min-h-[36px] items-center rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-nexus-text transition hover:border-sky-500/45 disabled:opacity-50 sm:min-h-[28px] sm:rounded-md sm:px-2 sm:py-0.5 sm:text-[10px]"
+              class="nexus-btn-secondary min-h-11 sm:min-h-8 sm:px-2 sm:py-1"
               @click="emit('toggle-keep-alive', hostNode)"
             >
               {{ togglingKeepAlive ? "切换中..." : hostNode.keep_alive_enabled ? "关闭保活" : "开启保活" }}
@@ -460,10 +441,10 @@ onBeforeUnmount(() => {
                 :key="p.seconds"
                 type="button"
                 :disabled="togglingKeepAlive"
-                class="inline-flex min-h-[34px] items-center rounded px-2.5 py-1 font-mono transition disabled:opacity-50 sm:min-h-[26px] sm:px-1.5 sm:py-0.5"
+                class="inline-flex min-h-11 items-center rounded px-2.5 py-1 text-xs disabled:opacity-50 sm:min-h-7 sm:px-2"
                 :class="
                   (hostNode.keep_alive_interval_seconds || 300) === p.seconds
-                    ? 'bg-nexus-surface font-semibold text-sky-600 dark:text-sky-400'
+                    ? 'bg-nexus-surface font-semibold text-nexus-accent'
                     : 'text-nexus-muted hover:text-nexus-text'
                 "
                 @click="emit('change-keep-alive-interval', { node: hostNode, intervalSeconds: p.seconds })"
@@ -487,7 +468,7 @@ onBeforeUnmount(() => {
           <span
             v-for="b in paramBadges"
             :key="b"
-            class="rounded-md border border-nexus-border bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] text-nexus-text"
+            class="max-w-full break-words rounded-md bg-nexus-elevated px-2 py-1 text-[11px] text-nexus-secondary"
           >
             {{ b }}
           </span>
@@ -506,7 +487,7 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div v-if="hostNode?.source_type === 'colab'" class="space-y-1 text-[11px] text-nexus-muted">
+    <div v-if="hostNode?.source_type === 'colab'" class="space-y-1 border-t border-nexus-border pt-3 text-xs text-nexus-muted">
       <NodeAccountPoints
         :account="accountPoints"
         :label="hostNode.account_alias"
@@ -550,7 +531,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
         <div
-          class="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500 transition-all duration-300"
+          class="h-full rounded-full bg-nexus-accent"
           :style="{ width: `${Math.min(100, Math.max(4, downloadProgress.percent))}%` }"
         />
       </div>
@@ -603,10 +584,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 统一网关接入三件套微凹槽 -->
-    <div class="grid grid-cols-1 gap-2.5 rounded-xl border border-nexus-border/80 bg-nexus-bg/60 p-2.5 lg:grid-cols-3">
-      <div class="min-w-0 rounded-lg border border-nexus-border/70 bg-nexus-surface px-3 py-2.5">
-        <div class="mb-1 flex items-center justify-between text-[11px] text-nexus-muted">
+    <!-- 网关接入信息 -->
+    <div class="grid grid-cols-1 divide-y divide-nexus-border rounded-xl border border-nexus-border bg-nexus-elevated/35 md:grid-cols-3 md:divide-x md:divide-y-0">
+      <div class="min-w-0 px-3 py-2.5">
+        <div class="mb-1 flex flex-wrap items-center justify-between gap-1 text-nexus-muted">
           <span>接口地址</span>
           <CopyButton :text="deployment.gateway_access?.base_url || defaultBaseUrl" toast-target="接口地址" size="xs" />
         </div>
@@ -615,16 +596,16 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="min-w-0 rounded-lg border border-nexus-border/70 bg-nexus-surface px-3 py-2.5">
-        <div class="mb-1 flex items-center justify-between text-[11px] text-nexus-muted">
+      <div class="min-w-0 px-3 py-2.5">
+        <div class="mb-1 flex flex-wrap items-center justify-between gap-1 text-nexus-muted">
           <span>模型标识</span>
           <CopyButton :text="deployment.model_name" toast-target="模型标识" size="xs" />
         </div>
         <div class="truncate font-mono text-nexus-text" :title="deployment.model_name">{{ deployment.model_name }}</div>
       </div>
 
-      <div class="min-w-0 rounded-lg border border-nexus-border/70 bg-nexus-surface px-3 py-2.5">
-        <div class="mb-1 flex items-center justify-between text-[11px] text-nexus-muted">
+      <div class="min-w-0 px-3 py-2.5">
+        <div class="mb-1 flex flex-wrap items-center justify-between gap-1 text-nexus-muted">
           <span>专属密钥</span>
           <div class="flex items-center gap-1">
             <CopyButton
@@ -661,7 +642,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 快捷操作栏（按模态精准命名主动作按钮） -->
-    <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+    <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5 max-sm:[&>div]:grid max-sm:[&>div]:w-full max-sm:[&>div]:grid-cols-2 max-sm:[&_button]:min-h-11">
       <div class="flex flex-wrap items-center gap-2">
         <button
           v-if="active"
@@ -675,7 +656,7 @@ onBeforeUnmount(() => {
         <button
           v-if="active && deployment.supports_tuning"
           type="button"
-          class="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 font-medium text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+          class="nexus-btn-secondary"
           @click="emit('open-tuning', deployment)"
         >
           <SlidersHorizontal class="h-3.5 w-3.5" />
@@ -683,12 +664,9 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 font-medium transition"
-          :class="
-            guideOpen
-              ? 'border-indigo-500/45 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
-              : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:text-nexus-text'
-          "
+          class="nexus-btn-secondary"
+          :aria-expanded="guideOpen"
+          :class="{ 'border-nexus-accent/40 bg-nexus-accent-soft text-nexus-accent': guideOpen }"
           @click="guideOpen = !guideOpen"
         >
           <BookOpen class="h-3.5 w-3.5" />
@@ -696,7 +674,8 @@ onBeforeUnmount(() => {
         </button>
         <button
           type="button"
-          class="inline-flex min-h-[36px] items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated px-3 py-1.5 text-nexus-muted hover:text-nexus-text sm:min-h-0"
+          class="nexus-btn-secondary"
+          :aria-expanded="logsOpen"
           @click="toggleLogs"
         >
           <Terminal class="h-3.5 w-3.5" />
@@ -710,7 +689,7 @@ onBeforeUnmount(() => {
           type="button"
           :disabled="heartbeating"
           :title="hostIsSsh ? '立即检测自有主机连通状态并刷新显存与温度遥测' : '立即向承载显卡发送一次保活心跳并刷新令牌与实时负载'"
-          class="inline-flex min-h-[36px] min-w-[92px] items-center justify-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 font-medium text-emerald-700 hover:bg-emerald-500/20 disabled:opacity-50 dark:text-emerald-300 sm:min-h-0"
+          class="nexus-btn-secondary"
           @click="emit('heartbeat', deployment.node_id)"
         >
           <HeartPulse class="h-3.5 w-3.5" :class="heartbeating ? 'animate-pulse' : ''" />
@@ -719,7 +698,7 @@ onBeforeUnmount(() => {
         <button
           v-if="active"
           type="button"
-          class="nexus-btn-danger min-h-[36px] py-1.5 sm:min-h-0"
+          class="nexus-btn-danger"
           @click="emit('request-stop', deployment)"
         >
           <PowerOff class="h-3.5 w-3.5" />
@@ -728,7 +707,7 @@ onBeforeUnmount(() => {
         <button
           v-else
           type="button"
-          class="nexus-btn-primary min-h-[36px] py-1.5 sm:min-h-0"
+          class="nexus-btn-primary col-span-2"
           @click="emit('redeploy', deployment)"
         >
           <RotateCcw class="h-3.5 w-3.5" />

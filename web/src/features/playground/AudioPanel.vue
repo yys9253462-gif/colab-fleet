@@ -1,10 +1,10 @@
 <script setup lang="ts">
+import ModelMark from "../recipes/ModelMark.vue";
 // 语音合成与 AI 音乐生成面板（Blob 上限 12 段淘汰回收、卸载防漏、分级排障补救、深色声学试听舞台与可读命名下载）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   Download,
   KeyRound,
-  Music,
   RefreshCw,
   Rocket,
   RotateCcw,
@@ -375,9 +375,9 @@ onBeforeUnmount(() => {
     @archive="(p) => emit('archive', p)"
   />
   <div v-else class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-    <div class="nexus-card space-y-4 rounded-2xl p-4 text-xs lg:col-span-5">
+    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="font-semibold text-nexus-text">{{ capabilities.music ? "歌词与曲风参数" : "语音合成参数" }}</span>
+        <span class="text-sm font-semibold text-nexus-text">{{ capabilities.music ? "歌词与曲风参数" : "语音合成参数" }}</span>
         <button
           v-if="hasOverride"
           type="button"
@@ -520,7 +520,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右侧双主题自适应声学试听舞台（云瓷柔和画布 + 黑曜石声学暗幕 + 加载脉冲码表，上限 12 段自动回收内存） -->
-    <div class="nexus-card space-y-3 rounded-2xl p-4 text-xs lg:col-span-7">
+    <div class="nexus-card flex min-w-0 flex-col space-y-3 p-4 text-xs lg:col-span-7">
       <div v-if="audios.length > 0" class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
         <span class="font-mono tabular-nums">本会话声学试听（{{ audios.length }} / {{ MAX_AUDIOS }} 段，超限自动回收内存）</span>
         <button
@@ -535,15 +535,10 @@ onBeforeUnmount(() => {
 
       <div
         v-if="audios.length === 0"
-        class="flex h-full min-h-[360px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-gradient-to-b from-slate-50 via-white to-emerald-50/45 px-6 text-center text-slate-600 shadow-inner dark:border-slate-800/80 dark:from-slate-950 dark:via-slate-900/95 dark:to-slate-950 dark:text-slate-400"
+        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
       >
-        <div
-          class="flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/12 shadow-sm"
-          :class="loading ? 'animate-pulse ring-4 ring-emerald-500/20' : ''"
-        >
-          <Music class="h-6 w-6 text-emerald-600 dark:text-emerald-400" />
-        </div>
-        <p class="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-100">
+        <ModelMark kind="audio" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <p class="mt-3 text-base font-semibold text-nexus-text">
           {{
             loading
               ? capabilities.music
@@ -554,7 +549,7 @@ onBeforeUnmount(() => {
               : "等待语音合成"
           }}
         </p>
-        <p class="mt-1 max-w-xs text-slate-500 dark:text-slate-400">
+        <p class="mt-1.5 max-w-xs leading-relaxed text-nexus-muted">
           {{
             loading
               ? "音频推理引擎正在生成无损声学波形，完成后即可在线试听与下载"

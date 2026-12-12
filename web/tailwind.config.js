@@ -6,16 +6,8 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: [
-          "-apple-system",
-          "BlinkMacSystemFont",
-          "PingFang SC",
-          "Hiragino Sans GB",
-          "Microsoft YaHei UI",
-          "Microsoft YaHei",
-          "Segoe UI",
-          "sans-serif"
-        ],
+        sans: ["var(--nexus-sans)"],
+        display: ["var(--nexus-display)"],
         mono: [
           "JetBrains Mono",
           "Cascadia Code",
@@ -26,10 +18,10 @@ export default {
         ]
       },
       fontSize: {
-        // 对齐一代精致桌面信息密度（xs=12px / sm=14px / base=15px），大字护眼交由 --nexus-font-scale 无级放大
+        // 对齐一代精致桌面信息密度（xs=13px / sm=14px / base=15px），大字护眼交由 --nexus-font-scale 无级放大
         xs: [
-          "calc(0.75rem * var(--nexus-font-scale, 1))",
-          { lineHeight: "calc(1.125rem * var(--nexus-font-scale, 1))" }
+          "calc(0.8125rem * var(--nexus-font-scale, 1))",
+          { lineHeight: "calc(1.25rem * var(--nexus-font-scale, 1))" }
         ],
         sm: [
           "calc(0.875rem * var(--nexus-font-scale, 1))",

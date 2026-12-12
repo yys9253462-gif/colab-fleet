@@ -79,34 +79,34 @@ const trend = computed(() => {
 </script>
 
 <template>
-  <section aria-label="推理速度" class="rounded-xl border border-nexus-border bg-nexus-elevated/60 px-3 py-2 sm:flex sm:flex-wrap sm:items-center sm:gap-x-6">
-    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+  <section aria-label="推理速度" class="rounded-xl border border-nexus-border bg-nexus-elevated/45 px-3 py-2.5 sm:flex sm:flex-wrap sm:items-center sm:gap-x-6">
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
       <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
-        <Gauge aria-hidden="true" class="h-3.5 w-3.5 text-sky-500" />推理速度
+        <Gauge aria-hidden="true" class="h-3.5 w-3.5 text-nexus-accent" />推理速度
       </span>
       <span class="text-nexus-muted" :title="sourceHint">{{ sourceLabel }}</span>
     </div>
     <dl class="mt-2 flex flex-wrap items-baseline gap-x-5 gap-y-1 sm:mt-0">
       <div v-for="rate in rates" :key="rate.name" class="inline-flex items-baseline gap-1.5">
-        <dt class="text-[11px] text-nexus-muted">{{ rate.name }}</dt>
+        <dt class="text-xs text-nexus-muted">{{ rate.name }}</dt>
         <dd class="whitespace-nowrap">
           <template v-if="rate.value !== null">
-            <strong class="font-mono text-base font-semibold tabular-nums text-nexus-text">{{ rate.value }}</strong>
-            <span class="ml-1 text-[10px] text-nexus-muted">token/s</span>
+            <strong class="num-tabular text-lg font-semibold text-nexus-text">{{ rate.value }}</strong>
+            <span class="ml-1 text-[11px] text-nexus-muted">token/s</span>
           </template>
           <span v-else class="text-nexus-muted" aria-label="暂无数据">—</span>
         </dd>
       </div>
     </dl>
-    <figure v-if="trend" class="mt-2 flex items-center gap-2 text-[10px] text-nexus-muted sm:mt-0">
+    <figure v-if="trend" class="mt-2 flex items-center gap-2 text-[11px] text-nexus-muted sm:mt-0">
       <figcaption>生成趋势</figcaption>
-      <svg role="img" :aria-label="trend.label" viewBox="0 0 116 24" class="h-6 w-24 text-sky-500">
+      <svg role="img" :aria-label="trend.label" viewBox="0 0 116 24" class="h-6 w-24 text-nexus-accent">
         <title>{{ trend.label }} · {{ trend.timeRange }}</title>
         <polyline :points="trend.points" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </figure>
     <time v-if="measuredAt" :datetime="measuredAt"
-      class="mt-1 block text-[10px] tabular-nums text-nexus-muted sm:ml-auto sm:mt-0">
+      class="mt-1 block text-[11px] tabular-nums text-nexus-muted sm:ml-auto sm:mt-0">
       {{ fromResponse ? "请求完成" : "采样" }} {{ formatShortTime(measuredAt) }}
     </time>
   </section>

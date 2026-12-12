@@ -1,0 +1,193 @@
+package training
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+)
+
+func wavSeconds(b []byte) (float64, error) {
+	if len(b) < 44 || string(b[0:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
+		return 0, errors.New("录音必须是 WAV")
+	}
+	var rate, ch, bits, format int
+	dataLen := -1
+	for off := 12; off+8 <= len(b); {
+		id := string(b[off : off+4])
+		size := int(binary.LittleEndian.Uint32(b[off+4 : off+8]))
+		body := off + 8
+		if body+size > len(b) {
+			if id != "data" {
+				return 0, errors.New("WAV 文件已损坏")
+			}
+			size = len(b) - body
+		}
+		switch id {
+		case "fmt ":
+			if size < 16 {
+				return 0, errors.New("WAV 格式块无效")
+			}
+			format = int(binary.LittleEndian.Uint16(b[body:]))
+			ch = int(binary.LittleEndian.Uint16(b[body+2:]))
+			rate = int(binary.LittleEndian.Uint32(b[body+4:]))
+			bits = int(binary.LittleEndian.Uint16(b[body+14:]))
+		case "data":
+			dataLen = size
+		}
+		off = body + size + size%2
+	}
+	if format != 1 || bits != 16 || ch < 1 || ch > 2 || rate < 16000 || rate > 48000 || dataLen <= 0 {
+		return 0, errors.New("仅支持 16 位 PCM WAV（网页上传会自动转换）")
+	}
+	return float64(dataLen) / float64(rate*ch*2), nil
+}
+
+// modelPort 返回该节点上运行中的所选模型部署端口；没有时返回 0。
+func (s *Service) modelPort(ctx context.Context, nodeID string, spec ModelSpec) int {
+	var params string
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(params_json, '{}') FROM recipe_deployments
+		WHERE node_id = ? AND LOWER(model_name) LIKE ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+		ORDER BY created_at DESC LIMIT 1`, nodeID, spec.DeployLike).Scan(&params)
+	if err != nil {
+		return 0
+	}
+	var p struct {
+		Port any `json:"port"`
+	}
+	_ = json.Unmarshal([]byte(params), &p)
+	switch v := p.Port.(type) {
+	case float64:
+		if v > 0 && v < 65536 {
+			return int(v)
+		}
+	case string:
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err == nil && n > 0 && n < 65536 {
+			return n
+		}
+	}
+	return 8090
+}
+
+func (s *Service) nodeName(ctx context.Context, nodeID string) (string, string, error) {
+	var name, status string
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT name, status FROM pool_nodes WHERE id = ?`, nodeID).Scan(&name, &status)
+	return name, status, err
+}
+
+// Create 保存录音并在后台开始整理（上传到卡、切句、识别文字）。
+func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
+	name, err := s.voices.ValidateVoiceName(ctx, in.Name)
+	if err != nil {
+		return Job{}, fmt.Errorf("%w: %s", ErrInvalid, strings.TrimPrefix(err.Error(), "请求参数无效: "))
+	}
+	nodeID := strings.TrimSpace(in.NodeID)
+	nodeName, status, err := s.nodeName(ctx, nodeID)
+	if err != nil {
+		return Job{}, fmt.Errorf("%w: 找不到这张卡", ErrInvalid)
+	}
+	if status != "running" {
+		return Job{}, fmt.Errorf("%w: 这张卡当前不在运行中", ErrInvalid)
+	}
+	model := in.Model
+	if model == "" {
+		model = "voxcpm2"
+	}
+	spec, ok := Models[model]
+	if !ok {
+		return Job{}, fmt.Errorf("%w: 不支持训练这个模型", ErrInvalid)
+	}
+	if s.modelPort(ctx, nodeID, spec) == 0 {
+		hint := spec.Label
+		if model == "qwen3tts" {
+			hint = "Qwen3-TTS CustomVoice 或 VoiceDesign"
+		}
+		return Job{}, fmt.Errorf("%w: 这张卡上还没有部署 %s，请先到模型配方广场把它部署到这张卡", ErrInvalid, hint)
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.AudioB64))
+	if err != nil {
+		return Job{}, fmt.Errorf("%w: 录音数据不是有效的 base64", ErrInvalid)
+	}
+	if len(raw) > maxSourceBytes {
+		return Job{}, fmt.Errorf("%w: 录音过大，请控制在 15 分钟以内", ErrInvalid)
+	}
+	sec, err := wavSeconds(raw)
+	if err != nil {
+		return Job{}, fmt.Errorf("%w: %s", ErrInvalid, err.Error())
+	}
+	if sec < minSourceSec || sec > maxSourceSec+1 {
+		return Job{}, fmt.Errorf("%w: 录音时长需在 1～15 分钟之间（建议 5～10 分钟），当前 %.0f 秒", ErrInvalid, sec)
+	}
+	lang := in.Language
+	if lang == "" {
+		lang = "auto"
+	}
+	id := "train-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	dir := s.jobDir(id)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return Job{}, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "source.wav"), raw, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return Job{}, err
+	}
+	now := core.UTCNowISO()
+	err = s.reserveNode(ctx, nodeID, `INSERT INTO training_jobs (id, kind, model, language, name, node_id, status, message, source_seconds, steps, created_at, updated_at)
+		VALUES (?, 'voice', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, model, lang, name, nodeID, StatusPreparing, "正在把录音上传到显卡", sec, spec.DefaultSteps, now, now)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return Job{}, err
+	}
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		s.prepare(context.Background(), id, nodeID, lang)
+	}()
+	j, err := s.Get(ctx, id)
+	if err == nil {
+		j.NodeName = nodeName
+	}
+	return j, err
+}
+
+func (s *Service) prepare(ctx context.Context, id, nodeID, lang string) {
+	f, err := os.Open(filepath.Join(s.jobDir(id), "source.wav"))
+	if err != nil {
+		s.fail(ctx, id, "本地录音文件丢失")
+		return
+	}
+	upCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	err = s.nodes.UploadToNode(upCtx, nodeID, remoteJobDir(id)+"/source.wav", f)
+	cancel()
+	_ = f.Close()
+	if err != nil {
+		s.fail(ctx, id, "上传录音到显卡失败："+err.Error())
+		return
+	}
+	s.update(ctx, id, "message = ?", "正在切分句子并识别文字（首次需准备识别环境和模型，约 1～3 分钟）")
+	runCtx, cancel2 := context.WithTimeout(ctx, 25*time.Minute)
+	out, err := s.runScript(runCtx, nodeID, "prep", id, Models["voxcpm2"], map[string]any{"language": lang}, 25*time.Minute)
+	cancel2()
+	if err != nil {
+		s.fail(ctx, id, err.Error())
+		return
+	}
+	rawSegs, _ := json.Marshal(out["segments"])
+	var segs []Segment
+	_ = json.Unmarshal(rawSegs, &segs)
+	for i := range segs {
+		segs[i].Enabled = strings.TrimSpace(segs[i].Text) != ""
+	}
+	b, _ := json.Marshal(segs)
+	s.update(ctx, id, "status = ?, message = ?, segments_json = ?", StatusReview, fmt.Sprintf("已切成 %d 句，请检查文字后开始训练", len(segs)), string(b))
+}

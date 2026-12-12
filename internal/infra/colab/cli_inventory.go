@@ -1,0 +1,211 @@
+package colab
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/mail"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type CLIIdentity struct {
+	Email  string
+	Scopes []string
+}
+
+// Name is empty for a cloud assignment without a session owned by this profile.
+type CLIListedSession struct{ Name, Endpoint, Accelerator string }
+
+func (s CLIListedSession) Assignment() ListedAssignment {
+	return ListedAssignment{CLISessionName: s.Name, Endpoint: s.Endpoint, Accelerator: s.Accelerator}
+}
+
+func CLIAssignments(sessions []CLIListedSession) []ListedAssignment {
+	assignments := make([]ListedAssignment, len(sessions))
+	for i, session := range sessions {
+		assignments[i] = session.Assignment()
+	}
+	return assignments
+}
+
+func (p *CLIProfile) WhoAmI(ctx context.Context) (CLIIdentity, error) {
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return CLIIdentity{}, err
+	}
+	defer unlock()
+	return p.whoAmI(ctx)
+}
+
+func (p *CLIProfile) whoAmI(ctx context.Context) (CLIIdentity, error) {
+	output, err := p.run(ctx, "whoami")
+	if err != nil {
+		return CLIIdentity{}, err
+	}
+	return parseCLIIdentity(output)
+}
+
+func parseCLIIdentity(output string) (CLIIdentity, error) {
+	var result CLIIdentity
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		label, value, ok := strings.Cut(line, ":")
+		if ok && strings.EqualFold(label, "email") {
+			email := strings.TrimSpace(value)
+			addr, err := mail.ParseAddress(email)
+			if err != nil || addr.Address != email || result.Email != "" {
+				return CLIIdentity{}, errCLIReply
+			}
+			result.Email = email
+			continue
+		}
+		if ok && (strings.EqualFold(label, "scope") || strings.EqualFold(label, "scopes")) {
+			line = value
+		}
+		for _, field := range strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' || r == ',' }) {
+			if field == "openid" || strings.HasPrefix(field, "https://www.googleapis.com/auth/") {
+				if !slices.Contains(result.Scopes, field) {
+					result.Scopes = append(result.Scopes, field)
+				}
+			}
+		}
+	}
+	if result.Email == "" {
+		return CLIIdentity{}, errCLIReply
+	}
+	if !slices.Contains(result.Scopes, GoogleColabScope) || !slices.Contains(result.Scopes, "https://www.googleapis.com/auth/userinfo.email") {
+		return CLIIdentity{}, ErrAuth
+	}
+	return result, nil
+}
+
+func (p *CLIProfile) Usage(ctx context.Context) (*CCUInfo, error) {
+	if p.UsesWebADC() {
+		// Upstream 0.8.1 usage still calls /tun/ccu-info under --public-api.
+		return &CCUInfo{BalanceUnavailable: true}, nil
+	}
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return p.usage(ctx)
+}
+
+func (p *CLIProfile) usage(ctx context.Context) (*CCUInfo, error) {
+	output, err := p.run(ctx, "usage")
+	if err != nil {
+		return nil, err
+	}
+	return parseCLIUsage(output)
+}
+
+func parseCLIUsage(output string) (*CCUInfo, error) {
+	values := make([]string, 0, 3)
+	for _, pattern := range []*regexp.Regexp{cliBalance, cliRate, cliCount} {
+		matches := pattern.FindAllStringSubmatch(output, 2)
+		if len(matches) != 1 {
+			return nil, errCLIReply
+		}
+		values = append(values, matches[0][1])
+	}
+	balance, e1 := strconv.ParseFloat(values[0], 64)
+	rate, e2 := strconv.ParseFloat(values[1], 64)
+	count, e3 := strconv.Atoi(values[2])
+	if e1 != nil || e2 != nil || e3 != nil {
+		return nil, errCLIReply
+	}
+	return &CCUInfo{CurrentBalance: balance, ConsumptionRateHourly: rate, AssignmentsCount: count}, nil
+}
+
+// sessions may prune stale alias records, so serialize it with state-changing commands across workers.
+func (p *CLIProfile) Sessions(ctx context.Context) ([]CLIListedSession, error) {
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return p.sessions(ctx)
+}
+
+func (p *CLIProfile) sessions(ctx context.Context) ([]CLIListedSession, error) {
+	output, err := p.run(ctx, "sessions")
+	if errors.Is(err, errCLIReply) {
+		return nil, errCLISessionReply
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parseCLISessions(output)
+}
+
+// localSession 读取官方 CLI 本地会话状态文件中的指定会话（只读，不发起网络请求）。
+func (p *CLIProfile) localSession(name string) (*CLIListedSession, bool) {
+	raw, err := os.ReadFile(filepath.Join(p.home, "sessions.json"))
+	if err != nil || len(raw) == 0 {
+		return nil, false
+	}
+	var state map[string]struct {
+		Name        string `json:"name"`
+		Endpoint    string `json:"endpoint"`
+		Accelerator string `json:"accelerator"`
+	}
+	if json.Unmarshal(raw, &state) != nil {
+		return nil, false
+	}
+	entry, ok := state[name]
+	endpoint := strings.TrimSpace(entry.Endpoint)
+	if !ok || endpoint == "" || !cliEndpointValue.MatchString(endpoint) {
+		return nil, false
+	}
+	return &CLIListedSession{Name: name, Endpoint: endpoint, Accelerator: strings.TrimSpace(entry.Accelerator)}, true
+}
+
+var cliEndpointValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{2,200}$`)
+
+func parseCLISessions(output string) ([]CLIListedSession, error) {
+	output = strings.TrimSpace(strings.ReplaceAll(output, "\r\n", "\n"))
+	// 上游 0.8.1 的全局检查会在 sessions 的 stdout 前输出一段或两段公告。
+	// 仅跳过以空行收尾、且每行都有官方前缀的完整公告；后续清单仍须逐行通过。
+	for strings.HasPrefix(output, "[colab] A new version of Colab CLI is available: ") || strings.HasPrefix(output, "[colab] Notice: ") {
+		block, rest, ok := strings.Cut(output, "\n\n")
+		if !ok {
+			return nil, errCLISessionReply
+		}
+		for line := range strings.SplitSeq(block, "\n") {
+			if !strings.HasPrefix(line, "[colab] ") {
+				return nil, errCLISessionReply
+			}
+		}
+		output = strings.TrimLeft(rest, "\n")
+	}
+	// CLI 0.8.1 清理本地别名时在清单前输出这一行。清单本身仍须完整通过校验。
+	if first, rest, ok := strings.Cut(output, "\n"); ok && cliPrunedSessions.MatchString(strings.TrimSuffix(first, "\r")) {
+		output = rest
+	}
+	if output == "[colab] No active sessions found on server." {
+		return []CLIListedSession{}, nil
+	}
+	rows := []CLIListedSession{}
+	names, endpoints := map[string]bool{}, map[string]bool{}
+	for _, line := range strings.Split(output, "\n") {
+		match := cliSessionLine.FindStringSubmatch(strings.TrimSpace(line))
+		if match == nil || endpoints[match[2]] {
+			return nil, errCLISessionReply
+		}
+		name := match[1]
+		if name == "?" {
+			name = ""
+		} else if names[name] {
+			return nil, errCLISessionReply
+		}
+		names[name], endpoints[match[2]] = true, true
+		rows = append(rows, CLIListedSession{name, match[2], strings.TrimSpace(match[3])})
+	}
+	return rows, nil
+}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 )
 
 // AccountBalanceView 仅包含只读余额报表所需的账号字段。
@@ -54,17 +55,15 @@ func ReadAccountBalances(ctx context.Context, reader *sql.DB, now time.Time, sta
 			}
 			items = append(items, a)
 		}
-		if expiry.Valid && batchCU > 0 {
-			if end, parsed := core.ParseUTCTimestamp(expiry.String); !parsed || end.After(now) {
-				items[len(items)-1].CUBalance += batchCU
-			}
+		if expiry.Valid && batchCU > 0 && !cu.Expired(expiry.String, now) {
+			items[len(items)-1].CUBalance += batchCU
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	for i := range items {
-		items[i].CUBalance = RoundFloat(items[i].CUBalance, 4)
+		items[i].CUBalance = cu.Round(items[i].CUBalance)
 	}
 	return items, nil
 }

@@ -38,27 +38,27 @@ function formatRunway(account?: AccountPoints): string {
 </script>
 
 <template>
-  <div class="mt-2 border-l-2 border-indigo-400/40 pl-2.5 text-[11px] leading-relaxed text-nexus-muted">
-    <dl class="flex flex-wrap items-baseline gap-x-4 gap-y-0.5">
-      <div class="flex flex-wrap items-baseline gap-x-1">
+  <div class="account-points mt-2 w-full min-w-0 rounded-xl bg-nexus-elevated/60 px-3 py-2.5 text-xs leading-relaxed text-nexus-muted">
+    <dl class="grid gap-x-3 gap-y-1.5">
+      <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 [overflow-wrap:anywhere]">
         <dt>剩余计算点</dt>
-        <dd class="num-tabular font-semibold text-nexus-text">{{ formatPoints(account?.remaining, account?.remainingNote ?? (linked ? "待同步" : "—")) }}</dd>
+        <dd class="num-tabular text-sm font-semibold text-nexus-text">{{ formatPoints(account?.remaining, account?.remainingNote ?? (linked ? "待同步" : "—")) }}</dd>
       </div>
-      <div class="flex flex-wrap items-baseline gap-x-1">
+      <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 [overflow-wrap:anywhere]">
         <dt>预计可用计算点</dt>
-        <dd class="num-tabular font-semibold text-indigo-700 dark:text-indigo-300">{{ formatPoints(account?.estimated, account?.estimateNote ?? "—") }}</dd>
+        <dd class="num-tabular text-sm font-semibold text-nexus-accent">{{ formatPoints(account?.estimated, account?.estimateNote ?? "—") }}</dd>
       </div>
-      <div class="flex flex-wrap items-baseline gap-x-1">
+      <div class="flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 [overflow-wrap:anywhere]">
         <dt>账号预计可用时长</dt>
-        <dd class="num-tabular font-semibold text-nexus-text">{{ formatRunway(account) }}</dd>
+        <dd class="num-tabular text-sm font-semibold text-nexus-text">{{ formatRunway(account) }}</dd>
       </div>
     </dl>
-    <details class="group/points mt-0.5">
-      <summary class="flex w-fit max-w-full cursor-pointer list-none items-center gap-1.5 rounded focus-visible:outline focus-visible:outline-indigo-400 [&::-webkit-details-marker]:hidden">
+    <details class="group/points mt-2">
+      <summary class="flex min-h-11 w-full cursor-pointer list-none flex-wrap items-center gap-x-1.5 rounded-md border-t border-nexus-border pt-1.5 text-nexus-secondary hover:text-nexus-accent sm:min-h-0 [&::-webkit-details-marker]:hidden">
         <span class="min-w-0 break-all">{{ account?.alias || label ? `账号 ${account?.alias || label}` : linked ? "所属账号待核对" : "未关联账号" }}</span>
         <span v-if="account?.observedAt" class="shrink-0">· {{ formatShortTime(account.observedAt) }} 同步</span>
         <span v-else-if="simulation && account" class="shrink-0">· 演练账面</span>
-        <ChevronDown aria-hidden="true" class="h-3 w-3 shrink-0 group-open/points:rotate-180" />
+        <ChevronDown aria-hidden="true" class="ml-auto h-3.5 w-3.5 shrink-0 group-open/points:rotate-180" />
       </summary>
       <p class="mt-1">
         <template v-if="simulation">演练模式显示本地账面余额。</template>
@@ -76,3 +76,19 @@ function formatRunway(account?: AccountPoints): string {
     </details>
   </div>
 </template>
+
+<style scoped>
+.account-points {
+  container-type: inline-size;
+}
+@container (min-width: 21rem) {
+  dl {
+    grid-template-columns: 1fr 1fr 1.1fr;
+  }
+  dl > div {
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: start;
+  }
+}
+</style>

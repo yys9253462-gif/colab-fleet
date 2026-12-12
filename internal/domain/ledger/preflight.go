@@ -8,13 +8,11 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-const (
-	preflightExpiringSoonDays = 14
-	preflightCacheTTL         = 5 * time.Second
-)
+const preflightCacheTTL = 5 * time.Second
 
 // PreflightCheckItem 描述单条系统就绪与安全健康体检项。
 type PreflightCheckItem struct {
@@ -74,6 +72,42 @@ func (s *Service) GetPreflight(ctx context.Context) (PreflightReportOut, error) 
 	return s.GetPreflightWithFresh(ctx, false)
 }
 
+// 同账号、同到期时间的有效余额先在库内汇总。历史时间可能带时区或小数秒，按 UTC 时刻判断 (now, now+14天]。
+func (s *Service) preflightExpiry(ctx context.Context, now time.Time) (float64, int, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT b.account_id, b.expires_at, SUM(b.remaining_cu)
+		FROM cu_batches b JOIN accounts ON accounts.id = b.account_id
+		WHERE b.remaining_cu > 0 AND accounts.status = 'active'
+		  AND `+core.AccountBalanceReportedSQL+`
+		GROUP BY b.account_id, b.expires_at
+		ORDER BY b.account_id, b.expires_at`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer rows.Close()
+	cutoff := now.Add(cu.ExpiringSoonDays * 24 * time.Hour)
+	var total float64
+	var count int
+	var previous string
+	for rows.Next() {
+		var id, raw string
+		var amount float64
+		if err := rows.Scan(&id, &raw, &amount); err != nil {
+			return 0, 0, err
+		}
+		end, ok := core.ParseUTCTimestamp(raw)
+		if !ok || !end.After(now) || end.After(cutoff) {
+			continue
+		}
+		total += amount
+		if count == 0 || id != previous {
+			count++
+			previous = id
+		}
+	}
+	return cu.Round(total), count, rows.Err()
+}
+
 // GetPreflightWithFresh 执行系统就绪度与安全健康体检；传入 fresh=true 时跳过 5 秒微缓存强制重查。
 func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (PreflightReportOut, error) {
 	mode := s.resolveMode(ctx, "")
@@ -95,7 +129,6 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 
 	now := s.nowUTC()
 	nowISO := now.Format("2006-01-02T15:04:05Z")
-	soonCutoff := now.AddDate(0, 0, preflightExpiringSoonDays).Format("2006-01-02T15:04:05Z")
 	sevenDaysAgo := now.AddDate(0, 0, -7).Format("2006-01-02T15:04:05Z")
 
 	report := PreflightReportOut{
@@ -112,7 +145,8 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		cntAudits, cntProxies, cntGatewayKeys, cntAdminSession int
 		initialized, usingDefault                              int
 	)
-	coreErr := s.store.SQL.QueryRowContext(
+	reader := s.store.Reader()
+	coreErr := reader.QueryRowContext(
 		ctx,
 		`SELECT
 		   (SELECT COUNT(1) FROM accounts),
@@ -147,7 +181,7 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 	report.TableCounts["admin_sessions"] = cntAdminSession
 
 	if s.store != nil && s.store.Dialect == db.DialectPostgres {
-		_ = s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(pg_database_size(current_database()), 0)`).Scan(&report.DBSizeBytes)
+		_ = reader.QueryRowContext(ctx, `SELECT COALESCE(pg_database_size(current_database()), 0)`).Scan(&report.DBSizeBytes)
 	} else if s.settings.DBPath != "" {
 		if fi, err := os.Stat(s.settings.DBPath); err == nil {
 			report.DBSizeBytes = fi.Size()
@@ -161,7 +195,7 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		onlineNodes, orphanNodes     int
 		runningDeps, activeKeys      int
 	)
-	_ = s.store.SQL.QueryRowContext(
+	_ = reader.QueryRowContext(
 		ctx,
 		`SELECT
 		   (SELECT COUNT(1) FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid')),
@@ -180,18 +214,12 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		&runningDeps, &activeKeys,
 	)
 
-	// SQL 3：90 天算力批次 14 天临期预警聚合（严格仅统计活跃且余额已公开的账号，与账号池口径 100% 对齐）。
-	_ = s.store.SQL.QueryRowContext(
-		ctx,
-		`SELECT COALESCE(SUM(b.remaining_cu), 0.0), COUNT(DISTINCT b.account_id)
-		 FROM cu_batches b
-		 INNER JOIN accounts ON accounts.id = b.account_id
-		 WHERE b.remaining_cu > 0 AND b.expires_at > ? AND b.expires_at <= ?
-		   AND accounts.status = 'active'
-		   AND `+core.AccountBalanceReportedSQL,
-		nowISO, soonCutoff,
-	).Scan(&report.ExpiringSoonCU, &report.ExpiringAccountsCount)
-	report.ExpiringSoonCU = RoundFloat(report.ExpiringSoonCU, 4)
+	// SQL 3：只统计活跃且余额已公开账号的临期批次，读取失败时不缓存空结果。
+	amount, accounts, err := s.preflightExpiry(ctx, now)
+	if err != nil {
+		return report, fmt.Errorf("读取临期计算单元失败: %w", err)
+	}
+	report.ExpiringSoonCU, report.ExpiringAccountsCount = amount, accounts
 
 	// 1. 管理员安全口令与活跃会话检查（20 分）。
 	score := 0

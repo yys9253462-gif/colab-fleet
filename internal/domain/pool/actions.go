@@ -157,7 +157,8 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 				); err != nil {
 					return err
 				}
-				if err := DeductAccountCUBatchesInTx(ctx, tx, *node.AccountID, plan.SettledCU, nowISO); err != nil {
+				// 账本按秒记录，批次是否到期必须按本次结算的完整时刻判断。
+				if err := DeductAccountCUBatchesInTx(ctx, tx, *node.AccountID, plan.SettledCU, now.Format(time.RFC3339Nano)); err != nil {
 					return err
 				}
 			}

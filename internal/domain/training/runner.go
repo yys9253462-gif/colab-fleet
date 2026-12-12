@@ -1,0 +1,270 @@
+package training
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
+)
+
+// pythonCmd 选定节点上的 Python：整理录音用独立的转写环境（首次自动创建），训练与导出用所选模型的部署环境。
+func pythonCmd(sub string, spec ModelSpec) string {
+	if sub == "prep" {
+		return `E=/opt/nexus-envs/nexus-asr; [ -w /opt/nexus-envs ] || E="$HOME/.local/opt/nexus-envs/nexus-asr"; PY="$E/bin/python"
+if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
+  command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >/dev/null 2>&1
+  uv venv -q --python 3.11 "$E" >/dev/null 2>&1; uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >/tmp/nexus_asr_env.log 2>&1 || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境失败\"}"; tail -c 800 /tmp/nexus_asr_env.log >&2; exit 0; }
+fi`
+	}
+	return `PY=/opt/nexus-envs/` + spec.Env + `/bin/python; [ -x "$PY" ] || PY="$HOME/.local/opt/nexus-envs/` + spec.Env + `/bin/python"; [ -x "$PY" ] || { echo "` + resultMark + `{\"ok\":false,\"error\":\"这张卡上没有 ` + spec.Label + ` 运行环境，请先部署 ` + spec.Label + `\"}"; exit 0; }`
+}
+
+func shellQuote(v string) string { return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'" }
+
+// runScript 推送最新的节点脚本并执行一个子命令，返回脚本输出的 JSON。
+func (s *Service) runScript(ctx context.Context, nodeID, sub, jobID string, spec ModelSpec, args map[string]any, timeout time.Duration) (map[string]any, error) {
+	argJSON, _ := json.Marshal(args)
+	marker := "__NEXUS_VT_" + strings.ReplaceAll(uuid.NewString(), "-", "") + "__"
+	cmd := "mkdir -p " + remoteRoot + "/bin && cat > " + remoteScript + " <<'" + marker + "'\n" + runtimes.VoiceTrainScript() + "\n" + marker + "\n" +
+		pythonCmd(sub, spec) + "\n\"$PY\" " + remoteScript + " " + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + " 2>/tmp/nexus_train_" + sub + ".err\n" +
+		`rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 /tmp/nexus_train_` + sub + `.err >&2; }; exit 0`
+	stdout, stderr, _, err := s.nodes.ExecNodeCommand(ctx, nodeID, cmd, timeout)
+	if err != nil {
+		return nil, fmt.Errorf("连接显卡失败：%v", err)
+	}
+	idx := strings.LastIndex(stdout, resultMark)
+	if idx < 0 {
+		return nil, fmt.Errorf("显卡没有返回结果：%s", tailText(stderr+stdout, 400))
+	}
+	line := stdout[idx+len(resultMark):]
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = line[:nl]
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(line), &out); err != nil {
+		return nil, fmt.Errorf("显卡返回的结果无法解析")
+	}
+	if ok, _ := out["ok"].(bool); !ok {
+		msg, _ := out["error"].(string)
+		if t := strings.TrimSpace(stderr); t != "" && strings.Contains(msg, "异常退出") {
+			msg += "：" + tailText(t, 600)
+		}
+		return out, errors.New(msg)
+	}
+	return out, nil
+}
+
+func tailText(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) > n {
+		r = r[len(r)-n:]
+	}
+	return string(r)
+}
+
+// StartTraining 按用户修改后的文字写训练清单并在显卡上启动训练。
+func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (Job, error) {
+	j, err := s.Get(ctx, id)
+	if err != nil {
+		return Job{}, err
+	}
+	if j.Status != StatusReview {
+		return Job{}, fmt.Errorf("%w: 只有在「检查文字」阶段才能开始训练", ErrConflict)
+	}
+	if !in.SaveServer && !in.SaveDrive {
+		return Job{}, fmt.Errorf("%w: 请至少选择一个保存位置", ErrInvalid)
+	}
+	if in.SaveDrive {
+		st := s.DriveState(ctx, j.NodeID)
+		if !st.Mounted {
+			return Job{}, fmt.Errorf("%w: 谷歌云盘还没有挂载到这张卡，请先完成云盘授权", ErrInvalid)
+		}
+	}
+	edits := map[int]SegmentEdit{}
+	for _, e := range in.Segments {
+		edits[e.Idx] = e
+	}
+	var manifest bytes.Buffer
+	used := 0
+	for i := range j.Segments {
+		if e, ok := edits[j.Segments[i].Idx]; ok {
+			j.Segments[i].Text = strings.TrimSpace(e.Text)
+			j.Segments[i].Enabled = e.Enabled
+		}
+		seg := j.Segments[i]
+		if !seg.Enabled || seg.Text == "" {
+			continue
+		}
+		line, _ := json.Marshal(map[string]any{"audio": fmt.Sprintf("clips/%04d.wav", seg.Idx), "text": seg.Text, "dur": seg.End - seg.Start})
+		manifest.Write(line)
+		manifest.WriteByte('\n')
+		used++
+	}
+	if used < 10 {
+		return Job{}, fmt.Errorf("%w: 至少保留 10 句有文字的录音才能训练，当前 %d 句", ErrInvalid, used)
+	}
+	spec := specOf(j.Model)
+	steps := in.Steps
+	if steps == 0 {
+		steps = spec.DefaultSteps
+	}
+	if steps < spec.MinSteps || steps > spec.MaxSteps {
+		return Job{}, fmt.Errorf("%w: %s 的训练步数需在 %d～%d 之间", ErrInvalid, spec.Label, spec.MinSteps, spec.MaxSteps)
+	}
+	segJSON, _ := json.Marshal(j.Segments)
+	err = s.reserveNode(ctx, j.NodeID, `UPDATE training_jobs SET status = ?, message = ?, segments_json = ?, steps = ?, save_server = ?, save_drive = ?,
+		drive_dataset = ?, progress_step = 0, progress_total = ?, started_at = '', error = '', updated_at = ? WHERE id = ? AND status = ?`,
+		StatusTraining, "正在启动训练", string(segJSON), steps, b2i(in.SaveServer), b2i(in.SaveDrive), b2i(in.SaveDrive && in.DriveDataset), steps, core.UTCNowISO(), id, StatusReview)
+	if err != nil {
+		return Job{}, err
+	}
+	upCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	err = s.nodes.UploadToNode(upCtx, j.NodeID, remoteJobDir(id)+"/train_manifest.jsonl", bytes.NewReader(manifest.Bytes()))
+	cancel()
+	if err != nil {
+		return s.rejectLaunch(ctx, id, fmt.Errorf("写入训练清单失败：%w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return s.rejectLaunch(ctx, id, err)
+	}
+	out, err := s.runScript(ctx, j.NodeID, "train", id, spec, map[string]any{"model": spec.ID, "steps": steps, "language": j.Language}, launchTimeout)
+	if err != nil {
+		if out != nil {
+			return s.rejectLaunch(ctx, id, fmt.Errorf("%w: %s", ErrInvalid, err.Error()))
+		}
+		s.watch(id)
+		return Job{}, fmt.Errorf("未收到训练启动回执，正在核实显卡状态：%w", err)
+	}
+	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer done()
+	msg := fmt.Sprintf("%s 训练已启动（%d 句）", spec.Label, used)
+	err = s.finishPendingLaunch(dbCtx, id, StatusTraining, msg, core.UTCNowISO())
+	s.watch(id)
+	if err != nil {
+		return Job{}, fmt.Errorf("显卡已启动训练，记录启动时间失败：%w", err)
+	}
+	return s.Get(dbCtx, id)
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Service) watch(id string) {
+	s.mu.Lock()
+	if s.watching[id] {
+		s.mu.Unlock()
+		return
+	}
+	s.watching[id] = true
+	s.mu.Unlock()
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.watching, id)
+			s.mu.Unlock()
+		}()
+		s.monitor(id)
+	}()
+}
+
+func (s *Service) monitor(id string) {
+	ctx := context.Background()
+	failures := 0
+	for {
+		j, err := s.Get(ctx, id)
+		if err != nil {
+			return
+		}
+		switch j.Status {
+		case StatusSaving:
+			s.save(ctx, j)
+			return
+		case StatusTraining:
+		default:
+			return
+		}
+		out, err := s.runScript(ctx, j.NodeID, "status", id, specOf(j.Model), nil, 2*time.Minute)
+		var writeErr error
+		var failure string
+		if err != nil {
+			failures++
+			if failures >= 9 {
+				failure = "连续 3 分钟连不上显卡，训练中断（显卡可能已被回收）：" + err.Error()
+			}
+		} else {
+			failures = 0
+			step, _ := out["step"].(float64)
+			total, _ := out["total"].(float64)
+			loss, _ := out["loss"].(float64)
+			switch out["state"] {
+			case "running":
+				stage, _ := out["stage"].(string)
+				if stage == "" {
+					stage = "训练中"
+				}
+				writeErr = s.updateTraining(ctx, id, "progress_step = ?, progress_total = ?, loss = ?, message = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
+					int(step), int(total), loss, specOf(j.Model).Label+" "+stage, core.UTCNowISO())
+			case "done":
+				writeErr = s.updateTraining(ctx, id, "status = ?, message = ?, progress_step = ?, loss = ?", StatusSaving, "训练完成，正在保存结果", int(total), loss)
+				if writeErr == nil {
+					continue // 下一轮从已持久化的 saving 状态进入归档。
+				}
+			case "cancelled":
+				writeErr = s.recordStopped(ctx, id)
+				if writeErr == nil {
+					return
+				}
+			default:
+				if out["state"] == "idle" && j.StartedAt == "" {
+					// 回执丢失后引导命令可能仍在准备模型。等启动时限过去并确认空闲，再允许重试。
+					reservedAt, err := time.Parse(time.RFC3339, j.UpdatedAt)
+					if err == nil && time.Since(reservedAt) < launchTimeout {
+						break
+					}
+					writeErr = s.finishPendingLaunch(ctx, id, StatusReview, "显卡未启动训练，可以重试", "")
+					if writeErr == nil {
+						return
+					}
+					break
+				}
+				tail, _ := out["error_tail"].(string)
+				if tail == "" {
+					tail = "训练进程意外结束"
+				}
+				failure = "训练失败：" + tailText(tail, 1200)
+			}
+		}
+		if failure != "" {
+			writeErr = s.updateTraining(ctx, id, "status = ?, error = ?, message = '', finished_at = ?", StatusFailed, failure, core.UTCNowISO())
+			if writeErr == nil {
+				slog.Warn("训练任务失败", "job", id, "error", failure)
+				return
+			}
+		}
+		if errors.Is(writeErr, ErrConflict) {
+			return
+		}
+		if writeErr != nil {
+			slog.Warn("训练回执写入失败，将重新巡检", "job", id, "error", writeErr)
+		}
+		select {
+		case <-s.stop:
+			return
+		case <-time.After(pollInterval):
+		}
+	}
+}

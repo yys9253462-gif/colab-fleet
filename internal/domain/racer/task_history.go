@@ -1,0 +1,306 @@
+package racer
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+// ClearHistory 按需清空服务端实时事件流回放缓冲与当前模式下已结束的历史竞速任务（运行中任务与算力池节点始终受保护）。
+func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest, actor string) (ClearRacerHistoryResult, error) {
+	clearEvents := req.ClearEvents
+	clearTasks := req.ClearFinishedTasks
+	if !clearEvents && !clearTasks {
+		clearEvents = true
+		clearTasks = true
+	}
+
+	var res ClearRacerHistoryResult
+	res.OK = true
+
+	var lastEvent int64
+	if clearEvents {
+		s.mu.RLock()
+		lastEvent = s.eventSeq
+		s.mu.RUnlock()
+	}
+
+	if clearTasks {
+		err := db.RunWithRetry(ctx, 5, func() error {
+			tx, err := s.store.SQL.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			mode, err := core.ReadRuntimeMode(ctx, tx, s.mode)
+			if err != nil {
+				return fmt.Errorf("核对清理历史的运行模式失败：%w", err)
+			}
+			rows, err := tx.ExecContext(ctx, `DELETE FROM racer_tasks WHERE mode = ? AND status NOT IN `+ActiveTaskStatusesSQL, mode)
+			if err != nil {
+				return err
+			}
+			deleted, err := rows.RowsAffected()
+			if err != nil {
+				return err
+			}
+			var running int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM racer_tasks WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL, mode).Scan(&running); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			res.DeletedTasks, res.KeptRunningTasks = int(deleted), running
+			return nil
+		})
+		if err != nil {
+			return ClearRacerHistoryResult{}, fmt.Errorf("清空历史竞速任务失败: %w", err)
+		}
+	}
+
+	if clearEvents {
+		// 删除任务提交后，仅移除这次调用开始时已发布、且仍在回放缓冲内的条目。
+		s.mu.Lock()
+		res.ClearedEvents = sort.Search(len(s.recentEvents), func(i int) bool { return s.recentEvents[i].Seq > lastEvent })
+		s.recentEvents = slices.Delete(s.recentEvents, 0, res.ClearedEvents)
+		s.mu.Unlock()
+	}
+
+	switch {
+	case clearTasks && clearEvents:
+		if res.DeletedTasks > 0 && res.KeptRunningTasks > 0 {
+			res.Message = fmt.Sprintf("已清空 %d 条历史竞速任务与实时事件流（保留 %d 条运行中任务）", res.DeletedTasks, res.KeptRunningTasks)
+		} else if res.DeletedTasks > 0 {
+			res.Message = fmt.Sprintf("已清空 %d 条历史竞速任务与实时事件流", res.DeletedTasks)
+		} else if res.KeptRunningTasks > 0 {
+			res.Message = fmt.Sprintf("暂无已结束的历史任务，已清空实时事件流（保留 %d 条运行中任务）", res.KeptRunningTasks)
+		} else {
+			res.Message = "已清空实时事件流，暂无历史竞速任务"
+		}
+	case clearTasks:
+		if res.DeletedTasks > 0 && res.KeptRunningTasks > 0 {
+			res.Message = fmt.Sprintf("已清空 %d 条历史竞速任务（保留 %d 条运行中任务）", res.DeletedTasks, res.KeptRunningTasks)
+		} else if res.DeletedTasks > 0 {
+			res.Message = fmt.Sprintf("已清空 %d 条历史竞速任务", res.DeletedTasks)
+		} else {
+			res.Message = "当前没有可清空的已结束竞速任务"
+		}
+	default:
+		if res.ClearedEvents > 0 {
+			res.Message = fmt.Sprintf("已清空实时事件流（共 %d 条回放记录）", res.ClearedEvents)
+		} else {
+			res.Message = "实时事件流已清空"
+		}
+	}
+
+	if res.DeletedTasks > 0 || res.ClearedEvents > 0 {
+		s.writeAudit(ctx, actor, "racer.clear_history", "", "ok", res.Message, core.UTCNowISO())
+	}
+	return res, nil
+}
+
+// DeleteTask 安全删除单条已结束的抢卡历史任务（运行中/待启动任务返回 ErrTaskConflict）。
+func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" {
+		return ErrTaskNotFound
+	}
+	task, err := s.GetTask(ctx, cleanID)
+	if err != nil {
+		return err
+	}
+	switch task.Status {
+	case "pending", "running", "queued":
+		return fmt.Errorf("%w: 任务仍在运行中，请先停止后再删除", ErrTaskConflict)
+	}
+	err = db.RunWithRetry(ctx, 5, func() error {
+		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND status NOT IN `+ActiveTaskStatusesSQL, cleanID)
+		if execErr != nil {
+			return execErr
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return fmt.Errorf("%w: 任务已变更，请刷新后再删除", ErrTaskConflict)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.writeAudit(ctx, actor, "racer.task_deleted", cleanID, "ok", fmt.Sprintf("删除已结束抢卡任务「%s」", task.Name), core.UTCNowISO())
+	return nil
+}
+
+// ListTasks 按创建时间倒序查询当前运行模式下的抢卡历史任务。
+func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, error) {
+	reader := s.store.Reader()
+	mode, err := core.ReadRuntimeMode(ctx, reader, s.mode)
+	if err != nil {
+		return nil, err
+	}
+	return listTasksForMode(ctx, reader, mode, limit)
+}
+
+type taskHistoryReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.RuntimeMode, limit int) ([]RacerTaskOut, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := reader.QueryContext(
+		ctx,
+		`SELECT id, name, status, account_ids_json, gpu_priority_json,
+		        min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
+		        region_codes_json, region_probe_concurrency, include_direct_region,
+		        winner_account_id, winner_node_id,
+		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
+		        released_duplicates_count, downgrade_rejections, cooldown_skips,
+		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4,
+		        CASE WHEN status IN ('pending', 'running') OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
+		        mode, created_at, finished_at
+		 FROM racer_tasks
+		 WHERE mode = ?
+		 ORDER BY created_at DESC LIMIT ?`,
+		string(mode), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	// 列表视图对历史任务的巨型日志数组执行尾部瘦身（运行中或最新第 1 条保留尾部 60 条，其余历史保留尾部 12 条），
+	// 既保留轮次统计与胜出/报错终态供列表和终端回看，又杜绝几十 KB 历史日志拖慢跨国渲染。
+	// 已结束任务直接读取落库时写好的尾部列，不再整列读出全量日志。
+	items := make([]RacerTaskOut, 0)
+	for rows.Next() {
+		t, scanErr := scanRacerTask(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		capLogs := listHistoryTaskMaxLogs
+		if len(items) == 0 || t.Status == "pending" || t.Status == "running" {
+			capLogs = listRecentTaskMaxLogs
+		}
+		t.Logs = taskLogTail(t.Logs, capLogs)
+		items = append(items, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 最新一条若已结束，读到的是 12 条尾部，补读全量日志后截到 60 条供终端回看。
+	if len(items) > 0 && items[0].Status != "pending" && items[0].Status != "running" && len(items[0].Logs) >= listHistoryTaskMaxLogs {
+		var full string
+		if err := reader.QueryRowContext(ctx, `SELECT logs_json FROM racer_tasks WHERE id = ?`, items[0].ID).Scan(&full); err != nil {
+			return nil, err
+		}
+		var logs []RacerLogEntry
+		if json.Unmarshal([]byte(full), &logs) == nil {
+			items[0].Logs = taskLogTail(logs, listRecentTaskMaxLogs)
+		}
+	}
+	return items, nil
+}
+
+const (
+	listRecentTaskMaxLogs  = 60
+	listHistoryTaskMaxLogs = 12
+)
+
+// RacerTaskCounts 表示当前运行模式下全库抢卡任务的真实聚合战绩统计（不受列表 limit 截断影响）。
+type RacerTaskCounts struct {
+	Total        int `json:"total"`
+	WonCount     int `json:"won_count"`
+	RunningCount int `json:"running_count"`
+}
+
+// CountTasksSummary 聚合当前运行模式全库抢卡任务总数、累计胜出次数与进行中任务数。
+func (s *Service) CountTasksSummary(ctx context.Context) (RacerTaskCounts, error) {
+	reader := s.store.Reader()
+	mode, err := core.ReadRuntimeMode(ctx, reader, s.mode)
+	if err != nil {
+		return RacerTaskCounts{}, err
+	}
+	return countTasksForMode(ctx, reader, mode)
+}
+
+func countTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.RuntimeMode) (RacerTaskCounts, error) {
+	var counts RacerTaskCounts
+	err := reader.QueryRowContext(
+		ctx,
+		`SELECT
+		     COUNT(1),
+		     COALESCE(SUM(CASE WHEN status IN ('succeeded', 'won') THEN 1 ELSE 0 END), 0),
+		     COALESCE(SUM(CASE WHEN status IN `+ActiveTaskStatusesSQL+` THEN 1 ELSE 0 END), 0)
+		 FROM racer_tasks
+		 WHERE mode = ?`,
+		string(mode),
+	).Scan(&counts.Total, &counts.WonCount, &counts.RunningCount)
+	if err != nil {
+		return RacerTaskCounts{}, err
+	}
+	return counts, nil
+}
+
+// 列表、尾部日志和汇总须对应同一份已提交的模式与任务记录。
+func (s *Service) taskPage(ctx context.Context, limit int) ([]RacerTaskOut, RacerTaskCounts, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.store.Reader().BeginTx(ctx, opts)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	defer tx.Rollback()
+	mode, err := core.ReadRuntimeMode(ctx, tx, s.mode)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	items, err := listTasksForMode(ctx, tx, mode, limit)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	counts, err := countTasksForMode(ctx, tx, mode)
+	if err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	return items, counts, tx.Commit()
+}
+
+// GetTask 查询单条抢卡任务详情。
+func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, error) {
+	rows, err := s.store.Reader().QueryContext(
+		ctx,
+		`SELECT id, name, status, account_ids_json, gpu_priority_json,
+		        min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
+		        region_codes_json, region_probe_concurrency, include_direct_region,
+		        winner_account_id, winner_node_id,
+		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
+		        released_duplicates_count, downgrade_rejections, cooldown_skips,
+		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at, finished_at
+		 FROM racer_tasks WHERE id = ? LIMIT 1`,
+		strings.TrimSpace(taskID),
+	)
+	if err != nil {
+		return RacerTaskOut{}, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return RacerTaskOut{}, ErrTaskNotFound
+	}
+	return scanRacerTask(rows)
+}

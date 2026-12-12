@@ -16,6 +16,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 )
 
 var (
@@ -385,7 +386,7 @@ func round2(v float64) float64 {
 }
 
 func round4(v float64) float64 {
-	return math.Round(v*10000) / 10000
+	return cu.Round(v)
 }
 
 func validateStorageBindingTx(ctx context.Context, exec sqlExecutor, storageAccountID *string, selfID string) (*string, error) {

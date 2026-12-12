@@ -501,15 +501,15 @@ onBeforeUnmount(() => {
   <div class="space-y-4">
     <!-- 顶栏：节点切换 + 三合一页签切换（脚本执行 / 远程文件 / 交互终端） -->
     <section
-      class="nexus-card flex flex-col justify-between gap-3 p-3.5 lg:flex-row lg:items-center lg:px-4"
+      class="nexus-card flex min-w-0 flex-col justify-between gap-3 p-3.5 xl:flex-row xl:items-center xl:px-4"
     >
-      <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
+      <div class="node-picker flex min-w-0 flex-1 flex-wrap items-center gap-2 sm:flex-nowrap">
         <div
-          class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-500/12 text-sky-600 dark:text-sky-400"
+          class="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-nexus-accent-soft text-nexus-accent"
         >
           <Cpu class="h-4 w-4" />
         </div>
-        <span class="hidden shrink-0 text-xs font-semibold text-nexus-text xl:inline">目标节点</span>
+        <span class="shrink-0 text-sm font-semibold text-nexus-text">目标节点</span>
         <StatusBadge :label="`在线 ${activeNodes.length} 台`" tone="success" size="xs" dot />
         <span
           v-if="selectedNode"
@@ -524,7 +524,7 @@ onBeforeUnmount(() => {
           v-if="nodes.length > 0"
           v-model="selectedNodeId"
           aria-label="选择目标算力节点"
-          class="nexus-select min-w-0 flex-1 sm:max-w-[340px]"
+          class="nexus-select min-w-0 flex-1 sm:max-w-[380px]"
         >
           <option v-for="node in nodes" :key="node.id" :value="node.id">
             {{ nodeSourcePrefix(node) }}[{{ node.status === "stopped" ? "已停机" : "在线" }}] {{ formatNodeDisplay(node) }}（{{
@@ -542,27 +542,27 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div class="flex max-w-full shrink-0 flex-nowrap overflow-x-auto rounded-xl border border-nexus-border bg-nexus-elevated p-1 text-xs sm:inline-flex sm:flex-wrap sm:overflow-visible">
+      <div class="work-tabs grid shrink-0 grid-cols-[1fr_1.22fr_1fr] gap-1 rounded-xl bg-nexus-elevated/75 p-1 text-xs sm:flex">
         <button
           type="button"
-          class="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 font-medium transition sm:min-h-0"
-          :class="activeTab === 'exec' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+          class="inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[9px] px-0.5 font-medium transition sm:min-h-9 sm:px-3"
+          :class="activeTab === 'exec' ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
           @click="switchWorkTab('exec')"
         >
           <Code2 class="h-3.5 w-3.5" />脚本执行
         </button>
         <button
           type="button"
-          class="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 font-medium transition sm:min-h-0"
-          :class="activeTab === 'files' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+          class="inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[9px] px-0.5 font-medium transition sm:min-h-9 sm:px-3"
+          :class="activeTab === 'files' ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
           @click="switchWorkTab('files')"
         >
           <FolderOpen class="h-3.5 w-3.5" />远程文件管理
         </button>
         <button
           type="button"
-          class="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 font-medium transition sm:min-h-0"
-          :class="activeTab === 'terminal' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+          class="inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[9px] px-0.5 font-medium transition sm:min-h-9 sm:px-3"
+          :class="activeTab === 'terminal' ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
           @click="switchWorkTab('terminal')"
         >
           <Terminal class="h-3.5 w-3.5" />交互式终端
@@ -593,8 +593,8 @@ onBeforeUnmount(() => {
       <div class="space-y-4 xl:col-span-8">
         <!-- 模式一：命令与脚本一键执行 + 内置 6 格高频运维模板 + 历史回看（v-show 切换保活） -->
         <div v-show="activeTab === 'exec'" class="space-y-4">
-          <section class="nexus-card space-y-3 p-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
+          <section class="nexus-card min-w-0 space-y-4 p-3.5 sm:p-5">
+            <div class="editor-tools flex flex-wrap items-center justify-between gap-3">
               <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5 text-xs">
                 <button
                   v-for="lang in (['bash', 'python'] as const)"
@@ -603,7 +603,7 @@ onBeforeUnmount(() => {
                   class="rounded-lg px-3 py-1 font-medium transition"
                   :class="
                     language === lang
-                      ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400'
+                      ? 'bg-nexus-surface text-nexus-accent shadow-sm'
                       : 'text-nexus-muted hover:text-nexus-text'
                   "
                   @click="language = lang"
@@ -647,13 +647,13 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- 小白高频只读诊断快捷胶囊 -->
-            <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span class="text-nexus-muted">一键诊断：</span>
+            <div class="quick-commands flex flex-wrap items-center gap-2 text-xs">
+              <span class="text-nexus-muted">一键诊断</span>
               <button
                 v-for="item in QUICK_DIAGNOSTICS"
                 :key="item.label"
                 type="button"
-                class="inline-flex items-center gap-1 rounded-full border border-nexus-border bg-nexus-elevated/80 px-2.5 py-1 font-medium text-nexus-text transition hover:border-sky-500/45 hover:text-sky-600 dark:hover:text-sky-400"
+                class="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg bg-nexus-elevated/75 px-3 py-1 font-medium text-nexus-secondary transition hover:bg-nexus-accent-soft hover:text-nexus-accent"
                 :title="`点击立即运行：${item.command}`"
                 @click="runQuickDiagnostic(item.command, item.label)"
               >
@@ -665,20 +665,20 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- 仿终端三色窗头脚本编辑框（亮色柔化外框，深色画布护对比度） -->
-            <div class="overflow-hidden rounded-xl border border-slate-300/80 bg-slate-950 shadow-sm dark:border-slate-800">
-              <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-400">
+            <div class="overflow-hidden rounded-xl border border-slate-800 bg-[#0e1b31] shadow-sm">
+              <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#172943] px-3.5 py-2.5 text-[11px] text-slate-300">
                 <div class="flex items-center gap-2">
                   <span class="flex items-center gap-1.5" aria-hidden="true">
                     <span class="h-2.5 w-2.5 rounded-full bg-rose-500/80" />
                     <span class="h-2.5 w-2.5 rounded-full bg-amber-400/80" />
                     <span class="h-2.5 w-2.5 rounded-full bg-emerald-400/80" />
                   </span>
-                  <span class="font-mono text-slate-300">
+                  <span class="break-all font-mono text-slate-200">
                     {{ selectedNode ? formatNodeDisplay(selectedNode) : "未选定节点" }}
                   </span>
                 </div>
                 <div class="flex items-center gap-2">
-                  <span class="hidden font-mono text-[10px] text-slate-500 sm:inline">Ctrl + Enter 立即执行</span>
+                  <span class="hidden font-mono text-[10px] text-slate-300 sm:inline">Ctrl + Enter 立即执行</span>
                   <button
                     type="button"
                     class="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/90 px-2 py-0.5 text-[10px] text-slate-200 transition hover:border-sky-500/50 hover:text-white"
@@ -694,7 +694,7 @@ onBeforeUnmount(() => {
                 v-model="codeText"
                 rows="6"
                 placeholder="输入要在目标节点执行的脚本或 Python 代码（按 Ctrl + Enter 立即运行）..."
-                class="w-full resize-y bg-transparent p-3.5 font-mono text-xs leading-relaxed text-slate-100 outline-none placeholder:text-slate-600"
+                class="block min-h-44 w-full resize-y bg-transparent p-4 font-mono text-sm leading-6 text-slate-100 outline-none placeholder:text-slate-400 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-400"
                 @keydown="handleEditorKeydown"
               />
             </div>
@@ -757,20 +757,20 @@ onBeforeUnmount(() => {
           </section>
 
           <!-- 内置 6 格高频运维诊断模板卡片 -->
-          <section class="nexus-card space-y-3 p-4 text-xs">
-            <div class="flex items-center justify-between gap-2">
+          <section class="nexus-card space-y-4 p-4 text-xs sm:p-5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
                 <Sparkles class="h-4 w-4 text-sky-500" />
-                <h3 class="text-sm font-semibold text-nexus-text">内置高频运维诊断模板</h3>
+                <h3 class="text-base font-semibold text-nexus-text">内置高频运维诊断模板</h3>
               </div>
-              <span class="text-[11px] text-nexus-muted">点击填入或一键直发执行，自动带入建议超时</span>
+              <span class="text-[11px] text-nexus-muted">可先填入编辑器或直接运行，自动使用建议超时</span>
             </div>
             <!-- 双列舒展布局，彻底消除 1440×900 下模板标题被右侧徽章挤断省略号 -->
             <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               <div
                 v-for="tpl in opsTemplates"
                 :key="tpl.id"
-                class="flex flex-col justify-between gap-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/55 p-3 transition hover:border-sky-500/40"
+                class="flex flex-col justify-between gap-2.5 rounded-xl border border-nexus-border bg-nexus-bg/65 p-3.5 transition hover:border-blue-500/40"
               >
                 <div class="space-y-1.5">
                   <div class="flex flex-wrap items-center justify-between gap-1.5">
@@ -784,7 +784,7 @@ onBeforeUnmount(() => {
                       {{ tpl.language === "python" ? "Python" : "Bash" }} · {{ tpl.recommended_timeout }} 秒
                     </span>
                   </div>
-                  <h4 class="text-xs font-semibold leading-snug text-nexus-text">
+                  <h4 class="text-sm font-semibold leading-snug text-nexus-text">
                     {{ tpl.title }}
                   </h4>
                   <p class="line-clamp-2 text-[11px] leading-relaxed text-nexus-muted">
@@ -935,3 +935,16 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+@media (max-width: 639px) {
+  .node-picker select { order: 1; flex: 1 0 100%; }
+  .node-picker button { margin-inline-start: auto; min-height: 44px; }
+  .work-tabs button { flex-direction: column; gap: 3px; padding-block: 6px; }
+  .editor-tools > div, .editor-tools > div > button { flex-grow: 1; justify-content: center; }
+  .editor-tools button { min-height: 44px; }
+  .quick-commands { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .quick-commands > span { grid-column: 1 / -1; }
+  .quick-commands button { min-height: 44px; }
+}
+</style>

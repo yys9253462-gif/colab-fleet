@@ -87,7 +87,15 @@ PostgreSQL 使用服务原有的 `COLAB_NEXUS_DATABASE_URL`，省略 `--db-path`
 
 ## 从源码构建
 
-在源码根目录执行。构建 v2.1.30 使用 Go 1.26.10、Node.js 24、pnpm 11.25。发行打包还需要 Python 3.11 或更高版本。
+在源码根目录执行。已验证环境包含 Go 1.26、Node.js 24、pnpm 11 和 Python 3.11 或更高版本。完整验收可用 `make verify` 或以下命令。
+
+```bash
+python -B -X utf8 scripts/verify-project.py
+```
+
+脚本依次安装锁定依赖、构建前端、检查类型、在临时目录核对 OpenAPI 和生成类型，再运行前端单元测试、发行工具回归、Go 静态检查和全量测试。任一步失败即停止。加上 `--browser` 会用临时演练面板检查查询缓存、菜单与网关、跨标签会话和账号迁移。浏览器测试需要事先安装 Python Playwright 和 Chromium。脚本不会覆盖已有契约或执行发布。
+
+也可以按下面的步骤手工构建。
 
 ```bash
 (cd web && pnpm install --frozen-lockfile --ignore-scripts --prefer-offline && pnpm run build)
@@ -100,4 +108,34 @@ CGO_ENABLED=0 go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o
 
 接口变更后先运行 `go run -tags "with_quic,with_utls" ./cmd/colab-nexus openapi --out web/src/shared/api/openapi.json`，再到 `web` 目录执行 `pnpm run gen:api` 和 `pnpm run typecheck`。Go 测试依赖编译好的前端资源。
 
-从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.1.30 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
+从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.2.0 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
+
+## 离线核验发行包与演练回滚
+
+在受信的源码根目录使用 Python 3.11 或更高版本。把同一次公开发行的 11 个附件单独放在一个目录里，保留原文件名。验证日志请写在目录外。以下命令默认仅读取附件，失败时返回非零退出码。
+
+```bash
+python -I -B scripts/verify-release.py dist --version v2.1.31
+```
+
+脚本核对完整清单、SHA-256、4 个程序的平台架构和内嵌版本标记，以及 3 个 ZIP。Windows 压缩包的两个程序、许可、声明、启动脚本和说明文件要与单独附件或源码一致。项目源码要符合公开导出规则，目录名、提交编号和数据库迁移编号也会检查。
+
+- 加 `--compare download`，逐件比对另一个完整目录，例如重新下载的公开附件。
+- 加 `--repo ../colab-fleet`，根据源码 ZIP 记录的提交号，与受信的本地公开仓库逐文件比对。可以再加 `--commit` 指定预期的 40 位提交号。脚本不会下载缺失的 Git 对象。
+- 加 `--sha256` 核对清单本身的 SHA-256。请从可信构建记录或独立验证的发行记录获取摘要。附件和随包清单能一起被替换，仅凭二者相符无法确认来源。
+
+### 在本机验证启动、升级和回滚
+
+仅对已确认来源且信任的程序使用 `--smoke`。下面的 PowerShell 示例用两份受信构建目录取得清单摘要，对另外两份回下载目录执行演练。版本号和路径按实际情况替换。
+
+```powershell
+$newHash = (Get-FileHash -Algorithm SHA256 -LiteralPath ./dist/SHA256SUMS.txt).Hash
+$oldHash = (Get-FileHash -Algorithm SHA256 -LiteralPath ./previous-dist/SHA256SUMS.txt).Hash
+python -I -B scripts/verify-release.py ./download --version v2.1.31 --compare ./dist --smoke --sha256 $newHash --previous ./previous-download --previous-version v2.1.27 --previous-sha256 $oldHash
+```
+
+只测候选版空库启动时，省去三个 `--previous` 开头的参数。支持 Windows x64、Linux amd64 和 Linux arm64，Linux 使用普通用户。脚本复制并再次校验当前平台的面板程序，在临时目录以演练模式启动，只监听本机回环地址的临时端口。每次启动检查健康、就绪、首页、实际版本以及 SQLite 完整性和迁移编号。
+
+升级演练先用原版创建空库，加入一条验收标记并备份，再让候选版打开原库。即使候选版启动失败，也会尝试从升级前快照恢复到新目录，重新启动原版并核对标记。临时目录自动清理。演练不安装系统服务，不启动云卡安装器，不使用现有业务库。进程仍具备当前用户的权限，这种隔离不能替代操作系统沙箱。
+
+运行 `python -I -B scripts/test-verify-release.py` 可用合成附件和临时数据库复测校验与回滚流程，测试不会启动发行程序。

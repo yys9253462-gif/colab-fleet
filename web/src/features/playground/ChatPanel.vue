@@ -3,18 +3,20 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
   ArrowDown,
+  ArrowUpRight,
+  Activity,
+  Braces,
+  BrainCircuit,
+  Table2,
   Check,
   ChevronDown,
   ChevronRight,
-  ChevronUp,
   ClipboardCopy,
   Download,
   Edit3,
   KeyRound,
   RefreshCw,
-  RotateCcw,
   Send,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
@@ -23,86 +25,21 @@ import {
 } from "lucide-vue-next";
 import { resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { copyToClipboard } from "@/shared/utils/format";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
+import ModelMark from "../recipes/ModelMark.vue";
 import ChatMarkdownView from "./ChatMarkdownView.vue";
-import { buildReadableDownloadName } from "./downloadName";
-
-interface ToolCallEntry {
-  id: string;
-  name: string;
-  argumentsText: string;
-}
-
-interface ChatMessage {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  modelName?: string;
-  reasoning?: string;
-  reasoningOpen?: boolean;
-  userToggledReasoning?: boolean;
-  isThinking?: boolean;
-  thinkingMs?: number;
-  toolCalls?: ToolCallEntry[];
-  toolCallsOpen?: boolean;
-  firstTokenMs?: number;
-  latencyMs?: number;
-}
-
-interface RawToolCallDelta {
-  index?: number;
-  id?: string;
-  function?: {
-    name?: string;
-    arguments?: string;
-  };
-}
-
-interface RawChatChunk {
-  error?: string | { message?: string; detail?: string; type?: string };
-  choices?: Array<{
-    delta?: {
-      content?: string;
-      reasoning_content?: string;
-      reasoning?: string;
-      tool_calls?: RawToolCallDelta[];
-    };
-    message?: {
-      content?: string;
-      reasoning_content?: string;
-      reasoning?: string;
-      tool_calls?: RawToolCallDelta[];
-    };
-  }>;
-}
-
-interface ThinkStreamState {
-  insideThink: boolean;
-  pending: string;
-  thinkStartedAt: number;
-  thinkEnded: boolean;
-}
-
-const OPEN_THINK_TAG = "<think>";
-const CLOSE_THINK_TAG = "</think>";
-
-const ROLE_PRESETS = [
-  { key: "default", label: "通用助手", prompt: "" },
-  { key: "architect", label: "代码专家", prompt: "你是资深全栈与系统架构师，回答简洁准确，直接给出可运行代码与边界说明。" },
-  { key: "reasoning", label: "逻辑推理", prompt: "你是严谨的数学与逻辑推理专家，先拆解条件再逐步推导，最后给出清晰结论。" },
-  { key: "translator", label: "翻译润色", prompt: "你是专业中英技术翻译与文案润色专家，保留专有名词准确度，输出自然流畅的简体中文。" },
-  { key: "concise", label: "精简总结", prompt: "请用极简结构化要点回答问题，直击核心结论，杜绝客套话。" }
-] as const;
+import ChatSamplingPanel from "./ChatSamplingPanel.vue";
+import { readChatReply, type ChatMessage } from "./chatReply";
+import { formatToolArgs, useChatExport } from "./useChatExport";
 
 const QUICK_PROMPTS = [
-  { label: "连通性自检", desc: "快速验证远端显卡推理通路与延迟", text: "你好，请用一句话介绍自己，并确认当前远端推理服务运行正常。" },
-  { label: "显存监控脚本", desc: "测试 Python 代码块高亮与一键复制", text: "用 Python 写一段极简脚本打印当前 PyTorch CUDA 显卡名与显存占用，附中文注释。" },
-  { label: "深度思考逻辑题", desc: "实测思考链折叠与逻辑推导准确度", text: "一个水池有进水管 3 小时注满、出水管 6 小时排空，同时打开几小时注满？请简明分步作答。" },
-  { label: "显卡对比表格", desc: "检验结构化表格排版与技术归纳", text: "请用 Markdown 表格对比 NVIDIA T4、L4、A100-40G 与 G4-96G 在显存、精度支持与适用模型规模上的差异。" }
+  { icon: Activity, label: "连通性自检", desc: "快速验证远端显卡推理通路与延迟", text: "你好，请用一句话介绍自己，并确认当前远端推理服务运行正常。" },
+  { icon: Braces, label: "显存监控脚本", desc: "测试 Python 代码块高亮与一键复制", text: "用 Python 写一段极简脚本打印当前 PyTorch CUDA 显卡名与显存占用，附中文注释。" },
+  { icon: BrainCircuit, label: "深度思考逻辑题", desc: "实测思考链折叠与逻辑推导准确度", text: "一个水池有进水管 3 小时注满、出水管 6 小时排空，同时打开几小时注满？请简明分步作答。" },
+  { icon: Table2, label: "显卡对比表格", desc: "检验结构化表格排版与技术归纳", text: "请用 Markdown 表格对比 NVIDIA T4、L4、A100-40G 与 G4-96G 在显存、精度支持与适用模型规模上的差异。" }
 ] as const;
 
 const props = defineProps<{
@@ -131,23 +68,13 @@ const missingKeyError = ref(false);
 const clearConfirmOpen = ref(false);
 const editingMsgId = ref<string | null>(null);
 const editingDraft = ref("");
-const copiedAll = ref(false);
+const { copiedAll, copyAllMarkdown, exportMarkdown } = useChatExport(() => props.model, systemPrompt, messages);
 const listEl = ref<HTMLElement | null>(null);
 const inputEl = ref<HTMLTextAreaElement | null>(null);
 const userNearBottom = ref(true);
 
 let abortCtrl: AbortController | null = null;
 let scrollRafId: number | null = null;
-let copyAllTimer: number | null = null;
-
-const hasCustomParams = computed(() =>
-  [temperatureInput.value, topPInput.value, maxTokensInput.value].some((value) => value !== "")
-);
-const activePresetKey = computed(() => {
-  const cur = systemPrompt.value.trim();
-  const matched = ROLE_PRESETS.find((p) => p.prompt === cur);
-  return matched ? matched.key : "";
-});
 const inputCharCount = computed(() => inputText.value.length);
 
 function estimateTextTokens(text: string): number {
@@ -205,12 +132,6 @@ watch(
   }
 );
 
-function resetNeutralParams(): void {
-  temperatureInput.value = "";
-  topPInput.value = "";
-  maxTokensInput.value = "";
-}
-
 function handleListScroll(): void {
   const el = listEl.value;
   if (!el) return;
@@ -247,191 +168,9 @@ function stopStreaming(): void {
   void nextTick(() => inputEl.value?.focus());
 }
 
-function extractChunkError(chunk: RawChatChunk): string | null {
-  if (!chunk.error) return null;
-  if (typeof chunk.error === "string") return chunk.error;
-  return chunk.error.message || chunk.error.detail || "上游推理流返回未知错误";
-}
-
-function mergeToolCalls(target: ChatMessage, deltas: RawToolCallDelta[] | undefined): void {
-  if (!Array.isArray(deltas) || deltas.length === 0) return;
-  if (!target.toolCalls) {
-    target.toolCalls = [];
-    target.toolCallsOpen = true;
-  }
-  for (const tc of deltas) {
-    const idx = typeof tc.index === "number" && tc.index >= 0 ? tc.index : target.toolCalls.length;
-    while (target.toolCalls.length <= idx) {
-      target.toolCalls.push({ id: `call-${target.toolCalls.length + 1}`, name: "", argumentsText: "" });
-    }
-    const slot = target.toolCalls[idx];
-    if (tc.id) slot.id = tc.id;
-    if (tc.function?.name) slot.name += tc.function.name;
-    if (tc.function?.arguments) slot.argumentsText += tc.function.arguments;
-  }
-}
-
-function formatToolArgs(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "{}";
-  try {
-    return JSON.stringify(JSON.parse(trimmed), null, 2);
-  } catch {
-    return trimmed;
-  }
-}
-
-function trailingTagPrefixLen(buf: string, tag: string): number {
-  const lower = buf.toLowerCase();
-  const maxCheck = Math.min(buf.length, tag.length - 1);
-  for (let len = maxCheck; len > 0; len -= 1) {
-    if (lower.endsWith(tag.slice(0, len))) return len;
-  }
-  return 0;
-}
-
-function appendReasoningChunk(msg: ChatMessage, text: string, state: ThinkStreamState): void {
-  if (!text) return;
-  if (!state.thinkStartedAt) {
-    state.thinkStartedAt = performance.now();
-  }
-  msg.isThinking = true;
-  msg.reasoning = (msg.reasoning || "") + text;
-}
-
-function appendVisibleContent(msg: ChatMessage, text: string, started: number, state: ThinkStreamState): void {
-  if (!text) return;
-  if (msg.firstTokenMs === undefined && text.trim().length > 0) {
-    msg.firstTokenMs = Math.round(performance.now() - started);
-  }
-  if (msg.reasoning && msg.isThinking) {
-    msg.isThinking = false;
-    if (state.thinkStartedAt && !state.thinkEnded) {
-      msg.thinkingMs = Math.max(100, Math.round(performance.now() - state.thinkStartedAt));
-      state.thinkEnded = true;
-    }
-    if (!msg.userToggledReasoning) {
-      msg.reasoningOpen = false;
-    }
-  }
-  msg.content += text;
-}
-
-function feedContentWithThinkTags(
-  msg: ChatMessage,
-  incoming: string,
-  started: number,
-  state: ThinkStreamState
-): void {
-  if (!incoming) return;
-  let buf = state.pending + incoming;
-  state.pending = "";
-
-  while (buf.length > 0) {
-    if (!state.insideThink) {
-      const openIdx = buf.toLowerCase().indexOf(OPEN_THINK_TAG);
-      if (openIdx !== -1) {
-        const before = buf.slice(0, openIdx);
-        if (before) appendVisibleContent(msg, before, started, state);
-        state.insideThink = true;
-        if (!state.thinkStartedAt) state.thinkStartedAt = performance.now();
-        msg.isThinking = true;
-        buf = buf.slice(openIdx + OPEN_THINK_TAG.length);
-        continue;
-      }
-      const keep = trailingTagPrefixLen(buf, OPEN_THINK_TAG);
-      if (keep > 0) {
-        const safe = buf.slice(0, buf.length - keep);
-        if (safe) appendVisibleContent(msg, safe, started, state);
-        state.pending = buf.slice(buf.length - keep);
-      } else {
-        appendVisibleContent(msg, buf, started, state);
-      }
-      break;
-    } else {
-      const closeIdx = buf.toLowerCase().indexOf(CLOSE_THINK_TAG);
-      if (closeIdx !== -1) {
-        const thought = buf.slice(0, closeIdx);
-        if (thought) appendReasoningChunk(msg, thought, state);
-        state.insideThink = false;
-        msg.isThinking = false;
-        if (state.thinkStartedAt && !state.thinkEnded) {
-          msg.thinkingMs = Math.max(100, Math.round(performance.now() - state.thinkStartedAt));
-          state.thinkEnded = true;
-        }
-        if (!msg.userToggledReasoning) {
-          msg.reasoningOpen = false;
-        }
-        buf = buf.slice(closeIdx + CLOSE_THINK_TAG.length);
-        continue;
-      }
-      const keep = trailingTagPrefixLen(buf, CLOSE_THINK_TAG);
-      if (keep > 0) {
-        const safe = buf.slice(0, buf.length - keep);
-        if (safe) appendReasoningChunk(msg, safe, state);
-        state.pending = buf.slice(buf.length - keep);
-      } else {
-        appendReasoningChunk(msg, buf, state);
-      }
-      break;
-    }
-  }
-}
-
-function flushThinkStream(msg: ChatMessage, started: number, state: ThinkStreamState): void {
-  if (state.pending) {
-    if (state.insideThink) {
-      appendReasoningChunk(msg, state.pending, state);
-    } else {
-      appendVisibleContent(msg, state.pending, started, state);
-    }
-    state.pending = "";
-  }
-  msg.isThinking = false;
-  if (state.thinkStartedAt && !state.thinkEnded) {
-    msg.thinkingMs = Math.max(100, Math.round(performance.now() - state.thinkStartedAt));
-    state.thinkEnded = true;
-  }
-}
-
 function toggleReasoning(msg: ChatMessage): void {
   msg.userToggledReasoning = true;
   msg.reasoningOpen = !msg.reasoningOpen;
-}
-
-function processSseLine(
-  rawLine: string,
-  assistantMsg: ChatMessage,
-  started: number,
-  state: ThinkStreamState
-): boolean {
-  const line = rawLine.trim();
-  if (!line.startsWith("data:")) return false;
-  const payload = line.slice(5).trim();
-  if (!payload || payload === "[DONE]") return payload === "[DONE]";
-  let chunk: RawChatChunk;
-  try {
-    chunk = JSON.parse(payload) as RawChatChunk;
-  } catch {
-    return false;
-  }
-  const errMsg = extractChunkError(chunk);
-  if (errMsg) {
-    throw new Error(errMsg);
-  }
-  const delta = chunk.choices?.[0]?.delta;
-  const rDelta = delta?.reasoning_content || delta?.reasoning || "";
-  if (rDelta) {
-    appendReasoningChunk(assistantMsg, rDelta, state);
-  }
-  if (delta?.content) {
-    feedContentWithThinkTags(assistantMsg, delta.content, started, state);
-  }
-  if (delta?.tool_calls) {
-    mergeToolCalls(assistantMsg, delta.tool_calls);
-  }
-  scheduleScrollToBottom(false);
-  return false;
 }
 
 async function sendMessage(overrideText?: string, skipPushUser = false): Promise<void> {
@@ -513,12 +252,6 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   abortCtrl = myCtrl;
   streaming.value = true;
   const started = performance.now();
-  const thinkState: ThinkStreamState = {
-    insideThink: false,
-    pending: "",
-    thinkStartedAt: 0,
-    thinkEnded: false
-  };
 
   try {
     const res = await fetch(resolveApiUrl("/v1/chat/completions"), {
@@ -542,51 +275,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       throw new Error(translateHttpError(res.status, parsed, errBody));
     }
 
-    const contentType = res.headers.get("content-type") || "";
-    if (contentType.includes("application/json")) {
-      const json = (await res.json()) as RawChatChunk;
-      const errMsg = extractChunkError(json);
-      if (errMsg) throw new Error(errMsg);
-      const msg = json.choices?.[0]?.message;
-      const rText = msg?.reasoning_content || msg?.reasoning || "";
-      if (rText) appendReasoningChunk(assistantMsg, rText, thinkState);
-      if (msg?.content) feedContentWithThinkTags(assistantMsg, msg.content, started, thinkState);
-      if (msg?.tool_calls) mergeToolCalls(assistantMsg, msg.tool_calls);
-      flushThinkStream(assistantMsg, started, thinkState);
-      scheduleScrollToBottom(false);
-    } else if (res.body) {
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder("utf-8");
-      let buffer = "";
-      let finished = false;
-      while (!finished) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split(/\r?\n/);
-        buffer = lines.pop() ?? "";
-        for (const rawLine of lines) {
-          if (processSseLine(rawLine, assistantMsg, started, thinkState)) {
-            finished = true;
-            break;
-          }
-        }
-        // 每批流式分片解码后经浏览器重绘帧节流平滑跟底（用户手动上翻 >48px 时立即松手不抢滚动条）
-        scheduleScrollToBottom(false);
-      }
-      buffer += decoder.decode();
-      if (!finished && buffer.trim()) {
-        for (const tailLine of buffer.split(/\r?\n/)) {
-          if (processSseLine(tailLine, assistantMsg, started, thinkState)) {
-            finished = true;
-            break;
-          }
-        }
-      }
-      if (!finished) throw new Error("流式回复提前结束。请重试。");
-      flushThinkStream(assistantMsg, started, thinkState);
-      scheduleScrollToBottom(false);
-    }
+    await readChatReply(res, assistantMsg, started, scheduleScrollToBottom);
 
     assistantMsg.latencyMs = Math.round(performance.now() - started);
     if (assistantMsg.content || (assistantMsg.toolCalls?.length ?? 0) > 0) {
@@ -603,7 +292,6 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       });
     }
   } catch (err) {
-    flushThinkStream(assistantMsg, started, thinkState);
     if (err instanceof DOMException && err.name === "AbortError") {
       ui.notify("info", "已手动停止流式生成");
     } else {
@@ -680,89 +368,11 @@ function formatSpeedHint(msg: ChatMessage): string {
   return rate > 0 ? `约 ${rate} 字/秒` : "";
 }
 
-function buildConversationMarkdown(): string {
-  const lines: string[] = [
-    `# 星穹统一网关对话记录`,
-    ``,
-    `- 当前模型：\`${props.model || "未指定"}\``,
-    `- 导出时间：${new Date().toLocaleString("zh-CN")}`,
-    systemPrompt.value.trim() ? `- 系统指令：${systemPrompt.value.trim()}` : "",
-    ``,
-    `---`,
-    ``
-  ].filter(Boolean);
-
-  for (const m of messages.value) {
-    if (m.role === "user") {
-      lines.push("## 用户");
-    } else {
-      const metaParts = [
-        m.modelName ? `模型：${m.modelName}` : "",
-        m.latencyMs ? `耗时 ${(m.latencyMs / 1000).toFixed(2)} 秒` : ""
-      ].filter(Boolean);
-      lines.push(`## 助手${metaParts.length > 0 ? `（${metaParts.join(" · ")}）` : ""}`);
-    }
-    lines.push("");
-    if (m.reasoning) {
-      lines.push("<details><summary>深度思考过程</summary>", "", m.reasoning, "", "</details>", "");
-    }
-    if (m.toolCalls?.length) {
-      lines.push("### 工具调用", "");
-      for (const tc of m.toolCalls) {
-        lines.push(`- **${tc.name || "未命名工具"}** (\`${tc.id}\`)`, "```json", formatToolArgs(tc.argumentsText), "```", "");
-      }
-    }
-    if (m.content) {
-      lines.push(m.content, "");
-    }
-  }
-  return lines.join("\n");
-}
-
-async function copyAllMarkdown(): Promise<void> {
-  if (messages.value.length === 0) {
-    ui.notify("info", "当前对话为空，暂无可复制内容");
-    return;
-  }
-  const ok = await copyToClipboard(buildConversationMarkdown());
-  if (ok) {
-    copiedAll.value = true;
-    if (copyAllTimer !== null) window.clearTimeout(copyAllTimer);
-    copyAllTimer = window.setTimeout(() => {
-      copiedAll.value = false;
-      copyAllTimer = null;
-    }, 1600);
-    ui.notify("success", "已复制整段对话 Markdown 到剪贴板");
-  } else {
-    ui.notify("error", "浏览器剪贴板受限，请改用「导出记录」下载文件");
-  }
-}
-
-function exportMarkdown(): void {
-  if (messages.value.length === 0) {
-    ui.notify("info", "当前对话为空，暂无可导出内容");
-    return;
-  }
-  const firstPrompt = messages.value.find((m) => m.role === "user")?.content || "";
-  const blob = new Blob([buildConversationMarkdown()], { type: "text/markdown;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = buildReadableDownloadName("星穹对话", props.model, firstPrompt, "md");
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  ui.notify("success", "已导出当前对话为 Markdown 文件");
-}
-
 function handleEnter(ev: KeyboardEvent): void {
   if (ev.isComposing || ev.keyCode === 229 || ev.shiftKey) return;
   ev.preventDefault();
   void sendMessage();
 }
-
-const mobileParamsOpen = ref(false);
 
 function handleChatGlobalKeydown(ev: KeyboardEvent): void {
   if (typeof document !== "undefined" && document.querySelector('[role="dialog"]')) return;
@@ -792,151 +402,25 @@ onBeforeUnmount(() => {
     window.cancelAnimationFrame(scrollRafId);
     scrollRafId = null;
   }
-  if (copyAllTimer !== null) {
-    window.clearTimeout(copyAllTimer);
-    copyAllTimer = null;
-  }
 });
 </script>
 
 <template>
-  <div class="grid grid-cols-1 gap-3 lg:grid-cols-12">
-    <!-- 左侧采样参数与人设预设：移动端/竖屏平板收拢为顶部可展开单行胶囊（释放首屏），桌面端 lg: 常驻左栏零回退 -->
-    <div class="nexus-card order-1 flex flex-col justify-between rounded-2xl text-xs lg:order-1 lg:col-span-4 lg:max-h-[calc(100dvh-195px)] lg:overflow-y-auto lg:p-3.5">
-      <!-- 移动端单行可展开摘要条 -->
-      <button
-        type="button"
-        class="flex min-h-[42px] w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left lg:hidden"
-        @click="mobileParamsOpen = !mobileParamsOpen"
-      >
-        <div class="flex min-w-0 items-center gap-2">
-          <SlidersHorizontal class="h-3.5 w-3.5 shrink-0 text-sky-500" />
-          <span class="font-semibold text-nexus-text">采样参数与人设</span>
-          <span
-            class="truncate rounded-full px-2 py-0.5 text-[10px] font-medium"
-            :class="
-              hasCustomParams
-                ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-            "
-          >
-            {{ hasCustomParams ? "已自定义参数" : "跟随在线热调" }}
-          </span>
-        </div>
-        <span class="inline-flex shrink-0 items-center gap-1 text-[11px] text-nexus-muted">
-          {{ mobileParamsOpen ? "收起" : "展开调节" }}
-          <ChevronUp v-if="mobileParamsOpen" class="h-3.5 w-3.5" />
-          <ChevronDown v-else class="h-3.5 w-3.5" />
-        </span>
-      </button>
+  <div class="grid grid-cols-1 gap-3 lg:grid-cols-[minmax(16rem,29%)_minmax(0,1fr)]">
+    <ChatSamplingPanel
+      v-model:temperature="temperatureInput"
+      v-model:top-p="topPInput"
+      v-model:max-tokens="maxTokensInput"
+      v-model:system-prompt="systemPrompt"
+      :quick-prompts="messages.length ? QUICK_PROMPTS : []"
+      :streaming="streaming"
+      @send="sendMessage"
+    />
 
-      <div
-        class="space-y-3"
-        :class="mobileParamsOpen ? 'border-t border-nexus-border p-3.5 lg:border-0 lg:p-0' : 'hidden lg:block'"
-      >
-        <div class="flex items-center justify-between gap-2">
-          <span class="hidden font-semibold text-nexus-text lg:inline">采样参数与人设预设</span>
-          <span class="text-[11px] text-nexus-muted lg:hidden">参数微调</span>
-          <button
-            v-if="hasCustomParams"
-            type="button"
-            class="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-muted hover:text-nexus-text sm:min-h-0 sm:px-2 sm:py-0.5 sm:text-[10px]"
-            @click="resetNeutralParams"
-          >
-            <RotateCcw class="h-2.5 w-2.5" />
-            恢复中性默认
-          </button>
-          <span v-else class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-            跟随在线模型热调
-          </span>
-        </div>
-
-        <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
-          <label class="block space-y-1">
-            <span class="text-[11px] text-nexus-muted">温度（0~2）</span>
-            <input
-              v-model="temperatureInput"
-              type="number"
-              step="0.05"
-              min="0"
-              max="2"
-              placeholder="跟热调"
-              class="nexus-input py-1.5 font-mono tabular-nums"
-            />
-          </label>
-          <label class="block space-y-1">
-            <span class="text-[11px] text-nexus-muted">核采样 Top-P</span>
-            <input
-              v-model="topPInput"
-              type="number"
-              step="0.05"
-              min="0.05"
-              max="1"
-              placeholder="跟热调"
-              class="nexus-input py-1.5 font-mono tabular-nums"
-            />
-          </label>
-          <label class="block space-y-1">
-            <span class="text-[11px] text-nexus-muted">最大输出</span>
-            <input
-              v-model="maxTokensInput"
-              type="number"
-              min="1"
-              max="131072"
-              placeholder="不截断"
-              class="nexus-input py-1.5 font-mono tabular-nums"
-            />
-          </label>
-        </div>
-
-        <div class="space-y-1.5">
-          <span class="block text-[11px] text-nexus-muted">系统指令（人设快捷切换）</span>
-          <div class="flex flex-wrap gap-1.5">
-            <button
-              v-for="p in ROLE_PRESETS"
-              :key="p.key"
-              type="button"
-              class="min-h-[34px] rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0 sm:px-2"
-              :class="
-                activePresetKey === p.key
-                  ? 'border-sky-500/55 bg-sky-500/15 text-sky-600 dark:text-sky-300'
-                  : 'border-nexus-border bg-nexus-elevated text-nexus-text hover:border-sky-500/40'
-              "
-              @click="systemPrompt = p.prompt"
-            >
-              {{ p.label }}
-            </button>
-          </div>
-          <textarea
-            v-model="systemPrompt"
-            rows="2"
-            placeholder="选填：自定义系统角色指令..."
-            class="nexus-input resize-none py-1.5"
-          />
-        </div>
-
-        <div class="space-y-1.5 border-t border-nexus-border pt-2.5">
-          <span class="block text-[11px] text-nexus-muted">小白快捷测通提示词</span>
-          <button
-            v-for="qp in QUICK_PROMPTS.slice(0, 3)"
-            :key="qp.label"
-            type="button"
-            :disabled="streaming"
-            class="block w-full rounded-xl border border-nexus-border bg-nexus-elevated px-2.5 py-2 text-left transition hover:border-sky-500/40 disabled:opacity-50"
-            @click="void sendMessage(qp.text)"
-          >
-            <div class="font-medium text-sky-600 dark:text-sky-400">{{ qp.label }} →</div>
-            <div class="mt-0.5 line-clamp-1 text-[11px] text-nexus-muted">{{ qp.text }}</div>
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 右侧流式对话气泡区（手机端首屏直接入屏、桌面端动态锁高确保「发送」按钮 100% 露出） -->
-    <div class="nexus-card relative order-2 flex h-[calc(100dvh-290px)] min-h-[380px] flex-col rounded-2xl sm:h-[480px] lg:order-2 lg:col-span-8 lg:h-[calc(100dvh-195px)] lg:min-h-[340px] lg:max-h-[640px]">
+    <div class="nexus-card relative flex h-[calc(100dvh-424px)] min-h-[350px] min-w-0 flex-col sm:h-[480px] lg:h-[calc(100dvh-278px)] lg:min-h-[380px] lg:max-h-[680px]">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border px-4 py-2 text-xs">
         <div class="flex min-w-0 items-center gap-2">
-          <span class="truncate font-mono font-semibold text-nexus-text">{{ model || "未选择对话模型" }}</span>
+          <span class="truncate text-sm font-semibold text-nexus-text">{{ model || "未选择对话模型" }}</span>
           <span
             v-if="messages.length > 0 || contextStats.chars > 0"
             :title="`启发式上下文估算（共 ${contextStats.chars} 字），仅供参考，助您预判是否接近上下文窗口上限`"
@@ -945,7 +429,7 @@ onBeforeUnmount(() => {
             {{ contextStats.turns }} 轮 · 约 {{ contextStats.tokenLabel }} 词元
           </span>
         </div>
-        <div class="flex shrink-0 items-center gap-1.5">
+        <div class="flex shrink-0 items-center gap-1 max-sm:[&_button]:min-h-11 max-sm:[&_button]:min-w-11 max-sm:[&_button]:justify-center">
           <button
             type="button"
             :disabled="messages.length === 0"
@@ -959,8 +443,8 @@ onBeforeUnmount(() => {
             @click="void copyAllMarkdown()"
           >
             <Check v-if="copiedAll" class="h-3 w-3 text-emerald-500" />
-            <ClipboardCopy v-else class="h-3 w-3 text-sky-500" />
-            {{ copiedAll ? "已复制" : "复制全文" }}
+            <ClipboardCopy v-else class="h-4 w-4 text-nexus-accent" />
+            <span class="max-sm:sr-only">{{ copiedAll ? "已复制" : "复制全文" }}</span>
           </button>
           <button
             type="button"
@@ -968,8 +452,8 @@ onBeforeUnmount(() => {
             class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2 py-1 text-[11px] text-nexus-muted hover:border-sky-500/40 hover:text-nexus-text disabled:opacity-40"
             @click="exportMarkdown"
           >
-            <Download class="h-3 w-3 text-sky-500" />
-            导出记录
+            <Download class="h-4 w-4 text-nexus-accent" />
+            <span class="max-sm:sr-only">导出记录</span>
           </button>
           <button
             type="button"
@@ -978,42 +462,38 @@ onBeforeUnmount(() => {
             @click="clearConfirmOpen = true"
           >
             <Trash2 class="h-3.5 w-3.5" />
-            清空
+            <span class="max-sm:sr-only">清空</span>
           </button>
         </div>
       </div>
 
       <div
         ref="listEl"
-        class="relative min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5 text-xs"
+        class="relative min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2 text-sm sm:p-4"
         @scroll="handleListScroll"
       >
-        <!-- 旗舰对话空态：自适应竖直居中，125% 矮屏滚动不裁顶 -->
-        <div v-if="messages.length === 0" class="my-auto flex min-h-full flex-col items-center justify-center py-3 text-center">
-          <div class="flex h-10 w-10 items-center justify-center rounded-2xl border border-sky-500/30 bg-sky-500/10">
-            <Sparkles class="h-5 w-5 text-sky-500" />
+        <div v-if="messages.length === 0" class="flex min-h-full flex-col items-center justify-center gap-3 text-center sm:gap-4">
+          <ModelMark kind="chat" class="hidden h-12 w-12 sm:block" />
+          <div>
+            <p class="text-sm font-semibold text-nexus-text sm:text-lg">开始一次对话</p>
+            <p class="mt-1 text-xs text-nexus-muted">点击示例直接发送，或在下方输入问题</p>
           </div>
-          <p class="mt-2 text-sm font-semibold text-nexus-text">星穹统一大模型实时流式试验场</p>
-          <p class="mt-0.5 text-[11px] text-nexus-muted">
-            点击下方示范卡片一键直发测试，或在底部输入任意问题
-          </p>
-          <div class="mt-4 grid w-full max-w-xl grid-cols-1 gap-2 text-left sm:grid-cols-2">
+          <div class="grid w-full max-w-xl grid-cols-2 gap-2 sm:gap-3">
             <button
               v-for="qp in QUICK_PROMPTS"
               :key="qp.label"
               type="button"
               :disabled="streaming"
-              class="group rounded-xl border border-nexus-border bg-nexus-elevated/70 p-2.5 shadow-sm transition hover:-translate-y-0.5 hover:border-sky-500/45 hover:bg-nexus-elevated disabled:opacity-50"
+              :title="qp.text"
+              class="group flex min-h-11 min-w-0 items-center gap-2 rounded-lg border border-nexus-border bg-nexus-elevated/35 px-2 py-2 text-left hover:border-nexus-accent/40 hover:bg-nexus-accent-soft disabled:opacity-50 sm:gap-3 sm:p-3"
               @click="void sendMessage(qp.text)"
             >
-              <div class="flex items-center justify-between gap-1 text-xs font-semibold text-nexus-text group-hover:text-sky-600 dark:group-hover:text-sky-400">
-                <span class="inline-flex items-center gap-1.5">
-                  <span class="h-1.5 w-1.5 rounded-full bg-sky-500/80 transition group-hover:scale-125" aria-hidden="true" />
-                  {{ qp.label }}
-                </span>
-                <span class="text-[10px] text-sky-500">直发 →</span>
-              </div>
-              <p class="mt-0.5 line-clamp-1 text-[11px] text-nexus-muted">{{ qp.desc }}</p>
+              <component :is="qp.icon" aria-hidden="true" class="h-4 w-4 shrink-0 text-nexus-accent sm:h-5 sm:w-5" />
+              <span class="min-w-0 flex-1">
+                <span class="block text-xs font-semibold text-nexus-text group-hover:text-nexus-accent sm:text-sm">{{ qp.label }}</span>
+                <span class="mt-1 hidden text-xs text-nexus-muted sm:block">{{ qp.desc }}</span>
+              </span>
+              <ArrowUpRight class="h-3.5 w-3.5 shrink-0 text-nexus-muted group-hover:text-nexus-accent" />
             </button>
           </div>
         </div>
@@ -1028,8 +508,8 @@ onBeforeUnmount(() => {
             class="max-w-[90%] space-y-2 rounded-2xl px-3.5 py-2.5"
             :class="
               msg.role === 'user'
-                ? 'bg-gradient-to-br from-sky-600 to-indigo-600 text-white shadow-sm'
-                : 'border border-nexus-border bg-nexus-elevated text-nexus-text shadow-sm'
+                ? 'bg-blue-700 text-white'
+                : 'bg-nexus-elevated/70 text-nexus-text'
             "
           >
             <!-- 助手回复所属模型微徽章（多轮切换对比模型时归属清晰） -->
@@ -1249,8 +729,8 @@ onBeforeUnmount(() => {
             ref="inputEl"
             v-model="inputText"
             rows="2"
-            placeholder="输入测试消息，回车发送 · Shift+回车换行 · 生成中按 Esc 中止 · Alt+I 秒聚此处..."
-            class="nexus-input flex-1 resize-none bg-nexus-bg"
+            placeholder="输入测试消息…" aria-label="输入测试消息"
+            class="nexus-input min-w-0 flex-1 resize-none text-sm"
             @keydown.enter="handleEnter"
           />
           <button
@@ -1266,16 +746,16 @@ onBeforeUnmount(() => {
             v-else
             type="button"
             :disabled="!inputText.trim()"
-            class="nexus-btn-primary shrink-0 px-4 py-2.5"
+            class="nexus-btn-primary min-h-11 shrink-0 px-4"
             @click="void sendMessage()"
           >
             <Send class="h-3.5 w-3.5" />
             发送
           </button>
         </div>
-        <div class="flex items-center justify-between px-0.5 text-[10px] text-nexus-muted">
-          <span>Enter 发送 · Shift+Enter 换行</span>
-          <span class="font-mono tabular-nums">已输入 {{ inputCharCount }} 字</span>
+        <div class="flex flex-wrap items-center justify-between px-0.5 text-[11px] text-nexus-muted">
+          <span>Enter 发送 · Shift+Enter 换行<span class="hidden sm:inline"> · Esc 停止 · Alt+I 聚焦</span></span>
+          <span class="num-tabular">已输入 {{ inputCharCount }} 字</span>
         </div>
       </div>
     </div>

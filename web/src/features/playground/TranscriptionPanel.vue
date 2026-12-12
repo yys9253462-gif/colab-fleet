@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ModelMark from "../recipes/ModelMark.vue";
 // 语音识别转写试验场面板（统一紧凑字号、支持拖拽上传、本地音频试听条、实时耗时取消与一键复制转写文本）
 import { onBeforeUnmount, ref, watch } from "vue";
 import { FileAudio2, KeyRound, Mic, RefreshCw, Rocket, Square, UploadCloud, X } from "lucide-vue-next";
@@ -232,9 +233,9 @@ onBeforeUnmount(() => {
 <template>
   <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
     <!-- 左：音频文件拖拽投放与语言参数 -->
-    <div class="nexus-card space-y-4 rounded-2xl p-4 text-xs lg:col-span-5">
+    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="font-semibold text-nexus-text">上传录音文件（最大 32 MiB）</span>
+        <span class="text-sm font-semibold text-nexus-text">上传录音文件（最大 32 MiB）</span>
         <span class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
           自动语种检测
         </span>
@@ -345,25 +346,20 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右：双主题自适应转写文稿舞台（云瓷柔和青翠画布 + 黑曜石暗幕，彻底告别亮色黑洞与结果跳闪） -->
-    <div class="nexus-card flex flex-col rounded-2xl p-4 text-xs lg:col-span-7">
+    <div class="nexus-card flex min-w-0 flex-col p-4 text-xs lg:col-span-7">
       <div
         v-if="text === null"
-        class="flex h-full min-h-[300px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-gradient-to-b from-slate-50 via-white to-teal-50/45 px-6 text-center text-slate-600 shadow-inner dark:border-slate-800/80 dark:from-slate-950 dark:via-slate-900/95 dark:to-slate-950 dark:text-slate-400"
+        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
       >
-        <div
-          class="flex h-12 w-12 items-center justify-center rounded-2xl border border-teal-500/30 bg-teal-500/12 shadow-sm"
-          :class="loading ? 'animate-pulse ring-4 ring-teal-500/20' : ''"
-        >
-          <Mic class="h-6 w-6 text-teal-600 dark:text-teal-400" />
-        </div>
-        <p class="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-100">
-          {{ loading ? "声学识别引擎正在转写音频" : "等待语音转写文稿" }}
+        <ModelMark kind="transcription" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <p class="mt-3 text-base font-semibold text-nexus-text">
+          {{ loading ? "正在转写音频" : "等待语音转写文稿" }}
         </p>
-        <p class="mt-1 max-w-xs text-slate-500 dark:text-slate-400">
+        <p class="mt-1.5 max-w-xs leading-relaxed text-nexus-muted">
           {{
             loading
-              ? "正在上传并解析音频波形与语义断句，识别完成后将完整呈现于此"
-              : "上传录音并点击开始转写，识别结果将完整呈现于此并支持一键复制"
+              ? "转写完成后会自动显示全文。"
+              : "上传录音并开始转写后，可在这里查看和复制全文。"
           }}
         </p>
         <div

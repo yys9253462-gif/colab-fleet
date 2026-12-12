@@ -1,23 +1,17 @@
 <script setup lang="ts">
+import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 统一网关密钥企业级细粒度策略治理抽屉（新建/在线编辑、有效期与临期倒计时、模型白名单多选、MCP 读写分级与 24 小时用量统计）
-import { computed, reactive, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   Activity,
-  CalendarClock,
-  ChevronDown,
-  ChevronUp,
   Edit3,
   KeyRound,
-  Layers,
-  Plus,
   Power,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
-  ShieldCheck,
-  Trash2,
-  X
+  Trash2
 } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
@@ -28,30 +22,12 @@ import StatusBadge from "@/shared/components/StatusBadge.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import GatewayRequestsTab from "./GatewayRequestsTab.vue";
-import {
-  computeExpiryIso,
-  EXPIRY_PRESETS,
-  normalizeAllowedModels,
-  resolveKeyLifecycle,
-  SCOPE_SCENARIO_PRESETS,
-  scopeShortLabel,
-  STANDARD_SCOPES,
-  toggleScopeWithMcpRule,
-  toLocalDatetimeInput,
-  type ExpiryPreset,
-  type PolicyGatewayKeyLike
-} from "./gatewayKeyPolicy";
+import GatewayKeyPolicyForm from "./GatewayKeyPolicyForm.vue";
+import { useGatewayKeyEditor, type PolicyGatewayKey } from "./useGatewayKeyEditor";
+import { normalizeAllowedModels, resolveKeyLifecycle, scopeShortLabel, type PolicyGatewayKeyLike } from "./gatewayKeyPolicy";
 
-type GatewayKey = components["schemas"]["GatewayKey"];
 type GatewayKeyCreateResult = components["schemas"]["GatewayKeyCreateResult"];
 type GatewayUsageStats = components["schemas"]["GatewayUsageStats"];
-type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
-
-type PolicyGatewayKey = GatewayKey & {
-  allowed_models?: string[] | null;
-  expires_at?: string | null;
-  is_expired?: boolean;
-};
 
 interface StatusBreakdownResponse {
   total_requests: number;
@@ -87,22 +63,6 @@ const ui = useUiStore();
 const queryClient = useQueryClient();
 
 const drawerTab = ref<"keys" | "requests">("keys");
-const policyFormExpanded = ref(true);
-const editingKey = ref<PolicyGatewayKey | null>(null);
-const formError = ref("");
-const customModelInput = ref("");
-
-const form = reactive({
-  name: "",
-  rate_limit_rpm: 60,
-  scopes: ["chat", "messages", "images", "videos", "audio", "embeddings", "mcp_read"] as string[],
-  expiryPreset: "never" as ExpiryPreset,
-  customExpiryLocal: "",
-  restrictModels: false,
-  allowedModels: [] as string[]
-});
-
-const latestIssuedKey = ref<GatewayKeyCreateResult | null>(null);
 const deleteTarget = ref<PolicyGatewayKey | null>(null);
 const rotateTarget = ref<PolicyGatewayKey | null>(null);
 const cleanDisabledOpen = ref(false);
@@ -115,8 +75,7 @@ const keysQuery = useQuery({
 });
 
 const deploymentsQuery = useQuery({
-  queryKey: ["recipe-deployments"],
-  queryFn: () => apiFetch<{ items: RecipeDeploymentOut[] | null; total: number }>("/api/recipes/deployments"),
+  ...deploymentListQuery(),
   enabled: computed(() => props.open)
 });
 
@@ -157,98 +116,8 @@ const onlineModelChoices = computed<string[]>(() => {
   return normalizeAllowedModels(list);
 });
 
-const isEditMode = computed(() => Boolean(editingKey.value));
-const hasScopeSelected = computed(() => form.scopes.length > 0);
-const hasMcpRead = computed(() => form.scopes.includes("mcp_read"));
-const hasMcpFull = computed(() => form.scopes.includes("mcp"));
-
-const expiryPreviewText = computed(() => {
-  if (form.expiryPreset === "never") return "长期有效（永不过期）";
-  const iso = computeExpiryIso(form.expiryPreset, form.customExpiryLocal);
-  if (!iso) return "请选择晚于当前时刻的有效到期时间";
-  return `将于 ${formatShortTime(iso)} 自动失效`;
-});
-
-// 已有 >= 2 把密钥且刚打开抽屉时默认折叠新建区，释放首屏空间给密钥治理列表
-watch(
-  () => [props.open, keys.value.length] as const,
-  ([isOpen, count], prev) => {
-    if (isOpen && (!prev || !prev[0])) {
-      editingKey.value = null;
-      formError.value = "";
-      policyFormExpanded.value = count < 2;
-    }
-  },
-  { immediate: true }
-);
-
-function resetCreateForm(): void {
-  editingKey.value = null;
-  form.name = "";
-  form.rate_limit_rpm = 60;
-  form.scopes = ["chat", "messages", "images", "videos", "audio", "embeddings", "mcp_read"];
-  form.expiryPreset = "never";
-  form.customExpiryLocal = "";
-  form.restrictModels = false;
-  form.allowedModels = [];
-  customModelInput.value = "";
-  formError.value = "";
-}
-
-function startEditKey(k: PolicyGatewayKey): void {
-  editingKey.value = k;
-  policyFormExpanded.value = true;
-  formError.value = "";
-  form.name = k.name;
-  form.rate_limit_rpm = k.rate_limit_rpm || 60;
-  form.scopes = Array.isArray(k.scopes) && k.scopes.length > 0 ? [...k.scopes] : ["chat"];
-  if (k.expires_at) {
-    form.expiryPreset = "custom";
-    form.customExpiryLocal = toLocalDatetimeInput(k.expires_at);
-  } else {
-    form.expiryPreset = "never";
-    form.customExpiryLocal = "";
-  }
-  const existingModels = normalizeAllowedModels(k.allowed_models || []);
-  form.restrictModels = existingModels.length > 0;
-  form.allowedModels = existingModels;
-  customModelInput.value = "";
-}
-
-function cancelEdit(): void {
-  resetCreateForm();
-  if (keys.value.length >= 2) {
-    policyFormExpanded.value = false;
-  }
-}
-
-function toggleScope(val: string): void {
-  formError.value = "";
-  form.scopes = toggleScopeWithMcpRule(form.scopes, val);
-}
-
-function applyScopePreset(scopes: readonly string[]): void {
-  formError.value = "";
-  form.scopes = [...scopes];
-}
-
-function toggleAllowedModel(model: string): void {
-  const clean = model.trim();
-  if (!clean) return;
-  if (form.allowedModels.some((m) => m.toLowerCase() === clean.toLowerCase())) {
-    form.allowedModels = form.allowedModels.filter((m) => m.toLowerCase() !== clean.toLowerCase());
-  } else {
-    form.allowedModels = normalizeAllowedModels([...form.allowedModels, clean]);
-  }
-}
-
-function addCustomAllowedModel(): void {
-  const raw = customModelInput.value.trim();
-  if (!raw) return;
-  const parts = raw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
-  form.allowedModels = normalizeAllowedModels([...form.allowedModels, ...parts]);
-  customModelInput.value = "";
-}
+const editor = useGatewayKeyEditor(() => props.open, () => keys.value.length);
+const { editingKey, latestIssuedKey, policyFormExpanded, startEditKey, resetCreateForm } = editor;
 
 const successRate = computed(() => {
   if (!stats.value || stats.value.total_requests <= 0) return "--";
@@ -266,96 +135,6 @@ const statusSegments = computed(() => {
     { key: "5xx", label: "5xx 失败", count: b.status_5xx + b.status_other, pct: ((b.status_5xx + b.status_other) / total) * 100, cls: "bg-rose-500" }
   ].filter((s) => s.count > 0);
 });
-
-const createMutation = useMutation({
-  mutationFn: (payload: {
-    name: string;
-    rate_limit_rpm: number;
-    scopes: string[];
-    expires_at?: string;
-    allowed_models?: string[];
-  }) =>
-    apiFetch<GatewayKeyCreateResult>("/api/gateway/keys", {
-      method: "POST",
-      body: payload
-    }),
-  onSuccess: (res) => {
-    latestIssuedKey.value = res;
-    resetCreateForm();
-    policyFormExpanded.value = true;
-    ui.notify("success", `新网关密钥「${res.key.name}」已签发`, "明文仅本次可见，请立即复制或填入试验场");
-    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
-  },
-  onError: (err) => {
-    formError.value = err instanceof Error ? err.message : "签发密钥失败";
-  }
-});
-
-const patchPolicyMutation = useMutation({
-  mutationFn: (payload: {
-    id: string;
-    body: {
-      name: string;
-      rate_limit_rpm: number;
-      scopes: string[];
-      expires_at: string;
-      allowed_models: string[];
-    };
-  }) =>
-    apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(payload.id)}`, {
-      method: "PATCH",
-      body: payload.body
-    }),
-  onSuccess: (updated) => {
-    ui.notify("success", `密钥「${updated.name}」策略已热更新`, "新权限与限速已实时生效，无需更换密钥明文");
-    cancelEdit();
-    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
-  },
-  onError: (err) => {
-    formError.value = err instanceof Error ? err.message : "保存密钥策略失败";
-  }
-});
-
-function handlePolicySubmit(): void {
-  formError.value = "";
-  if (form.scopes.length === 0) {
-    formError.value = "请至少勾选 1 项授权作用域（禁止空作用域提交）";
-    return;
-  }
-  const cleanModels = form.restrictModels ? normalizeAllowedModels(form.allowedModels) : [];
-  if (form.restrictModels && cleanModels.length === 0) {
-    formError.value = "已启用模型白名单模式，请至少选择或输入 1 款允许调用的模型，或切回「不限模型」";
-    return;
-  }
-  const expiresIso = computeExpiryIso(form.expiryPreset, form.customExpiryLocal);
-  if (expiresIso === null) {
-    formError.value = "自定义过期时间无效或早于当前时刻，请重新选择";
-    return;
-  }
-  const cleanName = form.name.trim() || "试验场与外部客户端密钥";
-  const rpm = Math.max(1, Math.min(10000, Math.round(Number(form.rate_limit_rpm) || 60)));
-
-  if (editingKey.value) {
-    patchPolicyMutation.mutate({
-      id: editingKey.value.id,
-      body: {
-        name: cleanName,
-        rate_limit_rpm: rpm,
-        scopes: [...form.scopes],
-        expires_at: expiresIso,
-        allowed_models: cleanModels
-      }
-    });
-  } else {
-    createMutation.mutate({
-      name: cleanName,
-      rate_limit_rpm: rpm,
-      scopes: [...form.scopes],
-      ...(expiresIso ? { expires_at: expiresIso } : {}),
-      ...(cleanModels.length > 0 ? { allowed_models: cleanModels } : {})
-    });
-  }
-}
 
 const quickRenewMutation = useMutation({
   mutationFn: (k: PolicyGatewayKey) => {
@@ -631,346 +410,11 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
           </div>
         </div>
 
-        <!-- 新建 / 在线编辑统一策略面板（多密钥时可折叠释放首屏空间） -->
-        <div
-          class="rounded-xl border transition"
-          :class="
-            isEditMode
-              ? 'border-sky-500/50 bg-sky-500/5'
-              : 'border-nexus-border bg-nexus-elevated'
-          "
-        >
-          <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-            <div class="flex items-center gap-2 font-semibold text-nexus-text">
-              <Edit3 v-if="isEditMode" class="h-3.5 w-3.5 text-sky-500" />
-              <Plus v-else class="h-3.5 w-3.5 text-sky-500" />
-              <span>{{ isEditMode ? `正在编辑密钥策略 · ${editingKey?.name}` : "签发新统一网关接口密钥" }}</span>
-              <span
-                v-if="isEditMode && editingKey"
-                class="max-w-[260px] truncate rounded bg-nexus-surface px-1.5 py-0.5 font-mono text-[10px] font-normal text-nexus-muted tabular-nums"
-                :title="editingKey.raw_key || editingKey.key_prefix"
-              >
-                {{ editingKey.raw_key || editingKey.key_prefix }}
-              </span>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <button
-                v-if="isEditMode"
-                type="button"
-                class="nexus-btn-secondary min-h-[34px] px-2.5 py-1 text-[11px] sm:min-h-0"
-                @click="cancelEdit"
-              >
-                取消编辑
-              </button>
-              <button
-                v-else
-                type="button"
-                class="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-nexus-text hover:border-sky-500/40 sm:min-h-0"
-                @click="policyFormExpanded = !policyFormExpanded"
-              >
-                <ChevronUp v-if="policyFormExpanded" class="h-3.5 w-3.5" />
-                <ChevronDown v-else class="h-3.5 w-3.5" />
-                {{ policyFormExpanded ? "收起签发面板" : "展开签发新密钥" }}
-              </button>
-            </div>
-          </div>
-
-          <form
-            v-if="policyFormExpanded"
-            class="space-y-3.5 border-t border-nexus-border/70 px-3.5 py-3.5 sm:px-4"
-            @submit.prevent="handlePolicySubmit"
-          >
-            <!-- 第一步：基本名称与每分钟限速（主提交按钮自然置于策略区正下方，告别手机端填完折返上滑） -->
-            <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
-              <label class="space-y-1 sm:col-span-7">
-                <span class="text-[11px] text-nexus-muted">密钥备注名称</span>
-                <input
-                  v-model="form.name"
-                  type="text"
-                  maxlength="80"
-                  placeholder="如 Cherry Studio 主力密钥"
-                  class="nexus-input bg-nexus-surface"
-                />
-              </label>
-              <label class="space-y-1 sm:col-span-5">
-                <span class="text-[11px] text-nexus-muted">每分钟限速上限</span>
-                <div class="relative flex items-center">
-                  <input
-                    v-model.number="form.rate_limit_rpm"
-                    type="number"
-                    min="1"
-                    max="10000"
-                    aria-label="每分钟限速上限（次/分）"
-                    class="nexus-input bg-nexus-surface pr-14 font-mono tabular-nums"
-                  />
-                  <span class="pointer-events-none absolute right-3 text-[11px] font-medium text-nexus-muted">次/分</span>
-                </div>
-              </label>
-            </div>
-
-            <!-- 第二步：授权作用域与智能体读写分权 -->
-            <div class="space-y-2 rounded-xl border border-nexus-border/80 bg-nexus-surface/65 p-3">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-medium text-nexus-text">授权作用域（至少选 1 项）</span>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="text-[10px] text-nexus-muted">场景快选：</span>
-                  <button
-                    v-for="preset in SCOPE_SCENARIO_PRESETS"
-                    :key="preset.key"
-                    type="button"
-                    :title="preset.hint"
-                    class="inline-flex min-h-[32px] items-center rounded-md border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-muted transition hover:border-sky-500/45 hover:text-sky-600 dark:hover:text-sky-300 sm:min-h-[28px] sm:px-2 sm:py-0.5 sm:text-[10px]"
-                    @click="applyScopePreset(preset.scopes)"
-                  >
-                    {{ preset.label }}
-                  </button>
-                </div>
-              </div>
-
-              <div class="flex flex-wrap items-center gap-1.5">
-                <button
-                  v-for="sc in STANDARD_SCOPES"
-                  :key="sc.value"
-                  type="button"
-                  class="min-h-[36px] rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-[30px]"
-                  :class="
-                    form.scopes.includes(sc.value)
-                      ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                      : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-                  "
-                  @click="toggleScope(sc.value)"
-                >
-                  {{ sc.label }}
-                </button>
-
-                <span class="mx-0.5 hidden h-4 w-px bg-nexus-border sm:inline-block" aria-hidden="true" />
-
-                <!-- MCP 智能体读写分权互斥双胶囊 -->
-                <button
-                  type="button"
-                  title="允许调用 6 项只读查询工具（概览/账号/节点/模型/配方/账单），禁止远端执行与释放显卡"
-                  class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-[30px]"
-                  :class="
-                    hasMcpRead
-                      ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-                  "
-                  @click="toggleScope('mcp_read')"
-                >
-                  <ShieldCheck class="h-3 w-3" />
-                  智能体只读（推荐）
-                </button>
-                <button
-                  type="button"
-                  title="开放全部 11 项智能体工具，包含远端代码执行、抢卡、部署与释放节点，请谨慎授予"
-                  class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-[30px]"
-                  :class="
-                    hasMcpFull
-                      ? 'border-amber-500/65 bg-amber-500/15 text-amber-800 dark:text-amber-300'
-                      : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-                  "
-                  @click="toggleScope('mcp')"
-                >
-                  <ShieldAlert class="h-3 w-3" />
-                  智能体全权（含执行/停卡）
-                </button>
-              </div>
-              <p v-if="!hasScopeSelected" class="text-[11px] font-medium text-rose-600 dark:text-rose-400">
-                请至少勾选 1 项授权作用域；系统已禁止空选默认全开以防误授权。
-              </p>
-            </div>
-
-            <!-- 第三步：有效期与模型白名单双栏治理 -->
-            <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              <!-- 有效期设置 -->
-              <div class="space-y-2 rounded-xl border border-nexus-border/80 bg-nexus-surface/65 p-3">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="inline-flex items-center gap-1 font-medium text-nexus-text">
-                    <CalendarClock class="h-3.5 w-3.5 text-sky-500" />
-                    有效期策略
-                  </span>
-                  <span class="font-mono text-[10px] text-nexus-muted tabular-nums">{{ expiryPreviewText }}</span>
-                </div>
-                <div class="flex flex-wrap gap-1.5">
-                  <button
-                    v-for="ep in EXPIRY_PRESETS"
-                    :key="ep.key"
-                    type="button"
-                    :title="ep.hint"
-                    class="min-h-[36px] rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-[30px] sm:px-2"
-                    :class="
-                      form.expiryPreset === ep.key
-                        ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                        : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-                    "
-                    @click="form.expiryPreset = ep.key"
-                  >
-                    {{ ep.label }}
-                  </button>
-                </div>
-                <input
-                  v-if="form.expiryPreset === 'custom'"
-                  v-model="form.customExpiryLocal"
-                  type="datetime-local"
-                  aria-label="自定义密钥到期时间"
-                  class="nexus-input bg-nexus-surface py-1.5 font-mono text-[11px] tabular-nums"
-                />
-              </div>
-
-              <!-- 模型白名单限制 -->
-              <div class="space-y-2 rounded-xl border border-nexus-border/80 bg-nexus-surface/65 p-3">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="inline-flex items-center gap-1 font-medium text-nexus-text">
-                    <Layers class="h-3.5 w-3.5 text-indigo-500" />
-                    模型调用白名单
-                  </span>
-                  <div class="inline-flex rounded-lg border border-nexus-border bg-nexus-elevated p-0.5 text-[11px] sm:text-[10px]">
-                    <button
-                      type="button"
-                      class="min-h-[32px] rounded-md px-2.5 py-1 font-medium transition sm:min-h-[26px] sm:px-2 sm:py-0.5"
-                      :class="!form.restrictModels ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted'"
-                      @click="form.restrictModels = false"
-                    >
-                      不限模型
-                    </button>
-                    <button
-                      type="button"
-                      class="min-h-[32px] rounded-md px-2.5 py-1 font-medium transition sm:min-h-[26px] sm:px-2 sm:py-0.5"
-                      :class="form.restrictModels ? 'bg-nexus-surface text-indigo-600 shadow-sm dark:text-indigo-400' : 'text-nexus-muted'"
-                      @click="form.restrictModels = true"
-                    >
-                      仅限指定模型
-                    </button>
-                  </div>
-                </div>
-
-                <div v-if="!form.restrictModels" class="text-[11px] text-nexus-muted">
-                  当前允许访问授权作用域内的全部在线模型；切至「仅限指定模型」可锁定单模型或指定模型组。
-                </div>
-                <div v-else class="space-y-2">
-                  <div v-if="onlineModelChoices.length > 0" class="flex flex-wrap gap-1.5">
-                    <button
-                      v-for="m in onlineModelChoices"
-                      :key="m"
-                      type="button"
-                      class="min-h-[32px] max-w-full truncate rounded-md border px-2.5 py-1 font-mono text-[11px] transition sm:min-h-[28px] sm:px-2 sm:py-0.5 sm:text-[10px]"
-                      :class="
-                        form.allowedModels.some((x) => x.toLowerCase() === m.toLowerCase())
-                          ? 'border-indigo-500/60 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
-                          : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-                      "
-                      :title="m"
-                      @click="toggleAllowedModel(m)"
-                    >
-                      {{ m }}
-                    </button>
-                  </div>
-                  <div class="flex gap-1.5">
-                    <input
-                      v-model="customModelInput"
-                      type="text"
-                      placeholder="输入模型标识后回车添加（逗号分隔多项）..."
-                      class="nexus-input flex-1 bg-nexus-surface py-1.5 font-mono text-[11px]"
-                      @keydown.enter="(ev: KeyboardEvent) => { if (ev.isComposing || ev.keyCode === 229) return; ev.preventDefault(); addCustomAllowedModel(); }"
-                    />
-                    <button
-                      type="button"
-                      class="nexus-btn-secondary min-h-[36px] shrink-0 px-3 py-1 text-[11px] sm:min-h-0 sm:px-2.5"
-                      @click="addCustomAllowedModel"
-                    >
-                      添加
-                    </button>
-                  </div>
-                  <div v-if="form.allowedModels.length > 0" class="flex flex-wrap gap-1.5">
-                    <span
-                      v-for="m in form.allowedModels"
-                      :key="m"
-                      class="inline-flex max-w-full items-center gap-1 rounded-full border border-indigo-500/40 bg-indigo-500/12 px-2.5 py-1 font-mono text-[10px] text-indigo-700 dark:text-indigo-300 sm:px-2 sm:py-0.5"
-                    >
-                      <span class="truncate">{{ m }}</span>
-                      <button
-                        type="button"
-                        aria-label="移除白名单模型"
-                        class="inline-flex h-5 w-5 items-center justify-center rounded-full hover:bg-rose-500/15 hover:text-rose-500"
-                        @click="toggleAllowedModel(m)"
-                      >
-                        <X class="h-3 w-3" />
-                      </button>
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div
-              v-if="formError"
-              class="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300"
-            >
-              {{ formError }}
-            </div>
-
-            <!-- 第四步：自然顺手的主提交操作栏（填完策略后直接位于底部点击，手机端彻底告别上滑折返） -->
-            <div class="flex flex-col-reverse gap-2 border-t border-nexus-border/70 pt-3 sm:flex-row sm:items-center sm:justify-between">
-              <span class="text-[11px] text-nexus-muted">
-                {{
-                  isEditMode
-                    ? "保存后立即热生效，不影响已绑定的外部客户端密钥明文。"
-                    : "服务端仅存储不可逆哈希；签发后的明文仅在下方展示一次。"
-                }}
-              </span>
-              <div class="flex items-center gap-2">
-                <button
-                  v-if="isEditMode"
-                  type="button"
-                  class="nexus-btn-secondary min-h-[40px] flex-1 sm:min-h-[36px] sm:flex-none"
-                  @click="cancelEdit"
-                >
-                  取消编辑
-                </button>
-                <button
-                  type="submit"
-                  :disabled="!hasScopeSelected || createMutation.isPending.value || patchPolicyMutation.isPending.value"
-                  class="nexus-btn-primary min-h-[40px] w-full px-4 py-2 disabled:opacity-50 sm:min-h-[36px] sm:w-auto sm:min-w-[168px]"
-                >
-                  <ShieldCheck v-if="isEditMode" class="h-3.5 w-3.5" />
-                  <Plus v-else class="h-3.5 w-3.5" />
-                  {{
-                    isEditMode
-                      ? patchPolicyMutation.isPending.value
-                        ? "保存中..."
-                        : "保存策略热生效"
-                      : createMutation.isPending.value
-                      ? "签发中..."
-                      : "签发新密钥"
-                  }}
-                </button>
-              </div>
-            </div>
-
-            <!-- 一次性明文密钥回显卡 -->
-            <div
-              v-if="latestIssuedKey"
-              class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-200"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-semibold">新密钥明文（已安全加密存档，可在下方列表随时查看复制）</span>
-                <div class="flex items-center gap-1.5">
-                  <CopyButton :text="latestIssuedKey.raw_key" toast-target="新签网关密钥" size="xs" />
-                  <button
-                    type="button"
-                    class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                    @click="applyIssuedKey"
-                  >
-                    直接填入试验场使用
-                  </button>
-                </div>
-              </div>
-              <div class="break-all font-mono font-semibold text-nexus-text">
-                {{ latestIssuedKey.raw_key }}
-              </div>
-            </div>
-          </form>
-        </div>
+        <GatewayKeyPolicyForm
+          :editor="editor"
+          :online-model-choices="onlineModelChoices"
+          @apply-issued="applyIssuedKey"
+        />
 
         <!-- 按模型近 24 小时指标快览 -->
         <div v-if="modelMetrics.length > 0" class="overflow-x-auto rounded-xl border border-nexus-border">

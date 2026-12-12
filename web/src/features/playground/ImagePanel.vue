@@ -1,10 +1,10 @@
 <script setup lang="ts">
+import ModelMark from "../recipes/ModelMark.vue";
 // 图像生成试验场面板（Base64 自动转轻量 Blob URL 止漏、上限 16 张淘汰回收、分级排障补救、高清灯箱与可读下载命名）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import {
   Download,
-  Image as ImageIcon,
   KeyRound,
   Maximize2,
   RefreshCw,
@@ -339,9 +339,9 @@ onBeforeUnmount(() => {
 <template>
   <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
     <!-- 左侧绘图参数 -->
-    <div class="nexus-card space-y-4 rounded-2xl p-4 text-xs lg:col-span-5">
+    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
       <div class="flex items-center justify-between gap-2">
-        <span class="font-semibold text-nexus-text">画面尺寸与采样</span>
+        <span class="text-sm font-semibold text-nexus-text">画面尺寸与采样</span>
         <button
           v-if="hasOverride"
           type="button"
@@ -367,7 +367,7 @@ onBeforeUnmount(() => {
             :key="opt.value || 'auto'"
             type="button"
             class="rounded-xl border px-2.5 py-1.5 font-mono text-[11px] transition"
-            :class="size === opt.value ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+            :class="size === opt.value ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
             @click="size = opt.value"
           >
             {{ opt.label }}
@@ -384,7 +384,7 @@ onBeforeUnmount(() => {
               :key="String(st.v)"
               type="button"
               class="flex-1 rounded-lg border py-1.5 text-[11px] transition"
-              :class="steps === st.v ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+              :class="steps === st.v ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
               @click="steps = st.v"
             >
               {{ st.l }}
@@ -476,7 +476,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右侧双主题自适应影棚画廊（云瓷柔和画室 + 黑曜石深邃影棚 + 加载脉冲码表，上限 16 张自动回收内存） -->
-    <div class="nexus-card space-y-3 rounded-2xl p-4 text-xs lg:col-span-7">
+    <div class="nexus-card flex min-w-0 flex-col space-y-3 p-4 text-xs lg:col-span-7">
       <div v-if="gallery.length > 0" class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
         <span class="font-mono tabular-nums">本会话预览画廊（{{ gallery.length }} / {{ MAX_IMAGES }} 张，超限自动回收内存）</span>
         <button
@@ -491,22 +491,17 @@ onBeforeUnmount(() => {
 
       <div
         v-if="gallery.length === 0"
-        class="flex h-full min-h-[360px] flex-col items-center justify-center rounded-xl border border-slate-200/90 bg-gradient-to-b from-slate-50 via-white to-violet-50/45 px-6 text-center text-slate-600 shadow-inner dark:border-slate-800/80 dark:from-slate-950 dark:via-slate-900/95 dark:to-slate-950 dark:text-slate-400"
+        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
       >
-        <div
-          class="flex h-12 w-12 items-center justify-center rounded-2xl border border-violet-500/30 bg-violet-500/12 shadow-sm"
-          :class="loading ? 'animate-pulse ring-4 ring-violet-500/20' : ''"
-        >
-          <ImageIcon class="h-6 w-6 text-violet-600 dark:text-violet-400" />
-        </div>
-        <p class="mt-3 text-sm font-semibold text-slate-800 dark:text-slate-100">
-          {{ loading ? "视觉推理引擎正在绘制画面" : "等待图像生成结果" }}
+        <ModelMark kind="image" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <p class="mt-3 text-base font-semibold text-nexus-text">
+          {{ loading ? "正在生成图片" : "等待图像生成结果" }}
         </p>
-        <p class="mt-1 max-w-xs text-slate-500 dark:text-slate-400">
+        <p class="mt-1.5 max-w-xs leading-relaxed text-nexus-muted">
           {{
             loading
-              ? "已送达统一网关推理节点，高清成图渲染完成后将自动落入此画廊"
-              : "出图后将在此影棚画幅中展示高清预览，点击图片可灯箱放大并无损下载"
+              ? "图片生成后会自动显示在这里。"
+              : "输入画面描述并生成图片，点击结果可放大预览或下载。"
           }}
         </p>
         <div

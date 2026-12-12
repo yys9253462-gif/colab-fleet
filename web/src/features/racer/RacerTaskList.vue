@@ -100,22 +100,22 @@ function taskRounds(task: RacerTaskOut): number {
   <section class="nexus-card p-4 sm:p-5">
     <div class="mb-3.5 flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
-        <div class="flex h-7 w-7 items-center justify-center rounded-xl bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
+        <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
           <History class="h-3.5 w-3.5" />
         </div>
         <div>
-          <h3 class="text-sm font-semibold leading-tight text-nexus-text">近期竞速任务</h3>
-          <p class="text-[11px] text-nexus-muted">选择任务可回看该任务最近的日志</p>
+          <h3 class="text-base font-semibold text-nexus-text">近期竞速任务</h3>
+          <p class="text-xs text-nexus-muted">选择任务可回看该任务最近的日志</p>
         </div>
       </div>
       <div class="flex shrink-0 items-center gap-2">
-        <span class="num-tabular rounded-full border border-nexus-border bg-nexus-elevated px-2.5 py-0.5 text-[11px] text-nexus-muted">
+        <span class="num-tabular text-xs text-nexus-muted">
           共 {{ tasks.length }} 条
         </span>
         <button
           type="button"
           :disabled="clearing || finishedCount === 0"
-          class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] font-medium text-nexus-muted transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-45 dark:hover:text-rose-400"
+          class="inline-flex min-h-9 items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-nexus-muted enabled:hover:bg-rose-500/10 enabled:hover:text-rose-700 disabled:opacity-60 dark:enabled:hover:text-rose-300 max-sm:min-h-11"
           :title="finishedCount > 0 ? `一键清空 ${finishedCount} 条已结束的抢卡历史与实时事件流` : '暂无已结束的历史记录可清空'"
           @click="emit('clear-history')"
         >
@@ -128,7 +128,7 @@ function taskRounds(task: RacerTaskOut): number {
     <!-- 状态快筛胶囊（超过 3 条记录时出现，百条历史秒筛胜出/未中签） -->
     <div
       v-if="tasks.length >= 3"
-      class="mb-3 inline-flex max-w-full overflow-x-auto rounded-xl border border-nexus-border bg-nexus-elevated p-0.5 text-[11px]"
+      class="mb-3 grid grid-cols-2 gap-1 rounded-xl bg-nexus-elevated p-1 text-xs sm:flex sm:w-fit sm:flex-wrap"
     >
       <button
         v-for="tab in ([
@@ -139,10 +139,11 @@ function taskRounds(task: RacerTaskOut): number {
         ] as const)"
         :key="tab.k"
         type="button"
-        class="shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 font-medium transition"
+        :aria-pressed="statusFilter === tab.k"
+        class="min-h-11 rounded-lg px-2.5 py-1 font-medium transition-colors sm:min-h-8"
         :class="
           statusFilter === tab.k
-            ? 'bg-nexus-surface text-nexus-text shadow-sm'
+            ? 'bg-nexus-surface text-nexus-accent shadow-sm'
             : 'text-nexus-muted hover:text-nexus-text'
         "
         @click="statusFilter = tab.k; expandedAll = false"
@@ -173,15 +174,15 @@ function taskRounds(task: RacerTaskOut): number {
       @primary="statusFilter = 'all'"
     />
 
-    <div v-else class="space-y-2.5">
+    <div v-else class="divide-y divide-nexus-border">
       <div
         v-for="task in visibleTasks"
         :key="task.id"
-        class="group relative flex cursor-pointer flex-wrap items-center justify-between gap-3 overflow-hidden rounded-xl border py-3 pl-4 pr-3.5 text-xs transition-all"
+        class="group relative flex cursor-pointer flex-wrap items-center justify-between gap-3 rounded-lg py-3 pl-4 pr-2 text-xs transition-colors"
         :class="
           selectedTaskId === task.id
-            ? 'border-blue-500/50 bg-blue-500/8 shadow-sm'
-            : 'border-nexus-border bg-nexus-elevated/65 hover:border-blue-500/35 hover:bg-nexus-elevated'
+            ? 'bg-nexus-accent-soft'
+            : 'hover:bg-nexus-elevated/65'
         "
         @click="emit('select', task.id)"
       >
@@ -192,9 +193,9 @@ function taskRounds(task: RacerTaskOut): number {
           :class="taskStatusMeta(task).barClass"
         />
 
-        <div class="min-w-0 flex-1 space-y-1.5">
+        <div class="min-w-0 flex-[1_1_16rem] space-y-1.5 [overflow-wrap:anywhere]">
           <div class="flex flex-wrap items-center gap-1.5">
-            <button type="button" class="truncate text-left font-semibold text-nexus-text hover:underline" @click.stop="emit('select', task.id)">{{ task.name }}</button>
+            <button type="button" class="break-words text-left text-sm font-semibold text-nexus-text hover:underline max-sm:min-h-11" @click.stop="emit('select', task.id)">{{ task.name }}</button>
             <StatusBadge
               :label="taskStatusMeta(task).label"
               :tone="taskStatusMeta(task).tone"
@@ -204,20 +205,20 @@ function taskRounds(task: RacerTaskOut): number {
             />
             <span
               v-if="selectedTaskId === task.id"
-              class="inline-flex items-center gap-1 rounded-full border border-blue-500/35 bg-blue-500/12 px-2 py-0.5 text-[10px] font-medium text-blue-700 dark:text-blue-300"
+              class="inline-flex items-center gap-1 rounded-md bg-nexus-accent-soft px-2 py-0.5 font-medium text-nexus-accent"
             >
               <Eye class="h-2.5 w-2.5" />
               日志回看中
             </span>
             <span
               v-if="task.winner_gpu_type"
-              class="num-tabular inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+              class="num-tabular inline-flex items-center gap-1 rounded-md bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
             >
               胜出 {{ task.winner_gpu_type }}（{{ task.winner_vram_gb }}G）
             </span>
           </div>
 
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-nexus-muted">
+          <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-nexus-muted">
             <span class="inline-flex items-center gap-1">
               <Layers class="h-3 w-3 opacity-70" />
               {{ (task.gpu_priority ?? []).join(" → ") }}
@@ -228,21 +229,21 @@ function taskRounds(task: RacerTaskOut): number {
               {{ formatShortTime(task.created_at) }}
             </span>
           </div>
-          <p v-if="retryBlockReasons[task.id]" class="text-[11px] text-nexus-muted">{{ retryBlockReasons[task.id] }}</p>
-          <p v-if="task.zero_cu_t4 && task.status === 'failed'" class="break-words text-[11px] text-amber-800 dark:text-amber-300">
+          <p v-if="retryBlockReasons[task.id]" class="text-xs text-nexus-muted">{{ retryBlockReasons[task.id] }}</p>
+          <p v-if="task.zero_cu_t4 && task.status === 'failed'" class="break-words text-xs text-amber-800 dark:text-amber-300">
             {{ task.logs?.find(entry => entry.type === "task_failed")?.message }}
           </p>
-          <div v-if="unconfirmedTasks.has(task.id)" class="space-y-1 rounded-lg bg-amber-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200" @click.stop>
+          <div v-if="unconfirmedTasks.has(task.id)" class="space-y-1 rounded-lg bg-amber-500/10 px-2.5 py-2 text-xs leading-relaxed text-amber-800 dark:text-amber-200" @click.stop>
             <p>云端尚未确认清理结果。再次申请前，请扫描游离卡并核对是否仍在计费。</p>
             <RouterLink to="/gpu-pool" class="inline-block font-semibold underline">前往显卡池核对</RouterLink>
           </div>
         </div>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+        <div class="ml-auto flex flex-wrap items-center gap-1.5 max-sm:[&>button]:min-h-11 max-sm:[&>button]:min-w-11 max-sm:[&>button]:justify-center">
           <button
             v-if="isActiveRacerTask(task)"
             type="button"
-            class="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-400"
+            class="nexus-btn-danger"
             @click.stop="emit('stop', task.id)"
           >
             <Square class="h-3 w-3" />
@@ -252,7 +253,7 @@ function taskRounds(task: RacerTaskOut): number {
             <button
               v-if="isWonTask(task) && task.winner_node_id"
               type="button"
-              class="nexus-btn-primary px-3 py-1.5 text-[11px]"
+              class="nexus-btn-primary"
               @click.stop="emit('deploy', task)"
             >
               <Cpu class="h-3 w-3" />
@@ -261,7 +262,7 @@ function taskRounds(task: RacerTaskOut): number {
             <button
               type="button"
               :disabled="retryingTaskId === task.id || Boolean(retryBlockReasons[task.id])"
-              class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5 text-[11px] font-medium text-nexus-muted transition hover:border-blue-500/40 hover:text-nexus-text disabled:opacity-50"
+              class="nexus-btn-secondary"
               :title="retryBlockReasons[task.id] || (task.zero_cu_t4 ? '重新核对原账号余额并单次申请标准 T4' : '按原参数再抢一次')"
               @click.stop="emit('retry', task)"
             >
@@ -271,7 +272,7 @@ function taskRounds(task: RacerTaskOut): number {
             <button
               type="button"
               :disabled="deletingTaskId === task.id"
-              class="inline-flex items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2 py-1.5 text-[11px] text-nexus-muted transition hover:border-rose-500/40 hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-50 dark:hover:text-rose-400"
+              class="inline-flex h-9 w-9 items-center justify-center rounded-lg text-nexus-muted enabled:hover:bg-rose-500/10 enabled:hover:text-rose-700 disabled:opacity-50 dark:enabled:hover:text-rose-300"
               title="删除该条历史记录"
               @click.stop="emit('delete-task', task)"
             >
@@ -285,7 +286,7 @@ function taskRounds(task: RacerTaskOut): number {
       <div v-if="filteredTasks.length > COLLAPSED_LIMIT" class="pt-1 text-center">
         <button
           type="button"
-          class="inline-flex items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3.5 py-1.5 text-[11px] font-medium text-nexus-secondary transition hover:border-blue-500/40 hover:text-nexus-text"
+          class="inline-flex items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3.5 py-1.5 text-xs font-medium text-nexus-secondary transition hover:border-blue-500/40 hover:text-nexus-text"
           @click="expandedAll = !expandedAll"
         >
           <ChevronUp v-if="expandedAll" class="h-3.5 w-3.5" />

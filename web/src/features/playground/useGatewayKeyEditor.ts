@@ -1,0 +1,234 @@
+import { computed, reactive, ref, watch } from "vue";
+import { useMutation, useQueryClient } from "@tanstack/vue-query";
+import { apiFetch } from "@/shared/api/client";
+import type { components } from "@/shared/api/schema.generated";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { formatShortTime } from "@/shared/utils/format";
+import {
+  computeExpiryIso,
+  normalizeAllowedModels,
+  toggleScopeWithMcpRule,
+  toLocalDatetimeInput,
+  type ExpiryPreset
+} from "./gatewayKeyPolicy";
+
+type GatewayKey = components["schemas"]["GatewayKey"];
+type GatewayKeyCreateResult = components["schemas"]["GatewayKeyCreateResult"];
+export type PolicyGatewayKey = GatewayKey & {
+  allowed_models?: string[] | null;
+  expires_at?: string | null;
+  is_expired?: boolean;
+};
+
+// 与抽屉共享生命周期，切到请求记录页时保留未提交的编辑和在途请求。
+export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => number) {
+  const ui = useUiStore();
+  const queryClient = useQueryClient();
+  const policyFormExpanded = ref(true);
+  const editingKey = ref<PolicyGatewayKey | null>(null);
+  const formError = ref("");
+  const customModelInput = ref("");
+
+  const form = reactive({
+    name: "",
+    rate_limit_rpm: 60,
+    scopes: ["chat", "messages", "images", "videos", "audio", "embeddings", "mcp_read"] as string[],
+    expiryPreset: "never" as ExpiryPreset,
+    customExpiryLocal: "",
+    restrictModels: false,
+    allowedModels: [] as string[]
+  });
+
+  const latestIssuedKey = ref<GatewayKeyCreateResult | null>(null);
+
+  const isEditMode = computed(() => Boolean(editingKey.value));
+  const hasScopeSelected = computed(() => form.scopes.length > 0);
+  const hasMcpRead = computed(() => form.scopes.includes("mcp_read"));
+  const hasMcpFull = computed(() => form.scopes.includes("mcp"));
+
+  const expiryPreviewText = computed(() => {
+    if (form.expiryPreset === "never") return "长期有效（永不过期）";
+    const iso = computeExpiryIso(form.expiryPreset, form.customExpiryLocal);
+    if (!iso) return "请选择晚于当前时刻的有效到期时间";
+    return `将于 ${formatShortTime(iso)} 自动失效`;
+  });
+
+  // 已有 >= 2 把密钥且刚打开抽屉时默认折叠新建区，释放首屏空间给密钥治理列表
+  watch(
+    () => [isOpen(), keyCount()] as const,
+    ([open, count], prev) => {
+      if (open && (!prev || !prev[0])) {
+        editingKey.value = null;
+        formError.value = "";
+        policyFormExpanded.value = count < 2;
+      }
+    },
+    { immediate: true }
+  );
+
+  function resetCreateForm(): void {
+    editingKey.value = null;
+    form.name = "";
+    form.rate_limit_rpm = 60;
+    form.scopes = ["chat", "messages", "images", "videos", "audio", "embeddings", "mcp_read"];
+    form.expiryPreset = "never";
+    form.customExpiryLocal = "";
+    form.restrictModels = false;
+    form.allowedModels = [];
+    customModelInput.value = "";
+    formError.value = "";
+  }
+
+  function startEditKey(k: PolicyGatewayKey): void {
+    editingKey.value = k;
+    policyFormExpanded.value = true;
+    formError.value = "";
+    form.name = k.name;
+    form.rate_limit_rpm = k.rate_limit_rpm || 60;
+    form.scopes = Array.isArray(k.scopes) && k.scopes.length > 0 ? [...k.scopes] : ["chat"];
+    if (k.expires_at) {
+      form.expiryPreset = "custom";
+      form.customExpiryLocal = toLocalDatetimeInput(k.expires_at);
+    } else {
+      form.expiryPreset = "never";
+      form.customExpiryLocal = "";
+    }
+    const existingModels = normalizeAllowedModels(k.allowed_models || []);
+    form.restrictModels = existingModels.length > 0;
+    form.allowedModels = existingModels;
+    customModelInput.value = "";
+  }
+
+  function cancelEdit(): void {
+    resetCreateForm();
+    if (keyCount() >= 2) {
+      policyFormExpanded.value = false;
+    }
+  }
+
+  function toggleScope(val: string): void {
+    formError.value = "";
+    form.scopes = toggleScopeWithMcpRule(form.scopes, val);
+  }
+
+  function applyScopePreset(scopes: readonly string[]): void {
+    formError.value = "";
+    form.scopes = [...scopes];
+  }
+
+  function toggleAllowedModel(model: string): void {
+    const clean = model.trim();
+    if (!clean) return;
+    if (form.allowedModels.some((m) => m.toLowerCase() === clean.toLowerCase())) {
+      form.allowedModels = form.allowedModels.filter((m) => m.toLowerCase() !== clean.toLowerCase());
+    } else {
+      form.allowedModels = normalizeAllowedModels([...form.allowedModels, clean]);
+    }
+  }
+
+  function addCustomAllowedModel(): void {
+    const raw = customModelInput.value.trim();
+    if (!raw) return;
+    const parts = raw.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    form.allowedModels = normalizeAllowedModels([...form.allowedModels, ...parts]);
+    customModelInput.value = "";
+  }
+
+  const createMutation = useMutation({
+    mutationFn: (payload: {
+      name: string;
+      rate_limit_rpm: number;
+      scopes: string[];
+      expires_at?: string;
+      allowed_models?: string[];
+    }) =>
+      apiFetch<GatewayKeyCreateResult>("/api/gateway/keys", {
+        method: "POST",
+        body: payload
+      }),
+    onSuccess: (res) => {
+      latestIssuedKey.value = res;
+      resetCreateForm();
+      policyFormExpanded.value = true;
+      ui.notify("success", `新网关密钥「${res.key.name}」已签发`, "明文仅本次可见，请立即复制或填入试验场");
+      void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    },
+    onError: (err) => {
+      formError.value = err instanceof Error ? err.message : "签发密钥失败";
+    }
+  });
+
+  const patchPolicyMutation = useMutation({
+    mutationFn: (payload: {
+      id: string;
+      body: {
+        name: string;
+        rate_limit_rpm: number;
+        scopes: string[];
+        expires_at: string;
+        allowed_models: string[];
+      };
+    }) =>
+      apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(payload.id)}`, {
+        method: "PATCH",
+        body: payload.body
+      }),
+    onSuccess: (updated) => {
+      ui.notify("success", `密钥「${updated.name}」策略已热更新`, "新权限与限速已实时生效，无需更换密钥明文");
+      cancelEdit();
+      void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    },
+    onError: (err) => {
+      formError.value = err instanceof Error ? err.message : "保存密钥策略失败";
+    }
+  });
+
+  function handlePolicySubmit(): void {
+    formError.value = "";
+    if (form.scopes.length === 0) {
+      formError.value = "请至少勾选 1 项授权作用域（禁止空作用域提交）";
+      return;
+    }
+    const cleanModels = form.restrictModels ? normalizeAllowedModels(form.allowedModels) : [];
+    if (form.restrictModels && cleanModels.length === 0) {
+      formError.value = "已启用模型白名单模式，请至少选择或输入 1 款允许调用的模型，或切回「不限模型」";
+      return;
+    }
+    const expiresIso = computeExpiryIso(form.expiryPreset, form.customExpiryLocal);
+    if (expiresIso === null) {
+      formError.value = "自定义过期时间无效或早于当前时刻，请重新选择";
+      return;
+    }
+    const cleanName = form.name.trim() || "试验场与外部客户端密钥";
+    const rpm = Math.max(1, Math.min(10000, Math.round(Number(form.rate_limit_rpm) || 60)));
+
+    if (editingKey.value) {
+      patchPolicyMutation.mutate({
+        id: editingKey.value.id,
+        body: {
+          name: cleanName,
+          rate_limit_rpm: rpm,
+          scopes: [...form.scopes],
+          expires_at: expiresIso,
+          allowed_models: cleanModels
+        }
+      });
+    } else {
+      createMutation.mutate({
+        name: cleanName,
+        rate_limit_rpm: rpm,
+        scopes: [...form.scopes],
+        ...(expiresIso ? { expires_at: expiresIso } : {}),
+        ...(cleanModels.length > 0 ? { allowed_models: cleanModels } : {})
+      });
+    }
+  }
+
+  return {
+    form, formError, editingKey, latestIssuedKey, policyFormExpanded, customModelInput,
+    isEditMode, hasScopeSelected, hasMcpRead, hasMcpFull, expiryPreviewText,
+    creating: createMutation.isPending, saving: patchPolicyMutation.isPending,
+    resetCreateForm, startEditKey, cancelEdit, handlePolicySubmit,
+    toggleScope, applyScopePreset, toggleAllowedModel, addCustomAllowedModel
+  };
+}

@@ -1,13 +1,13 @@
 <script setup lang="ts">
-// 星穹算力台旗舰工作台主壳层（232px 精简侧栏带运行徽标与模式切换、56px 优雅顶栏、移动底栏、返回顶部、断线重连与共享高频工具宿主）
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { deploymentListQuery } from "@/shared/api/deploymentList";
+// 主导航、顶栏、移动端快捷入口与全局操作。
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   ArrowUp,
   Coins,
   Compass,
-  Cpu,
   Eye,
   EyeOff,
   Keyboard,
@@ -19,11 +19,8 @@ import {
   PanelLeftOpen,
   RefreshCw,
   Search,
-  ShieldAlert,
-  Sparkles,
   Sun,
-  WifiOff,
-  X
+  WifiOff
 } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { panelUpdateQuery } from "@/shared/api/panelUpdates";
@@ -31,38 +28,15 @@ import { onboardingStepCount, resolveOnboardingProgress } from "@/features/onboa
 import type { components } from "@/shared/api/schema.generated";
 import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
+import BrandMark from "@/shared/components/BrandMark.vue";
 import NavigationMenu from "./NavigationMenu.vue";
-import { mobilePrimaryNav, shortcutRoutes } from "./navigation";
+import { mobilePrimaryNav, navGroups, shortcutRoutes } from "./navigation";
 import FontScaleControl from "@/shared/components/FontScaleControl.vue";
-import ModalDialog from "@/shared/components/ModalDialog.vue";
-import {
-  getFocusableElements,
-  isTopOverlay,
-  pushOverlay,
-  removeOverlay,
-  trapTabKeyInContainer
-} from "@/shared/utils/overlayStack";
-
-// 全站按需工具弹窗统一异步分包，大幅削减 AppShell 首屏同步体积
-const AccountQuotaCalculatorModal = defineAsyncComponent(
-  () => import("@/features/onboarding/AccountQuotaCalculatorModal.vue")
-);
-const CommandPaletteModal = defineAsyncComponent(
-  () => import("@/features/onboarding/CommandPaletteModal.vue")
-);
-const HealthCheckModal = defineAsyncComponent(
-  () => import("@/features/onboarding/HealthCheckModal.vue")
-);
-const KeyboardShortcutsModal = defineAsyncComponent(
-  () => import("@/features/onboarding/KeyboardShortcutsModal.vue")
-);
-const VpsReverseProxyBuilder = defineAsyncComponent(
-  () => import("@/features/onboarding/VpsReverseProxyBuilder.vue")
-);
+import MobileNavigationDrawer from "./MobileNavigationDrawer.vue";
+import ShellDialogs from "./ShellDialogs.vue";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
 type ListNodesOutputBody = components["schemas"]["ListNodesOutputBody"];
-type DeploymentListResponse = components["schemas"]["DeploymentListResponse"];
 type OverviewOut = components["schemas"]["OverviewOut"];
 type SystemSettingsOut = components["schemas"]["SystemSettingsOut"];
 type OnboardingStateOut = components["schemas"]["OnboardingStateOut"];
@@ -107,8 +81,7 @@ const nodesQuery = useQuery({
 });
 
 const deploymentsQuery = useQuery({
-  queryKey: ["recipe-deployments"],
-  queryFn: () => apiFetch<DeploymentListResponse>("/api/recipes/deployments"),
+  ...deploymentListQuery(),
   staleTime: 20_000
 });
 
@@ -221,29 +194,10 @@ const shortVersion = computed(() => {
   return base.startsWith("v") ? base : `v${base}`;
 });
 
+const currentGroup = computed(() => navGroups.find(group => group.items.some(item => item.to === route.path))?.title);
 const currentTitle = computed(() => String(route.meta.title || ui.siteTitle));
 
 const isOverflowMobilePage = computed(() => !mobilePrimaryNav.some((item) => item.to === route.path));
-
-const switchModeMutation = useMutation({
-  mutationFn: (nextMode: "live" | "simulation") =>
-    apiFetch<SystemSettingsOut>("/api/settings", {
-      method: "PATCH",
-      body: { mode: nextMode }
-    }),
-  onSuccess: (res) => {
-    modeModalOpen.value = false;
-    ui.notify(
-      "success",
-      `已切换至${res.mode === "simulation" ? "仿真演练模式" : "真实云端模式"}`,
-      "全部看板与列表数据已自动隔离刷新"
-    );
-    void queryClient.invalidateQueries();
-  },
-  onError: (err) => {
-    ui.notify("error", "切换运行模式失败", err instanceof Error ? err.message : "请稍后重试");
-  }
-});
 
 function toggleSidebar(): void {
   sidebarCollapsed.value = !sidebarCollapsed.value;
@@ -311,61 +265,8 @@ function handleOffline(): void {
   networkOffline.value = true;
 }
 
-const mobileDrawerRef = ref<HTMLElement | null>(null);
-const mobileDrawerOverlayId = Symbol("mobile-nav-drawer");
-let mobileDrawerCounted = false;
-let mobileDrawerOpener: HTMLElement | null = null;
-
 const backToTopVisible = computed<boolean>(
   () => showBackToTop.value && !ui.hasTopModalOpen && ui.toasts.length === 0
-);
-
-function handleDrawerKeydown(ev: KeyboardEvent): void {
-  if (!ui.mobileNavOpen || !isTopOverlay(mobileDrawerOverlayId)) return;
-  if (ev.key === "Escape") {
-    ev.preventDefault();
-    ev.stopImmediatePropagation();
-    ui.mobileNavOpen = false;
-    return;
-  }
-  if (ev.key === "Tab") {
-    trapTabKeyInContainer(ev, mobileDrawerRef.value);
-  }
-}
-
-watch(
-  () => ui.mobileNavOpen,
-  (opened) => {
-    if (opened) {
-      mobileDrawerOpener =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      pushOverlay(mobileDrawerOverlayId);
-      if (!mobileDrawerCounted) {
-        mobileDrawerCounted = true;
-        ui.registerModalOpen();
-      }
-      window.addEventListener("keydown", handleDrawerKeydown);
-      void nextTick(() => {
-        if (!isTopOverlay(mobileDrawerOverlayId)) return;
-        const focusables = getFocusableElements(mobileDrawerRef.value);
-        (focusables[0] ?? mobileDrawerRef.value)?.focus({ preventScroll: true });
-      });
-    } else {
-      const wasTop = removeOverlay(mobileDrawerOverlayId);
-      window.removeEventListener("keydown", handleDrawerKeydown);
-      if (mobileDrawerCounted) {
-        mobileDrawerCounted = false;
-        ui.registerModalClose();
-      }
-      const target = mobileDrawerOpener;
-      mobileDrawerOpener = null;
-      if (wasTop && target && target.isConnected) {
-        void nextTick(() => {
-          if (target.isConnected) target.focus({ preventScroll: true });
-        });
-      }
-    }
-  }
 );
 
 function handleGlobalHotkeys(ev: KeyboardEvent): void {
@@ -426,17 +327,11 @@ onBeforeUnmount(() => {
   window.removeEventListener("online", handleOnline);
   window.removeEventListener("offline", handleOffline);
   window.removeEventListener("keydown", handleGlobalHotkeys);
-  window.removeEventListener("keydown", handleDrawerKeydown);
-  removeOverlay(mobileDrawerOverlayId);
-  if (mobileDrawerCounted) {
-    mobileDrawerCounted = false;
-    ui.registerModalClose();
-  }
 });
 </script>
 
 <template>
-  <div class="nexus-ambient-bg flex min-h-[100dvh] bg-nexus-bg text-nexus-text">
+  <div class="flex min-h-[100dvh] bg-nexus-bg text-nexus-text">
     <!-- 键盘无障碍直达主内容跳链（仅键盘 Tab 聚焦时浮现） -->
     <a
       href="#main-content"
@@ -444,30 +339,30 @@ onBeforeUnmount(() => {
     >
       跳过侧边导航，直达主内容
     </a>
-    <!-- 桌面端可折叠左侧导航栏（收紧至 232px / 折叠 68px，带实时运行数字徽标与模式微胶囊） -->
+    <!-- 桌面导航 -->
     <aside
-      class="hidden shrink-0 flex-col border-r border-nexus-border bg-nexus-surface/95 backdrop-blur-xl transition-[width] duration-200 lg:flex"
-      :class="sidebarCollapsed ? 'w-[68px]' : 'w-[232px]'"
+      class="nexus-sidebar hidden shrink-0 flex-col transition-[width] duration-200 lg:flex"
+      :class="sidebarCollapsed ? 'w-[72px]' : 'w-[232px]'"
     >
       <div class="sticky top-0 flex h-[100dvh] flex-col">
-        <!-- 品牌头（与顶栏等高 56px） -->
+        <!-- 品牌与侧栏开关 -->
         <div
-          class="flex h-14 items-center border-b border-nexus-border"
+          class="flex h-[68px] shrink-0 items-center border-b border-nexus-border"
           :class="sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4'"
         >
           <div class="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
-              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm transition hover:shadow-glow"
+              class="size-9 shrink-0 rounded-xl transition hover:brightness-110"
               :title="sidebarCollapsed ? '展开侧边栏' : '返回总览'"
               @click="sidebarCollapsed ? toggleSidebar() : router.push('/dashboard')"
             >
-              <Cpu class="h-4 w-4" />
+              <BrandMark />
             </button>
             <button
               v-if="!sidebarCollapsed"
               type="button"
-              class="truncate text-[15px] font-semibold tracking-tight text-nexus-text transition hover:text-nexus-accent"
+              class="truncate text-[17px] font-semibold tracking-wide text-nexus-text transition hover:text-nexus-accent"
               @click="router.push('/dashboard')"
             >
               {{ ui.siteTitle }}
@@ -476,7 +371,7 @@ onBeforeUnmount(() => {
           <button
             v-if="!sidebarCollapsed"
             type="button"
-            class="rounded-lg p-1.5 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+            class="shrink-0 rounded-lg p-1.5 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
             title="收起侧边导航"
             aria-label="收起侧边导航"
             @click="toggleSidebar"
@@ -494,7 +389,7 @@ onBeforeUnmount(() => {
         />
 
         <!-- 底部：运行模式一键微胶囊 + 完整无截断版本号 + 快捷键速查 -->
-        <div class="border-t border-nexus-border p-3">
+        <div class="shrink-0 border-t border-nexus-border p-3.5">
           <div v-if="sidebarCollapsed" class="flex flex-col items-center gap-2">
             <button
               type="button"
@@ -531,7 +426,7 @@ onBeforeUnmount(() => {
           <div v-else class="flex items-center justify-between gap-1.5">
             <button
               type="button"
-              class="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/60 px-2.5 py-1.5 text-left text-[11px] font-medium text-nexus-secondary transition hover:border-nexus-border-strong hover:text-nexus-text"
+              class="flex min-w-0 flex-1 items-center gap-2 rounded-lg py-2 pl-1.5 text-left text-xs font-medium text-nexus-secondary transition hover:border-nexus-border-strong hover:text-nexus-text"
               title="点击切换真实云端 / 仿真演练运行模式"
               @click="modeModalOpen = true"
             >
@@ -544,7 +439,7 @@ onBeforeUnmount(() => {
 
             <button
               type="button"
-              class="shrink-0 whitespace-nowrap rounded-xl border border-nexus-border bg-nexus-elevated/50 px-2 py-1.5 font-mono text-[10px] font-medium text-nexus-muted transition hover:border-sky-500/40 hover:text-sky-600 dark:hover:text-sky-300"
+              class="shrink-0 whitespace-nowrap rounded-md border border-nexus-border bg-nexus-elevated/60 px-2 py-1 font-mono text-[10px] font-medium text-nexus-muted transition hover:border-sky-500/40 hover:text-sky-600 dark:hover:text-sky-300"
               :title="`当前内核完整版本：${auth.version || '2.0.0'}（点击打开系统体检）`"
               @click="ui.openHealthCheck()"
             >
@@ -565,102 +460,24 @@ onBeforeUnmount(() => {
       </div>
     </aside>
 
-    <!-- 移动端抽屉导航（含平滑过渡、Esc 关闭与底部快捷工具区） -->
-    <Transition
-      enter-active-class="transition duration-200 ease-out"
-      enter-from-class="opacity-0"
-      enter-to-class="opacity-100"
-      leave-active-class="transition duration-150 ease-in"
-      leave-from-class="opacity-100"
-      leave-to-class="opacity-0"
-    >
-      <div v-if="ui.mobileNavOpen" class="fixed inset-0 z-50 flex lg:hidden">
-        <div class="fixed inset-0 bg-slate-950/55 backdrop-blur-sm" @click="ui.mobileNavOpen = false" />
-        <aside
-          id="mobile-navigation-drawer"
-          ref="mobileDrawerRef"
-          role="dialog"
-          aria-modal="true"
-          aria-label="主导航菜单"
-          tabindex="-1"
-          class="nexus-drawer-in relative z-10 flex w-64 max-w-[82vw] flex-col border-r border-nexus-border bg-nexus-surface shadow-2xl"
-        >
-          <div class="flex h-14 items-center justify-between border-b border-nexus-border px-4">
-            <div class="flex min-w-0 items-center gap-2.5">
-              <div class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-sm">
-                <Cpu class="h-4 w-4" />
-              </div>
-              <span class="truncate text-sm font-semibold">{{ ui.siteTitle }}</span>
-            </div>
-            <button
-              type="button"
-              aria-label="关闭菜单"
-              class="inline-flex h-9 w-9 items-center justify-center rounded-xl text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
-              @click="ui.mobileNavOpen = false"
-            >
-              <X class="h-4 w-4" />
-            </button>
-          </div>
-
-          <NavigationMenu
-            mobile
-            :active-nodes-count="activeNodesCount"
-            :healthy-proxies-count="healthyProxiesCount"
-            :proxy-regions-count="proxyRegionsCount"
-            :running-deployments-count="runningDeploymentsCount"
-            @navigate="ui.mobileNavOpen = false"
-          />
-
-          <div class="space-y-2 border-t border-nexus-border p-3 text-xs">
-            <div class="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                class="inline-flex items-center justify-center gap-1.5 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-2.5 py-1.5 font-medium text-nexus-secondary"
-                @click="ui.mobileNavOpen = false; ui.openHealthCheck()"
-              >
-                <Compass class="h-3.5 w-3.5 text-blue-500" />
-                体检 {{ onboardingFraction }}
-              </button>
-              <button
-                type="button"
-                class="inline-flex items-center justify-center gap-1.5 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-2.5 py-1.5 font-medium text-nexus-secondary"
-                @click="ui.mobileNavOpen = false; void handleGlobalRefresh()"
-              >
-                <RefreshCw class="h-3.5 w-3.5" :class="refreshingGlobal ? 'animate-spin text-blue-500' : ''" />
-                刷新摘要
-              </button>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <button
-                type="button"
-                class="flex min-w-0 flex-1 items-center justify-between rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3 py-2 text-nexus-secondary"
-                @click="ui.mobileNavOpen = false; modeModalOpen = true"
-              >
-                <span class="inline-flex items-center gap-2 truncate">
-                  <span class="h-2 w-2 shrink-0 rounded-full" :class="currentMode === 'live' ? 'bg-emerald-500' : 'bg-amber-500'" />
-                  {{ currentMode === "live" ? "真实云端" : "仿真演练" }}
-                </span>
-                <span class="font-mono text-[10px] text-nexus-muted">{{ shortVersion }}</span>
-              </button>
-              <button
-                type="button"
-                aria-label="退出登录"
-                title="退出登录"
-                class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400"
-                @click="ui.mobileNavOpen = false; void handleLogout()"
-              >
-                <LogOut class="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-        </aside>
-      </div>
-    </Transition>
+    <MobileNavigationDrawer
+      :active-nodes-count="activeNodesCount"
+      :healthy-proxies-count="healthyProxiesCount"
+      :proxy-regions-count="proxyRegionsCount"
+      :running-deployments-count="runningDeploymentsCount"
+      :onboarding-fraction="onboardingFraction"
+      :refreshing-global="refreshingGlobal"
+      :current-mode="currentMode"
+      :short-version="shortVersion"
+      @refresh="handleGlobalRefresh"
+      @switch-mode="modeModalOpen = true"
+      @logout="handleLogout"
+    />
 
     <!-- 主内容区 -->
     <div class="flex min-w-0 flex-1 flex-col">
-      <!-- 56px 极简高奢通透顶栏（左留干净页题，右列余额胶囊 + 在线绿点 + 快捷键搜索 + 上手进度 + 轻图标组） -->
-      <header class="sticky top-0 z-30 border-b border-nexus-border bg-nexus-glass backdrop-blur-xl">
+      <!-- 当前页、余额与全局工具 -->
+      <header class="app-topbar sticky top-0 z-30 border-b border-nexus-border bg-nexus-glass backdrop-blur-xl">
         <!-- 跨国路由切页顶部柔和极光进度细条（彻底消灭分包加载期静默黑屏错觉） -->
         <div
           v-if="ui.routeLoading"
@@ -669,7 +486,7 @@ onBeforeUnmount(() => {
         >
           <div class="nexus-route-bar h-full w-2/5 rounded-full bg-gradient-to-r from-sky-400 via-blue-500 to-indigo-500 shadow-[0_0_10px_rgba(59,130,246,0.65)]" />
         </div>
-        <div class="flex h-14 flex-nowrap items-center justify-between gap-2 px-3.5 sm:px-5 lg:px-6">
+        <div class="mx-auto flex min-h-[60px] max-w-[1540px] flex-nowrap items-center justify-between gap-1.5 px-2.5 sm:gap-2 sm:px-5 lg:min-h-[68px] lg:px-7">
           <div class="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
@@ -677,16 +494,19 @@ onBeforeUnmount(() => {
               aria-haspopup="dialog"
               aria-controls="mobile-navigation-drawer"
               :aria-expanded="ui.mobileNavOpen"
-              class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-nexus-border bg-nexus-surface text-nexus-secondary sm:h-8 sm:w-8 lg:hidden"
+              class="inline-flex size-11 shrink-0 items-center justify-center rounded-xl text-nexus-secondary hover:bg-nexus-elevated lg:hidden"
               @click="ui.mobileNavOpen = true"
             >
-              <Menu class="h-4 w-4" />
+              <Menu class="size-5" />
             </button>
             <span
               class="h-2 w-2 shrink-0 rounded-full sm:hidden animate-pulse-dot"
               :class="currentMode === 'live' ? 'bg-emerald-500' : 'bg-amber-500'"
             />
-            <h1 class="min-w-0 truncate whitespace-nowrap text-[15px] font-semibold tracking-tight text-nexus-text">
+            <span v-if="currentGroup" aria-hidden="true" class="hidden shrink-0 items-center gap-3 text-sm text-nexus-muted min-[1320px]:inline-flex">
+              {{ currentGroup }} <span class="text-nexus-muted/60">/</span>
+            </span>
+            <h1 class="min-w-0 truncate whitespace-nowrap text-[16px] font-semibold tracking-tight text-nexus-text sm:text-[19px]">
               {{ currentTitle }}
             </h1>
             <RouterLink v-if="updateSummary.data.value?.comparison === 'available' && (route.path !== '/settings' || route.query.tab)"
@@ -697,16 +517,16 @@ onBeforeUnmount(() => {
             </RouterLink>
           </div>
 
-          <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <div class="app-tools flex shrink-0 items-center sm:gap-2">
             <!-- 1. 全局余额紧凑胶囊（定宽防冷加载数字变更横跳） -->
             <button
               type="button"
-              class="hidden h-8 min-w-[68px] items-center justify-center gap-1.5 rounded-xl border border-nexus-border bg-nexus-surface/85 px-2.5 text-xs transition hover:border-nexus-border-strong md:inline-flex"
+              class="hidden h-9 items-center gap-2 rounded-lg px-2 text-sm hover:bg-nexus-elevated md:inline-flex"
               :title="unavailableBalanceLabel ? `账号余额${unavailableBalanceLabel}（点击查看账号）` : `账号总余额：${totalCuBalance.toFixed(1)} 计算单元（点击查看账号）`"
               @click="router.push('/accounts')"
             >
-              <Coins class="h-3.5 w-3.5 shrink-0 text-amber-500" />
-              <span class="font-mono font-semibold text-nexus-text num-tabular">
+              <Coins class="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span class="nexus-display font-semibold text-nexus-text">
                 {{ unavailableBalanceLabel ?? totalCuBalance.toFixed(1) }}
               </span>
             </button>
@@ -714,7 +534,7 @@ onBeforeUnmount(() => {
             <!-- 2. 在线显卡绿点胶囊（定宽防节点数加载横跳） -->
             <button
               type="button"
-              class="hidden h-8 min-w-[46px] items-center justify-center gap-1.5 rounded-xl border border-nexus-border bg-nexus-surface/85 px-2.5 text-xs transition hover:border-nexus-border-strong md:inline-flex"
+              class="hidden h-9 items-center gap-1.5 rounded-lg px-2 text-sm hover:bg-nexus-elevated md:inline-flex"
               :title="`当前在线及热池显卡：${activeNodesCount} 台（点击查看显卡池）`"
               @click="router.push('/gpu-pool')"
             >
@@ -722,19 +542,20 @@ onBeforeUnmount(() => {
                 class="h-2 w-2 shrink-0 rounded-full"
                 :class="activeNodesCount > 0 ? 'bg-emerald-500 animate-pulse-dot' : 'bg-slate-400/70'"
               />
-              <span class="font-mono font-semibold text-nexus-text num-tabular">{{ activeNodesCount }}</span>
+              <span class="nexus-display font-semibold text-nexus-text">{{ activeNodesCount }}</span>
+              <span class="hidden text-xs text-nexus-muted xl:inline">在线</span>
             </button>
 
             <!-- 3. 紧凑跨平台命令面板搜索框 -->
             <button
               type="button"
-              class="inline-flex h-9 min-w-[36px] items-center justify-center gap-1.5 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-2 text-xs text-nexus-muted transition hover:border-nexus-border-strong hover:text-nexus-text sm:h-8 sm:min-w-0 sm:px-2.5"
+              class="inline-flex h-11 min-w-11 items-center justify-center gap-2 rounded-[9px] px-2 text-xs text-nexus-muted transition hover:border-nexus-border-strong hover:text-nexus-text sm:h-9 sm:min-w-0 sm:border sm:border-nexus-border sm:bg-nexus-bg sm:px-2.5 xl:w-44"
               :title="`打开全局超级指令面板（${cmdShortcutLabel}）`"
               aria-label="快捷跳转"
               @click="ui.openCommandPalette()"
             >
-              <Search class="h-3.5 w-3.5 shrink-0" />
-              <span class="hidden text-[12px] lg:inline">搜索…</span>
+              <Search class="size-[17px] shrink-0" />
+              <span class="hidden flex-1 text-left text-xs xl:inline">搜索功能</span>
               <kbd class="hidden rounded border border-nexus-border bg-nexus-surface px-1 py-0.5 font-mono text-[10px] text-nexus-muted sm:inline">
                 {{ cmdShortcutLabel }}
               </kbd>
@@ -743,10 +564,10 @@ onBeforeUnmount(() => {
             <!-- 4. 新手上手进度直达钮（固定最小宽度避免异步加载前后挤压顶栏横跳） -->
             <button
               type="button"
-              class="hidden h-8 min-w-[82px] items-center justify-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition sm:inline-flex"
+              class="hidden h-9 min-w-[82px] items-center justify-center gap-1 rounded-[9px] border px-2.5 text-xs font-medium transition sm:inline-flex"
               :class="
                 !onboardingComplete
-                  ? 'border-sky-500/35 bg-sky-500/10 text-sky-600 hover:bg-sky-500/18 dark:text-sky-300'
+                  ? 'border-transparent bg-nexus-accent-soft text-nexus-accent hover:border-blue-500/30'
                   : 'border-nexus-border bg-nexus-surface/85 text-nexus-secondary hover:border-nexus-border-strong hover:text-nexus-text'
               "
               :title="
@@ -764,17 +585,17 @@ onBeforeUnmount(() => {
             <span aria-hidden="true" class="mx-0.5 hidden h-4 w-px bg-nexus-border sm:inline-block" />
 
             <!-- 5. 轻图标操作组（手机端精简保留隐私与主题两钮，为标题留足 180px+） -->
-            <div class="flex items-center gap-1">
+            <div class="flex items-center sm:gap-1">
               <div class="hidden sm:block">
                 <FontScaleControl />
               </div>
 
               <button
                 type="button"
-                class="inline-flex h-9 w-9 items-center justify-center rounded-xl border transition sm:h-8 sm:w-8"
+                class="inline-flex size-11 items-center justify-center rounded-lg border transition sm:size-9"
                 :class="
                   ui.privacyMask
-                    ? 'border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-300'
+                    ? 'border-transparent bg-nexus-accent-soft text-nexus-accent'
                     : 'border-transparent text-nexus-secondary hover:bg-nexus-elevated hover:text-nexus-text'
                 "
                 :title="
@@ -791,7 +612,7 @@ onBeforeUnmount(() => {
 
               <button
                 type="button"
-                class="hidden h-8 w-8 items-center justify-center rounded-xl text-nexus-secondary transition hover:bg-nexus-elevated hover:text-nexus-text sm:inline-flex"
+                class="hidden size-9 items-center justify-center rounded-lg text-nexus-secondary transition hover:bg-nexus-elevated hover:text-nexus-text sm:inline-flex"
                 title="全局刷新算力摘要"
                 aria-label="全局刷新"
                 @click="void handleGlobalRefresh()"
@@ -801,18 +622,18 @@ onBeforeUnmount(() => {
 
               <button
                 type="button"
-                class="inline-flex h-9 w-9 items-center justify-center rounded-xl text-nexus-secondary transition hover:bg-nexus-elevated hover:text-nexus-text sm:h-8 sm:w-8"
+                class="inline-flex size-11 items-center justify-center rounded-lg text-nexus-secondary transition hover:bg-nexus-elevated hover:text-nexus-text sm:size-9"
                 :title="ui.darkMode ? '切换亮色模式' : '切换暗色模式'"
                 :aria-label="ui.darkMode ? '切换亮色模式' : '切换暗色模式'"
                 @click="ui.toggleDarkMode()"
               >
                 <Sun v-if="ui.darkMode" class="h-4 w-4 text-amber-400" />
-                <Moon v-else class="h-4 w-4 text-indigo-600" />
+                <Moon v-else class="h-4 w-4 text-nexus-secondary" />
               </button>
 
               <button
                 type="button"
-                class="hidden h-8 w-8 items-center justify-center rounded-xl text-nexus-secondary transition hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 sm:inline-flex"
+                class="hidden size-9 items-center justify-center rounded-lg text-nexus-secondary transition hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400 sm:inline-flex"
                 title="退出登录"
                 aria-label="退出登录"
                 @click="handleLogout"
@@ -850,7 +671,7 @@ onBeforeUnmount(() => {
       <main
         id="main-content"
         tabindex="-1"
-        class="nexus-mobile-safe-bottom relative mx-auto w-full min-w-0 max-w-[1440px] flex-1 overflow-x-clip px-4 pt-4 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] outline-none sm:px-5 sm:pt-5 lg:px-6 lg:pt-6 lg:pb-8"
+        class="nexus-mobile-safe-bottom relative mx-auto w-full min-w-0 max-w-[1540px] flex-1 overflow-x-clip px-3.5 pt-4 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] outline-none sm:px-5 sm:pt-5 lg:px-7 lg:pt-6 lg:pb-8"
       >
         <!-- 跨国懒加载切页柔和反馈胶囊，避免等待分包期间界面静默 -->
         <Transition
@@ -904,7 +725,7 @@ onBeforeUnmount(() => {
     <!-- 移动端吸底 / 768px 平板居中悬浮玻璃胶囊导航栏 -->
     <nav
       aria-label="移动端底部导航"
-      class="fixed inset-x-0 bottom-0 z-40 border-t border-nexus-border bg-nexus-surface/95 backdrop-blur-xl md:inset-x-auto md:bottom-3 md:left-1/2 md:w-[460px] md:-translate-x-1/2 md:rounded-2xl md:border md:border-nexus-border-strong md:shadow-glass lg:hidden"
+      class="app-tabbar fixed inset-x-0 bottom-0 z-40 border-t border-nexus-border bg-nexus-surface/95 backdrop-blur-xl md:inset-x-auto md:bottom-3 md:left-1/2 md:w-[460px] md:-translate-x-1/2 md:rounded-2xl md:border md:border-nexus-border-strong md:shadow-glass lg:hidden"
       style="padding-bottom: env(safe-area-inset-bottom, 0px)"
     >
       <div class="grid grid-cols-6">
@@ -913,7 +734,7 @@ onBeforeUnmount(() => {
           :key="item.to"
           :to="item.to"
           class="relative flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium transition"
-          :class="route.path === item.to ? 'text-sky-600 dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+          :class="route.path === item.to ? 'text-nexus-accent' : 'text-nexus-muted hover:text-nexus-text'"
         >
           <span
             v-if="route.path === item.to"
@@ -921,8 +742,8 @@ onBeforeUnmount(() => {
             class="absolute left-1/2 top-0 h-[2px] w-7 -translate-x-1/2 rounded-b-full bg-nexus-accent"
           />
           <span
-            class="flex h-6 w-10 items-center justify-center rounded-full transition"
-            :class="route.path === item.to ? 'bg-sky-500/12' : ''"
+            class="flex h-7 w-10 items-center justify-center rounded-full transition"
+            :class="route.path === item.to ? 'bg-nexus-accent-soft' : ''"
           >
             <component :is="item.icon" class="h-4 w-4" />
           </span>
@@ -935,7 +756,7 @@ onBeforeUnmount(() => {
           aria-haspopup="dialog"
           aria-controls="mobile-navigation-drawer"
           :aria-expanded="ui.mobileNavOpen"
-          :class="isOverflowMobilePage || ui.mobileNavOpen ? 'text-sky-600 dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+          :class="isOverflowMobilePage || ui.mobileNavOpen ? 'text-nexus-accent' : 'text-nexus-muted hover:text-nexus-text'"
           @click="ui.mobileNavOpen = true"
         >
           <span
@@ -944,8 +765,8 @@ onBeforeUnmount(() => {
             class="absolute left-1/2 top-0 h-[2px] w-7 -translate-x-1/2 rounded-b-full bg-nexus-accent"
           />
           <span
-            class="flex h-6 w-10 items-center justify-center rounded-full transition"
-            :class="isOverflowMobilePage || ui.mobileNavOpen ? 'bg-sky-500/12' : ''"
+            class="flex h-7 w-10 items-center justify-center rounded-full transition"
+            :class="isOverflowMobilePage || ui.mobileNavOpen ? 'bg-nexus-accent-soft' : ''"
           >
             <MoreHorizontal class="h-4 w-4" />
           </span>
@@ -954,69 +775,21 @@ onBeforeUnmount(() => {
       </div>
     </nav>
 
-    <!-- 全站共享高频工具弹窗宿主（均采用按需异步分包挂载，大幅减轻首屏负担） -->
-    <CommandPaletteModal v-if="ui.commandPaletteOpen" v-model:open="ui.commandPaletteOpen" />
-    <HealthCheckModal v-if="ui.healthCheckOpen" v-model:open="ui.healthCheckOpen" />
-    <AccountQuotaCalculatorModal
-      v-if="ui.quotaCalcOpen"
-      v-model:open="ui.quotaCalcOpen"
-      :initial-cu="ui.quotaCalcInitialCu ?? (totalCuBalance > 0 ? totalCuBalance : null)"
+    <ShellDialogs
+      v-model:mode-modal-open="modeModalOpen"
+      :current-mode="currentMode"
+      :total-cu-balance="totalCuBalance"
     />
-    <KeyboardShortcutsModal v-if="ui.shortcutsOpen" v-model:open="ui.shortcutsOpen" />
-    <ModalDialog
-      v-model:open="ui.reverseProxyOpen"
-      title="云主机可视化反向代理生成器"
-      subtitle="防注入生成流式对话、网页终端与大视频传输可用的 Caddy / Nginx 配置"
-      size="lg"
-    >
-      <VpsReverseProxyBuilder v-if="ui.reverseProxyOpen" />
-    </ModalDialog>
-
-    <!-- 运行模式快捷切换弹窗 -->
-    <ModalDialog
-      v-model:open="modeModalOpen"
-      title="切换全局运行模式"
-      subtitle="真实云端与仿真演练数据完全隔离，可随时无损切换"
-      size="sm"
-      :busy="switchModeMutation.isPending.value"
-    >
-      <div class="space-y-2.5 text-xs">
-        <button
-          type="button"
-          :disabled="switchModeMutation.isPending.value"
-          class="flex w-full items-start gap-3 rounded-2xl border p-4 text-left transition"
-          :class="
-            currentMode === 'live'
-              ? 'border-emerald-500/60 bg-emerald-500/10'
-              : 'border-nexus-border bg-nexus-elevated/55 hover:border-nexus-border-strong'
-          "
-          @click="switchModeMutation.mutate('live')"
-        >
-          <ShieldAlert class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
-          <div>
-            <div class="text-sm font-semibold text-nexus-text">真实云端模式</div>
-            <p class="mt-0.5 text-xs text-nexus-muted">直连真实云端显卡与自有主机，开启官方实时燃速自动对账。</p>
-          </div>
-        </button>
-
-        <button
-          type="button"
-          :disabled="switchModeMutation.isPending.value"
-          class="flex w-full items-start gap-3 rounded-2xl border p-4 text-left transition"
-          :class="
-            currentMode === 'simulation'
-              ? 'border-amber-500/60 bg-amber-500/10'
-              : 'border-nexus-border bg-nexus-elevated/55 hover:border-nexus-border-strong'
-          "
-          @click="switchModeMutation.mutate('simulation')"
-        >
-          <Sparkles class="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-          <div>
-            <div class="text-sm font-semibold text-nexus-text">仿真演练模式</div>
-            <p class="mt-0.5 text-xs text-nexus-muted">无账号全链路离线演示与压测，不消耗真实云端算力额度。</p>
-          </div>
-        </button>
-      </div>
-    </ModalDialog>
   </div>
 </template>
+
+<style scoped>
+.app-topbar { box-shadow: 0 1px 3px rgb(29 51 94 / .02); }
+.app-tools > div > button > svg { width: 17px; height: 17px; }
+.app-tabbar { box-shadow: 0 -4px 20px rgb(17 39 80 / .05); }
+.app-tabbar svg { width: 19px; height: 19px; }
+@media (max-width: 639px) {
+  .app-topbar > div > div:first-child { gap: 6px; }
+  .app-tools > div > button > svg { width: 18px; height: 18px; }
+}
+</style>

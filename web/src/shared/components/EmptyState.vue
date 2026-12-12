@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// 高奢极简空态引导面板（内置 7 套原创双色矢量插画、柔光底座与主次一键行动按钮）
+// 空列表、无搜索结果与首次使用的操作入口
 export type EmptyIllustration =
   | "inbox"
   | "models"
@@ -44,16 +44,16 @@ const emit = defineEmits<{
 
 <template>
   <div
-    class="relative flex flex-col items-center justify-center overflow-hidden rounded-2xl border border-dashed border-nexus-border-strong/65 bg-nexus-elevated/55 text-center transition-colors dark:border-solid dark:border-nexus-border dark:bg-nexus-elevated/35"
+    class="relative flex flex-col items-center justify-center overflow-hidden rounded-xl border border-nexus-border bg-nexus-surface text-center"
     :class="compact ? 'px-5 py-7' : 'px-6 py-11'"
   >
     <div
       aria-hidden="true"
-      class="pointer-events-none absolute left-1/2 top-0 h-28 w-64 -translate-x-1/2 rounded-full bg-gradient-to-b from-sky-500/12 via-indigo-500/8 to-transparent blur-2xl"
+      class="pointer-events-none nexus-dot-matrix absolute inset-x-0 -top-8 h-48 opacity-90"
     />
 
     <div
-      class="relative flex items-center justify-center rounded-2xl border border-nexus-border bg-nexus-surface shadow-card"
+      class="relative flex items-center justify-center rounded-2xl bg-nexus-accent-soft ring-4 ring-nexus-surface"
       :class="compact ? 'h-12 w-12' : 'h-16 w-16'"
     >
       <slot name="icon">
@@ -129,7 +129,7 @@ const emit = defineEmits<{
 
     <p
       v-if="description"
-      class="relative mt-1 max-w-md text-xs leading-relaxed text-nexus-muted"
+      class="relative mt-1.5 max-w-md text-xs leading-relaxed text-nexus-muted"
     >
       {{ description }}
     </p>

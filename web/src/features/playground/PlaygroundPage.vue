@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 统一网关五模态试验场主壳（五模态含语音转写一等公民、可刷新地址栏深链、会话密钥保活、按需懒加载骨架与零碰撞顶栏）
 import { computed, defineAsyncComponent, h, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -139,11 +140,7 @@ watch(apiKeyInput, (val) => {
   writeSessionApiKey(val);
 });
 
-const depsQuery = useQuery({
-  queryKey: ["recipe-deployments"],
-  queryFn: () =>
-    apiFetch<{ items: RecipeDeploymentOut[] | null; total: number }>("/api/recipes/deployments")
-});
+const depsQuery = useQuery(deploymentListQuery());
 
 const tasksQuery = useQuery({
   queryKey: ["playground-tasks"],
@@ -550,168 +547,161 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 </script>
 
 <template>
-  <div class="space-y-2.5">
-    <!-- 响应式五模态控制台：<1280px 显式双行防 125% 大字号挤压，>=1280px 紧凑单行零碰撞 -->
-    <div class="nexus-card rounded-2xl px-3 py-2 text-xs">
-      <div class="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
-        <!-- 行一/左区：五模态切换（手机单行顺滑横滑防折 2 行占高）+ 模型选择器 -->
-        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2 xl:flex-nowrap">
-          <div
-            role="tablist"
-            aria-label="试验场五模态切换"
-            class="flex max-w-full shrink-0 flex-nowrap items-center gap-0.5 overflow-x-auto rounded-xl border border-nexus-border bg-nexus-elevated p-0.5 sm:inline-flex sm:flex-wrap sm:overflow-visible"
+  <div class="space-y-3">
+    <div class="nexus-card px-3 pb-2.5 text-xs sm:px-4 sm:pb-3">
+      <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-1 gap-y-2 sm:gap-x-4 sm:gap-y-2.5">
+        <div
+          role="tablist"
+          aria-label="试验场五模态切换"
+          class="col-span-2 flex min-w-0 items-center justify-between gap-1 overflow-x-auto border-b border-nexus-border sm:col-span-1 sm:justify-start sm:gap-5 sm:border-0"
+        >
+          <button
+            v-for="(tab, tabIdx) in MODALITY_TABS"
+            :key="tab.key"
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === tab.key"
+            :tabindex="activeTab === tab.key ? 0 : -1"
+            class="inline-flex min-h-11 shrink-0 items-center gap-1 whitespace-nowrap border-b-2 px-0.5 font-medium focus-visible:-outline-offset-2 sm:min-h-12 sm:gap-1.5 sm:text-sm"
+            :class="
+              activeTab === tab.key
+                ? 'border-nexus-accent text-nexus-accent'
+                : 'border-transparent text-nexus-muted hover:text-nexus-text'
+            "
+            @click="switchTab(tab.key)"
+            @keydown="handleModalityTabKeydown($event, tabIdx)"
           >
-            <button
-              v-for="(tab, tabIdx) in MODALITY_TABS"
-              :key="tab.key"
-              type="button"
-              role="tab"
-              :aria-selected="activeTab === tab.key"
-              :tabindex="activeTab === tab.key ? 0 : -1"
-              class="inline-flex min-h-[34px] shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0 sm:px-2"
-              :class="
-                activeTab === tab.key
-                  ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400'
-                  : 'text-nexus-muted hover:text-nexus-text'
-              "
-              @click="switchTab(tab.key)"
-              @keydown="handleModalityTabKeydown($event, tabIdx)"
+            <MessageSquare v-if="tab.key === 'chat'" class="h-3.5 w-3.5" />
+            <ImageIcon v-else-if="tab.key === 'image'" class="h-3.5 w-3.5" />
+            <Film v-else-if="tab.key === 'video'" class="h-3.5 w-3.5" />
+            <Music v-else-if="tab.key === 'audio'" class="h-3.5 w-3.5" />
+            <Mic v-else class="h-3.5 w-3.5" />
+            <span>{{ tab.label }}</span>
+            <span
+              v-if="countsByTab[tab.key] > 0"
+              class="num-tabular text-[11px] text-emerald-700 dark:text-emerald-300"
             >
-              <MessageSquare v-if="tab.key === 'chat'" class="h-3.5 w-3.5" />
-              <ImageIcon v-else-if="tab.key === 'image'" class="h-3.5 w-3.5" />
-              <Film v-else-if="tab.key === 'video'" class="h-3.5 w-3.5" />
-              <Music v-else-if="tab.key === 'audio'" class="h-3.5 w-3.5" />
-              <Mic v-else class="h-3.5 w-3.5" />
-              <span>{{ tab.label }}</span>
-              <span
-                v-if="countsByTab[tab.key] > 0"
-                class="inline-flex items-center rounded-full bg-emerald-500/15 px-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400"
-              >
-                {{ countsByTab[tab.key] }}
-              </span>
-            </button>
-          </div>
-
-          <div class="flex min-w-[150px] flex-1 items-center gap-1 xl:max-w-[320px]">
-            <select
-              v-if="onlineDeployments.length > 0 && !customModelMode"
-              :value="selectedModel"
-              aria-label="选择在线模型"
-              class="nexus-select min-w-0 flex-1 bg-nexus-bg py-1 font-mono text-xs"
-              @change="handleModelSelect(($event.target as HTMLSelectElement).value)"
+              {{ countsByTab[tab.key] }}
+            </span>
+          </button>
+        </div>
+        <div class="col-span-2 flex min-w-0 items-center gap-2 sm:col-span-1 sm:max-w-2xl">
+          <span class="hidden shrink-0 font-medium text-nexus-secondary sm:inline">测试模型</span>
+          <select
+            v-if="onlineDeployments.length > 0 && !customModelMode"
+            :value="selectedModel"
+            aria-label="选择在线模型"
+            class="nexus-select min-w-0 flex-1 min-h-11 sm:min-h-9"
+            @change="handleModelSelect(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="" disabled>选择在线模型（{{ onlineDeployments.length }} 款）</option>
+            <option
+              v-for="dep in onlineDeployments"
+              :key="dep.id"
+              :value="dep.model_name"
             >
-              <option value="" disabled>选择在线模型（{{ onlineDeployments.length }} 款）</option>
-              <option
-                v-for="dep in onlineDeployments"
-                :key="dep.id"
-                :value="dep.model_name"
-              >
-                [{{ TAB_LABEL_MAP[getDepTab(dep)] }}] {{ dep.model_name }}
-              </option>
-            </select>
-            <input
-              v-else
-              v-model="selectedModel"
-              type="text"
-              aria-label="当前测试模型标识"
-              :placeholder="onlineDeployments.length > 0 ? '手动输入模型标识...' : '暂无在线模型，可手输标识'"
-              class="nexus-input min-w-0 flex-1 bg-nexus-bg py-1 font-mono text-xs"
-              @change="handleModelSelect(selectedModel)"
-            />
-            <button
-              v-if="onlineDeployments.length > 0"
-              type="button"
-              :title="customModelMode ? '切回在线模型下拉选择' : '切换为手动输入模型标识'"
-              class="min-h-[34px] shrink-0 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-muted hover:border-sky-500/40 hover:text-nexus-text sm:min-h-0 sm:px-2 sm:text-[10px]"
-              @click="customModelMode = !customModelMode"
-            >
-              {{ customModelMode ? "列表" : "手输" }}
-            </button>
-          </div>
+              [{{ TAB_LABEL_MAP[getDepTab(dep)] }}] {{ dep.model_name }}
+            </option>
+          </select>
+          <input
+            v-else
+            v-model="selectedModel"
+            type="text"
+            aria-label="当前测试模型标识"
+            :placeholder="onlineDeployments.length > 0 ? '手动输入模型标识...' : '暂无在线模型，可手输标识'"
+            class="nexus-input min-w-0 flex-1 min-h-11 sm:min-h-9"
+            @change="handleModelSelect(selectedModel)"
+          />
+          <button
+            v-if="onlineDeployments.length > 0"
+            type="button"
+            :title="customModelMode ? '切回在线模型下拉选择' : '切换为手动输入模型标识'"
+            class="nexus-btn-secondary min-h-11 sm:min-h-9"
+            @click="customModelMode = !customModelMode"
+          >
+            {{ customModelMode ? "列表" : "手输" }}
+          </button>
+        </div>
+        <div
+          v-if="hasKey"
+          class="inline-flex min-w-0 items-center gap-1.5 text-emerald-700 sm:justify-end dark:text-emerald-300"
+          title="会话保活中：切页或刷新页面均自动保留，关闭标签页自动清除"
+        >
+          <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+          <span class="min-w-0 max-w-[6rem] truncate font-mono sm:max-w-[11rem]" :title="plainKeyChip">{{ plainKeyChip }}</span>
+          <button
+            type="button"
+            class="inline-flex min-h-11 shrink-0 items-center rounded px-1.5 font-medium underline hover:text-emerald-900 dark:hover:text-white sm:min-h-9"
+            :aria-expanded="keyEditorOpen"
+            @click="keyEditorOpen = !keyEditorOpen"
+          >
+            {{ keyEditorOpen ? "收起" : "换" }}
+          </button>
         </div>
 
-        <!-- 行二/右区：会话级密钥胶囊 + 测通/代码/密钥/刷新（<1280px 独立成行，零重叠） -->
-        <div class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 xl:justify-end">
-          <div
-            v-if="hasKey"
-            class="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-700 dark:text-emerald-300"
-            title="会话保活中：切页或刷新页面均自动保留，关闭标签页自动清除"
+        <div
+          v-else
+          class="inline-flex items-center gap-1.5 sm:justify-end"
+        >
+          <KeyRound class="hidden h-4 w-4 shrink-0 text-nexus-muted sm:block" />
+          <span class="mr-1 hidden text-nexus-muted sm:inline">未填密钥</span>
+          <button
+            type="button"
+            :disabled="quickIssueKeyMutation.isPending.value"
+            title="一键签发全权限会话密钥（同标签切页保留、防重复堆积）"
+            class="nexus-btn-primary min-h-11 px-2 sm:min-h-9 sm:px-3"
+            @click="handleRequestQuickKey"
           >
-            <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-            <span class="max-w-[150px] truncate font-mono sm:max-w-[190px]" :title="plainKeyChip">{{ plainKeyChip }}</span>
-            <button
-              type="button"
-              class="inline-flex min-h-[30px] items-center rounded px-1.5 font-medium underline hover:text-emerald-900 dark:hover:text-white sm:min-h-0 sm:px-1"
-              @click="keyEditorOpen = !keyEditorOpen"
-            >
-              {{ keyEditorOpen ? "收起" : "换" }}
-            </button>
-          </div>
-
-          <div
-            v-else
-            class="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-800 dark:text-amber-200 sm:py-0.5"
+            <Plus class="hidden h-4 w-4 sm:block" />
+            {{ quickIssueKeyMutation.isPending.value ? "签发中" : "签发" }}
+          </button>
+          <button
+            type="button"
+            title="手动粘贴已有统一网关密钥"
+            class="gateway-tool"
+            :aria-expanded="keyEditorOpen"
+            @click="keyEditorOpen = !keyEditorOpen"
           >
-            <KeyRound class="h-3 w-3 shrink-0 text-amber-500" />
-            <span class="hidden 2xl:inline">未填密钥</span>
-            <button
-              type="button"
-              :disabled="quickIssueKeyMutation.isPending.value"
-              title="一键签发全权限会话密钥（同标签切页保留、防重复堆积）"
-              class="inline-flex min-h-[32px] items-center gap-0.5 rounded-lg bg-sky-600 px-2.5 py-1 font-semibold text-white transition hover:bg-sky-500 disabled:opacity-50 sm:min-h-0 sm:px-2 sm:py-0.5"
-              @click="handleRequestQuickKey"
-            >
-              <Plus class="h-3 w-3" />
-              {{ quickIssueKeyMutation.isPending.value ? "签发中" : "签发" }}
-            </button>
-            <button
-              type="button"
-              title="手动粘贴已有统一网关密钥"
-              class="inline-flex min-h-[32px] items-center rounded-lg border border-amber-500/35 bg-nexus-surface px-2 py-1 font-medium text-nexus-text hover:border-sky-500/45 sm:min-h-0 sm:px-1.5 sm:py-0.5"
-              @click="keyEditorOpen = !keyEditorOpen"
-            >
-              {{ keyEditorOpen ? "收起" : "粘贴" }}
-            </button>
-          </div>
-
-          <div class="flex items-center gap-1.5">
-            <button
-              type="button"
-              :disabled="pingMutation.isPending.value"
-              title="向当前模型与模态发起定向链路测通"
-              class="nexus-btn-secondary min-h-[36px] min-w-[68px] justify-center px-2.5 py-1 text-[11px] sm:min-h-0 sm:px-2"
-              @click="pingMutation.mutate()"
-            >
-              <Activity class="h-3.5 w-3.5 text-emerald-500" />
-              {{ pingMutation.isPending.value ? "测通中" : "测通" }}
-            </button>
-            <button
-              type="button"
-              title="打开五模态三语言代码调试与一键连通测试器"
-              class="nexus-btn-secondary min-h-[36px] px-2.5 py-1 text-[11px] sm:min-h-0 sm:px-2"
-              @click="curlTesterOpen = true"
-            >
-              <Code2 class="h-3.5 w-3.5 text-indigo-500" />
-              代码
-            </button>
-            <button
-              type="button"
-              title="打开网关密钥管理、状态码分布与调用流水抽屉"
-              class="nexus-btn-secondary min-h-[36px] px-2.5 py-1 text-[11px] sm:min-h-0 sm:px-2"
-              @click="keysDrawerOpen = true"
-            >
-              <KeyRound class="h-3.5 w-3.5 text-amber-500" />
-              密钥
-            </button>
-            <button
-              type="button"
-              class="nexus-btn-secondary min-h-[36px] min-w-[36px] p-2 sm:min-h-0 sm:min-w-0 sm:p-1"
-              title="刷新在线模型与归档"
-              @click="refreshAll"
-            >
-              <RefreshCw class="h-3.5 w-3.5" :class="depsQuery.isFetching.value ? 'animate-spin' : ''" />
-            </button>
-          </div>
+            {{ keyEditorOpen ? "收起" : "粘贴" }}
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center justify-end gap-0.5 sm:col-start-2 sm:row-start-1 sm:gap-1.5">
+          <button
+            type="button"
+            :disabled="pingMutation.isPending.value"
+            title="向当前模型与模态发起定向链路测通"
+            class="gateway-tool"
+            @click="pingMutation.mutate()"
+          >
+            <Activity class="hidden h-4 w-4 sm:inline" />
+            {{ pingMutation.isPending.value ? "测通中" : "测通" }}
+          </button>
+          <button
+            type="button"
+            title="打开五模态三语言代码调试与一键连通测试器"
+            class="gateway-tool"
+            @click="curlTesterOpen = true"
+          >
+            <Code2 class="hidden h-4 w-4 sm:inline" />
+            代码
+          </button>
+          <button
+            type="button"
+            title="打开网关密钥管理、状态码分布与调用流水抽屉"
+            class="gateway-tool"
+            @click="keysDrawerOpen = true"
+          >
+            <KeyRound class="hidden h-4 w-4 sm:inline" />
+            密钥
+          </button>
+          <button
+            type="button"
+            class="gateway-tool"
+            aria-label="刷新在线模型与归档" title="刷新在线模型与归档"
+            @click="refreshAll"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="depsQuery.isFetching.value ? 'animate-spin' : ''" />
+          </button>
         </div>
       </div>
 
@@ -767,19 +757,19 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 
       <div
         v-else-if="!depsQuery.isLoading.value && currentTabOnlineDeps.length === 0"
-        class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/8 px-3 py-1 text-[11px] text-sky-800 dark:text-sky-200"
+        class="mt-2 flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-nexus-accent-soft px-2.5 text-nexus-secondary sm:py-1"
       >
         <span class="inline-flex items-center gap-1.5">
           <Rocket class="h-3.5 w-3.5 shrink-0 text-sky-500" />
           {{
             activeTab === "transcription"
-              ? "当前暂无在线语音转写模型，可手输兼容 Whisper 标识或前往广场部署/社区导入语音识别模型。"
-              : `当前暂无在线「${TAB_LABEL_MAP[activeTab]}」模型，部署一款对应模态模型即可直接体验。`
+              ? "暂无在线语音转写模型，可手输兼容 Whisper 的模型标识。"
+              : `当前暂无在线「${TAB_LABEL_MAP[activeTab]}」模型`
           }}
         </span>
         <button
           type="button"
-          class="inline-flex items-center gap-1 font-semibold text-sky-600 hover:underline dark:text-sky-300"
+          class="inline-flex min-h-11 items-center gap-1 font-semibold text-nexus-accent hover:underline sm:min-h-6"
           @click="goDeployCurrentModality"
         >
           去模型广场部署
@@ -797,7 +787,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         </div>
         <div class="flex items-center gap-2">
           <span class="font-mono text-nexus-muted">{{ formatLatencyMs(pingResult.latency_ms) }}</span>
-          <button type="button" class="text-nexus-muted hover:text-nexus-text" @click="pingResult = null">
+          <button type="button" class="text-nexus-muted hover:text-nexus-text" aria-label="关闭测通结果" @click="pingResult = null">
             <X class="h-3 w-3" />
           </button>
         </div>
@@ -891,3 +881,9 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     />
   </div>
 </template>
+
+<style scoped>
+.gateway-tool {
+  @apply inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-md px-1 text-nexus-secondary hover:bg-nexus-elevated disabled:opacity-50 sm:min-h-9 sm:gap-1.5 sm:px-2.5;
+}
+</style>

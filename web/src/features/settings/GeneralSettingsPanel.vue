@@ -50,18 +50,17 @@ const restoreOnboardingMutation = useMutation({
 </script>
 
 <template>
-  <div class="space-y-4">
-    <SoftwareUpdatePanel />
+  <div class="general-panels">
     <SettingsDraftForm title="站点设置">
-      <label class="block space-y-1 text-xs text-nexus-muted">
+      <label class="block space-y-2 text-xs font-medium text-nexus-secondary">
         <span>控制台站点名称</span>
         <input v-model="form.site_title" type="text" maxlength="40" placeholder="例如：星穹算力台" class="nexus-input" />
       </label>
-      <label class="flex cursor-pointer items-center gap-2.5 text-xs text-nexus-text">
+      <label class="flex cursor-pointer items-start gap-2.5 text-xs leading-relaxed text-nexus-secondary">
         <input
           v-model="form.privacy_mask_default"
           type="checkbox"
-          class="h-4 w-4 rounded accent-blue-600"
+          class="mt-0.5 size-4 shrink-0 rounded accent-blue-600"
         />
         默认开启录屏与演示隐私打码（自动脱敏展示邮箱、账号别名、节点地址、代理与回调链接）
       </label>
@@ -71,12 +70,13 @@ const restoreOnboardingMutation = useMutation({
       </div>
     </SettingsDraftForm>
 
-    <section class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
+    <section class="nexus-card appearance-panel min-w-0 space-y-4 p-4 text-xs sm:p-5">
       <div class="flex items-center gap-2">
         <SlidersHorizontal class="h-4 w-4 text-blue-500" />
-        <span class="font-semibold text-nexus-text">外观、字号与排版密度</span>
+        <span class="text-base font-semibold text-nexus-text">外观、字号与排版密度</span>
       </div>
-      <div class="flex flex-wrap items-center gap-2.5">
+      <div class="preference-rows">
+        <span>排版密度</span>
         <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5">
           <button
             type="button"
@@ -103,6 +103,7 @@ const restoreOnboardingMutation = useMutation({
             高密紧凑
           </button>
         </div>
+        <span>界面主题</span>
         <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5">
           <button
             type="button"
@@ -131,6 +132,7 @@ const restoreOnboardingMutation = useMutation({
             黑曜石
           </button>
         </div>
+        <span>文字大小</span>
         <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5">
           <button
             v-for="preset in FONT_SCALE_PRESETS"
@@ -151,7 +153,7 @@ const restoreOnboardingMutation = useMutation({
       </div>
     </section>
 
-    <section class="nexus-card flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5">
+    <section class="nexus-card flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5 lg:col-span-2">
       <div class="flex min-w-0 items-center gap-3.5">
         <div
           class="num-tabular flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border text-base font-bold"
@@ -230,5 +232,31 @@ const restoreOnboardingMutation = useMutation({
         </button>
       </div>
     </section>
+    <SoftwareUpdatePanel class="lg:col-span-2" />
   </div>
 </template>
+
+<style scoped>
+.general-panels { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.preference-rows {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) auto;
+  align-items: center;
+  gap: 12px 16px;
+  color: var(--nexus-secondary);
+}
+.preference-rows > div { justify-self: end; padding: 3px; border-radius: 10px; }
+.preference-rows button { min-width: 50px; min-height: 32px; justify-content: center; }
+@media (min-width: 1024px) {
+  .general-panels { grid-template-columns: minmax(0,1fr) minmax(0,1fr); }
+}
+@media (max-width: 639px) {
+  .preference-rows button { min-height: 44px; }
+  .preference-rows { column-gap: 5px; }
+}
+@media (max-width: 389px) {
+  .preference-rows { grid-template-columns: minmax(0, 1fr); row-gap: 8px; }
+  .preference-rows > div { justify-self: stretch; }
+  .preference-rows button { flex: 1; }
+}
+</style>

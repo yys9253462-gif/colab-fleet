@@ -1,26 +1,22 @@
 <script setup lang="ts">
 // 多区域并发抢卡指挥台：顶部四指标态势感知、快捷场景预设、三步精雕抢卡配置与深空实时事件流
-import { computed, reactive, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   Activity,
-  ArrowDown,
-  ArrowUp,
   BookmarkPlus,
-  Check,
   Flame,
   Globe,
   Play,
   ShieldCheck,
-  Sparkles,
+  Check,
   Square,
   Terminal,
   Trash2,
   Trophy,
   Users,
-  X,
   Zap
 } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
@@ -33,6 +29,10 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import RacerLogTerminal from "./RacerLogTerminal.vue";
 import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
+import RacerAccountPicker from "./RacerAccountPicker.vue";
+import RacerGpuPriority from "./RacerGpuPriority.vue";
+import { balanceLabel, canRaceNormally, publicBalanceUnreported } from "./racerAccounts";
+import { GPU_TIERS, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask } from "./taskStatus";
 import ZeroCUT4Form from "./ZeroCUT4Form.vue";
@@ -53,15 +53,6 @@ type ClearRacerHistoryRequest = components["schemas"]["ClearRacerHistoryRequest"
 type ClearRacerHistoryResult = components["schemas"]["ClearRacerHistoryResult"];
 type DeletePresetOutputBody = components["schemas"]["DeletePresetOutputBody"];
 type RacerLogEntry = components["schemas"]["RacerLogEntry"];
-
-const GPU_TIERS = [
-  { id: "G4-Blackwell-96GB", shortName: "G4-Blackwell", vram: "96 GB", badge: "旗舰" },
-  { id: "H100-80GB", shortName: "H100", vram: "80 GB", badge: "算力王" },
-  { id: "A100-80GB", shortName: "A100-80G", vram: "80 GB", badge: "大显存" },
-  { id: "A100-40GB", shortName: "A100-40G", vram: "40 GB", badge: "主力" },
-  { id: "L4-24GB", shortName: "L4", vram: "24 GB", badge: "性价比" },
-  { id: "T4-16GB", shortName: "T4", vram: "16 GB", badge: "入门" }
-];
 
 const BUILTIN_QUICK_SCENES = [
   {
@@ -93,40 +84,6 @@ const ui = useUiStore();
 const draftStore = useDraftStore();
 const queryClient = useQueryClient();
 
-const REGION_PREFS_KEY = "nexus_v2_racer_region_prefs";
-
-interface RacerRegionPrefs {
-  multiRegionEnabled?: boolean;
-  regionCodes?: string[];
-  includeDirectRegion?: boolean;
-  regionProbeConcurrency?: number;
-  autoKeepAlive?: boolean;
-}
-
-function readRegionPrefs(): RacerRegionPrefs | null {
-  try {
-    const raw = localStorage.getItem(REGION_PREFS_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed as RacerRegionPrefs;
-  } catch {
-    return null;
-  }
-}
-
-function saveRegionPrefs(prefs: RacerRegionPrefs): void {
-  try {
-    localStorage.setItem(REGION_PREFS_KEY, JSON.stringify(prefs));
-  } catch {
-    // 无痕或存储受限时忽略持久化失败
-  }
-}
-
-const initialPrefs = readRegionPrefs();
-const hasSavedRegionCodes = Array.isArray(initialPrefs?.regionCodes);
-
-const draftSourceBanner = ref("");
 const presetModalOpen = ref(false);
 const pendingDeletePreset = ref<PresetOut | null>(null);
 const confirmClearTasksOpen = ref(false);
@@ -143,53 +100,10 @@ const modeLinks = [
   { name: "0 CU · 尝试 T4", to: "/racer?zero_cu_t4=1" }
 ];
 const currentModeLink = computed(() => modeLinks[zeroCUMode.value ? 2 : singleMode.value ? 1 : 0].to);
-const singleAccount = ref("");
-const singleGpu = ref("T4-16GB");
 const suppressSeedLogs = ref(false);
 const terminalClearToken = ref(0);
-const autoSelectedRegionsDone = ref(hasSavedRegionCodes);
 const retryingTaskId = ref<string | null>(null);
 const deletingTaskId = ref<string | null>(null);
-
-const form = reactive({
-  name: "多区域并发抢卡",
-  gpuPriority: ["G4-Blackwell-96GB", "A100-40GB", "L4-24GB"] as string[],
-  minVramGB: 0 as number | "",
-  intervalSeconds: 5,
-  maxAttempts: 0,
-  // null 表示全池。手动取消最后一个账号后，保留空名单直到用户明确恢复全池。
-  accountIds: null as string[] | null,
-  multiRegionEnabled: initialPrefs?.multiRegionEnabled ?? true,
-  regionCodes: Array.isArray(initialPrefs?.regionCodes) ? [...initialPrefs.regionCodes] : ([] as string[]),
-  includeDirectRegion: initialPrefs?.includeDirectRegion ?? true,
-  regionProbeConcurrency:
-    typeof initialPrefs?.regionProbeConcurrency === "number" &&
-    initialPrefs.regionProbeConcurrency >= 1 &&
-    initialPrefs.regionProbeConcurrency <= 6
-      ? Math.round(initialPrefs.regionProbeConcurrency)
-      : 3,
-  autoKeepAlive: initialPrefs?.autoKeepAlive ?? true
-});
-
-watch(
-  () => [
-    form.multiRegionEnabled,
-    [...form.regionCodes],
-    form.includeDirectRegion,
-    form.regionProbeConcurrency,
-    form.autoKeepAlive
-  ],
-  () => {
-    saveRegionPrefs({
-      multiRegionEnabled: form.multiRegionEnabled,
-      regionCodes: [...form.regionCodes],
-      includeDirectRegion: form.includeDirectRegion,
-      regionProbeConcurrency: form.regionProbeConcurrency,
-      autoKeepAlive: form.autoKeepAlive
-    });
-  },
-  { deep: true }
-);
 
 const accountsQuery = useQuery({ queryKey: ["accounts-summary"], queryFn: () => apiFetch<AccountListSummary>("/api/accounts"), refetchInterval: 15_000 });
 const requestMode = computed(() => {
@@ -200,115 +114,8 @@ const proxiesQuery = useQuery({ queryKey: ["proxies-overview"], queryFn: () => a
 const presetsQuery = useQuery({ queryKey: ["racer-presets"], queryFn: () => apiFetch<ListPresetsOutputBody>("/api/racer/presets") });
 const tasksQuery = useQuery({ queryKey: ["racer-tasks"], queryFn: () => apiFetch<ListTasksOutputBody>("/api/racer/tasks?limit=40"), refetchInterval: 6_000 });
 
-function resolveGpuTierId(raw: string): string | null {
-  const norm = raw.trim().toLowerCase();
-  if (!norm) return null;
-  const matched = GPU_TIERS.find(
-    (t) =>
-      t.id.toLowerCase() === norm ||
-      t.shortName.toLowerCase() === norm ||
-      t.id.toLowerCase().startsWith(norm)
-  );
-  return matched ? matched.id : null;
-}
-
-function parseQueryList(raw: unknown): string[] {
-  const items: string[] = [];
-  const list = Array.isArray(raw) ? raw : [raw];
-  for (const item of list) {
-    if (typeof item !== "string") continue;
-    for (const part of item.split(",")) {
-      const clean = part.trim();
-      if (clean) items.push(clean);
-    }
-  }
-  return Array.from(new Set(items));
-}
-
-// 实时响应跨页及原地抢卡草稿（根治已在 /racer 页内打开算力换算器点击「去抢卡」草稿被静默吞没问题）
-watch(
-  () => draftStore.racerDraft,
-  (pending) => {
-    if (!pending) return;
-    const draft = draftStore.consumeRacerDraft();
-    if (!draft) return;
-    const parts: string[] = [];
-    const resolvedTiers = draft.gpuTiers
-      .map((t) => resolveGpuTierId(t) || t.trim())
-      .filter(Boolean);
-    if (resolvedTiers.length > 0) {
-      form.gpuPriority = Array.from(new Set(resolvedTiers));
-      if (singleMode.value) singleGpu.value = form.gpuPriority[0];
-      parts.push(`显卡档位 ${form.gpuPriority.join(" / ")}`);
-    }
-    if (draft.accountIds) {
-      form.accountIds = Array.from(new Set(draft.accountIds));
-      if (singleMode.value) singleAccount.value = form.accountIds[0] ?? "";
-      parts.push(`预选 ${form.accountIds.length} 个参与账号`);
-    }
-    if (draft.regionCodes && draft.regionCodes.length > 0) {
-      form.regionCodes = Array.from(new Set(draft.regionCodes.map((r) => r.toUpperCase())));
-      form.multiRegionEnabled = true;
-      parts.push(`探测区域 ${form.regionCodes.join(" / ")}`);
-    }
-    const baseLabel = draft.sourceLabel || "来源页面快捷直达";
-    draftSourceBanner.value = parts.length > 0 ? `${baseLabel}（已预填：${parts.join(" · ")}）` : baseLabel;
-  },
-  { immediate: true }
-);
-
-// 支持通过路由查询参数（?gpu=&account=&accounts=&region=）直达预选，消费后清理 URL 避免刷新重复覆盖
-watch(
-  () => [route.query.gpu, route.query.account, route.query.accounts, route.query.region] as const,
-  ([rawGpu, rawAccount, rawAccounts, rawRegion]) => {
-    const gpuList = parseQueryList(rawGpu)
-      .map((g) => resolveGpuTierId(g))
-      .filter((g): g is string => Boolean(g));
-    const accountList = Array.from(new Set([...parseQueryList(rawAccount), ...parseQueryList(rawAccounts)]));
-    const regionList = parseQueryList(rawRegion).map((r) => r.toUpperCase());
-    if (gpuList.length === 0 && accountList.length === 0 && regionList.length === 0) return;
-
-    const parts: string[] = [];
-    if (gpuList.length > 0) {
-      form.gpuPriority = gpuList;
-      if (singleMode.value) singleGpu.value = gpuList[0];
-      parts.push(`显卡档位 ${gpuList.join(" / ")}`);
-    }
-    if (accountList.length > 0) {
-      form.accountIds = accountList;
-      if (singleMode.value) singleAccount.value = accountList[0];
-      parts.push(`预选 ${accountList.length} 个参与账号`);
-    }
-    if (regionList.length > 0) {
-      form.regionCodes = regionList;
-      form.multiRegionEnabled = true;
-      parts.push(`探测区域 ${regionList.join(" / ")}`);
-    }
-    draftSourceBanner.value = `快捷直达预填完成（${parts.join(" · ")}）`;
-
-    const cleanQuery = { ...route.query };
-    delete cleanQuery.gpu;
-    delete cleanQuery.account;
-    delete cleanQuery.accounts;
-    delete cleanQuery.region;
-    void router.replace({ query: cleanQuery });
-  },
-  { immediate: true }
-);
-
-const minVramGB = computed(() => form.minVramGB === "" ? 0 : form.minVramGB);
-const numericInputError = computed(() => {
-  if (!Number.isFinite(minVramGB.value) || minVramGB.value < 0 || minVramGB.value > 128) {
-    return "最低显存须为 0 至 128 GB。";
-  }
-  if (!Number.isFinite(form.intervalSeconds) || form.intervalSeconds < 1 || form.intervalSeconds > 3600) {
-    return "轮询间隔须为 1 至 3600 秒。";
-  }
-  if (!Number.isInteger(form.maxAttempts) || form.maxAttempts < 0 || form.maxAttempts > 100000) {
-    return "最大轮数须为 0 至 100000 的整数，填 0 表示持续抢卡。";
-  }
-  return "";
-});
+const { form, singleAccount, singleGpu, draftSourceBanner, autoSelectedRegionsDone, minVramGB, numericInputError } =
+  useRacerDraft(singleMode);
 
 function buildRequest(): StartRacerRequest {
   if (singleMode.value) {
@@ -514,24 +321,6 @@ const zeroCUAccounts = computed(() => {
 const singleSelected = computed(() => accounts.value.find((acc) => acc.id === singleAccount.value));
 const canStartSingle = computed(() => requestMode.value && singleSelected.value && canRaceNormally(singleSelected.value));
 
-function canRaceNormally(acc: Account): boolean {
-  return acc.active_gpu_count === 0 && acc.status === "active" && !(acc.cu_balance_reported && acc.cu_balance <= 0);
-}
-
-function publicBalanceUnreported(acc: Account): boolean {
-  return acc.cu_balance_reported === false && (!acc.cli_managed || acc.cli_web_oauth);
-}
-function balanceLabel(acc: Account, single: boolean): string {
-  if (acc.cu_balance_reported === false && acc.cli_web_oauth) return "余额未公开";
-  if (acc.cu_balance_reported === false) return acc.cli_managed ? "待同步" : "未公开";
-  return single ? `${acc.cu_balance.toFixed(1)} 计算单元` : `${acc.cu_balance.toFixed(0)} 计算单元`;
-}
-function accountChannelTag(acc: Account): string {
-  if (acc.cli_managed && !acc.cli_web_oauth) return "CLI多区域";
-  if (acc.cli_web_oauth) return "公开直连";
-  return "多区域";
-}
-
 const participating = computed(() => {
   const ids = form.accountIds;
   return ids === null ? healthyAccounts.value : healthyAccounts.value.filter((acc) => ids.includes(acc.id));
@@ -645,25 +434,6 @@ const activeSeedLogs = computed<RacerLogEntry[]>(() => {
   return picked?.logs ?? [];
 });
 
-function gpuTierIndex(id: string): number {
-  return form.gpuPriority.indexOf(id);
-}
-
-function toggleGpuTier(id: string): void {
-  const idx = form.gpuPriority.indexOf(id);
-  if (idx >= 0) form.gpuPriority.splice(idx, 1);
-  else form.gpuPriority.push(id);
-}
-
-function moveGpuTier(id: string, delta: -1 | 1): void {
-  const idx = form.gpuPriority.indexOf(id);
-  const next = idx + delta;
-  if (idx < 0 || next < 0 || next >= form.gpuPriority.length) return;
-  const copy = [...form.gpuPriority];
-  [copy[idx], copy[next]] = [copy[next], copy[idx]];
-  form.gpuPriority = copy;
-}
-
 function toggleSelection(list: string[], id: string): void {
   const idx = list.indexOf(id);
   if (idx >= 0) list.splice(idx, 1);
@@ -765,8 +535,8 @@ function deployWonTask(task: RacerTaskOut): void {
       :retrying="tasksQuery.isFetching.value"
       @retry="tasksQuery.refetch()"
     />
-    <div class="flex flex-wrap items-center gap-2">
-      <nav aria-label="申请方式" class="flex flex-wrap gap-1 rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs sm:w-fit">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <nav aria-label="申请方式" class="grid w-full grid-cols-3 gap-1 rounded-xl bg-nexus-elevated p-1 text-xs sm:flex sm:w-auto sm:text-sm">
         <RouterLink
           v-for="link in modeLinks"
           :key="link.to"
@@ -775,12 +545,18 @@ function deployWonTask(task: RacerTaskOut): void {
           v-slot="{ href, navigate }"
         >
           <a :href="href" :aria-current="currentModeLink === link.to ? 'page' : undefined"
-             class="inline-flex min-h-9 items-center justify-center rounded-lg px-3 font-medium"
-             :class="currentModeLink === link.to ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300' : 'text-nexus-muted hover:bg-nexus-elevated'"
+             class="inline-flex min-h-11 items-center justify-center rounded-lg px-1 text-center font-semibold transition-colors sm:min-h-9 sm:px-4"
+             :class="currentModeLink === link.to ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-secondary hover:text-nexus-accent'"
              @click="navigate">{{ link.name }}</a>
         </RouterLink>
       </nav>
-      <span role="status" aria-label="本次申请运行模式" class="text-xs text-nexus-muted">
+      <span
+        role="status"
+        aria-label="本次申请运行模式"
+        class="inline-flex items-center gap-2 text-xs font-semibold"
+        :class="requestMode === 'live' ? 'text-amber-800 dark:text-amber-300' : 'text-nexus-secondary'"
+      >
+        <span class="h-2 w-2 rounded-full" :class="requestMode === 'live' ? 'bg-amber-500' : 'bg-nexus-muted'" aria-hidden="true" />
         {{ requestMode === "live" ? "真实云端申请" : requestMode === "simulation" ? "演练申请" : "尚未确认申请模式" }}
       </span>
     </div>
@@ -794,7 +570,7 @@ function deployWonTask(task: RacerTaskOut): void {
     </div>
 
     <!-- 顶部 4 格调度态势概览 -->
-    <div v-if="fullMode" class="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
+    <div v-if="fullMode" class="grid grid-cols-1 gap-3 min-[360px]:grid-cols-2 sm:gap-4 xl:grid-cols-4">
       <MetricCard
         label="当前竞速状态"
         :value="!hasTaskList ? '状态未知' : runningTasksCount > 0 ? runningTasksCount : '待命'"
@@ -853,9 +629,9 @@ function deployWonTask(task: RacerTaskOut): void {
       @retry="presetsQuery.refetch()"
     />
     <div v-if="fullMode" class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
-          <Flame class="h-3.5 w-3.5 text-amber-500" />
+      <div class="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full">
+        <span class="inline-flex items-center gap-2 text-sm font-semibold text-nexus-text max-sm:w-full sm:mr-2">
+          <Flame class="h-4 w-4 text-nexus-accent" />
           {{ presets.length > 0 ? "我的策略预设" : "快捷抢卡场景" }}
         </span>
 
@@ -864,28 +640,29 @@ function deployWonTask(task: RacerTaskOut): void {
             v-for="scene in BUILTIN_QUICK_SCENES"
             :key="scene.id"
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] transition-all"
+            class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 transition-colors max-sm:flex-1 sm:min-h-9 sm:px-3"
+            :aria-pressed="isSceneMatched(scene)"
             :class="
               isSceneMatched(scene)
-                ? 'border-sky-500/55 bg-sky-500/14 font-semibold text-sky-700 shadow-sm dark:text-sky-300'
-                : 'border-nexus-border bg-nexus-elevated/80 text-nexus-text hover:border-sky-500/40 hover:bg-sky-500/8'
+                ? 'border-nexus-accent/50 bg-nexus-accent-soft font-semibold text-nexus-accent'
+                : 'border-transparent bg-nexus-elevated/80 text-nexus-text hover:border-nexus-accent/40'
             "
             @click="applyQuickScene(scene)"
           >
-            <Sparkles class="h-3 w-3 shrink-0 text-sky-500" />
+            <Check class="hidden h-3.5 w-3.5 shrink-0 sm:block" :class="{ invisible: !isSceneMatched(scene) }" aria-hidden="true" />
             <span>{{ scene.name }}</span>
-            <span class="hidden text-[10px] font-normal text-nexus-muted sm:inline">· {{ scene.subtitle }}</span>
+            <span class="hidden text-xs font-normal text-nexus-muted sm:inline">· {{ scene.subtitle }}</span>
           </button>
         </template>
 
         <div
           v-for="preset in presets"
           :key="preset.id"
-          class="inline-flex items-center gap-1 rounded-xl border border-nexus-border bg-nexus-elevated py-1 pl-3 pr-1.5 transition hover:border-sky-500/40"
+          class="inline-flex max-w-full items-center gap-2 rounded-lg bg-nexus-elevated pl-3 hover:bg-nexus-accent-soft"
         >
           <button
             type="button"
-            class="font-medium text-nexus-text hover:text-sky-600 dark:hover:text-sky-400"
+            class="min-h-11 min-w-0 break-all py-1 font-medium text-nexus-text hover:text-nexus-accent sm:min-h-9"
             :title="preset.description || (preset.gpu_tiers ?? []).join(' → ')"
             @click="applyPreset(preset)"
           >
@@ -893,7 +670,7 @@ function deployWonTask(task: RacerTaskOut): void {
           </button>
           <button
             type="button"
-            class="rounded-md p-0.5 text-nexus-muted transition hover:bg-rose-500/10 hover:text-rose-500"
+            class="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-nexus-muted hover:bg-rose-500/10 hover:text-rose-600 sm:h-9 sm:w-9"
             title="删除预设"
             @click="pendingDeletePreset = preset"
           >
@@ -902,14 +679,14 @@ function deployWonTask(task: RacerTaskOut): void {
         </div>
       </div>
 
-      <button type="button" class="nexus-btn-secondary py-1.5" :disabled="Boolean(numericInputError) || !form.gpuPriority.length || selectedAccountIds?.length === 0" @click="presetModalOpen = true">
-        <BookmarkPlus class="h-3.5 w-3.5 text-amber-500" />
+      <button type="button" class="nexus-btn-secondary max-sm:min-h-11 max-sm:w-full" :disabled="Boolean(numericInputError) || !form.gpuPriority.length || selectedAccountIds?.length === 0" @click="presetModalOpen = true">
+        <BookmarkPlus class="h-4 w-4 text-nexus-accent" />
         保存当前方案
       </button>
     </div>
 
     <!-- 主体双栏（宽屏 5:7 黄金比例，左右自然流畅随页滚动不截断） -->
-    <div class="grid items-start gap-5 xl:grid-cols-12">
+    <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
       <ZeroCUT4Form
         v-if="zeroCUMode"
         :accounts="zeroCUAccounts"
@@ -921,14 +698,14 @@ function deployWonTask(task: RacerTaskOut): void {
         @submit="submitZeroCUT4"
       />
       <!-- 单账号单次申请精简视图 -->
-      <section v-else-if="singleMode" class="nexus-card space-y-4 p-5 text-sm xl:col-span-5">
+      <section v-else-if="singleMode" class="nexus-card min-w-0 space-y-4 p-4 text-sm sm:p-5 xl:col-span-5">
         <div>
           <h2 class="text-base font-semibold">申请一台显卡</h2>
           <p class="mt-1 text-xs leading-relaxed text-nexus-muted">选一个账号和显卡型号，仅尝试一轮。申请成功后可在「显卡池」查看或停止节点。</p>
         </div>
         <label class="block space-y-1.5">
           <span id="single-account-label">算力账号</span>
-          <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-input">
+          <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-select min-h-11">
             <option value="" disabled>选择用于本次申请的账号</option>
             <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc)">
               {{ acc.alias }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : balanceLabel(acc, true) }}
@@ -936,45 +713,39 @@ function deployWonTask(task: RacerTaskOut): void {
           </select>
         </label>
         <p v-if="singleSelected && singleSelected.active_gpu_count > 0" role="status" class="text-xs text-nexus-muted">
-          此账号已有显卡，请选择其他账号或先到<RouterLink to="/gpu-pool" class="text-sky-600 underline">显卡池</RouterLink>释放。
+          此账号已有显卡，请选择其他账号或先到<RouterLink to="/gpu-pool" class="text-nexus-accent underline">显卡池</RouterLink>释放。
         </p>
         <p v-else-if="accounts.length && !freeAccounts.length" role="status" class="text-xs text-nexus-muted">
-          全部账号已有显卡，可到<RouterLink to="/gpu-pool" class="text-sky-600 underline">显卡池</RouterLink>查看和释放。
+          全部账号已有显卡，可到<RouterLink to="/gpu-pool" class="text-nexus-accent underline">显卡池</RouterLink>查看和释放。
         </p>
         <p v-else-if="zeroCUAccounts.length && (!singleSelected || !canStartSingle)" role="status" class="text-xs text-nexus-muted">
-          已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-sky-600 underline">零余额档位</RouterLink>单次申请标准 T4。
+          已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-nexus-accent underline">零余额档位</RouterLink>单次申请标准 T4。
         </p>
         <p v-else-if="singleSelected?.cli_web_oauth" class="text-xs leading-relaxed text-nexus-muted">云端未公开该账号的计算单元余额，控制台将通过云端公开接口申请显卡。</p>
         <p v-else-if="singleSelected?.cli_managed" class="text-xs leading-relaxed text-nexus-muted">原生命令行通道使用服务器直连。</p>
         <p v-else-if="singleSelected && publicBalanceUnreported(singleSelected)" class="text-xs leading-relaxed text-nexus-muted">云端未公开该账号的计算单元余额，提交时将先查询所选显卡是否可申请。</p>
-        <RouterLink v-if="!accountsQuery.isLoading.value && !accounts.length" to="/accounts" class="text-sm text-sky-600 underline">连接首个算力账号</RouterLink>
+        <RouterLink v-if="!accountsQuery.isLoading.value && !accounts.length" to="/accounts" class="text-sm text-nexus-accent underline">连接首个算力账号</RouterLink>
         <label class="block space-y-1.5">
           <span id="single-gpu-label">显卡型号</span>
-          <select v-model="singleGpu" aria-labelledby="single-gpu-label" class="nexus-input">
+          <select v-model="singleGpu" aria-labelledby="single-gpu-label" class="nexus-select min-h-11">
             <option v-for="gpu in GPU_TIERS" :key="gpu.id" :value="gpu.id">{{ gpu.shortName }} ({{ gpu.vram }})</option>
           </select>
         </label>
-        <button type="button" class="nexus-btn-primary" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
+        <button type="button" class="nexus-btn-primary min-h-11 w-full" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
           {{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
         </button>
       </section>
 
       <!-- 完整三步精雕竞速配置面板（随页面自然流畅滚动，绝不吸顶截断底部按钮） -->
-      <section v-else class="nexus-card relative overflow-hidden p-5 text-xs xl:col-span-5">
-        <span
-          aria-hidden="true"
-          class="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-sky-500/75 via-indigo-500/60 to-transparent"
-        />
-
-        <!-- 标题头 -->
-        <div class="mb-4 flex items-center justify-between gap-2">
+      <section v-else class="nexus-card min-w-0 p-4 text-xs sm:p-5 xl:col-span-5">
+        <div class="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-4">
           <div class="flex items-center gap-2.5">
-            <div class="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400/20 to-sky-500/20 text-amber-500">
+            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
               <Zap class="h-4 w-4" />
             </div>
             <div>
-              <h2 class="text-sm font-semibold leading-tight text-nexus-text">竞速抢卡配置</h2>
-              <p class="text-[11px] text-nexus-muted">多档位按优先级轮询 · 首胜自动释放冗余</p>
+              <h2 class="text-base font-semibold text-nexus-text">竞速抢卡配置</h2>
+              <p class="text-xs text-nexus-muted">多档位按优先级轮询 · 首胜自动释放冗余</p>
             </div>
           </div>
           <StatusBadge
@@ -987,240 +758,41 @@ function deployWonTask(task: RacerTaskOut): void {
         </div>
 
         <div class="space-y-4">
-          <!-- 步骤 01：显卡档位与显存门槛 -->
-          <div class="space-y-2.5">
-            <div class="flex items-center justify-between">
-              <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
-                <span class="inline-flex h-4 w-4 items-center justify-center rounded-md bg-sky-500/15 font-mono text-[10px] text-sky-600 dark:text-sky-400">01</span>
-                显卡档位优先级
-              </span>
-              <span class="text-[11px] text-nexus-muted">点击勾选 · 可下方调序</span>
-            </div>
-
-            <div class="grid grid-cols-2 gap-2.5">
-              <button
-                v-for="tier in GPU_TIERS"
-                :key="tier.id"
-                type="button"
-                :aria-pressed="gpuTierIndex(tier.id) >= 0"
-                class="group relative flex min-w-0 flex-col items-start rounded-xl border px-3 py-2.5 text-left transition-all"
-                :class="
-                  gpuTierIndex(tier.id) >= 0
-                    ? 'border-blue-500/60 bg-blue-500/10 shadow-sm ring-1 ring-blue-500/20'
-                    : 'border-nexus-border bg-nexus-elevated/70 hover:border-blue-500/35 hover:bg-nexus-elevated'
-                "
-                @click="toggleGpuTier(tier.id)"
-              >
-                <div class="flex w-full items-center justify-between gap-2">
-                  <span
-                    class="whitespace-nowrap text-xs font-semibold"
-                    :class="gpuTierIndex(tier.id) >= 0 ? 'text-blue-700 dark:text-blue-300' : 'text-nexus-text'"
-                  >
-                    {{ tier.shortName }}
-                  </span>
-                  <span
-                    v-if="gpuTierIndex(tier.id) >= 0"
-                    class="inline-flex h-4 shrink-0 min-w-[1.25rem] items-center justify-center rounded-full bg-gradient-to-b from-blue-600 to-indigo-600 px-1.5 font-mono text-[10px] font-bold text-white"
-                  >
-                    #{{ gpuTierIndex(tier.id) + 1 }}
-                  </span>
-                  <span
-                    v-else
-                    class="shrink-0 whitespace-nowrap rounded-md border border-nexus-border/70 bg-nexus-surface/80 px-1.5 py-0.5 text-[10px] font-medium text-nexus-muted"
-                  >
-                    {{ tier.badge }}
-                  </span>
-                </div>
-                <span class="num-tabular mt-1 text-[11px] text-nexus-muted">显存 {{ tier.vram }}</span>
-              </button>
-            </div>
-
-            <!-- 选中顺序微调条 -->
-            <div v-if="form.gpuPriority.length > 0" class="flex flex-wrap items-center gap-1.5 rounded-xl border border-nexus-border/75 bg-nexus-elevated/50 px-2.5 py-2">
-              <span class="text-[10px] font-medium text-nexus-muted">顺序：</span>
-              <div
-                v-for="(tid, idx) in form.gpuPriority"
-                :key="tid"
-                class="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-nexus-surface py-1 pl-2 pr-1 font-mono text-[11px] text-nexus-text shadow-sm num-tabular sm:py-0.5"
-              >
-                <span class="font-semibold text-sky-600 dark:text-sky-400">#{{ idx + 1 }}</span>
-                <span>{{ tid }}</span>
-                <button
-                  type="button"
-                  :disabled="idx === 0"
-                  title="上移优先级"
-                  aria-label="上移优先级"
-                  class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-nexus-muted transition hover:bg-nexus-elevated hover:text-sky-500 disabled:opacity-25 sm:h-6 sm:w-6"
-                  @click="moveGpuTier(tid, -1)"
-                >
-                  <ArrowUp class="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-                </button>
-                <button
-                  type="button"
-                  :disabled="idx === form.gpuPriority.length - 1"
-                  title="下移优先级"
-                  aria-label="下移优先级"
-                  class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-nexus-muted transition hover:bg-nexus-elevated hover:text-sky-500 disabled:opacity-25 sm:h-6 sm:w-6"
-                  @click="moveGpuTier(tid, 1)"
-                >
-                  <ArrowDown class="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-                </button>
-                <button
-                  type="button"
-                  title="移出队列"
-                  aria-label="移出队列"
-                  class="inline-flex h-8 w-8 items-center justify-center rounded-lg text-nexus-muted transition hover:bg-rose-500/10 hover:text-rose-500 sm:h-6 sm:w-6"
-                  @click="toggleGpuTier(tid)"
-                >
-                  <X class="h-3.5 w-3.5 sm:h-3 sm:w-3" />
-                </button>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-2 gap-3 pt-0.5 sm:grid-cols-3">
-              <div>
-                <label for="racer-min-vram" class="mb-1 block text-[11px] font-medium text-nexus-muted">最低显存</label>
-                <div class="relative">
-                  <input id="racer-min-vram" v-model.number="form.minVramGB" type="number" min="0" max="128" step="any"
-                    aria-describedby="racer-min-vram-hint" class="nexus-input py-1.5 pl-3 pr-8 font-mono num-tabular" />
-                  <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-nexus-muted">GB</span>
-                </div>
-                <span id="racer-min-vram-hint" class="text-[10px] text-nexus-muted">0 或留空均不限</span>
-              </div>
-              <div>
-                <label for="racer-interval" class="mb-1 block text-[11px] font-medium text-nexus-muted">轮询间隔</label>
-                <div class="relative">
-                  <input id="racer-interval" v-model.number="form.intervalSeconds" type="number" min="1" max="3600" step="any" class="nexus-input py-1.5 pl-3 pr-8 font-mono num-tabular" />
-                  <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-nexus-muted">秒</span>
-                </div>
-              </div>
-              <div>
-                <label for="racer-rounds" class="mb-1 block text-[11px] font-medium text-nexus-muted">最大轮数</label>
-                <div class="relative">
-                  <input id="racer-rounds" v-model.number="form.maxAttempts" type="number" min="0" max="100000" step="1" class="nexus-input py-1.5 pl-3 pr-12 font-mono" />
-                  <span class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] text-nexus-muted">0=持续</span>
-                </div>
-              </div>
-            </div>
-            <p v-if="numericInputError" role="alert" class="text-xs text-rose-600 dark:text-rose-400">{{ numericInputError }}</p>
-          </div>
+          <RacerGpuPriority
+            v-model:gpu-priority="form.gpuPriority"
+            v-model:minVramGB="form.minVramGB"
+            v-model:interval-seconds="form.intervalSeconds"
+            v-model:max-attempts="form.maxAttempts"
+            :numeric-input-error="numericInputError"
+          />
 
           <hr class="border-nexus-border/60" />
 
-          <!-- 步骤 02：参与算力账号 -->
-          <div class="space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
-                <span class="inline-flex h-4 w-4 items-center justify-center rounded-md bg-emerald-500/15 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">02</span>
-                参与算力账号
-              </span>
-              <div class="flex items-center gap-2 text-[11px]">
-                <span class="text-nexus-muted">
-                  {{ selectedAccountIds === null ? `默认全池 ${healthyAccounts.length} 个` : `已指定 ${selectedAccountIds.length} 个` }}
-                </span>
-                <button
-                  v-if="form.accountIds !== null"
-                  type="button"
-                  class="font-medium text-sky-600 hover:underline dark:text-sky-400"
-                  @click="form.accountIds = null"
-                >
-                  恢复全池
-                </button>
-              </div>
-            </div>
-
-            <!-- 零账号引导卡片（消除空白洞，一步直达账号接入） -->
-            <div
-              v-if="isZeroAccounts"
-              data-testid="racer-zero-account-guide"
-              class="flex flex-col gap-2.5 rounded-xl border border-dashed border-amber-500/40 bg-amber-500/8 p-3.5 text-xs"
-            >
-              <div class="space-y-1">
-                <div class="font-semibold text-nexus-text">尚未接入可用算力账号</div>
-                <p class="text-[11px] leading-relaxed text-nexus-muted">
-                  多区域抢卡需要至少 1 个算力账号发起探测；请先前往「账号」通过原生命令行授权接入，或在仿真演练模式下手动建档体验。
-                </p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  class="nexus-btn-primary py-1.5 text-[11px]"
-                  @click="router.push('/accounts')"
-                >
-                  前往接入首个账号 →
-                </button>
-              </div>
-            </div>
-
-            <div v-else class="flex flex-wrap gap-1.5">
-              <button
-                v-for="acc in accounts"
-                :key="acc.id"
-                type="button"
-                :disabled="!canRaceNormally(acc)"
-                :aria-pressed="selectedAccountIds?.includes(acc.id) ?? false"
-                class="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] transition-all disabled:cursor-not-allowed disabled:border-dashed disabled:text-nexus-muted"
-                :class="
-                  selectedAccountIds?.includes(acc.id)
-                    ? 'border-sky-500/55 bg-sky-500/12 font-medium text-sky-700 shadow-sm dark:text-sky-300'
-                    : 'border-nexus-border bg-nexus-elevated/75 text-nexus-text hover:border-sky-500/35'
-                "
-                @click="toggleAccount(acc)"
-              >
-                <span
-                  class="h-1.5 w-1.5 shrink-0 rounded-full"
-                  :class="acc.active_gpu_count > 0 || acc.status !== 'active' ? 'bg-amber-400' : 'bg-emerald-500'"
-                />
-                <span class="font-semibold">{{ acc.alias }}</span>
-                <span v-if="acc.active_gpu_count > 0" class="rounded-md bg-amber-500/12 px-1.5 py-0.5 font-medium text-amber-800 dark:text-amber-300">
-                  已有显卡 · {{ acc.active_gpu_count }} 张
-                </span>
-                <span v-else class="font-mono text-[10px] text-nexus-muted">{{ balanceLabel(acc, false) }}</span>
-                <span
-                  class="rounded-md px-1.5 py-[2px] text-[9px] font-medium"
-                  :class="
-                    acc.cli_managed && !acc.cli_web_oauth
-                      ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300'
-                      : 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-300'
-                  "
-                >
-                  {{ accountChannelTag(acc) }}
-                </span>
-                <Check v-if="selectedAccountIds?.includes(acc.id)" class="h-3 w-3 shrink-0 text-sky-500" />
-              </button>
-            </div>
-
-            <p v-if="zeroCUAccounts.length && !participating.length" role="status" class="text-[11px] leading-relaxed text-nexus-muted">
-              已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-sky-600 underline">零余额档位</RouterLink>单次申请标准 T4。
-            </p>
-            <p v-else-if="accounts.length && !participating.length" role="status" class="text-[11px] leading-relaxed text-nexus-muted">
-              {{ form.accountIds === null ? "当前没有可参与抢卡的空闲账号。" : "指定范围内没有可参与的空闲账号，请重新选择或恢复全池。" }}
-              <RouterLink to="/gpu-pool" class="text-sky-600 underline dark:text-sky-400">查看显卡池</RouterLink>
-            </p>
-            <p v-else-if="skippedAccountCount" role="status" class="text-[11px] leading-relaxed text-nexus-muted">
-              已跳过 {{ skippedAccountCount }} 个已占用或不可用的指定账号。
-            </p>
-            <p v-if="mixedPublicAccounts" role="alert" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
-              请单独选择一个通过云端公开接口申请的账号。
-            </p>
-            <p v-else-if="accounts.some(publicBalanceUnreported)" class="text-[11px] leading-relaxed text-nexus-muted">
-              通过云端公开接口直接申请的账号需单独选择，也可使用
-              <RouterLink to="/racer?single=1" class="text-sky-600 underline dark:text-sky-400">单账号单次申请</RouterLink>。
-            </p>
-          </div>
+          <RacerAccountPicker
+            :accounts="accounts"
+            :selected-account-ids="selectedAccountIds"
+            :healthy-count="healthyAccounts.length"
+            :has-zero-balance="zeroCUAccounts.length > 0"
+            :participating-count="participating.length"
+            :skipped-account-count="skippedAccountCount"
+            :mixed-public-accounts="mixedPublicAccounts"
+            :is-zero-accounts="isZeroAccounts"
+            @toggle="toggleAccount"
+            @reset="form.accountIds = null"
+          />
 
           <hr class="border-nexus-border/60" />
 
           <!-- 步骤 03：调度通道与保活 -->
           <div class="space-y-2">
-            <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
-              <span class="inline-flex h-4 w-4 items-center justify-center rounded-md bg-indigo-500/15 font-mono text-[10px] text-indigo-600 dark:text-indigo-400">03</span>
+            <span class="inline-flex items-center gap-2 text-sm font-semibold text-nexus-text">
+              <span class="num-tabular inline-flex h-6 w-6 items-center justify-center rounded-md bg-nexus-accent-soft text-xs text-nexus-accent">03</span>
               调度通道与保活策略
             </span>
 
             <div
               v-if="directOnly"
-              class="space-y-2.5 rounded-2xl border border-sky-500/30 bg-gradient-to-br from-sky-500/8 via-nexus-elevated/70 to-indigo-500/8 p-3.5"
+              class="space-y-2.5 rounded-xl bg-nexus-elevated/60 p-3.5"
             >
               <div class="flex items-start gap-2.5">
                 <div class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400">
@@ -1228,12 +800,12 @@ function deployWonTask(task: RacerTaskOut): void {
                 </div>
                 <div class="space-y-0.5 leading-relaxed">
                   <div class="font-semibold text-nexus-text">云端公开接口直连通道</div>
-                  <p class="text-[11px] text-nexus-muted">
+                  <p class="text-xs text-nexus-muted">
                     通过云端公开接口直接查询显卡资格并申请，由平台自动分配运行区域。
                   </p>
                 </div>
               </div>
-              <label class="inline-flex cursor-pointer select-none items-center gap-1.5 border-t border-sky-500/15 pt-2 text-[11px] font-medium text-nexus-text">
+              <label class="inline-flex cursor-pointer select-none items-center gap-1.5 border-t border-sky-500/15 pt-2 text-xs font-medium text-nexus-text">
                 <input v-model="form.autoKeepAlive" type="checkbox" class="h-3.5 w-3.5 rounded accent-emerald-600" />
                 <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
                 胜出自动开启保活守护
@@ -1263,7 +835,7 @@ function deployWonTask(task: RacerTaskOut): void {
           <!-- 竞速中快捷状态条 -->
           <div
             v-if="activeRunningTask"
-            class="flex items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-700 dark:text-sky-300"
+            class="flex items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300"
           >
             <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
               <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
@@ -1283,7 +855,7 @@ function deployWonTask(task: RacerTaskOut): void {
             <button
               type="button"
               :disabled="!canStartRace || startMutation.isPending.value"
-              class="nexus-btn-primary flex-1 py-2.5 text-xs font-semibold shadow-md shadow-sky-500/20"
+              class="nexus-btn-primary min-h-11 flex-1 font-semibold"
               @click="triggerStartRacer"
             >
               <Play class="h-4 w-4" />
@@ -1298,7 +870,7 @@ function deployWonTask(task: RacerTaskOut): void {
             <button
               type="button"
               :disabled="stopMutation.isPending.value || (!tasksQuery.isError.value && runningTasksCount === 0)"
-              class="nexus-btn-danger shrink-0 whitespace-nowrap py-2.5 font-semibold"
+              class="nexus-btn-danger min-h-11 shrink-0 whitespace-nowrap font-semibold"
               @click="confirmStopAllOpen = true"
             >
               <Square class="h-3.5 w-3.5" />

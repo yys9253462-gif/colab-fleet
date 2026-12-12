@@ -313,7 +313,7 @@ function runTestNode(node: ProxyNodeOut): void {
       @retry="overviewQuery.refetch()"
     />
 
-    <!-- 精简顶部核状态条 + 核心操作栏（消除与顶栏重复的 H2 标题，多还 52px 首屏视野） -->
+    <!-- 顶部内核状态与订阅操作 -->
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2">
         <StatusBadge
@@ -328,36 +328,36 @@ function runTestNode(node: ProxyNodeOut): void {
           title="已编译开启高速抗丢包传输协议（QUIC/Hysteria2），提升海外抢卡连接稳定度"
           class="inline-flex cursor-help"
         >
-          <StatusBadge label="高速抗丢包传输" tone="info" size="xs" />
+          <StatusBadge label="高速抗丢包传输" tone="neutral" size="xs" />
         </span>
         <span
           v-if="overview?.utls_enabled"
           title="已编译开启浏览器指纹仿真（uTLS），降低云端握手风控拦截"
           class="inline-flex cursor-help"
         >
-          <StatusBadge label="指纹仿真启用" tone="accent" size="xs" />
+          <StatusBadge label="指纹仿真启用" tone="neutral" size="xs" />
         </span>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2 text-xs">
-        <button type="button" class="nexus-btn-secondary min-h-[36px] py-2 sm:min-h-0 sm:py-1.5" @click="overviewQuery.refetch()">
+      <div class="grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+        <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="overviewQuery.refetch()">
           <RefreshCw class="h-3.5 w-3.5" :class="overviewQuery.isFetching.value ? 'animate-spin text-blue-500' : ''" />
           刷新
         </button>
         <button
           type="button"
           :disabled="testingScope !== null || allNodes.length === 0"
-          class="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 font-medium text-emerald-700 transition hover:bg-emerald-500/20 disabled:opacity-45 dark:text-emerald-300 sm:min-h-0 sm:py-1.5"
+          class="nexus-btn-secondary min-h-11 sm:min-h-9"
           @click="runTestAll"
         >
           <Wifi class="h-3.5 w-3.5" :class="testingScope === 'all' ? 'animate-pulse' : ''" />
           {{ testingScope === "all" ? "批量测活中..." : "一键并发测活" }}
         </button>
-        <button type="button" class="nexus-btn-secondary min-h-[36px] py-2 sm:min-h-0 sm:py-1.5" @click="router.push('/racer')">
-          <Zap class="h-3.5 w-3.5 text-amber-500" />
+        <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="router.push('/racer')">
+          <Zap class="h-3.5 w-3.5 text-nexus-accent" />
           去并发抢卡
         </button>
-        <button type="button" class="nexus-btn-primary min-h-[36px] py-2 sm:min-h-0 sm:py-1.5" @click="openAddSubModal">
+        <button type="button" class="nexus-btn-primary min-h-11 sm:min-h-9" @click="openAddSubModal">
           <Plus class="h-3.5 w-3.5" />
           新增订阅
         </button>
@@ -374,41 +374,41 @@ function runTestNode(node: ProxyNodeOut): void {
       ]"
     />
 
-    <!-- 手机端紧凑 2×2 统计条带（压缩顶部高度，让国家墙与节点在 390×844 首屏即露脸） -->
+    <!-- 移动端的订阅与节点统计 -->
     <div v-if="overview" class="grid grid-cols-2 gap-2 sm:hidden">
       <div class="nexus-card flex items-center justify-between px-3 py-2.5">
         <div class="min-w-0">
-          <div class="text-[11px] text-nexus-muted">托管订阅源</div>
-          <div class="num-tabular mt-0.5 font-mono text-base font-semibold text-nexus-text">
-            {{ overview?.total_subscriptions ?? 0 }} <span class="text-[10px] font-normal text-nexus-muted">个</span>
+          <div class="text-xs text-nexus-muted">托管订阅源</div>
+          <div class="num-tabular mt-1 text-xl font-semibold text-nexus-text">
+            {{ overview?.total_subscriptions ?? 0 }} <span class="text-xs font-normal text-nexus-muted">个</span>
           </div>
         </div>
-        <Link2 class="h-4 w-4 shrink-0 text-indigo-500" />
+        <Link2 class="h-4 w-4 shrink-0 text-nexus-accent" />
       </div>
       <div class="nexus-card flex items-center justify-between px-3 py-2.5">
         <div class="min-w-0">
-          <div class="text-[11px] text-nexus-muted">覆盖国家/地区</div>
-          <div class="num-tabular mt-0.5 font-mono text-base font-semibold text-nexus-text">
-            {{ regions.length }} <span class="text-[10px] font-normal text-nexus-muted">区</span>
+          <div class="text-xs text-nexus-muted">覆盖国家/地区</div>
+          <div class="num-tabular mt-1 text-xl font-semibold text-nexus-text">
+            {{ regions.length }} <span class="text-xs font-normal text-nexus-muted">区</span>
           </div>
         </div>
-        <Globe class="h-4 w-4 shrink-0 text-sky-500" />
+        <Globe class="h-4 w-4 shrink-0 text-nexus-accent" />
       </div>
       <div class="nexus-card flex items-center justify-between px-3 py-2.5">
         <div class="min-w-0">
-          <div class="text-[11px] text-nexus-muted">节点总数 / 启用</div>
-          <div class="num-tabular mt-0.5 font-mono text-base font-semibold text-nexus-text">
+          <div class="text-xs text-nexus-muted">节点总数 / 启用</div>
+          <div class="num-tabular mt-1 text-xl font-semibold text-nexus-text">
             {{ overview?.total_nodes ?? 0 }}
-            <span class="text-[11px] font-normal text-nexus-muted">/ {{ overview?.enabled_nodes ?? 0 }}</span>
+            <span class="text-xs font-normal text-nexus-muted">/ {{ overview?.enabled_nodes ?? 0 }}</span>
           </div>
         </div>
         <Server class="h-4 w-4 shrink-0 text-nexus-muted" />
       </div>
       <div class="nexus-card flex items-center justify-between px-3 py-2.5">
         <div class="min-w-0">
-          <div class="text-[11px] text-nexus-muted">谷歌测活健康</div>
-          <div class="num-tabular mt-0.5 font-mono text-base font-semibold text-emerald-600 dark:text-emerald-400">
-            {{ overview?.healthy_nodes ?? 0 }} <span class="text-[10px] font-normal text-nexus-muted">连通</span>
+          <div class="text-xs text-nexus-muted">谷歌测活健康</div>
+          <div class="num-tabular mt-1 text-xl font-semibold text-emerald-700 dark:text-emerald-300">
+            {{ overview?.healthy_nodes ?? 0 }} <span class="text-xs font-normal text-nexus-muted">连通</span>
           </div>
         </div>
         <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-500" />
@@ -445,7 +445,7 @@ function runTestNode(node: ProxyNodeOut): void {
       </div>
     </div>
 
-    <!-- 单一聚焦空态引导（彻底消除双虚线框叠罗汉） -->
+    <!-- 完成首次读取后再展示空态 -->
     <EmptyState
       v-else-if="isTotallyEmpty && !overviewQuery.isError.value"
       illustration="nodes"
@@ -460,32 +460,32 @@ function runTestNode(node: ProxyNodeOut): void {
     <!-- 有订阅或节点时再展示订阅源 + 大号国旗墙 + 节点明细 -->
     <template v-else-if="overview && !isTotallyEmpty">
       <section v-if="subscriptions.length > 0" class="nexus-card p-4 sm:p-5">
-        <div class="mb-3 flex items-center justify-between">
-          <h2 class="text-sm font-semibold text-nexus-text">代理订阅源（{{ subscriptions.length }}）</h2>
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 class="text-base font-semibold text-nexus-text">代理订阅源（{{ subscriptions.length }}）</h2>
           <button
             type="button"
-            class="text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
+            class="text-xs font-semibold text-nexus-accent hover:underline max-sm:min-h-11"
             @click="openAddSubModal"
           >
             + 继续导入
           </button>
         </div>
 
-        <div class="grid gap-3 lg:grid-cols-2">
+        <div class="grid grid-cols-1 gap-3 xl:grid-cols-2">
           <div
             v-for="sub in subscriptions"
             :key="sub.id"
-            class="flex flex-col justify-between gap-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/70 p-3.5 text-xs sm:flex-row sm:items-center"
+            class="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl bg-nexus-elevated/55 p-3.5 text-xs"
           >
-            <div class="min-w-0 space-y-1">
+            <div class="min-w-0 flex-[1_1_14rem] space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="truncate font-semibold text-nexus-text">{{ sub.name }}</span>
+                <span class="truncate text-sm font-semibold text-nexus-text">{{ sub.name }}</span>
                 <StatusBadge :label="sub.source_type === 'url' ? '订阅链接' : '节点文本'" tone="neutral" size="xs" />
-                <span class="num-tabular text-[11px] text-nexus-muted">
+                <span class="num-tabular text-xs text-nexus-muted">
                   {{ sub.region_count }} 区 · {{ sub.node_count }} 点 · {{ sub.healthy_node_count }} 健康
                 </span>
               </div>
-              <div class="flex flex-wrap items-center gap-x-3 text-[11px] text-nexus-muted">
+              <div class="flex flex-wrap items-center gap-x-3 text-xs text-nexus-muted">
                 <span
                   v-if="sub.url_masked"
                   class="truncate font-mono"
@@ -495,20 +495,21 @@ function runTestNode(node: ProxyNodeOut): void {
                 </span>
                 <span v-if="sub.last_synced_at">同步于 {{ formatShortTime(sub.last_synced_at) }}</span>
               </div>
-              <div v-if="sub.last_error" class="flex items-start gap-1 text-[11px] text-rose-600 dark:text-rose-400">
+              <div v-if="sub.last_error" class="flex items-start gap-1 text-xs text-rose-600 dark:text-rose-400">
                 <AlertTriangle class="mt-0.5 h-3 w-3 shrink-0" />
-                <span class="break-words">{{ sub.last_error }}</span>
+                <span class="min-w-0 [overflow-wrap:anywhere]">{{ sub.last_error }}</span>
               </div>
             </div>
 
-            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+            <div class="grid w-full grid-cols-3 gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
               <button
                 type="button"
-                class="inline-flex min-h-[34px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0"
+                class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors sm:min-h-9"
+                :aria-pressed="activeSubFilterId === sub.id"
                 :class="
                   activeSubFilterId === sub.id
-                    ? 'border-blue-500/45 bg-blue-500/12 text-blue-700 dark:text-blue-300'
-                    : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:border-blue-500/40 hover:text-nexus-text'
+                    ? 'bg-nexus-accent-soft text-nexus-accent'
+                    : 'text-nexus-secondary hover:bg-nexus-surface hover:text-nexus-accent'
                 "
                 @click="toggleSubFilter(sub.id)"
               >
@@ -519,25 +520,25 @@ function runTestNode(node: ProxyNodeOut): void {
                 v-if="sub.source_type === 'url'"
                 type="button"
                 :disabled="syncingSubIds.has(sub.id)"
-                class="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:border-blue-500/40 disabled:opacity-50 sm:min-h-0"
+                class="nexus-btn-secondary min-h-11 px-2 sm:min-h-9"
                 @click="syncSubMutation.mutate(sub.id)"
               >
-                <RefreshCw class="h-3 w-3 text-blue-500" :class="syncingSubIds.has(sub.id) ? 'animate-spin' : ''" />
+                <RefreshCw class="h-3.5 w-3.5 text-nexus-accent" :class="syncingSubIds.has(sub.id) ? 'animate-spin' : ''" />
                 同步
               </button>
               <button
                 v-else
                 type="button"
-                class="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:border-indigo-500/40 sm:min-h-0"
+                class="nexus-btn-secondary min-h-11 px-2 sm:min-h-9"
                 title="原地覆盖粘贴型订阅正文，保留节点编号与停用状态"
                 @click="openRawSubEditor(sub)"
               >
-                <FileEdit class="h-3 w-3 text-indigo-500" />
+                <FileEdit class="h-3.5 w-3.5 text-nexus-accent" />
                 更新正文
               </button>
               <button
                 type="button"
-                class="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-400 sm:min-h-0"
+                class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2 py-1 font-medium text-rose-700 hover:bg-rose-500/10 dark:text-rose-300 sm:min-h-9"
                 @click="pendingDeleteSub = sub"
               >
                 <Trash2 class="h-3 w-3" />

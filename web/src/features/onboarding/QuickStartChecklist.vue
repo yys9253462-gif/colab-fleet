@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
-// 四步新手引导进度条组件（满 4/4 自动收折为单行翠绿胶囊释放首屏 210px 视野，支持手动展开回看、顶栏一键唤出与后端持久关闭）
+// 首装与已有资源的工作区共用同一个上手进度。
 import { computed, nextTick, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { onBeforeRouteLeave, useRouter } from "vue-router";
@@ -127,7 +127,8 @@ watch(
     }
     manualExpanded.value = true;
     await nextTick();
-    sectionRef.value?.scrollIntoView({ behavior: "smooth", block: "center" });
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    sectionRef.value?.scrollIntoView({ behavior: reduceMotion ? "instant" : "smooth", block: "center" });
   },
   { immediate: true }
 );
@@ -196,96 +197,52 @@ function goStep(route: string, order: number): void {
     v-if="shouldRender && (state || !onboardingQuery.isError.value)"
     ref="sectionRef"
     data-testid="quickstart-checklist"
-    class="nexus-card overflow-hidden"
-    :class="allCompleted && !isExpanded ? 'border-emerald-500/35' : 'border-sky-500/30'"
+    class="guide nexus-card min-w-0 overflow-hidden"
   >
-    <!-- 全部 4/4 完成且折叠态：单行精致翠绿微光胶囊（为老用户释放首屏黄金视野） -->
-    <div
-      v-if="allCompleted && !isExpanded"
-      class="flex flex-wrap items-center justify-between gap-2.5 bg-gradient-to-r from-emerald-500/10 via-teal-500/6 to-transparent px-4 py-2.5"
-    >
-      <div class="flex min-w-0 items-center gap-2.5 text-xs">
-        <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-          <CheckCircle2 class="h-3.5 w-3.5" />
-        </span>
-        <span class="font-semibold text-emerald-700 dark:text-emerald-300">全部四步已就绪（4 / 4）</span>
-        <span class="hidden truncate text-nexus-muted sm:inline">
-          算力来源、在线节点、模型部署和接口调用均已完成。
-        </span>
+    <div v-if="allCompleted && !isExpanded" class="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <CheckCircle2 class="h-5 w-5 text-teal-600 dark:text-teal-400" />
+        <span class="text-sm font-semibold text-teal-700 dark:text-teal-300">全部四步已就绪（4 / 4）</span>
+        <span class="hidden text-xs text-nexus-muted sm:inline">算力来源、在线节点、模型部署和接口调用均已完成。</span>
       </div>
-      <div class="flex shrink-0 items-center gap-1.5">
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 rounded-xl bg-emerald-600 px-3 py-1 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-500"
-          @click="router.push('/playground')"
-        >
-          <Sparkles class="h-3 w-3" />
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" class="nexus-btn-primary" @click="router.push('/playground')">
+          <Sparkles class="h-4 w-4" />
           去试验场体验
-          <ArrowRight class="h-3 w-3" />
+          <ArrowRight class="h-4 w-4" />
         </button>
-        <button
-          type="button"
-          class="rounded-lg border border-nexus-border bg-nexus-surface/80 px-2.5 py-1 text-[11px] text-nexus-muted transition hover:text-nexus-text"
-          @click="toggleExpand"
-        >
+        <button type="button" class="nexus-btn-secondary" aria-expanded="false" @click="toggleExpand">
           展开回看
         </button>
         <button
           type="button"
-          class="rounded-lg p-1 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+          class="icon-button"
           title="不再显示此入门进度条"
           aria-label="关闭新手引导"
           @click="handleDismiss"
         >
-          <X class="h-3.5 w-3.5" />
+          <X class="h-4 w-4" />
         </button>
       </div>
     </div>
 
-    <!-- 展开态或未满 4/4：完整引导头部 + 进度条 + 四步卡片 -->
     <template v-else>
-      <div
-        class="flex flex-wrap items-center justify-between gap-3 border-b border-nexus-border bg-sky-500/[0.06] px-4 py-3 sm:px-5"
-      >
-        <div class="flex min-w-0 items-center gap-2.5">
-          <div
-            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500/20 to-indigo-500/20 text-sky-600 dark:text-sky-400"
-          >
-            <Compass class="h-4 w-4" />
-          </div>
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-2">
-              <h3 class="text-sm font-semibold text-nexus-text">四步快速上手路线图</h3>
-              <span
-                class="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-700 tabular-nums dark:text-sky-300"
-              >
-                已完成 {{ completedCount }} / {{ onboardingStepCount }}（{{ progressPercent }}%）
-              </span>
-            </div>
-            <p class="mt-0.5 truncate text-xs text-nexus-muted">
-              {{
-                nextRecommendedStep
-                  ? `推荐下一步：${nextRecommendedStep.title} —— ${nextRecommendedStep.subtitle}`
-                  : "全部四步已就绪！您现在可以随时前往「统一网关试验场」体验多模态模型。"
-              }}
-            </p>
-          </div>
+      <div class="guide-heading">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+          <h2 class="inline-flex items-center gap-2 text-base font-semibold">
+            <Compass class="h-5 w-5 text-nexus-accent" />
+            四步快速上手路线图
+          </h2>
+          <span class="num-tabular text-xs text-nexus-muted">
+            已完成 {{ completedCount }} / {{ onboardingStepCount }}（{{ progressPercent }}%）
+          </span>
         </div>
 
-        <div class="flex shrink-0 items-center gap-1.5">
-          <button
-            v-if="nextRecommendedStep"
-            type="button"
-            class="nexus-btn-primary py-1.5"
-            @click="goStep(nextRecommendedStep.route, nextRecommendedStep.order)"
-          >
-            {{ nextRecommendedStep.actionLabel }}
-            <ArrowRight class="h-3.5 w-3.5" />
-          </button>
+        <div class="guide-controls flex items-center">
           <button
             type="button"
             :aria-expanded="isExpanded"
-            class="rounded-lg p-1.5 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+            class="icon-button"
             :title="isExpanded ? '折叠步骤详情' : '展开步骤详情'"
             @click="toggleExpand"
           >
@@ -294,17 +251,35 @@ function goStep(route: string, order: number): void {
           </button>
           <button
             type="button"
-            class="rounded-lg p-1.5 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+            class="icon-button"
             title="不再自动显示此入门进度条"
+            aria-label="关闭新手引导"
             @click="handleDismiss"
           >
             <X class="h-4 w-4" />
           </button>
         </div>
+
+        <p class="text-xs leading-relaxed text-nexus-muted">
+          <template v-if="nextRecommendedStep">
+            推荐下一步：<strong class="font-semibold text-nexus-text">{{ nextRecommendedStep.title }}</strong>
+            <span v-if="!isExpanded"> —— {{ nextRecommendedStep.subtitle }}</span>
+          </template>
+          <template v-else>全部四步已就绪！您现在可以随时前往「统一网关试验场」体验多模态模型。</template>
+        </p>
+        <button
+          v-if="nextRecommendedStep"
+          type="button"
+          class="guide-next nexus-btn-primary"
+          @click="goStep(nextRecommendedStep.route, nextRecommendedStep.order)"
+        >
+          {{ nextRecommendedStep.actionLabel }}
+          <ArrowRight class="h-4 w-4" />
+        </button>
       </div>
 
       <div
-        class="h-1 w-full bg-nexus-elevated"
+        class="h-1 bg-nexus-elevated"
         role="progressbar"
         aria-label="新手上手进度"
         aria-valuemin="0"
@@ -312,65 +287,128 @@ function goStep(route: string, order: number): void {
         :aria-valuenow="progressPercent"
       >
         <div
-          class="h-full bg-gradient-to-r from-sky-500 to-emerald-500 transition-all duration-300"
-          :style="{ width: `${progressPercent}%` }"
+          class="h-full origin-left bg-teal-600 motion-safe:transition-transform dark:bg-teal-400"
+          :style="{ transform: `scaleX(${progressPercent / 100})` }"
         />
       </div>
 
-      <div v-if="isExpanded" class="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div
+      <ol v-if="isExpanded" class="steps">
+        <li
           v-for="step in resolvedSteps"
           :key="step.id"
-          class="flex flex-col justify-between gap-3 rounded-xl border p-3.5 transition"
-          :class="
-            step.done
-              ? 'border-emerald-500/35 bg-emerald-500/[0.06]'
-              : nextRecommendedStep?.id === step.id
-              ? 'border-sky-500/50 bg-sky-500/[0.06] ring-1 ring-sky-500/20'
-              : 'border-nexus-border bg-nexus-elevated/55'
-          "
+          :aria-current="nextRecommendedStep?.id === step.id ? 'step' : undefined"
+          class="step"
         >
-          <div class="space-y-1.5">
-            <div class="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                :disabled="step.autoDone || patchMutation.isPending.value"
-                class="inline-flex items-center gap-1.5 text-xs font-semibold transition"
-                :class="
-                  step.done
-                    ? 'text-emerald-700 dark:text-emerald-300'
-                    : 'text-nexus-text hover:text-sky-600'
-                "
-                :title="step.autoDone ? '已由后端环境实时探测完成' : '点击手工标记完成状态'"
-                @click="toggleManualStep(step.id, step.autoDone)"
-              >
-                <CheckCircle2 v-if="step.done" class="h-4 w-4 shrink-0 text-emerald-500" />
-                <Circle v-else class="h-4 w-4 shrink-0 text-nexus-muted" />
-                <span>{{ step.order }}. {{ step.title }}</span>
-              </button>
-              <component :is="step.icon" class="h-3.5 w-3.5 shrink-0 text-nexus-muted" />
-            </div>
-            <p class="text-[11px] leading-relaxed text-nexus-muted">{{ step.subtitle }}</p>
-          </div>
-
-          <div class="flex items-center justify-between gap-2 pt-1 text-[11px]">
-            <span
-              class="font-medium"
-              :class="step.done ? 'text-emerald-600 dark:text-emerald-400' : 'text-nexus-muted'"
-            >
-              {{ step.autoDone ? "已自动检测达标" : step.done ? "已标记完成" : "待完成" }}
-            </span>
-            <button
-              type="button"
-              class="inline-flex items-center gap-0.5 font-medium text-sky-600 hover:underline dark:text-sky-400"
-              @click="goStep(step.route, step.order)"
-            >
-              {{ step.actionLabel }}
-              <ArrowRight class="h-3 w-3" />
-            </button>
-          </div>
-        </div>
-      </div>
+          <button
+            type="button"
+            :disabled="step.autoDone || patchMutation.isPending.value"
+            :aria-pressed="step.done"
+            class="step-toggle flex items-center gap-2 text-left text-sm font-semibold"
+            :class="step.done ? 'text-teal-700 dark:text-teal-300' : 'text-nexus-text'"
+            :title="step.autoDone ? '已由后端环境实时探测完成' : '点击手工标记完成状态'"
+            @click="toggleManualStep(step.id, step.autoDone)"
+          >
+            <CheckCircle2 v-if="step.done" class="h-4 w-4 shrink-0" />
+            <Circle v-else class="h-4 w-4 shrink-0" />
+            <span>{{ step.order }}. {{ step.title }}</span>
+          </button>
+          <p class="step-note text-xs leading-relaxed text-nexus-muted">{{ step.subtitle }}</p>
+          <span
+            class="step-status inline-flex items-center gap-1.5 text-xs"
+            :class="step.done ? 'text-teal-700 dark:text-teal-300' : 'text-nexus-muted'"
+          >
+            <component :is="step.icon" class="h-3.5 w-3.5 shrink-0" />
+            {{ step.autoDone ? "已自动检测达标" : step.done ? "已标记完成" : "待完成" }}
+          </span>
+          <button
+            type="button"
+            class="step-link inline-flex items-center justify-end gap-1 text-xs font-medium text-nexus-accent hover:underline"
+            @click="goStep(step.route, step.order)"
+          >
+            {{ step.actionLabel }}
+            <ArrowRight class="h-3.5 w-3.5 shrink-0" />
+          </button>
+        </li>
+      </ol>
     </template>
   </section>
 </template>
+
+<style scoped>
+.guide { container: guide / inline-size; }
+.guide-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .5rem;
+  align-items: center;
+  padding: 1rem;
+}
+.guide-controls { justify-self: end; }
+.guide-heading p { grid-column: 1; }
+.icon-button {
+  display: grid;
+  place-items: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  color: var(--nexus-muted);
+  border-radius: .5rem;
+}
+.icon-button:hover {
+  color: var(--nexus-text);
+  background: var(--nexus-elevated);
+}
+.steps {
+  display: grid;
+  gap: 1px;
+  background: var(--nexus-border);
+}
+.step {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-areas: "name action" "note note" "status status";
+  gap: .25rem .5rem;
+  padding: .625rem 1rem;
+  background: var(--nexus-surface);
+}
+.step[aria-current] {
+  background: linear-gradient(var(--nexus-accent-soft), var(--nexus-accent-soft)), var(--nexus-surface);
+}
+.step[aria-current] .step-toggle, .step-toggle:enabled:hover { color: var(--nexus-accent); }
+.step-toggle { grid-area: name; }
+.step-note { grid-area: note; }
+.step-status { grid-area: status; }
+.step-link { grid-area: action; }
+
+@container guide (max-width: 35.99rem) {
+  .guide button { min-height: 2.75rem; }
+  .step { padding-block: .375rem .75rem; }
+}
+@container guide (min-width: 21rem) and (max-width: 35.99rem) {
+  .step {
+    grid-template-columns: minmax(0, 1fr) minmax(3em, max-content) auto;
+    grid-template-areas: "name status action" "note note note";
+  }
+  .step-status svg { display: none; }
+}
+@container guide (min-width: 36rem) {
+  .guide-heading {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: .25rem .75rem;
+    padding: 1rem 1.25rem;
+  }
+  .guide-controls { grid-area: 1 / 3 / 3 / 4; }
+  .guide-next { grid-area: 1 / 2 / 3 / 3; }
+  .steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .step {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: auto 1fr auto;
+    grid-template-areas: "name name" "note note" "status action";
+    gap: .5rem .25rem;
+    padding: 1rem 1.25rem .625rem;
+  }
+  .step-toggle, .step-link { min-height: 2rem; }
+}
+@container guide (min-width: 58rem) {
+  .steps { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+</style>

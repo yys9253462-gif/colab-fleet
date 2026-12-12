@@ -1,6 +1,6 @@
 <script setup lang="ts">
-// 零依赖高阶 SVG 趋势图组件（单调防过冲平滑曲线、全零友好徽章、智能防裁切磨砂跟随气泡、触屏点击与键盘左右切日）
-import { computed, ref } from "vue";
+// 按容器宽度计算图上的点位，触屏与键盘共用同一组数据。
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 export interface ChartDataPoint {
   /** 横轴刻度标签（如 12-01） */
@@ -51,10 +51,10 @@ const props = withDefaults(
 
 const COLOR_MAP: Record<ChartTone, { start: string; end: string; fill: string; badge: string }> = {
   sky: {
-    start: "#0ea5e9",
-    end: "#6366f1",
-    fill: "#38bdf8",
-    badge: "text-sky-600 dark:text-sky-400"
+    start: "var(--nexus-accent)",
+    end: "var(--nexus-accent)",
+    fill: "var(--nexus-accent)",
+    badge: "text-nexus-accent"
   },
   emerald: {
     start: "#10b981",
@@ -82,9 +82,21 @@ const COLOR_MAP: Record<ChartTone, { start: string; end: string; fill: string; b
   }
 };
 
-const VIEW_W = 620;
+// 固定宽度的 viewBox 在手机上会连同文字一起缩小，且浮层会与曲线错位。
+const plot = ref<HTMLElement | null>(null);
+const viewWidth = ref(620);
+let resizeObserver: ResizeObserver | undefined;
+onMounted(() => {
+  if (!plot.value || typeof ResizeObserver === "undefined") return;
+  resizeObserver = new ResizeObserver(([entry]) => {
+    if (entry.contentRect.width > 0) viewWidth.value = Math.round(entry.contentRect.width);
+  });
+  resizeObserver.observe(plot.value);
+});
+onBeforeUnmount(() => resizeObserver?.disconnect());
+
 const PAD_L = 44;
-const PAD_R = 14;
+const PAD_R = 24;
 const PAD_TOP = 16;
 const PAD_BOTTOM = 20;
 
@@ -125,7 +137,7 @@ const peakIndex = computed(() => {
   return sanitizedPoints.value.findIndex((p) => p.value === rawPeak.value);
 });
 
-const plotW = VIEW_W - PAD_L - PAD_R;
+const plotWidth = computed(() => viewWidth.value - PAD_L - PAD_R);
 const plotH = computed(() => viewHeight.value - PAD_TOP - PAD_BOTTOM);
 
 const coords = computed(() => {
@@ -136,10 +148,10 @@ const coords = computed(() => {
   return pts.map((pt, idx) => {
     const x =
       props.variant === "bar"
-        ? PAD_L + ((idx + 0.5) / count) * plotW
+        ? PAD_L + ((idx + 0.5) / count) * plotWidth.value
         : count === 1
-        ? PAD_L + plotW / 2
-        : PAD_L + (idx / denom) * plotW;
+        ? PAD_L + plotWidth.value / 2
+        : PAD_L + (idx / denom) * plotWidth.value;
     const ratio = allZero.value ? 0 : pt.value / maxVal.value;
     const y = PAD_TOP + (1 - ratio) * plotH.value;
     return { ...pt, x, y, index: idx };
@@ -148,8 +160,8 @@ const coords = computed(() => {
 
 const barWidth = computed(() => {
   const count = Math.max(1, sanitizedPoints.value.length);
-  const slot = plotW / count;
-  return Math.max(6, Math.min(34, slot * 0.66));
+  const slot = plotWidth.value / count;
+  return Math.min(34, slot * 0.66);
 });
 
 /**
@@ -160,7 +172,7 @@ function buildMonotonePath(pts: Array<{ x: number; y: number }>, minY: number, m
   if (n === 0) return "";
   if (n === 1) {
     const y = pts[0].y.toFixed(1);
-    return `M ${PAD_L} ${y} L ${VIEW_W - PAD_R} ${y}`;
+    return `M ${PAD_L} ${y} L ${viewWidth.value - PAD_R} ${y}`;
   }
   if (n === 2) {
     return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)} L ${pts[1].x.toFixed(1)} ${pts[1].y.toFixed(1)}`;
@@ -228,7 +240,7 @@ const areaPath = computed(() => {
   const baselineY = (PAD_TOP + plotH.value).toFixed(1);
   if (pts.length === 1) {
     const y = pts[0].y.toFixed(1);
-    return `M ${PAD_L} ${baselineY} L ${PAD_L} ${y} L ${VIEW_W - PAD_R} ${y} L ${VIEW_W - PAD_R} ${baselineY} Z`;
+    return `M ${PAD_L} ${baselineY} L ${PAD_L} ${y} L ${viewWidth.value - PAD_R} ${y} L ${viewWidth.value - PAD_R} ${baselineY} Z`;
   }
   const first = pts[0];
   const last = pts[pts.length - 1];
@@ -259,34 +271,28 @@ const activePoint = computed(() => {
   return coords.value[activeIndex.value] ?? null;
 });
 
-// 跟随浮层定位（自动避让左右边界，绝不被容器裁切）
-const tooltipStyle = computed<Record<string, string>>(() => {
+// 在图内水平限制浮层位置，高点向下展开，低点向上展开。
+const tooltipStyle = computed(() => {
   const pt = activePoint.value;
-  if (!pt) {
-    const empty: Record<string, string> = {};
-    return empty;
-  }
-  const xPct = (pt.x / VIEW_W) * 100;
-  const yPct = Math.max(8, ((pt.y - 10) / viewHeight.value) * 100);
-  let translateX = "-50%";
-  if (xPct < 18) translateX = "-10%";
-  else if (xPct > 82) translateX = "-90%";
+  if (!pt) return {};
+  const above = pt.y > viewHeight.value / 2;
   return {
-    left: `${xPct.toFixed(2)}%`,
-    top: `${Math.min(62, yPct).toFixed(2)}%`,
-    transform: `translate(${translateX}, -100%)`
+    left: `clamp(0px, ${pt.x}px - var(--tip-width) / 2, 100% - var(--tip-width))`,
+    top: `${pt.y + (above ? -10 : 10)}px`,
+    transform: above ? "translateY(-100%)" : "none"
   };
 });
 
-// 30/90 天窗口自适应 5 个均匀 X 轴日期刻度
-const xTickLabels = computed(() => {
-  const pts = sanitizedPoints.value;
-  const count = pts.length;
-  if (count === 0) return [];
-  if (count <= 5) return pts.map((p) => p.label);
-  const picks = [0, 0.25, 0.5, 0.75, 1].map((r) => Math.round((count - 1) * r));
-  const uniqueIdx = Array.from(new Set(picks));
-  return uniqueIdx.map((i) => pts[i].label);
+const xTicks = computed(() => {
+  const pts = coords.value;
+  const ticks = viewWidth.value < 300 ? 3 : 5;
+  if (pts.length <= ticks) return pts;
+  return Array.from({ length: ticks }, (_, i) => pts[Math.round(i * (pts.length - 1) / (ticks - 1))]);
+});
+
+const hitWidth = computed(() => {
+  const slots = coords.value.length - (props.variant === "line" ? 1 : 0);
+  return plotWidth.value / Math.max(1, slots);
 });
 
 function formatVal(val: number): string {
@@ -320,6 +326,7 @@ function handleChartKeydown(ev: KeyboardEvent): void {
 
 <template>
   <div
+    ref="plot"
     class="w-full select-none rounded-xl focus-visible:ring-2 focus-visible:ring-blue-500/70 focus-visible:ring-offset-2 focus-visible:ring-offset-nexus-surface"
     tabindex="0"
     role="region"
@@ -335,8 +342,7 @@ function handleChartKeydown(ev: KeyboardEvent): void {
     </div>
 
     <div v-else class="space-y-1.5">
-      <!-- 顶部简洁汇总条（常驻防跳动，具体明细以点位跟随毛砂浮层呈现） -->
-      <div class="flex h-5 items-center justify-between gap-2 text-[11px]">
+      <div class="flex min-h-5 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
         <div v-if="allZero" class="truncate text-nexus-muted">
           近 {{ sanitizedPoints.length }} 个周期均无计费消耗
         </div>
@@ -352,7 +358,7 @@ function handleChartKeydown(ev: KeyboardEvent): void {
         <div v-else class="truncate text-nexus-muted">
           悬停、点击或按 ←/→ 键查看逐日精确消耗
         </div>
-        <div class="flex shrink-0 items-center gap-2.5 font-mono text-[10px] text-nexus-muted tabular-nums">
+        <div class="num-tabular flex flex-wrap items-center gap-2.5 text-nexus-secondary">
           <span v-if="variant === 'bar' && peakIndex >= 0" class="hidden items-center gap-1 sm:inline-flex">
             <span class="h-2 w-2 rounded-sm bg-amber-500" />
             峰值日
@@ -361,10 +367,9 @@ function handleChartKeydown(ev: KeyboardEvent): void {
         </div>
       </div>
 
-      <!-- 相对定位绘图容器（支撑点位智能跟随悬浮气泡 Tooltip 与全零优雅徽章） -->
       <div class="relative" @mouseleave="hoveredIndex = null">
         <svg
-          :viewBox="`0 0 ${VIEW_W} ${viewHeight}`"
+          :viewBox="`0 0 ${viewWidth} ${viewHeight}`"
           class="w-full overflow-visible"
           :style="{ height: `${viewHeight}px` }"
           role="img"
@@ -372,7 +377,7 @@ function handleChartKeydown(ev: KeyboardEvent): void {
         >
           <defs>
             <linearGradient :id="areaGradId" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" :stop-color="palette.fill" stop-opacity="0.32" />
+              <stop offset="0%" :stop-color="palette.fill" stop-opacity="0.2" />
               <stop offset="100%" :stop-color="palette.end" stop-opacity="0.02" />
             </linearGradient>
             <linearGradient :id="strokeGradId" x1="0" y1="0" x2="1" y2="0">
@@ -389,12 +394,18 @@ function handleChartKeydown(ev: KeyboardEvent): void {
             </linearGradient>
           </defs>
 
-          <!-- 水平参考虚线与纵轴等宽刻度（全零态仅留简洁 0.0 基线，绝不画假小数刻度） -->
           <g v-if="showGrid">
+            <line
+              v-for="tick in xTicks"
+              :key="`grid-${tick.index}`"
+              :x1="tick.x" :x2="tick.x"
+              :y1="PAD_TOP" :y2="PAD_TOP + plotH"
+              stroke="currentColor" stroke-opacity=".08" stroke-dasharray="3 4"
+            />
             <g v-for="tk in yTicks" :key="tk.ratio">
               <line
                 :x1="PAD_L"
-                :x2="VIEW_W - PAD_R"
+                :x2="viewWidth - PAD_R"
                 :y1="tk.y"
                 :y2="tk.y"
                 stroke="currentColor"
@@ -413,8 +424,12 @@ function handleChartKeydown(ev: KeyboardEvent): void {
             </g>
           </g>
 
-          <!-- 非全零时渲染真实柱状图或单调平滑折线面积图 -->
-          <template v-if="!allZero">
+          <!-- 全零周期只画实际零点，避免给没有用量的日期虚构高度。 -->
+          <g v-if="allZero" :fill="palette.start">
+            <path v-if="variant === 'line'" :d="linePath" fill="none" :stroke="palette.start" stroke-opacity=".7" stroke-width="1.5" />
+            <circle v-for="pt in coords" :key="pt.index" :cx="pt.x" :cy="pt.y" :r="hitWidth > 7 ? 2 : 1" />
+          </g>
+          <template v-else>
             <g v-if="variant === 'bar'">
               <!-- 悬停柱高亮竖向微光标尺 -->
               <line
@@ -467,7 +482,7 @@ function handleChartKeydown(ev: KeyboardEvent): void {
                 />
                 <line
                   :x1="PAD_L"
-                  :x2="VIEW_W - PAD_R"
+                  :x2="viewWidth - PAD_R"
                   :y1="activePoint.y"
                   :y2="activePoint.y"
                   :stroke="palette.end"
@@ -492,9 +507,9 @@ function handleChartKeydown(ev: KeyboardEvent): void {
               <rect
                 v-for="pt in coords"
                 :key="`hit-${pt.index}`"
-                :x="pt.x - Math.max(8, plotW / Math.max(2, coords.length * 2))"
+                :x="Math.max(PAD_L, pt.x - hitWidth / 2)"
                 :y="PAD_TOP"
-                :width="Math.max(16, plotW / Math.max(1, coords.length))"
+                :width="Math.min(viewWidth - PAD_R, pt.x + hitWidth / 2) - Math.max(PAD_L, pt.x - hitWidth / 2)"
                 :height="plotH + 6"
                 fill="transparent"
                 class="cursor-crosshair"
@@ -505,21 +520,19 @@ function handleChartKeydown(ev: KeyboardEvent): void {
           </template>
         </svg>
 
-        <!-- 全零周期居中高奢零耗微光徽章 -->
         <div
           v-if="allZero"
-          class="pointer-events-none absolute inset-0 flex items-center justify-center pb-3 pl-8"
+          class="pointer-events-none absolute inset-0 flex items-center justify-center pb-3 pl-5"
         >
-          <div class="inline-flex items-center gap-2 rounded-full border border-nexus-border bg-nexus-surface/90 px-3.5 py-1.5 text-xs text-nexus-muted shadow-card backdrop-blur-md">
-            <span class="h-2 w-2 rounded-full bg-emerald-500/80" />
+          <div class="inline-flex items-center gap-2 rounded-lg bg-nexus-surface/95 px-3 py-2 text-xs text-nexus-secondary">
+            <span class="h-2 w-2 shrink-0 rounded-full bg-teal-500" />
             <span>{{ zeroText }}</span>
           </div>
         </div>
 
-        <!-- 智能跟随磨砂浮动气泡 Tooltip（防边缘裁切，附带峰值微标） -->
         <div
           v-if="!allZero && activePoint"
-          class="pointer-events-none absolute z-20 min-w-[138px] max-w-[230px] rounded-xl border border-nexus-border-strong bg-nexus-surface/95 px-3 py-2 text-[11px] shadow-glass backdrop-blur-xl transition-all duration-100"
+          class="chart-tooltip pointer-events-none absolute z-20 rounded-lg border border-nexus-border-strong bg-nexus-surface px-3 py-2 text-xs shadow-glass"
           :style="tooltipStyle"
         >
           <div class="flex items-center justify-between gap-2">
@@ -540,10 +553,21 @@ function handleChartKeydown(ev: KeyboardEvent): void {
         </div>
       </div>
 
-      <!-- 横轴均匀日期刻度 -->
-      <div class="flex items-center justify-between pl-11 font-mono text-[10px] text-nexus-muted num-tabular">
-        <span v-for="(lbl, idx) in xTickLabels" :key="`${idx}-${lbl}`">{{ lbl }}</span>
+      <div class="num-tabular relative h-5 text-xs text-nexus-muted">
+        <span
+          v-for="tick in xTicks"
+          :key="tick.index"
+          class="absolute -translate-x-1/2 whitespace-nowrap"
+          :style="{ left: `${tick.x}px` }"
+        >{{ tick.label }}</span>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.chart-tooltip {
+  --tip-width: min(100%, 12rem * var(--nexus-font-scale));
+  width: var(--tip-width);
+}
+</style>

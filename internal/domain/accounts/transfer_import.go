@@ -2,11 +2,13 @@ package accounts
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
+
+	"github.com/google/uuid"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
@@ -14,42 +16,51 @@ import (
 // 单条坏记录可以跳过。整批绑定或者提交失败时，必须连同刚创建的账号和命令行目录一起回滚，否则重试会被同邮箱跳过。
 func (s *Service) importTransferRows(ctx context.Context, accounts []transferAccount) (CredentialImportOutput, bool, error) {
 	out := CredentialImportOutput{Items: make([]CredentialImportItem, 0, len(accounts)), Warnings: []string{}, OAuthClient: "none"}
-	var dirs []string
-	tx, err := s.store.SQL.BeginTx(ctx, nil)
-	if err != nil {
-		return out, false, err
-	}
+	rows := make([]preparedTransferAccount, len(accounts))
 	defer func() {
-		_ = tx.Rollback()
-		for _, dir := range dirs {
-			_ = os.RemoveAll(dir)
+		for i := range rows {
+			if id := rows[i].cliID; id != "" {
+				_ = s.removeCLIProfile(id)
+			}
 		}
 	}()
+	for i, acc := range accounts {
+		if err := ctx.Err(); err != nil {
+			return out, false, err
+		}
+		rows[i].err = s.prepareTransferAccount(ctx, acc, &rows[i])
+	}
+	var emails []string
 	if s.store.Dialect == db.DialectPostgres {
 		// 和手工录入共用同一把邮箱锁，按固定次序避免两份相反顺序的迁移文件互相等待。
-		emails := make([]string, 0, len(accounts))
+		emails = make([]string, 0, len(accounts))
 		for _, acc := range accounts {
 			if email, e := sanitizeEmail(acc.Email); e == nil {
 				emails = append(emails, strings.ToLower(email))
 			}
 		}
 		sort.Strings(emails)
-		for i, email := range emails {
-			if i > 0 && emails[i-1] == email {
-				continue
-			}
-			if err = s.lockEmailRegistration(ctx, tx, email); err != nil {
-				return out, false, err
-			}
+	}
+	tx, err := s.store.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return out, false, err
+	}
+	defer tx.Rollback()
+	for i, email := range emails {
+		if i > 0 && emails[i-1] == email {
+			continue
+		}
+		if err = s.lockEmailRegistration(ctx, tx, email); err != nil {
+			return out, false, err
 		}
 	}
 	needClient := false
-	for _, acc := range accounts {
+	for i, acc := range accounts {
 		if _, err = tx.ExecContext(ctx, "SAVEPOINT transfer_account"); err != nil {
 			return out, false, err
 		}
 		item := CredentialImportItem{Alias: acc.Alias, Email: MaskEmail(acc.Email)}
-		id, msg, rowErr := s.importTransferAccount(ctx, tx, acc, &dirs)
+		id, msg, rowErr := s.importTransferAccount(ctx, tx, acc, &rows[i])
 		switch {
 		case rowErr != nil:
 			if _, err = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT transfer_account"); err != nil {
@@ -101,6 +112,67 @@ func (s *Service) importTransferRows(ctx context.Context, accounts []transferAcc
 	if err = tx.Commit(); err != nil {
 		return out, false, err
 	}
-	dirs = nil
+	for i, item := range out.Items {
+		if item.Result == "created" {
+			rows[i].cliID = "" // 提交成功，目录已归新账号所有。
+		}
+	}
 	return out, needClient, nil
+}
+
+func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc transferAccount, row *preparedTransferAccount) (string, string, error) {
+	if row.email == "" {
+		return "", "", row.err
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)))`, row.email).Scan(&exists); err != nil {
+		return "", "", err
+	}
+	if exists {
+		return "", "本机已有同一邮箱的账号，保持原样未覆盖", nil
+	}
+	if row.err != nil {
+		return "", "", row.err
+	}
+	now := s.now()
+	nowISO := formatISOUTC(now)
+	accID := "acc-" + uuid.NewString()[:10]
+	if _, err := tx.ExecContext(ctx, `INSERT INTO accounts (
+			id, alias, email, tier, role, status, note, proxy_encrypted, proxy_url_masked, credentials_encrypted,
+			cu_balance, cu_total_granted, burn_rate_per_hour, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)`,
+		accID, row.alias, row.email, row.tier, row.role, row.status, row.note, row.proxyEnc, row.proxyMasked, row.credsEnc,
+		round4(acc.CUBalance), round4(acc.CUTotalGranted), nowISO, nowISO); err != nil {
+		return "", "", err
+	}
+	for _, b := range acc.Batches {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			"batch-"+uuid.NewString()[:10], accID, round4(b.GrantedCU), round4(b.RemainingCU), b.GrantedAt, b.ExpiresAt, truncateRunes(b.Note, 200)); err != nil {
+			return "", "", err
+		}
+	}
+	if row.cliID != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO cli_account_environments (id, alias, expires_at, result_status, account_id,balance_synced) VALUES (?, ?, ?, 'registered', ?,?)`,
+			row.cliID, row.cliID, nowISO, accID, acc.BalanceSynced); err != nil {
+			return "", "", err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cli_profile_dir = ? WHERE id = ?`, row.cliID, accID); err != nil {
+			return "", "", err
+		}
+	}
+	if err := acc.restoreTransferOrigin(ctx, tx, accID, row.email); err != nil {
+		return "", "", err
+	}
+	msg := "已导入"
+	switch {
+	case row.cliID != "" && acc.BalanceSynced == 0 && !acc.needsTransferClient():
+		msg = "已导入官方命令行环境，余额未确认，请先同步再抢卡"
+	case row.cliID != "":
+		msg = "已导入官方命令行授权环境，可直接同步余额和抢卡"
+	case row.credsEnc != "":
+		msg = "已导入网页授权令牌"
+	default:
+		msg = "已导入（原账号没有授权凭据，需要重新授权后才能使用）"
+	}
+	return accID, msg, nil
 }

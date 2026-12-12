@@ -1,0 +1,333 @@
+package proxies
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+)
+
+// SyncSubscription 重新从加密存储的远程订阅链接拉取并事务刷新该订阅节点（保留同名节点启停状态）。
+func (s *Service) SyncSubscription(ctx context.Context, subID string, actor string) (*SubscriptionOut, error) {
+	cleanID := strings.TrimSpace(subID)
+	var name, sourceType, urlEnc string
+	err := s.store.Reader().QueryRowContext(ctx,
+		`SELECT name, source_type, url_encrypted FROM proxy_subscriptions WHERE id = ?`,
+		cleanID,
+	).Scan(&name, &sourceType, &urlEnc)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w：指定的代理订阅源不存在", ErrNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取订阅记录失败: %w", err)
+	}
+	if sourceType != "url" || strings.TrimSpace(urlEnc) == "" {
+		return nil, fmt.Errorf("%w：手工粘贴文本型订阅不支持远程同步，请重新导入", ErrInvalidInput)
+	}
+
+	rawURL, err := s.vault.Decrypt(urlEnc)
+	if err != nil {
+		return nil, errors.New("订阅链接解密失败，请删除后重新导入")
+	}
+
+	// 先为本次刷新分配序号，然后释放写连接进行下载；成功和失败的回写均须匹配此序号。
+	var revision int64
+	err = db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE proxy_subscriptions SET sync_revision=sync_revision+1
+			WHERE id=? RETURNING sync_revision`, cleanID).Scan(&revision)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("登记订阅同步失败: %w", err)
+	}
+	rawText, _, fetchErr := proxycore.FetchSubscription(ctx, rawURL, s.cfg.fetchOpts)
+	nowISO := core.UTCNowISO()
+	if fetchErr != nil {
+		return nil, s.subscriptionSyncFailure(ctx, cleanID, fetchErr.Error(), nowISO, revision)
+	}
+
+	parseRes := proxycore.ParseSubscription(rawText)
+	if len(parseRes.Nodes) == 0 {
+		diag := proxycore.BuildEmptySubscriptionDiagnostic(parseRes, true)
+		return nil, s.subscriptionSyncFailure(ctx, cleanID, diag, nowISO, revision)
+	}
+
+	regionSet := make(map[string]struct{})
+	for _, n := range parseRes.Nodes {
+		regionSet[n.RegionCode] = struct{}{}
+	}
+
+	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO, revision); err != nil {
+		return nil, fmt.Errorf("同步写入代理节点失败: %w", err)
+	}
+
+	s.writeAudit(ctx, actor, "proxies.subscription_synced", "proxy_subscription:"+cleanID,
+		fmt.Sprintf("已同步订阅「%s」（最新节点 %d 个，覆盖 %d 个地区，过滤 %d 条）", name, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal),
+		map[string]any{"node_count": len(parseRes.Nodes), "region_count": len(regionSet), "skipped_vless_encryption": parseRes.SkippedVLESSEncryption})
+
+	return s.getSubscriptionByID(ctx, cleanID)
+}
+
+// UpdateSubscriptionContent 原地覆盖粘贴型订阅正文，复用事务内原位增量更新引擎，保留既有节点 ID 与手工停用状态。
+func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, rawContent string, actor string) (*SubscriptionOut, error) {
+	if s.vault == nil {
+		return nil, errors.New("加密保险箱未初始化")
+	}
+	cleanID := strings.TrimSpace(subID)
+	var name, sourceType string
+	err := s.store.SQL.QueryRowContext(ctx,
+		`SELECT name, source_type FROM proxy_subscriptions WHERE id = ?`,
+		cleanID,
+	).Scan(&name, &sourceType)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w：指定的代理订阅源不存在", ErrNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取订阅记录失败: %w", err)
+	}
+	if sourceType != "content" {
+		return nil, fmt.Errorf("%w：远程链接型订阅不支持手动覆盖正文，请直接点击刷新同步", ErrInvalidInput)
+	}
+
+	trimmed := strings.TrimSpace(rawContent)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w：订阅正文不能为空，请粘贴节点链接或配置文件内容", ErrInvalidInput)
+	}
+	if len(trimmed) > proxycore.MaxSubscriptionBytes {
+		return nil, fmt.Errorf("%w：粘贴的订阅正文超过 4 MB 安全体积上限，请精简后重试", ErrInvalidInput)
+	}
+
+	parseRes := proxycore.ParseSubscription(trimmed)
+	if len(parseRes.Nodes) == 0 {
+		return nil, fmt.Errorf("%w：%s", ErrInvalidInput, proxycore.BuildEmptySubscriptionDiagnostic(parseRes, false))
+	}
+
+	nowISO := core.UTCNowISO()
+	regionSet := make(map[string]struct{})
+	for _, n := range parseRes.Nodes {
+		regionSet[n.RegionCode] = struct{}{}
+	}
+	if err := s.applySubscriptionNodesInTx(ctx, cleanID, parseRes.Nodes, nowISO, 0); err != nil {
+		return nil, fmt.Errorf("原位更新粘贴订阅节点失败: %w", err)
+	}
+
+	s.writeAudit(ctx, actor, "proxies.subscription_content_updated", "proxy_subscription:"+cleanID,
+		fmt.Sprintf("已原位覆盖粘贴订阅「%s」正文（最新节点 %d 个，覆盖 %d 个地区，过滤 %d 条）", name, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal),
+		map[string]any{"node_count": len(parseRes.Nodes), "region_count": len(regionSet), "skipped_total": parseRes.SkippedTotal})
+
+	return s.getSubscriptionByID(ctx, cleanID)
+}
+
+// applySubscriptionNodesInTx 在同一事务内执行原位增量更新：
+// ① 精确身份 (protocol, server, port, name) 优先复用既有节点 ID 与全部运行态；
+// ② 其次按同订阅唯一 (protocol, server, port) 兜底复用（防机场改名丢 enabled=0 与历史延迟）；
+// ③ 仅对新增节点执行 INSERT，仅对真正下线的幽灵节点执行差量 DELETE，绝不删表重建打断并发抢卡与测活。
+func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, newNodes []proxycore.NormalizedNode, nowISO string, revision int64) error {
+	regionSet := make(map[string]struct{}, len(newNodes))
+	for _, n := range newNodes {
+		regionSet[n.RegionCode] = struct{}{}
+	}
+
+	return db.RunWithRetry(ctx, 5, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		query := `UPDATE proxy_subscriptions SET node_count=?, region_count=?, last_synced_at=?, last_error=NULL, updated_at=? WHERE id=?`
+		args := []any{len(newNodes), len(regionSet), nowISO, nowISO, subID}
+		if revision != 0 {
+			query += " AND sync_revision=?"
+			args = append(args, revision)
+		}
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		rowsChanged, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rowsChanged == 0 {
+			if revision != 0 {
+				return errSyncSuperseded
+			}
+			return ErrNotFound
+		}
+
+		type existingRow struct {
+			id       string
+			name     string
+			protocol string
+			server   string
+			port     int
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, name, protocol, server, port
+			FROM proxy_nodes
+			WHERE subscription_id = ?
+			ORDER BY created_at ASC, id ASC
+		`, subID)
+		if err != nil {
+			return err
+		}
+		var oldRows []existingRow
+		for rows.Next() {
+			var er existingRow
+			if scanErr := rows.Scan(&er.id, &er.name, &er.protocol, &er.server, &er.port); scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			oldRows = append(oldRows, er)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		_ = rows.Close()
+
+		exactBuckets := make(map[string][]string, len(oldRows))
+		epBuckets := make(map[string][]string, len(oldRows))
+		for _, er := range oldRows {
+			ek := nodeIdentityKey(er.protocol, er.server, er.port, er.name)
+			exactBuckets[ek] = append(exactBuckets[ek], er.id)
+			epk := nodeEndpointKey(er.protocol, er.server, er.port)
+			epBuckets[epk] = append(epBuckets[epk], er.id)
+		}
+
+		matchedIDs := make([]string, len(newNodes))
+		claimed := make(map[string]bool, len(oldRows))
+
+		// 第一阶段：精确身份匹配优先
+		for i, n := range newNodes {
+			ek := nodeIdentityKey(n.Protocol, n.Server, n.Port, n.Name)
+			for _, candidateID := range exactBuckets[ek] {
+				if !claimed[candidateID] {
+					matchedIDs[i] = candidateID
+					claimed[candidateID] = true
+					break
+				}
+			}
+		}
+
+		// 第二阶段：同订阅唯一 (protocol, server, port) 兜底匹配（仅当旧侧未认领与新侧未匹配该端点均唯一时触发）
+		unmatchedNewEPCount := make(map[string]int)
+		for i, n := range newNodes {
+			if matchedIDs[i] != "" {
+				continue
+			}
+			epk := nodeEndpointKey(n.Protocol, n.Server, n.Port)
+			unmatchedNewEPCount[epk]++
+		}
+		for i, n := range newNodes {
+			if matchedIDs[i] != "" {
+				continue
+			}
+			epk := nodeEndpointKey(n.Protocol, n.Server, n.Port)
+			if unmatchedNewEPCount[epk] != 1 {
+				continue
+			}
+			var singleOld string
+			avail := 0
+			for _, candidateID := range epBuckets[epk] {
+				if !claimed[candidateID] {
+					singleOld = candidateID
+					avail++
+				}
+			}
+			if avail == 1 && singleOld != "" {
+				matchedIDs[i] = singleOld
+				claimed[singleOld] = true
+			}
+		}
+
+		// 执行原位 UPDATE（完整保留 id / enabled / latency_ms / last_test_ok / last_tested_at / last_error / created_at）或增量 INSERT
+		for i, n := range newNodes {
+			cfgEnc, encErr := s.vault.EncryptJSON(n.Config)
+			if encErr != nil {
+				return encErr
+			}
+			recInt := 0
+			if n.ColabRecommended {
+				recInt = 1
+			}
+			if existingID := matchedIDs[i]; existingID != "" {
+				// 配置（密码、UUID 等）有变化时清空旧健康标记，避免沿用旧凭据的"健康"结果让新配置在挑选中排前。
+				configChanged := true
+				var oldEnc string
+				if qErr := tx.QueryRowContext(ctx, `SELECT config_encrypted FROM proxy_nodes WHERE id = ?`, existingID).Scan(&oldEnc); qErr == nil {
+					var oldCfg map[string]any
+					if s.vault.DecryptJSON(oldEnc, &oldCfg) == nil {
+						oldRaw, _ := json.Marshal(oldCfg)
+						newRaw, _ := json.Marshal(n.Config)
+						var newNorm map[string]any
+						if json.Unmarshal(newRaw, &newNorm) == nil {
+							newRaw, _ = json.Marshal(newNorm)
+						}
+						configChanged = string(oldRaw) != string(newRaw)
+					}
+				}
+				healthReset := ""
+				if configChanged {
+					healthReset = ", latency_ms = NULL, last_test_ok = NULL, last_tested_at = NULL, last_error = NULL"
+				} else if oldEnc != "" {
+					// 配置未变时沿用旧密文：每次重新加密都会因随机 nonce 改变密文，使进行中的测活结果因快照条件不匹配被丢弃。
+					cfgEnc = oldEnc
+				}
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE proxy_nodes
+					SET name = ?, protocol = ?, region_code = ?, region_label = ?,
+					    region_flag = ?, colab_recommended = ?, server = ?, port = ?,
+					    config_encrypted = ?, updated_at = ?`+healthReset+`
+					WHERE id = ?
+				`, n.Name, n.Protocol, n.RegionCode, n.RegionLabel, n.RegionFlag,
+					recInt, n.Server, n.Port, cfgEnc, nowISO, existingID); err != nil {
+					return err
+				}
+				continue
+			}
+			nid := "pnode-" + uuid.NewString()[:10]
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO proxy_nodes (
+					id, subscription_id, name, protocol, region_code, region_label,
+					region_flag, colab_recommended, server, port, config_encrypted,
+					enabled, local_port, latency_ms, last_test_ok, last_tested_at,
+					last_error, created_at, updated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, NULL, NULL, ?, ?)
+			`, nid, subID, n.Name, n.Protocol, n.RegionCode, n.RegionLabel, n.RegionFlag,
+				recInt, n.Server, n.Port, cfgEnc, nowISO, nowISO); err != nil {
+				return err
+			}
+		}
+
+		// 仅差量删除真正已下线的旧幽灵节点
+		var removedIDs []string
+		for _, er := range oldRows {
+			if claimed[er.id] {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM proxy_nodes WHERE id = ?`, er.id); err != nil {
+				return err
+			}
+			removedIDs = append(removedIDs, er.id)
+		}
+
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if len(removedIDs) > 0 {
+			s.closeLiveDialers(removedIDs...)
+		}
+		return nil
+	})
+}

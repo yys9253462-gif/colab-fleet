@@ -8,7 +8,6 @@ import {
   Blocks,
   CheckCircle2,
   Clock3,
-  Cpu,
   Eye,
   EyeOff,
   KeyRound,
@@ -19,6 +18,8 @@ import {
   Sun,
   Zap
 } from "lucide-vue-next";
+import BrandMark from "@/shared/components/BrandMark.vue";
+import OrbitalGlobe from "./OrbitalGlobe.vue";
 import { sanitizeRedirectPath } from "@/app/router";
 import { ApiError } from "@/shared/api/client";
 import { useAuthStore } from "@/shared/stores/authStore";
@@ -223,93 +224,42 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="nexus-ambient-bg relative flex min-h-[100dvh] flex-col items-center justify-center overflow-hidden bg-nexus-bg px-4 py-12">
-    <!-- 克制精密工程点阵底纹与居中对称双层极光星晕 -->
-    <div aria-hidden="true" class="nexus-dot-matrix pointer-events-none absolute inset-0" />
-    <div
-      aria-hidden="true"
-      class="pointer-events-none absolute -top-44 left-1/2 h-[420px] w-[780px] -translate-x-1/2 rounded-full bg-gradient-to-b from-blue-500/18 via-indigo-500/10 to-transparent blur-3xl dark:from-sky-500/18 dark:via-indigo-500/14"
-    />
-    <div
-      aria-hidden="true"
-      class="pointer-events-none absolute left-1/2 top-1/2 h-[360px] w-[520px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-gradient-to-tr from-sky-400/10 via-blue-500/8 to-indigo-500/10 blur-3xl dark:from-blue-600/12 dark:via-indigo-600/10 dark:to-sky-500/10"
-    />
-
-    <!-- 右上角亮暗主题快捷切换 -->
-    <button
-      type="button"
-      class="absolute right-4 top-4 inline-flex h-9 items-center gap-1.5 rounded-xl border border-nexus-border-strong/75 bg-nexus-surface/95 px-3 text-xs font-medium text-nexus-secondary shadow-card backdrop-blur-xl transition hover:border-nexus-border-strong hover:text-nexus-text active:scale-[0.985] sm:right-6 sm:top-6 dark:border-nexus-border dark:bg-nexus-glass"
-      :title="ui.darkMode ? '切换浅色云瓷主题' : '切换深色黑曜石主题'"
-      @click="ui.toggleDarkMode()"
-    >
-      <Sun v-if="ui.darkMode" class="h-3.5 w-3.5 text-amber-400" />
-      <Moon v-else class="h-3.5 w-3.5 text-indigo-600" />
-      <span>{{ ui.darkMode ? "云瓷浅色" : "黑曜石" }}</span>
+  <div class="auth-stage">
+    <button class="theme-switch nexus-btn-secondary" type="button" @click="ui.toggleDarkMode()"
+      :title="ui.darkMode ? '切换浅色云瓷主题' : '切换深色黑曜石主题'">
+      <Sun v-if="ui.darkMode" class="size-4 text-amber-400" />
+      <Moon v-else class="size-4 text-nexus-accent" />
+      <span>{{ ui.darkMode ? "浅色模式" : "深色模式" }}</span>
     </button>
 
-    <div class="nexus-page-enter relative z-10 w-full max-w-[416px]">
-      <!-- 居中高奢品牌头 + 三枚低噪点核心能力微胶囊 -->
-      <div class="mb-6 flex flex-col items-center text-center">
-        <div class="relative mb-3.5 inline-flex items-center justify-center">
-          <div
-            aria-hidden="true"
-            class="absolute -inset-2 rounded-3xl bg-gradient-to-br from-blue-500/25 via-indigo-500/20 to-sky-400/20 blur-xl dark:from-sky-500/30 dark:to-indigo-600/25"
-          />
-          <div class="relative flex h-[52px] w-[52px] items-center justify-center rounded-2xl bg-gradient-to-br from-blue-600 via-blue-600 to-indigo-600 text-white shadow-glow ring-1 ring-white/25">
-            <Cpu class="h-6 w-6" />
+    <div class="login-panel nexus-page-enter">
+      <section class="brand-scene">
+        <div class="flex min-w-0 items-center gap-3">
+          <BrandMark class="size-11 shrink-0" />
+          <h1 class="min-w-0 truncate text-xl font-semibold tracking-wide">{{ ui.siteTitle }}</h1>
+        </div>
+        <OrbitalGlobe class="globe" />
+        <div class="brand-footer">
+          <p class="mb-4 text-lg font-semibold">混合显卡与多模态模型工作台</p>
+          <div class="flex flex-wrap gap-x-5 gap-y-2 text-xs text-blue-100">
+            <span><Zap />六档显卡</span>
+            <span><Blocks />54 款配方</span>
+            <span><Network />统一网关</span>
           </div>
         </div>
-        <div class="flex items-center justify-center gap-2">
-          <h1 class="text-xl font-semibold tracking-tight text-nexus-text">
-            {{ ui.siteTitle }}
-          </h1>
-          <span class="num-tabular rounded-full border border-nexus-border-strong/75 bg-nexus-surface px-2 py-0.5 font-mono text-[10px] font-medium text-nexus-secondary shadow-sm dark:border-nexus-border dark:text-nexus-muted">
-            {{ shortVersion }}
-          </span>
-        </div>
-        <p class="mt-1.5 text-xs text-nexus-muted">
-          混合显卡算力与多模态模型工作台 ·
-          <span class="font-medium text-nexus-secondary">{{ modeLabel }}</span>
-        </p>
-        <div class="mt-3.5 flex flex-wrap items-center justify-center gap-1.5 text-[11px] text-nexus-secondary">
-          <span class="inline-flex items-center gap-1 rounded-full border border-nexus-border bg-nexus-surface/90 px-2.5 py-0.5 shadow-sm backdrop-blur-md">
-            <Zap class="h-3 w-3 text-amber-500" />
-            六档显卡多区竞速
-          </span>
-          <span class="inline-flex items-center gap-1 rounded-full border border-nexus-border bg-nexus-surface/90 px-2.5 py-0.5 shadow-sm backdrop-blur-md">
-            <Blocks class="h-3 w-3 text-sky-500" />
-            54 款开源多模态
-          </span>
-          <span class="inline-flex items-center gap-1 rounded-full border border-nexus-border bg-nexus-surface/90 px-2.5 py-0.5 shadow-sm backdrop-blur-md">
-            <Network class="h-3 w-3 text-indigo-500" />
-            双协议统一网关
-          </span>
-        </div>
-      </div>
+      </section>
 
-      <!-- 极简高奢毛玻璃登录卡（顶缘 1.5px 蓝靛高光棱线 + 清晰浮雕影） -->
-      <div class="nexus-glass relative overflow-hidden border-nexus-border-strong/70 p-6 shadow-glass sm:p-7 dark:border-nexus-border">
-        <span
-          aria-hidden="true"
-          class="pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-gradient-to-r from-transparent via-blue-500/80 to-transparent dark:via-sky-400/75"
-        />
-        <div class="mb-5">
-          <div class="flex items-center justify-between gap-2">
-            <div class="flex items-center gap-2 text-sm font-semibold text-nexus-text">
-              <KeyRound v-if="isSetupMode" class="h-4 w-4 text-emerald-500" />
-              <ShieldCheck v-else class="h-4 w-4 text-sky-500" />
-              <span>{{ isSetupMode ? "首次设置管理员口令" : "管理员登录" }}</span>
-            </div>
-            <span
-              v-if="safeRedirectTarget && !isSetupMode"
-              class="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300"
-            >
-              登录后自动回原页
-            </span>
+      <section class="entry-form">
+        <div class="mb-6">
+          <div class="mb-4 flex items-center gap-2 text-xs text-nexus-muted">
+            <span class="size-2 rounded-full" :class="auth.runtimeMode === 'simulation' ? 'bg-amber-500' : 'bg-emerald-500'" />
+            {{ modeLabel }} <span aria-hidden="true">·</span><span class="nexus-display">{{ shortVersion }}</span>
           </div>
-          <p class="mt-1 text-xs text-nexus-muted">
-            {{ isSetupMode ? "设置以后，每次登录这个面板都使用此口令。" : "输入本控制台的本地管理口令以进入工作台" }}
+          <h2 class="text-2xl font-semibold tracking-tight text-nexus-text">{{ isSetupMode ? "首次设置管理员口令" : "管理员登录" }}</h2>
+          <p class="mt-2 text-sm leading-relaxed text-nexus-muted">
+            {{ isSetupMode ? "请设置本机的管理口令，日后登录时使用。" : "输入管理口令，进入你的算力工作台。" }}
           </p>
+          <span v-if="safeRedirectTarget && !isSetupMode" class="mt-1 block text-xs text-nexus-accent">登录后自动回原页</span>
         </div>
 
         <form class="space-y-4" novalidate @submit.prevent="handleSubmit">
@@ -334,7 +284,7 @@ async function handleSubmit() {
               <button
                 type="button"
                 :aria-label="showPassword ? '隐藏口令' : '显示口令'"
-                class="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+                class="absolute right-0.5 top-1/2 grid size-11 -translate-y-1/2 place-items-center rounded-lg text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
                 @click="showPassword = !showPassword"
               >
                 <EyeOff v-if="showPassword" class="h-4 w-4" />
@@ -404,7 +354,7 @@ async function handleSubmit() {
               <button
                 type="button"
                 :aria-label="showConfirmPassword ? '隐藏确认口令' : '显示确认口令'"
-                class="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1 text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
+                class="absolute right-0.5 top-1/2 grid size-11 -translate-y-1/2 place-items-center rounded-lg text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
                 @click="showConfirmPassword = !showConfirmPassword"
               >
                 <EyeOff v-if="showConfirmPassword" class="h-4 w-4" />
@@ -436,7 +386,7 @@ async function handleSubmit() {
           <button
             type="submit"
             :disabled="submitting || isLockedOut"
-            class="nexus-btn-primary w-full py-2.5 text-sm font-medium"
+            class="nexus-btn-primary !mt-6 min-h-12 w-full text-sm font-semibold"
           >
             <span>
               {{
@@ -455,10 +405,96 @@ async function handleSubmit() {
           </button>
         </form>
 
-        <p class="mt-5 text-center text-[11px] text-nexus-muted">
-          本地加盐哈希加密存储 · 凭据绝不上传第三方
+        <p class="mt-6 flex items-center gap-2 text-xs text-nexus-muted">
+          <KeyRound v-if="isSetupMode" class="size-4 shrink-0" />
+          <ShieldCheck v-else class="size-4 shrink-0" />
+          管理口令仅以加盐哈希形式保存在本机
         </p>
-      </div>
+      </section>
     </div>
   </div>
 </template>
+
+<style scoped>
+.auth-stage {
+  position: relative;
+  isolation: isolate;
+  min-height: 100dvh;
+  padding: max(76px, env(safe-area-inset-top)) 24px max(64px, env(safe-area-inset-bottom));
+  display: grid;
+  place-items: center;
+  background-color: var(--nexus-bg);
+  background-image: radial-gradient(ellipse at 50% 30%, var(--nexus-accent-soft), transparent 72%);
+}
+.auth-stage::before {
+  content: "";
+  z-index: -1;
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(var(--nexus-grid-dot) 1px, transparent 1px);
+  background-size: 22px 22px;
+  mask-image: radial-gradient(ellipse at center, #000, transparent 87%);
+}
+.theme-switch { position: absolute; right: 24px; top: 20px; }
+.login-panel {
+  display: grid;
+  width: min(100%, 1000px);
+  min-height: 554px;
+  grid-template-columns: 1fr 1.06fr;
+  border-radius: 26px;
+  overflow: hidden;
+  background: var(--nexus-surface);
+  box-shadow: 0 26px 86px -28px rgb(20 52 116 / .3), 0 0 0 1px var(--nexus-border);
+}
+.brand-scene {
+  position: relative;
+  padding: 38px 40px;
+  color: white;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  background: linear-gradient(145deg,#132a52,#0d2044 52%,#142f5d);
+}
+.brand-scene::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(#91baff0c 1px,transparent 1px),linear-gradient(90deg,#91baff0c 1px,transparent 1px);
+  background-size: 36px 36px;
+  pointer-events: none;
+}
+.globe {
+  position: absolute;
+  top: 48%;
+  left: 50%;
+  width: 106%;
+  max-width: none;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.brand-footer { position: relative; }
+.brand-footer span { display: inline-flex; gap: 6px; align-items: center; }
+.brand-footer svg { width: 16px; height: 16px; color: #8ddfff; }
+.entry-form { align-self: center; padding: 54px clamp(42px, 5vw, 76px); min-width: 0; }
+.entry-form input { min-height: 48px; padding-right: 46px; }
+@media (max-width: 840px) {
+  .login-panel { max-width: 452px; min-height: auto; grid-template-columns: minmax(0, 1fr); border-radius: 20px; }
+  .brand-scene { justify-content: center; min-height: 124px; padding: 24px; }
+  .brand-scene > div:first-child { position: relative; max-width: 76%; z-index: 1; }
+  .brand-footer { display: none; }
+  .globe { width: 244px; top: 48%; left: 94%; }
+  .entry-form { padding: 30px 26px; }
+  .auth-stage { padding-inline: 16px; }
+  .theme-switch { right: 16px; top: 15px; }
+}
+@media (max-height: 670px) and (max-width: 840px) {
+  .brand-scene { min-height: 82px; padding-block: 16px; }
+  .entry-form { padding-block: 23px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .entry-form > div, .entry-form form, .entry-form > p { animation: nexus-page-enter 320ms var(--nexus-ease) both; }
+  .entry-form form { animation-delay: 75ms; }
+  .entry-form > p { animation-delay: 150ms; }
+}
+</style>

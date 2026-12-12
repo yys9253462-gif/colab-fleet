@@ -278,7 +278,7 @@ const pruneMutation = useMutation({
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="ledger-page space-y-5">
     <QueryErrorBanner
       v-if="summaryQuery.isError.value && !summaryQuery.data.value"
       title="算力账本汇总加载失败"
@@ -288,9 +288,9 @@ const pruneMutation = useMutation({
     />
 
     <!-- 顶栏：口径切换 + 统计窗口 + 导出与治理（去除与顶栏重复的大 H2 标题释放首屏高度） -->
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="ledger-tools flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-2 text-xs">
-        <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-surface p-1">
+        <div class="nexus-card inline-flex rounded-[10px] p-1">
           <button
             type="button"
             class="rounded-lg px-3 py-1 font-medium transition"
@@ -317,7 +317,7 @@ const pruneMutation = useMutation({
           </button>
         </div>
 
-        <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-surface p-1">
+        <div class="nexus-card inline-flex rounded-[10px] p-1">
           <button
             v-for="d in ([7, 30, 90] as const)"
             :key="d"
@@ -358,7 +358,7 @@ const pruneMutation = useMutation({
 
         <button
           type="button"
-          class="nexus-btn-secondary py-1.5 hover:border-rose-500/40 hover:text-rose-600 dark:hover:text-rose-400"
+          class="nexus-btn-danger py-1.5"
           @click="pruneOpen = true"
         >
           <Trash2 class="h-3.5 w-3.5" />
@@ -435,10 +435,10 @@ const pruneMutation = useMutation({
 
     <!-- 中段：近 N 天消耗趋势图（折线/峰值柱状双模） + 显卡/账号分布 -->
     <div class="grid grid-cols-1 gap-5 xl:grid-cols-12">
-      <section class="nexus-card p-5 xl:col-span-7">
+      <section class="nexus-card min-w-0 p-4 sm:p-5 xl:col-span-7">
         <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 class="text-sm font-semibold text-nexus-text">近 {{ days }} 天每日算力消耗趋势</h3>
+            <h3 class="text-base font-semibold text-nexus-text">近 {{ days }} 天每日算力消耗趋势</h3>
             <p class="mt-0.5 text-[11px] text-nexus-muted">
               {{ mode === "live" ? "按世界标准时间（UTC）自然日自动对账，峰值日以琥珀高亮标出" : "仿真演练统计曲线（按世界标准时间自然日归集）" }}
             </p>
@@ -505,9 +505,9 @@ const pruneMutation = useMutation({
         />
       </section>
 
-      <section class="nexus-card p-5 xl:col-span-5">
+      <section class="nexus-card min-w-0 p-4 sm:p-5 xl:col-span-5">
         <div class="mb-3 flex items-center justify-between gap-2">
-          <h3 class="text-sm font-semibold text-nexus-text">消耗结构分布</h3>
+          <h3 class="text-base font-semibold text-nexus-text">消耗结构分布</h3>
           <div
             role="tablist"
             aria-label="消耗结构分布维度"
@@ -648,7 +648,7 @@ const pruneMutation = useMutation({
       <div
         role="tablist"
         aria-label="账本与审计明细视图"
-        class="inline-flex rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs"
+        class="inline-flex max-w-full rounded-xl border border-nexus-border bg-nexus-surface p-1 text-xs"
       >
         <button
           type="button"
@@ -658,7 +658,7 @@ const pruneMutation = useMutation({
           class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition"
           :class="
             detailTab === 'records'
-              ? 'bg-gradient-to-b from-blue-600 to-indigo-600 text-white shadow-sm'
+              ? 'bg-nexus-accent-soft text-nexus-accent'
               : 'text-nexus-muted hover:text-nexus-text'
           "
           @click="detailTab = 'records'"
@@ -675,7 +675,7 @@ const pruneMutation = useMutation({
           class="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 font-medium transition"
           :class="
             detailTab === 'audit'
-              ? 'bg-gradient-to-b from-blue-600 to-indigo-600 text-white shadow-sm'
+              ? 'bg-nexus-accent-soft text-nexus-accent'
               : 'text-nexus-muted hover:text-nexus-text'
           "
           @click="detailTab = 'audit'"
@@ -748,3 +748,17 @@ const pruneMutation = useMutation({
     </ModalDialog>
   </div>
 </template>
+
+<style scoped>
+.ledger-tools > div:first-child button { min-height: 30px; }
+.ledger-page :deep(thead tr) { color: var(--nexus-secondary); background: rgb(var(--nexus-elevated-rgb) / .8); }
+.ledger-page :deep(thead th) { font-weight: 600; white-space: nowrap; }
+.ledger-page :deep(tbody tr:hover) { background: var(--nexus-accent-soft); }
+@media (max-width: 639px) {
+  .ledger-tools > div { flex: 1 0 100%; min-width: 0; }
+  .ledger-tools > div:first-child > div { flex-grow: 1; }
+  .ledger-tools > div:first-child button { flex-grow: 1; min-height: 44px; padding-inline: 7px; }
+  .ledger-tools > div:last-child { display: grid; grid-template-columns: 1fr 1fr; }
+  .ledger-page [role="tab"] { min-height: 44px; }
+}
+</style>

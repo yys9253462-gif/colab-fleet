@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
@@ -43,18 +44,19 @@ func reconcileLiveCUBalanceTx(
 	expiresISO := formatISOUTC(now.AddDate(0, 0, 90))
 	loggedConsumed := 0.0
 
-	batchCnt, observedStops, err := readBalanceSyncInputs(ctx, tx, accountID, nowISO)
+	batches, err := cu.Load(ctx, tx, accountID, now)
+	if err != nil {
+		return 0, err
+	}
+	observedStops, err := readObservedStopIDs(ctx, tx, accountID, nowISO)
 	if err != nil {
 		return 0, err
 	}
 
-	if batchCnt > 0 {
-		curBal, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, accountID, now)
-		if err != nil {
-			return 0, err
-		}
+	if len(batches) > 0 {
+		curBal, _ := batches.Totals(0)
 		diff := round4(target - curBal)
-		if diff > 0.0001 {
+		if diff > 0 {
 			// 正差额（如手动停机估算略超谷歌实际出账）优先回补最近被扣的未到期原批次，不延长到期日也不制造碎片批次；
 			// 仅当全部未到期原批次补满至原授信额后仍有剩余正差额（真实新充值）时，才追加一笔 90 天增额批次。
 			// 停机结算按估算值扣了批次并记了账，若谷歌此时还没出账，这里的正差额就是在回补那笔估算；
@@ -64,11 +66,7 @@ func reconcileLiveCUBalanceTx(
 					return 0, err
 				}
 			}
-			remToRestore, restoreErr := restoreDeductedBatchesTx(ctx, tx, accountID, diff, nowISO)
-			if restoreErr != nil {
-				return 0, restoreErr
-			}
-			if remToRestore > 0.0001 {
+			if remToRestore := batches.Restore(diff); remToRestore > 0 {
 				if _, err := tx.ExecContext(
 					ctx,
 					`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
@@ -78,11 +76,9 @@ func reconcileLiveCUBalanceTx(
 					return 0, err
 				}
 			}
-		} else if diff < -0.0001 {
-			deltaConsumed := round4(curBal - target)
-			if _, err := deductCUFIFOExec(ctx, tx, accountID, deltaConsumed, now); err != nil {
-				return 0, err
-			}
+		} else if diff < 0 {
+			deltaConsumed := -diff
+			batches.Deduct(deltaConsumed)
 			if recordLedger && curBal > 0 && deltaConsumed > LiveBalanceSyncLedgerMinDelta {
 				previous, err := previousBalanceObservation(ctx, tx, accountID)
 				if err != nil {
@@ -107,6 +103,9 @@ func reconcileLiveCUBalanceTx(
 					return 0, err
 				}
 			}
+		}
+		if err := batches.SaveChanges(ctx, tx); err != nil {
+			return 0, err
 		}
 	} else if target > 0 {
 		if _, err := tx.ExecContext(
@@ -137,29 +136,23 @@ func reconcileLiveCUBalanceTx(
 	return loggedConsumed, nil
 }
 
-// 常规同步仍只进行原有的一次批次数查询，附带读取同一账号、本秒已经存在的停机估算编号。
-// 当前事务只可能新增官方实扣、调整或冲回，这些都不是停机估算。
-func readBalanceSyncInputs(ctx context.Context, tx *sql.Tx, accountID, nowISO string) (int, []string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT batches.n, stop.id
-		FROM (SELECT COUNT(*) AS n FROM cu_batches WHERE account_id=?) batches
-		LEFT JOIN ledger_records stop ON stop.mode='live' AND stop.created_at=? AND stop.account_id=? AND stop.note LIKE ?`,
-		accountID, nowISO, accountID, settlementNotePrefix+"%")
+// 记录本次观测时当前秒已存在的停机估算。非 nil 空切片代表明确没有记录。
+func readObservedStopIDs(ctx context.Context, tx *sql.Tx, accountID, nowISO string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM ledger_records
+		WHERE mode='live' AND created_at=? AND account_id=? AND note LIKE ?`, nowISO, accountID, settlementNotePrefix+"%")
 	if err != nil {
-		return 0, nil, err
+		return nil, err
 	}
 	defer rows.Close()
-	var count int
 	seen := []string{}
 	for rows.Next() {
-		var id sql.NullString
-		if err := rows.Scan(&count, &id); err != nil {
-			return 0, nil, err
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
-		if id.Valid {
-			seen = append(seen, id.String)
-		}
+		seen = append(seen, id)
 	}
-	return count, seen, rows.Err()
+	return seen, rows.Err()
 }
 
 type balanceObservation struct {
@@ -271,58 +264,6 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 		SELECT ?, id, alias, NULL, '', 0, ?, 0, 'live', ?, ? FROM accounts WHERE id = ?`,
 		"led-"+uuid.NewString()[:10], -amount, note, nowISO, accountID)
 	return err
-}
-
-// restoreDeductedBatchesTx 按 FIFO 扣减的精确逆序（到期日降序）优先回补最近被扣的未到期原批次至最高原授信额度，
-// 返回回补全部原批次后仍剩余的真实新增充值额度。
-func restoreDeductedBatchesTx(ctx context.Context, tx *sql.Tx, accountID string, positiveDiff float64, nowISO string) (float64, error) {
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT id, granted_cu, remaining_cu
-		 FROM cu_batches
-		 WHERE account_id = ? AND expires_at > ? AND remaining_cu < granted_cu
-		 ORDER BY expires_at DESC, granted_at DESC`,
-		accountID, nowISO,
-	)
-	if err != nil {
-		return 0, err
-	}
-	type restorableBatch struct {
-		id        string
-		granted   float64
-		remaining float64
-	}
-	candidates := make([]restorableBatch, 0)
-	for rows.Next() {
-		var b restorableBatch
-		if scanErr := rows.Scan(&b.id, &b.granted, &b.remaining); scanErr != nil {
-			_ = rows.Close()
-			return 0, scanErr
-		}
-		candidates = append(candidates, b)
-	}
-	_ = rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-
-	left := round4(positiveDiff)
-	for _, b := range candidates {
-		if left <= 0.00001 {
-			break
-		}
-		headroom := round4(math.Max(0, b.granted-b.remaining))
-		if headroom <= 0.00001 {
-			continue
-		}
-		add := math.Min(headroom, left)
-		nextRem := round4(math.Min(b.granted, b.remaining+add))
-		if _, execErr := tx.ExecContext(ctx, `UPDATE cu_batches SET remaining_cu = ? WHERE id = ?`, nextRem, b.id); execErr != nil {
-			return 0, execErr
-		}
-		left = round4(math.Max(0, left-add))
-	}
-	return left, nil
 }
 
 func writeBalanceSyncLedgerTx(
