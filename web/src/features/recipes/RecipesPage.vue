@@ -403,15 +403,16 @@ function refreshAll(): void {
       @clear="compareIds = []"
     >
       <template #reference>
-        <div class="reference-controls flex flex-wrap items-center gap-2 rounded-b-[inherit] border-t border-nexus-border bg-nexus-elevated/40 px-3 py-2.5 text-xs sm:px-4">
-          <span class="inline-flex items-center gap-1.5 font-medium text-nexus-secondary">
-            <Cpu class="h-4 w-4 text-nexus-accent" />参考显卡
+        <div class="reference-controls">
+          <span class="reference-label">
+            <Cpu class="h-4 w-4" />参考显卡
           </span>
           <select
             v-if="onlineNodes.length > 0"
             v-model="selectedGuideNodeId"
             aria-label="选择参考在线显卡"
-            class="nexus-select min-h-11 w-full min-w-0 sm:min-h-9 sm:w-auto sm:max-w-[28rem] sm:flex-1"
+            :title="currentGuideNode ? formatNodeTag(currentGuideNode) : undefined"
+            class="nexus-select min-h-11 w-full min-w-0 sm:min-h-9 sm:w-auto sm:max-w-[34rem] sm:flex-1"
           >
             <option value="">自动参考 · {{ onlineNodes[0] ? formatNodeTag(onlineNodes[0]) : "暂无在线显卡" }}</option>
             <option v-if="selectedGuideNodeId && !currentGuideNode" :value="selectedGuideNodeId" disabled>所选显卡已离线，请重新选择</option>
@@ -436,11 +437,11 @@ function refreshAll(): void {
           <button
             v-if="onlineNodes.length > 0"
             type="button"
-            class="nexus-btn-secondary min-h-11 sm:ml-auto sm:min-h-9"
-            :class="{ 'border-nexus-accent/40 bg-nexus-accent-soft text-nexus-accent': onlyFitCurrentGpu }"
+            class="capacity-toggle"
             :aria-pressed="onlyFitCurrentGpu"
             @click="onlyFitCurrentGpu = !onlyFitCurrentGpu"
           >
+            <span aria-hidden="true"></span>
             仅看当前卡可跑
           </button>
           <button v-else type="button" class="nexus-btn-primary sm:ml-auto" @click="void router.push('/racer')">
@@ -669,21 +670,63 @@ function refreshAll(): void {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(18.75rem * var(--nexus-font-scale))), 1fr));
 }
 .recipe-toolbar > button { overflow-wrap: anywhere; }
+.reference-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .625rem;
+  padding: .75rem var(--gutter);
+  border-top: 1px solid var(--nexus-border);
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
+  background: linear-gradient(105deg, var(--nexus-accent-soft), var(--nexus-bg));
+}
+.reference-label, .capacity-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  color: var(--nexus-secondary);
+  font-weight: 600;
+}
+.reference-label svg { color: var(--nexus-accent); }
+.capacity-toggle { min-height: 2.25rem; margin-left: auto; border-radius: .5rem; justify-content: center; }
+.capacity-toggle span {
+  width: 2.125rem;
+  height: 1.25rem;
+  padding: 3px;
+  border-radius: 1rem;
+  background: var(--nexus-muted);
+}
+.capacity-toggle span::before {
+  content: "";
+  display: block;
+  width: .875rem;
+  height: .875rem;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px #06112b36;
+}
+.capacity-toggle[aria-pressed="true"] span { background: var(--nexus-primary); }
+.capacity-toggle[aria-pressed="true"] span::before { transform: translateX(.875rem); }
+.capacity-toggle:is(:hover, [aria-pressed="true"]) { color: var(--nexus-accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .capacity-toggle span::before { transition: transform var(--nexus-speed) var(--nexus-ease); }
+}
 .reference-controls .reference-budget {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
 }
 .reference-controls select { flex: 1 1 min(20rem, 100%); }
-@container (max-width: 54rem) {
-  .reference-controls select { max-width: none; flex-basis: 65%; }
+@container (max-width: 70rem) {
+  .reference-controls select { max-width: none; flex-basis: 60%; }
   .reference-controls .reference-budget { margin-right: auto; }
 }
 @container (max-width: 33rem) {
   .reference-controls select { order: 1; flex-basis: 100%; }
   .reference-controls .reference-source { margin-left: auto; }
   .reference-controls .reference-budget { order: 2; }
-  .reference-controls button { order: 3; flex: 1 1 auto; }
+  .reference-controls button { order: 3; flex: 1 1 auto; min-height: 2.75rem; }
 }
 @media (max-width: 639px) {
   .recipe-toolbar > button { gap: .25rem; padding-inline: .25rem; }

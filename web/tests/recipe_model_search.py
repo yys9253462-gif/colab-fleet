@@ -23,7 +23,7 @@ class RecipeModelSearchTest(unittest.TestCase):
                 try:
                     page = context.new_page()
                     page.goto(origin + "/#/recipes")
-                    search = page.get_by_placeholder("搜模型名、仓库、标签或显存（按 / 聚焦）...")
+                    search = page.get_by_label("搜索模型配方", exact=True)
                     cards = page.locator("h3[title]")
                     empty = page.get_by_text("未找到匹配的开源模型配方", exact=True)
                     expect(cards.first).to_be_visible()
