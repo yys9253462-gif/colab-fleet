@@ -12,6 +12,7 @@ const ComputeSettingsPanel = defineAsyncComponent(() => import("./ComputeSetting
 const ProxySettingsPanel = defineAsyncComponent(() => import("./ProxySettingsPanel.vue"));
 const AlertsSettingsPanel = defineAsyncComponent(() => import("./AlertsSettingsPanel.vue"));
 const BackupMigrationPanel = defineAsyncComponent(() => import("./BackupMigrationPanel.vue"));
+const AccountTransferPanel = defineAsyncComponent(() => import("./AccountTransferPanel.vue"));
 
 const tabs = [
   { key: "general", label: "常规与关于", icon: Settings },
@@ -66,7 +67,10 @@ function switchTab(next: SettingsTab) {
       <ComputeSettingsPanel v-else-if="activeTab === 'compute'" />
       <ProxySettingsPanel v-else-if="activeTab === 'proxy'" />
       <AlertsSettingsPanel v-else-if="activeTab === 'alerts'" />
-      <BackupMigrationPanel v-else />
+      <div v-else class="space-y-5">
+        <BackupMigrationPanel />
+        <AccountTransferPanel />
+      </div>
     </div>
   </div>
 </template>

@@ -64,6 +64,7 @@ type accountIDInput struct {
 // RegisterRoutes 向 Huma 注册多账号保险库全部 10 条强类型控制面接口。
 func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	registerCLIWebOAuth(api, svc, authSvc)
+	registerCredentialTransfer(api, svc, authSvc)
 	type cliStartInput struct {
 		Authorization string `header:"Authorization"`
 		Body          struct {

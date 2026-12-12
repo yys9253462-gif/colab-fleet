@@ -1748,6 +1748,156 @@
         ],
         "type": "object"
       },
+      "CredentialExportInput": {
+        "additionalProperties": false,
+        "properties": {
+          "passphrase": {
+            "description": "可选：给导出文件加密的迁移口令（至少 12 位）；不填则导出明文文件",
+            "maxLength": 256,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "CredentialExportOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "accounts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "bundle": {
+            "description": "迁移文件内容（JSON 文本），请原样保存",
+            "type": "string"
+          },
+          "cli_accounts": {
+            "description": "其中官方命令行授权的账号数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "encrypted": {
+            "description": "文件是否用迁移口令加密；明文文件含全部账号令牌",
+            "type": "boolean"
+          },
+          "file_name": {
+            "type": "string"
+          },
+          "includes_oauth_client": {
+            "description": "是否包含本站谷歌 OAuth 客户端（网页授权账号刷新令牌需要）",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "file_name",
+          "bundle",
+          "encrypted",
+          "accounts",
+          "cli_accounts",
+          "includes_oauth_client"
+        ],
+        "type": "object"
+      },
+      "CredentialImportInput": {
+        "additionalProperties": false,
+        "properties": {
+          "bundle": {
+            "description": "导出的迁移文件内容",
+            "maxLength": 60000000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "passphrase": {
+            "description": "文件加密时导出所设的迁移口令；明文文件不需要",
+            "maxLength": 256,
+            "type": "string"
+          }
+        },
+        "required": [
+          "bundle"
+        ],
+        "type": "object"
+      },
+      "CredentialImportItem": {
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "email": {
+            "description": "已打码的邮箱",
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "result": {
+            "enum": [
+              "created",
+              "skipped",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "email",
+          "result",
+          "message"
+        ],
+        "type": "object"
+      },
+      "CredentialImportOutput": {
+        "additionalProperties": false,
+        "properties": {
+          "created": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CredentialImportItem"
+            },
+            "type": "array"
+          },
+          "oauth_client": {
+            "description": "none=文件不含客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新",
+            "enum": [
+              "none",
+              "saved",
+              "same",
+              "different"
+            ],
+            "type": "string"
+          },
+          "skipped": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "created",
+          "skipped",
+          "failed",
+          "oauth_client",
+          "warnings"
+        ],
+        "type": "object"
+      },
       "DailyCurvePoint": {
         "additionalProperties": false,
         "properties": {
@@ -9420,6 +9570,113 @@
           }
         },
         "summary": "验证指定的官方 Colab CLI 已授权环境",
+        "tags": [
+          "账号保险库"
+        ]
+      }
+    },
+    "/api/accounts/credentials/export": {
+      "post": {
+        "operationId": "export-account-credentials",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CredentialExportInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialExportOutput"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "导出全部账号的迁移文件（含授权令牌与官方 CLI 环境；默认明文）",
+        "tags": [
+          "账号保险库"
+        ]
+      }
+    },
+    "/api/accounts/credentials/import": {
+      "post": {
+        "operationId": "import-account-credentials",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CredentialImportInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialImportOutput"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "从加密迁移文件导入账号；邮箱已存在的账号跳过",
         "tags": [
           "账号保险库"
         ]

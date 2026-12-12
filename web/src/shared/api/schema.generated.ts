@@ -178,6 +178,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/accounts/credentials/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 导出全部账号的迁移文件（含授权令牌与官方 CLI 环境；默认明文） */
+        post: operations["export-account-credentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/accounts/credentials/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 从加密迁移文件导入账号；邮箱已存在的账号跳过 */
+        post: operations["import-account-credentials"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/accounts/oauth/exchange": {
         parameters: {
             query?: never;
@@ -2915,6 +2949,56 @@ export interface components {
             skipped_vless_encryption: number;
             /** @description 新创建的订阅源信息 */
             subscription: components["schemas"]["SubscriptionOut"];
+        };
+        CredentialExportInput: {
+            /** @description 可选：给导出文件加密的迁移口令（至少 12 位）；不填则导出明文文件 */
+            passphrase?: string;
+        };
+        CredentialExportOutput: {
+            /** Format: int64 */
+            accounts: number;
+            /** @description 迁移文件内容（JSON 文本），请原样保存 */
+            bundle: string;
+            /**
+             * Format: int64
+             * @description 其中官方命令行授权的账号数
+             */
+            cli_accounts: number;
+            /** @description 文件是否用迁移口令加密；明文文件含全部账号令牌 */
+            encrypted: boolean;
+            file_name: string;
+            /** @description 是否包含本站谷歌 OAuth 客户端（网页授权账号刷新令牌需要） */
+            includes_oauth_client: boolean;
+        };
+        CredentialImportInput: {
+            /** @description 导出的迁移文件内容 */
+            bundle: string;
+            /** @description 文件加密时导出所设的迁移口令；明文文件不需要 */
+            passphrase?: string;
+        };
+        CredentialImportItem: {
+            account_id?: string;
+            alias: string;
+            /** @description 已打码的邮箱 */
+            email: string;
+            message: string;
+            /** @enum {string} */
+            result: "created" | "skipped" | "failed";
+        };
+        CredentialImportOutput: {
+            /** Format: int64 */
+            created: number;
+            /** Format: int64 */
+            failed: number;
+            items: components["schemas"]["CredentialImportItem"][];
+            /**
+             * @description none=文件不含客户端；saved=本机原未配置，已保存；same=与本机一致；different=与本机不同，网页授权账号可能无法刷新
+             * @enum {string}
+             */
+            oauth_client: "none" | "saved" | "same" | "different";
+            /** Format: int64 */
+            skipped: number;
+            warnings: string[];
         };
         DailyCurvePoint: {
             /**
@@ -6401,6 +6485,77 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CLIProfileStatus"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "export-account-credentials": {
+        parameters: {
+            query?: never;
+            header?: {
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CredentialExportInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialExportOutput"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "import-account-credentials": {
+        parameters: {
+            query?: never;
+            header?: {
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CredentialImportInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CredentialImportOutput"];
                 };
             };
             /** @description Error */
