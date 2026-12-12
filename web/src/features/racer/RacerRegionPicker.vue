@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // 多国家区域并发抢卡选择器子组件（延迟色点、单号并发区域数调节与未选国家防退化提醒）
-import { AlertTriangle, Check, Gauge, Globe, ShieldCheck } from "lucide-vue-next";
+import { AlertTriangle, Check, CheckCheck, Gauge, Globe } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import RegionFlag from "@/shared/components/RegionFlag.vue";
 import { formatLatencyMs } from "@/shared/utils/format";
+import "./racerPicker.css";
 
 type RegionItem = NonNullable<components["schemas"]["OverviewOut"]["regions"]>[number];
 
@@ -43,135 +44,200 @@ function latencyDotClass(r: RegionItem): string {
 </script>
 
 <template>
-  <div class="space-y-3 rounded-xl bg-nexus-elevated/60 p-3">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <label class="inline-flex cursor-pointer select-none max-sm:min-h-11 items-center gap-2 text-xs font-semibold text-nexus-text">
-        <input
-          :checked="props.multiRegionEnabled"
-          type="checkbox"
-          class="h-4 w-4 rounded accent-blue-600"
-          @change="emit('update:multiRegionEnabled', ($event.target as HTMLInputElement).checked)"
-        />
-        <Globe class="h-3.5 w-3.5 text-blue-500" />
+  <div class="race-picker">
+    <div class="picker-row">
+      <label class="switch-label">
+        <input :checked="props.multiRegionEnabled" type="checkbox" class="picker-switch"
+          @change="emit('update:multiRegionEnabled', ($event.target as HTMLInputElement).checked)" />
         多国家区域并发抢卡
       </label>
-      <div class="flex items-center gap-2.5 text-xs">
-        <button
-          v-if="props.regions.length > 0 && props.multiRegionEnabled"
-          type="button"
-          class="font-medium text-nexus-accent transition hover:underline max-sm:min-h-11"
-          @click="emit('select-recommended')"
-        >
-          全选推荐
+      <div class="picker-actions">
+        <button v-if="props.regions.length > 0 && props.multiRegionEnabled" type="button" class="picker-link"
+          @click="emit('select-recommended')">
+          <CheckCheck aria-hidden="true" />全选推荐
         </button>
-        <button type="button" class="text-nexus-muted transition hover:text-nexus-text max-sm:min-h-11" @click="emit('manage-proxies')">
-          管理订阅 →
-        </button>
+        <button type="button" class="picker-link subtle" @click="emit('manage-proxies')">管理订阅 →</button>
       </div>
     </div>
 
-    <div v-if="props.multiRegionEnabled" class="space-y-2.5">
-      <p class="text-xs text-nexus-muted">所选地区是请求出口，实际机房由 Colab 分配。</p>
-      <p v-if="props.inputError" role="alert" class="text-xs text-amber-700 dark:text-amber-300">{{ props.inputError }}</p>
-      <div v-if="props.regions.length === 0" class="rounded-xl border border-dashed border-nexus-border px-3 py-2 text-xs leading-relaxed text-nexus-muted">
-        尚无可选代理地区。{{ props.includeDirectRegion ? "当前将使用本机直连。" : "" }}可到「代理节点池」导入订阅。
+    <template v-if="props.multiRegionEnabled">
+      <p class="region-help">所选地区是请求出口，实际机房由 Colab 分配。</p>
+      <p v-if="props.inputError" role="alert" class="picker-notice warning">
+        <AlertTriangle aria-hidden="true" /><span>{{ props.inputError }}</span>
+      </p>
+      <div v-if="props.regions.length === 0" class="picker-empty">
+        <span class="picker-art" aria-hidden="true"><Globe /></span>
+        <p>尚无可选代理地区。{{ props.includeDirectRegion ? "当前将使用本机直连。" : "" }}可到「代理节点池」导入订阅。</p>
       </div>
       <template v-else>
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            v-for="r in props.regions"
-            :key="r.region_code"
-            type="button"
-            :aria-pressed="props.regionCodes.includes(r.region_code)"
-            class="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition-colors max-sm:min-h-11"
-            :class="
-              props.regionCodes.includes(r.region_code)
-                ? 'border-nexus-accent bg-nexus-accent-soft font-medium text-nexus-accent'
-                : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:border-blue-500/35 hover:text-nexus-text'
-            "
-            @click="emit('toggle-region', r.region_code)"
-          >
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full" :class="latencyDotClass(r)" />
-            <RegionFlag :code="r.region_code" size="xs" />
-            <span class="whitespace-nowrap">{{ r.region_label }}</span>
-            <span class="num-tabular text-xs text-nexus-secondary">
+        <div class="region-options">
+          <button v-for="r in props.regions" :key="r.region_code" type="button"
+            class="picker-option region-choice" :aria-pressed="props.regionCodes.includes(r.region_code)"
+            @click="emit('toggle-region', r.region_code)">
+            <RegionFlag :code="r.region_code" size="sm" class="region-flag" />
+            <span class="region-label">{{ r.region_label }}</span>
+            <span class="region-latency num-tabular">
+              <i aria-hidden="true" :class="latencyDotClass(r)" />
               {{ r.healthy_nodes > 0 ? formatLatencyMs(r.best_latency_ms) : `${r.enabled_nodes}点` }}
             </span>
-            <Check v-if="props.regionCodes.includes(r.region_code)" class="h-3 w-3 shrink-0 text-emerald-500" />
+            <span aria-hidden="true" class="picker-mark">
+              <Check v-if="props.regionCodes.includes(r.region_code)" />
+            </span>
           </button>
         </div>
 
-        <!-- 防静默退化提醒：开启多区域但未勾选任何国家 -->
-        <div
-          v-if="props.regionCodes.length === 0 && props.includeDirectRegion"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
-        >
-          <span class="inline-flex items-center gap-1.5">
-            <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
-            已允许本机直连。本次将从服务器直接申请。
-          </span>
-          <button
-            type="button"
-            class="rounded-lg bg-amber-700 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-800 max-sm:min-h-11"
-            @click="emit('select-recommended')"
-          >
-            一键全选推荐
-          </button>
+        <div v-if="props.regionCodes.length === 0 && props.includeDirectRegion" class="picker-notice warning">
+          <AlertTriangle aria-hidden="true" />
+          <div class="picker-row">
+            <span>已允许本机直连。本次将从服务器直接申请。</span>
+            <button type="button" class="picker-link" @click="emit('select-recommended')">一键全选推荐</button>
+          </div>
         </div>
 
-        <!-- 单号并发探测区域数（1~6） -->
-        <div class="flex flex-wrap items-center justify-between gap-2 py-1">
-          <span class="inline-flex items-center gap-1.5 text-xs font-medium text-nexus-text">
-            <Gauge class="h-3.5 w-3.5 text-nexus-accent" />
+        <div class="picker-row concurrency">
+          <span class="limit-label">
+            <Gauge aria-hidden="true" />
             {{ props.hasNativeCli ? "每号每轮出口数" : "单号并发区域数" }}
           </span>
-          <div class="inline-flex max-w-full flex-wrap items-center gap-1">
-            <button
-              v-for="num in CONCURRENCY_OPTIONS"
-              :key="num"
-              type="button"
-              :aria-pressed="props.regionProbeConcurrency === num"
-              class="num-tabular flex h-11 w-11 items-center justify-center rounded-lg text-xs font-semibold transition-colors sm:h-8 sm:w-8"
-              :class="
-                props.regionProbeConcurrency === num
-                  ? 'bg-nexus-accent text-white dark:text-slate-950'
-                  : 'bg-nexus-surface text-nexus-muted hover:text-nexus-accent'
-              "
+          <div class="limit-options">
+            <button v-for="num in CONCURRENCY_OPTIONS" :key="num"
+              type="button" :aria-pressed="props.regionProbeConcurrency === num"
               :title="props.hasNativeCli ? `每个账号每轮最多尝试 ${num} 个出口` : `单个账号同时探测 ${num} 个国家/区域`"
-              @click="emit('update:regionProbeConcurrency', num)"
-            >
+              @click="emit('update:regionProbeConcurrency', num)">
               {{ num }}
             </button>
           </div>
         </div>
-        <p v-if="props.hasNativeCli" class="text-xs leading-relaxed text-nexus-muted">
+        <p v-if="props.hasNativeCli" class="region-help">
           同一 CLI 账号按顺序尝试出口，不同账号可同时申请。遇到待核对的回执，本次任务会暂停派发新申请。
         </p>
       </template>
-    </div>
+    </template>
 
-    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-nexus-border/70 pt-2.5 text-xs text-nexus-muted">
-      <label v-if="props.multiRegionEnabled" class="inline-flex cursor-pointer select-none max-sm:min-h-11 items-center gap-1.5 hover:text-nexus-text">
-        <input
-          :checked="props.includeDirectRegion"
-          type="checkbox"
-          class="h-3.5 w-3.5 rounded accent-blue-600"
-          @change="emit('update:includeDirectRegion', ($event.target as HTMLInputElement).checked)"
-        />
+    <div class="picker-row routing-options">
+      <label v-if="props.multiRegionEnabled" class="switch-label">
+        <input :checked="props.includeDirectRegion" type="checkbox" class="picker-switch"
+          @change="emit('update:includeDirectRegion', ($event.target as HTMLInputElement).checked)" />
         并发富余时保留本机直连
       </label>
-      <span v-else class="text-xs text-nexus-muted">当前使用本机直连探测</span>
+      <span v-else class="direct-note"><Globe aria-hidden="true" />当前使用本机直连探测</span>
 
-      <label class="inline-flex cursor-pointer select-none max-sm:min-h-11 items-center gap-1.5 font-medium text-nexus-text">
-        <input
-          :checked="props.autoKeepAlive"
-          type="checkbox"
-          class="h-3.5 w-3.5 rounded accent-emerald-600"
-          @change="emit('update:autoKeepAlive', ($event.target as HTMLInputElement).checked)"
-        />
-        <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
+      <label class="switch-label">
+        <input :checked="props.autoKeepAlive" type="checkbox" class="picker-switch keep-alive"
+          @change="emit('update:autoKeepAlive', ($event.target as HTMLInputElement).checked)" />
         胜出自动保活
       </label>
     </div>
   </div>
 </template>
+
+<style scoped>
+.switch-label, .limit-label, .direct-note {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  font-weight: 550;
+}
+.switch-label {
+  cursor: pointer;
+  user-select: none;
+  color: var(--nexus-text);
+  min-height: 2rem;
+}
+.switch-label:hover { color: var(--nexus-accent); }
+.picker-switch {
+  appearance: none;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-sizing: border-box;
+  display: grid;
+  place-content: center start;
+  width: 2.125rem;
+  height: 1.25rem;
+  border-radius: 1rem;
+  padding: .1875rem;
+  background-color: var(--nexus-muted);
+}
+.picker-switch::before {
+  content: "";
+  width: .875rem;
+  height: .875rem;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 15%);
+}
+.picker-switch:checked { background-color: var(--nexus-primary); }
+.picker-switch.keep-alive:checked { background-color: #058467; }
+.picker-switch:checked::before { transform: translateX(.875rem); }
+@media (prefers-reduced-motion: no-preference) {
+  .picker-switch { transition: background-color .15s; }
+  .picker-switch::before { transition: transform .15s; }
+}
+@media (forced-colors: active) {
+  .picker-switch { appearance: auto; width: 1.25rem; }
+  .picker-switch::before { content: none; }
+}
+.region-help { color: var(--nexus-muted); line-height: 1.6; margin-top: -.25rem; }
+.region-options {
+  display: grid;
+  gap: .5rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 12em), 1fr));
+}
+.region-choice {
+  display: grid;
+  align-items: center;
+  grid-template-columns: auto 1fr auto;
+  gap: .125rem .5rem;
+  padding: .5rem .625rem;
+  text-align: left;
+}
+.region-flag { grid-row: span 2; }
+.region-label { font-size: 1.08em; font-weight: 600; }
+.region-latency { display: flex; align-items: center; gap: .375rem; color: var(--nexus-secondary); grid-area: 2 / 2; }
+.region-latency i { display: block; width: .375rem; height: .375rem; flex: none; border-radius: 50%; }
+.region-choice .picker-mark { grid-area: 1 / 3 / 3; }
+.limit-label { color: var(--nexus-text); }
+.limit-label svg, .direct-note svg { color: var(--nexus-accent); width: 1rem; height: 1rem; flex: none; }
+.limit-options {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  width: min(100%, 15rem);
+  padding: .25rem;
+  gap: .125rem;
+  border-radius: .75rem;
+  background: var(--nexus-elevated);
+}
+.limit-options button {
+  display: grid;
+  place-items: center;
+  min-height: 2rem;
+  border-radius: .5rem;
+  font: 650 1.1em/1 var(--nexus-display);
+}
+.limit-options button:hover { color: var(--nexus-accent); background: var(--nexus-surface); }
+.limit-options [aria-pressed="true"], .limit-options [aria-pressed="true"]:hover {
+  background: var(--nexus-primary);
+  color: white;
+  box-shadow: var(--nexus-shadow-glow);
+}
+.routing-options { border-top: 1px solid var(--nexus-border); padding-top: .625rem; }
+@container picker (max-width: 27rem) {
+  .limit-options { width: 100%; }
+  .routing-options { align-items: stretch; }
+  .routing-options .switch-label { flex-direction: row-reverse; justify-content: space-between; width: 100%; }
+  .region-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .region-choice { gap: .125rem .375rem; padding-inline: .5rem; }
+}
+@container picker (max-width: 18rem) {
+  .region-choice { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .region-flag { grid-row: 1; }
+  .region-latency { grid-column: 1 / -1; }
+  .region-choice .picker-mark { grid-row: 1; }
+}
+@container picker (max-width: 14rem) {
+  .region-options { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .switch-label, .limit-options button { min-height: 2.75rem; }
+}
+</style>

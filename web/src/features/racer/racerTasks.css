@@ -1,0 +1,157 @@
+.race-history {
+  --detail-size: calc(.75rem * var(--nexus-font-scale));
+  --title-size: calc(.9375rem * var(--nexus-font-scale));
+  container: history / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: .85rem;
+  padding: 1rem;
+  color: var(--nexus-secondary);
+  font-size: var(--detail-size);
+  line-height: 1.55;
+}
+.race-history svg { width: 1.16em; height: 1.16em; flex: none; }
+.race-history button { border-radius: var(--nexus-control-radius); }
+.race-history button:disabled { opacity: .55; cursor: not-allowed; }
+.history-head, .history-controls, .task-title, .task-summary, .task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .375rem .625rem;
+}
+.history-head { justify-content: space-between; }
+.history-heading { display: flex; align-items: center; gap: .625rem; min-width: 0; }
+.history-icon {
+  display: grid;
+  place-items: center;
+  width: 2.125rem;
+  height: 2.125rem;
+  flex: none;
+  background: var(--nexus-accent-soft);
+  color: var(--nexus-accent);
+  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .12);
+  border-radius: var(--nexus-control-radius);
+  font-size: 1rem;
+}
+.history-head h3 { color: var(--nexus-text); font-weight: 650; font-size: var(--title-size); }
+.history-head p, .history-controls, .blocked-reason { color: var(--nexus-muted); }
+.history-controls { margin-inline-start: auto; }
+.clear-history, .delete-task, .history-toggle, .task-filters button, .task-summary span,
+.winner-gpu, .replaying, .recheck-notice a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  gap: .3rem;
+}
+.clear-history, .delete-task, .history-toggle, .task-filters button {
+  min-height: 2.125rem;
+  padding: .2rem .625rem;
+  font-weight: 550;
+  transition: color var(--nexus-speed), background-color var(--nexus-speed);
+}
+.clear-history, .delete-task { color: var(--nexus-muted); }
+.clear-history:enabled:hover, .delete-task:enabled:hover {
+  @apply bg-rose-500/10 text-rose-700 dark:text-rose-300;
+}
+.task-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem;
+  padding-block: .75rem 0;
+  border-top: 1px solid var(--nexus-border);
+}
+.task-filters button { font-size: var(--nexus-label-size); }
+.task-filters button > span {
+  color: var(--nexus-muted);
+  background: var(--nexus-elevated);
+  font: 600 var(--detail-size)/1.6 var(--nexus-display);
+  min-width: 1.25rem;
+  padding-inline: .3rem;
+  border-radius: .375rem;
+}
+.task-filters [aria-pressed="true"], .history-toggle:hover {
+  color: var(--nexus-accent);
+  background: var(--nexus-accent-soft);
+}
+.task-filters [aria-pressed="true"] > span { color: white; background: var(--nexus-primary); }
+.task-filters [aria-pressed="false"]:hover { background: var(--nexus-elevated); color: var(--nexus-text); }
+.task-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: .625rem; }
+.task-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: .5rem;
+  padding: .875rem .875rem .875rem 1rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: .875rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  background: linear-gradient(100deg, rgb(var(--nexus-elevated-rgb) / .5), transparent 85%);
+  transition: border-color var(--nexus-speed), background-color var(--nexus-speed);
+}
+.task-row:hover { border-color: rgb(var(--nexus-accent-rgb) / .38); }
+.task-row.is-selected {
+  background: var(--nexus-accent-soft);
+  border-color: rgb(var(--nexus-accent-rgb) / .45);
+}
+.task-accent { position: absolute; left: -1px; top: 1rem; width: 3px; height: 1.6rem; border-radius: 0 3px 3px 0; }
+.task-title { gap: .375rem .5rem; }
+.task-name { text-align: start; min-width: 0; color: var(--nexus-text); font-size: var(--title-size); font-weight: 650; }
+.task-name:hover, .is-selected .task-name, .replaying { color: var(--nexus-accent); }
+.replaying { font-weight: 550; }
+.task-summary { gap: .375rem .875rem; }
+.task-summary svg { color: var(--nexus-muted); }
+.task-summary .duration, .task-summary .duration svg, .winner-gpu { color: var(--nexus-positive); font-weight: 650; }
+.winner-gpu { padding: .15rem .45rem; border-radius: .45rem; background: #10b98117; }
+.recheck-notice, .quota-failure { @apply text-amber-800 dark:text-amber-200; }
+.recheck-notice {
+  display: flex;
+  align-items: start;
+  gap: .5rem;
+  padding: .625rem .75rem;
+  background: #f59e0b14;
+  border-radius: .625rem;
+  border: 1px solid #d9770630;
+  cursor: default;
+}
+.recheck-notice > svg { margin-top: .2rem; }
+.recheck-notice a { margin-top: .25rem; font-weight: 650; text-decoration: underline; text-underline-offset: .18em; }
+.task-actions { justify-content: flex-end; gap: .4rem; }
+.task-actions button {
+  min-height: 2.125rem;
+  padding: .35rem .625rem;
+  font-size: var(--detail-size);
+}
+.task-actions .delete-task { width: 2.125rem; padding-inline: 0; }
+.history-toggle { color: var(--nexus-accent); }
+@container history (min-width: 36rem) {
+  .task-row { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .task-title, .blocked-reason, .quota-failure, .recheck-notice { grid-column: 1 / -1; }
+  .task-summary { grid-area: 2 / 1; }
+  .task-actions { grid-area: 2 / 2; max-width: 17rem; }
+}
+@container history (max-width: 29rem) {
+  .task-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .task-filters button { padding-inline: .2rem; font-size: var(--detail-size); }
+  .task-row { padding: .75rem; }
+  .task-summary { gap: .35rem .7rem; }
+  .task-summary .target-gpus { justify-content: start; flex-basis: 100%; }
+  .task-actions { padding-top: .5rem; border-top: 1px solid var(--nexus-border); }
+  .task-actions .nexus-btn-primary { margin-right: auto; }
+  .task-actions .nexus-btn-danger { width: 100%; }
+}
+@container history (max-width: 24rem) {
+  .history-controls { width: 100%; justify-content: space-between; }
+  .task-actions .nexus-btn-primary { flex: 1 1 auto; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .race-history { padding: .75rem; gap: .625rem; }
+  .race-history button, .recheck-notice a { min-height: 2.75rem; }
+  .task-actions .delete-task { width: 2.75rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .race-history button, .task-row { transition: none; }
+}

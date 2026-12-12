@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { Check } from "lucide-vue-next";
+import { AlertTriangle, Check, Info, LockKeyhole, RotateCcw, UserPlus } from "lucide-vue-next";
+import AccountOrbit from "@/features/accounts/AccountOrbit.vue";
 import { useRouter } from "vue-router";
 import type { components } from "@/shared/api/schema.generated";
 import { balanceLabel, canRaceNormally, publicBalanceUnreported } from "./racerAccounts";
+import "./racerPicker.css";
 
 type Account = components["schemas"]["AccountOut"];
 
@@ -27,108 +29,144 @@ function accountChannelTag(acc: Account): string {
 </script>
 
 <template>
-  <div class="space-y-2">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <span class="inline-flex items-center gap-2 text-sm font-semibold text-nexus-text">
-        <span class="num-tabular inline-flex h-6 w-6 items-center justify-center rounded-md bg-nexus-accent-soft text-xs text-nexus-accent">02</span>
-        参与算力账号
-      </span>
-      <div class="flex items-center gap-2 text-xs">
-        <span class="text-nexus-muted">
+  <div class="race-picker">
+    <div class="picker-row">
+      <h3 class="race-step"><span>02</span>参与算力账号</h3>
+      <div class="picker-actions">
+        <span class="picker-total" role="status">
           {{ selectedAccountIds === null ? `默认全池 ${healthyCount} 个` : `已指定 ${selectedAccountIds.length} 个` }}
         </span>
-        <button
-          v-if="selectedAccountIds !== null"
-          type="button"
-          class="font-semibold text-nexus-accent hover:underline max-sm:min-h-11"
-          @click="emit('reset')"
-        >
-          恢复全池
+        <button v-if="selectedAccountIds !== null" type="button" class="picker-link" @click="emit('reset')">
+          <RotateCcw aria-hidden="true" />恢复全池
         </button>
       </div>
     </div>
 
-    <!-- 零账号引导卡片（消除空白洞，一步直达账号接入） -->
-    <div
-      v-if="isZeroAccounts"
-      data-testid="racer-zero-account-guide"
-      class="flex flex-col gap-2.5 rounded-xl bg-nexus-elevated/65 p-3.5 text-xs"
-    >
-      <div class="space-y-1">
-        <div class="font-semibold text-nexus-text">尚未接入可用算力账号</div>
-        <p class="text-xs leading-relaxed text-nexus-muted">
-          多区域抢卡需要至少 1 个算力账号发起探测；请先前往「账号」通过原生命令行授权接入，或在仿真演练模式下手动建档体验。
-        </p>
+    <div v-if="isZeroAccounts" data-testid="racer-zero-account-guide" class="picker-empty">
+      <span class="picker-art" aria-hidden="true"><UserPlus /></span>
+      <div>
+        <p class="font-semibold text-nexus-text">尚未接入可用算力账号</p>
+        <p>抢卡需要至少 1 个算力账号。请先到「账号」页面完成原生命令行授权。</p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          class="nexus-btn-primary max-sm:min-h-11"
-          @click="router.push('/accounts')"
-        >
-          前往接入首个账号 →
-        </button>
-      </div>
+      <button type="button" class="nexus-btn-primary" @click="router.push('/accounts')">前往接入首个账号 →</button>
     </div>
 
-    <div v-else class="account-options grid gap-2">
+    <div v-else class="account-options" :class="{ compact: accounts.every(a => a.alias.length <= 3) }">
       <button
-        v-for="acc in accounts"
+        v-for="(acc, index) in accounts"
         :key="acc.id"
         type="button"
+        class="picker-option account-choice"
+        :data-planet="index % 6"
         :disabled="!canRaceNormally(acc)"
         :aria-pressed="selectedAccountIds?.includes(acc.id) ?? false"
-        class="flex min-h-11 min-w-0 flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border px-3 py-2.5 text-left text-xs transition-colors [overflow-wrap:anywhere] disabled:cursor-not-allowed disabled:text-nexus-muted"
-        :class="
-          selectedAccountIds?.includes(acc.id)
-            ? 'border-nexus-accent bg-nexus-accent-soft font-medium text-nexus-accent'
-            : 'border-nexus-border bg-nexus-surface text-nexus-text enabled:hover:border-nexus-accent/50 disabled:bg-nexus-elevated/65'
-        "
         @click="emit('toggle', acc)"
       >
-        <span
-          class="h-1.5 w-1.5 shrink-0 rounded-full"
-          :class="acc.active_gpu_count > 0 || acc.status !== 'active' ? 'bg-amber-400' : 'bg-emerald-500'"
-        />
-        <span class="min-w-0 text-sm font-semibold">{{ acc.alias }}</span>
-        <span v-if="acc.active_gpu_count > 0" class="rounded-md bg-amber-500/12 px-1.5 py-0.5 font-medium text-amber-800 dark:text-amber-300">
-          已有显卡 · {{ acc.active_gpu_count }} 张
+        <span class="account-symbol" aria-hidden="true"><AccountOrbit :index="index" /></span>
+        <span class="account-title">
+          <strong>{{ acc.alias }}</strong>
+          <span v-if="acc.active_gpu_count > 0" class="occupied">已有显卡 · {{ acc.active_gpu_count }} 张</span>
+          <span v-else class="account-balance num-tabular">{{ balanceLabel(acc, false) }}</span>
         </span>
-        <span v-else class="num-tabular text-xs text-nexus-muted">{{ balanceLabel(acc, false) }}</span>
-        <span
-          class="ml-auto rounded-md px-1.5 py-0.5 text-xs font-medium"
-          :class="
-            acc.cli_managed && !acc.cli_web_oauth
-              ? 'bg-nexus-accent-soft text-nexus-accent'
-              : 'bg-nexus-elevated text-nexus-secondary'
-          "
-        >
+        <span class="channel" :class="{ native: acc.cli_managed && !acc.cli_web_oauth }">
           {{ accountChannelTag(acc) }}
         </span>
-        <Check v-if="selectedAccountIds?.includes(acc.id)" class="h-3.5 w-3.5 shrink-0 text-nexus-accent" />
+        <span v-if="canRaceNormally(acc)" class="picker-mark" aria-hidden="true">
+          <Check v-if="selectedAccountIds?.includes(acc.id)" />
+        </span>
+        <LockKeyhole v-else aria-hidden="true" class="account-lock" />
       </button>
     </div>
 
-    <p v-if="hasZeroBalance && !participatingCount" role="status" class="text-xs leading-relaxed text-nexus-muted">
-      已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-nexus-accent underline">零余额档位</RouterLink>单次申请标准 T4。
+    <p v-if="hasZeroBalance && !participatingCount" role="status" class="picker-notice">
+      <Info aria-hidden="true" />
+      <span>已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1">零余额档位</RouterLink>单次申请标准 T4。</span>
     </p>
-    <p v-else-if="accounts.length && !participatingCount" role="status" class="text-xs leading-relaxed text-nexus-muted">
-      {{ selectedAccountIds === null ? "当前没有可参与抢卡的空闲账号。" : "指定范围内没有可参与的空闲账号，请重新选择或恢复全池。" }}
-      <RouterLink to="/gpu-pool" class="text-nexus-accent underline">查看显卡池</RouterLink>
+    <p v-else-if="accounts.length && !participatingCount" role="status" class="picker-notice">
+      <Info aria-hidden="true" />
+      <span>
+        {{ selectedAccountIds === null ? "当前没有可参与抢卡的空闲账号。" : "指定范围内没有可参与的空闲账号，请重新选择或恢复全池。" }}
+        <RouterLink to="/gpu-pool">查看显卡池</RouterLink>
+      </span>
     </p>
-    <p v-else-if="skippedAccountCount" role="status" class="text-xs leading-relaxed text-nexus-muted">
-      已跳过 {{ skippedAccountCount }} 个已占用或不可用的指定账号。
+    <p v-else-if="skippedAccountCount" role="status" class="picker-notice">
+      <Info aria-hidden="true" />
+      <span>已跳过 {{ skippedAccountCount }} 个已占用或不可用的指定账号。</span>
     </p>
-    <p v-if="mixedPublicAccounts" role="alert" class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-700 dark:text-amber-300">
-      请单独选择一个通过云端公开接口申请的账号。
+    <p v-if="mixedPublicAccounts" role="alert" class="picker-notice warning">
+      <AlertTriangle aria-hidden="true" /><span>请单独选择一个通过云端公开接口申请的账号。</span>
     </p>
-    <p v-else-if="accounts.some(publicBalanceUnreported)" class="text-xs leading-relaxed text-nexus-muted">
-      通过云端公开接口直接申请的账号需单独选择，也可使用
-      <RouterLink to="/racer?single=1" class="text-nexus-accent underline">单账号单次申请</RouterLink>。
+    <p v-else-if="accounts.some(publicBalanceUnreported)" class="picker-notice">
+      <Info aria-hidden="true" />
+      <span>通过云端公开接口直接申请的账号需单独选择，也可使用<RouterLink to="/racer?single=1">单账号单次申请</RouterLink>。</span>
     </p>
   </div>
 </template>
 
 <style scoped>
-.account-options { grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); }
+.picker-total { font-variant-numeric: tabular-nums; }
+.account-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19em), 1fr));
+  gap: .5rem;
+}
+.account-choice {
+  --planet-main: #2864ed;
+  --planet-light: #8bdcff;
+  --planet-shadow: #303bd2;
+  display: grid;
+  grid-template-columns: 2.125rem minmax(0, 1fr) auto 1rem;
+  align-items: center;
+  gap: .5rem;
+  padding: .5rem .625rem;
+  text-align: left;
+}
+.account-choice[data-planet="1"] { --planet-main: #009f9d; --planet-light: #85f5cc; --planet-shadow: #0862a4; }
+.account-choice[data-planet="2"] { --planet-main: #8360e8; --planet-light: #f8b7ff; --planet-shadow: #5136be; }
+.account-choice[data-planet="3"] { --planet-main: #eb8734; --planet-light: #ffe797; --planet-shadow: #d24d28; }
+.account-choice[data-planet="4"] { --planet-main: #128bd9; --planet-light: #a7edf7; --planet-shadow: #2050b5; }
+.account-choice[data-planet="5"] { --planet-main: #dc5d84; --planet-light: #ffcede; --planet-shadow: #b43a7d; }
+.account-symbol { position: relative; }
+.account-symbol::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: .625rem;
+  height: .625rem;
+  border: 2px solid var(--nexus-surface);
+  border-radius: 50%;
+  background: #10b981;
+}
+.account-title { min-width: 0; display: grid; justify-items: start; gap: .125rem; }
+.account-title strong { font-size: 1.15em; font-weight: 650; line-height: 1.35; }
+.account-balance { color: var(--nexus-secondary); }
+.channel {
+  border-radius: .375rem;
+  padding: .125rem .375rem;
+  background: var(--nexus-elevated);
+  color: var(--nexus-secondary);
+  font-size: .94em;
+  font-weight: 550;
+}
+.channel.native { background: var(--nexus-accent-soft); color: var(--nexus-accent); }
+.account-choice[aria-pressed="true"] .channel { background: var(--nexus-surface); }
+.account-choice:disabled { background: var(--nexus-bg); color: var(--nexus-secondary); cursor: not-allowed; }
+.account-choice:disabled .account-symbol { filter: saturate(.45); }
+.account-choice:disabled .account-symbol::after { background: #f59e0b; }
+.account-choice:disabled .channel { background: var(--nexus-elevated); color: var(--nexus-secondary); }
+.occupied { @apply text-amber-800 dark:text-amber-300; }
+.account-lock { width: .94rem; height: .94rem; color: var(--nexus-muted); }
+@container picker (max-width: 46em) {
+  .account-choice { grid-template-columns: 1.75rem minmax(0, 1fr) auto 1rem; padding: .5rem; gap: .375rem; }
+  .channel { padding: .125rem .25rem; }
+}
+@container picker (min-width: 25em) and (max-width: 39em) {
+  .account-options.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .compact .account-choice { grid-template-columns: 1.4rem minmax(0, 1fr) auto 1rem; gap: .25rem; }
+  .compact .account-title { display: contents; }
+  .compact .account-title strong { grid-area: 1 / 2; }
+  .compact .account-title > span { grid-area: 2 / 1 / 3 / -1; }
+  .compact .channel { grid-area: 1 / 3; font-size: .875em; }
+}
 </style>

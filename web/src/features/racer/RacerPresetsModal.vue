@@ -2,7 +2,7 @@
 // 保存当前抢卡参数为可复用策略预设弹窗（严格对齐 CreatePresetRequest 契约）
 import { reactive, watch } from "vue";
 import { useMutation } from "@tanstack/vue-query";
-import { BookmarkPlus } from "lucide-vue-next";
+import { ArrowRight, BookmarkPlus, CircleAlert, LoaderCircle, UsersRound } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
@@ -74,72 +74,130 @@ const saveMutation = useMutation({
 
 <template>
   <ModalDialog
-    :open="open"
-    title="保存为抢卡策略预设"
-    subtitle="下次一键回填显卡优先级、探测间隔与账号列表"
-    size="sm"
-    :busy="saveMutation.isPending.value"
-    @update:open="emit('update:open', $event)"
+    :open="open" title="保存为抢卡策略预设" subtitle="下次可一键恢复显卡顺序、轮询参数和参与账号。"
+    size="sm" :busy="saveMutation.isPending.value" @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <div class="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/12 text-amber-600 dark:text-amber-400">
-        <BookmarkPlus class="h-4 w-4" />
-      </div>
+      <span class="preset-icon"><BookmarkPlus class="h-4 w-4" aria-hidden="true" /></span>
     </template>
 
-    <form id="preset-form" class="space-y-3.5 text-xs" @submit.prevent="saveMutation.mutate()">
+    <form id="preset-form" class="preset-form" @submit.prevent="saveMutation.mutate()">
       <div>
-        <label class="mb-1 block font-medium text-nexus-muted">预设名称</label>
-        <input
-          v-model="form.name"
-          type="text"
-          required
-          placeholder="例如：96G 旗舰保底方案"
-          class="nexus-input"
-        />
+        <label for="preset-name">预设名称</label>
+        <input id="preset-name" v-model="form.name" type="text" required data-autofocus
+          placeholder="例如：96G 旗舰保底方案" class="nexus-input" />
       </div>
       <div>
-        <label class="mb-1 block font-medium text-nexus-muted">简要说明（可选）</label>
-        <input
-          v-model="form.description"
-          type="text"
-          placeholder="例如：优先 Blackwell 96G，保底 A100 40G"
-          class="nexus-input"
-        />
+        <label for="preset-description">简要说明（可选）</label>
+        <input id="preset-description" v-model="form.description" type="text"
+          placeholder="例如：优先 Blackwell 96G，保底 A100 40G" class="nexus-input" />
       </div>
-      <div class="space-y-1 rounded-xl border border-nexus-border bg-nexus-elevated p-3 text-[11px] text-nexus-muted">
-        <div>优先卡型：<span class="font-medium text-nexus-text">{{ gpuTiers.join(" → ") || "未选" }}</span></div>
-        <div>最低显存：<span class="font-medium text-nexus-text">{{ minVramGb > 0 ? `${minVramGb} GB` : "不限" }}</span></div>
-        <div class="num-tabular">
-          探测间隔：<span class="font-mono font-medium text-nexus-text">{{ pollIntervalSeconds }}</span> 秒 · 轮数：<span class="font-medium text-nexus-text">{{
-            maxRounds === 0 ? "持续抢到成功" : `${maxRounds} 轮`
-          }}</span>
+
+      <section class="preset-preview" aria-label="预设参数预览">
+        <h3>优先卡型</h3>
+        <ol v-if="gpuTiers.length" class="preset-tiers">
+          <li v-for="(tier, index) in gpuTiers" :key="index">
+            <ArrowRight v-if="index" aria-hidden="true" />
+            <span>{{ tier }}</span>
+          </li>
+        </ol>
+        <p v-else>未选</p>
+        <dl class="preset-limits">
+          <div>
+            <dt>最低显存</dt>
+            <dd>{{ minVramGb > 0 ? `${minVramGb} GB` : "不限" }}</dd>
+          </div>
+          <div>
+            <dt>探测间隔</dt>
+            <dd>{{ pollIntervalSeconds }} 秒</dd>
+          </div>
+          <div>
+            <dt>最大轮数</dt>
+            <dd>{{ maxRounds === 0 ? "持续抢卡" : `${maxRounds} 轮` }}</dd>
+          </div>
+        </dl>
+        <div class="preset-accounts">
+          <span><UsersRound aria-hidden="true" />参与账号</span>
+          <strong>{{ accountIds === null ? "全池空闲账号自动轮询" : `已指定 ${accountIds.length} 个账号` }}</strong>
         </div>
-        <div class="num-tabular">
-          参与账号：<span class="font-medium text-nexus-text">{{
-            accountIds === null ? "全池空闲账号自动轮询" : `已指定 ${accountIds.length} 个账号`
-          }}</span>
-        </div>
-      </div>
-      <p v-if="accountIds?.length === 0" role="status" class="text-xs text-nexus-muted">指定范围内没有空闲账号，请返回重新选择。</p>
+      </section>
+      <p v-if="accountIds?.length === 0" role="status" class="preset-warning">
+        <CircleAlert aria-hidden="true" class="h-4 w-4 shrink-0" />指定范围内没有空闲账号，请返回重新选择。
+      </p>
     </form>
 
     <template #footer>
-      <button
-        type="button"
-        class="nexus-btn-secondary py-2"
-        @click="emit('update:open', false)"
-      >
+      <button type="button" class="nexus-btn-secondary max-sm:min-h-11 max-sm:flex-1" @click="emit('update:open', false)">
         取消
       </button>
-      <button
-        type="submit"
-        form="preset-form"
-        :disabled="saveMutation.isPending.value || accountIds?.length === 0"
-        class="nexus-btn-primary py-2"
-      >
+      <button type="submit" form="preset-form" :disabled="saveMutation.isPending.value || accountIds?.length === 0"
+        :aria-busy="saveMutation.isPending.value" class="nexus-btn-primary max-sm:min-h-11 max-sm:flex-[2]">
+        <LoaderCircle v-if="saveMutation.isPending.value" class="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
+        <BookmarkPlus v-else class="h-4 w-4" aria-hidden="true" />
         {{ saveMutation.isPending.value ? "保存中..." : "保存预设" }}
       </button>
     </template>
   </ModalDialog>
 </template>
+
+<style scoped>
+.preset-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  color: var(--nexus-accent);
+  background: var(--nexus-accent-soft);
+}
+.preset-form, .preset-preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+.preset-form {
+  container: preset / inline-size;
+  color: var(--nexus-text);
+  font-size: var(--nexus-label-size);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.preset-form label, .preset-preview h3 { display: block; font-weight: 600; margin-bottom: .375rem; }
+.preset-preview {
+  gap: .75rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: .75rem;
+  padding: .875rem;
+  background: linear-gradient(120deg, rgb(var(--nexus-accent-rgb) / .055), rgb(var(--nexus-elevated-rgb) / .45));
+  color: var(--nexus-secondary);
+  font-size: calc(.75rem * var(--nexus-font-scale));
+}
+.preset-preview h3 { margin: 0; }
+.preset-tiers, .preset-tiers li, .preset-accounts, .preset-accounts span {
+  display: flex;
+  align-items: center;
+  gap: .375rem;
+}
+.preset-tiers, .preset-accounts { flex-wrap: wrap; }
+.preset-tiers { margin-top: -.375rem; }
+.preset-tiers li { min-width: 0; }
+.preset-tiers span {
+  padding: .2rem .45rem;
+  border-radius: .375rem;
+  background: var(--nexus-surface);
+  box-shadow: inset 0 0 0 1px var(--nexus-border);
+  color: var(--nexus-text);
+  font: 600 1em/1.5 var(--nexus-display);
+}
+.preset-tiers li:first-child span { color: var(--nexus-accent); background: var(--nexus-accent-soft); }
+.preset-preview svg { width: 1.125em; height: 1.125em; flex: none; }
+.preset-limits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .625rem; }
+.preset-limits dd {
+  margin-top: .15rem;
+  color: var(--nexus-text);
+  font: 600 1.15em/1.4 var(--nexus-display);
+}
+.preset-accounts { justify-content: space-between; padding-top: .625rem; border-top: 1px solid var(--nexus-border); }
+.preset-accounts strong { color: var(--nexus-text); font-weight: 550; }
+.preset-warning { @apply flex items-start gap-2 rounded-xl bg-amber-500/10 px-3 py-2.5 text-amber-800 dark:text-amber-300; }
+@container preset (max-width: 22em) {
+  .preset-limits { grid-template-columns: 1fr; gap: .375rem; }
+  .preset-limits div { display: flex; flex-wrap: wrap; gap: .25rem; align-items: baseline; justify-content: space-between; }
+}
+</style>

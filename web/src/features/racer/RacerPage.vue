@@ -1,28 +1,18 @@
 <script setup lang="ts">
-// 多区域并发抢卡指挥台：顶部四指标态势感知、快捷场景预设、三步精雕抢卡配置与深空实时事件流
+// 申请方式、竞速配置和任务回放共享同一份页面状态。
 import { computed, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
-  Activity,
-  BookmarkPlus,
-  Flame,
-  Globe,
-  Play,
-  ShieldCheck,
-  Check,
-  Square,
-  Terminal,
-  Trash2,
-  Trophy,
-  Users,
-  Zap
+  ArrowUpRight, Bookmark, BookmarkPlus, Check, Cpu, Feather, Flame, Globe,
+  Layers, ListChecks, Play, ShieldCheck, SlidersHorizontal, Square, Terminal,
+  Ticket, Trash2, UserRound, Zap
 } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
-import MetricCard from "@/shared/components/MetricCard.vue";
+import RacerOverview from "./RacerOverview.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -56,21 +46,21 @@ type RacerLogEntry = components["schemas"]["RacerLogEntry"];
 
 const BUILTIN_QUICK_SCENES = [
   {
-    id: "flagship",
+    id: "flagship", icon: Flame,
     name: "旗舰满血",
     subtitle: "G4 / H100 / A100-80G",
     tiers: ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"],
     interval: 5
   },
   {
-    id: "mainstream",
+    id: "mainstream", icon: Zap,
     name: "主力推理",
     subtitle: "G4 / A100-40G / L4",
     tiers: ["G4-Blackwell-96GB", "A100-40GB", "L4-24GB"],
     interval: 5
   },
   {
-    id: "light",
+    id: "light", icon: Feather,
     name: "轻快尝鲜",
     subtitle: "L4 / T4",
     tiers: ["L4-24GB", "T4-16GB"],
@@ -91,13 +81,21 @@ const confirmStopAllOpen = ref(false);
 const pendingDeleteTask = ref<RacerTaskOut | null>(null);
 const selectedTaskId = ref<string | null>(null);
 const terminalSection = ref<HTMLElement | null>(null);
+const configSection = ref<HTMLElement | null>(null);
+const historySection = ref<HTMLElement | null>(null);
+
+function jumpTo(target: HTMLElement | null) {
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "start" });
+}
+
 const singleMode = computed(() => route.query.single === "1");
 const zeroCUMode = computed(() => route.query.zero_cu_t4 === "1");
 const fullMode = computed(() => !singleMode.value && !zeroCUMode.value);
 const modeLinks = [
-  { name: "多区域抢卡", to: "/racer" },
-  { name: "单账号单次", to: "/racer?single=1" },
-  { name: "0 CU · 尝试 T4", to: "/racer?zero_cu_t4=1" }
+  { name: "多区域抢卡", icon: Globe, to: "/racer" },
+  { name: "单账号单次", icon: UserRound, to: "/racer?single=1" },
+  { name: "0 CU · 尝试 T4", icon: Ticket, to: "/racer?zero_cu_t4=1" }
 ];
 const currentModeLink = computed(() => modeLinks[zeroCUMode.value ? 2 : singleMode.value ? 1 : 0].to);
 const suppressSeedLogs = ref(false);
@@ -516,7 +514,7 @@ function deployWonTask(task: RacerTaskOut): void {
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="racer-page">
     <QueryErrorBanner
       v-if="accountsQuery.isError.value"
       title="账号列表加载失败"
@@ -531,92 +529,40 @@ function deployWonTask(task: RacerTaskOut): void {
       :retrying="tasksQuery.isFetching.value"
       @retry="tasksQuery.refetch()"
     />
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <nav aria-label="申请方式" class="race-modes grid w-full grid-cols-3 gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/80 p-1 text-xs sm:flex sm:w-auto sm:text-sm">
-        <RouterLink
-          v-for="link in modeLinks"
-          :key="link.to"
-          :to="link.to"
-          custom
-          v-slot="{ href, navigate }"
-        >
-          <a :href="href" :aria-current="currentModeLink === link.to ? 'page' : undefined"
-             class="inline-flex min-h-11 items-center justify-center rounded-lg px-1 text-center font-semibold transition-colors sm:min-h-9 sm:px-4"
-             :class="currentModeLink === link.to ? 'bg-nexus-surface text-nexus-accent shadow-sm' : 'text-nexus-secondary hover:text-nexus-accent'"
-             @click="navigate">{{ link.name }}</a>
+    <header class="race-header">
+      <nav aria-label="申请方式" class="race-modes">
+        <RouterLink v-for="link in modeLinks" :key="link.to" :to="link.to" custom v-slot="{ href, navigate }">
+          <a :href="href" :aria-current="currentModeLink === link.to ? 'page' : undefined" @click="navigate">
+            <component :is="link.icon" aria-hidden="true" />
+            <span>{{ link.name }}</span>
+          </a>
         </RouterLink>
       </nav>
-      <span
-        role="status"
-        aria-label="本次申请运行模式"
-        class="inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold"
-        :class="requestMode === 'live' ? 'border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300' : 'border-nexus-border bg-nexus-surface text-nexus-secondary'"
-      >
-        <span class="h-2 w-2 rounded-full" :class="requestMode === 'live' ? 'bg-amber-500' : 'bg-nexus-muted'" aria-hidden="true" />
-        {{ requestMode === "live" ? "真实云端申请" : requestMode === "simulation" ? "演练申请" : "尚未确认申请模式" }}
-      </span>
-    </div>
-    <!-- 来源页预填提示横幅 -->
-    <div
-      v-if="draftSourceBanner"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-nexus-accent/25 bg-nexus-accent-soft px-4 py-2.5 text-xs text-nexus-accent"
-    >
+      <div class="race-meta">
+        <span role="status" aria-label="本次申请运行模式" class="request-badge" :class="{ live: requestMode === 'live' }">
+          <span aria-hidden="true" />
+          {{ requestMode === "live" ? "真实云端申请" : requestMode === "simulation" ? "演练申请" : "尚未确认申请模式" }}
+        </span>
+        <RouterLink to="/gpu-pool" class="nexus-btn-secondary">
+          <Cpu aria-hidden="true" /> 查看显卡池 <ArrowUpRight aria-hidden="true" />
+        </RouterLink>
+      </div>
+    </header>
+    <div v-if="draftSourceBanner" class="draft-alert" role="status">
+      <Bookmark aria-hidden="true" />
       <span>{{ draftSourceBanner }}</span>
-      <button type="button" class="font-medium underline" @click="draftSourceBanner = ''">知道了</button>
+      <button type="button" @click="draftSourceBanner = ''">知道了</button>
     </div>
 
-    <!-- 顶部 4 格调度态势概览 -->
-    <div v-if="fullMode" class="grid grid-cols-1 gap-3 min-[360px]:grid-cols-2 sm:gap-4 xl:grid-cols-4">
-      <MetricCard
-        label="当前竞速状态"
-        :value="!hasTaskList ? '状态未知' : runningTasksCount > 0 ? runningTasksCount : '待命'"
-        :unit="runningTasksCount > 0 ? '个任务' : ''"
-        :subtitle="!hasTaskList ? '' : runningTasksCount > 0 ? activeTerminalSummary : '配置好显卡与账号即可启动秒级探测'"
-        :loading="tasksQuery.isLoading.value"
-        :tone="runningTasksCount > 0 ? 'sky' : 'default'"
-      >
-        <template #icon><Activity class="h-4 w-4" /></template>
-      </MetricCard>
-
-      <MetricCard
-        label="可用算力账号"
-        :value="healthyAccounts.length"
-        unit="个空闲"
-        :subtitle="`可调度余额约 ${totalComputeCu.toFixed(1)} 计算单元 · 本轮参与 ${participatingHealthy.length} 个`"
-        :loading="accountsQuery.isLoading.value"
-        tone="emerald"
-        clickable
-        @click="router.push('/accounts')"
-      >
-        <template #icon><Users class="h-4 w-4" /></template>
-      </MetricCard>
-
-      <MetricCard
-        label="探测加速通道"
-        :value="directOnly ? '直连' : form.multiRegionEnabled ? form.regionCodes.length : '直连'"
-        :unit="directOnly ? '公开接口' : form.multiRegionEnabled ? '个区域' : '单路'"
-        :subtitle="directOnly ? '云端公开接口由平台自动分配运行区域' : `代理池健康区域 ${healthyRegionsCount} / ${regions.length} 个`"
-        :loading="proxiesQuery.isLoading.value"
-        tone="indigo"
-        clickable
-        @click="router.push('/proxies')"
-      >
-        <template #icon><Globe class="h-4 w-4" /></template>
-      </MetricCard>
-
-      <MetricCard
-        label="近期抢卡战绩"
-        :value="hasTaskList ? totalWonCount : '—'"
-        :unit="hasTaskList ? '次胜出' : ''"
-        :subtitle="!hasTaskList ? '' : latestWonTask?.winner_gpu_type ? `最近锁定 ${latestWonTask.winner_gpu_type}` : '首胜即自动取消冗余探测防双扣费'"
-        :loading="tasksQuery.isLoading.value"
-        tone="amber"
-      >
-        <template #icon><Trophy class="h-4 w-4" /></template>
-      </MetricCard>
-    </div>
-
-    <!-- 快捷抢卡场景与自存策略预设条 -->
+    <RacerOverview v-if="fullMode"
+      :has-tasks="hasTaskList" :running="runningTasksCount" :active-summary="activeTerminalSummary"
+      :wins="totalWonCount" :winner="latestWonTask?.winner_gpu_type"
+      :accounts="healthyAccounts.length" :participating="participatingHealthy.length" :balance="totalComputeCu"
+      :direct-only="directOnly" :multi-region="form.multiRegionEnabled" :selected-regions="form.regionCodes.length"
+      :healthy-regions="healthyRegionsCount" :regions="regions.length"
+      :tasks-loading="tasksQuery.isLoading.value" :accounts-loading="accountsQuery.isLoading.value"
+      :regions-loading="proxiesQuery.isLoading.value" :accounts-failed="accountsQuery.isError.value"
+      :regions-failed="proxiesQuery.isError.value" />
     <QueryErrorBanner
       v-if="fullMode && presetsQuery.isError.value"
       title="保存的策略预设读取失败"
@@ -624,262 +570,234 @@ function deployWonTask(task: RacerTaskOut): void {
       :retrying="presetsQuery.isFetching.value"
       @retry="presetsQuery.refetch()"
     />
-    <div v-if="fullMode" class="nexus-card flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 text-xs sm:px-5">
-      <div class="flex min-w-0 flex-wrap items-center gap-2 max-sm:w-full">
-        <span class="inline-flex items-center gap-2 text-sm font-semibold text-nexus-text max-sm:w-full sm:mr-2">
-          <Flame class="h-4 w-4 text-nexus-accent" />
-          {{ presets.length > 0 ? "我的策略预设" : "快捷抢卡场景" }}
-        </span>
-
-        <template v-if="presets.length === 0">
-          <button
-            v-for="scene in BUILTIN_QUICK_SCENES"
-            :key="scene.id"
-            type="button"
-            class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 transition-colors max-sm:flex-1 sm:min-h-9 sm:px-3"
-            :aria-pressed="isSceneMatched(scene)"
-            :class="
-              isSceneMatched(scene)
-                ? 'border-nexus-accent/50 bg-nexus-accent-soft font-semibold text-nexus-accent'
-                : 'border-nexus-border bg-nexus-surface text-nexus-text hover:border-nexus-accent/40 hover:bg-nexus-elevated'
-            "
-            @click="applyQuickScene(scene)"
-          >
-            <Check class="hidden h-3.5 w-3.5 shrink-0 sm:block" :class="{ invisible: !isSceneMatched(scene) }" aria-hidden="true" />
-            <span>{{ scene.name }}</span>
-            <span class="hidden text-xs font-normal text-nexus-muted lg:inline">· {{ scene.subtitle }}</span>
+    <section v-if="fullMode" class="race-scenarios nexus-card" aria-label="抢卡方案">
+      <h2><Layers aria-hidden="true" />{{ presets.length ? "我的策略预设" : "快捷抢卡场景" }}</h2>
+      <div v-if="!presets.length" class="scene-list">
+        <button v-for="scene in BUILTIN_QUICK_SCENES" :key="scene.id" type="button"
+          class="quick-scene" :aria-pressed="isSceneMatched(scene)" @click="applyQuickScene(scene)">
+          <span class="scene-icon" :class="scene.id"><component :is="scene.icon" aria-hidden="true" /></span>
+          <span class="scene-name">{{ scene.name }}</span>
+          <span class="scene-detail">{{ scene.subtitle }}</span>
+          <Check aria-hidden="true" class="scene-selected" />
+        </button>
+      </div>
+      <div v-else class="preset-list">
+        <div v-for="preset in presets" :key="preset.id" class="preset">
+          <button type="button" :title="preset.description || (preset.gpu_tiers ?? []).join(' → ')"
+            @click="applyPreset(preset)">
+            <Bookmark aria-hidden="true" />{{ preset.name }}
           </button>
-        </template>
-
-        <div
-          v-for="preset in presets"
-          :key="preset.id"
-          class="inline-flex max-w-full items-center gap-2 rounded-lg bg-nexus-elevated pl-3 hover:bg-nexus-accent-soft"
-        >
-          <button
-            type="button"
-            class="min-h-11 min-w-0 break-all py-1 font-medium text-nexus-text hover:text-nexus-accent sm:min-h-9"
-            :title="preset.description || (preset.gpu_tiers ?? []).join(' → ')"
-            @click="applyPreset(preset)"
-          >
-            {{ preset.name }}
-          </button>
-          <button
-            type="button"
-            class="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-nexus-muted hover:bg-rose-500/10 hover:text-rose-600 sm:h-9 sm:w-9"
-            title="删除预设"
-            @click="pendingDeletePreset = preset"
-          >
-            <Trash2 class="h-3 w-3" />
+          <button type="button" title="删除预设" aria-label="删除预设" @click="pendingDeletePreset = preset">
+            <Trash2 aria-hidden="true" />
           </button>
         </div>
       </div>
-
-      <button type="button" class="nexus-btn-secondary max-sm:min-h-11 max-sm:w-full" :disabled="Boolean(numericInputError) || !form.gpuPriority.length || selectedAccountIds?.length === 0" @click="presetModalOpen = true">
-        <BookmarkPlus class="h-4 w-4 text-nexus-accent" />
-        保存当前方案
+      <button type="button" class="save-plan nexus-btn-secondary"
+        :disabled="Boolean(numericInputError) || !form.gpuPriority.length || selectedAccountIds?.length === 0"
+        @click="presetModalOpen = true">
+        <BookmarkPlus aria-hidden="true" /> 保存当前方案
       </button>
-    </div>
+    </section>
 
-    <!-- 主体双栏（宽屏 5:7 黄金比例，左右自然流畅随页滚动不截断） -->
-    <div class="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
-      <ZeroCUT4Form
-        v-if="zeroCUMode"
-        :accounts="zeroCUAccounts"
-        :simulation="accountsQuery.data.value?.mode === 'simulation'"
-        :loading="accountsQuery.isLoading.value"
-        :unavailable="accountsQuery.isError.value"
-        :pending="startMutation.isPending.value"
-        class="xl:col-span-5"
-        @submit="submitZeroCUT4"
-      />
-      <!-- 单账号单次申请精简视图 -->
-      <section v-else-if="singleMode" class="nexus-card min-w-0 space-y-4 p-4 text-sm sm:p-5 xl:col-span-5">
-        <div>
-          <h2 class="text-base font-semibold">申请一台显卡</h2>
-          <p class="mt-1 text-xs leading-relaxed text-nexus-muted">选一个账号和显卡型号，仅尝试一轮。申请成功后可在「显卡池」查看或停止节点。</p>
-        </div>
-        <label class="block space-y-1.5">
-          <span id="single-account-label">算力账号</span>
-          <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-select min-h-11">
-            <option value="" disabled>选择用于本次申请的账号</option>
-            <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc)">
-              {{ acc.alias }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : balanceLabel(acc, true) }}
-            </option>
-          </select>
-        </label>
-        <p v-if="singleSelected && singleSelected.active_gpu_count > 0" role="status" class="text-xs text-nexus-muted">
-          此账号已有显卡，请选择其他账号或先到<RouterLink to="/gpu-pool" class="text-nexus-accent underline">显卡池</RouterLink>释放。
-        </p>
-        <p v-else-if="accounts.length && !freeAccounts.length" role="status" class="text-xs text-nexus-muted">
-          全部账号已有显卡，可到<RouterLink to="/gpu-pool" class="text-nexus-accent underline">显卡池</RouterLink>查看和释放。
-        </p>
-        <p v-else-if="zeroCUAccounts.length && (!singleSelected || !canStartSingle)" role="status" class="text-xs text-nexus-muted">
-          已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-nexus-accent underline">零余额档位</RouterLink>单次申请标准 T4。
-        </p>
-        <p v-else-if="singleSelected?.cli_web_oauth" class="text-xs leading-relaxed text-nexus-muted">云端未公开该账号的计算单元余额，控制台将通过云端公开接口申请显卡。</p>
-        <p v-else-if="singleSelected?.cli_managed" class="text-xs leading-relaxed text-nexus-muted">原生命令行通道使用服务器直连。</p>
-        <p v-else-if="singleSelected && publicBalanceUnreported(singleSelected)" class="text-xs leading-relaxed text-nexus-muted">云端未公开该账号的计算单元余额，提交时将先查询所选显卡是否可申请。</p>
-        <RouterLink v-if="!accountsQuery.isLoading.value && !accounts.length" to="/accounts" class="text-sm text-nexus-accent underline">连接首个算力账号</RouterLink>
-        <label class="block space-y-1.5">
-          <span id="single-gpu-label">显卡型号</span>
-          <select v-model="singleGpu" aria-labelledby="single-gpu-label" class="nexus-select min-h-11">
-            <option v-for="gpu in GPU_TIERS" :key="gpu.id" :value="gpu.id">{{ gpu.shortName }} ({{ gpu.vram }})</option>
-          </select>
-        </label>
-        <button type="button" class="nexus-btn-primary min-h-11 w-full" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
-          {{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
-        </button>
-      </section>
+    <nav class="race-jump nexus-card" aria-label="抢卡页内导航">
+      <button type="button" @click="jumpTo(configSection)"><SlidersHorizontal />抢卡配置</button>
+      <button type="button" @click="jumpTo(terminalSection)"><Terminal />实时日志</button>
+      <button type="button" :disabled="!hasTaskList && !tasksQuery.isLoading.value" @click="jumpTo(historySection)">
+        <ListChecks />近期任务
+      </button>
+    </nav>
 
-      <!-- 完整三步精雕竞速配置面板（随页面自然流畅滚动，绝不吸顶截断底部按钮） -->
-      <section v-else class="nexus-card race-config min-w-0 p-4 text-xs sm:p-5 xl:col-span-5">
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-4">
-          <div class="flex items-center gap-2.5">
-            <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
-              <Zap class="h-4 w-4" />
-            </div>
+    <div class="race-columns">
+      <div ref="configSection" class="config-section" tabindex="-1">
+        <ZeroCUT4Form
+          v-if="zeroCUMode"
+          :accounts="zeroCUAccounts"
+          :simulation="accountsQuery.data.value?.mode === 'simulation'"
+          :loading="accountsQuery.isLoading.value"
+          :unavailable="accountsQuery.isError.value"
+          :pending="startMutation.isPending.value"
+          @submit="submitZeroCUT4"
+        />
+        <section v-else-if="singleMode" class="nexus-card single-request">
+          <div class="race-config-header">
+            <div class="panel-icon"><UserRound aria-hidden="true" /></div>
             <div>
-              <h2 class="text-base font-semibold text-nexus-text">竞速抢卡配置</h2>
-              <p class="text-xs text-nexus-muted">多档位按优先级轮询 · 首胜自动释放冗余</p>
+              <h2>申请一台显卡</h2>
+              <p>选一个账号和显卡型号，仅尝试一轮。申请成功后可前往显卡池查看。</p>
             </div>
           </div>
-          <StatusBadge
-            :label="!hasTaskList ? (tasksQuery.isLoading.value ? '读取中' : '状态未知') : runningTasksCount > 0 ? `${runningTasksCount} 任务竞速中` : '待命'"
-            :tone="runningTasksCount > 0 ? 'info' : 'neutral'"
-            :pulse="runningTasksCount > 0"
-            dot
-            size="xs"
-          />
-        </div>
+          <div class="single-fields">
+            <label class="block space-y-1.5">
+              <span id="single-account-label">算力账号</span>
+              <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-select min-h-11">
+                <option value="" disabled>选择用于本次申请的账号</option>
+                <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc)">
+                  {{ acc.alias }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : balanceLabel(acc, true) }}
+                </option>
+              </select>
+            </label>
+            <p v-if="singleSelected && singleSelected.active_gpu_count > 0" role="status" class="text-xs text-nexus-muted">
+              此账号已有显卡，请选择其他账号或先到<RouterLink to="/gpu-pool" class="text-nexus-accent underline">显卡池</RouterLink>释放。
+            </p>
+            <p v-else-if="accounts.length && !freeAccounts.length" role="status" class="text-xs text-nexus-muted">
+              全部账号已有显卡，可到<RouterLink to="/gpu-pool" class="text-nexus-accent underline">显卡池</RouterLink>查看和释放。
+            </p>
+            <p v-else-if="zeroCUAccounts.length && (!singleSelected || !canStartSingle)" role="status" class="text-xs text-nexus-muted">
+              已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1" class="text-nexus-accent underline">零余额档位</RouterLink>单次申请标准 T4。
+            </p>
+            <p v-else-if="singleSelected?.cli_web_oauth" class="text-xs leading-relaxed text-nexus-muted">云端未公开该账号的计算单元余额，控制台将通过云端公开接口申请显卡。</p>
+            <p v-else-if="singleSelected?.cli_managed" class="text-xs leading-relaxed text-nexus-muted">原生命令行通道使用服务器直连。</p>
+            <p v-else-if="singleSelected && publicBalanceUnreported(singleSelected)" class="text-xs leading-relaxed text-nexus-muted">云端未公开该账号的计算单元余额，提交时将先查询所选显卡是否可申请。</p>
+            <RouterLink v-if="!accountsQuery.isLoading.value && !accounts.length" to="/accounts" class="text-sm text-nexus-accent underline">连接首个算力账号</RouterLink>
+            <label class="block space-y-1.5">
+              <span id="single-gpu-label">显卡型号</span>
+              <select v-model="singleGpu" aria-labelledby="single-gpu-label" class="nexus-select min-h-11">
+                <option v-for="gpu in GPU_TIERS" :key="gpu.id" :value="gpu.id">{{ gpu.shortName }} ({{ gpu.vram }})</option>
+              </select>
+            </label>
+            <button type="button" class="nexus-btn-primary min-h-11 w-full" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
+              <Play aria-hidden="true" class="h-4 w-4" />{{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
+            </button>
+          </div>
+        </section>
 
-        <div class="space-y-5">
-          <RacerGpuPriority
-            v-model:gpu-priority="form.gpuPriority"
-            v-model:minVramGB="form.minVramGB"
-            v-model:interval-seconds="form.intervalSeconds"
-            v-model:max-attempts="form.maxAttempts"
-            :numeric-input-error="numericInputError"
-          />
-
-          <hr class="border-nexus-border/60" />
-
-          <RacerAccountPicker
-            :accounts="accounts"
-            :selected-account-ids="selectedAccountIds"
-            :healthy-count="healthyAccounts.length"
-            :has-zero-balance="zeroCUAccounts.length > 0"
-            :participating-count="participating.length"
-            :skipped-account-count="skippedAccountCount"
-            :mixed-public-accounts="mixedPublicAccounts"
-            :is-zero-accounts="isZeroAccounts"
-            @toggle="toggleAccount"
-            @reset="form.accountIds = null"
-          />
-
-          <hr class="border-nexus-border/60" />
-
-          <!-- 步骤 03：调度通道与保活 -->
-          <div class="space-y-2">
-            <span class="inline-flex items-center gap-2 text-sm font-semibold text-nexus-text">
-              <span class="num-tabular inline-flex h-6 w-6 items-center justify-center rounded-md bg-nexus-accent-soft text-xs text-nexus-accent">03</span>
-              调度通道与保活策略
-            </span>
-
-            <div
-              v-if="directOnly"
-              class="space-y-2.5 rounded-xl bg-nexus-elevated/60 p-3.5"
-            >
-              <div class="flex items-start gap-2.5">
-                <div class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
-                  <Terminal class="h-3.5 w-3.5" />
-                </div>
-                <div class="space-y-0.5 leading-relaxed">
-                  <div class="font-semibold text-nexus-text">云端公开接口直连通道</div>
-                  <p class="text-xs text-nexus-muted">
-                    通过云端公开接口直接查询显卡资格并申请，由平台自动分配运行区域。
-                  </p>
-                </div>
-              </div>
-              <label class="inline-flex cursor-pointer select-none items-center gap-1.5 border-t border-sky-500/15 pt-2 text-xs font-medium text-nexus-text">
-                <input v-model="form.autoKeepAlive" type="checkbox" class="h-3.5 w-3.5 rounded accent-emerald-600" />
-                <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
-                胜出自动开启保活守护
-              </label>
+        <section v-else class="nexus-card race-config">
+          <div class="race-config-header">
+            <div class="panel-icon"><SlidersHorizontal aria-hidden="true" /></div>
+            <div>
+              <h2>竞速抢卡配置</h2>
+              <p>按优先级轮询，首张显卡胜出后取消其余申请。</p>
             </div>
-
-            <RacerRegionPicker
-              v-else
-              :regions="regions"
-              :has-native-cli="hasNativeCLI"
-              :input-error="regionInputError"
-              :multi-region-enabled="form.multiRegionEnabled"
-              :region-codes="form.regionCodes"
-              :include-direct-region="form.includeDirectRegion"
-              :region-probe-concurrency="form.regionProbeConcurrency"
-              :auto-keep-alive="form.autoKeepAlive"
-              @update:multi-region-enabled="(v) => (form.multiRegionEnabled = v)"
-              @toggle-region="(code) => toggleSelection(form.regionCodes, code)"
-              @select-recommended="selectRecommendedRegions"
-              @update:include-direct-region="(v) => (form.includeDirectRegion = v)"
-              @update:region-probe-concurrency="(v) => (form.regionProbeConcurrency = v)"
-              @update:auto-keep-alive="(v) => (form.autoKeepAlive = v)"
-              @manage-proxies="router.push('/proxies')"
+            <StatusBadge
+              :label="!hasTaskList ? (tasksQuery.isLoading.value ? '读取中' : '状态未知') : runningTasksCount > 0 ? `${runningTasksCount} 任务竞速中` : '待命'"
+              :tone="runningTasksCount > 0 ? 'info' : 'neutral'"
+              :pulse="runningTasksCount > 0"
+              dot size="xs"
             />
           </div>
 
-          <!-- 竞速中快捷状态条 -->
-          <div
-            v-if="activeRunningTask"
-            class="flex items-center justify-between gap-2 rounded-xl border border-nexus-accent/25 bg-nexus-accent-soft px-3 py-2 text-xs text-nexus-accent"
-          >
-            <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
-              <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
-              <span class="truncate">竞速中：{{ activeTerminalSummary }}</span>
-            </span>
-            <button
-              type="button"
-              class="shrink-0 font-semibold text-rose-600 hover:underline dark:text-rose-400"
-              @click="stopMutation.mutate(activeRunningTask.id)"
-            >
-              立即停止
-            </button>
-          </div>
+          <div class="race-steps">
+            <RacerGpuPriority
+              v-model:gpu-priority="form.gpuPriority"
+              v-model:minVramGB="form.minVramGB"
+              v-model:interval-seconds="form.intervalSeconds"
+              v-model:max-attempts="form.maxAttempts"
+              :numeric-input-error="numericInputError"
+            />
 
-          <!-- 底部主行动栏（零账号禁用防撞报错 + 同步双击锁防重复派发） -->
-          <div class="race-submit flex flex-wrap items-center gap-2.5 border-t border-nexus-border pt-4">
-            <button
-              type="button"
-              :disabled="!canStartRace || startMutation.isPending.value"
-              class="nexus-btn-primary min-h-11 flex-1 font-semibold"
-              @click="triggerStartRacer"
-            >
-              <Play class="h-4 w-4" />
-              {{
-                startMutation.isPending.value
-                  ? "正在派发抢卡任务…"
-                  : isZeroAccounts
-                    ? "请先接入算力账号"
-                    : "启动并发抢卡"
-              }}
-            </button>
-            <button
-              type="button"
-              :disabled="stopMutation.isPending.value || (!tasksQuery.isError.value && runningTasksCount === 0)"
-              class="nexus-btn-danger min-h-11 shrink-0 whitespace-nowrap font-semibold"
-              @click="confirmStopAllOpen = true"
-            >
-              <Square class="h-3.5 w-3.5" />
-              停止全部
-            </button>
-          </div>
-        </div>
-      </section>
+            <hr class="border-nexus-border/60" />
 
-      <!-- 右侧：深空实时事件流终端 + 近期竞速任务 -->
-      <div class="min-w-0 space-y-5 xl:col-span-7">
-        <div ref="terminalSection" class="scroll-mt-16">
-          <div v-if="historyKey && taskLogsQuery.isError.value" role="alert" class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+            <RacerAccountPicker
+              :accounts="accounts"
+              :selected-account-ids="selectedAccountIds"
+              :healthy-count="healthyAccounts.length"
+              :has-zero-balance="zeroCUAccounts.length > 0"
+              :participating-count="participating.length"
+              :skipped-account-count="skippedAccountCount"
+              :mixed-public-accounts="mixedPublicAccounts"
+              :is-zero-accounts="isZeroAccounts"
+              @toggle="toggleAccount"
+              @reset="form.accountIds = null"
+            />
+
+            <hr class="border-nexus-border/60" />
+
+            <div class="space-y-3">
+              <h3 class="race-step"><span>03</span>调度通道与保活策略</h3>
+              <div
+                v-if="directOnly"
+                class="direct-channel"
+              >
+                <div class="flex items-start gap-2.5">
+                  <div class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-nexus-accent-soft text-nexus-accent">
+                    <Terminal class="h-3.5 w-3.5" />
+                  </div>
+                  <div class="space-y-0.5 leading-relaxed">
+                    <div class="font-semibold text-nexus-text">云端公开接口直连通道</div>
+                    <p class="text-xs text-nexus-muted">
+                      通过云端公开接口直接查询显卡资格并申请，由平台自动分配运行区域。
+                    </p>
+                  </div>
+                </div>
+                <label class="direct-keep">
+                  <input v-model="form.autoKeepAlive" type="checkbox" class="h-3.5 w-3.5 rounded accent-emerald-600" />
+                  <ShieldCheck class="h-3.5 w-3.5 text-emerald-500" />
+                  胜出自动开启保活守护
+                </label>
+              </div>
+
+              <RacerRegionPicker
+                v-else
+                :regions="regions"
+                :has-native-cli="hasNativeCLI"
+                :input-error="regionInputError"
+                :multi-region-enabled="form.multiRegionEnabled"
+                :region-codes="form.regionCodes"
+                :include-direct-region="form.includeDirectRegion"
+                :region-probe-concurrency="form.regionProbeConcurrency"
+                :auto-keep-alive="form.autoKeepAlive"
+                @update:multi-region-enabled="(v) => (form.multiRegionEnabled = v)"
+                @toggle-region="(code) => toggleSelection(form.regionCodes, code)"
+                @select-recommended="selectRecommendedRegions"
+                @update:include-direct-region="(v) => (form.includeDirectRegion = v)"
+                @update:region-probe-concurrency="(v) => (form.regionProbeConcurrency = v)"
+                @update:auto-keep-alive="(v) => (form.autoKeepAlive = v)"
+                @manage-proxies="router.push('/proxies')"
+              />
+            </div>
+
+            <!-- 竞速中快捷状态条 -->
+            <div
+              v-if="activeRunningTask"
+              class="active-race"
+            >
+              <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
+                <span class="break-words">竞速中：{{ activeTerminalSummary }}</span>
+              </span>
+              <button
+                type="button"
+                class="shrink-0 font-semibold text-rose-600 hover:underline dark:text-rose-400"
+                @click="stopMutation.mutate(activeRunningTask.id)"
+              >
+                立即停止
+              </button>
+            </div>
+
+            <div class="race-submit">
+              <button
+                type="button"
+                :disabled="!canStartRace || startMutation.isPending.value"
+                class="nexus-btn-primary min-h-11 flex-1 font-semibold"
+                @click="triggerStartRacer"
+              >
+                <Play class="h-4 w-4" aria-hidden="true" />
+                {{
+                  startMutation.isPending.value
+                    ? "正在派发抢卡任务…"
+                    : isZeroAccounts
+                      ? "请先接入算力账号"
+                      : "启动并发抢卡"
+                }}
+              </button>
+              <button
+                type="button"
+                :disabled="stopMutation.isPending.value || (!tasksQuery.isError.value && runningTasksCount === 0)"
+                class="nexus-btn-danger min-h-11 shrink-0 whitespace-nowrap font-semibold"
+                @click="confirmStopAllOpen = true"
+              >
+                <Square class="h-3.5 w-3.5" />
+                停止全部
+              </button>
+            </div>
+          </div>
+        </section>
+
+      </div>
+
+      <div class="race-monitor">
+        <div ref="terminalSection" class="terminal-section" tabindex="-1">
+          <div v-if="historyKey && taskLogsQuery.isError.value" role="alert" class="history-error">
             <span>完整任务日志读取失败，当前显示已有记录。</span>
             <button type="button" class="nexus-btn-secondary" @click="taskLogsQuery.refetch()">重新加载</button>
           </div>
@@ -900,23 +818,24 @@ function deployWonTask(task: RacerTaskOut): void {
             @clear-events="clearHistoryMutation.mutate({ clear_events: true, clear_finished_tasks: false })"
           />
         </div>
-        <RacerTaskList
-          v-if="hasTaskList || tasksQuery.isLoading.value"
-          :tasks="taskListWithHistory"
-          :win-durations="winDurations"
-          :selected-task-id="selectedTaskId"
-          :loading="tasksQuery.isLoading.value"
-          :clearing="clearHistoryMutation.isPending.value"
-          :retrying-task-id="retryingTaskId"
-          :retry-block-reasons="retryBlockReasons"
-          :deleting-task-id="deletingTaskId"
-          @select="selectTaskForReplay"
-          @stop="(id) => stopMutation.mutate(id)"
-          @retry="(task) => retryTaskMutation.mutate(task)"
-          @delete-task="(task) => (pendingDeleteTask = task)"
-          @deploy="deployWonTask"
-          @clear-history="confirmClearTasksOpen = true"
-        />
+        <div ref="historySection" v-if="hasTaskList || tasksQuery.isLoading.value" class="history-section" tabindex="-1">
+          <RacerTaskList
+            :tasks="taskListWithHistory"
+            :win-durations="winDurations"
+            :selected-task-id="selectedTaskId"
+            :loading="tasksQuery.isLoading.value"
+            :clearing="clearHistoryMutation.isPending.value"
+            :retrying-task-id="retryingTaskId"
+            :retry-block-reasons="retryBlockReasons"
+            :deleting-task-id="deletingTaskId"
+            @select="selectTaskForReplay"
+            @stop="(id) => stopMutation.mutate(id)"
+            @retry="(task) => retryTaskMutation.mutate(task)"
+            @delete-task="(task) => (pendingDeleteTask = task)"
+            @deploy="deployWonTask"
+            @clear-history="confirmClearTasksOpen = true"
+          />
+        </div>
       </div>
     </div>
 
@@ -972,17 +891,4 @@ function deployWonTask(task: RacerTaskOut): void {
   </div>
 </template>
 
-<style scoped>
-.race-modes a[aria-current="page"] {
-  box-shadow: inset 0 0 0 1px var(--nexus-border), 0 1px 3px var(--nexus-border);
-}
-@media (max-width: 40rem) {
-  .race-modes { grid-template-columns: 1fr 1fr 1.2fr; }
-  .race-modes a { min-width: 0; padding-inline: .125rem; text-wrap: balance; }
-}
-.race-config { container-type: inline-size; }
-.race-submit > button:first-child { flex-basis: 10rem; }
-@container (max-width: 20rem) {
-  .race-submit > button { width: 100%; }
-}
-</style>
+<style scoped src="./racerPage.css"></style>
