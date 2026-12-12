@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { computed, onMounted, ref } from "vue";
+import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { useRoute } from "vue-router";
 import { ArrowUpCircle, ExternalLink, RefreshCw } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
@@ -11,38 +11,21 @@ import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useAuthStore } from "@/shared/stores/authStore";
 import { formatDateTime } from "@/shared/utils/format";
 import { safeHref } from "@/shared/utils/safeUrl";
+import { panelInstallKey, usePanelUpdates } from "./usePanelUpdates";
 
 const queryKey = panelUpdateQuery.queryKey;
 const client = useQueryClient();
 const auth = useAuthStore();
 const route = useRoute();
 const section = ref<HTMLElement | null>(null);
+const confirmTag = ref("");
+const { query, status, activeInstall, verifyingRequest, checking, checkError, waiting, checkNow: requestCheck } = usePanelUpdates();
 onMounted(() => {
   if (route.hash === "#software-updates") section.value?.focus();
-});
-const confirmTag = ref("");
-const verifyingRequest = ref(false);
-
-function installing(state?: string) {
-  return state === "queued" || state === "running";
-}
-
-const query = useQuery({
-  ...panelUpdateQuery,
-  refetchInterval: ({ state }) =>
-    verifyingRequest.value || installing(state.data?.install_state) || state.data?.checking ? 2_500 : 60_000
-});
-const status = query.data;
-watch(query.dataUpdatedAt, () => { verifyingRequest.value = false; });
-const activeInstall = computed(() => installing(status.value?.install_state));
-const check = useMutation({
-  mutationFn: () => apiFetch<PanelUpdateStatus>(updateEndpoint + "/check", { method: "POST" }),
-  onSuccess: async (result) => {
-    await client.cancelQueries({ queryKey });
-    client.setQueryData(queryKey, result);
-  }
+  if (query.isStale.value && !query.isFetching.value && !checking.value) void query.refetch();
 });
 const install = useMutation({
+  mutationKey: panelInstallKey,
   mutationFn: (tag: string) => apiFetch<PanelUpdateStatus>(updateEndpoint + "/install", { method: "POST", body: { tag } }),
   onSuccess: async (result) => {
     await client.cancelQueries({ queryKey });
@@ -55,11 +38,9 @@ const install = useMutation({
   },
   onSettled: () => { confirmTag.value = ""; }
 });
-const checking = computed(() => check.isPending.value || status.value?.checking);
-const waiting = computed(() => activeInstall.value || verifyingRequest.value);
 const canInstall = computed(() =>
   status.value?.comparison === "available" && !!status.value.latest && status.value.install_supported &&
-  !status.value.check_error && !query.isError.value && !checking.value && !waiting.value && !install.isPending.value
+  !checkError.value && !query.isError.value && !checking.value && !waiting.value && !install.isPending.value
 );
 const releases = computed(() => {
   if (status.value?.releases?.length) return status.value.releases;
@@ -68,7 +49,7 @@ const releases = computed(() => {
 const badge = computed(() => {
   if (waiting.value) return { label: "更新进行中", tone: "info" } as const;
   if (checking.value) return { label: "检查中", tone: "info" } as const;
-  if (status.value?.check_error || query.isError.value) return { label: "检查受阻", tone: "warning" } as const;
+  if (checkError.value || query.isError.value) return { label: "检查受阻", tone: "warning" } as const;
   switch (status.value?.comparison) {
     case "available": return { label: "有新版本", tone: "accent" } as const;
     case "current": return { label: "已是最新版", tone: "success" } as const;
@@ -76,7 +57,6 @@ const badge = computed(() => {
     default: return { label: status.value?.latest ? "无法比较当前版本" : "待检查", tone: "neutral" } as const;
   }
 });
-const checkError = computed(() => check.error.value?.message || status.value?.check_error);
 const installError = computed(() => {
   const error = install.error.value;
   if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) {
@@ -89,7 +69,7 @@ const installError = computed(() => {
 });
 function checkNow() {
   install.reset();
-  check.mutate();
+  requestCheck();
 }
 function openInstall() {
   if (canInstall.value) confirmTag.value = status.value?.latest?.tag || "";

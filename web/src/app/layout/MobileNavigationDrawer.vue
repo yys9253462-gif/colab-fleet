@@ -4,6 +4,7 @@ import { Compass, LogOut, RefreshCw, X } from "lucide-vue-next";
 import { useUiStore } from "@/shared/stores/uiStore";
 import BrandMark from "@/shared/components/BrandMark.vue";
 import NavigationMenu from "./NavigationMenu.vue";
+import VersionCheck from "./VersionCheck.vue";
 import {
   getFocusableElements,
   isTopOverlay,
@@ -151,6 +152,7 @@ onBeforeUnmount(() => {
               刷新摘要
             </button>
           </div>
+          <VersionCheck />
           <div class="flex items-center gap-1.5">
             <button
               type="button"
@@ -161,7 +163,7 @@ onBeforeUnmount(() => {
                 <span class="h-2 w-2 shrink-0 rounded-full" :class="currentMode === 'live' ? 'bg-emerald-500' : 'bg-amber-500'" />
                 {{ currentMode === "live" ? "真实云端" : "仿真演练" }}
               </span>
-              <span class="font-mono text-[10px] text-nexus-muted">{{ shortVersion }}</span>
+              <span class="max-w-[48%] truncate font-mono text-[10px] text-nexus-muted" :title="shortVersion">{{ shortVersion }}</span>
             </button>
             <button
               type="button"

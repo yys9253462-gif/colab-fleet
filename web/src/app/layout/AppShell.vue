@@ -23,7 +23,8 @@ import {
   WifiOff
 } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
-import { panelUpdateQuery } from "@/shared/api/panelUpdates";
+import { providePanelUpdates } from "@/features/settings/usePanelUpdates";
+import VersionCheck from "./VersionCheck.vue";
 import { onboardingStepCount, resolveOnboardingProgress } from "@/features/onboarding/progress";
 import type { components } from "@/shared/api/schema.generated";
 import { useAuthStore } from "@/shared/stores/authStore";
@@ -48,10 +49,7 @@ const router = useRouter();
 const auth = useAuthStore();
 const ui = useUiStore();
 const queryClient = useQueryClient();
-const updateSummary = useQuery({
-  ...panelUpdateQuery,
-  refetchInterval: ({ state }) => state.data?.checking ? 5_000 : 10 * 60_000
-});
+const { status: updateStatus, available: updateAvailable } = providePanelUpdates();
 
 const sidebarCollapsed = ref(
   typeof window !== "undefined" && localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1"
@@ -187,11 +185,10 @@ function handleOnboardingBadgeClick(): void {
   ui.openHealthCheck();
 }
 
-// 精简版本号展示，彻底根治侧栏左下角版本号被省略号截断
+const fullVersion = computed(() => (updateStatus.value?.current_version || auth.version || "").trim());
 const shortVersion = computed(() => {
-  const raw = (auth.version || "2.0.0").trim();
-  const base = raw.split("+")[0].split("-")[0];
-  return base.startsWith("v") ? base : `v${base}`;
+  const base = fullVersion.value.split("+")[0];
+  return /^\d/.test(base) ? `v${base}` : base || "读取中";
 });
 
 const currentGroup = computed(() => navGroups.find(group => group.items.some(item => item.to === route.path))?.title);
@@ -388,8 +385,8 @@ onBeforeUnmount(() => {
           :running-deployments-count="runningDeploymentsCount"
         />
 
-        <!-- 底部：运行模式一键微胶囊 + 完整无截断版本号 + 快捷键速查 -->
-        <div class="shrink-0 border-t border-nexus-border p-3.5">
+        <!-- 运行模式、当前版本和更新入口 -->
+        <div class="shrink-0 border-t border-nexus-border px-3.5 py-3">
           <div v-if="sidebarCollapsed" class="flex flex-col items-center gap-2">
             <button
               type="button"
@@ -403,6 +400,7 @@ onBeforeUnmount(() => {
                 :class="currentMode === 'live' ? 'bg-emerald-500' : 'bg-amber-500'"
               />
             </button>
+            <VersionCheck collapsed />
             <button
               type="button"
               class="inline-flex h-8 w-8 items-center justify-center rounded-xl text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
@@ -439,8 +437,8 @@ onBeforeUnmount(() => {
 
             <button
               type="button"
-              class="shrink-0 whitespace-nowrap rounded-md border border-nexus-border bg-nexus-elevated/60 px-2 py-1 font-mono text-[10px] font-medium text-nexus-muted transition hover:border-sky-500/40 hover:text-sky-600 dark:hover:text-sky-300"
-              :title="`当前内核完整版本：${auth.version || '2.0.0'}（点击打开系统体检）`"
+              class="max-w-[48%] shrink-0 truncate rounded-md border border-nexus-border bg-nexus-elevated/60 px-2 py-1 font-mono text-[10px] font-medium text-nexus-muted transition hover:border-sky-500/40 hover:text-sky-600 dark:hover:text-sky-300"
+              :title="`当前版本 ${fullVersion || '读取中'}（点击打开系统体检）`"
               @click="ui.openHealthCheck()"
             >
               {{ shortVersion }}
@@ -456,6 +454,7 @@ onBeforeUnmount(() => {
               <Keyboard class="h-3.5 w-3.5" />
             </button>
           </div>
+          <VersionCheck v-if="!sidebarCollapsed" class="mt-1.5" />
         </div>
       </div>
     </aside>
@@ -509,9 +508,9 @@ onBeforeUnmount(() => {
             <h1 class="min-w-0 truncate whitespace-nowrap text-[16px] font-semibold tracking-tight text-nexus-text sm:text-[19px]">
               {{ currentTitle }}
             </h1>
-            <RouterLink v-if="updateSummary.data.value?.comparison === 'available' && (route.path !== '/settings' || route.query.tab)"
+            <RouterLink v-if="updateAvailable && (route.path !== '/settings' || route.query.tab)"
               :to="{ path: '/settings', hash: '#software-updates' }"
-              :aria-label="`有新版本 ${updateSummary.data.value.latest?.tag || ''}，查看软件更新`"
+              :aria-label="`有新版本 ${updateStatus?.latest?.tag || ''}，查看软件更新`"
               class="inline-flex shrink-0 items-center gap-1 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2 py-1.5 text-[11px] font-medium text-blue-700 hover:bg-blue-500/20 dark:text-blue-300">
               有更新
             </RouterLink>
