@@ -52,6 +52,9 @@ func (a *Application) panelUpdateStatus() PanelUpdateStatus {
 	if c.current == "" {
 		p.Supported = false
 		p.Hint = "当前为开发构建或非正式版本，请按原部署方式升级。"
+	} else if !c.officialBuild {
+		p.Supported = false
+		p.Hint = "当前为带提交号的手动构建，可检查新版本，请按原部署方式升级。"
 	}
 	out := PanelUpdateStatus{CurrentVersion: core.Version, Comparison: "unknown", ReleasesURL: panelReleasesURL,
 		Releases: []PanelReleaseInfo{}, Checking: c.inFlight != nil, InstallSupported: p.Supported, InstallHint: p.Hint, InstallState: p.State, InstallTag: p.Tag, InstallMessage: p.Message}

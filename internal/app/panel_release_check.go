@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,8 @@ const panelReleasesURL = "https://github.com/yys9253462-gif/colab-fleet/releases
 const panelReleasesAPI = "https://api.github.com/repos/yys9253462-gif/colab-fleet/releases"
 const panelCheckInterval = 6 * time.Hour
 const panelCheckCooldown = 30 * time.Second
+
+var panelCommitID = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 
 type PanelReleaseInfo struct {
 	Tag         string `json:"tag"`
@@ -37,17 +40,18 @@ type panelReleaseCache struct {
 }
 
 type panelUpdateChecker struct {
-	mu          sync.Mutex
-	installing  sync.Mutex
-	current     string
-	client      *http.Client
-	inspect     panelPlatformInspector
-	enqueue     panelUpdateSubmitter
-	cachePath   string
-	cache       panelReleaseCache
-	lastAttempt time.Time
-	lastError   error
-	inFlight    chan struct{}
+	mu            sync.Mutex
+	installing    sync.Mutex
+	current       string // 仅用于比较的正式版本号
+	officialBuild bool
+	client        *http.Client
+	inspect       panelPlatformInspector
+	enqueue       panelUpdateSubmitter
+	cachePath     string
+	cache         panelReleaseCache
+	lastAttempt   time.Time
+	lastError     error
+	inFlight      chan struct{}
 }
 
 func newPanelUpdateChecker(version, build, dir string) *panelUpdateChecker {
@@ -57,6 +61,11 @@ func newPanelUpdateChecker(version, build, dir string) *panelUpdateChecker {
 	}}
 	if version != "" && build != "" && build != "dev" {
 		c.current = canonicalPanelVersion(version)
+		c.officialBuild = c.current != ""
+		// 手动发布使用 版本号+Git提交号。只比较基础版本，不能据此允许自动安装。
+		if base, commit, ok := strings.Cut(version, "+"); ok && panelCommitID.MatchString(commit) {
+			c.current = canonicalPanelVersion(base)
+		}
 	}
 	if dir != "" {
 		c.cachePath = filepath.Join(dir, "github-release-cache.json")

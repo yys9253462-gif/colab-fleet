@@ -12,6 +12,7 @@ import {
   Clock,
   HeartPulse,
   KeyRound,
+  Pin,
   PowerOff,
   RefreshCw,
   RotateCcw,
@@ -76,6 +77,7 @@ const KEEP_ALIVE_PRESETS = [
 const props = defineProps<{
   deployment: RecipeDeploymentOut;
   active: boolean;
+  pinned?: boolean;
   hostNode?: PoolNodeOut;
   accountPoints?: AccountPoints;
   accountNowMs: number;
@@ -321,6 +323,9 @@ onBeforeUnmount(() => {
               <span class="text-nexus-muted">{{ modalityMeta.label }}</span>
             </div>
           </div>
+          <span v-if="pinned" class="inline-flex items-center gap-1 rounded-md bg-nexus-accent-soft px-2 py-1 text-xs font-semibold text-nexus-accent">
+            <Pin class="h-3 w-3" aria-hidden="true" />已置顶
+          </span>
           <StatusBadge
             :title="probeError"
             :tone="

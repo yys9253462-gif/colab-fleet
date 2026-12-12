@@ -42,6 +42,19 @@ const searchQuery = ref("");
 const debouncedSearch = ref("");
 const searchInputRef = ref<HTMLInputElement | null>(null);
 const currentPage = ref(1);
+const pinnedNode = ref<Pick<PoolNodeOut, "id" | "mode"> | null>(null);
+
+function toggleNodePin(node: PoolNodeOut): void {
+  pinnedNode.value = pinnedNode.value?.id === node.id && pinnedNode.value.mode === node.mode
+    ? null
+    : { id: node.id, mode: node.mode };
+}
+
+function isPinnedDeployment(dep: RecipeDeploymentOut): boolean {
+  const node = pinnedNode.value;
+  return node !== null && dep.node_id === node.id && dep.mode === node.mode;
+}
+
 let searchTimer: number | null = null;
 let isUnmounted = false;
 
@@ -59,7 +72,7 @@ watch(searchQuery, (val) => {
   }, 150);
 });
 
-watch(statusFilter, () => {
+watch([statusFilter, pinnedNode], () => {
   currentPage.value = 1;
 });
 
@@ -156,11 +169,21 @@ const totalEndedCount = computed(() => {
 const busyDepsByNode = computed(() => {
   const map = new Map<string, RecipeDeploymentOut[]>();
   for (const d of activeDeployments.value) {
+    if (!hostNodeFor(d)) continue;
     const list = map.get(d.node_id) || [];
     list.push(d);
     map.set(d.node_id, list);
   }
   return map;
+});
+
+// 轮询会替换节点对象。只有确认节点离线、模式切换或最后一个模型离开时才撤销置顶。
+watch([onlineNodes, busyDepsByNode], ([online, busy]) => {
+  const node = pinnedNode.value;
+  if (!node || !nodesQuery.data.value || !depsQuery.data.value) return;
+  if (!busy.has(node.id) || !online.some(n => n.id === node.id && n.mode === node.mode)) {
+    pinnedNode.value = null;
+  }
 });
 
 const idleOnlineCount = computed(
@@ -188,11 +211,23 @@ const filteredDeployments = computed(() => {
   return base.filter((d) => `${d.model_name} ${d.recipe_name} ${d.node_name} ${d.id}`.toLowerCase().includes(q));
 });
 
+// 在筛选之后、分页之前稳定分组，不改查询缓存和探活顺序。
+const orderedDeployments = computed(() => {
+  const rows = filteredDeployments.value;
+  if (!pinnedNode.value) return rows;
+  const first: RecipeDeploymentOut[] = [];
+  const rest: RecipeDeploymentOut[] = [];
+  for (const dep of rows) {
+    (isPinnedDeployment(dep) ? first : rest).push(dep);
+  }
+  return first.concat(rest);
+});
+
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredDeployments.value.length / PAGE_SIZE)));
 const safeCurrentPage = computed(() => Math.min(currentPage.value, totalPages.value));
 const pagedDeployments = computed(() => {
   const start = (safeCurrentPage.value - 1) * PAGE_SIZE;
-  return filteredDeployments.value.slice(start, start + PAGE_SIZE);
+  return orderedDeployments.value.slice(start, start + PAGE_SIZE);
 });
 
 const mergedNodeItems = computed<MergedNodeStatus[]>(() =>
@@ -717,6 +752,9 @@ function refreshAll(): void {
     <OnlineNodesBanner
       :items="mergedNodeItems"
       :idle-count="idleOnlineCount"
+      :pinned-id="pinnedNode?.id"
+      :has-pinned-results="Boolean(pinnedNode && filteredDeployments.some(isPinnedDeployment))"
+      @toggle-pin="toggleNodePin"
       @pick-model="pickModelForIdleNode"
       @open-workbench="(n) => void router.push({ path: '/workbench', query: { nodeId: n.id } })"
     />
@@ -799,6 +837,7 @@ function refreshAll(): void {
         v-for="dep in pagedDeployments"
         :key="dep.id"
         :deployment="dep"
+        :pinned="isPinnedDeployment(dep)"
         :active="isActiveStatus(dep.status)"
         :host-node="hostNodeFor(dep)"
         :account-points="nodePoints(hostNodeFor(dep))"

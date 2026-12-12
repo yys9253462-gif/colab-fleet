@@ -27,6 +27,54 @@ func updateTestRelease(tag string) string {
 	return fmt.Sprintf(`{"tag_name":"%s","name":"更新","body":"第一行\n第二行","published_at":"2026-12-10T19:01:43Z","html_url":"https://example.invalid"}`, tag)
 }
 
+func TestPanelCommitBuildComparesWithoutEnablingInstall(t *testing.T) {
+	for _, tc := range []struct {
+		version, build, comparison string
+		releases                   int
+	}{
+		{"2.2.6+a02b3c7", "2026-12-12", "current", 1},
+		{"v2.2.4+abcdef12", "2026-12-12", "available", 2},
+		{"2.2.7+" + strings.Repeat("a", 40), "2026-12-12", "ahead", 1},
+		{"2.2.6+a02b3c7", "dev", "unknown", 1},
+		{"2.2.6-rc.1+a02b3c7", "2026-12-12", "unknown", 1},
+		{"2.2+a02b3c7", "2026-12-12", "unknown", 1},
+		{"2.2.6+local", "2026-12-12", "unknown", 1},
+		{"2.2.6+a02b3c7+extra", "2026-12-12", "unknown", 1},
+	} {
+		t.Run(tc.version+"/"+tc.build, func(t *testing.T) {
+			c := newPanelUpdateChecker(tc.version, tc.build, "")
+			c.inspect = func(core.Settings) panelUpdatePlatform { return panelUpdatePlatform{Supported: true} }
+			c.enqueue = func(context.Context, core.Settings, *db.Store, string) error {
+				t.Fatal("不能用公开包覆盖手动构建")
+				return nil
+			}
+			c.client.Transport = updateRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == panelReleasesAPI+"/latest" {
+					return updateTestResponse(200, updateTestRelease("v2.2.6")), nil
+				}
+				return updateTestResponse(200, "["+updateTestRelease("v2.2.5")+","+updateTestRelease("v2.2.4")+"]"), nil
+			})
+			if err := c.check(t.Context(), 0); err != nil {
+				t.Fatal(err)
+			}
+			a := &Application{updates: c, Settings: core.Settings{Role: core.RoleAll}}
+			got := a.panelUpdateStatus()
+			if got.Comparison != tc.comparison || len(got.Releases) != tc.releases {
+				t.Errorf("期望 %s、%d 条发行说明，实际 %s、%d 条", tc.comparison, tc.releases, got.Comparison, len(got.Releases))
+			}
+			if got.InstallSupported {
+				t.Fatal("手动构建不应开放自动安装")
+			}
+			if _, err := a.requestPanelInstall(t.Context(), "v2.2.6"); err == nil {
+				t.Fatal("安装请求未被拒绝")
+			}
+		})
+	}
+	if officialPanelTag("v2.2.6+a02b3c7") || canonicalPanelVersion("2.2.6+a02b3c7") != "" {
+		t.Fatal("带提交号的构建不能作为官方更新包或安装成功凭据")
+	}
+}
+
 func TestPanelCheckStableReleasesCacheAndOfflineRestart(t *testing.T) {
 	dir := t.TempDir()
 	c := newPanelUpdateChecker("2.0.9", "2026-01-01", dir)
