@@ -1,0 +1,39 @@
+.tuning-label {
+  @apply block font-semibold text-nexus-secondary;
+}
+.tuning-tab, .tuning-choice {
+  @apply min-w-0 rounded-lg border px-1.5 py-1.5 font-medium transition-colors;
+  min-height: var(--nexus-control-size);
+  overflow-wrap: anywhere;
+}
+.tuning-tab {
+  @apply inline-flex items-center justify-center gap-1 border-transparent text-nexus-muted;
+}
+.tuning-tab[aria-pressed="true"] {
+  @apply border-nexus-border bg-nexus-surface font-semibold text-nexus-accent shadow-sm;
+}
+.tuning-choice {
+  @apply border-nexus-border-strong bg-nexus-surface text-nexus-secondary;
+  text-wrap: balance;
+  border-radius: var(--nexus-control-radius);
+}
+.tuning-tile {
+  @apply px-2.5 py-2 text-left font-normal text-nexus-text;
+}
+.tuning-choice[aria-pressed="true"] {
+  @apply border-nexus-accent bg-nexus-accent-soft text-nexus-accent;
+  box-shadow: inset 0 0 0 .5px var(--nexus-accent);
+}
+.tuning-choice:disabled {
+  @apply cursor-not-allowed border-dashed bg-nexus-elevated text-nexus-muted;
+  box-shadow: none;
+}
+@media (hover: hover) {
+  .tuning-tab:hover { color: var(--nexus-accent); }
+  .tuning-choice:enabled[aria-pressed="false"]:hover {
+    @apply border-nexus-accent/50 bg-nexus-elevated/60 text-nexus-accent;
+  }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .nexus-input, .nexus-select { font-size: max(16px, var(--nexus-label-size)); }
+}

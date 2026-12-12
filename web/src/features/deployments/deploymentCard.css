@@ -1,0 +1,228 @@
+.deployment {
+  container: deployment / inline-size;
+  --service-ink: var(--nexus-accent);
+  --sign-color: #315cea;
+  --sign-light: #47aeff;
+  --gutter: clamp(.875rem, 1.4vw, 1.375rem);
+  --subtle: rgb(var(--nexus-border-rgb) / .055);
+  --muted: var(--nexus-muted);
+  --body-text: calc(.75rem * var(--nexus-font-scale));
+  border-radius: var(--nexus-radius);
+  font-size: var(--body-text);
+  line-height: 1.55;
+}
+.deployment[data-kind="video"] { --sign-color: #e6591a; --sign-light: #ffb239; }
+.deployment[data-kind="image"] { --sign-color: #7947d7; --sign-light: #c085fd; }
+.deployment[data-kind="audio"] { --sign-color: #048274; --sign-light: #18ccb9; }
+.deployment[data-kind="transcription"] { --sign-color: #0673ad; --sign-light: #34caea; }
+.deployment.is-offline { --sign-color: #64748b; --sign-light: #a6b7cf; }
+.deployment.is-pinned {
+  border-color: rgb(var(--nexus-accent-rgb) / .65);
+  box-shadow: 0 0 0 2px var(--nexus-glow-primary), var(--nexus-shadow-card);
+}
+.model-head, .identity-row, .recipe-row, .model-quick, .model-source,
+.model-params, .host-expiry, .keep-row, .keep-controls, .endpoint-label,
+.deployment-actions, .deployment-actions > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.model-head {
+  gap: .875rem;
+  padding: 1rem var(--gutter);
+  border-radius: var(--nexus-radius) var(--nexus-radius) 0 0;
+  border-bottom: 1px solid var(--nexus-border);
+  background: radial-gradient(ellipse 24rem 9rem at 0% 0%, color-mix(in srgb, var(--sign-light) 12%, transparent), transparent),
+    linear-gradient(92deg, transparent 40%, var(--subtle));
+}
+.model-identity {
+  flex: 1 1 29rem;
+  display: grid;
+  min-width: 0;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: .875rem;
+}
+.model-sign {
+  flex: none;
+  width: 3.25rem;
+  height: 3.25rem;
+  display: grid;
+  place-items: center;
+  color: white;
+  border-radius: 1rem;
+  box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--sign-color) 50%, transparent), inset 0 1px 0 #ffffff60;
+  background: radial-gradient(circle at 93% 14%, #ffffff36 20%, transparent 21%),
+    radial-gradient(circle at 15% 104%, #ffffff20 26%, transparent 27%),
+    linear-gradient(145deg, var(--sign-light), var(--sign-color) 78%);
+}
+.model-sign svg { width: 1.75rem; height: 1.75rem; stroke-width: 1.85; }
+.identity-row { gap: .4rem .625rem; }
+.identity-row h3 {
+  color: var(--nexus-text);
+  font-size: calc(1.1875rem * var(--nexus-font-scale));
+  font-weight: 650;
+  letter-spacing: -.015em;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.identity-row > span { white-space: normal; overflow-wrap: anywhere; }
+.recipe-row { color: var(--muted); margin-top: .35rem; gap: .375rem .75rem; }
+.recipe-row .modality { font-weight: 600; color: var(--nexus-secondary); }
+.model-quick button { font-size: var(--nexus-label-size); }
+.model-body { padding: .75rem var(--gutter) 1rem; display: grid; grid-template-columns: minmax(0, 1fr); gap: .875rem; }
+.model-source { color: var(--muted); gap: .375rem .625rem; }
+.node-link, .deploy-date, .billing-label, .keep-label {
+  display: inline-flex;
+  align-items: center;
+  gap: .375rem;
+}
+.node-link { max-width: 100%; min-width: 0; color: var(--service-ink); font-weight: 550; border-radius: .5rem; }
+.node-link:hover { text-decoration: underline; text-underline-offset: .2rem; }
+.deploy-date { font-variant-numeric: tabular-nums; }
+.model-params { margin-left: auto; gap: .375rem; }
+.model-resources { display: grid; gap: .875rem; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); }
+.model-resources > :only-child { grid-column: 1/-1; }
+.model-resources:empty { display: none; }
+.billing-panel {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .45rem;
+  padding: .75rem 1rem;
+  background: linear-gradient(105deg, var(--nexus-bg), var(--nexus-surface));
+  border-radius: .75rem;
+  border: 1px solid var(--nexus-border);
+}
+.billing-label { color: var(--nexus-secondary); font-weight: 600; min-height: 1.75rem; }
+.billing-label svg, .endpoint-label > svg { color: var(--service-ink); }
+.billing-panel :deep(.account-points) { padding: 0; margin: 0; background: none; }
+.billing-panel :deep(dt) { font-weight: 500; }
+.billing-panel :deep(dd) { font: 600 calc(1.125rem * var(--nexus-font-scale))/1.35 var(--nexus-display); }
+.billing-panel :deep(summary) { padding-top: .4rem; }
+.billing-panel :deep(summary:hover) { color: var(--service-ink); }
+.host-expiry { color: var(--muted); row-gap: .125rem; font-variant-numeric: tabular-nums; }
+.host-expiry > svg { color: var(--service-ink); }
+.host-expiry > span { overflow-wrap: anywhere; }
+.host-expiry > span:last-child { margin-left: .375rem; }
+.keep-row { gap: .5rem .875rem; font-variant-numeric: tabular-nums; }
+.keep-label { font-weight: 600; }
+.keep-label.enabled { color: var(--nexus-positive); }
+.keep-controls { margin-left: auto; }
+.keep-presets {
+  display: inline-flex;
+  padding: .1875rem;
+  border-radius: .625rem;
+  background: var(--nexus-elevated);
+  gap: .125rem;
+}
+.keep-presets button {
+  min-height: 1.75rem;
+  min-width: 2.875rem;
+  border-radius: .4375rem;
+  color: var(--muted);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.keep-presets button[aria-pressed="true"] {
+  color: var(--service-ink);
+  background: var(--nexus-surface);
+  box-shadow: var(--nexus-shadow-card);
+}
+.keep-presets button:enabled:hover { color: var(--service-ink); }
+.keep-presets button:disabled { opacity: .6; cursor: not-allowed; }
+.endpoint-grid {
+  display: grid;
+  grid-template-columns: minmax(0, .95fr) minmax(0, 1fr) minmax(0, 1.1fr);
+  background: var(--nexus-bg);
+  border-radius: .875rem;
+  border: 1px solid var(--nexus-border);
+}
+.endpoint { min-width: 0; padding: .5rem .875rem .75rem; }
+.endpoint + .endpoint { border-left: 1px solid var(--nexus-border); }
+.endpoint-label { color: var(--nexus-secondary); font-weight: 600; gap: .25rem; min-height: 1.8125rem; }
+.endpoint-label > :last-child { margin-left: auto; }
+.endpoint-label > svg { width: .875rem; height: .875rem; }
+.endpoint-value { margin-top: .25rem; font-family: "IBM Plex Mono", Consolas, monospace; overflow-wrap: anywhere; }
+.access-key .endpoint-value { @apply text-amber-800 dark:text-amber-300; }
+.deployment-actions { justify-content: space-between; }
+.deployment-actions button[aria-expanded="true"] { color: var(--service-ink); background: var(--nexus-accent-soft); }
+.deployment-actions button svg, .model-quick button svg { flex-shrink: 0; }
+.runtime-actions { margin-left: auto; }
+.failure-panel :is(button, p, li) { font-size: var(--body-text); }
+.failure-panel button { min-height: 2rem; }
+@media (prefers-reduced-motion: no-preference) {
+  .model-sign svg { transition: transform .22s var(--nexus-ease); }
+  .model-head:hover .model-sign svg { transform: translateY(-2px); }
+  .keep-presets button { transition: color var(--nexus-speed), background-color var(--nexus-speed); }
+}
+@container deployment (max-width: 65rem) {
+  .model-resources { grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); }
+  .endpoint-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .endpoint:last-child { grid-column: 1/-1; border-left: none; border-top: 1px solid var(--nexus-border); }
+}
+@container deployment (max-width: 51rem) {
+  .model-head { align-items: start; }
+  .model-identity { flex-basis: 100%; }
+  .model-quick, .deployment-actions > div { width: 100%; }
+  .deployment-actions button, .model-quick button { flex: 1 1 auto; }
+  .model-params { margin-left: 0; }
+  .keep-controls { flex-wrap: wrap; }
+  .client-actions > button { min-width: 0; }
+}
+@container deployment (max-width: 36rem) {
+  .model-body { gap: .625rem; padding-block: .625rem .75rem; }
+  .model-head { padding-block: .875rem; }
+  .model-identity { gap: .625rem; }
+  .model-sign { width: 2.5rem; height: 2.5rem; border-radius: .8125rem; }
+  .model-sign svg { width: 1.4375rem; height: 1.4375rem; }
+  .identity-row h3 { font-size: var(--nexus-heading-size); }
+  .recipe-row { gap: .25rem .5rem; }
+  .recipe-row > span:nth-child(2) { max-width: 100%; }
+  .model-quick, .client-actions, .runtime-actions { gap: .5rem; }
+  .model-quick button, .deployment-actions button { min-height: 2.75rem; padding-inline: .5rem; }
+  .model-quick button[aria-haspopup="dialog"] { flex-basis: 100%; }
+  .endpoint-grid { grid-template-columns: minmax(0, 1fr); }
+  .endpoint {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    gap: 0 .375rem;
+    padding: .5rem .625rem .5rem .75rem;
+  }
+  .endpoint-label { display: contents; }
+  .endpoint-label > svg { display: none; }
+  .endpoint-label > :last-child { grid-area: 1 / 2 / 3 / 3; align-self: center; }
+  .endpoint-value { grid-column: 1; }
+  .endpoint + .endpoint { border-left: 0; border-top: 1px solid var(--nexus-border); }
+  .endpoint-value { margin-top: 0; }
+  .host-expiry > span:last-child { width: 100%; margin-left: 0; }
+  .billing-panel { padding: .625rem .75rem .25rem; gap: .25rem; }
+  .billing-panel :deep(details) { margin-top: .5rem; }
+  .billing-panel :deep(summary) { padding-top: 0; }
+  .billing-panel :deep(details[open]) { padding-bottom: .625rem; }
+  .billing-panel :deep(dd) { font-size: calc(1rem * var(--nexus-font-scale)); }
+  .model-resources { gap: .625rem; }
+  .model-source { gap: .25rem .5rem; }
+  .keep-controls { margin-left: 0; width: 100%; justify-content: space-between; }
+  .keep-presets { flex: 1; }
+  .keep-presets button { flex: 1; min-height: 2.75rem; }
+  .deployment-actions .client-actions { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .client-actions button:first-child { grid-column: 1/-1; }
+  .failure-panel button, .endpoint-label :deep(button) { min-height: 2.75rem; }
+}
+@container deployment (min-width: 29em) and (max-width: 36rem) {
+  .billing-panel :deep(dl) { grid-template-columns: 1fr 1fr 1.15fr; gap: .25rem; }
+  .billing-panel :deep(dl > div) { display: grid; gap: .25rem; align-content: start; }
+  .billing-panel :deep(dt) { font-size: calc(.6875rem * var(--nexus-font-scale)); }
+}
+@container deployment (max-width: 22rem) {
+  .keep-controls { gap: .375rem; }
+  .keep-presets button { min-width: 2.75rem; }
+  .keep-controls > button { flex: auto; }
+  .endpoint .endpoint-label > div { gap: 0; }
+}
+@media (pointer: coarse) {
+  .endpoint-label :deep(button), .keep-controls button, .node-link, .deployment-actions button, .model-quick button { min-height: 2.75rem; }
+}

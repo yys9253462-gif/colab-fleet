@@ -386,49 +386,59 @@ const engineBadgeLabel = computed(() => {
     :title="modalTitle"
     :subtitle="deployment ? `${deployment.model_name} · ${deployment.node_name}` : ''"
     size="lg"
+    width-class="max-w-2xl [overflow-wrap:anywhere]"
     :busy="saving"
     @update:open="emit('update:open', $event)"
   >
-    <template #icon><SlidersHorizontal class="h-4 w-4 text-sky-500" /></template>
+    <template #icon>
+      <span class="hidden h-8 w-8 place-items-center rounded-lg bg-nexus-accent-soft text-nexus-accent sm:grid">
+        <SlidersHorizontal class="h-4 w-4" aria-hidden="true" />
+      </span>
+    </template>
     <template #badge>
       <StatusBadge v-if="deployment" tone="info" :label="engineBadgeLabel" size="xs" />
     </template>
 
-    <div class="space-y-4 text-xs">
+    <div class="min-w-0 space-y-4 text-xs">
       <div
         v-if="hasReconfigureTab"
+        role="group"
+        aria-label="调优方式"
         class="grid grid-cols-2 gap-1.5 rounded-xl border border-nexus-border bg-nexus-elevated p-1"
       >
         <button
           type="button"
-          class="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 font-medium transition sm:min-h-0"
-          :class="activeTab === 'hot' ? 'bg-nexus-surface text-emerald-600 shadow-sm dark:text-emerald-400' : 'text-nexus-muted'"
+          class="tuning-tab"
+          :aria-pressed="activeTab === 'hot'"
           @click="activeTab = 'hot'"
         >
           <Zap class="h-3.5 w-3.5 shrink-0" />
           <span>参数热调</span>
-          <span class="hidden sm:inline">（免重启 · 秒生效）</span>
+          <span class="hidden text-[11px] sm:inline">（免重启 · 秒生效）</span>
         </button>
         <button
           type="button"
-          class="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg px-2 py-2 font-medium transition sm:min-h-0"
-          :class="activeTab === 'reconfigure' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted'"
+          class="tuning-tab"
+          :aria-pressed="activeTab === 'reconfigure'"
           @click="activeTab = 'reconfigure'"
         >
           <KeyRound class="h-3.5 w-3.5 shrink-0" />
           <span>精度与上下文</span>
-          <span class="hidden sm:inline">（保密钥重载）</span>
+          <span class="hidden text-[11px] sm:inline">（保密钥重载）</span>
         </button>
       </div>
 
       <div v-if="activeTab === 'hot'" class="space-y-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="text-nexus-muted">
-            {{ hostIsSsh ? "保存后立即由网关注入请求，自有主机推理服务无缝生效。" : "保存后立即由网关注入请求，承载节点进程零中断。" }}
-          </span>
+          <div class="min-w-0 flex-1">
+            <h4 class="font-semibold text-nexus-text">{{ protocol === 'openai-audio' && !audioCaps.speech ? "转写设置" : "快捷预设" }}</h4>
+            <p v-if="protocol !== 'openai-audio' || audioCaps.speech" class="mt-0.5 text-[11px] text-nexus-muted">
+              保存后立即生效，无需重启{{ hostIsSsh ? "自有主机上的服务" : "推理服务" }}。
+            </p>
+          </div>
           <button
             type="button"
-            class="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-muted hover:text-nexus-text sm:min-h-0"
+            class="nexus-btn-secondary shrink-0"
             @click="resetNeutral"
           >
             <RotateCcw class="h-3 w-3" />恢复默认
@@ -441,17 +451,17 @@ const engineBadgeLabel = computed(() => {
               v-for="p in CHAT_PRESETS"
               :key="p.k"
               type="button"
-              class="rounded-xl border p-2.5 text-left transition"
-              :class="tuning.preset === p.k ? 'border-sky-500 bg-sky-500/10' : 'border-nexus-border bg-nexus-elevated'"
+              class="tuning-choice tuning-tile"
+              :aria-pressed="tuning.preset === p.k"
               @click="applyChatPreset(p.k)"
             >
-              <div class="font-semibold text-nexus-text">{{ p.t }}</div>
-              <div class="mt-0.5 text-[10px] text-nexus-muted">{{ p.s }}</div>
+              <div class="font-semibold">{{ p.t }}</div>
+              <div class="mt-0.5 text-[11px] text-nexus-muted">{{ p.s }}</div>
             </button>
           </div>
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
             <label class="space-y-1">
-              <span class="text-nexus-muted">采样温度（0 ~ 2，留空跟随模型默认）</span>
+              <span class="tuning-label">采样温度（0 ~ 2，留空用默认值）</span>
               <input
                 v-model="tuning.temperature"
                 type="number"
@@ -463,14 +473,14 @@ const engineBadgeLabel = computed(() => {
               />
             </label>
             <div class="space-y-1">
-              <span class="block text-nexus-muted">深度思考开关</span>
-              <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+              <span class="tuning-label">深度思考开关</span>
+              <div class="grid grid-cols-3 gap-1.5">
                 <button
                   v-for="m in THINKING_MODES"
                   :key="m.v"
                   type="button"
-                  class="min-h-[38px] rounded-xl border py-2 font-medium transition sm:min-h-0"
-                  :class="tuning.thinking_mode === m.v ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+                  class="tuning-choice"
+                  :aria-pressed="tuning.thinking_mode === m.v"
                   @click="tuning.thinking_mode = m.v"
                 >
                   {{ m.l }}
@@ -491,13 +501,14 @@ const engineBadgeLabel = computed(() => {
 
         <label
           v-if="protocol !== 'openai-audio' || audioCaps.speech"
-          class="flex cursor-pointer items-center justify-between rounded-xl border border-nexus-border bg-nexus-elevated px-3.5 py-2.5"
+          class="flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5"
+          :class="tuning.override_client ? 'border-amber-500/40 bg-amber-500/10' : 'border-nexus-border bg-nexus-elevated/50'"
         >
           <div>
             <div class="font-medium text-nexus-text">强制覆盖外部客户端传入参数</div>
-            <div class="text-[11px] text-nexus-muted">关闭时仅在客户端未显式传值时由本页兜底生效（推荐）</div>
+            <div class="text-[11px] text-nexus-muted">{{ tuning.override_client ? "已开启，客户端传入的同名参数将被覆盖。" : "建议保持关闭，仅补充客户端未指定的参数。" }}</div>
           </div>
-          <input v-model="tuning.override_client" type="checkbox" class="h-4 w-4 accent-sky-600" />
+          <input v-model="tuning.override_client" type="checkbox" class="h-4 w-4 shrink-0" />
         </label>
 
         <div
@@ -506,39 +517,40 @@ const engineBadgeLabel = computed(() => {
         >
           <button
             type="button"
-            class="flex w-full items-center justify-between px-3.5 py-2 text-nexus-muted hover:text-nexus-text"
+            class="flex min-h-11 w-full items-center justify-between gap-2 px-3.5 py-2 text-left font-medium text-nexus-secondary hover:text-nexus-accent"
+            :aria-expanded="advancedOpen"
             @click="advancedOpen = !advancedOpen"
           >
             <span>高级采样与随机种子（留空跟随默认）</span>
             <ChevronUp v-if="advancedOpen" class="h-4 w-4" />
             <ChevronDown v-else class="h-4 w-4" />
           </button>
-          <div v-if="advancedOpen" class="grid grid-cols-1 gap-2.5 border-t border-nexus-border p-3 sm:grid-cols-3">
+          <div v-if="advancedOpen" class="grid grid-cols-1 items-end gap-2.5 border-t border-nexus-border bg-nexus-surface p-3 sm:grid-cols-3">
             <template v-if="protocol === 'openai-chat'">
               <label class="space-y-1">
-                <span class="text-nexus-muted">核采样概率（0 ~ 1）</span>
+                <span class="tuning-label">核采样概率（0 ~ 1）</span>
                 <input v-model="tuning.top_p" type="number" step="0.05" min="0" max="1" placeholder="例如 0.95" class="nexus-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-nexus-muted">存在/重复惩罚（-2 ~ 2）</span>
+                <span class="tuning-label">存在/重复惩罚（-2 ~ 2）</span>
                 <input v-model="tuning.presence_penalty" type="number" step="0.1" min="-2" max="2" placeholder="防复读如 0.4" class="nexus-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-nexus-muted">最大输出词元数</span>
+                <span class="tuning-label">最大输出词元数</span>
                 <input v-model="tuning.max_tokens" type="number" min="1" placeholder="留空不限" class="nexus-input font-mono" />
               </label>
             </template>
             <template v-else>
               <label v-if="protocol !== 'openai-audio'" class="space-y-1 sm:col-span-2">
-                <span class="text-nexus-muted">引导系数（蒸馏模型自动跳过）</span>
+                <span class="tuning-label">引导系数（蒸馏模型自动跳过）</span>
                 <input v-model="tuning.guidance_scale" type="number" step="0.5" min="0" max="30" class="nexus-input font-mono" />
               </label>
               <label v-if="protocol === 'openai-audio' && audioCaps.steps" class="space-y-1">
-                <span class="text-nexus-muted">推理步数（1 ~ 200）</span>
+                <span class="tuning-label">推理步数（1 ~ 200）</span>
                 <input v-model="tuning.steps" type="number" min="1" max="200" class="nexus-input font-mono" />
               </label>
               <label v-if="protocol !== 'openai-audio' || audioCaps.seed" class="space-y-1">
-                <span class="text-nexus-muted">固定随机种子</span>
+                <span class="tuning-label">固定随机种子</span>
                 <input v-model="tuning.seed" type="number" min="0" class="nexus-input font-mono" />
               </label>
             </template>
@@ -548,12 +560,12 @@ const engineBadgeLabel = computed(() => {
 
       <!-- 页签二：保密钥原地重配（含动态显存红绿灯 + 4K/8K~1M 上下文 + 后端真实量化档位） -->
       <div v-else class="space-y-4">
-        <div class="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-sky-800 dark:text-sky-200">
+        <div class="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 leading-relaxed text-amber-800 dark:text-amber-200">
           {{
             hostIsSsh
-              ? "调整下方精度或上下文后将在自有主机无缝重载推理进程，但"
-              : "调整下方精度或上下文后将原地重启承载节点推理进程，但"
-          }}<strong>原有接口地址与专属密钥 100% 保留</strong>，外部软件零需改动！
+              ? "保存后会重载自有主机上的推理进程，服务可能短暂中断。"
+              : "保存后会重启节点上的推理进程，服务可能短暂中断。"
+          }}<strong>接口地址与专属密钥保持不变。</strong>
         </div>
 
         <!-- 重配显存红绿灯预检条 -->
@@ -588,7 +600,7 @@ const engineBadgeLabel = computed(() => {
               />
               <span class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500" style="left: 92%" title="92% 安全红线" />
             </div>
-            <div class="flex items-center justify-between font-mono text-[10px] opacity-85">
+            <div class="flex flex-wrap items-center justify-between gap-x-2 font-mono text-[11px]">
               <span>重配预计占 {{ reconfigVramPercent }}%（{{ reconfigEstimatedVramGb }} / {{ hostNode.vram_total_gb.toFixed(1) }} GB）</span>
               <span>92% 安全红线</span>
             </div>
@@ -597,47 +609,43 @@ const engineBadgeLabel = computed(() => {
             v-if="reconfigVramCheck.level === 'blocked' && !hardwareMismatch"
             class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium"
           >
-            <input v-model="forceOverrideReconfig" type="checkbox" class="h-4 w-4 accent-rose-600" />
+            <input v-model="forceOverrideReconfig" type="checkbox" class="h-4 w-4 shrink-0 accent-rose-600" />
             <span>我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续重载</span>
           </label>
         </div>
 
         <div v-if="deployment?.quant_param_key && realQuantOptions.length > 0" class="space-y-1.5">
-          <span class="block font-medium text-nexus-text">模型精度 / 量化档位（严格按当前仓库支持档位）</span>
+          <span class="tuning-label">模型精度与量化档位</span>
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <button
               v-for="q in realQuantOptions"
               :key="q"
               type="button"
-              class="rounded-xl border px-3 py-2 text-left transition"
-              :class="reconfigQuant === q ? 'border-sky-500 bg-sky-500/12 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-text'"
+              class="tuning-choice tuning-tile"
+              :aria-pressed="reconfigQuant === q"
               @click="reconfigQuant = q"
             >
-              <div class="flex items-center justify-between font-mono font-semibold">
+              <div class="flex flex-wrap items-center justify-between gap-x-1 font-mono font-semibold">
                 <span>{{ q }}</span>
-                <span v-if="q === origQuant" class="text-[10px] font-normal text-emerald-500">当前生效</span>
+                <span v-if="q === origQuant" class="text-[10px] font-normal text-emerald-700 dark:text-emerald-300">当前生效</span>
               </div>
-              <div class="mt-0.5 truncate text-[10px] text-nexus-muted">{{ formatQuantLabel(q) }}</div>
+              <div class="mt-0.5 text-[11px] text-nexus-muted">{{ formatQuantLabel(q) }}</div>
             </button>
           </div>
         </div>
 
         <div v-if="deployment?.context_param_key" class="space-y-1.5">
-          <span class="block font-medium text-nexus-text">最大上下文长度（支持 4K / 8K ~ 1M 十档）</span>
-          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <span class="tuning-label">最大上下文长度</span>
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-5">
             <button
               v-for="opt in CONTEXT_PRESETS"
               :key="opt.value"
               type="button"
-              class="rounded-xl border px-2.5 py-2 text-left transition"
-              :class="
-                matchesContextPreset(reconfigCtx, opt)
-                  ? 'border-sky-500 bg-sky-500/12 text-sky-600 dark:text-sky-400'
-                  : 'border-nexus-border bg-nexus-elevated text-nexus-text'
-              "
+              class="tuning-choice tuning-tile"
+              :aria-pressed="matchesContextPreset(reconfigCtx, opt)"
               @click="reconfigCtx = opt.value"
             >
-              <div class="flex items-center justify-between font-mono font-semibold">
+              <div class="flex flex-wrap items-center justify-between gap-x-1 font-mono font-semibold">
                 <span>{{ opt.label }}</span>
                 <span v-if="matchesContextPreset(origCtx, opt)" class="h-1.5 w-1.5 rounded-full bg-emerald-500" title="当前生效" />
               </div>
@@ -647,20 +655,19 @@ const engineBadgeLabel = computed(() => {
         </div>
       </div>
 
-      <div v-if="errorText" class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
+      <div v-if="errorText" role="alert" class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
         {{ errorText }}
       </div>
     </div>
 
     <template #footer>
-      <button type="button" :disabled="saving" class="nexus-btn-secondary" @click="emit('update:open', false)">
+      <button type="button" :disabled="saving" class="nexus-btn-secondary shrink-0" @click="emit('update:open', false)">
         取消
       </button>
       <button
         type="button"
         :disabled="saving || reconfigBlocked || (activeTab === 'reconfigure' && !reconfigDirty) || (protocol === 'openai-audio' && !audioCaps.speech)"
-        class="rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-45"
-        :class="activeTab === 'hot' ? 'bg-emerald-600 hover:bg-emerald-500' : 'nexus-btn-primary'"
+        class="nexus-btn-primary min-w-0 flex-1 sm:flex-none disabled:shadow-none"
         @click="void handleSave()"
       >
         {{
@@ -678,3 +685,5 @@ const engineBadgeLabel = computed(() => {
     </template>
   </ModalDialog>
 </template>
+
+<style scoped src="./tuningFields.css"></style>

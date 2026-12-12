@@ -52,25 +52,25 @@ const emit = defineEmits<{
         ]"
         :key="p.k"
         type="button"
-        class="rounded-xl border p-2.5 text-left transition"
-        :class="modelValue.preset === p.k ? 'border-sky-500 bg-sky-500/10' : 'border-nexus-border bg-nexus-elevated'"
+        class="tuning-choice tuning-tile"
+        :aria-pressed="modelValue.preset === p.k"
         @click="emit('apply-preset', p.k as 'fast' | 'balanced' | 'high_quality')"
       >
-        <div class="font-semibold text-nexus-text">{{ p.t }}</div>
-        <div class="mt-0.5 text-[10px] text-nexus-muted">{{ p.s }}</div>
+        <div class="font-semibold">{{ p.t }}</div>
+        <div class="mt-0.5 text-[11px] text-nexus-muted">{{ p.s }}</div>
       </button>
     </div>
 
     <div class="space-y-1.5">
-      <span class="block text-nexus-muted">
+      <span class="tuning-label">
         生成帧数（自动换算时长）
         <span v-if="isMiniMaxH3" class="text-amber-600 dark:text-amber-400">· MiniMax-H3 最低要求 124 帧，低帧已自动禁用</span>
       </span>
       <div class="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
         <button
           type="button"
-          class="rounded-lg border px-2 py-1.5 text-center transition"
-          :class="modelValue.frames === null ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+          class="tuning-choice"
+          :aria-pressed="modelValue.frames === null"
           @click="modelValue.frames = null"
         >
           跟随默认
@@ -81,8 +81,8 @@ const emit = defineEmits<{
           type="button"
           :disabled="isMiniMaxH3 && f < 124"
           :title="isMiniMaxH3 && f < 124 ? 'MiniMax-H3 视频模型最低要求 124 帧，低于此值将无法推理' : ''"
-          class="rounded-lg border px-2 py-1.5 text-center font-mono transition disabled:cursor-not-allowed disabled:opacity-35"
-          :class="modelValue.frames === f ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+          class="tuning-choice font-mono"
+          :aria-pressed="modelValue.frames === f"
           @click="modelValue.frames = f"
         >
           {{ f }} 帧 (~{{ (f / (modelValue.fps || 24)).toFixed(1) }}秒)
@@ -90,16 +90,16 @@ const emit = defineEmits<{
       </div>
     </div>
 
-    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+    <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
       <div class="space-y-1">
-        <span class="block text-nexus-muted">输出帧率</span>
-        <div class="flex gap-1.5">
+        <span class="tuning-label">输出帧率</span>
+        <div class="grid grid-cols-3 gap-1.5">
           <button
             v-for="fps in [null, 16, 24]"
             :key="String(fps)"
             type="button"
-            class="flex-1 rounded-xl border py-1.5 font-medium transition"
-            :class="modelValue.fps === fps ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+            class="tuning-choice"
+            :aria-pressed="modelValue.fps === fps"
             @click="modelValue.fps = fps"
           >
             {{ fps ? `${fps} 帧/秒` : "跟随默认" }}
@@ -107,7 +107,7 @@ const emit = defineEmits<{
         </div>
       </div>
       <label class="space-y-1">
-        <span class="text-nexus-muted">去噪推理步数（{{ isMiniMaxH3 ? 2 : 1 }} ~ 200，留空自动）</span>
+        <span class="tuning-label">去噪推理步数（{{ isMiniMaxH3 ? 2 : 1 }} ~ 200，留空自动）</span>
         <input
           v-model="modelValue.steps"
           type="number"
@@ -120,12 +120,12 @@ const emit = defineEmits<{
     </div>
 
     <div class="space-y-1.5">
-      <span class="block text-nexus-muted">默认输出画幅（横屏 16:9 / 竖屏 9:16）</span>
-      <div class="flex flex-wrap gap-1.5">
+      <span class="tuning-label">默认输出画幅（横屏 16:9 / 竖屏 9:16）</span>
+      <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
         <button
           type="button"
-          class="rounded-lg border px-2.5 py-1 transition"
-          :class="modelValue.resolution === '' ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+          class="tuning-choice"
+          :aria-pressed="modelValue.resolution === ''"
           @click="modelValue.resolution = ''"
         >
           跟随自动
@@ -134,8 +134,8 @@ const emit = defineEmits<{
           v-for="res in VIDEO_RESOLUTIONS"
           :key="res.value"
           type="button"
-          class="rounded-lg border px-2.5 py-1 transition"
-          :class="modelValue.resolution === res.value ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+          class="tuning-choice"
+          :aria-pressed="modelValue.resolution === res.value"
           @click="modelValue.resolution = res.value"
         >
           {{ res.label }}
@@ -155,22 +155,22 @@ const emit = defineEmits<{
         ]"
         :key="p.k"
         type="button"
-        class="rounded-xl border p-2.5 text-left transition"
-        :class="modelValue.preset === p.k ? 'border-sky-500 bg-sky-500/10' : 'border-nexus-border bg-nexus-elevated'"
+        class="tuning-choice tuning-tile"
+        :aria-pressed="modelValue.preset === p.k"
         @click="emit('apply-preset', p.k as 'fast' | 'balanced' | 'high_quality')"
       >
-        <div class="font-semibold text-nexus-text">{{ p.t }}</div>
-        <div class="mt-0.5 text-[10px] text-nexus-muted">{{ p.s }}</div>
+        <div class="font-semibold">{{ p.t }}</div>
+        <div class="mt-0.5 text-[11px] text-nexus-muted">{{ p.s }}</div>
       </button>
     </div>
 
     <div class="space-y-1.5">
-      <span class="block text-nexus-muted">默认出图画幅（方图 / 横屏 16:9 / 竖屏 3:4）</span>
-      <div class="flex flex-wrap gap-1.5">
+      <span class="tuning-label">默认出图画幅（方图 / 横屏 16:9 / 竖屏 3:4）</span>
+      <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
         <button
           type="button"
-          class="rounded-lg border px-2.5 py-1 transition"
-          :class="modelValue.resolution === '' ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+          class="tuning-choice"
+          :aria-pressed="modelValue.resolution === ''"
           @click="modelValue.resolution = ''"
         >
           模型最优默认
@@ -179,8 +179,8 @@ const emit = defineEmits<{
           v-for="res in IMAGE_RESOLUTIONS"
           :key="res.value"
           type="button"
-          class="rounded-lg border px-2.5 py-1 transition"
-          :class="modelValue.resolution === res.value ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-400' : 'border-nexus-border bg-nexus-elevated text-nexus-muted'"
+          class="tuning-choice"
+          :aria-pressed="modelValue.resolution === res.value"
           @click="modelValue.resolution = res.value"
         >
           {{ res.label }}
@@ -188,13 +188,13 @@ const emit = defineEmits<{
       </div>
     </div>
 
-    <div class="grid grid-cols-2 gap-3">
+    <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
       <label class="space-y-1">
-        <span class="text-nexus-muted">推理步数（留空跟随模型最优）</span>
+        <span class="tuning-label">推理步数（留空跟随模型最优）</span>
         <input v-model="modelValue.steps" type="number" min="1" max="100" class="nexus-input font-mono" />
       </label>
       <label class="space-y-1">
-        <span class="text-nexus-muted">单次默认张数（1 ~ 4）</span>
+        <span class="tuning-label">单次默认张数（1 ~ 4）</span>
         <select v-model="modelValue.n" class="nexus-select">
           <option :value="null">跟随默认（1 张）</option>
           <option :value="1">1 张</option>
@@ -232,17 +232,17 @@ const emit = defineEmits<{
         ]"
         :key="p.k"
         type="button"
-        class="rounded-xl border p-2.5 text-left transition"
-        :class="modelValue.preset === p.k ? 'border-sky-500 bg-sky-500/10' : 'border-nexus-border bg-nexus-elevated'"
+        class="tuning-choice tuning-tile"
+        :aria-pressed="modelValue.preset === p.k"
         @click="emit('apply-preset', p.k as 'fast' | 'balanced' | 'high_quality')"
       >
-        <div class="font-semibold text-nexus-text">{{ p.t }}</div>
-        <div class="mt-0.5 text-[10px] text-nexus-muted">{{ p.s }}</div>
+        <div class="font-semibold">{{ p.t }}</div>
+        <div class="mt-0.5 text-[11px] text-nexus-muted">{{ p.s }}</div>
       </button>
     </div>
 
     <label v-if="audioCaps.voice !== 'none'" class="block space-y-1">
-      <div class="flex items-center justify-between text-nexus-muted">
+      <div class="flex flex-wrap items-center justify-between gap-1 font-medium text-nexus-secondary">
         <span>{{
           audioCaps.music
             ? "默认曲风、乐器与人声"
@@ -272,9 +272,9 @@ const emit = defineEmits<{
       />
     </label>
 
-    <div class="grid grid-cols-2 gap-3">
+    <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
       <label v-if="audioCaps.speed" class="space-y-1">
-        <span class="text-nexus-muted">语速倍率（0.25 ~ 4.0）</span>
+        <span class="tuning-label">语速倍率（0.25 ~ 4.0）</span>
         <input
           v-model="modelValue.speed"
           type="number"
@@ -286,7 +286,7 @@ const emit = defineEmits<{
         />
       </label>
       <label class="space-y-1">
-        <span class="text-nexus-muted">默认音频格式</span>
+        <span class="tuning-label">默认音频格式</span>
         <select v-model="modelValue.response_format" class="nexus-select">
           <option value="">跟随默认（WAV 无损波形）</option>
           <option value="wav">WAV 无损波形</option>
@@ -296,3 +296,5 @@ const emit = defineEmits<{
     </div>
   </template>
 </template>
+
+<style scoped src="./tuningFields.css"></style>

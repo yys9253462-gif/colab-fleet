@@ -1,7 +1,12 @@
 <script setup lang="ts">
 // 多账号保险库卡片网格子组件（搜索/状态快筛/余额临期排序、余额进度条、多档显卡续航速览与单号解冷）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { Clock3, Cpu, KeyRound, Pencil, RefreshCw, RotateCcw, Search, Trash2, UserRound, X, Zap } from "lucide-vue-next";
+import {
+  ArrowUpDown, ArrowUpRight, Clock3, Cpu, Crown, Hourglass, Pencil, RefreshCw,
+  RotateCcw, Search, ShieldCheck, ShieldAlert, Sparkles, Terminal, Timer, X, Zap
+} from "lucide-vue-next";
+import AccountOrbit from "./AccountOrbit.vue";
+import AccountMoreActions from "./AccountMoreActions.vue";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
@@ -162,6 +167,20 @@ function resolveRunwayTiersForAccount(acc: AccountOut): Array<{ tier: string; la
   }));
 }
 
+// 先给原序列分配视觉标识，筛选和排序时跟随同一账号。
+const accountIndex = computed(() => new Map(props.accounts.map((a, i) => [a.id, i])));
+
+const cards = computed(() => filteredAccounts.value.map(acc => ({
+  acc,
+  index: accountIndex.value.get(acc.id) ?? 0,
+  tiers: resolveRunwayTiersForAccount(acc),
+  status: accountStatusMeta(acc.status),
+  balance: Number.isFinite(acc.cu_balance)
+    ? acc.cu_balance.toLocaleString("zh-CN", { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+    : "--",
+  authorization: acc.cli_web_oauth ? "本站网页授权" : acc.cli_managed ? "原生命令行授权" : acc.has_credentials ? "已绑定加密凭据" : "未绑定凭据"
+})));
+
 const maxBalanceRef = computed(() => {
   const peak = props.accounts.reduce((acc, item) => Math.max(acc, item.cu_balance || 0), 0);
   return Math.max(500, peak);
@@ -180,9 +199,9 @@ function balancePercent(cu: number): number {
 }
 
 function balanceBarTone(cu: number): string {
-  if (cu < 30) return "bg-rose-500";
-  if (cu < 120) return "bg-amber-500";
-  return "bg-nexus-accent";
+  if (cu < 30) return "low";
+  if (cu < 120) return "notice";
+  return "regular";
 }
 
 function formatRunwayHours(cu: number, rate: number): string {
@@ -194,7 +213,7 @@ function formatRunwayHours(cu: number, rate: number): string {
 </script>
 
 <template>
-  <section class="space-y-3">
+  <section class="account-directory space-y-3" aria-label="算力账号列表">
     <EmptyState
       v-if="!loading && accounts.length === 0"
       illustration="shield"
@@ -208,11 +227,21 @@ function formatRunwayHours(cu: number, rate: number): string {
       @primary="simulationMode ? emit('open-create') : emit('open-cli')"
     />
 
-    <div v-else-if="loading && accounts.length === 0" class="grid gap-4 min-[1110px]:grid-cols-2">
-      <div v-for="i in 4" :key="i" class="nexus-card space-y-3 p-4">
-        <div class="nexus-skeleton h-5 w-40" />
-        <div class="nexus-skeleton h-3.5 w-56" />
-        <div class="nexus-skeleton h-2 w-full" />
+    <div v-else-if="loading && accounts.length === 0" class="resource-grid">
+      <div v-for="i in 6" :key="i" class="nexus-card grid gap-4 p-5" aria-hidden="true">
+        <div class="flex items-center gap-3">
+          <div class="nexus-skeleton size-11 rounded-full" />
+          <div class="grid flex-1 gap-2">
+            <div class="nexus-skeleton h-4 w-1/2" />
+            <div class="nexus-skeleton h-3 w-2/3" />
+          </div>
+        </div>
+        <div class="nexus-skeleton h-8 w-1/3" />
+        <div class="nexus-skeleton h-2" />
+        <div class="grid grid-cols-4 gap-2">
+          <div v-for="tier in 4" :key="tier" class="nexus-skeleton h-16" />
+        </div>
+        <div class="nexus-skeleton h-10" />
       </div>
     </div>
 
@@ -220,16 +249,16 @@ function formatRunwayHours(cu: number, rate: number): string {
       <!-- 多账号轻量搜索、状态快筛与排序栏（账号数 >= 4 或存在筛选项时自动浮现，解决 25+ 账号翻找慢） -->
       <div
         v-if="accounts.length >= 4 || hasActiveFilter"
-        class="nexus-card resource-toolbar flex min-w-0 flex-wrap items-center justify-between gap-2.5 p-3 text-xs"
+        class="nexus-card account-toolbar text-xs"
       >
-        <div class="relative min-w-0 flex-[1_1_14rem] sm:max-w-xs">
-          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
+        <div class="account-search relative min-w-0">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-nexus-muted" />
           <input
             v-model="searchKeyword"
             type="text"
             placeholder="搜账号别名、邮箱或备注..."
             aria-label="搜索算力账号"
-            class="nexus-input min-h-11 bg-nexus-surface pl-8 pr-11 sm:min-h-10"
+            class="nexus-input min-h-11 pl-9 pr-10 sm:min-h-10"
           />
           <button
             v-if="searchKeyword"
@@ -242,34 +271,38 @@ function formatRunwayHours(cu: number, rate: number): string {
           </button>
         </div>
 
-        <div class="resource-filters w-full sm:w-auto max-sm:[&>button]:whitespace-normal max-sm:[&>button]:px-1" role="group" aria-label="账号状态">
+        <div class="account-filters" role="group" aria-label="账号状态">
           <button
             v-for="tab in ([
-              { k: 'all', l: `全部 (${statusCounts.all})` },
-              { k: 'active', l: `健康 (${statusCounts.active})` },
-              { k: 'cooldown', l: `冷却 (${statusCounts.cooldown})` },
-              { k: 'expiring', l: `临期 (${statusCounts.expiring})` },
-              { k: 'unreported', l: `未公开 (${statusCounts.unreported})` }
+              { k: 'all', l: '全部' },
+              { k: 'active', l: '健康' },
+              { k: 'cooldown', l: '冷却' },
+              { k: 'expiring', l: '临期' },
+              { k: 'unreported', l: '未公开' }
             ] as const)"
             :key="tab.k"
             type="button"
+            :aria-label="`${tab.l} (${statusCounts[tab.k]})`"
             :aria-pressed="statusFilter === tab.k"
             @click="statusFilter = tab.k"
           >
-            {{ tab.l }}
+            {{ tab.l }} <span class="num-tabular">{{ statusCounts[tab.k] }}</span>
           </button>
         </div>
 
-        <div class="flex min-w-0 flex-wrap items-center gap-3">
-          <select
-            v-model="sortBy"
-            aria-label="账号列表排序方式"
-            class="nexus-select min-h-11 w-auto max-w-full bg-nexus-surface sm:min-h-10"
-          >
-            <option value="default">默认排序</option>
-            <option value="balance_desc">余额从高到低</option>
-            <option value="expiring_desc">临期优先消纳</option>
-          </select>
+        <div class="account-order">
+          <label class="relative min-w-0">
+            <ArrowUpDown class="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-nexus-muted" />
+            <select
+              v-model="sortBy"
+              aria-label="账号列表排序方式"
+              class="nexus-select min-h-11 w-auto max-w-full pl-9 sm:min-h-10"
+            >
+              <option value="default">默认排序</option>
+              <option value="balance_desc">余额从高到低</option>
+              <option value="expiring_desc">临期优先消纳</option>
+            </select>
+          </label>
           <span class="text-nexus-muted num-tabular">
             显示 {{ filteredAccounts.length }} / {{ accounts.length }}
           </span>
@@ -289,232 +322,153 @@ function formatRunwayHours(cu: number, rate: number): string {
         compact
         illustration="search"
         title="未找到匹配的算力账号"
-        description="可调整搜索词或状态筛选条件，一键恢复展示保险库全部账号。"
+        description="请尝试其他关键词，或重置筛选查看全部账号。"
         primary-label="一键重置筛选"
         @primary="resetFilters"
       />
 
       <div v-else class="resource-grid">
-        <div
-          v-for="acc in filteredAccounts"
+        <article
+          v-for="({ acc, tiers, index, status, authorization, balance }, order) in cards"
           :key="acc.id"
-          class="nexus-card-hover resource-item account-card flex min-w-0 flex-col justify-between gap-4 p-4 sm:p-5"
+          class="nexus-card-hover account-card"
+          :data-planet="index % 6"
+          :style="{ '--card-order': Math.min(order, 5) }"
         >
-          <div class="space-y-4">
-            <div class="account-header">
-              <div class="account-symbol" aria-hidden="true"><UserRound class="h-5 w-5" /></div>
-              <div class="min-w-0">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="truncate text-base font-semibold text-nexus-text">{{ displayAlias(acc.alias) }}</span>
-                  <StatusBadge
-                    :label="accountStatusMeta(acc.status).label"
-                    :tone="accountStatusMeta(acc.status).tone"
-                    size="xs"
-                    dot
-                  />
-                  <StatusBadge
-                    :label="acc.cli_managed ? '原生命令行' : TIER_LABEL[acc.tier] || acc.tier"
-                    tone="accent"
-                    size="xs"
-                  />
-                  <button
-                    v-if="acc.active_gpu_count > 0"
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-xs font-semibold text-nexus-accent hover:bg-nexus-accent-soft max-sm:min-h-11"
-                    title="在显卡池查看此账号的显卡"
-                    @click="emit('view-nodes', acc)"
-                  >
-                    <Cpu class="h-3 w-3" />
-                    {{ acc.active_gpu_count }} 张显卡
-                  </button>
-                </div>
-                <div class="mt-1 truncate text-xs text-nexus-muted">
-                  {{ ui.privacyMask ? maskEmail(acc.email, true) : acc.email }}
-                  <span v-if="acc.proxy_url_masked">
-                    · 代理 {{ maskSensitive(acc.proxy_url_masked, ui.privacyMask) }}
-                  </span>
-                </div>
+          <header class="account-header">
+            <div class="account-symbol">
+              <AccountOrbit :index="index" />
+            </div>
+            <div class="identity">
+              <div class="identity-line">
+                <span class="truncate font-semibold" :title="displayAlias(acc.alias)">{{ displayAlias(acc.alias) }}</span>
+                <StatusBadge :label="status.label" :tone="status.tone" size="xs" dot />
               </div>
-              <div class="account-credit num-tabular">
-                <div
-                  class="nexus-display break-words font-semibold tracking-tight text-nexus-text"
-                  :class="acc.cu_balance_reported === false ? 'text-sm' : 'text-xl'"
-                >
-                  <template v-if="acc.cu_balance_reported !== false">{{ formatCu(acc.cu_balance, 1) }}</template>
-                  <template v-else-if="acc.cli_web_oauth">官方未公开</template>
-                  <template v-else>{{ acc.cli_managed ? "余额待同步" : "余额未公开" }}</template>
-                </div>
-                <div class="text-xs text-nexus-muted">
-                  {{ acc.cli_web_oauth ? "本站网页授权" : acc.cli_managed ? "原生命令行授权" : acc.has_credentials ? "已绑定加密凭据" : "未绑定凭据" }}
-                </div>
+              <div class="account-email truncate" :title="maskEmail(acc.email, ui.privacyMask)">
+                {{ maskEmail(acc.email, ui.privacyMask) }}
+                <span v-if="acc.proxy_url_masked"> · 代理 {{ maskSensitive(acc.proxy_url_masked, ui.privacyMask) }}</span>
               </div>
             </div>
+            <div class="account-access">
+              <span class="plan-name">
+                <Terminal v-if="acc.cli_managed" class="size-3.5" />
+                <Crown v-else class="size-3.5" />
+                {{ acc.cli_managed ? "独立环境" : TIER_LABEL[acc.tier] || acc.tier }}
+              </span>
+              <span class="auth-method" :title="authorization">
+                <ShieldCheck v-if="acc.has_credentials || acc.cli_managed" class="size-3.5 text-[var(--nexus-positive)]" />
+                <ShieldAlert v-else class="size-3.5 text-amber-600 dark:text-amber-400" />
+                {{ authorization }}
+              </span>
+            </div>
+          </header>
 
-            <!-- 算力余额健康进度条与四档续航速览 -->
-            <p v-if="acc.cu_balance_reported === false" class="rounded-lg bg-nexus-elevated/65 px-3 py-2 text-xs leading-relaxed text-nexus-muted">
-              {{ acc.cli_managed && !acc.cli_web_oauth ? "点击下方「同步」，从官方命令行环境拉取最新计算单元余额。" : "云端公开接口未提供计算单元余额，可在云端控制台核对并在「批次」维护本地账本。" }}
-            </p>
-            <div v-else class="space-y-2">
-              <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-nexus-muted">
-                <span>可用算力水位</span>
-                <span class="num-tabular flex flex-wrap items-center gap-1.5">
-                  <button
-                    v-if="(acc.expiring_soon_cu || 0) > 0"
-                    type="button"
-                    class="inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 text-xs font-semibold max-sm:min-h-11 text-amber-800 transition hover:bg-amber-500/20 dark:text-amber-300"
-                    title="点击查看 14 天内临期算力批次明细"
-                    @click="emit('batches', acc)"
-                  >
-                    <Clock3 class="h-2.5 w-2.5 shrink-0" />
-                    临期 {{ formatCu(acc.expiring_soon_cu, 1) }}
-                  </button>
-                  <span v-else>临期 {{ formatCu(acc.expiring_soon_cu, 1) }}</span>
-                  <span v-if="acc.recommended_gpu"> · 推荐 {{ acc.recommended_gpu }}</span>
+          <div class="account-body">
+            <div class="credit-line">
+              <div class="account-credit num-tabular">
+                <template v-if="acc.cu_balance_reported !== false">
+                  <strong class="balance-amount">{{ balance }}</strong> 计算单元
+                </template>
+                <strong v-else class="text-base text-nexus-secondary">
+                  {{ acc.cli_web_oauth ? "官方未公开" : acc.cli_managed ? "余额待同步" : "余额未公开" }}
+                </strong>
+              </div>
+              <button
+                v-if="acc.active_gpu_count > 0"
+                type="button"
+                class="gpu-link"
+                title="在显卡池查看此账号的显卡"
+                @click="emit('view-nodes', acc)"
+              >
+                <Cpu class="size-3.5" />{{ acc.active_gpu_count }} 张显卡<ArrowUpRight class="size-3.5" />
+              </button>
+              <span v-else-if="acc.status === 'active'" class="gpu-idle">
+                <Cpu class="size-3.5" />空闲
+              </span>
+            </div>
+            <div v-if="acc.cu_balance_reported === false" class="account-message">
+              <RefreshCw v-if="acc.cli_managed && !acc.cli_web_oauth" />
+              <ShieldAlert v-else />
+              <span>{{ acc.cli_managed && !acc.cli_web_oauth
+                ? "点击「同步」，从官方命令行环境获取余额。"
+                : "官方接口未公开余额，可在云端控制台核对并在「批次」中记账。" }}</span>
+            </div>
+            <template v-else>
+              <div class="balance-track" :title="`余额对比，满格按 ${formatCu(maxBalanceRef, 1)} 计算`" aria-hidden="true">
+                <span :class="balanceBarTone(acc.cu_balance)" :style="{ width: `${balancePercent(acc.cu_balance)}%` }" />
+              </div>
+              <div class="tier-caption">
+                <span><Timer class="size-3.5" />预计可用时长</span>
+                <button
+                  v-if="(acc.expiring_soon_cu || 0) > 0"
+                  type="button" class="expiry" title="点击查看 14 天内临期算力批次明细"
+                  @click="emit('batches', acc)"
+                >
+                  <Hourglass class="size-3" />临期 {{ formatCu(acc.expiring_soon_cu, 1) }}
+                </button>
+                <span v-else-if="acc.recommended_gpu && acc.cu_balance > 0" class="recommended">
+                  <Sparkles class="size-3.5" />推荐 {{ acc.recommended_gpu }}
                 </span>
               </div>
-              <div class="h-1 w-full overflow-hidden rounded-full bg-nexus-elevated" aria-hidden="true">
-                <div
-                  class="h-full rounded-full transition-[width] duration-300"
-                  :class="balanceBarTone(acc.cu_balance)"
-                  :style="{ width: `${balancePercent(acc.cu_balance)}%` }"
-                />
-              </div>
-              <!-- 多档主力显卡预计续航微型速览（可点击携该账号+目标卡型一键直达抢卡） -->
               <div
                 v-if="acc.cu_balance > 0"
-                class="account-tiers grid gap-1 rounded-xl bg-nexus-elevated/65 p-1.5 text-center"
-                :class="{ 'has-five': resolveRunwayTiersForAccount(acc).length >= 5 }"
+                class="account-tiers"
+                :class="{ 'has-five': tiers.length >= 5 }"
                 role="group" aria-label="各显卡档位预计可用时长"
               >
                 <button
-                  v-for="tier in resolveRunwayTiersForAccount(acc)"
-                  :key="tier.tier"
-                  type="button"
+                  v-for="tier in tiers" :key="tier.tier" type="button"
                   :disabled="acc.active_gpu_count > 0"
-                  class="group/tier min-h-11 min-w-0 rounded-lg px-0.5 py-1 text-center transition-colors enabled:hover:bg-nexus-surface disabled:cursor-not-allowed"
-                  :class="tier.recommended ? 'bg-nexus-surface text-nexus-accent shadow-sm' : ''"
+                  :class="{ suggested: tier.recommended }"
                   :title="acc.active_gpu_count > 0 ? '此账号已有显卡' : `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
                   @click="emit('race-account', { account: acc, gpuTier: tier.tier })"
                 >
-                  <div
-                    class="truncate text-xs"
-                    :class="tier.recommended ? 'font-semibold' : 'text-nexus-muted group-hover/tier:text-nexus-accent'"
-                  >
-                    {{ tier.label }}
-                  </div>
-                  <div class="nexus-display num-tabular text-base font-semibold">
-                    {{ formatRunwayHours(acc.cu_balance, tier.rate) }}
-                  </div>
+                  <span>{{ tier.label }}</span>
+                  <strong class="num-tabular">{{ formatRunwayHours(acc.cu_balance, tier.rate) }}</strong>
+                  <span v-if="tier.recommended" class="sr-only">推荐档位</span>
                 </button>
               </div>
-            </div>
+              <div v-else class="account-message"><Clock3 /><span>当前余额为零，暂无付费显卡可用时长。</span></div>
+            </template>
           </div>
 
-          <div class="action-group">
+          <footer class="action-group">
             <button
-              v-if="acc.status === 'active'"
-              type="button"
-              class="lead-action bg-nexus-accent-soft text-nexus-accent enabled:hover:bg-nexus-accent/15"
+              v-if="acc.status === 'active'" type="button"
+              class="lead-action"
               :disabled="acc.active_gpu_count > 0"
               :title="acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
               @click="emit('race-account', { account: acc })"
             >
-              <Zap class="h-3 w-3" />
+              <Cpu v-if="acc.active_gpu_count > 0" /><Zap v-else />
               {{ acc.active_gpu_count > 0 ? "已有显卡" : "去抢卡" }}
             </button>
             <button
-              v-if="acc.status === 'cooldown'"
-              type="button"
+              v-if="acc.status === 'cooldown'" type="button"
               :disabled="clearingCooldownId === acc.id"
-              class="lead-action bg-amber-500/10 text-amber-800 enabled:hover:bg-amber-500/20 dark:text-amber-300"
+              class="lead-action cooldown"
               @click="emit('clear-cooldown', acc)"
             >
-              <RotateCcw class="h-3 w-3" :class="clearingCooldownId === acc.id ? 'animate-spin' : ''" />
-              解除冷却
+              <RotateCcw :class="{ 'animate-spin': clearingCooldownId === acc.id }" />解除冷却
             </button>
             <button
-              type="button"
-              :disabled="syncingAccountIds.has(acc.id)"
-              class="plain-action"
+              type="button" :disabled="syncingAccountIds.has(acc.id)" :aria-busy="syncingAccountIds.has(acc.id)"
               @click="emit('sync', acc.id)"
             >
-              <RefreshCw class="h-3 w-3" :class="syncingAccountIds.has(acc.id) ? 'animate-spin text-blue-500' : ''" />
-              同步
+              <RefreshCw :class="{ 'animate-spin text-nexus-accent': syncingAccountIds.has(acc.id) }" />同步
             </button>
-            <button
-              type="button"
-              class="plain-action"
-              @click="emit('batches', acc)"
-            >
-              <Clock3 class="h-3 w-3" />
-              批次
-            </button>
-            <button
-              type="button"
-              class="plain-action"
-              @click="emit('edit', acc)"
-            >
-              <Pencil class="h-3 w-3" />
-              编辑
-            </button>
-            <button
-              v-if="!acc.cli_managed"
-              type="button"
-              class="plain-action"
-              @click="emit('reauthorize', acc)"
-            >
-              <KeyRound class="h-3 w-3" />
-              重新授权
-            </button>
-            <button
-              type="button"
-              class="text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
-              @click="emit('delete', acc)"
-            >
-              <Trash2 class="h-3 w-3" />
-              删除
-            </button>
-          </div>
-        </div>
+            <button type="button" @click="emit('batches', acc)"><Clock3 />批次</button>
+            <button type="button" @click="emit('edit', acc)"><Pencil />编辑</button>
+            <AccountMoreActions
+              :can-reauthorize="!acc.cli_managed"
+              @reauthorize="emit('reauthorize', acc)"
+              @delete="emit('delete', acc)"
+            />
+          </footer>
+        </article>
       </div>
     </div>
   </section>
 </template>
 
-<style scoped src="./resourceControls.css"></style>
-<style scoped>
-.account-header {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
-  align-items: start;
-  gap: .75rem;
-}
-.account-symbol {
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  width: 2.625rem;
-  height: 2.625rem;
-  color: var(--nexus-accent);
-  background: var(--nexus-accent-soft);
-}
-.account-credit { text-align: end; overflow-wrap: anywhere; }
-.account-tiers { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.account-tiers.has-five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-.account-tiers button { padding-block: .5rem; overflow-wrap: anywhere; }
-@container (max-width: 26rem) {
-  .account-header { grid-template-columns: auto minmax(0, 1fr); }
-  .account-credit {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: .5rem;
-    flex-wrap: wrap;
-  }
-  .account-tiers.has-five { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-@container (max-width: 19rem) {
-  .account-tiers:not(.has-five) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-</style>
+<style scoped src="./accountCards.css"></style>

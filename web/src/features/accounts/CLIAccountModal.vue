@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { CheckCircle2, ExternalLink, KeyRound, RefreshCw, RotateCcw, Terminal } from "lucide-vue-next";
+import {
+  AlertCircle, ArrowRight, CheckCircle2, ChevronDown, Clock3, ExternalLink, Info, KeyRound,
+  LoaderCircle, RefreshCw, RotateCcw, ShieldCheck, Terminal, UserRound
+} from "lucide-vue-next";
 import { apiFetch, ApiError } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -513,60 +516,74 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <ModalDialog :open="open" title="Colab CLI 原生授权" :busy="closeLocked" size="md" @update:open="changeOpen">
-    <template #icon><KeyRound class="h-4 w-4 text-sky-600" aria-hidden="true" /></template>
+  <ModalDialog :open="open" title="Colab CLI 原生授权" :busy="closeLocked" width-class="max-w-xl" @update:open="changeOpen">
+    <template #icon><span class="auth-mark"><KeyRound :size="18" aria-hidden="true" /></span></template>
 
-    <form id="colab-cli-account" class="space-y-4 text-xs" @submit.prevent="submit">
-      <div class="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2.5 leading-relaxed text-nexus-text">
-        <p class="font-medium text-sky-600 dark:text-sky-400">全程网页内完成 · 无需开服务器终端 · 不受测试名单限制</p>
-        <p class="mt-0.5 text-nexus-muted">
-          使用谷歌官方云端命令行客户端独立隔离授权，支持任意谷歌账号绑定与官方算力余额自动同步。
-        </p>
-      </div>
-
+    <form id="colab-cli-account" class="auth-body space-y-4" @submit.prevent="submit">
       <template v-if="!environment">
-        <label class="block space-y-1.5">
-          <span class="font-medium text-nexus-text">账号别名</span>
+        <div class="auth-note">
+          <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-nexus-accent" aria-hidden="true" />
+          <div>
+            <p class="font-semibold text-nexus-accent">在浏览器内完成授权</p>
+            <p class="mt-1">
+              每个账号使用独立的 Colab CLI 环境。绑定后会自动同步余额和在线显卡。
+            </p>
+          </div>
+        </div>
+        <div>
+          <label for="cli-account-alias" class="auth-label">
+            <UserRound aria-hidden="true" />账号别名
+          </label>
           <input
+            id="cli-account-alias"
             v-model="alias"
             type="text"
             class="nexus-input"
-            placeholder="例如 A5（方便在账号池中区分不同账号）"
+            placeholder="例如 A5 或视频专用"
+            aria-describedby="cli-account-help"
             maxlength="60"
             required
             :disabled="busy"
           />
-        </label>
-        <p class="leading-relaxed text-nexus-muted">
-          点击下方按钮后，系统将在服务器后台创建独立隔离目录并直接返回谷歌官方授权链接。
-        </p>
+          <p id="cli-account-help" class="mt-2 leading-relaxed text-nexus-muted">
+            获取链接后，在谷歌页面选择账号，再回来粘贴授权码。
+          </p>
+        </div>
       </template>
 
       <template v-else>
         <!-- 当前环境摘要栏 -->
-        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated px-3 py-2">
-          <div class="space-y-0.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/60 px-3 py-2.5">
+          <div class="min-w-0 flex-[1_1_13rem] space-y-1.5">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="font-semibold text-nexus-text">正在绑定：{{ alias }}</span>
+              <span class="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-nexus-text">
+                <UserRound class="h-4 w-4 shrink-0 text-nexus-accent" aria-hidden="true" />
+                正在绑定：{{ alias }}
+              </span>
               <span
                 v-if="safeAuthUrl"
-                class="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
+                class="inline-flex items-center gap-1 rounded-full border border-emerald-500/20 bg-emerald-500/5 px-2 py-0.5 font-medium text-[color:var(--nexus-positive)]"
               >
-                <CheckCircle2 class="h-3 w-3" aria-hidden="true" />
+                <CheckCircle2 class="h-3.5 w-3.5" aria-hidden="true" />
                 官方授权链接已就绪
               </span>
               <span
                 v-else
-                class="inline-flex items-center rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400"
+                class="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 font-medium text-amber-800 dark:text-amber-300"
               >
+                <LoaderCircle v-if="waitingForLink || restarting" class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                <Clock3 v-else class="h-3.5 w-3.5" aria-hidden="true" />
                 等待生成授权链接
               </span>
             </div>
-            <p class="text-[11px] text-nexus-muted">环境有效至 {{ formatDateTime(environment.expires_at) }}</p>
+            <p class="flex items-center gap-1.5 tabular-nums text-nexus-muted">
+              <Clock3 class="h-4 w-4 shrink-0" aria-hidden="true" />
+              环境有效至 {{ formatDateTime(environment.expires_at) }}
+            </p>
           </div>
           <button
             type="button"
-            class="nexus-btn-secondary px-2.5 py-1 text-[11px]"
+            class="nexus-btn-secondary px-2.5 py-1"
             :disabled="busy || restarting"
             @click="releaseWebLogin('reset')"
           >
@@ -576,23 +593,22 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 步骤 1：打开谷歌官方授权页 -->
-        <div class="space-y-2.5 rounded-xl border border-nexus-border bg-nexus-surface p-3">
-          <div class="flex items-center gap-2">
-            <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-sky-500/15 font-semibold text-sky-600 dark:text-sky-400">1</span>
-            <span class="font-semibold text-nexus-text">打开谷歌官方授权页并同意授权</span>
-          </div>
+        <div class="cli-step space-y-2.5">
+          <h4 class="text-sm font-semibold text-nexus-text">
+            <span class="cli-number">1</span>打开谷歌官方授权页并同意授权
+          </h4>
 
-          <div v-if="safeAuthUrl" class="flex flex-wrap items-center gap-2">
+          <div v-if="safeAuthUrl" class="cli-links flex flex-wrap items-center gap-2">
             <a
               :href="safeAuthUrl"
               target="_blank"
               rel="noopener noreferrer"
-              class="nexus-btn-primary inline-flex items-center gap-1.5 py-1.5"
+              class="nexus-btn-primary"
             >
               <ExternalLink class="h-3.5 w-3.5" aria-hidden="true" />
               打开谷歌官方授权页
             </a>
-            <CopyButton :text="safeAuthUrl" label="复制授权链接" size="xs" />
+            <CopyButton :text="safeAuthUrl" label="复制授权链接" toast-target="授权链接" class="auth-copy" />
             <button
               type="button"
               class="nexus-btn-secondary py-1.5"
@@ -620,12 +636,12 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 步骤 2：粘回一次性授权码 -->
-        <div class="space-y-2 rounded-xl border border-nexus-border bg-nexus-surface p-3">
-          <div class="flex items-center gap-2">
-            <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-indigo-500/15 font-semibold text-indigo-600 dark:text-indigo-400">2</span>
-            <span class="font-semibold text-nexus-text">粘贴页面给出的一次性授权码</span>
-          </div>
+        <div class="cli-step space-y-2.5" :class="{ 'cli-waiting': !safeAuthUrl }">
+          <label for="cli-auth-code" class="block text-sm font-semibold text-nexus-text">
+            <span class="cli-number" aria-hidden="true">2</span>粘贴页面给出的一次性授权码
+          </label>
           <input
+            id="cli-auth-code"
             v-model="authCode"
             type="text"
             class="nexus-input font-mono"
@@ -643,12 +659,13 @@ onBeforeUnmount(() => {
         <!-- 折叠备用：服务器管理员终端命令行登录 -->
         <details
           :open="showTerminalFallback"
-          class="rounded-xl border border-nexus-border/80 bg-nexus-elevated/60 p-3"
+          class="auth-advanced"
           @toggle="showTerminalFallback = ($event.target as HTMLDetailsElement).open"
         >
-          <summary class="flex cursor-pointer select-none items-center gap-1.5 font-medium text-nexus-muted hover:text-nexus-text">
-            <Terminal class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            高级选项：改用服务器终端命令行登录（备用）
+          <summary>
+            <Terminal class="h-4 w-4 text-nexus-accent" aria-hidden="true" />
+            <span>高级选项：改用服务器终端命令行登录（备用）</span>
+            <ChevronDown class="h-4 w-4" aria-hidden="true" />
           </summary>
           <div class="mt-2.5 space-y-2.5 border-t border-nexus-border/70 pt-2.5">
             <p class="leading-relaxed text-nexus-muted">
@@ -657,11 +674,11 @@ onBeforeUnmount(() => {
             <div class="space-y-2 rounded-lg border border-nexus-border bg-nexus-surface p-2.5">
               <code class="block select-all break-all font-mono leading-relaxed">{{ environment.terminal_command }}</code>
               <div class="flex flex-wrap items-center gap-2">
-                <CopyButton :text="environment.terminal_command" label="复制命令" size="xs" />
+                <CopyButton :text="environment.terminal_command" label="复制命令" toast-target="命令" class="auth-copy" />
                 <button
                   v-if="safeAuthUrl"
                   type="button"
-                  class="nexus-btn-secondary py-1 text-[11px]"
+                  class="nexus-btn-secondary py-1"
                   :disabled="busy || restarting"
                   @click="releaseWebLogin('terminal')"
                 >
@@ -669,7 +686,7 @@ onBeforeUnmount(() => {
                 </button>
                 <button
                   type="button"
-                  class="nexus-btn-secondary py-1 text-[11px]"
+                  class="nexus-btn-secondary py-1"
                   :disabled="busy || restarting"
                   @click="handleManualComplete"
                 >
@@ -684,24 +701,55 @@ onBeforeUnmount(() => {
       <p
         v-if="feedback || statusError"
         role="status"
-        class="break-words rounded-lg border p-2.5 leading-relaxed"
+        class="flex items-start gap-2 rounded-xl border p-2.5 leading-relaxed"
         :class="
           feedbackTone === 'info' && !statusError
             ? 'border-sky-500/30 bg-sky-500/10 text-nexus-text'
             : 'border-amber-500/30 bg-amber-500/10 text-nexus-text'
         "
       >
-        {{ feedback || statusError }}
+        <Info v-if="feedbackTone === 'info' && !statusError" class="mt-0.5 h-4 w-4 shrink-0 text-nexus-accent" aria-hidden="true" />
+        <AlertCircle v-else class="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" aria-hidden="true" />
+        <span>{{ feedback || statusError }}</span>
       </p>
     </form>
 
     <template #footer>
-      <button type="button" class="nexus-btn-secondary" :disabled="closeLocked" @click="changeOpen(false)">
+      <button type="button" class="nexus-btn-secondary max-sm:flex-auto" :disabled="closeLocked" @click="changeOpen(false)">
         关闭
       </button>
-      <button type="submit" form="colab-cli-account" class="nexus-btn-primary" :disabled="primaryButtonDisabled">
+      <button type="submit" form="colab-cli-account" class="nexus-btn-primary max-sm:flex-auto" :disabled="primaryButtonDisabled">
+        <LoaderCircle v-if="busy || restarting" class="h-4 w-4 animate-spin" aria-hidden="true" />
+        <ShieldCheck v-else-if="safeAuthUrl" class="h-4 w-4" aria-hidden="true" />
         {{ primaryButtonLabel }}
+        <ArrowRight v-if="!safeAuthUrl && !busy && !restarting" class="h-4 w-4" aria-hidden="true" />
       </button>
     </template>
   </ModalDialog>
 </template>
+
+<style scoped src="./authDialog.css"></style>
+<style scoped>
+.cli-step { position: relative; padding-left: 2.125rem; }
+.cli-step:has(+ .cli-step)::before {
+  content: "";
+  position: absolute;
+  inset: 1.875rem auto -.5rem .75rem;
+  border-left: 1px solid var(--nexus-border-strong);
+}
+.cli-number {
+  @apply absolute left-0 top-0 grid h-6 w-6 place-items-center rounded-full bg-nexus-accent-soft font-display font-semibold text-nexus-accent;
+}
+.cli-step:focus-within .cli-number {
+  color: white;
+  background: var(--nexus-primary);
+}
+.cli-waiting .cli-number { color: var(--nexus-muted); background: var(--nexus-elevated); }
+.cli-links > * { flex-grow: 1; }
+@media (max-width: 540px) {
+  .cli-step { padding-left: 0; }
+  .cli-step::before { display: none; }
+  .cli-step > :first-child { min-height: 1.5rem; padding-left: 2rem; }
+  .cli-links > a { flex-basis: 100%; }
+}
+</style>

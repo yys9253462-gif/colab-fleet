@@ -2,6 +2,7 @@
 // 新建与编辑谷歌算力账号表单弹窗（禁用浏览器原生英文气泡，全中文行内校验标红与契约对齐）
 import { computed, reactive, watch } from "vue";
 import { useMutation } from "@tanstack/vue-query";
+import { LoaderCircle, LockKeyhole, Save, UserPen, UserPlus } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
@@ -179,53 +180,70 @@ function handleSubmit(): void {
   <ModalDialog
     :open="open"
     :title="isEdit ? '编辑算力账号' : '手动新建算力账号'"
-    :subtitle="isEdit ? '修改别名、档位、调度状态与专属出口代理' : '登记账号基础档案，后续可随时绑定官方开放授权凭据'"
-    size="md"
+    :subtitle="isEdit ? '管理账号信息、调度状态和代理' : '先填写账号信息，保存后可继续授权。'"
+    size="lg"
     :busy="saveMutation.isPending.value"
     @update:open="emit('update:open', $event)"
   >
-    <form id="account-form" class="space-y-3.5 text-xs" novalidate @submit.prevent="handleSubmit">
-      <div class="grid gap-3 sm:grid-cols-2">
-        <div>
-          <label for="acc-alias-input" class="mb-1 block font-medium text-nexus-muted">账号别名</label>
+    <template #icon>
+      <span class="grid h-8 w-8 place-items-center rounded-lg bg-nexus-accent-soft text-nexus-accent" aria-hidden="true">
+        <UserPen v-if="isEdit" class="h-[18px] w-[18px]" />
+        <UserPlus v-else class="h-[18px] w-[18px]" />
+      </span>
+    </template>
+    <form id="account-form" class="space-y-4 text-xs" novalidate @submit.prevent="handleSubmit">
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-[2fr_3fr]">
+        <div class="min-w-0">
+          <label for="acc-alias-input" class="field-label">账号别名</label>
           <input
             id="acc-alias-input"
             v-model="form.alias"
             type="text"
             maxlength="60"
+            aria-required="true"
+            :aria-invalid="Boolean(fieldErrors.alias)"
+            :aria-describedby="fieldErrors.alias ? 'acc-alias-error' : undefined"
             placeholder="例如：主力 Pro 账号 A1"
             class="nexus-input"
-            :class="fieldErrors.alias ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
             @input="fieldErrors.alias = ''"
             @blur="form.alias = form.alias.trim()"
           />
-          <p v-if="fieldErrors.alias" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+          <p v-if="fieldErrors.alias" id="acc-alias-error" role="alert" class="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
             {{ fieldErrors.alias }}
           </p>
         </div>
-        <div>
-          <label for="acc-email-input" class="mb-1 block font-medium text-nexus-muted">谷歌邮箱</label>
+        <div class="min-w-0">
+          <div class="field-label">
+            <label for="acc-email-input">谷歌邮箱</label>
+            <span v-if="editing?.cli_managed" class="inline-flex items-center gap-1 text-[11px] font-normal text-nexus-muted">
+              <LockKeyhole class="h-3 w-3" aria-hidden="true" />只读
+            </span>
+          </div>
           <input
             id="acc-email-input"
             v-model="form.email"
             type="email"
             :readonly="editing?.cli_managed"
+            aria-required="true"
+            :aria-invalid="Boolean(fieldErrors.email)"
+            :aria-describedby="fieldErrors.email ? 'acc-email-error' : undefined"
             placeholder="user@example.com"
             class="nexus-input"
-            :class="fieldErrors.email ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
+            :class="{ 'bg-nexus-elevated text-nexus-secondary': editing?.cli_managed }"
             @input="fieldErrors.email = ''"
             @blur="form.email = form.email.trim()"
           />
-          <p v-if="fieldErrors.email" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+          <p v-if="fieldErrors.email" id="acc-email-error" role="alert" class="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
             {{ fieldErrors.email }}
           </p>
         </div>
       </div>
 
-      <div class="grid gap-3 sm:grid-cols-3">
-        <div>
-          <label class="mb-1 block font-medium text-nexus-muted">{{ editing?.cli_managed ? "本地参考档位" : "订阅档位" }}</label>
+      <div class="account-options grid gap-3 rounded-xl border border-nexus-border bg-nexus-elevated/65 p-3 sm:grid-cols-3">
+        <div class="min-w-0">
+          <label for="acc-tier" class="field-label">{{ editing?.cli_managed ? "本地参考档位" : "订阅档位" }}</label>
           <select
+            id="acc-tier"
             v-model="form.tier"
             class="nexus-select"
           >
@@ -235,9 +253,10 @@ function handleSubmit(): void {
             <option value="enterprise">企业版</option>
           </select>
         </div>
-        <div>
-          <label class="mb-1 block font-medium text-nexus-muted">分工角色</label>
+        <div class="min-w-0">
+          <label for="acc-role" class="field-label">分工角色</label>
           <select
+            id="acc-role"
             v-model="form.role"
             class="nexus-select"
           >
@@ -246,26 +265,31 @@ function handleSubmit(): void {
             <option value="storage">纯存储号</option>
           </select>
         </div>
-        <div v-if="!isEdit">
-          <label class="mb-1 block font-medium text-nexus-muted">初始余额（计算单元）</label>
+        <div v-if="!isEdit" class="min-w-0">
+          <label for="acc-balance" class="field-label">初始余额（计算单元）</label>
           <input
+            id="acc-balance"
             v-model.number="form.cu_balance"
             type="number"
+            inputmode="decimal"
             min="0"
             step="0.5"
             class="nexus-input font-mono num-tabular"
-            :class="fieldErrors.cu_balance ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
+            :aria-invalid="Boolean(fieldErrors.cu_balance)"
+            :aria-describedby="fieldErrors.cu_balance ? 'acc-balance-error' : undefined"
             @input="fieldErrors.cu_balance = ''"
           />
-          <p v-if="fieldErrors.cu_balance" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+          <p v-if="fieldErrors.cu_balance" id="acc-balance-error" role="alert" class="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
             {{ fieldErrors.cu_balance }}
           </p>
         </div>
-        <div v-else>
-          <label class="mb-1 block font-medium text-nexus-muted">调度状态</label>
+        <div v-else class="min-w-0">
+          <label for="acc-status" class="field-label">调度状态</label>
           <select
+            id="acc-status"
             v-model="form.status"
             class="nexus-select"
+            :class="{ 'text-emerald-800 dark:text-emerald-300': form.status === 'active' }"
           >
             <option value="active">健康可用</option>
             <option value="paused">暂停调度</option>
@@ -276,35 +300,37 @@ function handleSubmit(): void {
       </div>
 
       <div>
-        <div class="mb-1 flex items-center justify-between gap-2">
-          <label class="block font-medium text-nexus-muted">
-            专属出口代理（可选{{ isEdit ? "，留空保持原配置" : "" }}）
+        <div class="field-label">
+          <label for="acc-proxy">专属出口代理<span class="font-normal text-nexus-muted">（可选{{ isEdit ? "，留空保持原配置" : "" }}）</span>
           </label>
           <label
             v-if="isEdit && editing?.proxy_url_masked"
-            class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-amber-600 dark:text-amber-300"
+            class="account-check inline-flex cursor-pointer items-center gap-2 text-[11px] text-amber-800 dark:text-amber-300"
           >
-            <input v-model="form.clear_proxy" type="checkbox" class="h-3.5 w-3.5 rounded accent-amber-600" />
+            <input v-model="form.clear_proxy" type="checkbox" class="h-4 w-4 rounded accent-amber-600" />
             <span>清空当前已存代理</span>
           </label>
         </div>
         <input
+          id="acc-proxy"
           v-model="form.proxy_url"
           type="text"
           :disabled="form.clear_proxy"
-          :placeholder="editing?.proxy_url_masked ? `当前已绑定 ${editing.proxy_url_masked}（输入新地址覆盖）` : 'socks5://127.0.0.1:7890 或 http://127.0.0.1:7890'"
+          :placeholder="editing?.proxy_url_masked ? `已绑定 ${editing.proxy_url_masked}` : 'socks5://127.0.0.1:7890'"
           class="nexus-input font-mono disabled:opacity-50"
-          :class="fieldErrors.proxy_url ? 'border-rose-500/70 focus:border-rose-500' : ''"
+          :aria-invalid="Boolean(fieldErrors.proxy_url)"
+          :aria-describedby="fieldErrors.proxy_url ? 'acc-proxy-error' : undefined"
           @input="fieldErrors.proxy_url = ''"
         />
-        <p v-if="fieldErrors.proxy_url" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
+        <p v-if="fieldErrors.proxy_url" id="acc-proxy-error" role="alert" class="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
           {{ fieldErrors.proxy_url }}
         </p>
       </div>
 
       <div>
-        <label class="mb-1 block font-medium text-nexus-muted">备注说明</label>
+        <label for="acc-note" class="field-label">备注说明</label>
         <input
+          id="acc-note"
           v-model="form.note"
           type="text"
           placeholder="例如：主用于高显存模型推理"
@@ -312,7 +338,7 @@ function handleSubmit(): void {
         />
       </div>
 
-      <label v-if="isEdit && editing?.status === 'cooldown'" class="flex cursor-pointer items-center gap-2 pt-1">
+      <label v-if="isEdit && editing?.status === 'cooldown'" class="account-check flex cursor-pointer items-center gap-2">
         <input v-model="form.clear_cooldown" type="checkbox" class="h-4 w-4 rounded accent-sky-600" />
         <span>同时清除当前限流冷却倒计时</span>
       </label>
@@ -321,7 +347,7 @@ function handleSubmit(): void {
     <template #footer>
       <button
         type="button"
-        class="nexus-btn-secondary px-4 py-2"
+        class="nexus-btn-secondary flex-1 px-4 py-2 sm:flex-none"
         @click="emit('update:open', false)"
       >
         取消
@@ -330,10 +356,34 @@ function handleSubmit(): void {
         type="submit"
         form="account-form"
         :disabled="saveMutation.isPending.value"
-        class="nexus-btn-primary px-4 py-2"
+        class="nexus-btn-primary flex-[2] px-4 py-2 sm:flex-none"
       >
+        <LoaderCircle v-if="saveMutation.isPending.value" class="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
+        <Save v-else class="h-4 w-4" aria-hidden="true" />
         {{ saveMutation.isPending.value ? "保存中..." : "保存账号" }}
       </button>
     </template>
   </ModalDialog>
 </template>
+
+<style scoped>
+.field-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 8px;
+  margin-bottom: 6px;
+  color: var(--nexus-secondary);
+  font-weight: 600;
+}
+.account-options option { color: var(--nexus-text); background: var(--nexus-surface); }
+@media (min-width: 360px) and (max-width: 639px) {
+  .account-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .account-options > :last-child { grid-column: 1 / -1; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .account-check { min-height: 44px; }
+  .nexus-input, .nexus-select { font-size: max(16px, var(--nexus-label-size)); }
+}
+</style>

@@ -10,6 +10,7 @@ export interface ToastAction {
 
 export interface ToastMessage {
   id: string;
+  fromDialog?: boolean;
   type: "success" | "error" | "info";
   title: string;
   detail?: string;
@@ -351,7 +352,7 @@ export const useUiStore = defineStore("ui", () => {
   ) {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     // 同屏严格限制最多 2 条吐司，避免连续点击遮挡卡片操作区，同时回收被顶掉吐司的定时器
-    const next = [...toasts.value, { id, type, title, detail, action }];
+    const next = [...toasts.value, { id, type, title, detail, action, fromDialog: hasTopModalOpen.value }];
     if (next.length > 2) {
       for (const dropped of next.slice(0, next.length - 2)) {
         clearToastTimer(dropped.id);

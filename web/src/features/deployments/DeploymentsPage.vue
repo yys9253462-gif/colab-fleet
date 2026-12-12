@@ -4,15 +4,14 @@ import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { Activity, ChevronLeft, ChevronRight, KeyRound, Link2, RefreshCw, Rocket, Search, Trash2, X } from "lucide-vue-next";
+import { Activity, ChevronLeft, ChevronRight, Layers, RefreshCw, Rocket, Search, Trash2, X } from "lucide-vue-next";
 import { apiFetch, resolveApiUrl } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { deploymentAudioProtocol, playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
-import MetricCard from "@/shared/components/MetricCard.vue";
-import CopyButton from "@/shared/components/CopyButton.vue";
+import DeploymentOverview from "./DeploymentOverview.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
@@ -630,7 +629,7 @@ function refreshAll(): void {
     :retrying="depsQuery.isFetching.value"
     @retry="depsQuery.refetch()"
   />
-  <div v-if="depsQuery.data.value || !depsQuery.isError.value" class="space-y-4">
+  <div v-if="depsQuery.data.value || !depsQuery.isError.value" class="deployment-page">
     <QueryErrorBanner
       v-if="nodesQuery.isError.value"
       title="承载显卡信息加载失败"
@@ -645,109 +644,45 @@ function refreshAll(): void {
       :retrying="accountsQuery.isFetching.value"
       @retry="accountsQuery.refetch()"
     />
-    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-      <div class="relative min-w-0 w-full sm:max-w-md sm:flex-1">
-        <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
-        <input
-          ref="searchInputRef"
-          v-model="searchQuery"
-          type="text"
-          placeholder="搜索模型名或承载显卡（按 / 聚焦）..."
-          aria-label="搜索模型名或承载显卡"
-          class="nexus-input min-h-11 pl-9 pr-9 sm:min-h-9"
-          @keydown.escape="handleSearchEscape"
-        />
-        <button
-          v-if="searchQuery"
-          type="button"
-          aria-label="清空搜索"
-          class="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center sm:h-8 sm:w-8 text-nexus-muted hover:text-nexus-text"
-          @click="searchQuery = ''"
-        >
-          <X class="h-3.5 w-3.5" />
-        </button>
-      </div>
-      <div class="deployment-tools flex w-full flex-wrap items-center justify-between gap-1.5 sm:w-auto sm:justify-end sm:gap-2">
-        <div class="flex items-center gap-1.5">
-          <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="refreshAll">
-            <RefreshCw class="h-3.5 w-3.5" :class="depsQuery.isFetching.value ? 'animate-spin' : ''" />
-            刷新
-          </button>
-          <button
-            type="button"
-            :disabled="probingAll || activeDeployments.length === 0"
-            class="nexus-btn-secondary min-h-11 sm:min-h-9"
-            @click="void probeAllActive(false)"
-          >
-            <Activity class="h-3.5 w-3.5 text-emerald-500" />
-            {{ probingAll ? "探活中..." : "全量探活" }}
-          </button>
+    <header class="deployment-header">
+      <div class="deployment-intro">
+        <span class="intro-symbol"><Layers class="size-6" aria-hidden="true" /></span>
+        <div>
+          <h2 class="text-lg font-semibold text-nexus-text">管理模型服务</h2>
+          <p class="mt-0.5 text-xs text-nexus-muted">查看部署进度、检查服务状态和调整推理参数。</p>
         </div>
-        <button type="button" class="nexus-btn-primary min-h-11 sm:min-h-9" @click="void router.push('/recipes')">
-          <Rocket class="h-3.5 w-3.5" />
+      </div>
+      <div class="deployment-tools" role="group" aria-label="模型操作">
+        <button type="button" class="nexus-btn-secondary" :aria-busy="depsQuery.isFetching.value" @click="refreshAll">
+          <RefreshCw aria-hidden="true" :class="{ 'motion-safe:animate-spin': depsQuery.isFetching.value }" />
+          刷新
+        </button>
+        <button
+          type="button"
+          :disabled="probingAll || activeDeployments.length === 0"
+          :aria-busy="probingAll"
+          class="nexus-btn-secondary"
+          @click="void probeAllActive(false)"
+        >
+          <Activity aria-hidden="true" class="pulse-icon" />
+          {{ probingAll ? "探活中..." : "全量探活" }}
+        </button>
+        <button type="button" class="nexus-btn-primary" @click="void router.push('/recipes')">
+          <Rocket aria-hidden="true" />
           部署新模型
         </button>
       </div>
-    </div>
+    </header>
 
-    <!-- 移动端紧凑汇总条（大幅释放首屏空间，让首张运行中模型卡直接入屏） -->
-    <div class="mobile-deployment-stats nexus-card space-y-2 rounded-2xl p-3 text-xs md:hidden">
-      <div class="grid grid-cols-3 divide-x divide-nexus-border text-center">
-        <div class="px-1 py-1">
-          <div class="text-xs text-nexus-muted">在线模型</div>
-          <div class="num-tabular mt-1 text-lg font-semibold text-nexus-text">{{ activeDeployments.length }}</div>
-        </div>
-        <div class="px-1 py-1">
-          <div class="text-xs text-nexus-muted">在线 / 空闲</div>
-          <div class="num-tabular mt-1 text-lg font-semibold text-nexus-text tabular-nums">{{ onlineNodes.length }}/{{ idleOnlineCount }}</div>
-        </div>
-        <div class="px-1 py-1">
-          <div class="text-xs text-nexus-muted">专属密钥</div>
-          <div class="num-tabular mt-1 text-lg font-semibold text-nexus-text">
-            {{ activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length }}/{{ activeDeployments.length }}
-          </div>
-        </div>
-      </div>
-      <div class="flex items-center justify-between gap-2 border-t border-nexus-border px-2 pt-2">
-        <div class="flex min-w-0 items-center gap-1.5">
-          <Link2 class="h-3.5 w-3.5 shrink-0 text-sky-500" />
-          <span class="truncate font-mono text-[11px] font-medium text-nexus-text">{{ defaultGatewayBaseUrl }}</span>
-        </div>
-        <CopyButton :text="defaultGatewayBaseUrl" toast-target="统一网关基址" size="xs" />
-      </div>
-    </div>
-
-    <!-- 平板与桌面三联指标卡 -->
-    <div class="hidden gap-4 md:grid md:grid-cols-[1fr_1fr_1.4fr]">
-      <MetricCard
-        label="在线模型服务"
-        :value="activeDeployments.length"
-        :subtitle="`当前在线显卡 ${onlineNodes.length} 张 · 空闲 ${idleOnlineCount} 张`"
-        tone="emerald"
-      >
-        <template #icon><Activity class="h-4 w-4" /></template>
-      </MetricCard>
-
-      <div class="nexus-card flex min-w-0 flex-col justify-between p-5 md:order-last">
-        <div class="flex items-center justify-between text-xs text-nexus-muted">
-          <span class="inline-flex items-center gap-1.5"><Link2 class="h-3.5 w-3.5 text-nexus-accent" />统一网关基址</span>
-          <CopyButton :text="defaultGatewayBaseUrl" toast-target="统一网关基址" size="xs" />
-        </div>
-        <div class="mt-2 break-all rounded-lg border border-nexus-border bg-nexus-bg px-2.5 py-2 font-mono text-xs font-medium text-nexus-text" :title="defaultGatewayBaseUrl">
-          {{ defaultGatewayBaseUrl }}
-        </div>
-        <div class="mt-1.5 text-xs text-nexus-muted">兼容 OpenAI、Cherry Studio、ChatBox 和 Cursor</div>
-      </div>
-
-      <MetricCard
-        label="专属密钥覆盖"
-        :value="`${activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length} / ${activeDeployments.length}`"
-        subtitle="下线停服后自动吊销专属密钥"
-        tone="amber"
-      >
-        <template #icon><KeyRound class="h-4 w-4" /></template>
-      </MetricCard>
-    </div>
+    <DeploymentOverview
+      :active-count="activeDeployments.length"
+      :covered-count="activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length"
+      :online-count="onlineNodes.length"
+      :idle-count="idleOnlineCount"
+      :gateway-url="defaultGatewayBaseUrl"
+      :loading="depsQuery.isLoading.value"
+      :nodes-loading="nodesQuery.isLoading.value"
+    />
 
     <OnlineNodesBanner
       :items="mergedNodeItems"
@@ -759,8 +694,31 @@ function refreshAll(): void {
       @open-workbench="(n) => void router.push({ path: '/workbench', query: { nodeId: n.id } })"
     />
 
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border text-xs">
-      <div role="group" aria-label="部署状态" class="inline-flex w-full max-w-full items-center justify-between gap-2 overflow-x-auto sm:w-auto sm:flex-wrap sm:gap-6">
+    <div class="nexus-card deployment-toolbar">
+      <div class="deployment-search relative min-w-0">
+        <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
+        <input
+          ref="searchInputRef"
+          v-model="searchQuery"
+          type="text"
+          placeholder="搜索模型名或显卡"
+          aria-label="搜索模型名或承载显卡"
+          class="nexus-input pl-9 pr-11"
+          @keydown.escape="handleSearchEscape"
+        />
+        <button
+          v-if="searchQuery"
+          type="button"
+          aria-label="清空搜索"
+          class="absolute right-0 top-1/2 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-nexus-muted hover:text-nexus-text"
+          @click="searchQuery = ''"
+        >
+          <X class="h-3.5 w-3.5" />
+        </button>
+        <kbd v-else aria-hidden="true" class="search-key">/</kbd>
+      </div>
+
+      <div role="group" aria-label="部署状态" class="deployment-filters">
         <button
           v-for="tab in [
             { k: 'active', l: '运行中', c: totalRunningCount, danger: false },
@@ -771,34 +729,33 @@ function refreshAll(): void {
           :key="tab.k"
           type="button"
           :aria-pressed="statusFilter === tab.k"
-          class="min-h-11 shrink-0 whitespace-nowrap border-b-2 px-1 font-medium focus-visible:-outline-offset-2 sm:text-sm"
-          :class="[
-            statusFilter === tab.k ? 'border-nexus-accent text-nexus-accent' : 'border-transparent text-nexus-muted hover:text-nexus-text',
-            { 'text-rose-700 dark:text-rose-300': tab.danger }
-          ]"
+          :class="{ failed: tab.danger }"
           @click="statusFilter = tab.k as 'active' | 'failed' | 'ended' | 'all'"
         >
-          {{ tab.l }} <span class="nexus-display ml-1 inline-block min-w-5 rounded-md bg-nexus-elevated px-1 text-xs">{{ tab.c }}</span>
+          {{ tab.l }} <span class="num-tabular">{{ tab.c }}</span>
         </button>
       </div>
 
       <button
         v-if="endedDeployments.length > 0"
-        type="button" class="nexus-btn-secondary text-nexus-muted hover:text-amber-700 dark:hover:text-amber-300"
+        type="button"
+        aria-label="清理历史"
+        title="清理 30 天前已停服或失败的部署记录"
+        class="nexus-btn-secondary prune-history"
         @click="pruneOpen = true"
       >
-        <Trash2 class="h-3.5 w-3.5" />清理历史
+        <Trash2 class="size-4" aria-hidden="true" /><span>清理历史</span>
       </button>
     </div>
 
     <!-- 首屏 1:1 等高加载骨架屏（对齐真实部署卡高度与底部操作栏，消灭冷启 CLS 跳动） -->
     <div v-if="depsQuery.isLoading.value && deployments.length === 0" class="space-y-4">
-      <div v-for="i in 2" :key="i" class="nexus-card flex min-h-[280px] flex-col justify-between space-y-3.5 rounded-2xl p-5">
+      <div v-for="i in 2" :key="i" class="nexus-card flex min-h-[280px] min-w-0 flex-col justify-between space-y-3.5 rounded-2xl p-5">
         <div class="space-y-3">
           <div class="flex items-center justify-between gap-3">
-            <div class="space-y-2">
-              <div class="nexus-skeleton h-5 w-64 rounded-lg" />
-              <div class="nexus-skeleton h-3.5 w-48 rounded-md" />
+            <div class="min-w-0 space-y-2">
+              <div class="nexus-skeleton h-5 w-64 max-w-full rounded-lg" />
+              <div class="nexus-skeleton h-3.5 w-48 max-w-full rounded-md" />
             </div>
             <div class="nexus-skeleton h-8 w-28 rounded-xl" />
           </div>
@@ -810,7 +767,7 @@ function refreshAll(): void {
           </div>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2 border-t border-nexus-border pt-3">
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <div class="nexus-skeleton h-8 w-24 rounded-xl" />
             <div class="nexus-skeleton h-8 w-24 rounded-xl" />
             <div class="nexus-skeleton h-8 w-20 rounded-xl" />
@@ -868,16 +825,18 @@ function refreshAll(): void {
       <!-- 超过 12 条部署记录时启用分页条，防百条历史部署拖爆 DOM 节点与首开掉帧 -->
       <div
         v-if="totalPages > 1"
-        class="nexus-card flex flex-wrap items-center justify-between gap-2 rounded-xl px-4 py-2.5 text-xs"
+        class="nexus-card deployment-pagination"
+        role="navigation"
+        aria-label="模型列表分页"
       >
-        <span class="font-mono text-nexus-muted tabular-nums">
+        <span class="text-nexus-secondary tabular-nums" aria-live="polite">
           第 {{ safeCurrentPage }} / {{ totalPages }} 页 · 共 {{ filteredDeployments.length }} 条匹配记录
         </span>
         <div class="flex items-center gap-1.5">
           <button
             type="button"
             :disabled="safeCurrentPage <= 1"
-            class="nexus-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-45"
+            class="nexus-btn-secondary"
             @click="currentPage = Math.max(1, safeCurrentPage - 1)"
           >
             <ChevronLeft class="h-3.5 w-3.5" />
@@ -886,7 +845,7 @@ function refreshAll(): void {
           <button
             type="button"
             :disabled="safeCurrentPage >= totalPages"
-            class="nexus-btn-secondary px-2.5 py-1 text-[11px] disabled:opacity-45"
+            class="nexus-btn-secondary"
             @click="currentPage = Math.min(totalPages, safeCurrentPage + 1)"
           >
             下一页
@@ -963,11 +922,133 @@ function refreshAll(): void {
 </template>
 
 <style scoped>
-[aria-label="部署状态"] button[aria-pressed="true"] { font-weight: 650; }
-[aria-label="部署状态"] button[aria-pressed="true"] span { background: var(--nexus-accent-soft); }
-.mobile-deployment-stats .num-tabular { font-family: var(--nexus-display); }
-@media (max-width: 639px) {
-  .deployment-tools > div { display: contents; }
-  .deployment-tools button { flex: 1 1 auto; padding-inline: .4rem; }
+.deployment-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nexus-section-gap);
+  container: deployments / inline-size;
+}
+.deployment-header, .deployment-intro, .deployment-tools,
+.deployment-toolbar, .deployment-pagination {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  min-width: 0;
+}
+.deployment-header, .deployment-pagination { flex-wrap: wrap; justify-content: space-between; }
+.deployment-intro { flex: 1 1 20rem; }
+.intro-symbol {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.875rem;
+  height: 2.875rem;
+  border-radius: 14px;
+  color: var(--nexus-accent);
+  border: 1px solid rgb(var(--nexus-accent-rgb) / .16);
+  background: linear-gradient(135deg, var(--nexus-surface), var(--nexus-accent-soft));
+  box-shadow: var(--nexus-shadow-card);
+}
+.deployment-tools { gap: .5rem; flex-wrap: wrap; }
+.deployment-tools button { min-height: max(2.25rem, var(--nexus-control-size)); }
+.deployment-tools svg { width: 1rem; height: 1rem; }
+.deployment-tools .pulse-icon { color: var(--nexus-positive); }
+.deployment-tools .nexus-btn-primary { box-shadow: var(--nexus-shadow-glow); }
+.deployment-toolbar {
+  flex-wrap: wrap;
+  gap: .625rem 1rem;
+  padding: .75rem;
+}
+.deployment-search { flex: 1 1 15rem; }
+.deployment-search input {
+  background: var(--nexus-bg);
+  min-height: max(2.5rem, var(--nexus-control-size));
+}
+.deployment-search input:focus { background: var(--nexus-surface); }
+.search-key {
+  position: absolute;
+  right: .625rem;
+  top: 50%;
+  transform: translateY(-50%);
+  text-align: center;
+  width: 1.375rem;
+  border: 1px solid var(--nexus-border-strong);
+  border-radius: .375rem;
+  background: var(--nexus-surface);
+  color: var(--nexus-muted);
+  font-size: var(--nexus-label-size);
+  line-height: 1.5;
+  pointer-events: none;
+}
+.deployment-filters {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: .25rem;
+}
+.deployment-filters button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: max(2.5rem, var(--nexus-control-size));
+  padding: .375rem .75rem;
+  gap: .375rem;
+  border-radius: var(--nexus-control-radius);
+  color: var(--nexus-secondary);
+  font-size: var(--nexus-label-size);
+  font-weight: 550;
+  line-height: 1.4;
+  transition: background-color var(--nexus-speed), color var(--nexus-speed);
+}
+.deployment-filters .num-tabular {
+  min-width: 1.375rem;
+  padding: .25rem .3rem;
+  color: var(--nexus-muted);
+  background: var(--nexus-elevated);
+  border-radius: .45rem;
+  font: 600 calc(.75rem * var(--nexus-font-scale))/1.15 var(--nexus-display);
+  overflow-wrap: anywhere;
+}
+.deployment-filters .failed[aria-pressed="false"] .num-tabular {
+  @apply bg-rose-500/10 text-rose-700 dark:text-rose-300;
+}
+.deployment-filters button[aria-pressed="true"] {
+  background: var(--nexus-accent-soft);
+  color: var(--nexus-accent);
+  font-weight: 650;
+}
+.deployment-filters [aria-pressed="true"] .num-tabular { background: var(--nexus-primary); color: white; }
+@media (hover: hover) {
+  .deployment-filters button[aria-pressed="false"]:hover { background: var(--nexus-elevated); color: var(--nexus-text); }
+  .deployment-toolbar .prune-history:hover:enabled {
+    @apply border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300;
+  }
+}
+.deployment-pagination { padding: .75rem 1rem; font-size: var(--nexus-label-size); }
+@container deployments (max-width: 56rem) {
+  .deployment-filters { order: 3; width: 100%; }
+  .deployment-filters button { flex: 1; padding-inline: .25rem; }
+}
+@container deployments (max-width: 44rem) {
+  .deployment-intro { display: none; }
+  .deployment-tools { width: 100%; }
+  .deployment-tools button { flex: 1 1 auto; min-height: 2.75rem; padding-inline: .25rem; gap: .25rem; }
+}
+@container deployments (max-width: 32rem) {
+  .deployment-toolbar { padding: .625rem; gap: .5rem; }
+  .deployment-search { flex-basis: 10rem; }
+  .prune-history { width: 2.75rem; min-height: 2.75rem; }
+  .prune-history span, .search-key { display: none; }
+  .deployment-filters button { flex-direction: column; gap: .125rem; padding: .25rem 0; }
+  .deployment-filters .num-tabular { padding-block: .125rem; }
+  .deployment-pagination { justify-content: center; gap: .5rem; }
+  .deployment-pagination > div { width: 100%; }
+  .deployment-pagination button { flex: 1; }
+}
+@container deployments (max-width: 21rem) {
+  .deployment-tools svg { display: none; }
+  .deployment-search input:placeholder-shown { padding-right: .5rem; }
+  .deployment-tools { gap: .375rem; }
+  .deployment-tools button, .deployment-filters button { font-size: calc(.75rem * var(--nexus-font-scale)); }
 }
 </style>

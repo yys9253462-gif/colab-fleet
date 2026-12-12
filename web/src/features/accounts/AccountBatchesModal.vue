@@ -3,7 +3,7 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { AlertCircle, Clock3, Plus, Sparkles, Trash2, Zap } from "lucide-vue-next";
+import { AlertCircle, Clock3, LoaderCircle, Plus, Sparkles, Trash2, Zap } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
@@ -86,7 +86,7 @@ function requestDeleteBatch(batchId: string): void {
 }
 
 function focusGrantForm(): void {
-  grantedInputRef.value?.focus({ preventScroll: true });
+  grantedInputRef.value?.focus();
   grantedInputRef.value?.select();
 }
 
@@ -335,7 +335,7 @@ function urgencyMeta(item: CUBatchOut): {
     return {
       tone: "danger",
       label,
-      bar: "bg-gradient-to-r from-rose-500 to-pink-500",
+      bar: "bg-rose-500",
       dimmed: false
     };
   }
@@ -344,7 +344,7 @@ function urgencyMeta(item: CUBatchOut): {
     return {
       tone: "danger",
       label: `危急 · 剩 ${d} 天`,
-      bar: "bg-gradient-to-r from-rose-500 to-pink-500",
+      bar: "bg-rose-500",
       dimmed: false
     };
   }
@@ -352,7 +352,7 @@ function urgencyMeta(item: CUBatchOut): {
     return {
       tone: "warning",
       label: `临期 · 剩 ${d} 天`,
-      bar: "bg-gradient-to-r from-amber-500 to-orange-400",
+      bar: "bg-amber-500",
       dimmed: false
     };
   }
@@ -360,14 +360,14 @@ function urgencyMeta(item: CUBatchOut): {
     return {
       tone: "info",
       label: `关注 · 剩 ${d} 天`,
-      bar: "bg-gradient-to-r from-sky-500 to-indigo-500",
+      bar: "bg-nexus-accent",
       dimmed: false
     };
   }
   return {
     tone: "success",
     label: `充裕 · 剩 ${d} 天`,
-    bar: "bg-gradient-to-r from-emerald-500 to-teal-400",
+    bar: "bg-emerald-500",
     dimmed: false
   };
 }
@@ -395,14 +395,14 @@ function goConsumeInRacer(): void {
   <ModalDialog
     :open="open"
     :title="`90 天算力批次 · ${account?.alias || ''}`"
-    subtitle="按先进先出追踪每笔额度剩余天数与四级紧急度，支持一键删除误录批次或直达抢卡消纳"
+    subtitle="查看每笔余额和到期时间，优先使用最早入账的额度。"
     size="lg"
     :busy="addBatchMutation.isPending.value || deletingBatchIds.size > 0 || cleanExpiredMutation.isPending.value"
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <div class="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/12 text-amber-600 dark:text-amber-400">
-        <Clock3 class="h-4 w-4" />
+      <div class="grid h-8 w-8 place-items-center rounded-lg bg-nexus-accent-soft text-nexus-accent" aria-hidden="true">
+        <Clock3 class="h-[18px] w-[18px]" />
       </div>
     </template>
 
@@ -415,125 +415,117 @@ function goConsumeInRacer(): void {
       @retry="batchesQuery.refetch()"
     />
 
-    <!-- 顶部 3 格汇总（不折行防挤压布局） -->
-    <div v-if="summary" class="mb-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
-      <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
-        <div class="text-nexus-muted">{{ account?.cu_balance_reported === false ? "本地批次余额" : "当前活跃余额" }}</div>
-        <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold num-tabular">
-          {{ formatBatchAmount(displayTotals.active) }} 计算单元
-        </div>
+    <dl v-if="summary" class="batch-summary mb-4 grid rounded-xl border border-nexus-border text-xs num-tabular sm:grid-cols-3">
+      <div>
+        <dt>{{ account?.cu_balance_reported === false ? "本地批次余额" : "当前活跃余额" }}</dt>
+        <dd class="text-emerald-800 dark:text-emerald-300">
+          <strong>{{ formatBatchAmount(displayTotals.active) }}</strong> <span>计算单元</span>
+        </dd>
       </div>
-
-      <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
-        <div class="flex items-center justify-between gap-2">
-          <span class="whitespace-nowrap text-nexus-muted">14 天内临期</span>
+      <div>
+        <dt>
+          <span>14 天内临期</span>
           <button
             v-if="displayTotals.expiring > 0 && account?.role !== 'storage'"
             type="button"
-            class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-300"
+            class="batch-action inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 font-medium text-amber-800 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-300"
             :disabled="Boolean(account?.active_gpu_count)"
             @click="goConsumeInRacer"
           >
-            <Zap class="h-3 w-3 shrink-0" />
+            <Zap class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             {{ account?.active_gpu_count ? "已有显卡" : "去消纳" }}
           </button>
-        </div>
-        <div class="mt-1.5 whitespace-nowrap font-mono text-base font-semibold text-amber-600 dark:text-amber-400 num-tabular">
-          {{ formatBatchAmount(displayTotals.expiring) }} 计算单元
-        </div>
+        </dt>
+        <dd :class="{ 'text-amber-800 dark:text-amber-300': displayTotals.expiring > 0 }">
+          <strong>{{ formatBatchAmount(displayTotals.expiring) }}</strong> <span>计算单元</span>
+        </dd>
       </div>
-
-      <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
-        <div class="flex items-center justify-between gap-2">
-          <span class="whitespace-nowrap text-nexus-muted">有效批次数</span>
-          <span
-            v-if="inactiveBatchCount > 0"
-            class="whitespace-nowrap rounded-md bg-nexus-surface px-1.5 py-0.5 text-[10px] text-nexus-muted num-tabular"
-          >
+      <div>
+        <dt>
+          <span>有效批次数</span>
+          <span v-if="inactiveBatchCount > 0" class="rounded-md bg-nexus-elevated px-1.5 py-0.5">
             可清理 {{ inactiveBatchCount }} 笔
           </span>
-        </div>
-        <div class="mt-1.5 flex items-baseline gap-1.5 whitespace-nowrap font-mono text-base font-semibold num-tabular">
-          <span>{{ activeBatchCount }} 笔</span>
-          <span v-if="batches.length > activeBatchCount" class="text-[11px] font-normal text-nexus-muted">
-            / 共 {{ batches.length }} 笔
-          </span>
-        </div>
+        </dt>
+        <dd>
+          <span><strong>{{ activeBatchCount }}</strong> 笔</span>
+          <span v-if="batches.length > activeBatchCount" class="ml-1 text-nexus-muted">/ 共 {{ batches.length }} 笔</span>
+        </dd>
       </div>
-    </div>
+    </dl>
 
-    <!-- 补录批次表单（两行舒展栅格：彻底杜绝字段标题与 30/60/90 天芯片折行错位） -->
     <form
       v-if="summary"
-      class="mb-4 space-y-2.5 rounded-xl border border-nexus-border bg-nexus-elevated p-3.5 text-xs"
+      class="batch-form mb-4 space-y-3 rounded-xl border border-nexus-border bg-nexus-elevated/60 p-3 text-xs sm:p-3.5"
       @submit.prevent="addBatchMutation.mutate()"
     >
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div>
-          <label for="batch-granted-cu" class="mb-1 block whitespace-nowrap text-[11px] font-medium text-nexus-muted">
-            新增额度（计算单元）
-          </label>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-[.9fr_1.1fr]">
+        <div class="min-w-0">
+          <label for="batch-granted-cu">新增额度（计算单元）</label>
           <input
             id="batch-granted-cu"
             ref="grantedInputRef"
             v-model.number="form.granted_cu"
             type="number"
+            inputmode="decimal"
             step="any"
             aria-describedby="batch-granted-hint"
-            class="nexus-input bg-nexus-surface px-2.5 py-1.5 font-mono num-tabular"
+            class="nexus-input font-mono num-tabular"
           />
           <p id="batch-granted-hint" class="mt-1 text-[11px] text-nexus-muted">
-            保留四位小数，单笔上限 {{ MAX_BATCH_CU.toLocaleString("zh-CN") }} 计算单元
+            最多四位小数，单笔上限 {{ MAX_BATCH_CU.toLocaleString("zh-CN") }}
           </p>
         </div>
 
-        <div>
-          <div class="mb-1 flex items-center justify-between gap-2">
-            <label class="whitespace-nowrap text-[11px] font-medium text-nexus-muted">有效天数</label>
-            <div class="inline-flex shrink-0 items-center gap-1">
-              <button
-                v-for="presetDays in ([30, 60, 90] as const)"
-                :key="presetDays"
-                type="button"
-                :aria-pressed="form.valid_days === presetDays"
-                class="whitespace-nowrap rounded-md border px-2 py-0.5 font-mono text-[10px] num-tabular transition"
-                :class="
-                  form.valid_days === presetDays
-                    ? 'border-blue-500/45 bg-blue-500/12 font-semibold text-blue-700 dark:text-blue-300'
-                    : 'border-nexus-border bg-nexus-surface text-nexus-muted hover:text-nexus-text'
-                "
-                @click="form.valid_days = presetDays"
-              >
-                {{ presetDays }} 天
-              </button>
-            </div>
+        <div class="min-w-0">
+          <label for="batch-valid-days">有效天数</label>
+          <div class="batch-days grid gap-1.5">
+            <input
+              id="batch-valid-days"
+              v-model.number="form.valid_days"
+              type="number"
+              inputmode="numeric"
+              min="1"
+              max="365"
+              class="nexus-input min-w-0 px-2 font-mono num-tabular"
+            />
+            <button
+              v-for="presetDays in ([30, 60, 90] as const)"
+              :key="presetDays"
+              type="button"
+              :aria-pressed="form.valid_days === presetDays"
+              class="rounded-lg border text-[11px] num-tabular transition-colors"
+              :class="
+                form.valid_days === presetDays
+                  ? 'border-blue-500/55 bg-nexus-accent-soft font-semibold text-nexus-accent'
+                  : 'border-nexus-border-strong bg-nexus-surface text-nexus-secondary hover:border-blue-500/50 hover:text-nexus-accent'
+              "
+              @click="form.valid_days = presetDays"
+            >
+              {{ presetDays }} 天
+            </button>
           </div>
-          <input
-            v-model.number="form.valid_days"
-            type="number"
-            min="1"
-            max="365"
-            class="nexus-input bg-nexus-surface px-2.5 py-1.5 font-mono num-tabular"
-          />
         </div>
       </div>
 
-      <div class="flex flex-col gap-2.5 sm:flex-row sm:items-end">
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
         <div class="min-w-0 flex-1">
-          <label class="mb-1 block whitespace-nowrap text-[11px] font-medium text-nexus-muted">批次备注</label>
+          <label for="batch-note">批次备注</label>
           <input
+            id="batch-note"
             v-model="form.note"
             type="text"
             placeholder="例如：月度专业版额度续费"
-            class="nexus-input bg-nexus-surface px-2.5 py-1.5"
+            class="nexus-input"
           />
         </div>
         <button
           type="submit"
           :disabled="addBatchMutation.isPending.value"
-          class="nexus-btn-primary shrink-0 whitespace-nowrap px-4 py-1.5"
+          class="nexus-btn-primary shrink-0 px-4"
         >
-          <Plus class="h-3.5 w-3.5" />
+          <LoaderCircle v-if="addBatchMutation.isPending.value" class="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
+          <Plus v-else class="h-4 w-4" aria-hidden="true" />
           {{ addBatchMutation.isPending.value ? "补录中..." : "补录批次" }}
         </button>
       </div>
@@ -565,7 +557,7 @@ function goConsumeInRacer(): void {
       compact
       illustration="inbox"
       title="暂无算力批次记录"
-      description="可通过上方表单补录当前账号的 90 天计算单元有效期批次。"
+      description="在上方填写额度和有效天数，添加第一笔记录。"
       primary-label="去填写补录额度"
       @primary="focusGrantForm"
     />
@@ -573,17 +565,17 @@ function goConsumeInRacer(): void {
     <!-- 四级紧急度可视化批次列表（带 FIFO 先进先出扣减顺位 + 一键清理过期/已耗尽批次） -->
     <div v-else-if="batches.length" class="space-y-2.5 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="text-[11px] font-medium text-nexus-muted">
+        <span class="font-semibold text-nexus-secondary">
           批次明细（按到期先后自动顺位扣减）
         </span>
         <button
           v-if="inactiveBatchCount > 0"
           type="button"
           :disabled="cleanExpiredMutation.isPending.value"
-          class="inline-flex min-h-[30px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/18 disabled:opacity-45 dark:text-amber-300"
+          class="batch-action inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-800 transition hover:bg-amber-500/18 disabled:opacity-45 dark:text-amber-300"
           @click="cleanExpiredConfirmOpen = true"
         >
-          <Sparkles class="h-3 w-3 shrink-0" />
+          <Sparkles class="h-3.5 w-3.5 shrink-0" />
           {{
             cleanExpiredMutation.isPending.value
               ? "清理中..."
@@ -591,70 +583,68 @@ function goConsumeInRacer(): void {
           }}
         </button>
       </div>
-      <div
+      <article
         v-for="item in batches"
         :key="item.id"
-        class="rounded-xl border p-3 transition"
-        :class="
-          urgencyMeta(item).dimmed
-            ? 'border-nexus-border/75 bg-nexus-elevated/45 opacity-80'
-            : 'border-nexus-border bg-nexus-surface'
-        "
+        class="rounded-xl border border-nexus-border p-3"
+        :class="urgencyMeta(item).dimmed ? 'bg-nexus-elevated/45' : 'bg-nexus-surface'"
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex min-w-0 flex-wrap items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <span
               v-if="fifoRankMap[item.id]"
-              class="inline-flex shrink-0 items-center whitespace-nowrap rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold num-tabular"
+              class="inline-flex items-center whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-semibold num-tabular"
               :class="
                 fifoRankMap[item.id] === 1
-                  ? 'border-sky-500/40 bg-sky-500/12 text-sky-700 dark:text-sky-300'
-                  : 'border-nexus-border bg-nexus-elevated text-nexus-muted'
+                  ? 'bg-nexus-accent-soft text-nexus-accent'
+                  : 'bg-nexus-elevated text-nexus-muted'
               "
               :title="fifoRankMap[item.id] === 1 ? '按先进先出顺序，下次计费将最先消耗该批次' : `先进先出扣减顺位第 ${fifoRankMap[item.id]} 位`"
             >
               {{ fifoRankMap[item.id] === 1 ? "#1 优先扣减" : `#${fifoRankMap[item.id]}` }}
             </span>
-
-            <span class="whitespace-nowrap font-mono font-semibold text-nexus-text num-tabular">
-              {{ formatBatchAmount(isBatchExpired(item) ? 0 : item.remaining_cu) }} / {{ formatBatchAmount(item.granted_cu) }} 计算单元
-            </span>
-            <StatusBadge :tone="urgencyMeta(item).tone" :label="urgencyMeta(item).label" size="xs" />
-            <span class="truncate text-[11px] text-nexus-muted" :title="formatBatchNote(item.note)">
-              {{ formatBatchNote(item.note) }}
+            <span class="min-w-0 font-semibold num-tabular [overflow-wrap:anywhere]" :class="{ 'text-nexus-muted': urgencyMeta(item).dimmed }">
+              <strong class="nexus-display text-base">{{ formatBatchAmount(isBatchExpired(item) ? 0 : item.remaining_cu) }}</strong> / {{ formatBatchAmount(item.granted_cu) }} 计算单元
             </span>
           </div>
-
-          <div class="flex shrink-0 items-center gap-2">
-            <span class="whitespace-nowrap font-mono text-[11px] text-nexus-muted num-tabular">
-              {{ isBatchExpired(item) ? "已于" : "到期" }} {{ formatShortTime(item.expires_at) }}
-            </span>
-            <button
-              type="button"
-              :disabled="deletingBatchIds.has(item.id)"
-              :title="confirmDeleteBatchId === item.id ? '再次点击将永久删除该批次' : '删除该算力批次（需二次点击确认）'"
-              class="inline-flex min-h-[28px] items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-45"
-              :class="
-                confirmDeleteBatchId === item.id
-                  ? 'border-rose-600 bg-rose-600 text-white shadow-sm hover:bg-rose-500'
-                  : 'border-rose-500/30 bg-rose-500/10 text-rose-600 hover:bg-rose-500/20 dark:text-rose-400'
-              "
-              @click="requestDeleteBatch(item.id)"
-            >
-              <Trash2 class="h-3 w-3" />
-              {{ deletingBatchIds.has(item.id) ? "删除中" : confirmDeleteBatchId === item.id ? "确认删除？" : "删除" }}
-            </button>
-          </div>
+          <StatusBadge :tone="urgencyMeta(item).tone" :label="urgencyMeta(item).label" />
         </div>
 
-        <div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-nexus-elevated">
+        <div aria-hidden="true" class="my-2 h-1.5 overflow-hidden rounded-full bg-nexus-border">
           <div
-            class="h-full rounded-full transition-all duration-300"
+            class="h-full rounded-full motion-safe:transition-[width] motion-safe:duration-300"
             :class="urgencyMeta(item).bar"
             :style="{ width: `${remainingPct(item)}%` }"
           />
         </div>
-      </div>
+
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted">
+            <span class="min-w-0 [overflow-wrap:anywhere]" :title="formatBatchNote(item.note)">
+              {{ formatBatchNote(item.note) }}
+            </span>
+            <span class="inline-flex items-center gap-1 num-tabular">
+              <Clock3 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {{ isBatchExpired(item) ? "已于" : "到期" }} {{ formatShortTime(item.expires_at) }}
+            </span>
+          </div>
+          <button
+            type="button"
+            :disabled="deletingBatchIds.has(item.id)"
+            :title="confirmDeleteBatchId === item.id ? '再次点击将永久删除该批次' : '删除该算力批次（需二次点击确认）'"
+            class="batch-action inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors disabled:opacity-50"
+            :class="
+              confirmDeleteBatchId === item.id
+                ? 'border-rose-700 bg-rose-700 text-white shadow-sm hover:bg-rose-800'
+                : 'border-transparent text-rose-700 hover:border-rose-500/25 hover:bg-rose-500/10 dark:text-rose-300'
+            "
+            @click="requestDeleteBatch(item.id)"
+          >
+            <Trash2 class="h-3.5 w-3.5" aria-hidden="true" />
+            {{ deletingBatchIds.has(item.id) ? "删除中" : confirmDeleteBatchId === item.id ? "确认删除？" : "删除" }}
+          </button>
+        </div>
+      </article>
     </div>
   </ModalDialog>
 
@@ -668,3 +658,54 @@ function goConsumeInRacer(): void {
     @confirm="cleanExpiredMutation.mutate()"
   />
 </template>
+
+<style scoped>
+.batch-summary > div {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  gap: 4px 8px;
+}
+.batch-summary > div + div { border-top: 1px solid var(--nexus-border); }
+.batch-summary dt, .batch-summary dd {
+  font-size: calc(.75rem * var(--nexus-font-scale));
+}
+.batch-summary dt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--nexus-muted);
+  gap: 4px 6px;
+}
+.batch-summary dd { overflow-wrap: anywhere; }
+.batch-summary dd span { white-space: nowrap; }
+.batch-summary strong {
+  font: 600 calc(1.125rem * var(--nexus-font-scale))/1.3 var(--nexus-display);
+  font-variant-numeric: tabular-nums;
+}
+.batch-form label {
+  display: block;
+  margin-bottom: 6px;
+  font-weight: 600;
+  color: var(--nexus-secondary);
+}
+.batch-days { grid-template-columns: minmax(76px, 1.4fr) repeat(3, minmax(44px, 1fr)); }
+.batch-action { min-height: 30px; }
+@media (min-width: 640px) {
+  .batch-summary > div { display: grid; grid-template-rows: 1fr auto; grid-template-columns: minmax(0, 1fr); }
+  .batch-summary > div + div { border-top: 0; border-left: 1px solid var(--nexus-border); }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .batch-action { min-height: 44px; }
+  .batch-form .nexus-input { font-size: max(16px, var(--nexus-label-size)); }
+}
+@media (max-width: 319px) {
+  .batch-days { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .batch-days input { grid-column: 1 / -1; }
+  .batch-days button { min-height: 44px; }
+}
+</style>

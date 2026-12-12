@@ -106,13 +106,14 @@ onUnmounted(() => {
 <template>
   <button
     type="button"
-    class="nexus-btn-secondary py-1.5"
+    class="nexus-btn-secondary min-w-0 max-w-full py-1.5"
+    :aria-busy="busy"
     :disabled="busy || props.disabled"
     :title="props.disabled ? props.disabledReason || '当前环境尚未配置官方命令行或处于仿真演练模式，暂不可发起网页授权' : '通过本站谷歌网页开放授权快速添加账号'"
     @click="start"
   >
-    <LoaderCircle v-if="busy" class="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-    <Globe v-else class="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" aria-hidden="true" />
-    {{ busy ? "正在前往谷歌授权…" : "本站谷歌网页授权" }}
+    <LoaderCircle v-if="busy" class="h-4 w-4 animate-spin text-nexus-accent" aria-hidden="true" />
+    <Globe v-else class="h-4 w-4 text-nexus-accent" aria-hidden="true" />
+    <span>{{ busy ? "正在前往谷歌授权…" : "本站谷歌网页授权" }}</span>
   </button>
 </template>

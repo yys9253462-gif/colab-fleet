@@ -79,15 +79,15 @@ const trend = computed(() => {
 </script>
 
 <template>
-  <section aria-label="推理速度" class="rounded-xl border border-nexus-border bg-nexus-bg px-3.5 py-3 sm:flex sm:flex-wrap sm:items-center sm:gap-x-5 sm:gap-y-2">
+  <section aria-label="推理速度" class="model-speed">
     <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
       <span class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
         <Gauge aria-hidden="true" class="h-3.5 w-3.5 text-nexus-accent" />推理速度
       </span>
       <span class="text-nexus-muted" :title="sourceHint">{{ sourceLabel }}</span>
     </div>
-    <dl class="mt-2 flex flex-wrap items-baseline gap-x-5 gap-y-1 sm:mt-0">
-      <div v-for="rate in rates" :key="rate.name" class="inline-flex items-baseline gap-1.5">
+    <dl class="speed-readings">
+      <div v-for="rate in rates" :key="rate.name" class="flex min-w-0 flex-wrap items-baseline gap-1.5">
         <dt class="text-xs text-nexus-muted">{{ rate.name }}</dt>
         <dd class="whitespace-nowrap">
           <template v-if="rate.value !== null">
@@ -98,17 +98,43 @@ const trend = computed(() => {
         </dd>
       </div>
     </dl>
-    <figure v-if="trend" class="mt-2 flex items-center gap-2 text-[11px] text-nexus-muted sm:mt-0">
+    <figure v-if="trend" class="flex max-w-full flex-wrap items-center gap-2 text-xs text-nexus-muted">
       <figcaption>生成趋势</figcaption>
-      <svg role="img" :aria-label="trend.label" viewBox="0 0 116 24" class="h-7 w-32 text-nexus-accent">
+      <svg role="img" :aria-label="trend.label" viewBox="0 0 116 24" class="h-7 w-32 max-w-full text-nexus-accent">
         <title>{{ trend.label }} · {{ trend.timeRange }}</title>
         <polygon :points="`2,24 ${trend.points} 114,24`" fill="currentColor" opacity=".09" />
         <polyline :points="trend.points" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </figure>
     <time v-if="measuredAt" :datetime="measuredAt"
-      class="mt-1 block text-[11px] tabular-nums text-nexus-muted sm:ml-auto sm:mt-0">
+      class="ml-auto text-xs tabular-nums text-nexus-muted">
       {{ fromResponse ? "请求完成" : "采样" }} {{ formatShortTime(measuredAt) }}
     </time>
   </section>
 </template>
+
+<style scoped>
+.model-speed {
+  padding: .75rem 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem 1.5rem;
+  align-items: center;
+  background: linear-gradient(98deg, var(--nexus-accent-soft), var(--nexus-bg));
+  border-radius: .75rem;
+}
+.speed-readings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .5rem 1.5rem;
+}
+.speed-readings strong { font-size: calc(1.25rem * var(--nexus-font-scale)); font-variant-numeric: tabular-nums; }
+.speed-readings div:first-child strong { color: var(--nexus-accent); }
+.speed-readings dd { max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
+@container (max-width: 36rem) {
+  .speed-readings { width: 100%; display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
+  .speed-readings div { display: grid; align-content: start; gap: .125rem; }
+  .model-speed time { margin-left: 0; }
+}
+</style>

@@ -63,7 +63,8 @@ async function reconnect() {
 const visibleToasts = computed(() => ui.toasts.slice(-2));
 
 const toastContainerClass = computed(() =>
-  ui.hasTopModalOpen
+  // 批次弹窗关闭后保持原提示位置，避免通知跳到下一张账号卡的操作栏上。
+  ui.hasTopModalOpen || (route.name === "accounts" && visibleToasts.value.some(item => item.fromDialog))
     ? "pointer-events-none fixed left-1/2 top-3 z-[90] flex w-[calc(100vw-1.5rem)] max-w-md -translate-x-1/2 flex-col gap-2 sm:top-4"
     : "pointer-events-none fixed inset-x-3 bottom-[calc(5.25rem+env(safe-area-inset-bottom,0px))] z-[90] flex flex-col-reverse gap-2 sm:inset-x-auto sm:right-5 sm:w-[22rem] sm:max-w-sm md:bottom-[98px] lg:bottom-5"
 );

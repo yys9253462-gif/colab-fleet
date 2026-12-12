@@ -99,17 +99,17 @@ const guideSteps = computed(() => {
 </script>
 
 <template>
-  <div class="min-w-0 max-w-full space-y-3 rounded-xl border border-nexus-border bg-nexus-elevated/70 p-3.5 text-xs">
+  <div class="connect-guide min-w-0 max-w-full space-y-3 rounded-xl border border-nexus-border bg-nexus-elevated/60 p-3 text-xs sm:p-3.5">
     <div
       v-if="!chat"
-      class="flex items-center gap-1.5 rounded-lg border border-sky-500/25 bg-sky-500/8 px-2.5 py-1.5 text-[11px] text-sky-800 dark:text-sky-200"
+      class="flex items-start gap-2 text-nexus-secondary"
     >
-      <Info class="h-3.5 w-3.5 shrink-0 text-sky-500" />
+      <Info class="mt-0.5 h-4 w-4 shrink-0 text-nexus-accent" />
       <span>
         {{
           audio && !audioCaps.speech
-            ? "当前为语音识别转写（ASR）服务，推荐前往本平台「统一网关试验场 · 转写」上传录音体验，或使用下方 /v1/audio/transcriptions 标准接口调用。"
-            : "当前为多模态生成服务，推荐直接前往本平台「统一网关试验场」交互体验，或使用下方标准接口代码调用。"
+            ? "可在试验场的「转写」中上传录音，或参照下方示例调用 /v1/audio/transcriptions。"
+            : "可在试验场体验多模态生成，或参照下方代码调用接口。"
         }}
       </span>
     </div>
@@ -123,44 +123,46 @@ const guideSteps = computed(() => {
     </label>
 
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="inline-flex items-center gap-1.5 font-semibold text-nexus-text">
-        <BookOpen class="h-3.5 w-3.5 text-sky-500" />
+      <div class="inline-flex items-center gap-2 font-semibold text-nexus-text">
+        <BookOpen class="h-4 w-4 shrink-0 text-nexus-accent" />
         第三方客户端接入清单
       </div>
-      <div class="inline-flex flex-wrap gap-1 rounded-lg border border-nexus-border bg-nexus-surface p-0.5">
-        <button
-          v-for="tab in visibleTabs"
-          :key="tab.key"
-          type="button"
-          class="rounded-md px-2.5 py-1 text-[11px] font-medium transition"
-          :class="
-            activeClient === tab.key
-              ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300'
-              : 'text-nexus-muted hover:text-nexus-text'
-          "
-          @click="activeClient = tab.key"
-        >
-          {{ tab.label }}
-        </button>
-      </div>
+    </div>
+    <div role="group" aria-label="选择客户端" class="flex flex-wrap gap-1 rounded-xl border border-nexus-border bg-nexus-surface p-1">
+      <button
+        v-for="tab in visibleTabs"
+        :key="tab.key"
+        type="button"
+        :aria-pressed="activeClient === tab.key"
+        class="flex-auto rounded-lg px-2.5 py-1.5 font-medium transition-colors"
+        :class="
+          activeClient === tab.key
+            ? 'bg-nexus-accent-soft text-nexus-accent'
+            : 'text-nexus-muted hover:bg-nexus-elevated hover:text-nexus-text'
+        "
+        @click="activeClient = tab.key"
+      >
+        {{ tab.label }}
+      </button>
     </div>
 
     <div v-if="activeClient === 'cherry' || activeClient === 'chatbox' || activeClient === 'cursor'" class="space-y-2.5">
-      <ol class="space-y-1.5 pl-4 text-nexus-text">
-        <li v-for="(step, idx) in guideSteps" :key="idx" class="list-decimal break-words leading-relaxed">
-          {{ step }}
+      <ol class="space-y-2 text-nexus-secondary">
+        <li v-for="(step, idx) in guideSteps" :key="idx" class="flex gap-2 leading-relaxed">
+          <span class="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-nexus-accent-soft font-mono font-semibold text-nexus-accent" aria-hidden="true">{{ idx + 1 }}</span>
+          <span class="min-w-0">{{ step }}</span>
         </li>
       </ol>
-      <div class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-3">
-        <div class="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5">
-          <span class="truncate font-mono text-[11px] text-nexus-muted" :title="baseUrl">{{ baseUrl }}</span>
+      <div class="connect-fields grid gap-2 pt-1">
+        <div>
+          <span class="truncate font-mono text-[11px] text-nexus-secondary" :title="baseUrl">{{ baseUrl }}</span>
           <CopyButton :text="baseUrl" label="地址" toast-target="接口地址" size="xs" />
         </div>
-        <div class="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5">
-          <span class="truncate font-mono text-[11px] text-nexus-muted" :title="modelName">{{ modelName }}</span>
+        <div>
+          <span class="truncate font-mono text-[11px] text-nexus-secondary" :title="modelName">{{ modelName }}</span>
           <CopyButton :text="modelName" label="模型" toast-target="模型标识" size="xs" />
         </div>
-        <div class="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5">
+        <div>
           <span
             class="truncate font-mono text-[11px] text-amber-600 dark:text-amber-300"
             :title="activeApiKey || deployment.gateway_access?.api_key_prefix || ''"
@@ -202,7 +204,7 @@ const guideSteps = computed(() => {
       <div v-if="!hasRealKey" class="border-b border-slate-800/80 bg-slate-900/40 px-3 py-1.5 text-[11px] text-slate-400">
         运行前请将示例中的 <code class="font-mono text-amber-300">YOUR_API_KEY</code> 替换为您的完整专属密钥。
       </div>
-      <div class="max-h-52 w-full max-w-full overflow-x-auto overflow-y-auto p-3">
+      <div class="max-h-52 w-full max-w-full overflow-auto p-3" tabindex="0" role="region" aria-label="调用示例">
         <HighlightedCodeBlock
           :code="snippet"
           :lang="activeClient === 'curl' ? 'bash' : 'python'"
@@ -212,3 +214,15 @@ const guideSteps = computed(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.connect-guide { overflow-wrap: anywhere; }
+.connect-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 15em), 1fr)); }
+.connect-fields > div {
+  @apply flex min-w-0 items-center justify-between gap-2 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5;
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .connect-guide :deep(button) { min-height: 44px; }
+  .nexus-select { font-size: max(16px, var(--nexus-label-size)); }
+}
+</style>

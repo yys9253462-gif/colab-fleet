@@ -2,17 +2,17 @@
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation } from "@tanstack/vue-query";
-import { AlertTriangle, Calculator, Coins, Flame, Plus, RefreshCw, RotateCcw, Terminal, Users, Zap } from "lucide-vue-next";
+import { AlertTriangle, Calculator, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Zap } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
-import MetricCard from "@/shared/components/MetricCard.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu } from "@/shared/utils/format";
 import { clearPendingOAuth, loginChangedEvent, readPendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
+import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { useAccountSummary, useInvalidatePoolData } from "./poolQueries";
 
@@ -222,34 +222,6 @@ watch([() => route.query.connect, () => accountsQuery.data.value?.mode], ([conne
 
 const cooldownCount = computed(() => accounts.value.filter((acc) => acc.status === "cooldown").length);
 
-const reportedAccounts = computed(() => accounts.value.filter((acc) => acc.cu_balance_reported !== false));
-const unreportedBalanceCount = computed(() => accounts.value.length - reportedAccounts.value.length);
-const cliBalancePending = computed(() =>
-  accounts.value.some((acc) => acc.cli_managed && !acc.cli_web_oauth && acc.cu_balance_reported === false)
-);
-
-const knownTotalCu = computed(() => accountsQuery.data.value?.total_cu_balance ?? 0);
-
-const totalBalanceDisplay = computed(() => {
-  if (accounts.value.length > 0 && reportedAccounts.value.length === 0) {
-    return {
-      value: cliBalancePending.value ? "待核实" : "未公开",
-      unit: undefined as string | undefined,
-      subtitle: cliBalancePending.value
-        ? "全部账号尚待同步官方计算单元余额"
-        : "全部账号官方余额需在云端查看或于批次页记账"
-    };
-  }
-  return {
-    value: knownTotalCu.value.toFixed(1),
-    unit: "计算单元",
-    subtitle:
-      unreportedBalanceCount.value > 0
-        ? `${reportedAccounts.value.length} 个账号已公开余额 · 另有 ${unreportedBalanceCount.value} 个未公开`
-        : "支持单号与全量官方余额自动同步"
-  };
-});
-
 const expiringAccounts = computed(() =>
   accounts.value.filter((acc) => Number.isFinite(acc.expiring_soon_cu) && acc.expiring_soon_cu > 0)
 );
@@ -309,7 +281,7 @@ function viewNodesForAccount(acc: AccountOut): void {
 </script>
 
 <template>
-  <div class="flex flex-col gap-5">
+  <div class="account-page">
     <QueryErrorBanner
       v-if="accountsQuery.isError.value && !accountsQuery.data.value"
       title="账号保险库数据加载失败"
@@ -318,64 +290,88 @@ function viewNodesForAccount(acc: AccountOut): void {
       @retry="accountsQuery.refetch()"
     />
 
+    <header class="account-header">
+      <div class="account-intro">
+        <div class="intro-symbol" aria-hidden="true">
+          <ShieldCheck class="size-6" />
+        </div>
+        <div>
+          <h2 class="text-lg font-semibold text-nexus-text">接入算力账号</h2>
+          <p class="mt-0.5 text-xs text-nexus-muted">
+            {{ isSimulationMode ? "演练模式可手动建档。接入真实账号请切换到真实云端。" : "通过 Colab 官方授权，管理账号余额和显卡。" }}
+          </p>
+        </div>
+      </div>
+      <div class="account-actions text-xs" role="group" aria-label="账号操作">
+        <button
+          type="button"
+          :disabled="syncAllMutation.isPending.value"
+          :aria-busy="syncAllMutation.isPending.value"
+          class="nexus-btn-secondary"
+          @click="syncAllMutation.mutate()"
+        >
+          <RefreshCw aria-hidden="true" :class="syncAllMutation.isPending.value ? 'animate-spin text-blue-500' : ''" />
+          批量同步
+        </button>
+        <button
+          type="button"
+          class="nexus-btn-secondary"
+          @click="ui.openQuotaCalc()"
+        >
+          <Calculator aria-hidden="true" />
+          算力换算器
+        </button>
+        <button
+          v-if="cooldownCount > 0"
+          type="button"
+          :disabled="clearAllCooldownsMutation.isPending.value"
+          :aria-busy="clearAllCooldownsMutation.isPending.value"
+          class="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-[10px] border border-amber-500/40 bg-amber-500/10 px-3 py-2 font-medium text-amber-800 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+          @click="clearAllCooldownsMutation.mutate()"
+        >
+          <RotateCcw aria-hidden="true" :class="clearAllCooldownsMutation.isPending.value ? 'animate-spin' : ''" />
+          批量解除冷却（{{ cooldownCount }}）
+        </button>
+        <button
+          v-if="isSimulationMode"
+          type="button"
+          class="nexus-btn-secondary"
+          @click="openCreateAccount"
+        >
+          <Plus aria-hidden="true" />
+          手动建档（演练）
+        </button>
+        <button
+          type="button"
+          class="nexus-btn-primary"
+          :class="{ 'col-span-2': !isSimulationMode }"
+          @click="cliAccountOpen = true"
+        >
+          <Terminal aria-hidden="true" />
+          原生命令行授权
+        </button>
+      </div>
+    </header>
+
+    <AccountOverview :summary="accountsQuery.data.value" :loading="accountsQuery.isLoading.value" />
+
     <BeginnerTipBanner
+      class="account-guide"
       tip-key="accounts_pool_guide"
       title="账号接入与余额管理"
-      summary="通过官方原生命令行接入账号，可单独或批量同步余额。"
+      summary="点击「批次」查看计算单元到期时间，点击显卡数量查看该账号的显卡。"
       :tips="[
-        '账号凭据在本地加密保存。可在顶栏开启隐私模式，隐藏邮箱与代理信息。',
-        '点击账号卡片上的「批次」查看计算单元到期时间，点击显卡数量查看该账号的显卡。'
+        '通过官方原生命令行接入账号，可单独或批量同步余额。',
+        '账号凭据在本地加密保存。可在顶栏开启隐私模式，隐藏邮箱与代理信息。'
       ]"
     />
 
-    <div class="resource-metrics grid min-[360px]:grid-cols-2 sm:grid-cols-3 sm:gap-4">
-      <MetricCard
-        label="托管算力账号"
-        :value="accounts.length"
-        unit="个"
-        :loading="accountsQuery.isLoading.value"
-        :subtitle="
-          unreportedBalanceCount
-            ? `${reportedAccounts.length} 个已公开余额 · ${unreportedBalanceCount} 个${cliBalancePending ? '待核实' : '未公开'}`
-            : `可调度余额 ${formatCu(accountsQuery.data.value?.usable_cu_balance ?? 0, 1)}`
-        "
-        tone="sky"
-      >
-        <template #icon><Users class="h-4 w-4" /></template>
-      </MetricCard>
-      <MetricCard
-        label="账号总余额"
-        :value="totalBalanceDisplay.value"
-        :unit="totalBalanceDisplay.unit"
-        :subtitle="totalBalanceDisplay.subtitle"
-        :loading="accountsQuery.isLoading.value"
-        tone="emerald"
-      >
-        <template #icon><Coins class="h-4 w-4" /></template>
-      </MetricCard>
-      <MetricCard
-        class="min-[360px]:col-span-2 sm:col-span-1"
-        :label="unreportedBalanceCount ? '账本记录费率' : '实时燃烧速率'"
-        :value="(accountsQuery.data.value?.total_burn_rate_cu_per_hour ?? 0).toFixed(2)"
-        unit="计算单元/时"
-        :subtitle="
-          accountsQuery.data.value?.pool_runway_hours_at_current_burn
-            ? `预计可续航 ${accountsQuery.data.value.pool_runway_hours_at_current_burn.toFixed(1)} 小时 · 自动对账`
-            : '当前零计费显卡 · 官方费率自动对账'
-        "
-        :loading="accountsQuery.isLoading.value"
-        tone="amber"
-      >
-        <template #icon><Flame class="h-4 w-4" /></template>
-      </MetricCard>
-    </div>
-
     <details
       v-if="failedSyncItems.length"
-      class="rounded-xl border border-rose-500/30 bg-rose-500/5 px-4 py-3 text-xs"
+      class="rounded-2xl border border-rose-500/30 bg-rose-500/5 px-4 text-xs"
     >
-      <summary class="cursor-pointer font-semibold text-rose-700 dark:text-rose-300">查看失败账号（{{ failedSyncItems.length }}）</summary>
-      <ul class="mt-2 space-y-1 break-words">
+      <summary class="cursor-pointer py-3 font-semibold text-rose-700 dark:text-rose-300">查看失败账号（{{ failedSyncItems.length }}）</summary>
+      <ul class="space-y-2 break-words border-t border-rose-500/20 py-3">
         <li v-for="item in failedSyncItems" :key="item.account_id">
           <strong>{{ item.alias || item.account_id }}</strong> · {{ item.error || "未返回具体原因" }}
         </li>
@@ -394,10 +390,10 @@ function viewNodesForAccount(acc: AccountOut): void {
           <div class="font-semibold text-amber-900 dark:text-amber-200">
             未来 14 天内有
             <span class="font-mono num-tabular">{{ formatCu(expiringTotalCu, 1) }}</span>
-            计算单元到期（涉及 <span class="font-mono num-tabular">{{ expiringAccounts.length }}</span> 个账号）
+            到期（涉及 <span class="font-mono num-tabular">{{ expiringAccounts.length }}</span> 个账号）
           </div>
           <p class="mt-0.5 text-xs text-amber-800 dark:text-amber-200">
-            系统遵循先进先出扣减顺序，建议优先调度临期账号进行模型推理或批处理消纳，避免计算单元过期清零。
+            系统优先扣减最早入账的计算单元。建议优先使用临期账号进行推理或批处理，避免余额过期。
           </p>
         </div>
       </div>
@@ -422,84 +418,26 @@ function viewNodesForAccount(acc: AccountOut): void {
       </div>
     </div>
 
-    <div class="space-y-3.5">
-      <div class="nexus-card flex flex-wrap items-center justify-between gap-x-5 gap-y-3 p-4">
-        <div class="min-w-0 flex-[1_1_20rem]">
-          <h2 class="text-base font-semibold text-nexus-text">接入算力账号</h2>
-          <p class="mt-1 text-xs leading-relaxed text-nexus-muted">
-            {{ isSimulationMode ? "演练模式支持手动建档。接入真实账号前，请先切换到真实云端。" : "通过官方 Colab 命令行授权，统一管理抢卡、保活与释放。" }}
-          </p>
-        </div>
-        <div class="account-actions grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
-          <button
-            type="button"
-            :disabled="syncAllMutation.isPending.value"
-            class="nexus-btn-secondary min-h-11 sm:min-h-9"
-            @click="syncAllMutation.mutate()"
-          >
-            <RefreshCw class="h-3.5 w-3.5" :class="syncAllMutation.isPending.value ? 'animate-spin text-blue-500' : ''" />
-            批量同步
-          </button>
-          <button
-            type="button"
-            class="nexus-btn-secondary min-h-11 sm:min-h-9"
-            @click="ui.openQuotaCalc()"
-          >
-            <Calculator class="h-3.5 w-3.5 text-nexus-muted" />
-            算力换算器
-          </button>
-          <button
-            v-if="cooldownCount > 0"
-            type="button"
-            :disabled="clearAllCooldownsMutation.isPending.value"
-            class="col-span-2 inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/12 px-3 py-1.5 font-medium text-amber-700 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300 sm:min-h-9"
-            @click="clearAllCooldownsMutation.mutate()"
-          >
-            <RotateCcw class="h-3.5 w-3.5" :class="clearAllCooldownsMutation.isPending.value ? 'animate-spin' : ''" />
-            批量解除冷却（{{ cooldownCount }}）
-          </button>
-          <button
-            v-if="isSimulationMode"
-            type="button"
-            class="nexus-btn-secondary min-h-11 sm:min-h-9"
-            @click="openCreateAccount"
-          >
-            <Plus class="h-3.5 w-3.5 text-nexus-muted" />
-            手动建档（演练）
-          </button>
-          <button
-            type="button"
-            class="nexus-btn-primary min-h-11 sm:min-h-9"
-            :class="{ 'col-span-2': !isSimulationMode }"
-            @click="cliAccountOpen = true"
-          >
-            <Terminal class="h-3.5 w-3.5" aria-hidden="true" />
-            原生命令行授权
-          </button>
-        </div>
-      </div>
-
-      <AccountCardsSection
-        :accounts="accounts"
-        :loading="accountsQuery.isLoading.value"
-        :simulation-mode="isSimulationMode"
-        :syncing-account-ids="syncingAccountIds"
-        :clearing-cooldown-id="clearingCooldownId"
-        :initial-filter="initialAccountFilter"
-        :initial-keyword="initialAccountKeyword"
-        @sync="(id) => syncOneMutation.mutate(id)"
-        @clear-cooldown="(acc) => clearCooldownMutation.mutate(acc)"
-        @batches="openBatches"
-        @edit="openEditAccount"
-        @delete="(acc) => (pendingDeleteAccount = acc)"
-        @open-oauth="openOAuth()"
-        @open-cli="cliAccountOpen = true"
-        @reauthorize="openOAuth"
-        @open-create="openCreateAccount"
-        @view-nodes="viewNodesForAccount"
-        @race-account="raceWithAccount"
-      />
-    </div>
+    <AccountCardsSection
+      :accounts="accounts"
+      :loading="accountsQuery.isLoading.value"
+      :simulation-mode="isSimulationMode"
+      :syncing-account-ids="syncingAccountIds"
+      :clearing-cooldown-id="clearingCooldownId"
+      :initial-filter="initialAccountFilter"
+      :initial-keyword="initialAccountKeyword"
+      @sync="(id) => syncOneMutation.mutate(id)"
+      @clear-cooldown="(acc) => clearCooldownMutation.mutate(acc)"
+      @batches="openBatches"
+      @edit="openEditAccount"
+      @delete="(acc) => (pendingDeleteAccount = acc)"
+      @open-oauth="openOAuth()"
+      @open-cli="cliAccountOpen = true"
+      @reauthorize="openOAuth"
+      @open-create="openCreateAccount"
+      @view-nodes="viewNodesForAccount"
+      @race-account="raceWithAccount"
+    />
 
     <AccountFormModal v-if="accountFormOpen" v-model:open="accountFormOpen" :editing="editingAccount" @saved="invalidateAll" />
     <CLIAccountModal
@@ -524,8 +462,49 @@ function viewNodesForAccount(acc: AccountOut): void {
 </template>
 
 <style scoped>
-@media (max-width: 27rem) {
+.account-page { display: flex; flex-direction: column; gap: var(--nexus-section-gap); }
+.account-header, .account-intro, .account-actions {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  min-width: 0;
+}
+.account-header { flex-wrap: wrap; justify-content: space-between; }
+.account-intro { flex: 1 1 21rem; }
+.intro-symbol {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.875rem;
+  height: 2.875rem;
+  border-radius: 14px;
+  color: var(--nexus-accent);
+  border: 1px solid rgb(var(--nexus-accent-rgb) / .16);
+  background: linear-gradient(135deg, var(--nexus-surface), var(--nexus-accent-soft));
+  box-shadow: var(--nexus-shadow-card);
+}
+.account-actions { flex-wrap: wrap; gap: .5rem; }
+.account-actions > button { min-height: max(2.25rem, var(--nexus-control-size)); }
+.account-actions > button > svg { flex: none; width: 1rem; height: 1rem; }
+.account-actions .nexus-btn-primary { box-shadow: var(--nexus-shadow-glow); }
+.account-guide {
+  background: rgb(var(--nexus-accent-rgb) / .045);
+  border-color: rgb(var(--nexus-accent-rgb) / .13);
+}
+.account-guide :deep(button) { min-height: 1.75rem; }
+@media (max-width: 639px) {
+  .account-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
   .account-actions > button { padding-inline: .25rem; gap: .25rem; text-wrap: balance; }
+  .account-intro { align-items: flex-start; }
+  .intro-symbol { width: 2.5rem; height: 2.5rem; border-radius: 12px; }
+  .account-guide { padding-block: 0; }
+  .account-guide :deep(button) { min-height: 2.75rem; }
+  .account-guide :deep(ul) { margin-bottom: .75rem; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .account-actions > button { min-height: 2.75rem; }
+}
+@media (max-width: 359px) {
   .account-actions > button > svg { display: none; }
 }
 </style>
