@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 实时抢卡日志流终端（深空统一质感、高对比连通徽章、实时探测脉冲底栏与关键词筛选）
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { Activity, RefreshCw, Search, Terminal, Trash2, Wifi, WifiOff, X } from "lucide-vue-next";
+import { Activity, RefreshCw, Search, Terminal, Timer, Trash2, Wifi, WifiOff, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useEventStream } from "@/shared/api/useEventStream";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -12,6 +12,7 @@ const props = defineProps<{
   /** 外部注入的历史任务日志（用于切换任务回看） */
   seedLogs?: RacerLogEntry[];
   taskId: string | null;
+  winDurations: ReadonlyMap<string, string>;
   taskName?: string;
   /** 当前运行中的抢卡任务数量 */
   runningCount?: number;
@@ -317,9 +318,17 @@ function cleanLogMessage(raw: string): string {
     .trim();
 }
 
+function displayMessage(line: DisplayLogLine): string {
+  const message = cleanLogMessage(line.message);
+  // 全部日志可能混合多个任务，仅为对应的胜出事件补上计时。
+  const elapsed = line.taskId && (line.type === "winner_locked" || line.type === "won")
+    ? props.winDurations.get(line.taskId) : "";
+  return elapsed ? `${message} · 总耗时 ${elapsed}` : message;
+}
+
 const copyableLogsText = computed(() =>
   visibleLines.value
-    .map((l) => `[${shortClock(l.timestamp)}]${l.region ? ` [${l.region}]` : ""} ${cleanLogMessage(l.message)}`)
+    .map((l) => `[${shortClock(l.timestamp)}]${l.region ? ` [${l.region}]` : ""} ${displayMessage(l)}`)
     .join("\n")
 );
 
@@ -340,6 +349,14 @@ watch(
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <Terminal class="h-4 w-4 shrink-0 text-blue-300" aria-hidden="true" />
         <span class="break-all text-sm font-semibold text-slate-100">{{ taskId ? `任务日志 · ${taskName || taskId}` : "并发抢卡实时事件流" }}</span>
+        <span
+          v-if="taskId && winDurations.get(taskId)"
+          role="status"
+          class="num-tabular inline-flex items-center gap-1 whitespace-nowrap rounded-md bg-emerald-400/10 px-2 py-1 text-xs font-semibold text-emerald-300"
+        >
+          <Timer class="h-3.5 w-3.5" aria-hidden="true" />
+          总耗时 {{ winDurations.get(taskId) }}
+        </span>
         <button v-if="taskId" type="button" class="rounded-md px-2 py-1 text-xs font-medium text-blue-200 hover:bg-slate-700 max-sm:min-h-11" @click="emit('show-all')">查看全部日志</button>
         <span
           class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
@@ -472,7 +489,7 @@ watch(
           <span v-if="line.attempt" class="font-normal text-slate-400">第 {{ line.attempt }} 轮 · </span>{{ cardEventLabels[line.type] }}
         </span>
         <span class="min-w-0 basis-full [overflow-wrap:anywhere] sm:flex-[1_1_13rem]" :class="lineMeta(line.type).textClass">
-          {{ cleanLogMessage(line.message) }}
+          {{ taskId ? cleanLogMessage(line.message) : displayMessage(line) }}
         </span>
       </div>
     </div>

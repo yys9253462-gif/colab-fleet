@@ -1,18 +1,19 @@
 <script setup lang="ts">
 // 近期抢卡任务列表子组件（状态快筛、默认前 8 条折叠展开防长页、彩色状态竖条、单条重试与删除、胜出一键搭模型）
 import { computed, ref } from "vue";
-import { ChevronDown, ChevronUp, Clock, Cpu, Eye, History, Layers, RotateCcw, Square, Trash2 } from "lucide-vue-next";
+import { ChevronDown, ChevronUp, Clock, Cpu, Eye, History, Layers, RotateCcw, Square, Timer, Trash2 } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
-import { formatShortTime } from "@/shared/utils/format";
-import { isActiveRacerTask } from "./taskStatus";
+import { formatDateTime, formatShortTime } from "@/shared/utils/format";
+import { isActiveRacerTask, isWonTask } from "./taskStatus";
 
 type RacerTaskOut = components["schemas"]["RacerTaskOut"];
 
 const props = withDefaults(
   defineProps<{
     tasks: RacerTaskOut[];
+    winDurations: ReadonlyMap<string, string>;
     selectedTaskId: string | null;
     loading?: boolean;
     clearing?: boolean;
@@ -42,11 +43,6 @@ const finishedCount = computed(
 const unconfirmedTasks = computed(() => new Set(
   props.tasks.filter((task) => task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
 ));
-
-function isWonTask(task: RacerTaskOut): boolean {
-  const st = (task.status || "").toLowerCase();
-  return st === "won" || st === "succeeded" || st === "completed" || Boolean(task.winner_gpu_type);
-}
 
 const taskCounts = computed(() => ({
   all: props.tasks.length,
@@ -224,6 +220,14 @@ function taskRounds(task: RacerTaskOut): number {
               {{ (task.gpu_priority ?? []).join(" → ") }}
             </span>
             <span v-if="taskRounds(task) > 0" class="num-tabular">已测 {{ taskRounds(task) }} 轮</span>
+            <span
+              v-if="winDurations.get(task.id)"
+              class="num-tabular inline-flex items-center gap-1 whitespace-nowrap font-semibold text-emerald-700 dark:text-emerald-300"
+              :title="`任务开始 ${formatDateTime(task.created_at)} · 抢卡胜出 ${formatDateTime(task.finished_at)}`"
+            >
+              <Timer class="h-3.5 w-3.5" aria-hidden="true" />
+              总耗时 {{ winDurations.get(task.id) }}
+            </span>
             <span class="num-tabular inline-flex items-center gap-1">
               <Clock class="h-3 w-3 opacity-70" />
               {{ formatShortTime(task.created_at) }}

@@ -4,6 +4,7 @@ package recipes
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -44,7 +45,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	now := nowTime.Format("2006-01-02T15:04:05Z")
 	readyAt := strings.TrimSpace(dep.ReadyAt)
 
-	if dep.Status == "stopped" {
+	if dep.Status == "stopped" || dep.Status == "failed" {
 		return currentDeploymentStatus(dep, port, nowTime, false), nil
 	}
 
@@ -160,13 +161,19 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 				nextStatus = "starting"
 			}
 		}
-	} else if dep.Status == "failed" && ready {
-		stage, label, ready, hint = "failed", "部署已失败", false, "这条失败部署记录已停用，端口当前的响应不能恢复其路由。"
 	}
 	// 远端调用期间，重配、停服或另一个探针都可能抢先完成。
 	// 条件写入未命中或本次无需写入时，核对实际状态，不回显过期的就绪标记和速度。
+	var evidence string
+	if nextStatus == "failed" {
+		hint = deploymentFailureReason(parsed)
+		evidence = failurePrefix + hint
+		if parsed.HTTPCode == 200 {
+			parsed.Logs = []string{evidence}
+		}
+	}
 	if nextStatus != dep.Status {
-		readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now)
+		readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
 			return DeploymentLiveStatusResponse{}, err
 		}
@@ -178,6 +185,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		}
 		if current != dep.Status || err != nil {
 			dep.Status, dep.ReadyAt = current, readyAt
+			dep.Logs = nil // 迟到的探针不能把旧日志归给当前部署。
 			return currentDeploymentStatus(dep, port, s.nowUTC(), errors.Is(err, ErrConflict)), nil
 		}
 	}
@@ -204,7 +212,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 
 // 只在应用状态跃迁时与节点部署操作互斥，远端探测全程不占用节点锁。
 // 同端口重配会暂时停掉旧进程，此时不能据探针回执关闭路由和专属密钥。
-func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now string) (string, error) {
+func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now, evidence string) (string, error) {
 	ctx, release, err := s.lockNodeOperation(ctx, dep.Mode, dep.NodeID)
 	if err != nil {
 		return "", err
@@ -218,14 +226,28 @@ func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeployme
 		}
 		defer tx.Rollback()
 		stamp := nextStatus == "running" || nextStatus == "failed"
+		var logsJSON string
 		err = tx.QueryRowContext(ctx, `
 UPDATE recipe_deployments
 SET status = ?, ready_at = CASE WHEN ? AND COALESCE(ready_at, '') = '' THEN ? ELSE ready_at END
-WHERE id = ? AND status = ? RETURNING COALESCE(ready_at, '')`, nextStatus, stamp, now, dep.ID, dep.Status).Scan(&readyAt)
+WHERE id = ? AND status = ?
+RETURNING COALESCE(ready_at, ''), CASE WHEN status = 'failed' THEN logs_json ELSE '' END`,
+			nextStatus, stamp, now, dep.ID, dep.Status).Scan(&readyAt, &logsJSON)
 		if err != nil {
 			return err
 		}
 		if nextStatus == "failed" {
+			// 状态更新已锁定该行。两种数据库统一追加诊断，旧日志损坏时保留原值。
+			var logs []string
+			if evidence != "" && json.Unmarshal([]byte(logsJSON), &logs) == nil {
+				raw, err := json.Marshal(append(logs, evidence))
+				if err != nil {
+					return err
+				}
+				if _, err = tx.ExecContext(ctx, "UPDATE recipe_deployments SET logs_json = ? WHERE id = ?", string(raw), dep.ID); err != nil {
+					return err
+				}
+			}
 			if err := deployments.DisableEndedKeysInTx(ctx, tx, dep.ID); err != nil {
 				return err
 			}
@@ -248,6 +270,10 @@ func currentDeploymentStatus(dep RecipeDeploymentOut, port int, now time.Time, b
 		out.Stage, out.StageLabel, out.Hint = "stopped", "已停服", "当前部署已停止运行。"
 	case dep.Status == "failed":
 		out.Stage, out.StageLabel, out.Hint = "failed", "部署已失败", "当前部署已失败，请检查启动日志。"
+		if n := len(dep.Logs); n > 0 && strings.HasPrefix(dep.Logs[n-1], failurePrefix) {
+			out.RecentLogs = []string{dep.Logs[n-1]}
+			out.Hint = strings.TrimPrefix(dep.Logs[n-1], failurePrefix)
+		}
 	case busy:
 		out.Stage, out.StageLabel, out.Hint = "unknown", "节点调整中", "节点正在处理部署操作，请稍后刷新。"
 	case dep.Status == "running" || dep.Status == "deployed":
@@ -351,9 +377,7 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 			parseGPUMetricsLine(strings.TrimPrefix(line, "__NEXUS_GPU__:"), &out)
 		}
 	}
-	if len(out.Logs) > 20 {
-		out.Logs = out.Logs[len(out.Logs)-20:]
-	}
+	out.Logs = limitProbeLogs(out.Logs)
 	return out
 }
 

@@ -9,7 +9,8 @@ import { apiFetch, resolveApiUrl } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
-import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
+import { deploymentAudioProtocol, playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
+import ModalDialog from "@/shared/components/ModalDialog.vue";
 import MetricCard from "@/shared/components/MetricCard.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
@@ -17,6 +18,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import DeploymentCard from "./DeploymentCard.vue";
 import OnlineNodesBanner, { type MergedNodeStatus } from "./OnlineNodesBanner.vue";
+const DeployProgressPanel = defineAsyncComponent(() => import("../recipes/DeployProgressPanel.vue"));
 const TuningReconfigureModal = defineAsyncComponent(() => import("./TuningReconfigureModal.vue"));
 import { buildParamBadges, resolveCardTelemetry } from "./deploymentHelpers";
 import { isSshNode } from "../recipes/nodeSource";
@@ -105,6 +107,27 @@ function hostNodeFor(deployment: RecipeDeploymentOut) {
 function isActiveStatus(st: string): boolean {
   const s = (st || "").toLowerCase();
   return s !== "stopped" && s !== "failed";
+}
+
+// 只记录部署编号。列表刷新后继续看同一次部署，进度面板不接收网关凭据。
+const progressId = ref("");
+const progressTarget = computed(() => {
+  const dep = deployments.value.find(d => d.id === progressId.value);
+  if (!dep) return null;
+  const { id, status, created_at, ready_at, elapsed_seconds, model_name, logs } = dep;
+  return {
+    deployment: { id, status, created_at, ready_at, elapsed_seconds, model_name, logs },
+    host: hostNodeFor(dep),
+    name: dep.recipe_name || model_name,
+    nodeName: dep.node_name,
+    protocol: deploymentAudioProtocol(dep.gateway_access?.protocol, dep.tuning_protocol || "openai-chat")
+  };
+});
+
+function openProgress(id: string): void {
+  progressId.value = id;
+  // 复用列表的首次探活和 8 秒轮询，手动刷新也走同一请求去重。
+  if (!liveMap[id] || probeErrors[id]) void probeOne(id);
 }
 
 const activeDeployments = computed(() => deployments.value.filter((d) => isActiveStatus(d.status)));
@@ -216,6 +239,7 @@ function discardProbe(id: string): void {
 // 模型可以由另一页重建。旧探针返回时即使还是同一部署编号，也不能覆盖新进度。
 watch(deployments, (current, previous) => {
   const states = new Map(current.map(d => [d.id, d.status]));
+  if (progressId.value && !states.has(progressId.value)) progressId.value = "";
   for (const before of previous) {
     const status = states.get(before.id);
     if (!status || !isActiveStatus(status) ||
@@ -790,6 +814,7 @@ function refreshAll(): void {
         :heartbeating="heartbeatingNodes.has(dep.node_id)"
         :toggling-keep-alive="updatingKeepAlive.has(dep.node_id)"
         @refresh-telemetry="refreshProbe"
+        @open-progress="openProgress"
         @open-playground="goPlayground"
         @open-tuning="(d) => { tuningTarget = d; tuningOpen = true; }"
         @request-rotate-key="(d) => { rotateTarget = d; }"
@@ -831,6 +856,27 @@ function refreshAll(): void {
         </div>
       </div>
     </div>
+
+    <ModalDialog
+      v-if="progressTarget"
+      open
+      :title="`部署进度 · ${progressTarget.name}`"
+      :subtitle="`承载节点 ${progressTarget.nodeName} · 关闭窗口不会中断部署`"
+      size="lg"
+      @close="progressId = ''"
+    >
+      <template #icon><Activity class="h-4 w-4 text-nexus-accent" /></template>
+      <DeployProgressPanel
+        :key="progressId"
+        :deployment="progressTarget.deployment"
+        :host-node="progressTarget.host"
+        :protocol="progressTarget.protocol"
+        :live-status="liveMap[progressId]"
+        :polling="pendingProbes.has(progressId)"
+        :poll-error="probeErrors[progressId]"
+        @refresh="probeOne(progressId)"
+      />
+    </ModalDialog>
 
     <!-- 严格 v-if 门控按需挂载调优重配弹窗，首屏直省 30 kB 异步分包加载 -->
     <TuningReconfigureModal

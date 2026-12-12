@@ -24,6 +24,35 @@ test("依赖包名和来源地址中的错误字样不能触发诊断或标红",
   }
 });
 
+test("vLLM 上下文超限优先于通用引擎异常并保留实际数字", () => {
+  const raw = "ValueError: To serve at least one request with the model's max seq len (1048576), (23.97 GiB KV cache is needed, which is larger than the available KV cache memory (20.91 GiB). Based on the available memory, the estimated maximum model length is 887808.";
+  const snapshot = "[部署诊断] KV 缓存不足。请求 1048576 个词元，需 23.97 GiB，可用 20.91 GiB，预计上限 887808 个词元。";
+  for (const line of [raw, snapshot]) {
+    const d = diagnoseDeploymentLogs([line, "RuntimeError: Engine core initialization failed"], "failed");
+    assert.equal(d.code, "kv_capacity");
+    assert.match(d.summary, /1048576.*23\.97.*20\.91.*887808/);
+    assert.match(d.suggestions.join(" "), /调低上下文/);
+  }
+  assert.equal(diagnoseDeploymentLogs(["INFO GPU KV cache size: 890000 tokens"], "starting"), null);
+});
+
+test("模型身份不匹配和只有下发回执的历史记录不能归因为进程崩溃", () => {
+  const mismatch = diagnoseDeploymentLogs(["[部署诊断] 模型不匹配，端口返回的模型与部署目标不一致。"], "failed");
+  assert.equal(mismatch.code, "model_mismatch");
+  const old = diagnoseDeploymentLogs(["远端启动脚本下发成功，后台正拉取权重并加载显存"], "failed");
+  assert.match(old.summary, /没有保存|未保存/);
+  assert.doesNotMatch(old.summary, /进程已退出/);
+});
+
+test("只有强制终止信号不能确定是系统内存耗尽", () => {
+  for (const signal of ["exit code 137", "SIGKILL", "Killed"]) {
+    const d = diagnoseDeploymentLogs([signal], "failed");
+    assert.equal(d.code, "terminated");
+    assert.doesNotMatch(d.title, /内存不足|OOM/);
+  }
+  assert.equal(diagnoseDeploymentLogs(["OOMKilled"], "failed").code, "host_oom");
+});
+
 test("保留真实通用异常和具体故障，即使后面还有依赖变动行", () => {
   for (const [line, code] of [
     ["RuntimeError: worker startup aborted", "generic_fail"],

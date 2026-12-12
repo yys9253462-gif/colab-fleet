@@ -152,6 +152,11 @@ class RacerModeTransitionTest(unittest.TestCase):
             self.assertIn(mode, task_reads, "模式冲突后没有重新读取新模式历史")
             expect(marker).to_have_text("真实云端申请")
             self.assertEqual(len(calls), 1, "切换模式后自动重放了申请")
+            if width == 390 and form == "历史重跑":
+                # 模式切换提示会短暂遮住底部的重试按钮，阅读后按正常路径关闭通知。
+                notice = page.get_by_test_id("nexus-toast-stack")
+                notice.get_by_role("button", name="关闭通知", exact=True).click()
+                expect(notice.get_by_text(MODE_CHANGE, exact=True)).to_be_hidden()
             self.assertEqual(send(), 200)
             check_request(1, mode)
         else:

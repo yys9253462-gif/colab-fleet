@@ -2,6 +2,7 @@
 // 单张在线模型部署卡片子组件（全模态语义图标与精准文案、安全剪贴板兜底、动态就绪边线、保活周期快切、就地重签与高亮日志终端）
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowRight,
@@ -34,6 +35,7 @@ import type { AccountPoints } from "../accounts/poolAccountPoints";
 import { deploymentAudioProtocol } from "../playground/audioCapabilities";
 import {
   adaptLiveStatusTextForModality,
+  CONTEXT_PRESETS,
   extractDownloadProgress,
   resolveModalityUiMeta
 } from "../recipes/vramEstimate";
@@ -91,6 +93,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "refresh-telemetry", id: string): void;
+  (e: "open-progress", id: string): void;
   (e: "open-playground", dep: RecipeDeploymentOut): void;
   (e: "open-tuning", dep: RecipeDeploymentOut): void;
   (e: "request-rotate-key", dep: RecipeDeploymentOut): void;
@@ -124,6 +127,14 @@ const runningWithUnknownProbe = computed(() =>
   props.liveStatus?.stage === "unknown" && ["running", "deployed"].includes(props.deployment.status)
 );
 const isStarting = computed(() => props.active && !isReadyNow.value && !runningWithUnknownProbe.value);
+// 只有明确的启动阶段才提供入口，老版本的运行记录可能没有 ready_at。
+const canViewProgress = computed(() => {
+  if (!props.active || props.liveStatus?.ready) return false;
+  const stage = props.liveStatus?.stage;
+  return ["deploying", "starting", "loading", "downloading"].includes(
+    stage && stage !== "unknown" ? stage : props.deployment.status
+  );
+});
 const startupElapsedSeconds = computed(() =>
   computeElapsedSeconds(props.deployment.created_at, frozenReadyEndMs.value, nowTickMs.value)
 );
@@ -198,7 +209,7 @@ const downloadProgress = computed(() => extractDownloadProgress(logLines.value))
 const diagnosis = computed(() => {
   if (props.active && props.liveStatus?.ready) return null;
   if (!props.active && (props.deployment.status || "").toLowerCase() === "stopped") return null;
-  return diagnoseDeploymentLogs(logLines.value, props.deployment.status);
+  return diagnoseDeploymentLogs(logLines.value, props.liveStatus?.stage === "failed" ? "failed" : props.deployment.status, CONTEXT_PRESETS);
 });
 
 const hostIsSsh = computed(() => isSshNode(props.hostNode));
@@ -475,16 +486,28 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <button
-        type="button"
-        class="nexus-btn-secondary shrink-0 transition"
-        :class="bundleCopied ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' : ''"
-        @click="void copyBundleSafely()"
-      >
-        <Check v-if="bundleCopied" class="h-3.5 w-3.5 text-emerald-500" />
-        <ClipboardCopy v-else class="h-3.5 w-3.5 text-sky-500" />
-        {{ bundleCopied ? "已复制" : freshKey ? "复制完整三件套" : "复制地址与模型" }}
-      </button>
+      <div class="flex flex-wrap items-center gap-2" :class="{ 'w-full sm:w-auto': canViewProgress }">
+        <button
+          v-if="canViewProgress"
+          type="button"
+          aria-haspopup="dialog"
+          class="nexus-btn-primary min-h-11 flex-1 whitespace-nowrap sm:min-h-9 sm:flex-none"
+          @click="emit('open-progress', deployment.id)"
+        >
+          <Activity class="h-4 w-4" aria-hidden="true" />
+          查看部署进度
+        </button>
+        <button
+          type="button"
+          class="nexus-btn-secondary shrink-0 transition"
+          :class="bundleCopied ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' : ''"
+          @click="void copyBundleSafely()"
+        >
+          <Check v-if="bundleCopied" class="h-3.5 w-3.5 text-emerald-500" />
+          <ClipboardCopy v-else class="h-3.5 w-3.5 text-sky-500" />
+          {{ bundleCopied ? "已复制" : freshKey ? "复制完整三件套" : "复制地址与模型" }}
+        </button>
+      </div>
     </div>
 
     <div v-if="hostNode?.source_type === 'colab'" class="space-y-1 border-t border-nexus-border pt-3 text-xs text-nexus-muted">
@@ -537,7 +560,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 8 类部署报错中文智能排障诊断卡（失败记录或日志检出致命报错时直出） -->
+    <!-- 部署报错中文智能排障诊断卡（失败记录或日志检出致命报错时直出） -->
     <div
       v-if="diagnosis"
       class="space-y-2 rounded-xl border border-rose-500/40 bg-rose-500/8 px-3.5 py-3 text-rose-900 dark:text-rose-100"
@@ -577,7 +600,7 @@ onBeforeUnmount(() => {
       </ul>
       <div
         v-if="diagnosis.matchedLine"
-        class="truncate rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 font-mono text-[10px] text-rose-800 dark:bg-slate-950/90 dark:text-rose-300"
+        class="break-words rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 font-mono text-[10px] text-rose-800 dark:bg-slate-950/90 dark:text-rose-300"
         :title="diagnosis.matchedLine"
       >
         命中日志：{{ diagnosis.matchedLine }}
@@ -679,7 +702,7 @@ onBeforeUnmount(() => {
           @click="toggleLogs"
         >
           <Terminal class="h-3.5 w-3.5" />
-          {{ logsOpen ? "收起日志" : "实时日志" }}
+          {{ logsOpen ? "收起日志" : active ? "实时日志" : "部署日志" }}
         </button>
       </div>
 
@@ -733,7 +756,7 @@ onBeforeUnmount(() => {
           <span class="h-2 w-2 rounded-full bg-rose-500/80" />
           <span class="h-2 w-2 rounded-full bg-amber-400/80" />
           <span class="h-2 w-2 rounded-full bg-emerald-400/80" />
-          <span class="ml-1 font-mono text-slate-300">远端推理实时日志（{{ logLines.length }} 行）</span>
+          <span class="ml-1 font-mono text-slate-300">{{ active ? "远端推理实时日志" : "已保存的部署日志" }}（{{ logLines.length }} 行）</span>
         </div>
         <div class="flex items-center gap-1.5">
           <button
@@ -760,7 +783,7 @@ onBeforeUnmount(() => {
             v-if="logsPlainText"
             :text="logsPlainText"
             label="复制日志"
-            toast-target="模型实时日志"
+            :toast-target="active ? '模型实时日志' : '部署日志'"
             variant="dark"
             size="xs"
           />

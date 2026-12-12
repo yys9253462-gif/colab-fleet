@@ -34,7 +34,7 @@ import RacerGpuPriority from "./RacerGpuPriority.vue";
 import { balanceLabel, canRaceNormally, publicBalanceUnreported } from "./racerAccounts";
 import { GPU_TIERS, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
-import { isActiveRacerTask } from "./taskStatus";
+import { isActiveRacerTask, isWonTask, racerWinDuration } from "./taskStatus";
 import ZeroCUT4Form from "./ZeroCUT4Form.vue";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
@@ -362,12 +362,8 @@ const runningTasksCount = computed(
 );
 const activeRunningTask = computed(() => runningTasks.value[0] ?? null);
 
-const wonTasks = computed(() =>
-  tasks.value.filter((t) => {
-    const st = (t.status || "").toLowerCase();
-    return st === "won" || st === "succeeded" || st === "completed" || Boolean(t.winner_gpu_type);
-  })
-);
+const wonTasks = computed(() => tasks.value.filter(isWonTask));
+const winDurations = computed(() => new Map(wonTasks.value.map(task => [task.id, racerWinDuration(task)])));
 const totalWonCount = computed(() => tasksQuery.data.value?.won_count ?? wonTasks.value.length);
 const latestWonTask = computed(() => wonTasks.value[0] ?? null);
 
@@ -889,6 +885,7 @@ function deployWonTask(task: RacerTaskOut): void {
           </div>
           <RacerLogTerminal
             :seed-logs="activeSeedLogs"
+            :win-durations="winDurations"
             :task-id="selectedTaskId"
             :task-name="selectedTask?.name"
             :running-count="selectedTaskId ? (terminalRunningTask ? 1 : 0) : runningTasksCount"
@@ -906,6 +903,7 @@ function deployWonTask(task: RacerTaskOut): void {
         <RacerTaskList
           v-if="hasTaskList || tasksQuery.isLoading.value"
           :tasks="taskListWithHistory"
+          :win-durations="winDurations"
           :selected-task-id="selectedTaskId"
           :loading="tasksQuery.isLoading.value"
           :clearing="clearHistoryMutation.isPending.value"

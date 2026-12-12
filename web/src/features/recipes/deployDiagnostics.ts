@@ -1,9 +1,11 @@
-// 模型部署日志中文智能排障诊断引擎（覆盖 9 类高频失败根因与一键修复建议，纯前端零依赖）
+// 模型部署日志中文智能排障诊断引擎（覆盖部署失败原因与处理建议，纯前端零依赖）
 
 export type DiagnosisActionKind = "redeploy" | "workbench" | "settings" | "none";
 
 export interface DeploymentDiagnosis {
   code:
+    | "kv_capacity"
+    | "model_mismatch"
     | "oom"
     | "hf_auth"
     | "hf_network"
@@ -13,6 +15,7 @@ export interface DeploymentDiagnosis {
     | "multimodal_arch_compat"
     | "cuda_arch"
     | "host_oom"
+    | "terminated"
     | "generic_fail";
   title: string;
   summary: string;
@@ -35,9 +38,18 @@ interface DiagnosisRule {
 
 const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
+    code: "model_mismatch",
+    pattern: /^\[部署诊断\] 模型不匹配/,
+    title: "服务端口返回了其他模型",
+    summary: "端口可以访问，但返回的模型标识与本次部署的目标不一致。",
+    suggestions: ["核对该显卡上的服务端口和模型标识，确认目标模型使用的端口。"],
+    actionKind: "workbench",
+    actionLabel: "查看远端工作台"
+  },
+  {
     code: "oom",
     pattern:
-      /(cuda\s+out\s+of\s+memory|torch\.outofmemoryerror|outofmemoryerror|not\s+enough\s+(?:gpu\s+)?memory|kv\s*cache.*(?:insufficient|no\s+available|cannot\s+allocate)|free\s+memory.*less\s+than|hip\s+out\s+of\s+memory|显存不足|显存溢出)/i,
+      /(cuda\s+out\s+of\s+memory|torch\.outofmemoryerror|outofmemoryerror|not\s+enough\s+(?:gpu\s+)?memory|kv\s*cache.*(?:insufficient|no\s+available|cannot\s+allocate)|free\s+memory.*less\s+than|hip\s+out\s+of\s+memory|显存不足|显存溢出|可用显存低于引擎配置)/i,
     title: "显卡显存不足（CUDA OOM）",
     summary: "模型权重与上下文缓存合计超出了当前显卡可用显存上限，推理进程启动中断。",
     suggestions: [
@@ -62,7 +74,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "hf_auth",
     pattern:
-      /(gatedrepoerror|401\s+client\s+error|403\s+client\s+error|access\s+to\s+model.*restricted|cannot\s+access\s+gated\s+repo|repositorynotfounderror|invalid\s+user\s+token|unauthorized.*huggingface)/i,
+      /(模型仓库拒绝访问|gatedrepoerror|401\s+client\s+error|403\s+client\s+error|access\s+to\s+model.*restricted|cannot\s+access\s+gated\s+repo|repositorynotfounderror|invalid\s+user\s+token|unauthorized.*huggingface)/i,
     title: "模型仓库受限或访问令牌无效（401/403）",
     summary: "该模型属于开源社区受限仓库，需要先同意协议并配置有效只读访问令牌（HF Token）。",
     suggestions: [
@@ -87,7 +99,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   {
     code: "cuda_arch",
     pattern:
-      /((?:unsupported|insufficient|requires?)[^\n]*compute\s+capability|compute\s+capability[^\n]*(?:not\s+supported|too\s+low|insufficient)|fp8\s+is\s+not\s+supported|requires?\s+sm_?(?:80|86|89|90|100)|cuda\s+driver\s+version\s+is\s+insufficient|no\s+kernel\s+image\s+is\s+available|flash_?attn.*not\s+supported|bfloat16\s+is\s+only\s+supported\s+on\s+gpus)/i,
+      /(显卡架构或驱动不兼容|(?:unsupported|insufficient|requires?)[^\n]*compute\s+capability|compute\s+capability[^\n]*(?:not\s+supported|too\s+low|insufficient)|fp8\s+is\s+not\s+supported|requires?\s+sm_?(?:80|86|89|90|100)|cuda\s+driver\s+version\s+is\s+insufficient|no\s+kernel\s+image\s+is\s+available|flash_?attn.*not\s+supported|bfloat16\s+is\s+only\s+supported\s+on\s+gpus)/i,
     title: "显卡计算架构与当前精度不兼容",
     summary: "所选精度（如原生 FP8 / BF16 / FlashAttention）需要较新的 L4 / A100 / G4 架构显卡支持。",
     suggestions: [
@@ -112,7 +124,7 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "dep_missing",
-    pattern: /(\b(?:modulenotfounderror|importerror)\s*:|no\s+module\s+named|\bpip3?\s+(?:install(?:ation)?\s+)?(?:failed|error)\b|command\s+not\s+found.*(?:vllm|sglang|llama))/i,
+    pattern: /(引擎依赖安装或导入失败|\b(?:modulenotfounderror|importerror)\s*:|no\s+module\s+named|\bpip3?\s+(?:install(?:ation)?\s+)?(?:failed|error)\b|command\s+not\s+found.*(?:vllm|sglang|llama))/i,
     title: "推理引擎依赖缺失或安装中断",
     summary: "承载节点初始化阶段部分 Python 依赖包或推理引擎未能安装完整。",
     suggestions: [
@@ -137,15 +149,24 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
   },
   {
     code: "host_oom",
-    pattern: /(oomkilled|\bkilled\b|exit\s+(?:code|status)\s*[:=]?\s*137|sigkill|cannot\s+allocate\s+memory)/i,
-    title: "宿主机系统内存不足被强杀（退出码 137）",
-    summary: "模型冷加载阶段主机内存（RAM）峰值超出容器配额，进程被内核回收。",
+    pattern: /(系统内存不足，进程被系统终止|oomkilled|out of memory: killed process|cannot\s+allocate\s+memory)/i,
+    title: "宿主机系统内存不足",
+    summary: "启动日志报告系统内存不足，请核对主机可用内存和容器内存限制。",
     suggestions: [
       "改选体积更小的 4bit 量化或 GGUF 版本降低加载期内存峰值。",
       "若同节点运行多个大模型，建议先下线旧模型释放内存后重部署。"
     ],
     actionKind: "redeploy",
     actionLabel: "换轻量量化重部署"
+  },
+  {
+    code: "terminated",
+    pattern: /进程被强制终止|\bkilled\b|exit\s+(?:code|status)\s*[:=]?\s*137\b|\bsigkill\b/i,
+    title: "模型进程被强制终止",
+    summary: "日志只确认了进程被终止，无法据此判断是否内存不足。",
+    suggestions: ["查看同一时段的系统内存记录和显卡会话状态，确认是否有资源回收或人工停止。"],
+    actionKind: "workbench",
+    actionLabel: "查看远端工作台"
   }
 ];
 
@@ -159,10 +180,46 @@ function isErrorMessage(line: string): boolean {
     /\b(?:[\w.]+(?:Error|Exception)\s*:|traceback\s*\(|(?:error|fatal|exception)\s*[:\]]|failed\s+to\b|(?:startup|install(?:ation)?|command|worker|process)\s+failed\b)/i.test(line);
 }
 
+type ContextPresets = readonly { value: number; label: string }[];
+
+// 兼容实时 vLLM 日志和后端归档的中文摘要。只展示当前报错中明确出现的数值。
+function kvCapacityDiagnosis(line: string, presets: ContextPresets): DeploymentDiagnosis | null {
+  if (!/^\[部署诊断\] KV 缓存不足|GiB\s+(?:of\s+)?KV cache is needed|larger than the maximum number of tokens that can be stored in KV cache|no available memory for the cache blocks|not enough KV cache memory/i.test(line)) {
+    return null;
+  }
+  const requested = /(?:max(?:imum)? (?:seq|model) len(?:gth)?\s*\(|请求\s*)(\d{1,9})\b/i.exec(line)?.[1];
+  const required = /\b(\d{1,5}(?:\.\d{1,6})?)\s*GiB\s+(?:of\s+)?KV cache is needed/i.exec(line)?.[1]
+    ?? /需\s*(\d{1,5}(?:\.\d{1,6})?)\s*GiB/.exec(line)?.[1];
+  const available = /(?:available KV cache memory\s*\(|可用\s*)(\d{1,5}(?:\.\d{1,6})?)\s*GiB/i.exec(line)?.[1];
+  const maximum = /(?:estimated maximum model length is\s+|maximum number of tokens that can be stored in KV cache\s*\(|预计上限\s*)(\d{1,9})\b/i.exec(line)?.[1];
+  const details = [
+    requested && `请求 ${requested} 个词元`,
+    required && `缓存需要 ${required} GiB`,
+    available && `实际可用 ${available} GiB`,
+    maximum && `引擎预计上限为 ${maximum} 个词元`
+  ].filter(Boolean);
+  const preset = maximum && [...presets].reverse().find(p =>
+    p.value < Number(maximum) && (!requested || p.value < Number(requested)));
+  return {
+    code: "kv_capacity",
+    title: "上下文过长，KV 缓存不足",
+    summary: details.length ? details.join("，") + "。" : "当前可用显存无法为所选上下文分配足够的 KV 缓存。",
+    suggestions: [
+      preset
+        ? `重新部署时先把上下文调低至 ${preset.label}（${preset.value} 个词元），为显存波动留出余量。`
+        : "重新部署时调低上下文长度，或选择可用显存更多的显卡。"
+    ],
+    matchedLine: "",
+    actionKind: "redeploy",
+    actionLabel: "调整上下文"
+  };
+}
+
 /** 从远端启动和运行日志尾部识别已知故障。 */
 export function diagnoseDeploymentLogs(
   logs?: string[] | null,
-  status?: string
+  status?: string,
+  presets: ContextPresets = []
 ): DeploymentDiagnosis | null {
   const safeLines = Array.isArray(logs)
     ? logs.slice(-120).filter((line) =>
@@ -171,7 +228,11 @@ export function diagnoseDeploymentLogs(
   const lowerStatus = (status || "").toLowerCase();
   const statusFailed = lowerStatus === "failed" || lowerStatus === "error";
 
-  // 从最后一行向前扫，优先定位最新的真实报错原因
+  // 引擎末尾的通用退出信息不能覆盖具体的缓存需求。
+  for (let i = safeLines.length - 1; i >= 0; i--) {
+    const capacity = kvCapacityDiagnosis(safeLines[i], presets);
+    if (capacity) return capacity;
+  }
   for (const rule of DIAGNOSIS_RULES) {
     for (let i = safeLines.length - 1; i >= 0; i -= 1) {
       const line = String(safeLines[i] || "").trim();
@@ -182,7 +243,7 @@ export function diagnoseDeploymentLogs(
           title: rule.title,
           summary: rule.summary,
           suggestions: rule.suggestions,
-          matchedLine: line.slice(0, 220),
+          matchedLine: line.startsWith("[部署诊断]") ? "" : line.slice(0, 220),
           actionKind: rule.actionKind,
           actionLabel: rule.actionLabel
         };
@@ -192,14 +253,18 @@ export function diagnoseDeploymentLogs(
 
   if (statusFailed) {
     const lastErrorLine = [...safeLines].reverse().find(isErrorMessage);
+    const missingSnapshot = !lastErrorLine && safeLines.some(line => line.includes("远端启动脚本下发成功"))
+      && !safeLines.some(line => line.startsWith("[部署诊断]"));
     return {
       code: "generic_fail",
-      title: "远端模型进程异常退出",
+      title: missingSnapshot ? "缺少失败时的日志" : "模型启动失败",
       summary: lastErrorLine
-        ? "进程已退出，最近的启动日志记录了以下错误。"
-        : "进程已退出，最近的启动日志没有给出具体错误原因。",
+        ? "启动日志中有报错，暂时无法确定更具体的原因。"
+        : missingSnapshot
+        ? "这条记录只保存了部署下发信息，未保存失败时的报错。"
+        : "最近的启动日志没有给出具体错误原因。",
       suggestions: [
-        "在远端工作台查看完整启动日志，核对进程退出前的输出。"
+        "若原显卡仍在线，请在重新部署前到远端工作台查看启动日志。同一端口再次部署可能覆盖旧日志。"
       ],
       matchedLine: lastErrorLine?.trim().slice(0, 220) || "",
       actionKind: "workbench",
