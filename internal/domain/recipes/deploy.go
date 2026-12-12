@@ -548,21 +548,27 @@ func (s *Service) stopReplacedAfterFailedDeploy(ctx context.Context, deps []acti
 
 // markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口，
 // 并停用其专属密钥；不确定时落为 starting 交由巡检探活裁决，密钥保留。
-func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID string, oldKilled bool, reason string) {
+func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID string, oldKilled bool, reason string) error {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	next := "starting"
 	if oldKilled {
 		next = "failed"
 	}
-	_ = db.RunWithRetry(wctx, 5, func() error {
+	err := db.RunWithRetry(wctx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(wctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if _, err := tx.ExecContext(wctx, `UPDATE recipe_deployments SET status = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, next, depID); err != nil {
+		result, err := tx.ExecContext(wctx, `UPDATE recipe_deployments SET status = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, next, depID)
+		if err != nil {
 			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return errDeploymentNoLongerActive
 		}
 		// 失败的部署不能再重配（只接受活跃部署），专属密钥已无用处，同事务停用。
 		if next == "failed" {
@@ -572,8 +578,18 @@ func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID str
 		}
 		return tx.Commit()
 	})
-	s.resetProbeFailure(depID)
-	s.writeAudit(wctx, "system", "deployment.reconfigure_failed", depID, "failed", reason+"，部署已标记为 "+next)
+	switch {
+	case errors.Is(err, errDeploymentNoLongerActive):
+		reason += "，原部署已不再运行，保留已生效的状态"
+	case err != nil:
+		reason += "，" + errReloadWriteFailed.Error()
+		err = fmt.Errorf("%w: %w", errReloadWriteFailed, err)
+	default:
+		s.resetProbeFailure(depID)
+		reason += "，部署已标记为 " + next
+	}
+	s.writeAudit(wctx, "system", "deployment.reconfigure_failed", depID, "failed", reason)
+	return err
 }
 
 func (s *Service) lockNodeOperation(ctx context.Context, mode, nodeID string) (context.Context, func(), error) {

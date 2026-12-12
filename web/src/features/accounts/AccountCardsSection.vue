@@ -6,7 +6,7 @@ import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu, maskEmail, maskSensitive } from "@/shared/utils/format";
+import { formatCu, maskAccountAlias, maskEmail, maskSensitive } from "@/shared/utils/format";
 import { ACCOUNT_RUNWAY_TIERS, GPU_TIER_SPECS, type GpuTierSpec } from "@/shared/utils/gpuTiers";
 
 type AccountOut = components["schemas"]["AccountOut"];
@@ -47,10 +47,7 @@ const emit = defineEmits<{
 
 const ui = useUiStore();
 function displayAlias(alias: string): string {
-  if (!ui.privacyMask) return alias;
-  const letters = Array.from(alias);
-  if (letters.length < 4) return (letters.length > 1 ? letters[0] : "") + "****";
-  return letters.slice(0, 2).join("") + "****" + letters[letters.length - 1];
+  return maskAccountAlias(alias, ui.privacyMask);
 }
 const searchKeyword = ref(props.initialKeyword || "");
 const debouncedKeyword = ref((props.initialKeyword || "").trim().toLowerCase());

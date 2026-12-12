@@ -216,6 +216,14 @@ export function maskSensitive(
   return `${text.slice(0, keepStart)}****${text.slice(-keepEnd)}`;
 }
 
+// 账号别名可能只有一两个字，短别名也不能完整显示。
+export function maskAccountAlias(alias: string, enabled = true): string {
+  if (!enabled) return alias;
+  const letters = Array.from(alias);
+  if (letters.length < 4) return (letters.length > 1 ? letters[0] : "") + "****";
+  return letters.slice(0, 2).join("") + "****" + letters[letters.length - 1];
+}
+
 /**
  * 邮箱地址专用脱敏打码（保留前缀首尾字符与域名）
  */

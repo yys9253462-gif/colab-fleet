@@ -16,9 +16,24 @@ const queryClient = useQueryClient();
 const route = useRoute();
 const router = useRouter();
 
+function redirectToLogin() {
+  const target = sanitizeRedirectPath(route.fullPath);
+  return router.replace(
+    target && target !== "/dashboard" && target !== "/"
+      ? { name: "login", query: { redirect: target } }
+      : { name: "login" }
+  );
+}
+
 onScopeDispose(onStoredSessionChange((hasSession) => {
   if (!hasSession) {
+    // 首次核验失败时 authenticated 已是 false，清掉错误后不会触发下面的状态监听。
+    const needsRedirect = !auth.authenticated && !route.meta.public;
     auth.markSignedOut();
+    if (needsRedirect) {
+      queryClient.clear();
+      void redirectToLogin();
+    }
     return;
   }
   queryClient.clear();
@@ -28,14 +43,9 @@ onScopeDispose(onStoredSessionChange((hasSession) => {
 watch(
   () => auth.authenticated,
   (current, previous) => {
-    if (previous && !current) queryClient.clear();
-    if (previous && !current && !route.meta.public) {
-      const safeTarget = sanitizeRedirectPath(route.fullPath);
-      void router.replace(
-        safeTarget && safeTarget !== "/dashboard" && safeTarget !== "/"
-          ? { name: "login", query: { redirect: safeTarget } }
-          : { name: "login" }
-      );
+    if (previous && !current) {
+      queryClient.clear();
+      if (!route.meta.public) void redirectToLogin();
     }
   }
 );
@@ -43,12 +53,7 @@ watch(
 async function reconnect() {
   if (!(await auth.refreshStatus())) return;
   if (!auth.authenticated && !route.meta.public) {
-    const safeTarget = sanitizeRedirectPath(route.fullPath);
-    await router.replace(
-      safeTarget && safeTarget !== "/dashboard" && safeTarget !== "/"
-        ? { name: "login", query: { redirect: safeTarget } }
-        : { name: "login" }
-    );
+    await redirectToLogin();
   } else if (auth.authenticated && route.meta.public) {
     const safeBack = sanitizeRedirectPath(route.query.redirect);
     await router.replace(safeBack || { name: "dashboard" });

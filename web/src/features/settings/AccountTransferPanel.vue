@@ -1,12 +1,14 @@
 <script setup lang="ts">
 // 账号凭证迁移：把全部账号（含授权令牌、独立代理、官方命令行环境、本站谷歌 OAuth 客户端）导出为明文文件，
 // 在另一台服务器的同一位置导入。按管理员要求不设口令，文件需妥善保管。
-import { ref } from "vue";
+import { onScopeDispose, ref } from "vue";
 import { useQueryClient } from "@tanstack/vue-query";
 import { AlertTriangle, Download, KeyRound, Upload } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias } from "@/shared/utils/format";
+import { currentLoginMarker, loginChangedEvent } from "@/shared/utils/pendingOAuth";
 
 type ExportOut = components["schemas"]["CredentialExportOutput"];
 type ImportOut = components["schemas"]["CredentialImportOutput"];
@@ -16,31 +18,6 @@ const qc = useQueryClient();
 
 const exporting = ref(false);
 const lastExport = ref<ExportOut | null>(null);
-
-async function doExport() {
-  if (exporting.value) return;
-  exporting.value = true;
-  try {
-    const out = await apiFetch<ExportOut>("/api/accounts/credentials/export", {
-      method: "POST",
-      body: {},
-      timeoutMs: 180000
-    });
-    const url = URL.createObjectURL(new Blob([out.bundle], { type: "application/json" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = out.file_name;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
-    lastExport.value = { ...out, bundle: "" };
-    ui.notify("success", `已导出 ${out.accounts} 个账号`, "文件含全部账号令牌，请妥善保管，迁移完成后删除");
-  } catch (err) {
-    ui.notify("error", "导出账号凭证失败", err instanceof Error ? err.message : "");
-  } finally {
-    exporting.value = false;
-  }
-}
-
 const importText = ref("");
 const importName = ref("");
 const importPass = ref("");
@@ -48,45 +25,132 @@ const importEncrypted = ref(false);
 const importing = ref(false);
 const importResult = ref<ImportOut | null>(null);
 
+// 会话切换时网络可能已经返回，下载和展示结果前仍需核对所属会话。
+const login = currentLoginMarker();
+const controller = new AbortController();
+const urls = new Set<string>();
+let pendingReader: FileReader | null = null;
+
+function active() {
+  return !controller.signal.aborted && login === currentLoginMarker();
+}
+
+function clearSelection() {
+  const previous = pendingReader;
+  pendingReader = null;
+  previous?.abort();
+  importText.value = "";
+  importName.value = "";
+  importPass.value = "";
+  importEncrypted.value = false;
+  importResult.value = null;
+}
+
+function revokeDownload(url: string) {
+  if (urls.delete(url)) URL.revokeObjectURL(url);
+}
+
+function discardTransfers() {
+  controller.abort();
+  clearSelection();
+  lastExport.value = null;
+  urls.forEach(revokeDownload);
+}
+
+window.addEventListener(loginChangedEvent, discardTransfers);
+onScopeDispose(() => {
+  window.removeEventListener(loginChangedEvent, discardTransfers);
+  discardTransfers();
+});
+
+function displayDetail(text: string) {
+  return ui.privacyMask ? text.replace(/账号「(.+)」/gu, (_, alias) => `账号「${maskAccountAlias(alias)}」`) : text;
+}
+
+async function doExport() {
+  if (exporting.value || !active()) return;
+  exporting.value = true;
+  try {
+    const out = await apiFetch<ExportOut>("/api/accounts/credentials/export", {
+      method: "POST",
+      body: {},
+      signal: controller.signal,
+      timeoutMs: 180000
+    });
+    if (!active()) return;
+    const url = URL.createObjectURL(new Blob([out.bundle], { type: "application/json" }));
+    urls.add(url);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = out.file_name;
+    a.click();
+    window.setTimeout(() => revokeDownload(url), 10000);
+    lastExport.value = { ...out, bundle: "" };
+    ui.notify("success", `已导出 ${out.accounts} 个账号`, "文件含全部账号令牌，请妥善保管，迁移完成后删除");
+  } catch (err) {
+    if (active()) ui.notify("error", "导出账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
+  } finally {
+    exporting.value = false;
+  }
+}
+
 function onFile(e: Event) {
   const input = e.target as HTMLInputElement;
   const f = input.files?.[0];
   input.value = "";
-  if (!f) return;
+  if (!f || importing.value || !active()) return;
+  clearSelection();
   if (f.size > 60 * 1024 * 1024) {
-    ui.notify("error", "文件过大", "账号迁移文件不应超过 60 MB");
+    ui.notify("error", "文件过大", "账号迁移文件不能超过 60 MiB");
     return;
   }
   const reader = new FileReader();
+  pendingReader = reader;
+  function readFailed() {
+    if (pendingReader !== reader || !active()) return;
+    pendingReader = null;
+    ui.notify("error", "文件读取失败", "请检查文件是否可用，再重新选择。");
+  }
+  reader.onerror = readFailed;
+  reader.onabort = readFailed;
   reader.onload = () => {
-    importText.value = String(reader.result || "");
-    importName.value = f.name;
-    importResult.value = null;
-    importPass.value = "";
+    if (pendingReader !== reader || !active()) return;
+    pendingReader = null;
+    const text = String(reader.result || "");
     try {
-      importEncrypted.value = Boolean(JSON.parse(importText.value).ciphertext);
+      importEncrypted.value = Boolean(JSON.parse(text).ciphertext);
     } catch {
-      importEncrypted.value = false;
+      ui.notify("error", "迁移文件格式错误", "请选择面板导出的账号迁移文件。");
+      return;
     }
+    importText.value = text;
+    importName.value = f.name;
   };
-  reader.readAsText(f);
+  try {
+    reader.readAsText(f);
+  } catch {
+    readFailed();
+  }
 }
 
 async function doImport() {
-  if (!importText.value || (importEncrypted.value && !importPass.value) || importing.value) return;
+  if (!active() || !importText.value || (importEncrypted.value && !importPass.value) || importing.value) return;
   importing.value = true;
   try {
     const out = await apiFetch<ImportOut>("/api/accounts/credentials/import", {
       method: "POST",
       body: importEncrypted.value ? { bundle: importText.value, passphrase: importPass.value } : { bundle: importText.value },
+      signal: controller.signal,
       timeoutMs: 180000
     });
+    if (!active()) return;
     importResult.value = out;
     importPass.value = "";
     await qc.invalidateQueries();
+    if (!active()) return;
     ui.notify(out.failed ? "info" : "success", `新建 ${out.created} 个、跳过 ${out.skipped} 个${out.failed ? `、失败 ${out.failed} 个` : ""}`, "详情见下方导入结果");
   } catch (err) {
-    ui.notify("error", "导入账号凭证失败", err instanceof Error ? err.message : "");
+    if (active()) ui.notify("error", "导入账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
   } finally {
     importing.value = false;
   }
@@ -131,21 +195,21 @@ const oauthLabel: Record<string, string> = {
         <Upload class="h-4 w-4 text-blue-600 dark:text-blue-400" />
         <h3 class="text-sm font-semibold text-nexus-text">导入账号凭证</h3>
       </div>
-      <p class="text-xs leading-relaxed text-nexus-secondary">选择从另一台服务器导出的文件。本机已有同一邮箱的账号会跳过，不会覆盖。导入的账号保持原来的状态，可以直接同步和抢卡。</p>
+      <p class="text-xs leading-relaxed text-nexus-secondary">选择从另一台服务器导出的文件。本机已有同一邮箱的账号会跳过，不会覆盖。导入后请核对授权与存储绑定，先同步余额再抢卡。</p>
       <div class="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 p-2.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
         <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
         <span>同一个谷歌账号不要在两台服务器上同时使用：两边都会抢卡、保活和扫描，可能把对方开的卡当成游离卡纳管甚至停掉。旧服务器上的卡请先停掉，或在旧服务器暂停这些账号。</span>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <label class="nexus-btn-secondary cursor-pointer py-1.5">
+        <label class="nexus-btn-secondary py-1.5" :class="importing ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
           <Upload class="h-3.5 w-3.5" />选择迁移文件
-          <input type="file" accept=".json,application/json" class="hidden" @change="onFile" />
+          <input type="file" accept=".json,application/json" class="hidden" :disabled="importing" @change="onFile" />
         </label>
         <span v-if="importName" class="truncate text-xs text-nexus-muted">{{ importName }}</span>
       </div>
       <label v-if="importEncrypted" class="block space-y-1 text-xs">
         <span class="text-nexus-muted">这个文件已加密，请输入导出时设置的迁移口令</span>
-        <input v-model="importPass" type="password" autocomplete="off" class="nexus-input" />
+        <input v-model="importPass" type="password" autocomplete="off" class="nexus-input" :disabled="importing" />
       </label>
       <div class="flex justify-end">
         <button type="button" class="nexus-btn-primary py-1.5" :disabled="!importText || (importEncrypted && !importPass) || importing" @click="doImport">
@@ -154,17 +218,17 @@ const oauthLabel: Record<string, string> = {
       </div>
       <div v-if="importResult" class="space-y-2 text-xs">
         <div class="space-y-1">
-          <div v-for="item in importResult.items" :key="item.email + item.alias" class="flex items-start justify-between gap-2 rounded-lg border border-nexus-border px-2.5 py-1.5">
+          <div v-for="(item, index) in importResult.items" :key="index" class="flex items-start justify-between gap-2 rounded-lg border border-nexus-border px-2.5 py-1.5">
             <div class="min-w-0">
-              <div class="truncate font-medium text-nexus-text">{{ item.alias }} <span class="font-normal text-nexus-muted">{{ item.email }}</span></div>
-              <div class="text-[11px] text-nexus-muted">{{ item.message }}</div>
+              <div class="truncate font-medium text-nexus-text">{{ maskAccountAlias(item.alias, ui.privacyMask) }} <span class="font-normal text-nexus-muted">{{ item.email }}</span></div>
+              <div class="text-[11px] text-nexus-muted">{{ displayDetail(item.message) }}</div>
             </div>
             <span class="shrink-0" :class="item.result === 'created' ? 'text-emerald-600' : item.result === 'failed' ? 'text-rose-600' : 'text-nexus-muted'">{{ resultLabel[item.result] || item.result }}</span>
           </div>
         </div>
         <p class="text-[11px] text-nexus-muted">{{ oauthLabel[importResult.oauth_client] || importResult.oauth_client }}</p>
         <ul v-if="importResult.warnings.length" class="space-y-1 text-[11px] text-amber-700 dark:text-amber-300">
-          <li v-for="w in importResult.warnings" :key="w">· {{ w }}</li>
+          <li v-for="(w, index) in importResult.warnings" :key="index">· {{ displayDetail(w) }}</li>
         </ul>
       </div>
     </section>

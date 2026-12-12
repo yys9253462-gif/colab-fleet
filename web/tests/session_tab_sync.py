@@ -24,6 +24,28 @@ def sign_out(page, width):
 
 
 class SessionTabSyncTest(unittest.TestCase):
+    def test_logout_while_other_tab_waits_for_reconnect(self):
+        for width in (1440, 390):
+            with self.subTest(width=width), simulation(BINARY) as (origin, pwd, browser, *_):
+                ctx = login(browser, width, origin, pwd)
+                try:
+                    first, second = ctx.new_page(), ctx.new_page()
+                    first.goto(origin + "/#/accounts")
+                    expect(first.get_by_role("heading", name="接入算力账号")).to_be_visible()
+                    second.route("**/api/auth/status",
+                                 lambda route: route.fulfill(status=503, json={"detail": "演练暂时离线"}),
+                                 times=1)
+                    second.goto(origin + "/#/settings?tab=security")
+                    retry = second.get_by_role("button", name="重新连接", exact=True)
+                    expect(retry).to_be_visible()
+                    sign_out(first, width)
+                    expect(retry).not_to_be_visible()
+                    expect(second.locator('input[autocomplete="current-password"]')).to_be_visible()
+                    sign_in(first, pwd)
+                    expect(second.get_by_role("tab", name="口令与会话")).to_have_attribute("aria-selected", "true")
+                finally:
+                    ctx.close()
+
     def test_logout_while_other_tab_is_verifying(self):
         for width in (1440, 390):
             with self.subTest(width=width), simulation(BINARY) as (origin, pwd, browser, *_):

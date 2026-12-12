@@ -3,6 +3,8 @@ package recipes
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -42,13 +44,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	readyAt := strings.TrimSpace(dep.ReadyAt)
 
 	if dep.Status == "stopped" {
-		return DeploymentLiveStatusResponse{
-			DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
-			Stage: "stopped", StageLabel: "已停服", Ready: false, ProcessAlive: false, Port: port,
-			RecentLogs: []string{}, Hint: "当前部署已停止运行。",
-			ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, dep.Status, nowTime),
-			CheckedAt: now,
-		}, nil
+		return currentDeploymentStatus(dep, port, nowTime, false), nil
 	}
 
 	if dep.Mode == string(core.ModeSimulation) {
@@ -166,52 +162,22 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	} else if dep.Status == "failed" && ready {
 		stage, label, ready, hint = "failed", "部署已失败", false, "这条失败部署记录已停用，端口当前的响应不能恢复其路由。"
 	}
-	shouldStampReady := (nextStatus == "running" && ready) || nextStatus == "failed"
+	// 远端调用期间，重配、停服或另一个探针都可能抢先完成。
+	// 条件写入未命中或本次无需写入时，核对实际状态，不回显过期的就绪标记和速度。
 	if nextStatus != dep.Status {
-		err := db.RunWithRetry(ctx, 3, func() error {
-			if nextStatus == "failed" {
-				// 失败的部署不再接受路由或重配，同事务停用其专属密钥。
-				tx, err := s.store.SQL.BeginTx(ctx, nil)
-				if err != nil {
-					return err
-				}
-				defer tx.Rollback()
-				res, err := tx.ExecContext(ctx, `
-UPDATE recipe_deployments
-SET status = ?,
-    ready_at = CASE WHEN COALESCE(ready_at, '') = '' THEN ? ELSE ready_at END
-WHERE id = ? AND status = ?`, nextStatus, now, dep.ID, dep.Status)
-				if err != nil {
-					return err
-				}
-				if n, err := res.RowsAffected(); err != nil || n == 0 {
-					return err
-				}
-				if err := disableDeploymentKeyInTx(ctx, tx, dep.ID); err != nil {
-					return err
-				}
-				return tx.Commit()
-			}
-			if shouldStampReady {
-				_, err := s.store.SQL.ExecContext(ctx, `
-UPDATE recipe_deployments
-SET status = ?,
-    ready_at = CASE WHEN COALESCE(ready_at, '') = '' THEN ? ELSE ready_at END
-WHERE id = ? AND status = ?`, nextStatus, now, dep.ID, dep.Status)
-				return err
-			}
-			_, err := s.store.SQL.ExecContext(ctx, `UPDATE recipe_deployments SET status = ? WHERE id = ? AND status = ?`, nextStatus, dep.ID, dep.Status)
-			return err
-		})
-		if err != nil {
+		readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
 			return DeploymentLiveStatusResponse{}, err
 		}
-		if shouldStampReady && readyAt == "" {
-			var saved string
-			// 条件更新可能因并发停服影响 0 行：只回显真正落库的时间，不凭空填 now。
-			if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&saved); qErr == nil && saved != "" {
-				readyAt = saved
-			}
+	}
+	if nextStatus == dep.Status || err != nil {
+		var current string
+		if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT status, COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current, &readyAt); qErr != nil {
+			return DeploymentLiveStatusResponse{}, qErr
+		}
+		if current != dep.Status || err != nil {
+			dep.Status, dep.ReadyAt = current, readyAt
+			return currentDeploymentStatus(dep, port, s.nowUTC(), errors.Is(err, ErrConflict)), nil
 		}
 	}
 	// 只有当前端口已确认部署模型身份，才向用户报告该模型的速度。
@@ -233,6 +199,63 @@ WHERE id = ? AND status = ?`, nextStatus, now, dep.ID, dep.Status)
 		ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, nextStatus, nowTime),
 		CheckedAt: now,
 	}, nil
+}
+
+// 只在应用状态跃迁时与节点部署操作互斥，远端探测全程不占用节点锁。
+// 同端口重配会暂时停掉旧进程，此时不能据探针回执关闭路由和专属密钥。
+func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now string) (string, error) {
+	ctx, release, err := s.lockNodeOperation(ctx, dep.Mode, dep.NodeID)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	var readyAt string
+	err = db.RunWithRetry(ctx, 3, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		stamp := nextStatus == "running" || nextStatus == "failed"
+		err = tx.QueryRowContext(ctx, `
+UPDATE recipe_deployments
+SET status = ?, ready_at = CASE WHEN ? AND COALESCE(ready_at, '') = '' THEN ? ELSE ready_at END
+WHERE id = ? AND status = ? RETURNING COALESCE(ready_at, '')`, nextStatus, stamp, now, dep.ID, dep.Status).Scan(&readyAt)
+		if err != nil {
+			return err
+		}
+		if nextStatus == "failed" {
+			if err := disableDeploymentKeyInTx(ctx, tx, dep.ID); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+	return readyAt, err
+}
+
+// 当旧探测失效时只返回控制面已确认的状态，避免混入旧端口的日志或计时。
+func currentDeploymentStatus(dep RecipeDeploymentOut, port int, now time.Time, busy bool) DeploymentLiveStatusResponse {
+	out := DeploymentLiveStatusResponse{
+		DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
+		Port: port, RecentLogs: []string{}, ReadyAt: dep.ReadyAt,
+		ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, dep.ReadyAt, dep.Status, now),
+		CheckedAt:      now.Format("2006-01-02T15:04:05Z"),
+	}
+	switch {
+	case dep.Status == "stopped":
+		out.Stage, out.StageLabel, out.Hint = "stopped", "已停服", "当前部署已停止运行。"
+	case dep.Status == "failed":
+		out.Stage, out.StageLabel, out.Hint = "failed", "部署已失败", "当前部署已失败，请检查启动日志。"
+	case busy:
+		out.Stage, out.StageLabel, out.Hint = "unknown", "节点调整中", "节点正在处理部署操作，请稍后刷新。"
+	case dep.Status == "running" || dep.Status == "deployed":
+		out.Stage, out.StageLabel, out.Hint = "ready", "已就绪", "更新的探测已确认模型就绪。"
+		out.Ready, out.ProcessAlive = true, true
+	default:
+		out.Stage, out.StageLabel, out.Hint = "starting", "启动中", "部署状态已更新，请稍后刷新。"
+	}
+	return out
 }
 
 // persistReadyAtIfEmpty 原子记录部署首次就绪或失败时间，已存在非空 ready_at 时绝不覆写。

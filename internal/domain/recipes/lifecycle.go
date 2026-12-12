@@ -17,6 +17,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
+var errReloadWriteFailed = errors.New("重载未成功，部署状态回写失败，请刷新在线模型并核对远端进程")
 var errDeploymentNoLongerActive = fmt.Errorf("%w: 部署已不再运行，请刷新在线模型后重试", ErrConflict)
 
 // 先定位目标节点以取得与停服、替换操作相同的锁，再读取本次可以修改的部署。
@@ -249,7 +250,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			// 只有端口变更时已主动清理旧端口，或脚本里的端口守卫确实执行完毕（输出完成标记）时，才能断定旧进程已不在；
 			// 脚本在守卫之前就失败时旧进程仍健康，不能落为 failed。
 			oldKilled := port != oldPort || strings.Contains(reloadOut, runtimes.PortGuardDoneMarker)
-			s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, fmt.Sprintf("原地重载下发失败（退出码 %d）", code))
+			if err := s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, fmt.Sprintf("原地重载下发失败（退出码 %d）", code)); err != nil {
+				return DeploymentReconfigureResponse{}, err
+			}
 			return DeploymentReconfigureResponse{}, fmt.Errorf("远端原地重载失败（退出码 %d）: %v", code, execErr)
 		}
 		newStatus = "starting"

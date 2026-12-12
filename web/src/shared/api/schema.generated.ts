@@ -204,7 +204,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 从加密迁移文件导入账号；邮箱已存在的账号跳过 */
+        /** 从明文或加密迁移文件导入账号；邮箱已存在的账号跳过 */
         post: operations["import-account-credentials"];
         delete?: never;
         options?: never;
@@ -2971,7 +2971,7 @@ export interface components {
             includes_oauth_client: boolean;
         };
         CredentialImportInput: {
-            /** @description 导出的迁移文件内容 */
+            /** @description 导出的迁移文件内容，最多 60 MiB */
             bundle: string;
             /** @description 文件加密时导出所设的迁移口令；明文文件不需要 */
             passphrase?: string;

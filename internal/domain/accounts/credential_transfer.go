@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/argon2"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 // 账号凭证迁移包：所有账号的谷歌授权令牌、独立代理、官方 CLI 环境与本站 OAuth 客户端，便于搬到另一台服务器。
@@ -29,7 +30,8 @@ import (
 const (
 	transferFormat      = "colab-fleet-accounts"
 	transferVersion     = 1
-	transferMaxCLIBytes = 4 << 20 // 单个账号 CLI 环境最多 4 MiB（不含日志与历史）
+	transferMaxBytes    = 60 << 20 // 与迁移页面的文件限制一致
+	transferMaxCLIBytes = 4 << 20  // 单个账号 CLI 环境最多 4 MiB（不含日志与历史）
 	transferMinPass     = 12
 )
 
@@ -40,7 +42,7 @@ type CredentialExportInput struct {
 	Passphrase string `json:"passphrase,omitempty" maxLength:"256" doc:"可选：给导出文件加密的迁移口令（至少 12 位）；不填则导出明文文件"`
 }
 
-// CredentialExportOutput 导出结果：bundle 为加密后的文件内容。
+// CredentialExportOutput 导出结果：bundle 为明文或加密文件内容。
 type CredentialExportOutput struct {
 	FileName            string `json:"file_name"`
 	Bundle              string `json:"bundle" doc:"迁移文件内容（JSON 文本），请原样保存"`
@@ -52,7 +54,7 @@ type CredentialExportOutput struct {
 
 // CredentialImportInput 导入账号凭证。
 type CredentialImportInput struct {
-	Bundle     string `json:"bundle" minLength:"1" maxLength:"60000000" doc:"导出的迁移文件内容"`
+	Bundle     string `json:"bundle" minLength:"1" maxLength:"62914560" doc:"导出的迁移文件内容，最多 60 MiB"`
 	Passphrase string `json:"passphrase,omitempty" maxLength:"256" doc:"文件加密时导出所设的迁移口令；明文文件不需要"`
 }
 
@@ -107,6 +109,7 @@ type transferBatch struct {
 }
 
 type transferAccount struct {
+	transferOrigin
 	Alias          string            `json:"alias"`
 	Email          string            `json:"email"`
 	Tier           string            `json:"tier"`
@@ -276,11 +279,19 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 	if passphrase != "" && len([]rune(passphrase)) < transferMinPass {
 		return CredentialExportOutput{}, fmt.Errorf("%w：迁移口令至少 %d 位", ErrInvalidInput, transferMinPass)
 	}
-	reader := s.store.Reader()
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	reader, err := s.store.Reader().BeginTx(ctx, opts)
+	if err != nil {
+		return CredentialExportOutput{}, err
+	}
+	defer reader.Rollback()
 	// ManagedCLIAccountSQL 引用 accounts 表名，这里不给账号表起别名。
 	rows, err := reader.QueryContext(ctx, `SELECT accounts.id, accounts.alias, accounts.email, accounts.tier, accounts.role, accounts.status, accounts.note,
 		COALESCE(st.email, ''), COALESCE(accounts.proxy_encrypted, ''), COALESCE(accounts.credentials_encrypted, ''),
-		accounts.cu_balance, accounts.cu_total_granted, CASE WHEN `+ManagedCLIAccountSQL+` THEN accounts.cli_profile_dir ELSE '' END
+		accounts.cu_balance, accounts.cu_total_granted, CASE WHEN `+ManagedCLIAccountSQL+` THEN accounts.cli_profile_dir ELSE '' END`+transferOriginColumns+`
 		FROM accounts LEFT JOIN accounts st ON st.id = accounts.storage_account_id ORDER BY accounts.created_at, accounts.id`)
 	if err != nil {
 		return CredentialExportOutput{}, err
@@ -293,7 +304,8 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 	for rows.Next() {
 		var r row
 		if err := rows.Scan(&r.id, &r.acc.Alias, &r.acc.Email, &r.acc.Tier, &r.acc.Role, &r.acc.Status, &r.acc.Note,
-			&r.acc.StorageEmail, &r.proxyEnc, &r.credsEnc, &r.acc.CUBalance, &r.acc.CUTotalGranted, &r.cliID); err != nil {
+			&r.acc.StorageEmail, &r.proxyEnc, &r.credsEnc, &r.acc.CUBalance, &r.acc.CUTotalGranted, &r.cliID,
+			&r.acc.BindingMode, &r.acc.SubjectHash, &r.acc.BalanceSynced, &r.acc.ObservedAt, &r.acc.OfficialSnapshot, &r.acc.ObservedBalance, &r.acc.ObservedRate); err != nil {
 			_ = rows.Close()
 			return CredentialExportOutput{}, err
 		}
@@ -305,6 +317,14 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 	}
 	if len(list) == 0 {
 		return CredentialExportOutput{}, fmt.Errorf("%w：当前没有可导出的账号", ErrInvalidInput)
+	}
+	// 同一快照只读两次。解密和读取命令行目录前释放连接。
+	batches, err := loadAllAccountBatchesMap(ctx, reader)
+	if err != nil {
+		return CredentialExportOutput{}, err
+	}
+	if err = reader.Commit(); err != nil {
+		return CredentialExportOutput{}, err
 	}
 	payload := transferPayload{Accounts: make([]transferAccount, 0, len(list))}
 	out := CredentialExportOutput{Accounts: len(list)}
@@ -320,9 +340,6 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 			if err := s.vault.DecryptJSON(r.credsEnc, &acc.Credentials); err != nil {
 				return CredentialExportOutput{}, fmt.Errorf("解密账号「%s」的授权凭据失败: %w", acc.Alias, err)
 			}
-			if r.cliID == "" {
-				needClient = true
-			}
 		}
 		if r.cliID != "" {
 			dir, err := checkedCLIProfile(s.settings.DataDir, r.cliID)
@@ -334,20 +351,13 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 			}
 			out.CLIAccounts++
 		}
-		batches, err := reader.QueryContext(ctx, `SELECT granted_cu, remaining_cu, granted_at, expires_at, note FROM cu_batches WHERE account_id = ? ORDER BY granted_at, id`, r.id)
-		if err != nil {
-			return CredentialExportOutput{}, err
+		if acc.needsTransferClient() {
+			needClient = true
 		}
-		acc.Batches = []transferBatch{}
-		for batches.Next() {
-			var b transferBatch
-			if err := batches.Scan(&b.GrantedCU, &b.RemainingCU, &b.GrantedAt, &b.ExpiresAt, &b.Note); err != nil {
-				_ = batches.Close()
-				return CredentialExportOutput{}, err
-			}
-			acc.Batches = append(acc.Batches, b)
+		acc.Batches = make([]transferBatch, 0, len(batches[r.id]))
+		for _, b := range batches[r.id] {
+			acc.Batches = append(acc.Batches, transferBatch{GrantedCU: b.grantedCU, RemainingCU: b.remainingCU, GrantedAt: b.grantedAt, ExpiresAt: b.expiresAt, Note: b.note})
 		}
-		_ = batches.Close()
 		payload.Accounts = append(payload.Accounts, acc)
 	}
 	if needClient {
@@ -367,6 +377,9 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 	if err != nil {
 		return CredentialExportOutput{}, err
 	}
+	if len(bundle) > transferMaxBytes {
+		return CredentialExportOutput{}, fmt.Errorf("%w：迁移文件超过 60 MiB，无法在新服务器导入，请先精简命令行环境", ErrInvalidInput)
+	}
 	out.Bundle = string(bundle)
 	out.FileName = "colab-fleet-accounts-" + now.In(time.FixedZone("CST", 8*3600)).Format("20060102-150405") + ".json"
 	s.writeAuditLog(ctx, actor, "account.credentials_export", "accounts", "ok",
@@ -377,45 +390,19 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 
 // ImportCredentials 从加密迁移文件导入账号；邮箱已存在的账号跳过，保持原状。
 func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInput, actor string) (CredentialImportOutput, error) {
+	if len(in.Bundle) > transferMaxBytes {
+		return CredentialImportOutput{}, fmt.Errorf("%w：迁移文件超过 60 MiB", ErrInvalidInput)
+	}
 	payload, err := openTransfer(in.Bundle, in.Passphrase)
 	if err != nil {
 		return CredentialImportOutput{}, err
 	}
-	out := CredentialImportOutput{Items: []CredentialImportItem{}, Warnings: []string{}, OAuthClient: "none"}
-	needClient := false
-	created := map[string]string{} // email(lower) -> 新账号编号
-	for _, acc := range payload.Accounts {
-		item := CredentialImportItem{Alias: acc.Alias, Email: MaskEmail(acc.Email)}
-		id, msg, err := s.importTransferAccount(ctx, acc)
-		switch {
-		case err != nil:
-			item.Result, item.Message = "failed", err.Error()
-			out.Failed++
-		case id == "":
-			item.Result, item.Message = "skipped", msg
-			out.Skipped++
-		default:
-			item.Result, item.Message, item.AccountID = "created", msg, id
-			created[strings.ToLower(strings.TrimSpace(acc.Email))] = id
-			out.Created++
-			if len(acc.Credentials) > 0 && len(acc.CLIFiles) == 0 {
-				needClient = true
-			}
-		}
-		out.Items = append(out.Items, item)
+	if len(payload.Accounts) == 0 {
+		return CredentialImportOutput{}, fmt.Errorf("%w：迁移文件没有账号，请重新选择导出文件", ErrInvalidInput)
 	}
-	// 存储账号绑定按邮箱对应，放在全部账号建好之后。
-	for _, acc := range payload.Accounts {
-		id := created[strings.ToLower(strings.TrimSpace(acc.Email))]
-		if id == "" || strings.TrimSpace(acc.StorageEmail) == "" {
-			continue
-		}
-		var storageID string
-		if err := s.store.Reader().QueryRowContext(ctx, `SELECT id FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)) AND role IN ('storage','hybrid')`, acc.StorageEmail).Scan(&storageID); err == nil && storageID != id {
-			_, _ = s.store.SQL.ExecContext(ctx, `UPDATE accounts SET storage_account_id = ? WHERE id = ?`, storageID, id)
-		} else {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("账号「%s」原绑定的存储账号不在本机，已不绑定存储账号。", acc.Alias))
-		}
+	out, needClient, err := s.importTransferRows(ctx, payload.Accounts)
+	if err != nil {
+		return CredentialImportOutput{}, err
 	}
 	if payload.OAuthClient != nil && strings.TrimSpace(payload.OAuthClient.ClientID) != "" {
 		state, err := s.adoptTransferOAuthClient(ctx, *payload.OAuthClient)
@@ -439,7 +426,7 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 	return out, nil
 }
 
-func (s *Service) importTransferAccount(ctx context.Context, acc transferAccount) (string, string, error) {
+func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc transferAccount, staged *[]string) (string, string, error) {
 	alias, err := sanitizeAlias(acc.Alias)
 	if err != nil {
 		return "", "", err
@@ -472,7 +459,7 @@ func (s *Service) importTransferAccount(ctx context.Context, acc transferAccount
 		}
 	}
 	var exists bool
-	if err := s.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)))`, email).Scan(&exists); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)))`, email).Scan(&exists); err != nil {
 		return "", "", err
 	}
 	if exists {
@@ -542,17 +529,6 @@ func (s *Service) importTransferAccount(ctx context.Context, acc transferAccount
 	nowISO := formatISOUTC(now)
 	accID := "acc-" + uuid.NewString()[:10]
 	err = func() error {
-		tx, err := s.store.SQL.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email)) = LOWER(TRIM(?)))`, email).Scan(&exists); err != nil {
-			return err
-		}
-		if exists {
-			return errTransferDuplicate
-		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO accounts (
 				id, alias, email, tier, role, status, note, proxy_encrypted, proxy_url_masked, credentials_encrypted,
 				cu_balance, cu_total_granted, burn_rate_per_hour, created_at, updated_at
@@ -562,9 +538,10 @@ func (s *Service) importTransferAccount(ctx context.Context, acc transferAccount
 			return err
 		}
 		for _, b := range acc.Batches {
-			if b.GrantedCU < 0 || b.RemainingCU < 0 || math.IsNaN(b.GrantedCU+b.RemainingCU) || math.IsInf(b.GrantedCU+b.RemainingCU, 0) ||
-				strings.TrimSpace(b.GrantedAt) == "" || strings.TrimSpace(b.ExpiresAt) == "" {
-				return fmt.Errorf("%w：计算单元批次无效", ErrInvalidInput)
+			granted, ok := parseISOUTC(b.GrantedAt)
+			expires, valid := parseISOUTC(b.ExpiresAt)
+			if !ok || !valid || !expires.After(granted) || b.GrantedCU < 0 || b.RemainingCU < 0 || b.RemainingCU > b.GrantedCU || math.IsNaN(b.GrantedCU+b.RemainingCU) || math.IsInf(b.GrantedCU+b.RemainingCU, 0) {
+				return fmt.Errorf("%w：计算单元批次的发放量、剩余量或有效期无效", ErrInvalidInput)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				"batch-"+uuid.NewString()[:10], accID, round4(b.GrantedCU), round4(b.RemainingCU), b.GrantedAt, b.ExpiresAt, truncateRunes(b.Note, 200)); err != nil {
@@ -572,27 +549,29 @@ func (s *Service) importTransferAccount(ctx context.Context, acc transferAccount
 			}
 		}
 		if cliID != "" {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO cli_account_environments (id, alias, expires_at, result_status, account_id) VALUES (?, ?, ?, 'registered', ?)`,
-				cliID, cliID, nowISO, accID); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO cli_account_environments (id, alias, expires_at, result_status, account_id,balance_synced) VALUES (?, ?, ?, 'registered', ?,?)`,
+				cliID, cliID, nowISO, accID, acc.BalanceSynced); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cli_profile_dir = ? WHERE id = ?`, cliID, accID); err != nil {
 				return err
 			}
 		}
-		return tx.Commit()
+		return acc.restoreTransferOrigin(ctx, tx, accID, email)
 	}()
 	if err != nil {
 		if cliDir != "" {
 			_ = os.RemoveAll(cliDir)
 		}
-		if errors.Is(err, errTransferDuplicate) {
-			return "", "本机已有同一邮箱的账号，保持原样未覆盖", nil
-		}
 		return "", "", err
+	}
+	if cliDir != "" {
+		*staged = append(*staged, cliDir)
 	}
 	msg := "已导入"
 	switch {
+	case cliID != "" && acc.BalanceSynced == 0 && !acc.needsTransferClient():
+		msg = "已导入官方命令行环境，余额未确认，请先同步再抢卡"
 	case cliID != "":
 		msg = "已导入官方命令行授权环境，可直接同步余额和抢卡"
 	case credsEnc != "":
@@ -602,8 +581,6 @@ func (s *Service) importTransferAccount(ctx context.Context, acc transferAccount
 	}
 	return accID, msg, nil
 }
-
-var errTransferDuplicate = errors.New("duplicate")
 
 // adoptTransferOAuthClient 本机未配置谷歌 OAuth 客户端时保存迁移文件里的客户端（加密存入系统设置）。
 func (s *Service) adoptTransferOAuthClient(ctx context.Context, client transferOAuthClient) (string, error) {

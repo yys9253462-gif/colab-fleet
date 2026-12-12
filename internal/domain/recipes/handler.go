@@ -24,6 +24,8 @@ func mapServiceError(err error) error {
 		return nil
 	}
 	switch {
+	case errors.Is(err, errReloadWriteFailed):
+		return huma.Error500InternalServerError(errReloadWriteFailed.Error())
 	case errors.Is(err, ErrNotFound), errors.Is(err, sql.ErrNoRows):
 		return huma.Error404NotFound("请求的模型配方或部署记录不存在")
 	case errors.Is(err, ErrBuiltinProtected), errors.Is(err, ErrBadRequest), errors.Is(err, ErrVRAMBlocked):

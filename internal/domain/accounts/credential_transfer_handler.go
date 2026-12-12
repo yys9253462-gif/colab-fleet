@@ -37,7 +37,8 @@ func registerCredentialTransfer(api huma.API, svc *Service, authSvc *auth.Servic
 		Body          CredentialImportInput `json:"body"`
 	}
 	huma.Register(api, huma.Operation{OperationID: "import-account-credentials", Method: http.MethodPost, Path: "/api/accounts/credentials/import",
-		MaxBodyBytes: 64 << 20, Summary: "从加密迁移文件导入账号；邮箱已存在的账号跳过", Tags: tags},
+		// 文件作为 JSON 字符串传输，预留转义和外层字段空间。解包后仍严格限制 60 MiB。
+		MaxBodyBytes: 2*transferMaxBytes + 4096, Summary: "从明文或加密迁移文件导入账号；邮箱已存在的账号跳过", Tags: tags},
 		func(ctx context.Context, in *importInput) (*struct{ Body CredentialImportOutput }, error) {
 			if _, err := auth.MustAuth(ctx, authSvc, in.Authorization); err != nil {
 				return nil, err

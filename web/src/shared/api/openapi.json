@@ -1801,8 +1801,8 @@
         "additionalProperties": false,
         "properties": {
           "bundle": {
-            "description": "导出的迁移文件内容",
-            "maxLength": 60000000,
+            "description": "导出的迁移文件内容，最多 60 MiB",
+            "maxLength": 62914560,
             "minLength": 1,
             "type": "string"
           },
@@ -9676,7 +9676,7 @@
             "description": "Error"
           }
         },
-        "summary": "从加密迁移文件导入账号；邮箱已存在的账号跳过",
+        "summary": "从明文或加密迁移文件导入账号；邮箱已存在的账号跳过",
         "tags": [
           "账号保险库"
         ]
