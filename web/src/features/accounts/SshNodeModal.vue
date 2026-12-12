@@ -9,6 +9,8 @@ import {
   EyeOff,
   FileKey2,
   Info,
+  KeyRound,
+  LoaderCircle,
   Server,
   ShieldCheck,
   Upload
@@ -17,6 +19,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
+import "./poolDialog.css";
 
 type CreateSSHNodeRequest = components["schemas"]["CreateSSHNodeRequest"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
@@ -267,8 +270,10 @@ const createMutation = useMutation({
     if (firstInvalid) {
       formError.value = fieldErrors[firstInvalid];
       await nextTick();
-      document.getElementById(`ssh-field-${firstInvalid}`)?.scrollIntoView({
-        behavior: "smooth",
+      const invalidField = document.getElementById(`ssh-field-${firstInvalid}`);
+      invalidField?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus({ preventScroll: true });
+      invalidField?.scrollIntoView({
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
         block: "center"
       });
       throw new Error(fieldErrors[firstInvalid]);
@@ -313,161 +318,155 @@ const createMutation = useMutation({
 <template>
   <ModalDialog
     :open="open"
-    title="纳管自有安全外壳显卡机"
-    subtitle="将家庭或机房自有显卡服务器接入统一调度池，零计算单元扣费"
+    title="纳管自有主机"
+    subtitle="通过 SSH 将自有显卡接入显卡池，不消耗 Colab 计算单元。"
     size="lg"
     :busy="createMutation.isPending.value"
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <div class="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/12 text-indigo-600 dark:text-indigo-400">
-        <Server class="h-4 w-4" />
-      </div>
+      <span class="pool-dialog-mark" aria-hidden="true"><Server class="h-[18px] w-[18px]" /></span>
     </template>
 
-    <div
-      class="mb-3.5 flex items-start gap-2 rounded-xl border border-sky-500/25 bg-sky-500/8 px-3 py-2 text-[11px] leading-relaxed text-sky-700 dark:text-sky-300 sm:px-3.5 sm:py-2.5 sm:text-xs"
+    <form
+      id="ssh-node-form"
+      class="pool-dialog-body space-y-4"
+      novalidate
+      @submit.prevent="createMutation.mutate()"
     >
-      <Info class="mt-0.5 h-4 w-4 shrink-0" />
-      <span>
-        支持直接粘贴 <code class="font-mono">ubuntu@主机:2222</code> 自动拆填；支持私网局域网显卡机，自动拦截本机回环与云元数据地址。
-      </span>
-    </div>
-
-    <div
-      v-if="formError"
-      role="alert"
-      class="mb-3.5 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
-    >
-      <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
-      <span>{{ formError }}</span>
-    </div>
-
-    <form id="ssh-node-form" class="space-y-3 text-xs sm:space-y-3.5" novalidate @submit.prevent="createMutation.mutate()">
-      <!-- 常见自有显卡一键快选预设 -->
-      <div class="space-y-1.5">
-        <div class="flex items-center gap-1.5 text-[11px] font-medium text-nexus-muted">
-          <Cpu class="h-3.5 w-3.5 text-indigo-500" />
-          <span>常见自有显卡快选（一键联动型号与显存）</span>
-        </div>
-        <div class="flex flex-wrap gap-1.5">
-          <button
-            v-for="preset in GPU_PRESETS"
-            :key="preset.gpuType"
-            type="button"
-            class="min-h-[32px] rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:min-h-0"
-            :class="
-              form.gpu_type === preset.gpuType
-                ? 'border-indigo-500/50 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300'
-                : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted hover:border-indigo-500/35 hover:text-nexus-text'
-            "
-            @click="applyGpuPreset(preset)"
-          >
-            {{ preset.label }}
-          </button>
-        </div>
+      <div v-if="formError" role="alert" class="pool-dialog-error">
+        <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+        <span>{{ formError }}</span>
       </div>
 
-      <div class="grid gap-3 sm:grid-cols-2">
-        <div id="ssh-field-name">
-          <label class="mb-1 block font-medium text-nexus-muted">节点名称 <span class="text-rose-500">*</span></label>
-          <input
-            v-model="form.name"
-            type="text"
-            placeholder="例如：工作室双卡 4090 主机"
-            class="nexus-input"
-            :class="fieldErrors.name ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
-            @input="fieldErrors.name = ''; formError = ''"
-          />
-          <p v-if="fieldErrors.name" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-            {{ fieldErrors.name }}
-          </p>
+      <section class="space-y-3" aria-labelledby="ssh-device-title">
+        <h4 id="ssh-device-title" class="pool-dialog-title">
+          <Cpu aria-hidden="true" /> 主机与显卡
+        </h4>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div id="ssh-field-name">
+            <label for="ssh-name">节点名称 <span aria-hidden="true">*</span></label>
+            <input
+              id="ssh-name"
+              v-model="form.name"
+              aria-required="true"
+              :aria-invalid="Boolean(fieldErrors.name)"
+              :aria-describedby="fieldErrors.name ? 'ssh-name-error' : undefined"
+              type="text"
+              placeholder="例如：工作室双卡 4090 主机"
+              class="nexus-input"
+              @input="fieldErrors.name = ''; formError = ''"
+            />
+            <p v-if="fieldErrors.name" id="ssh-name-error" role="alert">{{ fieldErrors.name }}</p>
+          </div>
+          <div>
+            <label for="ssh-note">备注（可选）</label>
+            <input id="ssh-note" v-model="form.note" type="text" placeholder="例如：局域网千兆直连" class="nexus-input" />
+          </div>
         </div>
-        <div>
-          <label class="mb-1 block font-medium text-nexus-muted">显卡型号</label>
-          <input
-            v-model="form.gpu_type"
-            type="text"
-            placeholder="例如：RTX-4090-24GB / H100-80GB"
-            class="nexus-input font-mono"
-          />
+        <div class="gpu-settings">
+          <p class="mb-2 text-nexus-secondary">选择预设可填入型号、显存和磁盘容量，也可以手动调整。</p>
+          <div class="gpu-presets" role="group" aria-label="常用显卡预设">
+            <button
+              v-for="preset in GPU_PRESETS"
+              :key="preset.gpuType"
+              type="button"
+              :aria-label="preset.label"
+              :aria-pressed="form.gpu_type === preset.gpuType && form.vram_total_gb === preset.vramGb && form.disk_total_gb === preset.diskGb"
+              @click="applyGpuPreset(preset)"
+            >
+              <strong>{{ preset.label.split(" · ")[0] }}</strong>
+              <span class="num-tabular">{{ preset.vramGb }} GB</span>
+            </button>
+          </div>
+          <div class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-[2fr_1fr_1fr]">
+            <div class="col-span-2 sm:col-span-1">
+              <label for="ssh-gpu">显卡型号</label>
+              <input id="ssh-gpu" v-model="form.gpu_type" type="text" placeholder="例如：RTX-4090-24GB / H100-80GB" class="nexus-input font-mono" />
+            </div>
+            <div>
+              <label for="ssh-vram">总显存（GB）</label>
+              <input id="ssh-vram" v-model.number="form.vram_total_gb" type="number" min="1" inputmode="decimal" class="nexus-input num-tabular" />
+            </div>
+            <div>
+              <label for="ssh-disk">可用磁盘（GB）</label>
+              <input id="ssh-disk" v-model.number="form.disk_total_gb" type="number" min="10" inputmode="decimal" class="nexus-input num-tabular" />
+            </div>
+          </div>
         </div>
-      </div>
+      </section>
 
-      <!-- 主机地址 + 手机紧凑双列端口与登录用户 -->
-      <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div id="ssh-field-ssh_host" class="col-span-2">
-          <label class="mb-1 block font-medium text-nexus-muted">主机地址（可贴 user@host:port）<span class="text-rose-500">*</span></label>
-          <input
-            v-model="form.ssh_host"
-            type="text"
-            placeholder="192.168.1.50 或 gpu.example.com"
-            class="nexus-input font-mono"
-            :class="fieldErrors.ssh_host ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
-            @paste="handleHostPaste"
-            @blur="handleHostBlur"
-            @input="fieldErrors.ssh_host = ''; formError = ''"
-          />
-          <p v-if="fieldErrors.ssh_host" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-            {{ fieldErrors.ssh_host }}
-          </p>
+      <section class="space-y-3" aria-labelledby="ssh-connection-title">
+        <h4 id="ssh-connection-title" class="pool-dialog-title">
+          <KeyRound aria-hidden="true" /> SSH 连接
+        </h4>
+        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div id="ssh-field-ssh_host" class="col-span-2">
+            <label for="ssh-host">主机地址 <span aria-hidden="true">*</span></label>
+            <input
+              id="ssh-host"
+              v-model="form.ssh_host"
+              aria-required="true"
+              :aria-invalid="Boolean(fieldErrors.ssh_host)"
+              :aria-describedby="fieldErrors.ssh_host ? 'ssh-host-error' : 'ssh-host-hint'"
+              type="text"
+              placeholder="192.168.1.50 或 gpu.example.com"
+              autocapitalize="off"
+              spellcheck="false"
+              class="nexus-input font-mono"
+              @paste="handleHostPaste"
+              @blur="handleHostBlur"
+              @input="fieldErrors.ssh_host = ''; formError = ''"
+            />
+            <p v-if="fieldErrors.ssh_host" id="ssh-host-error" role="alert">{{ fieldErrors.ssh_host }}</p>
+          </div>
+          <div id="ssh-field-ssh_port">
+            <label for="ssh-port">端口 <span aria-hidden="true">*</span></label>
+            <input
+              id="ssh-port"
+              v-model.number="form.ssh_port"
+              aria-required="true"
+              :aria-invalid="Boolean(fieldErrors.ssh_port)"
+              :aria-describedby="fieldErrors.ssh_port ? 'ssh-port-error' : undefined"
+              type="number"
+              inputmode="numeric"
+              min="1"
+              max="65535"
+              class="nexus-input num-tabular"
+              @input="fieldErrors.ssh_port = ''; formError = ''"
+            />
+            <p v-if="fieldErrors.ssh_port" id="ssh-port-error" role="alert">{{ fieldErrors.ssh_port }}</p>
+          </div>
+          <div id="ssh-field-ssh_user">
+            <label for="ssh-user">登录用户 <span aria-hidden="true">*</span></label>
+            <input
+              id="ssh-user"
+              v-model="form.ssh_user"
+              aria-required="true"
+              :aria-invalid="Boolean(fieldErrors.ssh_user)"
+              :aria-describedby="fieldErrors.ssh_user ? 'ssh-user-error' : undefined"
+              type="text"
+              autocapitalize="off"
+              spellcheck="false"
+              class="nexus-input font-mono"
+              @input="fieldErrors.ssh_user = ''; formError = ''"
+            />
+            <p v-if="fieldErrors.ssh_user" id="ssh-user-error" role="alert">{{ fieldErrors.ssh_user }}</p>
+          </div>
         </div>
-        <div id="ssh-field-ssh_port">
-          <label class="mb-1 block font-medium text-nexus-muted">端口</label>
-          <input
-            v-model.number="form.ssh_port"
-            type="number"
-            min="1"
-            max="65535"
-            class="nexus-input font-mono num-tabular"
-            :class="fieldErrors.ssh_port ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
-            @input="fieldErrors.ssh_port = ''; formError = ''"
-          />
-          <p v-if="fieldErrors.ssh_port" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-            {{ fieldErrors.ssh_port }}
-          </p>
-        </div>
-        <div id="ssh-field-ssh_user">
-          <label class="mb-1 block font-medium text-nexus-muted">登录用户 <span class="text-rose-500">*</span></label>
-          <input
-            v-model="form.ssh_user"
-            type="text"
-            class="nexus-input font-mono"
-            :class="fieldErrors.ssh_user ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
-            @input="fieldErrors.ssh_user = ''; formError = ''"
-          />
-          <p v-if="fieldErrors.ssh_user" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-            {{ fieldErrors.ssh_user }}
-          </p>
-        </div>
-      </div>
-
-      <!-- 手机紧凑双列显存/磁盘 + 认证方式 -->
-      <div class="grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <div>
-          <label class="mb-1 block font-medium text-nexus-muted">总显存（GB）</label>
-          <input v-model.number="form.vram_total_gb" type="number" min="1" class="nexus-input font-mono num-tabular" />
-        </div>
-        <div>
-          <label class="mb-1 block font-medium text-nexus-muted">可用磁盘（GB）</label>
-          <input v-model.number="form.disk_total_gb" type="number" min="10" class="nexus-input font-mono num-tabular" />
-        </div>
-        <div class="col-span-2 sm:col-span-1">
-          <label class="mb-1 block font-medium text-nexus-muted">认证方式</label>
-          <select v-model="form.ssh_auth_type" class="nexus-select" @change="fieldErrors.ssh_credential = ''">
-            <option value="key">私钥认证（推荐）</option>
-            <option value="password">口令认证</option>
-          </select>
-        </div>
-      </div>
-
-      <div id="ssh-field-ssh_credential">
-        <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-          <label class="font-medium text-nexus-muted">
-            {{ form.ssh_auth_type === "key" ? "私钥内容（无口令标准私钥）" : "登录口令" }}
-            <span class="text-rose-500">*</span>
-          </label>
-          <div v-if="form.ssh_auth_type === 'key'" class="flex items-center gap-1.5">
+        <p id="ssh-host-hint" class="flex items-start gap-1.5 text-nexus-muted">
+          <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-nexus-accent" aria-hidden="true" />
+          <span>粘贴 <code>ubuntu@主机:2222</code> 可自动填入用户和端口。支持局域网地址，禁止回环和云元数据地址。</span>
+        </p>
+        <div class="auth-row">
+          <div class="flex flex-wrap items-center gap-2">
+            <label for="ssh-auth">认证方式</label>
+            <select id="ssh-auth" v-model="form.ssh_auth_type" class="nexus-select" @change="fieldErrors.ssh_credential = ''">
+              <option value="key">私钥认证（推荐）</option>
+              <option value="password">口令认证</option>
+            </select>
+          </div>
+          <div v-if="form.ssh_auth_type === 'key'" class="flex min-w-0 flex-wrap items-center gap-2">
             <input
               ref="keyFileInputRef"
               type="file"
@@ -475,77 +474,115 @@ const createMutation = useMutation({
               class="hidden"
               @change="handleKeyFileSelect"
             />
-            <span v-if="keyFileName" class="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-              <FileKey2 class="h-3 w-3" />
-              {{ keyFileName }}
+            <span v-if="keyFileName" role="status" class="inline-flex min-w-0 items-center gap-1 text-emerald-700 dark:text-emerald-300">
+              <FileKey2 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{{ keyFileName }}</span>
             </span>
-            <button
-              type="button"
-              class="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] font-medium text-nexus-text transition hover:border-indigo-500/40"
-              @click="keyFileInputRef?.click()"
-            >
-              <Upload class="h-3 w-3 text-indigo-500" />
+            <button type="button" class="nexus-btn-secondary" @click="keyFileInputRef?.click()">
+              <Upload class="h-3.5 w-3.5 text-nexus-accent" aria-hidden="true" />
               读取本地私钥 (.pem/.key)
             </button>
           </div>
         </div>
-        <textarea
-          v-if="form.ssh_auth_type === 'key'"
-          v-model="form.ssh_credential"
-          rows="4"
-          placeholder="粘贴以 -----BEGIN OPENSSH PRIVATE KEY----- 开头的完整私钥文本，或点击右上角读取本地私钥文件"
-          class="nexus-input p-3 font-mono text-[11px]"
-          :class="fieldErrors.ssh_credential ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
-          @input="fieldErrors.ssh_credential = ''; formError = ''"
-        />
-        <div v-else class="relative">
-          <input
+        <div id="ssh-field-ssh_credential">
+          <label for="ssh-credential">
+            {{ form.ssh_auth_type === "key" ? "私钥内容（无口令，最大 64 KB）" : "登录口令" }}
+            <span aria-hidden="true">*</span>
+          </label>
+          <textarea
+            v-if="form.ssh_auth_type === 'key'"
+            id="ssh-credential"
             v-model="form.ssh_credential"
-            :type="showPassword ? 'text' : 'password'"
-            autocomplete="new-password"
-            placeholder="输入安全外壳登录口令"
-            class="nexus-input pr-10"
-            :class="fieldErrors.ssh_credential ? 'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/20' : ''"
+            rows="3"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-required="true"
+            :aria-invalid="Boolean(fieldErrors.ssh_credential)"
+            :aria-describedby="fieldErrors.ssh_credential ? 'ssh-credential-error' : undefined"
+            placeholder="粘贴完整私钥文本，保留开头和结尾的标记行。"
+            class="nexus-input block resize-y font-mono"
             @input="fieldErrors.ssh_credential = ''; formError = ''"
           />
-          <button
-            type="button"
-            class="absolute right-1.5 top-1/2 inline-flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-lg text-nexus-muted transition hover:bg-nexus-elevated hover:text-nexus-text"
-            :aria-label="showPassword ? '隐藏口令' : '显示口令'"
-            @click="showPassword = !showPassword"
-          >
-            <EyeOff v-if="showPassword" class="h-3.5 w-3.5" />
-            <Eye v-else class="h-3.5 w-3.5" />
-          </button>
+          <div v-else class="relative">
+            <input
+              id="ssh-credential"
+              v-model="form.ssh_credential"
+              :type="showPassword ? 'text' : 'password'"
+              autocomplete="new-password"
+              aria-required="true"
+              :aria-invalid="Boolean(fieldErrors.ssh_credential)"
+              :aria-describedby="fieldErrors.ssh_credential ? 'ssh-credential-error' : undefined"
+              placeholder="输入安全外壳登录口令"
+              class="nexus-input pr-12"
+              @input="fieldErrors.ssh_credential = ''; formError = ''"
+            />
+            <button
+              type="button"
+              class="absolute inset-y-0 right-0 inline-flex w-11 items-center justify-center rounded-lg text-nexus-muted hover:bg-nexus-accent-soft hover:text-nexus-accent"
+              :aria-label="showPassword ? '隐藏口令' : '显示口令'"
+              @click="showPassword = !showPassword"
+            >
+              <EyeOff v-if="showPassword" class="h-4 w-4" aria-hidden="true" />
+              <Eye v-else class="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+          <p v-if="fieldErrors.ssh_credential" id="ssh-credential-error" role="alert">{{ fieldErrors.ssh_credential }}</p>
         </div>
-        <p v-if="fieldErrors.ssh_credential" role="alert" class="mt-1 text-[11px] text-rose-600 dark:text-rose-400">
-          {{ fieldErrors.ssh_credential }}
+        <p class="flex items-start gap-1.5 text-nexus-muted">
+          <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-300" aria-hidden="true" />
+          <span>私钥与口令使用本地主密钥加密保存，保存后不再显示明文。</span>
         </p>
-      </div>
-
-      <div>
-        <label class="mb-1 block font-medium text-nexus-muted">备注（可选）</label>
-        <input v-model="form.note" type="text" placeholder="例如：局域网千兆直连" class="nexus-input" />
-      </div>
-
-      <div class="flex items-center gap-2 text-[11px] text-nexus-muted">
-        <ShieldCheck class="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-        <span>私钥与口令经本地主密钥加密存储，界面永不回显明文</span>
-      </div>
+      </section>
     </form>
 
     <template #footer>
-      <button type="button" class="nexus-btn-secondary min-h-[38px] sm:min-h-0" @click="emit('update:open', false)">
-        取消
-      </button>
-      <button
-        type="submit"
-        form="ssh-node-form"
-        :disabled="createMutation.isPending.value"
-        class="nexus-btn-primary min-h-[38px] sm:min-h-0"
-      >
-        {{ createMutation.isPending.value ? "纳管中..." : "确认纳管主机" }}
-      </button>
+      <div class="pool-dialog-actions">
+        <button type="button" class="nexus-btn-secondary" :disabled="createMutation.isPending.value" @click="emit('update:open', false)">
+          取消
+        </button>
+        <button
+          type="submit"
+          form="ssh-node-form"
+          :disabled="createMutation.isPending.value"
+          class="nexus-btn-primary"
+        >
+          <LoaderCircle v-if="createMutation.isPending.value" class="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />
+          <Server v-else class="h-4 w-4" aria-hidden="true" />
+          {{ createMutation.isPending.value ? "纳管中..." : "确认纳管主机" }}
+        </button>
+      </div>
     </template>
   </ModalDialog>
 </template>
+
+<style scoped>
+#ssh-node-form .grid > * { min-width: 0; }
+#ssh-node-form label {
+  @apply mb-1.5 block font-semibold text-nexus-secondary;
+}
+#ssh-node-form label > span,
+#ssh-node-form p[role="alert"] {
+  @apply text-rose-700 dark:text-rose-300;
+}
+#ssh-node-form p[role="alert"] { margin-top: .25rem; }
+#ssh-node-form .auth-row label { margin-bottom: 0; }
+.gpu-settings { @apply rounded-xl border border-nexus-border bg-nexus-elevated/50 p-2.5 sm:p-3; }
+.gpu-presets { @apply flex flex-wrap gap-1.5; }
+.gpu-presets button {
+  @apply flex min-h-11 flex-col items-center justify-center rounded-lg border border-nexus-border-strong bg-nexus-surface px-1 py-1.5 text-nexus-secondary transition-colors;
+  flex: 1 1 6rem;
+}
+.gpu-presets button:hover { @apply border-nexus-accent/50 text-nexus-accent; }
+.gpu-presets button[aria-pressed="true"] {
+  @apply border-nexus-accent bg-nexus-accent-soft text-nexus-accent;
+  box-shadow: inset 0 0 0 .5px var(--nexus-accent);
+}
+.gpu-presets strong { @apply font-semibold; }
+.auth-row { @apply flex flex-wrap items-center justify-between gap-2; }
+.auth-row .nexus-select { width: auto; max-width: 100%; }
+.auth-row option { color: var(--nexus-text); background: var(--nexus-surface); }
+@media (max-width: 639px), (pointer: coarse) {
+  .nexus-input, .nexus-select { font-size: max(16px, var(--nexus-label-size)); }
+}
+</style>

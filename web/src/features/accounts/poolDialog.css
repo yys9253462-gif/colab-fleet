@@ -1,0 +1,31 @@
+/* 共用弹窗标题、表单反馈和确认区。弹窗会传送至页面根节点。 */
+.pool-dialog-mark {
+  @apply inline-grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-nexus-accent-soft text-nexus-accent;
+  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .12);
+}
+.pool-dialog-mark.warning {
+  @apply border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300;
+  box-shadow: none;
+}
+.pool-dialog-body {
+  @apply min-w-0 text-xs leading-relaxed text-nexus-text;
+  overflow-wrap: anywhere;
+}
+.pool-dialog-title {
+  @apply flex items-center gap-2 font-semibold text-nexus-text;
+  font-size: var(--nexus-label-size);
+}
+.pool-dialog-title > svg {
+  @apply h-4 w-4 shrink-0 text-nexus-accent;
+}
+.pool-dialog-error {
+  @apply flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2.5 text-rose-700 dark:text-rose-300;
+}
+.pool-dialog-actions {
+  @apply flex w-full min-w-0 justify-end gap-2;
+}
+.pool-dialog-actions button { overflow-wrap: anywhere; }
+@media (max-width: 639px) {
+  .pool-dialog-actions button { min-width: 0; padding-inline: .5rem; flex: 1; }
+  .pool-dialog-actions button:last-child { flex: 2; }
+}

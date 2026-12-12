@@ -3,16 +3,16 @@ import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { computed, defineAsyncComponent, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { Cpu, Flame, MemoryStick, Radar, Server } from "lucide-vue-next";
+import { CircleCheck, CircuitBoard, Radar, Server, TriangleAlert, X, Zap } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
-import MetricCard from "@/shared/components/MetricCard.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu } from "@/shared/utils/format";
 import PoolNodesSection, { type NodeDeploymentBrief } from "./PoolNodesSection.vue";
+import PoolOverview from "./PoolOverview.vue";
 import { nodeStopCopy } from "./nodeRelease";
 import { useAccountSummary, usePoolNodes, useInvalidatePoolData } from "./poolQueries";
 
@@ -311,7 +311,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
 </script>
 
 <template>
-  <div class="flex flex-col gap-5">
+  <div class="pool-page">
     <QueryErrorBanner
       v-if="nodesQuery.isError.value && !nodesQuery.data.value"
       title="显卡列表加载失败"
@@ -334,88 +334,67 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
       @retry="activeDeploymentsQuery.refetch()"
     />
 
-    <div v-if="stats || nodesQuery.isLoading.value" class="resource-metrics grid min-[360px]:grid-cols-2 sm:grid-cols-3 sm:gap-4">
-      <MetricCard
-        label="运行中显卡"
-        :value="stats?.running_nodes ?? 0"
-        unit="台"
-        :subtitle="`共 ${stats?.total_nodes ?? 0} 台 · 自有主机 ${stats?.ssh_nodes ?? 0} 台`"
-        :loading="nodesQuery.isLoading.value"
-        tone="indigo"
-      >
-        <template #icon><Cpu class="h-4 w-4" /></template>
-      </MetricCard>
-      <MetricCard
-        label="在线总显存"
-        :value="(stats?.total_vram_gb ?? 0).toFixed(0)"
-        unit="GB"
-        :subtitle="`已占用 ${(stats?.used_vram_gb ?? 0).toFixed(1)} GB`"
-        :loading="nodesQuery.isLoading.value"
-        tone="sky"
-      >
-        <template #icon><MemoryStick class="h-4 w-4" /></template>
-      </MetricCard>
-      <MetricCard
-        class="min-[360px]:col-span-2 sm:col-span-1"
-        label="显卡总费率"
-        :value="(stats?.total_burn_rate_per_hour ?? 0).toFixed(2)"
-        unit="计算单元/时"
-        :subtitle="`${stats?.active_billing_nodes ?? 0} 台云端显卡计费中`"
-        :loading="nodesQuery.isLoading.value"
-        tone="amber"
-      >
-        <template #icon><Flame class="h-4 w-4" /></template>
-      </MetricCard>
-    </div>
+    <header class="pool-header">
+      <div class="pool-intro">
+        <span class="intro-symbol"><CircuitBoard aria-hidden="true" class="size-6" /></span>
+        <div>
+          <h2 class="text-lg font-semibold text-nexus-text">管理显卡</h2>
+          <p class="mt-0.5 text-xs text-nexus-muted">查看显存占用、计费和自动销卡时间。</p>
+        </div>
+      </div>
+      <div class="node-actions" role="group" aria-label="显卡池操作">
+        <button
+          type="button"
+          class="nexus-btn-secondary"
+          title="查找已开卡但尚未登记到显卡池的云端实例"
+          :disabled="scanOrphansMutation.isPending.value"
+          :aria-busy="scanOrphansMutation.isPending.value"
+          @click="scanOrphansMutation.mutate()"
+        >
+          <Radar aria-hidden="true" class="scan-icon" :class="{ 'motion-safe:animate-spin': scanOrphansMutation.isPending.value }" />
+          {{ scanOrphansMutation.isPending.value ? "扫描中…" : "扫描游离卡" }}
+        </button>
+        <button type="button" class="nexus-btn-secondary" @click="sshModalOpen = true">
+          <Server aria-hidden="true" />
+          纳管自有主机
+        </button>
+        <button type="button" class="nexus-btn-primary" aria-label="前往多区域抢卡" @click="router.push('/racer')">
+          <Zap aria-hidden="true" />
+          <span><span class="hidden sm:inline">前往</span>多区域抢卡</span>
+        </button>
+      </div>
+    </header>
 
-    <div
+    <PoolOverview v-if="stats || nodesQuery.isLoading.value" :stats="stats" :loading="nodesQuery.isLoading.value" />
+
+    <section
       v-if="orphanResult"
-      class="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs"
+      class="scan-result"
+      :class="{ warning: orphanResult.errors?.length || orphanResult.orphans_found }"
+      aria-label="游离卡巡检结果"
+      role="status"
     >
-      <div class="min-w-0">
-        <span class="font-semibold text-nexus-text">游离卡巡检结果：</span>
-        共检查 {{ orphanResult.scanned_accounts }} 个账号，实际登记
-        <strong class="num-tabular font-semibold">{{ orphanResult.orphans_found }}</strong> 台游离实例
-        <ul v-if="orphanResult.errors?.length" class="mt-1 list-inside list-disc text-rose-500 dark:text-rose-400">
+      <span class="result-icon" aria-hidden="true">
+        <TriangleAlert v-if="orphanResult.errors?.length" />
+        <Radar v-else-if="orphanResult.orphans_found" />
+        <CircleCheck v-else />
+      </span>
+      <div>
+        <div class="scan-summary">
+          <h3 class="font-semibold text-nexus-text">游离卡巡检结果</h3>
+          <span>共检查 {{ orphanResult.scanned_accounts }} 个账号，登记 {{ orphanResult.orphans_found }} 台游离实例</span>
+        </div>
+        <ul v-if="orphanResult.errors?.length" class="mt-1 list-inside list-disc text-rose-700 dark:text-rose-300">
           <li v-for="(error, index) in orphanResult.errors" :key="index">{{ error }}</li>
         </ul>
       </div>
-      <button type="button" class="text-nexus-muted hover:text-nexus-text" @click="orphanResult = null">关闭</button>
-    </div>
+      <button type="button" class="close-result" aria-label="关闭巡检结果" title="关闭" @click="orphanResult = null">
+        <X class="size-4" aria-hidden="true" />
+      </button>
+    </section>
 
-    <div class="space-y-3.5">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <h2 class="text-base font-semibold text-nexus-text max-sm:sr-only">显卡列表</h2>
-        <div class="node-actions grid w-full grid-cols-3 gap-1.5 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center sm:gap-2">
-          <button
-            type="button"
-            class="nexus-btn-secondary min-h-11 sm:min-h-9"
-            title="查找已开卡但尚未登记到显卡池的云端实例"
-            :disabled="scanOrphansMutation.isPending.value"
-            @click="scanOrphansMutation.mutate()"
-          >
-            <Radar class="h-3.5 w-3.5 text-nexus-muted" :class="scanOrphansMutation.isPending.value ? 'animate-spin' : ''" />
-            扫描游离卡
-          </button>
-          <button
-            type="button"
-            class="nexus-btn-secondary min-h-11 sm:min-h-9"
-            @click="sshModalOpen = true"
-          >
-            <Server class="h-3.5 w-3.5 text-nexus-muted" />
-            纳管自有主机
-          </button>
-          <button
-            type="button"
-            class="nexus-btn-primary min-h-11 sm:min-h-9"
-            aria-label="前往多区域抢卡"
-            @click="router.push('/racer')"
-          >
-            <Flame class="h-3.5 w-3.5" />
-            <span><span class="hidden sm:inline">前往</span>多区域抢卡</span>
-          </button>
-        </div>
-      </div>
+    <div>
+      <h2 class="sr-only">显卡列表</h2>
 
       <PoolNodesSection
         v-if="nodesQuery.data.value || !nodesQuery.isError.value"
@@ -491,3 +470,83 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
     />
   </div>
 </template>
+
+<style scoped>
+.pool-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--nexus-section-gap);
+}
+.pool-header, .pool-intro, .node-actions, .scan-summary {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  min-width: 0;
+}
+.pool-header { justify-content: space-between; flex-wrap: wrap; }
+.pool-intro { flex: 1 1 20rem; }
+.intro-symbol {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.875rem;
+  height: 2.875rem;
+  border-radius: 14px;
+  color: var(--nexus-accent);
+  border: 1px solid rgb(var(--nexus-accent-rgb) / .16);
+  background: linear-gradient(135deg, var(--nexus-surface), var(--nexus-accent-soft));
+  box-shadow: var(--nexus-shadow-card);
+}
+.node-actions { gap: .5rem; flex-wrap: wrap; }
+.node-actions button { min-height: max(2.25rem, var(--nexus-control-size)); }
+.node-actions svg { width: 1rem; height: 1rem; }
+.scan-icon { color: var(--nexus-positive); }
+.node-actions .nexus-btn-primary { box-shadow: var(--nexus-shadow-glow); }
+.scan-result {
+  --tint: 16 185 129;
+  --mark: var(--nexus-positive);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .75rem;
+  padding: .625rem .75rem .625rem 1rem;
+  border: 1px solid rgb(var(--tint) / .24);
+  border-radius: var(--nexus-radius);
+  background: linear-gradient(rgb(var(--tint) / .055), rgb(var(--tint) / .055)), var(--nexus-card-bg);
+  font-size: var(--nexus-label-size);
+  line-height: 1.6;
+  color: var(--nexus-secondary);
+  overflow-wrap: anywhere;
+}
+.scan-result.warning { --tint: 245 158 11; --mark: #b45309; }
+html.dark .scan-result.warning { --mark: #fbbf24; }
+.scan-summary { flex-wrap: wrap; gap: .125rem .75rem; }
+.result-icon, .close-result {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: var(--nexus-control-radius);
+}
+.result-icon { background: rgb(var(--tint) / .12); color: var(--mark); }
+.result-icon svg { width: 1.125rem; height: 1.125rem; }
+.close-result:hover { background: rgb(var(--tint) / .11); color: var(--nexus-text); }
+@media (max-width: 639px) {
+  .pool-header { gap: .625rem; }
+  .pool-intro { flex-basis: 100%; }
+  .intro-symbol { width: 2.5rem; height: 2.5rem; border-radius: 12px; }
+  .node-actions {
+    display: grid;
+    width: 100%;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.16fr) minmax(0, 1fr);
+    gap: .375rem;
+  }
+  .node-actions button { padding-inline: .25rem; gap: .25rem; text-wrap: balance; }
+  .scan-result { padding: .5rem; gap: .5rem; align-items: flex-start; }
+  .scan-summary { display: grid; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .node-actions button { min-height: 2.75rem; }
+  .close-result { width: 2.75rem; height: 2.75rem; }
+}
+</style>
