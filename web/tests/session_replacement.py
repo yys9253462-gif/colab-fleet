@@ -77,7 +77,8 @@ class SessionReplacementTest(unittest.TestCase):
                     previous = context.new_page()
                     pending = []
                     devices = origin + "/api/auth/sessions"
-                    previous.route(devices, lambda route: pending.append(route))
+                    # 只延迟旧会话的首次请求，新会话应重新读取设备列表。
+                    previous.route(devices, lambda route: pending.append(route), times=1)
                     with previous.expect_request(lambda req: req.url == devices):
                         previous.goto(origin + "/#/settings?tab=security")
                     expect(previous.get_by_role("tab", name="口令与会话")).to_have_attribute("aria-selected", "true")
@@ -87,8 +88,8 @@ class SessionReplacementTest(unittest.TestCase):
                     if width < 640:
                         current.get_by_role("button", name=re.compile("更多|打开导航")).last.click()
                     current.get_by_role("button", name="退出登录", exact=True).click()
-                    self.sign_in(current, password)
-
+                    with previous.expect_response(lambda r: r.url == devices and r.ok):
+                        self.sign_in(current, password)
                     self.assertEqual(len(pending), 1)
                     old_result = pending[0].fetch()
                     self.assertEqual(old_result.status, 401)
@@ -96,6 +97,7 @@ class SessionReplacementTest(unittest.TestCase):
                         pending[0].fulfill(response=old_result)
                     # 让旧页面处理返回的 HTTP 状态，再通过真正的受保护页面验证新会话。
                     previous.evaluate("() => new Promise(requestAnimationFrame)")
+                    expect(previous.get_by_role("tab", name="口令与会话")).to_have_attribute("aria-selected", "true")
                     self.check_new_login(current, origin)
                 finally:
                     context.close()

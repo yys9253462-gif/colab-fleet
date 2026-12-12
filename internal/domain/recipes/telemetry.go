@@ -169,6 +169,29 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	shouldStampReady := (nextStatus == "running" && ready) || nextStatus == "failed"
 	if nextStatus != dep.Status {
 		err := db.RunWithRetry(ctx, 3, func() error {
+			if nextStatus == "failed" {
+				// 失败的部署不再接受路由或重配，同事务停用其专属密钥。
+				tx, err := s.store.SQL.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer tx.Rollback()
+				res, err := tx.ExecContext(ctx, `
+UPDATE recipe_deployments
+SET status = ?,
+    ready_at = CASE WHEN COALESCE(ready_at, '') = '' THEN ? ELSE ready_at END
+WHERE id = ? AND status = ?`, nextStatus, now, dep.ID, dep.Status)
+				if err != nil {
+					return err
+				}
+				if n, err := res.RowsAffected(); err != nil || n == 0 {
+					return err
+				}
+				if err := disableDeploymentKeyInTx(ctx, tx, dep.ID); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}
 			if shouldStampReady {
 				_, err := s.store.SQL.ExecContext(ctx, `
 UPDATE recipe_deployments

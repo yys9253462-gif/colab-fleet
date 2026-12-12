@@ -8,12 +8,17 @@ import { changeLoginMarker, clearPendingOAuth, loginChangedEvent } from "@/share
 
 const TOKEN_STORAGE_KEY = "nexus_v2_admin_token";
 
-window.addEventListener("storage", (event) => {
-  if (event.storageArea === localStorage && (event.key === TOKEN_STORAGE_KEY || event.key === null)) {
+export function onStoredSessionChange(notify: (hasSession: boolean) => void) {
+  const handleStorage = (event: StorageEvent) => {
+    if (event.storageArea !== localStorage || (event.key !== TOKEN_STORAGE_KEY && event.key !== null)) return;
     clearPendingOAuth();
     window.dispatchEvent(new Event(loginChangedEvent));
-  }
-});
+    // 连续退出、重新登录时，早到的事件可能已经过时。
+    notify(Boolean(getStoredToken()));
+  };
+  window.addEventListener("storage", handleStorage);
+  return () => window.removeEventListener("storage", handleStorage);
+}
 
 let unauthorizedHook: (() => void) | null = null;
 

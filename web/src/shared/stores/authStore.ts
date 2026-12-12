@@ -29,7 +29,7 @@ export const useAuthStore = defineStore("auth", () => {
   const runtimeMode = ref<"live" | "simulation">("live");
   const sessionCount = ref<number>(0);
 
-  let inFlightStatus: Promise<boolean> | null = null;
+  let inFlightStatus: { controller: AbortController; result: Promise<boolean> } | null = null;
 
   function applyPublicMeta(meta?: { mode?: string; site_title?: string; version?: string }) {
     if (!meta) return;
@@ -44,18 +44,28 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
-  onUnauthorized(() => {
-    setStoredToken("");
+  function markSignedOut() {
+    // 退出已由当前浏览器确认，不再等待先前发出的状态请求。
+    inFlightStatus?.controller.abort();
+    inFlightStatus = null;
+    loading.value = false;
     authenticated.value = false;
     sessionCount.value = 0;
+    statusError.value = "";
+  }
+
+  onUnauthorized(() => {
+    setStoredToken("");
+    markSignedOut();
   });
 
-  async function readCurrentStatus(): Promise<boolean> {
+  async function readCurrentStatus(signal: AbortSignal): Promise<boolean> {
     // 其他标签页可能在等待服务响应时完成登录或退出。
     for (;;) {
       const requestToken = getStoredToken();
       try {
-        const data = await apiFetch<AuthStatusModel>("/api/auth/status");
+        const data = await apiFetch<AuthStatusModel>("/api/auth/status", { signal });
+        if (signal.aborted) return false;
         if (requestToken !== getStoredToken()) continue;
         if (typeof data.authenticated !== "boolean" || typeof data.initialized !== "boolean") {
           throw new Error("服务返回了无法识别的会话状态");
@@ -71,6 +81,7 @@ export const useAuthStore = defineStore("auth", () => {
         }
         return true;
       } catch {
+        if (signal.aborted) return false;
         if (requestToken !== getStoredToken()) continue;
         statusError.value = "暂时无法连接管理服务，请检查网络或稍后重试。";
         return false;
@@ -79,12 +90,14 @@ export const useAuthStore = defineStore("auth", () => {
   }
 
   async function refreshStatus(force = false): Promise<boolean> {
-    if (inFlightStatus && !force) return inFlightStatus;
+    if (inFlightStatus && !force) return inFlightStatus.result;
+    inFlightStatus?.controller.abort();
     loading.value = true;
-    const req = readCurrentStatus();
+    const controller = new AbortController();
+    const req = { controller, result: readCurrentStatus(controller.signal) };
     inFlightStatus = req;
     try {
-      return await req;
+      return await req.result;
     } finally {
       if (inFlightStatus === req) {
         loading.value = false;
@@ -123,20 +136,20 @@ export const useAuthStore = defineStore("auth", () => {
     applyPublicMeta(res);
   }
 
-  async function logout(): Promise<boolean> {
+  async function logout(): Promise<boolean | null> {
     const requestToken = getStoredToken();
+    let confirmed = false;
     try {
       const result = await apiFetch<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
-      return result.ok === true;
+      confirmed = result.ok === true;
     } catch {
-      return false;
-    } finally {
-      if (requestToken === getStoredToken()) {
-        setStoredToken("");
-        authenticated.value = false;
-        sessionCount.value = 0;
-      }
+      // 服务端未确认时仍结束本机的原会话，交给调用方提示用户。
     }
+    const current = getStoredToken();
+    if (current && current !== requestToken) return null;
+    if (current) setStoredToken("");
+    markSignedOut();
+    return confirmed;
   }
 
   return {
@@ -150,6 +163,7 @@ export const useAuthStore = defineStore("auth", () => {
     refreshStatus,
     setup,
     login,
+    markSignedOut,
     logout
   };
 });

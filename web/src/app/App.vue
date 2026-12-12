@@ -1,6 +1,8 @@
 <script setup lang="ts">
 // 应用根容器：会话初始化加载态与顶层防遮挡磨砂吐司栈（z-[90] 绝不被弹窗遮罩压糊，同屏限 2 条）
-import { computed, watch } from "vue";
+import { computed, onScopeDispose, watch } from "vue";
+import { useQueryClient } from "@tanstack/vue-query";
+import { onStoredSessionChange } from "@/shared/api/client";
 import { useRoute, useRouter } from "vue-router";
 import { AlertCircle, ArrowRight, CheckCircle2, Cpu, Info, X } from "lucide-vue-next";
 import { sanitizeRedirectPath } from "@/app/router";
@@ -9,13 +11,24 @@ import { useUiStore, type ToastMessage } from "@/shared/stores/uiStore";
 
 const auth = useAuthStore();
 const ui = useUiStore();
+const queryClient = useQueryClient();
 
 const route = useRoute();
 const router = useRouter();
 
+onScopeDispose(onStoredSessionChange((hasSession) => {
+  if (!hasSession) {
+    auth.markSignedOut();
+    return;
+  }
+  queryClient.clear();
+  void reconnect();
+}));
+
 watch(
   () => auth.authenticated,
   (current, previous) => {
+    if (previous && !current) queryClient.clear();
     if (previous && !current && !route.meta.public) {
       const safeTarget = sanitizeRedirectPath(route.fullPath);
       void router.replace(

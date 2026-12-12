@@ -78,15 +78,23 @@ func TestPhase2FixesCascadeAllStatusesReadOnlyListAndRestoreOriginalBatch(t *tes
 		t.Fatalf("插入节点失败: %v", err)
 	}
 	for idx, st := range core.ActiveDeploymentStatuses {
+		keyID := "key-vanish-" + string(rune('a'+idx))
+		if _, err = store.SQL.ExecContext(ctx, `INSERT INTO gateway_keys (id, name, key_hash, key_prefix, enabled, created_at) VALUES (?, '部署专属', ?, 'nx', 1, ?)`,
+			keyID, "hash-"+keyID, nowISO); err != nil {
+			t.Fatalf("插入专属密钥失败: %v", err)
+		}
 		_, err = store.SQL.ExecContext(
 			ctx,
-			`INSERT INTO recipe_deployments (id, recipe_id, recipe_name, node_id, status, mode, created_at)
-			 VALUES (?, 'rec-1', '测试模型', 'node-vanish-1', ?, 'live', ?)`,
-			"dep-st-"+string(rune('a'+idx)), st, nowISO,
+			`INSERT INTO recipe_deployments (id, recipe_id, recipe_name, node_id, status, mode, api_key_id, created_at)
+			 VALUES (?, 'rec-1', '测试模型', 'node-vanish-1', ?, 'live', ?, ?)`,
+			"dep-st-"+string(rune('a'+idx)), st, keyID, nowISO,
 		)
 		if err != nil {
 			t.Fatalf("插入活跃部署 %s 失败: %v", st, err)
 		}
+	}
+	if _, err = store.SQL.ExecContext(ctx, `INSERT INTO gateway_keys (id, name, key_hash, key_prefix, enabled, created_at) VALUES ('key-manual', '手工通用', 'hash-manual', 'nx', 1, ?)`, nowISO); err != nil {
+		t.Fatalf("插入通用密钥失败: %v", err)
 	}
 
 	// BUG-V2-15：先模拟手动停机按时间估算扣掉 10 CU（原批次剩余 90 < 100），再同步官方余额 97.5 CU（多出 +7.5 正差额）。
@@ -109,6 +117,13 @@ func TestPhase2FixesCascadeAllStatusesReadOnlyListAndRestoreOriginalBatch(t *tes
 	_ = store.SQL.QueryRowContext(ctx, `SELECT COUNT(1) FROM recipe_deployments WHERE node_id = 'node-vanish-1' AND status <> 'stopped'`).Scan(&remainActive)
 	if remainActive != 0 {
 		t.Fatalf("BUG-V2-06 断言失败：全部 6 种活跃部署均应被级联停服，仍残余 %d 条", remainActive)
+	}
+	// 云端实例消失后，这些部署的专属密钥必须一并停用；手工通用密钥不受影响。
+	var leakedKeys, manualEnabled int
+	_ = store.SQL.QueryRowContext(ctx, `SELECT COUNT(1) FROM gateway_keys WHERE id LIKE 'key-vanish-%' AND enabled = 1`).Scan(&leakedKeys)
+	_ = store.SQL.QueryRowContext(ctx, `SELECT enabled FROM gateway_keys WHERE id = 'key-manual'`).Scan(&manualEnabled)
+	if leakedKeys != 0 || manualEnabled != 1 {
+		t.Fatalf("实例消失后专属密钥仍启用 %d 把（应为 0），通用密钥 enabled=%d（应为 1）", leakedKeys, manualEnabled)
 	}
 
 	// 验证 BUG-V2-15：正差额 +7.5 优先回补原批次（总批次仍为 1、原批次 ID 与到期日不变、remaining_cu=97.5）。

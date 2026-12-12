@@ -131,6 +131,21 @@ WHERE id = ?
 	return nil
 }
 
+// disableDeploymentKeyInTx 停用该部署的专属密钥（若没有其他活跃部署复用它）。
+func disableDeploymentKeyInTx(ctx context.Context, tx *sql.Tx, depID string) error {
+	var keyID sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT api_key_id FROM recipe_deployments WHERE id = ?`, depID).Scan(&keyID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if !keyID.Valid || strings.TrimSpace(keyID.String) == "" {
+		return nil
+	}
+	return disableOrphanedDeploymentKeysInTx(ctx, tx, []string{keyID.String})
+}
+
 // DeployRecipe 按「空闲卡绝对优先」自动或按指定节点一键部署模型，签发专属网关密钥并返回接入三件套。
 func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, publicOrigin, actor string) (RecipeDeploymentOut, error) {
 	rec, err := s.GetRecipe(ctx, req.RecipeID)
@@ -531,8 +546,8 @@ func (s *Service) stopReplacedAfterFailedDeploy(ctx context.Context, deps []acti
 	})
 }
 
-// markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口；
-// 不确定时落为 starting 交由巡检探活裁决。专属密钥保留以便重试。
+// markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口，
+// 并停用其专属密钥；不确定时落为 starting 交由巡检探活裁决，密钥保留。
 func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID string, oldKilled bool, reason string) {
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -541,8 +556,21 @@ func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID str
 		next = "failed"
 	}
 	_ = db.RunWithRetry(wctx, 5, func() error {
-		_, err := s.store.SQL.ExecContext(wctx, `UPDATE recipe_deployments SET status = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, next, depID)
-		return err
+		tx, err := s.store.SQL.BeginTx(wctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(wctx, `UPDATE recipe_deployments SET status = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, next, depID); err != nil {
+			return err
+		}
+		// 失败的部署不能再重配（只接受活跃部署），专属密钥已无用处，同事务停用。
+		if next == "failed" {
+			if err := disableDeploymentKeyInTx(wctx, tx, depID); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
 	})
 	s.resetProbeFailure(depID)
 	s.writeAudit(wctx, "system", "deployment.reconfigure_failed", depID, "failed", reason+"，部署已标记为 "+next)

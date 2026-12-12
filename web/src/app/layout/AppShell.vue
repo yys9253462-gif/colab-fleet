@@ -281,6 +281,7 @@ async function handleGlobalRefresh(): Promise<void> {
 
 async function handleLogout(): Promise<void> {
   const confirmed = await auth.logout();
+  if (confirmed === null) return;
   if (confirmed) {
     ui.notify("info", "已安全退出登录");
   } else {

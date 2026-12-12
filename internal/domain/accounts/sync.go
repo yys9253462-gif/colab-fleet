@@ -504,11 +504,8 @@ func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID strin
 			if count == 0 {
 				continue
 			}
-			if _, execErr := tx.ExecContext(
-				ctx,
-				`UPDATE recipe_deployments SET status = 'stopped' WHERE node_id = ? AND mode = 'live' AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`,
-				ln.id,
-			); execErr != nil {
+			// 与保活发现会话消失相同：级联停止部署，并在同一事务停用不再被活跃部署使用的专属密钥。
+			if _, execErr := pool.CascadeStopNodeDeploymentsInTx(ctx, tx, ln.id, "账号同步确认云端实例已不存在", nowISO); execErr != nil {
 				return execErr
 			}
 		}

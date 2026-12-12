@@ -213,6 +213,11 @@ func TestPhase2TelemetryLogIsolationTempCallbackAutoFailAndStartingWatcher(t *te
 	if dbStatus != "failed" {
 		t.Fatalf("探针检出进程退出后未自动回写 status=failed，实际 %s", dbStatus)
 	}
+	var keyEnabled int
+	_ = store.SQL.QueryRow(`SELECT k.enabled FROM gateway_keys k JOIN recipe_deployments d ON d.api_key_id = k.id WHERE d.id = ?`, dep.ID).Scan(&keyEnabled)
+	if keyEnabled != 0 {
+		t.Fatalf("部署判为失败后专属密钥仍启用")
+	}
 
 	// 2. 重置为 starting 后，验证 StartStartingWatcher 定时自动翻转成 running 并优雅退出
 	_, _ = store.SQL.Exec(`UPDATE recipe_deployments SET status = 'starting' WHERE id = ?`, dep.ID)
