@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useRouter } from "vue-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { Activity, Compass, Globe, Moon, SlidersHorizontal, Sun } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useUiStore, FONT_SCALE_PRESETS } from "@/shared/stores/uiStore";
+import { onboardingProgressKey } from "@/features/onboarding/progress";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
 import SoftwareUpdatePanel from "./SoftwareUpdatePanel.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
@@ -33,14 +34,17 @@ function formatBytes(bytes?: number): string {
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
 
+const onboardingWrites = useIsMutating({ mutationKey: onboardingProgressKey });
 const restoreOnboardingMutation = useMutation({
+  mutationKey: onboardingProgressKey,
   mutationFn: () =>
-    apiFetch("/api/settings/onboarding", {
+    apiFetch<components["schemas"]["OnboardingStateOut"]>("/api/settings/onboarding", {
       method: "PATCH",
       body: { dismissed: false }
     }),
-  onSuccess: () => {
-    void queryClient.invalidateQueries({ queryKey: ["settings-onboarding"] });
+  onSuccess: async (next) => {
+    await queryClient.cancelQueries({ queryKey: onboardingProgressKey, exact: true });
+    queryClient.setQueryData(onboardingProgressKey, next);
     ui.notify("success", "已重新开启新手引导进度条", "前往「算力总览」即可再次查看四步引导");
   },
   onError: (err) => {
@@ -218,9 +222,9 @@ const restoreOnboardingMutation = useMutation({
         </button>
         <button
           type="button"
-          :disabled="restoreOnboardingMutation.isPending.value"
+          :disabled="onboardingWrites > 0"
           class="nexus-btn-secondary py-2"
-          @click="restoreOnboardingMutation.mutate()"
+          @click="!onboardingWrites && restoreOnboardingMutation.mutate()"
         >
           <Compass class="h-3.5 w-3.5 text-blue-500" />
           {{ restoreOnboardingMutation.isPending.value ? "恢复中..." : "重新展示新手引导进度条" }}

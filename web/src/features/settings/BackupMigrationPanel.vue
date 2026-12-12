@@ -80,21 +80,20 @@ const restoreMutation = useMutation({
       method: "POST",
       body: selection.snapshot
     }),
-  onSuccess: (res, selection) => {
+  onSuccess: async (res, selection) => {
     if (restoreSelection.value === selection) {
       lastRestoreResult.value = res;
       restoreSelection.value = null;
       ui.notify("success", res.message || "脱敏配置快照已原子恢复");
     }
-    // 完整失效所有受恢复影响的查询缓存，根治切回抢卡/配方广场/工作台看到过期旧数据问题
-    void queryClient.invalidateQueries({ queryKey: ["system-settings"] });
-    void queryClient.invalidateQueries({ queryKey: ["settings-gateway-config"] });
-    void queryClient.invalidateQueries({ queryKey: ["gateway-config"] });
-    void queryClient.invalidateQueries({ queryKey: ["recipes"] });
-    void queryClient.invalidateQueries({ queryKey: ["racer-presets"] });
-    void queryClient.invalidateQueries({ queryKey: ["workbench-snippets"] });
-    void queryClient.invalidateQueries({ queryKey: ["accounts-summary"] });
-    void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
+    // 旧页签的首次读取可能晚于恢复。先取消这些查询，避免旧结果把缓存重新标成最新。
+    const affected = new Set([
+      "system-settings", "settings-gateway-config", "gateway-config", "recipes-catalog",
+      "racer-presets", "workbench-snippets", "accounts-summary", "system-preflight"
+    ]);
+    const filters = { predicate: (q: { queryKey: readonly unknown[] }) => affected.has(String(q.queryKey[0])) };
+    await queryClient.cancelQueries(filters);
+    await queryClient.invalidateQueries(filters);
   },
   onError: (err, selection) => {
     if (restoreSelection.value !== selection) return;

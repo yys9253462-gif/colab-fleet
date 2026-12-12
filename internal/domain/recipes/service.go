@@ -33,9 +33,9 @@ type Service struct {
 	probeMu    sync.Mutex
 	probeFails map[string]int
 
-	hubClient     *http.Client
-	hubBaseURL    string
-	hubMirrorURL  string
+	hubClient    *http.Client
+	hubBaseURL   string
+	hubMirrorURL string
 
 	lastListDeploySQLCount atomic.Int64
 	catalogRev             atomic.Uint64
@@ -49,8 +49,9 @@ func (s *Service) CatalogRevision() uint64 {
 	return 1
 }
 
-func (s *Service) bumpCatalogRevision() uint64 {
-	return s.catalogRev.Add(1)
+// InvalidateCatalog 供本地写入和其他副本提交的配方恢复共同失效目录版本。
+func (s *Service) InvalidateCatalog() {
+	s.catalogRev.Add(1)
 }
 
 // LastListDeploymentsSQLCountForTest 返回最近一次 ListDeployments 实际执行的 SQL 语句条数（恒定 <= 3）。
@@ -78,7 +79,8 @@ func NewService(store *db.Store, settings core.Settings, cat *catalog.Catalog, e
 		hubBaseURL:   "https://huggingface.co",
 		hubMirrorURL: "https://hf-mirror.com",
 	}
-	svc.catalogRev.Store(1)
+	// 进程重启后不能让旧浏览器的条件请求命中同一个初始编号。
+	svc.catalogRev.Store(uint64(time.Now().UnixNano()))
 	return svc
 }
 
@@ -193,7 +195,7 @@ func (s *Service) EnsureCatalogSynced(ctx context.Context) error {
 	if err := s.cat.SyncToDB(ctx, s.store); err != nil {
 		return err
 	}
-	s.bumpCatalogRevision()
+	s.InvalidateCatalog()
 	return nil
 }
 
@@ -264,7 +266,7 @@ FROM recipes WHERE id = ?`, strings.TrimSpace(recipeID))
 func (s *Service) ImportCustomRecipe(ctx context.Context, req RecipeImportRequest, actor string) (RecipeOut, error) {
 	req = unwrapRecipeImportEnvelope(req)
 	name := strings.TrimSpace(req.Name)
-	if name == "" || len(name) > 100 || hasDisallowedControl(name, false) {
+	if !validRecipeName(name) {
 		return RecipeOut{}, fmt.Errorf("%w: 配方名称需为 1~100 字单行非空文本", ErrBadRequest)
 	}
 	if len(req.WorkflowJSON) == 0 {
@@ -336,7 +338,7 @@ INSERT INTO recipes (
 	if err != nil {
 		return RecipeOut{}, fmt.Errorf("写入自定义配方失败: %w", err)
 	}
-	s.bumpCatalogRevision()
+	s.InvalidateCatalog()
 	s.writeAudit(ctx, actor, "recipe.import", id, "ok", "导入自定义模型配方: "+name)
 	return s.GetRecipe(ctx, id)
 }
@@ -386,23 +388,35 @@ func (s *Service) CloneRecipeWithName(ctx context.Context, recipeID, customName,
 	if err != nil {
 		return RecipeCloneResponse{}, err
 	}
-	cleanCustom := strings.TrimSpace(customName)
-	var cloneName string
-	if cleanCustom != "" {
-		if len([]rune(cleanCustom)) > 100 || hasDisallowedControl(cleanCustom, false) {
-			return RecipeCloneResponse{}, fmt.Errorf("%w: 自定义副本名称需为 1~100 字单行有效文本", ErrBadRequest)
-		}
-		cloneName = s.buildUniqueExplicitCloneName(ctx, cleanCustom)
-	} else {
-		cloneName = s.buildUniqueCloneName(ctx, src.Name)
+	baseName := strings.TrimSpace(customName)
+	if baseName == "" {
+		baseName = cloneNameWithSuffix(src.Name, "（自定义副本）")
+	} else if !validRecipeName(baseName) {
+		return RecipeCloneResponse{}, fmt.Errorf("%w: 自定义副本名称需为 1~100 字单行有效文本", ErrBadRequest)
 	}
+	var cloneName string
 	wfBytes, _ := json.Marshal(src.WorkflowJSON)
 	epBytes, _ := json.Marshal(src.ExtractedParams)
 	newID := "recipe-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	now := core.UTCNowISO()
 
 	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(ctx, `
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		// SQLite 使用即时写事务。PostgreSQL 在选名时与其他克隆、导入及改名互斥。
+		if s.store.Dialect == db.DialectPostgres {
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE recipes IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+				return err
+			}
+		}
+		cloneName, err = availableCloneName(ctx, tx, baseName)
+		if err != nil {
+			return err
+		}
+		_, execErr := tx.ExecContext(ctx, `
 INSERT INTO recipes (
 	id, name, category, description, builtin, default_gpu,
 	estimated_vram_gb, estimated_disk_gb, model_repo, license_name,
@@ -413,12 +427,15 @@ INSERT INTO recipes (
 			src.EstimatedVRAMGB, src.EstimatedDiskGB, src.ModelRepo, src.LicenseName,
 			src.ParamsB, src.DefaultQuant, src.SourceURL, string(wfBytes), string(epBytes), now, now,
 		)
-		return execErr
+		if execErr != nil {
+			return execErr
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return RecipeCloneResponse{}, fmt.Errorf("克隆模型配方失败: %w", err)
 	}
-	s.bumpCatalogRevision()
+	s.InvalidateCatalog()
 	cloned, err := s.GetRecipe(ctx, newID)
 	if err != nil {
 		return RecipeCloneResponse{}, err
@@ -452,7 +469,7 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 	changed := false
 	if req.Name != nil {
 		v := strings.TrimSpace(*req.Name)
-		if v == "" || len(v) > 100 || hasDisallowedControl(v, false) {
+		if !validRecipeName(v) {
 			return RecipeOut{}, fmt.Errorf("%w: 配方名称非法", ErrBadRequest)
 		}
 		rec.Name = v
@@ -608,7 +625,7 @@ WHERE id = ? AND builtin = 0`,
 	if err != nil {
 		return RecipeOut{}, fmt.Errorf("更新自定义配方失败: %w", err)
 	}
-	s.bumpCatalogRevision()
+	s.InvalidateCatalog()
 	s.writeAudit(ctx, actor, "recipe.update", rec.ID, "ok", "更新自定义配方: "+rec.Name)
 	return s.GetRecipe(ctx, rec.ID)
 }
@@ -623,25 +640,17 @@ func (s *Service) DeleteCustomRecipe(ctx context.Context, recipeID, actor string
 		return RecipeDeleteResponse{}, ErrBuiltinProtected
 	}
 
-	var activeCount int
-	activeQuery := fmt.Sprintf(`
-SELECT COUNT(*) FROM recipe_deployments
-WHERE recipe_id = ? AND status IN (%s)`, core.ActiveDeploymentStatusSQLIn)
-	if err := s.store.SQL.QueryRowContext(ctx, activeQuery, rec.ID).Scan(&activeCount); err != nil {
-		return RecipeDeleteResponse{}, fmt.Errorf("检查关联活跃部署失败: %w", err)
+	release, err := s.lockCustomRecipe(ctx, rec.ID)
+	if err != nil {
+		return RecipeDeleteResponse{}, err
 	}
-	if activeCount > 0 {
-		return RecipeDeleteResponse{}, fmt.Errorf("%w: 该配方仍有 %d 个活跃部署运行中，请先停止部署后再删除", ErrConflict, activeCount)
-	}
+	defer release()
 
-	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM recipes WHERE id = ? AND builtin = 0`, rec.ID)
-		return execErr
-	})
+	rec.Name, err = s.deleteUnusedRecipe(ctx, rec.ID)
 	if err != nil {
 		return RecipeDeleteResponse{}, fmt.Errorf("删除自定义配方失败: %w", err)
 	}
-	s.bumpCatalogRevision()
+	s.InvalidateCatalog()
 	s.writeAudit(ctx, actor, "recipe.delete", rec.ID, "ok", "安全删除自定义配方: "+rec.Name)
 	return RecipeDeleteResponse{
 		OK:         true,
@@ -649,29 +658,6 @@ WHERE recipe_id = ? AND status IN (%s)`, core.ActiveDeploymentStatusSQLIn)
 		RecipeName: rec.Name,
 		Message:    fmt.Sprintf("已安全删除自定义配方「%s」", rec.Name),
 	}, nil
-}
-
-func (s *Service) buildUniqueCloneName(ctx context.Context, baseName string) string {
-	candidate := baseName + "（自定义副本）"
-	if len([]rune(candidate)) > 95 {
-		candidate = string([]rune(baseName)[:80]) + "（自定义副本）"
-	}
-	return s.buildUniqueExplicitCloneName(ctx, candidate)
-}
-
-func (s *Service) buildUniqueExplicitCloneName(ctx context.Context, candidate string) string {
-	for i := 0; i < 50; i++ {
-		tryName := candidate
-		if i > 0 {
-			tryName = fmt.Sprintf("%s #%d", candidate, i+1)
-		}
-		var cnt int
-		_ = s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM recipes WHERE name = ?`, tryName).Scan(&cnt)
-		if cnt == 0 {
-			return tryName
-		}
-	}
-	return candidate + "-" + uuid.NewString()[:4]
 }
 
 func (s *Service) writeAudit(ctx context.Context, actor, action, resource, status, detail string) {

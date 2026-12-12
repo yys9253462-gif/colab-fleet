@@ -39,9 +39,13 @@ const webhookFormError = ref("");
 const unresolvedTarget = ref(false);
 let formSession = 0;
 let formRevision = 0;
-const pendingDeleteWebhook = ref<WebhookItem | null>(null);
+interface DeleteRequest {
+  item: WebhookItem;
+  revision: string;
+}
+const pendingDeleteWebhook = ref<DeleteRequest | null>(null);
 const deleteConflict = ref("");
-const testingWebhookId = ref<string | null>(null);
+const testingWebhookIds = reactive(new Set<string>());
 const webhookForm = reactive({
   name: "",
   channel: "generic",
@@ -126,7 +130,7 @@ interface WebhookChange {
   items: WebhookItem[];
   expectedRevision: string;
   editor?: { session: number; revision: number; index: number; submitted: WebhookFields };
-  deleting?: WebhookItem;
+  deleting?: DeleteRequest;
 }
 
 function savedEditorTarget(rows: WebhookItem[], items: WebhookItem[], index: number): WebhookItem | undefined {
@@ -190,9 +194,10 @@ const updateWebhooksMutation = useMutation({
       } else {
         if (deleting) {
           if (pendingDeleteWebhook.value !== deleting) return;
-          const current = latest?.find(row => row.id === deleting.id);
-          if (current) pendingDeleteWebhook.value = current;
-          else if (latest) note = "最新列表中已没有此通道，可以关闭确认窗口。";
+          const current = latest?.find(row => row.id === deleting.item.id);
+          if (current && refreshed.data?.webhooks_revision) {
+            pendingDeleteWebhook.value = { item: current, revision: refreshed.data.webhooks_revision };
+          } else if (latest) note = "最新列表中已没有此通道，可以关闭确认窗口。";
           deleteConflict.value = note;
         }
         ui.notify("error", "告警通道未更新", note);
@@ -208,7 +213,6 @@ const updateWebhooksMutation = useMutation({
 
 const testWebhookMutation = useMutation({
   mutationFn: (wh: WebhookItem) => {
-    testingWebhookId.value = wh.id || wh.name;
     return apiFetch<WebhookTestResult>("/api/settings/webhooks/test", {
       method: "POST",
       body: {
@@ -231,13 +235,20 @@ const testWebhookMutation = useMutation({
       );
     }
   },
-  onError: (err) => {
-    ui.notify("error", "测试告警通道失败", err instanceof Error ? err.message : "请检查网络与地址");
+  onError: (err, wh) => {
+    ui.notify("error", `「${wh.name}」测试派发失败`, err instanceof Error ? err.message : "请检查网络与地址");
   },
-  onSettled: () => {
-    testingWebhookId.value = null;
+  onSettled: (_data, _error, wh) => {
+    testingWebhookIds.delete(wh.id || wh.name);
   }
 });
+
+function testWebhook(wh: WebhookItem): void {
+  const id = wh.id || wh.name;
+  if (testingWebhookIds.has(id)) return;
+  testingWebhookIds.add(id);
+  testWebhookMutation.mutate(wh);
+}
 
 function submitWebhookForm(): void {
   if (unresolvedTarget.value || updateWebhooksMutation.isPending.value) return;
@@ -278,12 +289,24 @@ function toggleWebhookEnabled(target: WebhookItem): void {
   updateWebhooksMutation.mutate(snapshot);
 }
 
-function deleteWebhookItem(target: WebhookItem): void {
+function prepareDeleteWebhook(item: WebhookItem): void {
+  deleteConflict.value = "";
+  pendingDeleteWebhook.value = { item, revision: settingsQuery.data.value?.webhooks_revision ?? "" };
+}
+
+function deleteWebhookItem(target: DeleteRequest): void {
+  if (updateWebhooksMutation.isPending.value) return;
   const snapshot = snapshotForWrite();
   if (!snapshot) return;
-  const index = snapshot.items.findIndex(item => item.id === target.id);
+  const index = snapshot.items.findIndex(item => item.id === target.item.id);
   if (index < 0) {
     deleteConflict.value = "最新列表中已没有此通道，可以关闭确认窗口。";
+    return;
+  }
+  // 后台刷新可能已取得新修订号，不能拿它替旧弹窗提交删除。
+  if (snapshot.expectedRevision !== target.revision) {
+    pendingDeleteWebhook.value = { item: snapshot.items[index], revision: snapshot.expectedRevision };
+    deleteConflict.value = "告警通道配置已更改，请核对最新通道后再次确认。";
     return;
   }
   snapshot.items.splice(index, 1);
@@ -355,12 +378,12 @@ function deleteWebhookItem(target: WebhookItem): void {
           <div class="flex shrink-0 flex-wrap items-center gap-1.5">
             <button
               type="button"
-              :disabled="testingWebhookId === (wh.id || wh.name)"
+              :disabled="testingWebhookIds.has(wh.id || wh.name)"
               class="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-nexus-text transition hover:border-blue-500/40 disabled:opacity-45 sm:min-h-0 sm:px-2"
-              @click="testWebhookMutation.mutate(wh)"
+              @click="testWebhook(wh)"
             >
               <Send class="h-3 w-3 text-blue-500" />
-              {{ testingWebhookId === (wh.id || wh.name) ? "派发中" : "测试" }}
+              {{ testingWebhookIds.has(wh.id || wh.name) ? "派发中" : "测试" }}
             </button>
             <button
               type="button"
@@ -386,7 +409,7 @@ function deleteWebhookItem(target: WebhookItem): void {
               class="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 p-1 text-rose-600 transition hover:bg-rose-500/20 dark:text-rose-400 sm:min-h-0 sm:min-w-0 sm:p-1.5"
               title="删除通道"
               aria-label="删除该告警通道"
-              @click="deleteConflict = ''; pendingDeleteWebhook = wh"
+              @click="prepareDeleteWebhook(wh)"
             >
               <Trash2 class="h-3 w-3" />
             </button>
@@ -460,7 +483,7 @@ function deleteWebhookItem(target: WebhookItem): void {
     <ConfirmActionModal
       :open="pendingDeleteWebhook !== null"
       title="确认删除告警通知通道"
-      :description="`确定移除告警通道「${pendingDeleteWebhook?.name || ''}」？移除后该通道将不再接收节点异常与临期算力提醒。${deleteConflict}`"
+      :description="`确定移除告警通道「${pendingDeleteWebhook?.item.name || ''}」（${CHANNEL_LABELS[pendingDeleteWebhook?.item.channel || 'generic'] || '通用回调'}）？移除后该通道将不再接收节点异常与临期算力提醒。${deleteConflict}`"
       confirm-label="确认删除"
       :loading="updateWebhooksMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteWebhook = null; }"

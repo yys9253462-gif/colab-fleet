@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { RECIPE_NAME_LIMIT } from "./recipeName";
 // 自定义配方导入、导出信封自动拆包、高级工作流在线编辑与开源社区联网搜索导入弹窗
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from "vue";
 import { safeHref } from "@/shared/utils/safeUrl";
 import {
   AlertTriangle,
@@ -97,6 +98,8 @@ const activeTab = ref<"manual" | "hub">("manual");
 const saving = ref(false);
 const formError = ref("");
 const envelopeTip = ref("");
+const pendingReader = shallowRef<FileReader | null>(null);
+const fileError = ref("");
 const advancedWorkflowOpen = ref(false);
 const origWorkflowText = ref("");
 const initialStartCommand = ref("");
@@ -129,6 +132,16 @@ const form = reactive({
   workflow_text: SAMPLE_WORKFLOW
 });
 
+function cancelFileRead(): void {
+  const reader = pendingReader.value;
+  pendingReader.value = null;
+  if (reader?.readyState === FileReader.LOADING) reader.abort();
+}
+
+// 用户开始手填或粘贴后，之前选中的文件不能再覆盖当前草稿。
+watch(form, cancelFileRead, { flush: "sync" });
+onBeforeUnmount(cancelFileRead);
+
 function resetForm(): void {
   form.name = "";
   form.category = "llm";
@@ -149,6 +162,8 @@ function resetForm(): void {
 watch(
   () => [props.open, props.editingRecipe?.id, props.initialTab] as const,
   ([isOpen]) => {
+    cancelFileRead();
+    fileError.value = "";
     if (!isOpen) return;
     formError.value = "";
     envelopeTip.value = "";
@@ -185,30 +200,33 @@ watch(
   { immediate: true }
 );
 
-/** 兼容用户直接粘贴由「导出脱敏模板」生成的信封 JSON，自动拆包填充表单 */
-function tryUnpackEnvelopeJson(rawText: string): Record<string, unknown> | null {
+function parseRecipeObject(rawText: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(rawText);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const obj = parsed as Record<string, unknown>;
-    if (
-      typeof obj.workflow_json === "object" &&
-      obj.workflow_json !== null &&
-      !Array.isArray(obj.workflow_json) &&
-      (typeof obj.name === "string" || typeof obj.source_recipe_id === "string" || typeof obj.schema_version === "string")
-    ) {
-      return obj;
-    }
-    return null;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
   } catch {
     return null;
   }
 }
 
+function isEnvelope(obj: Record<string, unknown>): boolean {
+  return "workflow_json" in obj &&
+    (typeof obj.name === "string" || typeof obj.source_recipe_id === "string" || typeof obj.schema_version === "string");
+}
+
+function validWorkflow(value: unknown): boolean {
+  return value !== null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0;
+}
+
+/** 兼容用户直接粘贴由「导出脱敏模板」生成的信封 JSON，自动拆包填充表单 */
 function handleWorkflowPasteCheck(): void {
   if (isEdit.value) return;
-  const env = tryUnpackEnvelopeJson(form.workflow_text);
-  if (!env) return;
+  const env = parseRecipeObject(form.workflow_text);
+  if (!env || !isEnvelope(env) || !validWorkflow(env.workflow_json)) return;
+  applyEnvelope(env);
+}
+
+function applyEnvelope(env: Record<string, unknown>): void {
   if (typeof env.name === "string" && env.name.trim()) form.name = env.name.trim();
   if (typeof env.category === "string" && env.category.trim()) form.category = env.category.trim();
   if (typeof env.description === "string") form.description = env.description;
@@ -227,16 +245,45 @@ function handleWorkflowPasteCheck(): void {
 function handleFileUpload(ev: Event): void {
   const input = ev.target as HTMLInputElement;
   const file = input.files?.[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = () => {
-    const content = typeof reader.result === "string" ? reader.result : "";
-    if (!content) return;
-    form.workflow_text = content;
-    handleWorkflowPasteCheck();
-  };
-  reader.readAsText(file, "utf-8");
+  if (!file || saving.value || importingRepoId.value) return;
   input.value = "";
+  cancelFileRead();
+  fileError.value = "";
+  formError.value = "";
+  envelopeTip.value = "";
+  const reader = new FileReader();
+  pendingReader.value = reader;
+  const fail = (message: string) => {
+    if (pendingReader.value !== reader) return;
+    pendingReader.value = null;
+    fileError.value = message;
+  };
+  reader.onerror = () => fail("无法读取所选配方文件，请重新选择。");
+  reader.onabort = () => fail("配方文件读取中断，请重新选择。");
+  reader.onload = () => {
+    if (pendingReader.value !== reader) return;
+    const content = typeof reader.result === "string" ? reader.result : "";
+    if (!content.trim()) return fail("所选配方文件为空，请重新选择。");
+    const parsed = parseRecipeObject(content);
+    if (!parsed) return fail("所选配方文件不是有效的 JSON 对象，请检查文件。");
+    const env = isEnvelope(parsed) ? parsed : null;
+    if (!validWorkflow(env ? env.workflow_json : parsed)) {
+      return fail("配方工作流必须是非空 JSON 对象，请检查文件。");
+    }
+    pendingReader.value = null;
+    if (env) {
+      resetForm();
+      applyEnvelope(env);
+    } else {
+      // 纯工作流文件不含名称等配方信息，沿用手动填写的字段。
+      form.workflow_text = content;
+    }
+  };
+  try {
+    reader.readAsText(file, "utf-8");
+  } catch {
+    fail("无法读取所选配方文件，请重新选择。");
+  }
 }
 
 const workflowJsonCheck = computed<{ ok: boolean; error: string }>(() => {
@@ -268,6 +315,7 @@ function formatWorkflowJson(): void {
 function validateBasicFields(): string {
   const cleanName = form.name.trim();
   if (!cleanName) return "请填写配方名称（或直接粘贴导出的脱敏配方信封 JSON）";
+  if (Array.from(cleanName).length > RECIPE_NAME_LIMIT) return `配方名称不能超过 ${RECIPE_NAME_LIMIT} 个字符`;
   const vram = Number(form.estimated_vram_gb);
   if (!Number.isFinite(vram) || vram <= 0 || vram > 512) {
     return "预计显存必须大于 0 且不超过 512 GB";
@@ -288,6 +336,7 @@ function validateBasicFields(): string {
 }
 
 async function handleSubmit(): Promise<void> {
+  if (saving.value || importingRepoId.value || pendingReader.value || fileError.value) return;
   // 若用户直接粘贴完整信封未失焦，先尝试自动拆包
   if (!isEdit.value) handleWorkflowPasteCheck();
 
@@ -488,10 +537,15 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
           <label class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-sky-500/40 bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-sky-600 hover:bg-sky-500/10 dark:text-sky-300">
             <Upload class="h-3 w-3" />
             导入 JSON 文件
-            <input type="file" accept=".json,application/json" class="hidden" @change="handleFileUpload" />
+            <input type="file" accept=".json,application/json" class="hidden" :disabled="saving || Boolean(importingRepoId)" @change="handleFileUpload" />
           </label>
         </div>
 
+        <p v-if="pendingReader" role="status" class="text-nexus-muted">正在读取配方文件，手动编辑将取消读取。</p>
+        <div v-if="fileError" role="alert" class="flex flex-wrap items-center gap-2 text-rose-700 dark:text-rose-300">
+          <span>{{ fileError }}当前草稿已保留。</span>
+          <button type="button" class="nexus-btn-secondary" @click="fileError = ''">继续使用当前草稿</button>
+        </div>
         <div
           v-if="envelopeTip"
           class="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-emerald-700 dark:text-emerald-300"
@@ -640,6 +694,7 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
             v-model="form.workflow_text"
             rows="5"
             class="nexus-input font-mono text-[11px]"
+            @input="fileError = ''; envelopeTip = ''"
             @blur="handleWorkflowPasteCheck"
           />
           <span v-if="form.category === 'audio' || form.category === 'custom'" class="block break-words text-[11px] text-nexus-muted">
@@ -778,7 +833,7 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
         v-if="activeTab === 'manual' || isEdit"
         type="submit"
         form="import-recipe-form"
-        :disabled="saving"
+        :disabled="saving || Boolean(importingRepoId) || Boolean(pendingReader) || Boolean(fileError)"
         class="nexus-btn-primary px-4"
       >
         {{ saving ? "保存中..." : isEdit ? "保存修改" : "确认导入配方" }}

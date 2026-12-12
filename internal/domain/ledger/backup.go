@@ -13,16 +13,6 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-var validRecipeCategories = map[string]struct{}{
-	"llm":        {},
-	"uncensored": {},
-	"image":      {},
-	"video":      {},
-	"audio":      {},
-	"notebook":   {},
-	"custom":     {},
-}
-
 // ExportBackup 导出严格脱敏的系统配置快照（绝不包含任何凭据、密码、私钥、令牌、口令哈希或密文）。
 func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBackupSnapshot, error) {
 	reader, err := s.beginReadSnapshot(ctx)
@@ -86,18 +76,15 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		}
 		item.Continuous = continuous == 1
 		if err := json.Unmarshal([]byte(tiersJSON), &item.GPUTiers); err != nil {
-			return invalidBackupJSONWarning("抢卡预设", item.ID, "显卡档位"), nil
-		}
-		if item.GPUTiers == nil {
-			item.GPUTiers = []string{}
+			return backupRowWarning("抢卡预设", item.ID, "显卡档位字段的 JSON 无法解析"), nil
 		}
 		if err := json.Unmarshal([]byte(accountsJSON), &item.AccountIDs); err != nil {
-			return invalidBackupJSONWarning("抢卡预设", item.ID, "账号列表"), nil
+			return backupRowWarning("抢卡预设", item.ID, "账号列表字段的 JSON 无法解析"), nil
 		}
 		if item.AccountIDs == nil {
 			item.AccountIDs = []string{}
 		}
-		return "", nil
+		return backupRowWarning("抢卡预设", item.ID, item.restoreIssue()), nil
 	})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取抢卡预设失败: %w", err)
@@ -106,7 +93,10 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 	snap.WorkbenchSnippets, err = readBackupItems(ctx, reader, &snap.Warnings, `
 		SELECT id, title, command, category, description FROM workbench_snippets ORDER BY updated_at DESC`,
 		func(rows *sql.Rows, item *BackupSnippetItem) (string, error) {
-			return "", rows.Scan(&item.ID, &item.Title, &item.Command, &item.Category, &item.Description)
+			if err := rows.Scan(&item.ID, &item.Title, &item.Command, &item.Category, &item.Description); err != nil {
+				return "", err
+			}
+			return backupRowWarning("工作台书签", item.ID, item.restoreIssue()), nil
 		})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取工作台书签失败: %w", err)
@@ -123,12 +113,12 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 			return "", err
 		}
 		if err := json.Unmarshal([]byte(workflowJSON), &item.Workflow); err != nil {
-			return invalidBackupJSONWarning("自定义配方", item.ID, "工作流"), nil
+			return backupRowWarning("自定义配方", item.ID, "工作流字段的 JSON 无法解析"), nil
 		}
 		if err := json.Unmarshal([]byte(paramsJSON), &item.ExtractedParams); err != nil {
-			return invalidBackupJSONWarning("自定义配方", item.ID, "提取参数"), nil
+			return backupRowWarning("自定义配方", item.ID, "提取参数字段的 JSON 无法解析"), nil
 		}
-		return "", nil
+		return backupRowWarning("自定义配方", item.ID, item.restoreIssue()), nil
 	})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取自定义配方失败: %w", err)
@@ -158,10 +148,6 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		fmt.Sprintf("导出脱敏系统配置快照（策略预设 %d 套，工作台书签 %d 条，自定义配方 %d 条，脱敏账号摘要 %d 条）",
 			len(snap.RacerPresets), len(snap.WorkbenchSnippets), len(snap.CustomRecipes), len(snap.AccountsSummary)), map[string]any{"warnings_count": len(snap.Warnings)})
 	return snap, nil
-}
-
-func invalidBackupJSONWarning(section, id, field string) string {
-	return fmt.Sprintf("已跳过%s %q，%s字段的 JSON 无法解析。", section, id, field)
 }
 
 func readBackupItems[T any](ctx context.Context, reader *sql.Tx, warnings *[]string, query string, scan func(*sql.Rows, *T) (string, error)) ([]T, error) {
@@ -232,13 +218,8 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		return BackupRestoreResult{}, fmt.Errorf("%w: 单次恢复最多允许 %d 套抢卡策略预设", ErrInvalidLedgerInput, MaxBackupPresets)
 	}
 	for idx, p := range snap.RacerPresets {
-		if strings.TrimSpace(p.ID) == "" || strings.TrimSpace(p.Name) == "" || len(p.GPUTiers) == 0 {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 套抢卡策略预设缺少必填编号、名称或显卡档位", ErrInvalidLedgerInput, idx+1)
-		}
-		// 与抢卡预设接口的取值范围一致（0 表示沿用默认间隔）。过小的轮询间隔会高频请求谷歌，有账号风控风险。
-		if len(p.GPUTiers) > 12 || p.MinVRAMGB < 0 || p.MinVRAMGB > 128 || p.MaxRounds < 0 || p.MaxRounds > 10000 ||
-			(p.PollIntervalSeconds != 0 && (p.PollIntervalSeconds < 0.5 || p.PollIntervalSeconds > 600)) || len(p.AccountIDs) > 500 {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 套抢卡策略预设参数越界（轮询间隔 0.5~600 秒、显存 0~128 GB、最多 12 个显卡档位）", ErrInvalidLedgerInput, idx+1)
+		if issue := p.restoreIssue(); issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 套抢卡策略预设%s", ErrInvalidLedgerInput, idx+1, issue)
 		}
 	}
 
@@ -246,8 +227,8 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		return BackupRestoreResult{}, fmt.Errorf("%w: 单次恢复最多允许 %d 条工作台命令书签", ErrInvalidLedgerInput, MaxBackupSnippets)
 	}
 	for idx, sn := range snap.WorkbenchSnippets {
-		if strings.TrimSpace(sn.ID) == "" || strings.TrimSpace(sn.Title) == "" || strings.TrimSpace(sn.Command) == "" {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 条工作台命令书签缺少必填编号、标题或命令内容", ErrInvalidLedgerInput, idx+1)
+		if issue := sn.restoreIssue(); issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 条工作台命令书签%s", ErrInvalidLedgerInput, idx+1, issue)
 		}
 	}
 
@@ -255,22 +236,8 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		return BackupRestoreResult{}, fmt.Errorf("%w: 单次恢复最多允许 %d 条自定义模型配方", ErrInvalidLedgerInput, MaxBackupRecipes)
 	}
 	for idx, r := range snap.CustomRecipes {
-		if strings.TrimSpace(r.ID) == "" || strings.TrimSpace(r.Name) == "" {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 条自定义配方缺少编号或名称", ErrInvalidLedgerInput, idx+1)
-		}
-		// model- 前缀保留给官方内置目录：自定义配方占用后，以后同编号的内置模型会被同步逻辑静默跳过。
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.ID)), "model-") {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 自定义配方「%s」不能使用内置配方保留前缀 model-", ErrInvalidLedgerInput, r.Name)
-		}
-		cat := strings.ToLower(strings.TrimSpace(r.Category))
-		if cat == "" {
-			cat = "custom"
-		}
-		if _, ok := validRecipeCategories[cat]; !ok {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 自定义配方「%s」分类不合法：%s", ErrInvalidLedgerInput, r.Name, cat)
-		}
-		if r.EstimatedVRAMGB <= 0 || r.EstimatedDiskGB <= 0 || r.ParamsB < 0 {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 自定义配方「%s」显存、磁盘或参数量越界", ErrInvalidLedgerInput, r.Name)
+		if issue := r.restoreIssue(); issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 第 %d 条自定义配方%s", ErrInvalidLedgerInput, idx+1, issue)
 		}
 	}
 
@@ -356,6 +323,10 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 					return err
 				}
 			}
+			check, err := restoredCountCheck(ctx, tx, "SELECT COUNT(*) FROM racer_presets", "抢卡预设", core.RacerPresetLimit, len(snap.RacerPresets))
+			if err != nil {
+				return err
+			}
 			for _, p := range snap.RacerPresets {
 				cleanID := strings.TrimSpace(p.ID)
 				cleanName := strings.TrimSpace(p.Name)
@@ -423,10 +394,22 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				}
 				res.RestoredPresetsCount++
 			}
+			if err := check(); err != nil {
+				return err
+			}
 			res.RestoredSections = append(res.RestoredSections, "racer_presets")
 		}
 
 		if len(snap.WorkbenchSnippets) > 0 {
+			if s.store.Dialect == db.DialectPostgres {
+				if _, err := tx.ExecContext(ctx, "LOCK TABLE workbench_snippets IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+					return err
+				}
+			}
+			check, err := restoredCountCheck(ctx, tx, "SELECT COUNT(*) FROM workbench_snippets", "工作台书签", core.WorkbenchSnippetLimit, len(snap.WorkbenchSnippets))
+			if err != nil {
+				return err
+			}
 			for _, sn := range snap.WorkbenchSnippets {
 				cleanID := strings.TrimSpace(sn.ID)
 				cleanTitle := strings.TrimSpace(sn.Title)
@@ -449,6 +432,9 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 					return execErr
 				}
 				res.RestoredSnippetsCount++
+			}
+			if err := check(); err != nil {
+				return err
 			}
 			res.RestoredSections = append(res.RestoredSections, "workbench_snippets")
 		}
@@ -524,6 +510,9 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		return BackupRestoreResult{}, fmt.Errorf("原子恢复配置快照失败: %w", err)
 	}
 
+	if res.RestoredRecipesCount > 0 && s.onRecipesRestored != nil {
+		s.onRecipesRestored()
+	}
 	if gatewayRestored && s.onGatewayConfigRestored != nil {
 		s.onGatewayConfigRestored()
 	}

@@ -77,6 +77,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "update:open", value: boolean): void;
   (e: "updated", dep: RecipeDeploymentOut): void;
+  (e: "submission-failed", id: string): void;
 }>();
 
 const ui = useUiStore();
@@ -274,6 +275,7 @@ async function handleSave(): Promise<void> {
   const dep = props.deployment;
   if (!dep || saving.value || reconfigBlocked.value) return;
   saving.value = true;
+  let submitted = false;
   errorText.value = "";
   try {
     if (activeTab.value === "hot") {
@@ -320,6 +322,7 @@ async function handleSave(): Promise<void> {
         if (caps.steps) payload.steps = numOrUndef(tuning.steps);
         if (caps.seed) payload.seed = numOrUndef(tuning.seed);
       }
+      submitted = true;
       const updated = await apiFetch<RecipeDeploymentOut>(
         `/api/recipes/deployments/${encodeURIComponent(dep.id)}/tuning`,
         { method: "PATCH", body: payload }
@@ -335,6 +338,7 @@ async function handleSave(): Promise<void> {
       const params: Record<string, unknown> = {};
       if (dep.quant_param_key && reconfigQuant.value) params[dep.quant_param_key] = reconfigQuant.value;
       if (dep.context_param_key && reconfigCtx.value) params[dep.context_param_key] = reconfigCtx.value;
+      submitted = true;
       const res = await apiFetch<ReconfigureRes>(
         `/api/recipes/deployments/${encodeURIComponent(dep.id)}/reconfigure`,
         { method: "POST", body: { params, force_override: forceOverrideReconfig.value } }
@@ -349,6 +353,8 @@ async function handleSave(): Promise<void> {
     }
   } catch (err) {
     errorText.value = err instanceof Error ? err.message : "提交调优配置失败";
+    // 远端可能已经停止旧进程。保留弹窗错误，同时让列表确认实际状态。
+    if (submitted) emit("submission-failed", dep.id);
   } finally {
     saving.value = false;
   }

@@ -2,7 +2,7 @@
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 // 首装与已有资源的工作区共用同一个上手进度。
 import { computed, nextTick, ref, watch } from "vue";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { onBeforeRouteLeave, useRouter } from "vue-router";
 import {
   ArrowRight,
@@ -20,7 +20,7 @@ import {
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import type { components } from "@/shared/api/schema.generated";
-import { onboardingStepCount, resolveOnboardingProgress, type OnboardingStepId } from "./progress";
+import { onboardingProgressKey, onboardingStepCount, resolveOnboardingProgress, type OnboardingStepId } from "./progress";
 
 type OnboardingStateOut = components["schemas"]["OnboardingStateOut"];
 
@@ -80,11 +80,15 @@ const stepDetails: Record<OnboardingStepId, StepDefinition> = {
 };
 
 const onboardingQuery = useQuery({
-  queryKey: ["settings-onboarding"],
+  queryKey: onboardingProgressKey,
   queryFn: () => apiFetch<OnboardingStateOut>("/api/settings/onboarding")
 });
 
+// 跳转后立刻回到总览，上一份清单的保存也可能仍在进行。
+const pendingWrites = useIsMutating({ mutationKey: onboardingProgressKey });
+const saving = computed(() => pendingWrites.value > 0);
 const patchMutation = useMutation({
+  mutationKey: onboardingProgressKey,
   mutationFn: (patch: {
     completed?: boolean;
     dismissed?: boolean;
@@ -95,8 +99,13 @@ const patchMutation = useMutation({
       method: "PATCH",
       body: patch
     }),
-  onSuccess: (next) => {
-    queryClient.setQueryData(["settings-onboarding"], next);
+  onSuccess: async (next, patch) => {
+    // 刷新可能早于保存发出，不能用迟到的旧进度覆盖保存回执。
+    await queryClient.cancelQueries({ queryKey: onboardingProgressKey, exact: true });
+    queryClient.setQueryData(onboardingProgressKey, next);
+    if (patch.dismissed && next.dismissed) {
+      ui.notify("info", "已收起新手入门进度条", "后续随时可在「系统设置」重新唤出");
+    }
   },
   onError: (err) => {
     ui.notify(
@@ -112,7 +121,7 @@ const state = computed(() => onboardingQuery.data.value);
 watch(
   () => {
     if (!ui.onboardingRevealToken || !onboardingQuery.isSuccess.value ||
-        onboardingQuery.isFetching.value || patchMutation.isPending.value) return;
+        onboardingQuery.isFetching.value || saving.value) return;
     return state.value;
   },
   async (saved) => {
@@ -160,7 +169,7 @@ function toggleExpand(): void {
 }
 
 function toggleManualStep(stepId: string, autoDone: boolean): void {
-  if (autoDone) return;
+  if (autoDone || saving.value) return;
   const current = new Set(state.value?.completed_steps ?? []);
   if (current.has(stepId)) current.delete(stepId);
   else current.add(stepId);
@@ -174,12 +183,13 @@ function toggleManualStep(stepId: string, autoDone: boolean): void {
 }
 
 function handleDismiss(): void {
+  if (saving.value) return;
   ui.onboardingRevealToken = 0;
   patchMutation.mutate({ dismissed: true, completed: allCompleted.value });
-  ui.notify("info", "已收起新手入门进度条", "后续随时可在「系统设置」重新唤出");
 }
 
 function goStep(route: string, order: number): void {
+  if (saving.value) return;
   patchMutation.mutate({ current_step: order });
   void router.push(route);
 }
@@ -219,6 +229,7 @@ function goStep(route: string, order: number): void {
           class="icon-button"
           title="不再显示此入门进度条"
           aria-label="关闭新手引导"
+          :disabled="saving"
           @click="handleDismiss"
         >
           <X class="h-4 w-4" />
@@ -254,6 +265,7 @@ function goStep(route: string, order: number): void {
             class="icon-button"
             title="不再自动显示此入门进度条"
             aria-label="关闭新手引导"
+            :disabled="saving"
             @click="handleDismiss"
           >
             <X class="h-4 w-4" />
@@ -271,6 +283,7 @@ function goStep(route: string, order: number): void {
           v-if="nextRecommendedStep"
           type="button"
           class="guide-next nexus-btn-primary"
+          :disabled="saving"
           @click="goStep(nextRecommendedStep.route, nextRecommendedStep.order)"
         >
           {{ nextRecommendedStep.actionLabel }}
@@ -301,7 +314,7 @@ function goStep(route: string, order: number): void {
         >
           <button
             type="button"
-            :disabled="step.autoDone || patchMutation.isPending.value"
+            :disabled="step.autoDone || saving"
             :aria-pressed="step.done"
             class="step-toggle flex items-center gap-2 text-left text-sm font-semibold"
             :class="step.done ? 'text-teal-700 dark:text-teal-300' : 'text-nexus-text'"
@@ -323,6 +336,7 @@ function goStep(route: string, order: number): void {
           <button
             type="button"
             class="step-link inline-flex items-center justify-end gap-1 text-xs font-medium text-nexus-accent hover:underline"
+            :disabled="saving"
             @click="goStep(step.route, step.order)"
           >
             {{ step.actionLabel }}

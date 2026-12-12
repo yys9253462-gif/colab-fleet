@@ -11,7 +11,7 @@ class AlertConcurrentTabsTest(unittest.TestCase):
     def test_old_tab_preserves_other_changes(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, data):
             for width in (1440, 390):
-                for case in ("两个通道分别改名", "只切换乙的启用", "只删除乙", "编辑的乙已被移除",
+                for case in ("两个通道分别改名", "只切换乙的启用", "后台刷新后删除已改名通道", "只删除乙", "编辑的乙已被移除",
                              "同通道仅改勾选", "后台刷新后同通道勾选", "迟到冲突与新弹窗"):
                     with self.subTest(width=width, case=case):
                         rows = [dict(id=identifier, name=name, channel="generic", enabled=False,
@@ -69,19 +69,21 @@ class AlertConcurrentTabsTest(unittest.TestCase):
 
         old_edits_name = case in ("两个通道分别改名", "编辑的乙已被移除", "迟到冲突与新弹窗")
         same_channel = case in ("同通道仅改勾选", "后台刷新后同通道勾选")
+        stale_delete = case == "后台刷新后删除已改名通道"
         if old_edits_name:
             edit(old, "演练乙", "乙的新名字")
         elif same_channel:
             card(old, "演练乙").get_by_role("button", name="编辑", exact=True).click()
             old.get_by_role("dialog").get_by_role("checkbox").check()
-        elif case == "只删除乙":
+        elif case == "只删除乙" or stale_delete:
             prepare_delete(old)
 
         if case == "编辑的乙已被移除":
             prepare_delete(first)
             action = first.get_by_role("button", name="确认删除", exact=True)
         else:
-            edit(first, "演练乙" if same_channel else "演练甲", "乙的新名字" if same_channel else "甲的新名字")
+            same_target = same_channel or stale_delete
+            edit(first, "演练乙" if same_target else "演练甲", "乙的新名字" if same_target else "甲的新名字")
             action = first.get_by_role("button", name="更新通道", exact=True)
         self.assertEqual(submit(first, action), 200)
         first.get_by_role("dialog").wait_for(state="hidden")
@@ -90,15 +92,37 @@ class AlertConcurrentTabsTest(unittest.TestCase):
         def old_action():
             if case == "只切换乙的启用":
                 return card(old, "演练乙").get_by_role("button", name="启用", exact=True)
-            if case == "只删除乙":
+            if case == "只删除乙" or stale_delete:
                 return old.get_by_role("button", name="确认删除", exact=True)
             return old.get_by_role("button", name="更新通道", exact=True)
 
-        if case == "后台刷新后同通道勾选":
+        if case == "后台刷新后同通道勾选" or stale_delete:
             old.clock.install()
             old.clock.fast_forward(65_000)
             with old.expect_response(lambda r: r.url == route and r.request.method == "GET") as latest:
                 old.evaluate("window.dispatchEvent(new Event('visibilitychange'))")
+            if stale_delete:
+                # 弹窗仍展示旧对象，但后台已拿到同一编号的新通道和最新修订号。
+                old.get_by_text("乙的新名字", exact=True).first.wait_for(state="attached")
+                dialog = old.get_by_role("dialog")
+                self.assertIn("演练乙", dialog.inner_text())
+                writes = []
+                old.on("request", lambda r: writes.append(True) if r.url == route and r.method == "PATCH" else None)
+                old_action().click()
+                old.wait_for_function("""() => {
+                    const box = document.querySelector('[role="dialog"]');
+                    return !box || !box.offsetHeight || box.innerText.includes('乙的新名字');
+                }""")
+                self.assertEqual(snapshot(), current, "旧确认框使用新修订号直接删除了其他标签改名后的通道")
+                self.assertFalse(writes, "发现版本发生变化时应先核对，不能直接改写")
+                self.assertIn("乙的新名字", dialog.inner_text())
+                self.assertRegex(dialog.inner_text(), "核对|再次确认")
+                self.assertEqual(submit(old, old_action()), 200)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(snapshot(), {"channel-a": ("演练甲", False)})
+                self.assertFalse(errors or unexpected)
+                self.assertTrue(old.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))
+                return
             with old.expect_request(lambda r: r.url == route and r.method == "PATCH") as sent:
                 self.assertEqual(submit(old, old_action()), 200)
             self.assertEqual(snapshot(), {"channel-a": ("演练甲", False), "channel-b": ("乙的新名字", True)},

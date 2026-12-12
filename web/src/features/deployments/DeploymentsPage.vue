@@ -62,7 +62,9 @@ watch(statusFilter, () => {
 });
 
 const probingAll = ref(false);
-const pendingProbes = reactive(new Map<string, Promise<boolean>>());
+// undefined 表示已被更新的部署状态取代，静默丢弃本次回执。
+type ProbeResult = boolean | undefined;
+const pendingProbes = reactive(new Map<string, { controller: AbortController; request: Promise<ProbeResult> }>());
 const probeErrors = reactive<Record<string, string>>({});
 const liveMap = reactive<Record<string, LiveStatus>>({});
 // 仅保存在页面内存的重签一次性明文密钥（刷新即清）
@@ -73,8 +75,8 @@ const tuningOpen = ref(false);
 const rotateTarget = ref<RecipeDeploymentOut | null>(null);
 const stopTarget = ref<RecipeDeploymentOut | null>(null);
 const pruneOpen = ref(false);
-const heartbeatingNodeId = ref<string | null>(null);
-const togglingKeepAliveNodeId = ref<string | null>(null);
+const heartbeatingNodes = reactive(new Set<string>());
+const updatingKeepAlive = reactive(new Set<string>());
 
 const depsQuery = useQuery(deploymentListQuery({ limit: 100 }));
 const accountsQuery = useAccountSummary(60_000);
@@ -204,10 +206,35 @@ function flushListRefresh() {
   void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
 }
 
-async function readProbe(depId: string): Promise<boolean> {
+function discardProbe(id: string): void {
+  pendingProbes.get(id)?.controller.abort();
+  pendingProbes.delete(id);
+  delete liveMap[id];
+  delete probeErrors[id];
+}
+
+// 模型可以由另一页重建。旧探针返回时即使还是同一部署编号，也不能覆盖新进度。
+watch(deployments, (current, previous) => {
+  const states = new Map(current.map(d => [d.id, d.status]));
+  for (const before of previous) {
+    const status = states.get(before.id);
+    if (!status || !isActiveStatus(status) ||
+        (status !== before.status && status !== "running" && status !== "deployed")) {
+      discardProbe(before.id);
+    }
+  }
+});
+
+async function refreshAfterTuningError(id: string): Promise<void> {
+  discardProbe(id);
+  await queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+  if (!isUnmounted && activeDeployments.value.some(d => d.id === id)) void probeOne(id);
+}
+
+async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResult> {
   try {
-    const res = await apiFetch<LiveStatus>(`/api/recipes/deployments/${encodeURIComponent(depId)}/live-status`);
-    if (isUnmounted) return false;
+    const res = await apiFetch<LiveStatus>(`/api/recipes/deployments/${encodeURIComponent(depId)}/live-status`, { signal });
+    if (signal.aborted || isUnmounted) return;
     const prevStatus = deployments.value.find((d) => d.id === depId)?.status;
     liveMap[depId] = res;
     // 后端在探活时会推进部署状态（就绪/失败/掉回启动），状态跃迁后刷新列表，避免卡片计时器与 8 秒轮询停在旧状态。
@@ -223,25 +250,27 @@ async function readProbe(depId: string): Promise<boolean> {
     delete probeErrors[depId];
     return true;
   } catch (err) {
-    if (!isUnmounted) {
-      delete liveMap[depId];
-      probeErrors[depId] = err instanceof Error ? err.message : "暂时无法读取模型状态";
-    }
+    if (signal.aborted || isUnmounted) return;
+    delete liveMap[depId];
+    probeErrors[depId] = err instanceof Error ? err.message : "暂时无法读取模型状态";
     return false;
   }
 }
 
-function probeOne(depId: string): Promise<boolean> {
+function probeOne(depId: string): Promise<ProbeResult> {
   const pending = pendingProbes.get(depId);
-  if (pending) return pending;
-  const request = readProbe(depId).finally(() => pendingProbes.delete(depId));
-  pendingProbes.set(depId, request);
+  if (pending) return pending.request;
+  const controller = new AbortController();
+  const request = readProbe(depId, controller.signal).finally(() => {
+    if (pendingProbes.get(depId)?.controller === controller) pendingProbes.delete(depId);
+  });
+  pendingProbes.set(depId, { controller, request });
   return request;
 }
 
 async function refreshProbe(depId: string): Promise<void> {
   const success = await probeOne(depId);
-  if (isUnmounted) return;
+  if (isUnmounted || success === undefined) return;
   const name = deployments.value.find(d => d.id === depId)?.model_name || depId;
   if (success) {
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
@@ -258,8 +287,9 @@ async function probeAllActive(silent = false): Promise<void> {
   try {
     const results = await Promise.all(targets.map((d) => probeOne(d.id)));
     if (isUnmounted) return;
-    const failed = targets.filter((_, index) => !results[index]);
-    const succeeded = targets.length - failed.length;
+    const failed = targets.filter((_, index) => results[index] === false);
+    const succeeded = results.filter(Boolean).length;
+    if (!succeeded && !failed.length) return;
     if (succeeded > 0) {
       // 整批探活完毕仅统一失效 1 次节点缓存，彻底消除 N 连重复刷新风暴
       void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
@@ -349,6 +379,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isUnmounted = true;
+  for (const id of pendingProbes.keys()) discardProbe(id);
   flushListRefresh();
   clearStartingPoll();
   if (searchTimer !== null) {
@@ -389,7 +420,6 @@ const rotateKeyMutation = useMutation({
 
 const heartbeatMutation = useMutation({
   mutationFn: (nodeId: string) => {
-    heartbeatingNodeId.value = nodeId;
     return apiFetch<components["schemas"]["HeartbeatResult"]>(
       `/api/pool/nodes/${encodeURIComponent(nodeId)}/heartbeat`,
       { method: "POST" }
@@ -412,14 +442,19 @@ const heartbeatMutation = useMutation({
       err instanceof Error ? err.message : undefined
     );
   },
-  onSettled: () => {
-    heartbeatingNodeId.value = null;
+  onSettled: (_result, _error, nodeId) => {
+    heartbeatingNodes.delete(nodeId);
   }
 });
 
+function sendHeartbeat(nodeId: string): void {
+  if (heartbeatingNodes.has(nodeId)) return;
+  heartbeatingNodes.add(nodeId);
+  heartbeatMutation.mutate(nodeId);
+}
+
 const keepAliveMutation = useMutation({
   mutationFn: (payload: { node: PoolNodeOut; enabled: boolean; intervalSeconds: number }) => {
-    togglingKeepAliveNodeId.value = payload.node.id;
     return apiFetch<{ message?: string }>(`/api/pool/nodes/${encodeURIComponent(payload.node.id)}/keep-alive`, {
       method: "POST",
       body: {
@@ -439,10 +474,17 @@ const keepAliveMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
   },
   onError: (err) => ui.notify("error", "更新自动保活设置失败", err instanceof Error ? err.message : undefined),
-  onSettled: () => {
-    togglingKeepAliveNodeId.value = null;
+  onSettled: (_result, _error, { node }) => {
+    updatingKeepAlive.delete(node.id);
   }
 });
+
+// 开关和间隔共用同一写接口。同一节点的所有模型卡共用状态，其他节点仍可操作。
+function updateKeepAlive(node: PoolNodeOut, enabled: boolean, intervalSeconds: number): void {
+  if (updatingKeepAlive.has(node.id)) return;
+  updatingKeepAlive.add(node.id);
+  keepAliveMutation.mutate({ node, enabled, intervalSeconds });
+}
 
 const stopMutation = useMutation({
   mutationFn: (depId: string) =>
@@ -745,15 +787,15 @@ function refreshAll(): void {
         :probing="pendingProbes.has(dep.id)"
         :probe-error="probeErrors[dep.id]"
         :rotating="rotateKeyMutation.isPending.value"
-        :heartbeating="heartbeatingNodeId === dep.node_id"
-        :toggling-keep-alive="togglingKeepAliveNodeId === dep.node_id"
+        :heartbeating="heartbeatingNodes.has(dep.node_id)"
+        :toggling-keep-alive="updatingKeepAlive.has(dep.node_id)"
         @refresh-telemetry="refreshProbe"
         @open-playground="goPlayground"
         @open-tuning="(d) => { tuningTarget = d; tuningOpen = true; }"
         @request-rotate-key="(d) => { rotateTarget = d; }"
-        @heartbeat="(nodeId) => heartbeatMutation.mutate(nodeId)"
-        @toggle-keep-alive="(node) => keepAliveMutation.mutate({ node, enabled: !node.keep_alive_enabled, intervalSeconds: Number(node.keep_alive_interval_seconds) || 300 })"
-        @change-keep-alive-interval="({ node, intervalSeconds }) => keepAliveMutation.mutate({ node, enabled: true, intervalSeconds })"
+        @heartbeat="sendHeartbeat"
+        @toggle-keep-alive="(node) => updateKeepAlive(node, !node.keep_alive_enabled, Number(node.keep_alive_interval_seconds) || 300)"
+        @change-keep-alive-interval="({ node, intervalSeconds }) => updateKeepAlive(node, true, intervalSeconds)"
         @request-stop="(d) => { stopTarget = d; }"
         @redeploy="handleRedeploy"
         @navigate-fix="(p) => handleNavigateFix(p, dep)"
@@ -798,6 +840,7 @@ function refreshAll(): void {
       :host-node="tuningTarget ? nodeById.get(tuningTarget.node_id) ?? null : null"
       :recipe="tuningTarget ? recipeById.get(tuningTarget.recipe_id) ?? null : null"
       @updated="() => void queryClient.invalidateQueries({ queryKey: ['recipe-deployments'] })"
+      @submission-failed="refreshAfterTuningError"
     />
     <ConfirmActionModal
       :open="Boolean(rotateTarget)"

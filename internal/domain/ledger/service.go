@@ -32,6 +32,7 @@ type Service struct {
 	allowPrivateHooks       bool
 	webhookResolver         proxycore.DNSResolver
 	onGatewayConfigRestored func()
+	onRecipesRestored       func()
 
 	preflightMu    sync.Mutex
 	preflightCache map[string]preflightCacheEntry
@@ -40,6 +41,11 @@ type Service struct {
 // SetOnGatewayConfigRestored 注册配置快照恢复网关策略后的缓存失效回调（供应用层接通 gateway.InvalidateConfigCache）。
 func (s *Service) SetOnGatewayConfigRestored(fn func()) {
 	s.onGatewayConfigRestored = fn
+}
+
+// SetOnRecipesRestored 在自定义配方恢复事务提交后通知目录更新。
+func (s *Service) SetOnRecipesRestored(fn func()) {
+	s.onRecipesRestored = fn
 }
 
 // SetLockoutCounter 注入当前活跃防爆破锁定来源计数回调（供 /api/system/preflight 使用）。

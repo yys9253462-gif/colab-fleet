@@ -9,6 +9,7 @@ const steps = [
 ] as const;
 
 export type OnboardingStepId = (typeof steps)[number]["id"];
+export const onboardingProgressKey = ["settings-onboarding"] as const;
 export const onboardingStepCount = steps.length;
 
 export function resolveOnboardingProgress(state?: OnboardingState) {

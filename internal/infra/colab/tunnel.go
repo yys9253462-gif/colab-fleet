@@ -418,87 +418,13 @@ func (m *TunnelManager) ExecCommandIO(ctx context.Context, opts TunnelConnectOpt
 		return nil, err
 	}
 
-	unlock, err := m.acquireNodeLockContext(ctx, opts.NodeID)
+	tun, session, err := m.acquireCommandSession(ctx, opts.NodeID, " Colab SSH 隧道", func(rebuild bool) (*nodeTunnel, error) {
+		return m.getOrOpenLocked(ctx, opts, rebuild)
+	})
 	if err != nil {
 		return nil, err
 	}
-	tun, err := m.getOrOpenLocked(ctx, opts, false)
-	if err != nil {
-		unlock()
-		return nil, err
-	}
-	sess, err := tun.sshClient.NewSession()
-	var chanErr *ssh.OpenChannelError
-	if err != nil && errors.As(err, &chanErr) {
-		// 对端只是拒绝新通道（如 MaxSessions 已满），连接本身健康；重建会打断同隧道上的其他命令与端口转发。
-		unlock()
-		return nil, fmt.Errorf("远端拒绝新建会话通道（可能已达并发会话上限，请稍后重试）: %w", err)
-	}
-	if err != nil {
-		tun, err = m.getOrOpenLocked(ctx, opts, true)
-		if err != nil {
-			unlock()
-			return nil, err
-		}
-		sess, err = tun.sshClient.NewSession()
-		if err != nil {
-			unlock()
-			return nil, fmt.Errorf("在 Colab SSH 隧道上打开会话失败: %w", err)
-		}
-	}
-	tun.adjustActiveChannels(1)
-	unlock()
-	defer tun.adjustActiveChannels(-1)
-	defer sess.Close()
-
-	stdoutBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
-	stderrBuf := newLimitedOutputBuffer(maxTunnelExecOutputBytes)
-	sess.Stdout = stdoutBuf
-	if stdout != nil {
-		sess.Stdout = stdout
-	}
-	sess.Stderr = stderrBuf
-	if stdin != nil {
-		sess.Stdin = stdin
-	}
-
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = sess.Signal(ssh.SIGKILL)
-			_ = sess.Close()
-		case <-done:
-		}
-	}()
-
-	start := time.Now()
-	runErr := sess.Run(command)
-	durationMS := time.Since(start).Milliseconds()
-
-	exitCode := 0
-	if runErr != nil {
-		var exitErr *ssh.ExitError
-		if errors.As(runErr, &exitErr) {
-			exitCode = exitErr.ExitStatus()
-		} else if ctx.Err() != nil {
-			return &ExecResult{
-				Stdout:     stdoutBuf.String(),
-				Stderr:     stderrBuf.String(),
-				ExitCode:   -1,
-				DurationMS: durationMS,
-			}, fmt.Errorf("远端命令执行超时或已取消: %w", ctx.Err())
-		} else {
-			return nil, fmt.Errorf("远端命令执行失败: %w", runErr)
-		}
-	}
-	return &ExecResult{
-		Stdout:     stdoutBuf.String(),
-		Stderr:     stderrBuf.String(),
-		ExitCode:   exitCode,
-		DurationMS: durationMS,
-	}, nil
+	return runCommandSession(ctx, tun, session, "远端命令", command, stdin, stdout)
 }
 
 // InvalidateNode 主动断开并回收指定节点的持久隧道、端口转发及对应节点锁槽。

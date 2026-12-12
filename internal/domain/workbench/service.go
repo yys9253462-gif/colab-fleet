@@ -17,7 +17,7 @@ import (
 
 const (
 	// MaxSnippetsCount 单库允许保存的自定义常用命令书签上限。
-	MaxSnippetsCount = 100
+	MaxSnippetsCount = core.WorkbenchSnippetLimit
 	// DefaultExecTimeoutSec 默认单次命令执行超时秒数。
 	DefaultExecTimeoutSec = 30
 	// MaxExecTimeoutSec 单次命令执行允许的最大超时秒数（与前端对齐 600 秒）。

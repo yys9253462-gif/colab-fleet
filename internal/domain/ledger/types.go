@@ -7,13 +7,15 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 const (
 	// MaxBackupRecipes 单次脱敏配置恢复允许导入的最大自定义配方条数。
 	MaxBackupRecipes = 200
 	// MaxBackupPresets 单次脱敏配置恢复允许导入的最大抢卡策略预设条数。
-	MaxBackupPresets = 50
+	MaxBackupPresets = core.RacerPresetLimit
 	// MaxBackupSnippets 单次脱敏配置恢复允许导入的最大工作台命令书签条数。
 	MaxBackupSnippets = 200
 )

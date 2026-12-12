@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { RECIPE_NAME_LIMIT } from "./recipeName";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 模型配方广场主页面（54 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
 import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
@@ -61,7 +62,10 @@ const cloneInputRef = ref<HTMLInputElement | null>(null);
 function handleCloneEnter(ev: KeyboardEvent): void {
   if (ev.isComposing || ev.keyCode === 229) return;
   ev.preventDefault();
-  if (cloneTarget.value && cloneNameInput.value.trim() && !cloneMutation.isPending.value) {
+  submitClone();
+}
+function submitClone(): void {
+  if (cloneTarget.value && cloneNameInput.value.trim() && !cloneNameTooLong.value && !cloneMutation.isPending.value) {
     cloneMutation.mutate({ recipeId: cloneTarget.value.id, customName: cloneNameInput.value.trim() });
   }
 }
@@ -78,6 +82,7 @@ const editingRecipe = ref<RecipeOut | null>(null);
 const deleteTarget = ref<RecipeOut | null>(null);
 const cloneTarget = ref<RecipeOut | null>(null);
 const cloneNameInput = ref("");
+const cloneNameTooLong = computed(() => Array.from(cloneNameInput.value.trim()).length > RECIPE_NAME_LIMIT);
 const cloneOpenEditorAfter = ref(true);
 
 const recipesQuery = useQuery({
@@ -226,7 +231,8 @@ function goRaceForRecipe(rec: RecipeOut): void {
 
 function requestCloneRecipe(rec: RecipeOut): void {
   cloneTarget.value = rec;
-  cloneNameInput.value = `${rec.name}（自定义副本）`;
+  const suffix = "（自定义副本）";
+  cloneNameInput.value = Array.from(rec.name).slice(0, RECIPE_NAME_LIMIT - suffix.length).join("") + suffix;
   cloneOpenEditorAfter.value = true;
   void nextTick(() => {
     cloneInputRef.value?.focus();
@@ -576,11 +582,12 @@ function refreshAll(): void {
             ref="cloneInputRef"
             v-model="cloneNameInput"
             type="text"
-            maxlength="120"
+            :aria-invalid="cloneNameTooLong"
             placeholder="输入便于辨识的自定义配方名称..."
             class="nexus-input"
             @keydown.enter="handleCloneEnter"
           />
+          <span v-if="cloneNameTooLong" role="alert" class="block text-rose-700 dark:text-rose-300">副本名称不能超过 {{ RECIPE_NAME_LIMIT }} 个字符</span>
         </label>
         <label class="flex cursor-pointer items-center gap-2 text-[11px] text-nexus-muted">
           <input v-model="cloneOpenEditorAfter" type="checkbox" class="h-3.5 w-3.5 accent-sky-600" />
@@ -594,8 +601,8 @@ function refreshAll(): void {
         <button
           type="button"
           class="nexus-btn-primary"
-          :disabled="!cloneNameInput.trim() || cloneMutation.isPending.value"
-          @click="() => { if (cloneTarget) cloneMutation.mutate({ recipeId: cloneTarget.id, customName: cloneNameInput.trim() }); }"
+          :disabled="!cloneNameInput.trim() || cloneNameTooLong || cloneMutation.isPending.value"
+          @click="submitClone"
         >
           {{ cloneMutation.isPending.value ? "克隆中..." : "确认克隆" }}
         </button>

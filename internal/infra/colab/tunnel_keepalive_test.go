@@ -28,6 +28,7 @@ type fakeSSHTestServer struct {
 	hangKeepAlive  atomic.Bool
 	keepAliveCount atomic.Int32
 	listener       net.Listener
+	nextSession    chan func(ssh.NewChannel)
 }
 
 func startFakeSSHTestServer(
@@ -48,7 +49,7 @@ func startFakeSSHTestServer(
 		t.Fatalf("构造测试主机签名器失败: %v", err)
 	}
 
-	srv := &fakeSSHTestServer{}
+	srv := &fakeSSHTestServer{nextSession: make(chan func(ssh.NewChannel), 1)}
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 			if c.User() == expectUser && expectPass != "" && string(pass) == expectPass {
@@ -116,6 +117,12 @@ func (s *fakeSSHTestServer) handleConn(rawConn net.Conn, cfg *ssh.ServerConfig, 
 	for newCh := range chans {
 		switch newCh.ChannelType() {
 		case "session":
+			select {
+			case handle := <-s.nextSession:
+				go handle(newCh)
+				continue
+			default:
+			}
 			ch, requests, err := newCh.Accept()
 			if err != nil {
 				continue

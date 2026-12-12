@@ -7,13 +7,15 @@ import (
 	"net"
 	"regexp"
 	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 const (
 	// TopicRacerEvents 是抢卡任务全生命周期实时日志在 bus.EventBus 上的广播主题。
 	TopicRacerEvents = "racer.events"
 	// MaxPresetsLimit 策略预设库上限数量。
-	MaxPresetsLimit = 50
+	MaxPresetsLimit = core.RacerPresetLimit
 	// DefaultReplayBufferSize 进程内保留的最近抢卡事件条数，供新连入的 SSE 客户端回放。
 	DefaultReplayBufferSize = 120
 	// MaxTaskLogEntries 单个抢卡任务（含无限持续抢卡）在内存与 logs_json 中保留的最大日志条数。

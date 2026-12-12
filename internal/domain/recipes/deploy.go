@@ -126,6 +126,16 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
+	if !rec.Builtin {
+		releaseRecipe, err := s.lockCustomRecipe(ctx, rec.ID)
+		if err != nil {
+			return RecipeDeploymentOut{}, err
+		}
+		defer releaseRecipe()
+		if err := s.checkDeploymentRecipe(ctx, nil, rec.ID); err != nil {
+			return RecipeDeploymentOut{}, err
+		}
+	}
 
 	modelName := resolveModelName(rec, mergedParams)
 	now := s.nowISO()
@@ -253,6 +263,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		if !rec.Builtin {
+			if err := s.checkDeploymentRecipe(ctx, tx, rec.ID); err != nil {
+				return err
+			}
+		}
 		if err := stopReplacedInTx(ctx, tx, replacedDeps); err != nil {
 			return err
 		}
@@ -282,6 +297,12 @@ INSERT INTO recipe_deployments (
 		return tx.Commit()
 	})
 	if err != nil {
+		if mode == string(core.ModeLive) && errors.Is(err, ErrNotFound) {
+			if len(replacedDeps) > 0 {
+				s.stopReplacedAfterFailedDeploy(ctx, replacedDeps)
+			}
+			return RecipeDeploymentOut{}, fmt.Errorf("%w: 节点已受理启动，但配方已被删除，未登记新部署。请到工作台核对节点 %s 的端口 %d", ErrConflict, node.ID, port)
+		}
 		return RecipeDeploymentOut{}, err
 	}
 

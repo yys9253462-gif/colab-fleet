@@ -13,6 +13,8 @@ import (
 const TopicClusterControl = "cluster:control"
 
 const (
+	// ControlInvalidateRecipeCatalog 通知其他副本重新核对配方目录。
+	ControlInvalidateRecipeCatalog = "recipe_catalog_invalidate"
 	// ControlInvalidateGatewayConfig 通知所有副本立即失效推理网关配置与延迟缓存。
 	ControlInvalidateGatewayConfig = "gateway_config_invalidate"
 	// ControlResetGatewayCircuit 通知所有副本复位指定节点（或空串表示全池）的网关熔断状态。

@@ -7,7 +7,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 )
 
-// wireClusterControl 挂载四类跨副本集群控制广播发送钩子（配置缓存失效、熔断复位、节点隧道失效、跨副本抢卡取消）。
+// wireClusterControl 挂载跨副本控制广播，包括配置与配方目录失效、熔断复位、隧道失效及抢卡取消。
 func (a *Application) wireClusterControl() {
 	if a.Pool != nil {
 		a.Pool.SetOnNodeInvalidated(func(nodeID string) {
@@ -26,6 +26,12 @@ func (a *Application) wireClusterControl() {
 		})
 	}
 	if a.Ledger != nil {
+		a.Ledger.SetOnRecipesRestored(func() {
+			if a.Recipes != nil {
+				a.Recipes.InvalidateCatalog()
+			}
+			a.publishClusterControl(bus.ControlInvalidateRecipeCatalog, "")
+		})
 		a.Ledger.SetOnGatewayConfigRestored(func() {
 			if a.Gateway != nil {
 				a.Gateway.InvalidateConfigCache()
@@ -57,6 +63,10 @@ func (a *Application) handleClusterControl(msg bus.ClusterControlMessage) {
 		return
 	}
 	switch msg.Action {
+	case bus.ControlInvalidateRecipeCatalog:
+		if a.Recipes != nil {
+			a.Recipes.InvalidateCatalog()
+		}
 	case bus.ControlInvalidateGatewayConfig:
 		if a.Gateway != nil {
 			a.Gateway.InvalidateConfigCache()
