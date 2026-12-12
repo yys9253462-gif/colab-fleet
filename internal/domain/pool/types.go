@@ -89,6 +89,7 @@ type NodeOut struct {
 	CanClearStoppedGPU       bool     `json:"can_clear_stopped_gpu" doc:"是否可批量清除这张已确认停止的云端显卡记录"`
 	LastHeartbeatAt          string   `json:"last_heartbeat_at" doc:"最近心跳时间"`
 	CreatedAt                string   `json:"created_at" doc:"节点创建时间"`
+	RuntimeStartedAt         *string  `json:"runtime_started_at,omitempty" doc:"已核实的云端运行时开卡时间（UTC），未知时省略"`
 	UpdatedAt                string   `json:"updated_at" doc:"节点更新时间"`
 }
 

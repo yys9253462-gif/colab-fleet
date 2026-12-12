@@ -424,9 +424,12 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 			}
 			// 能从官方 CLI 历史取到真实分配时间时用 node-adopt- 前缀（开卡时间准确），否则 node-orphan-（按发现时间）。
 			createdISO := nowISO
+			var runtimeStart string
 			newID := "node-orphan-" + uuid.NewString()[:10]
-			if t, perr := time.Parse("2006-01-02T15:04:05Z", strings.TrimSpace(rem.CreatedAt)); perr == nil && !t.After(time.Now().UTC().Add(time.Minute)) {
-				createdISO = t.UTC().Format("2006-01-02T15:04:05Z")
+			start, validStart := parseISOUTC(strings.TrimSpace(rem.CreatedAt))
+			if validStart && start.Unix() > 0 && !start.After(s.nowUTC().Add(time.Minute)) {
+				runtimeStart = start.UTC().Format(time.RFC3339)
+				createdISO = runtimeStart
 				newID = "node-adopt-" + uuid.NewString()[:10]
 			}
 			region := RegionLabelFromEndpoint(ep)
@@ -447,8 +450,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				rate = 0
 			}
 			nodeName := fmt.Sprintf("自动纳管 %s（%s）", gpuType, acc.alias)
-			var registered bool
-			var upgradedRows int64
+			var registeredID string
 			writeErr := db.RunWithRetry(ctx, 3, func() error {
 				tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 				if txErr != nil {
@@ -462,21 +464,26 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						return err
 					}
 				}
-				// 历史遗留的游离卡（同一端点）直接升级为正常运行卡并开启保活。
-				upgradedRows = 0
-				upRes, upErr := tx.ExecContext(ctx, `UPDATE pool_nodes
+				if runtimeStart != "" {
+					if err := recordRuntimeStart(ctx, tx, acc.id, activeMode, ep, start); err != nil {
+						return err
+					}
+				}
+				// 历史遗留的游离卡仍采用原有升级逻辑，回执引用其已登记的节点。
+				var upgradedID string
+				upErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
 					SET status = 'running', keep_alive_enabled = 1, last_keep_alive_at = ?, note = '',
 					    name = CASE WHEN name LIKE '游离实例%' THEN ? ELSE name END,
 					    allocated_region = COALESCE(NULLIF(allocated_region, ''), ?),
 					    cli_session_name = COALESCE(NULLIF(cli_session_name, ''), NULLIF(?, '')),
 					    created_at = CASE WHEN ? < created_at THEN ? ELSE created_at END, updated_at = ?
-					WHERE account_id = ? AND colab_endpoint = ? AND mode = ? AND status = 'orphan'`,
+					WHERE account_id = ? AND colab_endpoint = ? AND mode = ? AND source_type='colab' AND status = 'orphan'
+					RETURNING id`,
 					nowISO, nodeName, regionArg, strings.TrimSpace(rem.CLISessionName), createdISO, createdISO, nowISO,
-					acc.id, ep, activeMode)
-				if upErr != nil {
+					acc.id, ep, activeMode).Scan(&upgradedID)
+				if upErr != nil && !errors.Is(upErr, sql.ErrNoRows) {
 					return upErr
 				}
-				upgradedRows, _ = upRes.RowsAffected()
 				insert, execErr := tx.ExecContext(
 					ctx,
 					`INSERT INTO pool_nodes (
@@ -484,14 +491,14 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
 						gpu_util_percent, cu_per_hour, status, endpoint_url, colab_endpoint, cli_session_name,
 						keep_alive_enabled, keep_alive_interval_seconds, last_keep_alive_at, allocated_region,
-						mode, verified_stopped, last_heartbeat_at, created_at, updated_at
-					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, 0.0, ?, 'running', ?, ?, ?, 1, 300, ?, ?, ?, 0, ?, ?, ?
+						mode, verified_stopped, last_heartbeat_at, created_at, updated_at, runtime_started_at
+					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, 0.0, ?, 'running', ?, ?, ?, 1, 300, ?, ?, ?, 0, ?, ?, ?, NULLIF(?, '')
 					  WHERE NOT EXISTS (
 						SELECT 1 FROM pool_nodes WHERE account_id = ? AND colab_endpoint = ? AND mode = ?
-						AND status IN ('running', 'warm', 'orphan')
+						AND source_type='colab' AND status IN ('running', 'warm', 'orphan')
 					  )`,
 					newID, nodeName, acc.id, gpuType, vram, rate, rem.EndpointURL, ep, strings.TrimSpace(rem.CLISessionName),
-					nowISO, regionArg, activeMode, nowISO, createdISO, nowISO, acc.id, ep, activeMode,
+					nowISO, regionArg, activeMode, nowISO, createdISO, nowISO, runtimeStart, acc.id, ep, activeMode,
 				)
 				if execErr != nil {
 					return execErr
@@ -500,8 +507,8 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				if err != nil {
 					return err
 				}
-				if count == 0 && upgradedRows == 0 {
-					return nil
+				if count == 0 && upgradedID == "" {
+					return tx.Commit()
 				}
 				if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
 					return err
@@ -509,7 +516,10 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				if err := tx.Commit(); err != nil {
 					return err
 				}
-				registered = count > 0 || upgradedRows > 0
+				registeredID = upgradedID
+				if count > 0 {
+					registeredID = newID
+				}
 				return nil
 			})
 			if writeErr != nil {
@@ -517,7 +527,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				continue
 			}
 			successfulChecks++
-			if !registered {
+			if registeredID == "" {
 				continue
 			}
 			res.OrphansFound++
@@ -528,7 +538,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				GPUType:       gpuType,
 				VRAMTotalGB:   vram,
 				CUPerHour:     rate,
-				RegisteredID:  newID,
+				RegisteredID:  registeredID,
 			})
 		}
 	}
@@ -549,6 +559,38 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		res.Errors = append(res.Errors, fmt.Sprintf("写入巡检审计失败：%s", SanitizeLogError(err.Error(), 120)))
 	}
 	return res, nil
+}
+
+// 仅补充已登记节点的显示证据，不回拨 created_at 或产生新的保活、费用和状态变更。
+func recordRuntimeStart(ctx context.Context, tx *sql.Tx, account, mode, endpoint string, start time.Time) error {
+	const matches = `source_type='colab' AND account_id=? AND mode=? AND colab_endpoint=?
+		AND status IN ('running','warm','orphan') AND runtime_started_at IS NULL`
+	rows, err := tx.QueryContext(ctx, "SELECT id,created_at FROM pool_nodes WHERE "+matches, account, mode, endpoint)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id, created string
+		if err := rows.Scan(&id, &created); err != nil {
+			return err
+		}
+		// 已经看到节点运行之后才发生的“创建”不能归属这份历史记录。允许一分钟时钟偏差。
+		if firstSeen, known := parseISOUTC(created); known && start.After(firstSeen.Add(time.Minute)) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND "+matches, start.UTC().Format(time.RFC3339), id, account, mode, endpoint); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func nullStrPtr(ns sql.NullString) *string {

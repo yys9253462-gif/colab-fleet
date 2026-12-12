@@ -9,7 +9,7 @@ import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCuRate, formatDuration, formatShortTime, maskSensitive } from "@/shared/utils/format";
-import { cloudNodeExpiryAt, isGrabTimeExact, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
+import { cloudNodeExpiryAt, needsReleaseCheck, nodeStartInfo, nodeStopCopy } from "./nodeRelease";
 import NodeAccountPoints from "./NodeAccountPoints.vue";
 import NodeExpiryCountdown from "./NodeExpiryCountdown.vue";
 import { useNodeAccountPoints } from "./useNodeAccountPoints";
@@ -92,13 +92,13 @@ const ui = useUiStore();
 const { nowMs, nodePoints } = useNodeAccountPoints(() => props.accounts, () => props.nodes, () => props.accountMode);
 
 function nodeUptimeText(node: PoolNodeOut): string {
-  const started = Date.parse(node.created_at);
-  if (!Number.isFinite(started)) return "--";
+  const { at: started } = nodeStartInfo(node, nowMs.value);
+  if (started === null) return "--";
   return formatDuration(Math.max(0, (nowMs.value - started) / 1000));
 }
 
 function balanceRunsOutBeforeExpiry(node: PoolNodeOut): boolean {
-  const expiresAt = cloudNodeExpiryAt(node);
+  const expiresAt = cloudNodeExpiryAt(node, nowMs.value);
   const hours = nodePoints(node)?.runwayHours;
   return expiresAt != null && hours != null && hours > 0 && hours * 3_600_000 < expiresAt - nowMs.value;
 }
@@ -391,9 +391,9 @@ function submitEditMeta(): void {
                 v-if="node.status === 'running' || node.status === 'warm'"
                 class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-nexus-muted"
               >
-                <span :title="isGrabTimeExact(node) ? '抢到卡的时间' : '本站纳管这张卡的时间（同步或巡检发现），实际开卡可能更早'">
-                  {{ isGrabTimeExact(node) ? "开卡" : "纳管" }}
-                  <span class="num-tabular font-medium text-nexus-text">{{ formatShortTime(node.created_at) }}</span>
+                <span :title="nodeStartInfo(node, nowMs).exact ? '抢卡回执或官方会话记录确认的开卡时间' : '本站纳管这张卡的时间（同步或巡检发现），实际开卡可能更早'">
+                  {{ nodeStartInfo(node, nowMs).exact ? "开卡" : "纳管" }}
+                  <span class="num-tabular font-medium text-nexus-text">{{ formatShortTime(nodeStartInfo(node, nowMs).at) }}</span>
                 </span>
                 <span>已运行 <span class="num-tabular font-medium text-nexus-text">{{ nodeUptimeText(node) }}</span></span>
                 <NodeExpiryCountdown v-if="node.source_type === 'colab'" :node="node" :now-ms="nowMs" />

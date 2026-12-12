@@ -525,30 +525,6 @@ func (p *CLIProfile) sessions(ctx context.Context) ([]CLIListedSession, error) {
 	return parseCLISessions(output)
 }
 
-// SessionCreatedAt 从官方 CLI 本地历史记录读取会话的真实创建时间（谷歌分配成功的时刻），用于 24 小时销卡倒计时。
-func (p *CLIProfile) SessionCreatedAt(name string) (time.Time, bool) {
-	if !cliName.MatchString(name) {
-		return time.Time{}, false
-	}
-	raw, err := os.ReadFile(filepath.Join(p.home, ".config", "colab-cli", "history", name+".jsonl"))
-	if err != nil {
-		return time.Time{}, false
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		var ev struct {
-			Timestamp string `json:"timestamp"`
-			EventType string `json:"event_type"`
-		}
-		if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) != nil || ev.EventType != "session_created" {
-			continue
-		}
-		if t, perr := time.Parse(time.RFC3339Nano, ev.Timestamp); perr == nil {
-			return t.UTC(), true
-		}
-	}
-	return time.Time{}, false
-}
-
 // localSession 读取官方 CLI 本地会话状态文件中的指定会话（只读，不发起网络请求）。
 func (p *CLIProfile) localSession(name string) (*CLIListedSession, bool) {
 	raw, err := os.ReadFile(filepath.Join(p.home, "sessions.json"))

@@ -66,9 +66,11 @@ function formatRunway(account?: AccountPoints): string {
         <template v-else-if="account.remaining == null">{{ account.remainingNote === "未公开" ? "上游未提供该账号的计算点余额。" : "账号完成首次余额同步后显示计算点。" }}</template>
         <template v-else>
           剩余计算点取自最近一次官方余额同步。预计可用计算点按有效账面余额扣减同步后仍在用的云卡消耗，新开卡从开卡时起算。
-          <template v-if="account.rate != null">账号当前合计费率 {{ formatCuRate(account.rate) }}。可用时长按预计可用计算点除以该账号所有在线云卡的合计小时消耗估算。</template>
+          <template v-if="account.rate != null">账号当前合计费率 {{ formatCuRate(account.rate) }}。</template>
+          <template v-if="account.estimateDetail">{{ account.estimateDetail }}</template>
           <template v-else-if="account.estimateNote === '待核对费率'">部分在用显卡的费率尚待核对。</template>
-          <template v-else>批次到期或卡的起始时间不明确时，请重新同步账号余额。</template>
+          <template v-else-if="account.estimated == null">批次到期或卡的起始时间不明确时，请重新同步账号余额。</template>
+          <template v-else>可用时长按预计可用计算点除以该账号所有在线云卡的合计小时消耗估算。</template>
         </template>
       </p>
     </details>

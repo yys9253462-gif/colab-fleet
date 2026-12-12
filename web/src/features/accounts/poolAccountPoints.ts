@@ -1,4 +1,5 @@
 import type { components } from "@/shared/api/schema.generated";
+import { nodeStartInfo } from "./nodeRelease";
 
 type Account = components["schemas"]["AccountOut"];
 type Node = components["schemas"]["PoolNodeOut"];
@@ -10,6 +11,7 @@ export interface AccountPoints {
   observedAt?: string;
   remainingNote: string;
   estimateNote: string;
+  estimateDetail?: string;
   rate: number | null;
   runwayHours: number | null;
 }
@@ -35,30 +37,42 @@ function summarize(account: Account, active: Node[], mode: string, now: number):
   };
   if (!known || !validAmount(account.cu_balance)) return result;
 
-  // 在一次快照与下一次之间可能有批次到期；缺少这期间的逐笔消耗就无法准确区分过期和用量。
-  let latestExpiry = 0;
-  for (const batch of account.batches ?? []) {
-    const expiry = Date.parse(batch.expires_at);
-    if (expiry > observedAt && expiry <= now) latestExpiry = Math.max(latestExpiry, expiry);
-  }
   let rate = 0;
-  let consumed = 0;
   for (const node of active) {
     if (!validAmount(node.cu_per_hour) || node.cu_per_hour === 0) {
       result.estimateNote = "待核对费率";
       if (account.cu_balance === 0) result.estimated = 0;
       return result;
     }
-    const started = Date.parse(node.created_at);
-    if (!Number.isFinite(started) || latestExpiry > Math.max(observedAt, started)) {
-      result.estimateNote = "待同步";
-      if (account.cu_balance === 0) result.estimated = 0;
-      return result;
-    }
     rate += node.cu_per_hour;
-    consumed += node.cu_per_hour * Math.max(0, now - Math.max(observedAt, started)) / 3_600_000;
   }
   result.rate = rate;
+  if (account.cu_balance === 0) {
+    result.estimated = 0;
+    if (rate > 0) result.runwayHours = 0;
+    return result;
+  }
+
+  // 在一次快照与下一次之间可能有批次到期；缺少这期间的逐笔消耗就无法准确区分过期和用量。
+  let latestExpiry = 0;
+  for (const batch of account.batches ?? []) {
+    const expiry = Date.parse(batch.expires_at);
+    if (expiry > observedAt && expiry <= now) latestExpiry = Math.max(latestExpiry, expiry);
+  }
+  let consumed = 0;
+  for (const node of active) {
+    const { at: started, exact } = nodeStartInfo(node, now);
+    if (started !== null && !exact && started > observedAt) {
+      result.estimateNote = "待同步";
+      result.estimateDetail = "最近一次余额同步后才发现了这个账号的云卡，实际开卡时间未知。请重新同步账号余额后查看预计计算点和可用时长。";
+      return result;
+    }
+    if (started === null || latestExpiry > Math.max(observedAt, started)) {
+      result.estimateNote = "待同步";
+      return result;
+    }
+    consumed += node.cu_per_hour * Math.max(0, now - Math.max(observedAt, started)) / 3_600_000;
+  }
   result.estimated = Math.max(0, account.cu_balance - consumed);
   if (rate > 0) {
     const hours = result.estimated / rate;

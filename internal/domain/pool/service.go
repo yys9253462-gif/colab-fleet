@@ -116,7 +116,7 @@ const nodeSelectColumns = `
 	       n.colab_endpoint, n.cli_session_name,
 	       n.keep_alive_enabled, n.keep_alive_interval_seconds, n.keep_alive_count,
 	       n.last_keep_alive_at, n.last_keep_alive_error, n.allocated_region,
-	       n.mode, n.verified_stopped, n.last_heartbeat_at, n.created_at, n.updated_at
+	       n.mode, n.verified_stopped, n.last_heartbeat_at, n.created_at, n.updated_at, n.runtime_started_at
 	FROM pool_nodes n
 	LEFT JOIN accounts a ON a.id = n.account_id
 `
@@ -299,7 +299,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 		&colabEp, &cliSess,
 		&keepAliveInt, &n.KeepAliveIntervalSeconds, &n.KeepAliveCount,
 		&lastKeepAliveAt, &lastKeepAliveErr, &allocRegion,
-		&n.Mode, &verifiedInt, &n.LastHeartbeatAt, &n.CreatedAt, &n.UpdatedAt,
+		&n.Mode, &verifiedInt, &n.LastHeartbeatAt, &n.CreatedAt, &n.UpdatedAt, &n.RuntimeStartedAt,
 	)
 	if err != nil {
 		return NodeOut{}, err

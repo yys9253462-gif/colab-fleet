@@ -44,8 +44,12 @@ func TestR15ExistingOrphanUpgradedToNormalCard(t *testing.T) {
 	}
 	grabbed := time.Now().UTC().Add(-90 * time.Minute).Format("2006-01-02T15:04:05Z")
 	env.op.orphans["acc-a7"] = []RemoteAssignment{{ColabEndpoint: "gpu-g4-s-use5a3-old", CLISessionName: "nexus-old", GPUType: "G4-Blackwell-96GB", VRAMTotalGB: 96, CUPerHour: 12.35, CreatedAt: grabbed}}
-	if _, err := env.svc.ScanOrphans(ctx, "test"); err != nil {
+	out, err := env.svc.ScanOrphans(ctx, "test")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(out.Items) != 1 || out.Items[0].RegisteredID != "node-orphan-old" {
+		t.Errorf("升级回执没有指向保留下来的原节点")
 	}
 	var count int
 	var status, name, note, created string

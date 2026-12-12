@@ -279,8 +279,11 @@ func scanCLI(ctx context.Context, cli *colab.CLIProfile) ([]pool.RemoteAssignmen
 	for _, session := range sessions {
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()
 		createdAt := ""
-		if t, ok := cli.SessionCreatedAt(session.Name); ok {
+		if t, ok := cli.SessionCreatedAt(ctx, session.Name, session.Endpoint); ok {
 			createdAt = t.Format("2006-01-02T15:04:05Z")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		out = append(out, pool.RemoteAssignment{
 			ColabEndpoint:  session.Endpoint,

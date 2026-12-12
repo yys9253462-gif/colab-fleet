@@ -2,15 +2,38 @@ import type { components } from "@/shared/api/schema.generated";
 
 type Node = components["schemas"]["PoolNodeOut"];
 
-/** 抢卡回执或官方会话历史提供开卡时间，其他云卡只记录本站发现时间。 */
-export function isGrabTimeExact(node: Node): boolean {
-  return node.id.startsWith("node-race-") || node.id.startsWith("node-adopt-");
+const CLOCK_TOLERANCE_MS = 60_000;
+
+function parseNodeTimestamp(value: string | null | undefined): number | null {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const at = Date.parse(value);
+  const localPart = value.slice(0, 19);
+  // Date.parse 会将 2 月 30 日顺延到 3 月；单独核对原始日历部分，兼容带偏移的时间。
+  const calendar = Date.parse(localPart + "Z");
+  return Number.isFinite(at) && Number.isFinite(calendar) &&
+    new Date(calendar).toISOString().slice(0, 19) === localPart ? at : null;
 }
 
-export function cloudNodeExpiryAt(node: Node): number | null {
+/** 官方确认的开卡时间优先；旧节点按原开卡回执或本站纳管时间展示。 */
+export function nodeStartInfo(node: Node, nowMs: number) {
+  // 旧 SQLite 建档时间没有时区标记，和后端 parseISOUTC 一样按 UTC 读取。
+  const rawCreated = node.created_at;
+  const recorded = parseNodeTimestamp(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(rawCreated)
+    ? rawCreated.replace(" ", "T") + "Z" : rawCreated);
+  const official = node.source_type === "colab" ? parseNodeTimestamp(node.runtime_started_at) : null;
+  if (official !== null && official <= nowMs + CLOCK_TOLERANCE_MS &&
+      (recorded === null || official <= recorded + CLOCK_TOLERANCE_MS)) {
+    return { at: official, exact: true };
+  }
+  const exact = recorded !== null && (node.id.startsWith("node-race-") || node.id.startsWith("node-adopt-"));
+  return { at: recorded, exact };
+}
+
+export function cloudNodeExpiryAt(node: Node, nowMs: number): number | null {
   if (node.source_type !== "colab" || (node.status !== "running" && node.status !== "warm")) return null;
-  const started = Date.parse(node.created_at);
-  return Number.isFinite(started) ? started + 24 * 3_600_000 : null;
+  const { at } = nodeStartInfo(node, nowMs);
+  return at === null ? null : at + 24 * 3_600_000;
 }
 
 export function needsReleaseCheck(node: Node): boolean {

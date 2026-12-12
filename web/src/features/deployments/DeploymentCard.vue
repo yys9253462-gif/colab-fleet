@@ -513,7 +513,9 @@ onBeforeUnmount(() => {
         :linked="Boolean(hostNode.account_id)"
         :simulation="hostNode.mode === 'simulation'"
       />
-      <NodeExpiryCountdown :node="hostNode" :now-ms="accountNowMs" />
+      <div v-if="hostNode.status === 'running' || hostNode.status === 'warm'" class="flex flex-wrap items-baseline gap-x-3">
+        <NodeExpiryCountdown :node="hostNode" :now-ms="accountNowMs" show-host-start />
+      </div>
     </div>
     <p v-else-if="!hostNode" class="text-[11px] text-nexus-muted">暂无承载显卡信息</p>
 

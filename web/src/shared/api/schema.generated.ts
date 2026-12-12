@@ -4435,6 +4435,8 @@ export interface components {
             name: string;
             /** @description 节点备注 */
             note: string;
+            /** @description 已核实的云端运行时开卡时间（UTC），未知时省略 */
+            runtime_started_at?: string;
             /** @description 节点来源：colab 或 ssh */
             source_type: string;
             /** @description 自有安全外壳认证方式：password 或 key */
