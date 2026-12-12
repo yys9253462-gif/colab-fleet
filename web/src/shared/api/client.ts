@@ -161,5 +161,13 @@ export async function apiFetch<T>(
     throw new ApiError(res.status, detail, fieldErrors, retryAfterSeconds);
   }
 
+  // 只检查明确声明 JSON 正文的成功响应。缺失或损坏的正文不能当作空对象交给调用方。
+  if (parsed === null && res.status !== 204 && res.status !== 205 && options.method?.toUpperCase() !== "HEAD") {
+    const mediaType = res.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+    if ((mediaType === "application/json" || mediaType?.endsWith("+json")) && rawText.trim() !== "null") {
+      throw new ApiError(res.status, "服务返回的数据不完整或格式有误，请重试");
+    }
+  }
+
   return (parsed ?? {}) as T;
 }

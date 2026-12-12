@@ -55,14 +55,38 @@ func ParseSubscription(rawText string) ParseResult {
 	}
 
 	res := ParseResult{DetectedFormat: "unknown", DetectedFormatLabel: "未识别文本格式"}
-	var parsed []NormalizedNode
+	// 仅唯一有效节点占用名额。超限时丢弃整份结果，避免同步把被截断的旧节点当成已下线。
+	type identity struct {
+		protocol, server string
+		port             int
+		name             string
+	}
+	seen := make(map[identity]struct{})
+	add := func(node *NormalizedNode, reason string) bool {
+		if node == nil {
+			tallySkip(&res, reason)
+			return true
+		}
+		key := identity{node.Protocol, strings.ToLower(node.Server), node.Port, node.Name}
+		if _, duplicate := seen[key]; duplicate {
+			return true
+		}
+		if len(res.Nodes) >= MaxNodesPerSubscription {
+			res.NodeLimitExceeded = true
+			res.Nodes = nil
+			return false
+		}
+		seen[key] = struct{}{}
+		res.Nodes = append(res.Nodes, *node)
+		return true
+	}
 	handled := false
 
 	if strings.HasPrefix(candidates, "{") || strings.HasPrefix(candidates, "[") {
 		var doc any
 		if err := json.Unmarshal([]byte(candidates), &doc); err == nil {
 			handled = true
-			parseJSONDocument(doc, &res, &parsed)
+			parseJSONDocument(doc, &res, add)
 		}
 	}
 
@@ -73,13 +97,8 @@ func ParseSubscription(rawText string) ParseResult {
 			res.DetectedFormatLabel = "Clash/Mihomo YAML"
 			res.TotalCandidates = len(entries)
 			for _, entry := range entries {
-				if len(parsed) >= MaxNodesPerSubscription {
+				if !add(parseClashProxyEntry(entry)) {
 					break
-				}
-				if node, reason := parseClashProxyEntry(entry); node != nil {
-					parsed = append(parsed, *node)
-				} else {
-					tallySkip(&res, reason)
 				}
 			}
 		}
@@ -88,18 +107,13 @@ func ParseSubscription(rawText string) ParseResult {
 	if !handled {
 		uriSeen := 0
 		for _, rawLine := range strings.Split(strings.ReplaceAll(candidates, "\r\n", "\n"), "\n") {
-			if len(parsed) >= MaxNodesPerSubscription {
-				break
-			}
 			line := strings.TrimSpace(rawLine)
 			if line == "" || strings.HasPrefix(line, "#") || !strings.Contains(line, "://") {
 				continue
 			}
 			uriSeen++
-			if node, reason := parseShareURI(line); node != nil {
-				parsed = append(parsed, *node)
-			} else {
-				tallySkip(&res, reason)
+			if !add(parseShareURI(line)) {
+				break
 			}
 		}
 		if uriSeen > 0 {
@@ -109,40 +123,18 @@ func ParseSubscription(rawText string) ParseResult {
 		}
 	}
 
-	type dedupKey struct {
-		proto  string
-		server string
-		port   int
-		name   string
-	}
-	seen := make(map[dedupKey]struct{}, len(parsed))
-	deduped := make([]NormalizedNode, 0, len(parsed))
-	for _, n := range parsed {
-		k := dedupKey{n.Protocol, strings.ToLower(n.Server), n.Port, n.Name}
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		deduped = append(deduped, n)
-	}
-	res.Nodes = deduped
 	return res
 }
 
-func parseJSONDocument(doc any, res *ParseResult, parsed *[]NormalizedNode) {
+func parseJSONDocument(doc any, res *ParseResult, add func(*NormalizedNode, string) bool) {
 	switch root := doc.(type) {
 	case map[string]any:
 		if outbounds, ok := root["outbounds"].([]any); ok {
 			res.TotalCandidates = len(outbounds)
 			detectJSONFormatLabel(outbounds, res, false)
 			for _, raw := range outbounds {
-				if len(*parsed) >= MaxNodesPerSubscription {
+				if !add(parseJSONEntryAuto(raw)) {
 					break
-				}
-				if node, reason := parseJSONEntryAuto(raw); node != nil {
-					*parsed = append(*parsed, *node)
-				} else {
-					tallySkip(res, reason)
 				}
 			}
 			return
@@ -152,14 +144,9 @@ func parseJSONDocument(doc any, res *ParseResult, parsed *[]NormalizedNode) {
 			res.DetectedFormat = "clash_yaml"
 			res.DetectedFormatLabel = "Clash JSON"
 			for _, raw := range proxies {
-				if len(*parsed) >= MaxNodesPerSubscription {
-					break
-				}
 				m, _ := raw.(map[string]any)
-				if node, reason := parseClashProxyEntry(m); node != nil {
-					*parsed = append(*parsed, *node)
-				} else {
-					tallySkip(res, reason)
+				if !add(parseClashProxyEntry(m)) {
+					break
 				}
 			}
 			return
@@ -171,13 +158,8 @@ func parseJSONDocument(doc any, res *ParseResult, parsed *[]NormalizedNode) {
 		res.TotalCandidates = len(root)
 		detectJSONFormatLabel(root, res, true)
 		for _, raw := range root {
-			if len(*parsed) >= MaxNodesPerSubscription {
+			if !add(parseJSONEntryAuto(raw)) {
 				break
-			}
-			if node, reason := parseJSONEntryAuto(raw); node != nil {
-				*parsed = append(*parsed, *node)
-			} else {
-				tallySkip(res, reason)
 			}
 		}
 	default:

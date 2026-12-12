@@ -175,10 +175,7 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 		 INNER JOIN pool_nodes n ON n.id = d.node_id
 		 LEFT JOIN accounts a ON a.id = n.account_id
 		 LEFT JOIN recipes r ON r.id = d.recipe_id
-		 WHERE d.status IN ('running', 'deployed')
-		   AND d.mode = ?
-		   AND n.status IN ('running', 'warm')
-		   AND TRIM(d.model_name) <> ''
+		 WHERE `+core.RoutableDeploymentSQL+`
 		 ORDER BY d.created_at DESC`,
 		mode,
 	)

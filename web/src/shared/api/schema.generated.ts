@@ -1158,6 +1158,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/proxies/nodes/failed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 批量停用或删除仍然测活失败的指定节点 */
+        post: operations["post-proxies-nodes-failed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/proxies/nodes/test": {
         parameters: {
             query?: never;
@@ -3283,6 +3300,27 @@ export interface components {
             stderr: string;
             /** @description 标准输出内容 */
             stdout: string;
+        };
+        FailedNodeBatchInput: {
+            /**
+             * @description 只停用或删除提交时仍测活失败的节点
+             * @enum {string}
+             */
+            action: "disable" | "delete";
+            /** @description 界面确认的目标节点编号，重复编号只计算一次 */
+            node_ids: string[] | null;
+        };
+        FailedNodeBatchResult: {
+            /**
+             * Format: int64
+             * @description 已恢复、未测活、已不存在或已处于目标状态的节点数
+             */
+            skipped_count: number;
+            /**
+             * Format: int64
+             * @description 实际停用或删除的节点数
+             */
+            updated_count: number;
         };
         GPUSpendStat: {
             /**
@@ -8889,6 +8927,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListNodesHTTPOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "post-proxies-nodes-failed": {
+        parameters: {
+            query?: never;
+            header?: {
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FailedNodeBatchInput"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FailedNodeBatchResult"];
                 };
             };
             /** @description Error */

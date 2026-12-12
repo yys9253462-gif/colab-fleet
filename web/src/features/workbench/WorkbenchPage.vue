@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 远端工作台主页面（支持 ?nodeId=&tab= 深链直达、共享节点缓存、历史脚本语法着色、执行计时与中止、远程文件与终端懒加载保活）
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { useRoute, useRouter } from "vue-router";
@@ -181,7 +181,7 @@ let terminalPrefillSeq = 0;
 function syncWorkbenchQuery(nodeId: string, tab: "exec" | "files" | "terminal"): void {
   const curNode = typeof route.query.nodeId === "string" ? route.query.nodeId : "";
   const curTab = typeof route.query.tab === "string" ? route.query.tab : "";
-  if (curNode === nodeId && curTab === tab) return;
+  if (curNode === nodeId && curTab === (tab === "exec" ? "" : tab)) return;
   const nextQuery: Record<string, string> = {};
   if (nodeId) nextQuery.nodeId = nodeId;
   if (tab !== "exec") nextQuery.tab = tab;
@@ -203,8 +203,8 @@ function handleInspectInTerminal(command: string): void {
   terminalPrefill.value = { id: terminalPrefillSeq, command };
   ui.notify("info", "已切至交互终端并预填排查命令", "连接终端后按回车即可查看系统目录");
 }
-const selectedNodeId = ref<string>("");
-const preferredDraftNodeId = ref<string>("");
+// 草稿只消费一次。后续显卡刷新只能更新状态，不能替用户改选另一台机器。
+const selectedNodeId = ref(draftStore.consumeWorkbenchNodeDraft() ?? "");
 const language = ref<"bash" | "python">("bash");
 const timeoutSeconds = ref<number>(60);
 const codeText = ref<string>("nvidia-smi");
@@ -246,32 +246,16 @@ function cancelExecution(silent = false): void {
   }
 }
 
-function applyRouteQueryContext(): void {
-  const qNode = typeof route.query.nodeId === "string" ? route.query.nodeId.trim() : "";
-  const qTab = typeof route.query.tab === "string" ? route.query.tab.trim().toLowerCase() : "";
-  if (qNode) {
-    preferredDraftNodeId.value = qNode;
-    selectedNodeId.value = qNode;
-  }
-  if (VALID_WORK_TABS.has(qTab as "exec" | "files" | "terminal")) {
-    switchWorkTab(qTab as "exec" | "files" | "terminal", false);
-  }
-}
-
-onMounted(() => {
-  const targetId = draftStore.consumeWorkbenchNodeDraft();
-  if (targetId) {
-    preferredDraftNodeId.value = targetId;
-    selectedNodeId.value = targetId;
-  }
-  applyRouteQueryContext();
-});
-
 watch(
-  () => [route.query.nodeId, route.query.tab] as const,
-  () => {
-    applyRouteQueryContext();
-  }
+  [() => route.query.nodeId, () => route.query.tab],
+  ([nodeId, tab]) => {
+    if (route.path !== "/workbench") return;
+    if (typeof nodeId === "string" && nodeId.trim()) selectedNodeId.value = nodeId.trim();
+    const key = typeof tab === "string" ? tab.trim().toLowerCase() : "";
+    const workTab = key as "exec" | "files" | "terminal";
+    switchWorkTab(VALID_WORK_TABS.has(workTab) ? workTab : "exec", false);
+  },
+  { immediate: true }
 );
 
 // 与全局算力池共享 ["pool-nodes"] 缓存键，避免跨页重复拉取全量节点
@@ -304,19 +288,10 @@ const opsTemplates = computed<readonly OpsTemplateItem[]>(() => {
 });
 
 watch(
-  [nodes, activeNodes],
-  ([all, list]) => {
-    if (preferredDraftNodeId.value && all.some((n) => n.id === preferredDraftNodeId.value)) {
-      selectedNodeId.value = preferredDraftNodeId.value;
-      preferredDraftNodeId.value = "";
-      const picked = all.find((n) => n.id === selectedNodeId.value);
-      if (picked) ui.notify("info", `已为您锁定显卡节点「${formatNodeDisplay(picked)}」`);
-      return;
-    }
-    if (list.length > 0 && !list.some((n) => n.id === selectedNodeId.value)) {
-      selectedNodeId.value = list[0].id;
-    } else if (list.length === 0 && all.length > 0 && !selectedNodeId.value) {
-      selectedNodeId.value = all[0].id;
+  nodes,
+  (all) => {
+    if (!selectedNodeId.value && all.length > 0) {
+      selectedNodeId.value = (activeNodes.value[0] ?? all[0]).id;
     }
   },
   { immediate: true }
@@ -328,10 +303,8 @@ watch(selectedNodeId, (nextId, prevId) => {
     latestRecord.value = null;
     cancelExecution(true);
   }
-  if (nextId && !preferredDraftNodeId.value) {
-    syncWorkbenchQuery(nextId, activeTab.value);
-  }
-});
+  if (nextId && route.path === "/workbench") syncWorkbenchQuery(nextId, activeTab.value);
+}, { immediate: true });
 
 const selectedNode = computed<PoolNodeOut | null>(() => nodes.value.find((n) => n.id === selectedNodeId.value) ?? null);
 const canExecute = computed(() => Boolean(selectedNode.value && selectedNode.value.status !== "stopped"));
@@ -344,7 +317,7 @@ function formatNodeDisplay(node: PoolNodeOut): string {
 
 const historyQuery = useQuery({
   queryKey: computed(() => ["workbench-history", selectedNodeId.value]),
-  enabled: computed(() => Boolean(selectedNodeId.value)),
+  enabled: computed(() => Boolean(selectedNode.value)),
   queryFn: () =>
     apiFetch<HistoryListRes>(`/api/workbench/${encodeURIComponent(selectedNodeId.value)}/exec/history?limit=50`)
 });
@@ -441,7 +414,7 @@ function applyOpsTemplate(tpl: OpsTemplateItem, autoRun: boolean): void {
   language.value = tpl.language === "python" ? "python" : "bash";
   codeText.value = tpl.code;
   timeoutSeconds.value = Math.max(5, Math.min(600, Number(tpl.recommended_timeout) || 60));
-  activeTab.value = "exec";
+  switchWorkTab("exec");
   if (autoRun && canExecute.value) {
     runCurrentCode();
   } else {
@@ -452,14 +425,14 @@ function applyOpsTemplate(tpl: OpsTemplateItem, autoRun: boolean): void {
 function handleFillSnippet(item: SnippetItem): void {
   language.value = detectSnippetLanguage(item.command);
   codeText.value = item.command;
-  activeTab.value = "exec";
+  switchWorkTab("exec");
   ui.notify("info", `已将书签「${item.title}」填入执行框`);
 }
 
 function handleRunSnippet(item: SnippetItem): void {
   language.value = detectSnippetLanguage(item.command);
   codeText.value = item.command;
-  activeTab.value = "exec";
+  switchWorkTab("exec");
   runCurrentCode();
 }
 
@@ -473,7 +446,7 @@ function handleEditorKeydown(ev: KeyboardEvent): void {
 function runQuickDiagnostic(command: string, label: string): void {
   language.value = "bash";
   codeText.value = command;
-  activeTab.value = "exec";
+  switchWorkTab("exec");
   if (canExecute.value) {
     runCurrentCode();
   } else {
@@ -526,6 +499,7 @@ onBeforeUnmount(() => {
           aria-label="选择目标算力节点"
           class="nexus-select min-w-0 flex-1 sm:max-w-[380px]"
         >
+          <option v-if="selectedNodeId && !selectedNode" :value="selectedNodeId" disabled>原节点不可用，请重新选择</option>
           <option v-for="node in nodes" :key="node.id" :value="node.id">
             {{ nodeSourcePrefix(node) }}[{{ node.status === "stopped" ? "已停机" : "在线" }}] {{ formatNodeDisplay(node) }}（{{
               formatVramPair(node.vram_used_gb, node.vram_total_gb)
@@ -569,6 +543,14 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </section>
+
+    <p
+      v-if="nodes.length && selectedNodeId && !selectedNode"
+      role="status"
+      class="rounded-lg border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200"
+    >
+      所选节点已不在显卡池中。请确认目标并重新选择，工作台不会自动切换到其他节点。
+    </p>
 
     <QueryErrorBanner
       v-if="nodesQuery.isError.value && nodes.length === 0"

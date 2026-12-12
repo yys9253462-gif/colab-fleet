@@ -93,6 +93,16 @@ type testNodesHTTPOutput struct {
 	Body         TestNodesResult
 }
 
+type failedNodeBatchHTTPInput struct {
+	Authorization string `header:"Authorization"`
+	Body          FailedNodeBatchInput
+}
+
+type failedNodeBatchHTTPOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         FailedNodeBatchResult
+}
+
 type updateNodeHTTPInput struct {
 	Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 	ID            string `path:"id" minLength:"1" maxLength:"64" doc:"代理节点唯一标识"`
@@ -281,6 +291,23 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		out := &testNodesHTTPOutput{Body: *res}
 		out.CacheControl = "no-store"
 		return out, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "post-proxies-nodes-failed",
+		Method:      http.MethodPost,
+		Path:        "/api/proxies/nodes/failed",
+		Summary:     "批量停用或删除仍然测活失败的指定节点",
+		Tags:        tags,
+	}, func(ctx context.Context, input *failedNodeBatchHTTPInput) (*failedNodeBatchHTTPOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		res, err := svc.ApplyFailedNodeBatch(ctx, input.Body, "admin")
+		if err != nil {
+			return nil, mapServiceError(err)
+		}
+		return &failedNodeBatchHTTPOutput{CacheControl: "no-store", Body: res}, nil
 	})
 
 	huma.Register(api, huma.Operation{

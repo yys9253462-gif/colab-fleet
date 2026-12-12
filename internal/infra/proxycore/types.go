@@ -126,6 +126,7 @@ type NormalizedNode struct {
 // ParseResult 汇总一次订阅解析的节点列表与分项跳过统计，用于精准中文诊断。
 type ParseResult struct {
 	Nodes                  []NormalizedNode
+	NodeLimitExceeded      bool // 超限的订阅不会返回部分节点
 	DetectedFormat         string
 	DetectedFormatLabel    string
 	TotalCandidates        int
@@ -344,6 +345,9 @@ func BuildEmptySubscriptionDiagnostic(res ParseResult, isSync bool) string {
 	prefix := ""
 	if isSync {
 		prefix = "远程订阅同步失败："
+	}
+	if res.NodeLimitExceeded {
+		return fmt.Sprintf("%s每个订阅最多支持 %d 个有效节点。去重后仍超出上限，本次未更改节点列表。请精简或拆分订阅后重试。", prefix, MaxNodesPerSubscription)
 	}
 	switch res.DetectedFormat {
 	case "empty":

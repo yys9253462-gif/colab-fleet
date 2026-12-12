@@ -29,7 +29,7 @@ func accountBalanceQuery(filterStatus bool) string {
 
 // ReadAccountBalances 汇集已提交的账号和批次；过期批次仅从本次结果扣除。
 // 同账号、同到期时间的额度先由数据库汇总，每个有效期使用与账号页相同的时间解析。
-func ReadAccountBalances(ctx context.Context, reader *sql.DB, now time.Time, status string) ([]AccountBalanceView, error) {
+func ReadAccountBalances(ctx context.Context, reader ledgerReader, now time.Time, status string) ([]AccountBalanceView, error) {
 	var args []any
 	if status != "" {
 		args = append(args, status)

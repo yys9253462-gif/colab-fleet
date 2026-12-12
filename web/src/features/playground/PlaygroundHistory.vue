@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 统一网关试验场历史归档列表（支持百条级模态筛选、关键词检索、星标置顶持久化、每页 10 条分页与一键复用复测）
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ChevronLeft, ChevronRight, RotateCcw, Search, Star, Trash2, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { formatShortTime } from "@/shared/utils/format";
@@ -12,6 +12,7 @@ import { isTranscriptionModelName } from "./audioCapabilities";
 type PlaygroundTask = components["schemas"]["PlaygroundTask"];
 
 const STARRED_TASKS_KEY = "nexus_v2_playground_starred_tasks";
+const STAR_LIMIT = 200;
 const PAGE_SIZE = 10;
 
 const MODALITY_FILTERS = [
@@ -23,12 +24,19 @@ const MODALITY_FILTERS = [
   { key: "transcription", label: "转写" }
 ] as const;
 
-function readStarredTaskIds(): string[] {
+function readStarredTaskIds(): string[] | null {
+  let raw: string | null;
   try {
-    const raw = localStorage.getItem(STARRED_TASKS_KEY);
-    if (!raw) return [];
+    raw = localStorage.getItem(STARRED_TASKS_KEY);
+  } catch {
+    // 无权读取时不能用空列表覆盖已经保存的收藏。
+    return null;
+  }
+  if (!raw) return [];
+  try {
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    const ids = Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    return [...new Set(ids)].slice(0, STAR_LIMIT);
   } catch {
     return [];
   }
@@ -52,20 +60,27 @@ const deleting = ref(false);
 const modalityFilter = ref<string>("all");
 const searchKeyword = ref("");
 const onlyStarred = ref(false);
-const starredIds = ref<string[]>(readStarredTaskIds());
+const starredIds = ref<string[]>(readStarredTaskIds() ?? []);
 const currentPage = ref(1);
 
-watch(
-  starredIds,
-  (ids) => {
-    try {
-      localStorage.setItem(STARRED_TASKS_KEY, JSON.stringify(ids.slice(0, 200)));
-    } catch {
-      // 忽略本地存储受限
-    }
-  },
-  { deep: true }
-);
+// 存储受限时保留本页的逐项选择，避免后续读取或其他标签的更新抹掉这些选择。
+const unsavedStars = new Map<string, boolean>();
+function mergeStars(saved: string[]): string[] {
+  const ids = saved.filter(id => !unsavedStars.has(id));
+  for (const [id, selected] of unsavedStars) {
+    if (selected) ids.unshift(id);
+  }
+  return ids.slice(0, STAR_LIMIT);
+}
+
+function syncStars(event: StorageEvent): void {
+  if (event.key !== null && event.key !== STARRED_TASKS_KEY) return;
+  // 事件到达时可能已有下一笔更新，只读当前值，不向其他标签回写。
+  const saved = readStarredTaskIds();
+  if (saved !== null) starredIds.value = mergeStars(saved);
+}
+onMounted(() => window.addEventListener("storage", syncStars));
+onBeforeUnmount(() => window.removeEventListener("storage", syncStars));
 
 watch([modalityFilter, searchKeyword, onlyStarred], () => {
   currentPage.value = 1;
@@ -113,12 +128,30 @@ const pagedTasks = computed(() => {
   return filteredTasks.value.slice(start, start + PAGE_SIZE);
 });
 
-function toggleStar(id: string): void {
-  if (starredSet.value.has(id)) {
-    starredIds.value = starredIds.value.filter((x) => x !== id);
-  } else {
-    starredIds.value = [id, ...starredIds.value];
+async function setStar(id: string, selected: boolean): Promise<void> {
+  // 按点击时的意图新增或移除这一项，不能对刚从其他标签读来的最新状态再次取反。
+  const apply = () => {
+    unsavedStars.delete(id);
+    unsavedStars.set(id, selected);
+    const saved = readStarredTaskIds();
+    starredIds.value = mergeStars(saved ?? starredIds.value);
+    if (saved === null) return;
+    try {
+      localStorage.setItem(STARRED_TASKS_KEY, JSON.stringify(starredIds.value));
+      unsavedStars.clear();
+    } catch {
+      // 本标签仍可收藏和撤销，下次操作时再尝试合并保存。
+    }
+  };
+  try {
+    if (navigator.locks) {
+      await navigator.locks.request(STARRED_TASKS_KEY, apply);
+      return;
+    }
+  } catch {
+    // 浏览器不允许使用 Web Locks 时仍在写入前合并最新收藏。
   }
+  apply();
 }
 
 const TASK_TYPE_LABEL: Record<string, string> = {
@@ -149,7 +182,7 @@ async function confirmDelete(): Promise<void> {
   deleting.value = true;
   try {
     if (await props.deleteTask(target.id)) {
-      starredIds.value = starredIds.value.filter(id => id !== target.id);
+      await setStar(target.id, false);
       pendingDelete.value = null;
     }
   } finally {
@@ -270,7 +303,7 @@ function resetFilters(): void {
                   ? 'text-amber-500 hover:bg-amber-500/10'
                   : 'text-nexus-muted hover:bg-nexus-elevated hover:text-amber-500'
               "
-              @click="toggleStar(task.id)"
+              @click="setStar(task.id, !starredSet.has(task.id))"
             >
               <Star class="h-3.5 w-3.5" :class="starredSet.has(task.id) ? 'fill-amber-400' : ''" />
             </button>

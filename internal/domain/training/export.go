@@ -18,6 +18,13 @@ import (
 
 // save 在显卡上导出结果（含试听），按选择下载到服务器并登记音色、复制到谷歌云盘。
 func (s *Service) save(ctx context.Context, j Job) {
+	spec := specOf(j.Model)
+	j.DrivePath = strings.TrimSpace(j.DrivePath)
+	// 仅存云盘的任务已有成功回执时，写回最终状态无需再连接显卡。
+	if j.SaveDrive && !j.SaveServer && j.DrivePath != "" {
+		s.resumeSavedArchive(ctx, j, spec, j.LoraBytes)
+		return
+	}
 	if j.VoiceID == "" {
 		j.VoiceID = "voice-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 		if err := s.update(ctx, j.ID, "voice_id = ?", j.VoiceID); err != nil {
@@ -25,7 +32,6 @@ func (s *Service) save(ctx context.Context, j Job) {
 			return
 		}
 	}
-	spec := specOf(j.Model)
 	var registered bool
 	if j.SaveServer {
 		var err error
@@ -41,14 +47,7 @@ func (s *Service) save(ctx context.Context, j Job) {
 				return
 			}
 			if size > 0 {
-				var notes []string
-				if !s.hasSavedSample(j) {
-					notes = append(notes, "该任务的本地试听不可用")
-				}
-				if j.SaveDrive && j.DrivePath == "" {
-					notes = append(notes, "重启前的云盘保存结果未能确认，请到云盘核对")
-				}
-				s.finishArchive(ctx, j, spec, j.DrivePath, size, notes)
+				s.resumeSavedArchive(ctx, j, spec, size)
 				return
 			}
 		}
@@ -63,16 +62,42 @@ func (s *Service) save(ctx context.Context, j Job) {
 		s.fail(ctx, j.ID, "导出训练结果失败："+err.Error())
 		return
 	}
+	var loraBytes int64
+	if files, ok := out["files"].(map[string]any); ok {
+		if w, ok := files[spec.WeightFile].(map[string]any); ok {
+			sz, _ := w["size"].(float64)
+			loraBytes = int64(sz)
+		}
+	}
 	var notes []string
-	drivePath, _ := out["drive_path"].(string)
-	if drivePath == "" {
-		drivePath = j.DrivePath
-	}
-	if de, _ := out["drive_error"].(string); de != "" {
-		notes = append(notes, "云盘保存失败："+de)
-	}
-	if registered && j.SaveDrive && j.DrivePath == "" {
-		notes = append(notes, "重启前的云盘保存结果未能确认，请到云盘核对")
+	drivePath := j.DrivePath
+	if j.SaveDrive && drivePath == "" {
+		path, _ := out["drive_path"].(string)
+		problem, _ := out["drive_error"].(string)
+		var warning string
+		switch {
+		case registered:
+			warning = "重启前的云盘保存结果未能确认，请到云盘核对"
+		case strings.TrimSpace(problem) != "":
+			warning = "云盘保存失败：" + strings.TrimSpace(problem)
+		case strings.TrimSpace(path) == "":
+			warning = "未确认谷歌云盘保存位置，请到云盘核对"
+		default:
+			drivePath = strings.TrimSpace(path)
+			// 云盘复制先于服务器下载完成。及时记录回执，后续下载中断也能找到已保存的副本。
+			if err := s.update(ctx, j.ID, "drive_path = ?, lora_bytes = ?, sample_available = ?", drivePath, loraBytes, false); err != nil {
+				s.fail(ctx, j.ID, "记录云盘保存位置失败："+err.Error()+"，请到云盘核对："+drivePath)
+				return
+			}
+			j.LoraBytes = loraBytes
+		}
+		if warning != "" {
+			if !j.SaveServer {
+				s.fail(ctx, j.ID, warning+"。请先核对云盘和显卡上的训练结果，暂勿删除任务或释放显卡。")
+				return
+			}
+			notes = append(notes, warning)
+		}
 	}
 	sample, sampleErr := s.publishTrainingSample(ctx, j, out)
 	if sampleErr != nil {
@@ -82,13 +107,6 @@ func (s *Service) save(ctx context.Context, j Job) {
 	if err := s.update(ctx, j.ID, "sample_available = ?", sampleErr == nil); err != nil {
 		s.fail(ctx, j.ID, "记录训练试听状态失败："+err.Error())
 		return
-	}
-	var loraBytes int64
-	if files, ok := out["files"].(map[string]any); ok {
-		if w, ok := files[spec.WeightFile].(map[string]any); ok {
-			sz, _ := w["size"].(float64)
-			loraBytes = int64(sz)
-		}
 	}
 	if j.SaveServer {
 		vdir := s.voices.VoiceLoraDir(j.VoiceID)
@@ -116,9 +134,9 @@ func (s *Service) save(ctx context.Context, j Job) {
 			s.fail(ctx, j.ID, "核对训练音色失败："+err.Error())
 			return
 		}
-		if !registered {
-			// 登记音色后即使进程中断，恢复时也能核对权重大小并保留云盘回执。
-			if err := s.update(ctx, j.ID, "lora_bytes = ?, drive_path = ?", loraBytes, drivePath); err != nil {
+		if !registered && j.LoraBytes != loraBytes {
+			// 只有未随云盘回执记录的大小才需要另行保存。
+			if err := s.update(ctx, j.ID, "lora_bytes = ?", loraBytes); err != nil {
 				s.fail(ctx, j.ID, "保存训练归档信息失败："+err.Error())
 				return
 			}
@@ -139,6 +157,17 @@ func (s *Service) save(ctx context.Context, j Job) {
 		}
 	}
 	s.finishArchive(ctx, j, spec, drivePath, loraBytes, notes)
+}
+
+func (s *Service) resumeSavedArchive(ctx context.Context, j Job, spec ModelSpec, size int64) {
+	var notes []string
+	if !s.hasSavedSample(j) {
+		notes = append(notes, "该任务的本地试听不可用")
+	}
+	if j.SaveDrive && j.DrivePath == "" {
+		notes = append(notes, "重启前的云盘保存结果未能确认，请到云盘核对")
+	}
+	s.finishArchive(ctx, j, spec, j.DrivePath, size, notes)
 }
 
 func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, drivePath string, loraBytes int64, notes []string) {
@@ -170,14 +199,15 @@ func (s *Service) downloadLora(ctx context.Context, j Job, out map[string]any, t
 		if err != nil {
 			return err
 		}
+		meta, _ := files[name].(map[string]any)
 		dctx, cancel := context.WithTimeout(ctx, 90*time.Minute)
-		err = s.nodes.DownloadFromNode(dctx, j.NodeID, remoteJobDir(j.ID)+"/out/"+name, f)
+		err = s.downloadArchiveFile(dctx, j, name, meta, f)
 		cancel()
 		err = errors.Join(err, f.Close())
 		if err != nil {
 			return err
 		}
-		if meta, ok := files[name].(map[string]any); ok {
+		if meta != nil {
 			want, _ := meta["size"].(float64)
 			st, _ := os.Stat(filepath.Join(tmp, name))
 			if st == nil || int64(want) != st.Size() {

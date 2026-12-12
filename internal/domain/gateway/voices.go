@@ -283,14 +283,15 @@ func (s *Service) RegisterTrainedVoice(ctx context.Context, id, rawName, note, t
 	return v, nil
 }
 
-// voiceCache 按名称缓存参考录音 60 秒，避免每次合成都从库里读取数 MB 字节；增删音色时整体失效。
+// 只缓存不可变的参考录音。音色增删可能来自另一个控制面，名称和编号的对应关系每次都须确认。
 type voiceCache struct {
 	mu      sync.Mutex
 	entries map[string]voiceCacheEntry
 }
 
 type voiceCacheEntry struct {
-	v       *resolvedVoice
+	id      string
+	audio   []byte
 	expires time.Time
 }
 
@@ -300,34 +301,61 @@ func (c *voiceCache) drop() {
 	c.mu.Unlock()
 }
 
+func (c *voiceCache) get(key string) voiceCacheEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.entries[key]; ok {
+		if time.Now().Before(e.expires) {
+			return e
+		}
+		delete(c.entries, key)
+	}
+	return voiceCacheEntry{}
+}
+
+func (c *voiceCache) put(key string, v *resolvedVoice) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if v == nil || len(v.audio) == 0 {
+		delete(c.entries, key)
+		return
+	}
+	if c.entries == nil || len(c.entries) >= 32 {
+		c.entries = map[string]voiceCacheEntry{}
+	}
+	c.entries[key] = voiceCacheEntry{id: v.id, audio: v.audio, expires: time.Now().Add(time.Minute)}
+}
+
 // lookupVoice 按音色名（不区分大小写）查找克隆或训练音色；不存在返回 nil。
 func (s *Service) lookupVoice(ctx context.Context, name string) (*resolvedVoice, error) {
-	key := strings.ToLower(strings.TrimSpace(name))
-	if key == "" || !voiceNameRe.MatchString(key) {
+	_, key, err := normalizeVoiceName(name)
+	if err != nil {
+		return nil, nil // 内置音色和自由描述不可能是已登记的自定义音色。
+	}
+	cached := s.voiceCache.get(key)
+	var v resolvedVoice
+	// 同一条查询内核对编号并按需返回录音，避免重建同名音色时混用新旧数据。
+	// 训练音色只向模型传 lora_id，合成时不需要读取它的试听文件。
+	err = s.store.Reader().QueryRowContext(ctx, `SELECT id, name, kind, ref_text, train_model,
+		CASE WHEN id <> ? AND kind <> 'lora' THEN ref_audio END
+		FROM voice_profiles WHERE name_key = ?`, cached.id, key).Scan(
+		&v.id, &v.name, &v.kind, &v.refText, &v.trainModel, &v.audio)
+	if errors.Is(err, sql.ErrNoRows) {
+		if cached.id != "" {
+			s.voiceCache.put(key, nil)
+		}
 		return nil, nil
 	}
-	s.voiceCache.mu.Lock()
-	if e, ok := s.voiceCache.entries[key]; ok && time.Now().Before(e.expires) {
-		s.voiceCache.mu.Unlock()
-		return e.v, nil
-	}
-	s.voiceCache.mu.Unlock()
-	var v resolvedVoice
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT id, name, kind, ref_text, train_model, ref_audio FROM voice_profiles WHERE name_key = ?`, key).Scan(&v.id, &v.name, &v.kind, &v.refText, &v.trainModel, &v.audio)
-	var out *resolvedVoice
-	if err == nil && (v.kind == "lora" || len(v.audio) > 0) {
-		out = &v
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		return nil, err
 	}
-	s.voiceCache.mu.Lock()
-	if s.voiceCache.entries == nil {
-		s.voiceCache.entries = map[string]voiceCacheEntry{}
+	if v.id == cached.id {
+		v.audio = cached.audio
+	} else {
+		s.voiceCache.put(key, &v)
 	}
-	if len(s.voiceCache.entries) > 32 {
-		s.voiceCache.entries = map[string]voiceCacheEntry{}
+	if v.kind != "lora" && len(v.audio) == 0 {
+		return nil, nil
 	}
-	s.voiceCache.entries[key] = voiceCacheEntry{v: out, expires: time.Now().Add(60 * time.Second)}
-	s.voiceCache.mu.Unlock()
-	return out, nil
+	return &v, nil
 }

@@ -16,9 +16,22 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+func (s *Service) readToolMode(ctx context.Context, reader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (string, error) {
+	mode, err := core.ReadRuntimeMode(ctx, reader, s.defaultMode)
+	if err != nil {
+		return "", fmt.Errorf("无法确认运行模式，请稍后重试")
+	}
+	return string(mode), nil
+}
+
 func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) {
-	mode := string(s.RuntimeMode(ctx))
 	reader := s.store.Reader()
+	mode, err := s.readToolMode(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
 	balances, err := ledger.ReadAccountBalances(ctx, reader, time.Now().UTC(), "")
 	if err != nil {
 		return nil, fmt.Errorf("读取账号总览失败: %w", err)
@@ -77,7 +90,7 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 	var onlineModels int
 	if err := reader.QueryRowContext(
 		ctx,
-		`SELECT COUNT(1) FROM recipe_deployments WHERE mode = ? AND status IN ('running', 'deployed')`,
+		`SELECT COUNT(1) FROM recipe_deployments d JOIN pool_nodes n ON n.id = d.node_id WHERE `+core.RoutableDeploymentSQL,
 		mode,
 	).Scan(&onlineModels); err != nil {
 		return nil, fmt.Errorf("读取在线模型数失败: %w", err)
@@ -192,7 +205,10 @@ func (s *Service) readListPage(ctx context.Context, mode string, input map[strin
 }
 
 func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[string]any, error) {
-	mode := string(s.RuntimeMode(ctx))
+	mode, err := s.readToolMode(ctx, s.store.Reader())
+	if err != nil {
+		return nil, err
+	}
 	clauses := []string{"mode = ?"}
 	qArgs := []any{mode}
 	if v, _ := args["status"].(string); strings.TrimSpace(v) != "" {
@@ -240,7 +256,10 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 }
 
 func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[string]any, error) {
-	mode := string(s.RuntimeMode(ctx))
+	mode, err := s.readToolMode(ctx, s.store.Reader())
+	if err != nil {
+		return nil, err
+	}
 	protoFilter, _ := args["protocol"].(string)
 	protoFilter = strings.TrimSpace(protoFilter)
 
@@ -248,8 +267,8 @@ func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[
 		columns: `d.id, d.model_name, d.recipe_name, d.node_id, COALESCE(n.gpu_type, ''),
 	             d.status, d.gateway_protocol, COALESCE(d.gateway_endpoint_url, ''), d.created_at`,
 		from: ` FROM recipe_deployments d
-	      LEFT JOIN pool_nodes n ON n.id = d.node_id
-	      WHERE d.mode = ? AND d.status IN ('running', 'deployed')`,
+	      JOIN pool_nodes n ON n.id = d.node_id
+	      WHERE ` + core.RoutableDeploymentSQL,
 		orderBy: "d.created_at DESC, d.id DESC",
 		args:    []any{mode},
 	}
@@ -277,38 +296,9 @@ func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[
 }
 
 func (s *Service) toolListRecipes(ctx context.Context, args map[string]any) (map[string]any, error) {
-	cat, _ := args["category"].(string)
-	cat = strings.TrimSpace(cat)
-	q := `SELECT id, name, category, default_gpu, estimated_vram_gb, estimated_disk_gb, model_repo FROM recipes`
-	var qArgs []any
-	if cat != "" {
-		q += ` WHERE category = ?`
-		qArgs = append(qArgs, cat)
-	}
-	q += ` ORDER BY category ASC, name ASC LIMIT 100`
-
-	rows, err := s.store.Reader().QueryContext(ctx, q, qArgs...)
+	result, err := s.readRecipePage(ctx, args)
 	if err != nil {
 		return nil, err
-	}
-	defer rows.Close()
-
-	items := make([]map[string]any, 0)
-	for rows.Next() {
-		var id, name, category, gpu, repo string
-		var vram, disk float64
-		if scanErr := rows.Scan(&id, &name, &category, &gpu, &vram, &disk, &repo); scanErr != nil {
-			return nil, scanErr
-		}
-		items = append(items, map[string]any{
-			"id":                id,
-			"name":              name,
-			"category":          category,
-			"default_gpu":       gpu,
-			"estimated_vram_gb": vram,
-			"estimated_disk_gb": disk,
-			"model_repo":        repo,
-		})
 	}
 	tiers := recipes.DefaultGPUTiers()
 	matrix := make([]map[string]any, 0, len(tiers))
@@ -321,25 +311,39 @@ func (s *Service) toolListRecipes(ctx context.Context, args map[string]any) (map
 			"architecture": t.Architecture,
 		})
 	}
-	return map[string]any{
-		"items":                items,
-		"total":                len(items),
-		"gpu_reference_matrix": matrix,
-	}, rows.Err()
+	result["gpu_reference_matrix"] = matrix
+	return result, nil
 }
 
 func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (map[string]any, error) {
 	days := 30
-	if rawDays, ok := args["days"].(float64); ok && int(rawDays) >= 1 && int(rawDays) <= 365 {
+	if raw, provided := args["days"]; provided {
+		rawDays, ok := raw.(float64)
+		if !ok || rawDays != math.Trunc(rawDays) || rawDays < 1 || rawDays > 365 {
+			return nil, fmt.Errorf("days 必须是 1 到 365 之间的整数")
+		}
 		days = int(rawDays)
 	}
-	mode := string(s.RuntimeMode(ctx))
 	now := time.Now().UTC()
 	startDay, endDay := ledger.UTCDayWindow(now, days)
 
 	nowISO := now.Format("2006-01-02T15:04:05Z")
+	// 结算同时写入流水、扣减余额，账单的两次读取必须看到同一份提交。
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := s.store.Reader().BeginTx(ctx, opts)
+	if err != nil {
+		return nil, fmt.Errorf("开始读取账单快照失败: %w", err)
+	}
+	defer tx.Rollback()
+	mode, err := s.readToolMode(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	var todaySpent, windowSpent, totalBurn float64
-	if err := s.store.Reader().QueryRowContext(
+	if err := tx.QueryRowContext(
 		ctx,
 		`SELECT COALESCE(SUM(CASE WHEN created_at >= ? THEN cu_consumed ELSE 0 END), 0.0),
 		        COALESCE(SUM(cu_consumed), 0.0),
@@ -350,9 +354,12 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 	).Scan(&todaySpent, &windowSpent, &totalBurn); err != nil {
 		return nil, fmt.Errorf("查询统计窗口算力消耗失败: %w", err)
 	}
-	balances, err := ledger.ReadAccountBalances(ctx, s.store.Reader(), now, "")
+	balances, err := ledger.ReadAccountBalances(ctx, tx, now, "")
 	if err != nil {
 		return nil, fmt.Errorf("查询全池有效算力余额失败: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("结束读取账单快照失败: %w", err)
 	}
 	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
 
@@ -364,6 +371,7 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
 		"burn_rate_per_hour":        ledger.RoundFloat(totalBurn, 4),
+		"estimated_runway_hours":    ledger.EstimateRunwayHours(dispatchableBalance, totalBurn),
 		"checked_at":                nowISO,
 	}, nil
 }

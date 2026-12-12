@@ -130,7 +130,11 @@ func (s *Service) updateTraining(ctx context.Context, id, set string, args ...an
 
 func (s *Service) fail(ctx context.Context, id, msg string) {
 	slog.Warn("训练任务失败", "job", id, "error", msg)
-	s.update(ctx, id, "status = ?, error = ?, message = '', finished_at = ?", StatusFailed, msg, core.UTCNowISO())
+	// 仅保存云盘时，预分配的编号只用于显卡生成试听，并不对应服务器音色。
+	if err := s.update(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
+		voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END`, StatusFailed, msg, core.UTCNowISO()); err != nil {
+		slog.Error("记录训练失败状态失败", "job", id, "error", err)
+	}
 }
 
 const jobCols = `j.id, j.kind, j.model, j.language, j.name, j.node_id, COALESCE(n.name, ''), j.status, j.message, j.source_seconds, j.segments_json, j.steps,

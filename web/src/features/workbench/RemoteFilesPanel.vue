@@ -280,6 +280,23 @@ function joinRelPath(base: string, child: string): string {
   return cleanBase ? `${cleanBase}/${cleanChild}` : cleanChild;
 }
 
+async function readTextFile(nodeId: string, path: string): Promise<string> {
+  const res = await apiFetch<RemoteFileContentRes>(
+    `/api/workbench/${encodeURIComponent(nodeId)}/files/content?path=${encodeURIComponent(path)}`
+  );
+  if (res.node_id !== nodeId || res.path !== path || typeof res.content !== "string") {
+    throw new Error("文件信息不完整或与所选文件不符，请刷新目录后重试");
+  }
+  // 文件可能在列目录之后变化，以本次读取返回的 UTF-8 字节数为准。
+  if (new Blob([res.content]).size !== res.size) {
+    throw new Error("文件内容与返回的字节数不符，请重新读取");
+  }
+  if (res.size > MAX_EDITABLE_BYTES) {
+    throw new Error("文件已超过 2 MiB 在线读取上限，请刷新目录后重试");
+  }
+  return res.content;
+}
+
 async function openItem(item: RemoteFileItem): Promise<void> {
   if (item.is_dir) {
     await loadDir(item.path);
@@ -300,11 +317,8 @@ async function openItem(item: RemoteFileItem): Promise<void> {
   editorOpen.value = true;
   editorLoading.value = true;
   try {
-    const res = await apiFetch<RemoteFileContentRes>(
-      `/api/workbench/${encodeURIComponent(props.nodeId)}/files/content?path=${encodeURIComponent(item.path)}`
-    );
+    const text = await readTextFile(props.nodeId, item.path);
     if (session !== editorSession.value) return;
-    const text = res.content ?? "";
     editorContent.value = text;
     editorOrigContent.value = text;
   } catch (err) {
@@ -333,10 +347,8 @@ async function downloadTextFile(item: RemoteFileItem): Promise<void> {
   downloadingFiles.value.add(key);
   const source = `${props.nodeLabel || nodeId} · ${item.path}`;
   try {
-    const res = await apiFetch<RemoteFileContentRes>(
-      `/api/workbench/${encodeURIComponent(nodeId)}/files/content?path=${encodeURIComponent(item.path)}`
-    );
-    const blob = new Blob([res.content ?? ""], { type: "text/plain;charset=utf-8" });
+    const text = await readTextFile(nodeId, item.path);
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
     triggerBlobDownload(blob, item.name, 1000);
     ui.notify("success", `已下载文本文件「${item.name}」`, source);
   } catch (err) {

@@ -530,8 +530,26 @@ const statusText: Record<string, string> = {
   failed: "失败",
   cancelled: "已停止"
 };
-const statusClass = (s: string) =>
-  s === "done" ? "text-emerald-700 dark:text-emerald-300" : s === "failed" ? "text-rose-700 dark:text-rose-300" : ACTIVE.includes(s) ? "text-nexus-accent" : "text-nexus-muted";
+// 旧版只存云盘时，即使没有收到保存路径也可能已经标为 done。
+const driveUnconfirmed = (j: Job) => j.status === "done" && j.save_drive && !j.save_server && !j.drive_path?.trim();
+const statusLabel = (j: Job) => driveUnconfirmed(j) ? "云盘保存未确认" : statusText[j.status] || j.status;
+function statusClass(j: Job) {
+  if (driveUnconfirmed(j)) return "text-amber-700 dark:text-amber-300";
+  if (j.status === "done") return "text-emerald-700 dark:text-emerald-300";
+  if (j.status === "failed") return "text-rose-700 dark:text-rose-300";
+  return ACTIVE.includes(j.status) ? "text-nexus-accent" : "text-nexus-muted";
+}
+const jobMessage = computed(() => {
+  const j = job.value;
+  if (!j || !driveUnconfirmed(j)) return j?.message;
+  // 去掉旧版拼接的成功前缀，保留括号里的云盘错误、试听提示等原始说明。
+  return j.message?.trim().replace(/^已完成(?:；已存到谷歌云盘：\s*)?/, "").replace(/^（([\s\S]+)）$/, "$1");
+});
+// 导出前就会分配音色编号，只有服务器归档完成后才能据此提供使用入口。
+const hasServerVoice = computed(() => {
+  const j = job.value;
+  return j?.status === "done" && j.save_server && Boolean(j.voice_id?.trim());
+});
 const fmtSec = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒` : `${Math.round(s)} 秒`);
 const progressPct = computed(() => (job.value && job.value.progress_total ? Math.min(100, Math.round((job.value.progress_step / job.value.progress_total) * 100)) : 0));
 </script>
@@ -656,7 +674,7 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
         >
           <div class="flex items-center justify-between gap-2">
             <span class="truncate font-medium text-nexus-text">{{ j.name }}</span>
-            <span class="shrink-0 text-xs" :class="statusClass(j.status)">{{ statusText[j.status] || j.status }}</span>
+            <span class="shrink-0 text-xs" :class="statusClass(j)">{{ statusLabel(j) }}</span>
           </div>
           <div class="truncate text-[11px] text-nexus-muted">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ j.node_name || j.node_id }} · {{ fmtSec(j.source_seconds) }}</div>
           <div v-if="j.status === 'training' && j.progress_total" class="mt-1 h-1 overflow-hidden rounded bg-nexus-elevated">
@@ -678,9 +696,12 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
             <h2 class="text-base font-semibold text-nexus-text">{{ job.name }}</h2>
             <p class="text-xs text-nexus-muted">{{ jobModel.label }} · {{ job.node_name || job.node_id }} · 录音 {{ fmtSec(job.source_seconds) }} · {{ job.segment_count }} 句</p>
           </div>
-          <span class="text-sm font-medium" :class="statusClass(job.status)">{{ statusText[job.status] || job.status }}</span>
+          <span class="text-sm font-medium" :class="statusClass(job)">{{ statusLabel(job) }}</span>
         </div>
-        <p v-if="job.message" class="text-nexus-text">{{ job.message }}</p>
+        <p v-if="driveUnconfirmed(job)" role="alert" class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-amber-800 dark:text-amber-200">
+          未确认谷歌云盘的保存位置。请先核对云盘和训练显卡上的文件，再删除任务。
+        </p>
+        <p v-if="jobMessage" class="text-nexus-text">{{ jobMessage }}</p>
         <p v-if="job.error" class="whitespace-pre-wrap rounded-lg border border-rose-500/30 bg-rose-500/5 p-2 text-xs text-rose-700 dark:text-rose-300">{{ job.error }}</p>
 
         <div v-if="job.status === 'preparing' || job.status === 'saving'" class="flex items-center gap-2 text-nexus-muted">
@@ -766,25 +787,25 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
         </template>
 
         <template v-if="job.status === 'done'">
-          <div class="flex flex-wrap gap-2">
+          <div v-if="job.has_sample || hasServerVoice" class="flex flex-wrap gap-2">
             <button v-if="job.has_sample" type="button" class="nexus-btn-primary py-1.5" @click="play(job.id, 'sample')">
               <component :is="playing === `${job.id}:sample` ? Pause : Play" class="h-3.5 w-3.5" />试听训练效果
             </button>
-            <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" :disabled="downloadingJobs.has(job.id)" @click="downloadLora">
+            <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" :disabled="downloadingJobs.has(job.id)" @click="downloadLora">
               <component :is="downloadingJobs.has(job.id) ? Loader2 : Download" class="h-3.5 w-3.5" :class="{ 'animate-spin': downloadingJobs.has(job.id) }" />
               {{ downloadingJobs.has(job.id) ? "正在下载" : "下载训练结果" }}（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
             </button>
-            <button v-if="job.voice_id" type="button" class="nexus-btn-secondary py-1.5" @click="router.push('/playground')">去试验场使用</button>
+            <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" @click="router.push('/playground')">去试验场使用</button>
           </div>
-          <p v-if="job.voice_id" class="text-xs text-nexus-muted">
+          <p v-if="hasServerVoice" class="text-xs text-nexus-muted">
             调用 {{ jobModel.deployHint }} 的 /v1/audio/speech 时把 voice 设为「{{ job.name }}」即可。换别的卡部署同一模型也能用，首次调用会自动把训练结果传到那张卡{{ job.model === "qwen3tts" ? "（约 4 GB，需要约 10 分钟，期间接口会提示稍后重试）" : "" }}。
           </p>
-          <p v-if="job.drive_path" class="text-xs text-nexus-muted">谷歌云盘位置：{{ job.drive_path }}</p>
         </template>
 
+        <p v-if="(job.status === 'done' || job.status === 'failed') && job.drive_path?.trim()" class="text-xs text-nexus-muted">谷歌云盘位置：{{ job.drive_path }}</p>
         <div v-if="['done', 'failed', 'cancelled'].includes(job.status)" class="flex justify-end">
           <button type="button" class="nexus-btn-secondary py-1.5" @click="deleteJob">
-            <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : job.voice_id ? "删除任务（音色保留）" : "删除任务" }}
+            <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : hasServerVoice ? "删除任务（音色保留）" : "删除任务" }}
           </button>
         </div>
       </section>

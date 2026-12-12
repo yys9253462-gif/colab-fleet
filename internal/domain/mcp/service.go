@@ -248,7 +248,9 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"category": map[string]any{"type": "string", "description": "可选分类过滤：llm/uncensored/image/video/audio/custom"},
+					"category": map[string]any{"type": "string", "description": "分类不区分大小写，如 llm/uncensored/image/video/audio/custom，省略或填 all 查询全部"},
+					"limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": maxListPageSize, "default": defaultRecipePageSize, "description": "本页最多返回的条数，total 是筛选后的总数"},
+					"offset":   map[string]any{"type": "integer", "minimum": 0, "default": 0, "description": "按分类、名称和编号升序排列，跳过前多少条符合条件的配方"},
 				},
 				"additionalProperties": false,
 			},
@@ -259,7 +261,7 @@ func ToolsSchema() []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"days": map[string]any{"type": "integer", "default": 30, "description": "统计天数（1~365）"},
+					"days": map[string]any{"type": "integer", "default": 30, "minimum": 1, "maximum": 365, "description": "统计天数（1~365）"},
 				},
 				"additionalProperties": false,
 			},
@@ -401,12 +403,8 @@ func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) ([]byte, bo
 		return rpcErr(nil, -32700, "JSON-RPC 报文解析失败，请检查请求体格式"), false
 	}
 	hasID := len(req.ID) > 0
-	var idVal any
-	if hasID {
-		if err := json.Unmarshal(req.ID, &idVal); err != nil {
-			return rpcErr(nil, -32600, "无效的 JSON-RPC 2.0 请求（id 字段格式非法）"), false
-		}
-	}
+	// 外层解码已校验 JSON。保留原编号，避免长整数经过 float64 丢失精度。
+	idVal := req.ID
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
 		return rpcErr(idVal, -32600, "无效的 JSON-RPC 2.0 请求（缺少 jsonrpc=2.0 或 method）"), false
 	}

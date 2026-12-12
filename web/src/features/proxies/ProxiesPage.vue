@@ -206,62 +206,34 @@ const deleteNodeMutation = useMutation({
   onError: (err) => ui.notify("error", "删除节点失败", err instanceof Error ? err.message : "")
 });
 
-async function runInBatches<T>(items: T[], worker: (item: T) => Promise<void>, concurrency = 4): Promise<{ ok: number; fail: number }> {
-  let ok = 0;
-  let fail = 0;
-  let cursor = 0;
-  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-    while (cursor < items.length) {
-      const idx = cursor++;
-      try {
-        await worker(items[idx]);
-        ok += 1;
-      } catch {
-        fail += 1;
-      }
+// 确认框内只保留选择范围，当前测活状态由服务端在写事务中复核。
+function useFailedBatch(action: "disable" | "delete") {
+  const verb = action === "delete" ? "清理" : "停用";
+  return useMutation({
+    mutationFn: (nodes: ProxyNodeOut[]) =>
+      apiFetch<components["schemas"]["FailedNodeBatchResult"]>("/api/proxies/nodes/failed", {
+        method: "POST",
+        body: { action, node_ids: nodes.map(node => node.id) }
+      }),
+    onSuccess: ({ updated_count, skipped_count }) => {
+      if (action === "delete") pendingBatchDeleteNodes.value = [];
+      ui.notify(
+        skipped_count > 0 ? "info" : "success",
+        `已批量${verb} ${updated_count} 个测活异常节点`,
+        skipped_count > 0
+          ? `跳过 ${skipped_count} 个状态已变化或无需处理的节点`
+          : undefined
+      );
+      return refreshOverview();
+    },
+    onError: (err) => {
+      ui.notify("error", `批量${verb}异常节点失败`, err instanceof Error ? err.message : "");
     }
   });
-  await Promise.all(runners);
-  return { ok, fail };
 }
 
-const batchDisableFailedMutation = useMutation({
-  mutationFn: (nodes: ProxyNodeOut[]) =>
-    runInBatches(nodes, async (node) => {
-      await apiFetch(`/api/proxies/nodes/${encodeURIComponent(node.id)}`, {
-        method: "PATCH",
-        body: { enabled: false }
-      });
-    }),
-  onSuccess: ({ ok, fail }) => {
-    ui.notify(
-      fail > 0 ? "info" : "success",
-      `已批量停用 ${ok} 个测活异常节点`,
-      fail > 0 ? `另有 ${fail} 个节点未能更新，可刷新核对` : "异常线路将不再参与抢卡分流"
-    );
-    refreshOverview();
-  },
-  onError: (err) => ui.notify("error", "批量停用异常节点失败", err instanceof Error ? err.message : "")
-});
-
-const batchDeleteFailedMutation = useMutation({
-  mutationFn: (nodes: ProxyNodeOut[]) =>
-    runInBatches(nodes, async (node) => {
-      await apiFetch(`/api/proxies/nodes/${encodeURIComponent(node.id)}`, {
-        method: "DELETE"
-      });
-    }),
-  onSuccess: ({ ok, fail }) => {
-    pendingBatchDeleteNodes.value = [];
-    ui.notify(
-      fail > 0 ? "info" : "success",
-      `已批量清理 ${ok} 个测活异常节点`,
-      fail > 0 ? `另有 ${fail} 个节点清理未完成，可刷新重试` : undefined
-    );
-    refreshOverview();
-  },
-  onError: (err) => ui.notify("error", "批量清理异常节点失败", err instanceof Error ? err.message : "")
-});
+const batchDisableFailedMutation = useFailedBatch("disable");
+const batchDeleteFailedMutation = useFailedBatch("delete");
 
 const overview = computed(() => overviewQuery.data.value);
 const subscriptions = computed(() => overview.value?.subscriptions ?? []);
@@ -599,7 +571,7 @@ function runTestNode(node: ProxyNodeOut): void {
     <ConfirmActionModal
       :open="pendingBatchDeleteNodes.length > 0"
       title="批量清理测活异常节点"
-      :description="`确定永久移除全部 ${pendingBatchDeleteNodes.length} 个最近测活未通过的代理节点？`"
+      :description="`将复核选中的 ${pendingBatchDeleteNodes.length} 个节点，确定永久移除仍然测活失败的节点？`"
       :bullets="['健康连通与尚未测活的节点不会受任何影响', '订阅源本身会保留，后续可随时再次同步拉回']"
       tone="danger"
       confirm-label="确认批量清理"

@@ -2612,6 +2612,55 @@
         ],
         "type": "object"
       },
+      "FailedNodeBatchInput": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "只停用或删除提交时仍测活失败的节点",
+            "enum": [
+              "disable",
+              "delete"
+            ],
+            "type": "string"
+          },
+          "node_ids": {
+            "description": "界面确认的目标节点编号，重复编号只计算一次",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "node_ids"
+        ],
+        "type": "object"
+      },
+      "FailedNodeBatchResult": {
+        "additionalProperties": false,
+        "properties": {
+          "skipped_count": {
+            "description": "已恢复、未测活、已不存在或已处于目标状态的节点数",
+            "format": "int64",
+            "type": "integer"
+          },
+          "updated_count": {
+            "description": "实际停用或删除的节点数",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "updated_count",
+          "skipped_count"
+        ],
+        "type": "object"
+      },
       "GPUSpendStat": {
         "additionalProperties": false,
         "properties": {
@@ -13319,6 +13368,63 @@
           }
         },
         "summary": "按条件筛选查询代理节点列表",
+        "tags": [
+          "多国家节点订阅代理池"
+        ]
+      }
+    },
+    "/api/proxies/nodes/failed": {
+      "post": {
+        "operationId": "post-proxies-nodes-failed",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailedNodeBatchInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedNodeBatchResult"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "批量停用或删除仍然测活失败的指定节点",
         "tags": [
           "多国家节点订阅代理池"
         ]

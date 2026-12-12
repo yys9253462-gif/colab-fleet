@@ -30,12 +30,12 @@ const wavSeconds = ref(0);
 const wavUrl = ref("");
 const trimmed = ref(false);
 const busy = ref(false);
+const decoding = ref(false);
 const recording = ref(false);
 const playingId = ref("");
 const pendingDeleteId = ref("");
+let sourceVersion = 0;
 let recorder: MediaRecorder | null = null;
-let recChunks: Blob[] = [];
-let recStream: MediaStream | null = null;
 let player: HTMLAudioElement | null = null;
 const urls: string[] = [];
 
@@ -92,85 +92,125 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-async function loadAudioBlob(blob: Blob): Promise<void> {
+// 文件解码、离线转码和录音结束回调都可能晚于下一次选择。
+function cancelPendingAudio(): void {
+  sourceVersion++;
+  decoding.value = false;
+  if (recorder?.state === "recording") recorder.stop();
+  recorder?.stream.getTracks().forEach((track) => track.stop());
+  recorder = null;
+  recording.value = false;
+}
+
+function clearAudio(): void {
+  cancelPendingAudio();
+  wavB64.value = "";
+  wavSeconds.value = 0;
+  trimmed.value = false;
+  if (wavUrl.value) URL.revokeObjectURL(wavUrl.value);
+  wavUrl.value = "";
+}
+
+async function loadAudioBlob(blob: Blob, version: number): Promise<void> {
   if (blob.size > 50 * 1024 * 1024) {
     ui.notify("error", "文件过大", "请选择 50 MB 以内的录音");
     return;
   }
-  const ctx = new AudioContext();
+  decoding.value = true;
+  let ctx: AudioContext | undefined;
   try {
-    const decoded = await ctx.decodeAudioData(await blob.arrayBuffer());
+    const bytes = await blob.arrayBuffer();
+    if (version !== sourceVersion) return;
+    ctx = new AudioContext();
+    const decoded = await ctx.decodeAudioData(bytes);
+    if (version !== sourceVersion) return;
     if (decoded.duration < MIN_SEC) {
       ui.notify("error", "录音太短", `至少需要 ${MIN_SEC} 秒，建议 10～30 秒清晰人声`);
       return;
     }
     const useSec = Math.min(decoded.duration, MAX_SEC);
-    trimmed.value = decoded.duration > MAX_SEC;
     const offline = new OfflineAudioContext(1, Math.ceil(useSec * TARGET_RATE), TARGET_RATE);
     const src = offline.createBufferSource();
     src.buffer = decoded;
     src.connect(offline.destination);
     src.start(0);
     const rendered = await offline.startRendering();
+    if (version !== sourceVersion) return;
     const wav = encodeWav(rendered.getChannelData(0), TARGET_RATE);
-    wavB64.value = toBase64(wav);
-    wavSeconds.value = Math.round(useSec * 10) / 10;
-    if (wavUrl.value) URL.revokeObjectURL(wavUrl.value);
+    const encoded = toBase64(wav);
     wavUrl.value = URL.createObjectURL(new Blob([wav], { type: "audio/wav" }));
+    wavB64.value = encoded;
+    wavSeconds.value = Math.round(useSec * 10) / 10;
+    trimmed.value = decoded.duration > MAX_SEC;
   } catch {
+    if (version !== sourceVersion) return;
     ui.notify("error", "无法读取该录音", "请换成 mp3、m4a、wav 或 ogg 格式的人声录音");
   } finally {
-    void ctx.close();
+    if (version === sourceVersion) decoding.value = false;
+    void ctx?.close();
   }
 }
 
 function onFile(e: Event): void {
   const file = (e.target as HTMLInputElement).files?.[0];
   (e.target as HTMLInputElement).value = "";
-  if (file) void loadAudioBlob(file);
+  if (!file || busy.value) return;
+  clearAudio();
+  void loadAudioBlob(file, sourceVersion);
 }
 
 async function toggleRecord(): Promise<void> {
+  if (busy.value) return;
   if (recording.value && recorder) {
-    recorder.stop();
+    if (recorder.state === "recording") recorder.stop();
     return;
   }
+  clearAudio();
+  const version = sourceVersion;
+  let stream: MediaStream | undefined;
   try {
-    recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (version !== sourceVersion) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    const current = new MediaRecorder(stream);
+    const chunks: Blob[] = [];
+    current.ondataavailable = (ev) => ev.data.size > 0 && chunks.push(ev.data);
+    current.onstop = () => {
+      window.clearTimeout(timer);
+      current.stream.getTracks().forEach((track) => track.stop());
+      if (version !== sourceVersion) return;
+      recorder = null;
+      recording.value = false;
+      void loadAudioBlob(new Blob(chunks, { type: current.mimeType || "audio/webm" }), version);
+    };
+    current.start();
+    recorder = current;
+    recording.value = true;
+    const timer = window.setTimeout(() => {
+      if (current.state === "recording") current.stop();
+    }, MAX_SEC * 1000);
   } catch {
+    stream?.getTracks().forEach((track) => track.stop());
+    if (version !== sourceVersion) return;
     ui.notify("error", "无法使用麦克风", "请在浏览器地址栏允许本站使用麦克风后重试");
-    return;
   }
-  recChunks = [];
-  recorder = new MediaRecorder(recStream);
-  recorder.ondataavailable = (ev) => ev.data.size > 0 && recChunks.push(ev.data);
-  recorder.onstop = () => {
-    recording.value = false;
-    recStream?.getTracks().forEach((t) => t.stop());
-    recStream = null;
-    void loadAudioBlob(new Blob(recChunks, { type: recorder?.mimeType || "audio/webm" }));
-  };
-  recorder.start();
-  recording.value = true;
-  window.setTimeout(() => {
-    if (recording.value && recorder?.state === "recording") recorder.stop();
-  }, MAX_SEC * 1000);
 }
 
 async function save(): Promise<void> {
   if (!canSave.value) return;
   busy.value = true;
+  const savedName = name.value.trim();
   try {
     await apiFetch("/api/gateway/voices", {
       method: "POST",
-      body: { name: name.value.trim(), ref_text: refText.value.trim() || undefined, audio_b64: wavB64.value }
+      body: { name: savedName, ref_text: refText.value.trim() || undefined, audio_b64: wavB64.value }
     });
-    ui.notify("success", `音色「${name.value.trim()}」已保存`, "在支持克隆的语音模型里选择它，或调用接口时把 voice 设为这个名字");
+    ui.notify("success", `音色「${savedName}」已保存`, "在支持克隆的语音模型里选择它，或调用接口时把 voice 设为这个名字");
     name.value = "";
     refText.value = "";
-    wavB64.value = "";
-    if (wavUrl.value) URL.revokeObjectURL(wavUrl.value);
-    wavUrl.value = "";
+    clearAudio();
     await loadVoices();
     emit("changed");
   } catch (err) {
@@ -223,8 +263,7 @@ async function remove(v: VoiceProfile): Promise<void> {
 function stopAll(): void {
   player?.pause();
   playingId.value = "";
-  if (recorder && recorder.state === "recording") recorder.stop();
-  recStream?.getTracks().forEach((t) => t.stop());
+  cancelPendingAudio();
 }
 
 onBeforeUnmount(() => {
@@ -243,23 +282,24 @@ onBeforeUnmount(() => {
         <div class="flex flex-wrap items-center gap-2">
           <label class="nexus-btn-secondary cursor-pointer py-1.5">
             <Upload class="h-3.5 w-3.5" />选择录音文件
-            <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" class="hidden" @change="onFile" />
+            <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" class="hidden" :disabled="busy" @change="onFile" />
           </label>
-          <button type="button" class="nexus-btn-secondary py-1.5" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
+          <button type="button" class="nexus-btn-secondary py-1.5" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" :disabled="busy" @click="toggleRecord">
             <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ recording ? "停止录音" : "现场录音" }}
           </button>
-          <span v-if="wavSeconds" class="text-nexus-muted">已就绪 {{ wavSeconds }} 秒{{ trimmed ? "（已截取前 30 秒）" : "" }}</span>
+          <span v-if="decoding" role="status" class="text-nexus-muted">正在处理录音…</span>
+          <span v-else-if="wavSeconds" class="text-nexus-muted">已就绪 {{ wavSeconds }} 秒{{ trimmed ? "（已截取前 30 秒）" : "" }}</span>
         </div>
         <audio v-if="wavUrl" :src="wavUrl" controls class="h-9 w-full" />
         <div class="grid gap-2 sm:grid-cols-2">
           <label class="space-y-1">
             <span class="text-nexus-muted">音色名（调用时填入 voice）</span>
-            <input v-model="name" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
+            <input v-model="name" :disabled="busy" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
             <span v-if="name && !nameValid" class="text-rose-600">只能用中英文、数字、下划线或短横线</span>
           </label>
           <label class="space-y-1">
             <span class="text-nexus-muted">录音里说的文字（选填，填了克隆更像）</span>
-            <input v-model="refText" maxlength="600" class="nexus-input" placeholder="逐字填写录音内容" />
+            <input v-model="refText" :disabled="busy" maxlength="600" class="nexus-input" placeholder="逐字填写录音内容" />
           </label>
         </div>
         <div class="flex justify-end">

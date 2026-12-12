@@ -21,6 +21,11 @@ var ActiveDeploymentStatuses = []string{
 // ActiveDeploymentStatusSQLIn 是可直接用于 SQL `status IN (...)` 的活跃部署状态静态字面量片段。
 const ActiveDeploymentStatusSQLIn = "'running', 'deployed', 'deploying', 'starting', 'loading', 'downloading'"
 
+// RoutableDeploymentSQL 是网关、MCP 清单和计数共用的在线条件。
+// 调用方将部署命名为 d、承载节点命名为 n，并按 d.node_id 关联。
+const RoutableDeploymentSQL = `d.mode = ? AND n.mode = d.mode AND d.status IN ('running', 'deployed')
+    AND n.status IN ('running', 'warm') AND TRIM(d.model_name) <> ''`
+
 // IsActiveDeploymentStatus 判断给定部署状态是否属于活跃占位状态。
 func IsActiveDeploymentStatus(status string) bool {
 	s := strings.ToLower(strings.TrimSpace(status))
