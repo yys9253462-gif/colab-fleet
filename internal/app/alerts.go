@@ -39,7 +39,7 @@ func (a *Application) startAlertDispatcher(ctx context.Context) {
 			log.Printf("[星穹二代] 告警队列已满，丢弃告警：%s", j.title)
 		}
 	}
-	go func() {
+	a.launchWorker(func() {
 		for {
 			select {
 			case <-ctx.Done():
@@ -50,11 +50,11 @@ func (a *Application) startAlertDispatcher(ctx context.Context) {
 				cancel()
 			}
 		}
-	}()
+	})
 
 	racerCh, racerStop := a.Bus.Subscribe(ctx, racer.TopicRacerEvents)
 	poolCh, poolStop := a.Bus.Subscribe(ctx, pool.TopicPoolEvents)
-	go func() {
+	if !a.launchWorker(func() {
 		defer racerStop()
 		defer poolStop()
 		for {
@@ -79,7 +79,10 @@ func (a *Application) startAlertDispatcher(ctx context.Context) {
 				}
 			}
 		}
-	}()
+	}) {
+		racerStop()
+		poolStop()
+	}
 }
 
 func racerAlert(raw []byte) (alertJob, bool) {

@@ -107,7 +107,7 @@ class ModelSpeedBrowserTest(unittest.TestCase):
         expect(llama).to_contain_text("43.6")
         expect(llama_trend).to_have_count(0)
         expect(trend).to_be_visible()
-        expect(trend).to_have_attribute("aria-label", re.compile("2 次观测.*0–189.5 token/s"))
+        expect(trend).to_have_attribute("aria-label", re.compile("2 次观测.*0–189.5 词元/秒"))
         self.assertTrue(speed.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1"))
 
         probes["qwen-speed"] = None

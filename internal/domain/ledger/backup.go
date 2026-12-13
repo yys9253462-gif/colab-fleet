@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -126,7 +127,8 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 
 	snap.AccountsSummary, err = readBackupItems(ctx, reader, &snap.Warnings, `
 		SELECT id, alias, email, tier, role, status, COALESCE(proxy_url_masked, ''),
-		       CASE WHEN credentials_encrypted <> '' THEN 1 ELSE 0 END
+		       CASE WHEN credentials_encrypted <> '' OR EXISTS(SELECT 1 FROM cli_account_environments e
+		         WHERE e.account_id=accounts.id AND e.id=accounts.cli_profile_dir AND e.result_status='registered') THEN 1 ELSE 0 END
 		FROM accounts ORDER BY created_at ASC`, func(rows *sql.Rows, item *BackupAccountSummaryItem) (string, error) {
 		var email string
 		var hasCredentials int
@@ -183,6 +185,9 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 
 	// 阶段一：全量静态预校验（零写库，任何异常立即返回 400 杜绝半落库撕裂）。
 	if snap.Settings != nil {
+		if utf8.RuneCountInString(snap.Settings.SiteTitle) > 60 {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 站点标题不能超过 60 个字符", ErrInvalidLedgerInput)
+		}
 		m := strings.ToLower(strings.TrimSpace(snap.Settings.Mode))
 		if m != "" && m != "live" && m != "simulation" {
 			return BackupRestoreResult{}, fmt.Errorf("%w: 快照运行模式不合法：%s", ErrInvalidLedgerInput, m)
@@ -440,6 +445,15 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		}
 
 		if len(snap.CustomRecipes) > 0 {
+			if s.store.Dialect == db.DialectPostgres {
+				if _, err := tx.ExecContext(ctx, "LOCK TABLE recipes IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+					return err
+				}
+			}
+			check, err := restoredCountCheck(ctx, tx, "SELECT COUNT(*) FROM recipes WHERE builtin=0", "自定义配方", MaxBackupRecipes, len(snap.CustomRecipes))
+			if err != nil {
+				return err
+			}
 			for _, r := range snap.CustomRecipes {
 				rid := strings.TrimSpace(r.ID)
 				var isBuiltin int
@@ -500,6 +514,9 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 					return execErr
 				}
 				res.RestoredRecipesCount++
+			}
+			if err := check(); err != nil {
+				return err
 			}
 			res.RestoredSections = append(res.RestoredSections, "custom_recipes")
 		}

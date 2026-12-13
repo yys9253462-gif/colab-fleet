@@ -36,7 +36,7 @@ export const navGroups: NavGroup[] = [
         description: "接入 Colab 账号、同步余额和管理计算单元批次", keywords: "accounts 账号 授权 余额 批次"
       },
       {
-        to: "/gpu-pool", label: "显卡池", mobileLabel: "显卡池", icon: Cpu, mobilePrimary: true,
+        to: "/gpu-pool", label: "显卡池", mobileLabel: "显卡池", icon: Cpu, shortcutDigit: "-", mobilePrimary: true,
         description: "查看云端显卡、纳管自有主机和管理节点保活", keywords: "gpu 显卡池 算力池 节点 主机"
       },
       {
@@ -62,7 +62,7 @@ export const navGroups: NavGroup[] = [
         description: "查看运行中的模型、显卡占用和推理配置", keywords: "deployments 我的在线模型 在线模型 调优 密钥"
       },
       {
-        to: "/training", label: "模型训练", mobileLabel: "训练", icon: GraduationCap,
+        to: "/training", label: "模型训练", mobileLabel: "训练", icon: GraduationCap, shortcutDigit: "=",
         description: "训练专属音色、查看训练进度和保存结果", keywords: "training 模型训练 训练 音色 语音 微调"
       },
       {

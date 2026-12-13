@@ -131,7 +131,7 @@ func TestR5AppWiringBackupGatewayCacheInvalidateAndMCPReadOnlyEndToEnd(t *testin
 	// 3. 验证关闭 TrustProxyHeaders 时 GET /api/mcp/snippet 忽略伪造转发头，使用 PublicBaseURL。
 	reqSnip := httptest.NewRequest(http.MethodGet, "/api/mcp/snippet", nil)
 	reqSnip.Header.Set("Authorization", "Bearer "+adminTok)
-	reqSnip.Header.Set("Host", "127.0.0.1:8765")
+	reqSnip.Host = "127.0.0.1:8765"
 	reqSnip.Header.Set("X-Forwarded-Host", "fake-evil.example")
 	reqSnip.Header.Set("X-Forwarded-Proto", "https")
 	recSnip := httptest.NewRecorder()

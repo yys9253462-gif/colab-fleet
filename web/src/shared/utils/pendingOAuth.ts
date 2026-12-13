@@ -1,3 +1,4 @@
+import { safeLocal, safeSession } from "./safeStorage";
 import type { components } from "@/shared/api/schema.generated";
 
 type StartResult = components["schemas"]["PKCEStartOutputBody"];
@@ -14,22 +15,22 @@ const loginKey = "nexus_v2_login_marker";
 export const loginChangedEvent = "nexus-login-changed";
 
 export function clearPendingOAuth(): void {
-  sessionStorage.removeItem(pendingKey);
+  safeSession.removeItem(pendingKey);
 }
 
 // This random marker identifies a login locally. It grants no authenticated access.
 export function currentLoginMarker(): string {
-  let marker = localStorage.getItem(loginKey);
+  let marker = safeLocal.getItem(loginKey);
   if (!marker) {
     marker = crypto.getRandomValues(new Uint32Array(4)).join("-");
-    localStorage.setItem(loginKey, marker);
+    safeLocal.setItem(loginKey, marker);
   }
   return marker;
 }
 
 export function changeLoginMarker(): void {
   clearPendingOAuth();
-  localStorage.removeItem(loginKey);
+  safeLocal.removeItem(loginKey);
   window.dispatchEvent(new Event(loginChangedEvent));
 }
 
@@ -62,15 +63,15 @@ export function consentLink(raw: unknown, expectedState?: string): string | unde
 export function savePendingOAuth(session: OAuthStep, targetId: string | null, login: string): void {
   const { session_id, state, mode, expires_at } = session;
   const auth_url = mode === "live" ? consentLink(session.auth_url, state) : undefined;
-  sessionStorage.setItem(pendingKey, JSON.stringify({ session_id, state, mode, expires_at, targetId, login, auth_url }));
+  safeSession.setItem(pendingKey, JSON.stringify({ session_id, state, mode, expires_at, targetId, login, auth_url }));
 }
 
 export function readPendingOAuth(): PendingOAuth | "expired" | "restart" | null {
-  const raw = sessionStorage.getItem(pendingKey);
+  const raw = safeSession.getItem(pendingKey);
   if (!raw) return null;
   try {
     const draft = JSON.parse(raw);
-    if (draft && draft.login === localStorage.getItem(loginKey) && typeof draft.login === "string"
+    if (draft && draft.login === safeLocal.getItem(loginKey) && typeof draft.login === "string"
       && typeof draft.session_id === "string" && draft.session_id && typeof draft.state === "string" && draft.state
       && (draft.mode === "live" || draft.mode === "simulation")
       && (draft.targetId === null || typeof draft.targetId === "string")
@@ -90,4 +91,14 @@ export function readPendingOAuth(): PendingOAuth | "expired" | "restart" | null 
   } catch { /* An incomplete or older draft cannot be resumed. */ }
   clearPendingOAuth();
   return null;
+}
+
+// 仅对同一次登录中仍有效的授权草稿恢复弹窗，不在演练模式加载授权模块。
+export function hasPendingCLI(): boolean {
+  try {
+    const draft = JSON.parse(safeLocal.getItem("nexus_v2_pending_cli_environment") || "null");
+    return Boolean(draft && draft.login === currentLoginMarker() && /^cli-[a-f0-9]{32}$/.test(draft.environment_id)
+      && typeof draft.alias === "string" && ["service", "path"].includes(draft.commandStyle)
+      && Date.parse(draft.expires_at) > Date.now());
+  } catch { return false; }
 }

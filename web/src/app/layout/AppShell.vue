@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { safeLocal } from "@/shared/utils/safeStorage";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 主导航、顶栏、移动端快捷入口与全局操作。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -52,7 +53,7 @@ const queryClient = useQueryClient();
 const { status: updateStatus, available: updateAvailable } = providePanelUpdates();
 
 const sidebarCollapsed = ref(
-  typeof window !== "undefined" && localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1"
+  typeof window !== "undefined" && safeLocal.getItem(SIDEBAR_COLLAPSED_KEY) === "1"
 );
 const modeModalOpen = ref(false);
 const refreshingGlobal = ref(false);
@@ -202,8 +203,14 @@ const isOverflowMobilePage = computed(() => !mobilePrimaryNav.some((item) => ite
 function toggleSidebar(): void {
   sidebarCollapsed.value = !sidebarCollapsed.value;
   if (typeof window !== "undefined") {
-    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? "1" : "0");
+    safeLocal.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? "1" : "0");
   }
+}
+
+function focusMainContent() {
+  const main = document.getElementById("main-content");
+  main?.focus({ preventScroll: true });
+  main?.scrollIntoView({ block: "start" });
 }
 
 let refreshSpinTimer: number | undefined;
@@ -216,7 +223,7 @@ async function handleGlobalRefresh(): Promise<void> {
   }
   refreshingGlobal.value = true;
   try {
-    await queryClient.refetchQueries({ type: "active" });
+    await queryClient.refetchQueries({ type: "active" }, { throwOnError: true });
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       networkOffline.value = true;
       ui.notify("error", "网络已断开，刷新未能完成", "请检查网络连接后重试");
@@ -292,7 +299,7 @@ function handleGlobalHotkeys(ev: KeyboardEvent): void {
       target.tagName === "SELECT" ||
       target.isContentEditable);
 
-  // Alt + 数字键秒切十大页面（输入焦点内、提交忙碌态或业务弹窗打开时保护未保存草稿不被误切丢失）
+  // Alt + 数字键切换核心页面（输入焦点内、提交忙碌态或业务弹窗打开时保护未保存草稿不被误切丢失）
   if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
     const destination = shortcutRoutes.get(ev.key);
     if (!destination) return;
@@ -335,6 +342,7 @@ onBeforeUnmount(() => {
     <!-- 键盘无障碍直达主内容跳链（仅键盘 Tab 聚焦时浮现） -->
     <a
       href="#main-content"
+      @click.prevent="focusMainContent"
       class="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[100] focus:rounded-xl focus:border focus:border-blue-500/50 focus:bg-nexus-surface focus:px-3.5 focus:py-2 focus:text-xs focus:font-semibold focus:text-blue-600 focus:shadow-lg dark:focus:text-blue-300"
     >
       跳过侧边导航，直达主内容

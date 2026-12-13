@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/acme"
@@ -37,6 +38,14 @@ func Issue(ctx context.Context, ip, accountDir string, signer crypto.Signer) ([]
 // IssueWithOptions 使用指定验证方式申请正式证书，返回验证过的 PEM 证书链。
 // 调用方负责确认已同意服务条款、保护账号目录以及原子部署证书。
 func IssueWithOptions(ctx context.Context, ip, accountDir string, signer crypto.Signer, opts Options) ([]byte, error) {
+	if opts.Method == "webroot" {
+		if strings.HasPrefix(opts.Webroot, "/tmp/") || strings.HasPrefix(opts.Webroot, "/var/tmp/") {
+			return nil, errWebroot
+		}
+		if _, _, err := webrootParts(opts.Webroot); err != nil {
+			return nil, err
+		}
+	}
 	i := issuer{
 		opts:          opts,
 		discover:      discoverLocalSite,
@@ -383,6 +392,13 @@ func orderError(stage string, err error) error {
 	}
 	if errors.As(err, &problem) && problem.StatusCode == http.StatusTooManyRequests {
 		return errors.New("证书申请过于频繁，请等待 Let's Encrypt 限制解除后再试")
+	}
+	if problem != nil {
+		code := strings.TrimPrefix(problem.ProblemType, "urn:ietf:params:acme:error:")
+		switch code {
+		case "connection", "unauthorized", "rejectedIdentifier", "malformed", "caa", "dns", "badCSR", "tls", "serverInternal", "badNonce", "orderNotReady":
+			return fmt.Errorf("%s失败（ACME %s），请核对公网 IP、网络连接、安全组和防火墙规则", stage, code)
+		}
 	}
 	// 不把 CA 回执、请求参数或具体挑战内容传到系统日志。
 	return fmt.Errorf("%s失败，请核对公网 IP、网络连接、安全组和防火墙规则", stage)

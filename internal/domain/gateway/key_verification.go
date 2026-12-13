@@ -67,6 +67,9 @@ func (s *Service) verifyGatewayKeyCore(ctx context.Context, rawKey string, allow
 		item.Scopes = []string{}
 	}
 	item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
+	if len(item.AllowedModels) == 1 && item.AllowedModels[0] == "" {
+		return GatewayKey{}, ErrKeyUnauthorized
+	}
 	now := time.Now()
 	// ② 再验过期：已过期严格返回 ErrKeyExpired 且绝不消耗每分钟 RPM 配额
 	item.IsExpired = isKeyExpiredAt(item.ExpiresAt, now.UTC())

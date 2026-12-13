@@ -134,6 +134,10 @@ const curlTesterOpen = ref(false);
 const pingResult = ref<GatewayPingResult | null>(null);
 const prefillPrompt = ref<{ id: number; text: string; params?: Record<string, unknown> } | null>(null);
 const prefillLang = ref<{ id: number; language: string } | null>(null);
+watch(activeTab, () => {
+  prefillPrompt.value = null;
+  prefillLang.value = null;
+}, { flush: "sync" });
 const lockedLaunchModel = ref("");
 let prefillSeq = 0;
 
@@ -141,7 +145,7 @@ watch(apiKeyInput, (val) => {
   writeSessionApiKey(val);
 });
 
-const depsQuery = useQuery(deploymentListQuery());
+const depsQuery = useQuery(deploymentListQuery({ status: "active", limit: 200 }));
 
 const tasksQuery = useQuery({
   queryKey: ["playground-tasks"],
@@ -258,9 +262,9 @@ function applyLaunchContext(): void {
       selectedModel.value = targetModel;
       lockedLaunchModel.value = targetModel;
     }
-    if (draft.prompt && resolvedTab !== "transcription") {
+    if ((draft.prompt || draft.voiceId) && resolvedTab !== "transcription") {
       prefillSeq += 1;
-      prefillPrompt.value = { id: prefillSeq, text: draft.prompt };
+      prefillPrompt.value = { id: prefillSeq, text: draft.prompt || "", params: draft.voiceId ? { voice_selection: "saved:" + draft.voiceId } : undefined };
     }
     if (draft.apiKey) {
       apiKeyInput.value = draft.apiKey;
@@ -624,7 +628,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
           title="会话保活中：切页或刷新页面均自动保留，关闭标签页自动清除"
         >
           <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-          <span class="min-w-0 max-w-[6rem] truncate font-mono sm:max-w-[11rem]" :title="plainKeyChip">{{ plainKeyChip }}</span>
+          <span class="min-w-0 max-w-[6rem] truncate font-mono sm:max-w-[11rem]" :title="ui.privacyMask ? undefined : plainKeyChip">{{ ui.privacyMask ? '••••••••' : plainKeyChip }}</span>
           <button
             type="button"
             class="inline-flex min-h-11 shrink-0 items-center rounded px-1.5 font-medium underline hover:text-emerald-900 dark:hover:text-white sm:min-h-9"
@@ -709,7 +713,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         <span class="shrink-0 text-[11px] font-medium text-nexus-muted">统一网关密钥（仅本标签会话保留）：</span>
         <input
           v-model="apiKeyInput"
-          type="text"
+          :type="ui.privacyMask ? 'password' : 'text'"
           autocomplete="off"
           aria-label="统一网关接口密钥"
           placeholder="粘贴 sk-nexus-... 按回车收起"
@@ -745,7 +749,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         <button
           type="button"
           class="rounded-md bg-amber-600 px-2 py-0.5 font-semibold text-white hover:bg-amber-500"
-          @click="activeTab = getDepTab(modalityMismatchDep)"
+          @click="handleModelSelect(modalityMismatchDep.model_name)"
         >
           切去「{{ TAB_LABEL_MAP[getDepTab(modalityMismatchDep)] }}」
         </button>
@@ -794,8 +798,9 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     <p v-if="unavailableModel" role="status" class="nexus-card rounded-xl p-4 text-sm">
       该模型尚未就绪或已停服，请选择运行中的部署。
     </p>
+    <KeepAlive>
     <ChatPanel
-      v-else-if="activeTab === 'chat'"
+      v-if="!unavailableModel && activeTab === 'chat'"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
@@ -804,7 +809,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'chat' })"
     />
     <ImagePanel
-      v-else-if="activeTab === 'image'"
+      v-else-if="!unavailableModel && activeTab === 'image'"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
@@ -815,7 +820,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'image' })"
     />
     <VideoPanel
-      v-else-if="activeTab === 'video'"
+      v-else-if="!unavailableModel && activeTab === 'video'"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
@@ -826,7 +831,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'video' })"
     />
     <AudioPanel
-      v-else-if="activeTab === 'audio'"
+      v-else-if="!unavailableModel && activeTab === 'audio'"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
@@ -839,7 +844,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'audio' })"
     />
     <TranscriptionPanel
-      v-else
+      v-else-if="!unavailableModel && activeTab === 'transcription'"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"
@@ -849,6 +854,8 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       @go-deploy="goDeployCurrentModality"
       @archive="(p) => archiveMutation.mutate({ ...p, taskType: 'audio' })"
     />
+
+    </KeepAlive>
 
     <!-- 历史归档记录（支持一键复用复测） -->
     <PlaygroundHistory
@@ -874,6 +881,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       v-model:open="curlTesterOpen"
       :initial-modality="testerInitialModality"
       :initial-model="selectedModel"
+      :initial-base-url="selectedDep?.gateway_access?.base_url"
     />
   </div>
 </template>

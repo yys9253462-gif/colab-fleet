@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { modelFetch } from "./modelFetch";
 import ModelMark from "../recipes/ModelMark.vue";
 import PreviewMark from "./PreviewMark.vue";
 import "./playgroundMedia.css";
 // 视频生成试验场面板（Blob 上限 8 段自动淘汰释放、卸载防漏、分级排障补救、直播裸 MP4 与可读命名下载）
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onDeactivated, onBeforeUnmount, ref, watch } from "vue";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import {
   Clock,
@@ -244,7 +245,7 @@ async function generateVideo(): Promise<void> {
       ...(resolution.value ? { resolution: resolution.value } : {})
     };
 
-    const res = await fetch(resolveApiUrl("/v1/videos/generations"), {
+    const res = await modelFetch(resolveApiUrl("/v1/videos/generations"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -252,7 +253,7 @@ async function generateVideo(): Promise<void> {
       },
       body: JSON.stringify({ model, prompt, ...params, num_frames: params.frames }),
       signal: controller.signal
-    });
+    }, 20 * 60_000);
 
     lastHttpStatus = res.status;
     const contentType = (res.headers.get("content-type") || "").toLowerCase();
@@ -384,6 +385,10 @@ onBeforeUnmount(() => {
   cancelGenerate();
   for (const v of videos.value) revokeVideo(v);
   videos.value = [];
+});
+const mediaElements = ref<HTMLMediaElement[]>([]);
+onDeactivated(() => {
+  for (const media of mediaElements.value) media.pause();
 });
 </script>
 
@@ -589,7 +594,7 @@ onBeforeUnmount(() => {
               <X class="h-3.5 w-3.5" />
             </button>
           </div>
-          <video
+          <video ref="mediaElements"
             v-if="v.url"
             :src="v.url"
             controls

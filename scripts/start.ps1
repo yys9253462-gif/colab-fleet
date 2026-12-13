@@ -54,7 +54,7 @@ function Build-LocalBinary {
                 Push-Location $WebDir
                 try {
                     if (-not (Test-Path -LiteralPath (Join-Path $WebDir "node_modules"))) {
-                        & pnpm install --frozen-lockfile
+                        & pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
                         if ($LASTEXITCODE -ne 0) { throw "前端依赖安装失败（退出码 $LASTEXITCODE）" }
                     }
                     & pnpm run build
@@ -89,14 +89,15 @@ function Build-LocalBinary {
 }
 
 # ==================== 主启动流程 ====================
+$effectiveHost = if ($BindHost) { $BindHost } elseif ($env:COLAB_NEXUS_HOST) { $env:COLAB_NEXUS_HOST } else { "127.0.0.1" }
+$effectivePort = if ($PSBoundParameters.ContainsKey('Port')) { $Port } elseif ($env:COLAB_NEXUS_PORT) { [int]$env:COLAB_NEXUS_PORT } else { 8765 }
+if ($effectivePort -lt 1 -or $effectivePort -gt 65535) { throw '监听端口须为 1 至 65535。' }
 if ($Rebuild -or -not (Test-Path -LiteralPath $BinPath)) {
     Build-LocalBinary
 } else {
     Write-Info "复用现有单二进制：$BinPath（如需重编请追加 -Rebuild）"
 }
 
-$effectiveHost = if ($BindHost) { $BindHost } elseif ($env:COLAB_NEXUS_HOST) { $env:COLAB_NEXUS_HOST } else { "127.0.0.1" }
-$effectivePort = if ($Port -gt 0) { $Port } elseif ($env:COLAB_NEXUS_PORT) { [int]$env:COLAB_NEXUS_PORT } else { 8765 }
 $effectiveRole = if ($Role) { $Role } elseif ($env:COLAB_NEXUS_ROLE) { $env:COLAB_NEXUS_ROLE } else { "all" }
 
 $serveArgs = @("serve", "--host", $effectiveHost, "--port", "$effectivePort", "--role", $effectiveRole)
@@ -106,6 +107,7 @@ if ($Mode) {
 }
 
 $browseHost = if ($effectiveHost -eq "0.0.0.0" -or $effectiveHost -eq "::") { "127.0.0.1" } else { $effectiveHost }
+if ($browseHost.Contains(':')) { $browseHost = "[$browseHost]" }
 $url = "http://${browseHost}:${effectivePort}"
 
 Write-Info "即将启动星穹算力台二代（角色=$effectiveRole，监听=${effectiveHost}:${effectivePort}）"
@@ -117,8 +119,18 @@ if ($DryRun) {
     exit 0
 }
 
+$opening = $null
 if ($OpenBrowser) {
-    Start-Process $url | Out-Null
+    $opening = Start-Job -ArgumentList $url -ScriptBlock {
+        param([string]$base)
+        for ($attempt=0; $attempt -lt 60; $attempt++) {
+            try {
+                $state = Invoke-RestMethod "$base/api/ready" -TimeoutSec 1 -MaximumRedirection 0 -ErrorAction Stop
+                if ($state.ready -eq $true) { Start-Process -FilePath $base; return }
+            } catch {}
+            Start-Sleep -Milliseconds 500
+        }
+    }
 }
 
 Push-Location $RepoRoot
@@ -126,5 +138,6 @@ try {
     & $BinPath @serveArgs
     exit $LASTEXITCODE
 } finally {
+    if ($opening) { Remove-Job -Job $opening -Force -ErrorAction SilentlyContinue }
     Pop-Location
 }

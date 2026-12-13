@@ -203,10 +203,10 @@ function translateKnownEnglishReason(msg: string): string {
   if (lower.includes("model not found") || lower.includes("no healthy")) {
     return "未找到该模型的健康在线实例，请前往「我的在线模型」确认模型运行状态";
   }
-  if (lower.includes("timeout") || lower.includes("deadline exceeded")) {
+  if (lower.includes("timeout") || lower.includes("timed out") || lower.includes("deadline exceeded")) {
     return "上游模型推理响应超时，请稍后重试或在「系统设置 → 网关与智能体」适当调大超时时间";
   }
-  if (lower.includes("circuit breaker") || lower.includes("open")) {
+  if (/\bcircuit[ _-]+(?:breaker|(?:is )?open)\b/.test(lower)) {
     return "上游节点已触发临时熔断保护，请稍候冷却完成或刷新检查节点状态";
   }
   if (lower.includes("rate limit") || lower.includes("too many requests")) {
@@ -303,6 +303,10 @@ export function translateHttpError(
  * 将浏览器 fetch 网络层抛错译为易懂的中文建议
  */
 export function translateNetworkError(err: unknown): string {
+  if ((err instanceof Error && err.name === "TimeoutError") ||
+      /\b(?:timeout|timed out|deadline exceeded)\b/i.test(err instanceof Error ? err.message : String(err))) {
+    return "请求超时，请检查网络连接后重试";
+  }
   if (err instanceof DOMException && err.name === "AbortError") {
     return "请求已主动取消或超出等待时限";
   }

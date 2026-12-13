@@ -183,7 +183,7 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 		}
 		if node.SourceType == "colab" && (node.Status == "running" || node.Status == "warm" || node.Status == "orphan") && node.CUPerHour > 0 {
 			stats.ActiveBillingNodes++
-			stats.TotalBurnRatePerHr = RoundFloat(stats.TotalBurnRatePerHr+node.CUPerHour, 4)
+			stats.TotalBurnRatePerHr += node.CUPerHour
 		}
 		if srcFilter != "" && node.SourceType != srcFilter {
 			continue
@@ -193,6 +193,7 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 		}
 		items = append(items, node)
 	}
+	stats.TotalBurnRatePerHr = RoundFloat(stats.TotalBurnRatePerHr, 4)
 	return items, stats, rows.Err()
 }
 
@@ -780,7 +781,9 @@ func (s *Service) ClearStoppedNodes(ctx context.Context, nodeIDs []string, actor
 	ids = slices.Compact(ids)
 	nowISO := s.nowISO()
 	var result ClearStoppedNodesResult
+	var retired []string
 	err := db.RunWithRetry(ctx, 5, func() error {
+		retired = nil
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -813,6 +816,7 @@ func (s *Service) ClearStoppedNodes(ctx context.Context, nodeIDs []string, actor
 				return err
 			}
 			removed++
+			retired = append(retired, id)
 		}
 		if err := tx.Commit(); err != nil {
 			return err
@@ -820,5 +824,10 @@ func (s *Service) ClearStoppedNodes(ctx context.Context, nodeIDs []string, actor
 		result = ClearStoppedNodesResult{Removed: removed, Skipped: len(ids) - removed}
 		return nil
 	})
+	if err == nil {
+		for _, id := range retired {
+			s.invalidateNodeTunnel(id)
+		}
+	}
 	return result, err
 }

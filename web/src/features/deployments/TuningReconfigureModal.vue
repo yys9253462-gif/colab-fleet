@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { nvfp4Unavailable } from "../recipes/vramEstimate";
 // 全四大模态免重启热调优与保密钥原位重建双页签弹窗（补齐 4K/8K~1M 上下文、重配显存红绿灯预检、严守后端真实量化选项与跨模态字段隔离）
 import { computed, reactive, ref, watch } from "vue";
 import {
@@ -20,19 +21,17 @@ import MediaTuningFields from "./MediaTuningFields.vue";
 import { audioCapabilities, deploymentAudioProtocol, validSpeaker } from "../playground/audioCapabilities";
 import {
   CONTEXT_PRESETS,
-  estimateDynamicVramGb,
-  QWEN4_NATIVE_KV,
-  supportsQwen4NativeKvGpu,
+  VRAM_SAFE_FRACTION,
   formatQuantLabel,
   matchesContextPreset
 } from "../recipes/vramEstimate";
+import { describeEstimate, useVramMatrix } from "../recipes/useVramMatrix";
 import { isSshNode } from "../recipes/nodeSource";
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type RuntimeTuningConfig = components["schemas"]["RuntimeTuningConfig"];
 type ReconfigureRes = components["schemas"]["DeploymentReconfigureResponse"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
-type RecipeOut = components["schemas"]["RecipeOut"];
 
 const CHAT_PRESETS = [
   { k: "coding" as const, t: "精准写代码", s: "低温 · 开深思" },
@@ -71,7 +70,6 @@ const props = defineProps<{
   open: boolean;
   deployment: RecipeDeploymentOut | null;
   hostNode?: PoolNodeOut | null;
-  recipe?: RecipeOut | null;
 }>();
 
 const emit = defineEmits<{
@@ -128,59 +126,37 @@ const reconfigQuant = ref("");
 const reconfigCtx = ref<number | null>(null);
 const origQuant = ref("");
 const origCtx = ref<number | null>(null);
-const nativeKv = computed(() => reconfigQuant.value === QWEN4_NATIVE_KV);
-const hardwareMismatch = computed(() => nativeKv.value && !!props.hostNode && !supportsQwen4NativeKvGpu(props.hostNode.gpu_type));
 
-// 重配动态显存红绿灯预检
-const reconfigEstimatedVramGb = computed<number | null>(() => {
-  if (!props.deployment || !hasReconfigureTab.value) return null;
-  const baseRecipe = props.recipe ?? {
-    estimated_vram_gb: nativeKv.value ? 72 : Math.max(8, (props.hostNode?.vram_total_gb || 24) * 0.55),
-    default_quant: origQuant.value || "bf16",
-    params_b: 14
+const estimateRequest = computed(() => {
+  const dep = props.deployment;
+  if (!props.open || activeTab.value !== "reconfigure" || !hasReconfigureTab.value || !dep) return null;
+  return {
+    recipe_id: dep.recipe_id,
+    model_id: dep.model_name,
+    reconfigure_deployment_id: dep.id,
+    context_length: reconfigCtx.value || undefined,
+    quantization: reconfigQuant.value || undefined,
+    include_node_capacity: true
   };
-  return estimateDynamicVramGb(
-    baseRecipe,
-    reconfigQuant.value || baseRecipe.default_quant,
-    reconfigCtx.value ?? origCtx.value ?? 16384,
-    origCtx.value ?? 16384
-  );
 });
-
-const reconfigVramPercent = computed(() => {
-  const req = reconfigEstimatedVramGb.value;
-  const total = props.hostNode?.vram_total_gb || 0;
-  if (req === null || total <= 0) return null;
-  return Math.round((req / total) * 100);
-});
+const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
+watch(estimateRequest, () => { forceOverrideReconfig.value = false; });
 
 const reconfigVramCheck = computed(() => {
-  if (hardwareMismatch.value) return { level: "blocked" as const, text: "当前显卡不支持 G4 专属 NVFP4 缓存，请切回 BF16。" };
-  const req = reconfigEstimatedVramGb.value;
-  const total = props.hostNode?.vram_total_gb || 0;
-  if (req === null || total <= 0) return null;
-  const ratio = req / total;
-  if (ratio > 0.92) {
-    return {
-      level: "blocked" as const,
-      text: `显存超安全红线：重配后预计需 ${req} GB，当前卡 ${total.toFixed(1)} GB（安全线 ${(total * 0.92).toFixed(1)} GB）`
-    };
-  }
-  if (ratio > 0.78) {
-    return {
-      level: "tight" as const,
-      text: `显存紧凑可用：重配后预计需 ${req} GB / 共 ${total.toFixed(1)} GB（余 ${(total - req).toFixed(1)} GB）`
-    };
-  }
-  return {
-    level: "safe" as const,
-    text: `显存绿灯通过：重配后预计需 ${req} GB / 共 ${total.toFixed(1)} GB（余 ${(total - req).toFixed(1)} GB）`
-  };
+  const response = estimate.value;
+  const capacity = response?.node_capacities?.find(c => c.node_id === props.deployment?.node_id);
+  if (!response || !capacity || capacity.total_vram_gb <= 0) return null;
+  const total = capacity.total_vram_gb;
+  const required = response.required_vram_gb + capacity.occupied_vram_gb;
+  const limit = total * VRAM_SAFE_FRACTION;
+  const level = required > limit ? "blocked" : required > total * 0.78 ? "tight" : "safe";
+  const note = level === "blocked" ? "超出安全线" : level === "tight" ? "显存紧凑" : "显存充足";
+  const text = `${describeEstimate(response)} ${response.required_vram_gb} GB，同卡其他占用 ${capacity.occupied_vram_gb.toFixed(2)} GB。${note}（安全线 ${limit.toFixed(2)} GB）`;
+  return { level, text, total, required, percent: Math.round(required / total * 100) };
 });
-
-const reconfigBlocked = computed(
-  () => activeTab.value === "reconfigure" && (hardwareMismatch.value || (reconfigVramCheck.value?.level === "blocked" && !forceOverrideReconfig.value))
-);
+const hardwareBlocked = computed(() => nvfp4Unavailable(reconfigQuant.value, props.hostNode?.gpu_type));
+const reconfigBlocked = computed(() => activeTab.value === "reconfigure" &&
+  (hardwareBlocked.value || !reconfigVramCheck.value || (reconfigVramCheck.value.level === "blocked" && !forceOverrideReconfig.value)));
 
 function resetFromDeployment(dep: RecipeDeploymentOut): void {
   const rt = dep.runtime_tuning || {};
@@ -496,6 +472,7 @@ const engineBadgeLabel = computed(() => {
           :audio-caps="audioCaps"
           :is-mini-max-h3="isMiniMaxH3"
           :model-value="tuning"
+          @update:model-value="Object.assign(tuning, $event)"
           @apply-preset="applyMediaPreset"
         />
 
@@ -568,7 +545,11 @@ const engineBadgeLabel = computed(() => {
           }}<strong>接口地址与专属密钥保持不变。</strong>
         </div>
 
-        <!-- 重配显存红绿灯预检条 -->
+        <p v-if="loading" role="status" class="text-nexus-muted">正在核算显存…</p>
+        <div v-else-if="estimateError || !reconfigVramCheck" role="alert" class="flex flex-wrap items-center gap-2 text-amber-700 dark:text-amber-300">
+          {{ estimateError || "未获取到该节点的显存容量" }}
+          <button type="button" class="nexus-btn-secondary" @click="retry">重试</button>
+        </div>
         <div
           v-if="reconfigVramCheck"
           class="space-y-2 rounded-xl border px-3.5 py-2.5"
@@ -585,7 +566,7 @@ const engineBadgeLabel = computed(() => {
             <AlertTriangle v-else class="h-4 w-4 shrink-0" />
             <span>{{ reconfigVramCheck.text }}</span>
           </div>
-          <div v-if="reconfigVramPercent !== null && hostNode" class="space-y-1">
+          <div class="space-y-1">
             <div class="relative h-2 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
               <div
                 class="h-full rounded-full transition-all duration-300"
@@ -596,17 +577,17 @@ const engineBadgeLabel = computed(() => {
                     ? 'bg-amber-400'
                     : 'bg-emerald-500'
                 "
-                :style="{ width: `${Math.min(100, Math.max(4, reconfigVramPercent))}%` }"
+                :style="{ width: `${Math.min(100, Math.max(4, reconfigVramCheck.percent))}%` }"
               />
               <span class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500" style="left: 92%" title="92% 安全红线" />
             </div>
             <div class="flex flex-wrap items-center justify-between gap-x-2 font-mono text-[11px]">
-              <span>重配预计占 {{ reconfigVramPercent }}%（{{ reconfigEstimatedVramGb }} / {{ hostNode.vram_total_gb.toFixed(1) }} GB）</span>
+              <span>重配预计占 {{ reconfigVramCheck.percent }}%（{{ reconfigVramCheck.required.toFixed(2) }} / {{ reconfigVramCheck.total.toFixed(2) }} GB）</span>
               <span>92% 安全红线</span>
             </div>
           </div>
           <label
-            v-if="reconfigVramCheck.level === 'blocked' && !hardwareMismatch"
+            v-if="!hardwareBlocked && reconfigVramCheck.level === 'blocked'"
             class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium"
           >
             <input v-model="forceOverrideReconfig" type="checkbox" class="h-4 w-4 shrink-0 accent-rose-600" />
@@ -675,6 +656,10 @@ const engineBadgeLabel = computed(() => {
             ? "正在生效..."
             : activeTab === "hot"
             ? "保存并立即热生效（零中断）"
+            : !reconfigVramCheck
+            ? (loading ? "正在核算显存…" : "等待显存估算")
+            : hardwareBlocked
+            ? "当前显卡不支持 NVFP4 缓存，请切换精度"
             : reconfigBlocked
             ? "显存超红线（请降档或勾选覆盖）"
             : reconfigDirty

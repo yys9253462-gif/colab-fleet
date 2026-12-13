@@ -382,7 +382,7 @@ async function handleSubmit(): Promise<void> {
             estimated_disk_gb: Number(form.estimated_disk_gb) || 24,
             license_name: form.license_name.trim(),
             source_url: form.source_url.trim(),
-            start_command: shortcutCommand && shortcutCommand !== initialStartCommand.value ? shortcutCommand : undefined,
+            start_command: shortcutCommand !== initialStartCommand.value ? shortcutCommand : undefined,
             ...(editedWorkflow ? { workflow_json: editedWorkflow } : {})
           }
         }
@@ -435,7 +435,19 @@ function quickSearchHub(keyword: string, cat: string): void {
   void searchHubModels();
 }
 
+let hubController: AbortController | undefined;
+function cancelHubSearch() {
+  hubController?.abort();
+  hubController = undefined;
+  hubLoading.value = false;
+}
+watch(() => props.open, open => { if (!open) cancelHubSearch(); });
+onBeforeUnmount(cancelHubSearch);
+
 async function searchHubModels(): Promise<void> {
+  cancelHubSearch();
+  const controller = new AbortController();
+  hubController = controller;
   hubLoading.value = true;
   hubError.value = "";
   hubDiagnostic.value = "";
@@ -447,14 +459,18 @@ async function searchHubModels(): Promise<void> {
       limit: "12",
       mirror: hubMirror.value ? "true" : "false"
     });
-    const res = await apiFetch<HubSearchResponse>(`/api/recipes/hub/search?${qs.toString()}`);
+    const res = await apiFetch<HubSearchResponse>(`/api/recipes/hub/search?${qs.toString()}`, { signal: controller.signal });
+    if (controller.signal.aborted) return;
     hubItems.value = res.items || [];
     hubMirrorLabel.value = res.source_mirror || "";
     hubDiagnostic.value = res.diagnostic || "";
   } catch (err) {
-    hubError.value = err instanceof Error ? err.message : "检索开源社区模型失败";
+    if (!controller.signal.aborted) hubError.value = err instanceof Error ? err.message : "检索开源社区模型失败";
   } finally {
-    hubLoading.value = false;
+    if (hubController === controller) {
+      hubLoading.value = false;
+      hubController = undefined;
+    }
   }
 }
 

@@ -252,6 +252,7 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 		}
 
 		// 执行原位 UPDATE（完整保留 id / enabled / latency_ms / last_test_ok / last_tested_at / last_error / created_at）或增量 INSERT
+		var removedIDs []string
 		for i, n := range newNodes {
 			cfgEnc, encErr := s.vault.EncryptJSON(n.Config)
 			if encErr != nil {
@@ -279,6 +280,7 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 				}
 				healthReset := ""
 				if configChanged {
+					removedIDs = append(removedIDs, existingID)
 					healthReset = ", latency_ms = NULL, last_test_ok = NULL, last_tested_at = NULL, last_error = NULL"
 				} else if oldEnc != "" {
 					// 配置未变时沿用旧密文：每次重新加密都会因随机 nonce 改变密文，使进行中的测活结果因快照条件不匹配被丢弃。
@@ -311,7 +313,6 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 		}
 
 		// 仅差量删除真正已下线的旧幽灵节点
-		var removedIDs []string
 		for _, er := range oldRows {
 			if claimed[er.id] {
 				continue

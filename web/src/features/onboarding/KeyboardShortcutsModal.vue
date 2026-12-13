@@ -112,7 +112,7 @@ function go(path: string): void {
       </section>
 
       <section class="space-y-2">
-        <h4 class="font-semibold text-nexus-text">十大核心页面秒切（Alt + 数字键）</h4>
+        <h4 class="font-semibold text-nexus-text">12 个页面快捷切换（Alt + 数字、减号或等号）</h4>
         <div class="grid gap-2 sm:grid-cols-2">
           <button
             v-for="item in navShortcuts"

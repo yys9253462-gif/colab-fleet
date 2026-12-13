@@ -533,6 +533,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				continue
 			}
 
+			if roundCancelled && out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0 {
+				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」的迟到 A100 已自动释放并复核", out.target.Account.alias))
+				continue
+			}
 			if reason := out.rejection; reason != "" {
 				downgradeRejects++
 				if req.ZeroCUT4 || strings.TrimSpace(out.res.GPUType) == "" || (out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0) {
@@ -551,7 +555,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 			winner = &winnerEntry{account: out.target.Account, res: out.res}
 			// 其余在途出口均收到取消信号，其中也包括随后返回成功、需要补释的出口。
-			cancelledPeers = inFlight
+			cancelledPeers = remaining
 			roundCancelled = true
 			roundCancel()
 			if remaining > 0 {
@@ -631,7 +635,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			emitFinal("winner_locked",
 				fmt.Sprintf("第 %d 轮抢卡成功！账号「%s」锁定 %s（%.1fGB，区域：%s）",
-					attempt, winner.account.alias, winner.res.GPUType, winner.res.VerifiedVRAMGB, regionDisplay),
+					attempt, winner.account.alias, winner.res.GPUType, winner.res.VerifiedVRAMGB, regionDisplay)+cleanupWarning,
 				winner.account.id, nodeID, regionDisplay, attempt)
 		}
 	} else if finalStatus == "cancelled" {
@@ -656,7 +660,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			sort.Strings(ids)
 			// 兜底：任何一路"已在谷歌侧建出但本站没锁住"的运行时，都会在这里被发现并纳管为正常卡，不会悄悄计费。
-			go hook(ids)
+			s.tasksWG.Go(func() { hook(ids) })
 		}
 	}
 	s.writeAudit(context.Background(), actor, "racer."+finalStatus, taskID, finalStatus,

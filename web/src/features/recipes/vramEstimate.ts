@@ -3,11 +3,29 @@ import type { components } from "@/shared/api/schema.generated";
 
 type RecipeOut = components["schemas"]["RecipeOut"];
 
-export const QWEN4_NATIVE_KV = "bf16_nvfp4_kv";
+type RecipeMemory = Pick<RecipeOut, "estimated_vram_gb" | "default_vram_gb">;
+export const VRAM_SAFE_FRACTION = 0.92;
 
-export function supportsQwen4NativeKvGpu(gpu: string | undefined): boolean {
-  const label = (gpu || "").trim().toUpperCase().replace(/^NVIDIA /, "");
-  return ["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(label);
+/** 与后端显卡架构判定一致，显存覆盖不能替代硬件支持。 */
+export function nvfp4Unavailable(quant?: string, gpu?: string) {
+  if (quant?.trim().toLowerCase() !== "bf16_nvfp4_kv") return false;
+  const name = gpu?.trim().toUpperCase().replace(/^NVIDIA /, "") || "";
+  return !["G4", "G4-BLACKWELL-96GB", "RTX PRO 6000 BLACKWELL SERVER EDITION"].includes(name);
+}
+
+export function defaultVramGb(recipe: RecipeMemory): number {
+  return recipe.default_vram_gb ?? recipe.estimated_vram_gb;
+}
+
+export function emptyCardFit(required: number, total: number) {
+  if (total <= 0) return { fits: false, level: "none", tone: "neutral", label: "暂无参考卡" } as const;
+  const limit = total * VRAM_SAFE_FRACTION;
+  if (required > limit) return {
+    fits: false, level: "blocked", tone: "danger", label: `超空卡安全线 ${(required - limit).toFixed(1)} GB`
+  } as const;
+  return required <= total * 0.78
+    ? { fits: true, level: "safe", tone: "success", label: "空卡余量充足" } as const
+    : { fits: true, level: "tight", tone: "warning", label: "空卡余量紧凑" } as const;
 }
 
 export const QUANT_LABELS: Record<string, string> = {
@@ -63,65 +81,6 @@ export function matchesContextPreset(current: number | null | undefined, preset:
   return Boolean(preset.aliases?.includes(current));
 }
 
-function quantBytesPerParam(raw?: string): number {
-  const q = (raw || "").trim().toLowerCase();
-  if (!q || q.includes("bf16") || q.includes("fp16")) return 2.0;
-  if (q.includes("fp8") || q.includes("int8") || q.includes("q8")) return 1.05;
-  if (q.includes("q6")) return 0.8;
-  if (q.includes("q5")) return 0.68;
-  if (q.includes("q4_k_s") || q.includes("iq4")) return 0.52;
-  if (
-    q.includes("q4") ||
-    q.includes("int4") ||
-    q.includes("awq") ||
-    q.includes("gptq") ||
-    q.includes("bitsandbytes")
-  ) {
-    return 0.58;
-  }
-  if (q.includes("q3")) return 0.44;
-  if (q.includes("q2") || q.includes("iq2")) return 0.34;
-  return 1.0;
-}
-
-/**
- * 依据当前所选量化档位与上下文长度实时估算所需显存（GB）
- */
-export function estimateDynamicVramGb(
-  recipe: Pick<RecipeOut, "estimated_vram_gb" | "default_quant" | "params_b">,
-  selectedQuant?: string,
-  selectedContext?: number,
-  defaultContext?: number
-): number {
-  if (selectedQuant === QWEN4_NATIVE_KV) {
-    const tokens = selectedContext || defaultContext || 131072;
-    // 以原配方 128K BF16 实测基线替换缓存，单序列固定状态和 BF16 权重保持不变。
-    const bytesPerToken = 10 * 2 * 2 * (256 / 16 * 9) + 10 * 128 / 4;
-    const cacheDelta = (tokens * bytesPerToken - 131072 * 21120) / 2 ** 30;
-    return Number(((recipe.estimated_vram_gb || 72) + cacheDelta).toFixed(2));
-  }
-  const baseVram = Math.max(1, Number(recipe.estimated_vram_gb) || 1);
-  const defFactor = quantBytesPerParam(recipe.default_quant);
-  const curFactor = quantBytesPerParam(selectedQuant || recipe.default_quant);
-
-  // 权重部分按量化位宽比例动态缩放（保留 15% 固定运行时开销）
-  const ratio = defFactor > 0 ? curFactor / defFactor : 1;
-  const overhead = Math.min(4, baseVram * 0.15);
-  let estimated = (baseVram - overhead) * ratio + overhead;
-
-  // 若调整了上下文长度窗口，按参数量动态叠加 KV 缓存显存增量
-  const curCtx = Number(selectedContext) || 0;
-  const baseCtx = Math.max(4096, Number(defaultContext) || 16384);
-  if (curCtx > 0 && curCtx !== baseCtx) {
-    const paramsB = recipe.params_b > 0 ? recipe.params_b : Math.max(4, baseVram / 1.5);
-    const gbPer32k = Math.max(0.8, paramsB * 0.065);
-    const deltaChunks = (curCtx - baseCtx) / 32768;
-    estimated = Math.max(overhead + 1, estimated + deltaChunks * gbPer32k);
-  }
-
-  return Number(Math.max(1, estimated).toFixed(1));
-}
-
 export function formatQuantLabel(opt: string): string {
   return QUANT_LABELS[opt] || `${opt}（自定义精度档位）`;
 }
@@ -131,7 +90,6 @@ export function formatCompactQuantTag(raw?: string | null): string {
   const clean = (raw || "").trim();
   if (!clean) return "";
   const lower = clean.toLowerCase();
-  if (lower === QWEN4_NATIVE_KV) return "BF16 / NVFP4 KV";
   if (lower === "bf16") return "BF16";
   if (lower === "fp16") return "FP16";
   if (lower === "fp8") return "FP8";
@@ -326,18 +284,18 @@ export interface RecipeGpuTierOption {
 
 export const RECIPE_GPU_TIER_OPTIONS: readonly RecipeGpuTierOption[] = [
   { key: "all", label: "全部档位", hint: "展示当前分类下全部显存阶梯模型" },
-  { key: "t4", label: "T4 16G", hint: "预计显存 ≤ 16 GB，入门免费显卡可跑" },
-  { key: "l4", label: "L4 24G", hint: "预计显存 ≤ 24 GB，高性价比主力显卡可跑" },
-  { key: "a100", label: "A100 40G+", hint: "25~80 GB 专业大显存或推荐 A100/H100 档位" },
-  { key: "g4", label: "G4 96G 旗舰", hint: "超 48 GB 显存或推荐 G4 96G 旗舰满血运行" }
+  { key: "t4", label: "T4 16 GB", hint: "默认参数预估不超过 16 GB" },
+  { key: "l4", label: "L4 24 GB", hint: "默认参数预估不超过 24 GB" },
+  { key: "a100", label: "A100 40 GB+", hint: "默认参数预估在 24 至 80 GB，或推荐使用 A100 / H100 且预估不超过 80 GB" },
+  { key: "g4", label: "G4 96 GB", hint: "默认参数预估超过 48 GB，或推荐使用 G4" }
 ] as const;
 
 export function matchesRecipeGpuTier(
-  recipe: { estimated_vram_gb: number; default_gpu?: string },
+  recipe: RecipeMemory & { default_gpu?: string },
   tier: RecipeGpuTierFilter
 ): boolean {
   if (tier === "all") return true;
-  const vram = Number(recipe.estimated_vram_gb) || 0;
+  const vram = defaultVramGb(recipe);
   const gpu = (recipe.default_gpu || "").toUpperCase();
   if (tier === "t4") return vram <= 16;
   if (tier === "l4") return vram <= 24;
@@ -556,41 +514,24 @@ export function extractDownloadProgress(logs?: string[] | null): DownloadProgres
   if (!Array.isArray(logs) || logs.length === 0) {
     return { percent: null, speedText: null, summaryText: null };
   }
-  let percent: number | null = null;
-  let speedText: string | null = null;
-  let summaryText: string | null = null;
-
-  for (let i = logs.length - 1; i >= 0; i -= 1) {
-    const line = String(logs[i] || "").trim();
-    if (!line) continue;
-
-    if (percent === null) {
-      const pctMatch = line.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
-      if (pctMatch) {
-        const val = Number(pctMatch[1]);
-        if (Number.isFinite(val) && val >= 0 && val <= 100) {
-          percent = Math.round(val);
-        }
-      }
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const lines = String(logs[i] ?? "").split(/[\r\n]+/);
+    for (const line of lines.reverse()) {
+      if (!/download|下载|正在拉取|Fetching\s+\d+\s+files|\.safetensors|\.gguf|\b(?:[GMK]i?B)\/s\b/i.test(line)) continue;
+      if (/KV cache usage|installing|安装依赖|\.whl\b/i.test(line)) continue;
+      const pct = line.match(/\b(\d{1,3}(?:\.\d+)?)\s*%/);
+      if (!pct || Number(pct[1]) > 100) continue;
+      const speed = line.match(/\d+(?:\.\d+)?\s*(?:[GMK]i?)?B\/s/i);
+      const size = line.match(/\d+(?:\.\d+)?\s*[GMK](?:i?B)?\s*\/\s*\d+(?:\.\d+)?\s*[GMK](?:i?B)?/i);
+      const files = line.match(/Fetching\s+\d+\s+files.*?(\d+\s*\/\s*\d+)/i);
+      return {
+        percent: Math.round(Number(pct[1])),
+        speedText: speed?.[0].replace(/\s+/g, " ") ?? null,
+        summaryText: size?.[0].replace(/\s+/g, "") ?? (files ? "分片 " + files[1].replace(/\s+/g, "") : null)
+      };
     }
-    if (speedText === null) {
-      const spdMatch = line.match(/(\d+(?:\.\d+)?\s*(?:GB|MB|KB|GiB|MiB|KiB|B)\/s)/i);
-      if (spdMatch) speedText = spdMatch[1].replace(/\s+/g, " ");
-    }
-    if (summaryText === null) {
-      const fracMatch = line.match(
-        /(\d+(?:\.\d+)?\s*(?:GiB|MiB|KiB|GB|MB|KB|G|M|K)\s*\/\s*\d+(?:\.\d+)?\s*(?:GiB|MiB|KiB|GB|MB|KB|G|M|K))/i
-      );
-      if (fracMatch) {
-        summaryText = fracMatch[1].replace(/\s+/g, "");
-      } else {
-        const filesMatch = line.match(/Fetching\s+(\d+)\s+files.*?(\d+\s*\/\s*\d+)/i);
-        if (filesMatch) summaryText = `分片 ${filesMatch[2].replace(/\s+/g, "")}`;
-      }
-    }
-    if (percent !== null && speedText !== null && summaryText !== null) break;
   }
-  return { percent, speedText, summaryText };
+  return { percent: null, speedText: null, summaryText: null };
 }
 
 export function triggerJsonDownload(filename: string, data: unknown): void {

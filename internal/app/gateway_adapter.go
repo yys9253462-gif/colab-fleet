@@ -88,14 +88,14 @@ func (b *colabRuntimeBridge) forwardResolved(ctx context.Context, nodeID, endpoi
 func (b *colabRuntimeBridge) resolveDeploymentRemotePort(ctx context.Context, deploymentID, nodeID, endpointURL, protocol string) int {
 	var paramsRaw string
 	if depID := strings.TrimSpace(deploymentID); depID != "" {
-		_ = b.store.SQL.QueryRowContext(
+		_ = b.store.Reader().QueryRowContext(
 			ctx,
 			`SELECT COALESCE(params_json, '{}') FROM recipe_deployments WHERE id = ? AND node_id = ? LIMIT 1`,
 			depID, nodeID,
 		).Scan(&paramsRaw)
 	}
 	if strings.TrimSpace(paramsRaw) == "" {
-		err := b.store.SQL.QueryRowContext(
+		err := b.store.Reader().QueryRowContext(
 			ctx,
 			`SELECT COALESCE(params_json, '{}') FROM recipe_deployments
 			 WHERE node_id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`) AND LOWER(gateway_protocol) = LOWER(?)
@@ -103,7 +103,7 @@ func (b *colabRuntimeBridge) resolveDeploymentRemotePort(ctx context.Context, de
 			nodeID, strings.TrimSpace(protocol),
 		).Scan(&paramsRaw)
 		if err != nil {
-			_ = b.store.SQL.QueryRowContext(
+			_ = b.store.Reader().QueryRowContext(
 				ctx,
 				`SELECT COALESCE(params_json, '{}') FROM recipe_deployments
 				 WHERE node_id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)

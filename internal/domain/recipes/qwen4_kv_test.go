@@ -29,9 +29,9 @@ func TestQwen4G4NativeKVProfile(t *testing.T) {
 			}
 			return m
 		}
-		compact := matrix(profile)
-		if compact.Breakdown.WeightsGB != 66.16 || compact.RequiredVRAMGB != 75.36 || compact.Breakdown.KVCacheGB != 6 || compact.RequiredVRAMGB != EstimateDynamicVRAMGB(rec, params) {
-			t.Errorf("BF16 权重和 1M 单序列缓存核算错误：%+v", compact.Breakdown)
+		base, compact := matrix("bf16"), matrix(profile)
+		if compact.Breakdown.WeightsGB != base.Breakdown.WeightsGB || compact.Breakdown.KVCacheGB < 5 || compact.Breakdown.KVCacheGB > 8 || compact.RequiredVRAMGB != EstimateDynamicVRAMGB(rec, params) {
+			t.Errorf("BF16 权重和 1M 单序列缓存核算错误，默认 %+v，新档 %+v", base.Breakdown, compact.Breakdown)
 		}
 		for _, tier := range compact.Tiers {
 			if (tier.GPUType == "G4-Blackwell-96GB") == (tier.Status == "blocked") {

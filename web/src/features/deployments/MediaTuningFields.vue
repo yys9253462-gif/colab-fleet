@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from "vue";
 // 视频、图像、音频三模态参数热调表单子组件（补齐音频快捷预设按钮，与 TuningReconfigureModal 联动）
 import { audioCapabilities, speakerOptions } from "../playground/audioCapabilities";
 
@@ -28,7 +29,7 @@ const IMAGE_RESOLUTIONS = [
   { value: "768x1024", label: "768×1024 · 竖屏 3:4" }
 ];
 
-defineProps<{
+const props = defineProps<{
   protocol: "openai-image" | "openai-video" | "openai-audio";
   audioCaps: ReturnType<typeof audioCapabilities>;
   isMiniMaxH3: boolean;
@@ -36,8 +37,23 @@ defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (e: "update:modelValue", value: MediaTuningDraft): void;
   (e: "apply-preset", key: "fast" | "balanced" | "high_quality"): void;
 }>();
+function field<K extends keyof MediaTuningDraft>(key: K) {
+  return computed({
+    get: () => props.modelValue[key],
+    set: (value: MediaTuningDraft[K]) => emit("update:modelValue", { ...props.modelValue, [key]: value })
+  });
+}
+const framesField = field("frames");
+const fpsField = field("fps");
+const resolutionField = field("resolution");
+const stepsField = field("steps");
+const nField = field("n");
+const voiceField = field("voice");
+const speedField = field("speed");
+const formatField = field("response_format");
 </script>
 
 <template>
@@ -71,7 +87,7 @@ const emit = defineEmits<{
           type="button"
           class="tuning-choice"
           :aria-pressed="modelValue.frames === null"
-          @click="modelValue.frames = null"
+          @click="framesField = null"
         >
           跟随默认
         </button>
@@ -83,7 +99,7 @@ const emit = defineEmits<{
           :title="isMiniMaxH3 && f < 124 ? 'MiniMax-H3 视频模型最低要求 124 帧，低于此值将无法推理' : ''"
           class="tuning-choice font-mono"
           :aria-pressed="modelValue.frames === f"
-          @click="modelValue.frames = f"
+          @click="framesField = f"
         >
           {{ f }} 帧 (~{{ (f / (modelValue.fps || 24)).toFixed(1) }}秒)
         </button>
@@ -100,7 +116,7 @@ const emit = defineEmits<{
             type="button"
             class="tuning-choice"
             :aria-pressed="modelValue.fps === fps"
-            @click="modelValue.fps = fps"
+            @click="fpsField = fps"
           >
             {{ fps ? `${fps} 帧/秒` : "跟随默认" }}
           </button>
@@ -109,7 +125,7 @@ const emit = defineEmits<{
       <label class="space-y-1">
         <span class="tuning-label">去噪推理步数（{{ isMiniMaxH3 ? 2 : 1 }} ~ 200，留空自动）</span>
         <input
-          v-model="modelValue.steps"
+          v-model="stepsField"
           type="number"
           :min="isMiniMaxH3 ? 2 : 1"
           max="200"
@@ -126,7 +142,7 @@ const emit = defineEmits<{
           type="button"
           class="tuning-choice"
           :aria-pressed="modelValue.resolution === ''"
-          @click="modelValue.resolution = ''"
+          @click="resolutionField = ''"
         >
           跟随自动
         </button>
@@ -136,7 +152,7 @@ const emit = defineEmits<{
           type="button"
           class="tuning-choice"
           :aria-pressed="modelValue.resolution === res.value"
-          @click="modelValue.resolution = res.value"
+          @click="resolutionField = res.value"
         >
           {{ res.label }}
         </button>
@@ -171,7 +187,7 @@ const emit = defineEmits<{
           type="button"
           class="tuning-choice"
           :aria-pressed="modelValue.resolution === ''"
-          @click="modelValue.resolution = ''"
+          @click="resolutionField = ''"
         >
           模型最优默认
         </button>
@@ -181,7 +197,7 @@ const emit = defineEmits<{
           type="button"
           class="tuning-choice"
           :aria-pressed="modelValue.resolution === res.value"
-          @click="modelValue.resolution = res.value"
+          @click="resolutionField = res.value"
         >
           {{ res.label }}
         </button>
@@ -191,11 +207,11 @@ const emit = defineEmits<{
     <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
       <label class="space-y-1">
         <span class="tuning-label">推理步数（留空跟随模型最优）</span>
-        <input v-model="modelValue.steps" type="number" min="1" max="100" class="nexus-input font-mono" />
+        <input v-model="stepsField" type="number" min="1" max="100" class="nexus-input font-mono" />
       </label>
       <label class="space-y-1">
         <span class="tuning-label">单次默认张数（1 ~ 4）</span>
-        <select v-model="modelValue.n" class="nexus-select">
+        <select v-model="nField" class="nexus-select">
           <option :value="null">跟随默认（1 张）</option>
           <option :value="1">1 张</option>
           <option :value="2">2 张</option>
@@ -253,18 +269,18 @@ const emit = defineEmits<{
         <span class="font-mono">{{ modelValue.voice.length }} / 512</span>
       </div>
       <template v-if="audioCaps.voice === 'kokoro'">
-        <input v-model="modelValue.voice" class="nexus-input" list="tuning-kokoro-speakers" placeholder="例如 zf_xiaobei" />
+        <input v-model="voiceField" class="nexus-input" list="tuning-kokoro-speakers" placeholder="例如 zf_xiaobei" />
         <datalist id="tuning-kokoro-speakers">
           <option v-for="name in speakerOptions.kokoro" :key="name" :value="name" />
         </datalist>
       </template>
-      <select v-else-if="audioCaps.voice === 'qwen'" v-model="modelValue.voice" class="nexus-select">
+      <select v-else-if="audioCaps.voice === 'qwen'" v-model="voiceField" class="nexus-select">
         <option value="">模型默认音色</option>
         <option v-for="name in speakerOptions.qwen" :key="name" :value="name">{{ name }}</option>
       </select>
       <textarea
         v-else
-        v-model="modelValue.voice"
+        v-model="voiceField"
         rows="3"
         maxlength="512"
         placeholder="例如：温暖女声配音；或音乐模型填「独立民谣木吉他、温暖女声、节奏舒缓，96 拍/分」"
@@ -276,7 +292,7 @@ const emit = defineEmits<{
       <label v-if="audioCaps.speed" class="space-y-1">
         <span class="tuning-label">语速倍率（0.25 ~ 4.0）</span>
         <input
-          v-model="modelValue.speed"
+          v-model="speedField"
           type="number"
           step="0.05"
           min="0.25"
@@ -287,7 +303,7 @@ const emit = defineEmits<{
       </label>
       <label class="space-y-1">
         <span class="tuning-label">默认音频格式</span>
-        <select v-model="modelValue.response_format" class="nexus-select">
+        <select v-model="formatField" class="nexus-select">
           <option value="">跟随默认（WAV 无损波形）</option>
           <option value="wav">WAV 无损波形</option>
           <option v-if="!audioCaps.builtin" value="mp3">MP3 压缩格式</option>

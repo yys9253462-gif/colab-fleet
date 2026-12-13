@@ -21,11 +21,12 @@ const Qwen4NativeKVProfile = "bf16_nvfp4_kv"
 const Qwen4NativeKVModel = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
 
 var (
-	safeHTTPSURLRe = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
-	safePipPkgRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:==[A-Za-z0-9.+_-]{1,32})?$`)
-	safeHealthRe   = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
-	safeLogFileRe  = regexp.MustCompile(`^/tmp/nexus_[A-Za-z0-9._-]{1,80}\.log$`)
-	safeIgnoreRe   = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
+	safePipelineKind = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,79}$`)
+	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
+	safePipPkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:==[A-Za-z0-9.+_-]{1,32})?$`)
+	safeHealthRe     = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
+	safeLogFileRe    = regexp.MustCompile(`^/tmp/nexus_[A-Za-z0-9._-]{1,80}\.log$`)
+	safeIgnoreRe     = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
 )
 
 // VLLMParams 描述渲染 vLLM 启动脚本所需的强类型参数。
@@ -398,6 +399,9 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	}
 
 	pipeKind := strings.ToLower(strings.TrimSpace(p.PipelineKind))
+	if pipeKind != "" && !safePipelineKind.MatchString(pipeKind) {
+		return "", fmt.Errorf("多模态工作流标识符不合法")
+	}
 	if pipeKind == "" {
 		low := strings.ToLower(modelID)
 		if low == "minimaxai/minimax-h3" {
@@ -490,3 +494,6 @@ func boolFlag(v bool) string {
 func VoiceTrainScript() string {
 	return mustReadAsset("voice_train_core.py") + "\n" + mustReadAsset("voice_train.py") + "\n"
 }
+
+// TranscriptionServer 返回两种内置语音识别引擎共用的字幕服务。
+func TranscriptionServer() string { return mustReadAsset("transcription_server.py") }

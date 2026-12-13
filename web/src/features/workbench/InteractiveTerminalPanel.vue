@@ -14,7 +14,8 @@ import {
   Trash2,
   X
 } from "lucide-vue-next";
-import { apiFetch, resolveApiUrl } from "@/shared/api/client";
+import { heartbeatExpired, canReconnect, commandLanguage, isOnline } from "./consoleState";
+import { ApiError, apiFetch, resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -118,7 +119,7 @@ let manualDisconnect = false;
 let isUnmounted = false;
 let lineSeq = 0;
 
-const isNodeStopped = computed(() => props.nodeStatus === "stopped");
+const isNodeStopped = computed(() => !isOnline(props.nodeStatus));
 const isSshTarget = computed(() => isSshSourceType(props.sourceType));
 const allLinesText = computed(() => lines.value.map((l) => l.text).join("\n"));
 
@@ -395,6 +396,7 @@ async function connectTerminal(isAutoRetry = false) {
     const url = buildWsUrl(targetNodeId, ticketRes.ticket);
     const socket = new WebSocket(url);
     ws = socket;
+    let lastPacketAt = Date.now();
 
     socket.onopen = () => {
       if (isUnmounted || mySeq !== connectSeq || ws !== socket) {
@@ -409,11 +411,17 @@ async function connectTerminal(isAutoRetry = false) {
       connState.value = "connected";
       cancelAutoReconnect();
       stopHeartbeat();
+      lastPacketAt = Date.now();
       heartbeatTimer = window.setInterval(() => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "ping" }));
+        if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        if (heartbeatExpired(lastPacketAt, Date.now())) {
+          appendLine("error", "终端 45 秒未收到响应，已断开过期连接。");
+          disconnect(true, false);
+          scheduleAutoReconnect(1006);
+          return;
         }
-      }, 25_000);
+        socket.send(JSON.stringify({ type: "ping" }));
+      }, 15_000);
       if (wasRecovering) {
         appendLine("system", "终端连接已自动恢复，可继续输入命令。", undefined, true);
       }
@@ -424,6 +432,7 @@ async function connectTerminal(isAutoRetry = false) {
       if (isUnmounted || mySeq !== connectSeq || ws !== socket) return;
       try {
         const frame = JSON.parse(String(event.data || "{}")) as WsServerFrame;
+        lastPacketAt = Date.now();
         if (frame.type === "pong") return;
         if (frame.type === "clear") {
           stopCmdTimer(true);
@@ -465,7 +474,7 @@ async function connectTerminal(isAutoRetry = false) {
       if (isUnmounted || mySeq !== connectSeq || ws !== socket) return;
       stopCmdTimer(true);
       connState.value = "error";
-      appendLine("error", "交互终端链路异常，正在准备自动重连。");
+      appendLine("error", "交互终端连接异常。");
     };
 
     socket.onclose = (ev) => {
@@ -477,7 +486,10 @@ async function connectTerminal(isAutoRetry = false) {
       if (connState.value !== "error") {
         connState.value = "idle";
       }
-      if (ev.code !== 1000 && !manualDisconnect) {
+      if (!canReconnect(ev.code)) {
+        cancelAutoReconnect();
+        if (ev.code !== 1000) appendLine("error", "终端授权已失效，请重新登录后再连接。");
+      } else if (!manualDisconnect) {
         const reason =
           ev.code === 1001
             ? "检测到服务端平滑重启（代码 1001），历史输出已保留"
@@ -491,7 +503,10 @@ async function connectTerminal(isAutoRetry = false) {
     connState.value = "error";
     const msg = err instanceof Error ? err.message : "申请终端票据失败";
     appendLine("error", `接入失败：${msg}`);
-    if (isAutoRetry) {
+    if (err instanceof ApiError && !canReconnect(err.status)) {
+      cancelAutoReconnect();
+      ui.notify("error", "终端授权失败", msg);
+    } else if (isAutoRetry) {
       scheduleAutoReconnect(1006);
     } else {
       ui.notify("error", "终端接入失败", msg);
@@ -505,20 +520,25 @@ function recordHistory(cmd: string): void {
   persistHistory(deduped);
 }
 
+function cancelCommand() {
+  if (runningCmd.value && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel" }));
+}
+
 function sendCommand(rawCmd?: string) {
   const cmd = (rawCmd ?? commandInput.value).trim();
-  if (!cmd) return;
+  if (!cmd || runningCmd.value) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     ui.notify("info", "终端尚未连接", "请先点击「连接终端」建立会话");
     return;
   }
-  appendLine("input", `[${language.value}] $ ${cmd}`, undefined, true);
+  const selectedLanguage = commandLanguage(language.value, rawCmd !== undefined);
+  appendLine("input", `[${selectedLanguage}] $ ${cmd}`, undefined, true);
   startCmdTimer();
   ws.send(
     JSON.stringify({
       type: "exec",
       command: cmd,
-      language: language.value
+      language: selectedLanguage
     })
   );
   recordHistory(cmd);
@@ -564,7 +584,7 @@ function handleInputKeydown(ev: KeyboardEvent) {
 }
 
 watch(
-  () => props.nodeId,
+  [() => props.nodeId, isNodeStopped],
   () => {
     disconnect(true, true);
     lines.value = [];
@@ -615,6 +635,7 @@ const statusMeta = computed(() => {
           class="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-600 dark:text-sky-300"
         >
           执行中 · {{ cmdElapsedSec }} 秒
+          <button type="button" class="ml-2 underline" @click="cancelCommand">取消执行</button>
         </span>
       </div>
 
@@ -705,7 +726,7 @@ const statusMeta = computed(() => {
         </button>
         <button
           type="button"
-          :disabled="connState !== 'connected'"
+          :disabled="runningCmd || connState !== 'connected'"
           :title="`立即执行：${item.cmd}`"
           class="inline-flex min-h-[36px] min-w-[34px] items-center justify-center border-l border-nexus-border px-2.5 py-1.5 text-emerald-600 transition hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-35 dark:text-emerald-400 sm:min-h-[28px] sm:min-w-0 sm:px-1.5 sm:py-0.5"
           @click="sendCommand(item.cmd)"
@@ -869,7 +890,7 @@ const statusMeta = computed(() => {
         v-model="commandInput"
         aria-label="远端命令"
         type="text"
-        :disabled="connState !== 'connected'"
+        :disabled="runningCmd || connState !== 'connected'"
         placeholder="输入远端命令并回车发送（↑/↓ 翻历史 · Ctrl+R 反搜 · Ctrl+L 清屏）..."
         class="nexus-input min-w-0 flex-1 bg-nexus-bg font-mono text-xs disabled:opacity-50"
         spellcheck="false" autocapitalize="off"
@@ -877,7 +898,7 @@ const statusMeta = computed(() => {
       />
       <button
         type="button"
-        :disabled="connState !== 'connected' || !commandInput.trim()"
+        :disabled="runningCmd || connState !== 'connected' || !commandInput.trim()"
         class="nexus-btn-primary shrink-0 px-3.5 py-2"
         @click="sendCommand()"
       >

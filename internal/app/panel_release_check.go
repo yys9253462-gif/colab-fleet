@@ -218,10 +218,15 @@ func (c *panelUpdateChecker) check(ctx context.Context, minAge time.Duration) er
 	}
 	c.inFlight = make(chan struct{})
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		close(c.inFlight)
+		c.inFlight = nil
+		c.mu.Unlock()
+	}()
 	releases, err := c.fetchReleases(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer func() { close(c.inFlight); c.inFlight = nil }()
 	c.lastError = err
 	c.lastAttempt = time.Now()
 	if err != nil {

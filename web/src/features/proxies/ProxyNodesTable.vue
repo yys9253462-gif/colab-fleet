@@ -23,7 +23,7 @@ import EmptyState from "@/shared/components/EmptyState.vue";
 import RegionFlag from "@/shared/components/RegionFlag.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatLatencyMs, maskSensitive } from "@/shared/utils/format";
+import { formatLatencyMs, maskSensitive, maskAccountAlias } from "@/shared/utils/format";
 
 type RegionSummaryOut = components["schemas"]["RegionSummaryOut"];
 type ProxyNodeOut = components["schemas"]["ProxyNodeOut"];
@@ -120,12 +120,12 @@ onBeforeUnmount(() => {
 const subNameById = computed<Record<string, string>>(() => {
   const map: Record<string, string> = {};
   for (const s of props.subscriptions) {
-    map[s.id] = s.name;
+    map[s.id] = maskAccountAlias(s.name, ui.privacyMask);
   }
   return map;
 });
 
-const failedNodes = computed(() => props.nodes.filter((n) => n.last_test_ok === false));
+const failedNodes = computed(() => filteredNodes.value.filter((n) => n.last_test_ok === false));
 const failedEnabledNodes = computed(() => failedNodes.value.filter((n) => n.enabled));
 const failedCount = computed(() => failedNodes.value.length);
 const disabledCount = computed(() => props.nodes.filter((n) => !n.enabled).length);
@@ -411,7 +411,7 @@ function protocolBadgeMeta(raw: string) {
           >
             <option value="ALL">全部订阅源（{{ subscriptions.length }}）</option>
             <option v-for="sub in subscriptions" :key="sub.id" :value="sub.id">
-              {{ sub.name }}（{{ sub.node_count }}）
+              {{ maskAccountAlias(sub.name, ui.privacyMask) }}（{{ sub.node_count }}）
             </option>
           </select>
 
@@ -453,7 +453,7 @@ function protocolBadgeMeta(raw: string) {
         class="failure-actions"
       >
         <span class="text-nexus-secondary">
-          检测到 <strong class="font-mono font-semibold text-rose-700 dark:text-rose-300">{{ failedCount }}</strong> 个测活失败节点
+          当前筛选结果中有 <strong class="font-mono font-semibold text-rose-700 dark:text-rose-300">{{ failedCount }}</strong> 个测活失败节点
           <span v-if="failedEnabledNodes.length > 0" class="text-nexus-muted">
             （其中 {{ failedEnabledNodes.length }} 个仍处于启用态，可能拖慢抢卡探测）
           </span>
@@ -504,7 +504,7 @@ function protocolBadgeMeta(raw: string) {
               <div class="flex min-w-0 items-start gap-2">
                 <RegionFlag :code="node.region_code" size="sm" class="mt-0.5" />
                 <div class="min-w-0">
-                  <div class="break-words text-sm font-semibold text-nexus-text [overflow-wrap:anywhere]">{{ node.name }}</div>
+                  <div class="break-words text-sm font-semibold text-nexus-text [overflow-wrap:anywhere]">{{ maskAccountAlias(node.name, ui.privacyMask) }}</div>
                   <div class="mt-1 flex flex-wrap items-center gap-1.5">
                     <span
                       class="protocol-badge inline-flex items-center rounded-md border px-1.5 py-0.5 text-xs font-semibold"
@@ -546,7 +546,7 @@ function protocolBadgeMeta(raw: string) {
               v-if="node.last_test_ok === false && node.last_error"
               class="break-words rounded-lg border border-rose-500/25 bg-rose-500/8 px-2.5 py-1.5 text-xs leading-relaxed text-rose-700 dark:text-rose-300"
             >
-              {{ node.last_error }}
+              {{ ui.privacyMask ? "测活失败，详情已隐藏" : node.last_error }}
             </p>
 
             <div class="mobile-actions grid grid-cols-3 gap-2 border-t border-nexus-border pt-2">
@@ -599,7 +599,7 @@ function protocolBadgeMeta(raw: string) {
                 class="border-b border-nexus-border/60 transition hover:bg-nexus-elevated/45 last:border-none"
               >
                 <td class="px-3 py-3">
-                  <div class="text-sm font-semibold text-nexus-text">{{ node.name }}</div>
+                  <div class="text-sm font-semibold text-nexus-text">{{ maskAccountAlias(node.name, ui.privacyMask) }}</div>
                   <div v-if="subscriptions.length > 1 && subNameById[node.subscription_id]" class="node-source">
                     {{ subNameById[node.subscription_id] }}
                   </div>
@@ -626,9 +626,9 @@ function protocolBadgeMeta(raw: string) {
                   <span
                     v-else-if="node.last_test_ok === false"
                     class="line-clamp-2 max-w-xs text-xs text-rose-700 dark:text-rose-300"
-                    :title="node.last_error"
+                    :title="ui.privacyMask ? undefined : node.last_error"
                   >
-                    {{ node.last_error || "连通性测活未通过" }}
+                    {{ ui.privacyMask ? "测活失败，详情已隐藏" : node.last_error || "连通性测活未通过" }}
                   </span>
                   <span v-else class="whitespace-nowrap text-nexus-muted">尚未测活</span>
                 </td>

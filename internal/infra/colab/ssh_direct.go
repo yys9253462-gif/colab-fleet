@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ type SSHDirectOptions struct {
 
 	// allowLoopbackForTest 仅允许同包离线单测直连本机回环模拟 SSH 端口，包外与生产不可触达。
 	allowLoopbackForTest bool
+	verifyHost           SSHHostVerifier
 }
 
 // ProbeSSHReachable 对自有 SSH 节点执行短超时一次性真实 TCP+SSH 握手与认证探活（不缓存持久隧道，用完即关）。
@@ -48,6 +50,7 @@ func (m *TunnelManager) ProbeSSHReachable(ctx context.Context, opts SSHDirectOpt
 	if opts.HandshakeTimeout <= 0 {
 		opts.HandshakeTimeout = 3 * time.Second
 	}
+	opts.verifyHost = m.VerifyHost
 	tun, err := openDirectSSHTunnel(probeCtx, opts, "probe")
 	if err != nil {
 		return err
@@ -170,6 +173,7 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 		existing.close()
 	}
 
+	opts.verifyHost = m.VerifyHost
 	tun, err := openDirectSSHTunnel(ctx, opts, key)
 	if err != nil {
 		return nil, err
@@ -197,13 +201,24 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 	defer dialCancel()
 
 	// 拨号前二次复核主机与 DNS 实解析结果，阻断云元数据、回环、未指定与链路本地地址（保留合法局域网私网段）。
-	pinnedHost, hostErr := resolveAndAssertSSHHost(dialCtx, opts.Host, opts.allowLoopbackForTest)
+	pinnedHosts, hostErr := resolveAndAssertSSHHost(dialCtx, opts.Host, opts.allowLoopbackForTest)
 	if hostErr != nil {
 		return nil, hostErr
 	}
-	addr := net.JoinHostPort(pinnedHost, fmt.Sprintf("%d", port))
-
-	rawConn, err := (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext(dialCtx, "tcp", addr)
+	// 仅允许在握手前对已校验的备用地址进行 TCP 回退。不得重试主机指纹或认证失败。
+	var addr string
+	var rawConn net.Conn
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	for i, host := range pinnedHosts {
+		addr = net.JoinHostPort(host, strconv.Itoa(port))
+		deadline, _ := dialCtx.Deadline()
+		attempt, stop := context.WithTimeout(dialCtx, time.Until(deadline)/time.Duration(len(pinnedHosts)-i))
+		rawConn, err = dialer.DialContext(attempt, "tcp", addr)
+		stop()
+		if err == nil || dialCtx.Err() != nil {
+			break
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("连接自有 SSH 服务器 %s 失败: %s", net.JoinHostPort(strings.TrimSpace(opts.Host), fmt.Sprintf("%d", port)), RedactSecrets(err.Error()))
 	}
@@ -222,10 +237,19 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 	}()
 
 	sshCfg := &ssh.ClientConfig{
-		User:            strings.TrimSpace(opts.User),
-		Auth:            []ssh.AuthMethod{authMethod},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // 用户自纳管多台云主机与容器环境动态重建密钥
-		Timeout:         timeout,
+		User: strings.TrimSpace(opts.User),
+		Auth: []ssh.AuthMethod{authMethod},
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			if opts.verifyHost == nil {
+				if opts.allowLoopbackForTest && net.ParseIP(opts.Host).IsLoopback() {
+					return nil
+				}
+				return errors.New("未配置自有主机指纹校验")
+			}
+			target := net.JoinHostPort(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(opts.Host)), "."), fmt.Sprint(port))
+			return opts.verifyHost(dialCtx, target, ssh.FingerprintSHA256(key))
+		},
+		Timeout: timeout,
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	close(handshakeDone)
@@ -321,7 +345,7 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("255.255.255.255/32"),
 		netip.MustParsePrefix("100.100.100.200/32"),
-		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("::/96"), netip.MustParsePrefix("2001::/32"), netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("2002::/16"),
 		netip.MustParsePrefix("fe80::/10"),
 		netip.MustParsePrefix("ff00::/8"),
 		netip.MustParsePrefix("fd00:ec2::254/128"),
@@ -403,37 +427,41 @@ func validateSSHAddrAllowed(addr netip.Addr, allowLoopbackForTest bool) error {
 	return nil
 }
 
-func resolveAndAssertSSHHost(ctx context.Context, host string, allowLoopbackForTest bool) (string, error) {
+func resolveAndAssertSSHHost(ctx context.Context, host string, allowLoopbackForTest bool) ([]string, error) {
 	if err := ValidateSSHHostStatic(host, allowLoopbackForTest); err != nil {
-		return "", err
+		return nil, err
 	}
 	clean := strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), ".")
 	if addr, isIP := parseSSHObfuscatedIP(strings.ToLower(clean)); isIP {
 		if err := validateSSHAddrAllowed(addr, allowLoopbackForTest); err != nil {
-			return "", err
+			return nil, err
 		}
-		return addr.Unmap().String(), nil
+		return []string{addr.Unmap().String()}, nil
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", clean)
 	if err != nil {
-		return "", fmt.Errorf("解析自有 SSH 主机域名失败：%s", RedactSecrets(err.Error()))
+		return nil, fmt.Errorf("解析自有 SSH 主机域名失败：%s", RedactSecrets(err.Error()))
 	}
 	if len(addrs) == 0 {
-		return "", errors.New("自有 SSH 主机域名未解析到有效网络地址")
+		return nil, errors.New("自有 SSH 主机域名未解析到有效网络地址")
 	}
-	var chosen netip.Addr
+	var v4, v6 []string
 	for _, a := range addrs {
 		u := a.Unmap()
 		if err := validateSSHAddrAllowed(u, allowLoopbackForTest); err != nil {
-			return "", err
+			return nil, err
 		}
-		if !chosen.IsValid() || (u.Is4() && !chosen.Is4()) {
-			chosen = u
+		dst := &v6
+		if u.Is4() {
+			dst = &v4
+		}
+		if !slices.Contains(*dst, u.String()) {
+			*dst = append(*dst, u.String())
 		}
 	}
-	return chosen.String(), nil
+	return append(v4, v6...), nil
 }
 
 func parseSSHObfuscatedIP(clean string) (netip.Addr, bool) {

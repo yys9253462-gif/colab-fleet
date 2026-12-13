@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { CalendarClock, ChevronDown, ChevronUp, Edit3, Layers, Plus, ShieldAlert, ShieldCheck } from "lucide-vue-next";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { CalendarClock, ChevronDown, ChevronUp, Edit3, Layers, Plus, ShieldAlert, ShieldCheck, X } from "lucide-vue-next";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import { EXPIRY_PRESETS, SCOPE_SCENARIO_PRESETS, STANDARD_SCOPES } from "./gatewayKeyPolicy";
 import type { useGatewayKeyEditor } from "./useGatewayKeyEditor";
 
+const ui = useUiStore();
 const props = defineProps<{
   editor: ReturnType<typeof useGatewayKeyEditor>;
   onlineModelChoices: string[];
@@ -33,9 +35,9 @@ const {
         <span
           v-if="isEditMode && editingKey"
           class="max-w-[260px] truncate rounded bg-nexus-surface px-1.5 py-0.5 font-mono text-[10px] font-normal text-nexus-muted tabular-nums"
-          :title="editingKey.raw_key || editingKey.key_prefix"
+          :title="ui.privacyMask ? undefined : editingKey.raw_key || editingKey.key_prefix"
         >
-          {{ editingKey.raw_key || editingKey.key_prefix }}
+          {{ ui.privacyMask ? '••••••••' : editingKey.raw_key || editingKey.key_prefix }}
         </span>
       </div>
       <div class="flex items-center gap-1.5">
@@ -300,7 +302,7 @@ const {
           {{
             isEditMode
               ? "保存后立即热生效，不影响已绑定的外部客户端密钥明文。"
-              : "服务端仅存储不可逆哈希；签发后的明文仅在下方展示一次。"
+              : "新密钥加密存档，签发后可在列表中查看和复制。"
           }}
         </span>
         <div class="flex items-center gap-2">
@@ -332,7 +334,7 @@ const {
         </div>
       </div>
 
-      <!-- 一次性明文密钥回显卡 -->
+      <!-- 新签密钥 -->
       <div
         v-if="latestIssuedKey"
         class="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-amber-800 dark:text-amber-200"
@@ -351,7 +353,7 @@ const {
           </div>
         </div>
         <div class="break-all font-mono font-semibold text-nexus-text">
-          {{ latestIssuedKey.raw_key }}
+          {{ ui.privacyMask ? '••••••••' : latestIssuedKey.raw_key }}
         </div>
       </div>
     </form>

@@ -213,6 +213,8 @@ def _export_video_bytes(frames: Any, fps: int, audio: Any = None, audio_sr: Opti
 
 @app.post("/v1/videos/generations")
 def gen_videos(req: _VidReq) -> Any:
+    if getattr(req, "image_url", None) and req.image_url.strip():
+        raise HTTPException(status_code=400, detail="当前视频引擎仅支持文字生成，请移除参考图")
     if MODALITY != "video":
         raise HTTPException(status_code=400, detail=f"当前服务模态为 {MODALITY}，不支持视频生成")
     req_steps = req.num_inference_steps if req.num_inference_steps is not None else req.steps

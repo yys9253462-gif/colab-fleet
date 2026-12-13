@@ -312,12 +312,24 @@ func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateRes
 		return GatewayKeyCreateResult{}, err
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(
-			ctx,
-			`UPDATE gateway_keys SET key_hash = ?, key_prefix = ?, key_encrypted = ? WHERE id = ?`,
-			keyHash, keyPrefix, keyEnc, cur.ID,
-		)
-		return execErr
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		res, err := tx.ExecContext(ctx, `UPDATE gateway_keys SET key_hash = ?, key_prefix = ?, key_encrypted = ? WHERE id = ?`, keyHash, keyPrefix, keyEnc, cur.ID)
+		if err != nil {
+			return err
+		}
+		if n, e := res.RowsAffected(); e != nil {
+			return e
+		} else if n == 0 {
+			return ErrKeyNotFound
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE recipe_deployments SET api_key_prefix=? WHERE api_key_id=?`, keyPrefix, cur.ID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return GatewayKeyCreateResult{}, fmt.Errorf("持久化轮换网关密钥失败: %w", err)

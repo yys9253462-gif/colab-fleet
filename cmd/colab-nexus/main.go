@@ -105,6 +105,9 @@ func runServe(args []string) error {
 	}
 
 	settings := core.LoadSettings()
+	if err := settings.ValidateRuntime(); err != nil {
+		return err
+	}
 	if *hostFlag != "" {
 		settings.Host = *hostFlag
 	}

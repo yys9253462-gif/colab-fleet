@@ -19,14 +19,14 @@ const props = withDefaults(
   }
 );
 
-const allLines = computed(() => highlightCodeLines(props.code || "", props.lang));
-const visibleLines = computed(() =>
-  props.maxLines > 0 && allLines.value.length > props.maxLines
-    ? allLines.value.slice(0, props.maxLines)
-    : allLines.value
-);
+const visibleLines = computed(() => {
+  const code = props.maxLines > 0
+    ? props.code.split(/\r\n?|\n/, props.maxLines).join("\n")
+    : props.code;
+  return highlightCodeLines(code, props.lang);
+});
 const lineNoWidthClass = computed(() => {
-  const count = allLines.value.length;
+  const count = visibleLines.value.length;
   if (count >= 1000) return "w-10";
   if (count >= 100) return "w-8";
   return "w-6";

@@ -222,7 +222,8 @@ function dispatchStart(request: StartRacerRequest): void {
 const stopMutation = useMutation({
   mutationFn: (taskId?: string) =>
     apiFetch<StopRacerResult>("/api/racer/stop", { method: "POST", body: taskId ? { task_id: taskId } : {} }),
-  onSuccess: (res) => {
+  onSuccess: (res, taskId) => {
+    if (taskId === undefined) confirmStopAllOpen.value = false;
     ui.notify("info", res.message || `已停止 ${res.stopped_count} 个抢卡任务`);
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
   },
@@ -288,6 +289,7 @@ const deleteTaskMutation = useMutation({
     );
   },
   onSuccess: (res, task) => {
+    if (pendingDeleteTask.value?.id === task.id) pendingDeleteTask.value = null;
     if (selectedTaskId.value === task.id) {
       selectedTaskId.value = null;
     }
@@ -892,7 +894,7 @@ function deployWonTask(task: RacerTaskOut): void {
       confirm-label="确认停止"
       :loading="stopMutation.isPending.value"
       @update:open="(v) => (confirmStopAllOpen = v)"
-      @confirm="stopMutation.mutate(undefined); confirmStopAllOpen = false"
+      @confirm="stopMutation.mutate(undefined)"
     />
     <ConfirmActionModal
       :open="pendingDeleteTask !== null"
@@ -901,7 +903,7 @@ function deployWonTask(task: RacerTaskOut): void {
       confirm-label="确认删除"
       :loading="deleteTaskMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteTask = null; }"
-      @confirm="pendingDeleteTask && deleteTaskMutation.mutate(pendingDeleteTask); pendingDeleteTask = null"
+      @confirm="pendingDeleteTask && deleteTaskMutation.mutate(pendingDeleteTask)"
     />
     <ConfirmActionModal
       :open="confirmClearTasksOpen"

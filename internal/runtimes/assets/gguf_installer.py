@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shlex
 import re
 import shutil
 import subprocess
@@ -335,8 +336,8 @@ def main():
                 test_w.unlink()
             test_w.write_text(
                 "#!/usr/bin/env bash\n"
-                + f'export LD_LIBRARY_PATH="{":".join(lib_dirs)}:${{LD_LIBRARY_PATH:-}}"\n'
-                + f'exec "{bin_path}" "$@"\n',
+                + f'export LD_LIBRARY_PATH={shlex.quote(":".join(lib_dirs))}:"${{LD_LIBRARY_PATH:-}}"\n'
+                + f'exec {shlex.quote(str(bin_path))} "$@"\n',
                 encoding="utf-8",
             )
             os.chmod(test_w, 0o755)
@@ -347,8 +348,8 @@ def main():
                 wrapper_path.unlink()
             wrapper_path.write_text(
                 "#!/usr/bin/env bash\n"
-                + f'export LD_LIBRARY_PATH="{":".join(lib_dirs)}:${{LD_LIBRARY_PATH:-}}"\n'
-                + f'exec "{bin_path}" "$@"\n',
+                + f'export LD_LIBRARY_PATH={shlex.quote(":".join(lib_dirs))}:"${{LD_LIBRARY_PATH:-}}"\n'
+                + f'exec {shlex.quote(str(bin_path))} "$@"\n',
                 encoding="utf-8",
             )
             os.chmod(wrapper_path, 0o755)

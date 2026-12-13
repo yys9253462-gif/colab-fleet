@@ -32,6 +32,7 @@ interface RawToolCallDelta {
 interface RawChatChunk {
   error?: string | { message?: string; detail?: string; type?: string };
   choices?: Array<{
+    finish_reason?: string | null;
     delta?: {
       content?: string;
       reasoning_content?: string;
@@ -48,6 +49,7 @@ interface RawChatChunk {
 }
 
 interface ThinkStreamState {
+  finishReceived?: boolean;
   insideThink: boolean;
   pending: string;
   thinkStartedAt: number;
@@ -215,6 +217,7 @@ function processSseLine(
   if (errMsg) {
     throw new Error(errMsg);
   }
+  if (chunk.choices?.[0]?.finish_reason?.trim()) state.finishReceived = true;
   const delta = chunk.choices?.[0]?.delta;
   const rDelta = delta?.reasoning_content || delta?.reasoning || "";
   if (rDelta) {
@@ -284,7 +287,8 @@ export async function readChatReply(
           }
         }
       }
-      if (!finished) throw new Error("流式回复提前结束。请重试。");
+      if (finished) void reader.cancel().catch(() => {});
+      if (!finished && !thinkState.finishReceived) throw new Error("流式回复提前结束。请重试。");
       flushThinkStream(assistantMsg, started, thinkState);
       onProgress();
     }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,14 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/workbench"
 )
 
+type interruptedSaveExecutor struct {
+	workbench.NodeExecutor
+	run func(context.Context, string, io.Reader) (workbench.ExecOutput, error)
+}
+
+func (e interruptedSaveExecutor) ExecPythonInput(ctx context.Context, _ workbench.NodeTarget, code string, in io.Reader, _ time.Duration) (workbench.ExecOutput, error) {
+	return e.run(ctx, code, in)
+}
 func TestWorkbenchInterruptedSavePreservesPreviousContent(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -54,24 +63,23 @@ def inject(opener):
     return open_file
 builtins.open = inject(builtins.open)
 io.open = inject(io.open)
-exec(compile(sys.stdin.read(), "workbench_save.py", "exec"))
 `
 	root := t.TempDir()
 	failMode := "wb"
-	executor := workbench.NodeExecutorFunc(func(ctx context.Context, _ workbench.NodeTarget, _ string, code string, _ time.Duration) (workbench.ExecOutput, error) {
-		args := []string{"-X", "utf8", "-"}
+	executor := interruptedSaveExecutor{run: func(ctx context.Context, code string, in io.Reader) (workbench.ExecOutput, error) {
+		args := []string{"-I", "-X", "utf8", "-c", code}
 		if failMode != "" {
-			args = []string{"-X", "utf8", "-c", partialWrite, failMode}
+			args = []string{"-I", "-X", "utf8", "-c", partialWrite + code, failMode}
 		}
 		cmd := exec.CommandContext(ctx, python, args...)
 		cmd.Dir = root
-		cmd.Stdin = strings.NewReader(code)
+		cmd.Stdin = in
 		out, runErr := cmd.CombinedOutput()
 		if runErr != nil {
 			return workbench.ExecOutput{Stderr: string(out), ExitCode: 1}, runErr
 		}
 		return workbench.ExecOutput{Stdout: string(out)}, nil
-	})
+	}}
 	store, _, _, router, token := setupWorkbenchTest(t, core.ModeLive, executor)
 	if _, err := store.SQL.Exec("UPDATE pool_nodes SET source_type='ssh' WHERE id='node-wb-run'"); err != nil {
 		t.Fatal(err)

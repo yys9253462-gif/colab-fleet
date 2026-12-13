@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { triggerBlobDownload } from "@/shared/utils/download";
 import { computed, ref } from "vue";
 import { Download, FileUp, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
@@ -22,11 +23,8 @@ async function save() {
   try {
     const start = nodeStartInfo(props.node, Date.now());
     const snapshot = await exportSnapshot(props.node, props.models, start.exact ? start.at : null, props.observedAt);
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([JSON.stringify(snapshot)], { type: "application/json" }));
-    link.download = "显卡快照-" + snapshot.capturedAt + ".json";
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    triggerBlobDownload(new Blob([JSON.stringify(snapshot)], { type: "application/json" }),
+      "显卡快照-" + snapshot.capturedAt + ".json", 10000);
   } catch (err) {
     ui.notify("error", "快照导出失败", err instanceof Error ? err.message : "");
   }

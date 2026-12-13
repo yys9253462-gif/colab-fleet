@@ -114,7 +114,7 @@ func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, e
 	cmd.Env = []string{"HOME=" + p.home, "USERPROFILE=" + p.home,
 		"XDG_CONFIG_HOME=" + filepath.Join(p.home, ".config"), "XDG_DATA_HOME=" + data,
 		"XDG_CACHE_HOME=" + filepath.Join(p.home, ".cache"), "LOCALAPPDATA=" + data, "APPDATA=" + data,
-		"COLAB_CLI_NO_BROWSER=1", "PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "NO_COLOR=1",
+		"COLAB_CLI_NO_BROWSER=1", "PYTHONUNBUFFERED=1", "PYTHONUTF8=1", "PYTHONNOUSERSITE=1", "PYTHONSAFEPATH=1", "NO_COLOR=1",
 		"COLAB_CLI_ASSIGN_RETRIES=0", "COLAB_CLI_RETRY_BACKOFF=0",
 		fmt.Sprintf("COLAB_CLI_REQUEST_TIMEOUT=%d", cliRequestTimeoutSeconds()),
 		"PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring"}

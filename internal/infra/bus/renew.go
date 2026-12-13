@@ -58,18 +58,15 @@ func startRenewal(ttl, maxHold time.Duration, extend func() bool) (stop func()) 
 // TryLockRenewing 进程内锁的自动续租版本。
 func (b *MemoryBus) TryLockRenewing(ctx context.Context, key string, ttl, maxHold time.Duration) (func(), bool, error) {
 	key = strings.TrimSpace(key) // 与 TryLock 内部存储键一致
-	release, ok, err := b.TryLock(ctx, key, ttl)
+	release, token, ok, err := b.acquire(key, ttl)
 	if err != nil || !ok {
 		return release, ok, err
 	}
-	b.lockMu.Lock()
-	token := b.locks[key].token
-	b.lockMu.Unlock()
 	stop := startRenewal(ttl, maxHold, func() bool {
 		b.lockMu.Lock()
 		defer b.lockMu.Unlock()
 		cur, exists := b.locks[key]
-		if !exists || cur.token != token {
+		if !exists || cur.token != token || !cur.expiresAt.After(time.Now()) {
 			return false
 		}
 		cur.expiresAt = time.Now().Add(ttl)

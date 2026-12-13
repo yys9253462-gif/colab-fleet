@@ -76,6 +76,7 @@ type TableReport struct {
 	Table              string `json:"table"`
 	SourcePresent      bool   `json:"source_present"`
 	SourceRows         int    `json:"source_rows"`
+	PreservedRows      int    `json:"preserved_rows,omitempty"`
 	MigratedRows       int    `json:"migrated_rows"`
 	SecretsReencrypted int    `json:"secrets_reencrypted"`
 }
@@ -198,7 +199,7 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 
 	report.IntegrityOK = true
 	for _, tr := range report.Tables {
-		if tr.SourcePresent && tr.SourceRows != tr.MigratedRows {
+		if tr.SourcePresent && tr.SourceRows != tr.MigratedRows+tr.PreservedRows {
 			report.IntegrityOK = false
 			break
 		}
@@ -369,15 +370,38 @@ func migrateTable(
 					recoveredTokens++
 				}
 				if mergedCred != "" && mergedCred != anyToString(vals[credIdx]) {
+					if strings.TrimSpace(anyToString(vals[credIdx])) == "" {
+						tr.SecretsReencrypted++
+					}
 					vals[credIdx] = mergedCred
-					tr.SecretsReencrypted++
 				}
 			}
 		}
 
 		if !dryRun && dstTx != nil {
-			if _, execErr := dstTx.ExecContext(ctx, insertSQL, vals...); execErr != nil {
+			result, execErr := dstTx.ExecContext(ctx, insertSQL, vals...)
+			if execErr != nil {
 				return tr, recoveredTokens, recoveredVaults, execErr
+			}
+			affected, countErr := result.RowsAffected()
+			if countErr != nil {
+				return tr, recoveredTokens, recoveredVaults, countErr
+			}
+			if affected == 0 {
+				// 对已有主键或受保护的内置配方，确实保留了目标行才计作跳过。
+				if index, ok := colIndex[primaryKey]; ok {
+					var found int
+					query := "SELECT 1 FROM " + table + " WHERE " + primaryKey + " = ?"
+					if table == "recipes" && len(updates) > 0 {
+						query += " AND builtin=1"
+					}
+					if checkErr := dstTx.QueryRowContext(ctx, query, vals[index]).Scan(&found); checkErr == nil && (table == "recipes" || len(updates) == 0) {
+						tr.PreservedRows++
+					} else if checkErr != nil && !errors.Is(checkErr, sql.ErrNoRows) {
+						return tr, recoveredTokens, recoveredVaults, checkErr
+					}
+				}
+				continue
 			}
 		}
 		tr.MigratedRows++
@@ -389,8 +413,8 @@ func recoverAccountExternalCredentials(
 	srcDir, accID, currentV2Cipher string,
 	srcVault, dstVault *core.Vault,
 ) (updatedV2Cipher string, fromVault bool, fromKeyring bool, err error) {
-	if accID == "" {
-		return currentV2Cipher, false, false, nil
+	if accID == "" || sanitizeIdent(accID) == "" {
+		return "", false, false, errors.New("迁移账号标识不能映射为有效的配置目录")
 	}
 	merged := make(map[string]any)
 	// 原凭据非 JSON 对象时不能静默丢弃：能解密则原文保留到保留键；都解不开时，若确有外部凭据要合并则中止，避免覆盖原凭据。

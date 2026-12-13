@@ -40,6 +40,14 @@ func RecoverAdminPassword(ctx context.Context, store *db.Store, password string)
 		}
 		defer tx.Rollback()
 
+		if store.Dialect == db.DialectPostgres {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM control_login_limits"); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, "DELETE FROM control_stream_tickets"); err != nil {
+				return err
+			}
+		}
 		now := core.UTCNowISO()
 		res, err := tx.ExecContext(ctx, `UPDATE admin_auth SET password_hash=?,password_salt=?,
 			using_default_password=0,updated_at=? WHERE id=1`, hash, salt, now)

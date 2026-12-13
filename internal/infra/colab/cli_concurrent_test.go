@@ -46,6 +46,8 @@ func runParallelCLIFixture(dir, path, name, accel string) int {
 		ep = "existing-endpoint"
 	case "parallel-foreign":
 		name = "sibling"
+	case "parallel-unattributed":
+		name = "?"
 	}
 	// 模拟已写入官方本地存储但云上清单尚未可见的成功响应。
 	if name == "parallel-wait-direct" || name == "parallel-reused" {
@@ -202,6 +204,35 @@ func TestConcurrentCLINewHonorsDeadline(t *testing.T) {
 	s, err := p.AllocateConcurrentWithReceipt(ctx, "parallel-deadline", "G4", false, nil, &rec)
 	if s != nil || !rec.Started || !errors.Is(err, ErrRuntimeCleanupUnconfirmed) || time.Since(start) > 7*time.Second {
 		t.Fatalf("超过原截止时间或丢失待核对标记：%v %v %+v", s, err, rec)
+	}
+}
+
+func TestConcurrentCLISignalsNewUnattributedEndpoint(t *testing.T) {
+	p := fixtureCLIProfile(t)
+	s, err := p.AllocateConcurrentWithReceipt(t.Context(), "parallel-unattributed", "T4", false, nil, nil)
+	if s != nil || !errors.Is(err, ErrRuntimeCleanupUnconfirmed) || !strings.Contains(err.Error(), "无法归属") {
+		t.Fatalf("未明确提示新增无归属实例：%v", err)
+	}
+}
+
+func TestConcurrentCancelledCLIHasReceiptGraceLimit(t *testing.T) {
+	p := fixtureCLIProfile(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.AllocateConcurrentWithReceipt(ctx, "parallel-deadline", "G4", false, nil, nil)
+		done <- err
+	}()
+	awaitSignal(t, func() bool { _, err := os.Stat(filepath.Join(p.home, "parallel-deadline.started")); return err == nil })
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrRuntimeCleanupUnconfirmed) {
+			t.Fatalf("未回执结果不明：%v", err)
+		}
+	case <-time.After(7 * time.Second):
+		t.Fatal("取消后仍一直等待慢请求")
 	}
 }
 

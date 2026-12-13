@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { maskAccountAlias } from "@/shared/utils/format";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 账户余额、计费、消耗与运行资源共用当前工作区的查询快照。
 import { computed, ref } from "vue";
@@ -101,6 +102,12 @@ const scanOrphansMutation = useMutation({
   }
 });
 
+const summaryError = computed(() => {
+  const errors = [accountsQuery, nodesQuery, ledgerQuery, deploymentsQuery]
+    .map((query, index) => query.isError.value ? ["账号", "显卡池", "账本", "部署"][index] : "")
+    .filter(Boolean);
+  return errors.length ? errors.join("、") + "数据未能加载，请重试" : "";
+});
 const isRefreshing = computed(
   () =>
     accountsQuery.isFetching.value ||
@@ -432,9 +439,9 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
 <template>
   <div class="dashboard">
     <QueryErrorBanner
-      v-if="accountsQuery.isError.value && !accountsQuery.data.value"
+      v-if="summaryError"
       title="总览算力数据加载失败"
-      :message="accountsQuery.error.value instanceof Error ? accountsQuery.error.value.message : undefined"
+      :message="summaryError"
       :retrying="isRefreshing"
       @retry="void refreshAll()"
     />
@@ -729,7 +736,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           <div class="node-heading">
             <GpuIllustration class="node-art" :source="node.source_type" :inactive="false" />
             <div class="node-identity">
-              <h3 :title="node.name">{{ node.name }}</h3>
+              <h3 :title="maskAccountAlias(node.name, ui.privacyMask)">{{ maskAccountAlias(node.name, ui.privacyMask) }}</h3>
               <StatusBadge
                 :label="nodeStatusMeta(node.status).label"
                 :tone="nodeStatusMeta(node.status).tone"

@@ -345,7 +345,7 @@ function handleSubmit(): void {
     </form>
 
     <template #footer>
-      <button
+      <button :disabled="saveMutation.isPending.value"
         type="button"
         class="nexus-btn-secondary flex-1 px-4 py-2 sm:flex-none"
         @click="emit('update:open', false)"

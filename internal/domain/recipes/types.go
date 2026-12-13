@@ -24,13 +24,16 @@ type RemoteExecutor interface {
 
 // VRAMMatrixRequest 定义六档显卡显存与 195GB 磁盘防爆核算输入参数（全字段可选并由服务层按 recipe_id 或默认值兜底）。
 type VRAMMatrixRequest struct {
-	RecipeID        string  `json:"recipe_id,omitempty" doc:"可选模型配方编号，传入时自动回填对应参数量、量化精度与磁盘需求"`
-	ModelParamsB    float64 `json:"model_params_b,omitempty" doc:"模型参数量（单位：十亿；未传时按配方回填或默认 14）"`
-	Quantization    string  `json:"quantization,omitempty" doc:"量化精度（fp16/bf16/fp8/int8/int4/gguf_q4；未传时按配方回填或默认 int8）"`
-	ContextLength   int     `json:"context_length,omitempty" doc:"最大上下文长度（未传时按配方回填或默认 8192）"`
-	BatchSize       int     `json:"batch_size,omitempty" default:"1" doc:"并发批次大小"`
-	ExtraOverheadGB float64 `json:"extra_overhead_gb,omitempty" default:"2" doc:"额外运行时显存开销（GB）"`
-	EstimatedDiskGB float64 `json:"estimated_disk_gb,omitempty" doc:"预计模型权重磁盘占用 GB（未传时按配方回填或默认 35）"`
+	ModelID                 string  `json:"model_id,omitempty" doc:"本次部署实际使用的模型仓库"`
+	IncludeNodeCapacity     bool    `json:"include_node_capacity,omitempty" doc:"附带当前模式在线节点容量"`
+	ReconfigureDeploymentID string  `json:"reconfigure_deployment_id,omitempty" doc:"原地重配的部署编号，用于核算可回收显存"`
+	RecipeID                string  `json:"recipe_id,omitempty" doc:"可选模型配方编号，传入时自动回填对应参数量、量化精度与磁盘需求"`
+	ModelParamsB            float64 `json:"model_params_b,omitempty" doc:"模型参数量（单位：十亿；未传时按配方回填或默认 14）"`
+	Quantization            string  `json:"quantization,omitempty" doc:"量化精度（fp16/bf16/fp8/int8/int4/gguf_q4；未传时按配方回填或默认 int8）"`
+	ContextLength           int     `json:"context_length,omitempty" doc:"最大上下文长度（未传时按配方回填或默认 8192）"`
+	BatchSize               int     `json:"batch_size,omitempty" default:"1" doc:"并发批次大小"`
+	ExtraOverheadGB         float64 `json:"extra_overhead_gb" required:"false" doc:"额外运行时显存开销（GB）"`
+	EstimatedDiskGB         float64 `json:"estimated_disk_gb,omitempty" doc:"预计模型权重磁盘占用 GB（未传时按配方回填或默认 35）"`
 }
 
 // VRAMBreakdown 描述显存需求的分项明细。
@@ -56,6 +59,8 @@ type GPUTierEvaluation struct {
 
 // VRAMMatrixResponse 返回六档显卡显存与磁盘防爆核算完整报告。
 type VRAMMatrixResponse struct {
+	NodeCapacities   []VRAMNodeCapacity  `json:"node_capacities,omitempty"`
+	EstimateBasis    string              `json:"estimate_basis" doc:"预估依据：architecture 模型结构、recipe_baseline 配方基线、generic 通用估算"`
 	Input            VRAMMatrixRequest   `json:"input"`
 	RequiredVRAMGB   float64             `json:"required_vram_gb"`
 	Breakdown        VRAMBreakdown       `json:"breakdown"`
@@ -70,6 +75,7 @@ type VRAMMatrixResponse struct {
 
 // RecipeOut 表示对外返回的模型配方完整详情。
 type RecipeOut struct {
+	DefaultVRAMGB   float64          `json:"default_vram_gb,omitempty" doc:"按配方默认参数估算的显存，单位 GiB"`
 	ID              string           `json:"id"`
 	Name            string           `json:"name"`
 	Category        string           `json:"category"`
@@ -150,19 +156,19 @@ type HubImportRequest struct {
 
 // RecipePatchRequest 表示自定义配方的安全局部编辑请求体。
 type RecipePatchRequest struct {
-	Name            *string  `json:"name,omitempty"`
-	Description     *string  `json:"description,omitempty"`
-	Category        *string  `json:"category,omitempty"`
-	DefaultGPU      *string  `json:"default_gpu,omitempty"`
-	RecommendedGPU  *string  `json:"recommended_gpu,omitempty"`
-	EstimatedVRAMGB *float64 `json:"estimated_vram_gb,omitempty"`
-	EstimatedDiskGB *float64 `json:"estimated_disk_gb,omitempty"`
-	ModelRepo       *string  `json:"model_repo,omitempty"`
-	LicenseName     *string  `json:"license_name,omitempty"`
-	ParamsB         *float64 `json:"params_b,omitempty"`
-	DefaultQuant    *string  `json:"default_quant,omitempty"`
-	ReleaseLabel    *string  `json:"release_label,omitempty"`
-	SourceURL       *string  `json:"source_url,omitempty"`
+	Name            *string        `json:"name,omitempty"`
+	Description     *string        `json:"description,omitempty"`
+	Category        *string        `json:"category,omitempty"`
+	DefaultGPU      *string        `json:"default_gpu,omitempty"`
+	RecommendedGPU  *string        `json:"recommended_gpu,omitempty"`
+	EstimatedVRAMGB *float64       `json:"estimated_vram_gb,omitempty"`
+	EstimatedDiskGB *float64       `json:"estimated_disk_gb,omitempty"`
+	ModelRepo       *string        `json:"model_repo,omitempty"`
+	LicenseName     *string        `json:"license_name,omitempty"`
+	ParamsB         *float64       `json:"params_b,omitempty"`
+	DefaultQuant    *string        `json:"default_quant,omitempty"`
+	ReleaseLabel    *string        `json:"release_label,omitempty"`
+	SourceURL       *string        `json:"source_url,omitempty"`
 	StartCommand    *string        `json:"start_command,omitempty"`
 	ServicePort     *int           `json:"service_port,omitempty"`
 	DefaultPort     *int           `json:"default_port,omitempty"`

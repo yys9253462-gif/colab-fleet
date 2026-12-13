@@ -47,12 +47,17 @@ def verify(browser):
         same(tmp / "schema.generated.ts", API / "schema.generated.ts")
         run("前端单元测试", "node", "--test", *sorted((WEB / "tests").glob("*.test.js")), cwd=WEB)
         run("发行校验器测试", sys.executable, "-I", "-B", "scripts/test-verify-release.py")
+        run("发行与安装边界测试", sys.executable, "-I", "-B", "scripts/test-packaging-guards.py")
+        if os.name == "nt":
+            for script in ("lifecycle", "reuse", "install", "bootstrap", "window"):
+                run(f"Windows 离线安装 {script}", "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-STA", "-ExecutionPolicy", "RemoteSigned", "-File", f"deploy/windows/test-wsl2-{script}.ps1")
         run("Go 静态检查", "go", "vet", "-tags", TAGS, "./...")
         run("Go 全量测试", "go", "test", "-count=1", "-tags", TAGS, "./...")
         if browser:
             binary = tmp / ("panel.exe" if os.name == "nt" else "panel")
             run("编译演练面板", "go", "build", "-trimpath", "-tags", TAGS, "-o", binary, "./cmd/colab-nexus")
-            for script in ("query_scope", "layout_and_gateway", "session_tab_sync", "account_transfer"):
+            for script in ("query_scope", "layout_and_gateway", "session_tab_sync", "account_transfer", "background_resume"):
                 run(f"浏览器 {script}", sys.executable, "-B", "-X", "utf8", WEB / "tests" / (script + ".py"), binary, "-v")
     if (ROOT / ".git").exists():
         run("未暂存改动检查", "git", "diff", "--check")

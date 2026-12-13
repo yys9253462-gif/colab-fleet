@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
+import { nvfp4Unavailable } from "./vramEstimate";
 // 模型一键部署向导弹窗（空闲够显存卡精准锁定、大卡同卡混部 vs 替换旧模型双选、可视化分段显存进度条与 10 档上下文选择）
 import { computed, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
 import {
   AlertTriangle,
   ArrowRight,
@@ -23,12 +24,11 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
+import { useVramMatrix, describeEstimate } from "./useVramMatrix";
 import DeploySuccessView from "./DeploySuccessView.vue";
 import {
   CONTEXT_PRESETS,
-  estimateDynamicVramGb,
-  QWEN4_NATIVE_KV,
-  supportsQwen4NativeKvGpu,
+  VRAM_SAFE_FRACTION,
   formatQuantLabel,
   matchesContextPreset
 } from "./vramEstimate";
@@ -129,101 +129,78 @@ const otherParams = computed(() =>
   )
 );
 
-const selectedQuant = computed(() =>
-  quantParam.value ? String(formParams[quantParam.value.key] || "") : props.recipe?.default_quant
-);
-const nativeKv = computed(() => selectedQuant.value === QWEN4_NATIVE_KV);
-const dynamicVramGb = computed(() => {
-  if (!props.recipe) return 0;
-  const ctxVal = contextParam.value ? Number(formParams[contextParam.value.key]) : 0;
-  const defCtx = contextParam.value ? Number(contextParam.value.default) : 0;
-  return estimateDynamicVramGb(props.recipe, selectedQuant.value, ctxVal, defCtx);
+const estimateRequest = computed(() => {
+  const recipe = props.recipe;
+  if (!props.open || !recipe || deployResult.value) return null;
+  return {
+    recipe_id: recipe.id,
+    model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
+    quantization: quantParam.value ? String(formParams[quantParam.value.key] || "") || undefined : undefined,
+    context_length: contextParam.value ? Number(formParams[contextParam.value.key]) || undefined : undefined,
+    include_node_capacity: true
+  };
 });
+const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
+const dynamicVramGb = computed(() => estimate.value?.required_vram_gb ?? 0);
+const capacityById = computed(() => new Map((estimate.value?.node_capacities ?? []).map(c => [c.node_id, c])));
 
-function needsOccupancyCheck(node: PoolNodeOut) {
-  return isDiscoveredCloud(node) && !activeModelByNode.value.has(node.id);
+function fitsWithExisting(nodeId: string): boolean {
+  const cap = capacityById.value.get(nodeId);
+  return Boolean(cap && cap.total_vram_gb > 0 &&
+    cap.occupied_vram_gb + dynamicVramGb.value <= cap.total_vram_gb * VRAM_SAFE_FRACTION);
 }
 
-// 未核实的卡只供手动选择，其余按显存需求、空闲状态和容量排序。
-const onlineNodes = computed(() => {
-  const est = dynamicVramGb.value || props.recipe?.estimated_vram_gb || 0;
-  return props.nodes
-    .filter((n) => n.status === "running" || n.status === "warm")
-    .slice()
-    .sort((a, b) => {
-      const unknown = Number(needsOccupancyCheck(a)) - Number(needsOccupancyCheck(b));
-      if (unknown) return unknown;
-      const fa = a.vram_total_gb * 0.92 >= est ? 0 : 1;
-      const fb = b.vram_total_gb * 0.92 >= est ? 0 : 1;
-      if (fa !== fb) return fa - fb;
-      const ba = activeModelByNode.value.has(a.id) ? 1 : 0;
-      const bb = activeModelByNode.value.has(b.id) ? 1 : 0;
-      if (ba !== bb) return ba - bb;
-      return b.vram_total_gb - a.vram_total_gb;
-    });
-});
+function needsOccupancyCheck(node: PoolNodeOut) {
+  return isDiscoveredCloud(node) && !capacityById.value.get(node.id)?.active_deployments &&
+    !activeModelByNode.value.has(node.id);
+}
 
-const chosenNode = computed(() => onlineNodes.value.find((n) => n.id === selectedNodeId.value) ?? null);
-const hardwareMismatch = computed(() => nativeKv.value && !!chosenNode.value && !supportsQwen4NativeKvGpu(chosenNode.value.gpu_type));
+const onlineNodes = computed(() => props.nodes.filter(n => n.status === "running" || n.status === "warm")
+  .sort((a, b) => {
+    const unknown = Number(needsOccupancyCheck(a)) - Number(needsOccupancyCheck(b));
+    if (unknown) return unknown;
+    const fit = Number(fitsWithExisting(b.id)) - Number(fitsWithExisting(a.id));
+    const busy = Number(Boolean(capacityById.value.get(a.id)?.active_deployments)) -
+      Number(Boolean(capacityById.value.get(b.id)?.active_deployments));
+    return fit || busy || b.vram_total_gb - a.vram_total_gb;
+  }));
+
+const chosenNode = computed(() => onlineNodes.value.find(n => n.id === selectedNodeId.value) ?? null);
+const capacity = computed(() => chosenNode.value && capacityById.value.get(chosenNode.value.id));
 const chosenNodeBusyModel = computed(() =>
-  chosenNode.value ? activeModelByNode.value.get(chosenNode.value.id) || "" : ""
+  capacity.value?.active_deployments ? activeModelByNode.value.get(selectedNodeId.value) || `${capacity.value.active_deployments} 个已有部署` : ""
 );
-
-// 严格仅返回「空闲且显存确实装得下当前模型」的推荐卡，彻底根治误选 24G 小卡跑 64G 模型
-const idleFitNode = computed(() => {
-  const est = dynamicVramGb.value || props.recipe?.estimated_vram_gb || 0;
-  return (
-    onlineNodes.value.find((n) => !activeModelByNode.value.has(n.id) && !needsOccupancyCheck(n) && n.vram_total_gb * 0.92 >= est &&
-      (!nativeKv.value || supportsQwen4NativeKvGpu(n.gpu_type))) ||
-    null
-  );
-});
-
-const chosenOccupiedVramGb = computed(() => {
-  if (!chosenNode.value || !chosenNodeBusyModel.value) return 0;
-  return Math.max(0, Number(chosenNode.value.vram_used_gb) || 0);
-});
-
-// 判断所选忙碌卡是否具备同卡混部余量（已占显存 + 新模型显存 <= 92% 安全红线）
-const canCoexistOnBusyNode = computed(() => {
-  if (!chosenNode.value || !chosenNodeBusyModel.value) return false;
-  const total = Math.max(1, chosenNode.value.vram_total_gb);
-  return chosenOccupiedVramGb.value + dynamicVramGb.value <= total * 0.92;
-});
-
-// 当前生效估算占用（混部时叠加已有占用，替换或空闲时仅算新模型）
-const effectiveOccupiedGb = computed(() =>
-  chosenNodeBusyModel.value && busyStrategy.value === "coexist" ? chosenOccupiedVramGb.value : 0
-);
-
-const effectiveTotalNeededGb = computed(() =>
-  Number((effectiveOccupiedGb.value + dynamicVramGb.value).toFixed(1))
-);
+const idleFitNode = computed(() => onlineNodes.value.find(n =>
+  !capacityById.value.get(n.id)?.active_deployments && !activeModelByNode.value.has(n.id) &&
+  !needsOccupancyCheck(n) && fitsWithExisting(n.id)
+));
+const canCoexistOnBusyNode = computed(() => fitsWithExisting(selectedNodeId.value));
+const effectiveOccupiedGb = computed(() => chosenNodeBusyModel.value && busyStrategy.value === "replace"
+  ? capacity.value?.replace_occupied_vram_gb ?? 0 : capacity.value?.occupied_vram_gb ?? 0);
+const effectiveTotalNeededGb = computed(() => effectiveOccupiedGb.value + dynamicVramGb.value);
 
 const vramSegments = computed(() => {
-  const total = Math.max(1, chosenNode.value?.vram_total_gb || 1);
+  const total = capacity.value?.total_vram_gb || 1;
   const existingPct = Math.min(100, (effectiveOccupiedGb.value / total) * 100);
   const newPct = Math.min(Math.max(0, 100 - existingPct), (dynamicVramGb.value / total) * 100);
   return { total, existingPct, newPct, totalPct: Math.min(100, existingPct + newPct) };
 });
 
 const vramStatus = computed(() => {
-  if (!chosenNode.value || !props.recipe) return null;
-  if (hardwareMismatch.value) return { level: "blocked" as const, text: "当前显卡无法运行 NVFP4 缓存档，请选择 G4 或切回 BF16。" };
-  const total = Math.max(1, chosenNode.value.vram_total_gb);
+  if (!capacity.value || capacity.value.total_vram_gb <= 0) return null;
+  const total = capacity.value.total_vram_gb;
   const req = effectiveTotalNeededGb.value;
   const ratio = req / total;
-  const modeNote =
-    chosenNodeBusyModel.value && busyStrategy.value === "coexist"
-      ? `同卡混部共需约 ${req} GB（旧占 ${effectiveOccupiedGb.value.toFixed(1)}G + 本模型 ${dynamicVramGb.value}G）`
-      : `当前配置需约 ${dynamicVramGb.value} GB`;
-  if (ratio > 0.92) {
+  const modeNote = effectiveOccupiedGb.value > 0
+    ? `共需约 ${req.toFixed(2)} GB（已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB + 本模型 ${dynamicVramGb.value} GB）`
+    : `当前配置需约 ${dynamicVramGb.value} GB`;
+  if (req > total * VRAM_SAFE_FRACTION) {
     return {
       level: "blocked" as const,
-      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(1)} GB（安全线 ${(total * 0.92).toFixed(1)} GB）`
+      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(2)} GB（安全线 ${(total * VRAM_SAFE_FRACTION).toFixed(2)} GB）`
     };
   }
-  if (needsOccupancyCheck(chosenNode.value)) {
+  if (chosenNode.value && needsOccupancyCheck(chosenNode.value)) {
     return {
       level: "tight" as const,
       text: `请先核实原面板上的模型和实际显存占用。当前配置预计需要 ${dynamicVramGb.value} GB，其他面板的占用可能未计入。`
@@ -232,29 +209,26 @@ const vramStatus = computed(() => {
   if (ratio > 0.78) {
     return {
       level: "tight" as const,
-      text: `显存紧凑可用：${modeNote} / 共 ${total.toFixed(1)} GB（余 ${(total - req).toFixed(1)} GB）`
+      text: `显存紧凑可用：${modeNote} / 共 ${total.toFixed(2)} GB（余 ${(total - req).toFixed(1)} GB）`
     };
   }
   return {
     level: "safe" as const,
-    text: `显存绿灯通过：${modeNote}，所选显卡 ${total.toFixed(1)} GB 可稳跑（余 ${(total - req).toFixed(0)} GB）`
+    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(total * VRAM_SAFE_FRACTION - req).toFixed(1)} GB`
   };
 });
 
-const blockedByVram = computed(() => hardwareMismatch.value || (vramStatus.value?.level === "blocked" && !forceOverride.value));
+const hardwareBlocked = computed(() => Boolean(chosenNode.value) && nvfp4Unavailable(estimateRequest.value?.quantization, chosenNode.value?.gpu_type));
+const blockedByVram = computed(() => hardwareBlocked.value || vramStatus.value?.level === "blocked" && !forceOverride.value);
 const needsReplaceConfirm = computed(
   () => Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "replace" && !confirmReplaceBusy.value
 );
 
-// 切换节点或显存变化时，智能同步忙碌卡策略（能混部默认推荐混部，余量不够切至替换）
-watch(
-  [selectedNodeId, canCoexistOnBusyNode],
-  () => {
-    confirmReplaceBusy.value = false;
-    if (!chosenNodeBusyModel.value) return;
-    busyStrategy.value = canCoexistOnBusyNode.value ? "coexist" : "replace";
-  }
-);
+watch([selectedNodeId, estimate], () => {
+  confirmReplaceBusy.value = false;
+  forceOverride.value = false;
+  if (capacity.value) busyStrategy.value = canCoexistOnBusyNode.value ? "coexist" : "replace";
+});
 
 function chooseNode(id: string) {
   hasExplicitTarget = true;
@@ -262,17 +236,17 @@ function chooseNode(id: string) {
   selectedNodeId.value = id;
 }
 
-watch(onlineNodes, (nodes, previousNodes) => {
+watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
   if (!props.open || deployResult.value || chosenNode.value) return;
   if (hasExplicitTarget) {
     const id = selectedNodeId.value;
-    if (id && (props.nodes.length || previousNodes.some(node => node.id === id))) {
+    if (id && (props.nodes.length || previousNodes.some(n => n.id === id) || (budget && !capacityById.value.has(id)))) {
       selectedNodeId.value = "";
       mustReselectNode.value = true;
     }
     return;
   }
-  selectedNodeId.value = (idleFitNode.value || nodes.find(n => !needsOccupancyCheck(n)))?.id || "";
+  if (budget) selectedNodeId.value = (idleFitNode.value || nodes.find(n => !needsOccupancyCheck(n)))?.id || "";
 });
 
 watch(
@@ -288,13 +262,9 @@ watch(
     for (const p of extractedParams.value) {
       if (p.default !== undefined && p.default !== null) formParams[p.key] = p.default;
     }
-    selectedNodeId.value = props.preferredNodeId || (idleFitNode.value || onlineNodes.value.find(n => !needsOccupancyCheck(n)))?.id || "";
-    hasExplicitTarget = Boolean(props.preferredNodeId);
-    mustReselectNode.value = hasExplicitTarget && props.nodes.length > 0 && !chosenNode.value;
-    if (mustReselectNode.value) selectedNodeId.value = "";
-    if (chosenNodeBusyModel.value) {
-      busyStrategy.value = canCoexistOnBusyNode.value ? "coexist" : "replace";
-    }
+    selectedNodeId.value = props.preferredNodeId || "";
+    hasExplicitTarget = Boolean(selectedNodeId.value);
+    mustReselectNode.value = false;
   },
   { immediate: true }
 );
@@ -307,13 +277,15 @@ const chosenNodeDiskBudget = computed(() =>
 
 function formatNodeOption(n: PoolNodeOut): string {
   const srcTag = nodeSourcePrefix(n);
+  const cap = capacityById.value.get(n.id);
   const busy = activeModelByNode.value.get(n.id);
-  const statusTag = needsOccupancyCheck(n) ? "[占用待核实]" : busy ? `[忙·${busy.slice(0, 12)}]` : "[空闲]";
-  return `${srcTag}${statusTag} ${n.name} (${n.vram_total_gb.toFixed(0)}G)`;
+  const statusTag = needsOccupancyCheck(n) ? "[占用待核实]"
+    : !cap ? "" : cap.active_deployments || busy ? `[忙·${busy?.slice(0, 12) || `${cap.active_deployments} 个部署`}]` : "[空闲]";
+  return `${srcTag}${statusTag} ${n.name} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
 }
 
 async function handleSubmit(): Promise<void> {
-  if (!props.recipe || !chosenNode.value || deploying.value || blockedByVram.value) return;
+  if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value) return;
   if (needsReplaceConfirm.value) {
     deployError.value = "请先勾选下方替换确认，或切换为「同卡混部」/「改用空闲显卡」";
     return;
@@ -359,10 +331,10 @@ function goPlayground(): void {
 }
 
 function goRacer(): void {
-  if (props.recipe) {
-    const targetVram = Math.ceil(dynamicVramGb.value || props.recipe.estimated_vram_gb);
+  if (props.recipe && estimate.value) {
+    const targetVram = Math.ceil(dynamicVramGb.value);
     draftStore.setRacerDraft({
-      gpuTiers: nativeKv.value ? ["G4-Blackwell-96GB"] :
+      gpuTiers:
         targetVram > 40
           ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
           : [props.recipe.default_gpu || "G4-Blackwell-96GB"],
@@ -383,7 +355,7 @@ function goRacer(): void {
       deployResult
         ? `承载节点：${deployResult.node_name}（${nodeSourceShortLabel(chosenNode)}）· 网关三件套已自动签发`
         : recipe
-        ? `预估显存 ${dynamicVramGb} GB · 预计磁盘 ${recipe.estimated_disk_gb} GB · 建议 ${recipe.default_gpu}`
+        ? `${estimate ? `${describeEstimate(estimate)} ${dynamicVramGb} GB · ` : ''}预计磁盘 ${recipe.estimated_disk_gb} GB · 建议 ${recipe.default_gpu}`
         : ''
     "
     size="lg"
@@ -401,12 +373,18 @@ function goRacer(): void {
       v-if="deployResult"
       :deployment="deployResult"
       :host-node="chosenNode"
+      @close="emit('update:open', false)"
       @go-deployments="emit('update:open', false); void router.push('/deployments')"
       @go-playground="goPlayground"
       @retry-deploy="() => { deployResult = null; deployError = ''; ui.notify('info', '已返回部署向导，可降低量化档位、勾选替换模式或更换更大显卡后重试'); }"
     />
 
     <div v-else-if="recipe" class="space-y-4 text-xs">
+      <p v-if="loading" role="status" class="text-nexus-muted">正在核算显存…</p>
+      <div v-else-if="estimateError || (chosenNode && !vramStatus)" role="alert" class="flex items-center gap-2 text-amber-700 dark:text-amber-300">
+        {{ estimateError || "未获取到该节点的显存容量" }}
+        <button type="button" class="nexus-btn-secondary" @click="retry">重试</button>
+      </div>
       <div
         v-if="onlineNodes.length === 0"
         class="recipe-sheet deployment-empty space-y-3 rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 text-amber-800 dark:text-amber-200"
@@ -416,7 +394,7 @@ function goRacer(): void {
           当前显卡池暂无在线节点
         </div>
         <p class="leading-relaxed">请先前往多区域抢卡台获取在线显卡，或在<RouterLink to="/gpu-pool" class="font-medium underline">显卡池</RouterLink>纳管自有显卡服务器。</p>
-        <button type="button" class="nexus-btn-primary" @click="goRacer">
+        <button type="button" class="nexus-btn-primary" :disabled="!estimate" @click="goRacer">
           去多区域并发抢卡
           <ArrowRight class="h-3.5 w-3.5" />
         </button>
@@ -436,7 +414,7 @@ function goRacer(): void {
               class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
               @click="chooseNode(idleFitNode.id); confirmReplaceBusy = false"
             >
-              改用空闲大卡（{{ idleFitNode.vram_total_gb.toFixed(0) }}G）→
+              改用空闲大卡（{{ (capacityById.get(idleFitNode.id)?.total_vram_gb ?? idleFitNode.vram_total_gb).toFixed(1) }} GB）→
             </button>
           </div>
 
@@ -460,7 +438,7 @@ function goRacer(): void {
               <span class="text-[10px] text-nexus-muted">
                 {{
                   canCoexistOnBusyNode
-                    ? `剩余显存充裕，可并行运行多款模型互不干扰`
+                    ? `合计预估占用在 92% 安全线以内`
                     : `合并占用超 92% 红线，需选择替换模式`
                 }}
               </span>
@@ -479,7 +457,7 @@ function goRacer(): void {
             >
               <span class="inline-flex items-center gap-1.5 font-semibold">
                 <RefreshCw class="h-3.5 w-3.5 text-amber-500" />
-                替换旧模型（腾出全部显存）
+                替换旧模型（释放其显存）
               </span>
               <span class="text-[10px] text-nexus-muted">自动安全停服同卡旧模型并吊销旧专属密钥</span>
             </button>
@@ -526,7 +504,7 @@ function goRacer(): void {
                 v-if="vramSegments.existingPct > 0"
                 class="h-full bg-slate-500/70 transition-all duration-300"
                 :style="{ width: `${vramSegments.existingPct}%` }"
-                title="同卡原有模型占用显存"
+                title="同卡已有显存占用"
               />
               <div
                 class="h-full transition-all duration-300"
@@ -547,12 +525,13 @@ function goRacer(): void {
               />
             </div>
             <div class="flex items-center justify-between font-mono text-[10px] opacity-85">
-              <span>预计占 {{ vramSegments.totalPct.toFixed(0) }}%（{{ effectiveTotalNeededGb }} / {{ vramSegments.total.toFixed(1) }} GB）</span>
+              <span>预计占 {{ vramSegments.totalPct.toFixed(0) }}%（{{ effectiveTotalNeededGb.toFixed(2) }} / {{ vramSegments.total.toFixed(2) }} GB）</span>
               <span>92% 安全红线</span>
             </div>
           </div>
 
-          <label v-if="vramStatus.level === 'blocked' && !hardwareMismatch" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
+          <p v-if="hardwareBlocked" role="alert">NVFP4 缓存仅适用于 G4 Blackwell，请切换精度或显卡。</p>
+          <label v-else-if="vramStatus.level === 'blocked'" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
             <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
             <span>我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续部署</span>
           </label>
@@ -673,7 +652,7 @@ function goRacer(): void {
           class="space-y-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300"
         >
           <div>{{ deployError }}</div>
-          <label v-if="/显存|磁盘|防爆|上限|force_override/i.test(deployError)" class="flex cursor-pointer items-center gap-2 font-medium">
+          <label v-if="!hardwareBlocked && /显存|磁盘|防爆|上限|force_override/i.test(deployError)" class="flex cursor-pointer items-center gap-2 font-medium">
             <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
             <span>我已知晓爆显存或爆盘风险，强制覆盖安全红线部署</span>
           </label>
@@ -688,7 +667,7 @@ function goRacer(): void {
       <button
         v-if="onlineNodes.length > 0"
         type="button"
-        :disabled="deploying || !chosenNode || blockedByVram || needsReplaceConfirm"
+        :disabled="deploying || !vramStatus || blockedByVram || needsReplaceConfirm"
         class="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-45"
         :class="chosenNodeBusyModel && busyStrategy === 'replace' ? 'bg-amber-600 hover:bg-amber-500' : 'nexus-btn-primary'"
         @click="void handleSubmit()"
@@ -699,8 +678,12 @@ function goRacer(): void {
             ? "正在下发部署..."
             : mustReselectNode
             ? "请重新选择目标显卡"
-            : !chosenNode
+            : estimate && !chosenNode
             ? "请选择目标显卡"
+            : !vramStatus
+            ? (loading ? "正在核算显存…" : "等待显存估算")
+            : hardwareBlocked
+            ? "所选显卡不支持 NVFP4 缓存"
             : blockedByVram
             ? "显存超红线（请换卡或勾选覆盖）"
             : chosenNodeBusyModel && busyStrategy === "replace"

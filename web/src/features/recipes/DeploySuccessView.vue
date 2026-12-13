@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useUiStore } from "@/shared/stores/uiStore";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ArrowRight, RotateCcw } from "lucide-vue-next";
@@ -6,7 +7,7 @@ import { apiFetch, resolveApiUrl } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ClientConnectDrawer from "../deployments/ClientConnectDrawer.vue";
-import { isDeploymentFailure } from "./deployProgress";
+import { isDeploymentFailure, isDeploymentStopped } from "./deployProgress";
 import DeployProgressPanel from "./DeployProgressPanel.vue";
 import { resolveModalityUiMeta } from "./vramEstimate";
 import { deploymentAudioProtocol } from "../playground/audioCapabilities";
@@ -15,6 +16,7 @@ type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type LiveStatus = components["schemas"]["DeploymentLiveStatusResponse"];
 
+const ui = useUiStore();
 const props = withDefaults(
   defineProps<{
     deployment: RecipeDeploymentOut;
@@ -27,6 +29,7 @@ const emit = defineEmits<{
   (e: "go-deployments"): void;
   (e: "go-playground"): void;
   (e: "retry-deploy"): void;
+  (e: "close"): void;
 }>();
 
 const router = useRouter();
@@ -44,6 +47,7 @@ const defaultBaseUrl = computed(() => {
   return "/v1";
 });
 
+const isStopped = computed(() => isDeploymentStopped(props.deployment.status, liveStatus.value?.stage));
 const isFailed = computed(() => isDeploymentFailure(props.deployment.status, liveStatus.value?.stage));
 
 const effectiveProtocol = computed(() =>
@@ -68,7 +72,7 @@ function abortInflightPoll(): void {
 }
 
 async function pollLiveStatus(): Promise<void> {
-  if (stoppedPolling || !props.deployment?.id || polling.value) return;
+  if (stoppedPolling || isStopped.value || !props.deployment?.id || polling.value) return;
   clearPollTimer();
   const mySeq = ++pollSeq;
   const ctrl = new AbortController();
@@ -89,7 +93,7 @@ async function pollLiveStatus(): Promise<void> {
     if (pollAbortCtrl === ctrl) pollAbortCtrl = null;
     if (mySeq === pollSeq) polling.value = false;
   }
-  if (!stoppedPolling && mySeq === pollSeq && !liveStatus.value?.ready && !isFailed.value) {
+  if (!stoppedPolling && mySeq === pollSeq && !liveStatus.value?.ready && !isStopped.value && !isFailed.value) {
     pollTimer = window.setTimeout(() => void pollLiveStatus(), 4500);
   }
 }
@@ -119,10 +123,11 @@ onBeforeUnmount(() => {
 function buildAllBundle(): string {
   const gw = props.deployment.gateway_access;
   if (!gw) return "";
-  return `接口地址：${gw.base_url}\n模型标识：${gw.model_name}\n专属密钥：${gw.api_key || gw.api_key_prefix}`;
+  return `接口地址：${gw.base_url}\n模型标识：${gw.model_name}\n专属密钥：${gw.api_key || "YOUR_API_KEY"}`;
 }
 
 function handleDiagnosisAction(kind: string): void {
+  if (kind === "workbench" || kind === "settings") emit("close");
   if (kind === "workbench") {
     void router.push({
       path: "/workbench",
@@ -155,7 +160,7 @@ function handleDiagnosisAction(kind: string): void {
       <CopyButton
         v-if="deployment.gateway_access"
         :text="buildAllBundle()"
-        label="一键复制三件套"
+        :label="deployment.gateway_access.api_key ? '一键复制三件套' : '复制接入信息（密钥占位）'"
         toast-target="全部接入信息"
         size="xs"
       />
@@ -198,7 +203,7 @@ function handleDiagnosisAction(kind: string): void {
           </div>
         </div>
         <div class="break-all font-mono font-semibold text-nexus-text">
-          {{ deployment.gateway_access.api_key || deployment.gateway_access.api_key_prefix }}
+          {{ ui.privacyMask ? '••••••••' : deployment.gateway_access.api_key || deployment.gateway_access.api_key_prefix }}
         </div>
       </div>
     </div>
@@ -215,7 +220,9 @@ function handleDiagnosisAction(kind: string): void {
       <div class="deploy-next flex flex-wrap items-center justify-between gap-2 pt-1">
         <span class="text-[11px] text-nexus-muted">
           {{
-            isFailed
+            isStopped
+              ? "模型已正常停服。"
+              : isFailed
               ? "可返回向导降低量化档位或切换更大显存显卡后再次部署。"
               : !liveStatus?.ready
               ? "关闭后，可在「在线模型」中点击「查看部署进度」继续查看。"
@@ -240,7 +247,7 @@ function handleDiagnosisAction(kind: string): void {
             查看在线模型
           </button>
           <button
-            v-if="!isFailed"
+            v-if="!isFailed && !isStopped"
             type="button"
             class="nexus-btn-primary py-1.5"
             @click="emit('go-playground')"

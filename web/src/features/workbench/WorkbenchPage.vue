@@ -21,6 +21,7 @@ import {
   Square,
   Terminal
 } from "lucide-vue-next";
+import { isOnline, decodeSnippet } from "./consoleState";
 import { apiFetch } from "@/shared/api/client";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -213,7 +214,7 @@ const codeText = ref<string>("nvidia-smi");
 const latestRecord = ref<ExecutionRecord | null>(null);
 const execElapsedSec = ref(0);
 const outputSectionRef = ref<HTMLElement | null>(null);
-const draftSnippetCommand = ref<{ id: number; command: string } | null>(null);
+const draftSnippetCommand = ref<{ id: number; command: string; language: "bash" | "python" } | null>(null);
 
 let snippetDraftSeq = 0;
 let execAbortCtrl: AbortController | null = null;
@@ -273,7 +274,7 @@ const templatesQuery = useQuery({
 });
 
 const nodes = computed<PoolNodeOut[]>(() => nodesQuery.data.value?.items ?? []);
-const activeNodes = computed(() => nodes.value.filter((n) => n.status === "running" || n.status === "warm"));
+const activeNodes = computed(() => nodes.value.filter((n) => isOnline(n.status)));
 
 const opsTemplates = computed<readonly OpsTemplateItem[]>(() => {
   const remote = templatesQuery.data.value?.items;
@@ -309,7 +310,7 @@ watch(selectedNodeId, (nextId, prevId) => {
 }, { immediate: true });
 
 const selectedNode = computed<PoolNodeOut | null>(() => nodes.value.find((n) => n.id === selectedNodeId.value) ?? null);
-const canExecute = computed(() => Boolean(selectedNode.value && selectedNode.value.status !== "stopped"));
+const canExecute = computed(() => isOnline(selectedNode.value?.status));
 
 function formatNodeDisplay(node: PoolNodeOut): string {
   const name = (node.name || node.id).trim();
@@ -344,6 +345,7 @@ const execMutation = useMutation({
       return await apiFetch<ExecutionRecord>(`/api/workbench/${encodeURIComponent(payload.nodeId)}/exec`, {
         method: "POST",
         body: { code: payload.code, language: payload.language, timeout_seconds: payload.timeout },
+        timeoutMs: (payload.timeout + 15) * 1000,
         signal: execAbortCtrl.signal
       });
     } finally {
@@ -353,7 +355,7 @@ const execMutation = useMutation({
   },
   onSuccess: (rec, vars) => {
     // 若执行期间用户已切走节点，忽略滞后回包防止串台
-    if (vars.nodeId !== selectedNodeId.value) return;
+    if (execAbortedByUser || vars.nodeId !== selectedNodeId.value) return;
     latestRecord.value = rec;
     ui.notify(
       rec.exit_code === 0 ? "success" : "info",
@@ -401,15 +403,7 @@ function saveCurrentAsSnippet(): void {
     return;
   }
   snippetDraftSeq += 1;
-  draftSnippetCommand.value = { id: snippetDraftSeq, command: trimmed };
-}
-
-function detectSnippetLanguage(cmd: string): "bash" | "python" {
-  const lower = cmd.trim().toLowerCase();
-  if (lower.startsWith("import ") || lower.startsWith("from ") || lower.includes("print(")) {
-    return "python";
-  }
-  return "bash";
+  draftSnippetCommand.value = { id: snippetDraftSeq, command: trimmed, language: language.value };
 }
 
 function applyOpsTemplate(tpl: OpsTemplateItem, autoRun: boolean): void {
@@ -425,15 +419,17 @@ function applyOpsTemplate(tpl: OpsTemplateItem, autoRun: boolean): void {
 }
 
 function handleFillSnippet(item: SnippetItem): void {
-  language.value = detectSnippetLanguage(item.command);
-  codeText.value = item.command;
+  const snippet = decodeSnippet(item.command);
+  language.value = snippet.language;
+  codeText.value = snippet.command;
   switchWorkTab("exec");
   ui.notify("info", `已将书签「${item.title}」填入执行框`);
 }
 
 function handleRunSnippet(item: SnippetItem): void {
-  language.value = detectSnippetLanguage(item.command);
-  codeText.value = item.command;
+  const snippet = decodeSnippet(item.command);
+  language.value = snippet.language;
+  codeText.value = snippet.command;
   switchWorkTab("exec");
   runCurrentCode();
 }
@@ -500,7 +496,7 @@ onBeforeUnmount(() => {
         >
           <option v-if="selectedNodeId && !selectedNode" :value="selectedNodeId" disabled>原节点不可用，请重新选择</option>
           <option v-for="node in nodes" :key="node.id" :value="node.id">
-            {{ nodeSourcePrefix(node) }}[{{ node.status === "stopped" ? "已停机" : "在线" }}] {{ formatNodeDisplay(node) }}（{{
+            {{ nodeSourcePrefix(node) }}[{{ isOnline(node.status) ? "在线" : node.status === "stopped" ? "已停机" : "状态待确认" }}] {{ formatNodeDisplay(node) }}（{{
               formatVramPair(node.vram_used_gb, node.vram_total_gb)
             }}）
           </option>

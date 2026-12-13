@@ -646,10 +646,10 @@ onBeforeUnmount(() => {
           </div>
           <div
             class="endpoint-value"
-            :title="resolvedApiKey || deployment.gateway_access?.api_key_prefix || ''"
+            :title="ui.privacyMask ? undefined : resolvedApiKey || deployment.gateway_access?.api_key_prefix || ''"
           >
             {{
-              resolvedApiKey ||
+              ui.privacyMask && (resolvedApiKey || deployment.gateway_access?.api_key_prefix) ? '••••••••' : resolvedApiKey ||
               (deployment.gateway_access?.api_key_prefix
                 ? `${deployment.gateway_access.api_key_prefix}（旧密钥，可重签升级直显）`
                 : active ? "点击「重签」获取密钥" : "暂无可用密钥")

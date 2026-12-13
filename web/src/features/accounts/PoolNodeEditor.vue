@@ -16,15 +16,14 @@ function submit() {
   invalid.value = !name.value.trim();
   if (invalid.value || props.saving) return;
   emit("save", { nodeId: props.node.id, name: name.value.trim(), note: note.value.trim() });
-  emit("close");
 }
 </script>
 
 <template>
   <ModalDialog :open="true" title="编辑节点名称与备注" subtitle="修改显示名称，不影响正在运行的模型。"
-    size="sm" @update:open="(v) => { if (!v) emit('close'); }">
+    :busy="saving" size="sm" @update:open="(v) => { if (!v) emit('close'); }">
     <template #icon><Pencil class="h-4 w-4" /></template>
-    <form class="space-y-4 text-sm" @submit.prevent="submit">
+    <form novalidate class="space-y-4 text-sm" @submit.prevent="submit">
       <div>
         <label for="gpu-label" class="font-semibold text-nexus-text">节点展示名称</label>
         <input id="gpu-label" v-model="name" type="text" required maxlength="64" class="nexus-input mt-2"
@@ -40,7 +39,7 @@ function submit() {
           placeholder="记录承载的模型、到期提醒或网络线路说明" />
       </div>
       <div class="flex flex-wrap justify-end gap-2 border-t border-nexus-border pt-4">
-        <button type="button" class="nexus-btn-secondary max-sm:min-h-11 max-sm:flex-1" @click="emit('close')">取消</button>
+        <button type="button" :disabled="saving" class="nexus-btn-secondary max-sm:min-h-11 max-sm:flex-1" @click="emit('close')">取消</button>
         <button type="submit" :disabled="saving" class="nexus-btn-primary max-sm:min-h-11 max-sm:flex-1">
           <Check class="h-4 w-4" />{{ saving ? "保存中..." : "保存更改" }}
         </button>

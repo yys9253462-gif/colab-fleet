@@ -17,11 +17,14 @@ import (
 
 // pythonCmd 选定节点上的 Python：整理录音用独立的转写环境（首次自动创建），训练与导出用所选模型的部署环境。
 func pythonCmd(sub string, spec ModelSpec) string {
+	if sub == "status" || sub == "cancel" || sub == "cleanup" {
+		return "PY=python3"
+	}
 	if sub == "prep" {
 		return `E=/opt/nexus-envs/nexus-asr; [ -w /opt/nexus-envs ] || E="$HOME/.local/opt/nexus-envs/nexus-asr"; PY="$E/bin/python"
 if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >/dev/null 2>&1
-  uv venv -q --python 3.11 "$E" >/dev/null 2>&1; uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >/tmp/nexus_asr_env.log 2>&1 || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境失败\"}"; tail -c 800 /tmp/nexus_asr_env.log >&2; exit 0; }
+  uv venv -q --python 3.11 "$E" >/dev/null 2>&1; uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >"$call/asr.log" 2>&1 || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0; }
 fi`
 	}
 	return `PY=/opt/nexus-envs/` + spec.Env + `/bin/python; [ -x "$PY" ] || PY="$HOME/.local/opt/nexus-envs/` + spec.Env + `/bin/python"; [ -x "$PY" ] || { echo "` + resultMark + `{\"ok\":false,\"error\":\"这张卡上没有 ` + spec.Label + ` 运行环境，请先部署 ` + spec.Label + `\"}"; exit 0; }`
@@ -31,11 +34,19 @@ func shellQuote(v string) string { return "'" + strings.ReplaceAll(v, "'", `'\''
 
 // runScript 推送最新的节点脚本并执行一个子命令，返回脚本输出的 JSON。
 func (s *Service) runScript(ctx context.Context, nodeID, sub, jobID string, spec ModelSpec, args map[string]any, timeout time.Duration) (map[string]any, error) {
-	argJSON, _ := json.Marshal(args)
+	argJSON, err := json.Marshal(args)
+	if err != nil {
+		return nil, fmt.Errorf("训练参数无效：%w", err)
+	}
 	marker := "__NEXUS_VT_" + strings.ReplaceAll(uuid.NewString(), "-", "") + "__"
-	cmd := "mkdir -p " + remoteRoot + "/bin && cat > " + remoteScript + " <<'" + marker + "'\n" + runtimes.VoiceTrainScript() + "\n" + marker + "\n" +
-		pythonCmd(sub, spec) + "\n\"$PY\" " + remoteScript + " " + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + " 2>/tmp/nexus_train_" + sub + ".err\n" +
-		`rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 /tmp/nexus_train_` + sub + `.err >&2; }; exit 0`
+	// 每次执行使用独立目录，避免状态查询、手动取消和后台保存互相截断源码或覆盖日志。
+	cmd := `umask 077
+mkdir -p ` + remoteRoot + `/bin || exit 1
+call=$(mktemp -d ` + remoteRoot + `/bin/call.XXXXXXXX) || exit 1
+trap 'rm -f -- "$call/voice_train.py" "$call/stderr" "$call/asr.log"; rmdir -- "$call" 2>/dev/null || true' EXIT
+cat > "$call/voice_train.py" <<'` + marker + "' || exit 1\n" + runtimes.VoiceTrainScript() + "\n" + marker + "\n" +
+		pythonCmd(sub, spec) + "\n" + `"$PY" "$call"/voice_train.py ` + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + ` 2>"$call/stderr"
+rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 "$call/stderr" >&2; }; exit 0`
 	stdout, stderr, _, err := s.nodes.ExecNodeCommand(ctx, nodeID, cmd, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("连接显卡失败：%v", err)
@@ -74,6 +85,9 @@ func tailText(s string, n int) string {
 func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (Job, error) {
 	j, err := s.Get(ctx, id)
 	if err != nil {
+		return Job{}, err
+	}
+	if err := s.requireLiveNode(ctx, j.NodeID); err != nil {
 		return Job{}, err
 	}
 	if j.Status != StatusReview {

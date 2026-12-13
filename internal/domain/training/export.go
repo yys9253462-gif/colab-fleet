@@ -191,18 +191,32 @@ func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, driv
 
 func (s *Service) downloadLora(ctx context.Context, j Job, out map[string]any, tmp string) error {
 	files, _ := out["files"].(map[string]any)
-	for name := range files {
-		if name == "sample.wav" || !safeFileName.MatchString(name) {
-			continue
+	spec := specOf(j.Model)
+	// 只传输当前模型声明的权重和配置。额外文件既不创建也不下载。
+	names := []string{spec.WeightFile, spec.ConfigFile}
+	for i, name := range names {
+		meta, _ := files[name].(map[string]any)
+		size, _ := meta["size"].(float64)
+		var maxBytes int64 = 8 << 30
+		if i == 1 {
+			maxBytes = 4 << 20
+		} else if j.Model != "qwen3tts" {
+			maxBytes = 1 << 30
 		}
+		if size <= 0 || size > float64(maxBytes) || float64(int64(size)) != size {
+			return fmt.Errorf("%s 缺失或大小超出允许范围", name)
+		}
+	}
+	dctx, cancel := context.WithTimeout(ctx, 90*time.Minute)
+	defer cancel()
+	for _, name := range names {
 		f, err := os.Create(filepath.Join(tmp, name))
 		if err != nil {
 			return err
 		}
 		meta, _ := files[name].(map[string]any)
-		dctx, cancel := context.WithTimeout(ctx, 90*time.Minute)
-		err = s.downloadArchiveFile(dctx, j, name, meta, f)
-		cancel()
+		declared, _ := meta["size"].(float64)
+		err = s.downloadArchiveFile(dctx, j, name, meta, &limitedWriter{w: f, n: int64(declared)})
 		err = errors.Join(err, f.Close())
 		if err != nil {
 			return err
@@ -268,13 +282,13 @@ func (s *Service) LoraFile(ctx context.Context, id string) (string, string, erro
 
 type limitedWriter struct {
 	w io.Writer
-	n int
+	n int64
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
-	if len(p) > l.n {
+	if int64(len(p)) > l.n {
 		return 0, errors.New("文件过大")
 	}
-	l.n -= len(p)
+	l.n -= int64(len(p))
 	return l.w.Write(p)
 }

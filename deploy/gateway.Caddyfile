@@ -1,14 +1,25 @@
+{
+    servers {
+        trusted_proxies static {$NEXUS_FRONT_PROXY:127.0.0.1/32}
+        trusted_proxies_strict
+    }
+}
+
 :8765 {
-	reverse_proxy {
-		flush_interval -1
-		dynamic a gateway 8765 {
-			refresh 5s
-		}
-		lb_policy round_robin
-		lb_try_duration 3s
-		fail_duration 10s
-		transport http {
-			dial_timeout 1s
-		}
-	}
+    @gateway path /v1/* /mcp /api/health /api/ready
+    route {
+        reverse_proxy @gateway {
+            flush_interval -1
+            dynamic a gateway 8765 {
+                refresh 5s
+            }
+            lb_policy round_robin
+            lb_try_duration 3s
+            fail_duration 10s
+            transport http {
+                dial_timeout 1s
+            }
+        }
+        respond 404
+    }
 }

@@ -78,10 +78,10 @@ func ComputeStopSettlement(
 		}, nil
 	}
 
-	// 会话起算点回退 2 分钟时钟容差，最远回溯不超过 72 小时。
+	// 与本地登记时间同源的流水只抵扣本次会话，不能覆盖前一张卡。
 	sinceTime := nowUTC.Add(-72 * time.Hour)
 	if hasCreated {
-		candidate := createdAt.Add(-2 * time.Minute)
+		candidate := createdAt
 		if candidate.After(sinceTime) {
 			sinceTime = candidate
 		}
@@ -104,19 +104,24 @@ func ComputeStopSettlement(
 		adjustment = sql.NullString{}
 	}
 	var alreadySynced float64
+	// 旧数据缺少节点编号时，按该笔入账时段内同账号各卡费率分摊，避免每张卡都抵扣整笔。
 	err := tx.QueryRowContext(
 		ctx,
-		`SELECT COALESCE(SUM(cu_consumed), 0.0)
-		 FROM ledger_records
+		`SELECT COALESCE(SUM(CASE WHEN l.node_id IS NOT NULL THEN l.cu_consumed ELSE
+		   l.cu_consumed * CAST(? AS DOUBLE PRECISION) / (CAST(? AS DOUBLE PRECISION) +
+		   (SELECT COALESCE(SUM(p.cu_per_hour),0) FROM pool_nodes p WHERE p.account_id=l.account_id AND p.mode=l.mode
+		    AND p.source_type='colab' AND p.id<>? AND p.cu_per_hour>0 AND p.created_at<=l.created_at
+		    AND (p.status IN ('running','warm','orphan') OR (p.status='stopped' AND p.updated_at>=l.created_at)))) END), 0.0)
+		 FROM ledger_records l
 		 WHERE account_id = ?
 		   AND mode = 'live'
 		   AND note LIKE ?
-		   AND created_at >= ?
+		   AND created_at >= ? AND created_at <= ?
 		   AND (?='' OR created_at > ?)
 		   AND (node_id = ? OR node_id IS NULL)`,
-		accountID,
+		cuPerHour, cuPerHour, nodeID, accountID,
 		LiveBalanceSyncLedgerNotePrefix+"%",
-		sinceISO,
+		sinceISO, nowUTC.Format(time.RFC3339),
 		adjustment.String,
 		adjustment.String,
 		nodeID,

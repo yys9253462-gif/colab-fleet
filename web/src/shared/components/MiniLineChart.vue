@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 按容器宽度计算图上的点位，触屏与键盘共用同一组数据。
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 export interface ChartDataPoint {
   /** 横轴刻度标签（如 12-01） */
@@ -108,6 +108,10 @@ const peakBarGradId = `nx-peak-bar-grad-${uid}`;
 
 const hoveredIndex = ref<number | null>(null);
 const lockedIndex = ref<number | null>(null);
+watch(() => props.data.map(item => item.label).join("\u0000"), () => {
+  hoveredIndex.value = null;
+  lockedIndex.value = null;
+});
 
 const palette = computed(() => COLOR_MAP[props.tone]);
 const viewHeight = computed(() => Math.max(112, props.height));

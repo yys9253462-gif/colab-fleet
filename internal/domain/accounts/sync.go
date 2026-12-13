@@ -241,8 +241,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	loggedConsumed := 0.0
 	superseded := false
 	unavailable := ccuInfo.BalanceUnavailable
+	var stopped []string
 
 	err = db.RunWithRetry(ctx, 5, func() error {
+		stopped = nil
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
@@ -321,7 +323,8 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 				update, execErr := tx.ExecContext(
 					ctx,
 					`UPDATE pool_nodes
-					 SET account_id = ?, gpu_type = ?, vram_total_gb = ?,
+					 SET account_id = ?, gpu_type = CASE WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') THEN gpu_type ELSE ? END,
+					     vram_total_gb = CASE WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') AND vram_total_gb>0 THEN vram_total_gb ELSE ? END,
 					     created_at = CASE WHEN status='stopped' THEN ? ELSE created_at END,
 					     status = CASE WHEN status='stopped' THEN 'running' ELSE status END,
 					     cu_per_hour = CASE WHEN zero_cu_t4=0 THEN ? WHEN ? THEN 0 ELSE cu_per_hour END,
@@ -331,16 +334,16 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 					     proxy_url = CASE WHEN ? != '' THEN ? ELSE proxy_url END,
 					     endpoint_url = CASE WHEN ? != '' THEN ? ELSE endpoint_url END,
 					     proxy_token_encrypted = CASE WHEN ? != '' THEN ? ELSE proxy_token_encrypted END,
-					     proxy_token_expires_at = ?,
+					     proxy_token_expires_at = CASE WHEN ?<>'' THEN ? ELSE proxy_token_expires_at END,
 					     mode = 'live', verified_stopped = 0,
 					     last_heartbeat_at = ?, updated_at = ?
 					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status=? AND (status<>'stopped' OR verified_stopped=0)`,
-					accountID, gpuLabel, spec.VRAMGB, nowISO, spec.CUPerHour, officialZeroRate,
+					accountID, rt.Accelerator == "A100", gpuLabel, rt.Accelerator == "A100", spec.VRAMGB, nowISO, spec.CUPerHour, officialZeroRate,
 					ep, rt.CLISessionName,
 					proxyURL, proxyURL,
 					proxyURL, proxyURL,
 					pTokenEnc, pTokenEnc,
-					pTokenExp,
+					pTokenEnc, pTokenExp,
 					nowISO, nowISO, existingID, accountID, nodeStatus,
 				)
 				if execErr != nil {
@@ -385,11 +388,14 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		}
 
 		// 将云端已终止消失的本地活跃节点标记停机并级联下线其模型部署。
-		if err := markVanishedNodesStoppedTx(ctx, tx, accountID, remoteEndpoints, candidates, nowISO); err != nil {
+		if err := markVanishedNodesStoppedTx(ctx, tx, accountID, remoteEndpoints, candidates, nowISO, &stopped); err != nil {
 			return err
 		}
 
 		if ccuInfo.BalanceUnavailable {
+			if err := pool.RecalculateAccountBurnRateInTx(ctx, tx, accountID, string(core.ModeLive), nowISO); err != nil {
+				return err
+			}
 			return tx.Commit()
 		}
 		// 用谷歌官方 consumptionRateHourly 动态校准活跃节点 cu_per_hour 与账号燃速。
@@ -413,6 +419,16 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		return nil, err
 	}
 
+	if !superseded && len(stopped) > 0 {
+		s.mutateCbMu.RLock()
+		fn := s.onNodeInvalidated
+		s.mutateCbMu.RUnlock()
+		if fn != nil {
+			for _, id := range stopped {
+				fn(id)
+			}
+		}
+	}
 	if superseded {
 		err := s.store.Reader().QueryRowContext(ctx, `SELECT sync_balance_unavailable FROM accounts WHERE id=?`, accountID).Scan(&unavailable)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -456,7 +472,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			s.mutateCbMu.RUnlock()
 			if fn != nil {
 				for _, n := range syncedNodes {
-					if !strings.HasPrefix(n.ID, "node-race-") && (n.Status == "running" || n.Status == "warm") {
+					if n.Status == "running" || n.Status == "warm" {
 						fn(accountID)
 						break
 					}
@@ -545,7 +561,7 @@ func confirmPublicListOmissions(ctx context.Context, client ColabAPI, token stri
 	return assignments, nil
 }
 
-func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID string, remoteEndpoints map[string]bool, locals []reconcileNode, nowISO string) error {
+func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID string, remoteEndpoints map[string]bool, locals []reconcileNode, nowISO string, stopped *[]string) error {
 	for _, ln := range locals {
 		if ln.ep != "" && !remoteEndpoints[ln.ep] {
 			result, execErr := tx.ExecContext(
@@ -574,6 +590,7 @@ func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID strin
 			if _, execErr := pool.CascadeStopNodeDeploymentsInTx(ctx, tx, ln.id, "账号同步确认云端实例已不存在", nowISO); execErr != nil {
 				return execErr
 			}
+			*stopped = append(*stopped, ln.id)
 		}
 	}
 	return nil

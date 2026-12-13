@@ -128,7 +128,14 @@ func enqueuePanelUpdate(_ context.Context, s core.Settings, store *db.Store, tag
 }
 
 func desktopGet(ctx context.Context, url string) (*http.Response, error) {
-	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, TLSHandshakeTimeout: 10 * time.Second}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	}
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	transport.MaxResponseHeaderBytes = 1 << 20
+	transport.DisableKeepAlives = true
+	client := &http.Client{Transport: transport, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		host := req.URL.Hostname()
 		if len(via) > 5 || req.URL.Scheme != "https" || !(host == "api.github.com" || host == "github.com" || strings.HasSuffix(host, ".githubusercontent.com")) {
 			return errors.New("发行下载重定向异常")

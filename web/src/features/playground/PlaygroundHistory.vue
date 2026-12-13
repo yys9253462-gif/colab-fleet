@@ -122,6 +122,7 @@ const filteredTasks = computed(() => {
 });
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredTasks.value.length / PAGE_SIZE)));
+watch(totalPages, pages => { currentPage.value = Math.min(currentPage.value, pages); });
 const safePage = computed(() => Math.min(currentPage.value, totalPages.value));
 const pagedTasks = computed(() => {
   const start = (safePage.value - 1) * PAGE_SIZE;

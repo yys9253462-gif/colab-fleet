@@ -4,41 +4,66 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+// launchWorker 在排水前原子登记任务，避免 Wait 与最后一次 Add 交错。
+func (a *Application) launchWorker(fn func()) bool {
+	a.workerMu.Lock()
+	defer a.workerMu.Unlock()
+	if a.shuttingDown.Load() {
+		return false
+	}
+	a.workerWG.Go(fn)
+	return true
+}
+
 // StartWorkers 在后台任务角色（all / worker）下启动账单对账、节点保活与配方启动态巡检协程。
 func (a *Application) StartWorkers(ctx context.Context) {
+	a.workerMu.Lock()
+	if a.workerCancel != nil || a.shuttingDown.Load() {
+		a.workerMu.Unlock()
+		return
+	}
+	ctx, a.workerCancel = context.WithCancel(ctx)
+	a.workerWG.Add(1)
+	defer a.workerWG.Done()
+	a.workerMu.Unlock()
 	if a.Settings.HasControl() && a.updates != nil {
-		go a.updates.run(ctx)
+		a.launchWorker(func() { a.updates.run(ctx) })
+	}
+	if a.Racer != nil && strings.TrimSpace(a.Settings.RedisURL) != "" && (a.Settings.HasControl() || a.Settings.HasWorker()) {
+		a.launchWorker(func() { a.Racer.RunOwnerRecovery(ctx) })
+	}
+	// 训练由接收任务的控制面恢复，独立 worker 不能再接管同一批任务。
+	if a.Training != nil && a.Settings.HasControl() {
+		a.Training.Start(ctx)
 	}
 	if !a.Settings.HasWorker() {
 		return
 	}
 	if a.Accounts != nil {
-		go a.Accounts.StartBillingReconciler(ctx)
-		log.Printf("谷歌官方账单 %d 秒定时对账后台协程已启动", a.Settings.BillingReconcileIntervalSec)
+		a.launchWorker(func() { a.Accounts.StartBillingReconciler(ctx) })
 	}
 	if a.Pool != nil {
-		go a.Pool.StartKeepAliveWorker(ctx, 30*time.Second)
+		a.launchWorker(func() { a.Pool.StartKeepAliveWorker(ctx, 30*time.Second) })
 		log.Println("算力池节点自动保活后台协程已启动")
 	}
-	if a.Training != nil && a.Settings.HasControl() {
-		a.Training.Start(ctx)
-	}
 	if a.Recipes != nil {
-		a.Recipes.StartStartingWatcher(ctx)
+		a.launchWorker(func() { a.Recipes.RunStartingWatcher(ctx) })
 		log.Println("配方启动态后台自动巡检协程已启动")
 	}
 	if a.Auth != nil {
-		go a.Auth.StartSessionCleanupWorker(ctx, time.Hour)
+		a.launchWorker(func() { a.Auth.StartSessionCleanupWorker(ctx, time.Hour) })
 		log.Println("管理员过期与历史吊销会话定时清理协程已启动")
 	}
 	a.startAlertDispatcher(ctx)
 	if a.Store != nil {
-		go a.startStorageMaintenanceWorker(ctx, 30*time.Minute)
+		a.launchWorker(func() { a.startStorageMaintenanceWorker(ctx, 30*time.Minute) })
 		log.Println("存储层 WAL 非阻塞检查点与过期授权会话周期清理协程已启动")
 	}
 }
@@ -49,7 +74,7 @@ func (a *Application) runStorageMaintenanceOnce(ctx context.Context) bool {
 		return false
 	}
 	if a.Bus != nil {
-		release, acquired, lockErr := a.Bus.TryLock(ctx, "storage:maintenance", 2*time.Minute)
+		release, acquired, lockErr := bus.TryLockRenewing(ctx, a.Bus, "storage:maintenance", 2*time.Minute, 10*time.Minute)
 		if lockErr != nil || !acquired {
 			return false
 		}

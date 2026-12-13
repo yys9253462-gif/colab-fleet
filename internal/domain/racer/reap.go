@@ -3,6 +3,7 @@ package racer
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,12 @@ func (p *dialerPool) acquireDial(ctx context.Context, cand *RegionCandidate) (Di
 
 	dial, closeFn, err := cand.OpenDialer(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, &ProxyRouteError{Message: err.Error()}
 	}
 

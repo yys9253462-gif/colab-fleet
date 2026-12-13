@@ -459,7 +459,7 @@ function backToStepOne(): void {
     </div>
 
     <template #footer>
-      <button
+      <button :disabled="startMutation.isPending.value || exchangeMutation.isPending.value"
         v-if="step === 2"
         type="button"
         class="nexus-btn-secondary mr-auto max-sm:flex-auto"
@@ -468,7 +468,7 @@ function backToStepOne(): void {
         <ArrowLeft class="h-3.5 w-3.5" />
         {{ account ? "返回确认原账号" : "返回修改信息" }}
       </button>
-      <button
+      <button :disabled="startMutation.isPending.value || exchangeMutation.isPending.value"
         type="button"
         class="max-sm:flex-auto"
         :class="step === 3 ? 'nexus-btn-primary' : 'nexus-btn-secondary'"

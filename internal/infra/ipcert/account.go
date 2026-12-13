@@ -81,9 +81,9 @@ func createAccount(root *os.Root) (*ecdsa.PrivateKey, error) {
 	if closeErr := f.Close(); err != nil || closeErr != nil {
 		return nil, errors.New("证书账号保存失败，请检查磁盘空间和写入权限")
 	}
-	// 先写盘落稳再原子链接发布，避免写盘中途断电残留空文件永久锁死后续签发。
-	if err := root.Link(stage, accountFile); err != nil {
-		return nil, errors.New("无法独占发布证书账号文件")
+	// Linux 上按目录句柄执行不覆盖的原子改名并同步目录，其他平台原子链接。
+	if err = publishAccount(root, stage); err != nil {
+		return nil, errors.New("证书账号已存在或无法写入，已停止申请")
 	}
 	return key, nil
 }

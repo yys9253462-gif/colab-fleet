@@ -56,6 +56,13 @@ require_cmd() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --host|--port|--role|--mode)
+      if [[ $# -lt 2 || -z ${2:-} || ${2:-} == --* ]]; then
+        log_err "$1 缺少参数"
+        exit 2
+      fi;;
+  esac
+  case "$1" in
     --host)
       BIND_HOST="${2:-}"
       shift 2
@@ -116,7 +123,7 @@ if [[ -n "${RUN_MODE}" ]]; then
   esac
 fi
 
-if ! [[ "${BIND_PORT}" =~ ^[0-9]+$ ]] || (( BIND_PORT < 1 || BIND_PORT > 65535 )); then
+if ! [[ "${BIND_PORT}" =~ ^[1-9][0-9]{0,4}$ ]] || (( BIND_PORT > 65535 )); then
   log_err "监听端口不合法：${BIND_PORT}（范围须为 1~65535）"
   exit 2
 fi
@@ -134,7 +141,7 @@ build_binary() {
         (
           cd "${WEB_DIR}"
           if [[ ! -d "node_modules" ]]; then
-            pnpm install --frozen-lockfile
+            pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
           fi
           pnpm run build
         )
@@ -165,6 +172,8 @@ fi
 DISPLAY_HOST="${BIND_HOST}"
 if [[ "${DISPLAY_HOST}" == "0.0.0.0" || "${DISPLAY_HOST}" == "::" ]]; then
   DISPLAY_HOST="127.0.0.1"
+elif [[ $DISPLAY_HOST == *:* ]]; then
+  DISPLAY_HOST="[$DISPLAY_HOST]"
 fi
 
 log_info "即将启动星穹算力台二代（角色=${PROC_ROLE}，监听=${BIND_HOST}:${BIND_PORT}）"

@@ -9,7 +9,7 @@ def train_voxcpm(job, args, rows, free):
     batch, accum = (2, 8) if free >= 22 else (1, 16)
     steps = max(100, min(4000, int(args.get("steps") or 1000)))
     man = job / "train.jsonl"
-    man.write_text("".join(json.dumps({"audio": r["audio"], "text": r["text"]}, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    man.write_text("".join(json.dumps({"audio": str(job / r["audio"]), "text": r["text"]}, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     ckpt = job / "ckpt"
     shutil.rmtree(ckpt, ignore_errors=True)
     cfg = f"""pretrained_path: {model_dir}
@@ -50,6 +50,9 @@ lora:
 
 
 def train_omnivoice(job, args, rows, free):
+    import torch
+
+    precision = "bf16" if torch.cuda.get_device_capability()[0] >= 8 else "fp16"
     model_dir = find_model_dir("k2-fsa_OmniVoice")
     if not model_dir:
         fail("这张卡上没有 OmniVoice 模型文件，请先在这张卡上部署 OmniVoice")
@@ -85,7 +88,7 @@ def train_omnivoice(job, args, rows, free):
         f'"{sys.executable}" -m omnivoice.scripts.extract_audio_tokens --input_jsonl "{man}" --tar_output_pattern "{tok}/train/audios/shard-%06d.tar"'
         f' --jsonl_output_pattern "{tok}/train/txts/shard-%06d.jsonl" --tokenizer_path bosonai/higgs-audio-v2-tokenizer --nj_per_gpu 1 --shuffle True',
         'echo "[nexus] stage: train"',
-        f'"{acc}" launch --num_processes 1 --mixed_precision bf16 -m omnivoice.cli.train --train_config "{job}/omni_train_cfg.json"'
+        f'"{acc}" launch --num_processes 1 --mixed_precision {precision} -m omnivoice.cli.train --train_config "{job}/omni_train_cfg.json"'
         f' --data_config "{job}/omni_data_cfg.json" --output_dir "{out}"',
     ])
     return {"steps": steps, "batch": 0}
@@ -157,18 +160,27 @@ STAGE_RE = re.compile(r"\[nexus\] stage: (\w+)")
 STAGE_TEXT = {"download": "正在下载基础模型", "tokenize": "正在把录音转成训练数据", "train": "训练中"}
 
 
+def checkpoints(root, prefix):
+    found = []
+    for item in root.glob(prefix + "*"):
+        suffix = item.name[len(prefix):]
+        if suffix.isascii() and suffix.isdigit() and not item.is_symlink() and item.is_dir():
+            found.append((int(suffix), item))
+    return [path for _, path in sorted(found)]
+
+
 def result_dir(job, model, meta):
     if model == "voxcpm2":
         return job / "ckpt" / "latest"
     if model == "omnivoice":
-        cands = sorted((job / "omni_out").glob("checkpoint-*"), key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else -1)
+        cands = checkpoints(job / "omni_out", "checkpoint-")
         return cands[-1] if cands else job / "omni_out" / "missing"
-    cands = sorted((job / "qwen_out").glob("checkpoint-epoch-*"), key=lambda p: int(p.name.rsplit("-", 1)[-1]))
+    cands = checkpoints(job / "qwen_out", "checkpoint-epoch-")
     return cands[-1] if cands else job / "qwen_out" / "missing"
 
 
 def prune_qwen_epochs(job):
-    cands = sorted((job / "qwen_out").glob("checkpoint-epoch-*"), key=lambda p: int(p.name.rsplit("-", 1)[-1]))
+    cands = checkpoints(job / "qwen_out", "checkpoint-epoch-")
     # 每轮都会保存一份 4GB 完整模型，只保留最新完成的一轮
     for p in cands[:-1]:
         shutil.rmtree(p, ignore_errors=True)
@@ -200,7 +212,11 @@ def cmd_status(job, args):
     alive = bool(proc_alive(job))
     marker = job / "stop_requested"
     if not alive and marker.is_file():
-        alive = bool(stop_members(read_json(marker, {})))
+        try:
+            alive = bool(stop_members(read_json(marker, {})))
+        except (RuntimeError, OSError, KeyError, TypeError) as exc:
+            emit({"ok": False, "error": f"停止状态未核实：{str(exc)[:200]}"})
+            return
     code = (job / "exit_code").read_text().strip() if (job / "exit_code").is_file() else ""
     weights = result_dir(job, model, meta) / RESULT_FILES[model][0]
     if alive:
@@ -241,7 +257,12 @@ def save_sample(response, out):
     with tempfile.TemporaryDirectory(dir=out) as scratch:
         pending = Path(scratch) / "sample.wav"
         with pending.open("wb") as dst:
-            shutil.copyfileobj(response, dst)
+            remaining = 8 << 20
+            while chunk := response.read(min(remaining + 1, 64 << 10)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("试听超过 8 MiB")
+                dst.write(chunk)
         length = response.headers.get("Content-Length")
         size = pending.stat().st_size
         if length is not None and size != int(length):
@@ -257,6 +278,13 @@ def save_sample(response, out):
         if declared != 0xffffffff and declared + 8 > size:
             raise ValueError("试听 WAV 未传输完整")
         pending.replace(out / "sample.wav")
+
+
+def drive_folder_name(raw):
+    name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", str(raw))[:80].strip()
+    if name in ("", ".", ".."):
+        raise ValueError("谷歌云盘目录名无效")
+    return name
 
 
 def cmd_export(job, args):
@@ -313,8 +341,10 @@ def cmd_export(job, args):
             result["drive_error"] = "谷歌云盘未挂载"
         else:
             try:
-                name = re.sub(r"[\\/:*?\"<>|\x00-\x1f]", "_", drive)[:80]
+                name = drive_folder_name(drive)
                 dst = root / "星穹训练" / name
+                if (root / "星穹训练").is_symlink() or dst.is_symlink():
+                    raise ValueError("云盘目录不能是符号链接")
                 dst.mkdir(parents=True, exist_ok=True)
                 for f in files:
                     shutil.copy2(out / f, dst / f)
@@ -331,17 +361,7 @@ def cmd_export(job, args):
 # ---------------- 停止与清理 ----------------
 
 
-def kill_job(job, sig):
-    pid = proc_alive(job)
-    if pid:
-        try:
-            os.killpg(os.getpgid(pid), sig)
-        except Exception:
-            pass
-    return pid
-
-
-def cmd_cancel(job, args):
+def stop_training(job):
     marker = job / "stop_requested"
     pid = proc_alive(job)
     ticket = read_json(marker, {})
@@ -369,14 +389,21 @@ def cmd_cancel(job, args):
         if stop_members(ticket):
             fail("显卡上的训练进程仍在运行，请稍后重试")
         write_stop_ticket(job, {})
+    if proc_alive(job):
+        fail("原训练仍在运行，无法核实停止结果")
+
+
+def cmd_cancel(job, args):
+    stop_training(job)
+    marker = job / "stop_requested"
     exit_file = job / "exit_code"
     completed = exit_file.is_file() and exit_file.read_text().strip() == "0"
     emit({"ok": True, "stopped": marker.is_file() and not completed})
 
 
 def cmd_cleanup(job, args):
-    kill_job(job, signal.SIGKILL)
-    shutil.rmtree(job, ignore_errors=True)
+    stop_training(job)
+    shutil.rmtree(job)
     emit({"ok": True})
 
 

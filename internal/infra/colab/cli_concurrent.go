@@ -22,11 +22,13 @@ type cliAllocationGroup struct {
 	reserved map[string]bool
 	claimed  map[string]bool
 
-	drained   chan struct{}
-	pending   []string
-	once      sync.Once
-	recovered map[string]CLIListedSession
-	checkErr  error
+	drained      chan struct{}
+	released     chan struct{}
+	unattributed bool
+	pending      []string
+	once         sync.Once
+	recovered    map[string]CLIListedSession
+	checkErr     error
 }
 
 var cliAllocations = struct {
@@ -40,7 +42,7 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string) (*cliAllo
 	first := g == nil
 	if first {
 		g = &cliAllocationGroup{
-			ready: make(chan struct{}), drained: make(chan struct{}),
+			ready: make(chan struct{}), drained: make(chan struct{}), released: make(chan struct{}),
 			reserved: map[string]bool{}, claimed: map[string]bool{},
 		}
 		cliAllocations.byHome[p.home] = g
@@ -65,13 +67,17 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string) (*cliAllo
 			close(g.drained)
 			if g.unlock != nil && len(g.pending) == 0 {
 				g.unlock()
+				close(g.released)
 			}
 		}
 	})
 	if first {
-		g.unlock, g.err = p.lock(ctx)
+		// 快照由整批共用，不能把首个出口的取消传给同组其他出口。
+		preflight, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		defer cancel()
+		g.unlock, g.err = p.lock(preflight)
 		if g.err == nil {
-			g.err = g.snapshot(ctx, p)
+			g.err = g.snapshot(preflight, p)
 		}
 		close(g.ready)
 	} else {
@@ -81,6 +87,10 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string) (*cliAllo
 			leave()
 			return nil, nil, ctx.Err()
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		leave()
+		return nil, nil, err
 	}
 	if g.err != nil {
 		leave()
@@ -161,7 +171,18 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		}
 		return nil, err
 	}
-	cause := runner.runCLINew(attempt, name, accelerator, highMem, bridge)
+	// 取消时为已经发出的申请留出回执窗口，逾期则沿用下方清单核对与待核对告警。
+	runCtx, stop := context.WithCancel(attempt)
+	detach := context.AfterFunc(ctx, func() {
+		select {
+		case <-runCtx.Done():
+		case <-time.After(5 * time.Second):
+			stop()
+		}
+	})
+	cause := runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
+	detach()
+	stop()
 	receipt.observeCLI(cause)
 	if bridge != nil {
 		_ = bridge.Close()
@@ -173,7 +194,16 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	// 本地同名回执已落盘时直接返回，不等待其他线路。恰逢官方 CLI 重写文件，
 	// 可能读到短暂的空文件，等其他 new 退出后再读一次，最后才允许清单剪枝。
 	if local, _ := p.localSessionIndex(); local[name].Endpoint != "" {
-		return g.accept(name, local[name], cause)
+		session, err := g.accept(name, local[name], cause)
+		if err == nil && (accelerator == "A100" || session.Assignment().PublicHardwareSpec().Accelerator == "A100") {
+			// 首张 A100 还需借同一账号锁开隧道。先退出批组，等清单复核放锁后再启动显存探测计时。
+			leave()
+			select {
+			case <-g.released:
+			case <-ctx.Done(): // 已有其他胜者时仍返回回执供回收
+			}
+		}
+		return session, err
 	}
 	if bridge != nil && cause != nil {
 		var gateway *APIError
@@ -193,12 +223,16 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	if s, ok := g.recovered[name]; ok {
 		return g.accept(name, s, cause)
 	}
+	if g.unattributed {
+		return nil, unconfirmedCLIAllocation(name, cause, "云端新增无法归属的实例")
+	}
 	return nil, unconfirmedCLIAllocation(name, cause, cliInventoryOutcome(g.checkErr))
 }
 
 // 所有 new 均已退出，沿用本批的账号锁核对一次。不得在放锁后重新取锁，
 // 否则先完成的线路可能先执行 stop 或 sessions，剪掉暂未出现在云端的同批别名。
 func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
+	defer close(g.released)
 	defer g.unlock()
 	g.recovered, g.checkErr = p.localSessionIndex()
 	if g.checkErr != nil {
@@ -219,6 +253,9 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 			g.recovered = make(map[string]CLIListedSession)
 		}
 		for _, row := range rows {
+			if row.Name == "" && !g.priorEndpoints[row.Endpoint] && !g.claimed[row.Endpoint] {
+				g.unattributed = true
+			}
 			if _, hasLocal := g.recovered[row.Name]; !hasLocal && row.Name != "" {
 				g.recovered[row.Name] = row
 			}

@@ -62,16 +62,15 @@ return 0
 
 // incrWindowScript 原子计数并在窗口首次计数时设置过期，返回计数与剩余毫秒。
 var incrWindowScript = redis.NewScript(`
-local n = redis.call("INCR", KEYS[1])
-if n == 1 then
-	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+local now = redis.call("TIME")
+local ms = now[1]*1000 + math.floor(now[2]/1000)
+local window = tonumber(ARGV[1])
+local ttl = window - ms%window
+local count = redis.call("INCR", KEYS[1])
+if count == 1 or redis.call("PTTL",KEYS[1]) < 0 then
+    redis.call("PEXPIRE",KEYS[1],ttl)
 end
-local ttl = redis.call("PTTL", KEYS[1])
-if ttl < 0 then
-	redis.call("PEXPIRE", KEYS[1], ARGV[1])
-	ttl = tonumber(ARGV[1])
-end
-return {n, ttl}
+return {count,ttl}
 `)
 
 // RedisBus 基于 go-redis/v9 实现跨实例实时事件广播与原子分布式互斥锁。
@@ -171,6 +170,9 @@ func ParseAndValidateRedisURL(rawURL string) (*redis.Options, error) {
 // MaskRedisURL 对 Redis 连接串中的账号密码执行强脱敏，供日志与异常文本安全输出。
 func MaskRedisURL(rawURL string) string {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err == nil && parsed.Scheme == "unix" && strings.HasPrefix(parsed.Path, "/") {
+		return "unix://" + parsed.Path
+	}
 	if err != nil || parsed.Host == "" {
 		return "<invalid-redis-url>"
 	}
@@ -367,8 +369,8 @@ func (b *RedisBus) TryLock(ctx context.Context, key string, ttl time.Duration) (
 	if cleanKey == "" {
 		return func() {}, false, errors.New("分布式互斥锁键名不能为空")
 	}
-	if ttl <= 0 {
-		return func() {}, false, errors.New("分布式互斥锁租期必须大于 0")
+	if ttl < time.Millisecond {
+		return func() {}, false, errors.New("分布式互斥锁租期不能小于 1 毫秒")
 	}
 	if b.isClosed() {
 		return func() {}, false, errors.New("分布式总线已关闭，无法获取互斥锁")
@@ -404,8 +406,8 @@ func (b *RedisBus) TryLockRenewing(ctx context.Context, key string, ttl, maxHold
 	if cleanKey == "" {
 		return func() {}, false, errors.New("分布式互斥锁键名不能为空")
 	}
-	if ttl <= 0 {
-		return func() {}, false, errors.New("分布式互斥锁租期必须大于 0")
+	if ttl < time.Millisecond {
+		return func() {}, false, errors.New("分布式互斥锁租期不能小于 1 毫秒")
 	}
 	if b.isClosed() {
 		return func() {}, false, errors.New("分布式总线已关闭，无法获取互斥锁")
@@ -453,8 +455,7 @@ func (b *RedisBus) IncrWindow(ctx context.Context, key string, window time.Durat
 	if win <= 0 {
 		return 0, 0, errors.New("计数窗口必须大于 0")
 	}
-	bucket := time.Now().UnixMilli() / win
-	fullKey := fmt.Sprintf("%s:rate:%s:%d", b.prefix, strings.TrimSpace(key), bucket)
+	fullKey := fmt.Sprintf("%s:rate:v2:%s:%d", b.prefix, strings.TrimSpace(key), win)
 	vals, err := incrWindowScript.Run(ctx, b.client, []string{fullKey}, win).Int64Slice()
 	if err != nil {
 		return 0, 0, err

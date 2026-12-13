@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useId } from "vue";
+const inputId = useId();
 // 云主机可视化反向代理生成器（防注入校验域名/端口/子路径，一键生成 Caddyfile 与 Nginx 流式反代配置）
 import { computed, ref } from "vue";
 import { AlertTriangle, Compass, Globe, ShieldCheck } from "lucide-vue-next";
@@ -62,6 +64,7 @@ const caddyConfig = computed(() => {
     encode gzip zstd
 
     # 挂载子路径反代（保持流式响应零缓冲与大视频上传不超时）
+    redir ${cleanSubPath.value} ${cleanSubPath.value}/ 308
     handle_path ${cleanSubPath.value}/* {
         reverse_proxy ${upstream} {
             flush_interval -1
@@ -98,7 +101,9 @@ const nginxConfig = computed(() => {
     ? `http://127.0.0.1:${cleanPort.value}/`
     : `http://127.0.0.1:${cleanPort.value}`;
   return `server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    # Nginx 1.25.1 及以上可启用下一行
+    # http2 on;
     server_name ${cleanDomain.value};
 
     # 请替换为实际证书路径
@@ -162,7 +167,7 @@ const activeSnippet = computed(() => (activeFormat.value === "caddy" ? caddyConf
     <div class="grid gap-3 sm:grid-cols-3">
       <div>
         <div class="mb-1 flex items-center justify-between gap-2">
-          <label class="text-nexus-muted">公网访问域名</label>
+          <label :for="`proxy-${inputId}-domain`" class="text-nexus-muted">公网访问域名</label>
           <button
             type="button"
             class="inline-flex items-center gap-1 rounded-md border border-nexus-border bg-nexus-elevated px-1.5 py-[2px] text-[10px] font-medium text-sky-600 transition hover:border-sky-500/40 hover:bg-sky-500/10 dark:text-sky-400"
@@ -173,7 +178,7 @@ const activeSnippet = computed(() => (activeFormat.value === "caddy" ? caddyConf
             填入当前域名
           </button>
         </div>
-        <input
+        <input :id="`proxy-${inputId}-domain`"
           v-model="domain"
           type="text"
           placeholder="nexus.example.com"
@@ -181,8 +186,8 @@ const activeSnippet = computed(() => (activeFormat.value === "caddy" ? caddyConf
         />
       </div>
       <div>
-        <label class="mb-1 block text-nexus-muted">本机服务监听端口</label>
-        <input
+        <label :for="`proxy-${inputId}-localPort`" class="mb-1 block text-nexus-muted">本机服务监听端口</label>
+        <input :id="`proxy-${inputId}-localPort`"
           v-model.number="localPort"
           type="number"
           min="1024"
@@ -191,8 +196,8 @@ const activeSnippet = computed(() => (activeFormat.value === "caddy" ? caddyConf
         />
       </div>
       <div>
-        <label class="mb-1 block text-nexus-muted">挂载子路径（根域名请留空）</label>
-        <input
+        <label :for="`proxy-${inputId}-subPath`" class="mb-1 block text-nexus-muted">挂载子路径（根域名请留空）</label>
+        <input :id="`proxy-${inputId}-subPath`"
           v-model="subPath"
           type="text"
           placeholder="留空或如 /nexus"

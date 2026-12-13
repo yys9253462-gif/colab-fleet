@@ -3,7 +3,6 @@ package recipes
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"strings"
@@ -24,22 +23,25 @@ func (s *Service) SetNodeTelemetryCallback(fn func(nodeID string, tempC *float64
 // StartStartingWatcher 启动轻量后台定时巡检协程，默认每 15 秒扫描处于 starting/loading/downloading 的部署，
 // 驱动其根据真实远端探针自动翻转至 running 或 failed，监听 ctx.Done() 优雅退出。
 func (s *Service) StartStartingWatcher(ctx context.Context, interval ...time.Duration) {
+	go s.RunStartingWatcher(ctx, interval...)
+}
+
+// RunStartingWatcher 阻塞运行，供应用登记后台任务并在关库前等待退出。
+func (s *Service) RunStartingWatcher(ctx context.Context, interval ...time.Duration) {
 	tick := defaultStartingWatcherInterval
 	if len(interval) > 0 && interval[0] > 0 {
 		tick = interval[0]
 	}
-	go func() {
-		ticker := time.NewTicker(tick)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				s.ProbeStartingDeploymentsOnce(ctx)
-			}
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.ProbeStartingDeploymentsOnce(ctx)
 		}
-	}()
+	}
 }
 
 // ProbeStartingDeploymentsOnce 单轮巡检当前模式下处于启动中/下载中/加载中的部署，返回实际探测数量。
@@ -124,38 +126,4 @@ func expectedLogFileForDeployment(dep RecipeDeploymentOut, port int) string {
 		}
 		return fmt.Sprintf("/tmp/nexus_vllm_%d.log", port)
 	}
-}
-
-// loadNodeForReconfigureGuard 查询指定节点总显存/磁盘及除当前部署外的同卡其他活跃部署已占显存，用于原地重载显存防爆校验。
-func (s *Service) loadNodeForReconfigureGuard(ctx context.Context, nodeID, mode, excludeDepID string) (candidateNode, error) {
-	var n candidateNode
-	query := fmt.Sprintf(`
-SELECT n.id, n.name, n.gpu_type, n.vram_total_gb, n.disk_total_gb, n.status, n.mode, n.created_at,
-       (SELECT COUNT(*) FROM recipe_deployments d
-        WHERE d.node_id = n.id AND d.mode = n.mode AND d.id != ?
-          AND d.status IN (%s)) AS other_active_count,
-       COALESCE((SELECT SUM(COALESCE(r.estimated_vram_gb, 0))
-        FROM recipe_deployments d
-        LEFT JOIN recipes r ON r.id = d.recipe_id
-        WHERE d.node_id = n.id AND d.mode = n.mode AND d.id != ?
-          AND d.status IN (%s)), 0) AS other_occupied_vram
-FROM pool_nodes n
-WHERE n.id = ? AND n.mode = ?`, core.ActiveDeploymentStatusSQLIn, core.ActiveDeploymentStatusSQLIn)
-
-	err := s.store.SQL.QueryRowContext(ctx, query, excludeDepID, excludeDepID, nodeID, mode).Scan(
-		&n.ID, &n.Name, &n.GPUType, &n.VRAMTotalGB, &n.DiskTotalGB,
-		&n.Status, &n.Mode, &n.CreatedAt, &n.ActiveDepCount, &n.OccupiedVRAMGB,
-	)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return candidateNode{}, fmt.Errorf("%w: 原目标算力节点 %s 已不存在或已下线", ErrNotFound, nodeID)
-		}
-		return candidateNode{}, fmt.Errorf("查询原地重配目标节点失败: %w", err)
-	}
-	if n.ActiveDepCount > 0 {
-		if dynOcc, occErr := s.calcNodeOccupiedVRAMGB(ctx, nodeID, mode, excludeDepID); occErr == nil {
-			n.OccupiedVRAMGB = dynOcc
-		}
-	}
-	return n, nil
 }

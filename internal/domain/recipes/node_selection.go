@@ -16,121 +16,25 @@ import (
 )
 
 type candidateNode struct {
-	ID             string
-	Name           string
-	GPUType        string
-	VRAMTotalGB    float64
-	VRAMUsedGB     float64
-	DiskTotalGB    float64
-	Status         string
-	Mode           string
-	CreatedAt      string
-	ActiveDepCount int
-	OccupiedVRAMGB float64
-}
-
-// calcNodeOccupiedVRAMGB 按活跃部署实际参数合计显存，排除待替换的实例。
-func (s *Service) calcNodeOccupiedVRAMGB(ctx context.Context, nodeID, mode, excludeDepID string) (float64, error) {
-	rows, err := s.store.SQL.QueryContext(ctx, `
-SELECT d.recipe_id, COALESCE(d.params_json, '{}'), COALESCE(r.estimated_vram_gb, 0)
-FROM recipe_deployments d
-LEFT JOIN recipes r ON r.id = d.recipe_id
-WHERE d.node_id = ? AND d.mode = ? AND d.id != ?
-  AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, nodeID, mode, excludeDepID)
-	if err != nil {
-		return 0, err
-	}
-	type depItem struct {
-		recipeID  string
-		paramsRaw string
-		staticGB  float64
-	}
-	var items []depItem
-	for rows.Next() {
-		var it depItem
-		if scanErr := rows.Scan(&it.recipeID, &it.paramsRaw, &it.staticGB); scanErr != nil {
-			_ = rows.Close()
-			return 0, scanErr
-		}
-		items = append(items, it)
-	}
-	rowsErr := rows.Err()
-	_ = rows.Close()
-	if rowsErr != nil {
-		return 0, rowsErr
-	}
-
-	var total float64
-	if len(items) == 0 {
-		return 0, nil
-	}
-	recipeIDs := make([]string, 0, len(items))
-	for _, it := range items {
-		if strings.TrimSpace(it.recipeID) != "" {
-			recipeIDs = append(recipeIDs, it.recipeID)
-		}
-	}
-	recMap, _ := s.getRecipesByIDs(ctx, recipeIDs)
-	for _, it := range items {
-		rec, ok := recMap[it.recipeID]
-		if !ok {
-			total += it.staticGB
-			continue
-		}
-		var params map[string]any
-		_ = json.Unmarshal([]byte(it.paramsRaw), &params)
-		total += EstimateDynamicVRAMGB(rec, params)
-	}
-	return roundTo(total, 2), nil
+	ID                    string
+	Name                  string
+	GPUType               string
+	VRAMTotalGB           float64
+	VRAMUsedGB            float64
+	DiskTotalGB           float64
+	Status                string
+	Mode                  string
+	CreatedAt             string
+	ActiveDepCount        int
+	OccupiedVRAMGB        float64
+	ReplaceOccupiedVRAMGB float64
 }
 
 // selectTargetNode 按「空闲卡绝对优先 → 扣除已占显存后 92% 显存安全够用 → 最小够用显存 → 最新上线卡」精准选卡。
 func (s *Service) selectTargetNode(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, requiredVRAMGB float64, port int) (candidateNode, error) {
-	query := fmt.Sprintf(`
-SELECT n.id, n.name, n.gpu_type, n.vram_total_gb, COALESCE(n.vram_used_gb, 0), n.disk_total_gb, n.status, n.mode, n.created_at,
-       (SELECT COUNT(*) FROM recipe_deployments d
-        WHERE d.node_id = n.id AND d.mode = n.mode
-          AND d.status IN (%s)) AS active_dep_count,
-       COALESCE((SELECT SUM(COALESCE(r.estimated_vram_gb, 0))
-        FROM recipe_deployments d
-        LEFT JOIN recipes r ON r.id = d.recipe_id
-        WHERE d.node_id = n.id AND d.mode = n.mode
-          AND d.status IN (%s)), 0) AS occupied_vram_gb
-FROM pool_nodes n
-WHERE n.mode = ? AND n.status IN ('running', 'warm')`, core.ActiveDeploymentStatusSQLIn, core.ActiveDeploymentStatusSQLIn)
-	rows, err := s.store.SQL.QueryContext(ctx, query, mode)
+	nodes, err := s.capacityNodes(ctx, mode, "", "")
 	if err != nil {
 		return candidateNode{}, fmt.Errorf("查询可用算力节点失败: %w", err)
-	}
-	defer rows.Close()
-
-	var nodes []candidateNode
-	for rows.Next() {
-		var n candidateNode
-		if scanErr := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.DiskTotalGB, &n.Status, &n.Mode, &n.CreatedAt, &n.ActiveDepCount, &n.OccupiedVRAMGB); scanErr != nil {
-			_ = rows.Close()
-			return candidateNode{}, scanErr
-		}
-		// 综合同卡活跃部署预计显存与 nvidia-smi 实测已占显存，取较大值严防混部爆显存
-		if n.VRAMUsedGB > n.OccupiedVRAMGB {
-			n.OccupiedVRAMGB = n.VRAMUsedGB
-		}
-		nodes = append(nodes, n)
-	}
-	rowsErr := rows.Err()
-	_ = rows.Close()
-	if rowsErr != nil {
-		return candidateNode{}, rowsErr
-	}
-	for i := range nodes {
-		if nodes[i].ActiveDepCount > 0 {
-			if dynOcc, occErr := s.calcNodeOccupiedVRAMGB(ctx, nodes[i].ID, mode, ""); occErr == nil {
-				nodes[i].OccupiedVRAMGB = dynOcc
-				if nodes[i].VRAMUsedGB > nodes[i].OccupiedVRAMGB {
-					nodes[i].OccupiedVRAMGB = nodes[i].VRAMUsedGB
-				}
-			}
-		}
 	}
 	if len(nodes) == 0 {
 		return candidateNode{}, ErrNoAvailableNode
@@ -142,9 +46,9 @@ WHERE n.mode = ? AND n.status IN ('running', 'warm')`, core.ActiveDeploymentStat
 		for _, n := range nodes {
 			if n.ID == wantID {
 				evalNode := n
-				if replaceExisting && evalNode.ActiveDepCount > 0 {
+				if replaceExisting {
 					// 替换模式下将清掉该节点全部活跃旧部署，核算时扣除其占用的显存，且放行同端口替换
-					evalNode.OccupiedVRAMGB = 0
+					evalNode.OccupiedVRAMGB = n.ReplaceOccupiedVRAMGB
 				}
 				if err := checkNodeResourceGuard(evalNode, rec, params, requiredVRAMGB, forceOverride); err != nil {
 					return candidateNode{}, err
@@ -162,8 +66,8 @@ WHERE n.mode = ? AND n.status IN ('running', 'warm')`, core.ActiveDeploymentStat
 	suitable := make([]candidateNode, 0, len(nodes))
 	for _, n := range nodes {
 		evalNode := n
-		if replaceExisting && evalNode.ActiveDepCount > 0 {
-			evalNode.OccupiedVRAMGB = 0
+		if replaceExisting {
+			evalNode.OccupiedVRAMGB = n.ReplaceOccupiedVRAMGB
 		}
 		if checkNodeResourceGuard(evalNode, rec, params, requiredVRAMGB, forceOverride) == nil {
 			suitable = append(suitable, n)
@@ -229,8 +133,10 @@ func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID str
 }
 
 func checkNodeResourceGuard(node candidateNode, rec RecipeOut, params map[string]any, requiredVRAMGB float64, forceOverride bool) error {
-	if usesQwen4NativeKV(rec, params) && (!supportsQwen4NativeKVRecipe(rec, params) || !supportsQwen4NativeKVGPU(node.GPUType)) {
-		return fmt.Errorf("%w: NVFP4 缓存档仅支持 %s 的 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡", ErrBadRequest, runtimes.Qwen4NativeKVModel)
+	if usesQwen4NativeKV(rec, params) {
+		if !strings.EqualFold(memoryProfileRepo(rec, params), runtimes.Qwen4NativeKVModel) || !supportsQwen4NativeKVGPU(node.GPUType) {
+			return fmt.Errorf("%w: NVFP4 缓存档仅支持 %s 的 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡", ErrBadRequest, runtimes.Qwen4NativeKVModel)
+		}
 	}
 	if forceOverride {
 		return nil

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { clearSessionDrafts } from "@/shared/utils/sessionDrafts";
 import { lazyModule } from "@/shared/lazyModule";
 import { defineAsyncComponent } from "vue";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
@@ -39,6 +40,7 @@ const switchModeMutation = useMutation({
     }),
   onSuccess: (res) => {
     modeModalOpen.value = false;
+    clearSessionDrafts();
     ui.notify(
       "success",
       `已切换至${res.mode === "simulation" ? "仿真演练模式" : "真实云端模式"}`,

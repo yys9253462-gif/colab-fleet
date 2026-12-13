@@ -102,7 +102,7 @@ class TrainingWeightDownloadTest(unittest.TestCase):
                         button.click()
                     other = second.value
                     try:
-                        self.assertEqual(other.suggested_filename, f"{peer_name}-{peer_model}.safetensors")
+                        self.assertEqual(other.suggested_filename, f"{peer_name}-{peer_model}-adapter_model.safetensors")
                         self.assertEqual(Path(other.path()).read_bytes(), peer_body)
                     finally:
                         other.delete()
@@ -110,7 +110,7 @@ class TrainingWeightDownloadTest(unittest.TestCase):
                 held[0].continue_()
         download = saving.value
         try:
-            self.assertEqual(download.suggested_filename, f"{name}-{model}.safetensors")
+            self.assertEqual(download.suggested_filename, f"{name}-{model}-lora_weights.safetensors")
             self.assertEqual(Path(download.path()).read_bytes(), body)
         finally:
             download.delete()

@@ -30,6 +30,7 @@ func TestDynamicAPICacheHeadersSecurityHeadersAndRecipesPreserved(t *testing.T) 
 		Host:                 "127.0.0.1",
 		Port:                 18811,
 		Role:                 core.RoleAll,
+		TrustProxyHeaders:    true,
 		Mode:                 core.ModeSimulation,
 		DataDir:              tmp,
 		DBPath:               filepath.Join(tmp, "headers.db"),
@@ -60,6 +61,7 @@ func TestDynamicAPICacheHeadersSecurityHeadersAndRecipesPreserved(t *testing.T) 
 		}
 
 		reqHTTPS := httptest.NewRequest(http.MethodGet, p, nil)
+		reqHTTPS.RemoteAddr = "127.0.0.1:8080"
 		reqHTTPS.Header.Set("X-Forwarded-Proto", "https, http")
 		recHTTPS := httptest.NewRecorder()
 		application.Router.ServeHTTP(recHTTPS, reqHTTPS)
@@ -349,6 +351,7 @@ func TestReadyEndpointWithRealRedisBusDetectsOutage(t *testing.T) {
 		Host:                 "127.0.0.1",
 		Port:                 18819,
 		Role:                 core.RoleAll,
+		TrustProxyHeaders:    true,
 		Mode:                 core.ModeSimulation,
 		DataDir:              tmp,
 		DBPath:               filepath.Join(tmp, "redis_ready.db"),
@@ -387,6 +390,7 @@ func TestAccountBatchChangeInvalidatesPreflightCacheImmediately(t *testing.T) {
 		Host:                 "127.0.0.1",
 		Port:                 18821,
 		Role:                 core.RoleAll,
+		TrustProxyHeaders:    true,
 		Mode:                 core.ModeLive,
 		DataDir:              tmp,
 		DBPath:               filepath.Join(tmp, "preflight_batch_sync.db"),

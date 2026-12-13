@@ -43,7 +43,7 @@ func TestMCP11ToolsCallbacksAuditLoggingRatesAndDynamicPublicOrigin(t *testing.T
 
 	mcpSvc := mcp.NewService(
 		store,
-		mcp.WithDefaultMode(core.ModeLive),
+		mcp.WithDefaultMode(core.ModeLive), mcp.WithTrustProxyHeaders(true),
 		mcp.WithKeyVerifier(verifier),
 		mcp.WithGPUClaimer(func(_ context.Context, minVRAM float64, prio []string, holder string) (map[string]any, error) {
 			return map[string]any{"action": "claimed", "min_vram_gb": minVRAM, "gpu_priority": prio, "holder": holder}, nil
@@ -134,7 +134,8 @@ func TestMCP11ToolsCallbacksAuditLoggingRatesAndDynamicPublicOrigin(t *testing.T
 	// 5. 验证 GET /api/mcp/snippet 根据反代 Host + X-Forwarded-Proto 动态生成公网地址
 	reqSnip := httptest.NewRequest(http.MethodGet, "/api/mcp/snippet", nil)
 	reqSnip.Header.Set("Authorization", "Bearer "+adminToken)
-	reqSnip.Header.Set("Host", "nexus.prod.example.com")
+	reqSnip.RemoteAddr = "127.0.0.1:8080"
+	reqSnip.Host = "nexus.prod.example.com"
 	reqSnip.Header.Set("X-Forwarded-Proto", "https")
 	recSnip := httptest.NewRecorder()
 	r.ServeHTTP(recSnip, reqSnip)

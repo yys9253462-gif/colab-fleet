@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { powerShellRequest } from "../deployments/powerShellRequest";
 import "./gatewayDialogs.css";
 // 六模态三语言统一网关代码调试与一键连通测试弹窗（含语音转写 multipart 模板、零依赖语法着色、严格防注入转义且零明文令牌泄漏）
 import { computed, ref, watch } from "vue";
@@ -28,7 +29,7 @@ import HighlightedCodeBlock from "./HighlightedCodeBlock.vue";
 type GatewayPingResult = components["schemas"]["GatewayPingResult"];
 
 export type TesterModality = "chat" | "embeddings" | "image" | "video" | "audio" | "transcription";
-export type TesterLanguage = "curl" | "python" | "javascript";
+export type TesterLanguage = "curl" | "python" | "powershell" | "javascript";
 
 const SAFE_API_KEY_PLACEHOLDER = "YOUR_NEXUS_API_KEY";
 
@@ -122,6 +123,7 @@ const MODALITY_LIST: readonly ModalityMeta[] = [
 
 const LANGUAGE_TABS: ReadonlyArray<{ key: TesterLanguage; label: string }> = [
   { key: "curl", label: "cURL 命令" },
+  { key: "powershell", label: "PowerShell 7" },
   { key: "python", label: "Python" },
   { key: "javascript", label: "JavaScript" }
 ];
@@ -131,6 +133,7 @@ const props = withDefaults(
     open: boolean;
     initialModality?: TesterModality;
     initialModel?: string;
+    initialBaseUrl?: string;
   }>(),
   { initialModality: "chat", initialModel: "" }
 );
@@ -140,6 +143,14 @@ const emit = defineEmits<{
 }>();
 
 function resolveDefaultBaseUrl(): string {
+  if (props.initialBaseUrl) {
+    try {
+      const target = new URL(props.initialBaseUrl);
+      if (["https:", "http:"].includes(target.protocol) && !target.username && !target.password && !target.search && !target.hash) {
+        return target.href.replace(/\/+$/, "");
+      }
+    } catch { /* 地址无效时使用当前面板 */ }
+  }
   if (typeof window !== "undefined") {
     return new URL(resolveApiUrl("/v1"), window.location.href).toString().replace(/\/+$/, "");
   }
@@ -272,6 +283,8 @@ const generatedCode = computed(() => {
   if (mod === "transcription") {
     const safeFileName = effectivePrompt.value.replace(/[\u0000-\u001f\u007f"'\\;$`]/g, "").trim() || "sample.wav";
     const model = effectiveModel.value;
+    if (lang === "powershell") return powerShellRequest(url, SAFE_API_KEY_PLACEHOLDER,
+      { model, response_format: asrResponseFormat.value }, undefined, safeFileName);
     if (lang === "curl") {
       return [
         `# 星穹算力台 · 语音转写（请将 ${SAFE_API_KEY_PLACEHOLDER} 替换为统一网关专属密钥）`,
@@ -329,6 +342,9 @@ const generatedCode = computed(() => {
     ].join("\n");
   }
 
+  if (lang === "powershell") return powerShellRequest(url, SAFE_API_KEY_PLACEHOLDER,
+    payload, mod === "audio" ? "output." + audioFormat.value : undefined);
+
   if (lang === "curl") {
     const bodyStr = JSON.stringify(payload);
     const lines = [
@@ -384,7 +400,8 @@ const generatedCode = computed(() => {
       "",
       `endpoint = ${toPythonString(url)}`,
       `api_key = ${toPythonString(SAFE_API_KEY_PLACEHOLDER)}`,
-      `payload = ${JSON.stringify(payload, null, 4)}`,
+      "import json",
+      `payload = json.loads(${toPythonString(JSON.stringify(payload))})`,
       "",
       "resp = httpx.post(",
       "    endpoint,",
@@ -456,7 +473,7 @@ function resetDefaults(): void {
 }
 
 const highlightLang = computed(() =>
-  language.value === "curl" ? "bash" : language.value === "python" ? "python" : "javascript"
+  language.value === "curl" ? "bash" : language.value
 );
 </script>
 

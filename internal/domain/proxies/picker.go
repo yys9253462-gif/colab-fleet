@@ -89,7 +89,7 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 			n.id ASC
 	`, where)
 
-	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
+	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("检索区域可用代理节点失败: %w", err)
 	}
@@ -134,7 +134,7 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 			v := int(c.latency.Int64)
 			latPtr = &v
 		}
-		return s.trackDialer(&RegionDialer{
+		rd, err := s.trackCurrentDialer(ctx, &RegionDialer{
 			Dialer:      dialer,
 			DialContext: dialer.DialContext,
 			NodeID:      c.id,
@@ -145,7 +145,11 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 			RegionFlag:  c.regionFlag,
 			LatencyMs:   latPtr,
 			IsDirect:    false,
-		}), nil
+		}, c.cfgEnc)
+		if err == nil {
+			return rd, nil
+		}
+		lastErr = err
 	}
 
 	if lastErr != nil {

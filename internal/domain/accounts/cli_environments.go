@@ -474,31 +474,38 @@ func (s *Service) cleanupCLIEnvironments(ctx context.Context) error {
 		return err
 	}
 	for _, id := range ids {
-		root, err := cliProfilesRoot(s.settings.DataDir, false)
-		if err != nil {
+		if err := s.cleanupExpiredCLIEnvironment(ctx, id); err != nil {
 			return err
 		}
-		if !cliEnvironmentID.MatchString(id) {
-			return ErrInvalidInput
-		}
-		lockPath := filepath.Join(root, id+".login.lock")
-		lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			continue
-		}
-		if err := s.removeCLIProfile(id); err != nil {
-			lease.Close()
-			return err
-		}
-		if _, err := s.store.SQL.ExecContext(ctx, "DELETE FROM cli_account_environments WHERE id=? AND result_status='expired'", id); err != nil {
-			lease.Close()
-			return err
-		}
-		lease.Close()
-		_ = os.Remove(lockPath)
 	}
+	return nil
+}
+
+func (s *Service) cleanupExpiredCLIEnvironment(ctx context.Context, id string) error {
+	root, err := cliProfilesRoot(s.settings.DataDir, false)
+	if err != nil {
+		return err
+	}
+	if !cliEnvironmentID.MatchString(id) {
+		return ErrInvalidInput
+	}
+	lockPath := filepath.Join(root, id+".login.lock")
+	lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if err := s.removeCLIProfile(id); err != nil {
+		lease.Close()
+		return err
+	}
+	if _, err := s.store.SQL.ExecContext(ctx, "DELETE FROM cli_account_environments WHERE id=? AND result_status='expired'", id); err != nil {
+		lease.Close()
+		return err
+	}
+	lease.Close()
+	_ = os.Remove(lockPath)
 	return nil
 }

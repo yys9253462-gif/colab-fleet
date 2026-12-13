@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,7 @@ type Dialer struct {
 	mu               sync.RWMutex
 	instance         *box.Box
 	outbound         adapter.Outbound
+	fallbacks        []adapter.Outbound
 	cfg              NodeConfig
 	allowPrivateDest bool
 	closed           bool
@@ -86,6 +88,7 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 	if err != nil {
 		return nil, err
 	}
+	var alternatives []string
 	if !dOpts.allowPrivateServerForTest {
 		// 生产环境无条件执行公网 IP / DNS SSRF 实解析复核（未注入自定义 resolver 时默认走系统解析器），
 		// 并将域名节点锁死为经校验的公网 IP 建连，彻底杜绝 DNS 重绑定 TOCTOU 绕过。
@@ -121,6 +124,11 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 			}
 			if chosen, ok := selectPreferredPublicAddr(pinnedAddrs); ok {
 				normCfg.Server = chosen.String()
+				for _, ip := range pinnedAddrs {
+					if ip != chosen && !slices.Contains(alternatives, ip.String()) {
+						alternatives = append(alternatives, ip.String())
+					}
+				}
 			}
 		}
 	}
@@ -162,6 +170,16 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		},
 	}
 
+	// 复用同一组已完成安全校验的解析结果，所有出口均沿用原始 SNI 和 Host。
+	for i, ip := range alternatives {
+		next := normCfg
+		next.Server = ip
+		proxy, err := BuildSingboxOutbound(fmt.Sprintf("proxy-%d", i+1), next, buildOpts)
+		if err != nil {
+			return nil, err
+		}
+		boxOpts.Outbounds = append(boxOpts.Outbounds, proxy)
+	}
 	// 采用独立根上下文托管 sing-box 生命周期，避免单次调用 ctx 取消拖死复用的拨号器实例。
 	boxCtx := buildBoxContext(context.Background())
 	inst, err := box.New(box.Options{
@@ -182,8 +200,18 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		return nil, errors.New("内嵌代理出站初始化失败：未找到主出站句柄")
 	}
 
+	var fallbacks []adapter.Outbound
+	for i := range alternatives {
+		next, ok := inst.Outbound().Outbound(fmt.Sprintf("proxy-%d", i+1))
+		if !ok || next == nil {
+			_ = inst.Close()
+			return nil, errors.New("未找到候补代理出站")
+		}
+		fallbacks = append(fallbacks, next)
+	}
 	return &Dialer{
 		instance:         inst,
+		fallbacks:        fallbacks,
 		outbound:         out,
 		cfg:              normCfg,
 		allowPrivateDest: dOpts.allowPrivateTargetForTest,
@@ -201,6 +229,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, errors.New("代理拨号器已关闭")
 	}
 	out := d.outbound
+	fallbacks := d.fallbacks
 	cfg := d.cfg
 	allowPrivateDest := d.allowPrivateDest
 	d.mu.RUnlock()
@@ -219,11 +248,34 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	if !dest.IsValid() {
 		return nil, fmt.Errorf("目标连接地址无效：%s", SanitizeError(addr, 80))
 	}
-	conn, err := out.DialContext(ctx, network, dest)
-	if err != nil {
-		return nil, fmt.Errorf("经由代理连接失败：%s", ScrubSecrets(err.Error(), cfg))
+	for index := 0; ; index++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attempt := ctx
+		var cancel context.CancelFunc
+		if left := len(fallbacks) - index; left > 0 {
+			budget := 5 * time.Second
+			if deadline, ok := ctx.Deadline(); ok {
+				budget = time.Until(deadline) / time.Duration(left+1)
+			}
+			attempt, cancel = context.WithTimeout(ctx, budget)
+		}
+		conn, err := out.DialContext(attempt, network, dest)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if index == len(fallbacks) {
+			return nil, fmt.Errorf("经由代理连接失败：%s", ScrubSecrets(err.Error(), cfg))
+		}
+		out = fallbacks[index]
 	}
-	return conn, nil
 }
 
 // HTTPTransport 返回已注入本原生拨号器的安全 *http.Transport（严禁读取系统环境代理）。
@@ -314,6 +366,7 @@ func (d *Dialer) Close() error {
 	inst := d.instance
 	d.instance = nil
 	d.outbound = nil
+	d.fallbacks = nil
 	d.mu.Unlock()
 	if inst != nil {
 		return inst.Close()

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias } from "@/shared/utils/format";
+const ui = useUiStore();
 // 系统操作审计日志分页表子组件（支持中文化动作副标、翻页防闪烁、点击行展开完整详情与一键复制、筛选重置）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -93,7 +96,16 @@ const auditQuery = useQuery({
   placeholderData: keepPreviousData
 });
 
-const items = computed<AuditLogOut[]>(() => auditQuery.data.value?.items ?? []);
+const items = computed<AuditLogOut[]>(() => {
+  const rows = auditQuery.data.value?.items ?? [];
+  if (!ui.privacyMask) return rows;
+  return rows.map(row => ({
+    ...row,
+    actor: row.actor ? maskAccountAlias(row.actor) : row.actor,
+    resource: row.resource ? "隐私模式已隐藏" : row.resource,
+    detail: row.detail ? "隐私模式已隐藏" : row.detail
+  }));
+});
 const total = computed(() => auditQuery.data.value?.total ?? 0);
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
 // 清理或筛选后总页数变少时把当前页拉回范围内，避免停在越界空页。

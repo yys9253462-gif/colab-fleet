@@ -35,6 +35,7 @@ func scanRecipeRow(sc rowScanner) (RecipeOut, error) {
 	_ = json.Unmarshal([]byte(wfRaw), &out.WorkflowJSON)
 	out.ExtractedParams = []map[string]any{}
 	_ = json.Unmarshal([]byte(epRaw), &out.ExtractedParams)
+	out.DefaultVRAMGB = EstimateDynamicVRAMGB(out, nil)
 	return out, nil
 }
 

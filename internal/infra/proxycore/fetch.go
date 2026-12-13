@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // FetchOptions 控制远程订阅安全拉取时的可选超时、大小限制与测试注入解析器。
@@ -239,6 +240,12 @@ func extractSuggestedName(cd string) string {
 }
 
 func trimRunes(s string, max int) string {
+	s = strings.Map(func(ch rune) rune {
+		if unicode.IsControl(ch) {
+			return -1
+		}
+		return ch
+	}, s)
 	r := []rune(s)
 	if len(r) > max {
 		return string(r[:max])

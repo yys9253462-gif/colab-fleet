@@ -73,7 +73,7 @@ const trend = computed(() => {
     const y = max === min ? 12 : 22 - 20 * (rate - min) / (max - min);
     return `${x.toFixed(2)},${y.toFixed(2)}`;
   }).join(" ");
-  const label = `生成速度趋势 · ${samples.length} 次观测 · ${formatRate(min)}–${formatRate(max)} token/s`;
+  const label = `生成速度趋势 · ${samples.length} 次观测 · ${formatRate(min)}–${formatRate(max)} 词元/秒`;
   return { points, label, timeRange: `${formatDateTime(first)} 至 ${formatDateTime(last)}` };
 });
 </script>
@@ -92,7 +92,7 @@ const trend = computed(() => {
         <dd class="whitespace-nowrap">
           <template v-if="rate.value !== null">
             <strong class="nexus-display text-lg font-semibold text-nexus-text">{{ rate.value }}</strong>
-            <span class="ml-1 text-[11px] text-nexus-muted">token/s</span>
+            <span class="ml-1 text-[11px] text-nexus-muted">词元/秒</span>
           </template>
           <span v-else class="text-nexus-muted" aria-label="暂无数据">—</span>
         </dd>

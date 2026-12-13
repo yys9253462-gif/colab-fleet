@@ -1,3 +1,4 @@
+import { powerShellRequest } from "./powerShellRequest";
 import { audioCapabilities, musicSample, musicStyle, speechSample } from "../playground/audioCapabilities";
 
 const quoteSh = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -12,6 +13,7 @@ export function makeGatewayExample(protocol: string, baseUrl: string, model: str
   if (audio && (!caps.speech || (transcription && caps.transcription))) {
     const endpoint = baseUrl.replace(/\/$/, "") + "/audio/transcriptions";
     return {
+      powershell: powerShellRequest(endpoint, key, { model, response_format: "json" }, undefined, "sample.wav"),
       curl: ["curl --fail-with-body --max-time 600", quoteSh(endpoint), "-H", quoteSh("Authorization: Bearer " + key),
         "--form-string", quoteSh("model=" + model), "--form-string 'response_format=json'", "--form 'file=@sample.wav'"].join(" "),
       python: ["import httpx", "", 'with open("sample.wav", "rb") as audio:', "    response = httpx.post(",
@@ -54,7 +56,7 @@ export function makeGatewayExample(protocol: string, baseUrl: string, model: str
   ].join(" ");
   const python = [
     "import json", "from urllib.request import Request, urlopen",
-    ...(protocol !== "openai-chat" ? ["from pathlib import Path"] : []),
+    ...(audio || protocol === "openai-image" || protocol === "openai-video" ? ["from pathlib import Path"] : []),
     ...(protocol === "openai-image" || protocol === "openai-video" ? ["import base64"] : []),
     "", "payload = " + JSON.stringify(payload, null, 4), "request = Request(",
     "    " + JSON.stringify(url) + ",",
@@ -62,7 +64,7 @@ export function makeGatewayExample(protocol: string, baseUrl: string, model: str
     '    headers={"Content-Type": "application/json", "Authorization": ' + JSON.stringify(auth) + "},",
     ")", "with urlopen(request, timeout=600) as response:", "    data = response.read()", readResult
   ].join("\n");
-  return { curl, python };
+  return { curl, python, powershell: powerShellRequest(url, key, payload, audio ? "output.wav" : undefined) };
 }
 
 function mediaResult(filename: string) {

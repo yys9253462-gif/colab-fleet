@@ -13,7 +13,7 @@ type VoiceProfile = components["schemas"]["VoiceProfile"];
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{
   (e: "update:open", v: boolean): void;
-  (e: "changed"): void;
+  (e: "changed", values: VoiceProfile[]): void;
 }>();
 
 const ui = useUiStore();
@@ -37,16 +37,19 @@ const pendingDeleteId = ref("");
 let sourceVersion = 0;
 let recorder: MediaRecorder | null = null;
 let player: HTMLAudioElement | null = null;
-const urls: string[] = [];
+let previewController: AbortController | undefined;
+let playingUrl = "";
+let deleteTimer = 0;
 
 const nameValid = computed(() => /^[\p{Script=Han}A-Za-z0-9_-]{1,40}$/u.test(name.value.trim()));
 const canSave = computed(() => nameValid.value && wavB64.value !== "" && !busy.value);
 
-async function loadVoices(): Promise<void> {
+async function loadVoices(notify = false): Promise<void> {
   loadingList.value = true;
   try {
     const res = await apiFetch<{ items: VoiceProfile[] | null }>("/api/gateway/voices");
     voices.value = res.items ?? [];
+    if (notify) emit("changed", voices.value);
   } catch (err) {
     ui.notify("error", "读取音色失败", err instanceof Error ? err.message : "");
   } finally {
@@ -211,8 +214,7 @@ async function save(): Promise<void> {
     name.value = "";
     refText.value = "";
     clearAudio();
-    await loadVoices();
-    emit("changed");
+    await loadVoices(true);
   } catch (err) {
     ui.notify("error", "保存音色失败", err instanceof Error ? err.message : "");
   } finally {
@@ -220,24 +222,44 @@ async function save(): Promise<void> {
   }
 }
 
-async function preview(v: VoiceProfile): Promise<void> {
-  if (playingId.value === v.id) {
-    player?.pause();
-    playingId.value = "";
-    return;
+function stopPreview() {
+  previewController?.abort();
+  previewController = undefined;
+  if (player) {
+    player.onended = null;
+    player.onerror = null;
+    player.pause();
+    player.removeAttribute("src");
+    player = null;
   }
+  if (playingUrl) URL.revokeObjectURL(playingUrl);
+  playingUrl = "";
+  playingId.value = "";
+}
+
+async function preview(v: VoiceProfile): Promise<void> {
+  const toggleOff = playingId.value === v.id;
+  stopPreview();
+  if (toggleOff) return;
+  const controller = new AbortController();
+  previewController = controller;
+  playingId.value = v.id;
   try {
-    const res = await apiFetch<{ audio_b64: string }>(`/api/gateway/voices/${encodeURIComponent(v.id)}/audio`);
+    const res = await apiFetch<{ audio_b64: string }>(`/api/gateway/voices/${encodeURIComponent(v.id)}/audio`, { signal: controller.signal });
+    if (controller.signal.aborted || !props.open) return;
     const bytes = Uint8Array.from(atob(res.audio_b64), (c) => c.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
-    urls.push(url);
-    player?.pause();
-    player = new Audio(url);
-    player.onended = () => (playingId.value = "");
-    playingId.value = v.id;
+    playingUrl = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+    player = new Audio(playingUrl);
+    player.onended = () => { if (controller === previewController) stopPreview(); };
+    player.onerror = () => {
+      if (controller !== previewController) return;
+      stopPreview();
+      ui.notify("error", "音色试听失败，请检查录音格式");
+    };
     await player.play();
   } catch (err) {
-    playingId.value = "";
+    if (previewController !== controller) return;
+    stopPreview();
     ui.notify("error", "试听失败", err instanceof Error ? err.message : "");
   }
 }
@@ -245,32 +267,30 @@ async function preview(v: VoiceProfile): Promise<void> {
 async function remove(v: VoiceProfile): Promise<void> {
   if (pendingDeleteId.value !== v.id) {
     pendingDeleteId.value = v.id;
-    window.setTimeout(() => {
+    window.clearTimeout(deleteTimer);
+    deleteTimer = window.setTimeout(() => {
       if (pendingDeleteId.value === v.id) pendingDeleteId.value = "";
     }, 4000);
     return;
   }
+  window.clearTimeout(deleteTimer);
   pendingDeleteId.value = "";
+  if (playingId.value === v.id) stopPreview();
   try {
     await apiFetch(`/api/gateway/voices/${encodeURIComponent(v.id)}`, { method: "DELETE" });
-    await loadVoices();
-    emit("changed");
+    await loadVoices(true);
   } catch (err) {
     ui.notify("error", "删除失败", err instanceof Error ? err.message : "");
   }
 }
 
 function stopAll(): void {
-  player?.pause();
-  playingId.value = "";
-  cancelPendingAudio();
+  stopPreview();
+  window.clearTimeout(deleteTimer);
+  clearAudio();
 }
 
-onBeforeUnmount(() => {
-  stopAll();
-  urls.forEach((u) => URL.revokeObjectURL(u));
-  if (wavUrl.value) URL.revokeObjectURL(wavUrl.value);
-});
+onBeforeUnmount(stopAll);
 </script>
 
 <template>

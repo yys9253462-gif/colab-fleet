@@ -147,6 +147,13 @@ Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
     Trigger-Loaded
     if ($session.Worker -or $opened.Count -ne 5 -or $opened[4] -ne 'http://127.0.0.1:17654/') { throw '原生入口意外触发云卡检查' }
     Show-Sample 'native'
+    $nativeSession = $session
+    . $uiFile
+    Trigger-Loaded
+    if ($session.Worker -or $session.Mode -ne 'forwarded' -or -not $nativeSession.Wake.WaitOne(0)) {
+        throw '原生面板已打开时无参数双击必须唤醒原窗口，不能进入安装流程'
+    }
+    $nativeSession.Wake.Dispose()
     . $uiFile -NativeAddress 'http://127.0.0.1:17654/' -NoAutoOpen
     Trigger-Loaded
     if ($session.Worker -or $opened.Count -ne 5 -or $session.Mode -ne 'native') { throw '升级后应只恢复原生状态窗口' }

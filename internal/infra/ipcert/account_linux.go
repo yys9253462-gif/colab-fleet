@@ -4,7 +4,22 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+func publishAccount(root *os.Root, stage string) error {
+	d, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	fd := int(d.Fd())
+	if err = unix.Renameat2(fd, stage, fd, accountFile, unix.RENAME_NOREPLACE); err != nil {
+		return err
+	}
+	return d.Sync()
+}
 
 // VPS 上只使用当前安装用户拥有的独立账号文件，拒绝其他位置指向这里的硬链接。
 func privateAccountPath(path string, info os.FileInfo) bool {

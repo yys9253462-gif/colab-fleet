@@ -5,17 +5,21 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const maxSampleBytes = 8 << 20
 
 func (s *Service) hasSavedSample(j Job) bool {
 	if j.samplePublished != nil && !*j.samplePublished {
 		return false
 	}
 	info, err := os.Lstat(filepath.Join(s.jobDir(j.ID), "sample.wav"))
-	return err == nil && info.Mode().IsRegular() && info.Size() > 0
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxSampleBytes
 }
 
 func (s *Service) publishTrainingSample(ctx context.Context, j Job, out map[string]any) ([]byte, error) {
@@ -25,7 +29,7 @@ func (s *Service) publishTrainingSample(ctx context.Context, j Job, out map[stri
 	files, _ := out["files"].(map[string]any)
 	meta, _ := files["sample.wav"].(map[string]any)
 	size, _ := meta["size"].(float64)
-	if size <= 0 {
+	if size <= 0 || size > maxSampleBytes || float64(int64(size)) != size {
 		return nil, errors.New("本次导出没有可用的试听")
 	}
 	dir := s.jobDir(j.ID)
@@ -34,7 +38,13 @@ func (s *Service) publishTrainingSample(ctx context.Context, j Job, out map[stri
 		return nil, errors.New("本次试听未保存：无法创建临时文件")
 	}
 	defer os.Remove(tmp.Name())
-	downloadErr := s.nodes.DownloadFromNode(ctx, j.NodeID, remoteJobDir(j.ID)+"/out/sample.wav", tmp)
+	dctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	target := struct {
+		io.Writer
+		io.Closer
+	}{&limitedWriter{w: tmp, n: int64(size)}, tmp}
+	downloadErr := s.nodes.DownloadFromNode(dctx, j.NodeID, remoteJobDir(j.ID)+"/out/sample.wav", target)
 	closeErr := tmp.Close()
 	if downloadErr != nil {
 		return nil, errors.New("本次试听未保存：下载未完成")

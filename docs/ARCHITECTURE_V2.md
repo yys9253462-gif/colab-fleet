@@ -11,7 +11,7 @@ Go 程序通过 `go:embed` 内嵌 Vue 3 前端产物、54 款 YAML 配方、远�
 - `internal/core`：配置、口令哈希（`PBKDF2-HMAC-SHA256`）、加密保险箱（二代 `AES-256-GCM` + 透明兼容一代 `Fernet`）。
 - `internal/infra`：双模数据库（`db`）、双模事件与分布式锁总线（`bus`）、全原生谷歌协议与隧道（`colab`）、代码级内嵌全协议代理核与防内网探测（`proxycore`）。
 - `internal/catalog` & `internal/runtimes`：内嵌声明式模型目录与远端脚本（推理服务、部署启动、显卡重置、音色训练）。
-- `internal/domain`：十一个垂直业务域（`auth`、`accounts`、`proxies`、`pool`、`racer`、`recipes`、`gateway`、`workbench`、`ledger`、`mcp`、`training`）。
+- `internal/domain`：十三个垂直业务域（`auth`、`accounts`、`cu`、`deployments`、`proxies`、`pool`、`racer`、`recipes`、`gateway`、`workbench`、`ledger`、`mcp`、`training`）。
 - `internal/migratev1`：一代 `22` 张数据库表、`Fernet` 密文与隔离钥匙串只读无损迁移引擎。
 - `web/`：`Vue 3.5` + `TypeScript` + `Vite 6` + `Vue Router 4`（按页懒加载）+ `Pinia` + `TanStack Vue Query` + 自动生成 `OpenAPI 3.1` 强类型客户端。
 

@@ -24,6 +24,15 @@ LEGAL_FILE = re.compile(r"^(?:licen[sc]e|copying|notice|copyright|patents|attrib
 VUE_DEVTOOLS_LICENSE_SHA = "050bbca6960784db52ff387271bf2ecc5cbed7cf8581b415d528a6ecb6585015"
 
 
+def is_legal_file(relative):
+    path = Path(relative)
+    if "testdata" in path.parts or not LEGAL_FILE.match(path.name):
+        return False
+    return path.suffix.lower() not in {
+        ".go", ".py", ".rs", ".c", ".h", ".cpp", ".ts", ".js", ".jsx", ".tsx", ".vue", ".mjs", ".cjs", ".map", ".json", ".svg",
+    }
+
+
 def go(*args, **env):
     build_env = dict(os.environ, GOPROXY="https://proxy.golang.org", GONOSUMDB="none",
                      GONOPROXY="none", GOSUMDB="sum.golang.org", GOWORK="off")
@@ -78,7 +87,7 @@ def collect_go(archive, buf, build_dir):
         add(archive, f"go-toolchain/{file}", data)
         notice(buf, file, data)
     for source in sorted((goroot / "src").rglob("*")):
-        if source.is_file() and LEGAL_FILE.match(source.name):
+        if source.is_file() and is_legal_file(source.relative_to(goroot)):
             rel = source.relative_to(goroot).as_posix()
             data = source.read_bytes()
             add(archive, f"go-toolchain/{rel}", data)
@@ -104,7 +113,7 @@ def collect_go(archive, buf, build_dir):
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 hashes.update(f"{digest}  {member}\n".encode())
                 parts = member.split(f"@{version}/", 1)
-                if len(parts) == 2 and LEGAL_FILE.match(parts[1]) and "/" not in parts[1]:
+                if len(parts) == 2 and is_legal_file(parts[1]):
                     notice(buf, parts[1], module.read(member))
             if "h1:" + base64.b64encode(hashes.digest()).decode() != expected:
                 raise RuntimeError(f"模块缓存校验失败 {name}@{version}")
@@ -179,7 +188,7 @@ def collect_web(archive, buf):
                 if source.is_symlink():
                     raise RuntimeError(f"依赖中发现意外文件链接 {name}/{relative}")
                 add(archive, f"{prefix}/{relative}", source)
-                if LEGAL_FILE.match(file):
+                if is_legal_file(relative):
                     notices.append((relative, source.read_bytes()))
         if not notices and (name, version) == ("@vue/devtools-api", "6.6.4"):
             data = (ROOT / "scripts/release-notices/vue-devtools-api-6.6.4-MIT.txt").read_bytes()

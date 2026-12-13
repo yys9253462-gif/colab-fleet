@@ -249,6 +249,15 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 
 	// 「我的音色」：voice 是已保存的克隆音色名时，只路由到支持克隆的内置模型，并把参考录音随请求下发。
 	reqVoice, _ := payload["voice"].(string)
+	// 只取首选部署的默认音色用于查库，不把未知自定义名称当作厂商预设下发。
+	if len(targets) > 0 && targets[0].Tuning != nil {
+		tune := targets[0].Tuning
+		if tune.OverrideClient || strings.TrimSpace(reqVoice) == "" || strings.EqualFold(reqVoice, "default") {
+			if name := strings.TrimSpace(tune.Voice); name != "" {
+				reqVoice = name
+			}
+		}
+	}
 	cloneVoice, vErr := s.lookupVoice(r.Context(), reqVoice)
 	if vErr != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "读取音色失败", "server_error", "voice_lookup_failed")
@@ -316,6 +325,9 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
 		}
+		delete(forward, "lora_id")
+		delete(forward, "reference_audio_b64")
+		delete(forward, "reference_text")
 		ApplyTuningToAudioPayload(forward, compatibleAudioTuning(target))
 		if cloneVoice != nil {
 			forward["voice"] = "default"
@@ -490,9 +502,12 @@ func (s *Service) retryAfterLoraPush(ctx context.Context, callErr error, voice *
 		return &UpstreamStatusError{StatusCode: http.StatusServiceUnavailable, ErrorCode: "voice_uploading",
 			Message: fmt.Sprintf("正在把训练音色「%s」（%.1f GB）传到这张卡，约需 %d 分钟，请稍后重试", voice.name, float64(size)/(1<<30), mins)}, true
 	}
-	pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
-	defer cancel()
-	if err := s.loraPusher(pushCtx, target.NodeID, voice.id, dir); err != nil {
+	_, err, _ = s.voiceFlights.Do(target.NodeID+"|"+voice.id, func() (any, error) {
+		pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		defer cancel()
+		return nil, s.loraPusher(pushCtx, target.NodeID, voice.id, dir)
+	})
+	if err != nil {
 		return fmt.Errorf("把训练音色推送到节点失败：%w", err), true
 	}
 	// 推送完成时调用方可能已经断开，此时跳过同一节点上的第二次推理。

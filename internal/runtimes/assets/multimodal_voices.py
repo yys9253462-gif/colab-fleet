@@ -18,10 +18,20 @@ def _reference_wav_path(req: _AudReq) -> Optional[str]:
     cache_dir = Path(tempfile.gettempdir()) / "nexus_voice_refs"
     cache_dir.mkdir(mode=0o700, exist_ok=True)
     path = cache_dir / (hashlib.sha256(raw).hexdigest()[:32] + ".wav")
+    if path.is_symlink() or cache_dir.is_symlink():
+        raise HTTPException(status_code=422, detail="参考音频缓存目录不可用")
     if not path.is_file():
-        tmp = path.with_suffix(".tmp")
-        tmp.write_bytes(raw)
-        os.replace(tmp, path)
+        with tempfile.NamedTemporaryFile(dir=cache_dir, delete=False) as tmp:
+            tmp.write(raw)
+        try:
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+        # 只回收本服务命名的哈希缓存，不碰其他文件。
+        import re
+        old = [p for p in cache_dir.iterdir() if p != path and re.fullmatch(r"[0-9a-f]{32}\.wav", p.name) and not p.is_symlink() and p.is_file()]
+        for stale in sorted(old, key=lambda p: p.stat().st_mtime, reverse=True)[31:]:
+            stale.unlink(missing_ok=True)
     return str(path)
 
 
@@ -43,9 +53,7 @@ def _apply_voxcpm_lora(pipe: Any, lora_id: Optional[str]) -> None:
         return
     if not _VOXCPM_LORA_READY:
         raise HTTPException(status_code=422, detail="当前 VoxCPM 版本不支持训练音色，请重新部署 VoxCPM2")
-    lora_dir = Path(VOICE_LORA_DIR) / lid
-    if not (lora_dir / "lora_weights.safetensors").is_file():
-        raise HTTPException(status_code=409, detail="lora_missing")
+    lora_dir = _trained_dir(lid, "lora_weights.safetensors")
     if _VOXCPM_LORA_CURRENT != lid:
         if _VOXCPM_LORA_CURRENT:
             pipe.unload_lora()
@@ -58,7 +66,13 @@ def _apply_voxcpm_lora(pipe: Any, lora_id: Optional[str]) -> None:
 
 
 def _trained_dir(lora_id: str, weight_file: str) -> Path:
-    d = Path(VOICE_LORA_DIR) / lora_id
+    import re
+    base = Path(VOICE_LORA_DIR)
+    if not re.fullmatch(r"voice-[a-f0-9]{12}", lora_id) or base.is_symlink():
+        raise HTTPException(status_code=422, detail="训练音色标识无效")
+    d = base / lora_id
+    if d.is_symlink() or d.resolve().parent != base.resolve() or (d / weight_file).is_symlink():
+        raise HTTPException(status_code=422, detail="训练音色目录异常")
     if not (d / weight_file).is_file():
         raise HTTPException(status_code=409, detail="lora_missing")
     return d
@@ -112,7 +126,13 @@ def _qwen_trained_pipe(lora_id: str) -> Any:
                 import shutil
 
                 shutil.copytree(src, dst) if src.is_dir() else shutil.copy2(src, dst)
-    while len(_QWEN_TRAINED) >= 2:
+    import torch
+    cuda = getattr(torch.cuda, "is_available", lambda: True)()
+    device = "cuda:0" if cuda else "cpu"
+    capacity = 2
+    if not cuda or (hasattr(torch.cuda, "get_device_properties") and torch.cuda.get_device_properties(0).total_memory < 20 * 1024**3):
+        capacity = 1
+    while len(_QWEN_TRAINED) >= capacity:
         _QWEN_TRAINED.pop(next(iter(_QWEN_TRAINED)))
         import gc
 
@@ -127,8 +147,8 @@ def _qwen_trained_pipe(lora_id: str) -> Any:
     from qwen_tts import Qwen3TTSModel
 
     try:
-        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map="cuda:0", dtype=_pick_torch_dtype(), attn_implementation="sdpa")
+        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=_pick_torch_dtype() if cuda else torch.float32, attn_implementation="sdpa")
     except TypeError:
-        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map="cuda:0", dtype=_pick_torch_dtype())
+        pipe = Qwen3TTSModel.from_pretrained(str(d), device_map=device, dtype=_pick_torch_dtype() if cuda else torch.float32)
     _QWEN_TRAINED[lora_id] = pipe
     return pipe

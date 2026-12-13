@@ -333,22 +333,28 @@ func (s *Service) ToggleRegionNodes(ctx context.Context, regionCode string, enab
 		enVal = 1
 	}
 	var regionNodeIDs []string
-	if !enabled {
-		regionNodeIDs = s.nodeIDsWhere(ctx, `UPPER(region_code) = ?`, rc)
-	}
 	nowISO := core.UTCNowISO()
 	var affected int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(
+		regionNodeIDs = nil
+		rows, execErr := s.store.SQL.QueryContext(
 			ctx,
-			`UPDATE proxy_nodes SET enabled = ?, updated_at = ? WHERE UPPER(region_code) = ?`,
+			`UPDATE proxy_nodes SET enabled = ?, updated_at = ? WHERE UPPER(region_code) = ? RETURNING id`,
 			enVal, nowISO, rc,
 		)
 		if execErr != nil {
 			return execErr
 		}
-		affected, _ = res.RowsAffected()
-		return nil
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			regionNodeIDs = append(regionNodeIDs, id)
+		}
+		affected = int64(len(regionNodeIDs))
+		return rows.Err()
 	})
 	if err != nil {
 		return 0, fmt.Errorf("按地区批量切换代理节点状态失败: %w", err)

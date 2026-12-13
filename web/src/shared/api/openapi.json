@@ -1266,6 +1266,7 @@
         "properties": {
           "current_password": {
             "description": "当前口令",
+            "maxLength": 128,
             "minLength": 1,
             "type": "string"
           },
@@ -6651,6 +6652,11 @@
           "default_quant": {
             "type": "string"
           },
+          "default_vram_gb": {
+            "description": "按配方默认参数估算的显存，单位 GiB",
+            "format": "double",
+            "type": "number"
+          },
           "description": {
             "type": "string"
           },
@@ -8727,6 +8733,14 @@
             "format": "double",
             "type": "number"
           },
+          "include_node_capacity": {
+            "description": "附带当前模式在线节点容量",
+            "type": "boolean"
+          },
+          "model_id": {
+            "description": "本次部署实际使用的模型仓库",
+            "type": "string"
+          },
           "model_params_b": {
             "description": "模型参数量（单位：十亿；未传时按配方回填或默认 14）",
             "format": "double",
@@ -8738,6 +8752,10 @@
           },
           "recipe_id": {
             "description": "可选模型配方编号，传入时自动回填对应参数量、量化精度与磁盘需求",
+            "type": "string"
+          },
+          "reconfigure_deployment_id": {
+            "description": "原地重配的部署编号，用于核算可回收显存",
             "type": "string"
           }
         },
@@ -8759,12 +8777,25 @@
             "format": "double",
             "type": "number"
           },
+          "estimate_basis": {
+            "description": "预估依据：architecture 模型结构、recipe_baseline 配方基线、generic 通用估算",
+            "type": "string"
+          },
           "estimated_disk_gb": {
             "format": "double",
             "type": "number"
           },
           "input": {
             "$ref": "#/components/schemas/VRAMMatrixRequest"
+          },
+          "node_capacities": {
+            "items": {
+              "$ref": "#/components/schemas/VRAMNodeCapacity"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "recommended_gpu": {
             "type": [
@@ -8796,6 +8827,7 @@
           }
         },
         "required": [
+          "estimate_basis",
           "input",
           "required_vram_gb",
           "breakdown",
@@ -8806,6 +8838,38 @@
           "safe_alternatives",
           "advice",
           "tiers"
+        ],
+        "type": "object"
+      },
+      "VRAMNodeCapacity": {
+        "additionalProperties": false,
+        "properties": {
+          "active_deployments": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "node_id": {
+            "type": "string"
+          },
+          "occupied_vram_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "replace_occupied_vram_gb": {
+            "format": "double",
+            "type": "number"
+          },
+          "total_vram_gb": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "node_id",
+          "total_vram_gb",
+          "occupied_vram_gb",
+          "replace_occupied_vram_gb",
+          "active_deployments"
         ],
         "type": "object"
       },
@@ -8937,7 +9001,7 @@
         "additionalProperties": false,
         "properties": {
           "channel": {
-            "description": "通道类型：generic/telegram/discord/feishu/dingtalk",
+            "description": "通道类型：generic/telegram/discord/feishu/dingtalk/wecom",
             "type": "string"
           },
           "enabled": {
@@ -8982,7 +9046,7 @@
         "additionalProperties": false,
         "properties": {
           "channel": {
-            "description": "通道类型（generic/feishu/dingtalk/wecom/telegram）",
+            "description": "通道类型（generic/telegram/discord/feishu/dingtalk/wecom）",
             "type": "string"
           },
           "id": {
@@ -14480,6 +14544,60 @@
         ]
       }
     },
+    "/api/racer/stream": {
+      "get": {
+        "operationId": "stream-racer-events",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ticket",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "replay",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "once",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "抢卡事件流"
+          },
+          "401": {
+            "description": "会话或票据无效"
+          },
+          "503": {
+            "description": "服务正在退出"
+          }
+        },
+        "summary": "订阅抢卡任务事件（使用一次性票据或管理员会话）"
+      }
+    },
     "/api/racer/tasks": {
       "get": {
         "operationId": "get-racer-tasks",
@@ -15765,6 +15883,30 @@
       "get": {
         "operationId": "get-vram-matrix",
         "parameters": [
+          {
+            "explode": false,
+            "in": "query",
+            "name": "model_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "include_node_capacity",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "reconfigure_deployment_id",
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "in": "header",
             "name": "Authorization",

@@ -11,8 +11,8 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu } from "@/shared/utils/format";
-import { clearPendingOAuth, loginChangedEvent, readPendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
+import { formatCu, maskAccountAlias } from "@/shared/utils/format";
+import { clearPendingOAuth, hasPendingCLI, loginChangedEvent, readPendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
 import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { useAccountSummary, useInvalidatePoolData } from "./poolQueries";
@@ -116,6 +116,11 @@ function closeForLoginChange(): void {
 }
 
 watch(accountsQuery.data, restoreOAuth);
+watch(() => accountsQuery.data.value?.mode, (mode) => {
+  if (mode === "live" && !pendingRestore && !oauthOpen.value && !route.query.cli_oauth && hasPendingCLI()) {
+    cliAccountOpen.value = true;
+  }
+}, { immediate: true });
 onMounted(() => {
   window.addEventListener(loginChangedEvent, closeForLoginChange);
   restoreOAuth();
@@ -176,7 +181,7 @@ const clearCooldownMutation = useMutation({
     );
   },
   onSuccess: (res, acc) => {
-    ui.notify("success", res.message || `已解除「${acc.alias}」的限流冷却`);
+    ui.notify("success", res.message || `已解除「${maskAccountAlias(acc.alias, ui.privacyMask)}」的限流冷却`);
     invalidateAll();
   },
   onError: (err) => ui.notify("error", "解除冷却失败", err instanceof Error ? err.message : ""),
@@ -271,7 +276,7 @@ function raceWithAccount(payload: { account: AccountOut; gpuTier?: string }): vo
   draftStore.setRacerDraft({
     gpuTiers: [chosenTier],
     accountIds: [account.id],
-    sourceLabel: `账号「${account.alias}」· ${chosenTier}`
+    sourceLabel: `账号「${maskAccountAlias(account.alias, ui.privacyMask)}」· ${chosenTier}`
   });
   void router.push("/racer");
 }
@@ -374,7 +379,7 @@ function viewNodesForAccount(acc: AccountOut): void {
       <summary class="cursor-pointer py-3 font-semibold text-rose-700 dark:text-rose-300">查看失败账号（{{ failedSyncItems.length }}）</summary>
       <ul class="space-y-2 break-words border-t border-rose-500/20 py-3">
         <li v-for="item in failedSyncItems" :key="item.account_id">
-          <strong>{{ item.alias || item.account_id }}</strong> · {{ item.error || "未返回具体原因" }}
+          <strong>{{ maskAccountAlias(item.alias || item.account_id, ui.privacyMask) }}</strong> · {{ item.error || "未返回具体原因" }}
         </li>
       </ul>
     </details>
@@ -453,7 +458,7 @@ function viewNodesForAccount(acc: AccountOut): void {
     <ConfirmActionModal
       :open="pendingDeleteAccount !== null"
       title="确认删除算力账号"
-      :description="`确定从本地保险库删除「${pendingDeleteAccount?.alias || ''}」及其加密凭据？`"
+      :description="`确定从本地保险库删除「${maskAccountAlias(pendingDeleteAccount?.alias || '', ui.privacyMask)}」及其加密凭据？`"
       confirm-label="确认删除"
       :loading="deleteAccountMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteAccount = null; }"

@@ -67,11 +67,12 @@ func (s *Service) scanCandidates(ctx context.Context, accountID, mode string) ([
 
 // 未核实停机的卡也需要复查。真实驱动按账号校验身份及清单完整性，不能只凭一次列表缺失清理。
 func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode string, nodes []scanCandidate, remotes map[string]bool, actor string) error {
-	cutoff := s.nowUTC().Add(-vanishedGracePeriod).Format(time.RFC3339)
+	cutoff := s.nowUTC().Add(-vanishedGracePeriod)
 	var second map[string]bool
 	nowISO := s.nowISO()
 	for _, c := range nodes {
-		if remotes[c.ep] || (c.status != "stopped" && c.created >= cutoff) {
+		created, valid := parseISOUTC(c.created)
+		if remotes[c.ep] || (c.status != "stopped" && (!valid || !created.Before(cutoff))) {
 			continue
 		}
 		if checker, ok := s.operator.(runtimeAbsenceChecker); ok && mode == "live" {

@@ -21,7 +21,7 @@ import {
   TriangleAlert,
   Users
 } from "lucide-vue-next";
-import { apiFetch, getStoredToken, resolveApiUrl } from "@/shared/api/client";
+import { apiFetch, getStoredToken, handleUnauthorizedResponse, resolveApiUrl } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import BalanceOrbit from "@/features/dashboard/BalanceOrbit.vue";
@@ -31,7 +31,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { triggerBlobDownload } from "@/shared/utils/download";
-import { formatCu, formatCuRate, maskSensitive } from "@/shared/utils/format";
+import { formatCu, formatCuRate, maskAccountAlias } from "@/shared/utils/format";
 import { handleTabListKeydown } from "@/shared/utils/useTabKeyboard";
 import AuditLogsTable from "./AuditLogsTable.vue";
 import LedgerRecordsTable from "./LedgerRecordsTable.vue";
@@ -148,6 +148,13 @@ const byGpuList = computed(() => summary.value?.by_gpu ?? []);
 const byAccountList = computed(() => summary.value?.by_account ?? []);
 const filterableAccounts = computed(() => byAccountList.value.filter(item => item.account_id));
 
+watch([mode, days], () => { drillAccountId.value = ""; });
+watch(filterableAccounts, items => {
+  if (summaryQuery.isSuccess.value && drillAccountId.value && !items.some(item => item.account_id === drillAccountId.value)) {
+    drillAccountId.value = "";
+  }
+});
+
 const maxGpuSpend = computed(() => Math.max(0.01, ...byGpuList.value.map((x) => x.consumed_cu)));
 const maxAccountSpend = computed(() =>
   Math.max(0.01, ...byAccountList.value.map((x) => x.consumed_cu))
@@ -180,12 +187,14 @@ const hasLedgerFilters = computed(() => Boolean(drillAccountId.value) || drillGp
 async function exportLedgerCsv(): Promise<void> {
   if (exportingCsv.value) return;
   exportingCsv.value = true;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 120000);
   try {
     const qs = ledgerRecordParams(mode.value, days.value, drillAccountId.value, drillGpuType.value);
     const scope = [mode.value === "live" ? "真实云端" : "仿真演练", `近 ${days.value} 天`];
     if (drillAccountId.value) {
       const alias = filterableAccounts.value.find(item => item.account_id === drillAccountId.value)?.account_alias;
-      scope.push(`账号筛选「${maskSensitive(alias || drillAccountId.value, ui.privacyMask, 2, 1)}」`);
+      scope.push(`账号筛选「${maskAccountAlias(alias || drillAccountId.value, ui.privacyMask)}」`);
     }
     if (drillGpuType.value !== "") {
       scope.push(`显卡筛选「${drillGpuType.value ?? "未关联显卡"}」`);
@@ -196,8 +205,9 @@ async function exportLedgerCsv(): Promise<void> {
     if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(resolveApiUrl(`/api/ledger/export.csv?${qs.toString()}`), {
       method: "GET",
-      headers
+      headers, signal: controller.signal
     });
+    handleUnauthorizedResponse(res.status, token);
     if (!res.ok) {
       throw new Error(`导出失败（状态码 ${res.status}）`);
     }
@@ -219,8 +229,9 @@ async function exportLedgerCsv(): Promise<void> {
       ui.notify("info", "中文算力账单已导出", `${scope.join(" · ")}。服务未提供行数统计，请核对下载记录。`);
     }
   } catch (err) {
-    ui.notify("error", "导出中文账单失败", err instanceof Error ? err.message : "");
+    ui.notify("error", "导出中文账单失败", controller.signal.aborted ? "导出超时，请缩短统计周期后重试" : err instanceof Error ? err.message : "");
   } finally {
+    window.clearTimeout(timeout);
     exportingCsv.value = false;
   }
 }
@@ -522,7 +533,7 @@ const pruneMutation = useMutation({
               <span class="distribution-label"><Users aria-hidden="true" />
                 {{
                   item.account_alias || item.account_id
-                    ? maskSensitive(item.account_alias || item.account_id, ui.privacyMask, 2, 1)
+                    ? maskAccountAlias(item.account_alias || item.account_id, ui.privacyMask)
                     : "未知账号"
                 }}
               </span>

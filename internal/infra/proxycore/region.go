@@ -243,7 +243,7 @@ func init() {
 		},
 		{
 			"CN", "中国大陆", "🇨🇳", false,
-			[]string{"中国大陆", "中国内地", "大陆", "北京", "上海", "广州", "深圳", "杭州", "china", "mainland"},
+			[]string{"中国大陆", "中国内地", "中国", "大陆", "北京", "上海", "广州", "深圳", "杭州", "china", "mainland"},
 			[]string{"chn", "cn"},
 			nil,
 		},
@@ -262,7 +262,7 @@ func init() {
 		{
 			"IR", "伊朗", "🇮🇷", false,
 			[]string{"伊朗", "德黑兰", "iran", "tehran"},
-			[]string{"irn"},
+			[]string{"irn", "ir"},
 			nil,
 		},
 		{
@@ -274,8 +274,11 @@ func init() {
 		{
 			"CU", "古巴", "🇨🇺", false,
 			[]string{"古巴", "哈瓦那", "cuba", "havana"},
-			[]string{"cub"},
+			[]string{"cub", "cu"},
 			nil,
+		},
+		{
+			"CRIMEA", "克里米亚", "", false, []string{"克里米亚", "crimea"}, nil, nil,
 		},
 		{
 			"SY", "叙利亚", "🇸🇾", false,
@@ -339,7 +342,7 @@ func init() {
 		return false
 	})
 
-	regionMetaByKey["UN"] = RegionMeta{Code: "UN", Label: "其他地区", Flag: "🌐", ColabRecommended: true}
+	regionMetaByKey["UN"] = RegionMeta{Code: "UN", Label: "其他地区", Flag: "🌐", ColabRecommended: false}
 	regionMetaByKey["DIRECT"] = RegionMeta{Code: "DIRECT", Label: "本机直连", Flag: "🏠", ColabRecommended: true}
 }
 
@@ -376,6 +379,7 @@ func DetectRegion(name string) RegionMeta {
 
 	lower := strings.ToLower(raw)
 	cnFallback := false
+	var preferred RegionMeta
 
 	// 2. 全局最长复合词优先匹配；若命中 CN（如“上海-US01”中的中转入口），暂存为兜底并优先寻找真实非 CN 目的地
 	for _, km := range keywordMatchers {
@@ -388,11 +392,16 @@ func DetectRegion(name string) RegionMeta {
 		if !matched {
 			continue
 		}
-		if km.meta.Code == "CN" {
+		if km.meta.Code == "CN" && km.plain != "中国" && km.plain != "中国大陆" && km.plain != "中国内地" && km.plain != "china" {
 			cnFallback = true
 			continue
 		}
-		return km.meta
+		if !km.meta.ColabRecommended {
+			return km.meta
+		}
+		if preferred.Code == "" {
+			preferred = km.meta
+		}
 	}
 
 	// 3. 清洗流量/带宽单位后再执行国家与机场代码匹配（支持 HK01/US01/JP02/SG_03，屏蔽 100 GB / Powered by / My-Node）
@@ -401,13 +410,17 @@ func DetectRegion(name string) RegionMeta {
 		if !cm.re.MatchString(cleaned) {
 			continue
 		}
-		if cm.meta.Code == "CN" {
-			cnFallback = true
-			continue
+		if !cm.meta.ColabRecommended {
+			return cm.meta
 		}
-		return cm.meta
+		if preferred.Code == "" {
+			preferred = cm.meta
+		}
 	}
 
+	if preferred.Code != "" {
+		return preferred
+	}
 	if cnFallback {
 		return regionMetaByKey["CN"]
 	}

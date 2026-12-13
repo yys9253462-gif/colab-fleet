@@ -185,7 +185,7 @@ func TestR5MCPReadWriteScopeSplitAndSnippetProxyHeaderTrust(t *testing.T) {
 	}
 	reqSnip := httptest.NewRequest(http.MethodGet, "/api/mcp/snippet", nil)
 	reqSnip.Header.Set("Authorization", "Bearer "+adminToken)
-	reqSnip.Header.Set("Host", "local-direct.internal:8765")
+	reqSnip.Host = "local-direct.internal:8765"
 	reqSnip.Header.Set("X-Forwarded-Host", "evil.attacker.example")
 	reqSnip.Header.Set("X-Forwarded-Proto", "https")
 	recSnip := httptest.NewRecorder()
@@ -207,7 +207,7 @@ func TestR5MCPReadWriteScopeSplitAndSnippetProxyHeaderTrust(t *testing.T) {
 	mcp.RegisterRoutes(apiNoPub, mcpSvc, authSvc, "")
 	reqSnip2 := httptest.NewRequest(http.MethodGet, "/api/mcp/snippet", nil)
 	reqSnip2.Header.Set("Authorization", "Bearer "+adminToken)
-	reqSnip2.Header.Set("Host", "127.0.0.1:8765")
+	reqSnip2.Host = "127.0.0.1:8765"
 	reqSnip2.Header.Set("X-Forwarded-Host", "spoof.attacker.example")
 	reqSnip2.Header.Set("X-Forwarded-Proto", "https")
 	recSnip2 := httptest.NewRecorder()

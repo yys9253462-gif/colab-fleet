@@ -100,18 +100,15 @@ func isKeyExpiredAt(expiresAt string, now time.Time) bool {
 	return !now.Before(parsed)
 }
 
+// 缺损配置与空名单语义相反。空字符串规则不可能匹配合法的模型标识。
 func parseAllowedModelsJSON(raw string) []string {
-	out := make([]string, 0)
-	if strings.TrimSpace(raw) == "" {
-		return out
-	}
 	var parsed []string
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil || len(parsed) == 0 {
-		return out
+	if json.Unmarshal([]byte(raw), &parsed) != nil || parsed == nil {
+		return []string{""}
 	}
 	clean, err := normalizeAllowedModels(parsed)
-	if err != nil {
-		return out
+	if err != nil || len(parsed) > 0 && len(clean) == 0 {
+		return []string{""}
 	}
 	return clean
 }

@@ -181,7 +181,12 @@ func (s *Service) CreateVoice(ctx context.Context, in VoiceCreateInput) (VoicePr
 }
 
 func (s *Service) DeleteVoice(ctx context.Context, id string) error {
-	res, err := s.store.SQL.ExecContext(ctx, `DELETE FROM voice_profiles WHERE id = ?`, strings.TrimSpace(id))
+	var res sql.Result
+	err := db.RunWithRetry(ctx, 3, func() error {
+		var e error
+		res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM voice_profiles WHERE id = ?`, strings.TrimSpace(id))
+		return e
+	})
 	if err != nil {
 		return err
 	}
@@ -271,8 +276,11 @@ func (s *Service) RegisterTrainedVoice(ctx context.Context, id, rawName, note, t
 	}
 	now := core.UTCNowISO()
 	v := VoiceProfile{ID: id, Name: name, Kind: "lora", TrainModel: trainModel, SampleRate: rate, DurationSec: dur, SizeBytes: len(sample), Note: note, CreatedAt: now, UpdatedAt: now}
-	_, err = s.store.SQL.ExecContext(ctx, `INSERT INTO voice_profiles (id, name, name_key, kind, train_model, ref_text, ref_audio, sample_rate, duration_sec, size_bytes, note, created_at, updated_at)
+	err = db.RunWithRetry(ctx, 3, func() error {
+		_, e := s.store.SQL.ExecContext(ctx, `INSERT INTO voice_profiles (id, name, name_key, kind, train_model, ref_text, ref_audio, sample_rate, duration_sec, size_bytes, note, created_at, updated_at)
 		VALUES (?, ?, ?, 'lora', ?, '', ?, ?, ?, ?, ?, ?, ?)`, id, name, key, trainModel, sample, rate, dur, len(sample), note, now, now)
+		return e
+	})
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return VoiceProfile{}, fmt.Errorf("%w: 已存在同名音色「%s」", ErrInvalidRequest, name)

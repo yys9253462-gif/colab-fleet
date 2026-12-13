@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -21,6 +22,12 @@ type ipCertificates struct {
 }
 
 func readIPPair(dir string) (*tls.Certificate, error) {
+	for _, name := range []string{"key.pem", "cert.pem"} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, errors.New("IP 证书和私钥必须是普通文件")
+		}
+	}
 	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
 	if err != nil {
 		return nil, errors.New("无法加载 IP 证书和匹配的私钥")
@@ -97,6 +104,9 @@ func (c *ipCertificates) get(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 				c.retry = next.Leaf.NotBefore
 			case now.Before(next.Leaf.NotAfter):
 				c.current = next
+			}
+			if changed && c.current != next {
+				log.Print("未加载新的 IP 证书，请检查证书文件、私钥配对、IP 和有效期")
 			}
 		}
 	}

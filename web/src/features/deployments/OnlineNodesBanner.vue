@@ -31,6 +31,7 @@ defineProps<{
   nowMs: number;
   idleCount: number;
   pinnedId?: string;
+  pinnedMode?: PoolNodeOut["mode"];
   hasPinnedResults: boolean;
 }>();
 
@@ -50,6 +51,11 @@ function vramTone(pct: number): string {
   if (pct > 78) return "warning";
   return "regular";
 }
+function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
+  if (!item.busyModels.length || (event.target as Element)?.closest("a,button,summary,details")) return;
+  if (!window.getSelection()?.isCollapsed) return;
+  emit("toggle-pin", item.node);
+}
 </script>
 
 <template>
@@ -68,9 +74,10 @@ function vramTone(pct: number): string {
     <div class="node-grid">
       <div
         v-for="item in items"
-        :key="item.node.id"
+        :key="item.node.mode + ':' + item.node.id"
         class="node-summary nexus-card"
-        :class="{ pinnable: item.busyModels.length, pinned: pinnedId === item.node.id }"
+        @click="toggleFromCard($event, item)"
+        :class="{ pinnable: item.busyModels.length, pinned: pinnedId === item.node.id && pinnedMode === item.node.mode }"
       >
         <div class="node-content">
           <div class="node-info">
@@ -144,18 +151,17 @@ function vramTone(pct: number): string {
             >
               去挑模型 →
             </button>
-            <!-- 让原生置顶按钮覆盖显卡主体，保留独立的工作台操作。 -->
             <button
               v-else-if="item.busyModels.length"
               type="button"
               :aria-label="`置顶 ${item.node.name} 的模型`"
-              :aria-pressed="pinnedId === item.node.id"
-              :title="pinnedId === item.node.id ? '取消置顶并恢复默认顺序' : `将 ${item.busyModels.join('、')} 置顶`"
+              :aria-pressed="pinnedId === item.node.id && pinnedMode === item.node.mode"
+              :title="pinnedId === item.node.id && pinnedMode === item.node.mode ? '取消置顶并恢复默认顺序' : `将 ${item.busyModels.join('、')} 置顶`"
               class="node-pin"
               @click="emit('toggle-pin', item.node)"
             >
-              <Pin :class="{ 'fill-current': pinnedId === item.node.id }" aria-hidden="true" />
-              {{ pinnedId === item.node.id ? "已置顶" : "置顶" }}
+              <Pin :class="{ 'fill-current': pinnedId === item.node.id && pinnedMode === item.node.mode }" aria-hidden="true" />
+              {{ pinnedId === item.node.id && pinnedMode === item.node.mode ? "已置顶" : "置顶" }}
             </button>
           </div>
           <div v-if="item.remote !== undefined" class="remote-time">
@@ -293,7 +299,6 @@ html.dark .node-vram.critical { --tone: #fda4af; }
   box-shadow: var(--nexus-shadow-control);
 }
 .node-pin { min-width: calc(3em + 2.5rem); }
-.node-pin::after { content: ""; position: absolute; inset: 0; z-index: 1; border-radius: var(--nexus-radius); }
 .node-actions [aria-pressed="true"] { color: white; background: var(--nexus-primary); }
 @media (hover: hover) {
   .pinnable:not(.pinned):hover { border-color: rgb(var(--nexus-accent-rgb) / .55); box-shadow: var(--nexus-shadow-card-hover); }

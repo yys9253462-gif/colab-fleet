@@ -6,7 +6,7 @@ import { keepPreviousData, useQuery } from "@tanstack/vue-query";
 import { ChevronDown, ChevronLeft, ChevronRight, RotateCcw, RefreshCw } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskSensitive } from "@/shared/utils/format";
+import { maskAccountAlias } from "@/shared/utils/format";
 import { formatLedgerAmount, formatRecordTime, ledgerRecordParams, type LedgerGpuFilter } from "./ledgerRecords";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -167,7 +167,7 @@ function resolveAmountDisplay(row: LedgerRecordOut) {
 
 function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolveAmountDisplay> }): string {
   const accName = ui.privacyMask
-    ? maskSensitive(row.account_alias || row.account_id || "未知账号", true, 2, 1)
+    ? maskAccountAlias(row.account_alias || row.account_id || "未知账号", true)
     : row.account_alias || row.account_id || "未知账号";
   const amount = row.amount;
   return `[${formatRecordTime(row.created_at)}] ${accName} | ${amount.kindLabel} | ${amount.text} | ${row.note || "无备注"}`;
@@ -186,7 +186,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
         >
           <option value="">全部账号</option>
           <option v-for="acc in accounts" :key="acc.account_id" :value="acc.account_id">
-            {{ maskSensitive(acc.account_alias || acc.account_id, ui.privacyMask, 2, 1) }}
+            {{ maskAccountAlias(acc.account_alias || acc.account_id, ui.privacyMask) }}
             （{{ acc.records_count }} 笔）
           </option>
         </select>
@@ -274,7 +274,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                   <span class="font-semibold text-nexus-text">
                     {{
                       ui.privacyMask
-                        ? maskSensitive(row.account_alias || row.account_id || "未知账号", true, 2, 1)
+                        ? maskAccountAlias(row.account_alias || row.account_id || "未知账号", true)
                         : row.account_alias || row.account_id || "未知账号"
                     }}
                   </span>
@@ -364,7 +364,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
               <td class="whitespace-nowrap px-3 py-2.5 font-medium text-nexus-text">
                 {{
                   ui.privacyMask
-                    ? maskSensitive(row.account_alias || row.account_id || "未知账号", true, 2, 1)
+                    ? maskAccountAlias(row.account_alias || row.account_id || "未知账号", true)
                     : row.account_alias || row.account_id || "未知账号"
                 }}
               </td>

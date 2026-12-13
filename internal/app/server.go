@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,6 +63,10 @@ type Application struct {
 	controlCancel context.CancelFunc
 	controlDone   chan struct{}
 	remoteCancel  context.CancelFunc
+	bridge        *colabRuntimeBridge
+	workerMu      sync.Mutex
+	workerWG      sync.WaitGroup
+	workerCancel  context.CancelFunc
 }
 
 // New 初始化数据库、加密保险箱、总线、原生隧道与全量十大业务域，并按进程角色挂载对应路由。
@@ -82,6 +87,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		return nil, err
 	}
 	tunnels := colab.NewTunnelManager()
+	tunnels.VerifyHost = sshHostVerifier(store)
 	cat := catalog.MustLoad()
 
 	authSvc := auth.NewService(store, settings.AdminSessionTTLHours)
@@ -89,14 +95,14 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	accSvc := accounts.NewService(store, vault, evBus, settings)
 	proxySvc := proxies.NewService(store, vault)
 	bridge := newColabRuntimeBridge(store, vault, accSvc, tunnels)
-	accSvc.SetOnAccountMutated(bridge.EvictAccountCLICache)
 	poolSvc := pool.NewService(store, vault, evBus, evBus, settings.Mode, bridge)
 	poolSvc.SetSSHReachabilityProbe(tunnels.ProbeSSHReachable)
 	bridge.SetTemperatureSink(poolSvc.SetNodeTemperature)
 	racerSvc := racer.NewService(store, vault, evBus, settings.Mode, bridge, &proxyRegionAdapter{svc: proxySvc})
+	lifetime, cancelRemote := context.WithCancel(ctx)
 	racerSvc.SetOnTaskFinished(func(accountIDs []string) {
 		// 抢卡结束后立即核对参与账号在谷歌侧的运行时，把本站未登记的卡纳管为正常卡（开启保活）。
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		ctx, cancel := context.WithTimeout(lifetime, 3*time.Minute)
 		defer cancel()
 		res, err := poolSvc.ScanAccountsForUntracked(ctx, accountIDs, "racer-safety-net")
 		if err != nil {
@@ -138,7 +144,6 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	wbSvc := workbench.NewService(store, workbench.WithDefaultMode(settings.Mode), workbench.WithExecutor(bridge))
 	trainSvc := training.NewService(store, bridge, bridge, voiceRegistryAdapter{gw: gwSvc}, settings.DataDir, settings.Mode)
 	ledgerSvc := ledger.NewService(store, vault, settings)
-	accSvc.SetOnBatchesChanged(ledgerSvc.InvalidatePreflightCache)
 	ledgerSvc.SetLockoutCounter(func() int {
 		n := 0
 		for _, item := range authSvc.LockoutsSnapshot() {
@@ -152,7 +157,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	mcpSvc := mcp.NewService(
 		store,
 		mcp.WithDefaultMode(settings.Mode),
-		mcp.WithTrustProxyHeaders(settings.TrustProxyHeaders),
+		mcp.WithOriginSettings(settings),
 		mcp.WithScopedKeyVerifier(func(vCtx context.Context, rawKey string) (string, bool, int, error) {
 			keyItem, vErr := gwSvc.VerifyGatewayKeyAnyScope(vCtx, rawKey, []string{"mcp", "mcp_read"})
 			if vErr != nil {
@@ -321,7 +326,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				NodeID:        nodeID,
 				Params:        params,
 				ForceOverride: forceOverride,
-			}, strings.TrimRight(settings.PublicBaseURL, "/"), "mcp")
+			}, mcp.RequestOrigin(dCtx), "mcp")
 			if depErr != nil {
 				return nil, depErr
 			}
@@ -358,42 +363,44 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	}
 
 	a := &Application{
-		Settings:   settings,
-		updates:    newPanelUpdateChecker(core.Version, core.BuildTime, settings.DataDir),
-		Store:      store,
-		Vault:      vault,
-		Bus:        evBus,
-		Tunnels:    tunnels,
-		Auth:       authSvc,
-		Accounts:   accSvc,
-		Proxies:    proxySvc,
-		Pool:       poolSvc,
-		Racer:      racerSvc,
-		Recipes:    recipesSvc,
-		Gateway:    gwSvc,
-		Workbench:  wbSvc,
-		Training:   trainSvc,
-		Ledger:     ledgerSvc,
-		MCP:        mcpSvc,
-		startedAt:  time.Now(),
-		instanceID: uuid.NewString(),
+		bridge:       bridge,
+		remoteCancel: cancelRemote,
+		Settings:     settings,
+		updates:      newPanelUpdateChecker(core.Version, core.BuildTime, settings.DataDir),
+		Store:        store,
+		Vault:        vault,
+		Bus:          evBus,
+		Tunnels:      tunnels,
+		Auth:         authSvc,
+		Accounts:     accSvc,
+		Proxies:      proxySvc,
+		Pool:         poolSvc,
+		Racer:        racerSvc,
+		Recipes:      recipesSvc,
+		Gateway:      gwSvc,
+		Workbench:    wbSvc,
+		Training:     trainSvc,
+		Ledger:       ledgerSvc,
+		MCP:          mcpSvc,
+		startedAt:    time.Now(),
+		instanceID:   uuid.NewString(),
 	}
 	if settings.HasControl() {
-		lifetime, cancel := context.WithCancel(ctx)
-		a.remoteCancel = cancel
 		poolSvc.SetRemoteNodeProbe(lifetime, bridge.observeRemoteNode)
 		pending := make(chan struct{}, 4)
 		accSvc.SetOnRuntimeSync(func(accountID string) {
 			select {
 			case pending <- struct{}{}:
-				go func() {
+				if !a.launchWorker(func() {
 					defer func() { <-pending }()
 					check, done := context.WithTimeout(lifetime, 3*time.Second)
 					defer done()
 					if err := poolSvc.RefreshRemoteNodes(check, accountID); err != nil && lifetime.Err() == nil {
 						log.Print("同步后暂未能核对云端模型，显卡列表刷新时重试")
 					}
-				}()
+				}) {
+					<-pending
+				}
 			default: // 查询名额已满时由显卡列表轮询补查。
 			}
 		})
@@ -407,6 +414,11 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 // MarkShuttingDown 切换服务进入停机排水态（使 /api/ready 立刻返回 503，并毫秒级关闭全部 SSE/WS 长连接）。
 func (a *Application) MarkShuttingDown() {
 	a.shuttingDown.Store(true)
+	a.workerMu.Lock()
+	if a.workerCancel != nil {
+		a.workerCancel()
+	}
+	a.workerMu.Unlock()
 	if a.remoteCancel != nil {
 		a.remoteCancel()
 	}
@@ -423,6 +435,10 @@ func (a *Application) Close() error {
 	a.MarkShuttingDown()
 	if a.Racer != nil {
 		a.Racer.Shutdown()
+	}
+	a.workerWG.Wait()
+	if a.Pool != nil {
+		a.Pool.WaitRemoteNodeProbes()
 	}
 	if a.Training != nil {
 		a.Training.Shutdown()

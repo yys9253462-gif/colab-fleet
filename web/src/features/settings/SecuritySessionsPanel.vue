@@ -53,7 +53,8 @@ function sessionDeadline(item: SessionItemModel): number {
 }
 
 const reportedSessions = computed(() => sessionsQuery.data.value?.items ?? []);
-const sessions = computed(() => reportedSessions.value.filter(item => sessionDeadline(item) > nowMs.value));
+// 列表由服务端判断有效期，设备时间仅参与倒计时。
+const sessions = reportedSessions;
 const lockoutNowMs = ref(Date.now());
 const lockouts = computed(() => {
   const ageSeconds = Math.max(0, Math.floor((lockoutNowMs.value - lockoutsQuery.dataUpdatedAt.value) / 1000));
@@ -127,7 +128,7 @@ function formatRemainingExpiry(expiresAt: string): { text: string; urgent: boole
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);
   const mins = Math.floor((diffSec % 3600) / 60);
-  if (days >= 1) return { text: `剩 ${days} 天 ${hours} 小时`, urgent: days < 1 };
+  if (days >= 1) return { text: `剩 ${days} 天 ${hours} 小时`, urgent: false };
   if (hours >= 1) return { text: `剩 ${hours} 小时 ${mins} 分`, urgent: hours < 12 };
   return { text: `剩 ${Math.max(1, mins)} 分钟`, urgent: true };
 }

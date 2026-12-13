@@ -31,6 +31,20 @@ blocked() {
 
 for racer in pending running queued; do blocked "$racer" completed; done
 for training in preparing training saving; do blocked succeeded "$training"; done
+python3 - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE recipe_deployments(status TEXT)")
+    db.execute("INSERT INTO recipe_deployments VALUES ('starting')")
+PY
+fixture succeeded completed
+if check_database >"$work/result" 2>&1; then echo '门禁漏过正在启动的模型'; exit 1; fi
+grep -q '部署' "$work/result"
+python3 - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE recipe_deployments SET status = 'running'")
+PY
 for racer in succeeded cancelled failed; do
   fixture "$racer" completed
   check_database

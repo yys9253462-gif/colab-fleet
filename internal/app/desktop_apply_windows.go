@@ -88,18 +88,7 @@ func ApplyDesktopUpdate(args []string) error {
 		_ = proc.Kill()
 		_, _ = proc.Wait()
 	}
-	// 原程序副本也是当前助手，先拷贝到目标卷，再以重命名恢复。
-	rollback, rollbackErr := os.CreateTemp(filepath.Dir(target), ".colab-fleet-*.rollback")
-	if rollbackErr == nil {
-		name := rollback.Name()
-		_ = rollback.Close()
-		_ = os.Remove(name)
-		defer os.Remove(name)
-		rollbackErr = copyDesktopFile(helper, name)
-		if rollbackErr == nil {
-			rollbackErr = replaceDesktopFile(name, target)
-		}
-	}
+	rollbackErr := restorePreviousDesktop(target, helper, data)
 	if rollbackErr == nil {
 		var old *os.Process
 		old, rollbackErr = startUpdatedDesktop(target, data, port)
@@ -184,10 +173,38 @@ func waitDesktopReady(port int, version string, proc *os.Process) error {
 		}
 		var h struct{ Version, Status string }
 		var r struct{ Ready bool }
-		if get("health", &h) && h.Status == "ok" && h.Version == version && get("ready", &r) && r.Ready {
+		if get("health", &h) && h.Status == "ok" && (h.Version == version ||
+			(canonicalPanelVersion(version) != "" && canonicalPanelVersion(h.Version) == canonicalPanelVersion(version))) && get("ready", &r) && r.Ready {
 			return nil
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 	return errors.New("桌面版启动超时")
+}
+
+func restorePreviousDesktop(target, helper, data string) error {
+	lock, err := os.OpenFile(filepath.Join(data, "desktop.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err = windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)); err != nil {
+		return errors.New("另一个桌面实例仍在运行，已保留当前程序和数据")
+	}
+	// 原程序副本也是当前助手，先拷贝到目标卷，再以重命名恢复。
+	rollback, rollbackErr := os.CreateTemp(filepath.Dir(target), ".colab-fleet-*.rollback")
+	if rollbackErr == nil {
+		name := rollback.Name()
+		_ = rollback.Close()
+		_ = os.Remove(name)
+		defer os.Remove(name)
+		rollbackErr = copyDesktopFile(helper, name)
+		if rollbackErr == nil {
+			rollbackErr = replaceDesktopFile(name, target)
+		}
+	}
+	if rollbackErr != nil {
+		return rollbackErr
+	}
+	return restoreDesktopDatabase(data, filepath.Dir(helper))
 }

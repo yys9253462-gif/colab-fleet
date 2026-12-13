@@ -72,9 +72,13 @@ func TestPhase2AuditFuzzySearchCSVExportPruneAndPreflight(t *testing.T) {
 		t.Fatalf("账单总耗/今日已耗异常，预期 total=14.76 today=12.35 实际 total=%.2f today=%.2f", sum.TotalConsumedCU, sum.TodayConsumedCU)
 	}
 
-	// 验证 B：审计日志按 action 前缀模糊匹配（auth 应命中 auth.login_failed）
+	// 验证 B：同时匹配夹具初始化成功与模拟登录失败记录，不依赖两条记录的时间顺序。
 	audits, total, err := env.svc.ListAuditLogs(ctx, "AUTH", "", "", 0, 20, 0)
-	if err != nil || total != 1 || len(audits) != 1 || audits[0].Action != "auth.login_failed" {
+	matched := map[string]bool{}
+	for _, entry := range audits {
+		matched[entry.Action] = true
+	}
+	if err != nil || total != 2 || len(audits) != 2 || !matched["auth.login_failed"] || !matched["auth.setup"] {
 		t.Fatalf("审计 action 模糊检索失败: total=%d audits=%+v err=%v", total, audits, err)
 	}
 

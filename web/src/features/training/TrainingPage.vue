@@ -10,13 +10,16 @@ import {
   SlidersHorizontal, Square, Trash2, Upload, XCircle
 } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
-import { apiFetch, getStoredToken, resolveApiUrl } from "@/shared/api/client";
+import { useDraftStore } from "@/shared/stores/draftStore";
+import { safeHref } from "@/shared/utils/safeUrl";
+import { archiveName, progressPercent, voiceNameError, selectWeightTarget, writeWeights } from "./trainingFiles";
+import { apiFetch, getStoredToken, resolveApiUrl, handleUnauthorizedResponse } from "@/shared/api/client";
 import { triggerBlobDownload } from "@/shared/utils/download";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import { useUiStore } from "@/shared/stores/uiStore";
 import TrainingOverview from "./TrainingOverview.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
-import { base64ToBlobUrl, blobToMonoWav, bytesToBase64 } from "./audioPrep";
+import { base64ToBlobUrl, blobToMonoWav, wavToBase64 } from "./audioPrep";
 
 type Job = components["schemas"]["Job"];
 type Segment = components["schemas"]["Segment"];
@@ -25,12 +28,13 @@ type ListNodesOutputBody = components["schemas"]["ListNodesOutputBody"];
 
 const ui = useUiStore();
 const router = useRouter();
+const drafts = useDraftStore();
 const qc = useQueryClient();
 const MAX_SEC = 15 * 60;
 const ACTIVE = ["preparing", "training", "saving"];
 
 const nodesQ = useQuery({ queryKey: ["pool-nodes"], queryFn: () => apiFetch<ListNodesOutputBody>("/api/pool/nodes") });
-const depsQ = useQuery(deploymentListQuery());
+const depsQ = useQuery(deploymentListQuery({ status: "active", limit: 200 }));
 const jobsQ = useQuery({
   queryKey: ["training-jobs"],
   queryFn: () => apiFetch<{ items: Job[] | null }>("/api/training/jobs"),
@@ -133,7 +137,7 @@ let recTimer = 0;
 
 watch(voxNodes, (list) => {
   if (!list.find((n) => n.id === nodeId.value)?.ready) nodeId.value = list.find((n) => n.ready)?.id ?? "";
-});
+}, { immediate: true });
 
 function clearAudio() {
   audioSelection++;
@@ -155,10 +159,13 @@ async function useBlob(blob: Blob, selection: number) {
       ui.notify("error", "录音太短", "训练至少需要 1 分钟，建议 5～10 分钟清晰人声");
       return;
     }
-    wavB64.value = bytesToBase64(r.wav);
+    const wav = new Blob([r.wav], { type: "audio/wav" });
+    const encoded = await wavToBase64(wav);
+    if (selection !== audioSelection) return;
+    wavB64.value = encoded;
     wavSeconds.value = Math.round(r.seconds);
     wavTrimmed.value = r.trimmed;
-    previewUrl.value = URL.createObjectURL(new Blob([r.wav], { type: "audio/wav" }));
+    previewUrl.value = URL.createObjectURL(wav);
   } catch {
     if (selection === audioSelection) ui.notify("error", "无法读取该录音", "请换成 mp3、m4a、wav 或 ogg 格式");
   } finally {
@@ -173,7 +180,7 @@ function onFile(e: Event) {
   if (!f) return;
   const selection = clearAudio();
   if (f.size > 300 * 1024 * 1024) {
-    ui.notify("error", "文件过大", "请选择 300 MB 以内的录音");
+    ui.notify("error", "文件过大", "请选择 300 MB 以内的录音，较长的录音可先转成单声道或 MP3");
     return;
   }
   void useBlob(f, selection);
@@ -219,7 +226,8 @@ async function toggleRecord() {
   }
 }
 
-const canCreate = computed(() => name.value.trim() && nodeId.value && wavB64.value && !creating.value && voxNodes.value.find((n) => n.id === nodeId.value)?.ready);
+const nameProblem = computed(() => voiceNameError(name.value));
+const canCreate = computed(() => !converting.value && !nameProblem.value && name.value.trim() && nodeId.value && wavB64.value && !creating.value && voxNodes.value.find((n) => n.id === nodeId.value)?.ready);
 
 async function create() {
   if (!canCreate.value) return;
@@ -339,7 +347,8 @@ async function updateDrive(action: "check" | "begin" | "finish") {
       : await apiFetch<DriveStatus>(`${path}/${action}`, { method: "POST", timeoutMs: 180000 });
     if (request !== driveRequest || !review.value?.saveDrive) return;
     drive.value = result;
-    if (action === "begin" && result.auth_url) window.open(result.auth_url, "_blank", "noopener");
+    const authUrl = safeHref(result.auth_url);
+    if (action === "begin" && authUrl) window.open(authUrl, "_blank", "noopener,noreferrer");
     if (action === "finish" && result.mounted) {
       ui.notify("success", "谷歌云盘已挂载", "训练结果会同时保存到「我的云端硬盘/星穹训练」");
     }
@@ -404,20 +413,25 @@ function confirmAction(action: JobAction) {
   return confirmed;
 }
 
+const actionJobs = ref(new Set<string>());
 async function cancelJob() {
   const id = job.value?.id;
-  if (!id || id !== selectedId.value || !confirmAction("cancel")) return;
+  if (!id || id !== selectedId.value || actionJobs.value.has(id) || !confirmAction("cancel")) return;
+  actionJobs.value.add(id);
   try {
     await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
     await refreshAll();
   } catch (err) {
     ui.notify("error", "停止失败", err instanceof Error ? err.message : "");
+  } finally {
+    actionJobs.value.delete(id);
   }
 }
 
 async function deleteJob() {
   const id = job.value?.id;
-  if (!id || id !== selectedId.value || !confirmAction("delete")) return;
+  if (!id || id !== selectedId.value || actionJobs.value.has(id) || !confirmAction("delete")) return;
+  actionJobs.value.add(id);
   try {
     await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}`, { method: "DELETE", timeoutMs: 120000 });
     discardDraft(id);
@@ -425,6 +439,8 @@ async function deleteJob() {
     await refreshAll();
   } catch (err) {
     ui.notify("error", "删除失败", err instanceof Error ? err.message : "");
+  } finally {
+    actionJobs.value.delete(id);
   }
 }
 
@@ -491,26 +507,53 @@ async function play(jobId: string, part: number | "sample") {
 
 const downloadingJobs = ref(new Set<string>());
 
+function tryVoice(target: Job) {
+  const family = modelOf(target.model);
+  const active = (depsQ.data.value?.items ?? []).find(d => family.deployPattern.test(d.model_name) && ["running", "deployed"].includes(d.status));
+  if (!active) {
+    ui.notify("info", "请先部署对应的语音模型", family.deployHint);
+    return;
+  }
+  drafts.setPlaygroundDraft({
+    model: active.model_name, modality: "audio", deploymentId: active.id,
+    nodeId: active.node_id, apiKey: active.gateway_access?.api_key || undefined,
+    voiceId: target.voice_id || undefined, sourceLabel: "训练音色试听"
+  });
+  void router.push({ path: "/playground", query: { tab: "audio", model: active.model_name } });
+}
+
 async function downloadLora() {
   const selected = job.value;
   if (!selected || downloadingJobs.value.has(selected.id)) return;
   const { id, name, model, lora_bytes: expectedBytes } = selected;
   downloadingJobs.value.add(id);
   try {
+    const weight = model === "qwen3tts" ? "model" : model === "omnivoice" ? "adapter_model" : "lora_weights";
+    const suggested = `${name}-${model}-${weight}.safetensors`;
+    const token = getStoredToken();
+    const handle = await selectWeightTarget(expectedBytes, suggested);
+    if (token !== getStoredToken()) throw new Error("登录状态已改变，请重新下载。");
     const res = await fetch(resolveApiUrl(`/api/training/jobs/${encodeURIComponent(id)}/lora`), {
-      headers: { Authorization: `Bearer ${getStoredToken()}` }
+      headers: { Authorization: `Bearer ${token}` }
     });
+    handleUnauthorizedResponse(res.status, token);
     if (!res.ok) {
       const detail = await res.json().catch(() => null);
       throw new Error(translateHttpError(res.status, detail));
     }
-    const blob = await res.blob();
-    if (blob.size === 0) throw new Error("下载内容为空，请刷新任务后重试。");
-    if (expectedBytes > 0 && blob.size !== expectedBytes) {
-      throw new Error("下载文件大小与归档记录不符，请刷新任务后重试。");
+    if (handle) {
+      const writer = await handle.createWritable().catch(async err => {
+        await res.body?.cancel();
+        throw err;
+      });
+      await writeWeights(res, expectedBytes, writer);
+    } else {
+      const parts: BlobPart[] = [];
+      await writeWeights(res, expectedBytes, new WritableStream({ write(chunk) { parts.push(chunk.slice().buffer); } }));
+      triggerBlobDownload(new Blob(parts), archiveName(res.headers.get("Content-Disposition"), suggested), 10000);
     }
-    triggerBlobDownload(blob, `${name}-${model}.safetensors`, 10000);
   } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return;
     ui.notify("error", `下载「${name}」训练结果失败`, translateNetworkError(err));
   } finally {
     downloadingJobs.value.delete(id);
@@ -555,7 +598,7 @@ const hasServerVoice = computed(() => {
   return j?.status === "done" && j.save_server && Boolean(j.voice_id?.trim());
 });
 const fmtSec = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒` : `${Math.round(s)} 秒`);
-const progressPct = computed(() => (job.value && job.value.progress_total ? Math.min(100, Math.round((job.value.progress_step / job.value.progress_total) * 100)) : 0));
+const progressPct = computed(() => (job.value && job.value.progress_total ? progressPercent(job.value.progress_step, job.value.progress_total) : 0));
 
 // 复用任务清单和显卡快照，云盘归档缺少回执时单独标注。
 const activity = computed(() => {
@@ -623,7 +666,8 @@ function showTasks() {
           <label class="min-w-0 space-y-1.5">
             <span class="text-xs font-medium text-nexus-secondary">音色名</span>
             <input v-model="name" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
-            <span class="block text-xs text-nexus-muted">训练完成后用于语音接口的 voice 参数</span>
+            <span v-if="nameProblem" role="alert" class="block text-xs text-rose-600">{{ nameProblem }}</span>
+            <span v-else class="block text-xs text-nexus-muted">训练完成后用于语音接口的 voice 参数</span>
           </label>
           <div class="min-w-0 space-y-1.5">
             <label for="training-gpu" class="text-xs font-medium text-nexus-secondary">在哪张卡上训练</label>
@@ -661,15 +705,15 @@ function showTasks() {
             <component :is="recording ? Mic : FileAudio" aria-hidden="true" />
           </span>
           <div class="record-instructions">
-            <strong>准备 5～10 分钟录音</strong>
+            <strong>准备 5～10 分钟录音（文件不超过 300 MB）</strong>
             <p>仅可使用你本人或已获授权的声音。请在安静环境下单人自然说话，避免背景音乐。</p>
           </div>
           <div class="record-actions">
-            <label class="nexus-btn-secondary relative min-h-11 focus-within:ring-2 focus-within:ring-nexus-accent sm:min-h-9" :class="creating || recording ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
+            <label class="nexus-btn-secondary relative min-h-11 focus-within:ring-2 focus-within:ring-nexus-accent sm:min-h-9" :class="creating || recording || converting ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
               <Upload class="h-3.5 w-3.5" />选择录音文件
-              <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="sr-only" :disabled="creating || recording" @change="onFile" />
+              <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="sr-only" :disabled="creating || recording || converting" @change="onFile" />
             </label>
-            <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :disabled="creating || requestingMic" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
+            <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :disabled="creating || requestingMic || converting" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
               <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ requestingMic ? "正在打开麦克风…" : recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
             </button>
           </div>
@@ -724,7 +768,7 @@ function showTasks() {
           </span>
           <span class="job-meta">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ j.node_name || j.node_id }} · {{ fmtSec(j.source_seconds) }}</span>
           <span v-if="j.status === 'training' && j.progress_total" class="mt-2 block h-1.5 overflow-hidden rounded bg-nexus-elevated">
-            <span class="block h-full rounded-full bg-nexus-accent" :style="{ width: `${Math.round((j.progress_step / j.progress_total) * 100)}%` }" />
+            <span class="block h-full rounded-full bg-nexus-accent" :style="{ width: `${progressPercent(j.progress_step, j.progress_total)}%` }" />
           </span>
         </button>
       </aside>
@@ -796,7 +840,7 @@ function showTasks() {
                   <label class="flex items-center gap-2"><input v-model="review.driveDataset" type="checkbox" class="h-3.5 w-3.5" />同时保存切好的录音和文字（训练数据）</label>
                 </template>
                 <template v-else-if="drive?.pending">
-                  <p class="text-nexus-muted">已打开谷歌授权页（没弹出就<a :href="drive.auth_url" target="_blank" rel="noopener" class="text-nexus-accent underline">点这里</a>），登录这个账号并点「允许」，然后：</p>
+                  <p class="text-nexus-muted">已打开谷歌授权页（没弹出就<a :href="safeHref(drive.auth_url)" target="_blank" rel="noopener noreferrer" class="text-nexus-accent underline">点这里</a>），登录这个账号并点「允许」，然后：</p>
                   <button type="button" class="nexus-btn-primary px-2 py-1" @click="updateDrive('finish')">我已授权</button>
                 </template>
                 <template v-else>
@@ -810,7 +854,7 @@ function showTasks() {
             </div>
           </div>
           <div class="training-actions">
-            <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" @click="deleteJob">
+            <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" :disabled="actionJobs.has(job.id)" @click="deleteJob">
               <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : "删除任务" }}
             </button>
             <button type="button" class="nexus-btn-primary py-1.5" :disabled="starting || usedCount < 10 || (!review.saveServer && !review.saveDrive) || (review.saveDrive && !drive?.mounted)" @click="start">
@@ -831,7 +875,7 @@ function showTasks() {
           <p v-if="!job.progress_step" class="text-xs text-nexus-muted">首次训练需要下载官方训练代码{{ job.model === "qwen3tts" ? "和约 5 GB 基础模型" : job.model === "omnivoice" ? "和录音编码模型" : "" }}，进度会在几分钟后开始走。</p>
           <p class="text-xs text-nexus-muted">训练在显卡上独立运行，关掉页面或重启服务都不会中断。请保持这张卡在线。</p>
           <div class="training-actions">
-            <button type="button" class="nexus-btn-secondary py-1.5" :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''" @click="cancelJob">
+            <button type="button" class="nexus-btn-secondary py-1.5" :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''" :disabled="actionJobs.has(job.id)" @click="cancelJob">
               <XCircle class="h-3.5 w-3.5" />{{ pendingAction === "cancel" ? "再点一次停止" : "停止训练" }}
             </button>
           </div>
@@ -846,7 +890,7 @@ function showTasks() {
               <component :is="downloadingJobs.has(job.id) ? Loader2 : Download" class="h-3.5 w-3.5" :class="{ 'motion-safe:animate-spin': downloadingJobs.has(job.id) }" />
               {{ downloadingJobs.has(job.id) ? "正在下载" : "下载训练结果" }}（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
             </button>
-            <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" @click="router.push('/playground')">去试验场使用</button>
+            <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" @click="tryVoice(job)">去试验场使用</button>
           </div>
           <p v-if="hasServerVoice" class="usage-tip">
             调用 {{ jobModel.deployHint }} 的 /v1/audio/speech 时把 voice 设为「{{ job.name }}」即可。换别的卡部署同一模型也能用，首次调用会自动把训练结果传到那张卡{{ job.model === "qwen3tts" ? "（约 4 GB，需要约 10 分钟，期间接口会提示稍后重试）" : "" }}。
@@ -855,7 +899,7 @@ function showTasks() {
 
         <p v-if="(job.status === 'done' || job.status === 'failed') && job.drive_path?.trim()" class="usage-tip">谷歌云盘位置：{{ job.drive_path }}</p>
         <div v-if="['done', 'failed', 'cancelled'].includes(job.status)" class="training-actions">
-          <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" @click="deleteJob">
+          <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" :disabled="actionJobs.has(job.id)" @click="deleteJob">
             <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : hasServerVoice ? "删除任务（音色保留）" : "删除任务" }}
           </button>
         </div>

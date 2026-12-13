@@ -28,6 +28,8 @@ var ErrCLIAllocationTimeout = errors.New("谷歌机房分配显卡等待超时")
 // cliProxyBridge 在 127.0.0.1 随机端口上为单次官方命令行探测提供轻量、短命、带一次性随机鉴权的 HTTP CONNECT 代理桥，
 // 底层直接复用代理池内嵌 sing-box 拨号器（DialContextFunc），用完即关、零端口与协程泄漏。
 type cliProxyBridge struct {
+	ctx               context.Context
+	cancel            context.CancelFunc
 	listener          net.Listener
 	proxyURL          string
 	expectedAuth      string
@@ -67,7 +69,9 @@ func startCLIProxyBridge(dial DialContextFunc, opts ...cliProxyBridgeOptions) (*
 		return nil, fmt.Errorf("启动本机回环临时代理桥失败: %w", err)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	b := &cliProxyBridge{
+		ctx: ctx, cancel: cancel,
 		listener:        ln,
 		proxyURL:        fmt.Sprintf("http://nexus:%s@%s", secret, ln.Addr().String()),
 		expectedAuth:    authToken,
@@ -119,6 +123,7 @@ func (b *cliProxyBridge) Close() error {
 		return nil
 	}
 	b.closed = true
+	b.cancel()
 	active := make([]net.Conn, 0, len(b.conns))
 	for c := range b.conns {
 		active = append(active, c)
@@ -256,7 +261,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
 			return
 		}
-		dialCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		dialCtx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
 		upstream, dialErr := b.dial(dialCtx, "tcp", target)
 		cancel()
 		if dialErr != nil {
@@ -299,7 +304,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 		return
 	}
 
-	outReq := req.Clone(context.Background())
+	outReq := req.Clone(b.ctx)
 	outReq.RequestURI = ""
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("Proxy-Connection")
@@ -309,12 +314,20 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			c, dErr := b.dial(ctx, network, target)
+			dialCtx, cancel := context.WithTimeout(b.ctx, 25*time.Second)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+			c, dErr := b.dial(dialCtx, network, target)
 			if dErr != nil {
 				b.recordDialError(dErr)
 				return nil, dErr
 			}
-			return upstreamDeliveryConn{Conn: c, forwarded: &b.forwardedUpstream}, nil
+			if !b.trackConn(c) {
+				_ = c.Close()
+				return nil, net.ErrClosed
+			}
+			return &bridgeHTTPConn{upstreamDeliveryConn: upstreamDeliveryConn{Conn: c, forwarded: &b.forwardedUpstream}, bridge: b}, nil
 		},
 		DisableCompression:    true,
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -332,6 +345,16 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 }
 
 // 懒握手拨号可能在首次写入时才失败。只要写出过字节，就不能仅凭本机连接错误排除云端收到申请。
+type bridgeHTTPConn struct {
+	upstreamDeliveryConn
+	bridge *cliProxyBridge
+}
+
+func (c *bridgeHTTPConn) Close() error {
+	c.bridge.untrackConn(c.Conn)
+	return c.Conn.Close()
+}
+
 type upstreamDeliveryConn struct {
 	net.Conn
 	forwarded *atomic.Bool

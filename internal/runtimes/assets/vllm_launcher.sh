@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 星穹算力台二代：平台级 vLLM 高速下载、架构自检、上下文安全钳位、PTX 自愈与动态解析器探测启动脚本
 set -e
+set -f
 
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE="1"
@@ -43,6 +44,7 @@ rm -f "$RUNNER_SCRIPT"
 cat <<'__NEXUS_VLLM_RUNNER__' > "$RUNNER_SCRIPT"
 #!/usr/bin/env bash
 set -e
+set -f
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 NEXUS_T_ALL=$(date +%s 2>/dev/null || echo 0)
 NEXUS_VLLM_EXTRA_ARGS=""
@@ -166,7 +168,7 @@ __NEXUS_NIGHTLY_WHL_RESOLVE__
   # 索引给出 sha256 时先下载到私有临时目录校验（拒绝跳出官方域名），通过后从本地文件安装；校验失败回退官方索引。
   if [ -n "${NEXUS_NIGHTLY_WHL_URL:-}" ] && [ "${#NEXUS_NIGHTLY_WHL_SHA}" -eq 64 ]; then
     NEXUS_WHL_LOCAL="$(mktemp -d)/$(python3 -c 'import sys,urllib.parse as p;print(p.unquote(sys.argv[1].rsplit("/",1)[-1]))' "$NEXUS_NIGHTLY_WHL_URL")"  # %2B 需还原为 +，否则 pip/uv 拒绝非法轮子文件名
-    if python3 -c 'import hashlib,sys,urllib.parse as p,urllib.request as u;h=hashlib.sha256();r=u.urlopen(sys.argv[1],timeout=300);f=open(sys.argv[2],"wb");ok=p.urlsplit(r.geturl()).netloc.lower()=="wheels.vllm.ai";[(h.update(c),f.write(c)) for c in iter(lambda:r.read(1<<20),b"")];f.close();sys.exit(0 if ok and h.hexdigest()==sys.argv[3] else 1)' "$NEXUS_NIGHTLY_WHL_URL" "$NEXUS_WHL_LOCAL" "$NEXUS_NIGHTLY_WHL_SHA"; then
+    if python3 -c 'import hashlib,sys,urllib.parse as p,urllib.request as u;h=hashlib.sha256();r=u.build_opener(type("NoRedirect",(u.HTTPRedirectHandler,),{"redirect_request":lambda *a:None})()).open(sys.argv[1],timeout=300);f=open(sys.argv[2],"wb");ok=p.urlsplit(r.geturl()).netloc.lower()=="wheels.vllm.ai";[(h.update(c),f.write(c)) for c in iter(lambda:r.read(1<<20),b"")];f.close();sys.exit(0 if ok and h.hexdigest()==sys.argv[3] else 1)' "$NEXUS_NIGHTLY_WHL_URL" "$NEXUS_WHL_LOCAL" "$NEXUS_NIGHTLY_WHL_SHA"; then
       echo "[自动升级] 夜间版轮子 sha256 校验通过"; NEXUS_NIGHTLY_WHL_URL="$NEXUS_WHL_LOCAL"
     else
       echo "[自动升级] 夜间版轮子下载或 sha256 校验失败，回退官方夜间索引"; rm -rf "${NEXUS_WHL_LOCAL%/*}"; NEXUS_NIGHTLY_WHL_URL=""
@@ -182,7 +184,7 @@ __NEXUS_NIGHTLY_WHL_RESOLVE__
     return "$install_rc"
   else
     echo "[自动升级] 未解析到夜间版直链，回退通过官方夜间索引尝试升级..."
-    __nexus_run_uv_pip --prerelease=allow -U vllm --torch-backend=auto --extra-index-url "$NIGHTLY_URL" --index-strategy unsafe-best-match || true
+    __nexus_run_uv_pip --prerelease=allow -U vllm --torch-backend=auto --extra-index-url "$NIGHTLY_URL" --index-strategy unsafe-best-match
   fi
 }
 # 阶段 A：[阶段 1/4 安装与加速] 空白新卡极速安装（前沿模型一步直装夜间版防双装）并激活 hf_transfer
@@ -192,8 +194,7 @@ if ! python3 -c "import vllm" >/dev/null 2>&1; then
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q -U uv || true
   if __nexus_is_frontier_model; then
     echo "[阶段 1/4 安装与加速] 识别到前沿架构模型，跳过正式版一步直装官方夜间版 vLLM + 加速组件..."
-    __nexus_install_nightly_vllm
-    NEXUS_NIGHTLY_DONE=1
+    if __nexus_install_nightly_vllm; then NEXUS_NIGHTLY_DONE=1; else echo "[自动升级] 夜间版安装失败，尝试正式版"; __nexus_run_uv_pip -U vllm; fi
     # 自定义配方在 vllm 之外声明的依赖不能因走夜间版分支被跳过。
     NEXUS_EXTRA_PKGS=""; for __p in {{INSTALL_PKGS}}; do case "$__p" in vllm|vllm[=\<\>\!~\[]*) ;; *) NEXUS_EXTRA_PKGS="$NEXUS_EXTRA_PKGS $__p" ;; esac; done
     [ -z "$NEXUS_EXTRA_PKGS" ] || __nexus_run_uv_pip -U $NEXUS_EXTRA_PKGS || python3 -m pip install -q -U $NEXUS_EXTRA_PKGS || true
@@ -477,7 +478,6 @@ exec python3 -m vllm.entrypoints.openai.api_server \
   --port "$NEXUS_VLLM_PORT" \
   --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" \
   --dtype "${NEXUS_VLLM_DTYPE:-bfloat16}" \
-  --trust-remote-code \
   ${NEXUS_VLLM_QUANT_FLAGS:-} \
   ${NEXUS_VLLM_EXTRA_ARGS:-} \
   ${NEXUS_VLLM_MM_ATTN_ARGS:-} \

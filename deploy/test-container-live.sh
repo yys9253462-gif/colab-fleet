@@ -14,7 +14,7 @@ trap 'kill "$panel_pid" 2>/dev/null || true; wait "$panel_pid" 2>/dev/null || tr
 python - <<'PY'
 import json
 import time
-from urllib.error import URLError
+from http.client import HTTPException
 from urllib.request import urlopen
 
 def get(path):
@@ -25,7 +25,7 @@ for _ in range(80):
     try:
         if get("/api/ready")["ready"]:
             break
-    except URLError:
+    except (OSError, HTTPException):
         pass
     time.sleep(0.25)
 else:

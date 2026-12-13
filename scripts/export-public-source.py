@@ -4,17 +4,17 @@ import argparse
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import subprocess
 import tempfile
-from urllib.request import urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener
 from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = {
     ".dockerignore", ".gitattributes", ".gitignore", "LICENSE", "Makefile", "README.md",
-    "go.mod", "go.sum", "i", "install.sh",
+    "go.mod", "go.sum", "i", "install.sh", "THIRD-PARTY-NOTICES.md",
 }
 PUBLIC_DOCS = {"docs/ADD_MODEL_GUIDE.md", "docs/ARCHITECTURE_V2.md", "docs/MIGRATION_FROM_V1.md"}
 SOURCE_DIRS = {"cmd", "internal", "web", "deploy", "scripts"}
@@ -96,6 +96,26 @@ def export(ref, destination):
     print(f"已从 {commit[:12]} 导出 {len(entries)} 个文件到 {destination}")
 
 
+MAX_SOURCE_BYTES = 128 * 1024 * 1024
+
+
+class SourceRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        dest = urlsplit(newurl)
+        if dest.scheme != "https" or dest.netloc not in {"github.com", "codeload.github.com"}:
+            raise ValueError("发行源码地址跳转到非官方来源")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def copy_source(response, output):
+    total = 0
+    while block := response.read(1024 * 1024):
+        total += len(block)
+        if total > MAX_SOURCE_BYTES:
+            raise ValueError("发行源码包超过大小上限")
+        output.write(block)
+
+
 def archive_release(ref, version, destination):
     if not re.fullmatch(r"v?[0-9][A-Za-z0-9._+-]{0,79}", version):
         raise ValueError("请指定有效的公开发行版本号")
@@ -113,6 +133,8 @@ def archive_release(ref, version, destination):
             commit = resolve_commit(ref)
             if resolve_commit("HEAD") != commit or subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT).returncode:
                 raise ValueError("公开工作树有未提交的源码变化，或构建期间提交发生变动")
+            if subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=ROOT):
+                raise ValueError("公开工作树存在未跟踪文件，请在干净工作树构建")
             tag_ref = f"refs/tags/{tag}"
             if subprocess.run(["git", "show-ref", "--verify", "--quiet", tag_ref], cwd=ROOT).returncode == 0:
                 if resolve_commit(tag_ref) != commit:
@@ -123,9 +145,11 @@ def archive_release(ref, version, destination):
         else:
             # 从标签源码 ZIP 构建时没有 Git 对象。使用同版本官方归档，核对其中的源码。
             url = f"https://github.com/yys9253462-gif/colab-fleet/archive/refs/tags/{tag}.zip"
-            with urlopen(url, timeout=60) as response, archive.open("wb") as output:
-                shutil.copyfileobj(response, output)
+            with build_opener(SourceRedirect()).open(url, timeout=60) as response, archive.open("wb") as output:
+                copy_source(response, output)
             with ZipFile(archive) as source:
+                if sum(info.file_size for info in source.infolist()) > 4 * MAX_SOURCE_BYTES:
+                    raise ValueError("发行源码解压体积超过上限")
                 commit = source.comment.decode("ascii")
                 if not re.fullmatch(r"[0-9a-f]{40}", commit):
                     raise ValueError("官方标签源码缺少提交标识")

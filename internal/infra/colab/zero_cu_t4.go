@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -25,13 +24,9 @@ func (p *CLIProfile) exactUsage(ctx context.Context) (*CCUInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	python := "python"
-	if runtime.GOOS == "windows" {
-		python = "python.exe"
-	}
 	check, cancel := context.WithTimeout(ctx, time.Duration(cliRequestTimeoutSeconds()+5)*time.Second)
 	defer cancel()
-	cmd := p.profileCommand(check, filepath.Join(filepath.Dir(bin), python), []string{"-I", "-c", exactUsageScript, filepath.Join(p.home, "sessions.json")}, nil)
+	cmd := p.profileCommand(check, siblingPython(bin), []string{"-I", "-c", exactUsageScript, filepath.Join(p.home, "sessions.json")}, nil)
 	var out cliOutput
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {

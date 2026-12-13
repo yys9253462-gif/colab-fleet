@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { useUiStore } from "@/shared/stores/uiStore";
+const ui = useUiStore();
 import { ChevronDown } from "lucide-vue-next";
-import { formatCuRate, formatShortTime } from "@/shared/utils/format";
+import { formatCuRate, formatShortTime, maskAccountAlias } from "@/shared/utils/format";
 import type { AccountPoints } from "./poolAccountPoints";
 
 defineProps<{
@@ -14,8 +16,8 @@ defineProps<{
 const numberFormat = new Intl.NumberFormat("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 function formatPoints(value: number | null | undefined, fallback: string): string {
   if (value == null) return fallback;
-  if (value > 0 && value < 0.01) return "<0.01 CU";
-  return `${numberFormat.format(value)} CU`;
+  if (value > 0 && value < 0.01) return "<0.01 计算单元";
+  return `${numberFormat.format(value)} 计算单元`;
 }
 
 function formatRunway(account?: AccountPoints): string {
@@ -56,7 +58,7 @@ function formatRunway(account?: AccountPoints): string {
     </dl>
     <details class="group/points mt-2">
       <summary class="flex min-h-11 w-full cursor-pointer list-none flex-wrap items-center gap-x-1.5 rounded-md border-t border-nexus-border pt-1.5 text-nexus-secondary hover:text-nexus-accent sm:min-h-0 [&::-webkit-details-marker]:hidden">
-        <span class="min-w-0 break-all">{{ account?.alias || label ? `账号 ${account?.alias || label}` : accountMissing ? "所属账号已删除" : linked ? "所属账号待核对" : "未关联账号" }}</span>
+        <span class="min-w-0 break-all">{{ account?.alias || label ? `账号 ${maskAccountAlias(account?.alias || label || "", ui.privacyMask)}` : accountMissing ? "所属账号已删除" : linked ? "所属账号待核对" : "未关联账号" }}</span>
         <span v-if="account?.observedAt" class="shrink-0">· {{ formatShortTime(account.observedAt) }} 同步</span>
         <span v-else-if="simulation && account" class="shrink-0">· 演练账面</span>
         <ChevronDown aria-hidden="true" class="ml-auto h-3.5 w-3.5 shrink-0 group-open/points:rotate-180" />

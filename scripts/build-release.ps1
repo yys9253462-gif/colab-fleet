@@ -75,7 +75,9 @@ function Invoke-Checked {
 function Resolve-ReleaseVersion {
     param([string]$InputVersion)
     if (-not [string]::IsNullOrWhiteSpace($InputVersion)) {
-        return $InputVersion.Trim()
+        $label = $InputVersion.Trim()
+        if ($label -cmatch '^v?([0-9]+\.[0-9]+\.[0-9]+)$') { return 'v' + $Matches[1] }
+        return $label
     }
     if (Get-Command git -ErrorAction SilentlyContinue) {
         Push-Location $RepoRoot
@@ -168,14 +170,22 @@ if (-not $DryRun -and (Test-Path -LiteralPath (Join-Path $DistPath "colab-nexus-
     throw "输出目录还保留旧版独立云卡安装器，请用 -OutputDir 指定新的发行目录。"
 }
 $ResolvedVersion = Resolve-ReleaseVersion -InputVersion $Version
+if ($PublicRelease -and $ResolvedVersion -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+    throw '公开发行版本须为 v主版本.次版本.修订号，例如 v2.2.23。'
+}
 Write-Stage "开始星穹算力台二代跨平台发布（版本=$ResolvedVersion，时间=$BuildTime，标签=$BuildTags）"
 
 $sourceRef = "HEAD"
 if ($PublicRelease -and -not $DryRun) {
+    if ((Test-Path -LiteralPath $DistPath) -and (Get-ChildItem -LiteralPath $DistPath -Force | Select-Object -First 1)) {
+        throw '公开发行请指定空的输出目录，避免混入历史文件。'
+    }
     if (Test-Path -LiteralPath (Join-Path $RepoRoot ".git")) {
         Assert-CommandExists -CommandName "git" -Hint "公开发行需确认源码对应的 Git 提交"
         $sourceRef = & git -C $RepoRoot rev-parse --verify "HEAD^{commit}"
         if ($LASTEXITCODE -ne 0) { throw "无法确认公开工作树的构建提交" }
+        $untracked = & git -C $RepoRoot ls-files --others --exclude-standard
+        if ($LASTEXITCODE -ne 0 -or $untracked) { throw '请先核对未跟踪文件，使用干净工作树构建。' }
     } elseif ([string]::IsNullOrWhiteSpace($Version)) {
         throw "从无 Git 的标签源码构建公开发行包时，请用 -Version 指定该标签"
     }

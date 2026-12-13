@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { maskAccountAlias } from "@/shared/utils/format";
+import { defaultVramGb } from "../recipes/vramEstimate";
 // 全局超级指令面板（Ctrl+K / Cmd+K）：支持一键高频工具、实时索引 54 款开源模型、在线节点直达工作台、账号与导航页面搜索
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
 import { useRouter } from "vue-router";
@@ -303,7 +305,7 @@ const allItems = computed<PaletteItem[]>(() => {
       id: `recipe-${r.id}`,
       group: "开源模型直达",
       title: r.name,
-      subtitle: `${catLabel} · 推荐 ${r.default_gpu} · 约 ${r.estimated_vram_gb} GB 显存${r.model_repo ? ` · ${r.model_repo}` : ""}`,
+      subtitle: `${catLabel} · 推荐 ${r.default_gpu} · 默认约 ${defaultVramGb(r)} GB 显存${r.model_repo ? ` · ${r.model_repo}` : ""}`,
       keywords: `${r.name} ${r.model_repo || ""} ${catLabel} ${r.category} ${r.default_gpu} ${r.description || ""} ${isUncensored ? "无审查 uncensored" : ""}`,
       badge: isUncensored ? "无审查" : r.default_gpu,
       badgeTone: isUncensored ? "rose" : "sky",
@@ -326,7 +328,7 @@ const allItems = computed<PaletteItem[]>(() => {
     .map((n) => ({
       id: `node-${n.id}`,
       group: "直达在线显卡工作台",
-      title: `${n.name}（${n.gpu_type}）`,
+      title: `${maskAccountAlias(n.name, ui.privacyMask)}（${n.gpu_type}）`,
       subtitle: `显存 ${n.vram_used_gb.toFixed(1)} / ${n.vram_total_gb.toFixed(1)} GB · 点击进入远端工作台`,
       keywords: `${n.name} ${n.gpu_type} ${n.status} 节点 显卡 工作台`,
       badge: n.status === "running" ? "运行中" : "热池",
@@ -342,7 +344,7 @@ const allItems = computed<PaletteItem[]>(() => {
   const accountItems: PaletteItem[] = cachedAccounts.value.map((acc) => ({
     id: `acc-${acc.id}`,
     group: "多账号保险库",
-    title: acc.alias,
+    title: maskAccountAlias(acc.alias, ui.privacyMask),
     subtitle: `${acc.cu_balance_reported === false ? "余额待查" : `剩余 ${acc.cu_balance.toFixed(1)} 计算单元`} · 状态 ${acc.status}`,
     keywords: `${acc.alias} ${acc.tier} ${acc.status} 账号`,
     icon: KeyRound,
@@ -397,7 +399,7 @@ function restorePaletteFocus(wasTop: boolean): void {
   opener = null;
   if (!wasTop || !target || !target.isConnected) return;
   void nextTick(() => {
-    if (target.isConnected) {
+    if (target.isConnected && !ui.hasTopModalOpen) {
       target.focus({ preventScroll: true });
     }
   });

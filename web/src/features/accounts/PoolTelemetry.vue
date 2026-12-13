@@ -36,10 +36,10 @@ const meters = computed(() => {
       <div v-for="m in meters" :key="m.aria" class="meter" :data-tone="m.value == null ? 'missing' : m.tone">
         <span class="metric-label"><component :is="m.icon" aria-hidden="true" />{{ m.label }}</span>
         <div class="meter-line num-tabular">
-          <strong :role="m.value == null ? 'img' : 'progressbar'"
+          <strong :role="m.value == null ? 'img' : m.id === 'heat' ? 'meter' : 'progressbar'"
             :aria-label="m.value == null ? m.aria + '暂无读数' : m.aria"
-            :aria-valuemin="m.value == null ? undefined : 0" :aria-valuemax="m.value == null ? undefined : 100"
-            :aria-valuenow="m.value == null ? undefined : percent(m.value)"
+            :aria-valuemin="m.value == null ? undefined : 0" :aria-valuemax="m.value == null ? undefined : m.id === 'heat' ? Math.max(120, m.value) : 100"
+            :aria-valuenow="m.value == null ? undefined : m.id === 'heat' ? m.value : percent(m.value)"
             :aria-valuetext="m.value == null ? undefined : m.value + m.unit">
             {{ m.value ?? '—' }}<small v-if="m.value != null">{{ m.unit }}</small>
           </strong>

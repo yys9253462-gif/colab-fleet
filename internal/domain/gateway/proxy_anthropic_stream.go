@@ -128,7 +128,11 @@ func (s *Service) forwardAnthropicStream(
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 
 	for !writeFailed {
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readStreamLine(reader)
+		if errors.Is(readErr, errStreamLineTooLong) {
+			streamStatus, streamErrMsg = http.StatusBadGateway, readErr.Error()
+			break
+		}
 		if len(line) > 0 {
 			watchdog.Reset()
 			trimmed := strings.TrimSpace(line)
@@ -175,7 +179,7 @@ func (s *Service) forwardAnthropicStream(
 						}
 						if rDelta != "" {
 							if openKind != "thinking" {
-								closeOpenBlock()
+								closeSingleBlock()
 								openKind = "thinking"
 								openSingleIdx = nextBlockIdx
 								nextBlockIdx++
@@ -186,7 +190,7 @@ func (s *Service) forwardAnthropicStream(
 						}
 						if cDelta, _ := delta["content"].(string); cDelta != "" {
 							if openKind != "text" {
-								closeOpenBlock()
+								closeSingleBlock()
 								openKind = "text"
 								openSingleIdx = nextBlockIdx
 								nextBlockIdx++

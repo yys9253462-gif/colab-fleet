@@ -135,6 +135,9 @@ type postgresColumnSpec struct {
 // postgresFinancialRealColumns 列出基线迁移中以 REAL 声明的核心财务与计费列，
 // 在 PostgreSQL 模式下需幂等升级为双精度 DOUBLE PRECISION，彻底消除 float4 舍入尾差（绝不触碰 SQLite）。
 var postgresFinancialRealColumns = []postgresColumnSpec{
+	{Table: "guard_policies", Column: "session_cu_limit"},
+	{Table: "guard_policies", Column: "daily_cu_limit"},
+	{Table: "guard_policies", Column: "low_balance_threshold"},
 	{Table: "accounts", Column: "cu_balance"},
 	{Table: "accounts", Column: "cu_total_granted"},
 	{Table: "accounts", Column: "burn_rate_per_hour"},
@@ -149,10 +152,19 @@ func (s *Store) ensurePostgresDoublePrecisionFinancialColumns(ctx context.Contex
 	if s == nil || s.SQL == nil || s.Dialect != DialectPostgres {
 		return nil
 	}
+	tx, err := s.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("启动财务列升级事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	// Goose 在 Up 返回后已释放迁移锁。后置精度校准必须跨副本串行执行。
+	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1852143733, 24)"); err != nil {
+		return fmt.Errorf("获取财务列升级锁失败: %w", err)
+	}
 	const typeQuery = `SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`
 	for _, col := range postgresFinancialRealColumns {
 		var dataType string
-		err := s.SQL.QueryRowContext(ctx, typeQuery, col.Table, col.Column).Scan(&dataType)
+		err := tx.QueryRowContext(ctx, typeQuery, col.Table, col.Column).Scan(&dataType)
 		if err == sql.ErrNoRows {
 			continue
 		}
@@ -166,11 +178,11 @@ func (s *Store) ensurePostgresDoublePrecisionFinancialColumns(ctx context.Contex
 			"ALTER TABLE %s ALTER COLUMN %s TYPE DOUBLE PRECISION USING %s::double precision",
 			col.Table, col.Column, col.Column,
 		)
-		if _, err := s.SQL.ExecContext(ctx, alterSQL); err != nil {
+		if _, err := tx.ExecContext(ctx, alterSQL); err != nil {
 			return fmt.Errorf("升级 PostgreSQL 财务列 %s.%s 为 DOUBLE PRECISION 失败: %w", col.Table, col.Column, err)
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // Ping 检测数据库健康状态。

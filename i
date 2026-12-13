@@ -13,7 +13,10 @@
   fi
   f=$(mktemp /tmp/colab-fleet.XXXXXXXX)
   trap 'rm -f -- "$f"' EXIT
-  curl -qfsSL --retry 3 --proto '=https' --proto-redir '=https' \
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  curl -qfsSL --retry 3 --connect-timeout 10 --max-time 120 --proto '=https' --proto-redir '=https' \
     https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/install.sh -o "$f"
+  bash -n "$f"
   "${elevate[@]}" bash "$f"
 )

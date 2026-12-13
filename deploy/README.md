@@ -170,7 +170,9 @@ CGO_ENABLED=0 go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o
 
 接口变更后先运行 `go run -tags "with_quic,with_utls" ./cmd/colab-nexus openapi --out web/src/shared/api/openapi.json`，再到 `web` 目录执行 `pnpm run gen:api` 和 `pnpm run typecheck`。Go 测试依赖编译好的前端资源。
 
-从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.2.12 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
+从标签源码打公开发行包时，请在 PowerShell 将 `$tag` 设为对应的正式发行标签，再运行 `pwsh -File scripts/build-release.ps1 -Version $tag -PublicRelease`。使用空的输出目录。公开构建始终重新生成前端资源，禁止跳过。
+
+需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY`、数据库口令 `NEXUS_PG_PASSWORD` 和独立的缓存口令 `NEXUS_REDIS_PASSWORD`（请使用至少 32 位随机十六进制字符，以免影响连接地址解析），再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
 
 ## 离线核验发行包与演练回滚
 
@@ -201,3 +203,5 @@ python -I -B scripts/verify-release.py ./download --version v2.2.12 --compare ./
 升级演练先用原版创建空库，加入一条验收标记并备份，再让候选版打开原库。即使候选版启动失败，也会尝试从升级前快照恢复到新目录，重新启动原版并核对标记。临时目录自动清理。演练不安装系统服务，不启动云卡安装器，不使用现有业务库。进程仍具备当前用户的权限，这种隔离不能替代操作系统沙箱。
 
 运行 `python -I -B scripts/test-verify-release.py` 可用合成附件和临时数据库复测校验与回滚流程，测试不会启动发行程序。
+
+多实例模式下，控制面和后台任务机共用 `nexus_data` 挂载到 `/app/data`。首次从未挂载卷的旧版升级时，先备份原容器对应目录，在恢复到持久卷并确认文件权限前保留旧容器。已有数据库请沿用实际口令，新配置不会重置数据库。缓存设为 256 MB 上限，内存不足时拒绝新增写入，不会为腾空间提前淘汰分布式锁。

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { maskAccountAlias } from "@/shared/utils/format";
 // 代理节点池页：单聚焦空态引导、订阅源管理、大号国旗国家墙（按地区批量启停）、并发批量测活与节点治理
 import { computed, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -457,7 +458,7 @@ function runTestNode(node: ProxyNodeOut): void {
     <ConfirmActionModal
       :open="pendingDeleteSub !== null"
       title="确认删除代理订阅源"
-      :description="`确定删除订阅源「${pendingDeleteSub?.name || ''}」及其关联的全部节点？`"
+      :description="`确定删除订阅源「${maskAccountAlias(pendingDeleteSub?.name || '', ui.privacyMask)}」及其关联的全部节点？`"
       confirm-label="确认删除"
       :loading="deleteSubMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteSub = null; }"
@@ -466,7 +467,7 @@ function runTestNode(node: ProxyNodeOut): void {
     <ConfirmActionModal
       :open="pendingDeleteNode !== null"
       title="确认删除代理节点"
-      :description="`确定永久删除代理节点「${pendingDeleteNode?.name || ''}」？`"
+      :description="`确定永久删除代理节点「${maskAccountAlias(pendingDeleteNode?.name || '', ui.privacyMask)}」？`"
       confirm-label="确认删除"
       :loading="deleteNodeMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteNode = null; }"

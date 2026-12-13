@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -80,21 +81,29 @@ type Service struct {
 	perAccountTimeout   time.Duration
 	clock               func() time.Time
 
-	accountSyncs     sync.Map // 仅保存正在同步的账号及其完成通知
-	cliVerification  sync.Mutex
-	cliWebMu         sync.Mutex
-	cliWebSessions   map[string]*managedCLIWebLogin
-	cliWebReserved   int // 已预占、尚未写入 cliWebSessions 的网页登录名额（受 cliWebMu 保护）
-	mutateCbMu       sync.RWMutex
-	onAccountMutated func(accountID string)
-	onRuntimeSync    func(accountID string)
-	onBatchesChanged func()
+	accountSyncs      sync.Map // 仅保存正在同步的账号及其完成通知
+	cliVerification   sync.Mutex
+	cliWebMu          sync.Mutex
+	cliWebSessions    map[string]*managedCLIWebLogin
+	cliWebReserved    int // 已预占、尚未写入 cliWebSessions 的网页登录名额（受 cliWebMu 保护）
+	mutateCbMu        sync.RWMutex
+	onAccountMutated  func(accountID string)
+	onNodeInvalidated func(nodeID string)
+	onRuntimeSync     func(accountID string)
+	onBatchesChanged  func()
 }
 
 // SetOnRuntimeSync 在 CLI 账号同步完成后通知已纳管节点的观察器。
 func (s *Service) SetOnRuntimeSync(fn func(accountID string)) {
 	s.mutateCbMu.Lock()
 	s.onRuntimeSync = fn
+	s.mutateCbMu.Unlock()
+}
+
+// SetOnNodeInvalidated 在同步确认节点消失且事务成功提交后通知隧道管理器。
+func (s *Service) SetOnNodeInvalidated(fn func(string)) {
+	s.mutateCbMu.Lock()
+	s.onNodeInvalidated = fn
 	s.mutateCbMu.Unlock()
 }
 
@@ -502,7 +511,7 @@ func (a *AccountOut) setBalanceObservation(mode string, at, snapshot sql.NullStr
 
 // DeleteAccount 删除指定账号及其关联的 90 天计算单元批次记录。
 func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) error {
-	var deletedAlias string
+	var deletedAlias, profile string
 	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -510,7 +519,8 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 		}
 		defer tx.Rollback()
 
-		if scanErr := tx.QueryRowContext(ctx, `SELECT alias FROM accounts WHERE id = ?`, accountID).Scan(&deletedAlias); scanErr != nil {
+		// 与账号同步争用同一行，先排除仍在计费或尚未核清的云端实例。
+		if scanErr := tx.QueryRowContext(ctx, `UPDATE accounts SET updated_at=updated_at WHERE id=? RETURNING alias,COALESCE(cli_profile_dir,'')`, accountID).Scan(&deletedAlias, &profile); scanErr != nil {
 			if errors.Is(scanErr, sql.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -532,6 +542,20 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 		if _, execErr := tx.ExecContext(ctx, `UPDATE accounts SET storage_account_id = NULL WHERE storage_account_id = ?`, accountID); execErr != nil {
 			return execErr
 		}
+		if cliEnvironmentID.MatchString(profile) {
+			result, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND account_id=?
+				AND NOT EXISTS(SELECT 1 FROM accounts WHERE cli_profile_dir=? AND id<>?)`, profile, accountID, profile, accountID)
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil {
+				return err
+			} else if n == 0 {
+				profile = ""
+			}
+		} else {
+			profile = ""
+		}
 		if _, execErr := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, accountID); execErr != nil {
 			return execErr
 		}
@@ -541,6 +565,11 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 		return err
 	}
 	s.notifyAccountMutated(accountID)
+	if profile != "" {
+		if err := s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), profile); err != nil {
+			s.writeAuditLog(ctx, actor, "account.profile_cleanup", accountID, "warning", "账号已删除，凭据目录等待下一次回收", nil)
+		}
+	}
 	s.writeAuditLog(ctx, actor, "account.delete", accountID, "ok", fmt.Sprintf("删除账号「%s」", deletedAlias), nil)
 	return nil
 }
@@ -586,27 +615,22 @@ func queryPoolBurnStatsExec(ctx context.Context, exec sqlExecutor, mode string) 
 		 WHERE source_type = 'colab' AND mode = ? AND status IN ('running', 'warm', 'orphan') AND cu_per_hour > 0`,
 		mode,
 	).Scan(&activeCount, &totalBurnRate)
-	return activeCount, round2(math.Max(0, totalBurnRate)), err
+	return activeCount, cu.Round(math.Max(0, totalBurnRate)), err
 }
 
 func formatBurnForecast(activeCount int, totalBurnRate, usableCU float64) (*float64, string) {
-	if activeCount == 0 || totalBurnRate <= 0.0001 {
+	runway := cu.RunwayHours(usableCU, totalBurnRate)
+	if activeCount == 0 || runway == nil {
 		return nil, "当前暂无正在计费的运行中显卡，算力零消耗"
 	}
-	if usableCU < 0.0001 {
+	if *runway == 0 {
 		zero := 0.0
 		return &zero, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.2f 单元，可用算力余额已耗尽（0.0 单元），请及时充值或停机", activeCount, totalBurnRate)
 	}
-	rawHours := usableCU / totalBurnRate
-	if rawHours < 0.1 {
-		runway := round4(rawHours)
-		if runway <= 0 {
-			runway = 0.0001
-		}
-		return &runway, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.2f 单元，现有余额预计不足 0.1 小时，请及时充值或停机", activeCount, totalBurnRate)
+	if *runway < 0.1 {
+		return runway, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.4f 单元，现有余额预计不足 0.1 小时，请及时充值或停机", activeCount, totalBurnRate)
 	}
-	runway := round1(rawHours)
-	return &runway, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.2f 单元，现有余额预计可连续运行 %.1f 小时", activeCount, totalBurnRate, runway)
+	return runway, fmt.Sprintf("当前 %d 张显卡合计每小时消耗 %.4f 单元，现有余额预计可连续运行 %.1f 小时", activeCount, totalBurnRate, *runway)
 }
 
 func nullStringPtr(ns sql.NullString) *string {

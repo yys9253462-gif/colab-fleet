@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { modelFetch } from "./modelFetch";
 import BalanceOrbit from "@/features/dashboard/BalanceOrbit.vue";
 // 对话流式试验场面板（旗舰 2×2 空态示范提问卡、5 套人设高亮、单条编辑重发与删除、清空二次确认、无密钥秒签与可读导出）
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
@@ -255,7 +256,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   const started = performance.now();
 
   try {
-    const res = await fetch(resolveApiUrl("/v1/chat/completions"), {
+    const res = await modelFetch(resolveApiUrl("/v1/chat/completions"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -276,7 +277,25 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       throw new Error(translateHttpError(res.status, parsed, errBody));
     }
 
-    await readChatReply(res, assistantMsg, started, scheduleScrollToBottom);
+    // 解析写入普通对象，浏览器每帧至多渲染一次。保留用户手动展开状态。
+    const buffer: ChatMessage = { ...assistantMsg };
+    let frame = 0;
+    const paint = () => {
+      frame = 0;
+      const { userToggledReasoning, reasoningOpen, toolCalls, ...fields } = buffer;
+      Object.assign(assistantMsg, fields);
+      if (!assistantMsg.userToggledReasoning) assistantMsg.reasoningOpen = reasoningOpen;
+      if (toolCalls) assistantMsg.toolCalls = toolCalls.map(call => ({ ...call }));
+      scheduleScrollToBottom();
+    };
+    try {
+      await readChatReply(res, buffer, started, () => {
+        if (!frame) frame = requestAnimationFrame(paint);
+      });
+    } finally {
+      if (frame) cancelAnimationFrame(frame);
+      paint();
+    }
 
     assistantMsg.latencyMs = Math.round(performance.now() - started);
     if (assistantMsg.content || (assistantMsg.toolCalls?.length ?? 0) > 0) {

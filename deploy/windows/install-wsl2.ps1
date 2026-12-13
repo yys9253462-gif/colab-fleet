@@ -4,6 +4,7 @@ param([switch]$CheckOnly, [switch]$GuiWorker)
 $ErrorActionPreference = 'Stop'
 $script:NexusDistro = 'Ubuntu-24.04'
 $script:NexusDistroId = $null
+$script:NexusSupportsDistroId = $null
 $script:NexusWSL = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
 
 $script:NexusStage = 'wsl'
@@ -46,7 +47,13 @@ function Format-NexusArgument([string]$value) {
 
 function Get-NexusTarget([string]$name, [string]$registrationId) {
     # 部分 WSL 会将 --distribution 参数上的引号视为名称本身。
-    if ($registrationId -and $name -notmatch '^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$') { return '--distribution-id', $registrationId }
+    if ($registrationId -and $name -notmatch '^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$') {
+        if ($null -eq $script:NexusSupportsDistroId) {
+            $options = Read-NexusWSLCommand '--help'
+            $script:NexusSupportsDistroId = $options.ExitCode -eq 0 -and $options.Text -match '(?m)^\s*--distribution-id\b'
+        }
+        if ($script:NexusSupportsDistroId) { return '--distribution-id', $registrationId }
+    }
     return '--distribution', $name
 }
 
@@ -71,6 +78,8 @@ function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
         $wait = if ($probe) { 8000 } else { 30000 }
         if (-not $process.WaitForExit($wait)) {
             if (-not $process.HasExited) { $process.Kill() }
+            [void]$process.WaitForExit(2000)
+            [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($out,$err),2000)
             # 全新系统的 wsl.exe 存根可能等待按键。只允许安装能力探测回退，
             # 查询现有发行版或客体时超时必须中止，不能因此另装一套系统。
             if ($probe) { return [pscustomobject]@{ExitCode=1460; Text=''} }
@@ -190,14 +199,7 @@ function Invoke-NexusSystemSetup([string]$systemTool,[string[]]$options) {
 function Enable-NexusWindowsFeatures {
     Write-NexusEvent activity wsl '正在用系统自带的 DISM 启用 Linux 子系统和虚拟机平台。请在 Windows 授权窗口中确认。'
     $dism = Join-Path ([Environment]::SystemDirectory) 'dism.exe'
-    $pendingRestart = $false
-    foreach ($feature in 'Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform') {
-        $code = Invoke-NexusSystemSetup $dism @('/Online','/Enable-Feature',"/FeatureName:$feature",'/All','/NoRestart')
-        if ($code -eq 3010) { $pendingRestart = $true }
-        elseif ($code -ne 0) { return $code }
-    }
-    if ($pendingRestart) { return 3010 }
-    return 0
+    return Invoke-NexusSystemSetup $dism @('/Online','/Enable-Feature','/FeatureName:Microsoft-Windows-Subsystem-Linux','/FeatureName:VirtualMachinePlatform','/All','/NoRestart')
 }
 
 function Install-NexusWSLPlatform {
@@ -303,7 +305,9 @@ function Initialize-NexusWSL {
     }
     if (-not (Test-NexusInstallOptions)) {
         $result = Update-NexusWSL
+        $script:NexusSupportsDistroId = $null
         if ($result -eq 3010) { return 3010 }
+        if ($result -eq 0 -and -not (Test-NexusWSLStatus)) { return 3010 }
         if ($result -ne 0 -or -not (Test-NexusInstallOptions)) {
             throw "当前 WSL 缺少 Ubuntu 安装功能，自动更新后仍未就绪（退出码 $result）。请通过 Windows 更新及 Microsoft Store 将「适用于 Linux 的 Windows 子系统」更新后，再次打开云卡入口。"
         }
@@ -367,14 +371,32 @@ function Install-NexusGuest([int]$preferredPort) {
         # WSL 本身可能打印包含本机网络信息的诊断。界面只接收客体脚本的受控事件。
         $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $bytes = $utf8.GetBytes($guest)
-        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        # 与输出读取并行。客体可能先输出诊断，再开始读取脚本。
+        $pending = [Collections.Generic.Queue[string]]::new()
+        $writeClock = [Diagnostics.Stopwatch]::StartNew()
+        $write = $process.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)
+        $first = $process.StandardOutput.ReadLineAsync()
+        while (-not $write.IsCompleted) {
+            if ($writeClock.Elapsed.TotalSeconds -ge 60) { throw '向 Linux 发行版发送安装脚本超时，请检查 WSL 状态。' }
+            if ($first.IsCompleted) {
+                $line = $first.GetAwaiter().GetResult()
+                if ($null -eq $line) { throw '准备安装时 Linux 发行版意外退出。' }
+                if ($line -match '^NEXUS_WSL_' -and $pending.Count -lt 1024) { $pending.Enqueue($line) }
+                $first = $process.StandardOutput.ReadLineAsync()
+            } else { [void]$write.Wait(10) }
+        }
+        [void]$write.GetAwaiter().GetResult()
         $process.StandardInput.Close()
         $port = 0
         $published = $false
         $complete = $false
         $failure = ''
         $hintText = ''
-        while ($null -ne ($line = $process.StandardOutput.ReadLine())) {
+        while ($true) {
+            if ($pending.Count) { $line = $pending.Dequeue() }
+            elseif ($first) { $line = $first.GetAwaiter().GetResult(); $first = $null }
+            else { $line = $process.StandardOutput.ReadLine() }
+            if ($null -eq $line) { break }
             switch -CaseSensitive -Regex ($line) {
                 '^NEXUS_WSL_PANEL=([1-9][0-9]{0,4})$' {
                     $candidate = [int]$Matches[1]
@@ -419,7 +441,12 @@ function Install-NexusGuest([int]$preferredPort) {
         Write-NexusEvent stage ready '正在核对 Windows 是否仍能访问云卡面板。'
         if ($published) { Confirm-NexusGuest $port } else { Publish-NexusPanel $port }
         return $port
-    } finally { $process.Dispose() }
+    } finally {
+        if (-not $process.HasExited) {
+            try { $process.Kill(); [void]$process.WaitForExit(2000) } catch {}
+        }
+        $process.Dispose()
+    }
 }
 
 function Test-NexusSamePanel($guest, $hostPanel) {
@@ -457,11 +484,32 @@ function Start-NexusGuestSession {
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $script:NexusWSL
     $target = Get-NexusTarget $script:NexusDistro $script:NexusDistroId
-    $info.Arguments = '{0} {1} --user nobody --cd / --exec /usr/bin/cat' -f $target[0], (Format-NexusArgument $target[1])
+    $info.Arguments = '{0} {1} --user nobody --cd / --exec /bin/cat' -f $target[0], (Format-NexusArgument $target[1])
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
-    return [Diagnostics.Process]::Start($info)
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $guest = [Diagnostics.Process]::Start($info)
+    try {
+        # 独立排空，WSL 诊断不能混入 GUI 事件流。
+        $null = $guest.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $null = $guest.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        return $guest
+    } catch {
+        Stop-NexusGuestSession $guest
+        throw
+    }
+}
+
+function Stop-NexusGuestSession($guest) {
+    try {
+        try { $guest.StandardInput.Close() } catch {}
+        if (-not $guest.WaitForExit(2000)) {
+            try { $guest.Kill() } catch { if (-not $guest.HasExited) { throw } }
+            [void]$guest.WaitForExit(2000)
+        }
+    } finally { $guest.Dispose() }
 }
 
 function Test-NexusForeignListener([int]$port) {
@@ -547,8 +595,7 @@ if ($MyInvocation.InvocationName -ne '.') {
                 while (-not $session.WaitForExit(1000)) {}
             }
         } finally {
-            $session.StandardInput.Close()
-            $session.Dispose()
+            Stop-NexusGuestSession $session
         }
     } catch {
         if ($GuiWorker) {

@@ -285,13 +285,14 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 	sameModMatched := make([]RouteTarget, 0)
 	otherModMatch := ""
 
+	bestLevel := 0
 	for _, t := range all {
 		lvl := modelNameMatchLevel(t.ModelName, cleanModel)
 		if lvl == 0 {
 			continue
 		}
-		// A fully-qualified audio model must not fall back to a different provider's model of the same name.
-		if audioOperation && lvl < 3 && strings.Contains(cleanModel, "/") && strings.Contains(t.ModelName, "/") {
+		// 全名不跨组织匹配。先按匹配等级分组，再在组内应用路由策略。
+		if lvl < 3 && strings.Contains(cleanModel, "/") && strings.Contains(t.ModelName, "/") {
 			continue
 		}
 		actual := t.Modality
@@ -310,6 +311,13 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 			}
 		}
 		if actual == reqMod {
+			if lvl < bestLevel {
+				continue
+			}
+			if lvl > bestLevel {
+				bestLevel = lvl
+				sameModMatched = sameModMatched[:0]
+			}
 			sameModMatched = append(sameModMatched, t)
 		} else if otherModMatch == "" {
 			otherModMatch = actual

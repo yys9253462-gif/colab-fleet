@@ -18,7 +18,7 @@ const {
 } = props.controls;
 
 const NOVICE_SCENE_CHIPS: ReadonlyArray<{ key: NoviceSceneFilter; icon: typeof Feather; label: string; hint: string }> = [
-  { key: "light16", icon: Feather, label: "≤16 GB 轻量入门", hint: "配方预估显存不超过 16 GB" },
+  { key: "light16", icon: Feather, label: "≤16 GB 轻量入门", hint: "默认参数的显存预估不超过 16 GB" },
   { key: "coding", icon: Code2, label: "代码编程", hint: "擅长写代码、排障与架构生成" },
   { key: "thinking", icon: Brain, label: "深度思考", hint: "具备慢思考链与复杂数学逻辑推理" },
   { key: "media", icon: Images, label: "视觉与音画", hint: "中文海报绘图、音画同生视频与声音克隆" },

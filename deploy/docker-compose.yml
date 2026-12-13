@@ -5,6 +5,8 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
     image: colab-nexus-v2:latest
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     container_name: colab-nexus-v2
     restart: unless-stopped
     ports:
@@ -22,8 +24,8 @@ services:
       COLAB_NEXUS_CLI_BIN: "${COLAB_NEXUS_CLI_BIN:-}"
       COLAB_NEXUS_CLI_PROFILE_DIR: "${COLAB_NEXUS_CLI_PROFILE_DIR:-}"
       COLAB_NEXUS_DATA_DIR: "/app/data"
-      COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
-      COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      COLAB_NEXUS_TRUST_PROXY_HEADERS: "${COLAB_NEXUS_TRUST_PROXY_HEADERS:-false}"
+      COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1}"
       COLAB_NEXUS_BILLING_RECONCILE_INTERVAL_SECONDS: "900"
     volumes:
       # 使用 Docker 命名卷自动继承镜像内非 root 用户（uid=10001）目录属主，根治 Linux 宿主机目录权限冲突。

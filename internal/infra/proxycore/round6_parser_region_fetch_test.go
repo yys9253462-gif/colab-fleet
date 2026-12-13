@@ -310,12 +310,12 @@ func TestR6RegionDetectionFiveMisclassificationsAndFakeFilter(t *testing.T) {
 		{"South Korea 01", "KR", true},
 
 		// 4. 清除 6 类常见英文词误命中
-		{"Chrome-Fast-01", "UN", true},
+		{"Chrome-Fast-01", "UN", false},
 		{"New England-01", "US", true},
 		{"Indiana-01", "US", true},
-		{"高速 100 GB", "UN", true},
-		{"Powered by Cloud", "UN", true},
-		{"My-Node-01", "UN", true},
+		{"高速 100 GB", "UN", false},
+		{"Powered by Cloud", "UN", false},
+		{"My-Node-01", "UN", false},
 
 		// 5. 补全受限地区 MO（澳门）与 SY（叙利亚）
 		{"澳门-高速01", "MO", false},

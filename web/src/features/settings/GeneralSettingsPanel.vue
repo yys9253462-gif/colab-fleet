@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatBytes } from "@/shared/utils/format";
 import { computed } from "vue";
 import { useRouter } from "vue-router";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -26,13 +27,6 @@ const preflightScore = computed(() => {
   const raw = preflightQuery.data.value?.ready_score;
   return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : null;
 });
-
-function formatBytes(bytes?: number): string {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return "--";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
-}
 
 const onboardingWrites = useIsMutating({ mutationKey: onboardingProgressKey });
 const restoreOnboardingMutation = useMutation({

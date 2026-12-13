@@ -123,7 +123,14 @@ const editorExtLang = computed(() => {
 
 const editorLangLabel = computed(() => normalizeCodeLang(editorExtLang.value).label);
 const editorLineCount = computed(() => (editorContent.value ? editorContent.value.replace(/\r\n?/g, "\n").split("\n").length : 0));
-const editorByteCount = computed(() => new Blob([editorContent.value || ""]).size);
+const editorByteCount = ref(0);
+const textEncoder = new TextEncoder();
+watch(editorContent, (value, _old, onCleanup) => {
+  const timer = window.setTimeout(() => {
+    editorByteCount.value = textEncoder.encode(value).byteLength;
+  }, 160);
+  onCleanup(() => window.clearTimeout(timer));
+});
 
 // 删除确认
 const deleteTarget = ref<RemoteFileItem | null>(null);
@@ -817,7 +824,7 @@ async function confirmDelete(): Promise<void> {
         />
       </label>
       <template #footer>
-        <button type="button" class="nexus-btn-secondary" @click="mkdirOpen = false">取消</button>
+        <button type="button" class="nexus-btn-secondary" :disabled="mkdirSaving" @click="mkdirOpen = false">取消</button>
         <button
           type="button"
           :disabled="!mkdirName.trim() || mkdirSaving"
@@ -945,8 +952,6 @@ async function confirmDelete(): Promise<void> {
           spellcheck="false"
           rows="14"
           class="w-full rounded-xl border border-slate-300/80 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-100 shadow-sm outline-none focus:border-sky-500 dark:border-slate-800"
-          @keydown.ctrl.s.prevent="void saveFileContent()"
-          @keydown.meta.s.prevent="void saveFileContent()"
         />
       </div>
       <template #footer>

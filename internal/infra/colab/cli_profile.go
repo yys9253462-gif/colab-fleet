@@ -85,6 +85,9 @@ func NewCLIProfile(bin, dir string) (*CLIProfile, error) {
 	if err != nil || !home.IsDir() {
 		return nil, errors.New("账号 CLI 环境目录不可用")
 	}
+	if !privateCLIPath(home) {
+		return nil, errors.New("CLI 账号目录须为私有目录，请设置权限为 0700")
+	}
 	adc, err := cliWebADCPath(dir, home)
 	if err != nil {
 		return nil, err

@@ -196,7 +196,8 @@ export function useEventStream<T = unknown>(
   }
 
   function handleWindowOffline(): void {
-    if (manualClosed) return;
+    if (manualClosed || !["open", "connecting", "reconnecting"].includes(status.value)) return;
+    generation += 1;
     clearRetryTimer();
     closeSourceOnly();
     status.value = "reconnecting";
@@ -204,8 +205,7 @@ export function useEventStream<T = unknown>(
   }
 
   function handleWindowOnline(): void {
-    if (manualClosed) return;
-    if (status.value === "open" || status.value === "connecting") return;
+    if (manualClosed || status.value !== "reconnecting") return;
     clearRetryTimer();
     retryCount.value = 0;
     errorMessage.value = "";

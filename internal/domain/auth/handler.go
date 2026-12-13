@@ -18,6 +18,7 @@ import (
 
 // ReadinessProvider 提供系统就绪检查所需的运行态回调。
 type ReadinessProvider struct {
+	InstanceID     string
 	StartedAt      time.Time
 	Settings       core.Settings
 	Store          *db.Store
@@ -69,7 +70,10 @@ func clientSourceFromCtx(ctx context.Context) string {
 
 // RegisterRoutes 向 Huma 注册健康探针与完整管理员认证路由。
 func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
-	instanceID := uuid.NewString()
+	instanceID := ready.InstanceID
+	if instanceID == "" {
+		instanceID = uuid.NewString()
+	}
 	if svc != nil {
 		svc.SetDefaultMode(ready.Settings.Mode)
 	}
@@ -136,6 +140,9 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		return out, nil
 	})
 
+	if ready.Settings.Role != "" && !ready.Settings.HasControl() {
+		return
+	}
 	huma.Register(api, huma.Operation{
 		OperationID: "get-auth-status",
 		Method:      http.MethodGet,
@@ -260,7 +267,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 	type changePwdInput struct {
 		Authorization string `header:"Authorization" required:"true" doc:"管理员会话令牌"`
 		Body          struct {
-			CurrentPassword string `json:"current_password" minLength:"1" doc:"当前口令"`
+			CurrentPassword string `json:"current_password" minLength:"1" maxLength:"128" doc:"当前口令"`
 			NewPassword     string `json:"new_password" minLength:"8" maxLength:"128" doc:"新口令（至少 8 位）"`
 		}
 	}
@@ -278,6 +285,9 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 			return nil, err
 		}
 		if err := svc.ChangePassword(ctx, input.Body.CurrentPassword, input.Body.NewPassword, raw); err != nil {
+			if errors.Is(err, ErrRateLimited) {
+				return nil, huma.NewError(http.StatusTooManyRequests, "当前口令尝试过多，请稍后再试")
+			}
 			if errors.Is(err, ErrInvalidCredentials) {
 				return nil, huma.Error400BadRequest("当前管理员口令不正确，请重新输入")
 			}

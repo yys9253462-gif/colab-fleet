@@ -58,6 +58,8 @@ export interface PlaygroundLaunchDraft {
   nodeId?: string;
   /** 可选一次性会话级明文密钥（仅驻留内存，绝不落本地存储，消费后立即清空） */
   apiKey?: string;
+  /** 训练完成后试用的音色编号 */
+  voiceId?: string;
   /** 可选预填体验提示词 */
   prompt?: string;
   /** 跳转来源说明 */

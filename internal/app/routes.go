@@ -90,7 +90,7 @@ func (a *Application) mountRoutes() {
 
 	api := humachi.New(r, cfg)
 
-	// 1. 全角色通用：存活探针、就绪探针（含数据库与 Redis 总线验活）与认证状态。
+	// 1. 全角色通用：存活探针、就绪探针（含数据库与 Redis 总线验活），管理鉴权只对控制面注册。
 	var busPing func(context.Context) error
 	busKind := "memory"
 	if a.Bus != nil {
@@ -100,6 +100,7 @@ func (a *Application) mountRoutes() {
 		}
 	}
 	auth.RegisterRoutes(api, a.Auth, auth.ReadinessProvider{
+		InstanceID:     a.instanceID,
 		StartedAt:      a.startedAt,
 		Settings:       a.Settings,
 		Store:          a.Store,
@@ -123,6 +124,17 @@ func (a *Application) mountRoutes() {
 		ledger.RegisterRoutes(api, a.Ledger, a.Auth)
 		mcp.RegisterRoutes(api, a.MCP, a.Auth, a.Settings.PublicBaseURL)
 
+		// SSE 仍由 chi 处理，单独登记契约以免 JSON 包装破坏事件流。
+		api.OpenAPI().AddOperation(&huma.Operation{
+			OperationID: "stream-racer-events", Method: "GET", Path: "/api/racer/stream", Summary: "订阅抢卡任务事件（使用一次性票据或管理员会话）",
+			Parameters: []*huma.Param{
+				{Name: "ticket", In: "query", Schema: &huma.Schema{Type: "string"}},
+				{Name: "replay", In: "query", Schema: &huma.Schema{Type: "integer"}},
+				{Name: "once", In: "query", Schema: &huma.Schema{Type: "boolean"}},
+				{Name: "Authorization", In: "header", Schema: &huma.Schema{Type: "string"}},
+			},
+			Responses: map[string]*huma.Response{"200": {Description: "抢卡事件流", Content: map[string]*huma.MediaType{"text/event-stream": {Schema: &huma.Schema{Type: "string"}}}}, "401": {Description: "会话或票据无效"}, "503": {Description: "服务正在退出"}},
+		})
 		if a.Racer != nil {
 			racer.MountSSE(r, a.Racer, a.Auth)
 		}

@@ -49,7 +49,7 @@ function switchTab(next: SettingsTab) {
   const query = { ...route.query };
   if (next === "general") delete query.tab;
   else query.tab = next;
-  void router.replace({ query, hash: route.hash });
+  void router.replace({ query, hash: "" });
 }
 </script>
 

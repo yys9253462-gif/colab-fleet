@@ -19,7 +19,6 @@ import (
 
 const (
 	remoteRoot     = "/content/nexus_train"
-	remoteScript   = remoteRoot + "/bin/voice_train.py"
 	minSourceSec   = 60
 	maxSourceSec   = 15 * 60
 	maxSourceBytes = 45 << 20 // 15 分钟 24kHz 单声道 16 位约 43 MB
@@ -28,8 +27,7 @@ const (
 )
 
 var (
-	jobIDRe      = regexp.MustCompile(`^train-[a-f0-9]{12}$`)
-	safeFileName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,80}$`)
+	jobIDRe = regexp.MustCompile(`^train-[a-f0-9]{12}$`)
 )
 
 func specOf(model string) ModelSpec {
@@ -55,8 +53,10 @@ type Service struct {
 }
 
 func NewService(store *db.Store, nodes NodeOps, drive DriveMounter, voices VoiceRegistry, dataDir string, mode core.RuntimeMode) *Service {
-	return &Service{store: store, nodes: nodes, drive: drive, voices: voices, dataDir: filepath.Join(dataDir, "training"),
+	s := &Service{store: store, drive: drive, voices: voices, dataDir: filepath.Join(dataDir, "training"),
 		mode: mode, watching: map[string]bool{}, stop: make(chan struct{})}
+	s.nodes = liveTrainingNodes{service: s, remote: nodes}
+	return s
 }
 
 func (s *Service) jobDir(id string) string { return filepath.Join(s.dataDir, id) }
@@ -64,7 +64,12 @@ func remoteJobDir(id string) string        { return remoteRoot + "/" + id }
 
 // Start 服务启动后恢复监控未结束的任务。
 func (s *Service) Start(ctx context.Context) {
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, status FROM training_jobs WHERE status IN (?, ?, ?)`, StatusPreparing, StatusTraining, StatusSaving)
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil || mode != core.ModeLive {
+		return
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT j.id, j.status FROM training_jobs j LEFT JOIN pool_nodes n ON n.id=j.node_id
+ WHERE j.status IN (?, ?, ?) AND (n.id IS NULL OR n.mode = ?)`, StatusPreparing, StatusTraining, StatusSaving, mode)
 	if err != nil {
 		return
 	}
@@ -166,7 +171,11 @@ func (s *Service) Get(ctx context.Context, id string) (Job, error) {
 	if !jobIDRe.MatchString(id) {
 		return Job{}, ErrNotFound
 	}
-	j, err := s.scanJob(s.store.Reader().QueryRowContext(ctx, `SELECT `+jobCols+` FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id WHERE j.id = ?`, id), true)
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil {
+		return Job{}, err
+	}
+	j, err := s.scanJob(s.store.Reader().QueryRowContext(ctx, `SELECT `+jobCols+` FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id WHERE j.id = ? AND (n.id IS NULL OR n.mode = ?)`, id, mode), true)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
@@ -174,7 +183,11 @@ func (s *Service) Get(ctx context.Context, id string) (Job, error) {
 }
 
 func (s *Service) List(ctx context.Context) ([]Job, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT `+jobCols+` FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id ORDER BY j.created_at DESC LIMIT 100`)
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT `+jobCols+` FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id WHERE n.id IS NULL OR n.mode = ? ORDER BY j.created_at DESC LIMIT 100`, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -239,8 +252,13 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.store.SQL.ExecContext(ctx, `DELETE FROM training_jobs WHERE id = ? AND status NOT IN (?, ?, ?)`,
-		id, StatusPreparing, StatusTraining, StatusSaving)
+	var res sql.Result
+	err = db.RunWithRetry(ctx, 3, func() error {
+		var writeErr error
+		res, writeErr = s.store.SQL.ExecContext(ctx, `DELETE FROM training_jobs WHERE id = ? AND status NOT IN (?, ?, ?)`,
+			id, StatusPreparing, StatusTraining, StatusSaving)
+		return writeErr
+	})
 	if err != nil {
 		return err
 	}

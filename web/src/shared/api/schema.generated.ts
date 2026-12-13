@@ -1416,6 +1416,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/racer/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 订阅抢卡任务事件（使用一次性票据或管理员会话） */
+        get: operations["stream-racer-events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/racer/tasks": {
         parameters: {
             query?: never;
@@ -5145,6 +5162,11 @@ export interface components {
             created_at: string;
             default_gpu: string;
             default_quant: string;
+            /**
+             * Format: double
+             * @description 按配方默认参数估算的显存，单位 GiB
+             */
+            default_vram_gb?: number;
             description: string;
             /** Format: double */
             estimated_disk_gb: number;
@@ -6038,6 +6060,10 @@ export interface components {
              * @default 2
              */
             extra_overhead_gb: number;
+            /** @description 附带当前模式在线节点容量 */
+            include_node_capacity?: boolean;
+            /** @description 本次部署实际使用的模型仓库 */
+            model_id?: string;
             /**
              * Format: double
              * @description 模型参数量（单位：十亿；未传时按配方回填或默认 14）
@@ -6047,6 +6073,8 @@ export interface components {
             quantization?: string;
             /** @description 可选模型配方编号，传入时自动回填对应参数量、量化精度与磁盘需求 */
             recipe_id?: string;
+            /** @description 原地重配的部署编号，用于核算可回收显存 */
+            reconfigure_deployment_id?: string;
         };
         VRAMMatrixResponse: {
             advice: string;
@@ -6054,14 +6082,28 @@ export interface components {
             disk_exceeded: boolean;
             /** Format: double */
             disk_limit_gb: number;
+            /** @description 预估依据：architecture 模型结构、recipe_baseline 配方基线、generic 通用估算 */
+            estimate_basis: string;
             /** Format: double */
             estimated_disk_gb: number;
             input: components["schemas"]["VRAMMatrixRequest"];
+            node_capacities?: components["schemas"]["VRAMNodeCapacity"][] | null;
             recommended_gpu: string | null;
             /** Format: double */
             required_vram_gb: number;
             safe_alternatives: string[] | null;
             tiers: components["schemas"]["GPUTierEvaluation"][] | null;
+        };
+        VRAMNodeCapacity: {
+            /** Format: int64 */
+            active_deployments: number;
+            node_id: string;
+            /** Format: double */
+            occupied_vram_gb: number;
+            /** Format: double */
+            replace_occupied_vram_gb: number;
+            /** Format: double */
+            total_vram_gb: number;
         };
         VoiceCreateInput: {
             /** @description WAV 录音的 base64（3～30 秒） */
@@ -6100,7 +6142,7 @@ export interface components {
             items: components["schemas"]["VoiceProfile"][] | null;
         };
         WebhookItem: {
-            /** @description 通道类型：generic/telegram/discord/feishu/dingtalk */
+            /** @description 通道类型：generic/telegram/discord/feishu/dingtalk/wecom */
             channel?: string;
             /** @description 是否启用 */
             enabled: boolean;
@@ -6116,7 +6158,7 @@ export interface components {
             url: string;
         };
         WebhookTestRequest: {
-            /** @description 通道类型（generic/feishu/dingtalk/wecom/telegram） */
+            /** @description 通道类型（generic/telegram/discord/feishu/dingtalk/wecom） */
             channel?: string;
             /** @description 可选已保存通道编号（提供时直接由服务端解密已托管地址测试） */
             id?: string;
@@ -9654,6 +9696,46 @@ export interface operations {
             };
         };
     };
+    "stream-racer-events": {
+        parameters: {
+            query?: {
+                ticket?: string;
+                replay?: number;
+                once?: boolean;
+            };
+            header?: {
+                Authorization?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 抢卡事件流 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            /** @description 会话或票据无效 */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 服务正在退出 */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     "get-racer-tasks": {
         parameters: {
             query?: {
@@ -10452,6 +10534,9 @@ export interface operations {
     "get-vram-matrix": {
         parameters: {
             query?: {
+                model_id?: string;
+                include_node_capacity?: boolean;
+                reconfigure_deployment_id?: string;
                 /** @description 可选配方编号，传入时自动回填对应参数量、量化与磁盘需求 */
                 recipe_id?: string;
                 /** @description 模型参数量（单位：十亿，留空则自动回填或使用默认 14） */

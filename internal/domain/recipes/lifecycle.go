@@ -206,6 +206,10 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
+	precisionNote, err := adaptT4Precision(guardNode.GPUType, rec, mergedParams, req.ForceOverride)
+	if err != nil {
+		return DeploymentReconfigureResponse{}, err
+	}
 	requiredVRAMGB := EstimateDynamicVRAMGB(rec, mergedParams)
 	if err := checkNodeResourceGuard(guardNode, rec, mergedParams, requiredVRAMGB, req.ForceOverride); err != nil {
 		return DeploymentReconfigureResponse{}, err
@@ -229,6 +233,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	}
 	newStatus := "running"
 	logs := append([]string(nil), dep.Logs...)
+	if precisionNote != "" {
+		logs = append(logs, precisionNote)
+	}
 
 	if dep.Mode == string(core.ModeLive) {
 		if s.executor == nil {
@@ -248,6 +255,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			logs = append(logs, fmt.Sprintf("[%s] 检测到端口变更（%d -> %d），已先行清理旧端口推理进程", core.UTCNowISO(), oldPort, port))
 		}
 		if err := s.checkReloadTarget(ctx, dep.ID); err != nil {
+			if port != oldPort && !errors.Is(err, errDeploymentNoLongerActive) {
+				err = errors.Join(err, s.markDeploymentAfterFailedReload(ctx, dep.ID, true, "原端口已清理，但启动前状态核对失败"))
+			}
 			return DeploymentReconfigureResponse{}, err
 		}
 		if reloadOut, _, code, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, script, 180*time.Second); execErr != nil || code != 0 {
@@ -260,6 +270,10 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			}
 			return DeploymentReconfigureResponse{}, fmt.Errorf("远端原地重载失败（退出码 %d）: %v", code, execErr)
 		}
+		// 已收到节点重载回执，页面关闭不应撤销部署与密钥继承的本地事务。
+		var finish context.CancelFunc
+		ctx, finish = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer finish()
 		newStatus = "starting"
 		logs = append(logs, fmt.Sprintf("[%s] 已完成原地保密钥重载，正在按新参数重新拉起", core.UTCNowISO()))
 	} else {
@@ -332,6 +346,9 @@ INSERT INTO recipe_deployments (
 	if err != nil {
 		if dep.Mode == string(core.ModeLive) && errors.Is(err, errDeploymentNoLongerActive) {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 节点已接收重载，原部署的状态已改变，本次没有发布新部署。请到远端工作台核对节点 %s 的端口 %d", ErrConflict, dep.NodeID, port)
+		}
+		if dep.Mode == string(core.ModeLive) {
+			err = errors.Join(err, s.markDeploymentAfterFailedReload(ctx, dep.ID, port != oldPort, fmt.Sprintf("远端已收到重载，部署记录写入失败，请核对端口 %d", port)))
 		}
 		return DeploymentReconfigureResponse{}, fmt.Errorf("保存原地重建部署记录失败: %w", err)
 	}
@@ -497,23 +514,6 @@ func (s *Service) RotateDeploymentKey(ctx context.Context, depID string, revokeP
 		defaultAllowed = append(defaultAllowed, cleanModel)
 	}
 	allowedBytes, _ := json.Marshal(defaultAllowed)
-	inheritedAllowedJSON := string(allowedBytes)
-	var inheritedExpiresAt sql.NullString
-	if prevKeyID.Valid && prevKeyID.String != "" {
-		var prevAllowed string
-		var prevExp sql.NullString
-		if qErr := s.store.SQL.QueryRowContext(
-			ctx,
-			`SELECT COALESCE(allowed_models_json, '[]'), expires_at FROM gateway_keys WHERE id = ?`,
-			prevKeyID.String,
-		).Scan(&prevAllowed, &prevExp); qErr == nil {
-			if strings.TrimSpace(prevAllowed) != "" {
-				inheritedAllowedJSON = prevAllowed
-			}
-			inheritedExpiresAt = prevExp
-		}
-	}
-
 	rawKey, keyHash, keyPrefix, err := core.GenerateGatewayAPIKey()
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("生成新网关密钥失败: %w", err)
@@ -528,11 +528,6 @@ func (s *Service) RotateDeploymentKey(ctx context.Context, depID string, revokeP
 	scopesBytes, _ := json.Marshal(scopes)
 	now := core.UTCNowISO()
 
-	var expArg any
-	if inheritedExpiresAt.Valid && strings.TrimSpace(inheritedExpiresAt.String) != "" {
-		expArg = inheritedExpiresAt.String
-	}
-
 	keyEnc, encErr := s.encryptGatewayKey(rawKey)
 	if encErr != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("加密重签专属密钥失败: %w", encErr)
@@ -545,17 +540,33 @@ func (s *Service) RotateDeploymentKey(ctx context.Context, depID string, revokeP
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		inheritedAllowedJSON := string(allowedBytes)
+		var expArg any
+		inheritedRPM := 120
+		if prevKeyID.Valid && prevKeyID.String != "" {
+			q := `SELECT COALESCE(allowed_models_json,'[]'), expires_at, rate_limit_rpm FROM gateway_keys WHERE id = ?`
+			if s.store.Dialect == db.DialectPostgres {
+				q += " FOR UPDATE"
+			}
+			var allowed string
+			var expires sql.NullString
+			err := tx.QueryRowContext(ctx, q, prevKeyID.String).Scan(&allowed, &expires, &inheritedRPM)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("读取旧密钥策略失败: %w", err)
+			}
+			if strings.TrimSpace(allowed) != "" {
+				inheritedAllowedJSON = allowed
+			}
+			if expires.Valid && strings.TrimSpace(expires.String) != "" {
+				expArg = expires.String
+			}
+		}
 		if _, execErr := tx.ExecContext(ctx, `
 INSERT INTO gateway_keys (id, name, key_hash, key_prefix, key_encrypted, scopes_json, allowed_models_json, expires_at, rate_limit_rpm, enabled, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, 120, 1, ?)`,
-			newKeyID, fmt.Sprintf("重签专属 · %s (%s)", dep.RecipeName, dep.ID), keyHash, keyPrefix, keyEnc, string(scopesBytes), inheritedAllowedJSON, expArg, now,
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+			newKeyID, fmt.Sprintf("重签专属 · %s (%s)", dep.RecipeName, dep.ID), keyHash, keyPrefix, keyEnc, string(scopesBytes), inheritedAllowedJSON, expArg, inheritedRPM, now,
 		); execErr != nil {
 			return execErr
-		}
-		if revokePrevious && prevKeyID.Valid && prevKeyID.String != "" {
-			if _, execErr := tx.ExecContext(ctx, `UPDATE gateway_keys SET enabled = 0 WHERE id = ?`, prevKeyID.String); execErr != nil {
-				return execErr
-			}
 		}
 		res, execErr := tx.ExecContext(ctx, `
 UPDATE recipe_deployments SET api_key_id = ?, api_key_prefix = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, newKeyID, keyPrefix, dep.ID)
@@ -564,6 +575,13 @@ UPDATE recipe_deployments SET api_key_id = ?, api_key_prefix = ? WHERE id = ? AN
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return fmt.Errorf("%w: 部署已下线，放弃重签", ErrConflict)
+		}
+		// 先切换本部署的引用。旧密钥只在全部模式下均无活跃部署引用时停用。
+		if revokePrevious && prevKeyID.Valid && prevKeyID.String != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE gateway_keys SET enabled = 0 WHERE id = ? AND NOT EXISTS (
+       SELECT 1 FROM recipe_deployments d WHERE d.api_key_id=gateway_keys.id AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`))`, prevKeyID.String); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	})

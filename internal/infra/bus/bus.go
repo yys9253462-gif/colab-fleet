@@ -146,20 +146,26 @@ func (b *MemoryBus) Subscribe(ctx context.Context, topic string) (<-chan Event, 
 
 // TryLock 尝试以指定租期获取进程内互斥锁，内置随机持有者令牌防过期误删新锁并惰性回收已过期锁键。
 func (b *MemoryBus) TryLock(_ context.Context, key string, ttl time.Duration) (func(), bool, error) {
+	release, _, ok, err := b.acquire(key, ttl)
+	return release, ok, err
+}
+
+// acquire 在取得锁时直接返回本次凭据，避免解锁后回读到其他持有者的凭据。
+func (b *MemoryBus) acquire(key string, ttl time.Duration) (func(), string, bool, error) {
 	cleanKey := strings.TrimSpace(key)
 	if cleanKey == "" {
-		return func() {}, false, errors.New("进程内互斥锁键名不能为空")
+		return func() {}, "", false, errors.New("进程内互斥锁键名不能为空")
 	}
 	if ttl <= 0 {
-		return func() {}, false, errors.New("进程内互斥锁租期必须大于 0")
+		return func() {}, "", false, errors.New("进程内互斥锁租期必须大于 0")
 	}
 	token, err := generateLockToken()
 	if err != nil {
-		return func() {}, false, err
+		return func() {}, "", false, err
 	}
 
-	now := time.Now()
 	b.lockMu.Lock()
+	now := time.Now()
 	for k, entry := range b.locks {
 		if !entry.expiresAt.After(now) {
 			delete(b.locks, k)
@@ -167,7 +173,7 @@ func (b *MemoryBus) TryLock(_ context.Context, key string, ttl time.Duration) (f
 	}
 	if entry, exists := b.locks[cleanKey]; exists && entry.expiresAt.After(now) {
 		b.lockMu.Unlock()
-		return func() {}, false, nil
+		return func() {}, "", false, nil
 	}
 	b.locks[cleanKey] = memoryLockEntry{
 		token:     token,
@@ -185,7 +191,7 @@ func (b *MemoryBus) TryLock(_ context.Context, key string, ttl time.Duration) (f
 			b.lockMu.Unlock()
 		})
 	}
-	return release, true, nil
+	return release, token, true, nil
 }
 
 // ActiveLockCountForTest 返回当前锁表内尚存键总数（仅供单测校验过期锁键惰性回收无泄漏）。

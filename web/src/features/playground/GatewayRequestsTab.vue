@@ -52,6 +52,7 @@ onBeforeUnmount(() => {
 const queryUrl = computed(() => {
   const qs = new URLSearchParams({ limit: "100", offset: "0" });
   if (debouncedModelFilter.value) qs.set("model", debouncedModelFilter.value);
+  if (keyIdFilter.value) qs.set("key_id", keyIdFilter.value);
   if (protocolFilter.value) qs.set("protocol", protocolFilter.value);
   if (statusGroupFilter.value) qs.set("status_group", statusGroupFilter.value);
   return `/api/gateway/requests?${qs.toString()}`;
@@ -73,15 +74,9 @@ const keyMap = computed(() => {
   return m;
 });
 
-const rawItems = computed(() => requestsQuery.data.value?.items || []);
-const items = computed(() => {
-  if (!keyIdFilter.value) return rawItems.value;
-  return rawItems.value.filter((r) => (r.key_id || "") === keyIdFilter.value);
-});
+const items = computed(() => requestsQuery.data.value?.items || []);
 const totalMatched = computed(() =>
-  keyIdFilter.value
-    ? items.value.length
-    : requestsQuery.data.value?.total_matched ?? requestsQuery.data.value?.total ?? rawItems.value.length
+  requestsQuery.data.value?.total_matched ?? requestsQuery.data.value?.total ?? items.value.length
 );
 
 function resolveKeyLabel(keyId?: string | null): string {

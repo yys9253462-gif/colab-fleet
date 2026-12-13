@@ -393,7 +393,7 @@ func (s *Service) DeleteExpiredBatches(ctx context.Context, accountID, actor str
 				_ = rows.Close()
 				return scanErr
 			}
-			if cu.Expired(expRaw, now) || rem <= 0 {
+			if cu.Expired(expRaw, now) || cu.Round(rem) <= 0 {
 				deleteIDs = append(deleteIDs, id)
 			} else {
 				keptCount++

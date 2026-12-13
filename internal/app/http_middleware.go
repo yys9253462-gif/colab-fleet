@@ -11,17 +11,24 @@ import (
 )
 
 const (
-	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+	defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
 	defaultPermissionsPolicy     = "camera=(), microphone=(self), geolocation=(), payment=()"
 	defaultStrictTransportHeader = "max-age=31536000; includeSubDomains"
 )
 
-func isHTTPSRequest(r *http.Request) bool {
+func isHTTPSRequest(r *http.Request, settings core.Settings) bool {
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
+	}
+	peer := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(peer); err == nil {
+		peer = h
+	}
+	if !settings.TrustProxyHeaders || !settings.IsTrustedProxyAddr(peer) {
+		return false
 	}
 	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
 	if proto == "" {
@@ -44,7 +51,7 @@ func (a *Application) requestIDAndSecurityHeadersMiddleware(next http.Handler) h
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", defaultPermissionsPolicy)
-		if isHTTPSRequest(r) {
+		if isHTTPSRequest(r, a.Settings) {
 			w.Header().Set("Strict-Transport-Security", defaultStrictTransportHeader)
 		}
 		if !strings.HasPrefix(r.URL.Path, "/api/docs") {
@@ -77,16 +84,17 @@ func extractClientSource(r *http.Request, settings core.Settings) string {
 	if !settings.TrustProxyHeaders || !settings.IsTrustedProxyAddr(peer) {
 		return peer
 	}
-	if fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); fwd != "" {
+	if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
+		fwd := strings.Join(lines, ",")
 		parts := strings.Split(fwd, ",")
 		for i := len(parts) - 1; i >= 0; i-- {
 			cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
 			if cand == "" {
-				continue
+				return peer
 			}
 			parsed := net.ParseIP(cand)
 			if parsed == nil {
-				continue
+				return peer
 			}
 			norm := parsed.String()
 			if settings.IsTrustedProxyAddr(norm) {
@@ -94,6 +102,7 @@ func extractClientSource(r *http.Request, settings core.Settings) string {
 			}
 			return norm
 		}
+		return peer
 	}
 	if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
 		if parsed := net.ParseIP(xri); parsed != nil {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { triggerBlobDownload } from "@/shared/utils/download";
 import "./settingsOperations.css";
 // 账号凭证迁移：把全部账号（含授权令牌、独立代理、官方命令行环境、本站谷歌 OAuth 客户端）导出为明文文件，
 // 在另一台服务器的同一位置导入。按管理员要求不设口令，文件需妥善保管。
@@ -8,7 +9,7 @@ import { AlertTriangle, Download, KeyRound, Upload } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { maskAccountAlias, maskEmail } from "@/shared/utils/format";
 import { currentLoginMarker, loginChangedEvent } from "@/shared/utils/pendingOAuth";
 
 type ExportOut = components["schemas"]["CredentialExportOutput"];
@@ -29,7 +30,6 @@ const importResult = ref<ImportOut | null>(null);
 // 会话切换时网络可能已经返回，下载和展示结果前仍需核对所属会话。
 const login = currentLoginMarker();
 const controller = new AbortController();
-const urls = new Set<string>();
 let pendingReader: FileReader | null = null;
 
 function active() {
@@ -47,15 +47,11 @@ function clearSelection() {
   importResult.value = null;
 }
 
-function revokeDownload(url: string) {
-  if (urls.delete(url)) URL.revokeObjectURL(url);
-}
 
 function discardTransfers() {
   controller.abort();
   clearSelection();
   lastExport.value = null;
-  urls.forEach(revokeDownload);
 }
 
 window.addEventListener(loginChangedEvent, discardTransfers);
@@ -79,13 +75,7 @@ async function doExport() {
       timeoutMs: 180000
     });
     if (!active()) return;
-    const url = URL.createObjectURL(new Blob([out.bundle], { type: "application/json" }));
-    urls.add(url);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = out.file_name;
-    a.click();
-    window.setTimeout(() => revokeDownload(url), 10000);
+    triggerBlobDownload(new Blob([out.bundle], { type: "application/json" }), out.file_name, 10000);
     lastExport.value = { ...out, bundle: "" };
     ui.notify("success", `已导出 ${out.accounts} 个账号`, "文件含全部账号令牌，请妥善保管，迁移完成后删除");
   } catch (err) {
@@ -225,7 +215,7 @@ const oauthLabel: Record<string, string> = {
         <div class="space-y-1">
           <div v-for="(item, index) in importResult.items" :key="index" class="flex items-start justify-between gap-2 rounded-lg border border-nexus-border px-2.5 py-1.5">
             <div class="min-w-0">
-              <div class="truncate font-medium text-nexus-text">{{ maskAccountAlias(item.alias, ui.privacyMask) }} <span class="font-normal text-nexus-muted">{{ item.email }}</span></div>
+              <div class="truncate font-medium text-nexus-text">{{ maskAccountAlias(item.alias, ui.privacyMask) }} <span class="font-normal text-nexus-muted">{{ maskEmail(item.email, ui.privacyMask) }}</span></div>
               <div class="text-[11px] text-nexus-muted">{{ displayDetail(item.message) }}</div>
             </div>
             <span class="shrink-0" :class="item.result === 'created' ? 'text-emerald-600' : item.result === 'failed' ? 'text-rose-600' : 'text-nexus-muted'">{{ resultLabel[item.result] || item.result }}</span>

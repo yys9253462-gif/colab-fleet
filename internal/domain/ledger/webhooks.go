@@ -13,6 +13,8 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -160,6 +162,9 @@ func (s *Service) prepareWebhooksInTx(ctx context.Context, tx *sql.Tx, incoming 
 }
 
 func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []storedWebhookItem) ([]storedWebhookItem, error) {
+	if len(incoming) > max(64, len(existing)) {
+		return nil, fmt.Errorf("%w: 告警通道最多允许 64 个，请先减少通道数量", ErrInvalidLedgerInput)
+	}
 	byID := make(map[string]storedWebhookItem, len(existing))
 	byName := make(map[string][]storedWebhookItem, len(existing))
 	for _, old := range existing {
@@ -317,7 +322,7 @@ func (s *Service) storedWebhookAddress(item storedWebhookItem) (string, error) {
 type WebhookTestRequest struct {
 	ID      string `json:"id,omitempty" doc:"可选已保存通道编号（提供时直接由服务端解密已托管地址测试）"`
 	Name    string `json:"name,omitempty" doc:"通道名称"`
-	Channel string `json:"channel,omitempty" doc:"通道类型（generic/feishu/dingtalk/wecom/telegram）"`
+	Channel string `json:"channel,omitempty" doc:"通道类型（generic/telegram/discord/feishu/dingtalk/wecom）"`
 	URL     string `json:"url,omitempty" doc:"可选临时待测试完整回调地址"`
 }
 
@@ -397,27 +402,42 @@ func (s *Service) DispatchAlert(ctx context.Context, eventType, title, body stri
 	if err != nil || len(hooks) == 0 {
 		return 0
 	}
-	sent := 0
+	var sent atomic.Int32
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4)
 	for _, h := range hooks {
+		if ctx.Err() != nil {
+			break
+		}
 		if !h.Enabled || strings.TrimSpace(h.URL) == "" {
 			continue
 		}
 		if len(h.Events) > 0 && !webhookMatchesEvent(h.Events, eventType) {
 			continue
 		}
-		var pinnedAddrs []netip.Addr
-		if !s.allowPrivateHooks {
-			var pubErr error
-			pinnedAddrs, pubErr = s.assertWebhookURLPublic(ctx, h.URL)
-			if pubErr != nil {
-				continue
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if ctx.Err() != nil {
+				return
 			}
-		}
-		if res := s.deliverWebhook(ctx, h.Channel, h.URL, eventType, title, body, pinnedAddrs); res.OK {
-			sent++
-		}
+			var pinnedAddrs []netip.Addr
+			if !s.allowPrivateHooks {
+				var pubErr error
+				pinnedAddrs, pubErr = s.assertWebhookURLPublic(ctx, h.URL)
+				if pubErr != nil {
+					return
+				}
+			}
+			if res := s.deliverWebhook(ctx, h.Channel, h.URL, eventType, title, body, pinnedAddrs); res.OK {
+				sent.Add(1)
+			}
+		}()
 	}
-	return sent
+	wg.Wait()
+	return int(sent.Load())
 }
 
 func webhookMatchesEvent(events []string, target string) bool {
@@ -533,6 +553,13 @@ func buildWebhookPayload(channel, eventType, title, body, ts string) map[string]
 		return map[string]any{"msgtype": "text", "text": map[string]any{"content": fullText}}
 	case "telegram":
 		return map[string]any{"text": fullText}
+	case "discord":
+		// 以 Unicode 字符计数，避免截断多字节文本或把告警中的用户输入当作群组提及。
+		text := []rune(fullText)
+		if len(text) > 2000 {
+			fullText = string(text[:1999]) + "…"
+		}
+		return map[string]any{"content": fullText, "allowed_mentions": map[string]any{"parse": []string{}}}
 	default:
 		return map[string]any{
 			"event":     eventType,

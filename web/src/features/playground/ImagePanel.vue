@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { modelFetch } from "./modelFetch";
+import { isRasterData } from "./modelFetch";
+import { isSafeHttpUrl } from "@/shared/utils/safeUrl";
 import ModelMark from "../recipes/ModelMark.vue";
 import PreviewMark from "./PreviewMark.vue";
 import "./playgroundMedia.css";
@@ -222,7 +225,7 @@ async function generateImage(): Promise<void> {
       ...(steps.value !== null && steps.value > 0 ? { steps: steps.value } : {})
     };
 
-    const res = await fetch(resolveApiUrl("/v1/images/generations"), {
+    const res = await modelFetch(resolveApiUrl("/v1/images/generations"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -230,7 +233,7 @@ async function generateImage(): Promise<void> {
       },
       body: JSON.stringify({ model, prompt, response_format: "b64_json", ...params }),
       signal: controller.signal
-    });
+    }, 10 * 60_000);
 
     lastHttpStatus = res.status;
     const raw = await res.text();
@@ -257,10 +260,10 @@ async function generateImage(): Promise<void> {
       if (entry.b64_json) {
         src = decodeBase64ToBlobUrl(entry.b64_json, "image/png");
         isBlob = true;
-      } else if (entry.url?.startsWith("data:")) {
+      } else if (entry.url && isRasterData(entry.url)) {
         src = decodeBase64ToBlobUrl(entry.url, "image/png");
         isBlob = true;
-      } else if (entry.url) {
+      } else if (entry.url && isSafeHttpUrl(entry.url)) {
         src = entry.url;
       }
       if (src) {
@@ -323,6 +326,7 @@ async function generateImage(): Promise<void> {
 
 function downloadImage(item: GeneratedImageItem): void {
   const a = document.createElement("a");
+  if (!item.isBlob && !isSafeHttpUrl(item.src)) return;
   a.href = item.src;
   a.download = buildReadableDownloadName("星穹绘图", props.model, item.prompt, "png");
   document.body.appendChild(a);

@@ -480,7 +480,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费。
 				if before.status == "stopped" {
 					err := tx.QueryRowContext(ctx, `UPDATE pool_nodes SET status='running',created_at=?,updated_at=?,
-						colab_presence_revision=colab_presence_revision+1,cli_session_name=NULLIF(?, ''),
+						colab_presence_revision=colab_presence_revision+1,cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name),
 						runtime_started_at=COALESCE(runtime_started_at,NULLIF(?,'')) WHERE id=? AND account_id=?
 						AND source_type='colab' AND mode=? AND TRIM(colab_endpoint)=? AND status='stopped'
 						AND verified_stopped=0 AND colab_presence_revision=? RETURNING id`,

@@ -150,7 +150,7 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
       latestIssuedKey.value = res;
       resetCreateForm();
       policyFormExpanded.value = true;
-      ui.notify("success", `新网关密钥「${res.key.name}」已签发`, "明文仅本次可见，请立即复制或填入试验场");
+      ui.notify("success", `新网关密钥「${res.key.name}」已签发`, "密钥已加密存档，可从列表复制或填入试验场");
       void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
     },
     onError: (err) => {

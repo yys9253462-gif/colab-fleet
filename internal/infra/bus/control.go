@@ -21,6 +21,8 @@ const (
 	ControlResetGatewayCircuit = "gateway_circuit_reset"
 	// ControlInvalidateNodeTunnel 通知所有副本销毁并清理指定节点的缓存远端隧道。
 	ControlInvalidateNodeTunnel = "node_tunnel_invalidate"
+	ControlInvalidateAccount    = "account_invalidate"
+	ControlInvalidatePreflight  = "preflight_invalidate"
 	// ControlCancelRacerTask 通知正在执行目标抢卡任务的副本毫秒级中断本地上下文。
 	ControlCancelRacerTask = "racer_task_cancel"
 )

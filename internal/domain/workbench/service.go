@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -295,15 +296,29 @@ func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) 
 		return rec, ctx.Err()
 	}
 	saveErr := db.RunWithRetry(saveCtx, 5, func() error {
-		_, e := s.store.SQL.ExecContext(
+		tx, e := s.store.SQL.BeginTx(saveCtx, nil)
+		if e != nil {
+			return e
+		}
+		defer tx.Rollback()
+		_, e = tx.ExecContext(
 			saveCtx,
 			`INSERT INTO workbench_executions (
 				id, node_id, language, code, exit_code, stdout, stderr, duration_ms, mode, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			rec.ID, rec.NodeID, rec.Language, rec.Code, rec.ExitCode,
-			rec.Stdout, rec.Stderr, rec.DurationMS, rec.Mode, rec.CreatedAt,
+			rec.ID, rec.NodeID, rec.Language, historyCommand(rec.Code), rec.ExitCode,
+			historyExcerpt(rec.Stdout, 160<<10), historyExcerpt(rec.Stderr, 32<<10), rec.DurationMS, rec.Mode, rec.CreatedAt,
 		)
-		return e
+		if e != nil {
+			return e
+		}
+		// 每个节点仅保留最近 200 条，保留同一秒内本次新增的结果。
+		_, e = tx.ExecContext(saveCtx, `DELETE FROM workbench_executions WHERE node_id=? AND id NOT IN
+			(SELECT id FROM workbench_executions WHERE node_id=? ORDER BY created_at DESC, CASE WHEN id=? THEN 0 ELSE 1 END, id DESC LIMIT 200)`, node.ID, node.ID, rec.ID)
+		if e != nil {
+			return e
+		}
+		return tx.Commit()
 	})
 	if saveErr != nil {
 		return rec, fmt.Errorf("保存工作台执行历史失败: %w", saveErr)
@@ -427,6 +442,26 @@ func simulatePythonExec(node NodeTarget, code string) ExecOutput {
 	return ExecOutput{ExitCode: 0, Stdout: out.String()}
 }
 
+// 命令可被一键复用，不能将半条命令截断后当作可执行内容交给客户端。
+func historyCommand(value string) string {
+	if len(value) > 64<<10 {
+		return "# 命令过长，历史记录未保留命令正文"
+	}
+	return value
+}
+
+func historyExcerpt(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	const suffix = "\n…（历史记录已截断）"
+	end := limit - len(suffix)
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end] + suffix
+}
+
 // ListExecHistory 查询指定节点最近的代码执行历史记录。
 func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int) ([]ExecutionRecord, error) {
 	if _, err := s.GetNode(ctx, nodeID); err != nil {
@@ -440,7 +475,7 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 	}
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, node_id, language, code, exit_code, stdout, stderr, duration_ms, mode, created_at
+		`SELECT id, node_id, language, substr(code,1,65537), exit_code, substr(stdout,1,32769), substr(stderr,1,16385), duration_ms, mode, created_at
 		 FROM workbench_executions WHERE node_id = ? ORDER BY created_at DESC LIMIT ?`,
 		strings.TrimSpace(nodeID), limit,
 	)
@@ -458,6 +493,9 @@ func (s *Service) ListExecHistory(ctx context.Context, nodeID string, limit int)
 		); scanErr != nil {
 			return nil, scanErr
 		}
+		r.Code = historyCommand(r.Code)
+		r.Stdout = historyExcerpt(r.Stdout, 32<<10)
+		r.Stderr = historyExcerpt(r.Stderr, 16<<10)
 		items = append(items, r)
 	}
 	return items, rows.Err()

@@ -121,7 +121,7 @@ type AuditExportOut struct {
 type WebhookItem struct {
 	ID        string   `json:"id,omitempty" doc:"通道编号"`
 	Name      string   `json:"name" doc:"通道名称"`
-	Channel   string   `json:"channel,omitempty" doc:"通道类型：generic/telegram/discord/feishu/dingtalk"`
+	Channel   string   `json:"channel,omitempty" doc:"通道类型：generic/telegram/discord/feishu/dingtalk/wecom"`
 	URL       string   `json:"url" doc:"脱敏回调地址"`
 	Enabled   bool     `json:"enabled" doc:"是否启用"`
 	Events    []string `json:"events,omitempty" doc:"订阅告警事件类型"`

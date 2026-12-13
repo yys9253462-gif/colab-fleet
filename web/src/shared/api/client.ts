@@ -39,6 +39,10 @@ export function onUnauthorized(cb: () => void): void {
   unauthorizedHook = cb;
 }
 
+export function handleUnauthorizedResponse(status: number, requestToken: string): void {
+  if (status === 401 && requestToken === getStoredToken()) unauthorizedHook?.();
+}
+
 export class ApiError extends Error {
   status: number;
   detail: string;
@@ -179,9 +183,7 @@ export async function apiFetch<T>(
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal
     });
-    if (res.status === 401 && !options.skipAuth && requestToken === getStoredToken()) {
-      unauthorizedHook?.();
-    }
+    if (!options.skipAuth) handleUnauthorizedResponse(res.status, requestToken);
     rawText = await res.text();
   } catch (err) {
     throw new ApiError(0, translateNetworkError(err));

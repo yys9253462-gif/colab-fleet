@@ -3,6 +3,7 @@ package gateway
 
 import (
 	"context"
+	"golang.org/x/sync/singleflight"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -145,6 +146,7 @@ type Service struct {
 	voiceCache   voiceCache
 	voiceLoraDir string
 	loraPusher   LoraPusher
+	voiceFlights singleflight.Group
 	pushMu       sync.Mutex
 	pushing      map[string]bool
 	logWriter    *requestLogWriter

@@ -15,6 +15,10 @@ import (
 
 // StartTask 校验并创建一条新的并发抢卡任务（带 0 账号拦截 400、负参防呆、3 秒短窗防双击 409 与并发上限护栏）。
 func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor string) (RacerTaskOut, error) {
+	return s.startTask(ctx, req, actor, false)
+}
+
+func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor string, retried bool) (RacerTaskOut, error) {
 	select {
 	case <-s.ShutdownCh():
 		// 停机后不再接新任务：其执行协程不会被取消，会在存储关闭后继续运行。
@@ -59,15 +63,6 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 
 	var normRegions []string
 	if req.MultiRegionEnabled {
-		if len(req.AccountIDs) == 1 {
-			var webAccount bool
-			if err := s.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM google_account_bindings WHERE account_id=? AND mode='live')`, strings.TrimSpace(req.AccountIDs[0])).Scan(&webAccount); err != nil {
-				return RacerTaskOut{}, err
-			}
-			if webAccount {
-				return RacerTaskOut{}, fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发", ErrInvalidRacerInput)
-			}
-		}
 		var err error
 		normRegions, err = NormalizeRegionCodes(req.RegionCodes)
 		if err != nil {
@@ -106,6 +101,16 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 
 	reqAccSet := normalizeAccountIDSet(req.AccountIDs)
+	if len(req.AccountIDs) > 0 {
+		if len(reqAccSet) == 0 {
+			return RacerTaskOut{}, fmt.Errorf("%w: 未选择有效账号", ErrInvalidRacerInput)
+		}
+		req.AccountIDs = make([]string, 0, len(reqAccSet))
+		for id := range reqAccSet {
+			req.AccountIDs = append(req.AccountIDs, id)
+		}
+		sort.Strings(req.AccountIDs)
+	}
 	now := time.Now()
 	fp := ""
 	if !req.ExecuteSync {
@@ -124,7 +129,7 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 			return RacerTaskOut{}, fmt.Errorf("%w: 检测到重复提交，请勿短时间内连续双击启动相同抢卡任务", ErrTaskConflict)
 		}
 		// 对显式指定账号的异步抢卡，检查是否同账号正处于短窗并发提交期（防不同任务名并发轰炸同一账号）。
-		if len(reqAccSet) > 0 && !strings.HasSuffix(req.Name, "（重试）") {
+		if len(reqAccSet) > 0 && !retried {
 			if s.recentAccountStarts == nil {
 				s.recentAccountStarts = make(map[string]time.Time)
 			}
@@ -149,6 +154,9 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	eligible, skipped, err := s.loadEligibleAccounts(ctx, activeMode, req.AccountIDs, req.ZeroCUT4, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0)
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
+	}
+	if req.MultiRegionEnabled && len(reqAccSet) > 0 && len(skipped.publicOnly) > 0 {
+		return RacerTaskOut{}, fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发", ErrInvalidRacerInput)
 	}
 	if len(skipped.occupied) > 0 && (len(reqAccSet) > 0 || len(eligible) == 0 && skipped.cooling == 0) {
 		return RacerTaskOut{}, fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(skipped.occupied, "、"))
@@ -186,6 +194,9 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 			return err
 		}
 		defer tx.Rollback()
+		if s.IsShuttingDown() {
+			return fmt.Errorf("%w: 服务正在停机，请稍后重试", ErrInvalidRacerInput)
+		}
 		if s.store.Dialect == db.DialectPostgres {
 			// 模式可能来自旧键或进程默认值，单个设置行不一定存在。
 			// 只在登记的短事务内阻止设置写入；SQLite 写事务已串行。
@@ -206,11 +217,11 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 				id, name, status, account_ids_json, gpu_priority_json,
 				min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
 				region_codes_json, region_probe_concurrency, include_direct_region,
-				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at
-			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`,
+				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at,owner_heartbeat_at
+			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`,
 			taskID, name, string(accJSON), string(gpuJSON),
 			req.MinVRAMGB, req.MaxAttempts, req.IntervalSeconds, req.CLIBackoffMode,
-			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO,
+			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO, nowISO,
 		)
 		if err != nil {
 			return err
@@ -223,6 +234,15 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 
 	taskCtx, cancel := context.WithCancel(context.Background())
 	s.mu.Lock()
+	if s.IsShuttingDown() {
+		s.mu.Unlock()
+		cancel()
+		if _, err := s.store.SQL.ExecContext(context.WithoutCancel(ctx), "UPDATE racer_tasks SET status='cancelled',finished_at=? WHERE id=? AND status='pending'", core.UTCNowISO(), taskID); err != nil {
+			return RacerTaskOut{}, err
+		}
+		return RacerTaskOut{}, fmt.Errorf("%w: 服务正在停机，请稍后重试", ErrInvalidRacerInput)
+	}
+	s.tasksWG.Add(2)
 	s.activeCancels[taskID] = cancel
 	if !req.ExecuteSync && fp != "" {
 		if s.recentStarts == nil {
@@ -241,14 +261,17 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	s.mu.Unlock()
 	unlockStart()
 
+	go func() { defer s.tasksWG.Done(); s.watchOwner(taskCtx, taskID, cancel) }()
 	if req.ExecuteSync {
+		defer s.tasksWG.Done()
+		defer cancel()
 		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
 		return s.GetTask(ctx, taskID)
 	}
 
-	s.tasksWG.Add(1)
 	go func() {
 		defer s.tasksWG.Done()
+		defer cancel()
 		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
 	}()
 	return s.GetTask(ctx, taskID)
@@ -305,7 +328,7 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
 	}
 	req.ExpectedMode = orig.Mode
-	return s.StartTask(ctx, req, actor)
+	return s.startTask(ctx, req, actor, true)
 }
 
 func racerModeConflict() error {

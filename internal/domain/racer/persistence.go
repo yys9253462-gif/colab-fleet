@@ -303,9 +303,9 @@ func (s *Service) loadEligibleAccounts(
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, alias, tier, role, status, cu_balance, COALESCE(cooldown_until, ''), `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
-		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode='live'),
+		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode=?),
 		        `+accounts.OccupiedGPUCountSQL+`
-			 FROM accounts ORDER BY created_at ASC, id`, mode,
+			 FROM accounts ORDER BY created_at ASC, id`, mode, mode,
 	)
 	if err != nil {
 		return nil, skipped, err
@@ -358,7 +358,7 @@ func (s *Service) loadEligibleAccounts(
 			}
 			continue
 		}
-		if !balanceReported && !managedCLI && !publicGrant {
+		if !balanceReported && !managedCLI && !publicGrant && (mode != string(core.ModeSimulation) || a.cuBalance <= 0) {
 			continue
 		}
 		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {

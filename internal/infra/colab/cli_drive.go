@@ -5,13 +5,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
 
-var driveAuthURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/[^\s"']+`)
+var driveAuthURLRe = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?[^\s"']+`)
+var driveDiagnosticURL = regexp.MustCompile(`https?://[^\s"']+`)
 
 var ErrDriveMountPending = errors.New("挂载仍在进行，请稍后再点「我已授权」查看结果")
 
@@ -55,6 +58,9 @@ func (p *CLIProfile) StartDriveMount(session, mountPath string) (*DriveMount, er
 
 // StartDriveMountContext 由服务生命周期管理交互进程；单个网页请求离开不会中断其他等待者。
 func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, mountPath string) (*DriveMount, error) {
+	if !cliName.MatchString(session) || !path.IsAbs(mountPath) || path.Clean(mountPath) != mountPath || strings.ContainsAny(mountPath, "\r\n\x00") {
+		return nil, errors.New("云盘挂载参数无效")
+	}
 	ctx, cancel := context.WithTimeout(owner, 15*time.Minute)
 	cmd := p.command(ctx, "drivemount", "-s", session, mountPath)
 	stdin, err := cmd.StdinPipe()
@@ -80,6 +86,11 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 	defer tick.Stop()
 	for {
 		if u := driveAuthURLRe.FindString(out.String()); u != "" {
+			parsed, err := url.Parse(u)
+			if err != nil || parsed.Host != "accounts.google.com" || parsed.Fragment != "" || len(parsed.Query()) == 0 {
+				m.Close()
+				return nil, errors.New("官方命令行返回了无效的云盘授权链接")
+			}
 			m.AuthURL = u
 			return m, nil
 		}
@@ -104,7 +115,7 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 func (m *DriveMount) Done() <-chan struct{} { return m.done }
 
 func (m *DriveMount) diagnostic() string {
-	clean := driveAuthURLRe.ReplaceAllString(m.out.String(), "[已隐藏授权链接]")
+	clean := driveDiagnosticURL.ReplaceAllString(m.out.String(), "[已隐藏授权链接]")
 	return truncateCLIDiag(RedactSecrets(lastLines(clean, 4)), 300)
 }
 

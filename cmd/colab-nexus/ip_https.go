@@ -46,8 +46,8 @@ func openIPHTTPS(ctx context.Context, settings core.Settings, svc *auth.Service)
 
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	status, err := svc.Status(ctx, "")
-	if err != nil || !status.Initialized || status.UsingDefaultPassword {
+	ready, err := svc.PublicEntryReady(ctx)
+	if err != nil || !ready {
 		return nil, errors.New("未确认已设置独立管理员口令")
 	}
 	certs, err := loadIPCertificates(dir)
@@ -67,9 +67,12 @@ func openIPHTTPS(ctx context.Context, settings core.Settings, svc *auth.Service)
 func (ip *ipHTTPS) handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS != nil {
-			host, _, err := net.SplitHostPort(r.Host)
+			host, port, err := net.SplitHostPort(r.Host)
 			if err != nil {
 				host = r.Host
+			} else if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+				http.Error(w, "请使用安装菜单显示的 HTTPS 端口", http.StatusMisdirectedRequest)
+				return
 			}
 			if net.ParseIP(host) == nil || ip.leaf.VerifyHostname(host) != nil {
 				http.Error(w, "请使用安装菜单显示的 IP 地址访问", http.StatusMisdirectedRequest)

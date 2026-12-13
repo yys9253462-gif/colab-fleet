@@ -1,6 +1,7 @@
 import base64
 import os
 import stat
+import sys
 import tempfile
 import uuid
 
@@ -44,12 +45,11 @@ def update_inode(target, staged_path):
                 os.unlink(backup.name)
 
 
-def save_file(root_b64, path_b64, content_b64):
+def save_file(root_b64, path_b64, length):
     root = os.path.realpath(base64.b64decode(root_b64).decode("utf-8"))
     rel = base64.b64decode(path_b64).decode("utf-8")
-    data = base64.b64decode(content_b64)
     target = os.path.realpath(os.path.join(root, rel))
-    if not target.startswith(root + os.sep):
+    if target == root or not target.startswith(root.rstrip(os.sep) + os.sep):
         raise SystemExit("PATH_ESCAPE")
     parent = os.path.dirname(target)
     os.makedirs(parent, exist_ok=True)
@@ -67,8 +67,12 @@ def save_file(root_b64, path_b64, content_b64):
     in_place = False
     try:
         with os.fdopen(fd, "wb") as staged:
-            if staged.write(data) != len(data):
-                raise OSError("文件未完整写入")
+            remaining = length
+            while remaining:
+                block = sys.stdin.buffer.read(min(remaining, 256 * 1024))
+                if not block or staged.write(block) != len(block):
+                    raise OSError("文件未完整写入")
+                remaining -= len(block)
             staged.flush()
             if old:
                 new = os.fstat(fd)
@@ -87,4 +91,4 @@ def save_file(root_b64, path_b64, content_b64):
             os.unlink(tmp)
         except FileNotFoundError:
             pass
-    print(len(data))
+    print(length)

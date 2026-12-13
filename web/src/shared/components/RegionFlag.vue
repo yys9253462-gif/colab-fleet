@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 跨平台零依赖矢量圆角国旗与特殊区域徽章组件（全覆盖后端 35 国/地区 + 未知地球 + 本机直连，杜绝字母灰框回退）
-import { computed } from "vue";
+import { computed, useId } from "vue";
 
 const props = withDefaults(
   defineProps<{
@@ -15,6 +15,7 @@ const props = withDefaults(
   }
 );
 
+const gradientId = useId();
 const normCode = computed(() => (props.code || "").trim().toUpperCase());
 
 const boxClass = computed(() => {
@@ -373,12 +374,12 @@ const fallbackGradient = computed(() => {
     <!-- 未知/其他地区 UN（经纬地球矢量微标） -->
     <svg v-else-if="normCode === 'UN'" viewBox="0 0 28 20" class="h-full w-full">
       <defs>
-        <linearGradient id="nf-un-bg" x1="0" y1="0" x2="1" y2="1">
+        <linearGradient :id="gradientId + '-nf-un-bg'" x1="0" y1="0" x2="1" y2="1">
           <stop offset="0%" stop-color="#0284c7" />
           <stop offset="100%" stop-color="#4f46e5" />
         </linearGradient>
       </defs>
-      <rect width="28" height="20" fill="url(#nf-un-bg)" />
+      <rect width="28" height="20" :fill="`url(#${gradientId}-nf-un-bg)`" />
       <circle cx="14" cy="10" r="6.2" fill="none" stroke="#ffffff" stroke-width="1.35" />
       <ellipse cx="14" cy="10" rx="2.9" ry="6.2" fill="none" stroke="#ffffff" stroke-width="1.15" />
       <path d="M8.1 10 H19.9 M9.5 6.8 H18.5 M9.5 13.2 H18.5" stroke="#ffffff" stroke-width="1.05" />
@@ -387,12 +388,12 @@ const fallbackGradient = computed(() => {
     <!-- 本机直连 DIRECT（节点直连矢量微标） -->
     <svg v-else-if="normCode === 'DIRECT'" viewBox="0 0 28 20" class="h-full w-full">
       <defs>
-        <linearGradient id="nf-direct-bg" x1="0" y1="0" x2="1" y2="1">
+        <linearGradient :id="gradientId + '-nf-direct-bg'" x1="0" y1="0" x2="1" y2="1">
           <stop offset="0%" stop-color="#059669" />
           <stop offset="100%" stop-color="#0d9488" />
         </linearGradient>
       </defs>
-      <rect width="28" height="20" fill="url(#nf-direct-bg)" />
+      <rect width="28" height="20" :fill="`url(#${gradientId}-nf-direct-bg)`" />
       <path d="M7.5 10.5 L14 5 L20.5 10.5" fill="none" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
       <path d="M9.8 10 V15.2 H18.2 V10" fill="none" stroke="#ffffff" stroke-width="1.55" stroke-linejoin="round" />
       <rect x="12.8" y="11.8" width="2.4" height="3.4" rx="0.4" fill="#ffffff" />

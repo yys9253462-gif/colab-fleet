@@ -25,7 +25,7 @@ func (b *colabRuntimeBridge) isSSHNode(ctx context.Context, nodeID string) bool 
 		return false
 	}
 	var src sql.NullString
-	if err := b.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab') FROM pool_nodes WHERE id = ?`, nodeID).Scan(&src); err != nil {
+	if err := b.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab') FROM pool_nodes WHERE id = ?`, nodeID).Scan(&src); err != nil {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(src.String), "ssh")
@@ -34,7 +34,7 @@ func (b *colabRuntimeBridge) isSSHNode(ctx context.Context, nodeID string) bool 
 func (b *colabRuntimeBridge) loadSSHDirectOpts(ctx context.Context, nodeID string) (colab.SSHDirectOptions, error) {
 	var host, user, authType, credEnc sql.NullString
 	var port int
-	err := b.store.SQL.QueryRowContext(
+	err := b.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT ssh_host, COALESCE(ssh_port, 22), ssh_user, COALESCE(ssh_auth_type, 'password'), COALESCE(ssh_credential_encrypted, '')
 		 FROM pool_nodes WHERE id = ?`,
@@ -255,6 +255,13 @@ func buildPythonHeredocCommand(code string) string {
 	}
 	marker := "__NEXUS_PY_" + hex.EncodeToString(raw[:]) + "__"
 	return "python3 - <<'" + marker + "'\n" + code + "\n" + marker
+}
+
+// ExecPythonInput 将固定长度脚本与文件内容分开，保留 SSH 的标准输入供分块写入。
+func (b *colabRuntimeBridge) ExecPythonInput(ctx context.Context, node workbench.NodeTarget, script string, in io.Reader, timeout time.Duration) (workbench.ExecOutput, error) {
+	cmd := "python3 -c '" + strings.ReplaceAll(script, "'", `'\''`) + "'"
+	stdout, stderr, exitCode, err := b.execNodeIO(ctx, node.ID, cmd, timeout, in, nil)
+	return workbench.ExecOutput{ExitCode: exitCode, Stdout: stdout, Stderr: stderr}, err
 }
 
 // Exec 满足 workbench.NodeExecutor：复用 Colab 隧道或自有 SSH 通道在远端节点执行 bash/python 脚本。

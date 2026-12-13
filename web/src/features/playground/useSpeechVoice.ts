@@ -74,15 +74,20 @@ export function useSpeechVoice(caps: ComputedRef<Capabilities>) {
     if (saved) select("saved:" + saved.id);
   }
 
+  function updateVoices(values: SavedVoice[]) {
+    request++;
+    voices.value = values;
+    libraryState.value = "ready";
+    resolveLegacyVoice();
+  }
+
   async function loadVoices() {
     const current = ++request;
     libraryState.value = "loading";
     try {
       const res = await apiFetch<{ items: SavedVoice[] | null }>("/api/gateway/voices");
       if (current !== request) return;
-      voices.value = res.items ?? [];
-      libraryState.value = "ready";
-      resolveLegacyVoice();
+      updateVoices(res.items ?? []);
     } catch {
       if (current === request) libraryState.value = "error";
     }
@@ -141,5 +146,5 @@ export function useSpeechVoice(caps: ComputedRef<Capabilities>) {
   }
 
   return { selection, editorText, speakerGroups, designs, customAllowed, customLabel, compatible,
-    libraryEnabled, libraryState, savedVoice, select, loadVoices, resolve, restore };
+    libraryEnabled, libraryState, savedVoice, select, loadVoices, updateVoices, resolve, restore };
 }

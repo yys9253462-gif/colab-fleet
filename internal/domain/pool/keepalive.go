@@ -275,6 +275,8 @@ func (s *Service) executeKeepAliveForNode(
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 
 	var sourceType string
+	type observedRoute struct{ created, alias, url, token string }
+	var before observedRoute
 	var presence, ticket int64
 	var zeroCUT4 bool
 	// 数据库签发顺序在不同服务和同一秒内也唯一；网络探测不持有事务或锁。
@@ -282,8 +284,9 @@ func (s *Service) executeKeepAliveForNode(
 		return s.store.SQL.QueryRowContext(ctx, `UPDATE pool_nodes SET heartbeat_revision=heartbeat_revision+1
 			WHERE id=? AND mode=? AND (NOT ? OR keep_alive_enabled=1)
 			AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
-			RETURNING source_type, colab_presence_revision, heartbeat_revision, zero_cu_t4, keep_alive_count`,
-			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &zeroCUT4, &prevCount)
+			RETURNING source_type, colab_presence_revision, heartbeat_revision, zero_cu_t4, keep_alive_count,
+				created_at,COALESCE(cli_session_name,''),COALESCE(proxy_url,''),COALESCE(proxy_token_encrypted,'')`,
+			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &zeroCUT4, &prevCount, &before.created, &before.alias, &before.url, &before.token)
 	}); err != nil {
 		return heartbeatSaveFailure(nodeID, prevCount, err)
 	}
@@ -346,6 +349,7 @@ func (s *Service) executeKeepAliveForNode(
 			}
 			return heartbeatSaveFailure(nodeID, prevCount, saveErr)
 		}
+		s.invalidateNodeTunnel(nodeID)
 		s.publishPoolEvent(ctx, map[string]any{
 			"type":      "keep_alive_session_gone",
 			"node_id":   nodeID,
@@ -417,13 +421,15 @@ func (s *Service) executeKeepAliveForNode(
 		}
 		defer tx.Rollback()
 		var externalPresence, applied int64
+		var after observedRoute
 		var times heartbeatTimes
 		err = tx.QueryRowContext(ctx, `UPDATE pool_nodes
 			SET keep_alive_count=keep_alive_count+1, colab_presence_revision=colab_presence_revision+1
 			WHERE id=? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
-			RETURNING keep_alive_count, colab_presence_revision-keep_alive_count, heartbeat_sample_revision,
-				COALESCE(last_keep_alive_at,''), last_heartbeat_at, updated_at`,
-			nodeID, mode, accountID, colabEp).Scan(&hb.KeepAliveCount, &externalPresence, &applied, &times.keepAlive, &times.heartbeat, &times.updated)
+			RETURNING keep_alive_count,colab_presence_revision-keep_alive_count,heartbeat_sample_revision,
+				COALESCE(last_keep_alive_at,''), last_heartbeat_at, updated_at,
+				created_at,COALESCE(cli_session_name,''),COALESCE(proxy_url,''),COALESCE(proxy_token_encrypted,'')`,
+			nodeID, mode, accountID, colabEp).Scan(&hb.KeepAliveCount, &externalPresence, &applied, &times.keepAlive, &times.heartbeat, &times.updated, &after.created, &after.alias, &after.url, &after.token)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errHeartbeatNotApplied
 		}
@@ -431,14 +437,19 @@ func (s *Service) executeKeepAliveForNode(
 			return err
 		}
 		// 已确认的迟到成功也计数。采样仅在同一云端状态下按签发序号推进。
-		adopt := ticket > applied && externalPresence == externalAtStart
+		// 清单重复确认存活不应丢掉新采样；路由或凭据已更新时，仅允许同一实例的遥测入库。
+		adopt := ticket > applied && before.created == after.created && before.alias == after.alias
+		sample, token := res, encProxyToken
+		if externalPresence != externalAtStart && before != after {
+			sample.ProxyURL, sample.ProxyTokenExpiresAt, token = "", "", ""
+		}
 		if adopt {
 			times.advance(now)
-			if err := saveHeartbeatSample(ctx, tx, nodeID, ticket, times, sessionOnly, res, encProxyToken); err != nil {
+			if err := saveHeartbeatSample(ctx, tx, nodeID, ticket, times, sessionOnly, sample, token); err != nil {
 				return err
 			}
 		}
-		hb.TokenRefreshed = adopt && encProxyToken != ""
+		hb.TokenRefreshed = adopt && token != ""
 		err = tx.QueryRowContext(ctx, `SELECT last_keep_alive_at, vram_total_gb, vram_used_gb, gpu_util_percent,
 			gpu_temperature_c, disk_total_gb, disk_used_gb FROM pool_nodes WHERE id=?`, nodeID).Scan(
 			&hb.LastKeepAliveAt, &hb.VRAMTotalGB, &hb.VRAMUsedGB, &hb.GPUUtilPercent,

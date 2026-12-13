@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -79,11 +80,10 @@ func WithScopedKeyVerifier(fn ScopedKeyVerifier) Option {
 	}
 }
 
-// WithTrustProxyHeaders 显式声明 /api/mcp/snippet 是否采信反向代理转发头（X-Forwarded-Host / X-Forwarded-Proto）。
+// WithTrustProxyHeaders 显式声明 /api/mcp/snippet 是否采信可信反向代理提供的协议头。
 func WithTrustProxyHeaders(trust bool) Option {
 	return func(s *Service) {
-		s.trustProxyHeaders = trust
-		s.trustProxyHeadersSet = true
+		s.originSettings.TrustProxyHeaders = trust
 	}
 }
 
@@ -140,18 +140,17 @@ func WithDefaultMode(mode core.RuntimeMode) Option {
 
 // Service 承载 JSON-RPC 2.0 MCP 工具分发与实时算力池只读/受控操作能力。
 type Service struct {
-	store                *db.Store
-	verifyKey            KeyVerifier
-	verifyScopedKey      ScopedKeyVerifier
-	trustProxyHeaders    bool
-	trustProxyHeadersSet bool
-	runCode              CodeRunner
-	claimGPU             GPUClaimer
-	releaseNode          NodeReleaser
-	deployRecipe         RecipeDeployer
-	listFiles            RemoteFileLister
-	logRequest           RequestLogger
-	defaultMode          core.RuntimeMode
+	store           *db.Store
+	verifyKey       KeyVerifier
+	verifyScopedKey ScopedKeyVerifier
+	originSettings  core.Settings
+	runCode         CodeRunner
+	claimGPU        GPUClaimer
+	releaseNode     NodeReleaser
+	deployRecipe    RecipeDeployer
+	listFiles       RemoteFileLister
+	logRequest      RequestLogger
+	defaultMode     core.RuntimeMode
 }
 
 // NewService 初始化原生模型上下文协议服务。
@@ -500,6 +499,8 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 }
 
 func (s *Service) recordMCPAudit(ctx context.Context, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
 	cleanMethod := strings.TrimSpace(method)
 	if cleanMethod == "" {
 		cleanMethod = "mcp"
@@ -528,4 +529,18 @@ func (s *Service) recordMCPAudit(ctx context.Context, keyID, method string, stat
 		)
 		return err
 	})
+}
+
+// WithOriginSettings 仅保存地址解析需要的设置。
+func WithOriginSettings(s core.Settings) Option {
+	return func(svc *Service) {
+		svc.originSettings = core.Settings{PublicBaseURL: s.PublicBaseURL, TrustProxyHeaders: s.TrustProxyHeaders, TrustedProxies: s.TrustedProxies}
+	}
+}
+
+type originKey struct{}
+
+func RequestOrigin(ctx context.Context) string {
+	origin, _ := ctx.Value(originKey{}).(string)
+	return origin
 }

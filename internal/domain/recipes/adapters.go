@@ -167,6 +167,13 @@ func (CustomAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any,
 
 func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	rawCmd := strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"]))
+	if recipe.Builtin && (recipe.ID == "model-whisper-large-v3-turbo" || recipe.ID == "model-funasr-sensevoice-small") {
+		engine, deps := "whisper", "transformers accelerate"
+		if recipe.ID == "model-funasr-sensevoice-small" {
+			engine, deps = "sensevoice", "funasr"
+		}
+		rawCmd = "command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\npython3 -m pip install -q fastapi uvicorn python-multipart numpy soundfile " + deps + "\nNEXUS_ASR=" + engine + " python3 - <<'NEXUS_ASR_CODE'\n" + runtimes.TranscriptionServer() + "\nNEXUS_ASR_CODE"
+	}
 	if rawCmd == "" {
 		return "", fmt.Errorf("自定义配方缺少非空的 workflow_json.start_command")
 	}
@@ -393,7 +400,10 @@ func scopesForProtocol(protocol string) []string {
 	}
 }
 
-func endpointPathForProtocol(protocol string) string {
+func endpointPathForProtocol(protocol string) string { return EndpointPath(protocol) }
+
+// EndpointPath 返回每种协议用于实际调用的路径。
+func EndpointPath(protocol string) string {
 	switch protocol {
 	case string(catalog.ProtocolImage):
 		return "/v1/images/generations"
@@ -410,9 +420,10 @@ func endpointPathForProtocol(protocol string) string {
 
 func buildGatewayExamples(baseURL, endpointURL, protocol, modelName, keyPlaceholder string) (curlEx, pyEx string, presets []map[string]any) {
 	quote := func(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
+	encodedModel, _ := json.Marshal(modelName)
 	switch protocol {
 	case string(catalog.ProtocolImage):
-		curlEx = fmt.Sprintf(`curl -sS "%s" -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d '{"model":"%s","prompt":"夕阳下的海崖灯塔，超清摄影","size":"1024x1024","response_format":"b64_json"}'`, endpointURL, keyPlaceholder, modelName)
+		curlEx = fmt.Sprintf(`curl -sS %s -H %s -H "Content-Type: application/json" -d %s`, quote(endpointURL), quote("Authorization: Bearer "+keyPlaceholder), quote(fmt.Sprintf(`{"model":%s,"prompt":"夕阳下的海崖灯塔，超清摄影","size":"1024x1024","response_format":"b64_json"}`, encodedModel)))
 		pyEx = fmt.Sprintf("import base64\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=%q, api_key=%q)\nresp = client.images.generate(model=%q, prompt=\"夕阳下的海崖灯塔\", size=\"1024x1024\", response_format=\"b64_json\")\nopen(\"output.png\", \"wb\").write(base64.b64decode(resp.data[0].b64_json))\nprint(\"已保存 output.png\")", baseURL, keyPlaceholder, modelName)
 		presets = []map[string]any{
 			{"client": "Cherry Studio（绘图栏）", "base_url": baseURL, "model": modelName, "tip": "在绘图设置中填入接口地址、密钥与模型标识即可出图"},
@@ -422,7 +433,7 @@ func buildGatewayExamples(baseURL, endpointURL, protocol, modelName, keyPlacehol
 		if strings.Contains(strings.ToLower(modelName), "minimax-h3") {
 			framesHint = 124
 		}
-		curlEx = fmt.Sprintf(`curl -sS --max-time 600 "%s" -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d '{"model":"%s","prompt":"日落海浪拍打沙滩，海鸥飞过天空","frames":%d,"fps":24}'`, endpointURL, keyPlaceholder, modelName, framesHint)
+		curlEx = fmt.Sprintf(`curl -sS --max-time 600 %s -H %s -H "Content-Type: application/json" -d %s`, quote(endpointURL), quote("Authorization: Bearer "+keyPlaceholder), quote(fmt.Sprintf(`{"model":%s,"prompt":"日落海浪拍打沙滩，海鸥飞过天空","frames":%d,"fps":24}`, encodedModel, framesHint)))
 		pyEx = fmt.Sprintf("import base64, httpx\n\nresp = httpx.post(%q, headers={\"Authorization\": \"Bearer %s\"}, json={\"model\": %q, \"prompt\": \"日落海浪拍打沙滩\", \"frames\": %d, \"fps\": 24}, timeout=600.0)\nresp.raise_for_status()\nopen(\"output.mp4\", \"wb\").write(base64.b64decode(resp.json()[\"data\"][0][\"b64_json\"]))\nprint(\"已保存 output.mp4\")", endpointURL, keyPlaceholder, modelName, framesHint)
 		presets = []map[string]any{
 			{"client": "星穹试验场（视频工坊）", "base_url": baseURL, "endpoint": endpointURL, "model": modelName, "tip": "在控制台「网关试验场 → 视频生成」选择该模型即可一键出片并归档"},
@@ -450,7 +461,7 @@ func buildGatewayExamples(baseURL, endpointURL, protocol, modelName, keyPlacehol
 			{"client": "OpenAI TTS / Cherry Studio", "base_url": baseURL, "endpoint": endpointURL, "model": modelName, "tip": "选择 OpenAI 兼容语音接口 POST /v1/audio/speech，填入网关基础地址与专属密钥"},
 		}
 	default:
-		curlEx = fmt.Sprintf(`curl -sS "%s" -H "Authorization: Bearer %s" -H "Content-Type: application/json" -d '{"model":"%s","messages":[{"role":"user","content":"你好，请简短自我介绍"}]}'`, endpointURL, keyPlaceholder, modelName)
+		curlEx = fmt.Sprintf(`curl -sS %s -H %s -H "Content-Type: application/json" -d %s`, quote(endpointURL), quote("Authorization: Bearer "+keyPlaceholder), quote(fmt.Sprintf(`{"model":%s,"messages":[{"role":"user","content":"你好，请简短自我介绍"}]}`, encodedModel)))
 		pyEx = fmt.Sprintf("from openai import OpenAI\n\nclient = OpenAI(base_url=%q, api_key=%q)\nresp = client.chat.completions.create(model=%q, messages=[{\"role\": \"user\", \"content\": \"你好，请简短自我介绍\"}])\nprint(resp.choices[0].message.content)", baseURL, keyPlaceholder, modelName)
 		presets = []map[string]any{
 			{"client": "Cherry Studio", "base_url": baseURL, "model": modelName, "tip": "选择 OpenAI 兼容渠道，填入地址、密钥与模型标识"},

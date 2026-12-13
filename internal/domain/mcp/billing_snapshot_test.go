@@ -125,3 +125,60 @@ func TestMCPBillingSnapshotAndRunway(t *testing.T) {
 	exec("UPDATE pool_nodes SET status='stopped'")
 	check(5, 0.0001, 0, nil)
 }
+
+func TestAuditPoolSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "snapshot.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := store.SQL.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO accounts(id,alias,email,role,cu_balance,created_at,updated_at) VALUES
+        ('compute','计算','a@example.invalid','compute',20,'',''),
+        ('storage','存储','b@example.invalid','storage',10,'','')`)
+	exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,note)
+        VALUES('batch','compute',20,20,'','2099-01-01T00:00:00Z','')`)
+	exec(`INSERT INTO pool_nodes(id,name,source_type,gpu_type,status,mode,cu_per_hour,last_heartbeat_at,created_at,updated_at)
+        VALUES('gpu','演练卡','colab','T4','orphan','simulation',2,'','','')`)
+
+	settled := false
+	reader := sql.OpenDB(billingConnector{base: store.Reader().Driver(), path: store.DSN, settle: func() error {
+		if settled {
+			return nil
+		}
+		tx, err := store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `UPDATE cu_batches SET remaining_cu=15 WHERE id='batch';
+            UPDATE accounts SET cu_balance=15 WHERE id='compute'; UPDATE pool_nodes SET cu_per_hour=5;
+            INSERT INTO ledger_records(id,account_id,gpu_type,cu_consumed,mode,created_at)
+            VALUES('settlement','compute','T4',5,'simulation',CURRENT_TIMESTAMP)`); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		settled = true
+		return nil
+	}})
+	defer reader.Close()
+	reader.SetMaxOpenConns(1)
+	svc := NewService(&db.Store{SQL: store.SQL, ReadSQL: reader, Dialect: store.Dialect}, WithDefaultMode(core.ModeSimulation))
+
+	data, err := svc.toolPoolOverview(ctx)
+	if err != nil || !settled {
+		t.Fatalf("未触发模拟并发结算：%v", err)
+	}
+	if rate := data["total_burn_rate_per_hour"].(float64); rate != 2 || data["total_cu_balance"] != float64(30) {
+		t.Errorf("应读取同一事务的余额与燃速，得到 %v/%v", data["total_cu_balance"], rate)
+	}
+}

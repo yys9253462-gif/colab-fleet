@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"net/netip"
 	"sort"
 	"strings"
@@ -10,6 +11,9 @@ import (
 
 // CheckRateLimit 检查指定来源是否处于防爆破锁定中，返回建议等待秒数。
 func (s *Service) CheckRateLimit(clientKey string) int {
+	if s.shared() {
+		return s.sharedAttempt(clientKey, false)
+	}
 	now := time.Now()
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
@@ -31,6 +35,12 @@ func (s *Service) CheckRateLimit(clientKey string) int {
 
 // RecordLoginFailure 记录一次口令失败尝试（对内存跟踪表执行硬容量上限淘汰，严防随机源洪泛撑爆内存）。
 func (s *Service) RecordLoginFailure(clientKey string) int {
+	if s.shared() {
+		if retry := s.sharedAttempt(clientKey, true); retry > 0 {
+			return retry
+		}
+		return s.sharedAttempt(clientKey, false)
+	}
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
 	return s.recordFailureLocked(clientKey, time.Now())
@@ -39,6 +49,9 @@ func (s *Service) RecordLoginFailure(clientKey string) int {
 // reserveLoginAttempt 在同一把锁内完成"检查锁定 + 预占一次失败名额"，防止并发请求在记账前集体穿过限流检查。
 // 返回 >0 表示已锁定（建议等待秒数）；登录成功时由 ClearLoginFailures 清空预占。
 func (s *Service) reserveLoginAttempt(clientKey string) int {
+	if s.shared() {
+		return s.sharedAttempt(clientKey, true)
+	}
 	now := time.Now()
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
@@ -102,6 +115,10 @@ func (s *Service) recordFailureLocked(clientKey string, now time.Time) int {
 
 // releaseLoginReservation 归还一次未进入口令校验的预占名额（如库未初始化或读库失败）。
 func (s *Service) releaseLoginReservation(clientKey string) {
+	if s.shared() {
+		s.editLimits("UPDATE control_login_limits SET attempts=attempts-1 WHERE source_hash=? AND attempts>0", core.HashToken(clientKey))
+		return
+	}
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
 	bucket := s.failures[clientKey]
@@ -131,6 +148,10 @@ func normalizeLimitKey(raw string) string {
 
 // ClearLoginFailures 登录成功后清空该来源失败计数。
 func (s *Service) ClearLoginFailures(clientKey string) {
+	if s.shared() {
+		s.editLimits("DELETE FROM control_login_limits WHERE source_hash=?", core.HashToken(clientKey))
+		return
+	}
 	s.limitMu.Lock()
 	delete(s.failures, clientKey)
 	s.limitMu.Unlock()
@@ -146,6 +167,9 @@ type LockoutEntry struct {
 
 // LockoutsSnapshot 返回当前活跃防爆破限流快照。
 func (s *Service) LockoutsSnapshot() []LockoutEntry {
+	if s.shared() {
+		return s.sharedSnapshot()
+	}
 	now := time.Now()
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
@@ -181,6 +205,9 @@ func (s *Service) LockoutsSnapshot() []LockoutEntry {
 
 // ClearAllLockouts 清空全部活跃防爆破计数并返回清理条数。
 func (s *Service) ClearAllLockouts() int {
+	if s.shared() {
+		return s.editLimits("DELETE FROM control_login_limits WHERE expires_ms>? AND attempts>0", time.Now().UnixMilli())
+	}
 	now := time.Now()
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()

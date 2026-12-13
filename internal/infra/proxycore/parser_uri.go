@@ -51,6 +51,9 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 		user = strings.TrimSpace(u.User.Username())
 		if p, hasP := u.User.Password(); hasP {
 			pass = strings.TrimSpace(p)
+			if scheme == "anytls" || scheme == "trojan" {
+				user = u.User.Username() + ":" + p
+			}
 		}
 	}
 
@@ -83,6 +86,11 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 			WSHost:           firstQS(qs, "host"),
 			GRPCServiceName:  firstQS(qs, "serviceName"),
 		}
+		if netType == "h2" || netType == "http" {
+			cfg.Network = "http"
+			cfg.HTTPPath = cfg.WSPath
+			cfg.HTTPHosts = splitCommaList(cfg.WSHost)
+		}
 		if netType == "httpupgrade" {
 			cfg.HTTPUpgradePath = firstNonEmpty(firstQS(qs, "path"), "/")
 			cfg.HTTPUpgradeHost = firstQS(qs, "host")
@@ -108,6 +116,11 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 			WSPath:          firstNonEmpty(firstQS(qs, "path"), "/"),
 			WSHost:          firstQS(qs, "host"),
 			GRPCServiceName: firstQS(qs, "serviceName"),
+		}
+		if netType == "h2" || netType == "http" {
+			cfg.Network = "http"
+			cfg.HTTPPath = cfg.WSPath
+			cfg.HTTPHosts = splitCommaList(cfg.WSHost)
 		}
 		if netType == "httpupgrade" {
 			cfg.HTTPUpgradePath = firstNonEmpty(firstQS(qs, "path"), "/")

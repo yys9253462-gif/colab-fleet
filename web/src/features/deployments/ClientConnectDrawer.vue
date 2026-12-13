@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useUiStore } from "@/shared/stores/uiStore";
 // 在线模型客户端接入指南抽屉子组件（内置 Cherry Studio / ChatBox / Cursor 分步填表 + 横向无裁切深色终端命令与 Python 示例）
 import { computed, ref, watch } from "vue";
 import { BookOpen, Code2, Info, KeyRound, Terminal } from "lucide-vue-next";
@@ -10,6 +11,7 @@ import HighlightedCodeBlock from "../playground/HighlightedCodeBlock.vue";
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 
+const ui = useUiStore();
 const props = defineProps<{
   deployment: RecipeDeploymentOut;
   defaultBaseUrl: string;
@@ -33,13 +35,14 @@ const transcription = ref(false);
 watch(modelName, () => {
   transcription.value = false;
 });
-const activeClient = ref<"cherry" | "chatbox" | "cursor" | "curl" | "python">(chat.value ? "cherry" : "curl");
+const activeClient = ref<"cherry" | "chatbox" | "cursor" | "curl" | "powershell" | "python">(chat.value ? "cherry" : "curl");
 
 const CLIENT_TABS = [
   { key: "cherry", label: "Cherry Studio" },
   { key: "chatbox", label: "ChatBox" },
   { key: "cursor", label: "Cursor" },
   { key: "curl", label: "终端命令" },
+  { key: "powershell", label: "PowerShell 7" },
   { key: "python", label: "Python 代码" }
 ] as const;
 
@@ -62,13 +65,14 @@ const examples = computed(() => {
   );
   if (audio.value) return { ...fallback, key };
   return {
+    powershell: fallback.powershell,
     curl: access?.curl_example?.replaceAll(savedKey, key) || fallback.curl,
     python: access?.python_example?.replaceAll(savedKey, key) || fallback.python,
     key
   };
 });
 
-const snippet = computed(() => (activeClient.value === "curl" ? examples.value.curl : examples.value.python));
+const snippet = computed(() => (activeClient.value === "curl" ? examples.value.curl : activeClient.value === "powershell" ? examples.value.powershell : examples.value.python));
 const activeApiKey = computed(() => props.freshKey || props.deployment.gateway_access?.api_key || "");
 const hasRealKey = computed(() => examples.value.key !== "YOUR_API_KEY");
 
@@ -77,7 +81,7 @@ const guideSteps = computed(() => {
     return [
       "打开 Cherry Studio → 左下角「设置」→「模型服务」→ 点击「添加自定义服务商」，类型选「OpenAI 兼容」。",
       `在「API 地址」栏粘贴：${baseUrl.value}（注意保留末尾 /v1）。`,
-      `在「API 密钥」栏粘贴您的专属密钥（${props.freshKey ? "已持有本次新签明文，可直接复制" : "若忘记旧密钥，点击卡片下方「重签密钥」即可获取新明文"}）。`,
+      `在「API 密钥」栏粘贴您的专属密钥（${activeApiKey.value ? "可从下方直接复制" : "若忘记旧密钥，点击卡片下方「重签密钥」即可获取新明文"}）。`,
       `点击「添加模型」并填入模型标识：${modelName.value}，保存后点击「检查连通性」即可对话。`
     ];
   }
@@ -165,9 +169,9 @@ const guideSteps = computed(() => {
         <div>
           <span
             class="truncate font-mono text-[11px] text-amber-600 dark:text-amber-300"
-            :title="activeApiKey || deployment.gateway_access?.api_key_prefix || ''"
+            :title="ui.privacyMask ? undefined : activeApiKey || deployment.gateway_access?.api_key_prefix || ''"
           >
-            {{ activeApiKey || deployment.gateway_access?.api_key_prefix || "请重签获取明文" }}
+            {{ ui.privacyMask ? '••••••••' : activeApiKey || deployment.gateway_access?.api_key_prefix || "请重签获取明文" }}
           </span>
           <CopyButton v-if="activeApiKey" :text="activeApiKey" label="密钥" toast-target="专属密钥" size="xs" />
           <button
@@ -189,13 +193,13 @@ const guideSteps = computed(() => {
         <span class="inline-flex items-center gap-1.5">
           <Terminal v-if="activeClient === 'curl'" class="h-3.5 w-3.5 text-emerald-400" />
           <Code2 v-else class="h-3.5 w-3.5 text-indigo-400" />
-          {{ activeClient === "curl" ? "终端命令调用示例（支持左右滑动查看完整命令）" : "Python 调用示例" }}
+          {{ activeClient === "powershell" ? "Windows PowerShell 7 调用示例" : activeClient === "curl" ? "终端命令调用示例（支持左右滑动查看完整命令）" : "Python 调用示例" }}
         </span>
         <div class="flex items-center gap-1.5">
           <CopyButton
             :text="snippet"
             label="复制代码"
-            :toast-target="activeClient === 'curl' ? '终端调用命令' : 'Python 调用代码'"
+            :toast-target="activeClient !== 'python' ? '终端调用命令' : 'Python 调用代码'"
             variant="dark"
             size="xs"
           />
@@ -206,8 +210,8 @@ const guideSteps = computed(() => {
       </div>
       <div class="max-h-52 w-full max-w-full overflow-auto p-3" tabindex="0" role="region" aria-label="调用示例">
         <HighlightedCodeBlock
-          :code="snippet"
-          :lang="activeClient === 'curl' ? 'bash' : 'python'"
+          :code="ui.privacyMask && activeApiKey ? snippet.replaceAll(activeApiKey, '••••••••') : snippet"
+          :lang="activeClient === 'curl' ? 'bash' : activeClient"
           :show-line-numbers="activeClient === 'python'"
         />
       </div>

@@ -81,7 +81,7 @@ const saveMutation = useMutation({
       <span class="preset-icon"><BookmarkPlus class="h-4 w-4" aria-hidden="true" /></span>
     </template>
 
-    <form id="preset-form" class="preset-form" @submit.prevent="saveMutation.mutate()">
+    <form novalidate id="preset-form" class="preset-form" @submit.prevent="saveMutation.mutate()">
       <div>
         <label for="preset-name">预设名称</label>
         <input id="preset-name" v-model="form.name" type="text" required data-autofocus
@@ -127,7 +127,7 @@ const saveMutation = useMutation({
     </form>
 
     <template #footer>
-      <button type="button" class="nexus-btn-secondary max-sm:min-h-11 max-sm:flex-1" @click="emit('update:open', false)">
+      <button :disabled="saveMutation.isPending.value" type="button" class="nexus-btn-secondary max-sm:min-h-11 max-sm:flex-1" @click="emit('update:open', false)">
         取消
       </button>
       <button type="submit" form="preset-form" :disabled="saveMutation.isPending.value || accountIds?.length === 0"

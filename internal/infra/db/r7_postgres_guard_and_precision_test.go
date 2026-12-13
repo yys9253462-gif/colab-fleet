@@ -78,9 +78,11 @@ func TestProxiesServiceContainsNoSQLiteRowid(t *testing.T) {
 }
 
 type fakePGColumnState struct {
-	mu       sync.Mutex
-	colTypes map[string]string
-	alters   []string
+	mu        sync.Mutex
+	colTypes  map[string]string
+	alters    []string
+	locked    bool
+	lockCount int
 }
 
 type fakePGDriver struct {
@@ -97,7 +99,9 @@ type fakePGConn struct {
 
 func (c *fakePGConn) Prepare(_ string) (driver.Stmt, error) { return nil, errors.New("not used") }
 func (c *fakePGConn) Close() error                          { return nil }
-func (c *fakePGConn) Begin() (driver.Tx, error)             { return nil, errors.New("not used") }
+func (c *fakePGConn) Begin() (driver.Tx, error)             { return c, nil }
+func (c *fakePGConn) Commit() error                         { c.state.locked = false; return nil }
+func (c *fakePGConn) Rollback() error                       { c.state.locked = false; return nil }
 
 func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if !strings.Contains(query, "information_schema.columns") || len(args) != 2 {
@@ -117,6 +121,14 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 func (c *fakePGConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
+	if strings.Contains(query, "pg_advisory_xact_lock") {
+		c.state.locked = true
+		c.state.lockCount++
+		return driver.RowsAffected(0), nil
+	}
+	if !c.state.locked {
+		return nil, errors.New("财务列升级未持有事务锁")
+	}
 	c.state.alters = append(c.state.alters, query)
 	for _, spec := range postgresFinancialRealColumns {
 		prefix := "ALTER TABLE " + spec.Table + " ALTER COLUMN " + spec.Column + " TYPE DOUBLE PRECISION"
@@ -160,14 +172,14 @@ func TestPostgresFinancialColumnsIdempotentDoublePrecisionUpgrade(t *testing.T) 
 
 	state := &fakePGColumnState{
 		colTypes: map[string]string{
-			"accounts.cu_balance":            "real",
-			"accounts.cu_total_granted":      "real",
-			"accounts.burn_rate_per_hour":    "double precision",
-			"cu_batches.granted_cu":          "real",
-			"cu_batches.remaining_cu":        "real",
+			"accounts.cu_balance":             "real",
+			"accounts.cu_total_granted":       "real",
+			"accounts.burn_rate_per_hour":     "double precision",
+			"cu_batches.granted_cu":           "real",
+			"cu_batches.remaining_cu":         "real",
 			"ledger_records.duration_minutes": "real",
-			"ledger_records.cu_consumed":     "real",
-			"pool_nodes.cu_per_hour":         "real",
+			"ledger_records.cu_consumed":      "real",
+			"pool_nodes.cu_per_hour":          "real",
 		},
 	}
 	pgDB := sql.OpenDB(fakePGConnector{state: state})

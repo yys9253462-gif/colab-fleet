@@ -88,10 +88,17 @@ func TestMCPReadListPagination(t *testing.T) {
 	defer tx.Rollback()
 	const stamp = "2027-01-02T03:04:05Z"
 	for i := 0; i < 202; i++ {
+
 		id := fmt.Sprintf("fixture-%03d", i)
 		mode, source, status, gpu, protocol := "simulation", "colab", "running", "T4-16GB", "openai-chat"
 		if i == 0 {
 			source, status, gpu, protocol = "ssh", "warm", "L4-24GB", "openai-audio"
+		}
+		if i == 1 {
+			protocol = "audio-speech"
+		}
+		if i == 2 {
+			protocol = "audio-transcriptions"
 		}
 		if i == 201 {
 			mode = "live"
@@ -124,7 +131,11 @@ func TestMCPReadListPagination(t *testing.T) {
 				check(t, name, map[string]any{"status": "warm", "source_type": "ssh", "gpu_type": "L4-24GB", "limit": 1}, 1, 0, 1)
 				check(t, name, map[string]any{"gpu_type": "Other"}, 0, 0, 0)
 			} else {
-				check(t, name, map[string]any{"protocol": "openai-audio", "limit": 1}, 1, 0, 1)
+				check(t, name, map[string]any{"protocol": "openai-audio", "limit": 1}, 3, 2, 1)
+				speech, failed := call(t, name, map[string]any{"protocol": "audio-speech"})
+				if failed || len(speech.Items) != 1 || speech.Items[0]["endpoint_url"] != "http://example.com/v1/audio/speech" {
+					t.Error("未使用请求源址生成当前语音端点")
+				}
 				check(t, name, map[string]any{"protocol": "openai-video"}, 0, 0, 0)
 			}
 			for _, bad := range []map[string]any{{"limit": 0}, {"limit": 201}, {"offset": -1}, {"offset": 1.5}} {

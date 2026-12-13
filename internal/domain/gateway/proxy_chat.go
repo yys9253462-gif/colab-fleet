@@ -340,7 +340,11 @@ func (s *Service) forwardChatStream(
 	sawChoices, sawDone := false, false
 	var timings nativeTimings
 	for {
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readStreamLine(reader)
+		if errors.Is(readErr, errStreamLineTooLong) {
+			streamStatus, streamErrMsg = http.StatusBadGateway, readErr.Error()
+			break
+		}
 		if len(line) > 0 {
 			watchdog.Reset()
 			trimmed := strings.TrimRight(line, "\r\n")

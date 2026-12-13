@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/recipes"
 )
 
 const maxMCPBodyBytes = 1 * 1024 * 1024 // 1 MB 单次 JSON-RPC 请求体保护上限
@@ -119,6 +120,8 @@ func MountMCP(r chi.Router, svc *Service) {
 
 		methodTag := extractRPCMethodTag(body)
 		reqCtx := WithReadOnlyScope(req.Context(), readOnly)
+		origin := recipes.RequestOrigin(svc.originSettings, req.Host, req.RemoteAddr, req.Header.Get("X-Forwarded-Proto"), req.TLS != nil)
+		reqCtx = context.WithValue(reqCtx, originKey{}, origin)
 		respBody, isNotification := svc.HandleJSONRPC(reqCtx, body)
 		if isNotification {
 			svc.recordMCPAudit(req.Context(), keyID, methodTag, http.StatusAccepted, time.Since(started).Milliseconds(), "")
@@ -196,11 +199,13 @@ type snippetReq struct {
 	ForwardedProto string `header:"X-Forwarded-Proto" doc:"反向代理透传的协议头（http/https）"`
 	directHost     string
 	directProto    string
+	peer           string
 }
 
 func (in *snippetReq) Resolve(ctx huma.Context) []error {
 	// net/http 将网络请求的 Host 保存到 Request.Host，普通头映射中没有这个值。
 	in.directHost = ctx.Host()
+	in.peer = ctx.RemoteAddr()
 	if ctx.TLS() != nil {
 		in.directProto = "https"
 	}
@@ -227,35 +232,14 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service, publicBas
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		// 仅在开启可信代理转发头（或历史未显式设置该选项时保持兼容）才采信 X-Forwarded-* 头；
-		// 显式关闭 TrustProxyHeaders 时严禁信任伪造的转发头，优先使用显式配置的 PublicBaseURL，再回退直连 Host。
-		trustForwarded := true
-		if svc != nil && svc.trustProxyHeadersSet {
-			trustForwarded = svc.trustProxyHeaders
+		settings := core.Settings{}
+		if svc != nil {
+			settings = svc.originSettings
 		}
-		var base string
-		if trustForwarded {
-			reqHost := strings.TrimSpace(input.ForwardedHost)
-			if reqHost == "" {
-				reqHost = strings.TrimSpace(input.Host)
-			}
-			base = core.ResolveOriginFromHeaders(reqHost, input.ForwardedProto)
-			if base == "" {
-				base = strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
-			}
-		} else {
-			base = strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
-			if base == "" {
-				base = core.ResolveOriginFromHeaders(strings.TrimSpace(input.Host), "")
-			}
+		if publicBaseURL != "" {
+			settings.PublicBaseURL = publicBaseURL
 		}
-		if base == "" {
-			proto := input.directProto
-			if trustForwarded && strings.TrimSpace(input.ForwardedProto) != "" {
-				proto = input.ForwardedProto
-			}
-			base = core.ResolveOriginFromHeaders(input.directHost, proto)
-		}
+		base := recipes.RequestOrigin(settings, input.directHost, input.peer, input.ForwardedProto, input.directProto == "https")
 		if base == "" {
 			base = "http://127.0.0.1:8765"
 		}

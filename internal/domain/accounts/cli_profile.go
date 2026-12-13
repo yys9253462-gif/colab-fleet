@@ -45,7 +45,7 @@ func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 	cmd.Env = []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + profile,
 		"XDG_CONFIG_HOME=" + filepath.Join(profile, ".config"), "XDG_DATA_HOME=" + filepath.Join(profile, ".local", "share"),
-		"XDG_CACHE_HOME=" + filepath.Join(profile, ".cache"), "PYTHONUTF8=1", "COLAB_CLI_NO_BROWSER=1",
+		"XDG_CACHE_HOME=" + filepath.Join(profile, ".cache"), "PYTHONUTF8=1", "PYTHONNOUSERSITE=1", "PYTHONSAFEPATH=1", "COLAB_CLI_NO_BROWSER=1", "PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring",
 	}
 	// stdin 默认为关闭。授权链接、账号身份、令牌和 CLI 原始诊断均不对网页输出。
 	cmd.WaitDelay = time.Second

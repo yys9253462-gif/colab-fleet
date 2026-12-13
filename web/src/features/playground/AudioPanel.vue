@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { modelFetch } from "./modelFetch";
 import ModelMark from "../recipes/ModelMark.vue";
 import PreviewMark from "./PreviewMark.vue";
 import "./playgroundMedia.css";
 // 语音合成与 AI 音乐生成面板（Blob 上限 12 段淘汰回收、卸载防漏、分级排障补救、深色声学试听舞台与可读命名下载）
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onDeactivated, onBeforeUnmount, ref, watch } from "vue";
 import {
   Download,
   KeyRound,
@@ -60,7 +61,7 @@ const operation = ref<"speech" | "transcription">("speech");
 const inputText = ref("");
 const voiceLibraryOpen = ref(false);
 const { selection, editorText, speakerGroups, designs, customAllowed, customLabel, compatible,
-  libraryEnabled, libraryState, savedVoice, select, loadVoices, resolve, restore } = useSpeechVoice(capabilities);
+  libraryEnabled, libraryState, savedVoice, select, loadVoices, updateVoices, resolve, restore } = useSpeechVoice(capabilities);
 // 默认中性留空，不覆盖在线模型热调设置的默认语速和音频格式
 const speedInput = ref<number | "">("");
 const responseFormat = ref<"" | "wav" | "mp3">("");
@@ -77,11 +78,10 @@ let isUnmounted = false;
 const hasOverride = computed(() => Boolean(selection.value || speedInput.value !== "" || responseFormat.value));
 
 watch(
-  () => [props.model, props.protocol, props.recipeId],
+  [() => props.model, () => props.protocol, () => props.recipeId],
   () => {
     operation.value = capabilities.value.speech ? "speech" : "transcription";
     select("");
-    inputText.value = "";
     speedInput.value = "";
     responseFormat.value = "";
     errorText.value = "";
@@ -165,6 +165,7 @@ function stopTimer(): void {
 function cancelGenerate(): void {
   if (abortCtrl) {
     abortCtrl.abort();
+    if (!isUnmounted) ui.notify("info", "已取消本次音频合成");
     abortCtrl = null;
   }
   stopTimer();
@@ -256,7 +257,8 @@ async function generateAudio(): Promise<void> {
   loading.value = true;
   errorText.value = "";
   startTimer();
-  abortCtrl = new AbortController();
+  const controller = new AbortController();
+  abortCtrl = controller;
   const started = performance.now();
   let lastHttpStatus = 0;
 
@@ -269,20 +271,20 @@ async function generateAudio(): Promise<void> {
     if (parsedSpeed !== undefined) body.speed = parsedSpeed;
     if (speech.voice) body.voice = speech.voice;
 
-    const res = await fetch(resolveApiUrl("/v1/audio/speech"), {
+    const res = await modelFetch(resolveApiUrl("/v1/audio/speech"), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${props.apiKey.trim()}`
       },
       body: JSON.stringify(body),
-      signal: abortCtrl.signal
+      signal: controller.signal
     });
 
     lastHttpStatus = res.status;
     if (!res.ok) {
       const raw = await res.text();
-      if (isUnmounted) return;
+      if (isUnmounted || abortCtrl !== controller) return;
       let parsedErr: Record<string, unknown> | null = null;
       try {
         parsedErr = JSON.parse(raw) as Record<string, unknown>;
@@ -293,9 +295,9 @@ async function generateAudio(): Promise<void> {
     }
 
     const blob = await res.blob();
-    if (isUnmounted) return;
+    if (isUnmounted || abortCtrl !== controller) return;
     await verifyAudio(blob);
-    if (isUnmounted) return;
+    if (isUnmounted || abortCtrl !== controller) return;
     const ct = (res.headers.get("content-type") || blob.type).toLowerCase();
     const isMP3 = ct.includes("mpeg") || ct.includes("mp3") || (!ct.includes("wav") && body.response_format === "mp3");
     const ext = isMP3 ? "mp3" : "wav";
@@ -320,7 +322,7 @@ async function generateAudio(): Promise<void> {
       }
     });
   } catch (err) {
-    if (isUnmounted) return;
+    if (isUnmounted || abortCtrl !== controller) return;
     if (err instanceof DOMException && err.name === "AbortError") {
       ui.notify("info", "已取消本次音频合成");
     } else {
@@ -329,9 +331,11 @@ async function generateAudio(): Promise<void> {
       errorGuide.value = classifyPlaygroundError(lastHttpStatus, msg);
     }
   } finally {
-    stopTimer();
-    abortCtrl = null;
-    loading.value = false;
+    if (abortCtrl === controller) {
+      stopTimer();
+      abortCtrl = null;
+      loading.value = false;
+    }
   }
 }
 
@@ -342,6 +346,11 @@ onBeforeUnmount(() => {
     if (a.url) URL.revokeObjectURL(a.url);
   }
   audios.value = [];
+});
+const mediaElements = ref<HTMLMediaElement[]>([]);
+onDeactivated(() => {
+  voiceLibraryOpen.value = false;
+  for (const media of mediaElements.value) media.pause();
 });
 </script>
 
@@ -445,7 +454,7 @@ onBeforeUnmount(() => {
           {{ capabilities.clone ? "点「管理音色」上传参考录音，即可选用自己的声音。" : "训练完成的兼容音色会出现在这里。" }}
         </p>
       </div>
-      <VoiceLibraryModal v-model:open="voiceLibraryOpen" @changed="loadVoices" />
+      <VoiceLibraryModal v-if="voiceLibraryOpen" v-model:open="voiceLibraryOpen" @changed="updateVoices" />
 
       <div class="media-fields">
         <label v-if="capabilities.speed" class="space-y-1">
@@ -581,7 +590,7 @@ onBeforeUnmount(() => {
               <X class="h-3.5 w-3.5" />
             </button>
           </div>
-          <audio :src="a.url" controls class="w-full" />
+          <audio ref="mediaElements" :src="a.url" controls class="w-full" />
           <p class="line-clamp-2 text-[11px] text-nexus-muted dark:text-slate-400">{{ a.text }}</p>
           <div class="flex flex-wrap items-center justify-end gap-1.5 text-[11px] text-nexus-muted dark:text-slate-400">
             <button

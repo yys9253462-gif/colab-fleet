@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
@@ -38,7 +39,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 	cleanID := strings.TrimSpace(nodeID)
 	mode := s.currentMode(ctx)
 	var sourceType, status string
-	err := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab'), status FROM pool_nodes WHERE id = ? AND mode = ?`, cleanID, mode).Scan(&sourceType, &status)
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab'), status FROM pool_nodes WHERE id = ? AND mode = ?`, cleanID, mode).Scan(&sourceType, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NodeResetResponse{}, ErrNotFound
 	}
@@ -72,7 +73,9 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		if execErr != nil || code != 0 || !strings.Contains(stdout, runtimes.NodeResetDoneMarker) {
 			// 进程可能已被部分结束：部署记录仍按"已下线"回写，避免网关继续路由到已死端口。
 			if parsed.KilledProcesses > 0 && len(deps) > 0 {
-				s.stopReplacedAfterFailedDeploy(ctx, deps)
+				if writeErr := s.stopReplacedAfterFailedDeploy(ctx, deps); writeErr != nil {
+					return NodeResetResponse{}, errors.Join(fmt.Errorf("远端重置未完成（退出码 %d）", code), writeErr)
+				}
 			}
 			return NodeResetResponse{}, fmt.Errorf("远端重置未完成（退出码 %d）：%v %s", code, execErr, trimSnippet(stderr, 200))
 		}
@@ -84,14 +87,30 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		out.Logs = append(out.Logs, "离线演练模式：已模拟结束推理进程并清理临时文件")
 	}
 
-	if len(deps) > 0 {
-		s.stopReplacedAfterFailedDeploy(ctx, deps)
-		for _, d := range deps {
-			s.resetProbeFailure(d.ID)
-		}
+	// 远端已确认重置。优先提交停服与密钥回收，不让后续遥测写入失败恢复失效路由。
+	ctx, finish := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer finish()
+	if err := s.stopReplacedAfterFailedDeploy(ctx, deps); err != nil {
+		return NodeResetResponse{}, err
 	}
 	if out.VRAMUsedGB != nil {
-		_, _ = s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = ?, vram_used_observed = TRUE, updated_at = ? WHERE id = ?`, *out.VRAMUsedGB, core.UTCNowISO(), cleanID)
+		err = db.RunWithRetry(ctx, 5, func() error {
+			res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = ?, vram_used_observed = TRUE, updated_at = ? WHERE id = ? AND mode = ?`, *out.VRAMUsedGB, core.UTCNowISO(), cleanID, mode)
+			if e != nil {
+				return e
+			}
+			n, e := res.RowsAffected()
+			if e != nil {
+				return e
+			}
+			if n != 1 {
+				return ErrNotFound
+			}
+			return nil
+		})
+		if err != nil {
+			return NodeResetResponse{}, fmt.Errorf("节点已重置，显存回写失败，请刷新显卡信息：%w", err)
+		}
 	}
 	out.OK = true
 	out.StoppedDeployments = len(deps)

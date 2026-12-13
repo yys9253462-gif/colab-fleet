@@ -154,6 +154,8 @@ func (s *Service) UpdateConfig(ctx context.Context, patch GatewayConfigPatchInpu
 
 // LogRequest 记录单次统一网关调用计量与状态日志。
 func (s *Service) LogRequest(ctx context.Context, entry GatewayRequestLog) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
 	if s.store == nil || s.store.SQL == nil {
 		return
 	}

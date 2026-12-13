@@ -27,7 +27,15 @@ func (s *Service) readToolMode(ctx context.Context, reader interface {
 }
 
 func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) {
-	reader := s.store.Reader()
+	opts := &sql.TxOptions{ReadOnly: true}
+	if s.store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	reader, err := s.store.Reader().BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Rollback()
 	mode, err := s.readToolMode(ctx, reader)
 	if err != nil {
 		return nil, err
@@ -96,6 +104,9 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		return nil, fmt.Errorf("读取在线模型数失败: %w", err)
 	}
 
+	if err := reader.Commit(); err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"mode":                      mode,
 		"total_accounts":            totalAccounts,
@@ -272,7 +283,9 @@ func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[
 		orderBy: "d.created_at DESC, d.id DESC",
 		args:    []any{mode},
 	}
-	if protoFilter != "" {
+	if protoFilter == "openai-audio" {
+		q.from += " AND d.gateway_protocol IN ('openai-audio','audio-speech','audio-transcriptions','openai-transcription','openai-audio-transcriptions')"
+	} else if protoFilter != "" {
 		q.from += ` AND d.gateway_protocol = ?`
 		q.args = append(q.args, protoFilter)
 	}
@@ -280,6 +293,13 @@ func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[
 		var id, model, rname, nid, gpu, st, proto, ep, createdAt string
 		if scanErr := rows.Scan(&id, &model, &rname, &nid, &gpu, &st, &proto, &ep, &createdAt); scanErr != nil {
 			return nil, scanErr
+		}
+		if origin := RequestOrigin(ctx); origin != "" {
+			if proto == "openai-transcription" || proto == "openai-audio-transcriptions" {
+				ep = origin + "/v1/audio/transcriptions"
+			} else {
+				ep = origin + recipes.EndpointPath(proto)
+			}
 		}
 		return map[string]any{
 			"deployment_id":    id,

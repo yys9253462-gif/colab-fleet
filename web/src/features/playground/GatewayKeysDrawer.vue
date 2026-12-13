@@ -76,7 +76,7 @@ const keysQuery = useQuery({
 });
 
 const deploymentsQuery = useQuery({
-  ...deploymentListQuery(),
+  ...deploymentListQuery({ status: "active", limit: 200 }),
   enabled: computed(() => props.open)
 });
 
@@ -434,8 +434,9 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
               <tr v-for="m in modelMetrics" :key="`${m.model}-${m.protocol}`">
                 <td class="max-w-[220px] truncate px-3 py-1.5 font-mono text-nexus-text" :title="m.model">{{ m.model }}</td>
                 <td class="px-3 py-1.5 text-right font-mono tabular-nums">{{ m.total_requests }}</td>
-                <td class="px-3 py-1.5 text-right font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                  {{ (m.success_rate * (m.success_rate <= 1 ? 100 : 1)).toFixed(1) }}%
+                <td class="px-3 py-1.5 text-right font-mono tabular-nums"
+                    :class="m.success_rate >= 95 ? 'text-emerald-600 dark:text-emerald-400' : m.success_rate >= 80 ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'">
+                  {{ m.success_rate.toFixed(1) }}%
                 </td>
                 <td class="px-3 py-1.5 text-right font-mono tabular-nums text-nexus-muted">{{ formatLatencyMs(m.avg_latency_ms) }}</td>
                 <td class="px-3 py-1.5 text-right font-mono tabular-nums text-nexus-muted">
@@ -487,7 +488,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                 class="min-w-0 flex-1 break-all font-mono text-[11px]"
                 :class="k.raw_key ? 'font-medium text-nexus-text' : 'text-nexus-muted'"
               >
-                {{ k.raw_key || `${k.key_prefix}（旧密钥，可轮换升级明文）` }}
+                {{ ui.privacyMask ? '••••••••' : k.raw_key || `${k.key_prefix}（旧密钥，可轮换升级明文）` }}
               </span>
               <div v-if="k.raw_key" class="flex shrink-0 items-center gap-1.5">
                 <CopyButton :text="k.raw_key" label="复制" toast-target="网关接口密钥" size="xs" />
@@ -638,9 +639,9 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                     <div class="flex items-center gap-1.5">
                       <span
                         class="min-w-0 flex-1 truncate font-mono text-[11px] font-medium text-nexus-text tabular-nums"
-                        :title="k.raw_key"
+                        :title="ui.privacyMask ? undefined : k.raw_key"
                       >
-                        {{ k.raw_key }}
+                        {{ ui.privacyMask ? '••••••••' : k.raw_key }}
                       </span>
                       <CopyButton :text="k.raw_key" toast-target="网关接口密钥" size="xs" />
                     </div>
@@ -655,7 +656,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                     </div>
                   </div>
                   <div v-else class="whitespace-nowrap font-mono text-[11px] text-nexus-muted tabular-nums">
-                    <div>{{ k.key_prefix }}</div>
+                    <div>{{ ui.privacyMask ? '••••••••' : k.key_prefix }}</div>
                     <div class="text-[10px] opacity-75">旧密钥 · 轮换后直显明文</div>
                   </div>
                 </td>
@@ -759,7 +760,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
     <ConfirmActionModal
       :open="Boolean(deleteTarget)"
       title="确认永久吊销网关密钥"
-      :description="`即将永久吊销密钥「${deleteTarget?.name || ''}」（${deleteTarget?.key_prefix || ''}），使用该密钥的所有外部软件将立即失去访问权限。`"
+      :description="`即将永久吊销密钥「${deleteTarget?.name || ''}」（${ui.privacyMask ? '••••••••' : deleteTarget?.key_prefix || ''}），使用该密钥的所有外部软件将立即失去访问权限。`"
       tone="danger"
       confirm-label="永久吊销"
       :loading="deleteMutation.isPending.value"

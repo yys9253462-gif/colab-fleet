@@ -207,7 +207,7 @@ func (s *Service) Catalog() *catalog.Catalog {
 // ListRecipes 按分类查询全部内置与自定义模型配方（若数据库尚空则自动补齐 54 款内置模型）。
 func (s *Service) ListRecipes(ctx context.Context, category string) ([]RecipeOut, error) {
 	var cnt int
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM recipes WHERE builtin = 1`).Scan(&cnt); err == nil && cnt < catalog.ExpectedBuiltinCount {
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM recipes WHERE builtin = 1`).Scan(&cnt); err == nil && cnt < catalog.ExpectedBuiltinCount {
 		if syncErr := s.EnsureCatalogSynced(ctx); syncErr != nil {
 			return nil, syncErr
 		}
@@ -227,7 +227,7 @@ FROM recipes`
 	}
 	query += ` ORDER BY builtin DESC, created_at ASC, id ASC`
 
-	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
+	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("查询模型配方列表失败: %w", err)
 	}
@@ -598,6 +598,18 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		}
 		rec.WorkflowJSON["service_port"] = *portPtr
 		rec.WorkflowJSON["port"] = *portPtr
+		// 只改端口的默认值，保留其他参数的枚举、顺序和标签。
+		foundPort := false
+		for _, p := range rec.ExtractedParams {
+			if p["key"] == "port" {
+				p["default"] = *portPtr
+				p["type"] = "number"
+				foundPort = true
+			}
+		}
+		if !foundPort {
+			rec.ExtractedParams = append(rec.ExtractedParams, extractTunableParams(map[string]any{"port": *portPtr})...)
+		}
 		changed = true
 	}
 	if !changed {

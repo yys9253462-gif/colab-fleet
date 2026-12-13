@@ -48,6 +48,22 @@ func (s *Service) trackDialer(rd *RegionDialer) *RegionDialer {
 	return rd
 }
 
+// 先登记，后复核快照。复核之前发生的变更由查库兜底，之后的变更由关闭通知接管。
+func (s *Service) trackCurrentDialer(ctx context.Context, rd *RegionDialer, snapshot string) (*RegionDialer, error) {
+	s.trackDialer(rd)
+	var valid bool
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM proxy_nodes n LEFT JOIN proxy_subscriptions s ON s.id=n.subscription_id
+		WHERE n.id=? AND n.enabled=1 AND COALESCE(s.enabled,1)=1 AND n.config_encrypted=?)`, rd.NodeID, snapshot).Scan(&valid)
+	if err != nil || !valid {
+		_ = rd.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrNoAvailableNode
+	}
+	return rd, nil
+}
+
 // closeLiveDialers 关闭指定节点上全部在用拨号器，返回关闭个数。
 func (s *Service) closeLiveDialers(nodeIDs ...string) int {
 	reg := s.liveDialers()

@@ -27,7 +27,6 @@ import { useAccountSummary, usePoolNodes } from "../accounts/poolQueries";
 import { useNodeAccountPoints } from "../accounts/useNodeAccountPoints";
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
-type RecipeOut = components["schemas"]["RecipeOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type LiveStatus = components["schemas"]["DeploymentLiveStatusResponse"];
 
@@ -97,16 +96,9 @@ const updatingKeepAlive = reactive(new Set<string>());
 const depsQuery = useQuery(deploymentListQuery({ limit: 100 }));
 const accountsQuery = useAccountSummary(60_000);
 const nodesQuery = usePoolNodes(60_000, true);
-const recipesQuery = useQuery({
-  queryKey: ["recipes-catalog"],
-  queryFn: () => apiFetch<{ items: RecipeOut[] | null; total: number }>("/api/recipes")
-});
-
 const deployments = computed(() => depsQuery.data.value?.items || []);
 const nodes = computed(() => nodesQuery.data.value?.items || []);
-const recipes = computed(() => recipesQuery.data.value?.items || []);
 const nodeById = computed(() => new Map(nodes.value.map((n) => [n.id, n])));
-const recipeById = computed(() => new Map(recipes.value.map((r) => [r.id, r])));
 const { nowMs, nodePoints } = useNodeAccountPoints(
   () => accountsQuery.data.value?.items ?? [],
   () => nodes.value,
@@ -114,8 +106,7 @@ const { nowMs, nodePoints } = useNodeAccountPoints(
 );
 
 function hostNodeFor(deployment: RecipeDeploymentOut) {
-  const node = nodeById.value.get(deployment.node_id);
-  return node?.mode === deployment.mode ? node : undefined;
+  return nodes.value.find(node => node.id === deployment.node_id && node.mode === deployment.mode);
 }
 
 function isActiveStatus(st: string): boolean {
@@ -171,9 +162,10 @@ const busyDepsByNode = computed(() => {
   const map = new Map<string, RecipeDeploymentOut[]>();
   for (const d of activeDeployments.value) {
     if (!hostNodeFor(d)) continue;
-    const list = map.get(d.node_id) || [];
+    const key = d.mode + ":" + d.node_id;
+    const list = map.get(key) || [];
     list.push(d);
-    map.set(d.node_id, list);
+    map.set(key, list);
   }
   return map;
 });
@@ -182,7 +174,7 @@ const busyDepsByNode = computed(() => {
 watch([onlineNodes, busyDepsByNode], ([online, busy]) => {
   const node = pinnedNode.value;
   if (!node || !nodesQuery.data.value || !depsQuery.data.value) return;
-  if (!busy.has(node.id) || !online.some(n => n.id === node.id && n.mode === node.mode)) {
+  if (!busy.has(node.mode + ":" + node.id) || !online.some(n => n.id === node.id && n.mode === node.mode)) {
     pinnedNode.value = null;
   }
 });
@@ -221,6 +213,7 @@ const orderedDeployments = computed(() => {
 });
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredDeployments.value.length / PAGE_SIZE)));
+watch(totalPages, pages => { currentPage.value = Math.min(currentPage.value, pages); });
 const safeCurrentPage = computed(() => Math.min(currentPage.value, totalPages.value));
 const pagedDeployments = computed(() => {
   const start = (safeCurrentPage.value - 1) * PAGE_SIZE;
@@ -229,7 +222,7 @@ const pagedDeployments = computed(() => {
 
 const mergedNodeItems = computed<MergedNodeStatus[]>(() =>
   onlineNodes.value.map((node) => {
-    const depsOnNode = busyDepsByNode.value.get(node.id) || [];
+    const depsOnNode = busyDepsByNode.value.get(node.mode + ":" + node.id) || [];
     const live = depsOnNode.map((d) => liveMap[d.id]).find((item) => Boolean(item));
     // 严格跟随节点真实显存总量，杜绝演练态兜底把 24GB 刷成 96GB
     const totalGb =
@@ -279,9 +272,16 @@ function flushListRefresh() {
   void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
 }
 
+const probeBackoff = new Map<string, { failures: number; retryAfter: number }>();
+function deferProbe(id: string) {
+  const failures = Math.min(5, (probeBackoff.get(id)?.failures || 0) + 1);
+  probeBackoff.set(id, { failures, retryAfter: Date.now() + 8000 * 2 ** (failures - 1) });
+}
+
 function discardProbe(id: string): void {
   pendingProbes.get(id)?.controller.abort();
   pendingProbes.delete(id);
+  probeBackoff.delete(id);
   delete liveMap[id];
   delete probeErrors[id];
 }
@@ -312,19 +312,22 @@ async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResul
     const prevStatus = deployments.value.find((d) => d.id === depId)?.status;
     liveMap[depId] = res;
     // 后端在探活时会推进部署状态（就绪/失败/掉回启动），状态跃迁后刷新列表，避免卡片计时器与 8 秒轮询停在旧状态。
-    const nextStatus = res.stage === "failed" ? "failed" : res.ready ? "running" : null;
+    const nextStatus = res.stage === "failed" || res.stage === "stopped" ? res.stage : res.ready ? "running" : null;
     const sameOnline = nextStatus === "running" && prevStatus === "deployed";
     if (nextStatus && prevStatus && prevStatus !== nextStatus && !sameOnline) {
       listRefreshTimer ??= window.setTimeout(flushListRefresh, 150);
     }
     if (res.stage === "unknown" || res.stage === "failed") {
+      deferProbe(depId);
       probeErrors[depId] = res.hint || res.stage_label;
       return false;
     }
+    probeBackoff.delete(depId);
     delete probeErrors[depId];
     return true;
   } catch (err) {
     if (signal.aborted || isUnmounted) return;
+    deferProbe(depId);
     delete liveMap[depId];
     probeErrors[depId] = err instanceof Error ? err.message : "暂时无法读取模型状态";
     return false;
@@ -386,7 +389,7 @@ let pageHidden = false;
 
 const startingDeploymentIds = computed(() =>
   activeDeployments.value
-    .filter((d) => !liveMap[d.id]?.ready)
+    .filter((d) => !liveMap[d.id]?.ready && !["stopped", "failed"].includes(liveMap[d.id]?.stage || ""))
     .map((d) => d.id)
 );
 
@@ -405,7 +408,7 @@ function syncStartingPoll(): void {
       clearStartingPoll();
       return;
     }
-    void Promise.all(startingDeploymentIds.value.map(probeOne)).then((res) => {
+    void Promise.all(startingDeploymentIds.value.filter(id => Date.now() >= (probeBackoff.get(id)?.retryAfter ?? 0)).map(probeOne)).then((res) => {
       if (!isUnmounted && res.some(Boolean)) {
         void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
       }
@@ -475,7 +478,7 @@ watch(
   { immediate: true }
 );
 
-watch(startingDeploymentIds, () => syncStartingPoll(), { immediate: true });
+watch(() => [...startingDeploymentIds.value].sort().join(","), () => syncStartingPoll(), { immediate: true });
 
 const rotateKeyMutation = useMutation({
   mutationFn: (depId: string) =>
@@ -589,7 +592,7 @@ const pruneMutation = useMutation({
 });
 
 function getTelemetry(dep: RecipeDeploymentOut) {
-  return resolveCardTelemetry(liveMap[dep.id], nodeById.value.get(dep.node_id));
+  return resolveCardTelemetry(liveMap[dep.id], hostNodeFor(dep));
 }
 
 function goPlayground(dep: RecipeDeploymentOut): void {
@@ -599,7 +602,7 @@ function goPlayground(dep: RecipeDeploymentOut): void {
     modality: toCompatibleDraftModality(tab),
     deploymentId: dep.id,
     nodeId: dep.node_id,
-    apiKey: freshKeyMap[dep.id] || undefined,
+    apiKey: freshKeyMap[dep.id] || dep.gateway_access?.api_key || undefined,
     sourceLabel: "我的在线模型直达"
   });
   void router.push({ path: "/playground", query: { tab, model: dep.model_name } });
@@ -622,6 +625,14 @@ function pickModelForIdleNode(node: PoolNodeOut): void {
     sourceLabel: "空闲显卡直达"
   });
   void router.push("/recipes");
+}
+
+function diagnoseProgress(kind: string) {
+  const dep = deployments.value.find(d => d.id === progressId.value);
+  if (!dep || kind === "none") return;
+  progressId.value = "";
+  if (kind === "redeploy") handleRedeploy(dep);
+  else if (kind === "workbench" || kind === "settings") handleNavigateFix(kind === "workbench" ? "/workbench" : "/settings", dep);
 }
 
 function handleRedeploy(dep: RecipeDeploymentOut): void {
@@ -706,6 +717,7 @@ function refreshAll(): void {
       :now-ms="nowMs"
       :idle-count="idleOnlineCount"
       :pinned-id="pinnedNode?.id"
+      :pinned-mode="pinnedNode?.mode"
       :has-pinned-results="Boolean(pinnedNode && filteredDeployments.some(isPinnedDeployment))"
       @toggle-pin="toggleNodePin"
       @pick-model="pickModelForIdleNode"
@@ -903,6 +915,8 @@ function refreshAll(): void {
         :live-status="liveMap[progressId]"
         :polling="pendingProbes.has(progressId)"
         :poll-error="probeErrors[progressId]"
+        show-actions
+        @diagnose="diagnoseProgress"
         @refresh="probeOne(progressId)"
       />
     </ModalDialog>
@@ -912,8 +926,7 @@ function refreshAll(): void {
       v-if="tuningOpen && tuningTarget"
       v-model:open="tuningOpen"
       :deployment="tuningTarget"
-      :host-node="tuningTarget ? nodeById.get(tuningTarget.node_id) ?? null : null"
-      :recipe="tuningTarget ? recipeById.get(tuningTarget.recipe_id) ?? null : null"
+      :host-node="tuningTarget ? hostNodeFor(tuningTarget) ?? null : null"
       @updated="() => void queryClient.invalidateQueries({ queryKey: ['recipe-deployments'] })"
       @submission-failed="refreshAfterTuningError"
     />

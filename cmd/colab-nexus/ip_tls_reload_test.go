@@ -123,7 +123,30 @@ func TestIPTLSAtomicRenewal(t *testing.T) {
 	}
 	expect(1)
 	start, end := now.Add(-time.Hour), now.Add(time.Hour)
+	// 相邻两次握手允许客户端使用 TLS 1.3 缓存，但换证后必须拿到新证书。
+	cache := tls.NewLRUClientSessionCache(1)
+	cached := func() tls.ConnectionState {
+		t.Helper()
+		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp4", ln.Addr().String(),
+			&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, ClientSessionCache: cache})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		if _, err = io.WriteString(c, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.Copy(io.Discard, c); err != nil {
+			t.Fatal(err)
+		}
+		return c.ConnectionState()
+	}
+	cached()
 	put(2, key, start, end, loop)
+	if state := cached(); state.DidResume || state.PeerCertificates[0].SerialNumber.Int64() != 2 {
+		t.Error("恢复的旧会话跳过了 IP 证书重新核验")
+	}
 	results := make(chan bool, 12)
 	for range cap(results) {
 		go func() { got, err := dial(now); results <- err == nil && got == 2 }()
@@ -168,6 +191,21 @@ func TestIPTLSAtomicRenewal(t *testing.T) {
 	}
 	put(8, key, start, end, loop)
 	expect(8)
+}
+
+func TestIPRejectKeySymlink(t *testing.T) {
+	dir := t.TempDir()
+	testIPCertificate(t, dir)
+	name := filepath.Join(dir, "key.pem")
+	if err := os.Rename(name, name+".real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(name+".real", name); err != nil {
+		t.Skip("没有测试链接权限")
+	}
+	if _, err := loadIPCertificates(dir); err == nil {
+		t.Fatal("不应跟随密钥链接")
+	}
 }
 
 func TestIPTLSSameAddressScope(t *testing.T) {

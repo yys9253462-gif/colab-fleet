@@ -4,6 +4,7 @@ package recipes
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -21,6 +22,22 @@ import (
 
 type authOnlyInput struct {
 	Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
+}
+
+// Huma 的数值默认标签会同时覆盖传入的零，由 JSON 解码区分省略与手动指定 0 GiB。
+func (r *VRAMMatrixRequest) UnmarshalJSON(data []byte) error {
+	type fields VRAMMatrixRequest
+	value := fields{ExtraOverheadGB: defaultExtraVRAMGB}
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	*r = VRAMMatrixRequest(value)
+	return nil
+}
+
+func (VRAMMatrixRequest) TransformSchema(_ huma.Registry, schema *huma.Schema) *huma.Schema {
+	schema.Properties["extra_overhead_gb"].Default = defaultExtraVRAMGB
+	return schema
 }
 
 func mapServiceError(err error) error {
@@ -362,14 +379,17 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 	})
 
 	type vramQueryInput struct {
-		Authorization   string  `header:"Authorization"`
-		RecipeID        string  `query:"recipe_id" doc:"可选配方编号，传入时自动回填对应参数量、量化与磁盘需求"`
-		ModelParamsB    float64 `query:"model_params_b" doc:"模型参数量（单位：十亿，留空则自动回填或使用默认 14）"`
-		Quantization    string  `query:"quantization" doc:"量化精度（留空则自动回填或使用默认 int8）"`
-		ContextLength   int     `query:"context_length" doc:"最大上下文长度（留空则自动回填或使用默认 8192）"`
-		BatchSize       int     `query:"batch_size" default:"1"`
-		ExtraOverheadGB float64 `query:"extra_overhead_gb" default:"2"`
-		EstimatedDiskGB float64 `query:"estimated_disk_gb" doc:"预计模型权重磁盘占用 GB（留空则自动回填或使用默认 35）"`
+		ModelID                 string  `query:"model_id"`
+		IncludeNodeCapacity     bool    `query:"include_node_capacity"`
+		ReconfigureDeploymentID string  `query:"reconfigure_deployment_id"`
+		Authorization           string  `header:"Authorization"`
+		RecipeID                string  `query:"recipe_id" doc:"可选配方编号，传入时自动回填对应参数量、量化与磁盘需求"`
+		ModelParamsB            float64 `query:"model_params_b" doc:"模型参数量（单位：十亿，留空则自动回填或使用默认 14）"`
+		Quantization            string  `query:"quantization" doc:"量化精度（留空则自动回填或使用默认 int8）"`
+		ContextLength           int     `query:"context_length" doc:"最大上下文长度（留空则自动回填或使用默认 8192）"`
+		BatchSize               int     `query:"batch_size" default:"1"`
+		ExtraOverheadGB         float64 `query:"extra_overhead_gb" default:"2"`
+		EstimatedDiskGB         float64 `query:"estimated_disk_gb" doc:"预计模型权重磁盘占用 GB（留空则自动回填或使用默认 35）"`
 	}
 	huma.Register(api, huma.Operation{
 		OperationID: "get-vram-matrix",
@@ -382,13 +402,16 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 			return nil, err
 		}
 		res, err := svc.EvaluateVRAMMatrixWithRecipe(ctx, VRAMMatrixRequest{
-			RecipeID:        input.RecipeID,
-			ModelParamsB:    input.ModelParamsB,
-			Quantization:    input.Quantization,
-			ContextLength:   input.ContextLength,
-			BatchSize:       input.BatchSize,
-			ExtraOverheadGB: input.ExtraOverheadGB,
-			EstimatedDiskGB: input.EstimatedDiskGB,
+			ModelID:                 input.ModelID,
+			IncludeNodeCapacity:     input.IncludeNodeCapacity,
+			ReconfigureDeploymentID: input.ReconfigureDeploymentID,
+			RecipeID:                input.RecipeID,
+			ModelParamsB:            input.ModelParamsB,
+			Quantization:            input.Quantization,
+			ContextLength:           input.ContextLength,
+			BatchSize:               input.BatchSize,
+			ExtraOverheadGB:         input.ExtraOverheadGB,
+			EstimatedDiskGB:         input.EstimatedDiskGB,
 		})
 		if err != nil {
 			return nil, mapServiceError(err)
@@ -651,4 +674,12 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		}
 		return &struct{ Body RecipeDeploymentOut }{Body: res}, nil
 	})
+}
+
+// RequestOrigin 让部署和 MCP 使用同一套可信连接及公网地址选择规则。
+func RequestOrigin(settings core.Settings, host, peer, proto string, tls bool) string {
+	if ip, _, err := net.SplitHostPort(peer); err == nil {
+		peer = ip
+	}
+	return (&DeploymentOriginInput{Host: host, peer: peer, ForwardedProto: proto, tls: tls}).origin(settings)
 }

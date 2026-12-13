@@ -1,7 +1,11 @@
 // 模型部署实时耗时计时器与四阶段可视化进度轨纯逻辑模块（供部署成功页与在线模型卡片共享复用）
 
 export function isDeploymentFailure(status: string, stage?: string): boolean {
-  return ["failed", "error", "stopped"].includes((stage || status).toLowerCase());
+  return !isDeploymentStopped(status, stage) && [status, stage].some(value => ["failed", "error"].includes(value?.toLowerCase() || ""));
+}
+
+export function isDeploymentStopped(status: string, stage?: string): boolean {
+  return [status, stage].some(value => value?.toLowerCase() === "stopped");
 }
 
 export interface DeployMilestone {

@@ -114,22 +114,16 @@ func TestInitialDeployPersistsAcceptedReceiptAfterDisconnect(t *testing.T) {
 					t.Errorf("成功部署应绑定一条启用路由并记录一次成功审计，实际 %d/%d", keyRows, audits)
 				}
 			}
-			for _, node := range []struct {
-				id         string
-				wantActive int
-			}{{selected, 1}, {other, 0}} {
-				var active int
-				if err := store.Reader().QueryRowContext(current, `SELECT COUNT(*) FROM recipe_deployments
-					WHERE mode=? AND node_id=? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, core.ModeLive, node.id).Scan(&active); err != nil {
-					t.Fatal(err)
-				}
-				occupied, err := svc.calcNodeOccupiedVRAMGB(current, node.id, string(core.ModeLive), "")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if active != node.wantActive || (node.wantActive == 1 && occupied <= 0) || (node.wantActive == 0 && math.Abs(occupied) > 0.0001) {
-					t.Errorf("节点 %s 的活跃部署或预计占用错误：%d 个，%.2f GB", node.id, active, occupied)
-				}
+			matrix, err := svc.EvaluateVRAMMatrixWithRecipe(current, VRAMMatrixRequest{RecipeID: recipe, IncludeNodeCapacity: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			caps := map[string]VRAMNodeCapacity{}
+			for _, cap := range matrix.NodeCapacities {
+				caps[cap.NodeID] = cap
+			}
+			if caps[selected].ActiveDeployments != 1 || caps[selected].OccupiedVRAMGB <= 0 || caps[other].ActiveDeployments != 0 || math.Abs(caps[other].OccupiedVRAMGB) > 0.0001 {
+				t.Errorf("同一节点的已确认部署应计入容量；所选卡 %d 个（%.2f GB），未选卡 %d 个", caps[selected].ActiveDeployments, caps[selected].OccupiedVRAMGB, caps[other].ActiveDeployments)
 			}
 			if replace {
 				var status string

@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -389,12 +391,21 @@ func upsertSettingInTx(ctx context.Context, tx *sql.Tx, key string, val any, now
 }
 
 func validateProxyURL(raw string) error {
-	if strings.ContainsAny(raw, "\r\n\x00 ") {
+	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return fmt.Errorf("%w: 代理地址包含非法空白或控制字符", ErrInvalidLedgerInput)
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return fmt.Errorf("%w: 代理地址格式不合法", ErrInvalidLedgerInput)
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%w: 代理端口不能为空", ErrInvalidLedgerInput)
+	}
+	if port := u.Port(); port != "" {
+		n, e := strconv.ParseUint(port, 10, 16)
+		if e != nil || n == 0 {
+			return fmt.Errorf("%w: 代理端口须在 1 至 65535 之间", ErrInvalidLedgerInput)
+		}
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {

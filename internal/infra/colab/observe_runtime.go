@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -25,6 +26,18 @@ type RemoteRuntimeInfo struct {
 var invalidObservation = errors.New("云端实例暂未返回可核实的模型和开卡时间")
 var safeObservedModel = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9._-]*(?:/[a-zA-Z0-9_][a-zA-Z0-9._-]*)?$`)
 
+func siblingPython(bin string) string {
+	dir := filepath.Dir(bin)
+	if runtime.GOOS == "windows" {
+		return filepath.Join(dir, "python.exe")
+	}
+	first := filepath.Join(dir, "python")
+	if info, err := os.Stat(first); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+		return first
+	}
+	return filepath.Join(dir, "python3")
+}
+
 func (p *CLIProfile) ObserveRuntime(ctx context.Context, endpoint string) (RemoteRuntimeInfo, error) {
 	if !cliEndpointValue.MatchString(endpoint) {
 		return RemoteRuntimeInfo{}, invalidObservation
@@ -33,13 +46,9 @@ func (p *CLIProfile) ObserveRuntime(ctx context.Context, endpoint string) (Remot
 	if err != nil {
 		return RemoteRuntimeInfo{}, invalidObservation
 	}
-	python := "python"
-	if runtime.GOOS == "windows" {
-		python = "python.exe"
-	}
 	check, cancel := context.WithTimeout(ctx, 24*time.Second)
 	defer cancel()
-	cmd := p.profileCommand(check, filepath.Join(filepath.Dir(bin), python), []string{"-I", "-B", "-", endpoint}, nil)
+	cmd := p.profileCommand(check, siblingPython(bin), []string{"-I", "-B", "-", endpoint}, nil)
 	cmd.Stdin = strings.NewReader(observeRuntimeScript)
 	var out cliOutput
 	cmd.Stdout = &out

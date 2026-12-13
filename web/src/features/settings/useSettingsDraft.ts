@@ -1,3 +1,4 @@
+import { clearSessionDrafts } from "@/shared/utils/sessionDrafts";
 import { computed, inject, provide, reactive, ref, watch, type InjectionKey, type Ref } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiFetch } from "@/shared/api/client";
@@ -86,6 +87,7 @@ function createSettingsDraft(enabled: Ref<boolean>) {
       ui.applySystemSettings({ siteTitle: saved.site_title, privacyMaskDefault: saved.privacy_mask_default });
       ui.notify("success", "系统设置已保存");
       if (modeChanged) {
+        clearSessionDrafts();
         void queryClient.invalidateQueries();
       } else {
         void queryClient.invalidateQueries({ queryKey });

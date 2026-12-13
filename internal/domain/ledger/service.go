@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
@@ -306,19 +307,7 @@ func querySummaryRows(ctx context.Context, reader *sql.DB, query string, visit f
 
 // EstimateRunwayHours 以可调度余额和当前节点燃速计算续航，微额正余额至少显示 0.0001 小时。
 func EstimateRunwayHours(dispatchableCU, rawBurnRate float64) *float64 {
-	if rawBurnRate <= 0 {
-		return nil
-	}
-	hours := 0.0
-	if dispatchableCU > 0 {
-		rawHours := dispatchableCU / rawBurnRate
-		if rawHours >= 0.1 {
-			hours = RoundFloat(rawHours, 1)
-		} else {
-			hours = max(0.0001, RoundFloat(rawHours, 4))
-		}
-	}
-	return &hours
+	return cu.RunwayHours(dispatchableCU, rawBurnRate)
 }
 
 // ListRecords 按模式、账号、显卡与近 N 天条件分页查询算力消耗账单流水（公开接口单页上限 500 条）。

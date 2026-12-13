@@ -17,6 +17,8 @@ import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import {
   extractRecipeCapabilityBadges,
+  defaultVramGb,
+  emptyCardFit,
   formatQuantLabel,
   isTranscriptionRecipe,
   splitRecipeTitle
@@ -73,37 +75,15 @@ function resolveModalityMeta(item: RecipeOut): ModalityMeta {
   return { categoryLabel: "自定义工作流", protocolLabel: "通用网关接口", endpointPath: "/v1/chat/completions", isUncensored: false };
 }
 
-function evaluateFit(requiredVramGb: number): {
-  tone: "success" | "warning" | "danger" | "neutral";
-  label: string;
-  detail: string;
-  insufficient: boolean;
-} {
-  const safeMax = Number(props.maxActiveVramGb) || 0;
-  const safeReq = Math.max(0.5, Number(requiredVramGb) || 0);
-  if (safeMax <= 0) {
-    return { tone: "neutral", label: "暂无在线卡", detail: "先去并发抢卡即可核算余量", insufficient: false };
-  }
-  const ratio = Math.round((safeReq / safeMax) * 100);
-  if (ratio <= 78) {
-    return { tone: "success", label: `充裕稳跑 · ${ratio}%`, detail: `余约 ${Math.max(0, safeMax - safeReq).toFixed(1)} GB`, insufficient: false };
-  }
-  if (ratio <= 92) {
-    return { tone: "warning", label: `紧凑可用 · ${ratio}%`, detail: `建议适度控制上下文长度`, insufficient: false };
-  }
-  return {
-    tone: "danger",
-    label: `显存不足 · 差 ${Math.ceil(safeReq - safeMax * 0.92)}G`,
-    detail: `需 ${safeReq} GB > 当前最大 ${safeMax.toFixed(0)} GB 卡`,
-    insufficient: true
-  };
+function evaluateFit(recipe: RecipeOut) {
+  return emptyCardFit(defaultVramGb(recipe), props.maxActiveVramGb);
 }
 
 const minVramId = computed(() => {
   if (props.models.length < 2) return "";
   let best = props.models[0];
   for (const m of props.models) {
-    if (m.estimated_vram_gb < best.estimated_vram_gb) best = m;
+    if (defaultVramGb(m) < defaultVramGb(best)) best = m;
   }
   return best.id;
 });
@@ -130,7 +110,7 @@ const gridColsClass = computed(() => {
     title="多模型并排对比"
     :subtitle="
       maxActiveVramGb > 0
-        ? `已选 ${models.length} / 3 款模型 · 当前参考最大在线显存 ${maxActiveVramGb.toFixed(1)} GB`
+        ? `已选 ${models.length} / 3 款模型 · 参考卡总容量 ${maxActiveVramGb.toFixed(1)} GB`
         : `已选 ${models.length} / 3 款模型 · 并排核对显存、量化精度、模态与推荐显卡`
     "
     size="2xl"
@@ -149,7 +129,7 @@ const gridColsClass = computed(() => {
     <div v-else class="recipe-sheet compare-fields space-y-4 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3.5 py-2">
         <span class="text-nexus-muted">
-          提示：绿色标出显存最省机型，蓝色标出参数规模最大旗舰，助您 3 秒选型。
+          按默认参数比较空卡容量，部署时另计同卡占用。
         </span>
         <button
           type="button"
@@ -199,9 +179,9 @@ const gridColsClass = computed(() => {
             <!-- 适配红绿灯与亮点徽章 -->
             <div class="flex flex-wrap items-center gap-1.5">
               <StatusBadge
-                :tone="evaluateFit(item.estimated_vram_gb).tone"
+                :tone="evaluateFit(item).tone"
                 dot
-                :label="evaluateFit(item.estimated_vram_gb).label"
+                :label="evaluateFit(item).label"
                 size="xs"
               />
               <StatusBadge
@@ -234,7 +214,7 @@ const gridColsClass = computed(() => {
                   预计显存
                 </dt>
                 <dd class="font-mono font-semibold text-nexus-text tabular-nums">
-                  {{ item.estimated_vram_gb }} GB
+                  {{ defaultVramGb(item) }} GB
                 </dd>
               </div>
               <div class="flex items-center justify-between gap-2">
@@ -268,8 +248,8 @@ const gridColsClass = computed(() => {
               </div>
               <div class="flex items-center justify-between gap-2">
                 <dt class="text-nexus-muted">网关协议</dt>
-                <dd class="max-w-[62%] truncate font-mono text-[10px] text-nexus-text" :title="resolveModalityMeta(item).endpointPath">
-                  {{ resolveModalityMeta(item).endpointPath }}
+                <dd class="max-w-[62%] truncate font-mono text-[10px] text-nexus-text" :title="resolveModalityMeta(item).protocolLabel">
+                  {{ resolveModalityMeta(item).protocolLabel }}
                 </dd>
               </div>
               <div class="flex items-center justify-between gap-2">
@@ -304,12 +284,12 @@ const gridColsClass = computed(() => {
           <!-- 底部操作钮 -->
           <div class="mt-4 flex flex-col gap-2 border-t border-nexus-border pt-3">
             <button
-              v-if="evaluateFit(item.estimated_vram_gb).insufficient"
+              v-if="evaluateFit(item).level === 'blocked'"
               type="button"
               class="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3 py-2 font-semibold text-amber-700 transition hover:bg-amber-500/20 dark:text-amber-300"
               @click="emit('race', item)"
             >
-              显存不足 · 去抢推荐显卡
+              默认参数超出空卡安全线 · 去抢推荐显卡
               <ArrowRight class="h-3.5 w-3.5" />
             </button>
             <button

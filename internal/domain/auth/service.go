@@ -156,7 +156,7 @@ func (s *Service) Status(ctx context.Context, rawToken string) (AuthStatus, erro
 	return AuthStatus{
 		Initialized:          initialized,
 		Authenticated:        authenticated,
-		UsingDefaultPassword: usingDefault == 1,
+		UsingDefaultPassword: authenticated && usingDefault == 1,
 		SessionCount:         activeCount,
 		Version:              core.Version,
 		Mode:                 mode,
@@ -215,6 +215,7 @@ func (s *Service) SetupAdmin(ctx context.Context, password string) (token string
 	if err != nil {
 		return "", "", fmt.Errorf("保存管理员初始口令和首个会话失败: %w", err)
 	}
+	s.writeAuthAudit(ctx, "auth.setup", "admin", "ok", "完成管理员初始化")
 	return token, expiresAt, nil
 }
 
@@ -251,6 +252,7 @@ func (s *Service) Login(ctx context.Context, password, clientKey string) (token 
 	s.ClearLoginFailures(clientKey)
 	tok, exp, err := s.createSession(ctx, storedHash, storedSalt)
 	if err == nil {
+		s.writeAuthAudit(ctx, "auth.login", MaskClientSource(clientKey), "ok", "管理员登录成功")
 		// 顺带回收超过 24 小时的过期或已吊销历史会话，防止数据库长期堆积。
 		_, _ = s.CleanupStaleSessions(ctx)
 	}
@@ -260,7 +262,7 @@ func (s *Service) Login(ctx context.Context, password, clientKey string) (token 
 // ChangePassword 校验旧口令并更新为新口令，同时吊销所有其余历史会话与待消费流票据。
 func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPassword, keepRawToken string) error {
 	cleanNew := strings.TrimSpace(newPassword)
-	if utf8.RuneCountInString(cleanNew) < minAdminPasswordChars {
+	if utf8.RuneCountInString(cleanNew) < minAdminPasswordChars || utf8.RuneCountInString(currentPassword) > 128 || utf8.RuneCountInString(newPassword) > 128 {
 		return ErrWeakPassword
 	}
 	var storedHash, storedSalt string
@@ -270,10 +272,16 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		}
 		return err
 	}
+	source := normalizeLimitKey(clientSourceFromCtx(ctx))
+	if s.reserveLoginAttempt(source) > 0 {
+		return ErrRateLimited
+	}
 	if !core.VerifyPassword(currentPassword, storedHash, storedSalt) {
+		s.writeAuthAudit(ctx, "auth.password_failed", MaskClientSource(source), "failed", "当前口令校验失败")
 		return ErrInvalidCredentials
 	}
 
+	s.ClearLoginFailures(source)
 	nextHash, nextSalt, err := core.HashPassword(newPassword, "")
 	if err != nil {
 		return err
@@ -313,6 +321,7 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	})
 	if err == nil {
 		s.ResetStreamTickets()
+		s.writeAuthAudit(ctx, "auth.password_changed", "admin", "ok", "已修改管理员口令")
 	}
 	return err
 }
@@ -321,8 +330,10 @@ func (s *Service) writeAuthAudit(ctx context.Context, action, resource, status, 
 	if s.store == nil || s.store.SQL == nil {
 		return
 	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
 	_, _ = s.store.SQL.ExecContext(
-		ctx,
+		auditCtx,
 		`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
 		 VALUES (?, 'admin', ?, ?, ?, ?, '{}', ?)`,
 		"aud-"+uuid.NewString()[:12], action, resource, status, detail, core.UTCNowISO(),

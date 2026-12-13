@@ -50,6 +50,21 @@ func isPrequantizedRepo(modelID, defaultQuant string) bool {
 	return false
 }
 
+// 初次部署与原地重载必须采用同一套架构检查。仅动态 FP8 可以转换为兼容量化。
+func adaptT4Precision(gpuType string, rec RecipeOut, params map[string]any, force bool) (string, error) {
+	if !strings.Contains(strings.ToUpper(gpuType), "T4") || ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) {
+		return "", nil
+	}
+	if isNativeFP8Repo(resolveModelName(rec, params)) && !force {
+		return "", fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为入门 T4（16GB，Turing sm_75），硬件不支持原生 FP8 模型「%s」；建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡", ErrBadRequest, rec.Name)
+	}
+	if strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "quantization", ""), "fp8") {
+		params["quantization"] = "bitsandbytes"
+		return fmt.Sprintf("[%s] 显卡兼容自动适配：T4 不支持 FP8，已降级为 bitsandbytes 4-bit 量化 + float16", core.UTCNowISO()), nil
+	}
+	return "", nil
+}
+
 type activeNodeDeployment struct {
 	ID   string
 	Port int
@@ -144,24 +159,10 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		fmt.Sprintf("[%s] 引擎适配器：%s，端口：%d，协议：%s", now, ResolveAdapter(rec).EngineKind(), port, protocol),
 	}
 
-	// T4（sm_75）旧架构硬件预检：拦截原生 FP8/NVFP4 仓库；对动态 fp8 自动无感降级为 bitsandbytes 四比特量化
-	isT4Node := strings.Contains(strings.ToUpper(node.GPUType), "T4")
-	if isT4Node && ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM) {
-		if isNativeFP8Repo(modelName) && !req.ForceOverride {
-			return RecipeDeploymentOut{}, fmt.Errorf(
-				"%w: 显卡架构不兼容拦截：目标显卡为入门 T4（16GB，Turing sm_75），硬件不支持原生 FP8 模型「%s」；建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡",
-				ErrBadRequest, rec.Name,
-			)
-		}
-		curQuant := strings.ToLower(strings.TrimSpace(toString(mergedParams["quantization"])))
-		if curQuant == "" {
-			curQuant = strings.ToLower(strings.TrimSpace(toString(rec.WorkflowJSON["quantization"])))
-		}
-		if curQuant == "fp8" {
-			mergedParams["quantization"] = "bitsandbytes"
-			requiredVRAMGB = EstimateDynamicVRAMGB(rec, mergedParams)
-			logs = append(logs, fmt.Sprintf("[%s] 显卡兼容自动适配：检测到入门 T4（sm_75）不支持 FP8 与 BF16，已自动降级为 bitsandbytes 4-bit 量化 + float16 防崩溃", core.UTCNowISO()))
-		}
+	if note, err := adaptT4Precision(node.GPUType, rec, mergedParams, req.ForceOverride); err != nil {
+		return RecipeDeploymentOut{}, err
+	} else if note != "" {
+		logs = append(logs, note)
 	}
 
 	var replacedDeps []activeNodeDeployment
@@ -184,10 +185,14 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 
 	baseURL, endpointURL := s.buildGatewayURLs(publicOrigin, protocol)
 
-	// 签发专属 sk-nexus- 网关密钥（库内仅存不可逆哈希，本次响应一次性返还明文）
+	// 密钥生成和加密必须早于旧服务的清理。
 	rawKey, keyHash, keyPrefix, err := core.GenerateGatewayAPIKey()
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("签发专属网关密钥失败: %w", err)
+	}
+	keyEnc, encErr := s.encryptGatewayKey(rawKey)
+	if encErr != nil {
+		return RecipeDeploymentOut{}, fmt.Errorf("加密专属网关密钥失败: %w", encErr)
 	}
 	keyID := "gwk-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	depID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
@@ -207,7 +212,9 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 							stopped := slices.DeleteFunc(replacedDeps, func(dep activeNodeDeployment) bool {
 								return !cleanedPorts[dep.Port]
 							})
-							s.stopReplacedAfterFailedDeploy(ctx, stopped)
+							if writeErr := s.stopReplacedAfterFailedDeploy(ctx, stopped); writeErr != nil {
+								return RecipeDeploymentOut{}, errors.Join(cleanErr, writeErr)
+							}
 						}
 						return RecipeDeploymentOut{}, fmt.Errorf("替换部署前清理旧端口 %d 进程失败: %w", oldDep.Port, cleanErr)
 					}
@@ -220,10 +227,8 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		if execErr != nil || exitCode != 0 {
 			logs = append(logs, fmt.Sprintf("[%s] 远端部署执行失败（退出码 %d）：%s %s", core.UTCNowISO(), exitCode, trimSnippet(stderr, 260), trimSnippet(stdout, 260)))
 			// 旧部署进程已在上面被清理，若不回写，库里仍是 running，网关会继续把流量路由到已死端口。
-			if len(replacedDeps) > 0 {
-				s.stopReplacedAfterFailedDeploy(ctx, replacedDeps)
-			}
-			return RecipeDeploymentOut{}, fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %v", exitCode, execErr)
+			writeErr := s.stopReplacedAfterFailedDeploy(ctx, replacedDeps)
+			return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %v", exitCode, execErr), writeErr)
 		}
 		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。
 		var finish context.CancelFunc
@@ -254,11 +259,6 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	}
 	tuningBytes, _ := json.Marshal(initTuning)
 	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-
-	keyEnc, encErr := s.encryptGatewayKey(rawKey)
-	if encErr != nil {
-		return RecipeDeploymentOut{}, fmt.Errorf("加密专属网关密钥失败: %w", encErr)
-	}
 
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
@@ -301,10 +301,12 @@ INSERT INTO recipe_deployments (
 		return tx.Commit()
 	})
 	if err != nil {
-		if mode == string(core.ModeLive) && errors.Is(err, ErrNotFound) {
-			if len(replacedDeps) > 0 {
-				s.stopReplacedAfterFailedDeploy(ctx, replacedDeps)
+		if mode == string(core.ModeLive) {
+			if writeErr := s.stopReplacedAfterFailedDeploy(ctx, replacedDeps); writeErr != nil {
+				return RecipeDeploymentOut{}, errors.Join(err, writeErr)
 			}
+		}
+		if mode == string(core.ModeLive) && errors.Is(err, ErrNotFound) {
 			return RecipeDeploymentOut{}, fmt.Errorf("%w: 节点已受理启动，但配方已被删除，未登记新部署。请到工作台核对节点 %s 的端口 %d", ErrConflict, node.ID, port)
 		}
 		return RecipeDeploymentOut{}, err
@@ -317,10 +319,13 @@ INSERT INTO recipe_deployments (
 // The lease covers both remote commands (at most 30s + 180s) and the recording transaction.
 // stopReplacedAfterFailedDeploy 仅回写替换失败前已确认清理的端口及其部署，停用对应的孤立专属密钥。
 // 使用脱离请求取消的短超时上下文，保证调用方超时后仍能完成回写。
-func (s *Service) stopReplacedAfterFailedDeploy(ctx context.Context, deps []activeNodeDeployment) {
+func (s *Service) stopReplacedAfterFailedDeploy(ctx context.Context, deps []activeNodeDeployment) error {
+	if len(deps) == 0 {
+		return nil
+	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	_ = db.RunWithRetry(wctx, 5, func() error {
+	err := db.RunWithRetry(wctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(wctx, nil)
 		if txErr != nil {
 			return txErr
@@ -331,6 +336,13 @@ func (s *Service) stopReplacedAfterFailedDeploy(ctx context.Context, deps []acti
 		}
 		return tx.Commit()
 	})
+	if err != nil {
+		return fmt.Errorf("旧模型进程已清理，但部署状态回写失败，请核对在线模型：%w", err)
+	}
+	for _, d := range deps {
+		s.resetProbeFailure(d.ID)
+	}
+	return nil
 }
 
 // markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口，
@@ -348,7 +360,19 @@ func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID str
 			return err
 		}
 		defer tx.Rollback()
-		result, err := tx.ExecContext(wctx, `UPDATE recipe_deployments SET status = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, next, depID)
+		var oldLogs string
+		readErr := tx.QueryRowContext(wctx, `SELECT COALESCE(logs_json,'[]') FROM recipe_deployments WHERE id = ?`, depID).Scan(&oldLogs)
+		if errors.Is(readErr, sql.ErrNoRows) {
+			return errDeploymentNoLongerActive
+		}
+		if readErr != nil {
+			return readErr
+		}
+		var lines []string
+		_ = json.Unmarshal([]byte(oldLogs), &lines)
+		lines = append(lines, fmt.Sprintf("[%s] %s", core.UTCNowISO(), reason))
+		raw, _ := json.Marshal(lines)
+		result, err := tx.ExecContext(wctx, `UPDATE recipe_deployments SET status = ?, logs_json = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, next, string(raw), depID)
 		if err != nil {
 			return err
 		}

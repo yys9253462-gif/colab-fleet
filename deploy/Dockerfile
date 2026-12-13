@@ -1,6 +1,6 @@
 # 星穹算力台二代（colab-nexus-v2）多阶段极简静态单文件容器镜像
 # 第一阶段：构建 Vue 3 组合式前端静态包
-FROM docker.io/library/node:24-alpine AS web-builder
+FROM docker.io/library/node:24-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS web-builder
 WORKDIR /src/web
 RUN corepack enable && corepack prepare pnpm@11.25.0 --activate
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
@@ -9,7 +9,7 @@ COPY web/ ./
 RUN pnpm run build
 
 # 第二阶段：以零外部依赖模式编译 Go 全原生单二进制（开启 QUIC 与 uTLS 全协议代理标签）
-FROM docker.io/library/golang:1.26-alpine AS go-builder
+FROM docker.io/library/golang:1.26-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -20,11 +20,11 @@ COPY --from=web-builder /src/web/dist ./web/dist
 RUN CGO_ENABLED=0 GOOS=linux go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o /out/colab-nexus ./cmd/colab-nexus
 
 # 真实账号的授权和云端连接由应用调用官方 CLI 及 OpenSSH 完成。
-FROM docker.io/library/python:3.12-slim
+FROM docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates openssh-client tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --disable-pip-version-check 'google-colab-cli==0.8.1' keyrings.alt \
+    && pip install --no-cache-dir --disable-pip-version-check 'google-colab-cli==0.8.1' keyrings.alt==5.0.2 \
     && useradd --create-home --uid 10001 nexus
 WORKDIR /app
 COPY --from=go-builder /out/colab-nexus /usr/local/bin/colab-nexus

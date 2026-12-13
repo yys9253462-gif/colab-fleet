@@ -33,7 +33,7 @@ fi
 echo "__NEXUS_LOG_START__"
 if [ -n "$LOG_FILE" ] && [ -r "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ]; then
   if [ "$PROC_ALIVE" = "0" ] && [ "$HTTP_CODE" != "200" ]; then
-    ERR_HITS=$(grep -E "(RuntimeError|ValueError|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|FAILED)" "$LOG_FILE" 2>/dev/null | grep -v "Engine core initialization failed" | tail -n 10 || true)
+    ERR_HITS=$(grep -E "(OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|FAILED)" "$LOG_FILE" 2>/dev/null | grep -v "Engine core initialization failed" | tail -n 10 || true)
     if [ -n "$ERR_HITS" ]; then
       printf '%s\n' "$ERR_HITS"
       echo "--- 日志末尾 ---"

@@ -73,7 +73,7 @@ func (b *colabRuntimeBridge) resolveDefaultProxyForAccount(ctx context.Context, 
 	}
 	if strings.TrimSpace(accountID) != "" {
 		var accEnc sql.NullString
-		if err := b.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(proxy_encrypted, '') FROM accounts WHERE id = ?`, accountID).Scan(&accEnc); err == nil {
+		if err := b.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(proxy_encrypted, '') FROM accounts WHERE id = ?`, accountID).Scan(&accEnc); err == nil {
 			if raw := strings.TrimSpace(accEnc.String); raw != "" {
 				if plain, decErr := b.vault.Decrypt(raw); decErr == nil && strings.TrimSpace(plain) != "" {
 					return strings.TrimSpace(plain)
@@ -82,7 +82,7 @@ func (b *colabRuntimeBridge) resolveDefaultProxyForAccount(ctx context.Context, 
 		}
 	}
 	var sysRaw string
-	if err := b.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&sysRaw); err == nil {
+	if err := b.store.Reader().QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&sysRaw); err == nil {
 		var enc string
 		if json.Unmarshal([]byte(sysRaw), &enc) == nil && strings.TrimSpace(enc) != "" {
 			if plain, decErr := b.vault.Decrypt(enc); decErr == nil && strings.TrimSpace(plain) != "" {

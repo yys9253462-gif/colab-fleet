@@ -519,7 +519,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         @heartbeat="(n) => heartbeatMutation.mutate(n)"
         @batch-heartbeat="runBatchHeartbeat"
         @view-deployments="() => router.push('/deployments')"
-        @update-meta="(p) => updateNodeMetaMutation.mutate(p)"
+        @update-meta="(p, done) => updateNodeMetaMutation.mutate(p, { onSuccess: done })"
         @toggle-keep-alive="(n) => keepAliveMutation.mutate(n)"
         @request-start="(n) => startNodeMutation.mutate(n)"
         @request-stop="(n) => (pendingStopNode = n)"

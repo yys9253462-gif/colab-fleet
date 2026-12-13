@@ -21,6 +21,21 @@ func Round(amount float64) float64 {
 	return math.Round(amount*10000) / 10000
 }
 
+// RunwayHours 按账本四位精度判零，保留不足六分钟的小额续航。
+func RunwayHours(balance, rate float64) *float64 {
+	rate = Round(rate)
+	if rate <= 0 {
+		return nil
+	}
+	hours := Round(max(0, balance)) / rate
+	if hours >= 0.1 {
+		hours = math.Round(hours*10) / 10
+	} else if hours > 0 {
+		hours = max(0.0001, Round(hours))
+	}
+	return &hours
+}
+
 // Batch 保留原始授信，下次对账可按原到期日回补。内部标记仅用于本次事务。
 type Batch struct {
 	ID, GrantedAt, ExpiresAt, Note string
@@ -45,6 +60,8 @@ func (b *Batch) prepare(now time.Time) {
 	b.RemainingCU = max(0, b.RemainingCU)
 	end, ok := core.ParseUTCTimestamp(b.ExpiresAt)
 	if !ok {
+		b.expires = time.Time{}
+		b.DaysLeft = 0
 		return
 	}
 	b.expires = end
@@ -67,6 +84,12 @@ func (bs Batches) Prepare(now time.Time) {
 		bs[i].prepare(now)
 	}
 	slices.SortFunc(bs, func(a, b Batch) int {
+		if a.expires.IsZero() != b.expires.IsZero() {
+			if a.expires.IsZero() {
+				return 1
+			}
+			return -1
+		}
 		return cmp.Or(a.expires.Compare(b.expires), a.granted.Compare(b.granted), cmp.Compare(a.ID, b.ID))
 	})
 }
@@ -78,7 +101,7 @@ func (bs Batches) Totals(fallback float64) (active, soon float64) {
 	}
 	for _, b := range bs {
 		active += b.RemainingCU
-		if b.DaysLeft <= ExpiringSoonDays {
+		if !b.expires.IsZero() && b.DaysLeft <= ExpiringSoonDays {
 			soon += b.RemainingCU
 		}
 	}

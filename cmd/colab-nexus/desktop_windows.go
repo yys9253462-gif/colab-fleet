@@ -124,6 +124,9 @@ func runDesktop(noBrowser bool) error {
 	defer lock.Truncate(0)
 
 	settings := core.LoadSettings()
+	if err := settings.ValidateRuntime(); err != nil {
+		return err
+	}
 	settings.Host, settings.Role = "127.0.0.1", core.RoleAll
 	settings.DBPath = filepath.Join(dataDir, "nexus_v2.db")
 	// 旧桌面库可能仅靠进程环境维持演练模式，升级时应沿用它的配置。

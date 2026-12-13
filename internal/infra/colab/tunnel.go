@@ -190,7 +190,10 @@ type nodeLockSlot struct {
 }
 
 // TunnelManager 管理进程内所有 Colab 节点的持久化 WebSocket-SSH 隧道与本机端口转发。
+type SSHHostVerifier func(context.Context, string, string) error
+
 type TunnelManager struct {
+	VerifyHost              SSHHostVerifier
 	mu                      sync.Mutex
 	tunnels                 map[string]*nodeTunnel
 	nodeLocks               map[string]*nodeLockSlot

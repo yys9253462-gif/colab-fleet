@@ -17,13 +17,22 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 	cleaned := strings.TrimPrefix(raw, "\ufeff")
 	rawLines := strings.Split(strings.ReplaceAll(cleaned, "\r\n", "\n"), "\n")
 
-	lines := make([]yamlLine, 0, len(rawLines))
+	lines := make([]yamlLine, 0, min(len(rawLines), 4096))
+	var indents []int
+	var budget flowBudget
 	for _, rl := range rawLines {
 		trimmed := stripYAMLComment(rl)
 		if strings.TrimSpace(trimmed) == "" {
 			continue
 		}
 		indent := countLeadingIndent(trimmed)
+		for len(indents) > 0 && indents[len(indents)-1] >= indent {
+			indents = indents[:len(indents)-1]
+		}
+		indents = append(indents, indent)
+		if len(indents) > 32 || !budget.accept(trimmed) {
+			return nil, false
+		}
 		lines = append(lines, yamlLine{
 			indent: indent,
 			text:   strings.TrimSpace(trimmed),
@@ -269,4 +278,50 @@ func parseYAMLValue(raw string) any {
 		return int(iv)
 	}
 	return s
+}
+
+// 在递归解析前线性检查流式集合的深度和分隔符数量。单引号和双引号中的标点是普通数据。
+type flowBudget struct {
+	depth, items int
+	quote        byte
+}
+
+func (b *flowBudget) accept(line string) bool {
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if b.quote != 0 {
+			if ch == '\\' && b.quote == '"' {
+				i++
+				continue
+			}
+			if ch == b.quote {
+				b.quote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			if i == 0 || strings.ContainsRune(" \t,:{[", rune(line[i-1])) {
+				b.quote = ch
+			}
+		case '[', '{':
+			b.depth++
+			b.items++
+		case ']', '}':
+			if b.depth > 0 {
+				b.depth--
+			}
+		case ',':
+			if b.depth > 0 {
+				b.items++
+			}
+		}
+		if b.depth > 32 || b.items > 200000 {
+			return false
+		}
+	}
+	if b.depth == 0 {
+		b.quote = 0
+	}
+	return true
 }

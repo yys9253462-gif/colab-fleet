@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { safeLocal, safeSession } from "@/shared/utils/safeStorage";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   AlertCircle, ArrowRight, CheckCircle2, ChevronDown, Clock3, ExternalLink, Info, KeyRound,
@@ -120,13 +121,13 @@ function clearEnvironment(expectedId?: string): void {
   authCode.value = "";
   showTerminalFallback.value = false;
   if (expectedId) {
-    const stored = localStorage.getItem(draftKey);
+    const stored = safeLocal.getItem(draftKey);
     try {
       if (stored && JSON.parse(stored)?.environment_id !== expectedId) return;
     } catch { /* 无效草稿直接清理 */ }
   }
-  localStorage.removeItem(draftKey);
-  sessionStorage.removeItem(checkedRevisionKey);
+  safeLocal.removeItem(draftKey);
+  safeSession.removeItem(checkedRevisionKey);
 }
 
 function setEnvironment(data: Environment): void {
@@ -180,7 +181,7 @@ function restore(): void {
   showTerminalFallback.value = false;
   window.clearTimeout(expiryTimer);
 
-  const stored = localStorage.getItem(draftKey);
+  const stored = safeLocal.getItem(draftKey);
   if (!stored) return;
   let draft: Draft;
   try {
@@ -381,7 +382,7 @@ async function submit(): Promise<void> {
         expires_at: started.expires_at,
         commandStyle
       };
-      localStorage.setItem(draftKey, JSON.stringify(draft));
+      safeLocal.setItem(draftKey, JSON.stringify(draft));
       setEnvironment(started);
       await startWebLogin(started.environment_id, false, controller, login);
     } else {
@@ -467,8 +468,8 @@ watch([() => props.open, () => environment.value?.environment_id], ([open, id], 
         setMessage("当前官方授权链接已超时释放，请点击「重新生成官方授权链接」继续。");
       } else if (status.status === "pending" && !authUrl.value && status.login_revision > 0 && showTerminalFallback.value) {
         const revision = `${pendingId}:${status.login_revision}`;
-        if (sessionStorage.getItem(checkedRevisionKey) !== revision) {
-          sessionStorage.setItem(checkedRevisionKey, revision);
+        if (safeSession.getItem(checkedRevisionKey) !== revision) {
+          safeSession.setItem(checkedRevisionKey, revision);
           await handleManualComplete();
         }
       }

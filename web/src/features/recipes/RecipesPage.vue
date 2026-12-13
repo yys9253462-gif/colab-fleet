@@ -32,13 +32,12 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import RecipeCard from "./RecipeCard.vue";
-import type { VramMatrixInitial } from "./VramMatrixModal.vue";
 const VramMatrixModal = defineAsyncComponent(lazyModule("VramMatrixModal", () => import("./VramMatrixModal.vue")));
 const DeployWizardModal = defineAsyncComponent(lazyModule("DeployWizardModal", () => import("./DeployWizardModal.vue")));
 const ImportRecipeModal = defineAsyncComponent(lazyModule("ImportRecipeModal", () => import("./ImportRecipeModal.vue")));
 const ModelCompareDrawer = defineAsyncComponent(lazyModule("ModelCompareDrawer", () => import("./ModelCompareDrawer.vue")));
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
-import { triggerJsonDownload } from "./vramEstimate";
+import { defaultVramGb, VRAM_SAFE_FRACTION, triggerJsonDownload } from "./vramEstimate";
 import { CATEGORY_LABEL_MAP, useRecipeFilters } from "./useRecipeFilters";
 import RecipeFilterBar from "./RecipeFilterBar.vue";
 import {
@@ -77,7 +76,7 @@ function submitClone(): void {
 const selectedGuideNodeId = ref("");
 
 const matrixOpen = ref(false);
-const matrixInitial = ref<VramMatrixInitial | null>(null);
+const matrixInitial = ref<RecipeOut | null>(null);
 const deployTarget = ref<RecipeOut | null>(null);
 const deployOpen = ref(false);
 const importOpen = ref(false);
@@ -97,7 +96,7 @@ const nodesQuery = useQuery({
   queryKey: ["pool-nodes"],
   queryFn: () => apiFetch<{ items: PoolNodeOut[] | null; total: number }>("/api/pool/nodes")
 });
-const deploymentsQuery = useQuery(deploymentListQuery());
+const deploymentsQuery = useQuery(deploymentListQuery({ status: "active", limit: 200 }));
 
 const recipes = computed(() => recipesQuery.data.value?.items || []);
 const nodes = computed(() => nodesQuery.data.value?.items || []);
@@ -148,6 +147,7 @@ function openRunningRecipe(rec: RecipeOut): void {
     model: first.model_name,
     modality: toCompatibleDraftModality(tab),
     deploymentId: first.id,
+    apiKey: first.gateway_access?.api_key || undefined,
     nodeId: first.node_id,
     sourceLabel: "模型广场运行中直达"
   });
@@ -191,7 +191,9 @@ watch(
     if (matched) {
       deployTarget.value = matched;
       deployOpen.value = true;
-      void router.replace({ path: "/recipes", query: {} });
+      const query = { ...route.query };
+      delete query.deployRecipe;
+      void router.replace({ path: "/recipes", query });
     }
   },
   { immediate: true }
@@ -220,7 +222,7 @@ function toggleCompare(rec: RecipeOut): void {
 }
 
 function goRaceForRecipe(rec: RecipeOut): void {
-  const targetVram = Math.ceil(rec.estimated_vram_gb || 24);
+  const targetVram = Math.ceil(defaultVramGb(rec) || 24);
   draftStore.setRacerDraft({
     gpuTiers:
       targetVram > 40
@@ -298,15 +300,7 @@ const exportMutation = useMutation({
 });
 
 function openMatrixFor(rec?: RecipeOut): void {
-  matrixInitial.value = rec
-    ? {
-        recipeId: rec.id,
-        name: rec.name,
-        paramsB: rec.params_b > 0 ? rec.params_b : Math.max(2, rec.estimated_vram_gb / 1.4),
-        quantization: rec.default_quant,
-        diskGb: rec.estimated_disk_gb
-      }
-    : null;
+  matrixInitial.value = rec ?? null;
   matrixOpen.value = true;
 }
 
@@ -442,7 +436,7 @@ function refreshAll(): void {
             class="reference-budget"
             :tone="guidePriority(currentGuideNode) ? 'warning' : 'success'"
             dot
-            :label="`${currentGuideNode.gpu_type} · 安全显存约 ${(currentGuideNode.vram_total_gb * 0.92).toFixed(1)} GB`"
+            :label="`${currentGuideNode.gpu_type} · 空卡安全线 ${(currentGuideNode.vram_total_gb * VRAM_SAFE_FRACTION).toFixed(1)} GB`"
           />
           <span v-if="!currentGuideNode && !onlineNodes.length" class="text-nexus-muted">当前暂无在线显卡，部署前请先抢卡或纳管自有主机</span>
           <button
@@ -453,7 +447,7 @@ function refreshAll(): void {
             @click="onlyFitCurrentGpu = !onlyFitCurrentGpu"
           >
             <span aria-hidden="true"></span>
-            仅看当前卡可跑
+            仅看符合空卡容量
           </button>
           <button v-else type="button" class="nexus-btn-primary sm:ml-auto" @click="void router.push('/racer')">
             去多区域抢卡 <ArrowRight class="h-3.5 w-3.5" />
@@ -467,7 +461,7 @@ function refreshAll(): void {
         <span class="absolute inset-y-0 left-0 w-3/5 rounded-full bg-emerald-500"></span>
         <span class="absolute inset-y-0 left-[92%] w-0.5 bg-rose-500"></span>
       </span>
-      按配方预估显存筛选，红线为参考卡容量的 92%。部署时另计同卡占用。
+      按默认参数估算显存，红线为参考卡容量的 92%。部署时另计同卡占用。
     </p>
 
     <!-- 冷加载占位 -->
@@ -525,9 +519,9 @@ function refreshAll(): void {
         :key="rec.id"
         :recipe="rec"
         :category-label="CATEGORY_LABEL_MAP[rec.category] || rec.category"
-        :fit-level="getVramFit(rec.estimated_vram_gb).level"
-        :fit-tone="getVramFit(rec.estimated_vram_gb).tone"
-        :fit-label="getVramFit(rec.estimated_vram_gb).label"
+        :fit-level="getVramFit(defaultVramGb(rec)).level"
+        :fit-tone="getVramFit(defaultVramGb(rec)).tone"
+        :fit-label="getVramFit(defaultVramGb(rec)).label"
         :reference-vram-gb="currentGuideNode?.vram_total_gb || 0"
         :running-count="getRunningDepsForRecipe(rec).length"
         :starred="starredSet.has(rec.id)"

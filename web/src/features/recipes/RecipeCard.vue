@@ -12,6 +12,7 @@ import {
   extractRecipeCapabilityBadges,
   formatCompactQuantTag,
   isFlagshipRecipe,
+  defaultVramGb,
   isTranscriptionRecipe,
   splitRecipeTitle
 } from "./vramEstimate";
@@ -57,7 +58,7 @@ const displayCategoryLabel = computed(() => (isAsrRecipe.value ? "语音转写" 
 const vramPercent = computed<number | null>(() => {
   const refVram = Number(props.referenceVramGb) || 0;
   if (refVram <= 0) return null;
-  return Math.round((props.recipe.estimated_vram_gb / refVram) * 100);
+  return Math.round((defaultVramGb(props.recipe) / refVram) * 100);
 });
 
 const vramBarClass = computed(() => {
@@ -157,8 +158,8 @@ const vramBarClass = computed(() => {
 
     <div class="resource-estimate" :data-level="fitLevel" role="group" aria-label="资源预估">
       <dl class="specs num-tabular text-nexus-muted">
-        <div title="预计显存需求">
-          <dt>显存</dt><dd>{{ recipe.estimated_vram_gb }} GB</dd>
+        <div title="默认参数预估显存">
+          <dt>显存</dt><dd>{{ defaultVramGb(recipe) }} GB</dd>
         </div>
         <div title="预计磁盘占用">
           <dt>磁盘</dt><dd>{{ recipe.estimated_disk_gb }} GB</dd>
@@ -208,7 +209,7 @@ const vramBarClass = computed(() => {
       </button>
       <button
         v-if="fitLevel === 'blocked'"
-        type="button" title="预估显存需求超过参考卡安全线，按所需容量抢卡"
+        type="button" title="默认参数预估超过参考卡空卡安全线，按所需容量抢卡"
         class="nexus-btn-secondary flex-auto px-2 text-amber-800 dark:text-amber-300"
         @click="emit('race', recipe)"
       >

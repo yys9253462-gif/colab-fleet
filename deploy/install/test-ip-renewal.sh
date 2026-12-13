@@ -72,6 +72,7 @@ source <(sed -n '
 ip_settings >"$ip_unit"
 base_tools() { :; }
 ip_require_support() { :; }
+issue_ip_via_host_nginx() { return 1; }
 ip_webroot_allowed() { :; }
 access_hint() { :; }
 occupied() {
@@ -87,6 +88,7 @@ stat() {
 systemctl() {
   echo "$*" >>"$work/events"
   case $1 in
+    show) [[ $* == *MainPID* ]] && echo "$pid";;
     daemon-reload) :;;
     enable) [[ $* == *colab-fleet-ip-renew.timer* ]] || return 1
             touch "$work/enabled"
@@ -206,8 +208,22 @@ grep -q '^Persistent=true$' "$ip_renew_unit.timer"
 grep -Fxq "ExecStart=$app/install.sh --renew-ip-certificate" "$ip_renew_unit.service"
 assert_served self.pem self.pem
 echo '通过 首签失败保留自签入口和重试定时器'
+(
+  ip_listener_owned() { return 1; }
+  failure_case renew_ip_certificate
+  [[ $(wc -l <issues) == 1 ]] || { echo '未监听时仍然下单'; exit 1; }
+)
+echo '通过 端口不归面板时不消耗签发次数'
 scenario=short
-renew_ip_certificate
+(
+  eval "$(declare -f ip_cert_loaded | sed '1s/ip_cert_loaded/real_ip_cert_loaded/')"
+  ip_cert_loaded() {
+    if [[ ! -f transient ]]; then touch transient; return 1; fi
+    real_ip_cert_loaded
+  }
+  renew_ip_certificate
+  [[ -f transient ]]
+)
 cp "$ip_dir/cert.pem" short.pem
 assert_served short.pem "$ip_ca_bundle"
 echo '通过 自签切换为受测试根信任的证书，无需重启'

@@ -209,6 +209,8 @@ function buildClientConfigObject(authValue: string): Record<string, unknown> {
 
 const effectiveKey = computed(() => customApiKey.value.trim() || KEY_PLACEHOLDER);
 
+const displayKey = computed(() => ui.privacyMask && customApiKey.value.trim() ? "••••••••" : effectiveKey.value);
+const displayConfig = computed(() => JSON.stringify(buildClientConfigObject(displayKey.value), null, 2));
 const mcpConfigJson = computed(() =>
   JSON.stringify(buildClientConfigObject(effectiveKey.value), null, 2)
 );
@@ -353,7 +355,7 @@ const writeControlTools = computed(() => {
             <input
               v-model="customApiKey"
               aria-label="临时填入网关密钥"
-              type="text"
+              :type="ui.privacyMask ? 'password' : 'text'"
               autocomplete="off"
               spellcheck="false"
               placeholder="粘贴 sk-nexus-... 密钥自动替换下方占位符（留空保留占位）"
@@ -458,8 +460,8 @@ const writeControlTools = computed(() => {
           </div>
           <div class="space-y-0.5">
             <div class="text-nexus-muted">请求头（Headers）</div>
-            <div class="truncate font-mono text-nexus-text" :title="`Authorization: Bearer ${effectiveKey}`">
-              Authorization: Bearer {{ effectiveKey }}
+            <div class="truncate font-mono text-nexus-text" :title="`Authorization: Bearer ${displayKey}`">
+              Authorization: Bearer {{ displayKey }}
             </div>
           </div>
         </div>
@@ -481,7 +483,7 @@ const writeControlTools = computed(() => {
               占位符模式 · 可在上方填入密钥即时拼装
             </span>
           </div>
-          <pre tabindex="0" aria-label="MCP 客户端配置代码" class="max-h-72 overflow-auto p-4 font-mono text-[11px] leading-relaxed text-sky-200">{{ mcpConfigJson }}</pre>
+          <pre tabindex="0" aria-label="MCP 客户端配置代码" class="max-h-72 overflow-auto p-4 font-mono text-[11px] leading-relaxed text-sky-200">{{ displayConfig }}</pre>
         </div>
       </div>
     </section>

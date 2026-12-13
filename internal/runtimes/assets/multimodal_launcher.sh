@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 星穹算力台二代：平台级多模态（生图/音画视频/语音与音乐）隔离虚拟环境与防毒扩展补装启动脚本
 set -e
+set -f
 
 export NEXUS_MM_MODALITY="{{MODALITY}}"
 export NEXUS_MM_REPO="{{MODEL_ID}}"
@@ -47,6 +48,7 @@ chmod 700 "$SERVER_SCRIPT"
 cat <<'__NEXUS_MM_RUNNER__' > "$RUNNER_SCRIPT"
 #!/usr/bin/env bash
 set -e
+set -f
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE="1"
 export HF_HUB_DOWNLOAD_TIMEOUT="60"
@@ -62,6 +64,7 @@ fi
 NEXUS_ENV_ROOT="/opt/nexus-envs/${NEXUS_MM_ENV_PROFILE}"
 mkdir -p "/opt/nexus-envs" 2>/dev/null || NEXUS_ENV_ROOT="$HOME/.local/opt/nexus-envs/${NEXUS_MM_ENV_PROFILE}"
 mkdir -p "$(dirname "$NEXUS_ENV_ROOT")" 2>/dev/null || true
+NEXUS_SYS_PY="$(command -v python3)"
 NEXUS_MM_PY="python3"
 NEXUS_USE_ISOLATED_VENV="0"
 NEXUS_USE_SYS_SITE_PKGS="0"
@@ -149,10 +152,10 @@ __NEXUS_EXT_CHK__
   )
   if [ -n "${NEXUS_MISSING_EXT:-}" ] && [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] && [ -f "$NEXUS_ENV_ROOT/pyvenv.cfg" ]; then
     NEXUS_VENV_PY_MM=$("$NEXUS_MM_PY" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "")
-    NEXUS_SYS_PY_MM=$(python3 -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "")
-    NEXUS_SYS_TORCH_VER=$(python3 -c "import torch; print(torch.__version__)" 2>/dev/null || echo "")
+    NEXUS_SYS_PY_MM=$("$NEXUS_SYS_PY" -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>/dev/null || echo "")
+    NEXUS_SYS_TORCH_VER=$("$NEXUS_SYS_PY" -c "import torch; print(torch.__version__)" 2>/dev/null || echo "")
     if [ -n "$NEXUS_VENV_PY_MM" ] && [ "$NEXUS_VENV_PY_MM" = "$NEXUS_SYS_PY_MM" ] && [ -n "$NEXUS_TORCH_VER" ] && [ "$NEXUS_TORCH_VER" = "$NEXUS_SYS_TORCH_VER" ]; then
-      if python3 -c "import ${NEXUS_MISSING_EXT// /, }" >/dev/null 2>&1; then
+      if "$NEXUS_SYS_PY" -c "import ${NEXUS_MISSING_EXT// /, }" >/dev/null 2>&1; then
         "$NEXUS_MM_PY" - "$NEXUS_ENV_ROOT/pyvenv.cfg" <<'__NEXUS_FLIP_CFG__'
 import sys
 from pathlib import Path
@@ -262,11 +265,11 @@ elif cls_name and not hasattr(diffusers, cls_name):
 sys.exit(0)
 __NEXUS_DIFFUSERS_PREFLIGHT__
   if [ "$NEXUS_DF_RC" -eq 15 ]; then
-    echo "[星穹多模态] 正在隔离环境按需安装官方主干 diffusers（--no-deps 保护 torch）..."
+    echo "[星穹多模态] 正在隔离环境按需安装已固定修订版的官方 diffusers（--no-deps 保护 torch）..."
     if command -v uv >/dev/null 2>&1; then
-      uv pip install --python "$NEXUS_MM_PY" --no-deps -U "git+https://github.com/huggingface/diffusers.git" || "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git" || true
+      uv pip install --python "$NEXUS_MM_PY" --no-deps -U "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || true
     else
-      "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git" || true
+      "$NEXUS_MM_PY" -m pip install -q -U --no-deps "git+https://github.com/huggingface/diffusers.git@c09288269fc9aa6902686dc29c38ef6af77c8d65" || true
     fi
   fi
 fi

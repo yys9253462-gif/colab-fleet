@@ -157,7 +157,9 @@ func splitYAMLKeyValue(line string) (string, string, bool) {
 			inSingle = true
 		case ':':
 			// 键后冒号必须在行尾或紧跟空白（避免切裂 URL 或 IPv6）
-			if i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t' {
+			keyPart := strings.TrimSpace(line[:i])
+			quotedKey := len(keyPart) >= 2 && keyPart[0] == '"' && keyPart[len(keyPart)-1] == '"'
+			if quotedKey || i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t' {
 				key := unquoteYAMLScalar(strings.TrimSpace(line[:i]))
 				val := strings.TrimSpace(line[i+1:])
 				return key, val, true

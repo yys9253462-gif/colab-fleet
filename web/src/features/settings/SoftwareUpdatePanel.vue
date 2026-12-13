@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { useRoute } from "vue-router";
 import { ArrowUpCircle, CalendarClock, ChevronDown, ExternalLink, Monitor, RefreshCw, Tag } from "lucide-vue-next";
@@ -20,8 +20,16 @@ const route = useRoute();
 const section = ref<HTMLElement | null>(null);
 const confirmTag = ref("");
 const { query, status, activeInstall, verifyingRequest, checking, checkError, waiting, checkNow: requestCheck } = usePanelUpdates();
+function focusUpdate() {
+  void nextTick(() => {
+    if (route.hash !== "#software-updates") return;
+    section.value?.focus({ preventScroll: true });
+    section.value?.scrollIntoView({ block: "start" });
+  });
+}
+watch(() => route.hash, focusUpdate, { flush: "post" });
 onMounted(() => {
-  if (route.hash === "#software-updates") section.value?.focus();
+  focusUpdate();
   if (query.isStale.value && !query.isFetching.value && !checking.value) void query.refetch();
 });
 const install = useMutation({

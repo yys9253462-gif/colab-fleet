@@ -76,6 +76,14 @@ fresh_ip_defaults() {
     grep -Fq 'https://8.8.8.8:8443' output &&
     grep -q '操作 install.*域名 无' output && grep -q '安装官方 Colab CLI' output
 }
+multiple_interfaces() (
+  unset SSH_CONNECTION
+  mkdir -p "$work/interfaces"
+  printf '#!/bin/bash\necho "1: eth0 inet 10.2.3.4/24"\necho "2: eth1 inet 8.8.8.8/24"\n' > "$work/interfaces/ip"
+  chmod 700 "$work/interfaces/ip"
+  export PATH="$work/interfaces:/usr/bin:/bin"
+  plan $'1\nn\ny\n\n\n\n\n\n' && grep -Fq 'https://8.8.8.8:8443' output
+)
 retry_ip_inputs() {
   plan $'1\nn\ny\nbad/name\n127.0.0.1\n192.168.1.2\n8.8.8.8\n65536\n9443\nn\n18080\nn\n' &&
     grep -q '计划使用自签名证书' output &&
@@ -202,14 +210,29 @@ ip_validation_existing() (
     grep -q '验证方式：反代转发协作（临时监听 172.18.0.1:18080' output || exit 1
   echo 'invalid' >config/ip-validation
   if bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output 2>&1; then exit 1; fi
+  plan $'9\n1\n' && grep -q '验证方式：自动' output || exit 1
   rm -f config/ip-validation
   plan $'9\n\n' && grep -q '验证方式：自动' output
 )
 check readme_entry
+require_root_before_config() {
+  if ((EUID==0));then return; fi
+  ! bash ./menu.sh --renew-ip-certificate </dev/null >output 2>&1 && grep -q 'sudo' output
+}
+check require_root_before_config
+ip_manual_rejects_unsafe_roots() (
+  source <(sed -n '/^# IP_METHOD_BEGIN$/,/^# IP_METHOD_END$/p' "$src")
+  for root in /var/log/nginx /var/lib/site /srv/site/.well-known /srv/test/.git /bin /home /var/tmp/test; do
+    if ip_webroot_allowed "$root"; then echo "误接受 $root";exit 1;fi
+  done
+  ip_webroot_allowed /srv/web/public
+)
+check ip_manual_rejects_unsafe_roots
 check short_entry
 check fresh_https
 check fresh_private
 check fresh_ip_defaults
+check multiple_interfaces
 check retry_ip_inputs
 check retry_inputs
 check preset
@@ -227,7 +250,7 @@ check ip_validation_existing
 # 使用原菜单、操作分派、域名绑定函数，隔离 systemd、证书服务及管理员设置。
 mkdir -p test
 {
-  sed -e 's|^conf=.*|conf=$PWD/config|' -e '/^\[\[ \$EUID == 0 \]\]/,$d' menu.sh
+  sed -e 's|^conf=.*|conf=$PWD/config|' -e '/^if ((!dry && EUID != 0)); then$/,/^fi$/d' -e '/^\[\[ \$EUID == 0 \]\]/,$d' menu.sh
   sed -n '/^access_hint() {$/,/^}$/p; /^bind_domain() {$/,/^}$/p' menu.sh
   cat <<'MOCK'
 tmp=$PWD
@@ -239,7 +262,7 @@ health() { return 0; }
 require_managed() { :; }
 ensure_admin() { echo admin >>events; [[ $scenario != no-admin ]]; }
 enable_ip() { echo "ip $public_ip $public_port" >>events; }
-ip_hint() { echo "https://$public_ip:$public_port"; }
+ip_hint() { if [[ $scenario == bad-hint ]]; then die "验证不可用"; fi; echo "https://$public_ip:$public_port"; }
 proxy_transaction() { echo "proxy $1 $domain" >>events; }
 curl() {
   [[ $* == *"https://$domain/api/ready"* && $scenario != pending ]] || return 1
@@ -274,6 +297,9 @@ summary_ip() {
     grep -qx cli events &&
     sed -n '/CLI 日志的最后一行/,$p' output |grep -Fq 'https://8.8.8.8:8443'
 }
+summary_unready() {
+  run_install $'1\nn\ny\n8.8.8.8\n\nn\n\n\n' bad-hint && grep -Fq '管理菜单：colab-fleet' output && grep -q '选 9' output
+}
 pending_certificate() {
   run_install $'1\ny\npanel.example.test\n\n\n' pending &&
     grep -q '尚未验证 HTTPS' output && ! grep -q '面板访问地址.*https' output &&
@@ -293,6 +319,7 @@ cd test
 check summary_https
 check summary_private
 check summary_ip
+check summary_unready
 check pending_certificate
 check cli_interrupted
 check admin_required

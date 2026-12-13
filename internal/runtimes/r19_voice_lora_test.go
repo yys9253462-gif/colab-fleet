@@ -24,7 +24,7 @@ os.makedirs(os.path.join(root, "voice-aaaaaaaaaaaa")); open(os.path.join(root, "
 os.makedirs(os.path.join(root, "voice-bbbbbbbbbbbb")); open(os.path.join(root, "voice-bbbbbbbbbbbb", "lora_weights.safetensors"), "wb").write(b"x")
 scope = dict(HTTPException=HTTPException, Path=Path, Optional=__import__('typing').Optional, Any=object,
              _VOXCPM_LORA_READY=True, _VOXCPM_LORA_CURRENT="", VOICE_LORA_DIR=root)
-fns = [n for n in ast.parse(sys.stdin.read()).body if isinstance(n, ast.FunctionDef) and n.name == "_apply_voxcpm_lora"]
+fns = [n for n in ast.parse(sys.stdin.read()).body if isinstance(n, ast.FunctionDef) and n.name in ("_apply_voxcpm_lora", "_trained_dir")]
 exec(compile(ast.Module(body=fns, type_ignores=[]), "x.py", "exec"), scope)
 apply = scope["_apply_voxcpm_lora"]
 calls = []

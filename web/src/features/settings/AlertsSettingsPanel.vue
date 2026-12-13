@@ -25,6 +25,7 @@ const CHANNEL_LABELS: Record<string, string> = {
   generic: "通用回调",
   feishu: "飞书机器人",
   dingtalk: "钉钉机器人",
+  wecom: "企业微信",
   telegram: "Telegram 机器人",
   discord: "Discord 频道"
 };
@@ -431,7 +432,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
       :busy="updateWebhooksMutation.isPending.value"
     >
       <template #icon><span class="setting-mark alerts"><Bell aria-hidden="true" /></span></template>
-      <form class="notification-form space-y-3.5 text-xs" @submit.prevent="submitWebhookForm">
+      <form novalidate class="notification-form space-y-3.5 text-xs" @submit.prevent="submitWebhookForm">
         <label class="block space-y-1">
           <span class="font-medium text-nexus-muted">通道名称</span>
           <input
@@ -449,6 +450,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
             <option value="generic">通用 HTTP 回调（JSON）</option>
             <option value="feishu">飞书群机器人</option>
             <option value="dingtalk">钉钉群机器人</option>
+            <option value="wecom">企业微信群机器人</option>
             <option value="telegram">Telegram 机器人</option>
             <option value="discord">Discord 频道回调</option>
           </select>
@@ -477,7 +479,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
         </div>
 
         <div class="notification-actions flex flex-wrap justify-end gap-2 border-t border-nexus-border pt-3">
-          <button type="button" class="nexus-btn-secondary py-1.5" @click="webhookModalOpen = false">取消</button>
+          <button :disabled="updateWebhooksMutation.isPending.value" type="button" class="nexus-btn-secondary py-1.5" @click="webhookModalOpen = false">取消</button>
           <button type="submit" :disabled="updateWebhooksMutation.isPending.value || unresolvedTarget" class="nexus-btn-primary py-1.5">
             {{ updateWebhooksMutation.isPending.value ? "保存中..." : editingWebhookTarget ? "更新通道" : "保存通道" }}
           </button>

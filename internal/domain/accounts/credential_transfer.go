@@ -245,7 +245,7 @@ func readCLIProfileFiles(dir string) (map[string]string, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if cliTransferSkipped(rel) || !d.Type().IsRegular() {
+		if _, ok := safeTransferPath(rel); !ok || !d.Type().IsRegular() {
 			return nil
 		}
 		data, err := os.ReadFile(path)
@@ -268,7 +268,14 @@ func safeTransferPath(rel string) (string, bool) {
 		strings.Contains(clean, "/../") || filepath.IsAbs(rel) || strings.ContainsAny(rel, "\x00\\:") || cliTransferSkipped(clean) {
 		return "", false
 	}
-	return clean, true
+	if clean != rel {
+		return "", false
+	}
+	switch clean {
+	case "settings.json", ".config/colab-cli/settings.json", ".local/share/python_keyring/keyring_pass.cfg", "web-adc.json":
+		return clean, true
+	}
+	return "", false
 }
 
 // ExportCredentials 导出全部账号的迁移文件；passphrase 为空时导出明文。

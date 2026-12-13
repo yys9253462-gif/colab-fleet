@@ -35,7 +35,7 @@ func parseModelsYAML(src, filename string) ([]ModelSpec, error) {
 			continue
 		}
 		indent := countLeadingSpaces(raw)
-		if strings.ContainsRune(raw[:indent], '\t') {
+		if indent < len(raw) && raw[indent] == '\t' {
 			return nil, fmt.Errorf("%s:%d 不允许使用制表符缩进", filename, lineNo)
 		}
 

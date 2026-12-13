@@ -160,8 +160,11 @@ func (b *colabRuntimeBridge) FinishDriveMount(ctx context.Context, nodeID string
 		return ctx.Err()
 	case <-attempt.ready:
 	}
-	if attempt.err != nil || attempt.mount.AuthURL == "" {
+	if attempt.err != nil {
 		return attempt.err
+	}
+	if attempt.mount == nil || strings.TrimSpace(attempt.mount.AuthURL) == "" {
+		return errors.New("未获取云盘授权链接，请重新发起挂载")
 	}
 	err := attempt.mount.ContinueContext(ctx, 2*time.Minute)
 	if !errors.Is(err, colab.ErrDriveMountPending) && ctx.Err() == nil {

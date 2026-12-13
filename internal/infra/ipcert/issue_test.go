@@ -31,6 +31,27 @@ import (
 const testIP = "93.184.216.34" // 仅作证书标识，连接全部限定到本机回环。
 const testChallenge = "a1b2c3d4e5f6g7h8i9j0klmn"
 
+func TestIPCertSafeProblemCode(t *testing.T) {
+	for _, kind := range []string{"connection", "unauthorized", "rejectedIdentifier", "malformed", "caa"} {
+		msg := orderError("测试", &acme.Error{StatusCode: 400, ProblemType: "urn:ietf:params:acme:error:" + kind, Detail: "回执内容不能记录"}).Error()
+		if !strings.Contains(msg, kind) || strings.Contains(msg, "回执内容") {
+			t.Error("标准错误码应可见且不包含响应正文")
+		}
+	}
+}
+
+func TestIPCertRejectManualTemp(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux 续期隔离")
+	}
+	for _, root := range []string{"/tmp/website", "/var/tmp/website", "/var/lib/www", "/srv/site/.git"} {
+		_, err := IssueWithOptions(t.Context(), testIP, "", nil, Options{Method: "webroot", Webroot: root})
+		if err == nil || !strings.Contains(err.Error(), "目录") {
+			t.Errorf("手动网站目录未在签发前被拒绝 %s", root)
+		}
+	}
+}
+
 func testKey(t *testing.T) *ecdsa.PrivateKey {
 	t.Helper()
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

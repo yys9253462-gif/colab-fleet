@@ -77,7 +77,7 @@ func (s *Service) preflightExpiry(ctx context.Context, now time.Time) (float64, 
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT b.account_id, b.expires_at, SUM(b.remaining_cu)
 		FROM cu_batches b JOIN accounts ON accounts.id = b.account_id
-		WHERE b.remaining_cu > 0 AND accounts.status = 'active'
+		WHERE b.remaining_cu > 0 AND accounts.status IN ('active','cooldown')
 		  AND `+core.AccountBalanceReportedSQL+`
 		GROUP BY b.account_id, b.expires_at
 		ORDER BY b.account_id, b.expires_at`)

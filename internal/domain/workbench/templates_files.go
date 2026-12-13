@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path"
 	"sort"
 	"strings"
@@ -316,7 +317,7 @@ func (s *Service) ListFiles(ctx context.Context, nodeID, relPath string) (Remote
 root = os.path.realpath(base64.b64decode(%q).decode('utf-8'))
 rel = base64.b64decode(%q).decode('utf-8')
 target = os.path.realpath(os.path.join(root, rel)) if rel else root
-if target != root and not target.startswith(root + os.sep):
+if target != root and not target.startswith(root.rstrip(os.sep) + os.sep):
     raise SystemExit('PATH_ESCAPE')
 if not os.path.isdir(target):
     raise SystemExit('NOT_DIR')
@@ -386,7 +387,7 @@ func (s *Service) ReadFileContent(ctx context.Context, nodeID, relPath string) (
 root = os.path.realpath(base64.b64decode(%q).decode('utf-8'))
 rel = base64.b64decode(%q).decode('utf-8')
 target = os.path.realpath(os.path.join(root, rel))
-if not target.startswith(root + os.sep):
+if not target.startswith(root.rstrip(os.sep) + os.sep):
     raise SystemExit('PATH_ESCAPE')
 if not os.path.isfile(target):
     raise SystemExit('FILE_NOT_FOUND')
@@ -440,7 +441,24 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 			return RemoteFileMutationResult{}, fmt.Errorf("%w: 演练节点工作区条目数已达 %d 条上限，请先清理旧文件", ErrInvalidInput, MaxSimFilesPerNode)
 		}
 		now := core.UTCNowISO()
-		// 自动确保父目录存在。
+		if item := fs[rel]; item != nil && item.isDir {
+			return RemoteFileMutationResult{}, fmt.Errorf("%w: 目标是现有目录", ErrInvalidInput)
+		}
+		need := 0
+		if fs[rel] == nil {
+			need++
+		}
+		for dir := path.Dir(rel); dir != "." && dir != "" && dir != "/"; dir = path.Dir(dir) {
+			if item := fs[dir]; item == nil {
+				need++
+			} else if !item.isDir {
+				return RemoteFileMutationResult{}, fmt.Errorf("%w: 父路径已是文件", ErrInvalidInput)
+			}
+		}
+		if len(fs)+need > MaxSimFilesPerNode {
+			return RemoteFileMutationResult{}, fmt.Errorf("%w: 演练工作区条目超过上限", ErrInvalidInput)
+		}
+		// 校验完整条路径后再创建目录，避免失败时留下半成品。
 		for dir := path.Dir(rel); dir != "." && dir != "" && dir != "/"; dir = path.Dir(dir) {
 			if _, exists := fs[dir]; !exists {
 				if len(fs) >= MaxSimFilesPerNode {
@@ -461,10 +479,15 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 		return RemoteFileMutationResult{}, ErrExecutorUnavailable
 	}
 	payloadB64 := base64.StdEncoding.EncodeToString([]byte(rel))
-	contentB64 := base64.StdEncoding.EncodeToString([]byte(in.Content))
 	rootB64 := base64.StdEncoding.EncodeToString([]byte(remoteWorkspaceRoot(node)))
-	py := saveRemoteFileScript + fmt.Sprintf("\nsave_file(%q, %q, %q)\n", rootB64, payloadB64, contentB64)
-	out, execErr := s.executor.Exec(ctx, node, "python", py, 30*time.Second)
+	py := saveRemoteFileScript + fmt.Sprintf("\nsave_file(%q, %q, %d)\n", rootB64, payloadB64, len(in.Content))
+	stream, ok := s.executor.(interface {
+		ExecPythonInput(context.Context, NodeTarget, string, io.Reader, time.Duration) (ExecOutput, error)
+	})
+	if !ok {
+		return RemoteFileMutationResult{}, ErrExecutorUnavailable
+	}
+	out, execErr := stream.ExecPythonInput(ctx, node, py, strings.NewReader(in.Content), 120*time.Second)
 	if execErr != nil || out.ExitCode != 0 {
 		msg := strings.TrimSpace(out.Stderr)
 		if msg == "" && execErr != nil {
@@ -517,7 +540,7 @@ func (s *Service) MakeDir(ctx context.Context, nodeID, relPath string) (RemoteFi
 root = os.path.realpath(base64.b64decode(%q).decode('utf-8'))
 rel = base64.b64decode(%q).decode('utf-8')
 target = os.path.realpath(os.path.join(root, rel))
-if not target.startswith(root + os.sep):
+if not target.startswith(root.rstrip(os.sep) + os.sep):
     raise SystemExit('PATH_ESCAPE')
 os.makedirs(target, exist_ok=True)
 print('OK')
@@ -568,10 +591,10 @@ func (s *Service) DeletePath(ctx context.Context, nodeID, relPath string) (Remot
 root = os.path.realpath(base64.b64decode(%q).decode('utf-8'))
 rel = base64.b64decode(%q).decode('utf-8')
 raw_target = os.path.normpath(os.path.join(root, rel))
-if raw_target == root or not raw_target.startswith(root + os.sep):
+if raw_target == root or not raw_target.startswith(root.rstrip(os.sep) + os.sep):
     raise SystemExit('PATH_ESCAPE')
 parent_real = os.path.realpath(os.path.dirname(raw_target))
-if parent_real != root and not parent_real.startswith(root + os.sep):
+if parent_real != root and not parent_real.startswith(root.rstrip(os.sep) + os.sep):
     raise SystemExit('PATH_ESCAPE')
 safe_target = os.path.join(parent_real, os.path.basename(raw_target))
 if os.path.islink(safe_target):

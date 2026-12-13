@@ -88,11 +88,7 @@ func MountWS(r chi.Router, svc *Service, authSvc *auth.Service) {
 		// 终端是长连接：每条命令执行前复核管理员会话，登出、改密或会话过期后立即断开，不能只在升级时校验一次。
 		sessionValid := func(ctx context.Context) bool {
 			ok, vErr := authSvc.VerifySessionHash(ctx, sessionHash)
-			if vErr != nil {
-				// 数据库瞬时繁忙不等于会话失效：放行本条命令，下一条再复核。
-				return true
-			}
-			return ok
+			return vErr == nil && ok
 		}
 		serveTerminalLoop(req.Context(), conn, svc, node, sessionValid)
 	}
@@ -173,18 +169,46 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 		return
 	}
 
+	// 只有一个读取协程。执行中仍接收取消、断开和心跳，普通命令有界排队并按接收顺序返回。
+	incoming := make(chan []byte, 1)
+	go func() {
+		defer loopCancel()
+		for {
+			readCtx, cancel := context.WithTimeout(loopCtx, terminalIdleTimeout)
+			typ, data, err := conn.Read(readCtx)
+			cancel()
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			select {
+			case incoming <- data:
+			case <-loopCtx.Done():
+				return
+			}
+		}
+	}()
+	var pending [][]byte
 	for {
-		readCtx, cancel := context.WithTimeout(loopCtx, terminalIdleTimeout)
-		msgType, data, err := conn.Read(readCtx)
-		cancel()
-		if err != nil {
+		var data []byte
+		if len(pending) > 0 {
+			data, pending = pending[0], pending[1:]
+		} else {
+			select {
+			case data = <-incoming:
+			case <-loopCtx.Done():
+				return
+			}
+		}
+		if loopCtx.Err() != nil {
 			return
 		}
-		if msgType != websocket.MessageText {
+		cmd, lang, frameType := parseWSInput(data)
+		if frameType == "cancel" {
 			continue
 		}
-
-		cmd, lang, frameType := parseWSInput(data)
 		if frameType == "ping" {
 			if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
 				return
@@ -224,6 +248,7 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 		execCode := cmd
 		isPureCD := lang == "bash" && (cmd == "cd" || strings.HasPrefix(cmd, "cd ")) && !strings.ContainsAny(cmd, "\n;|&")
 		if isPureCD {
+			cmd = trimCDComment(cmd)
 			if cwd != "" {
 				// 记录的目录可能已被删除：回退到家目录再执行 cd，避免会话永久卡死在无效目录。
 				execCode = fmt.Sprintf("{ cd %s"+cwdFallbackSuffix+"%s && pwd", shellSingleQuote(cwd), cmd)
@@ -235,34 +260,87 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			execCode = fmt.Sprintf("cd %s"+cwdGuardSuffix+"%s", shellSingleQuote(cwd), cmd)
 		}
 
-		// 长耗时命令执行期间启用独立保活协程（由 writeMu 保护并发写），周期下发轻量保活帧防短超时反代中途掐断连接。
-		execDone := make(chan struct{})
-		var hbWG sync.WaitGroup
-		if hbInterval := terminalExecHeartbeatInterval; hbInterval > 0 {
-			hbWG.Add(1)
-			go func() {
-				defer hbWG.Done()
-				ticker := time.NewTicker(hbInterval)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-execDone:
-						return
-					case <-loopCtx.Done():
-						return
-					case <-ticker.C:
-						_ = sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID})
-					}
-				}
-			}()
+		var options struct {
+			Timeout int `json:"timeout_seconds"`
 		}
-
-		rec, execErr := svc.ExecCode(loopCtx, node.ID, ExecRequest{
-			Language: lang,
-			Code:     execCode,
-		})
-		close(execDone)
-		hbWG.Wait()
+		if strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+			_ = json.Unmarshal(data, &options)
+		}
+		if options.Timeout < 0 || options.Timeout > MaxExecTimeoutSec {
+			if sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "执行时限须为 1 至 600 秒"}) != nil {
+				return
+			}
+			continue
+		}
+		// 一条命令对应一个取消上下文，收到回执后才调度下一条。
+		type result struct {
+			rec ExecutionRecord
+			err error
+		}
+		finished := make(chan result, 1)
+		runCtx, stop := context.WithCancel(loopCtx)
+		go func(req ExecRequest) {
+			rec, err := svc.ExecCode(runCtx, node.ID, req)
+			finished <- result{rec, err}
+		}(ExecRequest{Language: lang, Code: execCode, TimeoutSeconds: options.Timeout})
+		var rec ExecutionRecord
+		var execErr error
+		interval := terminalExecHeartbeatInterval
+		if interval <= 0 {
+			interval = 15 * time.Second
+		}
+		ticker := time.NewTicker(interval)
+		cancelled := false
+	executing:
+		for {
+			select {
+			case <-loopCtx.Done():
+				stop()
+				ticker.Stop()
+				return
+			case <-ticker.C:
+				if sessionValid != nil && !sessionValid(loopCtx) {
+					stop()
+					ticker.Stop()
+					_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "无法确认管理员会话，命令已停止"})
+					return
+				}
+				if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
+					stop()
+					ticker.Stop()
+					return
+				}
+			case msg := <-incoming:
+				_, _, kind := parseWSInput(msg)
+				switch kind {
+				case "cancel":
+					cancelled = true
+					stop()
+				case "ping":
+					if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
+						stop()
+						ticker.Stop()
+						return
+					}
+				default:
+					if len(pending) >= 8 {
+						stop()
+						ticker.Stop()
+						_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "等待命令过多，终端已断开"})
+						return
+					}
+					pending = append(pending, msg)
+				}
+			case result := <-finished:
+				rec, execErr = result.rec, result.err
+				stop()
+				ticker.Stop()
+				if cancelled && errors.Is(execErr, context.Canceled) {
+					execErr = errors.New("本次命令已取消")
+				}
+				break executing
+			}
+		}
 		if execErr != nil {
 			if sendFrame(wsServerFrame{
 				Type:    "error",
@@ -291,6 +369,31 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			return
 		}
 	}
+}
+
+func trimCDComment(cmd string) string {
+	var quote byte
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if ch == '\\' && quote != '\'' {
+			i++
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			continue
+		}
+		if ch == '#' && i > 0 && (cmd[i-1] == ' ' || cmd[i-1] == '\t') {
+			return strings.TrimSpace(cmd[:i])
+		}
+	}
+	return cmd
 }
 
 func shellSingleQuote(s string) string {

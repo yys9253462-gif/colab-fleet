@@ -1,10 +1,17 @@
 <script setup lang="ts">
+import { ref } from "vue";
+import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import VpsReverseProxyBuilder from "@/features/onboarding/VpsReverseProxyBuilder.vue";
 import { LockKeyhole, Trash2 } from "lucide-vue-next";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
 
-const { query, proxyInput, clearProxy } = useSettingsDraft();
+const { query, proxyInput, clearProxy, busy } = useSettingsDraft();
+const confirmClear = ref(false);
+function clearDefault() {
+  if (busy.value) return;
+  clearProxy.mutate(undefined, { onSuccess: () => { confirmClear.value = false; } });
+}
 </script>
 
 <template>
@@ -17,7 +24,7 @@ const { query, proxyInput, clearProxy } = useSettingsDraft();
             v-if="query.data.value?.has_default_proxy"
             type="button"
             class="proxy-clear"
-            @click="clearProxy.mutate()"
+            :disabled="busy" @click="confirmClear = true"
           >
             <Trash2 aria-hidden="true" />清空已存代理
           </button>
@@ -37,6 +44,9 @@ const { query, proxyInput, clearProxy } = useSettingsDraft();
         </div>
       </div>
     </SettingsDraftForm>
+    <ConfirmActionModal v-model:open="confirmClear" title="清空默认出口代理"
+      description="清空后，依赖默认代理的账号会改用直连。确定继续吗？"
+      confirm-label="确认清空" :loading="clearProxy.isPending.value" @confirm="clearDefault" />
     <VpsReverseProxyBuilder />
   </div>
 </template>

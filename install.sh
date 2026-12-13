@@ -89,9 +89,13 @@ while (($#)); do
   esac; shift
 done
 
-managed() { [[ -f $conf/managed && $(cat "$conf/managed") == "$marker" ]]; }
+if ((!dry && EUID != 0)); then
+  if [[ $action == purge && ! -t 0 ]]; then die '彻底卸载需要在交互终端预览并确认。'; fi
+  die '请用 root 身份运行，例如 sudo colab-fleet 或 sudo bash install.sh'
+fi
+managed() { [[ -f $conf/managed && -r $conf/managed && $(cat "$conf/managed") == "$marker" ]]; }
 require_managed() { managed || die '没有找到由本安装器管理的实例'; }
-saved() { if [[ -f $conf/"$1" ]]; then cat "$conf/$1"; fi; }
+saved() { if [[ -f $conf/"$1" && -r $conf/"$1" ]]; then cat "$conf/$1"; fi; }
 save() { printf '%s\n' "$2" > "$conf/$1.new"; mv -fT "$conf/$1.new" "$conf/$1"; }
 ask() { local answer; printf '%s [%s]：' "$1" "$2" >&2; IFS= read -r answer || die '已取消输入'; printf '%s\n' "${answer:-$2}"; }
 
@@ -147,8 +151,11 @@ ip_webroot_allowed() {
   [[ $path == /* && $path != / && $path != *[[:cntrl:]]* && $path != *//* &&
      $path/ != */../* && $path/ != */./* ]] || return 1
   case "$path/" in
-    /tmp/*|/var/tmp/*|/run/*|/var/run/*|/etc/*|/root/*|/dev/*|/proc/*|/sys/*|/boot/*|/var/lib/docker/*) return 1;;
+    /tmp/*|/var/tmp/*|/run/*|/var/run/*|/etc/*|/root/*|/dev/*|/proc/*|/sys/*|/boot/*|/var/lib/*|/var/log/*|/var/backups/*|/var/cache/*|/var/spool/*) return 1;;
+    /bin/*|/sbin/*|/lib/*|/lib64/*|/opt/colab-nexus-v2/*|/usr/bin/*|/usr/lib/*|/usr/sbin/*|/usr/local/bin/*|/usr/local/sbin/*) return 1;;
+    */.ssh/*|*/.gnupg/*|*/.git/*|*/.well-known/*|*\\*) return 1;;
   esac
+  case ${path%/} in /home|/usr|/var|/opt) return 1;; esac
 }
 ip_relay_listen_allowed() {
   local raw=$1 host port a b c d
@@ -241,7 +248,12 @@ show_ip_relay_guide() {
 }
 ask_ip_method() {
   local choice default path listen_addr suggested
-  read_ip_validation
+  # 只允许管理员在菜单里显式修复损坏的策略，定时续期仍须严格拒绝异常配置。
+  if (read_ip_validation) 2>/dev/null; then read_ip_validation
+  else
+    say '原验证方式无法读取，请重新选择。取消会保留原设置。'
+    ip_validation=auto ip_webroot='' ip_relay_listen=''
+  fi
   case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; reuse) default=5;; relay) default=6;; caddy) default=1;; esac
   show_ip_ports
   say '  [1] 自动（推荐：空闲 80/443 → 复用网站 → Caddy/Nginx 零停机协作）'
@@ -281,8 +293,17 @@ ask_ip() {
   local address='' value
   read -r _ _ address _ <<<"${SSH_CONNECTION:-}"
   if ! public_ipv4 "$address"; then
-    address=$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1{split($4,p,"/"); print p[1]}' || true)
-    if ! public_ipv4 "$address"; then address=''; fi
+    address=''
+    local candidate
+    while IFS= read -r candidate; do
+      public_ipv4 "$candidate" || continue
+      if [[ -n $address && $address != "$candidate" ]]; then
+        say '检测到多个公网 IPv4，请填写本次要绑定的地址。'
+        address=''
+        break
+      fi
+      address=$candidate
+    done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,p,"/"); print p[1]}' || true)
   fi
   say '请核对云厂商控制台的公网 IPv4，支持直接为 IP 申请 HTTPS 证书。'
   while :; do
@@ -316,7 +337,7 @@ retained_marker=/var/lib/colab-nexus-v2-retained
 retained_mode=/var/lib/colab-nexus-v2-retained-mode
 purge_state=$retained_marker.purging
 retained=0
-if ! managed && [[ -d $data && -f $retained_marker && $(cat "$retained_marker") == "$marker" ]]; then retained=1; fi
+if ! managed && [[ -d $data && -f $retained_marker && -r $retained_marker && $(cat "$retained_marker") == "$marker" ]]; then retained=1; fi
 
 accent='' good='' muted='' warning='' danger='' reset=''
 if [[ -t 1 && ${TERM:-dumb} != dumb && ! ${NO_COLOR+x} && ( $action == menu || $action == purge ) ]]; then
@@ -617,7 +638,7 @@ PY
     say "首选端口 ${preferred/auto/8765} 已被占用或预留，已自动选择 127.0.0.1:$port。"
   fi
 }
-https_get() { curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 300 --retry 2 --retry-connrefused "$@"; }
+https_get() { curl -q --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 300 --retry 2 --retry-connrefused "$@"; }
 
 latest_release_tag() {
   local source=$1 status redirect location path slug value
@@ -780,9 +801,9 @@ health() {
   # 使用服务用户查询，兼容没有跨 UID 进程检查权限的容器。
   runuser -u "$user" -- ss -H -lntp "sport = :$port" |
     awk -v addr="127.0.0.1:$port" -v owner="pid=$pid," '$4==addr && index($0,owner){ok=1} END{exit !ok}' || return 1
-  curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/health" |
+  curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/health" |
     python3 -c 'import json,sys; h=json.load(sys.stdin); norm=lambda v: v[1:] if v.startswith("v") else v; sys.exit(h["status"]!="ok" or (sys.argv[1]!="" and norm(h["version"])!=norm(sys.argv[1])))' "$1" &&
-    curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/ready" >/dev/null
+    curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/ready" >/dev/null
 }
 wait_health() {
   local attempt; for attempt in {1..30}; do
@@ -801,16 +822,28 @@ access_hint() {
   printf '若电脑提示本地端口已占用，可将 -L 后第一个 %s 换成其他空闲端口，浏览器也打开新端口。\n' "$port"
 }
 ensure_admin() {
-  python3 - "$port" <<'PY'
-import getpass, json, sys, urllib.request
+  python3 -I - "$port" "$data/nexus_v2.db" <<'PY'
+import getpass, json, pathlib, sqlite3, sys, urllib.request
+from contextlib import closing
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 base = "http://127.0.0.1:" + sys.argv[1] + "/api/auth/"
 def initialized():
     with opener.open(base + "status", timeout=5) as response:
         status = json.load(response)
-        if status.get("using_default_password"):
+        if status.get("initialized") is not True:
+            return False
+        # 匿名状态不会披露默认口令标志，只读核对安装器管理的本机库。
+        path = pathlib.Path(sys.argv[2])
+        if path.is_symlink() or not path.is_file():
+            sys.exit("无法核实本机管理员初始化状态，已停止开放公网。")
+        try:
+            with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+                state = db.execute("SELECT using_default_password FROM admin_auth WHERE id=1").fetchone()
+        except sqlite3.Error:
+            sys.exit("无法读取本机管理员初始化状态，已停止开放公网。")
+        if state != (0,) or status.get("using_default_password"):
             sys.exit("请通过 SSH 转发登录并更改默认口令，再开放公网入口。")
-        return status["initialized"] is True
+        return True
 if initialized():
     sys.exit(0)
 try:
@@ -943,6 +976,13 @@ ip_cert_trusted() {
   [[ $(grep -c '^-----BEGIN CERTIFICATE-----' "$1") -ge 2 ]] || return 1
   openssl verify -purpose sslserver -verify_ip "$public_ip" -CAfile "$ip_ca_bundle" -untrusted "$1" "$1" >/dev/null 2>&1
 }
+ip_listener_owned() {
+  local owner_pid rows
+  owner_pid=$(systemctl show -p MainPID --value "$service") || return 1
+  [[ $owner_pid =~ ^[1-9][0-9]*$ ]] || return 1
+  rows=$(ss -4H -lntp "sport = :$public_port") || return 1
+  [[ $rows == *"pid=$owner_pid,"* ]]
+}
 ip_cert_loaded() {
   # 比较握手叶证书，避免同一个 CA 下旧证书也能通过信任链检查而误报已更新。
   python3 -I - "$public_port" "$public_ip" "$ip_dir/cert.pem" "$ip_ca_bundle" <<'PY'
@@ -1021,6 +1061,14 @@ NGINX
   ip_nginx_cleanup
   return "$rc"
 }
+wait_ip_certificate() {
+  local delay
+  for delay in 0 0.3 0.7 2 3; do
+    if [[ $delay != 0 ]]; then sleep "$delay"; fi
+    if ip_cert_loaded; then return 0; fi
+  done
+  return 1
+}
 issue_ip_certificate() {
   local args=(--validation "$ip_validation")
   if [[ $ip_validation == webroot ]]; then args+=(--webroot "$ip_webroot"); fi
@@ -1056,9 +1104,7 @@ renew_ip_certificate() {
   fi
   # 下单前先核验面板主服务在线且监听公网端口，避免异常停服时定时续期每 6 小时白耗 Let's Encrypt 额度。
   systemctl is-active --quiet "$service" || die "面板服务 $service 未运行，已取消本次证书申请以保护上游额度。"
-  if command -v ss >/dev/null 2>&1 && [[ -z $(ss -H -lnt "sport = :$public_port" 2>/dev/null) ]]; then
-    die "面板未监听公网端口 $public_port，已取消本次证书申请以保护上游额度。请先检查服务日志。"
-  fi
+  ip_listener_owned || die "面板进程未监听公网 HTTPS 端口 $public_port，未提交证书申请。请检查面板服务和端口归属。"
   say "正在为 $public_ip 申请 Let's Encrypt 正式证书，现有服务不会被停止。"
   if ! issue_ip_certificate "$tmp/issued.pem"; then
     case $ip_validation in
@@ -1074,12 +1120,7 @@ renew_ip_certificate() {
   ip_cert_trusted "$tmp/issued.pem" || die '新证书未通过系统信任链或 IP 校验，保留原证书。'
   cp -- "$ip_dir/cert.pem" "$tmp/previous.pem"
   replace_ip_certificate "$tmp/issued.pem" || die '无法写入新证书，保留原证书。'
-  local loaded=0 attempt
-  for attempt in 1 2 3 4 5; do
-    if ip_cert_loaded; then loaded=1; break; fi
-    sleep 0.3
-  done
-  if ((!loaded)); then
+  if ! wait_ip_certificate; then
     replace_ip_certificate "$tmp/previous.pem" || die '新证书未生效，自动恢复失败，请检查证书目录和磁盘空间。'
     die '新证书未通过面板握手验证，已恢复原证书。'
   fi
@@ -1127,17 +1168,18 @@ ip_ready() {
     python3 -I -c 'import json,sys; sys.exit(json.load(sys.stdin).get("ready") is not True)'
 }
 ip_upgrade_ready() {
-  if ip_ready; then return 0; fi
-  # 带有自动续期标记且磁盘证书已过期时，面板会保留监听并在握手层拒连待续期；
-  # 升级不应因此死锁回滚，核验公网端口已处于监听态后放行并提示立刻选 9 续期。
-  if [[ -f $ip_dir/auto-renew && -f $ip_dir/cert.pem ]] &&
-      ! openssl x509 -in "$ip_dir/cert.pem" -noout -checkend 0 >/dev/null 2>&1 &&
-      read_ip_settings && command -v ss >/dev/null 2>&1 &&
-      [[ -n $(ss -H -lnt "sport = :$public_port" 2>/dev/null) ]]; then
-    say "提示：公网 IP 证书当前已过期（端口 $public_port 已就绪待换证），升级已放行，请随后在菜单选 9 完成续期。"
+  # 只豁免已经过期且已有自动续期记录的证书。主进程必须在本机就绪并持有原端口。
+  # 证书损坏、登记的 IP 不符、未到生效期或有效证书握手失败仍回滚。
+  read_ip_settings || return 1
+  if [[ -f $ip_dir/auto-renew && ! -L $ip_dir/auto-renew && $(<"$ip_dir/auto-renew") == "$public_ip" &&
+        -f $ip_dir/cert.pem && ! -L $ip_dir/cert.pem ]] &&
+     openssl x509 -in "$ip_dir/cert.pem" -noout -ext subjectAltName 2>/dev/null | grep -Fxq "    IP Address:$public_ip" &&
+     ! openssl x509 -in "$ip_dir/cert.pem" -noout -checkend 0 >/dev/null 2>&1; then
+    ip_listener_owned || return 1
+    say '公网 IP 证书已过期，面板仍在监听。请立即选 9 重新签发，成功前请用 SSH 转发访问。'
     return 0
   fi
-  return 1
+  ip_ready
 }
 ip_hint() {
   read_ip_settings || die '无法读取公网 IP 设置。'
@@ -1416,6 +1458,7 @@ nginx_tls_site() {
         proxy_set_header X-Forwarded-Host \$host;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$colab_fleet_connection;
         proxy_request_buffering off;
@@ -1564,7 +1607,7 @@ nginx_transaction() {
     printf '%s' "${challenge##*/}" > "$challenge"; chmod 0644 "$challenge"
     local receipt
     for attempt in {1..20}; do
-      receipt=$(curl --noproxy '*' -fsS --max-time 2 -H "Host: $domain" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
+      receipt=$(curl -q --noproxy '*' -fsS --max-time 2 -H "Host: $domain" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
       if [[ $receipt == "${challenge##*/}" ]]; then break; fi
       sleep .2
     done
@@ -1584,7 +1627,7 @@ nginx_transaction() {
     rm -f -- "$nginx_challenge"
     install -m 0644 "$tmp/nginx.next" "$nginx_site"
     nginx_reload || die 'HTTPS 站点重载失败。请核对 sudo nginx -t 与 sudo journalctl -u nginx 后重试'
-    curl --noproxy '*' -fsS --retry 4 --retry-all-errors --max-time 4 --resolve "$domain:443:127.0.0.1" "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
+    curl -q --noproxy '*' -fsS --retry 4 --retry-all-errors --max-time 4 --resolve "$domain:443:127.0.0.1" "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
       python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json" ||
       die 'HTTPS 证书或面板就绪检查失败。请核对证书链、面板监听端口及 sudo journalctl -u nginx，正在恢复原站点'
     save nginx-site "$nginx_site"; save nginx-sha "$(sha256sum "$nginx_site" | cut -d' ' -f1)"
@@ -1639,7 +1682,7 @@ PY
   # 检查磁盘配置和正在运行的配置一致；API 管理、未保存的配置留给管理员处理。
   caddy adapt --config "$caddyfile" --adapter caddyfile > "$tmp/base.json"
   if ((previously_active)); then
-    curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:2019/config/ -o "$tmp/running.json" ||
+    curl -q --noproxy '*' -fsS --max-time 3 http://127.0.0.1:2019/config/ -o "$tmp/running.json" ||
       die '不能核对 Caddy 当前配置，请在现有反代手工添加站点'
     python3 - "$tmp/base.json" "$tmp/running.json" <<'PY'
 import json,sys
@@ -1669,7 +1712,7 @@ PY
     awk -v line="$include" '$0!=line' "$caddyfile" > "$tmp/Caddyfile.next"
     cat "$tmp/Caddyfile.next" > "$caddyfile"; rm -f "$site"
   else
-    printf '# %s\n%s {\n\treverse_proxy 127.0.0.1:%s\n}\n' "$marker" "$domain" "$port" > "$tmp/site.next"
+    printf '# %s\n%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\theader_up -X-Real-IP\n\t}\n}\n' "$marker" "$domain" "$port" > "$tmp/site.next"
     install -m 0644 "$tmp/site.next" "$site"
     if ! grep -Fxq "$include" "$caddyfile"; then printf '\n%s\n' "$include" >> "$caddyfile"; fi
   fi
@@ -1685,7 +1728,7 @@ bind_domain() {
   ensure_admin || { access_hint; die '公网入口尚未启用'; }
   proxy_transaction add
   if [[ -f $conf/nginx-site ]]; then https_verified=1; return; fi
-  if curl --noproxy '*' -fsS --resolve "$domain:443:127.0.0.1" --retry 3 --retry-all-errors --max-time 5 \
+  if curl -q --noproxy '*' -fsS --resolve "$domain:443:127.0.0.1" --retry 3 --retry-all-errors --max-time 5 \
       "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
       python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json"; then
     https_verified=1
@@ -1716,6 +1759,12 @@ Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
 ExecStart=$app/colab-nexus serve
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
@@ -1777,6 +1826,10 @@ db=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=5)
 busy=db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
 if busy:
     sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
+if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
+    "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading') LIMIT 1"
+).fetchone():
+    sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
 if sys.argv[2]:
     with sqlite3.connect(sys.argv[2]) as dest:
         db.backup(dest)
@@ -1808,7 +1861,7 @@ upgrade() {
   if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$target_menu"; then
     die '目标版本的维护菜单不支持面板更新，请通过终端升级。'
   fi
-  if [[ -f $conf/nginx-site ]] && ! bash "$target_menu" --help | grep -F -- '--reload-certificate' >/dev/null; then
+  if [[ -f $conf/nginx-site ]] && ! grep -Fq -- '--reload-certificate' "$target_menu"; then
     die "目标版本 $tag 的维护菜单无法处理现有 Nginx 续签钩子。请保留当前版本，或选择支持 --reload-certificate 的发行版。"
   fi
   if ((verified_installed)) || { cmp -s "$tmp/binary" "$app/colab-nexus" && cmp -s "$tmp/install.sh" "$app/install.sh" && health "$tag"; }; then
@@ -2195,7 +2248,7 @@ case "$action" in
       if ((https_verified)); then
         say "面板访问地址：https://$domain"
       elif [[ -n $public_ip || -f $conf/ip-https ]]; then
-        ip_hint
+        (ip_hint) || say '公网入口尚未通过核对，请选 9 检查证书。'
       elif [[ -z $domain && -n $(saved domain) ]]; then
         say "已配置域名：https://$(saved domain)"
       else
@@ -2217,14 +2270,14 @@ case "$action" in
   enable-panel-updates) enable_panel_updates; say '面板更新服务已启用。';;
   process-panel-update) process_panel_update;;
   finish-panel-update)
-    if [[ ${SERVICE_RESULT:-success} != success && -d $update_state && -e $update_run/inbox/request ]]; then
+    if [[ ${SERVICE_RESULT:-success} != success && -d $update_state && ( -e $update_run/inbox/request || -L $update_run/inbox/request ) ]]; then
       update_result failed "$(read_update_request || true)" '更新进程已中断。请检查服务状态及更新日志后重试。'
       consume_update_request
     fi;;
   reload-certificate) reload_certificate;;
   status) require_managed; say "版本 $(saved tag)，回环端口 $port，初装模式 $mode，域名 $(saved domain)"
           systemctl is-active "$service" && health "$(saved tag)" || service_not_ready; say '本地服务就绪。'
-          if [[ -f $conf/ip-https ]]; then ip_hint; fi
+          if [[ -f $conf/ip-https ]]; then (ip_hint) || say '公网入口尚未通过核对，请选 9 检查证书。'; fi
           if ((interactive)); then
             if [[ -n $(saved domain) ]]; then say "已配置域名：https://$(saved domain)"
             elif [[ ! -f $conf/ip-https ]]; then access_hint; fi

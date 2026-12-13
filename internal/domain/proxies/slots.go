@@ -194,7 +194,7 @@ func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDiale
 		name, protocol, rc, rLabel, rFlag, cfgEnc string
 		lat                                       sql.NullInt64
 	)
-	err := s.store.SQL.QueryRowContext(ctx, `
+	err := s.store.Reader().QueryRowContext(ctx, `
 		SELECT n.name, n.protocol, n.region_code, n.region_label, n.region_flag, n.config_encrypted, n.latency_ms
 		FROM proxy_nodes n
 		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id
@@ -220,7 +220,7 @@ func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDiale
 		v := int(lat.Int64)
 		latPtr = &v
 	}
-	return s.trackDialer(&RegionDialer{
+	return s.trackCurrentDialer(ctx, &RegionDialer{
 		Dialer:      dialer,
 		DialContext: dialer.DialContext,
 		NodeID:      cleanID,
@@ -231,5 +231,5 @@ func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDiale
 		RegionFlag:  rFlag,
 		LatencyMs:   latPtr,
 		IsDirect:    false,
-	}), nil
+	}, cfgEnc)
 }

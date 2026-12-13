@@ -9,7 +9,7 @@ import PoolNodeEditor from "./PoolNodeEditor.vue";
 import GpuIllustration from "./GpuIllustration.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCuRate, formatDuration, formatShortTime, maskSensitive } from "@/shared/utils/format";
+import { formatCuRate, formatDuration, formatShortTime, maskAccountAlias, maskSensitive } from "@/shared/utils/format";
 import { cloudNodeExpiryAt, displayNodeStart, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
 import { isDiscoveredCloud, remoteNodeSummary } from "./remoteNode";
 import NodeSnapshot from "./NodeSnapshot.vue";
@@ -83,7 +83,7 @@ const emit = defineEmits<{
   (e: "heartbeat", node: PoolNodeOut): void;
   (e: "batch-heartbeat", nodes: PoolNodeOut[]): void;
   (e: "view-deployments", node: PoolNodeOut): void;
-  (e: "update-meta", payload: { nodeId: string; name: string; note: string }): void;
+  (e: "update-meta", payload: { nodeId: string; name: string; note: string }, done: () => void): void;
   (e: "toggle-keep-alive", node: PoolNodeOut): void;
   (e: "request-start", node: PoolNodeOut): void;
   (e: "request-stop", node: PoolNodeOut): void;
@@ -124,6 +124,11 @@ const sourceFilter = ref<"all" | "colab" | "ssh">("all");
 const stateFilter = ref<"all" | "online" | "attention">("all");
 
 const editingNode = ref<PoolNodeOut | null>(null);
+function saveMeta(payload: { nodeId: string; name: string; note: string }) {
+  emit("update-meta", payload, () => {
+    if (editingNode.value?.id === payload.nodeId) editingNode.value = null;
+  });
+}
 const search = ref("");
 const hasFilters = computed(() =>
   Boolean(search.value.trim() || props.accountFilterId) || sourceFilter.value !== "all" || stateFilter.value !== "all"
@@ -299,7 +304,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
         <header class="gpu-header">
           <GpuIllustration class="gpu-symbol" :source="node.source_type" :inactive="node.status === 'stopped'" />
           <div class="gpu-title">
-            <h3>{{ node.name }}</h3>
+            <h3>{{ maskAccountAlias(node.name, ui.privacyMask) }}</h3>
             <StatusBadge :label="nodeStatusMeta(node).label" :tone="nodeStatusMeta(node).tone"
               :pulse="nodeStatusMeta(node).pulse" dot size="xs" />
           </div>
@@ -508,7 +513,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
     </div>
 
     <PoolNodeEditor v-if="editingNode" :node="editingNode" :saving="updatingMeta"
-      @close="editingNode = null" @save="emit('update-meta', $event)" />
+      @close="editingNode = null" @save="saveMeta" />
   </section>
 </template>
 

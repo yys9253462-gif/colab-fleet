@@ -105,6 +105,10 @@ async function runCheck(): Promise<void> {
         apiFetch<{ total?: number; items?: Array<{ status: string }> }>("/api/pool/nodes").catch(() => null),
         apiFetch<{ items?: Array<{ is_locked?: boolean; failed_attempts?: number }> }>("/api/auth/lockouts").catch(() => null)
       ]);
+      if (!health && !accs && !nodes && !lockouts) {
+        report.value = null;
+        return;
+      }
       const checks: PreflightCheckItem[] = [];
       let score = 40;
       const healthOk = health?.status === "ok" || health?.status === "healthy";
@@ -143,11 +147,11 @@ async function runCheck(): Promise<void> {
       checks.push({
         key: "auth_security",
         label: "登录防爆破与访问安全",
-        status: lockedCount === 0 ? "pass" : "warn",
-        detail: lockedCount === 0 ? "近期无异常防爆破锁定来源" : `当前拦截 ${lockedCount} 个异常来源`,
+        status: lockouts && lockedCount === 0 ? "pass" : "warn",
+        detail: !lockouts ? "无法读取登录锁定记录" : lockedCount === 0 ? "近期无异常防爆破锁定来源" : `当前拦截 ${lockedCount} 个异常来源`,
         action_route: "/settings"
       });
-      if (lockedCount === 0) score += 10;
+      if (lockouts && lockedCount === 0) score += 10;
 
       report.value = {
         ready_score: Math.min(100, score),
@@ -274,7 +278,7 @@ function navigateFix(route?: string): void {
 
           <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
             <div class="rounded-xl border border-nexus-border bg-nexus-surface px-2.5 py-2">
-              <div class="text-[10px] text-nexus-muted">90 天临期</div>
+              <div class="text-[10px] text-nexus-muted">14 天临期</div>
               <div class="mt-0.5 font-mono text-xs font-semibold num-tabular" :class="report.expiring_soon_cu > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-nexus-text'">
                 {{ report.expiring_soon_cu.toFixed(1) }} 单元
               </div>
@@ -371,7 +375,7 @@ function navigateFix(route?: string): void {
 
     <div v-else class="flex items-center gap-2 py-8 text-xs text-nexus-muted">
       <ShieldAlert class="h-4 w-4 text-amber-500" />
-      暂未获取到体检结果，请点击下方重新体检。
+      体检服务暂不可达，请检查网络连接后重试。
     </div>
 
     <template #footer>

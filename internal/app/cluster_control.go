@@ -9,12 +9,29 @@ import (
 
 // wireClusterControl 挂载跨副本控制广播，包括配置与配方目录失效、熔断复位、隧道失效及抢卡取消。
 func (a *Application) wireClusterControl() {
+	invalidateNode := func(nodeID string) {
+		if a.bridge != nil {
+			a.bridge.routeCache.dropNode(nodeID)
+		}
+		if a.Tunnels != nil {
+			a.Tunnels.InvalidateNode(nodeID)
+		}
+		a.publishClusterControl(bus.ControlInvalidateNodeTunnel, nodeID)
+	}
 	if a.Pool != nil {
-		a.Pool.SetOnNodeInvalidated(func(nodeID string) {
-			if a.Tunnels != nil {
-				a.Tunnels.InvalidateNode(nodeID)
+		a.Pool.SetOnNodeInvalidated(invalidateNode)
+	}
+	if a.Accounts != nil {
+		a.Accounts.SetOnNodeInvalidated(invalidateNode)
+		a.Accounts.SetOnAccountMutated(func(id string) {
+			a.invalidateAccountCache(id)
+			a.publishClusterControl(bus.ControlInvalidateAccount, id)
+		})
+		a.Accounts.SetOnBatchesChanged(func() {
+			if a.Ledger != nil {
+				a.Ledger.InvalidatePreflightCache()
 			}
-			a.publishClusterControl(bus.ControlInvalidateNodeTunnel, nodeID)
+			a.publishClusterControl(bus.ControlInvalidatePreflight, "")
 		})
 	}
 	if a.Gateway != nil {
@@ -49,6 +66,15 @@ func (a *Application) wireClusterControl() {
 	}
 }
 
+func (a *Application) invalidateAccountCache(id string) {
+	if a.bridge != nil {
+		a.bridge.EvictAccountCLICache(id)
+	}
+	if a.Ledger != nil {
+		a.Ledger.InvalidatePreflightCache()
+	}
+}
+
 func (a *Application) publishClusterControl(action, target string) {
 	if a == nil || a.Bus == nil {
 		return
@@ -77,8 +103,17 @@ func (a *Application) handleClusterControl(msg bus.ClusterControlMessage) {
 			_, _ = a.Gateway.ResetCircuitBreakersLocal(msg.Target)
 		}
 	case bus.ControlInvalidateNodeTunnel:
+		if a.bridge != nil && msg.Target != "" {
+			a.bridge.routeCache.dropNode(msg.Target)
+		}
 		if a.Tunnels != nil && msg.Target != "" {
 			a.Tunnels.InvalidateNode(msg.Target)
+		}
+	case bus.ControlInvalidateAccount:
+		a.invalidateAccountCache(msg.Target)
+	case bus.ControlInvalidatePreflight:
+		if a.Ledger != nil {
+			a.Ledger.InvalidatePreflightCache()
 		}
 	case bus.ControlCancelRacerTask:
 		if a.Racer != nil {

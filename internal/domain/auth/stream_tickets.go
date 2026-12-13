@@ -46,6 +46,12 @@ func (s *Service) IssueStreamTicket(purpose, sessionToken string) (ticket string
 	}
 	now := time.Now().UTC()
 	exp := now.Add(streamTicketTTL)
+	if s.shared() {
+		if e := s.storeTicket(raw, clean, sessionToken, now, exp); e != nil {
+			return "", "", 0, e
+		}
+		return raw, exp.Format(time.RFC3339), int(streamTicketTTL.Seconds()), nil
+	}
 
 	s.ticketMu.Lock()
 	s.pruneTicketsLocked(now)
@@ -61,41 +67,35 @@ func (s *Service) IssueStreamTicket(purpose, sessionToken string) (ticket string
 
 // ConsumeStreamTicket 原子校验并单次销毁短时流票据。
 func (s *Service) ConsumeStreamTicket(ctx context.Context, rawTicket, expectedPurpose string) bool {
-	clean := strings.TrimSpace(rawTicket)
-	if !strings.HasPrefix(clean, "nxt_") {
-		return false
-	}
-	h := core.HashToken(clean)
-	now := time.Now().UTC()
-
-	s.ticketMu.Lock()
-	entry, ok := s.tickets[h]
-	delete(s.tickets, h)
-	s.ticketMu.Unlock()
-	if !ok {
-		return false
-	}
-	if !entry.expiresAt.After(now) {
-		return false
-	}
-	if expectedPurpose != "" && entry.purpose != expectedPurpose {
-		return false
-	}
-	valid, err := s.verifySessionHash(ctx, entry.sessionHash)
-	return err == nil && valid
+	_, valid := s.ConsumeStreamTicketSession(ctx, rawTicket, expectedPurpose)
+	return valid
 }
 
-// ConsumeStreamTicketSession 与 ConsumeStreamTicket 相同，额外返回票据所属会话哈希，供长连接在后续操作前复核会话仍有效。
+// ConsumeStreamTicketSession 原子取出票据所属会话，再复核其是否仍有效。
 func (s *Service) ConsumeStreamTicketSession(ctx context.Context, rawTicket, expectedPurpose string) (string, bool) {
 	clean := strings.TrimSpace(rawTicket)
 	if !strings.HasPrefix(clean, "nxt_") {
 		return "", false
 	}
-	h := core.HashToken(clean)
-	s.ticketMu.Lock()
-	entry, ok := s.tickets[h]
-	s.ticketMu.Unlock()
-	if !ok || !s.ConsumeStreamTicket(ctx, clean, expectedPurpose) {
+	hash := core.HashToken(clean)
+	var entry streamTicketEntry
+	if s.shared() {
+		var exp int64
+		if err := s.store.SQL.QueryRowContext(ctx, "DELETE FROM control_stream_tickets WHERE ticket_hash=? RETURNING session_hash,purpose,expires_ms", hash).Scan(&entry.sessionHash, &entry.purpose, &exp); err != nil {
+			return "", false
+		}
+		entry.expiresAt = time.UnixMilli(exp)
+	} else {
+		s.ticketMu.Lock()
+		entry = s.tickets[hash]
+		delete(s.tickets, hash)
+		s.ticketMu.Unlock()
+	}
+	if !entry.expiresAt.After(time.Now()) || expectedPurpose != "" && entry.purpose != expectedPurpose {
+		return "", false
+	}
+	valid, err := s.verifySessionHash(ctx, entry.sessionHash)
+	if !valid || err != nil {
 		return "", false
 	}
 	return entry.sessionHash, true
@@ -103,6 +103,10 @@ func (s *Service) ConsumeStreamTicketSession(ctx context.Context, rawTicket, exp
 
 // ResetStreamTickets 清空待消费流票据。
 func (s *Service) ResetStreamTickets() {
+	if s.shared() {
+		s.editLimits("DELETE FROM control_stream_tickets")
+		return
+	}
 	s.ticketMu.Lock()
 	clear(s.tickets)
 	s.ticketMu.Unlock()

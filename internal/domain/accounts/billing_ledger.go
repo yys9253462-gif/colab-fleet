@@ -43,6 +43,7 @@ func reconcileLiveCUBalanceTx(
 	nowISO := formatISOUTC(now)
 	expiresISO := formatISOUTC(now.AddDate(0, 0, 90))
 	loggedConsumed := 0.0
+	newGrant := 0.0
 
 	batches, err := cu.Load(ctx, tx, accountID, now)
 	if err != nil {
@@ -67,6 +68,7 @@ func reconcileLiveCUBalanceTx(
 				}
 			}
 			if remToRestore := batches.Restore(diff); remToRestore > 0 {
+				newGrant = remToRestore
 				if _, err := tx.ExecContext(
 					ctx,
 					`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
@@ -93,6 +95,23 @@ func reconcileLiveCUBalanceTx(
 				}
 				elapsed := now.Sub(previous.at)
 				rate := math.Max(previous.rate, officialRate)
+				// 两次观测均无在用卡，仍可能有一张在这段时间内创建并确认停机的卡。
+				// 只采信唯一的完整窗口，后续归属校验仍会拒绝多个候选或不合理用量。
+				if rate == 0 && !previous.at.IsZero() && elapsed > 0 {
+					var count int
+					var recentRate float64
+					if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(cu_per_hour),0) FROM pool_nodes
+						WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1
+						AND created_at>=? AND updated_at>=created_at AND updated_at<=?
+						AND NOT EXISTS (SELECT 1 FROM pool_nodes current_node WHERE current_node.account_id=? AND current_node.mode='live'
+						  AND current_node.source_type='colab' AND current_node.status IN ('running','warm','orphan'))`,
+						accountID, formatISOUTC(previous.at), nowISO, accountID).Scan(&count, &recentRate); err != nil {
+						return 0, err
+					}
+					if count == 1 {
+						rate = recentRate
+					}
+				}
 				limit := rate*(elapsed+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
 				if deltaConsumed > LiveBalanceSyncLedgerMinDelta && !previous.at.IsZero() && elapsed >= 0 && rate > 0 && deltaConsumed <= limit {
 					loggedConsumed, err = writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at))
@@ -126,10 +145,10 @@ func reconcileLiveCUBalanceTx(
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE accounts
-		 SET cu_balance = ?, cu_total_granted = CASE WHEN cu_total_granted > ? THEN cu_total_granted ELSE ? END,
+		 SET cu_balance = ?, cu_total_granted = CASE WHEN cu_total_granted + ? > ? THEN cu_total_granted + ? ELSE ? END,
 		     last_cu_observed_at = ?, last_cu_observed_balance = ?, last_cu_observed_rate = ?, last_cu_official_snapshot = ?, updated_at = ?
 		 WHERE id = ?`,
-		target, target, target, nowISO, target, officialRate, string(snapshot), nowISO, accountID,
+		target, newGrant, target, newGrant, target, nowISO, target, officialRate, string(snapshot), nowISO, accountID,
 	); err != nil {
 		return 0, err
 	}

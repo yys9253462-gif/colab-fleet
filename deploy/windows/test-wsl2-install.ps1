@@ -76,16 +76,24 @@ Assert-Equal (Initialize-NexusWSL) 0
 Assert-Equal $script:updateRequests 1
 Assert-Equal $script:installed 1
 
+& {
+    Reset-Fixture 0 $true
+    $script:hasOptions = $false
+    function Update-NexusWSL { $script:hasOptions = $true; $script:status = $false; return 0 }
+    Assert-Equal (Initialize-NexusWSL) 3010
+    Assert-Equal $script:installed 0
+}
+
 $script:systemCalls = 0
 function Invoke-NexusSystemSetup($systemTool,$options) {
     Assert-Equal $systemTool (Join-Path ([Environment]::SystemDirectory) 'dism.exe')
-    $feature = @('Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform')[$script:systemCalls++]
-    Assert-Equal ($options -join ' ') "/Online /Enable-Feature /FeatureName:$feature /All /NoRestart"
+    $script:systemCalls++
+    Assert-Equal ($options -join ' ') '/Online /Enable-Feature /FeatureName:Microsoft-Windows-Subsystem-Linux /FeatureName:VirtualMachinePlatform /All /NoRestart'
     if ($script:systemCalls -eq 1) { return 3010 }
     return 0
 }
 Assert-Equal (& $realFeatures) 3010
-Assert-Equal $script:systemCalls 2
+Assert-Equal $script:systemCalls 1
 
 Reset-Fixture 0 $false
 Assert-Equal (Initialize-NexusWSL) 0
@@ -179,6 +187,7 @@ Assert-Equal (Test-NexusForeignListener 8765) $false
     function Start-Sleep([int]$Milliseconds) {}
     function Test-NexusForeignListener([int]$port) { return $false }
     function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
+        if ($arguments -eq '--help') { return [pscustomobject]@{ExitCode=0; Text='--distribution-id'} }
         if (-not $GuestOutput -or -not $arguments.Contains("--distribution-id $script:NexusDistroId ") -or
             -not $arguments.EndsWith('http://127.0.0.1:18765/api/health')) { throw '未读取指定发行版和端口的健康状态' }
         $state.guestReads++
@@ -234,6 +243,7 @@ using System.IO;
 using System.Security.Cryptography;
 public class WslFixture {
     public static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--help") { Console.WriteLine("--distribution-id"); return 0; }
         if (args.Length != 11 || args[0] != "--distribution-id" || args[1] != "{62eba968-439b-42e5-9d53-9b01d7633276}" ||
             String.Join(" ", args, 2, 9) != "--user root --cd / --exec /bin/bash -s -- 18765") return 2;
         using (SHA256 sha = SHA256.Create()) {

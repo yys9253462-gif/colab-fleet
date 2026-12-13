@@ -3,6 +3,7 @@
 import { computed, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { Bookmark, Edit3, Play, Plus, Search, Trash2 } from "lucide-vue-next";
+import { decodeSnippet, encodeSnippet } from "./consoleState";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import type { components } from "@/shared/api/schema.generated";
@@ -73,7 +74,7 @@ const props = defineProps<{
   /** 当前是否已有可执行的在线节点 */
   canRunNow: boolean;
   /** 从左侧脚本编辑器一键转存过来的待新建命令草稿 */
-  draftCommand?: { id: number; command: string } | null;
+  draftCommand?: { id: number; command: string; language?: "bash" | "python" } | null;
 }>();
 
 function guessCategoryFromCommand(cmd: string): SnippetCategoryKey {
@@ -102,6 +103,7 @@ const deleteTarget = ref<SnippetItem | null>(null);
 
 const formTitle = ref("");
 const formCategory = ref<SnippetCategoryKey>("general");
+const formLanguage = ref<"bash" | "python">("bash");
 const formCommand = ref("");
 const formDescription = ref("");
 
@@ -138,6 +140,7 @@ function openCreateModal(prefillCommand?: string): void {
   editingSnippet.value = null;
   formTitle.value = "";
   formCategory.value = prefillCommand ? guessCategoryFromCommand(prefillCommand) : "general";
+  formLanguage.value = prefillCommand ? props.draftCommand?.language ?? decodeSnippet(prefillCommand).language : "bash";
   formCommand.value = prefillCommand || "";
   formDescription.value = "";
   editorOpen.value = true;
@@ -157,7 +160,9 @@ function openEditModal(item: SnippetItem): void {
   editingSnippet.value = { ...item };
   formTitle.value = item.title;
   formCategory.value = normalizeCategoryKey(item.category);
-  formCommand.value = item.command;
+  const snippet = decodeSnippet(item.command);
+  formLanguage.value = snippet.language;
+  formCommand.value = snippet.command;
   formDescription.value = item.description || "";
   editorOpen.value = true;
 }
@@ -214,7 +219,10 @@ function handleSaveSubmit(): void {
   const original = editingSnippet.value;
   const body: SnippetPatch = {};
   if (!original || title !== original.title.trim()) body.title = title;
-  if (!original || command !== original.command.trim()) body.command = command;
+  const previous = original ? decodeSnippet(original.command) : null;
+  if (!previous || command !== previous.command.trim() || previous.language !== formLanguage.value) {
+    body.command = encodeSnippet(command, formLanguage.value);
+  }
   if (!original || category !== normalizeCategoryKey(original.category)) body.category = category;
   if (!original || description !== (original.description || "").trim()) body.description = description;
   if (original && Object.keys(body).length === 0) {
@@ -352,10 +360,10 @@ function handleSaveSubmit(): void {
 
         <pre
           class="mt-2 max-h-24 overflow-auto rounded-lg bg-nexus-elevated/75 px-2.5 py-2 font-mono text-xs leading-relaxed text-nexus-secondary"
-        >{{ item.command }}</pre>
+        >{{ decodeSnippet(item.command).command }}</pre>
 
         <div class="bookmark-actions">
-          <CopyButton :text="item.command" label="复制" toast-target="书签命令" variant="ghost" size="xs" />
+          <CopyButton :text="decodeSnippet(item.command).command" label="复制" toast-target="书签命令" variant="ghost" size="xs" />
           <button
             type="button"
             class="nexus-btn-secondary min-h-[36px] px-2.5 py-1 text-[11px] sm:min-h-[28px]"
@@ -417,6 +425,12 @@ function handleSaveSubmit(): void {
           </div>
         </div>
         <div>
+          <label class="mb-2 flex items-center gap-2">执行语言
+            <select v-model="formLanguage" class="nexus-select">
+              <option value="bash">终端脚本（Bash）</option>
+              <option value="python">Python 代码</option>
+            </select>
+          </label>
           <label for="snippet-command" class="mb-1 block font-medium text-nexus-muted">命令或代码内容</label>
           <textarea
             id="snippet-command"
@@ -441,7 +455,7 @@ function handleSaveSubmit(): void {
         </div>
       </div>
       <template #footer>
-        <button type="button" class="nexus-btn-secondary" @click="editorOpen = false">
+        <button type="button" class="nexus-btn-secondary"  :disabled="saveMutation.isPending.value" @click="editorOpen = false">
           取消
         </button>
         <button

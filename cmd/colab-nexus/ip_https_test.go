@@ -211,4 +211,42 @@ func TestIPHTTPSDirectRequestHeaders(t *testing.T) {
 	if seen != 2 {
 		t.Fatalf("已通过的请求数为 %d，预期 2 个", seen)
 	}
+	for _, port := range []string{"", "abc", "65536", "+999", "0"} {
+		r := httptest.NewRequest("GET", "https://127.0.0.1/", nil)
+		r.Host = "127.0.0.1:" + port
+		w := httptest.NewRecorder()
+		ip.handler(http.NotFoundHandler()).ServeHTTP(w, r)
+		if w.Code != http.StatusMisdirectedRequest {
+			t.Errorf("未拒绝异常端口 %q", port)
+		}
+	}
+}
+
+func TestIPHTTPSRejectsDefaultPasswordWithoutPublicStatus(t *testing.T) {
+	dir := t.TempDir()
+	testIPCertificate(t, dir)
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(dir, "test.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	svc := auth.NewService(store, 24)
+	if _, _, err = svc.SetupAdmin(ctx, "isolated-legacy-only"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.SQL.ExecContext(ctx, "UPDATE admin_auth SET using_default_password=1 WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COLAB_NEXUS_IP_HTTPS_BIND", "127.0.0.1")
+	t.Setenv("COLAB_NEXUS_IP_TLS_DIR", dir)
+	t.Setenv("COLAB_NEXUS_IP_HTTPS_PORT", "18476")
+	settings := core.Settings{Host: "127.0.0.1", Role: core.RoleControl, Mode: core.ModeSimulation}
+	ln, err := openIPHTTPS(ctx, settings, svc)
+	if ln != nil {
+		ln.Close()
+	}
+	if ln != nil || err == nil || err.Error() != "未确认已设置独立管理员口令" {
+		t.Fatal("匿名状态隐去默认口令标志时，仍须在监听公网前拒绝默认口令")
+	}
 }

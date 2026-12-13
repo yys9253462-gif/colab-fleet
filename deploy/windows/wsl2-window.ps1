@@ -268,6 +268,11 @@ function Start-Installation {
     try {
         $appData = [Environment]::GetFolderPath('LocalApplicationData')
         $lockDirectory = [IO.Directory]::CreateDirectory((Join-Path $appData 'ColabNexus'))
+        if (Request-ExistingWindow ((Get-WindowSignal $lockDirectory.FullName) + '-native')) {
+            $session.Mode = 'forwarded'
+            $window.Close()
+            return
+        }
         $session.Lock = Acquire-InstallLock (Join-Path $lockDirectory.FullName 'wsl2-install.lock')
         $signal = Get-WindowSignal $lockDirectory.FullName
         if (-not $session.Lock) {
@@ -293,7 +298,7 @@ function Start-Installation {
         $worker.BeginErrorReadLine()
         $session.NextLine = $worker.StandardOutput.ReadLineAsync()
     } catch {
-        if ($worker) { $worker.StandardInput.Close(); $worker.Dispose() }
+        if ($worker) { Stop-WindowWorker $worker }
         $session.Worker = $null
         Release-InstallLock
         Set-InstallState failed '无法启动安装' '请确认 Windows PowerShell 可以运行，再次尝试。'
@@ -302,7 +307,9 @@ function Start-Installation {
 function Update-Window {
     if ($session.Wake -and $session.Wake.WaitOne(0)) {
         if ($window.WindowState -eq 'Minimized') { $window.WindowState = 'Normal' }
-        [void]$window.Activate()
+        $prior = $window.Topmost
+        try { $window.Topmost = $true; [void]$window.Activate() }
+        finally { $window.Topmost = $prior }
         if ($session.Url) { Open-NexusPanel }
     }
     if (-not $session.Worker) { return }
@@ -376,6 +383,9 @@ $window.Add_Loaded({
         $session.Url = Get-PanelAddress $NativeAddress
         if (-not $session.Url) { throw '原生面板端口无效' }
         $session.Mode = 'native'
+        $appData = [Environment]::GetFolderPath('LocalApplicationData')
+        $nativeSignal = (Get-WindowSignal (Join-Path $appData 'ColabNexus')) + '-native'
+        $session.Wake = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::AutoReset,$nativeSignal)
         $controls.BrandTitle.Text = '自有主机面板'
         $controls.Heading.Text = 'Windows 原生面板已就绪'
         $controls.Message.Text = '沿用本机原生面板的账号和设置。关闭这个窗口将退出本机面板。'
@@ -394,15 +404,19 @@ $window.Add_Loaded({
         Start-Installation
     }
 })
+function Stop-WindowWorker($worker) {
+    try {
+        try { $worker.StandardInput.Close() } catch {}
+        if (-not $worker.WaitForExit(7000)) {
+            try { $worker.Kill() } catch { if (-not $worker.HasExited) { throw } }
+            if (-not $worker.WaitForExit(3000)) { throw '安装进程未能退出，请稍后再试。' }
+        }
+    } finally { $worker.Dispose() }
+}
 function Close-Launcher {
     if ($session.Worker) {
-        try {
-            $session.Worker.StandardInput.Close()
-            [void]$session.Worker.WaitForExit(7000)
-        } finally {
-            $session.Worker.Dispose()
-            $session.Worker = $null
-        }
+        Stop-WindowWorker $session.Worker
+        $session.Worker = $null
     }
     Release-InstallLock
 }

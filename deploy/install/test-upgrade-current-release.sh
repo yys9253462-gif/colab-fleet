@@ -23,7 +23,7 @@ for ver in v1.0.0 v1.0.1; do
 done
 source <(sed -n '/^valid_tag()/p; /^https_get()/,/^install_cli()/ { /^install_cli()/!p; }' "$script")
 # 临时备份也留在本夹具；不调用真实服务、读取机器配置或写系统目录。
-source <(sed -n '/^upgrade() {$/,/^}$/p' "$script" | sed "s|/var/backups/colab-nexus-v2|$work/backups|g")
+source <(sed -n '/^upgrade() {$/,/^}$/p; /^ip_upgrade_ready() {$/,/^}$/p' "$script" | sed "s|/var/backups/colab-nexus-v2|$work/backups|g")
 source <(sed -n '/^saved()/p; /^save()/p' "$script")
 say(){ printf '%s\n' "$*"; }
 die(){ printf '测试安装器：%s\n' "$*" >&2; exit 1; }
@@ -42,6 +42,9 @@ systemctl(){
   health_ok=1
 }
 nginx_migrate_renew_hook(){ printf '%s\n' "$1" >> "$state/renew"; }
+ip_ready(){ return 1; }
+ip_listener_owned(){ [[ $label == expired-ip ]]; }
+read_ip_settings(){ public_ip=8.8.8.8; public_port=8443; }
 
 # 标准 curl 参数在这里解码，只有本地 release 目录可读；按实际返回体长度计数。
 curl(){
@@ -109,11 +112,26 @@ verify_round(){
     incompatible-panel) action=process-panel-update;;
     incompatible-ip) mkdir "$app/ip-https";touch "$app/ip-https/auto-renew";;
     incompatible-validation) echo alpn >"$conf/ip-validation";;
+    expired-ip|other-listener|valid-broken)
+      ip_dir=$app/ip-https
+      mkdir "$ip_dir"
+      echo '8.8.8.8 8443' >"$conf/ip-https"
+      echo '8.8.8.8' >"$ip_dir/auto-renew"
+      local days=-1
+      if [[ $label == valid-broken ]]; then days=1; fi
+      openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=fixture \
+        -keyout "$state/test.key" -out "$state/test.csr" 2>/dev/null
+      echo subjectAltName=IP:8.8.8.8 >"$state/san"
+      openssl x509 -req -in "$state/test.csr" -signkey "$state/test.key" -days "$days" -extfile "$state/san" -out "$ip_dir/cert.pem" 2>/dev/null
+      published=v1.0.1; tag='';;
     missing-check|duplicate-check|same-pinned|fresh) :;;
     *) die '未知测试场景';;
   esac
   release="$state/release"; cp -a -- "$work/releases/$published" "$release"
   case "$label" in
+    expired-ip|other-listener|valid-broken)
+      printf '\nenable_ip() { :; }\nrenew_ip_certificate() { :; }\n' >>"$release/install.sh"
+      (cd "$release"; sha256sum "$asset" install.sh > SHA256SUMS.txt);;
     missing-check) awk '$2!="install.sh"' "$work/releases/$published/SHA256SUMS.txt" > "$release/SHA256SUMS.txt";;
     duplicate-check) cat "$work/releases/$published/SHA256SUMS.txt" >> "$release/SHA256SUMS.txt";;
     offline-corrupt) printf 'corrupt fixture\n' >> "$release/$asset";;
@@ -138,6 +156,10 @@ verify_round(){
   printf '%s code=%s binary_HEAD=%s binary_GET=%s binary_bytes=%s manifest_GET=%s menu_requests=%s restarts=%s\n' \
     "$label" "$rc" "$heads" "$gets" "$payload_bytes" "$manifests" "$menus" "$restarts"
   case "$label" in
+    other-listener|valid-broken)
+      [[ $rc != 0 && $restarts == 2 && $(saved tag) == v1.0.0 ]] || return 1;;
+    expired-ip)
+      [[ $rc == 0 && $restarts == 1 && $(saved tag) == v1.0.1 ]] && grep -q '证书已过期' "$state/result" || return 1;;
     same-latest|same-pinned|same-nginx)
       [[ $rc == 0 && $heads == 0 && $gets == 0 && $payload_bytes == 0 && $manifests == 1 && $menus == 0 && $restarts == 0 ]] || return 1
       grep -Fq '当前已是' "$state/result" || return 1
@@ -162,7 +184,7 @@ verify_round(){
   esac
 }
 failures=0
-for label in same-latest same-pinned same-nginx damaged-binary damaged-menu new-version manifest-unavailable missing-check duplicate-check program-unavailable offline offline-corrupt health-needs-repair incompatible-nginx incompatible-panel incompatible-ip incompatible-validation fresh; do
+for label in expired-ip other-listener valid-broken same-latest same-pinned same-nginx damaged-binary damaged-menu new-version manifest-unavailable missing-check duplicate-check program-unavailable offline offline-corrupt health-needs-repair incompatible-nginx incompatible-panel incompatible-ip incompatible-validation fresh; do
   if ! verify_round "$label"; then printf '未通过 %s\n' "$label" >&2; failures=$((failures+1)); fi
 done
 ((failures==0))

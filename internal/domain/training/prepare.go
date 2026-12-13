@@ -56,7 +56,7 @@ func wavSeconds(b []byte) (float64, error) {
 func (s *Service) modelPort(ctx context.Context, nodeID string, spec ModelSpec) int {
 	var params string
 	err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(params_json, '{}') FROM recipe_deployments
-		WHERE node_id = ? AND LOWER(model_name) LIKE ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+		WHERE node_id = ? AND mode = 'live' AND LOWER(model_name) LIKE ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
 		ORDER BY created_at DESC LIMIT 1`, nodeID, spec.DeployLike).Scan(&params)
 	if err != nil {
 		return 0
@@ -81,12 +81,15 @@ func (s *Service) modelPort(ctx context.Context, nodeID string, spec ModelSpec) 
 
 func (s *Service) nodeName(ctx context.Context, nodeID string) (string, string, error) {
 	var name, status string
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT name, status FROM pool_nodes WHERE id = ?`, nodeID).Scan(&name, &status)
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT name, status FROM pool_nodes WHERE id = ? AND mode = 'live'`, nodeID).Scan(&name, &status)
 	return name, status, err
 }
 
 // Create 保存录音并在后台开始整理（上传到卡、切句、识别文字）。
 func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
+	if err := s.requireLiveNode(ctx, strings.TrimSpace(in.NodeID)); err != nil {
+		return Job{}, err
+	}
 	name, err := s.voices.ValidateVoiceName(ctx, in.Name)
 	if err != nil {
 		return Job{}, fmt.Errorf("%w: %s", ErrInvalid, strings.TrimPrefix(err.Error(), "请求参数无效: "))

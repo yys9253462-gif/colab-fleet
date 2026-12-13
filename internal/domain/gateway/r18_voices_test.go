@@ -108,6 +108,18 @@ func TestR18SpeechWithClonedVoiceForwardsReference(t *testing.T) {
 	if got["voice"] != "default" || got["reference_text"] != "大家好" || got["reference_audio_b64"] != base64.StdEncoding.EncodeToString(wav) {
 		t.Fatalf("未下发参考录音: voice=%v text=%v hasAudio=%v", got["voice"], got["reference_text"], got["reference_audio_b64"] != nil)
 	}
+	if _, err := h.store.SQL.Exec(`UPDATE recipe_deployments SET runtime_tuning_json = '{"voice":"老板的声音"}'`); err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	req := httptest.NewRequest(http.MethodPost, "/v1/audio/speech", strings.NewReader(`{"model":"openbmb/VoxCPM2","input":"示例"}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	rec := httptest.NewRecorder()
+	h.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || got["reference_text"] != "大家好" {
+		t.Errorf("热调默认音色未查库，状态 %d", rec.Code)
+	}
+
 	if rec := call("hexgrad/Kokoro-82M"); rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "voice_clone_unsupported") {
 		t.Fatalf("不支持克隆的模型应返回 422: %d %s", rec.Code, rec.Body.String())
 	}

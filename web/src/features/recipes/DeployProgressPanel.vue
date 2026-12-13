@@ -19,7 +19,7 @@ import {
 import {
   DEPLOY_MILESTONES,
   formatHumanDuration,
-  isDeploymentFailure,
+  isDeploymentFailure, isDeploymentStopped,
   formatTimerClock,
   resolveDeployMilestoneIndex,
   resolveLiveElapsedSeconds
@@ -64,11 +64,12 @@ const logsPlainText = computed(() => logLines.value.join("\n"));
 const downloadProgress = computed(() => extractDownloadProgress(logLines.value));
 
 // 重启和失败记录也可能带有上次的 ready_at，进度以本次实时状态为准。
-const isReady = computed(() => liveStatus.value?.ready ??
+const isStopped = computed(() => isDeploymentStopped(props.deployment.status, liveStatus.value?.stage));
+const isReady = computed(() => !isStopped.value && (liveStatus.value?.ready ??
   (["running", "deployed"].includes(props.deployment.status) && Boolean(props.deployment.ready_at))
-);
+));
 const isFailed = computed(() => isDeploymentFailure(props.deployment.status, liveStatus.value?.stage));
-const isStopped = computed(() => (liveStatus.value?.stage || props.deployment.status) === "stopped");
+
 
 // 实时根据日志与状态生成中文排障诊断卡（就绪后不再显示）
 const diagnosis = computed(() => {
@@ -76,7 +77,8 @@ const diagnosis = computed(() => {
   return diagnoseDeploymentLogs(logLines.value, isFailed.value ? "failed" : liveStatus.value?.stage, CONTEXT_PRESETS);
 });
 
-const stageTone = computed<"success" | "danger" | "info">(() => {
+const stageTone = computed<"success" | "danger" | "info" | "neutral">(() => {
+  if (isStopped.value) return "neutral";
   if (isReady.value) return "success";
   if (isFailed.value || diagnosis.value) return "danger";
   return "info";
@@ -93,7 +95,8 @@ const adaptedStatus = computed(() =>
 );
 
 const stageText = computed(() => {
-  if (isFailed.value && !liveStatus.value) return props.deployment.status === "stopped" ? "已停服" : "部署失败";
+  if (isStopped.value) return "已停服";
+  if (isFailed.value && !liveStatus.value) return "部署失败";
   if (isReady.value) {
     return liveStatus.value?.latency_ms
       ? `${adaptedStatus.value.stageLabel} · 探测 ${liveStatus.value.latency_ms}ms`
@@ -102,7 +105,7 @@ const stageText = computed(() => {
   return adaptedStatus.value.stageLabel;
 });
 
-const effectiveReadyAt = computed(() => isReady.value || isFailed.value
+const effectiveReadyAt = computed(() => isReady.value || isFailed.value || isStopped.value
   ? liveStatus.value?.ready_at || props.deployment.ready_at
   : undefined
 );
@@ -128,7 +131,7 @@ const elapsedSeconds = computed(() =>
     effectiveBackendElapsed.value,
     frozenEndMs.value,
     nowTickMs.value,
-    isReady.value || isFailed.value
+    isReady.value || isFailed.value || isStopped.value
   )
 );
 
@@ -159,7 +162,7 @@ function startElapsedTimer(): void {
 }
 
 watch(
-  () => [isReady.value, isFailed.value] as const,
+  () => [isReady.value, isFailed.value || isStopped.value] as const,
   ([ready, failed]) => {
     if (ready || failed) {
       if (frozenEndMs.value === null) {
@@ -198,7 +201,7 @@ onBeforeUnmount(stopElapsedTimer);
     <div
       class="space-y-2.5 rounded-xl border p-3.5"
       :class="
-        isReady
+        isStopped ? 'border-nexus-border bg-nexus-elevated text-nexus-secondary' : isReady
           ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
           : isFailed || diagnosis
           ? 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
@@ -208,10 +211,11 @@ onBeforeUnmount(stopElapsedTimer);
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
           <CheckCircle2 v-if="isReady" class="h-4 w-4 shrink-0 text-emerald-500" />
+          <Activity v-else-if="isStopped" class="h-4 w-4 shrink-0 text-nexus-muted" />
           <Loader2 v-else-if="!isFailed && !diagnosis" class="h-4 w-4 shrink-0 animate-spin text-sky-500" />
           <Activity v-else class="h-4 w-4 shrink-0 text-rose-500" />
           <span class="font-semibold" role="status">{{ stageText }}</span>
-          <StatusBadge :tone="stageTone" :pulse="!isReady && !isFailed" :label="isReady ? '已就绪' : isStopped ? '已停服' : isFailed ? '启动异常' : diagnosis ? '检测到报错' : '自动轮询中'" size="xs" />
+          <StatusBadge :tone="stageTone" :pulse="!isReady && !isFailed && !isStopped" :label="isReady ? '已就绪' : isStopped ? '已停服' : isFailed ? '启动异常' : diagnosis ? '检测到报错' : '自动轮询中'" size="xs" />
           <span
             class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums"
             :class="
@@ -223,7 +227,7 @@ onBeforeUnmount(stopElapsedTimer);
             "
             title="基于部署创建时刻持续计时，关窗重开按真实时间续算绝不归零"
           >
-            <Clock class="h-3 w-3 shrink-0" :class="!isReady && !isFailed ? 'animate-pulse' : ''" />
+            <Clock class="h-3 w-3 shrink-0" :class="!isReady && !isFailed && !isStopped ? 'animate-pulse' : ''" />
             {{ elapsedBadgeText }}
           </span>
           <span
@@ -239,7 +243,7 @@ onBeforeUnmount(stopElapsedTimer);
         <div class="flex items-center gap-1.5">
           <button
             type="button"
-            v-if="showActions || (!isFailed && !isReady)"
+            v-if="!isStopped && (showActions || (!isFailed && !isReady))"
             :disabled="polling"
             class="inline-flex min-h-11 items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-xs sm:min-h-8 font-medium text-nexus-text hover:border-sky-500/40 disabled:opacity-50"
             @click="emit('refresh')"
@@ -252,14 +256,14 @@ onBeforeUnmount(stopElapsedTimer);
       </div>
 
       <p v-if="showActions || (liveStatus?.hint && liveStatus.hint !== pollError)" class="text-[11px] leading-relaxed opacity-90">
-        {{ adaptedStatus.hint }}
+        {{ isStopped ? "该模型已正常停服，部署进度不再刷新。" : adaptedStatus.hint }}
       </p>
       <p v-if="pollError && !isFailed" role="alert" class="break-words text-xs text-amber-800 dark:text-amber-300">
         部署进度刷新失败。{{ pollError }}
       </p>
 
       <!-- 四阶段可视化搭建进度轨（下发装引擎 → 架构与核函数 → 拉取权重与显存加载 → 端口就绪） -->
-      <div class="grid grid-cols-2 gap-1.5 pt-0.5 sm:grid-cols-4" aria-label="模型搭建四阶段进度">
+      <div v-if="!isStopped" class="grid grid-cols-2 gap-1.5 pt-0.5 sm:grid-cols-4" aria-label="模型搭建四阶段进度">
         <div
           v-for="(ms, idx) in DEPLOY_MILESTONES"
           :key="ms.step"
@@ -294,7 +298,7 @@ onBeforeUnmount(stopElapsedTimer);
       </div>
 
       <!-- 若从日志中解析到真实权重下载进度，展示实时进度条 -->
-      <div v-if="!isReady && !isFailed && downloadProgress.percent !== null" class="space-y-1 pt-0.5">
+      <div v-if="!isReady && !isFailed && !isStopped && downloadProgress.percent !== null" class="space-y-1 pt-0.5">
         <div class="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px]">
           <span>权重拉取进度 {{ downloadProgress.summaryText || "" }}</span>
           <span>{{ downloadProgress.percent }}%{{ downloadProgress.speedText ? ` · ${downloadProgress.speedText}` : "" }}</span>

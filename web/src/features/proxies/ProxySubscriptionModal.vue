@@ -407,7 +407,7 @@ const submitMutation = useMutation({
     </form>
 
     <template #footer>
-      <button
+      <button :disabled="submitMutation.isPending.value"
         type="button"
         class="nexus-btn-secondary cancel"
         @click="emit('update:open', false)"

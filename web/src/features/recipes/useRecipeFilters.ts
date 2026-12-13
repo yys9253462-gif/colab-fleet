@@ -7,6 +7,8 @@ import {
   computeRecipeRecommendRank,
   extractRecipeCapabilityBadges,
   isTranscriptionRecipe,
+  defaultVramGb,
+  emptyCardFit,
   matchesRecipeGpuTier,
   type RecipeGpuTierFilter
 } from "./vramEstimate";
@@ -139,9 +141,7 @@ export function useRecipeFilters(
   const starredSet = computed(() => new Set(starredIds.value));
 
   function handlePickCapability(label: string): void {
-    activeCategory.value = "all";
-    gpuTierFilter.value = "all";
-    sceneFilter.value = "all";
+    resetAllFilters();
     searchQuery.value = label;
     debouncedSearch.value = label;
     ui.notify("info", `已按能力标签「${label}」筛选同类模型`);
@@ -189,7 +189,7 @@ export function useRecipeFilters(
       ui.notify(
         "info",
         draft.nodeId
-          ? `已按显卡「${draft.nodeName || draft.nodeId}」的显存容量筛选配方`
+          ? `已按显卡「${draft.nodeName || draft.nodeId}」的空卡容量筛选默认配方`
           : `已为您定位至「${CATEGORY_LABEL_MAP[draft.category || ""] || "目标"}」模型分区`
       );
     }
@@ -232,25 +232,8 @@ export function useRecipeFilters(
     return map;
   });
 
-  function getVramFit(reqVram: number): {
-    fits: boolean;
-    level: "safe" | "tight" | "blocked" | "none";
-    tone: "success" | "warning" | "danger" | "neutral";
-    label: string;
-  } {
-    const node = currentGuideNode.value;
-    if (!node || node.vram_total_gb <= 0) {
-      return { fits: false, level: "none", tone: "neutral", label: "暂无在线卡" };
-    }
-    const total = node.vram_total_gb;
-    const ratio = reqVram / total;
-    if (ratio <= 0.78) {
-      return { fits: true, level: "safe", tone: "success", label: `可稳跑 · 余 ${Math.max(0, total - reqVram).toFixed(0)}G` };
-    }
-    if (ratio <= 0.92) {
-      return { fits: true, level: "tight", tone: "warning", label: `紧凑 · 余 ${Math.max(0, total - reqVram).toFixed(1)}G` };
-    }
-    return { fits: false, level: "blocked", tone: "danger", label: `缺显存 · 差 ${Math.ceil(reqVram - total * 0.92)}G` };
+  function getVramFit(required: number) {
+    return emptyCardFit(required, currentGuideNode.value?.vram_total_gb ?? 0);
   }
 
   // 预构建全量配方检索索引，避免每次按键重复运行 55+ 次能力标签正则
@@ -263,7 +246,7 @@ export function useRecipeFilters(
       const asrHint = isTranscriptionRecipe(r) ? "语音转写 语音识别 asr whisper sensevoice" : "";
       map.set(
         r.id,
-        `${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${capLabels} ${asrHint} ${r.estimated_vram_gb}g ${r.params_b}b`.toLowerCase()
+        `${r.name} ${r.model_repo} ${r.description} ${r.default_gpu} ${r.default_quant} ${CATEGORY_LABEL_MAP[r.category] || ""} ${capLabels} ${asrHint} ${defaultVramGb(r)}g ${r.params_b}b`.toLowerCase()
       );
     }
     return map;
@@ -278,7 +261,7 @@ export function useRecipeFilters(
       list = list.filter((r) => matchesRecipeGpuTier(r, gpuTierFilter.value));
     }
     if (sceneFilter.value === "light16") {
-      list = list.filter((r) => (r.estimated_vram_gb || 0) <= 16);
+      list = list.filter((r) => (defaultVramGb(r) || 0) <= 16);
     } else if (sceneFilter.value === "coding") {
       list = list.filter((r) => /(代码|coder|编程|sql)/i.test(searchIndexMap.value.get(r.id) || ""));
     } else if (sceneFilter.value === "thinking") {
@@ -295,7 +278,7 @@ export function useRecipeFilters(
       list = list.filter((r) => !r.builtin);
     }
     if (onlyFitCurrentGpu.value && currentGuideNode.value) {
-      list = list.filter((r) => getVramFit(r.estimated_vram_gb).fits);
+      list = list.filter((r) => getVramFit(defaultVramGb(r)).fits);
     }
     if (q) {
       // 允许直接粘贴 Markdown 标题或「发布者/模型名」，同时保留发布者和模型名两项条件。
@@ -307,11 +290,11 @@ export function useRecipeFilters(
     }
     const sorted = [...list];
     if (sortBy.value === "vram_asc") {
-      sorted.sort((a, b) => a.estimated_vram_gb - b.estimated_vram_gb);
+      sorted.sort((a, b) => defaultVramGb(a) - defaultVramGb(b));
     } else if (sortBy.value === "vram_desc") {
-      sorted.sort((a, b) => b.estimated_vram_gb - a.estimated_vram_gb);
+      sorted.sort((a, b) => defaultVramGb(b) - defaultVramGb(a));
     } else if (sortBy.value === "params_desc") {
-      sorted.sort((a, b) => (b.params_b || 0) - (a.params_b || 0) || b.estimated_vram_gb - a.estimated_vram_gb);
+      sorted.sort((a, b) => (b.params_b || 0) - (a.params_b || 0) || defaultVramGb(b) - defaultVramGb(a));
     } else {
       // 推荐默认排序：刚新建/克隆的自定义副本 > 收藏星标置顶 > 旗舰大语言模型优先
       sorted.sort((a, b) => {

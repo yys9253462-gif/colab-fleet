@@ -71,12 +71,28 @@ func readDesktopHealth(ctx context.Context, client *http.Client, base string) (d
 }
 
 func saveDesktopInstance(ctx context.Context, lock *os.File, base string) error {
-	h, err := readDesktopHealth(ctx, desktopHTTPClient(), base)
-	if err != nil {
-		return err
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	client := desktopHTTPClient()
+	var last error
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
+		}
+		h, err := readDesktopHealth(ctx, client, base)
+		if err == nil {
+			_, err = lock.WriteAt([]byte(h.InstanceID), 1)
+		}
+		if err == nil {
+			return nil
+		}
+		last = err
 	}
-	_, err = lock.WriteAt([]byte(h.InstanceID), 1)
-	return err
+	return last
 }
 
 func existingDesktopURL(ctx context.Context, client *http.Client, lock *os.File) (string, error) {

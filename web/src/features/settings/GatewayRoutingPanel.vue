@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, watch } from "vue";
+import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
+import { computed, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { CheckCircle2, Coins, Gauge, GitBranch, Network, RefreshCw, Save, Wallet } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
@@ -48,6 +49,18 @@ const cooldownSec = ref(60);
 const maxRetries = ref(2);
 const timeoutSec = ref(300);
 
+const dirty = ref(false);
+const validation = computed(() => {
+  for (const [label, value, min, max] of [
+    ["熔断阈值", threshold.value, 1, 50],
+    ["冷却时间", cooldownSec.value, 5, 3600],
+    ["重试次数", maxRetries.value, 0, 5],
+    ["超时时间", timeoutSec.value, 5, 3600]
+  ] as const) {
+    if (!Number.isFinite(value) || !Number.isInteger(value) || value < min || value > max) return `${label}应为 ${min} 至 ${max} 之间的整数`;
+  }
+  return "";
+});
 const gwConfigQuery = useQuery({
   queryKey: ["settings-gateway-config"],
   queryFn: () => apiFetch<GatewayConfig>("/api/gateway/config")
@@ -56,7 +69,7 @@ const gwConfigQuery = useQuery({
 watch(
   () => gwConfigQuery.data.value,
   (cfg) => {
-    if (!cfg) return;
+    if (!cfg || dirty.value) return;
     const raw = (cfg.routing_strategy || "").trim();
     if (VALID_STRATEGY_SET.has(raw)) {
       routingStrategy.value = raw;
@@ -74,8 +87,11 @@ watch(
 );
 
 const saveGatewayMutation = useMutation({
-  mutationFn: () =>
-    apiFetch<GatewayConfig>("/api/gateway/config", {
+  mutationFn: () => {
+    if (!gwConfigQuery.data.value || gwConfigQuery.isError.value || validation.value) {
+      throw new Error(validation.value || "网关配置尚未成功加载，请重试");
+    }
+    return apiFetch<GatewayConfig>("/api/gateway/config", {
       method: "PATCH",
       body: {
         routing_strategy: routingStrategy.value,
@@ -84,8 +100,11 @@ const saveGatewayMutation = useMutation({
         max_retries: Math.max(0, Math.min(5, Math.round(maxRetries.value))),
         timeout_seconds: Math.max(5, Math.min(3600, Math.round(timeoutSec.value)))
       }
-    }),
-  onSuccess: () => {
+    });
+  },
+  onSuccess: saved => {
+    dirty.value = false;
+    queryClient.setQueryData(["settings-gateway-config"], saved);
     ui.notify("success", "统一网关路由与熔断参数已保存并实时生效");
     void queryClient.invalidateQueries({ queryKey: ["settings-gateway-config"] });
   },
@@ -131,6 +150,8 @@ const saveGatewayMutation = useMutation({
       </div>
     </div>
 
+    <QueryErrorBanner v-else-if="gwConfigQuery.isError.value || !gwConfigQuery.data.value"
+      title="无法读取网关配置，已暂停编辑" :retrying="gwConfigQuery.isFetching.value" @retry="gwConfigQuery.refetch()" />
     <template v-else>
     <!-- 五选一路由策略卡片 -->
     <div class="policy-options" role="group" aria-label="网关路由策略">
@@ -140,7 +161,7 @@ const saveGatewayMutation = useMutation({
         type="button"
         :aria-pressed="routingStrategy === opt.key"
         class="policy-choice"
-        @click="routingStrategy = opt.key"
+        :disabled="saveGatewayMutation.isPending.value" @click="routingStrategy = opt.key; dirty = true"
       >
         <span class="policy-figure">
           <component :is="opt.icon" aria-hidden="true" />
@@ -152,13 +173,13 @@ const saveGatewayMutation = useMutation({
     </div>
 
     <!-- 熔断与超时数值参数（与后端 1~50 / 5~3600s 校验范围 100% 对齐） -->
-    <div class="routing-fields">
+    <div class="routing-fields" @input="dirty = true">
       <div>
         <label for="gateway-threshold">连续失败熔断阈值（1~50 次）</label>
         <input
           id="gateway-threshold"
           v-model.number="threshold"
-          type="number"
+          :disabled="saveGatewayMutation.isPending.value" type="number"
           min="1"
           max="50"
           class="nexus-input font-mono num-tabular"
@@ -169,7 +190,7 @@ const saveGatewayMutation = useMutation({
         <input
           id="gateway-cooldownSec"
           v-model.number="cooldownSec"
-          type="number"
+          :disabled="saveGatewayMutation.isPending.value" type="number"
           min="5"
           max="3600"
           class="nexus-input font-mono num-tabular"
@@ -180,7 +201,7 @@ const saveGatewayMutation = useMutation({
         <input
           id="gateway-maxRetries"
           v-model.number="maxRetries"
-          type="number"
+          :disabled="saveGatewayMutation.isPending.value" type="number"
           min="0"
           max="5"
           class="nexus-input font-mono num-tabular"
@@ -191,7 +212,7 @@ const saveGatewayMutation = useMutation({
         <input
           id="gateway-timeoutSec"
           v-model.number="timeoutSec"
-          type="number"
+          :disabled="saveGatewayMutation.isPending.value" type="number"
           min="5"
           max="3600"
           class="nexus-input font-mono num-tabular"
@@ -199,13 +220,15 @@ const saveGatewayMutation = useMutation({
       </div>
     </div>
 
+    <p v-if="validation" role="alert" class="text-xs text-rose-600">{{ validation }}</p>
+    <p v-else-if="dirty" class="text-xs text-nexus-muted">配置已修改，尚未保存。</p>
     <div class="ops-footer">
       <span class="text-[11px] text-nexus-muted">
         单模型推理报错（HTTP 500）仅透传清晰中文错误，绝不误拉黑整张承载显卡；视频生成模态自动保底 ≥ 600 秒防超时。
       </span>
       <button
         type="button"
-        :disabled="saveGatewayMutation.isPending.value"
+        :disabled="saveGatewayMutation.isPending.value || Boolean(validation) || !dirty"
         class="nexus-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-45"
         @click="saveGatewayMutation.mutate()"
       >

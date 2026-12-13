@@ -3,6 +3,7 @@ package core
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -101,16 +102,11 @@ func LoadSettings() Settings {
 	}
 
 	roleRaw := strings.ToLower(strings.TrimSpace(getEnvString("COLAB_NEXUS_ROLE", "all")))
-	role := RoleAll
-	switch ProcessRole(roleRaw) {
-	case RoleAll, RoleControl, RoleGateway, RoleWorker:
-		role = ProcessRole(roleRaw)
-	}
-
-	modeRaw := strings.ToLower(strings.TrimSpace(getEnvString("COLAB_NEXUS_MODE", "live")))
-	mode := ModeLive
-	if modeRaw == string(ModeSimulation) {
-		mode = ModeSimulation
+	role := ProcessRole(roleRaw)
+	mode := RuntimeMode(strings.ToLower(strings.TrimSpace(getEnvString("COLAB_NEXUS_MODE", "live"))))
+	port, err := strconv.Atoi(strings.TrimSpace(getEnvString("COLAB_NEXUS_PORT", "8765")))
+	if err != nil || port < 1 || port > 65535 {
+		port = 0
 	}
 
 	masterKey := strings.TrimSpace(os.Getenv("COLAB_NEXUS_MASTER_KEY"))
@@ -125,7 +121,7 @@ func LoadSettings() Settings {
 
 	return Settings{
 		Host:                        getEnvString("COLAB_NEXUS_HOST", "127.0.0.1"),
-		Port:                        getEnvInt("COLAB_NEXUS_PORT", 8765, 1, 65535),
+		Port:                        port,
 		Role:                        role,
 		Mode:                        mode,
 		DataDir:                     dataDir,
@@ -250,4 +246,20 @@ func normalizeRootPath(raw string) string {
 		return ""
 	}
 	return "/" + cleaned
+}
+
+// ValidateRuntime 拒绝把拼写错误当作真实运行模式或全部角色。
+func (s Settings) ValidateRuntime() error {
+	switch s.Role {
+	case RoleAll, RoleControl, RoleGateway, RoleWorker:
+	default:
+		return errors.New("COLAB_NEXUS_ROLE 必须为 all、control、gateway 或 worker")
+	}
+	if s.Mode != ModeLive && s.Mode != ModeSimulation {
+		return errors.New("COLAB_NEXUS_MODE 必须为 live 或 simulation")
+	}
+	if s.Port < 1 || s.Port > 65535 {
+		return errors.New("COLAB_NEXUS_PORT 必须为 1 至 65535 之间的整数")
+	}
+	return nil
 }

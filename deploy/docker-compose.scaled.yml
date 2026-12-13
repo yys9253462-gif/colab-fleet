@@ -10,10 +10,20 @@ x-runtime-env: &runtime-env
   COLAB_NEXUS_HOST: "0.0.0.0"
   COLAB_NEXUS_PORT: "8765"
   COLAB_NEXUS_DATABASE_URL: "postgres://nexus@postgres:5432/colab_nexus?sslmode=disable"
-  PGPASSWORD: ${NEXUS_PG_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
-  COLAB_NEXUS_REDIS_URL: "redis://redis:6379/0"
+  PGPASSWORD: ${NEXUS_PG_PASSWORD:?请设置独立数据库口令}
+  COLAB_NEXUS_REDIS_URL: "redis://:${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}@redis:6379/0"
   COLAB_NEXUS_MASTER_KEY: "${COLAB_NEXUS_MASTER_KEY:?请设置共享加密主密钥}"
   COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+
+x-panel: &panel
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: colab-nexus-v2:latest
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  depends_on: *ready-dependencies
 
 services:
   postgres:
@@ -22,7 +32,7 @@ services:
     environment:
       POSTGRES_DB: colab_nexus
       POSTGRES_USER: nexus
-      POSTGRES_PASSWORD: ${NEXUS_PG_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
+      POSTGRES_PASSWORD: ${NEXUS_PG_PASSWORD:?请设置独立数据库口令}
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -34,7 +44,9 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    environment:
+      REDISCLI_AUTH: "${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}"
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--requirepass", "${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -44,12 +56,9 @@ services:
       retries: 20
 
   control:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    image: colab-nexus-v2:latest
-    restart: unless-stopped
-    depends_on: *ready-dependencies
+    <<: *panel
+    volumes:
+      - nexus_data:/app/data
     ports:
       - "127.0.0.1:18765:8765"
     environment:
@@ -65,9 +74,7 @@ services:
       COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
 
   gateway:
-    image: colab-nexus-v2:latest
-    restart: unless-stopped
-    depends_on: *ready-dependencies
+    <<: *panel
     deploy:
       mode: replicated
       replicas: 2
@@ -77,6 +84,9 @@ services:
       COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
 
   gateway-proxy:
+    # 仅设置实际外层反向代理的精确来源地址或最小可信网段，未设置时不信任网桥的其他容器。
+    environment:
+      NEXUS_FRONT_PROXY: "${NEXUS_FRONT_PROXY:-127.0.0.1/32}"
     image: caddy:2-alpine
     restart: unless-stopped
     depends_on: [gateway]
@@ -86,13 +96,14 @@ services:
       - ./gateway.Caddyfile:/etc/caddy/Caddyfile:ro
 
   worker:
-    image: colab-nexus-v2:latest
-    restart: unless-stopped
-    depends_on: *ready-dependencies
+    <<: *panel
+    volumes:
+      - nexus_data:/app/data
     environment:
       <<: *runtime-env
       COLAB_NEXUS_ROLE: "worker"
 
 volumes:
+  nexus_data:
   pg_data:
   redis_data:

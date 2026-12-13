@@ -135,33 +135,18 @@ func OpenVault(vaultDir, envMasterKey string) (*Vault, error) {
 		}
 		keyFile := filepath.Join(vaultDir, "master.key")
 		existing, err := os.ReadFile(keyFile)
-		if err == nil {
-			secret = strings.TrimSpace(string(existing))
+		if errors.Is(err, os.ErrNotExist) {
+			if err = publishMasterKey(vaultDir, keyFile); err != nil {
+				return nil, err
+			}
+			existing, err = os.ReadFile(keyFile)
 		}
+		if err != nil {
+			return nil, fmt.Errorf("读取保险箱主密钥失败: %w", err)
+		}
+		secret = strings.TrimSpace(string(existing))
 		if secret == "" {
-			candidate, genErr := RandomURLToken(48)
-			if genErr != nil {
-				return nil, fmt.Errorf("生成保险箱主密钥失败: %w", genErr)
-			}
-			f, openErr := os.OpenFile(keyFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-			if openErr == nil {
-				_, writeErr := f.WriteString(candidate + "\n")
-				_ = f.Sync()
-				_ = f.Close()
-				if writeErr != nil {
-					return nil, fmt.Errorf("写入保险箱主密钥失败: %w", writeErr)
-				}
-				secret = candidate
-			} else if errors.Is(openErr, os.ErrExist) {
-				// 并发启动时复用已存在主密钥，绝不覆写。
-				reRead, readErr := os.ReadFile(keyFile)
-				if readErr != nil || strings.TrimSpace(string(reRead)) == "" {
-					return nil, fmt.Errorf("读取已有保险箱主密钥失败: %w", readErr)
-				}
-				secret = strings.TrimSpace(string(reRead))
-			} else {
-				return nil, fmt.Errorf("原子创建主密钥文件失败: %w", openErr)
-			}
+			return nil, errors.New("保险箱主密钥文件为空，请从原始备份恢复，不要重新生成")
 		}
 	}
 	return NewVaultWithSecret(vaultDir, secret), nil
@@ -390,4 +375,30 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 		}
 	}
 	return data[:len(data)-padLen], nil
+}
+
+// 先写完并同步私有临时文件，再以不可覆盖的方式发布。并发启动者始终使用同一份内容。
+func publishMasterKey(dir, path string) error {
+	candidate, err := RandomURLToken(48)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".vault-")
+	if err != nil {
+		return fmt.Errorf("准备保险箱文件失败: %w", err)
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.WriteString(candidate + "\n"); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("保存保险箱文件失败: %w", err)
+	}
+	if err = os.Link(f.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("发布保险箱文件失败: %w", err)
+	}
+	return nil
 }

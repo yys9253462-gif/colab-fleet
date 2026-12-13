@@ -24,6 +24,9 @@ func (s *Service) BeginDrive(ctx context.Context, nodeID string) (DriveStatus, e
 	if st := s.DriveState(ctx, nodeID); st.Mounted {
 		return st, nil
 	}
+	if err := s.requireLiveNode(ctx, nodeID); err != nil {
+		return DriveStatus{}, err
+	}
 	if s.drive == nil {
 		return DriveStatus{}, fmt.Errorf("%w: 当前环境不支持挂载谷歌云盘", ErrInvalid)
 	}
@@ -39,6 +42,9 @@ func (s *Service) BeginDrive(ctx context.Context, nodeID string) (DriveStatus, e
 
 // FinishDrive 用户完成授权后继续挂载。
 func (s *Service) FinishDrive(ctx context.Context, nodeID string) (DriveStatus, error) {
+	if err := s.requireLiveNode(ctx, nodeID); err != nil {
+		return DriveStatus{}, err
+	}
 	if s.drive == nil {
 		return DriveStatus{}, fmt.Errorf("%w: 当前环境不支持挂载谷歌云盘", ErrInvalid)
 	}

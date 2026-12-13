@@ -169,7 +169,7 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 			"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "LOCALAPPDATA=" + dir,
 			"XDG_CONFIG_HOME=" + dir, "XDG_DATA_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
 			"TMPDIR=" + dir, "TMP=" + dir, "TEMP=" + dir,
-			"COLAB_CLI_NO_BROWSER=1", "PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring", "PYTHONUTF8=1",
+			"COLAB_CLI_NO_BROWSER=1", "PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring", "PYTHONUTF8=1", "PYTHONNOUSERSITE=1", "PYTHONSAFEPATH=1",
 		}
 		for _, name := range []string{"PATH", "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "WEBSOCKET_CLIENT_CA_BUNDLE"} {
 			if value, ok := os.LookupEnv(name); ok {
@@ -236,24 +236,26 @@ func startCLIProxy(cmd *exec.Cmd, directory string) (net.Conn, <-chan struct{}, 
 	if err != nil {
 		return nil, nil, err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, nil, err
+	// 由 os/exec 管理输出复制，进程退出后 WaitDelay 可收口继承 stdout 的孙进程。
+	socket, bridge := net.Pipe()
+	cmd.Stdout = bridge
+	if cmd.WaitDelay == 0 {
+		cmd.WaitDelay = time.Second
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = socket.Close()
+		_ = bridge.Close()
 		return nil, nil, err
 	}
-	socket, bridge := net.Pipe()
 	done := make(chan struct{})
 	go func() {
 		_, _ = io.Copy(stdin, bridge)
 		_ = stdin.Close()
 	}()
 	go func() {
-		_, _ = io.Copy(bridge, stdout)
-		_ = bridge.Close()
 		_ = cmd.Wait()
+		_ = bridge.Close()
 		_ = os.RemoveAll(directory)
 		close(done)
 	}()

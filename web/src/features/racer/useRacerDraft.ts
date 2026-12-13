@@ -127,6 +127,10 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
       const draft = draftStore.consumeRacerDraft();
       if (!draft) return;
       const parts: string[] = [];
+      if (typeof draft.minVramGb === "number" && Number.isFinite(draft.minVramGb) && draft.minVramGb > 0) {
+        form.minVramGB = draft.minVramGb;
+        parts.push(`最低显存 ${draft.minVramGb} GB`);
+      }
       const resolvedTiers = draft.gpuTiers
         .map((t) => resolveGpuTierId(t) || t.trim())
         .filter(Boolean);

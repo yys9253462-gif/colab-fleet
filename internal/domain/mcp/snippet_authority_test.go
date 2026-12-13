@@ -25,7 +25,7 @@ func TestMCPSnippetUsesActualRequestAuthority(t *testing.T) {
 		{name: "trusted_direct", trustProxy: true},
 		{name: "configured_origin", publicURL: "https://console.test", wantOrigin: "https://console.test"},
 		{name: "trusted_configured_origin", trustProxy: true, publicURL: "https://console.test", wantOrigin: "https://console.test"},
-		{name: "forwarded_origin", trustProxy: true, publicURL: "https://console.test", forwardedHost: "panel.test:8443", forwardedProto: "https", wantOrigin: "https://panel.test:8443"},
+		{name: "forwarded_origin", trustProxy: true, publicURL: "https://console.test", forwardedHost: "panel.test:8443", forwardedProto: "https", wantOrigin: "https://console.test"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

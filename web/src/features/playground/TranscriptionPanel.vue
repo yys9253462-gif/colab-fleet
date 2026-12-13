@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { modelFetch } from "./modelFetch";
 import ModelMark from "../recipes/ModelMark.vue";
 import PreviewMark from "./PreviewMark.vue";
 import "./playgroundMedia.css";
 // 语音识别转写试验场面板（统一紧凑字号、支持拖拽上传、本地音频试听条、实时耗时取消与一键复制转写文本）
-import { onBeforeUnmount, ref, watch } from "vue";
+import { onDeactivated, onBeforeUnmount, ref, watch } from "vue";
 import { FileAudio2, KeyRound, Mic, RefreshCw, Rocket, Square, UploadCloud, X } from "lucide-vue-next";
 import { resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -176,12 +177,12 @@ async function transcribe(): Promise<void> {
   let lastHttpStatus = 0;
 
   try {
-    const res = await fetch(resolveApiUrl("/v1/audio/transcriptions"), {
+    const res = await modelFetch(resolveApiUrl("/v1/audio/transcriptions"), {
       method: "POST",
       headers: { Authorization: "Bearer " + props.apiKey.trim() },
       body: form,
       signal: controller.signal
-    });
+    }, 10 * 60_000);
     if (abortCtrl !== controller) return;
     lastHttpStatus = res.status;
     const raw = await res.text();
@@ -229,6 +230,10 @@ async function transcribe(): Promise<void> {
 onBeforeUnmount(() => {
   cancelTranscribe(false);
   revokePreview();
+});
+const mediaElements = ref<HTMLMediaElement | null>(null);
+onDeactivated(() => {
+  mediaElements.value?.pause();
 });
 </script>
 
@@ -293,7 +298,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <audio v-if="previewUrl" :src="previewUrl" controls class="w-full" />
+        <audio ref="mediaElements" v-if="previewUrl" :src="previewUrl" controls class="w-full" />
       </div>
 
       <label class="block space-y-1">
