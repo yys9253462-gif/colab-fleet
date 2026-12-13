@@ -47,7 +47,7 @@ const startingNodeId = ref<string | null>(null);
 const batchHeartbeating = ref(false);
 
 const accountsQuery = useAccountSummary(60_000);
-const nodesQuery = usePoolNodes(60_000);
+const nodesQuery = usePoolNodes(60_000, true);
 const invalidateAll = useInvalidatePoolData();
 
 const activeDeploymentsQuery = useQuery({

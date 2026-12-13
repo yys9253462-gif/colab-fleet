@@ -58,9 +58,19 @@ func TestCLISyncRecoversRuntimeStartWithoutBackdatingBilling(t *testing.T) {
 	created("reuse", "ep-old", early)
 	created("future", "ep-future", seen.Add(time.Hour))
 	inventory("first/ep-first", "?/ep-late", "reuse/ep-reuse", "future/ep-future")
+	triggered := make(chan string, 8)
+	s.SetOnRuntimeSync(func(accountID string) { triggered <- accountID })
 	result, err := s.completeCLIEnvironment(ctx, env.EnvironmentID)
 	if err != nil || result.Status != "registered" {
 		t.Fatalf("模拟注册失败 %v", err)
+	}
+	select {
+	case got := <-triggered:
+		if got != result.AccountID {
+			t.Fatal("通知了其他账号的运行时")
+		}
+	case <-time.After(time.Second):
+		t.Error("登录后没有自动触发纳管运行时核对")
 	}
 	check := func(ep, want string, observed time.Time) string {
 		t.Helper()

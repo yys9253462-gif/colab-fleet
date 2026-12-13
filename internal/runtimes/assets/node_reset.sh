@@ -51,6 +51,11 @@ if [ -n "$(echo $NEXUS_ALL)" ]; then
   [ -n "${alive:-}" ] && kill -KILL $alive 2>/dev/null || true
 fi
 rm -f /tmp/nexus_*_runner_*.sh /tmp/nexus_mm_server_*.py /tmp/nexus_vllm_*.log /tmp/nexus_gguf_*.log /tmp/nexus_mm_*.log /tmp/nexus_custom_*.log /tmp/nexus_*_path_*.txt 2>/dev/null || true
+for meta in /tmp/nexus_model_[0-9]*.json; do
+  port=${meta#/tmp/nexus_model_}
+  case "${port%.json}" in *[!0-9]*) continue ;; esac
+  rm -f -- "$meta" || exit 1
+done
 echo "[重置] 已清理部署脚本、推理日志与临时文件"
 if [ "$NEXUS_CLEAR_CACHE" = "1" ]; then
   rm -rf /tmp/nexus_mm_models /tmp/nexus_gguf_models /tmp/nexus-llama-dl-* "${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}" 2>/dev/null || true

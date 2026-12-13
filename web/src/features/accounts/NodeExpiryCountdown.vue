@@ -9,14 +9,14 @@ const expiry = computed(() => {
   const at = cloudNodeExpiryAt(props.node, props.nowMs);
   if (at == null) return null;
   const start = displayNodeStart(props.node, props.nowMs);
-  return { time: formatShortTime(at), leftMs: at - props.nowMs, start: formatShortTime(start.at), snapshot: start.snapshot };
+  return { time: formatShortTime(at), leftMs: at - props.nowMs, start: formatShortTime(start.at), source: start.source };
 });
 </script>
 
 <template>
-  <span v-if="showHostStart && expiry">承载显卡开卡 {{ expiry.start }}</span>
+  <span v-if="showHostStart && expiry">承载显卡{{ expiry.source === 'estimate' ? '估算开卡' : '开卡' }} {{ expiry.start }}</span>
   <span v-else-if="showHostStart && node.source_type === 'colab' && ['running', 'warm'].includes(node.status)">承载显卡纳管 {{ formatShortTime(node.created_at) }}</span>
-  <span v-if="expiry" :title="`开卡满 24 小时（${expiry.time}）预计自动销卡`">
+  <span v-if="expiry" :title="`开卡满 24 小时（${expiry.time}）为估算值，实际回收时间由云端决定`">
     距自动销卡还剩
     <span
       class="num-tabular font-medium"
@@ -28,7 +28,7 @@ const expiry = computed(() => {
     >
       {{ expiry.leftMs > 0 ? formatDuration(expiry.leftMs / 1000) : "已到预计销卡时间" }}
     </span>
-    <span class="text-nexus-muted">（{{ expiry.snapshot ? "按原面板快照" : "" }}预计 {{ expiry.time }} 销卡）</span>
+    <span class="text-nexus-muted">（{{ expiry.source === "snapshot" ? "按原面板快照" : "" }}预计 {{ expiry.time }} 销卡）</span>
   </span>
   <span v-else-if="node.source_type === 'colab' && ['running', 'warm'].includes(node.status)"
     title="尚未取得开卡时间，纳管时间只表示本面板首次发现显卡的时间">自动销卡时间待核实</span>

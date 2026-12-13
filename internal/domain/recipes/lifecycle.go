@@ -219,7 +219,11 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	}
 
 	hfEndpoint, hfToken := resolveHFEnvFromOS()
-	script, err := RenderDeployScriptWithEnv(rec, mergedParams, hfEndpoint, hfToken)
+	started, err := s.cloudStartForDeployment(ctx, dep.NodeID, dep.Mode)
+	if err != nil {
+		return DeploymentReconfigureResponse{}, fmt.Errorf("核对开卡时间失败: %w", err)
+	}
+	script, err := RenderDeployScriptWithEnv(rec, mergedParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 重新渲染启动脚本失败: %v", ErrBadRequest, err)
 	}

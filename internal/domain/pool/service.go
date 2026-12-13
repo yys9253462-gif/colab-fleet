@@ -8,6 +8,7 @@ import (
 	"log"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,6 +30,7 @@ type Service struct {
 	mode     core.RuntimeMode
 	operator ColabRuntimeOperator
 	nowFunc  func() time.Time
+	remote   atomic.Pointer[remoteNodeCache]
 
 	onNodeInvalidated       func(nodeID string)
 	sshReachabilityProbe    func(ctx context.Context, opts colab.SSHDirectOptions) error
@@ -116,7 +118,8 @@ const nodeSelectColumns = `
 	       n.colab_endpoint, n.cli_session_name,
 	       n.keep_alive_enabled, n.keep_alive_interval_seconds, n.keep_alive_count,
 	       n.last_keep_alive_at, n.last_keep_alive_error, n.allocated_region,
-	       n.mode, n.verified_stopped, n.last_heartbeat_at, n.created_at, n.updated_at, n.runtime_started_at
+	       n.mode, n.verified_stopped, n.last_heartbeat_at, n.created_at, n.updated_at, n.runtime_started_at,
+	       (COALESCE(a.status,'')='active')
 	FROM pool_nodes n
 	LEFT JOIN accounts a ON a.id = n.account_id
 `
@@ -159,6 +162,9 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 			return nil, PoolStats{}, scanErr
 		}
 		applyNodeDeploymentTelemetryOverlay(&node, depOverlay[node.ID], mode)
+		if depOverlay[node.ID].depCount == 0 {
+			s.observeRemoteNode(&node, true)
+		}
 		stats.TotalNodes++
 		if node.SourceType == "ssh" {
 			stats.SSHNodes++
@@ -279,6 +285,9 @@ func (s *Service) GetNode(ctx context.Context, nodeID string) (NodeOut, error) {
 	}
 	depOverlay := s.loadActiveDeploymentOverlayByNode(ctx, node.Mode)
 	applyNodeDeploymentTelemetryOverlay(&node, depOverlay[node.ID], node.Mode)
+	if s.remote.Load() != nil && depOverlay[node.ID].depCount == 0 && node.Mode == "live" && s.effectiveMode(ctx) == core.ModeLive {
+		s.observeRemoteNode(&node, false)
+	}
 	return node, nil
 }
 
@@ -300,6 +309,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 		&keepAliveInt, &n.KeepAliveIntervalSeconds, &n.KeepAliveCount,
 		&lastKeepAliveAt, &lastKeepAliveErr, &allocRegion,
 		&n.Mode, &verifiedInt, &n.LastHeartbeatAt, &n.CreatedAt, &n.UpdatedAt, &n.RuntimeStartedAt,
+		&n.remoteEligible,
 	)
 	if err != nil {
 		return NodeOut{}, err

@@ -32,6 +32,9 @@ func TestMain(m *testing.M) {
 
 func runAppCLIFixture(args []string) int {
 	dir := filepath.Dir(args[1])
+	if len(args) == 6 && strings.Join(args[2:], " ") == "--auth adc --public-api whoami" && os.Getenv("GOOGLE_APPLICATION_CREDENTIALS") == filepath.Join(dir, "web-adc.json") {
+		args = append(args[:2], "whoami")
+	}
 	if len(args) == 6 && args[2] == "drivemount" {
 		return runDriveFixture(dir)
 	}

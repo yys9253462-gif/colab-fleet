@@ -52,6 +52,7 @@ type TelemetrySnapshot struct {
 type NodeOut struct {
 	vramUsedObserved         bool
 	gpuUtilObserved          bool
+	remoteEligible           bool
 	ID                       string   `json:"id" doc:"节点唯一编号"`
 	Name                     string   `json:"name" doc:"节点展示名称"`
 	Note                     string   `json:"note" doc:"节点备注"`
@@ -92,6 +93,9 @@ type NodeOut struct {
 	LastHeartbeatAt          string   `json:"last_heartbeat_at" doc:"最近心跳时间"`
 	CreatedAt                string   `json:"created_at" doc:"节点创建时间"`
 	RuntimeStartedAt         *string  `json:"runtime_started_at,omitempty" doc:"已核实的云端运行时开卡时间（UTC），未知时省略"`
+	RemoteModels             []string `json:"remote_models,omitempty" doc:"同一云端实例只读识别的模型名称，不提供本地部署权限"`
+	RemoteObservedAt         *string  `json:"remote_observed_at,omitempty" doc:"最近一次成功观测远端实例的时间（UTC）"`
+	RuntimeEstimatedAt       *string  `json:"runtime_estimated_at,omitempty" doc:"从远端实例估计的开卡时间（UTC），仅供展示"`
 	UpdatedAt                string   `json:"updated_at" doc:"节点更新时间"`
 }
 

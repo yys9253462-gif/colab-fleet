@@ -4557,6 +4557,12 @@ export interface components {
             name: string;
             /** @description 节点备注 */
             note: string;
+            /** @description 同一云端实例只读识别的模型名称，不提供本地部署权限 */
+            remote_models?: string[] | null;
+            /** @description 最近一次成功观测远端实例的时间（UTC） */
+            remote_observed_at?: string;
+            /** @description 从远端实例估计的开卡时间（UTC），仅供展示 */
+            runtime_estimated_at?: string;
             /** @description 已核实的云端运行时开卡时间（UTC），未知时省略 */
             runtime_started_at?: string;
             /** @description 节点来源：colab 或 ssh */

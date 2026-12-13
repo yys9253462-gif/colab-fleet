@@ -95,7 +95,7 @@ const updatingKeepAlive = reactive(new Set<string>());
 
 const depsQuery = useQuery(deploymentListQuery({ limit: 100 }));
 const accountsQuery = useAccountSummary(60_000);
-const nodesQuery = usePoolNodes(60_000);
+const nodesQuery = usePoolNodes(60_000, true);
 const recipesQuery = useQuery({
   queryKey: ["recipes-catalog"],
   queryFn: () => apiFetch<{ items: RecipeOut[] | null; total: number }>("/api/recipes")
@@ -256,6 +256,17 @@ const idleOnlineCount = computed(() =>
   mergedNodeItems.value.filter(item => !item.busyModels.length && item.remote === undefined).length
 );
 const hasRemoteNodes = computed(() => mergedNodeItems.value.some(item => item.remote !== undefined));
+// 同一远端模型可以出现在不同显卡上。单独供检索与展示，避免混入本站的管理、探活和清理流程。
+const remoteModels = computed(() => mergedNodeItems.value.flatMap(({ node, remote }) =>
+  remote?.automatic ? remote.models.map(name => ({ name, node })) : []
+));
+const remoteMatches = computed(() => {
+  if (statusFilter.value !== "active" && statusFilter.value !== "all") return [];
+  const query = debouncedSearch.value.trim().toLowerCase();
+  return !query ? remoteModels.value : remoteModels.value.filter(({ name, node }) =>
+    [name, node.name, node.gpu_type].some(text => text?.toLowerCase().includes(query))
+  );
+});
 
 // 同一轮经常有多个部署同时就绪。首个状态变化启动短计时，慢探测不会推迟已有的刷新。
 let listRefreshTimer: number | undefined;
@@ -680,6 +691,7 @@ function refreshAll(): void {
 
     <DeploymentOverview
       :active-count="activeDeployments.length"
+      :remote-count="remoteModels.length"
       :covered-count="activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length"
       :online-count="onlineNodes.length"
       :idle-count="idleOnlineCount"
@@ -690,6 +702,7 @@ function refreshAll(): void {
 
     <OnlineNodesBanner
       :items="mergedNodeItems"
+      :now-ms="nowMs"
       :idle-count="idleOnlineCount"
       :pinned-id="pinnedNode?.id"
       :has-pinned-results="Boolean(pinnedNode && filteredDeployments.some(isPinnedDeployment))"
@@ -725,10 +738,10 @@ function refreshAll(): void {
       <div role="group" aria-label="部署状态" class="deployment-filters">
         <button
           v-for="tab in [
-            { k: 'active', l: '运行中', c: totalRunningCount, danger: false },
+            { k: 'active', l: '运行中', c: totalRunningCount + remoteModels.length, danger: false },
             { k: 'failed', l: '失败', c: totalFailedCount, danger: totalFailedCount > 0 },
             { k: 'ended', l: '已结束', c: totalEndedCount, danger: false },
-            { k: 'all', l: '全部', c: totalAllCount, danger: false }
+            { k: 'all', l: '全部', c: totalAllCount + remoteModels.length, danger: false }
           ]"
           :key="tab.k"
           type="button"
@@ -751,6 +764,17 @@ function refreshAll(): void {
         <Trash2 class="size-4" aria-hidden="true" /><span>清理历史</span>
       </button>
     </div>
+
+    <section v-if="remoteMatches.length" aria-label="远端模型" class="remote-list nexus-card">
+      <h3>远端模型 {{ remoteMatches.length }} · 只读</h3>
+      <p>自动同步自云端实例，请在原面板管理这些模型。</p>
+      <ul>
+        <li v-for="item of remoteMatches" :key="item.node.id + ':' + item.name">
+          <strong>{{ item.name }}</strong>
+          <span>{{ item.node.name }}</span>
+        </li>
+      </ul>
+    </section>
 
     <!-- 首屏 1:1 等高加载骨架屏（对齐真实部署卡高度与底部操作栏，消灭冷启 CLS 跳动） -->
     <div v-if="depsQuery.isLoading.value && deployments.length === 0" class="space-y-4">
@@ -785,17 +809,17 @@ function refreshAll(): void {
     </div>
 
     <EmptyState
-      v-else-if="filteredDeployments.length === 0"
+      v-else-if="filteredDeployments.length === 0 && !remoteMatches.length"
       illustration="models"
       :title="statusFilter !== 'active' ? '暂无匹配的模型部署记录' : hasRemoteNodes ? '本面板暂无运行中的模型' : '当前没有运行中的在线模型'"
       :description="hasRemoteNodes
-        ? '上方显卡可展示原面板的只读快照。查看实时状态或管理这些模型，请回到原面板。'
+        ? '异地显卡的模型会自动同步，查看和操作原部署请回到原面板。'
         : '从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。'"
       primary-label="前往模型配方广场"
       @primary="void router.push('/recipes')"
     />
 
-    <div v-else class="space-y-4">
+    <div v-else-if="filteredDeployments.length" class="space-y-4">
       <DeploymentCard
         v-for="dep in pagedDeployments"
         :key="dep.id"
@@ -966,6 +990,19 @@ function refreshAll(): void {
   padding: .75rem;
 }
 .deployment-search { flex: 1 1 15rem; }
+.remote-list { padding: .875rem 1rem; color: var(--nexus-muted); font-size: var(--nexus-label-size); }
+.remote-list h3, .remote-list strong { font-weight: 600; color: var(--nexus-text); }
+.remote-list p { margin: .25rem 0 .5rem; }
+.remote-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .25rem .75rem;
+  border-top: 1px solid var(--nexus-border);
+  padding-block: .625rem;
+  overflow-wrap: anywhere;
+}
 .deployment-search input {
   background: var(--nexus-bg);
   min-height: max(2.5rem, var(--nexus-control-size));

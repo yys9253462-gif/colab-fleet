@@ -413,6 +413,19 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			audit["logged_cu_consumed"] = loggedConsumed
 		}
 		s.writeAuditLog(ctx, actor, "account.sync_live", accountID, "ok", detail, audit)
+		if (profileDir != "" || publicV1Beta) && len(syncedNodes) > 0 {
+			s.mutateCbMu.RLock()
+			fn := s.onRuntimeSync
+			s.mutateCbMu.RUnlock()
+			if fn != nil {
+				for _, n := range syncedNodes {
+					if !strings.HasPrefix(n.ID, "node-race-") && (n.Status == "running" || n.Status == "warm") {
+						fn(accountID)
+						break
+					}
+				}
+			}
+		}
 	}
 
 	return &SyncAccountResult{

@@ -43,4 +43,5 @@ for attempt in range(4):
 sys.exit("目标端口仍在监听，无法确认模型进程已停止")
 __NEXUS_CHECK_PORT__
 fi
+rm -f -- "/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json" || exit 1
 echo "__NEXUS_PORT_GUARD_DONE__"

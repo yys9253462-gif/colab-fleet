@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
@@ -27,16 +28,17 @@ func (VLLMAdapter) EngineKind() string { return string(catalog.EngineVLLM) }
 
 // RenderScript 生成 vLLM 高速安装、架构预检、PTX 自愈与动态解析器启动脚本。
 func (VLLMAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
-	return (VLLMAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+	return (VLLMAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
 
-func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	modelID := resolveModelName(recipe, mergedParams)
 	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
 	maxLen := extractIntParam(mergedParams, recipe.WorkflowJSON, "max_model_len", 16384)
 	quant := extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", recipe.DefaultQuant)
 	pkgs := extractStringSlice(recipe.WorkflowJSON, "packages")
 	return runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
+		CardStart:     started,
 		ModelID:       modelID,
 		Port:          port,
 		MaxModelLen:   maxLen,
@@ -55,10 +57,10 @@ func (GGUFAdapter) EngineKind() string { return string(catalog.EngineLlamaServer
 
 // RenderScript 生成原生 CUDA llama-server 自动安装、智能选片与 --reasoning-format 自动识别启动脚本。
 func (GGUFAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
-	return (GGUFAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+	return (GGUFAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
 
-func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	modelID := resolveModelName(recipe, mergedParams)
 	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
 	quantTag := extractStringParam(mergedParams, recipe.WorkflowJSON, "quant_tag", "Q4_K_M")
@@ -66,6 +68,7 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	// BUG-V2-10：同时兼容 ngl 与内置清单中使用的 gpu_layers 参数名
 	ngl := extractIntParamAny(mergedParams, recipe.WorkflowJSON, []string{"ngl", "gpu_layers"}, 99)
 	return runtimes.RenderLlamaLauncher(runtimes.LlamaParams{
+		CardStart:  started,
 		ModelID:    modelID,
 		QuantTag:   quantTag,
 		CtxSize:    ctxSize,
@@ -91,10 +94,10 @@ func (d DiffusersAdapter) EngineKind() string {
 
 // RenderScript 生成隔离虚拟环境、防毒视觉/音频扩展补装与多模态 HTTP 推理服务端启动脚本。
 func (d DiffusersAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
-	return d.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+	return d.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
 
-func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	defaultPort := 8188
 	defaultRes := "1024x1024"
 	if d.Modality == "video" {
@@ -108,6 +111,7 @@ func (d DiffusersAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map
 	}
 	return runtimes.RenderMultimodalLauncher(runtimes.MultimodalParams{
 		Modality:        d.Modality,
+		CardStart:       started,
 		ModelID:         modelID,
 		PipelineKind:    extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
 		Port:            extractPort(mergedParams, recipe.WorkflowJSON, defaultPort),
@@ -131,12 +135,13 @@ func (AudioAdapter) EngineKind() string { return string(catalog.EngineTTSServer)
 
 // RenderScript 生成隔离虚拟环境音频与音乐推理服务启动脚本。
 func (AudioAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
-	return (AudioAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+	return (AudioAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
 
-func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+func (AudioAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	return runtimes.RenderMultimodalLauncher(runtimes.MultimodalParams{
 		Modality:        "audio",
+		CardStart:       started,
 		ModelID:         resolveModelName(recipe, mergedParams),
 		PipelineKind:    extractStringParam(mergedParams, recipe.WorkflowJSON, "pipeline_kind", ""),
 		Port:            extractPort(mergedParams, recipe.WorkflowJSON, 8090),
@@ -157,10 +162,10 @@ func (CustomAdapter) EngineKind() string { return "custom" }
 
 // RenderScript 安全渲染自定义配方的启动命令脚本（默认不注入 HuggingFace 令牌）。
 func (CustomAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoint string) (string, error) {
-	return (CustomAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "")
+	return (CustomAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
 
-func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	rawCmd := strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"]))
 	if rawCmd == "" {
 		return "", fmt.Errorf("自定义配方缺少非空的 workflow_json.start_command")
@@ -181,7 +186,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	if err != nil {
 		return "", err
 	}
-	portGuard, err := runtimes.RenderPortCleanup(port)
+	portGuard, err := runtimes.RenderLaunchPortGuard(port, modelID, started)
 	if err != nil {
 		return "", err
 	}
@@ -316,7 +321,7 @@ func validateAudioStartCommand(workflow map[string]any) error {
 }
 
 type envAwareAdapter interface {
-	renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error)
+	renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error)
 }
 
 // RenderDeployScript 通过对应引擎适配器为任意配方生成完整可执行的远端部署脚本。
@@ -325,13 +330,17 @@ func RenderDeployScript(recipe RecipeOut, mergedParams map[string]any, hfEndpoin
 }
 
 // RenderDeployScriptWithEnv 在渲染远端部署脚本时同步透传安全校验后的 HF_ENDPOINT 与 HF_TOKEN。
-func RenderDeployScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string) (string, error) {
+func RenderDeployScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, runtimeStart ...time.Time) (string, error) {
 	adapter := ResolveAdapter(recipe)
 	if usesQwen4NativeKV(recipe, mergedParams) && adapter.EngineKind() != string(catalog.EngineVLLM) {
 		return "", fmt.Errorf("BF16 权重与 NVFP4 缓存组合需要 vLLM 引擎")
 	}
 	if aware, ok := adapter.(envAwareAdapter); ok {
-		return aware.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, hfToken)
+		var started time.Time
+		if len(runtimeStart) == 1 {
+			started = runtimeStart[0]
+		}
+		return aware.renderScriptWithEnv(recipe, mergedParams, hfEndpoint, hfToken, started)
 	}
 	return adapter.RenderScript(recipe, mergedParams, hfEndpoint)
 }

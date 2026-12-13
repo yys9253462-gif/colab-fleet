@@ -173,7 +173,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	}
 
 	hfEndpoint, hfToken := resolveHFEnvFromOS()
-	script, err := RenderDeployScriptWithEnv(rec, mergedParams, hfEndpoint, hfToken)
+	started, err := s.cloudStartForDeployment(ctx, node.ID, mode)
+	if err != nil {
+		return RecipeDeploymentOut{}, fmt.Errorf("核对开卡时间失败: %w", err)
+	}
+	script, err := RenderDeployScriptWithEnv(rec, mergedParams, hfEndpoint, hfToken, started)
 	if err != nil {
 		return RecipeDeploymentOut{}, fmt.Errorf("%w: 渲染部署脚本失败: %v", ErrBadRequest, err)
 	}

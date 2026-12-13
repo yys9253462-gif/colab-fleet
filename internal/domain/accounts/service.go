@@ -87,7 +87,15 @@ type Service struct {
 	cliWebReserved   int // 已预占、尚未写入 cliWebSessions 的网页登录名额（受 cliWebMu 保护）
 	mutateCbMu       sync.RWMutex
 	onAccountMutated func(accountID string)
+	onRuntimeSync    func(accountID string)
 	onBatchesChanged func()
+}
+
+// SetOnRuntimeSync 在 CLI 账号同步完成后通知已纳管节点的观察器。
+func (s *Service) SetOnRuntimeSync(fn func(accountID string)) {
+	s.mutateCbMu.Lock()
+	s.onRuntimeSync = fn
+	s.mutateCbMu.Unlock()
 }
 
 // SetOnAccountMutated 注册账号删除或变更后的下游缓存驱逐回调（如驱逐原生 CLI 核验缓存）。

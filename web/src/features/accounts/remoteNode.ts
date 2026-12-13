@@ -9,6 +9,7 @@ type Snapshot = {
   startedAt: number | null;
   models: string[];
 };
+type RemoteSummary = Pick<Snapshot, "capturedAt" | "models"> & { automatic: boolean };
 
 const day = 24 * 3_600_000;
 const prefix = "nexus:card-snapshot:";
@@ -68,8 +69,19 @@ export async function exportSnapshot(node: Node, models: string[], startedAt: nu
   return validate({ version: 1, fingerprint: await fingerprint(node), models, startedAt, capturedAt }, node, Date.now());
 }
 
+// 成功的观测（包括未发现服务）优先于历史快照。没有观测时，允许查看以前导入的文件。
+export function remoteNodeSummary(node: Node, now = Date.now()): RemoteSummary | null {
+  if (!isDiscoveredCloud(node) || node.mode !== "live") return null;
+  const at = Date.parse(node.remote_observed_at ?? "");
+  if (Number.isFinite(at) && at <= now + 60_000) {
+    return { capturedAt: at, models: node.remote_models ?? [], automatic: true };
+  }
+  const saved = savedNodeSnapshot(node, now);
+  return saved && { capturedAt: saved.capturedAt, models: saved.models, automatic: false };
+}
+
 // 快照只供当前标签页查看，不写入部署、账本或网关。刷新后重新验证云端实例。
-export function remoteNodeSummary(node: Node, now = Date.now()): Snapshot | null {
+export function savedNodeSnapshot(node: Node, now = Date.now()): Snapshot | null {
   if (!isDiscoveredCloud(node) || !node.colab_endpoint || node.mode !== "live") return null;
   const storageKey = key(node);
   const identity = storageKey + node.colab_endpoint;
@@ -103,7 +115,7 @@ export async function importSnapshot(node: Node, file: File) {
   const s = validate(data, node, Date.now());
   if (s.fingerprint !== await fingerprint(node)) throw new Error("快照不属于这张显卡，请核对原面板中的云端实例。");
   if (revision !== sessionRevision) throw new Error("登录状态已变化，请重新导入。");
-  if ((remoteNodeSummary(node)?.capturedAt ?? 0) > s.capturedAt) throw new Error("已有更新的快照。");
+  if ((savedNodeSnapshot(node)?.capturedAt ?? 0) > s.capturedAt) throw new Error("已有更新的快照。");
   try { sessionStorage.setItem(key(node), JSON.stringify(s)); } catch { /* 浏览器禁用存储时仅在内存展示。 */ }
   records.set(key(node) + node.colab_endpoint, s);
 }

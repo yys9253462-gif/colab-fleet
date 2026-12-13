@@ -61,6 +61,7 @@ type Application struct {
 	instanceID    string
 	controlCancel context.CancelFunc
 	controlDone   chan struct{}
+	remoteCancel  context.CancelFunc
 }
 
 // New 初始化数据库、加密保险箱、总线、原生隧道与全量十大业务域，并按进程角色挂载对应路由。
@@ -377,6 +378,26 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		startedAt:  time.Now(),
 		instanceID: uuid.NewString(),
 	}
+	if settings.HasControl() {
+		lifetime, cancel := context.WithCancel(ctx)
+		a.remoteCancel = cancel
+		poolSvc.SetRemoteNodeProbe(lifetime, bridge.observeRemoteNode)
+		pending := make(chan struct{}, 4)
+		accSvc.SetOnRuntimeSync(func(accountID string) {
+			select {
+			case pending <- struct{}{}:
+				go func() {
+					defer func() { <-pending }()
+					check, done := context.WithTimeout(lifetime, 3*time.Second)
+					defer done()
+					if err := poolSvc.RefreshRemoteNodes(check, accountID); err != nil && lifetime.Err() == nil {
+						log.Print("同步后暂未能核对云端模型，显卡列表刷新时重试")
+					}
+				}()
+			default: // 查询名额已满时由显卡列表轮询补查。
+			}
+		})
+	}
 	a.wireClusterControl()
 	a.startClusterControlLoop()
 	a.mountRoutes()
@@ -386,6 +407,9 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 // MarkShuttingDown 切换服务进入停机排水态（使 /api/ready 立刻返回 503，并毫秒级关闭全部 SSE/WS 长连接）。
 func (a *Application) MarkShuttingDown() {
 	a.shuttingDown.Store(true)
+	if a.remoteCancel != nil {
+		a.remoteCancel()
+	}
 	if a.Racer != nil {
 		a.Racer.CloseStreams()
 	}

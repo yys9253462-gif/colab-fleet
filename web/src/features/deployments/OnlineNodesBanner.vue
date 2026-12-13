@@ -3,6 +3,7 @@ import { Cloud, Pin, Server, Terminal, Thermometer } from "lucide-vue-next";
 import NodeChip from "./NodeChip.vue";
 import type { components } from "@/shared/api/schema.generated";
 import { missingCloudReadings, type remoteNodeSummary } from "@/features/accounts/remoteNode";
+import NodeExpiryCountdown from "@/features/accounts/NodeExpiryCountdown.vue";
 import { formatShortTime } from "@/shared/utils/format";
 import { useUiStore } from "@/shared/stores/uiStore";
 import {
@@ -27,6 +28,7 @@ export interface MergedNodeStatus {
 
 defineProps<{
   items: MergedNodeStatus[];
+  nowMs: number;
   idleCount: number;
   pinnedId?: string;
   hasPinnedResults: boolean;
@@ -89,10 +91,10 @@ function vramTone(pct: number): string {
               </div>
               <div v-if="item.remote !== undefined" class="remote-status">
                 <template v-if="item.remote">
-                  <span class="num-tabular">原面板快照 · {{ formatShortTime(item.remote.capturedAt) }} · 只读</span>
-                  <div>{{ item.remote.models.join("、") || "快照中没有运行中的模型" }}</div>
+                  <span class="num-tabular">{{ item.remote.automatic ? "自动同步" : "原面板快照" }} · {{ formatShortTime(item.remote.capturedAt) }} · 只读</span>
+                  <div>{{ item.remote.models.join("、") || "未检测到模型服务" }}</div>
                 </template>
-                <template v-else>远端模型待核实，请到显卡池导入原面板快照</template>
+                <template v-else>远端模型待核实，面板会自动核对，可在显卡池查看原面板快照</template>
               </div>
               <div v-else class="node-load">
                 <template v-if="item.busyModels.length">
@@ -155,6 +157,9 @@ function vramTone(pct: number): string {
               <Pin :class="{ 'fill-current': pinnedId === item.node.id }" aria-hidden="true" />
               {{ pinnedId === item.node.id ? "已置顶" : "置顶" }}
             </button>
+          </div>
+          <div v-if="item.remote !== undefined" class="remote-time">
+            <NodeExpiryCountdown :node="item.node" :now-ms="nowMs" show-host-start />
           </div>
         </div>
       </div>
@@ -221,6 +226,15 @@ function vramTone(pct: number): string {
 .node-load { margin-top: .2rem; color: var(--nexus-secondary); }
 .remote-status { margin-top: .2rem; overflow-wrap: anywhere; }
 .remote-status div { color: var(--nexus-text); }
+.remote-time {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem .75rem;
+  border-top: 1px solid var(--nexus-border);
+  padding-top: .5rem;
+  font-variant-numeric: tabular-nums;
+}
 .load-state { color: var(--nexus-muted); font-weight: 550; gap: .375rem; }
 .load-state::before {
   content: "";

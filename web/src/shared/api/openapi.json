@@ -5419,6 +5419,24 @@
             "description": "节点备注",
             "type": "string"
           },
+          "remote_models": {
+            "description": "同一云端实例只读识别的模型名称，不提供本地部署权限",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "remote_observed_at": {
+            "description": "最近一次成功观测远端实例的时间（UTC）",
+            "type": "string"
+          },
+          "runtime_estimated_at": {
+            "description": "从远端实例估计的开卡时间（UTC），仅供展示",
+            "type": "string"
+          },
           "runtime_started_at": {
             "description": "已核实的云端运行时开卡时间（UTC），未知时省略",
             "type": "string"

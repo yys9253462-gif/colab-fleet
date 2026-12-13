@@ -1,5 +1,5 @@
 import type { components } from "@/shared/api/schema.generated";
-import { remoteNodeSummary } from "./remoteNode";
+import { isDiscoveredCloud, savedNodeSnapshot } from "./remoteNode";
 
 type Node = components["schemas"]["PoolNodeOut"];
 
@@ -31,17 +31,26 @@ export function nodeStartInfo(node: Node, nowMs: number) {
   return { at: recorded, exact };
 }
 
-// 原面板快照仅用于展示，余额计算继续使用本站及官方记录。
+// 运行时估计和原面板快照仅用于展示，余额计算继续使用本站及官方记录。
 export function displayNodeStart(node: Node, nowMs: number) {
   const start = nodeStartInfo(node, nowMs);
-  const saved = start.exact ? null : remoteNodeSummary(node, nowMs)?.startedAt;
-  return saved != null ? { at: saved, exact: true, snapshot: true } : { ...start, snapshot: false };
+  if (start.exact) return { at: start.at, source: "confirmed" as const };
+  if (isDiscoveredCloud(node) && node.mode === "live") {
+    const estimated = parseNodeTimestamp(node.runtime_estimated_at);
+    if (estimated != null && estimated > 0 && estimated <= nowMs + CLOCK_TOLERANCE_MS &&
+        (start.at == null || estimated <= start.at + CLOCK_TOLERANCE_MS)) {
+      return { at: estimated, source: "estimate" as const };
+    }
+    const saved = savedNodeSnapshot(node, nowMs)?.startedAt;
+    if (saved != null) return { at: saved, source: "snapshot" as const };
+  }
+  return { at: start.at, source: "recorded" as const };
 }
 
 export function cloudNodeExpiryAt(node: Node, nowMs: number): number | null {
   if (node.source_type !== "colab" || (node.status !== "running" && node.status !== "warm")) return null;
-  const { at, exact } = displayNodeStart(node, nowMs);
-  return !exact || at === null ? null : at + 24 * 3_600_000;
+  const { at, source } = displayNodeStart(node, nowMs);
+  return source === "recorded" || at === null ? null : at + 24 * 3_600_000;
 }
 
 export function needsReleaseCheck(node: Node): boolean {

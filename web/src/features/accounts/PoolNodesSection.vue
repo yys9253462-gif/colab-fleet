@@ -96,11 +96,19 @@ const ui = useUiStore();
 
 const { nowMs, nodePoints } = useNodeAccountPoints(() => props.accounts, () => props.nodes, () => props.accountMode);
 
-function nodeUptimeText(node: PoolNodeOut): string {
-  const { at: started } = displayNodeStart(node, nowMs.value);
-  if (started === null) return "--";
-  return formatDuration(Math.max(0, (nowMs.value - started) / 1000));
-}
+const timeLabels = {
+  confirmed: ["开卡", "已运行", "抢卡回执或官方会话记录确认的开卡时间"],
+  estimate: ["估算开卡", "约已运行", "依据远端运行时估算，仅供参考，不影响账本和计费"],
+  snapshot: ["开卡", "已运行", "原面板快照中的开卡时间"],
+  recorded: ["纳管", "已纳管", "本站纳管这张卡的时间，实际开卡可能更早"]
+};
+
+const runtimeByNode = computed(() => Object.fromEntries(props.nodes.map(node => {
+  const { at, source } = displayNodeStart(node, nowMs.value);
+  const [label, elapsed, title] = timeLabels[source];
+  const duration = at === null ? "--" : formatDuration(Math.max(0, (nowMs.value - at) / 1000));
+  return [node.id, { label, elapsed: node.source_type === "ssh" ? "已运行" : elapsed, title, time: formatShortTime(at), duration }];
+})));
 
 function balanceRunsOutBeforeExpiry(node: PoolNodeOut): boolean {
   const expiresAt = cloudNodeExpiryAt(node, nowMs.value);
@@ -306,9 +314,8 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               <ArrowUpRight />
             </button>
           </div>
-          <span v-else-if="isDiscoveredCloud(node) && !node.colab_endpoint" class="idle-message">远端模型待核实，请同步账号</span>
           <span v-else-if="!isDiscoveredCloud(node) || node.mode !== 'live'" class="idle-message">未搭建模型（显卡空闲）</span>
-          <NodeSnapshot v-if="node.source_type === 'colab' && node.mode === 'live' && node.colab_endpoint && ['running', 'warm'].includes(node.status)"
+          <NodeSnapshot v-if="node.source_type === 'colab' && node.mode === 'live' && (node.colab_endpoint || isDiscoveredCloud(node)) && ['running', 'warm'].includes(node.status)"
             :node="node" :models="nodeDeployments(node.id).map(d => d.name)" :now-ms="nowMs"
             :observed-at="deploymentsObservedAt" :receiving="isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
         </div>
@@ -340,11 +347,11 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
         </div>
 
         <div v-if="node.status === 'running' || node.status === 'warm'" class="node-runtime">
-          <span :title="displayNodeStart(node, nowMs).snapshot ? '原面板快照中的开卡时间' : displayNodeStart(node, nowMs).exact ? '抢卡回执或官方会话记录确认的开卡时间' : '本站纳管这张卡的时间，实际开卡可能更早'">
+          <span :title="runtimeByNode[node.id].title">
             <CalendarClock aria-hidden="true" />
-            <span>{{ displayNodeStart(node, nowMs).exact ? "开卡" : "纳管" }} <strong>{{ formatShortTime(displayNodeStart(node, nowMs).at) }}</strong></span>
+            <span>{{ runtimeByNode[node.id].label }} <strong>{{ runtimeByNode[node.id].time }}</strong></span>
           </span>
-          <span><Hourglass aria-hidden="true" /><span>{{ node.source_type === "colab" && !displayNodeStart(node, nowMs).exact ? "已纳管" : "已运行" }} <strong>{{ nodeUptimeText(node) }}</strong></span></span>
+          <span><Hourglass aria-hidden="true" /><span>{{ runtimeByNode[node.id].elapsed }} <strong>{{ runtimeByNode[node.id].duration }}</strong></span></span>
           <span v-if="node.source_type === 'colab'" class="node-expiry">
             <Clock3 /><NodeExpiryCountdown :node="node" :now-ms="nowMs" />
           </span>

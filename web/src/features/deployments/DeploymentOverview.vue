@@ -5,6 +5,7 @@ import CopyButton from "@/shared/components/CopyButton.vue";
 
 defineProps<{
   activeCount: number;
+  remoteCount: number;
   coveredCount: number;
   onlineCount: number;
   idleCount: number;
@@ -24,7 +25,10 @@ defineProps<{
       </div>
       <div class="metric-number nexus-display">
         <div v-if="loading" class="nexus-skeleton h-7 w-16" />
-        <template v-else>{{ activeCount }} <span class="metric-unit">个</span></template>
+        <template v-else>
+          {{ activeCount + remoteCount }} <span class="metric-unit">个</span>
+          <span v-if="remoteCount" class="metric-unit">含远端 {{ remoteCount }} 个</span>
+        </template>
       </div>
       <div class="metric-note">
         <div v-if="nodesLoading || loading" class="nexus-skeleton h-3.5 w-32 max-w-full" />
@@ -41,7 +45,8 @@ defineProps<{
         <div v-if="loading" class="nexus-skeleton h-7 w-20" />
         <template v-else>{{ coveredCount }} <span class="denominator">/ {{ activeCount }}</span></template>
       </div>
-      <div class="metric-note">停服后自动吊销<span class="hidden sm:inline">专属密钥</span></div>
+      <div v-if="remoteCount" class="metric-note">仅统计本面板部署的模型</div>
+      <div v-else class="metric-note">停服后自动吊销<span class="hidden sm:inline">专属密钥</span></div>
     </div>
 
     <div class="metric-card nexus-card-hover gateway">

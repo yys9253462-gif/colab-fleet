@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 //go:embed assets/*.py assets/*.sh
@@ -29,6 +30,7 @@ var (
 
 // VLLMParams 描述渲染 vLLM 启动脚本所需的强类型参数。
 type VLLMParams struct {
+	CardStart     time.Time
 	ModelID       string
 	Port          int
 	MaxModelLen   int
@@ -40,6 +42,7 @@ type VLLMParams struct {
 
 // LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
 type LlamaParams struct {
+	CardStart  time.Time
 	ModelID    string
 	QuantTag   string
 	CtxSize    int
@@ -51,6 +54,7 @@ type LlamaParams struct {
 
 // MultimodalParams 描述渲染图像/音画视频/语音与音乐多模态推理服务启动脚本的参数。
 type MultimodalParams struct {
+	CardStart      time.Time
 	Modality       string // image | video | audio
 	ModelID        string
 	PipelineKind   string
@@ -260,7 +264,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		quantFlags = ""
 	}
 	pkgs := sanitizePipList(append([]string{"vllm"}, p.Packages...))
-	portGuard, err := RenderPortCleanup(port)
+	portGuard, err := RenderLaunchPortGuard(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
 	}
@@ -318,7 +322,7 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	portGuard, err := RenderPortCleanup(port)
+	portGuard, err := RenderLaunchPortGuard(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
 	}
@@ -411,7 +415,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	allPkgs := sanitizePipList(append(basePkgs, p.Packages...))
 	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs)
 	ignores := sanitizeIgnorePatterns(p.IgnorePatterns, preferFP16 == "1")
-	portGuard, err := RenderPortCleanup(port)
+	portGuard, err := RenderLaunchPortGuard(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
 	}
