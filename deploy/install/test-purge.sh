@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# 仅用当前普通用户的临时目录与命令替身。禁止以宿主 root 身份执行清理测试。
+set -euo pipefail
+((EUID != 0)) || { echo '需要普通用户运行本测试' >&2; exit 1; }
+src=$(realpath "${1:-$(dirname "$0")/../../install.sh}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+export HOME=$work TERM=dumb
+grep -q '^purge_install() {' "$src" || { echo '失败：没有彻底卸载入口'; exit 1; }
+
+# 只提取待测函数，替换绝对路径。用本地普通用户 UID 代替安装器所在系统的 root。
+{
+  sed -n '/^check_database() {$/,/^}$/p; /^remove_install() {$/,/^}$/p; /^purge_[a-z_]*() {$/,/^}$/p; /^confirm_purge() {$/,/^}$/p; /^disable_panel_updates() {$/,/^}$/p; /^managed() /p; /^require_managed() /p; /^saved() /p; /^ask() /p; /^say() /p; /^die() /p' "$src"
+} | sed -e "s|/var/lib/colab-nexus-v2|$work/lab/data|g" \
+    -e "s|/var/backups/colab-nexus-v2|$work/lab/backups|g" \
+    -e "s|/opt/colab-nexus-v2|$work/lab/app|g" \
+    -e "s|/etc/colab-nexus-v2|$work/lab/conf|g" \
+    -e "s|/run/colab-fleet-update|$work/lab/run|g" \
+    -e "s|/var/lib/colab-fleet-updater|$work/lab/updater|g" > functions
+bash -n functions
+mkdir -p bin
+# 即使宿主有同名命令，也不允许操作真实服务和用户。
+for tool in userdel groupdel systemctl service usermod pkill killall; do
+  printf '#!/bin/sh\nexit 99\n' >"bin/$tool"
+  chmod 700 "bin/$tool"
+done
+cat >case.sh <<'CASE'
+set -euo pipefail
+base=$PWD/lab
+data=$base/data app=$base/app conf=$base/conf backup_dir=$base/backups
+retained_marker=$base/data-retained retained_mode=$base/data-retained-mode
+purge_state=$retained_marker.purging
+update_run=$base/run update_state=$base/updater update_unit=$base/update
+update_tmpfiles=$base/update.conf menu_cmd=$base/bin/colab-fleet unit=$base/panel.service
+user=colab-nexus-svc service=colab-nexus-v2.service
+marker='星穹算力台 VPS 安装器 1'
+action=$1 interactive=1 dry=0 retained=0 danger='' reset=''
+[[ -f $conf/managed ]] || retained=1
+source ./functions
+systemctl() {
+  case $1 in
+    disable)
+      echo "$*" >>events
+      [[ $* != *"$service" || ! -e refuse-stop ]] || return 1
+      [[ $* != *"$service" ]] || touch stopped
+      if [[ $* == *"$service" && -f race ]]; then
+        python3 -c "import sqlite3; db=sqlite3.connect('lab/data/nexus_v2.db');db.execute(\"INSERT INTO racer_tasks VALUES('pending')\");db.commit()"
+      fi;;
+    daemon-reload) :;;
+    show)
+      if [[ $* == *LoadState* ]]; then
+        if [[ -e $unit || -e foreign ]]; then echo loaded; else echo not-found; fi
+      elif [[ $* == *FragmentPath* ]]; then echo "$unit"
+      elif [[ $* == *User* ]]; then echo "$user"
+      elif [[ $* == *ExecStart* ]]; then echo "{ path=$app/colab-nexus ; argv[]=$app/colab-nexus serve ; }"
+      elif [[ $* == *ActiveState* ]]; then echo inactive
+      else return 1; fi;;
+    is-active) [[ ! -e stopped && -e $unit ]];;
+    *) return 1;;
+  esac
+}
+proxy_transaction() { [[ $1 == remove ]] && echo 'proxy removed' >>events; }
+getent() {
+  case "$1" in
+    passwd)
+      [[ ! -e deleted ]] || return 2
+      echo "$user:x:827:827:fixture:$(if [[ -e wrong-home ]]; then echo /home/other; else echo "$data"; fi):/usr/sbin/nologin";;
+    group) [[ ! -e group-deleted ]] || return 2; echo "$user:x:827:";;
+    *) return 1;;
+  esac
+}
+stat() {
+  if [[ $1 == -c && $2 == %u ]]; then
+    if [[ ${!#} == "$data" ]]; then echo 827; else echo 0; fi
+  else command stat "$@"; fi
+}
+userdel() { [[ $# == 1 && $1 == "$user" && ! -e refuse-user && ! -e $unit ]] || return 1; touch deleted; }
+groupdel() { [[ $1 == "$user" && -f deleted && ! -e refuse-group ]] || return 1; touch group-deleted; }
+case $action in
+  remove) remove_install;;
+  purge) purge_install;;
+esac
+CASE
+export PATH="$work/bin:/usr/bin:/bin"
+fresh() {
+  rm -rf -- "$work/lab"
+  rm -f -- deleted group-deleted refuse-user refuse-group refuse-stop wrong-home stopped events foreign race
+  mkdir -p lab/{app/cli,conf,data/cli_profiles,bin,backups/upgrade-test,run/inbox,updater}
+  echo '星穹算力台 VPS 安装器 1' >lab/conf/managed
+  cp lab/conf/managed lab/data-retained
+  echo 1 >lab/conf/panel-updates
+  echo live >lab/conf/mode
+  echo panel.example.test >lab/conf/domain
+  touch lab/{app/colab-nexus,app/install.sh,panel.service,update.path,update.service,update.conf,run/enabled,updater/status.json}
+  printf '%s\n' 'User=colab-nexus-svc' "ExecStart=$work/lab/app/colab-nexus serve" >lab/panel.service
+  ln -s "$work/lab/app/install.sh" lab/bin/colab-fleet
+  echo sample >lab/data/cli_profiles/fixture
+  echo backup >lab/backups/upgrade-test/fixture
+  python3 - <<'PY'
+import sqlite3
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    for t in ["racer_tasks","training_jobs","recipe_deployments"]:
+        db.execute("CREATE TABLE "+t+"(status TEXT)")
+    db.execute("CREATE TABLE pool_nodes(status TEXT,source_type TEXT,mode TEXT,verified_stopped INTEGER)")
+PY
+}
+run() { printf '%s\n' "${2:-DELETE}" | timeout 8 script -qec "bash ./case.sh $1" /dev/null >output; }
+verify_kept() { [[ -f lab/data/nexus_v2.db && -f lab/data/cli_profiles/fixture && -f lab/backups/upgrade-test/fixture && -f lab/data-retained ]]; }
+verify_gone() {
+  local item
+  for item in data data-retained data-retained-mode data-retained.purging backups app conf panel.service update.path update.service update.conf run updater bin/colab-fleet; do
+    [[ ! -e lab/$item && ! -L lab/$item ]] || { echo "未清理 $item"; return 1; }
+  done
+  [[ -f deleted && -f group-deleted && -f outside/keep ]]
+}
+mkdir outside
+touch outside/keep
+fresh
+run purge yes
+verify_kept
+[[ ! -e events ]]
+echo '通过：非指定确认词不产生副作用'
+fresh
+ln -s "$work/outside" lab/data/link
+run purge
+verify_gone
+grep -qx 'proxy removed' events
+echo '通过：完整清理，保留外部链接目标'
+fresh
+run remove
+verify_kept
+[[ ! -e deleted && ! -e lab/panel.service ]]
+run purge
+verify_gone
+echo '通过：普通卸载保留，随后可再次彻底清理'
+failed=0
+for reason in no-marker wrong-home busy train deploy data-link backup-link refuse-stop refuse-user foreign foreign-unit unexpected-file unexpected-inbox unexpected-backup cloud unconfirmed race; do
+  fresh
+  case "$reason" in
+    no-marker) rm lab/data-retained;;
+    wrong-home|refuse-stop|refuse-user) touch "$reason";;
+    busy|train|deploy)
+      python3 - "$reason" <<'PY'
+import sqlite3,sys
+table,status={"busy":("racer_tasks","running"),"train":("training_jobs","training"),"deploy":("recipe_deployments","starting")}[sys.argv[1]]
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("INSERT INTO "+table+" VALUES (?)",(status,))
+PY
+      ;;
+    data-link|backup-link)
+      item=data; [[ $reason == data-link ]] || item=backups
+      mv "lab/$item" "lab/other"
+      ln -s "$work/lab/other" "lab/$item";;
+    foreign) run remove; touch foreign;;
+    foreign-unit) echo 'User=other' >lab/panel.service;;
+    unexpected-file) touch lab/app/unrelated;;
+    unexpected-inbox) touch lab/run/inbox/unrelated;;
+    unexpected-backup) touch lab/backups/notes;;
+    race) touch race;;
+    cloud|unconfirmed)
+      python3 - "$reason" <<'PY'
+import sys,sqlite3
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("INSERT INTO pool_nodes VALUES (?,'colab','live',0)",("running" if sys.argv[1]=="cloud" else "stopped",))
+PY
+      ;;
+  esac
+  if run purge; then echo "未拦截 $reason"; failed=1; continue; fi
+  [[ -e lab/data/nexus_v2.db && -e lab/backups/upgrade-test/fixture && ! -e deleted && -f outside/keep ]]
+  case $reason in refuse-*|foreign|race) :;; *) [[ ! -e events ]];; esac
+  echo "通过：安全拒绝 $reason"
+done
+fresh
+touch refuse-group
+if run purge; then exit 1; fi
+verify_kept
+rm refuse-group
+mv lab/data lab/original
+mkdir lab/data
+if run purge; then echo '未拦截被替换的数据目录'; exit 1; fi
+rmdir lab/data
+mv lab/original lab/data
+if run purge && verify_gone; then echo '通过：删除组失败可继续'; else echo '失败：删除组失败后无法续清'; failed=1; fi
+((failed == 0))

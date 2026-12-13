@@ -5,6 +5,7 @@ umask 077
 
 app=/opt/colab-nexus-v2
 data=/var/lib/colab-nexus-v2
+backup_dir=/var/backups/colab-nexus-v2
 conf=/etc/colab-nexus-v2
 service=colab-nexus-v2.service
 unit=/etc/systemd/system/$service
@@ -44,6 +45,8 @@ help_text() {
   离线附件默认只安装面板。可在联网后运行 sudo colab-fleet --install-cli，或首装时显式传 --with-cli。
   --dry-run  检查参数和计划。--assets-dir 目录  从本地发行包及其 SHA256SUMS.txt 安装，须指定 --tag。
   --remove  移除本安装器的程序、服务和域名入口，保留业务数据、服务用户及升级备份。
+  --purge   彻底卸载，包括数据库、账号、升级备份及专用服务用户。只能在终端确认。
+  --purge --dry-run  仅预览清理范围，不删除文件。
 首次公网访问前需在安装终端设置管理员口令，或通过 SSH 转发在浏览器中完成初始化。
 HELP
 }
@@ -51,7 +54,7 @@ value() { [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 需要参数"; }
 choose_action() { [[ $action == menu ]] || die '每次只能选择一个操作'; action=$1; }
 while (($#)); do
   case "$1" in
-    --install|--upgrade|--status|--install-cli|--remove|--reload-certificate|--enable-panel-updates|--process-panel-update|--finish-panel-update) choose_action "${1#--}";;
+    --install|--upgrade|--status|--install-cli|--remove|--purge|--reload-certificate|--enable-panel-updates|--process-panel-update|--finish-panel-update) choose_action "${1#--}";;
     --bind-domain) value "$@"; choose_action bind; domain=$2; shift;;
     --repo|--tag|--port|--mode|--domain|--assets-dir)
       value "$@"; case "$1" in
@@ -111,34 +114,91 @@ ask_port() {
 
 retained_marker=/var/lib/colab-nexus-v2-retained
 retained_mode=/var/lib/colab-nexus-v2-retained-mode
+purge_state=$retained_marker.purging
 retained=0
 if ! managed && [[ -d $data && -f $retained_marker && $(cat "$retained_marker") == "$marker" ]]; then retained=1; fi
+
+accent='' good='' muted='' warning='' danger='' reset=''
+if [[ -t 1 && ${TERM:-dumb} != dumb && ! ${NO_COLOR+x} && ( $action == menu || $action == purge ) ]]; then
+  accent=$'\033[1;96m' good=$'\033[1;92m' muted=$'\033[90m'
+  warning=$'\033[1;93m' danger=$'\033[1;91m' reset=$'\033[0m'
+fi
+menu_item() { printf '  %s[%s]%s  %s\n' "$1" "$2" "$reset" "$3"; }
+show_menu() {
+  local version current_port current_domain state color
+  printf '\n  %s◆  星穹算力台%s  %sVPS 安装与管理%s\n' "$accent" "$reset" "$muted" "$reset"
+  say "  ${muted}────────────────────────────────────────${reset}"
+  if managed; then
+    version=$(saved tag)
+    current_port=$(saved port)
+    current_domain=$(saved domain)
+    state=已安装 color=$good
+    if ((!dry)) && command -v systemctl >/dev/null; then
+      if systemctl is-active --quiet "$service" 2>/dev/null; then state=运行中
+      else state=未运行 color=$warning; fi
+    fi
+    say "  ${color}● $state${reset}    ${version:-版本未知}    端口 ${current_port:-未知}"
+    if [[ -n $current_domain ]]; then
+      say "  域名  https://$current_domain"
+    else
+      say '  域名  未绑定，可选 2 配置 HTTPS'
+    fi
+    default_choice=3
+  elif [[ -f $purge_state ]]; then
+    say "  ${warning}● 上次清理未完成，请选 7 继续${reset}"
+    default_choice=0
+  elif ((retained)); then
+    say "  ${warning}● 已卸载 · 数据已保留${reset}"
+    say '  选 1 恢复原面板，选 7 清除保留数据。'
+    default_choice=0
+  else
+    say "  ${accent}● 未安装${reset}    首次使用请选 1"
+    default_choice=1
+  fi
+  printf '\n  %s安装与访问%s\n' "$accent" "$reset"
+  if managed; then menu_item "$accent" 1 '检查已有安装'
+  elif [[ -f $purge_state ]]; then menu_item "$muted" 1 '清理完成后可重新安装'
+  elif ((retained)); then menu_item "$accent" 1 '重新安装并恢复数据'
+  else menu_item "$accent" 1 '安装面板（可选域名和 HTTPS）'; fi
+  menu_item "$accent" 2 '绑定或更换域名，申请 HTTPS 证书'
+  menu_item "$accent" 3 '查看状态和访问地址'
+  printf '\n  %s维护%s\n' "$accent" "$reset"
+  menu_item "$accent" 4 '升级到最新正式版'
+  menu_item "$accent" 5 '安装或修复官方 Colab CLI'
+  printf '\n  %s危险操作%s\n' "$warning" "$reset"
+  menu_item "$warning" 6 '卸载程序，保留数据和备份'
+  menu_item "$danger" 7 "${danger}彻底卸载，删除数据和备份${reset}"
+  say "  ${muted}────────────────────────────────────────${reset}"
+  menu_item "$muted" 0 '退出'
+  echo
+}
+
+purge_preview() {
+  say "${danger}彻底卸载 · 无法撤销${reset}"
+  say "  程序与配置  $app、$conf"
+  say "  数据库、管理员口令、账号授权与本地记录  $data"
+  say "  全部升级备份  $backup_dir"
+  say "  专用服务用户及同名组  $user"
+  say '共享反向代理、证书和自行导出的外部备份不会删除。'
+  say '不会释放 Google 云卡，仍在线的卡可能继续计费。'
+}
+confirm_purge() {
+  local answer
+  printf '确认清除以上内容，请输入大写 DELETE，回车取消：' >&2
+  if ! IFS= read -r answer || [[ $answer != DELETE ]]; then
+    say '已取消，未删除数据。'
+    exit 0
+  fi
+}
 
 if [[ $action == menu ]]; then
   [[ -t 0 ]] || die '交互菜单需要终端。请先下载脚本再执行，自动安装可传 --install'
   interactive=1
-  cat <<'MENU'
-星穹算力台 · VPS 安装与管理
-  1  安装面板（可同时绑定域名，自动申请 HTTPS 证书）
-  2  绑定或更换域名，申请 HTTPS 证书
-  3  查看状态和访问地址
-  4  升级到最新正式版
-  5  安装或修复官方 Colab CLI
-  6  卸载程序并保留数据
-  0  退出
-MENU
-  if managed; then
-    current_domain=$(saved domain)
-    say "面板已安装，当前域名为 ${current_domain:-未绑定}。绑定域名请选择 2，无需重装。"
-    default_choice=3
-  else
-    say '首次使用请选 1。没有域名也可以安装，稍后可在菜单中绑定。'
-    default_choice=1
-  fi
+  show_menu
   while :; do
     choice=$(ask '请选择' "$default_choice")
-    [[ $choice =~ ^[0-6]$ ]] && break
-    say '请输入 0 至 6 之间的菜单编号。'
+    [[ $choice =~ ^[0-7]$ ]] && break
+    say '请输入 0 至 7 之间的菜单编号。'
   done
   case "$choice" in
     1) action=install
@@ -161,7 +221,8 @@ MENU
        [[ -n $domain ]] || { say '已取消绑定，原设置不变。'; exit 0; };;
     3) action=status;; 4) action=upgrade;; 5) action=install-cli;;
     6) [[ $(ask '确认卸载程序并保留数据？输入 yes' no) == yes ]] || exit 0; action=remove;;
-    0) exit 0;; *) die '请选择 0 至 6';;
+    7) action=purge;;
+    0) exit 0;;
   esac
 fi
 
@@ -202,6 +263,13 @@ if [[ -n $domain || $action == bind ]]; then
   valid_domain "$domain" || die '请输入完整公网域名，例如 panel.example.com'
 fi
 if [[ $action == install || $action == upgrade ]]; then [[ -n $repo ]] || die '请通过 --repo 所有者/仓库名指定发行来源'; fi
+if [[ $action == purge ]]; then
+  if ((!dry)) && [[ ! -t 0 || ! -t 1 ]]; then die '彻底卸载需要在交互终端预览并确认。'; fi
+  if ((dry)); then
+    purge_preview
+    if ((interactive)); then confirm_purge; fi
+  fi
+fi
 if ((dry)); then
   say "操作 $action，发行源 $repo，版本 ${tag:-最新稳定版}，回环端口 $port，模式 $mode，域名 ${domain:-无}"
   if [[ $action == install ]]; then
@@ -1007,6 +1075,7 @@ UNIT
   systemctl daemon-reload
 }
 fresh_install() {
+  [[ ! -e $purge_state && ! -L $purge_state ]] || die '上次彻底卸载未完成，请在菜单选 7 核对并完成清理。'
   if managed; then
     [[ $mode == "$(saved mode)" && $repo == "$(saved repo)" ]] || die '已安装。升级请使用 --upgrade，运行模式可在面板修改'
     if [[ -n $tag && $tag != "$(saved tag)" ]]; then die '更换版本请使用 --upgrade --tag'; fi
@@ -1262,13 +1331,151 @@ PY
   consume_update_request
 }
 
+# 彻底卸载只识别本安装器创建的目录和账号。普通卸载后也能从短命令再次进入。
+purge_layout() {
+  local path
+  [[ $data == /var/lib/colab-nexus-v2 && $backup_dir == /var/backups/colab-nexus-v2 &&
+     $app == /opt/colab-nexus-v2 && $conf == /etc/colab-nexus-v2 && $user == colab-nexus-svc ]] ||
+    die '目录或服务用户不是安装器的固定值。'
+  for path in "$app" "$conf" "$data" "$backup_dir" "$retained_marker" "$retained_mode" "$purge_state" \
+              "$conf/managed" "$data/nexus_v2.db" "$update_run" "$update_state" "$update_run/inbox"; do
+    [[ ! -L $path && $(realpath -m -- "$path") == "$path" ]] || die "路径被重定向，拒绝清理 $path"
+  done
+  [[ ( -d $data || -f $purge_state ) && -f $retained_marker && $(stat -c %u "$retained_marker") == 0 &&
+     $(cat "$retained_marker") == "$marker" ]] || die '无法确认数据目录归属，已停止清理。'
+  for path in "$app" "$conf" "$backup_dir" "$update_run" "$update_state"; do
+    [[ ! -e $path || ( -d $path && $(stat -c %u "$path") == 0 ) ]] || die "无法确认目录归属 $path"
+  done
+  # --one-file-system 无法单独防止同一文件系统内的绑定挂载，先核对整棵目录。
+  python3 -I - "$data" "$backup_dir" "$app" "$conf" "$update_run" "$update_state" <<'PY'
+import os,sys
+data, backups, app, conf, run, updater = sys.argv[1:]
+for folder, known in [
+    (app, {"colab-nexus", "colab-nexus.new", "colab-nexus.recovery", "install.sh", "install.sh.new", "cli", "cli-bootstrap", "python"}),
+    (conf, {"managed", "port", "mode", "repo", "tag", "domain", "nginx-site", "nginx-sha", "nginx-layout-sha", "panel-updates"}),
+    (run, {"inbox", "enabled"}), (os.path.join(run, "inbox"), set()), (updater, {"status.json"}),
+]:
+    if folder == os.path.join(run, "inbox") and os.path.isdir(folder) and os.listdir(folder):
+        sys.exit("更新队列中仍有请求或遗留文件，请先核对后再卸载。")
+    if os.path.isdir(folder) and set(os.listdir(folder)) - known:
+        sys.exit(f"{folder} 含有来源不明的文件，请先核对并移出。")
+if os.path.isdir(backups):
+    for entry in os.scandir(backups):
+        if not entry.name.startswith("upgrade-") or not entry.is_dir(follow_symlinks=False):
+            sys.exit(f"{backups} 含非安装器升级备份，请先核对并移出。")
+with open("/proc/self/mountinfo", encoding="utf8", errors="replace") as mounts:
+    for line in mounts:
+        path = line.split()[4]
+        if any(path == d or path.startswith(d + "/") for d in sys.argv[1:]):
+            sys.exit("清理目录含挂载点，已中止。请先核对挂载位置。")
+PY
+}
+
+purge_identity() {
+  local name home shell group_id members old_data old_backup
+  if [[ -f $purge_state ]]; then
+    [[ $(stat -c %u "$purge_state") == 0 && ! -e $unit && ! -e $app && ! -e $conf ]] ||
+      die '安装状态有变化，不能继续上次清理。'
+    read -r uid gid old_data old_backup < "$purge_state" || die '无法读取清理进度。'
+    [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ &&
+       ( ! -e $data || $(stat -c '%d:%i' "$data") == "$old_data" ) &&
+       ( ! -e $backup_dir || $(stat -c '%d:%i' "$backup_dir") == "$old_backup" ) ]] ||
+      die '数据或备份目录已被替换，拒绝继续删除。'
+    if getent passwd "$user" >/dev/null; then die '同名用户仍存在，请核对专用服务账号。'; fi
+  else
+    IFS=: read -r name _ uid gid _ home shell < <(getent passwd "$user") || die '找不到专用服务用户。'
+    [[ $name == "$user" && $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ &&
+       $home == "$data" && $shell == /usr/sbin/nologin && $(stat -c %u "$data") == "$uid" ]] ||
+      die '服务用户的家目录、登录方式或数据归属不符，已停止清理。'
+    getent passwd | awk -F: -v name="$user" -v uid="$uid" -v gid="$gid" \
+      '$1 == name {found++} $1 != name && ($3 == uid || $4 == gid) {shared=1} END {exit (found != 1 || shared)}' ||
+      die '账号编号或主组被其他用户共用，已停止清理。'
+  fi
+  if IFS=: read -r name _ group_id members < <(getent group "$user"); then
+    [[ $name == "$user" && $group_id == "$gid" && ( -z $members || $members == "$user" ) ]] ||
+      die '服务用户组不是独立的专用组，已停止清理。'
+  elif [[ ! -f $purge_state ]]; then die '无法核对服务用户组。'; fi
+  command -v userdel >/dev/null && command -v groupdel >/dev/null || die '缺少系统账号管理工具。'
+}
+
+purge_check_tasks() {
+  [[ -f $data/nexus_v2.db ]] || return 0
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3,sys
+from pathlib import Path
+db = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True, timeout=5)
+for table, states in [
+    ("racer_tasks", ("pending", "queued", "starting", "running")),
+    ("training_jobs", ("pending", "queued", "starting", "running", "preparing", "training", "saving")),
+    ("recipe_deployments", ("pending", "queued", "deploying", "starting", "loading", "downloading", "reloading", "stopping")),
+]:
+    slots = ",".join("?" for _ in states)
+    if db.execute(f"SELECT 1 FROM {table} WHERE status IN ({slots}) LIMIT 1", states).fetchone():
+        sys.exit("存在进行中的抢卡、训练或模型部署任务，未清除数据。")
+if db.execute("""SELECT 1 FROM pool_nodes WHERE mode='live' AND source_type='colab'
+    AND (status IN ('running','warm','orphan') OR (status='stopped' AND COALESCE(verified_stopped,0)=0)) LIMIT 1""").fetchone():
+    sys.exit("仍有在线或待核对的云卡，清除账号后可能无法管理计费。请先在显卡池核对。若已卸载，请选 1 恢复面板。")
+PY
+}
+
+purge_preflight() {
+  purge_layout
+  purge_identity
+  if managed; then
+    [[ -f $unit && ! -L $unit && $(systemctl show -p FragmentPath --value "$service") == "$unit" &&
+       $(systemctl show -p User --value "$service") == "$user" &&
+       $(systemctl show -p ExecStart --value "$service") == *"path=$app/colab-nexus ;"* &&
+       -L $menu_cmd && $(readlink "$menu_cmd") == "$app/install.sh" ]] &&
+      grep -Fxq "User=$user" "$unit" && grep -Fxq "ExecStart=$app/colab-nexus serve" "$unit" ||
+      die '无法确认服务归属，拒绝卸载。'
+  else
+    [[ ! -e $conf && ! -e $app && ! -e $unit && ! -L $unit && ! -e $menu_cmd && ! -L $menu_cmd &&
+       $(systemctl show -p LoadState --value "$service") == not-found ]] ||
+      die '发现非本安装器管理的程序、配置或服务，拒绝清理。'
+  fi
+  purge_check_tasks
+}
+
+purge_install() {
+  local uid gid backup_id=none
+  purge_preview
+  purge_preflight
+  confirm_purge
+  # 等待用户确认期间任务或目录可能变化，在停服前、清理前分别复查。
+  purge_preflight
+  if managed; then remove_install; fi
+  purge_preflight
+  [[ ! -e $update_run && ! -e $update_state && ! -e $update_unit.service &&
+     ! -e $update_unit.path && ! -e $update_tmpfiles ]] || die '更新服务仍有遗留文件，请先核对，数据未清除。'
+  # 不用 userdel -r，避免跟随用户家目录或一并删除其它位置的文件。
+  if [[ ! -f $purge_state ]]; then
+    if [[ -d $backup_dir ]]; then backup_id=$(stat -c '%d:%i' "$backup_dir"); fi
+    (set -C; printf '%s %s %s %s\n' "$uid" "$gid" "$(stat -c '%d:%i' "$data")" "$backup_id" > "$purge_state")
+    if ! userdel "$user"; then
+      if getent passwd "$user" >/dev/null; then rm -f -- "$purge_state"; fi
+      die '移除专用服务用户失败，已保留数据及备份。请检查仍在运行的进程。'
+    fi
+  fi
+  purge_identity
+  if getent group "$user" >/dev/null; then groupdel "$user" || die '专用组清理失败，请核对后重新打开菜单选 7。'; fi
+  rm -rf --one-file-system -- "$data" "$backup_dir"
+  rm -f -- "$purge_state" "$retained_mode" "$retained_marker"
+  say '彻底卸载完成。数据库、账号数据及本机升级备份已清除。'
+  say '重新安装时请运行项目首页的短命令。'
+}
+
 remove_install() {
   require_managed
   if [[ -f $data/nexus_v2.db ]]; then check_database; fi
   if [[ -n $(saved domain) ]]; then proxy_transaction remove; fi
   printf '%s\n' "$(saved mode)" > "$retained_mode"
   disable_panel_updates
-  systemctl disable --now "$service"; rm -f "$unit"; systemctl daemon-reload
+  systemctl disable --now "$service"
+  if [[ $action == purge ]]; then
+    [[ $(systemctl show -p ActiveState --value "$service") == inactive ]] || die '服务没有完全停止，已保留数据。'
+    purge_check_tasks
+  fi
+  rm -f "$unit"; systemctl daemon-reload
   if [[ -L $menu_cmd && $(readlink "$menu_cmd") == "$app/install.sh" ]]; then rm -f "$menu_cmd"; fi
   local dir
   for dir in "$app/cli" "$app/cli-bootstrap" "$app/python"; do rm -rf -- "$dir"; done
@@ -1276,7 +1483,10 @@ remove_install() {
   rmdir "$app" || say "目录 $app 含其他文件，已保留。"
   rm -f "$conf"/{managed,port,mode,repo,tag,domain}
   rmdir "$conf" || say "目录 $conf 含其他文件，已保留。"
-  say "服务已卸载。原数据保留在 $data，同机重装会重新使用。"
+  if [[ $action != purge ]]; then
+    say "服务已卸载。原数据保留在 $data，同机重装会重新使用。"
+    say '如需彻底清理，请用首页短命令重新打开菜单，选择 7。'
+  fi
 }
 case "$action" in
   install)
@@ -1320,6 +1530,7 @@ case "$action" in
       fi
     fi;;
   bind) bind_domain;; upgrade) upgrade; sync_panel_updates;; install-cli) base_tools; install_cli;; remove) remove_install;;
+  purge) purge_install;;
   enable-panel-updates) enable_panel_updates; say '面板更新服务已启用。';;
   process-panel-update) process_panel_update;;
   finish-panel-update)

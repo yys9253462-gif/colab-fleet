@@ -27,6 +27,8 @@ curl -fsSL https://github.com/yys9253462-gif/colab-fleet/raw/main/i | bash
 
 **已安装**时运行 `colab-fleet`（普通用户用 `sudo colab-fleet`），选 **2** 绑定或更换域名，选 **3** 查看状态。
 
+卸载时选 **6** 保留数据，以后可以恢复。需要从零重装才选 **7**，会永久删除数据库、账号授权和本机升级备份。请先确认没有正在计费的云卡。[查看卸载范围与保护措施](deploy/README.md#卸载与重新安装)
+
 支持已启用 systemd 的 x86-64 和 ARM64 系统。也可在 WSL2 Ubuntu 终端安装，使用本机浏览器打开菜单显示的回环地址。[查看引导脚本](i) · [安装排错](deploy/README.md)
 
 ## 使用 Docker Compose 安装
