@@ -107,6 +107,7 @@ verify_round(){
     same-nginx|incompatible-nginx)
       touch "$conf/nginx-site"; printf '%s\n' 'fixture.example.invalid' > "$conf/domain";;
     incompatible-panel) action=process-panel-update;;
+    incompatible-ip) mkdir "$app/ip-https";touch "$app/ip-https/auto-renew";;
     missing-check|duplicate-check|same-pinned|fresh) :;;
     *) die '未知测试场景';;
   esac
@@ -141,10 +142,11 @@ verify_round(){
       grep -Fq '当前已是' "$state/result" || return 1
       if [[ $label == same-latest ]]; then grep -q '^GET latest ' "$state/requests" || return 1; fi
       if [[ $label == same-nginx ]]; then grep -Fxq 'fixture.example.invalid' "$state/renew" || return 1; fi;;
-    manifest-unavailable|missing-check|duplicate-check|program-unavailable|offline-corrupt|incompatible-nginx|incompatible-panel)
+    manifest-unavailable|missing-check|duplicate-check|program-unavailable|offline-corrupt|incompatible-nginx|incompatible-panel|incompatible-ip)
       [[ $rc != 0 && $restarts == 0 ]] && ! grep -q '当前已是' "$state/result" || return 1
       if [[ $label == offline-corrupt ]]; then [[ ! -s $state/requests ]] || return 1; fi
       if [[ $label == incompatible-nginx ]]; then grep -q 'Nginx 续签' "$state/result" || return 1; fi
+      if [[ $label == incompatible-ip ]]; then grep -q '不支持公网 IP 证书续期' "$state/result" || return 1; fi
       if [[ $label == incompatible-panel ]]; then grep -q '不支持面板更新' "$state/result" || return 1; fi;;
     fresh)
       [[ $rc == 0 && $gets == 1 && $payload_bytes == "$size" ]] && cmp -s "$tmp/binary" "$release/$asset" && cmp -s "$tmp/install.sh" "$release/install.sh";;
@@ -158,7 +160,7 @@ verify_round(){
   esac
 }
 failures=0
-for label in same-latest same-pinned same-nginx damaged-binary damaged-menu new-version manifest-unavailable missing-check duplicate-check program-unavailable offline offline-corrupt health-needs-repair incompatible-nginx incompatible-panel fresh; do
+for label in same-latest same-pinned same-nginx damaged-binary damaged-menu new-version manifest-unavailable missing-check duplicate-check program-unavailable offline offline-corrupt health-needs-repair incompatible-nginx incompatible-panel incompatible-ip fresh; do
   if ! verify_round "$label"; then printf '未通过 %s\n' "$label" >&2; failures=$((failures+1)); fi
 done
 ((failures==0))

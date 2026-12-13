@@ -1,0 +1,20 @@
+package ipcert
+
+import (
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+// VPS 上只使用当前安装用户拥有的独立账号文件，拒绝其他位置指向这里的硬链接。
+func privateAccountPath(path string, info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0077 != 0 {
+		return false
+	}
+	if !info.IsDir() {
+		return stat.Nlink == 1
+	}
+	actual, err := filepath.EvalSymlinks(path)
+	return err == nil && actual == path
+}

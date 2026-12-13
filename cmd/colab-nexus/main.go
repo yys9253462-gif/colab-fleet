@@ -21,6 +21,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/ipcert"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/migratev1"
 )
@@ -28,12 +29,13 @@ import (
 const rootCLIUsage = `星穹算力台二代（colab-nexus-v2）命令行用法：
   colab-nexus <子命令> [参数]
 
-可用子命令（共 7 项）：
+可用子命令（共 8 项）：
   serve                 启动算力台控制面/推理网关/后台任务服务（默认子命令，支持 --host/--port/--role）
   migrate-v1            从一代数据目录只读无损迁移至二代（支持 --from/--v1-master-key/--dry-run）
   openapi               导出完整 OpenAPI 3.1 接口契约文件（支持 --out）
   doctor                只读检查运行配置、原生代理核能力与数据库状态（绝不新建库或写盘）
   cli-login             交互终端执行官方 Colab CLI 账号登录（支持 --environment）
+  ip-certificate        为已有公网 IP 入口申请证书（建议在 VPS 安装菜单选 9）
   reset-admin-password  本机紧急重设管理员登录口令（支持 --check/--password-stdin/--db-path）
   version               输出程序版本号与构建时间
   help / --help / -h    输出本帮助信息
@@ -77,6 +79,8 @@ func main() {
 		err = runDoctor(args)
 	case "cli-login":
 		err = runCLILogin(args)
+	case "ip-certificate":
+		err = runIPCertificate(args, os.Stdout, ipcert.Issue)
 	case "reset-admin-password":
 		err = runResetAdmin(args, os.Stdin, os.Stdout)
 	case "version":

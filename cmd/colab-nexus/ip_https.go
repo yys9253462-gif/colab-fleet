@@ -50,21 +50,17 @@ func openIPHTTPS(ctx context.Context, settings core.Settings, svc *auth.Service)
 	if err != nil || !status.Initialized || status.UsingDefaultPassword {
 		return nil, errors.New("未确认已设置独立管理员口令")
 	}
-	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	certs, err := loadIPCertificates(dir)
 	if err != nil {
-		return nil, errors.New("无法加载 IP 证书和匹配的私钥")
-	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	now := time.Now()
-	if err != nil || len(leaf.IPAddresses) == 0 || now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
-		return nil, errors.New("IP 证书无效或已过期")
+		return nil, err
 	}
 	listener, err := net.Listen("tcp4", net.JoinHostPort(host, port))
 	if err != nil {
 		return nil, errors.New("无法监听独立 HTTPS 端口，请检查端口占用")
 	}
-	cfg := &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
-	return &ipHTTPS{Listener: tls.NewListener(listener, cfg), leaf: leaf}, nil
+	// IP 客户端通常不发送 SNI。保持 Certificates 为空，所有完整握手均经过回调。
+	cfg := &tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12}
+	return &ipHTTPS{Listener: tls.NewListener(listener, cfg), leaf: certs.current.Leaf}, nil
 }
 
 // 两个监听由同一 http.Server 排水。回环 HTTP 沿用原来的代理配置，直接 TLS 请求只认连接对端。

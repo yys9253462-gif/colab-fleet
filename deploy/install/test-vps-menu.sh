@@ -71,12 +71,14 @@ fresh_private() {
     grep -q '操作 install.*回环端口 18080.*域名 无' output && grep -q '跳过官方 Colab CLI' output
 }
 fresh_ip_defaults() {
-  plan $'\n\n\n8.8.8.8\n\n\n\n' && grep -q '是否.*绑定域名' output &&
+  plan $'\n\n\n8.8.8.8\n\n\n\n\n' && grep -q '是否.*绑定域名' output &&
+    grep -q '计划申请.*Let.s Encrypt.*自动续期' output && grep -q 'TCP 80' output &&
     grep -Fq 'https://8.8.8.8:8443' output &&
     grep -q '操作 install.*域名 无' output && grep -q '安装官方 Colab CLI' output
 }
 retry_ip_inputs() {
-  plan $'1\nn\ny\nbad/name\n127.0.0.1\n192.168.1.2\n8.8.8.8\n65536\n9443\n18080\nn\n' &&
+  plan $'1\nn\ny\nbad/name\n127.0.0.1\n192.168.1.2\n8.8.8.8\n65536\n9443\nn\n18080\nn\n' &&
+    grep -q '计划使用自签名证书' output &&
     grep -Fq 'https://8.8.8.8:9443' output &&
     grep -q '操作 install.*回环端口 18080.*域名 无' output && grep -q '跳过官方 Colab CLI' output
 }
@@ -108,9 +110,15 @@ existing() {
 }
 existing_ip() {
   plan $'8\n\n' && ! grep -q '操作 ip-enable' output &&
-    plan $'8\ny\n8.8.8.8\n\n' && grep -q '操作 ip-enable' output &&
+    plan $'8\ny\n8.8.8.8\n\ny\n' && grep -q '操作 ip-enable' output &&
+    grep -q '计划申请.*自动续期' output &&
     grep -Fq 'https://8.8.8.8:8443' output &&
     echo '8.8.8.8 8443' >config/ip-https &&
+    plan $'9\nn\n' && grep -q '已取消' output && ! grep -q '操作 ip-certificate' output &&
+    plan $'9\ny\n' && grep -q '操作 ip-certificate' output &&
+    ! bash ./menu.sh --dry-run --ip-certificate </dev/null >output 2>&1 &&
+    bash ./menu.sh --dry-run --ip-certificate --agree-tos </dev/null >output &&
+    grep -q '操作 ip-certificate' output &&
     plan $'8\n\n' && ! grep -q '操作 ip-disable' output &&
     plan $'8\ny\n' && grep -q '操作 ip-disable' output &&
     plan $'1\n' && grep -q '操作 install.*回环端口 18880' output &&
@@ -173,7 +181,7 @@ summary_private() {
     tail -n 8 output|grep -q 'colab-fleet'
 }
 summary_ip() {
-  run_install $'1\n\n\n8.8.8.8\n\n\n\n' ok &&
+  run_install $'1\n\n\n8.8.8.8\n\n\n\n\n' ok &&
     grep -qx 'ip 8.8.8.8 8443' events && ! grep -q '^proxy ' events &&
     grep -qx cli events &&
     sed -n '/CLI 日志的最后一行/,$p' output |grep -Fq 'https://8.8.8.8:8443'

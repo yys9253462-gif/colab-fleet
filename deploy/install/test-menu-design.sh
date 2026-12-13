@@ -54,11 +54,11 @@ noninteractive_refused() {
 }
 installed() {
     TERM=dumb plan $'\n' && grep -q '操作 status' out &&
-        grep -q '8.*IP' out &&
+        grep -q '8.*IP' out && grep -q '9.*Let.s Encrypt' out &&
         grep -q 'v9.8.7' out && grep -q '19177' out && grep -q 'menu.example.test' out
 }
 invalid_choice() {
-    TERM=dumb plan $'9\n0\n' && grep -q '0 至 8' out && ! grep -q '操作 ' out
+    TERM=dumb plan $'11\n0\n' && grep -q '0 至 9' out && ! grep -q '操作 ' out
 }
 preserve() {
     TERM=dumb plan $'6\nyes\n' && grep -q '操作 remove' out &&

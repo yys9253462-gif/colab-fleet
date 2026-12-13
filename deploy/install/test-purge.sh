@@ -35,6 +35,7 @@ purge_state=$retained_marker.purging
 update_run=$base/run update_state=$base/updater update_unit=$base/update
 update_tmpfiles=$base/update.conf menu_cmd=$base/bin/colab-fleet unit=$base/panel.service
 ip_unit=$unit.d/60-colab-fleet-ip.conf ip_dir=$app/ip-https ip_rollback=0
+ip_renew_unit=$base/colab-fleet-ip-renew ip_acme_dir=$conf/ip-acme
 user=colab-nexus-svc service=colab-nexus-v2.service
 marker='星穹算力台 VPS 安装器 1'
 action=$1 interactive=1 dry=0 retained=0 danger='' reset=''
@@ -81,7 +82,10 @@ userdel() { [[ $# == 1 && $1 == "$user" && ! -e refuse-user && ! -e $unit ]] || 
 groupdel() { [[ $1 == "$user" && -f deleted && ! -e refuse-group ]] || return 1; touch group-deleted; }
 case $action in
   fixture-ip) public_port=8443; mkdir "$unit.d" "$ip_dir"; ip_settings >"$ip_unit"
-              echo '8.8.8.8 8443' >"$conf/ip-https"; touch "$ip_dir"/{cert,key}.pem;;
+              echo '8.8.8.8 8443' >"$conf/ip-https"; touch "$ip_dir"/{cert,key}.pem
+              mkdir -m 0700 "$ip_acme_dir"; touch "$ip_acme_dir/account.pem"
+              echo '8.8.8.8' >"$ip_dir/auto-renew"
+              ip_renew_timer >"$ip_renew_unit.timer"; ip_renew_service >"$ip_renew_unit.service";;
   remove) remove_install;;
   purge) purge_install;;
 esac
@@ -113,6 +117,7 @@ run() { printf '%s\n' "${2:-DELETE}" | timeout 8 script -qec "bash ./case.sh $1"
 verify_kept() { [[ -f lab/data/nexus_v2.db && -f lab/data/cli_profiles/fixture && -f lab/backups/upgrade-test/fixture && -f lab/data-retained ]]; }
 verify_gone() {
   local item
+  [[ ! -e lab/colab-fleet-ip-renew.timer && ! -e lab/colab-fleet-ip-renew.service ]] || return 1
   for item in data data-retained data-retained-mode data-retained.purging backups app conf panel.service panel.service.d update.path update.service update.conf run updater bin/colab-fleet; do
     [[ ! -e lab/$item && ! -L lab/$item ]] || { echo "未清理 $item"; return 1; }
   done
@@ -134,6 +139,13 @@ verify_kept
 echo '通过：公网入口配置被改动时不执行卸载'
 fresh
 run fixture-ip
+echo '# foreign' >>lab/colab-fleet-ip-renew.timer
+if run purge; then exit 1; fi
+verify_kept
+[[ ! -e events && ! -e stopped ]] || { echo '续期服务被改动时不应先停面板'; exit 1; }
+echo '通过：续期服务被改动时不执行卸载'
+fresh
+run fixture-ip
 ln -s "$work/outside" lab/data/link
 run purge
 verify_gone
@@ -143,7 +155,7 @@ fresh
 run fixture-ip
 run remove
 verify_kept
-[[ ! -e lab/panel.service.d && ! -e lab/app/ip-https && ! -e lab/conf/ip-https ]]
+[[ ! -e lab/panel.service.d && ! -e lab/app/ip-https && ! -e lab/conf/ip-https && ! -e lab/conf/ip-acme ]]
 [[ ! -e deleted && ! -e lab/panel.service ]]
 run purge
 verify_gone

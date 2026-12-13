@@ -18,6 +18,7 @@ app=$work/app conf=$work/config data=$work/data tmp=$work/tmp
 user=$(id -gn)
 unit=$work/test.service service=test.service action=ip-enable
 ip_dir=$app/ip-https ip_unit=$unit.d/60-colab-fleet-ip.conf
+ip_ca_bundle=/etc/ssl/certs/ca-certificates.crt
 ip_rollback=0 rollback_nginx=0 rollback_proxy=0 preserve_tmp=1
 mkdir "$app" "$conf" "$data" "$tmp"
 cp "$src" "$app/install.sh"
