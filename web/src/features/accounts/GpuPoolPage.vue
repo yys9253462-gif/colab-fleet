@@ -14,6 +14,7 @@ import { formatCu } from "@/shared/utils/format";
 import PoolNodesSection, { type NodeDeploymentBrief } from "./PoolNodesSection.vue";
 import PoolOverview from "./PoolOverview.vue";
 import { nodeStopCopy } from "./nodeRelease";
+import { isDiscoveredCloud, missingCloudReadings } from "./remoteNode";
 import { useAccountSummary, usePoolNodes, useInvalidatePoolData } from "./poolQueries";
 
 const NodeResetModal = defineAsyncComponent(() => import("./NodeResetModal.vue"));
@@ -244,6 +245,9 @@ const stopConfirmBullets = computed<string[]>(() => {
       "停机后将同步下线上述模型部署并切断对应统一网关路由，请确认业务调用已切换。"
     ];
   }
+  if (pendingStopNode.value && isDiscoveredCloud(pendingStopNode.value)) {
+    return ["这张卡可能还在其他控制台运行模型。释放显卡会中断卡上的全部任务，请先在原面板核实。"];
+  }
   return ["本站会同步结算该节点算力账本，并清理关联的模型部署记录"];
 });
 
@@ -365,7 +369,8 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
       </div>
     </header>
 
-    <PoolOverview v-if="stats || nodesQuery.isLoading.value" :stats="stats" :loading="nodesQuery.isLoading.value" />
+    <PoolOverview v-if="stats || nodesQuery.isLoading.value" :stats="stats" :loading="nodesQuery.isLoading.value"
+      :missing-readings="nodes.filter(missingCloudReadings).length" />
 
     <section
       v-if="orphanResult"
@@ -406,6 +411,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         :enable-ssh-restart="true"
         :batch-heartbeating="batchHeartbeating"
         :deployments-by-node="activeDeploymentsByNode"
+        :deployments-observed-at="activeDeploymentsQuery.isSuccess.value ? activeDeploymentsQuery.dataUpdatedAt.value : 0"
         :accounts="accounts"
         :account-mode="accountsQuery.data.value?.mode"
         :updating-meta="updateNodeMetaMutation.isPending.value"

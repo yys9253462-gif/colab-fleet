@@ -2,6 +2,7 @@
 import { RECIPE_NAME_LIMIT } from "./recipeName";
 import "./recipeDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
+import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
 // 模型配方广场主页面（54 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
 import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -152,15 +153,17 @@ function openRunningRecipe(rec: RecipeOut): void {
   void router.push({ path: "/playground", query: { tab, model: first.model_name } });
 }
 
+function guidePriority(node: PoolNodeOut) {
+  if (busyNodeMap.value.has(node.id)) return 1;
+  return isDiscoveredCloud(node) ? 2 : 0;
+}
+
 const onlineNodes = computed(() =>
   nodes.value
     .filter((n) => n.status === "running" || n.status === "warm")
     .slice()
     .sort((a, b) => {
-      const ba = busyNodeMap.value.has(a.id) ? 1 : 0;
-      const bb = busyNodeMap.value.has(b.id) ? 1 : 0;
-      if (ba !== bb) return ba - bb;
-      return b.vram_total_gb - a.vram_total_gb;
+      return guidePriority(a) - guidePriority(b) || b.vram_total_gb - a.vram_total_gb;
     })
 );
 
@@ -313,7 +316,7 @@ function formatNodeTag(node: PoolNodeOut): string {
     ? models.length > 1
       ? `[忙·${models.length}模型]`
       : `[忙·${models[0].split("/").pop()?.slice(0, 10)}]`
-    : "[空闲]";
+    : isDiscoveredCloud(node) ? "[占用待核实]" : "[空闲]";
   return `${srcTag}${tag} ${node.name} (${node.vram_total_gb.toFixed(1)} GB)`;
 }
 
@@ -436,7 +439,7 @@ function refreshAll(): void {
           <StatusBadge
             v-if="currentGuideNode"
             class="reference-budget"
-            :tone="busyNodeMap.has(currentGuideNode.id) ? 'warning' : 'success'"
+            :tone="guidePriority(currentGuideNode) ? 'warning' : 'success'"
             dot
             :label="`${currentGuideNode.gpu_type} · 安全显存约 ${(currentGuideNode.vram_total_gb * 0.92).toFixed(1)} GB`"
           />

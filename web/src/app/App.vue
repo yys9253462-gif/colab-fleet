@@ -7,6 +7,7 @@ import { useRoute, useRouter } from "vue-router";
 import { AlertCircle, ArrowRight, CheckCircle2, Cpu, Info, X } from "lucide-vue-next";
 import { sanitizeRedirectPath } from "@/app/router";
 import { useAuthStore } from "@/shared/stores/authStore";
+import { clearNodeSnapshots } from "@/features/accounts/remoteNode";
 import { useUiStore, type ToastMessage } from "@/shared/stores/uiStore";
 
 const auth = useAuthStore();
@@ -26,6 +27,7 @@ function redirectToLogin() {
 }
 
 onScopeDispose(onStoredSessionChange((hasSession) => {
+  clearNodeSnapshots();
   if (!hasSession) {
     // 首次核验失败时 authenticated 已是 false，清掉错误后不会触发下面的状态监听。
     const needsRedirect = !auth.authenticated && !route.meta.public;
@@ -44,6 +46,7 @@ watch(
   () => auth.authenticated,
   (current, previous) => {
     if (previous && !current) {
+      clearNodeSnapshots();
       queryClient.clear();
       if (!route.meta.public) void redirectToLogin();
     }

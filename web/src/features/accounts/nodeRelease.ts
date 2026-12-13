@@ -1,4 +1,5 @@
 import type { components } from "@/shared/api/schema.generated";
+import { remoteNodeSummary } from "./remoteNode";
 
 type Node = components["schemas"]["PoolNodeOut"];
 
@@ -30,10 +31,17 @@ export function nodeStartInfo(node: Node, nowMs: number) {
   return { at: recorded, exact };
 }
 
+// 原面板快照仅用于展示，余额计算继续使用本站及官方记录。
+export function displayNodeStart(node: Node, nowMs: number) {
+  const start = nodeStartInfo(node, nowMs);
+  const saved = start.exact ? null : remoteNodeSummary(node, nowMs)?.startedAt;
+  return saved != null ? { at: saved, exact: true, snapshot: true } : { ...start, snapshot: false };
+}
+
 export function cloudNodeExpiryAt(node: Node, nowMs: number): number | null {
   if (node.source_type !== "colab" || (node.status !== "running" && node.status !== "warm")) return null;
-  const { at } = nodeStartInfo(node, nowMs);
-  return at === null ? null : at + 24 * 3_600_000;
+  const { at, exact } = displayNodeStart(node, nowMs);
+  return !exact || at === null ? null : at + 24 * 3_600_000;
 }
 
 export function needsReleaseCheck(node: Node): boolean {

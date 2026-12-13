@@ -7,6 +7,7 @@ import { apiFetch } from "@/shared/api/client";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import "./poolDialog.css";
+import { isDiscoveredCloud } from "./remoteNode";
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type NodeResetResponse = components["schemas"]["NodeResetResponse"];
@@ -87,7 +88,8 @@ async function confirmReset(): Promise<void> {
           <li>
             <Layers aria-hidden="true" />
             <div class="min-w-0">
-              <p>下线这张卡上的全部模型部署，并停用它们的专属网关密钥。</p>
+              <p v-if="node && isDiscoveredCloud(node)">重置也会中断其他控制台在这张卡上运行的模型。请先回原面板确认，在原面板管理对应的网关密钥。</p>
+              <p v-else>下线这张卡上的全部模型部署，并停用它们的专属网关密钥。</p>
               <div v-if="deploymentNames.length" class="affected-models">
                 <p class="font-semibold">将下线 {{ deploymentNames.length }} 个模型</p>
                 <ul class="mt-1 space-y-1">

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { deploymentListQuery } from "@/shared/api/deploymentList";
+import { isDiscoveredCloud, remoteNodeSummary } from "@/features/accounts/remoteNode";
 // 我的在线模型管理中心主页面（多模型态势条 + 3 指标卡 + 实时探活 + 自动保活切换 + 停服/清理与四模态调优挂载）
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -185,10 +186,6 @@ watch([onlineNodes, busyDepsByNode], ([online, busy]) => {
   }
 });
 
-const idleOnlineCount = computed(
-  () => onlineNodes.value.filter((n) => !(busyDepsByNode.value.get(n.id)?.length)).length
-);
-
 const defaultGatewayBaseUrl = computed(() => {
   const sample = activeDeployments.value.find((d) => d.gateway_access?.base_url)?.gateway_access?.base_url;
   if (sample) return sample;
@@ -248,10 +245,17 @@ const mergedNodeItems = computed<MergedNodeStatus[]>(() =>
       usedGb,
       totalGb,
       tempC: live?.gpu_temperature_c ?? node.gpu_temperature_c ?? null,
-      busyModels: depsOnNode.map((d) => d.model_name || d.recipe_name)
+      busyModels: depsOnNode.map((d) => d.model_name || d.recipe_name),
+      // 原面板的快照只供核对，不加入本面板的探活、置顶或部署操作。
+      remote: !depsOnNode.length && isDiscoveredCloud(node) ? remoteNodeSummary(node, nowMs.value) : undefined
     };
   })
 );
+
+const idleOnlineCount = computed(() =>
+  mergedNodeItems.value.filter(item => !item.busyModels.length && item.remote === undefined).length
+);
+const hasRemoteNodes = computed(() => mergedNodeItems.value.some(item => item.remote !== undefined));
 
 // 同一轮经常有多个部署同时就绪。首个状态变化启动短计时，慢探测不会推迟已有的刷新。
 let listRefreshTimer: number | undefined;
@@ -783,8 +787,10 @@ function refreshAll(): void {
     <EmptyState
       v-else-if="filteredDeployments.length === 0"
       illustration="models"
-      :title="statusFilter === 'active' ? '当前没有运行中的在线模型' : '暂无匹配的模型部署记录'"
-      description="从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。"
+      :title="statusFilter !== 'active' ? '暂无匹配的模型部署记录' : hasRemoteNodes ? '本面板暂无运行中的模型' : '当前没有运行中的在线模型'"
+      :description="hasRemoteNodes
+        ? '上方显卡可展示原面板的只读快照。查看实时状态或管理这些模型，请回到原面板。'
+        : '从配方广场部署模型后，可在这里查看显卡负载、调整推理参数和复制接入信息。'"
       primary-label="前往模型配方广场"
       @primary="void router.push('/recipes')"
     />

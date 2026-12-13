@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -217,6 +218,13 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 
 	now := s.now()
 	nowISO := formatISOUTC(now)
+	var starts map[string]time.Time
+	if cli, ok := colabClient.(cliSyncAPI); ok {
+		starts = cli.runtimeStarts(ctx, assignments, candidates, now)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	officialRate := round2(math.Max(0, ccuInfo.ConsumptionRateHourly))
 	officialZeroRate := !ccuInfo.BalanceUnavailable && ccuInfo.ConsumptionRateHourly == 0
 	loggedConsumed := 0.0
@@ -341,6 +349,11 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			} else {
 				return scanErr
 			}
+			if start, ok := starts[ep]; ok {
+				if err := pool.RecordRuntimeStart(ctx, tx, accountID, string(core.ModeLive), ep, start); err != nil {
+					return err
+				}
+			}
 		}
 
 		// 将云端已终止消失的本地活跃节点标记停机并级联下线其模型部署。
@@ -421,12 +434,13 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 type reconcileNode struct {
 	id, ep, updatedAt string
 	revision          int64
+	startKnown        bool
 }
 
 func activeReconcileNodes(ctx context.Context, store sqlExecutor, accountID, snapshotStarted string) ([]reconcileNode, error) {
 	rows, err := store.QueryContext(
 		ctx,
-		`SELECT id, colab_endpoint, updated_at,colab_presence_revision FROM pool_nodes
+		`SELECT id, colab_endpoint, updated_at,colab_presence_revision,runtime_started_at IS NOT NULL FROM pool_nodes
 		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
 		 AND (?='' OR created_at < ?)`,
 		accountID, snapshotStarted, snapshotStarted,
@@ -439,7 +453,7 @@ func activeReconcileNodes(ctx context.Context, store sqlExecutor, accountID, sna
 	for rows.Next() {
 		var item reconcileNode
 		var ep sql.NullString
-		if scanErr := rows.Scan(&item.id, &ep, &item.updatedAt, &item.revision); scanErr != nil {
+		if scanErr := rows.Scan(&item.id, &ep, &item.updatedAt, &item.revision, &item.startKnown); scanErr != nil {
 			return nil, scanErr
 		}
 		item.ep = strings.TrimSpace(ep.String)

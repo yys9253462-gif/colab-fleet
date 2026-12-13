@@ -10,7 +10,9 @@ import GpuIllustration from "./GpuIllustration.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCuRate, formatDuration, formatShortTime, maskSensitive } from "@/shared/utils/format";
-import { cloudNodeExpiryAt, needsReleaseCheck, nodeStartInfo, nodeStopCopy } from "./nodeRelease";
+import { cloudNodeExpiryAt, displayNodeStart, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
+import { isDiscoveredCloud, remoteNodeSummary } from "./remoteNode";
+import NodeSnapshot from "./NodeSnapshot.vue";
 import NodeAccountPoints from "./NodeAccountPoints.vue";
 import NodeExpiryCountdown from "./NodeExpiryCountdown.vue";
 import { useNodeAccountPoints } from "./useNodeAccountPoints";
@@ -51,6 +53,7 @@ const props = withDefaults(
     enableSshRestart?: boolean;
     batchHeartbeating?: boolean;
     deploymentsByNode?: Record<string, NodeDeploymentBrief[]>;
+    deploymentsObservedAt?: number;
     accounts: components["schemas"]["AccountOut"][];
     accountMode?: string;
     updatingMeta?: boolean;
@@ -64,6 +67,7 @@ const props = withDefaults(
     enableSshRestart: true,
     batchHeartbeating: false,
     deploymentsByNode: () => ({}),
+    deploymentsObservedAt: 0,
     updatingMeta: false,
     accountFilterId: null,
     accountFilterLabel: ""
@@ -93,7 +97,7 @@ const ui = useUiStore();
 const { nowMs, nodePoints } = useNodeAccountPoints(() => props.accounts, () => props.nodes, () => props.accountMode);
 
 function nodeUptimeText(node: PoolNodeOut): string {
-  const { at: started } = nodeStartInfo(node, nowMs.value);
+  const { at: started } = displayNodeStart(node, nowMs.value);
   if (started === null) return "--";
   return formatDuration(Math.max(0, (nowMs.value - started) / 1000));
 }
@@ -127,7 +131,9 @@ const filteredNodes = computed(() => {
     if (stateFilter.value === "online" && n.status !== "running" && n.status !== "warm") return false;
     if (stateFilter.value === "attention" && n.status !== "orphan" && !needsReleaseCheck(n)) return false;
     if (!keyword) return true;
-    return [n.name, n.gpu_type, n.allocated_region, n.note, ...nodeDeployments(n.id).map(d => d.name)]
+    const deployments = nodeDeployments(n.id);
+    const models = deployments.length ? deployments.map(d => d.name) : remoteNodeSummary(n, nowMs.value)?.models ?? [];
+    return [n.name, n.gpu_type, n.allocated_region, n.note, ...models]
       .some(field => field?.toLowerCase().includes(keyword));
   });
 });
@@ -179,7 +185,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
     return parts.join(" · ");
   }
   parts.push(formatCuRate(node.cu_per_hour));
-  parts.push(`闲置 ${formatDuration(node.idle_seconds)}`);
+  if (!isDiscoveredCloud(node)) parts.push(`闲置 ${formatDuration(node.idle_seconds)}`);
   if (node.ssh_host) {
     parts.push(`${maskSensitive(node.ssh_host, ui.privacyMask)}:${node.ssh_port}`);
   }
@@ -300,7 +306,11 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               <ArrowUpRight />
             </button>
           </div>
-          <span v-else class="idle-message">未搭建模型（显卡空闲）</span>
+          <span v-else-if="isDiscoveredCloud(node) && !node.colab_endpoint" class="idle-message">远端模型待核实，请同步账号</span>
+          <span v-else-if="!isDiscoveredCloud(node) || node.mode !== 'live'" class="idle-message">未搭建模型（显卡空闲）</span>
+          <NodeSnapshot v-if="node.source_type === 'colab' && node.mode === 'live' && node.colab_endpoint && ['running', 'warm'].includes(node.status)"
+            :node="node" :models="nodeDeployments(node.id).map(d => d.name)" :now-ms="nowMs"
+            :observed-at="deploymentsObservedAt" :receiving="isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
         </div>
         <div v-else-if="needsReleaseCheck(node)" class="node-warning">
           云端尚未确认释放，仍可能产生费用。请核对状态或重试释放。
@@ -330,12 +340,12 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
         </div>
 
         <div v-if="node.status === 'running' || node.status === 'warm'" class="node-runtime">
-          <span :title="nodeStartInfo(node, nowMs).exact ? '抢卡回执或官方会话记录确认的开卡时间' : '本站纳管这张卡的时间，实际开卡可能更早'">
+          <span :title="displayNodeStart(node, nowMs).snapshot ? '原面板快照中的开卡时间' : displayNodeStart(node, nowMs).exact ? '抢卡回执或官方会话记录确认的开卡时间' : '本站纳管这张卡的时间，实际开卡可能更早'">
             <CalendarClock aria-hidden="true" />
-            <span>{{ nodeStartInfo(node, nowMs).exact ? "开卡" : "纳管" }} <strong>{{ formatShortTime(nodeStartInfo(node, nowMs).at) }}</strong></span>
+            <span>{{ displayNodeStart(node, nowMs).exact ? "开卡" : "纳管" }} <strong>{{ formatShortTime(displayNodeStart(node, nowMs).at) }}</strong></span>
           </span>
-          <span><Hourglass aria-hidden="true" /><span>已运行 <strong>{{ nodeUptimeText(node) }}</strong></span></span>
-          <span v-if="node.source_type === 'colab' && cloudNodeExpiryAt(node, nowMs) != null" class="node-expiry">
+          <span><Hourglass aria-hidden="true" /><span>{{ node.source_type === "colab" && !displayNodeStart(node, nowMs).exact ? "已纳管" : "已运行" }} <strong>{{ nodeUptimeText(node) }}</strong></span></span>
+          <span v-if="node.source_type === 'colab'" class="node-expiry">
             <Clock3 /><NodeExpiryCountdown :node="node" :now-ms="nowMs" />
           </span>
           <span v-else-if="node.source_type === 'ssh'" class="unlimited">自有主机 · 不限时</span>

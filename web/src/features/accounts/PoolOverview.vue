@@ -8,6 +8,7 @@ import BalanceOrbit from "@/features/dashboard/BalanceOrbit.vue";
 const props = defineProps<{
   stats: components["schemas"]["PoolStats"] | undefined;
   loading: boolean;
+  missingReadings?: number;
 }>();
 
 const metrics = computed(() => {
@@ -21,7 +22,7 @@ const metrics = computed(() => {
     {
       key: "memory", icon: MemoryStick, label: "在线总显存",
       value: (stats?.total_vram_gb ?? 0).toFixed(0), unit: "GB",
-      note: `已占用 ${(stats?.used_vram_gb ?? 0).toFixed(1)} GB`
+      note: props.missingReadings ? `${props.missingReadings} 张显卡的占用待核实` : `已占用 ${(stats?.used_vram_gb ?? 0).toFixed(1)} GB`
     },
     {
       key: "billing", icon: Flame, label: "显卡总费率",
@@ -54,7 +55,7 @@ const usage = computed(() => calcPercent(props.stats?.used_vram_gb, props.stats?
         <template v-else>{{ item.note }}</template>
       </div>
       <div
-        v-if="item.key === 'memory' && !loading && stats && stats.total_vram_gb > 0"
+        v-if="item.key === 'memory' && !loading && !missingReadings && stats && stats.total_vram_gb > 0"
         class="usage-dial"
         role="img"
         :aria-label="`显存占用 ${usage.toFixed(0)}%`"

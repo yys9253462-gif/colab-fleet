@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { Activity, Cpu, Thermometer } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { calcPercent, formatVramPair } from "@/shared/utils/format";
+import { missingCloudReadings } from "./remoteNode";
 
 const props = defineProps<{ node: components["schemas"]["PoolNodeOut"] }>();
 
@@ -15,9 +16,9 @@ function percent(value: number) {
 
 const meters = computed(() => {
   const n = props.node;
-  const memory = reading(n.vram_percent) ?? (n.vram_total_gb > 0 && Number.isFinite(n.vram_used_gb)
+  const memory = missingCloudReadings(n) ? null : reading(n.vram_percent) ?? (n.vram_total_gb > 0 && Number.isFinite(n.vram_used_gb)
     ? Math.round(calcPercent(n.vram_used_gb, n.vram_total_gb)) : null);
-  const load = reading(n.gpu_util_percent);
+  const load = missingCloudReadings(n) ? null : reading(n.gpu_util_percent);
   const heat = reading(n.gpu_temperature_c);
   return [
     { id: "memory", label: "显存占用", icon: Cpu, aria: "显存占用率", value: memory == null ? null : percent(memory), unit: "%",
@@ -42,7 +43,7 @@ const meters = computed(() => {
             :aria-valuetext="m.value == null ? undefined : m.value + m.unit">
             {{ m.value ?? '—' }}<small v-if="m.value != null">{{ m.unit }}</small>
           </strong>
-          <span v-if="m.id === 'memory' && node.vram_total_gb > 0 && Number.isFinite(node.vram_used_gb)" class="memory-pair">
+          <span v-if="m.id === 'memory' && m.value != null && node.vram_total_gb > 0 && Number.isFinite(node.vram_used_gb)" class="memory-pair">
             {{ formatVramPair(node.vram_used_gb, node.vram_total_gb) }}
           </span>
         </div>

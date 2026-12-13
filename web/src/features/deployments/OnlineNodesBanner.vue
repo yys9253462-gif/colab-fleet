@@ -2,6 +2,8 @@
 import { Cloud, Pin, Server, Terminal, Thermometer } from "lucide-vue-next";
 import NodeChip from "./NodeChip.vue";
 import type { components } from "@/shared/api/schema.generated";
+import { missingCloudReadings, type remoteNodeSummary } from "@/features/accounts/remoteNode";
+import { formatShortTime } from "@/shared/utils/format";
 import { useUiStore } from "@/shared/stores/uiStore";
 import {
   formatSshEndpoint,
@@ -19,6 +21,8 @@ export interface MergedNodeStatus {
   totalGb: number;
   tempC: number | null;
   busyModels: string[];
+  // undefined 表示普通节点，null 表示本站没有模型记录也没有原面板快照。
+  remote?: ReturnType<typeof remoteNodeSummary>;
 }
 
 defineProps<{
@@ -53,7 +57,7 @@ function vramTone(pct: number): string {
         <h2>在线显卡</h2>
         <span class="num-tabular">共 {{ items.length }} 张 · 空闲 {{ idleCount }} 张</span>
       </div>
-      <span v-if="items.length > idleCount" role="status" :class="{ 'text-nexus-accent': pinnedId }">
+      <span v-if="items.some(item => item.busyModels.length)" role="status" :class="{ 'text-nexus-accent': pinnedId }">
         {{ pinnedId
           ? hasPinnedResults ? "所选显卡的模型已置顶，再次点击取消" : "当前筛选下没有这张显卡的模型"
           : "点击显卡，将该卡上的模型置顶" }}
@@ -83,7 +87,14 @@ function vramTone(pct: number): string {
                   {{ nodeSourceShortLabel(item.node) }}
                 </span>
               </div>
-              <div class="node-load">
+              <div v-if="item.remote !== undefined" class="remote-status">
+                <template v-if="item.remote">
+                  <span class="num-tabular">原面板快照 · {{ formatShortTime(item.remote.capturedAt) }} · 只读</span>
+                  <div>{{ item.remote.models.join("、") || "快照中没有运行中的模型" }}</div>
+                </template>
+                <template v-else>远端模型待核实，请到显卡池导入原面板快照</template>
+              </div>
+              <div v-else class="node-load">
                 <template v-if="item.busyModels.length">
                   <span class="load-state">{{ item.busyModels.length > 1 ? `${item.busyModels.length} 个模型` : "承载中" }}</span>
                   <span class="truncate" :title="item.busyModels.join('、')">{{ item.busyModels.join(" + ") }}</span>
@@ -96,7 +107,10 @@ function vramTone(pct: number): string {
               </div>
             </div>
           </div>
-          <div class="node-vram" :class="vramTone(vramPct(item))">
+          <div v-if="item.remote !== undefined && missingCloudReadings(item.node)" class="node-vram">
+            显存占用待核实
+          </div>
+          <div v-else class="node-vram" :class="vramTone(vramPct(item))">
             <span>显存 <b v-if="item.totalGb > 0" class="nexus-display">{{ vramPct(item) }}%</b></span>
             <span class="vram-track" aria-hidden="true">
               <span :style="{ width: `${vramPct(item)}%` }" />
@@ -121,7 +135,7 @@ function vramTone(pct: number): string {
               工作台
             </button>
             <button
-              v-if="!item.busyModels.length"
+              v-if="!item.busyModels.length && item.remote === undefined"
               type="button"
               class="node-pick"
               @click="emit('pick-model', item.node)"
@@ -130,7 +144,7 @@ function vramTone(pct: number): string {
             </button>
             <!-- 让原生置顶按钮覆盖显卡主体，保留独立的工作台操作。 -->
             <button
-              v-else
+              v-else-if="item.busyModels.length"
               type="button"
               :aria-label="`置顶 ${item.node.name} 的模型`"
               :aria-pressed="pinnedId === item.node.id"
@@ -205,6 +219,8 @@ function vramTone(pct: number): string {
 .node-source, .node-temp, .load-state { flex: none; gap: .25rem; white-space: nowrap; }
 .node-source svg, .node-temp svg, .node-actions svg { width: .9375rem; height: .9375rem; }
 .node-load { margin-top: .2rem; color: var(--nexus-secondary); }
+.remote-status { margin-top: .2rem; overflow-wrap: anywhere; }
+.remote-status div { color: var(--nexus-text); }
 .load-state { color: var(--nexus-muted); font-weight: 550; gap: .375rem; }
 .load-state::before {
   content: "";

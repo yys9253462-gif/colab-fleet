@@ -239,6 +239,27 @@ func (p cliSyncAPI) ListAssignments(ctx context.Context, _ string) ([]colab.List
 	return colab.CLIAssignments(list), nil
 }
 
+// 只核对当前账号、仍在官方清单中的本地会话。历史可能很大，在写事务外读取，已补证的卡不再扫描。
+func (p cliSyncAPI) runtimeStarts(ctx context.Context, assignments []colab.ListedAssignment, nodes []reconcileNode, now time.Time) map[string]time.Time {
+	known := make(map[string]bool)
+	for _, n := range nodes {
+		if n.startKnown {
+			known[n.ep] = true
+		}
+	}
+	starts := make(map[string]time.Time)
+	for _, rt := range assignments {
+		if rt.CLISessionName == "" || known[rt.Endpoint] {
+			continue
+		}
+		start, ok := p.profile.SessionCreatedAt(ctx, rt.CLISessionName, rt.Endpoint)
+		if ok && start.Unix() > 0 && !start.After(now) {
+			starts[rt.Endpoint] = start
+		}
+	}
+	return starts
+}
+
 type cliEnvironmentRecord struct {
 	alias, status, accountID, expires string
 	revision                          int

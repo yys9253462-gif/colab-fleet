@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
 // 模型一键部署向导弹窗（空闲够显存卡精准锁定、大卡同卡混部 vs 替换旧模型双选、可视化分段显存进度条与 10 档上下文选择）
 import { computed, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -139,13 +140,19 @@ const dynamicVramGb = computed(() => {
   return estimateDynamicVramGb(props.recipe, selectedQuant.value, ctxVal, defCtx);
 });
 
-// 排序优先级：1) 能装下显存 > 装不下；2) 空闲 > 忙碌；3) 显存大 > 小
+function needsOccupancyCheck(node: PoolNodeOut) {
+  return isDiscoveredCloud(node) && !activeModelByNode.value.has(node.id);
+}
+
+// 未核实的卡只供手动选择，其余按显存需求、空闲状态和容量排序。
 const onlineNodes = computed(() => {
   const est = dynamicVramGb.value || props.recipe?.estimated_vram_gb || 0;
   return props.nodes
     .filter((n) => n.status === "running" || n.status === "warm")
     .slice()
     .sort((a, b) => {
+      const unknown = Number(needsOccupancyCheck(a)) - Number(needsOccupancyCheck(b));
+      if (unknown) return unknown;
       const fa = a.vram_total_gb * 0.92 >= est ? 0 : 1;
       const fb = b.vram_total_gb * 0.92 >= est ? 0 : 1;
       if (fa !== fb) return fa - fb;
@@ -166,7 +173,7 @@ const chosenNodeBusyModel = computed(() =>
 const idleFitNode = computed(() => {
   const est = dynamicVramGb.value || props.recipe?.estimated_vram_gb || 0;
   return (
-    onlineNodes.value.find((n) => !activeModelByNode.value.has(n.id) && n.vram_total_gb * 0.92 >= est &&
+    onlineNodes.value.find((n) => !activeModelByNode.value.has(n.id) && !needsOccupancyCheck(n) && n.vram_total_gb * 0.92 >= est &&
       (!nativeKv.value || supportsQwen4NativeKvGpu(n.gpu_type))) ||
     null
   );
@@ -216,6 +223,12 @@ const vramStatus = computed(() => {
       text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(1)} GB（安全线 ${(total * 0.92).toFixed(1)} GB）`
     };
   }
+  if (needsOccupancyCheck(chosenNode.value)) {
+    return {
+      level: "tight" as const,
+      text: `请先核实原面板上的模型和实际显存占用。当前配置预计需要 ${dynamicVramGb.value} GB，其他面板的占用可能未计入。`
+    };
+  }
   if (ratio > 0.78) {
     return {
       level: "tight" as const,
@@ -259,7 +272,7 @@ watch(onlineNodes, (nodes, previousNodes) => {
     }
     return;
   }
-  selectedNodeId.value = (idleFitNode.value || nodes[0])?.id || "";
+  selectedNodeId.value = (idleFitNode.value || nodes.find(n => !needsOccupancyCheck(n)))?.id || "";
 });
 
 watch(
@@ -275,7 +288,7 @@ watch(
     for (const p of extractedParams.value) {
       if (p.default !== undefined && p.default !== null) formParams[p.key] = p.default;
     }
-    selectedNodeId.value = props.preferredNodeId || (idleFitNode.value || onlineNodes.value[0])?.id || "";
+    selectedNodeId.value = props.preferredNodeId || (idleFitNode.value || onlineNodes.value.find(n => !needsOccupancyCheck(n)))?.id || "";
     hasExplicitTarget = Boolean(props.preferredNodeId);
     mustReselectNode.value = hasExplicitTarget && props.nodes.length > 0 && !chosenNode.value;
     if (mustReselectNode.value) selectedNodeId.value = "";
@@ -295,7 +308,7 @@ const chosenNodeDiskBudget = computed(() =>
 function formatNodeOption(n: PoolNodeOut): string {
   const srcTag = nodeSourcePrefix(n);
   const busy = activeModelByNode.value.get(n.id);
-  const statusTag = busy ? `[忙·${busy.slice(0, 12)}]` : "[空闲]";
+  const statusTag = needsOccupancyCheck(n) ? "[占用待核实]" : busy ? `[忙·${busy.slice(0, 12)}]` : "[空闲]";
   return `${srcTag}${statusTag} ${n.name} (${n.vram_total_gb.toFixed(0)}G)`;
 }
 
@@ -550,6 +563,7 @@ function goRacer(): void {
           <select :value="selectedNodeId" class="nexus-select w-full truncate bg-nexus-bg"
             @change="chooseNode(($event.target as HTMLSelectElement).value)">
             <option v-if="mustReselectNode" disabled value="">原目标显卡已离线，请重新选择</option>
+            <option v-else-if="!selectedNodeId" disabled value="">请选择目标显卡</option>
             <option v-for="node in onlineNodes" :key="node.id" :value="node.id">{{ formatNodeOption(node) }}</option>
           </select>
         </label>
@@ -685,6 +699,8 @@ function goRacer(): void {
             ? "正在下发部署..."
             : mustReselectNode
             ? "请重新选择目标显卡"
+            : !chosenNode
+            ? "请选择目标显卡"
             : blockedByVram
             ? "显存超红线（请换卡或勾选覆盖）"
             : chosenNodeBusyModel && busyStrategy === "replace"

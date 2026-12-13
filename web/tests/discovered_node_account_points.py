@@ -124,7 +124,8 @@ class DiscoveredNodeAccountPointsTest(unittest.TestCase):
                 self.assertFalse(errors or writes)
                 return
             if case == "时间回执晚到":
-                self.assertIn("最晚", expiry.inner_text())
+                self.assertFalse(expiry.count())
+                expect(host_card).to_contain_text("自动销卡时间待核实")
                 official_time = ago(150)
                 # 正常轮询补回可信开卡时间，建档时间与节点编号均未变动。
                 nodes[1]["runtime_started_at"] = official_time
@@ -141,16 +142,20 @@ class DiscoveredNodeAccountPointsTest(unittest.TestCase):
             stamp = datetime.fromisoformat(official_time).astimezone()
             end = stamp + timedelta(hours=24)
             # 先独立观察销卡日期，防止单靠账号余额的新提示掩盖读错了卡的时间字段。
-            expect(expiry).to_contain_text(end.strftime("%m-%d %H:%M"), timeout=1800)
-            self.assertEqual("最晚" in expiry.inner_text(), not exact)
-            hours, mins = divmod(1440 - minutes_elapsed, 60)
-            self.assertIn(f"{hours} 时 {mins} 分", expiry.inner_text())
+            if exact:
+                expect(expiry).to_contain_text(end.strftime("%m-%d %H:%M"), timeout=1800)
+                hours, mins = divmod(1440 - minutes_elapsed, 60)
+                self.assertIn(f"{hours} 时 {mins} 分", expiry.inner_text())
+            else:
+                self.assertFalse(expiry.count())
+                expect(host_card).to_contain_text("自动销卡时间待核实")
             start_label = ("承载显卡" if view == "deployments" else "") + ("开卡" if exact else "纳管")
             expect(host_card.get_by_text(re.compile(r"^" + start_label + r"\s*" + stamp.strftime("%m-%d %H:%M") + "$")).last).to_be_visible()
             if view == "gpu-pool":
                 dur_h, dur_m = divmod(minutes_elapsed, 60)
                 duration = f"{dur_h} 时 {dur_m} 分" if dur_h else f"{dur_m} 分"
-                expect(host_card.get_by_text(re.compile(r"^已运行\s*" + duration)).last).to_be_visible()
+                prefix = "已运行" if exact else "已纳管"
+                expect(host_card.get_by_text(re.compile("^" + prefix + r"\s*" + duration)).last).to_be_visible()
             expected = {"时间回执晚到": ("79.67 CU", "3 小时 59 分钟"), "真实开卡晚于同步": ("82.50 CU", "4 小时 7 分钟"),
                         "无法解析建档仍用官方时间": ("82.50 CU", "4 小时 7 分钟"), "一分钟时差可用": ("85.17 CU", "4 小时 15 分钟"),
                         "既有准确时间": ("85.00 CU", "4 小时 15 分钟")}.get(case, ("待同步", "待同步"))
@@ -170,9 +175,12 @@ class DiscoveredNodeAccountPointsTest(unittest.TestCase):
         self.assertFalse(card("自有卡").get_by_text("账号预计可用时长", exact=True).count())
         self.assertFalse(card("自有卡").get_by_text("距自动销卡还剩", exact=False).count())
         gpu_expiry = card("收录卡").locator('span[title*="开卡满 24 小时"]')
-        self.assertTrue(gpu_expiry.is_visible())
-        self.assertEqual("最晚" in gpu_expiry.inner_text(), case != "官方开卡时间")
-        self.assertNotIn("账号预计可用时长", gpu_expiry.inner_text())
+        if case == "官方开卡时间":
+            self.assertTrue(gpu_expiry.is_visible())
+            self.assertNotIn("账号预计可用时长", gpu_expiry.inner_text())
+        else:
+            self.assertFalse(gpu_expiry.count())
+            expect(card("收录卡")).to_contain_text("自动销卡时间待核实")
         details = card("收录卡").locator("details").filter(has_text="共享账号")
         details.locator("summary").click()
         note = details.locator("p").inner_text()

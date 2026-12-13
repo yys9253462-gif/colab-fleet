@@ -466,7 +466,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 					}
 				}
 				if runtimeStart != "" {
-					if err := recordRuntimeStart(ctx, tx, acc.id, activeMode, ep, start); err != nil {
+					if err := RecordRuntimeStart(ctx, tx, acc.id, activeMode, ep, start); err != nil {
 						return err
 					}
 				}
@@ -562,11 +562,17 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 	return res, nil
 }
 
-// 仅补充已登记节点的显示证据，不回拨 created_at 或产生新的保活、费用和状态变更。
-func recordRuntimeStart(ctx context.Context, tx *sql.Tx, account, mode, endpoint string, start time.Time) error {
+// RecordRuntimeStart 仅补充已登记节点的显示证据，不回拨 created_at 或产生新的保活、费用和状态变更。
+func RecordRuntimeStart(ctx context.Context, tx *sql.Tx, account, mode, endpoint string, start time.Time) error {
 	const matches = `source_type='colab' AND account_id=? AND mode=? AND colab_endpoint=?
 		AND status IN ('running','warm','orphan') AND runtime_started_at IS NULL`
-	rows, err := tx.QueryContext(ctx, "SELECT id,created_at FROM pool_nodes WHERE "+matches, account, mode, endpoint)
+	// 同一账号可能再次分到旧端点，不能拿上次停机前的会话历史补本次开卡时间。
+	rows, err := tx.QueryContext(ctx, "SELECT id,created_at FROM pool_nodes AS n WHERE "+matches+`
+		AND NOT EXISTS (SELECT 1 FROM pool_nodes AS old
+			WHERE old.account_id=n.account_id AND old.mode=n.mode AND old.source_type='colab'
+			  AND old.colab_endpoint=n.colab_endpoint AND old.status='stopped' AND old.verified_stopped=1
+			  AND old.updated_at>=?)`,
+		account, mode, endpoint, start.UTC().Format(time.RFC3339))
 	if err != nil {
 		return err
 	}
