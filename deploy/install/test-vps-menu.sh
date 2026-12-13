@@ -19,12 +19,47 @@ plan() {
   shift
   printf '%s' "$answers" | timeout 8 script -qec "bash ./menu.sh --dry-run $*" /dev/null >output
 }
+entry=$(awk '/^## 安装到 VPS/{vps=1;next} vps && /^```bash$/{getline;print;exit}' "$doc")
 readme_entry() {
-  local command
-  command=$(awk '/^## 安装到 VPS/{vps=1; next} vps && /releases\/latest\/download\/install.sh/{print; exit}' "$doc")
-  [[ $command == *'/releases/latest/download/install.sh'* && $command != *'--install'* && $command != *'| bash'* ]] &&
-    grep -q 'HTTPS' "$doc"
+  [[ $entry == 'curl -fsSL https://github.com/yys9253462-gif/colab-fleet/raw/main/i | bash' && -s $root/i ]] &&
+    grep -q 'releases/latest/download/install.sh' "$root/i"
 }
+short_entry() (
+  # 只执行经过上面固定字符串校验的命令，模拟两次下载和 sudo，不修改系统。
+  readme_entry || exit 1
+  export root work
+  mkdir bin
+  cat >bin/curl <<'FAKE'
+#!/bin/bash
+set -eu
+if [[ $* == '-fsSL https://github.com/yys9253462-gif/colab-fleet/raw/main/i' ]]; then
+  if [[ -f cutoff ]]; then head -n -1 "$root/i"; exit 18; fi
+  cat "$root/i"
+  exit
+fi
+[[ $* == *'https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/install.sh'* ]]
+while [[ $# -gt 1 && $1 != -o ]]; do shift; done
+[[ $1 == -o && $2 == /tmp/colab-fleet.* && -f $2 ]]
+echo "$2" >target
+printf '%s\n' '[[ -t 0 ]] || exit 9' 'echo entered >>calls' 'exec bash "$work/menu.sh" --dry-run' >"$2"
+[[ ! -f interrupt ]] || exit 18
+FAKE
+  cat >bin/sudo <<'FAKE'
+#!/bin/bash
+[[ $1 == bash && $2 == "$(<target)" && $# == 2 ]] || exit 8
+exec "$@"
+FAKE
+  chmod 700 bin/curl bin/sudo
+  export PATH="$work/bin:/usr/bin:/bin"
+  printf '1\ny\npanel.example.test\n\n\n' | timeout 8 script -qec "$entry" /dev/null >output || exit 1
+  grep -q '操作 install.*域名 panel.example.test' output && [[ ! -e $(<target) ]] || exit 1
+  touch interrupt
+  if timeout 8 script -qec "$entry" /dev/null </dev/null >output; then exit 1; fi
+  [[ ! -e $(<target) ]] || exit 1
+  touch cutoff
+  if timeout 8 script -qec "$entry" /dev/null </dev/null >output; then exit 1; fi
+  [[ $(wc -l <calls) == 1 ]]
+)
 fresh_https() {
   plan $'1\ny\nPanel.Example.test\n\n\n' &&
     grep -q '是否.*绑定域名.*HTTPS' output && grep -q '80.*443' output &&
@@ -65,6 +100,7 @@ existing() {
     plan $'\n' && grep -q '操作 status' output
 }
 check readme_entry
+check short_entry
 check fresh_https
 check fresh_private
 check safe_defaults
