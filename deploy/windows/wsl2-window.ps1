@@ -1,7 +1,12 @@
 ﻿# 统一启动器只接收受控进度，系统检测与补装由独立工作进程执行。
 param([string]$NativeAddress = '', [switch]$NoAutoOpen)
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
+# 启动窗口创建前无处显示依赖错误，交给外层 EXE 提示。
+try {
+    Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
+} catch {
+    exit 41
+}
 $layout = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="星穹算力台 · 启动器" Width="654" Height="536" MinWidth="450" MinHeight="408"
@@ -112,7 +117,7 @@ foreach ($key in $phases.Keys) {
 
 $session = @{ Mode='idle'; Stage=''; Url=''; Worker=$null; Lock=$null; NextLine=$null; Clock=[Diagnostics.Stopwatch]::new()
     History=[Collections.Generic.Queue[string]]::new(); LastMessage=''; ExpandedBy=0
-    Opened=$false; NativeRequested=$false; Wake=$null; OpenFailed=$false; StatusMessage='' }
+    Opened=$false; NativeRequested=$false; Wake=$null; OpenFailed=$false; StatusMessage=''; ReceivedProgress=$false }
 function Paint-Steps {
     $passed = $true
     foreach ($key in $phases.Keys) {
@@ -194,6 +199,7 @@ function Receive-Progress([string]$line) {
     $summary = ([string]$eventData.message -replace '[\x00-\x1f\x7f]',' ').Trim()
     if ($summary -match '(?i)://|\bbearer\s|(?:token|password|secret|密钥|令牌)\s*[:=]|sk-[a-z0-9]{8}') { $summary = '' }
     if ($summary.Length -gt 240) { $summary = $summary.Substring(0,240) + '…' }
+    $session.ReceivedProgress = $true
     $session.Stage = [string]$eventData.stage
     switch ($eventData.type) {
         'restart' { Set-InstallState restart '需要重启 Windows' '请先保存工作，重启电脑后再次打开云卡安装器。'; return }
@@ -255,6 +261,7 @@ function Request-ExistingWindow([string]$name) {
 function Start-Installation {
     $session.Stage = 'wsl'; $session.Url = ''; $session.History.Clear(); $session.LastMessage = ''
     $session.Opened = $false; $session.OpenFailed = $false; $controls.Copy.Content = '复制地址'
+    $session.ReceivedProgress = $false
     $session.Clock.Restart()
     Set-InstallState working '正在检查 WSL 环境' '正在识别本机已有的 Linux 发行版。'
     $worker = $null
@@ -312,6 +319,9 @@ function Update-Window {
     $session.Worker.Dispose(); $session.Worker = $null
     Release-InstallLock
     if ($code -eq 3010) { Set-InstallState restart '需要重启 Windows' '请先保存工作，重启电脑后再次打开云卡安装器。' }
+    elseif (-not $session.ReceivedProgress) {
+        Set-InstallState failed '安装程序未能启动' "未收到安装进度（代码 $code）。请检查 Windows PowerShell 和脚本运行策略，或联系设备管理员。"
+    }
     elseif ($session.Mode -eq 'failed') { $controls.Action.IsEnabled = $true; $controls.Native.IsEnabled = $true }
     elseif ($session.Mode -ne 'restart') {
         Set-InstallState failed '云卡会话已结束' ("工作进程已退出（代码 $code）。可以重试并重新连接面板。")

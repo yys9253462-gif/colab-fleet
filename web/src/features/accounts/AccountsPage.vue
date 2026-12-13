@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lazyModule } from "@/shared/lazyModule";
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation } from "@tanstack/vue-query";
@@ -16,10 +17,10 @@ import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { useAccountSummary, useInvalidatePoolData } from "./poolQueries";
 
-const AccountBatchesModal = defineAsyncComponent(() => import("./AccountBatchesModal.vue"));
-const AccountFormModal = defineAsyncComponent(() => import("./AccountFormModal.vue"));
-const CLIAccountModal = defineAsyncComponent(() => import("./CLIAccountModal.vue"));
-const OAuthPkceModal = defineAsyncComponent(() => import("./OAuthPkceModal.vue"));
+const AccountBatchesModal = defineAsyncComponent(lazyModule("AccountBatchesModal", () => import("./AccountBatchesModal.vue")));
+const AccountFormModal = defineAsyncComponent(lazyModule("AccountFormModal", () => import("./AccountFormModal.vue")));
+const CLIAccountModal = defineAsyncComponent(lazyModule("CLIAccountModal", () => import("./CLIAccountModal.vue")));
+const OAuthPkceModal = defineAsyncComponent(lazyModule("OAuthPkceModal", () => import("./OAuthPkceModal.vue")));
 
 type AccountOut = components["schemas"]["AccountOut"];
 type SyncAllResult = components["schemas"]["SyncAllResult"];

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lazyModule } from "@/shared/lazyModule";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { computed, defineAsyncComponent, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -17,8 +18,8 @@ import { nodeStopCopy } from "./nodeRelease";
 import { isDiscoveredCloud, missingCloudReadings } from "./remoteNode";
 import { useAccountSummary, usePoolNodes, useInvalidatePoolData } from "./poolQueries";
 
-const NodeResetModal = defineAsyncComponent(() => import("./NodeResetModal.vue"));
-const SshNodeModal = defineAsyncComponent(() => import("./SshNodeModal.vue"));
+const NodeResetModal = defineAsyncComponent(lazyModule("NodeResetModal", () => import("./NodeResetModal.vue")));
+const SshNodeModal = defineAsyncComponent(lazyModule("SshNodeModal", () => import("./SshNodeModal.vue")));
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type StopNodeResult = components["schemas"]["StopNodeResult"];

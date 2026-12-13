@@ -134,6 +134,15 @@ Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
     Wait-For { $session.Mode -eq 'restart' -and -not $session.Worker }
     if ($controls.Action.Content -ne '关闭') { throw '重启说明错误' }
     Show-Sample 'restart'
+    # Windows PowerShell 的组策略可能在加载安装脚本之前终止工作进程。
+    [IO.File]::WriteAllText($stub, "exit 1", $utf8)
+    . $uiFile
+    Trigger-Loaded
+    Wait-For { $session.Mode -eq 'failed' -and -not $session.Worker }
+    if ($session.Lock -or -not $controls.Action.IsEnabled -or $controls.Message.Text -notmatch 'PowerShell' -or
+        $controls.Message.Text -notmatch '策略' -or $controls.Heading.Text -match '会话已结束') {
+        throw '未收到任何进度的工作进程异常退出时，应提示检查 PowerShell 和脚本策略并允许重试'
+    }
     . $uiFile -NativeAddress 'http://127.0.0.1:17654/'
     Trigger-Loaded
     if ($session.Worker -or $opened.Count -ne 5 -or $opened[4] -ne 'http://127.0.0.1:17654/') { throw '原生入口意外触发云卡检查' }

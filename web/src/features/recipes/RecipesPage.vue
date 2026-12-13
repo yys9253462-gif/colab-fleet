@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lazyModule } from "@/shared/lazyModule";
 import { RECIPE_NAME_LIMIT } from "./recipeName";
 import "./recipeDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
@@ -32,10 +33,10 @@ import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import RecipeCard from "./RecipeCard.vue";
 import type { VramMatrixInitial } from "./VramMatrixModal.vue";
-const VramMatrixModal = defineAsyncComponent(() => import("./VramMatrixModal.vue"));
-const DeployWizardModal = defineAsyncComponent(() => import("./DeployWizardModal.vue"));
-const ImportRecipeModal = defineAsyncComponent(() => import("./ImportRecipeModal.vue"));
-const ModelCompareDrawer = defineAsyncComponent(() => import("./ModelCompareDrawer.vue"));
+const VramMatrixModal = defineAsyncComponent(lazyModule("VramMatrixModal", () => import("./VramMatrixModal.vue")));
+const DeployWizardModal = defineAsyncComponent(lazyModule("DeployWizardModal", () => import("./DeployWizardModal.vue")));
+const ImportRecipeModal = defineAsyncComponent(lazyModule("ImportRecipeModal", () => import("./ImportRecipeModal.vue")));
+const ModelCompareDrawer = defineAsyncComponent(lazyModule("ModelCompareDrawer", () => import("./ModelCompareDrawer.vue")));
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import { triggerJsonDownload } from "./vramEstimate";
 import { CATEGORY_LABEL_MAP, useRecipeFilters } from "./useRecipeFilters";

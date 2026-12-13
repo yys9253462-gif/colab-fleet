@@ -1,5 +1,6 @@
 <script setup lang="ts">
 // 远端工作台主页面（支持 ?nodeId=&tab= 深链直达、共享节点缓存、历史脚本语法着色、执行计时与中止、远程文件与终端懒加载保活）
+import { lazyModule } from "@/shared/lazyModule";
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -39,8 +40,8 @@ import {
   nodeSourceShortLabel
 } from "../recipes/nodeSource";
 
-const RemoteFilesPanel = defineAsyncComponent(() => import("./RemoteFilesPanel.vue"));
-const InteractiveTerminalPanel = defineAsyncComponent(() => import("./InteractiveTerminalPanel.vue"));
+const RemoteFilesPanel = defineAsyncComponent(lazyModule("RemoteFilesPanel", () => import("./RemoteFilesPanel.vue")));
+const InteractiveTerminalPanel = defineAsyncComponent(lazyModule("InteractiveTerminalPanel", () => import("./InteractiveTerminalPanel.vue")));
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type ExecutionRecord = components["schemas"]["ExecutionRecord"];

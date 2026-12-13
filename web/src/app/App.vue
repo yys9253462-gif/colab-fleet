@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 应用根容器：会话初始化加载态与顶层防遮挡磨砂吐司栈（z-[90] 绝不被弹窗遮罩压糊，同屏限 2 条）
-import { computed, onScopeDispose, watch } from "vue";
+import { computed, onErrorCaptured, onScopeDispose, watch } from "vue";
+import { isLoadFailure, moduleProblem, reloadModulePage, reportModuleProblem } from "@/shared/lazyModule";
 import { useQueryClient } from "@tanstack/vue-query";
 import { onStoredSessionChange } from "@/shared/api/client";
 import { useRoute, useRouter } from "vue-router";
@@ -16,6 +17,14 @@ const queryClient = useQueryClient();
 
 const route = useRoute();
 const router = useRouter();
+
+onErrorCaptured((error, instance) => {
+  if (!isLoadFailure(error)) return;
+  // 弹窗脚本加载失败时，父页面的 v-if 仍为 true，后续点击不会再挂载组件。
+  if (instance?.$attrs["onUpdate:open"]) instance.$emit("update:open", false);
+  if (!moduleProblem.value) void reportModuleProblem(route.fullPath);
+  return false;
+});
 
 function redirectToLogin() {
   const target = sanitizeRedirectPath(route.fullPath);
@@ -107,6 +116,19 @@ function handleToastAction(item: ToastMessage) {
       </section>
     </div>
     <RouterView v-else-if="route.meta.public || auth.authenticated" />
+
+    <Teleport to="body">
+      <div v-if="moduleProblem" role="alert"
+        class="fixed inset-x-3 top-4 z-[100] mx-auto flex max-w-lg items-center gap-3 rounded-xl border border-nexus-border bg-nexus-surface px-4 py-3 text-sm text-nexus-text shadow-glow">
+        <AlertCircle aria-hidden="true" class="size-5 shrink-0 text-amber-600" />
+        <div class="min-w-0 flex-1">
+          <strong>{{ moduleProblem.updated ? "控制台已更新" : "页面资源加载失败" }}</strong>
+          <p class="mt-1 text-xs text-nexus-secondary">{{ moduleProblem.updated ? "请先保存当前内容，再加载新版。" : "请检查网络后重试。重新加载会丢失未保存的内容。" }}</p>
+        </div>
+        <button type="button" class="nexus-btn-primary shrink-0" @click="reloadModulePage(moduleProblem.path)">重新加载</button>
+        <button type="button" aria-label="关闭加载提示" class="p-1" @click="moduleProblem = null"><X class="size-4" /></button>
+      </div>
+    </Teleport>
 
     <!-- 全局防遮挡顶层磨砂吐司栈（z-[90] 永不被弹窗 z-50 压糊，弹窗开启自动顶置居中，带平滑退场动效） -->
     <Teleport to="body">

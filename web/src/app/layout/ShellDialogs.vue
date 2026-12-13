@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lazyModule } from "@/shared/lazyModule";
 import { defineAsyncComponent } from "vue";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { ShieldAlert, Sparkles } from "lucide-vue-next";
@@ -9,19 +10,19 @@ import ModalDialog from "@/shared/components/ModalDialog.vue";
 
 // 全站按需工具弹窗统一异步分包，大幅削减 AppShell 首屏同步体积
 const AccountQuotaCalculatorModal = defineAsyncComponent(
-  () => import("@/features/onboarding/AccountQuotaCalculatorModal.vue")
+  lazyModule("AccountQuotaCalculatorModal", () => import("@/features/onboarding/AccountQuotaCalculatorModal.vue"))
 );
 const CommandPaletteModal = defineAsyncComponent(
-  () => import("@/features/onboarding/CommandPaletteModal.vue")
+  lazyModule("CommandPaletteModal", () => import("@/features/onboarding/CommandPaletteModal.vue"))
 );
 const HealthCheckModal = defineAsyncComponent(
-  () => import("@/features/onboarding/HealthCheckModal.vue")
+  lazyModule("HealthCheckModal", () => import("@/features/onboarding/HealthCheckModal.vue"))
 );
 const KeyboardShortcutsModal = defineAsyncComponent(
-  () => import("@/features/onboarding/KeyboardShortcutsModal.vue")
+  lazyModule("KeyboardShortcutsModal", () => import("@/features/onboarding/KeyboardShortcutsModal.vue"))
 );
 const VpsReverseProxyBuilder = defineAsyncComponent(
-  () => import("@/features/onboarding/VpsReverseProxyBuilder.vue")
+  lazyModule("VpsReverseProxyBuilder", () => import("@/features/onboarding/VpsReverseProxyBuilder.vue"))
 );
 
 defineProps<{ currentMode: "live" | "simulation"; totalCuBalance: number }>();

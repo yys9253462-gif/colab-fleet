@@ -96,6 +96,41 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const LONG_REQUEST_TIMEOUT_MS = 15 * 60_000;
 const LONG_REQUEST_PATH_RE = /\/(exec|deploy|reconfigure|sync|sync-all|scan-orphans|allocate|import|restore|racer\/tasks|cli|oauth|whoami|terminal|files|upload|v1\/)/i;
 
+// 切回标签时这些共享查询会同时重查。HTTP/1.1 下给路由脚本、弹窗和用户操作留出连接。
+const sharedReads = new Set([
+  "/api/settings", "/api/settings/onboarding", "/api/system/updates", "/api/accounts",
+  "/api/pool/nodes", "/api/recipes/deployments", "/api/proxies/overview"
+]);
+const waitingReads = new Set<() => void>();
+let reading = 0;
+
+function releaseRead() {
+  const next = waitingReads.values().next().value;
+  if (next) next();
+  else reading--;
+}
+
+function reserveRead(signal?: AbortSignal) {
+  if (reading < 4) {
+    reading++;
+    return Promise.resolve(releaseRead);
+  }
+  return new Promise<typeof releaseRead>((resolve, reject) => {
+    function cancel() {
+      waitingReads.delete(resume);
+      reject(signal?.reason);
+    }
+    function resume() {
+      waitingReads.delete(resume);
+      signal?.removeEventListener("abort", cancel);
+      resolve(releaseRead);
+    }
+    if (signal?.aborted) return cancel();
+    waitingReads.add(resume);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
 export async function apiFetch<T>(
   path: string,
   options: {
@@ -129,22 +164,31 @@ export async function apiFetch<T>(
   }
 
   let res: Response;
+  let rawText: string;
+  let release: (() => void) | undefined;
   try {
+    if ((!options.method || options.method.toUpperCase() === "GET") && sharedReads.has(path.split("?", 1)[0])) {
+      release = await reserveRead(signal);
+      if (!options.skipAuth && requestToken !== getStoredToken()) {
+        throw new DOMException("会话已切换", "AbortError");
+      }
+    }
     res = await fetch(resolveApiUrl(path), {
       method: options.method || "GET",
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal
     });
+    if (res.status === 401 && !options.skipAuth && requestToken === getStoredToken()) {
+      unauthorizedHook?.();
+    }
+    rawText = await res.text();
   } catch (err) {
     throw new ApiError(0, translateNetworkError(err));
+  } finally {
+    release?.();
   }
 
-  if (res.status === 401 && !options.skipAuth && requestToken === getStoredToken()) {
-    unauthorizedHook?.();
-  }
-
-  const rawText = await res.text();
   let parsed: Record<string, unknown> | null = null;
   if (rawText) {
     try {

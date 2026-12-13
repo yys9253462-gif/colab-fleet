@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lazyModule } from "@/shared/lazyModule";
 import { computed, defineAsyncComponent, watchPostEffect } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ArchiveRestore, Bell, Cpu, Globe, Network, Settings, ShieldCheck } from "lucide-vue-next";
@@ -6,14 +7,14 @@ import { handleTabListKeydown } from "@/shared/utils/useTabKeyboard";
 import { provideSettingsDraft } from "./useSettingsDraft";
 import "./settingsControls.css";
 
-const GeneralSettingsPanel = defineAsyncComponent(() => import("./GeneralSettingsPanel.vue"));
-const SecuritySessionsPanel = defineAsyncComponent(() => import("./SecuritySessionsPanel.vue"));
-const GatewayMcpPanel = defineAsyncComponent(() => import("./GatewayMcpPanel.vue"));
-const ComputeSettingsPanel = defineAsyncComponent(() => import("./ComputeSettingsPanel.vue"));
-const ProxySettingsPanel = defineAsyncComponent(() => import("./ProxySettingsPanel.vue"));
-const AlertsSettingsPanel = defineAsyncComponent(() => import("./AlertsSettingsPanel.vue"));
-const BackupMigrationPanel = defineAsyncComponent(() => import("./BackupMigrationPanel.vue"));
-const AccountTransferPanel = defineAsyncComponent(() => import("./AccountTransferPanel.vue"));
+const GeneralSettingsPanel = defineAsyncComponent(lazyModule("GeneralSettingsPanel", () => import("./GeneralSettingsPanel.vue")));
+const SecuritySessionsPanel = defineAsyncComponent(lazyModule("SecuritySessionsPanel", () => import("./SecuritySessionsPanel.vue")));
+const GatewayMcpPanel = defineAsyncComponent(lazyModule("GatewayMcpPanel", () => import("./GatewayMcpPanel.vue")));
+const ComputeSettingsPanel = defineAsyncComponent(lazyModule("ComputeSettingsPanel", () => import("./ComputeSettingsPanel.vue")));
+const ProxySettingsPanel = defineAsyncComponent(lazyModule("ProxySettingsPanel", () => import("./ProxySettingsPanel.vue")));
+const AlertsSettingsPanel = defineAsyncComponent(lazyModule("AlertsSettingsPanel", () => import("./AlertsSettingsPanel.vue")));
+const BackupMigrationPanel = defineAsyncComponent(lazyModule("BackupMigrationPanel", () => import("./BackupMigrationPanel.vue")));
+const AccountTransferPanel = defineAsyncComponent(lazyModule("AccountTransferPanel", () => import("./AccountTransferPanel.vue")));
 
 const tabs = [
   { key: "general", label: "常规与关于", icon: Settings },

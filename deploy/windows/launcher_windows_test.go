@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -24,6 +25,46 @@ func TestDesktopWSL2GUIUsesHiddenConsoleAndSTA(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "wsl2-window.ps1")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDesktopWSL2GUIReportsMissingWPF(t *testing.T) {
+	dir := t.TempDir()
+	cmd, err := desktopWSL2Process(dir, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "wsl2-window.ps1")
+	body, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 模拟精简版缺少 WPF。即使异常处理意外吞错，也不能运行安装或显示实际窗口。
+	prefix, _, ok := bytes.Cut(body, []byte("$layout = @'"))
+	if !ok || !bytes.Contains(prefix, []byte("Add-Type -AssemblyName PresentationFramework")) {
+		t.Fatal("找不到图形依赖加载入口")
+	}
+	prefix = bytes.Replace(prefix, []byte("Add-Type -AssemblyName PresentationFramework"), []byte("Add-Type -AssemblyName NexusMissingFrameworkFixture"), 1)
+	if err := os.WriteFile(script, append(prefix, []byte("\nexit 0\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var exit *exec.ExitError
+	err = cmd.Run()
+	if !errors.As(err, &exit) || exit.ExitCode() != 41 {
+		t.Fatalf("WPF 不可用时应向启动器返回独立的错误码 41，实际 %v", err)
+	}
+	if hint := launcherError(err, true); hint == nil || !strings.Contains(hint.Error(), "WPF") || !strings.Contains(hint.Error(), ".NET Framework") {
+		t.Fatalf("缺失 WPF 时未指出应修复的组件：%v", hint)
+	}
+}
+
+func TestDesktopWSL2GUIReportsMissingPowerShell(t *testing.T) {
+	err := exec.Command(filepath.Join(t.TempDir(), "powershell.exe")).Run()
+	if msg := launcherError(err, true); msg == nil || !strings.Contains(msg.Error(), "Windows PowerShell 5.1") {
+		t.Fatalf("系统 PowerShell 缺失时未提供恢复提示：%v", msg)
+	}
+	if msg := launcherError(windows.ERROR_ACCESS_DENIED, true); msg == nil || !strings.Contains(msg.Error(), "策略") {
+		t.Fatalf("系统阻止进程运行时未提供策略提示：%v", msg)
 	}
 }
 

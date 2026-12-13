@@ -1,4 +1,5 @@
 // 十大业务特性按页动态懒加载路由表（轻量登录页同步静态导入省去冷启往返，支持跨国切页微光进度条）
+import { isLoadFailure, lazyModule, moduleProblem, reportModuleProblem } from "@/shared/lazyModule";
 import { createRouter, createWebHashHistory, type RouteRecordRaw } from "vue-router";
 import LoginPage from "@/features/auth/LoginPage.vue";
 import { useAuthStore } from "@/shared/stores/authStore";
@@ -13,79 +14,79 @@ const routes: RouteRecordRaw[] = [
   },
   {
     path: "/",
-    component: () => import("@/app/layout/AppShell.vue"),
+    component: lazyModule("AppShell", () => import("@/app/layout/AppShell.vue")),
     redirect: "/dashboard",
     children: [
       {
         path: "dashboard",
         name: "dashboard",
-        component: () => import("@/features/dashboard/DashboardPage.vue"),
+        component: lazyModule("DashboardPage", () => import("@/features/dashboard/DashboardPage.vue")),
         meta: { title: "算力总览" }
       },
       {
         path: "accounts",
         name: "accounts",
-        component: () => import("@/features/accounts/AccountsPage.vue"),
+        component: lazyModule("AccountsPage", () => import("@/features/accounts/AccountsPage.vue")),
         meta: { title: "账号" }
       },
       {
         path: "gpu-pool",
         name: "gpu-pool",
-        component: () => import("@/features/accounts/GpuPoolPage.vue"),
+        component: lazyModule("GpuPoolPage", () => import("@/features/accounts/GpuPoolPage.vue")),
         meta: { title: "显卡池" }
       },
       {
         path: "racer",
         name: "racer",
-        component: () => import("@/features/racer/RacerPage.vue"),
+        component: lazyModule("RacerPage", () => import("@/features/racer/RacerPage.vue")),
         meta: { title: "多区域抢卡" }
       },
       {
         path: "proxies",
         name: "proxies",
-        component: () => import("@/features/proxies/ProxiesPage.vue"),
+        component: lazyModule("ProxiesPage", () => import("@/features/proxies/ProxiesPage.vue")),
         meta: { title: "代理节点池" }
       },
       {
         path: "recipes",
         name: "recipes",
-        component: () => import("@/features/recipes/RecipesPage.vue"),
+        component: lazyModule("RecipesPage", () => import("@/features/recipes/RecipesPage.vue")),
         meta: { title: "模型配方广场" }
       },
       {
         path: "deployments",
         name: "deployments",
-        component: () => import("@/features/deployments/DeploymentsPage.vue"),
+        component: lazyModule("DeploymentsPage", () => import("@/features/deployments/DeploymentsPage.vue")),
         meta: { title: "我的在线模型" }
       },
       {
         path: "playground",
         name: "playground",
-        component: () => import("@/features/playground/PlaygroundPage.vue"),
+        component: lazyModule("PlaygroundPage", () => import("@/features/playground/PlaygroundPage.vue")),
         meta: { title: "统一网关试验场" }
       },
       {
         path: "training",
         name: "training",
-        component: () => import("@/features/training/TrainingPage.vue"),
+        component: lazyModule("TrainingPage", () => import("@/features/training/TrainingPage.vue")),
         meta: { title: "模型训练" }
       },
       {
         path: "workbench",
         name: "workbench",
-        component: () => import("@/features/workbench/WorkbenchPage.vue"),
+        component: lazyModule("WorkbenchPage", () => import("@/features/workbench/WorkbenchPage.vue")),
         meta: { title: "远端工作台" }
       },
       {
         path: "ledger",
         name: "ledger",
-        component: () => import("@/features/ledger/LedgerPage.vue"),
+        component: lazyModule("LedgerPage", () => import("@/features/ledger/LedgerPage.vue")),
         meta: { title: "算力账本审计" }
       },
       {
         path: "settings",
         name: "settings",
-        component: () => import("@/features/settings/SettingsPage.vue"),
+        component: lazyModule("SettingsPage", () => import("@/features/settings/SettingsPage.vue")),
         meta: { title: "系统设置" }
       }
     ]
@@ -117,6 +118,7 @@ export function sanitizeRedirectPath(raw: unknown): string | null {
 }
 
 router.beforeEach(async (to, from) => {
+  moduleProblem.value = null;
   // 兼容拆页前的书签，同时保留账号筛选、搜索词和锚点。
   if (to.name === "accounts" && to.query.tab !== undefined) {
     const { tab, ...query } = to.query;
@@ -151,6 +153,15 @@ router.afterEach(() => {
   useUiStore().finishRouteLoading();
 });
 
-router.onError(() => {
-  useUiStore().finishRouteLoading();
+router.onError((error, to, from) => {
+  const ui = useUiStore();
+  ui.finishRouteLoading();
+  if (isLoadFailure(error)) {
+    void reportModuleProblem(to.fullPath, () =>
+      router.currentRoute.value === from && !ui.hasTopModalOpen && !ui.hasBusyModal &&
+      !!from.name && ["accounts", "dashboard", "gpu-pool"].includes(String(from.name)) &&
+      !document.querySelector('textarea, [contenteditable="true"], #main-content button[aria-busy="true"]') &&
+      !Array.from(document.querySelectorAll("input")).some(el => el.value !== el.defaultValue)
+    );
+  }
 });

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lazyModule } from "@/shared/lazyModule";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { isDiscoveredCloud, remoteNodeSummary } from "@/features/accounts/remoteNode";
 // 我的在线模型管理中心主页面（多模型态势条 + 3 指标卡 + 实时探活 + 自动保活切换 + 停服/清理与四模态调优挂载）
@@ -18,8 +19,8 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import DeploymentCard from "./DeploymentCard.vue";
 import OnlineNodesBanner, { type MergedNodeStatus } from "./OnlineNodesBanner.vue";
-const DeployProgressPanel = defineAsyncComponent(() => import("../recipes/DeployProgressPanel.vue"));
-const TuningReconfigureModal = defineAsyncComponent(() => import("./TuningReconfigureModal.vue"));
+const DeployProgressPanel = defineAsyncComponent(lazyModule("DeployProgressPanel", () => import("../recipes/DeployProgressPanel.vue")));
+const TuningReconfigureModal = defineAsyncComponent(lazyModule("TuningReconfigureModal", () => import("./TuningReconfigureModal.vue")));
 import { buildParamBadges, resolveCardTelemetry } from "./deploymentHelpers";
 import { isSshNode } from "../recipes/nodeSource";
 import { useAccountSummary, usePoolNodes } from "../accounts/poolQueries";

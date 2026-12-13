@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { lazyModule } from "@/shared/lazyModule";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 统一网关五模态试验场主壳（五模态含语音转写一等公民、可刷新地址栏深链、会话密钥保活、按需懒加载骨架与零碰撞顶栏）
 import { computed, defineAsyncComponent, h, onMounted, ref, watch } from "vue";
@@ -47,27 +48,27 @@ const PanelLoadingStub = () =>
   );
 
 const ImagePanel = defineAsyncComponent({
-  loader: () => import("./ImagePanel.vue"),
+  loader: lazyModule("ImagePanel", () => import("./ImagePanel.vue")),
   loadingComponent: PanelLoadingStub,
   delay: 80
 });
 const VideoPanel = defineAsyncComponent({
-  loader: () => import("./VideoPanel.vue"),
+  loader: lazyModule("VideoPanel", () => import("./VideoPanel.vue")),
   loadingComponent: PanelLoadingStub,
   delay: 80
 });
 const AudioPanel = defineAsyncComponent({
-  loader: () => import("./AudioPanel.vue"),
+  loader: lazyModule("AudioPanel", () => import("./AudioPanel.vue")),
   loadingComponent: PanelLoadingStub,
   delay: 80
 });
 const TranscriptionPanel = defineAsyncComponent({
-  loader: () => import("./TranscriptionPanel.vue"),
+  loader: lazyModule("TranscriptionPanel", () => import("./TranscriptionPanel.vue")),
   loadingComponent: PanelLoadingStub,
   delay: 80
 });
-const GatewayKeysDrawer = defineAsyncComponent(() => import("./GatewayKeysDrawer.vue"));
-const GatewayCurlTesterModal = defineAsyncComponent(() => import("./GatewayCurlTesterModal.vue"));
+const GatewayKeysDrawer = defineAsyncComponent(lazyModule("GatewayKeysDrawer", () => import("./GatewayKeysDrawer.vue")));
+const GatewayCurlTesterModal = defineAsyncComponent(lazyModule("GatewayCurlTesterModal", () => import("./GatewayCurlTesterModal.vue")));
 
 type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type PlaygroundTask = components["schemas"]["PlaygroundTask"];

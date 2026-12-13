@@ -60,26 +60,31 @@ function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    # WSL 的管理命令默认输出 UTF-16LE，Linux 程序输出 UTF-8。名称可能含中文。
-    if ($GuestOutput) { $info.StandardOutputEncoding = [Text.Encoding]::UTF8 }
-    else {
-        $info.StandardOutputEncoding = [Text.Encoding]::Unicode
-        [void]$info.EnvironmentVariables.Remove('WSL_UTF8')
-    }
+    if (-not $GuestOutput) { [void]$info.EnvironmentVariables.Remove('WSL_UTF8') }
     $process = [Diagnostics.Process]::Start($info)
+    $buffer = [IO.MemoryStream]::new()
     try {
         $process.StandardInput.Close()
-        $out = $process.StandardOutput.ReadToEndAsync()
-        $err = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(30000)) {
-            $process.Kill()
-            $process.WaitForExit()
+        $out = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
+        $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $probe = $arguments -in '--status','--help'
+        $wait = if ($probe) { 8000 } else { 30000 }
+        if (-not $process.WaitForExit($wait)) {
+            if (-not $process.HasExited) { $process.Kill() }
+            # 全新系统的 wsl.exe 存根可能等待按键。只允许安装能力探测回退，
+            # 查询现有发行版或客体时超时必须中止，不能因此另装一套系统。
+            if ($probe) { return [pscustomobject]@{ExitCode=1460; Text=''} }
             throw '等待 Windows 报告 WSL 状态超时，请稍后重新打开云卡安装入口。'
         }
-        $out.Wait()
-        $err.Wait()
-        return [pscustomobject]@{ExitCode=$process.ExitCode; Text=$out.Result.TrimStart([char]0xFEFF)}
-    } finally { $process.Dispose() }
+        if (-not $out.Wait(3000) -or -not $err.Wait(3000)) { throw '读取 WSL 检查结果超时，请稍后重试。' }
+        $raw = $buffer.ToArray()
+        # 不同版本的 WSL 可能返回无 BOM 的 UTF-16LE 或 UTF-8。
+        $encoding = [Text.Encoding]::UTF8
+        if (-not $GuestOutput -and (($raw.Length -ge 2 -and $raw[0] -eq 255 -and $raw[1] -eq 254) -or $raw -contains 0)) {
+            $encoding = [Text.Encoding]::Unicode
+        }
+        return [pscustomobject]@{ExitCode=$process.ExitCode; Text=$encoding.GetString($raw).TrimStart([char]0xFEFF)}
+    } finally { $process.Dispose(); $buffer.Dispose() }
 }
 
 function Get-NexusRunningDistros {
@@ -156,9 +161,9 @@ function Use-NexusExistingDistro {
     return $true
 }
 
-function Get-NexusInstallHelp {
+function Get-NexusInstallHelp([ValidateSet('install','update')][string]$command = 'install') {
     $help = Read-NexusWSLCommand '--help'
-    $section = [regex]::Match($help.Text,'(?ms)^(?<indent>[ \t]*)--install\b(?<body>.*?)(?=^\k<indent>--[a-z]|\z)')
+    $section = [regex]::Match($help.Text, ('(?ms)^(?<indent>[ \t]*)--{0}\b(?<body>.*?)(?=^\k<indent>--[a-z]|\z)' -f $command))
     return $section.Groups['body'].Value
 }
 
@@ -196,9 +201,17 @@ function Enable-NexusWindowsFeatures {
 }
 
 function Install-NexusWSLPlatform {
-    if (-not (Get-NexusInstallHelp).Contains('--no-distribution')) { return Enable-NexusWindowsFeatures }
+    $installHelp = Get-NexusInstallHelp
+    if (-not $installHelp.Contains('--no-distribution')) { return Enable-NexusWindowsFeatures }
     Write-NexusEvent activity wsl '正在启用 Windows 的 WSL2 组件。请在 Windows 授权窗口中确认。'
-    return Invoke-NexusSystemSetup $script:NexusWSL @('--install','--no-distribution')
+    $options = @('--install','--no-distribution')
+    $code = Invoke-NexusSystemSetup $script:NexusWSL $options
+    # 提权命令只在明确的超时、解析失败、无法连接或连接中断时切换一次下载渠道。
+    if ($code -in 0x80072EE2,0x80072EE7,0x80072EFD,0x80072EFE -and $installHelp.Contains('--web-download')) {
+        Write-NexusEvent activity wsl 'WSL 组件下载未完成，正在尝试在线下载。Windows 可能再次请求管理员授权。'
+        return Invoke-NexusSystemSetup $script:NexusWSL ($options + '--web-download')
+    }
+    return $code
 }
 
 function Invoke-NexusWSLSetup([string[]]$options) {
@@ -211,10 +224,12 @@ function Invoke-NexusWSLSetup([string[]]$options) {
     $info.Arguments = ($options | ForEach-Object { Format-NexusArgument $_ }) -join ' '
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $process = [Diagnostics.Process]::Start($info)
     try {
+        $process.StandardInput.Close()
         $out = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $process.WaitForExit()
@@ -224,17 +239,31 @@ function Invoke-NexusWSLSetup([string[]]$options) {
     } finally { $process.Dispose() }
 }
 
+function Invoke-NexusDownload([string[]]$options) {
+    $code = Invoke-NexusWSLSetup $options
+    # 只重试一次下载错误。取消、需要重启、权限不足或虚拟化不可用都不能触发第二次安装。
+    if ($code -in 0,3010,1641,1223,1602,0x800704C7,0xC000013A,5,0x80070005,0x80370102) { return $code }
+    $update = $options[0] -eq '--update'
+    $verb = if ($update) { 'update' } else { 'install' }
+    if (-not (Get-NexusInstallHelp $verb).Contains('--web-download')) { return $code }
+    if ($update) {
+        if (@(Get-NexusRegistrations).Count -and @(Get-NexusRunningDistros).Count) { return $code }
+    } elseif (@(Get-NexusRegistrations | Where-Object { $_.Name -eq $script:NexusDistro }).Count) { return $code }
+    Write-NexusEvent activity wsl '默认下载渠道未成功，正在改用微软提供的在线下载方式。'
+    return Invoke-NexusWSLSetup ($options + '--web-download')
+}
+
 function Update-NexusWSL {
     if (@(Get-NexusRegistrations).Count -gt 0 -and @(Get-NexusRunningDistros).Count -gt 0) {
         throw '当前 WSL 需要更新。请保存现有 Linux 任务并正常关闭正在使用的发行版，再次打开云卡入口。也可自行运行 wsl --update。'
     }
     Write-NexusEvent activity wsl '现有 WSL 版本缺少安装 Ubuntu 所需的选项，正在通过微软的 wsl --update 更新。'
-    return Invoke-NexusWSLSetup @('--update')
+    return Invoke-NexusDownload @('--update')
 }
 
 function Install-NexusUbuntu {
     Write-NexusEvent activity wsl "正在为当前 Windows 用户下载 $script:NexusDistro。"
-    return Invoke-NexusWSLSetup @('--install','--distribution',$script:NexusDistro,'--version','2','--no-launch')
+    return Invoke-NexusDownload @('--install','--distribution',$script:NexusDistro,'--version','2','--no-launch')
 }
 
 function Show-NexusWSLPlan {
@@ -286,10 +315,15 @@ function Initialize-NexusWSL {
     $result = Install-NexusUbuntu
     if ($result -eq 3010) { return 3010 }
     if ($result -ne 0) { throw "安装 Ubuntu 失败（退出码 $result）。请检查网络和硬件虚拟化。如果 wsl 不识别安装选项，请先用 wsl --update 更新，再次打开云卡安装入口。" }
-    if (-not (Get-NexusRegistrations | Where-Object { $_.Name -eq $script:NexusDistro -and $_.Version -eq 2 -and $_.State -in 1,2 })) {
-        throw "尚未检测到当前 Windows 用户就绪的 WSL2 $script:NexusDistro。请先用 wsl --list --verbose 核对安装状态，再次打开云卡安装入口。"
+    # 安装程序退出后，当前用户的注册记录可能仍在写入。等待原任务，不再次发起下载。
+    for ($i=0; $i -le 30; $i++) {
+        if ($i -eq 1) { Write-NexusEvent activity wsl "下载已完成，正在等待 $script:NexusDistro 注册就绪。" }
+        if ($i -gt 0) { Start-Sleep -Milliseconds 500 }
+        if (Get-NexusRegistrations | Where-Object { $_.Name -eq $script:NexusDistro -and $_.Version -eq 2 -and $_.State -in 1,2 }) {
+            return 0
+        }
     }
-    return 0
+    throw "尚未检测到当前 Windows 用户就绪的 WSL2 $script:NexusDistro。请等待注册完成，再次打开云卡启动器。"
 }
 
 function Get-NexusPreferredPort {
@@ -432,7 +466,8 @@ function Start-NexusGuestSession {
 
 function Test-NexusForeignListener([int]$port) {
     # 镜像网络可能没有 Windows 监听套接字。NAT 转发由 WSL 或系统服务持有。
-    $listeners = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
+    try { $listeners = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue }
+    catch [System.Management.Automation.CommandNotFoundException] { return $null }
     foreach ($listener in $listeners) {
         if ($listener.LocalAddress -notin '0.0.0.0','127.0.0.1','::' -or $listener.OwningProcess -eq 4) { continue }
         $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
@@ -443,7 +478,8 @@ function Test-NexusForeignListener([int]$port) {
 
 function Confirm-NexusGuest([int]$port) {
     $url = "http://127.0.0.1:$port"
-    if (Test-NexusForeignListener $port) { throw "Windows 的端口 $port 已被其他程序占用。请先释放该端口，或调整「$script:NexusDistro」中的面板端口，再次打开云卡安装入口。" }
+    $foreign = Test-NexusForeignListener $port
+    if ($foreign) { throw "Windows 的端口 $port 已被其他程序占用。请先释放该端口，或调整「$script:NexusDistro」中的面板端口，再次打开云卡安装入口。" }
     $target = Get-NexusTarget $script:NexusDistro $script:NexusDistroId
     $probe = '{0} {1} --user root --cd / --exec /usr/bin/curl -fsS --max-time 4 --noproxy * {2}/api/health' -f $target[0], (Format-NexusArgument $target[1]), $url
     $lastMismatch = $null
@@ -461,6 +497,8 @@ function Confirm-NexusGuest([int]$port) {
             if ($health.ExitCode -ne 0) { continue }
             $guest = $health.Text | ConvertFrom-Json -ErrorAction Stop
             $guestUnavailable = $false
+            # 没有 NetTCPIP 模块时，只接受两端实例编号完全一致的面板。
+            if ($null -eq $foreign -and -not $hostPanel.PSObject.Properties['instance_id']) { break }
             if (Test-NexusSamePanel $guest $hostPanel) { return }
             $lastMismatch = $hostPanel
         } catch { }

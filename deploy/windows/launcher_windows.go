@@ -18,7 +18,10 @@ import (
 // 只有用户在窗口中明确选择自有主机时才启动原生服务。
 var ErrNativeDesktop = errors.New("用户选择原生面板")
 
-const nativeExitCode = 42
+const (
+	missingWPFExitCode = 41
+	nativeExitCode     = 42
+)
 
 func showDialog(message string, flags uint32) (int32, error) {
 	text, err := windows.UTF16PtrFromString(message)
@@ -98,17 +101,36 @@ func runDesktopWSL2(checkOnly, graphical bool) error {
 		cmd.Stdin = os.Stdin
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	}
-	if err := cmd.Run(); err != nil {
-		var exit *exec.ExitError
-		if graphical && errors.As(err, &exit) && exit.ExitCode() == nativeExitCode {
-			return ErrNativeDesktop
-		}
-		if errors.As(err, &exit) && exit.ExitCode() == 3010 {
+	return launcherError(cmd.Run(), graphical)
+}
+
+func launcherError(err error, graphical bool) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return errors.New("找不到系统自带的 Windows PowerShell。请修复 Windows PowerShell 5.1 后重新打开启动器。")
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return errors.New("Windows 未允许启动 PowerShell。请联系设备管理员检查应用和脚本运行策略。")
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if exit.ExitCode() == 3010 {
 			return errors.New("Windows 需要重新启动才能继续。请先保存工作，重启电脑，再次打开云卡安装入口")
 		}
-		return fmt.Errorf("WSL2 步骤未完成，请查看窗口中的提示后重试：%w", err)
+		if graphical {
+			switch exit.ExitCode() {
+			case nativeExitCode:
+				return ErrNativeDesktop
+			case missingWPFExitCode:
+				return errors.New("无法加载 Windows 图形组件 WPF。请通过 Windows 更新修复系统自带的 .NET Framework，或联系设备管理员。")
+			default:
+				return fmt.Errorf("图形启动器异常退出（代码 %d）。请检查 Windows PowerShell 5.1 和脚本运行策略，或联系设备管理员。", exit.ExitCode())
+			}
+		}
 	}
-	return nil
+	return fmt.Errorf("Windows PowerShell 未能完成启动流程：%w", err)
 }
 
 // 原生模式也显示状态窗口。窗口退出时停止当前进程，程序自更新时反向关闭窗口。

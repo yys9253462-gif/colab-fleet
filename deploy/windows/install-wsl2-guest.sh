@@ -88,7 +88,11 @@ missing_tools() {
   command -v python3 >/dev/null || echo python3
   command -v ss >/dev/null || echo iproute2
   command -v ssh >/dev/null || echo openssh-client
-  [[ -f /etc/ssl/certs/ca-certificates.crt ]] || echo ca-certificates
+  command -v runuser >/dev/null && command -v flock >/dev/null || echo util-linux
+  command -v awk >/dev/null || echo mawk
+  command -v timeout >/dev/null && command -v sha256sum >/dev/null && command -v mktemp >/dev/null || echo coreutils
+  [[ -f $conf/managed ]] || command -v useradd >/dev/null || echo passwd
+  [[ -s /etc/ssl/certs/ca-certificates.crt ]] || echo ca-certificates
 }
 
 ensure_tools() {
@@ -96,10 +100,33 @@ ensure_tools() {
   mapfile -t packages < <(missing_tools)
   ((${#packages[@]})) || return 0
   echo 'NEXUS_WSL_ACTION=system-tools'
-  apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 update -qq >/dev/null 2>&1 &&
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends --reinstall "${packages[@]}" 2>&1 | installer_progress ||
+  # PowerShell 通过 bash -s 发送本文件，不能把余下的脚本传给包管理器或安装钩子。
+  apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 update -qq </dev/null >/dev/null 2>&1 &&
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 install -y --no-install-recommends --reinstall "${packages[@]}" </dev/null 2>&1 | installer_progress ||
     die '无法安装系统工具，请检查软件源和网络后重试。'
   [[ -z $(missing_tools) ]] || die '系统工具安装后仍不完整，请检查软件源和磁盘空间后重试。'
+}
+
+release_status() {
+  local attempt status code
+  # WSL 首次启动时 DNS 可能晚于 systemd 就绪。只重试短暂故障，限流仍立即走受校验的备用路径。
+  for attempt in 1 2 3; do
+    if status=$("${request[@]}" --max-time 25 --max-filesize 2097152 --dump-header "$tmp/api.headers" --write-out '%{http_code}' \
+        "https://api.github.com/repos/$repo/releases/latest" -o "$tmp/release.json"); then
+      case "$status" in
+        502|503|504) ;;
+        *) printf '%s' "$status"; return 0;;
+      esac
+    else
+      code=$?
+      case "$code" in
+        6|7|18|28|52|55|56|92) ;;
+        *) return 1;;
+      esac
+    fi
+    ((attempt == 3)) || sleep "$attempt"
+  done
+  return 1
 }
 
 if [[ -e $conf/managed || -L $conf/managed ]]; then
@@ -111,15 +138,13 @@ else
   if [[ -e /var/lib/colab-nexus-v2-retained && ! -f /var/lib/colab-nexus-v2-retained-mode ]]; then
     die '发现旧安装保留的数据。请先在当前发行版中核对其原运行模式，并按原安装说明恢复。'
   fi
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
   ensure_tools
+  tmp=$(mktemp -d) || die '无法创建临时安装目录，请检查 Linux 临时目录权限和可用空间。'
+  trap 'rm -rf -- "$tmp"' EXIT
   echo 'NEXUS_WSL_ACTION=panel-download'
   request=(curl -q --proto '=https' --proto-redir '=https' -sS --connect-timeout 10 --max-time 150)
   fetch=("${request[@]}" --fail --location --retry 2 --max-filesize 2097152)
-  api_status=$("${request[@]}" --max-filesize 2097152 --dump-header "$tmp/api.headers" --write-out '%{http_code}' \
-    "https://api.github.com/repos/$repo/releases/latest" -o "$tmp/release.json") ||
-    die '无法从 GitHub 查询最新正式版，请检查网络或稍后重试。'
+  api_status=$(release_status) || die '无法从 GitHub 查询最新正式版，请检查网络和 DNS 后重试。'
   release_root="https://github.com/$repo/releases"
   if [[ $api_status == 200 ]]; then
     # 标签和安装器摘要必须来自同一份正式发行回执。
@@ -180,6 +205,7 @@ PY
   check_owner
 fi
 echo 'NEXUS_WSL_ACTION=panel-check'
+[[ -f $conf/port && -r $conf/port ]] || die '面板端口记录缺失或不可读，请在所选发行版中运行 sudo colab-fleet --status 核对安装状态。'
 port=$(< "$conf/port")
 valid_port "$port" || die '已有面板的端口记录无效，请在所选发行版中用 sudo colab-fleet --status 核对。'
 if ! systemctl is-active --quiet "$service"; then
@@ -208,8 +234,8 @@ printf 'NEXUS_WSL_PANEL=%s\n' "$port"
 echo 'NEXUS_WSL_ACTION=cli-check'
 cli_ready() {
   [[ -x $app/cli/bin/colab ]] &&
-    runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -c 'import keyrings.alt.file' >/dev/null &&
-    runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version >/dev/null
+    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -c 'import keyrings.alt.file' </dev/null >/dev/null &&
+    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version </dev/null >/dev/null
 }
 if ! cli_ready; then
   echo 'NEXUS_WSL_ACTION=cli-install'

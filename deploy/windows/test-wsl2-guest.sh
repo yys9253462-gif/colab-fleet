@@ -7,7 +7,7 @@ t=$(mktemp -d)
 trap 'rm -rf -- "$t"' EXIT
 export T=$t
 mkdir -p "$t/bin" "$t/systemd"
-touch "$t/ca.crt"
+echo fixture > "$t/ca.crt"
 printf '#!/bin/bash\nexec %q "$@"\n' "$(command -v python3)" > "$t/bin/python3"
 cat > "$t/download" <<'FIXTURE'
 #!/bin/bash
@@ -112,6 +112,7 @@ redirect=''
 [[ $url != https://* ]] || echo "$url" >> "$T/requests"
 case "$url" in
     "https://api.github.com/repos/$repo/releases/latest")
+        if [[ -f $T/no-dns-once ]]; then rm "$T/no-dns-once"; exit 6; fi
         [[ ${API_DOWN:-0} != 1 ]] || exit 22
         status=${API_STATUS:-200}
         if [[ $status == 200 ]]; then cp "$T/release.json" "$output"
@@ -150,14 +151,27 @@ cat > "$t/bin/runuser" <<'MOCK'
 #!/bin/bash
 case "$*" in
     *' ss '*) printf 'LISTEN 0 4096 127.0.0.1:18082 0.0.0.0:* users:(("colab-nexus",pid=%s,fd=3))\n' "${OWNER:-1234}";;
-    *' version') echo '0.8.1';;
+    *' version')
+        [[ ! -f $T/slow-cli ]] || /usr/bin/sleep 2
+        echo '0.8.1';;
     *'keyrings.alt.file'*) exit 0;;
     *) exit 2;;
 esac
 MOCK
+cat > "$t/bin/timeout" <<'MOCK'
+#!/bin/bash
+if [[ $1 == -k && $2 == 5 && $3 == 30 ]]; then
+  shift 3
+  if [[ -f $T/slow-cli && $* == *' version' ]]; then exec /usr/bin/timeout -k 1 0.5 "$@"; fi
+else
+  exit 2
+fi
+exec "$@"
+MOCK
 cat > "$t/bin/apt-get" <<'MOCK'
 #!/bin/bash
 set -eu
+if [[ -e $T/check-stdin ]] && IFS= read -r line; then echo stdin >> "$T/apt"; exit 100; fi
 case " $* " in
     *" update "*) echo update >> "$T/apt"; exit 0;;
     *" install "*) echo install >> "$T/apt";;
@@ -169,8 +183,12 @@ for option do
         curl|python3) tool=$option;;
         iproute2) tool=ss;;
         openssh-client) tool=ssh;;
-        ca-certificates) tool=ca; touch "$T/ca.crt";;
-        -o|DPkg::*|-y|--no-install-recommends|--reinstall|install) continue;;
+        ca-certificates) tool=ca; echo fixture > "$T/ca.crt";;
+        util-linux) rm -f "$T/missing-flock"; tool=runuser;;
+        passwd) tool=useradd;;
+        mawk) tool=awk;;
+        coreutils) rm -f "$T/missing-sha256sum" "$T/missing-mktemp"; tool=timeout;;
+        -o|DPkg::*|Acquire::*|-y|--no-install-recommends|--reinstall|install) continue;;
         *) exit 2;;
     esac
     echo "$option" >> "$T/apt"
@@ -182,6 +200,8 @@ chmod +x "$t/bin/"*
 ln -s /bin/true "$t/bin/ss"
 ln -s /bin/true "$t/bin/ssh"
 ln -s /bin/true "$t/bin/sleep"
+ln -s /bin/true "$t/bin/flock"
+ln -s /bin/true "$t/bin/useradd"
 run() { bash "$t/guest" "$@" > "$t/output" 2>&1; }
 check_requests() {
     diff -u <(printf '%s\n' "$@") "$t/requests"
@@ -215,8 +235,64 @@ command() {
   if [[ $1 == -v && -e "$T/missing-$2" ]]; then return 1; fi
   builtin command "$@"
 }
+mktemp() {
+  [[ ! -f $T/missing-mktemp ]] || return 1
+  /usr/bin/mktemp "$@"
+}
 MOCK
 reuse() { API_DOWN=1 BASH_ENV="$t/tool-probe" run 18080; }
+check_guest_bootstrap() {
+    local failed=0
+    : > "$t/apt"
+    mv "$t/conf/port" "$t/save-port"
+    if reuse || ! grep -q '^NEXUS_WSL_ERROR=.*端口' "$t/output"; then
+        echo '失败：缺失端口记录时未提供可见的恢复提示'; failed=1
+    fi
+    mv "$t/save-port" "$t/conf/port"
+    touch "$t/missing-runuser" "$t/missing-flock" "$t/missing-awk" "$t/missing-useradd" "$t/missing-timeout" "$t/missing-sha256sum"
+    : > "$t/ca.crt"
+    if ! reuse || ! diff -u <(printf '%s\n' update install util-linux mawk coreutils ca-certificates | sort) <(sort "$t/apt"); then
+        echo '失败：缺少基础系统工具及空证书包未自动补装'; failed=1
+    fi
+    : > "$t/apt"
+    touch "$t/missing-ssh" "$t/check-stdin"
+    # 启动器按标准输入发送脚本，APT 子进程不能读走后续的核对步骤。
+    if ! cat "$t/guest" | BASH_ENV="$t/tool-probe" bash -s -- 18080 > "$t/output" 2>&1 ||
+       grep -Fxq stdin "$t/apt" || ! grep -Fxq NEXUS_WSL_READY=18082 "$t/output"; then
+        echo '失败：APT 消耗了经标准输入传入的安装脚本'; failed=1
+    fi
+    rm "$t/check-stdin"
+    touch "$t/slow-cli"
+    if reuse || grep -q '^NEXUS_WSL_READY=' "$t/output" || ! grep -q '^NEXUS_WSL_ERROR=.*CLI' "$t/output"; then
+        echo '失败：CLI 版本探针没有受限时保护'; failed=1
+    fi
+    rm "$t/slow-cli"
+    mv "$t/conf" "$t/existing-conf"
+    : > "$t/requests"
+    : > "$t/apt"
+    touch "$t/no-dns-once"
+    if ! BASH_ENV="$t/tool-probe" run 18080 || ! check_requests "$api" "$api" "https://github.com/$repo/releases/download/$(cat "$t/tag")/install.sh"; then
+        echo '失败：首次 DNS 临时失败后没有重试'; failed=1
+    fi
+    if ! diff -u <(printf '%s\n' update install passwd) "$t/apt"; then
+        echo '失败：新装缺少 useradd，未补装 passwd'; failed=1
+    fi
+    rm -f "$t/conf/managed"
+    : > "$t/requests"
+    : > "$t/actions"
+    : > "$t/apt"
+    touch "$t/missing-mktemp"
+    if ! BASH_ENV="$t/tool-probe" run 18080 || ! grep -q '^coreutils$' "$t/apt"; then
+        echo '失败：新装缺少 mktemp，补装步骤晚于首次使用'; failed=1
+    fi
+    rm -f "$t/conf/managed"
+    : > "$t/requests"
+    : > "$t/actions"
+    if API_STATUS=503 run 18080 || ! check_requests "$api" "$api" "$api" || [[ -s $t/actions ]]; then
+        echo '失败：网络故障未在三次请求后停止'; failed=1
+    fi
+    ((failed == 0))
+}
 rm "$t/ca.crt"
 touch "$t/missing-ss" "$t/missing-curl" "$t/missing-python3" "$t/missing-ssh"
 echo other > "$t/conf/repo"
@@ -340,3 +416,7 @@ API_STATUS=429 reject_limited '安装器摘要不符' "$api" "$page" "$base/SHA2
 printf '%s  install.sh\n' "$digest" > "$t/sums"
 API_STATUS=429 INSTALL_DOWN=1 reject_limited '安装器下载失败' "$api" "$page" "$base/SHA256SUMS.txt" "$base/install.sh"
 echo '通过：限流与普通错误区分、第一跳锁定同仓标签、同一版本清单和脚本校验'
+# 上一条拒绝用例刻意移除了归属标记，先用有效发行件还原已装状态。
+check_fresh_install
+check_guest_bootstrap
+echo '通过：端口缺失提示、基础依赖、标准输入保护、CLI 限时和 DNS 重试'

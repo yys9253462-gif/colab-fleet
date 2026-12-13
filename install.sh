@@ -346,25 +346,41 @@ fetch_binary() {
 
 install_cli() {
   require_managed
-  if [[ -x $app/cli/bin/colab ]] && runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -c 'import keyrings.alt.file' &&
-      runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version; then say '官方 Colab CLI 可用。'; return; fi
   command -v ssh >/dev/null || apt_install openssh-client
-  # Python 低于 3.12 的 Debian / Ubuntu 使用独立解释器，系统 Python 保持原样。
-  if ! python3 -m venv "$app/cli-bootstrap"; then apt_install python3-venv; python3 -m venv "$app/cli-bootstrap"; fi
-  if python3 -c 'import sys; sys.exit(sys.version_info < (3,12))'; then
-    python3 -m venv "$app/cli"
-    "$app/cli/bin/pip" --disable-pip-version-check install 'google-colab-cli==0.8.1' keyrings.alt
+  if cli_available; then say '官方 Colab CLI 可用。'; return; fi
+  local env_dir=$app/cli pip_options=() uv_options=()
+  # 解包中断可能留下同版本的安装记录，普通 install 会跳过已损坏的入口和依赖。
+  if [[ -d $app/cli ]]; then
+    pip_options+=(--force-reinstall)
+    uv_options+=(--reinstall)
+  fi
+  # 只有系统 Python 低于 3.12 时才额外创建引导环境。
+  if ! python3 -c 'import sys; sys.exit(sys.version_info < (3,12))'; then env_dir=$app/cli-bootstrap; fi
+  if ! python3 -m venv "$env_dir"; then
+    apt_install python3-venv
+    python3 -m venv "$env_dir" || die '无法创建 Python 虚拟环境，请检查 python3-venv 是否与系统 Python 版本匹配。'
+  fi
+  if [[ $env_dir == "$app/cli" ]]; then
+    "$env_dir/bin/python" -m pip --disable-pip-version-check install "${pip_options[@]}" 'google-colab-cli==0.8.1' keyrings.alt
   else
-    "$app/cli-bootstrap/bin/pip" --disable-pip-version-check install uv
+    if [[ ! -x $env_dir/bin/uv ]] || ! "$env_dir/bin/uv" --version >/dev/null 2>&1; then
+      "$env_dir/bin/python" -m pip --disable-pip-version-check install --force-reinstall uv
+    fi
     export UV_PYTHON_INSTALL_DIR="$app/python" UV_CACHE_DIR="$tmp/uv-cache"
-    "$app/cli-bootstrap/bin/uv" python install --no-bin 3.12
-    "$app/cli-bootstrap/bin/uv" venv --allow-existing --python 3.12 "$app/cli"
-    "$app/cli-bootstrap/bin/uv" pip install --python "$app/cli/bin/python" 'google-colab-cli==0.8.1' keyrings.alt
+    "$env_dir/bin/uv" python install --no-bin 3.12
+    "$env_dir/bin/uv" venv --allow-existing --python 3.12 "$app/cli"
+    "$env_dir/bin/uv" pip install --python "$app/cli/bin/python" "${uv_options[@]}" 'google-colab-cli==0.8.1' keyrings.alt
   fi
   chmod -R a+rX "$app/cli"
   if [[ -d $app/python ]]; then chmod -R a+rX "$app/python"; fi
-  runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version
+  cli_available || die '官方 Colab CLI 或凭据组件未通过服务用户检查，请检查 Python 软件源后重试。'
   say '官方 Colab CLI 已就绪。登录面板后，在「账号」中选择「原生命令行授权」添加 Google 账号。'
+}
+
+cli_available() {
+  [[ -x $app/cli/bin/colab && -x $app/cli/bin/python ]] &&
+    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -c 'import keyrings.alt.file' &&
+    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version
 }
 
 health() {
