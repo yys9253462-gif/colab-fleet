@@ -74,6 +74,109 @@ def fixture(page, origin, data):
 
 
 class PoolLayoutTest(unittest.TestCase):
+    def test_reconcile_only_selected_cloud_card(self):
+        with simulation(BINARY) as (origin, password, browser, *_):
+            for width in (1440, 390):
+                with self.subTest(width=width):
+                    ctx = login(browser, width, origin, password)
+                    try:
+                        page = ctx.new_page()
+                        data = sample()
+                        nodes = data[1]
+                        nodes[0].update(id="node-colab-import", name="外部纳管卡", colab_endpoint="sample-ep",
+                                        remote_observed_at=nodes[0]["created_at"], remote_models=["Example/Model"])
+                        nodes[1]["status"] = "warm"
+                        nodes.append(dict(nodes[-1], id="closed", name="已核实停止", verified_stopped=True,
+                                          can_clear_stopped_gpu=True))
+                        nodes.append(dict(nodes[0], id="node-orphan-test", name="游离云卡", status="orphan"))
+                        issues = fixture(page, origin, data)
+                        calls = []
+                        target = origin + "/api/pool/nodes/node-colab-import/reconcile"
+
+                        def reconcile(route):
+                            calls.append((route.request.method, route.request.post_data))
+                            if len(calls) == 1:
+                                route.fulfill(json=dict(online=True, removed=False, message="云端仍在线"))
+                            else:
+                                nodes.pop(0)
+                                route.fulfill(json=dict(online=False, removed=True, message="已清理过期记录"))
+
+                        page.route(target, reconcile)
+                        page.goto(origin + "/#/gpu-pool")
+                        cards = page.locator(".gpu-node")
+                        expect(cards).to_have_count(6)
+                        button = cards.first.get_by_role("button", name="核对并清理", exact=True)
+                        expect(button).to_be_visible(timeout=1500)
+                        for i in (1, 3, 5):
+                            expect(cards.nth(i).get_by_role("button", name="核对并清理")).to_be_visible()
+                        for i in (2, 4):
+                            expect(cards.nth(i).get_by_role("button", name="核对并清理")).to_have_count(0)
+                        expect(cards.nth(4).get_by_role("button", name="移除")).to_be_visible()
+                        with page.expect_response(origin + "/api/pool/nodes", timeout=3000):
+                            button.evaluate("el => { el.click(); el.click() }")
+                        expect(page.get_by_text("显卡仍在线", exact=True)).to_be_visible()
+                        expect(cards.first).to_contain_text("外部纳管卡")
+                        expect(cards.first.get_by_role("button", name="释放显卡")).to_be_visible()
+                        self.assertEqual(calls, [("POST", None)])
+                        button.click()
+                        expect(cards).to_have_count(5)
+                        expect(page.locator(".gpu-node").filter(has_text="外部纳管卡")).to_have_count(0)
+                        self.assertEqual(calls, [("POST", None)] * 2)
+                        self.assertTrue(page.evaluate("document.documentElement.scrollWidth<=innerWidth+1"))
+                        self.assertFalse(issues)
+                    finally:
+                        ctx.close()
+
+    def test_release_error_reloads_stale_card(self):
+        with simulation(BINARY) as (origin, password, browser, *_):
+            ctx = login(browser, 390, origin, password)
+            try:
+                page = ctx.new_page()
+                data = sample()
+                issues = fixture(page, origin, data)
+                calls = []
+
+                def already_removed(route):
+                    calls.append(route.request.method)
+                    data[1].pop()
+                    route.fulfill(status=404, json={"detail": "节点不存在"})
+
+                page.route(origin + "/api/pool/nodes/pending/stop", already_removed)
+                page.goto(origin + "/#/gpu-pool")
+                cards = page.locator(".gpu-node")
+                expect(cards).to_have_count(4)
+                cards.last.get_by_role("button", name="重试释放").click()
+                dialog = page.get_by_role("dialog")
+                dialog.get_by_role("button", name="重试释放").click()
+                expect(cards).to_have_count(3, timeout=2500)
+                expect(dialog).not_to_be_visible()
+                self.assertEqual(calls, ["POST"])
+                # Chromium 会为预设的 404 记录一次网络错误。
+                self.assertIn(issues, [[], ["error"]])
+            finally:
+                ctx.close()
+
+    def test_reconcile_unconfirmed_card_keeps_billing_warning(self):
+        with simulation(BINARY) as (origin, password, browser, *_):
+            ctx = login(browser, 1440, origin, password)
+            try:
+                page = ctx.new_page()
+                data = sample()
+                issues = fixture(page, origin, data)
+                page.route(origin + "/api/pool/nodes/pending/reconcile",
+                           lambda r: r.fulfill(status=502, json={"detail": "暂未确认停费"}))
+                page.goto(origin + "/#/gpu-pool")
+                card = page.locator(".gpu-node").filter(has_text="待核对的测试卡")
+                with page.expect_response(origin + "/api/pool/nodes", timeout=3000):
+                    card.get_by_role("button", name="核对并清理").click()
+                expect(page.get_by_text("显卡核对未确认，仍可能计费", exact=True)).to_be_visible()
+                expect(page.get_by_text("前往「我的在线模型」点击刷新探活", exact=False)).to_have_count(0)
+                expect(card.get_by_role("button", name="重试释放")).to_be_enabled()
+                expect(card.get_by_role("button", name="移除")).to_have_count(0)
+                self.assertIn(issues, [[], ["error"]])
+            finally:
+                ctx.close()
+
     def test_find_card_and_review_actions(self):
         with simulation(BINARY) as (origin, password, browser, *_):
             for width in (1920, 1624, 390, 375):

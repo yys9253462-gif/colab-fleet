@@ -197,6 +197,15 @@ html.dark .racer-terminal { background: #081222; border-color: #293c58; }
 .terminal-progress { padding-block: .625rem; color: #badcff; background: #4789ff1c; border-top: 1px solid var(--line); }
 .terminal-progress span { overflow-wrap: anywhere; }
 .terminal-progress .num-tabular { color: #83deff; font-weight: 600; }
+.terminal-target { flex-basis: 100%; }
+.terminal-meter { flex-wrap: wrap; }
+.terminal-meter strong {
+  color: #a1f4d6;
+  background: #36d69c21;
+  border-radius: .4rem;
+  padding: .15rem .5rem;
+}
+.terminal-meter span { color: #c5dbf5; }
 @container terminal (max-width: 34rem) {
   .terminal-tools { display: grid; grid-template-columns: minmax(0, 1fr); }
   .terminal-actions { width: 100%; justify-content: space-between; }

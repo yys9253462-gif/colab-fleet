@@ -192,11 +192,12 @@ func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) s
 
 // Release 满足 racer.RuntimeAllocator：释放降级拦截或竞速多余实例。
 func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseRequest) (bool, error) {
-	return b.ReleaseRuntime(ctx, pool.ReleaseRuntimeRequest{
+	// 竞速回收只使用本次申请回执，不适用显卡池中跨控制台纳管的无别名端点。
+	return b.releaseRuntime(ctx, pool.ReleaseRuntimeRequest{
 		NodeID: req.RuntimeID, AccountID: req.AccountID, ColabEndpoint: req.ColabEndpoint,
 		EndpointURL: req.EndpointURL, CLISessionName: req.CLISessionName,
 		EnforceDoubleCheck: req.EnforceDoubleCheck, Mode: req.Mode,
-	})
+	}, false)
 }
 
 // proxyRegionAdapter 将 proxies.Service 适配至 racer.RegionDialerProvider 与 racer.MultiSlotRegionProvider（懒建连零泄漏 + 同国多备胎热切）。

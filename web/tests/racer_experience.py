@@ -170,7 +170,7 @@ class RacerBrowserTest(unittest.TestCase):
                 finally:
                     context.close()
 
-    def test_native_cli_region_limit_explains_sequential_requests(self):
+    def test_native_cli_region_limit_explains_parallel_requests(self):
         for width in (1440, 390):
             with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):
                 owner = add_account(api, headers, "cli-owner")
@@ -187,9 +187,10 @@ class RacerBrowserTest(unittest.TestCase):
                     page = context.new_page()
                     page.route("**/api/accounts", lambda route: route.fulfill(json=view))
                     page.goto(origin + "/#/racer?account=" + owner)
-                    expect(page.get_by_text("每号每轮出口数", exact=True)).to_be_visible()
-                    expect(page.get_by_text("同一 CLI 账号按顺序尝试出口", exact=False)).to_be_visible()
-                    limit = page.get_by_title("每个账号每轮最多尝试 2 个出口")
+                    expect(page.get_by_text("单账号每轮并发上限", exact=True)).to_be_visible()
+                    expect(page.get_by_text("每个账号每轮可并发 1～6 路", exact=False)).to_be_visible()
+                    expect(page.get_by_text("若释放未确认，请到显卡池核对计费", exact=False)).to_be_visible()
+                    limit = page.get_by_title("每个账号每轮最多并发 2 路申请")
                     limit.click()
                     expect(limit).to_have_attribute("aria-pressed", "true")
                     self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
@@ -308,7 +309,7 @@ class RacerBrowserTest(unittest.TestCase):
                     expect(start).to_be_enabled()
                     direct.uncheck()
                     page.get_by_role("button", name="全选推荐", exact=True).click()
-                    page.get_by_title("单个账号同时探测 2 个国家/区域").click()
+                    page.get_by_title("每个账号每轮最多并发 2 路申请").click()
                     page.get_by_role("checkbox", name=re.compile("胜出自动")).uncheck()
                     rounds = page.get_by_role("spinbutton", name="最大轮数")
                     rounds.fill("1")
@@ -572,7 +573,7 @@ class RacerBrowserTest(unittest.TestCase):
                     with self.subTest(width=width, case="历史日志隔离"):
                         expect(previous).to_have_count(0, timeout=900)
                     with self.subTest(width=width, case="回看时隐藏其他任务探测进度"):
-                        expect(page.get_by_text(re.compile("正在持续向谷歌机房发起探测"))).to_have_count(0, timeout=900)
+                        expect(page.locator(".terminal-progress")).to_have_count(0, timeout=900)
                     with self.subTest(width=width, case="需要核对的实例有明确状态与入口"):
                         expect(page.get_by_text("待核对云端实例", exact=True).first).to_be_visible(timeout=900)
                         link = page.get_by_role("link", name="前往显卡池核对", exact=True)

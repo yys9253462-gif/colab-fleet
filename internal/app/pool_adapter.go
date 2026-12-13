@@ -14,6 +14,10 @@ import (
 
 // ReleaseRuntime 满足 pool.ColabRuntimeOperator：执行原生谷歌运行时卸载与二次停费复核。
 func (b *colabRuntimeBridge) ReleaseRuntime(ctx context.Context, req pool.ReleaseRuntimeRequest) (bool, error) {
+	return b.releaseRuntime(ctx, req, true)
+}
+
+func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.ReleaseRuntimeRequest, fromPool bool) (bool, error) {
 	if req.NodeID != "" && b.tunnels != nil {
 		b.tunnels.InvalidateNode(req.NodeID)
 		b.routeCache.dropNode(req.NodeID)
@@ -27,6 +31,9 @@ func (b *colabRuntimeBridge) ReleaseRuntime(ctx context.Context, req pool.Releas
 	if profile, err := b.accountCLI(ctx, req.AccountID); err != nil {
 		return false, err
 	} else if profile != nil {
+		if fromPool && req.CLISessionName == "" && req.EnforceDoubleCheck {
+			return b.releaseAdoptedCLI(ctx, profile, req)
+		}
 		return releaseCLI(ctx, profile, req)
 	}
 	cli, tok, err := b.newColabClientForAccount(ctx, req.AccountID, nil)
@@ -43,26 +50,12 @@ func releaseAssignedRuntime(ctx context.Context, cli *colab.Client, tok, endpoin
 	if !doubleCheck {
 		return false, nil
 	}
-	item, err := confirmedAssignment(ctx, cli, tok, endpoint)
+	absent, err := confirmRuntimeAbsent(ctx, cli, tok, endpoint)
 	if err != nil {
 		return false, err
 	}
-	if item != nil {
+	if !absent {
 		return false, pool.ErrStopNotVerified
-	}
-	if !cli.UsesPublicAPI() {
-		// The legacy absence check already matched two inventories and CCU usage.
-		return true, nil
-	}
-	// An idempotent public DELETE also needs absence from the owner's list.
-	list, err := cli.ListAssignments(ctx, tok)
-	if err != nil {
-		return false, err
-	}
-	for _, item := range list {
-		if strings.EqualFold(strings.TrimSpace(item.Endpoint), strings.TrimSpace(endpoint)) {
-			return false, pool.ErrStopNotVerified
-		}
 	}
 	return true, nil
 }

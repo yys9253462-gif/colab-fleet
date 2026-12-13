@@ -94,13 +94,17 @@ func (p *dialerPool) closeAll() {
 	}
 }
 
-// releaseWithGuard 使用脱离父取消上下文的独立 15 秒超时强制释放云卡，确保已取消协程绝不遗留幽灵计费卡。
+// 释放需要独立于抢卡取消。原生 CLI 还要等待同账号的创建回执落盘，再执行停机和两轮清单核实。
 func (s *Service) releaseWithGuard(parentCtx context.Context, req ReleaseRequest) (bool, error) {
 	base := context.Background()
 	if parentCtx != nil {
 		base = context.WithoutCancel(parentCtx)
 	}
-	relCtx, cancel := context.WithTimeout(base, 15*time.Second)
+	timeout := 15 * time.Second
+	if req.CLISessionName != "" && req.Mode == "live" {
+		timeout = 3 * time.Minute
+	}
+	relCtx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
 	return s.allocator.Release(relCtx, req)
 }

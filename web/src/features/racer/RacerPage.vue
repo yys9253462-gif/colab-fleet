@@ -25,6 +25,7 @@ import { balanceLabel, canRaceNormally, publicBalanceUnreported } from "./racerA
 import { GPU_TIERS, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isWonTask, racerWinDuration } from "./taskStatus";
+import { useRacerConcurrency } from "./useRacerConcurrency";
 import ZeroCUT4Form from "./ZeroCUT4Form.vue";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
@@ -176,6 +177,7 @@ async function refreshAfterRequestError(err: unknown) {
 const startMutation = useMutation({
   mutationFn: (body: StartRacerRequest) => apiFetch<RacerTaskOut>("/api/racer/start", { method: "POST", body }),
   onSuccess: (task, request) => {
+    recordTask(task);
     suppressSeedLogs.value = false;
     selectedTaskId.value = task.id;
     ui.notify("success", request.zero_cu_t4 ? "已提交零余额 T4 申请" : "抢卡任务已启动", `任务号 ${task.id}`);
@@ -262,6 +264,7 @@ const retryTaskMutation = useMutation({
     });
   },
   onSuccess: (newTask) => {
+    recordTask(newTask);
     suppressSeedLogs.value = false;
     selectedTaskId.value = newTask.id;
     ui.notify("success", "已按原策略重新派发抢卡", `新任务号 ${newTask.id}`);
@@ -330,8 +333,6 @@ const skippedAccountCount = computed(() =>
   form.accountIds === null ? 0 : form.accountIds.length - participating.value.length
 );
 const participatingHealthy = computed(() => participating.value.filter((acc) => acc.status === "active"));
-const hasNativeCLI = computed(() => accountsQuery.data.value?.mode === "live" &&
-  participating.value.some((acc) => acc.cli_managed && !acc.cli_web_oauth));
 
 const totalComputeCu = computed(() => participatingHealthy.value.reduce(
   (sum, acc) => sum + (acc.cu_balance_reported === false ? 0 : acc.cu_balance),
@@ -354,26 +355,40 @@ const healthyRegionsCount = computed(() => regions.value.filter((r) => r.healthy
 const presets = computed(() => presetsQuery.data.value?.items ?? []);
 const hasTaskList = computed(() => tasksQuery.data.value !== undefined);
 const tasks = computed(() => tasksQuery.data.value?.items ?? []);
+const { counts, recordLog, recordTask } = useRacerConcurrency(tasks);
 const runningTasks = computed(() => tasks.value.filter(isActiveRacerTask));
 const runningTasksCount = computed(
   () => tasksQuery.data.value?.running_count ?? runningTasks.value.length
 );
-const activeRunningTask = computed(() => runningTasks.value[0] ?? null);
+const selectedTask = computed(() => tasks.value.find(task => task.id === selectedTaskId.value));
+const activeRunningTask = computed(() =>
+  selectedTaskId.value ? (isActiveRacerTask(selectedTask.value) ? selectedTask.value : undefined) : runningTasks.value[0]
+);
 
 const wonTasks = computed(() => tasks.value.filter(isWonTask));
 const winDurations = computed(() => new Map(wonTasks.value.map(task => [task.id, racerWinDuration(task)])));
 const totalWonCount = computed(() => tasksQuery.data.value?.won_count ?? wonTasks.value.length);
 const latestWonTask = computed(() => wonTasks.value[0] ?? null);
 
-function describeTask(t?: RacerTaskOut | null): string {
+function describeTask(t?: RacerTaskOut): string {
   if (!t) return "";
   const gpus = (t.gpu_priority ?? []).slice(0, 2).join(" / ");
   const regionsCount = t.region_codes?.length ?? 0;
-  const channel = regionsCount > 0 ? `${regionsCount} 区域并发` : "服务器直连";
-  return `${gpus || t.name} · ${channel}`;
+  const channel = regionsCount > 0 ? `已选 ${regionsCount} 个区域` : "服务器直连";
+  const name = runningTasksCount.value > 1 && gpus ? `${t.name} · ` : "";
+  return `${name}${gpus || t.name} · ${channel}`;
 }
-const activeTerminalSummary = computed(() => describeTask(activeRunningTask.value));
-const selectedTask = computed(() => tasks.value.find((task) => task.id === selectedTaskId.value));
+const activeSummary = computed(() => describeTask(activeRunningTask.value));
+const activeCounts = computed(() => activeRunningTask.value ? counts(activeRunningTask.value) : undefined);
+const overviewSummary = computed(() => {
+  const meter = activeCounts.value;
+  if (!meter) return selectedTask.value ? `回看 · ${selectedTask.value.name}` : "";
+  return [
+    meter.current == null ? "当前并发待更新" : `当前并发 ${meter.current} 路`,
+    meter.peak == null ? "" : `峰值 ${meter.peak} 路`,
+    activeSummary.value
+  ].filter(Boolean).join(" · ");
+});
 // 运行中的细节可能早于 SSE 回放窗口，已结束任务的列表摘要最多 12 条。
 const selectedTaskActive = computed(() => isActiveRacerTask(selectedTask.value));
 const historyKey = computed(() => selectedTask.value && (selectedTaskActive.value || (selectedTask.value.logs?.length ?? 0) >= 12)
@@ -386,15 +401,29 @@ const taskLogsQuery = useQuery({
   ),
   staleTime: computed(() => selectedTaskActive.value ? 0 : 60_000),
 });
+let streamOpened = false;
 function refreshActiveTaskLogs(): void {
+  if (streamOpened) void tasksQuery.refetch({ cancelRefetch: false });
+  streamOpened = true;
   if (selectedTaskActive.value) void taskLogsQuery.refetch({ cancelRefetch: false });
 }
+watch(() => taskLogsQuery.data.value, data => {
+  for (const entry of data?.logs ?? []) {
+    if (entry.task_id === historyKey.value) recordLog(entry);
+  }
+}, { immediate: true });
 const taskListWithHistory = computed(() => {
   const full = taskLogsQuery.data.value?.logs;
   if (!full || !historyKey.value) return tasks.value;
   return tasks.value.map(task => task.id === historyKey.value
-    ? { ...task, logs: [...full, ...(task.logs ?? [])] } : task);
+    ? { ...task, logs: [...full.filter(entry => entry.task_id === task.id), ...(task.logs ?? [])] } : task);
 });
+// 高频计数更新不重建历史日志，避免终端每次都排序、去重和滚动。
+const taskRows = computed(() => taskListWithHistory.value.map(task => {
+  const meter = counts(task);
+  return task.in_flight === meter.current && task.peak_concurrency === meter.peak
+    ? task : { ...task, in_flight: meter.current, peak_concurrency: meter.peak };
+}));
 
 const retryBlockReasons = computed(() => {
   const reasons: Record<string, string> = {};
@@ -414,11 +443,6 @@ const retryBlockReasons = computed(() => {
     }
   }
   return reasons;
-});
-
-const terminalRunningTask = computed(() => {
-  if (!selectedTaskId.value) return activeRunningTask.value;
-  return runningTasks.value.find((task) => task.id === selectedTaskId.value);
 });
 
 const activeSeedLogs = computed<RacerLogEntry[]>(() => {
@@ -493,7 +517,8 @@ const TERMINAL_RACE_EVENTS = new Set([
   "release_unconfirmed"
 ]);
 
-function handleStreamEvent(ev: RacerLogEntry): void {
+function handleStreamEvent(ev: Partial<RacerLogEntry>): void {
+  recordLog(ev);
   if (TERMINAL_RACE_EVENTS.has((ev.type || "").toLowerCase())) {
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
@@ -555,7 +580,7 @@ function deployWonTask(task: RacerTaskOut): void {
     </div>
 
     <RacerOverview v-if="fullMode"
-      :has-tasks="hasTaskList" :running="runningTasksCount" :active-summary="activeTerminalSummary"
+      :has-tasks="hasTaskList" :running="runningTasksCount" :active-summary="overviewSummary"
       :wins="totalWonCount" :winner="latestWonTask?.winner_gpu_type"
       :accounts="healthyAccounts.length" :participating="participatingHealthy.length" :balance="totalComputeCu"
       :direct-only="directOnly" :multi-region="form.multiRegionEnabled" :selected-regions="form.regionCodes.length"
@@ -729,7 +754,6 @@ function deployWonTask(task: RacerTaskOut): void {
               <RacerRegionPicker
                 v-else
                 :regions="regions"
-                :has-native-cli="hasNativeCLI"
                 :input-error="regionInputError"
                 :multi-region-enabled="form.multiRegionEnabled"
                 :region-codes="form.regionCodes"
@@ -753,7 +777,7 @@ function deployWonTask(task: RacerTaskOut): void {
             >
               <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
                 <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
-                <span class="break-words">竞速中：{{ activeTerminalSummary }}</span>
+                <span class="break-words">{{ activeRunningTask.status === 'queued' ? '排队中' : '竞速中' }} · {{ overviewSummary }}</span>
               </span>
               <button
                 type="button"
@@ -806,10 +830,12 @@ function deployWonTask(task: RacerTaskOut): void {
             :win-durations="winDurations"
             :task-id="selectedTaskId"
             :task-name="selectedTask?.name"
-            :running-count="selectedTaskId ? (terminalRunningTask ? 1 : 0) : runningTasksCount"
-            :active-summary="describeTask(terminalRunningTask)"
-            :queued="terminalRunningTask?.status === 'queued'"
-            :active-started-at="terminalRunningTask?.created_at"
+            :running-count="selectedTaskId ? (activeRunningTask ? 1 : 0) : runningTasksCount"
+            :active-summary="activeSummary"
+            :in-flight="activeCounts?.current"
+            :peak-concurrency="activeCounts?.peak"
+            :queued="activeRunningTask?.status === 'queued'"
+            :active-started-at="activeRunningTask?.created_at"
             :clearing="clearHistoryMutation.isPending.value"
             :clear-token="terminalClearToken"
             @task-event="handleStreamEvent"
@@ -820,7 +846,7 @@ function deployWonTask(task: RacerTaskOut): void {
         </div>
         <div ref="historySection" v-if="hasTaskList || tasksQuery.isLoading.value" class="history-section" tabindex="-1">
           <RacerTaskList
-            :tasks="taskListWithHistory"
+            :tasks="taskRows"
             :win-durations="winDurations"
             :selected-task-id="selectedTaskId"
             :loading="tasksQuery.isLoading.value"

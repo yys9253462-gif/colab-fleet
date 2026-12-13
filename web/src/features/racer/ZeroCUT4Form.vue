@@ -24,7 +24,7 @@ const selected = computed(() => props.accounts.find((account) => account.id === 
       <GpuIllustration source="colab" :inactive="false" class="zero-art" />
       <div>
         <h2 class="text-base font-semibold text-nexus-text">零余额 T4 单次申请</h2>
-        <div class="zero-specs"><span>16 GB 显存</span><span>本机直连</span><span>仅 1 轮</span></div>
+        <div class="zero-specs"><span>16 GB 显存</span><span>本机直连</span><span>单路 · 仅 1 轮</span></div>
       </div>
     </header>
     <div class="zero-body">

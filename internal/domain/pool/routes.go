@@ -148,6 +148,26 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return &clearStoppedNodesOutput{Body: result}, nil
 	})
 
+	type reconcileOutput struct {
+		Body ReconcileNodeResult
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "post-pool-node-reconcile",
+		Method:      http.MethodPost,
+		Path:        "/api/pool/nodes/{id}/reconcile",
+		Summary:     "核对单张云卡，仅清理已确认消失的本地记录，不发起停机",
+		Tags:        []string{"显卡池"},
+	}, func(ctx context.Context, input *deleteNodeInput) (*reconcileOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		result, err := svc.ReconcileNode(ctx, input.ID, "admin")
+		if err != nil {
+			return nil, mapPoolError(err)
+		}
+		return &reconcileOutput{Body: result}, nil
+	})
+
 	type stopNodeInput struct {
 		Authorization string          `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		ID            string          `path:"id" doc:"算力节点编号"`

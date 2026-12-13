@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { lazyModule } from "@/shared/lazyModule";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
-import { computed, defineAsyncComponent, ref } from "vue";
+import { computed, defineAsyncComponent, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { CircleCheck, CircuitBoard, Radar, Server, TriangleAlert, X, Zap } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -23,6 +23,7 @@ const SshNodeModal = defineAsyncComponent(lazyModule("SshNodeModal", () => impor
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type StopNodeResult = components["schemas"]["StopNodeResult"];
+type ReconcileNodeResult = components["schemas"]["ReconcileNodeResult"];
 type KeepAliveToggleResult = components["schemas"]["KeepAliveToggleResult"];
 type HeartbeatResult = components["schemas"]["HeartbeatResult"];
 type OrphanScanResult = components["schemas"]["OrphanScanResult"];
@@ -42,6 +43,7 @@ const pendingResetNode = ref<PoolNodeOut | null>(null);
 const stopCopy = computed(() => (pendingStopNode.value ? nodeStopCopy(pendingStopNode.value) : null));
 const pendingDeleteNode = ref<PoolNodeOut | null>(null);
 const pendingClearIds = ref<string[]>([]);
+const reconcilingIds = reactive(new Set<string>());
 const togglingNodeId = ref<string | null>(null);
 const heartbeatingNodeId = ref<string | null>(null);
 const startingNodeId = ref<string | null>(null);
@@ -71,6 +73,45 @@ const scanOrphansMutation = useMutation({
   onError: (err) => ui.notify("error", "扫描游离卡失败", err instanceof Error ? err.message : "")
 });
 
+function notifyNodeError(error: unknown, node: PoolNodeOut, action: "核对" | "释放") {
+  const live = node.source_type === "colab" && node.mode === "live";
+  if (error instanceof ApiError && error.status === 404) {
+    ui.notify("info", "未找到显卡记录，正在刷新列表", live ? "请在 Google Colab 核对会话，卡仍在线时可能继续计费。" : "");
+    return;
+  }
+  const detail = error instanceof Error ? error.message : "请稍后重试。";
+  if (!live) {
+    ui.notify("error", action === "核对" ? "核对失败" : "停机失败", detail);
+    return;
+  }
+  // 云端清单请求失败时，不要沿用通用 502/504 的模型推理排障提示。
+  const upstream = error instanceof ApiError && (error.status === 502 || error.status === 504);
+  ui.notify("error", `显卡${action}未确认，仍可能计费`,
+    upstream ? "请在 Google Colab 核对该账号的运行时，确认账号授权正常后再试。" : detail);
+}
+
+async function reconcileNode(node: PoolNodeOut) {
+  if (reconcilingIds.has(node.id)) return;
+  reconcilingIds.add(node.id);
+  try {
+    const result = await apiFetch<ReconcileNodeResult>(`/api/pool/nodes/${encodeURIComponent(node.id)}/reconcile`, {
+      method: "POST"
+    });
+    if (result.online) {
+      ui.notify("info", "显卡仍在线", `已保留「${node.name}」。如需停机，请点击「${nodeStopCopy(node).action}」。`);
+    } else if (result.removed) {
+      ui.notify("success", "已清理显卡记录", result.message || node.name);
+    } else {
+      notifyNodeError(new Error(result.message || "未能确认显卡状态，请稍后重试。"), node, "核对");
+    }
+  } catch (error) {
+    notifyNodeError(error, node, "核对");
+  } finally {
+    invalidateAll();
+    reconcilingIds.delete(node.id);
+  }
+}
+
 const stopNodeMutation = useMutation({
   mutationFn: (node: PoolNodeOut) =>
     apiFetch<StopNodeResult>(`/api/pool/nodes/${encodeURIComponent(node.id)}/stop`, {
@@ -84,9 +125,12 @@ const stopNodeMutation = useMutation({
       res.message || "节点状态已更新",
       `本站本次记账 ${formatCu(res.settled_cu, 2)} · 已下线 ${res.cascaded_deployments} 个模型部署`
     );
-    invalidateAll();
   },
-  onError: (err) => ui.notify("error", "停机结算失败", err instanceof Error ? err.message : "")
+  onError: (err, node) => {
+    pendingStopNode.value = null;
+    notifyNodeError(err, node, "释放");
+  },
+  onSettled: invalidateAll
 });
 
 const keepAliveMutation = useMutation({
@@ -177,9 +221,12 @@ const deleteNodeMutation = useMutation({
   onSuccess: (res) => {
     pendingDeleteNode.value = null;
     ui.notify("success", res.message || "节点记录已移除");
-    invalidateAll();
   },
-  onError: (err) => ui.notify("error", "删除节点失败", err instanceof Error ? err.message : "")
+  onError: (err) => {
+    pendingDeleteNode.value = null;
+    ui.notify("error", "移除记录失败，正在刷新列表", err instanceof Error ? err.message : "");
+  },
+  onSettled: invalidateAll
 });
 
 const clearStoppedMutation = useMutation({
@@ -196,7 +243,10 @@ const clearStoppedMutation = useMutation({
       skipped ? `${skipped} 条记录已移除或状态已变化，本次已跳过。` : ""
     );
   },
-  onError: (err) => ui.notify("error", "清除已停止显卡失败", err instanceof Error ? err.message : ""),
+  onError: (err) => {
+    pendingClearIds.value = [];
+    ui.notify("error", "清除已停止显卡失败", err instanceof Error ? err.message : "");
+  },
   onSettled: () =>
     queryClient.invalidateQueries({ queryKey: ["pool-nodes"] })
 });
@@ -417,6 +467,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         :account-mode="accountsQuery.data.value?.mode"
         :updating-meta="updateNodeMetaMutation.isPending.value"
         :clearing-stopped="clearStoppedMutation.isPending.value"
+        :reconciling-ids="reconcilingIds"
         :account-filter-id="accountFilterId"
         :account-filter-label="accountFilterLabel"
         @deploy="deployOnNode"
@@ -428,6 +479,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         @toggle-keep-alive="(n) => keepAliveMutation.mutate(n)"
         @request-start="(n) => startNodeMutation.mutate(n)"
         @request-stop="(n) => (pendingStopNode = n)"
+        @reconcile="reconcileNode"
         @request-reset="(n) => (pendingResetNode = n)"
         @request-delete="(n) => (pendingDeleteNode = n)"
         @request-clear-stopped="(ids) => (pendingClearIds = ids)"

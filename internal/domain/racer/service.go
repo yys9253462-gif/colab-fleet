@@ -290,9 +290,15 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 	s.eventSeq++
 	ev.Seq = s.eventSeq
 	if run := s.activeLogs[ev.TaskID]; run != nil {
-		run.entries = append(run.entries, ev)
-		if len(run.entries) > MaxTaskLogEntries {
-			run.entries = run.entries[len(run.entries)-MaxTaskLogEntries:]
+		if ev.InFlight != nil {
+			run.latest = ev
+		}
+		// 单纯的计数变化只实时推送，不挤占任务的 500 条可读日志。
+		if ev.Type != "concurrency" {
+			run.entries = append(run.entries, ev)
+			if len(run.entries) > MaxTaskLogEntries {
+				run.entries = run.entries[len(run.entries)-MaxTaskLogEntries:]
+			}
 		}
 	}
 	if len(s.recentEvents) >= DefaultReplayBufferSize {

@@ -36,15 +36,35 @@ func cliRegionFixture() (*fakeMultiRegionProvider, StartRacerRequest) {
 	return regions, StartRacerRequest{MultiRegionEnabled: true, RegionCodes: codes[:5], RegionProbeConcurrency: 6, MaxAttempts: 1, ExecuteSync: true}
 }
 
-func TestNativeCLIUnconfirmedStopsQueuedRegions(t *testing.T) {
+// 一路无法确认时，停止追加申请，等待已发出的其他出口回报；不能再开下一轮。
+func TestNativeCLIUnconfirmedCancelsInFlightRegions(t *testing.T) {
 	regions, req := cliRegionFixture()
+	req.MaxAttempts = 3
 	var calls atomic.Int32
-	env := newRacerTestEnv(t, &scriptedAllocator{fn: func(context.Context, AllocateRequest) (*AllocateResult, error) {
-		calls.Add(1)
-		return nil, colab.ErrRuntimeCleanupUnconfirmed
+	all := make(chan struct{})
+	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	env := newRacerTestEnv(t, &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
+		if calls.Add(1) == 6 {
+			close(all)
+		}
+		if r.RegionCode == "US" {
+			select {
+			case <-all:
+				return nil, colab.ErrRuntimeCleanupUnconfirmed
+			case <-deadline.Done():
+				return nil, deadline.Err()
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadline.Done():
+			return nil, deadline.Err()
+		}
 	}}, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
-	task, err := env.svc.StartTask(t.Context(), req, "test")
+	task, err := env.svc.StartTask(deadline, req, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,94 +74,89 @@ func TestNativeCLIUnconfirmedStopsQueuedRegions(t *testing.T) {
 			unknown++
 		}
 	}
-	if calls.Load() != 1 || unknown != 1 || task.Status != "failed" {
-		t.Fatalf("同一个 CLI 环境首路待核对后发起了 %d 个申请，待核对 %d 条，任务 %s", calls.Load(), unknown, task.Status)
+	if calls.Load() != 6 || unknown != 1 || task.Status != "failed" || deadline.Err() != nil {
+		t.Fatalf("申请 %d 次，待核对 %d 条，任务 %s", calls.Load(), unknown, task.Status)
 	}
 }
 
-func TestNativeCLINoCapacityAdvancesRegionsWithParallelAccounts(t *testing.T) {
+func TestNativeCLINoCapacityWithParallelAccounts(t *testing.T) {
 	regions, req := cliRegionFixture()
-	deadline, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	deadline, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	var mu sync.Mutex
-	pending := make(map[string]bool)
-	seen := make(map[string][]string)
-	bothStarted := make(chan struct{})
-	var overlap bool
+	seen := map[string]map[string]bool{}
+	all := make(chan struct{})
+	var calls int
 	env := newRacerTestEnv(t, &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
 		mu.Lock()
-		if pending[r.AccountID] {
-			overlap = true
+		if seen[r.AccountID] == nil {
+			seen[r.AccountID] = map[string]bool{}
 		}
-		pending[r.AccountID] = true
-		first := len(seen[r.AccountID]) == 0
-		seen[r.AccountID] = append(seen[r.AccountID], r.RegionCode)
-		if first && len(seen) == 2 {
-			close(bothStarted)
+		seen[r.AccountID][r.RegionCode] = true
+		calls++
+		if calls == 12 {
+			close(all)
 		}
 		mu.Unlock()
+		if !r.ConcurrentCLI {
+			t.Error("未启用同账号并发路径")
+		}
 		select {
-		case <-bothStarted:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		case <-all:
+			return nil, colab.ErrNoCapacity
 		case <-deadline.Done():
 			return nil, deadline.Err()
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		mu.Lock()
-		delete(pending, r.AccountID)
-		mu.Unlock()
-		return nil, colab.ErrNoCapacity
 	}}, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
 	registerTestCLIAccount(t, env, "acc-r2")
-	if _, err := env.svc.StartTask(deadline, req, "test"); err != nil {
+	task, err := env.svc.StartTask(deadline, req, "test")
+	if err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if overlap || len(seen) != 2 || deadline.Err() != nil {
-		t.Fatalf("不同账号应并行、同号逐路申请：账号 %v，同号重叠 %v，超时 %v", seen, overlap, deadline.Err())
+	if calls != 12 || len(seen) != 2 || task.Status != "failed" || deadline.Err() != nil {
+		t.Fatalf("两账号各六路应同时申请，实际 %v，任务 %s", seen, task.Status)
 	}
-	for account, routes := range seen {
-		unique := map[string]bool{}
-		for _, code := range routes {
-			unique[code] = true
-		}
-		if len(routes) != 6 || len(unique) != 6 || routes[5] != "DIRECT" {
-			t.Errorf("账号 %s 应按计划尝试全部六个出口并最后尝试直连，实际 %v", account, routes)
+	for id, set := range seen {
+		if len(set) != 6 || !set["DIRECT"] {
+			t.Fatalf("账号 %s 应覆盖全部出口：%v", id, set)
 		}
 	}
+	requireConcurrency(t, task, 0, 12)
 }
 
-func TestNativeCLIWinnerDrainsActivePeerAndSkipsQueuedRegions(t *testing.T) {
+func TestNativeCLIWinnerDrainsActivePeerAcrossAccounts(t *testing.T) {
 	regions, req := cliRegionFixture()
-	deadline, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	req.RegionProbeConcurrency = 1
+	deadline, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	req.GPUPriority = []string{"T4-16GB"}
 	peerStarted := make(chan struct{})
-	var peerOnce sync.Once
 	var calls atomic.Int32
 	alloc := &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
 		calls.Add(1)
+		if r.ConcurrentCLI {
+			t.Error("单路不应进入多路 CLI 分配")
+		}
 		if r.AccountID == "acc-r1" {
 			select {
 			case <-peerStarted:
-			case <-ctx.Done():
-				return nil, ctx.Err()
 			case <-deadline.Done():
 				return nil, deadline.Err()
 			}
 		} else {
-			peerOnce.Do(func() { close(peerStarted) })
+			close(peerStarted)
 			select {
 			case <-ctx.Done():
 			case <-deadline.Done():
 				return nil, deadline.Err()
 			}
 		}
-		return &AllocateResult{AccountID: r.AccountID, RuntimeID: "node-" + r.AccountID,
-			ColabEndpoint: "endpoint-" + r.AccountID, Mode: "live", ManagedCLI: true,
-			GPUType: "T4-16GB", VerifiedVRAMGB: 16, VRAMTotalGB: 16}, nil
+		return cliReceipt(r, "endpoint-"+r.AccountID), nil
 	}}
 	env := newRacerTestEnv(t, alloc, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
@@ -151,33 +166,43 @@ func TestNativeCLIWinnerDrainsActivePeerAndSkipsQueuedRegions(t *testing.T) {
 		t.Fatal(err)
 	}
 	releases := alloc.releasedSnapshot()
-	if calls.Load() != 2 || task.Status != "succeeded" || len(releases) != 1 ||
-		releases[0].ColabEndpoint != "endpoint-acc-r2" || !releases[0].EnforceDoubleCheck {
+	if calls.Load() != 2 || task.Status != "succeeded" || len(releases) != 1 || releases[0].ColabEndpoint != "endpoint-acc-r2" || !releases[0].EnforceDoubleCheck {
 		t.Fatalf("首胜后申请 %d 次，任务 %s，释放 %v", calls.Load(), task.Status, releases)
 	}
 }
 
-func TestNativeCLIAdvancesAfterVerifiedDowngradeRelease(t *testing.T) {
+func TestNativeCLIParallelRejectsDowngradeBeforeWin(t *testing.T) {
 	regions, req := cliRegionFixture()
+	req.RegionProbeConcurrency = 2
 	req.GPUPriority = []string{"L4-24GB"}
 	req.MinVRAMGB = 24
 	var calls atomic.Int32
-	alloc := &scriptedAllocator{fn: func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
-		gpu, memory := "L4-24GB", 24.0
-		if calls.Add(1) == 1 {
-			gpu, memory = "T4-16GB", 16
+	started := make(chan struct{})
+	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	alloc := &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
+		calls.Add(1)
+		card := cliReceipt(r, "ep-"+r.RegionCode)
+		if r.RegionCode == "US" {
+			close(started)
+			return card, nil
 		}
-		return &AllocateResult{AccountID: r.AccountID, RuntimeID: "node-" + r.RegionCode, ColabEndpoint: "ep-" + r.RegionCode,
-			Mode: "live", ManagedCLI: true, GPUType: gpu, VerifiedVRAMGB: memory, VRAMTotalGB: memory}, nil
+		select {
+		case <-started:
+		case <-deadline.Done():
+			return nil, deadline.Err()
+		}
+		card.GPUType, card.VerifiedVRAMGB, card.VRAMTotalGB = "L4-24GB", 24, 24
+		return card, nil
 	}}
 	env := newRacerTestEnv(t, alloc, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
-	task, err := env.svc.StartTask(t.Context(), req, "test")
+	task, err := env.svc.StartTask(deadline, req, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	releases := alloc.releasedSnapshot()
-	if calls.Load() != 2 || task.Status != "succeeded" || len(releases) != 1 || !releases[0].EnforceDoubleCheck {
-		t.Fatalf("低配卡已释放后应继续下一出口，申请 %d 次，状态 %s，释放 %v", calls.Load(), task.Status, releases)
+	if calls.Load() != 2 || task.Status != "succeeded" || len(releases) != 1 || releases[0].ColabEndpoint != "ep-US" || !releases[0].EnforceDoubleCheck || task.DowngradeRejections != 1 {
+		t.Fatalf("低配卡只释放该路，不得取消达标卡，申请 %d 次，状态 %s，释放 %v", calls.Load(), task.Status, releases)
 	}
 }

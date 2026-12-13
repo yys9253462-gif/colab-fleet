@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -88,23 +89,7 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 	if err != nil {
 		return nil, fmt.Errorf("%w：%s", ErrCLIProxyFailed, err.Error())
 	}
-	proxyURL := bridge.ProxyURL()
-	proxyEnv := []string{
-		"HTTP_PROXY=" + proxyURL,
-		"HTTPS_PROXY=" + proxyURL,
-		"ALL_PROXY=" + proxyURL,
-		"http_proxy=" + proxyURL,
-		"https_proxy=" + proxyURL,
-		"all_proxy=" + proxyURL,
-		"NO_PROXY=localhost,127.0.0.1,::1",
-		"no_proxy=localhost,127.0.0.1,::1",
-	}
-
-	args := []string{"new", "-s", name, "--gpu", accelerator}
-	if highMem {
-		args = append(args, "--high-mem")
-	}
-	_, attemptErr := p.runWithEnv(ctx, proxyEnv, args...)
+	attemptErr := p.runCLINew(ctx, name, accelerator, highMem, bridge)
 	receipt.observeCLI(attemptErr)
 	// 先关闭并等待全部转发协程，确保判断涵盖本次 CLI 的所有连接。
 	_ = bridge.Close()
@@ -162,11 +147,7 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		}
 		known[s.Endpoint] = true
 	}
-	args := []string{"new", "-s", name, "--gpu", accelerator}
-	if highMem {
-		args = append(args, "--high-mem")
-	}
-	_, attemptErr := p.run(ctx, args...)
+	attemptErr := p.runCLINew(ctx, name, accelerator, highMem, nil)
 	receipt.observeCLI(attemptErr)
 	if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
 		return nil, attemptErr
@@ -193,6 +174,24 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	return nil, unconfirmedCLIAllocation(name, attemptErr, cliInventoryOutcome(err))
 }
 
+func (p *CLIProfile) runCLINew(ctx context.Context, name, accelerator string, highMem bool, bridge *cliProxyBridge) error {
+	var proxyEnv []string
+	if bridge != nil {
+		proxyURL := bridge.ProxyURL()
+		proxyEnv = []string{
+			"HTTP_PROXY=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "ALL_PROXY=" + proxyURL,
+			"http_proxy=" + proxyURL, "https_proxy=" + proxyURL, "all_proxy=" + proxyURL,
+			"NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1",
+		}
+	}
+	args := []string{"new", "-s", name, "--gpu", accelerator}
+	if highMem {
+		args = append(args, "--high-mem")
+	}
+	_, err := p.runWithEnv(ctx, proxyEnv, args...)
+	return err
+}
+
 func cliOwner(rows []CLIListedSession, name, endpoint string) (bool, error) {
 	for _, row := range rows {
 		if row.Endpoint == endpoint || row.Name == name {
@@ -217,16 +216,72 @@ func (p *CLIProfile) Stop(ctx context.Context, name, endpoint string) error {
 		return err
 	}
 	defer unlock()
+	return p.stopLocked(ctx, name, endpoint)
+}
+
+// StopAdopted 只用于已纳管的跨控制台卡。在同一个账号锁内重新核对身份，
+// 防止将临时切换账号后的空清单误判为已停费。
+func (p *CLIProfile) StopAdopted(ctx context.Context, endpoint, registeredEmail string) error {
+	if p.UsesWebADC() {
+		return errCLIWebCommand
+	}
+	if !cliEndpointValue.MatchString(endpoint) || strings.TrimSpace(registeredEmail) == "" {
+		return errCLIWrongSession
+	}
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	identity, err := p.whoAmI(ctx)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(identity.Email, registeredEmail) {
+		return errors.New("CLI 当前账号与登记邮箱不同，未释放显卡，请重新授权")
+	}
+	return p.stopLocked(ctx, "", endpoint)
+}
+
+// CLI 0.8.1 的 stop -s 优先匹配本地名称。遍历完整清单排除同名的其他实例，
+// 也不能把多个 [?] 视作同一个别名。隧道仍仅使用原有的 cliOwner 校验。
+func cliStopOwner(rows []CLIListedSession, name, endpoint string) (bool, error) {
+	if name != "" {
+		return cliOwner(rows, name, endpoint)
+	}
+	found := false
+	for _, row := range rows {
+		if row.Name == endpoint {
+			return false, errCLIWrongSession
+		}
+		if row.Endpoint == endpoint {
+			if found || row.Name != "" {
+				return false, errCLIWrongSession
+			}
+			found = true
+		}
+	}
+	return found, nil
+}
+
+func (p *CLIProfile) stopLocked(ctx context.Context, name, endpoint string) error {
 	before, err := p.sessions(ctx)
 	if err != nil {
 		return err
 	}
-	found, err := cliOwner(before, name, endpoint)
+	found, err := cliStopOwner(before, name, endpoint)
 	if err != nil {
 		return err
 	}
 	if found {
-		if _, err = p.run(ctx, "stop", "-s", name); err != nil {
+		target := name
+		if name == "" {
+			if _, exists := p.localSession(endpoint); exists {
+				return errCLIWrongSession
+			}
+			target = endpoint
+		}
+		if _, err = p.run(ctx, "stop", "-s", target); err != nil {
 			return err
 		}
 	}
@@ -236,7 +291,7 @@ func (p *CLIProfile) Stop(ctx context.Context, name, endpoint string) error {
 		if err != nil {
 			return err
 		}
-		found, err = cliOwner(after, name, endpoint)
+		found, err = cliStopOwner(after, name, endpoint)
 		if err != nil {
 			return err
 		}

@@ -16,7 +16,7 @@ const vanishedGracePeriod = 5 * time.Minute
 // 云端卡停止后不可恢复，保留记录只会让人误以为卡还在。自有主机停用后可重新启用，不在此清理。
 func (s *Service) PurgeStoppedCloudNodes(ctx context.Context, actor string) int {
 	mode := string(s.effectiveMode(ctx))
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id FROM pool_nodes
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id FROM pool_nodes
 		WHERE source_type = 'colab' AND status = 'stopped' AND verified_stopped = 1 AND mode = ?`, mode)
 	if err != nil {
 		return 0
@@ -39,40 +39,63 @@ func (s *Service) PurgeStoppedCloudNodes(ctx context.Context, actor string) int 
 	return res.Removed
 }
 
-// markVanishedCloudNodes 把本站登记为在线、但谷歌侧已确认不存在的云端卡标记为已停止并下线其部署。
-// remotes 为本次扫描到的端点；confirm 用于二次复核（单次列表偶发遗漏不能把仍在运行的卡移出算力池）。
-func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID string, remotes map[string]bool, confirm func() (map[string]bool, error), actor string) int {
-	mode := string(s.effectiveMode(ctx))
-	cutoff := time.Now().UTC().Add(-vanishedGracePeriod).Format("2006-01-02T15:04:05Z")
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id, name, TRIM(COALESCE(colab_endpoint, '')) FROM pool_nodes
-		WHERE account_id = ? AND source_type = 'colab' AND mode = ? AND status IN ('running', 'warm', 'orphan')
-		AND created_at < ? AND TRIM(COALESCE(colab_endpoint, '')) <> ''`, accountID, mode, cutoff)
+type scanCandidate struct {
+	id, name, ep, status, created string
+	revision                      int64
+}
+
+// 先记下本地节点，再请求上游。扫描期间清掉的卡不能靠旧清单重新登记。
+func (s *Service) scanCandidates(ctx context.Context, accountID, mode string) ([]scanCandidate, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, name, TRIM(colab_endpoint),status,created_at,colab_presence_revision FROM pool_nodes
+		WHERE account_id = ? AND source_type = 'colab' AND mode = ?
+		AND (status IN ('running','warm','orphan') OR (status='stopped' AND verified_stopped=0))
+		AND TRIM(COALESCE(colab_endpoint, '')) <> ''`, accountID, mode)
 	if err != nil {
-		return 0
+		return nil, err
 	}
-	type cand struct{ id, name, ep string }
-	var missing []cand
+	defer rows.Close()
+	var nodes []scanCandidate
 	for rows.Next() {
-		var c cand
-		if rows.Scan(&c.id, &c.name, &c.ep) == nil && !remotes[c.ep] {
-			missing = append(missing, c)
+		var c scanCandidate
+		if err := rows.Scan(&c.id, &c.name, &c.ep, &c.status, &c.created, &c.revision); err != nil {
+			return nil, err
 		}
+		nodes = append(nodes, c)
 	}
-	_ = rows.Close()
-	if len(missing) == 0 {
-		return 0
-	}
-	second, err := confirm()
-	if err != nil {
-		return 0
-	}
+	return nodes, rows.Err()
+}
+
+// 未核实停机的卡也需要复查。真实驱动按账号校验身份及清单完整性，不能只凭一次列表缺失清理。
+func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode string, nodes []scanCandidate, remotes map[string]bool, actor string) error {
+	cutoff := s.nowUTC().Add(-vanishedGracePeriod).Format(time.RFC3339)
+	var second map[string]bool
 	nowISO := s.nowISO()
-	marked := 0
-	for _, c := range missing {
-		if second[c.ep] {
+	for _, c := range nodes {
+		if remotes[c.ep] || (c.status != "stopped" && c.created >= cutoff) {
 			continue
 		}
-		_ = db.RunWithRetry(ctx, 3, func() error {
+		if checker, ok := s.operator.(runtimeAbsenceChecker); ok && mode == "live" {
+			gone, err := checker.ConfirmRuntimeAbsent(ctx, accountID, c.ep)
+			if err != nil {
+				return err
+			}
+			if !gone {
+				continue
+			}
+		} else {
+			if second == nil {
+				again, err := s.operator.ScanRemoteAssignments(ctx, accountID)
+				if err != nil {
+					return err
+				}
+				second = endpointSet(again)
+			}
+			if second[c.ep] {
+				continue
+			}
+		}
+		changed := false
+		err := db.RunWithRetry(ctx, 3, func() error {
 			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 			if txErr != nil {
 				return txErr
@@ -81,12 +104,13 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID string, 
 			res, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes
 				SET status = 'stopped', verified_stopped = 1, keep_alive_enabled = 0, lock_holder = NULL, locked_at = NULL,
 				    vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE, proxy_token_encrypted = '', jupyter_kernel_id = NULL, updated_at = ?
-				WHERE id = ? AND status IN ('running', 'warm', 'orphan')`, nowISO, c.id)
+				WHERE id=? AND account_id=? AND mode=? AND source_type='colab' AND TRIM(colab_endpoint)=?
+				AND status=? AND created_at=? AND colab_presence_revision=? AND verified_stopped=0`, nowISO, c.id, accountID, mode, c.ep, c.status, c.created, c.revision)
 			if execErr != nil {
 				return execErr
 			}
-			if n, _ := res.RowsAffected(); n == 0 {
-				return nil
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return err
 			}
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, c.id, "云端运行时已被谷歌回收", nowISO); err != nil {
 				return err
@@ -101,11 +125,17 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID string, 
 			if err := tx.Commit(); err != nil {
 				return err
 			}
-			marked++
+			changed = true
 			return nil
 		})
+		if err != nil {
+			return err
+		}
+		if changed {
+			s.invalidateNodeTunnel(c.id)
+		}
 	}
-	return marked
+	return nil
 }
 
 func endpointSet(remotes []RemoteAssignment) map[string]bool {

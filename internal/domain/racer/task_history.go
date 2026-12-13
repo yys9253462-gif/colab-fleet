@@ -149,7 +149,9 @@ func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, err
 	if err != nil {
 		return nil, err
 	}
-	return listTasksForMode(ctx, reader, mode, limit)
+	items, err := listTasksForMode(ctx, reader, mode, limit)
+	s.fillConcurrency(items)
+	return items, err
 }
 
 type taskHistoryReader interface {
@@ -278,7 +280,11 @@ func (s *Service) taskPage(ctx context.Context, limit int) ([]RacerTaskOut, Race
 	if err != nil {
 		return nil, RacerTaskCounts{}, err
 	}
-	return items, counts, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, RacerTaskCounts{}, err
+	}
+	s.fillConcurrency(items)
+	return items, counts, nil
 }
 
 // GetTask 查询单条抢卡任务详情。
@@ -302,5 +308,14 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 	if !rows.Next() {
 		return RacerTaskOut{}, ErrTaskNotFound
 	}
-	return scanRacerTask(rows)
+	item, err := scanRacerTask(rows)
+	if err != nil {
+		return RacerTaskOut{}, err
+	}
+	s.mu.RLock()
+	if run := s.activeLogs[item.ID]; run != nil && run.mode == item.Mode {
+		item.applyConcurrency(run.latest)
+	}
+	s.mu.RUnlock()
+	return item, nil
 }

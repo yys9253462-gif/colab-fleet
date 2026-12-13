@@ -366,21 +366,22 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		ScannedAt: nowISO,
 	}
 
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, alias FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid') ORDER BY created_at ASC`,
+		`SELECT id, alias, sync_applied_revision FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid') ORDER BY created_at ASC`,
 	)
 	if err != nil {
 		return res, fmt.Errorf("查询活跃计算账号失败: %w", err)
 	}
 	type accPair struct {
-		id    string
-		alias string
+		id       string
+		alias    string
+		revision int64
 	}
 	var accs []accPair
 	for rows.Next() {
 		var a accPair
-		if scanErr := rows.Scan(&a.id, &a.alias); scanErr != nil {
+		if scanErr := rows.Scan(&a.id, &a.alias, &a.revision); scanErr != nil {
 			_ = rows.Close()
 			return res, scanErr
 		}
@@ -400,6 +401,16 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 	successfulChecks := 0
 	for _, acc := range accs {
 		res.ScannedAccounts++
+		candidates, err := s.scanCandidates(ctx, acc.id, activeMode)
+		if err != nil {
+			return res, err
+		}
+		known := make(map[string]scanCandidate, len(candidates))
+		for _, c := range candidates {
+			if prev, ok := known[c.ep]; !ok || prev.status == "stopped" {
+				known[c.ep] = c
+			}
+		}
 		remotes, scanErr := s.operator.ScanRemoteAssignments(ctx, acc.id)
 		if scanErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」扫描失败：%s", acc.alias, SanitizeLogError(scanErr.Error(), 120)))
@@ -409,14 +420,9 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 			successfulChecks++
 		}
 		// 谷歌侧已不存在的卡（被收回或已在别处停掉）：二次复核后标记停止，随后统一自动删除记录。
-		accID := acc.id
-		s.markVanishedCloudNodes(ctx, accID, endpointSet(remotes), func() (map[string]bool, error) {
-			again, err := s.operator.ScanRemoteAssignments(ctx, accID)
-			if err != nil {
-				return nil, err
-			}
-			return endpointSet(again), nil
-		}, actor)
+		if err := s.markVanishedCloudNodes(ctx, acc.id, activeMode, candidates, endpointSet(remotes), actor); err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」未完成离线复核，请同步账号后重试", acc.alias))
+		}
 		for _, rem := range remotes {
 			ep := strings.TrimSpace(rem.ColabEndpoint)
 			if ep == "" {
@@ -451,6 +457,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				rate = 0
 			}
 			nodeName := fmt.Sprintf("自动纳管 %s（%s）", gpuType, acc.alias)
+			before := known[ep]
 			var registeredID string
 			writeErr := db.RunWithRetry(ctx, 3, func() error {
 				tx, txErr := s.store.SQL.BeginTx(ctx, nil)
@@ -470,6 +477,25 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						return err
 					}
 				}
+				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费。
+				if before.status == "stopped" {
+					err := tx.QueryRowContext(ctx, `UPDATE pool_nodes SET status='running',created_at=?,updated_at=?,
+						colab_presence_revision=colab_presence_revision+1,cli_session_name=NULLIF(?, ''),
+						runtime_started_at=COALESCE(runtime_started_at,NULLIF(?,'')) WHERE id=? AND account_id=?
+						AND source_type='colab' AND mode=? AND TRIM(colab_endpoint)=? AND status='stopped'
+						AND verified_stopped=0 AND colab_presence_revision=? RETURNING id`,
+						nowISO, nowISO, strings.TrimSpace(rem.CLISessionName), runtimeStart, before.id, acc.id, activeMode, ep, before.revision).Scan(&registeredID)
+					if errors.Is(err, sql.ErrNoRows) {
+						return tx.Commit()
+					}
+					if err != nil {
+						return err
+					}
+					if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
+						return err
+					}
+					return tx.Commit()
+				}
 				// 历史遗留的游离卡仍采用原有升级逻辑，回执引用其已登记的节点。
 				var upgradedID string
 				upErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
@@ -485,6 +511,12 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				if upErr != nil && !errors.Is(upErr, sql.ErrNoRows) {
 					return upErr
 				}
+				// 上游响应晚于本地清理时，不能把之前见过的端点当作新显卡。
+				if before.id != "" && upgradedID == "" {
+					return tx.Commit()
+				}
+				// 本地此前没有记录时，扫描返回前也可能已收到同账号的退卡回执。
+				// 插入时核对序号，避免旧清单把已退的副卡作为新实例再次纳管。
 				insert, execErr := tx.ExecContext(
 					ctx,
 					`INSERT INTO pool_nodes (
@@ -494,12 +526,13 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						keep_alive_enabled, keep_alive_interval_seconds, last_keep_alive_at, allocated_region,
 						mode, verified_stopped, last_heartbeat_at, created_at, updated_at, runtime_started_at
 					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, 0.0, ?, 'running', ?, ?, ?, 1, 300, ?, ?, ?, 0, ?, ?, ?, NULLIF(?, '')
-					  WHERE NOT EXISTS (
+					  FROM accounts WHERE id=? AND (? OR sync_applied_revision=?) AND NOT EXISTS (
 						SELECT 1 FROM pool_nodes WHERE account_id = ? AND colab_endpoint = ? AND mode = ?
 						AND source_type='colab' AND status IN ('running', 'warm', 'orphan')
 					  )`,
 					newID, nodeName, acc.id, gpuType, vram, rate, rem.EndpointURL, ep, strings.TrimSpace(rem.CLISessionName),
-					nowISO, regionArg, activeMode, nowISO, createdISO, nowISO, runtimeStart, acc.id, ep, activeMode,
+					nowISO, regionArg, activeMode, nowISO, createdISO, nowISO, runtimeStart,
+					acc.id, activeMode != string(core.ModeLive), acc.revision, acc.id, ep, activeMode,
 				)
 				if execErr != nil {
 					return execErr

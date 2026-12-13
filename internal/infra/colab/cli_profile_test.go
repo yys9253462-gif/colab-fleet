@@ -97,6 +97,9 @@ func runProfileCLIFixture(args []string) int {
 		if len(args) < 7 || args[3] != "-s" || args[5] != "--gpu" {
 			return 2
 		}
+		if strings.HasPrefix(args[4], "parallel-") {
+			return runParallelCLIFixture(dir, path, args[4], args[6])
+		}
 		if report, readErr := os.ReadFile(filepath.Join(dir, "fixture-assign-stderr")); readErr == nil {
 			fmt.Fprintln(os.Stderr, string(report))
 			if args[4] == "late-exit" {

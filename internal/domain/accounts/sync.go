@@ -186,9 +186,20 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	if publicV1Beta || profileDir != "" {
 		cutoff = snapshotStarted
 	}
-	candidates, err := activeReconcileNodes(ctx, s.store.SQL, accountID, cutoff)
+	observed, err := activeReconcileNodes(ctx, s.store.Reader(), accountID)
 	if err != nil {
 		return nil, err
+	}
+	// 同秒新登记的实例不能因清单遗漏而停机，但仍要记住它，以识别请求期间的清理。
+	byEndpoint := make(map[string]reconcileNode, len(observed))
+	candidates := make([]reconcileNode, 0, len(observed))
+	for _, node := range observed {
+		if old, ok := byEndpoint[node.ep]; !ok || old.pendingStop && !node.pendingStop {
+			byEndpoint[node.ep] = node
+		}
+		if cutoff == "" || node.createdAt < cutoff {
+			candidates = append(candidates, node)
+		}
 	}
 	ccuInfo, err := colabClient.GetCCUInfo(ctx, accessToken)
 	if err != nil {
@@ -251,11 +262,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		}
 		if applied == 0 {
 			superseded = true
-			err := tx.QueryRowContext(ctx, `SELECT sync_balance_unavailable FROM accounts WHERE id=?`, accountID).Scan(&unavailable)
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrNotFound
-			}
-			return err
+			return nil
 		}
 
 		remoteEndpoints := make(map[string]bool, len(assignments))
@@ -285,24 +292,38 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 
 			var existingID string
 			var nodeStatus, updatedAt string
+			var verified bool
 			legacyID := ""
 			if !publicV1Beta && profileDir == "" {
 				legacyID = ep
 			}
-			scanErr := tx.QueryRowContext(ctx, `SELECT id,status,updated_at FROM pool_nodes WHERE account_id=? AND mode='live' AND source_type='colab'
+			scanErr := tx.QueryRowContext(ctx, `SELECT id,status,updated_at,verified_stopped FROM pool_nodes WHERE account_id=? AND mode='live' AND source_type='colab'
 				AND (colab_endpoint=? OR (id=? AND COALESCE(colab_endpoint,'')=''))
-				ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END,updated_at DESC LIMIT 1`, accountID, ep, legacyID).Scan(&existingID, &nodeStatus, &updatedAt)
-			if scanErr == nil && nodeStatus == "stopped" {
+				ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END,verified_stopped,updated_at DESC,id LIMIT 1`, accountID, ep, legacyID).Scan(&existingID, &nodeStatus, &updatedAt, &verified)
+			if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+				return scanErr
+			}
+			// 清理可能已经物理删除记录。旧清单不能重新纳管它，也不能覆盖停机后的余额和燃速。
+			prior, seen := byEndpoint[ep]
+			if seen && (prior.id != existingID || nodeStatus == "stopped" && (!prior.pendingStop || verified)) {
+				superseded = true
+				return nil // defer 回滚整份快照
+			}
+			if scanErr == nil && nodeStatus == "stopped" && (verified || !seen) {
 				if updatedAt >= snapshotStarted {
 					continue
 				}
 				scanErr = sql.ErrNoRows
 			}
 			if scanErr == nil && existingID != "" {
-				if _, execErr := tx.ExecContext(
+				// 待复核卡仍在云端时复用记录和保活开关。上次停机可能已经结算，
+				// 重新纳管只重置本地计费起点，真实开卡时间 runtime_started_at 仍沿用。
+				update, execErr := tx.ExecContext(
 					ctx,
 					`UPDATE pool_nodes
 					 SET account_id = ?, gpu_type = ?, vram_total_gb = ?,
+					     created_at = CASE WHEN status='stopped' THEN ? ELSE created_at END,
+					     status = CASE WHEN status='stopped' THEN 'running' ELSE status END,
 					     cu_per_hour = CASE WHEN zero_cu_t4=0 THEN ? WHEN ? THEN 0 ELSE cu_per_hour END,
 					     colab_presence_revision = colab_presence_revision + 1,
 					     colab_endpoint = ?,
@@ -313,16 +334,23 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 					     proxy_token_expires_at = ?,
 					     mode = 'live', verified_stopped = 0,
 					     last_heartbeat_at = ?, updated_at = ?
-					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status<>'stopped'`,
-					accountID, gpuLabel, spec.VRAMGB, spec.CUPerHour, officialZeroRate,
+					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status=? AND (status<>'stopped' OR verified_stopped=0)`,
+					accountID, gpuLabel, spec.VRAMGB, nowISO, spec.CUPerHour, officialZeroRate,
 					ep, rt.CLISessionName,
 					proxyURL, proxyURL,
 					proxyURL, proxyURL,
 					pTokenEnc, pTokenEnc,
 					pTokenExp,
-					nowISO, nowISO, existingID, accountID,
-				); execErr != nil {
+					nowISO, nowISO, existingID, accountID, nodeStatus,
+				)
+				if execErr != nil {
 					return execErr
+				}
+				if changed, err := update.RowsAffected(); err != nil {
+					return err
+				} else if changed == 0 {
+					superseded = true
+					return nil
 				}
 			} else if errors.Is(scanErr, sql.ErrNoRows) {
 				nodeID := "node-colab-" + uuid.NewString()[:10]
@@ -385,6 +413,15 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		return nil, err
 	}
 
+	if superseded {
+		err := s.store.Reader().QueryRowContext(ctx, `SELECT sync_balance_unavailable FROM accounts WHERE id=?`, accountID).Scan(&unavailable)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	accOut, err := s.GetAccount(ctx, accountID)
 	if err != nil {
 		return nil, err
@@ -445,18 +482,19 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 }
 
 type reconcileNode struct {
-	id, ep, updatedAt string
-	revision          int64
-	startKnown        bool
+	id, ep, updatedAt, createdAt string
+	revision                     int64
+	startKnown, pendingStop      bool
 }
 
-func activeReconcileNodes(ctx context.Context, store sqlExecutor, accountID, snapshotStarted string) ([]reconcileNode, error) {
+func activeReconcileNodes(ctx context.Context, store sqlExecutor, accountID string) ([]reconcileNode, error) {
 	rows, err := store.QueryContext(
 		ctx,
-		`SELECT id, colab_endpoint, updated_at,colab_presence_revision,runtime_started_at IS NOT NULL FROM pool_nodes
-		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND status IN ('running', 'warm', 'orphan')
-		 AND (?='' OR created_at < ?)`,
-		accountID, snapshotStarted, snapshotStarted,
+		`SELECT id, colab_endpoint, updated_at,colab_presence_revision,runtime_started_at IS NOT NULL,created_at,status='stopped' FROM pool_nodes
+		 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live'
+		 AND (status IN ('running', 'warm', 'orphan') OR (status='stopped' AND verified_stopped=0))
+		 ORDER BY updated_at DESC,id`,
+		accountID,
 	)
 	if err != nil {
 		return nil, err
@@ -466,7 +504,7 @@ func activeReconcileNodes(ctx context.Context, store sqlExecutor, accountID, sna
 	for rows.Next() {
 		var item reconcileNode
 		var ep sql.NullString
-		if scanErr := rows.Scan(&item.id, &ep, &item.updatedAt, &item.revision, &item.startKnown); scanErr != nil {
+		if scanErr := rows.Scan(&item.id, &ep, &item.updatedAt, &item.revision, &item.startKnown, &item.createdAt, &item.pendingStop); scanErr != nil {
 			return nil, scanErr
 		}
 		item.ep = strings.TrimSpace(ep.String)
@@ -518,8 +556,9 @@ func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID strin
 				     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
 				     verified_stopped = 1, keep_alive_enabled=0, updated_at = ?
 				 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'
-				 AND status IN ('running','warm','orphan') AND updated_at=? AND colab_presence_revision=?`,
-				nowISO, ln.id, accountID, ln.ep, ln.updatedAt, ln.revision,
+				 AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
+				 AND updated_at=? AND colab_presence_revision=?`,
+				nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision,
 			)
 			if execErr != nil {
 				return execErr

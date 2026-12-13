@@ -13,7 +13,6 @@ const props = withDefaults(
     regions: RegionItem[];
     inputError: string;
     multiRegionEnabled: boolean;
-    hasNativeCli: boolean;
     regionCodes: string[];
     includeDirectRegion: boolean;
     regionProbeConcurrency?: number;
@@ -97,19 +96,19 @@ function latencyDotClass(r: RegionItem): string {
         <div class="picker-row concurrency">
           <span class="limit-label">
             <Gauge aria-hidden="true" />
-            {{ props.hasNativeCli ? "每号每轮出口数" : "单号并发区域数" }}
+            单账号每轮并发上限
           </span>
           <div class="limit-options">
             <button v-for="num in CONCURRENCY_OPTIONS" :key="num"
               type="button" :aria-pressed="props.regionProbeConcurrency === num"
-              :title="props.hasNativeCli ? `每个账号每轮最多尝试 ${num} 个出口` : `单个账号同时探测 ${num} 个国家/区域`"
+              :title="`每个账号每轮最多并发 ${num} 路申请`"
               @click="emit('update:regionProbeConcurrency', num)">
               {{ num }}
             </button>
           </div>
         </div>
-        <p v-if="props.hasNativeCli" class="region-help">
-          同一 CLI 账号按顺序尝试出口，不同账号可同时申请。遇到待核对的回执，本次任务会暂停派发新申请。
+        <p class="region-help">
+          每个账号每轮可并发 1～6 路，实际路数取决于可用出口和账号状态。首张卡胜出后取消其余申请，重复分配的卡会自动尝试释放。若释放未确认，请到显卡池核对计费。
         </p>
       </template>
     </template>

@@ -42,8 +42,8 @@ const metrics = computed(() => {
       loading: props.accountsLoading, to: "/accounts"
     },
     {
-      id: "routes", icon: Globe2, label: "探测加速通道",
-      value: regional ? props.selectedRegions : "直连", unit: props.directOnly ? "公开接口" : regional ? "个区域" : "单路",
+      id: "routes", icon: Globe2, label: "申请出口设置",
+      value: regional ? props.selectedRegions : "直连", unit: props.directOnly ? "公开接口" : regional ? "个区域" : "本机",
       note: props.directOnly ? "平台自动分配运行区域" : props.regionsFailed ? "区域信息暂不可用" :
         `代理池健康区域 ${props.healthyRegions} / ${props.regions} 个`,
       loading: props.regionsLoading, to: "/proxies"

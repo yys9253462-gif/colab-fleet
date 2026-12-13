@@ -26,12 +26,24 @@ type candidateAccount struct {
 }
 
 type probeOutcome struct {
+	entered            bool
+	invoked            bool
+	rejection          string
+	released           *releaseOutcome
 	target             DispatchTarget
 	res                *AllocateResult
 	err                error
 	step               *AllocationAttempt
 	reportedAttempts   bool
 	allCardsNoCapacity bool
+}
+
+type releaseOutcome struct {
+	card     *AllocateResult
+	kind     string
+	reason   string
+	verified bool
+	localErr error
 }
 
 type winnerEntry struct {
@@ -93,8 +105,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		regionCursor       = 0
 	)
 
+	inFlight, peak := 0, 0
 	emitWithCtx := func(pubCtx context.Context, evType, msg, accID, nodeID, region string, attempt int) {
+		n := inFlight
 		s.publishEvent(pubCtx, RacerLogEntry{
+			InFlight: &n, PeakConcurrency: peak,
 			Type:      evType,
 			TaskID:    taskID,
 			AccountID: accID,
@@ -151,16 +166,32 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		cleanupWarning = fmt.Sprintf("有 %d 次云端申请或释放尚待核对。请在「账号」同步涉及的账号，再到「显卡池」扫描游离卡，核对后再重试。", unconfirmed)
 		emitFinal("release_unconfirmed", detail, accID, endpoint, region, attempt)
 	}
-	releaseAllocated := func(accID string, result *AllocateResult) bool {
+	var roundStarted time.Time
+	releaseAllocated := func(result *AllocateResult) (bool, error) {
 		verified, err := s.releaseWithGuard(taskCtx, ReleaseRequest{
-			AccountID: accID, RuntimeID: result.RuntimeID, ColabEndpoint: result.ColabEndpoint,
+			AccountID: result.AccountID, RuntimeID: result.RuntimeID, ColabEndpoint: result.ColabEndpoint,
 			EndpointURL: result.EndpointURL, CLISessionName: result.CLISessionName, EnforceDoubleCheck: true, Mode: mode,
 		})
 		if !verified || err != nil {
-			recordUnconfirmed(fmt.Sprintf("Google 尚未确认释放运行时 %s。", result.ColabEndpoint), accID, result.ColabEndpoint, result.AllocatedRegion)
-			return false
+			return false, nil
 		}
-		return true
+		return true, s.reconcileReleasedPeer(taskCtx, roundStarted, result)
+	}
+	reportRelease := func(done releaseOutcome) {
+		card := done.card
+		if !done.verified {
+			recordUnconfirmed(fmt.Sprintf("Google 尚未确认释放运行时 %s。", card.ColabEndpoint), card.AccountID, card.ColabEndpoint, card.AllocatedRegion)
+			return
+		}
+		if done.localErr != nil {
+			emitFinal("reconcile_failed", "云端已确认释放，本地记录核对失败。请在显卡池核对并清理。", card.AccountID, card.ColabEndpoint, card.AllocatedRegion, attempt)
+		}
+		if done.kind == "duplicate_released" {
+			releasedDuplicates++
+		}
+		if done.kind != "" {
+			emitFinal(done.kind, done.reason, card.AccountID, card.ColabEndpoint, card.AllocatedRegion, attempt)
+		}
 	}
 
 	// 每个账号连续"全部区域都返回 503"的轮数：达到阈值时给出一次明确原因提示，
@@ -225,11 +256,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 		}
 
-		initial, queued := initialRegionTargets(targets, mode == string(core.ModeLive))
-		routeSummaries := make([]string, 0, min(len(initial), 4))
-		for i, tg := range initial {
+		roundStarted = time.Now().UTC()
+		byAccount := make(map[string]int, len(eligible))
+		for _, tg := range targets {
+			byAccount[tg.Account.id]++
+		}
+		routeSummaries := make([]string, 0, min(len(targets), 4))
+		for i, tg := range targets {
 			if i >= 4 {
-				routeSummaries = append(routeSummaries, fmt.Sprintf("等共 %d 路", len(initial)))
+				routeSummaries = append(routeSummaries, fmt.Sprintf("等共 %d 路", len(targets)))
 				break
 			}
 			channel := "服务器直连"
@@ -238,18 +273,24 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			routeSummaries = append(routeSummaries, fmt.Sprintf("%s·%s", tg.Account.alias, channel))
 		}
-		planNote := ""
-		if len(initial) < len(targets) {
-			planNote = fmt.Sprintf("；另有 %d 路等待同账号上一份申请结果", len(targets)-len(initial))
-		}
-		emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s → %s）%s", attempt, len(initial), strings.Join(routeSummaries, " / "), priorities[0], planNote), "", "", "", attempt)
+		emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s → %s）", attempt, len(targets), strings.Join(routeSummaries, " / "), priorities[0]), "", "", "", attempt)
 
 		roundCtx, roundCancel := context.WithCancel(taskCtx)
 		cancelPending = roundCancel
-		outcomeCh := make(chan probeOutcome, len(targets)*3+4)
+		outcomeCh := make(chan probeOutcome, len(targets)*(3+2*len(cards))+4)
 		var wg sync.WaitGroup
 		usedBySlotAcc := make(map[string]map[string]struct{})
-		remaining := 0
+		remaining, pendingReleases := 0, 0
+		// 退卡不能阻塞首胜取消或其他出口的回执。所有释放结束后才保存任务终态。
+		reap := func(card *AllocateResult, kind, reason string) {
+			pendingReleases++
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ok, err := releaseAllocated(card)
+				outcomeCh <- probeOutcome{released: &releaseOutcome{card: card, kind: kind, reason: reason, verified: ok, localErr: err}}
+			}()
+		}
 		launchTarget := func(target DispatchTarget) {
 			remaining++
 			probedAccounts[target.Account.id] = true
@@ -276,6 +317,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 				allocReq := AllocateRequest{
+					ConcurrentCLI:  tg.Account.nativeCLI && byAccount[tg.Account.id] > 1 && !req.ZeroCUT4,
 					ZeroCUT4:       req.ZeroCUT4,
 					IsDirect:       req.ZeroCUT4,
 					AccountID:      tg.Account.id,
@@ -306,32 +348,55 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					allocReq.CandidateID = tg.Candidate.NodeID
 					allocReq.DialContext = dial
 				}
+				if err := roundCtx.Err(); err != nil {
+					outcomeCh <- probeOutcome{target: tg, err: err, step: &AllocationAttempt{Outcome: "skipped", Accelerator: cards[0], Position: 1, Total: len(cards), Remaining: cards[1:], Detail: "已有其他出口完成或本轮已取消"}}
+					outcomeCh <- probeOutcome{target: tg, err: err, reportedAttempts: true}
+					return
+				}
+				outcomeCh <- probeOutcome{entered: true}
 				res, err := s.allocator.Allocate(roundCtx, allocReq)
-				outcomeCh <- probeOutcome{target: tg, res: res, err: err, reportedAttempts: reportedAttempts, allCardsNoCapacity: capacityReceipts == len(cards)}
+				out := probeOutcome{target: tg, res: res, err: err, invoked: true, reportedAttempts: reportedAttempts, allCardsNoCapacity: capacityReceipts == len(cards)}
+				owned := err == nil && res != nil && res.AccountID == tg.Account.id && strings.TrimSpace(res.ColabEndpoint) != ""
+				if owned {
+					out.rejection = allocationRejection(priorities, req.MinVRAMGB, res)
+				}
+				// 回执先入队，随后直接取消。即使主循环正在发布日志或更新冷却，也不能再派新申请。
+				outcomeCh <- out
+				if owned && out.rejection == "" {
+					roundCancel()
+				}
 			}(target)
 		}
 
-		launchNextCLIRegion := func(accountID string) {
-			pending := queued[accountID]
-			if len(pending) == 0 || roundCtx.Err() != nil || cleanupWarning != "" || failureReason != "" {
-				return
-			}
-			queued[accountID] = pending[1:]
-			launchTarget(pending[0])
-		}
-		for _, tg := range initial {
+		for _, tg := range targets {
 			launchTarget(tg)
 		}
 
-		var qualified []winnerEntry
 		roundNoCapacity := make(map[string]bool) // 账号 -> 本轮是否全部为 503
 		roundAlias := make(map[string]string)
 		type allocationKey struct{ accountID, endpoint string }
 		acknowledged := make(map[allocationKey]bool)
 		roundCancelled := false
 
-		for remaining > 0 {
+		for remaining > 0 || pendingReleases > 0 {
 			out := <-outcomeCh
+			if out.released != nil {
+				pendingReleases--
+				reportRelease(*out.released)
+				continue
+			}
+			if out.entered || out.invoked {
+				if out.entered {
+					inFlight++
+					peak = max(peak, inFlight)
+				} else {
+					inFlight--
+				}
+				emitFinal("concurrency", "", "", "", "", attempt)
+				if out.entered {
+					continue
+				}
+			}
 			if out.step != nil {
 				logAllocationAttempt(emitFinal, out.target, attempt, *out.step)
 				continue
@@ -378,7 +443,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				if errors.Is(out.err, context.Canceled) {
 					if roundCancelled || taskCtx.Err() != nil {
-						cancelledPeers++
 						continue
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」探测被提前中断：%s",
@@ -388,7 +452,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				if errors.Is(out.err, context.DeadlineExceeded) {
 					if roundCancelled || taskCtx.Err() != nil {
-						cancelledPeers++
 						continue
 					}
 					if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
@@ -438,16 +501,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」本轮连接失败（%s）：%s",
 						regionLabel, out.target.Candidate.NodeName, tripNote, FormatProbeErrorCN("代理出口："+proxyErr.Error())),
 						out.target.Account.id, "", regionLabel, attempt)
-					launchNextCLIRegion(out.target.Account.id)
 					continue
 				}
 				if !out.reportedAttempts || !isNoCapacityErr(out.err) {
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
 						out.target.Account.alias, FormatProbeErrorCN(out.err.Error())),
 						out.target.Account.id, "", regionLabel, attempt)
-				}
-				if isNoCapacityErr(out.err) {
-					launchNextCLIRegion(out.target.Account.id)
 				}
 				continue
 			}
@@ -470,66 +529,41 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				out.res.AllocatedRegion = regionLabel
 			}
 			if taskCtx.Err() != nil {
-				if releaseAllocated(out.target.Account.id, out.res) {
-					emitFinal("cancelled_runtime_released", "已确认释放取消时刚创建的运行时。", out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
-				}
+				reap(out.res, "cancelled_runtime_released", "已确认释放取消时刚创建的运行时。")
 				continue
 			}
 
-			if reason := allocationRejection(priorities, req.MinVRAMGB, out.res); reason != "" {
+			if reason := out.rejection; reason != "" {
 				downgradeRejects++
-				if !releaseAllocated(out.target.Account.id, out.res) {
-					continue
-				}
 				if req.ZeroCUT4 || strings.TrimSpace(out.res.GPUType) == "" || (out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0) {
 					untilSuccess = false
 					req.MaxAttempts = attempt
 					failureReason = reason + "，本次实例已确认释放。请检查云端运行时连接后重试。"
 				}
-				emit("downgrade_rejected",
-					fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason),
-					out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
-				launchNextCLIRegion(out.target.Account.id)
+				reap(out.res, "downgrade_rejected", fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason))
 				continue
 			}
 
 			if roundCancelled {
-				if !releaseAllocated(out.target.Account.id, out.res) {
-					continue
-				}
-				releasedDuplicates++
-				emit("duplicate_released",
-					fmt.Sprintf("取消边界捕获账号「%s」多余显卡 %s，已自动二次复核释放防双扣费",
-						out.target.Account.alias, out.res.GPUType),
-					out.target.Account.id, out.res.ColabEndpoint, out.res.AllocatedRegion, attempt)
+				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」多余的 %s 已自动释放并复核", out.target.Account.alias, out.res.GPUType))
 				continue
 			}
 
-			qualified = append(qualified, winnerEntry{account: out.target.Account, res: out.res})
+			winner = &winnerEntry{account: out.target.Account, res: out.res}
+			// 其余在途出口均收到取消信号，其中也包括随后返回成功、需要补释的出口。
+			cancelledPeers = inFlight
 			roundCancelled = true
 			roundCancel()
+			if remaining > 0 {
+				emitFinal("winner_pending", "已抢到达标显卡，已取消其他申请，正在核对在途回执。", winner.account.id, "", regionLabel, attempt)
+			}
 		}
 
 		wg.Wait()
 		roundCancel()
 		cancelPending = nil
 
-		// 已交给分配器的出口由各自的观察回调报告；只有仍在队列的出口可确认为从未启动。
-		for _, account := range eligible {
-			for _, target := range queued[account.id] {
-				reason := "上一出口未满足继续派发的条件，本轮未启动此出口"
-				switch {
-				case len(qualified) > 0:
-					reason = "已有符合条件的显卡，本轮未启动此出口"
-				case cleanupWarning != "":
-					reason = "云端申请或释放仍待核对，本轮未启动此出口"
-				case taskCtx.Err() != nil:
-					reason = "任务已停止，本轮未启动此出口"
-				}
-				logSkippedCards(emitFinal, target, attempt, cards, 1, len(cards), reason)
-			}
-		}
-		if len(qualified) > 0 && multiRegionActive {
+		if winner != nil && multiRegionActive {
 			logUnscheduledWinnerExits(emitFinal, attempt, eligible, slots, targets, cards, regionCodes)
 		}
 
@@ -549,23 +583,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 		}
 
-		if len(qualified) > 0 {
-			sort.Slice(qualified, func(i, j int) bool {
-				return rankAllocation(qualified[i].res, priorities) < rankAllocation(qualified[j].res, priorities)
-			})
-			chosen := qualified[0]
-			winner = &chosen
-			for _, dup := range qualified[1:] {
-				if !releaseAllocated(dup.account.id, dup.res) {
-					continue
-				}
-				releasedDuplicates++
-				emit("duplicate_released",
-					fmt.Sprintf("同轮并发多余显卡 %s 已自动释放，保留最优显卡 %s", dup.res.GPUType, chosen.res.GPUType),
-					dup.account.id, dup.res.ColabEndpoint, dup.res.AllocatedRegion, attempt)
-			}
+		if winner != nil {
 			if cancelledPeers > 0 {
-				emit("peer_cancelled", fmt.Sprintf("已有达标显卡胜出，已立刻取消 %d 个在途并发探测协程", cancelledPeers), "", "", "", attempt)
+				emit("peer_cancelled", fmt.Sprintf("首张达标显卡胜出时，已向其余 %d 路在途申请发出取消信号", cancelledPeers), "", "", "", attempt)
 			}
 			finalStatus = "succeeded"
 			break
@@ -596,7 +616,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				finalStatus = "cancelled"
 			}
 			message := "显卡未入池，已释放云端运行时。" + FormatProbeErrorCN(saveErr.Error())
-			if !releaseAllocated(winner.account.id, winner.res) {
+			ok, localErr := releaseAllocated(winner.res)
+			reportRelease(releaseOutcome{card: winner.res, verified: ok, localErr: localErr})
+			if !ok {
 				message = cleanupWarning
 			}
 			emitFinal("task_"+finalStatus, message, winner.account.id, winner.res.ColabEndpoint, winner.res.AllocatedRegion, attempt)

@@ -72,6 +72,9 @@ func runAppCLIFixture(args []string) int {
 			n = len(strings.Split(sessions, "\n"))
 			rate = 1.96
 		}
+		if _, err := os.Stat(filepath.Join(dir, "fixture-usage-lag")); err == nil {
+			n++
+		}
 		fmt.Printf("Current balance: 88.5 compute units\nUsage rate: %.2f/hr\nActive assignments: %d\n", rate, n)
 		return 0
 	case "sessions":
@@ -87,6 +90,8 @@ func runAppCLIFixture(args []string) int {
 		}
 		modeBytes, _ := os.ReadFile(filepath.Join(dir, "fixture-new-mode"))
 		switch strings.TrimSpace(string(modeBytes)) {
+		case "parallel-round":
+			return runRacerCLINewFixture(dir, args[4], args[6])
 		case "empty-g4":
 			if args[6] == "G4" {
 				fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating G4. capacity temporarily unavailable.")
@@ -115,10 +120,16 @@ func runAppCLIFixture(args []string) int {
 		if len(args) != 5 || args[3] != "-s" {
 			return 2
 		}
+		if _, err := os.Stat(filepath.Join(dir, "fixture-still-active")); err == nil {
+			return 0
+		}
+		// 官方 0.8.1 优先匹配本地名称，仅当没有同名会话时才按云端端点释放。
+		byName := strings.Contains("\n"+sessions, "\n["+args[4]+"] ")
 		var keep []string
 		for _, line := range strings.Split(sessions, "\n") {
 			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "["+args[4]+"]") {
+			if trimmed == "" || strings.HasPrefix(trimmed, "["+args[4]+"]") ||
+				(!byName && strings.Contains(trimmed, "] "+args[4]+" |")) {
 				continue
 			}
 			keep = append(keep, trimmed)
@@ -130,7 +141,8 @@ func runAppCLIFixture(args []string) int {
 	}
 }
 
-func TestR1CLIRuntimeFullCoverageCacheAndEviction(t *testing.T) {
+func cliRuntimeFixture(t *testing.T) (*Application, string) {
+	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
 	binPath, err := os.Executable()
@@ -176,7 +188,12 @@ func TestR1CLIRuntimeFullCoverageCacheAndEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("注册原生环境失败: %v", err)
 	}
+	return application, profileDir
+}
 
+func TestR1CLIRuntimeFullCoverageCacheAndEviction(t *testing.T) {
+	ctx := t.Context()
+	application, profileDir := cliRuntimeFixture(t)
 	bridge := newColabRuntimeBridge(application.Store, application.Vault, application.Accounts, application.Tunnels)
 	application.Accounts.SetOnAccountMutated(bridge.EvictAccountCLICache)
 

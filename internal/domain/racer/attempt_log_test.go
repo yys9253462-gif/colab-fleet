@@ -9,14 +9,22 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-func TestNextExitReportsActualAttemptsAfterFirstExitExhausted(t *testing.T) {
+func TestParallelExitsReportIndependentAttempts(t *testing.T) {
 	regions := &fakeMultiRegionProvider{slots: []RegionExitSlot{
 		{RegionCode: "SG", Candidates: []RegionCandidate{{NodeID: "sg"}}},
 		{RegionCode: "KR", Candidates: []RegionCandidate{{NodeID: "kr"}}},
 	}}
-	var visited []string
+	sgExhausted := make(chan struct{})
 	alloc := &scriptedAllocator{fn: func(_ context.Context, req AllocateRequest) (*AllocateResult, error) {
-		visited = append(visited, req.RegionCode)
+		if req.RegionCode == "SG" {
+			defer close(sgExhausted)
+		} else {
+			select {
+			case <-sgExhausted:
+			case <-time.After(3 * time.Second):
+				return nil, context.DeadlineExceeded
+			}
+		}
 		cards := []string{"G4", "L4", "T4"}
 		for i, card := range cards {
 			step := AllocationAttempt{Accelerator: card, Position: i + 1, Total: len(cards), Outcome: "started"}
@@ -38,8 +46,8 @@ func TestNextExitReportsActualAttemptsAfterFirstExitExhausted(t *testing.T) {
 	registerTestCLIAccount(t, env, "acc-r1")
 	off := false
 	task, err := env.svc.StartTask(t.Context(), StartRacerRequest{AccountIDs: []string{"acc-r1"}, RegionCodes: []string{"SG", "KR"}, IncludeDirectRegion: &off, MultiRegionEnabled: true, RegionProbeConcurrency: 2, GPUPriority: []string{"G4", "L4", "T4"}, MaxAttempts: 1, ExecuteSync: true}, "test")
-	if err != nil || strings.Join(visited, ",") != "SG,KR" || task.Status != "succeeded" {
-		t.Fatalf("出口 %v，任务 %s：%v", visited, task.Status, err)
+	if err != nil || task.Status != "succeeded" {
+		t.Fatalf("任务 %s：%v", task.Status, err)
 	}
 	var count [4]int
 	for _, e := range task.Logs {
@@ -166,7 +174,7 @@ func TestAttemptLogsExplainFallbackAndUnstartedExit(t *testing.T) {
 	registerTestCLIAccount(t, env, "acc-r1")
 	off := false
 	task, err := env.svc.StartTask(t.Context(), StartRacerRequest{Name: "逐卡日志验收", AccountIDs: []string{"acc-r1"},
-		RegionCodes: []string{"SG", "KR"}, IncludeDirectRegion: &off, MultiRegionEnabled: true, RegionProbeConcurrency: 2,
+		RegionCodes: []string{"SG", "KR"}, IncludeDirectRegion: &off, MultiRegionEnabled: true, RegionProbeConcurrency: 1,
 		GPUPriority: []string{"G4", "L4", "T4"}, MaxAttempts: 1, ExecuteSync: true}, "test")
 	if err != nil || task.Status != "succeeded" {
 		t.Fatalf("任务 %s：%v", task.Status, err)

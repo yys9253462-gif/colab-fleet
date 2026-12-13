@@ -18,6 +18,8 @@ const props = defineProps<{
   runningCount?: number;
   /** 当前活跃任务摘要（如目标卡型与通道） */
   activeSummary?: string;
+  inFlight?: number;
+  peakConcurrency?: number;
   queued?: boolean;
   /** 最近一条活跃任务的创建时间（用于实时计时） */
   activeStartedAt?: string;
@@ -28,7 +30,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  (e: "task-event", entry: RacerLogEntry): void;
+  (e: "task-event", entry: Partial<RacerLogEntry>): void;
   (e: "stream-ready"): void;
   (e: "clear-events"): void;
   (e: "show-all"): void;
@@ -104,6 +106,7 @@ function sortLinesStable(list: DisplayLogLine[]): void {
 }
 
 function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType = "info"): DisplayLogLine | undefined {
+  if (entry.type === "concurrency") return;
   const msg = typeof entry.message === "string" ? entry.message.trim() : "";
   if (!msg) return;
   const seq = typeof entry.seq === "number" ? entry.seq : 0;
@@ -154,25 +157,15 @@ const stream = useEventStream<Partial<RacerLogEntry>>({
     if (!data || typeof data !== "object") return;
     if (env.event === "ready") emit("stream-ready");
     pushLine(data, env.event === "ready" ? "stream_ready" : "probe");
-    if (env.event === "racer" && typeof data.message === "string") {
-      emit("task-event", {
-        seq: Number(data.seq || 0),
-        task_id: String(data.task_id || ""),
-        type: String(data.type || "probe"),
-        message: data.message,
-        account_id: data.account_id,
-        region: data.region,
-        node_id: data.node_id,
-        attempt: data.attempt,
-        timestamp: String(data.timestamp || "")
-      });
-    }
+    // 并发计数也可随普通事件到达，纯状态事件没有正文。
+    if (env.event === "racer") emit("task-event", data);
   }
 });
 
 const scopedLines = computed(() => {
   const lines = new Map<string, DisplayLogLine>();
   for (const [index, entry] of (props.seedLogs ?? []).entries()) {
+    if (props.taskId && entry.task_id && entry.task_id !== props.taskId) continue;
     const line = toLine(entry, index);
     if (line) lines.set(line.uid, line);
   }
@@ -439,7 +432,12 @@ watch(
     </div>
 
     <div v-if="(runningCount ?? 0) > 0" class="terminal-progress">
-      <span><Activity aria-hidden="true" />{{ queued ? "任务排队中" : "正在持续向谷歌机房发起探测" }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
+      <span class="terminal-target"><Activity aria-hidden="true" />{{ queued ? "任务排队中" : "竞速中" }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
+      <span class="terminal-meter num-tabular"
+        title="当前并发是该任务此刻在途的申请数，峰值是该任务同时在途的最高申请数">
+        <strong>{{ inFlight == null ? "当前并发待更新" : `当前并发 ${inFlight} 路` }}</strong>
+        <span v-if="peakConcurrency != null">峰值 {{ peakConcurrency }} 路</span>
+      </span>
       <span v-if="elapsedText" class="num-tabular"><Timer aria-hidden="true" />已持续 {{ elapsedText }}</span>
     </div>
   </div>

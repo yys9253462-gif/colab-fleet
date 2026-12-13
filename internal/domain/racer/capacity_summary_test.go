@@ -3,6 +3,7 @@ package racer
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
@@ -27,9 +28,12 @@ func TestCapacitySummariesRespectObservedAllocationReceipts(t *testing.T) {
 				{RegionCode: "SG", Candidates: []RegionCandidate{{NodeID: "sg"}}},
 				{RegionCode: "KR", Candidates: []RegionCandidate{{NodeID: "kr"}}},
 			}}
+			var mu sync.Mutex
 			var visited []string
 			alloc := &scriptedAllocator{fn: func(_ context.Context, req AllocateRequest) (*AllocateResult, error) {
+				mu.Lock()
 				visited = append(visited, req.RegionCode)
+				mu.Unlock()
 				if !tc.legacy {
 					for i, card := range req.GPUPriority {
 						step := AllocationAttempt{Accelerator: card, Position: i + 1, Total: 2, Outcome: "started"}
@@ -54,8 +58,14 @@ func TestCapacitySummariesRespectObservedAllocationReceipts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Join(visited, ","); got != "SG,KR,SG,KR,SG,KR" {
-				t.Fatalf("调度出口发生变化：%s", got)
+			if len(visited) != 6 {
+				t.Fatalf("调度次数发生变化：%v", visited)
+			}
+			for i := 0; i < 6; i += 2 {
+				pair := strings.Join(visited[i:i+2], ",")
+				if pair != "SG,KR" && pair != "KR,SG" {
+					t.Fatalf("第 %d 轮应各尝试两个地区一次：%s", 1+i/2, pair)
+				}
 			}
 			var summary, hints, preflight, capacity int
 			for _, log := range task.Logs {

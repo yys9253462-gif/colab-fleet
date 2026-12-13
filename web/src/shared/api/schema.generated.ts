@@ -1056,6 +1056,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pool/nodes/{id}/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 核对单张云卡，仅清理已确认消失的本地记录，不发起停机 */
+        post: operations["post-pool-node-reconcile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/pool/nodes/{id}/start": {
         parameters: {
             query?: never;
@@ -4827,10 +4844,20 @@ export interface components {
              * @description 当前轮次
              */
             attempt?: number;
+            /**
+             * Format: int64
+             * @description 当前在途显卡申请路数，包含等待分配回执的出口
+             */
+            in_flight?: number;
             /** @description 中文过程说明 */
             message: string;
             /** @description 关联节点编号 */
             node_id?: string;
+            /**
+             * Format: int64
+             * @description 任务实际最高并行申请路数
+             */
+            peak_concurrency?: number;
             /** @description 所属探测区域 */
             region?: string;
             /**
@@ -4861,6 +4888,11 @@ export interface components {
             cli_backoff_mode: string;
             /**
              * Format: int64
+             * @description 并发快照对应的最新事件序号
+             */
+            concurrency_seq?: number;
+            /**
+             * Format: int64
              * @description 限流冷却跳过次数
              */
             cooldown_skips: number;
@@ -4877,6 +4909,11 @@ export interface components {
             gpu_priority: string[] | null;
             /** @description 任务编号 */
             id: string;
+            /**
+             * Format: int64
+             * @description 当前在途显卡申请路数，旧任务未记录时省略
+             */
+            in_flight?: number;
             /** @description 并发槽位富余时是否补充本机直连 */
             include_direct_region?: boolean;
             /**
@@ -4900,6 +4937,11 @@ export interface components {
             mode: string;
             /** @description 任务名称 */
             name: string;
+            /**
+             * Format: int64
+             * @description 任务实际最高并行申请路数
+             */
+            peak_concurrency?: number;
             /** @description 参与多区域竞速的国家代码列表 */
             region_codes: string[] | null;
             /**
@@ -5148,6 +5190,14 @@ export interface components {
             workflow_json?: {
                 [key: string]: unknown;
             };
+        };
+        ReconcileNodeResult: {
+            /** @description 本次核对结果 */
+            message: string;
+            /** @description 云端仍列有该实例 */
+            online: boolean;
+            /** @description 已清理本地记录 */
+            removed: boolean;
         };
         RecordsOutputBody: {
             /** @description 算力账单流水明细 */
@@ -8712,6 +8762,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KeepAliveToggleResult"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "post-pool-node-reconcile": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 算力节点编号 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReconcileNodeResult"];
                 };
             };
             /** @description Error */

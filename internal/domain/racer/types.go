@@ -97,6 +97,7 @@ type MultiSlotRegionProvider interface {
 // AllocateRequest 为单路抢卡探测参数。
 type AllocateRequest struct {
 	ZeroCUT4       bool
+	ConcurrentCLI  bool // 同一原生账号本轮有多路实际出口，共用安全的并行申请路径
 	AccountID      string
 	AccountAlias   string
 	AccountTier    string
@@ -193,15 +194,17 @@ func (e *ProxyRouteError) Error() string {
 
 // RacerLogEntry 描述单条结构化抢卡过程事件（落库并通过 SSE 推送）。
 type RacerLogEntry struct {
-	Seq       int64  `json:"seq" doc:"单调递增事件序号"`
-	Type      string `json:"type" doc:"事件类型"`
-	TaskID    string `json:"task_id" doc:"所属抢卡任务编号"`
-	AccountID string `json:"account_id,omitempty" doc:"关联账号编号"`
-	NodeID    string `json:"node_id,omitempty" doc:"关联节点编号"`
-	Region    string `json:"region,omitempty" doc:"所属探测区域"`
-	Attempt   int    `json:"attempt,omitempty" doc:"当前轮次"`
-	Message   string `json:"message" doc:"中文过程说明"`
-	Timestamp string `json:"timestamp" doc:"发生时间（UTC ISO8601）"`
+	InFlight        *int   `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，包含等待分配回执的出口"`
+	PeakConcurrency int    `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`
+	Seq             int64  `json:"seq" doc:"单调递增事件序号"`
+	Type            string `json:"type" doc:"事件类型"`
+	TaskID          string `json:"task_id" doc:"所属抢卡任务编号"`
+	AccountID       string `json:"account_id,omitempty" doc:"关联账号编号"`
+	NodeID          string `json:"node_id,omitempty" doc:"关联节点编号"`
+	Region          string `json:"region,omitempty" doc:"所属探测区域"`
+	Attempt         int    `json:"attempt,omitempty" doc:"当前轮次"`
+	Message         string `json:"message" doc:"中文过程说明"`
+	Timestamp       string `json:"timestamp" doc:"发生时间（UTC ISO8601）"`
 }
 
 // StartRacerRequest 发起多账号多区域并发抢卡任务请求。
@@ -255,7 +258,10 @@ type ClearRacerHistoryResult struct {
 
 // RacerTaskOut 抢卡任务状态与过程明细输出。
 type RacerTaskOut struct {
-	ZeroCUT4                bool `json:"zero_cu_t4,omitempty" doc:"是否为 0 CU 标准 T4 单次申请"`
+	InFlight                *int  `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，旧任务未记录时省略"`
+	PeakConcurrency         int   `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`
+	ConcurrencySeq          int64 `json:"concurrency_seq,omitempty" doc:"并发快照对应的最新事件序号"`
+	ZeroCUT4                bool  `json:"zero_cu_t4,omitempty" doc:"是否为 0 CU 标准 T4 单次申请"`
 	autoKeepAlive           bool
 	keepAliveIntervalSec    int
 	ID                      string          `json:"id" doc:"任务编号"`

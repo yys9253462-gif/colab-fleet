@@ -177,6 +177,8 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 		var officialRate float64
 		if req.ZeroCUT4 {
 			session, officialRate, err = cli.AllocateZeroCUT4(ctx, name, registeredEmail, &attempt.receipt)
+		} else if req.ConcurrentCLI {
+			session, err = cli.AllocateConcurrentWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
 		} else {
 			session, err = cli.AllocateViaProxyWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
 		}
@@ -251,6 +253,23 @@ func findCLIRuntime(ctx context.Context, cli *colab.CLIProfile, endpoint string)
 		return nil, errors.New("官方 CLI 返回的两次实例清单不同，请稍后复核")
 	}
 	return nil, nil
+}
+
+func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.CLIProfile, req pool.ReleaseRuntimeRequest) (bool, error) {
+	// 只允许释放显卡池中同一账号实际纳管的端点，不接受外部传入的任意实例。
+	var email string
+	err := b.store.Reader().QueryRowContext(ctx, `SELECT a.email FROM pool_nodes n
+		JOIN accounts a ON a.id=n.account_id
+		WHERE n.id=? AND n.account_id=? AND n.mode='live' AND n.source_type='colab'
+		AND n.colab_endpoint=? AND COALESCE(n.cli_session_name,'')=''`,
+		req.NodeID, req.AccountID, req.ColabEndpoint).Scan(&email)
+	if err != nil {
+		return false, fmt.Errorf("%w: 无法核对显卡所属账号与端点，请先同步账号", pool.ErrStopNotVerified)
+	}
+	if err := cli.StopAdopted(ctx, req.ColabEndpoint, email); err != nil {
+		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, err)
+	}
+	return true, nil
 }
 
 func releaseCLI(ctx context.Context, cli *colab.CLIProfile, req pool.ReleaseRuntimeRequest) (bool, error) {

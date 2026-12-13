@@ -163,6 +163,10 @@ function taskRounds(task: RacerTaskOut): number {
             <Layers aria-hidden="true" />{{ task.gpu_priority.join(" → ") }}
           </span>
           <span v-if="taskRounds(task) > 0" class="num-tabular">已测 {{ taskRounds(task) }} 轮</span>
+          <span v-if="isActiveRacerTask(task) && task.in_flight != null" class="num-tabular">
+            当前并发 {{ task.in_flight }} 路
+          </span>
+          <span v-if="task.peak_concurrency != null" class="num-tabular">峰值 {{ task.peak_concurrency }} 路</span>
           <span v-if="winDurations.get(task.id)" class="duration num-tabular"
             :title="`任务开始 ${formatDateTime(task.created_at)} · 抢卡胜出 ${formatDateTime(task.finished_at)}`">
             <Timer aria-hidden="true" /> 总耗时 {{ winDurations.get(task.id) }}

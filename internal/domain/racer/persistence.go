@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/accounts"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -85,6 +86,11 @@ func (s *Service) persistWinnerNode(
 			}
 			if affected == 0 {
 				return context.Canceled
+			}
+			if mode == string(core.ModeLive) {
+				if err := pool.RecalculateAccountBurnRateInTx(ctx, tx, w.account.id, mode, nowISO); err != nil {
+					return err
+				}
 			}
 			return tx.Commit()
 		}
@@ -239,6 +245,9 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	_ = json.Unmarshal([]byte(gpuJSON), &t.GPUPriority)
 	_ = json.Unmarshal([]byte(regJSON), &t.RegionCodes)
 	_ = json.Unmarshal([]byte(logsJSON), &t.Logs)
+	if len(t.Logs) > 0 {
+		t.applyConcurrency(t.Logs[len(t.Logs)-1])
+	}
 	if t.AccountIDs == nil {
 		t.AccountIDs = []string{}
 	}

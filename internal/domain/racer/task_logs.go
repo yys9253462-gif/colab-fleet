@@ -23,6 +23,31 @@ type RacerTaskLogs struct {
 type activeTaskLog struct {
 	mode    string
 	entries []RacerLogEntry
+	latest  RacerLogEntry
+}
+
+func (t *RacerTaskOut) applyConcurrency(ev RacerLogEntry) {
+	if ev.InFlight == nil || ev.Seq < t.ConcurrencySeq {
+		return
+	}
+	n := *ev.InFlight
+	if t.Status != "running" && t.Status != "pending" && t.Status != "queued" {
+		n = 0
+	}
+	t.InFlight = &n
+	t.PeakConcurrency = ev.PeakConcurrency
+	t.ConcurrencySeq = ev.Seq
+}
+
+// 调度中不为每次计数变化写库。刷新页面时从任务自身的最新事件补齐。
+func (s *Service) fillConcurrency(tasks []RacerTaskOut) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i := range tasks {
+		if run := s.activeLogs[tasks[i].ID]; run != nil && run.mode == tasks[i].Mode {
+			tasks[i].applyConcurrency(run.latest)
+		}
+	}
 }
 
 func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, error) {

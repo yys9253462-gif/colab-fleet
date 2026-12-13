@@ -40,6 +40,20 @@
   color: var(--nexus-text);
 }
 .gpu-meta strong { color: var(--node-color); }
+.reconcile-node {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  margin-inline-start: auto;
+  padding: .3rem .625rem;
+  border: 1px solid color-mix(in srgb, var(--node-color) 24%, transparent);
+  border-radius: var(--nexus-control-radius);
+  color: var(--node-color);
+  background: var(--nexus-surface);
+  font-weight: 600;
+}
+.reconcile-node:enabled:hover { background: color-mix(in srgb, var(--node-color) 8%, var(--nexus-surface)); }
+.reconcile-node:disabled { cursor: progress; opacity: .7; }
 .node-origin, .edit-node, .model-label, .gpu-model, .node-runtime > span {
   display: inline-flex;
   align-items: center;
@@ -188,6 +202,7 @@
   .node-balance :deep(dd) { font-size: 1.1em; }
 }
 @media (pointer: coarse) {
+  .reconcile-node { min-height: 2.75rem; }
   .edit-node { width: 2.75rem; height: 2.75rem; }
   .gpu-model { min-height: 2.75rem; }
 }

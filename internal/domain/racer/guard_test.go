@@ -121,9 +121,18 @@ func (f *inventoryFixture) ListRemoteEndpoints(_ context.Context, account string
 
 func TestRaceReleasesOnlyAcknowledgedOwnerAndEndpoint(t *testing.T) {
 	alloc := &inventoryFixture{}
+	secondStarted := make(chan struct{})
 	alloc.fn = func(ctx context.Context, req AllocateRequest) (*AllocateResult, error) {
 		if req.AccountID == "acc-r2" {
+			close(secondStarted)
 			<-ctx.Done() // Provider acknowledged a second T4 at the cancellation boundary.
+		} else {
+			// 保证第二个账号确实已经提交。首胜前尚未启动的出口不会产生待释放的卡。
+			select {
+			case <-secondStarted:
+			case <-time.After(3 * time.Second):
+				return nil, context.DeadlineExceeded
+			}
 		}
 		return &AllocateResult{
 			AccountID: req.AccountID, ColabEndpoint: "owned-t4", RuntimeID: "task-" + req.AccountID,
@@ -149,9 +158,17 @@ func TestRaceReleasesOnlyAcknowledgedOwnerAndEndpoint(t *testing.T) {
 }
 
 func TestRaceDuplicateHandleCannotStopWinner(t *testing.T) {
+	secondStarted := make(chan struct{})
 	alloc := &scriptedAllocator{fn: func(ctx context.Context, req AllocateRequest) (*AllocateResult, error) {
 		if req.RegionCode == "JP" {
+			close(secondStarted)
 			<-ctx.Done()
+		} else {
+			select {
+			case <-secondStarted:
+			case <-time.After(3 * time.Second):
+				return nil, context.DeadlineExceeded
+			}
 		}
 		return &AllocateResult{AccountID: req.AccountID, ColabEndpoint: "same-t4", RuntimeID: "winner", GPUType: "T4-16GB", Mode: "live", VerifiedVRAMGB: 16}, nil
 	}}

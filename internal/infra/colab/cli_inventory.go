@@ -144,20 +144,22 @@ func (p *CLIProfile) sessions(ctx context.Context) ([]CLIListedSession, error) {
 	return parseCLISessions(output)
 }
 
+// 只解码会话归属和硬件字段，CLI 独占管理会话文件的写入。
+func (p *CLIProfile) localSessionIndex() (map[string]CLIListedSession, error) {
+	raw, err := os.ReadFile(filepath.Join(p.home, "sessions.json"))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(raw) == 0) {
+		return nil, nil
+	}
+	var state map[string]CLIListedSession
+	if err != nil || json.Unmarshal(raw, &state) != nil {
+		return nil, errors.New("无法读取本地 CLI 会话清单")
+	}
+	return state, nil
+}
+
 // localSession 读取官方 CLI 本地会话状态文件中的指定会话（只读，不发起网络请求）。
 func (p *CLIProfile) localSession(name string) (*CLIListedSession, bool) {
-	raw, err := os.ReadFile(filepath.Join(p.home, "sessions.json"))
-	if err != nil || len(raw) == 0 {
-		return nil, false
-	}
-	var state map[string]struct {
-		Name        string `json:"name"`
-		Endpoint    string `json:"endpoint"`
-		Accelerator string `json:"accelerator"`
-	}
-	if json.Unmarshal(raw, &state) != nil {
-		return nil, false
-	}
+	state, _ := p.localSessionIndex()
 	entry, ok := state[name]
 	endpoint := strings.TrimSpace(entry.Endpoint)
 	if !ok || endpoint == "" || !cliEndpointValue.MatchString(endpoint) {

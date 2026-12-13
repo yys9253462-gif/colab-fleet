@@ -5953,6 +5953,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "in_flight": {
+            "description": "当前在途显卡申请路数，包含等待分配回执的出口",
+            "format": "int64",
+            "type": "integer"
+          },
           "message": {
             "description": "中文过程说明",
             "type": "string"
@@ -5960,6 +5965,11 @@
           "node_id": {
             "description": "关联节点编号",
             "type": "string"
+          },
+          "peak_concurrency": {
+            "description": "任务实际最高并行申请路数",
+            "format": "int64",
+            "type": "integer"
           },
           "region": {
             "description": "所属探测区域",
@@ -6033,6 +6043,11 @@
             "description": "退避模式",
             "type": "string"
           },
+          "concurrency_seq": {
+            "description": "并发快照对应的最新事件序号",
+            "format": "int64",
+            "type": "integer"
+          },
           "cooldown_skips": {
             "description": "限流冷却跳过次数",
             "format": "int64",
@@ -6064,6 +6079,11 @@
           "id": {
             "description": "任务编号",
             "type": "string"
+          },
+          "in_flight": {
+            "description": "当前在途显卡申请路数，旧任务未记录时省略",
+            "format": "int64",
+            "type": "integer"
           },
           "include_direct_region": {
             "description": "并发槽位富余时是否补充本机直连",
@@ -6101,6 +6121,11 @@
           "name": {
             "description": "任务名称",
             "type": "string"
+          },
+          "peak_concurrency": {
+            "description": "任务实际最高并行申请路数",
+            "format": "int64",
+            "type": "integer"
           },
           "region_codes": {
             "description": "参与多区域竞速的国家代码列表",
@@ -6757,6 +6782,29 @@
             "type": "object"
           }
         },
+        "type": "object"
+      },
+      "ReconcileNodeResult": {
+        "additionalProperties": false,
+        "properties": {
+          "message": {
+            "description": "本次核对结果",
+            "type": "string"
+          },
+          "online": {
+            "description": "云端仍列有该实例",
+            "type": "boolean"
+          },
+          "removed": {
+            "description": "已清理本地记录",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed",
+          "online",
+          "message"
+        ],
         "type": "object"
       },
       "RecordsOutputBody": {
@@ -13027,6 +13075,58 @@
           }
         },
         "summary": "切换节点自动保活开关与心跳周期",
+        "tags": [
+          "显卡池"
+        ]
+      }
+    },
+    "/api/pool/nodes/{id}/reconcile": {
+      "post": {
+        "operationId": "post-pool-node-reconcile",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "算力节点编号",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "算力节点编号",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReconcileNodeResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "核对单张云卡，仅清理已确认消失的本地记录，不发起停机",
         "tags": [
           "显卡池"
         ]

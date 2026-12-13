@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 显卡池节点列表（来源筛选、立即心跳、工作台直达、编辑名称备注、保活开关与停机结算）
 import { computed, ref } from "vue";
-import { Activity, ArrowUpRight, Boxes, CalendarClock, Clock3, Globe2, HardDrive, HeartPulse, Hourglass, Pencil, Play, PowerOff, Rocket, RotateCcw, Search, Server, Terminal, Trash2, X } from "lucide-vue-next";
+import { Activity, ArrowUpRight, Boxes, CalendarClock, Clock3, Globe2, HardDrive, HeartPulse, Hourglass, ListChecks, LoaderCircle, Pencil, Play, PowerOff, Rocket, RotateCcw, Search, Server, Terminal, Trash2, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import PoolTelemetry from "./PoolTelemetry.vue";
@@ -58,6 +58,7 @@ const props = withDefaults(
     accountMode?: string;
     updatingMeta?: boolean;
     clearingStopped: boolean;
+    reconcilingIds: ReadonlySet<string>;
     accountFilterId?: string | null;
     accountFilterLabel?: string;
   }>(),
@@ -84,6 +85,7 @@ const emit = defineEmits<{
   (e: "toggle-keep-alive", node: PoolNodeOut): void;
   (e: "request-start", node: PoolNodeOut): void;
   (e: "request-stop", node: PoolNodeOut): void;
+  (e: "reconcile", node: PoolNodeOut): void;
   (e: "request-reset", node: PoolNodeOut): void;
   (e: "request-delete", node: PoolNodeOut): void;
   (e: "request-clear-stopped", ids: string[]): void;
@@ -290,6 +292,19 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
             </span>
             <strong v-if="node.gpu_type && !node.name.toLowerCase().includes(node.gpu_type.toLowerCase())">{{ node.gpu_type }}</strong>
             <span>{{ formatNodeMetaLine(node) }}</span>
+            <button
+              v-if="node.source_type === 'colab' && (node.status !== 'stopped' || needsReleaseCheck(node))"
+              type="button"
+              class="reconcile-node"
+              :disabled="reconcilingIds.has(node.id)"
+              :aria-busy="reconcilingIds.has(node.id)"
+              :title="node.mode === 'simulation' ? '仅清理已停止的演练记录' : '核对这张显卡的云端状态，只清理确认已离线的记录，不会停卡'"
+              @click="emit('reconcile', node)"
+            >
+              <LoaderCircle v-if="reconcilingIds.has(node.id)" class="motion-safe:animate-spin" aria-hidden="true" />
+              <ListChecks v-else aria-hidden="true" />
+              {{ reconcilingIds.has(node.id) ? "正在核对…" : "核对并清理" }}
+            </button>
           </div>
           <button type="button" class="edit-node" title="编辑节点名称与备注"
             aria-label="编辑节点名称与备注" @click="editingNode = node">
@@ -320,7 +335,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
             :observed-at="deploymentsObservedAt" :receiving="isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
         </div>
         <div v-else-if="needsReleaseCheck(node)" class="node-warning">
-          云端尚未确认释放，仍可能产生费用。请核对状态或重试释放。
+          云端尚未确认释放，仍可能产生费用。「核对并清理」只移除已确认离线的记录，不会停卡。
         </div>
         <div v-else-if="node.status === 'orphan'" class="node-warning">
           发现未纳管的云端会话，请核对是否仍在使用。
@@ -429,6 +444,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
             v-if="node.status !== 'stopped' || needsReleaseCheck(node)"
             type="button"
             class="stop-action"
+            :disabled="reconcilingIds.has(node.id)"
             @click="emit('request-stop', node)"
           >
             <PowerOff class="h-3 w-3" />
