@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -82,6 +86,62 @@ func etagMatchesIfNoneMatch(headerVal, currentETag string) bool {
 
 func deriveOrigin(host, proto string) string {
 	return core.ResolveOriginFromHeaders(host, proto)
+}
+
+// DeploymentOriginInput 保留原有请求头契约，使用连接信息判断部署的对外地址。
+type DeploymentOriginInput struct {
+	Host           string `header:"Host"`
+	ForwardedProto string `header:"X-Forwarded-Proto"`
+	peer           string
+	tls            bool
+}
+
+func (in *DeploymentOriginInput) Resolve(ctx huma.Context) []error {
+	// net/http 将主机和端口放在 Request.Host，普通 Header 中通常没有 Host。
+	in.Host = ctx.Host()
+	in.tls = ctx.TLS() != nil
+	in.peer = ctx.RemoteAddr()
+	if ip, _, err := net.SplitHostPort(in.peer); err == nil {
+		in.peer = ip
+	}
+	return nil
+}
+
+// 接口地址也用于生成命令行示例，只允许主机名、IP 及可选的数字端口。
+var gatewayHostname = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
+func validGatewayHost(host string) bool {
+	name := host
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return false
+		}
+		name = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		name = host[1 : len(host)-1]
+	}
+	if strings.HasPrefix(host, "[") {
+		ip, err := netip.ParseAddr(name)
+		return err == nil && ip.Is6() && ip.Zone() == ""
+	}
+	return gatewayHostname.MatchString(name)
+}
+
+func (in *DeploymentOriginInput) origin(settings core.Settings) string {
+	if explicit := strings.TrimRight(strings.TrimSpace(settings.PublicBaseURL), "/"); explicit != "" {
+		return explicit
+	}
+	if !validGatewayHost(in.Host) {
+		return ""
+	}
+	proto := "http"
+	if in.tls {
+		proto = "https"
+	} else if settings.TrustProxyHeaders && settings.IsTrustedProxyAddr(in.peer) {
+		proto = in.ForwardedProto
+	}
+	return deriveOrigin(in.Host, proto)
 }
 
 // RegisterRoutes 向 Huma 注册全部模型配方、显存预检、部署、热调、原地重建与遥测接口。
@@ -360,10 +420,9 @@ func registerRecipeCatalogRoutes(api huma.API, svc *Service, authSvc *auth.Servi
 
 func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	type deployInput struct {
-		Authorization  string `header:"Authorization"`
-		Host           string `header:"Host"`
-		ForwardedProto string `header:"X-Forwarded-Proto"`
-		Body           RecipeDeployRequest
+		Authorization string `header:"Authorization"`
+		DeploymentOriginInput
+		Body RecipeDeployRequest
 	}
 	huma.Register(api, huma.Operation{
 		OperationID:   "post-recipes-deploy",
@@ -376,7 +435,7 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		res, err := svc.DeployRecipe(ctx, input.Body, deriveOrigin(input.Host, input.ForwardedProto), "admin")
+		res, err := svc.DeployRecipe(ctx, input.Body, input.origin(svc.settings), "admin")
 		if err != nil {
 			return nil, mapServiceError(err)
 		}
@@ -384,13 +443,12 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 	})
 
 	type listDepsInput struct {
-		Authorization  string `header:"Authorization"`
-		Host           string `header:"Host"`
-		ForwardedProto string `header:"X-Forwarded-Proto"`
-		Limit          int    `query:"limit" default:"50" minimum:"1" maximum:"200" doc:"返回条数上限（1~200，默认 50）"`
-		Offset         int    `query:"offset" default:"0" minimum:"0" maximum:"100000" doc:"分页起始偏移量（0~100000）"`
-		Status         string `query:"status" default:"" doc:"可选状态筛选（all/active/running/failed/stopped/ended 或精确活跃子状态）"`
-		AllModes       bool   `query:"all_modes" default:"false"`
+		Authorization string `header:"Authorization"`
+		DeploymentOriginInput
+		Limit    int    `query:"limit" default:"50" minimum:"1" maximum:"200" doc:"返回条数上限（1~200，默认 50）"`
+		Offset   int    `query:"offset" default:"0" minimum:"0" maximum:"100000" doc:"分页起始偏移量（0~100000）"`
+		Status   string `query:"status" default:"" doc:"可选状态筛选（all/active/running/failed/stopped/ended 或精确活跃子状态）"`
+		AllModes bool   `query:"all_modes" default:"false"`
 	}
 	type listDepsOutput struct {
 		Body DeploymentListResponse
@@ -410,7 +468,7 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 			Offset:   input.Offset,
 			Status:   input.Status,
 			AllModes: input.AllModes,
-		}, deriveOrigin(input.Host, input.ForwardedProto))
+		}, input.origin(svc.settings))
 		if err != nil {
 			return nil, mapServiceError(err)
 		}
@@ -516,11 +574,10 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 	})
 
 	type tuningInput struct {
-		Authorization  string `header:"Authorization"`
-		Host           string `header:"Host"`
-		ForwardedProto string `header:"X-Forwarded-Proto"`
-		DeploymentID   string `path:"deployment_id"`
-		Body           RuntimeTuningConfig
+		Authorization string `header:"Authorization"`
+		DeploymentOriginInput
+		DeploymentID string `path:"deployment_id"`
+		Body         RuntimeTuningConfig
 	}
 	huma.Register(api, huma.Operation{
 		OperationID: "patch-deployment-tuning",
@@ -534,7 +591,7 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		res, err := svc.UpdateDeploymentTuning(ctx, input.DeploymentID, input.Body, deriveOrigin(input.Host, input.ForwardedProto), "admin")
+		res, err := svc.UpdateDeploymentTuning(ctx, input.DeploymentID, input.Body, input.origin(svc.settings), "admin")
 		if err != nil {
 			return nil, mapServiceError(err)
 		}
@@ -542,11 +599,10 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 	})
 
 	type reconfigInput struct {
-		Authorization  string `header:"Authorization"`
-		Host           string `header:"Host"`
-		ForwardedProto string `header:"X-Forwarded-Proto"`
-		DeploymentID   string `path:"deployment_id"`
-		Body           DeploymentReconfigureRequest
+		Authorization string `header:"Authorization"`
+		DeploymentOriginInput
+		DeploymentID string `path:"deployment_id"`
+		Body         DeploymentReconfigureRequest
 	}
 	huma.Register(api, huma.Operation{
 		OperationID: "post-deployment-reconfigure",
@@ -560,7 +616,7 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		res, err := svc.ReconfigureDeployment(ctx, input.DeploymentID, input.Body, deriveOrigin(input.Host, input.ForwardedProto), "admin")
+		res, err := svc.ReconfigureDeployment(ctx, input.DeploymentID, input.Body, input.origin(svc.settings), "admin")
 		if err != nil {
 			return nil, mapServiceError(err)
 		}
@@ -568,11 +624,10 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 	})
 
 	type rotateKeyInput struct {
-		Authorization  string `header:"Authorization"`
-		Host           string `header:"Host"`
-		ForwardedProto string `header:"X-Forwarded-Proto"`
-		DeploymentID   string `path:"deployment_id"`
-		Body           struct {
+		Authorization string `header:"Authorization"`
+		DeploymentOriginInput
+		DeploymentID string `path:"deployment_id"`
+		Body         struct {
 			RevokePrevious *bool `json:"revoke_previous,omitempty" doc:"是否自动吊销旧专属密钥（默认 true）"`
 		}
 	}
@@ -590,7 +645,7 @@ func registerDeploymentRoutes(api huma.API, svc *Service, authSvc *auth.Service)
 		if input.Body.RevokePrevious != nil {
 			revoke = *input.Body.RevokePrevious
 		}
-		res, err := svc.RotateDeploymentKey(ctx, input.DeploymentID, revoke, deriveOrigin(input.Host, input.ForwardedProto), "admin")
+		res, err := svc.RotateDeploymentKey(ctx, input.DeploymentID, revoke, input.origin(svc.settings), "admin")
 		if err != nil {
 			return nil, mapServiceError(err)
 		}
