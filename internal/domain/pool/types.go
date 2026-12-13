@@ -59,6 +59,7 @@ type NodeOut struct {
 	SourceType               string   `json:"source_type" doc:"节点来源：colab 或 ssh"`
 	AccountID                *string  `json:"account_id,omitempty" doc:"关联谷歌账号编号"`
 	AccountAlias             string   `json:"account_alias,omitempty" doc:"关联账号别名"`
+	AccountMissing           bool     `json:"account_missing,omitempty" doc:"云端显卡关联账号是否已不存在，此时无法联动云端释放，仅可移除本地记录"`
 	GPUType                  string   `json:"gpu_type" doc:"显卡型号档位"`
 	VRAMTotalGB              float64  `json:"vram_total_gb" doc:"总显存（GB）"`
 	VRAMUsedGB               float64  `json:"vram_used_gb" doc:"已用显存（GB）"`

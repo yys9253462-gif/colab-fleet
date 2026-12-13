@@ -1031,7 +1031,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** 移除自有安全外壳节点或已停机历史节点记录 */
+        /** 移除自有安全外壳节点、已停机历史节点记录或显式强制移除本地云卡记录 */
         delete: operations["delete-pool-node"];
         options?: never;
         head?: never;
@@ -4498,6 +4498,8 @@ export interface components {
             account_alias?: string;
             /** @description 关联谷歌账号编号 */
             account_id?: string;
+            /** @description 云端显卡关联账号是否已不存在，此时无法联动云端释放，仅可移除本地记录 */
+            account_missing?: boolean;
             /** @description 多区域并发抢卡胜出区域 */
             allocated_region?: string;
             /** @description 是否可批量清除这张已确认停止的云端显卡记录 */
@@ -8664,7 +8666,10 @@ export interface operations {
     };
     "delete-pool-node": {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求） */
+                force?: boolean;
+            };
             header?: {
                 /** @description 管理员会话令牌（Bearer） */
                 Authorization?: string;
@@ -8777,7 +8782,10 @@ export interface operations {
     };
     "post-pool-node-reconcile": {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description 是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求） */
+                force?: boolean;
+            };
             header?: {
                 /** @description 管理员会话令牌（Bearer） */
                 Authorization?: string;

@@ -7,6 +7,7 @@ defineProps<{
   account?: AccountPoints;
   label?: string;
   linked: boolean;
+  accountMissing?: boolean;
   simulation: boolean;
 }>();
 
@@ -55,13 +56,14 @@ function formatRunway(account?: AccountPoints): string {
     </dl>
     <details class="group/points mt-2">
       <summary class="flex min-h-11 w-full cursor-pointer list-none flex-wrap items-center gap-x-1.5 rounded-md border-t border-nexus-border pt-1.5 text-nexus-secondary hover:text-nexus-accent sm:min-h-0 [&::-webkit-details-marker]:hidden">
-        <span class="min-w-0 break-all">{{ account?.alias || label ? `账号 ${account?.alias || label}` : linked ? "所属账号待核对" : "未关联账号" }}</span>
+        <span class="min-w-0 break-all">{{ account?.alias || label ? `账号 ${account?.alias || label}` : accountMissing ? "所属账号已删除" : linked ? "所属账号待核对" : "未关联账号" }}</span>
         <span v-if="account?.observedAt" class="shrink-0">· {{ formatShortTime(account.observedAt) }} 同步</span>
         <span v-else-if="simulation && account" class="shrink-0">· 演练账面</span>
         <ChevronDown aria-hidden="true" class="ml-auto h-3.5 w-3.5 shrink-0 group-open/points:rotate-180" />
       </summary>
       <p class="mt-1">
         <template v-if="simulation">演练模式显示本地账面余额。</template>
+        <template v-else-if="accountMissing">该云端显卡关联的账号已从本站移除，无法同步计算点或联动云端释放。</template>
         <template v-else-if="!account">核对节点关联的账号后，可查看计算点。</template>
         <template v-else-if="account.remaining == null">{{ account.remainingNote === "未公开" ? "上游未提供该账号的计算点余额。" : "账号完成首次余额同步后显示计算点。" }}</template>
         <template v-else>

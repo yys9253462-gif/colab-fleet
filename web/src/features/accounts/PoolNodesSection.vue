@@ -59,6 +59,7 @@ const props = withDefaults(
     updatingMeta?: boolean;
     clearingStopped: boolean;
     reconcilingIds: ReadonlySet<string>;
+    failedCloudNodeIds?: ReadonlySet<string>;
     accountFilterId?: string | null;
     accountFilterLabel?: string;
   }>(),
@@ -70,6 +71,7 @@ const props = withDefaults(
     deploymentsByNode: () => ({}),
     deploymentsObservedAt: 0,
     updatingMeta: false,
+    failedCloudNodeIds: () => new Set<string>(),
     accountFilterId: null,
     accountFilterLabel: ""
   }
@@ -88,6 +90,7 @@ const emit = defineEmits<{
   (e: "reconcile", node: PoolNodeOut): void;
   (e: "request-reset", node: PoolNodeOut): void;
   (e: "request-delete", node: PoolNodeOut): void;
+  (e: "request-force-delete", node: PoolNodeOut): void;
   (e: "request-clear-stopped", ids: string[]): void;
   (e: "clear-account-filter"): void;
   (e: "go-racer"): void;
@@ -133,13 +136,23 @@ function clearFilters() {
   if (props.accountFilterId) emit("clear-account-filter");
 }
 
+function isAccountMissing(node: PoolNodeOut): boolean {
+  return node.source_type === "colab" && Boolean(node.account_missing);
+}
+
+function canForceRemoveCloud(node: PoolNodeOut): boolean {
+  if (node.source_type !== "colab") return false;
+  if (node.status === "stopped" && !needsReleaseCheck(node)) return false;
+  return isAccountMissing(node) || node.status === "error" || node.status === "orphan" || needsReleaseCheck(node) || props.failedCloudNodeIds.has(node.id);
+}
+
 const filteredNodes = computed(() => {
   const keyword = search.value.trim().toLowerCase();
   return props.nodes.filter((n) => {
     if (sourceFilter.value !== "all" && n.source_type !== sourceFilter.value) return false;
     if (props.accountFilterId && n.account_id !== props.accountFilterId) return false;
     if (stateFilter.value === "online" && n.status !== "running" && n.status !== "warm") return false;
-    if (stateFilter.value === "attention" && n.status !== "orphan" && !needsReleaseCheck(n)) return false;
+    if (stateFilter.value === "attention" && n.status !== "orphan" && !needsReleaseCheck(n) && !isAccountMissing(n)) return false;
     if (!keyword) return true;
     const deployments = nodeDeployments(n.id);
     const models = deployments.length ? deployments.map(d => d.name) : remoteNodeSummary(n, nowMs.value)?.models ?? [];
@@ -150,6 +163,10 @@ const filteredNodes = computed(() => {
 
 const onlineFilteredNodes = computed(() =>
   filteredNodes.value.filter((n) => n.status === "running" || n.status === "warm")
+);
+
+const heartbeatCandidates = computed(() =>
+  onlineFilteredNodes.value.filter((n) => !isAccountMissing(n))
 );
 
 const onlineSummary = computed(() => {
@@ -177,6 +194,7 @@ const stoppedCloudIds = computed(() =>
 
 function nodeStatusMeta(node: PoolNodeOut): { label: string; tone: StatusTone; pulse: boolean } {
   const status = node.status;
+  if (isAccountMissing(node)) return { label: "账号已删除", tone: "danger", pulse: false };
   if (needsReleaseCheck(node)) return { label: "待复核释放", tone: "warning", pulse: false };
   if (status === "running") return { label: "运行中", tone: "success", pulse: true };
   if (status === "warm") return { label: "热池待命", tone: "info", pulse: true };
@@ -225,15 +243,15 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
           {{ st.l }}
         </button>
       </div>
-      <div v-if="onlineFilteredNodes.length || sourceFilter !== 'ssh'" class="pool-tools">
-        <button v-if="onlineFilteredNodes.length" type="button" :disabled="loading || batchHeartbeating"
+      <div v-if="heartbeatCandidates.length || sourceFilter !== 'ssh'" class="pool-tools">
+        <button v-if="heartbeatCandidates.length" type="button" :disabled="loading || batchHeartbeating"
           class="nexus-btn-secondary"
-          :aria-label="batchHeartbeating ? '批量探活中...' : `全部在线卡一键心跳（${onlineFilteredNodes.length}）`"
-          title="对当前筛选下的全部在线和热池节点发送心跳，刷新显卡读数"
-          @click="emit('batch-heartbeat', onlineFilteredNodes)">
+          :aria-label="batchHeartbeating ? '批量探活中...' : `全部在线卡一键心跳（${heartbeatCandidates.length}）`"
+          title="对当前筛选下的全部可探活在线和热池节点发送心跳，刷新显卡读数"
+          @click="emit('batch-heartbeat', heartbeatCandidates)">
           <Activity class="text-emerald-600 dark:text-emerald-400" :class="{ 'animate-spin': batchHeartbeating }" />
           {{ batchHeartbeating ? "批量探活中…" : "一键心跳" }}
-          <b v-if="!batchHeartbeating">{{ onlineFilteredNodes.length }}</b>
+          <b v-if="!batchHeartbeating">{{ heartbeatCandidates.length }}</b>
         </button>
         <button v-if="sourceFilter !== 'ssh'" type="button"
           :disabled="loading || clearingStopped || !stoppedCloudIds.length"
@@ -277,7 +295,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
     <div v-else class="resource-grid">
       <article v-for="node in filteredNodes" :key="node.id"
         class="nexus-card-hover resource-item gpu-node" :data-source="node.source_type" :data-status="node.status"
-        :class="{ attention: needsReleaseCheck(node) || node.status === 'orphan' }">
+        :class="{ attention: needsReleaseCheck(node) || node.status === 'orphan' || isAccountMissing(node) }">
         <header class="gpu-header">
           <GpuIllustration class="gpu-symbol" :source="node.source_type" :inactive="node.status === 'stopped'" />
           <div class="gpu-title">
@@ -293,7 +311,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
             <strong v-if="node.gpu_type && !node.name.toLowerCase().includes(node.gpu_type.toLowerCase())">{{ node.gpu_type }}</strong>
             <span>{{ formatNodeMetaLine(node) }}</span>
             <button
-              v-if="node.source_type === 'colab' && (node.status !== 'stopped' || needsReleaseCheck(node))"
+              v-if="node.source_type === 'colab' && !isAccountMissing(node) && (node.status !== 'stopped' || needsReleaseCheck(node))"
               type="button"
               class="reconcile-node"
               :disabled="reconcilingIds.has(node.id)"
@@ -313,6 +331,9 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
           <p v-if="node.note" class="node-note">备注：{{ node.note }}</p>
         </header>
 
+        <div v-if="isAccountMissing(node)" class="node-warning">
+          所属账号已删除，无法联动云端探活或释放。如确认云端实例已消失，可点击下方「移除本地记录」清理。
+        </div>
         <div v-if="node.status === 'running' || node.status === 'warm' || nodeDeployments(node.id).length"
           class="gpu-models">
           <span class="model-label">
@@ -345,7 +366,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
           <PoolTelemetry :node="node" />
           <NodeAccountPoints v-if="node.source_type === 'colab'" role="group" aria-label="账号与续航"
             class="node-balance" :account="nodePoints(node)" :label="node.account_alias"
-            :linked="Boolean(node.account_id)" :simulation="node.mode === 'simulation'" />
+            :linked="Boolean(node.account_id)" :account-missing="isAccountMissing(node)" :simulation="node.mode === 'simulation'" />
           <dl v-else-if="node.source_type === 'ssh'" class="host-data">
             <div>
               <dt><HardDrive /> 磁盘用量</dt>
@@ -374,91 +395,114 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
           <span v-if="balanceRunsOutBeforeExpiry(node)" class="node-warning">账号余额预计先于本卡自动销卡耗尽</span>
         </div>
         <div class="action-group">
-          <button
-            v-if="node.status === 'running' || node.status === 'warm'"
-            type="button"
-            class="lead-action deploy-action"
-            @click="emit('deploy', node)"
-          >
-            <Rocket class="h-3 w-3" />
-            搭模型
-          </button>
-          <button
-            v-if="node.status === 'running' || node.status === 'warm'"
-            type="button"
-            class="plain-action"
-            @click="emit('open-workbench', node)"
-          >
-            <Terminal class="h-3 w-3" />
-            工作台
-          </button>
-          <button
-            v-if="node.status === 'running' || node.status === 'warm'"
-            type="button"
-            :disabled="heartbeatingNodeId === node.id"
-            class="plain-action"
-            :title="node.source_type === 'ssh' ? '立即探测自有主机连通性与显存状态' : '立即发送真实心跳并刷新显卡遥测'"
-            @click="emit('heartbeat', node)"
-          >
-            <Activity class="h-3 w-3" :class="heartbeatingNodeId === node.id ? 'animate-spin' : ''" />
-            {{ node.source_type === "ssh" ? "探活自检" : "立即心跳" }}
-          </button>
-          <button
-            v-if="node.source_type !== 'ssh' && (node.status === 'running' || node.status === 'warm')"
-            type="button"
-            :disabled="togglingNodeId === node.id"
-            :aria-pressed="node.keep_alive_enabled"
-            class="num-tabular keep-action"
-            :title="node.keep_alive_enabled ? '关闭自动保活' : '开启自动保活'"
-            :class="
-              node.keep_alive_enabled
-                ? 'bg-emerald-500/10 text-emerald-800 enabled:hover:bg-emerald-500/20 dark:text-emerald-300'
-                : 'plain-action'
-            "
-            @click="emit('toggle-keep-alive', node)"
-          >
-            <HeartPulse class="h-3 w-3" />
-            {{ node.keep_alive_enabled ? `保活 #${node.keep_alive_count}` : "开启保活" }}
-          </button>
-          <button
-            v-if="enableSshRestart && node.source_type === 'ssh' && node.status === 'stopped'"
-            type="button"
-            :disabled="startingNodeId === node.id"
-            class="lead-action bg-emerald-500/10 text-emerald-800 enabled:hover:bg-emerald-500/20 dark:text-emerald-300"
-            @click="emit('request-start', node)"
-          >
-            <Play class="h-3 w-3" />
-            {{ startingNodeId === node.id ? "启用中..." : "重新启用" }}
-          </button>
-          <button
-            v-if="node.status === 'running' || node.status === 'warm'"
-            type="button"
-            class="reset-action"
-            title="下线全部模型并清空显存，恢复到刚抢到时的纯净状态（不释放显卡）"
-            @click="emit('request-reset', node)"
-          >
-            <RotateCcw class="h-3 w-3" />
-            重置显卡
-          </button>
-          <button
-            v-if="node.status !== 'stopped' || needsReleaseCheck(node)"
-            type="button"
-            class="stop-action"
-            :disabled="reconcilingIds.has(node.id)"
-            @click="emit('request-stop', node)"
-          >
-            <PowerOff class="h-3 w-3" />
-            {{ nodeStopCopy(node).action }}
-          </button>
-          <button
-            v-else
-            type="button"
-            class="stop-action"
-            @click="emit('request-delete', node)"
-          >
-            <Trash2 class="h-3 w-3" />
-            移除
-          </button>
+          <template v-if="isAccountMissing(node)">
+            <button
+              type="button"
+              class="stop-action"
+              title="所属账号已删除，仅移除本站本地显卡记录，不向云端发送停机请求"
+              @click="emit('request-force-delete', node)"
+            >
+              <Trash2 class="h-3 w-3" />
+              移除本地记录
+            </button>
+          </template>
+          <template v-else>
+            <button
+              v-if="node.status === 'running' || node.status === 'warm'"
+              type="button"
+              class="lead-action deploy-action"
+              @click="emit('deploy', node)"
+            >
+              <Rocket class="h-3 w-3" />
+              搭模型
+            </button>
+            <button
+              v-if="node.status === 'running' || node.status === 'warm'"
+              type="button"
+              class="plain-action"
+              @click="emit('open-workbench', node)"
+            >
+              <Terminal class="h-3 w-3" />
+              工作台
+            </button>
+            <button
+              v-if="node.status === 'running' || node.status === 'warm'"
+              type="button"
+              :disabled="heartbeatingNodeId === node.id"
+              class="plain-action"
+              :title="node.source_type === 'ssh' ? '立即探测自有主机连通性与显存状态' : '立即发送真实心跳并刷新显卡遥测'"
+              @click="emit('heartbeat', node)"
+            >
+              <Activity class="h-3 w-3" :class="heartbeatingNodeId === node.id ? 'animate-spin' : ''" />
+              {{ node.source_type === "ssh" ? "探活自检" : "立即心跳" }}
+            </button>
+            <button
+              v-if="node.source_type !== 'ssh' && (node.status === 'running' || node.status === 'warm')"
+              type="button"
+              :disabled="togglingNodeId === node.id"
+              :aria-pressed="node.keep_alive_enabled"
+              class="num-tabular keep-action"
+              :title="node.keep_alive_enabled ? '关闭自动保活' : '开启自动保活'"
+              :class="
+                node.keep_alive_enabled
+                  ? 'bg-emerald-500/10 text-emerald-800 enabled:hover:bg-emerald-500/20 dark:text-emerald-300'
+                  : 'plain-action'
+              "
+              @click="emit('toggle-keep-alive', node)"
+            >
+              <HeartPulse class="h-3 w-3" />
+              {{ node.keep_alive_enabled ? `保活 #${node.keep_alive_count}` : "开启保活" }}
+            </button>
+            <button
+              v-if="enableSshRestart && node.source_type === 'ssh' && node.status === 'stopped'"
+              type="button"
+              :disabled="startingNodeId === node.id"
+              class="lead-action bg-emerald-500/10 text-emerald-800 enabled:hover:bg-emerald-500/20 dark:text-emerald-300"
+              @click="emit('request-start', node)"
+            >
+              <Play class="h-3 w-3" />
+              {{ startingNodeId === node.id ? "启用中..." : "重新启用" }}
+            </button>
+            <button
+              v-if="node.status === 'running' || node.status === 'warm'"
+              type="button"
+              class="reset-action"
+              title="下线全部模型并清空显存，恢复到刚抢到时的纯净状态（不释放显卡）"
+              @click="emit('request-reset', node)"
+            >
+              <RotateCcw class="h-3 w-3" />
+              重置显卡
+            </button>
+            <button
+              v-if="node.status !== 'stopped' || needsReleaseCheck(node)"
+              type="button"
+              class="stop-action"
+              :disabled="reconcilingIds.has(node.id)"
+              @click="emit('request-stop', node)"
+            >
+              <PowerOff class="h-3 w-3" />
+              {{ nodeStopCopy(node).action }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="stop-action"
+              @click="emit('request-delete', node)"
+            >
+              <Trash2 class="h-3 w-3" />
+              移除
+            </button>
+            <button
+              v-if="canForceRemoveCloud(node)"
+              type="button"
+              class="stop-action"
+              title="仅删除本站本地记录（不向云端发送停机请求），用于账号失效或云端实例已消失却无法核对的场景"
+              @click="emit('request-force-delete', node)"
+            >
+              <Trash2 class="h-3 w-3" />
+              强制移除
+            </button>
+          </template>
         </div>
       </article>
     </div>

@@ -5307,6 +5307,10 @@
             "description": "关联谷歌账号编号",
             "type": "string"
           },
+          "account_missing": {
+            "description": "云端显卡关联账号是否已不存在，此时无法联动云端释放，仅可移除本地记录",
+            "type": "boolean"
+          },
           "allocated_region": {
             "description": "多区域并发抢卡胜出区域",
             "type": "string"
@@ -12928,6 +12932,16 @@
               "description": "算力节点编号",
               "type": "string"
             }
+          },
+          {
+            "description": "是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求）",
+            "explode": false,
+            "in": "query",
+            "name": "force",
+            "schema": {
+              "description": "是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求）",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -12952,7 +12966,7 @@
             "description": "Error"
           }
         },
-        "summary": "移除自有安全外壳节点或已停机历史节点记录",
+        "summary": "移除自有安全外壳节点、已停机历史节点记录或显式强制移除本地云卡记录",
         "tags": [
           "显卡池"
         ]
@@ -13101,6 +13115,16 @@
             "schema": {
               "description": "算力节点编号",
               "type": "string"
+            }
+          },
+          {
+            "description": "是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求）",
+            "explode": false,
+            "in": "query",
+            "name": "force",
+            "schema": {
+              "description": "是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求）",
+              "type": "boolean"
             }
           }
         ],

@@ -119,7 +119,7 @@ const nodeSelectColumns = `
 	       n.keep_alive_enabled, n.keep_alive_interval_seconds, n.keep_alive_count,
 	       n.last_keep_alive_at, n.last_keep_alive_error, n.allocated_region,
 	       n.mode, n.verified_stopped, n.last_heartbeat_at, n.created_at, n.updated_at, n.runtime_started_at,
-	       (COALESCE(a.status,'')='active')
+	       (COALESCE(a.status,'')='active'), (a.id IS NOT NULL)
 	FROM pool_nodes n
 	LEFT JOIN accounts a ON a.id = n.account_id
 `
@@ -298,6 +298,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 		sshHost, sshUser, sshAuthType, sshCredEnc, colabEp, cliSess sql.NullString
 		lastKeepAliveAt, lastKeepAliveErr, allocRegion              sql.NullString
 		keepAliveInt, verifiedInt                                   int
+		accountExists                                               bool
 	)
 	err := rows.Scan(
 		&n.ID, &n.Name, &n.Note, &n.SourceType, &accountID, &n.AccountAlias,
@@ -309,12 +310,13 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 		&keepAliveInt, &n.KeepAliveIntervalSeconds, &n.KeepAliveCount,
 		&lastKeepAliveAt, &lastKeepAliveErr, &allocRegion,
 		&n.Mode, &verifiedInt, &n.LastHeartbeatAt, &n.CreatedAt, &n.UpdatedAt, &n.RuntimeStartedAt,
-		&n.remoteEligible,
+		&n.remoteEligible, &accountExists,
 	)
 	if err != nil {
 		return NodeOut{}, err
 	}
 	n.AccountID = nullStrPtr(accountID)
+	n.AccountMissing = n.SourceType == "colab" && (!accountExists || strings.TrimSpace(accountID.String) == "")
 	n.LockHolder = nullStrPtr(lockHolder)
 	n.LockedAt = nullStrPtr(lockedAt)
 	n.EndpointURL = nullStrPtr(endpointURL)
@@ -671,8 +673,18 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 	return sshChanged, nil
 }
 
-// DeleteNode 删除自有 SSH 节点或已停机的历史云端节点记录（严禁直接删除运行中计费云端卡），并立即回收底层隧道与端口转发。
+// DeleteNode 删除自有 SSH 节点或已停机的历史云端节点记录（严禁默认直接删除运行中计费云端卡），并立即回收底层隧道与端口转发。
 func (s *Service) DeleteNode(ctx context.Context, nodeID, actor string) error {
+	return s.deleteNode(ctx, nodeID, actor, false)
+}
+
+// ForceDeleteNode 仅强制移除本地算力节点记录（用于所属账号已删除、账号失联或远端已销毁却无法完成复核的云端显卡）。
+// 该操作不会向云端发送停机请求，也不会误补扣算力账单，仅清理本地记录、下线关联本地部署并重算原账号燃烧率。
+func (s *Service) ForceDeleteNode(ctx context.Context, nodeID, actor string) error {
+	return s.deleteNode(ctx, nodeID, actor, true)
+}
+
+func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bool) error {
 	node, err := s.GetNode(ctx, nodeID)
 	if err != nil {
 		return err
@@ -684,8 +696,13 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID, actor string) error {
 			return txErr
 		}
 		defer tx.Rollback()
-		deleted, err := tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ?
-			AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))`, node.ID)
+		var deleted sql.Result
+		if force {
+			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ?`, node.ID)
+		} else {
+			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ?
+				AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))`, node.ID)
+		}
 		if err != nil {
 			return err
 		}
@@ -694,16 +711,44 @@ func (s *Service) DeleteNode(ctx context.Context, nodeID, actor string) error {
 			return err
 		}
 		if count == 0 {
+			if force {
+				return ErrNodeNotFound
+			}
 			return fmt.Errorf("%w: 云端节点必须先完成释放复核，才能移除记录", ErrNodeStateConflict)
 		}
-		if err := recordNodeRemovalInTx(ctx, tx, actor, node.ID, node.Name, node.SourceType, nowISO); err != nil {
-			return err
+		if force {
+			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, node.ID, "节点本地记录已被强制移除", nowISO); err != nil {
+				return err
+			}
+			if node.SourceType == "colab" && node.AccountID != nil && strings.TrimSpace(*node.AccountID) != "" {
+				if err := RecalculateAccountBurnRateInTx(ctx, tx, strings.TrimSpace(*node.AccountID), node.Mode, nowISO); err != nil {
+					return err
+				}
+			}
+			meta := map[string]any{
+				"force":            true,
+				"source_type":      node.SourceType,
+				"status":           node.Status,
+				"verified_stopped": node.VerifiedStopped,
+				"account_missing":  node.AccountMissing,
+			}
+			if err := writeAuditInTx(ctx, tx, actor, "pool.node_deleted", node.ID, "ok",
+				fmt.Sprintf("强制移除本地算力节点记录「%s」（来源：%s，未向云端发送停卡请求）", node.Name, node.SourceType), meta, nowISO); err != nil {
+				return err
+			}
+		} else {
+			if err := recordNodeRemovalInTx(ctx, tx, actor, node.ID, node.Name, node.SourceType, nowISO); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}); err != nil {
 		return err
 	}
 	s.invalidateNodeTunnel(node.ID)
+	if force {
+		s.publishPoolEvent(ctx, map[string]any{"node_id": node.ID, "status": "stopped", "removed": true, "forced": true})
+	}
 	return nil
 }
 

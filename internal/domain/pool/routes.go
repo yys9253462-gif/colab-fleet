@@ -96,6 +96,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	type deleteNodeInput struct {
 		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		ID            string `path:"id" doc:"算力节点编号"`
+		Force         bool   `query:"force" doc:"是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求）"`
 	}
 	type deleteNodeOutput struct {
 		Body struct {
@@ -108,19 +109,29 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		OperationID: "delete-pool-node",
 		Method:      http.MethodDelete,
 		Path:        "/api/pool/nodes/{id}",
-		Summary:     "移除自有安全外壳节点或已停机历史节点记录",
+		Summary:     "移除自有安全外壳节点、已停机历史节点记录或显式强制移除本地云卡记录",
 		Tags:        []string{"显卡池"},
 	}, func(ctx context.Context, input *deleteNodeInput) (*deleteNodeOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		if err := svc.DeleteNode(ctx, input.ID, "admin"); err != nil {
+		var err error
+		if input.Force {
+			err = svc.ForceDeleteNode(ctx, input.ID, "admin")
+		} else {
+			err = svc.DeleteNode(ctx, input.ID, "admin")
+		}
+		if err != nil {
 			return nil, mapPoolError(err)
 		}
 		out := &deleteNodeOutput{}
 		out.Body.OK = true
 		out.Body.NodeID = input.ID
-		out.Body.Message = "已安全移除算力节点记录"
+		if input.Force {
+			out.Body.Message = "已强制移除本地算力节点记录（未向云端发送停卡请求）"
+		} else {
+			out.Body.Message = "已安全移除算力节点记录"
+		}
 		return out, nil
 	})
 

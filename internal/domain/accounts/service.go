@@ -516,6 +516,22 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 			}
 			return scanErr
 		}
+		var activeCloudCards int
+		if qErr := tx.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM pool_nodes
+			 WHERE account_id = ? AND source_type = 'colab'
+			   AND (status != 'stopped' OR verified_stopped = 0)`,
+			accountID,
+		).Scan(&activeCloudCards); qErr != nil {
+			return qErr
+		}
+		if activeCloudCards > 0 {
+			return fmt.Errorf("%w：账号「%s」名下仍有 %d 张未释放或待核对的云端显卡，请先在显卡池释放或移除本地记录后再删除账号",
+				ErrConflict, deletedAlias, activeCloudCards)
+		}
+		if _, execErr := tx.ExecContext(ctx, `UPDATE accounts SET storage_account_id = NULL WHERE storage_account_id = ?`, accountID); execErr != nil {
+			return execErr
+		}
 		if _, execErr := tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, accountID); execErr != nil {
 			return execErr
 		}

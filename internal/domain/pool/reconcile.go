@@ -28,10 +28,11 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 	mode := string(s.effectiveMode(ctx))
 	var source, account, endpoint, state, created string
 	var revision int64
-	var verified bool
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT source_type, COALESCE(account_id,''), TRIM(COALESCE(colab_endpoint,'')),
-		status, created_at, colab_presence_revision, verified_stopped FROM pool_nodes WHERE id=? AND mode=?`, id, mode).
-		Scan(&source, &account, &endpoint, &state, &created, &revision, &verified)
+	var verified, accountExists bool
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT n.source_type, COALESCE(n.account_id,''), TRIM(COALESCE(n.colab_endpoint,'')),
+		n.status, n.created_at, n.colab_presence_revision, n.verified_stopped, (a.id IS NOT NULL)
+		FROM pool_nodes n LEFT JOIN accounts a ON a.id = n.account_id WHERE n.id=? AND n.mode=?`, id, mode).
+		Scan(&source, &account, &endpoint, &state, &created, &revision, &verified, &accountExists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ReconcileNodeResult{}, ErrNodeNotFound
 	}
@@ -45,8 +46,11 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 	if mode == string(core.ModeSimulation) {
 		absent = state == "stopped"
 	} else if !absent {
+		if strings.TrimSpace(account) == "" || !accountExists {
+			return ReconcileNodeResult{}, fmt.Errorf("%w：所属账号已不存在，无法联动云端核对；请确认云端实例状态后使用「移除本地记录」清理", ErrNodeStateConflict)
+		}
 		checker, ok := s.operator.(runtimeAbsenceChecker)
-		if !ok || strings.TrimSpace(account) == "" || endpoint == "" {
+		if !ok || endpoint == "" {
 			return ReconcileNodeResult{}, fmt.Errorf("%w：无法核实账号或实例，记录已保留，请先同步账号", ErrNodeStateConflict)
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, 90*time.Second)

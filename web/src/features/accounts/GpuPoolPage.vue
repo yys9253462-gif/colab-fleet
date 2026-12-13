@@ -42,8 +42,10 @@ const pendingStopNode = ref<PoolNodeOut | null>(null);
 const pendingResetNode = ref<PoolNodeOut | null>(null);
 const stopCopy = computed(() => (pendingStopNode.value ? nodeStopCopy(pendingStopNode.value) : null));
 const pendingDeleteNode = ref<PoolNodeOut | null>(null);
+const pendingForceDeleteNode = ref<PoolNodeOut | null>(null);
 const pendingClearIds = ref<string[]>([]);
 const reconcilingIds = reactive(new Set<string>());
+const failedCloudNodeIds = reactive(new Set<string>());
 const togglingNodeId = ref<string | null>(null);
 const heartbeatingNodeId = ref<string | null>(null);
 const startingNodeId = ref<string | null>(null);
@@ -85,9 +87,10 @@ function notifyNodeError(error: unknown, node: PoolNodeOut, action: "核对" | "
     return;
   }
   // 云端清单请求失败时，不要沿用通用 502/504 的模型推理排障提示。
+  failedCloudNodeIds.add(node.id);
   const upstream = error instanceof ApiError && (error.status === 502 || error.status === 504);
   ui.notify("error", `显卡${action}未确认，仍可能计费`,
-    upstream ? "请在 Google Colab 核对该账号的运行时，确认账号授权正常后再试。" : detail);
+    upstream ? "请在 Google Colab 核对该账号的运行时；若账号已失效或卡已消失，可使用卡片上的「强制移除」清理本地记录。" : `${detail}（若账号已失效或卡已消失，可使用卡片上的「强制移除」清理本地记录）`);
 }
 
 async function reconcileNode(node: PoolNodeOut) {
@@ -98,8 +101,10 @@ async function reconcileNode(node: PoolNodeOut) {
       method: "POST"
     });
     if (result.online) {
+      failedCloudNodeIds.delete(node.id);
       ui.notify("info", "显卡仍在线", `已保留「${node.name}」。如需停机，请点击「${nodeStopCopy(node).action}」。`);
     } else if (result.removed) {
+      failedCloudNodeIds.delete(node.id);
       ui.notify("success", "已清理显卡记录", result.message || node.name);
     } else {
       notifyNodeError(new Error(result.message || "未能确认显卡状态，请稍后重试。"), node, "核对");
@@ -118,8 +123,9 @@ const stopNodeMutation = useMutation({
       method: "POST",
       body: { enforce_double_check: true, force: true, reason: "用户主动一键停机结算" }
     }),
-  onSuccess: (res) => {
+  onSuccess: (res, node) => {
     pendingStopNode.value = null;
+    failedCloudNodeIds.delete(node.id);
     ui.notify(
       "success",
       res.message || "节点状态已更新",
@@ -229,6 +235,21 @@ const deleteNodeMutation = useMutation({
   onSettled: invalidateAll
 });
 
+const forceDeleteNodeMutation = useMutation({
+  mutationFn: (id: string) =>
+    apiFetch<DeleteNodeOutputBody>(`/api/pool/nodes/${encodeURIComponent(id)}?force=true`, { method: "DELETE" }),
+  onSuccess: (res, id) => {
+    pendingForceDeleteNode.value = null;
+    failedCloudNodeIds.delete(id);
+    ui.notify("success", res.message || "已强制移除本地显卡记录");
+  },
+  onError: (err) => {
+    pendingForceDeleteNode.value = null;
+    ui.notify("error", "强制移除本地记录失败，正在刷新列表", err instanceof Error ? err.message : "");
+  },
+  onSettled: invalidateAll
+});
+
 const clearStoppedMutation = useMutation({
   mutationFn: (nodeIds: string[]) =>
     apiFetch<ClearStoppedNodesResult>("/api/pool/nodes/clear-stopped", {
@@ -285,6 +306,28 @@ const activeDeploymentsByNode = computed<Record<string, NodeDeploymentBrief[]>>(
 const pendingStopDeployments = computed<NodeDeploymentBrief[]>(() =>
   pendingStopNode.value ? (activeDeploymentsByNode.value[pendingStopNode.value.id] ?? []) : []
 );
+
+const pendingForceDeleteDeployments = computed<NodeDeploymentBrief[]>(() =>
+  pendingForceDeleteNode.value ? (activeDeploymentsByNode.value[pendingForceDeleteNode.value.id] ?? []) : []
+);
+
+const forceDeleteBullets = computed<string[]>(() => {
+  const node = pendingForceDeleteNode.value;
+  if (!node) return [];
+  const list: string[] = [];
+  const mounted = pendingForceDeleteDeployments.value;
+  if (mounted.length > 0) {
+    const names = mounted.slice(0, 4).map((d) => `「${d.name}」`).join("、");
+    const extra = mounted.length > 4 ? ` 等共 ${mounted.length} 个模型` : "";
+    list.push(`将同步下线该卡关联的 ${mounted.length} 个本地模型部署记录：${names}${extra}`);
+  }
+  if (node.account_missing) {
+    list.push("该显卡所属账号已从本站移除，本站已无法调用谷歌官方接口执行核对或释放。");
+  }
+  list.push("仅删除本站本地显卡记录，不会向谷歌云端发送停机请求，也不会误补扣计算点。");
+  list.push("如果这张显卡在 Google Colab 仍处于运行状态，请自行登录对应谷歌账号手动断开运行时，避免继续扣费。");
+  return list;
+});
 
 const stopConfirmBullets = computed<string[]>(() => {
   const mounted = pendingStopDeployments.value;
@@ -468,6 +511,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         :updating-meta="updateNodeMetaMutation.isPending.value"
         :clearing-stopped="clearStoppedMutation.isPending.value"
         :reconciling-ids="reconcilingIds"
+        :failed-cloud-node-ids="failedCloudNodeIds"
         :account-filter-id="accountFilterId"
         :account-filter-label="accountFilterLabel"
         @deploy="deployOnNode"
@@ -482,6 +526,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         @reconcile="reconcileNode"
         @request-reset="(n) => (pendingResetNode = n)"
         @request-delete="(n) => (pendingDeleteNode = n)"
+        @request-force-delete="(n) => (pendingForceDeleteNode = n)"
         @request-clear-stopped="(ids) => (pendingClearIds = ids)"
         @clear-account-filter="clearAccountFilter"
         @go-racer="router.push('/racer')"
@@ -517,6 +562,22 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
       :loading="deleteNodeMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteNode = null; }"
       @confirm="pendingDeleteNode && deleteNodeMutation.mutate(pendingDeleteNode.id)"
+    />
+    <ConfirmActionModal
+      :open="pendingForceDeleteNode !== null"
+      :title="pendingForceDeleteNode?.account_missing ? '移除无主显卡本地记录' : '强制移除云端显卡本地记录'"
+      :description="pendingForceDeleteNode?.account_missing
+        ? `确定从显卡池移除「${pendingForceDeleteNode?.name || ''}」的本地记录？`
+        : `确定强制移除「${pendingForceDeleteNode?.name || ''}」的本地记录？此操作不会向云端发送停机请求。`"
+      :bullets="forceDeleteBullets"
+      tone="danger"
+      :confirm-label="pendingForceDeleteNode?.account_missing ? '确认移除本地记录' : '确认强制移除'"
+      :require-check-text="pendingForceDeleteNode?.account_missing
+        ? '我已知晓仅删除本地记录，不会向谷歌云端发送停机请求'
+        : '我已确认云端显卡已消失，或将自行前往 Google Colab 停止计费'"
+      :loading="forceDeleteNodeMutation.isPending.value"
+      @update:open="(v) => { if (!v) pendingForceDeleteNode = null; }"
+      @confirm="pendingForceDeleteNode && forceDeleteNodeMutation.mutate(pendingForceDeleteNode.id)"
     />
     <ConfirmActionModal
       :open="pendingClearIds.length > 0"
