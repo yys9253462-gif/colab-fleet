@@ -6,13 +6,11 @@
 
 ## 下载 Windows 版
 
-**使用 Colab 云卡**（Windows 10/11 x64）　[下载 Windows 图形云卡安装器](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-nexus-v2-windows-wsl2-amd64.exe)
+[下载 Windows 统一启动器（x64）](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-nexus-v2-windows-amd64.exe)　[含中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-nexus-v2-windows-amd64.zip)
 
-双击下载的 EXE，在窗口点「开始安装或打开」。安装器会先查找已安装的面板，包括已停止的 WSL2 Ubuntu 或 Debian。第一次装面板时也会复用已有发行版，没有可用的个人发行版才下载 Ubuntu 24.04。首次安装面板会联网获取 GitHub 最新正式版，校验 SHA-256 后安装。「打开面板」可用后就可以设置口令，等窗口显示云卡面板已就绪，再到「账号」完成 Google 授权。今后双击同一个 EXE 即可重新打开。[云卡安装说明](deploy/windows/使用说明.txt)
+双击 EXE，启动器会查找原来的 WSL2 云卡面板，补齐所需组件并自动打开浏览器。已有可用的 Ubuntu 或 Debian 会优先复用。首次安装时，Windows 可能要求管理员授权或重启。重启后再次双击同一个 EXE 即可继续。
 
-**使用自己的 GPU 服务器**（Windows 10/11 x64）　[下载 Windows 桌面版](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-nexus-v2-windows-amd64.exe)
-
-双击 EXE，在打开的面板设置口令，到「显卡池」添加自己的主机。使用期间保持程序窗口打开。[下载含两种启动器和中文说明的 ZIP](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/colab-nexus-v2-windows-amd64.zip)
+首次使用请在浏览器设置管理员口令。等窗口显示「云卡面板已就绪」，再到「账号」完成 Google 授权。使用期间请保留启动器窗口，可以最小化。原来只用 Windows 管理自有服务器的用户，可在同一窗口点「自有主机面板」打开原有数据。[查看使用说明](deploy/windows/使用说明.txt)
 
 ## 安装到 VPS
 

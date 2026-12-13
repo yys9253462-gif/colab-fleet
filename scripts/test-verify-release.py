@@ -17,13 +17,21 @@ vr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vr)
 
 
-def write_manifest(folder):
+CLOUD = "colab-nexus-v2-windows-wsl2-amd64.exe"
+BINARIES = {vr.WIN, vr.AMD64, vr.ARM64}
+ASSETS = BINARIES | {vr.DESKTOP, vr.SOURCE, vr.THIRD, vr.NOTICES, "LICENSE", "install.sh"}
+WINDOWS_MEMBERS = {vr.WIN: vr.WIN, "使用说明.txt": "deploy/windows/使用说明.txt",
+                   "LICENSE": "LICENSE", vr.NOTICES: vr.NOTICES}
+
+
+def write_manifest(folder, *, legacy=False):
+    assets = ASSETS | {CLOUD} if legacy else ASSETS
     (folder / vr.SUMS).write_text("".join(f"{vr.sha256(folder / name)}  {name}\n"
-                                         for name in sorted(vr.ASSETS)), encoding="utf-8")
+                                         for name in sorted(assets)), encoding="utf-8")
     return vr.sha256(folder / vr.SUMS)
 
 
-def release(folder, version, schema=1):
+def release(folder, version, schema=1, *, legacy=False, subsystem=2):
     folder.mkdir()
     files = {"README.md": b"demo", "go.mod": b"module example", "go.sum": b"",
              "cmd/colab-nexus/main.go": b"package main", "web/package.json": b"{}",
@@ -31,27 +39,40 @@ def release(folder, version, schema=1):
              "LICENSE": b"license", "install.sh": b"script", vr.NOTICES: b"notices"}
     for i in range(1, schema + 1):
         files[f"internal/infra/db/migrations/{i:04d}_sample.sql"] = b"select 1;"
-    for name in vr.BINARIES:
+    binaries = BINARIES | {CLOUD} if legacy else BINARIES
+    windows_members = dict(WINDOWS_MEMBERS)
+    if legacy:
+        windows_members.update({"安装或打开 Colab 云卡.exe": CLOUD, "启动星穹算力台.cmd": "deploy/windows/start.cmd"})
+    for name in binaries:
         if name.endswith(".exe"):
-            head = b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0\x64\x86"
+            # PE32+ 可选头的 Subsystem 字段，2 为图形程序，3 为控制台程序。
+            head = bytearray(64 + 24 + 240)
+            head[:2] = b"MZ"
+            head[60:64] = (64).to_bytes(4, "little")
+            head[64:70] = b"PE\0\0\x64\x86"
+            head[64 + 20:64 + 22] = (240).to_bytes(2, "little")
+            head[64 + 24:64 + 26] = (0x20b).to_bytes(2, "little")
+            kind = 3 if legacy and name == vr.WIN else subsystem
+            head[64 + 24 + 68:64 + 24 + 70] = kind.to_bytes(2, "little")
+            head = bytes(head)
         else:
             machine = 62 if name == vr.AMD64 else 183
             head = b"\x7fELF\x02\x01" + bytes(12) + machine.to_bytes(2, "little")
         files[name] = head + name.encode() + b"\0v" + version.encode() + b"\0"
-    for name in vr.ASSETS.intersection(files):
+    for name in (ASSETS | binaries).intersection(files):
         (folder / name).write_bytes(files[name])
     with zipfile.ZipFile(folder / vr.SOURCE, "w") as archive:
         archive.comment = b"1" * 40
-        for name in files.keys() - vr.BINARIES - {vr.NOTICES}:
+        for name in files.keys() - binaries - {vr.NOTICES}:
             archive.writestr("colab-fleet-" + version + "/" + name, files[name])
     with zipfile.ZipFile(folder / vr.DESKTOP, "w") as archive:
-        for name, source in vr.WINDOWS_MEMBERS.items():
+        for name, source in windows_members.items():
             archive.writestr(name, files[source])
     with zipfile.ZipFile(folder / vr.THIRD, "w") as archive:
         archive.writestr(vr.NOTICES, files[vr.NOTICES])
         for name in ("go-modules/example.zip", "go-toolchain/LICENSE", "npm/example/package.json"):
             archive.writestr(name, b"demo")
-    return write_manifest(folder)
+    return write_manifest(folder, legacy=legacy)
 
 
 class Verification(unittest.TestCase):
@@ -103,7 +124,7 @@ class Verification(unittest.TestCase):
     def test_manifest_additions_and_duplicates(self):
         extra = self.folder / "unlisted"
         extra.write_text("demo")
-        with self.assertRaisesRegex(ValueError, "11"):
+        with self.assertRaisesRegex(ValueError, "10"):
             vr.main(self.args)
         extra.unlink()
         manifest = self.folder / vr.SUMS
@@ -111,11 +132,65 @@ class Verification(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "重复"):
             vr.main(self.args)
 
-    def test_mismatched_cloud_executable_with_valid_new_manifest(self):
-        (self.folder / vr.CLOUD).write_bytes((self.folder / vr.WIN).read_bytes())
+    def test_single_gui_release(self):
+        self.assertEqual(len(list(self.folder.iterdir())), 10)
+        vr.main(self.args + ["--sha256", self.pin])
+
+    def test_no_extra_windows_entry_points(self):
+        for extra in ("安装或打开 Colab 云卡.exe", "启动星穹算力台.cmd"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as path:
+                folder = Path(path) / "release"
+                release(folder, "2.2.12")
+                with zipfile.ZipFile(folder / vr.DESKTOP, "a") as archive:
+                    archive.writestr(extra, b"unexpected")
+                write_manifest(folder)
+                with self.assertRaisesRegex(ValueError, "Windows ZIP"):
+                    vr.verify(folder, "2.2.12")
+
+    def test_reject_console_subsystem(self):
+        folder = self.root / "console"
+        release(folder, "2.2.12", subsystem=3)
+        with self.assertRaisesRegex(ValueError, "图形"):
+            vr.verify(folder, "2.2.12")
+
+    def test_mismatched_desktop_executable_with_valid_new_manifest(self):
+        with (self.folder / vr.WIN).open("ab") as file:
+            file.write(b"changed")
         write_manifest(self.folder)
         with self.assertRaisesRegex(ValueError, "Windows ZIP"):
             vr.main(self.args)
+
+    def test_only_previous_accepts_legacy_format(self):
+        folder = self.root / "old"
+        release(folder, "2.2.11", legacy=True)
+        with self.assertRaisesRegex(ValueError, "10"):
+            vr.verify(folder, "2.2.11")
+        (folder / CLOUD).write_bytes((folder / vr.WIN).read_bytes())
+        old_pin = write_manifest(folder, legacy=True)
+        candidate = self.root / "candidate"
+        pin = release(candidate, "2.2.12", 2)
+        with self.assertRaisesRegex(ValueError, "Windows ZIP"):
+            vr.main([str(candidate), "--version", "2.2.12", "--smoke",
+                     "--sha256", pin, "--previous", str(folder),
+                     "--previous-version", "2.2.11", "--previous-sha256", old_pin])
+
+    def test_one_launcher_upgrade_and_format_boundary(self):
+        candidate = self.root / "candidate"
+        pin = release(candidate, "2.2.13", 2)
+        for version, legacy, valid in (("2.2.11", True, True), ("2.2.12", False, True),
+                                       ("2.2.12", True, False), ("2.2.11", False, False)):
+            with self.subTest(version=version, legacy=legacy), patch.object(vr, "rehearse") as launch:
+                old = self.root / (version + str(legacy))
+                old_pin = release(old, version, legacy=legacy)
+                args = [str(candidate), "--version", "2.2.13", "--smoke", "--sha256", pin,
+                        "--previous", str(old), "--previous-version", version, "--previous-sha256", old_pin]
+                if valid:
+                    vr.main(args)
+                    launch.assert_called_once()
+                else:
+                    with self.assertRaisesRegex(ValueError, "附件"):
+                        vr.main(args)
+                    launch.assert_not_called()
 
     def test_zip_rejects_unsafe_paths(self):
         with zipfile.ZipFile(self.folder / vr.SOURCE, "a") as archive:
@@ -166,7 +241,7 @@ class Verification(unittest.TestCase):
 
     def test_upgrade_uses_original_and_always_restores_snapshot(self):
         old = self.root / "previous"
-        old_pin = release(old, "2.0.0")
+        old_pin = release(old, "2.0.0", legacy=True)
         args = self.args + ["--smoke", "--sha256", self.pin, "--previous", str(old),
                             "--previous-version", "2.0.0", "--previous-sha256", old_pin]
         with self.assertRaisesRegex(ValueError, "受信"):

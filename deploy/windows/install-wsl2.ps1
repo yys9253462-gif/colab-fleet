@@ -117,6 +117,7 @@ function Find-NexusDistro([switch]$Preview) {
     $running = @(Get-NexusRunningDistros)
     $items = $items | Sort-Object -Property @{Expression={ $running -contains $_.Name }; Descending=$true}, @{Expression='Default'; Descending=$true}, Name
     $chosen = $null
+    $unverified = @()
     $deferred = @()
     $reasons = @()
     foreach ($item in $items) {
@@ -126,7 +127,7 @@ function Find-NexusDistro([switch]$Preview) {
         # 预检不唤醒停止的系统；正式打开时仍须检查它是否存有用户原来的面板。
         if ($Preview -and $running -notcontains $name) { $deferred += $name; continue }
         try { $kind = Get-NexusGuestKind $name $item.Id }
-        catch { $reasons += $_.Exception.Message; continue }
+        catch { $unverified += $_.Exception.Message; continue }
         if ($kind -eq 'managed') { return [pscustomobject]@{Name=$name; Id=$item.Id; Confirmed=$true} }
         if ($kind -eq 'ready') {
             if (-not $chosen -or $item.Default) { $chosen = $item }
@@ -138,6 +139,8 @@ function Find-NexusDistro([switch]$Preview) {
         Write-Host "已发现停止的发行版「$($deferred -join '、')」。正式打开时会按需启动并检查。"
         if (-not $chosen) { return [pscustomobject]@{Name=$deferred[0]; Confirmed=$false} }
     }
+    # 探测失败的系统可能装有原面板，不能在另一套空系统中静默新装。
+    if ($unverified.Count -gt 0) { throw ($unverified -join ' ') }
     if ($chosen) { return [pscustomobject]@{Name=$chosen.Name; Id=$chosen.Id; Confirmed=$true} }
     throw ("已发现 WSL 发行版。{0}。" -f (($reasons | ForEach-Object { $_.TrimEnd('。') }) -join '。'))
 }
@@ -305,7 +308,7 @@ function Get-NexusPreferredPort {
 function Publish-NexusPanel([int]$port) {
     Confirm-NexusGuest $port
     $url = "http://127.0.0.1:$port/"
-    Write-NexusEvent panel panel "面板已就绪，可以打开 $url 设置管理员口令。" $url
+    Write-NexusEvent panel panel "面板已就绪，正在打开浏览器。" $url
     if (-not $GuiWorker) {
         try { Start-Process -FilePath $url } catch { Write-Host "请在浏览器打开 $url" }
     }

@@ -5,7 +5,7 @@
 .DESCRIPTION
     一步完成：导出最新 OpenAPI 3.1 契约 -> 生成前端强类型 -> 强类型校验与生产打包
     -> 交叉编译 Windows amd64、Linux amd64、Linux arm64 静态单二进制（启用 with_quic,with_utls）
-    -> 创建 Windows 桌面压缩包并输出 SHA256SUMS.txt 校验和清单。
+    -> 创建 Windows 统一图形启动器压缩包并输出 SHA256SUMS.txt 校验和清单。
 #>
 [CmdletBinding()]
 param(
@@ -123,7 +123,7 @@ function Write-SHA256Sums {
 function Write-WindowsPackage {
     param([string]$Dir, [string]$Archive)
     if ($DryRun) {
-        Write-Host "  [演练模式] 将打包 Windows 桌面版：$Archive"
+        Write-Host "  [演练模式] 将打包 Windows 统一图形启动器：$Archive"
         return
     }
     Add-Type -AssemblyName System.IO.Compression
@@ -131,8 +131,6 @@ function Write-WindowsPackage {
     $binary = "colab-nexus-v2-windows-amd64.exe"
     $files = [ordered]@{
         $binary = Join-Path $Dir $binary
-        "启动星穹算力台.cmd" = Join-Path $RepoRoot "deploy/windows/start.cmd"
-        "安装或打开 Colab 云卡.exe" = Join-Path $Dir "colab-nexus-v2-windows-wsl2-amd64.exe"
         "使用说明.txt" = Join-Path $RepoRoot "deploy/windows/使用说明.txt"
         "LICENSE" = Join-Path $RepoRoot "LICENSE"
     }
@@ -163,6 +161,9 @@ function Write-WindowsPackage {
 }
 
 # ==================== 主构建流程 ====================
+if (-not $DryRun -and (Test-Path -LiteralPath (Join-Path $DistPath "colab-nexus-v2-windows-wsl2-amd64.exe"))) {
+    throw "输出目录还保留旧版独立云卡安装器，请用 -OutputDir 指定新的发行目录。"
+}
 $ResolvedVersion = Resolve-ReleaseVersion -InputVersion $Version
 Write-Stage "开始星穹算力台二代跨平台发布（版本=$ResolvedVersion，时间=$BuildTime，标签=$BuildTags）"
 
@@ -213,12 +214,10 @@ if (-not $DryRun -and -not (Test-Path -LiteralPath $DistPath)) {
 }
 
 $ldFlags = "-s -w -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.Version=$ResolvedVersion -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.BuildTime=$BuildTime"
-$cloudLauncher = "colab-nexus-v2-windows-wsl2-amd64.exe"
 $targets = @(
     @{ OS = "windows"; Arch = "amd64"; File = "colab-nexus-v2-windows-amd64.exe" },
     @{ OS = "linux";   Arch = "amd64"; File = "colab-nexus-v2-linux-amd64" },
-    @{ OS = "linux";   Arch = "arm64"; File = "colab-nexus-v2-linux-arm64" },
-    @{ OS = "windows"; Arch = "amd64"; File = $cloudLauncher }
+    @{ OS = "linux";   Arch = "arm64"; File = "colab-nexus-v2-linux-arm64" }
 )
 
 $builtFiles = New-Object System.Collections.Generic.List[string]
@@ -227,18 +226,14 @@ if ($PublicRelease) { $vcsFlags = @("-buildvcs=false") }
 foreach ($t in $targets) {
     $outFile = Join-Path $DistPath $t.File
     Write-Host "  目标平台：$($t.OS)/$($t.Arch) -> $($t.File)" -ForegroundColor Yellow
-    $package = "./cmd/colab-nexus"
     $flags = $ldFlags
-    if ($t.File -eq $cloudLauncher) {
-        $package = "./cmd/colab-nexus-wsl2"
-        $flags = "-s -w -H=windowsgui -X main.version=$ResolvedVersion -X main.buildTime=$BuildTime"
-    }
+    if ($t.OS -eq "windows") { $flags += " -H=windowsgui" }
     $buildArgs = @("build") + $vcsFlags + @(
         "-trimpath",
         "-tags", $BuildTags,
         "-ldflags", $flags,
         "-o", $outFile,
-        $package
+        "./cmd/colab-nexus"
     )
     Invoke-Checked -WorkDir $RepoRoot -FilePath "go" -Arguments $buildArgs -ExtraEnv @{
         "CGO_ENABLED" = "0"
@@ -249,7 +244,7 @@ foreach ($t in $targets) {
 }
 
 # 步骤 4：桌面包固定文件清单，避免将本机数据或配置一起发布。
-Write-Stage "步骤 4/4：打包 Windows 桌面版并计算发布产物 SHA-256 校验和"
+Write-Stage "步骤 4/4：打包 Windows 统一图形启动器并计算发布产物 SHA-256 校验和"
 if ($PublicRelease) {
     Assert-CommandExists -CommandName "python" -Hint "公开发行需生成第三方许可及对应源码归档"
     $projectSource = "colab-fleet-source.zip"

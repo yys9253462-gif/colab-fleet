@@ -155,9 +155,32 @@ case "$*" in
     *) exit 2;;
 esac
 MOCK
+cat > "$t/bin/apt-get" <<'MOCK'
+#!/bin/bash
+set -eu
+case " $* " in
+    *" update "*) echo update >> "$T/apt"; exit 0;;
+    *" install "*) echo install >> "$T/apt";;
+    *) exit 2;;
+esac
+[[ ! -e $T/apt-failed ]] || exit 100
+for option do
+    case "$option" in
+        curl|python3) tool=$option;;
+        iproute2) tool=ss;;
+        openssh-client) tool=ssh;;
+        ca-certificates) tool=ca; touch "$T/ca.crt";;
+        -o|DPkg::*|-y|--no-install-recommends|--reinstall|install) continue;;
+        *) exit 2;;
+    esac
+    echo "$option" >> "$T/apt"
+    rm -f -- "$T/missing-$tool"
+done
+MOCK
 chmod +x "$t/bin/"*
 # 始终提供面板基础工具替身，避免测试读取或更改宿主 apt 状态。
 ln -s /bin/true "$t/bin/ss"
+ln -s /bin/true "$t/bin/ssh"
 ln -s /bin/true "$t/bin/sleep"
 run() { bash "$t/guest" "$@" > "$t/output" 2>&1; }
 check_requests() {
@@ -184,6 +207,38 @@ if grep -Eq 'mirror.invalid|example=query' "$t/output"; then echo '软件源下�
 API_DOWN=1 run 18080
 [[ $(wc -l < "$t/actions") == 2 ]]
 [[ ! -s $t/requests ]] || { echo '复用已有面板时仍在查询发行版本' >&2; exit 1; }
+[[ ! -s $t/apt ]] || { echo '工具完备时意外执行 apt' >&2; exit 1; }
+
+# 只在客体探测时模拟工具缺失。所有实际命令仍由临时目录的替身处理。
+cat > "$t/tool-probe" <<'MOCK'
+command() {
+  if [[ $1 == -v && -e "$T/missing-$2" ]]; then return 1; fi
+  builtin command "$@"
+}
+MOCK
+reuse() { API_DOWN=1 BASH_ENV="$t/tool-probe" run 18080; }
+rm "$t/ca.crt"
+touch "$t/missing-ss" "$t/missing-curl" "$t/missing-python3" "$t/missing-ssh"
+echo other > "$t/conf/repo"
+if reuse || [[ -s $t/apt ]]; then echo '来源不符的面板不应触发依赖安装' >&2; exit 1; fi
+echo "$repo" > "$t/conf/repo"
+reuse
+[[ -s $t/apt ]] || { echo '已安装面板漏检缺失的系统依赖' >&2; exit 1; }
+grep -Fxq 'NEXUS_WSL_ACTION=system-tools' "$t/output"
+diff -u <(printf '%s\n' update install curl python3 iproute2 openssh-client ca-certificates | sort) <(sort "$t/apt")
+: > "$t/apt"
+reuse
+[[ ! -s $t/apt && ! -s $t/requests && $(wc -l < "$t/actions") == 2 ]] ||
+    { echo '依赖补齐后重复安装或再次下载面板' >&2; exit 1; }
+touch "$t/missing-ssh" "$t/apt-failed"
+if reuse || grep -q '^NEXUS_WSL_READY=' "$t/output"; then echo '依赖安装失败却上报就绪' >&2; exit 1; fi
+grep -q '^NEXUS_WSL_ERROR=' "$t/output"
+rm "$t/apt-failed"
+: > "$t/apt"
+reuse
+diff -u <(printf '%s\n' update install openssh-client) "$t/apt"
+[[ ! -s $t/requests && $(wc -l < "$t/actions") == 2 ]]
+echo '通过：已有面板先验证归属、合并补装系统工具、单独修复 SSH、失败重试与无网络复用'
 mv "$t/conf" "$t/original-conf"
 expect_refusal() {
     : > "$t/requests"

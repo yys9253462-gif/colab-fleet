@@ -146,12 +146,17 @@ func replaceDesktopFile(from, to string) error {
 	return err
 }
 
-func startUpdatedDesktop(exe, data string, port int) (*os.Process, error) {
+func updatedDesktopCommand(exe, data string, port int) *exec.Cmd {
+	// 新版与回滚版本都要回到原生服务。无参数会切换到 WSL2 图形启动器。
 	cmd := exec.Command(exe, "desktop", "--no-browser")
 	cmd.Dir = data
-	cmd.Env = append(cmd.Environ(), "COLAB_NEXUS_DATA_DIR="+data, "COLAB_NEXUS_PORT="+strconv.Itoa(port))
-	// 新桌面窗口保持可见，可在更新后像往常一样关闭服务。
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_CONSOLE}
+	cmd.Env = append(cmd.Environ(), "COLAB_NEXUS_DATA_DIR="+data, "COLAB_NEXUS_PORT="+strconv.Itoa(port), "COLAB_NEXUS_NATIVE_RESUME=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	return cmd
+}
+
+func startUpdatedDesktop(exe, data string, port int) (*os.Process, error) {
+	cmd := updatedDesktopCommand(exe, data, port)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}

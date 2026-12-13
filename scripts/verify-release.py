@@ -23,7 +23,8 @@ import zipfile
 
 
 WIN = "colab-nexus-v2-windows-amd64.exe"
-CLOUD = "colab-nexus-v2-windows-wsl2-amd64.exe"
+LEGACY_CLOUD = "colab-nexus-v2-windows-wsl2-amd64.exe"
+LAST_SPLIT_WINDOWS = (2, 2, 11)
 AMD64 = "colab-nexus-v2-linux-amd64"
 ARM64 = "colab-nexus-v2-linux-arm64"
 DESKTOP = "colab-nexus-v2-windows-amd64.zip"
@@ -31,11 +32,12 @@ SOURCE = "colab-fleet-source.zip"
 THIRD = "colab-nexus-v2-third-party-sources.zip"
 NOTICES = "THIRD-PARTY-NOTICES.txt"
 SUMS = "SHA256SUMS.txt"
-BINARIES = {WIN, CLOUD, AMD64, ARM64}
+BINARIES = {WIN, AMD64, ARM64}
 ASSETS = BINARIES | {DESKTOP, SOURCE, THIRD, NOTICES, "LICENSE", "install.sh"}
-WINDOWS_MEMBERS = {WIN: WIN, "安装或打开 Colab 云卡.exe": CLOUD, NOTICES: NOTICES,
-                   "LICENSE": "LICENSE", "启动星穹算力台.cmd": "deploy/windows/start.cmd",
+WINDOWS_MEMBERS = {WIN: WIN, NOTICES: NOTICES, "LICENSE": "LICENSE",
                    "使用说明.txt": "deploy/windows/使用说明.txt"}
+LEGACY_WINDOWS_MEMBERS = {**WINDOWS_MEMBERS, "安装或打开 Colab 云卡.exe": LEGACY_CLOUD,
+                          "启动星穹算力台.cmd": "deploy/windows/start.cmd"}
 # 仅复用受信的本地导出规则，绝不从待验目录或 ZIP 加载脚本。
 is_public = runpy.run_path(str(Path(__file__).with_name("export-public-source.py")))["is_public"]
 
@@ -58,9 +60,10 @@ def sha256(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def read_manifest(folder, expected=None):
-    require({p.name for p in folder.iterdir()} == ASSETS | {SUMS}, "发行目录必须恰好包含 11 个附件")
-    for name in ASSETS | {SUMS}:
+def read_manifest(folder, expected=None, *, assets=ASSETS):
+    require({p.name for p in folder.iterdir()} == assets | {SUMS},
+            f"发行目录必须恰好包含 {len(assets) + 1} 个附件")
+    for name in assets | {SUMS}:
         info = (folder / name).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_size > 0 and
                 not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
@@ -73,9 +76,9 @@ def read_manifest(folder, expected=None):
     sums = {}
     for line in raw.decode("utf-8-sig").splitlines():
         match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *]([^/\\]+)", line)
-        require(match and match[2] in ASSETS and match[2] not in sums, "校验清单格式错误、未知项或重复项")
+        require(match and match[2] in assets and match[2] not in sums, "校验清单格式错误、未知项或重复项")
         sums[match[2]] = match[1].lower()
-    require(set(sums) == ASSETS, "校验清单缺项")
+    require(set(sums) == assets, "校验清单缺项")
     for name, expected_hash in sums.items():
         require(sha256(folder / name) == expected_hash, f"附件 SHA-256 错误 {name}")
     return digest, sums
@@ -153,10 +156,10 @@ def check_source(folder, version, sums, repo, commit):
     return refs, migrations[-1]
 
 
-def check_packages(folder, refs):
+def check_packages(folder, refs, windows_members):
     with checked_zip(folder / DESKTOP) as z:
-        require(set(z.namelist()) == WINDOWS_MEMBERS.keys(), "Windows ZIP 文件清单不符")
-        for name, key in WINDOWS_MEMBERS.items():
+        require(set(z.namelist()) == windows_members.keys(), "Windows ZIP 文件清单不符")
+        for name, key in windows_members.items():
             with z.open(name) as stream:
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == refs[key],
                         f"Windows ZIP 内文件不符 {name}")
@@ -168,7 +171,7 @@ def check_packages(folder, refs):
 
 
 def matches_platform(name, data):
-    if name in (WIN, CLOUD):
+    if name in (WIN, LEGACY_CLOUD):
         # PE 文件头的偏移量和 IMAGE_FILE_MACHINE_AMD64。
         offset = int.from_bytes(data[60:64], "little")
         return data.startswith(b"MZ") and data[offset:offset + 6] == b"PE\0\0\x64\x86"
@@ -177,28 +180,45 @@ def matches_platform(name, data):
     return data.startswith(b"\x7fELF\x02\x01") and int.from_bytes(data[18:20], "little") == machine
 
 
-def verify(folder, version, *, trusted=None, compare=None, repo=None, commit=None):
+def windows_subsystem(data):
+    # 仅接受 PE32+ 可选头；Subsystem 位于可选头内偏移 68。
+    pe = int.from_bytes(data[60:64], "little")
+    header = pe + 24
+    size = int.from_bytes(data[pe + 20:pe + 22], "little")
+    require(pe >= 64 and size >= 70 and header + size <= len(data)
+            and data[header:header + 2] == b"\x0b\x02", "Windows 程序 PE 可选头无效")
+    return int.from_bytes(data[header + 68:header + 70], "little")
+
+
+def verify(folder, version, *, trusted=None, compare=None, repo=None, commit=None, previous=False):
     folder = folder.resolve(strict=True)
     version = version.removeprefix("v")
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "请使用正式发行版本号")
-    digest, sums = read_manifest(folder, trusted)
+    # 格式由上一个版本号决定，不可根据目录内容自动退回宽松校验。
+    legacy = previous and tuple(map(int, version.split("."))) <= LAST_SPLIT_WINDOWS
+    assets = ASSETS | {LEGACY_CLOUD} if legacy else ASSETS
+    digest, sums = read_manifest(folder, trusted, assets=assets)
     if compare is not None:
         require(not folder.samefile(compare), "比对目录与发行目录相同")
-        read_manifest(compare, digest)
+        read_manifest(compare, digest, assets=assets)
     refs, schema = check_source(folder, version, sums, repo, commit)
-    check_packages(folder, refs)
-    for name in BINARIES:
+    check_packages(folder, refs, LEGACY_WINDOWS_MEMBERS if legacy else WINDOWS_MEMBERS)
+    for name in (BINARIES | {LEGACY_CLOUD} if legacy else BINARIES):
         path = folder / name
         require(path.stat().st_size <= 256 << 20, f"程序大小超出验收范围 {name}")
         data = path.read_bytes()
         require(matches_platform(name, data), f"程序平台或架构不符 {name}")
+        if name in (WIN, LEGACY_CLOUD):
+            expected = 3 if legacy and name == WIN else 2
+            require(windows_subsystem(data) == expected, f"Windows 程序图形或控制台子系统不符 {name}")
         # Go 的 -X 字符串以 NUL 结束，但前一个字节可以属于相邻常量。
         # 发行标签的 v 本身分隔版本数字。兼容无 v 的旧版时仍要求左侧 NUL，
         # 防止把 12.0.1 的数字后缀当作 2.0.1。
         suffix = version.encode("ascii") + b"\0"
         require(b"v" + suffix in data or b"\0" + suffix in data,
                 f"程序内嵌版本标记不符 {name}")
-    print("附件 11/11、ZIP 3/3 完整" + ("，两个目录一致" if compare else "")
+    count = len(assets) + 1
+    print(f"附件 {count}/{count}、ZIP 3/3 完整" + ("，两个目录一致" if compare else "")
           + f"，清单 SHA-256 {digest}", flush=True)
     return Release(folder, version, sums, schema)
 
@@ -355,7 +375,7 @@ def main(argv=None):
         return
     previous = None
     if args.previous:
-        previous = verify(args.previous, args.previous_version, trusted=args.previous_sha256)
+        previous = verify(args.previous, args.previous_version, trusted=args.previous_sha256, previous=True)
         require(tuple(map(int, previous.version.split("."))) < tuple(map(int, candidate.version.split(".")))
                 and previous.schema <= candidate.schema, "原版应早于候选版，且迁移编号不得更高")
     rehearse(candidate, previous)

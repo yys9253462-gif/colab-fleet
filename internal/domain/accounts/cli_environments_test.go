@@ -265,7 +265,10 @@ func TestMissingCLIExplainsHowToFinishInstallation(t *testing.T) {
 	hints := []string{"COLAB_NEXUS_CLI_BIN"}
 	switch runtime.GOOS {
 	case "windows":
-		hints = []string{"输入 W 并按回车", "安装或打开 Colab 云卡.exe", "WSL2"}
+		hints = []string{"统一启动器", "自动", "WSL2"}
+		if strings.Contains(err.Error(), "输入 W") || strings.Contains(err.Error(), "云卡.exe") {
+			t.Fatal("仍然要求用户在控制台输入命令或切换到另一个程序")
+		}
 	case "linux":
 		hints = []string{"colab-fleet --install-cli"}
 	}

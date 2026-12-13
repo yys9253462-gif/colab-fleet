@@ -92,7 +92,7 @@ func cliExecutable() (string, error) {
 		hint := "请安装官方 Colab CLI，并将 COLAB_NEXUS_CLI_BIN 指向服务用户可执行的绝对路径。"
 		switch runtime.GOOS {
 		case "windows":
-			hint = "请回到 Windows 桌面版的程序窗口，输入 W 并按回车，或双击解压目录里的「安装或打开 Colab 云卡.exe」。启动器会准备 WSL2 和官方 CLI。请在新打开的云卡面板里接入 Google 账号。"
+			hint = "请双击 Windows 统一启动器，它会自动打开 WSL2 云卡面板并补齐官方 Colab CLI。窗口显示就绪后，在云卡面板的「账号」页面完成 Google 授权。"
 		case "linux":
 			hint = "使用 VPS 安装菜单的用户可运行 sudo colab-fleet --install-cli 后重试。手工部署请安装官方 CLI，并核对 COLAB_NEXUS_CLI_BIN 指向的可执行文件。"
 		}

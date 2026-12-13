@@ -1,32 +1,51 @@
-﻿# 在独立进程里操作真实 WPF 窗口，工作进程只播放测试事件。
+﻿# 仅在内存中创建 WPF 控件，工作进程、浏览器、状态目录全部隔离，不打开桌面窗口。
+param([string]$PreviewDir)
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
+$source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'wsl2-window.ps1'))
+if (-not $source.Contains('$window.Add_Loaded(')) { throw '窗口必须在加载时自动检查，无需点击开始。' }
+if (-not $source.Contains('$MyInvocation.InvocationName')) { throw '缺少窗口的隔离测试入口' }
 $directory = [IO.Directory]::CreateDirectory((Join-Path ([IO.Path]::GetTempPath()) ('nexus-window-' + [guid]::NewGuid()))).FullName
-$process = $null
+$utf8 = [Text.UTF8Encoding]::new($true)
+$uiFile = Join-Path $directory 'wsl2-window.ps1'
+$stub = Join-Path $directory 'install-wsl2.ps1'
+$opened = [Collections.Generic.List[string]]::new()
 $heldLock = $null
 function Wait-For($probe) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    while ($watch.Elapsed.TotalSeconds -lt 18) {
-        $value = & $probe
-        if ($value) { return $value }
-        Start-Sleep -Milliseconds 80
+    while ($watch.Elapsed.TotalSeconds -lt 12) {
+        Update-Window
+        if (& $probe) { return }
+        Start-Sleep -Milliseconds 50
     }
-    throw "等待窗口状态超时：$probe"
+    throw "等待状态超时 $probe"
 }
-function Find-Control($root, $scope, $property, $value) {
-    $condition = [Windows.Automation.PropertyCondition]::new($property, $value)
-    return $root.FindFirst($scope, $condition)
+function Click([string]$id) {
+    if (-not $controls[$id].IsEnabled) { throw "控件未启用 $id" }
+    $controls[$id].RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
 }
-function Control($id) {
-    Find-Control $window ([Windows.Automation.TreeScope]::Descendants) ([Windows.Automation.AutomationElement]::AutomationIdProperty) $id
+function Show-Sample([string]$file) {
+    if (-not $PreviewDir) { return }
+    $width = [int]$window.Width
+    $height = [int]$window.Height
+    $grid = $window.Content
+    $grid.Measure([Windows.Size]::new($width,$height))
+    $grid.Arrange([Windows.Rect]::new(0,0,$width,$height))
+    $grid.UpdateLayout()
+    $bitmap = [Windows.Media.Imaging.RenderTargetBitmap]::new($width,$height,96,96,[Windows.Media.PixelFormats]::Pbgra32)
+    $bitmap.Render($grid)
+    $encoder = [Windows.Media.Imaging.PngBitmapEncoder]::new()
+    $encoder.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $stream = [IO.File]::Create((Join-Path $PreviewDir ($file+'.png')))
+    try { $encoder.Save($stream) } finally { $stream.Dispose() }
 }
-function Click($id) {
-    (Control $id).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+function Trigger-Loaded {
+    $window.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.FrameworkElement]::LoadedEvent))
 }
 try {
-    # 与正在运行的用户安装保持隔离，测试副本只在本次临时目录下申请文件锁。
-    $ui = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'wsl2-window.ps1')).Replace("[Environment]::GetFolderPath('LocalApplicationData')", '$PSScriptRoot')
-    [IO.File]::WriteAllText((Join-Path $directory 'wsl2-window.ps1'),$ui,[Text.UTF8Encoding]::new($true))
+    $ui = $source.Replace("[Environment]::GetFolderPath('LocalApplicationData')", '$PSScriptRoot')
+    if ($ui -eq $source) { throw '无法确认测试窗口使用独立目录' }
+    [IO.File]::WriteAllText($uiFile,$ui,$utf8)
     $fixture = @'
 param([switch]$GuiWorker)
 if (-not $GuiWorker) { exit 8 }
@@ -35,7 +54,7 @@ function Emit($type, $stage, $message, $url='') {
     [Console]::WriteLine('NEXUS_EVENT ' + (@{type=$type;stage=$stage;message=$message;url=$url}|ConvertTo-Json -Compress))
 }
 if (Test-Path (Join-Path $PSScriptRoot 'restart')) {
-    Emit 'restart' 'wsl' '系统组件需要重启'
+    Emit 'restart' 'wsl' '需要系统重启'
     exit 3010
 }
 if (-not (Test-Path (Join-Path $PSScriptRoot 'once'))) {
@@ -43,82 +62,96 @@ if (-not (Test-Path (Join-Path $PSScriptRoot 'once'))) {
     Emit 'error' 'wsl' '测试连接失败'
     exit 1
 }
-Emit 'stage' 'wsl' '检查已有的 Linux 环境'
+Emit 'stage' 'wsl' '已找到原有 Ubuntu'
 Emit 'stage' 'panel' '正在验证面板'
-Emit 'panel' 'panel' '面板可以打开' 'http://127.0.0.1:18765/'
-Emit 'stage' 'cli' '正在安装官方 Colab CLI'
-Emit 'activity' 'cli' '正在下载 ipython'
-[Console]::WriteLine('此行是未经筛选的标准输出')
-[Console]::Error.WriteLine('此行是未经筛选的标准错误')
-while (-not (Test-Path (Join-Path $PSScriptRoot 'finish'))) { Start-Sleep -Milliseconds 100 }
+Emit 'panel' 'panel' '不应打开' 'http://example.invalid/'
 if (-not (Test-Path (Join-Path $PSScriptRoot 'lost'))) {
+    Emit 'panel' 'panel' '面板已就绪' 'http://127.0.0.1:18765/'
+    Emit 'panel' 'panel' '重复回执' 'http://127.0.0.1:18765/'
+    Emit 'stage' 'cli' '正在安装官方 Colab CLI'
+    Emit 'activity' 'cli' '正在处理依赖 ipython'
+    [Console]::WriteLine('未经筛选的输出')
+    [Console]::Error.WriteLine('未经筛选的错误')
+    while (-not (Test-Path (Join-Path $PSScriptRoot 'finish'))) { Start-Sleep -Milliseconds 70 }
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'lost'),'1')
-    Emit 'error' 'ready' 'Windows 在安装 CLI 后无法连接面板'
+    Emit 'error' 'ready' '面板连通失败'
     exit 1
 }
-Emit 'ready' 'ready' '面板和官方 CLI 均已就绪' 'http://127.0.0.1:18765/'
-[void][Console]::In.ReadToEnd()
+Emit 'ready' 'ready' '云卡面板已就绪' 'http://127.0.0.1:18765/'
+Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
+[void][Console]::OpenStandardInput().ReadByte()
 '@
-    [IO.File]::WriteAllText((Join-Path $directory 'install-wsl2.ps1'),$fixture,[Text.UTF8Encoding]::new($true))
-    $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-    $info.Arguments = '-NoLogo -NoProfile -STA -File "' + (Join-Path $directory 'wsl2-window.ps1') + '"'
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $process = [Diagnostics.Process]::Start($info)
-    $window = Wait-For { Find-Control ([Windows.Automation.AutomationElement]::RootElement) ([Windows.Automation.TreeScope]::Children) ([Windows.Automation.AutomationElement]::ProcessIdProperty) $process.Id }
-    Wait-For { (Control 'Action').Current.Name -eq '开始安装或打开' } | Out-Null
-    if (Test-Path (Join-Path $directory 'once')) { throw '用户点击前启动了安装' }
+    [IO.File]::WriteAllText($stub,$fixture,$utf8)
+    . $uiFile
+    function Start-Process { param([string]$FilePath) $opened.Add($FilePath) }
     $lockDir = [IO.Directory]::CreateDirectory((Join-Path $directory 'ColabNexus'))
     $heldLock = [IO.File]::Open((Join-Path $lockDir.FullName 'wsl2-install.lock'),'OpenOrCreate','ReadWrite','ReadWrite')
     $heldLock.Lock(0,1)
-    Click 'Action'
-    Wait-For { (Control 'Heading').Current.Name -eq '已有云卡窗口正在使用' } | Out-Null
-    if (Test-Path (Join-Path $directory 'once')) { throw '已有安装时启动了第二个工作进程' }
+    Trigger-Loaded
+    if ($session.Mode -ne 'failed' -or (Test-Path (Join-Path $directory 'once'))) { throw '未保护旧版安装锁' }
     $heldLock.Dispose(); $heldLock = $null
+    # 新一轮双击模拟，不以按键启动。
+    . $uiFile
+    Trigger-Loaded
+    if (-not $session.Worker) { throw '打开窗口没有自动检测' }
+    $pid1 = $session.Worker.Id
+    Trigger-Loaded
+    if ($session.Worker.Id -ne $pid1) { throw '重复加载启动了第二个工作进程' }
+    Wait-For { $session.Mode -eq 'failed' -and -not $session.Worker }
+    if ($controls.Message.Text -notmatch '测试连接失败') { throw '未显示可读的错误提示' }
     Click 'Action'
-    Wait-For { (Control 'Action').Current.Name -eq '重试' -and (Control 'Action').Current.IsEnabled } | Out-Null
-    if ((Control 'Message').Current.Name -notmatch '测试连接失败') { throw '错误原因未显示' }
-    Click 'Action'
-    Wait-For { (Control 'Message').Current.Name -eq '正在下载 ipython' } | Out-Null
-    if ((Control 'Elapsed').Current.Name -notmatch '3/4') { throw '当前 CLI 阶段标记不准确' }
-    if (-not (Control 'Action').Current.IsEnabled -or (Control 'Action').Current.Name -ne '打开面板') { throw 'CLI 下载期间不能打开已验证的面板' }
+    Wait-For { $controls.Message.Text -match 'ipython' }
+    if ($controls.Elapsed.Text -notmatch '3/4' -or $opened.Count -ne 1 -or $opened[0] -cne 'http://127.0.0.1:18765/') {
+        throw '未在已验证的面板可用时自动打开一次'
+    }
+    if (-not $controls.Action.IsEnabled -or $controls.Action.Content -ne '打开面板') { throw '补齐依赖期间无法重新打开面板' }
+    Show-Sample 'working'
     Click 'DetailsToggle'
-    $details = (Control 'Details').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
-    if ($details -notmatch 'ipython' -or $details -match '未经筛选') { throw '进度明细过滤错误' }
+    if ($controls.Details.Text -notmatch 'ipython' -or $controls.Details.Text -match '未经筛选') { throw '进度明细过滤错误' }
+    Click 'DetailsToggle'
     [IO.File]::WriteAllText((Join-Path $directory 'finish'),'1')
-    Wait-For { (Control 'Action').Current.Name -eq '重试' -and (Control 'Action').Current.IsEnabled } | Out-Null
-    if ((Control 'Message').Current.Name -ne 'Windows 在安装 CLI 后无法连接面板') { throw '面板失联后仍显示过期入口或隐藏了失败原因' }
+    Wait-For { $session.Mode -eq 'failed' -and -not $session.Worker }
+    if ($session.Url -or $controls.Message.Text -ne '面板连通失败') { throw '连接失败时仍显示失效入口' }
     Click 'Action'
-    Wait-For { (Control 'Heading').Current.Name -eq '云卡面板已就绪' } | Out-Null
-    if ((Control 'Elapsed').Current.Name -notmatch '4/4') { throw '完成后停留在旧的阶段标记' }
-    $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
-    if (-not $process.WaitForExit(10000) -or $process.ExitCode -ne 0) { throw '关闭窗口后未能正常释放工作进程' }
-    $process.Dispose()
+    Wait-For { $session.Mode -eq 'ready' }
+    if ($opened.Count -ne 2 -or $controls.Elapsed.Text -notmatch '4/4') { throw '缺少 panel 事件时未在 ready 自动打开，或弹了两次' }
+    Show-Sample 'ready'
+    $activePID = $session.Worker.Id
+    if (-not (Request-ExistingWindow (Get-WindowSignal $lockDir.FullName))) { throw '再次双击没有通知已有窗口' }
+    Update-Window
+    if ($opened.Count -ne 3 -or $session.Worker.Id -ne $activePID) { throw '未复用已就绪的窗口' }
+    function Start-Process { throw '模拟没有默认浏览器' }
+    Click 'Action'
+    if (-not $session.OpenFailed -or $controls.PanelLink.Visibility -ne 'Visible') { throw '浏览器失败后必须仍能复制地址' }
+    function Start-Process { param([string]$FilePath) $opened.Add($FilePath) }
+    Click 'Action'
+    if ($opened.Count -ne 4 -or $controls.Message.Text -match '无法打开') { throw '手动重开成功后应恢复就绪提示' }
+    Close-Launcher
+    if ($session.Worker -or $session.Lock) { throw '未释放工作进程或安装锁' }
     [IO.File]::WriteAllText((Join-Path $directory 'restart'),'1')
-    $process = [Diagnostics.Process]::Start($info)
-    $window = Wait-For { Find-Control ([Windows.Automation.AutomationElement]::RootElement) ([Windows.Automation.TreeScope]::Children) ([Windows.Automation.AutomationElement]::ProcessIdProperty) $process.Id }
-    Wait-For { (Control 'Action').Current.Name -eq '开始安装或打开' } | Out-Null
+    . $uiFile
+    Trigger-Loaded
+    Wait-For { $session.Mode -eq 'restart' -and -not $session.Worker }
+    if ($controls.Action.Content -ne '关闭') { throw '重启说明错误' }
+    Show-Sample 'restart'
+    . $uiFile -NativeAddress 'http://127.0.0.1:17654/'
+    Trigger-Loaded
+    if ($session.Worker -or $opened.Count -ne 5 -or $opened[4] -ne 'http://127.0.0.1:17654/') { throw '原生入口意外触发云卡检查' }
+    Show-Sample 'native'
+    . $uiFile -NativeAddress 'http://127.0.0.1:17654/' -NoAutoOpen
+    Trigger-Loaded
+    if ($session.Worker -or $opened.Count -ne 5 -or $session.Mode -ne 'native') { throw '升级后应只恢复原生状态窗口' }
     Click 'Action'
-    Wait-For { (Control 'Heading').Current.Name -eq '需要重启 Windows' -and (Control 'Action').Current.Name -eq '关闭' } | Out-Null
-    Click 'Action'
-    if (-not $process.WaitForExit(10000)) { throw '提示重启后窗口未能关闭' }
-    Write-Host '图形窗口首屏、已有安装保护、失败重试、后台进度、提前打开、日志过滤、就绪、重启提示与关闭均通过。'
+    if ($opened.Count -ne 6) { throw '更新窗口无法手动打开面板' }
+    Write-Host '通过：无点击首启、锁、重复事件、打开地址、后台依赖、错误恢复、日志过滤、关闭、重启和原生模式。'
 } finally {
     if ($heldLock) { $heldLock.Dispose() }
     [IO.File]::WriteAllText((Join-Path $directory 'finish'),'1')
-    if ($process) {
-        if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(5000) }
-        $process.Dispose()
-    }
-    foreach ($file in 'once','finish','lost','restart','wsl2-window.ps1','install-wsl2.ps1') {
+    if (Get-Command Close-Launcher -CommandType Function -ErrorAction SilentlyContinue) { Close-Launcher }
+    foreach ($file in 'once','finish','lost','restart','wsl2-window.ps1','install-wsl2.ps1','ColabNexus\wsl2-install.lock') {
         $path = Join-Path $directory $file
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
     }
-    $lockDir = Join-Path $directory 'ColabNexus'
-    if ([IO.Directory]::Exists($lockDir)) {
-        [IO.File]::Delete((Join-Path $lockDir 'wsl2-install.lock'))
-        [IO.Directory]::Delete($lockDir)
-    }
+    if ([IO.Directory]::Exists((Join-Path $directory 'ColabNexus'))) { [IO.Directory]::Delete((Join-Path $directory 'ColabNexus')) }
     [IO.Directory]::Delete($directory)
 }

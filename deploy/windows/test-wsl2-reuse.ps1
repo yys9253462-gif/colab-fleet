@@ -148,3 +148,12 @@ if ($script:probed -contains 'docker-desktop' -or $script:probed -contains 'podm
 }
 
 Write-Host '通过：默认 Ubuntu 复用、安装中对象、空白新装、多发行版、导入名称、停机预检、内部环境、错误保护。'
+
+# 无法检查的另一套系统可能持有原面板，不可悄悄改为全新安装。
+Reset-Case
+$script:registrations = @((New-Registration 'Ubuntu' $true), (New-Registration 'Debian' $false))
+$script:guestKinds = @{'Ubuntu'='ready'; 'Debian'='error'}
+Assert-ExistingBlocked
+$script:guestKinds = @{'Ubuntu'='error'; 'Debian'='managed'}
+Assert-Selected 'Debian'
+Write-Host '通过：混合发行版检测失败不会误装空面板。'

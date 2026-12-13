@@ -78,25 +78,42 @@ PY
 [[ -d /run/systemd/system && $(< /proc/1/comm) == systemd ]] ||
   die "请在「${WSL_DISTRO_NAME:-当前发行版}」的 /etc/wsl.conf 中将 [boot] 下的 systemd 设为 true。保存工作并重启该发行版后，再次打开云卡启动器。"
 
-if [[ ! -e $conf/managed ]]; then
+check_owner() {
+  [[ -f $conf/managed && -f $conf/repo && $(< "$conf/managed") == '星穹算力台 VPS 安装器 1' && $(< "$conf/repo") == "$repo" ]] ||
+    die '找到其他来源的面板，请使用原安装方式维护。'
+}
+
+missing_tools() {
+  command -v curl >/dev/null || echo curl
+  command -v python3 >/dev/null || echo python3
+  command -v ss >/dev/null || echo iproute2
+  command -v ssh >/dev/null || echo openssh-client
+  [[ -f /etc/ssl/certs/ca-certificates.crt ]] || echo ca-certificates
+}
+
+ensure_tools() {
+  local -a packages=()
+  mapfile -t packages < <(missing_tools)
+  ((${#packages[@]})) || return 0
+  echo 'NEXUS_WSL_ACTION=system-tools'
+  apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 update -qq >/dev/null 2>&1 &&
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends --reinstall "${packages[@]}" 2>&1 | installer_progress ||
+    die '无法安装系统工具，请检查软件源和网络后重试。'
+  [[ -z $(missing_tools) ]] || die '系统工具安装后仍不完整，请检查软件源和磁盘空间后重试。'
+}
+
+if [[ -e $conf/managed || -L $conf/managed ]]; then
+  # 已有面板也需要这些依赖来核验端口与使用 SSH，不重新下载面板或执行升级。
+  check_owner
+  ensure_tools
+else
   # 原安装器要求自行确认没有模式标记的保留数据，避免无人值守时替旧数据猜测运行模式。
   if [[ -e /var/lib/colab-nexus-v2-retained && ! -f /var/lib/colab-nexus-v2-retained-mode ]]; then
     die '发现旧安装保留的数据。请先在当前发行版中核对其原运行模式，并按原安装说明恢复。'
   fi
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
-  # 首次缺下载工具时把面板必需的软件包一次装齐，避免反复刷新同一套 apt 索引。
-  base_pkgs=()
-  command -v curl >/dev/null || base_pkgs+=(curl)
-  command -v python3 >/dev/null || base_pkgs+=(python3)
-  command -v ss >/dev/null || base_pkgs+=(iproute2)
-  [[ -f /etc/ssl/certs/ca-certificates.crt ]] || base_pkgs+=(ca-certificates)
-  if ((${#base_pkgs[@]})); then
-    echo 'NEXUS_WSL_ACTION=system-tools'
-    apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 update -qq >/dev/null 2>&1 &&
-      DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y --no-install-recommends "${base_pkgs[@]}" 2>&1 | installer_progress ||
-      die '无法安装系统工具，请检查软件源和网络后重试。'
-  fi
+  ensure_tools
   echo 'NEXUS_WSL_ACTION=panel-download'
   request=(curl -q --proto '=https' --proto-redir '=https' -sS --connect-timeout 10 --max-time 150)
   fetch=("${request[@]}" --fail --location --retry 2 --max-filesize 2097152)
@@ -160,10 +177,8 @@ PY
     die '安装器文件的 SHA-256 与正式发行不符，请重新下载。'
   bash "$tmp/install.sh" --install --tag "$release" --mode live --without-cli --port "$1" </dev/null 2>&1 | installer_progress ||
     die '安装未完成，处理上面的错误后再次打开云卡安装器即可重试。'
+  check_owner
 fi
-
-[[ $(< "$conf/managed") == '星穹算力台 VPS 安装器 1' && $(< "$conf/repo") == "$repo" ]] ||
-  die '找到其他来源的面板，请使用原安装方式维护。'
 echo 'NEXUS_WSL_ACTION=panel-check'
 port=$(< "$conf/port")
 valid_port "$port" || die '已有面板的端口记录无效，请在所选发行版中用 sudo colab-fleet --status 核对。'

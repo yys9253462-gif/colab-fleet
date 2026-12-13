@@ -1,23 +1,31 @@
 package windowssetup
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/windows"
 )
+
+// 只有用户在窗口中明确选择自有主机时才启动原生服务。
+var ErrNativeDesktop = errors.New("用户选择原生面板")
+
+const nativeExitCode = 42
 
 func showDialog(message string, flags uint32) (int32, error) {
 	text, err := windows.UTF16PtrFromString(message)
 	if err != nil {
 		return 0, err
 	}
-	title, _ := windows.UTF16PtrFromString("星穹算力台 · 云卡安装")
+	title, _ := windows.UTF16PtrFromString("星穹算力台 · 启动器")
 	return windows.MessageBox(0, text, title, flags|windows.MB_SETFOREGROUND)
 }
 
@@ -39,7 +47,7 @@ func Run(args []string, graphical bool) error {
 		graphical = false
 	}
 	err := runDesktopWSL2(*checkOnly, graphical)
-	if err != nil && graphical {
+	if err != nil && graphical && !errors.Is(err, ErrNativeDesktop) {
 		_, _ = showDialog(err.Error(), windows.MB_OK|windows.MB_ICONERROR)
 	}
 	return err
@@ -92,12 +100,51 @@ func runDesktopWSL2(checkOnly, graphical bool) error {
 	}
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
+		if graphical && errors.As(err, &exit) && exit.ExitCode() == nativeExitCode {
+			return ErrNativeDesktop
+		}
 		if errors.As(err, &exit) && exit.ExitCode() == 3010 {
 			return errors.New("Windows 需要重新启动才能继续。请先保存工作，重启电脑，再次打开云卡安装入口")
 		}
 		return fmt.Errorf("WSL2 步骤未完成，请查看窗口中的提示后重试：%w", err)
 	}
 	return nil
+}
+
+// 原生模式也显示状态窗口。窗口退出时停止当前进程，程序自更新时反向关闭窗口。
+func ShowNativePanel(ctx context.Context, url string, stop context.CancelFunc, noBrowser bool) {
+	defer stop()
+	if err := showNativePanel(ctx, url, noBrowser); err != nil && ctx.Err() == nil {
+		_, _ = showDialog("自有主机面板窗口无法启动。请确认 Windows PowerShell 和图形组件可用。", windows.MB_OK|windows.MB_ICONERROR)
+	}
+}
+
+func showNativePanel(ctx context.Context, url string, noBrowser bool) error {
+	const prefix = "http://127.0.0.1:"
+	port, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(url, prefix), "/"), 10, 16)
+	if err != nil || port == 0 || url != prefix+strconv.FormatUint(port, 10)+"/" {
+		return errors.New("原生面板地址无效")
+	}
+	local, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(local, "ColabNexus-Desktop-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	cmd, err := desktopWSL2Process(dir, false, true)
+	if err != nil {
+		return err
+	}
+	window := exec.CommandContext(ctx, cmd.Path, cmd.Args[1:]...)
+	window.Args = append(window.Args, "-NativeAddress", url)
+	if noBrowser {
+		window.Args = append(window.Args, "-NoAutoOpen")
+	}
+	window.Dir, window.SysProcAttr = cmd.Dir, cmd.SysProcAttr
+	return window.Run()
 }
 
 func desktopWSL2Process(dir string, checkOnly, graphical bool) (*exec.Cmd, error) {

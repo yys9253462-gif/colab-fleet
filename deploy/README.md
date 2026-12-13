@@ -26,9 +26,9 @@ sudo colab-fleet --bind-domain panel.example.com
 | 提示需要 systemd | 在目标 Linux 终端运行 `ps -p 1 -o comm=`，预期为 `systemd`。WSL2 用户先启用 systemd，重启 WSL 后重试。 |
 | 安装包下载或校验失败 | 检查服务器到 GitHub 的连通性。离线安装需重新获取同一版本的 Linux 程序、`install.sh` 和 `SHA256SUMS.txt`。 |
 | 面板未就绪或浏览器打不开 | 先查 `sudo colab-fleet --status`。未就绪时看 `sudo journalctl -u colab-nexus-v2 -n 50 --no-pager`。已就绪时按上文核对 SSH 转发的两个端口。 |
-| 账号页提示找不到官方 CLI | 在使用安装器的 VPS 上运行 `sudo colab-fleet --install-cli`。安装时需要访问 Python 软件源。Windows 用户可从[项目首页](../README.md#下载-windows-版)下载云卡图形安装器，待窗口显示云卡面板已就绪后再授权。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/) |
+| 账号页提示找不到官方 CLI | 在使用安装器的 VPS 上运行 `sudo colab-fleet --install-cli`。安装时需要访问 Python 软件源。Windows 用户可从[项目首页](../README.md#下载-windows-版)下载统一启动器，待窗口显示云卡面板已就绪后再授权。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/) |
 | 云卡窗口还在下载依赖 | 首次安装官方 CLI 需要下载 Python 软件包。窗口中「打开面板」可用后即可先设口令。窗口显示云卡面板已就绪后，可到「账号」完成授权。 |
-| Windows 启动脚本找不到 EXE | 完整解压 ZIP，将 EXE 和启动脚本放在同一目录。浏览器未自动打开时，复制控制台显示的网址。 |
+| Windows 没有自动打开网页 | 双击统一启动器后查看窗口中的阶段和提示。面板就绪后可点「打开面板」，或点「复制地址」并粘贴到本机浏览器。 |
 
 VPS 首选端口默认为 8765，遇到占用会尝试附近端口，再由系统分配。重复安装和升级沿用已保存的端口。源码构建的单机 Docker 镜像已包含官方 CLI 和 SSH，构建时需要连接镜像仓库、Go 模块源和 Python 软件源。
 
@@ -59,8 +59,8 @@ sudo colab-fleet --upgrade && sudo colab-fleet --status
 | 安装方式 | 数据位置 |
 | --- | --- |
 | VPS 安装器 | 数据位于 `/var/lib/colab-nexus-v2`，升级备份位于 `/var/backups/colab-nexus-v2`。卸载菜单会保留业务数据。 |
-| Windows 云卡安装器 | 面板在所选 WSL2 发行版中运行，数据和升级备份的位置与 VPS 安装器相同。 |
-| Windows 桌面版 | `%LOCALAPPDATA%\ColabNexus\data`。退出程序后可备份整个目录，包含 SQLite 数据及本机保险库文件。 |
+| Windows 统一启动器 · 云卡 | 面板在所选 WSL2 发行版中运行，数据和升级备份的位置与 VPS 安装器相同。 |
+| Windows 统一启动器 · 自有主机 | `%LOCALAPPDATA%\ColabNexus\data`。退出程序后可备份整个目录，包含 SQLite 数据及本机保险库文件。 |
 | 单机 Compose | `nexus_data` 命名卷保存账号环境和面板数据。 |
 
 已有管理员会话时，可在「系统设置 → 口令与会话」改密。忘记口令时，请在部署面板的机器上执行下面的恢复流程。
@@ -108,17 +108,17 @@ CGO_ENABLED=0 go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o
 
 接口变更后先运行 `go run -tags "with_quic,with_utls" ./cmd/colab-nexus openapi --out web/src/shared/api/openapi.json`，再到 `web` 目录执行 `pnpm run gen:api` 和 `pnpm run typecheck`。Go 测试依赖编译好的前端资源。
 
-从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.2.0 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
+从标签源码打发行包时，完成前端构建后可在 PowerShell 运行 `pwsh -File scripts/build-release.ps1 -Version v2.2.12 -PublicRelease -SkipWeb -SkipOpenAPI`。需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY` 和数据库口令 `NEXUS_PG_PASSWORD`，再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
 
 ## 离线核验发行包与演练回滚
 
-在受信的源码根目录使用 Python 3.11 或更高版本。把同一次公开发行的 11 个附件单独放在一个目录里，保留原文件名。验证日志请写在目录外。以下命令默认仅读取附件，失败时返回非零退出码。
+在受信的源码根目录使用 Python 3.11 或更高版本。把同一次统一启动器发行版的 10 个附件单独放在一个目录里，保留原文件名。验证日志请写在目录外。以下命令默认仅读取附件，失败时返回非零退出码。
 
 ```bash
-python -I -B scripts/verify-release.py dist --version v2.1.31
+python -I -B scripts/verify-release.py dist --version v2.2.12
 ```
 
-脚本核对完整清单、SHA-256、4 个程序的平台架构和内嵌版本标记，以及 3 个 ZIP。Windows 压缩包的两个程序、许可、声明、启动脚本和说明文件要与单独附件或源码一致。项目源码要符合公开导出规则，目录名、提交编号和数据库迁移编号也会检查。
+脚本核对完整清单、SHA-256、3 个程序的平台架构、Windows 图形子系统和内嵌版本标记，以及 3 个 ZIP。Windows 压缩包内只有一个启动器 EXE，程序、许可、声明和使用说明必须与单独附件或源码一致。v2.2.11 及以前的双入口包仍可用于旧版升级回滚验证。项目源码要符合公开导出规则，目录名、提交编号和数据库迁移编号也会检查。
 
 - 加 `--compare download`，逐件比对另一个完整目录，例如重新下载的公开附件。
 - 加 `--repo ../colab-fleet`，根据源码 ZIP 记录的提交号，与受信的本地公开仓库逐文件比对。可以再加 `--commit` 指定预期的 40 位提交号。脚本不会下载缺失的 Git 对象。
@@ -131,7 +131,7 @@ python -I -B scripts/verify-release.py dist --version v2.1.31
 ```powershell
 $newHash = (Get-FileHash -Algorithm SHA256 -LiteralPath ./dist/SHA256SUMS.txt).Hash
 $oldHash = (Get-FileHash -Algorithm SHA256 -LiteralPath ./previous-dist/SHA256SUMS.txt).Hash
-python -I -B scripts/verify-release.py ./download --version v2.1.31 --compare ./dist --smoke --sha256 $newHash --previous ./previous-download --previous-version v2.1.27 --previous-sha256 $oldHash
+python -I -B scripts/verify-release.py ./download --version v2.2.12 --compare ./dist --smoke --sha256 $newHash --previous ./previous-download --previous-version v2.2.11 --previous-sha256 $oldHash
 ```
 
 只测候选版空库启动时，省去三个 `--previous` 开头的参数。支持 Windows x64、Linux amd64 和 Linux arm64，Linux 使用普通用户。脚本复制并再次校验当前平台的面板程序，在临时目录以演练模式启动，只监听本机回环地址的临时端口。每次启动检查健康、就绪、首页、实际版本以及 SQLite 完整性和迁移编号。

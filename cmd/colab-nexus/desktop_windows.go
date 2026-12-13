@@ -2,61 +2,63 @@ package main
 
 import (
 	"context"
-
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/app"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
+	"time"
 
 	windowssetup "github.com/yys9253462-gif/colab-nexus-v2/deploy/windows"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/app"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"golang.org/x/sys/windows"
 )
 
-const desktopCLIUsage = "  desktop               在本机启动 Windows 桌面版并打开浏览器（可加 --no-browser）\n  desktop-wsl2          安装或打开 WSL2 云卡面板（--gui 图形窗口，--check 仅检查环境）\n"
-
-func launchedFromExplorer() bool {
-	parent, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(os.Getppid()))
-	if err != nil {
-		return false
-	}
-	defer windows.CloseHandle(parent)
-	buf := make([]uint16, 32768)
-	size := uint32(len(buf))
-	if err := windows.QueryFullProcessImageName(parent, 0, &buf[0], &size); err != nil {
-		return false
-	}
-	return strings.EqualFold(filepath.Base(windows.UTF16ToString(buf[:size])), "explorer.exe")
-}
+const desktopCLIUsage = `
+Windows 启动方式：
+  无参数                 打开图形启动器，自动检查 WSL2 云卡环境
+  --check                只检查 WSL2 环境
+  desktop                打开原生自有主机面板（--no-browser 静默运行）
+  desktop-wsl2           安装或打开 WSL2 云卡面板（--gui 图形窗口，--check 只检查环境）
+`
 
 func handleDesktopLaunch(args []string) (bool, error) {
-	if len(args) > 0 && args[0] == "desktop-wsl2" {
-		return true, windowssetup.Run(args[1:], false)
+	if len(args) > 0 {
+		attachCommandConsole()
 	}
-	if isWSL2Launcher(os.Args[0]) && (len(args) == 0 || strings.HasPrefix(args[0], "-")) {
-		return true, windowssetup.Run(args, true)
-	}
-	if len(args) > 0 && args[0] == "desktop-apply-update" {
-		return true, app.ApplyDesktopUpdate(args[1:])
-	}
-	doubleClick := len(args) == 0 && launchedFromExplorer()
-	// 下载栏也能直接启动发行文件，其父进程可能是浏览器。
-	releaseDefault := len(args) == 0 && strings.EqualFold(filepath.Base(os.Args[0]), "colab-nexus-v2-windows-amd64.exe")
-	if !doubleClick && !releaseDefault {
-		if len(args) == 0 || args[0] != "desktop" {
-			return false, nil
+	return dispatchDesktopLaunch(args, windowssetup.Run, startNativeDesktop, app.ApplyDesktopUpdate)
+}
+
+// 参数决定入口，不依赖浏览器、资源管理器或下载后的文件名。
+func dispatchDesktopLaunch(args []string, setup func([]string, bool) error, native func(bool) error, update func([]string) error) (bool, error) {
+	launch := func(options []string, graphical bool) (bool, error) {
+		err := setup(options, graphical)
+		if errors.Is(err, windowssetup.ErrNativeDesktop) {
+			return true, native(false)
 		}
-		args = args[1:]
+		return true, err
+	}
+	if len(args) == 0 {
+		return launch(nil, true)
+	}
+	switch args[0] {
+	case "desktop-apply-update":
+		return true, update(args[1:])
+	case "desktop-wsl2":
+		return launch(args[1:], false)
+	case "--check", "-check", "--gui", "-gui":
+		return launch(args, true)
+	case "desktop":
+	default:
+		return false, nil
 	}
 	fs := flag.NewFlagSet("desktop", flag.ContinueOnError)
-	noBrowser := fs.Bool("no-browser", false, "在控制台显示地址，手动打开浏览器")
-	if err := fs.Parse(args); err != nil {
+	noBrowser := fs.Bool("no-browser", false, "仅启动原生服务，不打开浏览器或图形窗口")
+	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return true, nil
 		}
@@ -65,13 +67,17 @@ func handleDesktopLaunch(args []string) (bool, error) {
 	if fs.NArg() > 0 {
 		return true, errors.New("用法：colab-nexus desktop [--no-browser]")
 	}
-	err := runDesktop(*noBrowser)
-	if err != nil && doubleClick {
-		msg, _ := windows.UTF16PtrFromString(err.Error())
+	return true, native(*noBrowser)
+}
+
+func startNativeDesktop(noBrowser bool) error {
+	err := runDesktop(noBrowser)
+	if err != nil && !noBrowser {
+		msg, _ := windows.UTF16PtrFromString("无法打开自有主机面板。\n" + err.Error())
 		title, _ := windows.UTF16PtrFromString("星穹算力台")
-		_, _ = windows.MessageBox(0, msg, title, windows.MB_OK|windows.MB_ICONERROR)
+		_, _ = windows.MessageBox(0, msg, title, windows.MB_OK|windows.MB_ICONERROR|windows.MB_SETFOREGROUND)
 	}
-	return true, err
+	return err
 }
 
 func runDesktop(noBrowser bool) error {
@@ -104,11 +110,18 @@ func runDesktop(noBrowser bool) error {
 	defer lock.Close()
 	err = windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped))
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
-		return fmt.Errorf("该数据目录已有桌面版正在运行，请使用原窗口中显示的网址。数据目录：%s", dataDir)
+		if noBrowser {
+			return fmt.Errorf("该数据目录已有桌面版正在运行。数据目录：%s", dataDir)
+		}
+		return reopenNativeDesktop(lock)
 	}
 	if err != nil {
 		return fmt.Errorf("锁定桌面数据目录失败：%w", err)
 	}
+	if _, err := lock.WriteAt([]byte(desktopStarting), 1); err != nil {
+		return fmt.Errorf("保存桌面实例状态失败：%w", err)
+	}
+	defer lock.Truncate(0)
 
 	settings := core.LoadSettings()
 	settings.Host, settings.Role = "127.0.0.1", core.RoleAll
@@ -138,17 +151,30 @@ func runDesktop(noBrowser bool) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	settings.RequestDesktopShutdown = cancel
-	return serveOnListener(ctx, settings, listener, func() {
+	var panelDone chan struct{}
+	err = serveOnListener(ctx, settings, listener, func() {
 		url := "http://" + listener.Addr().String() + "/"
-		log.Printf("请在本机打开 %s  首次使用请设置管理员口令。数据目录：%s；按 Ctrl+C 退出。", url, dataDir)
-		if !noBrowser {
-			watchDesktopCloudShortcut()
-			target, _ := windows.UTF16PtrFromString(url)
-			if err := windows.ShellExecute(0, nil, target, nil, nil, windows.SW_SHOWNORMAL); err != nil {
-				log.Printf("打开默认浏览器失败，请手动打开 %s", url)
-			}
+		log.Printf("原生自有主机面板已启动 %s 数据目录：%s", url, dataDir)
+		if err := saveDesktopInstance(ctx, lock, url); err != nil {
+			log.Printf("无法记录桌面实例编号，重复打开可能受影响：%v", err)
+		}
+		if !noBrowser || os.Getenv("COLAB_NEXUS_NATIVE_RESUME") == "1" {
+			panelDone = make(chan struct{})
+			go func() {
+				defer close(panelDone)
+				windowssetup.ShowNativePanel(ctx, url, cancel, noBrowser)
+			}()
 		}
 	})
+	if panelDone != nil {
+		// 服务异常退出时也要给状态窗口关闭及释放子进程的机会。
+		cancel()
+		select {
+		case <-panelDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return err
 }
 
 func desktopListener(preferred int, useSavedPort bool) (net.Listener, error) {
