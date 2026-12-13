@@ -159,10 +159,15 @@ ip_validation_cli() {
   local cmd=(bash ./menu.sh --dry-run --ip-certificate --agree-tos)
   "${cmd[@]}" --ip-validation auto </dev/null >output && grep -q '验证方式：自动' output &&
     "${cmd[@]}" --ip-validation reuse </dev/null >output && grep -q '验证方式：自动复用' output &&
+    "${cmd[@]}" --ip-validation caddy </dev/null >output && grep -q '验证方式：Caddy' output &&
     "${cmd[@]}" --ip-validation http </dev/null >output && grep -q '验证方式：HTTP-01' output &&
     "${cmd[@]}" --ip-validation alpn </dev/null >output && grep -q '验证方式：TLS-ALPN-01' output &&
     "${cmd[@]}" --ip-validation webroot --ip-webroot /var/www/example </dev/null >output &&
-    grep -q '验证方式：网站目录' output
+    grep -q '验证方式：网站目录' output &&
+    "${cmd[@]}" --ip-validation relay --ip-relay-listen 127.0.0.1:18080 </dev/null >output &&
+    grep -q '验证方式：反代转发协作' output &&
+    "${cmd[@]}" --ip-validation relay --ip-relay-listen 172.18.0.1:18080 </dev/null >output &&
+    grep -q '172.18.0.1:18080' output
 }
 ip_validation_invalid() {
   local cmd=(bash ./menu.sh --dry-run --ip-certificate --agree-tos)
@@ -173,6 +178,11 @@ ip_validation_invalid() {
     ! "${cmd[@]}" --ip-validation webroot --ip-webroot /tmp/example </dev/null >output 2>&1 &&
     ! "${cmd[@]}" --ip-validation webroot --ip-webroot /var/www/../etc </dev/null >output 2>&1 &&
     ! "${cmd[@]}" --ip-validation webroot --ip-webroot $'/var/www/example\nother' </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation relay </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 0.0.0.0:18080 </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 8.8.8.8:18080 </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 127.0.0.1:80 </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation caddy --ip-relay-listen 127.0.0.1:18080 </dev/null >output 2>&1 &&
     ! bash ./menu.sh --dry-run --install --ip-validation auto </dev/null >output 2>&1
 }
 ip_validation_existing() (
@@ -186,6 +196,10 @@ ip_validation_existing() (
   plan $'9\n\n\n' && grep -q '验证方式：网站目录 /var/www/example' output || exit 1
   bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output &&
     grep -q '验证方式：网站目录 /var/www/example' output || exit 1
+  printf 'relay\n172.18.0.1:18080\n' >config/ip-validation
+  plan $'9\n\n\n' && grep -q '验证方式：反代转发协作（临时监听 172.18.0.1:18080' output || exit 1
+  bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output &&
+    grep -q '验证方式：反代转发协作（临时监听 172.18.0.1:18080' output || exit 1
   echo 'invalid' >config/ip-validation
   if bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output 2>&1; then exit 1; fi
   rm -f config/ip-validation

@@ -58,8 +58,8 @@ func openIPHTTPS(ctx context.Context, settings core.Settings, svc *auth.Service)
 	if err != nil {
 		return nil, errors.New("无法监听独立 HTTPS 端口，请检查端口占用")
 	}
-	// IP 客户端通常不发送 SNI。保持 Certificates 为空，所有完整握手均经过回调。
-	cfg := &tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12}
+	// IP 客户端通常不发送 SNI。保持 Certificates 为空并禁用会话票据，确保每次连接均经过 GetCertificate 校验当前有效证书。
+	cfg := &tls.Config{GetCertificate: certs.get, MinVersion: tls.VersionTLS12, SessionTicketsDisabled: true}
 	return &ipHTTPS{Listener: tls.NewListener(listener, cfg), leaf: certs.current.Leaf}, nil
 }
 

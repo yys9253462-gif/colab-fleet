@@ -21,11 +21,12 @@ import (
 	"golang.org/x/crypto/acme"
 )
 
-// Options 指定公网 IP 的验证方式。Method 可为 auto、http、alpn、reuse 或 webroot。
-// Webroot 仅在 webroot 模式下填写已有 HTTP 网站的根目录。
+// Options 指定公网 IP 的验证方式。Method 可为 auto、http、alpn、reuse、caddy、webroot 或 relay。
+// Webroot 仅在 webroot 模式下填写已有 HTTP 网站的根目录；RelayListen 仅在 relay 模式下填写本机监听地址。
 type Options struct {
-	Method  string
-	Webroot string
+	Method      string
+	Webroot     string
+	RelayListen string
 }
 
 // Issue 自动选择可用的验证端口，为现有面板申请 IP 证书。
@@ -37,11 +38,13 @@ func Issue(ctx context.Context, ip, accountDir string, signer crypto.Signer) ([]
 // 调用方负责确认已同意服务条款、保护账号目录以及原子部署证书。
 func IssueWithOptions(ctx context.Context, ip, accountDir string, signer crypto.Signer, opts Options) ([]byte, error) {
 	i := issuer{
-		opts:       opts,
-		discover:   discoverLocalSite,
-		containers: discoverContainerRoots,
-		directory:  acme.LetsEncryptURL,
-		client:     &http.Client{Timeout: 30 * time.Second},
+		opts:          opts,
+		discover:      discoverLocalSite,
+		caddyDiscover: discoverCaddyBridge,
+		containers:    discoverContainerRoots,
+		localSites:    localLoopbackSites,
+		directory:     acme.LetsEncryptURL,
+		client:        &http.Client{Timeout: 30 * time.Second},
 		listen: func(ctx context.Context, addr string) (net.Listener, error) {
 			return new(net.ListenConfig).Listen(ctx, "tcp4", addr)
 		},
@@ -51,31 +54,54 @@ func IssueWithOptions(ctx context.Context, ip, accountDir string, signer crypto.
 
 // CA 和监听器只允许包内隔离测试注入，正式入口不接受任意目录地址或外部根证书。
 type issuer struct {
-	opts       Options
-	discover   siteDiscovery
-	containers func(context.Context, string) dockerPublication
-	site       *localSite
-	directory  string
-	client     *http.Client
-	roots      *x509.CertPool
-	listen     func(context.Context, string) (net.Listener, error)
+	opts          Options
+	discover      siteDiscovery
+	caddyDiscover caddyDiscovery
+	containers    func(context.Context, string) dockerPublication
+	localSites    func(string) []localSite
+	site          *localSite
+	caddy         *caddyBridge
+	relay         *relayServer
+	directory     string
+	client        *http.Client
+	roots         *x509.CertPool
+	listen        func(context.Context, string) (net.Listener, error)
 }
 
 // 只在下单之前选择通道。验证失败不再发起第二笔订单，也不停止现有网站。
 func (i *issuer) prepare(ctx context.Context, ip string) (net.Listener, error) {
 	if i.opts.Method == "webroot" {
+		if i.opts.RelayListen != "" {
+			return nil, errors.New("网站目录验证不能指定反代协作地址")
+		}
 		return nil, checkWebroot(i.opts.Webroot)
 	}
 	if i.opts.Webroot != "" {
 		return nil, errors.New("网站目录只能用于 webroot 验证")
 	}
+	if i.opts.Method == "relay" {
+		if err := validateRelayListen(i.opts.RelayListen); err != nil {
+			return nil, err
+		}
+		rs, err := startRelayServer(ctx, ip, i.opts.RelayListen, i.listen, i.probeSites(ip))
+		if err != nil {
+			return nil, err
+		}
+		i.relay = rs
+		return nil, nil
+	}
+	if i.opts.RelayListen != "" {
+		return nil, errors.New("反代协作监听地址只能用于 relay 验证")
+	}
 	var ports dockerPublication
-	if i.containers != nil && (i.opts.Method == "" || i.opts.Method == "auto" || i.opts.Method == "reuse") {
+	if i.containers != nil && (i.opts.Method == "" || i.opts.Method == "auto" || i.opts.Method == "reuse" || i.opts.Method == "caddy") {
 		ports = i.containers(ctx, ip)
 	}
 	switch i.opts.Method {
 	case "reuse":
 		return nil, i.reuseWebsite(ctx, ip, ports.roots)
+	case "caddy":
+		return nil, i.prepareCaddy(ctx, ip, ports.httpTargets)
 	case "", "auto", "http":
 		if !ports.http {
 			if ln, err := i.listen(ctx, ":80"); err == nil {
@@ -103,7 +129,43 @@ func (i *issuer) prepare(ctx context.Context, ip string) (net.Listener, error) {
 		return nil, errors.New("无法监听 TCP 443，请检查端口占用及权限，或在菜单 9 选择其他验证方式")
 	}
 	log.Print("TCP 80 和 443 均无法独占监听，正在核对现有网站和容器的静态目录。")
-	return nil, i.reuseWebsite(ctx, ip, ports.roots)
+	if err := i.reuseWebsite(ctx, ip, ports.roots); err == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, orderError("证书申请", err)
+	}
+	log.Print("未命中静态网站目录，正在尝试通过 Caddy 本机管理接口零停机临时协作。")
+	if err := i.prepareCaddy(ctx, ip, ports.httpTargets); err == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, orderError("证书申请", err)
+	}
+	return nil, buildAutoFailureError(ctx, ip, ports, i.probeSites(ip))
+}
+
+func (i *issuer) probeSites(ip string) []localSite {
+	if i.localSites != nil {
+		return i.localSites(ip)
+	}
+	return localLoopbackSites(ip)
+}
+
+func (i *issuer) prepareCaddy(ctx context.Context, ip string, containers []dockerContainerInfo) error {
+	if i.caddyDiscover == nil {
+		return errors.New("未启用 Caddy 管理接口协作探测")
+	}
+	bridge, err := i.caddyDiscover(ctx, ip, containers)
+	if err != nil {
+		return err
+	}
+	if bridge == nil {
+		return errors.New("未发现可协作的 Caddy 管理接口")
+	}
+	i.caddy = bridge
+	i.opts.Method = "caddy"
+	return nil
 }
 
 func (i *issuer) reuseWebsite(ctx context.Context, ip string, roots []string) error {
@@ -140,6 +202,7 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 	if err != nil {
 		return nil, err
 	}
+	defer i.relay.close()
 	if ln != nil {
 		defer ln.Close()
 	}
@@ -151,6 +214,10 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 		log.Print("已选择 TLS-ALPN-01，临时监听 TCP 443。请确保公网 443 可直达本机。")
 	case "webroot":
 		log.Print("已选择 HTTP-01 网站目录验证，复用现有站点，不占用监听端口。")
+	case "caddy":
+		log.Printf("已选择 HTTP-01 Caddy 内存零停机协作（%s），验证完成后立即无痕撤回，不改动磁盘配置。", i.caddy.target.label)
+	case "relay":
+		log.Printf("已选择 HTTP-01 反代转发协作（监听 %s），验证完成后立即关闭端口。", i.opts.RelayListen)
 	}
 	key, err := accountKey(dir)
 	if err != nil {
@@ -229,6 +296,10 @@ func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Liste
 		kind, channel = "tls-alpn-01", "TLS-ALPN-01（公网 TCP 443）"
 	} else if i.opts.Method == "webroot" {
 		channel = "HTTP-01（网站目录和公网 TCP 80）"
+	} else if i.opts.Method == "caddy" {
+		channel = "HTTP-01（Caddy 临时内存协作与公网 TCP 80）"
+	} else if i.opts.Method == "relay" {
+		channel = "HTTP-01（反代转发协作与公网 TCP 80）"
 	}
 	for _, ch := range auth.Challenges {
 		if ch.Type != kind {
@@ -269,6 +340,12 @@ func (i issuer) present(ctx context.Context, client *acme.Client, ln net.Listene
 		proof, err := client.HTTP01ChallengeResponse(token)
 		if err != nil {
 			return nil, errors.New("无法生成 HTTP-01 验证响应")
+		}
+		if i.opts.Method == "caddy" {
+			return i.caddy.present(ctx, ip, token, proof)
+		}
+		if i.opts.Method == "relay" {
+			return i.relay.activate(ctx, ip, token, proof)
 		}
 		if i.opts.Method == "webroot" {
 			remove, err := presentWebroot(i.opts.Webroot, token, proof)

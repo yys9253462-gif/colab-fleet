@@ -178,3 +178,58 @@ func TestIPTLSSameAddressScope(t *testing.T) {
 		t.Fatal("替换重复 SAN 不得扩大原有 IP 范围")
 	}
 }
+
+func TestIPTLSRejectsExpiredSessionTicketResume(t *testing.T) {
+	dir := t.TempDir()
+	roots := testIPCertificate(t, dir)
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(dir, "test.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	svc := auth.NewService(store, 24)
+	if _, _, err = svc.SetupAdmin(ctx, "isolated-ticket-test"); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(probe.Addr().String())
+	probe.Close()
+	cfg := core.Settings{Host: "127.0.0.1", Role: core.RoleControl, Mode: core.ModeSimulation}
+	t.Setenv("COLAB_NEXUS_IP_HTTPS_BIND", "127.0.0.1")
+	t.Setenv("COLAB_NEXUS_IP_TLS_DIR", dir)
+	t.Setenv("COLAB_NEXUS_IP_HTTPS_PORT", port)
+	ln, err := openIPHTTPS(ctx, cfg, svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: ln.handler(http.NotFoundHandler()), ErrorLog: log.New(io.Discard, "", 0)}
+	go server.Serve(ln)
+	t.Cleanup(func() { server.Close() })
+
+	cache := tls.NewLRUClientSessionCache(4)
+	clientCfg := &tls.Config{
+		RootCAs:            roots,
+		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         tls.VersionTLS12,
+		ClientSessionCache: cache,
+	}
+	conn1, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp4", ln.Addr().String(), clientCfg)
+	if err != nil {
+		t.Fatalf("首次握手失败：%v", err)
+	}
+	conn1.Close()
+
+	conn2, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp4", ln.Addr().String(), clientCfg)
+	if err != nil {
+		t.Fatalf("二次握手失败：%v", err)
+	}
+	resumed := conn2.ConnectionState().DidResume
+	conn2.Close()
+	if resumed {
+		t.Fatal("公网 IP 独立 HTTPS 监听未禁用 TLS 会话票据，客户端可通过会话恢复绕过过期拒连与热换证校验")
+	}
+}

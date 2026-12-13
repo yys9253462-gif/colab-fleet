@@ -29,19 +29,21 @@ SSH 终端运行首页的一行命令即可进入中文菜单。选 **1** 安装
 
 | 菜单 9 中的选项 | 适用条件 |
 | --- | --- |
-| **1 自动** | 优先绑定 80，无法绑定则尝试 443。两个端口都无法监听时，自动识别并复用已有网站，无需填目录。 |
+| **1 自动** | 优先绑定 80，无法绑定则尝试 443。两个端口均被占用时，依次自动复用已有网站目录、通过宿主机/Docker Caddy 本机管理接口零停机内存协作，或对宿主机标准 Nginx 临时挂载公网 IP 验证片段（签完即自动还原）。 |
 | **2 只用 80** | TCP 80 空闲且公网可直达，使用 HTTP-01。 |
 | **3 只用 443** | TCP 443 空闲且公网可直达，使用 TLS-ALPN-01。适合 80 被占用或服务商屏蔽 80 的情况。 |
 | **4 手动指定网站目录** | 供已有自定义路径的用户使用。填写宿主机上现有的网站根目录，例如 `/var/www/html`。 |
 | **5 只自动复用网站** | 直接查找公网 80 对应的网站，无需填写目录，不尝试监听任何端口。适合已有网站且 443 未对公网放行的情况。 |
+| **6 反代转发协作** | 免建目录、免重建容器。适用于 Docker Nginx、Nginx Proxy Manager、Traefik、HAProxy、1Panel 或关闭管理接口的 Caddy 等纯反代，由现有反代将 `http://公网IP/.well-known/acme-challenge/` 转发至本机校验端口（如 `127.0.0.1:18080` 或容器网桥地址 `172.x.0.1:18080`）。 |
 
 本机端口空闲不代表公网可达。请在安全组及防火墙放行所选端口，确认公网流量直达本机同一端口。自动模式在提交订单前选择端口，若 80 可监听但公网被拦截，请选 **9 → 3**，不要反复下单。证书机构只接受[规定的验证端口](https://letsencrypt.org/docs/challenge-types/)，不能用面板的 `8443` 代替。改变验证方式不用重启面板，定时续期会沿用你的设置。
 
-**如何自动识别网站？** 安装器查找常见 Nginx、Apache、Caddy、宝塔站点目录，以及 Docker 映射到宿主机 80 端口的常见静态目录绑定挂载。只在候选目录内的 `.well-known/acme-challenge/` 下独占创建临时验证文件，用公网 IP 作为 Host 从本机回读。内容完全一致才提交订单，在通知证书机构验证前再次核对。每次需要续签时重新识别，不保存猜测的目录，不修改站点配置或重启容器。
+**纯反代机器如何做到零停机、免重建容器？**
+- **Caddy（宿主机或 Docker 容器）**：默认启用本机管理接口（`127.0.0.1:2019`）时，自动模式会在验证窗口内经内存接口临时挂接单条仅匹配本次公网 IP 与随机令牌的验证路由（保留原有所有域名的 HTTPS 跳转），验证结束后立即无痕撤回，不修改磁盘 `Caddyfile`、不重启容器。
+- **宿主机标准 Nginx**：自动模式复用与绑定域名同等的安全布局校验，临时写入独立 `server_name 公网IP` 验证片段并平滑重载，签完立即删除并重载还原。
+- **其他容器或自定义反代**：选择 **9 → 6 反代转发协作**，按菜单生成的 5 行配置片段将 `/.well-known/acme-challenge/` 转发至本机校验端口；下单前会自动经公网 IP 80 端口回读随机探针，确认转发打通后才申请证书。
 
-**未匹配到网站时**，自动模式会保留原证书并在下次定时检查时重试。请确认从公网访问 `http://公网IP/.well-known/acme-challenge/<文件名>` 能取到验证文件。若 80 只返回登录页、应用首页或 API，或者网站没有可写的宿主机静态目录，需要为验证路径提供静态文件映射，或让一个验证端口空闲。本机回读无法判断公网防火墙是否放行。
-
-可运行 `sudo systemctl status colab-fleet-ip-renew.timer` 查看下次检查时间，用 `sudo journalctl -u colab-fleet-ip-renew.service -n 30` 查看最近记录。已同意协议并启用公网 IP 后，自动化部署可执行 `sudo colab-fleet --ip-certificate --agree-tos --ip-validation auto`。也可将 `auto` 换成 `http`、`alpn`、`reuse` 或 `webroot`，最后一种还需要 `--ip-webroot /var/www/html`。日常检查使用 `sudo colab-fleet --renew-ip-certificate`。
+可运行 `sudo systemctl status colab-fleet-ip-renew.timer` 查看下次检查时间，用 `sudo journalctl -u colab-fleet-ip-renew.service -n 30` 查看最近记录。已同意协议并启用公网 IP 后，自动化部署可执行 `sudo colab-fleet --ip-certificate --agree-tos --ip-validation auto`。也可将 `auto` 换成 `http`、`alpn`、`reuse`、`caddy`、`webroot`（需 `--ip-webroot`）或 `relay`（需 `--ip-relay-listen 127.0.0.1:18080`）。日常检查使用 `sudo colab-fleet --renew-ip-certificate`。
 
 选 **8** 开关 IP 入口会短暂重启面板服务，关闭会移除该入口专用的证书和续期配置。更换公网 IP 后，请关闭再开启入口并重新申请。域名入口独立管理，不再使用 IP 入口时请同时收回不需要的入站规则。
 

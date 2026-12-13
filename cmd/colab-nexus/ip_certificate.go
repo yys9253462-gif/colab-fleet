@@ -23,8 +23,9 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	ip := fs.String("ip", "", "现有 HTTPS 入口的公网 IPv4")
 	tlsDir := fs.String("tls-dir", "", "现有公网 IP 证书目录")
 	accountDir := fs.String("account-dir", "", "专用 ACME 账号目录")
-	method := fs.String("validation", "auto", "验证方式：auto、http、alpn、reuse 或 webroot")
+	method := fs.String("validation", "auto", "验证方式：auto、http、alpn、reuse、caddy、webroot 或 relay")
 	webroot := fs.String("webroot", "", "仅 webroot 模式使用的现有网站根目录")
+	relayListen := fs.String("relay-listen", "", "仅 relay 模式使用的本机回环或私网监听地址（如 127.0.0.1:18080）")
 	agreed := fs.Bool("agree-tos", false, "已同意 Let's Encrypt 订户协议")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -36,16 +37,29 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 		return errors.New("请先阅读并同意 Let's Encrypt 订户协议")
 	}
 	switch *method {
-	case "auto", "http", "alpn", "reuse":
+	case "auto", "http", "alpn", "reuse", "caddy":
 		if *webroot != "" {
 			return errors.New("仅网站目录验证可以指定 --webroot")
 		}
+		if *relayListen != "" {
+			return errors.New("仅反代转发协作可以指定 --relay-listen")
+		}
 	case "webroot":
+		if *relayListen != "" {
+			return errors.New("网站目录验证不能同时指定 --relay-listen")
+		}
 		if !filepath.IsAbs(*webroot) {
 			return errors.New("网站目录验证需要 --webroot 指定现有网站根目录的绝对路径")
 		}
+	case "relay":
+		if *webroot != "" {
+			return errors.New("反代转发协作不能同时指定 --webroot")
+		}
+		if *relayListen == "" {
+			return errors.New("反代转发协作需要 --relay-listen 指定本机监听地址")
+		}
 	default:
-		return errors.New("验证方式必须是 auto、http、alpn、reuse 或 webroot")
+		return errors.New("验证方式必须是 auto、http、alpn、reuse、caddy、webroot 或 relay")
 	}
 	addr, err := netip.ParseAddr(*ip)
 	if fs.NArg() != 0 || err != nil || !addr.Is4() || !filepath.IsAbs(*tlsDir) || !filepath.IsAbs(*accountDir) || filepath.Clean(*tlsDir) == filepath.Clean(*accountDir) {
@@ -69,7 +83,7 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	chain, err := issue(ctx, *ip, *accountDir, signer, ipcert.Options{Method: *method, Webroot: *webroot})
+	chain, err := issue(ctx, *ip, *accountDir, signer, ipcert.Options{Method: *method, Webroot: *webroot, RelayListen: *relayListen})
 	if err != nil {
 		return err
 	}

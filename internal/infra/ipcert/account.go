@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -63,17 +64,26 @@ func createAccount(root *os.Root) (*ecdsa.PrivateKey, error) {
 	if err != nil {
 		return nil, errors.New("无法编码证书账号")
 	}
-	f, err := root.OpenFile(accountFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return nil, errors.New("无法独占创建证书账号文件")
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return nil, errors.New("无法生成临时账号文件名")
 	}
+	stage := ".account-" + hex.EncodeToString(suffix) + ".tmp"
+	f, err := root.OpenFile(stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, errors.New("无法独占创建证书账号临时文件")
+	}
+	defer func() { _ = root.Remove(stage) }()
 	err = pem.Encode(f, &pem.Block{Type: "EC PRIVATE KEY", Bytes: raw})
 	if err == nil {
 		err = f.Sync()
 	}
 	if closeErr := f.Close(); err != nil || closeErr != nil {
-		_ = root.Remove(accountFile)
 		return nil, errors.New("证书账号保存失败，请检查磁盘空间和写入权限")
+	}
+	// 先写盘落稳再原子链接发布，避免写盘中途断电残留空文件永久锁死后续签发。
+	if err := root.Link(stage, accountFile); err != nil {
+		return nil, errors.New("无法独占发布证书账号文件")
 	}
 	return key, nil
 }

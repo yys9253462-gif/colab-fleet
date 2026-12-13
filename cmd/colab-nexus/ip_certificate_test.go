@@ -40,21 +40,32 @@ func TestIPCertificateConsentAndIdentity(t *testing.T) {
 	if selected.Method != "auto" || selected.Webroot != "" {
 		t.Fatal("旧命令应自动选取空闲端口")
 	}
-	for _, mode := range []string{"auto", "http", "alpn", "reuse", "webroot"} {
+	for _, mode := range []string{"auto", "http", "alpn", "reuse", "caddy", "webroot", "relay"} {
 		flags := append(args, "--agree-tos", "--validation", mode)
 		if mode == "webroot" {
 			flags = append(flags, "--webroot", dir)
 		}
+		if mode == "relay" {
+			flags = append(flags, "--relay-listen", "127.0.0.1:18080")
+		}
 		if err := runIPCertificate(flags, &output, issue); err != nil {
 			t.Errorf("验证方式 %s 无法传给签发器：%v", mode, err)
 		}
-		if selected.Method != mode || (mode == "webroot" && selected.Webroot != dir) {
+		if selected.Method != mode || (mode == "webroot" && selected.Webroot != dir) || (mode == "relay" && selected.RelayListen != "127.0.0.1:18080") {
 			t.Fatal("签发参数丢失")
 		}
 	}
-	for _, extra := range [][]string{{"--validation", "invalid"}, {"--validation", "webroot"}, {"--validation", "webroot", "--webroot", "relative"}, {"--webroot", dir}} {
+	for _, extra := range [][]string{
+		{"--validation", "invalid"},
+		{"--validation", "webroot"},
+		{"--validation", "webroot", "--webroot", "relative"},
+		{"--webroot", dir},
+		{"--validation", "relay"},
+		{"--validation", "relay", "--webroot", dir},
+		{"--validation", "caddy", "--relay-listen", "127.0.0.1:18080"},
+	} {
 		flags := append(append(args, "--agree-tos"), extra...)
-		if err := runIPCertificate(flags, &output, issue); err == nil || calls != 6 {
+		if err := runIPCertificate(flags, &output, issue); err == nil || calls != 8 {
 			t.Fatal("不应使用无效参数提交订单")
 		}
 	}

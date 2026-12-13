@@ -36,15 +36,16 @@ cat >"$app/colab-nexus" <<'STUB'
 #!/usr/bin/env bash
 set -eu
 [[ $1 == ip-certificate ]] || exit 99
-mode='' site=''
+mode='' site='' relay=''
 while (($#)); do
   case $1 in
     --validation) mode=$2; shift;;
     --webroot) site=$2; shift;;
+    --relay-listen) relay=$2; shift;;
   esac
   shift
 done
-printf '%s|%s\n' "$mode" "$site" >>"$HOME/request-options"
+printf '%s|%s|%s\n' "$mode" "$site" "$relay" >>"$HOME/request-options"
 exit 1
 STUB
 chmod 700 "$app/colab-nexus"
@@ -221,30 +222,33 @@ echo '通过 续期失败、证书 IP 不符或密钥不匹配时保留原有效
   mkdir "$work/site"
   printf '保留内容\n' >"$work/site/index.html"
   scenario=policy
-  for method in webroot reuse alpn http auto; do
-    ip_validation=$method ip_webroot='' busy_http=0
+  for method in webroot reuse caddy relay alpn http auto; do
+    ip_validation=$method ip_webroot='' ip_relay_listen='' busy_http=0
     if [[ $method == webroot ]]; then ip_webroot=$work/site; fi
+    if [[ $method == relay ]]; then ip_relay_listen=127.0.0.1:18080; fi
     if [[ $method == auto ]]; then busy_http=1; fi
-    expected="$method|$ip_webroot"
+    expected="$method|$ip_webroot|$ip_relay_listen"
+    expected_line2=$ip_webroot
+    if [[ $method == relay ]]; then expected_line2=$ip_relay_listen; fi
     : >request-options
     failure_case activate_ip_certificate
     [[ $(head -n 1 "$conf/ip-validation") == "$method" ]]
-    [[ $(sed -n '2p' "$conf/ip-validation") == "$ip_webroot" ]]
+    [[ $(sed -n '2p' "$conf/ip-validation") == "$expected_line2" ]]
     [[ $(<request-options) == "$expected" ]]
     # 定时器启动新进程时，必须重新读取配置，不能依赖上一次的内存参数。
-    ip_validation=auto ip_webroot=''
+    ip_validation=auto ip_webroot='' ip_relay_listen=''
     : >request-options
     failure_case renew_ip_certificate
     [[ $(<request-options) == "$expected" ]]
     assert_served short.pem "$ip_ca_bundle"
   done
   [[ $(<"$work/site/index.html") == 保留内容 ]]
-  echo '通过 自动及手动验证策略均传给签发器，80 被占用时自动模式仍可交由签发器选择'
+  echo '通过 自动、Caddy 协作及反代转发策略均传给签发器，80 被占用时自动模式仍可交由签发器选择'
   rm -- "$conf/ip-validation"
   : >request-options
-  ip_validation=http ip_webroot=''
+  ip_validation=http ip_webroot='' ip_relay_listen=''
   failure_case renew_ip_certificate
-  [[ $(<request-options) == 'auto|' ]]
+  [[ $(<request-options) == 'auto||' ]]
   echo '通过 旧版缺少策略文件时使用自动验证'
   ip_validation=alpn
   failure_case activate_ip_certificate

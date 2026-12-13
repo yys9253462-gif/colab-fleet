@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	dockerInspectFormat = `{"ports":{{json .NetworkSettings.Ports}},"mounts":{{json .Mounts}}}`
+	dockerInspectFormat = `{"name":{{json .Name}},"pid":{{json .State.Pid}},"ports":{{json .NetworkSettings.Ports}},"networks":{{json .NetworkSettings.Networks}},"mounts":{{json .Mounts}}}`
 	maxDockerOutput     = 64 << 10
 	maxContainers       = 8
 	maxContainerRoots   = 6
@@ -24,8 +24,26 @@ const (
 var containerID = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type dockerMetadata struct {
-	Ports  map[string][]struct{ HostIP, HostPort string }
-	Mounts []struct{ Type, Source, Destination string }
+	Name     string
+	PID      int
+	Ports    map[string][]struct{ HostIP, HostPort string }
+	Networks map[string]struct{ Gateway string }
+	Mounts   []struct{ Type, Source, Destination string }
+}
+
+type dockerContainerInfo struct {
+	Name          string
+	PID           int
+	ContainerPort string
+	Gateways      []string
+}
+
+func (c dockerContainerInfo) displayName() string {
+	name := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+	if name == "" {
+		return "未知容器"
+	}
+	return name
 }
 
 type dockerQuery func(context.Context, ...string) ([]byte, error)
@@ -34,6 +52,7 @@ type dockerQuery func(context.Context, ...string) ([]byte, error)
 type dockerPublication struct {
 	http, https bool
 	roots       []string
+	httpTargets []dockerContainerInfo
 }
 
 // 将配置定位到空的进程目录，不加载用户自己的 Docker 上下文或认证配置。
@@ -88,9 +107,27 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 		if dec.Decode(&info) != nil {
 			return nil
 		}
-		if !info.servesHTTP(ip) {
+		targetPort := info.httpTargetPort(ip)
+		if targetPort == "" {
 			continue
 		}
+		var gateways []string
+		for _, netMeta := range info.Networks {
+			gw, gwErr := netip.ParseAddr(strings.TrimSpace(netMeta.Gateway))
+			if gwErr == nil && gw.Is4() && (gw.IsPrivate() || gw.IsLinkLocalUnicast()) {
+				g := gw.String()
+				if !slices.Contains(gateways, g) {
+					gateways = append(gateways, g)
+				}
+			}
+		}
+		slices.Sort(gateways)
+		d.httpTargets = append(d.httpTargets, dockerContainerInfo{
+			Name:          strings.TrimPrefix(strings.TrimSpace(info.Name), "/"),
+			PID:           info.PID,
+			ContainerPort: targetPort,
+			Gateways:      gateways,
+		})
 		for _, mount := range info.Mounts {
 			if ctx.Err() != nil {
 				return nil
@@ -101,7 +138,7 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 			// 容器侧挂载为只读也可验证，文件由宿主机在已核实的目录创建。
 			root := mount.Source
 			switch mount.Destination {
-			case "/usr/share/nginx/html", "/usr/share/caddy", "/usr/local/apache2/htdocs", "/var/www/html", "/var/www/localhost/htdocs", "/www/wwwroot/default":
+			case "/usr/share/nginx/html", "/usr/share/caddy", "/usr/local/apache2/htdocs", "/var/www/html", "/var/www/localhost/htdocs", "/www/wwwroot/default", "/srv/www", "/var/www/acme", "/var/www/acme-challenge":
 			case "/www/wwwroot":
 				root += "/default"
 			case "/var/www":
@@ -121,17 +158,27 @@ func (d *dockerPublication) discoverContainers(ctx context.Context, ip string, r
 }
 
 func (d dockerMetadata) servesHTTP(ip string) bool {
-	for port, bindings := range d.Ports {
+	return d.httpTargetPort(ip) != ""
+}
+
+func (d dockerMetadata) httpTargetPort(ip string) string {
+	ports := make([]string, 0, len(d.Ports))
+	for port := range d.Ports {
+		ports = append(ports, port)
+	}
+	slices.Sort(ports)
+	for _, port := range ports {
 		if !dockerTCPPort(port) {
 			continue
 		}
-		for _, b := range bindings {
+		for _, b := range d.Ports[port] {
 			if b.HostPort == "80" && (b.HostIP == "0.0.0.0" || b.HostIP == ip) {
-				return true
+				target, _ := strings.CutSuffix(port, "/tcp")
+				return target
 			}
 		}
 	}
-	return false
+	return ""
 }
 
 func dockerTCPPort(port string) bool {

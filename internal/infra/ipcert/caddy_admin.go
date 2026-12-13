@@ -1,0 +1,349 @@
+package ipcert
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	caddyAdminAddr      = "127.0.0.1:2019"
+	caddyTempServerID   = "colab_fleet_acme_http"
+	caddyTempRouteID    = "colab_fleet_ip_acme"
+	maxCaddyConfigBytes = 2 << 20
+)
+
+type caddyTarget struct {
+	label     string
+	httpPort  string
+	adminBase string
+	dial      func(context.Context, string, string) (net.Conn, error)
+}
+
+type caddyBridge struct {
+	target caddyTarget
+	site   localSite
+}
+
+type caddyServerMeta struct {
+	Listen []string          `json:"listen"`
+	Routes []json.RawMessage `json:"routes"`
+}
+
+type caddyDiscovery func(context.Context, string, []dockerContainerInfo) (*caddyBridge, error)
+
+func discoverCaddyBridge(ctx context.Context, ip string, containers []dockerContainerInfo) (*caddyBridge, error) {
+	return discoverCaddyWithTargets(ctx, ip, defaultCaddyTargets(containers), localLoopbackSites(ip))
+}
+
+func defaultCaddyTargets(containers []dockerContainerInfo) []caddyTarget {
+	targets := make([]caddyTarget, 0, len(containers)+1)
+	seenHost := false
+	for _, c := range containers {
+		if c.PID <= 1 {
+			continue
+		}
+		port := c.ContainerPort
+		if port == "" {
+			port = "80"
+		}
+		dial, sameNetNS, ok := containerAdminDialer(c.PID)
+		if !ok {
+			continue
+		}
+		if sameNetNS {
+			if seenHost {
+				continue
+			}
+			seenHost = true
+			targets = append(targets, caddyTarget{
+				label:     "宿主机网络 Caddy（" + c.displayName() + "）",
+				httpPort:  port,
+				adminBase: "http://" + caddyAdminAddr,
+			})
+			continue
+		}
+		targets = append(targets, caddyTarget{
+			label:     "Docker 容器 " + c.displayName(),
+			httpPort:  port,
+			adminBase: "http://" + caddyAdminAddr,
+			dial:      dial,
+		})
+	}
+	if !seenHost {
+		targets = append(targets, caddyTarget{
+			label:     "宿主机 Caddy",
+			httpPort:  "80",
+			adminBase: "http://" + caddyAdminAddr,
+		})
+	}
+	return targets
+}
+
+func discoverCaddyWithTargets(ctx context.Context, ip string, targets []caddyTarget, sites []localSite) (*caddyBridge, error) {
+	check, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	for _, target := range targets {
+		if check.Err() != nil {
+			return nil, check.Err()
+		}
+		if _, err := target.inspectServers(check); err != nil {
+			continue
+		}
+		nonce := make([]byte, 48)
+		if _, err := rand.Read(nonce); err != nil {
+			return nil, errors.New("无法生成 Caddy 验证预检内容")
+		}
+		token := base64.RawURLEncoding.EncodeToString(nonce[:24])
+		proof := base64.RawURLEncoding.EncodeToString(nonce[24:])
+		cleanup, err := target.inject(check, ip, token, proof)
+		if err != nil {
+			continue
+		}
+		matched := localSite{}
+		for _, site := range sites {
+			if site.serves(check, ip, token, proof) {
+				matched = site
+				break
+			}
+		}
+		cleanup()
+		if matched.httpAddr != "" {
+			return &caddyBridge{target: target, site: matched}, nil
+		}
+	}
+	if check.Err() != nil {
+		return nil, check.Err()
+	}
+	return nil, errors.New("未找到可通过本机管理接口临时协作的 Caddy 服务")
+}
+
+func (b *caddyBridge) present(ctx context.Context, ip, token, proof string) (func(), error) {
+	cleanup, err := b.target.inject(ctx, ip, token, proof)
+	if err != nil {
+		return nil, err
+	}
+	if !b.site.serves(ctx, ip, token, proof) {
+		cleanup()
+		return nil, errors.New("Caddy 临时验证路由未能从公网 80 端口读回，已撤回配置")
+	}
+	return cleanup, nil
+}
+
+func (t caddyTarget) httpClient(timeout time.Duration) *http.Client {
+	tr := &http.Transport{
+		DisableKeepAlives:      true,
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16384,
+	}
+	if t.dial != nil {
+		tr.DialContext = t.dial
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+func (t caddyTarget) adminURL(suffix string) string {
+	base := t.adminBase
+	if base == "" {
+		base = "http://" + caddyAdminAddr
+	}
+	return strings.TrimRight(base, "/") + suffix
+}
+
+func (t caddyTarget) inspectServers(ctx context.Context) (map[string]caddyServerMeta, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, t.adminURL("/config/apps/http/servers"), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := t.httpClient(2 * time.Second).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Caddy 管理接口返回状态 %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxCaddyConfigBytes+1))
+	if err != nil || len(raw) > maxCaddyConfigBytes {
+		return nil, errors.New("Caddy 运行配置超出读取限制")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("Caddy 尚未启用 HTTP 服务")
+	}
+	var servers map[string]caddyServerMeta
+	if err := json.Unmarshal(trimmed, &servers); err != nil || len(servers) == 0 {
+		return nil, errors.New("Caddy 运行配置不是有效的 HTTP 服务列表")
+	}
+	return servers, nil
+}
+
+func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(), error) {
+	// 若上次运行被强杀残留了本工具专属临时项，先清理自身标识再重新挂载，绝不碰用户配置。
+	t.deletePath(caddyTempRouteURL())
+	t.deletePath("/config/apps/http/servers/" + caddyTempServerID)
+
+	servers, err := t.inspectServers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	port := t.httpPort
+	if port == "" {
+		port = "80"
+	}
+	route := map[string]any{
+		"@id": caddyTempRouteID,
+		"match": []map[string]any{{
+			"host":   []string{ip},
+			"method": []string{http.MethodGet},
+			"path":   []string{"/.well-known/acme-challenge/" + token},
+		}},
+		"handle": []map[string]any{{
+			"handler":     "static_response",
+			"status_code": http.StatusOK,
+			"headers":     map[string][]string{"Content-Type": {"application/octet-stream"}},
+			"body":        proof,
+		}},
+		"terminal": true,
+	}
+
+	serverName, hasRoutes := findCaddyHTTPServer(servers, ip, port)
+	var cleanupPath string
+	if serverName == "" {
+		// 仅配了 HTTPS 域名（例如 :443）时，临时挂接最小 HTTP 服务；Caddy 会自动保留所有域名的 HTTPS 跳转。
+		serverBody := map[string]any{
+			"listen": []string{":" + port},
+			"routes": []any{route},
+		}
+		targetPath := "/config/apps/http/servers/" + caddyTempServerID
+		if err := t.sendJSON(ctx, http.MethodPut, targetPath, serverBody); err != nil {
+			return nil, fmt.Errorf("向 %s 临时挂接 80 验证服务失败：%w", t.label, err)
+		}
+		cleanupPath = targetPath
+	} else {
+		escaped := url.PathEscape(serverName)
+		if hasRoutes {
+			// PUT 到 routes/0 在 Caddy 管理接口中表示在首位插入，不覆盖用户原有任何路由。
+			if err := t.sendJSON(ctx, http.MethodPut, "/config/apps/http/servers/"+escaped+"/routes/0", route); err != nil {
+				return nil, fmt.Errorf("向 %s 首位插入临时验证路由失败：%w", t.label, err)
+			}
+		} else {
+			if err := t.sendJSON(ctx, http.MethodPut, "/config/apps/http/servers/"+escaped+"/routes", []any{route}); err != nil {
+				return nil, fmt.Errorf("向 %s 写入临时验证路由失败：%w", t.label, err)
+			}
+		}
+		cleanupPath = caddyTempRouteURL()
+	}
+
+	return sync.OnceFunc(func() {
+		t.deletePath(cleanupPath)
+	}), nil
+}
+
+func caddyTempRouteURL() string {
+	return "/id/" + caddyTempRouteID
+}
+
+func (t caddyTarget) sendJSON(ctx context.Context, method, path string, body any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, method, t.adminURL(path), bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := t.httpClient(3 * time.Second).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("状态码 %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (t caddyTarget) deletePath(path string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.adminURL(path), nil)
+	if err != nil {
+		return
+	}
+	resp, err := t.httpClient(4 * time.Second).Do(req)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+}
+
+// 查找已经显式监听目标 HTTP 端口的服务名；优先精确匹配公网 IP，其次通配监听。
+func findCaddyHTTPServer(servers map[string]caddyServerMeta, ip, port string) (string, bool) {
+	names := make([]string, 0, len(servers))
+	for name := range servers {
+		if name == caddyTempServerID {
+			continue
+		}
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var wildcardName string
+	var wildcardRoutes bool
+	for _, name := range names {
+		meta := servers[name]
+		for _, raw := range meta.Listen {
+			kind := matchCaddyListenPort(raw, ip, port)
+			if kind == 2 {
+				return name, len(meta.Routes) > 0
+			}
+			if kind == 1 && wildcardName == "" {
+				wildcardName = name
+				wildcardRoutes = len(meta.Routes) > 0
+			}
+		}
+	}
+	return wildcardName, wildcardRoutes
+}
+
+// 返回 2 表示精确绑定该公网 IP，1 表示通配监听目标端口，0 表示不匹配。
+func matchCaddyListenPort(raw, ip, port string) int {
+	addr := strings.TrimSpace(raw)
+	for _, prefix := range []string{"tcp/", "tcp4/", "tcp6/"} {
+		if trimmed, ok := strings.CutPrefix(addr, prefix); ok {
+			addr = trimmed
+			break
+		}
+	}
+	host, p, err := net.SplitHostPort(addr)
+	if err != nil || p != port {
+		return 0
+	}
+	switch host {
+	case ip:
+		return 2
+	case "", "0.0.0.0", "::", "*":
+		return 1
+	default:
+		return 0
+	}
+}

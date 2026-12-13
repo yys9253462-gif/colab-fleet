@@ -24,7 +24,8 @@ ip_acme_dir="$conf/ip-acme"
 ip_renew_unit=/etc/systemd/system/colab-fleet-ip-renew
 ip_ca_bundle=/etc/ssl/certs/ca-certificates.crt
 ip_agree=0
-ip_validation=auto ip_webroot='' ip_method_given=0
+ip_validation=auto ip_webroot='' ip_relay_listen='' ip_method_given=0
+ip_nginx_challenge='' ip_nginx_expected_layout=''
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
@@ -49,7 +50,7 @@ help_text() {
   bash install.sh --upgrade [--tag v版本]
   bash install.sh --bind-domain panel.example.com
   bash install.sh --ip-certificate --agree-tos  确认同意 Let's Encrypt 条款并为已有 IP 入口启用自动签发
-    [--ip-validation auto|http|alpn|reuse|webroot] [--ip-webroot 网站根目录]
+    [--ip-validation auto|http|alpn|reuse|caddy|webroot|relay] [--ip-webroot 网站根目录] [--ip-relay-listen 127.0.0.1:18080]
   bash install.sh --renew-ip-certificate       检查已启用的 IP 证书，仅需续期时申请
   bash install.sh --reload-certificate   核对其他 Nginx 站点配置，并加载已签发的面板证书
   bash install.sh --install-cli | --status | --remove
@@ -73,6 +74,7 @@ while (($#)); do
     --agree-tos) ip_agree=1;;
     --ip-validation) value "$@"; ip_validation=$2; ip_method_given=1; shift;;
     --ip-webroot) value "$@"; ip_webroot=$2; ip_method_given=1; shift;;
+    --ip-relay-listen) value "$@"; ip_relay_listen=$2; ip_method_given=1; shift;;
     --repo|--tag|--port|--mode|--domain|--assets-dir)
       value "$@"; case "$1" in
         --repo) repo=$2;; --tag) tag=$2;; --port) port=$2;; --mode) mode=$2;;
@@ -148,33 +150,56 @@ ip_webroot_allowed() {
     /tmp/*|/var/tmp/*|/run/*|/var/run/*|/etc/*|/root/*|/dev/*|/proc/*|/sys/*|/boot/*|/var/lib/docker/*) return 1;;
   esac
 }
+ip_relay_listen_allowed() {
+  local raw=$1 host port a b c d
+  [[ $raw =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3}):([1-9][0-9]{0,4})$ ]] || return 1
+  a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]} port=${BASH_REMATCH[5]}
+  host="$a.$b.$c.$d"
+  ((a<256 && b<256 && c<256 && d<256 && port>=1024 && port<=65535)) || return 1
+  [[ $host != 0.0.0.0 ]] || return 1
+  ((a==127 || a==10 || (a==172 && b>=16 && b<=31) || (a==192 && b==168) || (a==169 && b==254)))
+}
 validate_ip_method() {
+  local relay=${ip_relay_listen:-}
   case $ip_validation in
-    auto|http|alpn|reuse) [[ -z $ip_webroot ]] || die '仅网站目录验证可以指定 --ip-webroot。';;
+    auto|http|alpn|reuse|caddy)
+      [[ -z $ip_webroot ]] || die '仅网站目录验证可以指定 --ip-webroot。'
+      [[ -z $relay ]] || die '仅反代转发协作可以指定 --ip-relay-listen。';;
     webroot)
+      [[ -z $relay ]] || die '网站目录验证不能同时指定 --ip-relay-listen。'
       ip_webroot_allowed "$ip_webroot" || die '请提供网站根目录的绝对路径，不能使用系统目录、临时目录或路径跳转。';;
-    *) die '验证方式仅支持 auto、http、alpn、reuse、webroot。';;
+    relay)
+      [[ -z $ip_webroot ]] || die '反代转发协作不能同时指定 --ip-webroot。'
+      ip_relay_listen_allowed "$relay" || die '请提供合法的本机回环或私网/容器网桥监听地址（格式 IP:端口，端口 1024 至 65535，例如 127.0.0.1:18080）。';;
+    *) die '验证方式仅支持 auto、http、alpn、reuse、caddy、webroot、relay。';;
   esac
 }
 read_ip_validation() {
   local file=$conf/ip-validation
   local -a lines=()
-  ip_validation=auto ip_webroot=''
+  ip_validation=auto ip_webroot='' ip_relay_listen=''
   if [[ -e $file || -L $file ]]; then
     [[ -f $file && ! -L $file && $(stat -c %s "$file") -le 4096 ]] || die '证书验证配置异常，拒绝读取。'
     mapfile -t lines < "$file"
     ((${#lines[@]}==1 || ${#lines[@]}==2)) || die 'IP 验证配置格式错误。'
-    ip_validation=${lines[0]} ip_webroot=${lines[1]:-}
+    ip_validation=${lines[0]}
+    if [[ $ip_validation == relay ]]; then
+      ip_relay_listen=${lines[1]:-}
+    else
+      ip_webroot=${lines[1]:-}
+    fi
     validate_ip_method
   fi
 }
 ip_method_hint() {
   case $ip_validation in
-    auto) say '验证方式：自动。优先使用 TCP 80，其次 443，均被占用时自动识别并复用已有网站。';;
+    auto) say '验证方式：自动。优先使用 TCP 80 / 443，均被占用时自动识别并复用网站、Caddy 零停机内存协作或宿主机 Nginx 临时校验。';;
     reuse) say '验证方式：自动复用公网 TCP 80 的已有网站，无需填写目录。';;
+    caddy) say '验证方式：Caddy 零停机内存协作（不改磁盘配置、不重启容器）。';;
     http) say '验证方式：HTTP-01，公网 TCP 80 需要空闲且放行。';;
     alpn) say '验证方式：TLS-ALPN-01，公网 TCP 443 需要空闲且直达本机。';;
     webroot) say "验证方式：网站目录 $ip_webroot，复用公网 TCP 80 的现有网站。";;
+    relay) say "验证方式：反代转发协作（临时监听 ${ip_relay_listen:-}，由现有反代转发公网 80 的验证路径）。";;
   esac
 }
 # IP_METHOD_END
@@ -189,30 +214,66 @@ show_ip_ports() {
     fi
   done
 }
+suggest_relay_listen() {
+  local gw=''
+  if command -v docker >/dev/null 2>&1 && [[ -S /run/docker.sock ]]; then
+    gw=$(docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null | awk '/(0\.0\.0\.0:80->|:'"${public_ip:-__none__}"':80->)/{print $1; exit}' |
+      xargs -r docker inspect --format '{{range .NetworkSettings.Networks}}{{if .Gateway}}{{.Gateway}}{{"\n"}}{{end}}{{end}}' 2>/dev/null |
+      awk '/^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/{print; exit}' || true)
+  fi
+  if [[ -n $gw ]]; then printf '%s:18080\n' "$gw"; else printf '127.0.0.1:18080\n'; fi
+}
+show_ip_relay_guide() {
+  local target=$1 ip=${public_ip:-你的公网IP}
+  say ''
+  say '  请将以下任一 5 行配置加入现有反代并重载（不影响既有域名，无需挂载目录或重建容器）：'
+  say "  ── Caddy 示例 ──"
+  say "  http://$ip {"
+  say "      handle /.well-known/acme-challenge/* { reverse_proxy $target }"
+  say '      respond 404'
+  say '  }'
+  say "  ── Nginx 示例 ──"
+  say "  server { listen 80; server_name $ip;"
+  say "      location ^~ /.well-known/acme-challenge/ { proxy_pass http://$target; }"
+  say '      location / { return 404; }'
+  say '  }'
+  say ''
+}
 ask_ip_method() {
-  local choice default path
+  local choice default path listen_addr suggested
   read_ip_validation
-  case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; reuse) default=5;; esac
+  case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; reuse) default=5;; relay) default=6;; caddy) default=1;; esac
   show_ip_ports
-  say '  [1] 自动（先 80，再 443，都占用时自动复用网站，无需填目录）'
+  say '  [1] 自动（推荐：空闲 80/443 → 复用网站 → Caddy/Nginx 零停机协作）'
   say '  [2] 只用 80（HTTP-01）    [3] 只用 443（TLS-ALPN-01）'
   say '  [4] 手动指定网站目录      [5] 只自动复用网站（不监听端口）'
+  say '  [6] 反代转发协作（免挂载目录，适用于 Docker/NPM/Traefik/自定义反代）'
   say '  [0] 取消，原设置不变'
   while :; do
     choice=$(ask '选择验证方式，后续续期也会使用' "$default")
     case $choice in
-      1) ip_validation=auto ip_webroot=''; break;;
-      2) ip_validation=http ip_webroot=''; break;;
-      3) ip_validation=alpn ip_webroot=''; break;;
-      5) ip_validation=reuse ip_webroot=''; break;;
+      1) ip_validation=auto ip_webroot='' ip_relay_listen=''; break;;
+      2) ip_validation=http ip_webroot='' ip_relay_listen=''; break;;
+      3) ip_validation=alpn ip_webroot='' ip_relay_listen=''; break;;
+      5) ip_validation=reuse ip_webroot='' ip_relay_listen=''; break;;
       4) say '请填公网 IP 默认网站在宿主机上的实际根目录，不要包含 .well-known/acme-challenge。'
          say '需要能从公网 http://该IP/.well-known/acme-challenge/ 读取该目录下的验证文件。'
          path=$(ask '网站根目录（例如 /var/www/html，输入 0 取消）' "$ip_webroot")
          [[ $path != 0 ]] || { say '已取消，原设置不变。'; exit 0; }
-         if ip_webroot_allowed "$path"; then ip_validation=webroot ip_webroot=$path; break; fi
+         if ip_webroot_allowed "$path"; then ip_validation=webroot ip_webroot=$path ip_relay_listen=''; break; fi
          say '请提供可供网站访问的绝对目录，不能使用系统或临时目录。';;
+      6) suggested=${ip_relay_listen:-$(suggest_relay_listen)}
+         say '本机在验证期间临时监听该端口（仅 5～10 秒，签完立即关闭），请让现有反代转发公网 80 的验证路径到此地址。'
+         listen_addr=$(ask '本机校验监听地址（宿主机反代用 127.0.0.1:18080，Docker 反代用网桥网关如 172.18.0.1:18080，输入 0 取消）' "$suggested")
+         [[ $listen_addr != 0 ]] || { say '已取消，原设置不变。'; exit 0; }
+         if ip_relay_listen_allowed "$listen_addr"; then
+           ip_validation=relay ip_webroot='' ip_relay_listen=$listen_addr
+           show_ip_relay_guide "$ip_relay_listen"
+           break
+         fi
+         say '请输入合法的本机回环或私网 IPv4:端口（端口 1024 至 65535），不要填 0.0.0.0 或公网 IP。';;
       0) say '已取消，原设置不变。'; exit 0;;
-      *) say '请输入 0 至 5 之间的选项。';;
+      *) say '请输入 0 至 6 之间的选项。';;
     esac
   done
 }
@@ -488,6 +549,7 @@ cleanup() {
       say '已恢复原监听配置。重新打开菜单选 8 可重试。'
     fi
   fi
+  if [[ -n ${ip_nginx_challenge:-} ]]; then ip_nginx_cleanup || true; fi
   if ((rollback_nginx)); then nginx_restore; fi
   if ((rollback_proxy)); then
     cp -p -- "$tmp/Caddyfile.before" "$caddyfile"
@@ -897,11 +959,80 @@ except (OSError,ValueError):
     sys.exit(1)
 PY
 }
+ip_nginx_cleanup() {
+  [[ -n ${ip_nginx_challenge:-} ]] || return 0
+  local file=$ip_nginx_challenge expected=${ip_nginx_expected_layout:-}
+  ip_nginx_challenge='' ip_nginx_expected_layout=''
+  rm -f -- "$file"
+  if [[ -n $expected ]] && declare -F nginx_layout >/dev/null; then
+    local current
+    if current=$(nginx_layout snapshot 2>/dev/null) && [[ $current == "$expected" ]]; then
+      nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+    fi
+  fi
+}
+issue_ip_via_host_nginx() {
+  local out=$1 layout nginx_site_path nginx_v6_http ip_webroot_tmp challenge receipt attempt rc=1
+  local -a settings
+  command -v nginx >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 || return 1
+  ss -Hlntp '( sport = :80 )' 2>/dev/null | grep -F '"nginx"' >/dev/null || return 1
+  declare -F nginx_layout >/dev/null || return 1
+  layout=$(domain=$public_ip nginx_layout add 2>/dev/null) || return 1
+  mapfile -t settings <<<"$layout"
+  nginx_site_path=${settings[0]} nginx_v6_http=${settings[1]} ip_nginx_expected_layout=${settings[3]}
+  local challenge_conf=${nginx_site_path%/*}/zzzz-colab-fleet-ip-challenge.conf
+  [[ ! -e $challenge_conf && ! -L $challenge_conf ]] || return 1
+  ip_webroot_tmp=/var/www/colab-fleet-ip-acme
+  [[ ! -L $ip_webroot_tmp ]] || return 1
+  install -d -m 0755 "$ip_webroot_tmp" "$ip_webroot_tmp/.well-known" "$ip_webroot_tmp/.well-known/acme-challenge"
+  {
+    printf 'server {\n    listen 80;\n'
+    if [[ $nginx_v6_http == yes ]]; then printf '    listen [::]:80;\n'; fi
+    cat <<NGINX
+    server_name $public_ip;
+    if (\$host != $public_ip) { return 404; }
+    location ^~ /.well-known/acme-challenge/ { root $ip_webroot_tmp; }
+    location / { return 404; }
+}
+NGINX
+  } > "$tmp/ip-nginx-challenge.conf"
+  ip_nginx_challenge=$challenge_conf
+  install -m 0644 "$tmp/ip-nginx-challenge.conf" "$challenge_conf"
+  local current
+  if current=$(nginx_layout snapshot 2>/dev/null) && [[ $current == "$ip_nginx_expected_layout" ]] &&
+      nginx -t >"$tmp/ip-nginx-test.log" 2>&1 && systemctl reload nginx; then
+    challenge=$(mktemp "$ip_webroot_tmp/.well-known/acme-challenge/fleet-ip-XXXXXXXX")
+    printf '%s' "${challenge##*/}" > "$challenge"; chmod 0644 "$challenge"
+    receipt=''
+    for attempt in {1..15}; do
+      receipt=$(curl -q --noproxy '*' -fsS --max-time 2 -H "Host: $public_ip" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
+      if [[ $receipt == "${challenge##*/}" ]]; then break; fi
+      sleep .2
+    done
+    rm -f -- "$challenge"
+    if [[ $receipt == "${challenge##*/}" ]]; then
+      say '检测到宿主机 Nginx 占用 80 端口，已挂载独立临时公网 IP 验证配置（零停机，签完即自动还原）。'
+      if "$app/colab-nexus" ip-certificate --ip "$public_ip" --account-dir "$ip_acme_dir" \
+          --tls-dir "$ip_dir" --agree-tos --validation webroot --webroot "$ip_webroot_tmp" >"$out"; then
+        rc=0
+      fi
+    fi
+  fi
+  ip_nginx_cleanup
+  return "$rc"
+}
 issue_ip_certificate() {
   local args=(--validation "$ip_validation")
   if [[ $ip_validation == webroot ]]; then args+=(--webroot "$ip_webroot"); fi
-  "$app/colab-nexus" ip-certificate --ip "$public_ip" --account-dir "$ip_acme_dir" \
-    --tls-dir "$ip_dir" --agree-tos "${args[@]}" >"$1"
+  if [[ $ip_validation == relay ]]; then args+=(--relay-listen "${ip_relay_listen:-}"); fi
+  if "$app/colab-nexus" ip-certificate --ip "$public_ip" --account-dir "$ip_acme_dir" \
+      --tls-dir "$ip_dir" --agree-tos "${args[@]}" >"$1"; then
+    return 0
+  fi
+  if [[ $ip_validation == auto ]] && declare -F issue_ip_via_host_nginx >/dev/null && issue_ip_via_host_nginx "$1"; then
+    return 0
+  fi
+  return 1
 }
 replace_ip_certificate() {
   local stage
@@ -923,20 +1054,32 @@ renew_ip_certificate() {
     say '公网 IP 正式证书剩余有效期超过 60 小时，无需续期。'
     return 0
   fi
+  # 下单前先核验面板主服务在线且监听公网端口，避免异常停服时定时续期每 6 小时白耗 Let's Encrypt 额度。
+  systemctl is-active --quiet "$service" || die "面板服务 $service 未运行，已取消本次证书申请以保护上游额度。"
+  if command -v ss >/dev/null 2>&1 && [[ -z $(ss -H -lnt "sport = :$public_port" 2>/dev/null) ]]; then
+    die "面板未监听公网端口 $public_port，已取消本次证书申请以保护上游额度。请先检查服务日志。"
+  fi
   say "正在为 $public_ip 申请 Let's Encrypt 正式证书，现有服务不会被停止。"
   if ! issue_ip_certificate "$tmp/issued.pem"; then
     case $ip_validation in
-      auto|reuse) say '请检查验证端口的公网入站规则。复用网站时，公网 IP 的 80 端口需能提供 /.well-known/acme-challenge/ 下的静态文件。';;
+      auto|reuse|caddy)
+        say '请检查验证端口的公网入站规则。若 80/443 被非 Caddy 纯反代容器（如 Docker Nginx/NPM/Traefik）占用，可在菜单 9 选 [6] 反代转发协作。';;
       http) say '检查 TCP 80 入站，或选 9 → 3 使用空闲的 TCP 443。';;
       alpn) say '检查 TCP 443 是否直达本机，不要经过终止 TLS 的反代。';;
       webroot) say '请确认公网 IP 的默认网站可在 80 端口直接提供 /.well-known/acme-challenge/ 中的静态文件。';;
+      relay) say "请确认现有反代已将 http://$public_ip/.well-known/acme-challenge/ 转发至 ${ip_relay_listen:-} 并完成配置重载。";;
     esac
     die '签发失败，保留原证书。选 9 可重新选择验证方式。'
   fi
   ip_cert_trusted "$tmp/issued.pem" || die '新证书未通过系统信任链或 IP 校验，保留原证书。'
   cp -- "$ip_dir/cert.pem" "$tmp/previous.pem"
   replace_ip_certificate "$tmp/issued.pem" || die '无法写入新证书，保留原证书。'
-  if ! ip_cert_loaded; then
+  local loaded=0 attempt
+  for attempt in 1 2 3 4 5; do
+    if ip_cert_loaded; then loaded=1; break; fi
+    sleep 0.3
+  done
+  if ((!loaded)); then
     replace_ip_certificate "$tmp/previous.pem" || die '新证书未生效，自动恢复失败，请检查证书目录和磁盘空间。'
     die '新证书未通过面板握手验证，已恢复原证书。'
   fi
@@ -962,9 +1105,10 @@ activate_ip_certificate() {
   printf '%s\n' "$public_ip" > "$ip_dir/auto-renew"
   chmod 0644 "$ip_dir/auto-renew"
   # 只保存数据，不执行配置文件。续期任务与首次申请使用同一验证方式。
-  local choicefile
+  local choicefile target_value=$ip_webroot
+  if [[ $ip_validation == relay ]]; then target_value=${ip_relay_listen:-}; fi
   choicefile=$(mktemp "$conf/.ip-validation-XXXXXXXX")
-  printf '%s\n%s\n' "$ip_validation" "$ip_webroot" > "$choicefile"
+  printf '%s\n%s\n' "$ip_validation" "$target_value" > "$choicefile"
   mv -fT -- "$choicefile" "$conf/ip-validation"
   systemctl daemon-reload
   systemctl enable --now colab-fleet-ip-renew.timer
@@ -981,6 +1125,19 @@ ip_ready() {
   curl -q --noproxy '*' -fsS --max-time 4 --cacert "$ca" \
     --connect-to "$public_ip:$public_port:127.0.0.1:$public_port" "https://$public_ip:$public_port/api/ready" |
     python3 -I -c 'import json,sys; sys.exit(json.load(sys.stdin).get("ready") is not True)'
+}
+ip_upgrade_ready() {
+  if ip_ready; then return 0; fi
+  # 带有自动续期标记且磁盘证书已过期时，面板会保留监听并在握手层拒连待续期；
+  # 升级不应因此死锁回滚，核验公网端口已处于监听态后放行并提示立刻选 9 续期。
+  if [[ -f $ip_dir/auto-renew && -f $ip_dir/cert.pem ]] &&
+      ! openssl x509 -in "$ip_dir/cert.pem" -noout -checkend 0 >/dev/null 2>&1 &&
+      read_ip_settings && command -v ss >/dev/null 2>&1 &&
+      [[ -n $(ss -H -lnt "sport = :$public_port" 2>/dev/null) ]]; then
+    say "提示：公网 IP 证书当前已过期（端口 $public_port 已就绪待换证），升级已放行，请随后在菜单选 9 完成续期。"
+    return 0
+  fi
+  return 1
 }
 ip_hint() {
   read_ip_settings || die '无法读取公网 IP 设置。'
@@ -1130,7 +1287,7 @@ if not started:
 tokenizer = re.compile(r"""(?:\\.|\$\{[^}]*\}|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;{}#'"\\])+|\#[^\n]*|[;{}]""")
 last = None
 check_times = set(files)
-managed_names = {"zzzz-colab-fleet.conf", "zzzz-colab-fleet-challenge.conf"}
+managed_names = {"zzzz-colab-fleet.conf", "zzzz-colab-fleet-challenge.conf", "zzzz-colab-fleet-ip-challenge.conf"}
 for path, lines in files.items():
     stack, args = [], []
     for match in tokenizer.finditer("".join(lines)):
@@ -1645,6 +1802,9 @@ upgrade() {
   if [[ -f $conf/ip-validation ]] && grep -qx 'reuse' "$conf/ip-validation" && ! grep -Fq -- 'auto|http|alpn|reuse' "$target_menu"; then
     die "目标版本 $tag 不支持自动复用网站。请保留当前版本，或先选 9 切换验证方式。"
   fi
+  if [[ -f $conf/ip-validation ]] && grep -qEx '(caddy|relay)' "$conf/ip-validation" && ! grep -Fq -- 'auto|http|alpn|reuse|caddy' "$target_menu"; then
+    die "目标版本 $tag 不支持当前反代协作验证方式。请保留当前版本，或先选 9 切换验证方式。"
+  fi
   if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$target_menu"; then
     die '目标版本的维护菜单不支持面板更新，请通过终端升级。'
   fi
@@ -1663,7 +1823,7 @@ upgrade() {
   check_database "$dest/nexus_v2.db"
   install -m 0755 "$tmp/binary" "$app/colab-nexus.new"; check_database
   mv -fT "$app/colab-nexus.new" "$app/colab-nexus"
-  if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! ip_ready; }; then
+  if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
     install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery"; mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus"
     if systemctl restart "$service" && wait_health "$(saved tag)"; then die "升级失败，上一版已恢复。备份 $dest"; fi
     die "升级失败，旧程序已还原但健康检查仍异常。数据库备份 $dest/nexus_v2.db"

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"strings"
 	"time"
 )
@@ -25,20 +24,7 @@ type siteDiscovery func(context.Context, string, []string) (*localSite, error)
 func discoverLocalSite(ctx context.Context, ip string, mounts []string) (*localSite, error) {
 	check, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	// 只连回环或确实分配给本机网卡的地址。公网地址经过 NAT 时使用原始 IP 作为 Host。
-	addrs := []string{"127.0.0.1"}
-	local, _ := net.InterfaceAddrs()
-	for _, a := range local {
-		prefix, err := netip.ParsePrefix(a.String())
-		if err == nil && prefix.Addr().Unmap().String() == ip {
-			addrs = []string{ip}
-			break
-		}
-	}
-	sites := make([]localSite, 0, len(addrs))
-	for _, addr := range addrs {
-		sites = append(sites, localSite{httpAddr: net.JoinHostPort(addr, "80"), httpsAddr: net.JoinHostPort(addr, "443")})
-	}
+	sites := localLoopbackSites(ip)
 	// Docker 映射的端口在宿主上可能由代理进程持有；不进入容器、不调用配置重载。
 	return matchLocalSite(check, ip, sites, func(context.Context, string) []string { return mounts }, discoverHostRoots)
 }
