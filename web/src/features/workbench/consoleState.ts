@@ -12,8 +12,10 @@ export function canReconnect(status: number) {
   return ![401, 403, 1000, 1008, 4401, 4403].includes(status);
 }
 
-export function commandLanguage(value: Language, shortcut: boolean): Language {
-  return shortcut ? "bash" : value;
+export function commandLanguage(value: Language, shortcut: boolean | Language): Language {
+  if (shortcut === true) return "bash";
+  if (shortcut === "bash" || shortcut === "python") return shortcut;
+  return value;
 }
 
 // 书签接口没有语言字段。独立的首行注释与旧客户端兼容，编辑和执行时剥离。

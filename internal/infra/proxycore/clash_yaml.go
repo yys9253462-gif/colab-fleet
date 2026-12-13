@@ -30,7 +30,7 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 			indents = indents[:len(indents)-1]
 		}
 		indents = append(indents, indent)
-		if len(indents) > 32 || !budget.accept(trimmed) {
+		if len(indents) > 32 || !budget.accept(indent, trimmed) {
 			return nil, false
 		}
 		lines = append(lines, yamlLine{
@@ -286,11 +286,22 @@ type flowBudget struct {
 	quote        byte
 }
 
-func (b *flowBudget) accept(line string) bool {
+func (b *flowBudget) accept(indent int, line string) bool {
+	// 进入新的顶层段落（缩进为 0 且非流式闭合续行）时，重置前一段普通文本中残留的未配对括号计数，
+	// 防止 rules 等无关段落中的单边括号跨段累加误杀合法订阅。
+	trimmed := strings.TrimSpace(line)
+	if indent == 0 && b.depth > 0 && trimmed != "" && trimmed[0] != ']' && trimmed[0] != '}' {
+		b.depth = 0
+		b.quote = 0
+	}
 	for i := 0; i < len(line); i++ {
 		ch := line[i]
 		if b.quote != 0 {
 			if ch == '\\' && b.quote == '"' {
+				i++
+				continue
+			}
+			if ch == '\'' && b.quote == '\'' && i+1 < len(line) && line[i+1] == '\'' {
 				i++
 				continue
 			}
@@ -301,12 +312,14 @@ func (b *flowBudget) accept(line string) bool {
 		}
 		switch ch {
 		case '"', '\'':
-			if i == 0 || strings.ContainsRune(" \t,:{[", rune(line[i-1])) {
+			if isQuoteStart(line, i) {
 				b.quote = ch
 			}
 		case '[', '{':
-			b.depth++
-			b.items++
+			if b.depth > 0 || isQuoteStart(line, i) {
+				b.depth++
+				b.items++
+			}
 		case ']', '}':
 			if b.depth > 0 {
 				b.depth--

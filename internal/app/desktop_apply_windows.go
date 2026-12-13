@@ -15,13 +15,66 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-// ApplyDesktopUpdate 由旧程序的备份副本执行。等桌面进程完全退出后再替换文件。
+// DesktopUpdatingLockMarker 写入 desktop.lock 偏移 1 的 36 字节更新中占位标识，
+// 让更新期间被用户顺手双击拉起的桌面实例立刻识别正在升级并迅速退出，避免抢锁或长时间占用程序映像。
+const DesktopUpdatingLockMarker = "updating-0000-0000-0000-000000000000"
+
+const (
+	// 替换可执行文件的重试总时长设为 10 秒，覆盖旧版双击唤醒 5 秒轮询窗口与常见杀毒扫描占用期。
+	desktopReplaceAttempts = 50
+	desktopReplaceDelay    = 200 * time.Millisecond
+)
+
+// acquireDesktopUpdateLock 独占锁定数据目录的 desktop.lock 首字节并写入更新中标识，
+// 返回可幂等调用的释放函数（先清空标识再关闭句柄释放文件锁）。
+func acquireDesktopUpdateLock(data string, wait time.Duration) (func(), error) {
+	lockPath := filepath.Join(data, "desktop.lock")
+	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		err = windows.LockFileEx(
+			windows.Handle(lock.Fd()),
+			windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+			0, 1, 0, new(windows.Overlapped),
+		)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) || time.Now().After(deadline) {
+			_ = lock.Close()
+			if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+				return nil, errors.New("另一个桌面实例仍在运行，已保留当前程序和数据")
+			}
+			return nil, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err = lock.WriteAt([]byte(DesktopUpdatingLockMarker), 1); err != nil {
+		_ = lock.Truncate(0)
+		_ = lock.Close()
+		return nil, fmt.Errorf("写入桌面更新锁标识失败：%w", err)
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			_ = lock.Truncate(0)
+			_ = lock.Close()
+		})
+	}
+	return release, nil
+}
+
+// ApplyDesktopUpdate 由旧程序的备份副本执行。等桌面进程完全退出后再持有实例锁替换文件。
 func ApplyDesktopUpdate(args []string) error {
 	if windows.GetCurrentProcessToken().IsElevated() {
 		return errors.New("桌面更新助手需要普通用户权限")
@@ -48,7 +101,7 @@ func ApplyDesktopUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(filepath.Dir(filepath.Dir(filepath.Dir(helper))), data) || filepath.Base(helper) != "previous.exe" ||
+	if !strings.EqualFold(filepath.Dir(filepath.Dir(filepath.Dir(helper))), data) || !strings.EqualFold(filepath.Base(helper), "previous.exe") ||
 		!strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(helper))), "desktop-updates") ||
 		!filepath.IsAbs(target) || !filepath.IsAbs(stage) || !strings.EqualFold(filepath.Dir(target), filepath.Dir(stage)) ||
 		!strings.HasPrefix(filepath.Base(stage), ".colab-fleet-") || !strings.HasSuffix(stage, ".new") || len(want) != 64 {
@@ -62,7 +115,17 @@ func ApplyDesktopUpdate(args []string) error {
 		return errors.New("等待原进程退出失败")
 	}
 	defer os.Remove(stage)
+	// 原进程退出后立刻独占持有 desktop.lock，全程保护摘要校验与程序替换，杜绝并发双击抢锁启动旧版。
+	releaseLock, lockErr := acquireDesktopUpdateLock(data, 5*time.Second)
+	if lockErr != nil {
+		msg := "更新未能锁定数据目录：" + lockErr.Error()
+		_ = state("failed", msg)
+		return errors.New(msg)
+	}
+	defer releaseLock()
 	err = applyDesktopCandidate(target, stage, want)
+	// 替换完成或失败准备拉起目标进程前显式释放实例锁，让被拉起的桌面进程正常持锁启动。
+	releaseLock()
 	if err != nil {
 		old, restartErr := startUpdatedDesktop(target, data, port)
 		if restartErr == nil {
@@ -122,17 +185,7 @@ func applyDesktopCandidate(target, stage, want string) error {
 }
 
 func replaceDesktopFile(from, to string) error {
-	var err error
-	for attempt := 0; attempt < 20; attempt++ {
-		if err = os.Rename(from, to); err == nil {
-			return nil
-		}
-		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return err
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	return err
+	return renameDesktopFileWithRetry(from, to, desktopReplaceAttempts, desktopReplaceDelay)
 }
 
 func updatedDesktopCommand(exe, data string, port int) *exec.Cmd {
@@ -183,28 +236,33 @@ func waitDesktopReady(port int, version string, proc *os.Process) error {
 }
 
 func restorePreviousDesktop(target, helper, data string) error {
-	lock, err := os.OpenFile(filepath.Join(data, "desktop.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	releaseLock, err := acquireDesktopUpdateLock(data, 300*time.Millisecond)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	if err = windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)); err != nil {
-		return errors.New("另一个桌面实例仍在运行，已保留当前程序和数据")
+	defer releaseLock()
+	// 回滚顺序必须先验证数据库快照本身完整可用并准备恢复文件，再隔离坏库并恢复旧程序，
+	// 防止快照异常时提前换回旧程序造成“旧程序 + 新库/坏库”撕裂，也确保当前坏库不会阻断快照恢复。
+	dbPlan, err := prepareDesktopDatabaseRestore(data, filepath.Dir(helper))
+	if err != nil {
+		return err
 	}
-	// 原程序副本也是当前助手，先拷贝到目标卷，再以重命名恢复。
-	rollback, rollbackErr := os.CreateTemp(filepath.Dir(target), ".colab-fleet-*.rollback")
-	if rollbackErr == nil {
-		name := rollback.Name()
-		_ = rollback.Close()
-		_ = os.Remove(name)
-		defer os.Remove(name)
-		rollbackErr = copyDesktopFile(helper, name)
-		if rollbackErr == nil {
-			rollbackErr = replaceDesktopFile(name, target)
-		}
+	defer dbPlan.cleanup()
+	// 原程序副本即当前更新助手，先拷贝到目标卷临时文件，确保后续重命名具备原子性。
+	rollback, err := os.CreateTemp(filepath.Dir(target), ".colab-fleet-*.rollback")
+	if err != nil {
+		return err
 	}
-	if rollbackErr != nil {
-		return rollbackErr
+	rollbackName := rollback.Name()
+	defer os.Remove(rollbackName)
+	if err = copyDesktopFileToHandle(helper, rollback); err != nil {
+		return err
 	}
-	return restoreDesktopDatabase(data, filepath.Dir(helper))
+	if err = dbPlan.apply(); err != nil {
+		return err
+	}
+	if err = replaceDesktopFile(rollbackName, target); err != nil {
+		return err
+	}
+	return nil
 }

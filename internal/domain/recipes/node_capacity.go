@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
@@ -75,7 +76,7 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 	defer rows.Close()
 
 	var nodes []candidateNode
-	var total, reclaimable, excluded float64
+	var acc nodeCapAccum
 	for rows.Next() {
 		var n candidateNode
 		var rec RecipeOut
@@ -86,32 +87,107 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 			return nil, err
 		}
 		if len(nodes) == 0 || nodes[len(nodes)-1].ID != n.ID {
+			if len(nodes) > 0 {
+				finalizeNodeCapacity(&nodes[len(nodes)-1], acc)
+			}
 			nodes = append(nodes, n)
-			total, reclaimable, excluded = 0, 0, 0
+			acc = nodeCapAccum{}
 		}
 		current := &nodes[len(nodes)-1]
 		if depID != "" {
+			acc.totalActiveDeps++
 			var params map[string]any
 			if rec.ID != "" && json.Unmarshal([]byte(paramsJSON), &params) == nil && json.Unmarshal([]byte(workflowJSON), &rec.WorkflowJSON) == nil &&
 				json.Unmarshal([]byte(defaultsJSON), &rec.ExtractedParams) == nil {
 				gb := EstimateDynamicVRAMGB(rec, params)
-				total += gb
-				reclaimable += gb
+				isVLLM := ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM)
+				acc.knownTotal += gb
 				if depID == excludeID {
-					excluded += gb
+					acc.excludedFound = true
+					acc.excludedKnown += gb
+					acc.excludedIsVLLM = isVLLM
+				} else {
+					acc.remainingKnown += gb
+					if isVLLM {
+						acc.remainingHasVLLM = true
+					}
 				}
-			} else if depID != excludeID {
-				// 缺失配方或损坏的历史参数无法估算，禁止自动与它混部。
-				total += n.VRAMTotalGB
+			} else {
+				acc.anyUnknown = true
+				if depID == excludeID {
+					acc.excludedFound = true
+					acc.excludedUnknown = true
+				} else {
+					acc.remainingHasUnknown = true
+				}
 			}
 			if depID != excludeID {
 				current.ActiveDepCount++
 			}
 		}
-		current.OccupiedVRAMGB = max(0, max(total, n.VRAMUsedGB)-excluded)
-		current.ReplaceOccupiedVRAMGB = max(0, n.VRAMUsedGB-reclaimable)
+	}
+	if len(nodes) > 0 {
+		finalizeNodeCapacity(&nodes[len(nodes)-1], acc)
 	}
 	return nodes, rows.Err()
+}
+
+type nodeCapAccum struct {
+	totalActiveDeps     int
+	knownTotal          float64
+	remainingKnown      float64
+	excludedKnown       float64
+	excludedFound       bool
+	excludedIsVLLM      bool
+	excludedUnknown     bool
+	remainingHasVLLM    bool
+	remainingHasUnknown bool
+	anyUnknown          bool
+}
+
+// finalizeNodeCapacity 汇总节点在共存、原地重配与全量替换三种场景下的不可回收显存占用：
+//  1. 节点无活跃本站部署时，遥测显存均视为外部未归属占用，共存与替换模式一律保留；
+//  2. 替换模式（清理该节点全部活跃部署）或原地重配该节点唯一活跃部署时，整卡由本站推理引擎占用的遥测显存
+//     （含高吞吐引擎默认 90% 键值缓存预留池、多模态运行时显存缓存及缺失配方的历史旧部署）均可完整回收；
+//  3. 多模型共存或同卡保留其他部署时，严格依据剩余实测与动态预估显存把关，防止超配爆显存。
+func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
+	measured := maxFloat(0, node.VRAMUsedGB)
+	if acc.totalActiveDeps == 0 {
+		node.OccupiedVRAMGB = measured
+		node.ReplaceOccupiedVRAMGB = measured
+		return
+	}
+	// 全量替换会清理节点上全部活跃本站部署（含缺失配方的旧部署），整卡本站引擎占用均可回收。
+	node.ReplaceOccupiedVRAMGB = 0
+
+	// 原地重配该节点上唯一的活跃部署，同样会释放整卡本站引擎占用（避免把 90% 预留缓存池误算作外部占用）。
+	if acc.excludedFound && node.ActiveDepCount == 0 {
+		node.OccupiedVRAMGB = 0
+		return
+	}
+
+	// 不替换模式（多模型共存）：保留全部活跃部署占用，并与显卡实时遥测取较大值严格预检。
+	if !acc.excludedFound {
+		if acc.anyUnknown {
+			// 存在缺失配方或参数损坏的历史部署无法估算，禁止自动与其混部。
+			node.OccupiedVRAMGB = maxFloat(measured, acc.knownTotal+node.VRAMTotalGB)
+			return
+		}
+		node.OccupiedVRAMGB = maxFloat(acc.knownTotal, measured)
+		return
+	}
+
+	// 同卡多部署共存下的原地重配（仍保留 node.ActiveDepCount 个其他活跃部署继续运行）。
+	if acc.remainingHasUnknown {
+		node.OccupiedVRAMGB = maxFloat(measured, acc.remainingKnown+node.VRAMTotalGB)
+		return
+	}
+	if (acc.excludedIsVLLM || acc.excludedUnknown) && !acc.remainingHasVLLM {
+		// 被重配部署为高吞吐引擎或损坏旧部署且其余部署非高吞吐引擎，重启后释放预留池，仅保留其余部署估算占用。
+		node.OccupiedVRAMGB = maxFloat(0, acc.remainingKnown)
+		return
+	}
+	node.OccupiedVRAMGB = maxFloat(acc.remainingKnown, maxFloat(0, measured-acc.excludedKnown))
 }
 
 func (s *Service) loadNodeForReconfigureGuard(ctx context.Context, nodeID, mode, excludeID string) (candidateNode, error) {
@@ -122,5 +198,9 @@ func (s *Service) loadNodeForReconfigureGuard(ctx context.Context, nodeID, mode,
 	if len(nodes) == 0 {
 		return candidateNode{}, fmt.Errorf("%w: 原目标算力节点 %s 已不存在", ErrNotFound, nodeID)
 	}
-	return nodes[0], nil
+	node := nodes[0]
+	if node.Status != "running" && node.Status != "warm" {
+		return candidateNode{}, fmt.Errorf("%w: 原目标算力节点 %s 当前为 %s 状态，已离线无法原地重配", ErrConflict, node.Name, node.Status)
+	}
+	return node, nil
 }

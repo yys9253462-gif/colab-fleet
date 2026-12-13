@@ -38,14 +38,15 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	quant := extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", recipe.DefaultQuant)
 	pkgs := extractStringSlice(recipe.WorkflowJSON, "packages")
 	return runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
-		CardStart:     started,
-		ModelID:       modelID,
-		Port:          port,
-		MaxModelLen:   maxLen,
-		SelectedQuant: quant,
-		Packages:      pkgs,
-		HFEndpoint:    hfEndpoint,
-		HFToken:       hfToken,
+		CardStart:       started,
+		ModelID:         modelID,
+		Port:            port,
+		MaxModelLen:     maxLen,
+		SelectedQuant:   quant,
+		Packages:        pkgs,
+		HFEndpoint:      hfEndpoint,
+		HFToken:         hfToken,
+		TrustRemoteCode: extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
 	})
 }
 
@@ -165,20 +166,51 @@ func (CustomAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any,
 	return (CustomAdapter{}).renderScriptWithEnv(recipe, mergedParams, hfEndpoint, "", time.Time{})
 }
 
-func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
-	rawCmd := strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"]))
-	if recipe.Builtin && (recipe.ID == "model-whisper-large-v3-turbo" || recipe.ID == "model-funasr-sensevoice-small") {
-		engine, deps := "whisper", "transformers accelerate"
-		if recipe.ID == "model-funasr-sensevoice-small" {
-			engine, deps = "sensevoice", "funasr"
+// resolveManagedASREngine 识别应注入平台内置语音转写服务端（transcription_server.py）的配方。
+// 同时支持流水线标识（pipeline_kind）、内置与克隆来源编号以及协议/引擎特征，避免克隆内置转写配方后退化为废弃内联命令；
+// 若非内置自定义配方显式开启 use_custom_start_command，则尊重用户自定义命令不覆盖。
+func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed bool) {
+	if !recipe.Builtin && extractBoolParam(recipe.WorkflowJSON, "use_custom_start_command") {
+		return "", "", false
+	}
+	pk := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "pipeline_kind", "")))
+	switch pk {
+	case "whisper_asr":
+		return "whisper", "huggingface_hub transformers accelerate", true
+	case "sensevoice_asr":
+		return "sensevoice", "funasr modelscope huggingface_hub", true
+	}
+	sourceID := strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "source_recipe_id", ""))
+	for _, id := range []string{recipe.ID, sourceID} {
+		switch id {
+		case "model-whisper-large-v3-turbo":
+			return "whisper", "huggingface_hub transformers accelerate", true
+		case "model-funasr-sensevoice-small":
+			return "sensevoice", "funasr modelscope huggingface_hub", true
 		}
-		rawCmd = "command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\npython3 -m pip install -q fastapi uvicorn python-multipart numpy soundfile " + deps + "\nNEXUS_ASR=" + engine + " python3 - <<'NEXUS_ASR_CODE'\n" + runtimes.TranscriptionServer() + "\nNEXUS_ASR_CODE"
 	}
-	if rawCmd == "" {
-		return "", fmt.Errorf("自定义配方缺少非空的 workflow_json.start_command")
+	proto := declaredGatewayProtocol(recipe.WorkflowJSON)
+	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
+	if (proto == catalog.ProtocolAudioTranscriptions || proto == catalog.ProtocolAudio) && eng == "transformers-audio" {
+		modelLow := strings.ToLower(resolveModelName(recipe, nil))
+		if strings.Contains(modelLow, "sensevoice") || strings.Contains(modelLow, "funasr") {
+			return "sensevoice", "funasr modelscope huggingface_hub", true
+		}
+		return "whisper", "huggingface_hub transformers accelerate", true
 	}
-	if hasDisallowedControl(rawCmd, true) {
-		return "", fmt.Errorf("自定义 start_command 包含非法控制字符，已拦截")
+	return "", "", false
+}
+
+func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
+	asrEngine, asrDeps, managedASR := resolveManagedASREngine(recipe)
+	rawCmd := strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"]))
+	if !managedASR {
+		if rawCmd == "" {
+			return "", fmt.Errorf("自定义配方缺少非空的 workflow_json.start_command")
+		}
+		if hasDisallowedControl(rawCmd, true) {
+			return "", fmt.Errorf("自定义 start_command 包含非法控制字符，已拦截")
+		}
 	}
 	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
 	modelID, err := runtimes.SanitizeShellValue(resolveModelName(recipe, mergedParams), "model_id")
@@ -198,19 +230,33 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 		return "", err
 	}
 
-	renderedCmd := strings.ReplaceAll(strings.ReplaceAll(rawCmd, "\r\n", "\n"), "\r", "\n")
-	renderedCmd = strings.ReplaceAll(renderedCmd, "{port}", strconv.Itoa(port))
-	renderedCmd = strings.ReplaceAll(renderedCmd, "{model_id}", modelID)
-	for k, v := range mergedParams {
-		placeholder := "{" + strings.TrimSpace(k) + "}"
-		if !strings.Contains(renderedCmd, placeholder) {
-			continue
+	var renderedCmd string
+	if managedASR {
+		// 托管语音转写服务端直接从环境变量读取端口、模型仓库与镜像配置，严禁对嵌入 Python 源码执行盲目 {key} 模板替换以免破坏字典与格式化字符串字面量。
+		pySrc := strings.ReplaceAll(strings.ReplaceAll(runtimes.TranscriptionServer(), "\r\n", "\n"), "\r", "\n")
+		if hasDisallowedControl(pySrc, true) {
+			return "", fmt.Errorf("内置语音转写服务端脚本包含非法控制字符，已拦截")
 		}
-		safeVal, sErr := runtimes.SanitizeShellValue(toString(v), k)
-		if sErr != nil {
-			return "", sErr
+		asrDelim := randomHeredocDelimiter("NEXUS_ASR_CODE_", pySrc)
+		renderedCmd = "command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
+			"python3 -m pip install -q fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
+			"NEXUS_ASR=" + asrEngine + " python3 - <<'" + asrDelim + "'\n" +
+			strings.TrimRight(pySrc, "\n") + "\n" + asrDelim
+	} else {
+		renderedCmd = strings.ReplaceAll(strings.ReplaceAll(rawCmd, "\r\n", "\n"), "\r", "\n")
+		renderedCmd = strings.ReplaceAll(renderedCmd, "{port}", strconv.Itoa(port))
+		renderedCmd = strings.ReplaceAll(renderedCmd, "{model_id}", modelID)
+		for k, v := range mergedParams {
+			placeholder := "{" + strings.TrimSpace(k) + "}"
+			if !strings.Contains(renderedCmd, placeholder) {
+				continue
+			}
+			safeVal, sErr := runtimes.SanitizeShellValue(toString(v), k)
+			if sErr != nil {
+				return "", sErr
+			}
+			renderedCmd = strings.ReplaceAll(renderedCmd, placeholder, safeVal)
 		}
-		renderedCmd = strings.ReplaceAll(renderedCmd, placeholder, safeVal)
 	}
 
 	var b strings.Builder
@@ -285,6 +331,9 @@ func ResolveAdapter(recipe RecipeOut) DeployAdapter {
 		// 内置与自定义语音转写（ASR）均执行其声明的 OpenAI 兼容 /v1/audio/transcriptions 启动命令。
 		return CustomAdapter{}
 	}
+	if _, _, managed := resolveManagedASREngine(recipe); managed {
+		return CustomAdapter{}
+	}
 	if shouldUseCustomStartCommand(recipe) {
 		return CustomAdapter{}
 	}
@@ -321,8 +370,13 @@ func declaredGatewayProtocol(workflow map[string]any) catalog.Protocol {
 }
 
 func validateAudioStartCommand(workflow map[string]any) error {
-	if declaredGatewayProtocol(workflow) == catalog.ProtocolAudioTranscriptions && strings.TrimSpace(toString(workflow["start_command"])) == "" {
-		return fmt.Errorf("%w: 自定义语音转写配方需要在 start_command 中填写启动转写服务的命令", ErrBadRequest)
+	if declaredGatewayProtocol(workflow) == catalog.ProtocolAudioTranscriptions {
+		if _, _, managed := resolveManagedASREngine(RecipeOut{WorkflowJSON: workflow}); managed {
+			return nil
+		}
+		if strings.TrimSpace(toString(workflow["start_command"])) == "" {
+			return fmt.Errorf("%w: 自定义语音转写配方需要在 start_command 中填写启动转写服务的命令", ErrBadRequest)
+		}
 	}
 	return nil
 }
@@ -372,6 +426,9 @@ func resolveModelName(recipe RecipeOut, params map[string]any) string {
 func resolveProtocolAndScopes(recipe RecipeOut) (protocol string, scopes []string) {
 	if declared := declaredGatewayProtocol(recipe.WorkflowJSON); declared == catalog.ProtocolAudioTranscriptions {
 		return string(declared), scopesForProtocol(string(declared))
+	}
+	if _, _, managed := resolveManagedASREngine(recipe); managed {
+		return string(catalog.ProtocolAudioTranscriptions), scopesForProtocol(string(catalog.ProtocolAudioTranscriptions))
 	}
 	eng := extractStringParam(nil, recipe.WorkflowJSON, "engine", "")
 	proto := catalog.ResolveProtocol(recipe.Category, eng)

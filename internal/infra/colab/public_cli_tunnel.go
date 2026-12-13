@@ -157,37 +157,53 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 	// contains only its REST connectionInfo and the per-connection public key.
 	lifeCtx, cancel := context.WithCancel(context.Background())
 	var cmd *exec.Cmd
+	var proxyBridge *cliProxyBridge
 	if p := opts.CLIProfile; p != nil {
 		cmd = p.command(lifeCtx, "ssh", "--proxy-mode", "-s", opts.CLISessionName, "-i", keyFile)
 	} else {
+		effectiveProxy := ""
+		if opts.DialContext != nil {
+			bridge, bErr := startCLIProxyBridge(opts.DialContext)
+			if bErr != nil {
+				cancel()
+				_ = os.RemoveAll(dir)
+				return nil, bErr
+			}
+			proxyBridge = bridge
+			effectiveProxy = bridge.ProxyURL()
+		} else if rawProxy := strings.TrimSpace(opts.OutboundProxyURL); rawProxy != "" {
+			cleanProxy, ok := sanitizeCLIProxyURL(rawProxy)
+			if !ok {
+				cancel()
+				_ = os.RemoveAll(dir)
+				return nil, errors.New("Colab 隧道出口代理地址格式无效，请检查账号代理或系统默认代理配置")
+			}
+			effectiveProxy = cleanProxy
+		}
 		cmd = exec.CommandContext(lifeCtx, bin, "--config", configFile, "ssh", "--proxy-mode", "-s", name, "-i", keyFile)
 		// 与 profile 路径一致：主进程崩溃时随之退出，且关闭时不因孙进程继承 stdout 而卡死在 Wait。
 		bindCLIToParent(cmd)
 		cmd.WaitDelay = time.Second
 		cmd.Dir = dir
-		cmd.Env = []string{
-			"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "LOCALAPPDATA=" + dir,
-			"XDG_CONFIG_HOME=" + dir, "XDG_DATA_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
-			"TMPDIR=" + dir, "TMP=" + dir, "TEMP=" + dir,
-			"COLAB_CLI_NO_BROWSER=1", "PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring", "PYTHONUTF8=1", "PYTHONNOUSERSITE=1", "PYTHONSAFEPATH=1",
-		}
-		for _, name := range []string{"PATH", "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "WEBSOCKET_CLIENT_CA_BUNDLE"} {
-			if value, ok := os.LookupEnv(name); ok {
-				cmd.Env = append(cmd.Env, name+"="+value)
-			}
-		}
+		cmd.Env = buildPublicCLITunnelEnv(dir, effectiveProxy)
 	}
 	diag := &cliDiagnostic{}
 	cmd.Stderr = diag
 	socket, done, err := startCLIProxy(cmd, dir)
 	if err != nil {
 		cancel()
+		if proxyBridge != nil {
+			_ = proxyBridge.Close()
+		}
 		_ = os.RemoveAll(dir)
 		return nil, errors.New("无法启动官方 Colab CLI，请检查可执行文件及服务权限")
 	}
 	stop := func() {
 		cancel()
 		_ = socket.Close()
+		if proxyBridge != nil {
+			_ = proxyBridge.Close()
+		}
 		<-done
 	}
 	handshake, endHandshake := context.WithTimeout(ctx, timeout)
@@ -260,4 +276,57 @@ func startCLIProxy(cmd *exec.Cmd, directory string) (net.Conn, <-chan struct{}, 
 		close(done)
 	}()
 	return socket, done, nil
+}
+
+// sanitizeCLIProxyURL 校验并规范化用于注入官方 CLI 子进程环境的出口代理地址，拦截控制字符与不支持的协议。
+func sanitizeCLIProxyURL(raw string) (string, bool) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" || strings.ContainsAny(clean, "\r\n\x00 ") {
+		return "", false
+	}
+	parsed, err := url.Parse(clean)
+	if err != nil || strings.TrimSpace(parsed.Host) == "" {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(parsed.Scheme)) {
+	case "http", "https", "socks5", "socks5h":
+		return clean, true
+	default:
+		return "", false
+	}
+}
+
+// buildPublicCLITunnelEnv 为公开接口模式下的官方 CLI 隧道子进程构造隔离环境变量白名单：
+// 显式指定出口代理时强制注入大小写代理变量与回环直连白名单，未指定时继承宿主机代理变量。
+func buildPublicCLITunnelEnv(dir, effectiveProxy string) []string {
+	env := []string{
+		"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "LOCALAPPDATA=" + dir,
+		"XDG_CONFIG_HOME=" + dir, "XDG_DATA_HOME=" + dir, "XDG_CACHE_HOME=" + dir,
+		"TMPDIR=" + dir, "TMP=" + dir, "TEMP=" + dir,
+		"COLAB_CLI_NO_BROWSER=1", "PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring", "PYTHONUTF8=1", "PYTHONNOUSERSITE=1", "PYTHONSAFEPATH=1",
+	}
+	for _, name := range []string{"PATH", "SYSTEMROOT", "WINDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "WEBSOCKET_CLIENT_CA_BUNDLE"} {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
+		}
+	}
+	if clean := strings.TrimSpace(effectiveProxy); clean != "" {
+		env = append(env,
+			"HTTP_PROXY="+clean,
+			"HTTPS_PROXY="+clean,
+			"ALL_PROXY="+clean,
+			"http_proxy="+clean,
+			"https_proxy="+clean,
+			"all_proxy="+clean,
+			"NO_PROXY=localhost,127.0.0.1,::1",
+			"no_proxy=localhost,127.0.0.1,::1",
+		)
+	} else {
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"} {
+			if value, ok := os.LookupEnv(name); ok && strings.TrimSpace(value) != "" {
+				env = append(env, name+"="+value)
+			}
+		}
+	}
+	return env
 }

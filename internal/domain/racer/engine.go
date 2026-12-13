@@ -101,7 +101,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		releasedDuplicates int
 		downgradeRejects   int
 		cooldownSkips      int
-		trippedProxyNodes  = make(map[string]struct{})
+		breaker            = newProxyCircuitBreaker()
 		regionCursor       = 0
 	)
 
@@ -110,6 +110,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		n := inFlight
 		s.publishEvent(pubCtx, RacerLogEntry{
 			InFlight: &n, PeakConcurrency: peak,
+			Mode:      mode,
 			Type:      evType,
 			TaskID:    taskID,
 			AccountID: accID,
@@ -244,7 +245,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 		var targets []DispatchTarget
 		if multiRegionActive {
-			targets, regionCursor = PlanRegionDispatch(eligible, slots, concurrency, regionCursor, trippedProxyNodes)
+			targets, regionCursor = planRegionDispatchWithBreaker(eligible, slots, concurrency, regionCursor, breaker, s.nowUTC())
 		}
 		if len(targets) == 0 && req.MultiRegionEnabled && !includeDirect {
 			failureReason = "所选地区当前没有可用代理，已按设置停止申请。请在「代理节点池」检查线路，或重新选择可用地区。"
@@ -455,10 +456,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						continue
 					}
 					if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
-						trippedProxyNodes[out.target.Candidate.NodeID] = struct{}{}
+						now := s.nowUTC()
+						breaker.trip(out.target.Candidate.NodeID, out.target.Slot, now)
+						dPool.evict(out.target.Candidate.NodeID)
 						if out.target.Slot != nil {
 							usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
-							if backup := pickCandidateFromSlot(*out.target.Slot, trippedProxyNodes, usedBySlotAcc[usedKey]); backup != nil {
+							if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
 								emit("region_failover",
 									fmt.Sprintf("区域 %s 代理「%s」请求超时，已熔断并立即热切同国备胎「%s」",
 										regionLabel, out.target.Candidate.NodeName, backup.NodeName),
@@ -468,7 +471,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 								continue
 							}
 						}
-						emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」探测超时已任务内熔断",
+						emit("region_node_tripped", fmt.Sprintf("区域 %s 代理节点「%s」探测超时已熔断冷却",
 							regionLabel, out.target.Candidate.NodeName),
 							out.target.Account.id, "", regionLabel, attempt)
 						continue
@@ -480,10 +483,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				var proxyErr *ProxyRouteError
 				if errors.As(out.err, &proxyErr) && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
-					trippedProxyNodes[out.target.Candidate.NodeID] = struct{}{}
-					if !roundCancelled && out.target.Slot != nil {
+					if roundCancelled || taskCtx.Err() != nil {
+						continue
+					}
+					now := s.nowUTC()
+					breaker.trip(out.target.Candidate.NodeID, out.target.Slot, now)
+					dPool.evict(out.target.Candidate.NodeID)
+					if out.target.Slot != nil {
 						usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
-						if backup := pickCandidateFromSlot(*out.target.Slot, trippedProxyNodes, usedBySlotAcc[usedKey]); backup != nil {
+						if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
 							emit("region_failover",
 								fmt.Sprintf("区域 %s 代理「%s」异常（%s），已熔断并立即热切同国备胎「%s」",
 									regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN("代理出口："+proxyErr.Error()), backup.NodeName),
@@ -493,8 +501,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 							continue
 						}
 					}
-					// 无备用节点时只记录本轮结果。
-					tripNote := "已在本任务内熔断"
+					// 无备用节点时只记录本轮结果，该节点已进入冷却期并驱逐损坏拨号器。
+					tripNote := "已熔断冷却"
 					if out.target.Slot != nil && len(out.target.Slot.Candidates) <= 1 {
 						tripNote = "该地区无备用节点"
 					}
@@ -502,6 +510,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						regionLabel, out.target.Candidate.NodeName, tripNote, FormatProbeErrorCN("代理出口："+proxyErr.Error())),
 						out.target.Account.id, "", regionLabel, attempt)
 					continue
+				}
+				if out.target.Candidate != nil && !out.target.Candidate.IsDirect && isNoCapacityErr(out.err) {
+					breaker.recordHealthy(out.target.Candidate.NodeID)
 				}
 				if !out.reportedAttempts || !isNoCapacityErr(out.err) {
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
@@ -513,6 +524,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 			if out.res == nil {
 				continue
+			}
+			if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+				breaker.recordHealthy(out.target.Candidate.NodeID)
 			}
 			// Only the account and endpoint acknowledged by this allocation can
 			// be claimed or released. Parallel probes can report the same handle.
@@ -649,18 +663,38 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 
 	s.persistTaskState(context.Background(), taskID, finalStatus, runLog.entries, winner, cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips, nowISO)
-	if mode == string(core.ModeLive) && len(probedAccounts) > 0 {
+	if mode == string(core.ModeLive) && len(probedAccounts) > 0 && !s.IsShuttingDown() {
 		s.mu.RLock()
-		hook := s.onTaskFinished
+		hookCtxFn := s.onTaskFinishedCtx
+		hookFn := s.onTaskFinished
 		s.mu.RUnlock()
-		if hook != nil {
+		if hookCtxFn != nil || hookFn != nil {
 			ids := make([]string, 0, len(probedAccounts))
 			for id := range probedAccounts {
 				ids = append(ids, id)
 			}
 			sort.Strings(ids)
+			hookCtx := s.shutdownContext()
 			// 兜底：任何一路"已在谷歌侧建出但本站没锁住"的运行时，都会在这里被发现并纳管为正常卡，不会悄悄计费。
-			s.tasksWG.Go(func() { hook(ids) })
+			// 回调接入随服务停机取消的上下文，避免服务停机时顶满 5 秒停机等待上限。
+			s.tasksWG.Go(func() {
+				if hookCtx.Err() != nil {
+					return
+				}
+				if hookCtxFn != nil {
+					hookCtxFn(hookCtx, ids)
+					return
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					hookFn(ids)
+				}()
+				select {
+				case <-done:
+				case <-hookCtx.Done():
+				}
+			})
 		}
 	}
 	s.writeAudit(context.Background(), actor, "racer."+finalStatus, taskID, finalStatus,

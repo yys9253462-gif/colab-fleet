@@ -35,10 +35,14 @@ func (s *Service) persistWinnerNode(
 		lockedAtArg = nowISO
 	}
 	encToken := ""
-	if w.res.ProxyToken != "" && s.vault != nil {
-		if enc, err := s.vault.Encrypt(w.res.ProxyToken); err == nil {
-			encToken = enc
+	tokenExpiresAt := ""
+	if w.res.ProxyToken != "" {
+		enc, encErr := s.encryptWinnerProxyToken(w.res.ProxyToken)
+		if encErr != nil {
+			return "", fmt.Errorf("加密胜出节点代理令牌失败: %w", encErr)
 		}
+		encToken = enc
+		tokenExpiresAt = w.res.ProxyTokenExpiresAt
 	}
 	zeroCUFlag := 0
 	var refreshedRate any
@@ -72,11 +76,10 @@ func (s *Service) persistWinnerNode(
 				return err
 			}
 		}
-		// Publishing the winner and admitting its node share the transaction.
-		// A stop on any service instance competes for the same pending/running row.
+		// 胜出结果与节点入池在同一事务中提交，避免与任意副本的停止指令产生竞态。
 		commitWinner := func(id string) error {
 			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?
-				WHERE id=? AND status IN ('pending','running')`, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID)
+				WHERE id=? AND status IN `+ActiveTaskStatusesSQL, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID)
 			if err != nil {
 				return err
 			}
@@ -111,7 +114,8 @@ func (s *Service) persistWinnerNode(
 				if strings.HasPrefix(w.res.GPUType, "A100-") && w.res.VerifiedVRAMGB > 0 {
 					measuredLabel, measuredGB = w.res.GPUType, w.res.VerifiedVRAMGB
 				}
-				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, zero_cu_t4=?, cu_per_hour=COALESCE(?, cu_per_hour), gpu_type=COALESCE(?, gpu_type), vram_total_gb=COALESCE(?, vram_total_gb), note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=?, proxy_url=?, proxy_token_encrypted=?, proxy_token_expires_at=?, notebook_hash=?, cli_session_name=COALESCE(NULLIF(?, ''),cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, w.res.ProxyTokenExpiresAt, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
+				// 合并已扫描节点时，若本次胜出结果缺失代理地址、令牌或内核标识，严禁以空串覆写既有有效值。
+				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, zero_cu_t4=?, cu_per_hour=COALESCE(?, cu_per_hour), gpu_type=COALESCE(?, gpu_type), vram_total_gb=COALESCE(?, vram_total_gb), note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=COALESCE(NULLIF(?, ''), endpoint_url), proxy_url=COALESCE(NULLIF(?, ''), proxy_url), proxy_token_encrypted=COALESCE(NULLIF(?, ''), proxy_token_encrypted), proxy_token_expires_at=COALESCE(NULLIF(?, ''), proxy_token_expires_at), jupyter_kernel_id=COALESCE(NULLIF(?, ''), jupyter_kernel_id), notebook_hash=COALESCE(NULLIF(?, ''), notebook_hash), cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, tokenExpiresAt, w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
 				if err != nil {
 					return err
 				}
@@ -145,7 +149,7 @@ func (s *Service) persistWinnerNode(
 			w.res.VerifiedVRAMGB, math.Max(100, w.res.DiskTotalGB),
 			w.res.CUPerHour, zeroCUFlag, holderArg, lockedAtArg,
 			w.res.EndpointURL, w.res.ColabEndpoint, w.res.ProxyURL, encToken,
-			w.res.ProxyTokenExpiresAt, w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
+			tokenExpiresAt, w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
 			kaFlag, kaInterval, kaInit,
 			regionArg, mode, nowISO, nowISO, nowISO,
 		)
@@ -205,7 +209,7 @@ func (s *Service) persistTaskState(
 			     cancelled_peers_count = ?, released_duplicates_count = ?,
 			     downgrade_rejections = ?, cooldown_skips = ?,
 			     logs_json = ?, logs_tail_json = ?, finished_at = ?
-			 WHERE id = ? AND (status IN ('pending','running') OR status=? OR (status='cancelled' AND ?='failed'))`,
+			 WHERE id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))`,
 			status, winAcc, winNode, winGPU, winVRAM,
 			cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
 			string(rawLogs), string(rawTail), finArg, taskID, status, status,

@@ -3,6 +3,8 @@ import { computed, ref } from "vue";
 import { HeartPulse, Info, LoaderCircle, TriangleAlert, UserRound, Zap } from "lucide-vue-next";
 import GpuIllustration from "@/features/accounts/GpuIllustration.vue";
 import type { components } from "@/shared/api/schema.generated";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias } from "@/shared/utils/format";
 
 const props = defineProps<{
   accounts: components["schemas"]["AccountOut"][];
@@ -12,6 +14,7 @@ const props = defineProps<{
   pending: boolean;
 }>();
 const emit = defineEmits<{ submit: [accountId: string, autoKeepAlive: boolean] }>();
+const ui = useUiStore();
 const accountId = ref("");
 const autoKeepAlive = ref(true);
 const selected = computed(() => props.accounts.find((account) => account.id === accountId.value));
@@ -36,7 +39,7 @@ const selected = computed(() => props.accounts.find((account) => account.id === 
         <select v-model="accountId" aria-labelledby="zero-cu-account-label" class="nexus-select min-h-11 w-full min-w-0"
           :disabled="loading || unavailable || !accounts.length || pending">
           <option disabled value="">请选择本次申请的账号</option>
-          <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.alias }} · 0 CU</option>
+          <option v-for="account in accounts" :key="account.id" :value="account.id">{{ maskAccountAlias(account.alias, ui.privacyMask) }} · 0 CU</option>
         </select>
       </label>
       <p v-if="!loading && !unavailable && !accounts.length" role="status" class="zero-note">

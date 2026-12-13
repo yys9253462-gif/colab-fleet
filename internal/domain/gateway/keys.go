@@ -95,7 +95,7 @@ func (s *Service) CreateKey(ctx context.Context, in GatewayKeyCreateInput) (Gate
 	if name == "" {
 		return GatewayKeyCreateResult{}, fmt.Errorf("%w: 密钥名称不能为空", ErrInvalidRequest)
 	}
-	scopes, err := normalizeScopes(in.Scopes)
+	scopes, err := normalizeScopes(in.Scopes, true)
 	if err != nil {
 		return GatewayKeyCreateResult{}, err
 	}
@@ -195,7 +195,8 @@ func (s *Service) UpdateKey(ctx context.Context, id string, patch GatewayKeyPatc
 		cur.Name = nextName
 	}
 	if patch.Scopes != nil {
-		nextScopes, scErr := normalizeScopes(patch.Scopes)
+		// 局部更新显式传入空权限范围时严禁回退默认全权，必须直接拦截返回 400。
+		nextScopes, scErr := normalizeScopes(patch.Scopes, false)
 		if scErr != nil {
 			return GatewayKey{}, scErr
 		}

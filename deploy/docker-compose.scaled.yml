@@ -85,6 +85,8 @@ services:
 
   gateway-proxy:
     # 仅设置实际外层反向代理的精确来源地址或最小可信网段，未设置时不信任网桥的其他容器。
+    # 若由宿主机 Nginx/Caddy 反代到下方 127.0.0.1:18766，容器内看到的对端地址是 Docker 网桥宿主机网关（如 172.18.0.1），
+    # 必须将 NEXUS_FRONT_PROXY 设为该网桥网关精确地址（如 172.18.0.1/32），否则外层 X-Forwarded-For 会被丢弃、来源 IP 全员塌缩。
     environment:
       NEXUS_FRONT_PROXY: "${NEXUS_FRONT_PROXY:-127.0.0.1/32}"
     image: caddy:2-alpine
@@ -102,6 +104,12 @@ services:
     environment:
       <<: *runtime-env
       COLAB_NEXUS_ROLE: "worker"
+      COLAB_NEXUS_GOOGLE_CLIENT_TYPE: "${COLAB_NEXUS_GOOGLE_CLIENT_TYPE:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_ID: "${COLAB_NEXUS_GOOGLE_CLIENT_ID:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_SECRET: "${COLAB_NEXUS_GOOGLE_CLIENT_SECRET:-}"
+      COLAB_NEXUS_GOOGLE_REDIRECT_URI: "${COLAB_NEXUS_GOOGLE_REDIRECT_URI:-}"
+      COLAB_NEXUS_CLI_BIN: "${COLAB_NEXUS_CLI_BIN:-}"
+      COLAB_NEXUS_CLI_PROFILE_DIR: "${COLAB_NEXUS_CLI_PROFILE_DIR:-}"
 
 volumes:
   nexus_data:

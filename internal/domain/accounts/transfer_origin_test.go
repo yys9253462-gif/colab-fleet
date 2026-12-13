@@ -19,6 +19,10 @@ func qaTransferProfile(t *testing.T, s *Service, store *db.Store, dir string, a 
 	qaTransferCheck(t, os.Mkdir(p, 0700))
 	qaTransferCheck(t, os.Chmod(p, 0700))
 	qaTransferCheck(t, os.WriteFile(filepath.Join(p, "settings.json"), []byte("{}"), 0600))
+	// 补齐真实命令行环境的非空假凭据占位文件，确保与生产导出关键凭据校验一致。
+	keyringPath := filepath.Join(p, ".local", "share", "python_keyring", "keyring_pass.cfg")
+	qaTransferCheck(t, os.MkdirAll(filepath.Dir(keyringPath), 0700))
+	qaTransferCheck(t, os.WriteFile(keyringPath, []byte("[google_2Dcolab_2Dcli]\noauth_5ftoken = FAKE-QA-TRANSFER-TOKEN-TEST-ONLY\n"), 0600))
 	_, err = store.SQL.Exec("INSERT INTO cli_account_environments (id, alias, expires_at, result_status, account_id, balance_synced) VALUES (?,?,?,'registered',?,?)", id, id, formatISOUTC(s.now()), a.ID, synced)
 	qaTransferCheck(t, err)
 	_, err = store.SQL.Exec("UPDATE accounts SET cli_profile_dir=? WHERE id=?", id, a.ID)

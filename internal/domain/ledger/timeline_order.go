@@ -1,5 +1,10 @@
 package ledger
 
+import (
+	"strings"
+	"time"
+)
+
 // utcTimelineKeySQL 对 UTC 文本生成可索引的排序键，原始 created_at 仍用于响应。
 // 固定宽度到秒，再比较去除末尾零的小数；相同瞬间由唯一 id 决定顺序。
 // 非零时区及未知格式沿用原文字串。年份仅在确认是四位数字后计算闰年。
@@ -25,3 +30,13 @@ const utcTimelineKeySQL = `CASE WHEN length(created_at) >= 19
 
 const utcTimelineOrderSQL = "(" + utcTimelineKeySQL + ") DESC, id DESC"
 const utcTimelineWindowSQL = "(" + utcTimelineKeySQL + ") >= ? AND (" + utcTimelineKeySQL + ") < ?"
+
+// utcTimelineKeyForColumn 生成带表别名前缀（如 h.created_at）的统一 UTC 排序键表达式，避免关联子查询列歧义。
+func utcTimelineKeyForColumn(col string) string {
+	return strings.ReplaceAll(utcTimelineKeySQL, "created_at", col)
+}
+
+// formatUTCTimelineKey 将 UTC 时刻格式化为与 utcTimelineKeySQL 同构的无尾零归一化文本，用于精确边界比较。
+func formatUTCTimelineKey(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.999999999")
+}

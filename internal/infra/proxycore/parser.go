@@ -248,6 +248,11 @@ func buildNormalizedNode(name, protocol, server string, port int, cfg NodeConfig
 	if ValidateServerSafe(cleanServer) != nil {
 		return nil, skipUnsafe
 	}
+	if protocol == "vless" || protocol == "vmess" || protocol == "trojan" {
+		if _, ok := isSupportedV2RayNetwork(cfg.Network); !ok {
+			return nil, skipUnsupported
+		}
+	}
 	region := DetectRegion(cleanName)
 	cfg.Protocol = protocol
 	cfg.Server = cleanServer

@@ -4,6 +4,108 @@ set -euo pipefail
 umask 077
 [[ $EUID != 0 ]] || { echo '请以普通用户运行此测试'; exit 1; }
 src=$(realpath "$1")
+test_host_nginx_challenge() (
+  # 离线验证宿主机 Nginx 临时校验：强杀残留归属验证清理、拒因透出、挂载/清理重载失败回滚报错。
+  local lab
+  lab=$(mktemp -d)
+  trap 'rm -rf -- "$lab"' EXIT
+  mkdir -p "$lab/nginx" "$lab/webroot" "$lab/tmp" "$lab/app" "$lab/bin"
+  local marker='星穹算力台 VPS 安装器 1'
+  local ip_nginx_marker="# $marker · IP 证书临时校验"
+  local ip_nginx_stale_dirs=("$lab/nginx")
+  local ip_nginx_webroot_base="$lab/webroot/colab-fleet-ip-acme"
+  local ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot=''
+  local tmp="$lab/tmp" app="$lab/app" ip_acme_dir="$lab/acme" ip_dir="$lab/ip-dir" public_ip=8.8.8.8
+  source <(sed -n '
+    /^say() /p
+    /^ip_nginx_remove_webroot() {$/,/^wait_ip_certificate() {$/ { /^wait_ip_certificate() {/!p; }
+  ' "$src")
+  cat >"$app/colab-nexus" <<'STUB'
+#!/usr/bin/env bash
+printf 'CERT-ISSUED-OK\n'
+STUB
+  chmod 700 "$app/colab-nexus"
+  ss() { printf 'LISTEN 0 128 0.0.0.0:80 0.0.0.0:* users:(("nginx",pid=123,fd=6))\n'; }
+  stat() {
+    if [[ $1 == -c && $2 == %u ]]; then echo 0
+    elif [[ $1 == -c && $2 == %h ]]; then echo 1
+    else command stat "$@"; fi
+  }
+  nginx() {
+    echo "nginx $*" >>"$lab/calls"
+    [[ ${nginx_test_fail:-0} == 0 ]] || { echo 'nginx: [emerg] invalid directive' >&2; return 1; }
+  }
+  systemctl() {
+    echo "systemctl $*" >>"$lab/calls"
+    local count
+    count=$(grep -c '^systemctl reload nginx$' "$lab/calls" || true)
+    if [[ ${fail_reload_on:-0} == "$count" ]]; then return 1; fi
+    return 0
+  }
+  curl() {
+    local url=${@: -1}
+    printf '%s' "${url##*/}"
+  }
+  nginx_layout() {
+    if [[ $1 == add ]]; then
+      if [[ ${layout_fail:-0} == 1 ]]; then
+        echo '站点含动态或正则 server_name，无法排除域名冲突。' >&2
+        return 1
+      fi
+      # 模拟真实 nginx_layout：残留同名文件存在时 add 阶段会因 server_name 冲突报错。
+      if [[ -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]; then
+        echo '域名已由已有 Nginx 站点管理。' >&2
+        return 1
+      fi
+      printf '%s\nno\nno\n%s\n' "$lab/nginx/zzzz-colab-fleet.conf" 'snap-ok'
+    elif [[ $1 == snapshot ]]; then
+      printf '%s\n' "${snapshot_val:-snap-ok}"
+    fi
+  }
+  # 1) 强杀残留带归属标记：验证标记后安全清理 + nginx -t + reload，不自锁并成功完成签发。
+  : >"$lab/calls"
+  printf '%s\nserver { listen 80; server_name 8.8.8.8; }\n' "$ip_nginx_marker" >"$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
+  issue_ip_via_host_nginx "$lab/out.pem" >"$lab/log" 2>&1
+  [[ $(cat "$lab/out.pem") == CERT-ISSUED-OK && ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
+  grep -Fq '已核验归属标记并清理' "$lab/log"
+  [[ $(grep -c '^nginx -t$' "$lab/calls") == 3 && $(grep -c '^systemctl reload nginx$' "$lab/calls") == 3 ]]
+  echo '通过 宿主机 Nginx 强杀残留带归属标记自清理并恢复续期'
+  # 2) 残留无归属标记文件：拒绝清理并保留文件。
+  printf '# foreign file\nserver {}\n' >"$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
+  if issue_ip_via_host_nginx "$lab/out2.pem" >"$lab/log" 2>&1; then
+    echo '错误：缺少归属标记的文件不应被自动清理' >&2; exit 1
+  fi
+  [[ -f $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
+  grep -Fq '缺少本安装器归属标记' "$lab/log"
+  rm -f "$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
+  echo '通过 宿主机 Nginx 拒绝清理缺少归属标记的同名文件'
+  # 3) 布局校验拒绝：真实拒因必须透出给运维人员，不能被静默吞掉。
+  if layout_fail=1 issue_ip_via_host_nginx "$lab/out3.pem" >"$lab/log" 2>&1; then
+    echo '错误：布局校验失败时应返回非零' >&2; exit 1
+  fi
+  grep -Fq '站点含动态或正则 server_name' "$lab/log"
+  echo '通过 宿主机 Nginx 布局校验拒因完整输出不静默吞错'
+  # 4) 挂载阶段 reload 失败：明确返回错误并回滚临时文件。
+  : >"$lab/calls"
+  if fail_reload_on=1 issue_ip_via_host_nginx "$lab/out4.pem" >"$lab/log" 2>&1; then
+    echo '错误：挂载重载失败时应返回非零' >&2; exit 1
+  fi
+  [[ ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
+  grep -Fq '重载临时校验配置失败，已回滚临时文件' "$lab/log"
+  echo '通过 宿主机 Nginx 挂载重载失败明确报错并回滚临时文件'
+  # 5) 清理阶段 reload 失败：严禁 || true 静默成功，必须返回非零并告警。
+  : >"$lab/calls"
+  if fail_reload_on=2 issue_ip_via_host_nginx "$lab/out5.pem" >"$lab/log" 2>&1; then
+    echo '错误：清理重载失败时不应静默返回成功' >&2; exit 1
+  fi
+  [[ ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
+  grep -Fq '重载宿主机 Nginx 失败，内存可能仍保留已删除的临时站点' "$lab/log"
+  echo '通过 宿主机 Nginx 清理重载失败拒绝静默放行并告警'
+)
+if [[ ${2:-} == --nginx-only ]]; then
+  test_host_nginx_challenge
+  exit 0
+fi
 binary=$(realpath "$2")
 for fn in activate_ip_certificate renew_ip_certificate remove_ip_renewal; do
   grep -q "^$fn() {" "$src" || { echo "缺少 IP 证书管理函数 $fn"; exit 1; }
@@ -66,6 +168,7 @@ source <(sed -n '
   /^# IP_METHOD_BEGIN$/,/^# IP_METHOD_END$/p
   /^ip_settings() {$/,/^# 读取 Nginx/p
   /^public_ipv4() {$/,/^}$/p
+  /^read_ip_settings() {$/,/^}$/p
   /^check_database() {$/,/^}$/p
   /^\(valid_port\|die\|say\|occupied\|save\|saved\|require_managed\|managed\)() /p
 ' "$src")
@@ -287,3 +390,4 @@ disable_ip >/dev/null
 [[ ! -e enabled && ! -e active && ! -e $ip_renew_unit.timer && ! -e $ip_renew_unit.service && ! -e $ip_dir/auto-renew && ! -e $conf/ip-validation ]]
 health
 echo '通过 关闭 IP 入口同时撤销定时续期，保留回环面板'
+test_host_nginx_challenge

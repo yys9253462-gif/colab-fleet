@@ -2,28 +2,90 @@ package catalog
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 )
 
-// AudioControls describe parameters consumed by the built-in speech runtime.
-// Callers establish built-in recipe identity before looking up these defaults.
+// AudioControls 描述内置语音与音乐运行时可消费的调优与音色控制能力。
+// 调用方在查询前需先确认目标部署对应内置配方。
 type AudioControls struct {
 	Speed, Steps, Seed bool
 	// Clone 是否支持用「我的音色」里的参考录音克隆声音。
 	Clone bool
 	// TrainFamily 可加载哪一类训练音色（voxcpm2 / omnivoice / qwen3tts），空表示不支持。
 	TrainFamily string
-	voice string
+	voice       string
 }
 
+// CustomVoiceSpec 描述已保存在「我的音色」（voice_profiles）中的自定义或训练音色元信息。
+type CustomVoiceSpec struct {
+	// Name 音色显示名称，用于生成可读中文错误提示。
+	Name string
+	// Kind 音色类型（如 "clone" 表示参考录音克隆，"lora" 表示专属训练音色）。
+	Kind string
+	// TrainModel 训练音色所属模型系列（voxcpm2 / omnivoice / qwen3tts），克隆音色为空。
+	TrainModel string
+}
+
+// SupportsCustomVoice 返回当前内置音频模型是否支持绑定「我的音色」（克隆参考录音或训练专属音色）。
+func (c AudioControls) SupportsCustomVoice() bool {
+	return c.Clone || strings.TrimSpace(c.TrainFamily) != ""
+}
+
+// ValidateCustomVoice 校验指定的自定义或训练音色是否与当前模型兼容，不兼容时返回明确中文说明。
+func (c AudioControls) ValidateCustomVoice(custom CustomVoiceSpec) error {
+	kind := strings.ToLower(strings.TrimSpace(custom.Kind))
+	name := strings.TrimSpace(custom.Name)
+	if name == "" {
+		name = "所选音色"
+	}
+	if kind == "lora" {
+		trainFamily := strings.ToLower(strings.TrimSpace(custom.TrainModel))
+		if c.TrainFamily == "" || trainFamily == "" || !strings.EqualFold(c.TrainFamily, trainFamily) {
+			label := TrainModelLabel(trainFamily)
+			if label == "" {
+				return fmt.Errorf("当前模型不支持训练音色「%s」", name)
+			}
+			return fmt.Errorf("「%s」是用 %s 训练的音色，只能用于 %s 部署", name, label, label)
+		}
+		return nil
+	}
+	if !c.Clone {
+		return fmt.Errorf("当前模型不支持克隆音色「%s」，请改用 VoxCPM2、OmniVoice 或 Chatterbox 部署", name)
+	}
+	return nil
+}
+
+// AcceptsCustomVoice 返回当前内置音频模型是否兼容指定的自定义或训练音色。
+func (c AudioControls) AcceptsCustomVoice(custom CustomVoiceSpec) bool {
+	return c.ValidateCustomVoice(custom) == nil
+}
+
+// Validate 校验内置音频控制参数（仅核验内置/默认音色，不联查自定义音色库）。
 func (c AudioControls) Validate(voice, format string, speed float64, hasSteps, hasSeed bool) error {
-	switch {
-	case format != "" && !strings.EqualFold(strings.TrimSpace(format), "wav"):
+	return c.ValidateWithCustomVoice(voice, format, speed, hasSteps, hasSeed, nil)
+}
+
+// ValidateWithCustomVoice 校验音频控制参数，并支持联查调用方提供的自定义音色库（如 voice_profiles）。
+// 对于非默认占位的音色名，优先通过 resolveCustom 查询是否命中已保存音色：
+// - 命中时按克隆能力与训练模型系列校验兼容性（确保与网关合成路由口径一致）；
+// - 未命中时回退至内置音色表校验（AcceptsVoice）；
+// - resolveCustom 为 nil 时退化为纯内置校验。
+func (c AudioControls) ValidateWithCustomVoice(
+	voice, format string,
+	speed float64,
+	hasSteps, hasSeed bool,
+	resolveCustom func(voice string) (CustomVoiceSpec, bool, error),
+) error {
+	if format != "" && !strings.EqualFold(strings.TrimSpace(format), "wav") {
 		return errors.New("该内置音频模型仅输出 WAV，请使用 response_format=wav")
-	case !c.AcceptsVoice(voice):
-		return errors.New("该模型不支持此音色，请选择模型提供的音色或使用默认音色")
+	}
+	if err := c.validateVoiceWithCustom(voice, resolveCustom); err != nil {
+		return err
+	}
+	switch {
 	case !c.Speed && speed != 1:
 		return errors.New("该模型不支持调整语速，请省略 speed 或设为 1")
 	case c.Speed && (speed < 0.25 || speed > 4.0):
@@ -32,6 +94,28 @@ func (c AudioControls) Validate(voice, format string, speed float64, hasSteps, h
 		return errors.New("该模型不支持调整推理步数，请省略 steps")
 	case hasSeed && !c.Seed:
 		return errors.New("该模型不支持指定随机种子，请省略 seed")
+	}
+	return nil
+}
+
+func (c AudioControls) validateVoiceWithCustom(voice string, resolveCustom func(voice string) (CustomVoiceSpec, bool, error)) error {
+	if isDefaultVoiceAlias(voice) {
+		return nil
+	}
+	if resolveCustom != nil {
+		spec, found, err := resolveCustom(voice)
+		if err != nil {
+			return err
+		}
+		if found {
+			if strings.TrimSpace(spec.Name) == "" {
+				spec.Name = strings.TrimSpace(voice)
+			}
+			return c.ValidateCustomVoice(spec)
+		}
+	}
+	if !c.AcceptsVoice(voice) {
+		return errors.New("该模型不支持此音色，请选择模型提供的音色或使用默认音色")
 	}
 	return nil
 }
@@ -51,6 +135,7 @@ func BuiltinAudioControls(model string) AudioControls {
 	case "resembleai/chatterbox", "chatterbox":
 		return AudioControls{Clone: true}
 	case "swivid/f5-tts", "f5-tts":
+		// 保留以兼容历史自定义 F5-TTS 配方调优校验。
 		return AudioControls{Speed: true}
 	case "openbmb/voxcpm2", "voxcpm2":
 		return AudioControls{Steps: true, Clone: true, TrainFamily: "voxcpm2"}
@@ -61,11 +146,16 @@ func BuiltinAudioControls(model string) AudioControls {
 
 var kokoroSpeakers = regexp.MustCompile(`^[a-z]{2}_[a-z0-9]+(,[a-z]{2}_[a-z0-9]+)*$`)
 
-func (c AudioControls) AcceptsVoice(voice string) bool {
+func isDefaultVoiceAlias(voice string) bool {
 	v := strings.ToLower(strings.TrimSpace(voice))
-	if slices.Contains([]string{"", "default", "alloy", "nova", "shimmer", "echo", "onyx", "fable"}, v) {
+	return slices.Contains([]string{"", "default", "alloy", "nova", "shimmer", "echo", "onyx", "fable"}, v)
+}
+
+func (c AudioControls) AcceptsVoice(voice string) bool {
+	if isDefaultVoiceAlias(voice) {
 		return true
 	}
+	v := strings.ToLower(strings.TrimSpace(voice))
 	switch c.voice {
 	case "description":
 		return true

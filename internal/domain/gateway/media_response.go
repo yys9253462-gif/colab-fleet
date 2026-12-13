@@ -81,6 +81,10 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			kind = "video"
 		}
 		if raw[0] != '{' {
+			// 裸二进制响应若携带显式 Content-Type，须命中安全栅格图或安全视频白名单（仅额外豁免通用二进制流）。
+			if mediaType != "" && mediaType != "application/octet-stream" && !isSafeMediaMIME(mediaType, kind) {
+				return bad
+			}
 			if matchesMediaFormat(raw, kind) {
 				return nil
 			}
@@ -88,13 +92,18 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		}
 		var res struct {
 			Data []struct {
-				URL    string
-				Base64 string `json:"b64_json"`
+				URL      string
+				Base64   string `json:"b64_json"`
+				MimeType string `json:"mime_type"`
 			}
 			ID, Status, Object string
+			MimeType           string `json:"mime_type"`
 			Error              json.RawMessage
 		}
 		if json.Unmarshal(raw, &res) != nil || hasResponseError(res.Error) {
+			return bad
+		}
+		if res.MimeType != "" && !isSafeMediaMIME(res.MimeType, kind) {
 			return bad
 		}
 		if len(res.Data) == 0 {
@@ -105,11 +114,17 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			return bad
 		}
 		for _, item := range res.Data {
-			if item.Base64 != "" {
-				if !validBase64Media(item.Base64, kind) {
-					return bad
-				}
-			} else if !validMediaReference(item.URL, kind) {
+			// 严格校验响应条目中的 mime_type，阻断多态载荷携带 text/html 或 image/svg+xml 穿透网关。
+			if item.MimeType != "" && !isSafeMediaMIME(item.MimeType, kind) {
+				return bad
+			}
+			if item.Base64 == "" && item.URL == "" {
+				return bad
+			}
+			if item.Base64 != "" && !validBase64Media(item.Base64, kind) {
+				return bad
+			}
+			if item.URL != "" && !validMediaReference(item.URL, kind) {
 				return bad
 			}
 		}
@@ -196,10 +211,31 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 
 func hasResponseError(raw json.RawMessage) bool { return len(raw) != 0 && string(raw) != "null" }
 
+// isSafeMediaMIME 仅放行安全栅格图（PNG/JPEG/WebP/GIF）与安全视频容器（MP4/WebM/Ogg），严禁 SVG、HTML 等可执行类型。
+func isSafeMediaMIME(rawMIME, kind string) bool {
+	mt := strings.ToLower(strings.TrimSpace(rawMIME))
+	switch kind {
+	case "image":
+		return mt == "image/png" || mt == "image/jpeg" || mt == "image/webp" || mt == "image/gif"
+	case "video":
+		return mt == "video/mp4" || mt == "video/webm" || mt == "video/ogg"
+	default:
+		return false
+	}
+}
+
 func validMediaReference(raw, kind string) bool {
-	if strings.HasPrefix(raw, "data:") {
+	if len(raw) >= 5 && strings.EqualFold(raw[:5], "data:") {
 		meta, encoded, ok := strings.Cut(raw, ",")
-		return ok && strings.HasPrefix(meta, "data:"+kind+"/") && strings.HasSuffix(meta, ";base64") && validBase64Media(encoded, kind)
+		if !ok {
+			return false
+		}
+		lowMeta := strings.ToLower(strings.TrimSpace(meta))
+		if !strings.HasPrefix(lowMeta, "data:") || !strings.HasSuffix(lowMeta, ";base64") {
+			return false
+		}
+		mediaMIME := lowMeta[len("data:") : len(lowMeta)-len(";base64")]
+		return isSafeMediaMIME(mediaMIME, kind) && validBase64Media(encoded, kind)
 	}
 	u, err := url.Parse(raw)
 	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != ""
@@ -209,7 +245,7 @@ func validBase64Media(raw, kind string) bool {
 	if raw == "" {
 		return false
 	}
-	// Sniff at most 512 decoded bytes without duplicating a potentially large video allocation.
+	// 最多解码嗅探前 512 字节，避免对大体积视频整包分配内存。
 	buf := make([]byte, 512)
 	n, err := io.ReadFull(base64.NewDecoder(base64.StdEncoding, strings.NewReader(raw)), buf)
 	if err != nil && err != io.ErrUnexpectedEOF {
@@ -219,18 +255,21 @@ func validBase64Media(raw, kind string) bool {
 }
 
 func matchesMediaFormat(raw []byte, kind string) bool {
-	sniffed := http.DetectContentType(raw)
-	if strings.HasPrefix(sniffed, kind+"/") {
+	sniffed := strings.ToLower(strings.TrimSpace(strings.SplitN(http.DetectContentType(raw), ";", 2)[0]))
+	if isSafeMediaMIME(sniffed, kind) {
 		return true
 	}
-	if len(raw) >= 12 && string(raw[4:8]) == "ftyp" {
-		brand := string(raw[8:12])
-		image := brand == "avif" || brand == "avis" || brand == "heic" || brand == "heix" || brand == "mif1" || brand == "msf1"
-		return (kind == "image") == image
-	}
 	if kind == "video" {
-		return bytes.HasPrefix(raw, []byte("OggS")) || bytes.HasPrefix(raw, []byte{0, 0, 1, 0xba})
+		// 仅放行标准 ISO BMFF（MP4）ftyp 盒（排除 AVIF/HEIF 图像品牌），不放行 SVG 或文本伪装体。
+		if len(raw) >= 12 && string(raw[4:8]) == "ftyp" {
+			brand := string(raw[8:12])
+			imageBrand := brand == "avif" || brand == "avis" || brand == "heic" || brand == "heix" || brand == "mif1" || brand == "msf1"
+			return !imageBrand
+		}
+		// 按 RFC 3533 严格校验 Ogg 首帧页头（版本号=0、保留标志位=0、含起始页标志 0x02、至少 1 个分段），彻底封堵 "OggS<html>..." 纯文本多态绕过。
+		if len(raw) >= 28 && bytes.HasPrefix(raw, []byte("OggS")) && raw[4] == 0 && (raw[5]&0xf8) == 0 && (raw[5]&0x02) != 0 && raw[26] > 0 {
+			return true
+		}
 	}
-	return bytes.HasPrefix(raw, []byte("<svg")) || (bytes.HasPrefix(raw, []byte("<?xml")) && bytes.Contains(raw, []byte("<svg"))) ||
-		bytes.HasPrefix(raw, []byte{'I', 'I', 42, 0}) || bytes.HasPrefix(raw, []byte{'M', 'M', 0, 42})
+	return false
 }

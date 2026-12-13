@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -222,33 +224,110 @@ func openTransfer(bundle, passphrase string) (transferPayload, error) {
 
 // cliTransferSkipped 只迁移登录凭证与设置：日志、历史、锁文件和会话清单（属于原服务器的在用实例）都不带走。
 func cliTransferSkipped(rel string) bool {
-	base := filepath.Base(rel)
+	lower := strings.ToLower(rel)
+	base := path.Base(lower)
 	return strings.HasSuffix(base, ".lock") || base == "sessions.json" || base == "colab.log" ||
-		strings.Contains(rel, "/history/") || strings.HasPrefix(rel, ".cache/")
+		strings.Contains(lower, "/history/") || strings.HasPrefix(lower, ".cache/")
+}
+
+// allowedTransferPaths 为跨平台官方命令行配置与凭据相对路径白名单（统一按小写键核对，保留原路径大小写落盘）。
+var allowedTransferPaths = map[string]struct{}{
+	// 根目录配置与网页应用默认凭据
+	"settings.json": {},
+	"web-adc.json":  {},
+	// Linux / XDG 及 Windows 重定向至 .local/share 的配置与密钥环路径
+	".config/colab-cli/settings.json":                               {},
+	".config/colab/settings.json":                                   {},
+	".config/python_keyring/keyring_pass.cfg":                       {},
+	".config/python_keyring/crypted_pass.cfg":                       {},
+	".config/python_keyring/keyringrc.cfg":                          {},
+	".local/share/colab-cli/settings.json":                          {},
+	".local/share/colab/settings.json":                              {},
+	".local/share/python_keyring/keyring_pass.cfg":                  {},
+	".local/share/python_keyring/crypted_pass.cfg":                  {},
+	".local/share/python_keyring/keyringrc.cfg":                     {},
+	".local/share/python_keyring/python_keyring/keyring_pass.cfg":   {},
+	".local/share/python keyring/keyring_pass.cfg":                  {},
+	".local/share/python keyring/crypted_pass.cfg":                  {},
+	".local/share/python keyring/keyringrc.cfg":                     {},
+	".local/share/python keyring/python keyring/keyring_pass.cfg":   {},
+	".local/share/keyrings/keyring_pass.cfg":                        {},
+	".python_keyring/keyring_pass.cfg":                              {},
+	".python_keyring/crypted_pass.cfg":                              {},
+	// Windows 标准用户目录配置与密钥环路径
+	"appdata/local/python keyring/keyring_pass.cfg":                 {},
+	"appdata/local/python keyring/crypted_pass.cfg":                 {},
+	"appdata/local/python keyring/keyringrc.cfg":                    {},
+	"appdata/local/python keyring/python keyring/keyring_pass.cfg":  {},
+	"appdata/local/python_keyring/keyring_pass.cfg":                 {},
+	"appdata/local/python_keyring/crypted_pass.cfg":                 {},
+	"appdata/local/python_keyring/keyringrc.cfg":                    {},
+	"appdata/local/python_keyring/python_keyring/keyring_pass.cfg":  {},
+	"appdata/roaming/python keyring/keyring_pass.cfg":               {},
+	"appdata/roaming/python keyring/crypted_pass.cfg":               {},
+	"appdata/roaming/python keyring/keyringrc.cfg":                  {},
+	"appdata/roaming/python_keyring/keyring_pass.cfg":               {},
+	"appdata/roaming/python_keyring/crypted_pass.cfg":               {},
+	"appdata/roaming/python_keyring/keyringrc.cfg":                  {},
+	"appdata/local/colab-cli/settings.json":                         {},
+	"appdata/local/colab/settings.json":                             {},
+	"appdata/roaming/colab-cli/settings.json":                       {},
+	"appdata/roaming/colab/settings.json":                           {},
+	// macOS 标准应用支持与偏好设置目录路径
+	"library/application support/python_keyring/keyring_pass.cfg":   {},
+	"library/application support/python_keyring/crypted_pass.cfg":   {},
+	"library/application support/python_keyring/keyringrc.cfg":      {},
+	"library/application support/python keyring/keyring_pass.cfg":   {},
+	"library/application support/python keyring/crypted_pass.cfg":   {},
+	"library/application support/python keyring/keyringrc.cfg":      {},
+	"library/application support/colab-cli/settings.json":           {},
+	"library/application support/colab/settings.json":               {},
+	"library/preferences/colab-cli/settings.json":                   {},
+	"library/preferences/colab/settings.json":                       {},
 }
 
 func readCLIProfileFiles(dir string) (map[string]string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
 	files := map[string]string{}
 	total := 0
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(walkPath string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
+		// 严禁跟随任何符号链接（包括目录与文件），防止借导出读取目录外敏感文件。
 		if d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
 			return nil
 		}
-		rel, err := filepath.Rel(dir, path)
+		rel, err := filepath.Rel(dir, walkPath)
 		if err != nil {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if _, ok := safeTransferPath(rel); !ok || !d.Type().IsRegular() {
+		clean, ok := safeTransferPath(rel)
+		if !ok || !d.Type().IsRegular() {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		// 通过目录根句柄二次核验非符号链接普通文件并读取，防范遍历与读取间隙的路径替换逃逸。
+		nativeRel := filepath.FromSlash(clean)
+		info, err := root.Lstat(nativeRel)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil
+		}
+		if info.Size() > int64(transferMaxCLIBytes-total) {
+			return errors.New("CLI 环境文件过大")
+		}
+		data, err := root.ReadFile(nativeRel)
 		if err != nil {
 			return err
 		}
@@ -256,26 +335,58 @@ func readCLIProfileFiles(dir string) (map[string]string, error) {
 		if total > transferMaxCLIBytes {
 			return errors.New("CLI 环境文件过大")
 		}
-		files[rel] = base64.StdEncoding.EncodeToString(data)
+		files[clean] = base64.StdEncoding.EncodeToString(data)
 		return nil
 	})
 	return files, err
 }
 
 func safeTransferPath(rel string) (string, bool) {
-	clean := filepath.ToSlash(filepath.Clean(rel))
-	if clean == "." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") || clean == ".." ||
-		strings.Contains(clean, "/../") || filepath.IsAbs(rel) || strings.ContainsAny(rel, "\x00\\:") || cliTransferSkipped(clean) {
+	if rel == "" {
 		return "", false
 	}
-	if clean != rel {
+	for _, r := range rel {
+		if r < 32 || r == 127 {
+			return "", false
+		}
+	}
+	if filepath.IsAbs(rel) || strings.ContainsAny(rel, "\\:") {
 		return "", false
 	}
-	switch clean {
-	case "settings.json", ".config/colab-cli/settings.json", ".local/share/python_keyring/keyring_pass.cfg", "web-adc.json":
+	clean := path.Clean(rel)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") ||
+		strings.Contains(clean, "/../") || clean != rel || cliTransferSkipped(clean) {
+		return "", false
+	}
+	if _, ok := allowedTransferPaths[strings.ToLower(clean)]; ok {
 		return clean, true
 	}
 	return "", false
+}
+
+// hasNonEmptyCLICredential 校验导出的官方命令行文件中是否包含非空的关键认证凭据文件。
+func hasNonEmptyCLICredential(files map[string]string, nativeOnly bool) bool {
+	if len(files) == 0 {
+		return false
+	}
+	for rel, encoded := range files {
+		lower := strings.ToLower(rel)
+		base := path.Base(lower)
+		isKeyring := base == "keyring_pass.cfg" || base == "crypted_pass.cfg"
+		isWebADC := lower == "web-adc.json"
+		if nativeOnly {
+			if !isKeyring {
+				continue
+			}
+		} else if !isWebADC && !isKeyring {
+			continue
+		}
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // ExportCredentials 导出全部账号的迁移文件；passphrase 为空时导出明文。
@@ -352,6 +463,16 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 			}
 			if acc.CLIFiles, err = readCLIProfileFiles(dir); err != nil {
 				return CredentialExportOutput{}, fmt.Errorf("读取账号「%s」的 CLI 环境失败: %w", acc.Alias, err)
+			}
+			nativeCLI := r.credsEnc == "" && acc.BindingMode == ""
+			if len(acc.CLIFiles) == 0 {
+				return CredentialExportOutput{}, fmt.Errorf("%w：账号「%s」的官方命令行环境未找到可迁移的授权凭据文件，已中止导出以免迁移后退化为无凭据账号，请先检查环境或重新授权", ErrConflict, acc.Alias)
+			}
+			if !hasNonEmptyCLICredential(acc.CLIFiles, nativeCLI) {
+				if nativeCLI {
+					return CredentialExportOutput{}, fmt.Errorf("%w：账号「%s」的官方命令行环境缺少非空的密钥环凭据文件（keyring_pass.cfg），已中止导出以免迁移后退化为无凭据账号，请先检查环境或重新授权", ErrConflict, acc.Alias)
+				}
+				return CredentialExportOutput{}, fmt.Errorf("%w：账号「%s」的官方命令行环境缺少非空的认证凭据文件（web-adc.json 或 keyring_pass.cfg），已中止导出以免迁移后失去登录态，请先检查环境或重新授权", ErrConflict, acc.Alias)
 			}
 			out.CLIAccounts++
 		}

@@ -21,14 +21,17 @@ import (
 
 // Service 持有配方广场与部署全生命周期管理所需的仓储、清单、事件总线与远端执行器。
 type Service struct {
-	store           *db.Store
-	settings        core.Settings
-	vault           *core.Vault
-	cat             *catalog.Catalog
-	nodeLocks       bus.DistLock
-	executor        RemoteExecutor
-	OnNodeTelemetry func(nodeID string, tempC *float64)
-	nowFunc         func() time.Time
+	store             *db.Store
+	settings          core.Settings
+	vault             *core.Vault
+	cat               *catalog.Catalog
+	nodeLocks         bus.DistLock
+	executor          RemoteExecutor
+	OnNodeTelemetry   func(nodeID string, tempC *float64)
+	onCatalogChanged  func()
+	hasActiveTraining func(ctx context.Context, nodeID string) (bool, error)
+	onNodeReset       func(nodeID string)
+	nowFunc           func() time.Time
 
 	probeMu    sync.Mutex
 	probeFails map[string]int
@@ -50,8 +53,32 @@ func (s *Service) CatalogRevision() uint64 {
 }
 
 // InvalidateCatalog 供本地写入和其他副本提交的配方恢复共同失效目录版本。
+// 注意：直接调用本方法仅递增本地版本号，不会触发 onCatalogChanged，防止跨副本广播回环。
 func (s *Service) InvalidateCatalog() {
 	s.catalogRev.Add(1)
+}
+
+// notifyCatalogChanged 在本地完成配方增删改、克隆或目录同步后递增版本并触发跨副本失效广播回调。
+func (s *Service) notifyCatalogChanged() {
+	s.InvalidateCatalog()
+	if s.onCatalogChanged != nil {
+		s.onCatalogChanged()
+	}
+}
+
+// SetOnCatalogChanged 注入本地配方目录变更回调（仅本地增删改/克隆/同步触发，外部直接调用 InvalidateCatalog 不触发以防广播回环）。
+func (s *Service) SetOnCatalogChanged(fn func()) {
+	s.onCatalogChanged = fn
+}
+
+// SetHasActiveTraining 注入节点活跃训练检测回调（例如 training.Service.HasActiveTrainingOnNode），用于防止重置或自动部署误伤正在训练的节点。
+func (s *Service) SetHasActiveTraining(fn func(ctx context.Context, nodeID string) (bool, error)) {
+	s.hasActiveTraining = fn
+}
+
+// SetOnNodeReset 注入节点重置成功后的联动清理回调（例如清除算力池 5 分钟远端显存/模型观测缓存）。
+func (s *Service) SetOnNodeReset(fn func(nodeID string)) {
+	s.onNodeReset = fn
 }
 
 // LastListDeploymentsSQLCountForTest 返回最近一次 ListDeployments 实际执行的 SQL 语句条数（恒定 <= 3）。
@@ -195,7 +222,7 @@ func (s *Service) EnsureCatalogSynced(ctx context.Context) error {
 	if err := s.cat.SyncToDB(ctx, s.store); err != nil {
 		return err
 	}
-	s.InvalidateCatalog()
+	s.notifyCatalogChanged()
 	return nil
 }
 
@@ -338,7 +365,7 @@ INSERT INTO recipes (
 	if err != nil {
 		return RecipeOut{}, fmt.Errorf("写入自定义配方失败: %w", err)
 	}
-	s.InvalidateCatalog()
+	s.notifyCatalogChanged()
 	s.writeAudit(ctx, actor, "recipe.import", id, "ok", "导入自定义模型配方: "+name)
 	return s.GetRecipe(ctx, id)
 }
@@ -395,7 +422,17 @@ func (s *Service) CloneRecipeWithName(ctx context.Context, recipeID, customName,
 		return RecipeCloneResponse{}, fmt.Errorf("%w: 自定义副本名称需为 1~100 字单行有效文本", ErrBadRequest)
 	}
 	var cloneName string
-	wfBytes, _ := json.Marshal(src.WorkflowJSON)
+	clonedWF := cloneParamsMap(src.WorkflowJSON)
+	if asrEng, _, managed := resolveManagedASREngine(src); managed {
+		if strings.TrimSpace(toString(clonedWF["pipeline_kind"])) == "" {
+			if asrEng == "sensevoice" {
+				clonedWF["pipeline_kind"] = "sensevoice_asr"
+			} else {
+				clonedWF["pipeline_kind"] = "whisper_asr"
+			}
+		}
+	}
+	wfBytes, _ := json.Marshal(clonedWF)
 	epBytes, _ := json.Marshal(src.ExtractedParams)
 	newID := "recipe-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
 	now := core.UTCNowISO()
@@ -435,7 +472,7 @@ INSERT INTO recipes (
 	if err != nil {
 		return RecipeCloneResponse{}, fmt.Errorf("克隆模型配方失败: %w", err)
 	}
-	s.InvalidateCatalog()
+	s.notifyCatalogChanged()
 	cloned, err := s.GetRecipe(ctx, newID)
 	if err != nil {
 		return RecipeCloneResponse{}, err
@@ -637,7 +674,7 @@ WHERE id = ? AND builtin = 0`,
 	if err != nil {
 		return RecipeOut{}, fmt.Errorf("更新自定义配方失败: %w", err)
 	}
-	s.InvalidateCatalog()
+	s.notifyCatalogChanged()
 	s.writeAudit(ctx, actor, "recipe.update", rec.ID, "ok", "更新自定义配方: "+rec.Name)
 	return s.GetRecipe(ctx, rec.ID)
 }
@@ -662,7 +699,7 @@ func (s *Service) DeleteCustomRecipe(ctx context.Context, recipeID, actor string
 	if err != nil {
 		return RecipeDeleteResponse{}, fmt.Errorf("删除自定义配方失败: %w", err)
 	}
-	s.InvalidateCatalog()
+	s.notifyCatalogChanged()
 	s.writeAudit(ctx, actor, "recipe.delete", rec.ID, "ok", "安全删除自定义配方: "+rec.Name)
 	return RecipeDeleteResponse{
 		OK:         true,

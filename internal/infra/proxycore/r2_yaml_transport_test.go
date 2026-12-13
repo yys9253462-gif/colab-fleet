@@ -54,42 +54,42 @@ proxies:
 	}
 
 	// 2. 覆盖 buildV2RayTransport 全 4 种传输层：ws / grpc / httpupgrade / http(h2) 及空网络返回 nil。
-	wsTr := buildV2RayTransport(NodeConfig{
+	wsTr, err := buildV2RayTransport(NodeConfig{
 		Network:               "ws",
 		WSPath:                "/chat",
 		WSHost:                "cdn.example.test",
 		WSEarlyDataHeaderName: "Sec-WebSocket-Protocol",
 		WSMaxEarlyData:        2048,
 	})
-	if wsTr == nil || wsTr.Type != C.V2RayTransportTypeWebsocket || wsTr.WebsocketOptions.Path != "/chat" || wsTr.WebsocketOptions.MaxEarlyData != 2048 {
-		t.Fatalf("ws 传输层构建异常: %+v", wsTr)
+	if err != nil || wsTr == nil || wsTr.Type != C.V2RayTransportTypeWebsocket || wsTr.WebsocketOptions.Path != "/chat" || wsTr.WebsocketOptions.MaxEarlyData != 2048 {
+		t.Fatalf("ws 传输层构建异常: tr=%+v err=%v", wsTr, err)
 	}
 
-	grpcTr := buildV2RayTransport(NodeConfig{Network: "grpc", GRPCServiceName: "my-grpc"})
-	if grpcTr == nil || grpcTr.Type != C.V2RayTransportTypeGRPC || grpcTr.GRPCOptions.ServiceName != "my-grpc" {
-		t.Fatalf("grpc 传输层构建异常: %+v", grpcTr)
+	grpcTr, err := buildV2RayTransport(NodeConfig{Network: "grpc", GRPCServiceName: "my-grpc"})
+	if err != nil || grpcTr == nil || grpcTr.Type != C.V2RayTransportTypeGRPC || grpcTr.GRPCOptions.ServiceName != "my-grpc" {
+		t.Fatalf("grpc 传输层构建异常: tr=%+v err=%v", grpcTr, err)
 	}
 
-	huTr := buildV2RayTransport(NodeConfig{
+	huTr, err := buildV2RayTransport(NodeConfig{
 		Network:            "httpupgrade",
 		HTTPUpgradeHost:    "up.example.test",
 		HTTPUpgradePath:    "/up",
 		HTTPUpgradeHeaders: map[string]string{"X-Test": "1"},
 	})
-	if huTr == nil || huTr.Type != C.V2RayTransportTypeHTTPUpgrade || huTr.HTTPUpgradeOptions.Host != "up.example.test" {
-		t.Fatalf("httpupgrade 传输层构建异常: %+v", huTr)
+	if err != nil || huTr == nil || huTr.Type != C.V2RayTransportTypeHTTPUpgrade || huTr.HTTPUpgradeOptions.Host != "up.example.test" {
+		t.Fatalf("httpupgrade 传输层构建异常: tr=%+v err=%v", huTr, err)
 	}
 
-	h2Tr := buildV2RayTransport(NodeConfig{
+	h2Tr, err := buildV2RayTransport(NodeConfig{
 		Network:   "h2",
 		HTTPHosts: []string{"h2.example.test"},
 		HTTPPath:  "/h2",
 	})
-	if h2Tr == nil || h2Tr.Type != C.V2RayTransportTypeHTTP || h2Tr.HTTPOptions.Path != "/h2" {
-		t.Fatalf("h2 传输层构建异常: %+v", h2Tr)
+	if err != nil || h2Tr == nil || h2Tr.Type != C.V2RayTransportTypeHTTP || h2Tr.HTTPOptions.Path != "/h2" {
+		t.Fatalf("h2 传输层构建异常: tr=%+v err=%v", h2Tr, err)
 	}
 
-	if noneTr := buildV2RayTransport(NodeConfig{Network: "tcp"}); noneTr != nil {
-		t.Fatalf("普通 tcp 网络不应构造 V2Ray 传输层: %+v", noneTr)
+	if noneTr, err := buildV2RayTransport(NodeConfig{Network: "tcp"}); err != nil || noneTr != nil {
+		t.Fatalf("普通 tcp 网络不应构造 V2Ray 传输层: tr=%+v err=%v", noneTr, err)
 	}
 }

@@ -173,7 +173,9 @@ func TestScanCleanupRechecksUnconfirmedAndRejectsStaleResults(t *testing.T) {
 				t.Fatalf("扫描错误：%v, %v", err, out.Errors)
 			}
 			if scenario == "deleted" || scenario == "missing" {
-				requireClearCount(t, env, 0, "SELECT COUNT(*) FROM pool_nodes WHERE account_id='a'")
+				// 72 小时对账结算窗内保留已确认停机的实机记录，但绝不可残留活跃态或未核实停机态。
+				requireClearCount(t, env, 0, "SELECT COUNT(*) FROM pool_nodes WHERE account_id='a' AND (status<>'stopped' OR verified_stopped=0)")
+				requireClearCount(t, env, 1, "SELECT COUNT(*) FROM pool_nodes WHERE id='target' AND status='stopped' AND verified_stopped=1")
 			} else {
 				requireClearCount(t, env, 1, "SELECT COUNT(*) FROM pool_nodes WHERE account_id='a'")
 				requireClearCount(t, env, 1, "SELECT COUNT(*) FROM pool_nodes WHERE id='target' AND status='running'")

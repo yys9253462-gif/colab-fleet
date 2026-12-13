@@ -94,9 +94,39 @@ const heartbeatingNodes = reactive(new Set<string>());
 const updatingKeepAlive = reactive(new Set<string>());
 
 const depsQuery = useQuery(deploymentListQuery({ limit: 100 }));
+const needsActiveSupplement = computed(() => {
+  const data = depsQuery.data.value;
+  if (!data) return false;
+  const recentItems = data.items || [];
+  const recentActiveCount = recentItems.filter((d) => isActiveStatus(d.status)).length;
+  const reportedRunning = data.running_count ?? 0;
+  const reportedTotal = data.total ?? recentItems.length;
+  return reportedRunning > recentActiveCount || reportedTotal > recentItems.length || recentItems.length >= 100;
+});
+const activeDepsQuery = useQuery({
+  ...deploymentListQuery({ status: "active", limit: 200 }),
+  enabled: needsActiveSupplement
+});
 const accountsQuery = useAccountSummary(60_000);
 const nodesQuery = usePoolNodes(60_000, true);
-const deployments = computed(() => depsQuery.data.value?.items || []);
+// 历史超 100 条时合并全量活跃部署查询，防止早期常驻运行中模型被倒序分页截断隐身。
+const deployments = computed<RecipeDeploymentOut[]>(() => {
+  const recentItems = depsQuery.data.value?.items || [];
+  if (!needsActiveSupplement.value) return recentItems;
+  const activeItems = (activeDepsQuery.data.value?.items || []).filter((d) => isActiveStatus(d.status));
+  if (activeItems.length === 0) return recentItems;
+  if (recentItems.length === 0) return activeItems;
+  const byId = new Map<string, RecipeDeploymentOut>();
+  const activeNewer = activeDepsQuery.dataUpdatedAt.value >= depsQuery.dataUpdatedAt.value;
+  const secondary = activeNewer ? recentItems : activeItems;
+  const primary = activeNewer ? activeItems : recentItems;
+  for (const item of secondary) byId.set(item.id, item);
+  for (const item of primary) byId.set(item.id, item);
+  return Array.from(byId.values()).sort((a, b) => {
+    const cmp = (b.created_at || "").localeCompare(a.created_at || "");
+    return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+  });
+});
 const nodes = computed(() => nodesQuery.data.value?.items || []);
 const nodeById = computed(() => new Map(nodes.value.map((n) => [n.id, n])));
 const { nowMs, nodePoints } = useNodeAccountPoints(
@@ -144,9 +174,10 @@ const onlineNodes = computed(() => nodes.value.filter((n) => n.status === "runni
 
 // 优先消费后端全量统计字段，彻底避免历史超过 30 条时页签计数被截断失真
 const totalAllCount = computed(() => Math.max(depsQuery.data.value?.total ?? 0, deployments.value.length));
-const totalRunningCount = computed(() =>
-  depsQuery.data.value?.running_count !== undefined ? depsQuery.data.value.running_count : activeDeployments.value.length
-);
+const totalRunningCount = computed(() => {
+  const reported = depsQuery.data.value?.running_count;
+  return reported !== undefined ? Math.max(reported, activeDeployments.value.length) : activeDeployments.value.length;
+});
 const totalFailedCount = computed(() =>
   depsQuery.data.value?.failed_count !== undefined ? depsQuery.data.value.failed_count : failedDeployments.value.length
 );
@@ -643,7 +674,9 @@ function handleRedeploy(dep: RecipeDeploymentOut): void {
 }
 
 function refreshAll(): void {
-  void Promise.all([depsQuery.refetch(), nodesQuery.refetch(), accountsQuery.refetch()]);
+  const tasks: Promise<unknown>[] = [depsQuery.refetch(), nodesQuery.refetch(), accountsQuery.refetch()];
+  if (needsActiveSupplement.value) tasks.push(activeDepsQuery.refetch());
+  void Promise.all(tasks);
 }
 </script>
 
@@ -655,6 +688,14 @@ function refreshAll(): void {
     :message="depsQuery.error.value?.message"
     :retrying="depsQuery.isFetching.value"
     @retry="depsQuery.refetch()"
+  />
+  <QueryErrorBanner
+    v-else-if="needsActiveSupplement && activeDepsQuery.isError.value"
+    class="mb-4"
+    title="活跃运行中模型补充列表加载失败"
+    :message="activeDepsQuery.error.value?.message"
+    :retrying="activeDepsQuery.isFetching.value"
+    @retry="activeDepsQuery.refetch()"
   />
   <div v-if="depsQuery.data.value || !depsQuery.isError.value" class="deployment-page">
     <QueryErrorBanner
@@ -680,8 +721,8 @@ function refreshAll(): void {
         </div>
       </div>
       <div class="deployment-tools" role="group" aria-label="模型操作">
-        <button type="button" class="nexus-btn-secondary" :aria-busy="depsQuery.isFetching.value" @click="refreshAll">
-          <RefreshCw aria-hidden="true" :class="{ 'motion-safe:animate-spin': depsQuery.isFetching.value }" />
+        <button type="button" class="nexus-btn-secondary" :aria-busy="depsQuery.isFetching.value || activeDepsQuery.isFetching.value" @click="refreshAll">
+          <RefreshCw aria-hidden="true" :class="{ 'motion-safe:animate-spin': depsQuery.isFetching.value || activeDepsQuery.isFetching.value }" />
           刷新
         </button>
         <button
@@ -790,7 +831,7 @@ function refreshAll(): void {
     </section>
 
     <!-- 首屏 1:1 等高加载骨架屏（对齐真实部署卡高度与底部操作栏，消灭冷启 CLS 跳动） -->
-    <div v-if="depsQuery.isLoading.value && deployments.length === 0" class="space-y-4">
+    <div v-if="(depsQuery.isLoading.value && deployments.length === 0) || (statusFilter === 'active' && needsActiveSupplement && activeDepsQuery.isLoading.value && activeDeployments.length === 0)" class="space-y-4">
       <div v-for="i in 2" :key="i" class="nexus-card flex min-h-[280px] min-w-0 flex-col justify-between space-y-3.5 rounded-2xl p-5">
         <div class="space-y-3">
           <div class="flex items-center justify-between gap-3">

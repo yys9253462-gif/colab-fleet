@@ -42,6 +42,8 @@ var (
 	ErrRateLimited = errors.New("失败尝试过多，已触发防爆破临时锁定")
 	// ErrInvalidPurpose 表示不支持的流票据用途。
 	ErrInvalidPurpose = errors.New("不支持的流票据用途，仅允许 racer_sse 或 workbench_ws")
+	// ErrStreamTicketLimitReached 表示待消费流票据数量达到上限。
+	ErrStreamTicketLimitReached = errors.New("待使用的流票据过多，请稍后重试")
 
 	errSessionPrefixLength = errors.New("会话前缀长度必须为 8 至 64 位")
 	errSessionPrefixFormat = errors.New("会话前缀仅允许包含十六进制字符")
@@ -314,6 +316,11 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		}
 		if keepHash != "" {
 			if _, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE token_hash <> ?`, keepHash); execErr != nil {
+				return execErr
+			}
+		}
+		if s.shared() {
+			if _, execErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets`); execErr != nil {
 				return execErr
 			}
 		}

@@ -258,10 +258,10 @@ async function generateImage(): Promise<void> {
       let src = "";
       let isBlob = false;
       if (entry.b64_json) {
-        src = decodeBase64ToBlobUrl(entry.b64_json, "image/png");
+        src = decodeBase64ToBlobUrl(entry.b64_json, "image/png", "image");
         isBlob = true;
       } else if (entry.url && isRasterData(entry.url)) {
-        src = decodeBase64ToBlobUrl(entry.url, "image/png");
+        src = decodeBase64ToBlobUrl(entry.url, "image/png", "image");
         isBlob = true;
       } else if (entry.url && isSafeHttpUrl(entry.url)) {
         src = entry.url;

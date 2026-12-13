@@ -58,9 +58,19 @@ func TestAdoptedCardsSyncReconcileAndRelease(t *testing.T) {
 	if res, err := application.Pool.ReconcileNode(ctx, secondID, "test"); err != nil || !res.Removed {
 		t.Fatalf("未清理异地停机记录：%+v %v", res, err)
 	}
-	var left int
-	if err := application.Store.Reader().QueryRow("SELECT COUNT(*) FROM pool_nodes WHERE account_id='acc-cli-rt'").Scan(&left); err != nil || left != 0 {
-		t.Fatalf("显卡池残留 %d 条记录", left)
+	var activeOrUnverified int
+	if err := application.Store.Reader().QueryRow(
+		"SELECT COUNT(*) FROM pool_nodes WHERE account_id='acc-cli-rt' AND (status<>'stopped' OR verified_stopped=0)",
+	).Scan(&activeOrUnverified); err != nil || activeOrUnverified != 0 {
+		t.Fatalf("显卡池仍有 %d 条活跃或未核实停机记录（err=%v）", activeOrUnverified, err)
+	}
+	var firstStatus string
+	var firstVerified int
+	if err := application.Store.Reader().QueryRow(
+		"SELECT status, verified_stopped FROM pool_nodes WHERE id=?",
+		firstID,
+	).Scan(&firstStatus, &firstVerified); err != nil || firstStatus != "stopped" || firstVerified != 1 {
+		t.Fatalf("首卡在 72 小时结算窗内应保留为已核实停机，实际 status=%q verified=%d err=%v", firstStatus, firstVerified, err)
 	}
 	log, err := os.ReadFile(filepath.Join(dir, "fixture-command-log"))
 	if err != nil || strings.Count(string(log), "stop\n") != 1 {

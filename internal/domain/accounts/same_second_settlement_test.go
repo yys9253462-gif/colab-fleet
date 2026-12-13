@@ -183,8 +183,11 @@ func TestSettlementOffsetAtObservationSecond(t *testing.T) {
 		f.settle(-time.Minute, "estimate-pruned", 5)
 		f.observe(100*time.Millisecond, 100)
 		f.check(100, 0, 5, 1)
-		f.prune(250*time.Millisecond, 2)
-		f.observe(time.Minute, 110)
+		// 72 小时结算保护窗内，停机估算与冲回流水受保护不会被清理。
+		f.prune(250*time.Millisecond, 0)
+		// 超过 72 小时保护窗后允许清理，再同步到新充值时不能产生新的误冲回。
+		f.prune(73*time.Hour, 2)
+		f.observe(73*time.Hour+time.Minute, 110)
 		f.check(110, 0, 0, 0)
 	})
 	t.Run("清理后仍识别同秒新产生的估算", func(t *testing.T) {
@@ -192,7 +195,12 @@ func TestSettlementOffsetAtObservationSecond(t *testing.T) {
 		f.observe(-time.Minute, 100)
 		f.settle(100*time.Millisecond, "estimate-pruned", 5)
 		f.observe(200*time.Millisecond, 95)
-		f.prune(300*time.Millisecond, 1)
+		// 72 小时结算保护窗内，同秒停机估算流水不会被清理误删。
+		f.prune(300*time.Millisecond, 0)
+		// 模拟旧估算记录已从账本移除，验证同秒快照仍能忽略缺失旧编号并准确识别同秒新增估算。
+		if _, err := f.SQL.ExecContext(t.Context(), "DELETE FROM ledger_records WHERE id='estimate-pruned'"); err != nil {
+			t.Fatal(err)
+		}
 		f.settle(500*time.Millisecond, "estimate-created-after-prune", 3)
 		f.observe(time.Minute, 95)
 		f.check(95, 0, 3, 1)

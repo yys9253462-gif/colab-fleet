@@ -62,8 +62,9 @@ export const useAuthStore = defineStore("auth", () => {
   async function readCurrentStatus(signal: AbortSignal): Promise<boolean> {
     // 其他标签页可能在等待服务响应时完成登录或退出。
     for (;;) {
-      const requestToken = getStoredToken();
+      let requestToken = "";
       try {
+        requestToken = getStoredToken();
         const data = await apiFetch<AuthStatusModel>("/api/auth/status", { signal });
         if (signal.aborted) return false;
         if (requestToken !== getStoredToken()) continue;

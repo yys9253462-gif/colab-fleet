@@ -37,7 +37,7 @@ PY
 )
 echo "$port" >"$conf/port"
 public_ip=8.8.8.8
-source <(sed -n '/^ip_settings() {$/,/^# 读取 Nginx/{p;}; /^public_ipv4() {$/,/^}$/p; /^check_database() {$/,/^}$/p; /^cleanup() {$/,/^}$/p; /^ensure_admin() {$/,/^}$/p; /^\(valid_port\|die\|say\|occupied\|save\|saved\|require_managed\|managed\)() /p' "$src")
+source <(sed -n '/^ip_settings() {$/,/^# 读取 Nginx/{p;}; /^public_ipv4() {$/,/^}$/p; /^read_ip_settings() {$/,/^}$/p; /^check_database() {$/,/^}$/p; /^cleanup() {$/,/^}$/p; /^ensure_admin() {$/,/^}$/p; /^\(valid_port\|die\|say\|occupied\|save\|saved\|require_managed\|managed\)() /p' "$src")
 base_tools() { :; }
 access_hint() { :; }
 health() { curl -q -fs --noproxy '*' --max-time 2 "http://127.0.0.1:$port/api/ready" >/dev/null; }

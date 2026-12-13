@@ -91,14 +91,15 @@ func TestStopNodeRecordsAcceptedReleaseAfterDisconnect(t *testing.T) {
 				}
 				return
 			}
-			wantNodes := 1
+			wantVerified := 0
 			if tc.verified {
-				wantNodes = 0
+				wantVerified = 1
 			}
 			if err != nil || !res.OK || res.VerifiedStopped != tc.verified || res.SettledCU != 5 || res.CascadedDeployments != 1 {
 				t.Errorf("已接收的释放没有正确回执：已验证=%t，结算=%.2f，模型=%d，错误=%v", res.VerifiedStopped, res.SettledCU, res.CascadedDeployments, err)
 			}
-			if state.nodes != wantNodes || state.running != 0 || state.keepalive != 0 || state.onlineModels != 0 || state.enabled != 0 || state.ledger != 1 || state.cost != 5 || state.balance != 95 || state.remaining != 95 || state.burn != 0 || state.audits != 1 {
+			// 实机已确认停机节点在 72 小时对账结算窗内保留为 status='stopped', verified_stopped=1。
+			if state.nodes != 1 || state.running != 0 || state.keepalive != 0 || state.verified != wantVerified || state.onlineModels != 0 || state.enabled != 0 || state.ledger != 1 || state.cost != 5 || state.balance != 95 || state.remaining != 95 || state.burn != 0 || state.audits != 1 {
 				t.Errorf("远端释放后的本地记录不一致：%+v", state)
 			}
 			if got := readStopState(t, env, "other", "b"); got != other {
@@ -108,8 +109,8 @@ func TestStopNodeRecordsAcceptedReleaseAfterDisconnect(t *testing.T) {
 				env.svc.operator = &stopReceiptOperator{release: func(context.Context, ReleaseRuntimeRequest) (bool, error) { return true, nil }}
 				again, err := env.svc.StopNode(t.Context(), "target", StopNodeRequest{}, "test")
 				after := readStopState(t, env, "target", "a")
-				if err != nil || !again.VerifiedStopped || again.SettledCU != 0 || again.CascadedDeployments != 0 || after.ledger != 1 || after.balance != 95 || after.nodes != 0 {
-					t.Errorf("再次确认不应重复结算：%+v，错误=%v", after, err)
+				if err != nil || !again.VerifiedStopped || again.SettledCU != 0 || again.CascadedDeployments != 0 || after.ledger != 1 || after.balance != 95 || after.nodes != 1 || after.verified != 1 {
+					t.Errorf("再次确认不应重复结算且应保留 72 小时对账留痕：%+v，错误=%v", after, err)
 				}
 			}
 		})

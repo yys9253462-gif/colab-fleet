@@ -145,16 +145,30 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 		return Job{}, err
 	}
 	now := core.UTCNowISO()
-	err = s.reserveNode(ctx, nodeID, `INSERT INTO training_jobs (id, kind, model, language, name, node_id, status, message, source_seconds, steps, created_at, updated_at)
-		VALUES (?, 'voice', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, model, lang, name, nodeID, StatusPreparing, "正在把录音上传到显卡", sec, spec.DefaultSteps, now, now)
+	ownerID := s.getInstanceID()
+	err = s.reserveNode(ctx, nodeID, spec, `INSERT INTO training_jobs (id, kind, model, language, name, node_id, status, message, source_seconds, steps, owner_id, owner_heartbeat_at, created_at, updated_at)
+		VALUES (?, 'voice', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, model, lang, name, nodeID, StatusPreparing, "正在把录音上传到显卡", sec, spec.DefaultSteps, ownerID, now, now, now)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return Job{}, err
 	}
+	prepCtx, prepCancel := context.WithCancel(s.baseCtx)
+	entry := &prepEntry{cancel: prepCancel}
+	s.mu.Lock()
+	s.prep[id] = entry
+	s.mu.Unlock()
 	s.bg.Add(1)
 	go func() {
 		defer s.bg.Done()
-		s.prepare(context.Background(), id, nodeID, lang)
+		defer func() {
+			prepCancel()
+			s.mu.Lock()
+			if s.prep[id] == entry {
+				delete(s.prep, id)
+			}
+			s.mu.Unlock()
+		}()
+		s.prepare(prepCtx, entry, id, nodeID, lang)
 	}()
 	j, err := s.Get(ctx, id)
 	if err == nil {
@@ -163,10 +177,35 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 	return j, err
 }
 
-func (s *Service) prepare(ctx context.Context, id, nodeID, lang string) {
+func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lang string) {
+	if entry.isUserCancelled() || s.isShuttingDown() || ctx.Err() != nil {
+		if !entry.isUserCancelled() && s.isShuttingDown() {
+			s.releaseOwnerLease(id, []string{StatusPreparing})
+		}
+		return
+	}
+	// 持续续约归属心跳：若其他副本取消了该准备任务，心跳归零会立刻反向取消本机阻塞中的上传或切句。
+	stopHB := s.runOwnerHeartbeat(ctx, id, []string{StatusPreparing}, func() {
+		entry.markUserCancelled()
+	})
+	defer stopHB()
+
+	handleAbortOrFail := func(errMsg string) {
+		if entry.isUserCancelled() {
+			return
+		}
+		if s.isShuttingDown() {
+			s.releaseOwnerLease(id, []string{StatusPreparing})
+			return
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		s.failPreparing(dbCtx, id, errMsg)
+	}
+
 	f, err := os.Open(filepath.Join(s.jobDir(id), "source.wav"))
 	if err != nil {
-		s.fail(ctx, id, "本地录音文件丢失")
+		handleAbortOrFail("本地录音文件丢失")
 		return
 	}
 	upCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -174,15 +213,36 @@ func (s *Service) prepare(ctx context.Context, id, nodeID, lang string) {
 	cancel()
 	_ = f.Close()
 	if err != nil {
-		s.fail(ctx, id, "上传录音到显卡失败："+err.Error())
+		handleAbortOrFail("上传录音到显卡失败：" + err.Error())
 		return
 	}
-	s.update(ctx, id, "message = ?", "正在切分句子并识别文字（首次需准备识别环境和模型，约 1～3 分钟）")
+	if entry.isUserCancelled() || s.isShuttingDown() || ctx.Err() != nil {
+		if !entry.isUserCancelled() && s.isShuttingDown() {
+			s.releaseOwnerLease(id, []string{StatusPreparing})
+		}
+		return
+	}
+	if err := s.updatePreparing(ctx, id, "message = ?", "正在切分句子并识别文字（首次需准备识别环境和模型，约 1～3 分钟）"); err != nil {
+		if errors.Is(err, ErrConflict) || entry.isUserCancelled() {
+			return
+		}
+		if s.isShuttingDown() {
+			s.releaseOwnerLease(id, []string{StatusPreparing})
+			return
+		}
+	}
 	runCtx, cancel2 := context.WithTimeout(ctx, 25*time.Minute)
 	out, err := s.runScript(runCtx, nodeID, "prep", id, Models["voxcpm2"], map[string]any{"language": lang}, 25*time.Minute)
 	cancel2()
 	if err != nil {
-		s.fail(ctx, id, err.Error())
+		handleAbortOrFail(err.Error())
+		return
+	}
+	if entry.isUserCancelled() {
+		return
+	}
+	if s.isShuttingDown() {
+		s.releaseOwnerLease(id, []string{StatusPreparing})
 		return
 	}
 	rawSegs, _ := json.Marshal(out["segments"])
@@ -192,5 +252,8 @@ func (s *Service) prepare(ctx context.Context, id, nodeID, lang string) {
 		segs[i].Enabled = strings.TrimSpace(segs[i].Text) != ""
 	}
 	b, _ := json.Marshal(segs)
-	s.update(ctx, id, "status = ?, message = ?, segments_json = ?", StatusReview, fmt.Sprintf("已切成 %d 句，请检查文字后开始训练", len(segs)), string(b))
+	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer done()
+	_ = s.updatePreparing(dbCtx, id, "status = ?, message = ?, segments_json = ?, owner_id = '', owner_heartbeat_at = ''",
+		StatusReview, fmt.Sprintf("已切成 %d 句，请检查文字后开始训练", len(segs)), string(b))
 }

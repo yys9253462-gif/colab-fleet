@@ -39,6 +39,8 @@ type VLLMParams struct {
 	Packages      []string
 	HFEndpoint    string
 	HFToken       string
+	// TrustRemoteCode 是否允许架构预检执行模型仓库自带代码（trust_remote_code），默认关闭以防远端代码执行。
+	TrustRemoteCode bool
 }
 
 // LlamaParams 描述渲染 GGUF / llama-server 启动脚本所需的强类型参数。
@@ -282,6 +284,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{QUANT_FLAGS}}", quantFlags,
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
 		"{{REQUIRE_BNB}}", bnbFlag,
+		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", hfToken,
 		"{{INSTALL_PKGS}}", quoteShellArgs(pkgs),

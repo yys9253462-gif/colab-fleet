@@ -65,6 +65,10 @@ func TestR5MCPReadWriteScopeSplitAndSnippetProxyHeaderTrust(t *testing.T) {
 			writeToolCalls.Add(1)
 			return map[string]any{"claimed": true}, nil
 		}),
+		mcp.WithNodeUnlocker(func(_ context.Context, nodeID, holder, reason string) (map[string]any, error) {
+			writeToolCalls.Add(1)
+			return map[string]any{"unlocked": true}, nil
+		}),
 		mcp.WithNodeReleaser(func(_ context.Context, nodeID string, force bool, reason string) (map[string]any, error) {
 			writeToolCalls.Add(1)
 			return map[string]any{"released": true}, nil
@@ -117,11 +121,12 @@ func TestR5MCPReadWriteScopeSplitAndSnippetProxyHeaderTrust(t *testing.T) {
 		}
 	}
 
-	// 3. 只读密钥逐一越权调用全部 5 个写操作/远端触达工具：全部必须返 HTTP 403 + JSON-RPC -32003 且绝不触发底层回调。
+	// 3. 只读密钥逐一越权调用全部 6 个写操作/远端触达工具：全部必须返 HTTP 403 + JSON-RPC -32003 且绝不触发底层回调。
 	writeCases := []string{
 		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"exec_code","arguments":{"node_id":"n1","code":"id"}}}`,
 		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"claim_or_race_gpu","arguments":{"min_vram_gb":16}}}`,
-		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"release_node","arguments":{"node_id":"n1"}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"unlock_node","arguments":{"node_id":"n1"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"release_node","arguments":{"node_id":"n1","confirm_stop":true}}}`,
 		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"deploy_recipe","arguments":{"recipe_id":"r1"}}}`,
 		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"list_remote_files","arguments":{"node_id":"n1"}}}`,
 	}
@@ -144,7 +149,7 @@ func TestR5MCPReadWriteScopeSplitAndSnippetProxyHeaderTrust(t *testing.T) {
 		t.Fatalf("只读密钥越权调用竟击穿并执行了底层写工具回调（次数=%d）", writeToolCalls.Load())
 	}
 
-	// 验证全部 5 次 403 越权拦截均已落库审计表。
+	// 验证全部 6 次 403 越权拦截均已落库审计表。
 	var deniedAuditCount int
 	if err := store.SQL.QueryRowContext(
 		ctx,
@@ -152,11 +157,11 @@ func TestR5MCPReadWriteScopeSplitAndSnippetProxyHeaderTrust(t *testing.T) {
 	).Scan(&deniedAuditCount); err != nil {
 		t.Fatal(err)
 	}
-	if deniedAuditCount != 5 {
-		t.Fatalf("期望 5 条 403 越权审计流水，实际 %d 条", deniedAuditCount)
+	if deniedAuditCount != 6 {
+		t.Fatalf("期望 6 条 403 越权审计流水，实际 %d 条", deniedAuditCount)
 	}
 
-	// 4. 完整 mcp 密钥保持 100% 向下兼容：tools/list 返回全部 11 工具，写工具正常执行返 200。
+	// 4. 完整 mcp 密钥保持向下兼容：tools/list 返回全部 12 工具，写工具正常执行返 200。
 	recRWList := postRPC(r, fullRWKey, `{"jsonrpc":"2.0","id":20,"method":"tools/list"}`)
 	var rwList struct {
 		Result struct {
@@ -164,8 +169,8 @@ func TestR5MCPReadWriteScopeSplitAndSnippetProxyHeaderTrust(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recRWList.Body.Bytes(), &rwList)
-	if len(rwList.Result.Tools) != 11 {
-		t.Fatalf("完整 mcp 密钥应仍可见 11 个工具，实际 %d", len(rwList.Result.Tools))
+	if len(rwList.Result.Tools) != 12 {
+		t.Fatalf("完整 mcp 密钥应可见 12 个工具，实际 %d", len(rwList.Result.Tools))
 	}
 	recRWCall := postRPC(r, fullRWKey, `{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"exec_code","arguments":{"node_id":"n1","code":"echo hi"}}}`)
 	if recRWCall.Code != http.StatusOK || writeToolCalls.Load() != 1 {

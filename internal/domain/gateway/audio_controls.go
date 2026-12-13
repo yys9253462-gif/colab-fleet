@@ -6,23 +6,27 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 )
 
-func compatibleSpeechTargets(targets []RouteTarget, payload map[string]any) ([]RouteTarget, error) {
+func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
+	if !t.builtinAudio {
+		return nil
+	}
 	voice, _ := payload["voice"].(string)
 	format, _ := payload["response_format"].(string)
 	speed, ok := payload["speed"].(float64)
 	if !ok {
 		speed = 1
 	}
+	controls := catalog.BuiltinAudioControls(t.ModelName)
+	return controls.Validate(voice, format, speed, payload["steps"] != nil || payload["num_inference_steps"] != nil, payload["seed"] != nil)
+}
+
+func compatibleSpeechTargets(targets []RouteTarget, payload map[string]any) ([]RouteTarget, error) {
 	var unsupported error
 	eligible := targets[:0]
 	for _, t := range targets {
-		if t.builtinAudio {
-			controls := catalog.BuiltinAudioControls(t.ModelName)
-			err := controls.Validate(voice, format, speed, payload["steps"] != nil || payload["num_inference_steps"] != nil, payload["seed"] != nil)
-			if err != nil {
-				unsupported = err
-				continue
-			}
+		if err := validateSpeechTarget(t, payload); err != nil {
+			unsupported = err
+			continue
 		}
 		eligible = append(eligible, t)
 	}

@@ -13,7 +13,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatShortTime } from "@/shared/utils/format";
+import { formatShortTime, maskAccountAlias } from "@/shared/utils/format";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type AccountBatchesSummary = components["schemas"]["AccountBatchesSummary"];
@@ -104,6 +104,9 @@ watch(
 );
 
 const accountId = computed(() => props.account?.id || "");
+const maskedAccountAlias = computed(() =>
+  props.account?.alias ? maskAccountAlias(props.account.alias, ui.privacyMask) : ""
+);
 
 const batchesQuery = useQuery({
   queryKey: computed(() => ["account-batches", accountId.value]),
@@ -384,7 +387,7 @@ function goConsumeInRacer(): void {
   draftStore.setRacerDraft({
     gpuTiers: [props.account.recommended_gpu || "L4-24GB", "T4-16GB"],
     accountIds: [props.account.id],
-    sourceLabel: `优先消纳「${props.account.alias}」90 天临期批次`
+    sourceLabel: `优先消纳「${maskedAccountAlias.value}」90 天临期批次`
   });
   emit("update:open", false);
   void router.push("/racer");
@@ -394,7 +397,7 @@ function goConsumeInRacer(): void {
 <template>
   <ModalDialog
     :open="open"
-    :title="`90 天算力批次 · ${account?.alias || ''}`"
+    :title="`90 天算力批次 · ${maskedAccountAlias}`"
     subtitle="查看每笔余额和到期时间，优先使用最早入账的额度。"
     size="lg"
     :busy="addBatchMutation.isPending.value || deletingBatchIds.size > 0 || cleanExpiredMutation.isPending.value"
@@ -651,7 +654,7 @@ function goConsumeInRacer(): void {
   <ConfirmActionModal
     :open="cleanExpiredConfirmOpen"
     title="一键清理已过期与已耗尽批次"
-    :description="`确定清理「${account?.alias || ''}」下共 ${inactiveBatchCount} 笔已过期或余额归零的历史批次？仅移除失效记录，当前有效算力余额与未到期批次不受任何影响。`"
+    :description="`确定清理「${maskedAccountAlias}」下共 ${inactiveBatchCount} 笔已过期或余额归零的历史批次？仅移除失效记录，当前有效算力余额与未到期批次不受任何影响。`"
     confirm-label="确认清理"
     :loading="cleanExpiredMutation.isPending.value"
     @update:open="(v) => (cleanExpiredConfirmOpen = v)"

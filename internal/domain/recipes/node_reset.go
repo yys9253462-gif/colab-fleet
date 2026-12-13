@@ -17,6 +17,7 @@ import (
 // NodeResetRequest 一键重置显卡节点请求。
 type NodeResetRequest struct {
 	ClearCache bool `json:"clear_cache,omitempty" doc:"同时删除已下载的模型权重缓存（下次部署需重新下载）"`
+	Force      bool `json:"force,omitempty" doc:"存在进行中的模型训练任务时是否强制重置（默认 false 拒绝误重置）"`
 }
 
 // NodeResetResponse 一键重置结果。
@@ -55,6 +56,29 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		return NodeResetResponse{}, err
 	}
 	defer release()
+
+	// 加锁后复核节点在线态，防止等待锁期间节点已被停机或删除。
+	err = s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab'), status FROM pool_nodes WHERE id = ? AND mode = ?`, cleanID, mode).Scan(&sourceType, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NodeResetResponse{}, ErrNotFound
+	}
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	if status != "running" && status != "warm" {
+		return NodeResetResponse{}, fmt.Errorf("%w: 节点当前为 %s 状态，只有在线节点才能重置", ErrConflict, status)
+	}
+
+	// 活跃训练互斥护栏：节点正在训练时默认拒绝误重置，除非调用方显式传入 force=true。
+	if !req.Force && s.hasActiveTraining != nil {
+		active, tErr := s.hasActiveTraining(ctx, cleanID)
+		if tErr != nil {
+			return NodeResetResponse{}, fmt.Errorf("检查节点活跃训练状态失败: %w", tErr)
+		}
+		if active {
+			return NodeResetResponse{}, fmt.Errorf("%w: 节点 %s 当前存在进行中的模型训练任务，已拒绝重置以防中断训练（请先停止训练或显式传入 force=true 确认强制重置）", ErrConflict, cleanID)
+		}
+	}
 
 	deps, err := s.listNodeActiveDeployments(ctx, cleanID, mode)
 	if err != nil {
@@ -111,6 +135,9 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		if err != nil {
 			return NodeResetResponse{}, fmt.Errorf("节点已重置，显存回写失败，请刷新显卡信息：%w", err)
 		}
+	}
+	if s.onNodeReset != nil {
+		s.onNodeReset(cleanID)
 	}
 	out.OK = true
 	out.StoppedDeployments = len(deps)

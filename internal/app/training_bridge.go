@@ -179,11 +179,21 @@ func (b *colabRuntimeBridge) PushVoiceLora(ctx context.Context, nodeID, voiceID,
 	if err != nil {
 		return err
 	}
-	// 小文件（配置）先传、主权重最后传：节点以主权重文件存在作为「已就绪」的判断
+	// 配置文件先传、主权重文件（*.safetensors）强制最后传：节点以主权重存在作为「已就绪」判断。
 	sort.Slice(entries, func(i, j int) bool {
+		ni := strings.ToLower(entries[i].Name())
+		nj := strings.ToLower(entries[j].Name())
+		wi := strings.HasSuffix(ni, ".safetensors")
+		wj := strings.HasSuffix(nj, ".safetensors")
+		if wi != wj {
+			return !wi
+		}
 		ii, _ := entries[i].Info()
 		jj, _ := entries[j].Info()
-		return ii != nil && jj != nil && ii.Size() < jj.Size()
+		if ii != nil && jj != nil && ii.Size() != jj.Size() {
+			return ii.Size() < jj.Size()
+		}
+		return ni < nj
 	})
 	for _, e := range entries {
 		if !e.Type().IsRegular() {

@@ -250,6 +250,7 @@ function applyLaunchContext(): void {
   const draft = draftStore.consumePlaygroundDraft();
   const queryModel = typeof route.query.model === "string" ? route.query.model.trim() : "";
   const queryTabRaw = typeof route.query.tab === "string" ? route.query.tab.trim() : "";
+  const queryVoiceId = typeof route.query.voiceId === "string" ? route.query.voiceId.trim() : "";
 
   if (draft) {
     const targetModel = (draft.model || queryModel).trim();
@@ -262,9 +263,10 @@ function applyLaunchContext(): void {
       selectedModel.value = targetModel;
       lockedLaunchModel.value = targetModel;
     }
-    if ((draft.prompt || draft.voiceId) && resolvedTab !== "transcription") {
+    const resolvedVoiceId = draft.voiceId || queryVoiceId;
+    if ((draft.prompt || resolvedVoiceId) && resolvedTab !== "transcription") {
       prefillSeq += 1;
-      prefillPrompt.value = { id: prefillSeq, text: draft.prompt || "", params: draft.voiceId ? { voice_selection: "saved:" + draft.voiceId } : undefined };
+      prefillPrompt.value = { id: prefillSeq, text: draft.prompt || "", params: resolvedVoiceId ? { voice_selection: "saved:" + resolvedVoiceId } : undefined };
     }
     if (draft.apiKey) {
       apiKeyInput.value = draft.apiKey;
@@ -276,7 +278,7 @@ function applyLaunchContext(): void {
       ui.notify("info", `已为您锁定「${TAB_LABEL_MAP[resolvedTab]}」模型「${targetModel}」`, "点击右上角「签发」即可 1 秒生成会话密钥并自动保活");
     }
     syncUrlQuery(resolvedTab, targetModel);
-  } else if (queryTabRaw || queryModel) {
+  } else if (queryTabRaw || queryModel || queryVoiceId) {
     const resolvedTab =
       normalizeTabParam(queryTabRaw, queryModel) ??
       (isTranscriptionModelName(queryModel) ? "transcription" : activeTab.value);
@@ -284,6 +286,10 @@ function applyLaunchContext(): void {
     if (queryModel) {
       selectedModel.value = queryModel;
       lockedLaunchModel.value = queryModel;
+    }
+    if (queryVoiceId && resolvedTab === "audio") {
+      prefillSeq += 1;
+      prefillPrompt.value = { id: prefillSeq, text: "", params: { voice_selection: "saved:" + queryVoiceId } };
     }
   }
 
@@ -448,6 +454,7 @@ function switchTab(tab: ActiveTab): void {
 
 function handleModelSelect(val: string): void {
   lockedLaunchModel.value = "";
+  prefillPrompt.value = null;
   selectedModel.value = val;
   const dep = onlineDeployments.value.find((d) => d.model_name === val);
   if (dep) {
@@ -837,6 +844,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       :issuing-key="quickIssueKeyMutation.isPending.value"
       :recipe-id="audioDeployment === null ? null : audioDeployment?.recipe_id"
       :protocol="deploymentAudioProtocol(audioDeployment?.gateway_access?.protocol, audioDeployment?.tuning_protocol)"
+      :deployment-pending="depsQuery.isLoading.value && !depsQuery.data.value"
       :prefill-prompt="prefillPrompt"
       @request-quick-key="handleRequestQuickKey"
       @open-key-editor="handleOpenKeyEditor"

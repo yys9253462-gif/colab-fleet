@@ -27,6 +27,11 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 	if node.LockHolder != nil && *node.LockHolder != "" && !req.Force {
 		return StopNodeResult{}, fmt.Errorf("%w: 节点当前被「%s」独占锁定，请先解锁或传入 force=true 强制释放", ErrNodeStateConflict, *node.LockHolder)
 	}
+	if !req.Force {
+		if err := s.checkActiveTrainingOnNode(ctx, node.ID); err != nil {
+			return StopNodeResult{}, err
+		}
+	}
 
 	enforceCheck := true
 	if req.EnforceDoubleCheck != nil {
@@ -91,8 +96,10 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			`UPDATE pool_nodes
 			 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
 			     keep_alive_enabled = 0, verified_stopped = ?,
+			     proxy_token_encrypted = CASE WHEN ? = 1 THEN '' ELSE proxy_token_encrypted END,
+			     jupyter_kernel_id = CASE WHEN ? = 1 THEN NULL ELSE jupyter_kernel_id END,
 			     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE, updated_at = ?
-			 WHERE id = ? AND status <> 'stopped'`, verifiedFlag, nowISO, node.ID)
+			 WHERE id = ? AND status <> 'stopped'`, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID)
 		if err != nil {
 			return err
 		}
@@ -105,7 +112,8 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		if changed == 0 {
 			var confirmed int64
 			if verifiedStopped {
-				upgrade, err := tx.ExecContext(ctx, `UPDATE pool_nodes SET verified_stopped = 1, updated_at = ?
+				upgrade, err := tx.ExecContext(ctx, `UPDATE pool_nodes
+					SET verified_stopped = 1, proxy_token_encrypted = '', jupyter_kernel_id = NULL, updated_at = ?
 					WHERE id = ? AND status = 'stopped' AND verified_stopped = 0`, nowISO, node.ID)
 				if err != nil {
 					return err
@@ -132,7 +140,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			}
 		}
 		if changed == 1 && node.SourceType == "colab" && node.AccountID != nil && *node.AccountID != "" {
-			if s.store.Dialect == db.DialectPostgres {
+			if s.store.Dialect == db.DialectPostgres && node.Mode == string(core.ModeLive) {
 				// PostgreSQL 读已提交下停机结算"先读批次后整体写回"会与同账号并发停机或余额同步互相覆盖，先按账号行锁串行。
 				var lockedID string
 				if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id = ? FOR UPDATE", *node.AccountID).Scan(&lockedID); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -157,9 +165,12 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 				); err != nil {
 					return err
 				}
-				// 账本按秒记录，批次是否到期必须按本次结算的完整时刻判断。
-				if err := DeductAccountCUBatchesInTx(ctx, tx, *node.AccountID, plan.SettledCU, now.Format(time.RFC3339Nano)); err != nil {
-					return err
+				// 仅实机模式扣减真实账号的 90 天算力批次与余额，严禁演练模式动用真实账务。
+				if node.Mode == string(core.ModeLive) {
+					// 账本按秒记录，批次是否到期必须按本次结算的完整时刻判断。
+					if err := DeductAccountCUBatchesInTx(ctx, tx, *node.AccountID, plan.SettledCU, now.Format(time.RFC3339Nano)); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -170,7 +181,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 				return err
 			}
 
-			if node.AccountID != nil && *node.AccountID != "" {
+			if node.Mode == string(core.ModeLive) && node.AccountID != nil && *node.AccountID != "" {
 				if err := RecalculateAccountBurnRateInTx(ctx, tx, *node.AccountID, node.Mode, nowISO); err != nil {
 					return err
 				}
@@ -196,12 +207,19 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		return existingStopReceipt(node, verifiedStopped), nil
 	}
 	s.invalidateNodeTunnel(node.ID)
+	s.InvalidateRemoteNode(node.ID)
 
 	msg := nodeStopMessage(node, verifiedStopped)
-	// 云端卡已确认释放：记录不再有用，直接删除（账单流水与审计不受影响）。
+	// 演练模式不涉及谷歌官方对账，确认停用后立即清除记录；
+	// 实机云端卡停机确认后保留 72 小时对账结算窗（status='stopped', verified_stopped=1），
+	// 用于保护延迟官方出账归属、多卡分摊与旧端点复用防污染卫兵，超窗后自动清理，用户亦可手动清除。
 	if node.SourceType == "colab" && verifiedStopped {
-		if cleared, cErr := s.ClearStoppedNodes(ctx, []string{node.ID}, actor); cErr == nil && cleared.Removed > 0 {
-			msg += "，记录已自动清除"
+		if node.Mode != string(core.ModeLive) {
+			if cleared, cErr := s.ClearStoppedNodes(ctx, []string{node.ID}, actor); cErr == nil && cleared.Removed > 0 {
+				msg += "，记录已自动清除"
+			}
+		} else {
+			msg += "，停机记录将保留 72 小时用于对账保护（也可手动清除）"
 		}
 	}
 	if plan.DedupSkipped {
@@ -477,22 +495,25 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						return err
 					}
 				}
-				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费。
+				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费并重新开启自动保活。
 				if before.status == "stopped" {
 					err := tx.QueryRowContext(ctx, `UPDATE pool_nodes SET status='running',created_at=?,updated_at=?,
+						keep_alive_enabled=1,last_keep_alive_at=?,
 						colab_presence_revision=colab_presence_revision+1,cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name),
 						runtime_started_at=COALESCE(runtime_started_at,NULLIF(?,'')) WHERE id=? AND account_id=?
 						AND source_type='colab' AND mode=? AND TRIM(colab_endpoint)=? AND status='stopped'
 						AND verified_stopped=0 AND colab_presence_revision=? RETURNING id`,
-						nowISO, nowISO, strings.TrimSpace(rem.CLISessionName), runtimeStart, before.id, acc.id, activeMode, ep, before.revision).Scan(&registeredID)
+						nowISO, nowISO, nowISO, strings.TrimSpace(rem.CLISessionName), runtimeStart, before.id, acc.id, activeMode, ep, before.revision).Scan(&registeredID)
 					if errors.Is(err, sql.ErrNoRows) {
 						return tx.Commit()
 					}
 					if err != nil {
 						return err
 					}
-					if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
-						return err
+					if activeMode == string(core.ModeLive) {
+						if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
+							return err
+						}
 					}
 					return tx.Commit()
 				}
@@ -544,8 +565,10 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				if count == 0 && upgradedID == "" {
 					return tx.Commit()
 				}
-				if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
-					return err
+				if activeMode == string(core.ModeLive) {
+					if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
+						return err
+					}
 				}
 				if err := tx.Commit(); err != nil {
 					return err

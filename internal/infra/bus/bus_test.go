@@ -15,14 +15,20 @@ import (
 	"time"
 )
 
-// miniRedisServer 是零外部依赖的内存 RESP2 测试服务端，用于驱动真实 go-redis/v9 网络收发、重连与 Lua 原子解锁测试。
+// miniRedisServer 是零外部依赖的内存 RESP2 测试服务端，用于驱动真实 go-redis/v9 网络收发、重连与 Lua 原子脚本测试。
 type miniRedisServer struct {
 	ln     net.Listener
 	mu     sync.Mutex
 	kv     map[string]miniKVEntry
+	hashes map[string]miniHashEntry
 	subs   map[string]map[*miniConn]struct{}
 	conns  map[*miniConn]struct{}
 	closed bool
+
+	nowFn                   func() time.Time
+	expireLag               time.Duration
+	strictRedis6Replication bool
+	hideReplicateCommands   bool
 }
 
 type miniKVEntry struct {
@@ -48,7 +54,13 @@ func startMiniRedis(t *testing.T) *miniRedisServer {
 	if err != nil {
 		t.Fatalf("启动内存 RESP 测试服务端失败: %v", err)
 	}
-	s := &miniRedisServer{ln: ln, kv: map[string]miniKVEntry{}, subs: map[string]map[*miniConn]struct{}{}, conns: map[*miniConn]struct{}{}}
+	s := &miniRedisServer{
+		ln:     ln,
+		kv:     map[string]miniKVEntry{},
+		hashes: map[string]miniHashEntry{},
+		subs:   map[string]map[*miniConn]struct{}{},
+		conns:  map[*miniConn]struct{}{},
+	}
 	go func() {
 		for {
 			raw, err := s.ln.Accept()
@@ -201,18 +213,21 @@ func (s *miniRedisServer) handleSet(mc *miniConn, args []string) {
 			}
 		}
 	}
-	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur, ok := s.kv[key]; ok && !cur.expire.IsZero() && !cur.expire.After(now) {
-		delete(s.kv, key)
-	}
+	now := s.nowLocked()
+	s.purgeIfExpiredLocked(key, now)
 	if nx {
 		if _, ok := s.kv[key]; ok {
 			_ = mc.writeRaw("$-1\r\n")
 			return
 		}
+		if _, ok := s.hashes[key]; ok {
+			_ = mc.writeRaw("$-1\r\n")
+			return
+		}
 	}
+	delete(s.hashes, key)
 	var exp time.Time
 	if ttl > 0 {
 		exp = now.Add(ttl)
@@ -222,26 +237,24 @@ func (s *miniRedisServer) handleSet(mc *miniConn, args []string) {
 }
 
 func (s *miniRedisServer) handleEval(mc *miniConn, args []string) {
-	if len(args) < 4 {
+	if len(args) < 2 {
 		_ = mc.writeRaw("-ERR invalid eval\r\n")
 		return
 	}
-	script, key, token := args[0], args[2], args[3]
-	checkOwner := strings.Contains(script, `redis.call("GET", KEYS[1]) == ARGV[1]`)
-	now := time.Now()
-	s.mu.Lock()
-	entry, ok := s.kv[key]
-	if ok && !entry.expire.IsZero() && !entry.expire.After(now) {
-		delete(s.kv, key)
-		ok = false
+	script := args[0]
+	numKeys, err := strconv.Atoi(args[1])
+	if err != nil || numKeys < 0 || len(args) < 2+numKeys {
+		_ = mc.writeRaw("-ERR invalid eval numkeys\r\n")
+		return
 	}
-	deleted := 0
-	if ok && (!checkOwner || entry.val == token) {
-		delete(s.kv, key)
-		deleted = 1
+	keys := args[2 : 2+numKeys]
+	argv := args[2+numKeys:]
+	res, err := s.evalLuaScript(script, keys, argv)
+	if err != nil {
+		_ = mc.writeRaw("-ERR " + strings.ReplaceAll(err.Error(), "\r\n", " ") + "\r\n")
+		return
 	}
-	s.mu.Unlock()
-	_ = mc.writeRaw(fmt.Sprintf(":%d\r\n", deleted))
+	_ = mc.writeRaw(encodeMiniLuaRESP(res))
 }
 
 func readRESPArray(r *bufio.Reader) ([]string, error) {

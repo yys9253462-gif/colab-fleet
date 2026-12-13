@@ -95,24 +95,27 @@ func main() {
 	}
 }
 
-func runServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+const (
+	// httpShutdownDrainTimeout HTTP 入口排水上限：配合 Application.Close 5 秒并行业务收敛、
+	// 1.5 秒日志刷盘及底层资源关闭余量，整条停机链总耗时严格收敛在 12 秒以内（低于系统服务管理器 15 秒强杀红线）。
+	httpShutdownDrainTimeout = 4 * time.Second
+)
+
+func resolveServeSettings(args []string) (core.Settings, error) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	hostFlag := fs.String("host", "", "覆盖服务监听主机地址")
 	portFlag := fs.Int("port", 0, "覆盖服务监听端口")
 	roleFlag := fs.String("role", "", "覆盖进程角色（all/control/gateway/worker）")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return core.Settings{}, err
 	}
 
 	settings := core.LoadSettings()
-	if err := settings.ValidateRuntime(); err != nil {
-		return err
-	}
 	if *hostFlag != "" {
 		settings.Host = *hostFlag
 	}
 	if *portFlag < 0 || *portFlag > 65535 {
-		return errors.New("端口必须在 1 至 65535 之间")
+		return core.Settings{}, errors.New("端口必须在 1 至 65535 之间")
 	}
 	if *portFlag > 0 {
 		settings.Port = *portFlag
@@ -122,8 +125,23 @@ func runServe(args []string) error {
 		case core.RoleAll, core.RoleControl, core.RoleGateway, core.RoleWorker:
 			settings.Role = role
 		default:
-			return fmt.Errorf("未知进程角色 %q，可选择 all、control、gateway 或 worker", *roleFlag)
+			return core.Settings{}, fmt.Errorf("未知进程角色 %q，可选择 all、control、gateway 或 worker", *roleFlag)
 		}
+	}
+	// 在完成全部命令行参数覆盖之后再统一执行运行时配置校验，确保命令行参数可覆盖损坏的环境变量且最终生效配置均受校验。
+	if err := settings.ValidateRuntime(); err != nil {
+		return core.Settings{}, err
+	}
+	return settings, nil
+}
+
+func runServe(args []string) error {
+	settings, err := resolveServeSettings(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
 	}
 
 	for _, warn := range splitRoleWarnings(settings) {
@@ -188,17 +206,19 @@ func serveOnListener(parent context.Context, settings core.Settings, listener ne
 
 	select {
 	case serveErr := <-errCh:
+		application.MarkShuttingDown()
 		return serveErr
 	case <-ctx.Done():
 		log.Println("收到停机信号，正在进入排水阶段并优雅关闭...")
 		application.MarkShuttingDown()
-		// systemd TimeoutStopSec=15：HTTP 排水最多 6 秒，其后抢卡收尾最多 5 秒、计量日志刷盘最多 2 秒，留出关闭隧道与数据库的余量。
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		// 系统服务管理器默认 15 秒强杀上限：HTTP 排水最多 4 秒，随后在 Close 中 5 秒内并行收敛训练/抢卡/后台协程，
+		// 再执行 1.5 秒计量日志刷盘与隧道/数据库有序关闭，总耗时严格控制在 12 秒以内。
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), httpShutdownDrainTimeout)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
 				// 长连接（流式推理、实时事件）未在排水期内结束属于预期情况：强制断开后按正常停机退出，
-				// 否则进程以状态 1 退出，systemd 会把每次计划内重启记为失败。
+				// 否则进程以非零状态退出，系统服务管理器会把每次计划内重启记为失败。
 				log.Println("排水期内仍有长连接未结束，已强制断开剩余连接")
 				_ = srv.Close()
 				return nil

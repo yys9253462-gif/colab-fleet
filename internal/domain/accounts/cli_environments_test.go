@@ -3,6 +3,7 @@ package accounts
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,9 +17,35 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
+// recordFixtureEnv 仅在测试夹具显式放置标记文件时记录子进程收到的关键环境变量，不影响既有测试。
+func recordFixtureEnv(home string) {
+	if _, err := os.Stat(filepath.Join(home, "fixture-record-env")); err != nil {
+		return
+	}
+	keys := []string{
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "WEBSOCKET_CLIENT_CA_BUNDLE",
+		"SYSTEMROOT", "WINDIR", "PYTHONNOUSERSITE", "PYTHONSAFEPATH", "PYTHONUTF8",
+		"GOOGLE_APPLICATION_CREDENTIALS", "LOCALAPPDATA", "APPDATA",
+	}
+	captured := make(map[string]string, len(keys))
+	for _, k := range keys {
+		if v, ok := os.LookupEnv(k); ok {
+			captured[k] = v
+		}
+	}
+	if raw, err := json.Marshal(captured); err == nil {
+		_ = os.WriteFile(filepath.Join(home, "fixture-captured-env.json"), raw, 0600)
+	}
+}
+
 // Use this package's test executable as a credential-free CLI fixture on both platforms.
 func TestMain(m *testing.M) {
 	if len(os.Args) >= 7 && os.Args[3] == "--auth" && os.Args[4] == "adc" && os.Args[len(os.Args)-1] == "whoami" {
+		if len(os.Args) >= 3 && os.Args[1] == "--config" {
+			recordFixtureEnv(filepath.Dir(os.Args[2]))
+		}
 		data, err := os.ReadFile(os.Getenv("GOOGLE_APPLICATION_CREDENTIALS"))
 		if err != nil || !strings.Contains(string(data), "fixture-refresh") {
 			os.Exit(1)
@@ -28,6 +55,7 @@ func TestMain(m *testing.M) {
 	}
 	if len(os.Args) == 4 && os.Args[1] == "--config" {
 		home := filepath.Dir(os.Args[2])
+		recordFixtureEnv(home)
 		if os.Args[3] == "whoami" {
 			if cfg, err := os.ReadFile(filepath.Join(home, "fixture-web-login")); err == nil {
 				os.Exit(runAccountsWebLoginFixture(home, strings.TrimSpace(string(cfg))))

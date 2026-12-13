@@ -78,7 +78,8 @@ func parseSingboxOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 		if cfg.Method == "" || cfg.Password == "" {
 			return nil, skipUnsupported
 		}
-		cfg.Plugin, cfg.PluginOpts = SanitizeSSPlugin(anyString(entry["plugin"]), formatPluginOpts(entry["plugin_opts"]))
+		pluginName := anyString(entry["plugin"])
+		cfg.Plugin, cfg.PluginOpts = SanitizeSSPlugin(pluginName, formatSSPluginOpts(pluginName, entry["plugin_opts"]))
 	case "hysteria2":
 		cfg.Password = firstNonEmpty(anyString(entry["password"]), anyString(entry["auth"]))
 		if cfg.Password == "" {
@@ -167,7 +168,10 @@ func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) {
 	if !ok {
 		return
 	}
-	switch strings.ToLower(anyString(trMap["type"])) {
+	trType := strings.ToLower(anyString(trMap["type"]))
+	switch trType {
+	case "", "tcp":
+		cfg.Network = "tcp"
 	case "ws":
 		cfg.Network = "ws"
 		cfg.WSPath = firstNonEmpty(anyString(trMap["path"]), "/")
@@ -181,16 +185,25 @@ func extractSingboxTLSAndTransport(cfg *NodeConfig, entry map[string]any) {
 	case "httpupgrade":
 		cfg.Network = "httpupgrade"
 		cfg.HTTPUpgradePath = firstNonEmpty(anyString(trMap["path"]), "/")
+		cfg.HTTPUpgradeHeaders = anyHeadersMap(trMap["headers"])
 		hosts := anyStringSlice(trMap["host"])
 		if len(hosts) > 0 {
 			cfg.HTTPUpgradeHost = hosts[0]
 		}
-		cfg.HTTPUpgradeHeaders = anyHeadersMap(trMap["headers"])
+		if cfg.HTTPUpgradeHost == "" {
+			cfg.HTTPUpgradeHost = findHeaderIgnoreCase(cfg.HTTPUpgradeHeaders, "host")
+		}
 	case "http", "h2":
 		cfg.Network = "http"
 		cfg.HTTPPath = firstNonEmpty(anyString(trMap["path"]), "/")
 		cfg.HTTPHosts = anyStringSlice(trMap["host"])
 		cfg.HTTPMethod = sanitizeHTTPMethod(anyString(trMap["method"]))
 		cfg.HTTPHeaders = anyHeadersMap(trMap["headers"])
+		if len(cfg.HTTPHosts) == 0 {
+			cfg.HTTPHosts = extractHeaderValuesIgnoreCase(trMap["headers"], "host")
+		}
+	default:
+		// 保留未实现传输层名称（如 xhttp/quic），交由统一校验层明确拒绝而绝不静默退化裸 TCP。
+		cfg.Network = trType
 	}
 }

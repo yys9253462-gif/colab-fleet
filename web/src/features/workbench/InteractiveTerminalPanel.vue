@@ -165,7 +165,8 @@ function pickHistoryCommand(cmd: string, autoSend = false): void {
   commandInput.value = cmd;
   searchOpen.value = false;
   if (autoSend && connState.value === "connected") {
-    sendCommand(cmd);
+    // 历史反搜直发沿用当前所选终端语言（Python 模式绝不强转 Bash）
+    sendCommand(cmd, { forceBash: false });
   } else {
     void nextTick(() => inputRef.value?.focus());
   }
@@ -524,14 +525,14 @@ function cancelCommand() {
   if (runningCmd.value && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel" }));
 }
 
-function sendCommand(rawCmd?: string) {
+function sendCommand(rawCmd?: string, options?: { forceBash?: boolean }) {
   const cmd = (rawCmd ?? commandInput.value).trim();
   if (!cmd || runningCmd.value) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     ui.notify("info", "终端尚未连接", "请先点击「连接终端」建立会话");
     return;
   }
-  const selectedLanguage = commandLanguage(language.value, rawCmd !== undefined);
+  const selectedLanguage = commandLanguage(language.value, Boolean(options?.forceBash));
   appendLine("input", `[${selectedLanguage}] $ ${cmd}`, undefined, true);
   startCmdTimer();
   ws.send(
@@ -729,7 +730,7 @@ const statusMeta = computed(() => {
           :disabled="runningCmd || connState !== 'connected'"
           :title="`立即执行：${item.cmd}`"
           class="inline-flex min-h-[36px] min-w-[34px] items-center justify-center border-l border-nexus-border px-2.5 py-1.5 text-emerald-600 transition hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-35 dark:text-emerald-400 sm:min-h-[28px] sm:min-w-0 sm:px-1.5 sm:py-0.5"
-          @click="sendCommand(item.cmd)"
+          @click="sendCommand(item.cmd, { forceBash: true })"
         >
           <Play class="h-3 w-3 sm:h-2.5 sm:w-2.5" />
         </button>

@@ -25,7 +25,10 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 	var res ClearRacerHistoryResult
 	res.OK = true
 
-	var lastEvent int64
+	var (
+		lastEvent  int64
+		targetMode core.RuntimeMode
+	)
 	if clearEvents {
 		s.mu.RLock()
 		lastEvent = s.eventSeq
@@ -43,6 +46,7 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 			if err != nil {
 				return fmt.Errorf("核对清理历史的运行模式失败：%w", err)
 			}
+			targetMode = mode
 			rows, err := tx.ExecContext(ctx, `DELETE FROM racer_tasks WHERE mode = ? AND status NOT IN `+ActiveTaskStatusesSQL, mode)
 			if err != nil {
 				return err
@@ -64,13 +68,21 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 		if err != nil {
 			return ClearRacerHistoryResult{}, fmt.Errorf("清空历史竞速任务失败: %w", err)
 		}
+	} else if clearEvents {
+		mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+		if err != nil {
+			return ClearRacerHistoryResult{}, fmt.Errorf("核对清理实时事件流的运行模式失败：%w", err)
+		}
+		targetMode = mode
 	}
 
 	if clearEvents {
-		// 删除任务提交后，仅移除这次调用开始时已发布、且仍在回放缓冲内的条目。
+		// 删除任务提交后，仅移除当前运行模式下、在这次调用开始时已发布且仍在回放缓冲内的条目，严格隔离另一模式的缓冲。
+		modeKey := normalizeEventMode(string(targetMode), s.mode)
 		s.mu.Lock()
-		res.ClearedEvents = sort.Search(len(s.recentEvents), func(i int) bool { return s.recentEvents[i].Seq > lastEvent })
-		s.recentEvents = slices.Delete(s.recentEvents, 0, res.ClearedEvents)
+		buf := s.recentEventsByMode[modeKey]
+		res.ClearedEvents = sort.Search(len(buf), func(i int) bool { return buf[i].Seq > lastEvent })
+		s.recentEventsByMode[modeKey] = slices.Delete(buf, 0, res.ClearedEvents)
 		s.mu.Unlock()
 	}
 

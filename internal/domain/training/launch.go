@@ -2,8 +2,10 @@ package training
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -12,21 +14,98 @@ import (
 
 const launchTimeout = 15 * time.Minute
 
-// reserveNode 在同一事务内检查占用并写入整理或训练任务。SQLite 使用即时写事务；
-// PostgreSQL 先锁显卡行，使同卡的不同草稿也按顺序检查，而独立显卡仍可并行。
-func (s *Service) reserveNode(ctx context.Context, nodeID, query string, args ...any) error {
+func matchesModelDeployLike(modelName, deployLike string) bool {
+	needle := strings.Trim(strings.ToLower(strings.TrimSpace(deployLike)), "%")
+	if needle == "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), needle)
+}
+
+func isTransitionalDeploymentStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "deploying", "starting", "loading", "downloading":
+		return true
+	default:
+		return false
+	}
+}
+
+// reserveNode 在同一事务内校验节点在线、独占锁、活跃部署冲突及同卡训练占用，并写入整理或训练任务。
+// SQLite 使用即时写事务；PostgreSQL 先锁显卡行，使同卡并发请求顺序化，而不同显卡仍可并行。
+func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec, query string, args ...any) error {
 	return db.RunWithRetry(ctx, 3, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
+
+		nodeQuery := "SELECT status, mode, COALESCE(lock_holder, '') FROM pool_nodes WHERE id = ?"
 		if s.store.Dialect == db.DialectPostgres {
-			var id string
-			if err := tx.QueryRowContext(ctx, "SELECT id FROM pool_nodes WHERE id = ? FOR UPDATE", nodeID).Scan(&id); err != nil {
-				return err
+			nodeQuery += " FOR UPDATE"
+		}
+		var nodeStatus, nodeMode, lockHolder string
+		if err := tx.QueryRowContext(ctx, nodeQuery, nodeID).Scan(&nodeStatus, &nodeMode, &lockHolder); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: 找不到这张卡", ErrInvalid)
+			}
+			return err
+		}
+		if nodeMode != string(core.ModeLive) {
+			return fmt.Errorf("%w: 演练模式节点不能执行真实训练", ErrInvalid)
+		}
+		if nodeStatus != "running" && nodeStatus != "warm" {
+			return fmt.Errorf("%w: 这张卡当前不在线，无法启动训练", ErrInvalid)
+		}
+		if holder := strings.TrimSpace(lockHolder); holder != "" {
+			return fmt.Errorf("%w: 这张卡当前已被「%s」独占锁定，无法启动训练，请先解锁或更换其他卡", ErrConflict, holder)
+		}
+
+		// 校验同卡活跃模型部署冲突：正在启动/下载中的部署，或其他非目标语音模型的在线部署，均会与训练争抢显存。
+		depRows, err := tx.QueryContext(ctx,
+			`SELECT status, COALESCE(model_name, ''), COALESCE(recipe_name, '')
+			 FROM recipe_deployments
+			 WHERE node_id = ? AND mode = 'live' AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`,
+			nodeID,
+		)
+		if err != nil {
+			return err
+		}
+		type activeDep struct {
+			status, modelName, recipeName string
+		}
+		var deps []activeDep
+		for depRows.Next() {
+			var d activeDep
+			if scanErr := depRows.Scan(&d.status, &d.modelName, &d.recipeName); scanErr != nil {
+				_ = depRows.Close()
+				return scanErr
+			}
+			deps = append(deps, d)
+		}
+		if err := depRows.Err(); err != nil {
+			_ = depRows.Close()
+			return err
+		}
+		_ = depRows.Close()
+
+		for _, d := range deps {
+			label := strings.TrimSpace(d.recipeName)
+			if label == "" {
+				label = strings.TrimSpace(d.modelName)
+			}
+			if label == "" {
+				label = "未知模型"
+			}
+			if isTransitionalDeploymentStatus(d.status) {
+				return fmt.Errorf("%w: 这张卡上正有模型部署进行中（%s），请等部署完成或停止后再训练", ErrConflict, label)
+			}
+			if !matchesModelDeployLike(d.modelName, spec.DeployLike) {
+				return fmt.Errorf("%w: 这张卡上还运行着其他活跃模型（%s），继续训练会引发显存冲突，请先停服或更换其他卡", ErrConflict, label)
 			}
 		}
+
 		var busy int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM training_jobs WHERE node_id = ? AND status IN (?, ?, ?)",
 			nodeID, StatusPreparing, StatusTraining, StatusSaving).Scan(&busy); err != nil {
@@ -52,9 +131,17 @@ func (s *Service) reserveNode(ctx context.Context, nodeID, query string, args ..
 
 // training 且 started_at 为空表示已保留启动参数，尚未取得远端回执。
 func (s *Service) finishPendingLaunch(ctx context.Context, id, status, message, started string) error {
+	now := core.UTCNowISO()
 	return db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET status = ?, message = ?, started_at = ?, updated_at = ?
-			WHERE id = ? AND status = ? AND started_at = ''`, status, message, started, core.UTCNowISO(), id, StatusTraining)
+		if status == StatusReview {
+			_, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+				SET status = ?, message = ?, started_at = ?, owner_id = '', owner_heartbeat_at = '', updated_at = ?
+				WHERE id = ? AND status = ? AND started_at = ''`, status, message, started, now, id, StatusTraining)
+			return err
+		}
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+			SET status = ?, message = ?, started_at = ?, owner_id = ?, owner_heartbeat_at = ?, updated_at = ?
+			WHERE id = ? AND status = ? AND started_at = ''`, status, message, started, s.getInstanceID(), now, now, id, StatusTraining)
 		return err
 	})
 }

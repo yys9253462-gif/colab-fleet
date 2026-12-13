@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +20,19 @@ import (
 	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+const (
+	// maxDialerFallbackOutbounds 限制单域名最多保留的候补出站数（含主出站共最多 5 个公网出口，IPv4 优先），
+	// 防止大型 CDN 返回 16 个双栈 IP 时盲目实例化出站并切碎单次拨号预算。
+	maxDialerFallbackOutbounds = 4
+	// defaultDialAttemptBudget 为无外部 deadline 时单次多 IP 候补尝试的默认超时预算。
+	defaultDialAttemptBudget = 5 * time.Second
+	// minDialAttemptBudget 为剩余总预算充裕时单次拨号尝试的保底超时下限，防止多 IP 均分误杀健康首 IP。
+	minDialAttemptBudget = 2 * time.Second
+)
+
+// ErrDialerClosed 标识当前原生代理拨号器已关闭，上层抢卡拨号器池可据此识别并驱逐僵尸缓存。
+var ErrDialerClosed = errors.New("代理拨号器已关闭")
 
 // DialerOption 控制原生拨号器的安全边界与测试行为。
 type DialerOption func(*dialerOptions)
@@ -96,7 +108,10 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		if ssrfErr != nil {
 			return nil, ssrfErr
 		}
-		if _, isIP := ParseObfuscatedIP(normCfg.Server); !isIP && len(pinnedAddrs) > 0 {
+		if _, isIP := ParseObfuscatedIP(normCfg.Server); isIP && len(pinnedAddrs) > 0 {
+			// 规范化混淆公网 IP（如十进制 IPv4 或带 zone 的 IPv6），保证底层 sing-box 稳定建连。
+			normCfg.Server = pinnedAddrs[0].Unmap().String()
+		} else if !isIP && len(pinnedAddrs) > 0 {
 			origHost := normCfg.Server
 			needsTLS := normCfg.TLS ||
 				normCfg.Protocol == "trojan" ||
@@ -111,23 +126,37 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 			switch strings.ToLower(strings.TrimSpace(normCfg.Network)) {
 			case "ws":
 				if strings.TrimSpace(normCfg.WSHost) == "" {
-					normCfg.WSHost = origHost
+					if hdrHost := findHeaderIgnoreCase(normCfg.WSHeaders, "host"); hdrHost != "" {
+						normCfg.WSHost = hdrHost
+					} else {
+						normCfg.WSHost = origHost
+					}
 				}
 			case "httpupgrade":
 				if strings.TrimSpace(normCfg.HTTPUpgradeHost) == "" {
-					normCfg.HTTPUpgradeHost = origHost
+					if hdrHost := findHeaderIgnoreCase(normCfg.HTTPUpgradeHeaders, "host"); hdrHost != "" {
+						normCfg.HTTPUpgradeHost = hdrHost
+					} else {
+						normCfg.HTTPUpgradeHost = origHost
+					}
 				}
 			case "http", "h2":
 				if len(normCfg.HTTPHosts) == 0 {
-					normCfg.HTTPHosts = []string{origHost}
+					if hdrHost := findHeaderIgnoreCase(normCfg.HTTPHeaders, "host"); hdrHost != "" {
+						normCfg.HTTPHosts = splitCommaList(hdrHost)
+					} else {
+						normCfg.HTTPHosts = []string{origHost}
+					}
 				}
 			}
-			if chosen, ok := selectPreferredPublicAddr(pinnedAddrs); ok {
-				normCfg.Server = chosen.String()
-				for _, ip := range pinnedAddrs {
-					if ip != chosen && !slices.Contains(alternatives, ip.String()) {
-						alternatives = append(alternatives, ip.String())
+			ordered := orderPublicAddrsIPv4First(pinnedAddrs)
+			if len(ordered) > 0 {
+				normCfg.Server = ordered[0].String()
+				for _, ip := range ordered[1:] {
+					if len(alternatives) >= maxDialerFallbackOutbounds {
+						break
 					}
+					alternatives = append(alternatives, ip.String())
 				}
 			}
 		}
@@ -226,7 +255,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	d.mu.RLock()
 	if d.closed || d.outbound == nil {
 		d.mu.RUnlock()
-		return nil, errors.New("代理拨号器已关闭")
+		return nil, ErrDialerClosed
 	}
 	out := d.outbound
 	fallbacks := d.fallbacks
@@ -255,11 +284,17 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		attempt := ctx
 		var cancel context.CancelFunc
 		if left := len(fallbacks) - index; left > 0 {
-			budget := 5 * time.Second
+			budget := defaultDialAttemptBudget
 			if deadline, ok := ctx.Deadline(); ok {
-				budget = time.Until(deadline) / time.Duration(left+1)
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					return nil, context.DeadlineExceeded
+				}
+				budget = computeDialAttemptBudget(remaining, left)
 			}
-			attempt, cancel = context.WithTimeout(ctx, budget)
+			if budget > 0 {
+				attempt, cancel = context.WithTimeout(ctx, budget)
+			}
 		}
 		conn, err := out.DialContext(attempt, network, dest)
 		if cancel != nil {
@@ -352,6 +387,16 @@ func (d *Dialer) Config() NodeConfig {
 	return d.cfg
 }
 
+// IsClosed 返回当前原生代理拨号器是否已关闭，供上层快速识别失效句柄。
+func (d *Dialer) IsClosed() bool {
+	if d == nil {
+		return true
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.closed || d.outbound == nil
+}
+
 // Close 幂等关闭内嵌 sing-box 实例并释放所有协程与套接字资源。
 func (d *Dialer) Close() error {
 	if d == nil {
@@ -374,19 +419,64 @@ func (d *Dialer) Close() error {
 	return nil
 }
 
+// orderPublicAddrsIPv4First 对已通过 SSRF 校验的解析地址执行 Unmap 去重并按 IPv4 优先、IPv6 兜底排序（各自保持原始顺序）。
+func orderPublicAddrsIPv4First(addrs []netip.Addr) []netip.Addr {
+	if len(addrs) == 0 {
+		return nil
+	}
+	v4 := make([]netip.Addr, 0, len(addrs))
+	v6 := make([]netip.Addr, 0, len(addrs))
+	seen := make(map[netip.Addr]struct{}, len(addrs))
+	for _, a := range addrs {
+		u := a.Unmap()
+		if !u.IsValid() {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		if u.Is4() {
+			v4 = append(v4, u)
+		} else {
+			v6 = append(v6, u)
+		}
+	}
+	return append(v4, v6...)
+}
+
+// computeDialAttemptBudget 为多 IP 候补拨号计算单次尝试超时预算：
+// 剩余总预算充裕时优先保障当前出口至少获得 2 秒（且不超过剩余一半和 5 秒上限），
+// 避免大量候补 IP 均分总时长把健康首 IP 切成几百毫秒误杀；
+// 当剩余预算本就低于保底下限时，按剩余一半尝试以便留出时间切换至后续候补出口。
+func computeDialAttemptBudget(remaining time.Duration, fallbacksLeft int) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	if fallbacksLeft <= 0 {
+		return remaining
+	}
+	budget := remaining / 2
+	if remaining > minDialAttemptBudget && budget < minDialAttemptBudget {
+		budget = minDialAttemptBudget
+	}
+	if budget > defaultDialAttemptBudget {
+		budget = defaultDialAttemptBudget
+	}
+	if budget > remaining {
+		budget = remaining
+	}
+	return budget
+}
+
 // selectPreferredPublicAddr 从已通过 SSRF 校验的解析结果中严格优先选择公网 IPv4（防止仅 IPv4 云主机锁死 IPv6 秒报 network is unreachable），
 // 仅当全部解析地址均为 IPv6 时才退回首个 IPv6 地址。
 func selectPreferredPublicAddr(addrs []netip.Addr) (netip.Addr, bool) {
-	if len(addrs) == 0 {
+	ordered := orderPublicAddrsIPv4First(addrs)
+	if len(ordered) == 0 {
 		return netip.Addr{}, false
 	}
-	for _, a := range addrs {
-		u := a.Unmap()
-		if u.Is4() {
-			return u, true
-		}
-	}
-	return addrs[0].Unmap(), true
+	return ordered[0], true
 }
 
 func translateSingboxError(err error, cfg NodeConfig) error {

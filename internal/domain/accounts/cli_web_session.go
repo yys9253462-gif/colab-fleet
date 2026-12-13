@@ -195,6 +195,8 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 		_ = finish()
 		return out, err
 	}
+	// 原生命令行网页登录尚无账号独立代理，统一注入面板加密存储的系统默认出口代理。
+	profile.SetDefaultProxy(s.resolveSystemDefaultProxy(ctx))
 
 	ttl := expiresTime.Sub(now)
 	if ttl > colab.DefaultCLILoginSessionTTL {

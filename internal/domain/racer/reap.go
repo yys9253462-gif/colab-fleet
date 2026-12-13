@@ -9,10 +9,11 @@ import (
 	"time"
 )
 
-// dialerPool 管理单次抢卡任务期间按需创建的全部代理拨号器，确保任务结束时 100% 全部 Close 零泄漏。
+// dialerPool 管理单次抢卡任务期间按需创建的全部代理拨号器，确保故障时立即驱逐并在任务结束时 100% 关闭零泄漏。
 type dialerPool struct {
 	mu      sync.Mutex
 	dials   map[string]DialFunc
+	nodeCl  map[string]func() error
 	closers []func() error
 	seenCl  map[string]struct{}
 }
@@ -20,6 +21,7 @@ type dialerPool struct {
 func newDialerPool() *dialerPool {
 	return &dialerPool{
 		dials:  make(map[string]DialFunc),
+		nodeCl: make(map[string]func() error),
 		seenCl: make(map[string]struct{}),
 	}
 }
@@ -79,18 +81,40 @@ func (p *dialerPool) acquireDial(ctx context.Context, cand *RegionCandidate) (Di
 	}
 	p.dials[cand.NodeID] = dial
 	if closeFn != nil {
-		p.closers = append(p.closers, closeFn)
+		p.nodeCl[cand.NodeID] = closeFn
 	}
 	p.mu.Unlock()
 	return dial, nil
 }
 
+// evict 在代理节点熔断或探测超时时驱逐并关闭其损坏的拨号器缓存，确保冷却期结束后按需重建全新拨号器。
+func (p *dialerPool) evict(nodeID string) {
+	cleanID := strings.TrimSpace(nodeID)
+	if cleanID == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.dials, cleanID)
+	closeFn := p.nodeCl[cleanID]
+	delete(p.nodeCl, cleanID)
+	p.mu.Unlock()
+	if closeFn != nil {
+		_ = closeFn()
+	}
+}
+
 func (p *dialerPool) closeAll() {
 	p.mu.Lock()
-	list := make([]func() error, len(p.closers))
-	copy(list, p.closers)
+	list := make([]func() error, 0, len(p.closers)+len(p.nodeCl))
+	list = append(list, p.closers...)
+	for _, fn := range p.nodeCl {
+		if fn != nil {
+			list = append(list, fn)
+		}
+	}
 	p.closers = nil
 	clear(p.dials)
+	clear(p.nodeCl)
 	clear(p.seenCl)
 	p.mu.Unlock()
 

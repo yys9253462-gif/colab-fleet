@@ -7,6 +7,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias } from "@/shared/utils/format";
 
 type CreateSubscriptionInput = components["schemas"]["CreateSubscriptionInput"];
 type CreateSubscriptionResult = components["schemas"]["CreateSubscriptionResult"];
@@ -235,9 +236,10 @@ const submitMutation = useMutation({
     emit("created");
     if (version !== editorVersion) return;
     if (outcome.kind === "updated") {
+      const subLabel = outcome.sub.name ? maskAccountAlias(outcome.sub.name, ui.privacyMask) : "";
       ui.notify(
         "success",
-        `订阅「${outcome.sub.name}」正文已原地更新`,
+        `订阅「${subLabel}」正文已原地更新`,
         `当前共 ${outcome.sub.node_count} 个节点（${outcome.sub.region_count} 个地区），已自动保留既有节点标识与手工停用态`
       );
     } else {
@@ -262,7 +264,7 @@ const submitMutation = useMutation({
 <template>
   <ModalDialog
     :open="open"
-    :title="isUpdateContentMode ? `更新订阅正文 · ${editingSubscription?.name || ''}` : '导入多国家代理订阅'"
+    :title="isUpdateContentMode ? `更新订阅正文 · ${editingSubscription?.name ? maskAccountAlias(editingSubscription.name, ui.privacyMask) : ''}` : '导入多国家代理订阅'"
     :subtitle="
       isUpdateContentMode
         ? '原地覆盖解析节点清单，自动保留既有节点标识、手工停用状态与历史延迟'

@@ -79,6 +79,14 @@ runuser -u "$user" -- python3 - <<'PY'
 import sqlite3
 with sqlite3.connect("/var/lib/colab-nexus-v2/nexus_v2.db") as db:
     db.execute("UPDATE training_jobs SET status='completed' WHERE id='panel-update-test'")
+    db.execute("INSERT INTO recipe_deployments(id,recipe_id,recipe_name,node_id,status,created_at) VALUES ('panel-update-deploy-test','recipe-test','test-model','node-test','deploying','')")
+PY
+submit "$next"; expect failed '存在进行中的模型部署或停止任务'
+[[ $pid == "$(systemctl show colab-nexus-v2 -p MainPID --value)" ]]
+runuser -u "$user" -- python3 - <<'PY'
+import sqlite3
+with sqlite3.connect("/var/lib/colab-nexus-v2/nexus_v2.db") as db:
+    db.execute("UPDATE recipe_deployments SET status='stopped' WHERE id='panel-update-deploy-test'")
 PY
 printf '{"tag_name":"%s","prerelease":true,"draft":false}\n' "$next" > "$fixture/release.json"
 submit "$next"; expect failed '正式版已变化'

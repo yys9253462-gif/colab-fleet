@@ -19,6 +19,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskSensitive } from "@/shared/utils/format";
 import "./poolDialog.css";
 
 type CreateSSHNodeRequest = components["schemas"]["CreateSSHNodeRequest"];
@@ -130,7 +131,11 @@ function trySmartParseHost(rawInput: string): boolean {
       fieldErrors.ssh_host = "";
       fieldErrors.ssh_user = "";
       fieldErrors.ssh_port = "";
-      ui.notify("info", "已自动拆解连接命令", `${form.ssh_user}@${form.ssh_host}:${form.ssh_port}`);
+      ui.notify(
+        "info",
+        "已自动拆解连接命令",
+        `${ui.privacyMask ? "***" : form.ssh_user}@${maskSensitive(form.ssh_host, ui.privacyMask)}:${form.ssh_port}`
+      );
       return true;
     }
   }
@@ -147,7 +152,11 @@ function trySmartParseHost(rawInput: string): boolean {
     fieldErrors.ssh_host = "";
     fieldErrors.ssh_user = "";
     fieldErrors.ssh_port = "";
-    ui.notify("info", "已自动识别主机、用户与端口", `${form.ssh_user}@${form.ssh_host}:${form.ssh_port}`);
+    ui.notify(
+      "info",
+      "已自动识别主机、用户与端口",
+      `${ui.privacyMask ? "***" : form.ssh_user}@${maskSensitive(form.ssh_host, ui.privacyMask)}:${form.ssh_port}`
+    );
     return true;
   }
   return false;

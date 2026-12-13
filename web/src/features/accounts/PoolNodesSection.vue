@@ -145,10 +145,14 @@ function isAccountMissing(node: PoolNodeOut): boolean {
   return node.source_type === "colab" && Boolean(node.account_missing);
 }
 
+function isAttentionNode(node: PoolNodeOut): boolean {
+  return node.status === "error" || node.status === "orphan" || needsReleaseCheck(node) || isAccountMissing(node);
+}
+
 function canForceRemoveCloud(node: PoolNodeOut): boolean {
   if (node.source_type !== "colab") return false;
   if (node.status === "stopped" && !needsReleaseCheck(node)) return false;
-  return isAccountMissing(node) || node.status === "error" || node.status === "orphan" || needsReleaseCheck(node) || props.failedCloudNodeIds.has(node.id);
+  return isAttentionNode(node) || props.failedCloudNodeIds.has(node.id);
 }
 
 const filteredNodes = computed(() => {
@@ -157,7 +161,7 @@ const filteredNodes = computed(() => {
     if (sourceFilter.value !== "all" && n.source_type !== sourceFilter.value) return false;
     if (props.accountFilterId && n.account_id !== props.accountFilterId) return false;
     if (stateFilter.value === "online" && n.status !== "running" && n.status !== "warm") return false;
-    if (stateFilter.value === "attention" && n.status !== "orphan" && !needsReleaseCheck(n) && !isAccountMissing(n)) return false;
+    if (stateFilter.value === "attention" && !isAttentionNode(n)) return false;
     if (!keyword) return true;
     const deployments = nodeDeployments(n.id);
     const models = deployments.length ? deployments.map(d => d.name) : remoteNodeSummary(n, nowMs.value)?.models ?? [];
@@ -204,6 +208,7 @@ function nodeStatusMeta(node: PoolNodeOut): { label: string; tone: StatusTone; p
   if (status === "running") return { label: "运行中", tone: "success", pulse: true };
   if (status === "warm") return { label: "热池待命", tone: "info", pulse: true };
   if (status === "orphan") return { label: "游离实例", tone: "danger", pulse: false };
+  if (status === "error") return { label: "异常", tone: "danger", pulse: false };
   return { label: node.source_type === "ssh" ? "已停用" : "已停止", tone: "neutral", pulse: false };
 }
 
@@ -269,7 +274,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
       <div v-if="hasFilters && filteredNodes.length" class="pool-selection">
         <button v-if="accountFilterId" type="button" class="account-scope"
           aria-label="清除账号节点筛选" @click="emit('clear-account-filter')">
-          <span>已定位账号「{{ accountFilterLabel || accountFilterId }}」名下节点</span><X />
+          <span>已定位账号「{{ maskAccountAlias(accountFilterLabel || accountFilterId, ui.privacyMask) }}」名下节点</span><X />
         </button>
         <span role="status">匹配 <b>{{ filteredNodes.length }}</b> / {{ nodes.length }} 台</span>
         <template v-if="onlineSummary.count">
@@ -300,7 +305,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
     <div v-else class="resource-grid">
       <article v-for="node in filteredNodes" :key="node.id"
         class="nexus-card-hover resource-item gpu-node" :data-source="node.source_type" :data-status="node.status"
-        :class="{ attention: needsReleaseCheck(node) || node.status === 'orphan' || isAccountMissing(node) }">
+        :class="{ attention: isAttentionNode(node) }">
         <header class="gpu-header">
           <GpuIllustration class="gpu-symbol" :source="node.source_type" :inactive="node.status === 'stopped'" />
           <div class="gpu-title">
@@ -365,6 +370,9 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
         </div>
         <div v-else-if="node.status === 'orphan'" class="node-warning">
           发现未纳管的云端会话，请核对是否仍在使用。
+        </div>
+        <div v-else-if="node.status === 'error'" class="node-warning">
+          {{ node.source_type === "ssh" ? "该自有主机近期连通或状态异常，请排查主机网络与凭据后重试。" : "该云端显卡处于异常状态，请点击「核对并清理」确认运行状态，避免意外计费。" }}
         </div>
 
         <div class="gpu-readings" :class="{ 'has-account': node.source_type === 'colab' }">

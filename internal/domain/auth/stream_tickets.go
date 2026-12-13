@@ -14,8 +14,21 @@ type streamTicketEntry struct {
 	sessionHash string
 }
 
-// evictTicketsBySessionHash 清理内存短时流票据：keepOnly=false 仅清目标会话票据；keepOnly=true 清除除目标外其余全部会话票据。
+// evictTicketsBySessionHash 清理指定会话（或除指定会话外其余全部会话）的短时流票据：
+// keepOnly=false 仅清目标会话票据；keepOnly=true 清除除目标外其余全部会话票据。
+// 多副本 PostgreSQL 模式下同步清理共享表 control_stream_tickets 中对应的未过期票据。
 func (s *Service) evictTicketsBySessionHash(targetHash string, keepOnly bool) {
+	if s.shared() {
+		if keepOnly {
+			if targetHash == "" {
+				s.editLimits("DELETE FROM control_stream_tickets")
+			} else {
+				s.editLimits("DELETE FROM control_stream_tickets WHERE session_hash <> ?", targetHash)
+			}
+		} else if targetHash != "" {
+			s.editLimits("DELETE FROM control_stream_tickets WHERE session_hash = ?", targetHash)
+		}
+	}
 	s.ticketMu.Lock()
 	for k, entry := range s.tickets {
 		if keepOnly {
@@ -105,7 +118,6 @@ func (s *Service) ConsumeStreamTicketSession(ctx context.Context, rawTicket, exp
 func (s *Service) ResetStreamTickets() {
 	if s.shared() {
 		s.editLimits("DELETE FROM control_stream_tickets")
-		return
 	}
 	s.ticketMu.Lock()
 	clear(s.tickets)

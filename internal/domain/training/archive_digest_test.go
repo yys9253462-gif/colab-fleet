@@ -96,12 +96,14 @@ func TestTrainingArchiveDownloadSHA256(t *testing.T) {
 			}
 			node := &digestArchiveNode{fakeNode: fake, files: files, manifest: string(manifest)}
 			svc := training.NewService(store, node, nil, gwAdapter{gw}, dir, core.ModeLive)
+			t.Cleanup(svc.Shutdown)
 			svc.Start(ctx)
-			svc.Shutdown() // 等待从 saving 恢复的本地归档结束。
-			got, err := svc.Get(ctx, job.ID)
-			if err != nil {
-				t.Fatal(err)
+			wantStatus := training.StatusFailed
+			if scenario == "正常分块" || scenario == "无摘要旧清单" {
+				wantStatus = training.StatusDone
 			}
+			got := waitStatus(t, svc, job.ID, wantStatus)
+			svc.Shutdown()
 			voices, err := gw.ListVoices(ctx)
 			if err != nil {
 				t.Fatal(err)

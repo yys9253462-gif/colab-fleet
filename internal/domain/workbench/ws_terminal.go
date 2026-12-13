@@ -22,10 +22,19 @@ const (
 	terminalIdleTimeout = 30 * time.Minute
 	// terminalMaxMessageBytes 单帧命令最大允许字节数（64 KB）。
 	terminalMaxMessageBytes = 64 * 1024
+	// terminalMaxPendingCommands 单条命令执行期间允许排队等待的后续有效命令上限。
+	terminalMaxPendingCommands = 8
+	// terminalSessionVerifyTimeout 单次复核管理员会话的数据库查询超时上限。
+	terminalSessionVerifyTimeout = 5 * time.Second
+	// terminalMaxTransientSessionErrors 数据库瞬时繁忙或锁竞争时最多连续宽容的复核次数。
+	terminalMaxTransientSessionErrors = 3
 )
 
 // terminalExecHeartbeatInterval 长耗时命令执行期间向客户端下发应用层保活心跳帧的周期（单测可安全缩窄）。
 var terminalExecHeartbeatInterval = 15 * time.Second
+
+// terminalExecDrainTimeout 终端断开或强退时等待后台命令执行协程收尾的上限（单测可调整）。
+var terminalExecDrainTimeout = 3 * time.Second
 
 type wsClientFrame struct {
 	Type     string `json:"type"`
@@ -85,12 +94,12 @@ func MountWS(r chi.Router, svc *Service, authSvc *auth.Service) {
 		defer conn.Close(websocket.StatusNormalClosure, "终端会话结束")
 		conn.SetReadLimit(terminalMaxMessageBytes)
 
-		// 终端是长连接：每条命令执行前复核管理员会话，登出、改密或会话过期后立即断开，不能只在升级时校验一次。
-		sessionValid := func(ctx context.Context) bool {
-			ok, vErr := authSvc.VerifySessionHash(ctx, sessionHash)
-			return vErr == nil && ok
+		// 终端是长连接：每条命令执行前与长命令心跳期均复核管理员会话，
+		// 仅在明确吊销/过期或持续不可恢复故障时强断，对数据库瞬时繁忙宽容重试。
+		verifySession := func(ctx context.Context) (bool, error) {
+			return authSvc.VerifySessionHash(ctx, sessionHash)
 		}
-		serveTerminalLoop(req.Context(), conn, svc, node, sessionValid)
+		serveTerminalLoop(req.Context(), conn, svc, node, verifySession)
 	}
 	r.Get("/api/workbench/ws/{node_id}", handler)
 	r.Get("/api/workbench/{node_id}/terminal", handler)
@@ -134,10 +143,94 @@ func authenticateWSRequest(ctx context.Context, authSvc *auth.Service, r *http.R
 	return "", false
 }
 
-func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, sessionValid func(context.Context) bool) {
+// terminalSessionChecker 封装长连接周期会话复核：明确失效立即强断，瞬时数据库繁忙按上限宽容。
+type terminalSessionChecker struct {
+	verify          func(context.Context) (bool, error)
+	maxTransient    int
+	consecutiveErrs int
+}
+
+func newTerminalSessionChecker(verify func(context.Context) (bool, error)) *terminalSessionChecker {
+	if verify == nil {
+		return nil
+	}
+	return &terminalSessionChecker{
+		verify:       verify,
+		maxTransient: terminalMaxTransientSessionErrors,
+	}
+}
+
+func (c *terminalSessionChecker) check(ctx context.Context) bool {
+	if c == nil || c.verify == nil {
+		return true
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
+	ok, err := c.verify(checkCtx)
+	cancel()
+	if err == nil {
+		c.consecutiveErrs = 0
+		return ok
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if isTransientSessionDBError(err) {
+		c.consecutiveErrs++
+		if c.consecutiveErrs <= c.maxTransient {
+			// 数据库瞬时写锁繁忙不等于会话被吊销：宽容放行本次，下次心跳或命令再复核。
+			return true
+		}
+	}
+	return false
+}
+
+func isTransientSessionDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "locked") ||
+		strings.Contains(lower, "busy") ||
+		strings.Contains(lower, "sqlite_busy") ||
+		strings.Contains(lower, "sqlite_locked") ||
+		strings.Contains(lower, "40p01") ||
+		strings.Contains(lower, "40001") ||
+		strings.Contains(lower, "deadlock") ||
+		strings.Contains(lower, "could not serialize access") ||
+		strings.Contains(lower, "too many connections") ||
+		strings.Contains(lower, "try again")
+}
+
+// isAuxiliaryWSFrame 判断帧类型是否属于不产生命令执行的辅助控制帧（如心跳回包、窗口尺寸调整等）。
+func isAuxiliaryWSFrame(frameType string) bool {
+	switch frameType {
+	case "", "exec", "input", "command", "cmd":
+		return false
+	default:
+		return true
+	}
+}
+
+// isExecutableWSFrame 判断解析后的终端输入是否属于需要入队或执行的有效命令帧。
+func isExecutableWSFrame(cmd, frameType string) bool {
+	return !isAuxiliaryWSFrame(frameType) && strings.TrimSpace(cmd) != ""
+}
+
+func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, verifySession func(context.Context) (bool, error)) {
 	loopCtx, loopCancel := context.WithCancel(ctx)
-	defer loopCancel()
+	var bgWG sync.WaitGroup
+	defer func() {
+		loopCancel()
+		bgWG.Wait()
+	}()
+	sessionChecker := newTerminalSessionChecker(verifySession)
+
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		select {
 		case <-svc.ShutdownCh():
 			loopCancel()
@@ -169,9 +262,11 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 		return
 	}
 
-	// 只有一个读取协程。执行中仍接收取消、断开和心跳，普通命令有界排队并按接收顺序返回。
+	// 只有一个读取协程。执行中仍接收取消、断开和心跳，有效命令有界排队并按接收顺序返回。
 	incoming := make(chan []byte, 1)
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		defer loopCancel()
 		for {
 			readCtx, cancel := context.WithTimeout(loopCtx, terminalIdleTimeout)
@@ -207,6 +302,8 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 		}
 		cmd, lang, frameType := parseWSInput(data)
 		if frameType == "cancel" {
+			// 空闲态或迟到取消帧同样清空待执行队列，避免残留命令意外触发。
+			pending = nil
 			continue
 		}
 		if frameType == "ping" {
@@ -215,7 +312,7 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			}
 			continue
 		}
-		if cmd == "" {
+		if !isExecutableWSFrame(cmd, frameType) {
 			continue
 		}
 
@@ -238,7 +335,7 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			return
 		}
 
-		if sessionValid != nil && !sessionValid(loopCtx) {
+		if sessionChecker != nil && !sessionChecker.check(loopCtx) {
 			_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），终端已断开，请重新登录"})
 			_ = conn.Close(websocket.StatusPolicyViolation, "会话已失效")
 			return
@@ -290,43 +387,63 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			interval = 15 * time.Second
 		}
 		ticker := time.NewTicker(interval)
+		drainExec := func() {
+			stop()
+			ticker.Stop()
+			drainWait := terminalExecDrainTimeout
+			if drainWait <= 0 {
+				drainWait = 3 * time.Second
+			}
+			timer := time.NewTimer(drainWait)
+			defer timer.Stop()
+			select {
+			case <-finished:
+			case <-timer.C:
+			}
+		}
 		cancelled := false
 	executing:
 		for {
 			select {
 			case <-loopCtx.Done():
-				stop()
-				ticker.Stop()
+				drainExec()
 				return
 			case <-ticker.C:
-				if sessionValid != nil && !sessionValid(loopCtx) {
+				if sessionChecker != nil && !sessionChecker.check(loopCtx) {
 					stop()
 					ticker.Stop()
-					_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "无法确认管理员会话，命令已停止"})
+					_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），运行中命令已停止，终端已断开"})
+					_ = conn.Close(websocket.StatusPolicyViolation, "会话已失效")
+					drainExec()
 					return
 				}
 				if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
-					stop()
-					ticker.Stop()
+					drainExec()
 					return
 				}
 			case msg := <-incoming:
-				_, _, kind := parseWSInput(msg)
+				nextCmd, _, kind := parseWSInput(msg)
 				switch kind {
 				case "cancel":
+					// 取消当前命令时同步清空等待队列，绝不自动误执行已排队的后续危险命令。
 					cancelled = true
+					pending = nil
 					stop()
 				case "ping":
 					if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
-						stop()
-						ticker.Stop()
+						drainExec()
 						return
 					}
 				default:
-					if len(pending) >= 8 {
+					// 过滤空帧、心跳回包、窗口尺寸调整等辅助控制帧，绝不计入 8 帧排队上限误杀长命令。
+					if !isExecutableWSFrame(nextCmd, kind) {
+						continue
+					}
+					if len(pending) >= terminalMaxPendingCommands {
 						stop()
 						ticker.Stop()
 						_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "等待命令过多，终端已断开"})
+						drainExec()
 						return
 					}
 					pending = append(pending, msg)
@@ -335,7 +452,7 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 				rec, execErr = result.rec, result.err
 				stop()
 				ticker.Stop()
-				if cancelled && errors.Is(execErr, context.Canceled) {
+				if cancelled && (errors.Is(execErr, context.Canceled) || runCtx.Err() != nil) {
 					execErr = errors.New("本次命令已取消")
 				}
 				break executing

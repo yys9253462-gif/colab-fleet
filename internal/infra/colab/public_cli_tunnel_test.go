@@ -8,10 +8,12 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -63,7 +65,61 @@ func runLocalCLIProxy(args []string) int {
 	}
 	s := sessions["nexus"]
 	u, err := url.Parse(s.URL)
-	if err != nil || u.Hostname() != "127.0.0.1" || s.Name != "nexus" || s.Endpoint != "owned-runtime" || time.Until(s.TokenExpiresAt) <= cliTokenRefreshMargin {
+	if err != nil || u.Hostname() != "127.0.0.1" || s.Name != "nexus" || time.Until(s.TokenExpiresAt) <= cliTokenRefreshMargin {
+		return 2
+	}
+	extraHeader := http.Header{}
+	switch s.Endpoint {
+	case "owned-runtime":
+	case "proxy-env-probe":
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+			if os.Getenv(k) != s.Token {
+				io.WriteString(os.Stderr, "[colab] proxy env mismatch on "+k+"\n")
+				return 3
+			}
+		}
+		if os.Getenv("NO_PROXY") != "localhost,127.0.0.1,::1" || os.Getenv("no_proxy") != "localhost,127.0.0.1,::1" {
+			io.WriteString(os.Stderr, "[colab] no_proxy mismatch\n")
+			return 3
+		}
+	case "proxy-bridge-probe":
+		proxyRaw := os.Getenv("HTTPS_PROXY")
+		pu, pErr := url.Parse(proxyRaw)
+		if pErr != nil || pu.Host == "" || pu.User == nil {
+			io.WriteString(os.Stderr, "[colab] missing bridge HTTPS_PROXY\n")
+			return 4
+		}
+		pass, _ := pu.User.Password()
+		auth := "Basic " + base64.StdEncoding.EncodeToString([]byte(pu.User.Username()+":"+pass))
+		conn, dErr := net.DialTimeout("tcp", pu.Host, 3*time.Second)
+		if dErr != nil {
+			io.WriteString(os.Stderr, "[colab] dial bridge failed\n")
+			return 4
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = io.WriteString(conn, "CONNECT colab.research.google.com:443 HTTP/1.1\r\nHost: colab.research.google.com:443\r\nProxy-Authorization: "+auth+"\r\n\r\n")
+		br := bufio.NewReader(conn)
+		statusLine, rErr := br.ReadString('\n')
+		if rErr != nil || !strings.Contains(statusLine, "200") {
+			_ = conn.Close()
+			io.WriteString(os.Stderr, "[colab] bridge connect status rejected\n")
+			return 4
+		}
+		for {
+			line, lErr := br.ReadString('\n')
+			if lErr != nil || line == "\r\n" || line == "\n" {
+				break
+			}
+		}
+		banner := make([]byte, len("BRIDGE_OK"))
+		if _, rErr := io.ReadFull(br, banner); rErr != nil || string(banner) != "BRIDGE_OK" {
+			_ = conn.Close()
+			io.WriteString(os.Stderr, "[colab] bridge payload mismatch\n")
+			return 4
+		}
+		_ = conn.Close()
+		extraHeader.Set("X-Test-Bridge-Host", pu.Host)
+	default:
 		return 2
 	}
 	pub, err := os.ReadFile(args[7])
@@ -75,9 +131,10 @@ func runLocalCLIProxy(args []string) int {
 	if err != nil || !pool.AppendCertsFromPEM(ca) {
 		return 2
 	}
+	extraHeader.Set("X-Colab-Ssh-Pubkey", strings.TrimSpace(string(pub)))
 	ws, _, err := websocket.Dial(context.Background(), "wss://"+u.Host+"/colab/ssh?colab-runtime-proxy-token="+url.QueryEscape(s.Token), &websocket.DialOptions{
 		HTTPClient: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}},
-		HTTPHeader: http.Header{"X-Colab-Ssh-Pubkey": []string{strings.TrimSpace(string(pub))}},
+		HTTPHeader: extraHeader,
 	})
 	if err != nil {
 		io.WriteString(os.Stderr, "[colab] Authentication failed (HTTP 401): invalid test token\n")

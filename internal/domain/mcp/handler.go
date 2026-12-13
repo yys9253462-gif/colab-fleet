@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -60,6 +61,7 @@ func MountMCP(r chi.Router, svc *Service) {
 
 	r.Post("/mcp", func(w http.ResponseWriter, req *http.Request) {
 		started := time.Now()
+		clientSource := extractMCPClientSource(req, svc.originSettings)
 		var keyID string
 		readOnly := false
 		if svc.verifyScopedKey != nil || svc.verifyKey != nil {
@@ -75,7 +77,7 @@ func MountMCP(r chi.Router, svc *Service) {
 				if statusCode <= 0 {
 					statusCode = http.StatusUnauthorized
 				}
-				svc.recordMCPAudit(req.Context(), keyID, "mcp.auth", statusCode, time.Since(started).Milliseconds(), err.Error())
+				svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, "mcp.auth", statusCode, time.Since(started).Milliseconds(), err.Error())
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				if statusCode == http.StatusTooManyRequests {
 					retrySec := 60
@@ -140,6 +142,54 @@ func MountMCP(r chi.Router, svc *Service) {
 	})
 }
 
+func extractMCPClientSource(r *http.Request, settings core.Settings) string {
+	if r == nil {
+		return "unknown"
+	}
+	peer := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(peer); err == nil {
+		peer = host
+	}
+	peer = strings.Trim(peer, "[]")
+	if !settings.TrustProxyHeaders || !settings.IsTrustedProxyAddr(peer) {
+		if peer == "" {
+			return "unknown"
+		}
+		return peer
+	}
+	if lines := r.Header.Values("X-Forwarded-For"); len(lines) > 0 {
+		parts := strings.Split(strings.Join(lines, ","), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			cand := strings.Trim(strings.TrimSpace(parts[i]), "[]")
+			if cand == "" {
+				return peer
+			}
+			parsed := net.ParseIP(cand)
+			if parsed == nil {
+				return peer
+			}
+			norm := parsed.String()
+			if settings.IsTrustedProxyAddr(norm) {
+				continue
+			}
+			return norm
+		}
+		return peer
+	}
+	if xri := strings.Trim(strings.TrimSpace(r.Header.Get("X-Real-IP")), "[]"); xri != "" {
+		if parsed := net.ParseIP(xri); parsed != nil {
+			norm := parsed.String()
+			if !settings.IsTrustedProxyAddr(norm) {
+				return norm
+			}
+		}
+	}
+	if peer == "" {
+		return "unknown"
+	}
+	return peer
+}
+
 func extractRPCMethodTag(rawBody []byte) string {
 	var probe struct {
 		Method string          `json:"method"`
@@ -154,10 +204,10 @@ func extractRPCMethodTag(rawBody []byte) string {
 			Name string `json:"name"`
 		}
 		if json.Unmarshal(probe.Params, &tp) == nil && strings.TrimSpace(tp.Name) != "" {
-			return "tools/call:" + strings.TrimSpace(tp.Name)
+			return sanitizeAuditMethod("tools/call:" + strings.TrimSpace(tp.Name))
 		}
 	}
-	return m
+	return sanitizeAuditMethod(m)
 }
 
 func inspectRPCResponseStatus(respBody []byte) (int, string) {

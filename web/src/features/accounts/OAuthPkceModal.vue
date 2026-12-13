@@ -12,7 +12,7 @@ import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskEmail } from "@/shared/utils/format";
+import { maskAccountAlias, maskEmail, maskSensitive } from "@/shared/utils/format";
 import { clearPendingOAuth, currentLoginMarker, savePendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
 
 type PKCEStartInputBody = components["schemas"]["PKCEStartInputBody"];
@@ -304,7 +304,7 @@ function backToStepOne(): void {
       <div v-if="account" class="flex items-start gap-3">
         <span class="auth-mark"><UserRound class="h-4 w-4" aria-hidden="true" /></span>
         <div class="min-w-0 space-y-1">
-          <p class="text-sm font-semibold">正在为「{{ account.alias }}」更新授权</p>
+          <p class="text-sm font-semibold">正在为「{{ maskAccountAlias(account.alias, ui.privacyMask) }}」更新授权</p>
           <p v-if="account.email" class="break-all text-nexus-secondary">{{ maskEmail(account.email, ui.privacyMask) }}</p>
           <p class="leading-relaxed text-nexus-muted">
             {{ oauthConfig.data.value?.mode === "simulation" ? "测试授权将更新这条演练账号记录。" : "请在谷歌同意页选择这个账号。新的授权将关联原账号及其余额记录。" }}
@@ -415,7 +415,7 @@ function backToStepOne(): void {
           </div>
         </div>
         <div tabindex="0" class="max-h-28 overflow-y-auto break-all rounded-xl border border-nexus-border bg-nexus-elevated/60 p-2.5 font-mono text-nexus-secondary">
-          {{ startResult.auth_url }}
+          {{ maskSensitive(startResult.auth_url, ui.privacyMask, 24, 8) }}
         </div>
       </div>
 

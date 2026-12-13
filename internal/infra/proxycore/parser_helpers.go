@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"math"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -38,6 +39,8 @@ func anyString(v any) string {
 	switch x := v.(type) {
 	case string:
 		return strings.TrimSpace(x)
+	case bool:
+		return strconv.FormatBool(x)
 	case int:
 		return strconv.Itoa(x)
 	case int64:
@@ -182,21 +185,111 @@ func anyHeadersMap(v any) map[string]string {
 }
 
 func formatPluginOpts(v any) string {
+	return formatSSPluginOpts("", v)
+}
+
+// formatSSPluginOpts 将字符串或字典形态的 Shadowsocks SIP003 插件参数序列化为确定顺序的分号键值对，
+// 兼容布尔参数（如 tls: true / mux: false）及 Clash 风格的 obfs/v2ray-plugin 键名映射。
+func formatSSPluginOpts(pluginRaw string, v any) string {
 	switch x := v.(type) {
 	case string:
 		return x
 	case map[string]any:
+		plugin := strings.ToLower(strings.TrimSpace(pluginRaw))
+		isObfs := plugin == "obfs" || plugin == "simple-obfs" || plugin == "obfs-local"
+		isV2Ray := plugin == "v2ray-plugin"
+
+		hasExplicitObfs := false
+		hasExplicitObfsHost := false
+		if isObfs {
+			for k := range x {
+				switch strings.ToLower(strings.TrimSpace(k)) {
+				case "obfs":
+					hasExplicitObfs = true
+				case "obfs-host":
+					hasExplicitObfsHost = true
+				}
+			}
+		}
+
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+
 		var pairs []string
-		for k, val := range x {
+		for _, k := range keys {
 			ks := strings.TrimSpace(k)
+			if ks == "" {
+				continue
+			}
+			val := x[k]
+			lk := strings.ToLower(ks)
+			if isObfs {
+				if lk == "mode" && !hasExplicitObfs {
+					ks = "obfs"
+				} else if lk == "host" && !hasExplicitObfsHost {
+					ks = "obfs-host"
+				}
+			}
+			if isV2Ray {
+				if lk == "tls" {
+					// sing-box v2ray-plugin 只要参数中存在 tls 键即强制启用 TLS，tls: false 必须省略以防误开。
+					if !anyBool(val, true) {
+						continue
+					}
+					pairs = append(pairs, "tls=true")
+					continue
+				}
+				if lk == "mux" {
+					if b, isBool := val.(bool); isBool {
+						if b {
+							pairs = append(pairs, "mux=1")
+						} else {
+							pairs = append(pairs, "mux=0")
+						}
+						continue
+					}
+				}
+			}
 			vs := anyString(val)
-			if ks != "" && vs != "" {
+			if vs != "" {
 				pairs = append(pairs, ks+"="+vs)
 			}
 		}
 		return strings.Join(pairs, ";")
 	}
 	return ""
+}
+
+// extractHeaderValuesIgnoreCase 从原始请求头字典中忽略大小写提取指定键的全部非空值（同时兼容单字符串与数组写法）。
+func extractHeaderValuesIgnoreCase(v any, key string) []string {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	for k, val := range m {
+		if !strings.EqualFold(strings.TrimSpace(k), key) {
+			continue
+		}
+		var raw []string
+		switch x := val.(type) {
+		case []any, []string:
+			raw = anyStringSlice(x)
+		default:
+			raw = splitCommaList(anyString(x))
+		}
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			cleaned := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(item), "\r", ""), "\n", "")
+			if cleaned != "" {
+				out = append(out, cleaned)
+			}
+		}
+		return dedupeStringSlice(out)
+	}
+	return nil
 }
 
 func findHeaderIgnoreCase(headers map[string]string, key string) string {

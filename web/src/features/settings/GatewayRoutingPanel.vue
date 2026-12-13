@@ -50,6 +50,7 @@ const maxRetries = ref(2);
 const timeoutSec = ref(300);
 
 const dirty = ref(false);
+const canSave = computed(() => dirty.value || Boolean(normalizedLegacyStrategy.value));
 const validation = computed(() => {
   for (const [label, value, min, max] of [
     ["熔断阈值", threshold.value, 1, 50],
@@ -228,7 +229,7 @@ const saveGatewayMutation = useMutation({
       </span>
       <button
         type="button"
-        :disabled="saveGatewayMutation.isPending.value || Boolean(validation) || !dirty"
+        :disabled="saveGatewayMutation.isPending.value || Boolean(validation) || !canSave"
         class="nexus-btn-primary inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white transition disabled:opacity-45"
         @click="saveGatewayMutation.mutate()"
       >

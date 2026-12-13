@@ -16,8 +16,29 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
+// finishArchiveRetryBase 归档最终写库失败时的指数退避基准间隔（单测可缩窄）。
+var finishArchiveRetryBase = time.Second
+
+// finishArchiveMaxRetries 归档最终写库失败后最多追加的重试次数（不含首次写入）。
+var finishArchiveMaxRetries = 5
+
+// failUnlessShuttingDown 仅在非服务优雅停机时将任务标为失败；
+// 优雅停机取消或隧道关闭引发的中断绝不覆写 saving 状态，确保重启后断点续传。
+func (s *Service) failUnlessShuttingDown(ctx context.Context, id, msg string) {
+	if s.isShuttingDown() || errors.Is(ctx.Err(), context.Canceled) {
+		slog.Info("服务正在优雅停机，保留训练任务归档状态待重启断点续传", "job", id)
+		return
+	}
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	s.fail(dbCtx, id, msg)
+}
+
 // save 在显卡上导出结果（含试听），按选择下载到服务器并登记音色、复制到谷歌云盘。
 func (s *Service) save(ctx context.Context, j Job) {
+	if s.isShuttingDown() || ctx.Err() != nil {
+		return
+	}
 	spec := specOf(j.Model)
 	j.DrivePath = strings.TrimSpace(j.DrivePath)
 	// 仅存云盘的任务已有成功回执时，写回最终状态无需再连接显卡。
@@ -28,7 +49,7 @@ func (s *Service) save(ctx context.Context, j Job) {
 	if j.VoiceID == "" {
 		j.VoiceID = "voice-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 		if err := s.update(ctx, j.ID, "voice_id = ?", j.VoiceID); err != nil {
-			s.fail(ctx, j.ID, "保存训练音色编号失败："+err.Error())
+			s.failUnlessShuttingDown(ctx, j.ID, "保存训练音色编号失败："+err.Error())
 			return
 		}
 	}
@@ -37,13 +58,13 @@ func (s *Service) save(ctx context.Context, j Job) {
 		var err error
 		registered, err = s.registeredArchive(ctx, j, spec)
 		if err != nil {
-			s.fail(ctx, j.ID, "核对训练音色失败："+err.Error())
+			s.failUnlessShuttingDown(ctx, j.ID, "核对训练音色失败："+err.Error())
 			return
 		}
 		if registered {
 			size, err := localArchiveSize(s.voices.VoiceLoraDir(j.VoiceID), spec, j.LoraBytes)
 			if err != nil {
-				s.fail(ctx, j.ID, "读取已登记训练结果失败："+err.Error())
+				s.failUnlessShuttingDown(ctx, j.ID, "读取已登记训练结果失败："+err.Error())
 				return
 			}
 			if size > 0 {
@@ -52,6 +73,9 @@ func (s *Service) save(ctx context.Context, j Job) {
 			}
 		}
 	}
+	if s.isShuttingDown() || ctx.Err() != nil {
+		return
+	}
 	args := map[string]any{"voice_id": j.VoiceID, "port": s.modelPort(ctx, j.NodeID, spec)}
 	if j.SaveDrive && j.DrivePath == "" && !registered {
 		args["drive_dir"] = j.Name + "-" + time.Now().In(time.FixedZone("CST", 8*3600)).Format("20060102-1504")
@@ -59,7 +83,10 @@ func (s *Service) save(ctx context.Context, j Job) {
 	}
 	out, err := s.runScript(ctx, j.NodeID, "export", j.ID, spec, args, 40*time.Minute)
 	if err != nil {
-		s.fail(ctx, j.ID, "导出训练结果失败："+err.Error())
+		s.failUnlessShuttingDown(ctx, j.ID, "导出训练结果失败："+err.Error())
+		return
+	}
+	if s.isShuttingDown() || ctx.Err() != nil {
 		return
 	}
 	var loraBytes int64
@@ -86,64 +113,79 @@ func (s *Service) save(ctx context.Context, j Job) {
 			drivePath = strings.TrimSpace(path)
 			// 云盘复制先于服务器下载完成。及时记录回执，后续下载中断也能找到已保存的副本。
 			if err := s.update(ctx, j.ID, "drive_path = ?, lora_bytes = ?, sample_available = ?", drivePath, loraBytes, false); err != nil {
-				s.fail(ctx, j.ID, "记录云盘保存位置失败："+err.Error()+"，请到云盘核对："+drivePath)
+				s.failUnlessShuttingDown(ctx, j.ID, "记录云盘保存位置失败："+err.Error()+"，请到云盘核对："+drivePath)
 				return
 			}
 			j.LoraBytes = loraBytes
 		}
 		if warning != "" {
 			if !j.SaveServer {
-				s.fail(ctx, j.ID, warning+"。请先核对云盘和显卡上的训练结果，暂勿删除任务或释放显卡。")
+				s.failUnlessShuttingDown(ctx, j.ID, warning+"。请先核对云盘和显卡上的训练结果，暂勿删除任务或释放显卡。")
 				return
 			}
 			notes = append(notes, warning)
 		}
 	}
+	if s.isShuttingDown() || ctx.Err() != nil {
+		return
+	}
 	sample, sampleErr := s.publishTrainingSample(ctx, j, out)
+	if s.isShuttingDown() || ctx.Err() != nil {
+		return
+	}
 	if sampleErr != nil {
 		notes = append(notes, sampleErr.Error())
 	}
 	// 音色登记后即使进程重启，快速恢复也能辨别此次试听是否发布成功。
 	if err := s.update(ctx, j.ID, "sample_available = ?", sampleErr == nil); err != nil {
-		s.fail(ctx, j.ID, "记录训练试听状态失败："+err.Error())
+		s.failUnlessShuttingDown(ctx, j.ID, "记录训练试听状态失败："+err.Error())
 		return
 	}
 	if j.SaveServer {
 		vdir := s.voices.VoiceLoraDir(j.VoiceID)
 		if vdir == "" {
-			s.fail(ctx, j.ID, "服务器未配置音色存放目录")
+			s.failUnlessShuttingDown(ctx, j.ID, "服务器未配置音色存放目录")
 			return
 		}
 		if err := os.MkdirAll(filepath.Dir(vdir), 0o700); err != nil {
-			s.fail(ctx, j.ID, "创建归档父目录失败："+err.Error())
+			s.failUnlessShuttingDown(ctx, j.ID, "创建归档父目录失败："+err.Error())
 			return
 		}
 		stage, err := os.MkdirTemp(filepath.Dir(vdir), ".nexus-archive-")
 		if err != nil {
-			s.fail(ctx, j.ID, "创建归档暂存目录失败："+err.Error())
+			s.failUnlessShuttingDown(ctx, j.ID, "创建归档暂存目录失败："+err.Error())
 			return
 		}
-		defer os.RemoveAll(stage)
+		cleanupStage := func() { _ = os.RemoveAll(stage) }
+		defer cleanupStage()
 		if err := s.downloadLora(ctx, j, out, stage); err != nil {
-			s.fail(ctx, j.ID, "下载训练结果到服务器失败："+err.Error())
+			// 先删除暂存目录再落盘失败状态，保证外部观测到 failed 时无临时目录残留。
+			cleanupStage()
+			s.failUnlessShuttingDown(ctx, j.ID, "下载训练结果到服务器失败："+err.Error())
+			return
+		}
+		if s.isShuttingDown() || ctx.Err() != nil {
 			return
 		}
 		// 下载可能持续数十分钟，其他请求可能在这段时间内登记了同名音色。
 		registered, err = s.registeredArchive(ctx, j, spec)
 		if err != nil {
-			s.fail(ctx, j.ID, "核对训练音色失败："+err.Error())
+			cleanupStage()
+			s.failUnlessShuttingDown(ctx, j.ID, "核对训练音色失败："+err.Error())
 			return
 		}
 		if !registered && j.LoraBytes != loraBytes {
 			// 只有未随云盘回执记录的大小才需要另行保存。
 			if err := s.update(ctx, j.ID, "lora_bytes = ?", loraBytes); err != nil {
-				s.fail(ctx, j.ID, "保存训练归档信息失败："+err.Error())
+				cleanupStage()
+				s.failUnlessShuttingDown(ctx, j.ID, "保存训练归档信息失败："+err.Error())
 				return
 			}
 		}
 		newDirectory, err := publishArchive(stage, vdir, registered)
 		if err != nil {
-			s.fail(ctx, j.ID, "发布训练权重失败："+err.Error())
+			cleanupStage()
+			s.failUnlessShuttingDown(ctx, j.ID, "发布训练权重失败："+err.Error())
 			return
 		}
 		if !registered {
@@ -151,12 +193,13 @@ func (s *Service) save(ctx context.Context, j Job) {
 				if newDirectory != nil {
 					err = errors.Join(err, s.discardUnregisteredArchive(ctx, j, vdir, newDirectory))
 				}
-				s.fail(ctx, j.ID, "登记音色失败："+err.Error())
+				cleanupStage()
+				s.failUnlessShuttingDown(ctx, j.ID, "登记音色失败："+err.Error())
 				return
 			}
 		}
 	}
-	s.finishArchive(ctx, j, spec, drivePath, loraBytes, notes)
+	_ = s.finishArchive(ctx, j, spec, drivePath, loraBytes, notes)
 }
 
 func (s *Service) resumeSavedArchive(ctx context.Context, j Job, spec ModelSpec, size int64) {
@@ -167,10 +210,12 @@ func (s *Service) resumeSavedArchive(ctx context.Context, j Job, spec ModelSpec,
 	if j.SaveDrive && j.DrivePath == "" {
 		notes = append(notes, "重启前的云盘保存结果未能确认，请到云盘核对")
 	}
-	s.finishArchive(ctx, j, spec, j.DrivePath, size, notes)
+	_ = s.finishArchive(ctx, j, spec, j.DrivePath, size, notes)
 }
 
-func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, drivePath string, loraBytes int64, notes []string) {
+// finishArchive 写回归档完成状态并清空租约：遇写库错误时执行可中断的指数退避重试，
+// 服务停机时静默保留 saving 状态供重启续传；重试彻底耗尽则妥善收尾，绝不让任务永久卡死于 saving。
+func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, drivePath string, loraBytes int64, notes []string) error {
 	voiceID := ""
 	msg := "已完成"
 	if j.SaveServer {
@@ -183,10 +228,61 @@ func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, driv
 	if len(notes) > 0 {
 		msg += "（" + strings.Join(notes, "；") + "）"
 	}
-	if err := s.update(ctx, j.ID, "status = ?, message = ?, voice_id = ?, drive_path = ?, lora_bytes = ?, finished_at = ?",
-		StatusDone, msg, voiceID, drivePath, loraBytes, core.UTCNowISO()); err != nil {
-		slog.Error("记录训练归档完成状态失败", "job", j.ID, "error", err)
+
+	maxRetries := finishArchiveMaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
 	}
+	baseDelay := finishArchiveRetryBase
+	if baseDelay <= 0 {
+		baseDelay = time.Second
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if s.isShuttingDown() || ctx.Err() != nil {
+			slog.Info("服务正在优雅停机，保留训练任务 saving 状态待重启完成收尾", "job", j.ID)
+			return context.Canceled
+		}
+		if attempt > 0 {
+			backoff := baseDelay << (attempt - 1)
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				slog.Info("服务正在优雅停机，保留训练任务 saving 状态待重启完成收尾", "job", j.ID)
+				return context.Canceled
+			case <-s.stop:
+				timer.Stop()
+				slog.Info("服务正在优雅停机，保留训练任务 saving 状态待重启完成收尾", "job", j.ID)
+				return context.Canceled
+			case <-timer.C:
+			}
+		}
+		writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := s.update(writeCtx, j.ID,
+			"status = ?, message = ?, voice_id = ?, drive_path = ?, lora_bytes = ?, finished_at = ?, owner_id = '', owner_heartbeat_at = ''",
+			StatusDone, msg, voiceID, drivePath, loraBytes, core.UTCNowISO(),
+		)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		slog.Warn("记录训练归档完成状态失败，准备退避重试", "job", j.ID, "attempt", attempt+1, "error", err)
+	}
+
+	// 重试彻底失败且服务仍在运行：转入失败收尾并保留已保存的云盘/音色归档信息，释放同卡占用。
+	slog.Error("记录训练归档完成状态多次重试均失败，转入失败收尾释放显卡占用", "job", j.ID, "error", lastErr)
+	failMsg := "训练归档已生成但写回完成状态失败：" + lastErr.Error()
+	if drivePath != "" {
+		failMsg += "（云盘副本路径：" + drivePath + "）"
+	}
+	s.failUnlessShuttingDown(ctx, j.ID, failMsg)
+	return lastErr
 }
 
 func (s *Service) downloadLora(ctx context.Context, j Job, out map[string]any, tmp string) error {

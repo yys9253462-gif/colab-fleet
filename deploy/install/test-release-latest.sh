@@ -17,7 +17,7 @@ die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
 require_managed() { :; }
 saved() { case "$1" in repo) echo "$repo";; tag) echo v1.0.0;; panel-updates) echo 1;; port) echo 8765;; mode) echo simulation;; esac; }
 read_update_request() { echo "$requested_tag"; }
-update_result() { printf '%s\n' "$1" > "$tmp/result"; }
+update_result() { printf '%s\n' "$1" > "$tmp/result"; printf '%s\n' "${3:-}" > "$tmp/message"; }
 consume_update_request() { :; }
 check_database() { :; }
 upgrade() { fetch_binary; }
@@ -146,3 +146,12 @@ expect_case 同仓名称大小写 succeeded 1
 repo=example/project api_status=200 fixture_tag=2026.12
 api_body='{"tag_name":"2026.12","draft":false,"prerelease":false}'
 expect_case 自定义仓已有正式标签 succeeded 0
+
+# 验证面板一键更新将模型部署忙碌与 SQLite 备份完整性失败的真实中文原因透传至更新状态。
+repo=yys9253462-gif/colab-fleet api_status=200 api_body=$api_ok api_headers='' fixture_tag=v2.1.9 requested_tag=v2.1.9 bad_download=0
+check_database() { echo '存在进行中的模型部署或停止任务，本次操作已停止。' >&2; return 1; }
+expect_case 面板更新透传模型部署忙碌 failed 0 panel
+grep -Fq '存在进行中的模型部署或停止任务' "$work/面板更新透传模型部署忙碌/message"
+check_database() { echo 'SQLite 备份未通过完整性校验。' >&2; return 1; }
+expect_case 面板更新透传备份完整性失败 failed 0 panel
+grep -Fq 'SQLite 备份未通过完整性校验' "$work/面板更新透传备份完整性失败/message"

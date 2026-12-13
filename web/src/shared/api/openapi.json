@@ -4466,6 +4466,10 @@
           "clear_cache": {
             "description": "同时删除已下载的模型权重缓存（下次部署需重新下载）",
             "type": "boolean"
+          },
+          "force": {
+            "description": "存在进行中的模型训练任务时是否强制重置（默认 false 拒绝误重置）",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -5965,6 +5969,10 @@
           },
           "message": {
             "description": "中文过程说明",
+            "type": "string"
+          },
+          "mode": {
+            "description": "事件所属运行模式（live 或 simulation）",
             "type": "string"
           },
           "node_id": {
@@ -7615,6 +7623,74 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "SshHostPinBody": {
+        "additionalProperties": false,
+        "properties": {
+          "fingerprint": {
+            "description": "已钉扎的公开主机指纹",
+            "type": "string"
+          },
+          "host": {
+            "description": "规范化后的目标主机与端口",
+            "type": "string"
+          },
+          "key_type": {
+            "description": "已钉扎的公钥算法类型",
+            "type": "string"
+          },
+          "node_id": {
+            "description": "算力节点编号",
+            "type": "string"
+          },
+          "pinned": {
+            "description": "是否已记录首次握手公钥指纹",
+            "type": "boolean"
+          },
+          "pinned_at": {
+            "description": "首次钉扎时间",
+            "type": "string"
+          }
+        },
+        "required": [
+          "node_id",
+          "host",
+          "pinned"
+        ],
+        "type": "object"
+      },
+      "SshHostPinResetBody": {
+        "additionalProperties": false,
+        "properties": {
+          "cleared": {
+            "description": "是否实际清除了历史已钉扎指纹",
+            "type": "boolean"
+          },
+          "host": {
+            "description": "规范化后的目标主机与端口",
+            "type": "string"
+          },
+          "message": {
+            "description": "中文操作回执",
+            "type": "string"
+          },
+          "node_id": {
+            "description": "算力节点编号",
+            "type": "string"
+          },
+          "ok": {
+            "description": "是否重置成功",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "node_id",
+          "host",
+          "cleared",
+          "message"
+        ],
         "type": "object"
       },
       "StartInput": {
@@ -13180,16 +13256,6 @@
               "description": "算力节点编号",
               "type": "string"
             }
-          },
-          {
-            "description": "是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求）",
-            "explode": false,
-            "in": "query",
-            "name": "force",
-            "schema": {
-              "description": "是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求）",
-              "type": "boolean"
-            }
           }
         ],
         "responses": {
@@ -13215,6 +13281,108 @@
           }
         },
         "summary": "核对单张云卡，仅清理已确认消失的本地记录，不发起停机",
+        "tags": [
+          "显卡池"
+        ]
+      }
+    },
+    "/api/pool/nodes/{id}/ssh-host-pin": {
+      "delete": {
+        "operationId": "reset-pool-node-ssh-host-pin",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "自有安全外壳算力节点编号",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "自有安全外壳算力节点编号",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SshHostPinResetBody"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "重置自有安全外壳显卡节点已钉扎的主机公钥指纹（用于主机重装或密钥轮换后重新首次信任）",
+        "tags": [
+          "显卡池"
+        ]
+      },
+      "get": {
+        "operationId": "get-pool-node-ssh-host-pin",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "自有安全外壳算力节点编号",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "自有安全外壳算力节点编号",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SshHostPinBody"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "查看自有安全外壳显卡节点已钉扎的主机公钥指纹",
         "tags": [
           "显卡池"
         ]

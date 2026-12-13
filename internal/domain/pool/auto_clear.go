@@ -6,27 +6,41 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 // vanishedGracePeriod 刚登记不久的卡不参与"谷歌侧已消失"判定，避免与正在进行的抢卡、同步交错误判。
 const vanishedGracePeriod = 5 * time.Minute
 
-// PurgeStoppedCloudNodes 自动删除已确认停止（verified_stopped=1）的云端显卡记录，返回删除条数。
-// 云端卡停止后不可恢复，保留记录只会让人误以为卡还在。自有主机停用后可重新启用，不在此清理。
+// stoppedCloudRetentionWindow 实机已确认停机云卡在自动物理清理前的最短保留窗口（72 小时），
+// 用于保障延迟官方出账归属、历史多卡分摊与旧端点复用防污染卫兵正常生效。
+const stoppedCloudRetentionWindow = 72 * time.Hour
+
+// PurgeStoppedCloudNodes 自动清理已确认停止（verified_stopped=1）的云端显卡记录，返回删除条数。
+// 实机模式仅自动清理已超过 72 小时对账结算窗的记录（72 小时内保留护账，用户仍可主动手动清除）；
+// 演练模式不涉及谷歌官方对账，直接自动清理。自有主机停用后可重新启用，不在此清理。
 func (s *Service) PurgeStoppedCloudNodes(ctx context.Context, actor string) int {
 	mode := string(s.effectiveMode(ctx))
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id FROM pool_nodes
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, updated_at FROM pool_nodes
 		WHERE source_type = 'colab' AND status = 'stopped' AND verified_stopped = 1 AND mode = ?`, mode)
 	if err != nil {
 		return 0
 	}
+	cutoff := s.nowUTC().Add(-stoppedCloudRetentionWindow)
 	var ids []string
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
+		var id, updatedAt string
+		if rows.Scan(&id, &updatedAt) != nil {
+			continue
 		}
+		if mode == string(core.ModeLive) {
+			stoppedAt, ok := parseISOUTC(strings.TrimSpace(updatedAt))
+			if !ok || !stoppedAt.Before(cutoff) {
+				continue
+			}
+		}
+		ids = append(ids, id)
 	}
 	_ = rows.Close()
 	if len(ids) == 0 {
@@ -35,6 +49,9 @@ func (s *Service) PurgeStoppedCloudNodes(ctx context.Context, actor string) int 
 	res, err := s.ClearStoppedNodes(ctx, ids, actor)
 	if err != nil {
 		return 0
+	}
+	for _, id := range ids {
+		s.InvalidateRemoteNode(id)
 	}
 	return res.Removed
 }
@@ -69,16 +86,26 @@ func (s *Service) scanCandidates(ctx context.Context, accountID, mode string) ([
 func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode string, nodes []scanCandidate, remotes map[string]bool, actor string) error {
 	cutoff := s.nowUTC().Add(-vanishedGracePeriod)
 	var second map[string]bool
+	var firstErr error
 	nowISO := s.nowISO()
 	for _, c := range nodes {
+		if ctx.Err() != nil {
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			break
+		}
 		created, valid := parseISOUTC(c.created)
 		if remotes[c.ep] || (c.status != "stopped" && (!valid || !created.Before(cutoff))) {
 			continue
 		}
-		if checker, ok := s.operator.(runtimeAbsenceChecker); ok && mode == "live" {
+		if checker, ok := s.operator.(runtimeAbsenceChecker); ok && mode == string(core.ModeLive) {
 			gone, err := checker.ConfirmRuntimeAbsent(ctx, accountID, c.ep)
 			if err != nil {
-				return err
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
 			}
 			if !gone {
 				continue
@@ -116,8 +143,10 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode st
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, c.id, "云端运行时已被谷歌回收", nowISO); err != nil {
 				return err
 			}
-			if err := RecalculateAccountBurnRateInTx(ctx, tx, accountID, mode, nowISO); err != nil {
-				return err
+			if mode == string(core.ModeLive) {
+				if err := RecalculateAccountBurnRateInTx(ctx, tx, accountID, mode, nowISO); err != nil {
+					return err
+				}
 			}
 			if err := writeAuditInTx(ctx, tx, actor, "pool.node_vanished", c.id, "ok",
 				fmt.Sprintf("节点「%s」在谷歌侧已不存在（两次扫描确认），已标记停止", c.name), nil, nowISO); err != nil {
@@ -130,13 +159,17 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode st
 			return nil
 		})
 		if err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if changed {
 			s.invalidateNodeTunnel(c.id)
+			s.InvalidateRemoteNode(c.id)
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func endpointSet(remotes []RemoteAssignment) map[string]bool {

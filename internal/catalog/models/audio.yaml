@@ -20,7 +20,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "voxcpm", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "openbmb/VoxCPM2"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
@@ -44,7 +44,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
@@ -68,7 +68,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "omnivoice", "peft", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "k2-fsa/OmniVoice"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
@@ -92,7 +92,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "qwen-tts", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
@@ -117,7 +117,7 @@ models:
       health_path: "/health"
       packages: ["huggingface_hub", "chatterbox-tts", "soundfile", "fastapi", "uvicorn"]
       ignore_patterns: ["s3gen.pt", "s3gen_v3.pt", "t3_cfg.pt", "ve.pt", "t3_23lang.safetensors", "t3_mtl23ls_v2.safetensors"]
-      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "ResembleAI/chatterbox"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
@@ -143,7 +143,7 @@ models:
       pipeline_kind: "modular_minimax_music3"
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "einops", "sentencepiece", "protobuf", "soundfile", "fastapi", "uvicorn"]
       ignore_patterns: ["qwen_7B/*", "flowmatching_vae.pth", "dav.pth", "assets/*", "figures/*", "scripts/*"]
-      start_command: "echo '由平台级多模态音频引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态音频引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "MiniMaxAI/MiniMax-Music3"}
       - {key: "port", label: "音频服务端口", type: "number", default: 8090}
@@ -167,7 +167,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "kokoro", "soundfile", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态语音引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态语音引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "hexgrad/Kokoro-82M"}
       - {key: "port", label: "语音服务端口", type: "number", default: 8090}
@@ -193,7 +193,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
-      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart transformers accelerate soundfile && python3 -c \"import io,os,torch,soundfile as sf,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from transformers import pipeline; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); pipe=pipeline('automatic-speech-recognition',model=mid,torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,device=0 if torch.cuda.is_available() else -1); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n data=await file.read(); arr,sr=sf.read(io.BytesIO(data)); res=pipe({'array':arr,'sampling_rate':sr}); txt=(res.get('text') or '').strip(); return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='0.0.0.0',port={port})\""
+      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart transformers accelerate soundfile && python3 -c \"import io,os,torch,soundfile as sf,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from transformers import pipeline; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); pipe=pipeline('automatic-speech-recognition',model=mid,torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,device=0 if torch.cuda.is_available() else -1); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n data=await file.read(); arr,sr=sf.read(io.BytesIO(data)); res=pipe({'array':arr,'sampling_rate':sr}); txt=(res.get('text') or '').strip(); return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='127.0.0.1',port={port})\""
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "openai/whisper-large-v3-turbo"}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}
@@ -219,7 +219,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "funasr", "modelscope", "soundfile", "fastapi", "uvicorn", "python-multipart"]
-      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart funasr soundfile && python3 -c \"import os,tempfile,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from funasr import AutoModel; from funasr.utils.postprocess_utils import rich_transcription_postprocess; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); m=AutoModel(model=mid,trust_remote_code=True,device='cuda:0'); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n raw=await file.read();\n with tempfile.NamedTemporaryFile(suffix='.wav',delete=True) as tf:\n  tf.write(raw); tf.flush(); out=m.generate(input=tf.name,cache={},language='auto',use_itn=True)\n txt=rich_transcription_postprocess(out[0].get('text','')) if out else ''; return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='0.0.0.0',port={port})\""
+      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart funasr huggingface_hub modelscope soundfile && python3 -c \"import os,tempfile,torch,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from funasr import AutoModel; from funasr.utils.postprocess_utils import rich_transcription_postprocess; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); hub=os.environ.get('NEXUS_FUNASR_HUB','hf'); dev='cuda:0' if torch.cuda.is_available() else 'cpu'; m=AutoModel(model=mid,hub=hub,trust_remote_code=False,device=dev); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n raw=await file.read();\n with tempfile.NamedTemporaryFile(suffix='.wav',delete=True) as tf:\n  tf.write(raw); tf.flush(); out=m.generate(input=tf.name,cache={},language='auto',use_itn=True)\n txt=rich_transcription_postprocess(out[0].get('text','')) if out else ''; return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='127.0.0.1',port={port})\""
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "FunAudioLLM/SenseVoiceSmall"}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}

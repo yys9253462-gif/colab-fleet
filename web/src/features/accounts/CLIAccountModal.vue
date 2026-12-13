@@ -10,7 +10,7 @@ import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatDateTime } from "@/shared/utils/format";
+import { formatDateTime, maskAccountAlias } from "@/shared/utils/format";
 import { currentLoginMarker, loginChangedEvent } from "@/shared/utils/pendingOAuth";
 
 type Environment = components["schemas"]["CLIEnvironmentStart"];
@@ -559,7 +559,7 @@ onBeforeUnmount(() => {
             <div class="flex flex-wrap items-center gap-2">
               <span class="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-nexus-text">
                 <UserRound class="h-4 w-4 shrink-0 text-nexus-accent" aria-hidden="true" />
-                正在绑定：{{ alias }}
+                正在绑定：{{ alias ? maskAccountAlias(alias, ui.privacyMask) : "" }}
               </span>
               <span
                 v-if="safeAuthUrl"

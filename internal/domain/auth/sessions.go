@@ -83,7 +83,7 @@ func (s *Service) verifySessionHash(ctx context.Context, tokenHash string) (bool
 	return expiresAt > core.UTCNowISO(), nil
 }
 
-// Logout 吊销指定会话令牌，同时清理该会话关联的内存流票据并写入安全审计。
+// Logout 吊销指定会话令牌，同时清理该会话关联的内存与共享流票据并写入安全审计。
 // 仅当确实命中一条尚未吊销的真实会话（RowsAffected > 0）时才写审计，彻底杜绝伪造随机 Bearer 淹没审计日志表。
 func (s *Service) Logout(ctx context.Context, rawToken string) error {
 	clean := strings.TrimSpace(rawToken)
@@ -155,7 +155,7 @@ func (s *Service) ListSessions(ctx context.Context, currentRawToken string) ([]S
 	return items, rows.Err()
 }
 
-// RevokeSessionByPrefix 按脱敏哈希前缀吊销单个会话（仅接受十六进制字符防通配符注入）。
+// RevokeSessionByPrefix 按脱敏哈希前缀吊销单个会话（仅接受十六进制字符防通配符注入），并同步清理该会话未过期流票据。
 func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int64, error) {
 	clean := strings.ToLower(strings.TrimSpace(prefix))
 	if len(clean) < 8 || len(clean) > 64 {
@@ -166,18 +166,32 @@ func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int
 			return 0, errSessionPrefixFormat
 		}
 	}
-	var affected int64
+	var revokedHashes []string
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx,
-			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ?`,
+		revokedHashes = nil
+		rows, queryErr := s.store.SQL.QueryContext(ctx,
+			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? RETURNING token_hash`,
 			core.UTCNowISO(), clean+"%")
-		if execErr != nil {
-			return execErr
+		if queryErr != nil {
+			return queryErr
 		}
-		affected, execErr = res.RowsAffected()
-		return execErr
+		defer rows.Close()
+		for rows.Next() {
+			var h string
+			if scanErr := rows.Scan(&h); scanErr != nil {
+				return scanErr
+			}
+			revokedHashes = append(revokedHashes, h)
+		}
+		return rows.Err()
 	})
-	return affected, err
+	if err != nil {
+		return 0, err
+	}
+	for _, h := range revokedHashes {
+		s.evictTicketsBySessionHash(h, false)
+	}
+	return int64(len(revokedHashes)), nil
 }
 
 // CleanupStaleSessions 清理已过期或已吊销超过 24 小时的历史管理员会话行，防数据库膨胀。
@@ -244,7 +258,7 @@ func (s *Service) StartSessionCleanupWorker(ctx context.Context, interval time.D
 	}
 }
 
-// RevokeOtherSessions 吊销除当前会话外的全部其余设备会话，同步清理其余会话内存流票据并写入审计日志。
+// RevokeOtherSessions 吊销除当前会话外的全部其余设备会话，同步清理其余会话内存与共享流票据并写入审计日志。
 func (s *Service) RevokeOtherSessions(ctx context.Context, currentRawToken string) (int64, error) {
 	keepHash := core.HashToken(strings.TrimSpace(currentRawToken))
 	var affected int64

@@ -159,6 +159,10 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return &clearStoppedNodesOutput{Body: result}, nil
 	})
 
+	type reconcileNodeInput struct {
+		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
+		ID            string `path:"id" doc:"算力节点编号"`
+	}
 	type reconcileOutput struct {
 		Body ReconcileNodeResult
 	}
@@ -168,7 +172,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Path:        "/api/pool/nodes/{id}/reconcile",
 		Summary:     "核对单张云卡，仅清理已确认消失的本地记录，不发起停机",
 		Tags:        []string{"显卡池"},
-	}, func(ctx context.Context, input *deleteNodeInput) (*reconcileOutput, error) {
+	}, func(ctx context.Context, input *reconcileNodeInput) (*reconcileOutput, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}

@@ -174,16 +174,70 @@ func SanitizeVLESSFlow(raw string) string {
 }
 
 // SanitizeSSPlugin 严格按白名单校验 Shadowsocks SIP003 插件，严防任意可执行路径注入。
+// 同时兼容 Clash 常见的 plugin: obfs / simple-obfs 写法，统一规范化为 sing-box 内置插件名 obfs-local 与标准参数键名。
 func SanitizeSSPlugin(pluginRaw, optsRaw string) (string, string) {
 	plugin := strings.ToLower(strings.TrimSpace(pluginRaw))
-	if plugin != "obfs-local" && plugin != "v2ray-plugin" {
+	switch plugin {
+	case "obfs", "simple-obfs", "obfs-local":
+		plugin = "obfs-local"
+	case "v2ray-plugin":
+		plugin = "v2ray-plugin"
+	default:
 		return "", ""
 	}
 	opts := strings.TrimSpace(optsRaw)
 	if opts == "" || len(opts) > ssPluginOptsMaxLen || hasControlChars(opts) {
 		return plugin, ""
 	}
+	if plugin == "obfs-local" {
+		opts = normalizeObfsPluginOpts(opts)
+	}
+	if len(opts) > ssPluginOptsMaxLen {
+		return plugin, ""
+	}
 	return plugin, opts
+}
+
+// normalizeObfsPluginOpts 将 Clash 风格的 obfs 选项键（mode/host）规范化为 SIP003 obfs-local 键名（obfs/obfs-host）。
+func normalizeObfsPluginOpts(raw string) string {
+	segments := strings.Split(raw, ";")
+	hasObfs := false
+	hasObfsHost := false
+	for _, seg := range segments {
+		k, _, ok := strings.Cut(strings.TrimSpace(seg), "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "obfs":
+			hasObfs = true
+		case "obfs-host":
+			hasObfsHost = true
+		}
+	}
+	out := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		trimmed := strings.TrimSpace(seg)
+		if trimmed == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			out = append(out, trimmed)
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "mode" && !hasObfs {
+			out = append(out, "obfs="+strings.TrimSpace(v))
+			continue
+		}
+		if lk == "host" && !hasObfsHost {
+			out = append(out, "obfs-host="+strings.TrimSpace(v))
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return strings.Join(out, ";")
 }
 
 // ParseServerPortsList 解析 Hysteria2 端口跳跃区间列表，返回规范化区间（start:end）及首个合法端口。

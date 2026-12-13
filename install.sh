@@ -25,7 +25,9 @@ ip_renew_unit=/etc/systemd/system/colab-fleet-ip-renew
 ip_ca_bundle=/etc/ssl/certs/ca-certificates.crt
 ip_agree=0
 ip_validation=auto ip_webroot='' ip_relay_listen='' ip_method_given=0
-ip_nginx_challenge='' ip_nginx_expected_layout=''
+ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot=''
+ip_nginx_marker="# $marker · IP 证书临时校验"
+ip_nginx_stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
@@ -144,6 +146,12 @@ public_ipv4() {
     !(a==172 && b>=16 && b<=31) && !(a==192 && (b==168 || (b==0 && (c==0 || c==2)) || (b==88 && c==99))) &&
     !(a==198 && (b==18 || b==19 || (b==51 && c==100))) && !(a==203 && b==0 && c==113)))
 }
+read_ip_settings() {
+  local extra
+  [[ -f $conf/ip-https && ! -L $conf/ip-https ]] || return 1
+  read -r public_ip public_port extra < "$conf/ip-https" || return 1
+  [[ -z $extra && $public_port != auto ]] && public_ipv4 "$public_ip" && valid_port "$public_port"
+}
 # IP_METHOD_BEGIN
 ip_webroot_allowed() {
   # 定时器使用 PrivateTmp。临时目录不适合保存网站配置，也不能填容器内的路径。
@@ -159,12 +167,12 @@ ip_webroot_allowed() {
 }
 ip_relay_listen_allowed() {
   local raw=$1 host port a b c d
-  [[ $raw =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3}):([1-9][0-9]{0,4})$ ]] || return 1
+  [[ $raw =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})$ ]] || return 1
   a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]} port=${BASH_REMATCH[5]}
   host="$a.$b.$c.$d"
-  ((a<256 && b<256 && c<256 && d<256 && port>=1024 && port<=65535)) || return 1
+  ((10#$a<256 && 10#$b<256 && 10#$c<256 && 10#$d<256 && 10#$port>=1024 && 10#$port<=65535)) || return 1
   [[ $host != 0.0.0.0 ]] || return 1
-  ((a==127 || a==10 || (a==172 && b>=16 && b<=31) || (a==192 && b==168) || (a==169 && b==254)))
+  ((10#$a==127 || 10#$a==10 || (10#$a==172 && 10#$b>=16 && 10#$b<=31) || (10#$a==192 && 10#$b==168) || (10#$a==169 && 10#$b==254)))
 }
 validate_ip_method() {
   local relay=${ip_relay_listen:-}
@@ -222,9 +230,23 @@ show_ip_ports() {
   done
 }
 suggest_relay_listen() {
-  local gw=''
-  if command -v docker >/dev/null 2>&1 && [[ -S /run/docker.sock ]]; then
-    gw=$(docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null | awk '/(0\.0\.0\.0:80->|:'"${public_ip:-__none__}"':80->)/{print $1; exit}' |
+  local gw='' sock=${docker_sock:-/run/docker.sock}
+  if command -v docker >/dev/null 2>&1 && [[ -S $sock ]]; then
+    # 按空格与逗号拆项并以字面量前缀匹配 0.0.0.0:80-> 与 <公网IP>:80->（无前置冒号且点号精确匹配）。
+    gw=$(docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null |
+      awk -v ip="${public_ip:-}" '
+        {
+          id = $1
+          sub(/^[^[:space:]]+[[:space:]]*/, "")
+          n = split($0, items, /[[:space:],]+/)
+          for (i = 1; i <= n; i++) {
+            if (index(items[i], "0.0.0.0:80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1)) {
+              print id
+              exit
+            }
+          }
+        }
+      ' |
       xargs -r docker inspect --format '{{range .NetworkSettings.Networks}}{{if .Gateway}}{{.Gateway}}{{"\n"}}{{end}}{{end}}' 2>/dev/null |
       awk '/^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/{print; exit}' || true)
   fi
@@ -247,7 +269,7 @@ show_ip_relay_guide() {
   say ''
 }
 ask_ip_method() {
-  local choice default path listen_addr suggested
+  local choice default path listen_addr suggested ready
   # 只允许管理员在菜单里显式修复损坏的策略，定时续期仍须严格拒绝异常配置。
   if (read_ip_validation) 2>/dev/null; then read_ip_validation
   else
@@ -281,6 +303,8 @@ ask_ip_method() {
          if ip_relay_listen_allowed "$listen_addr"; then
            ip_validation=relay ip_webroot='' ip_relay_listen=$listen_addr
            show_ip_relay_guide "$ip_relay_listen"
+           ready=$(ask '配置完宿主机/容器反代后按回车开始预检（输入 0 暂缓取消）' '回车开始预检')
+           [[ $ready != 0 ]] || { say '已取消，原设置不变。'; exit 0; }
            break
          fi
          say '请输入合法的本机回环或私网 IPv4:端口（端口 1024 至 65535），不要填 0.0.0.0 或公网 IP。';;
@@ -469,6 +493,7 @@ if [[ $action == menu ]]; then
        fi;;
     9) require_managed
        [[ -s $conf/ip-https ]] || die '请先选 8 开启公网 IP 访问。'
+       read_ip_settings || die '公网 IP 配置异常，请先核对安装记录。'
        if [[ -f $ip_dir/auto-renew ]]; then
          say '已同意自动签发，将检查定时器和证书有效期。'
          ip_agree=1
@@ -537,7 +562,7 @@ if [[ $action == purge ]]; then
 fi
 if ((dry)); then
   say "操作 $action，发行源 $repo，版本 ${tag:-最新稳定版}，回环端口 $port，模式 $mode，域名 ${domain:-无}"
-  if [[ -n $public_ip ]]; then say "计划启用 https://$public_ip:$public_port （先验证管理员初始化）"; fi
+  if [[ -n $public_ip && ( $action == install || $action == ip-enable ) ]]; then say "计划启用 https://$public_ip:$public_port （先验证管理员初始化）"; fi
   if ((ip_agree)); then say "计划申请 Let's Encrypt 公网 IP 证书并自动续期"; ip_method_hint
   elif [[ $action == renew-ip-certificate ]]; then ip_method_hint
   elif [[ -n $public_ip ]]; then say '计划使用自签名证书'; fi
@@ -570,7 +595,9 @@ cleanup() {
       say '已恢复原监听配置。重新打开菜单选 8 可重试。'
     fi
   fi
-  if [[ -n ${ip_nginx_challenge:-} ]]; then ip_nginx_cleanup || true; fi
+  if [[ -n ${ip_nginx_challenge:-} ]]; then
+    if ! ip_nginx_cleanup; then ((code)) || code=1; fi
+  fi
   if ((rollback_nginx)); then nginx_restore; fi
   if ((rollback_proxy)); then
     cp -p -- "$tmp/Caddyfile.before" "$caddyfile"
@@ -868,12 +895,6 @@ PY
 ip_settings() {
   printf '[Service]\nEnvironment=COLAB_NEXUS_IP_HTTPS_PORT=%s\nEnvironment=COLAB_NEXUS_IP_TLS_DIR=%s\n' "$public_port" "$ip_dir"
 }
-read_ip_settings() {
-  local extra
-  [[ -f $conf/ip-https && ! -L $conf/ip-https ]] || return 1
-  read -r public_ip public_port extra < "$conf/ip-https" || return 1
-  [[ -z $extra && $public_port != auto ]] && public_ipv4 "$public_ip" && valid_port "$public_port"
-}
 check_ip_files() {
   read_ip_settings || die '公网 IP 配置异常，请先核对安装记录。'
   [[ ! -L $ip_dir && ! -L $unit.d && ! -L $ip_unit ]] || die '公网入口路径被重定向，已停止操作。'
@@ -999,33 +1020,115 @@ except (OSError,ValueError):
     sys.exit(1)
 PY
 }
+ip_nginx_remove_webroot() {
+  local dir=${1:-}
+  [[ -n $dir && ! -L $dir && -d $dir ]] || return 0
+  rmdir -- "$dir/.well-known/acme-challenge" 2>/dev/null || true
+  rmdir -- "$dir/.well-known" 2>/dev/null || true
+  rmdir -- "$dir" 2>/dev/null || true
+}
+ip_nginx_clean_stale() {
+  local stale=$1 expected_marker="${ip_nginx_marker:-# $marker · IP 证书临时校验}" first_line=''
+  [[ -e $stale || -L $stale ]] || return 0
+  if [[ -L $stale || ! -f $stale || $(stat -c %u "$stale") != 0 || $(stat -c %h "$stale") != 1 ]]; then
+    say "检测到宿主机 Nginx 临时校验文件 $stale 属性或归属异常，拒绝自动清理。请人工核对后重试。" >&2
+    return 1
+  fi
+  IFS= read -r first_line < "$stale" || first_line=''
+  if [[ $first_line != "$expected_marker" ]]; then
+    say "检测到宿主机 Nginx 临时校验文件 $stale 缺少本安装器归属标记，拒绝自动清理。请人工核对后重试。" >&2
+    return 1
+  fi
+  say "检测到上次异常中断残留的宿主机 Nginx 临时校验文件 $stale，已核验归属标记并清理。" >&2
+  rm -f -- "$stale" || { say "清理残留的宿主机 Nginx 临时校验文件 $stale 失败。" >&2; return 1; }
+  if ! nginx -t >"$tmp/ip-nginx-stale-test.log" 2>&1; then
+    say "清理残留临时校验文件 $stale 后 Nginx 配置检测失败：" >&2
+    cat -- "$tmp/ip-nginx-stale-test.log" >&2 || true
+    return 1
+  fi
+  if ! systemctl reload nginx; then
+    say "清理残留临时校验文件 $stale 后重载宿主机 Nginx 失败，请手动执行 sudo nginx -t && sudo systemctl reload nginx。" >&2
+    return 1
+  fi
+  return 0
+}
 ip_nginx_cleanup() {
   [[ -n ${ip_nginx_challenge:-} ]] || return 0
-  local file=$ip_nginx_challenge expected=${ip_nginx_expected_layout:-}
-  ip_nginx_challenge='' ip_nginx_expected_layout=''
-  rm -f -- "$file"
-  if [[ -n $expected ]] && declare -F nginx_layout >/dev/null; then
-    local current
-    if current=$(nginx_layout snapshot 2>/dev/null) && [[ $current == "$expected" ]]; then
-      nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+  local file=$ip_nginx_challenge expected=${ip_nginx_expected_layout:-} reloaded=${ip_nginx_reloaded:-0} webroot=${ip_nginx_webroot:-}
+  local rc=0 current layout_err="$tmp/ip-nginx-cleanup-layout.err" test_log="$tmp/ip-nginx-cleanup-test.log"
+  ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot=''
+  if ! rm -f -- "$file"; then
+    say "警告：删除宿主机 Nginx 临时校验文件 $file 失败，请手工清理后执行 sudo nginx -t && sudo systemctl reload nginx。" >&2
+    rc=1
+  fi
+  ip_nginx_remove_webroot "$webroot"
+  if ((reloaded)); then
+    if [[ -n $expected ]] && declare -F nginx_layout >/dev/null; then
+      if ! current=$(nginx_layout snapshot 2>"$layout_err"); then
+        say "警告：清理宿主机 Nginx 临时校验文件后核对配置布局失败，内存可能仍保留已删除的临时站点。原因：$(cat "$layout_err" 2>/dev/null)" >&2
+        say '请人工核对配置并执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
+        rc=1
+      elif [[ $current != "$expected" ]]; then
+        say '警告：清理宿主机 Nginx 临时校验文件时检测到其他配置发生变化，未自动重载，内存可能仍保留已删除的临时站点。请核对后执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
+        rc=1
+      elif ! nginx -t >"$test_log" 2>&1; then
+        say '警告：清理宿主机 Nginx 临时校验文件后配置检测失败，内存可能仍保留已删除的临时站点：' >&2
+        cat -- "$test_log" >&2 || true
+        say '请修复后执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
+        rc=1
+      elif ! systemctl reload nginx; then
+        say '警告：清理宿主机 Nginx 临时校验文件后重载宿主机 Nginx 失败，内存可能仍保留已删除的临时站点。请执行 sudo nginx -t && sudo systemctl reload nginx 排查。' >&2
+        rc=1
+      fi
+    else
+      say '警告：清理宿主机 Nginx 临时校验文件后缺少布局快照，无法自动重载。请执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
+      rc=1
     fi
   fi
+  return "$rc"
 }
 issue_ip_via_host_nginx() {
   local out=$1 layout nginx_site_path nginx_v6_http ip_webroot_tmp challenge receipt attempt rc=1
-  local -a settings
+  local expected_marker="${ip_nginx_marker:-# $marker · IP 证书临时校验}"
+  local layout_err="$tmp/ip-nginx-layout.err" snap_err="$tmp/ip-nginx-snapshot.err" dir stale
+  local -a settings stale_dirs
   command -v nginx >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 || return 1
   ss -Hlntp '( sport = :80 )' 2>/dev/null | grep -F '"nginx"' >/dev/null || return 1
   declare -F nginx_layout >/dev/null || return 1
-  layout=$(domain=$public_ip nginx_layout add 2>/dev/null) || return 1
+  if declare -p ip_nginx_stale_dirs >/dev/null 2>&1 && ((${#ip_nginx_stale_dirs[@]})); then
+    stale_dirs=("${ip_nginx_stale_dirs[@]}")
+  else
+    stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
+  fi
+  for dir in "${stale_dirs[@]}"; do
+    stale=$dir/zzzz-colab-fleet-ip-challenge.conf
+    if [[ -e $stale || -L $stale ]]; then
+      ip_nginx_clean_stale "$stale" || return 1
+    fi
+  done
+  if ! layout=$(domain=$public_ip nginx_layout add 2>"$layout_err"); then
+    if [[ -s $layout_err ]]; then
+      say "宿主机 Nginx 临时校验未通过布局检查：$(cat "$layout_err")" >&2
+    else
+      say '宿主机 Nginx 临时校验未通过布局检查。' >&2
+    fi
+    return 1
+  fi
   mapfile -t settings <<<"$layout"
   nginx_site_path=${settings[0]} nginx_v6_http=${settings[1]} ip_nginx_expected_layout=${settings[3]}
   local challenge_conf=${nginx_site_path%/*}/zzzz-colab-fleet-ip-challenge.conf
-  [[ ! -e $challenge_conf && ! -L $challenge_conf ]] || return 1
-  ip_webroot_tmp=/var/www/colab-fleet-ip-acme
-  [[ ! -L $ip_webroot_tmp ]] || return 1
+  if [[ -e $challenge_conf || -L $challenge_conf ]]; then
+    ip_nginx_clean_stale "$challenge_conf" || return 1
+    [[ ! -e $challenge_conf && ! -L $challenge_conf ]] || return 1
+  fi
+  ip_webroot_tmp=${ip_nginx_webroot_base:-/var/www/colab-fleet-ip-acme}
+  if [[ -L $ip_webroot_tmp ]]; then
+    say "宿主机 Nginx 临时验证目录 $ip_webroot_tmp 为符号链接，已拒绝使用。" >&2
+    return 1
+  fi
   install -d -m 0755 "$ip_webroot_tmp" "$ip_webroot_tmp/.well-known" "$ip_webroot_tmp/.well-known/acme-challenge"
   {
+    printf '%s\n' "$expected_marker"
     printf 'server {\n    listen 80;\n'
     if [[ $nginx_v6_http == yes ]]; then printf '    listen [::]:80;\n'; fi
     cat <<NGINX
@@ -1037,10 +1140,21 @@ issue_ip_via_host_nginx() {
 NGINX
   } > "$tmp/ip-nginx-challenge.conf"
   ip_nginx_challenge=$challenge_conf
+  ip_nginx_webroot=$ip_webroot_tmp
+  ip_nginx_reloaded=0
   install -m 0644 "$tmp/ip-nginx-challenge.conf" "$challenge_conf"
   local current
-  if current=$(nginx_layout snapshot 2>/dev/null) && [[ $current == "$ip_nginx_expected_layout" ]] &&
-      nginx -t >"$tmp/ip-nginx-test.log" 2>&1 && systemctl reload nginx; then
+  if ! current=$(nginx_layout snapshot 2>"$snap_err"); then
+    say "宿主机 Nginx 临时校验快照核验失败：$(cat "$snap_err" 2>/dev/null)" >&2
+  elif [[ $current != "$ip_nginx_expected_layout" ]]; then
+    say '宿主机 Nginx 配置在挂载临时校验期间发生变化，已取消并回滚临时文件。' >&2
+  elif ! nginx -t >"$tmp/ip-nginx-test.log" 2>&1; then
+    say '宿主机 Nginx 临时校验配置未通过 nginx -t，已回滚临时文件：' >&2
+    cat -- "$tmp/ip-nginx-test.log" >&2 || true
+  elif ! systemctl reload nginx; then
+    say '宿主机 Nginx 重载临时校验配置失败，已回滚临时文件。请检查 sudo nginx -t 与 sudo journalctl -u nginx -n 30。' >&2
+  else
+    ip_nginx_reloaded=1
     challenge=$(mktemp "$ip_webroot_tmp/.well-known/acme-challenge/fleet-ip-XXXXXXXX")
     printf '%s' "${challenge##*/}" > "$challenge"; chmod 0644 "$challenge"
     receipt=''
@@ -1056,9 +1170,13 @@ NGINX
           --tls-dir "$ip_dir" --agree-tos --validation webroot --webroot "$ip_webroot_tmp" >"$out"; then
         rc=0
       fi
+    else
+      say '宿主机 Nginx 临时校验自检未命中本机验证文件，已取消下单并还原配置。' >&2
     fi
   fi
-  ip_nginx_cleanup
+  if ! ip_nginx_cleanup; then
+    rc=1
+  fi
   return "$rc"
 }
 wait_ip_certificate() {
@@ -1820,21 +1938,28 @@ fresh_install() {
 }
 
 check_database() {
-  python3 - "$data/nexus_v2.db" "${1:-}" <<'PY'
-import sqlite3,sys
-db=sqlite3.connect("file:"+sys.argv[1]+"?mode=ro",uri=True,timeout=5)
-busy=db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
-if busy:
-    sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
-if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
-    "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading') LIMIT 1"
-).fetchone():
-    sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
-if sys.argv[2]:
-    with sqlite3.connect(sys.argv[2]) as dest:
-        db.backup(dest)
-        if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            sys.exit("SQLite 备份未通过完整性校验。")
+  python3 -I - "$data/nexus_v2.db" "${1:-}" <<'PY'
+from contextlib import closing
+import pathlib, sqlite3, sys
+src = pathlib.Path(sys.argv[1])
+if src.is_symlink() or not src.is_file():
+    sys.exit("数据库路径异常或为符号链接，本次操作已停止。")
+with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+    busy = db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
+    if busy:
+        sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
+        "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading') LIMIT 1"
+    ).fetchone():
+        sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
+    if sys.argv[2]:
+        dst = pathlib.Path(sys.argv[2])
+        if dst.is_symlink():
+            sys.exit("数据库备份路径为符号链接，本次操作已停止。")
+        with closing(sqlite3.connect(str(dst))) as dest:
+            db.backup(dest)
+            if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                sys.exit("SQLite 备份未通过完整性校验。")
 PY
 }
 upgrade() {
@@ -2044,7 +2169,7 @@ PY
   if ((result == 0)); then
     update_result succeeded "$requested" "已更新至 $requested，服务健康检查通过。"
   else
-    detail=$(awk '/^安装器：|^存在进行中的抢卡或训练任务/ {last=$0} END {print substr(last,1,350)}' "$tmp/progress")
+    detail=$(awk '/^安装器：|^存在进行中的抢卡或训练任务|^存在进行中的模型部署或停止任务|^SQLite 备份未通过完整性校验|^数据库(备份)?路径/ {last=$0} END {print substr(last,1,350)}' "$tmp/progress")
     update_result failed "$requested" "${detail:-更新未完成。请运行 sudo journalctl -u colab-fleet-update.service -n 40 查看原因。}"
   fi
   consume_update_request

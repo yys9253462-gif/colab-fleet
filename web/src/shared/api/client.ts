@@ -5,12 +5,21 @@ import {
   translateNetworkError
 } from "@/shared/utils/friendlyErrors";
 import { changeLoginMarker, clearPendingOAuth, loginChangedEvent } from "@/shared/utils/pendingOAuth";
+import { safeLocal } from "@/shared/utils/safeStorage";
 
 const TOKEN_STORAGE_KEY = "nexus_v2_admin_token";
 
+function isLocalStorageEvent(event: StorageEvent): boolean {
+  try {
+    return event.storageArea === window.localStorage;
+  } catch {
+    return false;
+  }
+}
+
 export function onStoredSessionChange(notify: (hasSession: boolean) => void) {
   const handleStorage = (event: StorageEvent) => {
-    if (event.storageArea !== localStorage || (event.key !== TOKEN_STORAGE_KEY && event.key !== null)) return;
+    if (!isLocalStorageEvent(event) || (event.key !== TOKEN_STORAGE_KEY && event.key !== null)) return;
     clearPendingOAuth();
     window.dispatchEvent(new Event(loginChangedEvent));
     // 连续退出、重新登录时，早到的事件可能已经过时。
@@ -23,15 +32,15 @@ export function onStoredSessionChange(notify: (hasSession: boolean) => void) {
 let unauthorizedHook: (() => void) | null = null;
 
 export function getStoredToken(): string {
-  return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  return safeLocal.getItem(TOKEN_STORAGE_KEY) || "";
 }
 
 export function setStoredToken(token: string): void {
   if (!token || token !== getStoredToken()) changeLoginMarker();
   if (token) {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    safeLocal.setItem(TOKEN_STORAGE_KEY, token);
   } else {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    safeLocal.removeItem(TOKEN_STORAGE_KEY);
   }
 }
 

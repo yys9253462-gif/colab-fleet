@@ -103,7 +103,8 @@ const syncSubMutation = useMutation({
     });
   },
   onSuccess: (sub) => {
-    ui.notify("success", `订阅「${sub.name}」已同步`, `共 ${sub.node_count} 个节点`);
+    const label = sub.name ? maskAccountAlias(sub.name, ui.privacyMask) : "";
+    ui.notify("success", `订阅「${label}」已同步`, `共 ${sub.node_count} 个节点`);
   },
   onError: (err) => ui.notify("error", "同步订阅失败", err instanceof Error ? err.message : ""),
   onSettled: (_sub, _error, id) => {
@@ -179,11 +180,17 @@ const toggleNodeMutation = useMutation({
       body: { enabled: !node.enabled }
     }),
   onSuccess: (updated) => {
-    ui.notify("info", `节点「${updated.name}」已${updated.enabled ? "启用" : "停用"}`);
+    const label = updated.name ? maskAccountAlias(updated.name, ui.privacyMask) : "";
+    ui.notify("info", `节点「${label}」已${updated.enabled ? "启用" : "停用"}`);
     return refreshOverview();
   },
   onError: (err, node) => {
-    ui.notify("error", `节点「${node.name}」${node.enabled ? "停用" : "启用"}失败`, err instanceof Error ? err.message : "");
+    const label = node.name ? maskAccountAlias(node.name, ui.privacyMask) : "";
+    ui.notify(
+      "error",
+      `节点「${label}」${node.enabled ? "停用" : "启用"}失败`,
+      ui.privacyMask ? "操作失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
+    );
   },
   onSettled: (_updated, _error, node) => {
     togglingNodeIds.value.delete(node.id);
@@ -390,7 +397,7 @@ function runTestNode(node: ProxyNodeOut): void {
                 <component :is="sub.source_type === 'url' ? Link2 : FileText" />
               </span>
               <div class="subscription-name">
-                <span class="text-sm font-semibold">{{ sub.name }}</span>
+                <span class="text-sm font-semibold">{{ sub.name ? maskAccountAlias(sub.name, ui.privacyMask) : "" }}</span>
                 <StatusBadge :label="sub.source_type === 'url' ? '订阅链接' : '节点文本'" tone="neutral" size="xs" />
               </div>
               <div class="subscription-meta">
@@ -402,7 +409,8 @@ function runTestNode(node: ProxyNodeOut): void {
                 {{ maskSensitive(sub.url_masked, ui.privacyMask) }}
               </span>
               <div v-if="sub.last_error" class="subscription-error">
-                <AlertTriangle aria-hidden="true" /><span>{{ sub.last_error }}</span>
+                <AlertTriangle aria-hidden="true" />
+                <span>{{ ui.privacyMask ? "订阅同步异常，详情已隐藏" : sub.last_error }}</span>
               </div>
             </div>
 
@@ -458,7 +466,7 @@ function runTestNode(node: ProxyNodeOut): void {
     <ConfirmActionModal
       :open="pendingDeleteSub !== null"
       title="确认删除代理订阅源"
-      :description="`确定删除订阅源「${maskAccountAlias(pendingDeleteSub?.name || '', ui.privacyMask)}」及其关联的全部节点？`"
+      :description="`确定删除订阅源「${pendingDeleteSub?.name ? maskAccountAlias(pendingDeleteSub.name, ui.privacyMask) : ''}」及其关联的全部节点？`"
       confirm-label="确认删除"
       :loading="deleteSubMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteSub = null; }"
@@ -467,7 +475,7 @@ function runTestNode(node: ProxyNodeOut): void {
     <ConfirmActionModal
       :open="pendingDeleteNode !== null"
       title="确认删除代理节点"
-      :description="`确定永久删除代理节点「${maskAccountAlias(pendingDeleteNode?.name || '', ui.privacyMask)}」？`"
+      :description="`确定永久删除代理节点「${pendingDeleteNode?.name ? maskAccountAlias(pendingDeleteNode.name, ui.privacyMask) : ''}」？`"
       confirm-label="确认删除"
       :loading="deleteNodeMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteNode = null; }"

@@ -1,23 +1,37 @@
-# 星穹算力台二代：按目标端口安全精准清理旧推理进程（绝不误杀其他端口服务或隧道守护进程）
+# 星穹算力台二代：按目标端口安全精准清理旧推理进程（绝不误杀其他端口服务、隧道守护进程或当前执行会话）
 NEXUS_CLEAN_PORT={{PORT}}
+# 收集本脚本自身及祖先进程号白名单，避免外层 shell 命令行含匹配关键字时误杀正在执行的部署/清理会话。
+NEXUS_ANCESTORS=" $$ "
+_nexus_p=$$
+for _nexus_i in 1 2 3 4 5 6 7 8; do
+  _nexus_p=$(ps -o ppid= -p "$_nexus_p" 2>/dev/null | tr -d ' ' || true)
+  case "$_nexus_p" in ''|0|1|*[!0-9]*) break ;; esac
+  NEXUS_ANCESTORS="$NEXUS_ANCESTORS$_nexus_p "
+done
 if command -v fuser >/dev/null 2>&1; then
   fuser -k "${NEXUS_CLEAN_PORT}/tcp" >/dev/null 2>&1 || true
 fi
-PIDS=$(ps -ef 2>/dev/null | grep -v grep | grep -E "vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|uvicorn" | grep -E "(--port[= ]*${NEXUS_CLEAN_PORT}|-p[= ]*${NEXUS_CLEAN_PORT}|:${NEXUS_CLEAN_PORT}|_${NEXUS_CLEAN_PORT}\.sh|_${NEXUS_CLEAN_PORT}\.py)([^0-9]|$)" | awk '{print $2}' || true)
+PIDS=$(ps -ef 2>/dev/null | grep -v grep | grep -E "vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|uvicorn" | grep -E "(--port[= ]*${NEXUS_CLEAN_PORT}|-p[= ]*${NEXUS_CLEAN_PORT}|:${NEXUS_CLEAN_PORT}|_${NEXUS_CLEAN_PORT}\.sh|_${NEXUS_CLEAN_PORT}\.py)([^0-9]|$)" | awk -v anc="$NEXUS_ANCESTORS" '!index(anc, " " $2 " ") {print $2}' || true)
+PIDS=$(echo "${PIDS:-}" | tr ' \t' '\n' | awk -v anc="$NEXUS_ANCESTORS" 'NF && !seen[$0]++ && !index(anc, " " $0 " ")' | tr '\n' ' ' || true)
+PIDS=$(echo "${PIDS:-}")
 if [ -n "${PIDS:-}" ]; then
   # 连带收集子孙进程（runner 正在执行的 uv/pip 安装、预检与引擎子进程），须在杀父进程前收集，否则子进程会被 init 收养成孤儿继续写环境。
-  NEXUS_ALL_PIDS=$(echo $PIDS)
+  NEXUS_ALL_PIDS="$PIDS"
   NEXUS_FRONTIER="$NEXUS_ALL_PIDS"
   for _nexus_depth in 1 2 3 4 5 6; do
-    NEXUS_CHILDREN=$(ps -eo pid=,ppid= 2>/dev/null | awk -v parents=" $NEXUS_FRONTIER " -v self="$$" 'index(parents, " " $2 " ") && $1 != self {print $1}' || true)
+    NEXUS_CHILDREN=$(ps -eo pid=,ppid= 2>/dev/null | awk -v parents=" $NEXUS_FRONTIER " -v anc="$NEXUS_ANCESTORS" 'index(parents, " " $2 " ") && !index(anc, " " $1 " ") {print $1}' || true)
     NEXUS_CHILDREN=$(echo $NEXUS_CHILDREN)
     [ -z "$NEXUS_CHILDREN" ] && break
     NEXUS_ALL_PIDS="$NEXUS_ALL_PIDS $NEXUS_CHILDREN"
     NEXUS_FRONTIER="$NEXUS_CHILDREN"
   done
-  kill -TERM $NEXUS_ALL_PIDS 2>/dev/null || true
-  sleep 2
-  kill -KILL $NEXUS_ALL_PIDS 2>/dev/null || true
+  NEXUS_ALL_PIDS=$(echo "$NEXUS_ALL_PIDS" | tr ' \t' '\n' | awk -v anc="$NEXUS_ANCESTORS" 'NF && !seen[$0]++ && !index(anc, " " $0 " ")' | tr '\n' ' ' || true)
+  NEXUS_ALL_PIDS=$(echo "${NEXUS_ALL_PIDS:-}")
+  if [ -n "${NEXUS_ALL_PIDS:-}" ]; then
+    kill -TERM $NEXUS_ALL_PIDS 2>/dev/null || true
+    sleep 2
+    kill -KILL $NEXUS_ALL_PIDS 2>/dev/null || true
+  fi
 fi
 if command -v ss >/dev/null 2>&1; then
   for attempt in 1 2 3 4; do

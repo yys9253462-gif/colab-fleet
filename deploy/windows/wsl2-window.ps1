@@ -258,6 +258,30 @@ function Request-ExistingWindow([string]$name) {
         try { return $wake.Set() } finally { $wake.Dispose() }
     } catch { return $false }
 }
+function Start-WindowWorkerProcess([Diagnostics.ProcessStartInfo]$info) {
+    # .NET Framework 4.x 在 UTF-8 代码页（CP65001）下重定向标准输入会自动向管道先发 3 字节 BOM，
+    # 导致保活工作进程误读首字节。启动子进程前显式切为无 BOM 的 UTF8Encoding($false) 并于返回后恢复。
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $previousEncoding = $null
+    $changed = $false
+    if ($info.RedirectStandardInput) {
+        try {
+            $currentEncoding = [Console]::InputEncoding
+            if ($null -eq $currentEncoding -or $currentEncoding.GetPreamble().Length -gt 0) {
+                $previousEncoding = $currentEncoding
+                [Console]::InputEncoding = $utf8NoBom
+                $changed = $true
+            }
+        } catch {}
+    }
+    try {
+        return [Diagnostics.Process]::Start($info)
+    } finally {
+        if ($changed -and $null -ne $previousEncoding) {
+            try { [Console]::InputEncoding = $previousEncoding } catch {}
+        }
+    }
+}
 function Start-Installation {
     $session.Stage = 'wsl'; $session.Url = ''; $session.History.Clear(); $session.LastMessage = ''
     $session.Opened = $false; $session.OpenFailed = $false; $controls.Copy.Content = '复制地址'
@@ -291,8 +315,8 @@ function Start-Installation {
         $info.WorkingDirectory = $PSScriptRoot
         $info.UseShellExecute = $false; $info.CreateNoWindow = $true
         $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
-        $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
-        $worker = [Diagnostics.Process]::Start($info)
+        $info.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+        $worker = Start-WindowWorkerProcess $info
         $session.Worker = $worker
         # stderr 可含包索引或系统诊断，持续排空且不保存、不展示。
         $worker.BeginErrorReadLine()
@@ -406,6 +430,8 @@ $window.Add_Loaded({
 })
 function Stop-WindowWorker($worker) {
     try {
+        try { $worker.StandardInput.BaseStream.Flush() } catch {}
+        try { $worker.StandardInput.BaseStream.Close() } catch {}
         try { $worker.StandardInput.Close() } catch {}
         if (-not $worker.WaitForExit(7000)) {
             try { $worker.Kill() } catch { if (-not $worker.HasExited) { throw } }

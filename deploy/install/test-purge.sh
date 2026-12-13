@@ -11,7 +11,7 @@ grep -q '^purge_install() {' "$src" || { echo '失败：没有彻底卸载入口
 
 # 只提取待测函数，替换绝对路径。用本地普通用户 UID 代替安装器所在系统的 root。
 {
-  sed -n '/^ip_settings() {$/,/^ip_ready() {$/ { /^ip_ready()/!p; }; /^public_ipv4() {$/,/^}$/p; /^valid_port() /p' "$src"
+  sed -n '/^ip_settings() {$/,/^ip_ready() {$/ { /^ip_ready()/!p; }; /^public_ipv4() {$/,/^}$/p; /^read_ip_settings() {$/,/^}$/p; /^valid_port() /p' "$src"
   sed -n '/^check_database() {$/,/^}$/p; /^remove_install() {$/,/^}$/p; /^purge_[a-z_]*() {$/,/^}$/p; /^confirm_purge() {$/,/^}$/p; /^disable_panel_updates() {$/,/^}$/p; /^managed() /p; /^require_managed() /p; /^saved() /p; /^ask() /p; /^say() /p; /^die() /p' "$src"
 } | sed -e "s|/var/lib/colab-nexus-v2|$work/lab/data|g" \
     -e "s|/var/backups/colab-nexus-v2|$work/lab/backups|g" \

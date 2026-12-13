@@ -60,17 +60,38 @@ end
 return 0
 `)
 
-// incrWindowScript 原子计数并在窗口首次计数时设置过期，返回计数与剩余毫秒。
+// incrWindowScript 使用服务端时钟按窗口分桶计数，首行开启命令级复制兼容 Redis 5/6，
+// 以单键哈希隔离相邻窗口防止临界串计数，并依据键的真实剩余生命周期返回退避毫秒数。
 var incrWindowScript = redis.NewScript(`
-local now = redis.call("TIME")
-local ms = now[1]*1000 + math.floor(now[2]/1000)
-local window = tonumber(ARGV[1])
-local ttl = window - ms%window
-local count = redis.call("INCR", KEYS[1])
-if count == 1 or redis.call("PTTL",KEYS[1]) < 0 then
-    redis.call("PEXPIRE",KEYS[1],ttl)
+if redis.replicate_commands then
+	redis.replicate_commands()
 end
-return {count,ttl}
+local now = redis.call("TIME")
+local ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+local window = tonumber(ARGV[1])
+local bucket = string.format("%.0f", math.floor(ms / window))
+local rem = window - (ms % window)
+local curBucket = redis.call("HGET", KEYS[1], "bucket")
+local count
+if curBucket ~= bucket then
+	redis.call("HSET", KEYS[1], "bucket", bucket, "count", 1)
+	redis.call("PEXPIRE", KEYS[1], rem)
+	count = 1
+else
+	count = redis.call("HINCRBY", KEYS[1], "count", 1)
+	if count == 1 then
+		redis.call("HSET", KEYS[1], "bucket", bucket)
+	end
+end
+local pttl = redis.call("PTTL", KEYS[1])
+if pttl <= 0 or pttl > window then
+	redis.call("PEXPIRE", KEYS[1], rem)
+	pttl = redis.call("PTTL", KEYS[1])
+	if pttl <= 0 or pttl > window then
+		pttl = rem
+	end
+end
+return {count, pttl}
 `)
 
 // RedisBus 基于 go-redis/v9 实现跨实例实时事件广播与原子分布式互斥锁。
@@ -140,7 +161,7 @@ func NewRedisBusWithClient(client redis.UniversalClient, prefix string) *RedisBu
 	}
 }
 
-// ParseAndValidateRedisURL 校验 Redis 连接地址协议与格式（拦截控制字符与不支持的协议）。
+// ParseAndValidateRedisURL 校验 Redis 连接地址协议与格式（拦截控制字符、不支持的协议，并对解析报错严格脱敏）。
 func ParseAndValidateRedisURL(rawURL string) (*redis.Options, error) {
 	cleaned := strings.TrimSpace(rawURL)
 	if cleaned == "" {
@@ -151,20 +172,56 @@ func ParseAndValidateRedisURL(rawURL string) (*redis.Options, error) {
 	}
 	parsed, err := url.Parse(cleaned)
 	if err != nil {
-		return nil, fmt.Errorf("%w：%v", ErrInvalidRedisURL, err)
+		return nil, fmt.Errorf("%w：%s", ErrInvalidRedisURL, sanitizeRedisURLParseError(err))
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	if scheme != "redis" && scheme != "rediss" && scheme != "unix" {
-		return nil, fmt.Errorf("%w（当前协议：%s）", ErrInvalidRedisURL, parsed.Scheme)
+		return nil, fmt.Errorf("%w：不支持的协议类型", ErrInvalidRedisURL)
 	}
 	if scheme != "unix" && strings.TrimSpace(parsed.Hostname()) == "" {
 		return nil, fmt.Errorf("%w：缺少有效主机地址", ErrInvalidRedisURL)
 	}
 	opts, err := redis.ParseURL(cleaned)
 	if err != nil {
-		return nil, fmt.Errorf("%w：%v", ErrInvalidRedisURL, err)
+		return nil, fmt.Errorf("%w：%s", ErrInvalidRedisURL, sanitizeRedisURLParseError(err))
 	}
 	return opts, nil
+}
+
+// sanitizeRedisURLParseError 将底层连接串解析报错映射为脱敏中文提示，严禁透出原始 *url.Error 或明文密码片段。
+func sanitizeRedisURLParseError(err error) string {
+	var escErr url.EscapeError
+	if errors.As(err, &escErr) {
+		return "连接串包含未正确百分号转义的特殊字符（若密码含 %、/、@、#、? 等字符，请先执行网址百分号编码）"
+	}
+	var hostErr url.InvalidHostError
+	if errors.As(err, &hostErr) {
+		return "连接串主机名包含非法字符（若密码含特殊字符，请先执行网址百分号编码）"
+	}
+	inner := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		inner = urlErr.Err
+	}
+	msg := strings.ToLower(inner.Error())
+	switch {
+	case strings.Contains(msg, "invalid port"):
+		return "连接串端口格式无效（若密码含 / 或 : 等字符，请先执行网址百分号编码）"
+	case strings.Contains(msg, "invalid userinfo"):
+		return "连接串账号密码段格式无效（请对密码中的特殊字符执行网址百分号编码）"
+	case strings.Contains(msg, "control character"):
+		return "连接串包含非法控制字符"
+	case strings.Contains(msg, "invalid database number"):
+		return "连接串数据库编号无效（须为非负整数；若密码含 / 请先执行网址百分号编码）"
+	case strings.Contains(msg, "unexpected option"), strings.Contains(msg, "invalid ") && strings.Contains(msg, "timeout"):
+		return "连接串查询参数格式无效"
+	case strings.Contains(msg, "invalid url scheme"):
+		return "不支持的协议类型"
+	case strings.Contains(msg, "unix"):
+		return "连接串套接字路径格式无效"
+	default:
+		return "连接串格式或参数解析失败（请检查地址、库号与查询参数，并对密码中的特殊字符执行网址百分号编码）"
+	}
 }
 
 // MaskRedisURL 对 Redis 连接串中的账号密码执行强脱敏，供日志与异常文本安全输出。
@@ -174,6 +231,9 @@ func MaskRedisURL(rawURL string) string {
 		return "unix://" + parsed.Path
 	}
 	if err != nil || parsed.Host == "" {
+		return "<invalid-redis-url>"
+	}
+	if parsed.User == nil && strings.Contains(parsed.Path, "@") {
 		return "<invalid-redis-url>"
 	}
 	if parsed.User != nil {
@@ -446,16 +506,23 @@ func (b *RedisBus) TryLockRenewing(ctx context.Context, key string, ttl, maxHold
 	return release, true, nil
 }
 
-// IncrWindow 实现跨实例共享的固定窗口计数。
+// IncrWindow 实现跨实例共享的固定窗口计数，返回当前窗口计数与键的真实剩余生命周期。
 func (b *RedisBus) IncrWindow(ctx context.Context, key string, window time.Duration) (int64, time.Duration, error) {
-	if b.isClosed() {
+	if b == nil || b.client == nil || b.isClosed() {
 		return 0, 0, errors.New("分布式总线已关闭")
+	}
+	cleanKey := strings.TrimSpace(key)
+	if cleanKey == "" {
+		return 0, 0, errors.New("限速计数键名不能为空")
 	}
 	win := window.Milliseconds()
 	if win <= 0 {
 		return 0, 0, errors.New("计数窗口必须大于 0")
 	}
-	fullKey := fmt.Sprintf("%s:rate:v2:%s:%d", b.prefix, strings.TrimSpace(key), win)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	fullKey := fmt.Sprintf("%s:rate:v3:%s:%d", b.prefix, cleanKey, win)
 	vals, err := incrWindowScript.Run(ctx, b.client, []string{fullKey}, win).Int64Slice()
 	if err != nil {
 		return 0, 0, err
@@ -463,7 +530,11 @@ func (b *RedisBus) IncrWindow(ctx context.Context, key string, window time.Durat
 	if len(vals) != 2 {
 		return 0, 0, errors.New("限速计数返回格式异常")
 	}
-	return vals[0], time.Duration(vals[1]) * time.Millisecond, nil
+	remMs := vals[1]
+	if remMs < 1 {
+		remMs = 1
+	}
+	return vals[0], time.Duration(remMs) * time.Millisecond, nil
 }
 
 // releaseLockByToken 执行 Lua 令牌比对原子解锁，返回本次是否真正删除了锁键。

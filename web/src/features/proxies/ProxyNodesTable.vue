@@ -517,7 +517,7 @@ function protocolBadgeMeta(raw: string) {
                       v-if="subNameById[node.subscription_id] && subscriptions.length > 1"
                       class="max-w-[120px] truncate rounded bg-nexus-surface px-1.5 py-[1px] text-xs text-nexus-muted"
                     >
-                      {{ subNameById[node.subscription_id] }}
+                      {{ maskAccountAlias(subNameById[node.subscription_id], ui.privacyMask) }}
                     </span>
                   </div>
                 </div>
@@ -601,7 +601,7 @@ function protocolBadgeMeta(raw: string) {
                 <td class="px-3 py-3">
                   <div class="text-sm font-semibold text-nexus-text">{{ maskAccountAlias(node.name, ui.privacyMask) }}</div>
                   <div v-if="subscriptions.length > 1 && subNameById[node.subscription_id]" class="node-source">
-                    {{ subNameById[node.subscription_id] }}
+                    {{ maskAccountAlias(subNameById[node.subscription_id], ui.privacyMask) }}
                   </div>
                   <div class="mt-0.5 font-mono text-xs text-nexus-muted">
                     {{ maskSensitive(`${node.server_masked}:${node.port}`, ui.privacyMask) }}

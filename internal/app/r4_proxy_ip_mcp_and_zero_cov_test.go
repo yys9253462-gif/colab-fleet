@@ -110,6 +110,8 @@ func TestR4TrustedProxyXFFRightToLeftPreventsBruteForceBypass(t *testing.T) {
 	if rec2.Code != http.StatusTooManyRequests || strings.TrimSpace(rec2.Header().Get("Retry-After")) == "" {
 		t.Fatalf("MCP 限流必须返回 429 + Retry-After 头: code=%d retry=%q", rec2.Code, rec2.Header().Get("Retry-After"))
 	}
+	// MCP 审计日志已接入推理网关异步批量写入队列，断言落库前先主动刷盘。
+	application.Gateway.FlushRequestLogs(2 * time.Second)
 	var loggedKeyID string
 	_ = application.Store.SQL.QueryRowContext(ctx,
 		`SELECT COALESCE(key_id, '') FROM gateway_requests WHERE status_code = 429 ORDER BY created_at DESC LIMIT 1`,

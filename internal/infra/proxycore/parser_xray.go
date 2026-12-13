@@ -133,7 +133,10 @@ func extractXrayStreamSettings(cfg *NodeConfig, entry map[string]any) {
 			cfg.Fingerprint = anyString(rs["fingerprint"])
 		}
 	}
-	switch strings.ToLower(firstNonEmpty(anyString(ss["network"]), "tcp")) {
+	netType := strings.ToLower(firstNonEmpty(anyString(ss["network"]), "tcp"))
+	switch netType {
+	case "tcp":
+		cfg.Network = "tcp"
 	case "ws":
 		cfg.Network = "ws"
 		if ws, ok := ss["wsSettings"].(map[string]any); ok {
@@ -150,8 +153,8 @@ func extractXrayStreamSettings(cfg *NodeConfig, entry map[string]any) {
 		cfg.Network = "httpupgrade"
 		if hu, ok := ss["httpupgradeSettings"].(map[string]any); ok {
 			cfg.HTTPUpgradePath = firstNonEmpty(anyString(hu["path"]), "/")
-			cfg.HTTPUpgradeHost = anyString(hu["host"])
 			cfg.HTTPUpgradeHeaders = anyHeadersMap(hu["headers"])
+			cfg.HTTPUpgradeHost = firstNonEmpty(anyString(hu["host"]), findHeaderIgnoreCase(cfg.HTTPUpgradeHeaders, "host"))
 		}
 	case "http", "h2":
 		cfg.Network = "http"
@@ -160,6 +163,12 @@ func extractXrayStreamSettings(cfg *NodeConfig, entry map[string]any) {
 			cfg.HTTPHosts = anyStringSlice(h["host"])
 			cfg.HTTPMethod = sanitizeHTTPMethod(anyString(h["method"]))
 			cfg.HTTPHeaders = anyHeadersMap(h["headers"])
+			if len(cfg.HTTPHosts) == 0 {
+				cfg.HTTPHosts = extractHeaderValuesIgnoreCase(h["headers"], "host")
+			}
 		}
+	default:
+		// 保留未实现传输层名称（如 xhttp/splithttp/kcp/quic），交由统一校验层拦截。
+		cfg.Network = netType
 	}
 }

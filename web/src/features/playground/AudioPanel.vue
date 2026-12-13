@@ -45,6 +45,7 @@ const props = defineProps<{
   issuingKey?: boolean;
   protocol: string;
   recipeId?: string | null;
+  deploymentPending?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
 }>();
 
@@ -74,18 +75,52 @@ const audios = ref<AudioOutputItem[]>([]);
 let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
 let isUnmounted = false;
+let pendingHydrationPrefill: { id: number; text: string; params?: Record<string, unknown> } | null = null;
 
 const hasOverride = computed(() => Boolean(selection.value || speedInput.value !== "" || responseFormat.value));
 
+function applyPrefill(p: { id: number; text: string; params?: Record<string, unknown> }): void {
+  if (operation.value !== "speech") return;
+  if (p.text) {
+    inputText.value = p.text;
+  }
+  restore(p.params);
+  if (p.params) {
+    const spd = Number(p.params.speed);
+    speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? spd : "";
+    const fmt = typeof p.params.response_format === "string" ? p.params.response_format.toLowerCase() : "";
+    responseFormat.value = fmt === "wav" || fmt === "mp3" ? fmt : "";
+  }
+}
+
 watch(
   [() => props.model, () => props.protocol, () => props.recipeId],
-  () => {
+  ([nextModel, _nextProtocol, nextRecipeId], prev) => {
     operation.value = capabilities.value.speech ? "speech" : "transcription";
+    errorText.value = "";
+    errorGuide.value = null;
+
+    const isInitialMount = prev === undefined;
+    const prevModel = prev?.[0] ?? "";
+    const prevRecipeId = prev?.[2];
+    const sameModelHydrating = !isInitialMount && prevModel === nextModel && prevRecipeId === undefined;
+    const initialModelHydrating = !isInitialMount && !prevModel.trim() && Boolean(nextModel.trim());
+
+    if (sameModelHydrating || initialModelHydrating) {
+      // 异步部署元数据首次水合：保留预填或已选音色与参数，并在需要时按完整能力重新校准预填。
+      if (pendingHydrationPrefill && pendingHydrationPrefill.id === props.prefillPrompt?.id) {
+        applyPrefill(pendingHydrationPrefill);
+        if (!props.deploymentPending && nextRecipeId !== undefined && nextModel.trim()) {
+          pendingHydrationPrefill = null;
+        }
+      }
+      return;
+    }
+
+    pendingHydrationPrefill = null;
     select("");
     speedInput.value = "";
     responseFormat.value = "";
-    errorText.value = "";
-    errorGuide.value = null;
   },
   { immediate: true }
 );
@@ -94,17 +129,13 @@ watch(
   () => props.prefillPrompt?.id,
   () => {
     const p = props.prefillPrompt;
-    if (!p || operation.value !== "speech") return;
-    if (p.text) {
-      inputText.value = p.text;
+    if (!p) {
+      pendingHydrationPrefill = null;
+      return;
     }
-    restore(p.params);
-    if (p.params) {
-      const spd = Number(p.params.speed);
-      speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? spd : "";
-      const fmt = typeof p.params.response_format === "string" ? p.params.response_format.toLowerCase() : "";
-      responseFormat.value = fmt === "wav" || fmt === "mp3" ? fmt : "";
-    }
+    applyPrefill(p);
+    pendingHydrationPrefill =
+      props.deploymentPending || props.recipeId === undefined || !props.model.trim() ? p : null;
   },
   { immediate: true }
 );

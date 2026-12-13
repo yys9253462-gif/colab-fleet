@@ -124,23 +124,26 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	protocol, scopes := resolveProtocolAndScopes(rec)
 	port := extractPort(mergedParams, rec.WorkflowJSON, defaultPortForProtocol(protocol))
 	mergedParams["port"] = port
-	requiredVRAMGB := EstimateDynamicVRAMGB(rec, mergedParams)
 
-	node, err := s.selectTargetNode(ctx, rec, mergedParams, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, requiredVRAMGB, port)
+	plan, err := s.selectTargetNodePlan(ctx, rec, mergedParams, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
+	node := plan.node
 
 	ctx, release, err := s.lockNodeOperation(ctx, mode, node.ID)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
 	defer release()
-	// 节点加锁后再次校验，避免锁等待期间并发操作改变显存或端口占用状态
-	node, err = s.selectTargetNode(ctx, rec, mergedParams, &node.ID, mode, req.ForceOverride, req.ReplaceExisting, requiredVRAMGB, port)
+	// 节点加锁后基于原始参数重新执行架构兼容适配、动态显存预检与端口冲突复核，避免锁等待期间并发改变节点状态
+	plan, err = s.selectTargetNodePlan(ctx, rec, mergedParams, &node.ID, mode, req.ForceOverride, req.ReplaceExisting, 0, port)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
+	node = plan.node
+	mergedParams = plan.params
+	requiredVRAMGB := plan.requiredVRAMGB
 	if !rec.Builtin {
 		releaseRecipe, err := s.lockCustomRecipe(ctx, rec.ID)
 		if err != nil {
@@ -158,11 +161,8 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		fmt.Sprintf("[%s] 选定目标显卡：%s（%s，总显存 %.1f GB，动态预估显存 %.2f GB，当前活跃部署 %d 个）", now, node.Name, node.GPUType, node.VRAMTotalGB, requiredVRAMGB, node.ActiveDepCount),
 		fmt.Sprintf("[%s] 引擎适配器：%s，端口：%d，协议：%s", now, ResolveAdapter(rec).EngineKind(), port, protocol),
 	}
-
-	if note, err := adaptT4Precision(node.GPUType, rec, mergedParams, req.ForceOverride); err != nil {
-		return RecipeDeploymentOut{}, err
-	} else if note != "" {
-		logs = append(logs, note)
+	if plan.precisionNote != "" {
+		logs = append(logs, plan.precisionNote)
 	}
 
 	var replacedDeps []activeNodeDeployment

@@ -251,11 +251,12 @@ func TestPhase2MCPCallbacksWiredInApplication(t *testing.T) {
 		t.Fatalf("deploy_recipe 返回异常: %+v", deployed)
 	}
 
-	// 4. release_node：带 force=true 强制释放已锁节点并级联停服
+	// 4. release_node：带 confirm_stop=true 与 force=true 强制释放已锁节点并级联停服
 	released := callTool("release_node", map[string]any{
-		"node_id": "node-mcp-1",
-		"force":   true,
-		"reason":  "MCP 单测结束释放",
+		"node_id":      "node-mcp-1",
+		"confirm_stop": true,
+		"force":        true,
+		"reason":       "MCP 单测结束释放",
 	})
 	if released["ok"] != true || released["status"] != "stopped" {
 		t.Fatalf("release_node 返回异常: %+v", released)

@@ -21,6 +21,27 @@ interface RacerRegionPrefs {
   autoKeepAlive?: boolean;
 }
 
+function normalizeRegionCodes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const code = item.trim().toUpperCase();
+    if (code && !seen.has(code)) {
+      seen.add(code);
+      cleaned.push(code);
+    }
+  }
+  return cleaned;
+}
+
+/** 用当前代理池可用地区集清洗持久化草稿中已不存在的脏地区码，确保界面勾选与提交载荷一致。 */
+export function pruneUnavailableRegions(selected: readonly string[], availableCodes: readonly string[]): string[] {
+  const valid = new Set(normalizeRegionCodes(availableCodes));
+  return normalizeRegionCodes(selected).filter((code) => valid.has(code));
+}
+
 function readRegionPrefs(): RacerRegionPrefs | null {
   try {
     const raw = localStorage.getItem(REGION_PREFS_KEY);
@@ -88,7 +109,7 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
     // null 表示全池。手动取消最后一个账号后，保留空名单直到用户明确恢复全池。
     accountIds: null as string[] | null,
     multiRegionEnabled: initialPrefs?.multiRegionEnabled ?? true,
-    regionCodes: Array.isArray(initialPrefs?.regionCodes) ? [...initialPrefs.regionCodes] : ([] as string[]),
+    regionCodes: normalizeRegionCodes(initialPrefs?.regionCodes),
     includeDirectRegion: initialPrefs?.includeDirectRegion ?? true,
     regionProbeConcurrency:
       typeof initialPrefs?.regionProbeConcurrency === "number" &&

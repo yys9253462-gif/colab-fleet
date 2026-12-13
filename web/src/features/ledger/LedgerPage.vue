@@ -63,17 +63,27 @@ const userPickedMode = ref(false);
 const mode = ref<"live" | "simulation">(
   settingsQuery.data.value?.mode === "simulation" ? "simulation" : "live"
 );
+let syncingServerMode = false;
+const modeResolved = computed(
+  () => userPickedMode.value || settingsQuery.isSuccess.value || settingsQuery.isError.value
+);
 
 watch(
   () => settingsQuery.data.value?.mode,
   (serverMode) => {
     if (userPickedMode.value || !serverMode) return;
-    mode.value = serverMode === "simulation" ? "simulation" : "live";
+    const nextMode = serverMode === "simulation" ? "simulation" : "live";
+    if (mode.value !== nextMode) {
+      // 首次从系统设置对齐运行模式（如演练模式）时保留 URL 传入的账号钻取参数
+      syncingServerMode = true;
+      mode.value = nextMode;
+    }
   },
   { immediate: true }
 );
 
 function selectMode(next: "live" | "simulation"): void {
+  syncingServerMode = false;
   userPickedMode.value = true;
   mode.value = next;
 }
@@ -124,6 +134,7 @@ const pruneDays = ref(90);
 
 const summaryQuery = useQuery({
   queryKey: computed(() => ["ledger-summary", mode.value, days.value]),
+  enabled: modeResolved,
   queryFn: () =>
     apiFetch<LedgerSummaryOut>(`/api/ledger/summary?mode=${mode.value}&days=${days.value}`)
 });
@@ -148,9 +159,21 @@ const byGpuList = computed(() => summary.value?.by_gpu ?? []);
 const byAccountList = computed(() => summary.value?.by_account ?? []);
 const filterableAccounts = computed(() => byAccountList.value.filter(item => item.account_id));
 
-watch([mode, days], () => { drillAccountId.value = ""; });
+watch([mode, days], () => {
+  if (syncingServerMode) {
+    syncingServerMode = false;
+    return;
+  }
+  drillAccountId.value = "";
+});
 watch(filterableAccounts, items => {
-  if (summaryQuery.isSuccess.value && drillAccountId.value && !items.some(item => item.account_id === drillAccountId.value)) {
+  if (
+    modeResolved.value &&
+    summaryQuery.isSuccess.value &&
+    !summaryQuery.isFetching.value &&
+    drillAccountId.value &&
+    !items.some(item => item.account_id === drillAccountId.value)
+  ) {
     drillAccountId.value = "";
   }
 });

@@ -27,6 +27,11 @@ type FetchOptions struct {
 	AllowPrivateForTest bool
 }
 
+const (
+	// maxFetchDialAddrs 限制远程订阅拉取单跳最多尝试的已核验公网 IP 数量（IPv4 优先），避免多 IP 双栈域名拖垮总预算。
+	maxFetchDialAddrs = 6
+)
+
 var (
 	cdUTF8RE  = regexp.MustCompile(`(?i)filename\*=UTF-8''([^;\s]+)`)
 	cdPlainRE = regexp.MustCompile(`(?i)filename="?([^";\r\n]+)"?`)
@@ -160,18 +165,7 @@ func fetchSingleHop(
 			if splitErr != nil {
 				return nil, splitErr
 			}
-			var lastErr error
-			for _, ip := range pinnedAddrs {
-				conn, dErr := dialer.DialContext(dCtx, network, net.JoinHostPort(ip.String(), port))
-				if dErr == nil {
-					return conn, nil
-				}
-				lastErr = dErr
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, errors.New("无可用安全公网目标地址")
+			return dialPinnedAddrs(dCtx, dialer.DialContext, network, port, pinnedAddrs, timeout)
 		},
 	}
 	defer transport.CloseIdleConnections()
@@ -222,6 +216,57 @@ func fetchSingleHop(
 		return "", "", "", resp.StatusCode, errors.New("订阅内容超过 4 MB 安全体积上限，已中止下载")
 	}
 	return string(rawBytes), suggested, "", resp.StatusCode, nil
+}
+
+// dialPinnedAddrs 对已通过 SSRF 校验的公网地址执行 IPv4 优先排序与上限截断后依次尝试建连，
+// 避免无 IPv6 出口的宿主机优先撞上黑洞 IPv6 导致整跳拉取超时。
+func dialPinnedAddrs(
+	ctx context.Context,
+	dialFn func(context.Context, string, string) (net.Conn, error),
+	network, port string,
+	pinnedAddrs []netip.Addr,
+	hopTimeout time.Duration,
+) (net.Conn, error) {
+	ordered := orderPublicAddrsIPv4First(pinnedAddrs)
+	if len(ordered) > maxFetchDialAddrs {
+		ordered = ordered[:maxFetchDialAddrs]
+	}
+	var lastErr error
+	for i, ip := range ordered {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attemptCtx := ctx
+		var cancel context.CancelFunc
+		if left := len(ordered) - 1 - i; left > 0 {
+			attemptTimeout := minDuration(hopTimeout, defaultDialAttemptBudget)
+			if attemptTimeout <= 0 {
+				attemptTimeout = defaultDialAttemptBudget
+			}
+			if dl, ok := ctx.Deadline(); ok {
+				remaining := time.Until(dl)
+				if remaining <= 0 {
+					return nil, context.DeadlineExceeded
+				}
+				if b := computeDialAttemptBudget(remaining, left); b > 0 {
+					attemptTimeout = minDuration(attemptTimeout, b)
+				}
+			}
+			attemptCtx, cancel = context.WithTimeout(ctx, attemptTimeout)
+		}
+		conn, dErr := dialFn(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		if cancel != nil {
+			cancel()
+		}
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("无可用安全公网目标地址")
 }
 
 func extractSuggestedName(cd string) string {

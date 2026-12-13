@@ -33,6 +33,8 @@ type Service struct {
 	remote   atomic.Pointer[remoteNodeCache]
 
 	onNodeInvalidated       func(nodeID string)
+	onNodeDeleted           func(ctx context.Context, node NodeOut)
+	hasActiveTraining       func(ctx context.Context, nodeID string) (bool, error)
 	sshReachabilityProbe    func(ctx context.Context, opts colab.SSHDirectOptions) error
 	allowLoopbackSSHForTest bool
 }
@@ -75,15 +77,58 @@ func (s *Service) SetOnNodeInvalidated(fn func(nodeID string)) {
 	s.onNodeInvalidated = fn
 }
 
+// SetOnNodeDeleted 注入节点删除成功后的联动清理回调（例如删除自有安全外壳节点后清理主机指纹钉扎）。
+func (s *Service) SetOnNodeDeleted(fn func(ctx context.Context, node NodeOut)) {
+	s.onNodeDeleted = fn
+}
+
+// SetHasActiveTraining 注入节点活跃训练检测回调（例如 training.Service.HasActiveTrainingOnNode），用于防止误停、误删或误认领正在训练的显卡节点。
+func (s *Service) SetHasActiveTraining(fn func(ctx context.Context, nodeID string) (bool, error)) {
+	s.hasActiveTraining = fn
+}
+
 // SetSSHReachabilityProbe 注入自有 SSH 节点短超时连通性初检与重新启用探活回调（如 tunnels.ProbeSSHReachable）。
 func (s *Service) SetSSHReachabilityProbe(fn func(ctx context.Context, opts colab.SSHDirectOptions) error) {
 	s.sshReachabilityProbe = fn
 }
 
 func (s *Service) invalidateNodeTunnel(nodeID string) {
-	if s != nil && s.onNodeInvalidated != nil && strings.TrimSpace(nodeID) != "" {
-		s.onNodeInvalidated(strings.TrimSpace(nodeID))
+	if s == nil {
+		return
 	}
+	cleanID := strings.TrimSpace(nodeID)
+	if cleanID == "" {
+		return
+	}
+	s.InvalidateRemoteNode(cleanID)
+	if s.onNodeInvalidated != nil {
+		s.onNodeInvalidated(cleanID)
+	}
+}
+
+func (s *Service) notifyNodeDeleted(ctx context.Context, node NodeOut) {
+	if s != nil && s.onNodeDeleted != nil && strings.TrimSpace(node.ID) != "" {
+		s.onNodeDeleted(ctx, node)
+	}
+}
+
+// checkActiveTrainingOnNode 检查指定节点是否存在进行中的训练任务；已注入回调且命中活跃训练或查询失败时返回错误。
+func (s *Service) checkActiveTrainingOnNode(ctx context.Context, nodeID string) error {
+	if s == nil || s.hasActiveTraining == nil {
+		return nil
+	}
+	cleanID := strings.TrimSpace(nodeID)
+	if cleanID == "" {
+		return nil
+	}
+	active, err := s.hasActiveTraining(ctx, cleanID)
+	if err != nil {
+		return fmt.Errorf("检查节点活跃训练任务失败: %w", err)
+	}
+	if active {
+		return fmt.Errorf("%w: 节点当前正在执行模型训练任务，请先停止训练任务后再操作，或显式强制释放", ErrNodeStateConflict)
+	}
+	return nil
 }
 
 func (s *Service) nowUTC() time.Time {
@@ -448,17 +493,27 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 	return s.GetNode(ctx, nodeID)
 }
 
-// ClaimNodeLock 仅当节点当前未被加锁时原子写入独占锁持有者，返回是否认领成功。
+// ClaimNodeLock 仅当节点当前未被加锁且无活跃训练任务时原子写入独占锁持有者，返回是否认领成功。
 func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (NodeOut, bool, error) {
 	cleanHolder := strings.TrimSpace(holder)
 	if cleanHolder == "" {
 		return NodeOut{}, false, fmt.Errorf("%w: 锁持有者不能为空", ErrInvalidInput)
 	}
+	cleanNodeID := strings.TrimSpace(nodeID)
+	if s.hasActiveTraining != nil && cleanNodeID != "" {
+		active, err := s.hasActiveTraining(ctx, cleanNodeID)
+		if err != nil {
+			return NodeOut{}, false, fmt.Errorf("检查节点活跃训练任务失败: %w", err)
+		}
+		if active {
+			return NodeOut{}, false, nil
+		}
+	}
 	nowISO := core.UTCNowISO()
 	var affected int64
 	err := db.RunWithRetry(ctx, 5, func() error {
 		res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET lock_holder = ?, locked_at = ?, updated_at = ?
-			WHERE id = ? AND (lock_holder IS NULL OR TRIM(lock_holder) = '') AND status IN ('running', 'warm')`, cleanHolder, nowISO, nowISO, strings.TrimSpace(nodeID))
+			WHERE id = ? AND (lock_holder IS NULL OR TRIM(lock_holder) = '') AND status IN ('running', 'warm')`, cleanHolder, nowISO, nowISO, cleanNodeID)
 		if e != nil {
 			return e
 		}
@@ -468,8 +523,43 @@ func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (Nod
 	if err != nil || affected == 0 {
 		return NodeOut{}, false, err
 	}
-	out, err := s.GetNode(ctx, nodeID)
+	out, err := s.GetNode(ctx, cleanNodeID)
 	return out, err == nil, err
+}
+
+// UnlockNode 仅释放指定节点的独占锁，绝不停止云端实例或下线已部署的模型服务。
+func (s *Service) UnlockNode(ctx context.Context, nodeID, actor string) (NodeOut, error) {
+	existing, err := s.GetNode(ctx, nodeID)
+	if err != nil {
+		return NodeOut{}, err
+	}
+	if existing.LockHolder == nil || strings.TrimSpace(*existing.LockHolder) == "" {
+		return existing, nil
+	}
+	nowISO := s.nowISO()
+	prevHolder := strings.TrimSpace(*existing.LockHolder)
+	err = db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		if _, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE pool_nodes SET lock_holder = NULL, locked_at = NULL, updated_at = ? WHERE id = ?`,
+			nowISO, existing.ID,
+		); execErr != nil {
+			return execErr
+		}
+		writeAuditInTx(ctx, tx, actor, "pool.node_unlocked", existing.ID, "ok",
+			fmt.Sprintf("释放算力节点「%s」独占锁（原持有者：%s）", existing.Name, prevHolder),
+			map[string]any{"previous_holder": prevHolder}, nowISO)
+		return tx.Commit()
+	})
+	if err != nil {
+		return NodeOut{}, err
+	}
+	return s.GetNode(ctx, existing.ID)
 }
 
 // UpdateNode 局部更新节点名称、备注、自有 SSH 参数/加密凭据、实时遥测或独占锁。
@@ -533,12 +623,14 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		}
 	}
 	needInvalidateTunnel := false
+	statusUpdated := false
 	if existing.SourceType == "ssh" {
-		sshChanged, sshErr := s.appendSSHUpdates(ctx, existing, &sets, &args, req)
+		sshChanged, stChanged, sshErr := s.appendSSHUpdates(ctx, existing, &sets, &args, req)
 		if sshErr != nil {
 			return NodeOut{}, sshErr
 		}
 		needInvalidateTunnel = sshChanged
+		statusUpdated = stChanged
 	}
 
 	if req.VRAMTotalGB != nil || req.VRAMUsedGB != nil || req.GPUUtilPercent != nil || req.GPUTemperatureC != nil {
@@ -554,9 +646,24 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 			return txErr
 		}
 		defer tx.Rollback()
-		q := "UPDATE pool_nodes SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-		if _, execErr := tx.ExecContext(ctx, q, args...); execErr != nil {
+		whereClause := " WHERE id = ?"
+		if statusUpdated {
+			// 数据库层原子护栏：防止并发停机窗口内借 running/warm 局部更新把已停用节点复活为在线态。
+			whereClause = " WHERE id = ? AND status IN ('running', 'warm')"
+		}
+		q := "UPDATE pool_nodes SET " + strings.Join(sets, ", ") + whereClause
+		res, execErr := tx.ExecContext(ctx, q, args...)
+		if execErr != nil {
 			return execErr
+		}
+		if statusUpdated {
+			affected, affErr := res.RowsAffected()
+			if affErr != nil {
+				return affErr
+			}
+			if affected == 0 {
+				return fmt.Errorf("%w: 节点已处于非在线状态，禁止通过局部更新切换状态，请先刷新或调用 POST /api/pool/nodes/%s/start 重新启用", ErrNodeStateConflict, existing.ID)
+			}
 		}
 		writeAuditInTx(ctx, tx, actor, "pool.node_updated", existing.ID, "ok",
 			fmt.Sprintf("更新算力节点「%s」属性", existing.Name), nil, nowISO)
@@ -571,8 +678,9 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 	return s.GetNode(ctx, existing.ID)
 }
 
-func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *[]string, args *[]any, req UpdateNodeRequest) (bool, error) {
+func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *[]string, args *[]any, req UpdateNodeRequest) (bool, bool, error) {
 	sshChanged := false
+	statusUpdated := false
 	endpointChanged := false
 	nextHost := strings.TrimSpace(derefStr(existing.SSHHost))
 	nextUser := strings.TrimSpace(derefStr(existing.SSHUser))
@@ -592,7 +700,7 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 	if req.SSHHost != nil {
 		h := strings.TrimSpace(*req.SSHHost)
 		if hostErr := colab.ValidateSSHHostStatic(h, s.allowLoopbackSSHForTest); hostErr != nil {
-			return false, fmt.Errorf("%w: %s", ErrInvalidInput, hostErr.Error())
+			return false, false, fmt.Errorf("%w: %s", ErrInvalidInput, hostErr.Error())
 		}
 		*sets = append(*sets, "ssh_host = ?")
 		*args = append(*args, h)
@@ -602,7 +710,7 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 	}
 	if req.SSHPort != nil {
 		if *req.SSHPort < 1 || *req.SSHPort > 65535 {
-			return false, fmt.Errorf("%w: SSH 端口越界", ErrInvalidInput)
+			return false, false, fmt.Errorf("%w: SSH 端口越界", ErrInvalidInput)
 		}
 		*sets = append(*sets, "ssh_port = ?")
 		*args = append(*args, *req.SSHPort)
@@ -613,7 +721,7 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 	if req.SSHUser != nil {
 		u := strings.TrimSpace(*req.SSHUser)
 		if userErr := colab.ValidateSSHUserStatic(u); userErr != nil {
-			return false, fmt.Errorf("%w: %s", ErrInvalidInput, userErr.Error())
+			return false, false, fmt.Errorf("%w: %s", ErrInvalidInput, userErr.Error())
 		}
 		*sets = append(*sets, "ssh_user = ?")
 		*args = append(*args, u)
@@ -624,7 +732,7 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 	if req.SSHAuthType != nil {
 		at := strings.ToLower(strings.TrimSpace(*req.SSHAuthType))
 		if at != "password" && at != "key" {
-			return false, fmt.Errorf("%w: ssh_auth_type 仅允许 password 或 key", ErrInvalidInput)
+			return false, false, fmt.Errorf("%w: ssh_auth_type 仅允许 password 或 key", ErrInvalidInput)
 		}
 		*sets = append(*sets, "ssh_auth_type = ?")
 		*args = append(*args, at)
@@ -635,12 +743,12 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		cleanCred := strings.TrimSpace(*req.SSHCredential)
 		if nextAuthType == "key" {
 			if keyErr := colab.ValidateSSHPrivateKey(cleanCred); keyErr != nil {
-				return false, fmt.Errorf("%w: %s", ErrInvalidInput, keyErr.Error())
+				return false, false, fmt.Errorf("%w: %s", ErrInvalidInput, keyErr.Error())
 			}
 		}
 		enc, encErr := s.vault.Encrypt(cleanCred)
 		if encErr != nil {
-			return false, fmt.Errorf("加密更新 SSH 凭据失败: %w", encErr)
+			return false, false, fmt.Errorf("加密更新 SSH 凭据失败: %w", encErr)
 		}
 		*sets = append(*sets, "ssh_credential_encrypted = ?")
 		*args = append(*args, enc)
@@ -651,7 +759,7 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		if qErr := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(ssh_credential_encrypted, '') FROM pool_nodes WHERE id = ?`, existing.ID).Scan(&oldEnc); qErr == nil && strings.TrimSpace(oldEnc) != "" {
 			if oldPlain, dErr := s.vault.Decrypt(oldEnc); dErr == nil {
 				if keyErr := colab.ValidateSSHPrivateKey(oldPlain); keyErr != nil {
-					return false, fmt.Errorf("%w: 切换为私钥认证时请同步提供合法私钥：%s", ErrInvalidInput, keyErr.Error())
+					return false, false, fmt.Errorf("%w: 切换为私钥认证时请同步提供合法私钥：%s", ErrInvalidInput, keyErr.Error())
 				}
 			}
 		}
@@ -662,16 +770,22 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 	}
 	if req.Status != nil {
 		st := strings.ToLower(strings.TrimSpace(*req.Status))
-		if st != "running" && st != "warm" && st != "stopped" {
-			return false, fmt.Errorf("%w: SSH 节点状态仅允许 running/warm/stopped", ErrInvalidInput)
+		cur := strings.ToLower(strings.TrimSpace(existing.Status))
+		// 收口自有安全外壳（SSH）节点启停状态旁路：涉及 stopped 或非在线态的切换一律收口至 /stop 与 /start 生命周期接口。
+		if st == "stopped" {
+			return false, false, fmt.Errorf("%w: 禁止通过局部更新接口直接将自有安全外壳节点置为 stopped，请改用 POST /api/pool/nodes/%s/stop 执行级联下线部署、清锁与回收隧道", ErrNodeStateConflict, existing.ID)
+		}
+		if st != "running" && st != "warm" {
+			return false, false, fmt.Errorf("%w: 通过局部更新仅允许在线自有安全外壳节点在 running 与 warm 之间切换，启停请改用 /stop 或 /start 接口", ErrInvalidInput)
+		}
+		if cur != "running" && cur != "warm" {
+			return false, false, fmt.Errorf("%w: 当前处于 %s 状态的自有安全外壳节点禁止通过局部更新直接切回 %s，请改用 POST /api/pool/nodes/%s/start 完成实机连通探活后再启用", ErrNodeStateConflict, cur, st, existing.ID)
 		}
 		*sets = append(*sets, "status = ?")
 		*args = append(*args, st)
-		if st == "stopped" {
-			sshChanged = true
-		}
+		statusUpdated = true
 	}
-	return sshChanged, nil
+	return sshChanged, statusUpdated, nil
 }
 
 // DeleteNode 删除自有 SSH 节点或已停机的历史云端节点记录（严禁默认直接删除运行中计费云端卡），并立即回收底层隧道与端口转发。
@@ -689,6 +803,11 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 	node, err := s.GetNode(ctx, nodeID)
 	if err != nil {
 		return err
+	}
+	if !force {
+		if trainErr := s.checkActiveTrainingOnNode(ctx, node.ID); trainErr != nil {
+			return trainErr
+		}
 	}
 	nowISO := s.nowISO()
 	if err := db.RunWithRetry(ctx, 5, func() error {
@@ -721,7 +840,8 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, node.ID, "节点本地记录已被强制移除", nowISO); err != nil {
 				return err
 			}
-			if node.SourceType == "colab" && node.AccountID != nil && strings.TrimSpace(*node.AccountID) != "" {
+			// 仅实机模式重算共享账号表的实时燃烧率，防止演练模式强制移除云卡覆写实机燃烧率（P0-01 双重保险）。
+			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) && node.AccountID != nil && strings.TrimSpace(*node.AccountID) != "" {
 				if err := RecalculateAccountBurnRateInTx(ctx, tx, strings.TrimSpace(*node.AccountID), node.Mode, nowISO); err != nil {
 					return err
 				}
@@ -747,6 +867,7 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 		return err
 	}
 	s.invalidateNodeTunnel(node.ID)
+	s.notifyNodeDeleted(ctx, node)
 	if force {
 		s.publishPoolEvent(ctx, map[string]any{"node_id": node.ID, "status": "stopped", "removed": true, "forced": true})
 	}

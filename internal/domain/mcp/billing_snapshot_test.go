@@ -68,7 +68,7 @@ func TestMCPBillingSnapshotAndRunway(t *testing.T) {
 	exec(`INSERT INTO cu_batches(id,account_id,granted_cu,remaining_cu,granted_at,expires_at,note)
         VALUES('batch','compute',20,20,'','2099-01-01T00:00:00Z','')`)
 	exec(`INSERT INTO pool_nodes(id,name,source_type,gpu_type,status,mode,cu_per_hour,last_heartbeat_at,created_at,updated_at)
-        VALUES('gpu','演练卡','colab','T4','orphan','simulation',2,'','','')`)
+        VALUES('gpu','实机卡','colab','T4','orphan','live',2,'','','')`)
 
 	settled := false
 	reader := sql.OpenDB(billingConnector{base: store.Reader().Driver(), path: store.DSN, settle: func() error {
@@ -83,7 +83,7 @@ func TestMCPBillingSnapshotAndRunway(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `UPDATE cu_batches SET remaining_cu=15 WHERE id='batch';
             UPDATE accounts SET cu_balance=15 WHERE id='compute';
             INSERT INTO ledger_records(id,account_id,gpu_type,cu_consumed,mode,created_at)
-            VALUES('settlement','compute','T4',5,'simulation',CURRENT_TIMESTAMP)`); err != nil {
+            VALUES('settlement','compute','T4',5,'live',CURRENT_TIMESTAMP)`); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
@@ -94,7 +94,7 @@ func TestMCPBillingSnapshotAndRunway(t *testing.T) {
 	}})
 	defer reader.Close()
 	reader.SetMaxOpenConns(1)
-	svc := NewService(&db.Store{SQL: store.SQL, ReadSQL: reader, Dialect: store.Dialect}, WithDefaultMode(core.ModeSimulation))
+	svc := NewService(&db.Store{SQL: store.SQL, ReadSQL: reader, Dialect: store.Dialect}, WithDefaultMode(core.ModeLive))
 	check := func(spent, balance, rate float64, runway any) {
 		t.Helper()
 		body, _ := svc.HandleJSONRPC(WithReadOnlyScope(ctx, true), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_billing_summary","arguments":{"days":7}}}`))
@@ -124,6 +124,23 @@ func TestMCPBillingSnapshotAndRunway(t *testing.T) {
 	check(5, 0.0001, 300, 0.0001)
 	exec("UPDATE pool_nodes SET status='stopped'")
 	check(5, 0.0001, 0, nil)
+
+	// 演练模式不混用真实账号余额折算虚拟续航，estimated_runway_hours 必须为 nil。
+	exec(`INSERT INTO pool_nodes(id,name,source_type,gpu_type,status,mode,cu_per_hour,last_heartbeat_at,created_at,updated_at)
+        VALUES('gpu-sim','演练卡','colab','T4','running','simulation',12.35,'','','')`)
+	simSvc := NewService(store, WithDefaultMode(core.ModeSimulation))
+	simBody, _ := simSvc.HandleJSONRPC(WithReadOnlyScope(ctx, true), []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_billing_summary","arguments":{"days":7}}}`))
+	var simReply struct {
+		Result struct {
+			Data map[string]any `json:"structuredContent"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(simBody, &simReply); err != nil || simReply.Result.Data == nil {
+		t.Fatalf("演练模式账单读取失败：%s", simBody)
+	}
+	if simReply.Result.Data["estimated_runway_hours"] != nil {
+		t.Fatalf("演练模式账单摘要不应折算虚拟续航，实际 %v", simReply.Result.Data["estimated_runway_hours"])
+	}
 }
 
 func TestAuditPoolSnapshot(t *testing.T) {

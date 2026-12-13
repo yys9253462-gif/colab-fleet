@@ -57,4 +57,17 @@ with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
     assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert db.execute("SELECT status FROM racer_tasks").fetchone() == ("failed",)
 PY
-echo '通过：三种在途抢卡、三种在途训练均拦截升级，终态允许备份并通过完整性校验。'
+# 核验 python3 -I 隔离模式忽略恶意 PYTHONPATH，且打开前拒绝数据库及备份目标为符号链接。
+mkdir -p "$work/poison"
+printf 'raise RuntimeError("poisoned sqlite3 imported")\n' >"$work/poison/sqlite3.py"
+PYTHONPATH="$work/poison" check_database
+mv "$data/nexus_v2.db" "$data/real.db"
+ln -s "$data/real.db" "$data/nexus_v2.db"
+if check_database >"$work/result" 2>&1; then echo '门禁未拦截符号链接数据库路径'; exit 1; fi
+grep -q '符号链接' "$work/result"
+rm -f "$data/nexus_v2.db"
+mv "$data/real.db" "$data/nexus_v2.db"
+ln -s "$work/backup.db" "$work/backup-link.db"
+if check_database "$work/backup-link.db" >"$work/result" 2>&1; then echo '门禁未拦截符号链接备份路径'; exit 1; fi
+grep -q '符号链接' "$work/result"
+echo '通过：三种在途抢卡、三种在途训练、部署任务与符号链接均拦截升级，隔离模式下终态允许备份并通过完整性校验。'

@@ -190,6 +190,8 @@ ip_validation_invalid() {
     ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 0.0.0.0:18080 </dev/null >output 2>&1 &&
     ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 8.8.8.8:18080 </dev/null >output 2>&1 &&
     ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 127.0.0.1:80 </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 127.0.0.08:18080 </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation relay --ip-relay-listen 127.0.0.010:18080 </dev/null >output 2>&1 &&
     ! "${cmd[@]}" --ip-validation caddy --ip-relay-listen 127.0.0.1:18080 </dev/null >output 2>&1 &&
     ! bash ./menu.sh --dry-run --install --ip-validation auto </dev/null >output 2>&1
 }
@@ -205,7 +207,9 @@ ip_validation_existing() (
   bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output &&
     grep -q '验证方式：网站目录 /var/www/example' output || exit 1
   printf 'relay\n172.18.0.1:18080\n' >config/ip-validation
-  plan $'9\n\n\n' && grep -q '验证方式：反代转发协作（临时监听 172.18.0.1:18080' output || exit 1
+  plan $'9\n\n\n\n' && grep -q '验证方式：反代转发协作（临时监听 172.18.0.1:18080' output &&
+    grep -Fq 'http://8.8.8.8 {' output && grep -Fq 'server_name 8.8.8.8;' output &&
+    ! grep -Fq '你的公网IP' output && grep -Fq '配置完宿主机/容器反代后按回车开始预检' output || exit 1
   bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output &&
     grep -q '验证方式：反代转发协作（临时监听 172.18.0.1:18080' output || exit 1
   echo 'invalid' >config/ip-validation
@@ -213,6 +217,71 @@ ip_validation_existing() (
   plan $'9\n1\n' && grep -q '验证方式：自动' output || exit 1
   rm -f config/ip-validation
   plan $'9\n\n' && grep -q '验证方式：自动' output
+)
+ip_relay_menu_guide_and_pause() {
+  # 菜单 9 选 [6] 须先加载已保存公网 IP（不退化为占位符），打印配置指引后暂停等待确认，输 0 取消。
+  plan $'9\ny\n6\n127.0.0.1:18080\n0\n' &&
+    grep -Fq 'http://8.8.8.8 {' output && grep -Fq 'server_name 8.8.8.8;' output &&
+    ! grep -Fq '你的公网IP' output &&
+    grep -Fq '配置完宿主机/容器反代后按回车开始预检' output &&
+    grep -Fq '已取消，原设置不变' output &&
+    ! grep -q '操作 ip-certificate' output &&
+    plan $'9\ny\n6\n172.18.0.1:18080\n\n' &&
+    grep -Fq 'http://8.8.8.8 {' output && grep -Fq 'server_name 8.8.8.8;' output &&
+    grep -Fq '配置完宿主机/容器反代后按回车开始预检' output &&
+    grep -q '操作 ip-certificate' output &&
+    grep -q '验证方式：反代转发协作（临时监听 172.18.0.1:18080' output
+}
+ip_relay_suggest_exact_public_ip() (
+  # 使用真实 Unix 套接字与离线假 docker，验证精确公网 IP 映射容器命中网桥网关且点号/边界不误匹配。
+  mkdir -p "$work/docker-bin"
+  python3 - "$work/docker.sock" <<'PY'
+import os, socket, sys
+p = sys.argv[1]
+if os.path.exists(p):
+    os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+PY
+  cat >"$work/docker-bin/docker" <<'FAKE'
+#!/bin/bash
+if [[ $1 == ps ]]; then
+  cat "$work/docker-ps.out"
+elif [[ $1 == inspect ]]; then
+  cid=${@: -1}
+  case "$cid" in
+    cid_wrong_prefix) echo '172.19.0.1';;
+    cid_wrong_dot) echo '172.20.0.1';;
+    cid_exact) echo '172.22.0.1';;
+    cid_comma) echo '172.23.0.1';;
+  esac
+fi
+FAKE
+  chmod 700 "$work/docker-bin/docker"
+  export work
+  export PATH="$work/docker-bin:/usr/bin:/bin"
+  export docker_sock="$work/docker.sock"
+  cat >"$work/docker-ps.out" <<'EOF'
+cid_wrong_prefix 18.8.8.8:80->80/tcp
+cid_wrong_dot 8x8x8x8:80->80/tcp
+cid_exact 8.8.8.8:80->80/tcp
+EOF
+  plan $'9\ny\n6\n\n\n' &&
+    grep -q '验证方式：反代转发协作（临时监听 172.22.0.1:18080' output &&
+    grep -Fq 'http://8.8.8.8 {' output || exit 1
+  cat >"$work/docker-ps.out" <<'EOF'
+cid_wrong_prefix 18.8.8.8:80->80/tcp
+cid_wrong_dot 8x8x8x8:80->80/tcp
+cid_comma 0.0.0.0:443->443/tcp, 8.8.8.8:80->80/tcp
+EOF
+  plan $'9\ny\n6\n\n\n' &&
+    grep -q '验证方式：反代转发协作（临时监听 172.23.0.1:18080' output || exit 1
+  cat >"$work/docker-ps.out" <<'EOF'
+cid_wrong_prefix 18.8.8.8:80->80/tcp
+cid_wrong_dot 8x8x8x8:80->80/tcp
+EOF
+  plan $'9\ny\n6\n\n\n' &&
+    grep -q '验证方式：反代转发协作（临时监听 127.0.0.1:18080' output
 )
 check readme_entry
 require_root_before_config() {
@@ -246,6 +315,8 @@ check ip_auto_both_busy
 check ip_validation_cli
 check ip_validation_invalid
 check ip_validation_existing
+check ip_relay_menu_guide_and_pause
+check ip_relay_suggest_exact_public_ip
 
 # 使用原菜单、操作分派、域名绑定函数，隔离 systemd、证书服务及管理员设置。
 mkdir -p test

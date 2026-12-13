@@ -249,10 +249,12 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelSave()
 
+	var disabledIDs []string
 	err = db.RunWithRetry(saveCtx, 5, func() error {
 		// 每次 SQLite 锁冲突重试前必须重置累计计数与结果切片，彻底根治重试翻倍统计（BUG-V2-13）。
 		healthy, failed = 0, 0
 		items = items[:0]
+		disabledIDs = disabledIDs[:0]
 
 		tx, err := s.store.SQL.BeginTx(saveCtx, nil)
 		if err != nil {
@@ -283,12 +285,16 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 				errVal = oc.sanitizedErrMsg
 			}
 			if oc.disableNode {
-				if _, err := tx.ExecContext(saveCtx, `
+				res, err := tx.ExecContext(saveCtx, `
 					UPDATE proxy_nodes
 					SET enabled = 0, latency_ms = ?, last_test_ok = 0, last_tested_at = ?, last_error = ?, updated_at = ?
 					WHERE id = ? AND config_encrypted = ?
-				`, latVal, testedAt, errVal, testedAt, oc.item.NodeID, oc.cfgEnc); err != nil {
+				`, latVal, testedAt, errVal, testedAt, oc.item.NodeID, oc.cfgEnc)
+				if err != nil {
 					return err
+				}
+				if aff, affErr := res.RowsAffected(); affErr == nil && aff > 0 {
+					disabledIDs = append(disabledIDs, oc.item.NodeID)
 				}
 			} else {
 				if _, err := tx.ExecContext(saveCtx, `
@@ -304,6 +310,9 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 	})
 	if err != nil {
 		return nil, fmt.Errorf("写回代理节点测活结果失败: %w", err)
+	}
+	if len(disabledIDs) > 0 {
+		s.closeLiveDialers(disabledIDs...)
 	}
 
 	s.writeAudit(saveCtx, actor, "proxies.nodes_tested", "proxy_pool",

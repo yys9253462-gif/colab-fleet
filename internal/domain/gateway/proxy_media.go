@@ -247,55 +247,78 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 「我的音色」：voice 是已保存的克隆音色名时，只路由到支持克隆的内置模型，并把参考录音随请求下发。
-	reqVoice, _ := payload["voice"].(string)
-	// 只取首选部署的默认音色用于查库，不把未知自定义名称当作厂商预设下发。
-	if len(targets) > 0 && targets[0].Tuning != nil {
-		tune := targets[0].Tuning
-		if tune.OverrideClient || strings.TrimSpace(reqVoice) == "" || strings.EqualFold(reqVoice, "default") {
-			if name := strings.TrimSpace(tune.Voice); name != "" {
-				reqVoice = name
-			}
-		}
+	// 「我的音色」：按每个候选部署自身的热调默认音色独立查库并校验兼容性，故障切换至备用节点时不再错用首节点默认音色。
+	clientVoice, _ := payload["voice"].(string)
+	type preparedSpeechTarget struct {
+		target     RouteTarget
+		cloneVoice *resolvedVoice
+		payload    map[string]any
 	}
-	cloneVoice, vErr := s.lookupVoice(r.Context(), reqVoice)
-	if vErr != nil {
-		writeOpenAIError(w, http.StatusInternalServerError, "读取音色失败", "server_error", "voice_lookup_failed")
-		return
-	}
-	if cloneVoice != nil {
-		isLora := cloneVoice.kind == "lora"
-		cloneable := targets[:0]
-		for _, t := range targets {
-			ctrl := catalog.BuiltinAudioControls(t.ModelName)
-			if t.builtinAudio && ((isLora && ctrl.TrainFamily != "" && ctrl.TrainFamily == cloneVoice.trainModel) || (!isLora && ctrl.Clone)) {
-				cloneable = append(cloneable, t)
-			}
+	voiceLookupCache := make(map[string]*resolvedVoice)
+	lookupTargetVoice := func(name string) (*resolvedVoice, error) {
+		keyName := strings.ToLower(strings.TrimSpace(name))
+		if keyName == "" {
+			return nil, nil
 		}
-		if len(cloneable) == 0 {
-			msg := fmt.Sprintf("模型 %s 不支持克隆音色「%s」，请改用 VoxCPM2、OmniVoice 或 Chatterbox 部署", modelName, cloneVoice.name)
-			if isLora {
-				msg = fmt.Sprintf("「%s」是用 %s 训练的音色，只能用 %s 合成，当前模型是 %s", cloneVoice.name, catalog.TrainModelLabel(cloneVoice.trainModel), catalog.TrainModelLabel(cloneVoice.trainModel), modelName)
-			}
-			s.LogRequest(r.Context(), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: msg})
-			writeOpenAIError(w, http.StatusUnprocessableEntity, msg, "invalid_request_error", "voice_clone_unsupported")
-			return
+		if cached, ok := voiceLookupCache[keyName]; ok {
+			return cached, nil
 		}
-		targets = cloneable
-		payload = cloneShallowMap(payload)
-		delete(payload, "voice") // 克隆时由参考录音决定声音，按默认音色通过参数校验
+		v, vErr := s.lookupVoice(r.Context(), name)
+		if vErr != nil {
+			return nil, vErr
+		}
+		voiceLookupCache[keyName] = v
+		return v, nil
 	}
 
-	targets, err = compatibleSpeechTargets(targets, payload)
-	if err != nil {
+	prepared := make([]preparedSpeechTarget, 0, len(targets))
+	var cloneUnsupportedMsg string
+	var paramUnsupportedErr error
+	for _, t := range targets {
+		effVoice := effectiveTargetVoice(clientVoice, t.Tuning)
+		cloneVoice, vErr := lookupTargetVoice(effVoice)
+		if vErr != nil {
+			writeOpenAIError(w, http.StatusInternalServerError, "读取音色失败", "server_error", "voice_lookup_failed")
+			return
+		}
+		checkPayload := payload
+		if cloneVoice != nil {
+			supported, msg := targetSupportsCustomVoice(t, cloneVoice, modelName)
+			if !supported {
+				cloneUnsupportedMsg = msg
+				continue
+			}
+			checkPayload = cloneShallowMap(payload)
+			delete(checkPayload, "voice") // 克隆或训练音色由参考录音/权重决定声音，按默认音色通过参数校验
+		}
+		if vErr := validateSpeechTarget(t, checkPayload); vErr != nil {
+			paramUnsupportedErr = vErr
+			continue
+		}
+		prepared = append(prepared, preparedSpeechTarget{
+			target:     t,
+			cloneVoice: cloneVoice,
+			payload:    checkPayload,
+		})
+	}
+	if len(prepared) == 0 {
+		if cloneUnsupportedMsg != "" {
+			s.LogRequest(r.Context(), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
+				RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: cloneUnsupportedMsg})
+			writeOpenAIError(w, http.StatusUnprocessableEntity, cloneUnsupportedMsg, "invalid_request_error", "voice_clone_unsupported")
+			return
+		}
+		errMsg := "音频合成请求包含当前模型不支持的参数"
+		if paramUnsupportedErr != nil {
+			errMsg = paramUnsupportedErr.Error()
+		}
 		s.LogRequest(r.Context(), GatewayRequestLog{Protocol: "openai-audio", Model: modelName, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error()})
-		writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "unsupported_audio_parameter")
+			RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg})
+		writeOpenAIError(w, http.StatusUnprocessableEntity, errMsg, "invalid_request_error", "unsupported_audio_parameter")
 		return
 	}
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
-		target := targets[0]
+		target := prepared[0].target
 		if f, _ := payload["response_format"].(string); f != "" && !strings.EqualFold(f, "wav") {
 			writeOpenAIError(w, http.StatusUnprocessableEntity, "演练音频仅提供 WAV，请使用 response_format=wav", "invalid_request_error", "unsupported_audio_format")
 			return
@@ -313,15 +336,17 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
+	maxAttempts := min(len(prepared), max(1, cfg.MaxRetries+1))
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "audio")
 
 	var lastErr error
 	var lastNodeID string
 	for i := 0; i < maxAttempts; i++ {
-		target := targets[i]
+		cand := prepared[i]
+		target := cand.target
+		cloneVoice := cand.cloneVoice
 		lastNodeID = target.NodeID
-		forward := cloneShallowMap(payload)
+		forward := cloneShallowMap(cand.payload)
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
 		}
@@ -396,6 +421,33 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
+}
+
+// effectiveTargetVoice 按单个候选部署的热调规则计算实际生效的音色名，避免多节点故障切换时把主节点默认音色误带给备用节点。
+func effectiveTargetVoice(clientVoice string, tune *RuntimeTuning) string {
+	voice := strings.TrimSpace(clientVoice)
+	if tune != nil && (tune.OverrideClient || voice == "" || strings.EqualFold(voice, "default")) {
+		if def := strings.TrimSpace(tune.Voice); def != "" {
+			return def
+		}
+	}
+	return voice
+}
+
+// targetSupportsCustomVoice 判断目标部署是否支持指定的克隆或训练自定义音色。
+func targetSupportsCustomVoice(t RouteTarget, v *resolvedVoice, modelName string) (bool, string) {
+	if v == nil {
+		return true, ""
+	}
+	isLora := v.kind == "lora"
+	ctrl := catalog.BuiltinAudioControls(t.ModelName)
+	if t.builtinAudio && ((isLora && ctrl.TrainFamily != "" && ctrl.TrainFamily == v.trainModel) || (!isLora && ctrl.Clone)) {
+		return true, ""
+	}
+	if isLora {
+		return false, fmt.Sprintf("「%s」是用 %s 训练的音色，只能用 %s 合成，当前模型是 %s", v.name, catalog.TrainModelLabel(v.trainModel), catalog.TrainModelLabel(v.trainModel), modelName)
+	}
+	return false, fmt.Sprintf("模型 %s 不支持克隆音色「%s」，请改用 VoxCPM2、OmniVoice 或 Chatterbox 部署", modelName, v.name)
 }
 
 func (s *Service) postJSONToTarget(

@@ -8,6 +8,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -106,14 +107,18 @@ func UTCDayWindow(now time.Time, days int) (time.Time, time.Time) {
 }
 
 func (s *Service) resolveMode(ctx context.Context, requested string) string {
+	return s.resolveModeWithReader(ctx, s.store.Reader(), requested)
+}
+
+func (s *Service) resolveModeWithReader(ctx context.Context, reader ledgerReader, requested string) string {
 	clean := strings.ToLower(strings.TrimSpace(requested))
 	if clean == string(core.ModeLive) || clean == string(core.ModeSimulation) {
 		return clean
 	}
-	return string(core.ResolveRuntimeMode(ctx, s.store.Reader(), s.settings.Mode))
+	return string(core.ResolveRuntimeMode(ctx, reader, s.settings.Mode))
 }
 
-// GetSummary 聚合指定口径（默认当前模式）的今日已耗、近 N 天连续每日曲线（默认 30 天）、总消耗与双口径对照。
+// GetSummary 在同一只读快照事务中聚合指定口径（默认当前模式）的今日已耗、近 N 天连续每日曲线、总消耗与双口径对照。
 func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (LedgerSummaryOut, error) {
 	if days <= 0 {
 		days = 30
@@ -121,7 +126,13 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	if days > 90 {
 		days = 90
 	}
-	mode := s.resolveMode(ctx, modeParam)
+	tx, err := s.beginReadSnapshot(ctx)
+	if err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("开启账单汇总只读快照失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	mode := s.resolveModeWithReader(ctx, tx, modeParam)
 	now := s.nowUTC()
 	todayPrefix := now.Format("2006-01-02")
 	startDay, endDay := UTCDayWindow(now, days)
@@ -137,10 +148,9 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	}
 
 	// 1. 严格分口径统计 live 与 simulation 各自历史总消耗（排除手动余额校准调节项，绝不混算）。
-	reader := s.store.Reader()
-	err := querySummaryRows(
+	err = querySummaryRows(
 		ctx,
-		reader,
+		tx,
 		`SELECT mode, COALESCE(SUM(cu_consumed), 0.0) FROM ledger_records WHERE balance_adjustment_cu = 0 GROUP BY mode`,
 		func(rows *sql.Rows) error {
 			var m string
@@ -167,17 +177,17 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		out.TotalConsumedCU = out.LiveTotalCU
 	}
 
-	// 2. 统计今日已耗与近 N 天每日消耗（连续自然日空日自动补零）。
+	// 2. 统计今日已耗与近 N 天每日消耗（统一 UTC 排序键窗口，连续自然日空日自动补零）。
 	dayMap := make(map[string]DailyCurvePoint, days)
 	err = querySummaryRows(
 		ctx,
-		reader,
-		`SELECT substr(created_at, 1, 10) AS day_key,
+		tx,
+		`SELECT substr(`+utcTimelineKeySQL+`, 1, 10) AS day_key,
 		        COALESCE(SUM(cu_consumed), 0.0),
 		        COALESCE(SUM(duration_minutes), 0.0),
 		        COUNT(1)
 		 FROM ledger_records
-		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0
+		 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
 		 GROUP BY day_key
 		 ORDER BY day_key ASC`,
 		func(rows *sql.Rows) error {
@@ -208,23 +218,24 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		}
 	}
 
-	// 3. 按账号与按显卡分布（近 N 天窗口，按当前口径隔离）。
+	// 3. 按账号分布（近 N 天窗口，统一 UTC 排序键表达式与当前口径隔离）。
+	hTimelineKey := utcTimelineKeyForColumn("h.created_at")
 	err = querySummaryRows(
 		ctx,
-		reader,
+		tx,
 		`WITH spend AS (
 			SELECT COALESCE(account_id, '') AS account_key,
 			       CASE WHEN COALESCE(account_id, '') = '' THEN COALESCE(account_alias, '') ELSE '' END AS legacy_alias,
 			       SUM(cu_consumed) AS consumed, COUNT(*) AS entries
 			FROM ledger_records
-			WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0
+			WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
 			GROUP BY account_key, legacy_alias
 		)
 		SELECT s.account_key,
 		       CASE WHEN s.account_key = '' THEN s.legacy_alias ELSE COALESCE(NULLIF(a.alias, ''),
 		           (SELECT h.account_alias FROM ledger_records h
-		            WHERE h.account_id = s.account_key AND h.mode = ? AND h.created_at < ? AND h.account_alias <> ''
-		            ORDER BY `+utcTimelineOrderSQL+` LIMIT 1), '') END,
+		            WHERE h.account_id = s.account_key AND h.mode = ? AND (`+hTimelineKey+`) < ? AND h.account_alias <> ''
+		            ORDER BY (`+hTimelineKey+`) DESC, h.id DESC LIMIT 1), '') END,
 		       s.consumed, s.entries
 		FROM spend s LEFT JOIN accounts a ON a.id = s.account_key
 		ORDER BY s.consumed DESC, s.account_key, s.legacy_alias`,
@@ -242,31 +253,98 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		return LedgerSummaryOut{}, fmt.Errorf("查询账号消耗分布失败: %w", err)
 	}
 
+	// 4. 按显卡分布：将无显卡标识的「停机估算冲回」优先归并回同账号近期估算显卡，无法归并或仍为空卡型负值时予以过滤，避免空卡型负数污染。
+	gpuMap := make(map[string]*GPUSpendStat)
 	err = querySummaryRows(
 		ctx,
-		reader,
+		tx,
 		`SELECT gpu_type, COALESCE(SUM(cu_consumed), 0.0), COALESCE(SUM(duration_minutes), 0.0), COUNT(1)
 		 FROM ledger_records
-		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0
-		 GROUP BY gpu_type
-		 ORDER BY SUM(cu_consumed) DESC`,
+		 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
+		   AND NOT (gpu_type = '' AND (note LIKE ? OR cu_consumed < 0))
+		 GROUP BY gpu_type`,
 		func(rows *sql.Rows) error {
 			var st GPUSpendStat
 			if err := rows.Scan(&st.GPUType, &st.ConsumedCU, &st.DurationMinutes, &st.RecordsCount); err != nil {
 				return err
 			}
-			st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
-			st.DurationMinutes = RoundFloat(st.DurationMinutes, 2)
-			out.ByGPU = append(out.ByGPU, st)
+			cp := st
+			gpuMap[st.GPUType] = &cp
 			return nil
-		}, mode, startDate, endDate,
+		}, mode, startDate, endDate, liveSettlementOffsetNotePrefix+"%",
 	)
 	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
 	}
 
-	// 4. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源）。
-	balances, err := ReadAccountBalances(ctx, reader, now, "")
+	oTimelineKey := utcTimelineKeyForColumn("o.created_at")
+	eTimelineKey := utcTimelineKeyForColumn("e.created_at")
+	err = querySummaryRows(
+		ctx,
+		tx,
+		`SELECT o.cu_consumed, o.duration_minutes,
+		        COALESCE((
+		            SELECT e.gpu_type
+		            FROM ledger_records e
+		            WHERE e.account_id = o.account_id
+		              AND e.mode = o.mode
+		              AND e.gpu_type <> ''
+		              AND e.note LIKE ?
+		              AND (`+eTimelineKey+`) <= (`+oTimelineKey+`)
+		            ORDER BY (`+eTimelineKey+`) DESC, e.id DESC
+		            LIMIT 1
+		        ), '')
+		 FROM ledger_records o
+		 WHERE o.mode = ? AND (`+oTimelineKey+`) >= ? AND (`+oTimelineKey+`) < ?
+		   AND o.balance_adjustment_cu = 0
+		   AND o.gpu_type = ''
+		   AND o.note LIKE ?
+		   AND o.cu_consumed < 0`,
+		func(rows *sql.Rows) error {
+			var (
+				cuDelta    float64
+				durDelta   float64
+				matchedGPU string
+			)
+			if err := rows.Scan(&cuDelta, &durDelta, &matchedGPU); err != nil {
+				return err
+			}
+			if matchedGPU == "" {
+				return nil
+			}
+			if target, ok := gpuMap[matchedGPU]; ok {
+				target.ConsumedCU += cuDelta
+				target.DurationMinutes += durDelta
+				target.RecordsCount++
+			}
+			return nil
+		}, liveSettlementNotePrefix+"%", mode, startDate, endDate, liveSettlementOffsetNotePrefix+"%",
+	)
+	if err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
+	}
+
+	for _, st := range gpuMap {
+		st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
+		st.DurationMinutes = RoundFloat(st.DurationMinutes, 2)
+		if st.ConsumedCU <= 0 && (st.GPUType == "" || st.ConsumedCU < 0) {
+			continue
+		}
+		if st.ConsumedCU <= 0 {
+			// 被同窗口停机估算冲回完全抵消的卡型不再残留零值条目。
+			continue
+		}
+		out.ByGPU = append(out.ByGPU, *st)
+	}
+	sort.Slice(out.ByGPU, func(i, j int) bool {
+		if out.ByGPU[i].ConsumedCU != out.ByGPU[j].ConsumedCU {
+			return out.ByGPU[i].ConsumedCU > out.ByGPU[j].ConsumedCU
+		}
+		return out.ByGPU[i].GPUType < out.ByGPU[j].GPUType
+	})
+
+	// 5. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源）。
+	balances, err := ReadAccountBalances(ctx, tx, now, "")
 	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询全池有效算力余额失败: %w", err)
 	}
@@ -276,8 +354,9 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	out.TotalCURemaining = out.TotalCUBalance
 	out.DispatchableCURemaining = RoundFloat(dispatchableCU, 4)
 
+	// 6. 查询当前口径活跃计费显卡燃速；仅真实云端口径使用真实账号余额折算预计续航，演练模式绝不混用真实账号余额。
 	var rawBurnRate float64
-	if err := reader.QueryRowContext(
+	if err := tx.QueryRowContext(
 		ctx,
 		`SELECT COALESCE(SUM(cu_per_hour), 0.0)
 		 FROM pool_nodes
@@ -286,12 +365,17 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	).Scan(&rawBurnRate); err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询当前活跃显卡燃速失败: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return LedgerSummaryOut{}, fmt.Errorf("提交账单汇总只读快照失败: %w", err)
+	}
 	out.ActiveBurnRatePerHour = RoundFloat(rawBurnRate, 4)
-	out.EstimatedRunwayHours = EstimateRunwayHours(dispatchableCU, rawBurnRate)
+	if mode == string(core.ModeLive) {
+		out.EstimatedRunwayHours = EstimateRunwayHours(dispatchableCU, rawBurnRate)
+	}
 	return out, nil
 }
 
-func querySummaryRows(ctx context.Context, reader *sql.DB, query string, visit func(*sql.Rows) error, args ...any) error {
+func querySummaryRows(ctx context.Context, reader ledgerReader, query string, visit func(*sql.Rows) error, args ...any) error {
 	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
@@ -510,6 +594,10 @@ func sanitizeCSVCell(v string) string {
 const (
 	// liveBalanceSyncNotePrefix 与 pool.LiveBalanceSyncLedgerNotePrefix 保持一致（避免 ledger 反向依赖 pool）。
 	liveBalanceSyncNotePrefix = "谷歌官方账单余额同步实扣"
+	// liveSettlementNotePrefix 与 accounts 停机估算流水备注前缀保持一致，用于 72 小时结算窗清理保护与显卡归并。
+	liveSettlementNotePrefix = "节点停机估算"
+	// liveSettlementOffsetNotePrefix 与 accounts 停机估算冲回流水备注前缀保持一致，用于 72 小时结算窗清理保护与显卡归并。
+	liveSettlementOffsetNotePrefix = "停机估算冲回"
 	// settlementDedupWindow 与 pool 停机结算的最长回看窗口一致。
 	settlementDedupWindow = 72 * time.Hour
 )
@@ -519,15 +607,16 @@ func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam
 	if olderThanDays < 0 || olderThanDays > 3650 {
 		return 0, fmt.Errorf("%w: 保留天数必须在 0 至 3650 天之间", ErrInvalidLedgerInput)
 	}
-	cutoff := s.nowUTC().AddDate(0, 0, -olderThanDays).Format("2006-01-02T15:04:05Z")
+	now := s.nowUTC()
+	cutoffKey := formatUTCTimelineKey(now.AddDate(0, 0, -olderThanDays))
 	cleanMode := strings.ToLower(strings.TrimSpace(modeParam))
 	if cleanMode != "" && cleanMode != string(core.ModeLive) && cleanMode != string(core.ModeSimulation) {
 		return 0, fmt.Errorf("%w: 运行口径仅允许 live、simulation 或留空", ErrInvalidLedgerInput)
 	}
 
-	// 停机结算依赖近 72 小时内的官方余额同步实扣流水与余额校准记录去重，清理时必须保留，否则停机会按全额估算重复扣费。
-	settleGuard := s.nowUTC().Add(-settlementDedupWindow).Format("2006-01-02T15:04:05Z")
-	const keepSettlementRefs = ` AND NOT (mode = 'live' AND created_at > ? AND (note LIKE ? OR balance_adjustment_cu <> 0))`
+	// 停机结算与冲回闭环依赖近 72 小时（含边界 >=）内的官方余额同步实扣、节点停机估算、停机估算冲回与余额校准流水，清理时必须完整保护。
+	settleGuardKey := formatUTCTimelineKey(now.Add(-settlementDedupWindow))
+	const keepSettlementRefs = ` AND NOT (mode = 'live' AND (` + utcTimelineKeySQL + `) >= ? AND (note LIKE ? OR note LIKE ? OR note LIKE ? OR balance_adjustment_cu <> 0))`
 	var deleted int64
 	err := db.RunWithRetry(ctx, 5, func() error {
 		var (
@@ -535,11 +624,13 @@ func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam
 			e   error
 		)
 		if cleanMode != "" {
-			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE mode = ? AND created_at <= ?`+keepSettlementRefs,
-				cleanMode, cutoff, settleGuard, liveBalanceSyncNotePrefix+"%")
+			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE mode = ? AND (`+utcTimelineKeySQL+`) <= ?`+keepSettlementRefs,
+				cleanMode, cutoffKey, settleGuardKey,
+				liveBalanceSyncNotePrefix+"%", liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%")
 		} else {
-			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE created_at <= ?`+keepSettlementRefs,
-				cutoff, settleGuard, liveBalanceSyncNotePrefix+"%")
+			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE (`+utcTimelineKeySQL+`) <= ?`+keepSettlementRefs,
+				cutoffKey, settleGuardKey,
+				liveBalanceSyncNotePrefix+"%", liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%")
 		}
 		if e != nil {
 			return e

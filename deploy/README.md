@@ -204,4 +204,6 @@ python -I -B scripts/verify-release.py ./download --version v2.2.12 --compare ./
 
 运行 `python -I -B scripts/test-verify-release.py` 可用合成附件和临时数据库复测校验与回滚流程，测试不会启动发行程序。
 
-多实例模式下，控制面和后台任务机共用 `nexus_data` 挂载到 `/app/data`。首次从未挂载卷的旧版升级时，先备份原容器对应目录，在恢复到持久卷并确认文件权限前保留旧容器。已有数据库请沿用实际口令，新配置不会重置数据库。缓存设为 256 MB 上限，内存不足时拒绝新增写入，不会为腾空间提前淘汰分布式锁。
+多实例模式下，控制面（`control`）和后台任务机（`worker`）共用 `nexus_data` 挂载到 `/app/data`，并保持一致的 Google OAuth 与官方 CLI 环境变量配置。首次从未挂载卷的旧版升级时，先备份原容器对应目录，在恢复到持久卷并确认文件权限前保留旧容器。已有数据库请沿用实际口令，新配置不会重置数据库。缓存设为 256 MB 上限，内存不足时拒绝新增写入，不会为腾空间提前淘汰分布式锁。
+
+若在宿主机部署外层反向代理（如 Nginx 或 Caddy）转发至 `gateway-proxy` 的映射端口（默认 `127.0.0.1:18766`），容器内看到的对端地址是 Docker 网桥宿主机网关（例如 `172.18.0.1`），而非 `127.0.0.1`。由于 [gateway.Caddyfile](gateway.Caddyfile) 默认仅将 `127.0.0.1/32` 设为可信代理并启用 `trusted_proxies_strict`，未配置 `NEXUS_FRONT_PROXY` 时外层反代透传的 `X-Forwarded-For` 会被丢弃，后端 `gateway` 剥离内网地址后全网客户端来源 IP 将塌缩为容器内网地址，导致误限流和审计失真。请先运行 `docker network inspect <Compose网络名>` 查看 `IPAM.Config[].Gateway`，再将 `NEXUS_FRONT_PROXY` 设为该网桥宿主机网关的精确单地址（例如 `NEXUS_FRONT_PROXY=172.18.0.1/32`）；不要放宽为整个私网网段，防止同网桥其他容器伪造客户端来源头。

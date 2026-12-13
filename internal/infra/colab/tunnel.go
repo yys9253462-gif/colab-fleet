@@ -4,6 +4,8 @@ package colab
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -193,15 +195,17 @@ type nodeLockSlot struct {
 type SSHHostVerifier func(context.Context, string, string) error
 
 type TunnelManager struct {
-	VerifyHost              SSHHostVerifier
-	mu                      sync.Mutex
-	tunnels                 map[string]*nodeTunnel
-	nodeLocks               map[string]*nodeLockSlot
-	idleTTL                 time.Duration
-	reapInterval            time.Duration
-	allowLoopbackSSHForTest bool
-	stopCh                  chan struct{}
-	stopOnce                sync.Once
+	VerifyHost SSHHostVerifier
+	// PreferredHostKeyAlgorithm 可选：按规范化 host:port 查询历史已钉扎的公钥算法，握手时优先置顶该算法避免多密钥漂移。
+	PreferredHostKeyAlgorithm func(ctx context.Context, target string) string
+	mu                        sync.Mutex
+	tunnels                   map[string]*nodeTunnel
+	nodeLocks                 map[string]*nodeLockSlot
+	idleTTL                   time.Duration
+	reapInterval              time.Duration
+	allowLoopbackSSHForTest   bool
+	stopCh                    chan struct{}
+	stopOnce                  sync.Once
 }
 
 // SetAllowLoopbackSSHForTest 仅允许 go test 离线单元测试直连本机回环模拟 SSH 端口（生产进程中调用恒不生效）。
@@ -515,12 +519,28 @@ func (m *TunnelManager) getOrOpenLocked(ctx context.Context, opts TunnelConnectO
 }
 
 func tunnelTargetKey(opts TunnelConnectOptions) string {
+	user := strings.TrimSpace(opts.SSHUser)
+	if user == "" {
+		user = "root"
+	}
 	if opts.CLIProfile != nil {
-		return "profile-cli:" + opts.CLIProfile.home + "|" + opts.CLISessionName + "|" + opts.RuntimeID
+		proxyDigest := tunnelProxyDigest(opts.CLIProfile.currentDefaultProxy())
+		return "profile-cli:" + opts.CLIProfile.home + "|" + opts.CLISessionName + "|" + opts.RuntimeID + "|" + user + "|" + proxyDigest
 	}
 	proxyURL := strings.TrimRight(strings.TrimSpace(opts.ProxyURL), "/")
+	outboundDigest := tunnelProxyDigest(opts.OutboundProxyURL)
 	if opts.PublicV1Beta {
-		return "official-cli:" + opts.RuntimeID + "|" + proxyURL
+		return "official-cli:" + opts.RuntimeID + "|" + proxyURL + "|" + user + "|" + outboundDigest
 	}
-	return "colab:" + proxyURL
+	return "colab:" + proxyURL + "|" + user + "|" + outboundDigest
+}
+
+// tunnelProxyDigest 将出口代理地址做脱敏短摘要纳入隧道复用键，确保更换代理后立即触发重建且内存中不留明文代理账密。
+func tunnelProxyDigest(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(clean))
+	return hex.EncodeToString(sum[:8])
 }

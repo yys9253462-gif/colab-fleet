@@ -25,13 +25,18 @@ type keywordMatcher struct {
 }
 
 type codeMatcher struct {
-	meta RegionMeta
-	re   *regexp.Regexp
+	meta             RegionMeta
+	re               *regexp.Regexp
+	carrierAmbiguous bool // 与国内运营商缩写重名的短代码（如 CU=中国联通），已有明确地区归属时不反向否决
 }
 
 var (
 	// trafficUnitRE 剥离 "100 GB"、"50GB"、"1.5 TB"、"1000 Mbps" 等流量/带宽单位，杜绝误中英国代码 GB。
 	trafficUnitRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])\d+(?:\.\d+)?\s*(?:pb|tb|gb|mb|kb|tbps|gbps|mbps|kbps)(?:[^a-z]|$)`)
+
+	// carrierRouteRE 剥离 CN2/CN2GIA/CU9929/CMI/CMIN2 等常见运营商专线与回程标签，
+	// 防止无国旗海外优化节点被 CN/CU 受限区代码误杀；裸 CN2 要求后接非字母数字以防误剥 CN20 等中国大陆编号。
+	carrierRouteRE = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:(?:cn2\s*[-_ ]?\s*(?:gia|gt)|cu\s*[-_ ]?\s*(?:9929|4837|169|vip|ii|bgp)|cmin2|cm-in2|cmi|ctgnet|ctg|as9929|as4837|as4134|iepl|iplc)([^a-z]|$)|cn2([^a-z0-9]|$))`)
 
 	// fakeNodeKeywords 仅保留明确机场公告/流量/到期短语，避免泛英文词误杀真实业务节点。
 	fakeNodeKeywords = []string{
@@ -319,7 +324,11 @@ func init() {
 		for _, code := range d.codes {
 			// 代码边界兼容字母紧接数字编号（如 HK01 / US01 / JP02 / SG_03 / MO01 / SY01）
 			re := regexp.MustCompile(`(?i)(?:^|[^a-z])` + regexp.QuoteMeta(code) + `(?:\d+|[^a-z]|$)`)
-			codeMatchers = append(codeMatchers, codeMatcher{meta: meta, re: re})
+			codeMatchers = append(codeMatchers, codeMatcher{
+				meta:             meta,
+				re:               re,
+				carrierAmbiguous: d.code == "CU" && strings.EqualFold(code, "cu"),
+			})
 		}
 		for _, upperCode := range d.strictCaps {
 			// 高歧义英文词（BY/MY/GB/IT）：仅匹配全大写独立代码或紧跟数字编号（如 BY01/MY02/GB-01），
@@ -404,10 +413,13 @@ func DetectRegion(name string) RegionMeta {
 		}
 	}
 
-	// 3. 清洗流量/带宽单位后再执行国家与机场代码匹配（支持 HK01/US01/JP02/SG_03，屏蔽 100 GB / Powered by / My-Node）
-	cleaned := trafficUnitRE.ReplaceAllString(raw, " ")
+	// 3. 清洗流量/带宽单位与运营商专线后缀后再执行国家与机场代码匹配（支持 HK01/US01/JP02/SG_03，屏蔽 100 GB / CN2 / CU9929 / CMI 误命中）
+	cleaned := stripCarrierRouteTags(trafficUnitRE.ReplaceAllString(raw, " "))
 	for _, cm := range codeMatchers {
 		if !cm.re.MatchString(cleaned) {
+			continue
+		}
+		if cm.carrierAmbiguous && (preferred.Code != "" || cnFallback) {
 			continue
 		}
 		if !cm.meta.ColabRecommended {
@@ -425,6 +437,19 @@ func DetectRegion(name string) RegionMeta {
 		return regionMetaByKey["CN"]
 	}
 	return regionMetaByKey["UN"]
+}
+
+// stripCarrierRouteTags 迭代剥离节点名称中的运营商跨境专线后缀，并保留两侧分隔符以便相邻标签连续清洗。
+func stripCarrierRouteTags(raw string) string {
+	cur := raw
+	for i := 0; i < 4; i++ {
+		next := carrierRouteRE.ReplaceAllString(cur, "$1 $2$3")
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
 }
 
 // RegionMetaByCode 按国家/地区代码查询对应元数据，未知代码回退为其他地区。

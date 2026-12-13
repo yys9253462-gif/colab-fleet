@@ -2,14 +2,17 @@ package accounts
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
 // CLIProfileStatus 仅返回管理员指定的官方 CLI 环境的验证状态。
@@ -20,6 +23,88 @@ type CLIProfileStatus struct {
 
 var cliEmail = regexp.MustCompile(`(?im)^\s*email\s*:\s*[^\s@]+@[^\s@]+\s*$`)
 
+// isPrivateCLIProfileMode 核查官方命令行环境目录是否为真实目录且在类 Unix 系统上严格满足 0700 私有权限。
+func isPrivateCLIProfileMode(goos string, mode fs.FileMode) bool {
+	if mode&fs.ModeSymlink != 0 || !mode.IsDir() {
+		return false
+	}
+	return goos == "windows" || mode.Perm()&0077 == 0
+}
+
+// hasEnvControlChars 检查环境变量值是否包含非法控制字符，防止环境注入。
+func hasEnvControlChars(v string) bool {
+	for _, r := range v {
+		if r < 32 || r == 127 {
+			return true
+		}
+	}
+	return false
+}
+
+// buildCLIProfileVerifyEnv 构造隔离且安全的官方命令行核验环境变量：
+// 保留 Python 沙箱隔离，同时按需透传系统基础、自定义根证书以及受检出口代理配置。
+func buildCLIProfileVerifyEnv(profile, webADC, systemProxy string, lookupEnv func(string) (string, bool)) []string {
+	dataDir := filepath.Join(profile, ".local", "share")
+	env := []string{
+		"HOME=" + profile,
+		"USERPROFILE=" + profile,
+		"XDG_CONFIG_HOME=" + filepath.Join(profile, ".config"),
+		"XDG_DATA_HOME=" + dataDir,
+		"XDG_CACHE_HOME=" + filepath.Join(profile, ".cache"),
+		"LOCALAPPDATA=" + dataDir,
+		"APPDATA=" + dataDir,
+		"COLAB_CLI_NO_BROWSER=1",
+		"PYTHONUNBUFFERED=1",
+		"PYTHONUTF8=1",
+		"PYTHONNOUSERSITE=1",
+		"PYTHONSAFEPATH=1",
+		"NO_COLOR=1",
+		"PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring",
+	}
+	if webADC != "" {
+		env = append(env, "GOOGLE_APPLICATION_CREDENTIALS="+webADC)
+	}
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	// 按白名单透传系统基础变量及自定义证书链路径，避免 Windows 与企业内网证书场景验权失败。
+	for _, name := range []string{
+		"PATH", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR",
+		"SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "WEBSOCKET_CLIENT_CA_BUNDLE",
+	} {
+		if v, ok := lookupEnv(name); ok && v != "" && !hasEnvControlChars(v) {
+			env = append(env, name+"="+v)
+		}
+	}
+	// 出口代理优先使用面板加密存储的系统默认代理；未配置时再安全校验并按需透传进程代理变量。
+	if cleanProxy, err := validateProxyURL(systemProxy); err == nil && cleanProxy != "" {
+		env = append(env,
+			"HTTP_PROXY="+cleanProxy,
+			"HTTPS_PROXY="+cleanProxy,
+			"ALL_PROXY="+cleanProxy,
+			"http_proxy="+cleanProxy,
+			"https_proxy="+cleanProxy,
+			"all_proxy="+cleanProxy,
+			"NO_PROXY=localhost,127.0.0.1,::1",
+			"no_proxy=localhost,127.0.0.1,::1",
+		)
+	} else {
+		for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+			if raw, ok := lookupEnv(name); ok && strings.TrimSpace(raw) != "" {
+				if clean, err := validateProxyURL(raw); err == nil && clean != "" {
+					env = append(env, name+"="+clean)
+				}
+			}
+		}
+		for _, name := range []string{"NO_PROXY", "no_proxy"} {
+			if raw, ok := lookupEnv(name); ok && strings.TrimSpace(raw) != "" && !hasEnvControlChars(raw) {
+				env = append(env, name+"="+strings.TrimSpace(raw))
+			}
+		}
+	}
+	return env
+}
+
 func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 	if s.ResolveRuntimeMode(ctx) != core.ModeLive {
 		return CLIProfileStatus{"simulation", "请在真实云端模式验证官方 CLI 授权。"}
@@ -29,24 +114,40 @@ func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 	if bin == "" || profile == "" {
 		return CLIProfileStatus{"not_configured", "管理员尚未指定用于验证的官方 CLI 和已授权环境。"}
 	}
-	info, err := os.Stat(profile)
-	if !filepath.IsAbs(bin) || !filepath.IsAbs(profile) || err != nil || !info.IsDir() {
+	if !filepath.IsAbs(bin) || !filepath.IsAbs(profile) {
 		return CLIProfileStatus{"unavailable", "请检查官方 CLI 和已授权环境的绝对路径、目录及访问权限。"}
+	}
+	binInfo, binErr := os.Stat(bin)
+	info, err := os.Lstat(profile)
+	if binErr != nil || !binInfo.Mode().IsRegular() || err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return CLIProfileStatus{"unavailable", "请检查官方 CLI 和已授权环境的绝对路径、目录及访问权限。"}
+	}
+	if !isPrivateCLIProfileMode(runtime.GOOS, info.Mode()) {
+		return CLIProfileStatus{"unavailable", "已授权的官方 CLI 环境目录须为私有目录，请将目录权限收紧为 0700 后重试。"}
+	}
+	cliProfile, profErr := colab.NewCLIProfile(bin, profile)
+	if profErr != nil {
+		return CLIProfileStatus{"unavailable", "请检查官方 CLI 可执行文件、0700 私有目录以及凭据文件权限。"}
 	}
 	if !s.cliVerification.TryLock() {
 		return CLIProfileStatus{"busy", "已有验证正在运行，请稍后重试。"}
 	}
 	defer s.cliVerification.Unlock()
 
+	cleanProfile := filepath.Clean(profile)
+	args := []string{"--config", filepath.Join(cleanProfile, "sessions.json")}
+	webADC := ""
+	if cliProfile.UsesWebADC() {
+		args = append(args, "--auth", "adc", "--public-api")
+		webADC = filepath.Join(cleanProfile, "web-adc.json")
+	}
+	args = append(args, "whoami")
+
 	checkCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(checkCtx, bin, "--config", filepath.Join(profile, "sessions.json"), "whoami")
-	cmd.Dir = profile
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"), "HOME=" + profile,
-		"XDG_CONFIG_HOME=" + filepath.Join(profile, ".config"), "XDG_DATA_HOME=" + filepath.Join(profile, ".local", "share"),
-		"XDG_CACHE_HOME=" + filepath.Join(profile, ".cache"), "PYTHONUTF8=1", "PYTHONNOUSERSITE=1", "PYTHONSAFEPATH=1", "COLAB_CLI_NO_BROWSER=1", "PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring",
-	}
+	cmd := exec.CommandContext(checkCtx, filepath.Clean(bin), args...)
+	cmd.Dir = cleanProfile
+	cmd.Env = buildCLIProfileVerifyEnv(cleanProfile, webADC, s.resolveSystemDefaultProxy(ctx), os.LookupEnv)
 	// stdin 默认为关闭。授权链接、账号身份、令牌和 CLI 原始诊断均不对网页输出。
 	cmd.WaitDelay = time.Second
 	output, err := cmd.CombinedOutput()

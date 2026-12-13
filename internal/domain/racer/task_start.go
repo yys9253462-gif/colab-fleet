@@ -3,6 +3,7 @@ package racer
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -203,6 +204,10 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 			if _, err := tx.ExecContext(ctx, "LOCK TABLE system_settings IN SHARE MODE"); err != nil {
 				return err
 			}
+			// 集群多副本启动抢卡时按运行模式获取事务级咨询锁，串行化并发上限、单账号防重与任务登记，事务结束自动释放。
+			if _, err := tx.ExecContext(ctx, pgRacerStartAdvisoryLockSQL(activeMode)); err != nil {
+				return err
+			}
 		}
 		current, err := core.ReadRuntimeMode(ctx, tx, s.mode)
 		if err != nil {
@@ -210,6 +215,20 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		}
 		if current != mode {
 			return racerModeConflict()
+		}
+		// 事务内复查并发上限与单账号/全池防重（含历史 queued 状态），杜绝跨副本并发穿透。
+		txRunningSets, err := s.runningAccountSetsWithReader(ctx, tx, activeMode)
+		if err != nil {
+			return fmt.Errorf("检查运行中抢卡任务失败: %w", err)
+		}
+		if len(txRunningSets) >= maxConcurrentRacerTasks {
+			return fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请先停止旧任务后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
+		}
+		if conflictAcc, conflict := findRunningAccountConflict(txRunningSets, reqAccSet, skipped.publicOnly); conflict {
+			if conflictAcc != "" {
+				return fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict, conflictAcc)
+			}
+			return fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict)
 		}
 		_, err = tx.ExecContext(
 			ctx,
@@ -229,6 +248,9 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		return tx.Commit()
 	})
 	if err != nil {
+		if errors.Is(err, ErrTaskConflict) || errors.Is(err, ErrInvalidRacerInput) {
+			return RacerTaskOut{}, err
+		}
 		return RacerTaskOut{}, fmt.Errorf("创建抢卡任务记录失败: %w", err)
 	}
 
@@ -370,10 +392,21 @@ func normalizeAccountIDSet(ids []string) map[string]struct{} {
 	return out
 }
 
+func pgRacerStartAdvisoryLockSQL(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), string(core.ModeSimulation)) {
+		return "SELECT pg_advisory_xact_lock(1852143734, 2)"
+	}
+	return "SELECT pg_advisory_xact_lock(1852143734, 1)"
+}
+
 func (s *Service) runningAccountSets(ctx context.Context, mode string) ([]map[string]struct{}, error) {
-	rows, err := s.store.Reader().QueryContext(
+	return s.runningAccountSetsWithReader(ctx, s.store.Reader(), mode)
+}
+
+func (s *Service) runningAccountSetsWithReader(ctx context.Context, reader taskHistoryReader, mode string) ([]map[string]struct{}, error) {
+	rows, err := reader.QueryContext(
 		ctx,
-		`SELECT account_ids_json FROM racer_tasks WHERE mode = ? AND status IN ('pending', 'running')`,
+		`SELECT account_ids_json FROM racer_tasks WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL,
 		mode,
 	)
 	if err != nil {

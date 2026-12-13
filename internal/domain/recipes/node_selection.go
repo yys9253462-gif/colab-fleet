@@ -30,77 +30,164 @@ type candidateNode struct {
 	ReplaceOccupiedVRAMGB float64
 }
 
-// selectTargetNode 按「空闲卡绝对优先 → 扣除已占显存后 92% 显存安全够用 → 最小够用显存 → 最新上线卡」精准选卡。
+type nodeSelectionPlan struct {
+	node           candidateNode
+	params         map[string]any
+	precisionNote  string
+	requiredVRAMGB float64
+}
+
+func cloneParamsMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// evaluateCandidateForDeploy 在不污染原始参数的前提下，按与原地重配完全一致的顺序执行候选卡评估：
+// 先做 T4 硬件架构兼容性检查与动态量化自动降级试算，再核算动态显存并校验 92% 显存与磁盘安全红线。
+func evaluateCandidateForDeploy(node candidateNode, rec RecipeOut, baseParams map[string]any, forceOverride, replaceExisting bool, explicitRequiredVRAMGB float64) (nodeSelectionPlan, error) {
+	trialParams := cloneParamsMap(baseParams)
+	precisionNote, err := adaptT4Precision(node.GPUType, rec, trialParams, forceOverride)
+	if err != nil {
+		return nodeSelectionPlan{}, err
+	}
+	requiredVRAMGB := explicitRequiredVRAMGB
+	if requiredVRAMGB <= 0 || precisionNote != "" {
+		requiredVRAMGB = EstimateDynamicVRAMGB(rec, trialParams)
+	}
+	evalNode := node
+	if replaceExisting {
+		// 替换模式下将清掉该节点全部活跃旧部署，核算时采用替换后保留占用，且放行同端口替换
+		evalNode.OccupiedVRAMGB = node.ReplaceOccupiedVRAMGB
+	}
+	if err := checkNodeResourceGuard(evalNode, rec, trialParams, requiredVRAMGB, forceOverride); err != nil {
+		return nodeSelectionPlan{}, err
+	}
+	return nodeSelectionPlan{
+		node:           node,
+		params:         trialParams,
+		precisionNote:  precisionNote,
+		requiredVRAMGB: requiredVRAMGB,
+	}, nil
+}
+
+// selectTargetNode 按「空闲卡绝对优先 → 架构兼容与降级试算 → 扣除已占显存后 92% 显存安全够用 → 最小够用显存 → 最新上线卡」精准选卡。
 func (s *Service) selectTargetNode(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, requiredVRAMGB float64, port int) (candidateNode, error) {
+	plan, err := s.selectTargetNodePlan(ctx, rec, params, requestedNodeID, mode, forceOverride, replaceExisting, requiredVRAMGB, port)
+	if err != nil {
+		return candidateNode{}, err
+	}
+	return plan.node, nil
+}
+
+func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, explicitRequiredVRAMGB float64, port int) (nodeSelectionPlan, error) {
 	nodes, err := s.capacityNodes(ctx, mode, "", "")
 	if err != nil {
-		return candidateNode{}, fmt.Errorf("查询可用算力节点失败: %w", err)
+		return nodeSelectionPlan{}, fmt.Errorf("查询可用算力节点失败: %w", err)
 	}
 	if len(nodes) == 0 {
-		return candidateNode{}, ErrNoAvailableNode
+		return nodeSelectionPlan{}, ErrNoAvailableNode
 	}
 
-	// 若用户显式指定节点，直接校验该节点显存与磁盘阈值
+	// 若用户显式指定节点，直接校验训练占用、架构兼容/降级、显存与磁盘阈值
 	if requestedNodeID != nil && strings.TrimSpace(*requestedNodeID) != "" {
 		wantID := strings.TrimSpace(*requestedNodeID)
 		for _, n := range nodes {
 			if n.ID == wantID {
-				evalNode := n
+				if !forceOverride && s.hasActiveTraining != nil {
+					busy, tErr := s.hasActiveTraining(ctx, n.ID)
+					if tErr != nil {
+						return nodeSelectionPlan{}, fmt.Errorf("检查目标节点活跃训练状态失败: %w", tErr)
+					}
+					if busy {
+						return nodeSelectionPlan{}, fmt.Errorf("%w: 目标节点 %s 当前正在执行模型训练任务，已拦截部署以避免显存争抢（请等待训练结束或开启强制覆盖）", ErrConflict, n.Name)
+					}
+				}
+				plan, evalErr := evaluateCandidateForDeploy(n, rec, params, forceOverride, replaceExisting, explicitRequiredVRAMGB)
+				if evalErr != nil {
+					return nodeSelectionPlan{}, evalErr
+				}
 				if replaceExisting {
-					// 替换模式下将清掉该节点全部活跃旧部署，核算时扣除其占用的显存，且放行同端口替换
-					evalNode.OccupiedVRAMGB = n.ReplaceOccupiedVRAMGB
+					return plan, nil
 				}
-				if err := checkNodeResourceGuard(evalNode, rec, params, requiredVRAMGB, forceOverride); err != nil {
-					return candidateNode{}, err
+				if err := s.checkNodePort(ctx, n.ID, mode, "", port); err != nil {
+					return nodeSelectionPlan{}, err
 				}
-				if replaceExisting {
-					return n, nil
-				}
-				return n, s.checkNodePort(ctx, n.ID, mode, "", port)
+				return plan, nil
 			}
 		}
-		return candidateNode{}, fmt.Errorf("%w: 指定算力节点 %s 不在线或不属于当前模式", ErrNotFound, wantID)
+		return nodeSelectionPlan{}, fmt.Errorf("%w: 指定算力节点 %s 不在线或不属于当前模式", ErrNotFound, wantID)
 	}
 
-	// 自动选卡：先筛选满足显存 92% 与磁盘安全线的候选卡（若全部超限且未强行覆盖则明确拦截）
-	suitable := make([]candidateNode, 0, len(nodes))
+	// 自动选卡：先过滤正在训练的卡与架构不兼容卡（如跳过 T4 改选 L4/A100/G4），并对 T4 动态量化先试算降级再检显存
+	suitable := make([]nodeSelectionPlan, 0, len(nodes))
+	var firstArchErr error
+	var hasResourceErr bool
+	skippedTraining := 0
 	for _, n := range nodes {
-		evalNode := n
-		if replaceExisting {
-			evalNode.OccupiedVRAMGB = n.ReplaceOccupiedVRAMGB
+		if !forceOverride && s.hasActiveTraining != nil {
+			busy, tErr := s.hasActiveTraining(ctx, n.ID)
+			if tErr != nil {
+				return nodeSelectionPlan{}, fmt.Errorf("检查候选节点活跃训练状态失败: %w", tErr)
+			}
+			if busy {
+				skippedTraining++
+				continue
+			}
 		}
-		if checkNodeResourceGuard(evalNode, rec, params, requiredVRAMGB, forceOverride) == nil {
-			suitable = append(suitable, n)
+		plan, evalErr := evaluateCandidateForDeploy(n, rec, params, forceOverride, replaceExisting, explicitRequiredVRAMGB)
+		if evalErr == nil {
+			suitable = append(suitable, plan)
+			continue
+		}
+		if errors.Is(evalErr, ErrBadRequest) {
+			if firstArchErr == nil {
+				firstArchErr = evalErr
+			}
+		} else {
+			hasResourceErr = true
 		}
 	}
 	if len(suitable) == 0 {
-		return candidateNode{}, fmt.Errorf("%w: 当前在线显卡显存或磁盘均不足以安全运行「%s」（动态预计显存 %.2f GB、磁盘 %.1f GB）",
-			ErrVRAMBlocked, rec.Name, requiredVRAMGB, rec.EstimatedDiskGB)
+		if skippedTraining > 0 && !hasResourceErr && firstArchErr == nil {
+			return nodeSelectionPlan{}, fmt.Errorf("%w: 当前在线显卡均存在进行中的训练任务，暂无法自动分配部署（请等待训练完成或开启强制覆盖）", ErrConflict)
+		}
+		if firstArchErr != nil && !hasResourceErr {
+			return nodeSelectionPlan{}, firstArchErr
+		}
+		displayVRAM := explicitRequiredVRAMGB
+		if displayVRAM <= 0 {
+			displayVRAM = EstimateDynamicVRAMGB(rec, params)
+		}
+		return nodeSelectionPlan{}, fmt.Errorf("%w: 当前在线显卡显存或磁盘均不足以安全运行「%s」（动态预计显存 %.2f GB、磁盘 %.1f GB）",
+			ErrVRAMBlocked, rec.Name, displayVRAM, rec.EstimatedDiskGB)
 	}
 
 	// 铁律排序：空闲卡绝对优先（active_dep_count ASC）→ 最小够用显存（VRAMTotalGB ASC）→ 最新上线卡（CreatedAt DESC）
 	sort.SliceStable(suitable, func(i, j int) bool {
-		if suitable[i].ActiveDepCount != suitable[j].ActiveDepCount {
-			return suitable[i].ActiveDepCount < suitable[j].ActiveDepCount
+		if suitable[i].node.ActiveDepCount != suitable[j].node.ActiveDepCount {
+			return suitable[i].node.ActiveDepCount < suitable[j].node.ActiveDepCount
 		}
-		if suitable[i].VRAMTotalGB != suitable[j].VRAMTotalGB {
-			return suitable[i].VRAMTotalGB < suitable[j].VRAMTotalGB
+		if suitable[i].node.VRAMTotalGB != suitable[j].node.VRAMTotalGB {
+			return suitable[i].node.VRAMTotalGB < suitable[j].node.VRAMTotalGB
 		}
-		return suitable[i].CreatedAt > suitable[j].CreatedAt
+		return suitable[i].node.CreatedAt > suitable[j].node.CreatedAt
 	})
-	for _, n := range suitable {
+	for _, plan := range suitable {
 		if replaceExisting {
-			return n, nil
+			return plan, nil
 		}
-		if err := s.checkNodePort(ctx, n.ID, mode, "", port); err != nil {
+		if err := s.checkNodePort(ctx, plan.node.ID, mode, "", port); err != nil {
 			if errors.Is(err, ErrConflict) {
 				continue
 			}
-			return candidateNode{}, err
+			return nodeSelectionPlan{}, err
 		}
-		return n, nil
+		return plan, nil
 	}
-	return candidateNode{}, fmt.Errorf("%w: 可用节点的端口 %d 均有活跃部署，请指定其他端口或勾选替换已有部署", ErrConflict, port)
+	return nodeSelectionPlan{}, fmt.Errorf("%w: 可用节点的端口 %d 均有活跃部署，请指定其他端口或勾选替换已有部署", ErrConflict, port)
 }
 
 func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID string, port int) error {

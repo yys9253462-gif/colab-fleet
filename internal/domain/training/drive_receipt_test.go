@@ -65,15 +65,16 @@ func TestArchiveRequiresConfirmedDriveReceipt(t *testing.T) {
 			if _, err := store.SQL.Exec("UPDATE training_jobs SET status='saving', save_server=?, save_drive=1, voice_id='voice-012345abcdef' WHERE id=?", tc.server, j.ID); err != nil {
 				t.Fatal(err)
 			}
+			hasReceipt := tc.path == path && tc.problem == ""
+			wantStatus := training.StatusDone
+			if !tc.server && !hasReceipt {
+				wantStatus = training.StatusFailed
+			}
 			node := &driveReceiptNode{fakeNode: fake, path: tc.path, problem: tc.problem}
 			svc := training.NewService(store, node, nil, gwAdapter{gw}, dir, core.ModeLive)
+			t.Cleanup(svc.Shutdown)
 			svc.Start(ctx)
-			svc.Shutdown()
-			got, err := svc.Get(ctx, j.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			hasReceipt := tc.path == path && tc.problem == ""
+			got := waitStatus(t, svc, j.ID, wantStatus)
 			if !tc.server && !hasReceipt {
 				if got.Status != training.StatusFailed || !strings.Contains(got.Error, tc.note) || got.Message != "" || got.HasSample {
 					t.Errorf("没有唯一保存位置的回执，期望明确失败，得到 %s %q %q", got.Status, got.Message, got.Error)
@@ -109,17 +110,25 @@ func TestDriveOnlyRestartAfterFinalWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	node := &driveReceiptNode{fakeNode: fake, path: "我的云端硬盘/星穹训练/已复制"}
-	recoverJob := func() training.Job {
-		svc := training.NewService(store, node, nil, gwAdapter{gw}, dir, core.ModeLive)
-		svc.Start(ctx)
-		svc.Shutdown()
-		got, err := svc.Get(ctx, j.ID)
-		if err != nil {
-			t.Fatal(err)
+	firstSvc := training.NewService(store, node, nil, gwAdapter{gw}, dir, core.ModeLive)
+	t.Cleanup(firstSvc.Shutdown)
+	firstSvc.Start(ctx)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		cur, err := firstSvc.Get(ctx, j.ID)
+		if err == nil && cur.DrivePath == node.path && cur.LoraBytes == 4 {
+			break
 		}
-		return got
+		if time.Now().After(deadline) {
+			t.Fatalf("等待云盘回执落库超时：%+v", cur)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	first := recoverJob()
+	firstSvc.Shutdown()
+	first, err := firstSvc.Get(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if first.Status != training.StatusSaving || first.DrivePath != node.path || first.LoraBytes != 4 {
 		t.Errorf("中断前未保留确认过的云盘回执：%s %q %d", first.Status, first.DrivePath, first.LoraBytes)
 	}
@@ -128,7 +137,10 @@ func TestDriveOnlyRestartAfterFinalWriteFailure(t *testing.T) {
 	}
 	node.failSub = "export"
 	n := len(fake.cmds)
-	after := recoverJob()
+	afterSvc := training.NewService(store, node, nil, gwAdapter{gw}, dir, core.ModeLive)
+	t.Cleanup(afterSvc.Shutdown)
+	afterSvc.Start(ctx)
+	after := waitStatus(t, afterSvc, j.ID, training.StatusDone)
 	if after.Status != training.StatusDone || after.DrivePath != node.path || after.VoiceID != "" || after.LoraBytes != 4 || len(fake.cmds) != n {
 		t.Errorf("重启后不应依赖仍有显卡或重复上传：%s %q %d，新命令数 %d", after.Status, after.DrivePath, after.LoraBytes, len(fake.cmds)-n)
 	}
@@ -145,12 +157,9 @@ func TestDriveReceiptSurvivesServerDownloadFailure(t *testing.T) {
 	}
 	node := &driveReceiptNode{fakeNode: fake, path: "我的云端硬盘/星穹训练/已复制", interrupt: true}
 	svc := training.NewService(store, node, nil, gwAdapter{gw}, dir, core.ModeLive)
+	t.Cleanup(svc.Shutdown)
 	svc.Start(ctx)
-	svc.Shutdown()
-	got, err := svc.Get(ctx, j.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := waitStatus(t, svc, j.ID, training.StatusFailed)
 	if got.Status != training.StatusFailed || !strings.Contains(got.Error, "模拟下载中断") || got.DrivePath != node.path {
 		t.Fatalf("服务器保存失败未保留云盘路径：%s %q %q", got.Status, got.DrivePath, got.Error)
 	}

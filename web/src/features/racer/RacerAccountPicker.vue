@@ -3,7 +3,9 @@ import { AlertTriangle, Check, Info, LockKeyhole, RotateCcw, UserPlus } from "lu
 import AccountOrbit from "@/features/accounts/AccountOrbit.vue";
 import { useRouter } from "vue-router";
 import type { components } from "@/shared/api/schema.generated";
-import { balanceLabel, canRaceNormally, publicBalanceUnreported } from "./racerAccounts";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias } from "@/shared/utils/format";
+import { balanceLabel, canRaceNormally, isPublicGrantAccount } from "./racerAccounts";
 import "./racerPicker.css";
 
 type Account = components["schemas"]["AccountOut"];
@@ -12,14 +14,18 @@ defineProps<{
   accounts: Account[];
   selectedAccountIds: string[] | null;
   healthyCount: number;
+  poolEligibleCount: number;
+  publicOnlyCount: number;
+  solePublicAccountId?: string | null;
   hasZeroBalance: boolean;
   participatingCount: number;
   skippedAccountCount: number;
   mixedPublicAccounts: boolean;
   isZeroAccounts: boolean;
 }>();
-const emit = defineEmits<{ toggle: [account: Account]; reset: [] }>();
+const emit = defineEmits<{ toggle: [account: Account]; reset: []; "select-single": [accountId: string] }>();
 const router = useRouter();
+const ui = useUiStore();
 
 function accountChannelTag(acc: Account): string {
   if (acc.cli_managed && !acc.cli_web_oauth) return "CLI多区域";
@@ -34,7 +40,7 @@ function accountChannelTag(acc: Account): string {
       <h3 class="race-step"><span>02</span>参与算力账号</h3>
       <div class="picker-actions">
         <span class="picker-total" role="status">
-          {{ selectedAccountIds === null ? `默认全池 ${healthyCount} 个` : `已指定 ${selectedAccountIds.length} 个` }}
+          {{ selectedAccountIds === null ? `默认全池 ${poolEligibleCount} 个` : `已指定 ${selectedAccountIds.length} 个` }}
         </span>
         <button v-if="selectedAccountIds !== null" type="button" class="picker-link" @click="emit('reset')">
           <RotateCcw aria-hidden="true" />恢复全池
@@ -64,7 +70,7 @@ function accountChannelTag(acc: Account): string {
       >
         <span class="account-symbol" aria-hidden="true"><AccountOrbit :index="index" /></span>
         <span class="account-title">
-          <strong>{{ acc.alias }}</strong>
+          <strong>{{ maskAccountAlias(acc.alias, ui.privacyMask) }}</strong>
           <span v-if="acc.active_gpu_count > 0" class="occupied">已有显卡 · {{ acc.active_gpu_count }} 张</span>
           <span v-else class="account-balance num-tabular">{{ balanceLabel(acc, false) }}</span>
         </span>
@@ -78,7 +84,16 @@ function accountChannelTag(acc: Account): string {
       </button>
     </div>
 
-    <p v-if="hasZeroBalance && !participatingCount" role="status" class="picker-notice">
+    <p v-if="selectedAccountIds === null && poolEligibleCount === 0 && publicOnlyCount > 0" role="status" class="picker-notice warning">
+      <Info aria-hidden="true" />
+      <span>
+        当前仅剩 {{ publicOnlyCount }} 个通过云端公开接口直连的账号，不可用于全池模式；请点击上方单个账号直连启动，或使用<RouterLink to="/racer?single=1">单账号单次申请</RouterLink>。
+        <button v-if="solePublicAccountId" type="button" class="picker-link ml-1 inline" @click="emit('select-single', solePublicAccountId)">
+          选中该直连账号
+        </button>
+      </span>
+    </p>
+    <p v-else-if="hasZeroBalance && !participatingCount" role="status" class="picker-notice">
       <Info aria-hidden="true" />
       <span>已同步为 0 CU 的账号可在<RouterLink to="/racer?zero_cu_t4=1">零余额档位</RouterLink>单次申请标准 T4。</span>
     </p>
@@ -96,7 +111,11 @@ function accountChannelTag(acc: Account): string {
     <p v-if="mixedPublicAccounts" role="alert" class="picker-notice warning">
       <AlertTriangle aria-hidden="true" /><span>请单独选择一个通过云端公开接口申请的账号。</span>
     </p>
-    <p v-else-if="accounts.some(publicBalanceUnreported)" class="picker-notice">
+    <p v-else-if="selectedAccountIds === null && poolEligibleCount > 0 && publicOnlyCount > 0" class="picker-notice">
+      <Info aria-hidden="true" />
+      <span>当前默认全池仅调度 {{ poolEligibleCount }} 个多区域账号；另有 {{ publicOnlyCount }} 个云端公开接口直连账号需单独点选，也可使用<RouterLink to="/racer?single=1">单账号单次申请</RouterLink>。</span>
+    </p>
+    <p v-else-if="accounts.some(isPublicGrantAccount) && !(selectedAccountIds === null && poolEligibleCount === 0 && publicOnlyCount > 0)" class="picker-notice">
       <Info aria-hidden="true" />
       <span>通过云端公开接口直接申请的账号需单独选择，也可使用<RouterLink to="/racer?single=1">单账号单次申请</RouterLink>。</span>
     </p>

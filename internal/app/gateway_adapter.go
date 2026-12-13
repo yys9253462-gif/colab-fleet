@@ -53,21 +53,40 @@ func (b *colabRuntimeBridge) ResolveEndpointForDeployment(ctx context.Context, d
 	if sourceType != "colab" || !canOpenColabTunnel(opts) {
 		return strings.TrimRight(endpointURL, "/"), nil
 	}
-	localURL, fErr := b.tunnels.EnsureForward(ctx, opts, remotePort)
-	if fErr != nil && errors.Is(fErr, colab.ErrTunnelAuth) {
-		b.tunnels.InvalidateNode(nodeID)
-		b.routeCache.dropNode(nodeID)
-		if freshOpts, _, rErr := b.loadTunnelOpts(ctx, nodeID, true); rErr == nil && canOpenColabTunnel(freshOpts) {
-			localURL, fErr = b.tunnels.EnsureForward(ctx, freshOpts, remotePort)
-		}
-	}
+	localURL, activeOpts, fErr := b.ensureColabForwardWithRefresh(ctx, nodeID, opts, remotePort, b.tunnels.EnsureForward, b.loadTunnelOpts)
 	if fErr != nil {
 		return "", fErr
 	}
-	if canOpenColabTunnel(opts) {
-		b.routeCache.put(cacheKey, nodeID, resolvedRoute{sourceType: "colab", opts: opts, remotePort: remotePort})
+	if canOpenColabTunnel(activeOpts) {
+		b.routeCache.put(cacheKey, nodeID, resolvedRoute{sourceType: "colab", opts: activeOpts, remotePort: remotePort})
 	}
 	return strings.TrimRight(localURL, "/"), nil
+}
+
+// ensureColabForwardWithRefresh 使用当前隧道参数建立转发；遇到代理令牌失效（ErrTunnelAuth）时强制刷新凭据重试，
+// 建连成功后返回刷新后的有效隧道参数，确保调用方写入路由缓存的不是已过期旧凭据。
+func (b *colabRuntimeBridge) ensureColabForwardWithRefresh(
+	ctx context.Context,
+	nodeID string,
+	opts colab.TunnelConnectOptions,
+	remotePort int,
+	ensureForward func(context.Context, colab.TunnelConnectOptions, int) (string, error),
+	reloadOpts func(context.Context, string, bool) (colab.TunnelConnectOptions, string, error),
+) (string, colab.TunnelConnectOptions, error) {
+	localURL, fErr := ensureForward(ctx, opts, remotePort)
+	if fErr != nil && errors.Is(fErr, colab.ErrTunnelAuth) {
+		if b.tunnels != nil {
+			b.tunnels.InvalidateNode(nodeID)
+		}
+		b.routeCache.dropNode(nodeID)
+		if freshOpts, _, rErr := reloadOpts(ctx, nodeID, true); rErr == nil && canOpenColabTunnel(freshOpts) {
+			localURL, fErr = ensureForward(ctx, freshOpts, remotePort)
+			if fErr == nil {
+				opts = freshOpts
+			}
+		}
+	}
+	return localURL, opts, fErr
 }
 
 // forwardResolved 用缓存的隧道参数与远端端口直接建立或复用转发（跳过每请求 3~6 次数据库读取与解密）。

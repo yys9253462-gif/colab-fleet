@@ -6,21 +6,60 @@ import (
 	"sync"
 )
 
-// liveDialerRegistry 登记正在被抢卡任务使用的节点拨号器，节点被删除或停用时立即关闭，
-// 否则独立的内嵌代理实例会一直转发到任务结束，违背管理员"停用即生效"的预期。
+// liveDialerRegistry 登记正在被抢卡任务使用的节点拨号器，并按节点维护单调递增的失效代数；
+// 当节点凭据更新、停用或删除时立即递增代数并关闭本机在用实例，违背"停用即生效"或复用僵尸拨号器的路径会被即时阻断。
 type liveDialerRegistry struct {
 	mu   sync.Mutex
 	byID map[string]map[*RegionDialer]struct{}
+	gen  map[string]uint64
 }
 
 func (s *Service) liveDialers() *liveDialerRegistry {
 	s.liveOnce.Do(func() {
-		s.live = &liveDialerRegistry{byID: make(map[string]map[*RegionDialer]struct{})}
+		s.live = &liveDialerRegistry{
+			byID: make(map[string]map[*RegionDialer]struct{}),
+			gen:  make(map[string]uint64),
+		}
 	})
 	return s.live
 }
 
-// trackDialer 登记新建的节点拨号器；关闭时自动注销。
+// SetOnNodesInvalidated 注册代理节点凭据变更、停用或删除后的失效回调（供上层抢卡拨号器池驱逐缓存与集群跨副本广播）。
+func (s *Service) SetOnNodesInvalidated(fn func(nodeIDs []string)) {
+	if s == nil {
+		return
+	}
+	s.invalidCbMu.Lock()
+	s.onNodesInvalidated = fn
+	s.invalidCbMu.Unlock()
+}
+
+// DialerGeneration 返回指定代理节点当前的拨号器失效代数；每次凭据更新、停用或删除都会严格单调递增。
+func (s *Service) DialerGeneration(nodeID string) uint64 {
+	id := strings.TrimSpace(nodeID)
+	if s == nil || id == "" {
+		return 0
+	}
+	reg := s.liveDialers()
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return reg.gen[id]
+}
+
+// InvalidateLocalNodes 仅在本进程内递增节点拨号器代数并关闭其在用拨号器（不再次触发失效回调），
+// 供集群控制面收到其他副本的失效广播后执行本机清理，严防广播回环。
+func (s *Service) InvalidateLocalNodes(nodeIDs ...string) int {
+	if s == nil {
+		return 0
+	}
+	cleanIDs := normalizeInvalidatedNodeIDs(nodeIDs)
+	if len(cleanIDs) == 0 {
+		return 0
+	}
+	return s.invalidateLocalNodes(cleanIDs)
+}
+
+// trackDialer 登记新建的节点拨号器并绑定当前代数；关闭时自动注销。
 func (s *Service) trackDialer(rd *RegionDialer) *RegionDialer {
 	if rd == nil || rd.IsDirect || rd.Dialer == nil || rd.NodeID == "" {
 		return rd
@@ -38,6 +77,7 @@ func (s *Service) trackDialer(rd *RegionDialer) *RegionDialer {
 		reg.mu.Unlock()
 	}
 	reg.mu.Lock()
+	rd.Generation = reg.gen[rd.NodeID]
 	set := reg.byID[rd.NodeID]
 	if set == nil {
 		set = make(map[*RegionDialer]struct{})
@@ -64,13 +104,34 @@ func (s *Service) trackCurrentDialer(ctx context.Context, rd *RegionDialer, snap
 	return rd, nil
 }
 
-// closeLiveDialers 关闭指定节点上全部在用拨号器，返回关闭个数。
+// closeLiveDialers 递增指定节点代数、关闭本机全部在用拨号器，并在锁外触发失效回调通知上层抢卡池与集群广播。
 func (s *Service) closeLiveDialers(nodeIDs ...string) int {
+	if s == nil {
+		return 0
+	}
+	cleanIDs := normalizeInvalidatedNodeIDs(nodeIDs)
+	if len(cleanIDs) == 0 {
+		return 0
+	}
+	closed := s.invalidateLocalNodes(cleanIDs)
+	s.invalidCbMu.RLock()
+	cb := s.onNodesInvalidated
+	s.invalidCbMu.RUnlock()
+	if cb != nil {
+		cp := make([]string, len(cleanIDs))
+		copy(cp, cleanIDs)
+		cb(cp)
+	}
+	return closed
+}
+
+func (s *Service) invalidateLocalNodes(cleanIDs []string) int {
 	reg := s.liveDialers()
 	var victims []*RegionDialer
 	reg.mu.Lock()
-	for _, id := range nodeIDs {
-		for rd := range reg.byID[strings.TrimSpace(id)] {
+	for _, id := range cleanIDs {
+		reg.gen[id]++
+		for rd := range reg.byID[id] {
 			victims = append(victims, rd)
 		}
 	}
@@ -79,6 +140,26 @@ func (s *Service) closeLiveDialers(nodeIDs ...string) int {
 		_ = rd.Close()
 	}
 	return len(victims)
+}
+
+func normalizeInvalidatedNodeIDs(nodeIDs []string) []string {
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(nodeIDs))
+	out := make([]string, 0, len(nodeIDs))
+	for _, raw := range nodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
 }
 
 // LiveDialerCountForTest 返回指定节点当前登记的在用拨号器数量。

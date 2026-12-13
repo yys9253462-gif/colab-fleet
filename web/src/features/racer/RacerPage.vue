@@ -16,13 +16,14 @@ import RacerOverview from "./RacerOverview.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias } from "@/shared/utils/format";
 import RacerLogTerminal from "./RacerLogTerminal.vue";
 import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerAccountPicker from "./RacerAccountPicker.vue";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
-import { balanceLabel, canRaceNormally, publicBalanceUnreported } from "./racerAccounts";
-import { GPU_TIERS, useRacerDraft } from "./useRacerDraft";
+import { balanceLabel, canRaceNormally, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
+import { GPU_TIERS, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isWonTask, racerWinDuration } from "./taskStatus";
 import { useRacerConcurrency } from "./useRacerConcurrency";
@@ -140,7 +141,10 @@ function buildRequest(): StartRacerRequest {
   if (mixedPublicAccounts.value) throw new Error("请单独选择一个通过云端公开接口申请的账号");
   if (numericInputError.value) throw new Error(numericInputError.value);
   if (regionInputError.value) throw new Error(regionInputError.value);
-  const useRegions = !directOnly.value && form.multiRegionEnabled && form.regionCodes.length > 0;
+  const validRegionCodes = proxiesQuery.data.value
+    ? pruneUnavailableRegions(form.regionCodes, regions.value.map((r) => r.region_code))
+    : [...form.regionCodes];
+  const useRegions = !directOnly.value && form.multiRegionEnabled && validRegionCodes.length > 0;
   return {
     name: form.name.trim() || "多区域并发抢卡",
     gpu_priority: [...form.gpuPriority],
@@ -149,7 +153,7 @@ function buildRequest(): StartRacerRequest {
     max_attempts: form.maxAttempts,
     account_ids: selectedAccountIds.value ?? undefined,
     multi_region_enabled: useRegions,
-    region_codes: useRegions ? [...form.regionCodes] : undefined,
+    region_codes: useRegions ? validRegionCodes : undefined,
     include_direct_region: !useRegions || form.includeDirectRegion,
     region_probe_concurrency: !useRegions ? 1 : Math.max(1, Math.min(6, Math.round(form.regionProbeConcurrency || 3))),
     auto_keep_alive: form.autoKeepAlive
@@ -311,6 +315,22 @@ function selectTaskForReplay(taskId: string): void {
 const accounts = computed(() => (accountsQuery.data.value?.items ?? []).filter((a) => a.role !== "storage"));
 const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gpu_count === 0));
 const healthyAccounts = computed(() => freeAccounts.value.filter(canRaceNormally));
+// 与后端 persistence.go 单选限制保持同源：公开网页授权账号不可参与默认全池，仅支持显式单选直连。
+const poolEligibleAccounts = computed(() => healthyAccounts.value.filter((acc) => !isPublicGrantAccount(acc)));
+const publicOnlyAccounts = computed(() => healthyAccounts.value.filter(isPublicGrantAccount));
+const solePublicAccount = computed(() =>
+  poolEligibleAccounts.value.length === 0 && publicOnlyAccounts.value.length === 1 ? publicOnlyAccounts.value[0] : null
+);
+const userResetPool = ref(false);
+watch(
+  [solePublicAccount, () => form.accountIds],
+  ([sole, ids]) => {
+    if (sole && ids === null && !userResetPool.value) {
+      form.accountIds = [sole.id];
+    }
+  },
+  { immediate: true }
+);
 const zeroCUAccounts = computed(() => {
   const mode = requestMode.value;
   if (!mode) return [];
@@ -326,7 +346,7 @@ const canStartSingle = computed(() => requestMode.value && singleSelected.value 
 
 const participating = computed(() => {
   const ids = form.accountIds;
-  return ids === null ? healthyAccounts.value : healthyAccounts.value.filter((acc) => ids.includes(acc.id));
+  return ids === null ? poolEligibleAccounts.value : healthyAccounts.value.filter((acc) => ids.includes(acc.id));
 });
 const selectedAccountIds = computed(() =>
   form.accountIds === null ? null : participating.value.map((acc) => acc.id)
@@ -340,7 +360,7 @@ const totalComputeCu = computed(() => participatingHealthy.value.reduce(
   (sum, acc) => sum + (acc.cu_balance_reported === false ? 0 : acc.cu_balance),
   0
 ));
-const selectedPublicAccount = computed(() => form.accountIds !== null && participating.value.some(publicBalanceUnreported));
+const selectedPublicAccount = computed(() => form.accountIds !== null && participating.value.some(isPublicGrantAccount));
 const directOnly = computed(() => selectedPublicAccount.value);
 const mixedPublicAccounts = computed(() => selectedPublicAccount.value && participating.value.length > 1);
 const regionInputError = computed(() =>
@@ -435,10 +455,14 @@ const retryBlockReasons = computed(() => {
     if (task.zero_cu_t4 && accountsQuery.data.value && !zeroCUAccounts.value.some((acc) => task.account_ids?.includes(acc.id))) {
       reasons[task.id] = "原账号当前不符合零余额 T4 的申请条件。";
     } else if (task.account_ids?.length) {
-      const aliases = occupied.filter((acc) => task.account_ids?.includes(acc.id)).map((acc) => acc.alias);
+      const aliases = occupied
+        .filter((acc) => task.account_ids?.includes(acc.id))
+        .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
       if (aliases.length) reasons[task.id] = `${aliases.join("、")} 已有显卡，请重新选择参与账号。`;
-    } else if (accountsQuery.data.value && !healthyAccounts.value.length) {
-      reasons[task.id] = "当前全池没有空闲账号。";
+    } else if (accountsQuery.data.value && !poolEligibleAccounts.value.length) {
+      reasons[task.id] = publicOnlyAccounts.value.length
+        ? "当前仅剩公开接口直连账号，需单独选择账号启动，无法以全池模式重试。"
+        : "当前全池没有空闲账号。";
     }
     if (!reasons[task.id] && (!requestMode.value || (task.mode && task.mode !== requestMode.value))) {
       reasons[task.id] = "请先核对当前运行模式及对应的任务记录。";
@@ -462,9 +486,20 @@ function toggleSelection(list: string[], id: string): void {
 
 function toggleAccount(acc: Account): void {
   if (!canRaceNormally(acc)) return;
+  userResetPool.value = false;
   const ids = [...(selectedAccountIds.value ?? [])];
   toggleSelection(ids, acc.id);
   form.accountIds = ids;
+}
+
+function resetAccountPool(): void {
+  userResetPool.value = true;
+  form.accountIds = null;
+}
+
+function selectSingleAccount(accountId: string): void {
+  userResetPool.value = false;
+  form.accountIds = [accountId];
 }
 
 function selectRecommendedRegions(): void {
@@ -474,10 +509,18 @@ function selectRecommendedRegions(): void {
   form.regionCodes = rec.length > 0 ? rec : regions.value.filter((r) => r.enabled_nodes > 0).map((r) => r.region_code);
 }
 
-// 首次加载代理池健康地区时自动预选推荐区域，避免小白默认状态静默退化回直连
+// 代理池同步后自动清洗本地持久化草稿中已不存在的脏地区码；首次加载健康地区时再自动预选推荐区域
 watch(
-  regions,
-  (list) => {
+  [() => proxiesQuery.data.value, regions],
+  ([overview, list]) => {
+    if (!overview) return;
+    const cleaned = pruneUnavailableRegions(form.regionCodes, list.map((r) => r.region_code));
+    const changed =
+      cleaned.length !== form.regionCodes.length ||
+      cleaned.some((code, idx) => code !== form.regionCodes[idx]);
+    if (changed) {
+      form.regionCodes = cleaned;
+    }
     if (autoSelectedRegionsDone.value || list.length === 0) return;
     autoSelectedRegionsDone.value = true;
     if (form.multiRegionEnabled && form.regionCodes.length === 0) {
@@ -659,7 +702,7 @@ function deployWonTask(task: RacerTaskOut): void {
               <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-select min-h-11">
                 <option value="" disabled>选择用于本次申请的账号</option>
                 <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc)">
-                  {{ acc.alias }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : balanceLabel(acc, true) }}
+                  {{ maskAccountAlias(acc.alias, ui.privacyMask) }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : balanceLabel(acc, true) }}
                 </option>
               </select>
             </label>
@@ -718,13 +761,17 @@ function deployWonTask(task: RacerTaskOut): void {
               :accounts="accounts"
               :selected-account-ids="selectedAccountIds"
               :healthy-count="healthyAccounts.length"
+              :pool-eligible-count="poolEligibleAccounts.length"
+              :public-only-count="publicOnlyAccounts.length"
+              :sole-public-account-id="solePublicAccount?.id ?? null"
               :has-zero-balance="zeroCUAccounts.length > 0"
               :participating-count="participating.length"
               :skipped-account-count="skippedAccountCount"
               :mixed-public-accounts="mixedPublicAccounts"
               :is-zero-accounts="isZeroAccounts"
               @toggle="toggleAccount"
-              @reset="form.accountIds = null"
+              @reset="resetAccountPool"
+              @select-single="selectSingleAccount"
             />
 
             <hr class="border-nexus-border/60" />

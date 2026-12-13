@@ -84,7 +84,7 @@ func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, r
 	}
 	cleanID := strings.TrimSpace(subID)
 	var name, sourceType string
-	err := s.store.SQL.QueryRowContext(ctx,
+	err := s.store.Reader().QueryRowContext(ctx,
 		`SELECT name, source_type FROM proxy_subscriptions WHERE id = ?`,
 		cleanID,
 	).Scan(&name, &sourceType)
@@ -166,14 +166,15 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 		}
 
 		type existingRow struct {
-			id       string
-			name     string
-			protocol string
-			server   string
-			port     int
+			id              string
+			name            string
+			protocol        string
+			server          string
+			port            int
+			configEncrypted string
 		}
 		rows, err := tx.QueryContext(ctx, `
-			SELECT id, name, protocol, server, port
+			SELECT id, name, protocol, server, port, config_encrypted
 			FROM proxy_nodes
 			WHERE subscription_id = ?
 			ORDER BY created_at ASC, id ASC
@@ -182,13 +183,15 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 			return err
 		}
 		var oldRows []existingRow
+		oldEncByID := make(map[string]string)
 		for rows.Next() {
 			var er existingRow
-			if scanErr := rows.Scan(&er.id, &er.name, &er.protocol, &er.server, &er.port); scanErr != nil {
+			if scanErr := rows.Scan(&er.id, &er.name, &er.protocol, &er.server, &er.port, &er.configEncrypted); scanErr != nil {
 				_ = rows.Close()
 				return scanErr
 			}
 			oldRows = append(oldRows, er)
+			oldEncByID[er.id] = er.configEncrypted
 		}
 		if rErr := rows.Err(); rErr != nil {
 			_ = rows.Close()
@@ -254,19 +257,15 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 		// 执行原位 UPDATE（完整保留 id / enabled / latency_ms / last_test_ok / last_tested_at / last_error / created_at）或增量 INSERT
 		var removedIDs []string
 		for i, n := range newNodes {
-			cfgEnc, encErr := s.vault.EncryptJSON(n.Config)
-			if encErr != nil {
-				return encErr
-			}
 			recInt := 0
 			if n.ColabRecommended {
 				recInt = 1
 			}
 			if existingID := matchedIDs[i]; existingID != "" {
-				// 配置（密码、UUID 等）有变化时清空旧健康标记，避免沿用旧凭据的"健康"结果让新配置在挑选中排前。
+				// 配置（密码、UUID 等）有变化时清空旧健康标记并标记失效，避免沿用旧凭据的"健康"结果与僵尸拨号器。
 				configChanged := true
-				var oldEnc string
-				if qErr := tx.QueryRowContext(ctx, `SELECT config_encrypted FROM proxy_nodes WHERE id = ?`, existingID).Scan(&oldEnc); qErr == nil {
+				oldEnc := oldEncByID[existingID]
+				if oldEnc != "" {
 					var oldCfg map[string]any
 					if s.vault.DecryptJSON(oldEnc, &oldCfg) == nil {
 						oldRaw, _ := json.Marshal(oldCfg)
@@ -278,13 +277,18 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 						configChanged = string(oldRaw) != string(newRaw)
 					}
 				}
+				cfgEnc := oldEnc
 				healthReset := ""
-				if configChanged {
-					removedIDs = append(removedIDs, existingID)
-					healthReset = ", latency_ms = NULL, last_test_ok = NULL, last_tested_at = NULL, last_error = NULL"
-				} else if oldEnc != "" {
-					// 配置未变时沿用旧密文：每次重新加密都会因随机 nonce 改变密文，使进行中的测活结果因快照条件不匹配被丢弃。
-					cfgEnc = oldEnc
+				if configChanged || cfgEnc == "" {
+					var encErr error
+					cfgEnc, encErr = s.vault.EncryptJSON(n.Config)
+					if encErr != nil {
+						return encErr
+					}
+					if configChanged {
+						removedIDs = append(removedIDs, existingID)
+						healthReset = ", latency_ms = NULL, last_test_ok = NULL, last_tested_at = NULL, last_error = NULL"
+					}
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE proxy_nodes
@@ -297,6 +301,10 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 					return err
 				}
 				continue
+			}
+			cfgEnc, encErr := s.vault.EncryptJSON(n.Config)
+			if encErr != nil {
+				return encErr
 			}
 			nid := "pnode-" + uuid.NewString()[:10]
 			if _, err := tx.ExecContext(ctx, `

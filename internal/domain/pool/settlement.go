@@ -207,9 +207,10 @@ func WriteLedgerRecordInTx(
 	return err
 }
 
-// RecalculateAccountBurnRateInTx 在给定事务内重新汇总账号下所有活跃计费显卡的小时燃烧速率。
+// RecalculateAccountBurnRateInTx 在给定事务内重新汇总账号下所有实机活跃计费显卡的小时燃烧速率。
+// 演练模式严禁写回共享的 accounts.burn_rate_per_hour，防止虚拟演练污染实机燃烧率与续航估算。
 func RecalculateAccountBurnRateInTx(ctx context.Context, tx *sql.Tx, accountID, mode, nowISO string) error {
-	if accountID == "" {
+	if accountID == "" || mode != string(core.ModeLive) {
 		return nil
 	}
 	var burnRate float64

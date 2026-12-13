@@ -381,13 +381,20 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		if err != nil {
 			return nil, err
 		}
-		purpose := input.Body.Purpose
+		purpose := strings.TrimSpace(input.Body.Purpose)
 		if purpose == "" {
 			purpose = "racer_sse"
 		}
 		t, exp, ttl, err := svc.IssueStreamTicket(purpose, raw)
 		if err != nil {
-			return nil, huma.Error400BadRequest(err.Error())
+			switch {
+			case errors.Is(err, ErrInvalidPurpose):
+				return nil, huma.Error400BadRequest(err.Error())
+			case errors.Is(err, ErrStreamTicketLimitReached):
+				return nil, huma.NewError(http.StatusTooManyRequests, err.Error())
+			default:
+				return nil, huma.Error500InternalServerError("签发实时流票据失败")
+			}
 		}
 		out := &streamTicketOutput{}
 		out.Body.Ticket = t

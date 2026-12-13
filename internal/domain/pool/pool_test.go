@@ -360,12 +360,19 @@ func TestRecheckingUnverifiedReleaseDoesNotSettleAgain(t *testing.T) {
 	if err := env.store.SQL.QueryRow("SELECT COUNT(*) FROM ledger_records WHERE node_id = ?", "node-recheck").Scan(&entries); err != nil || entries != 1 {
 		t.Fatalf("ledger entries = %d, err=%v", entries, err)
 	}
-	// 确认释放后记录自动删除（账单流水保留）。
-	if !strings.Contains(second.Message, "记录已自动清除") {
-		t.Fatalf("confirmed release should auto-clear the record: %s", second.Message)
+	// 实机确认释放后记录保留 72 小时对账结算窗（账单流水保留），用户可随时手动清除。
+	if !strings.Contains(second.Message, "保留 72 小时") {
+		t.Fatalf("实机确认释放应提示保留 72 小时对账记录：%s", second.Message)
+	}
+	retained, err := env.svc.GetNode(ctx, "node-recheck")
+	if err != nil || retained.Status != "stopped" || !retained.VerifiedStopped || !retained.CanClearStoppedGPU {
+		t.Fatalf("实机确认释放后应在结算窗内保留已确认停机记录：%+v err=%v", retained, err)
+	}
+	if cleared, cErr := env.svc.ClearStoppedNodes(ctx, []string{"node-recheck"}, "test"); cErr != nil || cleared.Removed != 1 {
+		t.Fatalf("用户主动清除已停机记录应立即生效：%+v err=%v", cleared, cErr)
 	}
 	if _, err := env.svc.GetNode(ctx, "node-recheck"); err == nil {
-		t.Fatal("confirmed release should remove the node record")
+		t.Fatal("手动清除后节点记录应被删除")
 	}
 }
 
@@ -536,9 +543,18 @@ func TestPoolKeepAliveDistLockSessionGoneAndOrphanScan(t *testing.T) {
 	if cnt, err := env.svc.RunKeepAliveTick(ctx); err != nil || cnt != 1 {
 		t.Fatalf("SessionGone 巡检应命中 1 个节点，实际 %d %v", cnt, err)
 	}
-	// 会话回收后节点被标记停止，并在同一轮保活结束时自动删除记录。
-	if goneNode, err := env.svc.GetNode(ctx, "node-ka"); err == nil {
-		t.Fatalf("会话回收后节点记录应被自动删除: %+v", goneNode)
+	// 会话回收后实机节点标记为已确认停机，72 小时对账结算窗内保留护账，超窗后自动清理。
+	goneNode, err := env.svc.GetNode(ctx, "node-ka")
+	if err != nil || goneNode.Status != "stopped" || !goneNode.VerifiedStopped || goneNode.KeepAliveEnabled {
+		t.Fatalf("会话回收后节点应标记为已确认停机并保留 72 小时结算窗: %+v err=%v", goneNode, err)
+	}
+	// 推进至超过 72 小时结算窗，自动清理应删除该已停机实机记录。
+	env.svc.SetNowFunc(func() time.Time { return startAt.Add(10*time.Minute + 72*time.Hour + time.Second) })
+	if purged := env.svc.PurgeStoppedCloudNodes(ctx, "keepalive-worker"); purged != 1 {
+		t.Fatalf("超过 72 小时结算窗后应自动删除 1 条已停机实机卡，实际 %d", purged)
+	}
+	if _, err := env.svc.GetNode(ctx, "node-ka"); err == nil {
+		t.Fatal("超窗自动清理后节点记录应已删除")
 	}
 	var depSt string
 	_ = env.store.SQL.QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id = 'dep-ka'`).Scan(&depSt)

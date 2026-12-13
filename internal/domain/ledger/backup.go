@@ -470,16 +470,19 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				if cat == "" {
 					cat = "custom"
 				}
-				wfVal := r.Workflow
-				if wfVal == nil {
-					wfVal = map[string]any{}
-				}
+				wfVal := normalizeBackupWorkflow(r.Workflow)
 				epVal := r.ExtractedParams
 				if epVal == nil {
 					epVal = []any{}
 				}
-				wfRaw, _ := json.Marshal(wfVal)
-				epRaw, _ := json.Marshal(epVal)
+				wfRaw, wfErr := json.Marshal(wfVal)
+				if wfErr != nil {
+					return fmt.Errorf("%w: 自定义配方工作流配置序列化失败", ErrInvalidLedgerInput)
+				}
+				epRaw, epErr := json.Marshal(epVal)
+				if epErr != nil {
+					return fmt.Errorf("%w: 自定义配方提取参数序列化失败", ErrInvalidLedgerInput)
+				}
 				if _, execErr := tx.ExecContext(
 					ctx,
 					`INSERT INTO recipes (

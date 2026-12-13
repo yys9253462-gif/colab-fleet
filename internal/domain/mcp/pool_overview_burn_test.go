@@ -59,7 +59,8 @@ func TestPoolOverviewMatchesLedgerForBillableNodes(t *testing.T) {
 			Result struct {
 				IsError bool `json:"isError"`
 				Summary struct {
-					Rate *float64 `json:"burn_rate_per_hour"`
+					Rate   *float64 `json:"burn_rate_per_hour"`
+					Runway *float64 `json:"estimated_runway_hours"`
 				} `json:"structuredContent"`
 			} `json:"result"`
 		}
@@ -68,6 +69,13 @@ func TestPoolOverviewMatchesLedgerForBillableNodes(t *testing.T) {
 		}
 		if rate := *billing.Result.Summary.Rate; rate != summary.ActiveBurnRatePerHour {
 			t.Errorf("MCP 账单燃速=%v，账本燃速=%v", rate, summary.ActiveBurnRatePerHour)
+		}
+		if want := summary.EstimatedRunwayHours; want == nil {
+			if billing.Result.Summary.Runway != nil {
+				t.Errorf("账本无续航折算，MCP 账单摘要却给出 %.4f 小时续航", *billing.Result.Summary.Runway)
+			}
+		} else if billing.Result.Summary.Runway == nil || *billing.Result.Summary.Runway != *want {
+			t.Errorf("MCP 账单续航=%v，账本=%.4f 小时", billing.Result.Summary.Runway, *want)
 		}
 		if want := summary.EstimatedRunwayHours; want == nil {
 			if got.Runway != nil {

@@ -29,6 +29,8 @@ import { buildReadableDownloadName } from "./downloadName";
 import {
   classifyPlaygroundError,
   decodeBase64ToBlobUrl,
+  isSafeMediaMime,
+  sanitizeMediaMime,
   type PlaygroundErrorGuide
 } from "./errorGuidance";
 
@@ -271,11 +273,13 @@ async function generateVideo(): Promise<void> {
       throw new Error(translateHttpError(res.status, parsedErr, rawErr));
     }
 
-    // 路径一：上游直接返回裸 video/mp4 或二进制视频流
+    // 路径一：上游直接返回裸 video/mp4 或二进制视频流（统一收口为白名单视频类型）
     if (contentType.startsWith("video/") || contentType.includes("application/octet-stream")) {
-      const blob = await res.blob();
+      const rawBlob = await res.blob();
       if (isUnmounted || controller.signal.aborted) return;
-      if (blob.size === 0) throw new Error("服务端返回了空的视频二进制流");
+      if (rawBlob.size === 0) throw new Error("服务端返回了空的视频二进制流");
+      const safeType = sanitizeMediaMime(contentType, "video/mp4", "video");
+      const blob = new Blob([rawBlob], { type: safeType });
       const videoUrl = URL.createObjectURL(blob);
       const resultLabel = simulated ? "演练样片（未调用真实模型）" : "直出 MP4 视频流";
       const meta = `${resultLabel} · ${formatBytes(blob.size)} · 耗时 ${elapsedSec.value} 秒`;
@@ -334,10 +338,14 @@ async function generateVideo(): Promise<void> {
     let videoUrl = "";
     let isBlob = false;
     if (first?.b64_json) {
-      videoUrl = decodeBase64ToBlobUrl(first.b64_json, first.mime_type || "video/mp4");
+      const declaredMime = first.mime_type?.trim();
+      if (declaredMime && !isSafeMediaMime(declaredMime, "video")) {
+        throw new Error("服务端返回的视频媒体类型不受支持，已安全拦截");
+      }
+      videoUrl = decodeBase64ToBlobUrl(first.b64_json, declaredMime || "video/mp4", "video");
       isBlob = true;
-    } else if (directUrl.startsWith("data:")) {
-      videoUrl = decodeBase64ToBlobUrl(directUrl, "video/mp4");
+    } else if (/^data:/i.test(directUrl.trim())) {
+      videoUrl = decodeBase64ToBlobUrl(directUrl, "video/mp4", "video");
       isBlob = true;
     } else if (isSafeMediaUrl(directUrl)) {
       videoUrl = directUrl.trim();

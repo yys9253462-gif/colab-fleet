@@ -45,6 +45,54 @@ function Format-NexusArgument([string]$value) {
     return '"' + ($value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
 
+function Start-NexusProcess([Diagnostics.ProcessStartInfo]$info) {
+    # .NET Framework 4.x 在重定向标准输入且输入编码带前导字节序标记（如 CP65001）时，
+    # 会在启动进程阶段自动向管道写入 3 字节 0xEF 0xBB 0xBF。启动前强制切为无 BOM 的 UTF-8 并在返回后恢复。
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $previousEncoding = $null
+    $changed = $false
+    if ($info.RedirectStandardInput) {
+        try {
+            $currentEncoding = [Console]::InputEncoding
+            if ($null -eq $currentEncoding -or $currentEncoding.GetPreamble().Length -gt 0) {
+                $previousEncoding = $currentEncoding
+                [Console]::InputEncoding = $utf8NoBom
+                $changed = $true
+            }
+        } catch {
+            # 脱离控制台句柄时无法修改控制台代码页，交由无 BOM 原始字节流写入与循环 EOF 检测兜底。
+        }
+    }
+    try {
+        return [Diagnostics.Process]::Start($info)
+    } finally {
+        if ($changed -and $null -ne $previousEncoding) {
+            try { [Console]::InputEncoding = $previousEncoding } catch {}
+        }
+    }
+}
+
+function Close-NexusStandardInput($process) {
+    # 优先关闭底层字节流，避免外层 StreamWriter 在关闭阶段意外冲刷编码前导字节。
+    try { $process.StandardInput.BaseStream.Flush() } catch {}
+    try { $process.StandardInput.BaseStream.Close() } catch {}
+    try { $process.StandardInput.Close() } catch {}
+}
+
+function Wait-NexusWorkerShutdown([IO.Stream]$inputPipe, $session, [int]$pollMs = 500) {
+    # 持续排空标准输入管道直至 ReadAsync 返回 0（真正流结束 EOF），避免任何意外首字节（如 0xEF）触发误退出。
+    $buffer = New-Object byte[] 64
+    while ($true) {
+        $signal = $inputPipe.ReadAsync($buffer, 0, $buffer.Length)
+        while (-not $signal.Wait($pollMs)) {
+            if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
+        }
+        $bytesRead = $signal.GetAwaiter().GetResult()
+        if ($bytesRead -eq 0) { return }
+        if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
+    }
+}
+
 function Get-NexusTarget([string]$name, [string]$registrationId) {
     # 部分 WSL 会将 --distribution 参数上的引号视为名称本身。
     if ($registrationId -and $name -notmatch '^[\p{L}\p{N}_][\p{L}\p{N}_.-]*$') {
@@ -68,10 +116,10 @@ function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     if (-not $GuestOutput) { [void]$info.EnvironmentVariables.Remove('WSL_UTF8') }
-    $process = [Diagnostics.Process]::Start($info)
+    $process = Start-NexusProcess $info
     $buffer = [IO.MemoryStream]::new()
     try {
-        $process.StandardInput.Close()
+        Close-NexusStandardInput $process
         $out = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
         $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $probe = $arguments -in '--status','--help'
@@ -229,9 +277,9 @@ function Invoke-NexusWSLSetup([string[]]$options) {
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $process = [Diagnostics.Process]::Start($info)
+    $process = Start-NexusProcess $info
     try {
-        $process.StandardInput.Close()
+        Close-NexusStandardInput $process
         $out = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $process.WaitForExit()
@@ -354,7 +402,7 @@ function Publish-NexusPanel([int]$port) {
 
 function Install-NexusGuest([int]$preferredPort) {
     $file = Join-Path $PSScriptRoot 'install-wsl2-guest.sh'
-    $utf8 = [Text.UTF8Encoding]::new($false)
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
     $guest = [IO.File]::ReadAllText($file, $utf8).Replace("`r`n", "`n")
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $script:NexusWSL
@@ -366,7 +414,7 @@ function Install-NexusGuest([int]$preferredPort) {
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     $info.StandardOutputEncoding = $utf8
-    $process = [Diagnostics.Process]::Start($info)
+    $process = Start-NexusProcess $info
     try {
         # WSL 本身可能打印包含本机网络信息的诊断。界面只接收客体脚本的受控事件。
         $discard = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
@@ -386,7 +434,7 @@ function Install-NexusGuest([int]$preferredPort) {
             } else { [void]$write.Wait(10) }
         }
         [void]$write.GetAwaiter().GetResult()
-        $process.StandardInput.Close()
+        Close-NexusStandardInput $process
         $port = 0
         $published = $false
         $complete = $false
@@ -490,7 +538,7 @@ function Start-NexusGuestSession {
     $info.RedirectStandardInput = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
-    $guest = [Diagnostics.Process]::Start($info)
+    $guest = Start-NexusProcess $info
     try {
         # 独立排空，WSL 诊断不能混入 GUI 事件流。
         $null = $guest.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
@@ -504,7 +552,7 @@ function Start-NexusGuestSession {
 
 function Stop-NexusGuestSession($guest) {
     try {
-        try { $guest.StandardInput.Close() } catch {}
+        Close-NexusStandardInput $guest
         if (-not $guest.WaitForExit(2000)) {
             try { $guest.Kill() } catch { if (-not $guest.HasExited) { throw } }
             [void]$guest.WaitForExit(2000)
@@ -557,7 +605,11 @@ function Confirm-NexusGuest([int]$port) {
 
 if ($MyInvocation.InvocationName -ne '.') {
     try {
-        if ($GuiWorker) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+        if ($GuiWorker) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            try { [Console]::OutputEncoding = $utf8NoBom } catch {}
+            try { [Console]::InputEncoding = $utf8NoBom } catch {}
+        }
         $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber
         if ([int]$os.CurrentBuildNumber -lt 19041) {
             throw '自动安装需要 Windows 10 2004（内部版本 19041）或更新版本，或 Windows 11。请先更新 Windows。'
@@ -582,13 +634,10 @@ if ($MyInvocation.InvocationName -ne '.') {
             $url = "http://127.0.0.1:$port/"
             Write-NexusEvent ready ready '面板和官方 Colab CLI 均已就绪，可以接入 Google 账号。' $url
             if ($GuiWorker) {
-                # 窗口保留标准输入管道。窗口关闭（包括意外退出）时 EOF 通知本进程释放 WSL 保活。
+                # 窗口保留标准输入管道。窗口关闭（包括意外退出）时仅在读到真正 EOF（0 字节）后释放 WSL 保活。
                 $inputPipe = [Console]::OpenStandardInput()
                 try {
-                    $signal = $inputPipe.ReadAsync((New-Object byte[] 1), 0, 1)
-                    while (-not $signal.Wait(500)) {
-                        if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
-                    }
+                    Wait-NexusWorkerShutdown $inputPipe $session
                 } finally { $inputPipe.Dispose() }
             } else {
                 Write-Host '使用云卡面板期间请保留本窗口。'

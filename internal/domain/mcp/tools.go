@@ -107,6 +107,11 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 	if err := reader.Commit(); err != nil {
 		return nil, err
 	}
+	// 与账本汇总口径保持一致：仅真实云端口径使用真实账号可调度余额折算续航，演练模式返回 nil 绝不混算。
+	var estimatedRunway *float64
+	if mode == string(core.ModeLive) {
+		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, nodeBurnRate)
+	}
 	return map[string]any{
 		"mode":                      mode,
 		"total_accounts":            totalAccounts,
@@ -115,7 +120,7 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
 		"total_burn_rate_per_hour":  ledger.RoundFloat(nodeBurnRate, 4),
-		"estimated_runway_hours":    ledger.EstimateRunwayHours(dispatchableBalance, nodeBurnRate),
+		"estimated_runway_hours":    estimatedRunway,
 		"total_nodes":               totalNodes,
 		"running_nodes":             runningNodes,
 		"warm_nodes":                warmNodes,
@@ -382,6 +387,11 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		return nil, fmt.Errorf("结束读取账单快照失败: %w", err)
 	}
 	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
+	// 与账本汇总口径保持一致：仅真实云端口径使用真实账号可调度余额折算续航，演练模式返回 nil 绝不混算。
+	var estimatedRunway *float64
+	if mode == string(core.ModeLive) {
+		estimatedRunway = ledger.EstimateRunwayHours(dispatchableBalance, totalBurn)
+	}
 
 	return map[string]any{
 		"mode":                      mode,
@@ -391,7 +401,7 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		"total_cu_balance":          math.Round(totalBalance*10000) / 10000,
 		"dispatchable_cu_remaining": math.Round(dispatchableBalance*10000) / 10000,
 		"burn_rate_per_hour":        ledger.RoundFloat(totalBurn, 4),
-		"estimated_runway_hours":    ledger.EstimateRunwayHours(dispatchableBalance, totalBurn),
+		"estimated_runway_hours":    estimatedRunway,
 		"checked_at":                nowISO,
 	}, nil
 }
@@ -436,17 +446,87 @@ func (s *Service) toolClaimOrRaceGPU(ctx context.Context, args map[string]any) (
 	return s.claimGPU(ctx, minVRAM, gpuPriority, strings.TrimSpace(holder))
 }
 
+func (s *Service) toolUnlockNode(ctx context.Context, args map[string]any) (map[string]any, error) {
+	nodeID, ok := args["node_id"].(string)
+	if !ok || strings.TrimSpace(nodeID) == "" {
+		return nil, fmt.Errorf("unlock_node 必须提供非空字符串参数 node_id")
+	}
+	var holder string
+	if raw, exists := args["holder"]; exists && raw != nil {
+		v, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("unlock_node 的 holder 参数必须为字符串")
+		}
+		holder = strings.TrimSpace(v)
+	}
+	var reason string
+	if raw, exists := args["reason"]; exists && raw != nil {
+		v, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("unlock_node 的 reason 参数必须为字符串")
+		}
+		reason = strings.TrimSpace(v)
+	}
+	if s.unlockNode == nil {
+		return nil, fmt.Errorf("当前服务未挂载算力节点仅解锁回调（unlock_node 不可用）")
+	}
+	return s.unlockNode(ctx, strings.TrimSpace(nodeID), holder, reason)
+}
+
 func (s *Service) toolReleaseNode(ctx context.Context, args map[string]any) (map[string]any, error) {
-	nodeID, _ := args["node_id"].(string)
-	if strings.TrimSpace(nodeID) == "" {
-		return nil, fmt.Errorf("release_node 必须提供非空 node_id 参数")
+	nodeID, ok := args["node_id"].(string)
+	if !ok || strings.TrimSpace(nodeID) == "" {
+		return nil, fmt.Errorf("release_node 必须提供非空字符串参数 node_id")
+	}
+	var action string
+	if raw, exists := args["action"]; exists && raw != nil {
+		v, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("release_node 的 action 参数必须为字符串（unlock 或 stop）")
+		}
+		action = strings.ToLower(strings.TrimSpace(v))
+	}
+	if action != "" && action != "unlock" && action != "stop" {
+		return nil, fmt.Errorf("release_node 的 action 仅支持 unlock（仅释放独占锁）或 stop（高危停机回收）")
+	}
+	var confirmStop bool
+	if raw, exists := args["confirm_stop"]; exists && raw != nil {
+		v, ok := raw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("release_node 的 confirm_stop 参数必须为布尔值")
+		}
+		confirmStop = v
+	}
+	var force bool
+	if raw, exists := args["force"]; exists && raw != nil {
+		v, ok := raw.(bool)
+		if !ok {
+			return nil, fmt.Errorf("release_node 的 force 参数必须为布尔值")
+		}
+		force = v
+	}
+	var reason string
+	if raw, exists := args["reason"]; exists && raw != nil {
+		v, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("release_node 的 reason 参数必须为字符串")
+		}
+		reason = strings.TrimSpace(v)
+	}
+	if action == "unlock" {
+		if confirmStop {
+			return nil, fmt.Errorf("release_node 不能同时传入 action=unlock 与 confirm_stop=true，请明确选择仅解锁或停机回收")
+		}
+		return s.toolUnlockNode(ctx, args)
+	}
+	// 防止智能体误以为 release_node 仅释放独占锁而无条件销毁在线显卡及全部在线模型。
+	if action != "stop" && !confirmStop {
+		return nil, fmt.Errorf("安全拦截：release_node 会停机回收算力节点并级联下线该节点上的全部在线模型；若仅需解除独占锁并保留节点，请改用 unlock_node 工具（或显式传 action=\"unlock\"）；如确认执行停机回收，请显式传入 confirm_stop=true 或 action=\"stop\"")
 	}
 	if s.releaseNode == nil {
-		return nil, fmt.Errorf("当前服务未挂载算力节点释放/停机回调（release_node 不可用）")
+		return nil, fmt.Errorf("当前服务未挂载算力节点停机回收回调（release_node 不可用）")
 	}
-	force, _ := args["force"].(bool)
-	reason, _ := args["reason"].(string)
-	return s.releaseNode(ctx, strings.TrimSpace(nodeID), force, strings.TrimSpace(reason))
+	return s.releaseNode(ctx, strings.TrimSpace(nodeID), force, reason)
 }
 
 func (s *Service) toolDeployRecipe(ctx context.Context, args map[string]any) (map[string]any, error) {

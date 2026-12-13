@@ -127,11 +127,27 @@ func reconcileLiveCUBalanceTx(
 			return 0, err
 		}
 	} else if target > 0 {
+		// 历史批次可能已被全部清理为空（此时账号余额为 0，而累计授信保留着历史总额），
+		// 需按超出原余额的实际新增额度写入 newGrant，确保清批后新充值准确累加到累计授信；
+		// 对于尚未拆批的历史裸余额账号，仅计入超出原裸余额的新增部分，避免重复叠加。
+		var oldBalance, oldTotalGranted float64
+		if err := tx.QueryRowContext(
+			ctx,
+			`SELECT cu_balance, cu_total_granted FROM accounts WHERE id = ?`,
+			accountID,
+		).Scan(&oldBalance, &oldTotalGranted); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		newGrant = round4(math.Max(0, target-round4(math.Max(0, oldBalance))))
+		batchNote := "谷歌官方首次同步余额"
+		if oldTotalGranted > 0 && newGrant > 0 {
+			batchNote = "谷歌官方余额增额同步"
+		}
 		if _, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
 			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			"batch-"+uuid.NewString()[:10], accountID, target, target, nowISO, expiresISO, "谷歌官方首次同步余额",
+			"batch-"+uuid.NewString()[:10], accountID, target, target, nowISO, expiresISO, batchNote,
 		); err != nil {
 			return 0, err
 		}

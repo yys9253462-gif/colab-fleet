@@ -88,10 +88,14 @@ func splitTopLevelComma(s string) []string {
 		}
 		switch ch {
 		case '"':
-			inDouble = true
+			if isQuoteStart(s, i) {
+				inDouble = true
+			}
 			cur.WriteByte(ch)
 		case '\'':
-			inSingle = true
+			if isQuoteStart(s, i) {
+				inSingle = true
+			}
 			cur.WriteByte(ch)
 		case '{':
 			depthBrace++
@@ -146,19 +150,27 @@ func splitYAMLKeyValue(line string) (string, string, bool) {
 		}
 		if inSingle {
 			if ch == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
 		}
 		switch ch {
 		case '"':
-			inDouble = true
+			if isQuoteStart(line, i) {
+				inDouble = true
+			}
 		case '\'':
-			inSingle = true
+			if isQuoteStart(line, i) {
+				inSingle = true
+			}
 		case ':':
 			// 键后冒号必须在行尾或紧跟空白（避免切裂 URL 或 IPv6）
 			keyPart := strings.TrimSpace(line[:i])
-			quotedKey := len(keyPart) >= 2 && keyPart[0] == '"' && keyPart[len(keyPart)-1] == '"'
+			quotedKey := len(keyPart) >= 2 && ((keyPart[0] == '"' && keyPart[len(keyPart)-1] == '"') || (keyPart[0] == '\'' && keyPart[len(keyPart)-1] == '\''))
 			if quotedKey || i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t' {
 				key := unquoteYAMLScalar(strings.TrimSpace(line[:i]))
 				val := strings.TrimSpace(line[i+1:])
@@ -205,15 +217,23 @@ func stripYAMLComment(line string) string {
 		}
 		if inSingle {
 			if ch == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
 		}
 		switch ch {
 		case '"':
-			inDouble = true
+			if isQuoteStart(line, i) {
+				inDouble = true
+			}
 		case '\'':
-			inSingle = true
+			if isQuoteStart(line, i) {
+				inSingle = true
+			}
 		case '#':
 			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
 				return line[:i]
@@ -245,15 +265,23 @@ func isBalancedFlow(s string) bool {
 		}
 		if inSingle {
 			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
 		}
 		switch ch {
 		case '"':
-			inDouble = true
+			if isQuoteStart(s, i) {
+				inDouble = true
+			}
 		case '\'':
-			inSingle = true
+			if isQuoteStart(s, i) {
+				inSingle = true
+			}
 		case '{':
 			depthBrace++
 		case '}':
@@ -265,6 +293,27 @@ func isBalancedFlow(s string) bool {
 		}
 	}
 	return depthBrace <= 0 && depthBracket <= 0
+}
+
+// isQuoteStart 依据 YAML 标量边界判定位置 i 是否为引号字符串或流式集合起点。
+// 仅当位于开头，或跳过前导空白后紧接 YAML 结构分隔符（: , [ { 或列表项 -）时才返回 true，
+// 防止未加引号的节点名称中含撇号（如 Tom's US、Côte d'Ivoire）误进入单引号状态吞噬后续节点。
+func isQuoteStart(s string, i int) bool {
+	j := i - 1
+	for j >= 0 && (s[j] == ' ' || s[j] == '\t') {
+		j--
+	}
+	if j < 0 {
+		return true
+	}
+	switch s[j] {
+	case ':', ',', '[', '{':
+		return true
+	case '-':
+		return j == 0 || s[j-1] == ' ' || s[j-1] == '\t'
+	default:
+		return false
+	}
 }
 
 func countLeadingIndent(s string) int {

@@ -9,6 +9,11 @@ export function canRaceNormally(acc: Account): boolean {
 export function publicBalanceUnreported(acc: Account): boolean {
   return acc.cu_balance_reported === false && (!acc.cli_managed || acc.cli_web_oauth);
 }
+
+/** 公开网页授权账号受后端单选限制（persistence.go），不能参与默认全池或多号混跑。 */
+export function isPublicGrantAccount(acc: Account): boolean {
+  return Boolean(acc.cli_web_oauth) || publicBalanceUnreported(acc);
+}
 export function balanceLabel(acc: Account, single: boolean): string {
   if (acc.cu_balance_reported === false && acc.cli_web_oauth) return "余额未公开";
   if (acc.cu_balance_reported === false) return acc.cli_managed ? "待同步" : "未公开";

@@ -86,7 +86,7 @@ func (s *Service) UpdateDeploymentTuning(ctx context.Context, depID string, cfg 
 	if err := validateRuntimeTuning(&cfg, dep.TuningProtocol); err != nil {
 		return RecipeDeploymentOut{}, err
 	}
-	if err := s.validateDeploymentAudioTuning(ctx, dep, cfg); err != nil {
+	if err := s.validateDeploymentAudioTuning(ctx, dep, dep.ModelName, cfg); err != nil {
 		return RecipeDeploymentOut{}, err
 	}
 	if cfg.Steps != nil {
@@ -107,7 +107,40 @@ func (s *Service) UpdateDeploymentTuning(ctx context.Context, depID string, cfg 
 	return s.getDeploymentOut(ctx, dep.ID, publicOrigin, nil)
 }
 
-func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeDeploymentOut, cfg RuntimeTuningConfig) error {
+type customVoiceProfile struct {
+	Name       string
+	Kind       string
+	TrainModel string
+	HasAudio   bool
+}
+
+// lookupCustomVoiceProfile 按不区分大小写的规范键查询「我的音色」自定义音色表（voice_profiles）。
+// 未登记或参考录音为空的克隆音色返回 nil，交由模型内置音色表判定。
+func (s *Service) lookupCustomVoiceProfile(ctx context.Context, voice string) (*customVoiceProfile, error) {
+	key := strings.ToLower(strings.TrimSpace(voice))
+	if key == "" {
+		return nil, nil
+	}
+	var vp customVoiceProfile
+	var hasAudio int
+	err := s.store.Reader().QueryRowContext(ctx, `
+SELECT name, kind, train_model,
+       CASE WHEN ref_audio IS NOT NULL AND LENGTH(ref_audio) > 0 THEN 1 ELSE 0 END
+FROM voice_profiles WHERE name_key = ?`, key).Scan(&vp.Name, &vp.Kind, &vp.TrainModel, &hasAudio)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询自定义音色库失败: %w", err)
+	}
+	vp.HasAudio = hasAudio == 1
+	if vp.Kind != "lora" && !vp.HasAudio {
+		return nil, nil
+	}
+	return &vp, nil
+}
+
+func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeDeploymentOut, modelName string, cfg RuntimeTuningConfig) error {
 	if !strings.Contains(dep.TuningProtocol, "audio") {
 		return nil
 	}
@@ -125,8 +158,31 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 	if cfg.Speed != nil {
 		speed = *cfg.Speed
 	}
-	controls := catalog.BuiltinAudioControls(dep.ModelName)
-	if err := controls.Validate(voice, format, speed, cfg.Steps != nil, cfg.Seed != nil); err != nil {
+	targetModel := strings.TrimSpace(modelName)
+	if targetModel == "" {
+		targetModel = dep.ModelName
+	}
+	controls := catalog.BuiltinAudioControls(targetModel)
+	var lookupErr error
+	err = controls.ValidateWithCustomVoice(voice, format, speed, cfg.Steps != nil, cfg.Seed != nil, func(v string) (catalog.CustomVoiceSpec, bool, error) {
+		vp, qErr := s.lookupCustomVoiceProfile(ctx, v)
+		if qErr != nil {
+			lookupErr = qErr
+			return catalog.CustomVoiceSpec{}, false, qErr
+		}
+		if vp == nil {
+			return catalog.CustomVoiceSpec{}, false, nil
+		}
+		return catalog.CustomVoiceSpec{
+			Name:       vp.Name,
+			Kind:       vp.Kind,
+			TrainModel: vp.TrainModel,
+		}, true, nil
+	})
+	if err != nil {
+		if lookupErr != nil {
+			return lookupErr
+		}
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 	return nil
@@ -139,15 +195,6 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		return DeploymentReconfigureResponse{}, err
 	}
 	defer release()
-	if req.RuntimeTuning != nil {
-		if err := validateRuntimeTuning(req.RuntimeTuning, dep.TuningProtocol); err != nil {
-			return DeploymentReconfigureResponse{}, err
-		}
-		if err := s.validateDeploymentAudioTuning(ctx, dep, *req.RuntimeTuning); err != nil {
-			return DeploymentReconfigureResponse{}, err
-		}
-	}
-
 	// 检测引擎启动级参数是否实际发生变化
 	mergedParams := make(map[string]any, len(dep.Params)+len(req.Params))
 	for k, v := range dep.Params {
@@ -162,6 +209,21 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			engineChanged = true
 		}
 		mergedParams[k] = v
+	}
+
+	if req.RuntimeTuning != nil {
+		if err := validateRuntimeTuning(req.RuntimeTuning, dep.TuningProtocol); err != nil {
+			return DeploymentReconfigureResponse{}, err
+		}
+		targetModel := dep.ModelName
+		if engineChanged {
+			if recCheck, rErr := s.GetRecipe(ctx, dep.RecipeID); rErr == nil {
+				targetModel = resolveModelName(recCheck, mergedParams)
+			}
+		}
+		if err := s.validateDeploymentAudioTuning(ctx, dep, targetModel, *req.RuntimeTuning); err != nil {
+			return DeploymentReconfigureResponse{}, err
+		}
 	}
 
 	nextTuning := dep.RuntimeTuning

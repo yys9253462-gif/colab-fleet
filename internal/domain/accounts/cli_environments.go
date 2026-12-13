@@ -398,6 +398,8 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 	if err != nil {
 		return out, err
 	}
+	// 登记核验身份时尚未形成账号独立代理，统一回退注入系统默认出口代理以打通受限网络。
+	profile.SetDefaultProxy(s.resolveSystemDefaultProxy(ctx))
 	check, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	identity, err := profile.WhoAmI(check)

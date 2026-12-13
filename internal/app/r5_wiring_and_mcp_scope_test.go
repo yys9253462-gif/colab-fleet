@@ -116,7 +116,7 @@ func TestR5AppWiringBackupGatewayCacheInvalidateAndMCPReadOnlyEndToEnd(t *testin
 		t.Fatalf("端到端 mcp_read 越权调 exec_code 应返 403，实际 %d: %s", recRODeny.Code, recRODeny.Body.String())
 	}
 
-	// 完整 mcp 密钥 tools/list 仍返全部 11 工具
+	// 完整 mcp 密钥 tools/list 返全部 12 工具（含拆出的安全写工具 unlock_node）
 	recRWList := postMCP(rwRaw, `{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)
 	var rwList struct {
 		Result struct {
@@ -124,8 +124,8 @@ func TestR5AppWiringBackupGatewayCacheInvalidateAndMCPReadOnlyEndToEnd(t *testin
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recRWList.Body.Bytes(), &rwList)
-	if recRWList.Code != http.StatusOK || len(rwList.Result.Tools) != 11 {
-		t.Fatalf("端到端完整 mcp tools/list 应返 11 工具，实际 code=%d len=%d", recRWList.Code, len(rwList.Result.Tools))
+	if recRWList.Code != http.StatusOK || len(rwList.Result.Tools) != 12 {
+		t.Fatalf("端到端完整 mcp tools/list 应返 12 工具，实际 code=%d len=%d", recRWList.Code, len(rwList.Result.Tools))
 	}
 
 	// 3. 验证关闭 TrustProxyHeaders 时 GET /api/mcp/snippet 忽略伪造转发头，使用 PublicBaseURL。

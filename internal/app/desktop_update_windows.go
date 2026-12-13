@@ -49,6 +49,49 @@ func processStart(pid int) int64 {
 	return created.Nanoseconds()
 }
 
+// isWindowsFileBusy 判断是否为 Windows 常见的短暂文件占用或共享冲突错误。
+func isWindowsFileBusy(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+// renameDesktopFileWithRetry 在 Windows 下遇到短暂共享冲突或权限占用时执行退避重试，避免并发读取导致原子替换失败。
+func renameDesktopFileWithRetry(from, to string, maxAttempts int, delay time.Duration) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err = os.Rename(from, to); err == nil {
+			return nil
+		}
+		if !isWindowsFileBusy(err) || attempt == maxAttempts-1 {
+			return err
+		}
+		time.Sleep(delay)
+	}
+	return err
+}
+
+// readDesktopFileWithRetry 读取状态文件时容忍与更新助手写入瞬间的短暂共享冲突。
+func readDesktopFileWithRetry(path string, maxAttempts int, delay time.Duration) ([]byte, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var raw []byte
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		raw, err = os.ReadFile(path)
+		if err == nil || os.IsNotExist(err) {
+			return raw, err
+		}
+		if !isWindowsFileBusy(err) || attempt == maxAttempts-1 {
+			return nil, err
+		}
+		time.Sleep(delay)
+	}
+	return nil, err
+}
+
 func setDesktopProgress(data, tag, state, msg string, pid int) error {
 	root := filepath.Join(data, "desktop-updates")
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -64,6 +107,9 @@ func setDesktopProgress(data, tag, state, msg string, pid int) error {
 	}
 	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(progress)
+	if err == nil {
+		err = f.Sync()
+	}
 	closeErr := f.Close()
 	if err != nil {
 		return err
@@ -71,7 +117,8 @@ func setDesktopProgress(data, tag, state, msg string, pid int) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), filepath.Join(root, "status.json"))
+	// Windows 下前端轮询读取 status.json 或杀软短暂扫描时可能触发共享冲突，增加短退避重试避免成功升级误报失败。
+	return renameDesktopFileWithRetry(f.Name(), filepath.Join(root, "status.json"), 25, 40*time.Millisecond)
 }
 
 func inspectPanelUpdate(s core.Settings) panelUpdatePlatform {
@@ -87,13 +134,19 @@ func inspectPanelUpdate(s core.Settings) panelUpdatePlatform {
 		return result
 	}
 	var st desktopProgress
-	raw, err := os.ReadFile(filepath.Join(s.DataDir, "desktop-updates", "status.json"))
+	raw, err := readDesktopFileWithRetry(filepath.Join(s.DataDir, "desktop-updates", "status.json"), 10, 25*time.Millisecond)
 	if os.IsNotExist(err) {
 		return result
 	}
-	if err != nil || json.Unmarshal(raw, &st) != nil {
+	if err != nil {
 		result.Supported = false
 		result.Hint = "无法读取 desktop-updates/status.json，请检查数据目录权限或使用官方发行页。"
+		return result
+	}
+	if json.Unmarshal(raw, &st) != nil {
+		// 状态文件损坏或截断时不永久锁死自更新入口，降级为可重新发起更新的失败提示态。
+		result.State = "failed"
+		result.Message = "上次更新状态文件已损坏，请核对当前版本后重新检查并重试。"
 		return result
 	}
 	result.State, result.Tag, result.Message = st.State, st.Tag, st.Message
@@ -281,15 +334,21 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 }
 
 func copyDesktopFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
+	return copyDesktopFileToHandle(src, out)
+}
+
+// copyDesktopFileToHandle 将源文件完整拷贝到已创建的目标句柄并落盘关闭，避免先删后建临时文件产生竞态窗口。
+func copyDesktopFileToHandle(src string, out *os.File) error {
+	in, err := os.Open(src)
+	if err != nil {
+		_ = out.Close()
+		return err
+	}
+	defer in.Close()
 	_, err = io.Copy(out, in)
 	if err == nil {
 		err = out.Sync()

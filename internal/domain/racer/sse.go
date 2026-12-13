@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/auth"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 )
 
 // MountSSE 在 chi 路由上挂载 GET /api/racer/stream 实时服务器推送事件（SSE）端点。
@@ -30,6 +31,13 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			return
 		}
 
+		ctx := req.Context()
+		streamMode := resolveStreamMode(req, svc)
+		lastEventID := parseLastEventID(req)
+		replayCount := parseQueryInt(req.URL.Query().Get("replay"), 10, 0, 80)
+		onceOnly := strings.EqualFold(strings.TrimSpace(req.URL.Query().Get("once")), "true") ||
+			strings.TrimSpace(req.URL.Query().Get("once")) == "1"
+
 		flusher, canFlush := w.(http.Flusher)
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
@@ -37,37 +45,44 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
-		replayCount := parseQueryInt(req.URL.Query().Get("replay"), 10, 0, 80)
-		onceOnly := strings.EqualFold(strings.TrimSpace(req.URL.Query().Get("once")), "true") ||
-			strings.TrimSpace(req.URL.Query().Get("once")) == "1"
+		// 先注册事件总线订阅，再读取历史回放并按单调序号去重游标衔接，彻底消除回放与订阅窗口间的漏消息竞态。
+		var (
+			ch    <-chan bus.Event
+			unsub func()
+		)
+		if !onceOnly && svc.bus != nil {
+			ch, unsub = svc.bus.Subscribe(ctx, TopicRacerEvents)
+			defer unsub()
+		}
 
 		// 发送就绪帧通知前端已接入实时事件通道。
 		readyPayload, _ := json.Marshal(map[string]any{
 			"type":      "stream_ready",
+			"mode":      streamMode,
 			"message":   "已建立星穹算力台并发抢卡实时事件流",
 			"timestamp": core.UTCNowISO(),
 		})
-		writeSSEFrame(w, "ready", readyPayload)
+		writeSSEEventFrame(w, "ready", 0, readyPayload)
 		if canFlush {
 			flusher.Flush()
 		}
 
-		// 回放最近事件，确保刚连入页面也能看到最新抢卡上下文。
-		for _, ev := range svc.RecentEvents(replayCount) {
+		// 严格按当前运行模式回放历史事件，记录已发最大序号供实时流去重衔接，并下发标准 SSE id 字段支持断点续传。
+		sentMaxSeq := lastEventID
+		for _, ev := range svc.RecentEventsSince(streamMode, lastEventID, replayCount) {
 			if raw, err := json.Marshal(ev); err == nil {
-				writeSSEFrame(w, "racer", raw)
+				writeSSEEventFrame(w, "racer", ev.Seq, raw)
+				if ev.Seq > sentMaxSeq {
+					sentMaxSeq = ev.Seq
+				}
 			}
 		}
 		if canFlush {
 			flusher.Flush()
 		}
-		if onceOnly || svc.bus == nil {
+		if onceOnly || ch == nil {
 			return
 		}
-
-		ctx := req.Context()
-		ch, unsub := svc.bus.Subscribe(ctx, TopicRacerEvents)
-		defer unsub()
 
 		heartbeat := time.NewTicker(15 * time.Second)
 		defer heartbeat.Stop()
@@ -82,7 +97,7 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 					"message":   "服务端正在平滑重启或关闭，实时事件流已安全断开",
 					"timestamp": core.UTCNowISO(),
 				})
-				writeSSEFrame(w, "shutdown", shutdownPayload)
+				writeSSEEventFrame(w, "shutdown", 0, shutdownPayload)
 				if canFlush {
 					flusher.Flush()
 				}
@@ -91,7 +106,21 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 				if !ok {
 					return
 				}
-				writeSSEFrame(w, "racer", ev.Payload)
+				var parsed RacerLogEntry
+				if err := json.Unmarshal(ev.Payload, &parsed); err == nil {
+					if parsed.Mode != "" && !strings.EqualFold(parsed.Mode, streamMode) {
+						continue
+					}
+					if parsed.Seq > 0 && parsed.Seq <= sentMaxSeq {
+						continue
+					}
+					if parsed.Seq > sentMaxSeq {
+						sentMaxSeq = parsed.Seq
+					}
+					writeSSEEventFrame(w, "racer", parsed.Seq, ev.Payload)
+				} else {
+					writeSSEEventFrame(w, "racer", 0, ev.Payload)
+				}
 				if canFlush {
 					flusher.Flush()
 				}
@@ -103,6 +132,35 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			}
 		}
 	})
+}
+
+func resolveStreamMode(req *http.Request, svc *Service) string {
+	requested := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("mode")))
+	if requested == string(core.ModeLive) || requested == string(core.ModeSimulation) {
+		return requested
+	}
+	if svc != nil && svc.store != nil {
+		return string(core.ResolveRuntimeMode(req.Context(), svc.store.Reader(), svc.mode))
+	}
+	if svc != nil {
+		return normalizeEventMode("", svc.mode)
+	}
+	return string(core.ModeLive)
+}
+
+func parseLastEventID(req *http.Request) int64 {
+	raw := strings.TrimSpace(req.Header.Get("Last-Event-ID"))
+	if raw == "" {
+		raw = strings.TrimSpace(req.URL.Query().Get("last_event_id"))
+	}
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
 }
 
 func verifyStreamAuth(req *http.Request, authSvc *auth.Service) bool {
@@ -121,7 +179,10 @@ func verifyStreamAuth(req *http.Request, authSvc *auth.Service) bool {
 	return false
 }
 
-func writeSSEFrame(w http.ResponseWriter, eventName string, data []byte) {
+func writeSSEEventFrame(w http.ResponseWriter, eventName string, eventID int64, data []byte) {
+	if eventID > 0 {
+		_, _ = fmt.Fprintf(w, "id: %d\n", eventID)
+	}
 	if eventName != "" {
 		_, _ = fmt.Fprintf(w, "event: %s\n", eventName)
 	}

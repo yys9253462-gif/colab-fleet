@@ -20,6 +20,21 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+// proxyTokenProactiveRefreshMargin 在运行时代理令牌剩余不足 6 分钟时提前主动刷新，
+// 严格高于官方 CLI 5 分钟续期线与默认 20~30 秒握手超时，消除 20 秒真空窗。
+const proxyTokenProactiveRefreshMargin = 6 * time.Minute
+
+// invalidateNodeTunnelAndRoute 按「先清路由缓存、后关持久隧道」顺序失效节点，杜绝并发请求用旧缓存参数复活隧道。
+func (b *colabRuntimeBridge) invalidateNodeTunnelAndRoute(nodeID string) {
+	if b == nil || strings.TrimSpace(nodeID) == "" {
+		return
+	}
+	b.routeCache.dropNode(nodeID)
+	if b.tunnels != nil {
+		b.tunnels.InvalidateNode(nodeID)
+	}
+}
+
 func (b *colabRuntimeBridge) isSSHNode(ctx context.Context, nodeID string) bool {
 	if b.store == nil || b.store.SQL == nil || nodeID == "" {
 		return false
@@ -107,24 +122,46 @@ func (b *colabRuntimeBridge) loadTunnelOpts(ctx context.Context, nodeID string, 
 		}
 	}
 	needRefresh := forceRefresh || tokenPlain == "" || pURL == ""
-	if !needRefresh && tokenExp.Valid && strings.TrimSpace(tokenExp.String) != "" {
-		if expTime, ok := parseRFC3339Flexible(tokenExp.String); ok && !expTime.After(time.Now().UTC().Add(5*time.Minute)) {
+	if !needRefresh {
+		if tokenExp.Valid && strings.TrimSpace(tokenExp.String) != "" {
+			if expTime, ok := parseRFC3339Flexible(tokenExp.String); ok {
+				if !expTime.After(time.Now().UTC().Add(proxyTokenProactiveRefreshMargin)) {
+					needRefresh = true
+				}
+			} else if publicV1Beta {
+				needRefresh = true
+			}
+		} else if publicV1Beta {
 			needRefresh = true
 		}
 	}
 	if needRefresh && src == "colab" && strings.TrimSpace(accountID.String) != "" && strings.TrimSpace(colabEndpoint.String) != "" {
-		if rURL, rTok, expiry, refErr := b.refreshNodeProxyToken(ctx, nodeID, accountID.String, colabEndpoint.String); refErr == nil {
-			pURL, tokenPlain = rURL, rTok
-			tokenExp = sql.NullString{String: expiry, Valid: true}
-		} else if publicV1Beta {
+		rURL, rTok, expiry, refErr := b.refreshNodeProxyToken(ctx, nodeID, accountID.String, colabEndpoint.String)
+		if refErr != nil {
+			// 无论公开接口还是传统隧道模式，令牌刷新失败均直接透出真实故障，严禁静默吞错导致网关回退直连或隐藏根因。
 			return colab.TunnelConnectOptions{}, src, refErr
 		}
+		pURL, tokenPlain = rURL, rTok
+		tokenExp = sql.NullString{String: expiry, Valid: true}
 	}
+	outboundProxy := b.resolveDefaultProxyForAccount(ctx, accountID.String)
 	expires, _ := parseRFC3339Flexible(tokenExp.String)
-	return colab.TunnelConnectOptions{NodeID: nodeID, ProxyURL: pURL, ProxyToken: tokenPlain, SSHUser: "root", PublicV1Beta: publicV1Beta, RuntimeID: colabEndpoint.String, ProxyTokenExpiresAt: expires}, src, nil
+	return colab.TunnelConnectOptions{
+		NodeID:              nodeID,
+		ProxyURL:            pURL,
+		ProxyToken:          tokenPlain,
+		SSHUser:             "root",
+		OutboundProxyURL:    outboundProxy,
+		PublicV1Beta:        publicV1Beta,
+		RuntimeID:           colabEndpoint.String,
+		ProxyTokenExpiresAt: expires,
+	}, src, nil
 }
 
 func (b *colabRuntimeBridge) refreshNodeProxyToken(ctx context.Context, nodeID, accountID, colabEndpoint string) (string, string, string, error) {
+	if b.accounts == nil {
+		return "", "", "", errors.New("未初始化账号服务，无法刷新运行时代理令牌")
+	}
 	cli, tok, err := b.newColabClientForAccount(ctx, accountID, nil)
 	if err != nil {
 		return "", "", "", err
@@ -222,12 +259,21 @@ func (b *colabRuntimeBridge) execNodeIO(ctx context.Context, nodeID, command str
 		if !canOpenColabTunnel(opts) {
 			return "", "节点缺少实时隧道连接令牌", 1, errors.New("节点缺少实时隧道连接令牌")
 		}
-		res, err = b.tunnels.ExecCommandIO(execCtx, opts, command, stdin, stdout)
-		if err != nil && errors.Is(err, colab.ErrTunnelAuth) && stdin == nil && stdout == nil {
-			b.tunnels.InvalidateNode(nodeID)
-			b.routeCache.dropNode(nodeID)
-			if freshOpts, _, rErr := b.loadTunnelOpts(ctx, nodeID, true); rErr == nil && canOpenColabTunnel(freshOpts) {
-				res, err = b.tunnels.ExecCommand(execCtx, freshOpts, command)
+		var outCounter *countingWriter
+		execStdout := stdout
+		if stdout != nil {
+			outCounter = &countingWriter{dst: stdout}
+			execStdout = outCounter
+		}
+		res, err = b.tunnels.ExecCommandIO(execCtx, opts, command, stdin, execStdout)
+		canRetryStdout := stdout == nil || (outCounter != nil && outCounter.written == 0)
+		if err != nil && errors.Is(err, colab.ErrTunnelAuth) && stdin == nil && canRetryStdout {
+			b.invalidateNodeTunnelAndRoute(nodeID)
+			freshOpts, _, rErr := b.loadTunnelOpts(execCtx, nodeID, true)
+			if rErr != nil {
+				err = fmt.Errorf("%w（刷新运行时代理令牌失败: %w）", err, rErr)
+			} else if canOpenColabTunnel(freshOpts) {
+				res, err = b.tunnels.ExecCommandIO(execCtx, freshOpts, command, nil, stdout)
 			}
 		}
 	}
@@ -241,6 +287,18 @@ func (b *colabRuntimeBridge) execNodeIO(ctx context.Context, nodeID, command str
 		}
 	}
 	return res.Stdout, res.Stderr, res.ExitCode, nil
+}
+
+// countingWriter 记录流式下载已写入下游的字节数，仅在尚未吐出任何数据时允许鉴权刷新重试，避免输出重复错乱。
+type countingWriter struct {
+	dst     io.Writer
+	written int64
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	w.written += int64(n)
+	return n, err
 }
 
 // buildPythonHeredocCommand 使用每次随机生成的 128 位十六进制后缀构造安全多行脚本分隔符，彻底阻断正文闭合注入。

@@ -134,9 +134,11 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 		return Job{}, fmt.Errorf("%w: %s 的训练步数需在 %d～%d 之间", ErrInvalid, spec.Label, spec.MinSteps, spec.MaxSteps)
 	}
 	segJSON, _ := json.Marshal(j.Segments)
-	err = s.reserveNode(ctx, j.NodeID, `UPDATE training_jobs SET status = ?, message = ?, segments_json = ?, steps = ?, save_server = ?, save_drive = ?,
-		drive_dataset = ?, progress_step = 0, progress_total = ?, started_at = '', error = '', updated_at = ? WHERE id = ? AND status = ?`,
-		StatusTraining, "正在启动训练", string(segJSON), steps, b2i(in.SaveServer), b2i(in.SaveDrive), b2i(in.SaveDrive && in.DriveDataset), steps, core.UTCNowISO(), id, StatusReview)
+	now := core.UTCNowISO()
+	ownerID := s.getInstanceID()
+	err = s.reserveNode(ctx, j.NodeID, spec, `UPDATE training_jobs SET status = ?, message = ?, segments_json = ?, steps = ?, save_server = ?, save_drive = ?,
+		drive_dataset = ?, progress_step = 0, progress_total = ?, started_at = '', error = '', owner_id = ?, owner_heartbeat_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		StatusTraining, "正在启动训练", string(segJSON), steps, b2i(in.SaveServer), b2i(in.SaveDrive), b2i(in.SaveDrive && in.DriveDataset), steps, ownerID, now, now, id, StatusReview)
 	if err != nil {
 		return Job{}, err
 	}
@@ -196,22 +198,38 @@ func (s *Service) watch(id string) {
 }
 
 func (s *Service) monitor(id string) {
-	ctx := context.Background()
+	monCtx, monCancel := context.WithCancel(s.baseCtx)
+	defer monCancel()
+	stopHB := s.runOwnerHeartbeat(monCtx, id, []string{StatusTraining, StatusSaving}, monCancel)
+	defer stopHB()
+	defer func() {
+		if s.isShuttingDown() {
+			// 优雅停机退出前主动释放归属租约但保留 saving/training 状态，供重启后秒级断点续传。
+			s.releaseOwnerLease(id, []string{StatusTraining, StatusSaving})
+		}
+	}()
+
 	failures := 0
 	for {
-		j, err := s.Get(ctx, id)
+		if s.isShuttingDown() || monCtx.Err() != nil {
+			return
+		}
+		j, err := s.Get(monCtx, id)
 		if err != nil {
 			return
 		}
 		switch j.Status {
 		case StatusSaving:
-			s.save(ctx, j)
+			s.save(monCtx, j)
 			return
 		case StatusTraining:
 		default:
 			return
 		}
-		out, err := s.runScript(ctx, j.NodeID, "status", id, specOf(j.Model), nil, 2*time.Minute)
+		out, err := s.runScript(monCtx, j.NodeID, "status", id, specOf(j.Model), nil, 2*time.Minute)
+		if s.isShuttingDown() || monCtx.Err() != nil {
+			return
+		}
 		var writeErr error
 		var failure string
 		if err != nil {
@@ -230,15 +248,15 @@ func (s *Service) monitor(id string) {
 				if stage == "" {
 					stage = "训练中"
 				}
-				writeErr = s.updateTraining(ctx, id, "progress_step = ?, progress_total = ?, loss = ?, message = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
+				writeErr = s.updateTraining(monCtx, id, "progress_step = ?, progress_total = ?, loss = ?, message = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
 					int(step), int(total), loss, specOf(j.Model).Label+" "+stage, core.UTCNowISO())
 			case "done":
-				writeErr = s.updateTraining(ctx, id, "status = ?, message = ?, progress_step = ?, loss = ?", StatusSaving, "训练完成，正在保存结果", int(total), loss)
+				writeErr = s.updateTraining(monCtx, id, "status = ?, message = ?, progress_step = ?, loss = ?", StatusSaving, "训练完成，正在保存结果", int(total), loss)
 				if writeErr == nil {
 					continue // 下一轮从已持久化的 saving 状态进入归档。
 				}
 			case "cancelled":
-				writeErr = s.recordStopped(ctx, id)
+				writeErr = s.recordStopped(monCtx, id)
 				if writeErr == nil {
 					return
 				}
@@ -249,7 +267,7 @@ func (s *Service) monitor(id string) {
 					if err == nil && time.Since(reservedAt) < launchTimeout {
 						break
 					}
-					writeErr = s.finishPendingLaunch(ctx, id, StatusReview, "显卡未启动训练，可以重试", "")
+					writeErr = s.finishPendingLaunch(monCtx, id, StatusReview, "显卡未启动训练，可以重试", "")
 					if writeErr == nil {
 						return
 					}
@@ -263,7 +281,7 @@ func (s *Service) monitor(id string) {
 			}
 		}
 		if failure != "" {
-			writeErr = s.updateTraining(ctx, id, "status = ?, error = ?, message = '', finished_at = ?", StatusFailed, failure, core.UTCNowISO())
+			writeErr = s.updateTraining(monCtx, id, "status = ?, error = ?, message = '', finished_at = ?, owner_id = '', owner_heartbeat_at = ''", StatusFailed, failure, core.UTCNowISO())
 			if writeErr == nil {
 				slog.Warn("训练任务失败", "job", id, "error", failure)
 				return
@@ -273,9 +291,14 @@ func (s *Service) monitor(id string) {
 			return
 		}
 		if writeErr != nil {
+			if s.isShuttingDown() || monCtx.Err() != nil {
+				return
+			}
 			slog.Warn("训练回执写入失败，将重新巡检", "job", id, "error", writeErr)
 		}
 		select {
+		case <-monCtx.Done():
+			return
 		case <-s.stop:
 			return
 		case <-time.After(pollInterval):

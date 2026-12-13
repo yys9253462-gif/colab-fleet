@@ -26,6 +26,7 @@ export NEXUS_VLLM_MAX_LEN="{{MAX_MODEL_LEN}}"
 export NEXUS_VLLM_SELECTED_QUANT="{{SELECTED_QUANT}}"
 export NEXUS_VLLM_QUANT_FLAGS="{{QUANT_FLAGS}}"
 export NEXUS_REQUIRE_BNB="{{REQUIRE_BNB}}"
+export NEXUS_TRUST_REMOTE_CODE="${NEXUS_TRUST_REMOTE_CODE:-{{TRUST_REMOTE_CODE}}}"
 NEXUS_HF_ENDPOINT="{{HF_ENDPOINT}}"
 NEXUS_HF_TOKEN="{{HF_TOKEN}}"
 
@@ -225,10 +226,11 @@ echo "[阶段 2/4 架构自检与核函数预热] 正在执行模型架构自检
 if [ -n "${NEXUS_CHECK_MODEL_ID:-}" ] && python3 -c "import vllm" >/dev/null 2>&1; then
   # 参数 1 传 strict 时（升级后复检），注册表或原生核函数导入失败视为 vLLM 已装坏，返回 12，而不是误判通过。
   __nexus_check_vllm_arch() {
-    NEXUS_PREFLIGHT_STRICT="${1:-}" NEXUS_CHECK_MODEL_ID="$NEXUS_CHECK_MODEL_ID" python3 - <<'__NEXUS_VLLM_PREFLIGHT__'
+    NEXUS_PREFLIGHT_STRICT="${1:-}" NEXUS_CHECK_MODEL_ID="$NEXUS_CHECK_MODEL_ID" NEXUS_TRUST_REMOTE_CODE="${NEXUS_TRUST_REMOTE_CODE:-0}" python3 - <<'__NEXUS_VLLM_PREFLIGHT__'
 import os, sys
 model_id = (os.environ.get("NEXUS_CHECK_MODEL_ID") or "").strip()
 strict = os.environ.get("NEXUS_PREFLIGHT_STRICT") == "strict"
+trust_remote = (os.environ.get("NEXUS_TRUST_REMOTE_CODE") or "0").strip().lower() in {"1", "true", "yes"}
 if not model_id: sys.exit(0)
 try:
     from vllm.model_executor.models.registry import ModelRegistry
@@ -247,10 +249,13 @@ def _is_net_or_auth(e):
 def _is_arch_err(e):
     return isinstance(e, KeyError) or any(k in str(e).lower() for k in ("does not recognize this architecture", "not supported", "model_type", "unrecognized model", "unsupported model"))
 try:
-    cfg = get_config(model_id, trust_remote_code=True)
+    cfg = get_config(model_id, trust_remote_code=trust_remote)
 except Exception as exc:
     if _is_net_or_auth(exc):
         print(f"[自检警告] 拉取 config.json 遇网络或权限波动，不阻塞启动：{type(exc).__name__}")
+        sys.exit(0)
+    if "trust_remote_code" in str(exc).lower():
+        print("[架构预检] 目标仓库需要执行远端代码，当前默认禁用（显式设置环境变量 NEXUS_TRUST_REMOTE_CODE 开启）")
         sys.exit(0)
     if _is_arch_err(exc):
         print(f"[架构预检] 当前 vLLM 暂不识别目标架构：{str(exc)[:200]}")

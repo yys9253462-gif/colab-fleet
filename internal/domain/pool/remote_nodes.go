@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 // RemoteNodeTarget 只传递核验实例所需的身份，不能据此创建或迁移本地部署。
@@ -153,6 +154,36 @@ func (s *Service) dispatchRemoteLocked(c *remoteNodeCache) {
 	}
 }
 
+// InvalidateRemoteNode 主动清理指定节点的远端观测缓存与待探测队列，
+// 防止节点停机、核对清理、删除或重置显卡后继续回显过期的远端模型与显存观测数据。
+func (s *Service) InvalidateRemoteNode(nodeID string) {
+	cleanID := strings.TrimSpace(nodeID)
+	if s == nil || cleanID == "" {
+		return
+	}
+	c := s.remote.Load()
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	for key := range c.records {
+		if key.NodeID == cleanID {
+			delete(c.records, key)
+		}
+	}
+	if len(c.pending) > 0 {
+		filtered := c.pending[:0]
+		for _, key := range c.pending {
+			if key.NodeID != cleanID {
+				filtered = append(filtered, key)
+			}
+		}
+		clear(c.pending[len(filtered):])
+		c.pending = filtered
+	}
+	c.mu.Unlock()
+}
+
 // WaitRemoteNodeProbes 在取消探测生命周期后调用。与最后一次派发互斥，关库前等候写回退出。
 func (s *Service) WaitRemoteNodeProbes() {
 	if c := s.remote.Swap(nil); c != nil {
@@ -171,12 +202,16 @@ func (s *Service) refreshObservation(c *remoteNodeCache, k remoteNodeKey, rec *r
 		data = cleanRemoteObservation(data)
 		if started := data.StartedAt; s.store != nil && s.remote.Load() == c && started.Unix() > 0 && !started.After(s.nowUTC()) {
 			// 仅明确开卡回执允许持久化。匹配原节点、纳管时刻和别名，防止旧回执回填到重建实例。
+			// 持久化独立使用写锁重试且与内存观测解耦，写库瞬时受阻时绝不丢弃刚采集的远端模型与遥测样本。
 			if created, ok := parseISOUTC(k.created); ok && !started.After(created.Add(time.Minute)) {
 				stamp := started.UTC().Format(time.RFC3339)
-				_, err = s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND account_id=? AND colab_endpoint=? AND created_at=?
-					AND COALESCE(cli_session_name,'')=? AND runtime_started_at IS NULL AND source_type='colab' AND mode='live' AND status IN ('running','warm')
-					AND NOT EXISTS(SELECT 1 FROM pool_nodes old WHERE old.source_type='colab' AND old.mode='live' AND old.account_id=? AND old.colab_endpoint=?
-					AND old.status='stopped' AND old.verified_stopped=1 AND old.updated_at>=?)`, stamp, k.NodeID, k.AccountID, k.Endpoint, k.created, k.SessionName, k.AccountID, k.Endpoint, stamp)
+				_ = db.RunWithRetry(ctx, 3, func() error {
+					_, execErr := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND account_id=? AND colab_endpoint=? AND created_at=?
+						AND COALESCE(cli_session_name,'')=? AND runtime_started_at IS NULL AND source_type='colab' AND mode='live' AND status IN ('running','warm')
+						AND NOT EXISTS(SELECT 1 FROM pool_nodes old WHERE old.source_type='colab' AND old.mode='live' AND old.account_id=? AND old.colab_endpoint=?
+						AND old.status='stopped' AND old.verified_stopped=1 AND old.updated_at>=?)`, stamp, k.NodeID, k.AccountID, k.Endpoint, k.created, k.SessionName, k.AccountID, k.Endpoint, stamp)
+					return execErr
+				})
 			}
 		}
 	}
@@ -185,6 +220,10 @@ func (s *Service) refreshObservation(c *remoteNodeCache, k remoteNodeKey, rec *r
 	defer s.dispatchRemoteLocked(c)
 	<-c.slots
 	rec.running = false
+	if c.records[k] != rec {
+		// 探测在途期间该节点缓存已被主动失效，丢弃旧快照避免覆盖重置后的最新视图。
+		return
+	}
 	rec.failed = err != nil || ctx.Err() != nil
 	if rec.failed {
 		// 未过期的最后成功样本仍按原时间展示，不因失败延长有效期。
@@ -239,8 +278,14 @@ func applyRemoteObservation(n *NodeOut, data RemoteNodeObservation, observed tim
 		n.RemoteObservedAt = &stamp
 	}
 	if t := data.Telemetry; t != nil {
-		if last, ok := parseISOUTC(n.LastHeartbeatAt); ok && last.After(observed) && (n.vramUsedObserved || n.gpuUtilObserved) {
-			return
+		if n.vramUsedObserved || n.gpuUtilObserved {
+			if last, ok := parseISOUTC(n.LastHeartbeatAt); ok && last.After(observed) {
+				return
+			}
+			// 节点重置显卡等操作会回写实测显存并推进 updated_at（未必改 last_heartbeat_at），不得被旧观测缓存覆盖。
+			if updated, ok := parseISOUTC(n.UpdatedAt); ok && updated.After(observed) {
+				return
+			}
 		}
 		n.VRAMTotalGB = t.VRAMTotalGB
 		n.VRAMUsedGB = t.VRAMUsedGB

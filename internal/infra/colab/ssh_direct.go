@@ -33,6 +33,130 @@ type SSHDirectOptions struct {
 	// allowLoopbackForTest 仅允许同包离线单测直连本机回环模拟 SSH 端口，包外与生产不可触达。
 	allowLoopbackForTest bool
 	verifyHost           SSHHostVerifier
+	preferredKeyAlgo     func(context.Context, string) string
+	// HostKeyAlgorithms 可选：显式覆盖本次 SSH 握手允许的主机密钥算法顺序；留空时使用稳定默认顺序并置顶已钉扎算法。
+	HostKeyAlgorithms []string
+}
+
+type sshHostKeyTypeCtxKey struct{}
+
+// WithSSHHostKeyType 将当前 SSH 握手协商得到的服务端公钥算法类型写入上下文，供上层指纹校验器持久化。
+func WithSSHHostKeyType(ctx context.Context, keyType string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clean := strings.TrimSpace(keyType)
+	if clean == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sshHostKeyTypeCtxKey{}, clean)
+}
+
+// SSHHostKeyTypeFromContext 从上下文读取当前 SSH 握手协商得到的服务端公钥算法类型（未设置时返回空串）。
+func SSHHostKeyTypeFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(sshHostKeyTypeCtxKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+// defaultSSHHostKeyAlgorithms 固定自有 SSH 握手的主机密钥算法顺序，避免依赖库升级导致多密钥主机协商算法漂移。
+var defaultSSHHostKeyAlgorithms = []string{
+	ssh.KeyAlgoED25519,
+	ssh.KeyAlgoECDSA256,
+	ssh.KeyAlgoECDSA384,
+	ssh.KeyAlgoECDSA521,
+	ssh.KeyAlgoRSASHA512,
+	ssh.KeyAlgoRSASHA256,
+	ssh.KeyAlgoRSA,
+}
+
+// sshHostKeyAlgorithmsForPinned 根据历史已钉扎的公钥类型构造稳定算法优先级列表：
+// 已钉扎算法排在首位确保同主机多密钥场景优先协商回原公钥；其余安全算法保底留在后位，便于彻底轮换密钥时进入校验回调给出清晰过渡提示。
+func sshHostKeyAlgorithmsForPinned(pinnedKeyType string) []string {
+	clean := strings.TrimSpace(pinnedKeyType)
+	if clean == "" {
+		return slices.Clone(defaultSSHHostKeyAlgorithms)
+	}
+	var preferred []string
+	switch clean {
+	case ssh.KeyAlgoRSA:
+		// RSA 公钥的 PublicKey.Type 为 ssh-rsa，但现代服务端优先以 rsa-sha2-512/256 签名同一把 RSA 主机密钥。
+		preferred = []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256, ssh.KeyAlgoRSA}
+	default:
+		preferred = []string{clean}
+	}
+	out := make([]string, 0, len(defaultSSHHostKeyAlgorithms)+len(preferred))
+	for _, algo := range preferred {
+		if algo != "" && !slices.Contains(out, algo) {
+			out = append(out, algo)
+		}
+	}
+	for _, algo := range defaultSSHHostKeyAlgorithms {
+		if !slices.Contains(out, algo) {
+			out = append(out, algo)
+		}
+	}
+	return out
+}
+
+// NormalizeSSHHostTarget 将自有 SSH 主机地址与端口规范化为统一的 host:port 钉扎目标键：
+// 去除空白与末尾点号、剥离 IPv6 方括号、规范化合法 IP（含 IPv4 映射 IPv6 与进制写法），端口 <=0 回退 22。
+func NormalizeSSHHostTarget(host string, port int) (string, error) {
+	if port <= 0 {
+		port = 22
+	}
+	if port > 65535 {
+		return "", fmt.Errorf("SSH 端口号非法：%d", port)
+	}
+	clean := strings.ToLower(strings.TrimSpace(host))
+	clean = strings.TrimSuffix(clean, ".")
+	clean = strings.Trim(clean, "[]")
+	clean = strings.TrimSuffix(clean, ".")
+	if clean == "" {
+		return "", errors.New("SSH 主机地址不能为空")
+	}
+	if addr, isIP := parseSSHObfuscatedIP(clean); isIP {
+		clean = addr.Unmap().String()
+	}
+	return net.JoinHostPort(clean, strconv.Itoa(port)), nil
+}
+
+// NormalizeSSHHostTargetString 将已拼接的 host:port（或仅 host）字符串规范化为统一钉扎目标键。
+func NormalizeSSHHostTargetString(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", errors.New("SSH 主机目标不能为空")
+	}
+	if h, pStr, err := net.SplitHostPort(s); err == nil {
+		p, pErr := strconv.Atoi(strings.TrimSpace(pStr))
+		if pErr != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("SSH 端口号非法：%s", pStr)
+		}
+		return NormalizeSSHHostTarget(h, p)
+	}
+	// 兼容历史上未剥离方括号误拼出的双括号形式（如 [[2001:db8::1]]:22）。
+	if idx := strings.LastIndexByte(s, ':'); idx > 0 && strings.HasPrefix(s[:idx], "[") && strings.HasSuffix(s[:idx], "]") {
+		if p, pErr := strconv.Atoi(strings.TrimSpace(s[idx+1:])); pErr == nil && p >= 1 && p <= 65535 {
+			return NormalizeSSHHostTarget(s[:idx], p)
+		}
+	}
+	return NormalizeSSHHostTarget(s, 22)
+}
+
+func isLoopbackSSHHost(host string) bool {
+	clean := strings.ToLower(strings.TrimSpace(host))
+	clean = strings.TrimSuffix(clean, ".")
+	clean = strings.Trim(clean, "[]")
+	clean = strings.TrimSuffix(clean, ".")
+	if clean == "localhost" || clean == "ip6-localhost" || clean == "ip6-loopback" {
+		return true
+	}
+	if addr, ok := parseSSHObfuscatedIP(clean); ok {
+		return addr.Unmap().IsLoopback()
+	}
+	return false
 }
 
 // ProbeSSHReachable 对自有 SSH 节点执行短超时一次性真实 TCP+SSH 握手与认证探活（不缓存持久隧道，用完即关）。
@@ -51,6 +175,7 @@ func (m *TunnelManager) ProbeSSHReachable(ctx context.Context, opts SSHDirectOpt
 		opts.HandshakeTimeout = 3 * time.Second
 	}
 	opts.verifyHost = m.VerifyHost
+	opts.preferredKeyAlgo = m.PreferredHostKeyAlgorithm
 	tun, err := openDirectSSHTunnel(probeCtx, opts, "probe")
 	if err != nil {
 		return err
@@ -174,6 +299,7 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 	}
 
 	opts.verifyHost = m.VerifyHost
+	opts.preferredKeyAlgo = m.PreferredHostKeyAlgorithm
 	tun, err := openDirectSSHTunnel(ctx, opts, key)
 	if err != nil {
 		return nil, err
@@ -219,8 +345,12 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 			break
 		}
 	}
+	target, normErr := NormalizeSSHHostTarget(opts.Host, port)
+	if normErr != nil {
+		return nil, normErr
+	}
 	if err != nil {
-		return nil, fmt.Errorf("连接自有 SSH 服务器 %s 失败: %s", net.JoinHostPort(strings.TrimSpace(opts.Host), fmt.Sprintf("%d", port)), RedactSecrets(err.Error()))
+		return nil, fmt.Errorf("连接自有 SSH 服务器 %s 失败: %s", target, RedactSecrets(err.Error()))
 	}
 	if dl, ok := dialCtx.Deadline(); ok {
 		_ = rawConn.SetDeadline(dl)
@@ -236,29 +366,38 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 		}
 	}()
 
+	hostKeyAlgos := slices.Clone(opts.HostKeyAlgorithms)
+	if len(hostKeyAlgos) == 0 {
+		pinnedAlgo := ""
+		if opts.preferredKeyAlgo != nil {
+			pinnedAlgo = opts.preferredKeyAlgo(dialCtx, target)
+		}
+		hostKeyAlgos = sshHostKeyAlgorithmsForPinned(pinnedAlgo)
+	}
 	sshCfg := &ssh.ClientConfig{
 		User: strings.TrimSpace(opts.User),
 		Auth: []ssh.AuthMethod{authMethod},
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			if opts.verifyHost == nil {
-				if opts.allowLoopbackForTest && net.ParseIP(opts.Host).IsLoopback() {
+				if opts.allowLoopbackForTest && isLoopbackSSHHost(opts.Host) {
 					return nil
 				}
 				return errors.New("未配置自有主机指纹校验")
 			}
-			target := net.JoinHostPort(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(opts.Host)), "."), fmt.Sprint(port))
-			return opts.verifyHost(dialCtx, target, ssh.FingerprintSHA256(key))
+			verifyCtx := WithSSHHostKeyType(dialCtx, key.Type())
+			return opts.verifyHost(verifyCtx, target, ssh.FingerprintSHA256(key))
 		},
-		Timeout: timeout,
+		HostKeyAlgorithms: hostKeyAlgos,
+		Timeout:           timeout,
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	close(handshakeDone)
 	if err != nil {
 		_ = rawConn.Close()
 		if dialCtx.Err() != nil {
-			return nil, fmt.Errorf("自有 SSH 服务器 %s 握手超时或已取消: %v", net.JoinHostPort(strings.TrimSpace(opts.Host), fmt.Sprintf("%d", port)), dialCtx.Err())
+			return nil, fmt.Errorf("自有 SSH 服务器 %s 握手超时或已取消: %v", target, dialCtx.Err())
 		}
-		return nil, fmt.Errorf("自有 SSH 服务器 %s 认证或握手失败: %s", net.JoinHostPort(strings.TrimSpace(opts.Host), fmt.Sprintf("%d", port)), RedactSecrets(err.Error()))
+		return nil, fmt.Errorf("自有 SSH 服务器 %s 认证或握手失败: %s", target, RedactSecrets(err.Error()))
 	}
 	_ = rawConn.SetDeadline(time.Time{})
 	client := ssh.NewClient(sshConn, chans, reqs)

@@ -39,9 +39,9 @@ func (a *Application) StartWorkers(ctx context.Context) {
 	if a.Racer != nil && strings.TrimSpace(a.Settings.RedisURL) != "" && (a.Settings.HasControl() || a.Settings.HasWorker()) {
 		a.launchWorker(func() { a.Racer.RunOwnerRecovery(ctx) })
 	}
-	// 训练由接收任务的控制面恢复，独立 worker 不能再接管同一批任务。
+	// 训练由持有分布式协调锁的单一控制面副本恢复与接管，避免多控制面副本重启误杀它机进行中的准备任务。
 	if a.Training != nil && a.Settings.HasControl() {
-		a.Training.Start(ctx)
+		a.startTrainingCoordinator(ctx)
 	}
 	if !a.Settings.HasWorker() {
 		return
@@ -80,17 +80,21 @@ func (a *Application) runStorageMaintenanceOnce(ctx context.Context) bool {
 		}
 		defer release()
 	}
-	_ = a.Store.CheckpointWALPassive(ctx)
+	if err := a.Store.CheckpointWALPassive(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("[星穹二代] 存储层非阻塞检查点执行失败：%v", err)
+	}
 	cutoffExpired := time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339)
 	cutoffConsumed := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
-	_ = db.RunWithRetry(ctx, 3, func() error {
+	if err := db.RunWithRetry(ctx, 3, func() error {
 		_, err := a.Store.SQL.ExecContext(
 			ctx,
 			`DELETE FROM oauth_pkce_sessions WHERE expires_at < ? OR (consumed = 1 AND created_at < ?)`,
 			cutoffExpired, cutoffConsumed,
 		)
 		return err
-	})
+	}); err != nil && ctx.Err() == nil {
+		log.Printf("[星穹二代] 清理过期授权会话失败：%v", err)
+	}
 	a.pruneHighVolumeHistory(ctx)
 	return true
 }
@@ -149,4 +153,67 @@ func (a *Application) startStorageMaintenanceWorker(ctx context.Context, interva
 			a.runStorageMaintenanceOnce(ctx)
 		}
 	}
+}
+
+const (
+	trainingCoordinatorLockKey       = "training:coordinator"
+	trainingCoordinatorLockTTL       = 30 * time.Second
+	trainingCoordinatorRetryInterval = 15 * time.Second
+)
+
+// startTrainingCoordinator 以分布式续租锁选举唯一控制面协调者执行训练任务恢复与监控，
+// 防止多控制面副本滚动重启时并发执行恢复而误杀它机正在进行的录音准备任务。
+func (a *Application) startTrainingCoordinator(ctx context.Context) {
+	if a.Training == nil || !a.Settings.HasControl() {
+		return
+	}
+	if a.Bus == nil {
+		a.Training.Start(ctx)
+		return
+	}
+	holdLock := func(release func()) {
+		if !a.launchWorker(func() {
+			defer release()
+			<-ctx.Done()
+		}) {
+			release()
+		}
+	}
+	release, acquired, lockErr := bus.TryLockRenewing(ctx, a.Bus, trainingCoordinatorLockKey, trainingCoordinatorLockTTL, 0)
+	if lockErr == nil && acquired {
+		a.Training.Start(ctx)
+		holdLock(release)
+		return
+	}
+	if lockErr != nil && ctx.Err() == nil {
+		log.Printf("[星穹二代] 申请训练协调者分布式锁异常，稍后重试接管：%v", lockErr)
+	}
+	// 未抢到锁表明已有活跃主控制面负责训练恢复与监控，本副本仅后台待命，待前任下线释放锁后自动接管。
+	retryEvery := a.trainingCoordRetry
+	if retryEvery <= 0 {
+		retryEvery = trainingCoordinatorRetryInterval
+	}
+	a.launchWorker(func() {
+		ticker := time.NewTicker(retryEvery)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				rel, ok, err := bus.TryLockRenewing(ctx, a.Bus, trainingCoordinatorLockKey, trainingCoordinatorLockTTL, 0)
+				if err != nil || !ok {
+					continue
+				}
+				if ctx.Err() != nil {
+					rel()
+					return
+				}
+				a.Training.Start(ctx)
+				defer rel()
+				<-ctx.Done()
+				return
+			}
+		}
+	})
 }

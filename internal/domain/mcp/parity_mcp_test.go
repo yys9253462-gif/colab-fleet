@@ -48,6 +48,9 @@ func TestMCP11ToolsCallbacksAuditLoggingRatesAndDynamicPublicOrigin(t *testing.T
 		mcp.WithGPUClaimer(func(_ context.Context, minVRAM float64, prio []string, holder string) (map[string]any, error) {
 			return map[string]any{"action": "claimed", "min_vram_gb": minVRAM, "gpu_priority": prio, "holder": holder}, nil
 		}),
+		mcp.WithNodeUnlocker(func(_ context.Context, nodeID, holder, reason string) (map[string]any, error) {
+			return map[string]any{"node_id": nodeID, "holder": holder, "reason": reason, "unlocked": true}, nil
+		}),
 		mcp.WithNodeReleaser(func(_ context.Context, nodeID string, force bool, reason string) (map[string]any, error) {
 			return map[string]any{"node_id": nodeID, "force": force, "reason": reason, "released": true}, nil
 		}),
@@ -68,7 +71,7 @@ func TestMCP11ToolsCallbacksAuditLoggingRatesAndDynamicPublicOrigin(t *testing.T
 	mcp.MountMCP(r, mcpSvc)
 	mcp.RegisterRoutes(api, mcpSvc, authSvc, "")
 
-	// 1. tools/list 必须完整声明全部 11 个工具
+	// 1. tools/list 必须完整声明全部 12 个工具（含拆分后的仅解锁 unlock_node 与高危停机 release_node）
 	recList := postRPC(r, keyRes.RawKey, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
 	var listOut struct {
 		Result struct {
@@ -76,17 +79,18 @@ func TestMCP11ToolsCallbacksAuditLoggingRatesAndDynamicPublicOrigin(t *testing.T
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(recList.Body.Bytes(), &listOut)
-	if len(listOut.Result.Tools) != 11 {
-		t.Fatalf("预期 MCP 工具总数为 11，实际 %d", len(listOut.Result.Tools))
+	if len(listOut.Result.Tools) != 12 {
+		t.Fatalf("预期 MCP 工具总数为 12，实际 %d", len(listOut.Result.Tools))
 	}
 
-	// 2. 验证新增的 4 个工具均可正确调用返回结构化内容
+	// 2. 验证写操作与远端触达工具均可正确调用返回结构化内容
 	for _, tc := range []struct {
 		body   string
 		expect string
 	}{
 		{`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"claim_or_race_gpu","arguments":{"min_vram_gb":80,"gpu_priority":["G4-Blackwell-96GB"],"holder":"agent-a"}}}`, `"claimed"`},
-		{`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"release_node","arguments":{"node_id":"node-1","force":true,"reason":"任务结束"}}}`, `"released":true`},
+		{`{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"unlock_node","arguments":{"node_id":"node-1","holder":"agent-a","reason":"归还独占锁"}}}`, `"unlocked":true`},
+		{`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"release_node","arguments":{"node_id":"node-1","confirm_stop":true,"force":true,"reason":"任务结束"}}}`, `"released":true`},
 		{`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"deploy_recipe","arguments":{"recipe_id":"model-minimax-h3","node_id":"node-1","force_override":true}}}`, `"model-minimax-h3"`},
 		{`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_remote_files","arguments":{"node_id":"node-1","path":"/workspace"}}}`, `"train.py"`},
 	} {

@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -19,6 +23,18 @@ const (
 	ProtocolVersion = "2025-03-26"
 	// ErrCodeForbidden 标记只读 MCP 密钥越权调用写操作/远端触达工具时的 JSON-RPC 服务端错误码。
 	ErrCodeForbidden = -32003
+	// maxMCPAuditMethodRunes 限制审计流水 model 列写入的方法/工具标签最大字符数，防超大载荷撑爆数据库。
+	maxMCPAuditMethodRunes = 128
+	// maxMCPAuditErrRunes 限制审计错误信息最大字符数。
+	maxMCPAuditErrRunes = 400
+	// unauthAuditWindow 未认证 401 审计采样限流的统计时间窗口。
+	unauthAuditWindow = time.Minute
+	// maxUnauthAuditPerIPPerWindow 单来源地址在单窗口内允许落盘的未认证 401 审计上限。
+	maxUnauthAuditPerIPPerWindow = 5
+	// maxUnauthAuditGlobalPerWindow 全局所有来源在单窗口内允许落盘的未认证 401 审计总上限。
+	maxUnauthAuditGlobalPerWindow = 30
+	// maxUnauthAuditTrackedIPs 来源限流表最大追踪键数量，防止随机来源地址打爆内存。
+	maxUnauthAuditTrackedIPs = 1024
 )
 
 // ErrWriteScopeRequired 表示当前密钥仅拥有只读权限（mcp_read），被禁止调用写操作或远端触达工具。
@@ -51,7 +67,10 @@ type CodeRunner func(ctx context.Context, nodeID, language, code string, timeout
 // GPUClaimer 定义可选的智能领卡/并发抢卡回调（供 claim_or_race_gpu 工具复用 pool 与 racer 服务）。
 type GPUClaimer func(ctx context.Context, minVRAMGB float64, gpuPriority []string, holder string) (map[string]any, error)
 
-// NodeReleaser 定义可选的节点停机与锁释放回调（供 release_node 工具复用 pool 服务）。
+// NodeUnlocker 定义可选的节点仅解除独占锁回调（供 unlock_node 工具及 release_node 的 action="unlock" 复用显卡池服务，仅清空独占锁而不停机、不下线模型）。
+type NodeUnlocker func(ctx context.Context, nodeID, holder, reason string) (map[string]any, error)
+
+// NodeReleaser 定义可选的节点高危停机回收回调（供 release_node 显式确认停机时复用显卡池停机服务）。
 type NodeReleaser func(ctx context.Context, nodeID string, force bool, reason string) (map[string]any, error)
 
 // RecipeDeployer 定义可选的模型配方一键部署回调（供 deploy_recipe 工具复用 recipes 服务）。
@@ -101,7 +120,14 @@ func WithGPUClaimer(fn GPUClaimer) Option {
 	}
 }
 
-// WithNodeReleaser 注入节点释放/停机回调（用于 release_node 工具）。
+// WithNodeUnlocker 注入节点仅解除独占锁回调（用于 unlock_node 与 release_node 的 action="unlock" 仅解锁动作）。
+func WithNodeUnlocker(fn NodeUnlocker) Option {
+	return func(s *Service) {
+		s.unlockNode = fn
+	}
+}
+
+// WithNodeReleaser 注入节点停机回收回调（用于 release_node 显式停机回收工具）。
 func WithNodeReleaser(fn NodeReleaser) Option {
 	return func(s *Service) {
 		s.releaseNode = fn
@@ -138,26 +164,109 @@ func WithDefaultMode(mode core.RuntimeMode) Option {
 	}
 }
 
+type unauthAuditBucket struct {
+	windowStart time.Time
+	count       int
+}
+
+// unauthAuditLimiter 对未认证 401 审计写入实施按来源地址与全局双上限限流，防止公网匿名洪峰打满写锁或撑爆审计表。
+type unauthAuditLimiter struct {
+	mu          sync.Mutex
+	nowFn       func() time.Time
+	globalStart time.Time
+	globalCount int
+	perIP       map[string]unauthAuditBucket
+}
+
+func newUnauthAuditLimiter() *unauthAuditLimiter {
+	return &unauthAuditLimiter{
+		perIP: make(map[string]unauthAuditBucket),
+	}
+}
+
+func (l *unauthAuditLimiter) now() time.Time {
+	if l != nil && l.nowFn != nil {
+		return l.nowFn()
+	}
+	return time.Now()
+}
+
+func (l *unauthAuditLimiter) allow(source string) bool {
+	if l == nil {
+		return true
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.globalStart.IsZero() || now.Sub(l.globalStart) >= unauthAuditWindow {
+		l.globalStart = now
+		l.globalCount = 0
+		for k, b := range l.perIP {
+			if now.Sub(b.windowStart) >= unauthAuditWindow {
+				delete(l.perIP, k)
+			}
+		}
+	}
+	if l.globalCount >= maxUnauthAuditGlobalPerWindow {
+		return false
+	}
+
+	key := strings.TrimSpace(source)
+	if key == "" {
+		key = "unknown"
+	}
+	b, exists := l.perIP[key]
+	if !exists {
+		if len(l.perIP) >= maxUnauthAuditTrackedIPs {
+			for k, item := range l.perIP {
+				if now.Sub(item.windowStart) >= unauthAuditWindow {
+					delete(l.perIP, k)
+				}
+			}
+			if len(l.perIP) >= maxUnauthAuditTrackedIPs {
+				return false
+			}
+		}
+		b = unauthAuditBucket{windowStart: now}
+	} else if now.Sub(b.windowStart) >= unauthAuditWindow {
+		b = unauthAuditBucket{windowStart: now}
+	}
+	if b.count >= maxUnauthAuditPerIPPerWindow {
+		return false
+	}
+	b.count++
+	l.perIP[key] = b
+	l.globalCount++
+	return true
+}
+
 // Service 承载 JSON-RPC 2.0 MCP 工具分发与实时算力池只读/受控操作能力。
 type Service struct {
-	store           *db.Store
-	verifyKey       KeyVerifier
-	verifyScopedKey ScopedKeyVerifier
-	originSettings  core.Settings
-	runCode         CodeRunner
-	claimGPU        GPUClaimer
-	releaseNode     NodeReleaser
-	deployRecipe    RecipeDeployer
-	listFiles       RemoteFileLister
-	logRequest      RequestLogger
-	defaultMode     core.RuntimeMode
+	store               *db.Store
+	verifyKey           KeyVerifier
+	verifyScopedKey     ScopedKeyVerifier
+	originSettings      core.Settings
+	runCode             CodeRunner
+	claimGPU            GPUClaimer
+	unlockNode          NodeUnlocker
+	releaseNode         NodeReleaser
+	deployRecipe        RecipeDeployer
+	listFiles           RemoteFileLister
+	logRequest          RequestLogger
+	defaultMode         core.RuntimeMode
+	unauthAudit         *unauthAuditLimiter
+	unauthWriteSem      chan struct{}
+	droppedUnauthAudits atomic.Int64
 }
 
 // NewService 初始化原生模型上下文协议服务。
 func NewService(store *db.Store, opts ...Option) *Service {
 	s := &Service{
-		store:       store,
-		defaultMode: core.ModeLive,
+		store:          store,
+		defaultMode:    core.ModeLive,
+		unauthAudit:    newUnauthAuditLimiter(),
+		unauthWriteSem: make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -165,6 +274,14 @@ func NewService(store *db.Store, opts ...Option) *Service {
 		}
 	}
 	return s
+}
+
+// DroppedUnauthAudits 返回因超频限流或非阻塞保护而主动丢弃的未认证 401 审计记录计数。
+func (s *Service) DroppedUnauthAudits() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.droppedUnauthAudits.Load()
 }
 
 // ToolDefinition 描述暴露给编程智能体的单个 MCP 工具元数据。
@@ -177,7 +294,7 @@ type ToolDefinition struct {
 // IsWriteTool 判断目标 MCP 工具是否属于写操作或远端节点触达类工具（仅完整 mcp 作用域可调用，mcp_read 严禁调用）。
 func IsWriteTool(name string) bool {
 	switch strings.TrimSpace(name) {
-	case "exec_code", "claim_or_race_gpu", "release_node", "deploy_recipe", "list_remote_files":
+	case "exec_code", "claim_or_race_gpu", "unlock_node", "release_node", "deploy_recipe", "list_remote_files":
 		return true
 	default:
 		return false
@@ -185,7 +302,7 @@ func IsWriteTool(name string) bool {
 }
 
 // ToolsSchemaForScope 按密钥读写作用域返回可见的 MCP 工具清单：
-// 只读作用域（mcp_read）仅暴露 6 个控制面只读工具；完整作用域（mcp）返回全部 11 个工具。
+// 只读作用域（mcp_read）仅暴露 6 个控制面只读工具；完整作用域（mcp）返回全部 12 个工具。
 func ToolsSchemaForScope(readOnly bool) []ToolDefinition {
 	all := ToolsSchema()
 	if !readOnly {
@@ -294,14 +411,31 @@ func ToolsSchema() []ToolDefinition {
 			},
 		},
 		{
-			Name:        "release_node",
-			Description: "安全释放指定算力节点的独占锁或停机回收云端实例以停止计费。",
+			Name:        "unlock_node",
+			Description: "安全解除指定算力节点的独占锁（仅清空 lock_holder），保留节点继续在线运行及其上已部署的全部模型，绝不触发停机或销毁实例。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"node_id": map[string]any{"type": "string", "description": "目标算力节点编号"},
-					"force":   map[string]any{"type": "boolean", "default": false, "description": "是否强制回收释放"},
-					"reason":  map[string]any{"type": "string", "description": "释放或停机说明"},
+					"holder":  map[string]any{"type": "string", "description": "可选锁持有人标识（填写时仅在当前持有人匹配时解除，防误解他人独占锁）"},
+					"reason":  map[string]any{"type": "string", "description": "解除独占锁原因说明"},
+				},
+				"required":             []string{"node_id"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "release_node",
+			Description: "【高危不可逆】停机并回收指定算力节点实例以停止计费，将级联下线该节点上运行的全部在线模型并中断未保存任务。若仅需解除独占锁并保留节点与模型，请改用 unlock_node 工具（或显式传 action=\"unlock\"）；执行停机必须显式传 confirm_stop=true 或 action=\"stop\"。",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"node_id":      map[string]any{"type": "string", "description": "目标算力节点编号"},
+					"action":       map[string]any{"type": "string", "enum": []string{"unlock", "stop"}, "description": "动作类型：unlock=仅解除独占锁并保留节点与模型；stop=停机回收节点并级联下线全部模型"},
+					"confirm_stop": map[string]any{"type": "boolean", "default": false, "description": "高危停机二次确认开关：设为 true（或 action=\"stop\"）才允许真正停机回收并下线全部模型"},
+					"force":        map[string]any{"type": "boolean", "default": false, "description": "停机时是否强制忽略独占锁回收释放（仅停机动作生效）"},
+					"holder":       map[string]any{"type": "string", "description": "可选锁持有人标识（仅在 action=\"unlock\" 时用于核对归属）"},
+					"reason":       map[string]any{"type": "string", "description": "停机回收或解除独占锁说明"},
 				},
 				"required":             []string{"node_id"},
 				"additionalProperties": false,
@@ -434,7 +568,7 @@ func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) ([]byte, bo
 	case "tools/call":
 		return s.handleToolCall(ctx, idVal, req.Params), false
 	default:
-		return rpcErr(idVal, -32601, fmt.Sprintf("不支持的 MCP 方法：%s", req.Method)), false
+		return rpcErr(idVal, -32601, fmt.Sprintf("不支持的 MCP 方法：%s", sanitizeAuditMethod(req.Method))), false
 	}
 }
 
@@ -474,6 +608,8 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 		data, err = s.toolExecCode(ctx, params.Arguments)
 	case "claim_or_race_gpu":
 		data, err = s.toolClaimOrRaceGPU(ctx, params.Arguments)
+	case "unlock_node":
+		data, err = s.toolUnlockNode(ctx, params.Arguments)
 	case "release_node":
 		data, err = s.toolReleaseNode(ctx, params.Arguments)
 	case "deploy_recipe":
@@ -481,7 +617,7 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 	case "list_remote_files":
 		data, err = s.toolListRemoteFiles(ctx, params.Arguments)
 	default:
-		return rpcErr(id, -32602, fmt.Sprintf("未注册的 MCP 工具：%s", params.Name))
+		return rpcErr(id, -32602, fmt.Sprintf("未注册的 MCP 工具：%s", sanitizeAuditMethod(params.Name)))
 	}
 
 	if err != nil {
@@ -498,34 +634,112 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 	})
 }
 
-func (s *Service) recordMCPAudit(ctx context.Context, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	cleanMethod := strings.TrimSpace(method)
-	if cleanMethod == "" {
-		cleanMethod = "mcp"
+// sanitizeAuditMethod 清洗并截断方法名/工具名至 128 个安全有效字符，防止只读密钥向审计列写入近 1 MiB 垃圾文本。
+func sanitizeAuditMethod(raw string) string {
+	valid := strings.ToValidUTF8(strings.TrimSpace(raw), "")
+	var b strings.Builder
+	count := 0
+	for _, r := range valid {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+		count++
+		if count >= maxMCPAuditMethodRunes {
+			break
+		}
 	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "mcp"
+	}
+	return out
+}
+
+func truncateValidUTF8(raw string, maxRunes int) string {
+	valid := strings.ToValidUTF8(strings.TrimSpace(raw), "")
+	if maxRunes <= 0 || valid == "" {
+		return ""
+	}
+	r := []rune(valid)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes])
+	}
+	return valid
+}
+
+func (s *Service) recordMCPAudit(ctx context.Context, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
+	s.recordMCPAuditWithSource(ctx, "", keyID, method, statusCode, latencyMS, errMsg)
+}
+
+func (s *Service) recordMCPAuditWithSource(ctx context.Context, clientSource, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
+	cleanKeyID := strings.TrimSpace(keyID)
+	isUnauth := statusCode == http.StatusUnauthorized
+	if isUnauth {
+		limitKey := strings.TrimSpace(clientSource)
+		if limitKey == "" && cleanKeyID != "" {
+			limitKey = "key:" + cleanKeyID
+		}
+		// 对未认证 401 审计实施按来源地址与全局限流采样，避免匿名洪峰打垮数据库或挤爆异步队列。
+		if s.unauthAudit != nil && !s.unauthAudit.allow(limitKey) {
+			s.droppedUnauthAudits.Add(1)
+			return
+		}
+	}
+
+	cleanMethod := sanitizeAuditMethod(method)
+	// 按字符截断错误信息：按字节截断会切出非法 UTF-8，PostgreSQL 会拒绝整条审计写入。
+	cleanErr := truncateValidUTF8(errMsg, maxMCPAuditErrRunes)
+
+	auditTimeout := 3 * time.Second
+	if isUnauth && s.logRequest == nil {
+		// 未注入异步日志队列时对 401 直写采用极短超时，严禁长时间阻塞请求主路径。
+		auditTimeout = 500 * time.Millisecond
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
+	defer cancel()
+
 	if s.logRequest != nil {
-		s.logRequest(ctx, keyID, cleanMethod, statusCode, latencyMS, errMsg)
+		s.logRequest(auditCtx, cleanKeyID, cleanMethod, statusCode, latencyMS, cleanErr)
 		return
 	}
 	if s.store == nil || s.store.SQL == nil {
 		return
 	}
-	mode := string(s.RuntimeMode(ctx))
-	logID := "req-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
-	// 按字符截断：按字节截断会切出非法 UTF-8，PostgreSQL 会拒绝整条审计写入。
-	if r := []rune(strings.ToValidUTF8(errMsg, "")); len(r) > 400 {
-		errMsg = string(r[:400])
-	}
-	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(
-			ctx,
+	if isUnauth {
+		// 未注入异步队列时，401 写库采用非阻塞并发闸门 + 单次直写（严禁 3 次同步重试），存在写锁竞争立即丢弃防 DoS。
+		if s.unauthWriteSem != nil {
+			select {
+			case s.unauthWriteSem <- struct{}{}:
+				defer func() { <-s.unauthWriteSem }()
+			default:
+				s.droppedUnauthAudits.Add(1)
+				return
+			}
+		}
+		mode := string(s.RuntimeMode(auditCtx))
+		logID := "req-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		_, _ = s.store.SQL.ExecContext(
+			auditCtx,
 			`INSERT INTO gateway_requests (
 				id, protocol, model, node_id, key_id, routing_strategy,
 				status_code, prompt_tokens, completion_tokens, latency_ms, mode, error_message, created_at
 			) VALUES (?, 'mcp', ?, NULL, NULLIF(?, ''), 'mcp_direct', ?, 0, 0, ?, ?, NULLIF(?, ''), ?)`,
-			logID, cleanMethod, strings.TrimSpace(keyID), statusCode, latencyMS, mode, strings.TrimSpace(errMsg), core.UTCNowISO(),
+			logID, cleanMethod, cleanKeyID, statusCode, latencyMS, mode, cleanErr, core.UTCNowISO(),
+		)
+		return
+	}
+
+	mode := string(s.RuntimeMode(auditCtx))
+	logID := "req-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	_ = db.RunWithRetry(auditCtx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(
+			auditCtx,
+			`INSERT INTO gateway_requests (
+				id, protocol, model, node_id, key_id, routing_strategy,
+				status_code, prompt_tokens, completion_tokens, latency_ms, mode, error_message, created_at
+			) VALUES (?, 'mcp', ?, NULL, NULLIF(?, ''), 'mcp_direct', ?, 0, 0, ?, ?, NULLIF(?, ''), ?)`,
+			logID, cleanMethod, cleanKeyID, statusCode, latencyMS, mode, cleanErr, core.UTCNowISO(),
 		)
 		return err
 	})

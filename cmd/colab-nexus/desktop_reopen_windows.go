@@ -12,12 +12,22 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/app"
 	"golang.org/x/sys/windows"
 )
 
-// desktop.lock 只锁定首字节。其后的固定 36 字节存放本次启动的公开实例编号，
-// 让再次双击的进程能核对 desktop.port，避免打开后来占用同一端口的其他面板。
+// desktop.lock 只锁定首字节。其后的固定 36 字节存放本次启动的公开实例编号或更新中占位标识，
+// 让再次双击的进程能核对 desktop.port，避免打开后来占用同一端口的其他面板或干扰自更新替换。
 const desktopStarting = "00000000-0000-0000-0000-000000000000"
+
+// errDesktopUpdating 表示桌面更新助手正持有 desktop.lock 替换可执行文件，并发启动应立刻避让退出。
+var errDesktopUpdating = errors.New("桌面版正在安装更新，请稍候片刻后再打开")
+
+func isDesktopUpdatingLock(lock *os.File) bool {
+	var stored [len(app.DesktopUpdatingLockMarker)]byte
+	n, err := lock.ReadAt(stored[:], 1)
+	return err == nil && n == len(stored) && string(stored[:]) == app.DesktopUpdatingLockMarker
+}
 
 type desktopHealth struct {
 	Status     string
@@ -99,6 +109,9 @@ func existingDesktopURL(ctx context.Context, client *http.Client, lock *os.File)
 	var stored [len(desktopStarting)]byte
 	n, err := lock.ReadAt(stored[:], 1)
 	legacy := n == 0 && errors.Is(err, io.EOF)
+	if !legacy && err == nil && string(stored[:]) == app.DesktopUpdatingLockMarker {
+		return "", errDesktopUpdating
+	}
 	if !legacy && (err != nil || string(stored[:]) == desktopStarting) {
 		return "", errors.New("原生面板尚在启动")
 	}
@@ -141,6 +154,9 @@ func reopenNativeDesktop(lock *os.File) error {
 	client := desktopHTTPClient()
 	for {
 		base, err := existingDesktopURL(ctx, client, lock)
+		if errors.Is(err, errDesktopUpdating) {
+			return errDesktopUpdating
+		}
 		if err == nil {
 			// 探针检查期间原面板可能退出。只有它仍持有数据目录锁才打开浏览器。
 			lockErr := windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped))

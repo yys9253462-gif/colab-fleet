@@ -18,9 +18,8 @@ func (b *colabRuntimeBridge) ReleaseRuntime(ctx context.Context, req pool.Releas
 }
 
 func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.ReleaseRuntimeRequest, fromPool bool) (bool, error) {
-	if req.NodeID != "" && b.tunnels != nil {
-		b.tunnels.InvalidateNode(req.NodeID)
-		b.routeCache.dropNode(req.NodeID)
+	if req.NodeID != "" {
+		b.invalidateNodeTunnelAndRoute(req.NodeID)
 	}
 	if strings.EqualFold(req.Mode, string(core.ModeSimulation)) {
 		return true, nil
@@ -124,10 +123,7 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 			return pool.KeepAliveResult{}, err
 		}
 		if session == nil {
-			if b.tunnels != nil {
-				b.tunnels.InvalidateNode(req.NodeID)
-				b.routeCache.dropNode(req.NodeID)
-			}
+			b.invalidateNodeTunnelAndRoute(req.NodeID)
 			return pool.KeepAliveResult{SessionGone: true, ErrorMessage: "官方 CLI 已确认该实例离线"}, nil
 		}
 		result := pool.KeepAliveResult{Alive: true}
@@ -147,12 +143,8 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 		return pool.KeepAliveResult{Alive: false, ErrorMessage: err.Error()}, err
 	}
 	if item != nil {
-		expAt := ""
-		if item.RuntimeProxyInfo.TokenExpiresInSeconds > 0 {
-			expAt = time.Now().UTC().Add(time.Duration(item.RuntimeProxyInfo.TokenExpiresInSeconds) * time.Second).Format("2006-01-02T15:04:05Z")
-		}
-		expires, _ := parseRFC3339Flexible(expAt)
-		tel := b.probeColabTelemetryQuick(ctx, colab.TunnelConnectOptions{NodeID: req.NodeID, ProxyURL: item.RuntimeProxyInfo.URL, ProxyToken: item.RuntimeProxyInfo.Token, SSHUser: "root", PublicV1Beta: cli.UsesPublicAPI(), RuntimeID: item.Endpoint, ProxyTokenExpiresAt: expires})
+		opts, expAt := b.buildKeepAliveTunnelOpts(ctx, req.NodeID, req.AccountID, cli.UsesPublicAPI(), item)
+		tel := b.probeColabTelemetryQuick(ctx, opts)
 		return pool.KeepAliveResult{
 			Alive:               true,
 			Telemetry:           tel,
@@ -161,9 +153,8 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 			ProxyTokenExpiresAt: expAt,
 		}, nil
 	}
-	if b.tunnels != nil && req.NodeID != "" {
-		b.tunnels.InvalidateNode(req.NodeID)
-		b.routeCache.dropNode(req.NodeID)
+	if req.NodeID != "" {
+		b.invalidateNodeTunnelAndRoute(req.NodeID)
 	}
 	return pool.KeepAliveResult{Alive: false, SessionGone: true, ErrorMessage: "远端运行时已释放或断开"}, nil
 }
@@ -176,8 +167,9 @@ func confirmedAssignment(ctx context.Context, cli *colab.Client, token, endpoint
 	if err != nil {
 		return nil, err
 	}
+	wantEndpoint := strings.TrimSpace(endpoint)
 	for _, item := range items {
-		if strings.TrimSpace(item.Endpoint) == endpoint {
+		if strings.EqualFold(strings.TrimSpace(item.Endpoint), wantEndpoint) {
 			return &item, nil
 		}
 	}
@@ -192,19 +184,42 @@ func confirmedAssignment(ctx context.Context, cli *colab.Client, token, endpoint
 	return nil, colab.ConfirmLegacyInventory(ctx, token, info, first, cli.ListAssignments)
 }
 
+func (b *colabRuntimeBridge) buildKeepAliveTunnelOpts(ctx context.Context, nodeID, accountID string, publicV1Beta bool, item *colab.ListedAssignment) (colab.TunnelConnectOptions, string) {
+	expAt := ""
+	if item.RuntimeProxyInfo.TokenExpiresInSeconds > 0 {
+		expAt = time.Now().UTC().Add(time.Duration(item.RuntimeProxyInfo.TokenExpiresInSeconds) * time.Second).Format("2006-01-02T15:04:05Z")
+	}
+	expires, _ := parseRFC3339Flexible(expAt)
+	return colab.TunnelConnectOptions{
+		NodeID:              nodeID,
+		ProxyURL:            item.RuntimeProxyInfo.URL,
+		ProxyToken:          item.RuntimeProxyInfo.Token,
+		SSHUser:             "root",
+		OutboundProxyURL:    b.resolveDefaultProxyForAccount(ctx, accountID),
+		PublicV1Beta:        publicV1Beta,
+		RuntimeID:           item.Endpoint,
+		ProxyTokenExpiresAt: expires,
+	}, expAt
+}
+
 func (b *colabRuntimeBridge) probeColabTelemetryQuick(ctx context.Context, opts colab.TunnelConnectOptions) *pool.TelemetrySnapshot {
 	return poolTelemetry(b.readColabTelemetry(ctx, opts))
+}
+
+func colabTelemetryTimeout(opts colab.TunnelConnectOptions, hasAliveTunnel bool) time.Duration {
+	// 原生命令行节点与网页授权公开接口（PublicV1Beta）节点首次冷启隧道均需拉起外部 colab 子进程并完成 SSH 握手，
+	// 统一放宽至 25 秒避免冷启遥测频繁超时为空。
+	if (opts.CLIProfile != nil || opts.PublicV1Beta) && !hasAliveTunnel {
+		return 25 * time.Second
+	}
+	return 8 * time.Second
 }
 
 func (b *colabRuntimeBridge) readColabTelemetry(ctx context.Context, opts colab.TunnelConnectOptions) *colab.NodeTelemetry {
 	if b.tunnels == nil || opts.NodeID == "" || !canOpenColabTunnel(opts) {
 		return nil
 	}
-	timeout := 8 * time.Second
-	// 原生命令行节点首次冷启隧道需要串行拉起 CLI 并完成 SSH 握手，放宽至 25 秒避免遥测永远超时为空。
-	if opts.CLIProfile != nil && !b.tunnels.HasAliveTunnel(opts.NodeID) {
-		timeout = 25 * time.Second
-	}
+	timeout := colabTelemetryTimeout(opts, b.tunnels.HasAliveTunnel(opts.NodeID))
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := b.tunnels.ExecCommand(probeCtx, opts, colab.TelemetryProbeCommand)

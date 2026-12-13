@@ -62,7 +62,10 @@ func ValidatePostgresDSN(rawDSN string) (string, error) {
 	}
 	parsed, err := url.Parse(cleaned)
 	if err != nil {
-		return "", fmt.Errorf("%w：%v", ErrInvalidPostgresDSN, err)
+		return "", fmt.Errorf("%w：%s", ErrInvalidPostgresDSN, sanitizePostgresURLParseError(err))
+	}
+	if parsed.User == nil && strings.Contains(parsed.Path, "@") {
+		return "", fmt.Errorf("%w：连接串路径包含异常 @ 符号（若密码含 / 请先执行网址百分号编码）", ErrInvalidPostgresDSN)
 	}
 	host := strings.TrimSpace(parsed.Hostname())
 	if host == "" && strings.TrimSpace(parsed.Query().Get("host")) == "" {
@@ -77,6 +80,36 @@ func ValidatePostgresDSN(rawDSN string) (string, error) {
 	return cleaned, nil
 }
 
+// sanitizePostgresURLParseError 将底层连接串解析错误映射为脱敏中文提示，严禁透出原始 *url.Error 或明文密码片段。
+func sanitizePostgresURLParseError(err error) string {
+	var escErr url.EscapeError
+	if errors.As(err, &escErr) {
+		return "连接串包含未正确百分号转义的特殊字符（若密码含 %、/、@、#、? 等字符，请先执行网址百分号编码）"
+	}
+	var hostErr url.InvalidHostError
+	if errors.As(err, &hostErr) {
+		return "连接串主机名包含非法字符（若密码含特殊字符，请先执行网址百分号编码）"
+	}
+	inner := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		inner = urlErr.Err
+	}
+	msg := strings.ToLower(inner.Error())
+	switch {
+	case strings.Contains(msg, "invalid port"):
+		return "连接串端口格式无效（若密码含 / 或 : 等字符，请先执行网址百分号编码）"
+	case strings.Contains(msg, "invalid userinfo"):
+		return "连接串账号密码段格式无效（请对密码中的特殊字符执行网址百分号编码）"
+	case strings.Contains(msg, "control character"):
+		return "连接串包含非法控制字符"
+	case strings.Contains(msg, "missing protocol scheme"):
+		return "连接串缺少协议头"
+	default:
+		return "连接串格式解析失败（请检查地址结构并对密码中的特殊字符执行网址百分号编码）"
+	}
+}
+
 // MaskDSN 对数据库连接串中的密码执行脱敏保护，杜绝在日志或报错中明文泄露凭据。
 func MaskDSN(rawDSN string) string {
 	cleaned := strings.TrimSpace(rawDSN)
@@ -85,6 +118,9 @@ func MaskDSN(rawDSN string) string {
 	}
 	parsed, err := url.Parse(cleaned)
 	if err != nil {
+		return "<invalid-postgres-dsn>"
+	}
+	if parsed.User == nil && strings.Contains(parsed.Path, "@") {
 		return "<invalid-postgres-dsn>"
 	}
 	if parsed.User != nil {

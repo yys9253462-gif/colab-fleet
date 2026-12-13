@@ -14,7 +14,7 @@ func TestToggleKeepAliveCannotReenableNodeAfterStop(t *testing.T) {
 		wantErr  error
 	}{
 		{"停机待复核", false, ErrNodeStateConflict},
-		{"停机验明并已清除", true, ErrNodeNotFound},
+		{"停机验明并保留护账窗", true, ErrNodeStateConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -40,14 +40,12 @@ func TestToggleKeepAliveCannotReenableNodeAfterStop(t *testing.T) {
 			if !errors.Is(err, tc.wantErr) || result.OK {
 				t.Errorf("停机后的启用结果 OK=%v、错误=%v，期望 %v", result.OK, err, tc.wantErr)
 			}
-			if !tc.verified {
-				node, err := env.svc.GetNode(ctx, nodeID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if node.Status != "stopped" || node.KeepAliveEnabled || node.KeepAliveIntervalSeconds != 120 {
-					t.Errorf("停机记录被改写，状态=%s、保活=%v、周期=%d", node.Status, node.KeepAliveEnabled, node.KeepAliveIntervalSeconds)
-				}
+			node, err := env.svc.GetNode(ctx, nodeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node.Status != "stopped" || node.VerifiedStopped != tc.verified || node.KeepAliveEnabled || node.KeepAliveIntervalSeconds != 120 {
+				t.Errorf("停机记录被改写，状态=%s、复核=%v、保活=%v、周期=%d", node.Status, node.VerifiedStopped, node.KeepAliveEnabled, node.KeepAliveIntervalSeconds)
 			}
 			var count int
 			if err := env.store.Reader().QueryRowContext(ctx,

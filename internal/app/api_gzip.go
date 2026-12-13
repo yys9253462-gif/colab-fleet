@@ -23,7 +23,13 @@ var apiGzipWriterPool = sync.Pool{
 
 func (a *Application) apiGzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !shouldTryAPIGzip(r) {
+		if !isAPIGzipEligibleRequest(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !requestAcceptsGzip(r.Header.Get("Accept-Encoding")) {
+			// 未携带压缩协商头时也显式声明 Vary，避免反代按非压缩副本误复用缓存分桶。
+			addVaryAcceptEncoding(w.Header())
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -31,12 +37,21 @@ func (a *Application) apiGzipMiddleware(next http.Handler) http.Handler {
 			ResponseWriter: w,
 			statusCode:     http.StatusOK,
 		}
-		defer gw.finish()
+		completed := false
+		defer func() {
+			if completed {
+				gw.finish()
+				return
+			}
+			// 下游发生未捕获异常时严禁刷出半截缓冲或默认 200 状态码，仅回收压缩器，交由外层异常恢复中间件返回 500。
+			gw.abort()
+		}()
 		next.ServeHTTP(gw, r)
+		completed = true
 	})
 }
 
-func shouldTryAPIGzip(r *http.Request) bool {
+func isAPIGzipEligibleRequest(r *http.Request) bool {
 	if r == nil || r.Method == http.MethodHead {
 		return false
 	}
@@ -57,7 +72,22 @@ func shouldTryAPIGzip(r *http.Request) bool {
 	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
 		return false
 	}
-	return requestAcceptsGzip(r.Header.Get("Accept-Encoding"))
+	return true
+}
+
+func shouldTryAPIGzip(r *http.Request) bool {
+	return isAPIGzipEligibleRequest(r) && requestAcceptsGzip(r.Header.Get("Accept-Encoding"))
+}
+
+func addVaryAcceptEncoding(h http.Header) {
+	for _, existing := range h.Values("Vary") {
+		for _, part := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
 }
 
 func requestAcceptsGzip(header string) bool {
@@ -176,7 +206,7 @@ func (w *apiGzipResponseWriter) decideAndFlushBuffer() error {
 		w.useGzip = true
 		w.Header().Del("Content-Length")
 		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Add("Vary", "Accept-Encoding")
+		addVaryAcceptEncoding(w.Header())
 		w.ResponseWriter.WriteHeader(w.statusCode)
 
 		gz := apiGzipWriterPool.Get().(*gzip.Writer)
@@ -192,7 +222,7 @@ func (w *apiGzipResponseWriter) decideAndFlushBuffer() error {
 
 	w.useGzip = false
 	if isAPIWhiteListedContentType(ct) {
-		w.Header().Add("Vary", "Accept-Encoding")
+		addVaryAcceptEncoding(w.Header())
 	}
 	w.ResponseWriter.WriteHeader(w.statusCode)
 	if w.buf.Len() > 0 {
@@ -221,6 +251,16 @@ func (w *apiGzipResponseWriter) finish() {
 	}
 	if w.gz != nil {
 		_ = w.gz.Close()
+		w.gz.Reset(io.Discard)
+		apiGzipWriterPool.Put(w.gz)
+		w.gz = nil
+	}
+}
+
+// abort 在下游发生异常时中止收尾：不刷出未提交缓冲，也不写出压缩尾帧，仅将压缩器重置后归还对象池。
+func (w *apiGzipResponseWriter) abort() {
+	w.buf.Reset()
+	if w.gz != nil {
 		w.gz.Reset(io.Discard)
 		apiGzipWriterPool.Put(w.gz)
 		w.gz = nil

@@ -12,6 +12,9 @@ from zipfile import ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# 公开源码根目录白名单；当前公开仓库未提供根目录 .env.example（仅在 .gitignore 保留排除规则），
+# 故暂不纳入，以免破坏无该文件提交与 scripts/verify-release.py 的一致性核对。
+# 若日后正式引入公开环境模板，须确认不含敏感默认值后再显式加入此处。
 ROOT_FILES = {
     ".dockerignore", ".gitattributes", ".gitignore", "LICENSE", "Makefile", "README.md",
     "go.mod", "go.sum", "i", "install.sh", "THIRD-PARTY-NOTICES.md",

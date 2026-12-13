@@ -86,8 +86,10 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		if err := recordNodeRemovalInTx(ctx, tx, actor, id, name, source, now); err != nil {
 			return err
 		}
-		if err := RecalculateAccountBurnRateInTx(ctx, tx, account, mode, now); err != nil {
-			return err
+		if mode == string(core.ModeLive) && account != "" {
+			if err := RecalculateAccountBurnRateInTx(ctx, tx, account, mode, now); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	})
@@ -95,6 +97,7 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		return ReconcileNodeResult{}, err
 	}
 	s.invalidateNodeTunnel(id)
+	s.InvalidateRemoteNode(id)
 	s.publishPoolEvent(ctx, map[string]any{"node_id": id, "status": "stopped", "removed": true})
 	return ReconcileNodeResult{Removed: true, Message: "已核实实例不在线，已清理本地记录。未发送停卡请求，未补扣计算点。"}, nil
 }

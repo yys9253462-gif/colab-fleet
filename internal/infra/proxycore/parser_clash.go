@@ -122,7 +122,8 @@ func parseClashProxyEntry(entry map[string]any) (*NormalizedNode, string) {
 		if rawOpts == nil {
 			rawOpts = entry["plugin_opts"]
 		}
-		cfg.Plugin, cfg.PluginOpts = SanitizeSSPlugin(anyString(entry["plugin"]), formatPluginOpts(rawOpts))
+		pluginName := anyString(entry["plugin"])
+		cfg.Plugin, cfg.PluginOpts = SanitizeSSPlugin(pluginName, formatSSPluginOpts(pluginName, rawOpts))
 
 	case "hysteria2":
 		cfg.Password = firstNonEmpty(anyString(entry["password"]), anyString(entry["auth-str"]), anyString(entry["auth"]))
@@ -221,6 +222,10 @@ func applyClashTransport(cfg *NodeConfig, entry map[string]any) {
 		if h, ok := entry["h2-opts"].(map[string]any); ok {
 			cfg.HTTPPath = firstNonEmpty(anyString(h["path"]), "/")
 			cfg.HTTPHosts = anyStringSlice(h["host"])
+			cfg.HTTPHeaders = anyHeadersMap(h["headers"])
+			if len(cfg.HTTPHosts) == 0 {
+				cfg.HTTPHosts = extractHeaderValuesIgnoreCase(h["headers"], "host")
+			}
 		} else if h, ok := entry["http-opts"].(map[string]any); ok {
 			paths := anyStringSlice(h["path"])
 			if len(paths) > 0 {
@@ -228,6 +233,10 @@ func applyClashTransport(cfg *NodeConfig, entry map[string]any) {
 			}
 			cfg.HTTPMethod = sanitizeHTTPMethod(anyString(h["method"]))
 			cfg.HTTPHeaders = anyHeadersMap(h["headers"])
+			cfg.HTTPHosts = anyStringSlice(h["host"])
+			if len(cfg.HTTPHosts) == 0 {
+				cfg.HTTPHosts = extractHeaderValuesIgnoreCase(h["headers"], "host")
+			}
 		}
 	}
 }

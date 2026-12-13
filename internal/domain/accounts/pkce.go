@@ -326,6 +326,21 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 		if err != nil {
 			return nil, fmt.Errorf("解密会话代理失败: %w", err)
 		}
+		proxyPlain = strings.TrimSpace(proxyPlain)
+	}
+	// 换证与用户信息查询的有效出口代理：优先使用会话独立代理；定向重授权时沿用目标账号代理；
+	// 均为空时统一回退面板加密存储的系统默认出口代理，但绝不把系统默认代理写死为新账号独立代理。
+	exchangeProxy := proxyPlain
+	if exchangeProxy == "" && meta.ReauthorizeAccountID != "" {
+		targetProxy, proxyErr := s.accountEgressProxy(ctx, meta.ReauthorizeAccountID)
+		if proxyErr == nil {
+			exchangeProxy = targetProxy
+		} else if !errors.Is(proxyErr, sql.ErrNoRows) {
+			return nil, proxyErr
+		}
+	}
+	if exchangeProxy == "" {
+		exchangeProxy = s.resolveSystemDefaultProxy(ctx)
 	}
 
 	resolvedEmail := strings.TrimSpace(meta.Email)
@@ -368,7 +383,7 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 		if status := assessOAuthConfig(mode, oauthCfg); !status.Ready {
 			return nil, fmt.Errorf("%w：%s", ErrOAuthConfigMissing, status.Message)
 		}
-		oauthClient, clientErr := s.oauthFactory(oauthCfg, proxyPlain)
+		oauthClient, clientErr := s.oauthFactory(oauthCfg, exchangeProxy)
 		if clientErr != nil {
 			return nil, clientErr
 		}

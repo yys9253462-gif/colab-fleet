@@ -72,7 +72,8 @@ func dispatchDesktopLaunch(args []string, setup func([]string, bool) error, nati
 
 func startNativeDesktop(noBrowser bool) error {
 	err := runDesktop(noBrowser)
-	if err != nil && !noBrowser {
+	// 更新助手持有桌面更新锁期间，重复双击进程必须立刻静默退出释放程序映像锁，不能弹出阻塞对话框卡住文件替换。
+	if err != nil && !noBrowser && !errors.Is(err, errDesktopUpdating) {
 		msg, _ := windows.UTF16PtrFromString("无法打开自有主机面板。\n" + err.Error())
 		title, _ := windows.UTF16PtrFromString("星穹算力台")
 		_, _ = windows.MessageBox(0, msg, title, windows.MB_OK|windows.MB_ICONERROR|windows.MB_SETFOREGROUND)
@@ -110,6 +111,10 @@ func runDesktop(noBrowser bool) error {
 	defer lock.Close()
 	err = windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped))
 	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		if isDesktopUpdatingLock(lock) {
+			log.Printf("桌面版正在安装更新，本次重复启动已立即避让退出。")
+			return errDesktopUpdating
+		}
 		if noBrowser {
 			return fmt.Errorf("该数据目录已有桌面版正在运行。数据目录：%s", dataDir)
 		}

@@ -17,7 +17,24 @@ var (
 	ErrUnsupportedVLESSEncryption = errors.New("安全与兼容性拦截：VLESS 非法或后量子原生加密（encryption != none）暂不支持")
 	// ErrUnsupportedProtocol 标识节点协议不受支持或必填凭据不完整。
 	ErrUnsupportedProtocol = errors.New("节点协议不受支持或必填配置缺失")
+	// ErrUnsupportedTransport 标识当前代理内核暂不支持节点配置的传输层协议（如 xhttp/kcp/quic）。
+	ErrUnsupportedTransport = errors.New("当前代理内核暂不支持该传输层协议")
 )
+
+// isSupportedV2RayNetwork 判定 VLESS/VMess/Trojan 节点声明的传输层协议是否受当前内嵌内核支持。
+func isSupportedV2RayNetwork(raw string) (string, bool) {
+	netType := strings.ToLower(strings.TrimSpace(raw))
+	switch netType {
+	case "", "tcp":
+		return "tcp", true
+	case "ws", "grpc", "httpupgrade":
+		return netType, true
+	case "http", "h2":
+		return "http", true
+	default:
+		return netType, false
+	}
+}
 
 // OutboundBuildOptions 控制 sing-box 出站构造时的安全与回退行为。
 type OutboundBuildOptions struct {
@@ -60,6 +77,9 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		if IsUnsupportedVLESSEncryption(norm.Encryption) {
 			return NodeConfig{}, ErrUnsupportedVLESSEncryption
 		}
+		if netType, ok := isSupportedV2RayNetwork(norm.Network); !ok {
+			return NodeConfig{}, fmt.Errorf("%w：%s（仅支持 tcp/ws/grpc/httpupgrade/http/h2）", ErrUnsupportedTransport, netType)
+		}
 		norm.Encryption = ""
 		norm.UUID = strings.TrimSpace(norm.UUID)
 		if norm.UUID == "" {
@@ -73,6 +93,9 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 			norm.PacketEncoding = pe
 		}
 	case "vmess":
+		if netType, ok := isSupportedV2RayNetwork(norm.Network); !ok {
+			return NodeConfig{}, fmt.Errorf("%w：%s（仅支持 tcp/ws/grpc/httpupgrade/http/h2）", ErrUnsupportedTransport, netType)
+		}
 		norm.UUID = strings.TrimSpace(norm.UUID)
 		if norm.UUID == "" {
 			return NodeConfig{}, fmt.Errorf("%w：VMess 缺少 uuid", ErrUnsupportedProtocol)
@@ -82,6 +105,9 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 			norm.AlterID = 0
 		}
 	case "trojan":
+		if netType, ok := isSupportedV2RayNetwork(norm.Network); !ok {
+			return NodeConfig{}, fmt.Errorf("%w：%s（仅支持 tcp/ws/grpc/httpupgrade/http/h2）", ErrUnsupportedTransport, netType)
+		}
 		norm.Password = strings.TrimSpace(norm.Password)
 		if norm.Password == "" {
 			return NodeConfig{}, fmt.Errorf("%w：Trojan 缺少密码", ErrUnsupportedProtocol)
@@ -153,11 +179,15 @@ func BuildSingboxOutbound(tag string, cfg NodeConfig, opts OutboundBuildOptions)
 
 	switch norm.Protocol {
 	case "vless":
+		tr, trErr := buildV2RayTransport(norm)
+		if trErr != nil {
+			return option.Outbound{}, trErr
+		}
 		vOpts := &option.VLESSOutboundOptions{
 			ServerOptions: srv,
 			UUID:          norm.UUID,
 			Flow:          norm.Flow,
-			Transport:     buildV2RayTransport(norm),
+			Transport:     tr,
 		}
 		if norm.PacketEncoding != "" {
 			pe := norm.PacketEncoding
@@ -167,21 +197,29 @@ func BuildSingboxOutbound(tag string, cfg NodeConfig, opts OutboundBuildOptions)
 		return option.Outbound{Type: C.TypeVLESS, Tag: tag, Options: vOpts}, nil
 
 	case "vmess":
+		tr, trErr := buildV2RayTransport(norm)
+		if trErr != nil {
+			return option.Outbound{}, trErr
+		}
 		mOpts := &option.VMessOutboundOptions{
 			ServerOptions: srv,
 			UUID:          norm.UUID,
 			Security:      norm.Security,
 			AlterId:       norm.AlterID,
-			Transport:     buildV2RayTransport(norm),
+			Transport:     tr,
 		}
 		mOpts.TLS = buildOutboundTLS(norm, false)
 		return option.Outbound{Type: C.TypeVMess, Tag: tag, Options: mOpts}, nil
 
 	case "trojan":
+		tr, trErr := buildV2RayTransport(norm)
+		if trErr != nil {
+			return option.Outbound{}, trErr
+		}
 		tOpts := &option.TrojanOutboundOptions{
 			ServerOptions: srv,
 			Password:      norm.Password,
-			Transport:     buildV2RayTransport(norm),
+			Transport:     tr,
 		}
 		tOpts.TLS = buildOutboundTLS(norm, true)
 		return option.Outbound{Type: C.TypeTrojan, Tag: tag, Options: tOpts}, nil
@@ -304,8 +342,11 @@ func buildOutboundTLS(cfg NodeConfig, forceEnabled bool) *option.OutboundTLSOpti
 	return tlsOpts
 }
 
-func buildV2RayTransport(cfg NodeConfig) *option.V2RayTransportOptions {
-	switch strings.ToLower(strings.TrimSpace(cfg.Network)) {
+func buildV2RayTransport(cfg NodeConfig) (*option.V2RayTransportOptions, error) {
+	netType := strings.ToLower(strings.TrimSpace(cfg.Network))
+	switch netType {
+	case "", "tcp":
+		return nil, nil
 	case "ws":
 		headers := cloneHeaders(cfg.WSHeaders)
 		if cfg.WSHost != "" && findHeaderIgnoreCase(headers, "host") == "" {
@@ -322,35 +363,43 @@ func buildV2RayTransport(cfg NodeConfig) *option.V2RayTransportOptions {
 		return &option.V2RayTransportOptions{
 			Type:             C.V2RayTransportTypeWebsocket,
 			WebsocketOptions: ws,
-		}
+		}, nil
 	case "grpc":
 		return &option.V2RayTransportOptions{
 			Type: C.V2RayTransportTypeGRPC,
 			GRPCOptions: option.V2RayGRPCOptions{
 				ServiceName: cfg.GRPCServiceName,
 			},
-		}
+		}, nil
 	case "httpupgrade":
+		host := firstNonEmpty(cfg.HTTPUpgradeHost, findHeaderIgnoreCase(cfg.HTTPUpgradeHeaders, "host"))
 		return &option.V2RayTransportOptions{
 			Type: C.V2RayTransportTypeHTTPUpgrade,
 			HTTPUpgradeOptions: option.V2RayHTTPUpgradeOptions{
-				Host:    cfg.HTTPUpgradeHost,
+				Host:    host,
 				Path:    firstNonEmpty(cfg.HTTPUpgradePath, "/"),
 				Headers: toBadHTTPHeader(cfg.HTTPUpgradeHeaders),
 			},
-		}
+		}, nil
 	case "http", "h2":
+		hosts := cfg.HTTPHosts
+		if len(hosts) == 0 {
+			if hdrHost := findHeaderIgnoreCase(cfg.HTTPHeaders, "host"); hdrHost != "" {
+				hosts = splitCommaList(hdrHost)
+			}
+		}
 		return &option.V2RayTransportOptions{
 			Type: C.V2RayTransportTypeHTTP,
 			HTTPOptions: option.V2RayHTTPOptions{
-				Host:    badoption.Listable[string](cfg.HTTPHosts),
+				Host:    badoption.Listable[string](hosts),
 				Path:    firstNonEmpty(cfg.HTTPPath, "/"),
 				Method:  cfg.HTTPMethod,
 				Headers: toBadHTTPHeader(cfg.HTTPHeaders),
 			},
-		}
+		}, nil
 	default:
-		return nil
+		// 严禁把 xhttp/splithttp/kcp/quic 等未实现传输层静默退化为裸 TCP，必须返回明确中文不支持错误。
+		return nil, fmt.Errorf("%w：%s（仅支持 tcp/ws/grpc/httpupgrade/http/h2）", ErrUnsupportedTransport, netType)
 	}
 }
 

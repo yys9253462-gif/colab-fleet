@@ -1073,6 +1073,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pool/nodes/{id}/ssh-host-pin": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** 查看自有安全外壳显卡节点已钉扎的主机公钥指纹 */
+        get: operations["get-pool-node-ssh-host-pin"];
+        put?: never;
+        post?: never;
+        /** 重置自有安全外壳显卡节点已钉扎的主机公钥指纹（用于主机重装或密钥轮换后重新首次信任） */
+        delete: operations["reset-pool-node-ssh-host-pin"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/pool/nodes/{id}/start": {
         parameters: {
             query?: never;
@@ -4198,6 +4216,8 @@ export interface components {
         NodeResetRequest: {
             /** @description 同时删除已下载的模型权重缓存（下次部署需重新下载） */
             clear_cache?: boolean;
+            /** @description 存在进行中的模型训练任务时是否强制重置（默认 false 拒绝误重置） */
+            force?: boolean;
         };
         NodeResetResponse: {
             cleared_cache: boolean;
@@ -4870,6 +4890,8 @@ export interface components {
             in_flight?: number;
             /** @description 中文过程说明 */
             message: string;
+            /** @description 事件所属运行模式（live 或 simulation） */
+            mode?: string;
             /** @description 关联节点编号 */
             node_id?: string;
             /**
@@ -5535,6 +5557,32 @@ export interface components {
             description?: string;
             /** @description 新书签标题 */
             title?: string;
+        };
+        SshHostPinBody: {
+            /** @description 已钉扎的公开主机指纹 */
+            fingerprint?: string;
+            /** @description 规范化后的目标主机与端口 */
+            host: string;
+            /** @description 已钉扎的公钥算法类型 */
+            key_type?: string;
+            /** @description 算力节点编号 */
+            node_id: string;
+            /** @description 是否已记录首次握手公钥指纹 */
+            pinned: boolean;
+            /** @description 首次钉扎时间 */
+            pinned_at?: string;
+        };
+        SshHostPinResetBody: {
+            /** @description 是否实际清除了历史已钉扎指纹 */
+            cleared: boolean;
+            /** @description 规范化后的目标主机与端口 */
+            host: string;
+            /** @description 中文操作回执 */
+            message: string;
+            /** @description 算力节点编号 */
+            node_id: string;
+            /** @description 是否重置成功 */
+            ok: boolean;
         };
         StartInput: {
             /** @description 把切好的录音与文字也存到云盘 */
@@ -8824,10 +8872,7 @@ export interface operations {
     };
     "post-pool-node-reconcile": {
         parameters: {
-            query?: {
-                /** @description 是否仅强制移除本地节点记录（用于云端已销毁或所属账号已删除/失联而无法复核的云端显卡，不向云端发送停卡请求） */
-                force?: boolean;
-            };
+            query?: never;
             header?: {
                 /** @description 管理员会话令牌（Bearer） */
                 Authorization?: string;
@@ -8847,6 +8892,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReconcileNodeResult"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "get-pool-node-ssh-host-pin": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 自有安全外壳算力节点编号 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshHostPinBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "reset-pool-node-ssh-host-pin": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 自有安全外壳算力节点编号 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshHostPinResetBody"];
                 };
             };
             /** @description Error */

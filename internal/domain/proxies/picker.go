@@ -31,9 +31,22 @@ type RegionDialer struct {
 	RegionFlag  string
 	LatencyMs   *int
 	IsDirect    bool
+	// Generation 记录本拨号器登记时对应的节点失效代数，供上层对比 Service.DialerGeneration 识别过期句柄。
+	Generation uint64
 
 	onClose   func()
 	closeOnce sync.Once
+}
+
+// IsClosed 返回底层代理拨号器是否已关闭；本机直连拨号器恒返回 false。
+func (r *RegionDialer) IsClosed() bool {
+	if r == nil {
+		return true
+	}
+	if r.IsDirect {
+		return false
+	}
+	return r.Dialer == nil || r.Dialer.IsClosed()
 }
 
 // Close 幂等释放底层原生内嵌代理实例；本机直连时为空操作。

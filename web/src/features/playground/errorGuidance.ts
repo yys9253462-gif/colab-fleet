@@ -58,20 +58,76 @@ export function classifyPlaygroundError(statusCode: number, message: string): Pl
   };
 }
 
-/** 将 Base64（含或不含 data: 前缀）转为轻量浏览器 Blob URL，显著降低大媒体字符串驻留内存 */
-export function decodeBase64ToBlobUrl(b64: string, defaultMime: string): string {
-  let mime = defaultMime;
-  let pure = b64;
-  if (b64.startsWith("data:")) {
-    const commaIdx = b64.indexOf(",");
-    if (commaIdx !== -1) {
-      const header = b64.slice(5, commaIdx);
-      const semiIdx = header.indexOf(";");
-      if (semiIdx > 0) mime = header.slice(0, semiIdx);
-      pure = b64.slice(commaIdx + 1);
+const SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const SAFE_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/ogg"]);
+const SAFE_AUDIO_MIME_RE = /^audio\/[a-z0-9][a-z0-9.+-]{0,31}$/;
+
+export type SafeMediaKind = "image" | "video" | "audio";
+
+function normalizeMime(mime: string | null | undefined): string {
+  return (mime || "").split(";", 1)[0].trim().toLowerCase();
+}
+
+/** 校验媒体类型是否位于安全白名单内（严禁放行 text/html 或 image/svg+xml 等可执行同源类型） */
+export function isSafeMediaMime(mime: string | null | undefined, kind?: SafeMediaKind): boolean {
+  const normalized = normalizeMime(mime);
+  if (!normalized || normalized === "text/html" || normalized === "image/svg+xml") return false;
+  if (kind === "image") return SAFE_IMAGE_MIMES.has(normalized);
+  if (kind === "video") return SAFE_VIDEO_MIMES.has(normalized);
+  if (kind === "audio") return SAFE_AUDIO_MIME_RE.test(normalized);
+  return SAFE_IMAGE_MIMES.has(normalized) || SAFE_VIDEO_MIMES.has(normalized) || SAFE_AUDIO_MIME_RE.test(normalized);
+}
+
+/** 将媒体类型收口至指定分类的安全白名单内，非法类型一律回退至固定安全类型 */
+export function sanitizeMediaMime(
+  mime: string | null | undefined,
+  fallback: string,
+  kind?: SafeMediaKind
+): string {
+  const normalized = normalizeMime(mime);
+  if (isSafeMediaMime(normalized, kind)) return normalized;
+  const safeFallback = normalizeMime(fallback);
+  if (isSafeMediaMime(safeFallback, kind)) return safeFallback;
+  if (kind === "video") return "video/mp4";
+  if (kind === "audio") return "audio/mpeg";
+  return "image/png";
+}
+
+function inferMediaKind(mime: string): SafeMediaKind | undefined {
+  const normalized = normalizeMime(mime);
+  if (normalized.startsWith("image/")) return "image";
+  if (normalized.startsWith("video/")) return "video";
+  if (normalized.startsWith("audio/")) return "audio";
+  return undefined;
+}
+
+/** 将 Base64（含或不含 data: 前缀）转为轻量浏览器 Blob URL，强制执行严格安全媒体类型白名单 */
+export function decodeBase64ToBlobUrl(
+  b64: string,
+  defaultMime: string,
+  allowedKind?: SafeMediaKind
+): string {
+  const kind = allowedKind ?? inferMediaKind(defaultMime);
+  const raw = b64.trim();
+  let mime = normalizeMime(defaultMime);
+  let pure = raw;
+  if (/^data:/i.test(raw)) {
+    const commaIdx = raw.indexOf(",");
+    if (commaIdx === -1) {
+      throw new Error("服务端返回的媒体数据格式无效，已安全拦截");
     }
+    const header = raw.slice(5, commaIdx);
+    const parts = header.split(";").map((part) => part.trim().toLowerCase());
+    if (!parts.includes("base64")) {
+      throw new Error("服务端返回的媒体数据缺少 Base64 编码标记，已安全拦截");
+    }
+    mime = parts[0] || "";
+    pure = raw.slice(commaIdx + 1);
   }
-  const bin = window.atob(pure);
+  if (!isSafeMediaMime(mime, kind)) {
+    throw new Error("服务端返回了不受支持的媒体类型，已安全拦截");
+  }
+  const bin = globalThis.atob(pure.replace(/\s+/g, ""));
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) {
     bytes[i] = bin.charCodeAt(i);

@@ -18,8 +18,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/pbkdf2"
@@ -27,14 +29,24 @@ import (
 
 const (
 	// PBKDF2Iterations 与一代安全规格保持逐字节一致，支持老口令无缝登录。
-	PBKDF2Iterations = 260_000
-	v2CipherPrefix   = "v2gcm:"
-	fernetVersion    = byte(0x80)
+	PBKDF2Iterations           = 260_000
+	v2CipherPrefix             = "v2gcm:"
+	fernetVersion              = byte(0x80)
+	vaultTempPrefix            = ".vault-"
+	defaultVaultTempStaleAge   = time.Minute
+	exclusiveFallbackWaitLimit = 200 * time.Millisecond
+	exclusiveFallbackPollStep  = 5 * time.Millisecond
 )
 
 var (
 	// ErrInvalidCiphertext 表示密文签名或认证标签校验失败。
 	ErrInvalidCiphertext = errors.New("凭据密文校验失败，可能主密钥不匹配或密文已损坏")
+
+	// linkFileFunc 默认调用 os.Link，单测可替换以真实模拟不支持硬链接的文件系统错误。
+	linkFileFunc = os.Link
+
+	// vaultTempStaleAge 控制清理异常退出遗留临时主密钥文件的静默宽限期，避免误删并发冷启动在途文件。
+	vaultTempStaleAge = defaultVaultTempStaleAge
 )
 
 // UTCNowISO 返回统一协调世界时文本格式（与一代接口格式完全一致）。
@@ -134,6 +146,7 @@ func OpenVault(vaultDir, envMasterKey string) (*Vault, error) {
 			return nil, fmt.Errorf("创建保险箱目录失败: %w", err)
 		}
 		keyFile := filepath.Join(vaultDir, "master.key")
+		cleanupStaleVaultTempFiles(vaultDir, keyFile)
 		existing, err := os.ReadFile(keyFile)
 		if errors.Is(err, os.ErrNotExist) {
 			if err = publishMasterKey(vaultDir, keyFile); err != nil {
@@ -377,28 +390,154 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 	return data[:len(data)-padLen], nil
 }
 
-// 先写完并同步私有临时文件，再以不可覆盖的方式发布。并发启动者始终使用同一份内容。
+// publishMasterKey 先写完并同步私有临时文件，再优先以不可覆盖硬链接原子发布；
+// 遇不支持硬链接的文件系统时安全回退为 O_CREATE|O_EXCL 独占创建，并在任意返回或异常路径清理临时文件。
 func publishMasterKey(dir, path string) error {
 	candidate, err := RandomURLToken(48)
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".vault-")
+	payload := candidate + "\n"
+	f, err := os.CreateTemp(dir, vaultTempPrefix)
 	if err != nil {
 		return fmt.Errorf("准备保险箱文件失败: %w", err)
 	}
-	defer os.Remove(f.Name())
-	if _, err = f.WriteString(candidate + "\n"); err == nil {
+	tmpPath := f.Name()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		_ = os.Remove(tmpPath)
+	}()
+
+	if _, err = f.WriteString(payload); err == nil {
 		err = f.Sync()
 	}
-	if closeErr := f.Close(); err == nil {
+	closeErr := f.Close()
+	closed = true
+	if err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return fmt.Errorf("保存保险箱文件失败: %w", err)
 	}
-	if err = os.Link(f.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+
+	linkErr := linkFileFunc(tmpPath, path)
+	if linkErr == nil {
+		syncDirBestEffort(dir)
+		return nil
+	}
+	if errors.Is(linkErr, os.ErrExist) {
+		return nil
+	}
+	if !isHardLinkUnsupported(linkErr) {
+		return fmt.Errorf("发布保险箱文件失败: %w", linkErr)
+	}
+	return publishMasterKeyExclusiveFallback(dir, path, payload)
+}
+
+// publishMasterKeyExclusiveFallback 在不支持硬链接的挂载卷上通过独占创建发布主密钥，写入失败时回滚删除目标文件。
+func publishMasterKeyExclusiveFallback(dir, path, payload string) error {
+	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			waitMasterKeyContentReady(path)
+			return nil
+		}
 		return fmt.Errorf("发布保险箱文件失败: %w", err)
 	}
+	_, writeErr := dst.WriteString(payload)
+	if writeErr == nil {
+		writeErr = dst.Sync()
+	}
+	if closeErr := dst.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("保存保险箱文件失败: %w", writeErr)
+	}
+	syncDirBestEffort(dir)
 	return nil
+}
+
+// waitMasterKeyContentReady 在并发冷启动命中独占创建冲突时短暂等待胜出者完成落盘，防止读到空文件。
+func waitMasterKeyContentReady(path string) {
+	deadline := time.Now().Add(exclusiveFallbackWaitLimit)
+	for {
+		if data, err := os.ReadFile(path); err == nil && bytes.Contains(data, []byte("\n")) && strings.TrimSpace(string(data)) != "" {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(exclusiveFallbackPollStep)
+	}
+}
+
+// isHardLinkUnsupported 判定硬链接失败是否由底层文件系统或挂载卷不支持硬链接引起。
+func isHardLinkUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOSYS) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && (errno == 1 || errno == 50) {
+			// 视窗系统下 FAT32/exFAT 常返回错误码 1，网络挂载卷常返回错误码 50。
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupStaleVaultTempFiles 清理此前异常退出或强杀遗留的 .vault-* 临时主密钥文件，避免明文候选密钥滞留磁盘。
+func cleanupStaleVaultTempFiles(dir, keyFile string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	staleAge := vaultTempStaleAge
+	if staleAge < 0 {
+		staleAge = 0
+	}
+	keySettled := false
+	if keyInfo, statErr := os.Stat(keyFile); statErr == nil && keyInfo.Mode().IsRegular() && keyInfo.Size() > 0 {
+		if now.Sub(keyInfo.ModTime()) >= staleAge {
+			keySettled = true
+		}
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), vaultTempPrefix) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if keySettled || now.Sub(info.ModTime()) >= staleAge {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+// syncDirBestEffort 在支持目录同步的平台上尽量落盘父目录元数据。
+func syncDirBestEffort(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }

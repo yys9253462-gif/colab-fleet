@@ -36,10 +36,8 @@ func (s *Service) CheckRateLimit(clientKey string) int {
 // RecordLoginFailure 记录一次口令失败尝试（对内存跟踪表执行硬容量上限淘汰，严防随机源洪泛撑爆内存）。
 func (s *Service) RecordLoginFailure(clientKey string) int {
 	if s.shared() {
-		if retry := s.sharedAttempt(clientKey, true); retry > 0 {
-			return retry
-		}
-		return s.sharedAttempt(clientKey, false)
+		s.sharedAttempt(clientKey, true)
+		return s.sharedFailureCount(clientKey)
 	}
 	s.limitMu.Lock()
 	defer s.limitMu.Unlock()
@@ -113,10 +111,10 @@ func (s *Service) recordFailureLocked(clientKey string, now time.Time) int {
 	return len(bucket)
 }
 
-// releaseLoginReservation 归还一次未进入口令校验的预占名额（如库未初始化或读库失败）。
+// releaseLoginReservation 归还一次未进入口令校验的预占名额（如库未初始化或读库失败）；归零后立即删除占位行防垃圾行占满配额。
 func (s *Service) releaseLoginReservation(clientKey string) {
 	if s.shared() {
-		s.editLimits("UPDATE control_login_limits SET attempts=attempts-1 WHERE source_hash=? AND attempts>0", core.HashToken(clientKey))
+		s.releaseSharedLimit(clientKey)
 		return
 	}
 	s.limitMu.Lock()

@@ -24,6 +24,9 @@ type Service struct {
 
 	liveOnce sync.Once
 	live     *liveDialerRegistry
+
+	invalidCbMu        sync.RWMutex
+	onNodesInvalidated func(nodeIDs []string)
 }
 
 // NewService 创建代理订阅与节点领域服务实例。

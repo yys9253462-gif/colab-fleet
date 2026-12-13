@@ -35,6 +35,14 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+const (
+	// closeParallelDrainTimeout 停机时并行等待抢卡、后台协程、远端探针、训练与账号收尾的硬超时上限。
+	// 与主入口 4 秒 HTTP 排水、1.5 秒日志刷盘及底层资源关闭余量合计严格收敛在 12 秒以内，低于系统服务管理器 15 秒强杀红线。
+	closeParallelDrainTimeout = 5 * time.Second
+	closeLogFlushTimeout      = 1500 * time.Millisecond
+	closeControlLoopTimeout   = 500 * time.Millisecond
+)
+
 // Application 持有二代全量领域服务、底层基础设施与 HTTP 路由实例。
 type Application struct {
 	Settings  core.Settings
@@ -57,16 +65,19 @@ type Application struct {
 	API       huma.API
 	updates   *panelUpdateChecker
 
-	startedAt     time.Time
-	shuttingDown  atomic.Bool
-	instanceID    string
-	controlCancel context.CancelFunc
-	controlDone   chan struct{}
-	remoteCancel  context.CancelFunc
-	bridge        *colabRuntimeBridge
-	workerMu      sync.Mutex
-	workerWG      sync.WaitGroup
-	workerCancel  context.CancelFunc
+	startedAt          time.Time
+	shuttingDown       atomic.Bool
+	instanceID         string
+	controlCancel      context.CancelFunc
+	controlDone        chan struct{}
+	remoteCancel       context.CancelFunc
+	bridge             *colabRuntimeBridge
+	proxyAdapter       *proxyRegionAdapter
+	workerMu           sync.Mutex
+	workerWG           sync.WaitGroup
+	workerCancel       context.CancelFunc
+	closeDrainTimeout  time.Duration
+	trainingCoordRetry time.Duration
 }
 
 // New 初始化数据库、加密保险箱、总线、原生隧道与全量十大业务域，并按进程角色挂载对应路由。
@@ -88,7 +99,9 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	}
 	tunnels := colab.NewTunnelManager()
 	tunnels.VerifyHost = sshHostVerifier(store)
+	tunnels.PreferredHostKeyAlgorithm = SSHHostKeyAlgorithmLookup(store)
 	cat := catalog.MustLoad()
+	instanceID := uuid.NewString()
 
 	authSvc := auth.NewService(store, settings.AdminSessionTTLHours)
 	authSvc.SetDistLock(evBus)
@@ -98,23 +111,29 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	poolSvc := pool.NewService(store, vault, evBus, evBus, settings.Mode, bridge)
 	poolSvc.SetSSHReachabilityProbe(tunnels.ProbeSSHReachable)
 	bridge.SetTemperatureSink(poolSvc.SetNodeTemperature)
-	racerSvc := racer.NewService(store, vault, evBus, settings.Mode, bridge, &proxyRegionAdapter{svc: proxySvc})
+	proxyAdapter := NewProxyRegionAdapter(proxySvc)
+	racerSvc := racer.NewService(store, vault, evBus, settings.Mode, bridge, proxyAdapter)
 	lifetime, cancelRemote := context.WithCancel(ctx)
-	racerSvc.SetOnTaskFinished(func(accountIDs []string) {
-		// 抢卡结束后立即核对参与账号在谷歌侧的运行时，把本站未登记的卡纳管为正常卡（开启保活）。
-		ctx, cancel := context.WithTimeout(lifetime, 3*time.Minute)
+	racerSvc.SetOnTaskFinishedWithContext(func(finishCtx context.Context, accountIDs []string) {
+		// 抢卡结束后立即核对参与账号在谷歌侧的运行时，把本站未登记的卡纳管为正常卡（开启保活）；
+		// 同时响应服务停机上下文与抢卡结束上下文取消，避免停机扫卡卡满超时上限。
+		scanCtx, cancel := context.WithTimeout(finishCtx, 3*time.Minute)
 		defer cancel()
-		res, err := poolSvc.ScanAccountsForUntracked(ctx, accountIDs, "racer-safety-net")
+		stopLink := context.AfterFunc(lifetime, cancel)
+		defer stopLink()
+		res, err := poolSvc.ScanAccountsForUntracked(scanCtx, accountIDs, "racer-safety-net")
 		if err != nil {
-			log.Printf("[星穹二代] 抢卡结束兜底核对失败：%v", err)
+			if scanCtx.Err() == nil {
+				log.Printf("[星穹二代] 抢卡结束兜底核对失败：%v", err)
+			}
 			return
 		}
 		if res.OrphansFound > 0 {
 			log.Printf("[星穹二代] 抢卡结束兜底核对：已纳管 %d 张本站未登记的运行卡", res.OrphansFound)
 		}
 	})
-	if settings.Role == core.RoleAll && strings.TrimSpace(settings.RedisURL) == "" {
-		// 单机进程（未接分布式总线，即只有本副本）重启后，上次遗留的 pending/running 抢卡任务已无执行协程，回收以免永久占用并发上限。
+	if settings.HasControl() && strings.TrimSpace(settings.RedisURL) == "" {
+		// 单机控制面（未接外部分布式总线，即仅本副本运行）重启后，上次遗留的未结束抢卡任务已无执行协程，立即回收以免永久占用并发上限。
 		if n, rErr := racerSvc.RecoverInterruptedTasks(ctx); rErr != nil {
 			log.Printf("[星穹二代] 回收上次遗留的抢卡任务失败：%v", rErr)
 		} else if n > 0 {
@@ -128,6 +147,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 			poolSvc.SetNodeTemperature(nodeID, *tempC)
 		}
 	})
+	recipesSvc.SetOnNodeReset(poolSvc.InvalidateRemoteNode)
 	gwSvc := gateway.NewService(
 		store,
 		gateway.WithVault(vault),
@@ -143,6 +163,26 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	}
 	wbSvc := workbench.NewService(store, workbench.WithDefaultMode(settings.Mode), workbench.WithExecutor(bridge))
 	trainSvc := training.NewService(store, bridge, bridge, voiceRegistryAdapter{gw: gwSvc}, settings.DataDir, settings.Mode)
+	trainSvc.SetInstanceID(instanceID)
+	if strings.TrimSpace(settings.RedisURL) != "" {
+		trainSvc.SetClusterOwnership(true)
+	}
+	// 接入活跃训练互斥护栏：防止显卡池非强制停机/删卡/抢锁与配方自动选卡/重置节点误中断进行中的训练任务。
+	poolSvc.SetHasActiveTraining(trainSvc.HasActiveTrainingOnNode)
+	recipesSvc.SetHasActiveTraining(trainSvc.HasActiveTrainingOnNode)
+	// 删除自有安全外壳显卡节点后联动清理无其余节点引用的主机指纹钉扎，防止重装或复用地址后残留死指纹。
+	poolSvc.SetOnNodeDeleted(func(dCtx context.Context, node pool.NodeOut) {
+		if !strings.EqualFold(node.SourceType, "ssh") || node.SSHHost == nil || strings.TrimSpace(*node.SSHHost) == "" {
+			return
+		}
+		port := 22
+		if node.SSHPort > 0 {
+			port = node.SSHPort
+		}
+		if _, delErr := DeleteSSHHostPinForHost(dCtx, store, *node.SSHHost, port); delErr != nil {
+			log.Printf("[星穹二代] 删除自有安全外壳节点后清理主机指纹告警（节点=%s）：%v", node.ID, delErr)
+		}
+	})
 	ledgerSvc := ledger.NewService(store, vault, settings)
 	ledgerSvc.SetLockoutCounter(func() int {
 		n := 0
@@ -240,6 +280,10 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 					if wantLower != "" && !strings.Contains(strings.ToLower(n.GPUType), wantLower) {
 						continue
 					}
+					// 无论是否加独占锁，智能体认领均避开正在执行训练的算力节点，防止同卡资源争抢。
+					if trainingActive, tErr := trainSvc.HasActiveTrainingOnNode(cCtx, n.ID); tErr != nil || trainingActive {
+						continue
+					}
 					return n
 				}
 				return nil
@@ -302,6 +346,40 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				"mode":        task.Mode,
 			}, nil
 		}),
+		mcp.WithNodeUnlocker(func(uCtx context.Context, nodeID, holder, reason string) (map[string]any, error) {
+			cleanID := strings.TrimSpace(nodeID)
+			wantHolder := strings.TrimSpace(holder)
+			if wantHolder != "" {
+				node, getErr := poolSvc.GetNode(uCtx, cleanID)
+				if getErr != nil {
+					return nil, getErr
+				}
+				curHolder := ""
+				if node.LockHolder != nil {
+					curHolder = strings.TrimSpace(*node.LockHolder)
+				}
+				if curHolder != "" && curHolder != wantHolder {
+					return nil, fmt.Errorf("%w: 节点当前由「%s」独占，与传入的持有者「%s」不一致，已拒绝误解锁", pool.ErrNodeStateConflict, curHolder, wantHolder)
+				}
+			}
+			unlocked, unlockErr := poolSvc.UnlockNode(uCtx, cleanID, "mcp")
+			if unlockErr != nil {
+				return nil, unlockErr
+			}
+			msg := "已释放节点独占锁，算力节点与在线模型保持运行"
+			if cleanReason := strings.TrimSpace(reason); cleanReason != "" {
+				msg = msg + "（原因：" + cleanReason + "）"
+			}
+			return map[string]any{
+				"ok":        true,
+				"action":    "unlock",
+				"node_id":   unlocked.ID,
+				"node_name": unlocked.Name,
+				"status":    unlocked.Status,
+				"unlocked":  true,
+				"message":   msg,
+			}, nil
+		}),
 		mcp.WithNodeReleaser(func(rCtx context.Context, nodeID string, force bool, reason string) (map[string]any, error) {
 			res, stopErr := poolSvc.StopNode(rCtx, nodeID, pool.StopNodeRequest{
 				Force:  force,
@@ -355,6 +433,29 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				"total":   res.Total,
 			}, nil
 		}),
+		mcp.WithRequestLogger(func(lCtx context.Context, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
+			// 复用推理网关异步批量写入队列，避免公网高频未认证请求同步争用单机数据库写连接导致写锁拒绝服务。
+			cleanMethod := strings.TrimSpace(method)
+			if cleanMethod == "" {
+				cleanMethod = "mcp"
+			}
+			if r := []rune(strings.ToValidUTF8(cleanMethod, "")); len(r) > 128 {
+				cleanMethod = string(r[:128])
+			}
+			cleanErr := strings.TrimSpace(errMsg)
+			if r := []rune(strings.ToValidUTF8(cleanErr, "")); len(r) > 400 {
+				cleanErr = string(r[:400])
+			}
+			gwSvc.LogRequest(lCtx, gateway.GatewayRequestLog{
+				Protocol:        "mcp",
+				Model:           cleanMethod,
+				KeyID:           strings.TrimSpace(keyID),
+				RoutingStrategy: "mcp_direct",
+				StatusCode:      statusCode,
+				LatencyMS:       latencyMS,
+				ErrorMessage:    cleanErr,
+			})
+		}),
 	)
 
 	// 幂等同步 54 款内置模型目录至数据库（严格保护用户自定义 builtin=0 配方）。
@@ -364,6 +465,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 
 	a := &Application{
 		bridge:       bridge,
+		proxyAdapter: proxyAdapter,
 		remoteCancel: cancelRemote,
 		Settings:     settings,
 		updates:      newPanelUpdateChecker(core.Version, core.BuildTime, settings.DataDir),
@@ -383,7 +485,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		Ledger:       ledgerSvc,
 		MCP:          mcpSvc,
 		startedAt:    time.Now(),
-		instanceID:   uuid.NewString(),
+		instanceID:   instanceID,
 	}
 	if settings.HasControl() {
 		poolSvc.SetRemoteNodeProbe(lifetime, bridge.observeRemoteNode)
@@ -411,7 +513,9 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	return a, nil
 }
 
-// MarkShuttingDown 切换服务进入停机排水态（使 /api/ready 立刻返回 503，并毫秒级关闭全部 SSE/WS 长连接）。
+// MarkShuttingDown 切换服务进入停机排水态：
+// 1. 使 /api/ready 立刻返回 503，并毫秒级关闭全部事件流与交互终端长连接；
+// 2. 提前非阻塞取消后台协程、远端观测、在途抢卡任务与训练监控，使其在 HTTP 排水窗口内同步开始收敛。
 func (a *Application) MarkShuttingDown() {
 	a.shuttingDown.Store(true)
 	a.workerMu.Lock()
@@ -424,44 +528,87 @@ func (a *Application) MarkShuttingDown() {
 	}
 	if a.Racer != nil {
 		a.Racer.CloseStreams()
+		// 提前非阻塞取消本机在途抢卡任务，使其与 HTTP 排水并行收尾。
+		a.Racer.CancelLocalTask("")
+	}
+	if a.Training != nil {
+		// 提前非阻塞通知训练服务进入优雅停机（保留可断点续传状态，避免卡满等待上限）。
+		a.Training.BeginShutdown()
 	}
 	if a.Workbench != nil {
 		a.Workbench.CloseStreams()
 	}
 }
 
-// Close 按顺序优雅停止抢卡任务、回收全部远端隧道、关闭事件总线与数据库连接。
+// Close 按阶段并行收敛业务协程并有序关闭计量队列、远端隧道、事件总线与数据库连接。
 func (a *Application) Close() error {
 	a.MarkShuttingDown()
-	if a.Racer != nil {
-		a.Racer.Shutdown()
+
+	drainTimeout := a.closeDrainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = closeParallelDrainTimeout
 	}
-	a.workerWG.Wait()
+
+	// 阶段一：在统一硬超时内并行收敛依赖隧道和数据库的上层协程，防止串行超时叠加突破 15 秒强杀红线。
+	var drainWG sync.WaitGroup
+	runDrain := func(fn func()) {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			fn()
+		}()
+	}
+	if a.Racer != nil {
+		runDrain(a.Racer.Shutdown)
+	}
+	runDrain(a.workerWG.Wait)
 	if a.Pool != nil {
-		a.Pool.WaitRemoteNodeProbes()
+		runDrain(a.Pool.WaitRemoteNodeProbes)
 	}
 	if a.Training != nil {
-		a.Training.Shutdown()
+		runDrain(func() { _ = a.Training.ShutdownWithTimeout(drainTimeout) })
 	}
 	if a.Accounts != nil {
-		a.Accounts.Shutdown()
+		runDrain(a.Accounts.Shutdown)
 	}
+
+	drainDone := make(chan struct{})
+	go func() {
+		drainWG.Wait()
+		close(drainDone)
+	}()
+	drainTimer := time.NewTimer(drainTimeout)
+	select {
+	case <-drainDone:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		log.Printf("[星穹二代] 优雅停机并行收敛达到 %v 上限，继续刷盘计量日志并释放底层资源", drainTimeout)
+	}
+
+	// 阶段二：关库前刷盘排队中的网关与模型上下文协议异步计量日志。
 	if a.Gateway != nil {
-		// 关库前写完排队中的计量日志。
-		a.Gateway.FlushRequestLogs(2 * time.Second)
+		a.Gateway.FlushRequestLogs(closeLogFlushTimeout)
 	}
+	// 阶段三：待训练与抢卡安全感知停机退出后再关闭远端隧道，避免提前断隧误写失败状态。
 	if a.Tunnels != nil {
 		a.Tunnels.CloseAll()
 	}
+	// 阶段四：停止集群控制广播循环并关闭事件总线。
 	if a.controlCancel != nil {
 		a.controlCancel()
 		if a.controlDone != nil {
-			<-a.controlDone
+			ctrlTimer := time.NewTimer(closeControlLoopTimeout)
+			select {
+			case <-a.controlDone:
+				ctrlTimer.Stop()
+			case <-ctrlTimer.C:
+			}
 		}
 	}
 	if a.Bus != nil {
 		_ = a.Bus.Close()
 	}
+	// 阶段五：最后关闭数据库连接。
 	if a.Store != nil {
 		return a.Store.Close()
 	}

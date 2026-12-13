@@ -11,10 +11,15 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
-// normalizeScopes 清洗并校验网关密钥作用域列表，默认签发全模态+MCP 作用域。
-func normalizeScopes(scopes []string) ([]string, error) {
-	if len(scopes) == 0 {
+// normalizeScopes 清洗并校验网关密钥权限范围列表：
+// allowDefault 为真且入参为 nil（请求未提供该字段）时签发默认全模态与智能体协议权限；
+// 显式传入空切片或全空白项时拒绝兜底提权，直接返回参数不合法错误。
+func normalizeScopes(scopes []string, allowDefault bool) ([]string, error) {
+	if scopes == nil && allowDefault {
 		return []string{"chat", "messages", "images", "videos", "audio", "embeddings", "mcp"}, nil
+	}
+	if len(scopes) == 0 {
+		return nil, fmt.Errorf("%w: 请至少保留一项访问权限范围", ErrInvalidRequest)
 	}
 	out := make([]string, 0, len(scopes))
 	for _, sc := range scopes {
@@ -30,7 +35,7 @@ func normalizeScopes(scopes []string) ([]string, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("%w: 至少需要勾选一个有效作用域", ErrInvalidRequest)
+		return nil, fmt.Errorf("%w: 请至少保留一项访问权限范围", ErrInvalidRequest)
 	}
 	return out, nil
 }

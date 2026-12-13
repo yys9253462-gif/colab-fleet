@@ -362,6 +362,10 @@ function resolveDeploymentAction(dep: RecipeDeploymentOut): {
   return { modality: "chat", label: "试聊", icon: MessageSquare, iconClass: "text-blue-500" };
 }
 
+function displayNodeName(name?: string | null): string {
+  return name ? maskAccountAlias(name, ui.privacyMask) : "";
+}
+
 function formatNodeSubtitle(node: PoolNodeOut): string {
   const parts: string[] = [];
   const nameLower = node.name.toLowerCase();
@@ -369,7 +373,13 @@ function formatNodeSubtitle(node: PoolNodeOut): string {
   if (gpuClean && !nameLower.includes(gpuClean.toLowerCase())) {
     parts.push(gpuClean);
   }
-  parts.push(node.source_type === "ssh" ? "自有主机" : node.account_alias || "云端协作卡");
+  parts.push(
+    node.source_type === "ssh"
+      ? "自有主机"
+      : node.account_alias
+        ? maskAccountAlias(node.account_alias, ui.privacyMask)
+        : "云端协作卡"
+  );
   if (node.allocated_region) {
     parts.push(node.allocated_region);
   }
@@ -675,9 +685,9 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
               <div
                 v-if="runningDeployments.length > 1"
                 class="model-caption mt-1 text-xs text-nexus-muted"
-                :title="`${dep.node_name} · ${formatEngineLabel(dep)} · ${formatShortTime(dep.created_at)}`"
+                :title="`${displayNodeName(dep.node_name)} · ${formatEngineLabel(dep)} · ${formatShortTime(dep.created_at)}`"
               >
-                {{ dep.node_name }} · {{ formatEngineLabel(dep) }} · {{ formatShortTime(dep.created_at) }}
+                {{ displayNodeName(dep.node_name) }} · {{ formatEngineLabel(dep) }} · {{ formatShortTime(dep.created_at) }}
               </div>
             </div>
             <button
@@ -688,7 +698,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
               {{ resolveDeploymentAction(dep).label }} <ArrowUpRight aria-hidden="true" class="size-3.5" />
             </button>
             <dl v-if="runningDeployments.length === 1" class="model-details">
-              <div><dt>承载显卡</dt><dd>{{ dep.node_name || "未关联" }}</dd></div>
+              <div><dt>承载显卡</dt><dd>{{ displayNodeName(dep.node_name) || "未关联" }}</dd></div>
               <div><dt>推理引擎</dt><dd>{{ formatEngineLabel(dep) }}</dd></div>
               <div><dt>部署时间</dt><dd class="num-tabular">{{ formatShortTime(dep.created_at) }}</dd></div>
             </dl>
