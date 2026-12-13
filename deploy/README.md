@@ -2,15 +2,30 @@
 
 全新安装的命令见[项目首页](../README.md)。下文适用于已经运行安装器，或需要配置域名、升级和排错的用户。
 
-SSH 终端运行首页的一行命令即可进入中文菜单。选 **1** 安装，绑定提示选 `y` 后填域名，或直接回车使用 SSH 转发。已经安装的服务器运行 `sudo colab-fleet`，选 **2** 可单独配置域名和 HTTPS。root 用户省略 `sudo`。
+SSH 终端运行首页的一行命令即可进入中文菜单。选 **1** 安装。绑定域名时输入 `y` 后填域名，或回车跳过，再选择公网 IP 访问或仅用 SSH 转发。
+
+已安装的服务器运行 `sudo colab-fleet`，root 用户省略 `sudo`。选 **2** 配置域名和 HTTPS，选 **3** 查看状态和访问地址，选 **8** 开启或关闭公网 IP 访问。旧菜单没有选项 8 时，先选 **4** 升级。升级会保留当前访问范围。
 
 首页短命令运行本仓库的[引导脚本](../i)。它从 GitHub 下载最新正式版的 [install.sh](https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/install.sh)，完整下载后才打开交互菜单。也可以先下载并检查安装器，然后在文件所在目录执行 `sudo bash install.sh`。
 
-自动化部署和 Windows 启动器使用 `--install` 跳过菜单，可传 `--domain panel.example.com` 指定域名。首次开放公网前仍须完成管理员口令初始化。
+自动化部署和 Windows 启动器使用 `--install` 跳过菜单，不会自动开启公网 IP 访问。自动化部署可传 `--domain panel.example.com` 指定域名。首次开放公网前须完成管理员口令初始化。
 
 ## 访问面板
 
-VPS 安装器和单机 Compose 默认都只在服务器的回环地址提供面板。使用安装器时，在服务器运行 `sudo colab-fleet --status` 查看端口。使用 Compose 时，在源码根目录运行 `docker compose -f deploy/docker-compose.yml port colab-nexus-v2 8765` 查看宿主机端口。
+### 公网 IP 访问
+
+在 VPS 交互菜单中首次安装、跳过域名绑定后，公网 IP 访问默认选 `y`。只想通过 SSH 访问时选 `n`，无需额外放行面板端口。
+
+1. 核对云服务商控制台显示的服务器公网 IPv4，按提示填写或确认，选择 HTTPS 端口（默认 `8443`）。如端口已被占用，请换一个空闲端口。
+2. 按 SSH 终端提示设置管理员口令，输入时不会显示字符。已有口令会保留。安装器确认设密成功后才会开启 HTTPS 入口。
+3. 在云安全组和服务器防火墙中允许该 TCP 端口入站，建议将来源限制为自己电脑的公网 IP。安装器不会代改这些规则。请勿放行面板的本地 HTTP 端口（通常是 `8765`）。
+4. 打开菜单显示的 `https://公网IPv4:端口`。安装器自动生成自签证书，浏览器可能提示证书不受信任。先在浏览器中查看证书详情，将证书的 **SHA-256 指纹**与 SSH 终端显示的指纹逐位核对。指纹不一致或无法核实时，请勿输入口令，可先用 SSH 转发。
+
+更改公网 IP 访问设置会短暂重启面板服务。域名和公网 IP 入口相互独立。改用域名后，如不再需要 IP 入口，请选 **8** 关闭，并移除对应的防火墙和安全组规则。
+
+### SSH 转发
+
+使用 VPS 安装器时，在服务器运行 `sudo colab-fleet --status` 查看回环端口。单机 Compose 默认只在服务器回环地址提供面板，可在源码根目录运行 `docker compose -f deploy/docker-compose.yml port colab-nexus-v2 8765` 查看宿主机端口。
 
 在**自己的电脑**执行以下命令，填入平时登录 VPS 的用户名和地址。保持终端打开，然后访问 `http://127.0.0.1:18765`。示例中的 8765 是服务器端口，请按实际值替换。
 
@@ -18,7 +33,9 @@ VPS 安装器和单机 Compose 默认都只在服务器的回环地址提供面�
 ssh -o ExitOnForwardFailure=yes -N -L 18765:127.0.0.1:8765 用户@VPS地址
 ```
 
-需要让其他设备通过域名访问时，把域名的 A 记录和已有的 AAAA 记录指向服务器，确认公网可访问 TCP 80 和 443。使用 VPS 安装器时，运行下方命令并换成自己的域名。若尚未设密，安装器会先提示设置管理员口令。使用 Compose 时，先通过 SSH 转发设置口令，再在现有反向代理中为域名添加站点，上游指向面板的宿主机端口。
+### 域名访问
+
+把域名的 A 记录和已有的 AAAA 记录指向服务器，确认公网可访问 TCP 80 和 443。使用 VPS 安装器时，运行下方命令并换成自己的域名。若尚未设密，安装器会先提示设置管理员口令。使用 Compose 时，先通过 SSH 转发设置口令，再在现有反向代理中为域名添加站点，上游指向面板的宿主机端口。
 
 ```bash
 sudo colab-fleet --bind-domain panel.example.com
@@ -31,12 +48,12 @@ sudo colab-fleet --bind-domain panel.example.com
 | 找不到 `curl` | Debian 或 Ubuntu 可运行 `sudo apt-get update && sudo apt-get install -y curl ca-certificates`，再执行首装命令。以 root 登录时可省略 `sudo`。 |
 | 提示需要 systemd | 在目标 Linux 终端运行 `ps -p 1 -o comm=`，预期为 `systemd`。WSL2 用户先启用 systemd，重启 WSL 后重试。 |
 | 安装包下载或校验失败 | 检查服务器到 GitHub 的连通性。离线安装需重新获取同一版本的 Linux 程序、`install.sh` 和 `SHA256SUMS.txt`。 |
-| 面板未就绪或浏览器打不开 | 先查 `sudo colab-fleet --status`。未就绪时看 `sudo journalctl -u colab-nexus-v2 -n 50 --no-pager`。已就绪时按上文核对 SSH 转发的两个端口。 |
+| 面板未就绪或浏览器打不开 | 先查 `sudo colab-fleet --status`。未就绪时看 `sudo journalctl -u colab-nexus-v2 -n 50 --no-pager`。已就绪时，公网 IP 访问请核对 HTTPS 地址、入站端口和允许的来源 IP，SSH 转发请核对本机和服务器端口。 |
 | 账号页提示找不到官方 CLI | 在使用安装器的 VPS 上运行 `sudo colab-fleet --install-cli`。安装时需要访问 Python 软件源。Windows 用户可从[项目首页](../README.md#下载-windows-版)下载统一启动器，待窗口显示云卡面板已就绪后再授权。[官方 CLI 系统要求](https://pypi.org/project/google-colab-cli/) |
 | 云卡窗口还在下载依赖 | 首次安装官方 CLI 需要下载 Python 软件包。窗口中「打开面板」可用后即可先设口令。窗口显示云卡面板已就绪后，可到「账号」完成授权。 |
 | Windows 没有自动打开网页 | 双击统一启动器后查看窗口中的阶段和提示。面板就绪后可点「打开面板」，或点「复制地址」并粘贴到本机浏览器。 |
 
-VPS 首选端口默认为 8765，遇到占用会尝试附近端口，再由系统分配。重复安装和升级沿用已保存的端口。源码构建的单机 Docker 镜像已包含官方 CLI 和 SSH，构建时需要连接镜像仓库、Go 模块源和 Python 软件源。
+VPS 回环端口默认为 8765，遇到占用会尝试附近端口，再由系统分配。重复安装和升级沿用已保存的端口。源码构建的单机 Docker 镜像已包含官方 CLI 和 SSH，构建时需要连接镜像仓库、Go 模块源和 Python 软件源。
 
 ## 域名与证书
 
@@ -77,7 +94,7 @@ sudo colab-fleet --upgrade && sudo colab-fleet --status
 
 | 选项 | 用途 | 处理范围 |
 | --- | --- | --- |
-| 6 · 卸载程序 | 以后恢复原面板 | 移除服务、程序及本站域名入口，保留数据库、账号、服务用户和升级备份。再次选 1 恢复。 |
+| 6 · 卸载程序 | 以后恢复原面板 | 移除服务、程序及本站域名和公网 IP 入口，保留数据库、账号、服务用户和升级备份。再次选 1 恢复。 |
 | 7 · 彻底卸载 | 从零重新安装 | 额外清除本机数据库、管理员口令、账号授权、本地记录、升级备份和专用服务账号。无法撤销。 |
 
 选 7 会先列出清理范围。只有在交互终端输入大写 `DELETE` 才会执行，直接回车取消。可用 `sudo colab-fleet --purge --dry-run` 预览，`sudo colab-fleet --purge` 仍需交互确认。选 6 后也能重新运行首页短命令选 7。

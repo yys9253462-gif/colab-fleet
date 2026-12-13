@@ -67,12 +67,18 @@ fresh_https() {
     grep -q '安装官方 Colab CLI' output
 }
 fresh_private() {
-  plan $'1\nn\n18080\nn\n' &&
+  plan $'1\nn\nn\n18080\nn\n' &&
     grep -q '操作 install.*回环端口 18080.*域名 无' output && grep -q '跳过官方 Colab CLI' output
 }
-safe_defaults() {
-  plan $'\n\n\n\n' && grep -q '是否.*绑定域名' output &&
+fresh_ip_defaults() {
+  plan $'\n\n\n8.8.8.8\n\n\n\n' && grep -q '是否.*绑定域名' output &&
+    grep -Fq 'https://8.8.8.8:8443' output &&
     grep -q '操作 install.*域名 无' output && grep -q '安装官方 Colab CLI' output
+}
+retry_ip_inputs() {
+  plan $'1\nn\ny\nbad/name\n127.0.0.1\n192.168.1.2\n8.8.8.8\n65536\n9443\n18080\nn\n' &&
+    grep -Fq 'https://8.8.8.8:9443' output &&
+    grep -q '操作 install.*回环端口 18080.*域名 无' output && grep -q '跳过官方 Colab CLI' output
 }
 retry_inputs() {
   plan $'1\nmaybe\n是\nbad/name\nhttps://Panel.Example.test/\n0\n8766\n错\n否\n' &&
@@ -86,6 +92,7 @@ preset() {
 unattended() {
   bash ./menu.sh --dry-run --install --without-cli --port 18080 </dev/null >output &&
     grep -q '操作 install.*回环端口 18080.*域名 无' output && ! grep -q '请选择' output &&
+    ! grep -q 'https://.*:8443' output &&
     ! bash ./menu.sh --dry-run --bind-domain 'bad/name' </dev/null >output 2>&1
 }
 existing() {
@@ -99,15 +106,27 @@ existing() {
     plan $'2\n\n' && grep -q '操作 bind.*域名 existing.example.test' output &&
     plan $'\n' && grep -q '操作 status' output
 }
+existing_ip() {
+  plan $'8\n\n' && ! grep -q '操作 ip-enable' output &&
+    plan $'8\ny\n8.8.8.8\n\n' && grep -q '操作 ip-enable' output &&
+    grep -Fq 'https://8.8.8.8:8443' output &&
+    echo '8.8.8.8 8443' >config/ip-https &&
+    plan $'8\n\n' && ! grep -q '操作 ip-disable' output &&
+    plan $'8\ny\n' && grep -q '操作 ip-disable' output &&
+    plan $'1\n' && grep -q '操作 install.*回环端口 18880' output &&
+    plan $'4\n' && grep -q '操作 upgrade.*回环端口 18880' output
+}
 check readme_entry
 check short_entry
 check fresh_https
 check fresh_private
-check safe_defaults
+check fresh_ip_defaults
+check retry_ip_inputs
 check retry_inputs
 check preset
 check unattended
 check existing
+check existing_ip
 
 # 使用原菜单、操作分派、域名绑定函数，隔离 systemd、证书服务及管理员设置。
 mkdir -p test
@@ -123,6 +142,8 @@ base_tools() { :; }
 health() { return 0; }
 require_managed() { :; }
 ensure_admin() { echo admin >>events; [[ $scenario != no-admin ]]; }
+enable_ip() { echo "ip $public_ip $public_port" >>events; }
+ip_hint() { echo "https://$public_ip:$public_port"; }
 proxy_transaction() { echo "proxy $1 $domain" >>events; }
 curl() {
   [[ $* == *"https://$domain/api/ready"* && $scenario != pending ]] || return 1
@@ -147,9 +168,15 @@ summary_https() {
     tail -n 6 output|grep -q 'colab-fleet'
 }
 summary_private() {
-  run_install $'1\n\n\n\n' ok &&
-    ! grep -q '^proxy ' events && tail -n 8 output|grep -q '127.0.0.1:19687' &&
+  run_install $'1\n\nn\n\n\n' ok &&
+    ! grep -Eq '^(proxy|ip) ' events && tail -n 8 output|grep -q '127.0.0.1:19687' &&
     tail -n 8 output|grep -q 'colab-fleet'
+}
+summary_ip() {
+  run_install $'1\n\n\n8.8.8.8\n\n\n\n' ok &&
+    grep -qx 'ip 8.8.8.8 8443' events && ! grep -q '^proxy ' events &&
+    grep -qx cli events &&
+    sed -n '/CLI 日志的最后一行/,$p' output |grep -Fq 'https://8.8.8.8:8443'
 }
 pending_certificate() {
   run_install $'1\ny\npanel.example.test\n\n\n' pending &&
@@ -169,6 +196,7 @@ admin_required() {
 cd test
 check summary_https
 check summary_private
+check summary_ip
 check pending_certificate
 check cli_interrupted
 check admin_required

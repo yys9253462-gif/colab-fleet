@@ -11,6 +11,7 @@ grep -q '^purge_install() {' "$src" || { echo '失败：没有彻底卸载入口
 
 # 只提取待测函数，替换绝对路径。用本地普通用户 UID 代替安装器所在系统的 root。
 {
+  sed -n '/^ip_settings() {$/,/^ip_ready() {$/ { /^ip_ready()/!p; }; /^public_ipv4() {$/,/^}$/p; /^valid_port() /p' "$src"
   sed -n '/^check_database() {$/,/^}$/p; /^remove_install() {$/,/^}$/p; /^purge_[a-z_]*() {$/,/^}$/p; /^confirm_purge() {$/,/^}$/p; /^disable_panel_updates() {$/,/^}$/p; /^managed() /p; /^require_managed() /p; /^saved() /p; /^ask() /p; /^say() /p; /^die() /p' "$src"
 } | sed -e "s|/var/lib/colab-nexus-v2|$work/lab/data|g" \
     -e "s|/var/backups/colab-nexus-v2|$work/lab/backups|g" \
@@ -33,6 +34,7 @@ retained_marker=$base/data-retained retained_mode=$base/data-retained-mode
 purge_state=$retained_marker.purging
 update_run=$base/run update_state=$base/updater update_unit=$base/update
 update_tmpfiles=$base/update.conf menu_cmd=$base/bin/colab-fleet unit=$base/panel.service
+ip_unit=$unit.d/60-colab-fleet-ip.conf ip_dir=$app/ip-https ip_rollback=0
 user=colab-nexus-svc service=colab-nexus-v2.service
 marker='星穹算力台 VPS 安装器 1'
 action=$1 interactive=1 dry=0 retained=0 danger='' reset=''
@@ -78,6 +80,8 @@ stat() {
 userdel() { [[ $# == 1 && $1 == "$user" && ! -e refuse-user && ! -e $unit ]] || return 1; touch deleted; }
 groupdel() { [[ $1 == "$user" && -f deleted && ! -e refuse-group ]] || return 1; touch group-deleted; }
 case $action in
+  fixture-ip) public_port=8443; mkdir "$unit.d" "$ip_dir"; ip_settings >"$ip_unit"
+              echo '8.8.8.8 8443' >"$conf/ip-https"; touch "$ip_dir"/{cert,key}.pem;;
   remove) remove_install;;
   purge) purge_install;;
 esac
@@ -109,7 +113,7 @@ run() { printf '%s\n' "${2:-DELETE}" | timeout 8 script -qec "bash ./case.sh $1"
 verify_kept() { [[ -f lab/data/nexus_v2.db && -f lab/data/cli_profiles/fixture && -f lab/backups/upgrade-test/fixture && -f lab/data-retained ]]; }
 verify_gone() {
   local item
-  for item in data data-retained data-retained-mode data-retained.purging backups app conf panel.service update.path update.service update.conf run updater bin/colab-fleet; do
+  for item in data data-retained data-retained-mode data-retained.purging backups app conf panel.service panel.service.d update.path update.service update.conf run updater bin/colab-fleet; do
     [[ ! -e lab/$item && ! -L lab/$item ]] || { echo "未清理 $item"; return 1; }
   done
   [[ -f deleted && -f group-deleted && -f outside/keep ]]
@@ -122,14 +126,24 @@ verify_kept
 [[ ! -e events ]]
 echo '通过：非指定确认词不产生副作用'
 fresh
+run fixture-ip
+echo '# foreign' >>lab/panel.service.d/60-colab-fleet-ip.conf
+if run purge; then exit 1; fi
+verify_kept
+[[ ! -e events ]]
+echo '通过：公网入口配置被改动时不执行卸载'
+fresh
+run fixture-ip
 ln -s "$work/outside" lab/data/link
 run purge
 verify_gone
 grep -qx 'proxy removed' events
 echo '通过：完整清理，保留外部链接目标'
 fresh
+run fixture-ip
 run remove
 verify_kept
+[[ ! -e lab/panel.service.d && ! -e lab/app/ip-https && ! -e lab/conf/ip-https ]]
 [[ ! -e deleted && ! -e lab/panel.service ]]
 run purge
 verify_gone

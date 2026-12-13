@@ -17,6 +17,9 @@ include="import $site"
 marker="星穹算力台 VPS 安装器 1"
 action=menu repo='' tag='' port='' mode='' domain='' with_cli='' offline='' dry=0
 interactive=0 https_verified=0
+public_ip='' public_port='' ip_rollback=0
+ip_unit="$unit.d/60-colab-fleet-ip.conf"
+ip_dir="$app/ip-https"
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
@@ -31,8 +34,9 @@ die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
 help_text() {
   cat <<'HELP'
 星穹算力台 VPS 安装菜单（Debian / Ubuntu，systemd，x86_64 或 ARM64）
-  bash install.sh                 打开交互菜单，安装时可同时绑定域名、申请 HTTPS 证书
+  bash install.sh                 打开交互菜单，可选域名证书、公网 IP 或 SSH 转发
   colab-fleet                     已安装后重新打开菜单
+  菜单 8                          开启或关闭公网 IP 的 HTTPS 入口，独立于域名
   以下为自动化参数，不显示选择菜单。
   bash install.sh --install [--repo 所有者/仓库] [--tag v版本] [--port 8765]
                   [--without-cli] [--domain panel.example.com]
@@ -44,7 +48,7 @@ help_text() {
   全新安装使用真实模式。联网首装默认安装官方 Colab CLI，自有主机可传 --without-cli。
   离线附件默认只安装面板。可在联网后运行 sudo colab-fleet --install-cli，或首装时显式传 --with-cli。
   --dry-run  检查参数和计划。--assets-dir 目录  从本地发行包及其 SHA256SUMS.txt 安装，须指定 --tag。
-  --remove  移除本安装器的程序、服务和域名入口，保留业务数据、服务用户及升级备份。
+  --remove  移除本安装器的程序、服务及公网入口，保留业务数据、服务用户及升级备份。
   --purge   彻底卸载，包括数据库、账号、升级备份及专用服务用户。只能在终端确认。
   --purge --dry-run  仅预览清理范围，不删除文件。
 首次公网访问前需在安装终端设置管理员口令，或通过 SSH 转发在浏览器中完成初始化。
@@ -112,6 +116,36 @@ ask_port() {
   done
 }
 
+# 交互发生在依赖安装之前。只用本机网络信息建议地址，不向第三方网站查询 IP。
+public_ipv4() {
+  [[ $1 =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+  local a=${BASH_REMATCH[1]} b=${BASH_REMATCH[2]} c=${BASH_REMATCH[3]} d=${BASH_REMATCH[4]}
+  ((a>0 && a<224 && b<256 && c<256 && d<256 &&
+    a!=10 && a!=127 && !(a==100 && b>=64 && b<=127) && !(a==169 && b==254) &&
+    !(a==172 && b>=16 && b<=31) && !(a==192 && (b==168 || (b==0 && (c==0 || c==2)) || (b==88 && c==99))) &&
+    !(a==198 && (b==18 || b==19 || (b==51 && c==100))) && !(a==203 && b==0 && c==113)))
+}
+ask_ip() {
+  local address='' value
+  read -r _ _ address _ <<<"${SSH_CONNECTION:-}"
+  if ! public_ipv4 "$address"; then
+    address=$(ip -4 -o addr show scope global 2>/dev/null | awk 'NR==1{split($4,p,"/"); print p[1]}' || true)
+    if ! public_ipv4 "$address"; then address=''; fi
+  fi
+  say '请核对云厂商控制台的公网 IPv4。自动生成自签名证书，浏览器会提示核验证书。'
+  while :; do
+    value=$(ask 'VPS 公网 IPv4（输入 0 取消公网访问）' "$address")
+    [[ $value != 0 ]] || return 0
+    if public_ipv4 "$value"; then public_ip=$value; break; fi
+    say '请输入有效的公网 IPv4，不要填内网 IP、协议或端口。'
+  done
+  while :; do
+    value=$(ask '公网 HTTPS 端口（需在云安全组及防火墙放行）' 8443)
+    if [[ $value != auto && $value != "$port" ]] && valid_port "$value"; then public_port=$value; break; fi
+    say '请输入 1024 至 65535 之间的端口，不能与面板本地端口相同。'
+  done
+}
+
 retained_marker=/var/lib/colab-nexus-v2-retained
 retained_mode=/var/lib/colab-nexus-v2-retained-mode
 purge_state=$retained_marker.purging
@@ -143,6 +177,7 @@ show_menu() {
     else
       say '  域名  未绑定，可选 2 配置 HTTPS'
     fi
+    if [[ -s $conf/ip-https ]]; then say "  公网 IP  已配置，选 3 核对地址与证书指纹"; fi
     default_choice=3
   elif [[ -f $purge_state ]]; then
     say "  ${warning}● 上次清理未完成，请选 7 继续${reset}"
@@ -162,6 +197,7 @@ show_menu() {
   else menu_item "$accent" 1 '安装面板（可选域名和 HTTPS）'; fi
   menu_item "$accent" 2 '绑定或更换域名，申请 HTTPS 证书'
   menu_item "$accent" 3 '查看状态和访问地址'
+  menu_item "$accent" 8 '管理公网 IP 访问（无域名 HTTPS）'
   printf '\n  %s维护%s\n' "$accent" "$reset"
   menu_item "$accent" 4 '升级到最新正式版'
   menu_item "$accent" 5 '安装或修复官方 Colab CLI'
@@ -197,8 +233,8 @@ if [[ $action == menu ]]; then
   show_menu
   while :; do
     choice=$(ask '请选择' "$default_choice")
-    [[ $choice =~ ^[0-7]$ ]] && break
-    say '请输入 0 至 7 之间的菜单编号。'
+    [[ $choice =~ ^[0-8]$ ]] && break
+    say '请输入 0 至 8 之间的菜单编号。'
   done
   case "$choice" in
     1) action=install
@@ -208,7 +244,11 @@ if [[ $action == menu ]]; then
            answer=$(ask_yes_no '是否现在绑定域名并自动申请 HTTPS 证书？' n)
            if [[ $answer == y ]]; then domain=$(ask_domain ''); fi
          fi
-         if [[ -z $domain ]]; then say '本次不开放公网访问。安装结束后会显示 SSH 转发方法。'; fi
+         if [[ -z $domain && $retained == 0 ]]; then
+           answer=$(ask_yes_no '是否设置管理员口令后开启公网 IP 访问？所有 IPv4 网卡将监听 HTTPS，选 n 仅用 SSH' y)
+           if [[ $answer == y ]]; then ask_ip; fi
+         fi
+         if [[ -z $domain && -z $public_ip ]]; then say '本次不开放公网访问。安装结束后会显示 SSH 转发方法。'; fi
          if [[ -z $port ]]; then port=$(ask_port); fi
          if [[ -z $with_cli && -z $offline && $retained == 0 ]]; then
            answer=$(ask_yes_no '是否一起安装官方 Colab CLI？使用 Google 云卡请选 y' y)
@@ -222,6 +262,20 @@ if [[ $action == menu ]]; then
     3) action=status;; 4) action=upgrade;; 5) action=install-cli;;
     6) [[ $(ask '确认卸载程序并保留数据？输入 yes' no) == yes ]] || exit 0; action=remove;;
     7) action=purge;;
+    8) require_managed
+       say '切换入口会短暂重启面板，已绑定的域名不受影响。'
+       if [[ -e $conf/ip-https ]]; then
+         answer=$(ask_yes_no '是否关闭公网 IP 访问？' n)
+         [[ $answer == y ]] || exit 0
+         action=ip-disable
+       else
+         answer=$(ask_yes_no '是否开启公网 IP 访问？所有 IPv4 网卡将监听 HTTPS' n)
+         [[ $answer == y ]] || exit 0
+         port=$(saved port)
+         ask_ip
+         [[ -n $public_ip ]] || exit 0
+         action=ip-enable
+       fi;;
     0) exit 0;;
   esac
 fi
@@ -272,6 +326,7 @@ if [[ $action == purge ]]; then
 fi
 if ((dry)); then
   say "操作 $action，发行源 $repo，版本 ${tag:-最新稳定版}，回环端口 $port，模式 $mode，域名 ${domain:-无}"
+  if [[ -n $public_ip ]]; then say "计划启用 https://$public_ip:$public_port （先验证管理员初始化）"; fi
   if [[ $action == install ]]; then
     if ((with_cli)); then say '安装官方 Colab CLI（需要联网）'; else say '跳过官方 Colab CLI 安装'; fi
   fi
@@ -293,6 +348,14 @@ tmp=$(mktemp -d)
 cleanup() {
   local code=$?
   trap - EXIT INT TERM
+  if ((ip_rollback)); then
+    say '公网 IP 入口未通过验证，正在恢复原监听配置。'
+    if ! (set -e; remove_ip_files && systemctl daemon-reload && systemctl restart "$service" && wait_health "$(saved tag)"); then
+      say "恢复未通过，请立即检查 systemctl status $service 和防火墙。"
+    else
+      say '已恢复原监听配置。重新打开菜单选 8 可重试。'
+    fi
+  fi
   if ((rollback_nginx)); then nginx_restore; fi
   if ((rollback_proxy)); then
     cp -p -- "$tmp/Caddyfile.before" "$caddyfile"
@@ -323,12 +386,14 @@ base_tools() {
 occupied() { [[ -n $(ss -H -lnt "sport = :$1") ]]; }
 select_port() {
   local preferred=$port
-  port=$(python3 - "$preferred" <<'PY'
+  port=$(python3 - "$preferred" "${public_port:-}" <<'PY'
 import errno, socket, subprocess, sys
 start = 8765 if sys.argv[1] == "auto" else int(sys.argv[1])
 time_wait = None
 # 检查内核能否为面板真实绑定回环地址。连续候选都忙时，由内核分配空闲端口。
 for candidate in [*range(start, min(start + 101, 65536)), 0]:
+    if candidate and str(candidate) == sys.argv[2]:
+        continue
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             address = ("127.0.0.1", candidate)
@@ -355,7 +420,7 @@ for candidate in [*range(start, min(start + 101, 65536)), 0]:
 PY
   ) || die '未找到可绑定的端口。请用 ss -lnt 检查监听，确认本机回环网卡可用，再用 --port 端口 重试。'
   if [[ $preferred != "$port" && ( $preferred != auto || $port != 8765 ) ]]; then
-    say "首选端口 ${preferred/auto/8765} 正在使用，已自动选择 127.0.0.1:$port。"
+    say "首选端口 ${preferred/auto/8765} 已被占用或预留，已自动选择 127.0.0.1:$port。"
   fi
 }
 https_get() { curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 300 --retry 2 --retry-connrefused "$@"; }
@@ -548,16 +613,19 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 base = "http://127.0.0.1:" + sys.argv[1] + "/api/auth/"
 def initialized():
     with opener.open(base + "status", timeout=5) as response:
-        return json.load(response)["initialized"] is True
+        status = json.load(response)
+        if status.get("using_default_password"):
+            sys.exit("请通过 SSH 转发登录并更改默认口令，再开放公网入口。")
+        return status["initialized"] is True
 if initialized():
     sys.exit(0)
 try:
     with open("/dev/tty", "w") as tty:
-        print("首次绑定域名需要先设置本机管理员口令，输入时不会显示。", file=tty, flush=True)
+        print("首次开放公网需要先设置本机管理员口令，输入时不会显示。", file=tty, flush=True)
         password = getpass.getpass("初始管理员口令（12 至 128 位）：", stream=tty)
         repeated = getpass.getpass("再次输入：", stream=tty)
 except (OSError, EOFError, KeyboardInterrupt):
-    sys.exit("请先通过 SSH 本地转发在面板设置管理员口令，再绑定域名。")
+    sys.exit("请先通过 SSH 本地转发在面板设置管理员口令，再开启公网访问。")
 if not 12 <= len(password) <= 128 or password != repeated:
     sys.exit("两次口令需要一致且长 12 至 128 位。")
 req = urllib.request.Request(base + "setup", data=json.dumps({"password":password}).encode(),
@@ -567,6 +635,96 @@ with opener.open(req, timeout=30):
 if not initialized():
     sys.exit("未确认管理员初始化成功。")
 PY
+}
+
+# 独立的 TLS 入口保留本机 HTTP、域名反代和升级探活的原端口。
+ip_settings() {
+  printf '[Service]\nEnvironment=COLAB_NEXUS_IP_HTTPS_PORT=%s\nEnvironment=COLAB_NEXUS_IP_TLS_DIR=%s\n' "$public_port" "$ip_dir"
+}
+read_ip_settings() {
+  local extra
+  [[ -f $conf/ip-https && ! -L $conf/ip-https ]] || return 1
+  read -r public_ip public_port extra < "$conf/ip-https" || return 1
+  [[ -z $extra && $public_port != auto ]] && public_ipv4 "$public_ip" && valid_port "$public_port"
+}
+check_ip_files() {
+  read_ip_settings || die '公网 IP 配置异常，请先核对安装记录。'
+  [[ ! -L $ip_dir && ! -L $unit.d && ! -L $ip_unit ]] || die '公网入口路径被重定向，已停止操作。'
+  if [[ -e $ip_unit ]]; then
+    [[ -f $ip_unit ]] && cmp -s "$ip_unit" <(ip_settings) || die '公网入口的 systemd 配置已被修改，已停止操作。'
+  fi
+}
+remove_ip_files() {
+  check_ip_files
+  rm -f -- "$ip_unit" || return 1
+  if ((ip_rollback)); then rm -f -- "$ip_unit.new" || return 1; fi
+  rmdir -- "$unit.d" 2>/dev/null || true
+  rm -f -- "$ip_dir/cert.pem" "$ip_dir/key.pem" || return 1
+  if [[ -d $ip_dir ]]; then rmdir -- "$ip_dir" || say '证书目录含其他文件，已保留。'; fi
+  rm -f -- "$conf/ip-https"
+}
+ip_ready() {
+  read_ip_settings || return 1
+  # 本地验证服务端证书、IP 和就绪响应，不经外网，也不假定安全组已经放行。
+  curl -q --noproxy '*' -fsS --max-time 4 --cacert "$ip_dir/cert.pem" \
+    --connect-to "$public_ip:$public_port:127.0.0.1:$public_port" "https://$public_ip:$public_port/api/ready" |
+    python3 -I -c 'import json,sys; sys.exit(json.load(sys.stdin).get("ready") is not True)'
+}
+ip_hint() {
+  if ! ip_ready 2>/dev/null; then
+    say '公网 IP 入口未通过本机 HTTPS 验证。请检查端口、证书有效期和服务日志，选 8 关闭后可重新开启。'
+    return 1
+  fi
+  say "面板访问地址：https://$public_ip:$public_port"
+  say "请在云安全组和系统防火墙放行 TCP $public_port，建议仅允许自己的来源 IP。无需开放回环端口 $port。"
+  say '浏览器会提示自签名证书。登录前请查看证书，逐位核对以下 SHA-256 指纹，不一致请立即退出。'
+  openssl x509 -in "$ip_dir/cert.pem" -noout -fingerprint -sha256 -enddate
+  say '证书到期或公网 IP 变化时，在菜单选 8 关闭后重新开启并核对新指纹。'
+}
+enable_ip() {
+  require_managed
+  base_tools
+  grep -q '^enable_ip() {' "$app/install.sh" || die '请先在菜单选 4 升级面板，再选 8 开启公网 IP。'
+  [[ -z $(saved domain) || $action == ip-enable ]] || die '已有域名，打开菜单选 8 可单独启用 IP 入口。'
+  [[ $(saved port) == "$port" ]] && health "$(saved tag)" || service_not_ready
+  local target
+  for target in "$ip_dir" "$conf/ip-https" "$ip_unit" "$ip_unit.new"; do
+    [[ ! -e $target && ! -L $target ]] || die "公网配置已存在，拒绝覆盖 $target"
+  done
+  [[ ! -L $unit.d ]] || die 'systemd 配置目录被重定向，已停止操作。'
+  if [[ $public_port == "$port" ]] || occupied "$public_port"; then
+    die "端口 $public_port 已被占用，原访问范围未变。请在菜单选 8 更换公网端口。"
+  fi
+  check_database
+  if ! command -v openssl >/dev/null; then apt_install openssl; fi
+  ensure_admin || { access_hint; die '公网 IP 尚未启用。请在菜单选 8 重试。'; }
+  # 私钥只在安装器私有目录生成，服务用户只有读取权限。
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -sha256 -days 365 \
+    -subj "/CN=$public_ip" -addext "subjectAltName=IP:$public_ip" -addext 'basicConstraints=critical,CA:FALSE' \
+    -addext 'extendedKeyUsage=serverAuth' -keyout "$tmp/key.pem" -out "$tmp/cert.pem" ||
+    die '生成 IP 证书失败，请检查 OpenSSL 版本。原访问范围未变。'
+  check_database
+  save ip-https "$public_ip $public_port"
+  ip_rollback=1
+  install -d -m 0750 -g "$user" "$ip_dir"
+  install -m 0640 -g "$user" "$tmp/cert.pem" "$tmp/key.pem" "$ip_dir/"
+  mkdir -p "$unit.d"
+  ip_settings > "$ip_unit.new"
+  mv -T "$ip_unit.new" "$ip_unit"
+  systemctl daemon-reload
+  systemctl restart "$service"
+  wait_health "$(saved tag)" && ip_ready || die '未能确认公网 IP 的 HTTPS 服务已就绪。'
+  ip_rollback=0
+}
+disable_ip() {
+  require_managed
+  check_database
+  remove_ip_files
+  systemctl daemon-reload
+  systemctl restart "$service"
+  wait_health "$(saved tag)" || service_not_ready
+  say '已关闭公网 IP 入口。云安全组如有单独放行的端口，请一并收回。'
+  if [[ -n $(saved domain) ]]; then say "域名仍可使用：https://$(saved domain)"; else access_hint; fi
 }
 
 # 读取 Nginx 自己解析出的文件列表。只输出安装片段路径和监听族，不输出站点配置。
@@ -1139,6 +1297,9 @@ upgrade() {
   local verified_installed=0 target_menu="$tmp/install.sh"
   fetch_binary check-installed
   if ((verified_installed)); then target_menu="$app/install.sh"; fi
+  if [[ -f $conf/ip-https ]] && ! grep -q '^enable_ip() {' "$target_menu"; then
+    die "目标版本 $tag 不支持公网 IP 入口，请先在菜单选 8 关闭入口再降级。"
+  fi
   if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$target_menu"; then
     die '目标版本的维护菜单不支持面板更新，请通过终端升级。'
   fi
@@ -1157,7 +1318,7 @@ upgrade() {
   check_database "$dest/nexus_v2.db"
   install -m 0755 "$tmp/binary" "$app/colab-nexus.new"; check_database
   mv -fT "$app/colab-nexus.new" "$app/colab-nexus"
-  if ! systemctl restart "$service" || ! wait_health "$tag"; then
+  if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! ip_ready; }; then
     install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery"; mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus"
     if systemctl restart "$service" && wait_health "$(saved tag)"; then die "升级失败，上一版已恢复。备份 $dest"; fi
     die "升级失败，旧程序已还原但健康检查仍异常。数据库备份 $dest/nexus_v2.db"
@@ -1351,8 +1512,9 @@ purge_layout() {
 import os,sys
 data, backups, app, conf, run, updater = sys.argv[1:]
 for folder, known in [
-    (app, {"colab-nexus", "colab-nexus.new", "colab-nexus.recovery", "install.sh", "install.sh.new", "cli", "cli-bootstrap", "python"}),
-    (conf, {"managed", "port", "mode", "repo", "tag", "domain", "nginx-site", "nginx-sha", "nginx-layout-sha", "panel-updates"}),
+    (app, {"colab-nexus", "colab-nexus.new", "colab-nexus.recovery", "install.sh", "install.sh.new", "cli", "cli-bootstrap", "python", "ip-https"}),
+    (conf, {"managed", "port", "mode", "repo", "tag", "domain", "nginx-site", "nginx-sha", "nginx-layout-sha", "panel-updates", "ip-https"}),
+    (os.path.join(app, "ip-https"), {"cert.pem", "key.pem"}),
     (run, {"inbox", "enabled"}), (os.path.join(run, "inbox"), set()), (updater, {"status.json"}),
 ]:
     if folder == os.path.join(run, "inbox") and os.path.isdir(folder) and os.listdir(folder):
@@ -1422,6 +1584,7 @@ purge_preflight() {
   purge_layout
   purge_identity
   if managed; then
+    if [[ -e $conf/ip-https ]]; then check_ip_files; fi
     [[ -f $unit && ! -L $unit && $(systemctl show -p FragmentPath --value "$service") == "$unit" &&
        $(systemctl show -p User --value "$service") == "$user" &&
        $(systemctl show -p ExecStart --value "$service") == *"path=$app/colab-nexus ;"* &&
@@ -1466,6 +1629,7 @@ purge_install() {
 
 remove_install() {
   require_managed
+  if [[ -e $conf/ip-https ]]; then check_ip_files; fi
   if [[ -f $data/nexus_v2.db ]]; then check_database; fi
   if [[ -n $(saved domain) ]]; then proxy_transaction remove; fi
   printf '%s\n' "$(saved mode)" > "$retained_mode"
@@ -1475,6 +1639,7 @@ remove_install() {
     [[ $(systemctl show -p ActiveState --value "$service") == inactive ]] || die '服务没有完全停止，已保留数据。'
     purge_check_tasks
   fi
+  if [[ -e $conf/ip-https ]]; then remove_ip_files; fi
   rm -f "$unit"; systemctl daemon-reload
   if [[ -L $menu_cmd && $(readlink "$menu_cmd") == "$app/install.sh" ]]; then rm -f "$menu_cmd"; fi
   local dir
@@ -1490,6 +1655,7 @@ remove_install() {
 }
 case "$action" in
   install)
+    if [[ -n $public_ip ]] && managed; then die '检测到已安装的面板，原访问范围不变。请重新打开菜单选 8。'; fi
     fresh_install
     sync_panel_updates
     if [[ -n $domain ]]; then
@@ -1498,6 +1664,9 @@ case "$action" in
         if ((with_cli)); then say '如绑定中断，可在菜单选 5 单独安装官方 CLI。'; fi
       fi
       bind_domain
+    elif [[ -n $public_ip ]]; then
+      say '正在配置公网 IP 入口。若中断，请在菜单选 8 重试，选 5 补装官方 CLI。'
+      enable_ip
     fi
     cli_result=0
     if ((with_cli)); then
@@ -1519,11 +1688,15 @@ case "$action" in
       say '星穹算力台 · 面板已安装'
       if ((https_verified)); then
         say "面板访问地址：https://$domain"
+      elif [[ -n $public_ip || -f $conf/ip-https ]]; then
+        ip_hint
+      elif [[ -z $domain && -n $(saved domain) ]]; then
+        say "已配置域名：https://$(saved domain)"
       else
         if [[ -n $domain ]]; then say "域名 $domain 尚未验证 HTTPS，暂时请用 SSH 转发。"; fi
         access_hint
       fi
-      say '管理菜单：colab-fleet（普通用户运行 sudo colab-fleet）。选 2 绑定域名，选 3 查看状态。'
+      say '管理菜单：colab-fleet（普通用户运行 sudo colab-fleet）。选 2 绑定域名，选 3 查看状态，选 8 管理公网 IP。'
       if ((cli_result)); then
         say '官方 CLI 未安装完成，面板仍可访问。恢复网络后请在菜单选 5 重试。'
         exit "$cli_result"
@@ -1531,6 +1704,8 @@ case "$action" in
     fi;;
   bind) bind_domain;; upgrade) upgrade; sync_panel_updates;; install-cli) base_tools; install_cli;; remove) remove_install;;
   purge) purge_install;;
+  ip-enable) enable_ip; ip_hint;;
+  ip-disable) disable_ip;;
   enable-panel-updates) enable_panel_updates; say '面板更新服务已启用。';;
   process-panel-update) process_panel_update;;
   finish-panel-update)
@@ -1541,8 +1716,10 @@ case "$action" in
   reload-certificate) reload_certificate;;
   status) require_managed; say "版本 $(saved tag)，回环端口 $port，初装模式 $mode，域名 $(saved domain)"
           systemctl is-active "$service" && health "$(saved tag)" || service_not_ready; say '本地服务就绪。'
+          if [[ -f $conf/ip-https ]]; then ip_hint; fi
           if ((interactive)); then
-            if [[ -n $(saved domain) ]]; then say "已配置域名：https://$(saved domain)"; else access_hint; fi
+            if [[ -n $(saved domain) ]]; then say "已配置域名：https://$(saved domain)"
+            elif [[ ! -f $conf/ip-https ]]; then access_hint; fi
           fi
           if [[ -f $conf/nginx-site ]] && ! nginx_certificate_loaded "$(saved domain)"; then
             say '在线证书与磁盘证书未通过核对。可运行 sudo colab-fleet --reload-certificate 诊断并加载新证。'

@@ -153,6 +153,18 @@ func serveOnListener(parent context.Context, settings core.Settings, listener ne
 	srv.RegisterOnShutdown(func() {
 		application.MarkShuttingDown()
 	})
+	defer srv.Close()
+
+	if ip, err := openIPHTTPS(ctx, settings, application.Auth); err != nil {
+		log.Printf("IP 公网入口未开启，保留本机面板：%v", err)
+	} else if ip != nil {
+		srv.Handler = ip.handler(application.Router)
+		go func() {
+			if err := srv.Serve(ip); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("IP 公网入口已停止，保留本机面板：%v", err)
+			}
+		}()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

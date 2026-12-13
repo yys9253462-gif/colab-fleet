@@ -54,7 +54,11 @@ noninteractive_refused() {
 }
 installed() {
     TERM=dumb plan $'\n' && grep -q '操作 status' out &&
+        grep -q '8.*IP' out &&
         grep -q 'v9.8.7' out && grep -q '19177' out && grep -q 'menu.example.test' out
+}
+invalid_choice() {
+    TERM=dumb plan $'9\n0\n' && grep -q '0 至 8' out && ! grep -q '操作 ' out
 }
 preserve() {
     TERM=dumb plan $'6\nyes\n' && grep -q '操作 remove' out &&
@@ -79,7 +83,13 @@ retained_data() {
     TERM=dumb plan $'0\n' && grep -Eq '保留了|已保留|留存数据|保留数据.*(重装|恢复|重新安装)|已卸载' out &&
         ! grep -q '首次使用请选' out && purge_confirm
 }
+restore_private() {
+    TERM=dumb plan $'1\nn\n19177\n' &&
+        grep -q '操作 install.*回环端口 19177.*域名 无' out &&
+        ! grep -q 'https://.*:8443' out
+}
 check groups
+check invalid_choice
 check colors
 check preview
 check noninteractive_refused
@@ -97,4 +107,5 @@ mv conf/managed retained
 mv conf/mode retained-mode
 mv conf old-conf
 check retained_data
+check restore_private
 (( failures == 0 ))
