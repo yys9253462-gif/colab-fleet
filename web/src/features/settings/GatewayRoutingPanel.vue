@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { CheckCircle2, Network, Save } from "lucide-vue-next";
+import { CheckCircle2, Coins, Gauge, GitBranch, Network, RefreshCw, Save, Wallet } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatDateTime } from "@/shared/utils/format";
@@ -11,27 +11,27 @@ type GatewayConfig = components["schemas"]["GatewayConfig"];
 
 const ROUTING_OPTIONS = [
   {
-    key: "lowest_latency",
+    key: "lowest_latency", icon: Gauge,
     name: "最低延迟优先",
     desc: "优先分发至近期实测延迟最低的健康显卡节点"
   },
   {
-    key: "round_robin",
+    key: "round_robin", icon: RefreshCw,
     name: "均匀轮询分发",
     desc: "在多张健康同协议节点之间均衡轮转并发负载"
   },
   {
-    key: "lowest_cost",
+    key: "lowest_cost", icon: Coins,
     name: "最低算力成本",
     desc: "优先挑选每小时计算单元消耗更低的承载节点"
   },
   {
-    key: "highest_balance",
+    key: "highest_balance", icon: Wallet,
     name: "最高余额账号优先",
     desc: "优先调度计算单元最充裕的账号名下算力卡"
   },
   {
-    key: "failover",
+    key: "failover", icon: GitBranch,
     name: "主备故障转移",
     desc: "主节点健康时固定直连，发生断连自动切换备卡"
   }
@@ -100,10 +100,10 @@ const saveGatewayMutation = useMutation({
 </script>
 
 <template>
-  <section class="nexus-card space-y-4 rounded-2xl p-5">
+  <section class="ops-panel routing-panel nexus-card space-y-4 rounded-2xl p-5">
     <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
       <div class="flex items-center gap-2">
-        <Network class="h-4 w-4 text-sky-600 dark:text-sky-400" />
+        <span class="ops-symbol" aria-hidden="true"><Network /></span>
         <h3 class="text-sm font-semibold text-nexus-text">统一网关路由策略与熔断参数</h3>
       </div>
       <span
@@ -123,48 +123,40 @@ const saveGatewayMutation = useMutation({
 
     <!-- 首次加载骨架占位（与五选一路由卡片及四格参数等高，杜绝切入网关子页签闪现默认值跳动） -->
     <div v-if="gwConfigQuery.isLoading.value && !gwConfigQuery.data.value" class="space-y-4">
-      <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+      <div class="policy-options">
         <div v-for="i in 5" :key="i" class="nexus-skeleton h-20 w-full rounded-xl" />
       </div>
-      <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div class="routing-fields">
         <div v-for="i in 4" :key="i" class="nexus-skeleton h-14 w-full rounded-xl" />
       </div>
     </div>
 
     <template v-else>
     <!-- 五选一路由策略卡片 -->
-    <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+    <div class="policy-options" role="group" aria-label="网关路由策略">
       <button
         v-for="opt in ROUTING_OPTIONS"
         :key="opt.key"
         type="button"
         :aria-pressed="routingStrategy === opt.key"
-        class="flex min-w-0 flex-col items-start rounded-xl border p-3.5 text-left transition"
-        :class="
-          routingStrategy === opt.key
-            ? 'border-nexus-accent bg-nexus-accent-soft'
-            : 'border-nexus-border bg-nexus-elevated/45 hover:border-sky-500/35'
-        "
+        class="policy-choice"
         @click="routingStrategy = opt.key"
       >
-        <div class="flex w-full items-center justify-between gap-2">
-          <span class="text-sm font-semibold text-nexus-text">{{ opt.name }}</span>
-          <CheckCircle2
-            v-if="routingStrategy === opt.key"
-            class="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400"
-          />
-        </div>
-        <p class="mt-1.5 text-xs leading-relaxed text-nexus-secondary">
-          {{ opt.desc }}
-        </p>
+        <span class="policy-figure">
+          <component :is="opt.icon" aria-hidden="true" />
+          <CheckCircle2 v-if="routingStrategy === opt.key" class="selected-mark" aria-hidden="true" />
+        </span>
+        <span class="policy-name">{{ opt.name }}</span>
+        <span class="policy-note">{{ opt.desc }}</span>
       </button>
     </div>
 
     <!-- 熔断与超时数值参数（与后端 1~50 / 5~3600s 校验范围 100% 对齐） -->
-    <div class="grid grid-cols-2 gap-3 border-t border-nexus-border pt-4 lg:grid-cols-4 [&>div]:flex [&>div]:min-w-0 [&>div]:flex-col [&>div]:justify-between">
+    <div class="routing-fields">
       <div>
-        <label class="mb-1 block text-xs text-nexus-muted">连续失败熔断阈值（1~50 次）</label>
+        <label for="gateway-threshold">连续失败熔断阈值（1~50 次）</label>
         <input
+          id="gateway-threshold"
           v-model.number="threshold"
           type="number"
           min="1"
@@ -173,8 +165,9 @@ const saveGatewayMutation = useMutation({
         />
       </div>
       <div>
-        <label class="mb-1 block text-xs text-nexus-muted">熔断冷却恢复（5~3600 秒）</label>
+        <label for="gateway-cooldownSec">熔断冷却恢复（5~3600 秒）</label>
         <input
+          id="gateway-cooldownSec"
           v-model.number="cooldownSec"
           type="number"
           min="5"
@@ -183,8 +176,9 @@ const saveGatewayMutation = useMutation({
         />
       </div>
       <div>
-        <label class="mb-1 block text-xs text-nexus-muted">故障自动重试上限（0~5 次）</label>
+        <label for="gateway-maxRetries">故障自动重试上限（0~5 次）</label>
         <input
+          id="gateway-maxRetries"
           v-model.number="maxRetries"
           type="number"
           min="0"
@@ -193,8 +187,9 @@ const saveGatewayMutation = useMutation({
         />
       </div>
       <div>
-        <label class="mb-1 block text-xs text-nexus-muted">转发默认超时（5~3600 秒）</label>
+        <label for="gateway-timeoutSec">转发默认超时（5~3600 秒）</label>
         <input
+          id="gateway-timeoutSec"
           v-model.number="timeoutSec"
           type="number"
           min="5"
@@ -204,7 +199,7 @@ const saveGatewayMutation = useMutation({
       </div>
     </div>
 
-    <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+    <div class="ops-footer">
       <span class="text-[11px] text-nexus-muted">
         单模型推理报错（HTTP 500）仅透传清晰中文错误，绝不误拉黑整张承载显卡；视频生成模态自动保底 ≥ 600 秒防超时。
       </span>

@@ -99,7 +99,7 @@ const hasDetails = computed(() => props.tips.length > 0 || Boolean(props.summary
 <template>
   <aside
     :aria-label="`操作提示：${title}`"
-    class="relative overflow-hidden rounded-xl border border-nexus-border bg-nexus-card/85 px-3.5 py-2 backdrop-blur-sm transition-colors duration-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
+    class="tip-banner relative overflow-hidden rounded-xl border border-nexus-border bg-nexus-card/85 px-3.5 py-2 backdrop-blur-sm transition-colors duration-200 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)]"
   >
     <span
       aria-hidden="true"
@@ -107,7 +107,7 @@ const hasDetails = computed(() => props.tips.length > 0 || Boolean(props.summary
       :class="toneMeta.bar"
     />
 
-    <div class="flex items-center justify-between gap-2.5 pl-1">
+    <div class="tip-heading flex items-center justify-between gap-2.5 pl-1">
       <button
         type="button"
         :aria-expanded="!collapsed"
@@ -117,7 +117,7 @@ const hasDetails = computed(() => props.tips.length > 0 || Boolean(props.summary
         <AlertTriangle v-if="tone === 'warning'" class="h-3.5 w-3.5 shrink-0" :class="toneMeta.icon" />
         <ShieldCheck v-else-if="tone === 'success'" class="h-3.5 w-3.5 shrink-0" :class="toneMeta.icon" />
         <Lightbulb v-else class="h-3.5 w-3.5 shrink-0" :class="toneMeta.icon" />
-        <span class="shrink-0 text-xs font-medium text-nexus-text">{{ title }}</span>
+        <span class="tip-title min-w-0 text-xs font-semibold text-nexus-text">{{ title }}</span>
         <span
           v-if="collapsed && summary"
           class="hidden min-w-0 truncate text-xs text-nexus-muted sm:inline"
@@ -126,7 +126,7 @@ const hasDetails = computed(() => props.tips.length > 0 || Boolean(props.summary
         </span>
       </button>
 
-      <div class="flex shrink-0 items-center gap-1.5">
+      <div class="tip-actions flex shrink-0 items-center gap-1.5">
         <button
           v-if="actionLabel"
           type="button"
@@ -171,3 +171,22 @@ const hasDetails = computed(() => props.tips.length > 0 || Boolean(props.summary
     </div>
   </aside>
 </template>
+
+<style scoped>
+.tip-banner { container: tip / inline-size; overflow-wrap: anywhere; }
+.tip-title { text-wrap: pretty; }
+.tip-heading > button { min-height: 1.875rem; }
+.tip-heading > button:enabled:hover .tip-title { color: var(--nexus-accent); }
+.tip-actions button { min-height: 1.875rem; }
+@container tip (max-width: 32rem) {
+  .tip-actions:has(button + button) { flex-wrap: wrap; flex-shrink: 1; }
+  .tip-heading:has(.tip-actions > button + button) { align-items: start; flex-wrap: wrap; }
+  .tip-heading:has(.tip-actions > button + button) > button { flex-basis: 100%; }
+  .tip-actions:has(button + button) { margin-left: auto; }
+  .tip-heading > button, .tip-actions button { min-height: 2.5rem; }
+  .tip-heading { gap: .375rem; }
+}
+@container tip (min-width: 32.01rem) {
+  .tip-heading .tip-title { flex: none; max-width: 100%; }
+}
+</style>

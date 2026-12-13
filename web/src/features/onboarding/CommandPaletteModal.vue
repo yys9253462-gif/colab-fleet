@@ -530,11 +530,12 @@ onBeforeUnmount(() => {
         class="nexus-modal-in flex max-h-[76dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-nexus-border-strong bg-nexus-surface text-nexus-text shadow-2xl ring-1 ring-nexus-border"
       >
         <!-- 搜索输入栏 -->
-        <div class="flex items-center gap-2.5 border-b border-nexus-border px-4 py-3">
+        <div class="palette-search flex items-center gap-2.5 border-b border-nexus-border px-4 py-3">
           <Search class="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
           <input
             ref="inputRef"
             v-model="query"
+            aria-label="搜索功能、模型和节点"
             type="text"
             placeholder="输入模型（如 Qwen / 无审查 / 视频）、节点、账号或高频工具..."
             class="min-w-0 flex-1 bg-transparent text-sm text-nexus-text outline-none placeholder:text-nexus-muted"
@@ -555,8 +556,8 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 快搜直达热搜芯片 -->
-        <div class="flex flex-wrap items-center gap-1.5 border-b border-nexus-border bg-nexus-elevated/45 px-4 py-2 text-[11px]">
-          <span class="text-nexus-muted">快搜直达：</span>
+        <div class="palette-hints flex flex-wrap items-center gap-1.5 border-b border-nexus-border bg-nexus-elevated/45 px-4 py-2 text-xs">
+          <span class="text-nexus-muted">常用搜索</span>
           <button
             v-for="chip in HOT_CHIPS"
             :key="chip"
@@ -572,7 +573,7 @@ onBeforeUnmount(() => {
         <div class="modal-body-scroll min-h-0 flex-1 overflow-y-auto p-2">
           <div
             v-if="filteredItems.length === 0"
-            class="py-10 text-center text-xs text-nexus-muted"
+            class="py-10 text-center text-xs text-nexus-muted [overflow-wrap:anywhere]"
           >
             未找到匹配「{{ query }}」的模型、页面、节点或快捷工具
           </div>
@@ -634,3 +635,22 @@ onBeforeUnmount(() => {
     </Transition>
   </Teleport>
 </template>
+
+<style scoped>
+.palette-search {
+  background: linear-gradient(100deg, rgb(var(--nexus-accent-rgb) / .06), transparent);
+  border-bottom-color: var(--nexus-border-strong);
+}
+.palette-search:focus-within { box-shadow: inset 0 -2px rgb(var(--nexus-accent-rgb) / .38); }
+.palette-search > svg { width: 1.25rem; height: 1.25rem; color: var(--nexus-accent); }
+.palette-search input { min-height: 2.25rem; }
+.palette-search button { width: 2rem; height: 2rem; display: grid; place-items: center; }
+.palette-hints button { min-height: 1.875rem; border-radius: .5rem; font-weight: 550; }
+@media (max-width: 40rem) {
+  .palette-hints { flex-wrap: nowrap; overflow-x: auto; padding: .5rem .75rem; }
+  .palette-hints > * { flex: none; }
+  .palette-hints button { min-height: 2.25rem; }
+  .palette-search { padding: .5rem .75rem; }
+  .palette-search input { min-height: 2.75rem; font-size: 1rem; }
+}
+</style>

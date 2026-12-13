@@ -1,0 +1,158 @@
+/* 配方弹窗通过 Teleport 挂载，范围限制在本功能的内容节点。 */
+.recipe-dialog-mark {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  background: var(--nexus-accent-soft);
+  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .12);
+  color: var(--nexus-accent);
+}
+.recipe-dialog-mark.success { @apply bg-emerald-500/10 text-emerald-700 dark:text-emerald-300; }
+.recipe-dialog-mark > svg { width: 1.125rem; height: 1.125rem; }
+.recipe-sheet, .recipe-compare-empty, .deployment-connection, .deploy-next {
+  --field-size: calc(.8125rem * var(--nexus-font-scale));
+  --small-type: calc(.75rem * var(--nexus-font-scale));
+  font-size: var(--small-type);
+  line-height: 1.55;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.recipe-sheet :is(.grid > *, label, dd, input, select, textarea) { min-width: 0; }
+.recipe-sheet :is(select, textarea, input:not([type="checkbox"])) { max-width: 100%; }
+.recipe-sheet :is(select, input:not([type="checkbox"])) { min-height: 2.5rem; }
+.recipe-sheet :is(.nexus-input, .nexus-select) { background-color: var(--nexus-surface); }
+.recipe-sheet :is(.nexus-input, .nexus-select):focus { border-color: var(--nexus-accent); }
+.recipe-sheet textarea { line-height: 1.62; }
+.recipe-sheet textarea.font-mono { background-color: var(--nexus-bg); }
+.recipe-sheet label > span:first-child {
+  font-size: var(--small-type);
+  color: var(--nexus-secondary);
+  font-weight: 600;
+}
+.recipe-sheet input[type="checkbox"] { flex-shrink: 0; width: 1rem; height: 1rem; }
+.recipe-sheet button { text-wrap: balance; }
+.recipe-sheet button svg { flex-shrink: 0; }
+.recipe-sheet :where(button, label, a) { scroll-margin: 1rem; }
+.recipe-sheet .json-upload { padding: .875rem; }
+.recipe-sheet .json-upload > span { flex: 1 1 16rem; }
+.recipe-sheet .json-upload > label { min-height: 2.25rem; color: var(--nexus-accent); }
+.recipe-sheet .import-tabs { background-color: var(--nexus-bg); }
+.import-tabs button { min-height: 2.5rem; font-size: var(--field-size); padding-inline: .5rem; }
+.import-tabs button[aria-pressed="true"] {
+  color: var(--nexus-accent);
+  font-weight: 650;
+  box-shadow: 0 1px 3px var(--nexus-border), inset 0 0 0 1px var(--nexus-border);
+}
+.clone-fields label:last-child {
+  padding: .75rem;
+  background: var(--nexus-bg);
+  border: 1px solid var(--nexus-border);
+  border-radius: .625rem;
+}
+.recipe-compare-empty {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  padding: 2.5rem 1.25rem;
+  gap: .5rem;
+  color: var(--nexus-secondary);
+  border: 1px dashed var(--nexus-border-strong);
+  background: radial-gradient(ellipse at top, var(--nexus-accent-soft), transparent 69%);
+  border-radius: 1rem;
+}
+.recipe-compare-empty .recipe-dialog-mark { width: 3rem; height: 3rem; border-radius: 1rem; margin-bottom: .25rem; }
+.recipe-compare-empty .recipe-dialog-mark svg { width: 1.5rem; height: 1.5rem; }
+.recipe-compare-empty h3 { color: var(--nexus-text); font-size: 1.25em; font-weight: 650; }
+.compare-fields .compare-item {
+  background: linear-gradient(135deg, var(--nexus-accent-soft), transparent 11rem), var(--nexus-surface);
+}
+.compare-item dl > div {
+  flex-wrap: wrap;
+  gap: .125rem .375rem;
+  padding-bottom: .5rem;
+  border-bottom: 1px solid var(--nexus-border);
+}
+.compare-item dl > div:last-child { border: 0; padding-bottom: 0; }
+.compare-item :is(dt, dd) { max-width: 100%; overflow-wrap: anywhere; }
+.compare-item dl dd { font-family: var(--nexus-display); font-variant-numeric: tabular-nums; }
+.compare-item dl dd.truncate { white-space: normal; }
+.compare-item h4 { font-size: 1.16em; }
+.matrix-summary > div {
+  --color: var(--nexus-accent);
+  background: linear-gradient(230deg, color-mix(in srgb, var(--color) 8%, transparent), transparent 65%), var(--nexus-surface);
+  min-width: 0;
+}
+.matrix-summary > div:nth-child(2) { --color: #059669; }
+.matrix-summary > div:nth-child(3) { --color: #9772ef; }
+.matrix-summary > div > div:nth-child(2) { font-family: var(--nexus-display); line-height: 1.4; }
+.matrix-summary > div > div:first-child { font-weight: 600; color: var(--nexus-secondary); }
+.matrix-fields .matrix-presets button, .recipe-sheet .context-choices button {
+  min-height: 2.125rem;
+  font-size: var(--small-type);
+  font-variant-numeric: tabular-nums;
+  transition: color .16s, background-color .16s, border-color .16s;
+}
+.matrix-fields .matrix-presets button:hover, .recipe-sheet .context-choices button:hover {
+  color: var(--nexus-accent);
+  border-color: var(--nexus-accent);
+}
+.matrix-fields form, .recipe-sheet .inference-options {
+  padding: .875rem;
+  border: 1px solid var(--nexus-border);
+  background: var(--nexus-bg);
+  border-radius: .75rem;
+}
+.tier-matrix > .nexus-card {
+  display: flex;
+  flex-direction: column;
+  background-image: radial-gradient(ellipse at top right, var(--nexus-accent-soft), transparent 60%);
+}
+.tier-matrix > .nexus-card p { flex: 1; color: var(--nexus-secondary); }
+.tier-matrix button { min-height: 2.25rem; font-size: var(--small-type); }
+.tier-meter, .deploy-meter {
+  position: relative;
+  height: .5rem;
+  background: var(--nexus-border-strong);
+}
+.tier-meter::after, .deploy-meter::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  background: repeating-linear-gradient(90deg, transparent 0 calc(5% - 1.5px), var(--nexus-surface) calc(5% - 1.5px) 5%);
+}
+.recipe-sheet.deployment-empty { padding: 1.25rem; }
+.deploy-meter + div { flex-wrap: wrap; column-gap: .5rem; font-size: var(--small-type); opacity: 1; }
+.deployment-empty > div:first-child { font-size: var(--field-size); }
+.recipe-sheet .strategy-grid button { min-width: 0; gap: .375rem; padding: .8rem; }
+.strategy-grid button[aria-pressed="true"] { box-shadow: inset 0 0 0 1px currentColor; }
+.recipe-sheet .strategy-grid button > span:last-child { font-size: var(--small-type); }
+.deploy-budget > div:first-child > div { font-weight: 600; }
+.deploy-budget input[type="checkbox"] { align-self: start; margin-top: .175rem; }
+.advanced-control { min-height: 2.75rem; }
+.advanced-control[aria-expanded="true"] { color: var(--nexus-accent); }
+.deployment-connection > .grid > div { min-width: 0; background-color: var(--nexus-bg); }
+.deployment-connection [class*="justify-between"] { flex-wrap: wrap; gap: .25rem; font-weight: 600; }
+.deploy-next { border-top: 1px solid var(--nexus-border); padding-top: .875rem; }
+.deploy-next > span { font-size: var(--small-type); }
+.deploy-next > div { margin-left: auto; }
+@media (pointer: coarse), (max-width: 639px) {
+  .recipe-sheet button, .recipe-sheet select, .recipe-sheet .json-upload > label,
+  .recipe-sheet .matrix-presets button, .recipe-sheet .context-choices button,
+  .deploy-next button, .recipe-sheet .tier-matrix button { min-height: 2.75rem; }
+}
+@media (max-width: 639px) {
+  .deploy-next > div { width: 100%; }
+  .deploy-next button { flex: 1 1 auto; }
+  .recipe-sheet .json-upload > label { width: 100%; justify-content: center; }
+  .recipe-sheet .import-tabs button { flex-wrap: wrap; }
+  .recipe-sheet .import-tabs button svg { display: none; }
+  .matrix-fields .matrix-presets > span { width: 100%; }
+  .matrix-fields .matrix-presets button { flex: 1 1 auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .recipe-sheet :is(button, .tier-meter > div, .deploy-meter > div) { transition: none; }
+}

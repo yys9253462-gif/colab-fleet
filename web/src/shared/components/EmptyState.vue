@@ -165,8 +165,17 @@ const emit = defineEmits<{
 </template>
 
 <style scoped>
-.empty-surface { border-radius: var(--nexus-radius); }
+.empty-surface {
+  border-radius: var(--nexus-radius);
+  background-image: radial-gradient(ellipse at 50% 10%, rgb(var(--nexus-accent-rgb) / .055), transparent 68%);
+  overflow-wrap: anywhere;
+}
+.empty-surface > p { text-wrap: pretty; }
+.empty-surface > h3 { font-size: calc(.9375rem * var(--nexus-font-scale)); }
+.empty-surface > div:last-child { max-width: 100%; }
+.empty-surface .nexus-dot-matrix { background-size: 18px 18px; }
 .empty-art {
+  background-image: linear-gradient(140deg, rgb(var(--nexus-accent-rgb) / .07), transparent);
   box-shadow: 0 0 0 5px var(--nexus-surface), 0 0 0 6px var(--nexus-border), 0 10px 25px -8px var(--nexus-glow-primary);
 }
 .empty-art::before, .empty-art::after {

@@ -244,7 +244,7 @@ function goStep(route: string, order: number): void {
             <Compass class="h-5 w-5 text-nexus-accent" />
             四步快速上手路线图
           </h2>
-          <span class="num-tabular text-xs text-nexus-muted">
+          <span class="guide-count num-tabular text-xs text-nexus-muted">
             已完成 {{ completedCount }} / {{ onboardingStepCount }}（{{ progressPercent }}%）
           </span>
         </div>
@@ -274,7 +274,7 @@ function goStep(route: string, order: number): void {
 
         <p class="text-xs leading-relaxed text-nexus-muted">
           <template v-if="nextRecommendedStep">
-            推荐下一步：<strong class="font-semibold text-nexus-text">{{ nextRecommendedStep.title }}</strong>
+            下一步，<strong class="font-semibold text-nexus-text">{{ nextRecommendedStep.title }}</strong>
             <span v-if="!isExpanded"> —— {{ nextRecommendedStep.subtitle }}</span>
           </template>
           <template v-else>全部四步已就绪！您现在可以随时前往「统一网关试验场」体验多模态模型。</template>
@@ -351,8 +351,32 @@ function goStep(route: string, order: number): void {
 <style scoped>
 .guide { container: guide / inline-size; }
 .guide-heading {
-  background: linear-gradient(108deg, rgb(var(--nexus-accent-rgb) / .055), transparent 65%);
+  background: linear-gradient(112deg, rgb(var(--nexus-accent-rgb) / .07), transparent 65%);
 }
+.guide-heading h2 > svg {
+  width: 1.875rem;
+  height: 1.875rem;
+  padding: .3rem;
+  border: 1px solid rgb(var(--nexus-accent-rgb) / .15);
+  border-radius: .625rem;
+  background: var(--nexus-accent-soft);
+}
+.guide-count {
+  padding: .15rem .5rem;
+  border-radius: .5rem;
+  background: rgb(var(--nexus-accent-rgb) / .08);
+  color: var(--nexus-accent);
+  font-weight: 550;
+}
+.guide .step-toggle svg { flex: none; }
+.guide .step-status { align-self: center; width: fit-content; }
+.guide .step:has([aria-pressed="true"]) .step-status {
+  border-radius: .5rem;
+  padding: .15rem .4rem;
+  background-color: rgb(16 185 129 / .1);
+}
+.guide .step-link { padding-inline: .25rem; border-radius: .5rem; }
+.guide .step-link:hover { background: var(--nexus-accent-soft); text-decoration: none; }
 .step-link { font-weight: 550; }
 .step-note { text-wrap: pretty; }
 @media (prefers-reduced-motion: no-preference) {
@@ -406,6 +430,9 @@ function goStep(route: string, order: number): void {
 @container guide (max-width: 35.99rem) {
   .guide button { min-height: 2.75rem; }
   .step { padding-block: .375rem .75rem; }
+  .guide-heading h2 { font-size: var(--nexus-label-size); }
+  .guide-heading h2 > svg { height: 1.5rem; width: 1.5rem; padding: .2rem; }
+  .guide-count { margin-top: .2rem; }
 }
 @container guide (min-width: 21rem) and (max-width: 35.99rem) {
   .step {

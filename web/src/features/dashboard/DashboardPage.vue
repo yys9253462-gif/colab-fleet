@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 账户余额、计费、消耗与运行资源共用当前工作区的查询快照。
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
@@ -12,6 +12,8 @@ import {
   ArrowUpRight,
   Boxes,
   Calculator,
+  ChartColumn,
+  ChartLine,
   Coins,
   Cpu,
   Database,
@@ -23,6 +25,7 @@ import {
   Mic,
   Radar,
   RefreshCw,
+  Rocket,
   Server,
   Terminal,
   Volume2,
@@ -31,7 +34,8 @@ import {
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
-import MetricCard from "@/shared/components/MetricCard.vue";
+import DashboardMetric from "./DashboardMetric.vue";
+import GpuIllustration from "@/features/accounts/GpuIllustration.vue";
 import MiniLineChart, { type ChartDataPoint } from "@/shared/components/MiniLineChart.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
@@ -39,7 +43,6 @@ import { useDraftStore, type PlaygroundModality } from "@/shared/stores/draftSto
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu, formatCuRate, formatDuration, formatShortTime } from "@/shared/utils/format";
 import QuickStartChecklist from "@/features/onboarding/QuickStartChecklist.vue";
-import BalanceOrbit from "./BalanceOrbit.vue";
 import type { PreflightReport } from "@/features/onboarding/HealthCheckModal.vue";
 
 type AccountListSummary = components["schemas"]["AccountListSummary"];
@@ -168,6 +171,12 @@ const runwayLabel = computed(() => {
 
 const todayConsumed = computed(() => ledgerQuery.data.value?.today_consumed_cu ?? 0);
 const windowConsumed = computed(() => ledgerQuery.data.value?.window_consumed_cu ?? 0);
+
+const chartVariant = ref<"line" | "bar">("line");
+const chartViews = [
+  { id: "line", name: "折线图", icon: ChartLine },
+  { id: "bar", name: "柱状图", icon: ChartColumn }
+] as const;
 
 const curvePoints = computed<ChartDataPoint[]>(() =>
   (ledgerQuery.data.value?.daily_curve ?? []).map((pt) => ({
@@ -431,11 +440,11 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
     />
 
     <div class="dashboard-toolbar flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
-      <div class="tools flex flex-wrap items-center text-xs text-nexus-secondary">
+      <div class="tools" role="group" aria-label="总览工具">
         <button
           type="button"
-          class="num-tabular"
           title="打开系统环形安全与就绪体检中心"
+          class="health-score num-tabular"
           @click="ui.openHealthCheck()"
         >
           <svg class="h-5 w-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke-width="3" aria-hidden="true">
@@ -468,8 +477,8 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           {{ failedLoginsCount }} 次失败登录
         </button>
       </div>
-      <div class="actions flex flex-wrap items-center gap-2">
-        <button type="button" :disabled="isRefreshing" class="nexus-btn-secondary" @click="refreshAll">
+      <div class="actions" role="group" aria-label="显卡快捷操作">
+        <button type="button" :disabled="isRefreshing" class="nexus-btn-secondary" :aria-busy="isRefreshing" @click="refreshAll">
           <RefreshCw class="h-4 w-4" :class="{ 'motion-safe:animate-spin': isRefreshing }" />
           刷新
         </button>
@@ -477,11 +486,12 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           type="button"
           :disabled="scanOrphansMutation.isPending.value"
           class="nexus-btn-secondary"
+          :aria-busy="scanOrphansMutation.isPending.value"
           title="跨账号扫描云端游离计费实例"
           @click="scanOrphansMutation.mutate()"
         >
           <Radar class="h-4 w-4" :class="{ 'motion-safe:animate-spin': scanOrphansMutation.isPending.value }" />
-          扫游离
+          扫描游离卡
         </button>
         <button type="button" class="nexus-btn-primary" @click="router.push('/racer')">
           <Zap class="h-4 w-4" />
@@ -493,136 +503,102 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
     <!-- 首装保留上手入口，已有资源的工作区优先展示计费与负载。 -->
     <QuickStartChecklist v-if="isBrandNewWorkspace" />
 
-    <div class="metrics">
-      <button
-        type="button"
-        class="balance nexus-card-hover text-left"
-        :aria-busy="accountsQuery.isLoading.value"
-        @click="router.push('/accounts')"
-      >
-        <BalanceOrbit class="balance-orbit" />
-        <span class="flex items-center gap-2 text-sm font-medium">
-          <Coins class="h-4 w-4" />
-          <span>全池剩余计算单元</span>
-          <ArrowUpRight class="h-4 w-4" />
-        </span>
-
-        <template v-if="accountsQuery.isLoading.value">
-          <span class="nexus-skeleton h-10 w-32" />
-          <span class="nexus-skeleton h-4 w-3/4" />
-        </template>
-        <template v-else>
-          <span class="flex flex-wrap items-baseline gap-x-2">
-            <span class="balance-value tabular-nums">{{ allUnreported ? "待核对" : reportedTotalBalance.toFixed(1) }}</span>
-            <span v-if="!allUnreported" class="text-xs">计算单元</span>
-          </span>
-          <span class="text-xs leading-relaxed">{{ balanceCardSubtitle }}</span>
-        </template>
-      </button>
-      <MetricCard
-        :label="allUnreported ? '账本记录燃速' : '实时燃烧速率'"
-        :value="burnRate.toFixed(2)"
-        unit="计算单元/时"
-        :subtitle="allUnreported ? '按当前计费流水汇总，部分账号未公开实时费率' : `${runwayLabel} · 自动对账`"
-        :trend="activeBillingCount > 0 ? `${activeBillingCount} 卡计费` : ''"
-        :trend-direction="!allUnreported && runwayHours !== null && runwayHours < 6 && burnRate > 0 ? 'down' : 'neutral'"
-        tone="amber"
+    <section class="metrics" aria-label="算力与计费概览">
+      <DashboardMetric
+        label="全池剩余计算单元"
+        tone="balance"
+        :icon="Coins"
+        :amount="allUnreported ? '待核对' : reportedTotalBalance.toFixed(1)"
+        :unit="allUnreported ? '' : '计算单元'"
+        :note="balanceCardSubtitle"
         :loading="accountsQuery.isLoading.value"
-      >
-        <template #icon><Flame class="h-4 w-4" /></template>
-      </MetricCard>
-
-      <MetricCard
+        to="/accounts"
+      />
+      <DashboardMetric
+        :label="allUnreported ? '账本记录燃速' : '实时燃烧速率'"
+        tone="billing"
+        :icon="Flame"
+        :amount="burnRate.toFixed(2)"
+        unit="计算单元/时"
+        :note="allUnreported ? '按当前计费流水汇总，部分账号未公开实时费率' : runwayLabel"
+        :trend="activeBillingCount > 0 ? `${activeBillingCount} 卡计费` : ''"
+        :warning="!allUnreported && runwayHours !== null && runwayHours < 6 && burnRate > 0"
+        :loading="accountsQuery.isLoading.value"
+      />
+      <DashboardMetric
         label="今日已耗算力"
-        :value="todayConsumed.toFixed(2)"
+        tone="spent"
+        :icon="Activity"
+        :amount="todayConsumed.toFixed(2)"
         unit="计算单元"
-        :subtitle="`近 30 天累计 ${formatCu(windowConsumed, 2)}`"
-        tone="indigo"
+        :note="`近 30 天累计 ${formatCu(windowConsumed, 2)}`"
         :loading="ledgerQuery.isLoading.value"
-        clickable
-        @click="router.push('/ledger')"
-      >
-        <template #icon><Activity class="h-4 w-4" /></template>
-      </MetricCard>
-
-      <MetricCard
+        to="/ledger"
+      />
+      <DashboardMetric
         label="在线显卡"
-        :value="onlineNodes.length"
+        tone="online"
+        :icon="Cpu"
+        :amount="onlineNodes.length"
         unit="台在线"
-        :subtitle="`运行模型 ${runningDeploymentsCount} 个 · 池内共 ${allNodes.length} 台`"
-        tone="emerald"
+        :note="`运行模型 ${runningDeploymentsCount} 个 · 池内共 ${allNodes.length} 台`"
         :loading="nodesQuery.isLoading.value || deploymentsQuery.isLoading.value"
-        clickable
-        @click="router.push('/gpu-pool')"
+        to="/gpu-pool"
       >
-        <template #icon><Cpu class="h-4 w-4" /></template>
-        <template v-if="fleetVramTotal > 0" #footer>
-          <div class="num-tabular mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-nexus-muted">
-            <span>总显存水位</span>
-            <span
-              class="h-1.5 min-w-6 flex-1 overflow-hidden rounded-full bg-nexus-elevated"
-              role="progressbar"
-              aria-label="总显存水位"
-              :aria-valuenow="fleetVramPct"
-            >
-              <span class="block h-full rounded-full bg-teal-600 dark:bg-teal-400" :style="{ width: `${fleetVramPct}%` }" />
-            </span>
-            <span>{{ fleetVramUsed.toFixed(1) }} / {{ fleetVramTotal.toFixed(0) }} GB</span>
-          </div>
-        </template>
-      </MetricCard>
-    </div>
-    <section
-      v-if="expiringSoonTotal > 0"
-      aria-label="临期算力防浪费预警"
-      class="flex flex-col gap-2.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
-    >
-      <div class="flex min-w-0 items-center gap-2.5 text-nexus-secondary">
-        <Hourglass class="h-4 w-4 shrink-0 text-amber-500" />
-        <span class="min-w-0">
-          <strong class="text-nexus-text">临期预警 {{ expiringSoonTotal.toFixed(1) }} 计算单元</strong>
-          （涉及 {{ expiringAccountsCount }} 个账号），建议优先开启高性价比卡消纳防过期清零
+        <span v-if="fleetVramTotal > 0" class="fleet-memory num-tabular">
+          <span>总显存水位</span>
+          <span class="fleet-track" role="progressbar" aria-label="总显存水位"
+            :aria-valuenow="fleetVramPct" aria-valuemin="0" aria-valuemax="100">
+            <span :style="{ width: fleetVramPct + '%' }" />
+          </span>
+          <span>{{ fleetVramUsed.toFixed(1) }} / {{ fleetVramTotal.toFixed(0) }} GB</span>
         </span>
+      </DashboardMetric>
+    </section>
+
+    <section v-if="expiringSoonTotal > 0" aria-label="临期算力防浪费预警" class="notice expiring">
+      <span class="panel-icon"><Hourglass aria-hidden="true" /></span>
+      <div>
+        <strong>临期预警 {{ expiringSoonTotal.toFixed(1) }} 计算单元</strong>
+        <p>{{ expiringAccountsCount }} 个账号的计算单元将在 14 天内过期，可优先使用这些账号。</p>
       </div>
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
-        <button type="button" class="nexus-btn-secondary py-1" @click="router.push('/accounts?filter=expiring')">查看批次</button>
-        <button
-          type="button"
-          class="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/18 px-3 py-1 font-medium text-amber-800 transition hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-200"
+      <div class="notice-actions">
+        <button type="button" class="nexus-btn-secondary" @click="router.push('/accounts?filter=expiring')">查看批次</button>
+        <button type="button" class="service-link"
           :disabled="!expiringRaceAccounts.length"
           :title="expiringRaceAccounts.length ? undefined : '没有可参与抢卡的空闲临期账号'"
-          @click="consumeExpiringInRacer"
-        >
-          <Zap class="h-3 w-3" />
-          去消纳
+          @click="consumeExpiringInRacer">
+          <Zap aria-hidden="true" />去消纳
         </button>
       </div>
     </section>
 
-    <section
-      v-if="warningNodes.length > 0"
-      aria-label="游离异常节点预警"
-      class="flex flex-col gap-2.5 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between"
-    >
-      <div class="flex min-w-0 items-center gap-2.5 text-nexus-secondary">
-        <AlertTriangle class="h-4 w-4 shrink-0 text-rose-500" />
-        <span>
-          检测到 <strong class="font-mono text-nexus-text">{{ warningNodes.length }}</strong> 台游离或状态异常显卡节点，建议尽快前往显卡池核查释放防漏计费
-        </span>
+    <section v-if="warningNodes.length > 0" aria-label="游离异常节点预警" class="notice attention">
+      <span class="panel-icon"><AlertTriangle aria-hidden="true" /></span>
+      <div>
+        <strong>检测到 {{ warningNodes.length }} 台游离或状态异常的显卡</strong>
+        <p>请前往显卡池核对运行状态，避免闲置显卡继续计费。</p>
       </div>
-      <button type="button" class="nexus-btn-danger shrink-0 py-1" @click="router.push('/gpu-pool')">
-        前往处理
-      </button>
+      <div class="notice-actions">
+        <button type="button" class="nexus-btn-danger" @click="router.push('/gpu-pool')">前往处理</button>
+      </div>
     </section>
 
     <div class="activity">
-      <section class="nexus-card min-w-0 p-4 sm:p-5">
+      <section class="nexus-card dashboard-panel chart-panel">
         <div class="panel-heading">
-          <h2><Activity class="size-[18px]" aria-hidden="true" />近 30 天每日算力消耗</h2>
-          <button type="button" @click="router.push('/ledger')">
-            完整账本 <ArrowRight class="h-4 w-4" />
-          </button>
-          <p>按世界标准时间（UTC）自然日汇总实际消耗</p>
+          <span class="panel-icon"><Activity aria-hidden="true" /></span>
+          <div>
+            <h2>近 30 天每日算力消耗</h2>
+            <p>按世界标准时间（UTC）自然日汇总</p>
+          </div>
+          <div class="chart-views" role="group" aria-label="消耗图表类型">
+            <button v-for="view in chartViews" :key="view.id" type="button"
+              :aria-label="'切换为' + view.name" :aria-pressed="chartVariant === view.id" :title="view.name"
+              @click="chartVariant = view.id">
+              <component :is="view.icon" aria-hidden="true" />
+            </button>
+          </div>
         </div>
         <div v-if="ledgerQuery.isLoading.value && curvePoints.length === 0" class="space-y-1.5">
           <div class="flex h-5 items-center justify-between">
@@ -630,29 +606,34 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
             <div class="nexus-skeleton h-3.5 w-20" />
           </div>
           <div class="nexus-skeleton h-[176px] w-full rounded-xl" />
-          <div class="flex h-[15px] items-center justify-between pl-11">
-            <div v-for="i in 5" :key="i" class="nexus-skeleton h-3 w-1/12" />
-          </div>
         </div>
         <MiniLineChart
           v-else
           :data="curvePoints"
           :height="176"
+          :variant="chartVariant"
           tone="sky"
           unit="计算单元"
           empty-text="近 30 天暂无消耗流水"
         />
+        <div class="chart-footer">
+          <span>累计消耗 <strong class="num-tabular">{{ ledgerQuery.isLoading.value ? "—" : formatCu(windowConsumed, 2) }}</strong></span>
+          <button type="button" class="panel-link" @click="router.push('/ledger')">
+            完整账本 <ArrowRight aria-hidden="true" />
+          </button>
+        </div>
       </section>
 
-      <section class="nexus-card flex min-w-0 flex-col p-4 sm:p-5">
+      <section class="nexus-card dashboard-panel models-panel">
         <div class="panel-heading">
-          <h2><Boxes class="size-[18px]" aria-hidden="true" />在线模型速览</h2>
-          <button type="button" @click="router.push('/deployments')">
-            管理模型 <ArrowRight class="h-4 w-4" />
+          <span class="panel-icon"><Boxes aria-hidden="true" /></span>
+          <div>
+            <h2>在线模型速览</h2>
+            <p class="num-tabular">运行中 {{ runningDeploymentsCount }} 个 · 累计部署 {{ totalDeploymentsCount }} 次</p>
+          </div>
+          <button type="button" class="panel-link" @click="router.push('/deployments')">
+            管理模型 <ArrowRight aria-hidden="true" />
           </button>
-          <p class="num-tabular">
-            运行中 {{ runningDeploymentsCount }} 个 · 累计部署 {{ totalDeploymentsCount }} 次
-          </p>
         </div>
 
         <div v-if="deploymentsQuery.isLoading.value && allDeployments.length === 0" class="space-y-2.5">
@@ -670,22 +651,23 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           </button>
         </div>
 
-        <ul v-else class="model-rows divide-y divide-nexus-border" :class="{ single: runningDeployments.length === 1 }">
+        <ul v-else class="model-rows" :class="{ single: runningDeployments.length === 1 }">
           <li
             v-for="dep in runningDeployments.slice(0, 4)"
             :key="dep.id"
-            class="flex items-center gap-3 py-3 first:pt-1 last:pb-1"
+            class="model-row"
+            :data-kind="resolveDeploymentAction(dep).modality"
           >
-            <span class="model-symbol grid size-10 shrink-0 place-items-center rounded-xl bg-nexus-accent-soft">
-              <component :is="resolveDeploymentAction(dep).icon" class="h-4 w-4" :class="resolveDeploymentAction(dep).iconClass" />
+            <span class="model-symbol" aria-hidden="true">
+              <component :is="resolveDeploymentAction(dep).icon" class="h-5 w-5" />
             </span>
             <div class="min-w-0 flex-1">
-              <div class="model-name truncate text-sm font-semibold" :title="dep.model_name || dep.recipe_name">
+              <div class="model-name text-sm font-semibold" :title="dep.model_name || dep.recipe_name">
                 {{ dep.model_name || dep.recipe_name }}
               </div>
               <div
                 v-if="runningDeployments.length > 1"
-                class="mt-1 truncate text-xs text-nexus-muted"
+                class="model-caption mt-1 text-xs text-nexus-muted"
                 :title="`${dep.node_name} · ${formatEngineLabel(dep)} · ${formatShortTime(dep.created_at)}`"
               >
                 {{ dep.node_name }} · {{ formatEngineLabel(dep) }} · {{ formatShortTime(dep.created_at) }}
@@ -708,15 +690,16 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
       </section>
     </div>
 
-    <section class="nexus-card min-w-0 p-4 sm:p-5">
+    <section class="nexus-card dashboard-panel fleet-panel">
       <div class="panel-heading">
-        <h2><Cpu class="size-[18px]" aria-hidden="true" />在线显卡池实时负载</h2>
-        <button type="button" @click="router.push('/gpu-pool')">
-          全部节点（{{ allNodes.length }}）<ArrowRight class="h-4 w-4" />
+        <span class="panel-icon"><Cpu aria-hidden="true" /></span>
+        <div>
+          <h2>在线显卡池实时负载</h2>
+          <p>{{ accountsQuery.data.value?.burn_forecast_text || "云端协作卡与自有主机的显存、负载和温度" }}</p>
+        </div>
+        <button type="button" class="panel-link" @click="router.push('/gpu-pool')">
+          全部节点（{{ allNodes.length }}）<ArrowRight aria-hidden="true" />
         </button>
-        <p>
-          {{ accountsQuery.data.value?.burn_forecast_text || "集中展示云端协作卡与自有主机实时显存、负载与温度" }}
-        </p>
       </div>
 
       <div v-if="nodesQuery.isLoading.value && allNodes.length === 0" class="nodes">
@@ -727,12 +710,12 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         </div>
       </div>
 
-      <div v-else-if="onlineNodes.length === 0" class="flex flex-wrap items-center gap-4 border-t border-nexus-border py-3">
+      <div v-else-if="onlineNodes.length === 0" class="empty-fleet">
         <span class="empty-icon" aria-hidden="true"><Server class="h-6 w-6" /></span>
         <div class="min-w-0 flex-1 basis-52">
           <h3 class="text-sm font-semibold">当前暂无在线显卡</h3>
           <p class="mt-1 text-xs leading-relaxed text-nexus-muted">
-            接入算力账号后可一键发起多区域并发抢卡，或直接纳管自有安全外壳显卡主机。
+            可以申请云端显卡，或在显卡池中通过 SSH 接入自有主机。
           </p>
         </div>
         <div class="flex flex-wrap gap-2">
@@ -742,42 +725,30 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
       </div>
 
       <div v-else class="nodes">
-        <article
-          v-for="node in onlineNodes"
-          :key="node.id"
-          class="dashboard-node min-w-0 space-y-3 rounded-xl border border-nexus-border p-3 sm:p-4"
-        >
+        <article v-for="node in onlineNodes" :key="node.id" class="dashboard-node">
           <div class="node-heading">
-            <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <h3 class="min-w-0 truncate text-sm font-semibold text-nexus-text" :title="node.name">
-                  {{ node.name }}
-                </h3>
-                <StatusBadge
-                  :label="nodeStatusMeta(node.status).label"
-                  :tone="nodeStatusMeta(node.status).tone"
-                  :pulse="nodeStatusMeta(node.status).pulse"
-                  dot
-                  size="xs"
-                />
-              </div>
-              <div class="mt-1 break-words text-xs leading-relaxed text-nexus-muted">
-                {{ formatNodeSubtitle(node) }} · {{ formatCuRate(node.cu_per_hour) }} · 闲置 {{ formatDuration(node.idle_seconds) }}
-              </div>
-            </div>
-
-            <div class="flex shrink-0 flex-wrap items-center gap-2">
-              <button type="button" class="service-link" @click="deployOnNode(node)">
-                搭模型
-              </button>
-              <button type="button" class="nexus-btn-secondary" @click="openWorkbenchForNode(node)">
-                <Terminal class="h-4 w-4" />
-                工作台
-              </button>
+            <GpuIllustration class="node-art" :source="node.source_type" :inactive="false" />
+            <div class="node-identity">
+              <h3 :title="node.name">{{ node.name }}</h3>
+              <StatusBadge
+                :label="nodeStatusMeta(node.status).label"
+                :tone="nodeStatusMeta(node.status).tone"
+                :pulse="nodeStatusMeta(node.status).pulse"
+                dot size="xs"
+              />
+              <p>{{ formatNodeSubtitle(node) }} · {{ formatCuRate(node.cu_per_hour) }} · 闲置 {{ formatDuration(node.idle_seconds) }}</p>
             </div>
           </div>
+          <div class="node-actions">
+            <button type="button" class="service-link" @click="deployOnNode(node)">
+              <Rocket aria-hidden="true" /> 搭模型
+            </button>
+            <button type="button" class="nexus-btn-secondary" @click="openWorkbenchForNode(node)">
+              <Terminal class="h-4 w-4" aria-hidden="true" /> 工作台
+            </button>
+          </div>
           <GpuTelemetryBar
-            compact
+            panel
             :vram-used-gb="node.vram_used_gb"
             :vram-total-gb="node.vram_total_gb"
             :vram-percent="node.vram_percent"
@@ -794,212 +765,4 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
   </div>
 </template>
 
-<style scoped>
-.dashboard {
-  container: dashboard / inline-size;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--nexus-section-gap);
-}
-
-.dashboard-toolbar { row-gap: .65rem; }
-.tools {
-  gap: 0 .35rem;
-  padding: 2px;
-  border-radius: 12px;
-  border: 1px solid var(--nexus-border);
-  background: rgb(var(--nexus-surface-rgb) / .76);
-}
-.tools button { padding-inline: .55rem; border-radius: 9px; font-size: var(--nexus-label-size); }
-.tools button:hover { background: var(--nexus-accent-soft); }
-.tools :deep(svg) { flex: none; }
-.panel-heading h2 > svg { color: var(--nexus-accent); flex: none; }
-.model-rows { min-width: 0; }
-.model-rows.single {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  border-radius: 13px;
-  border: 1px solid var(--nexus-border);
-  background: linear-gradient(118deg, rgb(var(--nexus-accent-rgb) / .035), transparent 82%);
-}
-.model-rows.single li { flex: 1; flex-wrap: wrap; align-content: center; padding: clamp(14px, 1.4vw, 22px); }
-.single .model-name { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; font-size: calc(.975rem * var(--nexus-font-scale)); }
-.single .model-symbol { background: var(--nexus-surface); border: 1px solid var(--nexus-border); box-shadow: var(--nexus-shadow-control); }
-.model-details {
-  width: 100%;
-  display: grid;
-  gap: .6rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--nexus-border);
-  font-size: var(--nexus-label-size);
-}
-.model-details div { display: flex; justify-content: space-between; gap: 14px; }
-.model-details dt { color: var(--nexus-muted); flex: none; }
-.model-details dd { color: var(--nexus-secondary); font-weight: 550; overflow-wrap: anywhere; text-align: right; }
-.dashboard-node { background: rgb(var(--nexus-elevated-rgb) / .26); }
-.dashboard-node [data-testid="gpu-telemetry-bar"] { background: var(--nexus-surface); }
-@container dashboard (min-width: 58rem) {
-  .dashboard-node:only-child { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(0, .95fr); gap: 16px; }
-  .dashboard-node:only-child > :last-child { margin-top: 0; }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .metrics > * { animation: nexus-page-enter .32s var(--nexus-ease) backwards; }
-  .metrics > :nth-child(2) { animation-delay: 60ms; }
-  .metrics > :nth-child(3) { animation-delay: 120ms; }
-  .metrics > :nth-child(4) { animation-delay: 180ms; }
-}
-.tools button {
-  display: inline-flex;
-  align-items: center;
-  gap: .4rem;
-  min-height: 2.25rem;
-  font-weight: 500;
-}
-.tools button:hover { color: var(--nexus-accent); }
-
-.metrics, .activity, .nodes {
-  display: grid;
-  gap: var(--nexus-section-gap);
-  grid-template-columns: minmax(0, 1fr);
-}
-.metrics > * { min-width: 0; }
-.nodes { grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); }
-.nodes article { container-type: inline-size; }
-.node-heading {
-  display: flex;
-  flex-direction: column;
-  gap: .75rem;
-}
-@container (min-width: 26rem) {
-  .node-heading { flex-direction: row; align-items: center; justify-content: space-between; }
-}
-
-/* 星轨只在右半边显现，数字区保留稳定的深蓝底色。 */
-.balance {
-  --orbit-base: #0b2354;
-  --orbit-blue: #114db7;
-  --orbit-label: #dfedff;
-  --orbit-value: #fff;
-  --nexus-skeleton-base: rgb(255 255 255 / .14);
-  position: relative;
-  isolation: isolate;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: .75rem;
-  overflow: hidden;
-  min-height: 9.5rem;
-  padding: 1.25rem;
-  color: var(--orbit-label);
-  background: radial-gradient(ellipse 74% 105% at 95% 20%, rgb(29 130 255 / .55), transparent), linear-gradient(118deg, var(--orbit-base), var(--orbit-blue));
-  border-color: rgb(117 176 255 / .23);
-  box-shadow: var(--nexus-shadow-card);
-}
-.balance-orbit {
-  position: absolute;
-  z-index: -1;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  mask-image: linear-gradient(90deg, transparent 37%, #000 83%),
-              linear-gradient(0deg, transparent 2%, #000 40%);
-  mask-composite: intersect;
-}
-.balance-value {
-  color: var(--orbit-value);
-  font: 600 calc(2.55rem * var(--nexus-font-scale))/1.12 var(--nexus-display);
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -.025em;
-  overflow-wrap: anywhere;
-}
-
-.panel-heading {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: .25rem .5rem;
-  margin-bottom: 1rem;
-}
-.panel-heading h2 {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  font-size: var(--nexus-heading-size);
-  font-weight: 650;
-}
-.panel-heading p {
-  grid-column: 1 / -1;
-  color: var(--nexus-muted);
-  font-size: calc(.75rem * var(--nexus-font-scale));
-  line-height: 1.6;
-}
-.panel-heading button, .service-link {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: .25rem;
-  font-size: calc(.8125rem * var(--nexus-font-scale));
-  font-weight: 500;
-  color: var(--nexus-accent);
-}
-.panel-heading button {
-  min-height: 2.5rem;
-  margin-block: -.5rem;
-}
-.panel-heading button:hover { text-decoration: underline; text-underline-offset: 4px; }
-.service-link {
-  min-height: 2.25rem;
-  padding: .375rem .75rem;
-  border-radius: .5rem;
-  background: var(--nexus-accent-soft);
-  white-space: nowrap;
-}
-.service-link:hover { box-shadow: inset 0 0 0 1px var(--nexus-accent); }
-.empty-models {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  padding: .75rem .5rem;
-  background:
-    radial-gradient(circle, var(--nexus-grid-dot) 1px, transparent 1px) center / 14px 14px;
-}
-.empty-icon {
-  display: grid;
-  place-items: center;
-  width: 3rem;
-  height: 3rem;
-  border-radius: .875rem;
-  background: var(--nexus-accent-soft);
-  color: var(--nexus-accent);
-}
-
-@container dashboard (min-width: 21rem) {
-  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-@container dashboard (max-width: 36rem) {
-  .metrics { gap: .625rem; }
-  .metrics > :first-child, .metrics > :last-child { grid-column: 1 / -1; }
-  .actions { width: 100%; }
-  .actions button { flex: 1 0 auto; padding-inline: .625rem; }
-  .tools { gap: 0; width: 100%; justify-content: space-around; }
-  .tools button { padding-inline: .3rem; font-size: calc(.75rem * var(--nexus-font-scale)); }
-  .dashboard button { min-height: 2.75rem; }
-  .dashboard .balance { min-height: 9rem; }
-}
-@container dashboard (min-width: 52rem) {
-  .activity { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
-}
-@container dashboard (min-width: 58rem) {
-  .metrics { grid-template-columns: minmax(0, 1.44fr) minmax(0, 1.12fr) minmax(0, 1fr) minmax(0, 1.1fr); }
-}
-@media (prefers-reduced-motion: no-preference) {
-  .balance-orbit { transition: transform .32s ease-out; }
-  .balance:hover .balance-orbit { transform: scale(1.04); }
-}
-</style>
+<style scoped src="./dashboard.css"></style>

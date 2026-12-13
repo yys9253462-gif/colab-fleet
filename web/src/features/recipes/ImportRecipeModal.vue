@@ -494,18 +494,21 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <Edit3 v-if="isEdit" class="h-4 w-4 text-sky-500" />
-      <Globe v-else-if="activeTab === 'hub'" class="h-4 w-4 text-sky-500" />
-      <Upload v-else class="h-4 w-4 text-sky-500" />
+      <span class="recipe-dialog-mark">
+        <Edit3 v-if="isEdit" aria-hidden="true" />
+        <Globe v-else-if="activeTab === 'hub'" aria-hidden="true" />
+        <Upload v-else aria-hidden="true" />
+      </span>
     </template>
 
-    <div class="space-y-4 text-xs">
+    <div class="recipe-sheet import-fields space-y-4 text-xs">
       <!-- 双页签切换（新建模式可见） -->
-      <div v-if="!isEdit" class="grid grid-cols-2 gap-1.5 rounded-xl border border-nexus-border bg-nexus-elevated p-1">
+      <div v-if="!isEdit" class="import-tabs grid grid-cols-2 gap-1.5 rounded-xl border border-nexus-border bg-nexus-elevated p-1">
         <button
           type="button"
           class="inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium transition"
           :class="activeTab === 'manual' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+          :aria-pressed="activeTab === 'manual'"
           @click="activeTab = 'manual'"
         >
           <Upload class="h-3.5 w-3.5" />
@@ -515,6 +518,7 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
           type="button"
           class="inline-flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium transition"
           :class="activeTab === 'hub' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+          :aria-pressed="activeTab === 'hub'"
           @click="activeTab = 'hub'"
         >
           <Globe class="h-3.5 w-3.5" />
@@ -531,7 +535,7 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
       >
         <div
           v-if="!isEdit"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/8 px-3 py-2 text-sky-800 dark:text-sky-200"
+          class="json-upload flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/8 px-3 py-2 text-sky-800 dark:text-sky-200"
         >
           <span>已有他人分享的脱敏模板 JSON？可直接上传文件或在下方工作流框粘贴，自动拆包回填全部字段。</span>
           <label class="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-sky-500/40 bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-sky-600 hover:bg-sky-500/10 dark:text-sky-300">

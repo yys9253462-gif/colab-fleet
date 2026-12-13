@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import ModelMark from "../recipes/ModelMark.vue";
+import PreviewMark from "./PreviewMark.vue";
+import "./playgroundMedia.css";
 // 语音识别转写试验场面板（统一紧凑字号、支持拖拽上传、本地音频试听条、实时耗时取消与一键复制转写文本）
 import { onBeforeUnmount, ref, watch } from "vue";
 import { FileAudio2, KeyRound, Mic, RefreshCw, Rocket, Square, UploadCloud, X } from "lucide-vue-next";
@@ -231,11 +233,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+  <div class="media-workspace" data-mode="transcription">
     <!-- 左：音频文件拖拽投放与语言参数 -->
-    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-sm font-semibold text-nexus-text">上传录音文件（最大 32 MiB）</span>
+    <div class="media-settings nexus-card">
+      <div class="media-head">
+        <span class="media-title"><ModelMark kind="transcription" />上传录音文件（最大 32 MiB）</span>
         <span class="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
           自动语种检测
         </span>
@@ -243,7 +245,9 @@ onBeforeUnmount(() => {
 
       <!-- 拖拽投放区 -->
       <div
-        class="relative flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed p-5 text-center transition"
+        class="recording-drop" tabindex="0" role="button" aria-label="点击选择或将音频拖拽至此"
+        @keydown.enter.prevent="fileInputRef?.click()"
+        @keydown.space.prevent="fileInputRef?.click()"
         :class="
           dragging
             ? 'border-sky-500 bg-sky-500/10'
@@ -259,6 +263,7 @@ onBeforeUnmount(() => {
           type="file"
           accept="audio/*,.m4a,.webm,.mp4,.wav,.mp3,.ogg,.flac"
           class="hidden"
+          @click.stop
           @change="chooseFile"
         />
         <UploadCloud class="h-7 w-7 text-sky-500" />
@@ -323,7 +328,7 @@ onBeforeUnmount(() => {
         <p v-if="errorGuide?.hint" class="text-[11px] opacity-90">{{ errorGuide.hint }}</p>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="media-submit">
         <button
           type="button"
           class="nexus-btn-primary flex-1 py-2.5"
@@ -346,12 +351,12 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右：双主题自适应转写文稿舞台（云瓷柔和青翠画布 + 黑曜石暗幕，彻底告别亮色黑洞与结果跳闪） -->
-    <div class="nexus-card flex min-w-0 flex-col p-4 text-xs lg:col-span-7">
+    <div class="media-stage nexus-card">
       <div
         v-if="text === null"
-        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
+        class="media-wait" role="status"
       >
-        <ModelMark kind="transcription" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <PreviewMark kind="transcription" :busy="loading" />
         <p class="mt-3 text-base font-semibold text-nexus-text">
           {{ loading ? "正在转写音频" : "等待语音转写文稿" }}
         </p>
@@ -378,7 +383,7 @@ onBeforeUnmount(() => {
           </div>
           <CopyButton v-if="text" :text="text" label="复制文稿" toast-target="转写文稿" size="xs" />
         </div>
-        <div class="flex-1 whitespace-pre-wrap rounded-xl border border-nexus-border bg-nexus-elevated p-3.5 leading-relaxed text-nexus-text">
+        <div class="transcription-result">
           {{ text || "未识别到有效语音内容。" }}
         </div>
       </div>

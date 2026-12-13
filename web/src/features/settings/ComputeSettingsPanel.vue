@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import StatusBadge from "@/shared/components/StatusBadge.vue";
+import { CircleDollarSign, Cloud, FlaskConical, HeartPulse } from "lucide-vue-next";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
 
@@ -16,21 +17,16 @@ function formatSecondsHint(seconds: number): string {
 </script>
 
 <template>
-  <SettingsDraftForm title="运行模式与自动化周期">
-    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+  <SettingsDraftForm title="运行模式与自动化周期" kind="compute">
+    <div class="mode-options" role="group" aria-label="运行模式">
       <button
         type="button"
-        class="flex min-w-0 flex-col items-start rounded-xl border p-4 text-left transition"
-        :class="
-          form.mode === 'live'
-            ? 'border-emerald-500/55 bg-emerald-500/10 ring-1 ring-emerald-500/20'
-            : 'border-nexus-border bg-nexus-elevated/45 hover:border-emerald-500/35'
-        "
+        class="mode-option live"
         :aria-pressed="form.mode === 'live'"
         @click="form.mode = 'live'"
       >
         <div class="flex w-full flex-wrap items-center justify-between gap-2">
-          <span class="text-sm font-semibold text-nexus-text">真实云端模式</span>
+          <span class="mode-label"><Cloud aria-hidden="true" />真实云端模式</span>
           <StatusBadge v-if="form.mode === 'live'" tone="success" label="当前选中" size="xs" />
         </div>
         <p class="mt-2 text-xs leading-relaxed text-nexus-secondary">
@@ -40,17 +36,12 @@ function formatSecondsHint(seconds: number): string {
 
       <button
         type="button"
-        class="flex min-w-0 flex-col items-start rounded-xl border p-4 text-left transition"
-        :class="
-          form.mode === 'simulation'
-            ? 'border-amber-500/55 bg-amber-500/10 ring-1 ring-amber-500/20'
-            : 'border-nexus-border bg-nexus-elevated/45 hover:border-amber-500/35'
-        "
+        class="mode-option simulation"
         :aria-pressed="form.mode === 'simulation'"
         @click="form.mode = 'simulation'"
       >
         <div class="flex w-full flex-wrap items-center justify-between gap-2">
-          <span class="text-sm font-semibold text-nexus-text">仿真演练模式</span>
+          <span class="mode-label"><FlaskConical aria-hidden="true" />仿真演练模式</span>
           <StatusBadge v-if="form.mode === 'simulation'" tone="warning" label="当前选中" size="xs" />
         </div>
         <p class="mt-2 text-xs leading-relaxed text-nexus-secondary">
@@ -58,10 +49,10 @@ function formatSecondsHint(seconds: number): string {
         </p>
       </button>
     </div>
-    <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+    <div class="periods">
       <div>
         <div class="mb-2 flex flex-wrap items-center justify-between gap-1 text-xs">
-          <label for="settings-keep-alive" class="text-nexus-muted">云端显卡默认保活心跳周期（秒，60 ~ 1800）</label>
+          <label for="settings-keep-alive"><HeartPulse aria-hidden="true" />云端显卡默认保活心跳周期（秒，60 ~ 1800）</label>
           <span v-if="form.keep_alive_default_interval_seconds >= 60" class="num-tabular shrink-0 rounded-md bg-nexus-accent-soft px-2 py-0.5 text-xs text-nexus-accent">
             {{ formatSecondsHint(form.keep_alive_default_interval_seconds) }}
           </span>
@@ -78,7 +69,7 @@ function formatSecondsHint(seconds: number): string {
 
       <div>
         <div class="mb-2 flex flex-wrap items-center justify-between gap-1 text-xs">
-          <label for="settings-reconcile" class="text-nexus-muted">官方账单与余额自动对账周期（秒，60 ~ 86400）</label>
+          <label for="settings-reconcile"><CircleDollarSign aria-hidden="true" />官方账单与余额自动对账周期（秒，60 ~ 86400）</label>
           <span v-if="form.billing_reconcile_interval_seconds >= 60" class="num-tabular shrink-0 rounded-md bg-nexus-accent-soft px-2 py-0.5 text-xs text-nexus-accent">
             {{ formatSecondsHint(form.billing_reconcile_interval_seconds) }}
           </span>

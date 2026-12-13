@@ -3,13 +3,14 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { keepPreviousData, useQuery } from "@tanstack/vue-query";
-import { ChevronDown, ChevronLeft, ChevronRight, RefreshCw, Search } from "lucide-vue-next";
+import { ChevronDown, ChevronLeft, ChevronRight, RotateCcw, RefreshCw, Search } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { formatRecordTime } from "./ledgerRecords";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
+import "./ledgerTable.css";
 
 type AuditLogOut = components["schemas"]["AuditLogOut"];
 
@@ -167,11 +168,11 @@ function buildCopyAudit(row: AuditLogOut): string {
 </script>
 
 <template>
-  <section ref="sectionRef" class="ledger-table nexus-card space-y-4 rounded-2xl p-5">
+  <section ref="sectionRef" class="ledger-table nexus-card audit-table" :aria-busy="auditQuery.isFetching.value">
     <!-- 顶部筛选栏（加宽搜索框确保占位提示完整可见） -->
-    <div class="table-tools flex flex-wrap items-center justify-between gap-3">
-      <div class="flex w-full flex-wrap items-center gap-2 text-xs sm:w-auto">
-        <div class="relative w-full sm:w-auto sm:min-w-[280px]">
+    <div class="table-tools" role="group" aria-label="审计日志筛选">
+      <div class="table-filters">
+        <div class="audit-search">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
           <input
             v-model="actionFilter"
@@ -197,21 +198,21 @@ function buildCopyAudit(row: AuditLogOut): string {
         <button
           v-if="hasActiveFilter"
           type="button"
-          class="text-xs font-medium text-sky-600 hover:underline dark:text-sky-400"
+          class="table-reset"
           @click="resetFilters"
         >
-          重置筛选
+          <RotateCcw aria-hidden="true" />重置筛选
         </button>
       </div>
 
-      <div class="flex items-center gap-2 text-xs text-nexus-muted">
+      <div class="table-reload">
         <span class="font-mono tabular-nums">共 {{ total }} 条审计</span>
         <button
           type="button"
           class="nexus-btn-secondary px-2.5 py-1.5"
           @click="auditQuery.refetch()"
         >
-          <RefreshCw class="h-3.5 w-3.5" :class="auditQuery.isFetching.value ? 'animate-spin' : ''" />
+          <RefreshCw class="h-3.5 w-3.5" :class="auditQuery.isFetching.value ? 'motion-safe:animate-spin' : ''" />
           刷新
         </button>
       </div>
@@ -223,13 +224,16 @@ function buildCopyAudit(row: AuditLogOut): string {
       :retrying="auditQuery.isFetching.value"
       @retry="auditQuery.refetch()"
     />
+    <div v-else-if="auditQuery.isLoading.value && !items.length" role="status" class="loading-rows" aria-label="正在读取审计记录">
+      <div v-for="n in 3" :key="n" class="nexus-skeleton h-11 w-full" />
+    </div>
     <EmptyState
       v-else-if="!auditQuery.isLoading.value && items.length === 0"
       :title="hasActiveFilter ? '当前筛选下暂无匹配审计日志' : '所选窗口内暂无系统审计日志'"
       :description="
         hasActiveFilter
-          ? '可点击下方一键重置动作与状态筛选，查看全部关键操作留痕。'
-          : '登录鉴权、配置变更、密钥签发与备份恢复等关键治理动作均会自动留痕。'
+          ? '重置动作与状态筛选后可查看全部操作记录。'
+          : '登录、配置变更、密钥签发与备份恢复等操作会在这里记录。'
       "
       :illustration="hasActiveFilter ? 'search' : 'shield'"
       :primary-label="hasActiveFilter ? '一键重置筛选' : undefined"
@@ -238,24 +242,23 @@ function buildCopyAudit(row: AuditLogOut): string {
     />
 
     <template v-else>
-      <!-- 手机端零横滚审计日志卡片列表（<768px） -->
+      <!-- 窄屏显示可展开的明细卡片 -->
       <div
-        class="space-y-2.5 transition-opacity duration-150 md:hidden"
+        class="mobile-entries transition-opacity duration-150"
         :class="auditQuery.isPlaceholderData.value ? 'opacity-65' : 'opacity-100'"
       >
         <div
           v-for="row in items"
           :key="row.id"
-          class="mobile-entry rounded-xl border border-nexus-border bg-nexus-elevated/35 p-3.5 text-xs transition-colors"
-          :class="expandedRowId === row.id ? 'border-sky-500/45 bg-sky-500/5' : ''"
+          class="mobile-entry"
         >
           <button
             type="button"
-            class="w-full text-left"
+            class="entry-toggle"
             :aria-expanded="expandedRowId === row.id"
             @click="toggleExpand(row.id)"
           >
-            <div class="flex items-start justify-between gap-2">
+            <div class="entry-heading">
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
                   <span class="font-semibold text-nexus-text">{{ resolveActionLabel(row.action) }}</span>
@@ -265,7 +268,7 @@ function buildCopyAudit(row: AuditLogOut): string {
                     size="xs"
                   />
                 </div>
-                <div class="mt-0.5 font-mono text-[10px] text-sky-600/85 dark:text-sky-400/85">{{ row.action }}</div>
+                <div class="action-key">{{ row.action }}</div>
               </div>
               <ChevronDown
                 class="mt-0.5 h-4 w-4 shrink-0 text-nexus-muted transition-transform duration-150"
@@ -273,18 +276,18 @@ function buildCopyAudit(row: AuditLogOut): string {
               />
             </div>
 
-            <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-nexus-muted">
-              <span class="truncate">主体：{{ row.actor || "系统" }}</span>
-              <span class="shrink-0 font-mono num-tabular">{{ formatRecordTime(row.created_at) }}</span>
+            <div class="entry-meta">
+              <span class="entry-description">主体：{{ row.actor || "系统" }}</span>
+              <span class="entry-time num-tabular">{{ formatRecordTime(row.created_at) }}</span>
             </div>
-            <p class="mt-1 line-clamp-2 break-words text-[11px] text-nexus-secondary">
+            <p class="audit-description">
               {{ row.detail || row.resource || "点击展开查看详情" }}
             </p>
           </button>
 
           <div
             v-if="expandedRowId === row.id"
-            class="mt-2.5 space-y-2 border-t border-nexus-border/70 pt-2.5"
+            class="entry-expanded"
           >
             <div v-if="row.resource" class="break-all font-mono text-[10px] text-nexus-muted">
               资源：{{ row.resource }}
@@ -299,9 +302,9 @@ function buildCopyAudit(row: AuditLogOut): string {
         </div>
       </div>
 
-      <!-- 平板及桌面端七列高清表格（≥768px） -->
+      <!-- 宽屏保留按列对齐的明细表 -->
       <div
-        class="hidden overflow-x-auto rounded-xl border border-nexus-border transition-opacity duration-150 md:block"
+        class="table-wrap transition-opacity duration-150"
         :class="auditQuery.isPlaceholderData.value ? 'opacity-65' : 'opacity-100'"
       >
       <table aria-label="系统操作审计" class="w-full min-w-[760px] border-collapse text-left text-xs">
@@ -341,7 +344,7 @@ function buildCopyAudit(row: AuditLogOut): string {
               </td>
               <td class="whitespace-nowrap px-3 py-2.5">
                 <div class="font-medium text-nexus-text">{{ resolveActionLabel(row.action) }}</div>
-                <div class="font-mono text-[10px] text-sky-600/85 dark:text-sky-400/85">{{ row.action }}</div>
+                <div class="action-key">{{ row.action }}</div>
               </td>
               <td class="max-w-[200px] truncate px-3 py-2.5 font-mono text-[11px] text-nexus-muted" :title="row.resource">
                 {{ row.resource || "--" }}
@@ -384,7 +387,7 @@ function buildCopyAudit(row: AuditLogOut): string {
     </template>
 
     <!-- 分页器（支持 15/30/50 每页条数切换、首末页与直达跳页） -->
-    <div v-if="total > 15" class="flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-nexus-border pt-3 text-xs text-nexus-muted">
+    <div v-if="total > 15" class="table-pager">
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-mono tabular-nums">第 {{ page }} / {{ totalPages }} 页（共 {{ total }} 条）</span>
         <select
@@ -397,11 +400,11 @@ function buildCopyAudit(row: AuditLogOut): string {
           <option :value="50">50 条/页</option>
         </select>
       </div>
-      <div v-if="totalPages > 1" class="flex flex-wrap items-center gap-1.5">
+      <div v-if="totalPages > 1" class="page-buttons">
         <button
           type="button"
           :disabled="page <= 1"
-          class="min-h-[34px] rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0 sm:px-2"
+          class="page-button"
           @click="goPage(1)"
         >
           首页
@@ -409,7 +412,7 @@ function buildCopyAudit(row: AuditLogOut): string {
         <button
           type="button"
           :disabled="page <= 1"
-          class="inline-flex min-h-[34px] items-center gap-0.5 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0 sm:px-2"
+          class="page-button"
           @click="goPage(page - 1)"
         >
           <ChevronLeft class="h-3.5 w-3.5" />
@@ -427,7 +430,7 @@ function buildCopyAudit(row: AuditLogOut): string {
           />
           <button
             type="submit"
-            class="min-h-[34px] rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated sm:min-h-0 sm:px-2"
+            class="page-button"
           >
             跳转
           </button>
@@ -435,7 +438,7 @@ function buildCopyAudit(row: AuditLogOut): string {
         <button
           type="button"
           :disabled="page >= totalPages"
-          class="inline-flex min-h-[34px] items-center gap-0.5 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0 sm:px-2"
+          class="page-button"
           @click="goPage(page + 1)"
         >
           下一页
@@ -444,7 +447,7 @@ function buildCopyAudit(row: AuditLogOut): string {
         <button
           type="button"
           :disabled="page >= totalPages"
-          class="rounded-lg border border-nexus-border bg-nexus-surface px-2 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45"
+          class="page-button"
           @click="goPage(totalPages)"
         >
           末页

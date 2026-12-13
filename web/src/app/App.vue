@@ -90,11 +90,14 @@ function handleToastAction(item: ToastMessage) {
       >
         <Cpu class="h-6 w-6 animate-pulse" />
       </div>
-      <p class="text-xs tracking-wide">正在连接{{ ui.siteTitle }}并核验会话态...</p>
+      <p role="status" class="text-sm tracking-wide">正在连接{{ ui.siteTitle }}并验证登录状态…</p>
     </div>
 
     <div v-else-if="auth.statusError" class="flex min-h-[100dvh] items-center justify-center p-4">
-      <section class="nexus-glass w-full max-w-md p-6" role="alert">
+      <section class="nexus-glass w-full max-w-md p-6 [overflow-wrap:anywhere]" role="alert">
+        <span class="mb-4 grid size-11 place-items-center rounded-xl bg-rose-500/10 text-rose-700 dark:text-rose-300">
+          <AlertCircle aria-hidden="true" class="size-6" />
+        </span>
         <h1 class="text-lg font-semibold">无法连接{{ ui.siteTitle }}</h1>
         <p class="mt-2 text-sm text-nexus-muted">{{ auth.statusError }}</p>
         <button type="button" class="nexus-btn-primary mt-5" @click="reconnect">重新连接</button>
@@ -115,6 +118,7 @@ function handleToastAction(item: ToastMessage) {
         <div
           v-for="item in visibleToasts"
           :key="item.id"
+          :data-feedback="item.type"
           class="pointer-events-auto relative flex items-start justify-between gap-2.5 overflow-hidden rounded-2xl border border-nexus-border-strong bg-nexus-surface/95 py-3.5 pl-4 pr-3 shadow-glass backdrop-blur-xl"
         >
           <span
@@ -137,10 +141,10 @@ function handleToastAction(item: ToastMessage) {
             />
             <Info v-else class="mt-0.5 h-4 w-4 shrink-0 text-sky-500" />
             <div class="min-w-0">
-              <div class="text-sm font-semibold leading-snug text-nexus-text">{{ item.title }}</div>
+              <div class="text-sm font-semibold leading-snug text-nexus-text [overflow-wrap:anywhere]">{{ item.title }}</div>
               <div
                 v-if="item.detail"
-                class="mt-1 break-words text-[11px] leading-relaxed text-nexus-muted"
+                class="mt-1 text-xs leading-relaxed text-nexus-secondary [overflow-wrap:anywhere]"
               >
                 {{ item.detail }}
               </div>
@@ -168,3 +172,24 @@ function handleToastAction(item: ToastMessage) {
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+[data-feedback] {
+  --ink: 36 94 215;
+  border-color: rgb(var(--ink) / .24);
+  background-image: linear-gradient(108deg, rgb(var(--ink) / .065), transparent 70%);
+  box-shadow: 0 14px 36px -12px rgb(10 33 86 / .22), 0 2px 6px rgb(9 33 79 / .06);
+}
+[data-feedback="success"] { --ink: 8 151 116; }
+[data-feedback="error"] { --ink: 225 46 87; }
+[data-feedback] > div > svg {
+  padding: .25rem;
+  width: 1.5rem;
+  height: 1.5rem;
+  margin-top: 0;
+  border-radius: .5rem;
+  background: rgb(var(--ink) / .085);
+}
+[data-feedback] > div > div { padding-top: .125rem; }
+[data-feedback] > button { margin-inline-end: -.125rem; }
+</style>

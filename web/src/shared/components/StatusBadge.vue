@@ -70,7 +70,7 @@ const dotClass = computed(() => DOT_CLASS_MAP[props.tone]);
 
 <template>
   <span
-    class="inline-flex max-w-full shrink-0 items-center whitespace-nowrap rounded-full border font-medium leading-tight transition-colors"
+    class="status-badge inline-flex max-w-full shrink-0 items-center whitespace-nowrap rounded-full border font-medium leading-tight transition-colors"
     :class="badgeClass"
   >
     <span v-if="dot" class="relative flex h-1.5 w-1.5 shrink-0">
@@ -85,3 +85,13 @@ const dotClass = computed(() => DOT_CLASS_MAP[props.tone]);
     <slot>{{ label }}</slot>
   </span>
 </template>
+
+<style scoped>
+.status-badge {
+  font-variant-numeric: tabular-nums;
+  border-radius: .525rem;
+  font-weight: 550;
+  box-shadow: inset 0 1px 0 var(--nexus-card-highlight);
+}
+.status-badge > span.relative { margin-inline-end: .1rem; }
+</style>

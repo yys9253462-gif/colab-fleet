@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 统一网关试验场历史归档列表（支持百条级模态筛选、关键词检索、星标置顶持久化、每页 10 条分页与一键复用复测）
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { ChevronLeft, ChevronRight, RotateCcw, Search, Star, Trash2, X } from "lucide-vue-next";
+import { ChevronLeft, ChevronRight, History, RotateCcw, Search, Star, Trash2, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { formatShortTime } from "@/shared/utils/format";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
@@ -199,25 +199,19 @@ function resetFilters(): void {
 </script>
 
 <template>
-  <section class="nexus-card min-w-0 space-y-3 p-4 text-xs">
-    <div class="flex flex-wrap items-center justify-between gap-2">
+  <section class="playground-history nexus-card">
+    <div class="archive-bar">
       <div class="flex flex-wrap items-center gap-2">
-        <h3 class="text-sm font-semibold text-nexus-text">试验场归档记录<span v-if="hasHistory">（{{ tasks.length }}）</span></h3>
+        <h3 class="archive-heading"><span class="history-mark"><History aria-hidden="true" /></span>试验场归档记录<span v-if="hasHistory">（{{ tasks.length }}）</span></h3>
         <span v-if="tasks.length" class="text-xs text-nexus-muted">可按类型和关键词检索，收藏或复用历史记录。</span>
       </div>
-      <div v-if="tasks.length > 0" class="flex flex-wrap items-center gap-1.5">
-        <div class="inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-nexus-border bg-nexus-elevated p-0.5">
+      <div v-if="tasks.length > 0" class="history-tools">
+        <div class="history-filters" role="group" aria-label="按类型筛选归档">
           <button
             v-for="m in MODALITY_FILTERS"
             :key="m.key"
             type="button"
             :aria-pressed="modalityFilter === m.key"
-            class="min-h-11 whitespace-nowrap rounded-md px-2 font-medium sm:min-h-8"
-            :class="
-              modalityFilter === m.key
-                ? 'bg-nexus-surface text-nexus-accent shadow-sm'
-                : 'text-nexus-muted hover:text-nexus-text'
-            "
             @click="modalityFilter = m.key"
           >
             {{ m.label }}
@@ -237,7 +231,7 @@ function resetFilters(): void {
           <Star class="h-3 w-3" :class="onlyStarred ? 'fill-amber-400 text-amber-500' : ''" />
           收藏
         </button>
-        <div class="relative min-w-[160px] flex-1 sm:w-44 sm:flex-none">
+        <div class="history-search">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
           <input
             v-model="searchKeyword"
@@ -265,8 +259,8 @@ function resetFilters(): void {
       :retrying="loading"
       @retry="emit('retry')"
     />
-    <p v-if="loading && !hasHistory && !error" class="py-6 text-center text-nexus-muted">正在读取归档记录…</p>
-    <div v-else-if="hasHistory && tasks.length === 0 && !error" class="py-6 text-center text-nexus-muted">
+    <p v-if="loading && !hasHistory && !error" class="archive-empty">正在读取归档记录…</p>
+    <div v-else-if="hasHistory && tasks.length === 0 && !error" class="archive-empty">
       暂无试验场归档记录，完成对话、生成或转写后，可在这里查看和复用。
     </div>
     <div v-else-if="tasks.length > 0 && filteredTasks.length === 0" class="space-y-2 py-6 text-center text-nexus-muted">
@@ -276,24 +270,24 @@ function resetFilters(): void {
       </button>
     </div>
     <template v-else-if="pagedTasks.length">
-      <div class="divide-y divide-nexus-border">
+      <div class="history-list">
         <div
           v-for="task in pagedTasks"
           :key="task.id"
-          class="flex items-start justify-between gap-3 py-2.5"
+          class="history-item" :class="{ pinned: starredSet.has(task.id) }"
         >
           <div class="min-w-0 space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <StatusBadge :tone="toneOfTaskType(task)" :label="labelOfTaskType(task)" size="xs" />
-              <span class="truncate font-mono font-medium text-nexus-text">{{ task.model }}</span>
+              <span class="history-model">{{ task.model }}</span>
               <span class="text-[11px] text-nexus-muted">{{ formatShortTime(task.created_at) }}</span>
             </div>
             <p class="line-clamp-1 text-nexus-muted">提示词：{{ task.prompt }}</p>
-            <p v-if="task.output_text" class="line-clamp-1 text-[11px] text-nexus-text">
+            <p v-if="task.output_text" class="line-clamp-1 text-nexus-text">
               结果：{{ task.output_text }}
             </p>
           </div>
-          <div class="flex shrink-0 items-center gap-1">
+          <div class="history-actions">
             <button
               type="button"
               :title="starredSet.has(task.id) ? '取消收藏' : '星标收藏置顶'"
@@ -370,3 +364,104 @@ function resetFilters(): void {
     />
   </section>
 </template>
+
+<style scoped>
+.playground-history {
+  container: archive / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: .875rem;
+  min-width: 0;
+  padding: var(--studio-pad);
+  font-size: var(--studio-small);
+  overflow-wrap: anywhere;
+}
+.archive-bar, .history-tools, .history-filters, .archive-heading, .history-item, .history-actions {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.archive-bar, .history-item { justify-content: space-between; }
+.archive-heading { font-weight: 650; font-size: calc(1rem * var(--nexus-font-scale)); gap: .375rem; }
+.history-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  background: var(--nexus-accent-soft);
+  color: var(--nexus-accent);
+}
+.history-mark svg { width: 1.125rem; height: 1.125rem; }
+.history-tools { gap: .5rem; }
+.history-filters { gap: .125rem; }
+.history-filters button, .history-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.25rem;
+  border-radius: var(--nexus-control-radius);
+}
+.history-filters button {
+  min-width: 0;
+  padding: .25rem .625rem;
+  color: var(--nexus-secondary);
+  font-weight: 550;
+}
+.history-filters button:hover { background: var(--nexus-elevated); }
+.history-filters button[aria-pressed="true"] { background: var(--nexus-accent-soft); color: var(--nexus-accent); font-weight: 650; }
+.history-search { position: relative; flex: 1 1 13rem; min-width: 0; }
+.history-search input { padding-inline: 2rem 1.75rem; background: var(--nexus-bg); }
+.history-search input:focus { background: var(--nexus-surface); }
+.history-list { display: grid; gap: .625rem; grid-template-columns: minmax(0,1fr); }
+.history-item {
+  padding: .8125rem;
+  border-radius: .75rem;
+  border: 1px solid var(--nexus-border);
+  background: linear-gradient(115deg, rgb(var(--nexus-accent-rgb) / .035), transparent 65%);
+  line-height: 1.65;
+}
+.history-item.pinned {
+  border-color: rgb(245 158 11 / .38);
+  background: linear-gradient(115deg, rgb(245 158 11 / .07), transparent 68%);
+}
+.history-item > div:first-child { flex: 1 1 13rem; }
+.history-model { font-size: var(--studio-label); font-weight: 650; color: var(--nexus-text); }
+.history-actions { gap: .25rem; margin-left: auto; }
+.history-actions button { min-width: 2.25rem; }
+.history-actions button:nth-child(2) {
+  color: var(--nexus-accent);
+  background: var(--nexus-accent-soft);
+  border-color: transparent;
+  font-size: var(--studio-small);
+  padding-inline: .625rem;
+  font-weight: 600;
+}
+.archive-empty {
+  color: var(--nexus-muted);
+  background: var(--nexus-bg);
+  border-radius: .75rem;
+  padding: 1rem;
+  text-align: center;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+@container archive (max-width: 44rem) {
+  .history-tools, .history-filters { width: 100%; }
+  .history-filters button { flex: 1 1 auto; padding-inline: .25rem; }
+  .history-search { flex: 1 1 9rem; }
+}
+@container archive (max-width: 27rem) {
+  .history-item > div:first-child { flex-basis: 100%; }
+  .history-item p { -webkit-line-clamp: 2; }
+  .history-actions { flex-wrap: nowrap; width: 100%; padding-top: .5rem; border-top: 1px solid var(--nexus-border); }
+  .history-actions button:nth-child(2) { flex: 1; }
+  .history-filters button { flex: 1 1 4rem; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .history-actions button, .history-filters button { min-height: 2.75rem; min-width: 2.75rem; }
+}
+</style>

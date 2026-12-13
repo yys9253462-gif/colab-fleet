@@ -30,6 +30,7 @@ import CopyButton from "@/shared/components/CopyButton.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import SnippetLibraryPanel, { type SnippetItem } from "./SnippetLibraryPanel.vue";
 import HighlightedCodeBlock from "../playground/HighlightedCodeBlock.vue";
+import WorkbenchNodeSummary from "./WorkbenchNodeSummary.vue";
 import {
   formatSshEndpoint,
   isSshNode,
@@ -471,22 +472,18 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="workbench min-w-0 space-y-4">
+  <div class="workbench">
     <!-- 顶栏：节点切换 + 三合一页签切换（脚本执行 / 远程文件 / 交互终端） -->
-    <section
-      class="workspace-tools nexus-card flex min-w-0 flex-wrap items-center justify-between gap-3 p-3.5 sm:px-4"
-    >
-      <div class="node-picker flex min-w-0 flex-wrap items-center gap-2">
-        <div
-          class="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-nexus-accent-soft text-nexus-accent"
-        >
-          <Cpu class="h-4 w-4" />
+    <section class="workspace-tools nexus-card" aria-label="工作台目标与工具">
+      <div class="node-picker">
+        <div class="target-heading">
+          <span class="target-mark"><Cpu aria-hidden="true" /></span>
+          <h2>目标节点</h2>
+          <StatusBadge :label="`在线 ${activeNodes.length} 台`" :tone="activeNodes.length ? 'success' : 'neutral'" size="xs" dot />
         </div>
-        <span class="shrink-0 text-sm font-semibold text-nexus-text">目标节点</span>
-        <StatusBadge :label="`在线 ${activeNodes.length} 台`" tone="success" size="xs" dot />
         <span
           v-if="selectedNode"
-          class="hidden shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold sm:inline-flex"
+          class="target-source inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 font-semibold"
           :class="nodeSourceBadgeClass(selectedNode)"
           :title="isSshNode(selectedNode) ? formatSshEndpoint(selectedNode, ui.privacyMask) || '自有直连主机' : '云端算力节点'"
         >
@@ -498,7 +495,7 @@ onBeforeUnmount(() => {
           v-model="selectedNodeId"
           aria-label="选择目标算力节点"
           :title="selectedNode ? formatNodeDisplay(selectedNode) : undefined"
-          class="nexus-select min-w-0 flex-1 truncate"
+          class="nexus-select min-w-0 truncate"
         >
           <option v-if="selectedNodeId && !selectedNode" :value="selectedNodeId" disabled>原节点不可用，请重新选择</option>
           <option v-for="node in nodes" :key="node.id" :value="node.id">
@@ -509,7 +506,8 @@ onBeforeUnmount(() => {
         </select>
         <button
           type="button"
-          class="nexus-btn-secondary min-h-[36px] shrink-0 px-2.5 py-2 sm:min-h-0"
+          class="nexus-btn-secondary"
+          :aria-busy="nodesQuery.isFetching.value"
           @click="nodesQuery.refetch()"
         >
           <RefreshCw class="h-3.5 w-3.5" :class="nodesQuery.isFetching.value ? 'animate-spin text-sky-500' : ''" />
@@ -517,7 +515,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div role="group" aria-label="工作台工具" class="work-tabs grid min-w-0 grid-cols-[1fr_1.22fr_1fr] gap-1 rounded-xl border border-nexus-border bg-nexus-elevated/75 p-1 text-xs">
+      <div role="group" aria-label="工作台工具" class="work-tabs">
         <button
           type="button"
           class="inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-[9px] px-0.5 font-medium transition sm:min-h-9 sm:px-3"
@@ -546,6 +544,7 @@ onBeforeUnmount(() => {
           <Terminal class="h-3.5 w-3.5" />交互式终端
         </button>
       </div>
+      <WorkbenchNodeSummary v-if="selectedNode" :node="selectedNode" />
     </section>
 
     <p
@@ -565,6 +564,7 @@ onBeforeUnmount(() => {
     />
     <EmptyState
       v-else-if="!nodesQuery.isLoading.value && nodes.length === 0"
+      class="workspace-empty"
       title="当前显卡池尚无可用节点"
       description="先前往「多区域抢卡」获取云端显卡，或在「显卡池」纳管一台自有显卡主机后即可使用远端工作台。"
       illustration="nodes"
@@ -575,13 +575,13 @@ onBeforeUnmount(() => {
     />
 
     <!-- 主工作区：左侧执行/文件/终端 + 右侧命令书签库 -->
-    <div v-else class="workspace-body grid min-w-0 grid-cols-1 items-start gap-4">
-      <div class="min-w-0 space-y-4">
+    <div v-else class="workspace-body">
+      <div class="workspace-main">
         <!-- 模式一：命令与脚本一键执行 + 内置 6 格高频运维模板 + 历史回看（v-show 切换保活） -->
-        <div v-show="activeTab === 'exec'" class="space-y-4">
-          <section class="script-panel nexus-card min-w-0 space-y-3.5 p-3.5 sm:p-5">
-            <div class="editor-tools flex flex-wrap items-center justify-between gap-3">
-              <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5 text-xs">
+        <div v-show="activeTab === 'exec'" class="execution">
+          <section class="script-panel nexus-card" aria-label="脚本执行与回执">
+            <div class="editor-tools">
+              <div class="language-picker" role="group" aria-label="脚本语言">
                 <button
                   v-for="lang in (['bash', 'python'] as const)"
                   :key="lang"
@@ -599,7 +599,7 @@ onBeforeUnmount(() => {
                 </button>
               </div>
 
-              <div class="flex flex-wrap items-center gap-2 text-xs">
+              <div class="execution-actions">
                 <label class="inline-flex items-center gap-1.5 text-nexus-muted" title="单次执行最长支持 600 秒">
                   <Clock class="h-3.5 w-3.5" />
                   超时（5~600 秒）
@@ -634,7 +634,7 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- 小白高频只读诊断快捷胶囊 -->
-            <div class="quick-commands flex flex-wrap items-center gap-2 text-xs">
+            <div class="quick-commands" role="group" aria-label="一键诊断">
               <span class="text-nexus-muted">一键诊断</span>
               <button
                 v-for="item in QUICK_DIAGNOSTICS"
@@ -653,7 +653,7 @@ onBeforeUnmount(() => {
 
             <!-- 编辑区始终显示目标节点，切换主题时保持终端对比度。 -->
             <div class="script-editor overflow-hidden rounded-xl border border-slate-800 bg-[#0e1b31] shadow-sm">
-              <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#172943] px-3.5 py-2.5 text-[11px] text-slate-300">
+              <div class="script-bar">
                 <div class="flex items-center gap-2">
                   <Terminal aria-hidden="true" class="size-4 shrink-0" :class="canExecute ? 'text-emerald-300' : 'text-slate-400'" />
                   <span class="break-all font-mono text-slate-200">
@@ -690,10 +690,13 @@ onBeforeUnmount(() => {
               v-if="latestRecord"
               ref="outputSectionRef"
               class="script-receipt space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/45 p-3.5"
+              role="region"
+              aria-label="最近执行结果"
               :class="latestRecord.exit_code === 0 ? 'border-l-emerald-500' : 'border-l-rose-500'"
             >
               <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div class="flex flex-wrap items-center gap-2">
+                  <span class="receipt-title">执行结果</span>
                   <StatusBadge
                     :tone="latestRecord.exit_code === 0 ? 'success' : 'danger'"
                     :label="`退出码 ${latestRecord.exit_code}`"
@@ -744,20 +747,20 @@ onBeforeUnmount(() => {
           </section>
 
           <!-- 内置 6 格高频运维诊断模板卡片 -->
-          <section class="nexus-card space-y-4 p-4 text-xs sm:p-5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
+          <section class="nexus-card template-panel">
+            <div class="workbench-heading">
               <div class="flex items-center gap-2">
-                <Sparkles class="h-4 w-4 text-sky-500" />
+                <span class="work-mark"><Sparkles aria-hidden="true" /></span>
                 <h3 class="text-base font-semibold text-nexus-text">内置高频运维诊断模板</h3>
               </div>
               <span class="text-[11px] text-nexus-muted">可先填入编辑器或直接运行，自动使用建议超时</span>
             </div>
-            <!-- 双列舒展布局，彻底消除 1440×900 下模板标题被右侧徽章挤断省略号 -->
-            <div class="ops-templates grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div class="ops-templates">
               <div
                 v-for="tpl in opsTemplates"
                 :key="tpl.id"
-                class="flex flex-col justify-between gap-2.5 rounded-xl border border-nexus-border bg-nexus-bg/65 p-3.5 transition hover:border-blue-500/40"
+                :data-category="tpl.category"
+                class="ops-card"
               >
                 <div class="space-y-1.5">
                   <div class="flex flex-wrap items-center justify-between gap-1.5">
@@ -778,7 +781,7 @@ onBeforeUnmount(() => {
                     {{ tpl.description }}
                   </p>
                 </div>
-                <div class="flex flex-wrap items-center justify-end gap-2 border-t border-nexus-border pt-2">
+                <div class="template-actions">
                   <button
                     type="button"
                     class="rounded-md border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text hover:border-sky-500/40"
@@ -801,19 +804,20 @@ onBeforeUnmount(() => {
           </section>
 
           <!-- 最近执行历史表 -->
-          <section class="nexus-card p-4">
-            <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <section class="nexus-card history-panel">
+            <div class="workbench-heading">
               <div class="flex flex-wrap items-center gap-2">
-                <History class="h-4 w-4 text-indigo-500" />
+                <span class="work-mark history-mark"><History aria-hidden="true" /></span>
                 <h3 class="text-sm font-semibold text-nexus-text">最近执行历史</h3>
                 <span v-if="historyQuery.data.value" class="rounded-full bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] text-nexus-muted">
                   {{ historyItems.length }}
                 </span>
-                <div v-if="historyItems.length > 0" class="inline-flex rounded-lg border border-nexus-border bg-nexus-elevated p-0.5 text-[10px]">
+                <div v-if="historyItems.length > 0" class="history-filter" role="group" aria-label="筛选执行历史">
                   <button
                     type="button"
                     class="rounded px-2 py-0.5 font-medium transition"
                     :class="!historyOnlyFailed ? 'bg-nexus-surface text-sky-600 dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+                    :aria-pressed="!historyOnlyFailed"
                     @click="historyOnlyFailed = false"
                   >
                     全部
@@ -822,6 +826,7 @@ onBeforeUnmount(() => {
                     type="button"
                     class="rounded px-2 py-0.5 font-medium transition"
                     :class="historyOnlyFailed ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400' : 'text-nexus-muted hover:text-nexus-text'"
+                    :aria-pressed="historyOnlyFailed"
                     @click="historyOnlyFailed = true"
                   >
                     仅失败（{{ failedHistoryCount }}）
@@ -830,9 +835,10 @@ onBeforeUnmount(() => {
               </div>
               <button
                 type="button"
-                class="text-xs text-sky-600 hover:underline dark:text-sky-400"
+                class="refresh-history"
                 @click="historyQuery.refetch()"
               >
+                <RefreshCw aria-hidden="true" :class="{ 'motion-safe:animate-spin': historyQuery.isFetching.value }" />
                 刷新记录
               </button>
             </div>
@@ -844,19 +850,20 @@ onBeforeUnmount(() => {
               :retrying="historyQuery.isFetching.value"
               @retry="historyQuery.refetch()"
             />
-            <div v-if="historyQuery.data.value && !historyQuery.isError.value && filteredHistoryItems.length === 0" class="py-6 text-center text-xs text-nexus-muted">
+            <div v-if="historyQuery.data.value && !historyQuery.isError.value && filteredHistoryItems.length === 0" class="history-empty">
               {{
                 historyOnlyFailed
                   ? "当前节点暂无非零退出码的失败执行记录。"
                   : "当前节点尚无历史执行记录，点击上方「运行」即可留存审计轨迹。"
               }}
             </div>
-            <div v-if="filteredHistoryItems.length" class="divide-y divide-nexus-border">
+            <div v-if="filteredHistoryItems.length" class="history-list">
               <button
                 v-for="rec in visibleHistoryItems"
                 :key="rec.id"
                 type="button"
-                class="flex w-full items-center justify-between gap-3 py-2.5 text-left transition hover:bg-nexus-elevated/50"
+                class="history-entry"
+                :aria-current="latestRecord?.id === rec.id ? 'true' : undefined"
                 @click="selectHistoryRecord(rec)"
               >
                 <div class="min-w-0 flex-1">
@@ -923,69 +930,4 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style scoped>
-.workbench {
-  --console-bg: #0d1b30;
-  --console-bar: #172941;
-}
-.workspace-tools { container-type: inline-size; }
-.node-picker { flex: 1 1 32rem; }
-.work-tabs { flex: 0 1 calc(22rem * var(--nexus-font-scale)); }
-.work-tabs button { padding-inline: 4px; font-size: calc(.8125rem * var(--nexus-font-scale)); }
-.work-tabs button[aria-pressed="true"] {
-  font-weight: 600;
-  color: white;
-  background: var(--nexus-primary);
-  box-shadow: var(--nexus-shadow-glow);
-}
-@container (max-width: 56rem) {
-  .node-picker, .work-tabs { flex-basis: 100%; }
-}
-@media (min-width: 1280px) {
-  .workspace-body { grid-template-columns: minmax(0, 1fr) clamp(315px, 25vw, 420px); }
-}
-.editor-tools > div:first-child { padding: 3px; gap: 2px; }
-.editor-tools button { min-height: var(--nexus-control-size); }
-.editor-tools button[aria-pressed="true"] { color: var(--nexus-accent); font-weight: 600; }
-.quick-commands button { border: 1px solid var(--nexus-border); }
-.quick-commands button:hover { border-color: rgb(var(--nexus-accent-rgb) / .35); }
-.script-editor {
-  background: var(--console-bg);
-  border-color: var(--console-bar);
-}
-.script-editor > div { background: var(--console-bar); }
-.script-editor > div > div:first-child { min-width: 0; flex: 1; }
-.script-editor > div > div:last-child { flex: none; }
-.script-editor button { min-height: 30px; padding-inline: .625rem; }
-.script-editor:focus-within { box-shadow: 0 0 0 3px var(--nexus-glow-primary); }
-.script-editor textarea {
-  line-height: 1.75;
-  tab-size: 4;
-  caret-color: #72e1c4;
-}
-.script-receipt { border-left-width: 3px; }
-.ops-templates > div { background: rgb(var(--nexus-elevated-rgb) / .44); }
-.ops-templates p { font-size: calc(.8125rem * var(--nexus-font-scale)); line-height: 1.58; }
-.ops-templates button { min-height: var(--nexus-control-size); }
-@media (max-width: 639px), (pointer: coarse) {
-  .workbench button { min-height: 44px; }
-  .work-tabs button { flex-direction: column; gap: 4px; padding-block: 6px; }
-  .editor-tools > div, .editor-tools > div > button { flex-grow: 1; justify-content: center; }
-}
-@media (max-width: 639px) {
-  .node-picker select { order: 1; flex: 1 0 100%; }
-  .node-picker button { margin-inline-start: auto; }
-  .work-tabs button { font-size: calc(.75rem * var(--nexus-font-scale)); text-wrap: balance; }
-  .editor-tools > div:last-child label { width: 100%; gap: 8px; }
-  .editor-tools > div:last-child input { margin-inline-start: auto; min-height: 44px; }
-  .script-editor > div { padding: 6px 10px; }
-  .script-editor > div > div:first-child { gap: 5px; }
-  .script-editor button { padding-inline: 6px; }
-  .editor-tools > div:last-child button { width: 100%; }
-  .quick-commands { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .quick-commands > span { grid-column: 1 / -1; }
-  .quick-commands button { padding-inline: 4px; }
-  .script-editor textarea { font-size: max(16px, calc(.875rem * var(--nexus-font-scale))); }
-  .ops-templates button { flex: 1 1 auto; }
-}
-</style>
+<style scoped src="./workbenchPage.css"></style>

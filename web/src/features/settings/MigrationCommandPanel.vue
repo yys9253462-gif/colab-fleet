@@ -18,28 +18,26 @@ const activeMigrateCommand = computed(() => {
 </script>
 
 <template>
-  <section class="nexus-card space-y-4 p-5">
+  <section class="ops-panel migration-panel nexus-card space-y-4 p-5">
     <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-2">
-        <Database class="h-4 w-4 text-emerald-500" />
+        <span class="ops-symbol" aria-hidden="true"><Database /></span>
         <h3 class="text-sm font-semibold text-nexus-text">一代数据无损迁移指引</h3>
         <StatusBadge tone="success" label="只读原库 · 零覆盖一代" size="xs" />
       </div>
 
       <div class="flex flex-wrap items-center gap-2 text-xs">
-        <div class="inline-flex rounded-xl border border-nexus-border bg-nexus-elevated p-0.5 text-[11px]">
+        <div class="ops-options" role="group" aria-label="迁移系统">
           <button
             type="button"
-            class="rounded-lg px-2.5 py-1 font-medium transition"
-            :class="migrateOs === 'linux' ? 'bg-nexus-surface text-blue-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+            :aria-pressed="migrateOs === 'linux'"
             @click="migrateOs = 'linux'"
           >
             Linux 云主机
           </button>
           <button
             type="button"
-            class="rounded-lg px-2.5 py-1 font-medium transition"
-            :class="migrateOs === 'windows' ? 'bg-nexus-surface text-blue-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+            :aria-pressed="migrateOs === 'windows'"
             @click="migrateOs = 'windows'"
           >
             Windows 终端
@@ -56,7 +54,7 @@ const activeMigrateCommand = computed(() => {
       二代单文件内核内置一键迁移命令 <code class="font-mono">migrate-v1</code>，以只读方式读取一代数据目录（将命令中的路径替换为实际的一代 <code class="font-mono">data</code> 目录，内含 <code class="font-mono">nexus.db</code> 与加密密钥目录），自动重加密迁移并保护二代 54 款内置模型。推荐先勾选空跑预检核对条数，确认无误后再取消勾选执行正式写入。
     </p>
 
-    <div class="overflow-hidden rounded-xl border border-slate-300/90 bg-slate-900 shadow-card ring-1 ring-slate-900/5 dark:border-slate-800 dark:bg-slate-950 dark:ring-white/5">
+    <div class="ops-code" :class="{ writing: !migrateDryRun }">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/80 bg-slate-800/90 px-3.5 py-2 text-[11px] text-slate-200 dark:border-slate-800 dark:bg-slate-900/90">
         <span class="inline-flex items-center gap-1.5 font-mono">
           <Terminal class="h-3.5 w-3.5 text-emerald-400" />
@@ -71,7 +69,7 @@ const activeMigrateCommand = computed(() => {
           size="xs"
         />
       </div>
-      <pre class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed" :class="migrateDryRun ? 'text-emerald-200' : 'text-amber-200'">{{ activeMigrateCommand }}</pre>
+      <pre tabindex="0" aria-label="迁移命令" class="overflow-x-auto p-3.5 font-mono text-[11px] leading-relaxed" :class="migrateDryRun ? 'text-emerald-200' : 'text-amber-200'">{{ activeMigrateCommand }}</pre>
     </div>
   </section>
 </template>

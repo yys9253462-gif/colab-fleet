@@ -547,13 +547,13 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 </script>
 
 <template>
-  <div class="space-y-4">
-    <div class="nexus-card playground-controls min-w-0 rounded-2xl px-3 pb-3 text-xs sm:px-4">
-      <div class="toolbar-grid grid items-center">
+  <div class="playground-page" :data-mode="activeTab" :class="{ 'has-notices': ui.toasts.length > 0 }">
+    <div class="nexus-card playground-controls">
+      <div class="toolbar-grid">
         <div
           role="tablist"
           aria-label="试验场五模态切换"
-          class="modality-tabs flex min-w-0 items-center gap-1 overflow-x-auto py-2 sm:gap-1.5"
+          class="modality-tabs"
         >
           <button
             v-for="(tab, tabIdx) in MODALITY_TABS"
@@ -562,12 +562,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
             role="tab"
             :aria-selected="activeTab === tab.key"
             :tabindex="activeTab === tab.key ? 0 : -1"
-            class="inline-flex min-h-11 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-2 font-medium focus-visible:-outline-offset-2 sm:min-h-9 sm:gap-1.5 sm:px-3 sm:text-sm"
-            :class="
-              activeTab === tab.key
-                ? 'bg-nexus-accent-soft text-nexus-accent'
-                : 'text-nexus-secondary hover:bg-nexus-elevated hover:text-nexus-text'
-            "
+            :data-mode="tab.key"
             @click="switchTab(tab.key)"
             @keydown="handleModalityTabKeydown($event, tabIdx)"
           >
@@ -579,13 +574,13 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
             <span>{{ tab.label }}</span>
             <span
               v-if="countsByTab[tab.key] > 0"
-              class="nexus-display rounded-md bg-emerald-500/10 px-1 text-xs text-emerald-800 dark:text-emerald-300"
+              class="online-count nexus-display"
             >
               {{ countsByTab[tab.key] }}
             </span>
           </button>
         </div>
-        <div class="model-choice flex min-w-0 items-center gap-2 sm:gap-3">
+        <div class="model-choice">
           <span class="hidden shrink-0 font-medium text-nexus-secondary sm:inline">测试模型</span>
           <select
             v-if="onlineDeployments.length > 0 && !customModelMode"
@@ -624,7 +619,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         </div>
         <div
           v-if="hasKey"
-          class="inline-flex min-w-0 items-center gap-1.5 text-emerald-700 sm:justify-end dark:text-emerald-300"
+          class="key-status active"
           title="会话保活中：切页或刷新页面均自动保留，关闭标签页自动清除"
         >
           <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-500" />
@@ -641,7 +636,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 
         <div
           v-else
-          class="inline-flex items-center gap-1.5 sm:justify-end"
+          class="key-status"
         >
           <KeyRound class="hidden h-4 w-4 shrink-0 text-nexus-muted sm:block" />
           <span class="mr-1 hidden text-nexus-muted sm:inline">未填密钥</span>
@@ -665,7 +660,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
             {{ keyEditorOpen ? "收起" : "粘贴" }}
           </button>
         </div>
-        <div class="gateway-actions flex flex-wrap items-center justify-end gap-0.5 sm:gap-1.5">
+        <div class="gateway-actions">
           <button
             type="button"
             :disabled="pingMutation.isPending.value"
@@ -708,7 +703,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       <!-- 按需展开的单行密钥粘贴抽屉（默认零占高） -->
       <div
         v-if="keyEditorOpen"
-        class="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-nexus-elevated/70 px-2.5 py-1.5"
+        class="key-editor"
       >
         <span class="shrink-0 text-[11px] font-medium text-nexus-muted">统一网关密钥（仅本标签会话保留）：</span>
         <input
@@ -717,7 +712,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
           autocomplete="off"
           aria-label="统一网关接口密钥"
           placeholder="粘贴 sk-nexus-... 按回车收起"
-          class="nexus-input min-w-[200px] flex-1 bg-nexus-bg py-1 font-mono text-[11px]"
+          class="nexus-input min-w-0 bg-nexus-bg font-mono"
           @keydown.enter="confirmKeyInput($event)"
           @keydown.escape.stop="keyEditorOpen = false"
         />
@@ -741,7 +736,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
       <!-- 极简按需提示条（仅在空态/跨模态/刚测通时单行呈现，平时零占高） -->
       <div
         v-if="modalityMismatchDep"
-        class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-800 dark:text-amber-200"
+        class="notice-failure mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-800 dark:text-amber-200"
       >
         <span>
           模型「{{ modalityMismatchDep.model_name }}」属于「{{ TAB_LABEL_MAP[getDepTab(modalityMismatchDep)] }}」模态，在当前工坊调用将被隔离拦截。
@@ -757,7 +752,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 
       <div
         v-else-if="!depsQuery.isLoading.value && currentTabOnlineDeps.length === 0"
-        class="mt-2 flex flex-wrap items-center justify-between gap-x-2 rounded-lg bg-nexus-accent-soft px-2.5 text-nexus-secondary sm:py-1"
+        class="playground-notice"
       >
         <span class="inline-flex items-center gap-1.5">
           <Rocket class="h-3.5 w-3.5 shrink-0 text-sky-500" />
@@ -779,7 +774,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 
       <div
         v-if="pingResult"
-        class="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px]"
+        role="status" class="ping-result"
       >
         <div class="flex items-center gap-2">
           <StatusBadge :tone="pingResult.ok ? 'success' : 'danger'" :label="pingResult.ok ? '网关畅通' : '测通异常'" size="xs" />
@@ -883,22 +878,125 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
 </template>
 
 <style scoped>
-.playground-controls { container-type: inline-size; }
+.playground-page {
+  --studio-small: calc(.75rem * var(--nexus-font-scale));
+  --studio-label: calc(.8125rem * var(--nexus-font-scale));
+  --studio-pad: clamp(.875rem, 1.25vw, 1.25rem);
+  --studio-color: var(--nexus-accent);
+  --studio-tint: var(--nexus-accent-rgb);
+  display: grid;
+  gap: var(--nexus-section-gap);
+  grid-template-columns: minmax(0,1fr);
+}
+.playground-page[data-mode="image"] { --studio-tint: 127 78 234; --studio-color: #6b37cb; }
+@media (max-width: 1023px) {
+  /* 手机底栏上方最多叠两条通知，保留末条记录操作区可滚入的空间。 */
+  .playground-page.has-notices:has(.history-actions) {
+    padding-bottom: calc(11.5rem * var(--nexus-font-scale));
+  }
+  .playground-page :deep(.history-actions button) {
+    scroll-margin-block: 5.5rem calc(6.5rem + env(safe-area-inset-bottom, 0px));
+  }
+  .playground-page.has-notices :deep(.history-actions button) {
+    scroll-margin-bottom: calc(6.5rem + 11.5rem * var(--nexus-font-scale) + env(safe-area-inset-bottom, 0px));
+  }
+}
+.playground-page[data-mode="video"] { --studio-tint: 242 129 33; --studio-color: #ae4b0c; }
+.playground-page[data-mode="audio"] { --studio-tint: 0 154 134; --studio-color: #007769; }
+.playground-page[data-mode="transcription"] { --studio-tint: 8 142 202; --studio-color: #036a9d; }
+.dark .playground-page[data-mode="image"] { --studio-color: #ceb0ff; }
+.dark .playground-page[data-mode="video"] { --studio-color: #ffb664; }
+.dark .playground-page[data-mode="audio"] { --studio-color: #5fe6c7; }
+.dark .playground-page[data-mode="transcription"] { --studio-color: #7cd9fc; }
+.playground-controls {
+  min-width: 0;
+  container: studio / inline-size;
+  padding: .75rem var(--studio-pad);
+  font-size: var(--studio-small);
+  overflow-wrap: anywhere;
+}
 .toolbar-grid {
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: .7rem 1rem;
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  gap: .75rem 1rem;
+}
+.modality-tabs, .gateway-actions, .model-choice, .key-status, .gateway-tool,
+.modality-tabs button, .key-editor, .playground-notice, .ping-result, .ping-result > div {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
 }
 .modality-tabs, .gateway-actions { grid-row: 1; }
-.modality-tabs { grid-column: 1; }
-.gateway-actions { grid-column: 2; }
+.modality-tabs { grid-column: 1; gap: .25rem; }
+.gateway-actions { grid-column: 2; justify-content: flex-end; gap: .25rem; }
+.modality-tabs button, .gateway-tool {
+  justify-content: center;
+  min-height: 2.375rem;
+  padding: .25rem .75rem;
+  font-size: var(--studio-label);
+  font-weight: 550;
+  border-radius: var(--nexus-control-radius);
+  color: var(--nexus-secondary);
+  transition: background-color .16s, color .16s;
+}
+.modality-tabs button:focus-visible { outline-offset: -2px; }
+.modality-tabs button svg, .gateway-tool svg { flex: none; width: 1.15em; height: 1.15em; }
+.modality-tabs button:hover, .gateway-tool:hover { background: var(--nexus-elevated); color: var(--nexus-accent); }
+.modality-tabs button[aria-selected="true"] {
+  color: white;
+  background: var(--nexus-primary);
+  font-weight: 650;
+  box-shadow: var(--nexus-shadow-glow);
+}
+.online-count {
+  min-width: 1.25rem;
+  padding-inline: .25rem;
+  line-height: 1.5;
+  font-size: var(--studio-small);
+  background: rgb(16 185 129 / .12);
+  color: var(--nexus-positive);
+  border-radius: .375rem;
+  font-variant-numeric: tabular-nums;
+}
+[aria-selected="true"] .online-count { color: white; background: rgb(255 255 255 / .2); }
 .model-choice { grid-column: 1; }
-.modality-tabs button[aria-selected="true"] { font-weight: 650; }
-.model-choice input, .model-choice select { background-color: var(--nexus-bg); }
+.model-choice select, .model-choice input {
+  width: 0;
+  background-color: var(--nexus-bg);
+}
 .model-choice input:focus, .model-choice select:focus { background-color: var(--nexus-surface); }
-@container (min-width: 52rem) {
+.model-choice > span { font-weight: 600; }
+.gateway-tool { padding-inline: .625rem; font-size: var(--studio-small); }
+.gateway-tool:disabled { opacity: .5; cursor: wait; }
+.gateway-actions > button:last-child { min-width: 2.375rem; }
+.key-status { justify-content: end; }
+.key-status.active { gap: .375rem; color: var(--nexus-positive); }
+.key-status.active button { text-decoration: none; border-radius: .5rem; color: var(--nexus-accent); }
+.key-status.active button:hover { background: var(--nexus-accent-soft); }
+.key-editor, .playground-notice, .ping-result {
+  margin-top: .625rem;
+  flex-wrap: wrap;
+  line-height: 1.6;
+  padding: .375rem .75rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: .75rem;
+  background: var(--nexus-bg);
+  color: var(--nexus-secondary);
+}
+.key-editor input { flex: 1 1 13rem; }
+.key-editor button, .ping-result button { min-height: 2.125rem; }
+.playground-notice, .ping-result { justify-content: space-between; }
+.playground-notice { background: rgb(var(--studio-tint) / .055); border-color: rgb(var(--studio-tint) / .17); }
+.playground-notice svg { color: var(--studio-color); }
+.ping-result > div, .notice-failure { flex-wrap: wrap; }
+.ping-result button { min-width: 2.125rem; display: grid; place-items: center; }
+@container studio (min-width: 52rem) {
   .toolbar-grid { row-gap: 0; }
-  .modality-tabs { padding-block: .7rem; }
-  .toolbar-grid > :nth-child(2), .toolbar-grid > :nth-child(3) { padding-top: .75rem; }
+  .modality-tabs { padding-bottom: .75rem; }
+  .gateway-actions { padding-bottom: .75rem; }
+  .model-choice, .key-status { padding-top: .75rem; }
   .toolbar-grid::after {
     content: "";
     grid-column: 1/-1;
@@ -907,21 +1005,41 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     border-bottom: 1px solid var(--nexus-border);
   }
 }
-@container (max-width: 51.99rem) {
-  .toolbar-grid { column-gap: .5rem; row-gap: .5rem; }
+@container studio (max-width: 64rem) {
+  .modality-tabs button { padding-inline: .5rem; gap: .3rem; }
+  .gateway-tool { padding-inline: .5rem; }
+}
+@container studio (max-width: 51.99rem) {
+  .toolbar-grid { gap: .625rem .375rem; }
   .modality-tabs, .model-choice { grid-column: 1/-1; }
-  .modality-tabs { border-bottom: 1px solid var(--nexus-border); }
-  .modality-tabs button { flex-grow: 1; }
-  .gateway-actions { grid-row: 3; }
+  .modality-tabs { display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); }
+  .modality-tabs button { flex-wrap: wrap; padding-inline: .125rem; }
+  .modality-tabs button > span:first-of-type { white-space: nowrap; }
+  .gateway-actions { grid-row: 3; flex-wrap: wrap; }
+  .key-status { justify-content: start; flex-wrap: wrap; }
+  .gateway-tool { min-width: 2.375rem; }
 }
-@container (max-width: 24rem) {
-  .modality-tabs button { padding-inline: .25rem; flex-shrink: 1; }
+@container studio (max-width: 32rem) {
   .modality-tabs button > svg { display: none; }
-  .toolbar-grid { grid-template-columns: minmax(0, 1fr) auto; }
+  .modality-tabs button { font-size: var(--studio-small); gap: .125rem; }
+  .online-count { min-width: 1rem; padding-inline: .125rem; }
+  .key-status { gap: .25rem; }
+  .key-status.active { flex-wrap: nowrap; }
   .gateway-actions { gap: 0; }
-  .toolbar-grid > :nth-child(3) { gap: .25rem; }
+  .gateway-tool { padding-inline: .375rem; }
+  .key-editor > input { flex-basis: 100%; }
+  .playground-notice { gap: 0; }
 }
-.gateway-tool {
-  @apply inline-flex min-h-11 min-w-11 items-center justify-center gap-1 rounded-md px-1 text-nexus-secondary hover:bg-nexus-elevated disabled:opacity-50 sm:min-h-9 sm:gap-1.5 sm:px-2.5;
+@container studio (max-width: 20rem) {
+  .gateway-tool { min-width: 2rem; padding-inline: .25rem; }
+  .key-status.active > svg { display: none; }
+  .key-status .nexus-btn-primary { padding-inline: .375rem; }
+  .key-status .gateway-tool { padding-inline: .125rem; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .gateway-tool, .modality-tabs button, .ping-result button, .key-editor button { min-height: 2.75rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .modality-tabs button, .gateway-tool { transition: none; }
 }
 </style>

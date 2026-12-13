@@ -275,14 +275,15 @@ onBeforeUnmount(() => {
 
 <template>
   <ModalDialog :open="open" title="我的音色" subtitle="上传一段自己的声音，语音模型就能用这个声音说话" size="lg" :busy="busy" @update:open="emit('update:open', $event)">
-    <div class="space-y-4 text-xs">
-      <section class="space-y-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/50 p-3">
+    <template #icon><span class="voice-symbol"><Mic aria-hidden="true" /></span></template>
+    <div class="voice-library space-y-4 text-xs">
+      <section class="voice-create space-y-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/50 p-3">
         <h3 class="text-sm font-semibold text-nexus-text">新建音色</h3>
         <p class="text-nexus-muted">录音建议 10～30 秒，只有一个人说话、没有背景音乐和噪音；超过 30 秒会自动截取前 30 秒。仅可使用你本人或已获授权的声音。</p>
-        <div class="flex flex-wrap items-center gap-2">
-          <label class="nexus-btn-secondary cursor-pointer py-1.5">
+        <div class="voice-inputs">
+          <label class="nexus-btn-secondary file-pick cursor-pointer py-1.5">
             <Upload class="h-3.5 w-3.5" />选择录音文件
-            <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" class="hidden" :disabled="busy" @change="onFile" />
+            <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm" class="sr-only" :disabled="busy" @change="onFile" />
           </label>
           <button type="button" class="nexus-btn-secondary py-1.5" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" :disabled="busy" @click="toggleRecord">
             <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ recording ? "停止录音" : "现场录音" }}
@@ -310,7 +311,7 @@ onBeforeUnmount(() => {
       <section class="space-y-2">
         <h3 class="text-sm font-semibold text-nexus-text">已保存的音色（{{ voices.length }}）</h3>
         <p v-if="!loadingList && voices.length === 0" class="text-nexus-muted">还没有音色。保存后可在 VoxCPM2、OmniVoice、Chatterbox 中使用。想要更像，可以到「模型训练」用 5～10 分钟录音训练专属音色。</p>
-        <div v-for="v in voices" :key="v.id" class="flex items-center justify-between gap-2 rounded-lg border border-nexus-border px-3 py-2">
+        <div v-for="v in voices" :key="v.id" class="voice-row">
           <div class="min-w-0">
             <div class="truncate font-medium text-nexus-text">{{ v.name }}</div>
             <div v-if="v.kind === 'lora'" class="truncate text-[11px] text-nexus-muted">
@@ -318,11 +319,11 @@ onBeforeUnmount(() => {
             </div>
             <div v-else class="truncate text-[11px] text-nexus-muted">{{ v.duration_sec }} 秒 · {{ v.ref_text || "未填写录音文字" }}</div>
           </div>
-          <div class="flex shrink-0 gap-1.5">
+          <div class="voice-actions">
             <button v-if="v.kind !== 'lora' || v.duration_sec" type="button" class="nexus-btn-secondary px-2 py-1" :title="playingId === v.id ? '停止' : '试听'" @click="preview(v)">
               <component :is="playingId === v.id ? Pause : Play" class="h-3.5 w-3.5" />
             </button>
-            <button type="button" class="nexus-btn-secondary px-2 py-1" :class="pendingDeleteId === v.id ? 'border-rose-500/50 text-rose-600' : ''" @click="remove(v)">
+            <button type="button" class="nexus-btn-secondary px-2 py-1" :class="pendingDeleteId === v.id ? 'border-rose-500/50 text-rose-600' : ''" :aria-label="pendingDeleteId === v.id ? '再点一次删除' : '删除音色 ' + v.name" @click="remove(v)">
               <Trash2 class="h-3.5 w-3.5" />{{ pendingDeleteId === v.id ? "再点一次删除" : "" }}
             </button>
           </div>
@@ -331,3 +332,48 @@ onBeforeUnmount(() => {
     </div>
   </ModalDialog>
 </template>
+
+<style scoped>
+.voice-symbol {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  color: var(--nexus-positive);
+  background: rgb(16 185 129 / .12);
+}
+.voice-symbol svg { width: 1.125rem; height: 1.125rem; }
+.voice-library { overflow-wrap: anywhere; line-height: 1.65; container: voices / inline-size; }
+.voice-create { background: linear-gradient(120deg, rgb(16 185 129 / .055), transparent 70%); }
+.voice-inputs, .voice-row, .voice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+}
+.voice-row {
+  justify-content: space-between;
+  padding: .75rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: .75rem;
+}
+.voice-row > div:first-child { flex: 1 1 10rem; }
+.voice-row .truncate { white-space: normal; }
+.voice-actions { margin-left: auto; }
+.voice-library label:has(input[type="file"]):focus-within { outline: 2px solid var(--nexus-accent); }
+.voice-library .file-pick, .voice-library button { min-height: 2.375rem; }
+.voice-library .nexus-input { min-width: 0; }
+.voice-library .grid label { min-width: 0; }
+.voice-library .grid label > span:first-child { font-weight: 600; color: var(--nexus-secondary); }
+.voice-library audio { max-width: 100%; }
+.voice-actions button { min-width: 2.375rem; }
+.voice-actions button:last-child:hover { @apply text-rose-700 dark:text-rose-300; }
+@container voices (max-width: 27rem) {
+  .voice-library .file-pick, .voice-library button { min-height: 2.75rem; }
+  .voice-actions button { min-width: 2.75rem; }
+  .voice-inputs > :is(button, label) { flex: 1 1 auto; }
+  .voice-library .nexus-btn-primary { width: 100%; }
+}
+</style>

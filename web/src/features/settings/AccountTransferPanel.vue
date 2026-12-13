@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./settingsOperations.css";
 // 账号凭证迁移：把全部账号（含授权令牌、独立代理、官方命令行环境、本站谷歌 OAuth 客户端）导出为明文文件，
 // 在另一台服务器的同一位置导入。按管理员要求不设口令，文件需妥善保管。
 import { onScopeDispose, ref } from "vue";
@@ -170,20 +171,20 @@ const oauthLabel: Record<string, string> = {
 </script>
 
 <template>
-  <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
-    <section class="nexus-card space-y-3.5 p-5">
+  <div class="transfer-grid">
+    <section class="ops-panel export-accounts nexus-card space-y-3.5 p-5">
       <div class="panel-heading flex items-center gap-2">
-        <KeyRound class="h-4 w-4 text-amber-600 dark:text-amber-400" />
+        <span class="ops-symbol" aria-hidden="true"><KeyRound /></span>
         <h3 class="text-sm font-semibold text-nexus-text">导出账号凭证（迁移到新服务器）</h3>
       </div>
       <p class="text-xs leading-relaxed text-nexus-secondary">
         导出全部账号的谷歌授权令牌、独立代理、官方命令行环境和余额批次，以及本站的谷歌 OAuth 客户端。
       </p>
-      <div class="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 p-2.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+      <div class="transfer-notice">
         <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
         <span>文件不加密，里面是全部账号的明文令牌，拿到文件的人可以直接使用这些账号。不要发到聊天或公开网盘，迁移完成后请删除。</span>
       </div>
-      <div class="flex items-center justify-between gap-2">
+      <div class="transfer-footer">
         <span v-if="lastExport" class="text-[11px] text-nexus-muted">
           上次导出 {{ lastExport.accounts }} 个账号，其中官方命令行 {{ lastExport.cli_accounts }} 个{{ lastExport.includes_oauth_client ? "，含谷歌 OAuth 客户端" : "" }}
         </span>
@@ -194,33 +195,33 @@ const oauthLabel: Record<string, string> = {
       </div>
     </section>
 
-    <section class="nexus-card space-y-3.5 p-5">
+    <section class="ops-panel import-accounts nexus-card space-y-3.5 p-5">
       <div class="panel-heading flex items-center gap-2">
-        <Upload class="h-4 w-4 text-blue-600 dark:text-blue-400" />
+        <span class="ops-symbol" aria-hidden="true"><Upload /></span>
         <h3 class="text-sm font-semibold text-nexus-text">导入账号凭证</h3>
       </div>
       <p class="text-xs leading-relaxed text-nexus-secondary">选择从另一台服务器导出的文件。本机已有同一邮箱的账号会跳过，不会覆盖。导入后请核对授权与存储绑定，先同步余额再抢卡。</p>
-      <div class="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/8 p-2.5 text-[11px] leading-relaxed text-amber-800 dark:text-amber-200">
+      <div class="transfer-notice">
         <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
         <span>同一个谷歌账号不要在两台服务器上同时使用：两边都会抢卡、保活和扫描，可能把对方开的卡当成游离卡纳管甚至停掉。旧服务器上的卡请先停掉，或在旧服务器暂停这些账号。</span>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
+      <div class="transfer-picker">
         <label class="nexus-btn-secondary py-1.5" :class="importing ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
           <Upload class="h-3.5 w-3.5" />选择迁移文件
-          <input type="file" accept=".json,application/json" class="hidden" :disabled="importing" @change="onFile" />
+          <input type="file" accept=".json,application/json" class="sr-only" :disabled="importing" @change="onFile" />
         </label>
-        <span v-if="importName" class="truncate text-xs text-nexus-muted">{{ importName }}</span>
+        <span v-if="importName" class="text-xs text-nexus-muted">{{ importName }}</span>
       </div>
       <label v-if="importEncrypted" class="block space-y-1 text-xs">
         <span class="text-nexus-muted">这个文件已加密，请输入导出时设置的迁移口令</span>
         <input v-model="importPass" type="password" autocomplete="off" class="nexus-input" :disabled="importing" />
       </label>
-      <div class="flex justify-end">
+      <div class="transfer-footer">
         <button type="button" class="nexus-btn-primary py-1.5" :disabled="!importText || (importEncrypted && !importPass) || importing" @click="doImport">
           {{ importing ? "导入中…" : "导入账号" }}
         </button>
       </div>
-      <div v-if="importResult" class="space-y-2 text-xs">
+      <div v-if="importResult" class="transfer-summary space-y-2 text-xs">
         <div class="space-y-1">
           <div v-for="(item, index) in importResult.items" :key="index" class="flex items-start justify-between gap-2 rounded-lg border border-nexus-border px-2.5 py-1.5">
             <div class="min-w-0">

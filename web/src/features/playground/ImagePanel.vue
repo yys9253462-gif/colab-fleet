@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import ModelMark from "../recipes/ModelMark.vue";
+import PreviewMark from "./PreviewMark.vue";
+import "./playgroundMedia.css";
 // 图像生成试验场面板（Base64 自动转轻量 Blob URL 止漏、上限 16 张淘汰回收、分级排障补救、高清灯箱与可读下载命名）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
@@ -337,11 +339,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+  <div class="media-workspace" data-mode="image">
     <!-- 左侧绘图参数 -->
-    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-sm font-semibold text-nexus-text">画面尺寸与采样</span>
+    <div class="media-settings nexus-card">
+      <div class="media-head">
+        <span class="media-title"><ModelMark kind="image" />画面尺寸与采样</span>
         <button
           v-if="hasOverride"
           type="button"
@@ -361,30 +363,29 @@ onBeforeUnmount(() => {
           画面尺寸
           <span v-if="isSdxlTurbo" class="text-sky-600 dark:text-sky-400">· SDXL-Turbo 推荐 512×512</span>
         </span>
-        <div class="grid grid-cols-2 gap-1.5">
+        <div class="media-chips sizes" role="group" aria-label="画面尺寸">
           <button
             v-for="opt in SIZE_OPTIONS"
             :key="opt.value || 'auto'"
             type="button"
-            class="rounded-xl border px-2.5 py-1.5 font-mono text-[11px] transition"
-            :class="size === opt.value ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
+            :aria-pressed="size === opt.value"
             @click="size = opt.value"
           >
+            <span aria-hidden="true" class="aspect" :class="{ landscape: opt.value === '1024x576', portrait: opt.value === '768x1024' }" />
             {{ opt.label }}
           </button>
         </div>
       </div>
 
-      <div class="grid grid-cols-2 gap-3">
+      <div class="media-fields">
         <div class="space-y-1.5">
           <span class="block text-nexus-muted">推理步数</span>
-          <div class="flex gap-1">
+          <div class="media-chips steps" role="group" aria-label="推理步数">
             <button
               v-for="st in [{ v: null, l: '模型最优' }, { v: 4, l: '4步' }, { v: 20, l: '20步' }]"
               :key="String(st.v)"
               type="button"
-              class="flex-1 rounded-lg border py-1.5 text-[11px] transition"
-              :class="steps === st.v ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
+              :aria-pressed="steps === st.v"
               @click="steps = st.v"
             >
               {{ st.l }}
@@ -403,7 +404,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="space-y-1.5">
-        <div class="flex items-center justify-between">
+        <div class="prompt-title">
           <span class="font-medium text-nexus-text">画面提示词（支持纯中文）</span>
           <div class="flex gap-1">
             <button
@@ -421,7 +422,7 @@ onBeforeUnmount(() => {
           v-model="promptText"
           rows="4"
           placeholder="描述您想绘制的场景、风格与光影细节（Ctrl+Enter 快捷生成）..."
-          class="nexus-input resize-none bg-nexus-bg"
+          class="nexus-input studio-prompt"
           @keydown.ctrl.enter.prevent="void generateImage()"
           @keydown.meta.enter.prevent="void generateImage()"
         />
@@ -453,7 +454,7 @@ onBeforeUnmount(() => {
         <p v-if="errorGuide?.hint" class="text-[11px] opacity-90">{{ errorGuide.hint }}</p>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="media-submit">
         <button
           type="button"
           :disabled="loading || !promptText.trim()"
@@ -476,8 +477,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右侧双主题自适应影棚画廊（云瓷柔和画室 + 黑曜石深邃影棚 + 加载脉冲码表，上限 16 张自动回收内存） -->
-    <div class="nexus-card flex min-w-0 flex-col space-y-3 p-4 text-xs lg:col-span-7">
-      <div v-if="gallery.length > 0" class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
+    <div class="media-stage nexus-card">
+      <div v-if="gallery.length > 0" class="media-result-head">
         <span class="font-mono tabular-nums">本会话预览画廊（{{ gallery.length }} / {{ MAX_IMAGES }} 张，超限自动回收内存）</span>
         <button
           type="button"
@@ -491,9 +492,9 @@ onBeforeUnmount(() => {
 
       <div
         v-if="gallery.length === 0"
-        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
+        class="media-wait" role="status"
       >
-        <ModelMark kind="image" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <PreviewMark kind="image" :busy="loading" />
         <p class="mt-3 text-base font-semibold text-nexus-text">
           {{ loading ? "正在生成图片" : "等待图像生成结果" }}
         </p>
@@ -512,11 +513,11 @@ onBeforeUnmount(() => {
           已耗时 {{ elapsedSec }} 秒
         </div>
       </div>
-      <div v-else class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <div v-else class="image-gallery" :class="{ single: gallery.length === 1 }">
         <div
           v-for="item in gallery"
           :key="item.id"
-          class="space-y-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/65 p-3 text-nexus-text shadow-sm dark:border-slate-800/80 dark:bg-slate-950/95 dark:text-slate-200 dark:shadow-lg"
+          class="media-result space-y-2.5"
         >
           <div class="group relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-lg bg-slate-100/90 dark:bg-slate-950">
             <button

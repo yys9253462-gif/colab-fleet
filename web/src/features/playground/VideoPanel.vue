@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import ModelMark from "../recipes/ModelMark.vue";
+import PreviewMark from "./PreviewMark.vue";
+import "./playgroundMedia.css";
 // 视频生成试验场面板（Blob 上限 8 段自动淘汰释放、卸载防漏、分级排障补救、直播裸 MP4 与可读命名下载）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
@@ -386,10 +388,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-sm font-semibold text-nexus-text">视频时长与采样参数</span>
+  <div class="media-workspace" data-mode="video">
+    <div class="media-settings nexus-card">
+      <div class="media-head">
+        <span class="media-title"><ModelMark kind="video" />视频时长与采样参数</span>
         <button
           v-if="hasOverride"
           type="button"
@@ -409,11 +411,10 @@ onBeforeUnmount(() => {
           视频帧数
           <span v-if="isMiniMaxH3" class="text-amber-600 dark:text-amber-400">· MiniMax-H3 最低 124 帧</span>
         </span>
-        <div class="flex flex-wrap gap-1.5">
+        <div class="media-chips frame-count" role="group" aria-label="视频帧数">
           <button
             type="button"
-            class="rounded-xl border px-2.5 py-1.5 transition"
-            :class="frames === null ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
+            :aria-pressed="frames === null"
             @click="frames = null"
           >
             跟随默认
@@ -422,8 +423,7 @@ onBeforeUnmount(() => {
             v-for="f in isMiniMaxH3 ? [124, 192] : [25, 49, 81, 124]"
             :key="f"
             type="button"
-            class="rounded-xl border px-2.5 py-1.5 font-mono transition"
-            :class="frames === f ? 'border-nexus-accent/50 bg-nexus-accent-soft text-nexus-accent' : 'border-nexus-border bg-nexus-elevated/60 text-nexus-muted'"
+            :aria-pressed="frames === f"
             @click="frames = f"
           >
             {{ f }} 帧 (~{{ (f / (fps || 24)).toFixed(1) }}秒)
@@ -431,7 +431,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+      <div class="media-fields frames">
         <label class="space-y-1">
           <span class="text-nexus-muted">帧率</span>
           <select v-model="fps" class="nexus-select py-1.5 font-mono">
@@ -463,7 +463,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="space-y-1.5">
-        <div class="flex items-center justify-between">
+        <div class="prompt-title">
           <span class="font-medium text-nexus-text">画面与运镜描述</span>
           <div class="flex gap-1">
             <button
@@ -481,7 +481,7 @@ onBeforeUnmount(() => {
           v-model="promptText"
           rows="4"
           placeholder="描述画面主体动作、镜头运镜与环境氛围（Ctrl+Enter 快捷生成）..."
-          class="nexus-input resize-none bg-nexus-bg"
+          class="nexus-input studio-prompt"
           @keydown.ctrl.enter.prevent="void generateVideo()"
           @keydown.meta.enter.prevent="void generateVideo()"
         />
@@ -513,7 +513,7 @@ onBeforeUnmount(() => {
         <p v-if="errorGuide?.hint" class="text-[11px] opacity-90">{{ errorGuide.hint }}</p>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="media-submit">
         <button
           type="button"
           :disabled="loading || !promptText.trim()"
@@ -536,8 +536,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右侧双主题自适应视频放映舞台（云瓷柔和画室 + 黑曜石深邃影棚 + 加载脉冲码表，上限 8 段自动回收内存） -->
-    <div class="nexus-card flex min-w-0 flex-col space-y-3 p-4 text-xs lg:col-span-7">
-      <div v-if="videos.length > 0" class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
+    <div class="media-stage nexus-card">
+      <div v-if="videos.length > 0" class="media-result-head">
         <span class="font-mono tabular-nums">本会话视频舞台（{{ videos.length }} / {{ MAX_VIDEOS }} 段，超限自动回收内存）</span>
         <button
           type="button"
@@ -551,9 +551,9 @@ onBeforeUnmount(() => {
 
       <div
         v-if="videos.length === 0"
-        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
+        class="media-wait" role="status"
       >
-        <ModelMark kind="video" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <PreviewMark kind="video" :busy="loading" />
         <p class="mt-3 text-base font-semibold text-nexus-text">
           {{ loading ? "推理显卡正在逐帧渲染视频" : "等待视频生成结果" }}
         </p>
@@ -576,7 +576,7 @@ onBeforeUnmount(() => {
         <div
           v-for="v in videos"
           :key="v.id"
-          class="relative space-y-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/65 p-3.5 text-nexus-text shadow-sm dark:border-slate-800/80 dark:bg-slate-950/95 dark:text-slate-200 dark:shadow-lg"
+          class="media-result space-y-2.5"
         >
           <div class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted dark:text-slate-400">
             <span class="truncate font-mono tabular-nums">{{ v.meta }}</span>

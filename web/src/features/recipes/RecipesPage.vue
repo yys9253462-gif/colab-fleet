@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { RECIPE_NAME_LIMIT } from "./recipeName";
+import "./recipeDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 模型配方广场主页面（54 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
 import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
@@ -13,6 +14,7 @@ import {
   Copy,
   Cpu,
   Globe,
+  Library,
   RefreshCw,
   Scale,
   Server,
@@ -329,14 +331,19 @@ function refreshAll(): void {
     :retrying="recipesQuery.isFetching.value"
     @retry="recipesQuery.refetch()"
   />
-  <div v-if="recipesQuery.data.value || !recipesQuery.isError.value" class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <p v-if="recipesQuery.isLoading.value && recipes.length === 0" class="nexus-skeleton h-6 w-36" />
-      <p v-else class="hidden items-baseline gap-2 text-xs text-nexus-muted sm:flex" aria-live="polite">
-        <strong class="nexus-display text-2xl font-semibold text-nexus-text">{{ filteredRecipes.length }}</strong>
-        款配方
-        <span v-if="filteredRecipes.length !== recipes.length">共 {{ recipes.length }} 款</span>
-      </p>
+  <div v-if="recipesQuery.data.value || !recipesQuery.isError.value" class="recipe-catalog">
+    <header class="catalog-heading">
+      <div class="catalog-title">
+        <span class="catalog-emblem"><Library aria-hidden="true" /></span>
+        <div>
+          <h2>模型目录</h2>
+          <p v-if="recipesQuery.isLoading.value && recipes.length === 0" class="nexus-skeleton h-4 w-24" />
+          <p v-else aria-live="polite" class="num-tabular">
+            <strong>{{ filteredRecipes.length }}</strong> 款配方
+            <span v-if="filteredRecipes.length !== recipes.length"> · 共 {{ recipes.length }} 款</span>
+          </p>
+        </div>
+      </div>
       <div class="recipe-toolbar grid w-full grid-cols-3 items-stretch gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:gap-2">
         <button
           type="button"
@@ -345,7 +352,7 @@ function refreshAll(): void {
         >
           <Activity class="h-3.5 w-3.5" />
           在线模型
-          <span class="num-tabular text-emerald-700 dark:text-emerald-300">
+          <span class="online-total num-tabular text-emerald-700 dark:text-emerald-300">
             {{ activeDeployments.length }}
           </span>
         </button>
@@ -393,7 +400,7 @@ function refreshAll(): void {
           <RefreshCw class="h-3.5 w-3.5" :class="recipesQuery.isFetching.value ? 'animate-spin' : ''" />
         </button>
       </div>
-    </div>
+    </header>
 
     <RecipeFilterBar
       :controls="controls"
@@ -499,9 +506,10 @@ function refreshAll(): void {
     <!-- 空状态 -->
     <EmptyState
       v-else-if="filteredRecipes.length === 0"
-      illustration="models"
+      class="catalog-empty"
+      illustration="search"
       title="未找到匹配的开源模型配方"
-      description="可尝试清空关键词、切回全部显卡档位或关闭收藏/当前卡筛选浏览完整模型目录。"
+      description="试试其他关键词，或重置类型、显卡和收藏筛选，查看全部配方。"
       primary-label="重置全部筛选"
       @primary="resetAllFilters"
     />
@@ -575,9 +583,9 @@ function refreshAll(): void {
       @update:open="(v) => { if (!v) cloneTarget = null; }"
     >
       <template #icon>
-        <Copy class="h-4 w-4 text-sky-500" />
+        <span class="recipe-dialog-mark"><Copy aria-hidden="true" /></span>
       </template>
-      <div class="space-y-3 text-xs">
+      <div class="recipe-sheet clone-fields space-y-3 text-xs">
         <label class="block space-y-1">
           <span class="text-nexus-muted">自定义副本名称</span>
           <input
@@ -591,7 +599,7 @@ function refreshAll(): void {
           />
           <span v-if="cloneNameTooLong" role="alert" class="block text-rose-700 dark:text-rose-300">副本名称不能超过 {{ RECIPE_NAME_LIMIT }} 个字符</span>
         </label>
-        <label class="flex cursor-pointer items-center gap-2 text-[11px] text-nexus-muted">
+        <label class="flex cursor-pointer items-center gap-2 text-xs text-nexus-secondary">
           <input v-model="cloneOpenEditorAfter" type="checkbox" class="h-3.5 w-3.5 accent-sky-600" />
           <span>克隆完成后立即打开参数与工作流编辑弹窗</span>
         </label>
@@ -623,7 +631,7 @@ function refreshAll(): void {
       <template #icon>
         <AlertTriangle class="h-4 w-4 text-rose-500" />
       </template>
-      <div class="space-y-3 text-xs">
+      <div class="recipe-sheet space-y-3 text-xs">
         <div class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-800 dark:text-rose-200">
           以下 {{ deleteTargetRunningDeps.length }} 个在线模型部署正在使用此自定义配方，请先前往「我的在线模型」下线停服后再执行删除：
         </div>
@@ -631,7 +639,7 @@ function refreshAll(): void {
           <li
             v-for="dep in deleteTargetRunningDeps"
             :key="dep.id"
-            class="flex items-center justify-between gap-2 text-[11px]"
+            class="flex flex-wrap items-center justify-between gap-2 text-xs"
           >
             <span class="truncate font-mono font-medium text-nexus-text">{{ dep.model_name }}</span>
             <span class="shrink-0 text-nexus-muted">{{ dep.node_name }}</span>
@@ -666,8 +674,38 @@ function refreshAll(): void {
 </template>
 
 <style scoped>
+.recipe-catalog {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--nexus-section-gap);
+}
+.catalog-heading, .catalog-title {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+}
+.catalog-heading { flex-wrap: wrap; justify-content: space-between; }
+.catalog-emblem {
+  display: grid;
+  place-items: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: .875rem;
+  background: linear-gradient(140deg, var(--nexus-surface), var(--nexus-accent-soft));
+  border: 1px solid color-mix(in srgb, var(--nexus-accent) 18%, transparent);
+  color: var(--nexus-accent);
+  box-shadow: var(--nexus-shadow-card);
+}
+.catalog-emblem svg { width: 1.4rem; height: 1.4rem; }
+.catalog-title h2 { font-weight: 650; font-size: calc(1.125rem * var(--nexus-font-scale)); line-height: 1.4; }
+.catalog-title p { color: var(--nexus-muted); font-size: calc(.75rem * var(--nexus-font-scale)); }
+.catalog-title strong { color: var(--nexus-accent); font: 650 1.12em/1.4 var(--nexus-display); }
+.online-total { display: inline-grid; place-items: center; min-width: 1.375rem; padding-inline: .25rem; font-weight: 650; }
+.recipe-toolbar .nexus-btn-primary { box-shadow: var(--nexus-shadow-glow); }
+.recipe-toolbar button svg { flex-shrink: 0; }
+.catalog-empty { border: 1px dashed var(--nexus-border-strong); border-radius: 1rem; background: var(--nexus-surface); }
 .recipe-grid {
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(18.75rem * var(--nexus-font-scale))), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(20.75rem * var(--nexus-font-scale))), 1fr));
 }
 .recipe-toolbar > button { overflow-wrap: anywhere; }
 .reference-controls {
@@ -729,7 +767,15 @@ function refreshAll(): void {
   .reference-controls button { order: 3; flex: 1 1 auto; min-height: 2.75rem; }
 }
 @media (max-width: 639px) {
+  .catalog-heading { gap: .625rem; }
+  .catalog-title { gap: .625rem; }
+  .catalog-title > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .5rem; }
+  .catalog-emblem { width: 2.25rem; height: 2.25rem; border-radius: .75rem; }
   .recipe-toolbar > button { gap: .25rem; padding-inline: .25rem; }
   .recipe-toolbar > button:first-child svg, .recipe-toolbar > button:nth-child(2) svg { display: none; }
+}
+@media (max-width: 359px) {
+  .recipe-toolbar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .recipe-toolbar button { white-space: normal; }
 }
 </style>

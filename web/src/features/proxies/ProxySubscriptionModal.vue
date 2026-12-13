@@ -272,24 +272,28 @@ const submitMutation = useMutation({
     :busy="submitMutation.isPending.value"
     @update:open="emit('update:open', $event)"
   >
+    <template #icon>
+      <span class="source-symbol">
+        <component :is="isUpdateContentMode ? FileText : Link2" aria-hidden="true" />
+      </span>
+    </template>
     <div
       v-if="formError"
       role="alert"
       class="mb-3.5 flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-300"
     >
       <AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />
-      <span>{{ formError }}</span>
+      <span class="min-w-0 [overflow-wrap:anywhere]">{{ formError }}</span>
     </div>
 
     <form id="proxy-sub-form" class="space-y-4 text-xs" novalidate @submit.prevent="submit">
       <div
         v-if="!isUpdateContentMode"
-        class="grid grid-cols-2 gap-1.5 rounded-xl border border-nexus-border bg-nexus-elevated p-1"
+        class="source-modes" role="group" aria-label="订阅导入方式"
       >
         <button
           type="button"
-          class="flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg py-2 font-medium transition sm:min-h-0"
-          :class="form.mode === 'url' ? 'bg-nexus-surface text-nexus-text shadow-sm' : 'text-nexus-muted'"
+          :aria-pressed="form.mode === 'url'"
           @click="switchMode('url')"
         >
           <Link2 class="h-3.5 w-3.5" />
@@ -297,8 +301,7 @@ const submitMutation = useMutation({
         </button>
         <button
           type="button"
-          class="flex min-h-[36px] items-center justify-center gap-1.5 rounded-lg py-2 font-medium transition sm:min-h-0"
-          :class="form.mode === 'raw' ? 'bg-nexus-surface text-nexus-text shadow-sm' : 'text-nexus-muted'"
+          :aria-pressed="form.mode === 'raw'"
           @click="switchMode('raw')"
         >
           <ClipboardPaste class="h-3.5 w-3.5" />
@@ -307,8 +310,9 @@ const submitMutation = useMutation({
       </div>
 
       <div v-if="!isUpdateContentMode">
-        <label class="mb-1 block font-medium text-nexus-muted">订阅备注名（可选）</label>
+        <label for="proxy-sub-name" class="source-label">订阅备注名（可选）</label>
         <input
+          id="proxy-sub-name"
           v-model="form.name"
           type="text"
           placeholder="例如：多国主力线路"
@@ -318,8 +322,9 @@ const submitMutation = useMutation({
       </div>
 
       <div v-if="!isUpdateContentMode && form.mode === 'url'">
-        <label class="mb-1 block font-medium text-nexus-muted">订阅地址（HTTP / HTTPS）</label>
+        <label for="proxy-sub-url" class="source-label">订阅地址（HTTP / HTTPS）</label>
         <input
+          id="proxy-sub-url"
           v-model="form.url"
           type="url"
           placeholder="https://example.com/api/v1/client/subscribe?token=...&format=singbox"
@@ -330,10 +335,10 @@ const submitMutation = useMutation({
 
       <div v-else class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <label class="font-medium text-nexus-muted">
+          <label for="proxy-sub-content" class="source-label">
             {{ isUpdateContentMode ? "新版节点链接或配置文件正文" : "节点链接或配置文件正文" }}
           </label>
-          <div class="flex items-center gap-1.5">
+          <div class="source-file">
             <input
               ref="fileInputRef"
               type="file"
@@ -341,14 +346,14 @@ const submitMutation = useMutation({
               class="hidden"
               @change="handleConfigFileSelect"
             />
-            <span v-if="loadedFileName" class="inline-flex items-center gap-1 font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+            <span v-if="loadedFileName" class="file-feedback">
               <FileText class="h-3 w-3" />
               {{ loadedFileName }}
             </span>
             <span v-else-if="activeReader" role="status" class="text-[11px] text-nexus-muted">正在读取文件…</span>
             <button
               type="button"
-              class="inline-flex min-h-[30px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] font-medium text-nexus-text transition hover:border-blue-500/40"
+              class="file-select"
               @click="fileInputRef?.click()"
             >
               <Upload class="h-3 w-3 text-blue-500" />
@@ -357,6 +362,7 @@ const submitMutation = useMutation({
           </div>
         </div>
         <textarea
+          id="proxy-sub-content"
           v-model="form.raw_content"
           rows="7"
           placeholder="每行粘贴一条分享链接，或直接粘贴 / 导入 sing-box JSON、Clash YAML、Base64 订阅正文"
@@ -365,7 +371,7 @@ const submitMutation = useMutation({
         />
         <div
           v-if="rawPreviewMeta"
-          class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/8 px-3 py-1.5 text-[11px] text-sky-700 dark:text-sky-300"
+          class="source-preview" role="status"
         >
           <span>
             实时识别：<strong>{{ rawPreviewMeta.formatHint }}</strong>
@@ -382,13 +388,13 @@ const submitMutation = useMutation({
 
       <label
         v-if="!isUpdateContentMode"
-        class="flex cursor-pointer items-center gap-2 rounded-xl border border-nexus-border bg-nexus-elevated px-3.5 py-2.5"
+        class="probe-option"
       >
         <input v-model="form.auto_test" type="checkbox" class="h-4 w-4 accent-sky-600" />
         <span>导入完成后自动并发检测谷歌连通性与真实延迟</span>
       </label>
 
-      <div class="flex items-center gap-2 text-[11px] text-nexus-muted">
+      <div class="source-details">
         <ShieldCheck class="h-3.5 w-3.5 shrink-0 text-emerald-500" />
         <span>
           {{
@@ -403,7 +409,7 @@ const submitMutation = useMutation({
     <template #footer>
       <button
         type="button"
-        class="nexus-btn-secondary min-h-[38px] px-4 py-2 sm:min-h-0"
+        class="nexus-btn-secondary cancel"
         @click="emit('update:open', false)"
       >
         取消
@@ -412,7 +418,7 @@ const submitMutation = useMutation({
         type="submit"
         form="proxy-sub-form"
         :disabled="submitMutation.isPending.value || !!activeReader || (form.mode === 'raw' && !rawPreviewMeta)"
-        class="nexus-btn-primary min-h-[38px] rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 sm:min-h-0"
+        class="nexus-btn-primary submit"
       >
         {{
           submitMutation.isPending.value
@@ -423,3 +429,108 @@ const submitMutation = useMutation({
     </template>
   </ModalDialog>
 </template>
+
+<style scoped>
+#proxy-sub-form {
+  container: source-form / inline-size;
+  min-width: 0;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.source-symbol {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  color: var(--nexus-accent);
+  background: var(--nexus-accent-soft);
+  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .15);
+}
+.source-symbol svg { width: 1.125rem; height: 1.125rem; }
+.source-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: .25rem;
+  gap: .25rem;
+  border-radius: .75rem;
+  border: 1px solid var(--nexus-border);
+  background: var(--nexus-elevated);
+}
+.source-modes button, .source-file, .file-feedback, .file-select, .probe-option, .source-preview, .source-details {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+}
+.source-modes button {
+  color: var(--nexus-secondary);
+  font-weight: 600;
+  min-height: 2.5rem;
+  padding: .25rem .5rem;
+  justify-content: center;
+  text-wrap: balance;
+  border-radius: var(--nexus-control-radius);
+}
+.source-modes button[aria-pressed="true"] {
+  color: var(--nexus-accent);
+  background: var(--nexus-surface);
+  box-shadow: var(--nexus-shadow-card);
+}
+.source-modes button:hover, .file-select:hover { color: var(--nexus-accent); }
+#proxy-sub-form svg { flex: none; width: 1.2em; height: 1.2em; }
+.source-label {
+  display: block;
+  margin-bottom: .375rem;
+  font-size: var(--nexus-label-size);
+  font-weight: 600;
+  color: var(--nexus-text);
+}
+.source-file, .source-preview { flex-wrap: wrap; }
+.file-feedback { color: var(--nexus-positive); font-weight: 550; overflow-wrap: anywhere; }
+.file-select {
+  justify-content: center;
+  min-height: 2.25rem;
+  padding: .375rem .625rem;
+  font-weight: 550;
+  border: 1px dashed var(--nexus-border-strong);
+  border-radius: var(--nexus-control-radius);
+  background: var(--nexus-bg);
+}
+.file-select:hover { border-color: var(--nexus-accent); }
+.source-preview {
+  padding: .5rem .75rem;
+  justify-content: space-between;
+  color: var(--nexus-accent);
+  background: var(--nexus-accent-soft);
+  border-radius: var(--nexus-control-radius);
+}
+.probe-option {
+  padding: .75rem .875rem;
+  border-radius: .75rem;
+  border: 1px solid var(--nexus-border);
+  background: var(--nexus-bg);
+  cursor: pointer;
+  color: var(--nexus-secondary);
+  font-weight: 550;
+}
+.probe-option:has(:checked) { border-color: rgb(var(--nexus-accent-rgb) / .25); background: var(--nexus-accent-soft); }
+.probe-option input { flex: none; accent-color: var(--nexus-primary); }
+.source-details { align-items: flex-start; color: var(--nexus-muted); }
+.source-details svg { margin-top: .125rem; }
+.submit, .cancel { min-height: 2.5rem; }
+@container source-form (max-width: 27rem) {
+  .source-file, .file-select { width: 100%; }
+  .source-modes button { padding-inline: .25rem; gap: .25rem; }
+}
+@container source-form (max-width: 19rem) {
+  #proxy-sub-form .source-modes svg { display: none; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .submit, .cancel, .source-modes button, .file-select { min-height: 2.75rem; }
+}
+@media (max-width: 639px) {
+  .submit { flex: 2; }
+  .cancel { flex: 1; }
+}
+</style>

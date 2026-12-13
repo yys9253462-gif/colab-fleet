@@ -597,11 +597,12 @@ const statusMeta = computed(() => {
     <div
       class="console-tools flex flex-wrap items-center justify-between gap-3 border-b border-nexus-border px-4 py-3"
     >
-      <div class="flex min-w-0 items-center gap-2">
-        <Terminal class="h-4 w-4 shrink-0 text-sky-600 dark:text-sky-400" />
-        <span class="truncate text-xs font-semibold text-nexus-text">
-          原生加密交互终端 · {{ nodeLabel || "未选节点" }}
-        </span>
+      <div class="console-title flex min-w-0 flex-wrap items-center gap-2">
+        <span class="console-mark"><Terminal aria-hidden="true" /></span>
+        <div class="console-target">
+          <h3 class="text-sm font-semibold text-nexus-text">原生加密交互终端</h3>
+          <span class="text-xs text-nexus-secondary">{{ nodeLabel || "未选节点" }}</span>
+        </div>
         <StatusBadge
           :tone="statusMeta.tone"
           :label="statusMeta.label"
@@ -617,8 +618,8 @@ const statusMeta = computed(() => {
         </span>
       </div>
 
-      <div class="flex flex-wrap items-center gap-1.5">
-        <div class="inline-flex rounded-lg border border-nexus-border bg-nexus-surface p-0.5 text-[11px]">
+      <div class="console-actions flex flex-wrap items-center gap-1.5">
+        <div class="console-languages inline-flex rounded-lg border border-nexus-border bg-nexus-surface p-0.5 text-[11px]" role="group" aria-label="终端语言">
           <button
             v-for="lang in (['bash', 'python'] as const)"
             :key="lang"
@@ -665,6 +666,7 @@ const statusMeta = computed(() => {
         <button
           type="button"
           title="重连终端"
+          aria-label="重连终端"
           :disabled="!nodeId || isNodeStopped"
           class="rounded-lg border border-nexus-border bg-nexus-surface p-1.5 text-nexus-muted transition hover:text-nexus-text disabled:opacity-40"
           @click="void connectTerminal(false)"
@@ -674,6 +676,7 @@ const statusMeta = computed(() => {
         <button
           type="button"
           title="清空屏幕记录（Ctrl+L）"
+          aria-label="清空屏幕记录（Ctrl+L）"
           class="rounded-lg border border-nexus-border bg-nexus-surface p-1.5 text-nexus-muted transition hover:text-nexus-text"
           @click="lines = []; userNearBottom = true"
         >
@@ -684,9 +687,9 @@ const statusMeta = computed(() => {
 
     <!-- 6 枚快捷排障芯片（移动端触控热区 ≥36px 防误触，点击名称填入微调，点击三角直接执行） -->
     <div
-      class="flex flex-wrap items-center gap-2 border-b border-nexus-border bg-nexus-bg/60 px-3.5 py-2 text-[11px] sm:gap-1.5 sm:px-4"
+      class="console-shortcuts flex flex-wrap items-center gap-2 border-b border-nexus-border bg-nexus-bg/60 px-3.5 py-2 text-[11px] sm:gap-1.5 sm:px-4"
     >
-      <span class="text-nexus-muted">排障芯片：</span>
+      <span class="font-medium text-nexus-secondary">快捷排障</span>
       <div
         v-for="item in quickCommands"
         :key="item.label"
@@ -733,6 +736,7 @@ const statusMeta = computed(() => {
         <input
           ref="searchInputRef"
           v-model="searchQuery"
+          aria-label="历史命令关键词"
           type="text"
           placeholder="输入关键词筛选历史命令（↑/↓ 选择 · 回车填入 · Esc 关闭）..."
           class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-500"
@@ -741,6 +745,7 @@ const statusMeta = computed(() => {
         <button
           type="button"
           class="rounded p-1 text-slate-400 hover:text-white"
+          aria-label="关闭历史搜索"
           @click="searchOpen = false"
         >
           <X class="h-3.5 w-3.5" />
@@ -812,15 +817,19 @@ const statusMeta = computed(() => {
     <div class="relative border-t border-slate-300/70 dark:border-slate-800">
       <div
         ref="scrollBoxRef"
+        role="region"
+        aria-label="交互式终端输出"
+        tabindex="0"
         class="console-screen space-y-2 overflow-y-auto p-4 font-mono text-xs leading-relaxed text-slate-200"
         @scroll="handleTerminalScroll"
       >
-        <div v-if="lines.length === 0" class="max-w-prose text-sm leading-relaxed text-slate-300">
-          {{
-            isSshTarget
-              ? "点击右上角「连接终端」，系统将通过自有主机安全加密通道建立实时交互会话；切换至「远程文件管理」时本终端保持不断开。"
-              : "点击右上角「连接终端」，系统将自动签发一次性短时票据（单次消费防重放）建立实时交互会话；切换至「远程文件管理」时本终端保持连接不断开。"
-          }}
+        <div v-if="lines.length === 0" class="console-welcome">
+          <span><Terminal aria-hidden="true" /></span>
+          <p v-if="connState === 'connected'">终端已连接，等待输出。</p>
+          <p v-else-if="isNodeStopped || !nodeId">请选择在线节点后连接终端。</p>
+          <p v-else>点击「连接终端」，通过{{ isSshTarget ? "自有主机加密通道" : "一次性短时票据" }}建立交互会话。</p>
+          <p>切换到文件管理时会保留当前连接。</p>
+          <div><kbd>Ctrl + R</kbd> 搜索历史 <kbd>Ctrl + L</kbd> 清屏</div>
         </div>
         <div v-for="line in lines" :key="line.id" class="space-y-0.5">
           <pre
@@ -833,7 +842,7 @@ const statusMeta = computed(() => {
               'text-rose-400': line.kind === 'error'
             }"
           >{{ line.text }}</pre>
-          <div v-if="line.meta" class="text-[10px] text-slate-500">
+          <div v-if="line.meta" class="text-[11px] text-slate-400">
             {{ line.meta }}
           </div>
         </div>
@@ -851,13 +860,14 @@ const statusMeta = computed(() => {
     </div>
 
     <!-- 底部命令输入栏 -->
-    <div class="flex items-center gap-2 border-t border-nexus-border bg-nexus-surface p-3">
+    <div class="console-entry flex items-center gap-2 border-t border-nexus-border bg-nexus-surface p-3">
       <span class="shrink-0 font-mono text-xs font-semibold text-sky-600 dark:text-sky-400">
         $
       </span>
       <input
         ref="inputRef"
         v-model="commandInput"
+        aria-label="远端命令"
         type="text"
         :disabled="connState !== 'connected'"
         placeholder="输入远端命令并回车发送（↑/↓ 翻历史 · Ctrl+R 反搜 · Ctrl+L 清屏）..."
@@ -879,16 +889,83 @@ const statusMeta = computed(() => {
 </template>
 
 <style scoped>
+.interactive-console { container: console / inline-size; overflow-wrap: anywhere; }
+.console-tools { background: linear-gradient(108deg,var(--nexus-accent-soft), transparent 25rem); }
+.console-mark, .console-welcome > span {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  color: var(--nexus-accent);
+  background: var(--nexus-surface);
+  border: 1px solid var(--nexus-border);
+}
+.console-mark svg { width: 1.125rem; height: 1.125rem; }
+.console-target { flex: 1 1 10rem; min-width: 0; }
+.console-languages { gap: .125rem; padding: .1875rem; }
+.console-languages button[aria-pressed="true"] { color: var(--nexus-accent); background: var(--nexus-accent-soft); }
+.console-actions > button[title] { min-width: var(--nexus-control-size); }
+.console-shortcuts button { min-height: 2rem; font-size: var(--work-small); }
+.console-shortcuts > div { max-width: 100%; }
+.console-welcome {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  color: var(--console-text);
+  font: 500 var(--work-label)/1.6 var(--nexus-display);
+  gap: .375rem;
+  min-height: 100%;
+}
+.console-welcome > span {
+  margin-bottom: .5rem;
+  width: 3rem;
+  height: 3rem;
+  border-radius: .875rem;
+  background: #193455;
+  color: #8ad9ff;
+  border-color: #396088;
+}
+.console-welcome > div { margin-top: .625rem; display: flex; align-items: center; flex-wrap: wrap; justify-content: center; gap: .5rem; font-size: var(--work-small); }
+.console-welcome kbd { color: #b5d8ff; border: 1px solid #415b7e; background: var(--console-bar); padding: .125rem .4rem; border-radius: .375rem; }
+.console-screen:focus-visible { outline: 2px solid #60afff; outline-offset: -2px; }
+.console-entry { background: var(--console-bar); border-color: var(--console-border); }
+.console-entry > span { color: #74e0c4; }
+.console-entry input {
+  color-scheme: dark;
+  color: white;
+  border-color: #456181;
+  background: var(--console-bg);
+  caret-color: #74e0c4;
+}
+.console-entry input::placeholder { color: #adc1d9; }
+.console-entry input:disabled { opacity: .85; }
+.console-entry input:focus { border-color: #7bb9ff; }
+.console-entry input:focus-visible { outline: 2px solid #7bb9ff; outline-offset: -2px; }
 .console-screen {
   height: clamp(18rem, 43dvh, 32rem);
-  background: var(--console-bg);
+  background: radial-gradient(ellipse at top left, #16315a80, transparent 25rem), var(--console-bg);
   scrollbar-color: #415673 var(--console-bg);
 }
 .console-tools > div { min-width: 0; }
 .console-tools button { min-height: var(--nexus-control-size); }
+@container console (max-width: 38rem) {
+  .console-actions { width: 100%; }
+  .console-languages { width: 100%; }
+  .console-languages button { flex: 1; }
+  .console-actions > button:first-of-type { flex: 1; }
+  .console-title { width: 100%; }
+  .console-shortcuts > span { width: 100%; }
+  .console-shortcuts > div { flex: 1 1 8rem; }
+  .console-shortcuts > div button:first-child { flex: 1; }
+}
 @media (max-width: 639px), (pointer: coarse) {
   .interactive-console button { min-height: 44px; min-width: 44px; }
   .console-tools button[aria-pressed] { padding-inline: 6px; }
   .console-tools > div:first-child { flex-wrap: wrap; }
+  .console-entry .nexus-input { min-height: 44px; font-size: max(16px, var(--work-label)); }
 }
 </style>

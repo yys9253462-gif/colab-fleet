@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./gatewayDialogs.css";
 // 六模态三语言统一网关代码调试与一键连通测试弹窗（含语音转写 multipart 模板、零依赖语法着色、严格防注入转义且零明文令牌泄漏）
 import { computed, ref, watch } from "vue";
 import {
@@ -468,23 +469,18 @@ const highlightLang = computed(() =>
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <Code2 class="h-4 w-4 text-sky-500" />
+      <span class="playground-dialog-mark"><Code2 aria-hidden="true" /></span>
     </template>
 
-    <div class="space-y-4 text-xs">
+    <div class="gateway-tester space-y-4 text-xs">
       <!-- 六模态选择栏 -->
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="inline-flex flex-wrap gap-1 rounded-xl border border-nexus-border bg-nexus-elevated p-1">
+        <div class="gateway-dialog-tabs" role="group" aria-label="示例接口类型">
           <button
             v-for="item in MODALITY_LIST"
             :key="item.key"
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition"
-            :class="
-              modality === item.key
-                ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400'
-                : 'text-nexus-muted hover:text-nexus-text'
-            "
+            :aria-pressed="modality === item.key"
             @click="modality = item.key"
           >
             <MessageSquare v-if="item.key === 'chat'" class="h-3.5 w-3.5" />
@@ -604,7 +600,7 @@ const highlightLang = computed(() =>
       </div>
 
       <!-- 三语言代码预览终端（亮色柔化外框，深色画布护对比度） -->
-      <div class="overflow-hidden rounded-xl border border-slate-300/80 bg-slate-950 shadow-sm dark:border-slate-800">
+      <div class="gateway-example-code">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2">
           <div class="inline-flex items-center gap-1 rounded-lg bg-slate-950/70 p-0.5">
             <button

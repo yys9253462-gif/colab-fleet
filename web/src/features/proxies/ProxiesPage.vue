@@ -5,14 +5,14 @@ import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   AlertTriangle,
-  CheckCircle2,
+  CalendarClock,
+  FileText,
   FileEdit,
   Filter,
-  Globe,
+  Globe2,
   Link2,
   Plus,
   RefreshCw,
-  Server,
   Trash2,
   Wifi,
   Zap
@@ -21,7 +21,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
-import MetricCard from "@/shared/components/MetricCard.vue";
+import ProxyOverview from "./ProxyOverview.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
@@ -276,7 +276,7 @@ function runTestNode(node: ProxyNodeOut): void {
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="proxy-page">
     <QueryErrorBanner
       v-if="overviewQuery.isError.value"
       title="代理节点池概览加载失败"
@@ -285,34 +285,38 @@ function runTestNode(node: ProxyNodeOut): void {
       @retry="overviewQuery.refetch()"
     />
 
-    <!-- 顶部内核状态与订阅操作 -->
-    <div class="nexus-card flex flex-wrap items-center justify-between gap-3 p-3.5 sm:px-5">
-      <div class="proxy-engine flex flex-wrap items-center gap-2">
-        <StatusBadge
-          :label="overview?.engine_available ? `${overview.engine_name} 内核就绪` : '检查拨号核中'"
-          :tone="overview?.engine_available ? 'success' : 'warning'"
-          dot
-          :pulse="Boolean(overview?.engine_available)"
-          size="xs"
-        />
-        <span
-          v-if="overview?.quic_enabled"
-          title="已编译开启高速抗丢包传输协议（QUIC/Hysteria2），提升海外抢卡连接稳定度"
-          class="inline-flex cursor-help"
-        >
-          <StatusBadge label="高速抗丢包传输" tone="neutral" size="xs" />
-        </span>
-        <span
-          v-if="overview?.utls_enabled"
-          title="已编译开启浏览器指纹仿真（uTLS），降低云端握手风控拦截"
-          class="inline-flex cursor-help"
-        >
-          <StatusBadge label="指纹仿真启用" tone="neutral" size="xs" />
-        </span>
+    <header class="proxy-header">
+      <div class="proxy-title">
+        <span class="title-icon"><Globe2 aria-hidden="true" /></span>
+        <div>
+          <h2 class="text-lg font-semibold">管理代理线路</h2>
+          <div class="proxy-engine">
+            <StatusBadge
+              :label="overview?.engine_available ? `${overview.engine_name} 内核就绪` : '检查拨号核中'"
+              :tone="overview?.engine_available ? 'success' : 'warning'"
+              dot
+              :pulse="Boolean(overview?.engine_available)"
+              size="xs"
+            />
+            <span
+              v-if="overview?.quic_enabled"
+              title="已编译开启高速抗丢包传输协议（QUIC/Hysteria2），提升海外抢卡连接稳定度"
+              class="inline-flex cursor-help"
+            >
+              <StatusBadge label="高速抗丢包传输" tone="neutral" size="xs" />
+            </span>
+            <span
+              v-if="overview?.utls_enabled"
+              title="已编译开启浏览器指纹仿真（uTLS），降低云端握手风控拦截"
+              class="inline-flex cursor-help"
+            >
+              <StatusBadge label="指纹仿真启用" tone="neutral" size="xs" />
+            </span>
+          </div>
+        </div>
       </div>
-
-      <div class="proxy-actions grid w-full grid-cols-2 gap-2 text-xs sm:flex sm:w-auto sm:flex-wrap sm:items-center">
-        <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" @click="overviewQuery.refetch()">
+      <div class="proxy-actions" role="group" aria-label="代理池操作">
+        <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :aria-busy="overviewQuery.isFetching.value" @click="overviewQuery.refetch()">
           <RefreshCw class="h-3.5 w-3.5" :class="overviewQuery.isFetching.value ? 'animate-spin text-blue-500' : ''" />
           刷新
         </button>
@@ -334,7 +338,10 @@ function runTestNode(node: ProxyNodeOut): void {
           新增订阅
         </button>
       </div>
-    </div>
+    </header>
+
+    <ProxyOverview v-if="overview || overviewQuery.isLoading.value"
+      :overview="overview" :loading="overviewQuery.isLoading.value" />
 
     <BeginnerTipBanner
       tip-key="proxies_pool_guide"
@@ -346,74 +353,11 @@ function runTestNode(node: ProxyNodeOut): void {
       ]"
     />
 
-    <!-- 移动端的订阅与节点统计 -->
-    <div v-if="overview" class="grid grid-cols-2 gap-2 sm:hidden">
-      <div class="nexus-card flex items-center justify-between px-3 py-2.5">
-        <div class="min-w-0">
-          <div class="text-xs text-nexus-muted">托管订阅源</div>
-          <div class="num-tabular mt-1 text-xl font-semibold text-nexus-text">
-            {{ overview?.total_subscriptions ?? 0 }} <span class="text-xs font-normal text-nexus-muted">个</span>
-          </div>
-        </div>
-        <Link2 class="h-4 w-4 shrink-0 text-nexus-accent" />
-      </div>
-      <div class="nexus-card flex items-center justify-between px-3 py-2.5">
-        <div class="min-w-0">
-          <div class="text-xs text-nexus-muted">覆盖国家/地区</div>
-          <div class="num-tabular mt-1 text-xl font-semibold text-nexus-text">
-            {{ regions.length }} <span class="text-xs font-normal text-nexus-muted">区</span>
-          </div>
-        </div>
-        <Globe class="h-4 w-4 shrink-0 text-nexus-accent" />
-      </div>
-      <div class="nexus-card flex items-center justify-between px-3 py-2.5">
-        <div class="min-w-0">
-          <div class="text-xs text-nexus-muted">节点总数 / 启用</div>
-          <div class="num-tabular mt-1 text-xl font-semibold text-nexus-text">
-            {{ overview?.total_nodes ?? 0 }}
-            <span class="text-xs font-normal text-nexus-muted">/ {{ overview?.enabled_nodes ?? 0 }}</span>
-          </div>
-        </div>
-        <Server class="h-4 w-4 shrink-0 text-nexus-muted" />
-      </div>
-      <div class="nexus-card flex items-center justify-between px-3 py-2.5">
-        <div class="min-w-0">
-          <div class="text-xs text-nexus-muted">谷歌测活健康</div>
-          <div class="num-tabular mt-1 text-xl font-semibold text-emerald-700 dark:text-emerald-300">
-            {{ overview?.healthy_nodes ?? 0 }} <span class="text-xs font-normal text-nexus-muted">连通</span>
-          </div>
-        </div>
-        <CheckCircle2 class="h-4 w-4 shrink-0 text-emerald-500" />
-      </div>
-    </div>
-
-    <!-- 平板及桌面端四格完整指标卡 -->
-    <div v-if="overview || overviewQuery.isLoading.value" class="hidden gap-4 sm:grid sm:grid-cols-2 xl:grid-cols-4">
-      <MetricCard label="托管订阅源" :value="overview?.total_subscriptions ?? 0" unit="个" :loading="overviewQuery.isLoading.value" tone="indigo">
-        <template #icon><Link2 class="h-4 w-4" /></template>
-      </MetricCard>
-      <MetricCard label="覆盖国家 / 地区" :value="regions.length" unit="区" :loading="overviewQuery.isLoading.value" tone="sky">
-        <template #icon><Globe class="h-4 w-4" /></template>
-      </MetricCard>
-      <MetricCard
-        label="节点总数"
-        :value="overview?.total_nodes ?? 0"
-        unit="个"
-        :subtitle="`当前启用 ${overview?.enabled_nodes ?? 0} 个`"
-        :loading="overviewQuery.isLoading.value"
-        tone="default"
-      >
-        <template #icon><Server class="h-4 w-4" /></template>
-      </MetricCard>
-      <MetricCard label="谷歌测活健康" :value="overview?.healthy_nodes ?? 0" unit="个连通" :loading="overviewQuery.isLoading.value" tone="emerald">
-        <template #icon><CheckCircle2 class="h-4 w-4" /></template>
-      </MetricCard>
-    </div>
-
-    <!-- 首次加载骨架屏（防跨国 RTT 下先闪空态） -->
-    <div v-if="overviewQuery.isLoading.value && !overview" class="space-y-4">
-      <div class="nexus-card grid gap-3 p-5 sm:grid-cols-2 lg:grid-cols-4">
-        <div v-for="i in 4" :key="i" class="nexus-skeleton h-28 w-full rounded-2xl" />
+    <div v-if="overviewQuery.isLoading.value && !overview" class="nexus-card grid gap-4 p-5"
+      role="status" aria-label="正在加载订阅与节点">
+      <div class="nexus-skeleton h-6 w-40 max-w-full" />
+      <div class="subscription-grid">
+        <div v-for="n in 2" :key="n" class="nexus-skeleton h-24" />
       </div>
     </div>
 
@@ -431,92 +375,51 @@ function runTestNode(node: ProxyNodeOut): void {
 
     <!-- 有订阅或节点时再展示订阅源 + 大号国旗墙 + 节点明细 -->
     <template v-else-if="overview && !isTotallyEmpty">
-      <section v-if="subscriptions.length > 0" class="nexus-card p-4 sm:p-5">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 class="text-base font-semibold text-nexus-text">代理订阅源（{{ subscriptions.length }}）</h2>
-          <button
-            type="button"
-            class="text-xs font-semibold text-nexus-accent hover:underline max-sm:min-h-11"
-            @click="openAddSubModal"
-          >
-            + 继续导入
-          </button>
+      <section v-if="subscriptions.length > 0" class="nexus-card subscriptions">
+        <div class="subscription-header">
+          <h2><span class="section-icon"><Link2 aria-hidden="true" /></span>代理订阅源（{{ subscriptions.length }}）</h2>
+          <button type="button" class="add-more" @click="openAddSubModal">+ 继续导入</button>
         </div>
 
-        <div class="subscription-grid grid gap-3">
-          <div
-            v-for="sub in subscriptions"
-            :key="sub.id"
-            class="subscription-card flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-nexus-border bg-nexus-elevated/35 p-3.5 text-xs"
-            :class="{ 'is-selected': activeSubFilterId === sub.id }"
-          >
-            <div class="min-w-0 flex-[1_1_14rem] space-y-1.5">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="min-w-0 text-sm font-semibold text-nexus-text [overflow-wrap:anywhere]">{{ sub.name }}</span>
+        <div class="subscription-grid">
+          <div v-for="sub in subscriptions" :key="sub.id" class="subscription-card"
+            :class="{ 'is-selected': activeSubFilterId === sub.id }">
+            <div class="subscription-body">
+              <span class="source-icon" :class="{ raw: sub.source_type !== 'url' }" aria-hidden="true">
+                <component :is="sub.source_type === 'url' ? Link2 : FileText" />
+              </span>
+              <div class="subscription-name">
+                <span class="text-sm font-semibold">{{ sub.name }}</span>
                 <StatusBadge :label="sub.source_type === 'url' ? '订阅链接' : '节点文本'" tone="neutral" size="xs" />
-                <span class="num-tabular text-xs text-nexus-muted">
-                  {{ sub.region_count }} 区 · {{ sub.node_count }} 点 · {{ sub.healthy_node_count }} 健康
-                </span>
               </div>
-              <div class="flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-nexus-muted">
-                <span
-                  v-if="sub.url_masked"
-                  class="max-w-full truncate font-mono"
-                  :title="maskSensitive(sub.url_masked, ui.privacyMask)"
-                >
-                  {{ maskSensitive(sub.url_masked, ui.privacyMask) }}
-                </span>
-                <span v-if="sub.last_synced_at">同步于 {{ formatShortTime(sub.last_synced_at) }}</span>
+              <div class="subscription-meta">
+                <span class="num-tabular">{{ sub.region_count }} 区 · {{ sub.node_count }} 点 · {{ sub.healthy_node_count }} 健康</span>
+                <span v-if="sub.last_synced_at" class="sync-time"><CalendarClock aria-hidden="true" />同步于 {{ formatShortTime(sub.last_synced_at) }}</span>
               </div>
-              <div v-if="sub.last_error" class="flex items-start gap-1 text-xs text-rose-600 dark:text-rose-400">
-                <AlertTriangle class="mt-0.5 h-3 w-3 shrink-0" />
-                <span class="min-w-0 [overflow-wrap:anywhere]">{{ sub.last_error }}</span>
+              <span v-if="sub.url_masked" class="source-address truncate font-mono"
+                :title="maskSensitive(sub.url_masked, ui.privacyMask)">
+                {{ maskSensitive(sub.url_masked, ui.privacyMask) }}
+              </span>
+              <div v-if="sub.last_error" class="subscription-error">
+                <AlertTriangle aria-hidden="true" /><span>{{ sub.last_error }}</span>
               </div>
             </div>
 
-            <div class="grid w-full grid-cols-3 gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
-              <button
-                type="button"
-                class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium transition-colors sm:min-h-9"
-                :aria-pressed="activeSubFilterId === sub.id"
-                :class="
-                  activeSubFilterId === sub.id
-                    ? 'bg-nexus-accent-soft text-nexus-accent'
-                    : 'text-nexus-secondary hover:bg-nexus-surface hover:text-nexus-accent'
-                "
-                @click="toggleSubFilter(sub.id)"
-              >
-                <Filter class="h-3 w-3" />
+            <div class="subscription-tools">
+              <button type="button" :aria-pressed="activeSubFilterId === sub.id" @click="toggleSubFilter(sub.id)">
+                <Filter aria-hidden="true" />
                 {{ activeSubFilterId === sub.id ? "已筛本源" : "看节点" }}
               </button>
-              <button
-                v-if="sub.source_type === 'url'"
-                type="button"
-                :disabled="syncingSubIds.has(sub.id)"
-                class="nexus-btn-secondary min-h-11 px-2 sm:min-h-9"
-                @click="syncSubMutation.mutate(sub.id)"
-              >
-                <RefreshCw class="h-3.5 w-3.5 text-nexus-accent" :class="syncingSubIds.has(sub.id) ? 'animate-spin' : ''" />
+              <button v-if="sub.source_type === 'url'" type="button" :disabled="syncingSubIds.has(sub.id)"
+                :aria-busy="syncingSubIds.has(sub.id)" @click="syncSubMutation.mutate(sub.id)">
+                <RefreshCw aria-hidden="true" :class="{ 'motion-safe:animate-spin': syncingSubIds.has(sub.id) }" />
                 同步
               </button>
-              <button
-                v-else
-                type="button"
-                class="nexus-btn-secondary min-h-11 px-2 sm:min-h-9"
-                title="原地覆盖粘贴型订阅正文，保留节点编号与停用状态"
-                @click="openRawSubEditor(sub)"
-              >
-                <FileEdit class="h-3.5 w-3.5 text-nexus-accent" />
-                更新正文
+              <button v-else type="button" title="原地覆盖粘贴型订阅正文，保留节点编号与停用状态"
+                @click="openRawSubEditor(sub)">
+                <FileEdit aria-hidden="true" /> 更新正文
               </button>
-              <button
-                type="button"
-                class="inline-flex min-h-11 items-center justify-center gap-1.5 rounded-lg px-2 py-1 font-medium text-rose-700 hover:bg-rose-500/10 dark:text-rose-300 sm:min-h-9"
-                @click="pendingDeleteSub = sub"
-              >
-                <Trash2 class="h-3 w-3" />
-                删除
-              </button>
+              <button type="button" @click="pendingDeleteSub = sub"><Trash2 aria-hidden="true" /> 删除</button>
             </div>
           </div>
         </div>
@@ -584,18 +487,133 @@ function runTestNode(node: ProxyNodeOut): void {
 </template>
 
 <style scoped>
-.subscription-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 31rem), 1fr)); }
+.proxy-page {
+  container: proxy / inline-size;
+  --proxy-small: calc(.75rem * var(--nexus-font-scale));
+  --proxy-space: clamp(.875rem, 1.35vw, 1.25rem);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--nexus-section-gap);
+  font-size: var(--proxy-small);
+  color: var(--nexus-text);
+}
+.proxy-header, .proxy-title, .proxy-engine, .proxy-actions, .subscription-header, .subscription-header h2,
+.subscription-name, .subscription-meta, .sync-time, .subscription-tools, .subscription-tools button {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+}
+.proxy-header, .subscription-header { justify-content: space-between; flex-wrap: wrap; }
+.proxy-header, .proxy-title { gap: .75rem; }
+.proxy-title > div { min-width: 0; }
+.proxy-engine { margin-top: .25rem; gap: .375rem; flex-wrap: wrap; }
+.proxy-engine :deep(span) { white-space: normal; overflow-wrap: anywhere; }
+.title-icon, .section-icon, .source-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--nexus-accent);
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  background: var(--nexus-accent-soft);
+}
+.title-icon {
+  width: 2.875rem;
+  height: 2.875rem;
+  border-radius: .875rem;
+  border: 1px solid rgb(var(--nexus-accent-rgb) / .16);
+  background: linear-gradient(135deg, var(--nexus-surface), var(--nexus-accent-soft));
+  box-shadow: var(--nexus-shadow-card);
+}
+.title-icon svg { width: 1.4rem; height: 1.4rem; }
+.section-icon svg, .source-icon svg { width: 1.125rem; height: 1.125rem; }
+.proxy-actions { flex-wrap: wrap; }
+.proxy-actions button { min-height: max(2.25rem, var(--nexus-control-size)); }
+.proxy-actions button > svg { width: 1rem; height: 1rem; flex: none; }
+.proxy-actions button:nth-child(2) svg { color: var(--nexus-positive); }
+.proxy-actions .nexus-btn-primary { box-shadow: var(--nexus-shadow-glow); }
+.subscriptions { padding: var(--proxy-space); }
+.subscription-header { margin-bottom: .875rem; }
+.subscription-header h2 { font-size: calc(1rem * var(--nexus-font-scale)); font-weight: 650; }
+.add-more { color: var(--nexus-accent); font-weight: 600; min-height: 2.25rem; padding-inline: .6rem; border-radius: var(--nexus-control-radius); }
+.add-more:hover { background: var(--nexus-accent-soft); }
+.subscription-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 29rem), 1fr));
+  gap: .75rem;
+}
+.subscription-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: .75rem;
+  padding: .8125rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: .875rem;
+  background: linear-gradient(115deg, rgb(var(--nexus-accent-rgb) / .035), transparent 65%);
+}
 .subscription-card.is-selected {
   border-color: rgb(var(--nexus-accent-rgb) / .55);
   background: var(--nexus-accent-soft);
 }
-.subscription-card .num-tabular { font-family: var(--nexus-display); }
-@media (max-width: 27rem) {
-  .proxy-engine { column-gap: .35rem; }
-  .proxy-actions > button { min-width: 0; padding-inline: .375rem; }
+.subscription-body {
+  display: grid;
+  gap: .375rem .75rem;
+  grid-template-columns: auto minmax(0,1fr);
+  min-width: 0;
+  flex: 1 1 15rem;
+  overflow-wrap: anywhere;
 }
-@media (min-width: 40rem) and (max-width: 55rem) {
+.source-icon { grid-row: 1 / 3; width: 2.375rem; height: 2.375rem; }
+.source-icon.raw { @apply bg-teal-500/10 text-teal-700 dark:text-teal-300; }
+.subscription-name, .subscription-meta { flex-wrap: wrap; row-gap: .25rem; }
+.subscription-meta { color: var(--nexus-secondary); }
+.sync-time { color: var(--nexus-muted); gap: .25rem; }
+.sync-time svg { width: 1em; height: 1em; }
+.source-address, .subscription-error { grid-column: 1 / -1; }
+.source-address { color: var(--nexus-muted); }
+.subscription-error { @apply flex items-start gap-1.5 rounded-lg bg-rose-500/10 px-2 py-1.5 text-rose-700 dark:text-rose-300; }
+.subscription-error svg { width: 1.15em; height: 1.15em; flex: none; margin-top: .125rem; }
+.subscription-tools { gap: .25rem; flex: 1 0 auto; max-width: 100%; flex-wrap: wrap; justify-content: flex-end; }
+.subscription-tools button {
+  min-height: 2.25rem;
+  padding: .375rem .55rem;
+  gap: .375rem;
+  border-radius: var(--nexus-control-radius);
+  justify-content: center;
+  font-weight: 550;
+  color: var(--nexus-secondary);
+}
+.subscription-tools button:nth-child(2), .subscription-tools [aria-pressed="true"] {
+  background: var(--nexus-accent-soft);
+  color: var(--nexus-accent);
+}
+.subscription-tools button:disabled { opacity: .55; cursor: not-allowed; }
+.subscription-tools button:last-child { @apply text-rose-700 hover:bg-rose-500/10 dark:text-rose-300; }
+.subscription-tools button:not(:last-child):enabled:hover { color: var(--nexus-accent); background: var(--nexus-elevated); }
+.subscription-tools svg { width: 1.16em; height: 1.16em; flex: none; }
+@container proxy (max-width: 55rem) {
   .proxy-actions { width: 100%; }
-  .proxy-actions > button { flex: 1 1 auto; }
+  .proxy-actions button { flex: auto; }
+}
+@container proxy (max-width: 34rem) {
+  .proxy-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .proxy-actions button { min-width: 0; padding-inline: .25rem; }
+  .title-icon { width: 2.5rem; height: 2.5rem; }
+  .subscription-tools { width: 100%; display: grid; grid-template-columns: 1fr 1.25fr 1fr; padding-top: .5rem; border-top: 1px solid var(--nexus-border); }
+  .subscription-tools button { padding-inline: .15rem; }
+  .subscription-body { column-gap: .5rem; }
+  .source-icon { width: 1.875rem; height: 1.875rem; }
+}
+@container proxy (max-width: 20rem) {
+  .subscription-tools svg { display: none; }
+  .subscription-tools button { text-wrap: balance; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .add-more, .proxy-actions button, .subscription-tools button { min-height: 2.75rem; }
 }
 </style>

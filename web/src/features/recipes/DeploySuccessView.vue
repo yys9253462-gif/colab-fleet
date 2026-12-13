@@ -162,14 +162,14 @@ function handleDiagnosisAction(kind: string): void {
     </template>
 
     <!-- 统一网关接入三件套 -->
-    <div v-if="deployment.gateway_access" class="space-y-3">
+    <div v-if="deployment.gateway_access" class="deployment-connection space-y-3">
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-3">
           <div class="mb-1 flex items-center justify-between text-nexus-muted">
             <span>统一接口地址</span>
             <CopyButton :text="deployment.gateway_access.base_url" toast-target="接口地址" size="xs" />
           </div>
-          <div class="truncate font-mono font-semibold text-nexus-text">
+          <div class="break-all font-mono font-semibold text-nexus-text">
             {{ deployment.gateway_access.base_url }}
           </div>
         </div>
@@ -179,7 +179,7 @@ function handleDiagnosisAction(kind: string): void {
             <span>模型标识</span>
             <CopyButton :text="deployment.gateway_access.model_name" toast-target="模型标识" size="xs" />
           </div>
-          <div class="truncate font-mono font-semibold text-nexus-text">
+          <div class="break-all font-mono font-semibold text-nexus-text">
             {{ deployment.gateway_access.model_name }}
           </div>
         </div>
@@ -212,7 +212,7 @@ function handleDiagnosisAction(kind: string): void {
         :fresh-key="deployment.gateway_access.api_key || undefined"
       />
 
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+      <div class="deploy-next flex flex-wrap items-center justify-between gap-2 pt-1">
         <span class="text-[11px] text-nexus-muted">
           {{
             isFailed

@@ -174,14 +174,15 @@ function exportLogsCsv(): void {
 </script>
 
 <template>
-  <div class="space-y-3 pb-3 text-xs">
+  <div class="gateway-calls space-y-3 pb-3 text-xs">
     <!-- 筛选与导出工具条 -->
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+      <div class="call-filters">
         <div class="relative w-full sm:w-44">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
           <input
             v-model="modelFilter"
+            aria-label="按模型名筛选"
             type="text"
             placeholder="按模型名筛选..."
             class="nexus-input py-1.5 pl-8 pr-2.5"

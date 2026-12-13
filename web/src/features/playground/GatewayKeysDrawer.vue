@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./gatewayDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 统一网关密钥企业级细粒度策略治理抽屉（新建/在线编辑、有效期与临期倒计时、模型白名单多选、MCP 读写分级与 24 小时用量统计）
 import { computed, ref } from "vue";
@@ -282,17 +283,16 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <KeyRound class="h-4 w-4 text-amber-500" />
+      <span class="playground-dialog-mark keys"><KeyRound aria-hidden="true" /></span>
     </template>
 
-    <div class="space-y-4 pb-5 text-xs">
+    <div class="gateway-access space-y-4 pb-5 text-xs">
       <!-- 抽屉页签切换 -->
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="inline-flex max-w-full flex-nowrap overflow-x-auto rounded-xl border border-nexus-border bg-nexus-elevated p-1">
+        <div class="gateway-dialog-tabs" role="group" aria-label="网关管理视图">
           <button
             type="button"
-            class="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 font-medium transition sm:min-h-0"
-            :class="drawerTab === 'keys' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+            :aria-pressed="drawerTab === 'keys'"
             @click="drawerTab = 'keys'"
           >
             <KeyRound class="h-3.5 w-3.5" />
@@ -300,8 +300,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
           </button>
           <button
             type="button"
-            class="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 font-medium transition sm:min-h-0"
-            :class="drawerTab === 'requests' ? 'bg-nexus-surface text-sky-600 shadow-sm dark:text-sky-400' : 'text-nexus-muted hover:text-nexus-text'"
+            :aria-pressed="drawerTab === 'requests'"
             @click="drawerTab = 'requests'"
           >
             <Activity class="h-3.5 w-3.5" />
@@ -340,7 +339,7 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
 
       <div v-else class="space-y-4">
         <!-- 近 24 小时统计概览（手机端紧凑 2×2 条带省出首屏空间，平板及桌面展开四列） -->
-        <div v-if="stats" class="grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
+        <div v-if="stats" class="key-summary grid grid-cols-2 gap-2 sm:grid-cols-4 sm:gap-3">
           <div class="rounded-xl border border-nexus-border bg-nexus-elevated p-2.5 sm:p-3">
             <div class="text-[11px] text-nexus-muted">近 24 小时总调用</div>
             <div class="mt-0.5 flex items-baseline gap-1.5 sm:mt-1 sm:block">

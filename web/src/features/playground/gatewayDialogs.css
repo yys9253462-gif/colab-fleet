@@ -1,0 +1,105 @@
+/* 两个弹窗经 Teleport 挂载在页面根部。公共规则只作用于网关工具。 */
+.playground-dialog-mark {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  background: var(--nexus-accent-soft);
+  color: var(--nexus-accent);
+}
+.playground-dialog-mark.keys { @apply bg-amber-500/10 text-amber-800 dark:text-amber-300; }
+.playground-dialog-mark svg { width: 1.125rem; height: 1.125rem; }
+.gateway-access, .gateway-tester {
+  container: gateway-dialog / inline-size;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+  font-size: calc(.75rem * var(--nexus-font-scale));
+}
+.gateway-dialog-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem;
+  min-width: 0;
+  border-radius: .875rem;
+  padding: .25rem;
+  background: var(--nexus-elevated);
+}
+.gateway-dialog-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .375rem;
+  min-height: 2.25rem;
+  padding: .375rem .75rem;
+  color: var(--nexus-secondary);
+  border-radius: var(--nexus-control-radius);
+  font-weight: 600;
+}
+.gateway-dialog-tabs button svg { flex: none; width: 1rem; height: 1rem; }
+.gateway-dialog-tabs button:hover { color: var(--nexus-accent); }
+.gateway-dialog-tabs button[aria-pressed="true"] {
+  color: white;
+  background: var(--nexus-primary);
+  box-shadow: var(--nexus-shadow-glow);
+}
+.gateway-access :is(label,input,select,textarea), .gateway-tester :is(label,input,select,textarea) { min-width: 0; }
+.gateway-tester label > span:first-child, .gateway-policy label > span:first-child {
+  font-weight: 600;
+  color: var(--nexus-secondary);
+}
+.gateway-tester .nexus-btn-secondary, .gateway-access .nexus-btn-secondary { min-height: 2.25rem; }
+.gateway-tester .gateway-example-code {
+  border-radius: .875rem;
+  overflow: hidden;
+  background: #0c192e;
+  color-scheme: dark;
+  border: 1px solid #203656;
+}
+.gateway-example-code > div:first-child { background: linear-gradient(110deg,#163764,#132039); }
+.gateway-example-code pre { font-size: calc(.75rem * var(--nexus-font-scale)); line-height: 1.7; }
+.gateway-example-code pre [aria-hidden="true"] { color: #99aecb; }
+.gateway-access .key-summary > div {
+  min-width: 0;
+  background: radial-gradient(ellipse at top right, rgb(var(--tone) / .13), transparent 70%), var(--nexus-surface);
+}
+.gateway-access .key-summary > div:first-child {
+  background: linear-gradient(110deg, #112d62, #1853c8);
+  border-color: #2256b9;
+}
+.gateway-access .key-summary > div:first-child :is(.text-nexus-text, .text-nexus-muted) { color: white; }
+.gateway-access .key-summary > div:nth-child(2) { --tone: 16 185 129; }
+.gateway-access .key-summary > div:nth-child(3) { --tone: 88 95 244; }
+.gateway-access .key-summary > div:nth-child(4) { --tone: 245 158 11; }
+.gateway-access .key-summary .tabular-nums { font-family: var(--nexus-display); }
+.gateway-access .key-summary .flex { flex-wrap: wrap; row-gap: .125rem; }
+.gateway-access .gateway-policy { background-image: linear-gradient(115deg, rgb(var(--nexus-accent-rgb) / .04), transparent 70%); }
+.gateway-policy .policy-heading, .gateway-calls .call-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+}
+.gateway-policy .policy-heading { font-weight: 600; font-size: var(--nexus-label-size); color: var(--nexus-text); }
+.gateway-policy .policy-heading > svg { width: 1rem; height: 1rem; color: var(--nexus-accent); }
+.gateway-policy .policy-heading .truncate { max-width: min(100%,16rem); }
+.gateway-calls .call-filters { flex: 1 1 auto; }
+.gateway-calls .call-filters .nexus-select { flex: 1 1 8rem; min-height: 2.375rem; max-width: 16rem; }
+.gateway-access thead { color: var(--nexus-secondary); }
+.gateway-access tbody tr:hover { background-color: rgb(var(--nexus-accent-rgb) / .045); }
+@container gateway-dialog (max-width: 40rem) {
+  .gateway-dialog-tabs { display: grid; width: 100%; grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .gateway-access .gateway-dialog-tabs { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .gateway-dialog-tabs button { padding-inline: .375rem; text-wrap: balance; }
+  .gateway-calls .call-filters .nexus-select { max-width: 100%; }
+  .gateway-access .key-summary { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@container gateway-dialog (max-width: 22rem) {
+  .gateway-dialog-tabs button > svg { display: none; }
+  .gateway-calls .call-filters .nexus-select { flex-basis: 100%; }
+}
+@media (max-width: 639px), (pointer: coarse) {
+  .gateway-dialog-tabs button, .gateway-tester .nexus-btn-secondary, .gateway-access .nexus-btn-secondary,
+  .gateway-calls .call-filters .nexus-select { min-height: 2.75rem; }
+}

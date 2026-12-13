@@ -7,6 +7,10 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Globe2,
+  Server,
+  Timer,
+  X,
   Power,
   PowerOff,
   Search,
@@ -231,12 +235,12 @@ function protocolBadgeMeta(raw: string) {
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="proxy-directory">
     <!-- 国家与地区分布国旗墙（手机端双列紧致 + 超 6 国默认折叠，大幅缩短直达节点距离） -->
-    <section v-if="regions.length > 0" class="nexus-card space-y-3.5 p-4 sm:p-5">
+    <section v-if="regions.length > 0" class="nexus-card region-panel">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h2 class="text-base font-semibold text-nexus-text">国家与地区分布（{{ regions.length }} 区）</h2>
+          <h2 class="section-heading"><span class="section-icon"><Globe2 aria-hidden="true" /></span>国家与地区分布（{{ regions.length }} 区）</h2>
           <p class="mt-0.5 text-xs text-nexus-muted">
             点击任意国旗卡片筛选该区节点，支持按国家整区启停或单区并发测活
           </p>
@@ -263,23 +267,18 @@ function protocolBadgeMeta(raw: string) {
       </div>
 
       <template v-if="regionCardsExpanded">
-        <div class="grid grid-cols-1 gap-2.5 min-[360px]:grid-cols-2 sm:gap-3 min-[1120px]:grid-cols-3 min-[1360px]:grid-cols-4">
+        <div class="region-grid">
           <div
             v-for="(r, idx) in regions"
             :key="r.region_code"
-            class="region-card group relative min-w-0 cursor-pointer flex-col justify-between gap-2 rounded-xl border px-2.5 pb-1.5 pt-3 transition-colors sm:gap-3 sm:px-3.5 sm:pt-3.5"
-            :class="[
-              idx >= MOBILE_REGION_COLLAPSE_LIMIT && !showAllRegionsMobile && selectedRegion !== r.region_code
-                ? 'hidden sm:flex'
-                : 'flex',
-              selectedRegion === r.region_code
-                ? 'border-nexus-accent/65 bg-nexus-accent-soft'
-                : 'border-nexus-border bg-nexus-surface hover:border-nexus-accent/40 hover:bg-nexus-elevated/40'
-            ]"
+            class="region-card group"
+            :data-selected="selectedRegion === r.region_code"
+            :class="idx >= MOBILE_REGION_COLLAPSE_LIMIT && !showAllRegionsMobile && selectedRegion !== r.region_code
+              ? 'hidden sm:flex' : 'flex'"
             @click="selectRegionCard(r.region_code)"
           >
             <div class="space-y-2">
-              <div class="flex flex-wrap items-start justify-between gap-1.5 sm:gap-2">
+              <div class="region-head">
                 <div class="flex min-w-0 items-center gap-2 sm:gap-2.5">
                   <RegionFlag :code="r.region_code" size="sm" class="sm:hidden" />
                   <RegionFlag :code="r.region_code" size="md" class="hidden sm:inline-flex" />
@@ -287,13 +286,13 @@ function protocolBadgeMeta(raw: string) {
                     <div class="flex items-center gap-1">
                       <button
                         type="button"
-                        class="truncate text-left text-sm font-semibold text-nexus-text group-hover:text-nexus-accent"
+                        class="region-name"
                         :title="r.region_label"
                         :aria-pressed="selectedRegion === r.region_code"
                       >
                         {{ r.region_label }}
                       </button>
-                      <span class="hidden text-xs text-nexus-muted sm:inline">
+                      <span class="country-code">
                         {{ r.region_code }}
                       </span>
                     </div>
@@ -306,18 +305,14 @@ function protocolBadgeMeta(raw: string) {
                         推荐
                       </span>
                       <span v-else class="text-nexus-muted">常规</span>
-                      <span v-if="r.best_latency_ms" class="num-tabular text-nexus-muted">
-                        · {{ formatLatencyMs(r.best_latency_ms) }}
-                      </span>
+                      <span class="region-status text-nexus-muted">{{ r.enabled_nodes > 0 ? "已启用" : "已停用" }}</span>
                     </div>
                   </div>
                 </div>
-                <StatusBadge
-                  class="hidden sm:inline-flex"
-                  :label="r.enabled_nodes > 0 ? '已启用' : '已停用'"
-                  :tone="r.enabled_nodes > 0 ? 'success' : 'neutral'"
-                  size="xs"
-                />
+                <span class="region-time" :class="{ 'has-reading': r.enabled_nodes > 0 && r.best_latency_ms != null }">
+                  <Timer aria-hidden="true" />
+                  {{ r.enabled_nodes === 0 ? "已停用" : r.best_latency_ms == null ? "暂无延迟" : formatLatencyMs(r.best_latency_ms) }}
+                </span>
               </div>
 
               <!-- 健康率细条 -->
@@ -326,21 +321,13 @@ function protocolBadgeMeta(raw: string) {
                   <span class="num-tabular">健康 {{ r.healthy_nodes }}/{{ r.total_nodes }}</span>
                   <span class="num-tabular">启用 {{ r.enabled_nodes }}</span>
                 </div>
-                <div class="h-1 w-full overflow-hidden rounded-full bg-nexus-elevated" aria-hidden="true">
-                  <div
-                    class="h-full rounded-full transition-[width] duration-300"
-                    :class="
-                      r.healthy_nodes > 0
-                        ? 'bg-teal-500'
-                        : 'bg-nexus-muted/50'
-                    "
-                    :style="{ width: `${regionHealthPercent(r)}%` }"
-                  />
+                <div class="region-track" aria-hidden="true">
+                  <div :style="{ width: `${regionHealthPercent(r)}%` }" />
                 </div>
               </div>
             </div>
 
-            <div class="region-actions flex flex-wrap items-center gap-1 border-t border-nexus-border pt-1 text-xs sm:gap-1.5">
+            <div class="region-actions">
               <button
                 type="button"
                 :disabled="togglingRegionCode === r.region_code"
@@ -386,17 +373,17 @@ function protocolBadgeMeta(raw: string) {
     </section>
 
     <!-- 节点明细区（移动端零横滚指尖卡片视图 + 桌面端五列高清表） -->
-    <section ref="tableSectionRef" class="nexus-card space-y-4 p-4 sm:p-5">
+    <section ref="tableSectionRef" class="node-panel nexus-card">
       <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="flex flex-wrap items-center gap-2">
-          <h2 class="text-base font-semibold text-nexus-text">代理节点明细</h2>
+          <h2 class="section-heading"><span class="section-icon"><Server aria-hidden="true" /></span>代理节点明细</h2>
           <span class="num-tabular text-xs text-nexus-muted">
             {{ selectedRegion === "ALL" ? "全部地区" : selectedRegion }} · {{ filteredNodes.length }} 个
           </span>
         </div>
 
-        <div class="flex w-full flex-wrap items-center gap-2 text-xs sm:w-auto">
-          <div class="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-xl bg-nexus-elevated p-1 max-sm:w-full">
+        <div class="node-filters">
+          <div class="node-filter-group" role="group" aria-label="按节点状态筛选">
             <button
               v-for="tab in ([
                 { k: 'all', l: '全部' },
@@ -407,15 +394,8 @@ function protocolBadgeMeta(raw: string) {
               ] as const)"
               :key="tab.k"
               type="button"
-              class="min-h-11 flex-1 rounded-lg px-1 py-1 font-medium transition-colors sm:min-h-8 sm:flex-none sm:px-2.5"
+              :class="{ failed: tab.k === 'failed' }"
               :aria-pressed="statusFilter === tab.k"
-              :class="
-                statusFilter === tab.k
-                  ? tab.k === 'failed'
-                    ? 'bg-rose-500/15 text-rose-600 shadow-sm dark:text-rose-300'
-                    : 'bg-nexus-surface text-nexus-accent shadow-sm'
-                  : 'text-nexus-muted hover:text-nexus-text'
-              "
               @click="statusFilter = tab.k"
             >
               {{ tab.l }}
@@ -435,15 +415,18 @@ function protocolBadgeMeta(raw: string) {
             </option>
           </select>
 
-          <div class="relative min-w-0 flex-1 sm:w-52 sm:flex-none">
+          <div class="node-search">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
             <input
               v-model="searchKeyword"
               type="text"
               placeholder="搜节点名、国家或协议..."
-              class="nexus-input min-h-11 pl-8 pr-3 sm:min-h-10"
+              class="nexus-input min-h-11 pl-8 pr-9 sm:min-h-10"
               aria-label="搜索代理节点"
+              @keydown.esc="searchKeyword = ''"
             />
+            <button v-if="searchKeyword" type="button" aria-label="清空搜索"
+              @click="searchKeyword = ''"><X aria-hidden="true" /></button>
           </div>
 
           <button
@@ -467,7 +450,7 @@ function protocolBadgeMeta(raw: string) {
       <!-- 异常节点批量治理快捷条 -->
       <div
         v-if="failedCount > 0"
-        class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-rose-500/6 px-3.5 py-2.5 text-xs"
+        class="failure-actions"
       >
         <span class="text-nexus-secondary">
           检测到 <strong class="font-mono font-semibold text-rose-700 dark:text-rose-300">{{ failedCount }}</strong> 个测活失败节点
@@ -514,8 +497,8 @@ function protocolBadgeMeta(raw: string) {
           <div
             v-for="node in pagedNodes"
             :key="node.id"
-            class="space-y-2.5 rounded-xl bg-nexus-elevated/45 p-3.5 text-xs"
-            :class="!node.enabled ? 'opacity-75' : ''"
+            class="node-mobile-card space-y-2.5 rounded-xl bg-nexus-elevated/45 p-3.5 text-xs"
+            :data-active="node.enabled"
           >
             <div class="flex items-start justify-between gap-2">
               <div class="flex min-w-0 items-start gap-2">
@@ -566,7 +549,7 @@ function protocolBadgeMeta(raw: string) {
               {{ node.last_error }}
             </p>
 
-            <div class="grid grid-cols-3 gap-2 border-t border-nexus-border pt-2">
+            <div class="mobile-actions grid grid-cols-3 gap-2 border-t border-nexus-border pt-2">
               <button
                 type="button"
                 :disabled="testingScope !== null"
@@ -598,8 +581,8 @@ function protocolBadgeMeta(raw: string) {
         </div>
 
         <!-- 平板及桌面端五列高清明细表（≥768px） -->
-        <div class="hidden min-w-0 overflow-x-auto rounded-xl md:block">
-          <table class="w-full min-w-[660px] text-left text-xs [overflow-wrap:anywhere]">
+        <div class="node-table hidden min-w-0 overflow-x-auto rounded-xl md:block">
+          <table class="w-full text-left text-xs [overflow-wrap:anywhere]">
             <thead>
               <tr class="border-b border-nexus-border bg-nexus-elevated/75 text-nexus-secondary [&>th]:py-3">
                 <th class="px-3 font-semibold">节点名称与主机</th>
@@ -617,14 +600,17 @@ function protocolBadgeMeta(raw: string) {
               >
                 <td class="px-3 py-3">
                   <div class="text-sm font-semibold text-nexus-text">{{ node.name }}</div>
+                  <div v-if="subscriptions.length > 1 && subNameById[node.subscription_id]" class="node-source">
+                    {{ subNameById[node.subscription_id] }}
+                  </div>
                   <div class="mt-0.5 font-mono text-xs text-nexus-muted">
                     {{ maskSensitive(`${node.server_masked}:${node.port}`, ui.privacyMask) }}
                   </div>
                 </td>
                 <td class="py-2.5 pr-3">
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
                     <RegionFlag :code="node.region_code" size="xs" />
-                    <span class="whitespace-nowrap">{{ node.region_label }}</span>
+                    <span>{{ node.region_label }}</span>
                     <span
                       class="protocol-badge inline-flex shrink-0 items-center rounded-md border px-1.5 py-0.5 text-xs font-semibold"
                       :title="protocolBadgeMeta(node.protocol).title"
@@ -650,13 +636,14 @@ function protocolBadgeMeta(raw: string) {
                   <StatusBadge :label="node.enabled ? '已启用' : '已停用'" :tone="node.enabled ? 'success' : 'neutral'" size="xs" />
                 </td>
                 <td class="whitespace-nowrap py-2.5 text-right">
-                  <div class="inline-flex shrink-0 flex-nowrap items-center gap-1 pr-1">
+                  <div class="table-actions">
                     <button
                       type="button"
                       :disabled="testingScope !== null"
-                      class="min-h-9 shrink-0 whitespace-nowrap rounded-lg px-2.5 font-medium text-nexus-accent enabled:hover:bg-nexus-accent-soft disabled:opacity-45"
+                      class="inline-flex min-h-9 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 font-medium text-nexus-accent enabled:hover:bg-nexus-accent-soft disabled:opacity-45"
                       @click="emit('test-node', node)"
                     >
+                      <Wifi aria-hidden="true" class="h-3 w-3" :class="testingScope === `node:${node.id}` ? 'motion-safe:animate-pulse' : ''" />
                       {{ testingScope === `node:${node.id}` ? "测活中" : "测活" }}
                     </button>
                     <button
@@ -688,7 +675,7 @@ function protocolBadgeMeta(raw: string) {
       <!-- 客户端轻量分页器 -->
       <div
         v-if="filteredNodes.length > 25"
-        class="flex flex-wrap items-center justify-between gap-2 border-t border-nexus-border/70 pt-3 text-xs text-nexus-muted"
+        class="pagination"
       >
         <div class="flex flex-wrap items-center gap-2">
           <span class="num-tabular">
@@ -746,17 +733,4 @@ function protocolBadgeMeta(raw: string) {
   </div>
 </template>
 
-<style scoped>
-.protocol-badge {
-  background: var(--nexus-elevated);
-  border-color: var(--nexus-border);
-  color: var(--nexus-secondary);
-  font-family: var(--nexus-display);
-  letter-spacing: .025em;
-}
-.region-card .num-tabular { font-family: var(--nexus-display); }
-.region-actions > button { min-width: 0; }
-@media (pointer: coarse) {
-  .region-actions > button { min-height: 2.75rem; }
-}
-</style>
+<style scoped src="./proxyDirectory.css"></style>

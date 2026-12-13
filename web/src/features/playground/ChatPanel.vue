@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BalanceOrbit from "@/features/dashboard/BalanceOrbit.vue";
 // 对话流式试验场面板（旗舰 2×2 空态示范提问卡、5 套人设高亮、单条编辑重发与删除、清空二次确认、无密钥秒签与可读导出）
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
@@ -419,7 +420,7 @@ onBeforeUnmount(() => {
 
     <div class="chat-pane nexus-card relative flex min-w-0 flex-col rounded-2xl">
       <div class="chat-head flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-nexus-border px-3 py-2 text-xs sm:px-4 sm:py-3">
-        <div class="flex min-w-0 items-center gap-2">
+        <div class="chat-identity flex min-w-0 items-center gap-2">
           <ModelMark kind="chat" class="h-7 w-7" />
           <span class="truncate text-sm font-semibold text-nexus-text" :title="model">{{ model || "未选择对话模型" }}</span>
           <span
@@ -473,10 +474,8 @@ onBeforeUnmount(() => {
         class="chat-thread relative min-h-0 flex-1 space-y-4 overflow-y-auto px-3 py-3 text-sm sm:p-5"
         @scroll="handleListScroll"
       >
-        <div v-if="messages.length === 0" class="flex min-h-full flex-col items-center justify-center gap-3 text-center sm:gap-4">
-          <div aria-hidden="true" class="dialog-mark hidden items-center justify-center sm:flex">
-            <Sparkles class="h-6 w-6 text-nexus-accent" />
-          </div>
+        <div v-if="messages.length === 0" class="chat-welcome flex min-h-full flex-col items-center justify-center gap-3 text-center sm:gap-4">
+          <BalanceOrbit class="dialog-orbit" />
           <div>
             <p class="text-sm font-semibold text-nexus-text sm:text-lg">开始一次对话</p>
             <p class="mt-1 text-xs text-nexus-muted">点击示例直接发送，或在下方输入问题</p>
@@ -778,25 +777,57 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.chat-workspace { --chat-height: clamp(27rem, calc(100dvh - 18.5rem), 44rem); }
+.chat-workspace { gap: var(--nexus-section-gap); --chat-height: clamp(27rem, calc(100dvh - 18.5rem), 44rem); }
 .chat-pane { height: var(--chat-height); container-type: inline-size; }
 .chat-head > :first-child { flex: 1 1 9rem; }
 .chat-tools { margin-left: auto; }
 .chat-tools button { font-size: calc(.75rem * var(--nexus-font-scale)); min-height: 2rem; }
 .chat-thread {
-  background: rgb(var(--nexus-bg-rgb) / .62);
+  background: radial-gradient(ellipse at top right, rgb(var(--nexus-accent-rgb) / .05), transparent 58%), rgb(var(--nexus-bg-rgb) / .62);
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
 }
-.dialog-mark {
-  width: 2.875rem;
-  height: 2.875rem;
-  border-radius: 1rem;
+.dialog-orbit {
+  display: none;
+  width: 7.25rem;
+  height: 4.75rem;
+  pointer-events: none;
+  filter: drop-shadow(0 .5rem .875rem rgb(38 109 247 / .14));
+}
+@media (min-width: 640px) and (min-height: 800px) {
+  .dialog-orbit { display: block; }
+}
+.chat-pane .chat-head {
+  background: linear-gradient(110deg, rgb(var(--nexus-accent-rgb) / .06), transparent 68%);
+  border-radius: var(--nexus-radius) var(--nexus-radius) 0 0;
+}
+.chat-identity svg { width: 2rem; height: 2rem; }
+.chat-pane .chat-tools { gap: .375rem; flex-wrap: wrap; min-width: 0; }
+.chat-pane .chat-tools button { min-height: 2.25rem; }
+.chat-welcome { padding: .625rem 0; }
+.chat-prompts button {
+  overflow-wrap: anywhere;
+  transition: background-color .16s, border-color .16s, box-shadow .16s;
+}
+.chat-prompts button:hover { box-shadow: var(--nexus-shadow-card); }
+.chat-prompts .prompt-symbol {
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  color: var(--nexus-accent);
   background: var(--nexus-accent-soft);
 }
-.prompt-symbol { height: 1.45rem; }
+.chat-prompts button:nth-child(2) .prompt-symbol { @apply bg-teal-500/10 text-teal-700 dark:text-teal-300; }
+.chat-prompts button:nth-child(3) .prompt-symbol { @apply bg-violet-500/10 text-violet-700 dark:text-violet-300; }
+.chat-prompts button:nth-child(4) .prompt-symbol { @apply bg-amber-500/10 text-amber-800 dark:text-amber-300; }
+.chat-prompts button > svg:last-child { margin-top: .25rem; }
 .message { overflow-wrap: anywhere; line-height: 1.7; }
-.message-user { background: var(--nexus-primary); }
+.message-user {
+  background: linear-gradient(125deg, var(--nexus-primary), #2255cb);
+  box-shadow: 0 .25rem .625rem rgb(var(--nexus-accent-rgb) / .15);
+}
+.message-assistant > div:first-child:has(svg) { font-size: var(--studio-small); }
+.message-assistant .rounded-xl:has(> button) { background: var(--nexus-bg); }
 .message-assistant { box-shadow: var(--nexus-shadow-card); }
 .edit-prompt { width: min(26rem, 68cqi); }
 .composer { background: rgb(var(--nexus-bg-rgb) / .62); border-radius: 0 0 var(--nexus-radius) var(--nexus-radius); }
@@ -818,12 +849,15 @@ onBeforeUnmount(() => {
   padding: .375rem;
   line-height: 1.55;
 }
+.composer .nexus-btn-primary { box-shadow: var(--nexus-shadow-glow); }
 .composer-footer { font-size: calc(.75rem * var(--nexus-font-scale)); }
 @container (max-width: 36rem) {
   .chat-head > :first-child { flex-basis: 6rem; flex-wrap: wrap; gap: .25rem; }
   .chat-head > :first-child > svg { display: none; }
   .chat-head > :first-child > span { max-width: 100%; }
-  .chat-prompts button { padding: .6rem; gap: .375rem; align-items: center; }
+  .chat-prompts button { padding: .5rem; gap: .375rem; align-items: center; }
+  .chat-prompts .prompt-symbol { width: 1.5rem; height: 1.5rem; border-radius: .5rem; }
+  .chat-welcome { padding: 0; }
 }
 /* 小屏有固定底栏，给输入框和发送按钮留出底部安全区。 */
 @media (max-width: 1023px) {
@@ -836,7 +870,13 @@ onBeforeUnmount(() => {
   .chat-workspace {
     --chat-height: clamp(21rem, calc(100dvh - 26rem - (var(--nexus-font-scale) - 1) * 7rem - env(safe-area-inset-bottom, 0px)), 35rem);
   }
-  .chat-tools button, .message :deep(button) { min-height: 44px; min-width: 44px; }
+  .chat-pane .chat-tools button, .message :deep(button) { min-height: 44px; min-width: 44px; }
   .message :deep(button) { max-width: 100%; }
 }
+@container (max-width: 19rem) {
+  .chat-prompts .prompt-symbol { display: none; }
+  .composer-input > button { padding-inline: .625rem; }
+  .composer-input > button svg { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .chat-prompts button { transition: none; } }
 </style>

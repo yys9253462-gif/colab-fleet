@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./settingsOperations.css";
 import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
@@ -248,13 +249,13 @@ const writeControlTools = computed(() => {
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="gateway-sections">
     <GatewayRoutingPanel />
 
-    <section class="nexus-card space-y-4 rounded-2xl p-5">
+    <section class="ops-panel mcp-panel nexus-card space-y-4 rounded-2xl p-5">
       <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <Bot class="h-4 w-4 text-indigo-500" />
+          <span class="ops-symbol" aria-hidden="true"><Bot /></span>
           <h3 class="text-sm font-semibold text-nexus-text">
             原生智能体协议（MCP）多客户端一键接入
           </h3>
@@ -295,33 +296,31 @@ const writeControlTools = computed(() => {
       />
 
       <!-- 接入端点 + 来源切换 + 密钥即时代入工具条 -->
-      <div class="grid gap-3 lg:grid-cols-2">
+      <div class="ops-grid mcp-connect">
         <div class="space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/55 p-3 text-xs">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-medium text-nexus-muted">接入端点地址</span>
             <div
               v-if="hasDistinctServerEndpoint"
-              class="inline-flex rounded-lg border border-nexus-border bg-nexus-surface p-0.5 text-[11px]"
+              class="ops-options" role="group" aria-label="接入端点来源"
             >
               <button
                 type="button"
-                class="rounded-md px-2 py-0.5 font-medium transition"
-                :class="endpointSource === 'browser' ? 'bg-blue-600 text-white shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
+                :aria-pressed="endpointSource === 'browser'"
                 @click="endpointSource = 'browser'"
               >
                 当前访问域名
               </button>
               <button
                 type="button"
-                class="rounded-md px-2 py-0.5 font-medium transition"
-                :class="endpointSource === 'server' ? 'bg-blue-600 text-white shadow-sm' : 'text-nexus-muted hover:text-nexus-text'"
+                :aria-pressed="endpointSource === 'server'"
                 @click="endpointSource = 'server'"
               >
                 本机直连
               </button>
             </div>
           </div>
-          <div class="flex items-center justify-between gap-2">
+          <div class="mcp-endpoint">
             <span class="min-w-0 break-all font-mono font-semibold text-sky-700 dark:text-sky-400">
               {{ effectiveEndpoint }}
             </span>
@@ -353,6 +352,7 @@ const writeControlTools = computed(() => {
           <div class="flex items-center gap-1.5">
             <input
               v-model="customApiKey"
+              aria-label="临时填入网关密钥"
               type="text"
               autocomplete="off"
               spellcheck="false"
@@ -364,7 +364,7 @@ const writeControlTools = computed(() => {
       </div>
 
       <!-- 11 项内置工具双色读写分层展示（严格对齐 mcp_read 6 只读 vs mcp 5 读写） -->
-      <div class="grid gap-3 lg:grid-cols-2">
+      <div class="ops-grid mcp-capabilities">
         <div class="space-y-2 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5 text-xs">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
@@ -376,15 +376,15 @@ const writeControlTools = computed(() => {
           <p class="text-[11px] text-nexus-muted">
             仅查询状态、余额、节点与配方目录，零远端触达与零扣费操作，推荐日常对话助手默认仅授此权限。
           </p>
-          <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          <div class="mcp-tool-list">
             <div
               v-for="tool in readOnlyTools"
               :key="tool.name"
               :title="tool.description"
               class="flex flex-col rounded-lg border border-emerald-500/20 bg-nexus-surface px-2.5 py-1.5"
             >
-              <span class="truncate font-mono text-[11px] font-semibold text-nexus-text">{{ tool.name }}</span>
-              <span class="truncate text-[10px] text-nexus-muted">{{ tool.zh }}</span>
+              <span class="mcp-tool-name">{{ tool.name }}</span>
+              <span class="mcp-tool-desc">{{ tool.zh }}</span>
             </div>
           </div>
         </div>
@@ -400,15 +400,15 @@ const writeControlTools = computed(() => {
           <p class="text-[11px] text-nexus-muted">
             可执行远端脚本、抢卡、停卡释放、部署模型或读远端文件，请仅授予受信任的自主运维智能体。
           </p>
-          <div class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+          <div class="mcp-tool-list">
             <div
               v-for="tool in writeControlTools"
               :key="tool.name"
               :title="tool.description"
               class="flex flex-col rounded-lg border border-amber-500/25 bg-nexus-surface px-2.5 py-1.5"
             >
-              <span class="truncate font-mono text-[11px] font-semibold text-nexus-text">{{ tool.name }}</span>
-              <span class="truncate text-[10px] text-nexus-muted">{{ tool.zh }}</span>
+              <span class="mcp-tool-name">{{ tool.name }}</span>
+              <span class="mcp-tool-desc">{{ tool.zh }}</span>
             </div>
           </div>
         </div>
@@ -417,17 +417,12 @@ const writeControlTools = computed(() => {
       <!-- 五端可视化客户端配置切换器 + 双主题柔和代码窗 -->
       <div class="space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="inline-flex max-w-full overflow-x-auto rounded-xl border border-nexus-border bg-nexus-elevated p-0.5 text-xs">
+          <div class="ops-options mcp-clients" role="group" aria-label="MCP 客户端">
             <button
               v-for="tab in MCP_CLIENT_TABS"
               :key="tab.id"
               type="button"
-              class="shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11px] font-medium transition"
-              :class="
-                activeClient === tab.id
-                  ? 'bg-nexus-surface text-blue-600 shadow-sm dark:text-sky-400'
-                  : 'text-nexus-muted hover:text-nexus-text'
-              "
+              :aria-pressed="activeClient === tab.id"
               @click="activeClient = tab.id"
             >
               {{ tab.label }}
@@ -445,7 +440,7 @@ const writeControlTools = computed(() => {
         <!-- Cherry Studio 图形填表快捷对照卡片 -->
         <div
           v-if="activeClient === 'cherry'"
-          class="grid grid-cols-1 gap-2 rounded-xl border border-sky-500/25 bg-sky-500/6 p-3 text-[11px] sm:grid-cols-2 lg:grid-cols-4"
+          class="mcp-reference"
         >
           <div class="space-y-0.5">
             <div class="text-nexus-muted">服务器名称</div>
@@ -473,7 +468,7 @@ const writeControlTools = computed(() => {
           {{ activeClientMeta.hint }}
         </p>
 
-        <div class="overflow-hidden rounded-xl border border-slate-300/90 bg-slate-900 shadow-card ring-1 ring-slate-900/5 dark:border-slate-800 dark:bg-slate-950 dark:ring-white/5">
+        <div class="ops-code">
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700/80 bg-slate-800/90 px-3.5 py-2 text-[11px] text-slate-200 dark:border-slate-800 dark:bg-slate-900/90">
             <span class="inline-flex items-center gap-1.5 font-mono">
               <Terminal class="h-3.5 w-3.5 text-sky-400" />
@@ -486,7 +481,7 @@ const writeControlTools = computed(() => {
               占位符模式 · 可在上方填入密钥即时拼装
             </span>
           </div>
-          <pre class="max-h-72 overflow-auto p-4 font-mono text-[11px] leading-relaxed text-sky-200">{{ mcpConfigJson }}</pre>
+          <pre tabindex="0" aria-label="MCP 客户端配置代码" class="max-h-72 overflow-auto p-4 font-mono text-[11px] leading-relaxed text-sky-200">{{ mcpConfigJson }}</pre>
         </div>
       </div>
     </section>

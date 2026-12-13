@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { useRoute } from "vue-router";
-import { ArrowUpCircle, ExternalLink, RefreshCw } from "lucide-vue-next";
+import { ArrowUpCircle, CalendarClock, ChevronDown, ExternalLink, Monitor, RefreshCw, Tag } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
 import { panelUpdateQuery, updateEndpoint, type PanelUpdateStatus } from "@/shared/api/panelUpdates";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
@@ -88,10 +88,10 @@ function reloadPanel() {
 </script>
 
 <template>
-  <section id="software-updates" ref="section" tabindex="-1" class="nexus-card min-w-0 scroll-mt-16 space-y-4 p-4 text-xs sm:p-5" aria-labelledby="software-update-title">
+  <section id="software-updates" ref="section" tabindex="-1" class="nexus-card update-panel min-w-0 space-y-4 p-4 text-xs sm:p-5" aria-labelledby="software-update-title">
     <div class="panel-heading flex flex-wrap items-center justify-between gap-3">
-      <div class="flex min-w-0 items-center gap-2">
-        <ArrowUpCircle class="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+      <div class="setting-title">
+        <span class="setting-mark update"><ArrowUpCircle aria-hidden="true" /></span>
         <h3 id="software-update-title" class="text-sm font-semibold text-nexus-text">软件更新</h3>
         <StatusBadge :label="badge.label" :tone="badge.tone" size="xs" />
       </div>
@@ -108,10 +108,10 @@ function reloadPanel() {
       </div>
     </div>
 
-    <dl class="grid grid-cols-2 gap-4 rounded-xl border border-nexus-border bg-nexus-elevated/50 p-4 sm:grid-cols-3 sm:gap-6">
-      <div><dt class="text-nexus-muted">当前版本</dt><dd class="nexus-display mt-1.5 break-all text-base font-semibold text-nexus-text">{{ status?.current_version || auth.version || "读取中" }}</dd></div>
-      <div><dt class="text-nexus-muted">最新稳定版</dt><dd class="nexus-display mt-1.5 break-all text-base font-semibold text-nexus-text">{{ status?.latest?.tag || "待获取" }}</dd></div>
-      <div class="col-span-2 sm:col-span-1"><dt class="text-nexus-muted">上次成功检查</dt><dd class="mt-1.5 text-sm text-nexus-text">{{ status?.checked_at ? formatDateTime(status.checked_at) : "暂无记录" }}</dd></div>
+    <dl class="version-readings">
+      <div><dt><Monitor aria-hidden="true" />当前版本</dt><dd>{{ status?.current_version || auth.version || "读取中" }}</dd></div>
+      <div><dt><Tag aria-hidden="true" />最新稳定版</dt><dd>{{ status?.latest?.tag || "待获取" }}</dd></div>
+      <div><dt><CalendarClock aria-hidden="true" />上次成功检查</dt><dd>{{ status?.checked_at ? formatDateTime(status.checked_at) : "暂无记录" }}</dd></div>
     </dl>
     <p class="text-nexus-muted">后台每 6 小时自动检查一次，安装更新需由管理员确认。</p>
 
@@ -133,7 +133,7 @@ function reloadPanel() {
       {{ status.install_hint }}
     </p>
 
-    <div class="space-y-2 border-t border-nexus-border pt-3">
+    <div class="release-notes space-y-2 border-t border-nexus-border pt-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h4 class="font-semibold text-nexus-text">更新说明</h4>
         <a v-if="safeHref(status?.releases_url)" :href="safeHref(status?.releases_url)" target="_blank" rel="noopener noreferrer"
@@ -141,10 +141,11 @@ function reloadPanel() {
       </div>
       <details v-for="(release, i) in releases" :key="release.tag" :open="i === 0 && status?.comparison === 'available'"
         class="min-w-0 rounded-xl border border-nexus-border px-3.5 py-3 transition-colors hover:border-nexus-border-strong">
-        <summary class="cursor-pointer break-words text-nexus-text">
-          <span class="font-semibold">{{ release.tag }}</span>
-          <span v-if="release.title && release.title !== release.tag" class="ml-2">{{ release.title }}</span>
-          <time v-if="release.published_at" :datetime="release.published_at" class="ml-2 text-nexus-muted">{{ formatDateTime(release.published_at).slice(0, 10) }}</time>
+        <summary>
+          <span class="release-tag">{{ release.tag }}</span>
+          <span v-if="release.title && release.title !== release.tag">{{ release.title }}</span>
+          <time v-if="release.published_at" :datetime="release.published_at">{{ formatDateTime(release.published_at).slice(0, 10) }}</time>
+          <ChevronDown aria-hidden="true" />
         </summary>
         <p class="mt-3 max-h-64 overflow-y-auto whitespace-pre-wrap break-words leading-relaxed text-nexus-text" tabindex="0">{{ release.notes || "此版本未填写更新说明。" }}</p>
         <a v-if="safeHref(release.url)" :href="safeHref(release.url)" target="_blank" rel="noopener noreferrer"

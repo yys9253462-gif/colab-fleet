@@ -4,13 +4,17 @@ import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useQuery, useQueryClient } from "@tanstack/vue-query";
-import { CheckCircle2, Circle, Cloud, Download, Loader2, Mic, Pause, Play, RefreshCw, Square, Trash2, Upload, XCircle } from "lucide-vue-next";
+import {
+  ArrowDown, AudioLines, CheckCircle2, Circle, Cloud, Cpu, Download, FileAudio,
+  FolderCheck, Headphones, ListChecks, Loader2, Mic, Pause, Play, RefreshCw,
+  SlidersHorizontal, Square, Trash2, Upload, XCircle
+} from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { apiFetch, getStoredToken, resolveApiUrl } from "@/shared/api/client";
 import { triggerBlobDownload } from "@/shared/utils/download";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import { useUiStore } from "@/shared/stores/uiStore";
-import ModelMark from "../recipes/ModelMark.vue";
+import TrainingOverview from "./TrainingOverview.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { base64ToBlobUrl, blobToMonoWav, bytesToBase64 } from "./audioPrep";
 
@@ -552,112 +556,149 @@ const hasServerVoice = computed(() => {
 });
 const fmtSec = (s: number) => (s >= 60 ? `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒` : `${Math.round(s)} 秒`);
 const progressPct = computed(() => (job.value && job.value.progress_total ? Math.min(100, Math.round((job.value.progress_step / job.value.progress_total) * 100)) : 0));
+
+// 复用任务清单和显卡快照，云盘归档缺少回执时单独标注。
+const activity = computed(() => {
+  let active = 0, reviewing = 0, archived = 0, unconfirmed = 0;
+  for (const item of jobs.value) {
+    if (ACTIVE.includes(item.status)) active++;
+    else if (item.status === "review") reviewing++;
+    else if (driveUnconfirmed(item)) unconfirmed++;
+    else if (item.status === "done") archived++;
+  }
+  return { active, reviewing, archived, unconfirmed };
+});
+const tasksPanel = ref<HTMLElement | null>(null);
+function showTasks() {
+  tasksPanel.value?.focus({ preventScroll: true });
+  tasksPanel.value?.scrollIntoView({ block: "start" });
+}
 </script>
 
 <template>
-  <div class="training space-y-4 text-sm">
-    <section class="nexus-card space-y-5 rounded-2xl p-4 sm:p-5">
-      <header class="flex items-center gap-3 border-b border-nexus-border pb-4">
-        <ModelMark kind="audio" class="h-10 w-10" />
-        <div>
-          <h2 class="text-lg font-semibold text-nexus-text">新建专属音色训练</h2>
-          <p class="mt-0.5 text-xs leading-relaxed text-nexus-muted">
-            选择模型并上传录音，逐句校对后开始训练。音色可保存到服务器或谷歌云盘。
-          </p>
-        </div>
-      </header>
-      <div class="training-models grid gap-2 md:grid-cols-3 md:gap-3" role="group" aria-label="训练模型">
-        <button
-          v-for="m in MODELS"
-          :key="m.id"
-          type="button"
-          :aria-pressed="modelId === m.id"
-          class="flex min-w-0 flex-col gap-2 rounded-xl border p-3 text-left sm:p-4"
-          :class="modelId === m.id ? 'border-nexus-accent bg-nexus-accent-soft' : 'border-nexus-border hover:bg-nexus-elevated/60'"
-          @click="modelId = m.id"
-        >
-          <span class="flex w-full flex-wrap items-center gap-2 font-semibold text-nexus-text">
-            <CheckCircle2 v-if="modelId === m.id" class="h-4 w-4 text-nexus-accent" />
-            <Circle v-else class="h-4 w-4 text-nexus-muted" />
-            {{ m.label }}
-            <span class="memory-requirement nexus-display ml-auto rounded-md border border-nexus-border bg-nexus-surface px-1.5 py-0.5 text-xs font-medium text-nexus-secondary">显存 ≥ {{ m.vram }} GB</span>
-          </span>
-          <span class="text-xs leading-relaxed text-nexus-secondary">{{ m.desc }}</span>
-        </button>
+  <div class="training">
+    <header class="training-heading">
+      <span class="section-icon"><AudioLines aria-hidden="true" /></span>
+      <div>
+        <h2>新建专属音色训练</h2>
+        <p>选择模型并上传录音，逐句校对后开始训练。音色可保存到服务器或谷歌云盘。</p>
       </div>
-      <div class="training-inputs grid gap-4 border-t border-nexus-border pt-4 md:grid-cols-[1fr_1.5fr_1fr]">
-        <label class="min-w-0 space-y-1.5">
-          <span class="text-xs font-medium text-nexus-secondary">音色名</span>
-          <input v-model="name" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
-          <span class="block text-xs text-nexus-muted">训练完成后用于语音接口的 voice 参数</span>
-        </label>
-        <div class="min-w-0 space-y-1.5">
-          <label for="training-gpu" class="text-xs font-medium text-nexus-secondary">在哪张卡上训练</label>
-          <select id="training-gpu" v-model="nodeId" class="nexus-select">
-            <option value="" disabled>选择显卡</option>
-            <option v-for="n in voxNodes" :key="n.id" :value="n.id" :disabled="!n.ready">
-              {{ n.name }} · {{ n.gpu }}{{ n.ready ? "" : `（未部署 ${curModel.deployHint}）` }}
-            </option>
-          </select>
-          <button v-if="voxNodes.length && !voxNodes.some((n) => n.ready)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
-            先去部署 {{ curModel.deployHint }} →
+      <button type="button" class="nexus-btn-secondary" @click="showTasks">
+        <ListChecks aria-hidden="true" />查看任务<ArrowDown aria-hidden="true" />
+      </button>
+    </header>
+
+    <TrainingOverview
+      :total="jobs.length" v-bind="activity"
+      :matched="voxNodes.filter(n => n.ready).length" :model="curModel.label.replace('（推荐）', '')"
+      :gpu-loading="nodesQ.isLoading.value || depsQ.isLoading.value"
+      :jobs-loading="jobsQ.isLoading.value"
+      :gpu-unavailable="!nodesQ.data.value || !depsQ.data.value"
+      :jobs-unavailable="!jobsQ.data.value"
+    />
+
+    <section class="training-create nexus-card" aria-label="新建训练">
+      <div>
+        <h3 class="step-heading"><span>01</span>选择训练模型</h3>
+        <div class="training-models" role="group" aria-label="训练模型">
+          <button v-for="m in MODELS" :key="m.id" type="button" :aria-pressed="modelId === m.id"
+            class="model-choice" :data-model="m.id" @click="modelId = m.id">
+            <span class="model-caption">
+              <span class="model-symbol"><AudioLines aria-hidden="true" /></span>
+              <strong>{{ m.label }}</strong>
+              <CheckCircle2 v-if="modelId === m.id" aria-hidden="true" />
+              <Circle v-else aria-hidden="true" />
+            </span>
+            <span class="model-note">{{ m.desc }}</span>
+            <span class="model-specs">
+              <span class="memory-requirement"><Cpu aria-hidden="true" />显存 ≥ {{ m.vram }} GB</span>
+              <span><FolderCheck aria-hidden="true" />{{ m.resultSize }}</span>
+            </span>
           </button>
-          <span v-if="!voxNodes.length" class="text-xs text-nexus-muted">没有运行中的显卡，请先抢卡</span>
-          <span v-else-if="voxNodes.some((n) => n.ready)" class="block text-xs text-nexus-muted">
-            需先部署 {{ curModel.deployHint }}，剩余显存 ≥ {{ curModel.vram }} GB
-          </span>
         </div>
-        <label class="min-w-0 space-y-1.5">
-          <span class="text-xs font-medium text-nexus-secondary">录音语言</span>
-          <select v-model="language" class="nexus-select">
-            <option value="auto">自动识别</option>
-            <option value="zh">普通话</option>
-            <option value="yue">粤语</option>
-            <option value="en">英语</option>
-            <option value="ja">日语</option>
-            <option value="ko">韩语</option>
-          </select>
-        </label>
       </div>
-      <div class="recording-box flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-nexus-border-strong bg-nexus-bg p-4 sm:p-5">
-        <div class="min-w-0 flex-auto sm:flex-1 sm:basis-80">
-          <p class="flex items-center gap-2 font-semibold text-nexus-text">
-            <Mic class="h-4 w-4 text-nexus-accent" aria-hidden="true" />准备 5～10 分钟录音
-          </p>
-          <p class="mt-1 text-xs leading-relaxed text-nexus-muted">
-            仅可使用你本人或已获授权的声音。请在安静环境下单人自然说话，避免背景音乐。
-          </p>
-        </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <label class="nexus-btn-secondary relative min-h-11 focus-within:ring-2 focus-within:ring-nexus-accent sm:min-h-9" :class="creating || recording ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
-            <Upload class="h-3.5 w-3.5" />选择录音文件
-            <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="sr-only" :disabled="creating || recording" @change="onFile" />
+      <div>
+        <h3 class="step-heading"><span>02</span>设置音色与显卡</h3>
+        <div class="training-inputs">
+          <label class="min-w-0 space-y-1.5">
+            <span class="text-xs font-medium text-nexus-secondary">音色名</span>
+            <input v-model="name" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
+            <span class="block text-xs text-nexus-muted">训练完成后用于语音接口的 voice 参数</span>
           </label>
-          <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :disabled="creating || requestingMic" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
-            <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ requestingMic ? "正在打开麦克风…" : recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
-          </button>
-          <span v-if="converting" class="text-xs text-nexus-muted">正在转换录音…</span>
-          <span v-else-if="wavSeconds" role="status" class="text-xs text-emerald-700 dark:text-emerald-300">已就绪 {{ fmtSec(wavSeconds) }}{{ wavTrimmed ? "（超过 15 分钟，已截取前 15 分钟）" : "" }}</span>
+          <div class="min-w-0 space-y-1.5">
+            <label for="training-gpu" class="text-xs font-medium text-nexus-secondary">在哪张卡上训练</label>
+            <select id="training-gpu" v-model="nodeId" class="nexus-select">
+              <option value="" disabled>选择显卡</option>
+              <option v-for="n in voxNodes" :key="n.id" :value="n.id" :disabled="!n.ready">
+                {{ n.name }} · {{ n.gpu }}{{ n.ready ? "" : `（未部署 ${curModel.deployHint}）` }}
+              </option>
+            </select>
+            <button v-if="voxNodes.length && !voxNodes.some((n) => n.ready)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
+              先去部署 {{ curModel.deployHint }} →
+            </button>
+            <span v-if="!voxNodes.length" class="text-xs text-nexus-muted">没有运行中的显卡，请先<RouterLink to="/racer" class="text-nexus-accent hover:underline">抢卡</RouterLink></span>
+            <span v-else-if="voxNodes.some((n) => n.ready)" class="block text-xs text-nexus-muted">
+              需先部署 {{ curModel.deployHint }}，剩余显存 ≥ {{ curModel.vram }} GB
+            </span>
+          </div>
+          <label class="min-w-0 space-y-1.5">
+            <span class="text-xs font-medium text-nexus-secondary">录音语言</span>
+            <select v-model="language" class="nexus-select">
+              <option value="auto">自动识别</option>
+              <option value="zh">普通话</option>
+              <option value="yue">粤语</option>
+              <option value="en">英语</option>
+              <option value="ja">日语</option>
+              <option value="ko">韩语</option>
+            </select>
+          </label>
         </div>
-        <audio v-if="previewUrl" :src="previewUrl" controls class="h-9 w-full min-w-0" />
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <p class="text-xs text-nexus-muted">显卡会自动切分短句并识别文字，下一步可逐句试听和修改。</p>
-        <button type="button" class="nexus-btn-primary min-h-11 w-full sm:min-h-9 sm:w-auto" :disabled="!canCreate" @click="create">
-          <Loader2 v-if="creating" class="h-4 w-4 animate-spin" /><Upload v-else class="h-4 w-4" />
-          {{ creating ? "上传中…" : "上传并整理录音" }}
-        </button>
+      <div>
+        <h3 class="step-heading"><span>03</span>准备训练录音</h3>
+        <div class="recording-box" :class="{ recording, ready: Boolean(previewUrl) }">
+          <span class="recorder-icon">
+            <component :is="recording ? Mic : FileAudio" aria-hidden="true" />
+          </span>
+          <div class="record-instructions">
+            <strong>准备 5～10 分钟录音</strong>
+            <p>仅可使用你本人或已获授权的声音。请在安静环境下单人自然说话，避免背景音乐。</p>
+          </div>
+          <div class="record-actions">
+            <label class="nexus-btn-secondary relative min-h-11 focus-within:ring-2 focus-within:ring-nexus-accent sm:min-h-9" :class="creating || recording ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
+              <Upload class="h-3.5 w-3.5" />选择录音文件
+              <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="sr-only" :disabled="creating || recording" @change="onFile" />
+            </label>
+            <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :disabled="creating || requestingMic" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
+              <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ requestingMic ? "正在打开麦克风…" : recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
+            </button>
+          </div>
+          <div v-if="converting || wavSeconds" class="record-preview">
+            <span v-if="converting" class="preview-wait"><Loader2 class="motion-safe:animate-spin" />正在转换录音…</span>
+            <span v-else-if="wavSeconds" role="status" class="preview-confirm">
+              <CheckCircle2 aria-hidden="true" />已就绪 {{ fmtSec(wavSeconds) }}{{ wavTrimmed ? "（超过 15 分钟，已截取前 15 分钟）" : "" }}
+            </span>
+            <audio v-if="previewUrl" :src="previewUrl" controls aria-label="试听训练录音" />
+          </div>
+        </div>
+        <div class="upload-footer">
+          <p>显卡会自动切分短句并识别文字，下一步可逐句试听和修改。</p>
+          <button type="button" class="nexus-btn-primary" :disabled="!canCreate" @click="create">
+            <Loader2 v-if="creating" class="motion-safe:animate-spin" /><Upload v-else aria-hidden="true" />
+            {{ creating ? "上传中…" : "上传并整理录音" }}
+          </button>
+        </div>
       </div>
     </section>
 
-    <div class="grid grid-cols-1 items-start gap-4" :class="{ 'lg:grid-cols-[18rem_minmax(0,1fr)]': selectedId || jobs.length }">
-      <aside class="nexus-card min-w-0 space-y-2 p-4">
-        <div class="flex items-center justify-between">
+    <div ref="tasksPanel" tabindex="-1" class="training-tasks" :class="{ populated: selectedId || jobs.length }">
+      <aside class="job-directory nexus-card">
+        <div class="job-heading">
           <h2 class="flex items-center gap-2 text-base font-semibold text-nexus-text">
-            训练任务
+            <ListChecks class="h-5 w-5 text-nexus-accent" aria-hidden="true" />训练任务
             <span v-if="jobsQ.data.value" aria-hidden="true" class="nexus-display rounded-md bg-nexus-elevated px-2 text-xs text-nexus-secondary">{{ jobs.length }}</span>
           </h2>
-          <button type="button" class="nexus-btn-secondary min-h-11 min-w-11 px-2 py-1 sm:min-h-8 sm:min-w-8" title="刷新" aria-label="刷新" @click="refreshAll"><RefreshCw class="h-3.5 w-3.5" /></button>
+          <button type="button" class="nexus-btn-secondary min-h-11 min-w-11 px-2 py-1 sm:min-h-8 sm:min-w-8" title="刷新" aria-label="刷新" @click="refreshAll"><RefreshCw class="h-4 w-4" :class="{ 'motion-safe:animate-spin': jobsQ.isFetching.value || detailQ.isFetching.value }" /></button>
         </div>
         <QueryErrorBanner
           v-if="jobsQ.isError.value"
@@ -667,28 +708,28 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
           @retry="jobsQ.refetch()"
         />
         <p v-else-if="jobsQ.isLoading.value" class="text-xs text-nexus-muted">正在读取训练任务…</p>
-        <p v-else-if="!jobs.length" class="border-t border-nexus-border py-6 text-center text-sm text-nexus-muted">还没有训练任务。</p>
+        <p v-else-if="!jobs.length" class="empty-jobs"><FileAudio aria-hidden="true" />还没有训练任务。</p>
         <button
           v-for="j in jobs"
           :key="j.id"
           type="button"
-          class="training-job w-full rounded-xl border px-3 py-3 text-left"
+          class="training-job" :data-state="driveUnconfirmed(j) ? 'unconfirmed' : j.status"
           :aria-pressed="j.id === selectedId"
           :class="j.id === selectedId ? 'border-nexus-accent/60 bg-nexus-accent-soft' : 'border-nexus-border hover:bg-nexus-elevated/60'"
           @click="selectedId = j.id"
         >
-          <div class="flex items-center justify-between gap-2">
-            <span class="truncate font-medium text-nexus-text">{{ j.name }}</span>
-            <span class="shrink-0 text-xs" :class="statusClass(j)">{{ statusLabel(j) }}</span>
-          </div>
-          <div class="mt-1 truncate text-xs text-nexus-muted">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ j.node_name || j.node_id }} · {{ fmtSec(j.source_seconds) }}</div>
-          <div v-if="j.status === 'training' && j.progress_total" class="mt-2 h-1.5 overflow-hidden rounded bg-nexus-elevated">
-            <div class="h-full rounded-full bg-nexus-accent" :style="{ width: `${Math.round((j.progress_step / j.progress_total) * 100)}%` }" />
-          </div>
+          <span class="job-title">
+            <strong>{{ j.name }}</strong>
+            <span class="status-label" :class="statusClass(j)">{{ statusLabel(j) }}</span>
+          </span>
+          <span class="job-meta">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ j.node_name || j.node_id }} · {{ fmtSec(j.source_seconds) }}</span>
+          <span v-if="j.status === 'training' && j.progress_total" class="mt-2 block h-1.5 overflow-hidden rounded bg-nexus-elevated">
+            <span class="block h-full rounded-full bg-nexus-accent" :style="{ width: `${Math.round((j.progress_step / j.progress_total) * 100)}%` }" />
+          </span>
         </button>
       </aside>
 
-      <section v-if="job" class="training-detail nexus-card min-w-0 space-y-4 break-words rounded-2xl p-4 sm:p-5">
+      <section v-if="job" class="training-detail nexus-card" :data-state="driveUnconfirmed(job) ? 'unconfirmed' : job.status">
         <QueryErrorBanner
           v-if="detailQ.isError.value"
           title="训练任务详情刷新失败，当前显示上次进度"
@@ -696,43 +737,47 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
           :retrying="detailQ.isFetching.value"
           @retry="detailQ.refetch()"
         />
-        <div class="flex flex-wrap items-start justify-between gap-2">
+        <div class="detail-heading">
+          <span class="section-icon"><AudioLines aria-hidden="true" /></span>
           <div>
             <h2 class="text-base font-semibold text-nexus-text">{{ job.name }}</h2>
             <p class="text-xs text-nexus-muted">{{ jobModel.label }} · {{ job.node_name || job.node_id }} · 录音 {{ fmtSec(job.source_seconds) }} · {{ job.segment_count }} 句</p>
           </div>
-          <span class="status-label inline-flex items-center gap-1.5 text-sm font-medium" :class="statusClass(job)">{{ statusLabel(job) }}</span>
+          <span class="status-label" :class="statusClass(job)">{{ statusLabel(job) }}</span>
         </div>
         <p v-if="driveUnconfirmed(job)" role="alert" class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-sm text-amber-800 dark:text-amber-200">
           未确认谷歌云盘的保存位置。请先核对云盘和训练显卡上的文件，再删除任务。
         </p>
-        <p v-if="jobMessage" class="text-nexus-text">{{ jobMessage }}</p>
-        <p v-if="job.error" class="whitespace-pre-wrap rounded-lg border border-rose-500/30 bg-rose-500/5 p-2 text-xs text-rose-700 dark:text-rose-300">{{ job.error }}</p>
+        <p v-if="jobMessage" class="job-message">{{ jobMessage }}</p>
+        <p v-if="job.error" role="alert" class="whitespace-pre-wrap rounded-lg border border-rose-500/30 bg-rose-500/5 p-2 text-xs text-rose-700 dark:text-rose-300">{{ job.error }}</p>
 
         <div v-if="job.status === 'preparing' || job.status === 'saving'" class="flex items-center gap-2 text-nexus-muted">
-          <Loader2 class="h-4 w-4 animate-spin" />请稍候，页面会自动刷新
+          <Loader2 class="h-4 w-4 motion-safe:animate-spin" />请稍候，页面会自动刷新
         </div>
 
         <p v-if="job.status === 'review' && listedJob?.status === 'review' && !review" class="text-xs text-nexus-muted">
           正在核对最新录音和切句…
         </p>
         <template v-if="job.status === 'review' && review">
-          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-nexus-muted">
-            <span>已选 {{ usedCount }} 句，共 {{ fmtSec(usedSeconds) }}。听一下每句，把识别错的字改对；有杂音、多人说话或读错的句子取消勾选。</span>
+          <div class="review-heading">
+            <h3><Headphones aria-hidden="true" />逐句校对</h3>
+            <span>已选 {{ usedCount }} 句，共 {{ fmtSec(usedSeconds) }}</span>
+            <p>逐句试听并修正文字。遇到杂音、多人说话或读错的句子，可取消勾选。</p>
           </div>
           <div class="segment-list max-h-[28rem] space-y-1.5 overflow-y-auto pr-1">
-            <div v-for="s in edits" :key="s.idx" class="flex items-center gap-2 rounded-lg border border-nexus-border px-2 py-1.5" :class="s.enabled ? '' : 'opacity-50'">
-              <input v-model="s.enabled" type="checkbox" class="h-4 w-4 shrink-0" :title="s.enabled ? '取消勾选则不参与训练' : '勾选参与训练'" />
+            <div v-for="(s, i) in edits" :key="s.idx" class="segment" :class="{ omitted: !s.enabled, playing: playing === `${job.id}:${s.idx}` }">
+              <input v-model="s.enabled" :aria-label="'第 ' + (i + 1) + ' 句参与训练'" type="checkbox" class="h-4 w-4 shrink-0" :title="s.enabled ? '取消勾选则不参与训练' : '勾选参与训练'" />
               <button type="button" class="nexus-btn-secondary shrink-0 px-1.5 py-1"
                 :aria-label="playing === `${job.id}:${s.idx}` ? '暂停试听' : '试听此句'" @click="play(job.id, s.idx)">
                 <component :is="playing === `${job.id}:${s.idx}` ? Pause : Play" class="h-3 w-3" />
               </button>
-              <span class="nexus-display w-10 shrink-0 text-xs text-nexus-muted">{{ (s.end - s.start).toFixed(1) }}s</span>
-              <input v-model="s.text" maxlength="300" class="nexus-input min-w-0 flex-1 py-1 text-xs" />
+              <span class="segment-time">第 {{ i + 1 }} 句 · {{ (s.end - s.start).toFixed(1) }} 秒</span>
+              <input v-model="s.text" :aria-label="'第 ' + (i + 1) + ' 句文字'" maxlength="300" class="nexus-input min-w-0 flex-1 py-1 text-xs" />
             </div>
           </div>
 
-          <div class="grid gap-4 rounded-xl border border-nexus-border bg-nexus-bg p-4 md:grid-cols-2">
+          <h3 class="setting-title"><SlidersHorizontal aria-hidden="true" />训练与保存</h3>
+          <div class="review-settings">
             <label class="space-y-1">
               <span class="text-xs text-nexus-muted">{{ jobModel.stepsLabel }}（越多越像，也越久）</span>
               <select v-model.number="review.steps" class="nexus-select">
@@ -745,9 +790,9 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
               <label class="flex items-center gap-2"><input v-model="review.saveServer" type="checkbox" class="h-4 w-4" />服务器（登记为「我的音色」，任何卡部署 {{ jobModel.deployHint }} 都能用；{{ jobModel.resultSize }}）</label>
               <label class="flex items-center gap-2"><input v-model="review.saveDrive" type="checkbox" class="h-4 w-4" /><Cloud class="h-3.5 w-3.5" />该账号的谷歌云盘</label>
               <div v-if="review.saveDrive" class="ml-6 space-y-1.5 text-xs">
-                <div v-if="driveBusy" class="flex items-center gap-1 text-nexus-muted"><Loader2 class="h-3 w-3 animate-spin" />处理中…</div>
+                <div v-if="driveBusy" class="flex items-center gap-1 text-nexus-muted"><Loader2 class="h-3 w-3 motion-safe:animate-spin" />处理中…</div>
                 <template v-else-if="drive?.mounted">
-                  <div class="flex items-center gap-1 text-emerald-600"><CheckCircle2 class="h-3.5 w-3.5" />云盘已挂载，会保存到「我的云端硬盘/星穹训练」</div>
+                  <div class="flex items-center gap-1 text-emerald-700 dark:text-emerald-300"><CheckCircle2 class="h-3.5 w-3.5" />云盘已挂载，会保存到「我的云端硬盘/星穹训练」</div>
                   <label class="flex items-center gap-2"><input v-model="review.driveDataset" type="checkbox" class="h-3.5 w-3.5" />同时保存切好的录音和文字（训练数据）</label>
                 </template>
                 <template v-else-if="drive?.pending">
@@ -764,27 +809,28 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
               </div>
             </div>
           </div>
-          <div class="flex justify-end gap-2">
-            <button type="button" class="nexus-btn-secondary py-1.5" @click="deleteJob">
+          <div class="training-actions">
+            <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" @click="deleteJob">
               <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : "删除任务" }}
             </button>
             <button type="button" class="nexus-btn-primary py-1.5" :disabled="starting || usedCount < 10 || (!review.saveServer && !review.saveDrive) || (review.saveDrive && !drive?.mounted)" @click="start">
-              <Loader2 v-if="starting" class="h-3.5 w-3.5 animate-spin" />{{ starting ? "启动中（首次需下载训练代码）…" : "开始训练" }}
+              <Loader2 v-if="starting" class="h-3.5 w-3.5 motion-safe:animate-spin" />{{ starting ? "启动中（首次需下载训练代码）…" : "开始训练" }}
             </button>
           </div>
         </template>
 
         <template v-if="job.status === 'training'">
-          <div class="space-y-1">
-            <div class="flex justify-between text-xs text-nexus-muted">
+          <div class="progress-panel">
+            <div class="progress-caption">
+              <strong>{{ progressPct }}%</strong>
               <span>第 {{ job.progress_step }} / {{ job.progress_total }} 步</span>
               <span v-if="job.loss">损失 {{ job.loss.toFixed(3) }}</span>
             </div>
-            <div role="progressbar" aria-label="训练进度" :aria-valuenow="progressPct" class="h-2 overflow-hidden rounded-full bg-nexus-elevated"><div class="h-full rounded-full bg-nexus-accent motion-safe:transition-all" :style="{ width: `${progressPct}%` }" /></div>
+            <div role="progressbar" aria-label="训练进度" :aria-valuenow="progressPct" class="progress-track"><div class="h-full rounded-full bg-nexus-accent motion-safe:transition-all" :style="{ width: `${progressPct}%` }" /></div>
           </div>
           <p v-if="!job.progress_step" class="text-xs text-nexus-muted">首次训练需要下载官方训练代码{{ job.model === "qwen3tts" ? "和约 5 GB 基础模型" : job.model === "omnivoice" ? "和录音编码模型" : "" }}，进度会在几分钟后开始走。</p>
           <p class="text-xs text-nexus-muted">训练在显卡上独立运行，关掉页面或重启服务都不会中断。请保持这张卡在线。</p>
-          <div class="flex justify-end">
+          <div class="training-actions">
             <button type="button" class="nexus-btn-secondary py-1.5" :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''" @click="cancelJob">
               <XCircle class="h-3.5 w-3.5" />{{ pendingAction === "cancel" ? "再点一次停止" : "停止训练" }}
             </button>
@@ -792,24 +838,24 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
         </template>
 
         <template v-if="job.status === 'done'">
-          <div v-if="job.has_sample || hasServerVoice" class="flex flex-wrap gap-2">
+          <div v-if="job.has_sample || hasServerVoice" class="training-actions result-actions">
             <button v-if="job.has_sample" type="button" class="nexus-btn-primary py-1.5" @click="play(job.id, 'sample')">
               <component :is="playing === `${job.id}:sample` ? Pause : Play" class="h-3.5 w-3.5" />试听训练效果
             </button>
             <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" :disabled="downloadingJobs.has(job.id)" @click="downloadLora">
-              <component :is="downloadingJobs.has(job.id) ? Loader2 : Download" class="h-3.5 w-3.5" :class="{ 'animate-spin': downloadingJobs.has(job.id) }" />
+              <component :is="downloadingJobs.has(job.id) ? Loader2 : Download" class="h-3.5 w-3.5" :class="{ 'motion-safe:animate-spin': downloadingJobs.has(job.id) }" />
               {{ downloadingJobs.has(job.id) ? "正在下载" : "下载训练结果" }}（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
             </button>
             <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" @click="router.push('/playground')">去试验场使用</button>
           </div>
-          <p v-if="hasServerVoice" class="text-xs text-nexus-muted">
+          <p v-if="hasServerVoice" class="usage-tip">
             调用 {{ jobModel.deployHint }} 的 /v1/audio/speech 时把 voice 设为「{{ job.name }}」即可。换别的卡部署同一模型也能用，首次调用会自动把训练结果传到那张卡{{ job.model === "qwen3tts" ? "（约 4 GB，需要约 10 分钟，期间接口会提示稍后重试）" : "" }}。
           </p>
         </template>
 
-        <p v-if="(job.status === 'done' || job.status === 'failed') && job.drive_path?.trim()" class="text-xs text-nexus-muted">谷歌云盘位置：{{ job.drive_path }}</p>
-        <div v-if="['done', 'failed', 'cancelled'].includes(job.status)" class="flex justify-end">
-          <button type="button" class="nexus-btn-secondary py-1.5" @click="deleteJob">
+        <p v-if="(job.status === 'done' || job.status === 'failed') && job.drive_path?.trim()" class="usage-tip">谷歌云盘位置：{{ job.drive_path }}</p>
+        <div v-if="['done', 'failed', 'cancelled'].includes(job.status)" class="training-actions">
+          <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" @click="deleteJob">
             <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : hasServerVoice ? "删除任务（音色保留）" : "删除任务" }}
           </button>
         </div>
@@ -828,25 +874,4 @@ const progressPct = computed(() => (job.value && job.value.progress_total ? Math
   </div>
 </template>
 
-<style scoped>
-.training header p, .training-models button > span:last-child { text-wrap: pretty; }
-.training-models button { transition: background-color var(--nexus-speed), border-color var(--nexus-speed); }
-.training-models [aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--nexus-accent); }
-.training-models [aria-pressed="true"] .memory-requirement { color: var(--nexus-accent); }
-@media (min-width: 768px) and (max-width: 1023px) {
-  .training-models .memory-requirement { margin-left: 1.5rem; }
-}
-.training-inputs :is(input, select) { font-size: inherit; }
-.recording-box:focus-within { border-color: var(--nexus-accent); }
-.training-job[aria-pressed="true"] { box-shadow: inset 3px 0 var(--nexus-accent); }
-.status-label::before { content: ""; width: .45rem; height: .45rem; background: currentColor; border-radius: 50%; }
-.segment-list > div:focus-within { border-color: var(--nexus-accent); }
-.segment-list input[type="checkbox"] { accent-color: var(--nexus-accent); }
-@media (max-width: 639px) {
-  .recording-box > div:last-of-type { width: 100%; }
-  .recording-box :is(button, label) { flex: 1 1 auto; }
-  .segment-list > div { gap: .375rem; padding-inline: .375rem; }
-  .segment-list button { min-width: 44px; }
-  .training-detail :is(button, label:has(input[type="checkbox"])) { min-height: 44px; }
-}
-</style>
+<style scoped src="./trainingPage.css"></style>

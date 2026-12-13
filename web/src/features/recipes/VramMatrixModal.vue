@@ -180,13 +180,13 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <Calculator class="h-4 w-4 text-sky-600 dark:text-sky-400" />
+      <span class="recipe-dialog-mark"><Calculator aria-hidden="true" /></span>
     </template>
 
-    <div class="space-y-4">
+    <div class="recipe-sheet matrix-fields space-y-4">
       <!-- 快捷规模预设 -->
-      <div class="flex flex-wrap items-center gap-1.5 text-xs">
-        <span class="text-nexus-muted">常用规模速填：</span>
+      <div class="matrix-presets flex flex-wrap items-center gap-1.5 text-xs">
+        <span class="font-semibold text-nexus-text">常用规模</span>
         <button
           v-for="p in QUICK_PRESETS"
           :key="p.label"
@@ -274,7 +274,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
 
       <!-- 核算结果总览 -->
       <template v-if="result">
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div class="matrix-summary grid grid-cols-1 gap-3 sm:grid-cols-3">
           <div class="rounded-xl border border-nexus-border bg-nexus-surface p-3.5 text-xs">
             <div class="flex items-center gap-1.5 text-nexus-muted">
               <Cpu class="h-3.5 w-3.5 text-sky-500" />
@@ -295,7 +295,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
               <HardDrive class="h-3.5 w-3.5 text-emerald-500" />
               磁盘防爆体检（红线 {{ result.disk_limit_gb }} GB）
             </div>
-            <div class="mt-1 flex items-center gap-2">
+            <div class="mt-1 flex flex-wrap items-center gap-2">
               <span class="font-mono text-xl font-bold tabular-nums">
                 {{ result.estimated_disk_gb.toFixed(1) }} GB
               </span>
@@ -334,7 +334,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
         </div>
 
         <!-- 六档显卡逐卡评估网格 -->
-        <div class="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+        <div class="tier-matrix grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
           <div
             v-for="tier in result.tiers || []"
             :key="tier.gpu_type"
@@ -342,7 +342,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
             :class="tierStatusMeta(tier).topBorderClass"
           >
             <div class="space-y-1">
-              <div class="flex items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="font-semibold text-nexus-text">{{ formatTierShortTitle(tier) }}</span>
                 <StatusBadge
                   :tone="tierStatusMeta(tier).tone"
@@ -360,7 +360,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
                 <span class="text-nexus-muted">显存占比</span>
                 <span class="font-semibold text-nexus-text">{{ tier.vram_percent.toFixed(1) }}%</span>
               </div>
-              <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+              <div class="tier-meter h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
                 <div
                   class="h-full rounded-full transition-all"
                   :class="tierStatusMeta(tier).barClass"

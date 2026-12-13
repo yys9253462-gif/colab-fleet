@@ -26,13 +26,15 @@ const emit = defineEmits<{
 <template>
   <div
     role="alert"
-    class="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/25 bg-rose-500/5 px-4 py-3.5 text-xs text-rose-700 dark:text-rose-200"
+    class="query-error flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/25 bg-rose-500/5 px-4 py-3.5 text-xs text-rose-700 dark:text-rose-200"
   >
-    <div class="flex min-w-0 items-start gap-2.5">
-      <AlertCircle class="mt-0.5 h-4 w-4 shrink-0 text-rose-500" />
+    <div class="error-copy flex min-w-0 items-start gap-2.5">
+      <span class="grid size-8 shrink-0 place-items-center rounded-xl bg-rose-500/10">
+        <AlertCircle class="h-4 w-4" aria-hidden="true" />
+      </span>
       <div class="min-w-0 space-y-0.5">
         <div class="font-semibold text-nexus-text">{{ title }}</div>
-        <p class="break-words text-[11px] text-rose-700/90 dark:text-rose-200/85">
+        <p class="leading-relaxed">
           {{ message || "请检查网络连通性后重试" }}
         </p>
       </div>
@@ -48,3 +50,12 @@ const emit = defineEmits<{
     </button>
   </div>
 </template>
+
+<style scoped>
+.error-copy { flex: 1 1 16rem; overflow-wrap: anywhere; }
+.query-error button { color: inherit; }
+@media (max-width: 28rem) {
+  .query-error { padding: .75rem; gap: .5rem; }
+  .query-error button { width: 100%; justify-content: center; }
+}
+</style>

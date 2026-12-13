@@ -18,7 +18,7 @@ const {
 
 <template>
   <div
-    class="rounded-xl border transition"
+    class="gateway-policy rounded-xl border transition"
     :class="
       isEditMode
         ? 'border-sky-500/50 bg-sky-500/5'
@@ -26,7 +26,7 @@ const {
     "
   >
     <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-      <div class="flex items-center gap-2 font-semibold text-nexus-text">
+      <div class="policy-heading">
         <Edit3 v-if="isEditMode" class="h-3.5 w-3.5 text-sky-500" />
         <Plus v-else class="h-3.5 w-3.5 text-sky-500" />
         <span>{{ isEditMode ? `正在编辑密钥策略 · ${editingKey?.name}` : "签发新统一网关接口密钥" }}</span>

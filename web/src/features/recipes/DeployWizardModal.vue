@@ -378,8 +378,10 @@ function goRacer(): void {
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <CheckCircle2 v-if="deployResult" class="h-4 w-4 text-emerald-500" />
-      <Rocket v-else class="h-4 w-4 text-sky-500" />
+      <span class="recipe-dialog-mark" :class="{ success: deployResult }">
+        <CheckCircle2 v-if="deployResult" aria-hidden="true" />
+        <Rocket v-else aria-hidden="true" />
+      </span>
     </template>
 
     <DeploySuccessView
@@ -394,7 +396,7 @@ function goRacer(): void {
     <div v-else-if="recipe" class="space-y-4 text-xs">
       <div
         v-if="onlineNodes.length === 0"
-        class="space-y-3 rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 text-amber-800 dark:text-amber-200"
+        class="recipe-sheet deployment-empty space-y-3 rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 text-amber-800 dark:text-amber-200"
       >
         <div class="flex items-center gap-2 font-semibold">
           <AlertTriangle class="h-4 w-4 shrink-0" />
@@ -407,7 +409,7 @@ function goRacer(): void {
         </button>
       </div>
 
-      <template v-else>
+      <div v-else class="recipe-sheet deploy-fields space-y-4">
         <!-- 忙碌显卡双策略选择卡片：支持大显存卡同卡混部或安全替换旧模型 -->
         <div
           v-if="chosenNodeBusyModel"
@@ -425,10 +427,11 @@ function goRacer(): void {
             </button>
           </div>
 
-          <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <div class="strategy-grid grid grid-cols-1 gap-2 sm:grid-cols-2">
             <button
               type="button"
               :disabled="!canCoexistOnBusyNode"
+              :aria-pressed="busyStrategy === 'coexist'"
               class="flex flex-col gap-0.5 rounded-xl border p-2.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45"
               :class="
                 busyStrategy === 'coexist'
@@ -453,6 +456,7 @@ function goRacer(): void {
             <button
               type="button"
               class="flex flex-col gap-0.5 rounded-xl border p-2.5 text-left transition"
+              :aria-pressed="busyStrategy === 'replace'"
               :class="
                 busyStrategy === 'replace'
                   ? 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200'
@@ -477,7 +481,7 @@ function goRacer(): void {
         <!-- 显存评估与可视化分段进度条（含 92% 红线刻度） -->
         <div
           v-if="vramStatus"
-          class="space-y-2 rounded-xl border px-3.5 py-3"
+          class="deploy-budget space-y-2 rounded-xl border px-3.5 py-3"
           :class="
             vramStatus.level === 'blocked'
               ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -504,7 +508,7 @@ function goRacer(): void {
 
           <!-- 分段显存条：原有占用（灰蓝）+ 新模型预估（绿/黄/红）+ 92% 安全线 -->
           <div class="space-y-1">
-            <div class="relative flex h-2 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
+            <div class="deploy-meter relative flex h-2 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
               <div
                 v-if="vramSegments.existingPct > 0"
                 class="h-full bg-slate-500/70 transition-all duration-300"
@@ -581,7 +585,7 @@ function goRacer(): void {
           </div>
         </div>
 
-        <div v-if="quantParam || contextParam" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div v-if="quantParam || contextParam" class="inference-options grid grid-cols-1 gap-3 sm:grid-cols-2">
           <label v-if="quantParam" class="block space-y-1.5">
             <span class="font-medium text-nexus-text">{{ quantParam.label || "模型精度与量化档位" }}</span>
             <select
@@ -596,7 +600,7 @@ function goRacer(): void {
 
           <div v-if="contextParam" class="space-y-1.5">
             <span class="block font-medium text-nexus-text">{{ contextParam.label || "上下文长度窗口" }}</span>
-            <div class="grid grid-cols-3 gap-1.5 sm:grid-cols-4">
+            <div class="context-choices grid grid-cols-3 gap-1.5 sm:grid-cols-4">
               <button
                 v-for="ctx in CONTEXT_PRESETS"
                 :key="ctx.value"
@@ -619,7 +623,8 @@ function goRacer(): void {
         <div v-if="otherParams.length > 0" class="rounded-xl border border-nexus-border bg-nexus-elevated">
           <button
             type="button"
-            class="flex w-full items-center justify-between px-3.5 py-2.5 text-left font-medium text-nexus-text"
+            class="advanced-control flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left font-medium text-nexus-text"
+            :aria-expanded="advancedOpen"
             @click="advancedOpen = !advancedOpen"
           >
             <span class="inline-flex items-center gap-1.5">
@@ -659,7 +664,7 @@ function goRacer(): void {
             <span>我已知晓爆显存或爆盘风险，强制覆盖安全红线部署</span>
           </label>
         </div>
-      </template>
+      </div>
     </div>
 
     <template v-if="!deployResult" #footer>

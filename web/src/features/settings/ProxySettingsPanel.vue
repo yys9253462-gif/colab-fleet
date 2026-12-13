@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import VpsReverseProxyBuilder from "@/features/onboarding/VpsReverseProxyBuilder.vue";
+import { LockKeyhole, Trash2 } from "lucide-vue-next";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
 
@@ -8,17 +9,17 @@ const { query, proxyInput, clearProxy } = useSettingsDraft();
 
 <template>
   <div class="space-y-4">
-    <SettingsDraftForm title="默认出口代理">
-      <div>
+    <SettingsDraftForm title="默认出口代理" kind="proxy">
+      <div class="proxy-field">
         <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <label for="settings-proxy" class="text-nexus-muted">全局默认出口代理（留空则保持现值不变）</label>
+          <label for="settings-proxy">全局默认出口代理（留空则保持现值不变）</label>
           <button
             v-if="query.data.value?.has_default_proxy"
             type="button"
-            class="text-[11px] text-rose-600 hover:underline dark:text-rose-400"
+            class="proxy-clear"
             @click="clearProxy.mutate()"
           >
-            清空已存代理
+            <Trash2 aria-hidden="true" />清空已存代理
           </button>
         </div>
         <input
@@ -30,9 +31,9 @@ const { query, proxyInput, clearProxy } = useSettingsDraft();
         />
         <div
           v-if="query.data.value?.has_default_proxy"
-          class="mt-2 break-all font-mono text-xs text-nexus-muted"
+          class="proxy-current"
         >
-          当前已加密托管：{{ query.data.value.default_proxy_masked }}
+          <LockKeyhole aria-hidden="true" /><span>当前已加密托管 <code>{{ query.data.value.default_proxy_masked }}</code></span>
         </div>
       </div>
     </SettingsDraftForm>

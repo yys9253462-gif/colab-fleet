@@ -24,8 +24,8 @@
   --nexus-glass-bg: rgb(255 255 255 / .9);
   --nexus-card-highlight: rgb(255 255 255 / .8);
   --nexus-grid-dot: rgb(42 88 145 / .13);
-  --nexus-shadow-card: 0 1px 2px rgb(15 38 80 / .035), 0 5px 16px -10px rgb(27 54 103 / .15);
-  --nexus-shadow-card-hover: 0 2px 4px rgb(15 38 80 / .04), 0 9px 26px -12px rgb(27 62 130 / .22);
+  --nexus-shadow-card: 0 2px 3px -2px rgb(15 38 80 / .09), 0 8px 24px -16px rgb(27 54 103 / .18);
+  --nexus-shadow-card-hover: 0 2px 4px -1px rgb(15 38 80 / .06), 0 12px 26px -12px rgb(27 62 130 / .23);
   --nexus-shadow-control: 0 1px 2px rgb(20 46 86 / .06), inset 0 1px 0 rgb(255 255 255 / .34);
   --nexus-shadow-glow: 0 5px 14px -4px rgb(30 81 216 / .42);
   --nexus-shadow-glass: 0 24px 72px -20px rgb(8 24 56 / .26), 0 2px 6px rgb(8 24 56 / .06);
@@ -285,8 +285,13 @@ html .text-\[15px\] {
     box-shadow: var(--nexus-shadow-card);
     transition: border-color var(--nexus-speed), box-shadow var(--nexus-speed), background-color var(--nexus-speed);
   }
+  .nexus-card-hover:has(:focus-visible) {
+    border-color: rgb(var(--nexus-accent-rgb) / .4);
+    box-shadow: var(--nexus-shadow-card-hover);
+  }
 
   .nexus-kpi-card { position: relative; overflow: hidden; }
+  .metric-card :is(.metric-label, .metric-detail, .metric-note) { text-wrap: balance; }
 
   @media (hover: hover) {
     .nexus-card-hover:hover {
@@ -363,8 +368,8 @@ html .text-\[15px\] {
 
   .nexus-btn-primary {
     background-color: var(--nexus-primary);
-    background-image: linear-gradient(to bottom, rgb(255 255 255 / .065), transparent 78%);
-    box-shadow: 0 2px 4px rgb(19 56 156 / .14), inset 0 1px 0 rgb(255 255 255 / .18), inset 0 -1px 0 rgb(6 29 110 / .18);
+    background-image: linear-gradient(120deg, rgb(55 133 255 / .34), transparent 55%, rgb(62 53 195 / .28));
+    box-shadow: 0 3px 7px -2px rgb(19 56 156 / .3), inset 0 1px 0 rgb(255 255 255 / .25), inset 0 -1px 0 rgb(6 29 110 / .2);
     @apply px-3.5 text-white font-semibold;
   }
   .nexus-btn-primary:hover:not(:disabled) {
@@ -390,7 +395,8 @@ html .text-\[15px\] {
     @apply w-full border border-nexus-border-strong bg-nexus-surface px-3 py-2 text-xs text-nexus-text placeholder:text-nexus-muted focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-500/15;
     border-radius: var(--nexus-control-radius);
     min-height: var(--nexus-control-size);
-    transition: border-color var(--nexus-speed), box-shadow var(--nexus-speed);
+    box-shadow: inset 0 1px 3px rgb(12 42 87 / .038);
+    transition: border-color var(--nexus-speed), box-shadow var(--nexus-speed), background-color var(--nexus-speed);
   }
 
   .nexus-input:not(:disabled):hover, .nexus-select:not(:disabled):hover {
@@ -401,6 +407,11 @@ html .text-\[15px\] {
     box-shadow: 0 0 0 3px var(--nexus-glow-primary);
   }
   .nexus-input[aria-invalid="true"], .nexus-select[aria-invalid="true"] { border-color: #dc4161; }
+  :is(.nexus-input, .nexus-select)[aria-invalid="true"]:focus {
+    box-shadow: 0 0 0 3px rgb(225 45 79 / .14);
+    border-color: #dc4161;
+  }
+  .nexus-input:read-only:not(:disabled) { background-color: rgb(var(--nexus-elevated-rgb) / .6); }
   .nexus-select:not([multiple]):not([size]) {
     appearance: none;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18' fill='none' stroke='%236881a4' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m5 7 4 4 4-4'/%3E%3C/svg%3E");
@@ -418,6 +429,13 @@ html .text-\[15px\] {
   }
   .nexus-btn-primary, .nexus-btn-secondary, .nexus-btn-danger, .nexus-input, .nexus-select {
     font-size: var(--nexus-label-size);
+  }
+  @media (max-width: 359px) {
+    .nexus-btn-primary, .nexus-btn-secondary, .nexus-btn-danger {
+      font-size: calc(.75rem * var(--nexus-font-scale));
+      overflow-wrap: anywhere;
+      text-wrap: balance;
+    }
   }
   @media (max-width: 640px), (pointer: coarse) {
     :root, html[data-density="compact"] { --nexus-control-size: 44px; }

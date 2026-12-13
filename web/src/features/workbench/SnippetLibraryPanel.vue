@@ -228,9 +228,9 @@ function handleSaveSubmit(): void {
 
 <template>
   <section class="bookmarks nexus-card flex min-w-0 flex-col rounded-2xl p-4">
-    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-3">
-      <div class="flex items-center gap-2">
-        <Bookmark class="h-4 w-4 text-sky-600 dark:text-sky-400" />
+    <div class="bookmark-toolbar flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-3">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <span class="bookmark-mark"><Bookmark aria-hidden="true" /></span>
         <h3 class="text-base font-semibold text-nexus-text">常用命令书签库</h3>
         <span v-if="snippetsQuery.data.value" class="rounded-full bg-nexus-elevated px-2 py-0.5 font-mono text-[10px] text-nexus-muted">
           {{ allSnippets.length }}
@@ -252,12 +252,13 @@ function handleSaveSubmit(): void {
         <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-nexus-muted" />
         <input
           v-model="searchKeyword"
+          aria-label="搜索书签标题或命令"
           type="text"
           placeholder="搜索书签标题或命令..."
           class="nexus-input bg-nexus-bg py-1.5 pl-8 pr-3"
         />
       </div>
-      <div v-if="activeCategories.length > 0" class="flex flex-wrap gap-1.5 sm:gap-1">
+      <div v-if="activeCategories.length > 0" class="bookmark-categories" role="group" aria-label="筛选书签分类">
         <button
           type="button"
           class="min-h-[34px] rounded-lg border px-2.5 py-1 text-[11px] transition sm:min-h-[26px] sm:px-2 sm:py-0.5"
@@ -266,6 +267,7 @@ function handleSaveSubmit(): void {
               ? 'border-sky-500/45 bg-sky-500/12 font-medium text-sky-600 dark:text-sky-300'
               : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:text-nexus-text'
           "
+          :aria-pressed="categoryFilter === 'all'"
           @click="categoryFilter = 'all'"
         >
           全部
@@ -280,6 +282,7 @@ function handleSaveSubmit(): void {
               ? 'border-sky-500/45 bg-sky-500/12 font-medium text-sky-600 dark:text-sky-300'
               : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:text-nexus-text'
           "
+          :aria-pressed="categoryFilter === cat"
           @click="categoryFilter = cat"
         >
           {{ getCategoryLabel(cat) }}
@@ -314,7 +317,7 @@ function handleSaveSubmit(): void {
         <div class="flex items-start justify-between gap-2">
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-1.5">
-              <span class="truncate text-xs font-semibold text-nexus-text">
+              <span class="bookmark-title">
                 {{ item.title }}
               </span>
               <span class="rounded bg-nexus-surface px-1.5 py-0.5 text-[10px] text-nexus-muted">
@@ -329,6 +332,7 @@ function handleSaveSubmit(): void {
             <button
               type="button"
               title="编辑书签"
+              aria-label="编辑书签"
               class="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg p-2 text-nexus-muted hover:bg-nexus-surface hover:text-nexus-text sm:min-h-[28px] sm:min-w-[28px] sm:p-1"
               @click="openEditModal(item)"
             >
@@ -337,6 +341,7 @@ function handleSaveSubmit(): void {
             <button
               type="button"
               title="删除书签"
+              aria-label="删除书签"
               class="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg p-2 text-nexus-muted hover:bg-rose-500/12 hover:text-rose-500 sm:min-h-[28px] sm:min-w-[28px] sm:p-1"
               @click="deleteTarget = item"
             >
@@ -349,7 +354,7 @@ function handleSaveSubmit(): void {
           class="mt-2 max-h-24 overflow-auto rounded-lg bg-nexus-elevated/75 px-2.5 py-2 font-mono text-xs leading-relaxed text-nexus-secondary"
         >{{ item.command }}</pre>
 
-        <div class="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+        <div class="bookmark-actions">
           <CopyButton :text="item.command" label="复制" toast-target="书签命令" variant="ghost" size="xs" />
           <button
             type="button"
@@ -378,10 +383,12 @@ function handleSaveSubmit(): void {
       subtitle="保存高频运维脚本或诊断命令，随时复用"
       :busy="saveMutation.isPending.value"
     >
-      <div class="space-y-3 text-xs">
+      <template #icon><span class="bookmark-mark"><Bookmark aria-hidden="true" /></span></template>
+      <div class="bookmark-form space-y-3 text-xs">
         <div>
-          <label class="mb-1 block font-medium text-nexus-muted">书签名称</label>
+          <label for="snippet-title" class="mb-1 block font-medium text-nexus-muted">书签名称</label>
           <input
+            id="snippet-title"
             v-model="formTitle"
             type="text"
             maxlength="80"
@@ -390,8 +397,8 @@ function handleSaveSubmit(): void {
           />
         </div>
         <div>
-          <label class="mb-1 block font-medium text-nexus-muted">归属分类</label>
-          <div class="flex flex-wrap gap-1.5">
+          <span id="snippet-category" class="mb-1 block font-medium text-nexus-muted">归属分类</span>
+          <div class="bookmark-categories" role="group" aria-labelledby="snippet-category">
             <button
               v-for="cat in CATEGORY_OPTIONS"
               :key="cat.value"
@@ -402,6 +409,7 @@ function handleSaveSubmit(): void {
                   ? 'border-sky-500/50 bg-sky-500/12 font-semibold text-sky-600 dark:text-sky-300'
                   : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:text-nexus-text'
               "
+              :aria-pressed="formCategory === cat.value"
               @click="formCategory = cat.value"
             >
               {{ cat.label }}
@@ -409,8 +417,11 @@ function handleSaveSubmit(): void {
           </div>
         </div>
         <div>
-          <label class="mb-1 block font-medium text-nexus-muted">命令或代码内容</label>
+          <label for="snippet-command" class="mb-1 block font-medium text-nexus-muted">命令或代码内容</label>
           <textarea
+            id="snippet-command"
+            autocapitalize="off"
+            spellcheck="false"
             v-model="formCommand"
             rows="4"
             placeholder="例如：nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv"
@@ -418,8 +429,9 @@ function handleSaveSubmit(): void {
           />
         </div>
         <div>
-          <label class="mb-1 block font-medium text-nexus-muted">用途备注（选填）</label>
+          <label for="snippet-description" class="mb-1 block font-medium text-nexus-muted">用途备注（选填）</label>
           <input
+            id="snippet-description"
             v-model="formDescription"
             type="text"
             maxlength="200"
@@ -458,10 +470,66 @@ function handleSaveSubmit(): void {
 </template>
 
 <style scoped>
+.bookmarks {
+  container: bookmarks / inline-size;
+  background-image: radial-gradient(ellipse 19rem 11rem at top left, var(--nexus-accent-soft), transparent);
+}
+.bookmark-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  border: 1px solid var(--nexus-border);
+  background: var(--nexus-surface);
+  color: var(--nexus-accent);
+}
+.bookmark-mark svg { width: 1.125rem; height: 1.125rem; }
+.bookmark-toolbar h3 { font-size: calc(.9375rem * var(--nexus-font-scale)); }
+.bookmark-toolbar > button { font-size: var(--work-small); }
+.bookmark-categories, .bookmark-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem; }
+.bookmark-categories button {
+  min-height: 2rem;
+  border-color: transparent;
+  color: var(--nexus-secondary);
+  background-color: var(--nexus-elevated);
+  font-size: calc(.75rem * var(--nexus-font-scale));
+}
+.bookmark-categories button:is([aria-pressed="true"], :hover) {
+  border-color: rgb(var(--nexus-accent-rgb) / .3);
+  background-color: var(--nexus-accent-soft);
+  color: var(--nexus-accent);
+}
+.bookmark-categories button[aria-pressed="true"] { font-weight: 650; }
+.bookmark-title { font-size: var(--work-label); font-weight: 650; color: var(--nexus-text); }
+.bookmark p { font-size: var(--work-small); line-height: 1.6; }
+.bookmark pre {
+  color: var(--nexus-secondary);
+  background: var(--nexus-bg);
+  border: 1px solid var(--nexus-border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+}
+.bookmark-actions { margin-top: .625rem; justify-content: end; }
+.bookmark-actions :deep(button) { min-height: 2.125rem; font-size: var(--work-small); }
+.bookmark-actions :deep(button:first-child) { margin-right: auto; }
+.bookmark-form label, .bookmark-form #snippet-category { font-weight: 600; color: var(--nexus-text); }
+.bookmark-form textarea {
+  min-height: 8rem;
+  resize: vertical;
+  line-height: 1.65;
+  tab-size: 4;
+}
+@container bookmarks (max-width: 19rem) {
+  .bookmark-toolbar > button { flex: 1 0 100%; justify-content: center; }
+  .bookmark-actions :deep(button) { flex: 1 0 auto; justify-content: center; }
+}
 .bookmark-list { max-height: clamp(22rem, 62dvh, 46rem); }
 .bookmark { overflow-wrap: anywhere; }
 .bookmark:focus-within { border-color: var(--nexus-accent); }
 @media (max-width: 639px), (pointer: coarse) {
-  .bookmarks button { min-height: 44px; min-width: 44px; }
+  .bookmarks button, .bookmark-categories button, .bookmark-actions :deep(button) { min-height: 44px; min-width: 44px; }
 }
 </style>

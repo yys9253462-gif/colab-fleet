@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import ModelMark from "../recipes/ModelMark.vue";
+import PreviewMark from "./PreviewMark.vue";
+import "./playgroundMedia.css";
 // 语音合成与 AI 音乐生成面板（Blob 上限 12 段淘汰回收、卸载防漏、分级排障补救、深色声学试听舞台与可读命名下载）
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
@@ -345,19 +347,17 @@ onBeforeUnmount(() => {
 
 <template>
   <div>
-    <div v-if="capabilities.speech && capabilities.transcription" class="mb-3 flex gap-2 text-xs">
+    <div v-if="capabilities.speech && capabilities.transcription" class="audio-modes" role="group" aria-label="音频任务">
     <button
       type="button"
-      class="rounded-xl border px-3 py-1.5 font-medium transition"
-      :class="operation === 'speech' ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'border-nexus-border bg-nexus-surface text-nexus-muted'"
+      :aria-pressed="operation === 'speech'"
       @click="operation = 'speech'"
     >
       合成音频
     </button>
     <button
       type="button"
-      class="rounded-xl border px-3 py-1.5 font-medium transition"
-      :class="operation === 'transcription' ? 'border-sky-500 bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'border-nexus-border bg-nexus-surface text-nexus-muted'"
+      :aria-pressed="operation === 'transcription'"
       @click="operation = 'transcription'"
     >
       转写音频
@@ -374,10 +374,10 @@ onBeforeUnmount(() => {
     @go-deploy="emit('go-deploy')"
     @archive="(p) => emit('archive', p)"
   />
-  <div v-else class="grid grid-cols-1 gap-4 lg:grid-cols-12">
-    <div class="nexus-card min-w-0 space-y-4 p-4 text-xs lg:col-span-5">
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-sm font-semibold text-nexus-text">{{ capabilities.music ? "歌词与曲风参数" : "语音合成参数" }}</span>
+  <div v-else class="media-workspace" data-mode="audio">
+    <div class="media-settings nexus-card">
+      <div class="media-head">
+        <span class="media-title"><ModelMark kind="audio" />{{ capabilities.music ? "歌词与曲风参数" : "语音合成参数" }}</span>
         <button
           v-if="hasOverride"
           type="button"
@@ -393,7 +393,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="space-y-1.5">
-        <div class="flex items-center justify-between">
+        <div class="prompt-title">
           <span class="font-medium text-nexus-text">{{ capabilities.music ? "歌曲歌词" : "朗读台词" }}</span>
           <button
             type="button"
@@ -407,16 +407,16 @@ onBeforeUnmount(() => {
           v-model="inputText"
           rows="4"
           :placeholder="capabilities.music ? '输入歌词，使用 [verse] 和 [chorus] 标记段落（Ctrl+Enter 快捷生成）' : '输入需要朗读的台词（Ctrl+Enter 快捷合成）'"
-          class="nexus-input resize-none bg-nexus-bg"
+          class="nexus-input studio-prompt"
           @keydown.ctrl.enter.prevent="void generateAudio()"
           @keydown.meta.enter.prevent="void generateAudio()"
         />
       </div>
 
-      <div class="space-y-1.5">
-        <div class="flex items-center justify-between text-nexus-muted">
+      <div class="speaker-options">
+        <div class="speaker-header">
           <label for="playground-speaker">{{ capabilities.music ? "人声与曲风" : "说话人音色" }}</label>
-          <button v-if="libraryEnabled" type="button" class="text-blue-600 hover:underline dark:text-blue-400" @click="voiceLibraryOpen = true">管理音色</button>
+          <button v-if="libraryEnabled" type="button" class="manage-voices" @click="voiceLibraryOpen = true">管理音色</button>
         </div>
         <select id="playground-speaker" :value="selection" class="nexus-select" @change="select(($event.target as HTMLSelectElement).value)">
           <option value="">{{ capabilities.music ? "模型默认曲风" : "模型默认音色" }}</option>
@@ -447,7 +447,7 @@ onBeforeUnmount(() => {
       </div>
       <VoiceLibraryModal v-model:open="voiceLibraryOpen" @changed="loadVoices" />
 
-      <div class="grid grid-cols-2 gap-3">
+      <div class="media-fields">
         <label v-if="capabilities.speed" class="space-y-1">
           <span class="text-nexus-muted">语速倍率（0.25~4.0）</span>
           <input
@@ -497,7 +497,7 @@ onBeforeUnmount(() => {
         <p v-if="errorGuide?.hint" class="text-[11px] opacity-90">{{ errorGuide.hint }}</p>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="media-submit">
         <button
           type="button"
           :disabled="loading || !inputText.trim()"
@@ -520,8 +520,8 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 右侧双主题自适应声学试听舞台（云瓷柔和画布 + 黑曜石声学暗幕 + 加载脉冲码表，上限 12 段自动回收内存） -->
-    <div class="nexus-card flex min-w-0 flex-col space-y-3 p-4 text-xs lg:col-span-7">
-      <div v-if="audios.length > 0" class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
+    <div class="media-stage nexus-card">
+      <div v-if="audios.length > 0" class="media-result-head">
         <span class="font-mono tabular-nums">本会话声学试听（{{ audios.length }} / {{ MAX_AUDIOS }} 段，超限自动回收内存）</span>
         <button
           type="button"
@@ -535,9 +535,9 @@ onBeforeUnmount(() => {
 
       <div
         v-if="audios.length === 0"
-        class="flex min-h-48 flex-1 flex-col items-center justify-center rounded-xl border border-dashed border-nexus-border-strong bg-nexus-elevated/35 px-5 py-6 text-center text-nexus-muted lg:min-h-72"
+        class="media-wait" role="status"
       >
-        <ModelMark kind="audio" class="h-12 w-12" :class="{ 'animate-pulse': loading }" />
+        <PreviewMark kind="audio" :busy="loading" />
         <p class="mt-3 text-base font-semibold text-nexus-text">
           {{
             loading
@@ -553,7 +553,7 @@ onBeforeUnmount(() => {
           {{
             loading
               ? "音频推理引擎正在生成无损声学波形，完成后即可在线试听与下载"
-              : "生成后可在此声学舞台直接在线试听波形与一键下载无损 WAV 音频"
+              : "生成后可在这里试听或下载音频。"
           }}
         </p>
         <div
@@ -568,7 +568,7 @@ onBeforeUnmount(() => {
         <div
           v-for="a in audios"
           :key="a.id"
-          class="space-y-2.5 rounded-xl border border-nexus-border bg-nexus-elevated/65 p-3.5 text-nexus-text shadow-sm dark:border-slate-800/80 dark:bg-slate-950/95 dark:text-slate-200 dark:shadow-lg"
+          class="media-result space-y-2.5"
         >
           <div class="flex items-center justify-between gap-2 text-[11px] text-nexus-muted dark:text-slate-400">
             <span class="truncate font-mono tabular-nums">{{ a.meta }}</span>

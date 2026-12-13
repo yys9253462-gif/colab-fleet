@@ -528,6 +528,11 @@ async function confirmDelete(): Promise<void> {
 
 <template>
   <section class="file-workspace nexus-card min-w-0 space-y-3.5 p-3.5 text-xs sm:p-5">
+    <header class="file-heading">
+      <span class="file-mark"><Folder aria-hidden="true" /></span>
+      <h3>节点文件</h3>
+      <span class="file-target">{{ nodeLabel || "未选节点" }}</span>
+    </header>
     <!-- 工具栏：面包屑路径 + 新建文件/目录/刷新 -->
     <div class="file-tools flex flex-wrap items-center justify-between gap-3">
       <div class="path-tools flex min-w-0 flex-wrap items-center gap-2">
@@ -606,6 +611,7 @@ async function confirmDelete(): Promise<void> {
           :disabled="!canAccess || loading"
           class="nexus-btn-secondary px-2 py-1 text-[11px]"
           title="刷新当前目录"
+          aria-label="刷新当前目录"
           @click="void loadDir(currentPath)"
         >
           <RefreshCw class="h-3.5 w-3.5" :class="loading ? 'animate-spin text-sky-500' : ''" />
@@ -616,11 +622,12 @@ async function confirmDelete(): Promise<void> {
     <!-- 手输相对路径跳转条（按需展开） -->
     <div
       v-if="pathJumpOpen && canAccess"
-      class="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-nexus-elevated/70 px-3 py-2"
+      class="path-jump flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-nexus-elevated/70 px-3 py-2"
     >
       <span class="text-[11px] text-nexus-muted">相对工作区路径：</span>
       <input
         v-model="pathJumpInput"
+        aria-label="相对工作区路径"
         type="text"
         placeholder="例如 scripts 或 models（留空回到根目录）"
         class="nexus-input min-w-[180px] flex-1 bg-nexus-bg py-1 font-mono text-[11px]"
@@ -636,7 +643,7 @@ async function confirmDelete(): Promise<void> {
       class="file-shortcuts flex min-w-0 flex-wrap items-center justify-between gap-2 border-t border-nexus-border pt-3 text-xs"
     >
       <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-nexus-muted">快捷锚点：</span>
+        <span class="text-nexus-muted">常用位置</span>
         <button
           type="button"
           class="inline-flex min-h-[32px] items-center rounded-md border border-nexus-border bg-nexus-surface px-2.5 py-1 font-mono text-[11px] text-nexus-text hover:border-sky-500/40 sm:min-h-[26px] sm:px-2 sm:py-0.5 sm:text-[10px]"
@@ -676,7 +683,7 @@ async function confirmDelete(): Promise<void> {
       }}
     </div>
 
-    <div v-else-if="errorText" class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
+    <div v-else-if="errorText" role="alert" class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
       {{ errorText }}
     </div>
 
@@ -693,9 +700,9 @@ async function confirmDelete(): Promise<void> {
 
     <EmptyState
       v-else-if="!loading && filteredItems.length === 0"
-      title="当前目录为空"
-      description="可点击右上角「建目录」或「新建文件」在远端节点工作区创建配置与脚本文件。"
-      illustration="nodes"
+      :title="items.length ? '未找到匹配文件' : '当前目录为空'"
+      :description="items.length ? '请调整文件名筛选条件。' : '可点击「建目录」或「新建文件」在远端节点工作区创建配置与脚本文件。'"
+      :illustration="items.length ? 'search' : 'nodes'"
       compact
     />
 
@@ -741,7 +748,7 @@ async function confirmDelete(): Promise<void> {
               >
                 <Folder v-if="item.is_dir" class="h-4 w-4 shrink-0 text-amber-500" />
                 <FileCode2 v-else class="h-4 w-4 shrink-0 text-sky-500" />
-                <span class="truncate">{{ item.name }}</span>
+                <span class="file-name">{{ item.name }}</span>
               </button>
             </td>
             <td class="whitespace-nowrap px-2.5 py-2 text-right font-mono text-[11px] text-nexus-muted tabular-nums sm:px-3">
@@ -764,15 +771,19 @@ async function confirmDelete(): Promise<void> {
                   v-if="!item.is_dir && !isBinaryOrTooLarge(item)"
                   type="button"
                   :disabled="downloadingFiles.has(downloadKey(nodeId, item.path))"
+                  :aria-busy="downloadingFiles.has(downloadKey(nodeId, item.path))"
                   title="下载该文本文件到本地"
+                  aria-label="下载该文本文件到本地"
                   class="inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-nexus-border bg-nexus-surface p-2 text-nexus-muted hover:border-sky-500/40 hover:text-sky-600 disabled:opacity-45 dark:hover:text-sky-400 sm:min-h-[28px] sm:min-w-[28px] sm:p-1"
                   @click="void downloadTextFile(item)"
                 >
-                  <Download class="h-3.5 w-3.5" />
+                  <RefreshCw v-if="downloadingFiles.has(downloadKey(nodeId, item.path))" class="h-3.5 w-3.5 motion-safe:animate-spin" />
+                  <Download v-else class="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   title="删除"
+                  aria-label="删除"
                   class="ml-0.5 inline-flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg border border-rose-500/30 bg-rose-500/10 p-2 text-rose-600 hover:bg-rose-500/20 dark:text-rose-400 sm:ml-0 sm:min-h-[28px] sm:min-w-[28px] sm:p-1"
                   @click="deleteTarget = item"
                 >
@@ -793,6 +804,7 @@ async function confirmDelete(): Promise<void> {
       size="sm"
       :busy="mkdirSaving"
     >
+      <template #icon><span class="file-mark"><FolderPlus aria-hidden="true" /></span></template>
       <label class="block space-y-1.5 text-xs">
         <span class="text-nexus-muted">目录名称</span>
         <input
@@ -821,7 +833,7 @@ async function confirmDelete(): Promise<void> {
     <ModalDialog
       :open="editorOpen"
       :title="editorIsNew ? '新建远端文本文件' : '远端文本文件阅读与编辑'"
-      subtitle="支持按后缀自动语法高亮阅读与在线修改，任意焦点按 Ctrl+S 快捷写入目标节点安全工作区"
+      subtitle="按文件后缀显示语法高亮。按 Ctrl+S 将更改写入目标节点的工作区。"
       size="xl"
       :close-on-backdrop="!editorDirty"
       :close-on-esc="!editorDirty"
@@ -829,19 +841,20 @@ async function confirmDelete(): Promise<void> {
       @update:open="handleEditorOpenChange"
       @blocked-close="requestCloseEditor"
     >
-      <div class="space-y-3 text-xs">
+      <template #icon><span class="file-mark"><FileCode2 aria-hidden="true" /></span></template>
+      <div class="remote-editor space-y-3 text-xs">
         <div class="space-y-2">
           <!-- 已有文件：安全截断完整路径 + 行数体积统计 + 阅读/编辑双视图切换 -->
           <div
             v-if="!editorIsNew"
-            class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3 py-2"
+            class="file-identity flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3 py-2"
           >
             <div class="flex min-w-0 flex-1 items-center gap-2">
               <FileCode2 class="h-3.5 w-3.5 shrink-0 text-sky-500" />
               <span class="truncate font-mono font-medium text-nexus-text" :title="editorPath">{{ editorPath }}</span>
               <CopyButton :text="editorPath" label="复制路径" toast-target="远端路径" size="xs" />
             </div>
-            <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <div class="file-view-tools flex min-w-0 flex-wrap items-center gap-2">
               <span class="font-mono text-[10px] tabular-nums text-nexus-muted">
                 {{ editorLangLabel }} · {{ editorLineCount }} 行 · {{ formatBytes(editorByteCount) }}
               </span>
@@ -850,6 +863,7 @@ async function confirmDelete(): Promise<void> {
                   type="button"
                   class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition"
                   :class="editorMode === 'preview' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'text-nexus-muted hover:text-nexus-text'"
+                  :aria-pressed="editorMode === 'preview'"
                   @click="editorMode = 'preview'"
                 >
                   <Eye class="h-3 w-3" />
@@ -859,6 +873,7 @@ async function confirmDelete(): Promise<void> {
                   type="button"
                   class="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium transition"
                   :class="editorMode === 'edit' ? 'bg-sky-500/15 text-sky-600 dark:text-sky-300' : 'text-nexus-muted hover:text-nexus-text'"
+                  :aria-pressed="editorMode === 'edit'"
                   @click="editorMode = 'edit'"
                 >
                   <Edit3 class="h-3 w-3" />
@@ -899,7 +914,7 @@ async function confirmDelete(): Promise<void> {
           v-else-if="!editorIsNew && editorMode === 'preview'"
           class="overflow-hidden rounded-xl border border-slate-300/80 bg-slate-950 shadow-sm dark:border-slate-800"
         >
-          <div class="flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-400">
+          <div class="file-preview-tools flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-400">
             <span class="font-mono text-sky-300">{{ editorLangLabel }} · 只读高亮预览</span>
             <div class="flex items-center gap-1.5">
               <CopyButton :text="editorContent" label="复制全文" toast-target="文件内容" variant="dark" size="xs" />
@@ -925,6 +940,9 @@ async function confirmDelete(): Promise<void> {
           v-else
           ref="editorTextareaRef"
           v-model="editorContent"
+          aria-label="远端文件内容"
+          autocapitalize="off"
+          spellcheck="false"
           rows="14"
           class="w-full rounded-xl border border-slate-300/80 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-100 shadow-sm outline-none focus:border-sky-500 dark:border-slate-800"
           @keydown.ctrl.s.prevent="void saveFileContent()"
@@ -970,6 +988,47 @@ async function confirmDelete(): Promise<void> {
 </template>
 
 <style scoped>
+.file-heading, .file-mark, .file-target { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.file-heading { flex-wrap: wrap; }
+.file-heading h3 { color: var(--nexus-text); font-size: calc(1rem * var(--nexus-font-scale)); font-weight: 650; }
+.file-mark {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  background: var(--nexus-accent-soft);
+  color: var(--nexus-accent);
+}
+.file-mark svg { width: 1.125rem; height: 1.125rem; }
+.file-target {
+  margin-left: auto;
+  color: var(--nexus-secondary);
+  padding: .25rem .625rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: var(--nexus-control-radius);
+  overflow-wrap: anywhere;
+}
+.file-workspace .file-tools { padding: .75rem; background: var(--nexus-bg); border: 1px solid var(--nexus-border); border-radius: .875rem; }
+.file-workspace .file-path { background: var(--nexus-surface); color: var(--nexus-secondary); }
+.file-path button:first-child { color: var(--nexus-accent); font-weight: 650; }
+.file-tools button, .file-actions input, .file-shortcuts button, .path-jump :is(input,button) { font-size: var(--work-small); }
+.file-shortcuts button { min-height: 2rem; }
+.file-tools :is(button, input) { min-height: 2.375rem; }
+.file-name { text-align: left; overflow-wrap: anywhere; }
+.file-workspace .file-list td:last-child button { font-size: var(--work-small); }
+.file-list tbody td:first-child > button { text-align: left; font-weight: 550; }
+.file-list td:last-child button[aria-busy="true"] { color: var(--nexus-accent); background: var(--nexus-accent-soft); }
+.file-list thead { background: var(--nexus-bg); }
+.remote-editor { overflow-wrap: anywhere; }
+.remote-editor :is(button, input, textarea) { min-width: 0; }
+.remote-editor button { min-height: 2.125rem; }
+.file-identity > div:first-child { flex-basis: 12rem; }
+.file-view-tools > div { flex-wrap: wrap; max-width: 100%; }
+.file-view-tools button[aria-pressed="true"] { color: var(--nexus-accent); background: var(--nexus-accent-soft); }
+.remote-editor textarea { color: #eef5ff; background: #0c192e; line-height: 1.75; tab-size: 4; caret-color: #72e1c4; }
+.remote-editor textarea:focus-visible { box-shadow: 0 0 0 3px var(--nexus-glow-primary); }
+.file-preview-tools > div { display: flex; min-width: 0; flex-wrap: wrap; }
 .file-workspace { container-type: inline-size; }
 .path-tools, .file-actions { flex: 1 1 100%; }
 .file-path {
@@ -995,7 +1054,10 @@ async function confirmDelete(): Promise<void> {
   .file-actions > div { flex-basis: 100%; }
   .file-actions > button:not(:last-child) { flex-grow: 1; }
 }
-@container (max-width: 470px) {
+@container (max-width: 32rem) {
+  .path-jump > input { flex-basis: 100%; }
+  .file-actions button, .path-tools button { padding-inline: .5rem; }
+  .file-target { flex: 1 0 100%; background-color: var(--nexus-bg); }
   .file-path { order: 1; flex-basis: 100%; }
   .path-tools > button:last-child { margin-inline-start: auto; }
   .file-list table, .file-list thead, .file-list tbody { display: block; }
@@ -1008,11 +1070,14 @@ async function confirmDelete(): Promise<void> {
   .file-list :is(th, td) { padding: 2px 8px; }
   .file-list th:last-child { display: none; }
   .file-list tbody td:first-child > button { max-width: 100%; }
+  .file-list tbody tr { padding: .5rem .25rem; }
+  .file-list tr > td:first-child { min-width: 0; }
   .file-list td:last-child { grid-column: 1 / -1; }
   .file-list td:last-child button:not(.hidden) { min-width: 44px; justify-content: center; }
 }
 @media (max-width: 639px), (pointer: coarse) {
-  .file-workspace button { min-height: 44px; }
+  .file-workspace button, .file-workspace .file-list tbody td button, .remote-editor button { min-height: 44px; }
   .file-actions > button:last-child { min-width: 44px; }
+  .remote-editor textarea { font-size: max(16px, calc(.875rem * var(--nexus-font-scale))); }
 }
 </style>

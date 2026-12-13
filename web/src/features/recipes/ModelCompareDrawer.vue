@@ -137,14 +137,16 @@ const gridColsClass = computed(() => {
     @update:open="emit('update:open', $event)"
   >
     <template #icon>
-      <Scale class="h-4 w-4 text-sky-500" />
+      <span class="recipe-dialog-mark"><Scale aria-hidden="true" /></span>
     </template>
 
-    <div v-if="models.length === 0" class="py-12 text-center text-xs text-nexus-muted">
-      尚未勾选待对比模型，请在模型广场卡片右上角点击「对比」加入 2~3 款模型。
+    <div v-if="models.length === 0" class="recipe-compare-empty">
+      <span class="recipe-dialog-mark"><Scale aria-hidden="true" /></span>
+      <h3>尚未选择对比模型</h3>
+      <p>点击配方卡片右上角的「对比」，可同时比较 2 至 3 款模型。</p>
     </div>
 
-    <div v-else class="space-y-4 text-xs">
+    <div v-else class="recipe-sheet compare-fields space-y-4 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3.5 py-2">
         <span class="text-nexus-muted">
           提示：绿色标出显存最省机型，蓝色标出参数规模最大旗舰，助您 3 秒选型。
@@ -163,13 +165,13 @@ const gridColsClass = computed(() => {
         <article
           v-for="item in models"
           :key="item.id"
-          class="flex flex-col justify-between rounded-2xl border border-nexus-border bg-nexus-elevated/45 p-4"
+          class="compare-item flex min-w-0 flex-col justify-between rounded-2xl border border-nexus-border bg-nexus-elevated/45 p-4"
         >
           <div class="space-y-3">
             <!-- 模型标题与移除钮 -->
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
-                <h4 class="truncate text-sm font-semibold leading-snug text-nexus-text" :title="item.name">
+                <h4 class="line-clamp-3 text-sm font-semibold leading-snug text-nexus-text" :title="item.name">
                   {{ splitRecipeTitle(item.name).mainTitle }}
                 </h4>
                 <p

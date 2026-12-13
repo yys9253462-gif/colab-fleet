@@ -424,7 +424,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <div v-else class="flex items-center justify-between gap-1.5">
+          <div v-else class="rail-info flex items-center justify-between">
             <button
               type="button"
               class="flex min-w-0 flex-1 items-center gap-2 rounded-lg py-2 pl-1.5 text-left text-xs font-medium text-nexus-secondary transition hover:border-nexus-border-strong hover:text-nexus-text"
@@ -440,7 +440,7 @@ onBeforeUnmount(() => {
 
             <button
               type="button"
-              class="max-w-[48%] shrink-0 truncate rounded-md border border-nexus-border bg-nexus-elevated/60 px-2 py-1 font-mono text-[10px] font-medium text-nexus-muted transition hover:border-sky-500/40 hover:text-sky-600 dark:hover:text-sky-300"
+              class="rail-version shrink-0 rounded-md border border-nexus-border bg-nexus-elevated/60 py-1 font-mono text-[10px] font-medium text-nexus-secondary transition hover:border-sky-500/40 hover:text-sky-200"
               :title="`当前版本 ${fullVersion || '读取中'}（点击打开系统体检）`"
               @click="ui.openHealthCheck()"
             >
@@ -477,7 +477,7 @@ onBeforeUnmount(() => {
     />
 
     <!-- 主内容区 -->
-    <div class="workspace flex min-w-0 flex-1 flex-col">
+    <div class="workspace flex min-w-0 flex-1 flex-col" :data-page="route.name">
       <!-- 当前页、余额与全局工具 -->
       <header class="app-topbar sticky top-0 z-30 border-b border-nexus-border bg-nexus-glass backdrop-blur-xl">
         <!-- 跨国路由切页顶部柔和极光进度细条（彻底消灭分包加载期静默黑屏错觉） -->
@@ -790,9 +790,29 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .workspace {
-  background: radial-gradient(ellipse 84% 470px at 58% -185px, rgb(var(--nexus-accent-rgb) / .085), transparent);
+  --workspace-ink: var(--nexus-accent);
+  --workspace-halo: var(--nexus-accent-rgb);
+  background: radial-gradient(ellipse 90% 495px at 57% -182px, rgb(var(--workspace-halo) / .095), transparent);
 }
-.rail-brand { position: relative; isolation: isolate; }
+.workspace:is([data-page="recipes"],[data-page="deployments"],[data-page="training"],[data-page="playground"]) {
+  --workspace-ink: #5141cf;
+  --workspace-halo: 119 94 246;
+}
+.workspace:is([data-page="workbench"],[data-page="settings"],[data-page="ledger"]) {
+  --workspace-ink: #057569;
+  --workspace-halo: 11 162 145;
+}
+.dark .workspace:is([data-page="recipes"],[data-page="deployments"],[data-page="training"],[data-page="playground"]) {
+  --workspace-ink: #b9b5ff;
+}
+.dark .workspace:is([data-page="workbench"],[data-page="settings"],[data-page="ledger"]) {
+  --workspace-ink: #62e1c5;
+}
+.rail-brand {
+  position: relative;
+  isolation: isolate;
+  background: radial-gradient(ellipse at 15% 0, rgb(47 127 255 / .2), transparent 90%);
+}
 .rail-brand::before {
   position: absolute;
   inset: 0;
@@ -805,24 +825,60 @@ onBeforeUnmount(() => {
 }
 .rail-logo { filter: drop-shadow(0 3px 9px rgb(25 105 255 / .28)); }
 .rail-footer {
-  background-color: rgb(142 184 239 / .06);
+  background: linear-gradient(118deg, rgb(80 148 254 / .13), rgb(98 153 236 / .055));
   box-shadow: inset 0 1px 0 rgb(233 246 255 / .045);
+}
+.rail-footer > div:first-child > button:first-child:hover { background-color: rgb(171 204 253 / .08); }
+.rail-info { gap: .125rem; }
+.rail-info > button:first-child {
+  flex: none;
+  min-width: max-content;
+  gap: .375rem;
+  padding-left: .25rem;
+}
+.rail-version {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 38%;
+  padding-inline: .25rem;
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
 }
 .rail-footer > div:first-child > button:first-child span:first-child { box-shadow: 0 0 0 4px rgb(148 186 246 / .09); }
 .rail-footer :deep(a) { padding-left: 6px; }
-.app-topbar { box-shadow: 0 1px 6px rgb(18 45 84 / .025); }
+.app-topbar { box-shadow: 0 3px 10px -5px rgb(18 45 84 / .09); }
 .section-mark {
-  background: var(--nexus-accent-soft);
-  box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .07);
+  background: linear-gradient(130deg, rgb(var(--workspace-halo) / .16), rgb(var(--workspace-halo) / .045));
+  color: var(--workspace-ink);
+  box-shadow: inset 0 0 0 1px rgb(var(--workspace-halo) / .19);
 }
 @media (min-width: 768px) {
-  .quick-find { box-shadow: inset 0 1px 3px rgb(31 55 92 / .025); }
+  .quick-find { border-radius: var(--nexus-control-radius); box-shadow: inset 0 1px 3px rgb(31 55 92 / .025); }
   .quick-find:hover { background: var(--nexus-surface); border-color: var(--nexus-accent); }
   .quick-find kbd { box-shadow: 0 1px 1px rgb(8 23 53 / .12); }
   .node-link { margin-inline-start: -.25rem; }
   .node-link > span:first-child { box-shadow: 0 0 0 4px rgb(16 185 129 / .10); }
   .balance-link, .node-link { transition: background-color var(--nexus-speed); }
   .balance-link .nexus-display, .node-link .nexus-display { font-size: calc(1rem * var(--nexus-font-scale)); }
+  .utility-bar > button:not(:disabled):hover { color: var(--nexus-accent); background: var(--nexus-accent-soft); }
+}
+@media (min-width: 1280px) {
+  .quick-find {
+    width: max-content;
+    min-width: 11rem;
+    white-space: nowrap;
+  }
+  .quick-find > span { min-width: 4.1em; }
+  .balance-link, .node-link {
+    background: rgb(var(--nexus-elevated-rgb) / .65);
+    border: 1px solid var(--nexus-border);
+    padding-inline: .75rem;
+  }
+  .balance-link { border-radius: .7rem 0 0 .7rem; border-right: 0; }
+  .node-link { margin-inline-start: -.5rem; border-radius: 0 .7rem .7rem 0; }
+  .balance-link:hover, .node-link:hover { background: var(--nexus-accent-soft); }
 }
 @media (min-width: 1024px) and (max-width: 1279px) {
   .app-tools { gap: 3px; }
@@ -834,7 +890,16 @@ onBeforeUnmount(() => {
 @media (max-width: 767px) {
   .app-tabbar { border-radius: 17px 17px 0 0; }
 }
-.app-tabbar a[aria-current="page"] > span:nth-child(2) { box-shadow: inset 0 0 0 1px rgb(var(--nexus-accent-rgb) / .09); }
+.app-tabbar :is(a[aria-current="page"],button.text-nexus-accent) > span:nth-child(2) {
+  background: var(--nexus-primary);
+  color: white;
+  box-shadow: var(--nexus-shadow-glow), inset 0 1px 0 rgb(255 255 255 / .18);
+  border-radius: .75rem;
+}
+.app-tabbar a[aria-current="page"] > span:first-child,
+.app-tabbar button.text-nexus-accent > span:first-child { display: none; }
+.app-tabbar a, .app-tabbar button { min-width: 0; gap: .2rem; }
+.app-tabbar a > span:last-child { max-width: 100%; }
 .utility-bar > button { border-radius: var(--nexus-control-radius); }
 .app-tools > div > button > svg { width: 17px; height: 17px; }
 .app-tabbar { box-shadow: 0 -7px 26px rgb(17 39 80 / .075); }

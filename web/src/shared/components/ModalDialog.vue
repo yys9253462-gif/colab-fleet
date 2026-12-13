@@ -210,7 +210,7 @@ onBeforeUnmount(deactivateDialog);
                 </h3>
                 <slot name="badge" />
               </div>
-              <p v-if="subtitle" class="mt-1 text-[11px] leading-relaxed text-nexus-muted sm:mt-1 sm:text-xs">
+              <p v-if="subtitle" class="modal-subtitle mt-1 text-xs leading-relaxed text-nexus-muted">
                 {{ subtitle }}
               </p>
             </div>
@@ -234,7 +234,7 @@ onBeforeUnmount(deactivateDialog);
           <!-- 可选吸底页脚（兼容底部安全区防裁切提交按钮） -->
           <div
             v-if="$slots.footer"
-            class="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-nexus-border bg-nexus-elevated/40 px-4 py-3 sm:px-5 sm:py-3.5"
+              class="modal-actions flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-nexus-border bg-nexus-elevated/40 px-4 py-3 sm:px-5 sm:py-3.5"
             style="padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px))"
           >
             <slot name="footer" />
@@ -247,9 +247,16 @@ onBeforeUnmount(deactivateDialog);
 
 <style scoped>
 .nexus-modal-in { border-radius: calc(var(--nexus-radius) + 4px); }
-.modal-heading { background: linear-gradient(110deg, rgb(var(--nexus-accent-rgb) / .055), transparent 55%); }
+.modal-heading {
+  background: linear-gradient(110deg, rgb(var(--nexus-accent-rgb) / .078), transparent 70%);
+  overflow-wrap: anywhere;
+}
+.modal-heading h3 { line-height: 1.45; }
+.modal-subtitle { text-wrap: pretty; }
+.modal-actions { box-shadow: 0 -5px 13px -10px rgb(12 50 93 / .16); }
+.modal-close:enabled:hover { color: var(--nexus-accent); border-color: rgb(var(--nexus-accent-rgb) / .45); }
 .modal-close { border: 1px solid var(--nexus-border); background: var(--nexus-surface); border-radius: 10px; }
-.modal-body-scroll { scrollbar-gutter: stable; }
+.modal-body-scroll { scrollbar-gutter: stable; overscroll-behavior: contain; scroll-padding-block: .75rem; }
 @media (max-width: 639px) {
   .modal-body-scroll { scrollbar-gutter: auto; }
   .nexus-modal-in { border-radius: var(--nexus-radius); }

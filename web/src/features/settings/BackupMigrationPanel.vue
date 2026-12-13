@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./settingsOperations.css";
 import { computed, onBeforeUnmount, ref, shallowRef } from "vue";
 import { useRouter } from "vue-router";
 import { useMutation, useQueryClient } from "@tanstack/vue-query";
@@ -242,22 +243,22 @@ const restoreWarnings = computed(() => {
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="backup-sections">
     <!-- 一、脱敏配置一键导出与可视化导入恢复 -->
-    <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
+    <div class="backup-grid">
       <!-- 导出卡片 -->
-      <section class="nexus-card flex flex-col justify-between space-y-4 p-5">
+      <section class="ops-panel backup-export nexus-card flex flex-col justify-between space-y-4 p-5">
         <div class="space-y-3.5">
           <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
-              <Download class="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              <span class="ops-symbol" aria-hidden="true"><Download /></span>
               <h3 class="text-sm font-semibold text-nexus-text">一键导出脱敏配置备份</h3>
             </div>
             <StatusBadge tone="success" label="零明文密钥" size="xs" />
           </div>
 
           <!-- 包含项 / 安全剔除项清晰对照清单 -->
-          <div class="grid gap-3 text-xs leading-relaxed sm:grid-cols-2">
+          <div class="backup-includes">
             <div class="space-y-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/6 p-3">
               <div class="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300">
                 <ShieldCheck class="h-3.5 w-3.5 shrink-0" />
@@ -286,7 +287,7 @@ const restoreWarnings = computed(() => {
 
           <div
             v-if="exportedSnapshot"
-            class="space-y-1 rounded-xl border p-3 text-[11px]"
+            class="export-summary space-y-1 rounded-xl border p-3 text-[11px]"
             :class="exportedSnapshot.warnings?.length
               ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
               : 'border-emerald-500/30 bg-emerald-500/8 text-emerald-700 dark:text-emerald-300'"
@@ -323,7 +324,7 @@ const restoreWarnings = computed(() => {
 
       <!-- 导入恢复卡片（支持拖拽 + 导入前实时摘要预览 + 导入后 4 格回执与告警提醒） -->
       <section
-        class="nexus-card min-w-0 space-y-3.5 p-5 transition-colors"
+        class="ops-panel backup-restore nexus-card min-w-0 space-y-3.5 p-5 transition-colors"
         :class="isDraggingFile ? 'border-sky-500 bg-sky-500/5 ring-2 ring-sky-500/25' : ''"
         @dragover.prevent="isDraggingFile = true"
         @dragleave.prevent="isDraggingFile = false"
@@ -331,7 +332,7 @@ const restoreWarnings = computed(() => {
       >
         <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <ArchiveRestore class="h-4 w-4 text-indigo-500" />
+            <span class="ops-symbol" aria-hidden="true"><ArchiveRestore /></span>
             <h3 class="text-sm font-semibold text-nexus-text">导入备份并原子恢复</h3>
           </div>
           <div class="flex items-center gap-1.5">
@@ -363,11 +364,12 @@ const restoreWarnings = computed(() => {
         </div>
 
         <div
-          class="relative rounded-xl border border-dashed transition-colors"
+          class="backup-drop relative rounded-xl border border-dashed transition-colors"
           :class="isDraggingFile ? 'border-sky-500 bg-sky-500/10' : 'border-nexus-border-strong/60 bg-nexus-elevated/35'"
         >
           <textarea
             :value="importRawText"
+            aria-label="脱敏备份 JSON 内容"
             rows="4"
             placeholder="将 .json 脱敏备份文件拖入此处，或点击右上角选择文件 / 直接粘贴快照 JSON 内容..."
             class="nexus-input min-h-32 border-0 bg-transparent p-3 font-mono text-xs leading-relaxed focus:bg-transparent"
@@ -375,10 +377,10 @@ const restoreWarnings = computed(() => {
           />
           <div
             v-if="importFileName"
-            class="flex items-center gap-1.5 border-t border-nexus-border/70 px-3 py-1.5 text-[11px] text-nexus-muted"
+            class="backup-file flex items-center gap-1.5 border-t border-nexus-border/70 px-3 py-1.5 text-[11px] text-nexus-muted"
           >
             <FileJson class="h-3.5 w-3.5 text-sky-500" />
-            <span class="truncate font-mono">{{ importFileName }}</span>
+            <span class="font-mono">{{ importFileName }}</span>
           </div>
         </div>
 
@@ -397,7 +399,7 @@ const restoreWarnings = computed(() => {
               <StatusBadge tone="info" :label="`版本 ${parsedSnapshot.schema_version}`" size="xs" />
             </div>
           </div>
-          <div class="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+          <div class="backup-counts">
             <div class="rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5">
               <div class="text-nexus-muted">自定义配方</div>
               <div class="num-tabular mt-0.5 font-mono font-semibold text-nexus-text">
@@ -418,7 +420,7 @@ const restoreWarnings = computed(() => {
             </div>
             <div class="rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1.5">
               <div class="text-nexus-muted">导出时间</div>
-              <div class="num-tabular mt-0.5 truncate font-mono text-[10px] font-medium text-nexus-text">
+              <div class="num-tabular mt-0.5 text-xs font-medium text-nexus-text">
                 {{ formatDateTime(parsedSnapshot.exported_at) }}
               </div>
             </div>
@@ -451,7 +453,7 @@ const restoreWarnings = computed(() => {
             <CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0" />
             <div class="min-w-0 flex-1 space-y-1.5">
               <div class="font-semibold">{{ lastRestoreResult.message }}</div>
-              <div class="grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
+              <div class="backup-counts">
                 <div class="rounded-lg bg-nexus-surface/90 px-2 py-1 text-nexus-text num-tabular">
                   自定义配方 <strong>{{ lastRestoreResult.restored_recipes_count }}</strong> 款
                 </div>

@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  LoaderCircle,
   Lock,
   Moon,
   Network,
@@ -241,7 +242,7 @@ async function handleSubmit() {
         <OrbitalGlobe class="globe" />
         <div class="brand-footer">
           <p class="mb-4 text-lg font-semibold">混合显卡与多模态模型工作台</p>
-          <div class="flex flex-wrap gap-x-5 gap-y-2 text-xs text-blue-100">
+          <div class="brand-capabilities text-xs text-blue-100">
             <span><Zap />六档显卡</span>
             <span><Blocks />54 款配方</span>
             <span><Network />统一网关</span>
@@ -250,10 +251,16 @@ async function handleSubmit() {
       </section>
 
       <section class="entry-form">
-        <div class="mb-6">
-          <div class="entry-mode mb-5 inline-flex items-center gap-2 text-xs text-nexus-secondary">
-            <span class="size-2 rounded-full" :class="auth.runtimeMode === 'simulation' ? 'bg-amber-500' : 'bg-emerald-500'" />
-            {{ modeLabel }} <span aria-hidden="true">·</span><span class="nexus-display">{{ shortVersion }}</span>
+        <div class="entry-intro">
+          <div class="entry-meta">
+            <div class="entry-symbol" aria-hidden="true">
+              <KeyRound v-if="isSetupMode" />
+              <ShieldCheck v-else />
+            </div>
+            <div class="entry-mode inline-flex items-center gap-2 text-xs text-nexus-secondary">
+              <span class="size-2 rounded-full" :class="auth.runtimeMode === 'simulation' ? 'bg-amber-500' : 'bg-emerald-500'" />
+              {{ modeLabel }} <span aria-hidden="true">·</span><span class="nexus-display">{{ shortVersion }}</span>
+            </div>
           </div>
           <h2 class="text-2xl font-semibold tracking-tight text-nexus-text">{{ isSetupMode ? "首次设置管理员口令" : "管理员登录" }}</h2>
           <p class="mt-2 text-sm leading-relaxed text-nexus-muted">
@@ -262,7 +269,7 @@ async function handleSubmit() {
           <span v-if="safeRedirectTarget && !isSetupMode" class="mt-1 block text-xs text-nexus-accent">登录后自动回原页</span>
         </div>
 
-        <form class="space-y-4" novalidate @submit.prevent="handleSubmit">
+        <form class="space-y-4" :aria-busy="submitting" novalidate @submit.prevent="handleSubmit">
           <div>
             <label for="admin-password" class="mb-1.5 block text-xs font-medium text-nexus-secondary">
               {{ isSetupMode ? "管理口令（8～128 个字符）" : "管理口令" }}
@@ -275,6 +282,8 @@ async function handleSubmit() {
                 v-model="password"
                 :type="showPassword ? 'text' : 'password'"
                 :autocomplete="isSetupMode ? 'new-password' : 'current-password'"
+                :aria-invalid="isSetupMode && Boolean(setupLengthError) && Boolean(password)"
+                :aria-describedby="isSetupMode ? 'password-guidance' : undefined"
                 :disabled="isLockedOut"
                 :placeholder="isSetupMode ? '设置面板管理员口令' : '输入管理员口令'"
                 class="nexus-input py-2.5 pl-10 pr-10 text-sm focus:shadow-[0_0_0_3px_rgba(59,130,246,0.14)] disabled:cursor-not-allowed disabled:opacity-55"
@@ -303,8 +312,8 @@ async function handleSubmit() {
             </p>
 
             <!-- 首次初始化实时 4 格口令强度条 -->
-            <div v-if="isSetupMode" class="mt-2 space-y-1">
-              <div class="grid grid-cols-4 gap-1.5">
+            <div v-if="isSetupMode" id="password-guidance" class="strength-panel">
+              <div class="grid grid-cols-4 gap-1.5" aria-hidden="true">
                 <div
                   v-for="level in 4"
                   :key="level"
@@ -312,7 +321,7 @@ async function handleSubmit() {
                   :class="strength.score >= level ? strength.barColor : 'bg-nexus-elevated'"
                 />
               </div>
-              <div class="flex items-center justify-between text-[11px]">
+              <div class="flex flex-wrap items-center justify-between gap-1.5 text-xs" aria-live="polite">
                 <span class="text-nexus-muted">{{ strength.tip }}</span>
                 <span class="font-medium" :class="strength.textColor">{{ strength.label }}</span>
               </div>
@@ -337,6 +346,7 @@ async function handleSubmit() {
               <input
                 id="confirm-password"
                 v-model="confirmPassword"
+                :aria-invalid="confirmMismatch"
                 :type="showConfirmPassword ? 'text' : 'password'"
                 autocomplete="new-password"
                 placeholder="再次输入管理员口令"
@@ -378,9 +388,10 @@ async function handleSubmit() {
           <div
             v-else-if="errorText"
             role="alert"
-            class="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+            class="entry-error rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
           >
-            {{ errorText }}
+            <AlertTriangle aria-hidden="true" class="size-4 shrink-0" />
+            <span>{{ errorText }}</span>
           </div>
 
           <button
@@ -401,7 +412,8 @@ async function handleSubmit() {
                       : "进入控制台"
               }}
             </span>
-            <ArrowRight v-if="!isLockedOut" class="h-4 w-4" />
+            <LoaderCircle v-if="submitting" aria-hidden="true" class="size-4 motion-safe:animate-spin" />
+            <ArrowRight v-else-if="!isLockedOut" aria-hidden="true" class="size-4" />
           </button>
         </form>
 
@@ -456,7 +468,10 @@ async function handleSubmit() {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  background: radial-gradient(ellipse at 60% 33%, #123b8c, transparent 62%), linear-gradient(140deg,#0d2245,#061531 75%,#082854);
+  background: radial-gradient(ellipse at 97% 2%, #157bed65, transparent 51%),
+    radial-gradient(ellipse at 17% 85%, #673afb45, transparent 44%),
+    radial-gradient(ellipse at 49% 33%, #13409c, transparent 65%),
+    linear-gradient(140deg,#0d2245,#081b44 72%,#0d325b);
 }
 .brand-scene::before {
   content: "";
@@ -479,15 +494,61 @@ async function handleSubmit() {
   pointer-events: none;
 }
 .brand-footer { position: relative; }
-.brand-footer span { display: inline-flex; gap: 6px; align-items: center; }
-.brand-footer svg { width: 16px; height: 16px; color: #8ddfff; }
-.entry-form { align-self: center; padding: 54px clamp(42px, 5vw, 76px); min-width: 0; }
-.entry-mode {
-  border-radius: 999px;
-  padding: 5px 11px;
-  background: var(--nexus-elevated);
-  border: 1px solid var(--nexus-border);
+.brand-capabilities {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .625rem;
 }
+.brand-footer span {
+  display: inline-flex;
+  align-items: center;
+  gap: .375rem;
+  padding: .375rem .625rem;
+  border-radius: .625rem;
+  border: 1px solid rgb(177 220 255 / .19);
+  background: rgb(143 198 255 / .08);
+}
+.brand-footer svg { width: 16px; height: 16px; color: #8ddfff; }
+.entry-form { align-self: center; padding: 48px clamp(42px, 5vw, 76px); min-width: 0; }
+.entry-intro { margin-bottom: 1.5rem; }
+.entry-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-bottom: 1.125rem;
+}
+.entry-symbol {
+  display: grid;
+  place-items: center;
+  width: 2.875rem;
+  height: 2.875rem;
+  background: linear-gradient(120deg, rgb(var(--nexus-accent-rgb) / .175), rgb(var(--nexus-accent-rgb) / .035));
+  color: var(--nexus-accent);
+  border: 1px solid rgb(var(--nexus-accent-rgb) / .18);
+  border-radius: .925rem;
+}
+.entry-symbol svg { width: 1.45rem; height: 1.45rem; }
+.entry-mode {
+  border-radius: .625rem;
+  padding: .375rem .75rem;
+  background: var(--nexus-bg);
+  border: 1px solid var(--nexus-border);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.entry-mode > span:first-child { flex: none; box-shadow: 0 0 0 3px rgb(var(--nexus-border-rgb) / .065); }
+.entry-mode .nexus-display { font-size: 1em; font-weight: 600; }
+.entry-form form > div:focus-within label { color: var(--nexus-accent); }
+.entry-form form .relative:focus-within > svg { color: var(--nexus-accent); }
+.entry-form label { font-weight: 600; }
+.strength-panel { display: grid; gap: .5rem; padding-top: .75rem; }
+.strength-panel .rounded-full { height: .3125rem; }
+.entry-error { display: flex; align-items: flex-start; gap: .5rem; line-height: 1.6; overflow-wrap: anywhere; }
+.entry-form .nexus-btn-primary:enabled { background-image: linear-gradient(125deg,#2d70f0 0%,var(--nexus-primary) 60%,#414eca); box-shadow: var(--nexus-shadow-glow); }
+.entry-form .nexus-btn-primary:enabled:hover { background-image: linear-gradient(125deg,#195bd6, #3349bd); }
 .entry-form input { min-height: 52px; padding-right: 46px; border-radius: 12px; }
 .entry-form h2 { font-size: clamp(1.5rem, 2.1vw, 1.875rem); letter-spacing: -.025em; line-height: 1.4; }
 .entry-form label { font-size: var(--nexus-label-size); }
@@ -502,6 +563,9 @@ async function handleSubmit() {
   .entry-form > p { margin-top: 16px; padding-top: 14px; }
 }
 @media (max-width: 840px) {
+  .entry-meta { margin-bottom: .875rem; }
+  .entry-symbol { width: 2.25rem; height: 2.25rem; border-radius: .75rem; }
+  .entry-symbol svg { width: 1.2rem; height: 1.2rem; }
   .login-panel { max-width: 452px; min-height: auto; grid-template-columns: minmax(0, 1fr); border-radius: 20px; }
   .brand-scene { justify-content: center; min-height: 124px; padding: 24px; }
   .brand-scene > div:first-child { position: relative; max-width: 76%; z-index: 1; }
@@ -510,6 +574,13 @@ async function handleSubmit() {
   .entry-form { padding: 30px 26px; }
   .auth-stage { padding-inline: 16px; }
   .theme-switch { right: 16px; top: 15px; }
+}
+@media (max-width: 359px), (max-height: 760px) and (max-width: 840px) {
+  .entry-symbol { display: none; }
+  .entry-form { padding: 1.25rem; }
+  .entry-intro { margin-bottom: 1rem; }
+  .brand-scene { padding-inline: 1.25rem; min-height: 96px; }
+  .brand-scene h1 { font-size: 1.125rem; }
 }
 @media (max-height: 670px) and (max-width: 840px) {
   .brand-scene { min-height: 82px; padding-block: 16px; }

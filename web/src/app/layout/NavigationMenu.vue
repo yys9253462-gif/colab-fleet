@@ -71,7 +71,7 @@ watch(() => route.path, path => {
     @scroll.passive="tooltip = null"
     @keydown.esc="tooltip = null"
   >
-    <div v-for="section in sections" :key="section.key" class="menu-section">
+    <div v-for="section in sections" :key="section.key" class="menu-section" :data-group="section.key">
       <button
         v-if="section.title && !collapsed"
         type="button"
@@ -80,7 +80,7 @@ watch(() => route.path, path => {
         :aria-controls="id + '-' + section.key"
         @click="toggleGroup(section.key)"
       >
-        <span>{{ section.title }}</span>
+        <span class="group-name">{{ section.title }}</span>
         <ChevronDown class="group-chevron" aria-hidden="true" />
       </button>
       <div
@@ -138,7 +138,19 @@ watch(() => route.path, path => {
   scrollbar-color: rgb(171 204 253 / .25) transparent;
   scrollbar-width: thin;
 }
-.menu-section + .menu-section { margin-top: 15px; }
+.menu-section { --group-ink: #90c8ff; }
+.menu-section[data-group="models"] { --group-ink: #c1bbff; }
+.menu-section[data-group="ops"] { --group-ink: #89e3d2; }
+.menu-section + .menu-section { margin-top: 14px; }
+.group-name { display: inline-flex; align-items: center; gap: .5rem; }
+.group-name::before {
+  content: "";
+  height: .4rem;
+  width: .4rem;
+  border-radius: 50%;
+  background: var(--group-ink);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--group-ink) 9%, transparent);
+}
 .menu-section:first-child {
   border-bottom: 1px solid var(--nexus-border);
   padding-bottom: 15px;
@@ -156,7 +168,13 @@ watch(() => route.path, path => {
   font-weight: 600;
   letter-spacing: .1em;
 }
-.group-heading::after { content: ""; height: 1px; flex: 1; background: var(--nexus-border); margin-inline: 12px 10px; }
+.group-heading::after {
+  content: "";
+  height: 1px;
+  flex: 1;
+  background: linear-gradient(90deg, var(--nexus-border-strong), transparent);
+  margin-inline: .75rem;
+}
 .group-chevron { order: 1; width: 13px; height: 13px; }
 .group-heading[aria-expanded="false"] .group-chevron { transform: rotate(-90deg); }
 .group-links { display: grid; gap: 3px; }
@@ -180,11 +198,15 @@ watch(() => route.path, path => {
   width: 28px;
   height: 28px;
   flex-shrink: 0;
-  border-radius: 7px;
-  color: var(--nexus-muted);
+  border-radius: 8px;
+  color: var(--group-ink);
+  background: color-mix(in srgb, var(--group-ink) 7%, transparent);
 }
 .icon-frame svg { width: 18px; height: 18px; stroke-width: 1.8; }
 .page-link:hover .icon-frame { color: var(--nexus-text); }
+.page-link:hover:not(.selected) .icon-frame {
+  background: color-mix(in srgb, var(--group-ink) 14%, transparent);
+}
 .rail-marker {
   position: absolute;
   top: -1px;
@@ -197,16 +219,16 @@ watch(() => route.path, path => {
 }
 .page-link.selected {
   color: #fff;
-  background: linear-gradient(105deg, rgb(59 128 254 / .4), rgb(43 111 236 / .18));
-  outline: 1px solid rgb(125 177 255 / .18);
+  background: linear-gradient(110deg, #1952c5, #235ed9 60%, #2963d7);
+  outline: 1px solid rgb(167 213 255 / .24);
   outline-offset: -1px;
   font-weight: 600;
-  box-shadow: 0 3px 10px rgb(0 13 39 / .1);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .12), 0 4px 12px -3px rgb(5 42 128 / .45);
 }
 .selected .icon-frame {
   color: white;
-  background: var(--rail-active);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .22), 0 2px 8px rgb(2 15 49 / .27);
+  background: rgb(255 255 255 / .15);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / .12);
 }
 .selected::before {
   content: "";
@@ -215,17 +237,18 @@ watch(() => route.path, path => {
   width: 3px;
   height: 17px;
   border-radius: 0 3px 3px 0;
-  background-color: #83cbff;
+  background-color: #bdefff;
 }
 .menu-rail .selected::before { display: none; }
-.selected .status-count { color: #defaff; background: rgb(134 211 255 / .16); }
+.selected .status-count { color: white; background: rgb(8 39 113 / .35); }
 .status-count {
   white-space: nowrap;
   border-radius: 7px;
   background: rgb(67 218 194 / .09);
   color: var(--rail-current, var(--nexus-secondary));
-  padding: 2px 7px;
-  font-size: .6875rem;
+  padding: 2px 6px;
+  font-size: calc(.6875rem * var(--nexus-font-scale));
+  font-weight: 600;
   line-height: 1rem;
   font-variant-numeric: tabular-nums;
 }
@@ -254,6 +277,20 @@ watch(() => route.path, path => {
   .page-menu { padding-block: 12px; }
   .page-link { min-height: 37px; }
   .menu-section + .menu-section { margin-top: 10px; }
+}
+@media (min-width: 1024px) and (min-height: 801px) and (max-height: 935px) {
+  .page-menu { padding-block: 12px; }
+  .page-link { min-height: clamp(38px, 4.65vh, 43px); }
+  .menu-section + .menu-section { margin-top: 10px; }
+}
+.page-menu:not(.menu-rail) .page-link:has(.status-count) { padding-right: 8px; }
+@media (max-height: 780px) and (min-width: 1024px) {
+  .page-menu { padding-block: 6px; }
+  .menu-section:first-child { padding-bottom: 6px; }
+  .menu-section + .menu-section { margin-top: 6px; }
+  .group-heading { min-height: 26px; }
+  .group-links { gap: 1px; }
+  .page-link { padding-block: 4px; min-height: 36px; }
 }
 @media (max-width: 1023px) {
   .rail-hint { display: none; }

@@ -49,7 +49,7 @@ function resetNeutralParams(): void {
     >
       <div class="sampling-summary flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <SlidersHorizontal class="h-3.5 w-3.5 shrink-0 text-sky-500" />
-        <span class="whitespace-nowrap font-semibold text-nexus-text">采样参数与人设</span>
+        <span class="font-semibold text-nexus-text">采样参数与人设</span>
         <span
           class="whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-medium"
           :class="
@@ -69,10 +69,10 @@ function resetNeutralParams(): void {
     </button>
 
     <div
-      class="space-y-4"
+      class="sampling-body space-y-4"
       :class="mobileParamsOpen ? 'border-t border-nexus-border p-3.5 lg:border-0 lg:p-0' : 'hidden lg:block'"
     >
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-3">
+      <div class="sampling-head flex flex-wrap items-center justify-between gap-2 border-b border-nexus-border pb-3">
         <span class="hidden items-center gap-1.5 text-sm font-semibold text-nexus-text lg:inline-flex">
           <SlidersHorizontal class="h-4 w-4 text-nexus-accent" />采样参数与人设预设
         </span>
@@ -176,7 +176,24 @@ function resetNeutralParams(): void {
 </template>
 
 <style scoped>
-.sampling { container-type: inline-size; }
+.sampling {
+  container-type: inline-size;
+  background-image: linear-gradient(145deg, rgb(var(--nexus-accent-rgb) / .05), transparent 35%);
+  overflow-wrap: anywhere;
+}
+.sampling-head button { min-height: 2rem; font-size: calc(.6875rem * var(--nexus-font-scale)); }
+.sampling-grid label > span, .sampling-body > div > span.block { color: var(--nexus-secondary); font-weight: 600; }
+.sampling-grid input { padding-inline: .5rem; font-size: var(--studio-label); }
+.sampling .preset-grid button { min-height: 2.375rem; }
+.sampling .preset-grid [aria-pressed="true"] {
+  color: var(--nexus-accent);
+  font-weight: 650;
+  border-color: var(--nexus-accent);
+}
+.sampling textarea:focus { background-color: var(--nexus-surface); }
+@media (max-width: 639px), (pointer: coarse) {
+  .sampling .preset-grid button, .sampling-head button { min-height: 2.75rem; }
+}
 @container (max-width: 24rem) {
   .sampling-summary svg { display: none; }
   .sampling-summary { column-gap: .375rem; }

@@ -3,7 +3,7 @@
 import { computed, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { keepPreviousData, useQuery } from "@tanstack/vue-query";
-import { ChevronDown, ChevronLeft, ChevronRight, RefreshCw } from "lucide-vue-next";
+import { ChevronDown, ChevronLeft, ChevronRight, RotateCcw, RefreshCw } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskSensitive } from "@/shared/utils/format";
@@ -12,6 +12,7 @@ import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import EmptyState from "@/shared/components/EmptyState.vue";
+import "./ledgerTable.css";
 
 type LedgerRecordOut = components["schemas"]["LedgerRecordOut"];
 type AccountSpendStat = components["schemas"]["AccountSpendStat"];
@@ -174,10 +175,10 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
 </script>
 
 <template>
-  <section ref="sectionRef" class="ledger-table nexus-card space-y-4 rounded-2xl p-5">
+  <section ref="sectionRef" class="ledger-table nexus-card usage-table" :aria-busy="recordsQuery.isFetching.value">
     <!-- 顶部筛选条 -->
-    <div class="table-tools flex flex-wrap items-center justify-between gap-3">
-      <div class="flex flex-wrap items-center gap-2 text-xs">
+    <div class="table-tools" role="group" aria-label="账单流水筛选">
+      <div class="table-filters">
         <select
           v-model="selectedAccountId"
           aria-label="按账号筛选账单流水"
@@ -205,21 +206,21 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
         <button
           v-if="hasActiveFilter"
           type="button"
-          class="text-xs font-medium text-sky-600 hover:underline dark:text-sky-400"
+          class="table-reset"
           @click="resetFilters"
         >
-          重置筛选
+          <RotateCcw aria-hidden="true" />重置筛选
         </button>
       </div>
 
-      <div class="flex items-center gap-2 text-xs text-nexus-muted">
+      <div class="table-reload">
         <span class="font-mono tabular-nums">共 {{ total }} 条流水</span>
         <button
           type="button"
           class="nexus-btn-secondary px-2.5 py-1.5"
           @click="recordsQuery.refetch()"
         >
-          <RefreshCw class="h-3.5 w-3.5" :class="recordsQuery.isFetching.value ? 'animate-spin' : ''" />
+          <RefreshCw class="h-3.5 w-3.5" :class="recordsQuery.isFetching.value ? 'motion-safe:animate-spin' : ''" />
           刷新
         </button>
       </div>
@@ -231,13 +232,16 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
       :retrying="recordsQuery.isFetching.value"
       @retry="recordsQuery.refetch()"
     />
+    <div v-else-if="recordsQuery.isLoading.value && !items.length" role="status" class="loading-rows" aria-label="正在读取账单流水">
+      <div v-for="n in 3" :key="n" class="nexus-skeleton h-11 w-full" />
+    </div>
     <EmptyState
       v-else-if="!recordsQuery.isLoading.value && items.length === 0"
       :title="hasActiveFilter ? '当前筛选条件下暂无账单流水' : '所选窗口内暂无算力消耗流水'"
       :description="
         hasActiveFilter
-          ? '可点击下方一键重置筛选，查看全部账号与显卡档位的对账明细。'
-          : '节点运行计费与账号余额补录均会自动入账；可前往发起抢卡或切换另一运行口径查看。'
+          ? '重置筛选后可查看全部账号和显卡档位的流水。'
+          : '显卡运行计费与账号余额补录均会自动入账。可选择其他统计时间或计量口径。'
       "
       :illustration="hasActiveFilter ? 'search' : 'chart'"
       :primary-label="hasActiveFilter ? '一键重置筛选' : '前往多区域抢卡'"
@@ -248,27 +252,26 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
     />
 
     <template v-else>
-      <!-- 手机端零横滚高密度账单流水卡片列表（<768px） -->
+      <!-- 窄屏显示可展开的明细卡片 -->
       <div
-        class="space-y-2.5 transition-opacity duration-150 md:hidden"
+        class="mobile-entries transition-opacity duration-150"
         :class="recordsQuery.isPlaceholderData.value ? 'opacity-65' : 'opacity-100'"
       >
         <div
           v-for="row in items"
           :key="row.id"
-          class="mobile-entry rounded-xl border border-nexus-border bg-nexus-elevated/35 p-3.5 text-xs transition-colors"
-          :class="expandedRowId === row.id ? 'border-sky-500/45 bg-sky-500/5' : ''"
+          class="mobile-entry"
         >
           <button
             type="button"
-            class="w-full text-left"
+            class="entry-toggle"
             :aria-expanded="expandedRowId === row.id"
             @click="toggleExpand(row.id)"
           >
-            <div class="flex items-start justify-between gap-2">
+            <div class="entry-heading">
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="truncate font-semibold text-nexus-text">
+                  <span class="font-semibold text-nexus-text">
                     {{
                       ui.privacyMask
                         ? maskSensitive(row.account_alias || row.account_id || "未知账号", true, 2, 1)
@@ -281,7 +284,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                     size="xs"
                   />
                 </div>
-                <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-nexus-muted num-tabular">
+                <div class="entry-type">
                   <span class="text-nexus-secondary">{{ row.amount.kindLabel }}</span>
                   <template v-if="row.amount.duration">
                     <span>·</span>
@@ -289,8 +292,8 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                   </template>
                 </div>
               </div>
-              <div class="flex shrink-0 items-center gap-1.5">
-                <span class="font-mono text-sm font-semibold num-tabular" :class="row.amount.toneClass">
+              <div class="entry-amount">
+                <span class="amount-value num-tabular" :class="row.amount.toneClass">
                   {{ row.amount.text }}
                 </span>
                 <ChevronDown
@@ -299,15 +302,15 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                 />
               </div>
             </div>
-            <div class="mt-2 flex items-center justify-between gap-2 text-[11px] text-nexus-muted">
-              <span class="truncate">{{ row.note || "无备注" }}</span>
-              <span class="shrink-0 font-mono num-tabular">{{ formatRecordTime(row.created_at) }}</span>
+            <div class="entry-meta">
+              <span class="entry-description">{{ row.note || "无备注" }}</span>
+              <span class="entry-time num-tabular">{{ formatRecordTime(row.created_at) }}</span>
             </div>
           </button>
 
           <div
             v-if="expandedRowId === row.id"
-            class="mt-2.5 space-y-2 border-t border-nexus-border/70 pt-2.5"
+            class="entry-expanded"
           >
             <div class="font-mono text-[10px] text-nexus-muted break-all">流水编号：{{ row.id }}</div>
             <p class="whitespace-pre-wrap break-words text-xs leading-relaxed text-nexus-text">
@@ -320,9 +323,9 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
         </div>
       </div>
 
-      <!-- 平板及桌面端八列高清表格（≥768px） -->
+      <!-- 宽屏保留按列对齐的明细表 -->
       <div
-        class="hidden overflow-x-auto rounded-xl border border-nexus-border transition-opacity duration-150 md:block"
+        class="table-wrap transition-opacity duration-150"
         :class="recordsQuery.isPlaceholderData.value ? 'opacity-65' : 'opacity-100'"
       >
       <table aria-label="算力消耗流水" class="w-full min-w-[700px] border-collapse text-left text-xs">
@@ -372,7 +375,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                 {{ row.amount.duration || "—" }}
               </td>
               <td
-                class="whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold tabular-nums"
+                class="amount-value px-3 py-2.5 text-right tabular-nums"
                 :class="row.amount.toneClass"
               >
                 {{ row.amount.text }}
@@ -415,7 +418,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
     </template>
 
     <!-- 分页器（支持 15/30/50 每页条数切换、首末页与直达跳页） -->
-    <div v-if="total > 15" class="flex min-w-0 flex-wrap items-center justify-between gap-3 border-t border-nexus-border pt-3 text-xs text-nexus-muted">
+    <div v-if="total > 15" class="table-pager">
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-mono tabular-nums">第 {{ page }} / {{ totalPages }} 页（共 {{ total }} 条）</span>
         <select
@@ -428,11 +431,11 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
           <option :value="50">50 条/页</option>
         </select>
       </div>
-      <div v-if="totalPages > 1" class="flex flex-wrap items-center gap-1.5">
+      <div v-if="totalPages > 1" class="page-buttons">
         <button
           type="button"
           :disabled="page <= 1"
-          class="min-h-[34px] rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0 sm:px-2"
+          class="page-button"
           @click="goPage(1)"
         >
           首页
@@ -440,7 +443,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
         <button
           type="button"
           :disabled="page <= 1"
-          class="inline-flex min-h-[34px] items-center gap-0.5 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0 sm:px-2"
+          class="page-button"
           @click="goPage(page - 1)"
         >
           <ChevronLeft class="h-3.5 w-3.5" />
@@ -458,7 +461,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
           />
           <button
             type="submit"
-            class="min-h-[34px] rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated sm:min-h-0 sm:px-2"
+            class="page-button"
           >
             跳转
           </button>
@@ -466,7 +469,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
         <button
           type="button"
           :disabled="page >= totalPages"
-          class="inline-flex min-h-[34px] items-center gap-0.5 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0 sm:px-2"
+          class="page-button"
           @click="goPage(page + 1)"
         >
           下一页
@@ -475,7 +478,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
         <button
           type="button"
           :disabled="page >= totalPages"
-          class="rounded-lg border border-nexus-border bg-nexus-surface px-2 py-1 text-[11px] text-nexus-text transition hover:bg-nexus-elevated disabled:cursor-not-allowed disabled:opacity-45"
+          class="page-button"
           @click="goPage(totalPages)"
         >
           末页

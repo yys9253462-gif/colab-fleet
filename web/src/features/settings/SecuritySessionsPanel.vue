@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import "./settingsOperations.css";
 import { computed, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { Clock3, LogOut, Monitor, RefreshCw, ShieldAlert, ShieldCheck, Unlock, XCircle } from "lucide-vue-next";
@@ -203,16 +204,16 @@ const clearLockoutsMutation = useMutation({
 </script>
 
 <template>
-  <div class="space-y-5">
+  <div class="security-sections">
     <PasswordSettingsPanel />
 
     <!-- 二、活跃管理会话管理（剩余有效倒计时 + 当前本机柔光高亮 + 移动端堆叠卡片） -->
-    <section class="nexus-card p-5">
+    <section class="ops-panel sessions-panel nexus-card p-5">
       <div class="panel-heading mb-4 flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <ShieldCheck class="h-4 w-4 text-emerald-500" />
+        <div class="session-title">
+          <span class="ops-symbol" aria-hidden="true"><ShieldCheck /></span>
           <h3 class="text-sm font-semibold text-nexus-text">活跃管理会话</h3>
-          <span v-if="sessionsQuery.data.value" class="num-tabular rounded-full bg-nexus-elevated px-2 py-0.5 text-[10px] text-nexus-muted">
+          <span v-if="sessionsQuery.data.value" class="session-count num-tabular">
             {{ sessions.length }} 台设备
           </span>
         </div>
@@ -256,11 +257,11 @@ const clearLockoutsMutation = useMutation({
 
       <template v-else-if="sessionsQuery.data.value">
       <!-- 移动端紧凑卡片列表（<640px 彻底告别横滚表格） -->
-      <div class="space-y-2.5 sm:hidden">
+      <div class="session-rows space-y-2.5 md:hidden">
         <div
           v-for="item in sessions"
           :key="`mob-${item.token_prefix}`"
-          class="space-y-2 rounded-xl border p-3.5 text-xs"
+          class="session-info space-y-2 rounded-xl border p-3.5 text-xs" :data-current="item.is_current"
           :class="
             item.is_current
               ? 'border-emerald-500/35 bg-emerald-500/6'
@@ -280,7 +281,7 @@ const clearLockoutsMutation = useMutation({
               size="xs"
             />
           </div>
-          <div class="grid grid-cols-2 gap-1.5 text-[11px] text-nexus-muted num-tabular">
+          <div class="session-dates num-tabular">
             <div>签发：{{ formatDateTime(item.created_at) }}</div>
             <div>
               <span
@@ -313,8 +314,8 @@ const clearLockoutsMutation = useMutation({
       </div>
 
       <!-- 桌面与平板宽表 -->
-      <div class="hidden overflow-x-auto rounded-xl border border-nexus-border sm:block">
-        <table class="w-full min-w-[640px] border-collapse text-left text-xs">
+      <div class="ops-table hidden md:block">
+        <table class="session-table w-full border-collapse text-left text-xs">
           <thead>
             <tr class="border-b border-nexus-border bg-nexus-elevated/60 text-nexus-muted">
               <th class="px-3.5 py-2.5 font-medium">令牌脱敏前缀</th>
@@ -328,10 +329,10 @@ const clearLockoutsMutation = useMutation({
             <tr
               v-for="item in sessions"
               :key="item.token_prefix"
-              class="transition"
+              class="transition" :data-current="item.is_current"
               :class="item.is_current ? 'bg-emerald-500/6 hover:bg-emerald-500/10' : 'hover:bg-nexus-elevated/40'"
             >
-              <td class="px-3.5 py-2.5 font-mono font-medium text-nexus-text">{{ item.token_prefix }}</td>
+              <td class="px-3.5 py-2.5 font-mono font-medium text-nexus-text"><span class="session-device"><Monitor aria-hidden="true" />{{ item.token_prefix }}</span></td>
               <td class="num-tabular px-3.5 py-2.5 text-[11px] text-nexus-muted">
                 {{ formatDateTime(item.created_at) }}
               </td>
@@ -381,10 +382,10 @@ const clearLockoutsMutation = useMutation({
     </section>
 
     <!-- 三、防爆破登录锁定列表 -->
-    <section class="nexus-card p-5">
+    <section class="ops-panel lockout-panel nexus-card p-5">
       <div class="panel-heading mb-4 flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <ShieldAlert class="h-4 w-4 text-amber-500" />
+          <span class="ops-symbol" aria-hidden="true"><ShieldAlert /></span>
           <h3 class="text-sm font-semibold text-nexus-text">登录防爆破锁定监控</h3>
           <span v-if="lockoutsQuery.data.value" class="num-tabular text-[11px] text-nexus-muted">
             统计窗口 {{ lockoutsQuery.data.value.window_seconds }} 秒 · 阈值
@@ -422,15 +423,16 @@ const clearLockoutsMutation = useMutation({
       </p>
       <div
         v-else-if="lockoutsQuery.data.value && !lockoutsQuery.isError.value && lockouts.length === 0"
-        class="rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-4 py-3 text-xs text-emerald-700 dark:text-emerald-300"
+        class="lockout-empty"
       >
+        <ShieldCheck aria-hidden="true" />
         当前统计窗口内未发现失败登录或被锁定来源。
       </div>
       <p v-else-if="lockoutsQuery.data.value && lockouts.length === 0" class="text-xs text-nexus-muted">
         上次读取时没有锁定记录。
       </p>
-      <div v-else-if="lockouts.length > 0" class="overflow-x-auto rounded-xl border border-nexus-border">
-        <table class="w-full min-w-[540px] border-collapse text-left text-xs">
+      <div v-else-if="lockouts.length > 0" class="ops-table lockout-grid">
+        <table class="w-full border-collapse text-left text-xs">
           <thead>
             <tr class="border-b border-nexus-border bg-nexus-elevated/60 text-nexus-muted">
               <th class="px-3.5 py-2.5 font-medium">脱敏来源地址</th>
@@ -441,18 +443,18 @@ const clearLockoutsMutation = useMutation({
           </thead>
           <tbody class="divide-y divide-nexus-border/70">
             <tr v-for="row in lockouts" :key="row.masked_source">
-              <td class="num-tabular px-3.5 py-2.5 font-mono text-nexus-text">{{ row.masked_source }}</td>
-              <td class="num-tabular px-3.5 py-2.5 text-right font-semibold text-amber-600 dark:text-amber-400">
+              <td data-label="脱敏来源地址" class="num-tabular px-3.5 py-2.5 font-mono text-nexus-text">{{ row.masked_source }}</td>
+              <td data-label="连续失败次数" class="num-tabular px-3.5 py-2.5 text-right font-semibold text-amber-600 dark:text-amber-400">
                 {{ row.failed_attempts }} 次
               </td>
-              <td class="px-3.5 py-2.5">
+              <td data-label="拦截状态" class="px-3.5 py-2.5">
                 <StatusBadge
                   :tone="row.is_locked && row.retry_after_seconds > 0 ? 'danger' : 'warning'"
                   :label="!row.is_locked ? '观察计数中' : row.retry_after_seconds > 0 ? '已触发锁定' : '到期待核对'"
                   size="xs"
                 />
               </td>
-              <td class="num-tabular px-3.5 py-2.5 text-right text-nexus-muted">
+              <td data-label="剩余冷却" class="num-tabular px-3.5 py-2.5 text-right text-nexus-muted">
                 {{ row.is_locked ? formatDuration(row.retry_after_seconds) : "--" }}
               </td>
             </tr>

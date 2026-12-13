@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { AlertCircle, Bell, Pencil, Plus, Send, Trash2 } from "lucide-vue-next";
+import { AlertCircle, Bell, LoaderCircle, Pencil, Plus, Power, Send, Trash2, Webhook } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
@@ -323,23 +323,24 @@ function deleteWebhookItem(target: DeleteRequest): void {
       </template>
       <p v-else>正在读取告警通道…</p>
     </section>
-    <section v-else class="nexus-card space-y-3.5 p-5">
+    <section v-else class="nexus-card alert-panel space-y-3.5 p-5">
       <div class="panel-heading flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <Bell class="h-4 w-4 text-amber-500" />
+        <div class="setting-title">
+          <span class="setting-mark alerts"><Bell aria-hidden="true" /></span>
           <h3 class="text-sm font-semibold text-nexus-text">外部告警通知通道</h3>
           <span class="num-tabular rounded-full bg-nexus-elevated px-2 py-0.5 text-[10px] text-nexus-muted">
             {{ webhooks.length }} 条
           </span>
         </div>
-        <button type="button" class="nexus-btn-secondary py-1.5 text-xs" @click="openCreateWebhookModal">
-          <Plus class="h-3.5 w-3.5 text-blue-500" />
+        <button type="button" class="nexus-btn-primary py-1.5 text-xs" @click="openCreateWebhookModal">
+          <Plus class="h-3.5 w-3.5" aria-hidden="true" />
           新增告警通道
         </button>
       </div>
 
       <EmptyState
         v-if="webhooks.length === 0"
+        class="channels-empty"
         compact
         illustration="shield"
         title="尚未配置外部告警通知通道"
@@ -352,11 +353,13 @@ function deleteWebhookItem(target: DeleteRequest): void {
         <div
           v-for="wh in webhooks"
           :key="wh.id || wh.name"
-          class="min-w-0 space-y-3 rounded-xl border border-nexus-border bg-nexus-elevated/40 p-3.5 text-xs"
+          class="channel-item"
+          :class="{ enabled: wh.enabled }"
         >
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-1.5">
-              <span class="truncate text-sm font-semibold text-nexus-text">{{ wh.name }}</span>
+              <span class="channel-icon"><Webhook aria-hidden="true" /></span>
+              <span class="channel-name">{{ wh.name }}</span>
               <StatusBadge
                 :label="CHANNEL_LABELS[wh.channel || 'generic'] || wh.channel || '通用回调'"
                 tone="info"
@@ -369,7 +372,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
               />
             </div>
             <div
-              class="mt-1.5 truncate font-mono text-xs text-nexus-muted"
+              class="channel-url truncate font-mono text-xs text-nexus-secondary"
               :title="maskSensitive(wh.url, ui.privacyMask, 18, 6)"
             >
               {{ maskSensitive(wh.url, ui.privacyMask, 18, 6) }}
@@ -382,7 +385,8 @@ function deleteWebhookItem(target: DeleteRequest): void {
               class="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] font-medium text-nexus-text transition hover:border-blue-500/40 disabled:opacity-45 sm:min-h-0 sm:px-2"
               @click="testWebhook(wh)"
             >
-              <Send class="h-3 w-3 text-blue-500" />
+              <LoaderCircle v-if="testingWebhookIds.has(wh.id || wh.name)" aria-hidden="true" class="motion-safe:animate-spin" />
+              <Send v-else aria-hidden="true" />
               {{ testingWebhookIds.has(wh.id || wh.name) ? "派发中" : "测试" }}
             </button>
             <button
@@ -401,7 +405,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
               class="min-h-[32px] rounded-lg border border-nexus-border bg-nexus-surface px-2.5 py-1 text-[11px] text-nexus-muted transition hover:text-nexus-text sm:min-h-0 sm:px-2"
               @click="toggleWebhookEnabled(wh)"
             >
-              {{ wh.enabled ? "停用" : "启用" }}
+              <Power aria-hidden="true" />{{ wh.enabled ? "停用" : "启用" }}
             </button>
             <button
               type="button"
@@ -426,7 +430,8 @@ function deleteWebhookItem(target: DeleteRequest): void {
       size="sm"
       :busy="updateWebhooksMutation.isPending.value"
     >
-      <form class="space-y-3.5 text-xs" @submit.prevent="submitWebhookForm">
+      <template #icon><span class="setting-mark alerts"><Bell aria-hidden="true" /></span></template>
+      <form class="notification-form space-y-3.5 text-xs" @submit.prevent="submitWebhookForm">
         <label class="block space-y-1">
           <span class="font-medium text-nexus-muted">通道名称</span>
           <input
@@ -457,9 +462,9 @@ function deleteWebhookItem(target: DeleteRequest): void {
             class="nexus-input font-mono"
           />
         </label>
-        <label class="flex cursor-pointer items-center gap-2 text-nexus-text">
-          <input v-model="webhookForm.enabled" type="checkbox" class="h-4 w-4 rounded accent-blue-600" />
-          {{ editingWebhookTarget ? "启用此告警通道派发" : "创建后立即启用告警派发" }}
+        <label class="setting-toggle">
+          <input v-model="webhookForm.enabled" type="checkbox" class="setting-switch" />
+          <span>{{ editingWebhookTarget ? "启用此告警通道派发" : "创建后立即启用告警派发" }}</span>
         </label>
 
         <div
@@ -471,7 +476,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
           <span>{{ webhookFormError }}</span>
         </div>
 
-        <div class="flex justify-end gap-2 pt-1">
+        <div class="notification-actions flex flex-wrap justify-end gap-2 border-t border-nexus-border pt-3">
           <button type="button" class="nexus-btn-secondary py-1.5" @click="webhookModalOpen = false">取消</button>
           <button type="submit" :disabled="updateWebhooksMutation.isPending.value || unresolvedTarget" class="nexus-btn-primary py-1.5">
             {{ updateWebhooksMutation.isPending.value ? "保存中..." : editingWebhookTarget ? "更新通道" : "保存通道" }}
@@ -493,15 +498,63 @@ function deleteWebhookItem(target: DeleteRequest): void {
 </template>
 
 <style scoped>
-.channel-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+.channel-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr)); }
+.channels-empty {
+  border: 1px dashed var(--nexus-border-strong);
+  border-radius: .875rem;
+  background: radial-gradient(ellipse at top,var(--nexus-accent-soft),transparent 72%);
+}
+.channel-item {
+  display: flex;
+  flex-direction: column;
+  gap: .875rem;
+  min-width: 0;
+  padding: var(--panel-gutter);
+  border-radius: .875rem;
+  border: 1px solid var(--nexus-border);
+  font-size: var(--panel-small);
+  background: var(--nexus-bg);
+}
+.channel-item.enabled { background: linear-gradient(120deg, rgb(10 174 133 / .055), transparent 55%), var(--nexus-surface); }
+.channel-item:focus-within { border-color: var(--nexus-accent); }
+.channel-name { font-size: calc(.9375rem * var(--nexus-font-scale)); font-weight: 650; color: var(--nexus-text); }
+.channel-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2rem;
+  height: 2rem;
+  border-radius: .625rem;
+  color: var(--nexus-secondary);
+  background: var(--nexus-elevated);
+}
+.channel-icon svg { width: 1.125rem; height: 1.125rem; }
+.enabled .channel-icon { @apply bg-emerald-500/10 text-emerald-700 dark:text-emerald-300; }
+.channel-url {
+  margin-top: .75rem;
+  border: 1px solid var(--nexus-border);
+  border-radius: .625rem;
+  padding: .5rem .625rem;
+  background: rgb(var(--nexus-elevated-rgb) / .6);
+}
 .channel-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: .375rem;
   min-height: var(--nexus-control-size);
+  font-size: var(--panel-small);
   justify-content: center;
 }
+.channel-actions svg { flex: none; width: 1.125em; height: 1.125em; }
 .channel-actions button:first-child { color: var(--nexus-accent); }
 .channel-actions button:last-child { margin-inline-start: auto; min-width: var(--nexus-control-size); }
-@media (max-width: 639px) {
+.notification-form { overflow-wrap: anywhere; }
+.notification-form label > span { font-weight: 600; color: var(--nexus-text); }
+.notification-form :is(.nexus-input,.nexus-select) { min-height: 2.5rem; }
+@media (max-width: 639px), (pointer: coarse) {
   .channel-actions { gap: 6px; }
   .channel-actions button:not(:last-child) { flex: 1 1 auto; padding-inline: 5px; }
+  .channel-actions button:last-child { min-width: 2.75rem; }
+  .notification-actions button { flex: 1 1 auto; min-height: 2.75rem; }
 }
 </style>

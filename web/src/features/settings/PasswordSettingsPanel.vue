@@ -114,18 +114,19 @@ function handleChangePassword(): void {
 </script>
 
 <template>
-  <section class="nexus-card p-5">
+  <section class="ops-panel password-panel nexus-card p-5">
     <div class="panel-heading mb-4 flex items-center gap-2">
-      <KeyRound class="h-4 w-4 text-blue-600 dark:text-blue-400" />
+      <span class="ops-symbol" aria-hidden="true"><KeyRound /></span>
       <h3 class="text-sm font-semibold text-nexus-text">修改管理员口令</h3>
     </div>
 
     <form class="space-y-4" @submit.prevent="handleChangePassword">
-      <div class="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+      <div class="password-fields">
         <div>
-          <label class="mb-1 block text-xs text-nexus-muted">当前口令</label>
-          <div class="relative">
+          <label class="ops-label" for="settings-currentPassword">当前口令</label>
+          <div class="password-control">
             <input
+              id="settings-currentPassword"
               v-model="currentPassword"
               :type="showCurrentPwd ? 'text' : 'password'"
               autocomplete="current-password"
@@ -145,9 +146,10 @@ function handleChangePassword(): void {
         </div>
 
         <div>
-          <label class="mb-1 block text-xs text-nexus-muted">新管理员口令（至少 8 位）</label>
-          <div class="relative">
+          <label class="ops-label" for="settings-newPassword">新管理员口令（至少 8 位）</label>
+          <div class="password-control">
             <input
+              id="settings-newPassword"
               v-model="newPassword"
               :type="showNewPwd ? 'text' : 'password'"
               autocomplete="new-password"
@@ -165,7 +167,7 @@ function handleChangePassword(): void {
             </button>
           </div>
           <!-- 4 格口令强度实时条 -->
-          <div class="mt-1.5 space-y-1">
+          <div class="password-strength">
             <div class="grid grid-cols-4 gap-1">
               <div
                 v-for="level in 4"
@@ -174,16 +176,16 @@ function handleChangePassword(): void {
                 :class="strength.score >= level ? strength.barColor : 'bg-nexus-elevated'"
               />
             </div>
-            <div class="flex items-center justify-between text-[10px]">
-              <span class="truncate text-nexus-muted">{{ strength.tip }}</span>
+            <div class="strength-details">
+              <span class="text-nexus-muted">{{ strength.tip }}</span>
               <span class="shrink-0 font-medium" :class="strength.textColor">{{ strength.label }}</span>
             </div>
           </div>
         </div>
 
         <div>
-          <div class="mb-1 flex items-center justify-between gap-2 text-xs">
-            <label class="text-nexus-muted">再次确认新口令</label>
+          <div class="password-match">
+            <label class="ops-label" for="settings-confirmPassword">再次确认新口令</label>
             <span v-if="confirmMatched" class="inline-flex items-center gap-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
               <CheckCircle2 class="h-3 w-3" />
               一致
@@ -192,9 +194,11 @@ function handleChangePassword(): void {
               不一致
             </span>
           </div>
-          <div class="relative">
+          <div class="password-control">
             <input
+              id="settings-confirmPassword"
               v-model="confirmPassword"
+              :aria-invalid="confirmMismatch"
               :type="showConfirmPwd ? 'text' : 'password'"
               autocomplete="new-password"
               placeholder="再次输入新口令"
@@ -229,7 +233,7 @@ function handleChangePassword(): void {
         <span>{{ formError }}</span>
       </div>
 
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+      <div class="ops-footer">
         <span class="text-[11px] text-nexus-muted">
           口令经高强度单向哈希保存，修改后其余历史登录会话将按安全策略立即失效。
         </span>
