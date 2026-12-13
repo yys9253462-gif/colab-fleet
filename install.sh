@@ -24,6 +24,7 @@ ip_acme_dir="$conf/ip-acme"
 ip_renew_unit=/etc/systemd/system/colab-fleet-ip-renew
 ip_ca_bundle=/etc/ssl/certs/ca-certificates.crt
 ip_agree=0
+ip_validation=auto ip_webroot='' ip_method_given=0
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
@@ -48,6 +49,7 @@ help_text() {
   bash install.sh --upgrade [--tag v版本]
   bash install.sh --bind-domain panel.example.com
   bash install.sh --ip-certificate --agree-tos  确认同意 Let's Encrypt 条款并为已有 IP 入口启用自动签发
+    [--ip-validation auto|http|alpn|webroot] [--ip-webroot 网站根目录]
   bash install.sh --renew-ip-certificate       检查已启用的 IP 证书，仅需续期时申请
   bash install.sh --reload-certificate   核对其他 Nginx 站点配置，并加载已签发的面板证书
   bash install.sh --install-cli | --status | --remove
@@ -69,6 +71,8 @@ while (($#)); do
     --bind-domain) value "$@"; choose_action bind; domain=$2; shift;;
     --ip-certificate|--renew-ip-certificate) choose_action "${1#--}";;
     --agree-tos) ip_agree=1;;
+    --ip-validation) value "$@"; ip_validation=$2; ip_method_given=1; shift;;
+    --ip-webroot) value "$@"; ip_webroot=$2; ip_method_given=1; shift;;
     --repo|--tag|--port|--mode|--domain|--assets-dir)
       value "$@"; case "$1" in
         --repo) repo=$2;; --tag) tag=$2;; --port) port=$2;; --mode) mode=$2;;
@@ -134,6 +138,82 @@ public_ipv4() {
     !(a==172 && b>=16 && b<=31) && !(a==192 && (b==168 || (b==0 && (c==0 || c==2)) || (b==88 && c==99))) &&
     !(a==198 && (b==18 || b==19 || (b==51 && c==100))) && !(a==203 && b==0 && c==113)))
 }
+# IP_METHOD_BEGIN
+ip_webroot_allowed() {
+  # 定时器使用 PrivateTmp。临时目录不适合保存网站配置，也不能填容器内的路径。
+  local path=$1
+  [[ $path == /* && $path != / && $path != *[[:cntrl:]]* && $path != *//* &&
+     $path/ != */../* && $path/ != */./* ]] || return 1
+  case "$path/" in
+    /tmp/*|/var/tmp/*|/run/*|/var/run/*|/etc/*|/root/*|/dev/*|/proc/*|/sys/*|/boot/*|/var/lib/docker/*) return 1;;
+  esac
+}
+validate_ip_method() {
+  case $ip_validation in
+    auto|http|alpn) [[ -z $ip_webroot ]] || die '仅网站目录验证可以指定 --ip-webroot。';;
+    webroot)
+      ip_webroot_allowed "$ip_webroot" || die '请提供网站根目录的绝对路径，不能使用系统目录、临时目录或路径跳转。';;
+    *) die '验证方式仅支持 auto、http、alpn、webroot。';;
+  esac
+}
+read_ip_validation() {
+  local file=$conf/ip-validation
+  local -a lines=()
+  ip_validation=auto ip_webroot=''
+  if [[ -e $file || -L $file ]]; then
+    [[ -f $file && ! -L $file && $(stat -c %s "$file") -le 4096 ]] || die '证书验证配置异常，拒绝读取。'
+    mapfile -t lines < "$file"
+    ((${#lines[@]}==1 || ${#lines[@]}==2)) || die 'IP 验证配置格式错误。'
+    ip_validation=${lines[0]} ip_webroot=${lines[1]:-}
+    validate_ip_method
+  fi
+}
+ip_method_hint() {
+  case $ip_validation in
+    auto) say '验证方式：自动。优先使用 TCP 80，无法监听时改用 TCP 443。';;
+    http) say '验证方式：HTTP-01，公网 TCP 80 需要空闲且放行。';;
+    alpn) say '验证方式：TLS-ALPN-01，公网 TCP 443 需要空闲且直达本机。';;
+    webroot) say "验证方式：网站目录 $ip_webroot，复用公网 TCP 80 的现有网站。";;
+  esac
+}
+# IP_METHOD_END
+
+show_ip_ports() {
+  local p rows
+  command -v ss >/dev/null || return 0
+  for p in 80 443; do
+    if rows=$(ss -H -lnt "sport = :$p" 2>/dev/null); then
+      if [[ -n $rows ]]; then say "  TCP $p 已有监听"
+      else say "  TCP $p 本机未发现监听，请核对公网入站规则"; fi
+    fi
+  done
+}
+ask_ip_method() {
+  local choice default path
+  read_ip_validation
+  case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; esac
+  show_ip_ports
+  say '  [1] 自动选择空闲端口（先 80 后 443）'
+  say '  [2] 只用 80（HTTP-01）    [3] 只用 443（TLS-ALPN-01）'
+  say '  [4] 复用已有网站目录（80、443 都被占用时）'
+  say '  [0] 取消，原设置不变'
+  while :; do
+    choice=$(ask '选择验证方式，后续续期也会使用' "$default")
+    case $choice in
+      1) ip_validation=auto ip_webroot=''; break;;
+      2) ip_validation=http ip_webroot=''; break;;
+      3) ip_validation=alpn ip_webroot=''; break;;
+      4) say '请填公网 IP 默认网站在宿主机上的实际根目录，不要包含 .well-known/acme-challenge。'
+         say '需要能从公网 http://该IP/.well-known/acme-challenge/ 读取该目录下的验证文件。'
+         path=$(ask '网站根目录（例如 /var/www/html，输入 0 取消）' "$ip_webroot")
+         [[ $path != 0 ]] || { say '已取消，原设置不变。'; exit 0; }
+         if ip_webroot_allowed "$path"; then ip_validation=webroot ip_webroot=$path; break; fi
+         say '请提供可供网站访问的绝对目录，不能使用系统或临时目录。';;
+      0) say '已取消，原设置不变。'; exit 0;;
+      *) say '请输入 0 至 4 之间的选项。';;
+    esac
+  done
+}
 ask_ip() {
   local address='' value
   read -r _ _ address _ <<<"${SSH_CONNECTION:-}"
@@ -162,7 +242,8 @@ ask_ip_certificate() {
     return
   fi
   say "  Let's Encrypt 免费 IP 证书 · 自动续期 · 无需域名"
-  say '  请确保公网 TCP 80 已放行且本机端口空闲。仅验证时临时使用，不会停止其他网站。'
+  say '  验证优先使用 TCP 80，被占用时自动尝试 TCP 443。请放行可用的验证端口。'
+  say '  不会停止已有服务。两个端口都被占用时，选 9 可复用已有网站目录。'
   say '  公网 IP 将列入公开证书日志。订户协议见 https://letsencrypt.org/repository/'
   agree=$(ask_yes_no "同意订户协议并开启自动签发？回车同意，选 n 保留自签或原证书" y)
   if [[ $agree == y ]]; then ip_agree=1; else ip_agree=0; fi
@@ -311,6 +392,8 @@ if [[ $action == menu ]]; then
          ask_ip_certificate
          ((ip_agree)) || { say '已取消申请，原证书不变。'; exit 0; }
        fi
+       ask_ip_method
+       ip_method_given=1
        action=ip-certificate;;
     0) exit 0;;
   esac
@@ -353,10 +436,12 @@ if [[ -n $domain || $action == bind ]]; then
   valid_domain "$domain" || die '请输入完整公网域名，例如 panel.example.com'
 fi
 if [[ $action == install || $action == upgrade ]]; then [[ -n $repo ]] || die '请通过 --repo 所有者/仓库名指定发行来源'; fi
+if ((ip_method_given)) && [[ $action != ip-certificate ]]; then die '验证方式参数仅可与 --ip-certificate 一起使用。'; fi
 if [[ $action == ip-certificate || $action == renew-ip-certificate ]]; then
   require_managed
   [[ -s $conf/ip-https ]] || die '没有已启用的公网 IP 入口，请先在菜单选 8。'
   [[ $action != ip-certificate || $ip_agree == 1 ]] || die "请先阅读 https://letsencrypt.org/repository/ 的订户协议，同意后添加 --agree-tos。"
+  if ((ip_method_given)); then validate_ip_method; else read_ip_validation; fi
 fi
 if ((ip_agree && !interactive)) && [[ $action != ip-certificate ]]; then die '--agree-tos 仅适用于 --ip-certificate'; fi
 if [[ $action == purge ]]; then
@@ -369,7 +454,8 @@ fi
 if ((dry)); then
   say "操作 $action，发行源 $repo，版本 ${tag:-最新稳定版}，回环端口 $port，模式 $mode，域名 ${domain:-无}"
   if [[ -n $public_ip ]]; then say "计划启用 https://$public_ip:$public_port （先验证管理员初始化）"; fi
-  if ((ip_agree)); then say "计划申请 Let's Encrypt 公网 IP 证书并自动续期"
+  if ((ip_agree)); then say "计划申请 Let's Encrypt 公网 IP 证书并自动续期"; ip_method_hint
+  elif [[ $action == renew-ip-certificate ]]; then ip_method_hint
   elif [[ -n $public_ip ]]; then say '计划使用自签名证书'; fi
   if [[ $action == install ]]; then
     if ((with_cli)); then say '安装官方 Colab CLI（需要联网）'; else say '跳过官方 Colab CLI 安装'; fi
@@ -741,8 +827,8 @@ UNIT
 }
 ip_require_support() {
   [[ -x $app/install.sh && -x $app/colab-nexus ]] &&
-    grep -q '^renew_ip_certificate() {' "$app/install.sh" &&
-    "$app/colab-nexus" --help | grep -F 'ip-certificate' >/dev/null ||
+    grep -q '^read_ip_validation() {' "$app/install.sh" &&
+    "$app/colab-nexus" ip-certificate --help 2>&1 | grep -F -- '-validation' >/dev/null ||
     die '此安装尚不支持 IP 证书热更新。请先选 4 升级，再选 9。'
   local ext path overrides
   for ext in timer service; do
@@ -754,7 +840,7 @@ ip_require_support() {
 }
 ip_renew_layout() {
   local file ext
-  for file in "$ip_dir/auto-renew" "$ip_acme_dir" "$ip_acme_dir/account.pem" "$ip_dir/cert.pem" "$ip_dir/key.pem" "$ip_renew_unit.service" "$ip_renew_unit.timer"; do
+  for file in "$ip_dir/auto-renew" "$conf/ip-validation" "$ip_acme_dir" "$ip_acme_dir/account.pem" "$ip_dir/cert.pem" "$ip_dir/key.pem" "$ip_renew_unit.service" "$ip_renew_unit.timer"; do
     [[ ! -L $file ]] || die 'IP 证书或续期服务路径被重定向，已停止操作。'
     if [[ -e $file ]]; then
       [[ $(stat -c %u "$file") == 0 ]] || die '无法确认 IP 证书或续期服务文件的归属。'
@@ -786,7 +872,7 @@ remove_ip_renewal() {
     rm -f -- "$ip_acme_dir/account.pem" || return 1
     rmdir "$ip_acme_dir" || say '证书账号目录含其他文件，已保留。'
   fi
-  rm -f -- "$ip_dir/auto-renew" || return 1
+  rm -f -- "$ip_dir/auto-renew" "$conf/ip-validation" || return 1
   systemctl daemon-reload
 }
 ip_cert_trusted() {
@@ -810,8 +896,10 @@ except (OSError,ValueError):
 PY
 }
 issue_ip_certificate() {
+  local args=(--validation "$ip_validation")
+  if [[ $ip_validation == webroot ]]; then args+=(--webroot "$ip_webroot"); fi
   "$app/colab-nexus" ip-certificate --ip "$public_ip" --account-dir "$ip_acme_dir" \
-    --tls-dir "$ip_dir" --agree-tos >"$1"
+    --tls-dir "$ip_dir" --agree-tos "${args[@]}" >"$1"
 }
 replace_ip_certificate() {
   local stage
@@ -826,13 +914,23 @@ renew_ip_certificate() {
   check_ip_files
   ip_require_support
   [[ -f $ip_dir/auto-renew && -f $ip_unit ]] || die '尚未启用公网 IP 自动签发。请在菜单选 9。'
+  read_ip_validation
+  ip_method_hint
   if ip_cert_trusted "$ip_dir/cert.pem" && openssl x509 -in "$ip_dir/cert.pem" -noout -checkend 216000 >/dev/null; then
     ip_cert_loaded || die '证书有效但面板未加载，请检查面板服务和证书权限。'
     say '公网 IP 正式证书剩余有效期超过 60 小时，无需续期。'
     return 0
   fi
-  say "正在为 $public_ip 申请 Let's Encrypt 正式证书，验证期间需要公网 TCP 80。"
-  issue_ip_certificate "$tmp/issued.pem" || die '签发失败，保留原证书。请检查公网 IPv4、TCP 80 的占用及防火墙，修复后选 9 重试。'
+  say "正在为 $public_ip 申请 Let's Encrypt 正式证书，现有服务不会被停止。"
+  if ! issue_ip_certificate "$tmp/issued.pem"; then
+    case $ip_validation in
+      auto) say '请确认空闲的 TCP 80 或 443 已在公网放行。两个端口都被占用时，选 9 → 4 复用已有网站。';;
+      http) say '检查 TCP 80 入站，或选 9 → 3 使用空闲的 TCP 443。';;
+      alpn) say '检查 TCP 443 是否直达本机，不要经过终止 TLS 的反代。';;
+      webroot) say '请确认公网 IP 的默认网站可在 80 端口直接提供 /.well-known/acme-challenge/ 中的静态文件。';;
+    esac
+    die '签发失败，保留原证书。选 9 可重新选择验证方式。'
+  fi
   ip_cert_trusted "$tmp/issued.pem" || die '新证书未通过系统信任链或 IP 校验，保留原证书。'
   cp -- "$ip_dir/cert.pem" "$tmp/previous.pem"
   replace_ip_certificate "$tmp/issued.pem" || die '无法写入新证书，保留原证书。'
@@ -849,6 +947,11 @@ activate_ip_certificate() {
   ip_require_support
   ip_renew_layout
   [[ -f $ip_unit && -f $ip_dir/cert.pem && -f $ip_dir/key.pem ]] || die '公网入口配置不完整，请先检查菜单 8。'
+  validate_ip_method
+  if [[ $ip_validation == webroot ]]; then
+    [[ -d $ip_webroot && ! -L $ip_webroot && $(realpath -e -- "$ip_webroot") == "${ip_webroot%/}" ]] ||
+      die '网站目录必须存在，且不能经过符号链接。请填写宿主机上的实际目录。'
+  fi
   install -d -m 0700 "$ip_acme_dir"
   ip_renew_service > "$tmp/ip.service"
   ip_renew_timer > "$tmp/ip.timer"
@@ -856,6 +959,11 @@ activate_ip_certificate() {
   install -m 0644 "$tmp/ip.timer" "$ip_renew_unit.timer"
   printf '%s\n' "$public_ip" > "$ip_dir/auto-renew"
   chmod 0644 "$ip_dir/auto-renew"
+  # 只保存数据，不执行配置文件。续期任务与首次申请使用同一验证方式。
+  local choicefile
+  choicefile=$(mktemp "$conf/.ip-validation-XXXXXXXX")
+  printf '%s\n%s\n' "$ip_validation" "$ip_webroot" > "$choicefile"
+  mv -fT -- "$choicefile" "$conf/ip-validation"
   systemctl daemon-reload
   systemctl enable --now colab-fleet-ip-renew.timer
   systemctl is-active --quiet colab-fleet-ip-renew.timer &&
@@ -875,6 +983,8 @@ ip_ready() {
 ip_hint() {
   read_ip_settings || die '无法读取公网 IP 设置。'
   if [[ -f $ip_dir/auto-renew ]]; then
+    read_ip_validation
+    ip_method_hint
     if systemctl is-active --quiet colab-fleet-ip-renew.timer && systemctl is-enabled --quiet colab-fleet-ip-renew.timer; then
       say 'IP 证书自动续期已启用，检查周期 6 小时。选 9 可立即检查。'
     else
@@ -889,7 +999,7 @@ ip_hint() {
   say "请在云安全组和系统防火墙放行 TCP $public_port，建议仅允许自己的来源 IP。无需开放回环端口 $port。"
   if ip_cert_trusted "$ip_dir/cert.pem"; then
     ip_cert_loaded || { say '磁盘上的正式证书与当前面板握手不一致，请核对服务状态。'; return 1; }
-    say "公网 IP 正式证书已生效，系统信任链及 IP 校验通过。续期仍需公网 TCP 80。"
+    say '公网 IP 正式证书已生效，系统信任链及 IP 校验通过。请保持所选验证通道可用。'
   else
     say '当前使用自签名证书。登录前请逐位核对 SHA-256 指纹，不一致请立即退出。选 9 可申请正式证书。'
   fi
@@ -1527,6 +1637,9 @@ upgrade() {
   if [[ -f $app/ip-https/auto-renew ]] && ! grep -q '^renew_ip_certificate() {' "$target_menu"; then
     die "目标版本 $tag 不支持公网 IP 证书续期，保留当前版本。需要降级时请先在菜单选 8 关闭 IP 入口。"
   fi
+  if [[ -f $conf/ip-validation ]] && ! grep -q '^read_ip_validation() {' "$target_menu"; then
+    die "目标版本 $tag 不支持当前证书验证方式，请先选 8 关闭公网 IP 入口再降级。"
+  fi
   if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$target_menu"; then
     die '目标版本的维护菜单不支持面板更新，请通过终端升级。'
   fi
@@ -1740,7 +1853,7 @@ import os,sys
 data, backups, app, conf, run, updater = sys.argv[1:]
 for folder, known in [
     (app, {"colab-nexus", "colab-nexus.new", "colab-nexus.recovery", "install.sh", "install.sh.new", "cli", "cli-bootstrap", "python", "ip-https"}),
-    (conf, {"managed", "port", "mode", "repo", "tag", "domain", "nginx-site", "nginx-sha", "nginx-layout-sha", "panel-updates", "ip-https", "ip-acme"}),
+    (conf, {"managed", "port", "mode", "repo", "tag", "domain", "nginx-site", "nginx-sha", "nginx-layout-sha", "panel-updates", "ip-https", "ip-acme", "ip-validation"}),
     (os.path.join(conf, "ip-acme"), {"account.pem"}),
     (os.path.join(app, "ip-https"), {"cert.pem", "key.pem", "auto-renew"}),
     (run, {"inbox", "enabled"}), (os.path.join(run, "inbox"), set()), (updater, {"status.json"}),

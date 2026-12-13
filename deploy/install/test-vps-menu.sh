@@ -6,7 +6,7 @@ src=$(realpath "${1:-$root/install.sh}")
 doc=$(realpath "${2:-$root/README.md}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-sed -e "s|^conf=.*|conf=$work/config|" -e "s|^data=.*|data=$work/data|" \
+sed -e "s|^conf=.*|conf=$work/config|" -e "s|^data=.*|data=$work/data|" -e "s|^app=.*|app=$work/app|" \
     -e "s|^retained_marker=.*|retained_marker=$work/retained|" \
     -e "s|^retained_mode=.*|retained_mode=$work/old-mode|" "$src" > "$work/menu.sh"
 cd "$work"
@@ -72,7 +72,7 @@ fresh_private() {
 }
 fresh_ip_defaults() {
   plan $'\n\n\n8.8.8.8\n\n\n\n\n' && grep -q '是否.*绑定域名' output &&
-    grep -q '计划申请.*Let.s Encrypt.*自动续期' output && grep -q 'TCP 80' output &&
+    grep -q '计划申请.*Let.s Encrypt.*自动续期' output && grep -q '验证方式：自动' output &&
     grep -Fq 'https://8.8.8.8:8443' output &&
     grep -q '操作 install.*域名 无' output && grep -q '安装官方 Colab CLI' output
 }
@@ -111,11 +111,11 @@ existing() {
 existing_ip() {
   plan $'8\n\n' && ! grep -q '操作 ip-enable' output &&
     plan $'8\ny\n8.8.8.8\n\ny\n' && grep -q '操作 ip-enable' output &&
-    grep -q '计划申请.*自动续期' output &&
+    grep -q '计划申请.*自动续期' output && grep -q '验证方式：自动' output &&
     grep -Fq 'https://8.8.8.8:8443' output &&
     echo '8.8.8.8 8443' >config/ip-https &&
     plan $'9\nn\n' && grep -q '已取消' output && ! grep -q '操作 ip-certificate' output &&
-    plan $'9\ny\n' && grep -q '操作 ip-certificate' output &&
+    plan $'9\ny\n\n' && grep -q '操作 ip-certificate' output && grep -q '验证方式：自动' output &&
     ! bash ./menu.sh --dry-run --ip-certificate </dev/null >output 2>&1 &&
     bash ./menu.sh --dry-run --ip-certificate --agree-tos </dev/null >output &&
     grep -q '操作 ip-certificate' output &&
@@ -124,6 +124,60 @@ existing_ip() {
     plan $'1\n' && grep -q '操作 install.*回环端口 18880' output &&
     plan $'4\n' && grep -q '操作 upgrade.*回环端口 18880' output
 }
+ip_validation_menu() {
+  plan $'9\ny\n2\n' && grep -q '验证方式：HTTP-01' output &&
+    plan $'9\ny\n3\n' && grep -q '验证方式：TLS-ALPN-01' output &&
+    plan $'9\ny\n4\n/var/www/example\n' && grep -q '验证方式：网站目录' output &&
+    plan $'9\ny\n4\n0\n' && ! grep -q '操作 ip-certificate' output &&
+    plan $'9\ny\n0\n' && ! grep -q '操作 ip-certificate' output
+}
+ip_auto_busy_http() (
+  mkdir "$work/ports"
+  cat >"$work/ports/ss" <<'FAKE'
+#!/bin/bash
+if [[ $* == *"sport = :80" ]]; then echo 'LISTEN 0 128 127.0.0.1:80'; fi
+FAKE
+  chmod 700 "$work/ports/ss"
+  export PATH="$work/ports:/usr/bin:/bin"
+  plan $'9\ny\n\n' && grep -q 'TCP 80 已有监听' output &&
+    grep -q 'TCP 443 本机未发现监听' output &&
+    grep -q '验证方式：自动.*80.*443' output
+)
+ip_validation_cli() {
+  local cmd=(bash ./menu.sh --dry-run --ip-certificate --agree-tos)
+  "${cmd[@]}" --ip-validation auto </dev/null >output && grep -q '验证方式：自动' output &&
+    "${cmd[@]}" --ip-validation http </dev/null >output && grep -q '验证方式：HTTP-01' output &&
+    "${cmd[@]}" --ip-validation alpn </dev/null >output && grep -q '验证方式：TLS-ALPN-01' output &&
+    "${cmd[@]}" --ip-validation webroot --ip-webroot /var/www/example </dev/null >output &&
+    grep -q '验证方式：网站目录' output
+}
+ip_validation_invalid() {
+  local cmd=(bash ./menu.sh --dry-run --ip-certificate --agree-tos)
+  ! "${cmd[@]}" --ip-validation other </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation webroot </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation webroot --ip-webroot relative </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation alpn --ip-webroot /var/www/example </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation webroot --ip-webroot /tmp/example </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation webroot --ip-webroot /var/www/../etc </dev/null >output 2>&1 &&
+    ! "${cmd[@]}" --ip-validation webroot --ip-webroot $'/var/www/example\nother' </dev/null >output 2>&1 &&
+    ! bash ./menu.sh --dry-run --install --ip-validation auto </dev/null >output 2>&1
+}
+ip_validation_existing() (
+  mkdir -p "$work/app/ip-https"
+  trap 'rm -f config/ip-validation "$work/app/ip-https/auto-renew"' EXIT
+  echo '8.8.8.8' >"$work/app/ip-https/auto-renew"
+  echo alpn >config/ip-validation
+  plan $'9\n\n' && grep -q '操作 ip-certificate' output &&
+    grep -q '验证方式：TLS-ALPN-01' output || exit 1
+  printf 'webroot\n/var/www/example\n' >config/ip-validation
+  plan $'9\n\n\n' && grep -q '验证方式：网站目录 /var/www/example' output || exit 1
+  bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output &&
+    grep -q '验证方式：网站目录 /var/www/example' output || exit 1
+  echo 'invalid' >config/ip-validation
+  if bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output 2>&1; then exit 1; fi
+  rm -f config/ip-validation
+  plan $'9\n\n' && grep -q '验证方式：自动' output
+)
 check readme_entry
 check short_entry
 check fresh_https
@@ -135,6 +189,12 @@ check preset
 check unattended
 check existing
 check existing_ip
+echo '8.8.8.8 8443' >config/ip-https
+check ip_validation_menu
+check ip_auto_busy_http
+check ip_validation_cli
+check ip_validation_invalid
+check ip_validation_existing
 
 # 使用原菜单、操作分派、域名绑定函数，隔离 systemd、证书服务及管理员设置。
 mkdir -p test

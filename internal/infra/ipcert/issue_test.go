@@ -28,7 +28,7 @@ import (
 	"golang.org/x/crypto/acme"
 )
 
-const testIP = "8.8.8.8" // 仅作证书标识，连接全部限定到本机回环。
+const testIP = "93.184.216.34" // 仅作证书标识，连接全部限定到本机回环。
 const testChallenge = "a1b2c3d4e5f6g7h8i9j0klmn"
 
 func testKey(t *testing.T) *ecdsa.PrivateKey {
@@ -99,7 +99,7 @@ func mockIssuer(t *testing.T, flags string) (issuer, *mockCA) {
 	return issuer{
 		directory: server.URL + "/directory",
 		roots:     roots, client: server.Client(),
-		listen: func(ctx context.Context) (net.Listener, error) {
+		listen: func(ctx context.Context, _ string) (net.Listener, error) {
 			ln, err := new(net.ListenConfig).Listen(ctx, "tcp4", "127.0.0.1:0")
 			if err == nil {
 				ca.mu.Lock()
@@ -194,9 +194,22 @@ func (c *mockCA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if c.flags == "other-ip" {
 			identity["value"] = "1.1.1.1"
 		}
-		send(200, map[string]any{"status": state, "identifier": identity, "challenges": []any{map[string]any{"type": "http-01", "url": base + "/challenge", "token": testChallenge, "status": "pending"}}})
+		challenges := []any{map[string]any{"type": "http-01", "url": base + "/challenge", "token": testChallenge, "status": "pending"}}
+		if c.flags != "no-alpn" {
+			challenges = append(challenges, map[string]any{"type": "tls-alpn-01", "url": base + "/challenge-alpn", "token": testChallenge, "status": "pending"})
+		}
+		send(200, map[string]any{"status": state, "identifier": identity, "challenges": challenges})
+	case "/challenge-alpn":
+		if c.flags != "alpn" {
+			bad("不应切换到 TLS-ALPN-01")
+			return
+		}
+		c.checkALPN()
+		c.accepted = true
+		c.checks++
+		send(200, map[string]any{"type": "tls-alpn-01", "url": base + "/challenge-alpn", "token": testChallenge, "status": "processing"})
 	case "/challenge":
-		if c.flags == "cached" || c.flags == "other-ip" {
+		if c.flags == "cached" || c.flags == "other-ip" || c.flags == "alpn" {
 			bad("不应接受该挑战")
 			return
 		}
@@ -220,6 +233,10 @@ func (c *mockCA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		check("GET", path+"other", 404)
 		check("GET", "/api/auth/setup", 404)
 		check("POST", path, 404)
+		if c.flags == "webroot-denied" {
+			send(403, map[string]string{"type": "urn:ietf:params:acme:error:unauthorized"})
+			return
+		}
 		c.accepted = true
 		c.checks++
 		send(200, map[string]any{"type": "http-01", "url": base + "/challenge", "token": testChallenge, "status": "processing"})
@@ -310,7 +327,7 @@ func TestIPCertRejectsUnsafeIssuance(t *testing.T) {
 				cancel()
 			}
 			if flag == "port-busy" {
-				i.listen = func(context.Context) (net.Listener, error) { return nil, errors.New("busy") }
+				i.listen = func(context.Context, string) (net.Listener, error) { return nil, errors.New("busy") }
 			}
 			chain, err := i.issue(ctx, testIP, privateDir(t), testKey(t))
 			if flag == "cached" {

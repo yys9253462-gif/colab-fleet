@@ -11,9 +11,11 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/ipcert"
 )
 
-type ipIssuer func(context.Context, string, string, crypto.Signer) ([]byte, error)
+type ipIssuer func(context.Context, string, string, crypto.Signer, ipcert.Options) ([]byte, error)
 
 // runIPCertificate 供 VPS 安装器调用。仅向标准输出写公开证书链，由安装器验证后原子部署。
 func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
@@ -21,6 +23,8 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	ip := fs.String("ip", "", "现有 HTTPS 入口的公网 IPv4")
 	tlsDir := fs.String("tls-dir", "", "现有公网 IP 证书目录")
 	accountDir := fs.String("account-dir", "", "专用 ACME 账号目录")
+	method := fs.String("validation", "auto", "验证方式：auto、http、alpn 或 webroot")
+	webroot := fs.String("webroot", "", "仅 webroot 模式使用的现有网站根目录")
 	agreed := fs.Bool("agree-tos", false, "已同意 Let's Encrypt 订户协议")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -30,6 +34,18 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	}
 	if !*agreed {
 		return errors.New("请先阅读并同意 Let's Encrypt 订户协议")
+	}
+	switch *method {
+	case "auto", "http", "alpn":
+		if *webroot != "" {
+			return errors.New("仅网站目录验证可以指定 --webroot")
+		}
+	case "webroot":
+		if !filepath.IsAbs(*webroot) {
+			return errors.New("网站目录验证需要 --webroot 指定现有网站根目录的绝对路径")
+		}
+	default:
+		return errors.New("验证方式必须是 auto、http、alpn 或 webroot")
 	}
 	addr, err := netip.ParseAddr(*ip)
 	if fs.NArg() != 0 || err != nil || !addr.Is4() || !filepath.IsAbs(*tlsDir) || !filepath.IsAbs(*accountDir) || filepath.Clean(*tlsDir) == filepath.Clean(*accountDir) {
@@ -53,7 +69,7 @@ func runIPCertificate(args []string, output io.Writer, issue ipIssuer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	chain, err := issue(ctx, *ip, *accountDir, signer)
+	chain, err := issue(ctx, *ip, *accountDir, signer, ipcert.Options{Method: *method, Webroot: *webroot})
 	if err != nil {
 		return err
 	}

@@ -85,6 +85,7 @@ case $action in
               echo '8.8.8.8 8443' >"$conf/ip-https"; touch "$ip_dir"/{cert,key}.pem
               mkdir -m 0700 "$ip_acme_dir"; touch "$ip_acme_dir/account.pem"
               echo '8.8.8.8' >"$ip_dir/auto-renew"
+              echo 'alpn' >"$conf/ip-validation"
               ip_renew_timer >"$ip_renew_unit.timer"; ip_renew_service >"$ip_renew_unit.service";;
   remove) remove_install;;
   purge) purge_install;;

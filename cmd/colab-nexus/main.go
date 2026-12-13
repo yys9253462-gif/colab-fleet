@@ -80,7 +80,7 @@ func main() {
 	case "cli-login":
 		err = runCLILogin(args)
 	case "ip-certificate":
-		err = runIPCertificate(args, os.Stdout, ipcert.Issue)
+		err = runIPCertificate(args, os.Stdout, ipcert.IssueWithOptions)
 	case "reset-admin-password":
 		err = runResetAdmin(args, os.Stdin, os.Stdout)
 	case "version":

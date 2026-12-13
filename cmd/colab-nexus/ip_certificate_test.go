@@ -7,13 +7,17 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/ipcert"
 )
 
 func TestIPCertificateConsentAndIdentity(t *testing.T) {
 	dir, account := t.TempDir(), t.TempDir()
 	testIPCertificate(t, dir)
 	var calls int
-	issue := func(ctx context.Context, ip, folder string, signer crypto.Signer) ([]byte, error) {
+	var selected ipcert.Options
+	issue := func(ctx context.Context, ip, folder string, signer crypto.Signer, opts ipcert.Options) ([]byte, error) {
+		selected = opts
 		calls++
 		if ip != "127.0.0.1" || folder != account || signer == nil {
 			t.Fatal("申请时使用的配置与入口不符")
@@ -32,5 +36,26 @@ func TestIPCertificateConsentAndIdentity(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(account, "account.pem")); !os.IsNotExist(err) {
 		t.Fatal("测试不应执行实际证书申请")
+	}
+	if selected.Method != "auto" || selected.Webroot != "" {
+		t.Fatal("旧命令应自动选取空闲端口")
+	}
+	for _, mode := range []string{"auto", "http", "alpn", "webroot"} {
+		flags := append(args, "--agree-tos", "--validation", mode)
+		if mode == "webroot" {
+			flags = append(flags, "--webroot", dir)
+		}
+		if err := runIPCertificate(flags, &output, issue); err != nil {
+			t.Errorf("验证方式 %s 无法传给签发器：%v", mode, err)
+		}
+		if selected.Method != mode || (mode == "webroot" && selected.Webroot != dir) {
+			t.Fatal("签发参数丢失")
+		}
+	}
+	for _, extra := range [][]string{{"--validation", "invalid"}, {"--validation", "webroot"}, {"--validation", "webroot", "--webroot", "relative"}, {"--webroot", dir}} {
+		flags := append(append(args, "--agree-tos"), extra...)
+		if err := runIPCertificate(flags, &output, issue); err == nil || calls != 5 {
+			t.Fatal("不应使用无效参数提交订单")
+		}
 	}
 }

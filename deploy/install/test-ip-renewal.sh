@@ -21,6 +21,7 @@ app=$work/app conf=$work/conf data=$work/data tmp=$work/tmp
 user=$(id -gn)
 unit=$work/panel.service service=panel.service action=ip-certificate
 menu_cmd=$work/colab-fleet ip_agree=1
+ip_validation=auto ip_webroot='' ip_method_given=1 dry=0 interactive=0
 ip_unit=$unit.d/60-colab-fleet-ip.conf ip_dir=$app/ip-https
 ip_acme_dir=$conf/ip-acme ip_renew_unit=$work/colab-fleet-ip-renew ip_ca_bundle=$work/root.pem
 ip_rollback=0
@@ -30,8 +31,22 @@ chmod 700 "$work/panel"
 cp "$src" "$app/install.sh"
 chmod 700 "$app/install.sh"
 ln -s "$app/install.sh" "$menu_cmd"
-# 即使实现路径改变，也不执行正式签发子命令。
-printf '#!/bin/sh\nexit 99\n' >"$app/colab-nexus"
+# 临时目录里的签发子命令只记录验证方式及网站目录，始终返回失败，绝不联系外部 CA。
+cat >"$app/colab-nexus" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ $1 == ip-certificate ]] || exit 99
+mode='' site=''
+while (($#)); do
+  case $1 in
+    --validation) mode=$2; shift;;
+    --webroot) site=$2; shift;;
+  esac
+  shift
+done
+printf '%s|%s\n' "$mode" "$site" >>"$HOME/request-options"
+exit 1
+STUB
 chmod 700 "$app/colab-nexus"
 marker='测试安装'
 echo "$marker" >"$conf/managed"
@@ -46,12 +61,25 @@ PY
 public_ip=8.8.8.8
 echo "$port" >"$conf/port"
 echo "$public_ip $public_port" >"$conf/ip-https"
-source <(sed -n '/^ip_settings() {$/,/^# 读取 Nginx/{p;}; /^public_ipv4() {$/,/^}$/p; /^check_database() {$/,/^}$/p; /^\(valid_port\|die\|say\|occupied\|save\|saved\|require_managed\|managed\)() /p' "$src")
+source <(sed -n '
+  /^# IP_METHOD_BEGIN$/,/^# IP_METHOD_END$/p
+  /^ip_settings() {$/,/^# 读取 Nginx/p
+  /^public_ipv4() {$/,/^}$/p
+  /^check_database() {$/,/^}$/p
+  /^\(valid_port\|die\|say\|occupied\|save\|saved\|require_managed\|managed\)() /p
+' "$src")
 ip_settings >"$ip_unit"
 base_tools() { :; }
 ip_require_support() { :; }
+ip_webroot_allowed() { :; }
 access_hint() { :; }
-occupied() { [[ $1 != 80 ]] && [[ -n $(ss -H -lnt "sport = :$1") ]]; }
+occupied() {
+  case $1 in
+    80) [[ ${busy_http:-0} == 1 ]];;
+    443) return 1;;
+    *) [[ -n $(ss -H -lnt "sport = :$1") ]];;
+  esac
+}
 stat() {
   if [[ $1 == -c && $2 == %u ]]; then echo 0; else command stat "$@"; fi
 }
@@ -170,6 +198,7 @@ original_pid=$pid
 assert_served self.pem self.pem
 scenario=failure
 failure_case activate_ip_certificate
+[[ -f $conf/ip-validation && $(head -n 1 "$conf/ip-validation") == auto ]] || { echo '首次失败后未保存自动验证策略'; exit 1; }
 [[ -e $ip_dir/auto-renew && -f $ip_renew_unit.timer && -f $ip_renew_unit.service ]]
 grep -q '^OnCalendar=' "$ip_renew_unit.timer"
 grep -q '^Persistent=true$' "$ip_renew_unit.timer"
@@ -186,6 +215,40 @@ for scenario in failure wrong-ip wrong-key; do
   assert_served short.pem "$ip_ca_bundle"
 done
 echo '通过 续期失败、证书 IP 不符或密钥不匹配时保留原有效证书'
+# 恢复真实签发参数拼装，后端仍是本测试生成的离线替身。实际端口回退由 Go 用例验证。
+(
+  source <(sed -n '/^issue_ip_certificate() {$/,/^}$/p' "$src")
+  mkdir "$work/site"
+  printf '保留内容\n' >"$work/site/index.html"
+  scenario=policy
+  for method in webroot alpn http auto; do
+    ip_validation=$method ip_webroot='' busy_http=0
+    if [[ $method == webroot ]]; then ip_webroot=$work/site; fi
+    if [[ $method == auto ]]; then busy_http=1; fi
+    expected="$method|$ip_webroot"
+    : >request-options
+    failure_case activate_ip_certificate
+    [[ $(head -n 1 "$conf/ip-validation") == "$method" ]]
+    [[ $(sed -n '2p' "$conf/ip-validation") == "$ip_webroot" ]]
+    [[ $(<request-options) == "$expected" ]]
+    # 定时器启动新进程时，必须重新读取配置，不能依赖上一次的内存参数。
+    ip_validation=auto ip_webroot=''
+    : >request-options
+    failure_case renew_ip_certificate
+    [[ $(<request-options) == "$expected" ]]
+    assert_served short.pem "$ip_ca_bundle"
+  done
+  [[ $(<"$work/site/index.html") == 保留内容 ]]
+  echo '通过 自动及手动验证策略均传给签发器，80 被占用时自动模式仍可交由签发器选择'
+  rm -- "$conf/ip-validation"
+  : >request-options
+  ip_validation=http ip_webroot=''
+  failure_case renew_ip_certificate
+  [[ $(<request-options) == 'auto|' ]]
+  echo '通过 旧版缺少策略文件时使用自动验证'
+  ip_validation=alpn
+  failure_case activate_ip_certificate
+)
 scenario=long
 renew_ip_certificate
 cp "$ip_dir/cert.pem" long.pem
@@ -201,6 +264,6 @@ ip_renew_timer >"$ip_renew_unit.timer"
 assert_served long.pem "$ip_ca_bundle"
 echo '通过 配置被改动时拒绝接管或移除定时器'
 disable_ip >/dev/null
-[[ ! -e enabled && ! -e active && ! -e $ip_renew_unit.timer && ! -e $ip_renew_unit.service && ! -e $ip_dir/auto-renew ]]
+[[ ! -e enabled && ! -e active && ! -e $ip_renew_unit.timer && ! -e $ip_renew_unit.service && ! -e $ip_dir/auto-renew && ! -e $conf/ip-validation ]]
 health
 echo '通过 关闭 IP 入口同时撤销定时续期，保留回环面板'

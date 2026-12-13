@@ -21,14 +21,27 @@ import (
 	"golang.org/x/crypto/acme"
 )
 
-// Issue 为现有面板 TLS 签名密钥申请正式证书，返回验证过的 PEM 证书链。
-// 调用方负责确认已同意服务条款、保护账号目录以及原子部署证书。
+// Options 指定公网 IP 的验证方式。Method 可为 auto、http、alpn 或 webroot。
+// Webroot 仅在 webroot 模式下填写已有 HTTP 网站的根目录。
+type Options struct {
+	Method  string
+	Webroot string
+}
+
+// Issue 自动选择可用的验证端口，为现有面板申请 IP 证书。
 func Issue(ctx context.Context, ip, accountDir string, signer crypto.Signer) ([]byte, error) {
+	return IssueWithOptions(ctx, ip, accountDir, signer, Options{})
+}
+
+// IssueWithOptions 使用指定验证方式申请正式证书，返回验证过的 PEM 证书链。
+// 调用方负责确认已同意服务条款、保护账号目录以及原子部署证书。
+func IssueWithOptions(ctx context.Context, ip, accountDir string, signer crypto.Signer, opts Options) ([]byte, error) {
 	i := issuer{
+		opts:      opts,
 		directory: acme.LetsEncryptURL,
 		client:    &http.Client{Timeout: 30 * time.Second},
-		listen: func(ctx context.Context) (net.Listener, error) {
-			return new(net.ListenConfig).Listen(ctx, "tcp4", ":80")
+		listen: func(ctx context.Context, addr string) (net.Listener, error) {
+			return new(net.ListenConfig).Listen(ctx, "tcp4", addr)
 		},
 	}
 	return i.issue(ctx, ip, accountDir, signer)
@@ -36,10 +49,45 @@ func Issue(ctx context.Context, ip, accountDir string, signer crypto.Signer) ([]
 
 // CA 和监听器只允许包内隔离测试注入，正式入口不接受任意目录地址或外部根证书。
 type issuer struct {
+	opts      Options
 	directory string
 	client    *http.Client
 	roots     *x509.CertPool
-	listen    func(context.Context) (net.Listener, error)
+	listen    func(context.Context, string) (net.Listener, error)
+}
+
+// 只在下单之前选择通道。验证失败不再发起第二笔订单，也不停止现有网站。
+func (i *issuer) prepare(ctx context.Context) (net.Listener, error) {
+	if i.opts.Method == "webroot" {
+		return nil, checkWebroot(i.opts.Webroot)
+	}
+	if i.opts.Webroot != "" {
+		return nil, errors.New("网站目录只能用于 webroot 验证")
+	}
+	switch i.opts.Method {
+	case "", "auto", "http":
+		if ln, err := i.listen(ctx, ":80"); err == nil {
+			i.opts.Method = "http"
+			return ln, nil
+		}
+		if i.opts.Method == "http" {
+			return nil, errors.New("无法监听 TCP 80，请检查端口占用及权限，或在菜单 9 选择其他验证方式")
+		}
+	case "alpn":
+	default:
+		return nil, errors.New("未知的公网 IP 证书验证方式")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, orderError("证书申请", err)
+	}
+	if ln, err := i.listen(ctx, ":443"); err == nil {
+		i.opts.Method = "alpn"
+		return ln, nil
+	}
+	if i.opts.Method == "alpn" {
+		return nil, errors.New("无法监听 TCP 443，请检查端口占用及权限，或在菜单 9 选择其他验证方式")
+	}
+	return nil, errors.New("TCP 80 和 443 均无法监听。已有网站请在菜单 9 选择网站目录验证，或检查端口占用及权限")
 }
 
 func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer) ([]byte, error) {
@@ -55,12 +103,22 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 	if err := ctx.Err(); err != nil {
 		return nil, orderError("证书申请", err)
 	}
-	// 在提交任何订单前预留端口，避免和已有网站冲突时反复向 CA 下单。
-	ln, err := i.listen(ctx)
+	ln, err := i.prepare(ctx)
 	if err != nil {
-		return nil, errors.New("无法监听 TCP 80，请检查端口占用及权限。不会停止已有网站")
+		return nil, err
 	}
-	defer ln.Close()
+	if ln != nil {
+		defer ln.Close()
+	}
+	// 安装器把标准输出保存为证书文件，验证方式仅写入标准错误和续期日志。
+	switch i.opts.Method {
+	case "http":
+		log.Print("已选择 HTTP-01，临时监听 TCP 80。")
+	case "alpn":
+		log.Print("已选择 TLS-ALPN-01，临时监听 TCP 443。请确保公网 443 可直达本机。")
+	case "webroot":
+		log.Print("已选择 HTTP-01 网站目录验证，复用现有站点，不占用监听端口。")
+	}
 	key, err := accountKey(dir)
 	if err != nil {
 		return nil, err
@@ -84,7 +142,7 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 		if len(order.AuthzURLs) != 1 {
 			return nil, errors.New("证书订单缺少唯一的 IP 授权")
 		}
-		if err := authorize(ctx, client, ln, identity[0], order.AuthzURLs[0]); err != nil {
+		if err := i.authorize(ctx, client, ln, identity[0], order.AuthzURLs[0]); err != nil {
 			return nil, err
 		}
 		order, err = client.WaitOrder(ctx, order.URI)
@@ -92,7 +150,9 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 			return nil, orderError("等待证书订单就绪", err)
 		}
 	}
-	_ = ln.Close()
+	if ln != nil {
+		_ = ln.Close()
+	}
 	if order.Status != acme.StatusReady {
 		return nil, errors.New("证书订单尚未就绪")
 	}
@@ -117,7 +177,7 @@ func reservedAddress(ip netip.Addr) bool {
 	return false
 }
 
-func authorize(ctx context.Context, client *acme.Client, ln net.Listener, id acme.AuthzID, url string) error {
+func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Listener, id acme.AuthzID, url string) error {
 	auth, err := client.GetAuthorization(ctx, url)
 	if err != nil {
 		return orderError("获取 IP 验证任务", err)
@@ -131,41 +191,67 @@ func authorize(ctx context.Context, client *acme.Client, ln net.Listener, id acm
 	if auth.Status != acme.StatusPending {
 		return errors.New("当前 IP 验证任务不可用")
 	}
+	kind, channel := "http-01", "HTTP-01（公网 TCP 80）"
+	if i.opts.Method == "alpn" {
+		kind, channel = "tls-alpn-01", "TLS-ALPN-01（公网 TCP 443）"
+	} else if i.opts.Method == "webroot" {
+		channel = "HTTP-01（网站目录和公网 TCP 80）"
+	}
 	for _, ch := range auth.Challenges {
-		if ch.Type != "http-01" {
+		if ch.Type != kind {
 			continue
 		}
 		if token, err := base64.RawURLEncoding.DecodeString(ch.Token); err != nil || len(token) < 16 {
-			return errors.New("HTTP-01 验证内容无效")
+			return errors.New("证书机构返回的验证内容无效")
 		}
-		proof, err := client.HTTP01ChallengeResponse(ch.Token)
+		cleanup, err := i.present(client, ln, id.Value, ch.Token)
 		if err != nil {
-			return errors.New("无法生成 HTTP-01 验证响应")
+			return err
 		}
-		path := client.HTTP01ChallengePath(ch.Token)
-		server := &http.Server{
-			ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192,
-			ErrorLog: log.New(io.Discard, "", 0),
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.URL.EscapedPath() != path || (r.Host != id.Value && r.Host != id.Value+":80") {
-					http.NotFound(w, r)
-					return
-				}
-				w.Header().Set("Content-Type", "application/octet-stream")
-				_, _ = io.WriteString(w, proof)
-			}),
-		}
-		defer server.Close()
-		go server.Serve(ln)
+		defer cleanup()
 		if _, err := client.Accept(ctx, ch); err != nil {
-			return orderError("开始 HTTP-01 验证", err)
+			return orderError("开始 "+channel+" 验证", err)
 		}
 		if _, err := client.WaitAuthorization(ctx, url); err != nil {
-			return orderError("HTTP-01 验证", err)
+			return orderError(channel+" 验证", err)
 		}
 		return nil
 	}
-	return errors.New("证书机构未提供 HTTP-01 验证")
+	return fmt.Errorf("证书机构未提供 %s 验证", kind)
+}
+
+func (i issuer) present(client *acme.Client, ln net.Listener, ip, token string) (func(), error) {
+	server := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192,
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+	if i.opts.Method == "alpn" {
+		tlsLn, err := alpnListener(client, ln, ip, token)
+		if err != nil {
+			return nil, err
+		}
+		ln = tlsLn
+		server.Handler = http.NotFoundHandler()
+	} else {
+		proof, err := client.HTTP01ChallengeResponse(token)
+		if err != nil {
+			return nil, errors.New("无法生成 HTTP-01 验证响应")
+		}
+		if i.opts.Method == "webroot" {
+			return presentWebroot(i.opts.Webroot, token, proof)
+		}
+		path := client.HTTP01ChallengePath(token)
+		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.EscapedPath() != path || (r.Host != ip && r.Host != ip+":80") {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, proof)
+		})
+	}
+	go server.Serve(ln)
+	return func() { _ = server.Close() }, nil
 }
 
 func orderError(stage string, err error) error {
@@ -180,7 +266,7 @@ func orderError(stage string, err error) error {
 		return errors.New("证书申请过于频繁，请等待 Let's Encrypt 限制解除后再试")
 	}
 	// 不把 CA 回执、请求参数或具体挑战内容传到系统日志。
-	return fmt.Errorf("%s失败，请核对公网 IP、网络连接及 TCP 80 的安全组和防火墙规则", stage)
+	return fmt.Errorf("%s失败，请核对公网 IP、网络连接、安全组和防火墙规则", stage)
 }
 
 func verifyChain(chain [][]byte, ip string, pub crypto.PublicKey, roots *x509.CertPool) ([]byte, error) {
