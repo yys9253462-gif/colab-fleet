@@ -161,6 +161,9 @@ function Write-WindowsPackage {
 }
 
 # ==================== 主构建流程 ====================
+if ($PublicRelease -and $SkipWeb) {
+    throw "公开发行（-PublicRelease）禁止使用 -SkipWeb，避免将本地过期的 web/dist 编入正式发行包。"
+}
 if (-not $DryRun -and (Test-Path -LiteralPath (Join-Path $DistPath "colab-nexus-v2-windows-wsl2-amd64.exe"))) {
     throw "输出目录还保留旧版独立云卡安装器，请用 -OutputDir 指定新的发行目录。"
 }
