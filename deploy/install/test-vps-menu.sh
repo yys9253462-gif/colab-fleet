@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# 通过伪终端运行真实菜单，隔离目录替代系统路径。命令行入口只接触本地脚本。
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+src=$(realpath "${1:-$root/install.sh}")
+doc=$(realpath "${2:-$root/README.md}")
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+sed -e "s|^conf=.*|conf=$work/config|" -e "s|^data=.*|data=$work/data|" \
+    -e "s|^retained_marker=.*|retained_marker=$work/retained|" \
+    -e "s|^retained_mode=.*|retained_mode=$work/old-mode|" "$src" > "$work/menu.sh"
+cd "$work"
+failures=0
+check() {
+  if "$@"; then echo "通过 $1"; else echo "失败 $1" >&2; failures=$((failures+1)); fi
+}
+plan() {
+  local answers=$1
+  shift
+  printf '%s' "$answers" | timeout 8 script -qec "bash ./menu.sh --dry-run $*" /dev/null >output
+}
+readme_entry() {
+  local command
+  command=$(awk '/^## 安装到 VPS/{vps=1; next} vps && /releases\/latest\/download\/install.sh/{print; exit}' "$doc")
+  [[ $command == *'/releases/latest/download/install.sh'* && $command != *'--install'* && $command != *'| bash'* ]] &&
+    grep -q 'HTTPS' "$doc"
+}
+fresh_https() {
+  plan $'1\ny\nPanel.Example.test\n\n\n' &&
+    grep -q '是否.*绑定域名.*HTTPS' output && grep -q '80.*443' output &&
+    grep -q '操作 install.*回环端口 auto.*模式 live.*域名 panel.example.test' output &&
+    grep -q '安装官方 Colab CLI' output
+}
+fresh_private() {
+  plan $'1\nn\n18080\nn\n' &&
+    grep -q '操作 install.*回环端口 18080.*域名 无' output && grep -q '跳过官方 Colab CLI' output
+}
+safe_defaults() {
+  plan $'\n\n\n\n' && grep -q '是否.*绑定域名' output &&
+    grep -q '操作 install.*域名 无' output && grep -q '安装官方 Colab CLI' output
+}
+retry_inputs() {
+  plan $'1\nmaybe\n是\nbad/name\nhttps://Panel.Example.test/\n0\n8766\n错\n否\n' &&
+    grep -q '操作 install.*回环端口 8766.*域名 panel.example.test' output &&
+    grep -q '跳过官方 Colab CLI' output
+}
+preset() {
+  plan $'1\nn\n' --domain panel.example.test --port auto &&
+    ! grep -q '是否.*绑定域名' output && grep -q '跳过官方 Colab CLI' output
+}
+unattended() {
+  bash ./menu.sh --dry-run --install --without-cli --port 18080 </dev/null >output &&
+    grep -q '操作 install.*回环端口 18080.*域名 无' output && ! grep -q '请选择' output &&
+    ! bash ./menu.sh --dry-run --bind-domain 'bad/name' </dev/null >output 2>&1
+}
+existing() {
+  mkdir -p config
+  echo '星穹算力台 VPS 安装器 1' >config/managed
+  echo 18880 >config/port
+  echo live >config/mode
+  echo existing.example.test >config/domain
+  plan $'2\nbad/path\nNext.Example.test\n' &&
+    grep -q '操作 bind.*回环端口 18880.*域名 next.example.test' output &&
+    plan $'2\n\n' && grep -q '操作 bind.*域名 existing.example.test' output &&
+    plan $'\n' && grep -q '操作 status' output
+}
+check readme_entry
+check fresh_https
+check fresh_private
+check safe_defaults
+check retry_inputs
+check preset
+check unattended
+check existing
+
+# 使用原菜单、操作分派、域名绑定函数，隔离 systemd、证书服务及管理员设置。
+mkdir -p test
+{
+  sed -e 's|^conf=.*|conf=$PWD/config|' -e '/^\[\[ \$EUID == 0 \]\]/,$d' menu.sh
+  sed -n '/^access_hint() {$/,/^}$/p; /^bind_domain() {$/,/^}$/p' menu.sh
+  cat <<'MOCK'
+tmp=$PWD
+fresh_install() { echo install >>events; port=19687; tag=v9.9.9; }
+sync_panel_updates() { :; }
+install_cli() { echo cli >>events; echo 'CLI 日志的最后一行'; if [[ $scenario == broken-cli ]]; then die '测试安装中断'; fi; }
+base_tools() { :; }
+health() { return 0; }
+require_managed() { :; }
+ensure_admin() { echo admin >>events; [[ $scenario != no-admin ]]; }
+proxy_transaction() { echo "proxy $1 $domain" >>events; }
+curl() {
+  [[ $* == *"https://$domain/api/ready"* && $scenario != pending ]] || return 1
+  echo '{"ready":true}' > "$tmp/public.json"
+}
+MOCK
+  sed -n '/^case "\$action" in$/,$p' menu.sh
+} >test/dispatch.sh
+grep -q '^case "\$action" in$' test/dispatch.sh
+! grep -q 'systemctl enable' test/dispatch.sh || exit 1
+run_install() {
+  local answers=$1
+  export scenario=$2
+  : >events
+  printf '%s' "$answers" | timeout 8 script -qec 'bash ./dispatch.sh' /dev/null >output
+}
+summary_https() {
+  run_install $'1\ny\npanel.example.test\n\n\n' ok &&
+    grep -qx 'proxy add panel.example.test' events &&
+    grep -qx cli events && grep -B1 '^proxy ' events |grep -q admin &&
+    sed -n '/CLI 日志的最后一行/,$p' output |grep -q 'https://panel.example.test' &&
+    tail -n 6 output|grep -q 'colab-fleet'
+}
+summary_private() {
+  run_install $'1\n\n\n\n' ok &&
+    ! grep -q '^proxy ' events && tail -n 8 output|grep -q '127.0.0.1:19687' &&
+    tail -n 8 output|grep -q 'colab-fleet'
+}
+pending_certificate() {
+  run_install $'1\ny\npanel.example.test\n\n\n' pending &&
+    grep -q '尚未验证 HTTPS' output && ! grep -q '面板访问地址.*https' output &&
+    tail -n 8 output|grep -q '127.0.0.1:19687'
+}
+cli_interrupted() {
+  ! run_install $'1\ny\npanel.example.test\n\n\n' broken-cli &&
+    grep -qx 'proxy add panel.example.test' events &&
+    tail -n 6 output |grep -q 'https://panel.example.test' &&
+    tail -n 6 output |grep -q '菜单.*5'
+}
+admin_required() {
+  ! run_install $'1\ny\npanel.example.test\n\n\n' no-admin &&
+    grep -qx admin events && ! grep -q '^proxy ' events && grep -q '公网入口尚未启用' output
+}
+cd test
+check summary_https
+check summary_private
+check pending_certificate
+check cli_interrupted
+check admin_required
+(( failures == 0 ))

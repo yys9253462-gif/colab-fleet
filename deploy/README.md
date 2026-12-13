@@ -2,6 +2,10 @@
 
 全新安装的命令见[项目首页](../README.md)。下文适用于已经运行安装器，或需要配置域名、升级和排错的用户。
 
+SSH 终端运行首页的一行命令即可进入中文菜单。选 **1** 安装，绑定提示选 `y` 后填域名，或直接回车使用 SSH 转发。已经安装的服务器运行 `sudo colab-fleet`，选 **2** 可单独配置域名和 HTTPS。root 用户省略 `sudo`。
+
+自动化部署和 Windows 启动器使用 `--install` 跳过菜单，可传 `--domain panel.example.com` 指定域名。首次开放公网前仍须完成管理员口令初始化。
+
 ## 访问面板
 
 VPS 安装器和单机 Compose 默认都只在服务器的回环地址提供面板。使用安装器时，在服务器运行 `sudo colab-fleet --status` 查看端口。使用 Compose 时，在源码根目录运行 `docker compose -f deploy/docker-compose.yml port colab-nexus-v2 8765` 查看宿主机端口。

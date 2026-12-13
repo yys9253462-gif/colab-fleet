@@ -14,14 +14,17 @@
 
 ## 安装到 VPS
 
-要使用 Colab 云端显卡，在启用 systemd 的 Debian 或 Ubuntu 上运行下面的命令。支持 x86-64 和 ARM64，联网首装会自动选择 GitHub 最新正式版，并安装官方 Colab CLI。Windows 用户也可以在启用了 systemd 的 WSL2 Ubuntu 终端中运行。已用 root 登录时，省略命令中的 `sudo`。
+用 SSH 登录 Debian 或 Ubuntu 服务器，复制下面这一行，回车打开**中文安装菜单**。支持已启用 systemd 的 x86-64 和 ARM64 系统。root 用户和有 sudo 权限的用户用同一条命令。
 
 ```bash
-curl -fL --retry 3 https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/install.sh -o colab-fleet-install.sh && sudo bash colab-fleet-install.sh --install
+bash -c 'set -e; f=$(mktemp /tmp/colab-fleet.XXXXXXXX); trap "rm -f -- $f" EXIT; curl -fsSL --retry 3 --proto =https --proto-redir =https https://github.com/yys9253462-gif/colab-fleet/releases/latest/download/install.sh -o "$f"; if ((EUID)); then sudo bash "$f"; else bash "$f"; fi'
 ```
 
-- 装在 **VPS** 时，在自己的电脑上执行安装器给出的 SSH 转发命令，保持终端打开，再访问提示的网址。默认端口是 8765，实际端口可用 `sudo colab-fleet --status` 查看。
-- 装在 **WSL2** 时，在同一台 Windows 电脑打开 `http://localhost:8765`。若安装器分配了其他端口，使用它显示的网址。
+1. 首次安装选 **1**，自动获取最新正式版。使用 Google 云卡时，端口和官方 Colab CLI 选项直接回车即可。
+2. **有域名**时，先把域名解析到这台服务器，放行 TCP 80 和 443。在绑定提示输入 `y`，填写域名，按提示设置初始管理员口令。安装器会配置反向代理、申请 HTTPS 证书并检查访问地址。
+3. **没有域名**时，直接回车跳过。在自己的电脑上执行安装器给出的 SSH 转发命令，保持终端打开，再访问提示的网址。
+
+**已装好面板？** 在服务器运行 `colab-fleet`（普通用户用 `sudo colab-fleet`），选 **2** 即可绑定或更换域名，无需重装。选 **3** 查看状态。Windows 用户也可在启用 systemd 的 WSL2 Ubuntu 里安装，使用本机浏览器打开安装器显示的回环地址。
 
 ## 使用 Docker Compose 安装
 

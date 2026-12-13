@@ -15,6 +15,7 @@ site=/etc/caddy/colab-nexus-v2.caddy
 include="import $site"
 marker="星穹算力台 VPS 安装器 1"
 action=menu repo='' tag='' port='' mode='' domain='' with_cli='' offline='' dry=0
+interactive=0 https_verified=0
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
@@ -29,7 +30,9 @@ die() { printf '安装器：%s\n' "$*" >&2; exit 1; }
 help_text() {
   cat <<'HELP'
 星穹算力台 VPS 安装菜单（Debian / Ubuntu，systemd，x86_64 或 ARM64）
-  bash install.sh
+  bash install.sh                 打开交互菜单，安装时可同时绑定域名、申请 HTTPS 证书
+  colab-fleet                     已安装后重新打开菜单
+  以下为自动化参数，不显示选择菜单。
   bash install.sh --install [--repo 所有者/仓库] [--tag v版本] [--port 8765]
                   [--without-cli] [--domain panel.example.com]
   bash install.sh --upgrade [--tag v版本]
@@ -70,6 +73,42 @@ saved() { if [[ -f $conf/"$1" ]]; then cat "$conf/$1"; fi; }
 save() { printf '%s\n' "$2" > "$conf/$1.new"; mv -fT "$conf/$1.new" "$conf/$1"; }
 ask() { local answer; printf '%s [%s]：' "$1" "$2" >&2; IFS= read -r answer || die '已取消输入'; printf '%s\n' "${answer:-$2}"; }
 
+ask_yes_no() {
+  local answer
+  while :; do
+    answer=$(ask "$1（y/n）" "$2") || return 1
+    case ${answer,,} in
+      y|yes|是|1) echo y; return;;
+      n|no|否|0) echo n; return;;
+      *) echo '请输入 y（是）或 n（否），直接回车使用括号中的默认值。' >&2;;
+    esac
+  done
+}
+valid_domain() {
+  [[ ${#1} -le 253 && $1 =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
+}
+valid_port() { [[ $1 == auto || ( $1 =~ ^[1-9][0-9]{0,4}$ && $1 -ge 1024 && $1 -le 65535 ) ]]; }
+ask_domain() {
+  local value
+  echo '请先将域名解析到本机。若有 AAAA 记录，也要指向本机。请在防火墙和安全组放行 TCP 80、443。' >&2
+  while :; do
+    value=$(ask '面板域名（例如 panel.example.com，输入 0 取消）' "$1") || return 1
+    [[ $value != 0 ]] || return 0
+    value=${value,,}
+    value=${value#https://}; value=${value#http://}; value=${value%/}
+    if valid_domain "$value"; then printf '%s\n' "$value"; return; fi
+    echo '域名格式有误，请输入完整域名，不要带端口或路径。' >&2
+  done
+}
+ask_port() {
+  local value
+  while :; do
+    value=$(ask '面板本地端口，直接回车自动选择' auto) || return 1
+    if valid_port "$value"; then printf '%s\n' "$value"; return; fi
+    echo '请输入 auto 或 1024 至 65535 之间的端口。' >&2
+  done
+}
+
 retained_marker=/var/lib/colab-nexus-v2-retained
 retained_mode=/var/lib/colab-nexus-v2-retained-mode
 retained=0
@@ -77,26 +116,49 @@ if ! managed && [[ -d $data && -f $retained_marker && $(cat "$retained_marker") 
 
 if [[ $action == menu ]]; then
   [[ -t 0 ]] || die '交互菜单需要终端。请先下载脚本再执行，自动安装可传 --install'
+  interactive=1
   cat <<'MENU'
-星穹算力台
-  1  安装服务            2  绑定或更换域名，申请 HTTPS
-  3  查看状态            4  升级程序
-  5  安装官方 Colab CLI  6  卸载程序并保留数据
+星穹算力台 · VPS 安装与管理
+  1  安装面板（可同时绑定域名，自动申请 HTTPS 证书）
+  2  绑定或更换域名，申请 HTTPS 证书
+  3  查看状态和访问地址
+  4  升级到最新正式版
+  5  安装或修复官方 Colab CLI
+  6  卸载程序并保留数据
   0  退出
 MENU
-  choice=$(ask '请选择' "$(if managed; then echo 3; else echo 1; fi)")
+  if managed; then
+    current_domain=$(saved domain)
+    say "面板已安装，当前域名为 ${current_domain:-未绑定}。绑定域名请选择 2，无需重装。"
+    default_choice=3
+  else
+    say '首次使用请选 1。没有域名也可以安装，稍后可在菜单中绑定。'
+    default_choice=1
+  fi
+  while :; do
+    choice=$(ask '请选择' "$default_choice")
+    [[ $choice =~ ^[0-6]$ ]] && break
+    say '请输入 0 至 6 之间的菜单编号。'
+  done
   case "$choice" in
     1) action=install
        if ! managed; then
          if (( ! retained )); then say '本次首装使用真实模式。接入 Google 账号或自有主机后即可使用显卡。'; fi
-         domain=${domain:-$(ask '访问域名，直接回车使用 SSH 本地转发' '')}
-         port=${port:-$(ask '本地监听端口，auto 自动避开占用' auto)}
+         if [[ -z $domain ]]; then
+           answer=$(ask_yes_no '是否现在绑定域名并自动申请 HTTPS 证书？' n)
+           if [[ $answer == y ]]; then domain=$(ask_domain ''); fi
+         fi
+         if [[ -z $domain ]]; then say '本次不开放公网访问。安装结束后会显示 SSH 转发方法。'; fi
+         if [[ -z $port ]]; then port=$(ask_port); fi
          if [[ -z $with_cli && -z $offline && $retained == 0 ]]; then
-           answer=$(ask '接入 Google 账号需要官方 Colab CLI，是否一起安装？仅使用自有主机可选 n（y/n）' y)
-           case ${answer,,} in y|yes) with_cli=1;; n|no) with_cli=0;; *) die '请输入 y 或 n，然后重新运行安装菜单';; esac
+           answer=$(ask_yes_no '是否一起安装官方 Colab CLI？使用 Google 云卡请选 y' y)
+           if [[ $answer == y ]]; then with_cli=1; else with_cli=0; fi
          fi
        fi;;
-    2) action=bind; domain=${domain:-$(ask '访问域名' "$(saved domain)")};;
+    2) action=bind
+       managed || die '尚未安装面板，请重新打开菜单选择 1，安装时即可绑定域名。'
+       if [[ -z $domain ]]; then domain=$(ask_domain "$(saved domain)"); fi
+       [[ -n $domain ]] || { say '已取消绑定，原设置不变。'; exit 0; };;
     3) action=status;; 4) action=upgrade;; 5) action=install-cli;;
     6) [[ $(ask '确认卸载程序并保留数据？输入 yes' no) == yes ]] || exit 0; action=remove;;
     0) exit 0;; *) die '请选择 0 至 6';;
@@ -122,7 +184,7 @@ fi
 mode=${mode:-${saved_mode:-live}}
 repo=${repo:-yys9253462-gif/colab-fleet}
 port=${port:-auto}
-[[ $port == auto || ( $port =~ ^[1-9][0-9]{0,4}$ && $port -ge 1024 && $port -le 65535 ) ]] || die '端口应为 auto 或 1024 至 65535'
+valid_port "$port" || die '端口应为 auto 或 1024 至 65535'
 [[ $mode == live || $mode == simulation ]] || die '请移除 --mode 参数。全新安装使用真实模式（live）。'
 if [[ $action == install && $mode == simulation && $retained == 0 ]] && ! managed; then
   die '全新安装使用真实模式（live）。请移除 --mode simulation 后重新安装。'
@@ -137,7 +199,7 @@ valid_tag() { [[ $1 =~ ^[vV]?[0-9][A-Za-z0-9.+_-]{0,79}$ ]]; }
 [[ -z $offline || ( -d $offline && -n $tag ) ]] || die '离线安装需要可读发行目录和 --tag'
 if [[ -n $domain || $action == bind ]]; then
   domain=${domain,,}
-  [[ ${#domain} -le 253 && $domain =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die '请输入完整公网域名，例如 panel.example.com'
+  valid_domain "$domain" || die '请输入完整公网域名，例如 panel.example.com'
 fi
 if [[ $action == install || $action == upgrade ]]; then [[ -n $repo ]] || die '请通过 --repo 所有者/仓库名指定发行来源'; fi
 if ((dry)); then
@@ -903,10 +965,11 @@ bind_domain() {
   health '' || die '本地应用尚未就绪，暂时不能绑定域名'
   ensure_admin || { access_hint; die '公网入口尚未启用'; }
   proxy_transaction add
-  if [[ -f $conf/nginx-site ]]; then return; fi
+  if [[ -f $conf/nginx-site ]]; then https_verified=1; return; fi
   if curl --noproxy '*' -fsS --resolve "$domain:443:127.0.0.1" --retry 3 --retry-all-errors --max-time 5 \
       "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
       python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json"; then
+    https_verified=1
     say "HTTPS 证书和反代已通过本机 TLS 校验：https://$domain"
   else
     say "Caddy 仍在尝试签发，尚未验证 HTTPS。请核对 $domain 的 A/AAAA、云安全组入站 TCP 80/443 及 sudo journalctl -u caddy，然后运行 sudo colab-fleet --bind-domain $domain 复核。"
@@ -973,7 +1036,9 @@ fresh_install() {
   for attempt in 1 2 3; do
     save port "$port"; write_unit
     if systemctl enable --now "$service" && wait_health "$tag" first; then
-      say "星穹算力台 $tag 已安装。下次可运行 sudo colab-fleet 打开菜单。"; access_hint; return
+      say "星穹算力台 $tag 已安装。下次可运行 sudo colab-fleet 打开菜单。"
+      if ((!interactive)); then access_hint; fi
+      return
     fi
     systemctl stop "$service" || die "无法停止本次启动的服务，请检查 systemctl status $service 后重试。"
     if ((attempt == 3)); then break; fi
@@ -1214,14 +1279,46 @@ remove_install() {
   say "服务已卸载。原数据保留在 $data，同机重装会重新使用。"
 }
 case "$action" in
-  install) fresh_install; sync_panel_updates
-           if [[ -n $domain ]]; then bind_domain; fi
-           if ((with_cli)); then
-             say '面板已可用。官方 CLI 可独立重试：sudo colab-fleet --install-cli'
-             install_cli
-           elif [[ $mode == live && ! -x $app/cli/bin/colab ]]; then
-             say '使用自有主机可直接进入「显卡池」。要添加 Google 账号，请先联网运行 sudo colab-fleet --install-cli。'
-           fi;;
+  install)
+    fresh_install
+    sync_panel_updates
+    if [[ -n $domain ]]; then
+      if ((interactive)); then
+        say "正在为 $domain 配置 HTTPS。若未能签发，检查 DNS 和 TCP 80、443 后，在 colab-fleet 菜单选 2 重试。"
+        if ((with_cli)); then say '如绑定中断，可在菜单选 5 单独安装官方 CLI。'; fi
+      fi
+      bind_domain
+    fi
+    cli_result=0
+    if ((with_cli)); then
+      say '面板已可用。官方 CLI 可独立重试：sudo colab-fleet --install-cli'
+      if ((interactive)); then
+        # 让 CLI 独立失败后仍能显示面板地址，同时保留其内部的 errexit 和最终退出码。
+        set +e
+        (set -e; install_cli)
+        cli_result=$?
+        set -e
+      else
+        install_cli
+      fi
+    elif [[ $mode == live && ! -x $app/cli/bin/colab ]]; then
+      say '使用自有主机可直接进入「显卡池」。要添加 Google 账号，请先联网运行 sudo colab-fleet --install-cli。'
+    fi
+    if ((interactive)); then
+      say ''
+      say '星穹算力台 · 面板已安装'
+      if ((https_verified)); then
+        say "面板访问地址：https://$domain"
+      else
+        if [[ -n $domain ]]; then say "域名 $domain 尚未验证 HTTPS，暂时请用 SSH 转发。"; fi
+        access_hint
+      fi
+      say '管理菜单：colab-fleet（普通用户运行 sudo colab-fleet）。选 2 绑定域名，选 3 查看状态。'
+      if ((cli_result)); then
+        say '官方 CLI 未安装完成，面板仍可访问。恢复网络后请在菜单选 5 重试。'
+        exit "$cli_result"
+      fi
+    fi;;
   bind) bind_domain;; upgrade) upgrade; sync_panel_updates;; install-cli) base_tools; install_cli;; remove) remove_install;;
   enable-panel-updates) enable_panel_updates; say '面板更新服务已启用。';;
   process-panel-update) process_panel_update;;
@@ -1233,6 +1330,9 @@ case "$action" in
   reload-certificate) reload_certificate;;
   status) require_managed; say "版本 $(saved tag)，回环端口 $port，初装模式 $mode，域名 $(saved domain)"
           systemctl is-active "$service" && health "$(saved tag)" || service_not_ready; say '本地服务就绪。'
+          if ((interactive)); then
+            if [[ -n $(saved domain) ]]; then say "已配置域名：https://$(saved domain)"; else access_hint; fi
+          fi
           if [[ -f $conf/nginx-site ]] && ! nginx_certificate_loaded "$(saved domain)"; then
             say '在线证书与磁盘证书未通过核对。可运行 sudo colab-fleet --reload-certificate 诊断并加载新证。'
           fi;;
