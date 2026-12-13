@@ -40,7 +40,7 @@ func TestIPCertificateConsentAndIdentity(t *testing.T) {
 	if selected.Method != "auto" || selected.Webroot != "" {
 		t.Fatal("旧命令应自动选取空闲端口")
 	}
-	for _, mode := range []string{"auto", "http", "alpn", "webroot"} {
+	for _, mode := range []string{"auto", "http", "alpn", "reuse", "webroot"} {
 		flags := append(args, "--agree-tos", "--validation", mode)
 		if mode == "webroot" {
 			flags = append(flags, "--webroot", dir)
@@ -54,7 +54,7 @@ func TestIPCertificateConsentAndIdentity(t *testing.T) {
 	}
 	for _, extra := range [][]string{{"--validation", "invalid"}, {"--validation", "webroot"}, {"--validation", "webroot", "--webroot", "relative"}, {"--webroot", dir}} {
 		flags := append(append(args, "--agree-tos"), extra...)
-		if err := runIPCertificate(flags, &output, issue); err == nil || calls != 5 {
+		if err := runIPCertificate(flags, &output, issue); err == nil || calls != 6 {
 			t.Fatal("不应使用无效参数提交订单")
 		}
 	}

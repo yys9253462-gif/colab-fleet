@@ -49,7 +49,7 @@ help_text() {
   bash install.sh --upgrade [--tag v版本]
   bash install.sh --bind-domain panel.example.com
   bash install.sh --ip-certificate --agree-tos  确认同意 Let's Encrypt 条款并为已有 IP 入口启用自动签发
-    [--ip-validation auto|http|alpn|webroot] [--ip-webroot 网站根目录]
+    [--ip-validation auto|http|alpn|reuse|webroot] [--ip-webroot 网站根目录]
   bash install.sh --renew-ip-certificate       检查已启用的 IP 证书，仅需续期时申请
   bash install.sh --reload-certificate   核对其他 Nginx 站点配置，并加载已签发的面板证书
   bash install.sh --install-cli | --status | --remove
@@ -150,10 +150,10 @@ ip_webroot_allowed() {
 }
 validate_ip_method() {
   case $ip_validation in
-    auto|http|alpn) [[ -z $ip_webroot ]] || die '仅网站目录验证可以指定 --ip-webroot。';;
+    auto|http|alpn|reuse) [[ -z $ip_webroot ]] || die '仅网站目录验证可以指定 --ip-webroot。';;
     webroot)
       ip_webroot_allowed "$ip_webroot" || die '请提供网站根目录的绝对路径，不能使用系统目录、临时目录或路径跳转。';;
-    *) die '验证方式仅支持 auto、http、alpn、webroot。';;
+    *) die '验证方式仅支持 auto、http、alpn、reuse、webroot。';;
   esac
 }
 read_ip_validation() {
@@ -170,7 +170,8 @@ read_ip_validation() {
 }
 ip_method_hint() {
   case $ip_validation in
-    auto) say '验证方式：自动。优先使用 TCP 80，无法监听时改用 TCP 443。';;
+    auto) say '验证方式：自动。优先使用 TCP 80，其次 443，均被占用时自动识别并复用已有网站。';;
+    reuse) say '验证方式：自动复用公网 TCP 80 的已有网站，无需填写目录。';;
     http) say '验证方式：HTTP-01，公网 TCP 80 需要空闲且放行。';;
     alpn) say '验证方式：TLS-ALPN-01，公网 TCP 443 需要空闲且直达本机。';;
     webroot) say "验证方式：网站目录 $ip_webroot，复用公网 TCP 80 的现有网站。";;
@@ -191,11 +192,11 @@ show_ip_ports() {
 ask_ip_method() {
   local choice default path
   read_ip_validation
-  case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; esac
+  case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; reuse) default=5;; esac
   show_ip_ports
-  say '  [1] 自动选择空闲端口（先 80 后 443）'
+  say '  [1] 自动（先 80，再 443，都占用时自动复用网站，无需填目录）'
   say '  [2] 只用 80（HTTP-01）    [3] 只用 443（TLS-ALPN-01）'
-  say '  [4] 复用已有网站目录（80、443 都被占用时）'
+  say '  [4] 手动指定网站目录      [5] 只自动复用网站（不监听端口）'
   say '  [0] 取消，原设置不变'
   while :; do
     choice=$(ask '选择验证方式，后续续期也会使用' "$default")
@@ -203,6 +204,7 @@ ask_ip_method() {
       1) ip_validation=auto ip_webroot=''; break;;
       2) ip_validation=http ip_webroot=''; break;;
       3) ip_validation=alpn ip_webroot=''; break;;
+      5) ip_validation=reuse ip_webroot=''; break;;
       4) say '请填公网 IP 默认网站在宿主机上的实际根目录，不要包含 .well-known/acme-challenge。'
          say '需要能从公网 http://该IP/.well-known/acme-challenge/ 读取该目录下的验证文件。'
          path=$(ask '网站根目录（例如 /var/www/html，输入 0 取消）' "$ip_webroot")
@@ -210,7 +212,7 @@ ask_ip_method() {
          if ip_webroot_allowed "$path"; then ip_validation=webroot ip_webroot=$path; break; fi
          say '请提供可供网站访问的绝对目录，不能使用系统或临时目录。';;
       0) say '已取消，原设置不变。'; exit 0;;
-      *) say '请输入 0 至 4 之间的选项。';;
+      *) say '请输入 0 至 5 之间的选项。';;
     esac
   done
 }
@@ -243,7 +245,7 @@ ask_ip_certificate() {
   fi
   say "  Let's Encrypt 免费 IP 证书 · 自动续期 · 无需域名"
   say '  验证优先使用 TCP 80，被占用时自动尝试 TCP 443。请放行可用的验证端口。'
-  say '  不会停止已有服务。两个端口都被占用时，选 9 可复用已有网站目录。'
+  say '  两个端口均被占用时自动识别网站或 Docker 挂载目录，用临时文件验证，不停站、不重启容器。'
   say '  公网 IP 将列入公开证书日志。订户协议见 https://letsencrypt.org/repository/'
   agree=$(ask_yes_no "同意订户协议并开启自动签发？回车同意，选 n 保留自签或原证书" y)
   if [[ $agree == y ]]; then ip_agree=1; else ip_agree=0; fi
@@ -827,9 +829,9 @@ UNIT
 }
 ip_require_support() {
   [[ -x $app/install.sh && -x $app/colab-nexus ]] &&
-    grep -q '^read_ip_validation() {' "$app/install.sh" &&
-    "$app/colab-nexus" ip-certificate --help 2>&1 | grep -F -- '-validation' >/dev/null ||
-    die '此安装尚不支持 IP 证书热更新。请先选 4 升级，再选 9。'
+    grep -Fq -- 'auto|http|alpn|reuse' "$app/install.sh" &&
+    "$app/colab-nexus" ip-certificate --help 2>&1 | grep -F -- 'reuse' >/dev/null ||
+    die '当前面板尚不支持自动复用网站。请先选 4 升级，再选 9。'
   local ext path overrides
   for ext in timer service; do
     path=$(systemctl show -p FragmentPath --value "colab-fleet-ip-renew.$ext") || die '无法检查续期服务归属。'
@@ -924,7 +926,7 @@ renew_ip_certificate() {
   say "正在为 $public_ip 申请 Let's Encrypt 正式证书，现有服务不会被停止。"
   if ! issue_ip_certificate "$tmp/issued.pem"; then
     case $ip_validation in
-      auto) say '请确认空闲的 TCP 80 或 443 已在公网放行。两个端口都被占用时，选 9 → 4 复用已有网站。';;
+      auto|reuse) say '请检查验证端口的公网入站规则。复用网站时，公网 IP 的 80 端口需能提供 /.well-known/acme-challenge/ 下的静态文件。';;
       http) say '检查 TCP 80 入站，或选 9 → 3 使用空闲的 TCP 443。';;
       alpn) say '检查 TCP 443 是否直达本机，不要经过终止 TLS 的反代。';;
       webroot) say '请确认公网 IP 的默认网站可在 80 端口直接提供 /.well-known/acme-challenge/ 中的静态文件。';;
@@ -1639,6 +1641,9 @@ upgrade() {
   fi
   if [[ -f $conf/ip-validation ]] && ! grep -q '^read_ip_validation() {' "$target_menu"; then
     die "目标版本 $tag 不支持当前证书验证方式，请先选 8 关闭公网 IP 入口再降级。"
+  fi
+  if [[ -f $conf/ip-validation ]] && grep -qx 'reuse' "$conf/ip-validation" && ! grep -Fq -- 'auto|http|alpn|reuse' "$target_menu"; then
+    die "目标版本 $tag 不支持自动复用网站。请保留当前版本，或先选 9 切换验证方式。"
   fi
   if [[ $action == process-panel-update ]] && ! grep -Fq -- '--process-panel-update' "$target_menu"; then
     die '目标版本的维护菜单不支持面板更新，请通过终端升级。'

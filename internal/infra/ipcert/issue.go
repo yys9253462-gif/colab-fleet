@@ -21,7 +21,7 @@ import (
 	"golang.org/x/crypto/acme"
 )
 
-// Options 指定公网 IP 的验证方式。Method 可为 auto、http、alpn 或 webroot。
+// Options 指定公网 IP 的验证方式。Method 可为 auto、http、alpn、reuse 或 webroot。
 // Webroot 仅在 webroot 模式下填写已有 HTTP 网站的根目录。
 type Options struct {
 	Method  string
@@ -37,9 +37,11 @@ func Issue(ctx context.Context, ip, accountDir string, signer crypto.Signer) ([]
 // 调用方负责确认已同意服务条款、保护账号目录以及原子部署证书。
 func IssueWithOptions(ctx context.Context, ip, accountDir string, signer crypto.Signer, opts Options) ([]byte, error) {
 	i := issuer{
-		opts:      opts,
-		directory: acme.LetsEncryptURL,
-		client:    &http.Client{Timeout: 30 * time.Second},
+		opts:       opts,
+		discover:   discoverLocalSite,
+		containers: discoverContainerRoots,
+		directory:  acme.LetsEncryptURL,
+		client:     &http.Client{Timeout: 30 * time.Second},
 		listen: func(ctx context.Context, addr string) (net.Listener, error) {
 			return new(net.ListenConfig).Listen(ctx, "tcp4", addr)
 		},
@@ -49,26 +51,37 @@ func IssueWithOptions(ctx context.Context, ip, accountDir string, signer crypto.
 
 // CA 和监听器只允许包内隔离测试注入，正式入口不接受任意目录地址或外部根证书。
 type issuer struct {
-	opts      Options
-	directory string
-	client    *http.Client
-	roots     *x509.CertPool
-	listen    func(context.Context, string) (net.Listener, error)
+	opts       Options
+	discover   siteDiscovery
+	containers func(context.Context, string) dockerPublication
+	site       *localSite
+	directory  string
+	client     *http.Client
+	roots      *x509.CertPool
+	listen     func(context.Context, string) (net.Listener, error)
 }
 
 // 只在下单之前选择通道。验证失败不再发起第二笔订单，也不停止现有网站。
-func (i *issuer) prepare(ctx context.Context) (net.Listener, error) {
+func (i *issuer) prepare(ctx context.Context, ip string) (net.Listener, error) {
 	if i.opts.Method == "webroot" {
 		return nil, checkWebroot(i.opts.Webroot)
 	}
 	if i.opts.Webroot != "" {
 		return nil, errors.New("网站目录只能用于 webroot 验证")
 	}
+	var ports dockerPublication
+	if i.containers != nil && (i.opts.Method == "" || i.opts.Method == "auto" || i.opts.Method == "reuse") {
+		ports = i.containers(ctx, ip)
+	}
 	switch i.opts.Method {
+	case "reuse":
+		return nil, i.reuseWebsite(ctx, ip, ports.roots)
 	case "", "auto", "http":
-		if ln, err := i.listen(ctx, ":80"); err == nil {
-			i.opts.Method = "http"
-			return ln, nil
+		if !ports.http {
+			if ln, err := i.listen(ctx, ":80"); err == nil {
+				i.opts.Method = "http"
+				return ln, nil
+			}
 		}
 		if i.opts.Method == "http" {
 			return nil, errors.New("无法监听 TCP 80，请检查端口占用及权限，或在菜单 9 选择其他验证方式")
@@ -80,14 +93,34 @@ func (i *issuer) prepare(ctx context.Context) (net.Listener, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, orderError("证书申请", err)
 	}
-	if ln, err := i.listen(ctx, ":443"); err == nil {
-		i.opts.Method = "alpn"
-		return ln, nil
+	if !ports.https {
+		if ln, err := i.listen(ctx, ":443"); err == nil {
+			i.opts.Method = "alpn"
+			return ln, nil
+		}
 	}
 	if i.opts.Method == "alpn" {
 		return nil, errors.New("无法监听 TCP 443，请检查端口占用及权限，或在菜单 9 选择其他验证方式")
 	}
-	return nil, errors.New("TCP 80 和 443 均无法监听。已有网站请在菜单 9 选择网站目录验证，或检查端口占用及权限")
+	log.Print("TCP 80 和 443 均无法独占监听，正在核对现有网站和容器的静态目录。")
+	return nil, i.reuseWebsite(ctx, ip, ports.roots)
+}
+
+func (i *issuer) reuseWebsite(ctx context.Context, ip string, roots []string) error {
+	if i.discover == nil {
+		return errors.New("未找到可自动复用的网站目录，请在菜单 9 检查验证方式")
+	}
+	site, err := i.discover(ctx, ip, roots)
+	if err != nil {
+		return err
+	}
+	if site == nil || site.root == "" {
+		return errors.New("没有可用的网站目录，请在菜单 9 检查验证方式")
+	}
+	i.site = site
+	i.opts.Method = "webroot"
+	i.opts.Webroot = site.root
+	return nil
 }
 
 func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer) ([]byte, error) {
@@ -103,7 +136,7 @@ func (i issuer) issue(ctx context.Context, ip, dir string, signer crypto.Signer)
 	if err := ctx.Err(); err != nil {
 		return nil, orderError("证书申请", err)
 	}
-	ln, err := i.prepare(ctx)
+	ln, err := i.prepare(ctx, ip)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +237,7 @@ func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Liste
 		if token, err := base64.RawURLEncoding.DecodeString(ch.Token); err != nil || len(token) < 16 {
 			return errors.New("证书机构返回的验证内容无效")
 		}
-		cleanup, err := i.present(client, ln, id.Value, ch.Token)
+		cleanup, err := i.present(ctx, client, ln, id.Value, ch.Token)
 		if err != nil {
 			return err
 		}
@@ -220,7 +253,7 @@ func (i issuer) authorize(ctx context.Context, client *acme.Client, ln net.Liste
 	return fmt.Errorf("证书机构未提供 %s 验证", kind)
 }
 
-func (i issuer) present(client *acme.Client, ln net.Listener, ip, token string) (func(), error) {
+func (i issuer) present(ctx context.Context, client *acme.Client, ln net.Listener, ip, token string) (func(), error) {
 	server := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192,
 		ErrorLog: log.New(io.Discard, "", 0),
@@ -238,7 +271,16 @@ func (i issuer) present(client *acme.Client, ln net.Listener, ip, token string) 
 			return nil, errors.New("无法生成 HTTP-01 验证响应")
 		}
 		if i.opts.Method == "webroot" {
-			return presentWebroot(i.opts.Webroot, token, proof)
+			remove, err := presentWebroot(i.opts.Webroot, token, proof)
+			if err != nil {
+				return nil, err
+			}
+			// 预检后站点或容器可能变更。确认最终挑战文件仍能从同一入口读取，再通知 CA。
+			if i.site != nil && !i.site.serves(ctx, ip, token, proof) {
+				remove()
+				return nil, errors.New("验证文件未能从原站点读回，请检查网站或容器映射后重试")
+			}
+			return remove, nil
 		}
 		path := client.HTTP01ChallengePath(token)
 		server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

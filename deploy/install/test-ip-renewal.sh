@@ -221,7 +221,7 @@ echo '通过 续期失败、证书 IP 不符或密钥不匹配时保留原有效
   mkdir "$work/site"
   printf '保留内容\n' >"$work/site/index.html"
   scenario=policy
-  for method in webroot alpn http auto; do
+  for method in webroot reuse alpn http auto; do
     ip_validation=$method ip_webroot='' busy_http=0
     if [[ $method == webroot ]]; then ip_webroot=$work/site; fi
     if [[ $method == auto ]]; then busy_http=1; fi

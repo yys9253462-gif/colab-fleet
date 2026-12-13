@@ -143,9 +143,22 @@ FAKE
     grep -q 'TCP 443 本机未发现监听' output &&
     grep -q '验证方式：自动.*80.*443' output
 )
+ip_auto_both_busy() (
+  mkdir -p "$work/busy"
+  printf '#!/bin/bash\necho LISTEN\n' >"$work/busy/ss"
+  chmod 700 "$work/busy/ss"
+  export PATH="$work/busy:/usr/bin:/bin"
+  plan $'9\ny\n\n' &&
+    grep -q 'TCP 80 已有监听' output && grep -q 'TCP 443 已有监听' output &&
+    grep -q '验证方式：自动.*自动识别.*网站' output &&
+    ! grep -q '网站根目录（例如' output &&
+    plan $'9\ny\n5\n' && grep -q '验证方式：自动复用' output &&
+    ! grep -q '网站根目录（例如' output
+)
 ip_validation_cli() {
   local cmd=(bash ./menu.sh --dry-run --ip-certificate --agree-tos)
   "${cmd[@]}" --ip-validation auto </dev/null >output && grep -q '验证方式：自动' output &&
+    "${cmd[@]}" --ip-validation reuse </dev/null >output && grep -q '验证方式：自动复用' output &&
     "${cmd[@]}" --ip-validation http </dev/null >output && grep -q '验证方式：HTTP-01' output &&
     "${cmd[@]}" --ip-validation alpn </dev/null >output && grep -q '验证方式：TLS-ALPN-01' output &&
     "${cmd[@]}" --ip-validation webroot --ip-webroot /var/www/example </dev/null >output &&
@@ -192,6 +205,7 @@ check existing_ip
 echo '8.8.8.8 8443' >config/ip-https
 check ip_validation_menu
 check ip_auto_busy_http
+check ip_auto_both_busy
 check ip_validation_cli
 check ip_validation_invalid
 check ip_validation_existing
