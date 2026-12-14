@@ -12,7 +12,8 @@ var (
 	individualShard = regexp.MustCompile(`(?i)-\d+-of-\d+\.(?:safetensors|bin|gguf)\b`)
 	compileTiming   = regexp.MustCompile(`(?i)\bcompiling\b.*\btook\s+\d`)
 	progressANSI    = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
-	startupDone     = regexp.MustCompile(`(?i)application startup complete|uvicorn running on|started server process|engine startup complete|服务端口已就绪`)
+	httpStarted     = regexp.MustCompile("(?i)application startup complete|uvicorn running on|started server process")
+	startupDone     = regexp.MustCompile(`(?i)server is listening on|llama-server.*listening|engine startup complete|服务端口已就绪`)
 	captureProgress = regexp.MustCompile(`(?i)\bcapturing (?:cuda ?)?graphs?\b|捕获\s*CUDA\s*图`)
 	compileProgress = regexp.MustCompile(`(?i)\bcompiling\b|\b(?:torch\.compile|compilation)\s*(?:progress|:)|编译引擎|引擎编译`)
 	shardProgress   = regexp.MustCompile(`(?i)\bloading\s+(?:(?:safetensors|checkpoint|model|weight|gguf|pytorch|bin)\s+)*(?:shards?|checkpoints?|weights?)\b|加载(?:权重)?分片|正在加载权重`)
@@ -27,6 +28,13 @@ var (
 )
 
 func latestStartupProgress(lines []string) *DeploymentStartupProgress {
+	hasPipeline := false
+	for _, l := range lines {
+		if strings.Contains(strings.ToLower(l), "loading pipeline components") {
+			hasPipeline = true
+			break
+		}
+	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := lines[i]
 		if len(line) > 4096 {
@@ -35,7 +43,10 @@ func latestStartupProgress(lines []string) *DeploymentStartupProgress {
 		if strings.ContainsRune(line, '\x1b') {
 			line = progressANSI.ReplaceAllString(line, "")
 		}
-		if startupDone.MatchString(line) {
+		if strings.Contains(strings.ToLower(line), "loading pipeline components") {
+			return parseStageProgress(line, "loading", "steps")
+		}
+		if startupDone.MatchString(line) || !hasPipeline && httpStarted.MatchString(line) {
 			return nil
 		}
 		if badSource.MatchString(line) || individualShard.MatchString(line) || compileTiming.MatchString(line) {

@@ -120,7 +120,7 @@ SELECT d.id, d.recipe_id, d.recipe_name, d.node_id, d.node_name, d.status,
        d.api_key_id, d.api_key_prefix, d.runtime_tuning_json, d.mode, d.created_at,
        COALESCE(d.ready_at, ''), COALESCE(k.key_encrypted, ''), COALESCE(k.key_hash, '')
 FROM recipe_deployments d
-LEFT JOIN gateway_keys k ON k.id = d.api_key_id`
+LEFT JOIN gateway_keys k ON k.id = d.api_key_id AND k.enabled=1`
 	var conds []string
 	var args []any
 	if !allModes {
@@ -348,7 +348,7 @@ SELECT d.id, d.recipe_id, d.recipe_name, d.node_id, d.node_name, d.status,
        d.api_key_id, d.api_key_prefix, d.runtime_tuning_json, d.mode, d.created_at,
        COALESCE(d.ready_at, ''), COALESCE(k.key_encrypted, ''), COALESCE(k.key_hash, '')
 FROM recipe_deployments d
-LEFT JOIN gateway_keys k ON k.id = d.api_key_id
+LEFT JOIN gateway_keys k ON k.id = d.api_key_id AND k.enabled=1
 WHERE d.id = ?`, strings.TrimSpace(depID))
 	raw, err := scanDeploymentRaw(row)
 	if err != nil {

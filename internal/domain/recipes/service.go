@@ -328,8 +328,13 @@ func (s *Service) ImportCustomRecipe(ctx context.Context, req RecipeImportReques
 	if len(req.WorkflowJSON) == 0 {
 		return RecipeOut{}, fmt.Errorf("%w: workflow_json 不能为空对象", ErrBadRequest)
 	}
-	if err := validateAudioStartCommand(req.WorkflowJSON); err != nil {
+	wf, err := validatedWorkflow(req.WorkflowJSON)
+	if err != nil {
 		return RecipeOut{}, err
+	}
+	req.WorkflowJSON = wf
+	if req.EstimatedVRAMGB < 0 || req.EstimatedVRAMGB > 512 || req.EstimatedDiskGB < 0 || req.EstimatedDiskGB > 2000 || hasDisallowedControl(strings.TrimSpace(req.DefaultGPU), false) {
+		return RecipeOut{}, fmt.Errorf("%w: 预计显存、磁盘或显卡型号非法", ErrBadRequest)
 	}
 	cat := strings.ToLower(strings.TrimSpace(req.Category))
 	if cat == "" {
@@ -606,36 +611,8 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		changed = true
 	}
 	if req.WorkflowJSON != nil {
-		if len(req.WorkflowJSON) == 0 {
-			return RecipeOut{}, fmt.Errorf("%w: workflow_json 不能为空对象", ErrBadRequest)
-		}
-		rawWF, mErr := json.Marshal(req.WorkflowJSON)
-		if mErr != nil || len(rawWF) > 256*1024 {
-			return RecipeOut{}, fmt.Errorf("%w: workflow_json 必须是合法且不超过 256 KiB 的 JSON 对象", ErrBadRequest)
-		}
-		var nextWF map[string]any
-		if uErr := json.Unmarshal(rawWF, &nextWF); uErr != nil || len(nextWF) == 0 {
-			return RecipeOut{}, fmt.Errorf("%w: workflow_json 格式非法", ErrBadRequest)
-		}
-		if rawCmd, hasCmd := nextWF["start_command"]; hasCmd && rawCmd != nil {
-			cmdStr, isStr := rawCmd.(string)
-			if !isStr {
-				return RecipeOut{}, fmt.Errorf("%w: workflow_json.start_command 必须是字符串", ErrBadRequest)
-			}
-			cleanCmd := strings.ReplaceAll(strings.ReplaceAll(cmdStr, "\r\n", "\n"), "\r", "\n")
-			if hasDisallowedControl(cleanCmd, true) {
-				return RecipeOut{}, fmt.Errorf("%w: workflow_json.start_command 包含非法控制字符", ErrBadRequest)
-			}
-			nextWF["start_command"] = cleanCmd
-		}
-		for _, pk := range []string{"port", "service_port"} {
-			if rawP, exists := nextWF[pk]; exists && rawP != nil {
-				if f, ok := toFloat(rawP); !ok || f < 1 || f > 65535 || f != float64(int(f)) {
-					return RecipeOut{}, fmt.Errorf("%w: workflow_json.%s 必须是 1~65535 的合法端口整数", ErrBadRequest, pk)
-				}
-			}
-		}
-		if err := validateAudioStartCommand(nextWF); err != nil {
+		nextWF, err := validatedWorkflow(req.WorkflowJSON)
+		if err != nil {
 			return RecipeOut{}, err
 		}
 		rec.WorkflowJSON = nextWF
@@ -749,4 +726,47 @@ INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_js
 VALUES (?, ?, ?, ?, ?, ?, '{}', ?)`, id, actor, action, resource, status, detail, core.UTCNowISO())
 		return err
 	})
+}
+
+func validatedWorkflow(wf map[string]any) (map[string]any, error) {
+	if len(wf) == 0 {
+		return nil, fmt.Errorf("%w: workflow_json 不能为空对象", ErrBadRequest)
+	}
+	rawWF, mErr := json.Marshal(wf)
+	if mErr != nil || len(rawWF) > 256*1024 {
+		return nil, fmt.Errorf("%w: workflow_json 必须是合法且不超过 256 KiB 的 JSON 对象", ErrBadRequest)
+	}
+	var nextWF map[string]any
+	if uErr := json.Unmarshal(rawWF, &nextWF); uErr != nil || len(nextWF) == 0 {
+		return nil, fmt.Errorf("%w: workflow_json 格式非法", ErrBadRequest)
+	}
+	if rawCmd, hasCmd := nextWF["start_command"]; hasCmd && rawCmd != nil {
+		cmdStr, isStr := rawCmd.(string)
+		if !isStr {
+			return nil, fmt.Errorf("%w: workflow_json.start_command 必须是字符串", ErrBadRequest)
+		}
+		cleanCmd := strings.ReplaceAll(strings.ReplaceAll(cmdStr, "\r\n", "\n"), "\r", "\n")
+		if hasDisallowedControl(cleanCmd, true) {
+			return nil, fmt.Errorf("%w: workflow_json.start_command 包含非法控制字符", ErrBadRequest)
+		}
+		nextWF["start_command"] = cleanCmd
+	}
+	if err := validatePorts(nextWF); err != nil {
+		return nil, err
+	}
+	if err := validateAudioStartCommand(nextWF); err != nil {
+		return nil, err
+	}
+	return nextWF, nil
+}
+
+func validatePorts(nextWF map[string]any) error {
+	for _, pk := range []string{"port", "service_port"} {
+		if rawP, exists := nextWF[pk]; exists && rawP != nil {
+			if f, ok := toFloat(rawP); !ok || f < 1 || f > 65535 || f != float64(int(f)) {
+				return fmt.Errorf("%w: %s 必须是 1~65535 的合法端口整数", ErrBadRequest, pk)
+			}
+		}
+	}
+	return nil
 }

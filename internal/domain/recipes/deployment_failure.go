@@ -59,6 +59,7 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 		// 已响应但模型身份不一致，不能用另一个服务的日志推断失败原因。
 		return "模型不匹配，端口返回的模型与部署目标不一致。"
 	}
+	fallback := "进程已退出，探针未捕获可确认的具体错误。"
 	for i := len(p.Logs) - 1; i >= 0; i-- {
 		line := p.Logs[i]
 		if strings.HasPrefix(line, "[自检警告]") || strings.HasPrefix(line, "[自检提示]") ||
@@ -80,13 +81,17 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 			}
 			return summary + "请核对分词器文件、格式和依赖版本。"
 		}
-		for _, rule := range probeFailureRules {
+		for idx, rule := range probeFailureRules {
 			if rule.pattern.MatchString(line) {
+				if idx == len(probeFailureRules)-1 {
+					fallback = rule.reason
+					continue
+				}
 				return rule.reason
 			}
 		}
 	}
-	return "进程已退出，探针未捕获可确认的具体错误。"
+	return fallback
 }
 
 // 远端探针把关键报错放在分隔行之前。优先保留这些报错，其余位置留给末尾输出。

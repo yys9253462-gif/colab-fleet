@@ -180,6 +180,9 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 		}
 		cfg.ThinkingMode = ""
 	}
+	if cfg.TopP != nil && !(*cfg.TopP >= 0 && *cfg.TopP <= 1) || cfg.TopK != nil && *cfg.TopK < -1 || cfg.PresencePenalty != nil && !(*cfg.PresencePenalty >= -2 && *cfg.PresencePenalty <= 2) || cfg.MaxTokens != nil && *cfg.MaxTokens < 1 || cfg.GuidanceScale != nil && !(*cfg.GuidanceScale >= 0 && *cfg.GuidanceScale <= 30) {
+		return fmt.Errorf("%w: 请检查 top_p（0~1）、top_k（至少 -1）、presence_penalty（-2~2）、max_tokens（正整数）和 guidance_scale（0~30）", ErrBadRequest)
+	}
 	if cfg.Temperature != nil && (*cfg.Temperature < 0 || *cfg.Temperature > 2.0) {
 		return fmt.Errorf("%w: temperature 必须在 0~2 之间", ErrBadRequest)
 	}

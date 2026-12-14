@@ -211,6 +211,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	for k, v := range dep.Params {
 		mergedParams[k] = v
 	}
+	if err := validatePorts(req.Params); err != nil {
+		return DeploymentReconfigureResponse{}, err
+	}
 	engineChanged := false
 	for k, v := range req.Params {
 		if v == nil {

@@ -51,6 +51,12 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		return currentDeploymentStatus(dep, port, nowTime, false), nil
 	}
 
+	probeEpoch := s.nodeEpoch(dep.NodeID)
+	ticket, ticketErr := s.issueGPUProbe(ctx, dep.NodeID)
+	activeBefore, snapshotErr := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
+	if ticketErr != nil {
+		snapshotErr = ticketErr
+	}
 	if dep.Mode == string(core.ModeSimulation) {
 		total := 24.0
 		used := 0.0
@@ -70,7 +76,13 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		pct := roundTo(minFloat(100.0, maxFloat(0.0, (used/total)*100.0)), 1)
 		util, temp := 24.0, 38.0
 		// 演练模式探活同样安全回写 pool_nodes 显存与利用率，并在首次就绪时原子持久化 ready_at（二次探活绝不覆写）。
-		s.writeBackNodeGPU(ctx, dep.NodeID, &used, &total, &util)
+		if snapshotErr != nil || !s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, activeBefore, ticket, &used, &total, &util, &temp) {
+			latest, err := s.getDeploymentOut(ctx, depID, "", nil)
+			if err != nil {
+				return DeploymentLiveStatusResponse{}, err
+			}
+			return currentDeploymentStatus(latest, port, s.nowUTC(), false), nil
+		}
 		if readyAt == "" {
 			if pReadyAt, pErr := s.persistReadyAtIfEmpty(ctx, dep.ID, now); pErr == nil && pReadyAt != "" {
 				readyAt = pReadyAt
@@ -115,11 +127,11 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		}, nil
 	}
 
-	probeEpoch := s.nodeEpoch(dep.NodeID)
-	activeBefore, snapshotErr := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
 	t0 := time.Now()
 	stdout, _, exitCode, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, probeScript, 20*time.Second)
 	latMS := int(time.Since(t0).Milliseconds())
+	nowTime = s.nowUTC()
+	now = nowTime.Format(time.RFC3339)
 	if execErr != nil || exitCode != 0 {
 		return DeploymentLiveStatusResponse{
 			DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
@@ -132,7 +144,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 
 	parsed := ParseLiveProbeOutput(stdout)
 	// 暂时探活超时的在线模型不能重放启动期旧进度。
-	if dep.Status == "running" || dep.Status == "deployed" {
+	if readyAt != "" || dep.Status == "running" || dep.Status == "deployed" {
 		parsed.StartupProgress = nil
 	}
 	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, strings.EqualFold(dep.EngineType, "custom"))
@@ -204,7 +216,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		if snapshotErr != nil {
 			slog.Warn("获取部署集合失败，已跳过本次显卡遥测", "deployment_id", dep.ID)
 		}
-		if snapshotErr != nil || !s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, expectedActiveAfter, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent) {
+		if snapshotErr != nil || !s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, expectedActiveAfter, ticket, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent, parsed.GPUTemperatureC) {
 			parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.VRAMPercent = nil, nil, nil
 			parsed.GPUUtilPercent, parsed.GPUTemperatureC = nil, nil
 		} else if parsed.GPUTemperatureC != nil && s.OnNodeTelemetry != nil {
@@ -364,13 +376,21 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 	// 探针总是先输出 HTTP/ALIVE/MODELS 再输出日志段，因此这三类标记只采信日志段开始之前、且只取第一次出现。
 	logStarted := false
 
-	for _, rawLine := range strings.Split(normalized, "\n") {
+	lines := strings.Split(normalized, "\n")
+	lastEnd := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) == "__NEXUS_LOG_END__" {
+			lastEnd = i
+			break
+		}
+	}
+	for idx, rawLine := range lines {
 		line := strings.TrimSpace(rawLine)
 		if logStarted && !inLog && (strings.HasPrefix(line, "__NEXUS_HTTP__:") || strings.HasPrefix(line, "__NEXUS_ALIVE__:") || strings.HasPrefix(line, "__NEXUS_SERVED_MODELS__:") || line == "__NEXUS_LOG_START__") {
 			continue
 		}
 		switch {
-		case line == "__NEXUS_LOG_END__":
+		case line == "__NEXUS_LOG_END__" && idx == lastEnd:
 			inLog = false
 		case inLog:
 			if line != "" {
@@ -395,6 +415,7 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 			out.InferenceSpeed = parseInferenceSpeed(strings.TrimPrefix(line, "__NEXUS_SPEED__:"))
 		case line == "__NEXUS_LOG_START__":
 			inLog, logStarted = true, true
+			clearGPU(&out)
 		case strings.HasPrefix(line, "__NEXUS_GPU__:"):
 			parseGPUMetricsLine(strings.TrimPrefix(line, "__NEXUS_GPU__:"), &out)
 		}
@@ -407,7 +428,12 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 	return out
 }
 
+func clearGPU(out *LiveProbeParsed) {
+	out.VRAMTotalGB, out.VRAMUsedGB, out.VRAMPercent, out.GPUUtilPercent, out.GPUTemperatureC = nil, nil, nil, nil, nil
+}
+
 func parseGPUMetricsLine(csvLine string, out *LiveProbeParsed) {
+	clearGPU(out)
 	parts := strings.Split(csvLine, ",")
 	if len(parts) < 2 {
 		return
@@ -535,7 +561,7 @@ func derefString(p *string) string {
 
 // writeBackNodeGPUGuarded 在节点操作锁、本机操作代际号及活跃部署集合指纹三重守卫下回写显卡遥测，
 // 防止长达 20 秒的无锁探针在节点重置/停服/替换后迟到覆盖纯净卡的显存导致“假满载变砖”。
-func (s *Service) writeBackNodeGPUGuarded(ctx context.Context, dep RecipeDeploymentOut, expectedEpoch uint64, expectedActiveIDs []string, usedGB, totalGB, utilPct *float64) bool {
+func (s *Service) writeBackNodeGPUGuarded(ctx context.Context, dep RecipeDeploymentOut, expectedEpoch uint64, expectedActiveIDs []string, ticket gpuProbeTicket, usedGB, totalGB, utilPct, temp *float64) bool {
 	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
 		return false
 	}
@@ -563,26 +589,39 @@ func (s *Service) writeBackNodeGPUGuarded(ctx context.Context, dep RecipeDeploym
 			args = append(args, id)
 		}
 	}
-	if usedGB == nil && totalGB == nil && utilPct == nil {
-		// 只有温度时不更新时间戳，也必须验证同卡会话仍一致。
-		var one int
-		return s.store.Reader().QueryRowContext(ctx, "SELECT 1 FROM pool_nodes "+where, args...).Scan(&one) == nil
-	}
-	return s.updateNodeGPU(ctx, usedGB, totalGB, utilPct, where, args...)
+	return s.updateNodeGPU(ctx, ticket, usedGB, totalGB, utilPct, temp, where, args...)
 }
 
 const nodeGPUWhere = "WHERE id = ? AND status IN ('running', 'warm')"
 
-func (s *Service) writeBackNodeGPU(ctx context.Context, nodeID string, usedGB, totalGB, utilPct *float64) {
-	s.updateNodeGPU(ctx, usedGB, totalGB, utilPct, nodeGPUWhere, nodeID)
+// 采样开始时从主库获取单调序号，避免依赖控制面时钟同步。复用节点编号时校验创建时间。
+type gpuProbeTicket struct {
+	seq     int64
+	created string
 }
 
-func (s *Service) updateNodeGPU(ctx context.Context, usedGB, totalGB, utilPct *float64, where string, keys ...any) bool {
-	args := append([]any{usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO()}, keys...)
+func (s *Service) issueGPUProbe(ctx context.Context, nodeID string) (gpuProbeTicket, error) {
+	var ticket gpuProbeTicket
+	err := db.RunWithRetry(ctx, 3, func() error {
+		return s.store.SQL.QueryRowContext(ctx, "UPDATE pool_nodes SET gpu_revision=gpu_revision+1 "+nodeGPUWhere+" RETURNING gpu_revision,created_at", nodeID).Scan(&ticket.seq, &ticket.created)
+	})
+	return ticket, err
+}
+func (s *Service) writeBackNodeGPU(ctx context.Context, nodeID string, usedGB, totalGB, utilPct *float64) {
+	if ticket, err := s.issueGPUProbe(ctx, nodeID); err == nil {
+		s.updateNodeGPU(ctx, ticket, usedGB, totalGB, utilPct, nil, nodeGPUWhere, nodeID)
+	}
+}
+
+func (s *Service) updateNodeGPU(ctx context.Context, ticket gpuProbeTicket, usedGB, totalGB, utilPct, temp *float64, where string, keys ...any) bool {
+	where += " AND created_at=? AND gpu_sample_revision<? AND gpu_revision>=?"
+	args := append([]any{ticket.seq, temp, usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO()}, keys...)
+	args = append(args, ticket.created, ticket.seq, ticket.seq)
 	var updated int64
 	err := db.RunWithRetry(ctx, 3, func() error {
 		result, err := s.store.SQL.ExecContext(ctx, `
 UPDATE pool_nodes SET
+ gpu_sample_revision=?,gpu_temperature_c=COALESCE(?,gpu_temperature_c),
 	vram_used_gb = COALESCE(?, vram_used_gb),
 	vram_total_gb = COALESCE(?, vram_total_gb),
 	gpu_util_percent = COALESCE(?, gpu_util_percent),

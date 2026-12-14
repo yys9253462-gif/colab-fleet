@@ -126,24 +126,29 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 	if err := s.stopReplacedAfterFailedDeploy(ctx, deps); err != nil {
 		return NodeResetResponse{}, err
 	}
-	if out.VRAMUsedGB != nil {
-		err = db.RunWithRetry(ctx, 5, func() error {
-			res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = ?, vram_used_observed = TRUE, updated_at = ? WHERE id = ? AND mode = ?`, *out.VRAMUsedGB, core.UTCNowISO(), cleanID, mode)
-			if e != nil {
-				return e
-			}
-			n, e := res.RowsAffected()
-			if e != nil {
-				return e
-			}
-			if n != 1 {
-				return ErrNotFound
-			}
-			return nil
-		})
-		if err != nil {
-			return NodeResetResponse{}, fmt.Errorf("节点已重置，显存回写失败，请刷新显卡信息：%w", err)
+	var resetUsed any = out.VRAMUsedGB
+	if mode == string(core.ModeSimulation) {
+		resetUsed = 0
+	}
+	err = db.RunWithRetry(ctx, 5, func() error {
+		res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = COALESCE(?,vram_used_gb), vram_used_observed = ?,
+                    gpu_util_percent=0,gpu_util_observed=FALSE,gpu_temperature_c=NULL,
+                    gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
+                    updated_at = ? WHERE id = ? AND mode = ?`, resetUsed, out.VRAMUsedGB != nil, core.UTCNowISO(), cleanID, mode)
+		if e != nil {
+			return e
 		}
+		n, e := res.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if n != 1 {
+			return ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return NodeResetResponse{}, fmt.Errorf("节点已重置，显存回写失败，请刷新显卡信息：%w", err)
 	}
 	if s.onNodeReset != nil {
 		s.onNodeReset(cleanID)

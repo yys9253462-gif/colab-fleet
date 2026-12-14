@@ -56,7 +56,7 @@ func adaptT4Precision(gpuType string, rec RecipeOut, params map[string]any, forc
 	if isNativeFP8Repo(resolveModelName(rec, params)) && !force {
 		return "", fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为入门 T4（16GB，Turing sm_75），硬件不支持原生 FP8 模型「%s」；建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡", ErrBadRequest, rec.Name)
 	}
-	if strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "quantization", ""), "fp8") {
+	if strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant), "fp8") {
 		params["quantization"] = "bitsandbytes"
 		return fmt.Sprintf("[%s] 显卡兼容自动适配：T4 不支持 FP8，已降级为 bitsandbytes 4-bit 量化 + float16", core.UTCNowISO()), nil
 	}
@@ -114,31 +114,18 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	mode := s.currentMode(ctx)
 	mergedParams := mergeRecipeParams(rec, req.Params)
 	protocol, scopes := resolveProtocolAndScopes(rec)
+	if err := validatePorts(mergedParams); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
 	port := extractPort(mergedParams, rec.WorkflowJSON, defaultPortForProtocol(protocol))
 	mergedParams["port"] = port
 
-	plan, err := s.selectTargetNodePlan(ctx, rec, mergedParams, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port)
-	if err != nil {
-		return RecipeDeploymentOut{}, err
-	}
-	node := plan.node
-
-	ctx, release, err := s.lockNodeOperation(ctx, mode, node.ID)
+	ctx, release, plan, err := s.reserveDeploymentNode(ctx, req, rec, mergedParams, mode, port)
 	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
 	defer release()
-	// 节点加锁后基于原始参数重新执行架构兼容适配、动态显存预检与端口冲突复核，避免锁等待期间并发改变节点状态
-	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, node.ID)
-	if err != nil {
-		return RecipeDeploymentOut{}, err
-	}
-	defer unguard()
-	plan, err = s.selectTargetNodePlan(ctx, rec, mergedParams, &node.ID, mode, req.ForceOverride, req.ReplaceExisting, 0, port)
-	if err != nil {
-		return RecipeDeploymentOut{}, err
-	}
-	node = plan.node
+	node := plan.node
 	mergedParams = plan.params
 	requiredVRAMGB := plan.requiredVRAMGB
 	if !rec.Builtin {
@@ -474,4 +461,40 @@ func trimSnippet(s string, maxLen int) string {
 		return clean
 	}
 	return clean[:maxLen] + "..."
+}
+
+// 自动选卡在锁竞争时跳过忙卡。仅在未下发任何命令前重选，显式指定节点不顺延。
+func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployRequest, rec RecipeOut, params map[string]any, mode string, port int) (context.Context, func(), nodeSelectionPlan, error) {
+	explicit := req.NodeID != nil && strings.TrimSpace(*req.NodeID) != ""
+	skipped := map[string]bool{}
+	var lastErr error
+	for {
+		plan, err := s.selectTargetNodePlan(ctx, rec, params, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, skipped)
+		if err != nil {
+			if lastErr != nil && (errors.Is(err, ErrVRAMBlocked) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoAvailableNode)) {
+				err = lastErr
+			}
+			return nil, nil, nodeSelectionPlan{}, err
+		}
+		nodeID := plan.node.ID
+		locked, release, err := s.lockNodeOperation(ctx, mode, nodeID)
+		if err == nil {
+			var guarded context.Context
+			var unguard func()
+			guarded, unguard, err = s.store.GuardTrainingReservation(locked, nodeID)
+			if err == nil {
+				plan, err = s.selectTargetNodePlan(guarded, rec, params, &nodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, nil)
+				if err == nil {
+					return guarded, func() { unguard(); release() }, plan, nil
+				}
+				unguard()
+			}
+			release()
+		}
+		if explicit || !(errors.Is(err, ErrConflict) || errors.Is(err, ErrVRAMBlocked) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNotFound)) {
+			return nil, nil, nodeSelectionPlan{}, err
+		}
+		skipped[nodeID] = true
+		lastErr = err
+	}
 }

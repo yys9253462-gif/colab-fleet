@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"sort"
 	"strconv"
@@ -285,7 +286,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("# 星穹算力台二代：自定义配方工作流后台安全启动脚本\n")
 	b.WriteString("set -e\n")
-	b.WriteString("set -f\n")
+	b.WriteString("set -f\nset +B\n")
 	b.WriteString("umask 077\n")
 	b.WriteString(fmt.Sprintf("export PORT=%d\n", port))
 	b.WriteString(fmt.Sprintf("export NEXUS_CUSTOM_PORT=%d\n", port))
@@ -322,7 +323,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	b.WriteString(fmt.Sprintf("cat <<'%s' > \"$RUNNER_SCRIPT\"\n", heredocDelim))
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -e\n")
-	b.WriteString("set -f\n")
+	b.WriteString("set -f\nset +B\n")
 	b.WriteString("umask 077\n")
 	b.WriteString(fmt.Sprintf("echo \"$$\" > \"${NEXUS_RUN_DIR}/nexus_port_%d.pid\" 2>/dev/null || true\n", port))
 	b.WriteString(strings.TrimRight(renderedCmd, "\n") + "\n")
@@ -337,7 +338,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 }
 
 // customUnquotedForbiddenChars 定义未加引号自定义占位符禁止携带的空白、通配符与分组元字符，防止命令行参数注入与通配符展开。
-const customUnquotedForbiddenChars = " \t*?[]()"
+const customUnquotedForbiddenChars = " \t*?[](){}~#"
 
 // placeholderAppearsUnquoted 检测模板中是否存在未紧邻成对引号包裹的占位符实例。
 func placeholderAppearsUnquoted(tpl, placeholder string) bool {
@@ -400,6 +401,11 @@ func renderCustomStartCommand(rawCmd, modelID string, port int, mergedParams map
 		_, isIntVal := v.(int)
 		_, isInt64Val := v.(int64)
 		isNumeric := numericKeys[ck] || isNumVal || isIntVal || isInt64Val
+		if isNumeric {
+			if n, err := strconv.ParseFloat(safeVal, 64); err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+				return "", fmt.Errorf("参数 %s 必须是有限数字", ck)
+			}
+		}
 		if isNumeric || placeholderAppearsUnquoted(renderedCmd, placeholder) {
 			if strings.ContainsAny(safeVal, customUnquotedForbiddenChars) {
 				return "", fmt.Errorf("参数 %s 含空白、通配符或括号元字符，已拦截命令行参数注入", ck)

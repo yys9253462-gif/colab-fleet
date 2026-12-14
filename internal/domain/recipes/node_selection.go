@@ -74,14 +74,14 @@ func evaluateCandidateForDeploy(node candidateNode, rec RecipeOut, baseParams ma
 
 // selectTargetNode 按「空闲卡绝对优先 → 架构兼容与降级试算 → 扣除已占显存后 92% 显存安全够用 → 最小够用显存 → 最新上线卡」精准选卡。
 func (s *Service) selectTargetNode(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, requiredVRAMGB float64, port int) (candidateNode, error) {
-	plan, err := s.selectTargetNodePlan(ctx, rec, params, requestedNodeID, mode, forceOverride, replaceExisting, requiredVRAMGB, port)
+	plan, err := s.selectTargetNodePlan(ctx, rec, params, requestedNodeID, mode, forceOverride, replaceExisting, requiredVRAMGB, port, nil)
 	if err != nil {
 		return candidateNode{}, err
 	}
 	return plan.node, nil
 }
 
-func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, explicitRequiredVRAMGB float64, port int) (nodeSelectionPlan, error) {
+func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, explicitRequiredVRAMGB float64, port int, skipped map[string]bool) (nodeSelectionPlan, error) {
 	nodes, err := s.capacityNodes(ctx, mode, "", "")
 	if err != nil {
 		return nodeSelectionPlan{}, fmt.Errorf("查询可用算力节点失败: %w", err)
@@ -126,6 +126,9 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 	var hasResourceErr bool
 	skippedTraining := 0
 	for _, n := range nodes {
+		if skipped[n.ID] {
+			continue
+		}
 		if s.hasActiveTraining != nil {
 			busy, tErr := s.hasActiveTraining(ctx, n.ID)
 			if tErr != nil {
