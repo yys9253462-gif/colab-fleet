@@ -36,8 +36,8 @@ import (
 )
 
 const (
-	// closeParallelDrainTimeout 停机时并行等待抢卡、后台协程、远端探针、训练、工作台与账号收尾的硬超时上限。
-	// 与主入口 4 秒 HTTP 排水、1.5 秒日志刷盘、有界隧道关闭及底层资源关闭余量合计严格收敛在 12 秒以内，低于系统服务管理器 15 秒强杀红线。
+	// closeParallelDrainTimeout 停机时并行等待后台协程、远端探针、训练、工作台与账号收尾的硬超时上限。
+	// 抢卡自带 5 秒基础等待、4 秒释放宽限及 2 秒落库期限，单独与 HTTP 排水并行启动。
 	closeParallelDrainTimeout  = 5 * time.Second
 	closeLogFlushTimeout       = 1500 * time.Millisecond
 	closeTunnelsDefaultTimeout = 3 * time.Second
@@ -68,6 +68,8 @@ type Application struct {
 
 	startedAt                 time.Time
 	shuttingDown              atomic.Bool
+	racerStopOnce             sync.Once
+	racerDone                 chan struct{}
 	instanceID                string
 	controlCancel             context.CancelFunc
 	controlDone               chan struct{}
@@ -540,6 +542,9 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 // 3. 训练分布式协调锁保持持有直至 Close 阶段一训练协程收尾后释放，防止提前交锁引发状态竞争。
 func (a *Application) MarkShuttingDown() {
 	a.shuttingDown.Store(true)
+	if a.controlCancel != nil {
+		a.controlCancel()
+	}
 	a.workerMu.Lock()
 	if a.workerCancel != nil {
 		a.workerCancel()
@@ -555,6 +560,10 @@ func (a *Application) MarkShuttingDown() {
 		a.Racer.CloseStreams()
 		// 提前非阻塞取消本机在途抢卡任务，使其与 HTTP 排水并行收尾。
 		a.Racer.CancelLocalTask("")
+		a.racerStopOnce.Do(func() {
+			a.racerDone = make(chan struct{})
+			go func() { defer close(a.racerDone); a.Racer.Shutdown() }()
+		})
 	}
 	if a.Training != nil {
 		// 提前非阻塞通知训练服务进入优雅停机（保留可断点续传状态，避免卡满等待上限）。
@@ -583,9 +592,7 @@ func (a *Application) Close() error {
 			fn()
 		}()
 	}
-	if a.Racer != nil {
-		runDrain(a.Racer.Shutdown)
-	}
+
 	runDrain(a.workerWG.Wait)
 	if a.Pool != nil {
 		runDrain(a.Pool.WaitRemoteNodeProbes)
@@ -629,6 +636,23 @@ func (a *Application) Close() error {
 	if a.Gateway != nil {
 		a.Gateway.FlushRequestLogs(closeLogFlushTimeout)
 	}
+	// 控制循环在进入停机时已取消。等待退出后再关隧道，禁止迟到的广播发起新任务。
+	if a.controlDone != nil {
+		timer := time.NewTimer(closeControlLoopTimeout)
+		select {
+		case <-a.controlDone:
+			timer.Stop()
+		case <-timer.C:
+			log.Print("集群控制循环仍在退出，已阻止新增失效任务")
+		}
+	}
+	// 不让一般后台任务的 5 秒上限截断抢卡释放回执与超时状态落库。
+	if a.racerDone != nil {
+		<-a.racerDone
+	}
+	if a.bridge != nil {
+		a.bridge.stopCLIVerification()
+	}
 	// 阶段三：待训练与抢卡安全感知停机退出后再关闭远端隧道，施加有界总超时防止半开连接击穿 12s/15s 红线。
 	if a.Tunnels != nil {
 		tunnelsTimeout := a.closeTunnelsTimeout
@@ -648,18 +672,7 @@ func (a *Application) Close() error {
 			log.Printf("[星穹二代] 关闭远端隧道达到 %v 超时上限，继续完成总线与数据库收尾", tunnelsTimeout)
 		}
 	}
-	// 阶段四：停止集群控制广播循环并关闭事件总线。
-	if a.controlCancel != nil {
-		a.controlCancel()
-		if a.controlDone != nil {
-			ctrlTimer := time.NewTimer(closeControlLoopTimeout)
-			select {
-			case <-a.controlDone:
-				ctrlTimer.Stop()
-			case <-ctrlTimer.C:
-			}
-		}
-	}
+	// 阶段四：关闭事件总线。
 	if a.Bus != nil {
 		_ = a.Bus.Close()
 	}

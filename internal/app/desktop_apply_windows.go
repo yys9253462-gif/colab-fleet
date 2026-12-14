@@ -85,6 +85,10 @@ func acquireDesktopUpdateLock(data string, wait time.Duration) (func(), error) {
 	return release, nil
 }
 
+func validDesktopUpgrade(current, tag string) bool {
+	return officialPanelTag(tag) && comparePanelVersions(canonicalPanelVersion(current), tag) == "available"
+}
+
 // ApplyDesktopUpdate 由旧程序的备份副本执行。等桌面进程完全退出后再持有实例锁替换文件。
 func ApplyDesktopUpdate(args []string) error {
 	if windows.GetCurrentProcessToken().IsElevated() {
@@ -94,6 +98,9 @@ func ApplyDesktopUpdate(args []string) error {
 		return errors.New("桌面更新助手仅支持面板发起的更新")
 	}
 	target, stage, tag, want := args[0], args[1], args[2], args[3]
+	if !validDesktopUpgrade(core.Version, tag) {
+		return errors.New("只允许安装高于当前版本的正式发行版")
+	}
 	port, err := strconv.Atoi(args[4])
 	if err != nil || port < 1 || port > 65535 {
 		return errors.New("更新端口无效")
@@ -198,7 +205,7 @@ func applyDesktopCandidate(target, stage, want string) error {
 	sum := sha256.New()
 	_, err = io.Copy(sum, f)
 	_ = f.Close()
-	if err != nil || hex.EncodeToString(sum.Sum(nil)) != want {
+	if err != nil || !strings.EqualFold(hex.EncodeToString(sum.Sum(nil)), want) {
 		return errors.New("待安装文件 SHA-256 已变化")
 	}
 	return replaceDesktopFile(stage, target)
@@ -347,7 +354,11 @@ func validateDesktopUpdatePaths(helper, data, target, stage, want string) (normH
 	if err != nil {
 		return normHelper, normData, normTarget, stage, true, errors.New("更新文件位置不匹配")
 	}
-	if !strings.EqualFold(filepath.Dir(normTarget), filepath.Dir(normStage)) ||
+	targetInfo, targetErr := os.Lstat(target)
+	stageInfo, stageErr := os.Lstat(stage)
+	if targetErr != nil || stageErr != nil || !targetInfo.Mode().IsRegular() || !stageInfo.Mode().IsRegular() ||
+		!strings.EqualFold(filepath.Ext(normTarget), ".exe") || strings.EqualFold(normTarget, normStage) || os.SameFile(targetInfo, stageInfo) ||
+		!strings.EqualFold(filepath.Dir(normTarget), filepath.Dir(normStage)) ||
 		!strings.HasPrefix(filepath.Base(normStage), ".colab-fleet-") ||
 		!strings.HasSuffix(normStage, ".new") || len(want) != 64 {
 		return normHelper, normData, normTarget, normStage, true, errors.New("更新文件位置不匹配")
@@ -368,7 +379,11 @@ func cleanupTrustedDesktopStage(target, stage string) {
 	if err1 != nil || err2 != nil {
 		return
 	}
-	if strings.EqualFold(filepath.Dir(normTarget), filepath.Dir(normStage)) &&
+	info, err := os.Lstat(stage)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	if !strings.EqualFold(normTarget, normStage) && strings.EqualFold(filepath.Ext(normTarget), ".exe") && strings.EqualFold(filepath.Dir(normTarget), filepath.Dir(normStage)) &&
 		strings.HasPrefix(filepath.Base(normStage), ".colab-fleet-") &&
 		strings.HasSuffix(normStage, ".new") {
 		_ = os.Remove(normStage)

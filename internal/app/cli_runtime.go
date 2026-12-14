@@ -23,7 +23,14 @@ func (b *colabRuntimeBridge) EvictAccountCLICache(accountID string) {
 		return
 	}
 	b.cliVerifyMu.Lock()
-	delete(b.cliVerifyCache, strings.TrimSpace(accountID))
+	id := strings.TrimSpace(accountID)
+	delete(b.cliVerifyCache, id)
+	if flight := b.cliVerifyInflight[id]; flight != nil {
+		if flight.cancel != nil {
+			flight.cancel()
+		}
+		delete(b.cliVerifyInflight, id)
+	}
 	b.cliVerifyMu.Unlock()
 }
 
@@ -39,9 +46,16 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 	if b.accounts == nil || accountID == "" {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// 先查 60 秒短期核验缓存（目录与代理未变时免重复拉起外部 colab whoami 抢锁）。
 	now := time.Now()
 	b.cliVerifyMu.Lock()
+	if b.cliVerifyClosed {
+		b.cliVerifyMu.Unlock()
+		return nil, context.Canceled
+	}
 	if cached, ok := b.cliVerifyCache[accountID]; ok && now.Before(cached.expiresAt) {
 		b.cliVerifyMu.Unlock()
 		if cached.profile != nil {
@@ -61,43 +75,56 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 	if b.cliVerifyInflight == nil {
 		b.cliVerifyInflight = make(map[string]*cliVerifyFlight)
 	}
-	if flight, ok := b.cliVerifyInflight[accountID]; ok {
-		b.cliVerifyMu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.profile, flight.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	flight := b.cliVerifyInflight[accountID]
+	if flight == nil {
+		// 核验由桥接服务持有。每位调用者只控制自己的等待时间，停机统一取消并回收。
+		verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		flight = &cliVerifyFlight{done: make(chan struct{}), cancel: cancel}
+		b.cliVerifyInflight[accountID] = flight
+		b.cliVerifyWG.Go(func() { defer cancel(); b.verifyAccountCLI(verify, accountID, flight) })
 	}
-	flight := &cliVerifyFlight{done: make(chan struct{})}
-	b.cliVerifyInflight[accountID] = flight
 	b.cliVerifyMu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-flight.done:
+		return flight.profile, flight.err
+	}
+}
 
-	profile, dir, email, proxyURL, err := b.resolveVerifiedAccountCLI(ctx, accountID)
-	flight.profile, flight.err = profile, err
-	close(flight.done)
-
+func (b *colabRuntimeBridge) verifyAccountCLI(ctx context.Context, id string, flight *cliVerifyFlight) {
+	profile, dir, email, proxy, err := b.resolveVerifiedAccountCLI(ctx, id)
 	b.cliVerifyMu.Lock()
-	if b.cliVerifyInflight[accountID] == flight {
-		delete(b.cliVerifyInflight, accountID)
+	defer b.cliVerifyMu.Unlock()
+	defer close(flight.done)
+	if b.cliVerifyInflight[id] != flight || b.cliVerifyClosed {
+		flight.err = context.Canceled
+		return
 	}
-	if err == nil {
-		if b.cliVerifyCache == nil {
-			b.cliVerifyCache = make(map[string]cliVerifyCacheEntry)
-		}
-		b.cliVerifyCache[accountID] = cliVerifyCacheEntry{
-			profile:   profile,
-			dir:       dir,
-			email:     email,
-			proxyURL:  proxyURL,
-			expiresAt: time.Now().Add(cliVerifyCacheTTL),
-		}
-	} else {
-		delete(b.cliVerifyCache, accountID)
+	delete(b.cliVerifyInflight, id)
+	flight.profile, flight.err = profile, err
+	if err != nil {
+		delete(b.cliVerifyCache, id)
+		return
 	}
+	if b.cliVerifyCache == nil {
+		b.cliVerifyCache = make(map[string]cliVerifyCacheEntry)
+	}
+	b.cliVerifyCache[id] = cliVerifyCacheEntry{profile: profile, dir: dir, email: email, proxyURL: proxy, expiresAt: time.Now().Add(cliVerifyCacheTTL)}
+}
+
+func (b *colabRuntimeBridge) stopCLIVerification() {
+	b.cliVerifyMu.Lock()
+	b.cliVerifyClosed = true
+	for _, f := range b.cliVerifyInflight {
+		if f.cancel != nil {
+			f.cancel()
+		}
+	}
+	clear(b.cliVerifyInflight)
+	clear(b.cliVerifyCache)
 	b.cliVerifyMu.Unlock()
-	return profile, err
+	b.cliVerifyWG.Wait()
 }
 
 // accountCLIUnverifiedFast 供已有存活复用隧道的热路径快速加载原生 CLIProfile，跳过外部 WhoAmI 联网往返。

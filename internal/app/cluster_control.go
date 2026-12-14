@@ -87,15 +87,7 @@ func (a *Application) wireClusterControl() {
 			a.publishClusterControl(bus.ControlInvalidateRecipeCatalog, "")
 		})
 		// 一键重置节点后清理本机远端观测与路由缓存，并广播跨副本失效，杜绝多控制面长达 5 分钟回显已销毁旧模型。
-		a.Recipes.SetOnNodeReset(func(nodeID string) {
-			if a.Pool != nil {
-				a.Pool.InvalidateRemoteNodeLocal(nodeID)
-			}
-			if a.bridge != nil {
-				a.bridge.routeCache.dropNode(nodeID)
-			}
-			a.publishClusterControl(bus.ControlInvalidateNodeTunnel, nodeID)
-		})
+		a.Recipes.SetOnNodeReset(invalidateNode)
 	}
 	if a.Proxies != nil {
 		// 代理订阅同步、删改节点或停用节点时，同步驱逐本机抢卡拨号器池并跨副本广播失效。
@@ -112,10 +104,9 @@ func (a *Application) invalidateNodeTunnelBounded(nodeID string) {
 		return
 	}
 	done := make(chan struct{})
-	go func() {
-		a.Tunnels.InvalidateNode(cleanID)
-		close(done)
-	}()
+	if !a.launchWorker(func() { defer close(done); a.Tunnels.InvalidateNode(cleanID) }) {
+		return
+	}
 	timer := time.NewTimer(tunnelInvalidateTimeout)
 	defer timer.Stop()
 	select {
@@ -148,11 +139,13 @@ func (a *Application) invalidateNodeTunnelAsync(nodeID string) {
 	sem := a.tunnelInvSem
 	a.tunnelInvMu.Unlock()
 
-	go func() {
+	if !a.launchWorker(func() {
 		sem <- struct{}{}
 		defer func() { <-sem }()
 		for {
-			a.invalidateNodeTunnelBounded(cleanID)
+			if !a.shuttingDown.Load() {
+				a.Tunnels.InvalidateNode(cleanID)
+			}
 			a.tunnelInvMu.Lock()
 			if a.tunnelInvState[cleanID] == 2 {
 				a.tunnelInvState[cleanID] = 1
@@ -163,7 +156,11 @@ func (a *Application) invalidateNodeTunnelAsync(nodeID string) {
 			a.tunnelInvMu.Unlock()
 			return
 		}
-	}()
+	}) {
+		a.tunnelInvMu.Lock()
+		delete(a.tunnelInvState, cleanID)
+		a.tunnelInvMu.Unlock()
+	}
 }
 
 // disconnectSessionStreamsCluster 立即断开本机并跨副本广播断开指定会话哈希的在线抢卡 SSE 流。
@@ -296,6 +293,9 @@ func (a *Application) publishClusterControl(action, target string) {
 }
 
 func (a *Application) handleClusterControl(msg bus.ClusterControlMessage) {
+	if a.shuttingDown.Load() {
+		return
+	}
 	if msg.OriginID != "" && msg.OriginID == a.instanceID {
 		return
 	}

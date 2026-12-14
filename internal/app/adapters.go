@@ -39,6 +39,8 @@ type colabRuntimeBridge struct {
 	tempSink func(nodeID string, tempC float64)
 
 	cliVerifyMu       sync.Mutex
+	cliVerifyClosed   bool
+	cliVerifyWG       sync.WaitGroup
 	cliVerifyInflight map[string]*cliVerifyFlight
 	cliVerifyCache    map[string]cliVerifyCacheEntry
 
@@ -57,6 +59,7 @@ type cliVerifyCacheEntry struct {
 }
 
 type cliVerifyFlight struct {
+	cancel  context.CancelFunc
 	done    chan struct{}
 	profile *colab.CLIProfile
 	err     error

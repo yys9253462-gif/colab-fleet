@@ -178,7 +178,8 @@ func (a *Application) startTrainingCoordinator(ctx context.Context) {
 	}
 	coordCtx, coordCancel := context.WithCancel(context.WithoutCancel(ctx))
 	a.trainingCoordCancel = coordCancel
-	a.workerMu.Unlock()
+	// 在启动登记与等待之间建立互斥边界，避免空组开始等待后才增加协程。
+	defer a.workerMu.Unlock()
 
 	if a.Bus == nil {
 		a.trainingCoordWG.Go(func() {
@@ -285,10 +286,12 @@ func (a *Application) releaseTrainingCoordinator() {
 	}
 	a.workerMu.Lock()
 	cancel := a.trainingCoordCancel
-	a.trainingCoordCancel = nil
 	a.workerMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	a.trainingCoordWG.Wait()
+	a.workerMu.Lock()
+	a.trainingCoordCancel = nil
+	a.workerMu.Unlock()
 }

@@ -98,11 +98,9 @@ func ShutdownDesktopUpdates(timeout time.Duration) {
 	tasks := make([]*desktopUpdateTask, 0, len(desktopUpdates.active))
 	for _, task := range desktopUpdates.active {
 		tasks = append(tasks, task)
-	}
-	desktopUpdates.mu.Unlock()
-	for _, task := range tasks {
 		task.cancel()
 	}
+	desktopUpdates.mu.Unlock()
 	if len(tasks) == 0 {
 		return
 	}
@@ -335,6 +333,10 @@ func inspectPanelUpdate(s core.Settings) panelUpdatePlatform {
 		if st.Started == 0 || processStart(st.PID) != st.Started {
 			result.State = "failed"
 			result.Message = "上次更新进程已退出。请核对当前版本，必要时重新检查并重试。"
+			if !st.InProcess && officialPanelTag(st.Tag) && canonicalPanelVersion(core.Version) == st.Tag {
+				result.State = "succeeded"
+				result.Message = "目标版本已启动，更新助手未写入最终状态。"
+			}
 		} else if st.PID == os.Getpid() {
 			if fail, ok := desktopUpdates.unpersistedFailure(s.DataDir); ok {
 				result.State = "failed"
@@ -469,6 +471,9 @@ func downloadDesktopRelease(ctx context.Context, tag string, dst *os.File) (stri
 }
 
 func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, tag string) error {
+	if !validDesktopUpgrade(core.Version, tag) {
+		return errors.New("只允许安装高于当前版本的正式发行版")
+	}
 	target, err := os.Executable()
 	if err != nil {
 		return err
@@ -545,10 +550,16 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	cmd := exec.Command(helper, "desktop-apply-update", target, stage.Name(), tag, digest, strconv.Itoa(s.Port), strconv.FormatUint(uint64(parent), 10))
 	cmd.Dir = s.DataDir
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(parent)}}
-	if err = cmd.Start(); err != nil {
+	if err = desktopUpdates.startHelper(ctx, cmd); err != nil {
 		return fmt.Errorf("启动桌面更新助手失败：%w", err)
 	}
 	if err = setDesktopProgressFn(s.DataDir, tag, "running", "已保存旧程序和数据库，正在重启面板。", cmd.Process.Pid, false); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return err
+	}
+	// 即使在进度写入期间收到退出信号，父进程仍在运行，可以安全撤回尚在等待的助手。
+	if err := ctx.Err(); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err
@@ -557,6 +568,19 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	_ = cmd.Process.Release()
 	s.RequestDesktopShutdown()
 	return nil
+}
+
+// 启动助手和退出取消共用互斥锁，避免已取消的后台任务在最后一步重新拉起面板。
+func (m *desktopUpdateManager) startHelper(ctx context.Context, cmd *exec.Cmd) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.parentCtx != nil && m.parentCtx.Err() != nil {
+		return m.parentCtx.Err()
+	}
+	return cmd.Start()
 }
 
 func copyDesktopFile(src, dst string) error {

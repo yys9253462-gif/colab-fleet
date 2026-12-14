@@ -140,6 +140,11 @@ func (w *apiVaryResponseWriter) WriteHeader(code int) {
 	if w.wroteHeader {
 		return
 	}
+	// 101 切换协议即终态。其他临时头不占用正式响应的状态位。
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
 	w.wroteHeader = true
 	if code == http.StatusNotModified {
 		addVaryAcceptEncoding(w.Header())
@@ -181,6 +186,11 @@ func (w *apiGzipResponseWriter) Unwrap() http.ResponseWriter {
 
 func (w *apiGzipResponseWriter) WriteHeader(code int) {
 	if w.wroteHeader {
+		return
+	}
+	// 101 切换协议即终态。其他临时头不占用正式响应的状态位。
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
 		return
 	}
 	w.statusCode = code
