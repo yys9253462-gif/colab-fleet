@@ -2310,10 +2310,14 @@ UNIT
 Description=升级星穹算力台并核对新版本
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=10s
+StartLimitBurst=5
 [Service]
 Type=oneshot
 ExecStart=$menu_cmd --process-panel-update
 ExecStopPost=$menu_cmd --finish-panel-update
+# 结果已写回再限速。避免短时多次拒绝耗尽 10 秒内 5 次启动额度，令 path 监听永久失败。
+ExecStopPost=/bin/sleep 2
 TimeoutStartSec=30min
 UMask=0077
 PrivateTmp=true

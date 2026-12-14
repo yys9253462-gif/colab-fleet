@@ -58,6 +58,11 @@ submit() {
 expect() {
   for ((i=0; i<600; i++)); do
     if [[ ! -e $inbox/request && ! -L $inbox/request && -f $state ]] && python3 -c 'import json,sys;s=json.load(open(sys.argv[1]));sys.exit(not(s["status"]==sys.argv[2] and sys.argv[3] in s["message"]))' "$state" "$1" "$2"; then return; fi
+    if systemctl is-failed --quiet colab-fleet-update.path; then
+      echo "更新监听在连续请求后失效" >&2
+      systemctl show colab-fleet-update.path colab-fleet-update.service -p Result -p StartLimitBurst -p StartLimitIntervalUSec >&2
+      return 1
+    fi
     sleep .1
   done
   journalctl -u colab-fleet-update.service -n 30 --no-pager
@@ -92,7 +97,9 @@ printf '{"tag_name":"%s","prerelease":true,"draft":false}\n' "$next" > "$fixture
 submit "$next"; expect failed '正式版已变化'
 printf '{"tag_name":"%s","prerelease":false,"draft":false}\n' "$next" > "$fixture/release.json"
 printf '%s\n' "$next" > "$fixture/ratelimited"
+# 第六次连续触发必须实际执行，前五次受保护的拒绝不能令后续合法升级永久失效。
 submit "$next"; expect succeeded "$next"
+systemctl is-active --quiet colab-fleet-update.path
 test "$(cat /etc/colab-nexus-v2/tag)" = "$next"
 systemctl is-active --quiet colab-nexus-v2
 port=$(cat /etc/colab-nexus-v2/port)
