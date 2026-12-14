@@ -58,6 +58,8 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
             else:
                 route.continue_()
 
+        # expect_request 仅确认浏览器发出了 PUT，拦截器的本地 fetch 此时可能尚未返回。
+        page.expose_function("hasSavedReply", lambda node: bool(pending if node == "a" else pending_b))
         page.route(origin + endpoint("a"), delay_a)
         page.goto(url("a"))
         editor = page.get_by_role("dialog")
@@ -78,6 +80,7 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
         text.fill("已提交第一版")
         with page.expect_request(lambda r: r.method == "PUT" and r.url.endswith(endpoint("a"))):
             save.click()
+        page.wait_for_function("() => window.hasSavedReply('a')", timeout=5000)
 
         if case == "继续输入":
             text.fill("继续输入的第二版")
@@ -100,6 +103,7 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
                 page.route(origin + endpoint("b"), delay_b, times=1)
                 with page.expect_request(lambda r: r.method == "PUT" and r.url.endswith(endpoint("b"))):
                     save.click()
+                page.wait_for_function("() => window.hasSavedReply('b')", timeout=5000)
 
         route, upstream = pending[0]
         version = route.request.post_data_json["expected_etag"]

@@ -94,7 +94,14 @@ class RecipeProgressPollingTest(unittest.TestCase):
                 self.assertTrue(panel.get_by_text("演练加载进度1", exact=True).is_visible(), "上一条有效进度丢失")
             else:
                 panel.get_by_text("演练加载进度2", exact=True).wait_for()
-            page.clock.fast_forward(5000)
+            if "503" in case:
+                # 首个失败后退避到 9 秒，先验证不会按正常的 4.5 秒周期再次发请求。
+                page.clock.fast_forward(5000)
+                page.evaluate("new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)))")
+                self.assertEqual(len(reads), 2, "503 后未延长探活间隔")
+                self.assertTrue(refresh.is_enabled(), "退避期间应允许用户主动刷新")
+            with page.expect_response(lambda r: r.url.endswith("/live-status") and r.ok):
+                page.clock.fast_forward(5000)
             try:
                 panel.get_by_text("已就绪", exact=True).wait_for(timeout=1200)
             except BrowserTimeout:
