@@ -36,6 +36,10 @@ func cliInventoryOutcome(err error) string {
 	switch {
 	case err == nil:
 		return "云端清单暂未列出本次会话"
+	case errors.Is(err, errCLIUsageConflict):
+		return "云端清单、实例数量或计费状态不一致"
+	case errors.Is(err, errCLIUsageUnavailable):
+		return "暂时无法核对账号实例数和计费速率"
 	case errors.Is(err, errCLISessionReply):
 		return "未能识别云端会话清单格式"
 	case errors.Is(err, context.DeadlineExceeded):

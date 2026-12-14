@@ -214,3 +214,48 @@ func TestNativeCLIParallelRejectsDowngradeBeforeWin(t *testing.T) {
 		t.Fatalf("低配卡只释放该路，不得取消达标卡，申请 %d 次，状态 %s，释放 %v", calls.Load(), task.Status, releases)
 	}
 }
+
+// 与一条真正待核对就停止全组的用例配对。只有已经查清的线路错误才允许正常轮询。
+func TestR34VerifiedIdleContinuesOtherRegions(t *testing.T) {
+	regions, req := cliRegionFixture()
+	req.MaxAttempts = 2
+	req.GPUPriority = []string{"G4-Blackwell-96GB"}
+	req.IntervalSeconds = 0.1
+	var kr, second atomic.Int32
+	env := newRacerTestEnv(t, &scriptedAllocator{fn: func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
+		step := AllocationAttempt{Accelerator: "G4", Position: 1, Total: 1}
+		if r.RegionCode == "KR" {
+			kr.Add(1)
+			step.Outcome = "checked_idle"
+			step.Detail = "代理中断，复核未发现额外实例"
+			r.OnAttempt(step)
+			return nil, &ProxyRouteError{Message: "模拟代理断开"}
+		}
+		if r.AttemptIndex == 2 {
+			second.Add(1)
+		}
+		step.Outcome = "no_capacity"
+		step.HTTPStatus = 503
+		r.OnAttempt(step)
+		return nil, colab.ErrNoCapacity
+	}}, regions)
+	registerTestCLIAccount(t, env, "acc-r1")
+	task, err := env.svc.StartTask(t.Context(), req, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, noStock := 0, 0
+	for _, log := range task.Logs {
+		switch log.Type {
+		case "gpu_no_capacity":
+			noStock++
+		case "gpu_checked_idle":
+			checked++
+		case "release_unconfirmed":
+			t.Fatal("已核对出口不应暂停整组")
+		}
+	}
+	if kr.Load() != 1 || second.Load() != 5 || checked != 1 || noStock != 10 {
+		t.Fatalf("韩国 %d 次，其他出口第二轮 %d 次，核对 %d 条，无库存 %d 条", kr.Load(), second.Load(), checked, noStock)
+	}
+}

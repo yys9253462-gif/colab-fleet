@@ -70,6 +70,7 @@ const cardEventLabels: Record<string, string | undefined> = {
   gpu_no_capacity: outcomeLabels.capacity,
   gpu_receipt: outcomeLabels.allocated,
   gpu_error: "申请异常",
+  gpu_checked_idle: "复核无卡",
   gpu_skipped: outcomeLabels.skipped
 };
 const outcomeFilter = ref<OutcomeFilter | null>(null);
@@ -294,7 +295,7 @@ function lineMeta(type: string): { textClass: string; dotClass: string } {
   if (t.includes("error") || t.includes("fail") || t.includes("reject") || t.includes("unconfirmed")) {
     return { textClass: "text-rose-300", dotClass: "bg-rose-400" };
   }
-  if (t === "gpu_no_capacity" || t.includes("hint")) {
+  if (t === "gpu_no_capacity" || t === "gpu_checked_idle" || t.includes("hint")) {
     return { textClass: "text-amber-200 font-medium", dotClass: "bg-amber-400" };
   }
   if (t.includes("warn") || t.includes("cooldown") || t.includes("rate_limited") || t.includes("stop") || t.includes("cancel") || t.includes("tripped")) {

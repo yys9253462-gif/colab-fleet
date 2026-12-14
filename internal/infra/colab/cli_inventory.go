@@ -40,7 +40,11 @@ func (p *CLIProfile) WhoAmI(ctx context.Context) (CLIIdentity, error) {
 		return CLIIdentity{}, err
 	}
 	defer unlock()
-	return p.whoAmI(ctx)
+	identity, err := p.whoAmI(ctx)
+	if err == nil {
+		p.initialIdentity.CompareAndSwap(nil, &identity.Email)
+	}
+	return identity, err
 }
 
 func (p *CLIProfile) whoAmI(ctx context.Context) (CLIIdentity, error) {

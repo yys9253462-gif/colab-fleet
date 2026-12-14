@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,6 +18,8 @@ import (
 type CLIProfile struct {
 	bin, home, webADC string
 	directOnly        bool
+	// 首次身份核验固定本对象的账号。缓存复用期间若登录身份变化，禁止按空清单重试。
+	initialIdentity atomic.Pointer[string]
 	// proxyMu 保护 defaultProxy：同一 profile 会被 60 秒缓存共享给并发的多区域探测、扫描与释放调用。
 	proxyMu         sync.RWMutex
 	defaultProxy    string

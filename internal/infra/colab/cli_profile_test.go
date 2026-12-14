@@ -75,6 +75,14 @@ func runProfileCLIFixture(args []string) int {
 		fmt.Fprintln(os.Stderr, "requests.exceptions.ReadTimeout: Read timed out.")
 		return 1
 	}
+	if mode, err := os.ReadFile(filepath.Join(dir, "fixture-recheck")); err == nil {
+		if string(mode) == "six" && args[2] == "new" {
+			return runSixWayRecheck(dir, path, args[4], args[6])
+		}
+		if rc, handled := runRecheckTestCommand(dir, string(mode), args[2]); handled {
+			return rc
+		}
+	}
 	switch args[2] {
 	case "whoami":
 		if modeBytes, modeErr := os.ReadFile(filepath.Join(dir, "fixture-web-login")); modeErr == nil {

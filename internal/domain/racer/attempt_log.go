@@ -61,6 +61,9 @@ func logAllocationAttempt(emit emitAttemptLog, target DispatchTarget, round int,
 		if description == "" {
 			description = "无库存"
 		}
+	case "checked_idle":
+		kind = "gpu_checked_idle"
+		skipReason = "本出口回执中断，已核对账号，本轮不在此出口继续申请"
 	case "unconfirmed":
 		skipReason = "云端结果待核对，本出口已停止申请"
 	case "cancelled":

@@ -52,6 +52,26 @@ const unconfirmedTasks = computed(() => new Set(
   props.tasks.filter((task) => task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
 ));
 
+// 兼容历史任务。混有真实释放异常时仍保留清理告警。
+function receiptNotice(task: RacerTaskOut): string {
+  const warnings = task.logs?.filter(entry => entry.type === "release_unconfirmed") ?? [];
+  if (warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("代理连接中断"))) {
+    return "代理中断，未确认是否开卡。请先同步账号并扫描游离卡，确认没有新增计费后再重试。";
+  }
+  if (warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("等待分配回执时申请被取消"))) {
+    return "部分申请取消时未收到回执。请扫描游离卡，核对是否有额外实例计费。";
+  }
+  return "云端尚未确认清理结果。再次申请前，请扫描游离卡并核对是否仍在计费。";
+}
+
+function recheckTarget(task: RacerTaskOut): string {
+  const warnings = task.logs?.filter(entry => entry.type === "release_unconfirmed") ?? [];
+  const id = warnings[0]?.account_id;
+  return id && warnings.every(entry => entry.account_id === id)
+    ? `/gpu-pool?account=${encodeURIComponent(id)}`
+    : "/gpu-pool";
+}
+
 const taskCounts = computed(() => ({
   all: props.tasks.length,
   running: props.tasks.filter(isActiveRacerTask).length,
@@ -191,8 +211,8 @@ function taskRounds(task: RacerTaskOut): number {
         <div v-if="unconfirmedTasks.has(task.id)" class="recheck-notice" @click.stop>
           <TriangleAlert aria-hidden="true" />
           <div>
-            <p>云端尚未确认清理结果。再次申请前，请扫描游离卡并核对是否仍在计费。</p>
-            <RouterLink to="/gpu-pool">前往显卡池核对 <ArrowUpRight aria-hidden="true" /></RouterLink>
+            <p>{{ receiptNotice(task) }}</p>
+            <RouterLink :to="recheckTarget(task)">前往显卡池核对 <ArrowUpRight aria-hidden="true" /></RouterLink>
           </div>
         </div>
 

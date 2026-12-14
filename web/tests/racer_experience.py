@@ -476,6 +476,34 @@ class RacerBrowserTest(unittest.TestCase):
             finally:
                 context.close()
 
+    def test_proxy_receipt_warning_points_to_account(self):
+        with simulation(BINARY) as (origin, password, browser, _, _, data):
+            task = history_item("pending-allocation", "回执待核对", "failed",
+                                "代理连接中断，未收到分配回执；云端清单暂未列出本次会话", "release_unconfirmed")
+            task["logs"][0].update(account_id="acc-demo", region="KR")
+            cancelled = history_item("won-missing-peer", "胜出后待核对", "succeeded",
+                                     "等待分配回执时申请被取消；云端清单暂未列出本次会话", "release_unconfirmed")
+            fixture_sql(data, "INSERT INTO racer_tasks(id,name,status,mode,created_at,logs_json) VALUES(?,?,?,?,?,?)",
+                        (cancelled["id"], cancelled["name"], cancelled["status"], cancelled["mode"], cancelled["created_at"], json.dumps(cancelled["logs"])))
+            fixture_sql(data, "INSERT INTO racer_tasks(id,name,status,mode,created_at,logs_json) VALUES(?,?,?,?,?,?)",
+                        (task["id"], task["name"], task["status"], task["mode"], task["created_at"], json.dumps(task["logs"])))
+            for width in (1440, 390):
+                with self.subTest(width=width):
+                    context = login(browser, width, origin, password)
+                    try:
+                        page = context.new_page()
+                        page.goto(origin + "/#/racer")
+                        pending = page.locator(".recheck-notice")
+                        expect(pending).to_have_count(2)
+                        notice = pending.filter(has_text="代理中断，未确认是否开卡")
+                        expect(notice).to_contain_text("代理中断，未确认是否开卡")
+                        expect(notice).not_to_contain_text("尚未确认清理结果")
+                        expect(pending.filter(has_text="取消时未收到回执")).to_have_count(1)
+                        expect(notice.get_by_role("link", name="前往显卡池核对")).to_have_attribute("href", "#/gpu-pool?account=acc-demo")
+                        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                    finally:
+                        context.close()
+
     def test_cleanup_and_capacity_filters(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, data):
             task = history_item("test-routes", "地区结果", "failed", "本次 CLI 会话待核对", "release_unconfirmed")

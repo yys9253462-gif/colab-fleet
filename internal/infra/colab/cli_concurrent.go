@@ -20,15 +20,18 @@ type cliAllocationGroup struct {
 
 	active   int
 	reserved map[string]bool
-	claimed  map[string]bool
+	claimed  map[string]string // 端点对应本批已确认的会话别名
 
-	drained      chan struct{}
-	released     chan struct{}
-	unattributed bool
-	pending      []string
-	once         sync.Once
-	recovered    map[string]CLIListedSession
-	checkErr     error
+	drained          chan struct{}
+	released         chan struct{}
+	unattributed     bool
+	pending          []string
+	rejected         int
+	cancelledPending int
+	verifiedNoExtra  bool
+	once             sync.Once
+	recovered        map[string]CLIListedSession
+	checkErr         error
 }
 
 var cliAllocations = struct {
@@ -43,7 +46,7 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string, dial Dial
 	if first {
 		g = &cliAllocationGroup{
 			ready: make(chan struct{}), drained: make(chan struct{}), released: make(chan struct{}),
-			reserved: map[string]bool{}, claimed: map[string]bool{},
+			reserved: map[string]bool{}, claimed: map[string]string{},
 		}
 		cliAllocations.byHome[p.home] = g
 	}
@@ -125,10 +128,10 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 func (g *cliAllocationGroup) accept(name string, s CLIListedSession, cause error) (*CLIListedSession, error) {
 	cliAllocations.Lock()
 	defer cliAllocations.Unlock()
-	if s.Name != name || !cliEndpointValue.MatchString(s.Endpoint) || g.priorEndpoints[s.Endpoint] || g.claimed[s.Endpoint] {
+	if s.Name != name || !cliEndpointValue.MatchString(s.Endpoint) || g.priorEndpoints[s.Endpoint] || g.claimed[s.Endpoint] != "" {
 		return nil, unconfirmedCLIAllocation(name, cause, "实例归属冲突，不能将已有实例视为本次新卡")
 	}
-	g.claimed[s.Endpoint] = true
+	g.claimed[s.Endpoint] = name
 	return &s, nil
 }
 
@@ -187,6 +190,11 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	if bridge != nil {
 		_ = bridge.Close()
 	}
+	if errors.Is(cause, ErrNoCapacity) {
+		cliAllocations.Lock()
+		g.rejected++
+		cliAllocations.Unlock()
+	}
 	if errors.Is(cause, errCLINotStarted) || cliAllocationRejected(cause) {
 		return nil, cause
 	}
@@ -216,12 +224,21 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	}
 	cliAllocations.Lock()
 	g.pending = append(g.pending, name)
+	if errors.Is(cause, context.Canceled) && ctx.Err() != nil {
+		g.cancelledPending++
+	}
 	cliAllocations.Unlock()
 	leave()
 	<-g.drained
-	g.once.Do(func() { g.reconcile(ctx, p, dialFn) })
+	g.once.Do(func() { g.reconcile(ctx, p, dialFn, errors.Is(cause, ErrCLIProxyFailed)) })
 	if s, ok := g.recovered[name]; ok {
 		return g.accept(name, s, cause)
+	}
+	if g.verifiedNoExtra {
+		if g.cancelledPending > 0 {
+			return nil, context.Canceled
+		}
+		return nil, ErrCLIProxyIdle
 	}
 	if g.unattributed {
 		return nil, unconfirmedCLIAllocation(name, cause, "云端新增无法归属的实例")
@@ -229,9 +246,9 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	return nil, unconfirmedCLIAllocation(name, cause, cliInventoryOutcome(g.checkErr))
 }
 
-// 所有 new 均已退出，沿用本批的账号锁核对一次。不得在放锁后重新取锁，
+// 所有 new 均已退出，沿用本批的账号锁核对。不得在放锁后重新取锁，
 // 否则先完成的线路可能先执行 stop 或 sessions，剪掉暂未出现在云端的同批别名。
-func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile, dial DialContextFunc) {
+func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile, dial DialContextFunc, proxyInterrupted bool) {
 	defer close(g.released)
 	defer g.unlock()
 	g.recovered, g.checkErr = p.localSessionIndex()
@@ -249,11 +266,22 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile, dial 
 		if err != nil {
 			return
 		}
+		// 没有历史实例时，只允许两类情况解除告警。失败线路需有明确的无库存回执，
+		// 胜出后的取消则必须逐一匹配本批唯一的已知端点和会话名。
+		proxyLost := proxyInterrupted && dial != nil && ctx.Err() == nil && len(g.pending) == 1 && len(g.claimed) == 0
+		cancelledPeers := g.cancelledPending == len(g.pending) && len(g.claimed) == 1
+		allAccounted := g.rejected+len(g.pending)+len(g.claimed) == len(g.reserved)
+		// 清单命令可能删除未出现在云端的别名，必须同时核对查询之前的本地快照。
+		if (proxyLost || cancelledPeers) && allAccounted &&
+			len(g.priorEndpoints) == 0 && len(g.priorNames) == 0 &&
+			onlyKnownLocal(g.recovered, g.claimed) && matchesKnownSessions(rows, g.claimed) {
+			rows, g.verifiedNoExtra, g.checkErr = p.checkNoExtraSessions(check, dial, rows, g.claimed)
+		}
 		if g.recovered == nil {
 			g.recovered = make(map[string]CLIListedSession)
 		}
 		for _, row := range rows {
-			if row.Name == "" && !g.priorEndpoints[row.Endpoint] && !g.claimed[row.Endpoint] {
+			if !g.reserved[row.Name] && !g.priorEndpoints[row.Endpoint] && g.claimed[row.Endpoint] == "" {
 				g.unattributed = true
 			}
 			if _, hasLocal := g.recovered[row.Name]; !hasLocal && row.Name != "" {
