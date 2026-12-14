@@ -28,7 +28,11 @@ func Round(amount float64) float64 {
 	if math.IsInf(scaled, 0) {
 		return 0
 	}
-	return math.Round(scaled) / 10000
+	rounded := math.Round(scaled) / 10000
+	if rounded == 0 {
+		return 0
+	}
+	return rounded
 }
 
 func sanitizeNonNegative(amount float64) float64 {

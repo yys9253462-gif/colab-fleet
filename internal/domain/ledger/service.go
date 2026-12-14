@@ -9,11 +9,13 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -186,7 +188,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		ctx,
 		`SELECT CASE WHEN EXISTS(
 			SELECT 1 FROM ledger_records
-			WHERE mode = ? AND balance_adjustment_cu = 0 AND NOT (`+utcTimelineIsCanonicalSQL+`)
+			WHERE mode = ? AND NOT (`+utcTimelineIsCanonicalSQL+`)
 		) THEN 1 ELSE 0 END`,
 		mode,
 	).Scan(&hasNonCanonical); err != nil {
@@ -728,6 +730,7 @@ func (s *Service) ListRecords(
 }
 
 type ledgerRecordFilter struct {
+	now                      time.Time
 	mode, accountID, gpuType string
 	days                     int
 	gpuUnassigned            bool
@@ -738,6 +741,7 @@ func (s *Service) resolveRecordFilter(ctx context.Context, filter ledgerRecordFi
 }
 
 func (s *Service) resolveRecordFilterWithReader(ctx context.Context, reader ledgerReader, filter ledgerRecordFilter) (ledgerRecordFilter, error) {
+	filter.now = s.nowUTC()
 	filter.gpuType = strings.TrimSpace(filter.gpuType)
 	if filter.gpuUnassigned && filter.gpuType != "" {
 		return ledgerRecordFilter{}, fmt.Errorf("%w：不能同时筛选指定显卡档位和未关联显卡的流水", ErrInvalidLedgerInput)
@@ -810,89 +814,35 @@ func (s *Service) listRecordsWithMaxLimit(
 		return nil, 0, err
 	}
 
+	var rows *sql.Rows
+	var total int
+	var err error
 	if hasNonCanonical != 0 {
+		rows, total, err = precisePage(ctx, reader, "ledger_records", "id,account_id,account_alias,node_id,gpu_type,duration_minutes,cu_consumed,balance_adjustment_cu,mode,note,created_at", baseWhere, baseArgs, filter.now, filter.days, limit, offset)
+	} else {
 		where := append([]string(nil), baseWhere...)
 		args := append([]any(nil), baseArgs...)
-		var startDay, endDay time.Time
 		if filter.days > 0 {
-			startDay, endDay = UTCDayWindow(s.nowUTC(), filter.days)
-			where = append(where, "(("+utcTimelineWindowSQL+") OR NOT ("+utcTimelineIsCanonicalSQL+"))")
-			args = append(args, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly))
+			start, end := UTCDayWindow(filter.now, filter.days)
+			where = append(where, utcTimelineWindowSQL)
+			args = append(args, start.Format(time.DateOnly), end.Format(time.DateOnly))
 		}
-		rows, err := reader.QueryContext(
+		whereClause := "WHERE " + strings.Join(where, " AND ")
+
+		if err := reader.QueryRowContext(ctx, "SELECT COUNT(1) FROM ledger_records "+whereClause, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+
+		qArgs := append(append([]any{}, args...), limit, offset)
+		rows, err = reader.QueryContext(
 			ctx,
 			`SELECT id, account_id, account_alias, node_id, gpu_type,
-			        duration_minutes, cu_consumed, balance_adjustment_cu, mode, note, created_at
-			 FROM ledger_records WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC`,
-			args...,
-		)
-		if err != nil {
-			return nil, 0, err
-		}
-		defer rows.Close()
-
-		all := make([]LedgerRecordOut, 0)
-		for rows.Next() {
-			var (
-				r             LedgerRecordOut
-				accID, nodeID sql.NullString
-			)
-			if scanErr := rows.Scan(&r.ID, &accID, &r.AccountAlias, &nodeID, &r.GPUType,
-				&r.DurationMinutes, &r.CUConsumed, &r.BalanceAdjustmentCU, &r.Mode, &r.Note, &r.CreatedAt); scanErr != nil {
-				return nil, 0, scanErr
-			}
-			if filter.days > 0 {
-				if _, ok := inUTCTimelineWindow(r.CreatedAt, startDay, endDay); !ok {
-					continue
-				}
-			}
-			if accID.Valid && accID.String != "" {
-				v := accID.String
-				r.AccountID = &v
-			}
-			if nodeID.Valid && nodeID.String != "" {
-				v := nodeID.String
-				r.NodeID = &v
-			}
-			all = append(all, r)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, 0, err
-		}
-		slices.SortFunc(all, func(a, b LedgerRecordOut) int {
-			return compareTimelineDesc(a.CreatedAt, a.ID, b.CreatedAt, b.ID)
-		})
-		total := len(all)
-		if offset >= total {
-			return []LedgerRecordOut{}, total, nil
-		}
-		endIdx := min(total, offset+limit)
-		return all[offset:endIdx], total, nil
-	}
-
-	where := append([]string(nil), baseWhere...)
-	args := append([]any(nil), baseArgs...)
-	if filter.days > 0 {
-		start, end := UTCDayWindow(s.nowUTC(), filter.days)
-		where = append(where, utcTimelineWindowSQL)
-		args = append(args, start.Format(time.DateOnly), end.Format(time.DateOnly))
-	}
-	whereClause := "WHERE " + strings.Join(where, " AND ")
-
-	var total int
-	if err := reader.QueryRowContext(ctx, "SELECT COUNT(1) FROM ledger_records "+whereClause, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-
-	qArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := reader.QueryContext(
-		ctx,
-		`SELECT id, account_id, account_alias, node_id, gpu_type,
 		        duration_minutes, cu_consumed, balance_adjustment_cu, mode, note, created_at
 		 FROM ledger_records `+whereClause+`
 		 ORDER BY `+utcTimelineOrderSQL+` LIMIT ? OFFSET ?`,
-		qArgs...,
-	)
+			qArgs...,
+		)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -987,17 +937,17 @@ func (s *Service) exportRecordsCSV(ctx context.Context, query ledgerRecordFilter
 	if err := w.Error(); err != nil {
 		return ledgerCSV{}, err
 	}
-	filename := fmt.Sprintf("colab-nexus-ledger-%s.csv", s.nowUTC().Format("20060102"))
+	filename := fmt.Sprintf("colab-nexus-ledger-%s.csv", filter.now.Format("20060102"))
 	return ledgerCSV{body: buf.Bytes(), filename: filename, exported: len(items), matched: matched}, nil
 }
 
 func sanitizeCSVCell(v string) string {
-	trimmed := strings.TrimSpace(v)
+	trimmed := strings.TrimLeftFunc(strings.TrimSpace(v), func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) })
 	if trimmed == "" {
 		return ""
 	}
 	switch trimmed[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	case '=', '+', '-', '@':
 		return "'" + trimmed
 	default:
 		return trimmed
@@ -1196,80 +1146,26 @@ func (s *Service) ListAuditLogs(
 		return nil, 0, err
 	}
 
+	var rows *sql.Rows
+	var total int
 	if hasNonCanonical != 0 {
-		where := append([]string(nil), baseWhere...)
-		args := append([]any(nil), baseArgs...)
-		var startDay, endDay time.Time
-		if days > 0 {
-			startDay, endDay = UTCDayWindow(now, days)
-			where = append(where, "(("+utcTimelineWindowSQL+") OR NOT ("+utcTimelineIsCanonicalSQL+"))")
-			args = append(args, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly))
+		rows, total, err = precisePage(ctx, tx, "audit_logs", "id,actor,action,resource,status,detail,metadata_json,created_at", baseWhere, baseArgs, now, days, limit, offset)
+	} else {
+		whereClause, args := auditLogFilter(now, action, actor, statusFilter, days)
+
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM audit_logs "+whereClause, args...).Scan(&total); err != nil {
+			return nil, 0, err
 		}
-		whereClause := ""
-		if len(where) > 0 {
-			whereClause = "WHERE " + strings.Join(where, " AND ")
-		}
-		rows, err := tx.QueryContext(
+
+		qArgs := append(append([]any{}, args...), limit, offset)
+		rows, err = tx.QueryContext(
 			ctx,
 			`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
-			 FROM audit_logs `+whereClause,
-			args...,
-		)
-		if err != nil {
-			return nil, 0, err
-		}
-		defer rows.Close()
-
-		all := make([]AuditLogOut, 0)
-		for rows.Next() {
-			var (
-				a       AuditLogOut
-				metaRaw string
-			)
-			if scanErr := rows.Scan(&a.ID, &a.Actor, &a.Action, &a.Resource, &a.Status, &a.Detail, &metaRaw, &a.CreatedAt); scanErr != nil {
-				return nil, 0, scanErr
-			}
-			if days > 0 {
-				if _, ok := inUTCTimelineWindow(a.CreatedAt, startDay, endDay); !ok {
-					continue
-				}
-			}
-			a.Metadata = make(map[string]any)
-			_ = json.Unmarshal([]byte(metaRaw), &a.Metadata)
-			all = append(all, a)
-		}
-		if err := rows.Err(); err != nil {
-			return nil, 0, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, 0, err
-		}
-		slices.SortFunc(all, func(a, b AuditLogOut) int {
-			return compareTimelineDesc(a.CreatedAt, a.ID, b.CreatedAt, b.ID)
-		})
-		total := len(all)
-		if offset >= total {
-			return []AuditLogOut{}, total, nil
-		}
-		endIdx := min(total, offset+limit)
-		return all[offset:endIdx], total, nil
-	}
-
-	whereClause, args := auditLogFilter(now, action, actor, statusFilter, days)
-
-	var total int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM audit_logs "+whereClause, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-
-	qArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
 		 FROM audit_logs `+whereClause+`
 		 ORDER BY `+utcTimelineOrderSQL+` LIMIT ? OFFSET ?`,
-		qArgs...,
-	)
+			qArgs...,
+		)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1317,72 +1213,27 @@ func (s *Service) ExportAuditLogs(ctx context.Context, action, actor, statusFilt
 		return AuditExportOut{}, err
 	}
 
+	var rows *sql.Rows
+	out := AuditExportOut{ExportedAt: now, WindowDays: days, Sanitized: true, Items: []AuditExportItem{}}
 	if hasNonCanonical != 0 {
-		where := append([]string(nil), baseWhere...)
-		args := append([]any(nil), baseArgs...)
-		var startDay, endDay time.Time
-		if days > 0 {
-			startDay, endDay = UTCDayWindow(now, days)
-			where = append(where, "(("+utcTimelineWindowSQL+") OR NOT ("+utcTimelineIsCanonicalSQL+"))")
-			args = append(args, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly))
-		}
-		whereClause := ""
-		if len(where) > 0 {
-			whereClause = "WHERE " + strings.Join(where, " AND ")
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT id, created_at, actor, action, resource, status, detail FROM audit_logs `+whereClause, args...)
-		if err != nil {
-			return AuditExportOut{}, err
-		}
-		defer rows.Close()
-		type auditExportRow struct {
-			id   string
-			item AuditExportItem
-		}
-		all := make([]auditExportRow, 0)
-		for rows.Next() {
-			var row auditExportRow
-			if err := rows.Scan(&row.id, &row.item.CreatedAt, &row.item.Actor, &row.item.Action, &row.item.Resource, &row.item.Status, &row.item.Detail); err != nil {
-				return AuditExportOut{}, err
-			}
-			if days > 0 {
-				if _, ok := inUTCTimelineWindow(row.item.CreatedAt, startDay, endDay); !ok {
-					continue
-				}
-			}
-			if row.item.Actor == "" {
-				row.item.Actor = "系统"
-			}
-			all = append(all, row)
-		}
-		if err := rows.Err(); err != nil {
-			return AuditExportOut{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return AuditExportOut{}, err
-		}
-		slices.SortFunc(all, func(a, b auditExportRow) int {
-			return compareTimelineDesc(a.item.CreatedAt, a.id, b.item.CreatedAt, b.id)
-		})
-		limit := min(len(all), 10000)
-		out := AuditExportOut{ExportedAt: now, WindowDays: days, Total: len(all), Sanitized: true, Items: make([]AuditExportItem, 0, limit)}
-		for i := 0; i < limit; i++ {
-			out.Items = append(out.Items, all[i].item)
-		}
-		return out, nil
-	}
-
-	filter, args := auditLogFilter(now, action, actor, statusFilter, days)
-	rows, err := tx.QueryContext(ctx, `SELECT created_at, actor, action, resource, status, detail, COUNT(*) OVER()
+		rows, out.Total, err = precisePage(ctx, tx, "audit_logs", "created_at,actor,action,resource,status,detail", baseWhere, baseArgs, now, days, 10000, 0)
+	} else {
+		filter, args := auditLogFilter(now, action, actor, statusFilter, days)
+		rows, err = tx.QueryContext(ctx, `SELECT created_at, actor, action, resource, status, detail, COUNT(*) OVER()
 		FROM audit_logs `+filter+` ORDER BY `+utcTimelineOrderSQL+` LIMIT 10000`, args...)
+	}
 	if err != nil {
 		return AuditExportOut{}, err
 	}
 	defer rows.Close()
-	out := AuditExportOut{ExportedAt: now, WindowDays: days, Sanitized: true, Items: []AuditExportItem{}}
+
 	for rows.Next() {
 		var item AuditExportItem
-		if err := rows.Scan(&item.CreatedAt, &item.Actor, &item.Action, &item.Resource, &item.Status, &item.Detail, &out.Total); err != nil {
+		dest := []any{&item.CreatedAt, &item.Actor, &item.Action, &item.Resource, &item.Status, &item.Detail}
+		if hasNonCanonical == 0 {
+			dest = append(dest, &out.Total)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return AuditExportOut{}, err
 		}
 		if item.Actor == "" {
@@ -1412,7 +1263,9 @@ func (s *Service) writeAudit(ctx context.Context, actor, action, resource, statu
 			metaRaw = string(b)
 		}
 	}
-	_ = db.RunWithRetry(ctx, 3, func() error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := db.RunWithRetry(ctx, 3, func() error {
 		_, err := s.store.SQL.ExecContext(
 			ctx,
 			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
@@ -1421,6 +1274,9 @@ func (s *Service) writeAudit(ctx context.Context, actor, action, resource, statu
 		)
 		return err
 	})
+	if err != nil {
+		slog.Error("写入账本审计失败", "action", action, "error_type", fmt.Sprintf("%T", err))
+	}
 }
 
 // escapeLikePattern 转义模糊匹配通配符（反斜杠、百分号与下划线），防止用户搜索词被当作 SQL 通配符扩大范围。

@@ -81,7 +81,7 @@ func (s *Service) preflightExpiryWithReader(ctx context.Context, reader ledgerRe
 	rows, err := reader.QueryContext(ctx, `
 		SELECT b.account_id, b.expires_at, SUM(b.remaining_cu)
 		FROM cu_batches b JOIN accounts ON accounts.id = b.account_id
-		WHERE b.remaining_cu > 0 AND accounts.status IN ('active','cooldown')
+		WHERE b.remaining_cu > 0 AND accounts.status NOT IN ('frozen','paused','disabled','expired')
 		  AND `+core.AccountBalanceReportedSQL+`
 		GROUP BY b.account_id, b.expires_at
 		ORDER BY b.account_id, b.expires_at`)
@@ -233,14 +233,14 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		ctx,
 		`SELECT
 		   (SELECT COUNT(1) FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid')),
-		   (SELECT COUNT(1) FROM pool_nodes WHERE source_type = 'ssh' AND status <> 'stopped'),
+		   (SELECT COUNT(1) FROM pool_nodes WHERE source_type = 'ssh' AND mode = ? AND status IN ('running','warm')),
 		   (SELECT COUNT(1) FROM proxy_nodes WHERE enabled = 1),
 		   (SELECT COUNT(1) FROM proxy_nodes WHERE enabled = 1 AND last_test_ok = 1),
 		   (SELECT COUNT(1) FROM pool_nodes WHERE mode = ? AND status IN ('running', 'warm')),
 		   (SELECT COUNT(1) FROM pool_nodes WHERE mode = ? AND status = 'orphan'),
 		   (SELECT COUNT(1) FROM recipe_deployments WHERE mode = ? AND status = 'running'),
 		   (SELECT COUNT(1) FROM gateway_keys WHERE enabled = 1)`,
-		mode, mode, mode,
+		mode, mode, mode, mode,
 	).Scan(
 		&activeAccs, &sshNodes,
 		&enabledProxies, &healthyProxy,

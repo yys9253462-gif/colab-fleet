@@ -278,7 +278,14 @@ func RoundFloat(val float64, decimals int) float64 {
 		return 0
 	}
 	p := math.Pow(10, float64(decimals))
-	return math.Round(val*p) / p
+	if p == 0 || math.IsInf(val*p, 0) || math.IsInf(p, 0) {
+		return 0
+	}
+	rounded := math.Round(val*p) / p
+	if rounded == 0 || math.IsInf(rounded, 0) {
+		return 0
+	}
+	return rounded
 }
 
 // MaskProxyURL 脱敏代理地址，抹除用户名与密码并仅保留协议与主机端口。
