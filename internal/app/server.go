@@ -156,11 +156,6 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	}
 	recipesSvc := recipes.NewService(store, settings, cat, evBus, bridge)
 	recipesSvc.SetVault(vault)
-	recipesSvc.SetNodeTelemetryCallback(func(nodeID string, tempC *float64) {
-		if tempC != nil {
-			poolSvc.SetNodeTemperature(nodeID, *tempC)
-		}
-	})
 	recipesSvc.SetOnNodeReset(poolSvc.InvalidateRemoteNode)
 	gwSvc := gateway.NewService(
 		store,

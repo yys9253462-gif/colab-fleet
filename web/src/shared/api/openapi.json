@@ -7216,7 +7216,7 @@
             "type": "string"
           },
           "expected_etag": {
-            "description": "可选乐观锁：期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突",
+            "description": "填写 new 表示仅新建，或填写期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突",
             "maxLength": 128,
             "type": "string"
           },
@@ -7495,6 +7495,10 @@
               "null"
             ]
           },
+          "server_time": {
+            "description": "服务端当前 UTC 时间",
+            "type": "string"
+          },
           "total": {
             "description": "活跃会话总数",
             "format": "int64",
@@ -7708,6 +7712,11 @@
           "description": {
             "description": "新用途说明",
             "maxLength": 240,
+            "type": "string"
+          },
+          "expected_updated_at": {
+            "description": "编辑前的更新时间，如已变更返回 409",
+            "maxLength": 64,
             "type": "string"
           },
           "title": {

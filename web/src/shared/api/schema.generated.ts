@@ -5415,7 +5415,7 @@ export interface components {
         RemoteFileWriteInput: {
             /** @description 文件文本内容 */
             content: string;
-            /** @description 可选乐观锁：期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突 */
+            /** @description 填写 new 表示仅新建，或填写期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突 */
             expected_etag?: string;
             /** @description 可选乐观锁：期望的当前文件最后修改时间（UTC ISO），不匹配时返回 409 冲突 */
             expected_modified_at?: string;
@@ -5526,6 +5526,8 @@ export interface components {
         SessionsOutputBody: {
             /** @description 当前有效管理员会话列表 */
             items: components["schemas"]["SessionItem"][] | null;
+            /** @description 服务端当前 UTC 时间 */
+            server_time?: string;
             /**
              * Format: int64
              * @description 活跃会话总数
@@ -5605,6 +5607,8 @@ export interface components {
             command?: string;
             /** @description 新用途说明 */
             description?: string;
+            /** @description 编辑前的更新时间，如已变更返回 409 */
+            expected_updated_at?: string;
             /** @description 新书签标题 */
             title?: string;
         };
