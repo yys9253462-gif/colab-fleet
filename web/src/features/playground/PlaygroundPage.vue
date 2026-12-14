@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePlaygroundKey } from "./usePlaygroundKey";
 import { lazyModule } from "@/shared/lazyModule";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 统一网关五模态试验场主壳（五模态含语音转写一等公民、可刷新地址栏深链、会话密钥保活、按需懒加载骨架与零碰撞顶栏）
@@ -78,7 +79,6 @@ type GatewayKeyCreateResult = components["schemas"]["GatewayKeyCreateResult"];
 type ActiveTab = PlaygroundTabKey;
 
 const VALID_TABS = new Set<ActiveTab>(["chat", "image", "video", "audio", "transcription"]);
-const SESSION_KEY_STORAGE = "nexus_v2_playground_session_api_key";
 
 const MODALITY_TABS: Array<{ key: ActiveTab; label: string; protocol: string }> = [
   { key: "chat", label: "对话", protocol: "openai-chat" },
@@ -96,27 +96,6 @@ const TAB_LABEL_MAP: Record<ActiveTab, string> = {
   transcription: "转写"
 };
 
-function readSessionApiKey(): string {
-  try {
-    return sessionStorage.getItem(SESSION_KEY_STORAGE) || "";
-  } catch {
-    return "";
-  }
-}
-
-function writeSessionApiKey(val: string): void {
-  try {
-    const clean = val.trim();
-    if (clean) {
-      sessionStorage.setItem(SESSION_KEY_STORAGE, clean);
-    } else {
-      sessionStorage.removeItem(SESSION_KEY_STORAGE);
-    }
-  } catch {
-    // 忽略浏览器隐私模式受限
-  }
-}
-
 const route = useRoute();
 const router = useRouter();
 const ui = useUiStore();
@@ -126,8 +105,6 @@ const queryClient = useQueryClient();
 const activeTab = ref<ActiveTab>("chat");
 const selectedModel = ref("");
 const customModelMode = ref(false);
-// 会话级试验场密钥：存于 sessionStorage（同标签切页与 F5 刷新保活防重复签发孤儿密钥，关闭标签即自动销毁）
-const apiKeyInput = ref(readSessionApiKey());
 const keyEditorOpen = ref(false);
 const keysDrawerOpen = ref(false);
 const curlTesterOpen = ref(false);
@@ -140,10 +117,6 @@ watch(activeTab, () => {
 }, { flush: "sync" });
 const lockedLaunchModel = ref("");
 let prefillSeq = 0;
-
-watch(apiKeyInput, (val) => {
-  writeSessionApiKey(val);
-});
 
 const depsQuery = useQuery(deploymentListQuery({ status: "active", limit: 200 }));
 
@@ -245,6 +218,14 @@ const modalityMismatchDep = computed(() => {
   return depTab !== activeTab.value ? selectedDep.value : null;
 });
 
+const { apiKeyInput, receiveDeploymentKey, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
+  usePlaygroundKey(onlineDeployments, currentTabOnlineDeps, computed(() => selectedModel.value.trim()), activeTab);
+
+function followSelectedModel() {
+  useDeploymentKey();
+  keyEditorOpen.value = false;
+}
+
 const hasKey = computed(() => apiKeyInput.value.trim().length > 0);
 const plainKeyChip = computed(() => apiKeyInput.value.trim());
 const testerInitialModality = computed<ActiveTab>(() => activeTab.value);
@@ -271,14 +252,13 @@ function applyLaunchContext(): void {
       prefillSeq += 1;
       prefillPrompt.value = { id: prefillSeq, text: draft.prompt || "", params: resolvedVoiceId ? { voice_selection: "saved:" + resolvedVoiceId } : undefined };
     }
-    if (draft.apiKey) {
-      apiKeyInput.value = draft.apiKey;
+    if (draft.apiKey && targetModel) {
+      receiveDeploymentKey(draft.deploymentId, targetModel, draft.apiKey);
       keyEditorOpen.value = false;
-      ui.notify("success", `已自动锁定模型「${targetModel}」并预填会话密钥`, "仅存于当前标签页会话，关闭标签自动清空");
-    } else if (hasKey.value) {
-      ui.notify("info", `已为您锁定「${TAB_LABEL_MAP[resolvedTab]}」模型「${targetModel}」`, "已自动复用当前标签页会话密钥");
-    } else {
-      ui.notify("info", `已为您锁定「${TAB_LABEL_MAP[resolvedTab]}」模型「${targetModel}」`, "点击右上角「签发」即可 1 秒生成会话密钥并自动保活");
+    }
+    if (targetModel) {
+      ui.notify("info", `已选择「${TAB_LABEL_MAP[resolvedTab]}」模型「${targetModel}」`,
+        usingDeploymentKey.value ? "已使用该部署的专属密钥" : hasKey.value ? "保留当前标签页手动选择的密钥" : "可在上方选择网关密钥");
     }
     syncUrlQuery(resolvedTab, targetModel, resolvedVoiceId);
   } else if (queryTabRaw || queryModel || queryVoiceId) {
@@ -649,7 +629,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         <div
           v-if="hasKey"
           class="key-status active"
-          title="会话保活中：切页或刷新页面均自动保留，关闭标签页自动清除"
+          :title="usingDeploymentKey ? '已自动匹配当前模型的专属密钥' : '使用手动选择的密钥，切换模型时保留'"
         >
           <CheckCircle2 class="h-3.5 w-3.5 shrink-0 text-emerald-500" />
           <span class="min-w-0 max-w-[6rem] truncate font-mono sm:max-w-[11rem]" :title="ui.privacyMask ? undefined : plainKeyChip">{{ ui.privacyMask ? '••••••••' : plainKeyChip }}</span>
@@ -734,7 +714,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         v-if="keyEditorOpen"
         class="key-editor"
       >
-        <span class="shrink-0 text-[11px] font-medium text-nexus-muted">统一网关密钥（仅本标签会话保留）：</span>
+        <span class="shrink-0 text-[11px] font-medium text-nexus-muted">{{ usingDeploymentKey ? '模型专属密钥 · 随模型切换' : '手动选择 · 仅当前标签页' }}</span>
         <input
           v-model="apiKeyInput"
           :type="ui.privacyMask ? 'password' : 'text'"
@@ -745,6 +725,9 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
           @keydown.enter="confirmKeyInput($event)"
           @keydown.escape.stop="keyEditorOpen = false"
         />
+        <button v-if="canUseDeploymentKey" type="button" class="gateway-tool" @click="followSelectedModel">
+          使用模型专属密钥
+        </button>
         <button
           v-if="hasKey"
           type="button"
@@ -825,6 +808,9 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     <KeepAlive>
     <ChatPanel
       v-if="!unavailableModel && activeTab === 'chat'"
+      :can-use-deployment-key="canUseDeploymentKey && !keyEditorOpen"
+      @use-deployment-key="followSelectedModel"
+      @open-key-editor="handleOpenKeyEditor"
       :model="selectedModel"
       :api-key="apiKeyInput"
       :issuing-key="quickIssueKeyMutation.isPending.value"

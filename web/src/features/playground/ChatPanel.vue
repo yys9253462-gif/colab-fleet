@@ -48,12 +48,15 @@ const props = defineProps<{
   model: string;
   apiKey: string;
   issuingKey?: boolean;
+  canUseDeploymentKey?: boolean;
   prefillPrompt?: { id: number; text: string; params?: Record<string, unknown> } | null;
 }>();
 
 const emit = defineEmits<{
   (e: "archive", payload: PlaygroundArchiveResult): void;
   (e: "request-quick-key"): void;
+  (e: "use-deployment-key"): void;
+  (e: "open-key-editor"): void;
 }>();
 
 const ui = useUiStore();
@@ -67,6 +70,7 @@ const maxTokensInput = ref<string | number>("");
 const streaming = ref(false);
 const errorText = ref("");
 const missingKeyError = ref(false);
+const deniedKey = ref(false);
 const clearConfirmOpen = ref(false);
 const editingMsgId = ref<string | null>(null);
 const editingDraft = ref("");
@@ -125,9 +129,10 @@ watch(
 );
 
 watch(
-  () => props.apiKey,
-  (val) => {
-    if (val.trim() && missingKeyError.value) {
+  () => [props.apiKey, props.model] as const,
+  ([val]) => {
+    if (deniedKey.value || (val.trim() && missingKeyError.value)) {
+      deniedKey.value = false;
       missingKeyError.value = false;
       errorText.value = "";
     }
@@ -179,6 +184,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   const prompt = (overrideText ?? inputText.value).trim();
   if (!prompt || streaming.value) return;
   missingKeyError.value = false;
+  deniedKey.value = false;
   const model = props.model.trim();
   if (!model) {
     errorText.value = "请先在上方选择或输入目标在线模型标识";
@@ -273,6 +279,10 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
         parsed = JSON.parse(errBody) as Record<string, unknown>;
       } catch {
         parsed = null;
+      }
+      if (res.status === 403 && /insufficient_scope|缺少.*作用域/.test(errBody)) {
+        deniedKey.value = true;
+        throw new Error("当前密钥没有对话权限（chat）。请改用当前模型的专属密钥，或选择有对话权限的密钥后重新发送。");
       }
       throw new Error(translateHttpError(res.status, parsed, errBody));
     }
@@ -756,6 +766,14 @@ onBeforeUnmount(() => {
         class="mx-3.5 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
       >
         <span>{{ errorText }}</span>
+        <button
+          v-if="deniedKey"
+          type="button"
+          class="nexus-btn-secondary min-h-9 text-xs"
+          @click="canUseDeploymentKey ? emit('use-deployment-key') : emit('open-key-editor')"
+        >
+          {{ canUseDeploymentKey ? "使用模型专属密钥" : "更换密钥" }}
+        </button>
         <button
           v-if="missingKeyError"
           type="button"

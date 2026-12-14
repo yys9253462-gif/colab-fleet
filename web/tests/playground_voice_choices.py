@@ -217,6 +217,10 @@ class PlaygroundVoiceChoicesTest(unittest.TestCase):
                     if response.ok and "/v1/audio/" in response.url else None)
             try:
                 open_audio(page, self.origin, self.models["vox"])
+                # 后续会手输未部署的兼容模型，此处显式改用通用演练密钥。
+                expect(page.get_by_title("已自动匹配当前模型的专属密钥", exact=True)).to_be_visible()
+                page.get_by_role("button", name="换", exact=True).click()
+                page.get_by_role("button", name="清除", exact=True).click()
                 issue_key(page)
                 for key, check in (("设计与归档", self.design), ("固定与混合音色", self.fixed),
                                    ("录音与训练", self.personal), ("音乐与转写", self.music_asr),
@@ -243,7 +247,8 @@ class PlaygroundVoiceChoicesTest(unittest.TestCase):
                     errors = watch_errors(page)
                     model = self.models["omni"]
                     open_audio(page, self.origin, model)
-                    issue_key(page)
+                    expect(page.get_by_title("已自动匹配当前模型的专属密钥", exact=True)).to_be_visible()
+                    expect(page.get_by_role("button", name="签发", exact=True)).to_have_count(0)
                     select_label(choice(page), "组合声音属性")
                     expect(page.get_by_role("textbox", name="音色设计", exact=True)).to_have_count(0)
                     accent = page.get_by_role("combobox", name="口音或方言", exact=True)
