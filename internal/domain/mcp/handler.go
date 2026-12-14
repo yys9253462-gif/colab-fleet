@@ -94,7 +94,7 @@ func MountMCP(r chi.Router, svc *Service) {
 				if statusCode <= 0 {
 					statusCode = http.StatusUnauthorized
 				}
-				if statusCode == http.StatusUnauthorized && strings.TrimSpace(keyID) == "" {
+				if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 					svc.recordAnonAuthFailure(clientSource)
 				}
 				safeErrMsg := sanitizePublicAuthError(statusCode, err.Error())

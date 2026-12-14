@@ -458,10 +458,10 @@ type ToolDefinition struct {
 // IsWriteTool 判断目标 MCP 工具是否属于写操作或远端节点触达类工具（仅完整 mcp 作用域可调用，mcp_read 严禁调用）。
 func IsWriteTool(name string) bool {
 	switch strings.TrimSpace(name) {
-	case "exec_code", "claim_or_race_gpu", "unlock_node", "release_node", "deploy_recipe", "list_remote_files":
-		return true
-	default:
+	case "pool_overview", "list_accounts", "list_nodes", "list_models", "list_recipes", "get_billing_summary":
 		return false
+	default:
+		return true
 	}
 }
 
@@ -530,7 +530,7 @@ func ToolsSchema() []ToolDefinition {
 				"properties": map[string]any{
 					"category": map[string]any{"type": "string", "description": "分类不区分大小写，如 llm/uncensored/image/video/audio/custom，省略或填 all 查询全部"},
 					"limit":    map[string]any{"type": "integer", "minimum": 1, "maximum": maxListPageSize, "default": defaultRecipePageSize, "description": "本页最多返回的条数，total 是筛选后的总数"},
-					"offset":   map[string]any{"type": "integer", "minimum": 0, "default": 0, "description": "按分类、名称和编号升序排列，跳过前多少条符合条件的配方"},
+					"offset":   map[string]any{"type": "integer", "minimum": 0, "maximum": maxListPageOffset, "default": 0, "description": "按分类、名称和编号升序排列，跳过前多少条符合条件的配方"},
 				},
 				"additionalProperties": false,
 			},
@@ -555,7 +555,7 @@ func ToolsSchema() []ToolDefinition {
 					"node_id":         map[string]any{"type": "string", "description": "目标节点编号"},
 					"language":        map[string]any{"type": "string", "enum": []string{"bash", "python"}, "default": "bash"},
 					"code":            map[string]any{"type": "string", "description": "待执行命令或代码"},
-					"timeout_seconds": map[string]any{"type": "integer", "default": 30},
+					"timeout_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 600, "default": 30},
 				},
 				"required":             []string{"node_id", "code"},
 				"additionalProperties": false,
@@ -750,9 +750,14 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 
 	toolName := strings.TrimSpace(params.Name)
 	if isReadOnlyScope(ctx) && IsWriteTool(toolName) {
-		return rpcErr(id, ErrCodeForbidden, fmt.Sprintf("当前密钥仅拥有只读 MCP 权限（mcp_read），禁止调用写操作或远端触达工具「%s」，请更换包含完整 mcp 作用域的密钥", toolName))
+		return rpcErr(id, ErrCodeForbidden, fmt.Sprintf("当前密钥仅拥有只读 MCP 权限（mcp_read），禁止调用写操作或远端触达工具「%s」，请更换包含完整 mcp 作用域的密钥", sanitizeAuditMethod(toolName)))
 	}
 
+	if IsWriteTool(toolName) {
+		if err := validateWriteArguments(toolName, params.Arguments); err != nil {
+			return rpcOK(id, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": err.Error()}}})
+		}
+	}
 	var data map[string]any
 	var err error
 	switch toolName {
