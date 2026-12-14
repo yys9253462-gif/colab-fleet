@@ -54,15 +54,15 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 			return []map[string]any{}, true
 		}
 		if rest != "" && strings.HasPrefix(rest, "[") {
-			flowText := rest
-			nextIdx := i + 1
-			for !isBalancedFlow(flowText) && nextIdx < len(lines) {
-				flowText += " " + lines[nextIdx].text
-				nextIdx++
+			flowText, _, complete := collectFlow(rest, lines, i+1, nil)
+			if !complete {
+				return nil, false
 			}
-			if arr, ok := parseFlowSequence(flowText); ok {
-				return toMapSlice(arr), true
+			arr, ok := parseFlowSequence(flowText)
+			if !ok {
+				return nil, false
 			}
+			return toMapSlice(arr), true
 		}
 		startIdx = i + 1
 		baseIndent = ln.indent
@@ -98,13 +98,9 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 		}
 		afterDash := strings.TrimSpace(ln.text[1:])
 		if strings.HasPrefix(afterDash, "{") {
-			flowText := afterDash
-			nextIdx := i + 1
-			for !isBalancedFlow(flowText) && nextIdx < len(block) &&
-				(block[nextIdx].indent > listIndent || (block[nextIdx].indent == listIndent && !isYAMLListMarker(block[nextIdx].text))) {
-				flowText += " " + block[nextIdx].text
-				nextIdx++
-			}
+			flowText, nextIdx, _ := collectFlow(afterDash, block, i+1, func(l yamlLine) bool {
+				return l.indent > listIndent || (l.indent == listIndent && !isYAMLListMarker(l.text))
+			})
 			if m, ok := parseFlowMapping(flowText); ok {
 				proxies = append(proxies, m)
 			}
@@ -172,23 +168,17 @@ func parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[str
 			// 兼容块级映射中跨行的流式对象或流式数组（如 ws-opts: {\n path: /ws\n}），
 			// 同时在未闭合单边左括号标量（如 name: [US 洛杉矶）遇到同缩进键值对或无法闭合时止损回退，绝不吞噬后续字段。
 			if (strings.HasPrefix(valStr, "{") || strings.HasPrefix(valStr, "[")) && !isBalancedFlow(valStr) {
-				flowText := valStr
-				nextIdx := i + 1
-				aborted := false
-				for !isBalancedFlow(flowText) && nextIdx < len(lines) && lines[nextIdx].indent >= baseIndent {
-					if lines[nextIdx].indent == baseIndent {
-						t := lines[nextIdx].text
-						if !strings.HasPrefix(t, "}") && !strings.HasPrefix(t, "]") {
-							if k2, _, hasC := splitYAMLKeyValue(t); hasC && k2 != "" {
-								aborted = true
-								break
-							}
-						}
+				flowText, nextIdx, complete := collectFlow(valStr, lines, i+1, func(l yamlLine) bool {
+					if l.indent != baseIndent {
+						return l.indent > baseIndent
 					}
-					flowText += " " + lines[nextIdx].text
-					nextIdx++
-				}
-				if !aborted && isBalancedFlow(flowText) {
+					if strings.HasPrefix(l.text, "}") || strings.HasPrefix(l.text, "]") {
+						return true
+					}
+					k, _, has := splitYAMLKeyValue(l.text)
+					return !has || k == ""
+				})
+				if complete {
 					result[key] = parseYAMLValue(flowText)
 					i = nextIdx
 					continue
@@ -250,12 +240,7 @@ func parseYAMLBlockSequence(lines []yamlLine, start int, baseIndent int) ([]any,
 			continue
 		}
 		if strings.HasPrefix(after, "{") || strings.HasPrefix(after, "[") {
-			flowText := after
-			nextIdx := i + 1
-			for !isBalancedFlow(flowText) && nextIdx < len(lines) && lines[nextIdx].indent >= baseIndent {
-				flowText += " " + lines[nextIdx].text
-				nextIdx++
-			}
+			flowText, nextIdx, _ := collectFlow(after, lines, i+1, func(l yamlLine) bool { return l.indent >= baseIndent })
 			arr = append(arr, parseYAMLValue(flowText))
 			i = nextIdx
 			continue
@@ -267,17 +252,26 @@ func parseYAMLBlockSequence(lines []yamlLine, start int, baseIndent int) ([]any,
 }
 
 func parseYAMLValue(raw string) any {
+	var f flowParser
+	v := f.value(raw, 0)
+	if f.invalid {
+		return nil
+	}
+	return v
+}
+
+func (f *flowParser) value(raw string, depth int) any {
 	s := strings.TrimSpace(raw)
 	if s == "" || s == "~" || strings.EqualFold(s, "null") {
 		return nil
 	}
 	if strings.HasPrefix(s, "{") {
-		if m, ok := parseFlowMapping(s); ok {
+		if m, ok := f.mapping(s, depth); ok {
 			return m
 		}
 	}
 	if strings.HasPrefix(s, "[") {
-		if arr, ok := parseFlowSequence(s); ok {
+		if arr, ok := f.sequence(s, depth); ok {
 			return arr
 		}
 	}
@@ -346,7 +340,7 @@ func (b *flowBudget) accept(indent int, line string) bool {
 				b.items++
 			}
 		}
-		if b.depth > 32 || b.items > 200000 {
+		if b.depth > maxFlowDepth || b.items > 200000 {
 			return false
 		}
 	}

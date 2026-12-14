@@ -6,7 +6,21 @@ import (
 	"strings"
 )
 
+const maxFlowDepth = 32
+
+// 真实递归和行级预检分别限深。无论缩进如何，进入新容器时都要检查深度。
+type flowParser struct{ invalid bool }
+
 func parseFlowMapping(raw string) (map[string]any, bool) {
+	var f flowParser
+	return f.mapping(raw, 0)
+}
+
+func (f *flowParser) mapping(raw string, depth int) (map[string]any, bool) {
+	if f.invalid || depth >= maxFlowDepth {
+		f.invalid = true
+		return nil, false
+	}
 	s := strings.TrimSpace(raw)
 	if !isSingleWrappedFlow(s, '{', '}') {
 		return nil, false
@@ -22,12 +36,24 @@ func parseFlowMapping(raw string) (map[string]any, bool) {
 		if !ok || k == "" {
 			continue
 		}
-		res[k] = parseYAMLValue(v)
+		res[k] = f.value(v, depth+1)
+		if f.invalid {
+			return nil, false
+		}
 	}
 	return res, true
 }
 
 func parseFlowSequence(raw string) ([]any, bool) {
+	var f flowParser
+	return f.sequence(raw, 0)
+}
+
+func (f *flowParser) sequence(raw string, depth int) ([]any, bool) {
+	if f.invalid || depth >= maxFlowDepth {
+		f.invalid = true
+		return nil, false
+	}
 	s := strings.TrimSpace(raw)
 	if !isSingleWrappedFlow(s, '[', ']') {
 		return nil, false
@@ -43,7 +69,10 @@ func parseFlowSequence(raw string) ([]any, bool) {
 		if p == "" {
 			continue
 		}
-		res = append(res, parseYAMLValue(p))
+		res = append(res, f.value(p, depth+1))
+		if f.invalid {
+			return nil, false
+		}
 	}
 	return res, true
 }
@@ -322,64 +351,99 @@ func stripYAMLComment(line string) string {
 	return line
 }
 
-func isBalancedFlow(s string) bool {
-	depthBrace := 0
-	depthBracket := 0
-	inSingle := false
-	inDouble := false
-	escaped := false
-	for i := 0; i < len(s); i++ {
+type flowBalance struct {
+	depthBrace, depthBracket    int
+	inSingle, inDouble, escaped bool
+}
+
+func (b *flowBalance) scan(s string, start int) bool {
+	for i := start; i < len(s); i++ {
 		ch := s[i]
-		if escaped {
-			escaped = false
+		if b.escaped {
+			b.escaped = false
 			continue
 		}
-		if inDouble {
+		if b.inDouble {
 			if ch == '\\' {
-				escaped = true
+				b.escaped = true
 			} else if ch == '"' {
-				inDouble = false
+				b.inDouble = false
 			}
 			continue
 		}
-		if inSingle {
+		if b.inSingle {
 			if ch == '\'' {
 				if i+1 < len(s) && s[i+1] == '\'' {
 					i++
 					continue
 				}
-				inSingle = false
+				b.inSingle = false
 			}
 			continue
 		}
 		switch ch {
 		case '"':
 			if isQuoteStart(s, i) {
-				inDouble = true
+				b.inDouble = true
 			}
 		case '\'':
 			if isQuoteStart(s, i) {
-				inSingle = true
+				b.inSingle = true
 			}
 		case '{':
 			if isQuoteStart(s, i) {
-				depthBrace++
+				b.depthBrace++
 			}
 		case '}':
-			if depthBrace > 0 && isFlowCloseToken(s, i) {
-				depthBrace--
+			if b.depthBrace > 0 && isFlowCloseToken(s, i) {
+				b.depthBrace--
 			}
 		case '[':
 			if isQuoteStart(s, i) {
-				depthBracket++
+				b.depthBracket++
 			}
 		case ']':
-			if depthBracket > 0 && isFlowCloseToken(s, i) {
-				depthBracket--
+			if b.depthBracket > 0 && isFlowCloseToken(s, i) {
+				b.depthBracket--
 			}
 		}
 	}
-	return depthBrace == 0 && depthBracket == 0 && !inSingle && !inDouble
+	return b.depthBrace == 0 && b.depthBracket == 0 && !b.inSingle && !b.inDouble
+}
+func isBalancedFlow(s string) bool {
+	var b flowBalance
+	return b.scan(s, 0)
+}
+
+// 单块最大体积沿用订阅上限；只扫描追加部分，跨行保留引号、括号和转义状态。
+func collectFlow(first string, lines []yamlLine, next int, accept func(yamlLine) bool) (string, int, bool) {
+	const maxBytes = 4 << 20
+	const maxLines = 65536
+	var b flowBalance
+	if len(first) > maxBytes {
+		return "", next, false
+	}
+	if b.scan(first, 0) {
+		return first, next, true
+	}
+	var text strings.Builder
+	text.WriteString(first)
+	for start := next; next < len(lines); next++ {
+		l := lines[next]
+		if accept != nil && !accept(l) {
+			break
+		}
+		offset := text.Len()
+		if next-start+1 >= maxLines || len(l.text)+1 > maxBytes-offset {
+			return "", next, false
+		}
+		text.WriteByte(' ')
+		text.WriteString(l.text)
+		if b.scan(text.String(), offset) {
+			return text.String(), next + 1, true
+		}
+	}
+	return text.String(), next, false
 }
 
 // isQuoteStart 依据 YAML 标量边界判定位置 i 是否为引号字符串或流式集合起点。
