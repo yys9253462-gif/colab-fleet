@@ -136,7 +136,7 @@ curl() {
 func runIsolatedCleanup(t *testing.T, bash, harness, script string) string {
 	t.Helper()
 	const sandbox = `
-export HOME=. NEXUS_RUN_DIR=./run HF_HUB_CACHE=./hub
+export HOME="$PWD" NEXUS_RUN_DIR="$PWD/run" HF_HUB_CACHE=./hub
 mkdir ./run ./legacy ./hub
 : > ./run/nexus_model_8090.json
 : > ./legacy/nexus_model_8090.json
@@ -144,6 +144,7 @@ mkdir ./run ./legacy ./hub
 rm() {
   for target in "$@"; do
     case "$target" in -f|-rf|--) continue ;; esac
+    case "$target" in "$PWD"/*) target=".${target#"$PWD"}" ;; esac
     printf '%s\n' "$target" >> ./planned-removals
   done
 }

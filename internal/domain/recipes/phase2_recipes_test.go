@@ -69,7 +69,10 @@ func TestPhase2GGUFLayersCustomStartCommandHFEnvAndClientPresets(t *testing.T) {
 		t.Fatalf("自定义部署 EngineType 应为 custom，实际 %s", depCustom.EngineType)
 	}
 	lastCmd := execStub.calls[len(execStub.calls)-1]
-	for _, needle := range []string{"${NEXUS_RUN_DIR}/nexus_custom_runner_8015.sh", "${NEXUS_RUN_DIR}/nexus_custom_8015.log", "sglang.launch_server", "https://hf-mirror.example.test", "FAKE-HF-ENV-TEST-ONLY"} {
+	if strings.Contains(lastCmd, "FAKE-HF-ENV-TEST-ONLY") {
+		t.Fatal("第三方镜像不应附带令牌")
+	}
+	for _, needle := range []string{"${NEXUS_RUN_DIR}/nexus_custom_runner_8015.sh", "${NEXUS_RUN_DIR}/nexus_custom_8015.log", "sglang.launch_server", "https://hf-mirror.example.test"} {
 		if !strings.Contains(lastCmd, needle) {
 			t.Fatalf("自定义部署下发脚本缺少 %s", needle)
 		}

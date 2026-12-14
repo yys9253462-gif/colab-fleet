@@ -15,8 +15,19 @@ def _reference_wav_path(req: _AudReq) -> Optional[str]:
         raise HTTPException(status_code=422, detail="参考录音不是有效的 base64")
     if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise HTTPException(status_code=422, detail="参考录音必须是 WAV")
-    cache_dir = Path(tempfile.gettempdir()) / "nexus_voice_refs"
-    cache_dir.mkdir(mode=0o700, exist_ok=True)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    root = Path(os.environ.get("NEXUS_RUN_DIR") or f"/tmp/colab-nexus-run-{uid}")
+    cache_dir = root / "voice_refs"
+    if (not root.is_absolute() or root in (Path("/"), Path("/tmp")) or ".." in root.parts
+            or any(p.is_symlink() for p in root.parents)):
+        raise HTTPException(status_code=422, detail="参考音频缓存目录不可用")
+    for folder in (root, cache_dir):
+        if not folder.exists():
+            folder.mkdir(mode=0o700, exist_ok=True)
+        st = folder.lstat()
+        if folder.is_symlink() or not folder.is_dir() or (uid is not None and (
+                st.st_uid != uid or st.st_mode & 0o777 != 0o700)):
+            raise HTTPException(status_code=422, detail="参考音频缓存目录权限异常")
     path = cache_dir / (hashlib.sha256(raw).hexdigest()[:32] + ".wav")
     if path.is_symlink() or cache_dir.is_symlink():
         raise HTTPException(status_code=422, detail="参考音频缓存目录不可用")

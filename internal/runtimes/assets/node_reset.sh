@@ -4,7 +4,7 @@
 NEXUS_KILL_ALL_GPU="{{KILL_ALL_GPU}}"
 NEXUS_CLEAR_CACHE="{{CLEAR_CACHE}}"
 NEXUS_KILL_TRAINING="{{KILL_TRAINING}}"
-_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
+{{RUN_PATH}}
 if [ -z "${NEXUS_RUN_DIR:-}" ]; then
   if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
     NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
@@ -12,6 +12,7 @@ if [ -z "${NEXUS_RUN_DIR:-}" ]; then
     NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
   fi
 fi
+_nexus_safe_path "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1; }
 NEXUS_SELF=$$
 # 本脚本自身及其祖先（远端执行用的 shell）的命令行里也含匹配关键字，必须全程排除，防止沿祖先误收集旁系子进程。
 NEXUS_ANCESTORS=" $$ "
@@ -66,6 +67,8 @@ fi
 echo "__NEXUS_RESET_KILLED__:${NEXUS_KILLED}"
 if [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json 2>/dev/null || true
+  # 仅重置时清理已停止引擎的私有副本和未完成暂存。
+  rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs 2>/dev/null || true
   rm -rf "${NEXUS_RUN_DIR}"/probe.* "${NEXUS_RUN_DIR}"/whl.* "${NEXUS_RUN_DIR}"/asr_tmp 2>/dev/null || true
 fi
 rm -f /tmp/nexus_*_runner_*.sh /tmp/nexus_mm_server_*.py /tmp/nexus_asr_server_*.py /tmp/nexus_vllm_*.log /tmp/nexus_gguf_*.log /tmp/nexus_mm_*.log /tmp/nexus_custom_*.log /tmp/nexus_*_path_*.txt 2>/dev/null || true

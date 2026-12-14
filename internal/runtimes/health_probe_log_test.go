@@ -37,6 +37,7 @@ PROC_ALIVE=1
 HTTP_CODE=200
 EXPECTED_LOG="$1"
 NEXUS_RUN_DIR="private run"
+_nexus_run_ok=1
 mkdir "$NEXUS_RUN_DIR" legacy
 base="${EXPECTED_LOG##*/}"
 legacy="legacy/$base"

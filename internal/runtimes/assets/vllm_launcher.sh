@@ -21,22 +21,8 @@ export NEXUS_VLLM_SELECTED_QUANT="{{SELECTED_QUANT}}"
 export NEXUS_VLLM_QUANT_FLAGS="{{QUANT_FLAGS}}"
 export NEXUS_REQUIRE_BNB="{{REQUIRE_BNB}}"
 export NEXUS_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"
-NEXUS_HF_ENDPOINT="{{HF_ENDPOINT}}"
-NEXUS_HF_TOKEN="{{HF_TOKEN}}"
-[ -n "${NEXUS_HF_ENDPOINT:-}" ] && export HF_ENDPOINT="$NEXUS_HF_ENDPOINT"
-export NEXUS_HF_AUTH=0
-if [ -n "${NEXUS_HF_TOKEN:-}" ]; then export HF_TOKEN="$NEXUS_HF_TOKEN" HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN" NEXUS_HF_AUTH=1; fi
-# 将重型安装、预检与启动并入用户私有 0700 目录下的后台 runner（拆清有效 HOME 与 /tmp 回退分支，绝不对 /tmp 或 / 执行 chmod）
-_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
-if [ -n "${NEXUS_RUN_DIR:-}" ]; then
-  _nr="$NEXUS_RUN_DIR"; while [ "$_nr" != "/" ] && [ "${_nr%/}" != "$_nr" ]; do _nr="${_nr%/}"; done
-  case "$_nr" in ""|/|/tmp) echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1 ;; esac
-  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }; mkdir -p "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
-elif [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
-  NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"; for _nd in "$_nh/.cache" "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"; do [ ! -L "$_nd" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }; [ -e "$_nd" ] || mkdir -m 700 "$_nd" 2>/dev/null || true; [ -d "$_nd" ] && [ ! -L "$_nd" ] && [ -O "$_nd" ] || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }; done; chmod 700 "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"
-else
-  NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"; [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }; [ -e "$NEXUS_RUN_DIR" ] || mkdir -m 700 "$NEXUS_RUN_DIR" 2>/dev/null || true; [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
-fi; export NEXUS_RUN_DIR
+{{HF_ENV}}
+{{RUN_DIR}}
 RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_vllm_runner_${NEXUS_VLLM_PORT}.sh"
 LOG_FILE="${NEXUS_RUN_DIR}/nexus_vllm_${NEXUS_VLLM_PORT}.log"
 export NEXUS_VLLM_LOG_FILE="$LOG_FILE"
@@ -108,6 +94,8 @@ def resolve_nightly_wheel(html_text, index_url=INDEX_URL, arch=None, py_ver=None
         hm = re.fullmatch(r"sha256=([0-9a-fA-F]{64})", sp.fragment or "")
         HASHES[clean] = hm.group(1).lower() if hm else ""
         fname = urllib.parse.unquote(sp.path.rsplit("/", 1)[-1])
+        if not re.fullmatch(r"vllm-[A-Za-z0-9._+-]+\.whl", fname):
+            continue
         parts = fname[:-4].split("-") if fname.lower().startswith("vllm-") and fname.lower().endswith(".whl") else []
         if len(parts) < 5:
             continue
@@ -167,11 +155,16 @@ __NEXUS_NIGHTLY_WHL_RESOLVE__
       echo "[自动升级] 夜间版轮子缺少 64 位 sha256 校验摘要，拒绝无验签直链并回退官方夜间索引"
       NEXUS_NIGHTLY_WHL_URL=""
     else
-      NEXUS_WHL_LOCAL="$(mktemp -d "${NEXUS_RUN_DIR:-/tmp}/whl.XXXXXX")/$(python3 -c 'import sys,urllib.parse as p;print(p.unquote(sys.argv[1].rsplit("/",1)[-1]))' "$NEXUS_NIGHTLY_WHL_URL")"
+      local wheel_dir wheel_name
+      wheel_name=$(python3 -c 'import sys,urllib.parse as p;print(p.unquote(sys.argv[1].rsplit("/",1)[-1]))' "$NEXUS_NIGHTLY_WHL_URL") || return 1
+      [[ "$wheel_name" =~ ^vllm-[A-Za-z0-9._+-]+\.whl$ ]] || return 1
+      wheel_dir=$(mktemp -d "${NEXUS_RUN_DIR:-/tmp}/whl.XXXXXX") || return 1
+      [ -n "$wheel_dir" ] || return 1
+      NEXUS_WHL_LOCAL="$wheel_dir/$wheel_name"
       if python3 -c 'import hashlib,sys,urllib.parse as p,urllib.request as u;h=hashlib.sha256();r=u.build_opener(type("NoRedirect",(u.HTTPRedirectHandler,),{"redirect_request":lambda *a:None})()).open(sys.argv[1],timeout=300);f=open(sys.argv[2],"wb");ok=p.urlsplit(r.geturl()).netloc.lower()=="wheels.vllm.ai";[(h.update(c),f.write(c)) for c in iter(lambda:r.read(1<<20),b"")];f.close();sys.exit(0 if ok and h.hexdigest()==sys.argv[3] else 1)' "$NEXUS_NIGHTLY_WHL_URL" "$NEXUS_WHL_LOCAL" "$NEXUS_NIGHTLY_WHL_SHA"; then
         echo "[自动升级] 夜间版轮子 sha256 校验通过"; NEXUS_NIGHTLY_WHL_URL="$NEXUS_WHL_LOCAL"
       else
-        echo "[自动升级] 夜间版轮子下载或 sha256 校验失败，回退官方夜间索引"; rm -rf "${NEXUS_WHL_LOCAL%/*}"; NEXUS_NIGHTLY_WHL_URL=""
+        echo "[自动升级] 夜间版轮子下载或 sha256 校验失败，回退官方夜间索引"; rm -rf -- "$wheel_dir"; NEXUS_NIGHTLY_WHL_URL=""
       fi
     fi
   fi
@@ -181,7 +174,7 @@ __NEXUS_NIGHTLY_WHL_RESOLVE__
       echo "[自动升级] uv 直链安装异常，降级使用 pip 强制覆写夜间版轮子（不重装 torch）..."
       python3 -m pip install -q --force-reinstall --no-deps "$NEXUS_NIGHTLY_WHL_URL" || install_rc=$?
     fi
-    if [ -n "$NEXUS_WHL_LOCAL" ]; then rm -rf "${NEXUS_WHL_LOCAL%/*}"; fi
+    if [ -n "$NEXUS_WHL_LOCAL" ]; then rm -rf -- "$wheel_dir"; fi
     return "$install_rc"
   else
     echo "[自动升级] 未解析到已验签夜间版直链，回退通过官方夜间索引尝试升级..."
@@ -195,7 +188,7 @@ if ! python3 -c "import vllm" >/dev/null 2>&1; then
   command -v uv >/dev/null 2>&1 || python3 -m pip install -q -U uv || true
   if __nexus_is_frontier_model; then
     echo "[阶段 1/4 安装与加速] 识别到前沿架构模型，跳过正式版一步直装官方夜间版 vLLM + 加速组件..."
-    if __nexus_install_nightly_vllm; then NEXUS_NIGHTLY_DONE=1; else echo "[自动升级] 夜间版安装失败，尝试正式版"; __nexus_run_uv_pip -U vllm; fi
+    if __nexus_install_nightly_vllm; then NEXUS_NIGHTLY_DONE=1; else echo "[自动升级] 夜间版安装失败，尝试正式版"; __nexus_run_uv_pip -U vllm || python3 -m pip install -q -U vllm; fi
     # 自定义配方在 vllm 之外声明的依赖不能因走夜间版分支被跳过。
     NEXUS_EXTRA_PKGS=""; for __p in {{INSTALL_PKGS}}; do case "$__p" in vllm|vllm[=\<\>\!~\[]*) ;; *) NEXUS_EXTRA_PKGS="$NEXUS_EXTRA_PKGS $__p" ;; esac; done
     [ -z "$NEXUS_EXTRA_PKGS" ] || __nexus_run_uv_pip -U $NEXUS_EXTRA_PKGS || python3 -m pip install -q -U $NEXUS_EXTRA_PKGS || true
@@ -457,6 +450,8 @@ def pick(cands, reg):
             if rl.startswith(cl + "_") or rl.startswith(cl + "-"): return r
     return ""
 flags = []
+if "--allowed-media-domains" in help_txt:
+    flags.extend(["--allowed-media-domains", "inline-only.invalid"])
 if not skip_reasoning and "--reasoning-parser" in help_txt and r_cands:
     pr = pick(r_cands, collect_registered(("vllm.reasoning", "vllm.reasoning.abs_reasoning_parsers", "vllm.entrypoints.openai.reasoning_parsers"), "ReasoningParserManager", "reasoning_parsers", "--reasoning-parser"))
     if pr: flags.extend(["--reasoning-parser", pr])

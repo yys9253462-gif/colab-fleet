@@ -70,6 +70,7 @@ else: raise AssertionError("non-WAV reference accepted")
 print("CLONE_OK")
 `
 	cmd := exec.Command(py, "-X", "utf8", "-I", "-c", check)
+	cmd.Env = []string{"NEXUS_RUN_DIR=" + t.TempDir()}
 	cmd.Stdin = strings.NewReader(MultimodalServerSource())
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "CLONE_OK") {

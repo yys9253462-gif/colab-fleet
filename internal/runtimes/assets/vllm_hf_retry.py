@@ -19,7 +19,7 @@ def hf_fetch(operation):
             raise
         from huggingface_hub import constants
         official = "https://huggingface.co"
-        for endpoint in (os.environ.get("HF_ENDPOINT", official), constants.ENDPOINT):
+        for endpoint in (os.environ.get("HF_ENDPOINT") or official, constants.ENDPOINT or official):
             if endpoint.rstrip("/").lower() != official:
                 raise
         url = getattr(response, "url", None)

@@ -106,7 +106,7 @@ def _default_voice_lora_dir(env: Optional[Dict[str, str]] = None, uid: Optional[
     src = os.environ if env is None else env
     h = src.get("HOME") or ""
     h_norm = h.rstrip("/")
-    if h_norm and h_norm != "/tmp" and not os.path.islink(h) and os.path.isdir(h):
+    if Path(h_norm).is_absolute() and ".." not in Path(h_norm).parts and h_norm != "/tmp" and not any(os.path.islink(str(p)) for p in (Path(h_norm), *Path(h_norm).parents)) and os.path.isdir(h_norm):
         return str(Path(h_norm) / ".cache" / "colab-nexus" / "voice_loras")
     u = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
     return f"/tmp/colab-nexus-voice-loras-{u}"

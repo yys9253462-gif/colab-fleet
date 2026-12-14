@@ -4,7 +4,7 @@ umask 077
 PORT={{PORT}}
 HPATH='{{HEALTH_PATH}}'
 EXPECTED_LOG='{{EXPECTED_LOG}}'
-_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
+{{RUN_PATH}}
 _nexus_home_ok=0
 if [ -z "${NEXUS_RUN_DIR:-}" ]; then
   if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
@@ -14,9 +14,9 @@ if [ -z "${NEXUS_RUN_DIR:-}" ]; then
     NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
   fi
 fi
-_nr="$NEXUS_RUN_DIR"; while [ "$_nr" != "/" ] && [ "${_nr%/}" != "$_nr" ]; do _nr="${_nr%/}"; done
 NEXUS_PROBE_TMP=""
-if [ "$_nr" != "" ] && [ "$_nr" != "/" ] && [ "$_nr" != "/tmp" ] && [ ! -L "$NEXUS_RUN_DIR" ]; then
+_nexus_run_ok=0
+if _nexus_safe_path "$NEXUS_RUN_DIR"; then
   if [ "$_nexus_home_ok" = "1" ]; then
     _ok=1
     for _nd in "$_nh/.cache" "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"; do
@@ -24,18 +24,19 @@ if [ "$_nr" != "" ] && [ "$_nr" != "/" ] && [ "$_nr" != "/tmp" ] && [ ! -L "$NEX
       [ -e "$_nd" ] || mkdir -m 700 "$_nd" 2>/dev/null || true
       if [ ! -d "$_nd" ] || [ -L "$_nd" ] || [ ! -O "$_nd" ]; then _ok=0; break; fi
     done
-    [ "$_ok" = "1" ] && chmod 700 "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR" 2>/dev/null || true
+    [ "$_ok" = "1" ] && chmod 700 "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR" 2>/dev/null && _nexus_run_ok=1
   else
     [ -e "$NEXUS_RUN_DIR" ] || mkdir -m 700 "$NEXUS_RUN_DIR" 2>/dev/null || true
-    [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" 2>/dev/null || true
+    [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" 2>/dev/null && _nexus_run_ok=1
   fi
 fi
-if [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
+if [ "$_nexus_run_ok" = 1 ] && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   NEXUS_PROBE_TMP=$(mktemp -d "${NEXUS_RUN_DIR}/probe.XXXXXX" 2>/dev/null || true)
 fi
 if [ -z "$NEXUS_PROBE_TMP" ]; then
   NEXUS_PROBE_TMP=$(mktemp -d 2>/dev/null || true)
 fi
+[ -n "$NEXUS_PROBE_TMP" ] && [ -d "$NEXUS_PROBE_TMP" ] || exit 1
 RESP_FILE="${NEXUS_PROBE_TMP}/resp.tmp"
 trap 'rm -rf "$NEXUS_PROBE_TMP" 2>/dev/null || true' EXIT
 
@@ -75,6 +76,7 @@ if [ -n "$EXPECTED_LOG" ]; then
   _exp_base="${EXPECTED_LOG##*/}"
   # 调用方已校验引擎与端口。裸文件名只在私有目录和旧版 /tmp 下按原名查找。
   for _cand in "${NEXUS_RUN_DIR}/${_exp_base}" "/tmp/${_exp_base}"; do
+    if [ "$_nexus_run_ok" != 1 ] && [ "$_cand" != "/tmp/${_exp_base}" ]; then continue; fi
     if _nexus_readable_log "$_cand"; then
       LOG_FILE="$_cand"
       break
@@ -83,6 +85,7 @@ if [ -n "$EXPECTED_LOG" ]; then
 else
   # 兼容早期未传日志名的调用。仅在同目录按修改时间选择，优先私有目录。
   for _dir in "$NEXUS_RUN_DIR" /tmp; do
+    if [ "$_nexus_run_ok" != 1 ] && [ "$_dir" != /tmp ]; then continue; fi
     for _engine in vllm gguf mm custom; do
       _cand="${_dir}/nexus_${_engine}_${PORT}.log"
       if _nexus_readable_log "$_cand" && { [ -z "$LOG_FILE" ] || [ "$_cand" -nt "$LOG_FILE" ]; }; then

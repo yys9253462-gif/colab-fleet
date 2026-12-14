@@ -1,6 +1,6 @@
 # 星穹算力台二代：按目标端口安全精准清理旧推理进程（绝不误杀其他端口服务、隧道守护进程或当前执行会话）
 NEXUS_CLEAN_PORT={{PORT}}
-_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
+{{RUN_PATH}}
 if [ -z "${NEXUS_RUN_DIR:-}" ]; then
   if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
     NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
@@ -9,6 +9,7 @@ if [ -z "${NEXUS_RUN_DIR:-}" ]; then
   fi
 fi
 # 收集本脚本自身及祖先进程号白名单，避免外层 shell 命令行含匹配关键字时误杀正在执行的部署/清理会话。
+_nexus_safe_path "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1; }
 NEXUS_SELF=$$
 NEXUS_ANCESTORS=" $$ "
 _nexus_p=$$

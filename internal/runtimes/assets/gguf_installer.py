@@ -289,6 +289,8 @@ def main():
     # 每个版本解压到独立子目录并清理旧版本：跨版本共用一个目录时，选二进制与拼 LD_LIBRARY_PATH 可能混入旧版 libggml。
     base_root = install_root
     safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", str(tag or "unknown"))[:64]
+    if safe_tag in ("", ".", "..") or (base_root / safe_tag).is_symlink():
+        raise ValueError("安装缓存版本目录无效")
     install_root = base_root / safe_tag
     if install_root.exists():
         shutil.rmtree(install_root, ignore_errors=True)

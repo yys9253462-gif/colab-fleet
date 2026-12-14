@@ -70,13 +70,13 @@ def resolve_private_temp_dir(env=None):
     run_dir = (src.get("NEXUS_RUN_DIR") or "").strip()
     if run_dir:
         rn = run_dir.rstrip("/")
-        if not rn or rn == "/tmp":
+        if not Path(rn).is_absolute() or ".." in Path(rn).parts or rn == "/tmp" or any(p.is_symlink() for p in Path(rn).parents):
             raise RuntimeError("语音转写私有临时目录路径非法")
         chain = [Path(run_dir), Path(run_dir) / "asr_tmp"]
     else:
         home = src.get("HOME") or ""
         h_norm = home.rstrip("/")
-        if h_norm and h_norm != "/tmp" and not os.path.islink(home) and os.path.isdir(home):
+        if Path(h_norm).is_absolute() and ".." not in Path(h_norm).parts and h_norm != "/tmp" and not any(os.path.islink(str(p)) for p in (Path(h_norm), *Path(h_norm).parents)) and os.path.isdir(h_norm):
             hp = Path(h_norm)
             chain = [hp / ".cache", hp / ".cache" / "colab-nexus", hp / ".cache" / "colab-nexus" / "run", hp / ".cache" / "colab-nexus" / "run" / "asr_tmp"]
         else:

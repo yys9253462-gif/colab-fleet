@@ -26,38 +26,8 @@ fi
 export HF_HUB_DOWNLOAD_TIMEOUT="60"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
-NEXUS_HF_ENDPOINT="{{HF_ENDPOINT}}"
-NEXUS_HF_TOKEN="{{HF_TOKEN}}"
-if [ -n "${NEXUS_HF_ENDPOINT:-}" ]; then
-  export HF_ENDPOINT="$NEXUS_HF_ENDPOINT"
-fi
-if [ -n "${NEXUS_HF_TOKEN:-}" ]; then
-  export HF_TOKEN="$NEXUS_HF_TOKEN"
-  export HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN"
-fi
-
-# 阶段 A：在用户私有 0700 目录写入多模态 FastAPI/Uvicorn 服务端源码与后台 runner（拆清有效 HOME 与 /tmp 回退分支，绝不对 /tmp 或 / 执行 chmod）
-_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
-if [ -n "${NEXUS_RUN_DIR:-}" ]; then
-  _nr="$NEXUS_RUN_DIR"; while [ "$_nr" != "/" ] && [ "${_nr%/}" != "$_nr" ]; do _nr="${_nr%/}"; done
-  case "$_nr" in ""|/|/tmp) echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1 ;; esac
-  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
-  mkdir -p "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
-elif [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
-  NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
-  for _nd in "$_nh/.cache" "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"; do
-    [ ! -L "$_nd" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
-    [ -e "$_nd" ] || mkdir -m 700 "$_nd" 2>/dev/null || true
-    [ -d "$_nd" ] && [ ! -L "$_nd" ] && [ -O "$_nd" ] || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
-  done
-  chmod 700 "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"
-else
-  NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
-  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
-  [ -e "$NEXUS_RUN_DIR" ] || mkdir -m 700 "$NEXUS_RUN_DIR" 2>/dev/null || true
-  [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
-fi
-export NEXUS_RUN_DIR
+{{HF_ENV}}
+{{RUN_DIR}}
 SERVER_SCRIPT="${NEXUS_RUN_DIR}/nexus_mm_server_${NEXUS_MM_PORT}.py"
 RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_mm_runner_${NEXUS_MM_PORT}.sh"
 LOG_FILE="${NEXUS_RUN_DIR}/nexus_mm_${NEXUS_MM_PORT}.log"

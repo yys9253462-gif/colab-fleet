@@ -2,6 +2,7 @@
 echo "[分词器预检] 正在检查 Qwen4 兼容词表和对话模板..."
 NEXUS_QWEN4_DIR=$(HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'__NEXUS_QWEN4_COMPAT__'
 import hashlib
+import contextlib
 import os
 from pathlib import Path
 import sys
@@ -63,7 +64,7 @@ def prepare():
         files = verified_files(cached / "tokenizer-compat")
     except Exception:
         files = None
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
+    with tempfile.TemporaryDirectory(dir=root, prefix='.qwen4-stage-') as tmp:
         stage = Path(tmp)
         if files is None:
             # 单独下载，防止强制刷新影响正在使用共享快照的其他模型。
@@ -99,13 +100,15 @@ def preflight(folder):
 
 def main():
     try:
-        folder = prepare()
+        with contextlib.redirect_stdout(sys.stderr):
+            folder = prepare()
     except InvalidSnapshot:
         sys.exit("[分词器预检失败] 兼容分词器文件校验失败，请检查模型镜像或缓存。")
     except Exception:
         sys.exit("[分词器预检失败] 无法下载兼容分词器，请检查模型仓库连接。")
     try:
-        preflight(folder)
+        with contextlib.redirect_stdout(sys.stderr):
+            preflight(folder)
     except Exception:
         sys.exit("[分词器预检失败] 兼容分词器加载失败，请检查 Transformers 和 tokenizers 版本。")
     print(folder)

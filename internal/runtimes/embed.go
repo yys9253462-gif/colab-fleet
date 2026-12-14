@@ -89,7 +89,14 @@ func mustReadAsset(name string) string {
 	if err != nil {
 		panic(fmt.Sprintf("读取内嵌运行时资产 assets/%s 失败: %v", name, err))
 	}
-	return strings.TrimRight(string(raw), "\n")
+	text := strings.TrimRight(string(raw), "\n")
+	for _, key := range []string{"RUN_DIR", "RUN_PATH", "HF_ENV"} {
+		marker := "{{" + key + "}}"
+		if strings.Contains(text, marker) {
+			text = strings.ReplaceAll(text, marker, mustReadAsset(strings.ToLower(key)+".sh"))
+		}
+	}
+	return text
 }
 
 // AllAssets 返回全部内嵌资产文件名与原始字节内容（供静态零 CR 与行数上限单测审计）。
@@ -307,7 +314,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
 		"{{TRUST_REMOTE_CODE_FLAG}}", trustFlag,
 		"{{HF_ENDPOINT}}", hfEndpoint,
-		"{{HF_TOKEN}}", hfToken,
+		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{INSTALL_PKGS}}", quoteShellArgs(pkgs),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
 	)
@@ -359,7 +366,7 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{NGL}}", strconv.Itoa(ngl),
 		"{{PORT}}", strconv.Itoa(port),
 		"{{HF_ENDPOINT}}", hfEndpoint,
-		"{{HF_TOKEN}}", hfToken,
+		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),
 		"{{GGUF_RESOLVER_PY}}", mustReadAsset("gguf_resolver.py"),
 		"{{PORT_GUARD_BLOCK}}", strings.TrimRight(portGuard, "\n"),
@@ -461,7 +468,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 		"{{PREFER_FP16}}", preferFP16,
 		"{{ENV_PROFILE}}", envProfile,
 		"{{HF_ENDPOINT}}", hfEndpoint,
-		"{{HF_TOKEN}}", hfToken,
+		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{INSTALL_PKGS}}", quoteShellArgs(allPkgs),
 		"{{VERIFY_IMPORTS}}", verifyImports,
 		"{{MULTIMODAL_SERVER_PY}}", strings.TrimRight(MultimodalServerSource(), "\n"),
@@ -524,3 +531,16 @@ func VoiceTrainScript() string {
 
 // TranscriptionServer 返回两种内置语音识别引擎共用的字幕服务。
 func TranscriptionServer() string { return mustReadAsset("transcription_server.py") }
+
+// TokenForEndpoint 防止为非官方镜像渲染凭据，即使最终启动脚本不执行也不泄露。
+func TokenForEndpoint(endpoint, token string) string {
+	if endpoint != "" && !strings.EqualFold(strings.TrimSuffix(endpoint, "/"), "https://huggingface.co") {
+		return ""
+	}
+	return token
+}
+
+// CustomLauncherPrelude 复用内置引擎的运行目录与模型仓库初始化逻辑。
+func CustomLauncherPrelude(endpoint, token string) string {
+	return strings.NewReplacer("{{HF_ENDPOINT}}", endpoint, "{{HF_TOKEN}}", TokenForEndpoint(endpoint, token)).Replace(mustReadAsset("hf_env.sh")) + "\n" + mustReadAsset("run_dir.sh") + "\n"
+}

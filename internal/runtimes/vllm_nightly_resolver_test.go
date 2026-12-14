@@ -2,6 +2,7 @@
 package runtimes
 
 import (
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -42,6 +43,7 @@ func TestVLLMNightlyInstallWithoutHash(t *testing.T) {
 	t.Run("无64位摘要拒绝直链回退官方索引", func(t *testing.T) {
 		const commands = `set -e
 unset NEXUS_WHL_LOCAL
+export NEXUS_RUN_DIR=$PWD
 uv() { :; }
 __nexus_run_uv_pip() { echo "uv-args:$*"; return "$uv_result"; }
 python3() {
@@ -62,6 +64,7 @@ uv_result=$1
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cmd := exec.Command(bash, "-s", "--", tc.uv)
+				cmd.Dir = t.TempDir()
 				cmd.Stdin = strings.NewReader(commands + signature + body + "\n}\n__nexus_install_nightly_vllm\necho next-stage\n")
 				out, err := cmd.CombinedOutput()
 				if err != nil && cmd.ProcessState == nil {
@@ -83,6 +86,7 @@ uv_result=$1
 	t.Run("64位摘要验签通过后走本地安装与降级", func(t *testing.T) {
 		const commands = `set -e
 unset NEXUS_WHL_LOCAL
+export NEXUS_RUN_DIR=$PWD
 uv() { :; }
 __nexus_run_uv_pip() { echo "uv-install:$*"; return "$uv_result"; }
 python3() {
@@ -111,13 +115,17 @@ pip_result=$2
 			{"两种安装均失败", "1", "42", true, 42},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				cmd := exec.Command(bash, "-s", "--", tc.uv, tc.pip)
+				cmd := exec.Command(bash, "--noprofile", "--norc", "-s", "--", tc.uv, tc.pip)
+				cmd.Dir = t.TempDir()
 				cmd.Stdin = strings.NewReader(commands + signature + body + "\n}\n__nexus_install_nightly_vllm\necho next-stage\n")
 				out, err := cmd.CombinedOutput()
 				if err != nil && cmd.ProcessState == nil {
 					t.Fatal(err)
 				}
 				logs := string(out)
+				if left, err := os.ReadDir(cmd.Dir); err != nil || len(left) > 0 {
+					t.Errorf("下载暂存目录未清理: %v %v", left, err)
+				}
 				if cmd.ProcessState.ExitCode() != tc.wantCode || !strings.Contains(logs, "sha256 校验通过") ||
 					!strings.Contains(logs, "uv-install:") ||
 					strings.Contains(logs, "pip-install:") != tc.wantPip ||

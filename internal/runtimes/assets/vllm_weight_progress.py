@@ -105,7 +105,7 @@ def observe(snapshot, blobs, weights, log, live, pause, emit, since=0):
         pause()
 
 
-def resolve_log_path(port):
+def resolve_log_path(port, target=None):
     """优先读取启动器导出的用户私有 0700 日志路径，兼容旧版 /tmp 回退，且要求文件名严格匹配目标端口。"""
     expected = f"nexus_vllm_{port}.log"
     candidates = []
@@ -122,7 +122,8 @@ def resolve_log_path(port):
         try:
             st = cand.lstat()
             if stat.S_ISREG(st.st_mode) and (not hasattr(os, "geteuid") or st.st_uid == os.geteuid()):
-                return cand
+                if target is None or os.path.samestat(st, target):
+                    return cand
         except OSError:
             continue
     return None
@@ -134,8 +135,8 @@ def main():
     if parent != os.getppid() or not re.fullmatch(r"[\w.-]+/[\w.-]+", model) or ".." in model:
         return
     # 使用 runner 已经打开的私有目录日志（兼容旧 /tmp 回退），防止同端口重部署后仍报告上一轮下载。
-    name = resolve_log_path(int(os.environ["NEXUS_VLLM_PORT"]))
     target = os.fstat(1)
+    name = resolve_log_path(int(os.environ["NEXUS_VLLM_PORT"]), target)
     if name is None or not stat.S_ISREG(target.st_mode):
         return
     since = time.time() - 2

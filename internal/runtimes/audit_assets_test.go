@@ -553,13 +553,14 @@ exec(compile(ast.Module(body=fns,type_ignores=[]),"audio","exec"))
 with tempfile.TemporaryDirectory() as td:
  tempfile.tempdir=td
  VOICE_LORA_DIR=td
+ os.environ['NEXUS_RUN_DIR']=td
  try:_trained_dir("invalid","model.safetensors")
  except HTTPException as ex:assert ex.status_code==422
  else:raise AssertionError
  for n in range(40):
   raw=b"RIFF"+b"0000WAVE"+bytes([n])*36
   _reference_wav_path(SimpleNamespace(reference_audio_b64=base64.b64encode(raw)))
- assert len(list(Path(td,"nexus_voice_refs").glob("*.wav")))<=32
+ assert len(list(Path(td,"voice_refs").glob("*.wav")))==32
 `)
 	cmd.Env = append(os.Environ(), "PYTHONUTF8=1")
 	cmd.Stdin = strings.NewReader(mustReadAsset("multimodal_voices.py"))

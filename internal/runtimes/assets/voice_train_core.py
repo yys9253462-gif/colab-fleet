@@ -27,7 +27,7 @@ def _default_lora_cache(env=None, uid=None):
     src = os.environ if env is None else env
     h = src.get("HOME") or ""
     h_norm = h.rstrip("/")
-    if h_norm and h_norm != "/tmp" and not os.path.islink(h) and os.path.isdir(h):
+    if Path(h_norm).is_absolute() and ".." not in Path(h_norm).parts and h_norm != "/tmp" and not any(os.path.islink(str(p)) for p in (Path(h_norm), *Path(h_norm).parents)) and os.path.isdir(h_norm):
         return Path(h_norm) / ".cache" / "colab-nexus" / "voice_loras"
     u = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
     return Path(f"/tmp/colab-nexus-voice-loras-{u}")
@@ -39,7 +39,7 @@ def resolve_lora_cache(env=None, create=False, uid=None):
     h = src.get("HOME") or ""
     h_norm = h.rstrip("/")
     my_uid = os.getuid() if (uid is None and hasattr(os, "getuid")) else uid
-    use_home = bool(h_norm) and h_norm != "/tmp" and not os.path.islink(h) and os.path.isdir(h)
+    use_home = Path(h_norm).is_absolute() and ".." not in Path(h_norm).parts and h_norm != "/tmp" and not any(os.path.islink(str(p)) for p in (Path(h_norm), *Path(h_norm).parents)) and os.path.isdir(h_norm)
     if use_home:
         hp = Path(h_norm)
         chain = [hp / ".cache", hp / ".cache" / "colab-nexus", hp / ".cache" / "colab-nexus" / "voice_loras"]

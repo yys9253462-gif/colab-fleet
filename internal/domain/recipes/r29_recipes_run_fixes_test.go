@@ -637,8 +637,10 @@ export HOME="` + homeVal + `"
 		} else {
 			harness += "unset NEXUS_RUN_DIR\n"
 		}
-		harness += prelude
-		cmd := exec.Command(bashBin, "-s")
+		harness += strings.ReplaceAll(prelude, "/tmp/colab-nexus-run-", "./colab-nexus-run-")
+		cmd := exec.Command(bashBin, "--noprofile", "--norc", "-s")
+		cmd.Dir = td
+		cmd.Env = []string{}
 		cmd.Stdin = strings.NewReader(harness)
 		out, rErr := cmd.CombinedOutput()
 		rawLog, _ := os.ReadFile(chmodLog)
@@ -652,7 +654,7 @@ export HOME="` + homeVal + `"
 	}
 	for _, badHome := range []string{"", "/tmp", "/tmp/", "/"} {
 		outF, clogsF, errF := runCase(badHome, "", "")
-		if errF != nil || !strings.Contains(outF, "RESOLVED=/tmp/colab-nexus-run-") {
+		if errF != nil || !strings.Contains(outF, "RESOLVED=./colab-nexus-run-") {
 			t.Fatalf("HOME=%q 回退失败: err=%v out=%s chmod=%s", badHome, errF, outF, clogsF)
 		}
 		for _, tok := range strings.Fields(clogsF) {
