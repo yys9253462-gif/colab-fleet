@@ -168,12 +168,12 @@ func OpenVault(vaultDir, envMasterKey string) (*Vault, error) {
 	keyFile := filepath.Join(vaultDir, "master.key")
 	cleanupStaleVaultTempFiles(vaultDir, keyFile)
 
-	existing, err := os.ReadFile(keyFile)
+	existing, err := readMasterKeyFile(keyFile)
 	if errors.Is(err, os.ErrNotExist) {
 		if err = publishMasterKey(vaultDir, keyFile); err != nil {
 			return nil, err
 		}
-		existing, err = os.ReadFile(keyFile)
+		existing, err = readMasterKeyFile(keyFile)
 	}
 	if err == nil && !isCompleteMasterKeyPayload(existing) && initLockExists(vaultDir) {
 		existing, err = waitMasterKeyUntilLockClears(vaultDir, keyFile)
@@ -592,7 +592,7 @@ func waitMasterKeyUntilLockClears(dir, path string) ([]byte, error) {
 			return data, nil
 		}
 		if !initLockExists(dir) {
-			return os.ReadFile(path)
+			return readMasterKeyFile(path)
 		}
 		if !time.Now().Before(deadline) {
 			return nil, fmt.Errorf("等待保险箱主密钥落盘超时（初始化锁 %s 仍被占用）", vaultInitLockName)

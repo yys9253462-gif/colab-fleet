@@ -16,3 +16,5 @@ func tryVaultLock(f *os.File) (bool, error) {
 	}
 	return err == nil, err
 }
+
+func readMasterKeyFile(path string) ([]byte, error) { return os.ReadFile(path) }
