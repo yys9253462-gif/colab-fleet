@@ -28,10 +28,16 @@ timeout() {
   runuser "$@"
 }
 python3() {
+  # 系统解释器探测和两次 venv 尝试都必须隔离；虚拟环境内的 pip 另由 tool 替身核对。
+  [[ $1 == -I ]] || die '系统 Python 缺少 -I 隔离参数'
+  shift
+  printf 'isolated %s\n' "$1" >> "$fixture/events"
   case "$1" in
-    -c) [[ $branch == current ]];;
+    -c)
+      [[ $# == 2 && $2 == *'sys.version_info < (3,12)'* ]] || die '意外的 Python 版本探测'
+      [[ $branch == current ]];;
     -m)
-      [[ $2 == venv && $3 == "$app/"* ]] || die '意外的解释器调用'
+      [[ $# == 3 && $2 == venv && ( $3 == "$app/cli" || $3 == "$app/cli-bootstrap" ) ]] || die '意外的解释器调用'
       [[ -f $fixture/venv-ready ]] || return 1
       printf 'create %s\n' "$(basename "$3")" >> "$fixture/events"
       mkdir -p "$3/bin"
@@ -100,6 +106,8 @@ for branch in current legacy; do
   init "$branch" "$branch-interrupted"
   run
   check "$branch 缺 venv 自动补装" test "$result" == 0
+  check "$branch 系统 Python 版本探测使用 -I" test "$(grep -c '^isolated -c$' "$fixture/events")" == 1
+  check "$branch venv 首建与重试均使用 -I" test "$(grep -c '^isolated -m$' "$fixture/events")" == 2
   check "$branch 只补装一次 venv" test "$(grep -c '^apt python3-venv$' "$fixture/events")" == 1
   if [[ $branch == current ]]; then
     check '当前解释器只建一个 CLI 环境' test "$(grep -c '^create ' "$fixture/events")" == 1

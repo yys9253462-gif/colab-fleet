@@ -6,6 +6,7 @@ guest=$(realpath "$(dirname "$0")")/install-wsl2-guest.sh
 t=$(mktemp -d)
 trap 'rm -rf -- "$t"' EXIT
 export T=$t
+unset NEXUS_WSL_CLI_TIMEOUT
 mkdir -p "$t/bin" "$t/systemd"
 echo fixture > "$t/ca.crt"
 printf '#!/bin/bash\nexec %q "$@"\n' "$(command -v python3)" > "$t/bin/python3"
@@ -77,7 +78,7 @@ PY
 echo v91.2.3 > "$t/tag"
 release_fixture
 sed -e "s|^export PATH=.*|export PATH=$t/bin:/usr/sbin:/usr/bin:/bin|" \
-    -e "s|^app=.*|app=$t/app|" -e "s|^conf=.*|conf=$t/conf|" \
+    -e "s|^app=.*|app=$t/app|" -e "s|^conf=.*|conf=$t/conf|" -e "s|^data=.*|data=$t/data|" \
     -e "s|/var/lib/colab-nexus-v2-retained|$t/retained|g" \
     -e "s|/etc/ssl/certs/ca-certificates.crt|$t/ca.crt|g" \
     -e "s|/run/systemd/system|$t/systemd|g" -e "s|/proc/1/comm|$t/init|g" "$guest" > "$t/guest"
@@ -160,7 +161,14 @@ esac
 MOCK
 cat > "$t/bin/timeout" <<'MOCK'
 #!/bin/bash
-if [[ $1 == -k && $2 == 5 && $3 == 30 ]]; then
+set -eu
+if [[ $# == 6 && $1 == -k && $2 == 15 && $3 == "${NEXUS_WSL_CLI_TIMEOUT:-600}" &&
+      $4 == bash && $5 == "$T/app/install.sh" && $6 == --install-cli ]]; then
+  # 安装走独立限时，不能套用版本探针的参数或放行其他命令。
+  echo "$3" >> "$T/install-timeouts"
+  [[ ! -f $T/install-timeout ]] || exit 124
+  exec /usr/bin/timeout "$@"
+elif [[ $1 == -k && $2 == 5 && $3 == 30 && $4 == runuser ]]; then
   shift 3
   if [[ -f $T/slow-cli && $* == *' version' ]]; then exec /usr/bin/timeout -k 1 0.5 "$@"; fi
 else
@@ -215,6 +223,7 @@ check_fresh_install() {
     grep -Fxq -- "--install --tag $tag --mode live --without-cli --port 18080" "$t/actions"
 }
 check_fresh_install
+grep -Fxq '600' "$t/install-timeouts" || { echo '安装 CLI 未使用默认限时'; exit 1; }
 grep -Fxq 'NEXUS_WSL_PANEL=18082' "$t/output" || { echo 'CLI 完成前未单独报告面板就绪'; exit 1; }
 grep -Fxq 'NEXUS_WSL_PACKAGE=demo-package' "$t/output" && ! grep -q 'mirror.invalid' "$t/output" || { echo '依赖安装信息未正确筛选'; exit 1; }
 grep -Fxq 'NEXUS_WSL_FILE=download|pycparser|62 kB' "$t/output" || { echo '实际下载的 wheel 未显示'; exit 1; }
@@ -341,7 +350,14 @@ mv "$t/original-conf" "$t/conf"
 if MODE=simulation run 18080; then echo '错误地接受了演练模式' >&2; exit 1; fi
 if OWNER=9876 run 18080; then echo '错误地接受了其他进程占用的端口' >&2; exit 1; fi
 rm "$t/app/cli/bin/colab"
-run 18080
+touch "$t/install-timeout"
+if run 18080 || grep -q '^NEXUS_WSL_READY=' "$t/output" || ! grep -q '^NEXUS_WSL_ERROR=.*CLI' "$t/output"; then
+    echo 'CLI 安装超时后错误地上报就绪或缺少错误提示'; exit 1
+fi
+rm "$t/install-timeout"
+NEXUS_WSL_CLI_TIMEOUT=41 run 18080
+diff -u <(printf '600\n600\n41\n') "$t/install-timeouts"
+echo '通过：CLI 安装默认限时、超时拒绝就绪及自定义限时重试'
 [[ $(tail -1 "$t/actions") == --install-cli ]]
 run 18080
 [[ $(wc -l < "$t/actions") == 3 ]]
