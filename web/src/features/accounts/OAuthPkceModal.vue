@@ -127,7 +127,7 @@ watch(() => step.value === 2 ? startResult.value?.expires_at : undefined, (expir
     stepError.value = "授权会话已过期，请重新生成授权链接。";
   }, Math.max(0, Date.parse(expiry) - Date.now()));
   onCleanup(() => window.clearTimeout(timer));
-});
+}, { immediate: true });
 
 watch(proxyChoice, (val) => {
   if (val !== "__custom__") {

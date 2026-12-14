@@ -5,7 +5,7 @@ import { computed, defineAsyncComponent, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { CircleCheck, CircuitBoard, Radar, Server, TriangleAlert, X, Zap } from "lucide-vue-next";
-import { ApiError, apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch, getStoredToken } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -244,7 +244,7 @@ const updateNodeMetaMutation = useMutation({
     );
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "更新节点信息失败", maskNodeText(err instanceof Error ? err.message : "") || "")
+  onError: (err) => ui.notify("error", "更新节点信息失败", ui.privacyMask ? "错误明细已隐藏" : err instanceof Error ? err.message : "")
 });
 
 const startNodeMutation = useMutation({
@@ -313,7 +313,7 @@ const clearStoppedMutation = useMutation({
   },
   onError: (err) => {
     pendingClearIds.value = [];
-    ui.notify("error", "清除已停止显卡失败", err instanceof Error ? err.message : "");
+    ui.notify("error", "清除已停止显卡失败", ui.privacyMask ? "错误明细已隐藏" : err instanceof Error ? err.message : "");
   },
   onSettled: () =>
     queryClient.invalidateQueries({ queryKey: ["pool-nodes"] })
@@ -408,6 +408,7 @@ async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
     ui.notify("info", "当前暂无运行中或热池节点可探活");
     return;
   }
+  const session = getStoredToken();
   batchHeartbeating.value = true;
   let successCount = 0;
   let sessionGoneCount = 0;
@@ -424,6 +425,7 @@ async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
           })
         )
       );
+      if (session !== getStoredToken()) return;
       for (const result of settled) {
         if (result.status === "fulfilled" && result.value.ok) {
           successCount += 1;
@@ -566,6 +568,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         :deployments-by-node="activeDeploymentsByNode"
         :deployments-observed-at="activeDeploymentsQuery.isSuccess.value ? activeDeploymentsQuery.dataUpdatedAt.value : 0"
         :accounts="accounts"
+        :accounts-ready="accountsQuery.isSuccess.value"
         :account-mode="accountsQuery.data.value?.mode"
         :updating-meta="updateNodeMetaMutation.isPending.value"
         :clearing-stopped="clearStoppedMutation.isPending.value"

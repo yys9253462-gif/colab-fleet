@@ -187,13 +187,12 @@ function restore(): void {
   showTerminalFallback.value = false;
   window.clearTimeout(expiryTimer);
 
-  const stored = safeLocal.getItem(draftKey);
-  if (!stored) {
-    if (props.reauthorizeAccount?.alias) {
-      alias.value = props.reauthorizeAccount.alias;
-    }
+  if (props.reauthorizeAccount) {
+    alias.value = props.reauthorizeAccount.alias;
     return;
   }
+  const stored = safeLocal.getItem(draftKey);
+  if (!stored) return;
   let draft: Draft;
   try {
     draft = JSON.parse(stored);
@@ -251,7 +250,13 @@ function closeForLoginChange(): void {
 }
 
 function syncPending(event: StorageEvent): void {
-  if (event.key === draftKey && props.open && !busy.value) restore();
+  if (!props.open || props.reauthorizeAccount || busy.value || restarting.value) return;
+  if (event.key !== draftKey && event.key !== null) return;
+  try {
+    if (event.storageArea !== window.localStorage) return;
+  } catch { return; }
+  safeLocal.invalidateMemoryKey(draftKey);
+  restore();
 }
 
 async function handleRegenerateLink(): Promise<void> {
@@ -508,7 +513,7 @@ watch([() => props.open, () => environment.value?.environment_id], ([open, id], 
     window.removeEventListener("focus", check);
     document.removeEventListener("visibilitychange", check);
   });
-});
+}, { immediate: true });
 
 onMounted(() => {
   window.addEventListener(loginChangedEvent, closeForLoginChange);

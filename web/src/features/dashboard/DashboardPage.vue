@@ -398,7 +398,9 @@ function formatNodeSubtitle(node: PoolNodeOut): string {
   return parts.join(" · ");
 }
 
-function nodeStatusMeta(status: string): { label: string; tone: StatusTone; pulse: boolean } {
+function nodeStatusMeta(node: PoolNodeOut): { label: string; tone: StatusTone; pulse: boolean } {
+  if (node.source_type === "colab" && node.account_missing) return { label: "账号已删除", tone: "danger", pulse: false };
+  const status = node.status;
   if (status === "running") return { label: "运行中", tone: "success", pulse: true };
   if (status === "warm") return { label: "热池待命", tone: "info", pulse: true };
   if (status === "orphan") return { label: "游离实例", tone: "danger", pulse: false };
@@ -763,15 +765,18 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
             <div class="node-identity">
               <h3 :title="formatNodeLabel(node, ui.privacyMask)">{{ formatNodeLabel(node, ui.privacyMask) }}</h3>
               <StatusBadge
-                :label="nodeStatusMeta(node.status).label"
-                :tone="nodeStatusMeta(node.status).tone"
-                :pulse="nodeStatusMeta(node.status).pulse"
+                :label="nodeStatusMeta(node).label"
+                :tone="nodeStatusMeta(node).tone"
+                :pulse="nodeStatusMeta(node).pulse"
                 dot size="xs"
               />
               <p>{{ formatNodeSubtitle(node) }} · {{ formatCuRate(node.cu_per_hour) }} · 闲置 {{ formatDuration(node.idle_seconds) }}</p>
             </div>
           </div>
-          <div class="node-actions">
+          <div v-if="node.source_type === 'colab' && node.account_missing" class="node-actions">
+            <button type="button" class="nexus-btn-secondary" @click="router.push('/gpu-pool')">到显卡池核对</button>
+          </div>
+          <div v-else class="node-actions">
             <button type="button" class="service-link" @click="deployOnNode(node)">
               <Rocket aria-hidden="true" /> 搭模型
             </button>

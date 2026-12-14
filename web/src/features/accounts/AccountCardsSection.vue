@@ -139,9 +139,9 @@ const filteredAccounts = computed(() => {
     if (statusFilter.value === "unreported" && acc.cu_balance_reported !== false) return false;
     if (!kw) return true;
     return (
-      acc.alias.toLowerCase().includes(kw) ||
-      acc.email.toLowerCase().includes(kw) ||
-      (acc.note || "").toLowerCase().includes(kw)
+      maskAccountAlias(acc.alias, ui.privacyMask).toLowerCase().includes(kw) ||
+      maskEmail(acc.email, ui.privacyMask).toLowerCase().includes(kw) ||
+      (!ui.privacyMask && (acc.note || "").toLowerCase().includes(kw))
     );
   });
   if (sortBy.value === "balance_desc") {

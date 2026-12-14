@@ -181,6 +181,7 @@ export async function apiFetch<T>(
     headers["Content-Type"] = "application/json";
   }
   const requestToken = options.skipAuth ? "" : getStoredToken();
+  const sessionChanged = () => !options.skipAuth && requestToken !== getStoredToken();
   if (requestToken) {
     headers.Authorization = `Bearer ${requestToken}`;
   }
@@ -232,12 +233,15 @@ export async function apiFetch<T>(
       signal
     });
     if (!options.skipAuth) handleUnauthorizedResponse(res.status, requestToken);
+    if (sessionChanged()) throw createAbortError("会话已切换");
+    rawText = await res.text();
+    if (sessionChanged()) throw createAbortError("会话已切换");
     if (res.ok && options.onServerDate) {
       const serverDate = Date.parse(res.headers.get("Date") ?? "");
       if (Number.isFinite(serverDate)) options.onServerDate(serverDate);
     }
-    rawText = await res.text();
   } catch (err) {
+    if (sessionChanged()) throw createAbortError("会话已切换");
     // 保留非超时的主动取消 / 会话切换 AbortError 语义，供查询框架与组件卸载路径正确识别。
     if (!timedOut && (externalSignal?.aborted || isAbortError(err))) {
       throw isAbortError(err) ? err : createAbortError();

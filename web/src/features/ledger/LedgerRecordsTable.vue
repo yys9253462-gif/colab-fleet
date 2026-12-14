@@ -51,6 +51,9 @@ const emit = defineEmits<{
 }>();
 
 const ui = useUiStore();
+function displayNote(value?: string | null) {
+  return ui.privacyMask && value ? "已隐藏" : value || "";
+}
 const pageSize = ref<number>(15);
 const page = ref(1);
 const jumpPageInput = ref("");
@@ -174,7 +177,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
     ? maskAccountAlias(row.account_alias || row.account_id || "未知账号", true)
     : row.account_alias || row.account_id || "未知账号";
   const amount = row.amount;
-  return `[${formatRecordTime(row.created_at)}] ${accName} | ${amount.kindLabel} | ${amount.text} | ${row.note || "无备注"}`;
+  return `[${formatRecordTime(row.created_at)}] ${accName} | ${amount.kindLabel} | ${amount.text} | ${displayNote(row.note) || "无备注"}`;
 }
 </script>
 
@@ -307,7 +310,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
               </div>
             </div>
             <div class="entry-meta">
-              <span class="entry-description">{{ row.note || "无备注" }}</span>
+              <span class="entry-description">{{ displayNote(row.note) || "无备注" }}</span>
               <span class="entry-time num-tabular">{{ formatRecordTime(row.created_at) }}</span>
             </div>
           </button>
@@ -318,7 +321,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
           >
             <div class="font-mono text-[10px] text-nexus-muted break-all">流水编号：{{ row.id }}</div>
             <p class="whitespace-pre-wrap break-words text-xs leading-relaxed text-nexus-text">
-              {{ row.note || "该条流水未附带额外备注说明。" }}
+              {{ displayNote(row.note) || "该条流水未附带额外备注说明。" }}
             </p>
             <div class="flex justify-end">
               <CopyButton :text="buildCopyText(row)" label="复制流水" toast-target="算力账单流水" size="xs" />
@@ -391,8 +394,8 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                   size="xs"
                 />
               </td>
-              <td class="max-w-[340px] truncate px-3 py-2.5 text-nexus-muted" :title="row.note">
-                {{ row.note || "--" }}
+              <td class="max-w-[340px] truncate px-3 py-2.5 text-nexus-muted" :title="displayNote(row.note)">
+                {{ displayNote(row.note) || "--" }}
               </td>
             </tr>
             <!-- 点击展开的完整流水对账详情 -->
@@ -406,7 +409,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
                       <span>入账时间：{{ formatRecordTime(row.created_at) }}</span>
                     </div>
                     <p class="whitespace-pre-wrap break-words leading-relaxed text-nexus-text">
-                      {{ row.note || "该条流水未附带额外备注说明。" }}
+                      {{ displayNote(row.note) || "该条流水未附带额外备注说明。" }}
                     </p>
                   </div>
                   <div class="shrink-0" @click.stop>

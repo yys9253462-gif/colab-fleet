@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 节点编辑弹窗：云端卡编辑名称与备注；自有安全外壳主机同步支持连接参数、加密凭据更新（留空不覆写）及主机公钥指纹查看与重置。
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import {
   AlertCircle,
   Check,
@@ -21,7 +21,7 @@ import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatDateTime, maskAccountAlias, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
+import { formatDateTime, formatNodeLabel, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type UpdateNodeRequest = components["schemas"]["UpdateNodeRequest"];
@@ -141,15 +141,25 @@ function handleKeyFileSelect(ev: Event): void {
   reader.readAsText(file, "utf-8");
 }
 
+let pinRequest: AbortController | undefined;
+onBeforeUnmount(() => pinRequest?.abort());
+
 async function loadHostPin(): Promise<void> {
+  pinRequest?.abort();
+  pinData.value = null;
+  pinLoading.value = false;
   if (!isSsh.value) return;
+  const request = pinRequest = new AbortController();
   pinLoading.value = true;
   pinError.value = "";
   try {
-    pinData.value = await apiFetch<SshHostPinBody>(
-      `/api/pool/nodes/${encodeURIComponent(props.node.id)}/ssh-host-pin`
+    const result = await apiFetch<SshHostPinBody>(
+      `/api/pool/nodes/${encodeURIComponent(props.node.id)}/ssh-host-pin`,
+      { signal: request.signal }
     );
+    if (!request.signal.aborted) pinData.value = result;
   } catch (err) {
+    if (request.signal.aborted) return;
     pinData.value = null;
     pinError.value = maskPrivacyText(
       err instanceof Error ? err.message : "查询主机公钥指纹失败",
@@ -161,7 +171,7 @@ async function loadHostPin(): Promise<void> {
       ]
     );
   } finally {
-    pinLoading.value = false;
+    if (!request.signal.aborted) pinLoading.value = false;
   }
 }
 
@@ -197,6 +207,7 @@ async function confirmResetPin(): Promise<void> {
 watch(
   () => props.node.id,
   () => {
+    resetConfirmOpen.value = false;
     syncFromNode(props.node);
     void loadHostPin();
   }
@@ -568,7 +579,7 @@ function submit(): void {
     <ConfirmActionModal
       :open="resetConfirmOpen"
       title="确认重置主机公钥指纹"
-      :description="`确定清除自有主机「${maskAccountAlias(props.node.name, ui.privacyMask)}」（${maskSensitive(pinData?.host || `${props.node.ssh_host || ''}:${props.node.ssh_port || 22}`, ui.privacyMask)}）的历史公钥指纹？`"
+      :description="`确定清除自有主机「${formatNodeLabel(props.node, ui.privacyMask)}」（${maskSensitive(pinData?.host || `${props.node.ssh_host || ''}:${props.node.ssh_port || 22}`, ui.privacyMask)}）的历史公钥指纹？`"
       :bullets="[
         '将立即清除已钉扎的主机公钥并断开该节点既有连接隧道。',
         '下次探活、重新启用或打开远端工作台时，系统会按新主机公钥重新建立首次信任。',

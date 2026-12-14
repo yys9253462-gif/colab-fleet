@@ -49,6 +49,7 @@ const switchModeMutation = useMutation({
     void queryClient.invalidateQueries();
   },
   onError: (err) => {
+    if (err?.name === "AbortError") return;
     ui.notify("error", "切换运行模式失败", err instanceof Error ? err.message : "请稍后重试");
   }
 });

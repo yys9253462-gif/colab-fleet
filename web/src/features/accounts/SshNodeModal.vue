@@ -225,7 +225,7 @@ function handleKeyFileSelect(ev: Event): void {
     keyFileName.value = file.name;
     fieldErrors.ssh_credential = "";
     formError.value = "";
-    ui.notify("success", "已读取本地私钥文件", file.name);
+    ui.notify("success", "已读取本地私钥文件", ui.privacyMask ? "已隐藏" : file.name);
   };
   reader.onerror = () => {
     fieldErrors.ssh_credential = "读取本地私钥文件失败，请检查文件权限后重试";
@@ -317,7 +317,7 @@ const createMutation = useMutation({
     emit("created");
   },
   onError: (err) => {
-    const msg = err instanceof Error ? err.message : "纳管自有主机失败";
+    const msg = ui.privacyMask ? '错误明细已隐藏' : err instanceof Error ? err.message : "纳管自有主机失败";
     formError.value = msg;
     ui.notify("error", "纳管自有主机失败", msg);
   }
@@ -485,7 +485,7 @@ const createMutation = useMutation({
             />
             <span v-if="keyFileName" role="status" class="inline-flex min-w-0 items-center gap-1 text-emerald-700 dark:text-emerald-300">
               <FileKey2 class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{{ keyFileName }}</span>
+              <span>{{ ui.privacyMask ? '已隐藏' : keyFileName }}</span>
             </span>
             <button type="button" class="nexus-btn-secondary" @click="keyFileInputRef?.click()">
               <Upload class="h-3.5 w-3.5 text-nexus-accent" aria-hidden="true" />

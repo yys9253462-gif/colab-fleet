@@ -23,18 +23,20 @@ function handleOutsideClick(ev: MouseEvent) {
 
 function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === "Escape" && open.value) {
+    ev.preventDefault();
+    ev.stopPropagation();
     open.value = false;
   }
 }
 
 onMounted(() => {
   window.addEventListener("mousedown", handleOutsideClick);
-  window.addEventListener("keydown", handleKeydown);
+  window.addEventListener("keydown", handleKeydown, true);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("mousedown", handleOutsideClick);
-  window.removeEventListener("keydown", handleKeydown);
+  window.removeEventListener("keydown", handleKeydown, true);
 });
 
 function handleRangeInput(ev: Event) {

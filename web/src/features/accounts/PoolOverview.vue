@@ -24,7 +24,7 @@ const metrics = computed(() => {
   if (warmNodes > 0) {
     runningParts.push(`运行 ${runningNodes} · 热池 ${warmNodes}`);
   } else {
-    runningParts.push(`在池活跃 ${Math.max(0, totalNodes - retainedStopped)} 台`);
+    runningParts.push(`在池活跃 ${totalNodes} 台`);
   }
   runningParts.push(`自有主机 ${sshNodes} 台`);
   if (retainedStopped > 0) {

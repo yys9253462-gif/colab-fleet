@@ -56,6 +56,7 @@ const props = withDefaults(
     batchHeartbeating?: boolean;
     deploymentsByNode?: Record<string, NodeDeploymentBrief[]>;
     deploymentsObservedAt?: number;
+    accountsReady?: boolean;
     accounts: components["schemas"]["AccountOut"][];
     accountMode?: string;
     updatingMeta?: boolean;
@@ -67,6 +68,7 @@ const props = withDefaults(
     initialStateFilter?: PoolStateFilter;
   }>(),
   {
+    accountsReady: true,
     heartbeatingNodeId: null,
     startingNodeId: null,
     enableSshRestart: true,
@@ -162,7 +164,8 @@ function isAccountMissing(node: PoolNodeOut): boolean {
 }
 
 function isStoppedAccountMissing(node: PoolNodeOut): boolean {
-  return isVerifiedStoppedCloud(node) && Boolean(node.account_missing);
+  return isVerifiedStoppedCloud(node) && (Boolean(node.account_missing) ||
+    (props.accountsReady !== false && !node.account_alias && !props.accounts.some(a => a.id === node.account_id)));
 }
 
 function isAttentionNode(node: PoolNodeOut): boolean {
@@ -190,7 +193,7 @@ const filteredNodes = computed(() => {
     if (!keyword) return true;
     const deployments = nodeDeployments(n.id);
     const models = deployments.length ? deployments.map(d => d.name) : remoteNodeSummary(n, nowMs.value)?.models ?? [];
-    return [formatNodeLabel(n, ui.privacyMask), n.gpu_type, n.allocated_region, n.note, ...models]
+    return [formatNodeLabel(n, ui.privacyMask), n.gpu_type, n.allocated_region, ui.privacyMask ? '' : n.note, ...models]
       .some(field => field?.toLowerCase().includes(keyword));
   });
 });
@@ -380,7 +383,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
           >
             <Pencil />
           </button>
-          <p v-if="node.note" class="node-note">备注：{{ node.note }}</p>
+          <p v-if="node.note" class="node-note">备注：{{ ui.privacyMask ? '已隐藏' : node.note }}</p>
         </header>
 
         <div v-if="isAccountMissing(node)" class="node-warning">

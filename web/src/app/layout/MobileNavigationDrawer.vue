@@ -77,7 +77,8 @@ watch(
         });
       }
     }
-  }
+  },
+  { immediate: true }
 );
 
 onBeforeUnmount(() => {

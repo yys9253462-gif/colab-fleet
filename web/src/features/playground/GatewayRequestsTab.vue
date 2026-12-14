@@ -24,6 +24,9 @@ const props = withDefaults(
 );
 
 const ui = useUiStore();
+function displayError(value?: string | null) {
+  return ui.privacyMask && value ? "已隐藏" : value || "";
+}
 const queryClient = useQueryClient();
 
 const modelFilter = ref("");
@@ -152,7 +155,7 @@ function exportLogsCsv(): void {
     r.latency_ms,
     r.prompt_tokens,
     r.completion_tokens,
-    r.error_message || "正常"
+    displayError(r.error_message) || "正常"
   ]);
   const csv = "\uFEFF" + [header, ...rows].map((row) => row.map(escapeCsvCellSafely).join(",")).join("\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
@@ -268,7 +271,7 @@ function exportLogsCsv(): void {
           v-if="row.error_message"
           class="break-words rounded-lg bg-rose-500/10 px-2 py-1 text-[11px] text-rose-600 dark:text-rose-400"
         >
-          {{ row.error_message }}
+          {{ displayError(row.error_message) }}
         </div>
       </article>
     </div>
@@ -315,8 +318,8 @@ function exportLogsCsv(): void {
             <td class="whitespace-nowrap px-3 py-2 text-right font-mono text-[11px] text-nexus-muted tabular-nums">
               {{ row.prompt_tokens }} / {{ row.completion_tokens }}
             </td>
-            <td class="max-w-[190px] truncate px-3 py-2 text-[11px]" :class="row.error_message ? 'text-rose-600 dark:text-rose-400' : 'text-nexus-muted'" :title="row.error_message">
-              {{ row.error_message || "正常" }}
+            <td class="max-w-[190px] truncate px-3 py-2 text-[11px]" :class="displayError(row.error_message) ? 'text-rose-600 dark:text-rose-400' : 'text-nexus-muted'" :title="displayError(row.error_message)">
+              {{ displayError(row.error_message) || "正常" }}
             </td>
           </tr>
           <tr v-if="!requestsQuery.isLoading.value && items.length === 0">

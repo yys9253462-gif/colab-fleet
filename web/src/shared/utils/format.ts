@@ -231,6 +231,10 @@ type DeploymentNode = Pick<components["schemas"]["RecipeDeploymentOut"], "node_i
 
 // 仅在本页会话内编号。同名卡、同型号卡和不同模式互不混淆，切换排序、筛选或路由不重新编号。
 const nodeNumbers = new Map<string, number>();
+export function resetNodeLabels(): void {
+  nodeNumbers.clear();
+}
+
 export function formatNodeLabel(node: NodeLabel, privacy: boolean): string {
   if (!privacy) return node.name;
   const gpu = node.gpu_type?.trim() || "显卡";
@@ -254,11 +258,7 @@ export function maskDeploymentText(
   if (!text || !privacy) return text || "";
   const names = [dep?.node_name, host?.name, host?.account_alias, host?.ssh_user, host?.ssh_host, host?.colab_endpoint]
     .map(value => value?.trim() || "").filter(Boolean);
-  // 短别名按独立词匹配，避免 A 破坏 CUDA、1 破坏 10/31 或 12.1 等诊断依据。
-  const short = new Set(names.filter(name => /^[A-Za-z0-9]{1,3}$/.test(name)));
-  const targets = names.filter(name => !short.has(name)).map(value => ({ value, kind: "user" as const }));
-  const masked = maskPrivacyText(text, true, targets);
-  return short.size === 0 ? masked : masked.replace(/[A-Za-z0-9]+(?:[./:]\d+)*%?/g, word => short.has(word) ? "***" : word);
+  return maskPrivacyText(text, true, names.map(value => ({ value, kind: "user" })));
 }
 
 /**
@@ -336,7 +336,10 @@ export function maskPrivacyText(
     else if (item.kind === "sensitive") replacement = maskSensitive(item.raw, true);
     else replacement = maskAccountAlias(item.raw, true);
     if (replacement && out.includes(item.raw)) {
-      out = out.split(item.raw).join(replacement);
+      // 短别名只匹配独立词，保留 CUDA、12.1、10/31、1% 等诊断信息。
+      out = /^[A-Za-z0-9]{1,3}$/.test(item.raw)
+        ? out.replace(/[A-Za-z0-9]+(?:[./]\d+)*%?/g, word => word === item.raw ? replacement : word)
+        : out.split(item.raw).join(replacement);
     }
   }
 

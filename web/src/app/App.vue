@@ -35,8 +35,14 @@ function redirectToLogin() {
   );
 }
 
-onScopeDispose(onStoredSessionChange((hasSession) => {
+function resetSessionUi() {
+  ui.closeAllUtilityModals();
+  ui.mobileNavOpen = false;
   clearSessionDrafts();
+}
+
+onScopeDispose(onStoredSessionChange((hasSession) => {
+  resetSessionUi();
   if (!hasSession) {
     // 首次核验失败时 authenticated 已是 false，清掉错误后不会触发下面的状态监听。
     const needsRedirect = !auth.authenticated && !route.meta.public;
@@ -55,7 +61,7 @@ watch(
   () => auth.authenticated,
   (current, previous) => {
     if (previous && !current) {
-      clearSessionDrafts();
+      resetSessionUi();
       queryClient.clear();
       if (!route.meta.public) void redirectToLogin();
     }

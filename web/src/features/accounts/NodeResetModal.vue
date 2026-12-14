@@ -6,7 +6,7 @@ import type { components } from "@/shared/api/schema.generated";
 import { ApiError, apiFetch } from "@/shared/api/client";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatNodeLabel, maskPrivacyText } from "@/shared/utils/format";
+import { formatNodeLabel, maskDeploymentText } from "@/shared/utils/format";
 import "./poolDialog.css";
 import { isDiscoveredCloud } from "./remoteNode";
 
@@ -70,9 +70,7 @@ async function confirmReset(): Promise<void> {
     });
     const vram =
       res.vram_used_gb != null && res.vram_total_gb != null ? `显存 ${res.vram_used_gb} / ${res.vram_total_gb} GB` : "";
-    const msg = maskPrivacyText(res.message || "显卡已重置", ui.privacyMask, [
-      { value: props.node.name, kind: "alias" }
-    ]);
+    const msg = maskDeploymentText(res.message || "显卡已重置", ui.privacyMask, props.node);
     ui.notify("success", msg || "显卡已重置", vram);
     emit("done", res);
     emit("update:open", false);
@@ -80,16 +78,14 @@ async function confirmReset(): Promise<void> {
     if (!trainingConflict.value && isTrainingConflictError(err)) {
       trainingConflict.value = true;
       forceResetConfirmed.value = false;
-      trainingConflictDetail.value = maskPrivacyText(
+      trainingConflictDetail.value = maskDeploymentText(
         err instanceof ApiError ? err.detail : err instanceof Error ? err.message : "",
         ui.privacyMask,
-        [{ value: props.node.name, kind: "alias" }]
+        props.node
       );
       return;
     }
-    const detail = maskPrivacyText(err instanceof Error ? err.message : "", ui.privacyMask, [
-      { value: props.node.name, kind: "alias" }
-    ]);
+    const detail = maskDeploymentText(err instanceof Error ? err.message : "", ui.privacyMask, props.node);
     ui.notify("error", "重置显卡失败", detail);
   } finally {
     busy.value = false;

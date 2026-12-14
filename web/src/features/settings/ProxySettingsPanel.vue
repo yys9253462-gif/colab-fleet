@@ -6,6 +6,9 @@ import { LockKeyhole, Trash2 } from "lucide-vue-next";
 import SettingsDraftForm from "./SettingsDraftForm.vue";
 import { useSettingsDraft } from "./useSettingsDraft";
 
+import { useUiStore } from "@/shared/stores/uiStore";
+
+const ui = useUiStore();
 const { query, proxyInput, clearProxy, busy } = useSettingsDraft();
 const confirmClear = ref(false);
 function clearDefault() {
@@ -40,7 +43,7 @@ function clearDefault() {
           v-if="query.data.value?.has_default_proxy"
           class="proxy-current"
         >
-          <LockKeyhole aria-hidden="true" /><span>当前已加密托管 <code>{{ query.data.value.default_proxy_masked }}</code></span>
+          <LockKeyhole aria-hidden="true" /><span>当前已加密托管 <code>{{ ui.privacyMask ? '已隐藏' : query.data.value.default_proxy_masked }}</code></span>
         </div>
       </div>
     </SettingsDraftForm>
