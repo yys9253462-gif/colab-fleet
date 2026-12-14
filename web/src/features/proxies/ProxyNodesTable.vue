@@ -41,7 +41,7 @@ const props = withDefaults(
     selectedSubscriptionId?: string;
     testingScope: string | null;
     togglingNodeIds: ReadonlySet<string>;
-    togglingRegionCode?: string | null;
+    togglingRegionCodes?: Set<string>;
     batchBusy?: boolean;
     initialStatus?: ProxyStatusFilter;
     initialRegion?: string;
@@ -49,7 +49,7 @@ const props = withDefaults(
   {
     subscriptions: () => [],
     selectedSubscriptionId: "ALL",
-    togglingRegionCode: null,
+    togglingRegionCodes: () => new Set<string>(),
     batchBusy: false,
     initialStatus: "all",
     initialRegion: "ALL"
@@ -339,7 +339,7 @@ function protocolBadgeMeta(raw: string) {
             <div class="region-actions">
               <button
                 type="button"
-                :disabled="togglingRegionCode === r.region_code"
+                :disabled="togglingRegionCodes?.has(r.region_code)"
                 class="inline-flex min-h-11 flex-1 items-center justify-center gap-1 rounded-lg px-1 py-1 font-medium transition-colors disabled:opacity-50 sm:min-h-9"
                 :class="
                   r.enabled_nodes > 0

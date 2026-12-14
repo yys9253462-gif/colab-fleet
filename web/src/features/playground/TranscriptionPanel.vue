@@ -59,12 +59,10 @@ watch(
 );
 
 watch(
-  () => props.apiKey,
-  (val) => {
-    if (val.trim() && (errorGuide.value?.kind === "missing_key" || errorGuide.value?.kind === "auth_invalid")) {
-      errorGuide.value = null;
-      error.value = "";
-    }
+  () => [props.apiKey, props.model] as const,
+  () => {
+    errorGuide.value = null;
+    error.value = "";
   }
 );
 
@@ -124,6 +122,15 @@ function isAllowedAudioFile(selection: File): boolean {
   return extOk;
 }
 
+function previewMime(selection: File): string {
+  const type = selection.type.split(";", 1)[0].trim().toLowerCase();
+  if (ALLOWED_AUDIO_CONTAINER_MIMES.has(type)) return type;
+  if (type) return sanitizeMediaMime(type, "audio/mpeg", "audio");
+  const ext = selection.name.split(".").pop()?.toLowerCase() ?? "";
+  const aliases: Record<string, string> = { mp3: "mpeg", m4a: "mp4", oga: "ogg", wma: "x-ms-wma" };
+  return "audio/" + (aliases[ext] || ext);
+}
+
 function applyFile(selection?: File | null): void {
   cancelTranscribe(false);
   error.value = "";
@@ -143,7 +150,7 @@ function applyFile(selection?: File | null): void {
     return;
   }
   file.value = selection;
-  const safePreviewMime = sanitizeMediaMime(selection.type, "audio/mpeg", "audio");
+  const safePreviewMime = previewMime(selection);
   previewUrl.value = URL.createObjectURL(new Blob([selection], { type: safePreviewMime }));
 }
 

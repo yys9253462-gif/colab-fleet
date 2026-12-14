@@ -57,6 +57,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "update:open", value: boolean): void;
+  (e: "invalidate-key", key: PolicyGatewayKey): void;
   (e: "use-key", rawKey: string): void;
 }>();
 
@@ -137,6 +138,18 @@ const statusSegments = computed(() => {
   ].filter((s) => s.count > 0);
 });
 
+function retireKey(key: PolicyGatewayKey) {
+  emit("invalidate-key", key);
+  if (latestIssuedKey.value?.key.id === key.id) latestIssuedKey.value = null;
+}
+
+function refreshKeys() {
+  const lists = { queryKey: ["recipe-deployments"] };
+  void queryClient.cancelQueries(lists);
+  void queryClient.invalidateQueries(lists);
+  void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+}
+
 const quickRenewMutation = useMutation({
   mutationFn: (k: PolicyGatewayKey) => {
     renewingKeyId.value = k.id;
@@ -148,7 +161,7 @@ const quickRenewMutation = useMutation({
   },
   onSuccess: (updated) => {
     ui.notify("success", `密钥「${updated.name}」已续期 30 天并恢复可用`);
-    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    refreshKeys();
   },
   onError: (err) => {
     ui.notify("error", "一键续期失败", err instanceof Error ? err.message : undefined);
@@ -164,9 +177,10 @@ const toggleMutation = useMutation({
       method: "PATCH",
       body: { enabled: !k.enabled }
     }),
-  onSuccess: (updated) => {
+  onSuccess: (updated, old) => {
+    if (!updated.enabled) retireKey(old);
     ui.notify("success", `密钥「${updated.name}」已${updated.enabled ? "启用" : "停用"}`);
-    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    refreshKeys();
   },
   onError: (err) => {
     ui.notify("error", "切换密钥状态失败", err instanceof Error ? err.message : undefined);
@@ -178,12 +192,13 @@ const rotateMutation = useMutation({
     apiFetch<GatewayKeyCreateResult>(`/api/gateway/keys/${encodeURIComponent(k.id)}/rotate`, {
       method: "POST"
     }),
-  onSuccess: (res) => {
+  onSuccess: (res, old) => {
+    retireKey(old);
     rotateTarget.value = null;
     latestIssuedKey.value = res;
     policyFormExpanded.value = true;
     ui.notify("success", `密钥「${res.key.name}」已完成原地轮换`, "旧密钥立即失效，请复制上方新明文");
-    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    refreshKeys();
   },
   onError: (err) => {
     ui.notify("error", "轮换密钥失败", err instanceof Error ? err.message : undefined);
@@ -196,9 +211,10 @@ const cleanDisabledMutation = useMutation({
       method: "DELETE"
     }),
   onSuccess: (res) => {
+    keys.value.filter(k => !k.enabled).forEach(retireKey);
     cleanDisabledOpen.value = false;
     ui.notify("success", res.message || `已清理 ${res.deleted_count} 条已停用密钥`);
-    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    refreshKeys();
   },
   onError: (err) => {
     ui.notify("error", "清理停用密钥失败", err instanceof Error ? err.message : undefined);
@@ -225,13 +241,15 @@ const deleteMutation = useMutation({
     apiFetch<{ message: string }>(`/api/gateway/keys/${encodeURIComponent(id)}`, {
       method: "DELETE"
     }),
-  onSuccess: (res) => {
+  onSuccess: (res, id) => {
+    const old = keys.value.find(k => k.id === id) ?? deleteTarget.value;
+    if (old && old.id === id) retireKey(old);
     if (editingKey.value && deleteTarget.value && editingKey.value.id === deleteTarget.value.id) {
       resetCreateForm();
     }
     deleteTarget.value = null;
     ui.notify("success", res.message || "密钥已永久吊销删除");
-    void queryClient.invalidateQueries({ queryKey: ["gateway-keys"] });
+    refreshKeys();
   },
   onError: (err) => {
     ui.notify("error", "吊销密钥失败", err instanceof Error ? err.message : undefined);

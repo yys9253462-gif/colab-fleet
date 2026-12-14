@@ -60,7 +60,7 @@ function latencyDotClass(r: RegionItem): string {
     </div>
 
     <template v-if="props.multiRegionEnabled">
-      <p class="region-help">所选地区是请求出口，实际机房由 Colab 分配。</p>
+      <p class="region-help">最多选择 20 个地区。所选地区是请求出口，实际机房由 Colab 分配。</p>
       <p v-if="props.inputError" role="alert" class="picker-notice warning">
         <AlertTriangle aria-hidden="true" /><span>{{ props.inputError }}</span>
       </p>
@@ -72,7 +72,7 @@ function latencyDotClass(r: RegionItem): string {
         <div class="region-options">
           <button v-for="r in props.regions" :key="r.region_code" type="button"
             class="picker-option region-choice"
-            :disabled="r.enabled_nodes <= 0"
+            :disabled="r.enabled_nodes <= 0 || (props.regionCodes.length >= 20 && !props.regionCodes.includes(r.region_code))"
             :title="r.enabled_nodes <= 0 ? '该地区当前无已启用代理节点' : undefined"
             :aria-pressed="r.enabled_nodes > 0 && props.regionCodes.includes(r.region_code)"
             @click="emit('toggle-region', r.region_code)">

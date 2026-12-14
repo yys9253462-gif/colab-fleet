@@ -216,7 +216,7 @@ const submitMutation = useMutation({
       if (!trimmedUrl) {
         throw new Error("请填写以 http:// 或 https:// 开头的公网订阅链接");
       }
-      if (!/^https?:\/\/\S+/i.test(trimmedUrl)) {
+      if (!/^https?:\/\/\S+$/i.test(trimmedUrl)) {
         throw new Error("订阅链接必须以 http:// 或 https:// 开头，且不可包含空格");
       }
     } else {
@@ -237,6 +237,7 @@ const submitMutation = useMutation({
     };
     const created = await apiFetch<CreateSubscriptionResult>("/api/proxies/subscriptions", {
       method: "POST",
+      timeoutMs: 15 * 60_000,
       body: payload
     });
     return { kind: "created" as const, res: created };
@@ -266,7 +267,14 @@ const submitMutation = useMutation({
     emit("update:open", false);
   },
   onError: (err, { version, id, draft }) => {
+    const uncertain = !id && err instanceof Error && "status" in err && (err.status === 0 || Number(err.status) >= 500);
+    if (uncertain) emit("created");
     if (version !== editorVersion) return;
+    if (uncertain) {
+      formError.value = "未收到完整导入结果，请先核对订阅列表和节点测活状态，避免重复导入。";
+      ui.notify("info", "请核对订阅导入结果", formError.value);
+      return;
+    }
     const title = id ? "更新订阅正文失败" : "导入代理订阅失败";
     const rawMsg = err instanceof Error ? err.message : title;
     const safeMsg = maskPrivacyText(rawMsg, ui.privacyMask, [

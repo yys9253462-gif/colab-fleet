@@ -231,16 +231,22 @@ const visibleLines = computed(() => {
   });
 });
 
+function pauseWhenScrolledUp() {
+  const el = logViewport.value;
+  if (el && el.scrollHeight - el.scrollTop - el.clientHeight > 36) autoScroll.value = false;
+}
+
 watch(
   // 日志满 400 行后长度不再变化，改为跟踪最后一行，保证持续自动滚到底。
-  () => [visibleLines.value.length, visibleLines.value[visibleLines.value.length - 1]?.uid] as const,
+  () => [autoScroll.value, visibleLines.value.length, visibleLines.value[visibleLines.value.length - 1]?.uid] as const,
   async () => {
     if (!autoScroll.value) return;
     await nextTick();
-    if (logViewport.value) {
+    if (autoScroll.value && logViewport.value) {
       logViewport.value.scrollTop = logViewport.value.scrollHeight;
     }
-  }
+  },
+  { immediate: true }
 );
 
 const streamBadge = computed(() => {
@@ -424,7 +430,7 @@ watch(
       </template>
     </div>
 
-    <div ref="logViewport" class="terminal-viewport overflow-y-auto font-mono" tabindex="0"
+    <div ref="logViewport" @scroll="pauseWhenScrolledUp" class="terminal-viewport overflow-y-auto font-mono" tabindex="0"
       role="region" aria-label="抢卡日志内容">
       <div v-if="stream.errorMessage.value" class="terminal-error" role="alert">
         <span>{{ stream.errorMessage.value }}</span>

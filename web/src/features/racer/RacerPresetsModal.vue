@@ -46,12 +46,15 @@ const saveMutation = useMutation({
     if (!cleanName) throw new Error("请填写策略预设名称");
     if (props.gpuTiers.length === 0) throw new Error("请至少勾选一个优先显卡档位");
     if (props.accountIds?.length === 0) throw new Error("请先选择空闲账号或恢复全池");
+    if (props.pollIntervalSeconds > 600 || props.maxRounds > 10000) {
+      throw new Error("保存预设时轮间间隔最多 600 秒，最多 10000 轮。请调低参数或直接启动任务。");
+    }
     const payload: CreatePresetRequest = {
       name: cleanName,
       description: form.description.trim() || undefined,
       gpu_tiers: [...props.gpuTiers],
       min_vram_gb: props.minVramGb,
-      poll_interval_seconds: Math.max(1, Number(props.pollIntervalSeconds) || 5),
+      poll_interval_seconds: Math.max(0.5, Number(props.pollIntervalSeconds) || 5),
       max_rounds: Math.max(0, Math.round(props.maxRounds || 0)),
       continuous: props.maxRounds === 0,
       account_ids: props.accountIds ?? undefined
@@ -84,12 +87,12 @@ const saveMutation = useMutation({
     <form novalidate id="preset-form" class="preset-form" @submit.prevent="saveMutation.mutate()">
       <div>
         <label for="preset-name">预设名称</label>
-        <input id="preset-name" v-model="form.name" type="text" required data-autofocus
+        <input id="preset-name" maxlength="60" v-model="form.name" type="text" required data-autofocus
           placeholder="例如：96G 旗舰保底方案" class="nexus-input" />
       </div>
       <div>
         <label for="preset-description">简要说明（可选）</label>
-        <input id="preset-description" v-model="form.description" type="text"
+        <input id="preset-description" maxlength="240" v-model="form.description" type="text"
           placeholder="例如：优先 Blackwell 96G，保底 A100 40G" class="nexus-input" />
       </div>
 

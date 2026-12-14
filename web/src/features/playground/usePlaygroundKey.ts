@@ -37,11 +37,24 @@ export function usePlaygroundKey(
     const draft = incoming.value;
     if (draft && (draft.model !== name || draft.tab !== active)) incoming.value = null;
   });
+  // 只有旧快照需要屏蔽。刷新后新对象可携带轮换后的同 ID 新密钥。
+  const retired = ref(new WeakMap<object, string>());
+  function invalidateKey(key: { id: string; raw_key?: string; key_prefix?: string }) {
+    const matches = (value?: string | null) => Boolean(value &&
+      (key.raw_key ? value === key.raw_key : key.key_prefix && value.startsWith(key.key_prefix)));
+    for (const dep of deployments.value) {
+      const access = dep.gateway_access;
+      if (access && (access.api_key_id === key.id || matches(access.api_key))) retired.value.set(access, access.api_key || "");
+    }
+    if (matches(incoming.value?.key)) incoming.value = null;
+    if (matches(manual.value?.trim())) useDeploymentKey();
+  }
   const deploymentKey = computed(() => {
     const name = model.value;
     if (!name) return "";
     const draft = incoming.value;
-    const matches = compatible.value.filter(dep => dep.model_name.trim() === name);
+    const matches = compatible.value.filter(dep => dep.model_name.trim() === name &&
+      (!dep.gateway_access || retired.value.get(dep.gateway_access) !== dep.gateway_access.api_key));
     const exact = draft?.id && draft.model === name ? matches.find(d => d.id === draft.id) : null;
     const current = exact || matches.find(dep => dep.gateway_access?.api_key?.trim());
     if (current?.gateway_access?.api_key) return current.gateway_access.api_key.trim();
@@ -69,6 +82,7 @@ export function usePlaygroundKey(
   }
   return {
     apiKeyInput,
+    invalidateKey,
     receiveDeploymentKey,
     useDeploymentKey,
     usingDeploymentKey: computed(() => manual.value === null && !!deploymentKey.value),

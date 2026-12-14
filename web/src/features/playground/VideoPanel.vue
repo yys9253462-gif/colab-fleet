@@ -108,12 +108,10 @@ watch(
 );
 
 watch(
-  () => props.apiKey,
-  (val) => {
-    if (val.trim() && (errorGuide.value?.kind === "missing_key" || errorGuide.value?.kind === "auth_invalid")) {
-      errorGuide.value = null;
-      errorText.value = "";
-    }
+  () => [props.apiKey, props.model] as const,
+  () => {
+    errorGuide.value = null;
+    errorText.value = "";
   }
 );
 

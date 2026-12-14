@@ -75,3 +75,16 @@ test("手动清除后刷新仍保持空白，选择跟随模型后再自动恢�
   reload.useDeploymentKey();
   assert.equal(reload.apiKeyInput.value, "audio-only");
 });
+
+test("P1-58 吊销后部署缓存及手动槽均不得再选中旧密钥", () => {
+  const f = fixture();
+  f.apiKeyInput.value = "audio-only";
+  f.receiveDeploymentKey("voice","example/speech","audio-only");
+  f.invalidateKey({id:"a",raw_key:"audio-only"});
+  assert.equal(f.apiKeyInput.value,"");
+  assert.equal(f.saved.has(keySlot),false);
+  f.all.value[0].gateway_access.api_key = "fresh";
+  assert.equal(f.apiKeyInput.value,"fresh");
+  f.invalidateKey({id:"b",raw_key:"chat-only"});
+  assert.equal(f.apiKeyInput.value,"fresh");
+});

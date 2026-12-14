@@ -32,6 +32,7 @@ import ChatPanel from "./ChatPanel.vue";
 import type { PlaygroundArchiveResult } from "./archiveResult";
 import PlaygroundHistory from "./PlaygroundHistory.vue";
 import {
+  audioCapabilities,
   deploymentAudioProtocol,
   isTranscriptionModelName,
   playgroundModality,
@@ -173,11 +174,15 @@ const countsByTab = computed<Record<ActiveTab, number>>(() => {
   return c;
 });
 
+function supportsTranscription(dep: RecipeDeploymentOut) {
+  return audioCapabilities(dep.model_name,
+    deploymentAudioProtocol(dep.gateway_access?.protocol, dep.tuning_protocol), dep.recipe_id).transcription;
+}
 const currentTabOnlineDeps = computed(() =>
   onlineDeployments.value.filter((d) => {
     const tab = getDepTab(d);
     if (activeTab.value === "transcription") {
-      return tab === "transcription" || tab === "audio";
+      return tab === "transcription" || (tab === "audio" && supportsTranscription(d));
     }
     return tab === activeTab.value;
   })
@@ -208,17 +213,17 @@ const unavailableModel = computed(
   () =>
     !selectedDep.value &&
     Boolean(selectedModel.value) &&
-    (depsQuery.data.value?.items || []).some((d) => d.model_name === selectedModel.value)
+    depsQuery.isSuccess.value && !customModelMode.value && !lockedLaunchModel.value
 );
 
 const modalityMismatchDep = computed(() => {
   if (!selectedDep.value) return null;
   const depTab = getDepTab(selectedDep.value);
-  if (activeTab.value === "transcription" && (depTab === "audio" || depTab === "transcription")) return null;
+  if (activeTab.value === "transcription" && (depTab === "transcription" || (depTab === "audio" && supportsTranscription(selectedDep.value)))) return null;
   return depTab !== activeTab.value ? selectedDep.value : null;
 });
 
-const { apiKeyInput, receiveDeploymentKey, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
+const { apiKeyInput, invalidateKey, receiveDeploymentKey, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
   usePlaygroundKey(onlineDeployments, currentTabOnlineDeps, computed(() => selectedModel.value.trim()), activeTab);
 
 function followSelectedModel() {
@@ -305,7 +310,8 @@ watch(
     const cleanVoiceId = typeof nextVoiceId === "string" ? nextVoiceId.trim() : "";
     const prevVoiceId = typeof prev?.[2] === "string" ? prev[2].trim() : "";
     const targetTab = resolvedTab ?? activeTab.value;
-    if (cleanVoiceId && cleanVoiceId !== prevVoiceId && targetTab === "audio") {
+    if (cleanVoiceId && cleanVoiceId !== prevVoiceId && targetTab === "audio" &&
+        prefillPrompt.value?.params?.voice_selection !== "saved:" + cleanVoiceId) {
       prefillSeq += 1;
       prefillPrompt.value = {
         id: prefillSeq,
@@ -329,7 +335,7 @@ watch(
         selectedModel.value = targetDep.model_name;
         customModelMode.value = false;
         lockedLaunchModel.value = "";
-        if (realTab !== activeTab.value && !(activeTab.value === "transcription" && realTab === "audio")) {
+        if (realTab !== activeTab.value && !(activeTab.value === "transcription" && realTab === "audio" && supportsTranscription(targetDep))) {
           activeTab.value = realTab;
           syncUrlQuery(realTab, targetDep.model_name);
         }
@@ -340,11 +346,14 @@ watch(
       }
     }
 
+    if (customModelMode.value) return;
     const matched = currentTabOnlineDeps.value;
     if (!selectedModel.value && matched.length > 0) {
       selectedModel.value = matched[0].model_name;
     } else if (unavailableModel.value || modalityMismatchDep.value) {
+      if (unavailableModel.value) ui.notify("info", "原模型已下线", matched.length ? "已切换到当前工坊的在线模型" : "请重新选择模型");
       selectedModel.value = matched.length > 0 ? matched[0].model_name : "";
+      syncUrlQuery(activeTab.value, selectedModel.value, "");
     }
   },
   { immediate: true }
@@ -454,7 +463,7 @@ function handleModelSelect(val: string): void {
   const dep = onlineDeployments.value.find((d) => d.model_name === val);
   if (dep) {
     const depTab = getDepTab(dep);
-    if (!(activeTab.value === "transcription" && depTab === "audio")) {
+    if (!(activeTab.value === "transcription" && depTab === "audio" && supportsTranscription(dep))) {
       activeTab.value = depTab;
     }
   }
@@ -883,6 +892,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
     <GatewayKeysDrawer
       v-if="keysDrawerOpen"
       v-model:open="keysDrawerOpen"
+      @invalidate-key="invalidateKey"
       @use-key="(rawKey) => { apiKeyInput = rawKey; keyEditorOpen = false; }"
     />
 

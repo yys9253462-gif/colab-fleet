@@ -79,6 +79,7 @@ const listEl = ref<HTMLElement | null>(null);
 const inputEl = ref<HTMLTextAreaElement | null>(null);
 const userNearBottom = ref(true);
 
+let isUnmounted = false;
 let abortCtrl: AbortController | null = null;
 let scrollRafId: number | null = null;
 const inputCharCount = computed(() => inputText.value.length);
@@ -130,12 +131,11 @@ watch(
 
 watch(
   () => [props.apiKey, props.model] as const,
-  ([val]) => {
-    if (deniedKey.value || (val.trim() && missingKeyError.value)) {
-      deniedKey.value = false;
-      missingKeyError.value = false;
-      errorText.value = "";
-    }
+  () => {
+    if (streaming.value) stopStreaming();
+    deniedKey.value = false;
+    missingKeyError.value = false;
+    errorText.value = "";
   }
 );
 
@@ -169,10 +169,13 @@ function jumpToBottom(): void {
 function stopStreaming(): void {
   if (abortCtrl) {
     abortCtrl.abort();
+    const last = messages.value.at(-1);
+    if (last?.role === "assistant" && !last.content && !last.reasoning && !last.toolCalls?.length) messages.value.pop();
+    if (!isUnmounted) ui.notify("info", "已手动停止流式生成");
     abortCtrl = null;
   }
   streaming.value = false;
-  void nextTick(() => inputEl.value?.focus());
+  if (!isUnmounted) void nextTick(() => inputEl.value?.focus());
 }
 
 function toggleReasoning(msg: ChatMessage): void {
@@ -280,8 +283,13 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       } catch {
         parsed = null;
       }
+      if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
+      deniedKey.value = res.status === 401 || res.status === 403;
+      if (res.status === 401) throw new Error("密钥无效或已过期，请更换密钥后重新发送。");
+      if (res.status === 403 && /model_not_allowed|未授权访问该模型/.test(errBody)) {
+        throw new Error("当前密钥无权访问该模型，请更换密钥后重新发送。");
+      }
       if (res.status === 403 && /insufficient_scope|缺少.*作用域/.test(errBody)) {
-        deniedKey.value = true;
         throw new Error("当前密钥没有对话权限（chat）。请改用当前模型的专属密钥，或选择有对话权限的密钥后重新发送。");
       }
       throw new Error(translateHttpError(res.status, parsed, errBody));
@@ -292,6 +300,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
     let frame = 0;
     const paint = () => {
       frame = 0;
+      if (isUnmounted || abortCtrl !== myCtrl) return;
       const { userToggledReasoning, reasoningOpen, toolCalls, ...fields } = buffer;
       Object.assign(assistantMsg, fields);
       if (!assistantMsg.userToggledReasoning) assistantMsg.reasoningOpen = reasoningOpen;
@@ -307,6 +316,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       paint();
     }
 
+    if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
     assistantMsg.latencyMs = Math.round(performance.now() - started);
     if (assistantMsg.content || (assistantMsg.toolCalls?.length ?? 0) > 0) {
       emit("archive", {
@@ -322,13 +332,10 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       });
     }
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      ui.notify("info", "已手动停止流式生成");
-    } else {
-      errorText.value = translateNetworkError(err);
-      if (!assistantMsg.content && !assistantMsg.reasoning && !(assistantMsg.toolCalls?.length)) {
-        messages.value = messages.value.filter((m) => m.id !== assistantMsg.id);
-      }
+    if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
+    if (!(err instanceof DOMException && err.name === "AbortError")) errorText.value = translateNetworkError(err);
+    if (!assistantMsg.content && !assistantMsg.reasoning && !assistantMsg.toolCalls?.length) {
+      messages.value = messages.value.filter(m => m !== assistantMsg);
     }
   } finally {
     // 用户停止后立刻发出新消息时，旧请求的 finally 才结算；只清理本次请求自己的控制器，避免清掉新请求的状态。
@@ -336,7 +343,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       streaming.value = false;
       abortCtrl = null;
     }
-    scheduleScrollToBottom(false);
+    if (!isUnmounted && !abortCtrl) scheduleScrollToBottom(false);
   }
 }
 
@@ -362,7 +369,7 @@ function startEditUserMessage(msg: ChatMessage): void {
 function cancelEditUserMessage(): void {
   editingMsgId.value = null;
   editingDraft.value = "";
-  void nextTick(() => inputEl.value?.focus());
+  if (!isUnmounted) void nextTick(() => inputEl.value?.focus());
 }
 
 function commitEditAndResend(index: number): void {
@@ -383,12 +390,13 @@ function removeSingleMessage(id: string): void {
 
 function confirmClearConversation(): void {
   messages.value = [];
+  deniedKey.value = false;
   errorText.value = "";
   missingKeyError.value = false;
   editingMsgId.value = null;
   clearConfirmOpen.value = false;
   ui.notify("info", "已清空当前试验场对话记录");
-  void nextTick(() => inputEl.value?.focus());
+  if (!isUnmounted) void nextTick(() => inputEl.value?.focus());
 }
 
 function formatSpeedHint(msg: ChatMessage): string {
@@ -448,6 +456,7 @@ onDeactivated(() => {
 });
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
   unbindChatGlobalKeydown();
   stopStreaming();
   if (scrollRafId !== null) {

@@ -18,12 +18,12 @@ const props = withDefaults(
     selectedTaskId: string | null;
     loading?: boolean;
     clearing?: boolean;
-    retryingTaskId?: string | null;
+    retryingTaskIds?: Set<string>;
     retryBlockReasons: Record<string, string>;
     deletingTaskId?: string | null;
     privacyTargets?: ReadonlyArray<PrivacyMaskTarget>;
   }>(),
-  { loading: false, clearing: false, retryingTaskId: null, deletingTaskId: null, privacyTargets: () => [] }
+  { loading: false, clearing: false, retryingTaskIds: () => new Set<string>(), deletingTaskId: null, privacyTargets: () => [] }
 );
 
 const ui = useUiStore();
@@ -206,11 +206,11 @@ function taskRounds(task: RacerTaskOut): number {
               class="nexus-btn-primary" @click.stop="emit('deploy', task)">
               <Cpu aria-hidden="true" /> 一键搭模型
             </button>
-            <button type="button" :disabled="retryingTaskId === task.id || Boolean(retryBlockReasons[task.id])"
+            <button type="button" :disabled="retryingTaskIds?.has(task.id) || Boolean(retryBlockReasons[task.id])"
               class="nexus-btn-secondary"
               :title="retryBlockReasons[task.id] || (task.zero_cu_t4 ? '重新核对原账号余额并单次申请标准 T4' : '按原参数再抢一次')"
               @click.stop="emit('retry', task)">
-              <RotateCcw aria-hidden="true" :class="retryingTaskId === task.id ? 'motion-safe:animate-spin' : ''" />
+              <RotateCcw aria-hidden="true" :class="retryingTaskIds?.has(task.id) ? 'motion-safe:animate-spin' : ''" />
               重试
             </button>
             <button type="button" class="delete-task" title="删除该条历史记录" aria-label="删除该条历史记录"

@@ -80,7 +80,7 @@ const editingRawSub = ref<SubscriptionOut | null>(null);
 const activeSubFilterId = ref<string>("ALL");
 const syncingSubIds = ref(new Set<string>());
 const togglingNodeIds = ref(new Set<string>());
-const togglingRegionCode = ref<string | null>(null);
+const togglingRegionCodes = ref(new Set<string>());
 const testingScope = ref<string | null>(null);
 const pendingDeleteSub = ref<SubscriptionOut | null>(null);
 const pendingDeleteNode = ref<ProxyNodeOut | null>(null);
@@ -158,23 +158,26 @@ const testMutation = useMutation({
     testingScope.value = opts.scope;
     return apiFetch<TestNodesResult>("/api/proxies/nodes/test", {
       method: "POST",
+      timeoutMs: 15 * 60_000,
       body: opts.payload
     });
   },
   onSuccess: (res) => {
     ui.notify(
-      res.healthy > 0 ? "success" : "info",
+      res.healthy > 0 ? "success" : "error",
       maskProxyText(res.message) || `并发测活完成：通过 ${res.healthy}/${res.tested}`,
-      res.failed > 0 ? `失败 ${res.failed} 个，可在下方明细查看诊断` : undefined
+      res.cancelled ? "已取消 " + res.cancelled + " 个，已刷新落库结果" : res.failed > 0 ? `失败 ${res.failed} 个，可在下方明细查看诊断` : undefined
     );
-    refreshOverview();
+    return refreshOverview();
   },
-  onError: (err) =>
+  onError: (err) => {
     ui.notify(
       "error",
       "批量测活失败",
       ui.privacyMask ? "批量测活失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
-    ),
+    );
+    return refreshOverview();
+  },
   onSettled: () => {
     testingScope.value = null;
   }
@@ -182,7 +185,7 @@ const testMutation = useMutation({
 
 const toggleRegionMutation = useMutation({
   mutationFn: (payload: { regionCode: string; enabled: boolean }) => {
-    togglingRegionCode.value = payload.regionCode;
+    togglingRegionCodes.value.add(payload.regionCode);
     return apiFetch<ToggleRegionResult>(
       `/api/proxies/regions/${encodeURIComponent(payload.regionCode)}/toggle`,
       {
@@ -197,7 +200,7 @@ const toggleRegionMutation = useMutation({
       maskProxyText(res.message) || `地区 ${res.region_code} 已${res.enabled ? "批量启用" : "批量停用"}`,
       `共更新 ${res.updated_count} 个节点`
     );
-    refreshOverview();
+    return refreshOverview();
   },
   onError: (err) =>
     ui.notify(
@@ -205,8 +208,8 @@ const toggleRegionMutation = useMutation({
       "按地区批量切换失败",
       ui.privacyMask ? "切换失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
     ),
-  onSettled: () => {
-    togglingRegionCode.value = null;
+  onSettled: (_data, _err, payload) => {
+    togglingRegionCodes.value.delete(payload.regionCode);
   }
 });
 
@@ -496,7 +499,7 @@ function runTestNode(node: ProxyNodeOut): void {
         :selected-subscription-id="activeSubFilterId"
         :testing-scope="testingScope"
         :toggling-node-ids="togglingNodeIds"
-        :toggling-region-code="togglingRegionCode"
+        :toggling-region-codes="togglingRegionCodes"
         :batch-busy="batchDisableFailedMutation.isPending.value || batchDeleteFailedMutation.isPending.value"
         :initial-status="initialProxyStatus"
         :initial-region="initialProxyRegion"

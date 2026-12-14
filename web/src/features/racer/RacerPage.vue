@@ -102,7 +102,7 @@ const modeLinks = [
 const currentModeLink = computed(() => modeLinks[zeroCUMode.value ? 2 : singleMode.value ? 1 : 0].to);
 const suppressSeedLogs = ref(false);
 const terminalClearToken = ref(0);
-const retryingTaskId = ref<string | null>(null);
+const retryingTaskIds = ref(new Set<string>());
 const deletingTaskId = ref<string | null>(null);
 
 const accountsQuery = useQuery({ queryKey: ["accounts-summary"], queryFn: () => apiFetch<AccountListSummary>("/api/accounts"), refetchInterval: 15_000 });
@@ -278,7 +278,7 @@ const clearHistoryMutation = useMutation({
 
 const retryTaskMutation = useMutation({
   mutationFn: (task: RacerTaskOut) => {
-    retryingTaskId.value = task.id;
+    retryingTaskIds.value.add(task.id);
     return apiFetch<RacerTaskOut>(`/api/racer/tasks/${encodeURIComponent(task.id)}/retry`, {
       method: "POST"
     });
@@ -294,8 +294,8 @@ const retryTaskMutation = useMutation({
     ui.notify("error", "重试抢卡失败", maskRacerText(err instanceof Error ? err.message : ""));
     return refreshAfterRequestError(err);
   },
-  onSettled: () => {
-    retryingTaskId.value = null;
+  onSettled: (_data, _err, task) => {
+    retryingTaskIds.value.delete(task.id);
   }
 });
 
@@ -400,7 +400,9 @@ const selectedPublicAccount = computed(() => form.accountIds !== null && partici
 const directOnly = computed(() => selectedPublicAccount.value);
 const mixedPublicAccounts = computed(() => selectedPublicAccount.value && participating.value.length > 1);
 const regionInputError = computed(() => {
-  if (directOnly.value || !form.multiRegionEnabled || form.includeDirectRegion) return "";
+  if (directOnly.value || !form.multiRegionEnabled) return "";
+  if (validRegionCodes.value.length > 20) return "最多选择 20 个地区，请减少勾选。";
+  if (form.includeDirectRegion) return "";
   if (proxiesQuery.data.value && enabledRegionCodes.value.length === 0) {
     return "当前代理池没有已启用的可用地区，且已关闭本机直连；请先到「代理节点池」启用节点或允许本机直连。";
   }
@@ -574,10 +576,12 @@ function selectSingleAccount(accountId: string): void {
 }
 
 function selectRecommendedRegions(): void {
-  const rec = regions.value
-    .filter((r) => r.colab_recommended && r.enabled_nodes > 0)
-    .map((r) => r.region_code);
-  form.regionCodes = rec.length > 0 ? rec : regions.value.filter((r) => r.enabled_nodes > 0).map((r) => r.region_code);
+  const enabled = regions.value.filter(r => r.enabled_nodes > 0);
+  const rec = enabled.filter(r => r.colab_recommended);
+  form.regionCodes = (rec.length ? rec : enabled)
+    .sort((a, b) => b.healthy_nodes - a.healthy_nodes ||
+      (a.best_latency_ms || Infinity) - (b.best_latency_ms || Infinity))
+    .slice(0, 20).map(r => r.region_code);
 }
 
 // 同步监听代理池与 form.regionCodes（覆盖跨页草稿、?region= 路由注入与旧持久化草稿），及时清洗失效或全停用地区码
@@ -992,7 +996,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :selected-task-id="selectedTaskId"
             :loading="tasksQuery.isLoading.value"
             :clearing="clearHistoryMutation.isPending.value"
-            :retrying-task-id="retryingTaskId"
+            :retrying-task-ids="retryingTaskIds"
             :retry-block-reasons="retryBlockReasons"
             :deleting-task-id="deletingTaskId"
             :privacy-targets="privacyTargets"
