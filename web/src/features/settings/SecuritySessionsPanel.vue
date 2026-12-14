@@ -37,10 +37,10 @@ const nowMs = ref(Date.now());
 
 const sessionsQuery = useQuery({
   queryKey: ["settings-auth-sessions"],
-  queryFn: async ({ signal }) => {
+  queryFn: async () => {
     let serverTime: number | undefined;
     const data = await apiFetch<SessionsRes>("/api/auth/sessions", {
-      signal, onServerDate: value => { serverTime = value; }
+      onServerDate: value => { serverTime = value; }
     });
     return { ...data, serverTime, receivedAt: performance.now(), localTime: Date.now() };
   }
