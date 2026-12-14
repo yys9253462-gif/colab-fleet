@@ -63,7 +63,7 @@ func getEphemeralSSHKey() (ssh.Signer, string, error) {
 	return ephemeralSSHSigner, ephemeralSSHPubKey, ephemeralKeyErr
 }
 
-// BuildSSHWSURL 构造 Google Colab 官方 /colab/ssh WebSocket 隧道连接地址。
+// 只允许官方加密入口，离线测试可使用回环模拟服务。
 func trustedRuntimeOrigin(u *url.URL) bool {
 	if u == nil || u.User != nil || u.Hostname() == "" || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
 		return false
@@ -72,9 +72,10 @@ func trustedRuntimeOrigin(u *url.URL) bool {
 	if testing.Testing() && net.ParseIP(name).IsLoopback() {
 		return u.Scheme == "http" || u.Scheme == "https"
 	}
-	return (u.Scheme == "https" || u.Scheme == "wss") && (u.Port() == "" || u.Port() == "443") && (strings.HasSuffix(name, ".colab.dev") || strings.HasSuffix(name, ".googleusercontent.com"))
+	return u.Scheme == "https" && (u.Port() == "" || u.Port() == "443") && (strings.HasSuffix(name, ".colab.dev") || strings.HasSuffix(name, ".googleusercontent.com"))
 }
 
+// BuildSSHWSURL 构造 Google Colab 官方 /colab/ssh WebSocket 隧道连接地址。
 func BuildSSHWSURL(proxyURL, proxyToken string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(proxyURL))
 	if err != nil || !trustedRuntimeOrigin(parsed) {
@@ -105,6 +106,21 @@ func RedactWSTarget(proxyURL string) string {
 		wsScheme = "wss"
 	}
 	return fmt.Sprintf("%s://%s/colab/ssh", wsScheme, parsed.Host)
+}
+
+// watchSSHHandshake 在建连与复用之间移交连接所有权。取消已触发时绝不复用，
+// 成功摘除监护后，拨号上下文的延迟取消不再影响长期连接。
+func watchSSHHandshake(ctx context.Context, interrupt func()) func() error {
+	stop := context.AfterFunc(ctx, interrupt)
+	return func() error {
+		if !stop() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		return ctx.Err()
+	}
 }
 
 func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel, error) {
@@ -181,9 +197,13 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 
 	// ssh.ClientConfig.Timeout 只作用于 ssh.Dial 的 TCP 拨号，对 NewClientConn 无效；运行时 sshd 卡住时握手会永久阻塞并占住节点锁。
 	_ = netConn.SetDeadline(time.Now().Add(timeout))
-	stopWatch := context.AfterFunc(dialCtx, func() { _ = netConn.SetDeadline(time.Now()) })
+	stopWatch := watchSSHHandshake(dialCtx, func() { _ = netConn.SetDeadline(time.Now()) })
 	sshConn, chans, reqs, err := ssh.NewClientConn(netConn, "colab-runtime", sshCfg)
-	stopWatch()
+	if watchErr := stopWatch(); watchErr != nil && err == nil {
+		lifeCancel()
+		_ = sshConn.Close()
+		err = watchErr
+	}
 	if err == nil {
 		_ = netConn.SetDeadline(time.Time{})
 	}

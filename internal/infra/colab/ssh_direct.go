@@ -436,14 +436,7 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 	}
 
 	// 监听外层上下文取消，握手卡死时毫秒级关闭底层连接，绝不硬卡 20 秒并霸占节点锁。
-	handshakeDone := make(chan struct{})
-	go func() {
-		select {
-		case <-dialCtx.Done():
-			_ = rawConn.Close()
-		case <-handshakeDone:
-		}
-	}()
+	stopWatch := watchSSHHandshake(dialCtx, func() { _ = rawConn.Close() })
 
 	// 将历史未规范化目标键注入回调上下文，确保上层 ssh_identity 在算法查表与指纹校验环节可平滑回退核验旧键并迁移。
 	lookupCtx := WithSSHLegacyHostTarget(dialCtx, legacyTarget)
@@ -472,7 +465,10 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 		Timeout:           timeout,
 	}
 	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
-	close(handshakeDone)
+	if watchErr := stopWatch(); watchErr != nil && err == nil {
+		_ = sshConn.Close()
+		err = watchErr
+	}
 	if err != nil {
 		_ = rawConn.Close()
 		if dialCtx.Err() != nil {

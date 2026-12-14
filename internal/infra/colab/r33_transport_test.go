@@ -14,7 +14,7 @@ import (
 )
 
 func TestR33Origin(t *testing.T) {
-	for _, s := range []string{"http://example.colab.dev", "https://example.invalid", "https://example.colab.dev:8080", "https://user@example.colab.dev"} {
+	for _, s := range []string{"http://example.colab.dev", "wss://example.colab.dev", "https://example.invalid", "https://example.colab.dev:8080", "https://user@example.colab.dev"} {
 		if _, err := BuildSSHWSURL(s, ""); err == nil {
 			t.Error("非官方加密端点未拦截")
 		}
@@ -91,7 +91,7 @@ func TestR33HandshakeOwner(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(3 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 		if !tun.isAlive() {
 			t.Fatal("握手返回后的连接被错误关闭")
 		}
@@ -124,5 +124,22 @@ func TestR33RegionInventory(t *testing.T) {
 	_, err := p.AllocateConcurrentWithReceipt(t.Context(), "parallel-1", "T4", false, func(ctx context.Context, n, a string) (net.Conn, error) { return nil, errors.New("未连接") }, &AllocationReceipt{})
 	if err != nil {
 		t.Errorf("并发清单预检没有跟随出口: %T", err)
+	}
+}
+
+func TestR33HandshakeInterruptOwnsSocket(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, allow := make(chan struct{}), make(chan struct{})
+	defer close(allow)
+	finish := watchSSHHandshake(ctx, func() { close(started); <-allow })
+	cancel()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("超时中断未执行")
+	}
+	if !errors.Is(finish(), context.Canceled) {
+		t.Fatal("中断已开始，连接不应交给连接池")
 	}
 }
