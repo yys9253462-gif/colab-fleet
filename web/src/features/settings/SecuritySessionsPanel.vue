@@ -110,10 +110,12 @@ watch([lockoutsQuery.data, lockoutsQuery.dataUpdatedAt], ([snapshot, receivedAt]
 watch(sessionsQuery.data, (snapshot, _, onCleanup) => {
   if (!snapshot) return;
   const items = snapshot.items ?? [];
+  const baseTime = snapshot.serverTime ?? snapshot.localTime;
+  const receivedAt = snapshot.receivedAt;
   let timer: number | undefined;
   function tick() {
     window.clearTimeout(timer);
-    const now = (snapshot.serverTime ?? snapshot.localTime) + Math.max(0, performance.now() - snapshot.receivedAt);
+    const now = baseTime + Math.max(0, performance.now() - receivedAt);
     nowMs.value = now;
     let next = Infinity;
     for (const item of items) {
