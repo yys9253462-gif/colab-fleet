@@ -973,24 +973,46 @@ func (tx *shutdownAfterInsertTx) Commit() error {
 	return err
 }
 
+// 主循环解包失败时，提交回执的工作协程已从在途计数中移除。
+// 在此等待另一出口首胜取消，精确重现回执已到、尚未处理的时序。
+type pendingProxyFailure struct {
+	received chan struct{}
+	done     <-chan struct{}
+	once     sync.Once
+}
+
+func (e *pendingProxyFailure) Error() string { return "日本主节点报错" }
+func (e *pendingProxyFailure) Unwrap() error {
+	e.once.Do(func() {
+		close(e.received)
+		select {
+		case <-e.done:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	return &ProxyRouteError{Message: e.Error()}
+}
+
 // TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers 验证 VER-P2-15：
 // 路 B 失败与路 A 首胜紧邻到达、roundCancel() 生效后，主循环处理路 B 错误时严禁触发虚假热切与误计 cancelledPeers。
 func TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers(t *testing.T) {
 	var backupCalls atomic.Int32
-	var jpErrDone atomic.Bool
+	var jpErrDone chan struct{}
 	alloc := &scriptedAllocator{fn: func(ctx context.Context, req AllocateRequest) (*AllocateResult, error) {
 		switch req.CandidateID {
 		case "jp-1":
-			// 路 B 快速以代理故障结束，并触发信号通知路 A 立刻返回胜出（抢先执行 roundCancel）。
-			jpErrDone.Store(true)
-			return nil, &ProxyRouteError{Message: "日本主节点报错"}
+			// 只有主循环收到 B 已完成的回执后才放行 A，避免把分配器返回前的信号误认为自然结束。
+			return nil, &pendingProxyFailure{received: jpErrDone, done: ctx.Done()}
 		case "jp-2":
 			backupCalls.Add(1)
 			return nil, colab.ErrNoCapacity
 		case "us-1":
-			// 等待路 B 几乎同时返回后立即胜出并取消 roundCtx。
-			for !jpErrDone.Load() {
-				time.Sleep(time.Millisecond)
+			select {
+			case <-jpErrDone:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(5 * time.Second):
+				return nil, errors.New("等待主循环接收失败回执超时")
 			}
 			return &AllocateResult{
 				AccountID: req.AccountID, GPUType: "L4-24GB", VRAMTotalGB: 24, VerifiedVRAMGB: 24,
@@ -1008,7 +1030,7 @@ func TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers(t 
 	direct := false
 	// 连续运行多轮确认无竞态漏网。
 	for i := range 5 {
-		jpErrDone.Store(false)
+		jpErrDone = make(chan struct{})
 		backupCalls.Store(0)
 		task, err := env.svc.StartTask(t.Context(), StartRacerRequest{
 			Name: fmt.Sprintf("首胜防虚假热切-%d", i), AccountIDs: []string{"acc-r1"},
@@ -1026,7 +1048,9 @@ func TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers(t 
 		}
 		// 清理胜出节点以便下一轮复用账号。
 		confirmFixtureWinnerStopped(t, env, task)
-		_ = backupCalls.Load()
+		if n := backupCalls.Load(); n != 0 {
+			t.Fatalf("胜出后不应发起备选申请，实际 %d", n)
+		}
 	}
 }
 
