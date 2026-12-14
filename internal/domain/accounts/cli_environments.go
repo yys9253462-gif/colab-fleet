@@ -539,6 +539,41 @@ func (s *Service) cleanupExpiredCLIEnvironment(ctx context.Context, id string) e
 	if !ok {
 		return nil
 	}
+	defer lease.Close()
+	var expired bool
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM cli_account_environments e WHERE id=? AND result_status='expired' AND NOT EXISTS(SELECT 1 FROM accounts a WHERE a.cli_profile_dir=e.id))`, id).Scan(&expired); err != nil || !expired {
+		return err
+	}
+	if dir, dirErr := checkedCLIProfile(s.settings.DataDir, id); dirErr == nil {
+		op, ok, err := colab.TryCLIEnvironmentLease(filepath.Join(dir, ".nexus-operation.lock"))
+		if err != nil || !ok {
+			return err
+		}
+		defer op.Close()
+		if runtime.GOOS == "windows" {
+			// Windows 不允许删除已打开的锁文件。持锁清空全部凭据后才关闭句柄和移除空目录。
+			handle, err := os.OpenRoot(dir)
+			if err != nil {
+				return err
+			}
+			defer handle.Close()
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if entry.Name() != ".nexus-operation.lock" {
+					if err := handle.RemoveAll(entry.Name()); err != nil {
+						return err
+					}
+				}
+			}
+			handle.Close()
+			op.Close()
+		}
+	} else if !os.IsNotExist(dirErr) {
+		return dirErr
+	}
 	if err := s.removeCLIProfile(id); err != nil && !os.IsNotExist(err) {
 		lease.Close()
 		return err

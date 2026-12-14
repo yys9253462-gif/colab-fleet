@@ -708,7 +708,7 @@ func TestVerifyCLIProfilePrivatePermissionAndSecureEnvPassthrough(t *testing.T) 
 
 	// 3. 真实子进程端到端验证 VerifyCLIProfile：证书透传、面板默认代理注入、以及保留 missing_scope 等精细分类。
 	svc, store, vault, _ := newTestEnv(t, core.ModeLive)
-	const sysProxy = "http://verify-sys.proxy.invalid:9090"
+	const sysProxy = "http://198.51.100.77:9090"
 	seedSystemDefaultProxy(t, store, vault, sysProxy)
 
 	bin, err := os.Executable()

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
 type preparedTransferBatch struct {
@@ -26,6 +27,7 @@ type preparedTransferBatch struct {
 // 只有基础字段校验通过后才设置 email。凭据和目录的准备错误等事务内查重后再报告，
 // 保留已有账号优先跳过、同一文件内前一条失败后仍可导入下一条的语义。
 type preparedTransferAccount struct {
+	lease                                  *os.File
 	alias, email, tier, role, note, status string
 	proxyEnc, credsEnc, cliID              string
 	proxyMasked                            sql.NullString
@@ -61,7 +63,7 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 		status = "active" // 冷却状态与原服务器的请求节奏有关，到新服务器重新开始
 	}
 	for _, v := range []float64{acc.CUBalance, acc.CUTotalGranted} {
-		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		if v < 0 || v > MaxSingleBatchGrantedCU || math.IsNaN(v) || math.IsInf(v, 0) {
 			return fmt.Errorf("%w：计算单元余额无效", ErrInvalidInput)
 		}
 	}
@@ -158,6 +160,18 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 	}
 	cliID := "cli-" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	cliDir := filepath.Join(root, cliID)
+	// 先登记可回收记录并持有外部租约。崩溃后未提交的目录由常规过期回收处理。
+	lease, ok, err := colab.TryCLIEnvironmentLease(cliDir + ".login.lock")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrConflict
+	}
+	row.lease = lease
+	if _, err := s.store.SQL.ExecContext(ctx, `INSERT INTO cli_account_environments(id,alias,expires_at,result_status) VALUES(?,?,?,'expired')`, cliID, cliID, formatISOUTC(s.now())); err != nil {
+		return err
+	}
 	if err := os.Mkdir(cliDir, 0o700); err != nil {
 		return err
 	}

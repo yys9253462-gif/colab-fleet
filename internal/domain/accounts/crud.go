@@ -40,8 +40,8 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 	if err != nil {
 		return nil, err
 	}
-	if input.CUBalance < 0 || math.IsNaN(input.CUBalance) || math.IsInf(input.CUBalance, 0) {
-		return nil, fmt.Errorf("%w：初始计算单元余额不能为负数", ErrInvalidInput)
+	if input.CUBalance < 0 || input.CUBalance > MaxSingleBatchGrantedCU || math.IsNaN(input.CUBalance) || math.IsInf(input.CUBalance, 0) {
+		return nil, fmt.Errorf("%w：初始计算单元余额须在 0 至 1000000 之间", ErrInvalidInput)
 	}
 
 	var cleanProxy, proxyEnc string
@@ -136,14 +136,14 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 					return err
 				}
 				if dupExists {
-					return fmt.Errorf("%w：邮箱「%s」已存在，请勿重复创建账号", ErrConflict, email)
+					return fmt.Errorf("%w：邮箱「%s」已存在，请勿重复创建账号", ErrConflict, MaskEmail(email))
 				}
 			} else {
 				var alreadyCLI bool
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email))=LOWER(TRIM(?)) AND `+ManagedCLIAccountSQL+")", email).Scan(&alreadyCLI); err != nil {
 					return err
 				}
-				if alreadyCLI {
+				if alreadyCLI && (binding == nil || binding.targetID == "") {
 					return fmt.Errorf("%w：此邮箱已有官方 CLI 账号", ErrConflict)
 				}
 			}
@@ -341,7 +341,7 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 				return err
 			}
 			if duplicate {
-				return fmt.Errorf("%w：邮箱「%s」已被其他账号使用，请勿重复配置", ErrConflict, v)
+				return fmt.Errorf("%w：邮箱「%s」已被其他账号使用，请勿重复配置", ErrConflict, MaskEmail(v))
 			}
 			email = v
 		}

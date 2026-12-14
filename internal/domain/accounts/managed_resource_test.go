@@ -82,6 +82,12 @@ func TestDeleteAccountProtectsBillingAndCleansOwnedResources(t *testing.T) {
 	if _, err := store.SQL.Exec("UPDATE pool_nodes SET status='stopped',verified_stopped=1"); err != nil {
 		t.Fatal(err)
 	}
+	if err := svc.DeleteAccount(t.Context(), id, "test"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("存储引用未拦截 %v", err)
+	}
+	if _, err := store.SQL.Exec("UPDATE accounts SET storage_account_id=NULL WHERE id=?", other); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.DeleteAccount(t.Context(), id, "test"); err != nil && !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}

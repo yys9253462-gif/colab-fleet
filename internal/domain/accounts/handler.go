@@ -527,21 +527,24 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 }
 
 func mapAccountError(err error) error {
+	message := colab.RedactSecrets(err.Error())
 	switch {
+	case errors.Is(err, colab.ErrOAuthExchangeFailed):
+		return huma.Error401Unauthorized("谷歌授权刷新失败，请重新授权")
 	case errors.Is(err, colab.ErrCLILoginNetwork):
-		return huma.Error502BadGateway(err.Error())
+		return huma.Error502BadGateway(message)
 	case errors.Is(err, ErrNotFound):
-		return huma.Error404NotFound(err.Error())
+		return huma.Error404NotFound(message)
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrPKCEInvalid), errors.Is(err, ErrOAuthConfigMissing), errors.Is(err, colab.ErrInvalidTokenURI):
-		return huma.Error400BadRequest(err.Error())
+		return huma.Error400BadRequest(message)
 	case errors.Is(err, ErrAccountFrozen):
-		return huma.Error403Forbidden(err.Error())
+		return huma.Error403Forbidden(message)
 	case errors.Is(err, ErrConflict):
-		return huma.Error409Conflict(err.Error())
+		return huma.Error409Conflict(message)
 	case errors.Is(err, colab.ErrAuth):
-		return huma.Error401Unauthorized(err.Error())
+		return huma.Error401Unauthorized(message)
 	case errors.Is(err, colab.ErrRateLimit), errors.Is(err, colab.ErrTooManyAssignments):
-		return huma.NewError(http.StatusTooManyRequests, err.Error())
+		return huma.NewError(http.StatusTooManyRequests, message)
 	default:
 		return huma.Error500InternalServerError(core.HumanizeInternalError("处理账号业务时发生内部异常，请稍后重试", err))
 	}

@@ -304,3 +304,51 @@ func (s *Service) installWebCLIProfile(ctx context.Context, id, email string, cf
 	_, err = s.cliSyncProvider(ctx, dir, email, sysProxy)
 	return err
 }
+
+// 仅同步已登记、已绑定站点网页授权的 CLI 环境。持有原生命令行操作锁后重读授权，
+// 较早返回的刷新结果不能覆盖管理员刚完成的定向重授权。
+func (s *Service) syncWebADC(ctx context.Context, id, expected string, cfg colab.OAuthConfig) error {
+	var profile string
+	err := s.store.SQL.QueryRowContext(ctx, "SELECT cli_profile_dir FROM accounts WHERE id=? AND "+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL, id).Scan(&profile)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dir, err := checkedCLIProfile(s.settings.DataDir, profile)
+	if err != nil {
+		return err
+	}
+	op, ok, err := colab.TryCLIEnvironmentLease(filepath.Join(dir, ".nexus-operation.lock"))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w：命令行环境正在使用，请稍后重试", ErrConflict)
+	}
+	defer op.Close()
+	var latest string
+	if err := s.store.SQL.QueryRowContext(ctx, "SELECT credentials_encrypted FROM accounts WHERE id=? AND cli_profile_dir=? AND "+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL, id, profile).Scan(&latest); err != nil {
+		return err
+	}
+	if expected != "" && latest != expected {
+		return nil
+	}
+	creds, _, err := s.decodeAccountCredentials(ctx, latest)
+	if err != nil {
+		return err
+	}
+	if creds.ClientID != cfg.ClientID {
+		return fmt.Errorf("%w：网页授权客户端已变更，请重新授权", ErrConflict)
+	}
+	stage, err := os.MkdirTemp(dir, ".adc-stage-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	if err := colab.WriteCLIWebADC(stage, cfg.ClientID, cfg.ClientSecret, creds.RefreshToken); err != nil {
+		return err
+	}
+	return os.Rename(filepath.Join(stage, "web-adc.json"), filepath.Join(dir, "web-adc.json"))
+}

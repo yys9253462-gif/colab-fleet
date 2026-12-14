@@ -40,7 +40,7 @@ func TestDeleteAccountBlocksActiveCloudNodesAndAllowsClearedAccount(t *testing.T
 	}
 
 	acc, err := svc.CreateAccount(ctx, AccountCreateInput{
-		Alias:     "带卡测试号",
+		Alias: "带卡测试号", Role: "hybrid",
 		Email:     "active-gpu@example.invalid",
 		CUBalance: 100.0,
 	}, "admin")
@@ -48,7 +48,7 @@ func TestDeleteAccountBlocksActiveCloudNodesAndAllowsClearedAccount(t *testing.T
 		t.Fatalf("创建测试账号失败: %v", err)
 	}
 
-	// 创建一个关联了存储账号引用的计算号，验证删除存储号时同步清空悬空 storage_account_id。
+	// 创建一个关联了存储账号引用的计算号，验证显式解除存储关联后方可删除。
 	computeAcc, err := svc.CreateAccount(ctx, AccountCreateInput{
 		Alias:            "关联存储的计算号",
 		Email:            "compute-linked@example.invalid",
@@ -90,9 +90,15 @@ func TestDeleteAccountBlocksActiveCloudNodesAndAllowsClearedAccount(t *testing.T
 		t.Fatalf("未复核停机云卡未拦截删号: %d %s", recUnverified.Code, recUnverified.Body.String())
 	}
 
-	// 3. 核实停机后（status='stopped', verified_stopped=1），允许正常删除账号，并自动清空悬空 storage_account_id。
+	// 3. 核实停机后（status='stopped', verified_stopped=1），有存储引用仍需显式解除。
 	if _, err := store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET status='stopped', verified_stopped=1 WHERE id='node-guard-1'`); err != nil {
 		t.Fatalf("更新云卡已复核状态失败: %v", err)
+	}
+	if r := doDelete(acc.ID); r.Code != http.StatusConflict {
+		t.Fatal("仍有存储引用时不应删除")
+	}
+	if _, err := store.SQL.Exec("UPDATE accounts SET storage_account_id=NULL WHERE id=?", computeAcc.ID); err != nil {
+		t.Fatal(err)
 	}
 	recOK := doDelete(acc.ID)
 	if recOK.Code != http.StatusOK {

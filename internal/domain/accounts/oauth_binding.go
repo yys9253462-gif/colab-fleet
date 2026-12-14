@@ -52,7 +52,7 @@ type reauthRecord struct{ alias, email, role, tier, subjectHash string }
 func (s *Service) reauthorizationTarget(ctx context.Context, exec sqlExecutor, id string, mode core.RuntimeMode, lock bool) (reauthRecord, error) {
 	var r reauthRecord
 	var cliManaged bool
-	if err := exec.QueryRowContext(ctx, "SELECT "+ManagedCLIAccountSQL+" FROM accounts WHERE id=?", id).Scan(&cliManaged); err != nil {
+	if err := exec.QueryRowContext(ctx, "SELECT "+ManagedCLIAccountSQL+" AND NOT "+publicAccountBindingSQL+" FROM accounts WHERE id=?", id).Scan(&cliManaged); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return r, ErrNotFound
 		}

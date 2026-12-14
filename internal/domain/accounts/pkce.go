@@ -395,7 +395,7 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 		}
 		tok, exErr := oauthClient.ExchangeCode(ctx, code, verifier)
 		if exErr != nil {
-			return nil, fmt.Errorf("%w：%s", ErrInvalidInput, exErr.Error())
+			return nil, fmt.Errorf("%w：谷歌授权换证失败，请重新发起授权", ErrInvalidInput)
 		}
 		info, infoErr := oauthClient.FetchUserInfo(ctx, tok.AccessToken)
 		if infoErr != nil || info == nil || !info.VerifiedEmail || strings.TrimSpace(info.Email) == "" {
@@ -471,6 +471,11 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 	// 真实模式下尝试执行首次账单与实例同步，失败仅记录 last_error 绝不丢弃已入库账号。
 	message := "开放授权换证成功，凭据已加密入库"
 	if meta.ReauthorizeAccountID != "" {
+		if mode == core.ModeLive {
+			if err := s.syncWebADC(ctx, account.ID, "", s.resolveOAuthConfig(ctx)); err != nil {
+				return nil, err
+			}
+		}
 		message = "原账号已完成重新授权，凭据已更新，账务和运行状态已保留。"
 	} else if mode == core.ModeLive && meta.Role != "storage" && web == nil {
 		if syncRes, syncErr := s.SyncAccount(ctx, account.ID, actor); syncErr == nil && syncRes != nil {
@@ -591,10 +596,6 @@ func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, creds
 	}
 
 	oauthCfg := s.resolveOAuthConfig(ctx)
-	oauthClient, err := s.oauthFactory(oauthCfg, proxyPlain)
-	if err != nil {
-		return "", false, err
-	}
 	effectiveClientID := strings.TrimSpace(creds.ClientID)
 	effectiveClientSecret := strings.TrimSpace(creds.ClientSecret)
 	matchedSiteClient := false
@@ -604,6 +605,14 @@ func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, creds
 		if cfgSecret := strings.TrimSpace(oauthCfg.ClientSecret); cfgSecret != "" {
 			effectiveClientSecret = cfgSecret
 		}
+	}
+	if !matchedSiteClient {
+		oauthCfg.ClientID = ""
+		oauthCfg.ClientSecret = ""
+	}
+	oauthClient, err := s.oauthFactory(oauthCfg, proxyPlain)
+	if err != nil {
+		return "", false, err
 	}
 	refreshed, err := oauthClient.RefreshToken(ctx, refreshTok, creds.TokenURI, effectiveClientID, effectiveClientSecret)
 	if err != nil {
@@ -640,6 +649,11 @@ func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, creds
 		return "", false, fmt.Errorf("保存已刷新的账号授权失败: %w", err)
 	}
 	if affected == 1 {
+		if matchedSiteClient {
+			if err := s.syncWebADC(ctx, accountID, newEnc, oauthCfg); err != nil {
+				return "", false, err
+			}
+		}
 		return refreshed.AccessToken, public, nil
 	}
 	// 刷新期间管理员可能已重新授权，或另一次刷新已提交。使用数据库中的当前授权。

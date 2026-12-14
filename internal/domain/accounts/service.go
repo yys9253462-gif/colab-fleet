@@ -540,8 +540,8 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 			return fmt.Errorf("%w：账号「%s」名下仍有 %d 张未释放或待核对的云端显卡，请先在显卡池释放或移除本地记录后再删除账号",
 				ErrConflict, deletedAlias, activeCloudCards)
 		}
-		if _, execErr := tx.ExecContext(ctx, `UPDATE accounts SET storage_account_id = NULL WHERE storage_account_id = ?`, accountID); execErr != nil {
-			return execErr
+		if err := checkAccountReferences(ctx, tx, accountID); err != nil {
+			return err
 		}
 		if cliEnvironmentID.MatchString(profile) {
 			result, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND account_id=?
@@ -648,4 +648,34 @@ func stringPtrToNull(p *string) sql.NullString {
 		return sql.NullString{}
 	}
 	return sql.NullString{String: strings.TrimSpace(*p), Valid: true}
+}
+
+func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string) error {
+	var busy bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE storage_account_id=?
+ UNION ALL SELECT 1 FROM pool_nodes n WHERE n.account_id=? AND (
+ EXISTS(SELECT 1 FROM recipe_deployments d WHERE d.node_id=n.id AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`))
+ OR EXISTS(SELECT 1 FROM training_jobs j WHERE j.node_id=n.id AND j.status IN ('preparing','training','saving') AND j.finished_at='')))`, id, id).Scan(&busy)
+	if err != nil {
+		return err
+	}
+	if busy {
+		return fmt.Errorf("%w：请先解除存储绑定或结束关联部署、训练任务", ErrConflict)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT account_ids_json FROM racer_tasks WHERE status IN ('pending','running','queued')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return err
+		}
+		var ids []string
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil || len(ids) == 0 || slices.Contains(ids, id) {
+			return fmt.Errorf("%w：请先结束关联抢卡任务再删除账号", ErrConflict)
+		}
+	}
+	return rows.Err()
 }

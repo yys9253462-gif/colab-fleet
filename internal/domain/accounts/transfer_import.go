@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -18,9 +20,17 @@ func (s *Service) importTransferRows(ctx context.Context, accounts []transferAcc
 	out := CredentialImportOutput{Items: make([]CredentialImportItem, 0, len(accounts)), Warnings: []string{}, OAuthClient: "none"}
 	rows := make([]preparedTransferAccount, len(accounts))
 	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
 		for i := range rows {
-			if id := rows[i].cliID; id != "" {
-				_ = s.removeCLIProfile(id)
+			if lease := rows[i].lease; lease != nil {
+				if id := rows[i].cliID; id != "" {
+					if err := s.removeCLIProfile(id); err == nil {
+						_, _ = s.store.SQL.ExecContext(cleanup, "DELETE FROM cli_account_environments WHERE id=? AND result_status='expired'", id)
+					}
+				}
+				lease.Close()
+				_ = os.Remove(lease.Name())
 			}
 		}
 	}()
@@ -62,7 +72,8 @@ func (s *Service) importTransferRows(ctx context.Context, accounts []transferAcc
 			if _, err := tx.ExecContext(ctx, "SAVEPOINT transfer_account"); err != nil {
 				return err
 			}
-			item := CredentialImportItem{Alias: acc.Alias, Email: MaskEmail(acc.Email)}
+			safeAlias, _ := sanitizeAlias(acc.Alias)
+			item := CredentialImportItem{Alias: safeAlias, Email: MaskEmail(acc.Email)}
 			id, msg, rowErr := s.importTransferAccount(ctx, tx, acc, &rows[i])
 			switch {
 			case rowErr != nil:
@@ -157,9 +168,14 @@ func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc tra
 		}
 	}
 	if row.cliID != "" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO cli_account_environments (id, alias, expires_at, result_status, account_id,balance_synced) VALUES (?, ?, ?, 'registered', ?,?)`,
-			row.cliID, row.cliID, nowISO, accID, acc.BalanceSynced); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='registered',account_id=?,balance_synced=?,expires_at=? WHERE id=? AND result_status='expired' AND account_id IS NULL`, accID, acc.BalanceSynced, nowISO, row.cliID)
+		if err != nil {
 			return "", "", err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return "", "", err
+		} else if n != 1 {
+			return "", "", ErrConflict
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET cli_profile_dir = ? WHERE id = ?`, row.cliID, accID); err != nil {
 			return "", "", err

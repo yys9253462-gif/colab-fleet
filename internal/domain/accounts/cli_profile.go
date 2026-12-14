@@ -2,10 +2,10 @@ package accounts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -154,30 +154,37 @@ func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 	if !acquired {
 		return CLIProfileStatus{"busy", "目标官方 CLI 环境目录正在被其他任务使用，请稍后重试。"}
 	}
-	defer opLease.Close()
-
+	// WhoAmI 会在子进程完整生命周期持有同一目录锁，先行尝试仅用于快速反馈占用。
+	opLease.Close()
 	sysProxy, proxyErr := s.resolveSystemDefaultProxy(ctx)
 	if proxyErr != nil {
-		return CLIProfileStatus{"unavailable", "系统默认出口代理配置异常或解密失败，已拒绝直连谷歌，请先在系统设置中重新保存默认代理。"}
+		return CLIProfileStatus{"unavailable", "系统默认出口代理配置异常，已拒绝直连谷歌。"}
 	}
-
-	args := []string{"--config", filepath.Join(cleanProfile, "sessions.json")}
-	webADC := ""
-	if cliProfile.UsesWebADC() {
-		args = append(args, "--auth", "adc", "--public-api")
-		webADC = filepath.Join(cleanProfile, "web-adc.json")
+	if sysProxy == "" {
+		for _, key := range []string{"HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"} {
+			if raw := os.Getenv(key); raw != "" {
+				clean, err := validateProxyURL(raw)
+				if err != nil || clean == "" || hasEnvControlChars(raw) {
+					return CLIProfileStatus{"unavailable", "环境代理配置无效，已拒绝直连谷歌。"}
+				}
+				if sysProxy == "" {
+					sysProxy = clean
+				}
+			}
+		}
 	}
-	args = append(args, "whoami")
-
+	cliProfile.SetDefaultProxy(sysProxy)
 	checkCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(checkCtx, filepath.Clean(bin), args...)
-	cmd.Dir = cleanProfile
-	cmd.Env = buildCLIProfileVerifyEnv(cleanProfile, webADC, sysProxy, os.LookupEnv)
-	// stdin 默认为关闭。授权链接、账号身份、令牌和 CLI 原始诊断均不对网页输出。
-	cmd.WaitDelay = time.Second
-	output, err := cmd.CombinedOutput()
-	return classifyCLIIdentity(string(output), err)
+	_, err = cliProfile.WhoAmI(checkCtx)
+	if errors.Is(err, colab.ErrAuth) {
+		return CLIProfileStatus{"missing_scope", "当前授权缺少 Colab 或邮箱权限，请重新授权。"}
+	}
+	if err != nil {
+		return classifyCLIIdentity("", err)
+	}
+	return CLIProfileStatus{"authorized", "官方 CLI 已验证 Google 身份和 Colab 权限。"}
+
 }
 
 func classifyCLIIdentity(output string, runErr error) CLIProfileStatus {

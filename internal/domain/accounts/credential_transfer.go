@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/argon2"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -243,57 +244,65 @@ var allowedTransferPaths = map[string]struct{}{
 	"settings.json": {},
 	"web-adc.json":  {},
 	// Linux / XDG 及 Windows 重定向至 .local/share 的配置与密钥环路径
-	".config/colab-cli/settings.json":                               {},
-	".config/colab/settings.json":                                   {},
-	".config/python_keyring/keyring_pass.cfg":                       {},
-	".config/python_keyring/crypted_pass.cfg":                       {},
-	".config/python_keyring/keyringrc.cfg":                          {},
-	".local/share/colab-cli/settings.json":                          {},
-	".local/share/colab/settings.json":                              {},
-	".local/share/python_keyring/keyring_pass.cfg":                  {},
-	".local/share/python_keyring/crypted_pass.cfg":                  {},
-	".local/share/python_keyring/keyringrc.cfg":                     {},
-	".local/share/python_keyring/python_keyring/keyring_pass.cfg":   {},
-	".local/share/python keyring/keyring_pass.cfg":                  {},
-	".local/share/python keyring/crypted_pass.cfg":                  {},
-	".local/share/python keyring/keyringrc.cfg":                     {},
-	".local/share/python keyring/python keyring/keyring_pass.cfg":   {},
-	".local/share/keyrings/keyring_pass.cfg":                        {},
-	".python_keyring/keyring_pass.cfg":                              {},
-	".python_keyring/crypted_pass.cfg":                              {},
+	".config/colab-cli/settings.json":                             {},
+	".config/colab/settings.json":                                 {},
+	".config/python_keyring/keyring_pass.cfg":                     {},
+	".config/python_keyring/crypted_pass.cfg":                     {},
+	".config/python_keyring/keyringrc.cfg":                        {},
+	".local/share/colab-cli/settings.json":                        {},
+	".local/share/colab/settings.json":                            {},
+	".local/share/python_keyring/keyring_pass.cfg":                {},
+	".local/share/python_keyring/crypted_pass.cfg":                {},
+	".local/share/python_keyring/keyringrc.cfg":                   {},
+	".local/share/python_keyring/python_keyring/keyring_pass.cfg": {},
+	".local/share/python keyring/keyring_pass.cfg":                {},
+	".local/share/python keyring/crypted_pass.cfg":                {},
+	".local/share/python keyring/keyringrc.cfg":                   {},
+	".local/share/python keyring/python keyring/keyring_pass.cfg": {},
+	".local/share/keyrings/keyring_pass.cfg":                      {},
+	".python_keyring/keyring_pass.cfg":                            {},
+	".python_keyring/crypted_pass.cfg":                            {},
 	// Windows 标准用户目录配置与密钥环路径
-	"appdata/local/python keyring/keyring_pass.cfg":                 {},
-	"appdata/local/python keyring/crypted_pass.cfg":                 {},
-	"appdata/local/python keyring/keyringrc.cfg":                    {},
-	"appdata/local/python keyring/python keyring/keyring_pass.cfg":  {},
-	"appdata/local/python_keyring/keyring_pass.cfg":                 {},
-	"appdata/local/python_keyring/crypted_pass.cfg":                 {},
-	"appdata/local/python_keyring/keyringrc.cfg":                    {},
-	"appdata/local/python_keyring/python_keyring/keyring_pass.cfg":  {},
-	"appdata/roaming/python keyring/keyring_pass.cfg":               {},
-	"appdata/roaming/python keyring/crypted_pass.cfg":               {},
-	"appdata/roaming/python keyring/keyringrc.cfg":                  {},
-	"appdata/roaming/python_keyring/keyring_pass.cfg":               {},
-	"appdata/roaming/python_keyring/crypted_pass.cfg":               {},
-	"appdata/roaming/python_keyring/keyringrc.cfg":                  {},
-	"appdata/local/colab-cli/settings.json":                         {},
-	"appdata/local/colab/settings.json":                             {},
-	"appdata/roaming/colab-cli/settings.json":                       {},
-	"appdata/roaming/colab/settings.json":                           {},
+	"appdata/local/python keyring/keyring_pass.cfg":                {},
+	"appdata/local/python keyring/crypted_pass.cfg":                {},
+	"appdata/local/python keyring/keyringrc.cfg":                   {},
+	"appdata/local/python keyring/python keyring/keyring_pass.cfg": {},
+	"appdata/local/python_keyring/keyring_pass.cfg":                {},
+	"appdata/local/python_keyring/crypted_pass.cfg":                {},
+	"appdata/local/python_keyring/keyringrc.cfg":                   {},
+	"appdata/local/python_keyring/python_keyring/keyring_pass.cfg": {},
+	"appdata/roaming/python keyring/keyring_pass.cfg":              {},
+	"appdata/roaming/python keyring/crypted_pass.cfg":              {},
+	"appdata/roaming/python keyring/keyringrc.cfg":                 {},
+	"appdata/roaming/python_keyring/keyring_pass.cfg":              {},
+	"appdata/roaming/python_keyring/crypted_pass.cfg":              {},
+	"appdata/roaming/python_keyring/keyringrc.cfg":                 {},
+	"appdata/local/colab-cli/settings.json":                        {},
+	"appdata/local/colab/settings.json":                            {},
+	"appdata/roaming/colab-cli/settings.json":                      {},
+	"appdata/roaming/colab/settings.json":                          {},
 	// macOS 标准应用支持与偏好设置目录路径
-	"library/application support/python_keyring/keyring_pass.cfg":   {},
-	"library/application support/python_keyring/crypted_pass.cfg":   {},
-	"library/application support/python_keyring/keyringrc.cfg":      {},
-	"library/application support/python keyring/keyring_pass.cfg":   {},
-	"library/application support/python keyring/crypted_pass.cfg":   {},
-	"library/application support/python keyring/keyringrc.cfg":      {},
-	"library/application support/colab-cli/settings.json":           {},
-	"library/application support/colab/settings.json":               {},
-	"library/preferences/colab-cli/settings.json":                   {},
-	"library/preferences/colab/settings.json":                       {},
+	"library/application support/python_keyring/keyring_pass.cfg": {},
+	"library/application support/python_keyring/crypted_pass.cfg": {},
+	"library/application support/python_keyring/keyringrc.cfg":    {},
+	"library/application support/python keyring/keyring_pass.cfg": {},
+	"library/application support/python keyring/crypted_pass.cfg": {},
+	"library/application support/python keyring/keyringrc.cfg":    {},
+	"library/application support/colab-cli/settings.json":         {},
+	"library/application support/colab/settings.json":             {},
+	"library/preferences/colab-cli/settings.json":                 {},
+	"library/preferences/colab/settings.json":                     {},
 }
 
 func readCLIProfileFiles(dir string) (map[string]string, error) {
+	lease, ok, err := colab.TryCLIEnvironmentLease(filepath.Join(dir, ".nexus-operation.lock"))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w：命令行环境正在使用，请稍后重试导出", ErrConflict)
+	}
+	defer lease.Close()
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
@@ -341,6 +350,15 @@ func readCLIProfileFiles(dir string) (map[string]string, error) {
 		total += len(data)
 		if total > transferMaxCLIBytes {
 			return errors.New("CLI 环境文件过大")
+		}
+		for prior, encoded := range files {
+			if !strings.EqualFold(targetTransferOSPath(prior), targetTransferOSPath(clean)) {
+				continue
+			}
+			if encoded != base64.StdEncoding.EncodeToString(data) {
+				return fmt.Errorf("%w：命令行环境中多个凭据文件映射到同一目标且内容不同，请核实后重新导出", ErrConflict)
+			}
+			return nil
 		}
 		if _, exists := files[clean]; !exists || rel == clean {
 			files[clean] = base64.StdEncoding.EncodeToString(data)
@@ -584,7 +602,7 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 	if err != nil {
 		return CredentialImportOutput{}, err
 	}
-	if payload.OAuthClient != nil && strings.TrimSpace(payload.OAuthClient.ClientID) != "" {
+	if out.Created > 0 && needClient && payload.OAuthClient != nil && strings.TrimSpace(payload.OAuthClient.ClientID) != "" {
 		state, err := s.adoptTransferOAuthClient(ctx, *payload.OAuthClient)
 		if err != nil {
 			out.Warnings = append(out.Warnings, "保存谷歌 OAuth 客户端失败："+err.Error())

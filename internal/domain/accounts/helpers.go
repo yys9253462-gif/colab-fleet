@@ -364,7 +364,7 @@ func MaskEmail(email string) string {
 	if len(local) <= 2 {
 		return string(local[0]) + "***@" + parts[1]
 	}
-	return string(local[:2]) + "***" + string(local[len(local)-1:]) + "@" + parts[1]
+	return string(local[:2]) + "***@" + parts[1]
 }
 
 // MaskProxyURL 隐藏代理地址中的用户名与密码，仅保留协议、主机和端口用于前端展示。
@@ -535,11 +535,11 @@ func validateStorageBindingTx(ctx context.Context, exec sqlExecutor, storageAcco
 		return nil, fmt.Errorf("%w：存算分离模式下，计算号不能绑定自身作为独立存储号", ErrInvalidInput)
 	}
 	var exists int
-	if err := exec.QueryRowContext(ctx, `SELECT COUNT(1) FROM accounts WHERE id = ?`, target).Scan(&exists); err != nil {
+	if err := exec.QueryRowContext(ctx, `SELECT COUNT(1) FROM accounts WHERE id = ? AND role IN ('storage','hybrid')`, target).Scan(&exists); err != nil {
 		return nil, err
 	}
 	if exists == 0 {
-		return nil, fmt.Errorf("%w：绑定的存储账号不存在（%s）", ErrInvalidInput, target)
+		return nil, fmt.Errorf("%w：绑定的账号不存在或不具备存储角色（%s）", ErrInvalidInput, target)
 	}
 	return &target, nil
 }
