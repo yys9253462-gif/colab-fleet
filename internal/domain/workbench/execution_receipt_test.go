@@ -15,8 +15,8 @@ import (
 func TestWorkbenchConfirmedResultSurvivesDisconnect(t *testing.T) {
 	for _, code := range []int{0, 7} {
 		t.Run("退出码"+strconv.Itoa(code), func(t *testing.T) {
-			ctx, disconnect := context.WithTimeout(t.Context(), 5*time.Second)
-			defer disconnect()
+			var ctx context.Context
+			var disconnect context.CancelFunc
 			want := workbench.ExecOutput{ExitCode: code, Stdout: "本地合成结果\n", Stderr: "本地诊断\n"}
 			calls := 0
 			exec := workbench.NodeExecutorFunc(func(callCtx context.Context, _ workbench.NodeTarget, _, _ string, timeout time.Duration) (workbench.ExecOutput, error) {
@@ -30,6 +30,9 @@ func TestWorkbenchConfirmedResultSurvivesDisconnect(t *testing.T) {
 				return want, nil
 			})
 			_, _, svc, _, _ := setupWorkbenchTest(t, core.ModeLive, exec)
+			// 调用方时限只覆盖远端执行及回执，不能在测试迁移数据库时提前失效。
+			ctx, disconnect = context.WithTimeout(t.Context(), 5*time.Second)
+			defer disconnect()
 			rec, err := svc.ExecCode(ctx, "node-wb-run", workbench.ExecRequest{Code: "printf fixture", TimeoutSeconds: 2})
 			if err != nil || calls != 1 {
 				t.Errorf("执行器已返回退出码 %d，调用 %d 次，保存错误 %v", code, calls, err)

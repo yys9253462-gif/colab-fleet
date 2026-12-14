@@ -195,11 +195,14 @@ func TestV27WSTerminalCancelClearsPendingQueue(t *testing.T) {
 }
 
 func TestV27WSTerminalFiltersControlAndEmptyFramesDuringExec(t *testing.T) {
+	stub := newV27TerminalExecStub()
+	srv, _ := newV27WSTerminalFixture(t, stub, nil)
+	stub2 := newV27TerminalExecStub()
+	srv2, loopDone2 := newV27WSTerminalFixture(t, stub2, nil)
+	// 两个临时库都初始化后再计时，两个连接继续共用五秒时限。
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	stub := newV27TerminalExecStub()
-	srv, _ := newV27WSTerminalFixture(t, stub, nil)
 	conn := dialV27WS(t, ctx, srv)
 
 	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"type":"exec","command":"slow_task"}`)); err != nil {
@@ -272,8 +275,6 @@ func TestV27WSTerminalFiltersControlAndEmptyFramesDuringExec(t *testing.T) {
 	}
 
 	// 反向验证：9 条真正有效的排队命令仍会触发 8 帧上限保护断开。
-	stub2 := newV27TerminalExecStub()
-	srv2, loopDone2 := newV27WSTerminalFixture(t, stub2, nil)
 	conn2 := dialV27WS(t, ctx, srv2)
 	if err := conn2.Write(ctx, websocket.MessageText, []byte(`{"type":"exec","command":"slow_task"}`)); err != nil {
 		t.Fatal(err)
