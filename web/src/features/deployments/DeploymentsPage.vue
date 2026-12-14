@@ -119,13 +119,6 @@ function serverRevisionMs(dep: DeploymentWithOptionalUpdated): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
-function deploymentProgressRank(dep: RecipeDeploymentOut): number {
-  const s = (dep.status || "").toLowerCase();
-  if (s === "stopped" || s === "failed") return 3;
-  if (s === "running" || s === "deployed") return dep.ready_at ? 2 : 1;
-  return 0;
-}
-
 function pickNewerDeployment(
   recentItem: RecipeDeploymentOut,
   activeItem: RecipeDeploymentOut,
@@ -148,8 +141,6 @@ function pickNewerDeployment(
   if (Number.isFinite(recentReady) && Number.isFinite(activeReady) && recentReady !== activeReady) {
     return activeReady > recentReady ? activeItem : recentItem;
   }
-  const rankDiff = deploymentProgressRank(activeItem) - deploymentProgressRank(recentItem);
-  if (rankDiff !== 0) return rankDiff > 0 ? activeItem : recentItem;
   return activeQueryNewer ? activeItem : recentItem;
 }
 
@@ -399,12 +390,24 @@ watch(deployments, (current, previous) => {
   for (const before of previous) {
     const status = states.get(before.id);
     if (!status || !isActiveStatus(status) ||
-        (status !== before.status && status !== "running" && status !== "deployed")) {
+        (["running", "deployed"].includes(before.status) && !["running", "deployed"].includes(status))) {
       discardProbe(before.id);
-      if (!status || !isActiveStatus(status)) autoProbedIds.delete(before.id);
+      autoProbedIds.delete(before.id);
     }
   }
 });
+
+async function refreshAfterTuning(updated: RecipeDeploymentOut): Promise<void> {
+  const id = tuningTarget.value?.id;
+  if (id && id !== updated.id) {
+    discardProbe(id);
+    autoProbedIds.delete(id);
+  }
+  const lists = { queryKey: ["recipe-deployments"] };
+  const nodes = { queryKey: ["pool-nodes"] };
+  await Promise.all([queryClient.cancelQueries(lists), queryClient.cancelQueries(nodes)]);
+  await Promise.all([queryClient.invalidateQueries(lists), queryClient.invalidateQueries(nodes)]);
+}
 
 async function refreshAfterTuningError(id: string): Promise<void> {
   discardProbe(id);
@@ -417,9 +420,10 @@ async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResul
     const res = await apiFetch<LiveStatus>(`/api/recipes/deployments/${encodeURIComponent(depId)}/live-status`, { signal });
     if (signal.aborted || isUnmounted) return;
     const prevStatus = deployments.value.find((d) => d.id === depId)?.status;
-    liveMap[depId] = res;
+    if (res.stage !== "unknown") liveMap[depId] = res;
     // 后端在探活时会推进部署状态（就绪/失败/掉回启动），状态跃迁后刷新列表，避免卡片计时器与 8 秒轮询停在旧状态。
-    const nextStatus = res.stage === "failed" || res.stage === "stopped" ? res.stage : res.ready ? "running" : null;
+    const nextStatus = res.stage === "failed" || res.stage === "stopped" ? res.stage : res.ready ? "running" :
+      res.stage === "starting" && (prevStatus === "running" || prevStatus === "deployed") ? "starting" : null;
     const sameOnline = nextStatus === "running" && prevStatus === "deployed";
     if (nextStatus && prevStatus && prevStatus !== nextStatus && !sameOnline) {
       listRefreshTimer ??= window.setTimeout(flushListRefresh, 150);
@@ -435,7 +439,6 @@ async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResul
   } catch (err) {
     if (signal.aborted || isUnmounted) return;
     deferProbe(depId);
-    delete liveMap[depId];
     probeErrors[depId] = err instanceof Error ? err.message : "暂时无法读取模型状态";
     return false;
   }
@@ -1074,7 +1077,7 @@ function refreshAll(): void {
       v-model:open="tuningOpen"
       :deployment="tuningTarget"
       :host-node="tuningTarget ? hostNodeFor(tuningTarget) ?? null : null"
-      @updated="() => void queryClient.invalidateQueries({ queryKey: ['recipe-deployments'] })"
+      @updated="refreshAfterTuning"
       @submission-failed="refreshAfterTuningError"
     />
     <ConfirmActionModal

@@ -137,7 +137,7 @@ function openCLIModal(target: AccountOut | null = null): void {
 }
 
 function handleReauthorize(acc: AccountOut): void {
-  if (acc.cli_managed) {
+  if (acc.cli_managed && !acc.cli_web_oauth) {
     openCLIModal(acc);
     return;
   }

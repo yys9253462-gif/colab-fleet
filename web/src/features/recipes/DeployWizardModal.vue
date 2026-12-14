@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nvfp4Unavailable } from "./vramEstimate";
+import { nodeBudget } from "./vramEstimate";
 // 模型一键部署向导弹窗（空闲够显存卡精准锁定、大卡同卡混部 vs 替换旧模型双选、可视化分段显存进度条与 10 档上下文选择）
 import { computed, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -142,13 +142,17 @@ const estimateRequest = computed(() => {
   };
 });
 const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
-const dynamicVramGb = computed(() => estimate.value?.required_vram_gb ?? 0);
+function budgetFor(node?: PoolNodeOut | null) {
+  return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization);
+}
+const dynamicVramGb = computed(() => budgetFor(chosenNode.value).required);
 const capacityById = computed(() => new Map((estimate.value?.node_capacities ?? []).map(c => [c.node_id, c])));
 
 function fitsWithExisting(nodeId: string): boolean {
   const cap = capacityById.value.get(nodeId);
-  return Boolean(cap && cap.total_vram_gb > 0 &&
-    cap.occupied_vram_gb + dynamicVramGb.value <= cap.total_vram_gb * VRAM_SAFE_FRACTION);
+  const budget = budgetFor(props.nodes.find(n => n.id === nodeId));
+  return Boolean(!budget.block && cap && cap.total_vram_gb > 0 &&
+    cap.occupied_vram_gb + budget.required <= cap.total_vram_gb * VRAM_SAFE_FRACTION);
 }
 
 function needsOccupancyCheck(node: PoolNodeOut) {
@@ -158,6 +162,8 @@ function needsOccupancyCheck(node: PoolNodeOut) {
 
 const onlineNodes = computed(() => props.nodes.filter(n => n.status === "running" || n.status === "warm")
   .sort((a, b) => {
+    const incompatible = Number(Boolean(budgetFor(a).block)) - Number(Boolean(budgetFor(b).block));
+    if (incompatible) return incompatible;
     const unknown = Number(needsOccupancyCheck(a)) - Number(needsOccupancyCheck(b));
     if (unknown) return unknown;
     const fit = Number(fitsWithExisting(b.id)) - Number(fitsWithExisting(a.id));
@@ -187,7 +193,9 @@ const vramSegments = computed(() => {
   return { total, existingPct, newPct, totalPct: Math.min(100, existingPct + newPct) };
 });
 
+const hardwareBlocked = computed(() => chosenNode.value && budgetFor(chosenNode.value).block);
 const vramStatus = computed(() => {
+  if (hardwareBlocked.value) return { level: "blocked" as const, text: hardwareBlocked.value };
   if (!capacity.value || capacity.value.total_vram_gb <= 0) return null;
   const total = capacity.value.total_vram_gb;
   const req = effectiveTotalNeededGb.value;
@@ -219,8 +227,7 @@ const vramStatus = computed(() => {
   };
 });
 
-const hardwareBlocked = computed(() => Boolean(chosenNode.value) && nvfp4Unavailable(estimateRequest.value?.quantization, chosenNode.value?.gpu_type));
-const blockedByVram = computed(() => hardwareBlocked.value || vramStatus.value?.level === "blocked" && !forceOverride.value);
+const blockedByVram = computed(() => Boolean(hardwareBlocked.value) || vramStatus.value?.level === "blocked" && !forceOverride.value);
 const needsReplaceConfirm = computed(
   () => Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "replace" && !confirmReplaceBusy.value
 );
@@ -231,6 +238,7 @@ watch([selectedNodeId, estimate], ([nodeId], prev) => {
   const prevNodeId = prev?.[0] ?? "";
   forceOverride.value = false;
   if (nodeId !== prevNodeId) {
+    deployError.value = "";
     strategyInitializedNodeId = "";
     confirmReplaceBusy.value = false;
   }
@@ -261,7 +269,7 @@ watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
     }
     return;
   }
-  if (budget) selectedNodeId.value = (idleFitNode.value || nodes.find(n => !needsOccupancyCheck(n)))?.id || "";
+  if (budget) selectedNodeId.value = (idleFitNode.value || nodes.find(n => !needsOccupancyCheck(n) && !budgetFor(n).block))?.id || "";
 });
 
 watch(
@@ -546,7 +554,7 @@ function goRacer(): void {
             </div>
           </div>
 
-          <p v-if="hardwareBlocked" role="alert">NVFP4 缓存仅适用于 G4 Blackwell，请切换精度或显卡。</p>
+          <p v-if="hardwareBlocked" role="alert">请切换模型、精度或显卡。</p>
           <label v-else-if="vramStatus.level === 'blocked'" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
             <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
             <span>我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续部署</span>
@@ -699,7 +707,7 @@ function goRacer(): void {
             : !vramStatus
             ? (loading ? "正在核算显存…" : "等待显存估算")
             : hardwareBlocked
-            ? "所选显卡不支持 NVFP4 缓存"
+            ? "所选显卡与当前精度不兼容"
             : blockedByVram
             ? "显存超红线（请换卡或勾选覆盖）"
             : chosenNodeBusyModel && busyStrategy === "replace"

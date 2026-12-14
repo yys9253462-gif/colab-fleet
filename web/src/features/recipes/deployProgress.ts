@@ -144,7 +144,7 @@ export function resolveDeployMilestoneIndex(
 ): number {
   if (ready) return 3;
   const normStage = (stage || "").trim().toLowerCase();
-  if (normStage === "ready" || normStage === "running") return 3;
+  if (normStage === "ready") return 3;
   if (["downloading", "loading", "compiling"].includes(normStage)) return 2;
 
   const tail = Array.isArray(logs) ? logs.slice(-80).join("\n") : "";

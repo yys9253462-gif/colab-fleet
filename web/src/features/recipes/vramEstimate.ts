@@ -6,6 +6,22 @@ type RecipeOut = components["schemas"]["RecipeOut"];
 type RecipeMemory = Pick<RecipeOut, "estimated_vram_gb" | "default_vram_gb">;
 export const VRAM_SAFE_FRACTION = 0.92;
 
+type Budget = { required_vram_gb: number; tiers?: components["schemas"]["GPUTierEvaluation"][] | null };
+
+// T4 的动态降级试算只反映在显卡档位中。架构不兼容不能用容量强制覆盖。
+export function nodeBudget(estimate?: Budget | null, gpu?: string, quant?: string) {
+  const t4 = gpu?.toUpperCase().includes("T4");
+  const tier = estimate?.tiers?.find(t => t4 ? t.gpu_type === "T4" :
+    !nvfp4Unavailable("bf16_nvfp4_kv", gpu) && t.gpu_type.startsWith("G4"));
+  const blocked = tier?.status === "blocked" && /原生 FP8|NVFP4/.test(tier.reason);
+  const block = blocked ? tier.reason : nvfp4Unavailable(quant, gpu)
+    ? "NVFP4 缓存仅适用于指定的 Qwen4 配方和 G4 Blackwell 显卡" : "";
+  const required = t4 && tier && Number.isFinite(tier.headroom_gb) && tier.vram_gb > 0
+    ? Math.max(0, Math.round((tier.vram_gb - tier.headroom_gb) * 100) / 100)
+    : estimate?.required_vram_gb ?? 0;
+  return { required, block };
+}
+
 /** 与后端显卡架构判定一致，显存覆盖不能替代硬件支持。 */
 export function nvfp4Unavailable(quant?: string, gpu?: string) {
   if (quant?.trim().toLowerCase() !== "bf16_nvfp4_kv") return false;
@@ -602,6 +618,7 @@ type StartupDeployment = Pick<components["schemas"]["RecipeDeploymentOut"], "sta
 // 重启、重配可能沿用旧 ready_at，列表明确处于启动中时仍允许旧接口提供进度。
 export function awaitingOnlineProbe(live?: LiveStatus | null, deployment?: StartupDeployment): boolean {
   if (!live || live.ready || live.startup_progress || ["failed", "stopped", "ready"].includes(live.stage)) return false;
+  if (live.stage === "starting" && (live.stage_label === "等待模型确认" || (live.ready_at && !deployment?.ready_at))) return true;
   return deployment?.status
     ? ["running", "deployed"].includes(deployment.status)
     : Boolean(live.ready_at || deployment?.ready_at);

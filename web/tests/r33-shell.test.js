@@ -125,3 +125,13 @@ test("S04 代理、网关及账本的隐私遮罩覆盖导出复制与标题", (
   assert.doesNotMatch(source("GatewayRequestsTab.vue"), /:title="row.error_message"|[r.]+error_message \|\| "正常"/);
   assert.doesNotMatch(source("LedgerRecordsTable.vue"), /:title="row.note"|row.note \|\| "/);
 });
+
+test("P1-25 网页托管的 CLI 账号走网页定向授权", () => {
+  let target;
+  const { handleReauthorize } = section("AccountsPage.vue","function handleReauthorize","watch(cliAccountOpen", {
+    openCLIModal(){}, openOAuth: acc => target = acc
+  },"handleReauthorize");
+  const acc = {cli_managed:true, cli_web_oauth:true};
+  handleReauthorize(acc);
+  assert.equal(target,acc);
+});

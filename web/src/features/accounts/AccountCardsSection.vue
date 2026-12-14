@@ -488,7 +488,7 @@ function formatRunwayHours(cu: number, rate: number): string {
             <button type="button" @click="emit('edit', acc)"><Pencil />编辑</button>
             <AccountMoreActions
               :can-reauthorize="true"
-              :reauthorize-label="acc.cli_managed ? '重新命令行授权' : '重新授权'"
+              :reauthorize-label="acc.cli_managed && !acc.cli_web_oauth ? '重新命令行授权' : '重新授权'"
               @reauthorize="emit('reauthorize', acc)"
               @delete="emit('delete', acc)"
             />

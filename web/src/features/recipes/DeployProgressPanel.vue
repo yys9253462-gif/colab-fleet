@@ -264,7 +264,7 @@ onBeforeUnmount(stopElapsedTimer);
         </div>
       </div>
 
-      <p v-if="showActions || (liveStatus?.hint && liveStatus.hint !== pollError)" class="text-[11px] leading-relaxed opacity-90">
+      <p v-if="(showActions || liveStatus?.hint) && (!pollError || liveStatus?.hint !== pollError)" class="text-[11px] leading-relaxed opacity-90">
         {{ isStopped ? "该模型已正常停服，部署进度不再刷新。" : adaptedStatus.hint }}
       </p>
       <p v-if="pollError && !isFailed" role="alert" class="break-words text-xs text-amber-800 dark:text-amber-300">

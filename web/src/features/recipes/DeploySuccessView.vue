@@ -71,7 +71,9 @@ function abortInflightPoll(): void {
   }
 }
 
+let failures = 0;
 async function pollLiveStatus(): Promise<void> {
+  if (document.hidden) return;
   if (stoppedPolling || isStopped.value || !props.deployment?.id || polling.value) return;
   clearPollTimer();
   const mySeq = ++pollSeq;
@@ -84,17 +86,24 @@ async function pollLiveStatus(): Promise<void> {
       { signal: ctrl.signal }
     );
     if (stoppedPolling || mySeq !== pollSeq) return;
-    liveStatus.value = res;
-    pollError.value = "";
+    if (res.stage === "unknown") {
+      pollError.value = res.hint || res.stage_label || "暂时无法读取进度";
+      failures++;
+    } else {
+      failures = 0;
+      liveStatus.value = res;
+      pollError.value = "";
+    }
   } catch (err) {
     if (stoppedPolling || mySeq !== pollSeq) return;
+    failures++;
     pollError.value = err instanceof Error ? err.message : "请稍后重试。";
   } finally {
     if (pollAbortCtrl === ctrl) pollAbortCtrl = null;
     if (mySeq === pollSeq) polling.value = false;
   }
-  if (!stoppedPolling && mySeq === pollSeq && !liveStatus.value?.ready && !isStopped.value && !isFailed.value) {
-    pollTimer = window.setTimeout(() => void pollLiveStatus(), 4500);
+  if (!stoppedPolling && mySeq === pollSeq && !document.hidden && (!liveStatus.value?.ready || failures) && !isStopped.value && !isFailed.value) {
+    pollTimer = window.setTimeout(() => void pollLiveStatus(), Math.min(60_000, 4500 * 2 ** failures));
   }
 }
 
@@ -105,15 +114,24 @@ watch(
     abortInflightPoll();
     polling.value = false;
     pollError.value = "";
+    failures = 0;
     liveStatus.value = null;
     clearPollTimer();
     if (id) void pollLiveStatus();
   }
 );
 
-onMounted(() => void pollLiveStatus());
+function onVisibilityChange() {
+  if (document.hidden) clearPollTimer();
+  else if (!isFailed.value && (!liveStatus.value?.ready || failures)) void pollLiveStatus();
+}
+onMounted(() => {
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  void pollLiveStatus();
+});
 
 onBeforeUnmount(() => {
+  document.removeEventListener("visibilitychange", onVisibilityChange);
   stoppedPolling = true;
   pollSeq += 1;
   clearPollTimer();

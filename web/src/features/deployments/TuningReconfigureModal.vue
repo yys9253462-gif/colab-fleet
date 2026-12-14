@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nvfp4Unavailable } from "../recipes/vramEstimate";
+import { nodeBudget } from "../recipes/vramEstimate";
 // 全四大模态免重启热调优与保密钥原位重建双页签弹窗（补齐 4K/8K~1M 上下文、重配显存红绿灯预检、严守后端真实量化选项与跨模态字段隔离）
 import { computed, reactive, ref, watch } from "vue";
 import {
@@ -144,21 +144,22 @@ const estimateRequest = computed(() => {
 const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
 watch(estimateRequest, () => { forceOverrideReconfig.value = false; });
 
+const currentBudget = computed(() => nodeBudget(estimate.value, props.hostNode?.gpu_type, reconfigQuant.value));
+const hardwareBlocked = computed(() => currentBudget.value.block);
 const reconfigVramCheck = computed(() => {
   const response = estimate.value;
   const capacity = response?.node_capacities?.find(c => c.node_id === props.deployment?.node_id);
   if (!response || !capacity || capacity.total_vram_gb <= 0) return null;
   const total = capacity.total_vram_gb;
-  const required = response.required_vram_gb + capacity.occupied_vram_gb;
+  const required = currentBudget.value.required + capacity.occupied_vram_gb;
   const limit = total * VRAM_SAFE_FRACTION;
-  const level = required > limit ? "blocked" : required > total * 0.78 ? "tight" : "safe";
+  const level = hardwareBlocked.value || required > limit ? "blocked" : required > total * 0.78 ? "tight" : "safe";
   const note = level === "blocked" ? "超出安全线" : level === "tight" ? "显存紧凑" : "显存充足";
-  const text = `${describeEstimate(response)} ${response.required_vram_gb} GB，同卡其他占用 ${capacity.occupied_vram_gb.toFixed(2)} GB。${note}（安全线 ${limit.toFixed(2)} GB）`;
+  const text = hardwareBlocked.value || `${describeEstimate(response)} ${currentBudget.value.required} GB，同卡其他占用 ${capacity.occupied_vram_gb.toFixed(2)} GB。${note}（安全线 ${limit.toFixed(2)} GB）`;
   return { level, text, total, required, percent: Math.round(required / total * 100) };
 });
-const hardwareBlocked = computed(() => nvfp4Unavailable(reconfigQuant.value, props.hostNode?.gpu_type));
 const reconfigBlocked = computed(() => activeTab.value === "reconfigure" &&
-  (hardwareBlocked.value || !reconfigVramCheck.value || (reconfigVramCheck.value.level === "blocked" && !forceOverrideReconfig.value)));
+  (Boolean(hardwareBlocked.value) || !reconfigVramCheck.value || (reconfigVramCheck.value.level === "blocked" && !forceOverrideReconfig.value)));
 
 function resetFromDeployment(dep: RecipeDeploymentOut): void {
   const rt = dep.runtime_tuning || {};
@@ -607,7 +608,7 @@ const engineBadgeLabel = computed(() => {
         >
           <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
           <span>
-            当前承载显卡{{ hostNode?.gpu_type ? `（${hostNode.gpu_type}）` : "" }}不支持 NVFP4 键值缓存量化（仅适用于 G4 Blackwell 架构显卡），无法强制覆盖，请切换其他精度档位。
+            当前显卡与精度不兼容，无法强制覆盖，请切换其他精度档位。
           </span>
         </div>
 
@@ -673,7 +674,7 @@ const engineBadgeLabel = computed(() => {
             : activeTab === "hot"
             ? "保存并立即热生效（零中断）"
             : hardwareBlocked
-            ? "当前显卡不支持 NVFP4 缓存，请切换精度"
+            ? "当前显卡不支持此精度，请切换精度"
             : !reconfigVramCheck
             ? (loading ? "正在核算显存…" : "等待显存估算")
             : reconfigBlocked
