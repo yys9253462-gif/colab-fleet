@@ -24,7 +24,8 @@ export NEXUS_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"
 NEXUS_HF_ENDPOINT="{{HF_ENDPOINT}}"
 NEXUS_HF_TOKEN="{{HF_TOKEN}}"
 [ -n "${NEXUS_HF_ENDPOINT:-}" ] && export HF_ENDPOINT="$NEXUS_HF_ENDPOINT"
-if [ -n "${NEXUS_HF_TOKEN:-}" ]; then export HF_TOKEN="$NEXUS_HF_TOKEN"; export HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN"; fi
+export NEXUS_HF_AUTH=0
+if [ -n "${NEXUS_HF_TOKEN:-}" ]; then export HF_TOKEN="$NEXUS_HF_TOKEN" HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN" NEXUS_HF_AUTH=1; fi
 # 将重型安装、预检与启动并入用户私有 0700 目录下的后台 runner（拆清有效 HOME 与 /tmp 回退分支，绝不对 /tmp 或 / 执行 chmod）
 _nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
 if [ -n "${NEXUS_RUN_DIR:-}" ]; then

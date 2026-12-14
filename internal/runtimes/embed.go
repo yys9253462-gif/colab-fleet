@@ -25,7 +25,7 @@ var (
 	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
 	safePipPkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:==[A-Za-z0-9.+_-]{1,32})?$`)
 	safeHealthRe     = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
-	safeLogFileRe    = regexp.MustCompile(`^(?:/tmp/)?nexus_[A-Za-z0-9._-]{1,80}\.log$`)
+	safeLogFileRe    = regexp.MustCompile(`^(?:/tmp/)?nexus_(?:vllm|gguf|mm|custom)_([1-9][0-9]{0,4})\.log$`)
 	safeIgnoreRe     = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
 )
 
@@ -281,10 +281,12 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		bnbFlag = "1"
 	}
 
+	// 预检和旁路清单查询在独立的 Python 进程中执行，共用同一套匿名优先和授权重试规则。
+	withHFRetry := strings.NewReplacer("# __NEXUS_HF_RETRY__", mustReadAsset("vllm_hf_retry.py"))
 	// 仅适配这一个已核对过词表的仓库；不能把它的词表套用到同名社区模型。
 	tokenizerSetup := ""
 	if strings.EqualFold(modelID, Qwen4NativeKVModel) {
-		tokenizerSetup = mustReadAsset("qwen4_tokenizer.sh")
+		tokenizerSetup = withHFRetry.Replace(mustReadAsset("qwen4_tokenizer.sh"))
 	}
 
 	trustFlag := ""
@@ -299,7 +301,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{SELECTED_QUANT}}", normQuant,
 		"{{QUANT_FLAGS}}", quantFlags,
 		"{{TOKENIZER_SETUP}}", tokenizerSetup,
-		"{{WEIGHT_PROGRESS}}", strings.TrimRight(mustReadAsset("vllm_weight_progress.py"), "\n"),
+		"{{WEIGHT_PROGRESS}}", strings.TrimRight(withHFRetry.Replace(mustReadAsset("vllm_weight_progress.py")), "\n"),
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
 		"{{REQUIRE_BNB}}", bnbFlag,
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
@@ -483,8 +485,11 @@ func RenderHealthProbe(p HealthProbeParams) (string, error) {
 		return "", fmt.Errorf("健康检查路径含非法字符: %q", hpath)
 	}
 	expLog := strings.TrimSpace(p.ExpectedLogFile)
-	if expLog != "" && !safeLogFileRe.MatchString(expLog) {
-		expLog = ""
+	if expLog != "" {
+		match := safeLogFileRe.FindStringSubmatch(expLog)
+		if match == nil || match[1] != strconv.Itoa(p.Port) {
+			return "", fmt.Errorf("探针日志名称或端口不匹配")
+		}
 	}
 	speedEngine := p.SpeedEngine
 	if (speedEngine != "llama-server" && speedEngine != "vllm") || len(p.SpeedModel) == 0 || len(p.SpeedModel) > 512 {

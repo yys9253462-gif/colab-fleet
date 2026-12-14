@@ -7,6 +7,8 @@ import stat
 import sys
 import time
 
+# __NEXUS_HF_RETRY__
+
 
 def manifest(info):
     """只接受单一且连续的根目录权重集，避免把备选精度、子模型和镜像副本加在一起。"""
@@ -54,8 +56,8 @@ def sample(snapshot, blobs, weights, since=0):
                         continue
                     path = blobs / oid
                 else:
-                    # 非 LFS 分片或镜像站省略 lfs.sha256 时，只要软链目标仍在当前仓库 blobs 下即放行计数。
-                    if resolved.parent != blobs:
+                    # 无 oid 时仅接收当前仓库中的完整对象名，排除预分配的 .incomplete 等临时目标。
+                    if resolved.parent != blobs or not re.fullmatch(r"[A-Za-z0-9_-]+", resolved.name):
                         continue
                     path = resolved
             item = path.lstat()
@@ -119,17 +121,11 @@ def resolve_log_path(port):
     for cand in candidates:
         try:
             st = cand.lstat()
-            if stat.S_ISREG(st.st_mode):
+            if stat.S_ISREG(st.st_mode) and (not hasattr(os, "geteuid") or st.st_uid == os.geteuid()):
                 return cand
         except OSError:
             continue
-    return candidates[0]
-
-
-def resolve_hf_token():
-    """复用启动器已传给同模型推理引擎的 HF_TOKEN，防止云卡匿名限流或门控模型静默失灵。"""
-    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
-    return tok if tok else False
+    return None
 
 
 def main():
@@ -140,7 +136,7 @@ def main():
     # 使用 runner 已经打开的私有目录日志（兼容旧 /tmp 回退），防止同端口重部署后仍报告上一轮下载。
     name = resolve_log_path(int(os.environ["NEXUS_VLLM_PORT"]))
     target = os.fstat(1)
-    if not stat.S_ISREG(target.st_mode):
+    if name is None or not stat.S_ISREG(target.st_mode):
         return
     since = time.time() - 2
 
@@ -155,7 +151,7 @@ def main():
         log.seek(target.st_size)
         signal.alarm(15)
         from huggingface_hub import HfApi, constants
-        info = HfApi(token=resolve_hf_token()).model_info(model, files_metadata=True, timeout=6)
+        info = hf_fetch(lambda **auth: HfApi(**auth).model_info(model, files_metadata=True, timeout=6))
         if not re.fullmatch("[0-9a-f]{40}", info.sha or ""):
             return
         weights = manifest(info)

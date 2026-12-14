@@ -99,8 +99,10 @@ curl() {
   printf '%s\n' "$*" >> "$TEST_CURL_LOG"
   return ` + string(rune('0'+curlExit)) + `
 }
-` + probe
-		cmd := exec.Command(bashBin, "-s")
+` + strings.ReplaceAll(probe, "/tmp/", "./legacy/")
+		cmd := exec.Command(bashBin, "--noprofile", "--norc", "-s")
+		cmd.Dir = tmpDir
+		cmd.Env = []string{}
 		cmd.Stdin = strings.NewReader(harness)
 		out, rErr := cmd.CombinedOutput()
 		if rErr != nil {
@@ -129,6 +131,52 @@ curl() {
 	}
 }
 
+// 端口清理与节点重置只记录计划删除的目标，不执行 rm。所有路径都指向临时工作目录，
+// 不继承宿主机的 HF_HUB_CACHE、NEXUS_RUN_DIR 或启动脚本。
+func runIsolatedCleanup(t *testing.T, bash, harness, script string) string {
+	t.Helper()
+	const sandbox = `
+export HOME=. NEXUS_RUN_DIR=./run HF_HUB_CACHE=./hub
+mkdir ./run ./legacy ./hub
+: > ./run/nexus_model_8090.json
+: > ./legacy/nexus_model_8090.json
+: > ./hub/keep
+rm() {
+  for target in "$@"; do
+    case "$target" in -f|-rf|--) continue ;; esac
+    printf '%s\n' "$target" >> ./planned-removals
+  done
+}
+`
+	dir := t.TempDir()
+	cmd := exec.Command(bash, "--noprofile", "--norc", "-s")
+	cmd.Dir = dir
+	cmd.Env = []string{}
+	cmd.Stdin = strings.NewReader(harness + sandbox + strings.ReplaceAll(script, "/tmp/", "./legacy/"))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("清理脚本模拟失败 %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "planned-removals"))
+	if err != nil {
+		t.Fatalf("清理替身没有收到任何目标 %v", err)
+	}
+	for _, target := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if !filepath.IsLocal(target) || (target != "./hub" && !strings.HasPrefix(target, "./run/") && !strings.HasPrefix(target, "./legacy/")) {
+			t.Fatalf("清理目标越出测试目录 %q", target)
+		}
+	}
+	for _, target := range []string{"./run/nexus_model_8090.json", "./legacy/nexus_model_8090.json", "./hub/keep"} {
+		if _, err := os.Stat(filepath.Join(dir, target)); err != nil {
+			t.Fatalf("模拟清理不应删除样本 %s", target)
+		}
+	}
+	if strings.Contains(script, `NEXUS_CLEAR_CACHE="1"`) && !strings.Contains(string(data), "./hub\n") {
+		t.Fatal("清缓存分支未命中模拟缓存目录")
+	}
+	return string(out)
+}
+
 // TestR29NodeResetAncestorsEarlyKilledAndForceTraining 实跑验证 P2-02 与 P2-07：
 // 不沿祖先误杀旁系子进程、清杀完毕即刻打印 __NEXUS_RESET_KILLED__、自有主机强制重置同步杀训练与 ASR 进程。
 func TestR29NodeResetAncestorsEarlyKilledAndForceTraining(t *testing.T) {
@@ -153,9 +201,7 @@ func TestR29NodeResetAncestorsEarlyKilledAndForceTraining(t *testing.T) {
 	runReset := func(name, script string) (string, string) {
 		killLog := filepath.Join(tmpDir, name+"_kill.log")
 		killLogPOSIX := toPOSIXPathForBash(killLog)
-		homePOSIX := toPOSIXPathForBash(tmpDir)
 		harness := `set -e
-export HOME="` + homePOSIX + `"
 TEST_SELF_PID=$$
 TEST_KILL_LOG="` + killLogPOSIX + `"
 : > "$TEST_KILL_LOG"
@@ -191,15 +237,10 @@ kill() {
 }
 sleep() { return 0; }
 nvidia-smi() { return 1; }
-` + script
-		cmd := exec.Command(bashBin, "-s")
-		cmd.Stdin = strings.NewReader(harness)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("执行 node_reset(%s) 失败: %v\n%s", name, err, string(out))
-		}
+`
+		out := runIsolatedCleanup(t, bashBin, harness, script)
 		raw, _ := os.ReadFile(killLog)
-		return string(out), string(raw)
+		return out, string(raw)
 	}
 
 	// 普通自有主机重置：杀 ASR 66001/66011，不杀训练 66002/66012，更绝不误杀祖先 77001 或旁系 77099
@@ -529,8 +570,11 @@ export HOME="` + homeVal + `"
 		} else {
 			harness += "unset NEXUS_RUN_DIR\n"
 		}
-		harness += prelude
-		cmd := exec.Command(bashBin, "-s")
+		// 验证 HOME 回退路径，但不在真实 /tmp 下创建目录或修改权限。
+		harness += strings.ReplaceAll(prelude, "/tmp/colab-nexus-run-", "./colab-nexus-run-")
+		cmd := exec.Command(bashBin, "--noprofile", "--norc", "-s")
+		cmd.Dir = td
+		cmd.Env = []string{}
 		cmd.Stdin = strings.NewReader(harness)
 		out, runErr := cmd.CombinedOutput()
 		rawLog, _ := os.ReadFile(chmodLog)
@@ -549,7 +593,7 @@ export HOME="` + homeVal + `"
 			if !strings.Contains(out, "RESOLVED="+wantDir) {
 				t.Fatalf("有效 HOME 未解析到私有目录 %s，实际输出:\n%s", wantDir, out)
 			}
-			if strings.Contains(clogs, " /tmp") || strings.Contains(clogs, " / ") || strings.Contains(clogs, validHome+"/.cache ") {
+			if strings.TrimSpace(clogs) != "700 "+validHome+"/.cache/colab-nexus "+wantDir {
 				t.Fatalf("有效 HOME 不应 chmod /tmp、/ 或 $HOME/.cache，实际 chmod 记录:\n%s", clogs)
 			}
 
@@ -559,7 +603,7 @@ export HOME="` + homeVal + `"
 				if errF != nil {
 					t.Fatalf("HOME=%q 回退分支执行失败（可能误对 /tmp 执行了 chmod）: %v\n输出:\n%s\nchmod 记录:\n%s", badHome, errF, outF, clogsF)
 				}
-				if !strings.Contains(outF, "RESOLVED=/tmp/colab-nexus-run-") {
+				if !strings.Contains(outF, "RESOLVED=./colab-nexus-run-") {
 					t.Fatalf("HOME=%q 未回退到 /tmp/colab-nexus-run-<uid>，实际输出:\n%s", badHome, outF)
 				}
 				for _, line := range strings.Split(strings.TrimSpace(clogsF), "\n") {
@@ -598,7 +642,7 @@ export HOME="` + homeVal + `"
 			// 5. $HOME 本身为符号链接：回退至 /tmp/colab-nexus-run-<uid> 且绝不对 /tmp 执行 chmod
 			symHomeSelf := toPOSIXPathForBash(t.TempDir())
 			outSH, clogsSH, errSH := runCase(t, prelude, symHomeSelf, "", symHomeSelf)
-			if errSH != nil || !strings.Contains(outSH, "RESOLVED=/tmp/colab-nexus-run-") {
+			if errSH != nil || !strings.Contains(outSH, "RESOLVED=./colab-nexus-run-") {
 				t.Fatalf("$HOME 本身为符号链接时应安全回退至 /tmp/colab-nexus-run-<uid>，err=%v 输出:\n%s\nchmod:\n%s", errSH, outSH, clogsSH)
 			}
 		})

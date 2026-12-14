@@ -1,7 +1,9 @@
 package runtimes
 
 import (
+	"encoding/json"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -89,6 +91,31 @@ result=$1
 	}
 }
 
+func TestVLLMHFLaunchAuth(t *testing.T) {
+	bash := findBashForR29Test(t)
+	for _, tc := range []struct{ token, expected string }{{"", "0"}, {"configured", "1"}} {
+		s, err := RenderVLLMLauncher(VLLMParams{ModelID: Qwen4NativeKVModel, HFToken: tc.token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, end := strings.Index(s, "NEXUS_HF_ENDPOINT="), strings.Index(s, `_nh="${HOME:-}"`)
+		if start < 0 || end <= start {
+			t.Fatal("启动器缺少模型仓库初始化")
+		}
+		script := `export NEXUS_HF_AUTH=1 HF_TOKEN=ambient HUGGING_FACE_HUB_TOKEN=ambient
+` + s[start:end] + `
+bash --noprofile --norc -c 'printf "%s" "$NEXUS_HF_AUTH"; if [ "$NEXUS_HF_AUTH" = 1 ]; then [ "$HF_TOKEN" = configured ]; fi'
+`
+		cmd := exec.Command(bash, "--noprofile", "--norc", "-s")
+		cmd.Env = []string{}
+		cmd.Dir = t.TempDir()
+		cmd.Stdin = strings.NewReader(script)
+		if out, err := cmd.CombinedOutput(); err != nil || string(out) != tc.expected {
+			t.Fatalf("启动器授权标记应为 %s，实际 %q，执行结果 %v", tc.expected, out, err)
+		}
+	}
+}
+
 // 用本地替身跑启动器中的 Python，不需要联网、安装模型或依赖全局 Python 包。
 func TestQwen4TokenizerPreflight(t *testing.T) {
 	python, err := exec.LookPath("python")
@@ -104,108 +131,26 @@ func TestQwen4TokenizerPreflight(t *testing.T) {
 	if !ok || !closed {
 		t.Fatal("缺少兼容分词器预检")
 	}
-	const check = `
-import sys, types, io, contextlib, hashlib
-from pathlib import Path
-
-ns = {"__name__": "test"}
-exec(sys.stdin.buffer.read().decode("utf-8"), ns)
-root = Path.cwd()
-folder = root / "tokenizer-compat"
-folder.mkdir()
-names = {"tokenizer-compat/" + n for n in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "merges.txt", "vocab.json")}
-assert names == set(ns["FILES"])
-for name in names:
-    ns["FILES"][name] = hashlib.sha256(name.encode()).hexdigest()
-def download(**opts):
-    calls.append(opts)
-    if opts.get("local_files_only"):
-        if phase == "cold":
-            raise FileNotFoundError
-    else:
-        if phase == "network":
-            raise OSError("private details")
-        if phase != "checksum":
-            for name in names:
-                (root / name).write_bytes(name.encode())
-    return str(root)
-class FakeTokenizer:
-    is_fast = True
-    chat_template = "template"
-    @classmethod
-    def from_pretrained(cls, path, **opts):
-        assert Path(path) == folder and opts["local_files_only"] and opts["trust_remote_code"] is False
-        return cls()
-    def encode(self, text, **kwargs):
-        return text.encode()
-    def decode(self, encoded):
-        return encoded.decode()
-    def apply_chat_template(self, messages, **kwargs):
-        if phase == "load":
-            raise ValueError("private details")
-        return messages[0]["content"]
-sys.modules["transformers"] = types.SimpleNamespace(AutoTokenizer=FakeTokenizer)
-sys.modules["huggingface_hub"] = types.SimpleNamespace(snapshot_download=download)
-for phase, expected in [("cold", ""), ("cached", ""), ("load", "加载失败"),
-                        ("network", "无法下载"), ("checksum", "文件校验失败"), ("repair", "")]:
-    if phase == "network":
-        (folder / "tokenizer.json").write_bytes(b"corrupt")
-    calls = []
-    output = io.StringIO()
-    with contextlib.redirect_stdout(output):
-        try:
-            ns["main"]()
-        except SystemExit as e:
-            assert expected and expected in str(e) and "private details" not in str(e)
-            assert not output.getvalue()
-        else:
-            assert not expected and output.getvalue().strip() == str(folder)
-    assert calls[0]["local_files_only"] and len(calls) == (1 if phase in ("cached", "load") else 2)
-    for call in calls:
-        assert call["repo_id"] == "OpenUncensored/Qwen4-35B-A3B-Uncensored"
-        assert call["revision"] == "0b86787a3396095bc19ab2746ac58040ee53cc01"
-        assert call["token"] is False and set(call["allow_patterns"]) == names
-    if len(calls) > 1:
-        assert calls[1]["force_download"] == (phase != "cold")
-
-# 融合回归 1（隐患 B）：tokenizer-compat 残留杂文件时，重拉自动清理杂文件并校验通过，不再永久死锁。
-(folder / "stray_garbage.tmp").write_bytes(b"junk")
-calls = []
-phase = "repair"
-out2 = io.StringIO()
-with contextlib.redirect_stdout(out2):
-    ns["main"]()
-assert out2.getvalue().strip() == str(folder)
-assert not (folder / "stray_garbage.tmp").exists()
-
-# 融合回归 2（隐患 A）：匿名下载遇限流失败且配置了 HF_TOKEN 时自动带令牌重试成功，无配置不泄漏。
-import os
-(folder / "tokenizer.json").write_bytes(b"corrupt")
-calls = []
-def download_fallback(**opts):
-    calls.append(opts)
-    if opts.get("local_files_only"):
-        return str(root)
-    if opts.get("token") is False:
-        raise OSError("429 rate limited")
-    for name in names:
-        (root / name).write_bytes(name.encode())
-    return str(root)
-sys.modules["huggingface_hub"] = types.SimpleNamespace(snapshot_download=download_fallback)
-os.environ["HF_TOKEN"] = "hf_fake_retry_token_test_only"
-try:
-    out3 = io.StringIO()
-    with contextlib.redirect_stdout(out3):
-        ns["main"]()
-    assert out3.getvalue().strip() == str(folder)
-    assert len(calls) == 3 and calls[1]["token"] is False and calls[2]["token"] == "hf_fake_retry_token_test_only"
-finally:
-    os.environ.pop("HF_TOKEN", None)
-`
-	cmd := exec.Command(python, "-I", "-B", "-X", "utf8", "-c", check)
+	_, weightBody, ok := strings.Cut(s, "<<'__NEXUS_WEIGHT_PROGRESS__' 2>/dev/null &\n")
+	weights, _, closed := strings.Cut(weightBody, "\n__NEXUS_WEIGHT_PROGRESS__")
+	if !ok || !closed {
+		t.Fatal("缺少权重观察脚本")
+	}
+	fixture, err := filepath.Abs(filepath.Join("testdata", "vllm_hf.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := json.Marshal(map[string]string{"tokenizer": code, "weights": weights})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(python, "-I", "-B", "-X", "utf8", fixture, "-v")
 	cmd.Dir = t.TempDir()
-	cmd.Stdin = strings.NewReader(code)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("分词器预检失败 %v: %s", err, out)
+	cmd.Env = []string{}
+	cmd.Stdin = strings.NewReader(string(input))
+	out, err := cmd.CombinedOutput()
+	t.Logf("离线分词器与权重清单检查\n%s", out)
+	if err != nil {
+		t.Fatalf("分词器预检失败 %v", err)
 	}
 }

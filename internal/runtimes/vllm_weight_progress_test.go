@@ -32,6 +32,7 @@ func TestVLLMWeightProgress(t *testing.T) {
 import io, sys
 from pathlib import Path
 from types import SimpleNamespace as Obj
+from unittest.mock import patch
 ns = {"__name__":"test"}
 exec(sys.stdin.buffer.read().decode("utf-8"), ns)
 sha = "a" * 40
@@ -83,9 +84,9 @@ assert check() == (3, False)
 def replay(sequence, lines=(), live=True):
     changes = iter(sequence)
     output = []
-    ns["sample"] = lambda *_: next(changes)
     log = io.BytesIO(("\n".join(lines)).encode())
-    ns["observe"](snapshot, blobs, weights, log, lambda: live, lambda: None, output.append)
+    with patch.dict(ns, sample=lambda *_: next(changes)):
+        ns["observe"](snapshot, blobs, weights, log, lambda: live, lambda: None, output.append)
     return output
 assert replay([(3,False)]) == []  # 全部命中缓存
 assert replay([], live=False) == []
@@ -111,32 +112,34 @@ assert ns["resolve_log_path"](8000) == priv_log
 os.environ.pop("NEXUS_VLLM_LOG_FILE", None)
 os.environ.pop("NEXUS_RUN_DIR", None)
 
-# 融合回归 2（隐患 A）：配置 HF_TOKEN 时复用给同一模型，未配置时返回 False。
-os.environ.pop("HF_TOKEN", None)
-os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
-assert ns["resolve_hf_token"]() is False
-os.environ["HF_TOKEN"] = "hf_fake_token_test_only"
-assert ns["resolve_hf_token"]() == "hf_fake_token_test_only"
-os.environ.pop("HF_TOKEN", None)
-
-# 融合回归 3（隐患 C）：非 LFS / 镜像省略 oid 时，指向 blobs 内部的软链正常计入，越界软链仍被拦截。
+# 镜像省略 oid 时，即使已预分配足额，指向临时文件的软链也不能算完成。
 snap_nolfs = repo / "snapshots" / ("c" * 40)
 snap_nolfs.mkdir(parents=True)
-blob_ok = blobs / "git-blob-1"
-blob_ok.write_bytes(b"x" * 512)
-outside = repo / "outside.bin"
-outside.write_bytes(b"y" * 512)
-try:
-    (snap_nolfs / "model-00001-of-00002.safetensors").symlink_to(blob_ok)
-    (snap_nolfs / "model-00002-of-00002.safetensors").symlink_to(outside)
-    w_nolfs = [("model-00001-of-00002.safetensors", 512, None), ("model-00002-of-00002.safetensors", 512, None)]
-    assert ns["sample"](snap_nolfs, blobs, w_nolfs) == (1, False)
-except (OSError, NotImplementedError):
-    pass
+for i, (target, completed) in enumerate([
+    (blobs / "git-blob-1", 1), (repo / "outside.bin", 0),
+    (blobs / ("e"*64 + ".incomplete"), 0), (blobs / "blob.tmp", 0), (blobs / "blob.part", 0),
+]):
+    with target.open("wb") as data:
+        data.truncate(512)
+    link = snap_nolfs / shard(i+1).rfilename
+    def check_link():
+        found, _ = ns["sample"](snap_nolfs, blobs, [(link.name, 512, None)])
+        assert found == completed, f"目标 {target.name} 预期完成 {completed}，实际 {found}"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        if os.name != "nt":
+            raise
+        # Windows 未授权创建软链时只模拟软链解析，文件类型和预分配长度仍由真实临时文件提供。
+        with patch.object(Path, "is_symlink", return_value=True), patch.object(Path, "resolve", return_value=target):
+            check_link()
+    else:
+        check_link()
 print("Qwen4 的 33 个分片、冷缓存、热缓存、旧修订、稀疏文件、阶段切换、私有日志路径与非LFS软链均通过")
 `
 	cmd := exec.Command(python, "-I", "-B", "-X", "utf8", "-c", test)
 	cmd.Dir = t.TempDir()
+	cmd.Env = []string{}
 	cmd.Stdin = strings.NewReader(code)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("分片下载观测异常 %v: %s", err, output)

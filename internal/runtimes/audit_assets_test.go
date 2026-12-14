@@ -81,10 +81,10 @@ func TestAuditAllAssetsNoTrustRemoteCodeOrWildcardBind(t *testing.T) {
 
 	// 反向自检：构造含违规片段的样本，确认审计扫描器能够真实报红而非伪绿。
 	badSamples := map[string]string{
-		"cli_flag.sh":    "python3 -m vllm.entrypoints.openai.api_server --trust-remote-code",
-		"py_true.py":     "cfg = get_config(model_id, trust_remote_code=True)",
-		"py_one.py":      "engine = AutoModel(model=mid, trust_remote_code = 1)",
-		"bind_all.py":    `uvicorn.run(app, host="0.0.0.0", port=8090)`,
+		"cli_flag.sh": "python3 -m vllm.entrypoints.openai.api_server --trust-remote-code",
+		"py_true.py":  "cfg = get_config(model_id, trust_remote_code=True)",
+		"py_one.py":   "engine = AutoModel(model=mid, trust_remote_code = 1)",
+		"bind_all.py": `uvicorn.run(app, host="0.0.0.0", port=8090)`,
 	}
 	for name, sample := range badSamples {
 		if got := checkAssetSecurityViolations(name, sample); len(got) == 0 {
@@ -501,14 +501,10 @@ kill() {
 fuser() { return 0; }
 ss() { return 0; }
 sleep() { return 0; }
-` + script
-		runCmd := exec.Command(bashBin, "-c", harness)
-		out, rErr := runCmd.CombinedOutput()
-		if rErr != nil {
-			t.Fatalf("子用例 %s 执行 port_cleanup.sh 失败: %v\n%s", name, rErr, string(out))
-		}
-		if !strings.Contains(string(out), PortGuardDoneMarker) {
-			t.Fatalf("子用例 %s 未输出端口守卫完成标记，实际输出: %s", name, string(out))
+`
+		out := runIsolatedCleanup(t, bashBin, harness, script)
+		if !strings.Contains(out, PortGuardDoneMarker) {
+			t.Fatalf("子用例 %s 未输出端口守卫完成标记，实际输出: %s", name, out)
 		}
 		rawKill, lErr := os.ReadFile(killLog)
 		if lErr != nil {

@@ -4,8 +4,10 @@ NEXUS_QWEN4_DIR=$(HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'__NEXUS_QWEN4_COMP
 import hashlib
 import os
 from pathlib import Path
-import shutil
 import sys
+import tempfile
+
+# __NEXUS_HF_RETRY__
 
 REPO = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
 REVISION = "0b86787a3396095bc19ab2746ac58040ee53cc01"
@@ -22,63 +24,61 @@ class InvalidSnapshot(Exception):
     pass
 
 
-def valid(snapshot):
-    folder = snapshot / "tokenizer-compat"
-    if not folder.is_dir() or folder.is_symlink():
-        return False
-    if {p.name for p in folder.iterdir()} != {Path(f).name for f in FILES}:
-        return False
-    for name, expected in FILES.items():
-        path = snapshot / name
-        if not path.is_file() or path.stat().st_size > 16 << 20:
-            return False
-        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            return False
-    return True
-
-
-def prune_stray_entries(snapshot):
-    """重拉校验前清理 tokenizer-compat 内多余杂文件，避免 force_download 不删旧杂项导致永久校验死锁。"""
-    folder = snapshot / "tokenizer-compat"
-    if not folder.is_dir() or folder.is_symlink():
-        return
-    allowed = {Path(f).name for f in FILES}
-    for entry in list(folder.iterdir()):
-        if entry.name in allowed:
-            continue
-        try:
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
-        except OSError:
-            pass
+def verified_files(folder, private=False):
+    """共享快照只读白名单，允许 HF 的对象软链。交给引擎的专用副本须恰好为五个普通文件。"""
+    try:
+        if folder.is_symlink() or not folder.is_dir():
+            return None
+        if private and {p.name for p in folder.iterdir()} != {Path(f).name for f in FILES}:
+            return None
+        files = {}
+        for name, expected in FILES.items():
+            path = folder / Path(name).name
+            if (private and path.is_symlink()) or not path.is_file():
+                return None
+            with path.open("rb") as source:
+                data = source.read((16 << 20) + 1)
+            if len(data) > 16 << 20 or hashlib.sha256(data).hexdigest() != expected:
+                return None
+            files[path.name] = data
+        return files
+    except OSError:
+        return None
 
 
 def prepare():
-    from huggingface_hub import snapshot_download
-    opts = dict(repo_id=REPO, revision=REVISION, allow_patterns=list(FILES), token=False)
-    # 模型权重与分词器共用 HF 缓存，存在快照目录不表示分词文件已经下载齐全。
-    try:
-        cached = Path(snapshot_download(**opts, local_files_only=True))
-    except Exception:
-        cached = None
-    if cached is not None and valid(cached):
-        return cached / "tokenizer-compat"
-    if cached is not None:
-        prune_stray_entries(cached)
-    try:
-        snapshot = Path(snapshot_download(**opts, force_download=cached is not None))
-    except Exception:
-        # 匿名下载遇云卡共享出口限流（如 429）且已配置 HF_TOKEN 时才回退使用令牌重试。
-        tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
-        if not tok:
-            raise
-        snapshot = Path(snapshot_download(**{**opts, "token": tok}, force_download=cached is not None))
-    prune_stray_entries(snapshot)
-    if not valid(snapshot):
+    # 启动器已验证目录属主和权限。每个版本只复用完整副本，损坏的目录和共享缓存均不改写。
+    root = Path(os.environ["NEXUS_RUN_DIR"])
+    if root.is_symlink() or not root.is_dir():
         raise InvalidSnapshot
-    return snapshot / "tokenizer-compat"
+    prefix = "qwen4-tokenizer-" + REVISION + "-"
+    for folder in root.glob(prefix + "*"):
+        if verified_files(folder, private=True):
+            return folder
+
+    from huggingface_hub import snapshot_download
+    opts = dict(repo_id=REPO, revision=REVISION, allow_patterns=list(FILES))
+    try:
+        cached = Path(snapshot_download(**opts, token=False, local_files_only=True))
+        files = verified_files(cached / "tokenizer-compat")
+    except Exception:
+        files = None
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        stage = Path(tmp)
+        if files is None:
+            # 单独下载，防止强制刷新影响正在使用共享快照的其他模型。
+            snapshot = hf_fetch(lambda **auth: snapshot_download(**opts, cache_dir=str(stage / "hub"), **auth))
+            files = verified_files(Path(snapshot) / "tokenizer-compat")
+            if files is None:
+                raise InvalidSnapshot
+        copy = stage / "files"
+        copy.mkdir(mode=0o700)
+        for name, data in files.items():
+            (copy / name).write_bytes(data)
+        # 仅发布校验过的字节，其他并发启动不会看到半成品。
+        target = root / (prefix + stage.name)
+        copy.rename(target)
+        return target
 
 
 def preflight(folder):

@@ -68,25 +68,32 @@ __NEXUS_PARSE_MODELS__
 fi
 echo "__NEXUS_ALIVE__:${PROC_ALIVE}"
 LOG_FILE=""
+_nexus_readable_log() {
+  [ ! -L "$1" ] && [ -f "$1" ] && [ -r "$1" ] && [ -O "$1" ]
+}
 if [ -n "$EXPECTED_LOG" ]; then
   _exp_base="${EXPECTED_LOG##*/}"
-  _priv_log="${NEXUS_RUN_DIR}/${_exp_base}"
-  if [ -r "$_priv_log" ] && [ ! -L "$_priv_log" ] && [ -O "$_priv_log" ]; then
-    LOG_FILE="$_priv_log"
-  elif [ -r "$EXPECTED_LOG" ] && [ ! -L "$EXPECTED_LOG" ] && [ -O "$EXPECTED_LOG" ]; then
-    LOG_FILE="$EXPECTED_LOG"
-  fi
-fi
-if [ -z "$EXPECTED_LOG" ] && [ -z "$LOG_FILE" ]; then
-  for _cand in $(ls -1t "${NEXUS_RUN_DIR}"/nexus_vllm_${PORT}.log "${NEXUS_RUN_DIR}"/nexus_gguf_${PORT}.log "${NEXUS_RUN_DIR}"/nexus_mm_${PORT}.log "${NEXUS_RUN_DIR}"/nexus_custom_${PORT}.log "${NEXUS_RUN_DIR}"/nexus_*_${PORT}.log /tmp/nexus_vllm_${PORT}.log /tmp/nexus_gguf_${PORT}.log /tmp/nexus_mm_${PORT}.log /tmp/nexus_custom_${PORT}.log /tmp/nexus_*_${PORT}.log 2>/dev/null); do
-    if [ -r "$_cand" ] && [ ! -L "$_cand" ] && [ -O "$_cand" ]; then
+  # 调用方已校验引擎与端口。裸文件名只在私有目录和旧版 /tmp 下按原名查找。
+  for _cand in "${NEXUS_RUN_DIR}/${_exp_base}" "/tmp/${_exp_base}"; do
+    if _nexus_readable_log "$_cand"; then
       LOG_FILE="$_cand"
       break
     fi
   done
+else
+  # 兼容早期未传日志名的调用。仅在同目录按修改时间选择，优先私有目录。
+  for _dir in "$NEXUS_RUN_DIR" /tmp; do
+    for _engine in vllm gguf mm custom; do
+      _cand="${_dir}/nexus_${_engine}_${PORT}.log"
+      if _nexus_readable_log "$_cand" && { [ -z "$LOG_FILE" ] || [ "$_cand" -nt "$LOG_FILE" ]; }; then
+        LOG_FILE="$_cand"
+      fi
+    done
+    [ -z "$LOG_FILE" ] || break
+  done
 fi
 echo "__NEXUS_LOG_START__"
-if [ -n "$LOG_FILE" ] && [ -r "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ]; then
+if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LOG_FILE" ] && [ -O "$LOG_FILE" ]; then
   if [ "$PROC_ALIVE" = "0" ] && [ "$HTTP_CODE" != "200" ]; then
     # vLLM 的分词器原因位于多行异常中间。保留一条内层原因，避免被后续各进程的退出报错挤出十行窗口。
     ERR_HITS=$(awk '
