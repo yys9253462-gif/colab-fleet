@@ -16,8 +16,7 @@ func TestNativeCLIParallelFirstWinnerDrainsLateReceipts(t *testing.T) {
 	regions, req := cliRegionFixture()
 	req.GPUPriority = []string{"T4-16GB"}
 	req.AccountIDs = []string{"acc-r1"}
-	deadline, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
+	var deadline context.Context
 	all := make(chan struct{})
 	var started, cancelled atomic.Int32
 	alloc := &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
@@ -51,6 +50,9 @@ func TestNativeCLIParallelFirstWinnerDrainsLateReceipts(t *testing.T) {
 	}}
 	env := newRacerTestEnv(t, alloc, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
+	// 只约束并发申请和迟到回执的收敛，创建临时库与注册测试账号不计入两秒。
+	deadline, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
 	task, err := env.svc.StartTask(deadline, req, "test")
 	if err != nil || started.Load() != 6 || cancelled.Load() != 5 || task.Status != "succeeded" {
 		t.Fatalf("同号应同时进入6路、首胜取消5路，实际启动 %d，取消 %d，任务 %s，错误 %v", started.Load(), cancelled.Load(), task.Status, err)
