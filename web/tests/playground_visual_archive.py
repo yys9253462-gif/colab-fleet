@@ -18,7 +18,8 @@ GATE_MEDIA = r"""
     const native = Response.prototype[method];
     Response.prototype[method] = async function() {
       const value = await native.call(this);
-      if (/\/v1\/(images|videos)\/generations$/.test(this.url)) {
+      // modelFetch 包装响应流后不保留 URL，按模拟生成路由的专用标记暂停文本和二进制回执。
+      if (this.headers.get('X-Test-Reply') === 'visual') {
         await new Promise(resolve => {
           mediaReplies.push(resolve);
           document.documentElement.dataset.mediaReplies = String(mediaReplies.length);
@@ -70,7 +71,7 @@ class VisualArchiveTest(unittest.TestCase):
 
         def respond(route):
             requests.append(route.request.post_data_json)
-            response_headers = {"X-Nexus-Mode": "simulation"}
+            response_headers = {"X-Nexus-Mode": "simulation", "X-Test-Reply": "visual"}
             if actual_node:
                 response_headers["X-Nexus-Node-Id"] = actual_node
             if case == "视频排队":
@@ -81,7 +82,7 @@ class VisualArchiveTest(unittest.TestCase):
                 media = (samples / ("simulation.mp4" if video else "simulation.png")).read_bytes()
                 route.fulfill(json={"data": [{"b64_json": base64.b64encode(media).decode("ascii")}]}, headers=response_headers)
 
-        page.route("**/v1/" + ("videos" if video else "images") + "/generations", respond)
+        page.route(origin + "/v1/" + ("videos" if video else "images") + "/generations", respond)
         page.goto(origin + f"/#/playground?tab={kind}&model={original}")
         page.evaluate(GATE_MEDIA)
         models = page.get_by_label("选择在线模型")

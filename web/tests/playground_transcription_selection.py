@@ -26,7 +26,8 @@ GATE = """
   const read = Response.prototype.text;
   Response.prototype.text = async function() {
     const result = await read.call(this);
-    if (this.url.endsWith('/v1/audio/transcriptions')) {
+    // modelFetch 包装响应流后只保留响应头和状态，使用仅由本测试的转写路由写入的标记。
+    if (this.headers.get('X-Test-Reply') === 'transcription') {
       await new Promise(done => {
         asrReplies.push(done);
         document.documentElement.dataset.asrReplies = String(asrReplies.length);
@@ -86,7 +87,8 @@ class TranscriptionSelectionTest(unittest.TestCase):
             bad = index == 1 and case in ("换件错误", "移除错误", "取消后再取消", "错误后重试", "错误后空件")
             route.fulfill(status=502 if bad else 200,
                           json={"detail": "演练连接中断"} if bad else {"text": f"合成文稿{index}"},
-                          headers={"X-Nexus-Mode": "simulation", "X-Nexus-Node-Id": "asr-fixture"})
+                          headers={"X-Nexus-Mode": "simulation", "X-Nexus-Node-Id": "asr-fixture",
+                                   "X-Test-Reply": "transcription"})
 
         page.route(origin + "/v1/audio/transcriptions", respond)
         page.goto(origin + "/#/playground?tab=transcription&model=" + quote(ASR[0], safe=""))
