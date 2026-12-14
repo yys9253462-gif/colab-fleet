@@ -168,9 +168,9 @@ func TestR29G01G02MediaSSEBypassPolyglotAndForbiddenMarkup(t *testing.T) {
 	oggTruncatedPayload[27] = 200 // 声明 200 字节但实际只有 4 字节
 
 	for name, raw := range map[string][]byte{
-		"Ogg分段表越界": oggOverflowSegments,
+		"Ogg分段表越界":   oggOverflowSegments,
 		"Ogg起始页带续页位": oggContinuedBOS,
-		"Ogg分段总长为0": oggZeroPayload,
+		"Ogg分段总长为0":  oggZeroPayload,
 		"Ogg载荷截断不匹配": oggTruncatedPayload,
 	} {
 		if err := validateModelResponse("/v1/videos/generations", "video/ogg", "", raw); err == nil {
@@ -714,6 +714,24 @@ func TestR29P2RedactionSSECircuitAndKeyPolicy(t *testing.T) {
 		t.Fatal("OpenAI 上游内嵌 429 业务错不应触发节点熔断")
 	}
 
+	streamCase.Store(2)
+	for _, path := range []string{"/v1/messages", "/v1/chat/completions"} {
+		rec := &r33DeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"org/model-a","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+goodKey.RawKey)
+		router.ServeHTTP(rec, req)
+		if rec.set == 0 {
+			t.Error("未设置流写入截止时间", path)
+		}
+		if path == "/v1/messages" {
+			body := rec.Body.String()
+			stop := strings.Index(body, "event: content_block_stop")
+			text := strings.LastIndex(body, "event: content_block_start")
+			if !strings.Contains(body, "完成文本") || stop < 0 || stop > text {
+				t.Error("工具块未在文本之前结束", body)
+			}
+		}
+	}
 	// 4.3 流中 502 断流计入熔断：连续 2 次（阈值=2）后必须熔断 node-stream-p2。
 	streamCase.Store(3)
 	svc.ResetCircuitBreakers("node-stream-p2")

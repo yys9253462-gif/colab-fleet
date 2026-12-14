@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -47,6 +48,8 @@ func (s *Service) forwardAnthropicStream(
 	}
 
 	setSSEHeaders(w)
+	refreshStreamDeadline(w)
+	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 	w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
 	w.WriteHeader(http.StatusOK)
@@ -58,7 +61,7 @@ func (s *Service) forwardAnthropicStream(
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	promptTok := estimateChatPromptTokens(oaiPayload)
 	compTok := 0
-	var accText strings.Builder
+	accRunes := 0
 
 	writeFailed := false
 	emit := func(eventName string, data map[string]any) bool {
@@ -69,6 +72,7 @@ func (s *Service) forwardAnthropicStream(
 		var buf bytes.Buffer
 		buf.WriteString("event: " + eventName + "\n")
 		buf.WriteString("data: " + string(b) + "\n\n")
+		refreshStreamDeadline(w)
 		if _, wErr := w.Write(buf.Bytes()); wErr != nil {
 			writeFailed = true
 			return false
@@ -120,6 +124,43 @@ func (s *Service) forwardAnthropicStream(
 		closeToolBlocks()
 	}
 
+	emitText := func(kind, value string) {
+		if value == "" {
+			return
+		}
+		if openKind != kind {
+			closeOpenBlock()
+			openKind = kind
+			openSingleIdx = nextBlockIdx
+			nextBlockIdx++
+			emit("content_block_start", map[string]any{"type": "content_block_start", "index": openSingleIdx, "content_block": map[string]any{"type": kind, kind: ""}})
+		}
+		accRunes += utf8.RuneCountInString(value)
+		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": openSingleIdx, "delta": map[string]any{"type": kind + "_delta", kind: value}})
+	}
+	type pendingText struct {
+		kind string
+		body strings.Builder
+	}
+	var pending []*pendingText
+	queuedBytes := 0
+	queueText := func(kind, text string) bool {
+		if text == "" {
+			return true
+		}
+		queuedBytes += len(text)
+		if queuedBytes > 1<<20 {
+			return false
+		}
+		if len(pending) == 0 || pending[len(pending)-1].kind != kind {
+			if len(pending) >= 1024 {
+				return false
+			}
+			pending = append(pending, &pendingText{kind: kind})
+		}
+		pending[len(pending)-1].body.WriteString(text)
+		return true
+	}
 	stopReason := "end_turn"
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
@@ -177,27 +218,17 @@ func (s *Service) forwardAnthropicStream(
 						if rDelta == "" {
 							rDelta, _ = delta["reasoning"].(string)
 						}
-						if rDelta != "" {
-							if openKind != "thinking" {
-								closeSingleBlock()
-								openKind = "thinking"
-								openSingleIdx = nextBlockIdx
-								nextBlockIdx++
-								emit("content_block_start", map[string]any{"type": "content_block_start", "index": openSingleIdx, "content_block": map[string]any{"type": "thinking", "thinking": ""}})
+						cDelta, _ := delta["content"].(string)
+						if len(openToolOrder) > 0 && (rDelta != "" || cDelta != "") {
+							// 同一个工具的 JSON 参数可能跨越中间的文字片段。仅暂存交错文本，
+							// 不能提前关闭后又新建第二个相同工具调用。
+							if !queueText("thinking", rDelta) || !queueText("text", cDelta) {
+								streamStatus, streamErrMsg = http.StatusBadGateway, "工具交错文本超出限制"
+								break
 							}
-							accText.WriteString(rDelta)
-							emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": openSingleIdx, "delta": map[string]any{"type": "thinking_delta", "thinking": rDelta}})
-						}
-						if cDelta, _ := delta["content"].(string); cDelta != "" {
-							if openKind != "text" {
-								closeSingleBlock()
-								openKind = "text"
-								openSingleIdx = nextBlockIdx
-								nextBlockIdx++
-								emit("content_block_start", map[string]any{"type": "content_block_start", "index": openSingleIdx, "content_block": map[string]any{"type": "text", "text": ""}})
-							}
-							accText.WriteString(cDelta)
-							emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": openSingleIdx, "delta": map[string]any{"type": "text_delta", "text": cDelta}})
+						} else {
+							emitText("thinking", rDelta)
+							emitText("text", cDelta)
 						}
 						if tcList, ok := delta["tool_calls"].([]any); ok && len(tcList) > 0 {
 							stopReason = "tool_use"
@@ -234,7 +265,7 @@ func (s *Service) forwardAnthropicStream(
 									toolIDToOAI[tcID] = oaiIdx
 								}
 								if argChunk != "" {
-									accText.WriteString(argChunk)
+									accRunes += utf8.RuneCountInString(argChunk)
 									emit("content_block_delta", map[string]any{
 										"type": "content_block_delta", "index": blkIdx,
 										"delta": map[string]any{"type": "input_json_delta", "partial_json": argChunk},
@@ -268,9 +299,12 @@ func (s *Service) forwardAnthropicStream(
 			},
 		})
 	} else {
+		for _, p := range pending {
+			emitText(p.kind, p.body.String())
+		}
 		closeOpenBlock()
 		if compTok == 0 {
-			compTok = estimateTokens(accText.String())
+			compTok = (accRunes + 2) / 3
 		}
 		emit("message_delta", map[string]any{
 			"type":  "message_delta",
@@ -345,6 +379,8 @@ func (s *Service) writeAnthropicUnary(
 
 	// 仅 simulation 模式走简洁事件流回显
 	setSSEHeaders(w)
+	refreshStreamDeadline(w)
+	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.WriteHeader(http.StatusOK)
 	flusher, canFlush := w.(http.Flusher)
 	emit := func(eventName string, data map[string]any) {

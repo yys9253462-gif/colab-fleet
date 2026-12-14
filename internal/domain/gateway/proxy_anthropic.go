@@ -40,7 +40,11 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	isStream, _ := payload["stream"].(bool)
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat")
+	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
+	if rErr == ErrModelNotAllowed {
+		s.rejectModelNotAllowed(w, r, key, modelName, "anthropic", started)
+		return
+	}
 	if rErr != nil {
 		code, _, _ := classifyRouteError(rErr)
 		writeAnthropicError(w, code, rErr.Error())
@@ -49,10 +53,6 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
-		return
-	}
-	targets, ok = s.filterTargetsForKey(w, r, key, modelName, "anthropic", targets, started)
-	if !ok {
 		return
 	}
 

@@ -173,33 +173,16 @@ func (s *Service) enforceKeyModelAccess(
 	if len(key.AllowedModels) == 0 || keyAllowsModelName(key.AllowedModels, modelName) {
 		return true
 	}
-	s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
-	return false
-}
-
-// filterTargetsForKey 在路由命中后按模型白名单二次收敛候选节点，防止短名调用漂移到未授权组织的同名模型。
-func (s *Service) filterTargetsForKey(
-	w http.ResponseWriter,
-	r *http.Request,
-	key GatewayKey,
-	modelName, protocol string,
-	targets []RouteTarget,
-	started time.Time,
-) ([]RouteTarget, bool) {
-	if len(key.AllowedModels) == 0 {
-		return targets, true
-	}
-	allowed := make([]RouteTarget, 0, len(targets))
-	for _, t := range targets {
-		if keyAllowsModelName(key.AllowedModels, t.ModelName) {
-			allowed = append(allowed, t)
+	// 请求短名可匹配授权模型，实际命中部署必须按完整白名单再次校验。
+	if !strings.Contains(modelName, "/") {
+		for _, allowed := range key.AllowedModels {
+			if modelNameMatchLevel(allowed, modelName) > 0 {
+				return true
+			}
 		}
 	}
-	if len(allowed) == 0 {
-		s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
-		return nil, false
-	}
-	return allowed, true
+	s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
+	return false
 }
 
 func (s *Service) rejectModelNotAllowed(
@@ -417,6 +400,9 @@ func readJSONMap(w http.ResponseWriter, r *http.Request) (map[string]any, error)
 	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
 		return nil, fmt.Errorf("请求体不是合法的 UTF-8 JSON 对象")
 	}
+	if !inlineMediaOnly(payload) {
+		return nil, fmt.Errorf("多模态媒体仅支持内联 data: 数据，请勿传入远端地址")
+	}
 	return payload, nil
 }
 
@@ -560,4 +546,47 @@ func (s *Service) upstreamTimeout(ctx context.Context) int {
 		return DefaultTimeoutSeconds
 	}
 	return cfg.TimeoutSeconds
+}
+
+// 在 JSON 转发和协议转换之前检查所有嵌套内容块，包括工具返回的媒体。
+func inlineMediaOnly(value any) bool {
+	switch v := value.(type) {
+	case []any:
+		for _, elem := range v {
+			if !inlineMediaOnly(elem) {
+				return false
+			}
+		}
+	case map[string]any:
+		kind, _ := v["type"].(string)
+		for k, elem := range v {
+			switch strings.ToLower(k) {
+			case "image_url", "audio_url", "video_url":
+				url := elem
+				if obj, ok := elem.(map[string]any); ok {
+					url = obj["url"]
+				}
+				if s, ok := url.(string); !ok || !strings.HasPrefix(s, "data:") {
+					return false
+				}
+			case "source":
+				if source, ok := elem.(map[string]any); ok {
+					typ, _ := source["type"].(string)
+					if strings.EqualFold(strings.TrimSpace(typ), "url") || kind == "image" && source["url"] != nil {
+						s, _ := source["url"].(string)
+						if !strings.HasPrefix(s, "data:") {
+							return false
+						}
+					}
+				}
+			}
+			if !inlineMediaOnly(elem) {
+				return false
+			}
+		}
+	}
+	return true
+}
+func refreshStreamDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
 }

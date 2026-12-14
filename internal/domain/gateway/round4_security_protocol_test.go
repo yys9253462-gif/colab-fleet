@@ -416,7 +416,7 @@ func TestAnthropicProtocolComplianceAuthImageAndMultiToolStream(t *testing.T) {
 			"content":[
 				{"type":"text","text":"对比这两张图"},
 				{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AQID"}},
-				{"type":"image","source":{"type":"url","url":"https://cdn.example.test/cat.png"}}
+				{"type":"image","source":{"type":"url","url":"data:image/png;base64,AQID"}}
 			]
 		}]
 	}`
@@ -437,7 +437,7 @@ func TestAnthropicProtocolComplianceAuthImageAndMultiToolStream(t *testing.T) {
 	}
 	p1Img, _ := parts[1].(map[string]any)["image_url"].(map[string]any)
 	p2Img, _ := parts[2].(map[string]any)["image_url"].(map[string]any)
-	if p1Img["url"] != "data:image/jpeg;base64,AQID" || p2Img["url"] != "https://cdn.example.test/cat.png" {
+	if p1Img["url"] != "data:image/jpeg;base64,AQID" || p2Img["url"] != "data:image/png;base64,AQID" {
 		t.Fatalf("图像块转译 URL 不匹配: p1=%+v p2=%+v", p1Img, p2Img)
 	}
 

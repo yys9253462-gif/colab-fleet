@@ -296,7 +296,7 @@ func TestGatewayServiceOptionsWiring(t *testing.T) {
 		}),
 	)
 
-	if svc.httpClient != customClient {
+	if svc.httpClient == customClient || svc.httpClient.Timeout != customClient.Timeout || svc.httpClient.CheckRedirect == nil || customClient.CheckRedirect != nil {
 		t.Fatal("WithHTTPClient 未将自定义客户端注入到 Service")
 	}
 

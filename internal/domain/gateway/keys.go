@@ -41,7 +41,9 @@ func (s *Service) ListKeys(ctx context.Context) ([]GatewayKey, error) {
 		); scanErr != nil {
 			return nil, scanErr
 		}
-		item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
+		if enabled != 0 {
+			item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
+		}
 		item.Enabled = enabled != 0
 		_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
 		if item.Scopes == nil {
@@ -78,7 +80,9 @@ func (s *Service) GetKey(ctx context.Context, id string) (GatewayKey, error) {
 	if err != nil {
 		return GatewayKey{}, err
 	}
-	item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
+	if enabled != 0 {
+		item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
+	}
 	item.Enabled = enabled != 0
 	_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
 	if item.Scopes == nil {
@@ -162,37 +166,15 @@ func (s *Service) CreateKey(ctx context.Context, in GatewayKeyCreateInput) (Gate
 // UpdateKey 局部修改指定密钥的名称、作用域、模型白名单、过期时间、限速或启停状态。
 func (s *Service) UpdateKey(ctx context.Context, id string, patch GatewayKeyPatchInput) (GatewayKey, error) {
 	cleanID := strings.TrimSpace(id)
-	var cur GatewayKey
-	var keyHash, keyEnc, scopesJSON, allowedJSON string
-	var enabled int
-	err := s.store.SQL.QueryRowContext(
-		ctx,
-		`SELECT id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
-		        COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
-		        rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at
-		 FROM gateway_keys WHERE id = ?`,
-		cleanID,
-	).Scan(&cur.ID, &cur.Name, &cur.KeyPrefix, &keyHash, &keyEnc, &scopesJSON, &allowedJSON, &cur.ExpiresAt, &cur.RateLimitRPM, &enabled, &cur.LastUsedAt, &cur.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return GatewayKey{}, ErrKeyNotFound
-	}
-	if err != nil {
-		return GatewayKey{}, err
-	}
-	cur.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
-	cur.Enabled = enabled != 0
-	_ = json.Unmarshal([]byte(scopesJSON), &cur.Scopes)
-	if cur.Scopes == nil {
-		cur.Scopes = []string{}
-	}
-	cur.AllowedModels = parseAllowedModelsJSON(allowedJSON)
-
+	var columns []string
+	var args []any
+	set := func(column string, value any) { columns = append(columns, column+"=?"); args = append(args, value) }
 	if patch.Name != nil {
 		nextName := strings.TrimSpace(*patch.Name)
 		if nextName == "" {
 			return GatewayKey{}, fmt.Errorf("%w: 密钥名称不能为空", ErrInvalidRequest)
 		}
-		cur.Name = nextName
+		set("name", nextName)
 	}
 	if patch.Scopes != nil {
 		// 局部更新显式传入空权限范围时严禁回退默认全权，必须直接拦截返回 400。
@@ -200,53 +182,65 @@ func (s *Service) UpdateKey(ctx context.Context, id string, patch GatewayKeyPatc
 		if scErr != nil {
 			return GatewayKey{}, scErr
 		}
-		cur.Scopes = nextScopes
+		data, _ := json.Marshal(nextScopes)
+		set("scopes_json", string(data))
 	}
 	if patch.AllowedModels != nil {
 		nextAllowed, amErr := normalizeAllowedModels(*patch.AllowedModels)
 		if amErr != nil {
 			return GatewayKey{}, amErr
 		}
-		cur.AllowedModels = nextAllowed
+		data, _ := json.Marshal(nextAllowed)
+		set("allowed_models_json", string(data))
 	}
 	if patch.ExpiresAt != nil {
 		nextExp, expErr := normalizeExpiresAt(*patch.ExpiresAt)
 		if expErr != nil {
 			return GatewayKey{}, expErr
 		}
-		cur.ExpiresAt = nextExp
+		set("expires_at", expiresAtSQLArg(nextExp))
 	}
 	if patch.RateLimitRPM != nil {
 		if *patch.RateLimitRPM < 1 || *patch.RateLimitRPM > 100000 {
 			return GatewayKey{}, fmt.Errorf("%w: 每分钟限流范围需在 1~100000 之间", ErrInvalidRequest)
 		}
-		cur.RateLimitRPM = *patch.RateLimitRPM
+		set("rate_limit_rpm", *patch.RateLimitRPM)
 	}
 	if patch.Enabled != nil {
-		cur.Enabled = *patch.Enabled
+		enabled := 0
+		if *patch.Enabled {
+			enabled = 1
+		}
+		set("enabled", enabled)
 	}
 
-	scopesBytes, _ := json.Marshal(cur.Scopes)
-	allowedBytes, _ := json.Marshal(cur.AllowedModels)
-	enabledInt := 0
-	if cur.Enabled {
-		enabledInt = 1
+	if len(columns) == 0 {
+		return s.GetKey(ctx, cleanID)
 	}
-	err = db.RunWithRetry(ctx, 5, func() error {
-		_, execErr := s.store.SQL.ExecContext(
-			ctx,
-			`UPDATE gateway_keys
-			 SET name = ?, scopes_json = ?, allowed_models_json = ?, expires_at = ?, rate_limit_rpm = ?, enabled = ?
-			 WHERE id = ?`,
-			cur.Name, string(scopesBytes), string(allowedBytes), expiresAtSQLArg(cur.ExpiresAt), cur.RateLimitRPM, enabledInt, cur.ID,
-		)
-		return execErr
+	args = append(args, cleanID)
+	var item GatewayKey
+	var keyHash, keyEnc, scopesJSON, allowedJSON string
+	var enabled int
+	err := db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, "UPDATE gateway_keys SET "+strings.Join(columns, ",")+` WHERE id=? RETURNING id,name,key_prefix,key_hash,COALESCE(key_encrypted,''),scopes_json,COALESCE(allowed_models_json,'[]'),COALESCE(expires_at,''),rate_limit_rpm,enabled,COALESCE(last_used_at,''),created_at`, args...).Scan(&item.ID, &item.Name, &item.KeyPrefix, &keyHash, &keyEnc, &scopesJSON, &allowedJSON, &item.ExpiresAt, &item.RateLimitRPM, &enabled, &item.LastUsedAt, &item.CreatedAt)
 	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return GatewayKey{}, ErrKeyNotFound
+	}
 	if err != nil {
 		return GatewayKey{}, fmt.Errorf("更新网关密钥失败: %w", err)
 	}
-	cur.IsExpired = isKeyExpiredAt(cur.ExpiresAt, time.Now().UTC())
-	return cur, nil
+	item.Enabled = enabled != 0
+	item.IsExpired = isKeyExpiredAt(item.ExpiresAt, time.Now().UTC())
+	if item.Enabled {
+		item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
+	}
+	_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
+	if item.Scopes == nil {
+		item.Scopes = []string{}
+	}
+	item.AllowedModels = parseAllowedModelsJSON(allowedJSON)
+	return item, nil
 }
 
 // DeleteKey 永久吊销并删除指定网关密钥。

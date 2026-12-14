@@ -121,7 +121,7 @@ func parseAllowedModelsJSON(raw string) []string {
 	return clean
 }
 
-// allowedModelMatches 判断目标模型是否命中单条白名单规则（双全名带组织前缀时严格要求全名一致，杜绝跨组织冒名越权）。
+// allowedModelMatches 判断目标模型是否命中单条白名单规则（规则带组织前缀时严格要求全名一致，杜绝跨组织冒名越权）。
 func allowedModelMatches(allowed, target string) bool {
 	a := strings.TrimSpace(allowed)
 	t := strings.TrimSpace(target)
@@ -131,7 +131,7 @@ func allowedModelMatches(allowed, target string) bool {
 	if strings.EqualFold(a, t) {
 		return true
 	}
-	if strings.Contains(a, "/") && strings.Contains(t, "/") {
+	if strings.Contains(a, "/") {
 		return false
 	}
 	return modelNameMatchLevel(a, t) > 0

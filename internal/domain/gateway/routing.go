@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -175,7 +177,7 @@ func (s *Service) loadActiveDeployments(ctx context.Context) ([]RouteTarget, err
 		ctx,
 		`SELECT d.id, d.node_id, COALESCE(n.name, d.node_name), COALESCE(n.gpu_type, ''),
 		        d.model_name, d.gateway_protocol,
-		        COALESCE(NULLIF(n.endpoint_url, ''), NULLIF(n.proxy_url, ''), NULLIF(d.access_url, '')),
+		        COALESCE(NULLIF(n.endpoint_url, ''), NULLIF(n.proxy_url, ''), NULLIF(d.access_url, ''), ''),
 		        COALESCE(n.cu_per_hour, 0.0), COALESCE(a.cu_balance, 0.0),
 		        COALESCE(d.runtime_tuning_json, '{}'),
 		        CASE WHEN r.builtin = 1 AND r.category = 'audio' THEN 1 ELSE 0 END
@@ -277,10 +279,10 @@ func (s *Service) ResolveModelTargets(ctx context.Context, modelName, requestedM
 	if err != nil {
 		return nil, DefaultRoutingStrategy, err
 	}
-	return s.resolveModelTargetsWithConfig(ctx, cfg, modelName, requestedModality)
+	return s.resolveModelTargetsWithConfig(ctx, cfg, modelName, requestedModality, nil)
 }
 
-func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg GatewayConfig, modelName, requestedModality string) ([]RouteTarget, string, error) {
+func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg GatewayConfig, modelName, requestedModality string, allowed []string) ([]RouteTarget, string, error) {
 	all, err := s.loadActiveDeployments(ctx)
 	if err != nil {
 		return nil, cfg.RoutingStrategy, err
@@ -293,6 +295,7 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 	sameModMatched := make([]RouteTarget, 0)
 	otherModMatch := ""
 
+	denied := false
 	bestLevel := 0
 	for _, t := range all {
 		lvl := modelNameMatchLevel(t.ModelName, cleanModel)
@@ -318,6 +321,10 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 				}
 			}
 		}
+		if !keyAllowsModelName(allowed, t.ModelName) {
+			denied = true
+			continue
+		}
 		if actual == reqMod {
 			if lvl < bestLevel {
 				continue
@@ -333,6 +340,9 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 	}
 
 	if len(sameModMatched) == 0 {
+		if denied {
+			return nil, cfg.RoutingStrategy, ErrModelNotAllowed
+		}
 		if otherModMatch != "" {
 			return nil, cfg.RoutingStrategy, &ModalityMismatchError{
 				Model:             cleanModel,
@@ -443,6 +453,22 @@ func (s *Service) resolveEndpoint(ctx context.Context, target RouteTarget) (stri
 	if base == "" {
 		return "", fmt.Errorf("节点「%s」尚未就绪可用推理访问端点", target.NodeID)
 	}
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("推理端点格式无效")
+	}
+	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap().WithZone("")
+		if addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
+			return "", fmt.Errorf("推理端点不允许使用保留地址")
+		}
+		host = addr.String()
+	}
+	switch host {
+	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data", "metadata.azure.internal", "metadata.tencentyun.com", "metadata.aliyun.com", "metadata.alibaba.com", "100.100.100.200", "192.0.0.192", "fd00:ec2::254":
+		return "", fmt.Errorf("推理端点不允许使用云元数据地址")
+	}
 	return base, nil
 }
 
@@ -487,12 +513,16 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 	// BUG-88 核心铁律：若指定了模型且已匹配到部署，只定向探测这 1 个节点，绝不扫描全池其他无关节点。
 	var probeTargets []RouteTarget
 	if cleanModel != "" {
+		best := 0
 		for _, t := range all {
-			if modelNameMatchLevel(t.ModelName, cleanModel) > 0 {
+			if !strings.EqualFold(cleanProto, "auto") && t.Modality != protocolToModality(cleanProto) {
+				continue
+			}
+			if lvl := modelNameMatchLevel(t.ModelName, cleanModel); lvl > best && (lvl == 3 || !strings.Contains(cleanModel, "/") || !strings.Contains(t.ModelName, "/")) {
+				best = lvl
 				probeTargets = []RouteTarget{t}
 				res.MatchedModel = t.ModelName
 				res.Protocol = t.GatewayProtocol
-				break
 			}
 		}
 		if len(probeTargets) == 0 {

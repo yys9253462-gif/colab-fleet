@@ -63,7 +63,11 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "audio-transcriptions")
+	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "audio-transcriptions", key.AllowedModels)
+	if rErr == ErrModelNotAllowed {
+		s.rejectModelNotAllowed(w, r, key, modelName, "openai-audio-transcriptions", started)
+		return
+	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
 		s.LogRequest(r.Context(), GatewayRequestLog{
@@ -71,10 +75,6 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
-		return
-	}
-	targets, ok = s.filterTargetsForKey(w, r, key, modelName, "openai-audio-transcriptions", targets, started)
-	if !ok {
 		return
 	}
 

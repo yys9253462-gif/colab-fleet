@@ -67,7 +67,9 @@ func WithLastUsedWriteInterval(d time.Duration) Option {
 func WithHTTPClient(client *http.Client) Option {
 	return func(s *Service) {
 		if client != nil {
-			s.httpClient = client
+			copied := *client
+			copied.CheckRedirect = rejectUpstreamRedirect
+			s.httpClient = &copied
 		}
 	}
 }

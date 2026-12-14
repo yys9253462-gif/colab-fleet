@@ -66,7 +66,11 @@ func (s *Service) handleJSONMediaForward(
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, modality)
+	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, modality, key.AllowedModels)
+	if rErr == ErrModelNotAllowed {
+		s.rejectModelNotAllowed(w, r, key, modelName, protocol, started)
+		return
+	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
 		s.LogRequest(r.Context(), GatewayRequestLog{
@@ -74,10 +78,6 @@ func (s *Service) handleJSONMediaForward(
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
-		return
-	}
-	targets, ok = s.filterTargetsForKey(w, r, key, modelName, protocol, targets, started)
-	if !ok {
 		return
 	}
 
@@ -250,7 +250,11 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "audio-speech")
+	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "audio-speech", key.AllowedModels)
+	if rErr == ErrModelNotAllowed {
+		s.rejectModelNotAllowed(w, r, key, modelName, "openai-audio", started)
+		return
+	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
 		s.LogRequest(r.Context(), GatewayRequestLog{
@@ -258,10 +262,6 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
-		return
-	}
-	targets, ok = s.filterTargetsForKey(w, r, key, modelName, "openai-audio", targets, started)
-	if !ok {
 		return
 	}
 
@@ -293,7 +293,13 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	var paramUnsupportedErr error
 	for _, t := range targets {
 		effVoice := effectiveTargetVoice(clientVoice, t.Tuning)
-		cloneVoice, vErr := lookupTargetVoice(effVoice)
+		var cloneVoice *resolvedVoice
+		var vErr error
+		controls := catalog.BuiltinAudioControls(t.ModelName)
+		// 支持自由描述且不支持克隆的内置模型，曲风不应作为本地音色名查询。
+		if !t.builtinAudio || controls.SupportsCustomVoice() || !controls.AcceptsVoice(effVoice) {
+			cloneVoice, vErr = lookupTargetVoice(effVoice)
+		}
 		if vErr != nil {
 			writeOpenAIError(w, http.StatusInternalServerError, "读取音色失败", "server_error", "voice_lookup_failed")
 			return

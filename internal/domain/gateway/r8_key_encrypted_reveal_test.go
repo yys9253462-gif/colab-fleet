@@ -150,6 +150,26 @@ func TestGatewayKeyStaticEncryptionAdminRevealRotateAndLegacyCompat(t *testing.T
 		t.Fatal("轮换后旧密钥应立刻失效")
 	}
 
+	off := false
+	if k, err := svc.UpdateKey(ctx, created.Key.ID, GatewayKeyPatchInput{Enabled: &off}); err != nil || k.RawKey != "" {
+		t.Error("停用响应泄露密钥", err)
+	}
+	if k, err := svc.GetKey(ctx, created.Key.ID); err != nil || k.RawKey != "" {
+		t.Error("停用密钥被回显", err)
+	}
+	if keys, err := svc.ListKeys(ctx); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, k := range keys {
+			if !k.Enabled && k.RawKey != "" {
+				t.Error("停用密钥在列表中被回显")
+			}
+		}
+	}
+	on := true
+	if _, err := svc.UpdateKey(ctx, created.Key.ID, GatewayKeyPatchInput{Enabled: &on}); err != nil {
+		t.Fatal(err)
+	}
 	// 7. 密文损坏记录安全降级留空 RawKey，绝不拖垮整张列表。
 	_, _ = store.SQL.ExecContext(ctx, `UPDATE gateway_keys SET key_encrypted = 'v2gcm:corrupted-invalid-base64!!!' WHERE id = 'gwk-legacy-01'`)
 	itemsAfterCorrupt, err := svc.ListKeys(ctx)

@@ -97,7 +97,7 @@ func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
 	var best *OpenAIModelObject
 	bestLevel := 0
 	for _, m := range filterModelsForKey(models, key) {
-		if !allowedModelMatches(m.ID, modelID) {
+		if strings.Contains(modelID, "/") && !strings.EqualFold(m.ID, modelID) {
 			continue
 		}
 		lvl := modelNameMatchLevel(m.ID, modelID)
@@ -139,7 +139,11 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	isStream, _ := payload["stream"].(bool)
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat")
+	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
+	if rErr == ErrModelNotAllowed {
+		s.rejectModelNotAllowed(w, r, key, modelName, "openai-chat", started)
+		return
+	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
 		s.LogRequest(r.Context(), GatewayRequestLog{
@@ -147,10 +151,6 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
-		return
-	}
-	targets, ok = s.filterTargetsForKey(w, r, key, modelName, "openai-chat", targets, started)
-	if !ok {
 		return
 	}
 
@@ -337,6 +337,8 @@ func (s *Service) forwardChatStream(
 	}
 
 	setSSEHeaders(w)
+	refreshStreamDeadline(w)
+	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 	w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
 	w.WriteHeader(http.StatusOK)
@@ -365,6 +367,7 @@ func (s *Service) forwardChatStream(
 		if len(line) > 0 {
 			watchdog.Reset()
 			trimmed := strings.TrimRight(line, "\r\n")
+			refreshStreamDeadline(w)
 			var writeErr error
 			if strings.HasPrefix(trimmed, "data:") {
 				raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
@@ -455,6 +458,7 @@ func (s *Service) forwardChatStream(
 		}
 		safeErrMsg := RedactSecretText(streamErrMsg)
 		b, _ := json.Marshal(map[string]any{"error": map[string]string{"message": safeErrMsg, "type": errType, "code": errCode}})
+		refreshStreamDeadline(w)
 		fmt.Fprintf(w, "\ndata: %s\n\n", b)
 		if canFlush {
 			flusher.Flush()
@@ -546,6 +550,8 @@ func (s *Service) serveSimulationChat(
 	}
 
 	setSSEHeaders(w)
+	refreshStreamDeadline(w)
+	defer http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 	w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
 	w.WriteHeader(http.StatusOK)

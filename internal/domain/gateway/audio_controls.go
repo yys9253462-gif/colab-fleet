@@ -16,6 +16,27 @@ func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
 		}
 		voice = v
 	}
+	if f := payload["response_format"]; f != nil {
+		if _, ok := f.(string); !ok {
+			return errors.New("音频格式必须是字符串")
+		}
+	}
+	if v := payload["speed"]; v != nil {
+		if _, ok := v.(float64); !ok {
+			return errors.New("语速必须是数字")
+		}
+	}
+	for _, key := range []string{"steps", "seed", "num_inference_steps"} {
+		switch n := payload[key].(type) {
+		case nil, int, int64:
+		case float64:
+			if n != float64(int64(n)) {
+				return errors.New("步数与种子必须为整数")
+			}
+		default:
+			return errors.New("步数与种子必须为整数")
+		}
+	}
 	if !t.builtinAudio {
 		return nil
 	}

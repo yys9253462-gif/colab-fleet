@@ -40,7 +40,11 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg, _ := s.GetConfig(r.Context())
-	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat")
+	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
+	if rErr == ErrModelNotAllowed {
+		s.rejectModelNotAllowed(w, r, key, modelName, "openai-embeddings", started)
+		return
+	}
 	if rErr != nil {
 		code := writeRouteError(w, rErr)
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
@@ -48,10 +52,6 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 			RoutingStrategy: strategy, StatusCode: code,
 			LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: rErr.Error(),
 		})
-		return
-	}
-	targets, ok = s.filterTargetsForKey(w, r, key, modelName, "openai-embeddings", targets, started)
-	if !ok {
 		return
 	}
 
