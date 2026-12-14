@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect
 
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login
 
 
 def seed_jobs(data):
@@ -103,7 +103,7 @@ def check_selected_account_can_mount(page):
 
 class TrainingDriveSelectionTest(unittest.TestCase):
     def test_drive_check_shows_reason_and_retries_same_node(self):
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             seed_jobs(data)
             for width in (1440, 390):
                 with self.subTest(width=width):
@@ -129,7 +129,7 @@ class TrainingDriveSelectionTest(unittest.TestCase):
                         context.close()
 
     def test_drive_replies_and_dataset_choice_belong_to_selected_job(self):
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             seed_jobs(data)
             for width in (1440, 390):
                 context = login(browser, width, origin, password)

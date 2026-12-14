@@ -9,7 +9,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login
 from training_audio_replacement import wav_file
 
 
@@ -53,7 +53,7 @@ WATCH_AUDIO = """
 class TrainingSegmentPlaybackTest(unittest.TestCase):
     def test_latest_selection_owns_playback(self):
         samples = [wav_file(seconds)["buffer"] for seconds in (8, 12)]
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             with closing(sqlite3.connect(Path(data, "nexus_v2.db"))) as db, db:
                 for job in ("甲", "乙"):
                     segments = [dict(idx=i, text=f"{job}第{i + 1}句", enabled=True, start=3*i, end=3*i+3) for i in range(2)]

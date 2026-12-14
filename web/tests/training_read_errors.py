@@ -10,7 +10,7 @@ from pathlib import Path
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login, simulation
 
 
 PREPARING = "train-000000000011"
@@ -52,7 +52,7 @@ class TrainingReadErrors(unittest.TestCase):
                         context.close()
 
     def test_preparing_detail_keeps_polling_after_initial_error(self):
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             seed(data)
             for width in (1440, 390):
                 with self.subTest(width=width):
@@ -83,7 +83,7 @@ class TrainingReadErrors(unittest.TestCase):
                         context.close()
 
     def test_first_read_and_refresh_can_retry(self):
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             seed(data)
             for width in (1440, 390):
                 context = login(browser, width, origin, password)

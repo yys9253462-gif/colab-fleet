@@ -3,10 +3,11 @@
 import os
 import secrets
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from playwright.sync_api import Error, sync_playwright
@@ -69,6 +70,22 @@ def simulation(binary):
         assert setup.ok, "无法初始化本地演练口令"
         headers = {"Authorization": "Bearer " + setup.json()["access_token"]}
         yield origin, password, browser, api, headers, data
+
+
+@contextmanager
+def isolated_training(binary):
+    """只让临时空库中的合成历史任务可读，保留真实的详情、状态与本地文件下载接口。"""
+    with simulation(binary) as fixtures:
+        # 演练模式对所有训练记录返回空列表，即使节点存在。保持服务以演练配置启动，
+        # 仅切换空库的业务模式。没有任何账号、节点或远端连接可供调用。
+        db_path = Path(fixtures[-1]) / "nexus_v2.db"
+        with closing(sqlite3.connect(db_path)) as db, db:
+            assert db.execute("SELECT count(*) FROM accounts").fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM pool_nodes").fetchone() == (0,)
+            db.execute("""INSERT INTO system_settings(key,value_json,updated_at)
+                          VALUES('runtime_mode','"live"',CURRENT_TIMESTAMP)
+                          ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json""")
+        yield fixtures
 
 
 def login(browser, width, origin, password):

@@ -8,7 +8,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login
 
 
 KEYS = {"甲": "train-000000000501", "乙": "train-000000000502"}
@@ -33,7 +33,7 @@ def reset_fixture(data):
 
 class TrainingReviewDraftsTest(unittest.TestCase):
     def test_drafts_belong_to_current_source(self):
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             cases = ("独立草稿与失败重试", "同代刷新与离页", "云盘重核", "原任务重新切句", "新录音同文", "等待新版详情",
                      "后台结束", "后台移除", "开始成功后切换")
             for width in (1440, 390):

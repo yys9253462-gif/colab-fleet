@@ -33,6 +33,9 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
                     context.close()
 
     def check_case(self, page, origin, api, headers, case):
+        # 两个宽度共用演练文件系统，每组的排他新建都必须使用先前不存在的路径。
+        suffix = str(page.viewport_size["width"]) + ".txt"
+        first_path, second_path, other_path = ("first-" + suffix, "second-" + suffix, "other-" + suffix)
         endpoint = lambda node: f"/api/workbench/edit-{node}/files/content"
         url = lambda node: origin + f"/#/workbench?nodeId=edit-{node}&tab=files"
         for node, name in (("a", "alpha.txt"), ("b", "beta.txt")):
@@ -69,7 +72,7 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
         if case == "新文件改名":
             page.get_by_role("button", name="新建文件", exact=True).click()
             path = editor.get_by_placeholder("例如：check.py")
-            path.fill("first.txt")
+            path.fill(first_path)
         else:
             edit("alpha.txt")
         text.fill("已提交第一版")
@@ -79,14 +82,14 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
         if case == "继续输入":
             text.fill("继续输入的第二版")
         elif case == "新文件改名":
-            path.fill("second.txt")
+            path.fill(second_path)
         else:
             page.goto(url("b"))
             if case == "返回原节点":
                 page.get_by_role("button", name="beta.txt", exact=True).wait_for()
                 page.goto(url("a"))
                 page.get_by_role("button", name="新建文件", exact=True).click()
-                editor.get_by_placeholder("例如：check.py").fill("other.txt")
+                editor.get_by_placeholder("例如：check.py").fill(other_path)
             else:
                 edit("beta.txt")
             text.fill("乙文件独立草稿")
@@ -99,6 +102,11 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
                     save.click()
 
         route, upstream = pending[0]
+        version = route.request.post_data_json["expected_etag"]
+        if case == "新文件改名":
+            self.assertEqual(version, "new")
+        else:
+            self.assertRegex(version, r"^[0-9a-f]{64}$")
         with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith(endpoint("a"))):
             if upstream is None:
                 route.fulfill(status=503, json={"detail": "甲文件临时保存失败"})
@@ -113,14 +121,14 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
         # 普通用户能看到 toast 和弹窗退场的最终状态。
         if case in ("继续输入", "新文件改名"):
             page.get_by_test_id("nexus-toast-stack").get_by_text(re.compile("已保存")).first.wait_for()
-            original = "alpha.txt" if case == "继续输入" else "first.txt"
+            original = "alpha.txt" if case == "继续输入" else first_path
             self.assertEqual(read("a", original), "已提交第一版")
             self.assertTrue(still_open, "服务只收到第一版，回执却关掉了含后续编辑的窗口")
             self.assertTrue(editor.get_by_text(re.compile("有未保存更改")).is_visible(),
                             "旧回执把尚未保存的编辑清成已保存")
             self.assertEqual(text.input_value(), "继续输入的第二版" if case == "继续输入" else "已提交第一版")
             self.assertIn("未保存", page.get_by_test_id("nexus-toast-stack").inner_text())
-            dest = "alpha.txt" if case == "继续输入" else "second.txt"
+            dest = "alpha.txt" if case == "继续输入" else second_path
             expected = text.input_value()
             with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith(endpoint("a")) and r.ok):
                 text.press("Control+s")
@@ -133,7 +141,7 @@ class WorkbenchEditorReceiptsTest(unittest.TestCase):
                              "乙编辑器应能保存、保持打开，且不显示甲的回执")
             self.assertTrue(editor.get_by_text(re.compile("有未保存更改")).is_visible())
             self.assertEqual(text.input_value(), "乙文件独立草稿")
-            dest_node, dest_path = ("a", "other.txt") if case == "返回原节点" else ("b", "beta.txt")
+            dest_node, dest_path = ("a", other_path) if case == "返回原节点" else ("b", "beta.txt")
             if case == "两卡都在保存":
                 self.assertTrue(editor.get_by_role("button", name="保存中...", exact=True).is_disabled(),
                                 "旧回执解除了新保存的忙状态")

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect
 
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login
 
 
 DRIVE_PATH = "我的云端硬盘/星穹训练/演练音色-20261212-1500"
@@ -40,7 +40,7 @@ def seed(data):
 
 class TrainingArchiveReceipts(unittest.TestCase):
     def test_archive_status_and_delete_notice(self):
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             seed(data)
             for width in (1440, 390):
                 context = login(browser, width, origin, password)

@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect
 
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login, simulation
 
 
 DRAFT = "train-000000000001"
@@ -52,7 +52,7 @@ def check_launch(page, origin):
     expect(start).to_be_disabled()
     save.check()
 
-    # 演练服务在检查同卡冲突之前拒绝训练。仅模拟这个启动响应，核对浏览器提交的实际参数。
+    # 临时库没有实际显卡，模拟同卡冲突的启动响应，核对浏览器提交的实际参数。
     start_url = origin + f"/api/training/jobs/{DRAFT}/start"
     page.route(start_url, lambda r: r.fulfill(status=409, json={"detail": "这张卡上已有训练任务在进行，请等它结束"}))
     with page.expect_response(start_url) as start_response:
@@ -92,12 +92,21 @@ class TrainingLaunchTest(unittest.TestCase):
             seed_jobs(data)
             path = f"/api/training/jobs/{DRAFT}"
             response = api.post(path + "/start", headers=headers, data={"save_server": True})
-            self.assertEqual(response.status, 400)
-            self.assertIn("演练模式不能执行真实训练", response.json()["detail"])
-            self.assertEqual(api.get(path, headers=headers).json()["status"], "review")
+            # 真实历史任务在演练中不可枚举，也不能通过编号启动、下载或删除。
+            self.assertEqual(response.status, 404)
+            self.assertEqual(api.get("/api/training/jobs", headers=headers).json()["items"], [])
+            self.assertEqual(api.get(path, headers=headers).status, 404)
+            self.assertEqual(api.get(path + "/lora", headers=headers).status, 404)
+            self.assertEqual(api.delete(path, headers=headers).status, 404)
+            db = sqlite3.connect(Path(data, "nexus_v2.db"))
+            try:
+                self.assertEqual(db.execute("SELECT status,owner_id,owner_token FROM training_jobs WHERE id=?",
+                                            (DRAFT,)).fetchone(), ("review", "", ""))
+            finally:
+                db.close()
 
     def test_pending_node_conflicts(self):
-        with simulation(BINARY) as (origin, password, browser, _, _, data):
+        with isolated_training(BINARY) as (origin, password, browser, _, _, data):
             seed_jobs(data)
             for width in (1440, 390):
                 with self.subTest(width=width):

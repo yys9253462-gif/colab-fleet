@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 from playwright.sync_api import expect
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login
 
 
 def archived_jobs(directory):
@@ -30,7 +30,7 @@ def archived_jobs(directory):
 class TrainingWeightDownloadTest(unittest.TestCase):
     def test_incomplete_response_is_not_saved(self):
         for width in (1440, 390):
-            with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, _, _, data):
+            with self.subTest(width=width), isolated_training(BINARY) as (origin, password, browser, _, _, data):
                 j, name, _, body, _ = archived_jobs(data)["a"]
                 ctx = login(browser, width, origin, password)
                 try:
@@ -50,7 +50,7 @@ class TrainingWeightDownloadTest(unittest.TestCase):
     def test_saved_results_stay_bound_to_job(self):
         for width in (1440, 390):
             for case in ("切换后下载", "新详情未到", "重复点击", "文件缺失重试"):
-                with self.subTest(width=width, case=case), simulation(BINARY) as (origin, password, browser, _, _, data):
+                with self.subTest(width=width, case=case), isolated_training(BINARY) as (origin, password, browser, _, _, data):
                     jobs = archived_jobs(data)
                     ctx = login(browser, width, origin, password)
                     try:

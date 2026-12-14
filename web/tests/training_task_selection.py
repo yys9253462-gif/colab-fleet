@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect
 
-from browser_simulation import login, simulation
+from browser_simulation import isolated_training, login
 
 
 def seed_jobs(data):
@@ -89,7 +89,7 @@ def check_late_delete(page):
 class TrainingTaskSelectionTest(unittest.TestCase):
     def run_case(self, check):
         for width in (1440, 390):
-            with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, _, _, data):
+            with self.subTest(width=width), isolated_training(BINARY) as (origin, password, browser, _, _, data):
                 seed_jobs(data)
                 context = login(browser, width, origin, password)
                 try:
