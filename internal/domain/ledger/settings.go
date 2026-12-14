@@ -487,27 +487,8 @@ func isSuspiciousNumericHost(host string) bool {
 }
 
 func isCloudMetadataProxyHost(host string) bool {
-	switch host {
-	case "metadata", "metadata.google.internal", "metadata.goog", "metadata.nic.google",
-		"instance-data", "instance-data.ec2.internal",
-		"metadata.azure.internal", "metadata.tencentyun.com", "metadata.aliyun.com",
-		"metadata.packet.net", "metadata.platformequinix.com",
-		"169.254.169.254", "169.254.170.2", "100.100.100.200", "192.0.0.192", "fd00:ec2::254":
+	if proxycore.IsCloudMetadataHost(host) {
 		return true
-	}
-	for _, suf := range []string{
-		".metadata.google.internal",
-		".metadata.goog",
-		".metadata.azure.internal",
-		".metadata.tencentyun.com",
-		".metadata.aliyun.com",
-		".ec2.internal",
-		".compute.internal",
-		".internal.cloudapp.net",
-	} {
-		if strings.HasSuffix(host, suf) {
-			return true
-		}
 	}
 	if hasWildcardDNSMetadataHint(host) {
 		return true

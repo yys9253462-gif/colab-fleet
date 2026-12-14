@@ -103,7 +103,7 @@ test("F03 总览无主云卡不显示为正常运行", () => {
 test("F04 字号弹层消费退出键", () => {
   let stopped = false;
   const open = ref(true);
-  const { handleKeydown } = section("FontScaleControl.vue","function handleKeydown", "onMounted(", {open}, "handleKeydown");
+  const { handleKeydown } = section("FontScaleControl.vue","function handleKeydown", "onMounted(", {open,overlayId:Symbol(),isTopOverlay:()=>true}, "handleKeydown");
   handleKeydown({ key:"Escape", preventDefault(){}, stopPropagation(){stopped=true}, stopImmediatePropagation(){stopped=true} });
   assert.equal(open.value, false);
   assert.equal(stopped, true);

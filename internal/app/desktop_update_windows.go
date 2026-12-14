@@ -58,6 +58,7 @@ func (t *desktopUpdateTask) markDone() {
 type desktopUpdateManager struct {
 	mu                  sync.Mutex
 	parentCtx           context.Context
+	stopping            bool
 	active              map[string]*desktopUpdateTask
 	unpersistedFailures map[string]desktopProgress
 }
@@ -86,6 +87,7 @@ func BindDesktopUpdateLifecycle(ctx context.Context) {
 	}
 	desktopUpdates.mu.Lock()
 	desktopUpdates.parentCtx = ctx
+	desktopUpdates.stopping = false
 	desktopUpdates.mu.Unlock()
 }
 
@@ -95,6 +97,7 @@ func ShutdownDesktopUpdates(timeout time.Duration) {
 		timeout = 2 * time.Second
 	}
 	desktopUpdates.mu.Lock()
+	desktopUpdates.stopping = true
 	tasks := make([]*desktopUpdateTask, 0, len(desktopUpdates.active))
 	for _, task := range desktopUpdates.active {
 		tasks = append(tasks, task)
@@ -140,6 +143,10 @@ func (m *desktopUpdateManager) begin(dataDir, tag string, cancel context.CancelF
 		done:   make(chan struct{}),
 	}
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return nil
+	}
 	m.active[key] = task
 	delete(m.unpersistedFailures, key)
 	m.mu.Unlock()
@@ -371,6 +378,10 @@ func enqueuePanelUpdate(_ context.Context, s core.Settings, store *db.Store, tag
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, 8*time.Minute)
 	task := desktopUpdates.begin(s.DataDir, tag, cancel)
+	if task == nil {
+		cancel()
+		return errors.New("桌面应用正在退出，无法启动更新")
+	}
 	if err := setDesktopProgressFn(s.DataDir, tag, "running", "正在下载并校验 Windows 发行文件。", os.Getpid(), true); err != nil {
 		desktopUpdates.abort(s.DataDir, task)
 		return err
@@ -388,7 +399,7 @@ func enqueuePanelUpdate(_ context.Context, s core.Settings, store *db.Store, tag
 		}()
 		if err := stageDesktopUpdateFn(ctx, s, store, tag); err != nil {
 			msg := err.Error()
-			if errors.Is(err, context.Canceled) && parentCtx.Err() != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 				msg = "桌面应用已关闭，本次更新已取消。"
 			}
 			desktopUpdates.recordFailureAndFinish(s.DataDir, tag, msg, task)
@@ -547,9 +558,16 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 		return err
 	}
 	defer windows.CloseHandle(parent)
-	cmd := exec.Command(helper, "desktop-apply-update", target, stage.Name(), tag, digest, strconv.Itoa(s.Port), strconv.FormatUint(uint64(parent), 10))
+	// 助手只继承等待权限。即使父进程在写状态时意外退出，也不会把退出本身当作安装许可。
+	gate, childGate, err := newDesktopHandoff()
+	if err != nil {
+		return fmt.Errorf("建立更新移交确认失败：%w", err)
+	}
+	defer windows.CloseHandle(gate)
+	defer windows.CloseHandle(childGate)
+	cmd := exec.Command(helper, "desktop-apply-update", target, stage.Name(), tag, digest, strconv.Itoa(s.Port), strconv.FormatUint(uint64(parent), 10), strconv.FormatUint(uint64(childGate), 10))
 	cmd.Dir = s.DataDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(parent)}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, AdditionalInheritedHandles: []syscall.Handle{syscall.Handle(parent), syscall.Handle(childGate)}}
 	if err = desktopUpdates.startHelper(ctx, cmd); err != nil {
 		return fmt.Errorf("启动桌面更新助手失败：%w", err)
 	}
@@ -558,8 +576,8 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 		_ = cmd.Wait()
 		return err
 	}
-	// 即使在进度写入期间收到退出信号，父进程仍在运行，可以安全撤回尚在等待的助手。
-	if err := ctx.Err(); err != nil {
+	// 状态写盘不持有管理锁。最终授权和主动取消按同一把锁确定先后顺序。
+	if err := desktopUpdates.confirmHandoff(ctx, gate); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err
@@ -570,15 +588,47 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	return nil
 }
 
+func newDesktopHandoff() (windows.Handle, windows.Handle, error) {
+	gate, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	var child windows.Handle
+	if err := windows.DuplicateHandle(windows.CurrentProcess(), gate, windows.CurrentProcess(), &child, windows.SYNCHRONIZE, true, 0); err != nil {
+		windows.CloseHandle(gate)
+		return 0, 0, err
+	}
+	return gate, child, nil
+}
+
+func (m *desktopUpdateManager) checkHandoffLocked(ctx context.Context) error {
+	if m.stopping {
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.parentCtx != nil {
+		return m.parentCtx.Err()
+	}
+	return nil
+}
+
+func (m *desktopUpdateManager) confirmHandoff(ctx context.Context, gate windows.Handle) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkHandoffLocked(ctx); err != nil {
+		return err
+	}
+	return windows.SetEvent(gate)
+}
+
 // 启动助手和退出取消共用互斥锁，避免已取消的后台任务在最后一步重新拉起面板。
 func (m *desktopUpdateManager) startHelper(ctx context.Context, cmd *exec.Cmd) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := m.checkHandoffLocked(ctx); err != nil {
 		return err
-	}
-	if m.parentCtx != nil && m.parentCtx.Err() != nil {
-		return m.parentCtx.Err()
 	}
 	return cmd.Start()
 }

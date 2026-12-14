@@ -357,6 +357,15 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			if err != nil {
 				return err
 			}
+			if v == "compute" && role != "compute" {
+				var used bool
+				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM accounts WHERE storage_account_id=?)", accountID).Scan(&used); err != nil {
+					return err
+				}
+				if used {
+					return fmt.Errorf("%w：请先解除其他账号对此存储号的绑定", ErrConflict)
+				}
+			}
 			role = v
 		}
 		if input.Status != nil {

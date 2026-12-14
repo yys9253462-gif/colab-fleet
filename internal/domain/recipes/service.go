@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -27,7 +28,6 @@ type Service struct {
 	cat               *catalog.Catalog
 	nodeLocks         bus.DistLock
 	executor          RemoteExecutor
-	OnNodeTelemetry   func(nodeID string, tempC *float64)
 	onCatalogChanged  func()
 	hasActiveTraining func(ctx context.Context, nodeID string) (bool, error)
 	onNodeReset       func(nodeID string)
@@ -321,6 +321,9 @@ FROM recipes WHERE id = ?`, strings.TrimSpace(recipeID))
 // ImportCustomRecipe 校验并导入用户自定义工作流 JSON 为新配方（兼容导出信封自动拆包），自动抽取可调表单参数。
 func (s *Service) ImportCustomRecipe(ctx context.Context, req RecipeImportRequest, actor string) (RecipeOut, error) {
 	req = unwrapRecipeImportEnvelope(req)
+	if err := validateParamsB(req.ParamsB); err != nil {
+		return RecipeOut{}, err
+	}
 	name := strings.TrimSpace(req.Name)
 	if !validRecipeName(name) {
 		return RecipeOut{}, fmt.Errorf("%w: 配方名称需为 1~100 字单行非空文本", ErrBadRequest)
@@ -589,6 +592,9 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		changed = true
 	}
 	if req.ParamsB != nil {
+		if err := validateParamsB(*req.ParamsB); err != nil {
+			return RecipeOut{}, err
+		}
 		rec.ParamsB = *req.ParamsB
 		changed = true
 	}
@@ -659,7 +665,10 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 		return RecipeOut{}, fmt.Errorf("%w: 请至少提供一项待更新字段", ErrBadRequest)
 	}
 
-	wfBytes, _ := json.Marshal(rec.WorkflowJSON)
+	wfBytes, marshalErr := json.Marshal(rec.WorkflowJSON)
+	if marshalErr != nil || len(wfBytes) > 256*1024 {
+		return RecipeOut{}, fmt.Errorf("%w: workflow_json 必须是合法且不超过 256 KiB 的 JSON 对象", ErrBadRequest)
+	}
 	epBytes, _ := json.Marshal(rec.ExtractedParams)
 	now := core.UTCNowISO()
 	err = db.RunWithRetry(ctx, 5, func() error {
@@ -726,6 +735,13 @@ INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_js
 VALUES (?, ?, ?, ?, ?, ?, '{}', ?)`, id, actor, action, resource, status, detail, core.UTCNowISO())
 		return err
 	})
+}
+
+func validateParamsB(value float64) error {
+	if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return fmt.Errorf("%w: 模型参数量必须是非负有限数字", ErrBadRequest)
+	}
+	return nil
 }
 
 func validatedWorkflow(wf map[string]any) (map[string]any, error) {

@@ -28,7 +28,7 @@ func TestLegacyStopMigrationUsesFirstStopInCurrentSession(t *testing.T) {
 	}
 	const updated = "2026-12-10T03:00:00Z"
 	nodes := []struct{ id, source, status, want string }{
-		{"shared", "colab", "stopped", "2026-12-10T01:00:00Z"},
+		{"shared", "colab", "stopped", "2026-12-10T01:00:00.25Z"},
 		{"ssh", "ssh", "stopped", "2026-12-10T02:00:00Z"},
 		{"gone", "colab", "stopped", "2026-12-10T01:00:00Z"},
 		{"scan", "colab", "stopped", "2026-12-10T01:30:00Z"},

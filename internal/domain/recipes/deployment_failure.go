@@ -49,8 +49,17 @@ var probeFailureRules = []struct {
 	{regexp.MustCompile(`(?i)gatedrepoerror|cannot access gated repo|401 client error|403 client error`), "模型仓库拒绝访问。"},
 	{regexp.MustCompile(`(?i)modulenotfounderror:|no module named|importerror:|no matching distribution found`), "引擎依赖安装或导入失败。"},
 	{regexp.MustCompile(`(?i)no kernel image is available|cuda driver version is insufficient|unsupported gpu compute capability`), "显卡架构或驱动不兼容。"},
-	{regexp.MustCompile(`(?i)readtimeouterror|connecttimeouterror|connectionreseterror|failed to establish a new connection`), "网络连接中断或下载超时。"},
+	{regexp.MustCompile(`(?i)(?:invalid choice[^\n]*(?:tool-call-parser|reasoning-parser)|(?:tool-call-parser|reasoning-parser)[^\n]*invalid choice|(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)[^\n]*(?:not registered|not found|unsupported|invalid)|unrecognized arguments:[^\n]*(?:--enable-auto-tool-choice|--tool-call-parser|--reasoning-parser|--jinja))`), "工具或思考解析器参数与当前推理引擎版本不兼容，请更新引擎或调整配方中的解析器配置。"},
+	{regexp.MustCompile(`(?i)(?:requires\s+--jinja|failed to parse chat template|error rendering chat template|chat template[^\n]*(?:does not support|not supported|invalid|syntax error))`), "聊天模板或 Jinja 工具调用配置异常，请检查模型内嵌模板或切换兼容模板后重试。"},
 	{regexp.MustCompile(`(?i)oomkilled|out of memory: killed process`), "系统内存不足，进程被系统终止。"},
+}
+
+// 下载中断或清理阶段的进程退出经常跟在具体根因之后，只用作次级证据。
+var secondaryFailureRules = []struct {
+	pattern *regexp.Regexp
+	reason  string
+}{
+	{regexp.MustCompile(`(?i)readtimeouterror|connecttimeouterror|connectionreseterror|failed to establish a new connection`), "网络连接中断或下载超时。"},
 	{regexp.MustCompile(`(?i)\bkilled\b|exit\s+(?:code|status)\s*[:=]?\s*137\b|\bsigkill\b`), "进程被强制终止，原因待核实。"},
 }
 
@@ -59,7 +68,7 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 		// 已响应但模型身份不一致，不能用另一个服务的日志推断失败原因。
 		return "模型不匹配，端口返回的模型与部署目标不一致。"
 	}
-	fallback := "进程已退出，探针未捕获可确认的具体错误。"
+	bestSecondary := len(secondaryFailureRules)
 	for i := len(p.Logs) - 1; i >= 0; i-- {
 		line := p.Logs[i]
 		if strings.HasPrefix(line, "[自检警告]") || strings.HasPrefix(line, "[自检提示]") ||
@@ -81,17 +90,22 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 			}
 			return summary + "请核对分词器文件、格式和依赖版本。"
 		}
-		for idx, rule := range probeFailureRules {
+		for _, rule := range probeFailureRules {
 			if rule.pattern.MatchString(line) {
-				if idx == len(probeFailureRules)-1 {
-					fallback = rule.reason
-					continue
-				}
 				return rule.reason
 			}
 		}
+		for idx, rule := range secondaryFailureRules[:bestSecondary] {
+			if rule.pattern.MatchString(line) {
+				bestSecondary = idx
+				break
+			}
+		}
 	}
-	return fallback
+	if bestSecondary < len(secondaryFailureRules) {
+		return secondaryFailureRules[bestSecondary].reason
+	}
+	return "进程已退出，探针未捕获可确认的具体错误。"
 }
 
 // 远端探针把关键报错放在分隔行之前。优先保留这些报错，其余位置留给末尾输出。

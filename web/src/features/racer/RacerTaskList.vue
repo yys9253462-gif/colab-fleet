@@ -9,7 +9,7 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { formatDateTime, formatShortTime, maskPrivacyText, type PrivacyMaskTarget } from "@/shared/utils/format";
 import { isActiveRacerTask, isWonTask } from "./taskStatus";
 
-type RacerTaskOut = components["schemas"]["RacerTaskOut"];
+type RacerTaskOut = components["schemas"]["RacerTaskOut"] & { completeLogs?: boolean };
 
 const props = withDefaults(
   defineProps<{
@@ -52,13 +52,17 @@ const unconfirmedTasks = computed(() => new Set(
   props.tasks.filter((task) => task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
 ));
 
-// 兼容历史任务。混有真实释放异常时仍保留清理告警。
+// 兼容历史任务。列表通常只有末尾 12 条（首条 60 条），其中一条旧告警不能代表整个任务。
+function mayHaveEarlierWarnings(task: RacerTaskOut) {
+  const logs = task.logs ?? [];
+  return !task.completeLogs && (logs.length >= 12 || logs.some(entry => (entry.seq ?? 0) > logs.length));
+}
 function receiptNotice(task: RacerTaskOut): string {
   const warnings = task.logs?.filter(entry => entry.type === "release_unconfirmed") ?? [];
-  if (warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("代理连接中断"))) {
+  if (!mayHaveEarlierWarnings(task) && warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("代理连接中断"))) {
     return "代理中断，未确认是否开卡。请先同步账号并扫描游离卡，确认没有新增计费后再重试。";
   }
-  if (warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("等待分配回执时申请被取消"))) {
+  if (!mayHaveEarlierWarnings(task) && warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("等待分配回执时申请被取消"))) {
     return "部分申请取消时未收到回执。请扫描游离卡，核对是否有额外实例计费。";
   }
   return "云端尚未确认清理结果。再次申请前，请扫描游离卡并核对是否仍在计费。";
@@ -67,7 +71,7 @@ function receiptNotice(task: RacerTaskOut): string {
 function recheckTarget(task: RacerTaskOut): string {
   const warnings = task.logs?.filter(entry => entry.type === "release_unconfirmed") ?? [];
   const id = warnings[0]?.account_id;
-  return id && warnings.every(entry => entry.account_id === id)
+  return !mayHaveEarlierWarnings(task) && id && warnings.every(entry => entry.account_id === id)
     ? `/gpu-pool?account=${encodeURIComponent(id)}`
     : "/gpu-pool";
 }

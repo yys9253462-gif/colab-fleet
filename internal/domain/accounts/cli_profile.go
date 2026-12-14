@@ -145,17 +145,6 @@ func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 	}
 	defer s.cliVerification.Unlock()
 
-	cleanProfile := filepath.Clean(profile)
-	// 与 colab.CLIProfile 共用同一目录操作锁 .nexus-operation.lock，防止验证与并发抢卡/同步争抢 sessions.json 和密钥环。
-	opLease, acquired, leaseErr := colab.TryCLIEnvironmentLease(filepath.Join(cleanProfile, ".nexus-operation.lock"))
-	if leaseErr != nil {
-		return CLIProfileStatus{"unavailable", "无法锁定目标官方 CLI 环境目录，请检查目录权限。"}
-	}
-	if !acquired {
-		return CLIProfileStatus{"busy", "目标官方 CLI 环境目录正在被其他任务使用，请稍后重试。"}
-	}
-	// WhoAmI 会在子进程完整生命周期持有同一目录锁，先行尝试仅用于快速反馈占用。
-	opLease.Close()
 	sysProxy, proxyErr := s.resolveSystemDefaultProxy(ctx)
 	if proxyErr != nil {
 		return CLIProfileStatus{"unavailable", "系统默认出口代理配置异常，已拒绝直连谷歌。"}
@@ -173,10 +162,18 @@ func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 			}
 		}
 	}
-	cliProfile.SetDefaultProxy(sysProxy)
+	if e := cliProfile.SetDefaultProxy(sysProxy); e != nil {
+		return CLIProfileStatus{"unavailable", "默认代理配置无效，已停止验证。"}
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	_, err = cliProfile.WhoAmI(checkCtx)
+	_, err = cliProfile.TryWhoAmI(checkCtx)
+	if errors.Is(err, colab.ErrCLIProfileBusy) {
+		return CLIProfileStatus{"busy", "目标官方 CLI 环境正在使用，请稍后重试。"}
+	}
+	if errors.Is(err, colab.ErrCLILoginRequired) {
+		return CLIProfileStatus{"login_required", "请先完成官方 CLI 登录，再次验证。"}
+	}
 	if errors.Is(err, colab.ErrAuth) {
 		return CLIProfileStatus{"missing_scope", "当前授权缺少 Colab 或邮箱权限，请重新授权。"}
 	}

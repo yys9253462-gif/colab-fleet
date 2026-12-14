@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -283,12 +282,6 @@ func (b *colabRuntimeBridge) execNodeIO(ctx context.Context, nodeID, command str
 	}
 	if err != nil {
 		return "", err.Error(), 1, err
-	}
-	// 顺便从配方健康探针 JSON 输出提取显卡温度同步回算力池缓存（OPS-P1-01）。
-	if m := probeTempJSONRe.FindStringSubmatch(res.Stdout); len(m) == 2 {
-		if tc, pErr := strconv.ParseFloat(m[1], 64); pErr == nil {
-			b.emitNodeTemperature(nodeID, tc)
-		}
 	}
 	return res.Stdout, res.Stderr, res.ExitCode, nil
 }

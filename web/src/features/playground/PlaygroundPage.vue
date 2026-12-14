@@ -323,7 +323,7 @@ watch(
 );
 
 watch(
-  [onlineDeployments, activeTab, lockedLaunchModel],
+  [onlineDeployments, activeTab, lockedLaunchModel, customModelMode, depsQuery.isFetching, depsQuery.isSuccess],
   () => {
     // 首次拉取部署列表尚未就绪时保护刚直达锁定的模型，绝不误清空
     if (depsQuery.isLoading.value && onlineDeployments.value.length === 0) return;

@@ -27,7 +27,7 @@ func comparePageKey(a, b pageKey) int {
 
 // 标准行只取前 offset+limit 个索引键，其他时间只读取编号和时间，不加载页外详情。
 // 表名、字段和条件均由内部常量构造，用户值始终通过参数绑定。
-func precisePage(ctx context.Context, r ledgerReader, table, fields string, base []string, args []any, now time.Time, days, limit, offset int) (*sql.Rows, int, error) {
+func (s *Service) precisePage(ctx context.Context, r ledgerReader, table, fields string, base []string, args []any, now time.Time, days, limit, offset int) (*sql.Rows, int, error) {
 	prefix := math.MaxInt
 	if offset <= math.MaxInt-limit {
 		prefix = offset + limit
@@ -78,7 +78,7 @@ func precisePage(ctx context.Context, r ledgerReader, table, fields string, base
 		}
 		return rows.Err()
 	}
-	if err := read(canonical+" ORDER BY "+utcTimelineOrderSQL+" LIMIT ?", append(standardArgs, prefix), true); err != nil {
+	if err := read(canonical+" ORDER BY "+s.timelineOrderSQL()+" LIMIT ?", append(standardArgs, prefix), true); err != nil {
 		return nil, 0, err
 	}
 	if err := read(where+"NOT "+utcTimelineIsCanonicalSQL, args, false); err != nil {

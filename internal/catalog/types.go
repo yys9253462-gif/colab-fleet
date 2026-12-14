@@ -78,6 +78,8 @@ type WorkflowSpec struct {
 	Resolution     string   `json:"resolution,omitempty"`
 	PipelineKind    string   `json:"pipeline_kind,omitempty"`
 	GatewayProtocol string   `json:"gateway_protocol,omitempty"`
+	ToolCallParser  string   `json:"tool_call_parser,omitempty"`
+	ReasoningParser string   `json:"reasoning_parser,omitempty"`
 	Packages        []string `json:"packages,omitempty"`
 	IgnorePatterns []string `json:"ignore_patterns,omitempty"`
 	StartCommand   string   `json:"start_command,omitempty"`
@@ -124,6 +126,12 @@ func (w WorkflowSpec) ToMap() map[string]any {
 	}
 	if w.GatewayProtocol != "" {
 		m["gateway_protocol"] = w.GatewayProtocol
+	}
+	if w.ToolCallParser != "" {
+		m["tool_call_parser"] = w.ToolCallParser
+	}
+	if w.ReasoningParser != "" {
+		m["reasoning_parser"] = w.ReasoningParser
 	}
 	if len(w.Packages) > 0 {
 		m["packages"] = append([]string(nil), w.Packages...)

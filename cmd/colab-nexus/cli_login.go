@@ -154,7 +154,9 @@ func runCLILogin(args []string) (result error) {
 		return err
 	}
 	if sysProxy != "" {
-		cli.SetDefaultProxy(sysProxy)
+		if e := cli.SetDefaultProxy(sysProxy); e != nil {
+			return e
+		}
 	}
 	if err := cli.InteractiveWhoAmI(ctx, os.Stdin, os.Stdout, os.Stderr); err != nil {
 		return err

@@ -377,55 +377,56 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	nowISO := core.UTCNowISO()
 	var revokedSessions int64
 
-	// 单机提交和登记之间不能让外部恢复探测读取到一半的新状态。
-	if !s.shared() {
-		s.revisionMu.Lock()
-	}
-	// 严格保持全局统一锁序：admin_auth -> admin_sessions -> control_stream_tickets（与 RecoverAdminPassword 对齐防 AB-BA 死锁）。
-	err = db.RunWithRetry(ctx, 5, func() error {
-		revokedSessions = 0
-		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
-		if txErr != nil {
-			return txErr
+	// 仅在提交和修订登记期间互斥。包括驱动异常在内的所有退出路径都释放锁。
+	err = func() error {
+		if !s.shared() {
+			s.revisionMu.Lock()
+			defer s.revisionMu.Unlock()
 		}
-		defer tx.Rollback()
+		// 严格保持全局统一锁序：admin_auth -> admin_sessions -> control_stream_tickets（与 RecoverAdminPassword 对齐防 AB-BA 死锁）。
+		commitErr := db.RunWithRetry(ctx, 5, func() error {
+			revokedSessions = 0
+			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+			if txErr != nil {
+				return txErr
+			}
+			defer tx.Rollback()
 
-		result, execErr := tx.ExecContext(
-			ctx,
-			`UPDATE admin_auth SET password_hash = ?, password_salt = ?, using_default_password = 0, updated_at = ?
+			result, execErr := tx.ExecContext(
+				ctx,
+				`UPDATE admin_auth SET password_hash = ?, password_salt = ?, using_default_password = 0, updated_at = ?
 			 WHERE id = 1 AND password_hash = ? AND password_salt = ?`,
-			nextHash, nextSalt, nowISO, storedHash, storedSalt,
-		)
-		if execErr != nil {
-			return execErr
-		}
-		n, execErr := result.RowsAffected()
-		if execErr != nil {
-			return execErr
-		}
-		if n == 0 {
-			return ErrInvalidCredentials
-		}
-		if keepHash != "" {
-			revRes, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND token_hash <> ?`, nowISO, keepHash)
+				nextHash, nextSalt, nowISO, storedHash, storedSalt,
+			)
 			if execErr != nil {
 				return execErr
 			}
-			revokedSessions, _ = revRes.RowsAffected()
-		}
-		if s.shared() {
-			if _, execErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets`); execErr != nil {
+			n, execErr := result.RowsAffected()
+			if execErr != nil {
 				return execErr
 			}
-		}
-		return tx.Commit()
-	})
-	if !s.shared() {
-		if err == nil {
+			if n == 0 {
+				return ErrInvalidCredentials
+			}
+			if keepHash != "" {
+				revRes, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND token_hash <> ?`, nowISO, keepHash)
+				if execErr != nil {
+					return execErr
+				}
+				revokedSessions, _ = revRes.RowsAffected()
+			}
+			if s.shared() {
+				if _, execErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets`); execErr != nil {
+					return execErr
+				}
+			}
+			return tx.Commit()
+		})
+		if commitErr == nil {
 			s.recordLocalAdminRevision(nextHash, nowISO)
 		}
-		s.revisionMu.Unlock()
-	}
+		return commitErr
+	}()
 	if err != nil {
 		if !errors.Is(err, ErrInvalidCredentials) {
 			s.releaseLoginReservationCtx(ctx, source)

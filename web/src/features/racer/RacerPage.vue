@@ -480,7 +480,12 @@ const taskListWithHistory = computed(() => {
   const full = taskLogsQuery.data.value?.logs;
   if (!full || !historyKey.value) return tasks.value;
   return tasks.value.map(task => task.id === historyKey.value
-    ? { ...task, logs: [...full.filter(entry => entry.task_id === task.id), ...(task.logs ?? [])] } : task);
+    ? {
+        ...task,
+        completeLogs: !isActiveRacerTask(task) && full.length > 0 && full.length < 500 &&
+          full.every(entry => entry.task_id === task.id && (entry.seq ?? 0) <= full.length),
+        logs: [...full.filter(entry => entry.task_id === task.id), ...(task.logs ?? [])]
+      } : task);
 });
 // 高频计数更新不重建历史日志，避免终端每次都排序、去重和滚动。
 const taskRows = computed(() => taskListWithHistory.value.map(task => {

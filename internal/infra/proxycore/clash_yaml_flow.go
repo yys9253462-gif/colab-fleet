@@ -415,12 +415,33 @@ func isBalancedFlow(s string) bool {
 	return b.scan(s, 0)
 }
 
+// 整份订阅共用扫描额度，回退和嵌套解析不返还，避免同一批行被反复拼接。
+// 允许常规回看及相邻标量的少量试探。单块上限仍独立生效。
+type flowCollector struct {
+	lines, bytes int
+	exhausted    bool
+}
+
+func newFlowCollector(lines, bytes int) *flowCollector {
+	return &flowCollector{lines: 3 * lines, bytes: 3 * bytes}
+}
+
+func (c *flowCollector) spend(n int) bool {
+	if c.exhausted || c.lines <= 0 || n > c.bytes {
+		c.exhausted = true
+		return false
+	}
+	c.lines--
+	c.bytes -= n
+	return true
+}
+
 // 单块最大体积沿用订阅上限；只扫描追加部分，跨行保留引号、括号和转义状态。
-func collectFlow(first string, lines []yamlLine, next int, accept func(yamlLine) bool) (string, int, bool) {
+func (c *flowCollector) collectFlow(first string, lines []yamlLine, next int, accept func(yamlLine) bool) (string, int, bool) {
 	const maxBytes = 4 << 20
 	const maxLines = 65536
 	var b flowBalance
-	if len(first) > maxBytes {
+	if !c.spend(len(first)) || len(first) > maxBytes {
 		return "", next, false
 	}
 	if b.scan(first, 0) {
@@ -430,6 +451,9 @@ func collectFlow(first string, lines []yamlLine, next int, accept func(yamlLine)
 	text.WriteString(first)
 	for start := next; next < len(lines); next++ {
 		l := lines[next]
+		if !c.spend(len(l.text)) {
+			return "", len(lines), false
+		}
 		if accept != nil && !accept(l) {
 			break
 		}

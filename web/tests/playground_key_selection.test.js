@@ -88,3 +88,16 @@ test("P1-58 吊销后部署缓存及手动槽均不得再选中旧密钥", () =>
   f.invalidateKey({id:"b",raw_key:"chat-only"});
   assert.equal(f.apiKeyInput.value,"fresh");
 });
+
+test("34-P1-1 无明文的历史前后缀同时清理手动槽与一次性草稿",()=>{
+  const f=fixture();
+  const value="fixture-prefixLONG-MIDDLEtail";
+  f.all.value=[];
+  f.receiveDeploymentKey("voice","example/speech",value);
+  f.apiKeyInput.value=value;
+  f.invalidateKey({id:"a",key_prefix:"fixture-prefix...else"});
+  assert.equal(f.saved.get(keySlot),value);
+  f.invalidateKey({id:"a",key_prefix:"fixture-prefix...tail"});
+  assert.equal(f.saved.has(keySlot),false);
+  assert.equal(f.apiKeyInput.value,"");
+});

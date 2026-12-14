@@ -2,8 +2,10 @@ package workbench_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,7 +20,8 @@ import (
 func TestWorkbenchTextReadRejectsNonUTF8AndPreservesUTF8(t *testing.T) {
 	var data []byte
 	executor := workbench.NodeExecutorFunc(func(context.Context, workbench.NodeTarget, string, string, time.Duration) (workbench.ExecOutput, error) {
-		return workbench.ExecOutput{Stdout: base64.StdEncoding.EncodeToString(data) + "\n"}, nil
+		raw, _ := json.Marshal(map[string]string{"b64": base64.StdEncoding.EncodeToString(data), "etag": fmt.Sprintf("%x", sha256.Sum256(data))})
+		return workbench.ExecOutput{Stdout: string(raw)}, nil
 	})
 	_, _, _, router, token := setupWorkbenchTest(t, core.ModeLive, executor)
 	for _, tc := range []struct {

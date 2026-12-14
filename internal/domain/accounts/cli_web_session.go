@@ -190,10 +190,10 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 
 	ttl := expiresTime.Sub(now)
 	if ttl < 60*time.Second {
-		if _, err := s.store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status='pending' AND login_revision=? AND expires_at=?`, id, record.revision, record.expires); err != nil {
+		_, _ = s.CancelCLIWebLogin(ctx, id)
+		if err := s.expireShortCLIEnvironment(ctx, record.alias); err != nil {
 			return out, err
 		}
-		_, _ = s.CancelCLIWebLogin(ctx, id)
 		_ = s.cleanupCLIEnvironments(ctx)
 		return out, fmt.Errorf("%w：CLI 登录环境剩余有效期不足 60 秒，请重新创建登录环境", ErrConflict)
 	}
@@ -221,7 +221,9 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 		}
 		return out, proxyErr
 	}
-	profile.SetDefaultProxy(sysProxy)
+	if e := profile.SetDefaultProxy(sysProxy); e != nil {
+		return out, errors.Join(e, finish())
+	}
 
 	session, err := profile.StartWebLogin(ctx, ttl)
 	if err != nil {

@@ -108,7 +108,8 @@ const editorTextareaRef = ref<HTMLTextAreaElement | null>(null);
 // 文件读写编辑弹窗 + 双视图阅读/编辑 + 脏态保护
 const editorOpen = ref(false);
 const editorVersion = ref<FileVersion | null>(null);
-const conflict = ref<FileVersion | null>(null);
+const conflict = ref<RemoteFileContentRes | null>(null);
+const readingConflict = ref<number>();
 const editorIsNew = ref(false);
 const editorMode = ref<"preview" | "edit">("preview");
 const editorPath = ref("");
@@ -117,6 +118,7 @@ const editorContent = ref("");
 const editorOrigContent = ref("");
 const editorLoading = ref(false);
 const editorSession = ref(0);
+const conflictLoading = computed(() => readingConflict.value === editorSession.value);
 const savingSession = ref<number>();
 const editorSaving = computed(() => savingSession.value === editorSession.value);
 const discardConfirmOpen = ref(false);
@@ -285,6 +287,7 @@ function submitPathJump(): void {
 }
 
 function applyNewFilePreset(fileName: string): void {
+  if (conflictLoading.value) return;
   editorPath.value = joinRelPath(currentPath.value, fileName);
 }
 
@@ -302,7 +305,18 @@ function joinRelPath(base: string, child: string): string {
   return cleanBase ? `${cleanBase}/${cleanChild}` : cleanChild;
 }
 
+// 与 sanitizeRemoteRelPath 对齐。上级目录必须显式拒绝，不可先折叠掉再提交。
+function editorFilePath(raw: string): string {
+  const path = raw.replace(/\\/g, "/").trim();
+  const parts = path.split("/").filter(part => part && part !== ".");
+  if (!parts.length || /[\0\r\n]/.test(path) || parts.includes("..") || parts[0].startsWith("..")) {
+    throw new Error("请输入有效的工作区文件路径，不可使用上级目录或控制字符");
+  }
+  return parts.join("/");
+}
+
 async function readTextFile(nodeId: string, path: string): Promise<RemoteFileContentRes> {
+  path = editorFilePath(path);
   const res = await apiFetch<RemoteFileContentRes>(
     `/api/workbench/${encodeURIComponent(nodeId)}/files/content?path=${encodeURIComponent(path)}`
   );
@@ -472,8 +486,19 @@ function confirmDiscardChanges(): void {
 }
 
 async function saveFileContent(confirmed?: FileVersion): Promise<void> {
-  const target = editorPath.value.trim();
-  if (!props.canAccess || !editorOpen.value || !target || editorSaving.value || editorLoading.value) return;
+  if (!editorOpen.value || editorSaving.value || editorLoading.value) return;
+  if (!props.canAccess) {
+    ui.notify("info", "节点已离线，已保留草稿，请恢复连接后再保存");
+    return;
+  }
+  let target: string;
+  try {
+    target = editorFilePath(editorPath.value);
+  } catch (err) {
+    ui.notify("error", "文件路径无效", err instanceof Error ? err.message : undefined);
+    return;
+  }
+  editorPath.value = target;
   const session = editorSession.value;
   const nodeId = props.nodeId;
   const content = editorContent.value;
@@ -501,8 +526,9 @@ async function saveFileContent(confirmed?: FileVersion): Promise<void> {
       }
     );
     if (session !== editorSession.value || nodeId !== props.nodeId) return;
-    editorVersion.value = { path: target, etag: res.etag, modified_at: res.modified_at };
-    editorOrigPath.value = target;
+    if (!res.ok || res.path !== target) throw new Error("保存回执与目标文件不符，请核对远端内容");
+    editorVersion.value = { path: res.path, etag: res.etag, modified_at: res.modified_at };
+    editorOrigPath.value = res.path;
     editorOrigContent.value = content;
     const changedSinceSave = editorDirty.value;
     ui.notify("success", res.message || `已保存远端文件「${target}」`, changedSinceSave ? "后续更改尚未保存" : undefined);
@@ -510,17 +536,34 @@ async function saveFileContent(confirmed?: FileVersion): Promise<void> {
     void loadDir(currentPath.value);
   } catch (err) {
     if (session === editorSession.value && nodeId === props.nodeId) {
+      if (err instanceof Error && err.name === "AbortError") return;
       if (err instanceof Error && "status" in err && err.status === 409) {
-        // 仅覆盖重新读取过并经用户确认的版本，确认期间的再次写入仍触发冲突。
+        if (target !== editorPath.value.trim()) {
+          ui.notify("info", "先前路径发生版本冲突，当前路径和草稿已保留，请重新保存");
+          return;
+        }
+        // 首次保存仍允许继续改名。发生冲突后才锁定正在回读的路径。
+        readingConflict.value = session;
         try {
-          const { etag, modified_at } = await readTextFile(nodeId, target);
-          if (session !== editorSession.value || nodeId !== props.nodeId || target !== editorPath.value.trim()) return;
-          if (etag || modified_at) {
-            conflict.value = { path: target, etag, modified_at };
-            return;
+          const latest = await readTextFile(nodeId, target);
+          if (session !== editorSession.value || nodeId !== props.nodeId) return;
+          if (!latest.etag && !latest.modified_at) throw new Error("远端文件缺少可确认的版本");
+          conflict.value = latest;
+        } catch (readError) {
+          if (session !== editorSession.value || nodeId !== props.nodeId) return;
+          if (readError instanceof Error && readError.name === "AbortError") return;
+          if (readError instanceof Error && "status" in readError &&
+              (readError.status === 404 || /文件不存在|FILE_NOT_FOUND|FileNotFoundError|No such file or directory/i.test(readError.message))) {
+            editorVersion.value = null;
+            editorIsNew.value = true;
+            editorMode.value = "edit";
+            ui.notify("info", "远端文件已不存在，草稿已保留", "可更改路径或重新保存，仅在目标不存在时创建。");
+          } else {
+            ui.notify("error", "版本冲突，暂时无法读取新版，请保留草稿后重试");
           }
-        } catch { /* 文件可能已被移除，保留本地修改。 */ }
-        if (session === editorSession.value) ui.notify("error", "远端文件已更改或删除，请保留草稿后重新打开核对");
+        } finally {
+          if (readingConflict.value === session) readingConflict.value = undefined;
+        }
         return;
       }
       ui.notify("error", "保存远端文件失败", err instanceof Error ? err.message : undefined);
@@ -530,10 +573,25 @@ async function saveFileContent(confirmed?: FileVersion): Promise<void> {
   }
 }
 
-function confirmOverwrite() {
-  const version = conflict.value;
+function readLatest() {
+  const latest = conflict.value;
+  if (!latest) return;
+  editorPath.value = editorOrigPath.value = latest.path;
+  editorContent.value = editorOrigContent.value = latest.content;
+  editorIsNew.value = false;
+  editorVersion.value = { path: latest.path, etag: latest.etag, modified_at: latest.modified_at };
   conflict.value = null;
-  if (version) void saveFileContent(version);
+}
+
+async function confirmOverwrite() {
+  const version = conflict.value;
+  if (!version) return;
+  if (!props.canAccess) {
+    ui.notify("info", "节点已离线，请恢复连接后再确认覆盖");
+    return;
+  }
+  conflict.value = null;
+  await saveFileContent(version);
 }
 
 async function createDirectory(): Promise<void> {
@@ -944,7 +1002,7 @@ async function confirmDelete(): Promise<void> {
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label v-if="editorIsNew" class="flex-1 space-y-1">
               <span class="text-nexus-muted">相对工作目录路径（支持直接保存空文件）</span>
-              <input ref="editorPathInputRef" v-model="editorPath" type="text" class="nexus-input font-mono" placeholder="例如：check.py" />
+              <input ref="editorPathInputRef" v-model="editorPath" :disabled="conflictLoading" type="text" class="nexus-input font-mono" placeholder="例如：check.py" />
             </label>
             <span
               v-if="editorDirty"
@@ -958,6 +1016,7 @@ async function confirmDelete(): Promise<void> {
             <button
               v-for="preset in NEW_FILE_PRESETS"
               :key="preset.name"
+              :disabled="conflictLoading"
               type="button"
               class="rounded-md border border-nexus-border bg-nexus-elevated px-2 py-0.5 text-[10px] text-nexus-text hover:border-sky-500/40"
               @click="applyNewFilePreset(preset.name)"
@@ -1020,15 +1079,22 @@ async function confirmDelete(): Promise<void> {
       </template>
     </ModalDialog>
 
-    <ConfirmActionModal
+    <ModalDialog
       :open="Boolean(conflict)"
       title="远端已有同名文件或版本已变更"
-      :description="`文件「${conflict?.path}」已有其他内容。覆盖会丢失远端修改，取消可保留当前草稿。`"
-      tone="danger"
-      confirm-label="确认覆盖当前版本"
+      size="sm"
       @update:open="(v) => { if (!v) conflict = null; }"
-      @confirm="confirmOverwrite"
-    />
+    >
+      <p class="break-all text-sm">文件「{{ conflict?.path }}」已有其他内容。覆盖会替换远端版本，重读新版会放弃本地草稿。</p>
+      <p v-if="!canAccess" class="mt-2 text-xs text-amber-600" role="status">节点已离线，恢复连接后才能覆盖。</p>
+      <template #footer>
+        <div class="flex flex-wrap justify-end gap-2">
+          <button type="button" class="nexus-btn-secondary" @click="conflict = null">取消并保留草稿</button>
+          <button type="button" class="nexus-btn-secondary" @click="readLatest">重读新版</button>
+          <button type="button" class="nexus-btn-danger" :disabled="!canAccess" @click="confirmOverwrite">确认覆盖当前版本</button>
+        </div>
+      </template>
+    </ModalDialog>
 
     <ConfirmActionModal
       :open="discardConfirmOpen"

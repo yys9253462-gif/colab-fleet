@@ -28,6 +28,22 @@ class TrainingCancelReceipt(unittest.TestCase):
         self.receipts = []
         scope["emit"] = self.receipts.append
 
+    def test_legacy_prep_observation(self):
+        proc = self.job / "proc"
+        entry = proc / "101"
+        entry.mkdir(parents=True)
+        cmd = entry / "cmdline"
+        cmd.write_bytes(b"python\0voice_train.py\0prep\0"+os.fsencode(self.job)+b"\0")
+        check = scope["legacy_prep_idle"]
+        self.assertFalse(check(self.job, proc))
+        cmd.write_bytes(b"unrelated\0")
+        self.assertTrue(check(self.job, proc))
+        marker = self.job / ".prep-legacy.json"
+        marker.write_text("{}")
+        with patch.dict(scope, {"stop_members": lambda ticket: {"102":1}}):
+            self.assertFalse(check(self.job, proc))
+        self.assertTrue(marker.exists())
+
     def status(self):
         scope["cmd_status"](self.job, {})
         return self.receipts[-1]["state"]

@@ -2315,9 +2315,9 @@ StartLimitBurst=5
 [Service]
 Type=oneshot
 ExecStart=$menu_cmd --process-panel-update
-ExecStopPost=$menu_cmd --finish-panel-update
-# 结果已写回再限速。避免短时多次拒绝耗尽 10 秒内 5 次启动额度，令 path 监听永久失败。
-ExecStopPost=/bin/sleep 2
+ExecStopPost=-$menu_cmd --finish-panel-update
+# 收尾记录失败仍需限速。每次至少间隔 3 秒，为 10 秒内 5 次启动限制留出余量。
+ExecStopPost=-/bin/sleep 3
 TimeoutStartSec=30min
 UMask=0077
 PrivateTmp=true

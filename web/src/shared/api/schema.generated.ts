@@ -3216,8 +3216,8 @@ export interface components {
             recent_logs: string[] | null;
             stage: string;
             stage_label: string;
-            /** @description 当前阶段启动进度，就绪、失败或无可识别阶段时省略 */
-            startup_progress?: components["schemas"]["DeploymentStartupProgress"];
+            /** @description 当前阶段启动进度。无可用进度时返回 null，避免旧日志被误作当前状态 */
+            startup_progress?: components["schemas"]["DeploymentStartupProgress"] | null;
             /** Format: double */
             vram_percent?: number;
             /** Format: double */

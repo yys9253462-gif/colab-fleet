@@ -26,6 +26,12 @@ type CLIProfile struct {
 	defaultProxyErr error
 }
 
+func (p *CLIProfile) defaultProxyConfig() (string, error) {
+	p.proxyMu.RLock()
+	defer p.proxyMu.RUnlock()
+	return p.defaultProxy, p.defaultProxyErr
+}
+
 func (p *CLIProfile) currentDefaultProxy() string {
 	p.proxyMu.RLock()
 	defer p.proxyMu.RUnlock()
@@ -35,7 +41,7 @@ func (p *CLIProfile) currentDefaultProxy() string {
 func (p *CLIProfile) UsesWebADC() bool { return p.webADC != "" }
 
 // SetDefaultProxy 配置原生命令行默认出口代理（当未传入单次多区域代理桥时生效）。
-// 复用 sanitizeCLIProxyURL 严格校验协议、主机名非空与云元数据黑名单；空串清空配置，非法值忽略以保持既有合法配置。
+// 复用 sanitizeCLIProxyURL 严格校验协议、主机名非空与云元数据黑名单；空串清空配置，非法值保留旧记录供诊断，阻止新建与复用默认隧道。
 func (p *CLIProfile) SetDefaultProxy(proxyURL string) error {
 	if p == nil {
 		return errors.New("未初始化命令行环境")

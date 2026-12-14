@@ -9,6 +9,36 @@ import (
 	"time"
 )
 
+type cliShutdownKey struct{}
+
+// WithCLIAllocationShutdown 保留服务停机信号。首胜只取消新申请，不应同时取消其余申请的核对。
+func WithCLIAllocationShutdown(ctx, shutdown context.Context) context.Context {
+	if shutdown == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, cliShutdownKey{}, shutdown)
+}
+
+// 文件锁等待与远端清单分开计时。一次复核最多七次只读命令、两次间隔及两次换路。
+const (
+	cliReadWindow    = 15 * time.Second
+	cliRecheckBudget = 9*cliReadWindow + 8*time.Second
+)
+
+func cliLifetime(ctx context.Context) context.Context {
+	if shutdown, ok := ctx.Value(cliShutdownKey{}).(context.Context); ok {
+		return shutdown
+	}
+	return context.WithoutCancel(ctx)
+}
+
+// 显式直连出口不继承账号默认代理，也不更改其他协程正在复用的 profile。
+func (p *CLIProfile) directRunner() *CLIProfile {
+	r := &CLIProfile{bin: p.bin, home: p.home, directOnly: true}
+	r.initialIdentity.Store(p.initialIdentity.Load())
+	return r
+}
+
 // 同一账号内重叠的 new 共享一次预检和账号锁。官方 0.8.1 的 StateStore.add
 // 已在文件写锁下合并各自的别名；sessions 则会剪除暂未出现在云端的别名，
 // 因而普通巡检、停止及清单复核必须等正在写入的 new 完成。
@@ -18,15 +48,22 @@ type cliAllocationGroup struct {
 	err                        error
 	priorNames, priorEndpoints map[string]bool
 
-	active   int
-	reserved map[string]bool
-	claimed  map[string]string // 端点对应本批已确认的会话别名
+	active        int
+	sealed        bool
+	leader        context.Context
+	stopPreflight context.CancelFunc
+	reserved      map[string]bool
+	claimed       map[string]string // 端点对应本批已确认的会话别名
 
 	drained          chan struct{}
 	released         chan struct{}
 	unattributed     bool
 	pending          []string
-	rejected         int
+	outstanding      map[string]bool // 仅记录实际进入 new 且未获确切成功或拒绝回执的申请
+	retryBlocked     bool
+	proxyLost        bool
+	healthy          []cliReadRoute
+	pendingRoutes    []cliReadRoute
 	cancelledPending int
 	verifiedNoExtra  bool
 	once             sync.Once
@@ -40,14 +77,35 @@ var cliAllocations = struct {
 }{byHome: make(map[string]*cliAllocationGroup)}
 
 func (p *CLIProfile) joinAllocations(ctx context.Context, name string, dial DialContextFunc) (*cliAllocationGroup, func(), error) {
-	cliAllocations.Lock()
-	g := cliAllocations.byHome[p.home]
+	var g *cliAllocationGroup
+	for {
+		cliAllocations.Lock()
+		g = cliAllocations.byHome[p.home]
+		if g == nil || !g.sealed {
+			break
+		}
+		cliAllocations.Unlock()
+		// 封批后的新出口先等结论，不能在前批出具待核对或冷却结论时抢先再次开卡。
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-cliLifetime(ctx).Done():
+			return nil, nil, context.Canceled
+		case <-g.released:
+			if g.retryBlocked {
+				return nil, nil, context.Canceled
+			}
+		}
+	}
 	first := g == nil
+	var preflightCtx context.Context
 	if first {
 		g = &cliAllocationGroup{
 			ready: make(chan struct{}), drained: make(chan struct{}), released: make(chan struct{}),
-			reserved: map[string]bool{}, claimed: map[string]string{},
+			reserved: map[string]bool{}, outstanding: map[string]bool{}, claimed: map[string]string{},
 		}
+		g.leader = ctx
+		preflightCtx, g.stopPreflight = context.WithCancel(cliLifetime(ctx))
 		cliAllocations.byHome[p.home] = g
 	}
 	if g.reserved[name] {
@@ -61,26 +119,47 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string, dial Dial
 	leave := sync.OnceFunc(func() {
 		cliAllocations.Lock()
 		defer cliAllocations.Unlock()
-		// 第一条请求结束后封闭本批，后续任务另取快照，避免持续加入导致永不放锁。
-		if cliAllocations.byHome[p.home] == g {
-			delete(cliAllocations.byHome, p.home)
-		}
+		g.sealed = true
 		g.active--
+		if g.active == 1 && g.leader.Err() != nil {
+			g.stopPreflight()
+		}
 		if g.active == 0 {
 			close(g.drained)
-			if g.unlock != nil && len(g.pending) == 0 {
-				g.unlock()
-				close(g.released)
+			if len(g.pending) == 0 {
+				if len(g.claimed) > 0 || len(g.outstanding) > 0 {
+					g.retryBlocked = true
+				}
+				g.releaseLocked(p.home)
 			}
 		}
 	})
 	if first {
 		// 快照由整批共用，不能把首个出口的取消传给同组其他出口。
-		preflight, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
-		g.unlock, g.err = p.lock(preflight)
+		defer g.stopPreflight()
+		detach := context.AfterFunc(ctx, func() {
+			cliAllocations.Lock()
+			defer cliAllocations.Unlock()
+			if g.active == 1 {
+				g.sealed = true
+				g.stopPreflight()
+			}
+		})
+		defer detach()
+		wait, stopWaiting := context.WithTimeout(preflightCtx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second+cliRecheckBudget)
+		g.unlock, g.err = p.lock(wait)
+		stopWaiting()
+		if errors.Is(g.err, context.DeadlineExceeded) {
+			g.err = errors.New("等待上一批 CLI 账号操作结束超时，尚未发起申请")
+		}
 		if g.err == nil {
-			g.err = g.snapshot(preflight, p, dial)
+			preflight, cancel := context.WithTimeout(preflightCtx, 20*time.Second)
+			runner := p
+			if dial == nil {
+				runner = p.directRunner()
+			}
+			g.err = g.snapshot(preflight, runner, dial)
+			cancel()
 		}
 		close(g.ready)
 	} else {
@@ -100,10 +179,21 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string, dial Dial
 		return nil, nil, g.err
 	}
 	if g.priorNames[name] {
+		cliAllocations.Lock()
+		g.retryBlocked = true
+		cliAllocations.Unlock()
 		leave()
 		return nil, nil, fmt.Errorf("%w；会话 %s 已存在", ErrRuntimeCleanupUnconfirmed, name)
 	}
 	return g, leave, nil
+}
+
+func (g *cliAllocationGroup) releaseLocked(home string) {
+	if g.unlock != nil {
+		g.unlock()
+	}
+	delete(cliAllocations.byHome, home)
+	close(g.released)
 }
 
 func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial DialContextFunc) error {
@@ -132,10 +222,11 @@ func (g *cliAllocationGroup) accept(name string, s CLIListedSession, cause error
 		return nil, unconfirmedCLIAllocation(name, cause, "实例归属冲突，不能将已有实例视为本次新卡")
 	}
 	g.claimed[s.Endpoint] = name
+	delete(g.outstanding, name)
 	return &s, nil
 }
 
-// AllocateConcurrentWithReceipt 只用于同一原生账号的多路申请。每路仅运行一次 new。
+// AllocateConcurrentWithReceipt 供同一原生账号的并发或单路区域申请共用。每路仅运行一次 new。
 // 取消使未发出的申请停止；已发出的命令保留原截止时间和 CLI 自身的执行上限。
 func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, accelerator string, highMem bool, dialFn DialContextFunc, receipt *AllocationReceipt) (*CLIListedSession, error) {
 	if err := ctx.Err(); err != nil {
@@ -157,12 +248,12 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	if dialFn != nil {
 		bridge, err = startCLIProxyBridge(dialFn)
 		if err != nil {
-			return nil, fmt.Errorf("%w：%s", ErrCLIProxyFailed, err.Error())
+			return nil, g.confirmNoAllocation(name, fmt.Errorf("%w：%s", ErrCLIProxyFailed, err.Error()), nil, leave, receipt)
 		}
 	} else {
-		runner = &CLIProfile{bin: p.bin, home: p.home, directOnly: true}
+		runner = p.directRunner()
 	}
-	attempt := context.WithoutCancel(ctx)
+	attempt := cliLifetime(ctx)
 	if deadline, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
 		attempt, cancel = context.WithDeadline(attempt, deadline)
@@ -183,6 +274,9 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 			stop()
 		}
 	})
+	cliAllocations.Lock()
+	g.outstanding[name] = true
+	cliAllocations.Unlock()
 	cause := runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
 	detach()
 	stop()
@@ -190,13 +284,8 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	if bridge != nil {
 		_ = bridge.Close()
 	}
-	if errors.Is(cause, ErrNoCapacity) {
-		cliAllocations.Lock()
-		g.rejected++
-		cliAllocations.Unlock()
-	}
 	if errors.Is(cause, errCLINotStarted) || cliAllocationRejected(cause) {
-		return nil, cause
+		return nil, g.confirmNoAllocation(name, cause, dialFn, leave, receipt)
 	}
 
 	// 本地同名回执已落盘时直接返回，不等待其他线路。恰逢官方 CLI 重写文件，
@@ -218,21 +307,36 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		if dialErr := bridge.LastDialError(); dialErr != nil && !errors.As(cause, &gateway) {
 			cause = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
 			if !bridge.forwardedUpstream.Load() {
-				return nil, cause
+				return nil, g.confirmNoAllocation(name, cause, nil, leave, receipt)
 			}
 		}
 	}
 	cliAllocations.Lock()
 	g.pending = append(g.pending, name)
+	g.pendingRoutes = append(g.pendingRoutes, cliReadRoute{name, dialFn})
+	if errors.Is(cause, ErrCLIProxyFailed) && dialFn != nil && ctx.Err() == nil {
+		g.proxyLost = true
+	}
 	if errors.Is(cause, context.Canceled) && ctx.Err() != nil {
 		g.cancelledPending++
 	}
 	cliAllocations.Unlock()
 	leave()
 	<-g.drained
-	g.once.Do(func() { g.reconcile(ctx, p, dialFn, errors.Is(cause, ErrCLIProxyFailed)) })
+	g.once.Do(func() { g.reconcile(ctx, p) })
+	if receipt != nil {
+		receipt.StopRetry = g.retryBlocked
+	}
 	if s, ok := g.recovered[name]; ok {
-		return g.accept(name, s, cause)
+		owned, err := g.accept(name, s, cause)
+		if err == nil && g.unattributed {
+			const warning = "云端新增无法归属的实例，请核对账号"
+			if receipt == nil {
+				return owned, unconfirmedCLIAllocation(name, cause, warning)
+			}
+			receipt.CleanupWarning = warning
+		}
+		return owned, err
 	}
 	if g.verifiedNoExtra {
 		if g.cancelledPending > 0 {
@@ -246,11 +350,44 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	return nil, unconfirmedCLIAllocation(name, cause, cliInventoryOutcome(g.checkErr))
 }
 
+// 借用出口的期限不能长于它的申请调用。即便已返回 503，也要等同批复核结束再让上层
+// 归还拨号器租约、改换卡型；限流、配额和鉴权失败本身仍须立即交给调度器处理。
+func (g *cliAllocationGroup) confirmNoAllocation(name string, cause error, dial DialContextFunc, leave func(), receipt *AllocationReceipt) error {
+	cliAllocations.Lock()
+	delete(g.outstanding, name)
+	stop := errors.Is(cause, ErrRateLimit) || errors.Is(cause, ErrTooManyAssignments) || errors.Is(cause, ErrAuth)
+	if stop {
+		g.retryBlocked = true
+	}
+	if dial != nil && errors.Is(cause, ErrNoCapacity) {
+		g.healthy = append(g.healthy, cliReadRoute{name, dial})
+	}
+	cliAllocations.Unlock()
+	leave()
+	if stop {
+		return cause
+	}
+	<-g.released
+	if receipt != nil {
+		receipt.StopRetry = g.retryBlocked
+	}
+	return cause
+}
+
 // 所有 new 均已退出，沿用本批的账号锁核对。不得在放锁后重新取锁，
 // 否则先完成的线路可能先执行 stop 或 sessions，剪掉暂未出现在云端的同批别名。
-func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile, dial DialContextFunc, proxyInterrupted bool) {
-	defer close(g.released)
-	defer g.unlock()
+func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
+	defer func() {
+		cliAllocations.Lock()
+		defer cliAllocations.Unlock()
+		g.releaseLocked(p.home)
+	}()
+	// 只有完整、相符的连续空闲读数才能恢复同轮热切。恢复出本次实例时也禁止抢先再申请。
+	defer func() {
+		if !g.verifiedNoExtra || g.cancelledPending > 0 {
+			g.retryBlocked = true
+		}
+	}()
 	g.recovered, g.checkErr = p.localSessionIndex()
 	if g.checkErr != nil {
 		return
@@ -259,29 +396,30 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile, dial 
 		if _, ok := g.recovered[name]; ok {
 			continue
 		}
-		check, done := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		check, done := context.WithTimeout(cliLifetime(ctx), cliRecheckBudget)
 		defer done()
-		rows, err := p.sessionsVia(check, dial)
+		reader := g.recheckReader(p)
+		rows, err := reader.sessions(check)
 		g.checkErr = err
 		if err != nil {
 			return
 		}
 		// 没有历史实例时，只允许两类情况解除告警。失败线路需有明确的无库存回执，
 		// 胜出后的取消则必须逐一匹配本批唯一的已知端点和会话名。
-		proxyLost := proxyInterrupted && dial != nil && ctx.Err() == nil && len(g.pending) == 1 && len(g.claimed) == 0
+		proxyLost := g.proxyLost && ctx.Err() == nil && len(g.pending) == 1 && len(g.claimed) == 0
 		cancelledPeers := g.cancelledPending == len(g.pending) && len(g.claimed) == 1
-		allAccounted := g.rejected+len(g.pending)+len(g.claimed) == len(g.reserved)
+		allAccounted := len(g.outstanding) == len(g.pending)
 		// 清单命令可能删除未出现在云端的别名，必须同时核对查询之前的本地快照。
 		if (proxyLost || cancelledPeers) && allAccounted &&
 			len(g.priorEndpoints) == 0 && len(g.priorNames) == 0 &&
 			onlyKnownLocal(g.recovered, g.claimed) && matchesKnownSessions(rows, g.claimed) {
-			rows, g.verifiedNoExtra, g.checkErr = p.checkNoExtraSessions(check, dial, rows, g.claimed)
+			rows, g.verifiedNoExtra, g.checkErr = reader.checkNoExtraSessions(check, rows, g.claimed)
 		}
 		if g.recovered == nil {
 			g.recovered = make(map[string]CLIListedSession)
 		}
 		for _, row := range rows {
-			if !g.reserved[row.Name] && !g.priorEndpoints[row.Endpoint] && g.claimed[row.Endpoint] == "" {
+			if !slices.Contains(g.pending, row.Name) && !g.priorEndpoints[row.Endpoint] && g.claimed[row.Endpoint] == "" {
 				g.unattributed = true
 			}
 			if _, hasLocal := g.recovered[row.Name]; !hasLocal && row.Name != "" {

@@ -22,7 +22,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_qwen4_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_unc_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_qwen4_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen4_unc_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "Q4_K_M", "IQ3_S", "IQ2_XXS", "Q5_K_M", "Q6_K", "Q8_0"]}
@@ -49,8 +49,10 @@ models:
       health_path: "/v1/models"
       quantization: "bf16"
       max_model_len: 131072
+      tool_call_parser: "qwen4"
+      reasoning_parser: "qwen4"
       packages: ["vllm"]
-      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} > /tmp/nexus_qwen4_unc_vllm_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_unc_vllm_{port}.log"
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 > /tmp/nexus_qwen4_unc_vllm_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_qwen4_unc_vllm_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "OpenUncensored/Qwen4-35B-A3B-Uncensored"}
       - {key: "quantization", label: "权重与缓存精度", type: "select", default: "bf16", options: ["bf16", "bf16_nvfp4_kv", "fp8", "bitsandbytes"]}
@@ -78,7 +80,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_qwen38_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen38_ablit_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_qwen38_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen38_ablit_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "IQ4_XS", "Q5_K", "Q6_K", "Q8_0"]}
@@ -106,7 +108,7 @@ models:
       quant_tag: "Q4_K_M"
       ctx_size: 8192
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_gemma4_heretic_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_heretic_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_gemma4_heretic_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_heretic_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "llmfan46/gemma-4-E4B-it-ultra-uncensored-heretic-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q5_K_M", "Q8_0"]}
@@ -135,7 +137,7 @@ models:
       ctx_size: 16384
       gpu_layers: 99
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl {gpu_layers} > /tmp/nexus_dsv4_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_dsv4_ablit_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl {gpu_layers} --jinja --reasoning-format auto > /tmp/nexus_dsv4_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_dsv4_ablit_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Thaurock-z/DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "Q5_K_M", "Q8_0"]}
@@ -164,7 +166,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_dsv4_9b_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_dsv4_9b_unc_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_dsv4_9b_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_dsv4_9b_unc_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0"]}
@@ -192,7 +194,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_inkling2_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_inkling2_unc_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_inkling2_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_inkling2_unc_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "AtomicChat/Inkling-2-Mini-Uncensored-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "IQ4_XS", options: ["IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_XXS", "Q5_K"]}
@@ -220,7 +222,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_gemma4_26b_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_26b_unc_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_gemma4_26b_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_26b_unc_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "Q3_K_M", "Q5_K_M", "Q6_K", "Q8_0"]}
@@ -247,8 +249,9 @@ models:
       health_path: "/v1/models"
       quantization: "bitsandbytes"
       max_model_len: 8192
+      tool_call_parser: "hermes"
       packages: ["vllm", "bitsandbytes"]
-      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} > /tmp/nexus_dolphin_venice_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_dolphin_venice_{port}.log"
+      start_command: "nohup python3 -m vllm.entrypoints.openai.api_server --model \"{model_id}\" --host 127.0.0.1 --port {port} --max-model-len {max_model_len} --enable-auto-tool-choice --tool-call-parser hermes > /tmp/nexus_dolphin_venice_{port}.log 2>&1 &\nsleep 3 && ps -ef | grep -v grep | grep vllm.entrypoints || tail -n 30 /tmp/nexus_dolphin_venice_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "dphn/Dolphin-Mistral-24B-Venice-Edition"}
       - {key: "quantization", label: "量化方式", type: "select", default: "bitsandbytes", options: ["bitsandbytes", "fp8", "bf16"]}
@@ -276,7 +279,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_qwen3_coder_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen3_coder_unc_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_qwen3_coder_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen3_coder_unc_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "llmfan46/Qwen3-Coder-Next-Uncensored-Heretic-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "Q3_K_M", "Q5_K_M", "Q6_K", "Q8_0"]}
@@ -304,7 +307,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_glm47_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_glm47_ablit_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_glm47_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_glm47_ablit_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "mradermacher/Huihui-GLM-4.7-Flash-abliterated-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "IQ4_XS", "Q3_K_M", "Q5_K_M", "Q6_K", "Q8_0"]}
@@ -332,7 +335,7 @@ models:
       quant_tag: "IQ4_XS"
       ctx_size: 16384
       packages: ["huggingface_hub"]
-      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 > /tmp/nexus_gpt_oss20b_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gpt_oss20b_ablit_{port}.log"
+      start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_gpt_oss20b_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gpt_oss20b_ablit_{port}.log"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "bartowski/huihui-ai_Huihui-gpt-oss-20b-BF16-abliterated-GGUF"}
       - {key: "quant_tag", label: "GGUF 量化档位", type: "select", default: "Q4_K_M", options: ["Q4_K_M", "Q4_K_S", "IQ4_XS", "Q3_K_M", "Q3_K_XL", "Q5_K_M", "Q6_K", "Q8_0"]}

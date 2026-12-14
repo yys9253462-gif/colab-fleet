@@ -51,13 +51,17 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		return currentDeploymentStatus(dep, port, nowTime, false), nil
 	}
 
-	probeEpoch := s.nodeEpoch(dep.NodeID)
-	ticket, ticketErr := s.issueGPUProbe(ctx, dep.NodeID)
-	activeBefore, snapshotErr := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
-	if ticketErr != nil {
-		snapshotErr = ticketErr
+	beginSample := func() (uint64, gpuProbeTicket, []string, error) {
+		epoch := s.nodeEpoch(dep.NodeID)
+		ticket, err := s.issueGPUProbe(ctx, dep.NodeID)
+		if err != nil {
+			return epoch, ticket, nil, err
+		}
+		active, err := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
+		return epoch, ticket, active, err
 	}
 	if dep.Mode == string(core.ModeSimulation) {
+		probeEpoch, ticket, activeBefore, snapshotErr := beginSample()
 		total := 24.0
 		used := 0.0
 		_ = s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(vram_total_gb, 0), COALESCE(vram_used_gb, 0) FROM pool_nodes WHERE id = ?`, dep.NodeID).Scan(&total, &used)
@@ -127,6 +131,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		}, nil
 	}
 
+	probeEpoch, ticket, activeBefore, snapshotErr := beginSample()
 	t0 := time.Now()
 	stdout, _, exitCode, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, probeScript, 20*time.Second)
 	latMS := int(time.Since(t0).Milliseconds())
@@ -185,9 +190,15 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			parsed.Logs = []string{evidence}
 		}
 	}
+	hasGPU := parsed.VRAMUsedGB != nil || parsed.VRAMTotalGB != nil || parsed.GPUUtilPercent != nil || parsed.GPUTemperatureC != nil
 	transitionedToFailed := false
 	if nextStatus != dep.Status {
-		readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence)
+		// 进程退出也使更早的显卡快照失效。如本次另有显卡读数，保留本票据供带条件的回写使用。
+		floor := ticket.seq
+		if hasGPU && snapshotErr == nil {
+			floor--
+		}
+		readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence, floor)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
 			return DeploymentLiveStatusResponse{}, err
 		}
@@ -212,15 +223,13 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	}
 	// 进度属于部署，显存和温度属于整张卡。拒绝迟到采样时也要清空响应，
 	// 否则浏览器仍会让这次旧读数覆盖已刷新的节点快照。
-	if parsed.VRAMUsedGB != nil || parsed.VRAMTotalGB != nil || parsed.GPUUtilPercent != nil || parsed.GPUTemperatureC != nil {
+	if hasGPU {
 		if snapshotErr != nil {
 			slog.Warn("获取部署集合失败，已跳过本次显卡遥测", "deployment_id", dep.ID)
 		}
 		if snapshotErr != nil || !s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, expectedActiveAfter, ticket, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent, parsed.GPUTemperatureC) {
 			parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.VRAMPercent = nil, nil, nil
 			parsed.GPUUtilPercent, parsed.GPUTemperatureC = nil, nil
-		} else if parsed.GPUTemperatureC != nil && s.OnNodeTelemetry != nil {
-			s.OnNodeTelemetry(dep.NodeID, parsed.GPUTemperatureC)
 		}
 	}
 	// 只有当前端口已确认部署模型身份，才向用户报告该模型的速度。
@@ -246,7 +255,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 
 // 只在应用状态跃迁时与节点部署操作互斥，远端探测全程不占用节点锁。
 // 同端口重配会暂时停掉旧进程，此时不能据探针回执关闭路由和专属密钥。
-func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now, evidence string) (string, error) {
+func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now, evidence string, floor int64) (string, error) {
 	ctx, release, err := s.lockNodeOperation(ctx, dep.Mode, dep.NodeID)
 	if err != nil {
 		return "", err
@@ -259,6 +268,11 @@ func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeployme
 			return err
 		}
 		defer tx.Rollback()
+		if nextStatus == "failed" && floor > 0 {
+			if _, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET gpu_sample_revision=? WHERE id=? AND mode=? AND gpu_sample_revision<? AND gpu_revision>=?", floor, dep.NodeID, dep.Mode, floor, floor); err != nil {
+				return err
+			}
+		}
 		stamp := nextStatus == "running" || nextStatus == "failed"
 		var logsJSON string
 		err = tx.QueryRowContext(ctx, `

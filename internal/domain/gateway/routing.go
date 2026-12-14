@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -322,7 +322,10 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 			}
 		}
 		if !keyAllowsModelName(allowed, t.ModelName) {
-			denied = true
+			// 未授权的异模态节点和无组织短名不能证明所请求的完整模型存在。
+			if actual == reqMod && (!strings.Contains(cleanModel, "/") || strings.Contains(t.ModelName, "/")) {
+				denied = true
+			}
 			continue
 		}
 		if actual == reqMod {
@@ -458,16 +461,8 @@ func (s *Service) resolveEndpoint(ctx context.Context, target RouteTarget) (stri
 		return "", fmt.Errorf("推理端点格式无效")
 	}
 	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
-	if addr, err := netip.ParseAddr(host); err == nil {
-		addr = addr.Unmap().WithZone("")
-		if addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
-			return "", fmt.Errorf("推理端点不允许使用保留地址")
-		}
-		host = addr.String()
-	}
-	switch host {
-	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data", "metadata.azure.internal", "metadata.tencentyun.com", "metadata.aliyun.com", "metadata.alibaba.com", "100.100.100.200", "192.0.0.192", "fd00:ec2::254":
-		return "", fmt.Errorf("推理端点不允许使用云元数据地址")
+	if colab.ValidateServiceHost(host) != nil {
+		return "", fmt.Errorf("推理端点不允许使用保留地址")
 	}
 	return base, nil
 }

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
@@ -113,7 +115,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
-			writeAnthropicError(w, upErr.StatusCode, upErr.Message)
+			writeAnthropicErrorWithCode(w, upErr.StatusCode, upErr.Message, upErr.ErrorCode)
 			return
 		}
 		s.RecordNodeFailure(r.Context(), target.NodeID, lastErr.Error())
@@ -165,22 +167,22 @@ func writeAnthropicErrorWithCode(w http.ResponseWriter, statusCode int, message,
 	writeJSON(w, statusCode, map[string]any{"type": "error", "error": errObj})
 }
 
-// translateAnthropicToOpenAI 将 Anthropic 请求体（含 system、tools、tool_choice、tool_use、tool_result）转为 OpenAI 协议。
+// translateAnthropicToOpenAI 将克劳德协议请求体（含 system、tools、tool_choice、tool_use、tool_result、thinking）转为开放接口对话协议。
 func translateAnthropicToOpenAI(in map[string]any, stream bool) map[string]any {
 	msgs := make([]any, 0)
 	if sysStr, ok := in["system"].(string); ok && strings.TrimSpace(sysStr) != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": sysStr})
 	} else if sysBlocks, ok := in["system"].([]any); ok {
-		var sb strings.Builder
+		parts := make([]string, 0, len(sysBlocks))
 		for _, b := range sysBlocks {
 			if bm, ok := b.(map[string]any); ok {
-				if t, ok := bm["text"].(string); ok {
-					sb.WriteString(t)
+				if t, ok := bm["text"].(string); ok && t != "" {
+					parts = append(parts, t)
 				}
 			}
 		}
-		if sb.Len() > 0 {
-			msgs = append(msgs, map[string]any{"role": "system", "content": sb.String()})
+		if len(parts) > 0 {
+			msgs = append(msgs, map[string]any{"role": "system", "content": strings.Join(parts, "\n\n")})
 		}
 	}
 
@@ -194,6 +196,7 @@ func translateAnthropicToOpenAI(in map[string]any, stream bool) map[string]any {
 			msgs = append(msgs, translateAnthropicMessage(role, mm["content"])...)
 		}
 	}
+	msgs = repairAnthropicOpenAIToolMessages(msgs)
 
 	out := map[string]any{
 		"model":    in["model"],
@@ -206,51 +209,278 @@ func translateAnthropicToOpenAI(in map[string]any, stream bool) map[string]any {
 	for _, k := range []string{"max_tokens", "temperature", "top_p", "top_k", "stop_sequences"} {
 		if v, exists := in[k]; exists && v != nil {
 			if k == "stop_sequences" {
+				if seq, ok := v.([]any); ok && len(seq) == 0 {
+					continue
+				}
 				out["stop"] = v
 			} else {
 				out[k] = v
 			}
 		}
 	}
+	var validToolNames map[string]struct{}
 	if rawTools, ok := in["tools"].([]any); ok && len(rawTools) > 0 {
-		oaiTools := make([]any, 0, len(rawTools))
-		for _, item := range rawTools {
-			tm, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			name, _ := tm["name"].(string)
-			if strings.TrimSpace(name) == "" {
-				continue
-			}
-			fn := map[string]any{"name": name}
-			if desc, ok := tm["description"].(string); ok && desc != "" {
-				fn["description"] = desc
-			}
-			if schema, ok := tm["input_schema"]; ok && schema != nil {
-				fn["parameters"] = schema
-			}
-			oaiTools = append(oaiTools, map[string]any{"type": "function", "function": fn})
-		}
+		oaiTools, names := translateAnthropicTools(rawTools)
 		if len(oaiTools) > 0 {
 			out["tools"] = oaiTools
+			validToolNames = names
 		}
 	}
-	if tc, ok := in["tool_choice"].(map[string]any); ok {
-		switch strings.ToLower(strings.TrimSpace(fmt.Sprint(tc["type"]))) {
-		case "auto":
-			out["tool_choice"] = "auto"
-		case "any":
-			out["tool_choice"] = "required"
-		case "none":
-			out["tool_choice"] = "none"
-		case "tool":
-			if tn, _ := tc["name"].(string); strings.TrimSpace(tn) != "" {
-				out["tool_choice"] = map[string]any{"type": "function", "function": map[string]any{"name": tn}}
+	// 仅在存在有效工具定义时下发 tool_choice 与 parallel_tool_calls，避免无工具时触发上游 400 拒绝。
+	if len(validToolNames) > 0 {
+		if tcVal, disableParallel := translateAnthropicToolChoice(in["tool_choice"], validToolNames); tcVal != nil || disableParallel {
+			if tcVal != nil {
+				out["tool_choice"] = tcVal
+			}
+			if disableParallel {
+				out["parallel_tool_calls"] = false
 			}
 		}
 	}
 	return out
+}
+
+func isAnthropicServerManagedTool(toolType string) bool {
+	for _, prefix := range []string{"web_search_", "web_fetch_", "code_execution_", "mcp_toolset"} {
+		if strings.HasPrefix(toolType, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func builtinAnthropicToolSpec(toolType string) (defaultName string, defaultSchema map[string]any, ok bool) {
+	switch {
+	case strings.HasPrefix(toolType, "bash_"):
+		return "bash", map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command": map[string]any{"type": "string", "description": "要执行的终端命令"},
+				"restart": map[string]any{"type": "boolean", "description": "是否重启终端会话"},
+			},
+		}, true
+	case strings.HasPrefix(toolType, "text_editor_"), strings.HasPrefix(toolType, "str_replace_"):
+		return "str_replace_editor", map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command":     map[string]any{"type": "string", "enum": []any{"view", "create", "str_replace", "insert", "undo_edit"}},
+				"path":        map[string]any{"type": "string"},
+				"file_text":   map[string]any{"type": "string"},
+				"old_str":     map[string]any{"type": "string"},
+				"new_str":     map[string]any{"type": "string"},
+				"insert_line": map[string]any{"type": "integer"},
+				"view_range":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+			},
+			"required": []any{"command", "path"},
+		}, true
+	case strings.HasPrefix(toolType, "computer_"):
+		return "computer", map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action": map[string]any{"type": "string"},
+			},
+			"required": []any{"action"},
+		}, true
+	default:
+		return "", nil, false
+	}
+}
+
+func normalizeAnthropicToolParametersSchema(raw any) map[string]any {
+	src, ok := raw.(map[string]any)
+	if !ok || src == nil {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	cloned := make(map[string]any, len(src)+2)
+	maps.Copy(cloned, src)
+	typ, _ := cloned["type"].(string)
+	typ = strings.TrimSpace(typ)
+	if typ == "" {
+		typ = "object"
+		cloned["type"] = typ
+	}
+	if strings.EqualFold(typ, "object") {
+		if props, ok := cloned["properties"].(map[string]any); !ok || props == nil {
+			cloned["properties"] = map[string]any{}
+		}
+	}
+	return cloned
+}
+
+func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}) {
+	oaiTools := make([]any, 0, len(rawTools))
+	validNames := make(map[string]struct{}, len(rawTools))
+	for _, item := range rawTools {
+		tm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		toolType := strings.ToLower(strings.TrimSpace(anthropicStringField(tm, "type")))
+		name := strings.TrimSpace(anthropicStringField(tm, "name"))
+		schema, hasSchema := tm["input_schema"]
+		if isAnthropicServerManagedTool(toolType) && (!hasSchema || schema == nil) {
+			// 纯服务端托管工具（如网页检索）无本地执行器且无参数模式，跳过以免误导开源模型空调。
+			continue
+		}
+		if defName, defSchema, isBuiltin := builtinAnthropicToolSpec(toolType); isBuiltin {
+			if name == "" {
+				name = defName
+			}
+			if !hasSchema || schema == nil {
+				schema = defSchema
+			}
+		}
+		if name == "" {
+			continue
+		}
+		desc, _ := tm["description"].(string)
+		fn := map[string]any{
+			"name":        name,
+			"description": desc,
+			"parameters":  normalizeAnthropicToolParametersSchema(schema),
+		}
+		oaiTools = append(oaiTools, map[string]any{"type": "function", "function": fn})
+		validNames[name] = struct{}{}
+	}
+	return oaiTools, validNames
+}
+
+func translateAnthropicToolChoice(rawChoice any, validNames map[string]struct{}) (choice any, disableParallel bool) {
+	if rawChoice == nil {
+		return nil, false
+	}
+	if s, ok := rawChoice.(string); ok {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "auto":
+			return "auto", false
+		case "any", "required":
+			return "required", false
+		case "none":
+			return "none", false
+		default:
+			return nil, false
+		}
+	}
+	tc, ok := rawChoice.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	choiceType := strings.ToLower(strings.TrimSpace(anthropicStringField(tc, "type")))
+	disable, _ := tc["disable_parallel_tool_use"].(bool)
+	switch choiceType {
+	case "auto":
+		return "auto", disable
+	case "any":
+		return "required", disable
+	case "none":
+		return "none", false
+	case "tool":
+		tn := strings.TrimSpace(anthropicStringField(tc, "name"))
+		if tn != "" {
+			if _, exists := validNames[tn]; exists {
+				return map[string]any{"type": "function", "function": map[string]any{"name": tn}}, disable
+			}
+		}
+		return nil, disable
+	default:
+		return nil, disable
+	}
+}
+
+func anthropicStringField(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	v, _ := m[key].(string)
+	return v
+}
+
+// sanitizeAnthropicToolID 将工具调用编号清洗为符合克劳德协议 `^[a-zA-Z0-9_-]+$` 且单响应内唯一的合法标识。
+func sanitizeAnthropicToolID(raw string, used map[string]struct{}) string {
+	trimmed := strings.TrimSpace(raw)
+	var sb strings.Builder
+	sb.Grow(len(trimmed))
+	hasAlphaNum := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if isValid {
+			sb.WriteByte(c)
+			if c != '_' && c != '-' {
+				hasAlphaNum = true
+			}
+		} else {
+			sb.WriteByte('_')
+		}
+	}
+	base := sb.String()
+	if base == "" || !hasAlphaNum {
+		base = "toolu_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	}
+	if used == nil {
+		return base
+	}
+	candidate := base
+	for suffix := 2; ; suffix++ {
+		if _, exists := used[candidate]; !exists {
+			used[candidate] = struct{}{}
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s_%d", base, suffix)
+	}
+}
+
+// normalizeAnthropicToolInputObject 保证工具入参始终是合法的非空 JSON 对象，兼容对象直出、双编码 JSON 字符串与 null/非法值兜底。
+func normalizeAnthropicToolInputObject(raw any) map[string]any {
+	if raw == nil {
+		return map[string]any{}
+	}
+	switch v := raw.(type) {
+	case map[string]any:
+		if v == nil {
+			return map[string]any{}
+		}
+		return v
+	case string:
+		cur := strings.TrimSpace(v)
+		if cur == "" || cur == "null" {
+			return map[string]any{}
+		}
+		// 最多解包两层以兼容开源模型常见的双编码 JSON 对象字符串（如 "\"{\\\"a\\\":1}\""）。
+		for range 2 {
+			var decoded any
+			if err := json.Unmarshal([]byte(cur), &decoded); err != nil {
+				break
+			}
+			switch val := decoded.(type) {
+			case map[string]any:
+				if val == nil {
+					return map[string]any{}
+				}
+				return val
+			case string:
+				next := strings.TrimSpace(val)
+				if next == "" || next == cur {
+					return map[string]any{}
+				}
+				cur = next
+			default:
+				return map[string]any{}
+			}
+		}
+		return map[string]any{}
+	default:
+		return map[string]any{}
+	}
+}
+
+func marshalAnthropicToolInputJSON(raw any) string {
+	obj := normalizeAnthropicToolInputObject(raw)
+	b, err := json.Marshal(obj)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return "{}"
+	}
+	return string(b)
 }
 
 // translateAnthropicImageBlock 将 Anthropic image 内容块（支持 base64 与 url 两种 source）转译为 OpenAI image_url 内容块。
@@ -281,7 +511,7 @@ func translateAnthropicImageBlock(bm map[string]any) (map[string]any, bool) {
 	case "url":
 		urlStr, _ := src["url"].(string)
 		urlStr = strings.TrimSpace(urlStr)
-		if urlStr == "" {
+		if !isInlineMediaURL(urlStr) {
 			return nil, false
 		}
 		return map[string]any{
@@ -304,7 +534,8 @@ func translateAnthropicMessage(role string, rawContent any) []any {
 		return []any{map[string]any{"role": role, "content": ""}}
 	}
 
-	var textParts strings.Builder
+	textChunks := make([]string, 0, len(blocks))
+	thinkingChunks := make([]string, 0)
 	multimodalParts := make([]any, 0, len(blocks))
 	hasImage := false
 	toolCalls := make([]any, 0)
@@ -316,10 +547,14 @@ func translateAnthropicMessage(role string, rawContent any) []any {
 		}
 		bt, _ := bm["type"].(string)
 		switch bt {
+		case "thinking":
+			if t, ok := bm["thinking"].(string); ok && t != "" {
+				thinkingChunks = append(thinkingChunks, t)
+			}
 		case "text":
 			if t, ok := bm["text"].(string); ok {
-				textParts.WriteString(t)
 				if t != "" {
+					textChunks = append(textChunks, t)
 					multimodalParts = append(multimodalParts, map[string]any{"type": "text", "text": t})
 				}
 			}
@@ -329,26 +564,47 @@ func translateAnthropicMessage(role string, rawContent any) []any {
 				multimodalParts = append(multimodalParts, imgPart)
 			}
 		case "tool_use":
-			id, _ := bm["id"].(string)
-			name, _ := bm["name"].(string)
-			argBytes, _ := json.Marshal(bm["input"])
-			if len(argBytes) == 0 || string(argBytes) == "null" {
-				argBytes = []byte("{}")
+			name := strings.TrimSpace(anthropicStringField(bm, "name"))
+			if name == "" {
+				continue
+			}
+			id := strings.TrimSpace(anthropicStringField(bm, "id"))
+			if id == "" {
+				id = "toolu_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 			}
 			toolCalls = append(toolCalls, map[string]any{
 				"id":   id,
 				"type": "function",
 				"function": map[string]any{
 					"name":      name,
-					"arguments": string(argBytes),
+					"arguments": marshalAnthropicToolInputJSON(bm["input"]),
 				},
 			})
 		case "tool_result":
-			tid, _ := bm["tool_use_id"].(string)
+			tid := strings.TrimSpace(anthropicStringField(bm, "tool_use_id"))
+			contentText, images := extractAnthropicToolResultContent(bm["content"])
+			if isErr, _ := bm["is_error"].(bool); isErr {
+				if strings.TrimSpace(contentText) == "" {
+					contentText = "工具执行失败（is_error=true）"
+				} else {
+					contentText = "[工具执行错误]\n" + contentText
+				}
+			}
+			if len(images) > 0 {
+				if strings.TrimSpace(contentText) == "" {
+					contentText = "[工具返回了图片，详见紧随其后的用户消息]"
+				} else {
+					contentText += "\n[工具附带图片详见紧随其后的用户消息]"
+				}
+				hasImage = true
+				for _, img := range images {
+					multimodalParts = append(multimodalParts, img)
+				}
+			}
 			toolResults = append(toolResults, map[string]any{
 				"role":         "tool",
 				"tool_call_id": tid,
-				"content":      flattenAnthropicContent(bm["content"]),
+				"content":      contentText,
 			})
 		}
 	}
@@ -357,8 +613,9 @@ func translateAnthropicMessage(role string, rawContent any) []any {
 	if len(toolResults) > 0 {
 		out = append(out, toolResults...)
 	}
-	if hasImage || textParts.Len() > 0 || len(toolCalls) > 0 || len(toolResults) == 0 {
-		var contentVal any = textParts.String()
+	hasThinking := len(thinkingChunks) > 0
+	if hasImage || len(textChunks) > 0 || len(toolCalls) > 0 || hasThinking || len(toolResults) == 0 {
+		var contentVal any = strings.Join(textChunks, "\n")
 		if hasImage {
 			contentVal = multimodalParts
 		}
@@ -366,32 +623,199 @@ func translateAnthropicMessage(role string, rawContent any) []any {
 		if len(toolCalls) > 0 {
 			msg["tool_calls"] = toolCalls
 		}
+		if role == "assistant" && hasThinking {
+			msg["reasoning_content"] = strings.Join(thinkingChunks, "\n")
+		}
 		out = append(out, msg)
 	}
 	return out
 }
 
-func flattenAnthropicContent(raw any) string {
-	switch v := raw.(type) {
-	case string:
-		return v
-	case []any:
-		var sb strings.Builder
-		for _, b := range v {
-			if bm, ok := b.(map[string]any); ok {
-				if t, ok := bm["text"].(string); ok {
-					sb.WriteString(t)
+// repairAnthropicOpenAIToolMessages 校验并兜底修复跨消息的 tool_calls 与 role:"tool" 配对，
+// 防止缺失工具结果或孤儿工具结果触发上游推理引擎 HTTP 400。
+func repairAnthropicOpenAIToolMessages(msgs []any) []any {
+	out := make([]any, 0, len(msgs))
+	var pendingOrder []string
+	pendingSet := make(map[string]struct{})
+	var deferredOrphanTexts []string
+
+	flushMissingTools := func() {
+		for _, id := range pendingOrder {
+			if _, stillPending := pendingSet[id]; stillPending {
+				out = append(out, map[string]any{
+					"role":         "tool",
+					"tool_call_id": id,
+					"content":      "[工具调用未返回结果或已取消]",
+				})
+				delete(pendingSet, id)
+			}
+		}
+		pendingOrder = pendingOrder[:0]
+	}
+
+	prependOrphansToUser := func(userMsg map[string]any) {
+		if len(deferredOrphanTexts) == 0 {
+			return
+		}
+		prefix := strings.Join(deferredOrphanTexts, "\n")
+		deferredOrphanTexts = deferredOrphanTexts[:0]
+		switch c := userMsg["content"].(type) {
+		case string:
+			if strings.TrimSpace(c) == "" {
+				userMsg["content"] = prefix
+			} else {
+				userMsg["content"] = prefix + "\n" + c
+			}
+		case []any:
+			combined := make([]any, 0, len(c)+1)
+			combined = append(combined, map[string]any{"type": "text", "text": prefix})
+			combined = append(combined, c...)
+			userMsg["content"] = combined
+		default:
+			userMsg["content"] = prefix
+		}
+	}
+
+	flushOrphansAsUser := func() {
+		if len(deferredOrphanTexts) == 0 {
+			return
+		}
+		out = append(out, map[string]any{
+			"role":    "user",
+			"content": strings.Join(deferredOrphanTexts, "\n"),
+		})
+		deferredOrphanTexts = deferredOrphanTexts[:0]
+	}
+
+	nextUnmatchedID := func() string {
+		for _, id := range pendingOrder {
+			if _, ok := pendingSet[id]; ok {
+				return id
+			}
+		}
+		return ""
+	}
+
+	for _, item := range msgs {
+		mm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := mm["role"].(string)
+		if role == "tool" {
+			tid := strings.TrimSpace(anthropicStringField(mm, "tool_call_id"))
+			if tid == "" {
+				if fallbackID := nextUnmatchedID(); fallbackID != "" {
+					tid = fallbackID
+					mm["tool_call_id"] = tid
+				}
+			}
+			if tid != "" {
+				if _, expected := pendingSet[tid]; expected {
+					delete(pendingSet, tid)
+					out = append(out, mm)
+					continue
+				}
+			}
+			// 孤儿或重复的 tool_result 降级为上下文说明，避免上游模板因未匹配 tool_call_id 直接拒收。
+			bodyText := anthropicStringField(mm, "content")
+			label := "[历史工具结果]"
+			if tid != "" {
+				label = fmt.Sprintf("[历史工具结果 %s]", tid)
+			}
+			if strings.TrimSpace(bodyText) == "" {
+				deferredOrphanTexts = append(deferredOrphanTexts, label)
+			} else {
+				deferredOrphanTexts = append(deferredOrphanTexts, label+" "+bodyText)
+			}
+			continue
+		}
+
+		// 遇到新的非 tool 消息前，先补齐前一条助手消息遗漏的 tool_result。
+		if len(pendingSet) > 0 {
+			flushMissingTools()
+		}
+		if role == "user" {
+			prependOrphansToUser(mm)
+		} else {
+			flushOrphansAsUser()
+		}
+
+		out = append(out, mm)
+		if role == "assistant" {
+			pendingOrder = pendingOrder[:0]
+			clear(pendingSet)
+			if tcs, ok := mm["tool_calls"].([]any); ok {
+				for _, tc := range tcs {
+					if tcm, ok := tc.(map[string]any); ok {
+						if id := strings.TrimSpace(anthropicStringField(tcm, "id")); id != "" {
+							if _, dup := pendingSet[id]; !dup {
+								pendingSet[id] = struct{}{}
+								pendingOrder = append(pendingOrder, id)
+							}
+						}
+					}
 				}
 			}
 		}
-		return sb.String()
+	}
+
+	if len(pendingSet) > 0 {
+		flushMissingTools()
+	}
+	if len(deferredOrphanTexts) > 0 {
+		flushOrphansAsUser()
+	}
+	return out
+}
+
+func extractAnthropicToolResultContent(raw any) (string, []map[string]any) {
+	switch v := raw.(type) {
+	case string:
+		return v, nil
+	case []any:
+		textParts := make([]string, 0, len(v))
+		var images []map[string]any
+		for _, b := range v {
+			bm, ok := b.(map[string]any)
+			if !ok {
+				if b != nil {
+					if serialized, err := json.Marshal(b); err == nil && len(serialized) > 0 {
+						textParts = append(textParts, string(serialized))
+					}
+				}
+				continue
+			}
+			bt := strings.ToLower(strings.TrimSpace(anthropicStringField(bm, "type")))
+			if bt == "image" {
+				if imgPart, ok := translateAnthropicImageBlock(bm); ok {
+					images = append(images, imgPart)
+					continue
+				}
+			}
+			if t, ok := bm["text"].(string); ok {
+				if t != "" {
+					textParts = append(textParts, t)
+				}
+				continue
+			}
+			if serialized, err := json.Marshal(bm); err == nil && len(serialized) > 0 {
+				textParts = append(textParts, string(serialized))
+			}
+		}
+		return strings.Join(textParts, "\n"), images
 	default:
 		if raw == nil {
-			return ""
+			return "", nil
 		}
 		b, _ := json.Marshal(raw)
-		return string(b)
+		return string(b), nil
 	}
+}
+
+func flattenAnthropicContent(raw any) string {
+	text, _ := extractAnthropicToolResultContent(raw)
+	return text
 }
 
 func (s *Service) callOpenAIForAnthropic(
@@ -422,49 +846,88 @@ func (s *Service) callOpenAIForAnthropic(
 	return decodeChatCompletion(rawBody)
 }
 
+func extractAnthropicTextFromOpenAI(raw any) string {
+	switch v := raw.(type) {
+	case string:
+		return v
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, item := range v {
+			bm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := bm["text"].(string); ok && t != "" {
+				parts = append(parts, t)
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		return ""
+	}
+}
+
+func mapAnthropicStopReason(rawFinishReason string, hasToolUses bool) string {
+	if hasToolUses {
+		return "tool_use"
+	}
+	switch strings.ToLower(strings.TrimSpace(rawFinishReason)) {
+	case "length":
+		return "max_tokens"
+	case "stop_sequence":
+		return "stop_sequence"
+	default:
+		return "end_turn"
+	}
+}
+
 func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, toolUses []map[string]any, stopReason string) {
-	stopReason = "end_turn"
 	choices, ok := resp["choices"].([]any)
 	if !ok || len(choices) == 0 {
-		return "", "", nil, stopReason
+		return "", "", nil, "end_turn"
 	}
 	ch, _ := choices[0].(map[string]any)
-	if fr, _ := ch["finish_reason"].(string); fr == "tool_calls" {
-		stopReason = "tool_use"
-	} else if fr == "length" {
-		stopReason = "max_tokens"
-	}
+	rawFinishReason, _ := ch["finish_reason"].(string)
 	msg, _ := ch["message"].(map[string]any)
 	if msg == nil {
-		return "", "", nil, stopReason
+		return "", "", nil, mapAnthropicStopReason(rawFinishReason, false)
 	}
-	text, _ = msg["content"].(string)
+	text = extractAnthropicTextFromOpenAI(msg["content"])
 	thinking, _ = msg["reasoning_content"].(string)
 	if thinking == "" {
 		thinking, _ = msg["reasoning"].(string)
 	}
+
+	usedIDs := make(map[string]struct{})
+	appendToolCall := func(rawID string, fn map[string]any) {
+		if fn == nil {
+			return
+		}
+		name := strings.TrimSpace(anthropicStringField(fn, "name"))
+		if name == "" {
+			return
+		}
+		toolUses = append(toolUses, map[string]any{
+			"type":  "tool_use",
+			"id":    sanitizeAnthropicToolID(rawID, usedIDs),
+			"name":  name,
+			"input": normalizeAnthropicToolInputObject(fn["arguments"]),
+		})
+	}
+
 	if rawTCs, ok := msg["tool_calls"].([]any); ok && len(rawTCs) > 0 {
-		stopReason = "tool_use"
 		for _, tc := range rawTCs {
 			tcm, ok := tc.(map[string]any)
 			if !ok {
 				continue
 			}
 			fn, _ := tcm["function"].(map[string]any)
-			id, _ := tcm["id"].(string)
-			name, _ := fn["name"].(string)
-			argsStr, _ := fn["arguments"].(string)
-			inputObj := map[string]any{}
-			if strings.TrimSpace(argsStr) != "" {
-				_ = json.Unmarshal([]byte(argsStr), &inputObj)
-			}
-			toolUses = append(toolUses, map[string]any{
-				"type":  "tool_use",
-				"id":    id,
-				"name":  name,
-				"input": inputObj,
-			})
+			appendToolCall(anthropicStringField(tcm, "id"), fn)
 		}
+	} else if legacyFn, ok := msg["function_call"].(map[string]any); ok {
+		appendToolCall("", legacyFn)
 	}
+
+	stopReason = mapAnthropicStopReason(rawFinishReason, len(toolUses) > 0)
 	return thinking, text, toolUses, stopReason
 }

@@ -97,6 +97,9 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 			if err := rows.Scan(&item.ID, &item.Title, &item.Command, &item.Category, &item.Description); err != nil {
 				return "", err
 			}
+			if issue := item.restoreIssue(); issue != "" {
+				return backupRowWarning("工作台书签", item.ID, issue), nil
+			}
 			changed := false
 			for _, field := range []*string{&item.Title, &item.Command, &item.Description, &item.Category} {
 				if clean, hit := sanitizeBackupString(*field); hit {
@@ -105,9 +108,9 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 				}
 			}
 			if changed {
-				snap.Warnings = append(snap.Warnings, "工作台书签中的疑似凭据已隐藏，恢复后请核对命令。")
+				snap.Warnings = append(snap.Warnings, fmt.Sprintf("工作台书签 %q 中的疑似凭据已隐藏，恢复后请核对命令。", item.ID))
 			}
-			return backupRowWarning("工作台书签", item.ID, item.restoreIssue()), nil
+			return "", nil
 		})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取工作台书签失败: %w", err)

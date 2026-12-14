@@ -14,10 +14,29 @@ func validateWriteArguments(name string, args map[string]any) error {
 			continue
 		}
 		properties, _ := tool.InputSchema["properties"].(map[string]any)
+		required, _ := tool.InputSchema["required"].([]string)
 		for key, value := range args {
 			schema, ok := properties[key].(map[string]any)
 			if !ok {
 				return fmt.Errorf("%s 包含未声明的参数", name)
+			}
+			// 可选参数传 null 等同省略。先核对字段名，未知键即使为 null 也不接受。
+			if !slices.Contains(required, key) {
+				if value == nil {
+					delete(args, key)
+					continue
+				}
+				if enum, ok := schema["enum"].([]string); ok && len(enum) > 0 {
+					if text, ok := value.(string); ok {
+						text = strings.ToLower(strings.TrimSpace(text))
+						if text == "" {
+							delete(args, key)
+							continue
+						}
+						value = text
+						args[key] = text
+					}
+				}
 			}
 			if !matchesArgument(schema, value) {
 				return fmt.Errorf("%s 的 %s 参数类型或取值不符合工具声明", name, key)

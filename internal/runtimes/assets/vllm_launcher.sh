@@ -21,6 +21,8 @@ export NEXUS_VLLM_SELECTED_QUANT="{{SELECTED_QUANT}}"
 export NEXUS_VLLM_QUANT_FLAGS="{{QUANT_FLAGS}}"
 export NEXUS_REQUIRE_BNB="{{REQUIRE_BNB}}"
 export NEXUS_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"
+export NEXUS_VLLM_TOOL_PARSER="{{TOOL_CALL_PARSER}}"
+export NEXUS_VLLM_REASONING_PARSER="{{REASONING_PARSER}}"
 {{HF_ENV}}
 {{RUN_DIR}}
 RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_vllm_runner_${NEXUS_VLLM_PORT}.sh"
@@ -384,91 +386,27 @@ __NEXUS_VLLM_FA_PROBE__
 fi
 echo "[阶段耗时] 阶段 2/4（架构自检与核函数预热）完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_S2 ))s"
 
-# 阶段 E：思考/工具解析器、前缀缓存与 --disable-flashinfer-autotune 动态探测
+# 阶段 E：思考/工具解析器、前缀缓存与 --disable-flashinfer-autotune 动态探测（隔离标准输出防导入日志污染）
 if [ -n "${NEXUS_CHECK_MODEL_ID:-}" ] && python3 -c "import vllm" >/dev/null 2>&1; then
-  NEXUS_VLLM_PARSER_ARGS=$(NEXUS_CHECK_MODEL_ID="$NEXUS_CHECK_MODEL_ID" NEXUS_VLLM_EXTRA_ARGS="${NEXUS_VLLM_EXTRA_ARGS:-}" python3 - <<'__NEXUS_VLLM_PARSER_PROBE__'
-import os, re, subprocess, sys
-model_id = (os.environ.get("NEXUS_CHECK_MODEL_ID") or "").strip()
-extra_args = (os.environ.get("NEXUS_VLLM_EXTRA_ARGS") or "").strip()
-low = model_id.lower()
-r_cands, t_cands, want_prefix = (), (), False
-if "deepseek" in low:
-    r_cands = ("deepseek_r1", "deepseek_v41", "deepseek_v4") if "r1" in low else ("deepseek_v41", "deepseek_v4", "deepseek_r1")
-    t_cands, want_prefix = ("deepseek_v41", "deepseek_v4", "deepseek_v3"), True
-elif re.search(r"qwen[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
-    r_cands, t_cands, want_prefix = ("qwen4", "qwen3"), ("qwen4", "qwen3_coder", "hermes"), True
-elif re.search(r"qwen[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", low) or "qwq" in low:
-    r_cands, t_cands, want_prefix = ("qwen3", "deepseek_r1"), ("qwen3_coder", "hermes"), True
-elif re.search(r"gemma[-_]?4(?:\b|[^0-9])", low):
-    r_cands, t_cands, want_prefix = ("gemma4",), ("gemma4", "hermes"), True
-elif re.search(r"glm[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
-    r_cands, t_cands, want_prefix = ("glm45", "glm4", "deepseek_r1"), ("glm45", "glm47", "glm4", "hermes"), True
-elif "minimax" in low:
-    r_cands, t_cands, want_prefix = ("minimax_m3", "minimax_m2", "deepseek_r1"), ("minimax_m3", "minimax_m2", "hermes"), True
-elif "kimi" in low:
-    r_cands, t_cands, want_prefix = ("kimi_k3", "kimi_k2", "deepseek_r1"), ("kimi_k3", "kimi_k2", "hermes"), True
-skip_reasoning = "--reasoning-parser" in extra_args
-skip_tool = ("--tool-call-parser" in extra_args) or ("--enable-auto-tool-choice" in extra_args)
-skip_prefix = ("--enable-prefix-caching" in extra_args) or ("--no-enable-prefix-caching" in extra_args)
-SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
-try:
-    proc = subprocess.run([sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--help"], capture_output=True, text=True, timeout=25)
-    help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
-except Exception:
-    help_txt = ""
-def choices(flag):
-    m = re.search(re.escape(flag) + r"\s+\{([^}]+)\}", help_txt, re.S)
-    return [re.sub(r"\s+", "", x) for x in m.group(1).split(",") if SAFE.fullmatch(re.sub(r"\s+", "", x))] if m else []
-def collect_registered(mod_paths, attr_name, dict_attr, flag_name):
-    names = []
-    for mp in mod_paths:
-        try:
-            mgr = getattr(__import__(mp, fromlist=[attr_name]), attr_name, None)
-            if mgr is None: continue
-            batches = [mgr.list_registered()] if callable(getattr(mgr, "list_registered", None)) else []
-            for da in (dict_attr, "lazy_" + dict_attr):
-                raw = getattr(mgr, da, None)
-                if isinstance(raw, dict): batches.append(list(raw.keys()))
-                elif raw: batches.append(raw)
-            for batch in batches:
-                for item in (batch or []):
-                    s = str(item or "").strip()
-                    if s and SAFE.fullmatch(s) and s not in names: names.append(s)
-        except Exception: continue
-    for item in choices(flag_name):
-        if item not in names: names.append(item)
-    return names
-def pick(cands, reg):
-    if not cands or not reg: return ""
-    low_map = {r.lower(): r for r in reg}
-    for c in cands:
-        if c.lower() in low_map: return low_map[c.lower()]
-    for c in cands:
-        cl = c.lower()
-        for r in reg:
-            rl = r.lower()
-            if rl.startswith(cl + "_") or rl.startswith(cl + "-"): return r
-    return ""
-flags = []
-if "--allowed-media-domains" in help_txt:
-    flags.extend(["--allowed-media-domains", "inline-only.invalid"])
-if not skip_reasoning and "--reasoning-parser" in help_txt and r_cands:
-    pr = pick(r_cands, collect_registered(("vllm.reasoning", "vllm.reasoning.abs_reasoning_parsers", "vllm.entrypoints.openai.reasoning_parsers"), "ReasoningParserManager", "reasoning_parsers", "--reasoning-parser"))
-    if pr: flags.extend(["--reasoning-parser", pr])
-if not skip_tool and "--enable-auto-tool-choice" in help_txt and "--tool-call-parser" in help_txt and t_cands:
-    pt = pick(t_cands, collect_registered(("vllm.tool_parsers", "vllm.tool_parsers.abstract_tool_parser", "vllm.entrypoints.openai.tool_parsers"), "ToolParserManager", "tool_parsers", "--tool-call-parser"))
-    if pt: flags.extend(["--enable-auto-tool-choice", "--tool-call-parser", pt])
-if not skip_prefix and want_prefix and "--enable-prefix-caching" in help_txt:
-    flags.append("--enable-prefix-caching")
-if "--disable-flashinfer-autotune" in help_txt and "--disable-flashinfer-autotune" not in extra_args:
-    flags.append("--disable-flashinfer-autotune")
-if flags:
-    print(" ".join(flags))
+  NEXUS_PARSER_OUT="${NEXUS_RUN_DIR}/nexus_vllm_parser_${NEXUS_VLLM_PORT}.args"
+  rm -f "$NEXUS_PARSER_OUT"
+  NEXUS_CHECK_MODEL_ID="$NEXUS_CHECK_MODEL_ID" \
+    NEXUS_VLLM_EXTRA_ARGS="${NEXUS_VLLM_EXTRA_ARGS:-}" \
+    NEXUS_VLLM_TOOL_PARSER="${NEXUS_VLLM_TOOL_PARSER:-}" \
+    NEXUS_VLLM_REASONING_PARSER="${NEXUS_VLLM_REASONING_PARSER:-}" \
+    NEXUS_VLLM_CHAT_TEMPLATE="${NEXUS_QWEN4_DIR:+${NEXUS_QWEN4_DIR}/chat_template.jinja}" \
+    NEXUS_VLLM_PARSER_OUT="$NEXUS_PARSER_OUT" \
+    python3 - <<'__NEXUS_VLLM_PARSER_PROBE__' || true
+{{PARSER_PROBE}}
 __NEXUS_VLLM_PARSER_PROBE__
-  )
+  if [ -f "$NEXUS_PARSER_OUT" ] && [ ! -L "$NEXUS_PARSER_OUT" ]; then
+    IFS= read -r NEXUS_VLLM_PARSER_ARGS < "$NEXUS_PARSER_OUT" || true
+    rm -f "$NEXUS_PARSER_OUT"
+  fi
 fi
 
 case "${NEXUS_VLLM_PARSER_ARGS:-}" in *[!A-Za-z0-9_.[:blank:]-]*) NEXUS_VLLM_PARSER_ARGS="" ;; esac
+[ -n "${NEXUS_VLLM_PARSER_ARGS:-}" ] && echo "[解析器探测] 最终生效附加参数：${NEXUS_VLLM_PARSER_ARGS}" || true
 NEXUS_VLLM_TRUST_ARGS="{{TRUST_REMOTE_CODE_FLAG}}"
 # 阶段 F：[阶段 3/4 启动引擎拉取权重与加载显存] 在后台 runner 中直接 exec 启动 vLLM OpenAI 兼容服务端
 echo "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_ALL ))s，正在启动 vLLM 服务..."

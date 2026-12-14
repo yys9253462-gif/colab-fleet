@@ -13,7 +13,7 @@ var (
 	compileTiming   = regexp.MustCompile(`(?i)\bcompiling\b.*\btook\s+\d`)
 	progressANSI    = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 	httpStarted     = regexp.MustCompile("(?i)application startup complete|uvicorn running on|started server process")
-	startupDone     = regexp.MustCompile(`(?i)server is listening on|llama-server.*listening|engine startup complete|服务端口已就绪`)
+	startupDone     = regexp.MustCompile(`(?i)server is listening on|llama-server.*listening|engine startup complete|服务端口已就绪|模型加载完成并就绪`)
 	captureProgress = regexp.MustCompile(`(?i)\bcapturing (?:cuda ?)?graphs?\b|捕获\s*CUDA\s*图`)
 	compileProgress = regexp.MustCompile(`(?i)\bcompiling\b|\b(?:torch\.compile|compilation)\s*(?:progress|:)|编译引擎|引擎编译`)
 	shardProgress   = regexp.MustCompile(`(?i)\bloading\s+(?:(?:safetensors|checkpoint|model|weight|gguf|pytorch|bin)\s+)*(?:shards?|checkpoints?|weights?)\b|加载(?:权重)?分片|正在加载权重`)
@@ -30,7 +30,7 @@ var (
 func latestStartupProgress(lines []string) *DeploymentStartupProgress {
 	hasPipeline := false
 	for _, l := range lines {
-		if strings.Contains(strings.ToLower(l), "loading pipeline components") {
+		if strings.Contains(strings.ToLower(l), "loading pipeline components") || strings.Contains(l, "[星穹多模态] 开始 loading model") {
 			hasPipeline = true
 			break
 		}

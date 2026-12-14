@@ -60,7 +60,14 @@ func ValidatePostgresDSN(rawDSN string) (string, error) {
 	if !IsPostgresURL(cleaned) {
 		return "", ErrInvalidPostgresDSN
 	}
-	// net/url 只能解析单主机地址，拆分 authority 后逐个核验主机及端口。
+	if _, err := parsePostgresAddress(cleaned); err != nil {
+		return "", err
+	}
+	return cleaned, nil
+}
+
+// 标准库只解析单主机。用户信息和查询参数只解析一次，校验与脱敏共用同一份主机列表。
+func parsePostgresAddress(cleaned string) (*url.URL, error) {
 	scheme, tail, _ := strings.Cut(cleaned, "://")
 	end := strings.IndexAny(tail, "/?#")
 	if end < 0 {
@@ -68,39 +75,38 @@ func ValidatePostgresDSN(rawDSN string) (string, error) {
 	}
 	authority := tail[:end]
 	userEnd := strings.LastIndexByte(authority, '@') + 1
-	hosts := authority[userEnd:]
-	if strings.Contains(hosts, ",") {
-		for _, host := range strings.Split(hosts, ",") {
-			if host == "" || strings.HasSuffix(host, ":") {
-				return "", ErrInvalidPostgresDSN
+	addresses := strings.Split(authority[userEnd:], ",")
+	var first *url.URL
+	for i, host := range addresses {
+		if strings.HasPrefix(host, ":") || strings.HasSuffix(host, ":") || (host == "" && len(addresses) > 1) {
+			return nil, ErrInvalidPostgresDSN
+		}
+		candidate := scheme + "://" + host
+		if i == 0 {
+			candidate = scheme + "://" + authority[:userEnd] + host + tail[end:]
+		}
+		parsed, err := url.Parse(candidate)
+		if err != nil {
+			return nil, fmt.Errorf("%w：%s", ErrInvalidPostgresDSN, sanitizePostgresURLParseError(err))
+		}
+		if i == 0 {
+			if hasSuspiciousPostgresURLFragmentOrAt(cleaned, parsed) {
+				return nil, fmt.Errorf("%w：连接串包含未转义 # 或异常 @ 符号，请先执行网址百分号编码", ErrInvalidPostgresDSN)
 			}
-			if _, err := ValidatePostgresDSN(scheme + "://" + authority[:userEnd] + host + tail[end:]); err != nil {
-				return "", err
+			first = parsed
+		}
+		if strings.TrimSpace(parsed.Hostname()) == "" && (host != "" || strings.TrimSpace(parsed.Query().Get("host")) == "") {
+			return nil, fmt.Errorf("%w：缺少有效数据库主机名", ErrInvalidPostgresDSN)
+		}
+		if port := parsed.Port(); port != "" {
+			n, err := strconv.Atoi(port)
+			if err != nil || n < 1 || n > 65535 {
+				return nil, fmt.Errorf("%w：端口必须在 1 至 65535 之间", ErrInvalidPostgresDSN)
 			}
 		}
-		return cleaned, nil
 	}
-	parsed, err := url.Parse(cleaned)
-	if err != nil {
-		return "", fmt.Errorf("%w：%s", ErrInvalidPostgresDSN, sanitizePostgresURLParseError(err))
-	}
-	if hasSuspiciousPostgresURLFragmentOrAt(cleaned, parsed) {
-		return "", fmt.Errorf("%w：连接串包含未转义 # 或异常 @ 符号（若密码含 /、?、#、@ 等特殊字符，请先执行网址百分号编码）", ErrInvalidPostgresDSN)
-	}
-	if parsed.User == nil && strings.HasSuffix(parsed.Host, ":") {
-		return "", fmt.Errorf("%w：连接串端口不能为空（若密码含 ? 或 : 请先执行网址百分号编码）", ErrInvalidPostgresDSN)
-	}
-	host := strings.TrimSpace(parsed.Hostname())
-	if host == "" && strings.TrimSpace(parsed.Query().Get("host")) == "" {
-		return "", fmt.Errorf("%w：缺少有效数据库主机名", ErrInvalidPostgresDSN)
-	}
-	if portStr := parsed.Port(); portStr != "" {
-		p, pErr := strconv.Atoi(portStr)
-		if pErr != nil || p < 1 || p > 65535 {
-			return "", fmt.Errorf("%w：端口必须在 1 至 65535 之间", ErrInvalidPostgresDSN)
-		}
-	}
-	return cleaned, nil
+	first.Host = authority[userEnd:]
+	return first, nil
 }
 
 // sanitizePostgresURLParseError 将底层连接串解析错误映射为脱敏中文提示，严禁透出原始 *url.Error 或明文密码片段。
@@ -154,17 +160,8 @@ func MaskDSN(rawDSN string) string {
 	if !IsPostgresURL(cleaned) {
 		return maskNonPostgresDSN(cleaned)
 	}
-	if strings.Contains(cleaned, "#") {
-		return "<invalid-postgres-dsn>"
-	}
-	parsed, err := url.Parse(cleaned)
+	parsed, err := parsePostgresAddress(cleaned)
 	if err != nil {
-		return "<invalid-postgres-dsn>"
-	}
-	if hasSuspiciousPostgresURLFragmentOrAt(cleaned, parsed) {
-		return "<invalid-postgres-dsn>"
-	}
-	if parsed.User == nil && strings.HasSuffix(parsed.Host, ":") {
 		return "<invalid-postgres-dsn>"
 	}
 	if parsed.User != nil {

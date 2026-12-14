@@ -117,7 +117,7 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 			return nil, err
 		}
 		defer unlock()
-		rows, err := p.sessions(check)
+		rows, err := p.sessionsVia(check, opts.DialContext)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +188,11 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 			}
 			proxyBridge = bridge
 			extraEnv = buildCLIProxyOverrideEnv(bridge.ProxyURL())
-		} else if dp := p.currentDefaultProxy(); dp != "" {
+		} else if dp, configErr := p.defaultProxyConfig(); configErr != nil {
+			cancel()
+			_ = os.RemoveAll(dir)
+			return nil, configErr
+		} else if dp != "" {
 			effectiveProxy, bridge, pErr := prepareCLIOutboundProxy(ctx, dp)
 			if pErr != nil {
 				cancel()
@@ -200,7 +204,7 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 				extraEnv = buildCLIProxyOverrideEnv(effectiveProxy)
 			}
 		}
-		cmd = p.commandWithEnv(lifeCtx, extraEnv, "ssh", "--proxy-mode", "-s", opts.CLISessionName, "-i", keyFile)
+		cmd = p.commandWithEnv(lifeCtx, extraEnv, "ssh", "--proxy-mode", "-s", opts.CLISessionName, "-i", keyFile).Cmd
 	} else {
 		effectiveProxy := ""
 		if opts.DialContext != nil {
@@ -268,7 +272,7 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 		return nil, diag.handshakeError()
 	}
 	if p := opts.CLIProfile; p != nil {
-		rows, err := p.sessions(handshake)
+		rows, err := p.sessionsVia(handshake, opts.DialContext)
 		owned, ownerErr := cliOwner(rows, opts.CLISessionName, opts.RuntimeID)
 		if err != nil || ownerErr != nil || !owned {
 			_ = conn.Close()

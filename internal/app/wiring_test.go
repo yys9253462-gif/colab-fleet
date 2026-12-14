@@ -1,4 +1,4 @@
-// 本文件验证阶段三应用装配层四处收口接线：桥接温度回传、配方遥测回调、启动态后台巡检启停与网关按精确部署编号路由。
+// 本文件验证应用装配层的初始显卡状态、启动态后台巡检启停与网关按精确部署编号路由。
 package app
 
 import (
@@ -37,8 +37,8 @@ func TestApplicationPhase3WiringAndDeploymentRouting(t *testing.T) {
 	}()
 
 	// 1. 配方已在带版本检查的同一事务内写入温度，不应再次无条件覆写。
-	if appInst.Recipes == nil || appInst.Recipes.OnNodeTelemetry != nil {
-		t.Fatal("配方服务缺失或重复接入了无条件温度回写")
+	if appInst.Recipes == nil {
+		t.Fatal("配方服务缺失")
 	}
 	nowISO := core.UTCNowISO()
 	_, err = appInst.Store.SQL.ExecContext(ctx, `
@@ -59,16 +59,6 @@ func TestApplicationPhase3WiringAndDeploymentRouting(t *testing.T) {
 	}
 	if nodeBefore.GPUTemperatureC != nil {
 		t.Fatalf("新节点不应带有温度，got=%v", *nodeBefore.GPUTemperatureC)
-	}
-
-	tempC := 67.54
-	appInst.Pool.SetNodeTemperature("node-wire-1", tempC)
-	nodeAfter, err := appInst.Pool.GetNode(ctx, "node-wire-1")
-	if err != nil {
-		t.Fatalf("回读节点详情失败: %v", err)
-	}
-	if nodeAfter.GPUTemperatureC == nil || *nodeAfter.GPUTemperatureC != 67.5 {
-		t.Fatalf("显卡温度未按一位小数写入节点，got=%v want=67.5", nodeAfter.GPUTemperatureC)
 	}
 
 	// 2. 验证网关按精确 deploymentID 路由扩展优先生效（防同卡多部署撞端口）。

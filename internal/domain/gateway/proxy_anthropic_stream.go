@@ -18,6 +18,55 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
+const maxAnthropicQueuedToolArgBytes = 8 << 20
+
+// anthropicStreamToolSlot 追踪流式阶段单个工具调用槽位的完整生命周期，支撑延迟开块、单活块串行闭合与无参补齐。
+type anthropicStreamToolSlot struct {
+	slotKey    int
+	rawOAIIdx  int
+	hasOAIIdx  bool
+	rawID      string
+	cleanID    string
+	name       string
+	started    bool
+	closed     bool
+	blkIdx     int
+	emittedArg bool
+	pendingArg strings.Builder
+	progress   toolArgumentState
+}
+
+func extractAnthropicStreamToolIndex(tcm map[string]any) (int, bool) {
+	rawIdx, exists := tcm["index"]
+	if !exists || rawIdx == nil {
+		return 0, false
+	}
+	switch v := rawIdx.(type) {
+	case float64:
+		return int(v), true
+	case int:
+		return v, true
+	case int64:
+		return int(v), true
+	default:
+		return 0, false
+	}
+}
+
+func extractAnthropicStreamArgChunk(raw any) string {
+	if raw == nil {
+		return ""
+	}
+	if s, ok := raw.(string); ok {
+		return s
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
 // forwardAnthropicStream 真流式读取上游 OpenAI SSE 并实时边收边转译刷出 Anthropic 事件流。
 // 仅建连与响应头受 headerTimeout 约束，流式读阶段改由逐帧空闲超时 watchdog 护航，避免长思考被总超时误杀。
 func (s *Service) forwardAnthropicStream(
@@ -53,7 +102,6 @@ func (s *Service) forwardAnthropicStream(
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 	w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
 	w.WriteHeader(http.StatusOK)
-	flusher, canFlush := w.(http.Flusher)
 
 	watchdog := newStreamIdleWatchdog(cancelStream, idleTimeout)
 	defer watchdog.Stop()
@@ -61,6 +109,8 @@ func (s *Service) forwardAnthropicStream(
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	promptTok := estimateChatPromptTokens(oaiPayload)
 	compTok := 0
+	hasReportedPrompt := false
+	hasReportedComp := false
 	accRunes := 0
 
 	writeFailed := false
@@ -75,10 +125,13 @@ func (s *Service) forwardAnthropicStream(
 		refreshStreamDeadline(w)
 		if _, wErr := w.Write(buf.Bytes()); wErr != nil {
 			writeFailed = true
+			cancelStream()
 			return false
 		}
-		if canFlush {
-			flusher.Flush()
+		if flushStream(w) != nil {
+			writeFailed = true
+			cancelStream()
+			return false
 		}
 		return true
 	}
@@ -95,11 +148,19 @@ func (s *Service) forwardAnthropicStream(
 	nextBlockIdx := 0
 	openKind := ""
 	openSingleIdx := -1
-	// 按 OpenAI delta.tool_calls[].index 独立追踪已打开的 Anthropic tool_use 块序号，杜绝多工具调用 JSON 串写或重复字段拆碎块。
-	toolBlockByOAI := make(map[int]int)
-	toolIDToOAI := make(map[string]int)
-	openToolOrder := make([]int, 0)
-	lastToolOAIIdx := 0
+
+	// 严格单活块工具状态机：任意时刻客户端最多仅有一个未闭合内容块，
+	// 主工具实时零延迟透传，并发交错的次级工具暂存并在主块闭合后顺序刷出。
+	toolSlots := make([]*anthropicStreamToolSlot, 0)
+	oaiIdxToSlot := make(map[int]*anthropicStreamToolSlot)
+	rawIDToSlot := make(map[string]*anthropicStreamToolSlot)
+	closedToolIDs := make(map[string]struct{})
+	usedCleanIDs := make(map[string]struct{})
+	var activeToolSlot *anthropicStreamToolSlot
+	var lastToolSlot *anthropicStreamToolSlot
+	nextSlotKey := 0
+	queuedToolArgBytes := 0
+	emittedToolUse := false
 
 	closeSingleBlock := func() {
 		if openKind != "" && openSingleIdx >= 0 {
@@ -108,17 +169,123 @@ func (s *Service) forwardAnthropicStream(
 			openSingleIdx = -1
 		}
 	}
-	closeToolBlocks := func() {
-		if len(openToolOrder) == 0 {
+
+	emitToolArgDelta := func(slot *anthropicStreamToolSlot, chunk string) {
+		if chunk == "" {
 			return
 		}
-		for _, blkIdx := range openToolOrder {
-			emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": blkIdx})
-		}
-		openToolOrder = openToolOrder[:0]
-		clear(toolBlockByOAI)
-		clear(toolIDToOAI)
+		slot.emittedArg = true
+		accRunes += utf8.RuneCountInString(chunk)
+		emit("content_block_delta", map[string]any{
+			"type":  "content_block_delta",
+			"index": slot.blkIdx,
+			"delta": map[string]any{"type": "input_json_delta", "partial_json": chunk},
+		})
 	}
+
+	startToolSlot := func(slot *anthropicStreamToolSlot) {
+		if slot.started || slot.closed || slot.name == "" {
+			return
+		}
+		closeSingleBlock()
+		slot.blkIdx = nextBlockIdx
+		nextBlockIdx++
+		slot.started = true
+		slot.cleanID = sanitizeAnthropicToolID(slot.rawID, usedCleanIDs)
+		emittedToolUse = true
+		accRunes += utf8.RuneCountInString(slot.name)
+		emit("content_block_start", map[string]any{
+			"type":  "content_block_start",
+			"index": slot.blkIdx,
+			"content_block": map[string]any{
+				"type":  "tool_use",
+				"id":    slot.cleanID,
+				"name":  slot.name,
+				"input": map[string]any{},
+			},
+		})
+		activeToolSlot = slot
+		if slot.pendingArg.Len() > 0 {
+			queued := slot.pendingArg.String()
+			queuedToolArgBytes = max(0, queuedToolArgBytes-len(queued))
+			slot.pendingArg.Reset()
+			emitToolArgDelta(slot, queued)
+		}
+	}
+
+	finishToolSlot := func(slot *anthropicStreamToolSlot) {
+		if slot == nil || slot.closed {
+			return
+		}
+		if !slot.started {
+			if slot.name == "" {
+				slot.closed = true
+				if slot.pendingArg.Len() > 0 {
+					queuedToolArgBytes = max(0, queuedToolArgBytes-slot.pendingArg.Len())
+					slot.pendingArg.Reset()
+				}
+				return
+			}
+			startToolSlot(slot)
+		}
+		if !slot.emittedArg {
+			// 无参工具补发合法空 JSON 对象分片，防止客户端拼接空串解析报错。
+			emitToolArgDelta(slot, "{}")
+		}
+		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": slot.blkIdx})
+		slot.closed = true
+		if slot.rawID != "" {
+			closedToolIDs[slot.rawID] = struct{}{}
+		}
+		if activeToolSlot == slot {
+			activeToolSlot = nil
+		}
+	}
+
+	firstUnclosedToolSlot := func() *anthropicStreamToolSlot {
+		for _, sl := range toolSlots {
+			if !sl.closed {
+				return sl
+			}
+		}
+		return nil
+	}
+
+	hasOpenTools := func() bool {
+		return firstUnclosedToolSlot() != nil
+	}
+
+	allOpenToolsComplete := func() bool {
+		seen := false
+		for _, sl := range toolSlots {
+			if sl.closed {
+				continue
+			}
+			seen = true
+			if sl.name == "" || !sl.progress.complete() {
+				return false
+			}
+		}
+		return seen
+	}
+
+	closeToolBlocks := func() {
+		if activeToolSlot != nil {
+			finishToolSlot(activeToolSlot)
+		}
+		for _, sl := range toolSlots {
+			if !sl.closed {
+				finishToolSlot(sl)
+			}
+		}
+		toolSlots = toolSlots[:0]
+		clear(oaiIdxToSlot)
+		clear(rawIDToSlot)
+		activeToolSlot = nil
+		lastToolSlot = nil
+		queuedToolArgBytes = 0
+	}
+
 	closeOpenBlock := func() {
 		closeSingleBlock()
 		closeToolBlocks()
@@ -133,11 +300,16 @@ func (s *Service) forwardAnthropicStream(
 			openKind = kind
 			openSingleIdx = nextBlockIdx
 			nextBlockIdx++
-			emit("content_block_start", map[string]any{"type": "content_block_start", "index": openSingleIdx, "content_block": map[string]any{"type": kind, kind: ""}})
+			blockObj := map[string]any{"type": kind, kind: ""}
+			if kind == "thinking" {
+				blockObj["signature"] = ""
+			}
+			emit("content_block_start", map[string]any{"type": "content_block_start", "index": openSingleIdx, "content_block": blockObj})
 		}
 		accRunes += utf8.RuneCountInString(value)
 		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": openSingleIdx, "delta": map[string]any{"type": kind + "_delta", kind: value}})
 	}
+
 	type pendingText struct {
 		kind string
 		body strings.Builder
@@ -161,9 +333,119 @@ func (s *Service) forwardAnthropicStream(
 		pending[len(pending)-1].body.WriteString(text)
 		return true
 	}
-	stopReason := "end_turn"
+	flushPending := func() {
+		for _, p := range pending {
+			emitText(p.kind, p.body.String())
+		}
+		pending = nil
+		queuedBytes = 0
+	}
+
+	handleToolDelta := func(tcm map[string]any) bool {
+		fn, _ := tcm["function"].(map[string]any)
+		tcID := strings.TrimSpace(anthropicStringField(tcm, "id"))
+		tcName := anthropicStringField(fn, "name")
+		trimmedName := strings.TrimSpace(tcName)
+		argChunk := extractAnthropicStreamArgChunk(fn["arguments"])
+		if tcID == "" && trimmedName == "" && argChunk == "" {
+			return true
+		}
+		// 已闭合的工具编号若被上游在尾帧重发空参数头信息，直接忽略，杜绝生成同编号幽灵重复块。
+		if tcID != "" {
+			if _, alreadyClosed := closedToolIDs[tcID]; alreadyClosed && argChunk == "" {
+				return true
+			}
+		}
+
+		rawIdx, hasIdx := extractAnthropicStreamToolIndex(tcm)
+		var slot *anthropicStreamToolSlot
+		if tcID != "" {
+			if existing := rawIDToSlot[tcID]; existing != nil && !existing.closed {
+				slot = existing
+			}
+		}
+		if slot == nil && hasIdx {
+			if existing := oaiIdxToSlot[rawIdx]; existing != nil && !existing.closed {
+				// 识别常见开源后端「新工具复用 index: 0 但换新 id（或无 id 换新 name 且旧参数已闭合）」，自动拆新槽位。
+				reusedByNewID := tcID != "" && existing.rawID != "" && existing.rawID != tcID
+				reusedByNewName := tcID == "" && trimmedName != "" && existing.name != "" && trimmedName != existing.name && existing.progress.complete()
+				if !reusedByNewID && !reusedByNewName {
+					slot = existing
+				}
+			}
+		}
+		if slot == nil && !hasIdx && tcID == "" {
+			if lastToolSlot != nil && !lastToolSlot.closed {
+				slot = lastToolSlot
+			} else if trimmedName == "" {
+				// 缺少槽位归属且无函数名的孤立残片直接忽略，避免开出空名工具块。
+				return true
+			}
+		}
+		if slot == nil {
+			slot = &anthropicStreamToolSlot{
+				slotKey:   nextSlotKey,
+				rawOAIIdx: rawIdx,
+				hasOAIIdx: hasIdx,
+				blkIdx:    -1,
+			}
+			nextSlotKey++
+			toolSlots = append(toolSlots, slot)
+			if hasIdx {
+				oaiIdxToSlot[rawIdx] = slot
+			}
+		}
+
+		if tcID != "" && slot.rawID == "" {
+			slot.rawID = tcID
+			rawIDToSlot[tcID] = slot
+		}
+		if trimmedName != "" && !slot.started {
+			if slot.name == "" {
+				slot.name = trimmedName
+			} else if trimmedName != slot.name && tcID == "" && argChunk == "" {
+				// 兼容极少数流式解析器把函数名拆成多帧透出，同时忽略重复重发的完整函数名。
+				slot.name += tcName
+			}
+		}
+		lastToolSlot = slot
+
+		if argChunk != "" {
+			slot.progress.add(argChunk)
+		}
+
+		// 若当前活跃工具块已收齐完整 JSON 对象且此刻切换到其他槽位，立刻闭合旧活块以推进单活块队列。
+		if activeToolSlot != nil && activeToolSlot != slot && activeToolSlot.progress.complete() {
+			finishToolSlot(activeToolSlot)
+		}
+
+		// 仅当当前无其他活跃块、轮到队首未闭合槽位、已获得非空函数名且已有参数到达时立即开块直推。
+		if activeToolSlot == nil {
+			head := firstUnclosedToolSlot()
+			if head != nil && head.name != "" && (head == slot && argChunk != "" || head.pendingArg.Len() > 0) {
+				startToolSlot(head)
+			}
+		}
+
+		if argChunk != "" {
+			if slot == activeToolSlot {
+				emitToolArgDelta(slot, argChunk)
+			} else {
+				queuedToolArgBytes += len(argChunk)
+				if queuedToolArgBytes > maxAnthropicQueuedToolArgBytes {
+					return false
+				}
+				slot.pendingArg.WriteString(argChunk)
+			}
+		}
+		return true
+	}
+
+	localLimit := false
+	rawFinishReason := ""
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
+	streamErrCode := ""
 	sawChoices := false
 	var timings nativeTimings
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
@@ -189,28 +471,37 @@ func (s *Service) forwardAnthropicStream(
 				if err != nil {
 					var upErr *UpstreamStatusError
 					if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
-						streamStatus, streamErrMsg = upErr.StatusCode, upErr.Message
+						streamStatus, streamErrMsg, streamErrCode = upErr.StatusCode, upErr.Message, upErr.ErrorCode
 					} else {
 						streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
 					}
 					break
 				}
 				timings.observeChunk(target.DeploymentID, chunk, sawChoices)
-				if pt, ct := extractUsageInts(chunk); pt > 0 || ct > 0 {
-					if pt > 0 {
+				if usage, ok := chunk["usage"].(map[string]any); ok {
+					pt, ct := reportedChatCounts(usage)
+					total := reportedTokenCount(usage, "total_tokens")
+					if pt >= 0 {
 						promptTok = pt
+						hasReportedPrompt = true
 					}
-					if ct > 0 {
+					if ct >= 0 {
 						compTok = ct
+						hasReportedComp = true
+					}
+					if !hasReportedComp && hasReportedPrompt && total >= promptTok {
+						compTok = total - promptTok
+						hasReportedComp = true
+					} else if !hasReportedPrompt && hasReportedComp && total >= compTok {
+						promptTok = total - compTok
+						hasReportedPrompt = true
 					}
 				}
 				if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
 					sawChoices = true
 					ch, _ := choices[0].(map[string]any)
-					if fr, _ := ch["finish_reason"].(string); fr == "tool_calls" {
-						stopReason = "tool_use"
-					} else if fr == "length" {
-						stopReason = "max_tokens"
+					if fr, _ := ch["finish_reason"].(string); strings.TrimSpace(fr) != "" {
+						rawFinishReason = strings.TrimSpace(fr)
 					}
 					delta, _ := ch["delta"].(map[string]any)
 					if delta != nil {
@@ -218,11 +509,15 @@ func (s *Service) forwardAnthropicStream(
 						if rDelta == "" {
 							rDelta, _ = delta["reasoning"].(string)
 						}
-						cDelta, _ := delta["content"].(string)
-						if len(openToolOrder) > 0 && (rDelta != "" || cDelta != "") {
-							// 同一个工具的 JSON 参数可能跨越中间的文字片段。仅暂存交错文本，
-							// 不能提前关闭后又新建第二个相同工具调用。
+						cDelta := extractAnthropicTextFromOpenAI(delta["content"])
+						if hasOpenTools() && (rDelta != "" || cDelta != "") && allOpenToolsComplete() {
+							closeToolBlocks()
+							flushPending()
+						}
+						if hasOpenTools() && (rDelta != "" || cDelta != "") {
+							// 同一工具的参数 JSON 可能跨帧夹杂文本，先暂存待工具闭合后按序刷出。
 							if !queueText("thinking", rDelta) || !queueText("text", cDelta) {
+								localLimit = true
 								streamStatus, streamErrMsg = http.StatusBadGateway, "工具交错文本超出限制"
 								break
 							}
@@ -230,47 +525,29 @@ func (s *Service) forwardAnthropicStream(
 							emitText("thinking", rDelta)
 							emitText("text", cDelta)
 						}
-						if tcList, ok := delta["tool_calls"].([]any); ok && len(tcList) > 0 {
-							stopReason = "tool_use"
+
+						var tcList []any
+						if rawTCs, ok := delta["tool_calls"].([]any); ok && len(rawTCs) > 0 {
+							tcList = rawTCs
+						} else if legacyFn, ok := delta["function_call"].(map[string]any); ok && len(legacyFn) > 0 {
+							tcList = []any{map[string]any{"index": 0, "function": legacyFn}}
+						}
+						if len(tcList) > 0 {
+							argLimitExceeded := false
 							for _, tcItem := range tcList {
 								tcm, ok := tcItem.(map[string]any)
 								if !ok {
 									continue
 								}
-								fn, _ := tcm["function"].(map[string]any)
-								tcID, _ := tcm["id"].(string)
-								tcName, _ := fn["name"].(string)
-								argChunk, _ := fn["arguments"].(string)
-								if tcID == "" && tcName == "" && argChunk == "" {
-									continue
+								if !handleToolDelta(tcm) {
+									argLimitExceeded = true
+									break
 								}
-								oaiIdx := resolveStreamToolCallIndex(tcm, tcID, toolBlockByOAI, toolIDToOAI, lastToolOAIIdx)
-								lastToolOAIIdx = oaiIdx
-								blkIdx, opened := toolBlockByOAI[oaiIdx]
-								if !opened {
-									closeSingleBlock()
-									blkIdx = nextBlockIdx
-									nextBlockIdx++
-									toolBlockByOAI[oaiIdx] = blkIdx
-									openToolOrder = append(openToolOrder, blkIdx)
-									if tcID == "" {
-										tcID = "toolu_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-									}
-									toolIDToOAI[tcID] = oaiIdx
-									emit("content_block_start", map[string]any{
-										"type": "content_block_start", "index": blkIdx,
-										"content_block": map[string]any{"type": "tool_use", "id": tcID, "name": tcName, "input": map[string]any{}},
-									})
-								} else if tcID != "" {
-									toolIDToOAI[tcID] = oaiIdx
-								}
-								if argChunk != "" {
-									accRunes += utf8.RuneCountInString(argChunk)
-									emit("content_block_delta", map[string]any{
-										"type": "content_block_delta", "index": blkIdx,
-										"delta": map[string]any{"type": "input_json_delta", "partial_json": argChunk},
-									})
-								}
+							}
+							if argLimitExceeded {
+								localLimit = true
+								streamStatus, streamErrMsg = http.StatusBadGateway, "并发工具调用暂存参数超出限制"
+								break
 							}
 						}
 					}
@@ -291,25 +568,30 @@ func (s *Service) forwardAnthropicStream(
 		streamStatus = 499
 		streamErrMsg = "客户端在 Anthropic 流式输出途中断开连接"
 	} else if streamStatus != http.StatusOK {
+		errObj := map[string]string{
+			"type":    anthropicErrorType(streamStatus),
+			"message": RedactSecretText(streamErrMsg),
+		}
+		if strings.TrimSpace(streamErrCode) != "" {
+			errObj["code"] = strings.TrimSpace(streamErrCode)
+		}
 		emit("error", map[string]any{
-			"type": "error",
-			"error": map[string]string{
-				"type":    anthropicErrorType(streamStatus),
-				"message": RedactSecretText(streamErrMsg),
-			},
+			"type":  "error",
+			"error": errObj,
 		})
 	} else {
-		for _, p := range pending {
-			emitText(p.kind, p.body.String())
-		}
+		// 先闭合所有活跃及排队中的工具块，再刷出暂存文本并闭合末块，确保严格单活块生命周期。
 		closeOpenBlock()
-		if compTok == 0 {
+		flushPending()
+		closeSingleBlock()
+		if !hasReportedComp {
 			compTok = (accRunes + 2) / 3
 		}
+		stopReason := mapAnthropicStopReason(rawFinishReason, emittedToolUse)
 		emit("message_delta", map[string]any{
 			"type":  "message_delta",
 			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
-			"usage": map[string]any{"output_tokens": compTok},
+			"usage": map[string]any{"input_tokens": promptTok, "output_tokens": compTok},
 		})
 		emit("message_stop", map[string]any{"type": "message_stop"})
 		if writeFailed || r.Context().Err() != nil {
@@ -328,7 +610,8 @@ func (s *Service) forwardAnthropicStream(
 		return true, &UpstreamStatusError{
 			StatusCode:        streamStatus,
 			Message:           RedactSecretText(streamErrMsg),
-			ShouldTripCircuit: streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout,
+			ErrorCode:         strings.TrimSpace(streamErrCode),
+			ShouldTripCircuit: !localLimit && (streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout),
 		}
 	}
 	return true, nil
@@ -363,7 +646,7 @@ func (s *Service) writeAnthropicUnary(
 	if !isStream {
 		blocks := make([]map[string]any, 0, 2+len(toolUses))
 		if thinking != "" {
-			blocks = append(blocks, map[string]any{"type": "thinking", "thinking": thinking})
+			blocks = append(blocks, map[string]any{"type": "thinking", "thinking": thinking, "signature": ""})
 		}
 		if text != "" || len(toolUses) == 0 {
 			blocks = append(blocks, map[string]any{"type": "text", "text": text})
@@ -393,7 +676,7 @@ func (s *Service) writeAnthropicUnary(
 	emit("message_start", map[string]any{"type": "message_start", "message": map[string]any{"id": msgID, "type": "message", "role": "assistant", "model": modelName, "content": []any{}, "stop_reason": nil, "stop_sequence": nil, "usage": map[string]any{"input_tokens": inTok, "output_tokens": 0}}})
 	idx := 0
 	if thinking != "" {
-		emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "thinking", "thinking": ""}})
+		emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
 		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "thinking_delta", "thinking": thinking}})
 		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
 		idx++
@@ -401,27 +684,6 @@ func (s *Service) writeAnthropicUnary(
 	emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "text", "text": ""}})
 	emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "text_delta", "text": text}})
 	emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
-	emit("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil}, "usage": map[string]any{"output_tokens": outTok}})
+	emit("message_delta", map[string]any{"type": "message_delta", "delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil}, "usage": map[string]any{"input_tokens": inTok, "output_tokens": outTok}})
 	emit("message_stop", map[string]any{"type": "message_stop"})
-}
-
-// resolveStreamToolCallIndex 从 OpenAI 流式 delta.tool_calls 条目提取稳定工具调用序号；缺失 index 时按工具 ID 或活跃槽位兜底。
-func resolveStreamToolCallIndex(tcm map[string]any, tcID string, active map[int]int, idToIdx map[string]int, lastIdx int) int {
-	if rawIdx, exists := tcm["index"]; exists && rawIdx != nil {
-		switch v := rawIdx.(type) {
-		case float64:
-			return int(v)
-		case int:
-			return v
-		case int64:
-			return int(v)
-		}
-	}
-	if tcID != "" {
-		if existing, ok := idToIdx[tcID]; ok {
-			return existing
-		}
-		return len(active)
-	}
-	return lastIdx
 }

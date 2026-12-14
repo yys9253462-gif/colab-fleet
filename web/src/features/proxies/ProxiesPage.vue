@@ -164,7 +164,7 @@ const testMutation = useMutation({
   },
   onSuccess: (res) => {
     ui.notify(
-      res.healthy > 0 ? "success" : "error",
+      res.healthy > 0 ? "success" : res.tested > 0 ? "error" : "info",
       maskProxyText(res.message) || `并发测活完成：通过 ${res.healthy}/${res.tested}`,
       res.cancelled ? "已取消 " + res.cancelled + " 个，已刷新落库结果" : res.failed > 0 ? `失败 ${res.failed} 个，可在下方明细查看诊断` : undefined
     );
@@ -299,6 +299,7 @@ const overview = computed(() => overviewQuery.data.value);
 const subscriptions = computed(() => overview.value?.subscriptions ?? []);
 const regions = computed(() => overview.value?.regions ?? []);
 const allNodes = computed(() => overview.value?.nodes ?? []);
+const hasEnabledNodes = computed(() => allNodes.value.some(node => node.enabled));
 
 watch(subscriptions, (list) => {
   if (activeSubFilterId.value !== "ALL" && !list.some((s) => s.id === activeSubFilterId.value)) {
@@ -329,6 +330,7 @@ function toggleSubFilter(subId: string): void {
 }
 
 function runTestAll(): void {
+  if (!hasEnabledNodes.value) return;
   testMutation.mutate({ scope: "all", payload: { timeout_seconds: 6 } });
 }
 
@@ -388,7 +390,8 @@ function runTestNode(node: ProxyNodeOut): void {
         </button>
         <button
           type="button"
-          :disabled="testingScope !== null || allNodes.length === 0"
+          :disabled="testingScope !== null || !hasEnabledNodes"
+          :title="!hasEnabledNodes ? '请先启用至少一个代理节点' : undefined"
           class="nexus-btn-secondary min-h-11 sm:min-h-9"
           @click="runTestAll"
         >

@@ -7,8 +7,10 @@ import (
 
 // AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
 type AllocationReceipt struct {
-	Started    bool
-	HTTPStatus int
+	CleanupWarning string // 归属确认之外的额外风险，不包含实例标识
+	StopRetry      bool   // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
+	Started        bool
+	HTTPStatus     int
 }
 
 func (r *AllocationReceipt) send(client *http.Client, req *http.Request) (*http.Response, error) {

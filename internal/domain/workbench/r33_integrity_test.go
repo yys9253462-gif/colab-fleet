@@ -82,7 +82,7 @@ func TestR33SnippetVersion(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = s.UpdateSnippet(t.Context(), base.ID, p)
-		if (err == nil) != (i == 0) {
+		if i == 0 && err != nil || i == 1 && !errors.Is(err, ErrSnippetConflict) {
 			t.Fatal("并发版本校验错误", i, err)
 		}
 	}
@@ -127,8 +127,10 @@ func TestR33FileLockIdentity(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX flock，另在 Linux 执行")
 	}
-	cmd := exec.Command(findLocalPython(t), "-I", "-B", "testdata/lock_identity.py")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, out)
+	for _, script := range []string{"testdata/lock_identity.py", "testdata/r35_save.py"} {
+		cmd := exec.Command(findLocalPython(t), "-I", "-B", script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s %v: %s", script, err, out)
+		}
 	}
 }

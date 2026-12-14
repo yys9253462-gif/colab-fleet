@@ -273,6 +273,8 @@ function validateAllFields(): FieldKey | null {
   return firstInvalid;
 }
 
+class FormValidationError extends Error {}
+
 const createMutation = useMutation({
   mutationFn: async () => {
     const firstInvalid = validateAllFields();
@@ -285,7 +287,7 @@ const createMutation = useMutation({
         behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
         block: "center"
       });
-      throw new Error(fieldErrors[firstInvalid]);
+      throw new FormValidationError(fieldErrors[firstInvalid]);
     }
     const payload: CreateSSHNodeRequest = {
       name: form.name.trim(),
@@ -317,7 +319,9 @@ const createMutation = useMutation({
     emit("created");
   },
   onError: (err) => {
-    const msg = ui.privacyMask ? '错误明细已隐藏' : err instanceof Error ? err.message : "纳管自有主机失败";
+    if (err?.name === "AbortError") return;
+    if (err instanceof FormValidationError) return;
+    const msg = ui.privacyMask ? "错误明细已隐藏" : err instanceof Error ? err.message : "纳管自有主机失败";
     formError.value = msg;
     ui.notify("error", "纳管自有主机失败", msg);
   }

@@ -40,6 +40,13 @@ func (VRAMMatrixRequest) TransformSchema(_ huma.Registry, schema *huma.Schema) *
 	return schema
 }
 
+// 旧版缺省此字段，新版显式 null 表示没有可报告的进度。引用对象需用联合类型声明。
+func (DeploymentLiveStatusResponse) TransformSchema(_ huma.Registry, schema *huma.Schema) *huma.Schema {
+	p := schema.Properties["startup_progress"]
+	schema.Properties["startup_progress"] = &huma.Schema{Description: p.Description, AnyOf: []*huma.Schema{p, {Type: huma.TypeNull}}}
+	return schema
+}
+
 func mapServiceError(err error) error {
 	if err == nil {
 		return nil

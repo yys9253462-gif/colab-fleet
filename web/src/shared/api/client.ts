@@ -232,8 +232,12 @@ export async function apiFetch<T>(
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal
     });
-    if (!options.skipAuth) handleUnauthorizedResponse(res.status, requestToken);
     if (sessionChanged()) throw createAbortError("会话已切换");
+    if (!options.skipAuth && res.status === 401) {
+      // 登出钩子会同步清空令牌。已经确认属于当前会话的拒绝仍须让实时流和终端停止重连。
+      handleUnauthorizedResponse(res.status, requestToken);
+      throw new ApiError(401, translateHttpError(401, null));
+    }
     rawText = await res.text();
     if (sessionChanged()) throw createAbortError("会话已切换");
     if (res.ok && options.onServerDate) {
@@ -241,6 +245,7 @@ export async function apiFetch<T>(
       if (Number.isFinite(serverDate)) options.onServerDate(serverDate);
     }
   } catch (err) {
+    if (err instanceof ApiError) throw err;
     if (sessionChanged()) throw createAbortError("会话已切换");
     // 保留非超时的主动取消 / 会话切换 AbortError 语义，供查询框架与组件卸载路径正确识别。
     if (!timedOut && (externalSignal?.aborted || isAbortError(err))) {

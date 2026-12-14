@@ -8,6 +8,8 @@ export NEXUS_GGUF_QUANT="{{QUANT_TAG}}"
 export NEXUS_GGUF_CTX="{{CTX_SIZE}}"
 export NEXUS_GGUF_NGL="{{NGL}}"
 export NEXUS_GGUF_PORT="{{PORT}}"
+export NEXUS_GGUF_CHAT_TEMPLATE="{{CHAT_TEMPLATE}}"
+export NEXUS_GGUF_DISABLE_JINJA="{{DISABLE_JINJA}}"
 export HF_XET_HIGH_PERFORMANCE="1"
 if "${NEXUS_MM_PY:-python3}" -c "import hf_transfer" >/dev/null 2>&1; then
   export HF_HUB_ENABLE_HF_TRANSFER="1"
@@ -37,10 +39,13 @@ fi
 export HF_HUB_DOWNLOAD_TIMEOUT="60"
 export HF_HUB_DISABLE_PROGRESS_BARS="1"
 
-# 阶段 A：按需自动安装原生 CUDA 加速 llama-server（已有且可执行则 0 秒跳过）
-if command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1; then
-  echo "[自检通过] 已检测到原生 llama-server，跳过重复安装"
+# 阶段 A：按需自动安装原生 CUDA 加速 llama-server（已有且支持 --jinja 则 0 秒跳过，旧版则自动升级）
+if command -v llama-server >/dev/null 2>&1 && llama-server --version >/dev/null 2>&1 && llama-server --help 2>&1 | grep -q -- "--jinja"; then
+  echo "[自检通过] 已检测到支持 Jinja 工具调用的原生 llama-server，跳过重复安装"
 else
+  if command -v llama-server >/dev/null 2>&1; then
+    echo "[引擎升级] 检测到节点现有 llama-server 版本偏旧（未支持 --jinja 工具调用），正在拉取新版..."
+  fi
   python3 - <<'__NEXUS_GGUF_INSTALLER__'
 {{GGUF_INSTALLER_PY}}
 __NEXUS_GGUF_INSTALLER__
@@ -88,8 +93,15 @@ if command -v llama-server >/dev/null 2>&1; then
   if printf "%s" "$LLAMA_HELP" | grep -q -- "--metrics"; then
     LLAMA_EXTRA_FLAGS+=("--metrics")
   fi
-  if printf "%s" "$LLAMA_HELP" | grep -q -- "--jinja"; then
-    LLAMA_EXTRA_FLAGS+=("--jinja")
+  if [ "${NEXUS_GGUF_DISABLE_JINJA:-0}" != "1" ]; then
+    if printf "%s" "$LLAMA_HELP" | grep -q -- "--jinja"; then
+      LLAMA_EXTRA_FLAGS+=("--jinja")
+    else
+      echo "[星穹GGUF] 警告：当前 llama-server 未提供 --jinja 参数，函数与工具调用可能受限"
+    fi
+  fi
+  if [ -n "${NEXUS_GGUF_CHAT_TEMPLATE:-}" ] && printf "%s" "$LLAMA_HELP" | grep -q -- "--chat-template"; then
+    LLAMA_EXTRA_FLAGS+=("--chat-template" "$NEXUS_GGUF_CHAT_TEMPLATE")
   fi
   if printf "%s" "$LLAMA_HELP" | grep -q -- "--reasoning-format"; then
     if printf "%s" "$LLAMA_HELP" | grep -A 4 -- "--reasoning-format" | grep -qi "auto"; then
@@ -100,9 +112,15 @@ if command -v llama-server >/dev/null 2>&1; then
       LLAMA_EXTRA_FLAGS+=("--reasoning-format" "auto")
     fi
   fi
+  echo "[星穹GGUF] 启动附加参数：${LLAMA_EXTRA_FLAGS[*]}"
   exec llama-server -m "$LOCAL_GGUF" --alias "$NEXUS_GGUF_REPO" --host 127.0.0.1 --port "$NEXUS_GGUF_PORT" -c "$NEXUS_GGUF_CTX" -ngl "$NEXUS_GGUF_NGL" "${LLAMA_EXTRA_FLAGS[@]}"
 else
-  exec python3 -m llama_cpp.server --model "$LOCAL_GGUF" --model_alias "$NEXUS_GGUF_REPO" --host 127.0.0.1 --port "$NEXUS_GGUF_PORT" --n_ctx "$NEXUS_GGUF_CTX" --n_gpu_layers "$NEXUS_GGUF_NGL"
+  echo "[功能告警] 已回退至 llama-cpp-python 服务端，原生 Jinja 工具模板解析不可用；已尝试启用 chatml-function-calling 兼容模式"
+  PY_LLAMA_FLAGS=()
+  if python3 -m llama_cpp.server --help 2>&1 | grep -q -- "--chat_format"; then
+    PY_LLAMA_FLAGS+=("--chat_format" "chatml-function-calling")
+  fi
+  exec python3 -m llama_cpp.server --model "$LOCAL_GGUF" --model_alias "$NEXUS_GGUF_REPO" --host 127.0.0.1 --port "$NEXUS_GGUF_PORT" --n_ctx "$NEXUS_GGUF_CTX" --n_gpu_layers "$NEXUS_GGUF_NGL" "${PY_LLAMA_FLAGS[@]}"
 fi
 __NEXUS_GGUF_RUNNER__
 chmod 700 "$RUNNER_SCRIPT"

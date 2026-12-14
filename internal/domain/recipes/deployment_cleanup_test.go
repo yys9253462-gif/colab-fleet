@@ -49,6 +49,7 @@ func TestDeploymentCleanupBatch(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			ctx := context.Background()
 			_, store, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
+			insertTestNode(t, store, "batch", "测试卡", "G4", 96, 236, "simulation", core.UTCNowISO())
 			counter := &cleanupCounter{base: store.SQL.Driver(), dsn: store.DSN}
 			conn := sql.OpenDB(counter)
 			conn.SetMaxOpenConns(1)
@@ -85,7 +86,9 @@ func TestDeploymentCleanupBatch(t *testing.T) {
 					t.Fatal(err)
 				}
 			} else {
-				svc.stopReplacedAfterFailedDeploy(ctx, deps)
+				if _, err := svc.settleGPUChange(ctx, "batch", "simulation", deps); err != nil {
+					t.Fatal(err)
+				}
 			}
 			t.Logf("%d 个部署，回写 SQL %d 条", size, counter.calls)
 			if counter.calls > 3 {
@@ -116,7 +119,9 @@ func TestReplacementCleanupUsesCommittedBindings(t *testing.T) {
 	if _, err := store.SQL.Exec(`UPDATE recipe_deployments SET status='failed' WHERE id=?`, deps[1].ID); err != nil {
 		t.Fatal(err)
 	}
-	svc.stopReplacedAfterFailedDeploy(ctx, deps)
+	if _, err := svc.settleGPUChange(ctx, "node-stop-receipt", "live", deps); err != nil {
+		t.Fatal(err)
+	}
 	var enabled, otherDisabled int
 	var status string
 	if err := store.SQL.QueryRow(`SELECT (SELECT enabled FROM gateway_keys WHERE id='new-binding'), (SELECT COUNT(*) FROM gateway_keys WHERE enabled=0 AND id<>'new-binding'), status FROM recipe_deployments WHERE id=?`, deps[1].ID).Scan(&enabled, &otherDisabled, &status); err != nil {

@@ -50,7 +50,8 @@ var (
 	ErrEmptyMasterKey = errors.New("保险箱主密钥为空或未初始化，禁止执行加解密")
 
 	// linkFileFunc 默认调用 os.Link，单测可替换以真实模拟不支持硬链接的文件系统错误。
-	linkFileFunc = os.Link
+	linkFileFunc      = os.Link
+	vaultLockFileFunc = tryVaultLock
 	// renameFileFunc 默认调用 os.Rename，单测可替换以验证原子重命名失败时不残留损坏主密钥文件。
 	renameFileFunc = os.Rename
 
@@ -506,12 +507,61 @@ func openVaultGuard(dir string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	ok, err := tryVaultLock(f)
+	ok, err := vaultLockFileFunc(f)
+	// 某些卷支持独占创建但不支持文件锁。只有明确缺少锁能力时继续使用
+	// 下层 O_EXCL 占位与原子改名；占用、权限和其他 I/O 故障仍按原规则处理。
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.ENOLCK) ||
+		errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) ||
+		(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(1)) || errors.Is(err, syscall.Errno(50)))) {
+		return f, nil
+	}
 	if !ok || err != nil {
 		f.Close()
 		return nil, err
 	}
 	return f, nil
+}
+
+// Windows 的 Lstat 和目录项可能延迟到 SameFile 才按路径读取文件编号。
+// 在取得快照时即固定句柄身份，避免旧快照误指向随后创建的同名新文件。
+func vaultMarkerSnapshot(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return info, err
+	}
+	if runtime.GOOS != "windows" {
+		return info, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
+// 文件锁可能只在单机生效。对同代占位用目录的独占创建串行化回收和正常释放，
+// 再复核原文件身份和时刻。只删除已转移到本次私有目录的文件，避免删除新发布者的锁。
+func retireVaultInitMarker(path string, observed os.FileInfo, staleAge time.Duration) bool {
+	if observed == nil || !observed.Mode().IsRegular() {
+		return false
+	}
+	claim := fmt.Sprintf("%s.retire-%x", path, observed.ModTime().UnixNano())
+	if err := os.Mkdir(claim, 0700); err != nil {
+		return false
+	}
+	defer os.Remove(claim)
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(observed, current) || !current.ModTime().Equal(observed.ModTime()) ||
+		(staleAge > 0 && time.Since(current.ModTime()) < staleAge) {
+		return false
+	}
+	retired := filepath.Join(claim, "marker")
+	if err := os.Rename(path, retired); err != nil {
+		return false
+	}
+	_ = os.Remove(retired)
+	return true
 }
 
 // publishMasterKeyLockedRename 在不支持硬链接的挂载卷上通过独立锁文件串行保护，再将已落盘的完整临时文件原子重命名为 master.key。
@@ -528,6 +578,11 @@ func publishMasterKeyLockedRename(dir, path, tmpPath string) error {
 			defer guard.Close()
 			break
 		}
+		// 其他进程可能已原子发布，仍在同步目录或清理自己的占位。读取完整文件
+		// 无需排队争夺发布权，只有通过与首次读取相同的完整性检查才可提前返回。
+		if data, readErr := os.ReadFile(path); readErr == nil && isCompleteMasterKeyPayload(data) {
+			return nil
+		}
 		if !time.Now().Before(deadline) {
 			return errors.New("等待保险箱发布保护锁超时")
 		}
@@ -543,10 +598,18 @@ func publishMasterKeyLockedRename(dir, path, tmpPath string) error {
 		lockFile, lockErr := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if lockErr == nil {
 			_, _ = lockFile.WriteString(strconv.Itoa(os.Getpid()) + " " + time.Now().UTC().Format(time.RFC3339Nano) + "\n")
+			owned, statErr := lockFile.Stat()
 			_ = lockFile.Close()
-			defer func() {
-				_ = os.Remove(lockPath)
-			}()
+			if statErr != nil {
+				return fmt.Errorf("读取保险箱初始化标识失败: %w", statErr)
+			}
+			// Windows 在关闭写句柄时才确定最后修改时间。
+			if after, e := os.Lstat(lockPath); e == nil && os.SameFile(owned, after) {
+				owned = after
+			} else {
+				return errors.New("保险箱初始化锁已变更")
+			}
+			defer retireVaultInitMarker(lockPath, owned, 0)
 
 			if _, statErr := os.Stat(path); statErr == nil {
 				return nil
@@ -554,6 +617,9 @@ func publishMasterKeyLockedRename(dir, path, tmpPath string) error {
 				return fmt.Errorf("检查保险箱文件状态失败: %w", statErr)
 			}
 
+			if current, err := os.Lstat(lockPath); err != nil || !os.SameFile(owned, current) {
+				return errors.New("保险箱初始化锁已被回收")
+			}
 			if renameErr := renameFileFunc(tmpPath, path); renameErr != nil {
 				if data, rErr := os.ReadFile(path); rErr == nil && isCompleteMasterKeyPayload(data) {
 					return nil
@@ -568,9 +634,10 @@ func publishMasterKeyLockedRename(dir, path, tmpPath string) error {
 			return fmt.Errorf("创建保险箱初始化锁失败: %w", lockErr)
 		}
 
-		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) >= vaultLockStaleAge {
-			_ = os.Remove(lockPath)
-			continue
+		if info, statErr := os.Lstat(lockPath); statErr == nil && time.Since(info.ModTime()) >= vaultLockStaleAge {
+			if snapshot, err := vaultMarkerSnapshot(lockPath); err == nil && retireVaultInitMarker(lockPath, snapshot, vaultLockStaleAge) {
+				continue
+			}
 		}
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("等待保险箱主密钥初始化锁超时（锁文件 %s 未释放，请检查存储卷状态）", vaultInitLockName)
@@ -711,8 +778,8 @@ func cleanupStaleVaultTempFiles(dir, keyFile string) {
 			if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) >= lockStaleAge {
 				if guard, _ := openVaultGuard(dir); guard != nil {
 					lockPath := filepath.Join(dir, name)
-					if current, err := os.Lstat(lockPath); err == nil && os.SameFile(info, current) && time.Since(current.ModTime()) >= lockStaleAge {
-						_ = os.Remove(lockPath)
+					if snapshot, err := vaultMarkerSnapshot(lockPath); err == nil {
+						retireVaultInitMarker(lockPath, snapshot, lockStaleAge)
 					}
 					guard.Close()
 				}

@@ -412,10 +412,9 @@ func (w *panicGuardResponseWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-func (w *panicGuardResponseWriter) Flush() {
-	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
-		fl.Flush()
-	}
+func (w *panicGuardResponseWriter) Flush() { _ = w.FlushError() }
+func (w *panicGuardResponseWriter) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *panicGuardResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {

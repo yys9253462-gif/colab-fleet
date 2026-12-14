@@ -249,6 +249,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
     reqMessages.push({ role: "system", content: systemPrompt.value.trim() });
   }
   for (const m of messages.value.slice(0, -1)) {
+    if (m.role === "assistant" && !m.content && !m.toolCalls?.length) continue;
     reqMessages.push({ role: m.role, content: m.content });
   }
 
@@ -277,6 +278,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       signal: myCtrl.signal
     });
 
+    if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
     if (!res.ok) {
       const errBody = await res.text();
       let parsed: Record<string, unknown> | null = null;
@@ -309,13 +311,21 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       if (toolCalls) assistantMsg.toolCalls = toolCalls.map(call => ({ ...call }));
       scheduleScrollToBottom();
     };
+    // abort 事件同步派发，此时控制器仍归本次请求所有。先冲刷末帧，再允许下一轮接管。
+    const flush = () => {
+      if (frame) cancelAnimationFrame(frame);
+      buffer.isThinking = false;
+      if (myCtrl.signal.aborted) buffer.interrupted = true;
+      paint();
+    };
+    myCtrl.signal.addEventListener("abort", flush, { once: true });
     try {
       await readChatReply(res, buffer, started, () => {
-        if (!frame) frame = requestAnimationFrame(paint);
+        if (!frame && !myCtrl.signal.aborted && !isUnmounted) frame = requestAnimationFrame(paint);
       });
     } finally {
-      if (frame) cancelAnimationFrame(frame);
-      paint();
+      myCtrl.signal.removeEventListener("abort", flush);
+      if (!myCtrl.signal.aborted) flush();
     }
 
     if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
@@ -597,7 +607,7 @@ onBeforeUnmount(() => {
                 <span class="inline-flex items-center gap-1">
                   <ChevronDown v-if="msg.reasoningOpen" class="h-3.5 w-3.5" />
                   <ChevronRight v-else class="h-3.5 w-3.5" />
-                  {{ msg.isThinking ? "正在深度思考中..." : "深度思考完成" }}
+                  {{ msg.isThinking ? "正在深度思考中..." : msg.interrupted ? "思考已停止" : "深度思考完成" }}
                 </span>
                 <span class="font-mono text-[10px] text-nexus-muted">
                   {{ msg.thinkingMs ? `${(msg.thinkingMs / 1000).toFixed(1)} 秒 · ` : "" }}{{ msg.reasoning.length }} 字
@@ -713,7 +723,7 @@ onBeforeUnmount(() => {
             </template>
             <div v-else class="text-nexus-muted">
               {{
-                streaming
+                streaming && idx === messages.length - 1
                   ? msg.isThinking
                     ? "正在整理思路，正文即将输出..."
                     : "正在连接推理节点并流式生成..."
@@ -725,7 +735,7 @@ onBeforeUnmount(() => {
 
             <!-- 遥测底条：首字延迟、总耗时、吐字速率 + 重生成 / 复制 / 删除 -->
             <div
-              v-if="msg.role === 'assistant' && (msg.content || msg.toolCalls?.length)"
+              v-if="msg.role === 'assistant' && (msg.content || msg.reasoning || msg.toolCalls?.length)"
               class="flex flex-wrap items-center justify-between gap-2 border-t border-nexus-border/50 pt-1.5 text-[10px] text-nexus-muted"
             >
               <div class="flex flex-wrap items-center gap-2 font-mono tabular-nums">

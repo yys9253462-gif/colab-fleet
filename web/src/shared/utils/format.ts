@@ -269,16 +269,9 @@ export function maskEmail(email: string | null | undefined, enabled = true): str
   if (!text) return "--";
   if (!enabled) return text;
   const atIndex = text.indexOf("@");
-  if (atIndex <= 0) {
-    return maskSensitive(text, true, 2, 2);
-  }
-  const local = text.slice(0, atIndex);
-  const domain = text.slice(atIndex);
-  const maskedLocal =
-    local.length <= 2
-      ? `${local.slice(0, 1)}***`
-      : `${local.slice(0, 2)}***${local.slice(-1)}`;
-  return `${maskedLocal}${domain}`;
+  if (atIndex <= 0 || text.lastIndexOf("@") !== atIndex) return "***";
+  const local = Array.from(text.slice(0, atIndex));
+  return local.slice(0, local.length <= 2 ? 1 : 2).join("") + "***" + text.slice(atIndex);
 }
 
 export interface PrivacyMaskTarget {

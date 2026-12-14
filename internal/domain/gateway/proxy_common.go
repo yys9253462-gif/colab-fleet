@@ -456,6 +456,7 @@ func decodeChatCompletion(body []byte) (map[string]any, error) {
 		}
 	}
 	MirrorChatReasoningResponse(completion)
+	normalizeChatCompletionToolCalls(completion)
 	return completion, nil
 }
 
@@ -513,29 +514,61 @@ func extractUsageInts(payload map[string]any) (promptTokens, completionTokens in
 }
 
 func estimateChatPromptTokens(payload map[string]any) int {
-	msgs, ok := payload["messages"].([]any)
-	if !ok {
-		return 0
-	}
 	var sb strings.Builder
-	for _, m := range msgs {
-		mm, ok := m.(map[string]any)
-		if !ok {
-			continue
+	writeField := func(v any) {
+		switch s := v.(type) {
+		case string:
+			if strings.TrimSpace(s) != "" {
+				sb.WriteString(s)
+				sb.WriteByte(' ')
+			}
+		case map[string]any, []any:
+			if b, err := marshalJSONNoEscape(s); err == nil && len(b) > 0 {
+				sb.Write(b)
+				sb.WriteByte(' ')
+			}
 		}
-		if c, ok := mm["content"].(string); ok {
-			sb.WriteString(c)
-			sb.WriteByte(' ')
-		} else if parts, ok := mm["content"].([]any); ok {
-			for _, p := range parts {
-				if pm, ok := p.(map[string]any); ok {
-					if txt, ok := pm["text"].(string); ok {
-						sb.WriteString(txt)
-						sb.WriteByte(' ')
+	}
+	if msgs, ok := payload["messages"].([]any); ok {
+		for _, m := range msgs {
+			mm, ok := m.(map[string]any)
+			if !ok {
+				continue
+			}
+			if c, ok := mm["content"].(string); ok {
+				sb.WriteString(c)
+				sb.WriteByte(' ')
+			} else if parts, ok := mm["content"].([]any); ok {
+				for _, p := range parts {
+					if pm, ok := p.(map[string]any); ok {
+						if txt, ok := pm["text"].(string); ok {
+							sb.WriteString(txt)
+							sb.WriteByte(' ')
+						}
+					}
+				}
+			}
+			if fc, ok := mm["function_call"].(map[string]any); ok {
+				writeField(fc["name"])
+				writeField(fc["arguments"])
+			}
+			if tcs, ok := mm["tool_calls"].([]any); ok {
+				for _, tcItem := range tcs {
+					if tc, ok := tcItem.(map[string]any); ok {
+						if fn, ok := tc["function"].(map[string]any); ok {
+							writeField(fn["name"])
+							writeField(fn["arguments"])
+						}
 					}
 				}
 			}
 		}
+	}
+	if tools, ok := payload["tools"].([]any); ok && len(tools) > 0 {
+		writeField(tools)
+	}
+	if fns, ok := payload["functions"].([]any); ok && len(fns) > 0 {
+		writeField(fns)
 	}
 	return estimateTokens(sb.String())
 }
@@ -549,6 +582,11 @@ func (s *Service) upstreamTimeout(ctx context.Context) int {
 }
 
 // 在 JSON 转发和协议转换之前检查所有嵌套内容块，包括工具返回的媒体。
+func isInlineMediaURL(s string) bool {
+	s = strings.TrimSpace(s)
+	return len(s) >= 5 && strings.EqualFold(s[:5], "data:")
+}
+
 func inlineMediaOnly(value any) bool {
 	switch v := value.(type) {
 	case []any:
@@ -559,14 +597,37 @@ func inlineMediaOnly(value any) bool {
 		}
 	case map[string]any:
 		kind, _ := v["type"].(string)
+		role := strings.ToLower(strings.TrimSpace(asString(v["role"])))
 		for k, elem := range v {
 			switch strings.ToLower(k) {
+			case "tools", "functions", "tool_calls", "function_call",
+				"response_format", "guided_json", "structured_outputs",
+				"metadata", "chat_template_kwargs", "tool_choice":
+				// 工具声明、调用参数、结构化输出定义与非媒体元数据属于业务结构，不能按多模态内容块解释。
+				continue
+			case "content":
+				// role 为 tool/function 且直接以非数组 JSON 对象回传业务数据时，转发前会统一序列化为纯文本，不触发上游媒体抓取。
+				if (role == "tool" || role == "function") {
+					if obj, ok := elem.(map[string]any); ok {
+						objTyp := strings.ToLower(strings.TrimSpace(asString(obj["type"])))
+						if objTyp != "image_url" && objTyp != "audio_url" && objTyp != "video_url" && objTyp != "image" {
+							continue
+						}
+					}
+				}
+			case "input":
+				if kind == "tool_use" {
+					continue
+				}
 			case "image_url", "audio_url", "video_url":
+				if elem == nil {
+					continue
+				}
 				url := elem
 				if obj, ok := elem.(map[string]any); ok {
 					url = obj["url"]
 				}
-				if s, ok := url.(string); !ok || !strings.HasPrefix(s, "data:") {
+				if s, ok := url.(string); !ok || !isInlineMediaURL(s) {
 					return false
 				}
 			case "source":
@@ -574,7 +635,7 @@ func inlineMediaOnly(value any) bool {
 					typ, _ := source["type"].(string)
 					if strings.EqualFold(strings.TrimSpace(typ), "url") || kind == "image" && source["url"] != nil {
 						s, _ := source["url"].(string)
-						if !strings.HasPrefix(s, "data:") {
+						if !isInlineMediaURL(s) {
 							return false
 						}
 					}
@@ -589,4 +650,13 @@ func inlineMediaOnly(value any) bool {
 }
 func refreshStreamDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(30 * time.Second))
+}
+
+// 通过包装器取得真实底层 Flush 错误。没有流式能力的响应写入器仍可在返回时一次性发送。
+func flushStream(w http.ResponseWriter) error {
+	err := http.NewResponseController(w).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
 }

@@ -36,6 +36,16 @@ const router = useRouter();
 const polling = ref(false);
 const pollError = ref("");
 const liveStatus = ref<LiveStatus | null>(null);
+const progressDeployment = computed(() => {
+  const live = liveStatus.value;
+  const initial = props.deployment;
+  if (!live || isDeploymentStopped(initial.status) || isDeploymentFailure(initial.status)) return initial;
+  return {
+    ...initial,
+    status: live.ready ? "running" : live.stage === "starting" ? "starting" : initial.status,
+    ready_at: live.ready_at || initial.ready_at
+  };
+});
 let pollTimer: number | null = null;
 let pollAbortCtrl: AbortController | null = null;
 let pollSeq = 0;
@@ -164,7 +174,7 @@ function handleDiagnosisAction(kind: string): void {
 <template>
   <DeployProgressPanel
     :key="deployment.id"
-    :deployment="deployment"
+    :deployment="progressDeployment"
     :host-node="hostNode"
     :protocol="effectiveProtocol"
     :live-status="liveStatus"

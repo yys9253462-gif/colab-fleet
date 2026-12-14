@@ -27,6 +27,7 @@ var (
 	safeHealthRe     = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
 	safeLogFileRe    = regexp.MustCompile(`^(?:/tmp/)?nexus_(?:vllm|gguf|mm|custom)_([1-9][0-9]{0,4})\.log$`)
 	safeIgnoreRe     = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
+	safeParserNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 )
 
 // VLLMParams 描述渲染 vLLM 启动脚本所需的强类型参数。
@@ -39,6 +40,10 @@ type VLLMParams struct {
 	Packages      []string
 	HFEndpoint    string
 	HFToken       string
+	// ToolCallParser 可选工具调用解析器名称（填 none 可显式禁用；留空则由启动器按模型家族与模板自动探测）。
+	ToolCallParser string
+	// ReasoningParser 可选思考过程解析器名称（填 none 可显式禁用；留空则由启动器自动探测）。
+	ReasoningParser string
 	// TrustRemoteCode 是否允许架构预检执行模型仓库自带代码（trust_remote_code），默认关闭以防远端代码执行。
 	TrustRemoteCode bool
 }
@@ -53,6 +58,10 @@ type LlamaParams struct {
 	Port       int
 	HFEndpoint string
 	HFToken    string
+	// ChatTemplate 可选内置聊天模板名称（传给 llama-server --chat-template）。
+	ChatTemplate string
+	// DisableJinja 是否显式关闭 --jinja（默认 false，即自动开启以支持函数/工具调用）。
+	DisableJinja bool
 }
 
 // MultimodalParams 描述渲染图像/音画视频/语音与音乐多模态推理服务启动脚本的参数。
@@ -151,6 +160,7 @@ func SanitizeHTTPSURL(raw string) (string, error) {
 	if s == "" {
 		return "", nil
 	}
+	s = normalizeHFEndpoint(s)
 	if strings.ContainsAny(s, shellForbiddenChars) || !safeHTTPSURLRe.MatchString(s) {
 		return "", fmt.Errorf("镜像地址仅允许合法 https 链接且不得含注入元字符")
 	}
@@ -262,6 +272,14 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	toolParser := strings.TrimSpace(p.ToolCallParser)
+	if toolParser != "" && !safeParserNameRe.MatchString(toolParser) {
+		return "", fmt.Errorf("tool_call_parser 含非法字符: %q", p.ToolCallParser)
+	}
+	reasoningParser := strings.TrimSpace(p.ReasoningParser)
+	if reasoningParser != "" && !safeParserNameRe.MatchString(reasoningParser) {
+		return "", fmt.Errorf("reasoning_parser 含非法字符: %q", p.ReasoningParser)
+	}
 	quantFlags, reqBNB, normQuant := NormalizeVLLMQuantFlags(p.SelectedQuant)
 	if strings.EqualFold(strings.TrimSpace(p.SelectedQuant), Qwen4NativeKVProfile) {
 		if !strings.EqualFold(modelID, Qwen4NativeKVModel) {
@@ -279,7 +297,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		quantFlags = ""
 	}
 	pkgs := sanitizePipList(append([]string{"vllm"}, p.Packages...))
-	portGuard, err := RenderLaunchPortGuard(port, modelID, p.CardStart)
+	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
 	}
@@ -310,6 +328,9 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{TOKENIZER_SETUP}}", tokenizerSetup,
 		"{{WEIGHT_PROGRESS}}", strings.TrimRight(withHFRetry.Replace(mustReadAsset("vllm_weight_progress.py")), "\n"),
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
+		"{{PARSER_PROBE}}", strings.TrimRight(mustReadAsset("vllm_parser_probe.py"), "\n"),
+		"{{TOOL_CALL_PARSER}}", toolParser,
+		"{{REASONING_PARSER}}", reasoningParser,
 		"{{REQUIRE_BNB}}", bnbFlag,
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
 		"{{TRUST_REMOTE_CODE_FLAG}}", trustFlag,
@@ -354,7 +375,11 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	portGuard, err := RenderLaunchPortGuard(port, modelID, p.CardStart)
+	chatTemplate := strings.TrimSpace(p.ChatTemplate)
+	if chatTemplate != "" && !safeParserNameRe.MatchString(chatTemplate) {
+		return "", fmt.Errorf("chat_template 含非法字符: %q", p.ChatTemplate)
+	}
+	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
 	}
@@ -365,6 +390,8 @@ func RenderLlamaLauncher(p LlamaParams) (string, error) {
 		"{{CTX_SIZE}}", strconv.Itoa(ctxSize),
 		"{{NGL}}", strconv.Itoa(ngl),
 		"{{PORT}}", strconv.Itoa(port),
+		"{{CHAT_TEMPLATE}}", chatTemplate,
+		"{{DISABLE_JINJA}}", boolFlag(p.DisableJinja),
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", TokenForEndpoint(hfEndpoint, hfToken),
 		"{{GGUF_INSTALLER_PY}}", mustReadAsset("gguf_installer.py"),
@@ -450,7 +477,7 @@ func RenderMultimodalLauncher(p MultimodalParams) (string, error) {
 	allPkgs := sanitizePipList(append(basePkgs, p.Packages...))
 	envProfile, verifyImports := ResolveMultimodalEnvProfile(modality, modelID, allPkgs)
 	ignores := sanitizeIgnorePatterns(p.IgnorePatterns, preferFP16 == "1")
-	portGuard, err := RenderLaunchPortGuard(port, modelID, p.CardStart)
+	portGuard, err := RenderPortGuardAfterPrelude(port, modelID, p.CardStart)
 	if err != nil {
 		return "", err
 	}
@@ -532,9 +559,16 @@ func VoiceTrainScript() string {
 // TranscriptionServer 返回两种内置语音识别引擎共用的字幕服务。
 func TranscriptionServer() string { return mustReadAsset("transcription_server.py") }
 
+func normalizeHFEndpoint(endpoint string) string {
+	if strings.EqualFold(strings.TrimRight(endpoint, "/"), "https://huggingface.co") {
+		return "https://huggingface.co"
+	}
+	return endpoint
+}
+
 // TokenForEndpoint 防止为非官方镜像渲染凭据，即使最终启动脚本不执行也不泄露。
 func TokenForEndpoint(endpoint, token string) string {
-	if endpoint != "" && !strings.EqualFold(strings.TrimSuffix(endpoint, "/"), "https://huggingface.co") {
+	if endpoint != "" && normalizeHFEndpoint(endpoint) != "https://huggingface.co" {
 		return ""
 	}
 	return token
@@ -542,5 +576,5 @@ func TokenForEndpoint(endpoint, token string) string {
 
 // CustomLauncherPrelude 复用内置引擎的运行目录与模型仓库初始化逻辑。
 func CustomLauncherPrelude(endpoint, token string) string {
-	return strings.NewReplacer("{{HF_ENDPOINT}}", endpoint, "{{HF_TOKEN}}", TokenForEndpoint(endpoint, token)).Replace(mustReadAsset("hf_env.sh")) + "\n" + mustReadAsset("run_dir.sh") + "\n"
+	return strings.NewReplacer("{{HF_ENDPOINT}}", normalizeHFEndpoint(endpoint), "{{HF_TOKEN}}", TokenForEndpoint(endpoint, token)).Replace(mustReadAsset("hf_env.sh")) + "\n" + mustReadAsset("run_dir.sh") + "\n"
 }

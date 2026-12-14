@@ -351,7 +351,7 @@ type DeploymentStartupProgress struct {
 
 // DeploymentLiveStatusResponse 表示单个部署的实时启动阶段、脱敏日志与单卡遥测状态。
 type DeploymentLiveStatusResponse struct {
-	StartupProgress *DeploymentStartupProgress `json:"startup_progress,omitempty" doc:"当前阶段启动进度，就绪、失败或无可识别阶段时省略"`
+	StartupProgress *DeploymentStartupProgress `json:"startup_progress" required:"false" doc:"当前阶段启动进度。无可用进度时返回 null，避免旧日志被误作当前状态"`
 	InferenceSpeed  *DeploymentInferenceSpeed  `json:"inference_speed,omitempty" doc:"引擎已报告的速度，缺失的阶段没有可用样本"`
 	DeploymentID    string                     `json:"deployment_id"`
 	NodeID          string                     `json:"node_id"`

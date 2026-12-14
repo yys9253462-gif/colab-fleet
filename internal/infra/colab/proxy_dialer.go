@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 	"io"
 	"net"
 	"net/http"
@@ -40,19 +41,6 @@ type proxyHostResolver interface {
 var (
 	proxyResolverMu sync.RWMutex
 	proxyResolver   proxyHostResolver = net.DefaultResolver
-
-	outboundProxyBlockedHosts = map[string]struct{}{
-		"metadata":                 {},
-		"metadata.google.internal": {},
-		"metadata.goog":            {}, "metadata.aliyuncs.com": {}, "metadata.aliyun.com": {}, "192.0.0.192": {}, "metadata.nic.internal": {}, "metadata.packet.net": {}, "instance-data.ec2.internal": {},
-		"instance-data":           {},
-		"metadata.azure.internal": {},
-		"metadata.tencentyun.com": {},
-		"fd00:ec2::254":           {},
-		"169.254.169.254":         {},
-		"169.254.170.2":           {},
-		"100.100.100.200":         {},
-	}
 
 	outboundProxyBlockedPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
@@ -109,6 +97,10 @@ func validateOutboundProxyAddrAllowed(addr netip.Addr) error {
 	if a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsInterfaceLocalMulticast() {
 		return fmt.Errorf("%w（%s）", ErrProxyAddressBlocked, a.String())
 	}
+	// 与标准 IPv4 回环代理相同，本机 IPv6 隧道也允许；不能把 ::1 当成 IPv4 兼容过渡地址。
+	if a.WithZone("") == netip.IPv6Loopback() {
+		return nil
+	}
 	for _, pfx := range outboundProxyBlockedPrefixes {
 		if pfx.Contains(a) {
 			return fmt.Errorf("%w（%s）", ErrProxyAddressBlocked, a.String())
@@ -127,7 +119,7 @@ func validateOutboundProxyHostStatic(host string) error {
 	if clean == "" {
 		return errors.New("代理主机地址不能为空")
 	}
-	if _, blocked := outboundProxyBlockedHosts[clean]; blocked {
+	if proxycore.IsCloudMetadataHost(clean) {
 		return fmt.Errorf("%w（%s）", ErrProxyAddressBlocked, clean)
 	}
 	if addr, isIP := parseSSHObfuscatedIP(clean); isIP {
@@ -243,6 +235,14 @@ func resolveAndPinSafeProxyAddrs(ctx context.Context, host string) ([]string, er
 		ordered = ordered[:maxPinnedProxyDialAddrs]
 	}
 	return ordered, nil
+}
+
+// ValidateServiceHost 用于允许本机隧道或内网的受管目标，禁止云服务保留地址。
+func ValidateServiceHost(host string) error { return validateOutboundProxyHostStatic(host) }
+
+// NewServiceDialer 解析、逐个核验并仅连接本次解析的地址，保留 TLS 的原始域名。
+func NewServiceDialer(timeout time.Duration) DialContextFunc {
+	return newPinnedSafeDialContext(&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second})
 }
 
 // newPinnedSafeDialContext 返回带解析后 IP 核验与拨号锁址的安全拨号函数：

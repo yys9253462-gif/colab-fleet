@@ -36,10 +36,18 @@ func (VLLMAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any, h
 
 func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string]any, hfEndpoint, hfToken string, started time.Time) (string, error) {
 	modelID := resolveModelName(recipe, mergedParams)
+	defaultModelID := resolveModelName(recipe, nil)
 	port := extractPort(mergedParams, recipe.WorkflowJSON, 8000)
 	maxLen := extractIntParam(mergedParams, recipe.WorkflowJSON, "max_model_len", 16384)
 	quant := extractStringParam(mergedParams, recipe.WorkflowJSON, "quantization", recipe.DefaultQuant)
 	pkgs := extractStringSlice(recipe.WorkflowJSON, "packages")
+	// 若用户基于内置配方覆盖了不同的 model_id 且未显式指定解析器，则不沿用旧模型的预设解析器，交由启动器按新模型自动探测。
+	wfForParser := recipe.WorkflowJSON
+	if recipe.Builtin && defaultModelID != "" && !strings.EqualFold(modelID, defaultModelID) {
+		wfForParser = nil
+	}
+	toolParser := extractStringParam(mergedParams, wfForParser, "tool_call_parser", "")
+	reasoningParser := extractStringParam(mergedParams, wfForParser, "reasoning_parser", "")
 	return runtimes.RenderVLLMLauncher(runtimes.VLLMParams{
 		CardStart:       started,
 		ModelID:         modelID,
@@ -49,6 +57,8 @@ func (VLLMAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 		Packages:        pkgs,
 		HFEndpoint:      hfEndpoint,
 		HFToken:         hfToken,
+		ToolCallParser:  toolParser,
+		ReasoningParser: reasoningParser,
 		TrustRemoteCode: extractBoolParam(recipe.WorkflowJSON, "trust_remote_code"),
 	})
 }
@@ -72,14 +82,16 @@ func (GGUFAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[string
 	// BUG-V2-10：同时兼容 ngl 与内置清单中使用的 gpu_layers 参数名
 	ngl := extractIntParamAny(mergedParams, recipe.WorkflowJSON, []string{"ngl", "gpu_layers"}, 99)
 	return runtimes.RenderLlamaLauncher(runtimes.LlamaParams{
-		CardStart:  started,
-		ModelID:    modelID,
-		QuantTag:   quantTag,
-		CtxSize:    ctxSize,
-		NGL:        ngl,
-		Port:       port,
-		HFEndpoint: hfEndpoint,
-		HFToken:    hfToken,
+		CardStart:    started,
+		ModelID:      modelID,
+		QuantTag:     quantTag,
+		CtxSize:      ctxSize,
+		NGL:          ngl,
+		Port:         port,
+		HFEndpoint:   hfEndpoint,
+		HFToken:      hfToken,
+		ChatTemplate: extractStringParam(mergedParams, recipe.WorkflowJSON, "chat_template", ""),
+		DisableJinja: extractBoolParam(mergedParams, "disable_jinja") || extractBoolParam(recipe.WorkflowJSON, "disable_jinja"),
 	})
 }
 
@@ -230,7 +242,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	if err != nil {
 		return "", err
 	}
-	portGuard, err := runtimes.RenderLaunchPortGuard(port, modelID, started)
+	portGuard, err := runtimes.RenderPortGuardAfterPrelude(port, modelID, started)
 	if err != nil {
 		return "", err
 	}
@@ -286,7 +298,7 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("# 星穹算力台二代：自定义配方工作流后台安全启动脚本\n")
 	b.WriteString("set -e\n")
-	b.WriteString("set -f\nset +B\n")
+	b.WriteString("set -f\n")
 	b.WriteString("umask 077\n")
 	b.WriteString(fmt.Sprintf("export PORT=%d\n", port))
 	b.WriteString(fmt.Sprintf("export NEXUS_CUSTOM_PORT=%d\n", port))

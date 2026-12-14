@@ -102,6 +102,7 @@ type MultiSlotRegionProvider interface {
 
 // AllocateRequest 为单路抢卡探测参数。
 type AllocateRequest struct {
+	Shutdown       context.Context // 服务生命周期，和本轮首胜触发的取消相互独立
 	ZeroCUT4       bool
 	ConcurrentCLI  bool // 同一原生账号本轮有多路实际出口，共用安全的并行申请路径
 	AccountID      string
@@ -134,6 +135,7 @@ type AllocationAttempt struct {
 
 // AllocateResult 为单次成功抢到显卡的运行时结果。
 type AllocateResult struct {
+	CleanupWarning      string // 同次核对还发现无法归属的其他实例，不得纳管或释放
 	PublicV1Beta        bool
 	ManagedCLI          bool
 	RuntimeID           string

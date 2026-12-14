@@ -6,7 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"sort"
 	"strings"
 	"time"
@@ -178,10 +178,10 @@ func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDiale
 		return nil, ErrNoAvailableNode
 	}
 	if strings.EqualFold(cleanID, "direct") {
-		directDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		directDialer := colab.NewServiceDialer(10 * time.Second)
 		zero := 0
 		return &RegionDialer{
-			DialContext: directDialer.DialContext,
+			DialContext: directDialer,
 			NodeID:      "direct",
 			NodeName:    "本机直连出口",
 			Protocol:    "direct",

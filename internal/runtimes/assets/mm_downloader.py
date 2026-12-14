@@ -99,6 +99,10 @@ def main():
     if not repo_id or not path_file:
         raise ValueError("缺少必要的多模态仓库或输出路径环境变量")
 
+    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_id).strip("_")[:100] or "mm_model"
+    target_dir = Path(cache_root) / safe_slug
+    if safe_slug in (".", "..") or target_dir.is_symlink():
+        raise ValueError("模型缓存目录不合法")
     try:
         import hf_transfer  # noqa: F401
     except Exception:
@@ -146,8 +150,6 @@ def main():
     except Exception:
         total_bytes = 0
 
-    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_id).strip("_")[:100] or "mm_model"
-    target_dir = Path(cache_root) / safe_slug
     target_dir.mkdir(parents=True, exist_ok=True)
 
     # 只按本次需要且已完整落盘的文件计算已有体积：被忽略的文件与 .cache 里的半截下载不能抵扣剩余需求。

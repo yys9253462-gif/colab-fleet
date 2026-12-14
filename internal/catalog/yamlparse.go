@@ -398,6 +398,10 @@ func applyWorkflowField(w *WorkflowSpec, key, rawVal, filename string, lineNo in
 		w.PipelineKind, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "gateway_protocol":
 		w.GatewayProtocol, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "tool_call_parser":
+		w.ToolCallParser, err = parseYAMLScalarString(rawVal, filename, lineNo)
+	case "reasoning_parser":
+		w.ReasoningParser, err = parseYAMLScalarString(rawVal, filename, lineNo)
 	case "packages":
 		w.Packages, err = parseYAMLFlowStringList(rawVal, filename, lineNo)
 	case "ignore_patterns":

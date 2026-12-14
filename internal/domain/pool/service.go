@@ -125,16 +125,22 @@ func (s *Service) notifySSHHostChanged(ctx context.Context, oldNode NodeOut) {
 	}
 }
 
-// checkActiveTrainingOnNode 检查指定节点是否存在进行中的训练任务；已注入回调且命中活跃训练或查询失败时返回错误。
+// 未装配训练服务时仍从主库核验，不能把缺少回调视为没有训练。
 func (s *Service) checkActiveTrainingOnNode(ctx context.Context, nodeID string) error {
-	if s == nil || s.hasActiveTraining == nil {
-		return nil
+	if s == nil {
+		return ErrNodeNotFound
 	}
 	cleanID := strings.TrimSpace(nodeID)
 	if cleanID == "" {
 		return nil
 	}
-	active, err := s.hasActiveTraining(ctx, cleanID)
+	var active bool
+	var err error
+	if s.hasActiveTraining != nil {
+		active, err = s.hasActiveTraining(ctx, cleanID)
+	} else {
+		err = s.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM training_jobs WHERE node_id=? AND status IN ('preparing','training','saving') AND finished_at='')`, cleanID).Scan(&active)
+	}
 	if err != nil {
 		return fmt.Errorf("检查节点活跃训练任务失败: %w", err)
 	}
@@ -153,18 +159,6 @@ func (s *Service) nowUTC() time.Time {
 
 func (s *Service) nowISO() string {
 	return s.nowUTC().Format("2006-01-02T15:04:05Z")
-}
-
-// SetNodeTemperature 保存配方探针单独上报的温度。心跳的温度随其余采样一并提交。
-func (s *Service) SetNodeTemperature(nodeID string, tempC float64) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	tempC = RoundFloat(tempC, 1)
-	if _, err := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,gpu_temperature_c=?
-		WHERE id=? AND status IN ('running','warm') AND (gpu_temperature_c IS NULL OR gpu_temperature_c<>?)`,
-		tempC, nodeID, tempC); err != nil {
-		log.Printf("保存节点温度失败：%s", SanitizeLogError(err.Error(), 200))
-	}
 }
 
 const nodeSelectColumns = `
@@ -965,11 +959,11 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		nextPort = 22
 	}
 	nextAuthType := strings.ToLower(strings.TrimSpace(derefStr(existing.SSHAuthType)))
-	if nextAuthType == "" {
-		nextAuthType = "password"
+	if req.SSHCredential != nil && strings.TrimSpace(*req.SSHCredential) == "" {
+		return false, false, fmt.Errorf("%w: SSH 凭据不能为空白，保留原凭据请省略此字段", ErrInvalidInput)
 	}
 
-	if req.GPUType != nil && strings.TrimSpace(*req.GPUType) != "" {
+	if req.GPUType != nil && strings.TrimSpace(*req.GPUType) != "" && strings.TrimSpace(*req.GPUType) != existing.GPUType {
 		*sets = append(*sets, "gpu_type = ?")
 		*args = append(*args, strings.TrimSpace(*req.GPUType))
 	}
@@ -978,43 +972,54 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		if hostErr := colab.ValidateSSHHostStatic(h, s.allowLoopbackSSHForTest); hostErr != nil {
 			return false, false, fmt.Errorf("%w: %s", ErrInvalidInput, hostErr.Error())
 		}
-		*sets = append(*sets, "ssh_host = ?")
-		*args = append(*args, h)
-		endpointChanged = endpointChanged || nextHost != h
-		nextHost = h
+		if nextHost != h {
+			*sets = append(*sets, "ssh_host = ?")
+			*args = append(*args, h)
+			endpointChanged = true
+			nextHost = h
+		}
 	}
 	if req.SSHPort != nil {
 		if *req.SSHPort < 1 || *req.SSHPort > 65535 {
 			return false, false, fmt.Errorf("%w: SSH 端口越界", ErrInvalidInput)
 		}
-		*sets = append(*sets, "ssh_port = ?")
-		*args = append(*args, *req.SSHPort)
-		endpointChanged = endpointChanged || nextPort != *req.SSHPort
-		nextPort = *req.SSHPort
+		if nextPort != *req.SSHPort {
+			*sets = append(*sets, "ssh_port = ?")
+			*args = append(*args, *req.SSHPort)
+			endpointChanged = true
+			nextPort = *req.SSHPort
+		}
 	}
 	if req.SSHUser != nil {
 		u := strings.TrimSpace(*req.SSHUser)
 		if userErr := colab.ValidateSSHUserStatic(u); userErr != nil {
 			return false, false, fmt.Errorf("%w: %s", ErrInvalidInput, userErr.Error())
 		}
-		*sets = append(*sets, "ssh_user = ?")
-		*args = append(*args, u)
-		endpointChanged = endpointChanged || nextUser != u
-		nextUser = u
+		if nextUser != u {
+			*sets = append(*sets, "ssh_user = ?")
+			*args = append(*args, u)
+			endpointChanged = true
+			nextUser = u
+		}
 	}
 	if req.SSHAuthType != nil {
 		at := strings.ToLower(strings.TrimSpace(*req.SSHAuthType))
 		if at != "password" && at != "key" {
 			return false, false, fmt.Errorf("%w: ssh_auth_type 仅允许 password 或 key", ErrInvalidInput)
 		}
-		*sets = append(*sets, "ssh_auth_type = ?")
-		*args = append(*args, at)
-		if nextAuthType != at && strings.TrimSpace(derefStr(req.SSHCredential)) == "" {
-			return false, false, fmt.Errorf("%w: 切换 SSH 认证方式必须提供新的对应凭据", ErrInvalidInput)
+		if nextAuthType != at {
+			if req.SSHCredential == nil {
+				return false, false, fmt.Errorf("%w: 切换 SSH 认证方式必须提供新的对应凭据", ErrInvalidInput)
+			}
+			*sets = append(*sets, "ssh_auth_type = ?")
+			*args = append(*args, at)
+			nextAuthType = at
 		}
-		nextAuthType = at
 	}
-	if req.SSHCredential != nil && strings.TrimSpace(*req.SSHCredential) != "" {
+	if req.SSHCredential != nil {
+		if nextAuthType != "password" && nextAuthType != "key" {
+			return false, false, fmt.Errorf("%w: 请明确指定 SSH 认证方式", ErrInvalidInput)
+		}
 		cleanCred := strings.TrimSpace(*req.SSHCredential)
 		if nextAuthType == "password" && strings.Contains(cleanCred, "PRIVATE KEY-----") {
 			return false, false, fmt.Errorf("%w: 私钥不可用作 SSH 密码", ErrInvalidInput)
@@ -1050,9 +1055,11 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		if cur != "running" && cur != "warm" {
 			return false, false, fmt.Errorf("%w: 当前处于 %s 状态的自有安全外壳节点禁止通过局部更新直接切回 %s，请改用 POST /api/pool/nodes/%s/start 完成实机连通探活后再启用", ErrNodeStateConflict, cur, st, existing.ID)
 		}
-		*sets = append(*sets, "status = ?")
-		*args = append(*args, st)
-		statusUpdated = true
+		if st != cur {
+			*sets = append(*sets, "status = ?")
+			*args = append(*args, st)
+			statusUpdated = true
+		}
 	}
 	return sshChanged, statusUpdated, nil
 }
@@ -1102,6 +1109,11 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 		defer tx.Rollback()
 		var deleted sql.Result
 		if force {
+			if node.SourceType == "colab" && node.Mode == string(core.ModeLive) {
+				if err := lockSettlementAccount(ctx, tx, s.store.Dialect, strings.TrimSpace(derefStr(node.AccountID))); err != nil {
+					return err
+				}
+			}
 			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?`, node.ID, activeMode)
 		} else {
 			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?

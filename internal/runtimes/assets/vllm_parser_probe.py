@@ -1,0 +1,323 @@
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+# 保存原始标准输出流供单测捕获；探测阶段全部库导入日志强制导向标准错误，避免污染参数输出。
+_OUT = sys.stdout
+SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+DISABLE_VALS = {"none", "off", "false", "disabled", "0"}
+
+
+def _norm_override(raw):
+    val = (raw or "").strip()
+    if not val:
+        return "", False
+    if val.lower() in DISABLE_VALS:
+        return "", True
+    return (val if SAFE.fullmatch(val) else ""), False
+
+
+def _dedup(items):
+    out = []
+    seen = set()
+    for it in items:
+        s = str(it or "").strip()
+        if s and SAFE.fullmatch(s) and s.lower() not in seen:
+            seen.add(s.lower())
+            out.append(s)
+    return tuple(out)
+
+
+def _read_local_chat_template(model_id, explicit_tpl):
+    """仅读取本地已存在的模板或 HF 本地缓存，绝不发起联网下载。"""
+    candidates = []
+    if explicit_tpl:
+        candidates.append(Path(explicit_tpl))
+    if model_id:
+        p = Path(model_id)
+        if p.is_dir():
+            candidates.extend([p / "chat_template.jinja", p / "tokenizer_config.json"])
+        else:
+            try:
+                from huggingface_hub import try_to_load_from_cache
+
+                for fname in ("chat_template.jinja", "tokenizer_config.json"):
+                    hit = try_to_load_from_cache(repo_id=model_id, filename=fname)
+                    if isinstance(hit, str) and hit:
+                        candidates.append(Path(hit))
+            except Exception:
+                pass
+    for fp in candidates:
+        try:
+            if not fp.is_file() or fp.stat().st_size > 2 * 1024 * 1024:
+                continue
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+            if fp.name.endswith(".json"):
+                obj = json.loads(text)
+                tpl = obj.get("chat_template")
+                if isinstance(tpl, str) and tpl.strip():
+                    return tpl
+                if isinstance(tpl, list):
+                    parts = [str(x.get("template") or "") for x in tpl if isinstance(x, dict)]
+                    joined = "\n".join(parts)
+                    if joined.strip():
+                        return joined
+            elif text.strip():
+                return text
+        except Exception:
+            continue
+    return ""
+
+
+def _infer_tool_from_template(tpl):
+    if not tpl:
+        return ()
+    if "tool\u2581calls\u2581begin" in tpl or "<\uff5ctool" in tpl:
+        return ("deepseek_v31", "deepseek_v3")
+    if "[TOOL_CALLS]" in tpl:
+        return ("mistral",)
+    if "<|python_tag|>" in tpl:
+        return ("llama3_json",)
+    if "<|tool_call>" in tpl and "call:" in tpl:
+        return ("gemma4",)
+    if "<tool_call>" in tpl and ("<function=" in tpl or "<parameter=" in tpl):
+        return ("qwen3_coder", "qwen3_xml")
+    if "<tool_call>" in tpl:
+        return ("hermes",)
+    return ()
+
+
+def _family_candidates(low):
+    r_cands, t_cands, want_prefix = (), (), False
+    if "deepseek" in low:
+        is_distill = ("r1" in low) and any(k in low for k in ("qwen", "llama", "distill"))
+        if is_distill:
+            r_cands = ("deepseek_r1", "qwen3", "deepseek_v41", "deepseek_v4")
+            t_cands = ("hermes", "deepseek_v3", "deepseek_v31")
+        else:
+            r_cands = ("deepseek_r1", "deepseek_v41", "deepseek_v4") if "r1" in low else ("deepseek_v41", "deepseek_v4", "deepseek_r1")
+            t_cands = ("deepseek_v41", "deepseek_v4", "deepseek_v31", "deepseek_v3", "hermes")
+        want_prefix = True
+    elif re.search(r"qwen[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+        r_cands = ("qwen4", "qwen3")
+        t_cands = ("qwen4", "qwen3_coder", "hermes") if "coder" in low else ("qwen4", "hermes", "qwen3_xml", "qwen3_coder")
+        want_prefix = True
+    elif re.search(r"qwen[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", low) or "qwq" in low:
+        r_cands = ("qwen3", "deepseek_r1")
+        t_cands = ("qwen3_coder", "hermes") if "coder" in low else ("hermes", "qwen3_xml", "qwen3_coder")
+        want_prefix = True
+    elif re.search(r"qwen[-_]?2(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+        t_cands, want_prefix = ("hermes",), True
+    elif re.search(r"gemma[-_]?4(?:\b|[^0-9])", low):
+        r_cands, t_cands, want_prefix = ("gemma4",), ("gemma4", "hermes"), True
+    elif re.search(r"glm[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+        r_cands = ("glm45", "glm4", "deepseek_r1")
+        if "4.7" in low or "47" in low:
+            t_cands = ("glm47", "glm45", "glm4", "hermes")
+        else:
+            t_cands = ("glm45", "glm47", "glm4", "hermes")
+        want_prefix = True
+    elif "minimax" in low:
+        r_cands, t_cands, want_prefix = ("minimax_m3", "minimax_m2", "deepseek_r1"), ("minimax_m3", "minimax_m2", "hermes"), True
+    elif "kimi" in low:
+        r_cands, t_cands, want_prefix = ("kimi_k3", "kimi_k2", "deepseek_r1"), ("kimi_k3", "kimi_k2", "hermes"), True
+    elif "nemotron" in low:
+        r_cands, t_cands, want_prefix = ("deepseek_r1", "qwen3"), ("qwen3_coder", "nemotron_json", "hermes"), True
+    elif "dolphin" in low:
+        t_cands, want_prefix = ("hermes", "mistral"), True
+    elif any(k in low for k in ("mistral", "mixtral", "ministral", "devstral", "pixtral", "magistral")):
+        r_cands = ("mistral",) if ("reasoning" in low or "magistral" in low) else ()
+        t_cands, want_prefix = ("mistral", "hermes"), True
+    elif re.search(r"llama[-_]?4(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+        t_cands, want_prefix = ("llama4_pythonic", "llama3_json", "hermes"), True
+    elif re.search(r"llama[-_]?3(?:\.[0-9]+)?(?:\b|[^0-9])", low):
+        t_cands, want_prefix = ("llama3_json", "hermes"), True
+    elif "gpt-oss" in low or "gpt_oss" in low or "gptoss" in low:
+        r_cands, t_cands, want_prefix = ("openai_gptoss", "gptoss", "deepseek_r1"), ("openai", "hermes"), True
+    elif "hermes" in low:
+        t_cands, want_prefix = ("hermes",), True
+    elif "internlm" in low:
+        t_cands, want_prefix = ("internlm", "hermes"), True
+    elif "granite" in low:
+        t_cands, want_prefix = ("granite", "granite-20b-fc", "hermes"), True
+    return r_cands, t_cands, want_prefix
+
+
+def _probe_main():
+    model_id = (os.environ.get("NEXUS_CHECK_MODEL_ID") or "").strip()
+    extra_args = (os.environ.get("NEXUS_VLLM_EXTRA_ARGS") or "").strip()
+    explicit_tool, disable_tool = _norm_override(os.environ.get("NEXUS_VLLM_TOOL_PARSER"))
+    explicit_reason, disable_reason = _norm_override(os.environ.get("NEXUS_VLLM_REASONING_PARSER"))
+    explicit_tpl = (os.environ.get("NEXUS_VLLM_CHAT_TEMPLATE") or "").strip()
+    low = model_id.lower()
+
+    r_cands, t_cands, want_prefix = _family_candidates(low)
+    tpl_cands = _infer_tool_from_template(_read_local_chat_template(model_id, explicit_tpl))
+    if tpl_cands:
+        t_cands = _dedup(list(tpl_cands) + list(t_cands))
+    if explicit_tool:
+        t_cands = _dedup([explicit_tool] + list(t_cands))
+    if explicit_reason:
+        r_cands = _dedup([explicit_reason] + list(r_cands))
+
+    skip_reasoning = disable_reason or ("--reasoning-parser" in extra_args)
+    skip_tool = disable_tool or ("--tool-call-parser" in extra_args) or ("--enable-auto-tool-choice" in extra_args)
+    skip_prefix = ("--enable-prefix-caching" in extra_args) or ("--no-enable-prefix-caching" in extra_args)
+
+    help_err = ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        help_txt = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except Exception as exc:
+        help_txt = ""
+        help_err = f"{type(exc).__name__}: {str(exc)[:120]}"
+
+    def choices(flag):
+        m = re.search(re.escape(flag) + r"\s+\{([^}]+)\}", help_txt, re.S)
+        return [re.sub(r"\s+", "", x) for x in m.group(1).split(",") if SAFE.fullmatch(re.sub(r"\s+", "", x))] if m else []
+
+    def collect_registered(mod_paths, attr_name, dict_attr, flag_name):
+        names, mgrs = [], []
+        for mp in mod_paths:
+            try:
+                mgr = getattr(__import__(mp, fromlist=[attr_name]), attr_name, None)
+                if mgr is None:
+                    continue
+                mgrs.append(mgr)
+                batches = [mgr.list_registered()] if callable(getattr(mgr, "list_registered", None)) else []
+                for da in (dict_attr, "lazy_" + dict_attr):
+                    raw = getattr(mgr, da, None)
+                    if isinstance(raw, dict):
+                        batches.append(list(raw.keys()))
+                    elif raw:
+                        batches.append(raw)
+                for batch in batches:
+                    for item in (batch or []):
+                        s = str(item or "").strip()
+                        if s and SAFE.fullmatch(s) and s not in names:
+                            names.append(s)
+            except Exception:
+                continue
+        for item in choices(flag_name):
+            if item not in names:
+                names.append(item)
+        return names, mgrs
+
+    def verify_loadable(name, mgrs, getter_name):
+        checked = False
+        for mgr in mgrs:
+            getter = getattr(mgr, getter_name, None)
+            if not callable(getter):
+                continue
+            checked = True
+            try:
+                if getter(name) is not None:
+                    return True
+            except Exception as exc:
+                print(f"[解析器探测] 跳过不可用解析器 {name}（{type(exc).__name__}: {str(exc)[:100]}）", file=sys.stderr)
+                return False
+        return True if not checked else False
+
+    def pick_ordered(cands, reg):
+        if not cands or not reg:
+            return []
+        low_map = {r.lower(): r for r in reg}
+        ordered, seen = [], set()
+        for c in cands:
+            hit = low_map.get(c.lower())
+            if hit and hit.lower() not in seen:
+                seen.add(hit.lower())
+                ordered.append(hit)
+        for c in cands:
+            cl = c.lower()
+            for r in reg:
+                rl = r.lower()
+                if (rl.startswith(cl + "_") or rl.startswith(cl + "-")) and rl not in seen:
+                    seen.add(rl)
+                    ordered.append(r)
+        return ordered
+
+    def pick_verified(cands, reg, mgrs, getter_name):
+        for cand in pick_ordered(cands, reg):
+            if verify_loadable(cand, mgrs, getter_name):
+                return cand
+        return ""
+
+    flags = []
+    if "--allowed-media-domains" in help_txt:
+        flags.extend(["--allowed-media-domains", "inline-only.invalid"])
+
+    pr, pt = "", ""
+    if not skip_reasoning and "--reasoning-parser" in help_txt and r_cands:
+        r_reg, r_mgrs = collect_registered(
+            (
+                "vllm.reasoning",
+                "vllm.reasoning.abs_reasoning_parsers",
+                "vllm.entrypoints.openai.reasoning_parsers",
+                "vllm.entrypoints.openai.reasoning_parsers.abs_reasoning_parsers",
+            ),
+            "ReasoningParserManager",
+            "reasoning_parsers",
+            "--reasoning-parser",
+        )
+        pr = pick_verified(r_cands, r_reg, r_mgrs, "get_reasoning_parser")
+        if pr:
+            flags.extend(["--reasoning-parser", pr])
+
+    if not skip_tool and "--enable-auto-tool-choice" in help_txt and "--tool-call-parser" in help_txt and t_cands:
+        t_reg, t_mgrs = collect_registered(
+            (
+                "vllm.tool_parsers",
+                "vllm.tool_parsers.abstract_tool_parser",
+                "vllm.entrypoints.openai.tool_parsers",
+                "vllm.entrypoints.openai.tool_parsers.abstract_tool_parser",
+            ),
+            "ToolParserManager",
+            "tool_parsers",
+            "--tool-call-parser",
+        )
+        pt = pick_verified(t_cands, t_reg, t_mgrs, "get_tool_parser")
+        if pt:
+            flags.extend(["--enable-auto-tool-choice", "--tool-call-parser", pt])
+
+    if not skip_prefix and want_prefix and "--enable-prefix-caching" in help_txt:
+        flags.append("--enable-prefix-caching")
+    if "--disable-flashinfer-autotune" in help_txt and "--disable-flashinfer-autotune" not in extra_args:
+        flags.append("--disable-flashinfer-autotune")
+
+    note = ""
+    if help_err:
+        note = f"（help 探测异常：{help_err}）"
+    elif disable_tool:
+        note = "（配方显式关闭工具解析）"
+    elif not pt and not skip_tool:
+        note = "（未匹配到当前引擎已注册的工具解析器）"
+    print(
+        f"[解析器探测] 模型={model_id or 'unknown'} 思考解析器={pr or '无'} 工具解析器={pt or '无'}{note}",
+        file=sys.stderr,
+    )
+    return " ".join(flags)
+
+
+with contextlib.redirect_stdout(sys.stderr):
+    _RESULT = _probe_main()
+
+_OUT_FILE = (os.environ.get("NEXUS_VLLM_PARSER_OUT") or "").strip()
+if _OUT_FILE:
+    try:
+        _p = Path(_OUT_FILE)
+        if not _p.is_symlink():
+            _p.write_bytes(((_RESULT + "\n") if _RESULT else "").encode("utf-8"))
+    except Exception as _exc:
+        print(f"[解析器探测] 写入结果文件失败（{type(_exc).__name__}）", file=sys.stderr)
+elif _RESULT:
+    print(_RESULT, file=_OUT)

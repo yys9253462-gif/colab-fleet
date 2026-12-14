@@ -818,7 +818,7 @@ func (s *Service) listRecordsWithMaxLimit(
 	var total int
 	var err error
 	if hasNonCanonical != 0 {
-		rows, total, err = precisePage(ctx, reader, "ledger_records", "id,account_id,account_alias,node_id,gpu_type,duration_minutes,cu_consumed,balance_adjustment_cu,mode,note,created_at", baseWhere, baseArgs, filter.now, filter.days, limit, offset)
+		rows, total, err = s.precisePage(ctx, reader, "ledger_records", "id,account_id,account_alias,node_id,gpu_type,duration_minutes,cu_consumed,balance_adjustment_cu,mode,note,created_at", baseWhere, baseArgs, filter.now, filter.days, limit, offset)
 	} else {
 		where := append([]string(nil), baseWhere...)
 		args := append([]any(nil), baseArgs...)
@@ -839,7 +839,7 @@ func (s *Service) listRecordsWithMaxLimit(
 			`SELECT id, account_id, account_alias, node_id, gpu_type,
 		        duration_minutes, cu_consumed, balance_adjustment_cu, mode, note, created_at
 		 FROM ledger_records `+whereClause+`
-		 ORDER BY `+utcTimelineOrderSQL+` LIMIT ? OFFSET ?`,
+		 ORDER BY `+s.timelineOrderSQL()+` LIMIT ? OFFSET ?`,
 			qArgs...,
 		)
 	}
@@ -1149,7 +1149,7 @@ func (s *Service) ListAuditLogs(
 	var rows *sql.Rows
 	var total int
 	if hasNonCanonical != 0 {
-		rows, total, err = precisePage(ctx, tx, "audit_logs", "id,actor,action,resource,status,detail,metadata_json,created_at", baseWhere, baseArgs, now, days, limit, offset)
+		rows, total, err = s.precisePage(ctx, tx, "audit_logs", "id,actor,action,resource,status,detail,metadata_json,created_at", baseWhere, baseArgs, now, days, limit, offset)
 	} else {
 		whereClause, args := auditLogFilter(now, action, actor, statusFilter, days)
 
@@ -1162,7 +1162,7 @@ func (s *Service) ListAuditLogs(
 			ctx,
 			`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
 		 FROM audit_logs `+whereClause+`
-		 ORDER BY `+utcTimelineOrderSQL+` LIMIT ? OFFSET ?`,
+		 ORDER BY `+s.timelineOrderSQL()+` LIMIT ? OFFSET ?`,
 			qArgs...,
 		)
 	}
@@ -1216,11 +1216,11 @@ func (s *Service) ExportAuditLogs(ctx context.Context, action, actor, statusFilt
 	var rows *sql.Rows
 	out := AuditExportOut{ExportedAt: now, WindowDays: days, Sanitized: true, Items: []AuditExportItem{}}
 	if hasNonCanonical != 0 {
-		rows, out.Total, err = precisePage(ctx, tx, "audit_logs", "created_at,actor,action,resource,status,detail", baseWhere, baseArgs, now, days, 10000, 0)
+		rows, out.Total, err = s.precisePage(ctx, tx, "audit_logs", "created_at,actor,action,resource,status,detail", baseWhere, baseArgs, now, days, 10000, 0)
 	} else {
 		filter, args := auditLogFilter(now, action, actor, statusFilter, days)
 		rows, err = tx.QueryContext(ctx, `SELECT created_at, actor, action, resource, status, detail, COUNT(*) OVER()
-		FROM audit_logs `+filter+` ORDER BY `+utcTimelineOrderSQL+` LIMIT 10000`, args...)
+		FROM audit_logs `+filter+` ORDER BY `+s.timelineOrderSQL()+` LIMIT 10000`, args...)
 	}
 	if err != nil {
 		return AuditExportOut{}, err

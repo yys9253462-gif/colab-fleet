@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -64,7 +65,10 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 				b.EvictAccountCLICache(accountID)
 				return nil, pErr
 			}
-			cached.profile.SetDefaultProxy(proxyURL)
+			if e := cached.profile.SetDefaultProxy(proxyURL); e != nil {
+				b.EvictAccountCLICache(accountID)
+				return nil, e
+			}
 		}
 		return cached.profile, nil
 	}
@@ -113,7 +117,7 @@ func (b *colabRuntimeBridge) verifyAccountCLI(ctx context.Context, id string, fl
 	b.cliVerifyCache[id] = cliVerifyCacheEntry{profile: profile, dir: dir, email: email, proxyURL: proxy, expiresAt: time.Now().Add(cliVerifyCacheTTL)}
 }
 
-func (b *colabRuntimeBridge) stopCLIVerification() {
+func (b *colabRuntimeBridge) cancelCLIVerification() {
 	b.cliVerifyMu.Lock()
 	b.cliVerifyClosed = true
 	for _, f := range b.cliVerifyInflight {
@@ -122,9 +126,21 @@ func (b *colabRuntimeBridge) stopCLIVerification() {
 		}
 	}
 	clear(b.cliVerifyInflight)
+	b.cliVerifyMu.Unlock()
+}
+
+func (b *colabRuntimeBridge) stopCLIVerification() {
+	b.cancelCLIVerification()
+	b.cliVerifyMu.Lock()
 	clear(b.cliVerifyCache)
 	b.cliVerifyMu.Unlock()
-	b.cliVerifyWG.Wait()
+	done := make(chan struct{})
+	go func() { b.cliVerifyWG.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		log.Print("账号身份验证未在停机时限内退出")
+	}
 }
 
 // accountCLIUnverifiedFast 供已有存活复用隧道的热路径快速加载原生 CLIProfile，跳过外部 WhoAmI 联网往返。
@@ -147,7 +163,9 @@ func (b *colabRuntimeBridge) accountCLIUnverifiedFast(ctx context.Context, accou
 	if err != nil {
 		return nil, err
 	}
-	profile.SetDefaultProxy(proxyURL)
+	if e := profile.SetDefaultProxy(proxyURL); e != nil {
+		return nil, e
+	}
 	return profile, nil
 }
 
@@ -168,7 +186,9 @@ func (b *colabRuntimeBridge) resolveVerifiedAccountCLI(ctx context.Context, acco
 	if err != nil {
 		return nil, "", "", "", err
 	}
-	profile.SetDefaultProxy(proxyURL)
+	if e := profile.SetDefaultProxy(proxyURL); e != nil {
+		return nil, "", "", "", e
+	}
 	email, err := b.registeredCLIEmail(ctx, accountID)
 	if err != nil {
 		return nil, "", "", "", err
@@ -194,6 +214,7 @@ func allocateCLI(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateR
 }
 
 func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req racer.AllocateRequest, registeredEmail string) (*racer.AllocateResult, error) {
+	ctx = colab.WithCLIAllocationShutdown(ctx, req.Shutdown)
 	var dialFn colab.DialContextFunc
 	if req.DialContext != nil && !req.IsDirect {
 		dialFn = colab.DialContextFunc(req.DialContext)
@@ -216,13 +237,16 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 		var officialRate float64
 		if req.ZeroCUT4 {
 			session, officialRate, err = cli.AllocateZeroCUT4(ctx, name, registeredEmail, &attempt.receipt)
-		} else if req.ConcurrentCLI {
+		} else if req.ConcurrentCLI || req.IsDirect {
 			session, err = cli.AllocateConcurrentWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
 		} else {
 			session, err = cli.AllocateViaProxyWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
 		}
 		if err != nil {
-			attempt.failed(err, !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity))
+			attempt.failed(err, !attempt.receipt.StopRetry && !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity))
+			if attempt.receipt.StopRetry && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrCLIProxyFailed)) {
+				return nil, errors.New("同批已有实例、账号受限或待核对，暂停追加申请")
+			}
 		}
 		if !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity) {
 			continue
@@ -247,7 +271,7 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			spec.CUPerHour = officialRate
 		}
 		return &racer.AllocateResult{
-			ManagedCLI: true, RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
+			CleanupWarning: attempt.receipt.CleanupWarning, ManagedCLI: true, RuntimeID: "node-race-" + uuid.NewString()[:10], AccountID: req.AccountID,
 			GPUType: spec.Label, VRAMTotalGB: spec.VRAMGB, VerifiedVRAMGB: spec.VRAMGB,
 			DiskTotalGB: spec.DiskGB, CUPerHour: spec.CUPerHour, Mode: string(core.ModeLive),
 			CLISessionName: session.Name, ColabEndpoint: session.Endpoint, AllocatedRegion: req.RegionLabel,

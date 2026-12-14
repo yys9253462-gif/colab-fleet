@@ -632,6 +632,14 @@ class FakePOSIX:
         self.actions.append('REPLACE:' + dp)
         self.files[dp] = self.files.pop(sp)
 
+    def link(self, src, dst, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+        assert not follow_symlinks
+        target=self._resolve_dir_fd(dst,dst_dir_fd)
+        if target in self.files:
+            raise FileExistsError
+        self.files[target]=self.files[self._resolve_dir_fd(src,src_dir_fd)]
+        self.actions.append("LINK:"+target)
+
     def fchmod(self, fd, mode):
         pass
 
@@ -701,7 +709,7 @@ def run_script(fs, code, stdin_bytes=b''):
         O_NOFOLLOW=O_NOFOLLOW, O_NONBLOCK=O_NONBLOCK, O_DIRECTORY=O_DIRECTORY, O_CLOEXEC=O_CLOEXEC,
         open=fs.open, lstat=fs.lstat, fstat=fs.fstat, readlink=fs.readlink,
         close=fs.close, listdir=fs.listdir, mkdir=fs.mkdir, unlink=fs.unlink,
-        rmdir=fs.rmdir, replace=fs.replace, fchmod=fs.fchmod, fsync=fs.fsync,
+        rmdir=fs.rmdir, link=fs.link, replace=fs.replace, fchmod=fs.fchmod, fsync=fs.fsync,
         lseek=fs.lseek, read=fs.read, fdopen=fs.fdopen, urandom=os.urandom,
         path=types.SimpleNamespace(samestat=os.path.samestat,
             realpath=fs.realpath, normpath=posixpath.normpath, join=posixpath.join,
@@ -805,6 +813,12 @@ fs11 = FakePOSIX()
 save_inner_link = cases['save'] + "\nsave_file('Lg==', 'aW5uZXJfZmlsZV9saW5r', 4, '', '')\n"
 out, ec, et = run_script(fs11, save_inner_link, b'LINK')
 assert ec is None and et is None and bytes(fs11.files['/work/ok.txt']) == b'LINK' and fs11.symlinks['/work/inner_file_link'] == 'ok.txt', (out, ec, et)
+fs12 = FakePOSIX()
+new_call=cases['save']+"\nsave_file('Lg==','bmV3LnR4dA==',5,'new','')\n"
+out,ec,et=run_script(fs12,new_call,b'FIRST')
+assert ec is None and et is None and 'LINK:/work/new.txt' in fs12.actions,(out,ec,et)
+out,ec,et=run_script(fs12,new_call,b'OTHER')
+assert ec=='VERSION_CONFLICT' and bytes(fs12.files['/work/new.txt'])==b'FIRST'
 results['save_ok'] = True
 
 print(json.dumps(results))

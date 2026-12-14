@@ -17,10 +17,16 @@ import (
 // 只模拟远端回执。控制面仍通过真实协调锁、节点状态和任务归属条件恢复。
 type recoveryNodeStub struct {
 	training.NodeOps
-	calls atomic.Int32
+	calls      atomic.Int32
+	idleChecks atomic.Int32
 }
 
 func (n *recoveryNodeStub) ExecNodeCommand(_ context.Context, node, command string, _ time.Duration) (string, string, int, error) {
+	// 没有原始阶段标识的历史任务只能查询空闲证据，不能发出停止指令。
+	if node == "legacy" && strings.Contains(command, `"verify_idle":true`) && !strings.Contains(command, `"token":`) {
+		n.idleChecks.Add(1)
+		return `__NEXUS_TRAIN__{"ok":true,"idle":false}`, "", 0, nil
+	}
 	n.calls.Add(1)
 	if !strings.Contains(command, "voice_train.py cancel '/content/nexus_train/train-") ||
 		!strings.Contains(command, `"stage":"prep"`) || !strings.Contains(command, `"token":"prep-`+node+`"`) {
@@ -85,11 +91,11 @@ func TestAuditControlRecoversTraining(t *testing.T) {
 		if err := a.Store.Reader().QueryRow("SELECT owner_id FROM training_jobs WHERE node_id='uncertain'").Scan(&owner); err != nil {
 			t.Fatal(err)
 		}
-		if stub.calls.Load() == 2 && owner == "" {
+		if stub.calls.Load() == 2 && stub.idleChecks.Load() == 1 && owner == "" {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("应仅向两个具备原始标识的任务请求停机确认，实际 %d", stub.calls.Load())
+			t.Fatalf("应核对两次停止回执和一次历史任务空闲证明，实际 %d/%d", stub.calls.Load(), stub.idleChecks.Load())
 		}
 		time.Sleep(15 * time.Millisecond)
 	}

@@ -75,6 +75,7 @@ async function confirmReset(): Promise<void> {
     emit("done", res);
     emit("update:open", false);
   } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
     if (!trainingConflict.value && isTrainingConflictError(err)) {
       trainingConflict.value = true;
       forceResetConfirmed.value = false;

@@ -17,6 +17,7 @@ type StopCharge struct {
 // StopCharges 仅取同一账号的同步流水和校准记录。日期条件留足跨时区余量，
 // 最终按解析后的 UTC 瞬间判断，避免 T、空格和小数秒改变结算窗口。
 func StopCharges(ctx context.Context, tx *sql.Tx, account, node, prefix string, start, end time.Time) ([]StopCharge, time.Time, error) {
+	start, end = start.UTC(), end.UTC()
 	rows, err := tx.QueryContext(ctx, `SELECT created_at,node_id,cu_consumed,balance_adjustment_cu
  FROM ledger_records WHERE account_id=? AND mode='live' AND
  (balance_adjustment_cu<>0 OR (note LIKE ? AND (node_id=? OR node_id IS NULL)))

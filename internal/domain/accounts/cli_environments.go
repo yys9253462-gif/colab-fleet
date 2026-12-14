@@ -102,6 +102,40 @@ func cliExecutable() (string, error) {
 	return path, nil
 }
 
+// 同名重建时回收已无登录进程的临期环境，外部终端仍持租约时不得删除目录。
+func (s *Service) expireShortCLIEnvironment(ctx context.Context, alias string) error {
+	var id, expires string
+	var revision int64
+	err := s.store.SQL.QueryRowContext(ctx, `SELECT id,expires_at,login_revision FROM cli_account_environments WHERE alias=? AND result_status IN ('pending','authenticating')`, alias).Scan(&id, &expires, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	expiry, ok := parseISOUTC(expires)
+	if !ok || expiry.Sub(s.now()) >= time.Minute {
+		return nil
+	}
+	if !cliEnvironmentID.MatchString(id) {
+		return ErrInvalidInput
+	}
+	root, err := cliProfilesRoot(s.settings.DataDir, false)
+	if err != nil {
+		return err
+	}
+	lease, ok, err := colab.TryCLIEnvironmentLease(filepath.Join(root, id+".login.lock"))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w：临期登录环境仍在使用，请先完成或取消原登录", ErrConflict)
+	}
+	defer lease.Close()
+	_, err = s.store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status IN ('pending','authenticating') AND login_revision=? AND expires_at=?`, id, revision, expires)
+	return err
+}
+
 func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnvironmentStart, error) {
 	var out CLIEnvironmentStart
 	if s.ResolveRuntimeMode(ctx) != core.ModeLive {
@@ -116,6 +150,9 @@ func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnv
 	}
 	root, err := cliProfilesRoot(s.settings.DataDir, true)
 	if err != nil {
+		return out, err
+	}
+	if err := s.expireShortCLIEnvironment(ctx, alias); err != nil {
 		return out, err
 	}
 	if err := s.cleanupCLIEnvironments(ctx); err != nil {
@@ -189,7 +226,14 @@ func beginCLIProfileLoginAt(ctx context.Context, store *db.Store, dataDir, id st
 }
 
 func (s *Service) ManagedCLIProfile(ctx context.Context, accountID string) (string, error) {
-	return s.managedCLIProfile(ctx, accountID, false)
+	dir, err := s.managedCLIProfile(ctx, accountID, false)
+	if err != nil || dir == "" {
+		return dir, err
+	}
+	if err := s.syncWebADC(ctx, accountID, s.resolveOAuthConfig(ctx)); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 // NativeCLIProfile selects only profiles with native CLI authorization for legacy CLI operations.
@@ -225,7 +269,9 @@ func (s *Service) cliSyncProvider(ctx context.Context, dir, email, egressProxy s
 		return nil, err
 	}
 	// 身份核验与后续用量/会话同步都走账号的有效出口，与运行期调用一致。
-	profile.SetDefaultProxy(egressProxy)
+	if e := profile.SetDefaultProxy(egressProxy); e != nil {
+		return nil, e
+	}
 	identity, err := profile.WhoAmI(ctx)
 	if err != nil {
 		return nil, errors.New("官方 Colab CLI 身份验证失败，请检查该账号的终端授权")
@@ -427,7 +473,9 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 	if proxyErr != nil {
 		return out, proxyErr
 	}
-	profile.SetDefaultProxy(sysProxy)
+	if e := profile.SetDefaultProxy(sysProxy); e != nil {
+		return out, e
+	}
 	check, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	identity, err := profile.WhoAmI(check)

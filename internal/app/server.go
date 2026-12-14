@@ -122,12 +122,12 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	bridge := newColabRuntimeBridge(store, vault, accSvc, tunnels)
 	poolSvc := pool.NewService(store, vault, evBus, evBus, settings.Mode, bridge)
 	poolSvc.SetSSHReachabilityProbe(tunnels.ProbeSSHReachable)
-	bridge.SetTemperatureSink(poolSvc.SetNodeTemperature)
 	proxyAdapter := NewProxyRegionAdapter(proxySvc)
 	racerSvc := racer.NewService(store, vault, evBus, settings.Mode, bridge, proxyAdapter)
 	// racer.MountSSE 默认在未覆盖 sessionValidator 时直接调用 authSvc.VerifySessionHash，
 	// 从而精确区分“确认会话失效（立即断流）”与“瞬时数据库超时（连续 2 次失败才断流）”，避免通过单 bool 钩子把瞬时库错折算成误踢。
 	lifetime, cancelRemote := context.WithCancel(ctx)
+	context.AfterFunc(lifetime, bridge.cancelCLIVerification)
 	racerSvc.SetOnTaskFinishedWithContext(func(finishCtx context.Context, accountIDs []string) {
 		// 抢卡结束后立即核对参与账号在谷歌侧的运行时，把本站未登记的卡纳管为正常卡（开启保活）；
 		// 同时响应服务停机上下文与抢卡结束上下文取消，避免停机扫卡卡满超时上限。
@@ -549,6 +549,7 @@ func (a *Application) MarkShuttingDown() {
 		a.remoteCancel()
 	}
 	if a.bridge != nil {
+		a.bridge.cancelCLIVerification()
 		a.bridge.CancelDriveMounts()
 	}
 	if a.Racer != nil {

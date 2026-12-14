@@ -89,12 +89,17 @@ func validDesktopUpgrade(current, tag string) bool {
 	return officialPanelTag(tag) && comparePanelVersions(canonicalPanelVersion(current), tag) == "available"
 }
 
+func desktopHandoffConfirmed(handle windows.Handle) bool {
+	result, err := windows.WaitForSingleObject(handle, 0)
+	return err == nil && result == windows.WAIT_OBJECT_0
+}
+
 // ApplyDesktopUpdate 由旧程序的备份副本执行。等桌面进程完全退出后再持有实例锁替换文件。
 func ApplyDesktopUpdate(args []string) error {
 	if windows.GetCurrentProcessToken().IsElevated() {
 		return errors.New("桌面更新助手需要普通用户权限")
 	}
-	if len(args) != 6 {
+	if len(args) != 7 {
 		return errors.New("桌面更新助手仅支持面板发起的更新")
 	}
 	target, stage, tag, want := args[0], args[1], args[2], args[3]
@@ -111,6 +116,12 @@ func ApplyDesktopUpdate(args []string) error {
 	}
 	parent := windows.Handle(n)
 	defer windows.CloseHandle(parent)
+	gateNumber, err := strconv.ParseUint(args[6], 10, 64)
+	if err != nil || gateNumber == 0 || gateNumber == n {
+		return errors.New("无法识别更新移交确认")
+	}
+	gate := windows.Handle(gateNumber)
+	defer windows.CloseHandle(gate)
 	helper, err := os.Executable()
 	if err != nil {
 		return err
@@ -137,6 +148,10 @@ func ApplyDesktopUpdate(args []string) error {
 		return errors.New("等待原进程退出失败")
 	}
 	defer os.Remove(stage)
+	if !desktopHandoffConfirmed(gate) {
+		_ = state("failed", "未收到更新移交确认，已取消替换。")
+		return errors.New("桌面更新未确认，已取消")
+	}
 	// 原进程退出后立刻独占持有 desktop.lock，全程保护摘要校验与程序替换，杜绝并发双击抢锁启动旧版。
 	releaseLock, lockErr := acquireDesktopUpdateLock(data, 5*time.Second)
 	if lockErr != nil {

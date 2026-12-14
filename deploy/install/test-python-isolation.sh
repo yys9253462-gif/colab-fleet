@@ -6,42 +6,40 @@ script=$(realpath "${1:-$(dirname "$0")/../../install.sh}")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-# 1) 静态守卫：扫描 install.sh 中所有 python3 命令调用，严禁遗漏 -I 隔离标志。
-python3 -I - "$script" <<'PY'
-import pathlib, re, sys
-
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-violations = []
-cmd_pattern = re.compile(r"(?:^|[;&|(\s`$])python3(?=\s)")
-for lineno, line in enumerate(text.splitlines(), 1):
-    stripped = line.lstrip()
-    if stripped.startswith("#"):
-        continue
-    for m in cmd_pattern.finditer(line):
-        rest = line[m.end():].lstrip()
-        # 跳过纯包名/提示文案（如 python3-venv、python3:python3）
-        if not rest or rest.startswith((":", "-", ")")):
-            if rest.startswith("-I"):
-                continue
-            if rest.startswith("-") and not rest.startswith("-venv"):
-                violations.append((lineno, line.strip()))
-            continue
-        violations.append((lineno, line.strip()))
-if violations:
-    for lineno, snippet in violations:
-        print(f"未启用 -I 隔离模式：install.sh:{lineno}: {snippet}", file=sys.stderr)
-    sys.exit(1)
-print("通过 静态守卫：install.sh 全部 python3 调用均已启用 -I 隔离模式")
-PY
-
-# WSL 客体包含包检测命令，只检查实际解释器调用。
+# 1) 安装器、WSL 客体和两处虚拟环境共用同一套调用检查。
 guest=$(realpath "$(dirname "$0")/../windows/install-wsl2-guest.sh")
 python3 -I - "$script" "$guest" <<'PY'
 from pathlib import Path
 import re, sys
+
+# 命令后不要求出现横线选项，直接运行脚本、标准输入和裸解释器同样需要隔离。
+command = re.compile(
+    r"""(?:^|[;&|(\s`])(?:python3|[^\s;&|()]*?/bin/python3?|"[^"]*?/bin/python3?"|'[^']*?/bin/python3?')(?=\s|[;&|)<>]|$)"""
+)
+argument = re.compile(r"(?:\bcommand\s+-v|\becho|--python|-x)\s*$")
+
+def violations(text):
+    for number, line in enumerate(text.replace("\\\n", "").splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        for m in command.finditer(line):
+            if argument.search(line[:m.start()].rstrip()):
+                continue
+            if not re.match(r"\s+-I(?=\s|$)", line[m.end():]):
+                yield number
+
+# 直接运行脚本时不带选项也必须命中，包检测和注释不能误报。
+for bad in ('python3 script.py', '"$app/cli/bin/python" "$tmp/script.py"', 'x=$(python3 "$path")', '/usr/bin/python3 -Ifoo'):
+    if not list(violations(bad)):
+        sys.exit("隔离守卫未识别测试调用")
+for good in ('command -v python3 >/dev/null || echo python3', '  # python3 -u old.py', 'python3 -I -c "pass"'):
+    if list(violations(good)):
+        sys.exit("隔离守卫误拦包检测、注释或隔离调用")
 for name in sys.argv[1:]:
-    invocations = re.findall(r'(?:\bpython3|/bin/python")\s+(-[a-zA-Z-]*)', Path(name).read_text(encoding="utf-8"))
-    assert invocations and all(opt == "-I" for opt in invocations), (name, invocations)
+    text = Path(name).read_text(encoding="utf-8")
+    bad = list(violations(text))
+    if bad:
+        sys.exit(f"未启用 -I 隔离模式：{Path(name).name} 行 {bad}")
 print("通过 安装器和 WSL 客体的系统与虚拟环境 Python 隔离")
 PY
 
@@ -144,7 +142,13 @@ echo '通过 cleanup 中 Caddy 回滚容错：cp 失败不中断并保留原配�
 # 5) 15-F-11 静态核对：activate_ip_certificate 使用 mktemp + mv -fT 原子写入 auto-renew。
 python3 -I - "$script" <<'PY'
 import pathlib, sys
-body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").split("\nactivate_ip_certificate() {\n", 1)[1].split("\n}\n", 1)[0]
+installer = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+unit = installer.split('cat > "$tmp/update-service" <<UNIT\n', 1)[1].split('\nUNIT', 1)[0]
+hooks = [line for line in unit.splitlines() if line.startswith("ExecStopPost=")]
+assert hooks == ["ExecStopPost=-$menu_cmd --finish-panel-update", "ExecStopPost=-/bin/sleep 3"]
+assert "StartLimitIntervalSec=10s" in unit and "StartLimitBurst=5" in unit
+print("通过 自更新服务收尾失败仍执行节流")
+body = installer.split("\nactivate_ip_certificate() {\n", 1)[1].split("\n}\n", 1)[0]
 assert 'mktemp "$ip_dir/.auto-renew-XXXXXXXX"' in body, "auto-renew 未使用临时文件"
 assert 'mv -fT -- "$renewfile" "$ip_dir/auto-renew"' in body, "auto-renew 未使用原子重命名"
 assert '> "$ip_dir/auto-renew"' not in body, "auto-renew 仍存在非原子截断重定向"

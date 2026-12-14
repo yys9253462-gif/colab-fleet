@@ -113,7 +113,11 @@ func TestLiveStartupProgressTerminalPrecedence(t *testing.T) {
 			t.Fatal(err)
 		}
 		b, _ := json.Marshal(live)
-		if live.Stage != tc.expected || strings.Contains(string(b), "startup_progress") {
+		var response map[string]json.RawMessage
+		if err := json.Unmarshal(b, &response); err != nil {
+			t.Fatal(err)
+		}
+		if live.Stage != tc.expected || string(response["startup_progress"]) != "null" {
 			t.Errorf("意外的阶段 %s，期待 %s，无进度", live.Stage, tc.expected)
 		}
 	}

@@ -35,7 +35,10 @@ func (s *Store) GuardTrainingReservation(ctx context.Context, nodeID string) (co
 		if _, err = tx.ExecContext(ctx, "DELETE FROM training_node_guards WHERE expires_at <= ?", now.Unix()); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO training_node_guards(token,node_id,expires_at) VALUES (?,?,?)", token, nodeID, now.Add(6*time.Minute).Unix()); err != nil {
+		// 两种数据库都在写入时检查节点仍存在。缺卡返回 sql.ErrNoRows，不登记孤儿保护。
+		var stored string
+		if err = tx.QueryRowContext(ctx, `INSERT INTO training_node_guards(token,node_id,expires_at)
+ SELECT ?,id,? FROM pool_nodes WHERE id=? RETURNING token`, token, now.Add(6*time.Minute).Unix(), nodeID).Scan(&stored); err != nil {
 			return err
 		}
 		return tx.Commit()

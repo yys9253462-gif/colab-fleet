@@ -62,8 +62,9 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 	default:
 		status = "active" // 冷却状态与原服务器的请求节奏有关，到新服务器重新开始
 	}
+	// 有批次时仅限制每次发放量，累计金额可以超过单笔额度。无批次的历史余额仍按单次录入校验。
 	for _, v := range []float64{acc.CUBalance, acc.CUTotalGranted} {
-		if v < 0 || v > MaxSingleBatchGrantedCU || math.IsNaN(v) || math.IsInf(v, 0) {
+		if v < 0 || (len(acc.Batches) == 0 && v > MaxSingleBatchGrantedCU) || math.IsNaN(v) || math.IsInf(v*10000, 0) {
 			return fmt.Errorf("%w：计算单元余额无效", ErrInvalidInput)
 		}
 	}

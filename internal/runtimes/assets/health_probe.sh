@@ -36,9 +36,12 @@ fi
 if [ -z "$NEXUS_PROBE_TMP" ]; then
   NEXUS_PROBE_TMP=$(mktemp -d 2>/dev/null || true)
 fi
-[ -n "$NEXUS_PROBE_TMP" ] && [ -d "$NEXUS_PROBE_TMP" ] || exit 1
-RESP_FILE="${NEXUS_PROBE_TMP}/resp.tmp"
-trap 'rm -rf "$NEXUS_PROBE_TMP" 2>/dev/null || true' EXIT
+# 磁盘满时只丢弃响应体，仍返回状态、进程、日志与 GPU 观测。
+RESP_FILE=/dev/null
+if [ -n "$NEXUS_PROBE_TMP" ] && [ -d "$NEXUS_PROBE_TMP" ]; then
+  RESP_FILE="${NEXUS_PROBE_TMP}/resp.tmp"
+  trap '[ -n "$NEXUS_PROBE_TMP" ] && rm -rf -- "$NEXUS_PROBE_TMP" 2>/dev/null || true' EXIT
+fi
 
 # 收集自身与 8 层祖先进程号白名单，先于内嵌测速脚本做存活判定，彻底避免 ps 行宽截断时自匹配假存活。
 NEXUS_SELF=$$
@@ -103,7 +106,7 @@ if [ -n "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ -r "$LO
       /instantiate the backend tokenizer|分词器(预检|检查)失败/ { root = $0; next }
       /sentencepiece or tiktoken installed to convert/ { hint = $0; next }
       /Engine core initialization failed/ { next }
-      /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|FAILED/ {
+      /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|KeyError:|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|invalid choice|unrecognized arguments|tool-call-parser|reasoning-parser|requires --jinja|chat template|chat_template|显卡不兼容|磁盘空间不足拦截|FAILED/ {
         lines[n % 10] = $0; n++
       }
       END {

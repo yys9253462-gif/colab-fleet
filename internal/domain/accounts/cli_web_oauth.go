@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -305,11 +306,49 @@ func (s *Service) installWebCLIProfile(ctx context.Context, id, email string, cf
 	return err
 }
 
+func (s *Service) checkWebReauthorization(ctx context.Context, id string, cfg colab.OAuthConfig) error {
+	if id == "" || (!strings.EqualFold(strings.TrimSpace(cfg.ClientType), "desktop") && strings.TrimSpace(cfg.ClientSecret) != "") {
+		return nil
+	}
+	var managed bool
+	if err := s.store.SQL.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=? AND "+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL+")", id).Scan(&managed); err != nil {
+		return err
+	}
+	if managed {
+		return fmt.Errorf("%w：网页登录账号需要带密钥的本站 Web 客户端", ErrOAuthConfigMissing)
+	}
+	return nil
+}
+
+func webADCMatches(dir string, cfg colab.OAuthConfig, refresh string) bool {
+	path := filepath.Join(dir, "web-adc.json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || !os.SameFile(info, actual) {
+		return false
+	}
+	var grant struct {
+		Type    string `json:"type"`
+		ID      string `json:"client_id"`
+		Secret  string `json:"client_secret"`
+		Refresh string `json:"refresh_token"`
+	}
+	return json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&grant) == nil && grant.Type == "authorized_user" && grant.ID == cfg.ClientID && grant.Secret == cfg.ClientSecret && grant.Refresh == refresh
+}
+
 // 仅同步已登记、已绑定站点网页授权的 CLI 环境。持有原生命令行操作锁后重读授权，
 // 较早返回的刷新结果不能覆盖管理员刚完成的定向重授权。
-func (s *Service) syncWebADC(ctx context.Context, id, expected string, cfg colab.OAuthConfig) error {
-	var profile string
-	err := s.store.SQL.QueryRowContext(ctx, "SELECT cli_profile_dir FROM accounts WHERE id=? AND "+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL, id).Scan(&profile)
+func (s *Service) syncWebADC(ctx context.Context, id string, cfg colab.OAuthConfig) error {
+	var profile, enc string
+	err := s.store.SQL.QueryRowContext(ctx, "SELECT cli_profile_dir,credentials_encrypted FROM accounts WHERE id=? AND "+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL, id).Scan(&profile, &enc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -319,6 +358,23 @@ func (s *Service) syncWebADC(ctx context.Context, id, expected string, cfg colab
 	dir, err := checkedCLIProfile(s.settings.DataDir, profile)
 	if err != nil {
 		return err
+	}
+	if enc == "" {
+		return nil
+	}
+	creds, _, err := s.decodeAccountCredentials(ctx, enc)
+	if err != nil {
+		return err
+	}
+	// 旧导入包只有现存 ADC 和账号来源元数据，不能凭空重建或覆盖文件。
+	if creds.ClientID == "" && creds.RefreshToken == "" {
+		return nil
+	}
+	if creds.ClientID == "" || creds.ClientID != cfg.ClientID || cfg.ClientSecret == "" || creds.RefreshToken == "" {
+		return fmt.Errorf("%w：网页授权客户端已变更，请重新授权", ErrConflict)
+	}
+	if webADCMatches(dir, cfg, creds.RefreshToken) {
+		return nil
 	}
 	op, ok, err := colab.TryCLIEnvironmentLease(filepath.Join(dir, ".nexus-operation.lock"))
 	if err != nil {
@@ -332,15 +388,12 @@ func (s *Service) syncWebADC(ctx context.Context, id, expected string, cfg colab
 	if err := s.store.SQL.QueryRowContext(ctx, "SELECT credentials_encrypted FROM accounts WHERE id=? AND cli_profile_dir=? AND "+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL, id, profile).Scan(&latest); err != nil {
 		return err
 	}
-	if expected != "" && latest != expected {
-		return nil
+	if enc != latest {
+		return fmt.Errorf("%w：授权已更新，请重新读取", ErrConflict)
 	}
-	creds, _, err := s.decodeAccountCredentials(ctx, latest)
-	if err != nil {
-		return err
-	}
-	if creds.ClientID != cfg.ClientID {
-		return fmt.Errorf("%w：网页授权客户端已变更，请重新授权", ErrConflict)
+	current := s.resolveOAuthConfig(ctx)
+	if current.ClientID != cfg.ClientID || current.ClientSecret != cfg.ClientSecret {
+		return fmt.Errorf("%w：站点授权配置已变更，请重新读取", ErrConflict)
 	}
 	stage, err := os.MkdirTemp(dir, ".adc-stage-")
 	if err != nil {

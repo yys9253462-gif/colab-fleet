@@ -9,7 +9,13 @@ if [ -z "${NEXUS_RUN_DIR:-}" ]; then
   fi
 fi
 # 收集本脚本自身及祖先进程号白名单，避免外层 shell 命令行含匹配关键字时误杀正在执行的部署/清理会话。
-_nexus_safe_path "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1; }
+# 不信任的缓存目录不影响停止模型，文件清理仍须通过逐级路径检查。
+_nexus_run_ok=0
+if _nexus_safe_path "$NEXUS_RUN_DIR"; then
+  _nexus_run_ok=1
+else
+  echo "[安全拦截] 已跳过不安全的私有目录" >&2
+fi
 NEXUS_SELF=$$
 NEXUS_ANCESTORS=" $$ "
 _nexus_p=$$
@@ -68,7 +74,7 @@ sys.exit("目标端口仍在监听，无法确认模型进程已停止")
 __NEXUS_CHECK_PORT__
 fi
 rm -f -- "/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json" || exit 1
-if [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
+if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   rm -f -- "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" "${NEXUS_RUN_DIR}/nexus_model_${NEXUS_CLEAN_PORT}.json" 2>/dev/null || true
 fi
 echo "__NEXUS_PORT_GUARD_DONE__"

@@ -166,6 +166,10 @@ def main():
     if not repo_id or not path_file:
         raise ValueError("缺少必要的 GGUF 仓库或输出路径环境变量")
 
+    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_id).strip("_")[:100] or "gguf_model"
+    target_dir = Path(cache_root) / safe_slug
+    if safe_slug in (".", "..") or target_dir.is_symlink():
+        raise ValueError("模型缓存目录不合法")
     try:
         import hf_transfer  # noqa: F401
     except Exception:
@@ -197,8 +201,6 @@ def main():
     if not entry_file or not selected_files:
         raise ValueError(f"仓库 {repo_id} 未找到任何可用的主模型 .gguf 权重文件（已自动过滤 mmproj/patch/draft/lora/.key）")
 
-    safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_id).strip("_")[:100] or "gguf_model"
-    target_dir = Path(cache_root) / safe_slug
     target_dir.mkdir(parents=True, exist_ok=True)
 
     existing_bytes = sum(

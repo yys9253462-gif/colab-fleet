@@ -22,10 +22,9 @@ func TestQARegularPartialTelemetryDoesNotErasePreviousGPU(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newPoolTestEnv(t)
 			seedAccountAndColabNode(t, e.store, "acc", "node", 10, 1.96, "2026-12-01T00:00:00Z", "")
-			if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET vram_total_gb=16,vram_used_gb=6.5,gpu_util_percent=53.5,disk_total_gb=100,disk_used_gb=4 WHERE id='node'"); err != nil {
+			if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET vram_total_gb=16,vram_used_gb=6.5,gpu_util_percent=53.5,gpu_temperature_c=57.5,disk_total_gb=100,disk_used_gb=4 WHERE id='node'"); err != nil {
 				t.Fatal(err)
 			}
-			e.svc.SetNodeTemperature("node", 57.5)
 			if tc.unreadableView {
 				breakDetailReadAfterHeartbeat(t, e)
 			}

@@ -232,7 +232,7 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 	if err != nil || mode != core.ModeLive {
 		return
 	}
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, ''), j.owner_token, j.updated_at, j.node_id,j.model
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, ''), j.owner_token, j.updated_at, j.node_id,j.model, n.id IS NULL, COALESCE(n.status='stopped' AND n.verified_stopped=1,FALSE)
  FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id
  WHERE j.status IN (?, ?, ?) AND (n.id IS NULL OR n.mode = ?)`, StatusPreparing, StatusTraining, StatusSaving, mode)
 	if err != nil {
@@ -241,11 +241,12 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 	}
 	type pend struct {
 		id, status, ownerID, heartbeat, token, updated, nodeID, model string
+		missing, stopped                                              bool
 	}
 	var list []pend
 	for rows.Next() {
 		var p pend
-		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat, &p.token, &p.updated, &p.nodeID, &p.model) == nil {
+		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat, &p.token, &p.updated, &p.nodeID, &p.model, &p.missing, &p.stopped) == nil {
 			list = append(list, p)
 		}
 	}
@@ -274,7 +275,8 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 
 		// 旧版本尚未写入归属标识。给准备、启动和长归档留出正常执行时间；
 		// 主动释放租约有明确标记，不需要等待兼容窗口。
-		if clusterMode && p.ownerID == "" && p.token == "" {
+		legacyPrep := p.status == StatusPreparing && (p.token == "" || p.token == "released")
+		if legacyPrep && !p.missing && !p.stopped || clusterMode && p.status != StatusPreparing && p.ownerID == "" && p.token == "" {
 			grace := 40 * time.Minute
 			if p.status == StatusSaving {
 				grace = 3 * time.Hour
@@ -297,7 +299,12 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			}
 			// 先认领过期租约，确保已恢复心跳的控制面不会被取消。保留远端阶段标识，
 			// 收不到确认时继续占用节点，后续巡检可以使用同一标识重试。
-			if p.token == "" || p.token == "released" || !jobIDRe.MatchString(p.id) {
+			if p.missing {
+				msg = "原节点记录已被删除，已结束本地录音整理任务。远端状态未知，请人工核对远端进程与计费。"
+			} else if p.stopped {
+				msg = "节点已确认停机，录音整理已中断，请重新上传"
+			}
+			if !jobIDRe.MatchString(p.id) {
 				slog.Warn("缺少可验证的原准备阶段标识，保留任务占用", "job", p.id)
 				continue
 			}
@@ -313,7 +320,14 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			p.ownerID, p.heartbeat = owner, nowISO
 			lease := ownerLease{owner, p.token}
 			stopCtx, cancel := context.WithTimeout(lease.bind(ctx), 15*time.Second)
-			err = s.confirmPrepStop(stopCtx, p.nodeID, p.id, p.model, p.token)
+			switch {
+			case p.missing, p.stopped:
+				// 仅收回本地占用，不对已删除或确认停机的节点发出远端命令。
+			case legacyPrep:
+				err = s.confirmLegacyPrepIdle(stopCtx, p.nodeID, p.id, p.model)
+			default:
+				err = s.confirmPrepStop(stopCtx, p.nodeID, p.id, p.model, p.token)
+			}
 			cancel()
 			if err != nil {
 				s.releaseOwnerLease(lease.bind(ctx), p.id, []string{StatusPreparing})
@@ -325,8 +339,10 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 				res, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
      SET status=?, error=?, message='',finished_at=?,owner_id='',owner_heartbeat_at='',owner_token='',
      voice_id=CASE WHEN save_server=0 THEN '' ELSE voice_id END, updated_at=?
-     WHERE id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=?`,
-					StatusFailed, msg, nowISO, nowISO, p.id, StatusPreparing, p.ownerID, p.heartbeat, p.token)
+     WHERE id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=? AND node_id=?
+       AND (NOT ? OR NOT EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id=training_jobs.node_id))
+       AND (NOT ? OR EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id=training_jobs.node_id AND n.mode='live' AND n.status='stopped' AND n.verified_stopped=1))`,
+					StatusFailed, msg, nowISO, nowISO, p.id, StatusPreparing, p.ownerID, p.heartbeat, p.token, p.nodeID, p.missing, p.stopped)
 				if err != nil {
 					return err
 				}
@@ -708,6 +724,18 @@ func (s *Service) confirmPrepStop(ctx context.Context, nodeID, id, model, token 
 	}
 	if stopped, _ := out["stopped"].(bool); !stopped {
 		return fmt.Errorf("%w: 远端准备进程尚未停止", ErrConflict)
+	}
+	return nil
+}
+
+// 没有原始阶段令牌的旧任务不得尝试终止任意进程，只接受明确的空闲证明。
+func (s *Service) confirmLegacyPrepIdle(ctx context.Context, nodeID, id, model string) error {
+	out, err := s.runScript(ctx, nodeID, "cancel", id, specOf(model), map[string]any{"verify_idle": true}, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	if idle, _ := out["idle"].(bool); !idle {
+		return ErrConflict
 	}
 	return nil
 }

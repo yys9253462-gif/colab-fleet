@@ -12,7 +12,13 @@ if [ -z "${NEXUS_RUN_DIR:-}" ]; then
     NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
   fi
 fi
-_nexus_safe_path "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1; }
+# 不信任的缓存目录不影响停止模型，文件清理仍须通过逐级路径检查。
+_nexus_run_ok=0
+if _nexus_safe_path "$NEXUS_RUN_DIR"; then
+  _nexus_run_ok=1
+else
+  echo "[安全拦截] 已跳过不安全的私有目录" >&2
+fi
 NEXUS_SELF=$$
 # 本脚本自身及其祖先（远端执行用的 shell）的命令行里也含匹配关键字，必须全程排除，防止沿祖先误收集旁系子进程。
 NEXUS_ANCESTORS=" $$ "
@@ -65,7 +71,7 @@ if [ -n "$(echo $NEXUS_ALL)" ]; then
 fi
 # 进程清杀完毕即刻上报 __NEXUS_RESET_KILLED__，防止后续清理数十 GB 缓存超时或失败导致已死部署漏回写停服。
 echo "__NEXUS_RESET_KILLED__:${NEXUS_KILLED}"
-if [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
+if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   rm -f "${NEXUS_RUN_DIR}"/nexus_*_runner_*.sh "${NEXUS_RUN_DIR}"/nexus_mm_server_*.py "${NEXUS_RUN_DIR}"/nexus_asr_server_*.py "${NEXUS_RUN_DIR}"/nexus_*_*.log "${NEXUS_RUN_DIR}"/nexus_*_path_*.txt "${NEXUS_RUN_DIR}"/nexus_port_*.pid "${NEXUS_RUN_DIR}"/nexus_model_*.json 2>/dev/null || true
   # 仅重置时清理已停止引擎的私有副本和未完成暂存。
   rm -rf -- "$NEXUS_RUN_DIR"/qwen4-tokenizer-*-* "$NEXUS_RUN_DIR"/.qwen4-stage-* "$NEXUS_RUN_DIR"/voice_refs 2>/dev/null || true
@@ -79,8 +85,14 @@ for meta in /tmp/nexus_model_[0-9]*.json; do
 done
 echo "[重置] 已清理部署脚本、推理日志与临时文件"
 if [ "$NEXUS_CLEAR_CACHE" = "1" ]; then
-  rm -rf /tmp/nexus_mm_models /tmp/nexus_gguf_models /tmp/nexus-llama-dl-* "${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}" 2>/dev/null || true
-  echo "[重置] 已删除已下载的模型权重缓存（下次部署将重新下载）"
+  rm -rf -- /tmp/nexus_mm_models /tmp/nexus_gguf_models /tmp/nexus-llama-dl-* 2>/dev/null || true
+  _hub="${HF_HUB_CACHE:-$HOME/.cache/huggingface/hub}"
+  if _nexus_safe_path "$_hub" && [ -d "$_hub" ] && [ -O "$_hub" ]; then
+    rm -rf -- "$_hub" 2>/dev/null || true
+  elif [ -e "$_hub" ]; then
+    echo "[安全拦截] 已跳过不安全的模型权重目录" >&2
+  fi
+  echo "[重置] 已执行模型缓存清理（下次部署可能需要重新下载）"
 fi
 sleep 1
 if command -v nvidia-smi >/dev/null 2>&1; then

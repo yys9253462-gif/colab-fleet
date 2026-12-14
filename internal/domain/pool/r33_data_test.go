@@ -3,8 +3,6 @@ package pool
 import (
 	"errors"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
-	"os"
-	"strings"
 	"testing"
 	"time"
 )
@@ -86,14 +84,27 @@ func TestR33ClaimReadFailure(t *testing.T) {
 }
 
 func TestR33MissingGuardNodeMapped(t *testing.T) {
-	for _, name := range []string{"actions.go", "service.go"} {
-		data, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, tail, ok := strings.Cut(string(data), "s.store.GuardTrainingReservation(ctx, node.ID)")
-		if !ok || !strings.Contains(tail[:min(len(tail), 160)], "sql.ErrNoRows") {
-			t.Errorf("%s 并发删除未映射", name)
-		}
+	for _, op := range []string{"stop", "delete"} {
+		t.Run(op, func(t *testing.T) {
+			e := newPoolTestEnv(t)
+			seedAccountAndColabNode(t, e.store, "a", "n", 100, 10, time.Now().UTC().Format(time.RFC3339), "")
+			if _, err := e.store.SQL.Exec(`INSERT INTO training_node_guards(token,node_id,expires_at) VALUES('old','n',0);
+ CREATE TRIGGER disappear AFTER DELETE ON training_node_guards WHEN OLD.token='old' BEGIN DELETE FROM pool_nodes WHERE id='n'; END;`); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if op == "stop" {
+				_, err = e.svc.StopNode(t.Context(), "n", StopNodeRequest{}, "test")
+			} else {
+				err = e.svc.ForceDeleteNode(t.Context(), "n", "test")
+			}
+			if !errors.Is(err, ErrNodeNotFound) || e.op.releaseCalls != 0 {
+				t.Errorf("并发删除未映射或错误释放 %v", err)
+			}
+			var n int
+			if err := e.store.SQL.QueryRow("SELECT COUNT(*) FROM pool_nodes WHERE id='n'").Scan(&n); err != nil || n != 1 {
+				t.Errorf("缺卡时保护事务未回滚 %d %v", n, err)
+			}
+		})
 	}
 }

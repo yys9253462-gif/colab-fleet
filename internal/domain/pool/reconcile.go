@@ -82,10 +82,12 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		}
 		defer tx.Rollback()
 		plan = SettlementPlan{}
-		if retainFor72h {
+		if mode == string(core.ModeLive) {
 			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, account); err != nil {
 				return err
 			}
+		}
+		if retainFor72h {
 			// 等待官方清单时可能刚完成一次心跳、换绑或重新纳管，晚到的结论不能覆盖更新的在线证据。
 			var name, gpuType string
 			var cuPerHour float64

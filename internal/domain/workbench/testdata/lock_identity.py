@@ -23,5 +23,7 @@ with tempfile.TemporaryDirectory() as root:
         save(root, "test", 6, hashlib.sha256(b"old").hexdigest(), "")
     except SystemExit as e:
         assert str(e) == "VERSION_CONFLICT"
+    else:
+        raise AssertionError("旧版本请求未返回 VERSION_CONFLICT")
     assert file.read_bytes() == b"first"
     print("flock 已识别被替换的目录项")

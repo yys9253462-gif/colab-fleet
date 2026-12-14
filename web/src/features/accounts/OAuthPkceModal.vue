@@ -161,10 +161,11 @@ const startMutation = useMutation({
       method: "POST",
       body: payload
     });
-    if (!props.open || currentLoginMarker() !== login) throw new Error("登录会话已改变，请重新开始授权。");
+    if (!props.open || currentLoginMarker() !== login) throw new DOMException("会话已切换", "AbortError");
     return { res, login };
   },
   onSuccess: ({ res, login }) => {
+    if (!props.open || currentLoginMarker() !== login) return;
     savePendingOAuth(res, props.account?.id ?? null, login);
     startResult.value = res;
     authCode.value = "";
@@ -177,6 +178,7 @@ const startMutation = useMutation({
     }
   },
   onError: (err) => {
+    if (err?.name === "AbortError") return;
     const msg = err instanceof Error ? err.message : "生成授权链接失败";
     stepError.value = msg;
     ui.notify("error", "生成授权链接失败", msg);
@@ -202,12 +204,15 @@ const exchangeMutation = useMutation({
       state: startResult.value.state,
       code: raw
     };
-    return apiFetch<PKCEExchangeOutputBody>("/api/accounts/oauth/exchange", {
+    const login = currentLoginMarker();
+    const res = await apiFetch<PKCEExchangeOutputBody>("/api/accounts/oauth/exchange", {
       method: "POST",
       body: payload
     });
+    return { res, login, sessionId: payload.session_id };
   },
-  onSuccess: (res) => {
+  onSuccess: ({ res, login, sessionId }) => {
+    if (!props.open || currentLoginMarker() !== login || sessionId !== startResult.value?.session_id) return;
     clearPendingOAuth();
     authCode.value = "";
     stepError.value = "";
@@ -216,6 +221,7 @@ const exchangeMutation = useMutation({
     emit("completed");
   },
   onError: (err) => {
+    if (err?.name === "AbortError") return;
     const msg = err instanceof Error ? err.message : "换取加密凭据失败";
     stepError.value = msg;
     ui.notify("error", "换取加密凭据失败", msg);
@@ -441,7 +447,7 @@ function backToStepOne(): void {
 
     <!-- 第三步 -->
     <div v-else role="status" class="auth-body flex flex-col items-center py-6 text-center">
-      <div v-if="exchangeMutation.data.value?.account.last_error" class="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/12 text-amber-600 dark:text-amber-400">
+      <div v-if="exchangeMutation.data.value?.res.account.last_error" class="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/12 text-amber-600 dark:text-amber-400">
         <AlertCircle class="h-6 w-6" />
       </div>
       <div v-else class="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-500/10 text-[color:var(--nexus-positive)] ring-4 ring-emerald-500/5">
@@ -449,7 +455,7 @@ function backToStepOne(): void {
       </div>
       <h4 class="mt-3 text-base font-semibold">{{ account ? "原账号的授权已更新" : startResult?.mode === "simulation" ? "演练账号绑定完成" : "账号授权已保存" }}</h4>
       <p class="mt-1 text-xs text-nexus-muted">
-        {{ !account && startResult?.mode === "simulation" ? "已添加演练账号。" : exchangeMutation.data.value?.message }}
+        {{ !account && startResult?.mode === "simulation" ? "已添加演练账号。" : exchangeMutation.data.value?.res.message }}
       </p>
     </div>
 

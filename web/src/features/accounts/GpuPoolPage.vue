@@ -96,7 +96,10 @@ const scanOrphansMutation = useMutation({
     );
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "扫描游离卡失败", maskNodeText(err instanceof Error ? err.message : "") || "")
+  onError: (err) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "扫描游离卡失败", maskNodeText(err instanceof Error ? err.message : "") || "");
+  }
 });
 
 function notifyNodeError(error: unknown, node: PoolNodeOut, action: "核对" | "释放") {
@@ -120,6 +123,7 @@ function notifyNodeError(error: unknown, node: PoolNodeOut, action: "核对" | "
 async function reconcileNode(node: PoolNodeOut) {
   if (reconcilingIds.has(node.id)) return;
   reconcilingIds.add(node.id);
+  let cancelled = false;
   try {
     const result = await apiFetch<ReconcileNodeResult>(`/api/pool/nodes/${encodeURIComponent(node.id)}/reconcile`, {
       method: "POST"
@@ -134,9 +138,10 @@ async function reconcileNode(node: PoolNodeOut) {
       notifyNodeError(new Error(result.message || "未能确认显卡状态，请稍后重试。"), node, "核对");
     }
   } catch (error) {
-    notifyNodeError(error, node, "核对");
+    cancelled = error instanceof Error && error.name === "AbortError";
+    if (!cancelled) notifyNodeError(error, node, "核对");
   } finally {
-    invalidateAll();
+    if (!cancelled) invalidateAll();
     reconcilingIds.delete(node.id);
   }
 }
@@ -158,6 +163,7 @@ const stopNodeMutation = useMutation({
     );
   },
   onError: (err, { node, intent }) => {
+    if (err?.name === "AbortError") return;
     pendingStopNode.value = null;
     protectedStop.value = null;
     const kind = err instanceof ApiError ? stopConflict(err.status, err.detail) : null;
@@ -171,7 +177,7 @@ const stopNodeMutation = useMutation({
     }
     notifyNodeError(err, node, "释放");
   },
-  onSettled: invalidateAll
+  onSettled: (_, error) => { if (error?.name !== "AbortError") invalidateAll(); }
 });
 
 const keepAliveMutation = useMutation({
@@ -192,7 +198,10 @@ const keepAliveMutation = useMutation({
     ui.notify("success", maskNodeText(res.message, node) || "保活状态已更新");
     invalidateAll();
   },
-  onError: (err, node) => ui.notify("error", "切换保活失败", maskNodeText(err instanceof Error ? err.message : "", node) || ""),
+  onError: (err, node) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "切换保活失败", maskNodeText(err instanceof Error ? err.message : "", node) || "");
+  },
   onSettled: () => {
     togglingNodeId.value = null;
   }
@@ -217,7 +226,10 @@ const heartbeatMutation = useMutation({
     }
     invalidateAll();
   },
-  onError: (err, node) => ui.notify("error", "执行保活心跳失败", maskNodeText(err instanceof Error ? err.message : "", node) || ""),
+  onError: (err, node) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "执行保活心跳失败", maskNodeText(err instanceof Error ? err.message : "", node) || "");
+  },
   onSettled: () => {
     heartbeatingNodeId.value = null;
   }
@@ -244,7 +256,10 @@ const updateNodeMetaMutation = useMutation({
     );
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "更新节点信息失败", ui.privacyMask ? "错误明细已隐藏" : err instanceof Error ? err.message : "")
+  onError: (err) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "更新节点信息失败", ui.privacyMask ? "错误明细已隐藏" : err instanceof Error ? err.message : "");
+  }
 });
 
 const startNodeMutation = useMutation({
@@ -262,7 +277,10 @@ const startNodeMutation = useMutation({
     );
     invalidateAll();
   },
-  onError: (err, node) => ui.notify("error", "重新启用自有主机失败", maskNodeText(err instanceof Error ? err.message : "", node) || ""),
+  onError: (err, node) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "重新启用自有主机失败", maskNodeText(err instanceof Error ? err.message : "", node) || "");
+  },
   onSettled: () => {
     startingNodeId.value = null;
   }
@@ -276,10 +294,11 @@ const deleteNodeMutation = useMutation({
     ui.notify("success", maskNodeText(res.message, node) || "节点记录已移除");
   },
   onError: (err, node) => {
+    if (err?.name === "AbortError") return;
     pendingDeleteNode.value = null;
     ui.notify("error", "移除记录失败，正在刷新列表", maskNodeText(err instanceof Error ? err.message : "", node) || "");
   },
-  onSettled: invalidateAll
+  onSettled: (_, error) => { if (error?.name !== "AbortError") invalidateAll(); }
 });
 
 const forceDeleteNodeMutation = useMutation({
@@ -291,10 +310,11 @@ const forceDeleteNodeMutation = useMutation({
     ui.notify("success", maskNodeText(res.message, node) || "已强制移除本地显卡记录");
   },
   onError: (err, node) => {
+    if (err?.name === "AbortError") return;
     pendingForceDeleteNode.value = null;
     ui.notify("error", "强制移除本地记录失败，正在刷新列表", maskNodeText(err instanceof Error ? err.message : "", node) || "");
   },
-  onSettled: invalidateAll
+  onSettled: (_, error) => { if (error?.name !== "AbortError") invalidateAll(); }
 });
 
 const clearStoppedMutation = useMutation({
@@ -312,10 +332,11 @@ const clearStoppedMutation = useMutation({
     );
   },
   onError: (err) => {
+    if (err?.name === "AbortError") return;
     pendingClearIds.value = [];
     ui.notify("error", "清除已停止显卡失败", ui.privacyMask ? "错误明细已隐藏" : err instanceof Error ? err.message : "");
   },
-  onSettled: () =>
+  onSettled: (_, error) => error?.name === "AbortError" ? undefined :
     queryClient.invalidateQueries({ queryKey: ["pool-nodes"] })
 });
 

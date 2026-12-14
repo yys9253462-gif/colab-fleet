@@ -15,7 +15,7 @@ import (
 
 // 仅在 CLI 子进程替身中模拟同一出口的回执，记录命令种类，不记录参数。
 func runRecheckTestCommand(dir, mode, verb string) (int, bool) {
-	if !(mode == "six" && verb == "sessions") && !strings.Contains(os.Getenv("HTTPS_PROXY"), "127.0.0.1:") {
+	if !(strings.HasPrefix(mode, "six") && verb == "sessions") && !strings.Contains(os.Getenv("HTTPS_PROXY"), "127.0.0.1:") {
 		return 3, true
 	}
 	path := filepath.Join(dir, "recheck-"+verb)
@@ -23,11 +23,27 @@ func runRecheckTestCommand(dir, mode, verb string) (int, bool) {
 	if err := os.WriteFile(path, append(body, 'x'), 0600); err != nil {
 		return 3, true
 	}
+	if mode == "six-fallback" && (verb != "sessions" || len(body) > 0) {
+		probe := filepath.Join(dir, "recheck-probe")
+		if os.WriteFile(probe, nil, 0600) != nil {
+			return 4, true
+		}
+		if runProfileCLIProxyNewFixture(probe, "probe", "G4") != 0 {
+			return 1, true
+		}
+	}
+	if mode == "slow" && (verb == "sessions" || verb == "usage" || verb == "whoami") {
+		time.Sleep(2 * time.Second)
+	}
 	switch verb {
 	case "sessions":
 		// 首次读取是批组预检，第二次是申请刚断开时的空快照。
 		if len(body) >= 2 {
 			switch mode {
+			case "mixed":
+				fmt.Println("[parallel-broken-proxy] late-ep | Hardware: G4 | Shape: STANDARD | Variant: GPU")
+				fmt.Println("[?] mystery-ep | Hardware: G4 | Shape: STANDARD | Variant: GPU")
+				return 0, true
 			case "late":
 				fmt.Println("[parallel-broken-proxy] late-ep | Hardware: G4 | Shape: STANDARD | Variant: GPU")
 				return 0, true
@@ -119,6 +135,11 @@ func runSixWayRecheck(dir, path, name, accelerator string) int {
 			return 2
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	mode, _ := os.ReadFile(filepath.Join(dir, "fixture-recheck"))
+	if string(mode) == "six-limit" && name == "jp-proxy" {
+		fmt.Fprintln(os.Stderr, "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Too Many Requests")
+		return 1
 	}
 	if name == "kr-proxy" {
 		return runProfileCLIProxyNewFixture(path, name, accelerator)

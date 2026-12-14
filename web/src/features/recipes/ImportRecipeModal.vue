@@ -72,7 +72,10 @@ const SAMPLE_WORKFLOW = JSON.stringify(
   {
     engine: "vllm",
     port: 8000,
-    start_command: "vllm serve Qwen/Qwen3-8B --port 8000"
+    tool_call_parser: "hermes",
+    reasoning_parser: "qwen3",
+    start_command:
+      "vllm serve Qwen/Qwen3-8B --host 127.0.0.1 --port 8000 --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3"
   },
   null,
   2
@@ -661,6 +664,12 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
           <label class="block space-y-1">
             <span class="text-nexus-muted">自定义启动命令（可选，留空沿用原工作流）</span>
             <textarea v-model="form.start_command" rows="3" class="nexus-input font-mono text-[11px]" />
+            <span class="block text-[11px] text-nexus-muted">
+              提示：修改启动命令将切换为自定义执行，请自行保留工具调用参数（vLLM 需含
+              <code>--enable-auto-tool-choice --tool-call-parser</code>，llama-server 需含
+              <code>--jinja</code>）；若仅调整解析器，建议在下方高级工作流中设置
+              <code>tool_call_parser</code> / <code>reasoning_parser</code>。
+            </span>
           </label>
 
           <!-- 可折叠高级工作流 JSON 编辑区（支持修改协议/端口/依赖包等全字段） -->

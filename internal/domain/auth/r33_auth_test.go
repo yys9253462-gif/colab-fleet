@@ -1,8 +1,15 @@
 package auth
 
 import (
-	"os"
-	"strings"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humachi"
+	"github.com/go-chi/chi/v5"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -46,11 +53,68 @@ func TestR33LoginReservationAndRevocation(t *testing.T) {
 		t.Error("旧快照复活已释放桶")
 	}
 }
+
 func TestR33RevisionAndServerClock(t *testing.T) {
-	for file, expect := range map[string]string{"service.go": "revisionMu.Lock()", "login_limits.go": "revisionMu.Lock()", "handler.go": "server_time"} {
-		b, err := os.ReadFile(file)
-		if err != nil || !strings.Contains(string(b), expect) {
-			t.Errorf("%s 缺少 %s", file, expect)
-		}
+	svc := openTestAuthService(t)
+	token, _, err := svc.SetupAdmin(t.Context(), "original fixture passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.RecordLoginFailure("other")
+	if err := svc.ChangePassword(t.Context(), "original fixture passphrase", "updated fixture passphrase", token); err != nil {
+		t.Fatal(err)
+	}
+	if len(svc.LockoutsSnapshot()) != 1 {
+		t.Error("同实例改密不应释放其他来源限流")
+	}
+	router := chi.NewRouter()
+	RegisterRoutes(humachi.New(router, huma.DefaultConfig("会话时钟", "1")), svc, ReadinessProvider{})
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	before := time.Now().UTC().Truncate(time.Second)
+	router.ServeHTTP(rec, req)
+	var body struct {
+		Time  time.Time `json:"server_time"`
+		Total int       `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != 200 || body.Total != 1 || body.Time.Before(before) || body.Time.After(time.Now()) {
+		t.Errorf("服务端会话时钟或会话数错误 %d %v %v", rec.Code, body, err)
+	}
+}
+
+type panicConnector struct{}
+
+func (panicConnector) Connect(context.Context) (driver.Conn, error) { panic("注入写连接故障") }
+func (panicConnector) Driver() driver.Driver                        { return nil }
+func TestR35ChangePasswordPanic(t *testing.T) {
+	svc := openTestAuthService(t)
+	token, _, err := svc.SetupAdmin(t.Context(), "original fixture passphrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := svc.store.SQL
+	svc.store.SQL = sql.OpenDB(panicConnector{})
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("未触发异常")
+			}
+		}()
+		_ = svc.ChangePassword(t.Context(), "original fixture passphrase", "updated fixture passphrase", token)
+	}()
+	broken := svc.store.SQL
+	svc.store.SQL = original
+	broken.Close()
+	if !svc.revisionMu.TryLock() {
+		t.Fatal("异常后修订锁仍被占用")
+	}
+	svc.revisionMu.Unlock()
+}
+func TestR35ExactLoginBoundary(t *testing.T) {
+	now := time.Now()
+	got := pruneFailureSlice([]time.Time{now.Add(-loginWindowDuration), now.Add(-loginWindowDuration + time.Nanosecond)}, now)
+	if len(got) != 1 {
+		t.Fatalf("精确到期后失败桶残留 %d 条", len(got))
 	}
 }

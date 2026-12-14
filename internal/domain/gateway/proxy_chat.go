@@ -133,10 +133,19 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", modelErrCode)
 		return
 	}
+	isStream, baseErrCode, baseErrMsg := validateChatRequestBase(payload)
+	if baseErrMsg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, baseErrMsg, "invalid_request_error", baseErrCode)
+		return
+	}
+	normPayload, _, prepErrCode, prepErrMsg := prepareChatRequestPayload(payload)
+	if prepErrMsg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, prepErrMsg, "invalid_request_error", prepErrCode)
+		return
+	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-chat", started) {
 		return
 	}
-	isStream, _ := payload["stream"].(bool)
 
 	cfg, _ := s.GetConfig(r.Context())
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
@@ -155,7 +164,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
-		s.serveSimulationChat(w, r, key, targets[0], strategy, payload, isStream, started)
+		s.serveSimulationChat(w, r, key, targets[0], strategy, normPayload, isStream, started)
 		return
 	}
 
@@ -170,7 +179,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		target := targets[i]
 		lastNodeID = target.NodeID
 		if isStream {
-			sentHeader, sErr := s.forwardChatStream(w, r, key, target, strategy, payload, streamHeaderTimeout, streamIdleTimeout, started)
+			sentHeader, sErr := s.forwardChatStream(w, r, key, target, strategy, normPayload, streamHeaderTimeout, streamIdleTimeout, started)
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return
@@ -185,7 +194,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		} else {
-			sErr := s.forwardChatUnary(w, r, key, target, strategy, payload, timeout, started)
+			sErr := s.forwardChatUnary(w, r, key, target, strategy, normPayload, timeout, started)
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return
@@ -287,6 +296,8 @@ func (s *Service) forwardChatUnary(
 	if err != nil {
 		return err
 	}
+	// 当请求携带工具且上游未解析而将 <tool_call> 泄露在正文或思考尾部时，按工具白名单兜底结构化提取。
+	extractFallbackToolCallsFromCompletion(respObj, extractChatToolPolicy(origPayload))
 
 	promptTok, compTok := unaryChatUsage(origPayload, respObj)
 	modelName, _ := origPayload["model"].(string)
@@ -342,10 +353,7 @@ func (s *Service) forwardChatStream(
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 	w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
 	w.WriteHeader(http.StatusOK)
-	flusher, canFlush := w.(http.Flusher)
-	if canFlush {
-		flusher.Flush()
-	}
+	flushErr := flushStream(w)
 
 	// 进入逐帧空闲超时保护：只要上游持续吐出思考或正文帧，总对话时长不受限，绝不误杀长思考
 	watchdog := newStreamIdleWatchdog(cancelStream, idleTimeout)
@@ -356,9 +364,32 @@ func (s *Service) forwardChatStream(
 	var usagePrompt, usageComp int
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
+	streamErrType := ""
+	streamErrCode := ""
 	sawChoices, sawDone := false, false
+	skipNextBlank := false
+	toolNorm := newOpenAIStreamToolNormalizer(extractChatToolPolicy(origPayload))
 	var timings nativeTimings
-	for {
+
+	writeExtraChunk := func(extra map[string]any) error {
+		_, chunkTxt := mirrorChatChunk(extra)
+		accRunes += utf8.RuneCountInString(chunkTxt)
+		encoded, encErr := marshalJSONNoEscape(extra)
+		if encErr != nil {
+			return encErr
+		}
+		refreshStreamDeadline(w)
+		if _, wErr := io.WriteString(w, "data: "+string(encoded)+"\n\n"); wErr != nil {
+			return wErr
+		}
+		return flushStream(w)
+	}
+
+	if flushErr != nil {
+		streamStatus, streamErrMsg = 499, "无法向客户端发送响应头"
+		cancelStream()
+	}
+	for streamStatus == http.StatusOK {
 		line, readErr := readStreamLine(reader)
 		if errors.Is(readErr, errStreamLineTooLong) {
 			streamStatus, streamErrMsg = http.StatusBadGateway, readErr.Error()
@@ -367,14 +398,33 @@ func (s *Service) forwardChatStream(
 		if len(line) > 0 {
 			watchdog.Reset()
 			trimmed := strings.TrimRight(line, "\r\n")
+			if skipNextBlank && trimmed == "" {
+				skipNextBlank = false
+				continue
+			}
+			skipNextBlank = false
 			refreshStreamDeadline(w)
 			var writeErr error
+			var suppressCurrent bool
 			if strings.HasPrefix(trimmed, "data:") {
 				raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 				var chunkObj map[string]any
+				var normChanged bool
 				if raw == "[DONE]" {
 					if !sawChoices {
 						streamStatus, streamErrMsg = http.StatusBadGateway, "上游在返回对话前结束了推理流"
+						break
+					}
+					for _, extra := range toolNorm.flushBeforeDone() {
+						if err := writeExtraChunk(extra); err != nil {
+							writeErr = err
+							break
+						}
+					}
+					if writeErr != nil {
+						streamStatus = 499
+						streamErrMsg = "客户端在流式输出途中断开连接"
+						cancelStream()
 						break
 					}
 					sawDone = true
@@ -385,7 +435,10 @@ func (s *Service) forwardChatStream(
 					if err != nil {
 						var upErr *UpstreamStatusError
 						if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
-							streamStatus, streamErrMsg = upErr.StatusCode, upErr.Message
+							streamStatus = upErr.StatusCode
+							streamErrMsg = upErr.Message
+							streamErrType = upErr.ErrorType
+							streamErrCode = upErr.ErrorCode
 						} else {
 							streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
 						}
@@ -401,29 +454,45 @@ func (s *Service) forwardChatStream(
 					if ct > 0 {
 						usageComp = ct
 					}
-				}
-				// 复用上面 decodeChatChunk 的解码结果镜像思维链与计数，每个片段只解析一次 JSON。
-				mirrored := trimmed
-				if chunkObj != nil {
-					changed, chunkTxt := mirrorChatChunk(chunkObj)
-					accRunes += utf8.RuneCountInString(chunkTxt)
-					if changed {
-						if encoded, encErr := json.Marshal(chunkObj); encErr == nil {
-							mirrored = "data: " + string(encoded)
+					var preChunks []map[string]any
+					preChunks, normChanged, suppressCurrent = toolNorm.processChunk(chunkObj)
+					for _, pre := range preChunks {
+						if err := writeExtraChunk(pre); err != nil {
+							writeErr = err
+							break
 						}
 					}
+					if writeErr != nil {
+						streamStatus = 499
+						streamErrMsg = "客户端在流式输出途中断开连接"
+						cancelStream()
+						break
+					}
 				}
-				_, writeErr = io.WriteString(w, mirrored+"\n")
+				if suppressCurrent {
+					skipNextBlank = true
+				} else {
+					// 复用上面 decodeChatChunk 的解码结果做思维链镜像、工具规范化与词元计数，每个片段只解析一次 JSON。
+					mirrored := trimmed
+					if chunkObj != nil {
+						mirrorChanged, chunkTxt := mirrorChatChunk(chunkObj)
+						accRunes += utf8.RuneCountInString(chunkTxt)
+						if normChanged || mirrorChanged {
+							if encoded, encErr := marshalJSONNoEscape(chunkObj); encErr == nil {
+								mirrored = "data: " + string(encoded)
+							}
+						}
+					}
+					_, writeErr = io.WriteString(w, mirrored+"\n")
+				}
 			} else {
 				_, writeErr = io.WriteString(w, trimmed+"\n")
 			}
-			if writeErr != nil {
+			if !suppressCurrent && (writeErr != nil || flushStream(w) != nil) {
 				streamStatus = 499
 				streamErrMsg = "客户端在流式输出途中断开连接"
+				cancelStream()
 				break
-			}
-			if canFlush {
-				flusher.Flush()
 			}
 		}
 		if sawDone {
@@ -441,27 +510,37 @@ func (s *Service) forwardChatStream(
 	if r.Context().Err() != nil {
 		streamStatus, streamErrMsg = 499, "客户端在流式输出途中断开连接"
 	} else if streamStatus >= 400 && streamStatus != 499 {
-		errType := "upstream_error"
-		errCode := "stream_interrupted"
-		switch {
-		case streamStatus == http.StatusTooManyRequests:
-			errType = "rate_limit_error"
-			errCode = "upstream_rate_limited"
-		case streamStatus >= 400 && streamStatus < 500:
-			errType = "invalid_request_error"
-			errCode = fmt.Sprintf("upstream_http_%d", streamStatus)
-		case streamStatus == http.StatusInternalServerError:
-			errType = "upstream_model_error"
-			errCode = "upstream_http_500"
-		case streamStatus == http.StatusGatewayTimeout:
-			errCode = "stream_idle_timeout"
+		errType := strings.TrimSpace(streamErrType)
+		errCode := strings.TrimSpace(streamErrCode)
+		if errType == "" || errCode == "" {
+			fallbackType := "upstream_error"
+			fallbackCode := "stream_interrupted"
+			switch {
+			case streamStatus == http.StatusTooManyRequests:
+				fallbackType = "rate_limit_error"
+				fallbackCode = "upstream_rate_limited"
+			case streamStatus >= 400 && streamStatus < 500:
+				fallbackType = "invalid_request_error"
+				fallbackCode = fmt.Sprintf("upstream_http_%d", streamStatus)
+			case streamStatus == http.StatusInternalServerError:
+				fallbackType = "upstream_model_error"
+				fallbackCode = "upstream_http_500"
+			case streamStatus == http.StatusGatewayTimeout:
+				fallbackCode = "stream_idle_timeout"
+			}
+			if errType == "" {
+				errType = fallbackType
+			}
+			if errCode == "" {
+				errCode = fallbackCode
+			}
 		}
 		safeErrMsg := RedactSecretText(streamErrMsg)
 		b, _ := json.Marshal(map[string]any{"error": map[string]string{"message": safeErrMsg, "type": errType, "code": errCode}})
 		refreshStreamDeadline(w)
-		fmt.Fprintf(w, "\ndata: %s\n\n", b)
-		if canFlush {
-			flusher.Flush()
+		if _, err := fmt.Fprintf(w, "\ndata: %s\n\n", b); err != nil || flushStream(w) != nil {
+			streamStatus, streamErrMsg = 499, "客户端在流式输出途中断开连接"
+			cancelStream()
 		}
 	}
 
@@ -509,7 +588,18 @@ func (s *Service) serveSimulationChat(
 	}
 	reasoningTxt := "正在离线演练模式下分析推理意图并构造结构化回答。"
 	contentTxt := fmt.Sprintf("【星穹演练回显】模型 %s 已由节点 %s 完成响应。", modelName, target.NodeID)
+	policy := extractChatToolPolicy(payload)
+	simToolName := ""
+	if policy.forcedAnyTool {
+		simToolName = policy.forcedToolName
+		if simToolName == "" {
+			simToolName = firstDeclaredToolName(payload)
+		}
+	}
 	compTok := estimateTokens(reasoningTxt + contentTxt)
+	if simToolName != "" {
+		compTok = estimateTokens(reasoningTxt + simToolName + "{}")
+	}
 	chatID := "chatcmpl-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 
 	s.LogRequest(r.Context(), GatewayRequestLog{
@@ -520,6 +610,26 @@ func (s *Service) serveSimulationChat(
 	})
 
 	if !isStream {
+		msg := map[string]any{
+			"role":      "assistant",
+			"reasoning": reasoningTxt,
+			"content":   contentTxt,
+		}
+		finishReason := "stop"
+		if simToolName != "" {
+			msg["content"] = ""
+			msg["tool_calls"] = []any{
+				map[string]any{
+					"id":   newToolCallID(),
+					"type": "function",
+					"function": map[string]any{
+						"name":      simToolName,
+						"arguments": "{}",
+					},
+				},
+			}
+			finishReason = "tool_calls"
+		}
 		resp := map[string]any{
 			"id":      chatID,
 			"object":  "chat.completion",
@@ -527,13 +637,9 @@ func (s *Service) serveSimulationChat(
 			"model":   modelName,
 			"choices": []any{
 				map[string]any{
-					"index": 0,
-					"message": map[string]any{
-						"role":      "assistant",
-						"reasoning": reasoningTxt,
-						"content":   contentTxt,
-					},
-					"finish_reason": "stop",
+					"index":         0,
+					"message":       msg,
+					"finish_reason": finishReason,
 				},
 			},
 			"usage": map[string]any{
@@ -557,20 +663,43 @@ func (s *Service) serveSimulationChat(
 	w.WriteHeader(http.StatusOK)
 	flusher, canFlush := w.(http.Flusher)
 
-	chunks := []map[string]any{
-		{
-			"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
-			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "reasoning": reasoningTxt}, "finish_reason": nil}},
-		},
-		{
-			"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
-			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": contentTxt}, "finish_reason": nil}},
-		},
-		{
-			"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
-			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
-			"usage":   map[string]any{"prompt_tokens": promptTok, "completion_tokens": compTok, "total_tokens": promptTok + compTok},
-		},
+	var chunks []map[string]any
+	if simToolName != "" {
+		tcID := newToolCallID()
+		chunks = []map[string]any{
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "reasoning": reasoningTxt}, "finish_reason": nil}},
+			},
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{
+					"index": 0, "id": tcID, "type": "function",
+					"function": map[string]any{"name": simToolName, "arguments": "{}"},
+				}}}, "finish_reason": nil}},
+			},
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls"}},
+				"usage":   map[string]any{"prompt_tokens": promptTok, "completion_tokens": compTok, "total_tokens": promptTok + compTok},
+			},
+		}
+	} else {
+		chunks = []map[string]any{
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"role": "assistant", "reasoning": reasoningTxt}, "finish_reason": nil}},
+			},
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": contentTxt}, "finish_reason": nil}},
+			},
+			{
+				"id": chatID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelName,
+				"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+				"usage":   map[string]any{"prompt_tokens": promptTok, "completion_tokens": compTok, "total_tokens": promptTok + compTok},
+			},
+		}
 	}
 	for _, ch := range chunks {
 		b, _ := json.Marshal(ch)

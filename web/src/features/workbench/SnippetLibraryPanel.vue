@@ -177,6 +177,7 @@ const saveMutation = useMutation({
     if (request.id && request.original) {
       // 允许其他窗口独立修改不同字段。同字段冲突在本地拦截，最后一次读取到提交之间仍由服务端锁定。
       const latest = await apiFetch<SnippetListRes>("/api/workbench/snippets?check=edit");
+      queryClient.setQueryData(["workbench-snippets"], latest);
       const current = latest.items?.find(item => item.id === request.id);
       if (!current?.updated_at) throw new Error("无法核对最新书签，请刷新后重试");
       for (const field of ["title", "category", "command", "description"] as const) {
@@ -199,6 +200,10 @@ const saveMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: ["workbench-snippets"] });
   },
   onError: (err) => {
+    if (err?.name === "AbortError") return;
+    if ("status" in err && err.status === 409) {
+      void queryClient.invalidateQueries({ queryKey: ["workbench-snippets"] });
+    }
     ui.notify("error", "保存书签失败", err instanceof Error ? err.message : "请检查填写内容");
   }
 });

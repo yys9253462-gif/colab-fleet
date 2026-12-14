@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -42,6 +43,8 @@ type SnippetPatchInput struct {
 	Category          *string `json:"category,omitempty" doc:"新分类标识"`
 	Description       *string `json:"description,omitempty" maxLength:"240" doc:"新用途说明"`
 }
+
+const snippetTimeFormat = "2006-01-02T15:04:05.000000000Z"
 
 var snippetCategoryAliasMap = map[string]string{
 	"运维诊断": "general",
@@ -93,7 +96,7 @@ func (s *Service) ListSnippets(ctx context.Context, category string) ([]Snippet,
 		query += ` WHERE category = ?`
 		args = append(args, cleanCat)
 	}
-	query += ` ORDER BY updated_at DESC`
+	query += " ORDER BY id"
 
 	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
@@ -112,6 +115,12 @@ func (s *Service) ListSnippets(ctx context.Context, category string) ([]Snippet,
 		}
 		items = append(items, item)
 	}
+	// 历史记录有整秒和不同小数位，按解析时间排序；同时间戳沿用编号顺序。
+	sort.SliceStable(items, func(i, j int) bool {
+		a, _ := core.ParseUTCTimestamp(items[i].UpdatedAt)
+		b, _ := core.ParseUTCTimestamp(items[j].UpdatedAt)
+		return a.After(b)
+	})
 	return items, rows.Err()
 }
 
@@ -130,7 +139,11 @@ func (s *Service) CreateSnippet(ctx context.Context, in SnippetCreateInput) (Sni
 		return Snippet{}, fmt.Errorf("%w: 不支持的书签分类「%s」", ErrInvalidInput, cat)
 	}
 
-	nowISO := core.UTCNowISO()
+	now, clockErr := s.store.SharedUTC(ctx)
+	if clockErr != nil {
+		return Snippet{}, clockErr
+	}
+	nowISO := now.Format(snippetTimeFormat)
 	item := Snippet{
 		ID:          "snp-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		Title:       title,
@@ -221,11 +234,18 @@ func (s *Service) UpdateSnippet(ctx context.Context, id string, patch SnippetPat
 	expected := strings.TrimSpace(patch.ExpectedUpdatedAt)
 	var cur Snippet
 	err := db.RunWithRetry(ctx, 5, func() error {
+		now, err := s.store.SharedUTC(ctx)
+		if err != nil {
+			return err
+		}
+		if prev, ok := core.ParseUTCTimestamp(expected); ok && !now.After(prev) {
+			now = prev.Add(time.Nanosecond)
+		}
 		return s.store.SQL.QueryRowContext(ctx, `UPDATE workbench_snippets SET
 			title=COALESCE(?,title), command=COALESCE(?,command), category=COALESCE(?,category),
 			description=COALESCE(?,description), updated_at=? WHERE id=? AND (?='' OR updated_at=?)
 			RETURNING id,title,command,category,description,created_at,updated_at`,
-			title, command, category, description, time.Now().UTC().Format(time.RFC3339Nano), cleanID, expected, expected).
+			title, command, category, description, now.Format(snippetTimeFormat), cleanID, expected, expected).
 			Scan(&cur.ID, &cur.Title, &cur.Command, &cur.Category, &cur.Description, &cur.CreatedAt, &cur.UpdatedAt)
 	})
 	if errors.Is(err, sql.ErrNoRows) {

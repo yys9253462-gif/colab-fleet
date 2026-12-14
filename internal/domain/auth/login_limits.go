@@ -429,7 +429,7 @@ func (s *Service) ClearAllLockoutsContext(ctx context.Context) (int, error) {
 
 func pruneFailureSlice(ts []time.Time, now time.Time) []time.Time {
 	cut := 0
-	for cut < len(ts) && now.Sub(ts[cut]) > loginWindowDuration {
+	for cut < len(ts) && now.Sub(ts[cut]) >= loginWindowDuration {
 		cut++
 	}
 	if cut == 0 {

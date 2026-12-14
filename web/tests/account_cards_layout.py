@@ -58,6 +58,9 @@ class AccountCardsTest(unittest.TestCase):
 
     def check(self, page, origin, width):
         data = sample_accounts()
+        for item in data["items"]:
+            if item["id"] != "sample-4":
+                item["email"] = item["email"].replace("@example.test", "@other.test")
         data["items"][3]["note"] = "合成备注4"
         errors, writes = [], []
         page.set_default_timeout(5500)
@@ -104,7 +107,7 @@ class AccountCardsTest(unittest.TestCase):
         for hidden in ("demo4", "demo4@example.test", "A4", "合成备注4"):
             search.fill(hidden)
             expect(cards).to_have_count(0)
-        search.fill("de***4@example.test")
+        search.fill("de***@example.test")
         expect(cards).to_have_count(1)
         expect(cards.first).to_contain_text("419.4 计算单元")
         expect(cards.first).not_to_contain_text("demo4@example.test")

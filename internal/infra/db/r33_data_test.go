@@ -57,3 +57,38 @@ func TestR33RecoverStopsAndGPURevisions(t *testing.T) {
 		}
 	}
 }
+
+func TestR35SessionRevocationMigration(t *testing.T) {
+	st, err := Open(t.Context(), filepath.Join(t.TempDir(), "r35.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	files, err := fs.Sub(embeddedMigrations, "migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := goose.NewProvider(goose.DialectSQLite3, st.SQL, files, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.SQL.Exec("INSERT INTO admin_sessions(token_hash,created_at,expires_at,revoked) VALUES('fixture','2020','2021',1)"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err = p.DownTo(t.Context(), 32); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := st.SQL.QueryRow("SELECT COUNT(*) FROM pragma_table_info('admin_sessions') WHERE name='revoked_at'").Scan(&count); err != nil || count != 0 {
+			t.Fatal("降级后残留吊销时刻", err)
+		}
+		if _, err := p.UpTo(t.Context(), 33); err != nil {
+			t.Fatal(err)
+		}
+		var stamp string
+		if err := st.SQL.QueryRow("SELECT revoked_at FROM admin_sessions WHERE token_hash='fixture' AND revoked=1").Scan(&stamp); err != nil || stamp != "" {
+			t.Fatal("升级丢失会话或虚构吊销时间", err)
+		}
+	}
+}

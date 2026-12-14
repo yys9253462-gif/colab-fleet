@@ -175,7 +175,10 @@ const syncAllMutation = useMutation({
     }
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "全量同步失败", maskAccountMessage(err instanceof Error ? err.message : ""))
+  onError: (err) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "全量同步失败", maskAccountMessage(err instanceof Error ? err.message : ""));
+  }
 });
 const failedSyncItems = computed(() => (syncAllMutation.data.value?.items ?? []).filter((item) => !item.ok && !item.skipped));
 
@@ -202,6 +205,7 @@ const syncOneMutation = useMutation({
     invalidateAll();
   },
   onError: (err, id) => {
+    if (err?.name === "AbortError") return;
     const target = accounts.value.find((a) => a.id === id) ?? null;
     ui.notify("error", "单号同步失败", maskAccountMessage(err instanceof Error ? err.message : "", target));
   },
@@ -222,7 +226,10 @@ const clearCooldownMutation = useMutation({
     ui.notify("success", maskAccountMessage(res.message, acc) || `已解除「${maskAccountAlias(acc.alias, ui.privacyMask)}」的限流冷却`);
     invalidateAll();
   },
-  onError: (err, acc) => ui.notify("error", "解除冷却失败", maskAccountMessage(err instanceof Error ? err.message : "", acc)),
+  onError: (err, acc) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "解除冷却失败", maskAccountMessage(err instanceof Error ? err.message : "", acc));
+  },
   onSettled: () => {
     clearingCooldownId.value = null;
   }
@@ -237,7 +244,10 @@ const clearAllCooldownsMutation = useMutation({
     ui.notify("success", maskAccountMessage(res.message) || `已批量解除 ${res.cleared_count ?? 0} 个账号的冷却状态`);
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "批量解除冷却失败", maskAccountMessage(err instanceof Error ? err.message : ""))
+  onError: (err) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "批量解除冷却失败", maskAccountMessage(err instanceof Error ? err.message : ""));
+  }
 });
 
 const deleteAccountMutation = useMutation({
@@ -248,7 +258,10 @@ const deleteAccountMutation = useMutation({
     ui.notify("success", maskAccountMessage(res.message, acc) || "账号已从保险库删除");
     invalidateAll();
   },
-  onError: (err, acc) => ui.notify("error", "删除账号失败", maskAccountMessage(err instanceof Error ? err.message : "", acc))
+  onError: (err, acc) => {
+    if (err?.name === "AbortError") return;
+    ui.notify("error", "删除账号失败", maskAccountMessage(err instanceof Error ? err.message : "", acc));
+  }
 });
 
 const accounts = computed(() => accountsQuery.data.value?.items ?? []);
@@ -483,7 +496,8 @@ function viewNodesForAccount(acc: AccountOut): void {
       @race-account="raceWithAccount"
     />
 
-    <AccountFormModal v-if="accountFormOpen" v-model:open="accountFormOpen" :editing="editingAccount" @saved="invalidateAll" />
+    <AccountFormModal v-if="accountFormOpen" v-model:open="accountFormOpen" :editing="editingAccount"
+      :storage-in-use="Boolean(editingAccount && accounts.some(account => account.storage_account_id === editingAccount?.id))" @saved="invalidateAll" />
     <CLIAccountModal
       v-if="cliAccountOpen"
       v-model:open="cliAccountOpen"

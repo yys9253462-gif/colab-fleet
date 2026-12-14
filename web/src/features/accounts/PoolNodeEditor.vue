@@ -159,6 +159,7 @@ async function loadHostPin(): Promise<void> {
     );
     if (!request.signal.aborted) pinData.value = result;
   } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
     if (request.signal.aborted) return;
     pinData.value = null;
     pinError.value = maskPrivacyText(
@@ -194,6 +195,7 @@ async function confirmResetPin(): Promise<void> {
     emit("pin-reset");
     await loadHostPin();
   } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") return;
     const detail = maskPrivacyText(err instanceof Error ? err.message : "重置主机公钥指纹失败", ui.privacyMask, [
       { value: props.node.ssh_host, kind: "sensitive" },
       { value: props.node.name, kind: "alias" }

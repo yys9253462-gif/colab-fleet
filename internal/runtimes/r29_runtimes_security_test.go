@@ -136,7 +136,7 @@ curl() {
 func runIsolatedCleanup(t *testing.T, bash, harness, script string) string {
 	t.Helper()
 	const sandbox = `
-export HOME="$PWD" NEXUS_RUN_DIR="$PWD/run" HF_HUB_CACHE=./hub
+export HOME="$PWD" NEXUS_RUN_DIR="$PWD/run" HF_HUB_CACHE="$PWD/hub"
 mkdir ./run ./legacy ./hub
 : > ./run/nexus_model_8090.json
 : > ./legacy/nexus_model_8090.json

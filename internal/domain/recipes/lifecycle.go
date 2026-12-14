@@ -254,6 +254,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 
 	// 场景 A：仅改热调参数 → 零重启原地秒生效
 	if !engineChanged {
+		if !dep.SupportsTuning {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 当前部署协议不支持运行期参数热调", ErrBadRequest)
+		}
 		if nextTuning.Steps != nil {
 			if err := catalog.ValidateInferenceSteps(dep.ModelName, *nextTuning.Steps); err != nil {
 				return DeploymentReconfigureResponse{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
@@ -262,6 +265,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		if err := s.writeActiveDeploymentTuning(ctx, dep.ID, tuningBytes); err != nil {
 			return DeploymentReconfigureResponse{}, fmt.Errorf("原地更新热调参数失败: %w", err)
 		}
+		s.writeAudit(ctx, actor, "deployment.tuning", dep.ID, "ok", fmt.Sprintf("免重启热调模型 %s（协议 %s）", dep.ModelName, dep.TuningProtocol))
 		updated, err := s.getDeploymentOut(ctx, dep.ID, publicOrigin, nil)
 		if err != nil {
 			return DeploymentReconfigureResponse{}, err
@@ -274,7 +278,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		}, nil
 	}
 
-	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, dep.NodeID)
+	ctx, unguard, err := s.guardTrainingReservation(ctx, dep.NodeID)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
@@ -349,6 +353,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			if err := s.cleanDeploymentPort(ctx, dep.NodeID, oldPort); err != nil {
 				return DeploymentReconfigureResponse{}, err
 			}
+			s.bumpNodeEpoch(dep.NodeID)
 			logs = append(logs, fmt.Sprintf("[%s] 检测到端口变更（%d -> %d），已先行清理旧端口推理进程", core.UTCNowISO(), oldPort, port))
 		}
 		if err := s.checkReloadTarget(ctx, dep.ID); err != nil {
@@ -402,6 +407,9 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		if _, err := advanceGPURevision(ctx, tx, dep.NodeID, dep.Mode); err != nil {
+			return err
+		}
 		// 与继承密钥、新部署记录在同一事务内确认旧部署仍然活跃。
 		var oldKeyID sql.NullString
 		err := tx.QueryRowContext(ctx, `UPDATE recipe_deployments SET status='stopped'
@@ -540,6 +548,19 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		if _, err := advanceGPURevision(ctx, tx, dep.NodeID, dep.Mode); err != nil {
+			// 演练停卡会移除模拟节点。仅当该编号确实已不存在时才允许结束遗留的演练记录。
+			if dep.Mode != string(core.ModeSimulation) || !errors.Is(err, ErrConflict) {
+				return err
+			}
+			var exists int
+			if checkErr := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM pool_nodes WHERE id=?", dep.NodeID).Scan(&exists); checkErr != nil {
+				return checkErr
+			}
+			if exists != 0 {
+				return err
+			}
+		}
 		// 节点结算可能已同步停服。只对本次真正改变的部署处理路由和密钥。
 		var depKeyID sql.NullString
 		updateErr := tx.QueryRowContext(ctx, `UPDATE recipe_deployments SET status = 'stopped'

@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"net/netip"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,17 +25,12 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
 
-var probeTempJSONRe = regexp.MustCompile(`"gpu_temperature_c"\s*:\s*([0-9]+(?:\.[0-9]+)?)`)
-
 // colabRuntimeBridge 统一桥接原生谷歌协议、WebSocket-SSH 隧道与自有 SSH 主机，满足算力池、抢卡、配方与工作台最小接口。
 type colabRuntimeBridge struct {
 	store    *db.Store
 	vault    *core.Vault
 	accounts *accounts.Service
 	tunnels  *colab.TunnelManager
-
-	sinkMu   sync.RWMutex
-	tempSink func(nodeID string, tempC float64)
 
 	cliVerifyMu       sync.Mutex
 	cliVerifyClosed   bool
@@ -304,25 +298,6 @@ func (b *colabRuntimeBridge) resolveDefaultProxyForAccount(ctx context.Context, 
 		return "", fmt.Errorf("系统默认出口代理未通过安全校验，已拒绝直连谷歌: %w", valErr)
 	}
 	return validated, nil
-}
-
-// SetTemperatureSink 绑定温度回写回调（如 poolSvc.SetNodeTemperature），使保活与配方探针采集到的温度实时同步算力池。
-func (b *colabRuntimeBridge) SetTemperatureSink(fn func(nodeID string, tempC float64)) {
-	b.sinkMu.Lock()
-	b.tempSink = fn
-	b.sinkMu.Unlock()
-}
-
-func (b *colabRuntimeBridge) emitNodeTemperature(nodeID string, tempC float64) {
-	if nodeID == "" || tempC < 0 || tempC > 130 {
-		return
-	}
-	b.sinkMu.RLock()
-	fn := b.tempSink
-	b.sinkMu.RUnlock()
-	if fn != nil {
-		fn(nodeID, tempC)
-	}
 }
 
 func (b *colabRuntimeBridge) newColabClientForAccount(ctx context.Context, accountID string, dial racer.DialFunc) (*colab.Client, string, error) {

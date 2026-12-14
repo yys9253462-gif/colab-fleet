@@ -232,15 +232,7 @@ func TestColabRuntimeBridgeDirectSSHExecForwardAndKeepAlive(t *testing.T) {
 
 	tunnels.SetAllowLoopbackSSHForTest(true)
 	bridge := newColabRuntimeBridge(store, vault, nil, tunnels)
-	var mu sync.Mutex
-	var gotTemps []float64
-	bridge.SetTemperatureSink(func(_ string, tempC float64) {
-		mu.Lock()
-		gotTemps = append(gotTemps, tempC)
-		mu.Unlock()
-	})
-
-	// 4. 验证 ExecNodeCommand 经 SSH 执行并触发温度回调
+	// 4. 验证 ExecNodeCommand 经 SSH 执行并原样返回标准输出
 	stdout, stderr, code, err := bridge.ExecNodeCommand(ctx, "node-ssh-e2e", "probe-health", 5*time.Second)
 	if err != nil || code != 0 || !strings.Contains(stdout, `"gpu_temperature_c":61.5`) {
 		t.Fatalf("SSH ExecNodeCommand 失败: stdout=%q stderr=%q code=%d err=%v", stdout, stderr, code, err)
@@ -265,12 +257,6 @@ func TestColabRuntimeBridgeDirectSSHExecForwardAndKeepAlive(t *testing.T) {
 	kaRes, err := bridge.PingKeepAlive(ctx, pool.KeepAliveRequest{NodeID: "node-ssh-e2e", Mode: "live"})
 	if err != nil || !kaRes.Alive || kaRes.Telemetry == nil || kaRes.Telemetry.GPUTemperatureC == nil || *kaRes.Telemetry.GPUTemperatureC != 62 {
 		t.Fatalf("SSH PingKeepAlive 遥测采集异常: res=%+v err=%v", kaRes, err)
-	}
-	mu.Lock()
-	tempCount := len(gotTemps)
-	mu.Unlock()
-	if tempCount != 1 {
-		t.Fatalf("配方探针应上报一次温度，心跳采样须等回执确认后再发布，实际回调 %d 次", tempCount)
 	}
 	poolSvc := pool.NewService(store, vault, nil, nil, core.ModeLive, bridge)
 	hb, err := poolSvc.HeartbeatNode(ctx, "node-ssh-e2e", "test")

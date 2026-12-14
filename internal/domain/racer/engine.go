@@ -369,6 +369,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 				allocReq := AllocateRequest{
+					Shutdown:       s.shutdownContext(),
 					ConcurrentCLI:  tg.Account.nativeCLI && byAccount[tg.Account.id] > 1 && !req.ZeroCUT4,
 					ZeroCUT4:       req.ZeroCUT4,
 					IsDirect:       req.ZeroCUT4,
@@ -634,6 +635,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if key.accountID != out.target.Account.id || key.endpoint == "" {
 				recordUnconfirmed("Google 返回的分配结果缺少可核对的账号或运行时标识。", out.target.Account.id, "", regionLabel)
 				continue
+			}
+			if out.res.CleanupWarning != "" {
+				recordUnconfirmed(out.res.CleanupWarning, key.accountID, "", regionLabel)
 			}
 			if acknowledged[key] {
 				continue

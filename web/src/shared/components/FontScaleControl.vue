@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // 顶栏全局字号快捷调控器（手机端视口居中防裁切 + 桌面端 w-80 磨砂浮层 + 四档预设与细轨无级滑块）
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { isTopOverlay, pushOverlay, removeOverlay } from "@/shared/utils/overlayStack";
 import { Minus, Plus, RotateCcw, Type } from "lucide-vue-next";
 import {
   FONT_SCALE_DEFAULT,
@@ -12,6 +13,11 @@ import {
 
 const ui = useUiStore();
 const open = ref(false);
+const overlayId = Symbol("font-scale");
+watch(open, visible => {
+  if (visible) pushOverlay(overlayId);
+  else removeOverlay(overlayId);
+}, { flush: "sync" });
 const rootRef = ref<HTMLElement | null>(null);
 
 function handleOutsideClick(ev: MouseEvent) {
@@ -22,7 +28,7 @@ function handleOutsideClick(ev: MouseEvent) {
 }
 
 function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === "Escape" && open.value) {
+  if (ev.key === "Escape" && open.value && isTopOverlay(overlayId)) {
     ev.preventDefault();
     ev.stopPropagation();
     open.value = false;
@@ -35,6 +41,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  removeOverlay(overlayId);
   window.removeEventListener("mousedown", handleOutsideClick);
   window.removeEventListener("keydown", handleKeydown, true);
 });

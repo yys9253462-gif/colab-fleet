@@ -53,6 +53,14 @@ func ExtractUpstreamErrorMessage(statusCode int, rawBody []byte) string {
 			if extracted == "" {
 				if detail, ok := obj["detail"].(string); ok && strings.TrimSpace(detail) != "" {
 					extracted = strings.TrimSpace(detail)
+				} else if detailList, ok := obj["detail"].([]any); ok && len(detailList) > 0 {
+					extracted = summarizeValidationDetailList(detailList)
+				} else if detailMap, ok := obj["detail"].(map[string]any); ok {
+					if dm := strings.TrimSpace(asString(detailMap["message"])); dm != "" {
+						extracted = dm
+					} else if dm := strings.TrimSpace(asString(detailMap["msg"])); dm != "" {
+						extracted = dm
+					}
 				} else if msg, ok := obj["message"].(string); ok && strings.TrimSpace(msg) != "" {
 					extracted = strings.TrimSpace(msg)
 				}
@@ -67,6 +75,88 @@ func ExtractUpstreamErrorMessage(statusCode int, rawBody []byte) string {
 		}
 	}
 	return RedactSecretText(extracted)
+}
+
+// summarizeValidationDetailList 将 FastAPI/vLLM 返回的 422 校验错误数组压缩为含字段路径与原因的可读摘要。
+func summarizeValidationDetailList(items []any) string {
+	parts := make([]string, 0, min(len(items), 4))
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+				parts = append(parts, s)
+			}
+			continue
+		}
+		var locStr string
+		if locs, ok := m["loc"].([]any); ok && len(locs) > 0 {
+			segs := make([]string, 0, len(locs))
+			for _, seg := range locs {
+				segs = append(segs, strings.TrimSpace(fmt.Sprint(seg)))
+			}
+			locStr = strings.Join(segs, ".")
+		}
+		msg := strings.TrimSpace(asString(m["msg"]))
+		if msg == "" {
+			msg = strings.TrimSpace(asString(m["message"]))
+		}
+		switch {
+		case locStr != "" && msg != "":
+			parts = append(parts, locStr+": "+msg)
+		case msg != "":
+			parts = append(parts, msg)
+		case locStr != "":
+			parts = append(parts, locStr)
+		}
+		if len(parts) >= 4 {
+			break
+		}
+	}
+	return strings.Join(parts, "；")
+}
+
+// classifyToolingErrorHint 识别上游推理引擎关于工具调用解析器、Jinja 模板及工具参数错误的中文定位指引。
+func classifyToolingErrorHint(statusCode int, low string) (errCode, friendlyHint string) {
+	if statusCode != 400 && statusCode != 422 && statusCode != 500 {
+		return "", ""
+	}
+	switch {
+	case strings.Contains(low, "--enable-auto-tool-choice") ||
+		strings.Contains(low, "--tool-call-parser") ||
+		strings.Contains(low, "tool_call_parser") ||
+		strings.Contains(low, "tools param requires --jinja") ||
+		strings.Contains(low, "tool_choice param requires --jinja") ||
+		strings.Contains(low, "cannot use tools without --jinja") ||
+		strings.Contains(low, "requires --jinja") ||
+		strings.Contains(low, "auto tool choice") ||
+		strings.Contains(low, "tool choice requires") ||
+		strings.Contains(low, "does not support tool") ||
+		strings.Contains(low, "not support tool") ||
+		strings.Contains(low, "not support function calling"):
+		return "tool_calling_not_enabled",
+			"（上游推理引擎未启用工具调用解析或模板支持：vLLM 需配置 --enable-auto-tool-choice 与匹配的 --tool-call-parser，llama-server 需开启 --jinja 并确认模型具备聊天模板）"
+	case strings.Contains(low, "chat template") ||
+		strings.Contains(low, "templateerror") ||
+		strings.Contains(low, "jinja") ||
+		strings.Contains(low, "conversation roles must alternate") ||
+		strings.Contains(low, "error parsing tool call") ||
+		strings.Contains(low, "failed to parse tool") ||
+		strings.Contains(low, "tool call parser") ||
+		strings.Contains(low, "fromjson") ||
+		strings.Contains(low, "json schema to grammar"):
+		return "chat_template_error",
+			"（上游聊天模板渲染或工具解析器异常：请核对多轮 tool_calls 与 tool 回执配对、工具参数 JSON Schema 格式，以及节点部署的模板与工具解析器配置）"
+	case (statusCode == 400 || statusCode == 422) &&
+		(strings.Contains(low, "tool_choice") ||
+			strings.Contains(low, "parallel_tool_calls") ||
+			strings.Contains(low, "tool_call_id") ||
+			strings.Contains(low, "function.arguments") ||
+			strings.Contains(low, "body.tools")):
+		return "invalid_tool_request",
+			"（工具定义、tool_choice 或历史工具回执格式不符合上游校验要求，请检查工具名称、JSON Schema 参数与 tool_call_id 配对）"
+	default:
+		return "", ""
+	}
 }
 
 // ClassifyUpstreamHTTPStatus 按 BUG-87 铁律对上游 HTTP 状态码分级：
@@ -91,6 +181,9 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 			strings.Contains(low, "too many tokens") {
 			errCode = "context_length_exceeded"
 			friendlyHint = "（输入超出模型当前上下文上限，请精简对话历史或在「我的在线模型」调大上下文窗口）"
+		} else if tcCode, tcHint := classifyToolingErrorHint(statusCode, low); tcCode != "" {
+			errCode = tcCode
+			friendlyHint = tcHint
 		} else {
 			errCode = "invalid_request"
 		}
@@ -104,11 +197,20 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 	case statusCode == 422:
 		errType = "invalid_request_error"
 		errCode = "unprocessable_entity"
+		if tcCode, tcHint := classifyToolingErrorHint(statusCode, low); tcCode != "" {
+			errCode = tcCode
+			friendlyHint = tcHint
+		}
 	case statusCode == 429:
 		errType = "rate_limit_error"
 		errCode = "upstream_rate_limited"
 	case statusCode >= 400 && statusCode < 500:
 		errType = "invalid_request_error"
+	case statusCode == 500:
+		if tcCode, tcHint := classifyToolingErrorHint(statusCode, low); tcCode != "" {
+			errCode = tcCode
+			friendlyHint = tcHint
+		}
 	}
 
 	msg := fmt.Sprintf("%s返回 HTTP %d%s：%s", serviceLabel, statusCode, friendlyHint, reason)
@@ -175,7 +277,14 @@ func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *Upstr
 			codeNum = 400
 		case typ == "not_found_error" || typ == "model_not_found" || codeStr == "model_not_found":
 			codeNum = 404
-		case typ == "invalid_request_error" || codeStr == "invalid_request_error":
+		case typ == "unprocessable_entity" || codeStr == "unprocessable_entity":
+			codeNum = 422
+		case typ == "invalid_request_error" || typ == "badrequesterror" || typ == "bad_request_error" ||
+			typ == "validation_error" || typ == "requestvalidationerror" ||
+			codeStr == "invalid_request_error" || codeStr == "bad_request" || codeStr == "invalid_request" ||
+			strings.Contains(lowMsg, "--enable-auto-tool-choice") ||
+			strings.Contains(lowMsg, "--tool-call-parser") ||
+			strings.Contains(lowMsg, "requires --jinja"):
 			codeNum = 400
 		case typ == "internal_error" || typ == "server_error" || codeStr == "internal_error" || codeStr == "server_error":
 			codeNum = 500
@@ -286,6 +395,29 @@ func mirrorChatChunk(obj map[string]any) (changed bool, text string) {
 		if r, ok := delta["reasoning_content"].(string); ok && r != "" {
 			sb.WriteString(r)
 		}
+		// 统计流式工具调用与旧版函数调用的名称及参数字符，避免纯工具流输出词元计为 0。
+		if fc, ok := delta["function_call"].(map[string]any); ok {
+			if name, ok := fc["name"].(string); ok {
+				sb.WriteString(name)
+			}
+			if args, ok := fc["arguments"].(string); ok {
+				sb.WriteString(args)
+			}
+		}
+		if tcs, ok := delta["tool_calls"].([]any); ok {
+			for _, tcItem := range tcs {
+				if tc, ok := tcItem.(map[string]any); ok {
+					if fn, ok := tc["function"].(map[string]any); ok {
+						if name, ok := fn["name"].(string); ok {
+							sb.WriteString(name)
+						}
+						if args, ok := fn["arguments"].(string); ok {
+							sb.WriteString(args)
+						}
+					}
+				}
+			}
+		}
 	}
 	return changed, sb.String()
 }
@@ -393,6 +525,10 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 	}
 	tm := strings.ToLower(strings.TrimSpace(tuning.ThinkingMode))
 	if tm == "off" || tm == "on" {
+		// 强制工具调用（required 或具名函数）且未开启强制覆盖客户端时，不强注 enable_thinking=true 防上游语法约束冲突。
+		if tm == "on" && !ov && hasForcedToolChoice(payload) {
+			return
+		}
 		ctk, _ := payload["chat_template_kwargs"].(map[string]any)
 		if ctk == nil {
 			ctk = map[string]any{}
@@ -400,7 +536,13 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 		effort := "high"
 		enabled := true
 		if tm == "off" {
-			effort = "off"
+			// gpt-oss 系列严格限定 reasoning_effort 为 low/medium/high，传 off 会触发模板渲染崩溃；其余模型采用标准 none。
+			modelLower := strings.ToLower(strings.TrimSpace(asString(payload["model"])))
+			if strings.Contains(modelLower, "gpt-oss") {
+				effort = "low"
+			} else {
+				effort = "none"
+			}
 			enabled = false
 		}
 		if _, ok := ctk["reasoning_effort"]; ov || !ok {

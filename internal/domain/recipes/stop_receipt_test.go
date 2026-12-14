@@ -148,3 +148,18 @@ func TestDeploymentStopLateReceiptAfterNodeSettlement(t *testing.T) {
 		})
 	}
 }
+
+func TestR35SimulatedStopAfterNodeRemoval(t *testing.T) {
+	s, store, _, _, _, _ := setupTestEnv(t, core.ModeSimulation)
+	_, err := store.SQL.Exec(`INSERT INTO recipe_deployments(id,recipe_id,recipe_name,node_id,node_name,status,mode,model_name,created_at)
+ VALUES('orphan-sim','fixture','演练配方','gone','已移除节点','running','simulation','演练模型',CURRENT_TIMESTAMP)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		out, err := s.StopDeployment(t.Context(), "orphan-sim", "test")
+		if err != nil || !out.OK || out.AlreadyStopped != (i == 1) {
+			t.Fatalf("第%d次演练停服结果 %v %v", i+1, out, err)
+		}
+	}
+}

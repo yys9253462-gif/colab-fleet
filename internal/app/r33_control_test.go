@@ -93,9 +93,16 @@ func TestR33TerminalDisconnect(t *testing.T) {
 	}
 	check, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
+	sawError := false
 	for {
-		_, _, err := c.Read(check)
+		_, frame, err := c.Read(check)
+		if err == nil && strings.Contains(string(frame), "会话已失效") {
+			sawError = true
+		}
 		if err != nil {
+			if !sawError || websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Errorf("注销未发送会话失效提示及 1008 关闭码: %v", err)
+			}
 			if check.Err() != nil {
 				t.Error("注销后空闲工作台未及时断开")
 			}

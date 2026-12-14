@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -180,6 +181,31 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 		}
 		cfg.ThinkingMode = ""
 	}
+	if cfg.Preset != nil {
+		preset := strings.ToLower(strings.TrimSpace(*cfg.Preset))
+		valid := preset == "" || preset == "balanced"
+		if isChat {
+			valid = valid || preset == "coding" || preset == "creative" || preset == "fast_no_think"
+		} else {
+			valid = valid || preset == "fast" || preset == "high_quality"
+		}
+		if !valid {
+			return fmt.Errorf("%w: 当前协议不支持该热调预设", ErrBadRequest)
+		}
+		cfg.Preset = &preset
+	}
+	if cfg.Resolution != nil && strings.TrimSpace(*cfg.Resolution) != "" {
+		// 与网关 parseResolutionWH 一致，避免保存后被静默忽略。
+		raw := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(*cfg.Resolution)), "×", "x")
+		x, y, ok := strings.Cut(raw, "x")
+		w, we := strconv.Atoi(strings.TrimSpace(x))
+		h, he := strconv.Atoi(strings.TrimSpace(y))
+		if !ok || we != nil || he != nil || w < 256 || h < 256 || w > 2048 || h > 2048 {
+			return fmt.Errorf("%w: 分辨率宽高应在 256~2048 之间", ErrBadRequest)
+		}
+		formatted := fmt.Sprintf("%dx%d", w, h)
+		cfg.Resolution = &formatted
+	}
 	if cfg.TopP != nil && !(*cfg.TopP >= 0 && *cfg.TopP <= 1) || cfg.TopK != nil && *cfg.TopK < -1 || cfg.PresencePenalty != nil && !(*cfg.PresencePenalty >= -2 && *cfg.PresencePenalty <= 2) || cfg.MaxTokens != nil && *cfg.MaxTokens < 1 || cfg.GuidanceScale != nil && !(*cfg.GuidanceScale >= 0 && *cfg.GuidanceScale <= 30) {
 		return fmt.Errorf("%w: 请检查 top_p（0~1）、top_k（至少 -1）、presence_penalty（-2~2）、max_tokens（正整数）和 guidance_scale（0~30）", ErrBadRequest)
 	}
@@ -210,10 +236,10 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 			if rf != "json" && rf != "text" && rf != "srt" && rf != "vtt" {
 				return fmt.Errorf("%w: 语音转写 response_format 仅支持 json、text、srt 或 vtt", ErrBadRequest)
 			}
-			*cfg.ResponseFormat = rf
-		} else if *cfg.ResponseFormat != "wav" && *cfg.ResponseFormat != "mp3" {
+		} else if rf != "wav" && rf != "mp3" {
 			return fmt.Errorf("%w: response_format 仅支持 wav 或 mp3", ErrBadRequest)
 		}
+		cfg.ResponseFormat = &rf
 	}
 	return nil
 }

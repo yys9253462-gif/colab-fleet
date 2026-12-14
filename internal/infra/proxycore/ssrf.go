@@ -24,20 +24,10 @@ type DNSResolver interface {
 
 var (
 	blockedHostExact = map[string]struct{}{
-		"localhost":                {},
-		"localhost.localdomain":    {},
-		"ip6-localhost":            {},
-		"ip6-loopback":             {},
-		"metadata":                 {},
-		"metadata.google.internal": {},
-		"metadata.goog":            {}, "metadata.aliyuncs.com": {}, "metadata.aliyun.com": {}, "192.0.0.192": {}, "metadata.nic.internal": {}, "metadata.packet.net": {}, "instance-data.ec2.internal": {},
-		"instance-data":           {},
-		"metadata.azure.internal": {},
-		"metadata.tencentyun.com": {},
-		"fd00:ec2::254":           {},
-		"169.254.169.254":         {},
-		"169.254.170.2":           {},
-		"100.100.100.200":         {},
+		"localhost":             {},
+		"localhost.localdomain": {},
+		"ip6-localhost":         {},
+		"ip6-loopback":          {},
 	}
 
 	blockedHostSuffixes = []string{
@@ -189,7 +179,7 @@ func IsPublicSafeIP(addr netip.Addr) bool {
 		return false
 	}
 	a := addr.Unmap()
-	if _, hit := blockedHostExact[strings.ToLower(a.String())]; hit {
+	if IsCloudMetadataHost(a.String()) {
 		return false
 	}
 	if a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsUnspecified() || a.IsInterfaceLocalMulticast() {
@@ -212,7 +202,7 @@ func ValidateServerSafe(server string) error {
 	if hasControlChars(host) || strings.ContainsAny(host, " \t\r\n") {
 		return fmt.Errorf("%w：主机地址包含非法空白或控制字符", ErrSSRFBlocked)
 	}
-	if _, hit := blockedHostExact[host]; hit {
+	if _, hit := blockedHostExact[host]; hit || IsCloudMetadataHost(host) {
 		return fmt.Errorf("%w：禁止指向本机、内网或云元数据地址（%s）", ErrSSRFBlocked, MaskServer(host))
 	}
 	for _, suf := range blockedHostSuffixes {

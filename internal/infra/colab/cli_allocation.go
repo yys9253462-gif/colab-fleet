@@ -88,6 +88,12 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before)
 	}
 
+	// 原生账号即使只有一个可用出口也须保留申请前快照和三轮复核。
+	// 无身份且未请求回执的旧调用方仍不允许按空清单恢复重试。
+	if receipt != nil || p.initialIdentity.Load() != nil {
+		return p.AllocateConcurrentWithReceipt(ctx, name, accelerator, highMem, dialFn, receipt)
+	}
+
 	// 多区域代理并发模式：为本路探测拉起独立本机回环临时代理桥，用完立即关闭。
 	bridge, err := startCLIProxyBridge(dialFn)
 	if err != nil {
@@ -117,7 +123,7 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 	}
 
 	// 超时、代理中断或未知错误时，请求可能已在谷歌侧建出实例：持锁做一次远程核对，以便上层立刻补释防双扣费。
-	reconcile, done := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	reconcile, done := context.WithTimeout(cliLifetime(ctx), 60*time.Second)
 	defer done()
 	unlock, lockErr := p.lock(reconcile)
 	if lockErr == nil {
@@ -158,7 +164,7 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	}
 	// A deadline during new does not prove the provider rejected the allocation.
 	// Inspect the same profile once even when the request's caller disconnected.
-	reconcile, done := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	reconcile, done := context.WithTimeout(cliLifetime(ctx), 20*time.Second)
 	defer done()
 	after, err := p.sessions(reconcile)
 	if err == nil {

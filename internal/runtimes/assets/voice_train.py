@@ -425,6 +425,27 @@ def stop_training(job):
         fail("原训练仍在运行，无法核实停止结果")
 
 
+def legacy_prep_idle(job, proc=Path("/proc")):
+    """缺失令牌时只核对该任务，不触发停止，也不创建任务目录。"""
+    if job.is_symlink() or not proc.is_dir():
+        return False
+    if job.exists():
+        for marker in job.iterdir():
+            if re.fullmatch(r"\.prep-[A-Za-z0-9-]+\.json", marker.name):
+                if marker.is_symlink() or stop_members(json.loads(marker.read_text())):
+                    return False
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if os.fsencode(job) in argv and (b"prep" in argv or b"stage" in argv):
+            return False
+    return True
+
+
 def cmd_cancel(job, args):
     if args and args.get("stage"):
         stop_stage(job, args["stage"], args.get("token", ""))
@@ -450,6 +471,9 @@ def main():
     if not re.fullmatch(r"/content/nexus_train/train-[a-z0-9]{6,32}", str(job)):
         fail("任务目录不合法")
     args = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
+    if cmd == "cancel" and args and args.get("verify_idle"):
+        emit({"ok": True, "idle": legacy_prep_idle(job)})
+        return
     job.mkdir(parents=True, exist_ok=True)
     if cmd == "stage":
         run_stage(job, args["stage"], args["token"], sys.argv[4])

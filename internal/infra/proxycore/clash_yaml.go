@@ -20,6 +20,7 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 	lines := make([]yamlLine, 0, min(len(rawLines), 4096))
 	var indents []int
 	var budget flowBudget
+	scan := newFlowCollector(len(rawLines), len(cleaned))
 	for _, rl := range rawLines {
 		trimmed := stripYAMLComment(rl)
 		if strings.TrimSpace(trimmed) == "" {
@@ -54,7 +55,7 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 			return []map[string]any{}, true
 		}
 		if rest != "" && strings.HasPrefix(rest, "[") {
-			flowText, _, complete := collectFlow(rest, lines, i+1, nil)
+			flowText, _, complete := scan.collectFlow(rest, lines, i+1, nil)
 			if !complete {
 				return nil, false
 			}
@@ -98,9 +99,12 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 		}
 		afterDash := strings.TrimSpace(ln.text[1:])
 		if strings.HasPrefix(afterDash, "{") {
-			flowText, nextIdx, _ := collectFlow(afterDash, block, i+1, func(l yamlLine) bool {
+			flowText, nextIdx, _ := scan.collectFlow(afterDash, block, i+1, func(l yamlLine) bool {
 				return l.indent > listIndent || (l.indent == listIndent && !isYAMLListMarker(l.text))
 			})
+			if scan.exhausted {
+				return nil, false
+			}
 			if m, ok := parseFlowMapping(flowText); ok {
 				proxies = append(proxies, m)
 			}
@@ -137,7 +141,10 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 				itemLines[0].indent = minChild
 				itemIndent = minChild
 			}
-			m, _ := parseYAMLBlockMapping(itemLines, 0, itemIndent)
+			m, _ := scan.parseYAMLBlockMapping(itemLines, 0, itemIndent)
+			if scan.exhausted {
+				return nil, false
+			}
 			if len(m) > 0 {
 				proxies = append(proxies, m)
 			}
@@ -147,10 +154,10 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 	return proxies, true
 }
 
-func parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[string]any, int) {
+func (scan *flowCollector) parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[string]any, int) {
 	result := make(map[string]any)
 	i := start
-	for i < len(lines) {
+	for i < len(lines) && !scan.exhausted {
 		ln := lines[i]
 		if ln.indent < baseIndent {
 			break
@@ -168,7 +175,7 @@ func parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[str
 			// 兼容块级映射中跨行的流式对象或流式数组（如 ws-opts: {\n path: /ws\n}），
 			// 同时在未闭合单边左括号标量（如 name: [US 洛杉矶）遇到同缩进键值对或无法闭合时止损回退，绝不吞噬后续字段。
 			if (strings.HasPrefix(valStr, "{") || strings.HasPrefix(valStr, "[")) && !isBalancedFlow(valStr) {
-				flowText, nextIdx, complete := collectFlow(valStr, lines, i+1, func(l yamlLine) bool {
+				flowText, nextIdx, complete := scan.collectFlow(valStr, lines, i+1, func(l yamlLine) bool {
 					if l.indent != baseIndent {
 						return l.indent > baseIndent
 					}
@@ -182,6 +189,9 @@ func parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[str
 					result[key] = parseYAMLValue(flowText)
 					i = nextIdx
 					continue
+				}
+				if scan.exhausted {
+					return nil, len(lines)
 				}
 				result[key] = valStr
 				i++
@@ -201,11 +211,11 @@ func parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[str
 		if nextLn.indent > baseIndent || (nextLn.indent == baseIndent && isYAMLListMarker(nextLn.text)) {
 			childIndent := nextLn.indent
 			if isYAMLListMarker(nextLn.text) {
-				arr, nextI := parseYAMLBlockSequence(lines, i+1, childIndent)
+				arr, nextI := scan.parseYAMLBlockSequence(lines, i+1, childIndent)
 				result[key] = arr
 				i = nextI
 			} else {
-				childMap, nextI := parseYAMLBlockMapping(lines, i+1, childIndent)
+				childMap, nextI := scan.parseYAMLBlockMapping(lines, i+1, childIndent)
 				result[key] = childMap
 				i = nextI
 			}
@@ -217,10 +227,10 @@ func parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[str
 	return result, i
 }
 
-func parseYAMLBlockSequence(lines []yamlLine, start int, baseIndent int) ([]any, int) {
+func (scan *flowCollector) parseYAMLBlockSequence(lines []yamlLine, start int, baseIndent int) ([]any, int) {
 	var arr []any
 	i := start
-	for i < len(lines) {
+	for i < len(lines) && !scan.exhausted {
 		ln := lines[i]
 		if ln.indent < baseIndent {
 			break
@@ -231,7 +241,7 @@ func parseYAMLBlockSequence(lines []yamlLine, start int, baseIndent int) ([]any,
 		after := strings.TrimSpace(ln.text[1:])
 		if after == "" {
 			if i+1 < len(lines) && lines[i+1].indent > baseIndent {
-				m, nextI := parseYAMLBlockMapping(lines, i+1, lines[i+1].indent)
+				m, nextI := scan.parseYAMLBlockMapping(lines, i+1, lines[i+1].indent)
 				arr = append(arr, m)
 				i = nextI
 				continue
@@ -240,7 +250,7 @@ func parseYAMLBlockSequence(lines []yamlLine, start int, baseIndent int) ([]any,
 			continue
 		}
 		if strings.HasPrefix(after, "{") || strings.HasPrefix(after, "[") {
-			flowText, nextIdx, _ := collectFlow(after, lines, i+1, func(l yamlLine) bool { return l.indent >= baseIndent })
+			flowText, nextIdx, _ := scan.collectFlow(after, lines, i+1, func(l yamlLine) bool { return l.indent >= baseIndent })
 			arr = append(arr, parseYAMLValue(flowText))
 			i = nextIdx
 			continue
@@ -293,17 +303,20 @@ func (f *flowParser) value(raw string, depth int) any {
 
 // 在递归解析前线性检查流式集合的深度和分隔符数量。单引号和双引号中的标点是普通数据。
 type flowBudget struct {
-	depth, items int
-	quote        byte
+	inlineProxies bool
+	depth, items  int
+	quote         byte
 }
 
 func (b *flowBudget) accept(indent int, line string) bool {
-	// 进入新的顶层段落（缩进为 0 且非流式闭合续行）时，重置前一段普通文本中残留的未配对括号计数，
-	// 防止 rules 等无关段落中的单边括号跨段累加误杀合法订阅。
+	// 独立块项和新段不继承上一个节点名称里的单边括号。顶层流式列表跨行保持深度。
 	trimmed := strings.TrimSpace(line)
-	if indent == 0 && b.depth > 0 && trimmed != "" && trimmed[0] != ']' && trimmed[0] != '}' {
+	if !b.inlineProxies && b.depth > 0 && (isYAMLListMarker(trimmed) || (indent == 0 && trimmed != "" && trimmed[0] != ']' && trimmed[0] != '}')) {
 		b.depth = 0
 		b.quote = 0
+	}
+	if indent == 0 && strings.HasPrefix(trimmed, "proxies:") && strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(trimmed, "proxies:")), "[") {
+		b.inlineProxies = true
 	}
 	for i := 0; i < len(line); i++ {
 		ch := line[i]
@@ -332,7 +345,7 @@ func (b *flowBudget) accept(indent int, line string) bool {
 				b.items++
 			}
 		case ']', '}':
-			if b.depth > 0 {
+			if b.depth > 0 && isFlowCloseToken(line, i) {
 				b.depth--
 			}
 		case ',':
@@ -345,6 +358,7 @@ func (b *flowBudget) accept(indent int, line string) bool {
 		}
 	}
 	if b.depth == 0 {
+		b.inlineProxies = false
 		b.quote = 0
 	}
 	return true

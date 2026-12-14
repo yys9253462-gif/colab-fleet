@@ -100,6 +100,7 @@ const scanOrphansMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
   },
   onError: (err) => {
+    if (err?.name === "AbortError") return;
     ui.notify("error", "扫描游离卡失败", err instanceof Error ? err.message : "请稍后重试");
   }
 });

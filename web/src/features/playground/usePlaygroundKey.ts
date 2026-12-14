@@ -40,8 +40,15 @@ export function usePlaygroundKey(
   // 只有旧快照需要屏蔽。刷新后新对象可携带轮换后的同 ID 新密钥。
   const retired = ref(new WeakMap<object, string>());
   function invalidateKey(key: { id: string; raw_key?: string; key_prefix?: string }) {
-    const matches = (value?: string | null) => Boolean(value &&
-      (key.raw_key ? value === key.raw_key : key.key_prefix && value.startsWith(key.key_prefix)));
+    const matches = (value?: string | null) => {
+      if (!value) return false;
+      if (key.raw_key) return value === key.raw_key;
+      const [head, tail, extra] = (key.key_prefix || "").split("...");
+      if (!head || extra !== undefined) return false;
+      if (tail === undefined) return value.startsWith(head);
+      return tail.length > 0 && value.length >= head.length + tail.length &&
+        value.startsWith(head) && value.endsWith(tail);
+    };
     for (const dep of deployments.value) {
       const access = dep.gateway_access;
       if (access && (access.api_key_id === key.id || matches(access.api_key))) retired.value.set(access, access.api_key || "");

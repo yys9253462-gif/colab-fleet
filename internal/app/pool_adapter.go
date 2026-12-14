@@ -27,9 +27,15 @@ func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.Releas
 	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.ColabEndpoint) == "" {
 		return false, fmt.Errorf("%w: 缺少账号或远端端点标识", pool.ErrStopNotVerified)
 	}
-	if profile, err := b.accountCLI(ctx, req.AccountID); err != nil {
+	profile, err := b.accountCLI(ctx, req.AccountID)
+	if errors.Is(err, context.Canceled) && ctx.Err() == nil && b.accounts != nil {
+		// 已取消共享核验时，补释使用本次释放自己的截止时间，仍需重新验证账号归属。
+		profile, _, _, _, err = b.resolveVerifiedAccountCLI(ctx, req.AccountID)
+	}
+	if err != nil {
 		return false, err
-	} else if profile != nil {
+	}
+	if profile != nil {
 		if fromPool && req.CLISessionName == "" && req.EnforceDoubleCheck {
 			return b.releaseAdoptedCLI(ctx, profile, req)
 		}

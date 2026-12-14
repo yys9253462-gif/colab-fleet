@@ -195,8 +195,8 @@ const vramSegments = computed(() => {
 
 const hardwareBlocked = computed(() => chosenNode.value && budgetFor(chosenNode.value).block);
 const vramStatus = computed(() => {
-  if (hardwareBlocked.value) return { level: "blocked" as const, text: hardwareBlocked.value };
   if (!capacity.value || capacity.value.total_vram_gb <= 0) return null;
+  if (hardwareBlocked.value) return { level: "blocked" as const, text: hardwareBlocked.value };
   const total = capacity.value.total_vram_gb;
   const req = effectiveTotalNeededGb.value;
   const ratio = req / total;

@@ -3,6 +3,7 @@ package gateway
 
 import (
 	"context"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"golang.org/x/sync/singleflight"
 	"net/http"
 	"sync"
@@ -68,6 +69,9 @@ func WithHTTPClient(client *http.Client) Option {
 	return func(s *Service) {
 		if client != nil {
 			copied := *client
+			if copied.Transport == nil {
+				copied.Transport = s.httpClient.Transport
+			}
 			copied.CheckRedirect = rejectUpstreamRedirect
 			s.httpClient = &copied
 		}
@@ -196,6 +200,7 @@ func rejectUpstreamRedirect(_ *http.Request, _ []*http.Request) error {
 // NewService 初始化网关领域服务，内置高并发连接池（MaxIdleConns=128, MaxIdleConnsPerHost=32）并禁用环境代理与出站重定向防 SSRF。
 func NewService(store *db.Store, opts ...Option) *Service {
 	transport := &http.Transport{
+		DialContext:         colab.NewServiceDialer(30 * time.Second),
 		Proxy:               nil,
 		MaxIdleConns:        128,
 		MaxIdleConnsPerHost: 32,

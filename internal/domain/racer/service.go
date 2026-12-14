@@ -70,6 +70,9 @@ type Service struct {
 	vault            *core.Vault
 	bus              bus.EventBus
 	broadcastPending []RacerLogEntry
+	broadcastClosed  bool
+	broadcastDone    chan struct{}
+	cancelBroadcast  context.CancelFunc
 	broadcasting     bool
 	mode             core.RuntimeMode
 	allocator        RuntimeAllocator
@@ -645,6 +648,7 @@ func (s *Service) CloseStreams() {
 // 若基础等待窗口到期时仍有实机 CLI 释放收尾，自动追加宽限时间；若宽限到期仍未完成，明确落盘 release_unconfirmed 告警。
 func (s *Service) Shutdown() {
 	s.CloseStreams()
+	defer s.finishBroadcasts()
 	s.mu.Lock()
 	activeIDs := make([]string, 0, len(s.activeCancels))
 	for id, cancel := range s.activeCancels {
@@ -788,13 +792,15 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			log.Printf("[星穹二代] 停机排水超时告警：任务 %s 未能在停机窗口内收尾，已强制落盘终止并标记待核对", snap.id)
 			s.writeAudit(ctx, "system", "racer.shutdown_timeout", snap.id, "warning", detail, nowISO)
 		}
-		// 仍在运行的收尾协程也必须看到停机告警，活动日志由原任务退出时回收。
-		s.mu.Lock()
+		// 走同一条发布路径，同时更新活动日志、回放缓冲及跨实例告警。
+		for i := len(snap.logs); i < len(logs); i++ {
+			logs[i] = s.publishEvent(ctx, logs[i])
+		}
+		s.mu.RLock()
 		if run := s.activeLogs[snap.id]; run != nil {
-			run.entries = append(run.entries, logs[len(snap.logs):]...)
 			logs = append([]RacerLogEntry(nil), run.entries...)
 		}
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
 		}
@@ -889,7 +895,7 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 	s.recentEventsByMode[ev.Mode] = buf
 	// 在序号锁内入队，跨进程广播不占用抢卡、取消及多余卡释放路径。
 	local, _ := s.bus.(*bus.MemoryBus)
-	if local == nil && s.bus != nil && s.shutdownContext().Err() == nil {
+	if local == nil && s.bus != nil && !s.broadcastClosed && (s.shutdownContext().Err() == nil || terminalBroadcast(ev.Type)) {
 		s.enqueueBroadcastLocked(ev)
 	}
 	s.mu.Unlock()

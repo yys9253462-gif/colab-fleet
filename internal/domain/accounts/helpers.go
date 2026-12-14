@@ -322,21 +322,8 @@ func isBlockedProxyIP(addr netip.Addr) bool {
 
 // isCloudMetadataProxyHost 识别常见云厂商元数据主机名（含隐式子域、通配解析）与链路本地/未指定/隧道嵌入地址（含混淆数值写法）。
 func isCloudMetadataProxyHost(host string) bool {
-	switch host {
-	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
-		"instance-data.ec2.internal", "metadata.azure.internal", "metadata.tencentyun.com",
-		"metadata.nic.internal", "metadata.packet.net", "metadata.aliyuncs.com", "metadata.aliyun.com", "192.0.0.192",
-		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254":
+	if proxycore.IsCloudMetadataHost(host) {
 		return true
-	}
-	for _, suf := range []string{
-		".metadata", ".metadata.google.internal", ".metadata.goog",
-		".instance-data", ".instance-data.ec2.internal",
-		".metadata.azure.internal", ".metadata.tencentyun.com",
-	} {
-		if strings.HasSuffix(host, suf) {
-			return true
-		}
 	}
 	for _, marker := range []string{
 		"169.254.169.254", "169-254-169-254",

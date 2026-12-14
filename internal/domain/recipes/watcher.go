@@ -15,11 +15,6 @@ import (
 
 const defaultStartingWatcherInterval = 15 * time.Second
 
-// SetNodeTelemetryCallback 注册可选的单卡实时遥测回调（用于将探针读出的 gpu_temperature_c 同步回传算力池）。
-func (s *Service) SetNodeTelemetryCallback(fn func(nodeID string, tempC *float64)) {
-	s.OnNodeTelemetry = fn
-}
-
 // StartStartingWatcher 启动轻量后台定时巡检协程，默认每 15 秒扫描处于 starting/loading/downloading 的部署，
 // 驱动其根据真实远端探针自动翻转至 running 或 failed，监听 ctx.Done() 优雅退出。
 func (s *Service) StartStartingWatcher(ctx context.Context, interval ...time.Duration) {

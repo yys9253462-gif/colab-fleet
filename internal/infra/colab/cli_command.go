@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -94,11 +95,32 @@ func truncateCLIDiag(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
-func (p *CLIProfile) command(ctx context.Context, args ...string) *exec.Cmd {
+// CLI 的短命代理桥随子进程退出同步回收；即使启动失败也不依赖调用方取消。
+type cliCommand struct {
+	*exec.Cmd
+	finish func()
+}
+
+func (c *cliCommand) closeBridge() {
+	if c.finish != nil {
+		c.finish()
+	}
+}
+func (c *cliCommand) Run() error { defer c.closeBridge(); return c.Cmd.Run() }
+func (c *cliCommand) Start() error {
+	err := c.Cmd.Start()
+	if err != nil {
+		c.closeBridge()
+	}
+	return err
+}
+func (c *cliCommand) Wait() error { defer c.closeBridge(); return c.Cmd.Wait() }
+
+func (p *CLIProfile) command(ctx context.Context, args ...string) *cliCommand {
 	return p.commandWithEnv(ctx, nil, args...)
 }
 
-func (p *CLIProfile) commandWithEnv(ctx context.Context, extraEnv []string, args ...string) *exec.Cmd {
+func (p *CLIProfile) commandWithEnv(ctx context.Context, extraEnv []string, args ...string) *cliCommand {
 	options := []string{"--config", filepath.Join(p.home, "sessions.json")}
 	if p.UsesWebADC() {
 		options = append(options, "--auth", "adc", "--public-api")
@@ -106,9 +128,9 @@ func (p *CLIProfile) commandWithEnv(ctx context.Context, extraEnv []string, args
 	return p.profileCommand(ctx, p.bin, append(options, args...), extraEnv)
 }
 
-func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, extraEnv []string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, program, args...)
-	bindCLIToParent(cmd)
+func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, extraEnv []string) *cliCommand {
+	cmd := &cliCommand{Cmd: exec.CommandContext(ctx, program, args...)}
+	bindCLIToParent(cmd.Cmd)
 	cmd.Dir, cmd.WaitDelay = p.home, time.Second
 	data := filepath.Join(p.home, ".local", "share")
 	cmd.Env = []string{"HOME=" + p.home, "USERPROFILE=" + p.home,
@@ -155,7 +177,9 @@ func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, e
 					cmd.Err = errors.New("代理桥需要可取消的命令上下文")
 					return cmd
 				}
-				context.AfterFunc(ctx, func() { _ = bridge.Close() })
+				closeProxy := sync.OnceFunc(func() { _ = bridge.Close() })
+				stop := context.AfterFunc(ctx, closeProxy)
+				cmd.finish = func() { stop(); closeProxy() }
 			}
 			cmd.Env = append(cmd.Env, buildCLIProxyOverrideEnv(resolved)...)
 		} else {
@@ -299,7 +323,9 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 			strings.Contains(line, "connection aborted") ||
 			strings.Contains(line, "failed to establish a new connection")):
 			return "", wrapProxyErr()
-		case !allocating && (strings.Contains(line, "authorization code") || strings.Contains(line, "http 401") || strings.Contains(line, "http 403") || strings.Contains(line, "unauthorized") || strings.Contains(line, "forbidden")):
+		case !allocating && strings.Contains(line, "authorization code"):
+			return "", ErrCLILoginRequired
+		case !allocating && (strings.Contains(line, "http 401") || strings.Contains(line, "http 403") || strings.Contains(line, "unauthorized") || strings.Contains(line, "forbidden")):
 			return "", ErrAuth
 		case !allocating && (strings.Contains(line, "http 502") || strings.Contains(line, "502 bad gateway")):
 			return "", &APIError{StatusCode: 502, Message: "上游网关返回 HTTP 502"}

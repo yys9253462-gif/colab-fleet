@@ -48,7 +48,7 @@ proxies:
 		{indent: 2, text: "- plain-item"},
 		{indent: 2, text: "-"},
 	}
-	arr, _ := parseYAMLBlockSequence(lines, 0, 2)
+	arr, _ := newFlowCollector(len(lines), 1024).parseYAMLBlockSequence(lines, 0, 2)
 	if len(arr) < 3 {
 		t.Fatalf("parseYAMLBlockSequence 返回元素过少: %+v", arr)
 	}

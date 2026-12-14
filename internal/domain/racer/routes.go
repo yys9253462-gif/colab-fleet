@@ -66,6 +66,9 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
+		if input.Body.ExecuteSync && input.Body.MaxAttempts == 0 && !input.Body.ZeroCUT4 {
+			return nil, huma.Error400BadRequest("同步抢卡必须指定最大轮数，持续抢卡请使用后台模式")
+		}
 		task, err := svc.StartTask(ctx, input.Body, "admin")
 		if err != nil {
 			return nil, mapRacerError(err)

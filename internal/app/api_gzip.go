@@ -164,10 +164,9 @@ func (w *apiVaryResponseWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-func (w *apiVaryResponseWriter) Flush() {
-	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
-		fl.Flush()
-	}
+func (w *apiVaryResponseWriter) Flush() { _ = w.FlushError() }
+func (w *apiVaryResponseWriter) FlushError() error {
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 type apiGzipResponseWriter struct {
@@ -285,16 +284,19 @@ func (w *apiGzipResponseWriter) decideAndFlushBuffer() error {
 	return nil
 }
 
-func (w *apiGzipResponseWriter) Flush() {
+func (w *apiGzipResponseWriter) Flush() { _ = w.FlushError() }
+func (w *apiGzipResponseWriter) FlushError() error {
 	if !w.decided {
-		_ = w.decideAndFlushBuffer()
+		if err := w.decideAndFlushBuffer(); err != nil {
+			return err
+		}
 	}
 	if w.useGzip && w.gz != nil {
-		_ = w.gz.Flush()
+		if err := w.gz.Flush(); err != nil {
+			return err
+		}
 	}
-	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
-		fl.Flush()
-	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *apiGzipResponseWriter) finish() {

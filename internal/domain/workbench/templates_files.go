@@ -636,22 +636,15 @@ print(json.dumps({'b64': base64.b64encode(raw).decode('ascii'), 'etag': hashlib.
 		return RemoteFileContentResult{}, fmt.Errorf("%w: 读取远端文件失败：%s", ErrInvalidInput, msg)
 	}
 	trimmedOut := strings.TrimSpace(out.Stdout)
-	var b64Payload, etag, modifiedAt string
-	if strings.HasPrefix(trimmedOut, "{") {
-		var envelope struct {
-			B64        string `json:"b64"`
-			ETag       string `json:"etag"`
-			ModifiedAt string `json:"modified_at"`
-		}
-		if err := json.Unmarshal([]byte(trimmedOut), &envelope); err != nil {
-			return RemoteFileContentResult{}, fmt.Errorf("解析远端文件内容失败: %w", err)
-		}
-		b64Payload = envelope.B64
-		etag = envelope.ETag
-		modifiedAt = envelope.ModifiedAt
-	} else {
-		b64Payload = trimmedOut
+	var envelope struct {
+		B64        *string `json:"b64"`
+		ETag       string  `json:"etag"`
+		ModifiedAt string  `json:"modified_at"`
 	}
+	if err := json.Unmarshal([]byte(trimmedOut), &envelope); err != nil || envelope.B64 == nil || envelope.ETag == "" {
+		return RemoteFileContentResult{}, fmt.Errorf("远端文件内容回执不完整，请重新读取")
+	}
+	b64Payload, etag, modifiedAt := *envelope.B64, envelope.ETag, envelope.ModifiedAt
 	decoded, decErr := base64.StdEncoding.DecodeString(b64Payload)
 	if decErr != nil {
 		return RemoteFileContentResult{}, fmt.Errorf("解码远端文件内容失败: %w", decErr)
@@ -662,7 +655,7 @@ print(json.dumps({'b64': base64.b64encode(raw).decode('ascii'), 'etag': hashlib.
 	if !utf8.Valid(decoded) {
 		return RemoteFileContentResult{}, fmt.Errorf("%w: 工作台仅支持 UTF-8 文本，请先将文件副本转换为 UTF-8 编码", ErrInvalidInput)
 	}
-	if want := contentSHA256Hex(decoded); etag != "" && !strings.EqualFold(etag, want) {
+	if want := contentSHA256Hex(decoded); !strings.EqualFold(etag, want) {
 		return RemoteFileContentResult{}, fmt.Errorf("远端文件内容与校验标识不符，请重新读取")
 	} else {
 		etag = want
@@ -757,7 +750,7 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 	}
 	payloadB64 := base64.StdEncoding.EncodeToString([]byte(rel))
 	rootB64 := base64.StdEncoding.EncodeToString([]byte(remoteWorkspaceRoot(node)))
-	py := saveRemoteFileScript + fmt.Sprintf("\nsave_file(%q, %q, %d, %q, %q)\n", rootB64, payloadB64, len(in.Content), expectedETag, expectedMTime)
+	py := saveRemoteFileScript + fmt.Sprintf("\nsave_file(%q, %q, %d, base64.b64decode(%q).decode(), base64.b64decode(%q).decode())\n", rootB64, payloadB64, len(in.Content), base64.StdEncoding.EncodeToString([]byte(expectedETag)), base64.StdEncoding.EncodeToString([]byte(expectedMTime)))
 	stream, ok := s.executor.(interface {
 		ExecPythonInput(context.Context, NodeTarget, string, io.Reader, time.Duration) (ExecOutput, error)
 	})

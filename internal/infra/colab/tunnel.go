@@ -536,7 +536,11 @@ func tunnelTargetKey(opts TunnelConnectOptions) string {
 	}
 	hasCustomDial := opts.DialContext != nil
 	if opts.CLIProfile != nil {
-		proxyDigest := tunnelProxyDigest(opts.CLIProfile.currentDefaultProxy())
+		proxy, err := opts.CLIProfile.defaultProxyConfig()
+		proxyDigest := tunnelProxyDigest(proxy)
+		if err != nil {
+			proxyDigest = "invalid-proxy"
+		}
 		if hasCustomDial {
 			proxyDigest = "custom-dial"
 		}

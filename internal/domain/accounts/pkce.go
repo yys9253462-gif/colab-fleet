@@ -129,6 +129,9 @@ func (s *Service) startOAuthPKCE(ctx context.Context, input PKCEStartInputBody, 
 
 	oauthCfg := s.resolveOAuthConfig(ctx)
 	oauthCfg.Scopes = scopesForRole(role)
+	if err := s.checkWebReauthorization(ctx, target, oauthCfg); err != nil {
+		return nil, err
+	}
 	if status := assessOAuthConfig(mode, oauthCfg); !status.Ready {
 		return nil, fmt.Errorf("%w：%s", ErrOAuthConfigMissing, status.Message)
 	}
@@ -383,6 +386,9 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 	} else {
 		oauthCfg := s.resolveOAuthConfig(ctx)
 		oauthCfg.Scopes = scopesForRole(meta.Role)
+		if err := s.checkWebReauthorization(ctx, meta.ReauthorizeAccountID, oauthCfg); err != nil {
+			return nil, err
+		}
 		if web != nil && web.ClientConfigHash != core.HashToken(oauthCfg.ClientID+"\x00"+oauthCfg.RedirectURI) {
 			return nil, fmt.Errorf("%w：本站 Google 客户端已改变，请重新发起授权", ErrPKCEInvalid)
 		}
@@ -471,12 +477,13 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 	// 真实模式下尝试执行首次账单与实例同步，失败仅记录 last_error 绝不丢弃已入库账号。
 	message := "开放授权换证成功，凭据已加密入库"
 	if meta.ReauthorizeAccountID != "" {
+		message = "原账号已完成重新授权，凭据已更新，账务和运行状态已保留。"
 		if mode == core.ModeLive {
-			if err := s.syncWebADC(ctx, account.ID, "", s.resolveOAuthConfig(ctx)); err != nil {
-				return nil, err
+			if err := s.syncWebADC(ctx, account.ID, s.resolveOAuthConfig(ctx)); err != nil {
+				message += "命令行凭据尚未同步，下次读取账号或核对实例时自动重试。"
+				s.writeAuditLog(ctx, actor, "account.cli_credential_sync", account.ID, "warning", "授权已保存，命令行凭据待同步", nil)
 			}
 		}
-		message = "原账号已完成重新授权，凭据已更新，账务和运行状态已保留。"
 	} else if mode == core.ModeLive && meta.Role != "storage" && web == nil {
 		if syncRes, syncErr := s.SyncAccount(ctx, account.ID, actor); syncErr == nil && syncRes != nil {
 			account = &syncRes.Account
@@ -649,11 +656,6 @@ func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, creds
 		return "", false, fmt.Errorf("保存已刷新的账号授权失败: %w", err)
 	}
 	if affected == 1 {
-		if matchedSiteClient {
-			if err := s.syncWebADC(ctx, accountID, newEnc, oauthCfg); err != nil {
-				return "", false, err
-			}
-		}
 		return refreshed.AccessToken, public, nil
 	}
 	// 刷新期间管理员可能已重新授权，或另一次刷新已提交。使用数据库中的当前授权。
@@ -685,11 +687,12 @@ func (s *Service) EnsureAccountAccess(ctx context.Context, accountID string) (ac
 		return "", "", false, errors.New("账号服务尚未初始化")
 	}
 	var credsEnc, proxyEnc string
+	var webManaged bool
 	if scanErr := s.store.SQL.QueryRowContext(
 		ctx,
-		`SELECT credentials_encrypted, proxy_encrypted FROM accounts WHERE id = ?`,
+		`SELECT credentials_encrypted, proxy_encrypted, `+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL+" FROM accounts WHERE id = ?",
 		strings.TrimSpace(accountID),
-	).Scan(&credsEnc, &proxyEnc); scanErr != nil {
+	).Scan(&credsEnc, &proxyEnc, &webManaged); scanErr != nil {
 		return "", "", false, fmt.Errorf("未找到账号 %s 凭据记录: %w", accountID, scanErr)
 	}
 	if strings.TrimSpace(proxyEnc) != "" {
@@ -715,5 +718,11 @@ func (s *Service) EnsureAccountAccess(ctx context.Context, accountID string) (ac
 		}
 	}
 	accessToken, publicV1Beta, err = s.resolveValidAccountGrant(ctx, accountID, credsEnc, proxyPlain)
+	if err == nil && webManaged {
+		// 数据库中令牌尚未到期也要核对命令行凭据，避免锁忙或站点轮换后一直使用旧文件。
+		if syncErr := s.syncWebADC(ctx, accountID, s.resolveOAuthConfig(ctx)); syncErr != nil {
+			return "", "", false, syncErr
+		}
+	}
 	return accessToken, proxyPlain, publicV1Beta, err
 }

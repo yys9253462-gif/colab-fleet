@@ -88,3 +88,29 @@ func TestLegacyStopMigrationV1ReimportUsesOnlySourceSession(t *testing.T) {
 	check("a", "")
 	check("b", "2026-12-10T02:00:00Z")
 }
+
+func TestR35LegacyStopKeepsKnownAfterClockRollback(t *testing.T) {
+	src, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err := src.Exec(`CREATE TABLE pool_nodes(id TEXT PRIMARY KEY,status TEXT,created_at TEXT,updated_at TEXT,stopped_at TEXT);
+ INSERT INTO pool_nodes VALUES
+ ('known','stopped','2026-12-10 00:00:00','2026-12-10 01:00:00','2026-12-10 02:30:00,000001'),
+ ('audit','stopped','2026-12-10 01:00:00.500','2026-12-10 02:00:00','');
+ CREATE TABLE audit_logs(resource TEXT,status TEXT,action TEXT,created_at TEXT);
+ INSERT INTO audit_logs VALUES ('audit','ok','pool.node_stopped','2026-12-10 01:00:00,900');`); err != nil {
+		t.Fatal(err)
+	}
+	query, _, err := legacyPoolNodeSelect(t.Context(), src, []string{"id", "status", "created_at", "updated_at", "stopped_at"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"known": "2026-12-10T02:30:00.000001Z", "audit": "2026-12-10T01:00:00.9Z"} {
+		var got string
+		if err := src.QueryRow("SELECT * FROM ("+query+") WHERE id=?", id).Scan(new(string), new(string), new(string), new(string), &got); err != nil || got != want {
+			t.Errorf("%s 得到 %q，预期 %q，%v", id, got, want, err)
+		}
+	}
+}

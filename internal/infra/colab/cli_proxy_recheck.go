@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -25,23 +26,86 @@ func matchesKnownSessions(rows []CLIListedSession, known map[string]string) bool
 	return true
 }
 
-// 仅当首次清单中没有未知实例才复查。复用同一地区的拨号器和批次锁，不新建、不释放、不回退直连。
-// 连续核对期间保留任何矛盾证据。后到的精确回执仍交给原有归属检查和胜出流程。
-func (p *CLIProfile) checkNoExtraSessions(ctx context.Context, dial DialContextFunc, rows []CLIListedSession, known map[string]string) ([]CLIListedSession, bool, error) {
-	owner := p.initialIdentity.Load()
-	if owner == nil || *owner == "" {
-		return nil, false, ErrAuth
+type cliReadRoute struct {
+	name string
+	dial DialContextFunc
+}
+
+type cliRecheckReader struct {
+	profile  *CLIProfile
+	routes   []cliReadRoute
+	switches int
+}
+
+// 只借用仍在本批持有租约的出口。代理核对不得切到直连，直连独立核对也不继承默认代理。
+func (g *cliAllocationGroup) recheckReader(p *CLIProfile) *cliRecheckReader {
+	ordered := func(routes []cliReadRoute) {
+		slices.SortFunc(routes, func(a, b cliReadRoute) int { return strings.Compare(a.name, b.name) })
 	}
+	ordered(g.healthy)
+	ordered(g.pendingRoutes)
+	var routes []cliReadRoute
+	for _, r := range g.pendingRoutes {
+		if r.dial != nil {
+			routes = append(routes, r)
+		}
+	}
+	if len(routes) == 0 {
+		return &cliRecheckReader{profile: p.directRunner(), routes: []cliReadRoute{{}}}
+	}
+	return &cliRecheckReader{profile: p, routes: append(slices.Clone(g.healthy), routes...)}
+}
+
+func (r *cliRecheckReader) run(ctx context.Context, verb string) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		out, err := r.readOne(ctx, verb)
+		if err == nil || ctx.Err() != nil || len(r.routes) == 1 || r.switches >= 2 ||
+			!(errors.Is(err, ErrCLIProxyFailed) || errors.Is(err, context.DeadlineExceeded)) {
+			return out, err
+		}
+		// 只重试未取到结果的只读命令，不重新开始整轮，保留先前发现的冲突证据。
+		r.switches++
+		r.routes = r.routes[1:]
+	}
+}
+
+func (r *cliRecheckReader) readOne(ctx context.Context, verb string) (string, error) {
+	check, done := context.WithTimeout(ctx, cliReadWindow)
+	defer done()
 	var env []string
-	if dial != nil {
+	if dial := r.routes[0].dial; dial != nil {
 		bridge, err := startCLIProxyBridge(dial)
 		if err != nil {
-			return nil, false, ErrCLIProxyFailed
+			return "", ErrCLIProxyFailed
 		}
 		defer bridge.Close()
 		env = buildCLIProxyOverrideEnv(bridge.ProxyURL())
 	}
-	output, err := p.runWithEnv(ctx, env, "whoami")
+	return r.profile.runWithEnv(check, env, verb)
+}
+
+func (r *cliRecheckReader) sessions(ctx context.Context) ([]CLIListedSession, error) {
+	out, err := r.run(ctx, "sessions")
+	if errors.Is(err, errCLIReply) {
+		return nil, errCLISessionReply
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parseCLISessions(out)
+}
+
+// 仅当首次清单中没有未知实例才复查。复用同批授权出口和批次锁，不新建、不释放、不回退直连。
+// 连续核对期间保留任何矛盾证据。后到的精确回执仍交给原有归属检查和胜出流程。
+func (r *cliRecheckReader) checkNoExtraSessions(ctx context.Context, rows []CLIListedSession, known map[string]string) ([]CLIListedSession, bool, error) {
+	owner := r.profile.initialIdentity.Load()
+	if owner == nil || *owner == "" {
+		return nil, false, ErrAuth
+	}
+	output, err := r.run(ctx, "whoami")
 	if err != nil {
 		return nil, false, err
 	}
@@ -59,16 +123,12 @@ func (p *CLIProfile) checkNoExtraSessions(ctx context.Context, dial DialContextF
 				return nil, false, ctx.Err()
 			case <-timer.C:
 			}
-			out, err := p.runWithEnv(ctx, env, "sessions")
-			if err != nil {
-				return nil, false, err
-			}
-			rows, err = parseCLISessions(out)
+			rows, err = r.sessions(ctx)
 			if err != nil || !matchesKnownSessions(rows, known) {
 				return rows, false, err
 			}
 		}
-		out, err := p.runWithEnv(ctx, env, "usage")
+		out, err := r.run(ctx, "usage")
 		if err != nil {
 			return nil, false, errCLIUsageUnavailable
 		}
@@ -86,7 +146,7 @@ func (p *CLIProfile) checkNoExtraSessions(ctx context.Context, dial DialContextF
 	if err := ctx.Err(); err != nil {
 		return rows, false, err
 	}
-	local, err := p.localSessionIndex()
+	local, err := r.profile.localSessionIndex()
 	if err != nil {
 		return rows, false, err
 	}

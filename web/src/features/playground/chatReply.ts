@@ -13,6 +13,7 @@ export interface ChatMessage {
   reasoningOpen?: boolean;
   userToggledReasoning?: boolean;
   isThinking?: boolean;
+  interrupted?: boolean;
   thinkingMs?: number;
   toolCalls?: ToolCallEntry[];
   toolCallsOpen?: boolean;

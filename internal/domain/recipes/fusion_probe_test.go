@@ -21,8 +21,6 @@ func TestFusionProbeRejectsStaleCardMetrics(t *testing.T) {
 			if scenario == "同卡替换模型" {
 				exec("INSERT INTO recipe_deployments (id,recipe_id,recipe_name,node_id,status,mode,created_at) VALUES ('older','unused','旧模型',?,'running','live','')", dep.NodeID)
 			}
-			tempEvents := 0
-			svc.SetNodeTelemetryCallback(func(string, *float64) { tempEvents++ })
 			svc.executor = cleanupExecutorFunc(func(string) (string, string, int, error) {
 				gpu := "40960,38912,95,72"
 				switch scenario {
@@ -53,11 +51,11 @@ func TestFusionProbeRejectsStaleCardMetrics(t *testing.T) {
 			if live.Stage != "loading" || live.StartupProgress == nil {
 				t.Fatal("不应因拒绝遥测丢失有效部署进度")
 			}
-			if live.VRAMUsedGB != nil || live.VRAMTotalGB != nil || live.VRAMPercent != nil || live.GPUUtilPercent != nil || live.GPUTemperatureC != nil || tempEvents != 0 {
-				t.Errorf("拒绝的显卡数据仍进入实时响应或温度回调（回调 %d 次）", tempEvents)
+			if live.VRAMUsedGB != nil || live.VRAMTotalGB != nil || live.VRAMPercent != nil || live.GPUUtilPercent != nil || live.GPUTemperatureC != nil {
+				t.Error("拒绝的显卡数据仍进入实时响应")
 			}
 			var used, util float64
-			if err := store.Reader().QueryRowContext(ctx, "SELECT vram_used_gb,gpu_util_percent FROM pool_nodes WHERE id=?", dep.NodeID).Scan(&used, &util); err != nil || used != 0 || util != 0 {
+			if err := store.Reader().QueryRowContext(ctx, "SELECT vram_used_gb,gpu_util_percent FROM pool_nodes WHERE id=? AND gpu_temperature_c IS NULL", dep.NodeID).Scan(&used, &util); err != nil || used != 0 || util != 0 {
 				t.Errorf("节点快照被污染 %v %v %v", used, util, err)
 			}
 			body, _ := json.Marshal(live)
@@ -76,16 +74,14 @@ func TestFusionProbeRejectsStaleCardMetrics(t *testing.T) {
 }
 
 func TestFusionProbeKeepsValidPartialSample(t *testing.T) {
-	svc, _, executor, _, _, dep := tuningFixture(t)
-	called := 0
-	svc.SetNodeTelemetryCallback(func(_ string, t *float64) {
-		if t != nil && *t == 44 {
-			called++
-		}
-	})
+	svc, store, executor, _, _, dep := tuningFixture(t)
 	executor.probeStdout = "__NEXUS_HTTP__:000\n__NEXUS_ALIVE__:1\n__NEXUS_GPU__:N/A,N/A,N/A,44\n"
 	s, err := svc.GetDeploymentLiveStatus(t.Context(), dep.ID)
-	if err != nil || s.GPUTemperatureC == nil || *s.GPUTemperatureC != 44 || called != 1 || s.VRAMUsedGB != nil {
-		t.Fatalf("有效温度观测应保留，回调 %d 次，错误 %v", called, err)
+	if err != nil || s.GPUTemperatureC == nil || *s.GPUTemperatureC != 44 || s.VRAMUsedGB != nil {
+		t.Fatalf("有效温度观测应保留，错误 %v", err)
+	}
+	var temp float64
+	if err := store.Reader().QueryRow("SELECT gpu_temperature_c FROM pool_nodes WHERE id=?", dep.NodeID).Scan(&temp); err != nil || temp != 44 {
+		t.Fatalf("温度未随采样写入 %v %v", temp, err)
 	}
 }

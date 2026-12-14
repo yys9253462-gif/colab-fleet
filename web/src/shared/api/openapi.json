@@ -2274,8 +2274,16 @@
             "type": "string"
           },
           "startup_progress": {
-            "$ref": "#/components/schemas/DeploymentStartupProgress",
-            "description": "当前阶段启动进度，就绪、失败或无可识别阶段时省略"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeploymentStartupProgress",
+                "description": "当前阶段启动进度。无可用进度时返回 null，避免旧日志被误作当前状态"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "当前阶段启动进度。无可用进度时返回 null，避免旧日志被误作当前状态"
           },
           "vram_percent": {
             "format": "double",

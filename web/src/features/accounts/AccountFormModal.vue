@@ -19,6 +19,7 @@ const PROXY_URL_RE = /^(https?|socks5h?):\/\/\S+$/i;
 const props = defineProps<{
   open: boolean;
   editing: AccountOut | null;
+  storageInUse?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -125,6 +126,9 @@ const saveMutation = useMutation({
     const cleanEmail = form.email.trim();
     const original = props.editing;
     if (original) {
+      if (props.storageInUse && form.role === "compute" && original.role !== "compute") {
+        throw new Error("该账号仍被其他账号用作存储号，请先解除绑定。");
+      }
       const payload: AccountUpdateInput = {};
       if (cleanAlias !== original.alias.trim()) payload.alias = cleanAlias;
       if (cleanEmail !== original.email.trim()) payload.email = cleanEmail;
@@ -166,6 +170,7 @@ const saveMutation = useMutation({
     emit("saved");
   },
   onError: (err) => {
+    if (err?.name === "AbortError") return;
     const detail = maskPrivacyText(err instanceof Error ? err.message : "", ui.privacyMask, [
       { value: form.alias, kind: "alias" },
       { value: form.email, kind: "email" },
@@ -266,10 +271,11 @@ function handleSubmit(): void {
             v-model="form.role"
             class="nexus-select"
           >
-            <option value="compute">纯算力号</option>
+            <option value="compute" :disabled="storageInUse">纯算力号</option>
             <option value="hybrid">存算一体号</option>
             <option value="storage">纯存储号</option>
           </select>
+          <p v-if="storageInUse" class="mt-1 text-xs text-nexus-muted">仍有账号使用此存储号，解除绑定后才能改为纯算力号。</p>
         </div>
         <div v-if="!isEdit" class="min-w-0">
           <label for="acc-balance" class="field-label">初始余额（计算单元）</label>

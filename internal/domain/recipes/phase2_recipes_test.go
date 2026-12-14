@@ -1,6 +1,6 @@
 // 包 recipes 阶段二修复正反向单元测试：gpu_layers 兼容、自定义 start_command、视频/音频预设、
 // HF 环境变量透传、同卡已占显存扣除护栏、原地重建护栏与换端口停旧进程、重签密钥真实作用域、
-// 精确日志隔离、温度回调、进程退出自动标 failed、启动态后台巡检器及 VRAM 矩阵 recipe_id 联动。
+// 精确日志隔离、温度写回、进程退出自动标 failed、启动态后台巡检器及 VRAM 矩阵 recipe_id 联动。
 package recipes
 
 import (
@@ -188,16 +188,6 @@ func TestPhase2TelemetryLogIsolationTempCallbackAutoFailAndStartingWatcher(t *te
 		t.Fatalf("live 模式刚部署状态应为 starting，实际 %s", dep.Status)
 	}
 
-	// 注册温度回调
-	var gotNodeID string
-	var gotTemp float64
-	svc.SetNodeTelemetryCallback(func(nodeID string, tempC *float64) {
-		gotNodeID = nodeID
-		if tempC != nil {
-			gotTemp = *tempC
-		}
-	})
-
 	// 1. 进程退出时探针必须传精确 ExpectedLogFile 并自动回写 status='failed'
 	execStub.probeStdout = "__NEXUS_HTTP__:000\n__NEXUS_ALIVE__:0\n__NEXUS_LOG_START__\nCUDA error: OOM\n__NEXUS_LOG_END__\n__NEXUS_GPU__:97887, 1024, 0, 39\n"
 	liveFail, err := svc.GetDeploymentLiveStatus(ctx, dep.ID)
@@ -208,8 +198,9 @@ func TestPhase2TelemetryLogIsolationTempCallbackAutoFailAndStartingWatcher(t *te
 	if !strings.Contains(probeCmd, "EXPECTED_LOG='nexus_mm_8200.log'") {
 		t.Fatalf("探针未传入精确 ExpectedLogFile=nexus_mm_8200.log")
 	}
-	if gotNodeID != "node-watch" || gotTemp != 39.0 {
-		t.Fatalf("OnNodeTelemetry 未回传显卡温度: node=%s temp=%.1f", gotNodeID, gotTemp)
+	var gotTemp float64
+	if err := store.Reader().QueryRow("SELECT gpu_temperature_c FROM pool_nodes WHERE id=?", dep.NodeID).Scan(&gotTemp); err != nil || gotTemp != 39 {
+		t.Fatalf("探针温度写入异常：%v %v", gotTemp, err)
 	}
 	var dbStatus string
 	_ = store.SQL.QueryRow(`SELECT status FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&dbStatus)
@@ -232,7 +223,12 @@ func TestPhase2TelemetryLogIsolationTempCallbackAutoFailAndStartingWatcher(t *te
 	for time.Now().Before(deadline) {
 		_ = store.SQL.QueryRow(`SELECT status FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&dbStatus)
 		if dbStatus == "running" {
-			break
+			if err := store.Reader().QueryRow("SELECT gpu_temperature_c FROM pool_nodes WHERE id=?", dep.NodeID).Scan(&gotTemp); err != nil {
+				t.Fatal(err)
+			}
+			if gotTemp == 44 {
+				break
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

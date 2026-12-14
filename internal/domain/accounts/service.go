@@ -512,7 +512,7 @@ func (a *AccountOut) setBalanceObservation(mode string, at, snapshot sql.NullStr
 
 // DeleteAccount 删除指定账号及其关联的 90 天计算单元批次记录。
 func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) error {
-	var deletedAlias, profile string
+	var deletedAlias, profile, role, status string
 	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -521,7 +521,7 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 		defer tx.Rollback()
 
 		// 与账号同步争用同一行，先排除仍在计费或尚未核清的云端实例。
-		if scanErr := tx.QueryRowContext(ctx, `UPDATE accounts SET updated_at=updated_at WHERE id=? RETURNING alias,COALESCE(cli_profile_dir,'')`, accountID).Scan(&deletedAlias, &profile); scanErr != nil {
+		if scanErr := tx.QueryRowContext(ctx, `UPDATE accounts SET updated_at=updated_at WHERE id=? RETURNING alias,COALESCE(cli_profile_dir,''),role,status`, accountID).Scan(&deletedAlias, &profile, &role, &status); scanErr != nil {
 			if errors.Is(scanErr, sql.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -540,7 +540,11 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 			return fmt.Errorf("%w：账号「%s」名下仍有 %d 张未释放或待核对的云端显卡，请先在显卡池释放或移除本地记录后再删除账号",
 				ErrConflict, deletedAlias, activeCloudCards)
 		}
-		if err := checkAccountReferences(ctx, tx, accountID); err != nil {
+		mode, err := core.ReadRuntimeMode(ctx, tx, s.settings.Mode)
+		if err != nil {
+			return err
+		}
+		if err := checkAccountReferences(ctx, tx, accountID, mode, role != "storage" && status == "active"); err != nil {
 			return err
 		}
 		if cliEnvironmentID.MatchString(profile) {
@@ -650,7 +654,7 @@ func stringPtrToNull(p *string) sql.NullString {
 	return sql.NullString{String: strings.TrimSpace(*p), Valid: true}
 }
 
-func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string) error {
+func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string, mode core.RuntimeMode, eligible bool) error {
 	var busy bool
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE storage_account_id=?
  UNION ALL SELECT 1 FROM pool_nodes n WHERE n.account_id=? AND (
@@ -662,18 +666,18 @@ func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string) error {
 	if busy {
 		return fmt.Errorf("%w：请先解除存储绑定或结束关联部署、训练任务", ErrConflict)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT account_ids_json FROM racer_tasks WHERE status IN ('pending','running','queued')`)
+	rows, err := tx.QueryContext(ctx, `SELECT account_ids_json,mode FROM racer_tasks WHERE status IN ('pending','running','queued')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
+		var raw, taskMode string
+		if err := rows.Scan(&raw, &taskMode); err != nil {
 			return err
 		}
 		var ids []string
-		if err := json.Unmarshal([]byte(raw), &ids); err != nil || len(ids) == 0 || slices.Contains(ids, id) {
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil || (len(ids) == 0 && eligible && taskMode == string(mode)) || slices.Contains(ids, id) {
 			return fmt.Errorf("%w：请先结束关联抢卡任务再删除账号", ErrConflict)
 		}
 	}

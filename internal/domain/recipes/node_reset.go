@@ -57,7 +57,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 	}
 	defer release()
 
-	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, cleanID)
+	ctx, unguard, err := s.guardTrainingReservation(ctx, cleanID)
 	if err != nil {
 		return NodeResetResponse{}, err
 	}
@@ -102,10 +102,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		if execErr != nil || code != 0 || !strings.Contains(stdout, runtimes.NodeResetDoneMarker) {
 			// 进程可能已被部分结束：部署记录仍按"已下线"回写，避免网关继续路由到已死端口。
 			if parsed.KilledProcesses > 0 {
-				s.bumpNodeEpoch(cleanID)
-			}
-			if parsed.KilledProcesses > 0 && len(deps) > 0 {
-				if writeErr := s.stopReplacedAfterFailedDeploy(ctx, deps); writeErr != nil {
+				if _, writeErr := s.settleGPUChange(ctx, cleanID, mode, deps); writeErr != nil {
 					return NodeResetResponse{}, errors.Join(fmt.Errorf("远端重置未完成（退出码 %d）", code), writeErr)
 				}
 			}
@@ -120,21 +117,21 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 	}
 
 	// 远端已确认重置。递增节点代际作废所有在途旧探针，并优先提交停服与密钥回收，不让后续遥测写入失败恢复失效路由。
-	s.bumpNodeEpoch(cleanID)
 	ctx, finish := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer finish()
-	if err := s.stopReplacedAfterFailedDeploy(ctx, deps); err != nil {
+	revision, err := s.settleGPUChange(ctx, cleanID, mode, deps)
+	if err != nil {
 		return NodeResetResponse{}, err
 	}
+	// 没有读数时清除重置前的残留占用，不标成实测零值；不猜测仍有进程的外部显存。
 	var resetUsed any = out.VRAMUsedGB
-	if mode == string(core.ModeSimulation) {
+	if out.VRAMUsedGB == nil && out.RemainingGPUProcess == 0 {
 		resetUsed = 0
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
-		res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = COALESCE(?,vram_used_gb), vram_used_observed = ?,
+		res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = COALESCE(?,vram_used_gb), vram_total_gb=COALESCE(?,vram_total_gb), vram_used_observed = ?,
                     gpu_util_percent=0,gpu_util_observed=FALSE,gpu_temperature_c=NULL,
-                    gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
-                    updated_at = ? WHERE id = ? AND mode = ?`, resetUsed, out.VRAMUsedGB != nil, core.UTCNowISO(), cleanID, mode)
+                    updated_at = ? WHERE id = ? AND mode = ? AND gpu_sample_revision=?`, resetUsed, out.VRAMTotalGB, out.VRAMUsedGB != nil, core.UTCNowISO(), cleanID, mode, revision)
 		if e != nil {
 			return e
 		}
@@ -143,7 +140,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 			return e
 		}
 		if n != 1 {
-			return ErrNotFound
+			return fmt.Errorf("%w: 节点状态或显卡读数已更新", ErrConflict)
 		}
 		return nil
 	})
@@ -187,11 +184,11 @@ func parseNodeResetOutput(stdout string) nodeResetParsed {
 		case strings.HasPrefix(line, "__NEXUS_RESET_GPU__:"):
 			parts := strings.Split(strings.TrimPrefix(line, "__NEXUS_RESET_GPU__:"), ",")
 			if len(parts) >= 2 {
-				if used, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err == nil {
+				if used, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err == nil && used >= 0 && used < 1<<40 {
 					v := float64(int(used/1024*10+0.5)) / 10
 					p.VRAMUsedGB = &v
 				}
-				if tot, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil {
+				if tot, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil && tot > 0 && tot < 1<<40 {
 					v := float64(int(tot/1024*10+0.5)) / 10
 					p.VRAMTotalGB = &v
 				}

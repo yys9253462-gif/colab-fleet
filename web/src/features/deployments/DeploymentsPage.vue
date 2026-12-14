@@ -313,22 +313,20 @@ const pagedDeployments = computed(() => {
 const mergedNodeItems = computed<MergedNodeStatus[]>(() =>
   onlineNodes.value.map((node) => {
     const depsOnNode = busyDepsByNode.value.get(node.mode + ":" + node.id) || [];
-    const live = depsOnNode.map((d) => liveMap[d.id]).find((item) => Boolean(item));
+    const readings = depsOnNode.map(d => liveMap[d.id]).filter(Boolean);
+    const reportedTotal = readings.find(item => item.vram_total_gb != null)?.vram_total_gb;
     // 严格跟随节点真实显存总量，杜绝演练态兜底把 24GB 刷成 96GB
     const totalGb =
       node.vram_total_gb > 0
         ? node.vram_total_gb
-        : live?.vram_total_gb !== undefined && live.vram_total_gb !== null
-        ? live.vram_total_gb
-        : 0;
-    const rawUsed =
-      live?.vram_used_gb !== undefined && live.vram_used_gb !== null ? live.vram_used_gb : node.vram_used_gb;
+        : reportedTotal ?? 0;
+    const rawUsed = readings.find(item => item.vram_used_gb != null)?.vram_used_gb ?? node.vram_used_gb;
     const usedGb = totalGb > 0 ? Math.min(rawUsed, totalGb) : rawUsed;
     return {
       node,
       usedGb,
       totalGb,
-      tempC: live?.gpu_temperature_c ?? node.gpu_temperature_c ?? null,
+      tempC: readings.find(item => item.gpu_temperature_c != null)?.gpu_temperature_c ?? node.gpu_temperature_c ?? null,
       busyModels: depsOnNode.map((d) => d.model_name || d.recipe_name),
       // 原面板的快照只供核对，不加入本面板的探活、置顶或部署操作。
       remote: !depsOnNode.length && isDiscoveredCloud(node) ? remoteNodeSummary(node, nowMs.value) : undefined
@@ -429,7 +427,7 @@ async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResul
         stage: "unknown", stage_label: errorStatus?.stage_label || "探活失败",
         hint: errorStatus?.hint || "", ready: false, latency_ms: 0
       } : {}),
-      vram_used_gb: undefined, vram_total_gb: undefined, vram_percent: undefined,
+      checked_at: "", vram_used_gb: undefined, vram_total_gb: undefined, vram_percent: undefined,
       gpu_util_percent: undefined, gpu_temperature_c: undefined, inference_speed: undefined
     };
   }

@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"strings"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 // utcTimelineKeySQL 对 UTC 文本生成可索引的排序键，原始 created_at 仍用于响应。
@@ -50,6 +52,14 @@ const utcTimelineIsCanonicalSQL = `(CASE WHEN length(created_at) >= 19
 const utcTimelineOrderSQL = "(" + utcTimelineKeySQL + ") DESC, id DESC"
 const utcTimelineWindowSQL = "(" + utcTimelineKeySQL + ") >= ? AND (" + utcTimelineKeySQL + ") < ?"
 
+// PostgreSQL 的本地化排序可能把 A 排在 a 之后。分页截取前缀和 Go 堆归并都按字节比较。
+func (s *Service) timelineOrderSQL() string {
+	if s.store.Dialect == db.DialectPostgres {
+		return "(" + utcTimelineKeySQL + `) COLLATE "C" DESC, id COLLATE "C" DESC`
+	}
+	return utcTimelineOrderSQL
+}
+
 // utcTimelineKeyForColumn 生成带表别名前缀（如 h.created_at）的统一 UTC 排序键表达式，避免关联子查询列歧义。
 func utcTimelineKeyForColumn(col string) string {
 	return strings.ReplaceAll(utcTimelineKeySQL, "created_at", col)
@@ -95,6 +105,21 @@ func parseLedgerTimelineUTC(raw string) (time.Time, bool) {
 
 func timelineSortKey(raw string) string {
 	if t, ok := parseLedgerTimelineUTC(raw); ok {
+		// time.Time 只能表示纳秒。先换算 UTC 整秒，再接回原始小数，保持与 SQL 索引完全同序。
+		clean := strings.TrimSpace(raw)
+		if len(clean) > 29 && (clean[19] == '.' || clean[19] == ',') {
+			end := 20
+			for end < len(clean) && clean[end] >= '0' && clean[end] <= '9' {
+				end++
+			}
+			if end > 29 {
+				key := t.UTC().Format("2006-01-02T15:04:05")
+				if digits := strings.TrimRight(clean[20:end], "0"); digits != "" {
+					key += "." + digits
+				}
+				return key
+			}
+		}
 		return formatUTCTimelineKey(t)
 	}
 	return raw

@@ -18,6 +18,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 var nativeFP8RepoRe = regexp.MustCompile(`(?i)(?:^|[^A-Z0-9])(?:FP8|NVFP4)(?:$|[^A-Z0-9])`)
@@ -196,7 +197,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 							stopped := slices.DeleteFunc(replacedDeps, func(dep activeNodeDeployment) bool {
 								return !cleanedPorts[dep.Port]
 							})
-							if writeErr := s.stopReplacedAfterFailedDeploy(ctx, stopped); writeErr != nil {
+							if _, writeErr := s.settleGPUChange(ctx, node.ID, mode, stopped); writeErr != nil {
 								return RecipeDeploymentOut{}, errors.Join(cleanErr, writeErr)
 							}
 						}
@@ -211,7 +212,10 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		if execErr != nil || exitCode != 0 {
 			logs = append(logs, fmt.Sprintf("[%s] 远端部署执行失败（退出码 %d）：%s %s", core.UTCNowISO(), exitCode, trimSnippet(stderr, 260), trimSnippet(stdout, 260)))
 			// 旧部署进程已在上面被清理，若不回写，库里仍是 running，网关会继续把流量路由到已死端口。
-			writeErr := s.stopReplacedAfterFailedDeploy(ctx, replacedDeps)
+			var writeErr error
+			if len(replacedDeps) > 0 || strings.Contains(stdout, runtimes.PortGuardDoneMarker) {
+				_, writeErr = s.settleGPUChange(ctx, node.ID, mode, replacedDeps)
+			}
 			return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %v", exitCode, execErr), writeErr)
 		}
 		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。
@@ -256,6 +260,9 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 				return err
 			}
 		}
+		if _, err := advanceGPURevision(ctx, tx, node.ID, mode); err != nil {
+			return err
+		}
 		if err := stopReplacedInTx(ctx, tx, replacedDeps); err != nil {
 			return err
 		}
@@ -288,7 +295,7 @@ INSERT INTO recipe_deployments (
 		if mode == string(core.ModeLive) {
 			s.bumpNodeEpoch(node.ID)
 			var extraErrs []error
-			if writeErr := s.stopReplacedAfterFailedDeploy(ctx, replacedDeps); writeErr != nil {
+			if _, writeErr := s.settleGPUChange(ctx, node.ID, mode, replacedDeps); writeErr != nil {
 				extraErrs = append(extraErrs, writeErr)
 			}
 			// 远端已受理新进程但后续本地写库事务失败：尽力清理目标端口回收远端孤儿进程（仅当该端口无其他活跃部署占用时执行）。
@@ -323,35 +330,6 @@ INSERT INTO recipe_deployments (
 	return s.getDeploymentOut(ctx, depID, publicOrigin, &rawKey)
 }
 
-// The lease covers both remote commands (at most 30s + 180s) and the recording transaction.
-// stopReplacedAfterFailedDeploy 仅回写替换失败前已确认清理的端口及其部署，停用对应的孤立专属密钥。
-// 使用脱离请求取消的短超时上下文，保证调用方超时后仍能完成回写。
-func (s *Service) stopReplacedAfterFailedDeploy(ctx context.Context, deps []activeNodeDeployment) error {
-	if len(deps) == 0 {
-		return nil
-	}
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	err := db.RunWithRetry(wctx, 5, func() error {
-		tx, txErr := s.store.SQL.BeginTx(wctx, nil)
-		if txErr != nil {
-			return txErr
-		}
-		defer func() { _ = tx.Rollback() }()
-		if err := stopReplacedInTx(wctx, tx, deps); err != nil {
-			return err
-		}
-		return tx.Commit()
-	})
-	if err != nil {
-		return fmt.Errorf("旧模型进程已清理，但部署状态回写失败，请核对在线模型：%w", err)
-	}
-	for _, d := range deps {
-		s.resetProbeFailure(d.ID)
-	}
-	return nil
-}
-
 // markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口，
 // 并停用其专属密钥；不确定时落为 starting 交由巡检探活裁决，密钥保留。
 func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID string, oldKilled bool, reason string) error {
@@ -367,13 +345,16 @@ func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID str
 			return err
 		}
 		defer tx.Rollback()
-		var oldLogs string
-		readErr := tx.QueryRowContext(wctx, `SELECT COALESCE(logs_json,'[]') FROM recipe_deployments WHERE id = ?`, depID).Scan(&oldLogs)
+		var oldLogs, nodeID, mode string
+		readErr := tx.QueryRowContext(wctx, `SELECT COALESCE(logs_json,'[]'),node_id,mode FROM recipe_deployments WHERE id = ?`, depID).Scan(&oldLogs, &nodeID, &mode)
 		if errors.Is(readErr, sql.ErrNoRows) {
 			return errDeploymentNoLongerActive
 		}
 		if readErr != nil {
 			return readErr
+		}
+		if _, err := advanceGPURevision(wctx, tx, nodeID, mode); err != nil {
+			return err
 		}
 		var lines []string
 		_ = json.Unmarshal([]byte(oldLogs), &lines)
@@ -481,7 +462,7 @@ func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployReq
 		if err == nil {
 			var guarded context.Context
 			var unguard func()
-			guarded, unguard, err = s.store.GuardTrainingReservation(locked, nodeID)
+			guarded, unguard, err = s.guardTrainingReservation(locked, nodeID)
 			if err == nil {
 				plan, err = s.selectTargetNodePlan(guarded, rec, params, &nodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, nil)
 				if err == nil {
@@ -497,4 +478,13 @@ func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployReq
 		skipped[nodeID] = true
 		lastErr = err
 	}
+}
+
+// 缺卡时部署、重配与重置对 Go 调用方都返回领域错误，自动选卡可换下一节点。
+func (s *Service) guardTrainingReservation(ctx context.Context, id string) (context.Context, func(), error) {
+	guarded, release, err := s.store.GuardTrainingReservation(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	return guarded, release, err
 }

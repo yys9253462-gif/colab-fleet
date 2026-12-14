@@ -76,7 +76,7 @@ func runProfileCLIFixture(args []string) int {
 		return 1
 	}
 	if mode, err := os.ReadFile(filepath.Join(dir, "fixture-recheck")); err == nil {
-		if string(mode) == "six" && args[2] == "new" {
+		if strings.HasPrefix(string(mode), "six") && args[2] == "new" {
 			return runSixWayRecheck(dir, path, args[4], args[6])
 		}
 		if rc, handled := runRecheckTestCommand(dir, string(mode), args[2]); handled {

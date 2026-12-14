@@ -106,17 +106,7 @@ func MountWS(r chi.Router, svc *Service, authSvc *auth.Service) {
 		verifySession := func(ctx context.Context) (bool, error) {
 			return authSvc.VerifySessionHash(ctx, sessionHash)
 		}
-		sessionCtx, cancel := context.WithCancel(req.Context())
-		reg := &terminalRegistration{cancel: cancel}
-		svc.terminals.Store(reg, sessionHash)
-		defer svc.terminals.Delete(reg)
-		defer cancel()
-		// 关闭鉴权成功至登记之间的吊销窗口。
-		if ok, err := verifySession(sessionCtx); err != nil || !ok {
-			_ = conn.Close(websocket.StatusPolicyViolation, "请重新登录")
-			return
-		}
-		serveTerminalLoop(sessionCtx, conn, svc, node, verifySession)
+		svc.serveRegisteredTerminal(req.Context(), conn, node, sessionHash, verifySession)
 	}
 	r.Get("/api/workbench/ws/{node_id}", handler)
 	r.Get("/api/workbench/{node_id}/terminal", handler)
@@ -265,6 +255,10 @@ func isExecutableWSFrame(cmd, frameType string) bool {
 }
 
 func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, verifySession func(context.Context) (bool, error)) {
+	serveTerminalSession(ctx, conn, svc, node, verifySession, nil)
+}
+
+func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, verifySession func(context.Context) (bool, error), revoked <-chan struct{}) {
 	if !svc.acquireBgTask() {
 		_ = conn.Close(websocket.StatusGoingAway, "服务正在优雅停机")
 		return
@@ -304,6 +298,10 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 		return conn.Write(writeCtx, websocket.MessageText, raw)
 	}
 
+	expired := func() {
+		_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效，终端已断开，请重新登录"})
+		_ = conn.Close(websocket.StatusPolicyViolation, "会话已失效")
+	}
 	cwd := "/content"
 	if strings.EqualFold(node.SourceType, "ssh") {
 		cwd = ""
@@ -350,6 +348,9 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			data, pending = pending[0], pending[1:]
 		} else {
 			select {
+			case <-revoked:
+				expired()
+				return
 			case data = <-incoming:
 			case <-idleSessionTicker.C:
 				if sessionChecker != nil && !sessionChecker.check(loopCtx) {
@@ -417,9 +418,15 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			return
 		}
 
+		select {
+		case <-revoked:
+			expired()
+			return
+		default:
+		}
 		// 处理纯 cd 目录切换并维护本终端会话的当前工作目录状态。
 		execCode := cmd
-		isPureCD := lang == "bash" && (cmd == "cd" || strings.HasPrefix(cmd, "cd ")) && !strings.ContainsAny(cmd, "\n;|&")
+		isPureCD := lang == "bash" && (cmd == "cd" || strings.HasPrefix(cmd, "cd ")) && !strings.ContainsAny(cmd, "\r\n;|&<>$()`")
 		if isPureCD {
 			cmd = trimCDComment(cmd)
 			if cwd != "" {
@@ -431,6 +438,8 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 		} else if lang == "bash" && cwd != "" {
 			// 非 cd 命令仍要求在记录目录内执行（不能悄悄换目录跑 rm 等命令），目录失效时给出明确提示。
 			execCode = fmt.Sprintf("cd %s"+cwdGuardSuffix+"%s", shellSingleQuote(cwd), cmd)
+		} else if lang == "python" && cwd != "" {
+			execCode = fmt.Sprintf("import os as _nexus_os\n_nexus_os.chdir(%q)\n%s", cwd, cmd)
 		}
 
 		var options struct {
@@ -488,6 +497,12 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 	executing:
 		for {
 			select {
+			case <-revoked:
+				stop()
+				ticker.Stop()
+				expired()
+				drainExec()
+				return
 			case <-loopCtx.Done():
 				drainExec()
 				return
@@ -541,6 +556,14 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 					pending = append(pending, msg)
 				}
 			case result := <-finished:
+				select {
+				case <-revoked:
+					stop()
+					ticker.Stop()
+					expired()
+					return
+				default:
+				}
 				rec, execErr = result.rec, result.err
 				wasCancelled := cancelled
 				stop()
@@ -655,14 +678,46 @@ func writeWSError(w http.ResponseWriter, statusCode int, message string) {
 	})
 }
 
-type terminalRegistration struct{ cancel context.CancelFunc }
+type terminalRegistration struct {
+	once    sync.Once
+	revoked chan struct{}
+}
 
 // DisconnectSessionTerminals 断开指定会话，或除保留会话之外的所有终端。
 func (s *Service) DisconnectSessionTerminals(hash string, others bool) {
 	s.terminals.Range(func(k, v any) bool {
 		if (v.(string) == hash) != others {
-			k.(*terminalRegistration).cancel()
+			reg := k.(*terminalRegistration)
+			reg.once.Do(func() { close(reg.revoked) })
 		}
 		return true
 	})
+}
+
+func (svc *Service) serveRegisteredTerminal(ctx context.Context, conn *websocket.Conn, node NodeTarget, sessionHash string, verifySession func(context.Context) (bool, error)) {
+	reg := &terminalRegistration{revoked: make(chan struct{})}
+	svc.terminals.Store(reg, sessionHash)
+	defer svc.terminals.Delete(reg)
+	// 读协程依赖连接上下文。吊销只发信号，先完成错误帧和关闭握手，再结束读协程。
+	check, cancel := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
+	ok, err := verifySession(check)
+	cancel()
+	select {
+	case <-reg.revoked:
+		ok, err = false, nil
+	default:
+	}
+	if !ok || err != nil {
+		code, message := websocket.StatusPolicyViolation, "管理员会话已失效，请重新登录"
+		if err != nil {
+			code, message = websocket.StatusTryAgainLater, "会话校验暂时不可用，请稍后重试"
+		}
+		data, _ := json.Marshal(wsServerFrame{Type: "error", NodeID: node.ID, Message: message, Timestamp: core.UTCNowISO()})
+		writeCtx, done := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
+		_ = conn.Write(writeCtx, websocket.MessageText, data)
+		done()
+		_ = conn.Close(code, message)
+		return
+	}
+	serveTerminalSession(ctx, conn, svc, node, verifySession, reg.revoked)
 }

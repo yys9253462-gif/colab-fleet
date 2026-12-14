@@ -13,6 +13,8 @@ export interface DeploymentDiagnosis {
     | "port_conflict"
     | "disk_full"
     | "dep_missing"
+    | "tool_parser"
+    | "chat_template"
     | "multimodal_arch_compat"
     | "cuda_arch"
     | "host_oom"
@@ -134,6 +136,32 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
     ],
     actionKind: "redeploy",
     actionLabel: "补装依赖重新部署"
+  },
+  {
+    code: "tool_parser",
+    pattern:
+      /(工具或思考解析器参数与当前推理引擎版本不兼容|invalid choice[^\n]*(?:tool-call-parser|reasoning-parser)|(?:tool-call-parser|reasoning-parser)[^\n]*invalid choice|(?:tool[_ -]?call[_ -]?parser|reasoning[_ -]?parser)[^\n]*(?:not registered|not found|unsupported|invalid)|unrecognized arguments:[^\n]*(?:--enable-auto-tool-choice|--tool-call-parser|--reasoning-parser|--jinja))/i,
+    title: "工具或思考解析器参数与当前引擎不兼容",
+    summary: "启动命令指定的工具调用解析器或思考解析器未被当前推理引擎版本识别，进程已退出。",
+    suggestions: [
+      "优先使用平台托管配方自动探测已注册解析器，或在自定义配方工作流中将 tool_call_parser 调整为当前引擎支持的解析器（如 hermes）。",
+      "若仅需纯文本对话，可在自定义工作流中设置 tool_call_parser 为 none 后重新部署。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "调整解析器并重部署"
+  },
+  {
+    code: "chat_template",
+    pattern:
+      /(聊天模板或\s*Jinja\s*工具调用配置异常|requires\s+--jinja|failed to parse chat template|error rendering chat template|chat template[^\n]*(?:does not support|not supported|invalid|syntax error))/i,
+    title: "聊天模板或 Jinja 工具调用配置异常",
+    summary: "推理引擎未能正常解析该模型的 Jinja 对话模板，或当前自定义命令未启用 --jinja。",
+    suggestions: [
+      "若使用了自定义 llama-server 启动命令，请确保包含 --jinja 参数；或清空自定义命令回退至平台托管脚本。",
+      "若为社区二次量化 GGUF 模型内嵌模板损坏，可在高级工作流配置中指定兼容的 chat_template 后重部署。"
+    ],
+    actionKind: "redeploy",
+    actionLabel: "核对模板并重部署"
   },
   {
     code: "multimodal_arch_compat",

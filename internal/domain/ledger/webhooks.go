@@ -71,9 +71,19 @@ func validateWebhookURL(raw string) error {
 // 避免将路径中间合法包含 "***" 的真实新回调地址误判为脱敏掩码。
 func isMaskedWebhookURL(raw string) bool {
 	clean := strings.TrimSpace(raw)
-	u, err := url.Parse(clean)
-	maskedUser := err == nil && u.User != nil && u.User.Username() == "***"
-	return maskedUser || clean == "***" || strings.HasSuffix(clean, "/***") || strings.HasSuffix(clean, "?***")
+	return clean == "***" || (hasWebhookPlaceholder(clean) && clean == MaskWebhookURL(clean))
+}
+
+func hasWebhookPlaceholder(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.User != nil && u.User.Username() == "***" || strings.HasSuffix(raw, "/***") || strings.HasSuffix(raw, "?***")
+}
+
+func checkWebhookPlaceholder(raw string) error {
+	if hasWebhookPlaceholder(raw) && !isMaskedWebhookURL(raw) {
+		return fmt.Errorf("%w：请重新填写完整的告警地址，不能直接修改脱敏地址", ErrInvalidLedgerInput)
+	}
+	return nil
 }
 
 func (s *Service) decodeStoredWebhooks(raw string) ([]storedWebhookItem, error) {
@@ -230,6 +240,9 @@ func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []st
 				return nil, fmt.Errorf("%w: 已启用的告警通道必须填写有效的回调地址", ErrInvalidLedgerInput)
 			}
 		} else {
+			if err := checkWebhookPlaceholder(rawURL); err != nil {
+				return nil, err
+			}
 			if isMaskedWebhookURL(rawURL) {
 				prev, found := byID[rec.ID]
 				// 旧客户端可能没有发送编号。只在名称唯一时兼容原有的切换开关等操作。
@@ -243,7 +256,7 @@ func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []st
 				if err != nil {
 					return nil, err
 				}
-				if full == "" || isMaskedWebhookURL(full) || (rawURL != "***" && MaskWebhookURL(rawURL) != MaskWebhookURL(full)) {
+				if full == "" || isMaskedWebhookURL(full) || (rawURL != "***" && rawURL != MaskWebhookURL(full)) {
 					return nil, fmt.Errorf("%w: 无法确认原告警地址，请刷新列表或重新填写完整地址", ErrInvalidLedgerInput)
 				}
 				rec.ID = prev.ID
@@ -376,6 +389,9 @@ func (s *Service) TestWebhook(ctx context.Context, req WebhookTestRequest, actor
 	name := strings.TrimSpace(req.Name)
 	reqID := strings.TrimSpace(req.ID)
 
+	if err := checkWebhookPlaceholder(targetURL); err != nil {
+		return WebhookTestResult{}, err
+	}
 	if targetURL == "" || isMaskedWebhookURL(targetURL) {
 		if reqID == "" && name == "" {
 			return WebhookTestResult{}, fmt.Errorf("%w: 请提供待测试的告警通道编号或完整回调地址", ErrInvalidLedgerInput)
@@ -410,6 +426,9 @@ func (s *Service) TestWebhook(ctx context.Context, req WebhookTestRequest, actor
 		decURL, err := s.storedWebhookAddress(*matched)
 		if err != nil {
 			return WebhookTestResult{}, err
+		}
+		if targetURL != "" && targetURL != "***" && targetURL != MaskWebhookURL(decURL) {
+			return WebhookTestResult{}, fmt.Errorf("%w：脱敏地址与已保存通道不匹配，请重填完整地址", ErrInvalidLedgerInput)
 		}
 		targetURL = strings.TrimSpace(decURL)
 		if channel == "" {

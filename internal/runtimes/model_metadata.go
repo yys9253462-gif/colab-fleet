@@ -39,3 +39,13 @@ func RenderLaunchPortGuard(port int, modelID string, started time.Time) (string,
 	publisher := strings.NewReplacer("{{PORT}}", strconv.Itoa(port), "{{MODEL_JSON}}", string(raw)).Replace(mustReadAsset("model_metadata.sh"))
 	return cleanup + publisher + "\n", nil
 }
+
+// RenderPortGuardAfterPrelude 仅拼接在已加载 run_dir.sh 的启动器中。
+// 保留端口清理前的逐级目录复核，省去重复定义和重新注入 HOME 初始化。
+func RenderPortGuardAfterPrelude(port int, modelID string, started time.Time) (string, error) {
+	guard, err := RenderLaunchPortGuard(port, modelID, started)
+	if err != nil {
+		return "", err
+	}
+	return strings.Replace(guard, mustReadAsset("run_path.sh"), "", 1), nil
+}

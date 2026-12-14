@@ -34,6 +34,24 @@ func CLIAssignments(sessions []CLIListedSession) []ListedAssignment {
 	return assignments
 }
 
+var (
+	ErrCLILoginRequired = fmt.Errorf("%w：需要完成命令行登录", ErrAuth)
+	ErrCLIProfileBusy   = errors.New("命令行环境正在使用")
+)
+
+// TryWhoAmI 只供人工验证，锁忙立即返回，整个进程执行期间持有同一把锁。
+func (p *CLIProfile) TryWhoAmI(ctx context.Context) (CLIIdentity, error) {
+	lease, ok, err := TryCLIEnvironmentLease(filepath.Join(p.home, ".nexus-operation.lock"))
+	if err != nil {
+		return CLIIdentity{}, err
+	}
+	if !ok {
+		return CLIIdentity{}, ErrCLIProfileBusy
+	}
+	defer lease.Close()
+	return p.whoAmI(ctx)
+}
+
 func (p *CLIProfile) WhoAmI(ctx context.Context) (CLIIdentity, error) {
 	unlock, err := p.lock(ctx)
 	if err != nil {

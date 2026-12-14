@@ -652,36 +652,22 @@ func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID strin
 		if ln.ep != "" && !remoteEndpoints[ln.ep] {
 			var result sql.Result
 			var execErr error
+			stamp := ""
+			args := []any{nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision}
 			if hasStoppedAt {
-				result, execErr = tx.ExecContext(
-					ctx,
-					`UPDATE pool_nodes
-					 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
-					     gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
- vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
-					     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
-					     verified_stopped = 1, keep_alive_enabled=0,
-					     stopped_at = CASE WHEN COALESCE(stopped_at,'')='' THEN ? ELSE stopped_at END,
-					     updated_at = ?
-					 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'
-					 AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
-					 AND updated_at=? AND colab_presence_revision=?`,
-					nowISO, nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision,
-				)
-			} else {
-				result, execErr = tx.ExecContext(
-					ctx,
-					`UPDATE pool_nodes
-					 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
-					     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
-					     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
-					     verified_stopped = 1, keep_alive_enabled=0, updated_at = ?
-					 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'
-					 AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
-					 AND updated_at=? AND colab_presence_revision=?`,
-					nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision,
-				)
+				stamp = "stopped_at = CASE WHEN COALESCE(stopped_at,'')='' THEN ? ELSE stopped_at END,"
+				args = append([]any{nowISO}, args...)
 			}
+			result, execErr = tx.ExecContext(ctx, `UPDATE pool_nodes
+                     SET status='stopped',lock_holder=NULL,locked_at=NULL,
+                         gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
+                         vram_used_gb=0,gpu_util_percent=0,gpu_temperature_c=NULL,
+                         vram_used_observed=FALSE,gpu_util_observed=FALSE,
+                         proxy_token_encrypted='',jupyter_kernel_id=NULL,
+                         verified_stopped=1,keep_alive_enabled=0,`+stamp+`updated_at=?
+                     WHERE id=? AND account_id=? AND TRIM(colab_endpoint)=? AND mode='live' AND source_type='colab'
+                     AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
+                     AND updated_at=? AND colab_presence_revision=?`, args...)
 			if execErr != nil {
 				return execErr
 			}

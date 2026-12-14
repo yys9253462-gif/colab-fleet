@@ -209,7 +209,7 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 		return nil, fmt.Errorf("建立官方命令行输入管道失败: %w", err)
 	}
 	session := &CLILoginSession{
-		cmd:      cmd,
+		cmd:      cmd.Cmd,
 		cancel:   cancel,
 		stdin:    stdinPipe,
 		unlock:   unlock,

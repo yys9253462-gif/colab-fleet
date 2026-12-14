@@ -259,3 +259,37 @@ func TestR34VerifiedIdleContinuesOtherRegions(t *testing.T) {
 		t.Fatalf("韩国 %d 次，其他出口第二轮 %d 次，核对 %d 条，无库存 %d 条", kr.Load(), second.Load(), checked, noStock)
 	}
 }
+
+func TestR35KeepWinnerAndUnknownRuntimeWarning(t *testing.T) {
+	regions, req := cliRegionFixture()
+	req.AccountIDs = []string{"acc-r1"}
+	req.GPUPriority = []string{"T4-16GB"}
+	req.MaxAttempts = 3
+	var invalid atomic.Bool
+	alloc := &scriptedAllocator{fn: func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
+		if r.Shutdown == nil || r.Shutdown.Err() != nil || r.AttemptIndex > 1 {
+			invalid.Store(true)
+		}
+		if r.RegionCode != "KR" {
+			return nil, colab.ErrNoCapacity
+		}
+		card := cliReceipt(r, "confirmed-ep")
+		card.CleanupWarning = "云端新增无法归属的实例，请核对账号"
+		return card, nil
+	}}
+	env := newRacerTestEnv(t, alloc, regions)
+	registerTestCLIAccount(t, env, "acc-r1")
+	task, err := env.svc.StartTask(t.Context(), req, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	warnings := 0
+	for _, entry := range task.Logs {
+		if entry.Type == "release_unconfirmed" && entry.AccountID == "acc-r1" && entry.NodeID == "" {
+			warnings++
+		}
+	}
+	if invalid.Load() || task.Status != "succeeded" || warnings != 1 || len(alloc.released) != 0 {
+		t.Fatalf("首胜和额外告警应共存且不得误释放，状态=%s，告警=%d，释放=%d，停机上下文或轮次异常=%v", task.Status, warnings, len(alloc.released), invalid.Load())
+	}
+}

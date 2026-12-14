@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 	"io"
 	"net"
 	"net/netip"
@@ -539,20 +540,10 @@ const sshUnsafeMetaChars = " \t\r\n\x00;|&$`'\"()<>\\*?{}#!"
 
 var (
 	sshBlockedExactHosts = map[string]struct{}{
-		"localhost":                {},
-		"localhost.localdomain":    {},
-		"ip6-localhost":            {},
-		"ip6-loopback":             {},
-		"metadata":                 {},
-		"metadata.google.internal": {},
-		"metadata.goog":            {}, "metadata.aliyuncs.com": {}, "metadata.aliyun.com": {}, "192.0.0.192": {}, "metadata.nic.internal": {}, "metadata.packet.net": {}, "instance-data.ec2.internal": {},
-		"instance-data":           {},
-		"metadata.azure.internal": {},
-		"metadata.tencentyun.com": {},
-		"fd00:ec2::254":           {},
-		"169.254.169.254":         {},
-		"169.254.170.2":           {},
-		"100.100.100.200":         {},
+		"localhost":             {},
+		"localhost.localdomain": {},
+		"ip6-localhost":         {},
+		"ip6-loopback":          {},
 	}
 	sshBlockedIPPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
@@ -610,7 +601,7 @@ func ValidateSSHHostStatic(host string, allowLoopbackForTest bool) error {
 			return errors.New("安全拦截：禁止将自有 SSH 主机指向本机回环地址")
 		}
 	}
-	if _, blocked := sshBlockedExactHosts[clean]; blocked {
+	if _, blocked := sshBlockedExactHosts[clean]; blocked || proxycore.IsCloudMetadataHost(clean) {
 		if !(allowLoopbackForTest && (clean == "localhost" || clean == "ip6-localhost" || clean == "ip6-loopback")) {
 			return errors.New("安全拦截：禁止将自有 SSH 主机指向云元数据或本机保留地址")
 		}

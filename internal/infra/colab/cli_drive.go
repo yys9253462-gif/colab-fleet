@@ -63,6 +63,11 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 	}
 	ctx, cancel := context.WithTimeout(owner, 15*time.Minute)
 	cmd := p.command(ctx, "drivemount", "-s", session, mountPath)
+	if cmd.Err != nil {
+		cancel()
+		cmd.closeBridge()
+		return nil, cmd.Err
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
@@ -71,6 +76,7 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 	out := &syncBuffer{}
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
 		cancel()
 		return nil, err
 	}
