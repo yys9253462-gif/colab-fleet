@@ -148,6 +148,11 @@ export function resolveDeployMilestoneIndex(
 
   const tail = Array.isArray(logs) ? logs.slice(-80).join("\n") : "";
 
+  // 前置检查可能在下载分词器时终止，不能把之前的下载输出当成权重加载阶段。
+  if (/\[分词器(?:预检|检查)失败\]|\[部署诊断\] 分词器初始化失败|instantiate the backend tokenizer|sentencepiece or tiktoken installed to convert/i.test(tail)) {
+    return 1;
+  }
+
   // 第 4 步：进程服务端口已监听就绪
   if (/(application startup complete|uvicorn running on|starting vllm api server on|listening on http)/i.test(tail)) {
     return 3;

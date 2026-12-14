@@ -1,8 +1,62 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { classifyLogLineTone, diagnoseDeploymentLogs } from "../src/features/recipes/deployDiagnostics.ts";
+import { resolveDeployMilestoneIndex } from "../src/features/recipes/deployProgress.ts";
 
 const packages = ["- torch==2.11.0+cu130", "+ torch==2.11.0+cu132", "+ z3-solver==4.15.4.0"];
+const tokenizerRoot = "Value error, Couldn't instantiate the backend tokenizer from one of:";
+const conversionHint = "You need to have sentencepiece or tiktoken installed to convert a slow tokenizer to a fast one.";
+const validationWrapper = "pydantic_core._pydantic_core.ValidationError: 1 validation error for VllmConfig";
+
+test("分词器初始化失败优先显示内层原因，不能把通用转换提示误报为缺包", () => {
+  const lines = [
+    "[自检通过] 当前 vLLM 已原生支持架构：Qwen4MoeForConditionalGeneration",
+    validationWrapper, tokenizerRoot,
+    "(1) a tokenizers library serialization file,",
+    "(2) a slow tokenizer instance to convert or",
+    "(3) an equivalent slow tokenizer class to instantiate and convert.",
+    conversionHint + " [type=value_error, input_value=private_detail]",
+    "RuntimeError: Engine core initialization failed"
+  ];
+  const d = diagnoseDeploymentLogs(lines, "failed");
+  assert.equal(d.code, "tokenizer");
+  assert.match(d.title, /分词器/);
+  assert.match(d.matchedLine, /instantiate the backend tokenizer/);
+  assert.doesNotMatch(d.matchedLine, /private_detail|ValidationError/);
+  assert.doesNotMatch(d.summary, /缺少.*tiktoken|未安装.*sentencepiece|显存不足/i);
+  assert.equal(classifyLogLineTone(tokenizerRoot), "text-rose-300");
+  assert.equal(diagnoseDeploymentLogs([validationWrapper], "failed").code, "generic_fail");
+  assert.equal(diagnoseDeploymentLogs([validationWrapper, "CUDA out of memory"], "failed").code, "oom");
+});
+
+test("分词器失败支持历史摘要、截断日志和新版启动前置检查", () => {
+  for (const line of [
+    "[部署诊断] 分词器初始化失败。请检查分词器文件及依赖。",
+    "[分词器检查失败] private_detail",
+    "[分词器预检失败] private_detail",
+    tokenizerRoot + " private_detail", conversionHint + " private_detail"
+  ]) {
+    const d = diagnoseDeploymentLogs([line], "failed");
+    assert.equal(d.code, "tokenizer", line);
+    assert.doesNotMatch(d.matchedLine, /private_detail/);
+    assert.equal(resolveDeployMilestoneIndex("failed", false, [line]), 1, line);
+  }
+  for (const line of ["[分词器检查通过] 正常", "Collecting tiktoken", "Successfully installed sentencepiece", "INFO Loading tokenizer.json"]) {
+    assert.equal(diagnoseDeploymentLogs([line], "starting"), null);
+  }
+  assert.equal(resolveDeployMilestoneIndex("failed", false, ["Downloading tokenizer.json", "[分词器预检失败] 兼容分词器加载失败"]), 1);
+});
+
+test("前置检查区分兼容分词器下载、校验和加载，不展示额外日志内容", () => {
+  for (const [reason, stage] of [["无法下载兼容分词器", "下载"], ["兼容分词器文件校验失败", "校验"], ["兼容分词器加载失败", "加载"]]) {
+    for (const line of ["[分词器预检失败] " + reason + " private_detail", "[部署诊断] 分词器初始化失败。" + reason + "。"]) {
+      const d = diagnoseDeploymentLogs([validationWrapper, line], "failed");
+      assert.equal(d.code, "tokenizer");
+      assert.ok(d.title.includes(stage), d.title);
+      assert.doesNotMatch(JSON.stringify(d), /private_detail|trust_remote_code/);
+    }
+  }
+});
 
 test("进程退出但只有安装清单时不展示命中日志", () => {
   const diagnosis = diagnoseDeploymentLogs(packages, "failed");

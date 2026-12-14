@@ -33,7 +33,21 @@ fi
 echo "__NEXUS_LOG_START__"
 if [ -n "$LOG_FILE" ] && [ -r "$LOG_FILE" ] && [ ! -L "$LOG_FILE" ]; then
   if [ "$PROC_ALIVE" = "0" ] && [ "$HTTP_CODE" != "200" ]; then
-    ERR_HITS=$(grep -E "(OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|FAILED)" "$LOG_FILE" 2>/dev/null | grep -v "Engine core initialization failed" | tail -n 10 || true)
+    # vLLM 的分词器原因位于多行异常中间。保留一条内层原因，避免被后续各进程的退出报错挤出十行窗口。
+    ERR_HITS=$(awk '
+      /instantiate the backend tokenizer|分词器(预检|检查)失败/ { root = $0; next }
+      /sentencepiece or tiktoken installed to convert/ { hint = $0; next }
+      /Engine core initialization failed/ { next }
+      /OOMKilled|ReadTimeoutError|No matching distribution found|RuntimeError|ValueError|OutOfMemoryError|CUDA error|cudaError|AssertionError|ImportError|ModuleNotFoundError|GatedRepo|401 Client Error|403 Client Error|No space left|Address already in use|Errno 98|显卡不兼容|磁盘空间不足拦截|FAILED/ {
+        lines[n % 10] = $0; n++
+      }
+      END {
+        if (!root) root = hint
+        limit = root ? 9 : 10
+        for (i = (n > limit ? n - limit : 0); i < n; i++) print lines[i % 10]
+        if (root) print root
+      }
+    ' "$LOG_FILE" 2>/dev/null || true)
     if [ -n "$ERR_HITS" ]; then
       printf '%s\n' "$ERR_HITS"
       echo "--- 日志末尾 ---"

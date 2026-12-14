@@ -9,11 +9,12 @@ const failurePrefix = "[部署诊断] "
 
 // 日志来自远端。只归档固定文案及已识别的数值，不持久化命令、地址、环境变量和异常原文。
 var (
-	kvCapacityError = regexp.MustCompile(`(?i)GiB\s+(?:of\s+)?KV cache is needed|larger than the maximum number of tokens that can be stored in KV cache|no available memory for the cache blocks|not enough KV cache memory`)
-	kvRequest       = regexp.MustCompile(`(?i)max(?:imum)? (?:seq|model) len(?:gth)?\s*\(([0-9]{1,9})\)`)
-	kvRequired      = regexp.MustCompile(`(?i)\b([0-9]{1,5}(?:\.[0-9]{1,6})?)\s*GiB\s+(?:of\s+)?KV cache is needed`)
-	kvAvailable     = regexp.MustCompile(`(?i)available KV cache memory\s*\(([0-9]{1,5}(?:\.[0-9]{1,6})?)\s*GiB\)`)
-	kvUpperBound    = regexp.MustCompile(`(?i)(?:estimated maximum model length is\s+|maximum number of tokens that can be stored in KV cache\s*\()([0-9]{1,9})\b`)
+	kvCapacityError  = regexp.MustCompile(`(?i)GiB\s+(?:of\s+)?KV cache is needed|larger than the maximum number of tokens that can be stored in KV cache|no available memory for the cache blocks|not enough KV cache memory`)
+	kvRequest        = regexp.MustCompile(`(?i)max(?:imum)? (?:seq|model) len(?:gth)?\s*\(([0-9]{1,9})\)`)
+	kvRequired       = regexp.MustCompile(`(?i)\b([0-9]{1,5}(?:\.[0-9]{1,6})?)\s*GiB\s+(?:of\s+)?KV cache is needed`)
+	kvAvailable      = regexp.MustCompile(`(?i)available KV cache memory\s*\(([0-9]{1,5}(?:\.[0-9]{1,6})?)\s*GiB\)`)
+	kvUpperBound     = regexp.MustCompile(`(?i)(?:estimated maximum model length is\s+|maximum number of tokens that can be stored in KV cache\s*\()([0-9]{1,9})\b`)
+	tokenizerFailure = regexp.MustCompile(`(?i)\[分词器(?:预检|检查)失败\]|(?:couldn['’]t|could not|cannot) instantiate the backend tokenizer|you need to have sentencepiece or tiktoken installed to convert`)
 )
 
 func kvFailureSummary(line string) string {
@@ -66,6 +67,18 @@ func deploymentFailureReason(p LiveProbeParsed) string {
 		}
 		if kvCapacityError.MatchString(line) {
 			return kvFailureSummary(line)
+		}
+		if matched := tokenizerFailure.FindString(line); matched != "" {
+			// 只归档启动器明确给出的故障阶段，不保留 Pydantic 输入参数或远端地址。
+			const summary = "分词器初始化失败。"
+			if strings.HasPrefix(matched, "[分词器") {
+				for _, reason := range []string{"无法下载兼容分词器", "兼容分词器文件校验失败", "兼容分词器加载失败"} {
+					if strings.Contains(line, reason) {
+						return summary + reason + "。"
+					}
+				}
+			}
+			return summary + "请核对分词器文件、格式和依赖版本。"
 		}
 		for _, rule := range probeFailureRules {
 			if rule.pattern.MatchString(line) {

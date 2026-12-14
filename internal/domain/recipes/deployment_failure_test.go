@@ -1,16 +1,84 @@
 package recipes
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
 const kvFailureLine = "ValueError: To serve at least one request with the model's max seq len (1048576), (23.97 GiB KV cache is needed, which is larger than the available KV cache memory (20.91 GiB). Based on the available memory, the estimated maximum model length is 887808."
 
 func exitedProbe(logs string) string {
 	return "__NEXUS_HTTP__:000\n__NEXUS_ALIVE__:0\n__NEXUS_LOG_START__\n" + logs + "\n__NEXUS_LOG_END__"
+}
+
+const tokenizerCause = "Value error, Couldn't instantiate the backend tokenizer from one of:"
+
+func TestTokenizerFailureSummary(t *testing.T) {
+	const outer = "pydantic_core._pydantic_core.ValidationError: 1 validation error for VllmConfig"
+	for _, line := range []string{tokenizerCause, "You need to have sentencepiece or tiktoken installed to convert a slow tokenizer to a fast one.", "[分词器检查失败]", "[分词器预检失败]"} {
+		p := ParseLiveProbeOutput(exitedProbe(outer + "\n" + line + " private_detail\nRuntimeError: Engine core initialization failed"))
+		got := deploymentFailureReason(p)
+		if !strings.HasPrefix(got, "分词器初始化失败") || strings.Contains(got, "private_detail") || strings.Contains(got, "未安装") {
+			t.Errorf("仅应归档分词器失败事实，得到 %q", got)
+		}
+	}
+	for _, line := range []string{outer, "Collecting tiktoken", "[分词器检查通过] 已可用"} {
+		if strings.Contains(deploymentFailureReason(ParseLiveProbeOutput(exitedProbe(line))), "分词器") {
+			t.Errorf("不能仅凭这一行判定分词器失败：%s", line)
+		}
+	}
+	for _, reason := range []string{"无法下载兼容分词器", "兼容分词器文件校验失败", "兼容分词器加载失败"} {
+		p := ParseLiveProbeOutput(exitedProbe("[分词器预检失败] " + reason + " private_detail"))
+		if got := deploymentFailureReason(p); got != "分词器初始化失败。"+reason+"。" {
+			t.Errorf("失败记录应保存分词器预检阶段，得到 %q", got)
+		}
+	}
+}
+
+func TestTokenizerProbeRetainsCauseOutsideTail(t *testing.T) {
+	bash := "bash"
+	if runtime.GOOS == "windows" {
+		bash = filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe")
+	}
+	if _, err := exec.LookPath(bash); err != nil {
+		t.Skip("本机没有可用的 Bash 解释器")
+	}
+	probe, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{Port: 8000, HealthPath: "/v1/models"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 只运行渲染后的日志提取片段，使用测试目录中的合成日志，不访问网络或设备。
+	_, section, ok := strings.Cut(probe, "echo \"__NEXUS_LOG_START__\"")
+	section, _, end := strings.Cut(section, "echo \"__NEXUS_LOG_END__\"")
+	if !ok || !end {
+		t.Fatal("缺少探针日志边界")
+	}
+	dir := t.TempDir()
+	for _, cause := range []string{tokenizerCause, "[分词器预检失败] 模拟故障"} {
+		raw := "ValidationError: 1 validation error for VllmConfig\n" + cause + "\n" +
+			strings.Repeat("RuntimeError: worker exited\n", 12) + strings.Repeat("cleanup\n", 45)
+		if err := os.WriteFile(filepath.Join(dir, "probe.log"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(bash, "--noprofile", "--norc", "-s")
+		cmd.Dir = dir
+		cmd.Stdin = strings.NewReader("LOG_FILE=probe.log\nPROC_ALIVE=0\nHTTP_CODE=000\n" + section)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		logs := ParseLiveProbeOutput(exitedProbe(string(out))).Logs
+		if len(logs) > 20 || !strings.Contains(strings.Join(logs, "\n"), cause) {
+			t.Errorf("探针窗口丢失了 %q", cause)
+		}
+	}
 }
 
 func TestFailureProbeKeepsRootCauseBeforeTail(t *testing.T) {

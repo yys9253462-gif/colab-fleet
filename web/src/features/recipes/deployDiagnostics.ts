@@ -5,6 +5,7 @@ export type DiagnosisActionKind = "redeploy" | "workbench" | "settings" | "none"
 export interface DeploymentDiagnosis {
   code:
     | "kv_capacity"
+    | "tokenizer"
     | "model_mismatch"
     | "oom"
     | "hf_auth"
@@ -174,10 +175,47 @@ const DIAGNOSIS_RULES: readonly DiagnosisRule[] = [
 const PACKAGE_CHANGE = /^\s*[+~-]\s+[\w.-]+(?:==\S+|\s+@\s+\S+)/;
 const PYTHON_STACK_FRAME = /\bFile "[^"]+", line \d+(?:, in .*)?\s*$/;
 const NON_BLOCKING_PREFLIGHT = /\[自检警告\].*不阻塞启动|\[自检提示\].*按默认启动/;
+const TOKENIZER_PREFLIGHT = /\[分词器(?:预检|检查)失败\]|^\[部署诊断\] 分词器初始化失败/;
+const TOKENIZER_ROOT = /(?:couldn['’]t|could not|cannot) instantiate the backend tokenizer/i;
+const TOKENIZER_CONVERSION = /you need to have sentencepiece or tiktoken installed to convert/i;
 
 function isErrorMessage(line: string): boolean {
-  return /(?:^|\s|\[)(?:ERROR|FATAL)(?:\s|[:\]]|$)/.test(line) ||
+  return TOKENIZER_PREFLIGHT.test(line) || TOKENIZER_ROOT.test(line) ||
+    /(?:^|\s|\[)(?:ERROR|FATAL)(?:\s|[:\]]|$)/.test(line) ||
     /\b(?:[\w.]+(?:Error|Exception)\s*:|traceback\s*\(|(?:error|fatal|exception)\s*[:\]]|failed\s+to\b|(?:startup|install(?:ation)?|command|worker|process)\s+failed\b)/i.test(line);
+}
+
+// vLLM 可能只给出转换库提示。仅在预检明确报告时区分下载、校验和加载失败。
+function tokenizerDiagnosis(lines: readonly string[]): DeploymentDiagnosis | null {
+  const last = [...lines].reverse();
+  const preflight = last.find(line => TOKENIZER_PREFLIGHT.test(line));
+  const cause = last.find(line => TOKENIZER_ROOT.test(line))?.match(TOKENIZER_ROOT)?.[0];
+  if (!preflight && !cause && !last.some(line => TOKENIZER_CONVERSION.test(line))) return null;
+
+  const result: DeploymentDiagnosis = {
+    code: "tokenizer",
+    title: "分词器初始化失败",
+    summary: "引擎无法加载当前模型的分词器。仅凭转换提示无法确定是否缺少依赖。",
+    suggestions: ["核对模型仓库的分词器文件、格式和依赖版本，再使用最新配方重新部署。"],
+    // 不展示同一行中可能包含的命令、仓库地址或异常参数。
+    matchedLine: cause || "",
+    actionKind: "redeploy",
+    actionLabel: "核对配方并重新部署"
+  };
+  if (preflight?.includes("无法下载兼容分词器")) {
+    result.title = "兼容分词器下载失败";
+    result.summary = "节点未能从模型仓库下载兼容分词器。";
+    result.suggestions = ["检查节点到模型仓库的网络连接和读取权限，再重新部署。"];
+  } else if (preflight?.includes("兼容分词器文件校验失败")) {
+    result.title = "兼容分词器文件校验失败";
+    result.summary = "获取的分词器文件未通过校验，已停止启动。";
+    result.suggestions = ["核对模型仓库和镜像来源，使用配方指定的文件重新部署。"];
+  } else if (preflight?.includes("兼容分词器加载失败")) {
+    result.title = "兼容分词器加载失败";
+    result.summary = "当前推理环境无法加载兼容分词器文件。";
+    result.suggestions = ["核对节点上的 vLLM、Transformers 和 tokenizers 版本是否匹配。"];
+  }
+  return result;
 }
 
 type ContextPresets = readonly { value: number; label: string }[];
@@ -233,6 +271,8 @@ export function diagnoseDeploymentLogs(
     const capacity = kvCapacityDiagnosis(safeLines[i], presets);
     if (capacity) return capacity;
   }
+  const tokenizer = tokenizerDiagnosis(safeLines);
+  if (tokenizer) return tokenizer;
   for (const rule of DIAGNOSIS_RULES) {
     for (let i = safeLines.length - 1; i >= 0; i -= 1) {
       const line = String(safeLines[i] || "").trim();

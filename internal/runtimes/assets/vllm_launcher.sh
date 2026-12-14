@@ -53,7 +53,6 @@ NEXUS_VLLM_DTYPE="bfloat16"
 NEXUS_VLLM_MM_ATTN_ARGS=""
 NEXUS_VLLM_ATTN_ARGS=""
 NEXUS_VLLM_PARSER_ARGS=""
-
 __nexus_print_vllm_versions() {
   python3 -c 'import importlib.metadata as m, sys
 def _v(p):
@@ -283,7 +282,7 @@ __NEXUS_VLLM_PREFLIGHT__
       __nexus_print_vllm_versions "升级后"
     fi
     if ! python3 -c "import tiktoken" >/dev/null 2>&1; then
-      echo "[依赖补齐] 检测到缺少 tiktoken（千问四代分词器必需），正在自动补装..."
+      echo "[依赖补齐] 检测到缺少 tiktoken（部分原生分词器需要），正在自动补装..."
       __nexus_run_uv_pip tiktoken || python3 -m pip install -q tiktoken || true
     fi
     NEXUS_RECHECK_RC=0
@@ -342,6 +341,8 @@ __NEXUS_MAX_LEN_CLAMP__
   fi
 fi
 
+NEXUS_VLLM_TOKENIZER_ARGS=()
+{{TOKENIZER_SETUP}}
 # 阶段 C：旧架构显卡（sm < 8.0，如 T4）自动切换 float16 并拦截不支持的 FP8
 NEXUS_GPU_SM_RC=0
 python3 - <<'__NEXUS_GPU_CAP_CHECK__' || NEXUS_GPU_SM_RC=$?
@@ -479,6 +480,7 @@ esac
 echo "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_ALL ))s，正在启动 vLLM 服务..."
 exec python3 -m vllm.entrypoints.openai.api_server \
   --model "$NEXUS_CHECK_MODEL_ID" \
+  "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" \
   --host 127.0.0.1 \
   --port "$NEXUS_VLLM_PORT" \
   --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" \

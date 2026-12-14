@@ -276,12 +276,19 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		bnbFlag = "1"
 	}
 
+	// 仅适配这一个已核对过词表的仓库；不能把它的词表套用到同名社区模型。
+	tokenizerSetup := ""
+	if strings.EqualFold(modelID, Qwen4NativeKVModel) {
+		tokenizerSetup = mustReadAsset("qwen4_tokenizer.sh")
+	}
+
 	r := strings.NewReplacer(
 		"{{MODEL_ID}}", modelID,
 		"{{PORT}}", strconv.Itoa(port),
 		"{{MAX_MODEL_LEN}}", strconv.Itoa(maxLen),
 		"{{SELECTED_QUANT}}", normQuant,
 		"{{QUANT_FLAGS}}", quantFlags,
+		"{{TOKENIZER_SETUP}}", tokenizerSetup,
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
 		"{{REQUIRE_BNB}}", bnbFlag,
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
