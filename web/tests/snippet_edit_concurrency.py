@@ -28,17 +28,35 @@ class SnippetEditConcurrencyTest(unittest.TestCase):
                     library.get_by_title("编辑书签", exact=True).click()
                     dialog = page.get_by_role("dialog", name="编辑命令书签")
                     dialog.get_by_placeholder("简述命令用途，便于后续检索").fill("已保存至旧书签")
-                    held = []
+                    held, refresh = [], []
+                    list_url = origin + "/api/workbench/snippets"
                     page.route("**" + path, lambda route: held.append(route))
+                    page.route(list_url, lambda route: refresh.append(route))
                     with page.expect_request(lambda r: r.url.endswith(path) and r.method == "PATCH"):
                         dialog.get_by_role("button", name="保存书签").click()
-                    dialog.get_by_role("button", name="取消", exact=True).click()
+                    # 保存期间不能关闭或重复提交，响应后的列表刷新仍可能迟于下一份草稿。
+                    expect(dialog.get_by_role("button", name="取消", exact=True)).to_be_disabled()
+                    expect(dialog.get_by_role("button", name="保存中...", exact=True)).to_be_disabled()
+                    page.keyboard.press("Escape")
+                    expect(dialog).to_be_visible()
+                    self.assertEqual(len(held), 1)
+                    self.assertEqual(held[0].request.post_data_json, {"description": "已保存至旧书签"})
+                    with page.expect_request(list_url), page.expect_response(
+                            lambda r: r.url.endswith(path) and r.request.method == "PATCH") as response:
+                        held[0].continue_()
+                    self.assertTrue(response.value.ok)
+                    expect(dialog).to_be_hidden()
                     library.get_by_role("button", name="新建", exact=True).click()
                     draft = page.get_by_role("dialog", name="新建命令书签")
                     field = draft.get_by_placeholder("例如：查看显卡显存与进程占用")
+                    expect(field).to_have_value("")
                     field.fill("下一份尚未提交的草稿")
-                    with page.expect_response(lambda r: r.url.endswith(path) and r.request.method == "PATCH"):
-                        held[0].continue_()
+                    self.assertEqual(len(refresh), 1)
+                    self.assertEqual(refresh[0].request.method, "GET")
+                    with page.expect_response(list_url) as updated:
+                        refresh[0].continue_()
+                    self.assertTrue(updated.value.ok)
+                    expect(library.get_by_text("已保存至旧书签", exact=True)).to_have_count(1)
                     expect(draft.get_by_role("button", name="保存书签")).to_be_enabled(timeout=2000)
                     expect(field).to_have_value("下一份尚未提交的草稿")
                     saved = api.get("/api/workbench/snippets", headers=headers).json()["items"]

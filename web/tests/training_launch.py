@@ -18,7 +18,7 @@ PENDING = "train-000000000002"
 
 
 def seed_jobs(data):
-    # 模拟卡没有语音切句和 GPU。准备两条同卡记录，后续按钮走真实后端。
+    # 模拟卡没有语音切句和 GPU。准备两条同卡记录，取消请求仍交给演练后端。
     segments = [dict(idx=i, start=i * 3, end=(i + 1) * 3, enabled=True, text=f"第{i}段文字") for i in range(10)]
     conn = sqlite3.connect(Path(data, "nexus_v2.db"))
     try:
@@ -52,9 +52,17 @@ def check_launch(page, origin):
     expect(start).to_be_disabled()
     save.check()
 
-    with page.expect_response(lambda r: r.url.endswith(f"/{DRAFT}/start")) as start_response:
+    # 演练服务在检查同卡冲突之前拒绝训练。仅模拟这个启动响应，核对浏览器提交的实际参数。
+    start_url = origin + f"/api/training/jobs/{DRAFT}/start"
+    page.route(start_url, lambda r: r.fulfill(status=409, json={"detail": "这张卡上已有训练任务在进行，请等它结束"}))
+    with page.expect_response(start_url) as start_response:
         start.click()
     assert start_response.value.status == 409
+    assert start_response.value.request.method == "POST"
+    assert start_response.value.request.post_data_json == {
+        "segments": [dict(idx=i, enabled=True, text=f"第{i}段文字") for i in range(10)],
+        "steps": 1000, "save_server": True, "save_drive": False, "drive_dataset": False
+    }
     toast = page.get_by_test_id("nexus-toast-stack")
     expect(toast).to_contain_text("开始训练失败")
     expect(toast).to_contain_text("这张卡上已有训练任务在进行")
@@ -79,6 +87,15 @@ def check_launch(page, origin):
 
 
 class TrainingLaunchTest(unittest.TestCase):
+    def test_simulation_rejects_training_before_reservation(self):
+        with simulation(BINARY) as (_, _, _, api, headers, data):
+            seed_jobs(data)
+            path = f"/api/training/jobs/{DRAFT}"
+            response = api.post(path + "/start", headers=headers, data={"save_server": True})
+            self.assertEqual(response.status, 400)
+            self.assertIn("演练模式不能执行真实训练", response.json()["detail"])
+            self.assertEqual(api.get(path, headers=headers).json()["status"], "review")
+
     def test_pending_node_conflicts(self):
         with simulation(BINARY) as (origin, password, browser, _, _, data):
             seed_jobs(data)

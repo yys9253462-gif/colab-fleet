@@ -31,11 +31,12 @@ def training_form(browser, origin, password, width):
         page.route(origin + "/api/pool/nodes", lambda r: r.fulfill(json={
             "items": [dict(id="test-node", name="演练显卡", gpu_type="T4", status="running")]
         }))
-        page.route(origin + "/api/recipes/deployments", lambda r: r.fulfill(json={
+        page.route(origin + "/api/recipes/deployments?status=active&limit=200", lambda r: r.fulfill(json={
             "items": [dict(node_id="test-node", model_name="VoxCPM2", status="running")]
         }))
         page.goto(origin + "/#/training")
         page.get_by_placeholder("例如：我的声音").fill("演练录音")
+        expect(page.get_by_label("在哪张卡上训练", exact=True)).to_have_value("test-node")
         yield page
         assert not errors, errors
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
