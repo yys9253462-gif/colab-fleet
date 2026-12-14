@@ -534,6 +534,7 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 						stop()
 						ticker.Stop()
 						_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "等待命令过多，终端已断开"})
+						_ = conn.Close(websocket.StatusPolicyViolation, "等待命令过多")
 						drainExec()
 						return
 					}
@@ -562,8 +563,8 @@ func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, 
 			continue
 		}
 		if isPureCD && rec.ExitCode == 0 {
-			lines := strings.Split(strings.TrimSpace(rec.Stdout), "\n")
-			if last := strings.TrimSpace(lines[len(lines)-1]); last != "" {
+			lines := strings.Split(strings.TrimSuffix(rec.Stdout, "\n"), "\n")
+			if last := strings.TrimSuffix(lines[len(lines)-1], "\r"); strings.HasPrefix(last, "/") && !strings.ContainsAny(last, "\x00\r") {
 				cwd = last
 			}
 		}

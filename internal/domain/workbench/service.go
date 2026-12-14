@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,7 @@ var (
 	// ErrInvalidInput 请求参数校验未通过。
 	ErrInvalidInput = errors.New("请求参数不合法")
 	// ErrSnippetNotFound 目标命令书签不存在。
+	ErrSnippetConflict = errors.New("书签已被修改，请刷新最新内容后重试")
 	ErrSnippetNotFound = errors.New("命令书签不存在")
 	// ErrSnippetLimitReached 命令书签数量已达上限。
 	ErrSnippetLimitReached = errors.New("命令书签数量已达 100 条上限，请先清理旧书签")
@@ -433,19 +435,29 @@ func simulateExec(node NodeTarget, lang, code string) ExecOutput {
 	case lower == "uname -a" || lower == "uname":
 		return ExecOutput{ExitCode: 0, Stdout: "Linux colab-nexus-sim 6.8.0 x86_64 GNU/Linux\n"}
 	case strings.HasPrefix(lower, "cd "):
-		target := strings.TrimSpace(trimmed[3:])
-		if idx := strings.Index(target, "&&"); idx >= 0 {
-			rest := strings.TrimSpace(target[idx+2:])
-			if strings.EqualFold(rest, "pwd") {
-				dir := strings.Trim(strings.TrimSpace(target[:idx]), "'\"")
-				if dir == "" {
-					dir = "/content"
-				}
-				return ExecOutput{ExitCode: 0, Stdout: dir + "\n"}
+		cwd := "/content"
+		for {
+			part, rest, more := strings.Cut(trimmed, "&&")
+			dir := strings.Trim(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "cd")), "'\"")
+			switch {
+			case dir == "", dir == "~":
+				cwd = "/content"
+			case path.IsAbs(dir):
+				cwd = path.Clean(dir)
+			default:
+				cwd = path.Join(cwd, dir)
 			}
-			return simulateExec(node, lang, rest)
+			if !more {
+				return ExecOutput{}
+			}
+			trimmed = strings.TrimSpace(rest)
+			if strings.EqualFold(trimmed, "pwd") {
+				return ExecOutput{Stdout: cwd + "\n"}
+			}
+			if !strings.HasPrefix(trimmed, "cd ") {
+				return simulateExec(node, lang, trimmed)
+			}
 		}
-		return ExecOutput{ExitCode: 0, Stdout: ""}
 	default:
 		return ExecOutput{
 			ExitCode: 127,

@@ -115,6 +115,9 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 			return nil, err
 		}
 		item, err := svc.UpdateSnippet(ctx, input.ID, input.Body)
+		if errors.Is(err, ErrSnippetConflict) {
+			return nil, huma.Error409Conflict(err.Error())
+		}
 		if err != nil {
 			if errors.Is(err, ErrSnippetNotFound) {
 				return nil, huma.Error404NotFound(err.Error())

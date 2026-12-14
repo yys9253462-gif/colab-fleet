@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -35,10 +36,11 @@ type SnippetCreateInput struct {
 
 // SnippetPatchInput 局部修改常用命令书签入参。
 type SnippetPatchInput struct {
-	Title       *string `json:"title,omitempty" maxLength:"80" doc:"新书签标题"`
-	Command     *string `json:"command,omitempty" maxLength:"4096" doc:"新命令正文"`
-	Category    *string `json:"category,omitempty" doc:"新分类标识"`
-	Description *string `json:"description,omitempty" maxLength:"240" doc:"新用途说明"`
+	ExpectedUpdatedAt string  `json:"expected_updated_at,omitempty" maxLength:"64" doc:"编辑前的更新时间，如已变更返回 409"`
+	Title             *string `json:"title,omitempty" maxLength:"80" doc:"新书签标题"`
+	Command           *string `json:"command,omitempty" maxLength:"4096" doc:"新命令正文"`
+	Category          *string `json:"category,omitempty" doc:"新分类标识"`
+	Description       *string `json:"description,omitempty" maxLength:"240" doc:"新用途说明"`
 }
 
 var snippetCategoryAliasMap = map[string]string{
@@ -119,6 +121,9 @@ func (s *Service) CreateSnippet(ctx context.Context, in SnippetCreateInput) (Sni
 	cmd := strings.TrimSpace(in.Command)
 	if title == "" || cmd == "" {
 		return Snippet{}, fmt.Errorf("%w: 书签标题与命令正文均不能为空", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(title) > 80 || utf8.RuneCountInString(cmd) > 4096 || utf8.RuneCountInString(strings.TrimSpace(in.Description)) > 240 {
+		return Snippet{}, fmt.Errorf("%w: 标题、命令和用途说明分别最多 80、4096、240 个字符", ErrInvalidInput)
 	}
 	cat := normalizeSnippetCategory(in.Category)
 	if !validSnippetCategories[cat] {
@@ -213,16 +218,26 @@ func (s *Service) UpdateSnippet(ctx context.Context, id string, patch SnippetPat
 		}
 		description = d
 	}
+	expected := strings.TrimSpace(patch.ExpectedUpdatedAt)
 	var cur Snippet
 	err := db.RunWithRetry(ctx, 5, func() error {
 		return s.store.SQL.QueryRowContext(ctx, `UPDATE workbench_snippets SET
 			title=COALESCE(?,title), command=COALESCE(?,command), category=COALESCE(?,category),
-			description=COALESCE(?,description), updated_at=? WHERE id=?
+			description=COALESCE(?,description), updated_at=? WHERE id=? AND (?='' OR updated_at=?)
 			RETURNING id,title,command,category,description,created_at,updated_at`,
-			title, command, category, description, core.UTCNowISO(), cleanID).
+			title, command, category, description, time.Now().UTC().Format(time.RFC3339Nano), cleanID, expected, expected).
 			Scan(&cur.ID, &cur.Title, &cur.Command, &cur.Category, &cur.Description, &cur.CreatedAt, &cur.UpdatedAt)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
+		if expected != "" {
+			var exists bool
+			if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM workbench_snippets WHERE id=?)", cleanID).Scan(&exists); err != nil {
+				return Snippet{}, err
+			}
+			if exists {
+				return Snippet{}, ErrSnippetConflict
+			}
+		}
 		return Snippet{}, ErrSnippetNotFound
 	}
 	if err != nil {

@@ -65,7 +65,7 @@ type RemoteFileContentResult struct {
 type RemoteFileWriteInput struct {
 	Path               string `json:"path" minLength:"1" maxLength:"512" doc:"文件相对路径"`
 	Content            string `json:"content" doc:"文件文本内容"`
-	ExpectedETag       string `json:"expected_etag,omitempty" maxLength:"128" doc:"可选乐观锁：期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突"`
+	ExpectedETag       string `json:"expected_etag,omitempty" maxLength:"128" doc:"填写 new 表示仅新建，或填写期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突"`
 	ExpectedModifiedAt string `json:"expected_modified_at,omitempty" maxLength:"64" doc:"可选乐观锁：期望的当前文件最后修改时间（UTC ISO），不匹配时返回 409 冲突"`
 }
 
@@ -662,8 +662,10 @@ print(json.dumps({'b64': base64.b64encode(raw).decode('ascii'), 'etag': hashlib.
 	if !utf8.Valid(decoded) {
 		return RemoteFileContentResult{}, fmt.Errorf("%w: 工作台仅支持 UTF-8 文本，请先将文件副本转换为 UTF-8 编码", ErrInvalidInput)
 	}
-	if etag == "" {
-		etag = contentSHA256Hex(decoded)
+	if want := contentSHA256Hex(decoded); etag != "" && !strings.EqualFold(etag, want) {
+		return RemoteFileContentResult{}, fmt.Errorf("远端文件内容与校验标识不符，请重新读取")
+	} else {
+		etag = want
 	}
 	return RemoteFileContentResult{
 		NodeID:     node.ID,
@@ -702,7 +704,11 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 		if item != nil && item.isDir {
 			return RemoteFileMutationResult{}, fmt.Errorf("%w: 目标是现有目录", ErrInvalidInput)
 		}
-		if expectedETag != "" || expectedMTime != "" {
+		if expectedETag == "new" {
+			if item != nil || expectedMTime != "" {
+				return RemoteFileMutationResult{}, ErrFileConflict
+			}
+		} else if expectedETag != "" || expectedMTime != "" {
 			if item == nil {
 				return RemoteFileMutationResult{}, ErrFileConflict
 			}
@@ -770,19 +776,15 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 		return RemoteFileMutationResult{}, fmt.Errorf("%w: 写入远端文件失败：%s", ErrInvalidInput, msg)
 	}
 	etag := contentSHA256Hex([]byte(in.Content))
-	modifiedAt := ""
-	if trimmedOut := strings.TrimSpace(out.Stdout); strings.HasPrefix(trimmedOut, "{") {
-		var receipt struct {
-			ETag       string `json:"etag"`
-			ModifiedAt string `json:"modified_at"`
-		}
-		if json.Unmarshal([]byte(trimmedOut), &receipt) == nil {
-			if receipt.ETag != "" {
-				etag = receipt.ETag
-			}
-			modifiedAt = receipt.ModifiedAt
-		}
+	var receipt struct {
+		Size       *int   `json:"size"`
+		ETag       string `json:"etag"`
+		ModifiedAt string `json:"modified_at"`
 	}
+	if err := json.Unmarshal([]byte(out.Stdout), &receipt); err != nil || receipt.Size == nil || *receipt.Size != len(in.Content) || !strings.EqualFold(receipt.ETag, etag) {
+		return RemoteFileMutationResult{}, fmt.Errorf("远端保存回执校验失败，请重新读取文件确认保存结果")
+	}
+	modifiedAt := receipt.ModifiedAt
 	return RemoteFileMutationResult{
 		OK:         true,
 		Path:       rel,

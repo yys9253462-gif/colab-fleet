@@ -483,6 +483,7 @@ O_CLOEXEC = 0x80000
 class FakeStat:
     def __init__(self, mode, size=0, nlink=1, uid=1000, gid=1000, mtime=1700000000):
         self.st_mode = mode
+        self.st_dev = self.st_ino = 1
         self.st_size = size
         self.st_nlink = nlink
         self.st_uid = uid
@@ -702,7 +703,7 @@ def run_script(fs, code, stdin_bytes=b''):
         close=fs.close, listdir=fs.listdir, mkdir=fs.mkdir, unlink=fs.unlink,
         rmdir=fs.rmdir, replace=fs.replace, fchmod=fs.fchmod, fsync=fs.fsync,
         lseek=fs.lseek, read=fs.read, fdopen=fs.fdopen, urandom=os.urandom,
-        path=types.SimpleNamespace(
+        path=types.SimpleNamespace(samestat=os.path.samestat,
             realpath=fs.realpath, normpath=posixpath.normpath, join=posixpath.join,
             isabs=posixpath.isabs, dirname=posixpath.dirname, basename=posixpath.basename,
             isdir=lambda p: p in fs.dirs,

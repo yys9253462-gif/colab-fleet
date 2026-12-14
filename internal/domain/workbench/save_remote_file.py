@@ -256,12 +256,14 @@ def _save_with_dir_fd(root, rel, length, expected_etag, expected_mtime):
         try:
             chk_fd = os.open(leaf, os.O_WRONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=parent_fd)
         except FileNotFoundError:
-            if expected_etag or expected_mtime:
+            if expected_etag not in ("", "new") or expected_mtime:
                 raise SystemExit("VERSION_CONFLICT")
         else:
             try:
                 if not stat.S_ISREG(os.fstat(chk_fd).st_mode):
                     raise SystemExit("目标不是普通文件")
+                if expected_etag == "new":
+                    raise SystemExit("VERSION_CONFLICT")
                 had_old = True
             finally:
                 os.close(chk_fd)
@@ -274,9 +276,12 @@ def _save_with_dir_fd(root, rel, length, expected_etag, expected_mtime):
             try:
                 cur_fd = os.open(leaf, os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=parent_fd)
             except FileNotFoundError:
-                if expected_etag or expected_mtime:
+                if expected_etag not in ("", "new") or expected_mtime:
                     raise SystemExit("VERSION_CONFLICT")
-                os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                try:
+                    os.link(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                except FileExistsError:
+                    raise SystemExit("VERSION_CONFLICT")
                 final_mtime = format_mtime(os.lstat(leaf, dir_fd=parent_fd).st_mtime)
             else:
                 old = os.fstat(cur_fd)
@@ -284,6 +289,13 @@ def _save_with_dir_fd(root, rel, length, expected_etag, expected_mtime):
                     raise SystemExit("目标不是普通文件")
                 fcntl.flock(cur_fd, fcntl.LOCK_EX)
                 old = os.fstat(cur_fd)
+                # 等待旧文件锁期间，其他保存者可能已原子替换文件。
+                try:
+                    current = os.lstat(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    raise SystemExit("VERSION_CONFLICT")
+                if not os.path.samestat(old, current):
+                    raise SystemExit("VERSION_CONFLICT")
                 if expected_mtime and format_mtime(old.st_mtime) != expected_mtime:
                     raise SystemExit("VERSION_CONFLICT")
                 if expected_etag:
@@ -327,8 +339,10 @@ def _save_fallback(root, rel, length, expected_etag, expected_mtime):
     if old:
         if not stat.S_ISREG(old.st_mode):
             raise SystemExit("目标不是普通文件")
+        if expected_etag == "new":
+            raise SystemExit("VERSION_CONFLICT")
         os.close(os.open(target, os.O_WRONLY))
-    elif expected_etag or expected_mtime:
+    elif expected_etag not in ("", "new") or expected_mtime:
         raise SystemExit("VERSION_CONFLICT")
 
     tmp = os.path.join(parent, ".nexus-edit-" + uuid.uuid4().hex)
@@ -340,9 +354,12 @@ def _save_fallback(root, rel, length, expected_etag, expected_mtime):
         except FileNotFoundError:
             latest = None
         if latest is None:
-            if expected_etag or expected_mtime:
+            if expected_etag not in ("", "new") or expected_mtime:
                 raise SystemExit("VERSION_CONFLICT")
-            os.replace(tmp, target)
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                raise SystemExit("VERSION_CONFLICT")
             final_mtime = format_mtime(os.stat(target).st_mtime)
         else:
             if not stat.S_ISREG(latest.st_mode):

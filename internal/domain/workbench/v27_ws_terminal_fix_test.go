@@ -297,6 +297,9 @@ func TestV27WSTerminalFiltersControlAndEmptyFramesDuringExec(t *testing.T) {
 	if overflowErr.Type != "error" || !strings.Contains(overflowErr.Message, "等待命令过多") {
 		t.Fatalf("超过 8 条有效命令应返回排队过多错误，实际 %+v", overflowErr)
 	}
+	if _, _, err := conn2.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("队列溢出未按协议关闭: %v", err)
+	}
 	select {
 	case <-loopDone2:
 	case <-ctx.Done():
