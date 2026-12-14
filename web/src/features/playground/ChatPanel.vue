@@ -132,7 +132,7 @@ watch(
 watch(
   () => [props.apiKey, props.model] as const,
   () => {
-    if (streaming.value) stopStreaming();
+    // 同一对话内切换模型不取消原请求，回执和归档始终使用发送时的模型。
     deniedKey.value = false;
     missingKeyError.value = false;
     errorText.value = "";
@@ -189,11 +189,13 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   missingKeyError.value = false;
   deniedKey.value = false;
   const model = props.model.trim();
+  const requestKey = props.apiKey.trim();
+  const sameTarget = () => props.model.trim() === model && props.apiKey.trim() === requestKey;
   if (!model) {
     errorText.value = "请先在上方选择或输入目标在线模型标识";
     return;
   }
-  if (!props.apiKey.trim()) {
+  if (!requestKey) {
     missingKeyError.value = true;
     errorText.value = "当前尚未配置统一网关接口密钥，点击右侧按钮即可一键签发临时会话密钥。";
     return;
@@ -269,7 +271,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${props.apiKey.trim()}`
+        Authorization: `Bearer ${requestKey}`
       },
       body: JSON.stringify(reqBody),
       signal: myCtrl.signal
@@ -284,7 +286,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
         parsed = null;
       }
       if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
-      deniedKey.value = res.status === 401 || res.status === 403;
+      if (sameTarget()) deniedKey.value = res.status === 401 || res.status === 403;
       if (res.status === 401) throw new Error("密钥无效或已过期，请更换密钥后重新发送。");
       if (res.status === 403 && /model_not_allowed|未授权访问该模型/.test(errBody)) {
         throw new Error("当前密钥无权访问该模型，请更换密钥后重新发送。");
@@ -333,7 +335,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
     }
   } catch (err) {
     if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
-    if (!(err instanceof DOMException && err.name === "AbortError")) errorText.value = translateNetworkError(err);
+    if (sameTarget() && !(err instanceof DOMException && err.name === "AbortError")) errorText.value = translateNetworkError(err);
     if (!assistantMsg.content && !assistantMsg.reasoning && !assistantMsg.toolCalls?.length) {
       messages.value = messages.value.filter(m => m !== assistantMsg);
     }

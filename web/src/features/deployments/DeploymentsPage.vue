@@ -416,11 +416,30 @@ async function refreshAfterTuningError(id: string): Promise<void> {
 }
 
 async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResult> {
+  function retainProgress(errorStatus?: LiveStatus) {
+    const last = liveMap[depId];
+    if (!last) {
+      if (errorStatus) liveMap[depId] = errorStatus;
+      return;
+    }
+    // 断线时保留已确认的启动阶段与日志。旧的速度、显存和就绪延迟不能标成实时结果。
+    liveMap[depId] = {
+      ...last,
+      ...(last.ready || last.stage === "unknown" ? {
+        stage: "unknown", stage_label: errorStatus?.stage_label || "探活失败",
+        hint: errorStatus?.hint || "", ready: false, latency_ms: 0
+      } : {}),
+      vram_used_gb: undefined, vram_total_gb: undefined, vram_percent: undefined,
+      gpu_util_percent: undefined, gpu_temperature_c: undefined, inference_speed: undefined
+    };
+  }
+
   try {
     const res = await apiFetch<LiveStatus>(`/api/recipes/deployments/${encodeURIComponent(depId)}/live-status`, { signal });
     if (signal.aborted || isUnmounted) return;
     const prevStatus = deployments.value.find((d) => d.id === depId)?.status;
-    if (res.stage !== "unknown") liveMap[depId] = res;
+    if (res.stage === "unknown") retainProgress(res);
+    else liveMap[depId] = res;
     // 后端在探活时会推进部署状态（就绪/失败/掉回启动），状态跃迁后刷新列表，避免卡片计时器与 8 秒轮询停在旧状态。
     const nextStatus = res.stage === "failed" || res.stage === "stopped" ? res.stage : res.ready ? "running" :
       res.stage === "starting" && (prevStatus === "running" || prevStatus === "deployed") ? "starting" : null;
@@ -438,6 +457,7 @@ async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResul
     return true;
   } catch (err) {
     if (signal.aborted || isUnmounted) return;
+    retainProgress();
     deferProbe(depId);
     probeErrors[depId] = err instanceof Error ? err.message : "暂时无法读取模型状态";
     return false;

@@ -323,7 +323,7 @@ watch(
 );
 
 watch(
-  [onlineDeployments, activeTab],
+  [onlineDeployments, activeTab, lockedLaunchModel],
   () => {
     // 首次拉取部署列表尚未就绪时保护刚直达锁定的模型，绝不误清空
     if (depsQuery.isLoading.value && onlineDeployments.value.length === 0) return;
@@ -341,9 +341,11 @@ watch(
         }
         return;
       }
-      if (!depsQuery.isFetching.value) {
-        lockedLaunchModel.value = "";
-      }
+      if (!depsQuery.isSuccess.value || depsQuery.isFetching.value) return;
+      // 链接也可直达未列入本页的模型。首次未匹配时保留输入，已匹配后下线才切换。
+      customModelMode.value = true;
+      lockedLaunchModel.value = "";
+      return;
     }
 
     if (customModelMode.value) return;
@@ -623,6 +625,7 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
             aria-label="当前测试模型标识"
             :placeholder="onlineDeployments.length > 0 ? '手动输入模型标识...' : '暂无在线模型，可手输标识'"
             class="nexus-input min-w-0 flex-1 min-h-11 sm:min-h-9"
+            @input="customModelMode = true"
             @change="handleModelSelect(selectedModel)"
           />
           <button

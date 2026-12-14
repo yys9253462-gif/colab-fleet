@@ -9,7 +9,7 @@ const page = "DeploymentsPage.vue";
 const isActiveStatus = status => !["failed", "stopped"].includes(status);
 
 test("P1-54 未知探测保留进度和日志", async () => {
-  const liveMap = { a:{stage:"loading", recent_logs:["6/33"]} }, probeErrors = {};
+  const liveMap = { a:{stage:"loading", recent_logs:["6/33"], vram_total_gb:24, vram_used_gb:12} }, probeErrors = {};
   const { readProbe } = section(page,"async function readProbe", "function probeOne", {
     liveMap, probeErrors, isUnmounted:false, deferProbe(){}, deployments:ref([{id:"a",status:"starting"}]),
     apiFetch:async () => ({stage:"unknown",hint:"超时"})
@@ -17,6 +17,9 @@ test("P1-54 未知探测保留进度和日志", async () => {
   assert.equal(await readProbe("a",new AbortController().signal),false);
   assert.equal(probeErrors.a,"超时");
   assert.equal(liveMap.a.recent_logs?.[0],"6/33");
+  assert.equal(liveMap.a.stage,"loading");
+  assert.equal(liveMap.a.vram_total_gb,undefined);
+  assert.equal(liveMap.a.vram_used_gb,undefined);
 });
 
 test("P1-55 启动态可覆盖旧在线快照并触发列表刷新", async () => {
