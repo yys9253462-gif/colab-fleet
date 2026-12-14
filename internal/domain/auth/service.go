@@ -103,6 +103,7 @@ type Service struct {
 	store            *db.Store
 	sessionTTL       time.Duration
 
+	revisionMu   sync.Mutex
 	limitMu      sync.Mutex
 	failures     map[string][]time.Time
 	lockedUntil  map[string]time.Time
@@ -317,6 +318,9 @@ func (s *Service) Login(ctx context.Context, password, clientKey string) (token 
 
 	tok, exp, err := s.createSession(ctx, storedHash, storedSalt)
 	if err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		s.releaseLoginReservationCtx(cleanup, clientKey)
 		return "", "", 0, err
 	}
 	// 仅在会话创建落盘成功后再清空失败计数，并移除热路径 24h 清理以保护后台 Worker 的 7 天吊销审计窗口。
@@ -373,6 +377,10 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	nowISO := core.UTCNowISO()
 	var revokedSessions int64
 
+	// 单机提交和登记之间不能让外部恢复探测读取到一半的新状态。
+	if !s.shared() {
+		s.revisionMu.Lock()
+	}
 	// 严格保持全局统一锁序：admin_auth -> admin_sessions -> control_stream_tickets（与 RecoverAdminPassword 对齐防 AB-BA 死锁）。
 	err = db.RunWithRetry(ctx, 5, func() error {
 		revokedSessions = 0
@@ -399,7 +407,7 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 			return ErrInvalidCredentials
 		}
 		if keepHash != "" {
-			revRes, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND token_hash <> ?`, keepHash)
+			revRes, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND token_hash <> ?`, nowISO, keepHash)
 			if execErr != nil {
 				return execErr
 			}
@@ -412,6 +420,12 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		}
 		return tx.Commit()
 	})
+	if !s.shared() {
+		if err == nil {
+			s.recordLocalAdminRevision(nextHash, nowISO)
+		}
+		s.revisionMu.Unlock()
+	}
 	if err != nil {
 		if !errors.Is(err, ErrInvalidCredentials) {
 			s.releaseLoginReservationCtx(ctx, source)
@@ -419,7 +433,6 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		return err
 	}
 
-	s.recordLocalAdminRevision(nextHash, nowISO)
 	// 仅在改密事务成功提交后再清空失败计数；且不再重复执行 PG 全表删票据，防止误杀提交瞬间新签发的合法流票据。
 	s.ClearLoginFailuresCtx(ctx, source)
 	s.clearMemoryStreamTickets()

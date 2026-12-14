@@ -159,7 +159,7 @@ func (s *Service) Logout(ctx context.Context, rawToken string) error {
 		}
 		defer tx.Rollback()
 
-		res, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE token_hash = ? AND revoked = 0`, tokenHash)
+		res, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE token_hash = ? AND revoked = 0`, core.UTCNowISO(), tokenHash)
 		if execErr != nil {
 			return execErr
 		}
@@ -251,8 +251,8 @@ func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int
 		defer tx.Rollback()
 
 		rows, queryErr := tx.QueryContext(ctx,
-			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? RETURNING token_hash`,
-			core.UTCNowISO(), clean+"%")
+			`UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? RETURNING token_hash`,
+			core.UTCNowISO(), core.UTCNowISO(), clean+"%")
 		if queryErr != nil {
 			return queryErr
 		}
@@ -309,7 +309,7 @@ func (s *Service) CleanupExpiredAndRevokedSessions(ctx context.Context, revokedR
 	err := db.RunWithRetry(ctx, 3, func() error {
 		res, execErr := s.store.SQL.ExecContext(
 			ctx,
-			`DELETE FROM admin_sessions WHERE expires_at < ? OR (revoked = 1 AND created_at < ?)`,
+			`DELETE FROM admin_sessions WHERE ((revoked=0 OR revoked_at='') AND expires_at < ?) OR (revoked = 1 AND COALESCE(NULLIF(revoked_at,''),created_at) < ?)`,
 			nowISO, revokedCutoff,
 		)
 		if execErr != nil {
@@ -366,8 +366,8 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, currentRawToken strin
 		defer tx.Rollback()
 
 		res, execErr := tx.ExecContext(ctx,
-			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash <> ?`,
-			core.UTCNowISO(), keepHash)
+			`UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND expires_at > ? AND token_hash <> ?`,
+			core.UTCNowISO(), core.UTCNowISO(), keepHash)
 		if execErr != nil {
 			return execErr
 		}

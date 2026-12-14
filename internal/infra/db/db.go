@@ -43,7 +43,10 @@ type Store struct {
 // Reader 返回只读查询应使用的连接池：SQLite 下走独立只读池，使网关密钥校验、路由等热路径读
 // 不必排在后台写事务与统计查询之后；PostgreSQL 或未初始化时回退到主连接池。
 func (s *Store) Reader() *sql.DB {
-	if s != nil && s.ReadSQL != nil {
+	if s == nil {
+		return nil
+	}
+	if s.ReadSQL != nil {
 		return s.ReadSQL
 	}
 	return s.SQL
@@ -350,10 +353,10 @@ func isRetryableDBError(err error) bool {
 		return false
 	}
 	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "locked") ||
-		strings.Contains(lower, "busy") ||
-		strings.Contains(lower, "40p01") ||
-		strings.Contains(lower, "40001") ||
-		strings.Contains(lower, "deadlock detected") ||
-		strings.Contains(lower, "could not serialize access")
+	for _, msg := range []string{"database is locked", "database table is locked", "database schema is locked", "database is busy", "sqlite_busy", "sqlite_locked", "sqlstate 40p01", "sqlstate 40001", "deadlock detected", "could not serialize access"} {
+		if strings.Contains(lower, msg) {
+			return true
+		}
+	}
+	return false
 }

@@ -112,7 +112,7 @@ func parseDotEnvValue(raw string) string {
 		quote := val[0]
 		closeIdx := -1
 		for i := 1; i < len(val); i++ {
-			if quote == '"' && val[i] == '\\' && i+1 < len(val) && val[i+1] == '"' {
+			if quote == '"' && val[i] == '\\' && i+1 < len(val) && (val[i+1] == '"' || val[i+1] == '\\') {
 				i++
 				continue
 			}
@@ -126,7 +126,7 @@ func parseDotEnvValue(raw string) string {
 			if rest == "" || strings.HasPrefix(rest, "#") {
 				inner := val[1:closeIdx]
 				if quote == '"' {
-					inner = strings.ReplaceAll(inner, `\"`, `"`)
+					inner = strings.NewReplacer(`\\`, `\`, `\"`, `"`).Replace(inner)
 				}
 				return inner
 			}

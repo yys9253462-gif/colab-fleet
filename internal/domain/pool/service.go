@@ -1078,6 +1078,9 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 		return fmt.Errorf("%w: 节点属于 %s 模式，与当前运行模式（%s）不一致，已拒绝跨模式删除", ErrNodeStateConflict, node.Mode, activeMode)
 	}
 	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, node.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNodeNotFound
+	}
 	if err != nil {
 		return err
 	}

@@ -325,8 +325,9 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 
 	type sessionsOutput struct {
 		Body struct {
-			Items []SessionItem `json:"items" doc:"当前有效管理员会话列表"`
-			Total int           `json:"total" doc:"活跃会话总数"`
+			ServerTime string        `json:"server_time,omitempty" doc:"服务端当前 UTC 时间"`
+			Items      []SessionItem `json:"items" doc:"当前有效管理员会话列表"`
+			Total      int           `json:"total" doc:"活跃会话总数"`
 		}
 	}
 	huma.Register(api, huma.Operation{
@@ -345,6 +346,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 			return nil, huma.Error500InternalServerError("读取会话列表失败")
 		}
 		out := &sessionsOutput{}
+		out.Body.ServerTime = core.UTCNowISO()
 		out.Body.Items = items
 		out.Body.Total = len(items)
 		return out, nil

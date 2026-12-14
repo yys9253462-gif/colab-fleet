@@ -32,6 +32,9 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		return StopNodeResult{}, fmt.Errorf("%w: 节点当前被「%s」独占锁定，请先解锁或传入 force=true 强制释放", ErrNodeStateConflict, *node.LockHolder)
 	}
 	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, node.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return StopNodeResult{}, ErrNodeNotFound
+	}
 	if err != nil {
 		return StopNodeResult{}, err
 	}

@@ -60,6 +60,26 @@ func ValidatePostgresDSN(rawDSN string) (string, error) {
 	if !IsPostgresURL(cleaned) {
 		return "", ErrInvalidPostgresDSN
 	}
+	// net/url 只能解析单主机地址，拆分 authority 后逐个核验主机及端口。
+	scheme, tail, _ := strings.Cut(cleaned, "://")
+	end := strings.IndexAny(tail, "/?#")
+	if end < 0 {
+		end = len(tail)
+	}
+	authority := tail[:end]
+	userEnd := strings.LastIndexByte(authority, '@') + 1
+	hosts := authority[userEnd:]
+	if strings.Contains(hosts, ",") {
+		for _, host := range strings.Split(hosts, ",") {
+			if host == "" || strings.HasSuffix(host, ":") {
+				return "", ErrInvalidPostgresDSN
+			}
+			if _, err := ValidatePostgresDSN(scheme + "://" + authority[:userEnd] + host + tail[end:]); err != nil {
+				return "", err
+			}
+		}
+		return cleaned, nil
+	}
 	parsed, err := url.Parse(cleaned)
 	if err != nil {
 		return "", fmt.Errorf("%w：%s", ErrInvalidPostgresDSN, sanitizePostgresURLParseError(err))

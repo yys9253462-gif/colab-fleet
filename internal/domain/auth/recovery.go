@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -59,7 +60,24 @@ func RecoverAdminPassword(ctx context.Context, store *db.Store, password string)
 		}
 
 		// 2. 吊销所有活跃会话并精确统计活跃吊销数，同时封堵时钟回拨使刚过期会话复活的窗口。
-		res, err = tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked=1 WHERE revoked=0 AND expires_at>?`, now)
+		// 离线恢复命令也能打开未升 0033 的数据库。
+		columns, err := tx.QueryContext(ctx, "SELECT * FROM admin_sessions WHERE 1=0")
+		if err != nil {
+			return err
+		}
+		names, err := columns.Columns()
+		columns.Close()
+		if err != nil {
+			return err
+		}
+		revokeSQL := "UPDATE admin_sessions SET revoked=1"
+		var args []any
+		if slices.Contains(names, "revoked_at") {
+			revokeSQL += ",revoked_at=?"
+			args = append(args, now)
+		}
+		revokeSQL += " WHERE revoked=0"
+		res, err = tx.ExecContext(ctx, revokeSQL+" AND expires_at>?", append(args, now)...)
 		if err != nil {
 			return err
 		}
@@ -67,7 +85,7 @@ func RecoverAdminPassword(ctx context.Context, store *db.Store, password string)
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked=1 WHERE revoked=0`); err != nil {
+		if _, err = tx.ExecContext(ctx, revokeSQL, args...); err != nil {
 			return err
 		}
 

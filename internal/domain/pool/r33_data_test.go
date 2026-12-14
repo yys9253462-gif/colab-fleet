@@ -3,6 +3,8 @@ package pool
 import (
 	"errors"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -80,5 +82,18 @@ func TestR33ClaimReadFailure(t *testing.T) {
 	var locked bool
 	if err := e.store.SQL.QueryRow("SELECT lock_holder IS NOT NULL FROM pool_nodes WHERE id='n'").Scan(&locked); err != nil || locked {
 		t.Fatalf("残留独占锁 %v %v", locked, err)
+	}
+}
+
+func TestR33MissingGuardNodeMapped(t *testing.T) {
+	for _, name := range []string{"actions.go", "service.go"} {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tail, ok := strings.Cut(string(data), "s.store.GuardTrainingReservation(ctx, node.ID)")
+		if !ok || !strings.Contains(tail[:min(len(tail), 160)], "sql.ErrNoRows") {
+			t.Errorf("%s 并发删除未映射", name)
+		}
 	}
 }

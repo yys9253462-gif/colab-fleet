@@ -500,12 +500,39 @@ func publishMasterKey(dir, path string) error {
 	return publishMasterKeyLockedRename(dir, path, tmpPath)
 }
 
+// 守护文件的路径稳定，进程退出由操作系统释放占用。发布和清理不能同时替换占位文件。
+func openVaultGuard(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, ".vault.init.guard"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := tryVaultLock(f)
+	if !ok || err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // publishMasterKeyLockedRename 在不支持硬链接的挂载卷上通过独立锁文件串行保护，再将已落盘的完整临时文件原子重命名为 master.key。
 // 任何写盘或重命名失败均只清理临时文件与锁文件，绝不触碰或残留空/半截 master.key。
 func publishMasterKeyLockedRename(dir, path, tmpPath string) error {
 	lockPath := filepath.Join(dir, vaultInitLockName)
 	deadline := time.Now().Add(vaultInitWaitLimit)
-
+	for {
+		guard, err := openVaultGuard(dir)
+		if err != nil {
+			return err
+		}
+		if guard != nil {
+			defer guard.Close()
+			break
+		}
+		if !time.Now().Before(deadline) {
+			return errors.New("等待保险箱发布保护锁超时")
+		}
+		time.Sleep(exclusiveFallbackPollStep)
+	}
 	for {
 		if data, err := os.ReadFile(path); err == nil {
 			if isCompleteMasterKeyPayload(data) || !initLockExists(dir) {
@@ -682,7 +709,13 @@ func cleanupStaleVaultTempFiles(dir, keyFile string) {
 		name := entry.Name()
 		if name == vaultInitLockName {
 			if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) >= lockStaleAge {
-				_ = os.Remove(filepath.Join(dir, name))
+				if guard, _ := openVaultGuard(dir); guard != nil {
+					lockPath := filepath.Join(dir, name)
+					if current, err := os.Lstat(lockPath); err == nil && os.SameFile(info, current) && time.Since(current.ModTime()) >= lockStaleAge {
+						_ = os.Remove(lockPath)
+					}
+					guard.Close()
+				}
 			}
 			continue
 		}

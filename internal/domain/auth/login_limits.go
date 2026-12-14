@@ -299,6 +299,8 @@ func (s *Service) syncLocalRecoveryState(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.revisionMu.Lock()
+	defer s.revisionMu.Unlock()
 	var passHash, updatedAt string
 	err := s.store.Reader().QueryRowContext(
 		ctx,
@@ -356,7 +358,7 @@ func (s *Service) LockoutsSnapshotContext(ctx context.Context) ([]LockoutEntry, 
 	defer s.limitMu.Unlock()
 
 	out := make([]LockoutEntry, 0)
-	for k, v := range s.failures {
+	for k := range s.failures {
 		retry := s.lockedRetrySecondsLocked(k, now)
 		if retry > 0 {
 			attempts := len(s.failures[k])
@@ -371,12 +373,10 @@ func (s *Service) LockoutsSnapshotContext(ctx context.Context) ([]LockoutEntry, 
 			})
 			continue
 		}
-		pruned := pruneFailureSlice(v, now)
+		pruned := s.failures[k]
 		if len(pruned) == 0 {
-			delete(s.failures, k)
 			continue
 		}
-		s.failures[k] = pruned
 		out = append(out, LockoutEntry{
 			MaskedSource:      MaskClientSource(k),
 			FailedAttempts:    len(pruned),
