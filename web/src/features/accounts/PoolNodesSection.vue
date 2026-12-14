@@ -9,7 +9,7 @@ import PoolNodeEditor from "./PoolNodeEditor.vue";
 import GpuIllustration from "./GpuIllustration.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCuRate, formatDuration, formatShortTime, maskAccountAlias, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
+import { formatCuRate, formatDuration, formatNodeLabel, formatShortTime, maskAccountAlias, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { cloudNodeExpiryAt, displayNodeStart, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
 import { isDiscoveredCloud, remoteNodeSummary } from "./remoteNode";
 import NodeSnapshot from "./NodeSnapshot.vue";
@@ -190,7 +190,7 @@ const filteredNodes = computed(() => {
     if (!keyword) return true;
     const deployments = nodeDeployments(n.id);
     const models = deployments.length ? deployments.map(d => d.name) : remoteNodeSummary(n, nowMs.value)?.models ?? [];
-    return [n.name, n.gpu_type, n.allocated_region, n.note, ...models]
+    return [formatNodeLabel(n, ui.privacyMask), n.gpu_type, n.allocated_region, n.note, ...models]
       .some(field => field?.toLowerCase().includes(keyword));
   });
 });
@@ -346,7 +346,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
         <header class="gpu-header">
           <GpuIllustration class="gpu-symbol" :source="node.source_type" :inactive="node.status === 'stopped'" />
           <div class="gpu-title">
-            <h3>{{ maskAccountAlias(node.name, ui.privacyMask) }}</h3>
+            <h3>{{ formatNodeLabel(node, ui.privacyMask) }}</h3>
             <StatusBadge :label="nodeStatusMeta(node).label" :tone="nodeStatusMeta(node).tone"
               :pulse="nodeStatusMeta(node).pulse" dot size="xs" />
           </div>
@@ -355,7 +355,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               <template v-if="node.source_type === 'ssh'"><Server /> 自有主机</template>
               <template v-else><Globe2 /> {{ node.allocated_region || '云端' }}</template>
             </span>
-            <strong v-if="node.gpu_type && !node.name.toLowerCase().includes(node.gpu_type.toLowerCase())">{{ node.gpu_type }}</strong>
+            <strong v-if="!ui.privacyMask && node.gpu_type && !node.name.toLowerCase().includes(node.gpu_type.toLowerCase())">{{ node.gpu_type }}</strong>
             <span>{{ formatNodeMetaLine(node) }}</span>
             <button
               v-if="node.source_type === 'colab' && !isAccountMissing(node) && (node.status !== 'stopped' || needsReleaseCheck(node))"

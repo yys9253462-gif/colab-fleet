@@ -6,7 +6,7 @@ import type { components } from "@/shared/api/schema.generated";
 import { ApiError, apiFetch } from "@/shared/api/client";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
+import { formatNodeLabel, maskPrivacyText } from "@/shared/utils/format";
 import "./poolDialog.css";
 import { isDiscoveredCloud } from "./remoteNode";
 
@@ -114,8 +114,8 @@ async function confirmReset(): Promise<void> {
       <div v-if="node" class="flex items-center gap-3 rounded-xl border border-nexus-border bg-nexus-elevated/50 p-3">
         <span class="pool-dialog-mark" aria-hidden="true"><Cpu class="h-[18px] w-[18px]" /></span>
         <div class="min-w-0">
-          <strong class="block text-sm font-semibold">{{ node.name ? maskAccountAlias(node.name, ui.privacyMask) : "" }}</strong>
-          <div class="text-nexus-muted">{{ isSSH ? "自有主机" : "云端显卡" }} · {{ node.gpu_type }}</div>
+          <strong class="block text-sm font-semibold">{{ formatNodeLabel(node, ui.privacyMask) }}</strong>
+          <div class="text-nexus-muted">{{ isSSH ? "自有主机" : "云端显卡" }}<template v-if="!ui.privacyMask"> · {{ node.gpu_type }}</template></div>
         </div>
       </div>
 

@@ -15,6 +15,7 @@ import {
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { formatDeploymentNode, maskDeploymentText } from "@/shared/utils/format";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import MediaTuningFields from "./MediaTuningFields.vue";
@@ -325,7 +326,7 @@ async function handleSave(): Promise<void> {
       );
       ui.notify(
         "success",
-        res.message || "保密钥原位重建已下发",
+        maskDeploymentText(res.message, ui.privacyMask, props.hostNode, dep) || "保密钥原位重建已下发",
         res.preserved_api_key ? "原专属网关密钥与地址已完整保留" : undefined
       );
       emit("updated", res.deployment);
@@ -341,15 +342,6 @@ async function handleSave(): Promise<void> {
 }
 
 const hostIsSsh = computed(() => isSshNode(props.hostNode));
-
-// 内联隐私打码（避免为仅作用于副标题的脱敏逻辑引入额外外部依赖，保持隔离单测稳定）
-function displayNodeName(name?: string | null): string {
-  const raw = name || "";
-  if (!ui.privacyMask || !raw) return raw;
-  const letters = Array.from(raw);
-  if (letters.length < 4) return (letters.length > 1 ? letters[0] : "") + "****";
-  return letters.slice(0, 2).join("") + "****" + letters[letters.length - 1];
-}
 
 const modalTitle = computed(() => {
   if (protocol.value === "openai-video") return "视频生成 · 参数热调";
@@ -373,7 +365,7 @@ const engineBadgeLabel = computed(() => {
   <ModalDialog
     :open="open"
     :title="modalTitle"
-    :subtitle="deployment ? `${deployment.model_name} · ${displayNodeName(deployment.node_name)}` : ''"
+    :subtitle="deployment ? `${deployment.model_name} · ${formatDeploymentNode(deployment, hostNode, ui.privacyMask)}` : ''"
     size="lg"
     width-class="max-w-2xl [overflow-wrap:anywhere]"
     :busy="saving"
@@ -560,7 +552,7 @@ const engineBadgeLabel = computed(() => {
 
         <p v-if="loading" role="status" class="text-nexus-muted">正在核算显存…</p>
         <div v-else-if="estimateError || !reconfigVramCheck" role="alert" class="flex flex-wrap items-center gap-2 text-amber-700 dark:text-amber-300">
-          {{ estimateError || "未获取到该节点的显存容量" }}
+          {{ maskDeploymentText(estimateError, ui.privacyMask, hostNode, deployment) || "未获取到该节点的显存容量" }}
           <button type="button" class="nexus-btn-secondary" @click="retry">重试</button>
         </div>
         <div
@@ -661,7 +653,7 @@ const engineBadgeLabel = computed(() => {
       </div>
 
       <div v-if="errorText" role="alert" class="rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300">
-        {{ errorText }}
+        {{ maskDeploymentText(errorText, ui.privacyMask, hostNode, deployment) }}
       </div>
     </div>
 

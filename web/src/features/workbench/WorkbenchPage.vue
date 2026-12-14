@@ -25,7 +25,7 @@ import { isOnline, decodeSnippet } from "./consoleState";
 import { apiFetch } from "@/shared/api/client";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatLatencyMs, formatShortTime, formatVramPair, maskAccountAlias } from "@/shared/utils/format";
+import { formatLatencyMs, formatNodeLabel, formatShortTime, formatVramPair } from "@/shared/utils/format";
 import type { components } from "@/shared/api/schema.generated";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -313,11 +313,10 @@ const selectedNode = computed<PoolNodeOut | null>(() => nodes.value.find((n) => 
 const canExecute = computed(() => isOnline(selectedNode.value?.status));
 
 function formatNodeDisplay(node: PoolNodeOut): string {
-  const rawName = (node.name || node.id).trim();
-  const name = maskAccountAlias(rawName, ui.privacyMask);
+  if (ui.privacyMask) return formatNodeLabel(node, true);
+  const name = (node.name || node.id).trim();
   const gpu = (node.gpu_type || "").trim();
-  if (!gpu) return name;
-  if (!ui.privacyMask && rawName.toLowerCase().includes(gpu.toLowerCase())) return name;
+  if (!gpu || name.toLowerCase().includes(gpu.toLowerCase())) return name;
   return `${name} · ${gpu}`;
 }
 

@@ -22,7 +22,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { formatDeploymentNode, formatNodeLabel, maskDeploymentText } from "@/shared/utils/format";
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useVramMatrix, describeEstimate } from "./useVramMatrix";
@@ -297,7 +297,7 @@ function formatNodeOption(n: PoolNodeOut): string {
   const busy = activeModelByNode.value.get(n.id);
   const statusTag = needsOccupancyCheck(n) ? "[占用待核实]"
     : !cap ? "" : cap.active_deployments || busy ? `[忙·${busy?.slice(0, 12) || `${cap.active_deployments} 个部署`}]` : "[空闲]";
-  return `${srcTag}${statusTag} ${maskAccountAlias(n.name, ui.privacyMask)} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
+  return `${srcTag}${statusTag} ${formatNodeLabel(n, ui.privacyMask)} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
 }
 
 async function handleSubmit(): Promise<void> {
@@ -321,7 +321,7 @@ async function handleSubmit(): Promise<void> {
       }
     });
     deployResult.value = dep;
-    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${maskAccountAlias(dep.node_name, ui.privacyMask)}`);
+    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${formatDeploymentNode(dep, chosenNode.value, ui.privacyMask)}`);
     emit("deployed", dep);
   } catch (err) {
     deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
@@ -369,7 +369,7 @@ function goRacer(): void {
     :title="deployResult ? `已下发 · ${deployResult.recipe_name}` : `部署 · ${recipe?.name || ''}`"
     :subtitle="
       deployResult
-        ? `承载节点：${maskAccountAlias(deployResult.node_name, ui.privacyMask)}（${nodeSourceShortLabel(chosenNode)}）· 网关三件套已自动签发`
+        ? `承载节点：${formatDeploymentNode(deployResult, chosenNode, ui.privacyMask)}（${nodeSourceShortLabel(chosenNode)}）· 网关三件套已自动签发`
         : recipe
         ? `${estimate ? `${describeEstimate(estimate)} ${dynamicVramGb} GB · ` : ''}预计磁盘 ${recipe.estimated_disk_gb} GB · 建议 ${recipe.default_gpu}`
         : ''
@@ -398,7 +398,7 @@ function goRacer(): void {
     <div v-else-if="recipe" class="space-y-4 text-xs">
       <p v-if="loading" role="status" class="text-nexus-muted">正在核算显存…</p>
       <div v-else-if="estimateError || (chosenNode && !vramStatus)" role="alert" class="flex items-center gap-2 text-amber-700 dark:text-amber-300">
-        {{ estimateError || "未获取到该节点的显存容量" }}
+        {{ maskDeploymentText(estimateError, ui.privacyMask, chosenNode) || "未获取到该节点的显存容量" }}
         <button type="button" class="nexus-btn-secondary" @click="retry">重试</button>
       </div>
       <div
@@ -667,7 +667,7 @@ function goRacer(): void {
           v-if="deployError"
           class="space-y-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300"
         >
-          <div>{{ deployError }}</div>
+          <div>{{ maskDeploymentText(deployError, ui.privacyMask, chosenNode) }}</div>
           <label v-if="!hardwareBlocked && /显存|磁盘|防爆|上限|force_override/i.test(deployError)" class="flex cursor-pointer items-center gap-2 font-medium">
             <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
             <span>我已知晓爆显存或爆盘风险，强制覆盖安全红线部署</span>

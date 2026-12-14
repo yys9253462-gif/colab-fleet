@@ -4,6 +4,7 @@ import { RECIPE_NAME_LIMIT } from "./recipeName";
 import "./recipeDialogs.css";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
+import { formatDeploymentNode, formatNodeLabel } from "@/shared/utils/format";
 // 模型配方广场主页面（54 款全模态旗舰置顶排序、语音转写场景快筛、显卡档位快筛、星标收藏、多模型并排对比、显存矩阵与社区导入）
 import { computed, defineAsyncComponent, nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -312,7 +313,12 @@ function formatNodeTag(node: PoolNodeOut): string {
       ? `[忙·${models.length}模型]`
       : `[忙·${models[0].split("/").pop()?.slice(0, 10)}]`
     : isDiscoveredCloud(node) ? "[占用待核实]" : "[空闲]";
-  return `${srcTag}${tag} ${node.name} (${node.vram_total_gb.toFixed(1)} GB)`;
+  return `${srcTag}${tag} ${formatNodeLabel(node, ui.privacyMask)} (${node.vram_total_gb.toFixed(1)} GB)`;
+}
+
+function runningNodeLabel(dep: RecipeDeploymentOut): string {
+  const host = nodes.value.find(node => node.id === dep.node_id && node.mode === dep.mode);
+  return formatDeploymentNode(dep, host, ui.privacyMask);
 }
 
 function refreshAll(): void {
@@ -640,7 +646,7 @@ function refreshAll(): void {
             class="flex flex-wrap items-center justify-between gap-2 text-xs"
           >
             <span class="truncate font-mono font-medium text-nexus-text">{{ dep.model_name }}</span>
-            <span class="shrink-0 text-nexus-muted">{{ dep.node_name }}</span>
+            <span class="shrink-0 text-nexus-muted">{{ runningNodeLabel(dep) }}</span>
           </li>
         </ul>
       </div>

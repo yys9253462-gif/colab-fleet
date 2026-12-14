@@ -6,9 +6,10 @@ import {
 } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskDeploymentText } from "@/shared/utils/format";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
-import { adaptLiveStatusTextForModality, CONTEXT_PRESETS, resolveStartupProgress } from "./vramEstimate";
+import { adaptLiveStatusTextForModality, awaitingOnlineProbe, CONTEXT_PRESETS, resolveStartupProgress } from "./vramEstimate";
 import DeploymentStartupProgress from "./DeploymentStartupProgress.vue";
 import { classifyLogLineTone, diagnoseDeploymentLogs, type DiagnosisActionKind } from "./deployDiagnostics";
 import {
@@ -30,7 +31,7 @@ type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type LiveStatus = components["schemas"]["DeploymentLiveStatusResponse"];
 const props = defineProps<{
-  deployment: Pick<RecipeDeploymentOut, "id" | "status" | "created_at" | "ready_at" | "elapsed_seconds" | "model_name" | "logs">;
+  deployment: Pick<RecipeDeploymentOut, "id" | "status" | "created_at" | "ready_at" | "elapsed_seconds" | "model_name" | "logs" | "mode" | "node_id" | "node_name">;
   hostNode?: PoolNodeOut | null;
   protocol: string;
   liveStatus?: LiveStatus | null;
@@ -55,14 +56,18 @@ const nowTickMs = ref(Date.now());
 const frozenEndMs = ref<number | null>(null);
 let elapsedTimer: number | null = null;
 
+function displayText(text?: string) {
+  return maskDeploymentText(text, ui.privacyMask, props.hostNode, props.deployment);
+}
 const logLines = computed<string[]>(() => {
-  if (liveStatus.value?.recent_logs?.length) return liveStatus.value.recent_logs;
-  return props.deployment.logs || [];
+  const recent = liveStatus.value?.recent_logs;
+  return (recent?.length ? recent : props.deployment.logs || []).map(displayText);
 });
 
 const logsPlainText = computed(() => logLines.value.join("\n"));
 
-const startupProgress = computed(() => resolveStartupProgress(liveStatus.value));
+const waitingForProbe = computed(() => awaitingOnlineProbe(liveStatus.value, props.deployment));
+const startupProgress = computed(() => resolveStartupProgress(liveStatus.value, props.deployment));
 
 // 重启和失败记录也可能带有上次的 ready_at，进度以本次实时状态为准。
 const isStopped = computed(() => isDeploymentStopped(props.deployment.status, liveStatus.value?.stage));
@@ -74,7 +79,7 @@ const isFailed = computed(() => isDeploymentFailure(props.deployment.status, liv
 
 // 实时根据日志与状态生成中文排障诊断卡（就绪后不再显示）
 const diagnosis = computed(() => {
-  if (isReady.value || isStopped.value) return null;
+  if (isReady.value || isStopped.value || waitingForProbe.value) return null;
   return diagnoseDeploymentLogs(logLines.value, isFailed.value ? "failed" : liveStatus.value?.stage, CONTEXT_PRESETS);
 });
 
@@ -90,14 +95,15 @@ const adaptedStatus = computed(() =>
     props.protocol,
     props.deployment.model_name,
     isReady.value ? "ready" : liveStatus.value?.stage,
-    liveStatus.value?.stage_label,
-    liveStatus.value?.hint,
+    displayText(liveStatus.value?.stage_label),
+    displayText(liveStatus.value?.hint),
     startupProgress.value
   )
 );
 
 const stageText = computed(() => {
   if (isStopped.value) return "已停服";
+  if (waitingForProbe.value && liveStatus.value?.stage === "starting") return "等待探活确认";
   if (isFailed.value && !liveStatus.value) return "部署失败";
   if (isReady.value) {
     return liveStatus.value?.latency_ms
@@ -107,7 +113,7 @@ const stageText = computed(() => {
   return adaptedStatus.value.stageLabel;
 });
 
-const effectiveReadyAt = computed(() => isReady.value || isFailed.value || isStopped.value
+const effectiveReadyAt = computed(() => isReady.value || isFailed.value || isStopped.value || waitingForProbe.value
   ? liveStatus.value?.ready_at || props.deployment.ready_at
   : undefined
 );
@@ -138,6 +144,7 @@ const elapsedSeconds = computed(() =>
 );
 
 const elapsedBadgeText = computed(() => {
+  if (waitingForProbe.value) return effectiveReadyAt.value ? `启动耗时 ${formatHumanDuration(elapsedSeconds.value)}` : "启动耗时未知";
   if (isReady.value) return `总耗时 ${formatHumanDuration(elapsedSeconds.value)}`;
   if (isFailed.value) return `耗时 ${formatHumanDuration(elapsedSeconds.value)}`;
   return `已耗时 ${formatTimerClock(elapsedSeconds.value)}`;
@@ -164,7 +171,7 @@ function startElapsedTimer(): void {
 }
 
 watch(
-  () => [isReady.value, isFailed.value || isStopped.value] as const,
+  () => [isReady.value, isFailed.value || isStopped.value || waitingForProbe.value] as const,
   ([ready, failed]) => {
     if (ready || failed) {
       if (frozenEndMs.value === null) {
@@ -261,11 +268,11 @@ onBeforeUnmount(stopElapsedTimer);
         {{ isStopped ? "该模型已正常停服，部署进度不再刷新。" : adaptedStatus.hint }}
       </p>
       <p v-if="pollError && !isFailed" role="alert" class="break-words text-xs text-amber-800 dark:text-amber-300">
-        部署进度刷新失败。{{ pollError }}
+        部署进度刷新失败。{{ displayText(pollError) }}
       </p>
 
       <!-- 四阶段可视化搭建进度轨（下发装引擎 → 架构与核函数 → 拉取权重与显存加载 → 端口就绪） -->
-      <div v-if="!isStopped" class="grid grid-cols-2 gap-1.5 pt-0.5 sm:grid-cols-4" aria-label="模型搭建四阶段进度">
+      <div v-if="!isStopped && !waitingForProbe" class="grid grid-cols-2 gap-1.5 pt-0.5 sm:grid-cols-4" aria-label="模型搭建四阶段进度">
         <div
           v-for="(ms, idx) in DEPLOY_MILESTONES"
           :key="ms.step"

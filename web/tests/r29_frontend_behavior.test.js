@@ -116,6 +116,82 @@ async function renderSfcWithSetup(rel, setupBindings, propsData, components = {}
 
 const flushMicrotasks = () => new Promise((resolve) => setImmediate(resolve));
 
+test("在线同型号卡的可见名称和置顶按钮按节点区分，隐私关闭后恢复原名", async () => {
+  const ui = vue.reactive({ privacyMask: true });
+  const gpu = "G4-Blackwell-96GB";
+  const props = {
+    items: ["甲号", "乙号", "甲号"].map((alias, i) => ({
+      node: { id: "node-private-" + i, name: `竞速胜出 ${gpu}（${alias}）`, gpu_type: gpu, mode: "simulation" },
+      usedGb: 12, totalGb: 96, busyModels: ["演练模型"]
+    })),
+    idleCount: 0, nowMs: Date.now(), hasPinnedResults: false, deploymentsLoading: false,
+    pinnedId: "", pinnedMode: ""
+  };
+  const rel = "features/deployments/OnlineNodesBanner.vue";
+  const source = loadTs("features/recipes/nodeSource.ts");
+  const setup = loadSfcSetup(rel, ["vramPct", "vramTone", "toggleFromCard", "emit"], {
+    vue, "@/shared/stores/uiStore": { useUiStore: () => ui },
+    "@/shared/utils/format": formatUtil, "@/features/accounts/remoteNode": {}, "../recipes/nodeSource": source
+  }, { defineProps: () => props, defineEmits: () => () => {} });
+  const render = () => renderSfcWithSetup(rel, { ...setup, ...source, ...formatUtil, ui }, props,
+    { Cloud: iconStub, NodeChip: iconStub, Pin: iconStub, Server: iconStub, Terminal: iconStub, Thermometer: iconStub, NodeExpiryCountdown: iconStub });
+  const html = await render();
+  const labels = [...html.matchAll(/aria-label="置顶 (.*?) 的模型"/g)].map(m => m[1]);
+  assert.equal(new Set(labels).size, 3);
+  for (const label of labels) {
+    assert.ok(label.includes(gpu));
+    assert.ok(html.includes(">" + label + "</strong>"));
+  }
+  assert.doesNotMatch(html, /甲号|乙号|node-private-/);
+  ui.privacyMask = false;
+  assert.ok((await render()).includes(props.items[0].node.name));
+});
+
+for (const [rel, prefix] of [
+  ["features/recipes/DeployProgressPanel.vue", "./"],
+  ["features/deployments/DeploymentCard.vue", "../recipes/"]
+]) {
+  test(rel + " 实时与历史日志显示、诊断及复制跟随隐私开关", () => {
+    const ui = vue.reactive({ privacyMask: true });
+    const old = "竞速胜出 G4-96GB（历史别名）";
+    const saved = ["选定目标显卡：" + old + "（G4-96GB，总显存 96 GB）", "CUDA out of memory " + old];
+    const recent = ["CUDA out of memory 演练新节点 甲号 203.0.113.20 admin_user auser@example.invalid"];
+    const props = vue.reactive({
+      deployment: { id: "demo", node_id: "node-1", node_name: old, status: "starting", logs: saved },
+      liveStatus: { stage: "starting", ready: false, recent_logs: [] },
+      active: true
+    });
+    const scope = vue.effectScope();
+    try {
+      const setup = scope.run(() => loadSfcSetup(rel, ["logLines", "logsPlainText", "diagnosis"], {
+        vue: { ...vue, onBeforeUnmount: () => {} },
+        "@/shared/stores/uiStore": { useUiStore: () => ui },
+        "@/shared/utils/format": formatUtil,
+        "../playground/audioCapabilities": { deploymentAudioProtocol: () => "openai-chat" },
+        ...Object.fromEntries(["deployProgress", "vramEstimate", "deployDiagnostics", "nodeSource"]
+          .map(name => [prefix + name, loadTs("features/recipes/" + name + ".ts")]))
+      }, { defineProps: () => props, defineEmits: () => () => {}, window: { setInterval: () => 1, clearInterval() {} } }));
+      for (const lines of [saved, recent]) {
+        if (lines === recent) {
+          props.hostNode = { id: "node-1", name: "演练新节点", account_alias: "甲号", ssh_user: "admin_user" };
+          props.liveStatus.recent_logs = recent;
+        }
+        assert.equal(setup.logsPlainText.value, setup.logLines.value.join("\n"));
+        assert.match(setup.logsPlainText.value, /CUDA out of memory/);
+        assert.doesNotMatch(setup.logsPlainText.value, /历史别名|演练新节点|甲号|203\.0\.113\.20|admin_user|auser@/);
+        assert.equal(setup.diagnosis.value.matchedLine, setup.logLines.value.at(-1));
+        ui.privacyMask = false;
+        assert.equal(setup.logsPlainText.value, lines.join("\n"));
+        ui.privacyMask = true;
+      }
+      assert.deepEqual(props.deployment.logs, saved);
+      assert.deepEqual(props.liveStatus.recent_logs, recent);
+    } finally {
+      scope.stop();
+    }
+  });
+}
+
 function makeFakeMutation() {
   return (opts) => {
     const isPending = vue.ref(false);
@@ -1089,6 +1165,12 @@ test("E-01 & E-02 & E-04 & E-05：PoolNodesSection 真实渲染验证异常卡�
 
     const [sshErr, unconfirmed, stopped72h, runningMissing] = nodes;
 
+    // 列表和二次确认使用同一卡号，避免同型号卡切换时误选。
+    const copy = nodeReleaseMod.nodeStopCopy(unconfirmed, true);
+    assert.ok(copy.description.includes(formatUtil.formatNodeLabel(unconfirmed, true)));
+    assert.ok(!copy.description.includes(unconfirmed.name));
+    assert.ok(nodeReleaseMod.nodeStopCopy(unconfirmed, false).description.includes(unconfirmed.name));
+
     // E-05 行为断言：72h 已确认停机留痕卡绝不标为 isAccountMissing 或 attention
     assert.equal(setup.isVerifiedStoppedCloud(stopped72h), true);
     assert.equal(setup.isAccountMissing(stopped72h), false);
@@ -1408,6 +1490,7 @@ test("E-07：TuningReconfigureModal 与 MediaTuningFields 加载音色库且打�
         {
           vue,
           "./tuningVoice": tuningVoice,
+          "@/shared/utils/format": formatUtil,
           "../playground/audioCapabilities": audioCapsMod,
           "../recipes/nodeSource": { isSshNode: () => false },
           "../recipes/useVramMatrix": { useVramMatrix: () => ({}), describeEstimate: () => "" },

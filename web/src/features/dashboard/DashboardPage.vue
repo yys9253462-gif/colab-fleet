@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { maskAccountAlias } from "@/shared/utils/format";
+import { formatDeploymentNode, formatNodeLabel, maskAccountAlias } from "@/shared/utils/format";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 // 账户余额、计费、消耗与运行资源共用当前工作区的查询快照。
 import { computed, ref } from "vue";
@@ -373,15 +373,16 @@ function resolveDeploymentAction(dep: RecipeDeploymentOut): {
   return { modality: "chat", label: "试聊", icon: MessageSquare, iconClass: "text-blue-500" };
 }
 
-function displayNodeName(name?: string | null): string {
-  return name ? maskAccountAlias(name, ui.privacyMask) : "";
+function displayNodeName(dep: RecipeDeploymentOut): string {
+  const host = allNodes.value.find(node => node.id === dep.node_id && node.mode === dep.mode);
+  return formatDeploymentNode(dep, host, ui.privacyMask);
 }
 
 function formatNodeSubtitle(node: PoolNodeOut): string {
   const parts: string[] = [];
   const nameLower = node.name.toLowerCase();
   const gpuClean = (node.gpu_type || "").trim();
-  if (gpuClean && !nameLower.includes(gpuClean.toLowerCase())) {
+  if (!ui.privacyMask && gpuClean && !nameLower.includes(gpuClean.toLowerCase())) {
     parts.push(gpuClean);
   }
   parts.push(
@@ -408,6 +409,7 @@ function nodeStatusMeta(status: string): { label: string; tone: StatusTone; puls
 function deployOnNode(node: PoolNodeOut): void {
   draftStore.setDeployNodeDraft({
     nodeId: node.id,
+    nodeMode: node.mode,
     nodeName: node.name,
     gpuType: node.gpu_type,
     vramTotalGb: node.vram_total_gb,
@@ -698,9 +700,9 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
               <div
                 v-if="runningDeployments.length > 1"
                 class="model-caption mt-1 text-xs text-nexus-muted"
-                :title="`${displayNodeName(dep.node_name)} · ${formatEngineLabel(dep)} · ${formatShortTime(dep.created_at)}`"
+                :title="`${displayNodeName(dep)} · ${formatEngineLabel(dep)} · ${formatShortTime(dep.created_at)}`"
               >
-                {{ displayNodeName(dep.node_name) }} · {{ formatEngineLabel(dep) }} · {{ formatShortTime(dep.created_at) }}
+                {{ displayNodeName(dep) }} · {{ formatEngineLabel(dep) }} · {{ formatShortTime(dep.created_at) }}
               </div>
             </div>
             <button
@@ -711,7 +713,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
               {{ resolveDeploymentAction(dep).label }} <ArrowUpRight aria-hidden="true" class="size-3.5" />
             </button>
             <dl v-if="runningDeployments.length === 1" class="model-details">
-              <div><dt>承载显卡</dt><dd>{{ displayNodeName(dep.node_name) || "未关联" }}</dd></div>
+              <div><dt>承载显卡</dt><dd>{{ displayNodeName(dep) || "未关联" }}</dd></div>
               <div><dt>推理引擎</dt><dd>{{ formatEngineLabel(dep) }}</dd></div>
               <div><dt>部署时间</dt><dd class="num-tabular">{{ formatShortTime(dep.created_at) }}</dd></div>
             </dl>
@@ -759,7 +761,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           <div class="node-heading">
             <GpuIllustration class="node-art" :source="node.source_type" :inactive="false" />
             <div class="node-identity">
-              <h3 :title="maskAccountAlias(node.name, ui.privacyMask)">{{ maskAccountAlias(node.name, ui.privacyMask) }}</h3>
+              <h3 :title="formatNodeLabel(node, ui.privacyMask)">{{ formatNodeLabel(node, ui.privacyMask) }}</h3>
               <StatusBadge
                 :label="nodeStatusMeta(node.status).label"
                 :tone="nodeStatusMeta(node.status).tone"

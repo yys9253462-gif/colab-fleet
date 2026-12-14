@@ -9,6 +9,30 @@ const compiling = "Compiling ...: 82%|████   |";
 const resolve = (stage, startup_progress, logs = []) =>
   ui.resolveStartupProgress({ stage, startup_progress, recent_logs: logs });
 
+test("在线模型探针暂时未就绪时不回放残留编译、加载或下载进度", () => {
+  const ready_at = "2026-01-01T00:03:00Z";
+  for (const status of ["running", "deployed"]) {
+    for (const log of ["Compiling: 100%|████| 50/50", loading, download]) {
+      const probe = { stage: "starting", ready: false, process_alive: true, recent_logs: [log] };
+      assert.equal(ui.resolveStartupProgress(probe, { status }), null);
+      assert.equal(ui.resolveStartupProgress({ ...probe, ready_at }, { status, ready_at }), null);
+      assert.equal(ui.resolveStartupProgress({ ...probe, ready_at }), null);
+    }
+  }
+});
+
+test("旧就绪时间不能挡住真实重启，明确空进度不会退回日志", () => {
+  const ready_at = "2026-01-01T00:03:00Z";
+  const deployment = { status: "starting", ready_at };
+  const legacy = { stage: "loading", ready_at, recent_logs: [loading] };
+  assert.equal(ui.resolveStartupProgress(legacy, deployment).percent, 18.2);
+  const current = { ...legacy, stage: "starting", startup_progress: null };
+  assert.equal(ui.resolveStartupProgress(current, deployment), null);
+  const report = { ...legacy, startup_progress: { phase: "compiling", percent: 36 } };
+  assert.equal(ui.resolveStartupProgress(report, deployment).percent, 36);
+  assert.equal(ui.resolveStartupProgress(report, { status: "running" }).percent, 36);
+});
+
 test("A2 的旧下载信息不能遮住新分片和编译进度", () => {
   assert.equal(ui.extractDownloadProgress([download, loading]).percent, null);
   const shard = resolve("downloading", undefined, [download, loading]);

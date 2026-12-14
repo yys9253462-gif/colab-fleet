@@ -665,6 +665,7 @@ function deployWonTask(task: RacerTaskOut): void {
   if (!task.winner_node_id) return;
   draftStore.setDeployNodeDraft({
     nodeId: task.winner_node_id,
+    nodeMode: task.mode,
     gpuType: task.winner_gpu_type || undefined,
     vramTotalGb: task.winner_vram_gb || undefined,
     sourceLabel: `抢卡胜出任务 ${task.name}`

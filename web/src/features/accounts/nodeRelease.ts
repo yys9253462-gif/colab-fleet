@@ -1,5 +1,5 @@
 import type { components } from "@/shared/api/schema.generated";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { formatNodeLabel } from "@/shared/utils/format";
 import { isDiscoveredCloud, savedNodeSnapshot } from "./remoteNode";
 
 type Node = components["schemas"]["PoolNodeOut"];
@@ -59,7 +59,7 @@ export function needsReleaseCheck(node: Node): boolean {
 }
 
 export function nodeStopCopy(node: Node, privacyMask = false): { action: string; description: string } {
-  const label = node.name ? maskAccountAlias(node.name, privacyMask) : "";
+  const label = formatNodeLabel(node, privacyMask);
   if (node.mode === "simulation") {
     return { action: "停止演练", description: `将「${label}」标记为已停止，更新本站的演练记录。` };
   }

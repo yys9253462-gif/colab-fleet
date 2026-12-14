@@ -11,7 +11,7 @@ import { apiFetch, resolveApiUrl } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { formatDeploymentNode, formatNodeLabel, maskDeploymentText } from "@/shared/utils/format";
 import { deploymentAudioProtocol, playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import DeploymentOverview from "./DeploymentOverview.vue";
@@ -191,6 +191,15 @@ function hostNodeFor(deployment: RecipeDeploymentOut) {
   return nodes.value.find(node => node.id === deployment.node_id && node.mode === deployment.mode);
 }
 
+function displayNode(dep: RecipeDeploymentOut) {
+  return formatDeploymentNode(dep, hostNodeFor(dep), ui.privacyMask);
+}
+
+function deploymentMessage(depId: string, message?: string) {
+  const dep = deployments.value.find(d => d.id === depId);
+  return maskDeploymentText(message, ui.privacyMask, dep && hostNodeFor(dep), dep);
+}
+
 function isActiveStatus(st: string): boolean {
   const s = (st || "").toLowerCase();
   return s !== "stopped" && s !== "failed";
@@ -201,12 +210,12 @@ const progressId = ref("");
 const progressTarget = computed(() => {
   const dep = deployments.value.find(d => d.id === progressId.value);
   if (!dep) return null;
-  const { id, status, created_at, ready_at, elapsed_seconds, model_name, logs } = dep;
+  const { id, status, created_at, ready_at, elapsed_seconds, model_name, logs, node_id, node_name, mode } = dep;
   return {
-    deployment: { id, status, created_at, ready_at, elapsed_seconds, model_name, logs },
+    deployment: { id, status, created_at, ready_at, elapsed_seconds, model_name, logs, node_id, node_name, mode },
     host: hostNodeFor(dep),
     name: dep.recipe_name || model_name,
-    nodeName: dep.node_name,
+    nodeName: displayNode(dep),
     protocol: deploymentAudioProtocol(dep.gateway_access?.protocol, dep.tuning_protocol || "openai-chat")
   };
 });
@@ -287,7 +296,7 @@ const filteredDeployments = computed(() => {
       : deployments.value;
   const q = debouncedSearch.value.trim().toLowerCase();
   if (!q) return base;
-  return base.filter((d) => `${d.model_name} ${d.recipe_name} ${d.node_name} ${d.id}`.toLowerCase().includes(q));
+  return base.filter((d) => `${d.model_name} ${d.recipe_name} ${displayNode(d)} ${d.id}`.toLowerCase().includes(q));
 });
 
 // 在筛选之后、分页之前稳定分组，不改查询缓存和探活顺序。
@@ -348,7 +357,7 @@ const remoteMatches = computed(() => {
   if (statusFilter.value !== "active" && statusFilter.value !== "all") return [];
   const query = debouncedSearch.value.trim().toLowerCase();
   return !query ? remoteModels.value : remoteModels.value.filter(({ name, node }) =>
-    [name, node.name, node.gpu_type].some(text => text?.toLowerCase().includes(query))
+    [name, formatNodeLabel(node, ui.privacyMask), node.gpu_type].some(text => text?.toLowerCase().includes(query))
   );
 });
 
@@ -449,9 +458,9 @@ async function refreshProbe(depId: string): Promise<void> {
   const name = deployments.value.find(d => d.id === depId)?.model_name || depId;
   if (success) {
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
-    ui.notify("success", `「${name}」实时遥测已刷新`, liveMap[depId]?.stage_label);
+    ui.notify("success", `「${name}」实时遥测已刷新`, deploymentMessage(depId, liveMap[depId]?.stage_label));
   } else {
-    ui.notify("error", `「${name}」探活失败`, probeErrors[depId]);
+    ui.notify("error", `「${name}」探活失败`, deploymentMessage(depId, probeErrors[depId]));
   }
 }
 
@@ -595,7 +604,7 @@ const rotateKeyMutation = useMutation({
     ui.notify("success", `模型「${updated.model_name}」专属密钥已重签`, "请立即复制保存新明文密钥");
     void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
   },
-  onError: (err) => ui.notify("error", "重签密钥失败", err instanceof Error ? err.message : undefined)
+  onError: (err, id) => ui.notify("error", "重签密钥失败", deploymentMessage(id, err instanceof Error ? err.message : undefined))
 });
 
 const heartbeatMutation = useMutation({
@@ -606,11 +615,12 @@ const heartbeatMutation = useMutation({
     );
   },
   onSuccess: (res, nodeId) => {
+    const host = nodeById.value.get(nodeId);
     if (res.ok) {
-      ui.notify("success", res.message || "心跳探测成功", res.token_refreshed ? "已刷新云端代理令牌" : undefined);
+      ui.notify("success", maskDeploymentText(res.message, ui.privacyMask, host) || "心跳探测成功", res.token_refreshed ? "已刷新云端代理令牌" : undefined);
     } else {
-      const title = isSshNode(nodeById.value.get(nodeId)) ? "自有主机连通自检失败" : "节点心跳探测失败";
-      ui.notify("error", title, res.message || res.error_message);
+      const title = isSshNode(host) ? "自有主机连通自检失败" : "节点心跳探测失败";
+      ui.notify("error", title, maskDeploymentText(res.message || res.error_message, ui.privacyMask, host));
     }
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
   },
@@ -619,7 +629,7 @@ const heartbeatMutation = useMutation({
     ui.notify(
       "error",
       isSshNode(targetNode) ? "自有主机连通自检失败" : "发送立即心跳失败",
-      err instanceof Error ? err.message : undefined
+      err instanceof Error ? maskDeploymentText(err.message, ui.privacyMask, targetNode) : undefined
     );
   },
   onSettled: (_result, _error, nodeId) => {
@@ -644,17 +654,17 @@ const keepAliveMutation = useMutation({
     });
   },
   onSuccess: (res, payload) => {
-    const safeNodeName = maskAccountAlias(payload.node.name, ui.privacyMask);
+    const safeNodeName = formatNodeLabel(payload.node, ui.privacyMask);
     ui.notify(
       "success",
-      res?.message ||
+      maskDeploymentText(res?.message, ui.privacyMask, payload.node) ||
         (payload.enabled
           ? `已更新「${safeNodeName}」自动保活（每 ${Math.round(payload.intervalSeconds / 60)} 分钟）`
           : `已关闭「${safeNodeName}」自动保活`)
     );
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
   },
-  onError: (err) => ui.notify("error", "更新自动保活设置失败", err instanceof Error ? err.message : undefined),
+  onError: (err, { node }) => ui.notify("error", "更新自动保活设置失败", err instanceof Error ? maskDeploymentText(err.message, ui.privacyMask, node) : undefined),
   onSettled: (_result, _error, { node }) => {
     updatingKeepAlive.delete(node.id);
   }
@@ -675,7 +685,7 @@ const stopMutation = useMutation({
     autoProbedIds.delete(depId);
     discardProbe(depId);
     stopTarget.value = null;
-    ui.notify("success", res.message || "模型已安全下线停服");
+    ui.notify("success", deploymentMessage(depId, res.message) || "模型已安全下线停服");
     void (async () => {
       // 先取消旧在途部署查询并同步收敛两路缓存，防止迟到旧活跃查询把刚停服模型复活或残留计数。
       await queryClient.cancelQueries({ queryKey: ["recipe-deployments"] });
@@ -700,7 +710,7 @@ const stopMutation = useMutation({
       ]);
     })();
   },
-  onError: (err) => ui.notify("error", "下线模型失败", err instanceof Error ? err.message : undefined)
+  onError: (err, id) => ui.notify("error", "下线模型失败", deploymentMessage(id, err instanceof Error ? err.message : undefined))
 });
 
 const pruneMutation = useMutation({
@@ -744,6 +754,7 @@ function handleNavigateFix(routePath: "/workbench" | "/settings", dep: RecipeDep
 function pickModelForIdleNode(node: PoolNodeOut): void {
   draftStore.setDeployNodeDraft({
     nodeId: node.id,
+    nodeMode: node.mode,
     nodeName: node.name,
     gpuType: node.gpu_type,
     vramTotalGb: node.vram_total_gb,
@@ -920,7 +931,7 @@ function refreshAll(): void {
       <ul>
         <li v-for="item of remoteMatches" :key="item.node.id + ':' + item.name">
           <strong>{{ item.name }}</strong>
-          <span>{{ maskAccountAlias(item.node.name, ui.privacyMask) }}</span>
+          <span>{{ formatNodeLabel(item.node, ui.privacyMask) }}</span>
         </li>
       </ul>
     </section>
@@ -1038,7 +1049,7 @@ function refreshAll(): void {
       v-if="progressTarget"
       open
       :title="`部署进度 · ${progressTarget.name}`"
-      :subtitle="`承载节点 ${maskAccountAlias(progressTarget.nodeName, ui.privacyMask)} · 关闭窗口不会中断部署`"
+      :subtitle="`承载节点 ${progressTarget.nodeName} · 关闭窗口不会中断部署`"
       size="lg"
       @close="progressId = ''"
     >
@@ -1080,7 +1091,7 @@ function refreshAll(): void {
     <ConfirmActionModal
       :open="Boolean(stopTarget)"
       title="确认下线停服在线模型"
-      :description="`即将停止运行在「${maskAccountAlias(stopTarget?.node_name || '', ui.privacyMask)}」上的模型「${stopTarget?.model_name || ''}」，释放显存并关闭对应推理路由。`"
+      :description="`即将停止运行在「${stopTarget ? displayNode(stopTarget) : ''}」上的模型「${stopTarget?.model_name || ''}」，释放显存并关闭对应推理路由。`"
       :bullets="['远端推理进程与端口将被安全清理，绑定专属密钥同步停用', '显卡节点本身保持在线不被释放，可随时部署新模型']"
       tone="danger"
       confirm-label="确认下线停服"

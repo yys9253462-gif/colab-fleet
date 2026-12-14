@@ -1,5 +1,6 @@
 """仅用合成模型回执验证在线模型的布局、密钥显隐与按钮，禁止下发实际操作。"""
 
+import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -98,17 +99,26 @@ class ModelCardLayoutTest(unittest.TestCase):
                         cards = page.locator("article.deployment")
                         expect(cards).to_have_count(2)
                         expect(cards.first).to_contain_text("已就绪")
-                        expect(cards.first.get_by_text("演练占位内容A2", exact=True)).to_be_visible()
-                        expect(cards.nth(1).get_by_text("演练占位内容A6", exact=True)).to_be_visible()
+                        for card in (cards.first, cards.nth(1)):
+                            expect(card.get_by_text("••••••••", exact=True)).to_be_visible()
+                            self.assertNotIn("演练占位内容", card.inner_html())
+                        names = page.locator(".node-summary .node-name strong")
+                        expect(names).to_have_count(2)
+                        self.assertEqual(len(set(names.all_text_contents())), 2)
+                        for name in names.all_text_contents():
+                            self.assertIn("G4-Blackwell-96GB", name)
+                            self.assertNotRegex(name, r"A[26]")
                         cards.first.get_by_role("button", name="复制专属接口密钥", exact=True).click()
                         self.assertTrue(page.evaluate("window.copiedValue === '演练占位内容A2'"))
+                        expect(cards.first.get_by_text("••••••••", exact=True)).to_be_visible()
+                        page.get_by_title(re.compile(".*隐私.*")).filter(visible=True).first.click()
                         expect(cards.first.get_by_text("演练占位内容A2", exact=True)).to_be_visible()
+                        expect(cards.nth(1).get_by_text("演练占位内容A6", exact=True)).to_be_visible()
+                        self.assertTrue(all(re.search(r"（A[26]）$", name) for name in names.all_text_contents()))
                         self.assertEqual(cards.first.get_by_role("group", name="显卡运行状态").count(), 1)
                         self.assertEqual(cards.first.get_by_role("group", name="账号与续航").count(), 1)
                         expect(cards.first.get_by_role("progressbar", name="显存占用率")).to_have_attribute("aria-valuenow", "49")
                         expect(cards.nth(1).get_by_role("region", name="推理速度")).to_contain_text("112.4")
-                        names = page.locator(".node-summary .node-name strong")
-                        expect(names).to_have_count(2)
                         self.assertTrue(names.evaluate_all(
                             "els => els.every(el => el.scrollWidth <= el.clientWidth + 1)"
                         ), "两张同型号卡的名称末尾应完整显示账号")

@@ -31,6 +31,7 @@ export interface RacerTargetDraft {
 export interface DeployNodeDraft {
   /** 预锁定的在线显卡节点编号 */
   nodeId: string;
+  nodeMode?: string;
   /** 显卡节点展示名称 */
   nodeName?: string;
   /** 显卡型号名称 */

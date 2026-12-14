@@ -4,7 +4,28 @@ import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import ts from "typescript";
 import * as vue from "vue";
-import { maskAccountAlias } from "../src/shared/utils/format.ts";
+import { formatDeploymentNode, formatNodeLabel, maskAccountAlias, maskDeploymentText } from "../src/shared/utils/format.ts";
+
+test("部署日志遮盖独立短别名，同时保留引擎名、阶段计数和小数", () => {
+  const message = "账号 A 主机 1 CUDA out of memory，分片 10/31，12.1 GB，1%";
+  const host = { account_alias: "A", name: "1" };
+  const safe = maskDeploymentText(message, true, host);
+  assert.match(safe, /CUDA out of memory，分片 10\/31，12\.1 GB，1%/);
+  assert.doesNotMatch(safe, /账号 A|主机 1/);
+  assert.equal(maskDeploymentText(message, false, host), message);
+});
+
+test("显卡编号不随名称和顺序变动，异模式或缺失的节点不会复用其他卡的型号", () => {
+  const card = { id: "same", name: "演练卡", mode: "simulation", gpu_type: "L4" };
+  const dep = { node_id: card.id, node_name: "旧卡名", mode: card.mode };
+  const label = formatNodeLabel(card, true);
+  assert.equal(formatDeploymentNode(dep, card, true), label);
+  assert.notEqual(formatNodeLabel({ ...card, mode: "live" }, true), label);
+  assert.equal(formatNodeLabel({ ...card, name: "改名" }, true), label);
+  assert.equal(formatDeploymentNode(dep, card, false), dep.node_name);
+  assert.doesNotMatch(formatDeploymentNode(dep, { ...card, mode: "live" }, true), /L4|演练卡|旧卡名/);
+  assert.doesNotMatch(formatDeploymentNode(dep, undefined, true), /L4|演练卡|旧卡名/);
+});
 
 // 在独立上下文加载真实组合函数，窗口、请求和路由替身均不接触系统或真实账号。
 function isolated(source, imports = {}, globals = {}) {

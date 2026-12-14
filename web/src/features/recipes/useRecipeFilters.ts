@@ -3,6 +3,7 @@ import { useRoute } from "vue-router";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
+import { formatNodeLabel } from "@/shared/utils/format";
 import {
   computeRecipeRecommendRank,
   extractRecipeCapabilityBadges,
@@ -189,7 +190,9 @@ export function useRecipeFilters(
       ui.notify(
         "info",
         draft.nodeId
-          ? `已按显卡「${draft.nodeName || draft.nodeId}」的空卡容量筛选默认配方`
+          ? `已按显卡「${formatNodeLabel({
+              id: draft.nodeId, mode: draft.nodeMode, name: draft.nodeName || draft.nodeId, gpu_type: draft.gpuType || ""
+            }, ui.privacyMask)}」的空卡容量筛选默认配方`
           : `已为您定位至「${CATEGORY_LABEL_MAP[draft.category || ""] || "目标"}」模型分区`
       );
     }

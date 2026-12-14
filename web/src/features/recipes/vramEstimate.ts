@@ -596,10 +596,22 @@ export function extractDownloadProgress(logs?: string[] | null): DownloadProgres
   return { percent, speedText, summaryText };
 }
 
-export function resolveStartupProgress(live?: LiveStatus | null): StartupDisplay | null {
+type StartupDeployment = Pick<components["schemas"]["RecipeDeploymentOut"], "status" | "ready_at">;
+
+// 在线进程短暂未响应时，探针仍可能返回 starting 和启动期的旧日志。
+// 重启、重配可能沿用旧 ready_at，列表明确处于启动中时仍允许旧接口提供进度。
+export function awaitingOnlineProbe(live?: LiveStatus | null, deployment?: StartupDeployment): boolean {
+  if (!live || live.ready || live.startup_progress || ["failed", "stopped", "ready"].includes(live.stage)) return false;
+  return deployment?.status
+    ? ["running", "deployed"].includes(deployment.status)
+    : Boolean(live.ready_at || deployment?.ready_at);
+}
+
+export function resolveStartupProgress(live?: LiveStatus | null, deployment?: StartupDeployment): StartupDisplay | null {
   if (!live || live.ready || !["starting", "deploying", "downloading", "loading", "compiling"].includes(live.stage)) return null;
   const { stage, startup_progress: report } = live;
   if (report && isMeasuredStage(report.phase)) return displayProgress(report.phase, report);
+  if (report !== undefined || awaitingOnlineProbe(live, deployment)) return null;
   const old = legacyProgress(live.recent_logs);
   if (old && isMeasuredStage(old.phase) && !(stage === "compiling" && old.phase !== "compiling") &&
       !(stage === "loading" && old.phase === "downloading")) return displayProgress(old.phase, old);

@@ -279,10 +279,11 @@ test("五大核心页面录屏隐私打码覆盖齐全",()=>{
   assert.ok(!formatUtil.maskPrivacyText("节点「美西A100」通过 m-s-abcd1234 失败", true, [{ value: "美西A100", kind: "alias" }]).includes("美西A100"));
   assert.ok(!formatUtil.maskPrivacyText("节点「美西A100」通过 m-s-abcd1234 失败", true).includes("m-s-abcd1234"));
   match(feature("dashboard/DashboardPage"), /maskAccountAlias\(node\.account_alias,\s*ui\.privacyMask\)/);
-  match(feature("dashboard/DashboardPage"), /displayNodeName\(dep\.node_name\)/);
+  match(feature("dashboard/DashboardPage"), /formatDeploymentNode\(dep, host, ui\.privacyMask\)/);
   match(feature("accounts/AccountBatchesModal"), /maskAccountAlias\(props\.account\.alias,\s*ui\.privacyMask\)/);
-  match(feature("accounts/GpuPoolPage"), /displayNodeName\(pendingDeleteNode\?\.name\)/);
-  match(feature("accounts/GpuPoolPage"), /displayNodeName\(pendingForceDeleteNode\?\.name\)/);
+  match(feature("accounts/GpuPoolPage"), /formatNodeLabel\(node, ui\.privacyMask\)/);
+  match(feature("accounts/GpuPoolPage"), /displayNodeName\(pendingDeleteNode\)/);
+  match(feature("accounts/GpuPoolPage"), /displayNodeName\(pendingForceDeleteNode\)/);
   match(feature("racer/RacerAccountPicker"), /maskAccountAlias\(acc\.alias,\s*ui\.privacyMask\)/);
   match(feature("racer/RacerPage"), /maskAccountAlias\(acc\.alias,\s*ui\.privacyMask\)/);
   match(feature("racer/ZeroCUT4Form"), /maskAccountAlias\(account\.alias,\s*ui\.privacyMask\)/);

@@ -5,6 +5,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import * as vue from "vue";
 import * as controls from "../src/features/deployments/tuningVoice.ts";
+import * as formatUtil from "../src/shared/utils/format.ts";
 
 const source = name => readFileSync(new URL("../src/features/deployments/" + name, import.meta.url), "utf8");
 
@@ -55,6 +56,7 @@ test("热调弹窗在音色库不可用时保留默认音色，可更换和清�
     const form = scope.run(() => isolated(setup + "\nexport { tuning, resetNeutral, handleSave };", {
       vue,
       "./tuningVoice": controls,
+      "@/shared/utils/format": formatUtil,
       "../playground/audioCapabilities": audio,
       "../recipes/nodeSource": { isSshNode: () => false },
       "../recipes/useVramMatrix": { useVramMatrix: () => ({}) },

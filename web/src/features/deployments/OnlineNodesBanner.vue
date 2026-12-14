@@ -4,7 +4,7 @@ import NodeChip from "./NodeChip.vue";
 import type { components } from "@/shared/api/schema.generated";
 import { missingCloudReadings, type remoteNodeSummary } from "@/features/accounts/remoteNode";
 import NodeExpiryCountdown from "@/features/accounts/NodeExpiryCountdown.vue";
-import { formatShortTime, maskAccountAlias } from "@/shared/utils/format";
+import { formatNodeLabel, formatShortTime } from "@/shared/utils/format";
 import { useUiStore } from "@/shared/stores/uiStore";
 import {
   formatSshEndpoint,
@@ -87,9 +87,9 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
             <NodeChip />
             <div class="min-w-0">
               <div class="node-name">
-                <strong :title="ui.privacyMask ? undefined : item.node.name">{{ maskAccountAlias(item.node.name, ui.privacyMask) }}</strong>
+                <strong :title="ui.privacyMask ? undefined : item.node.name">{{ formatNodeLabel(item.node, ui.privacyMask) }}</strong>
                 <span
-                  v-if="item.node.gpu_type && !item.node.name.toLowerCase().includes(item.node.gpu_type.toLowerCase())"
+                  v-if="!ui.privacyMask && item.node.gpu_type && !item.node.name.toLowerCase().includes(item.node.gpu_type.toLowerCase())"
                   class="gpu-type truncate nexus-display"
                   :title="item.node.gpu_type"
                 >{{ item.node.gpu_type }}</span>
@@ -158,7 +158,7 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
             <button
               v-else-if="item.busyModels.length"
               type="button"
-              :aria-label="`置顶 ${maskAccountAlias(item.node.name, ui.privacyMask)} 的模型`"
+              :aria-label="`置顶 ${formatNodeLabel(item.node, ui.privacyMask)} 的模型`"
               :aria-pressed="pinnedId === item.node.id && pinnedMode === item.node.mode"
               :title="pinnedId === item.node.id && pinnedMode === item.node.mode ? '取消置顶并恢复默认顺序' : `将 ${item.busyModels.join('、')} 置顶`"
               class="node-pin"

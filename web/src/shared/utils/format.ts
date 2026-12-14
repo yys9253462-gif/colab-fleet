@@ -1,4 +1,5 @@
 // 星穹算力台二代统一中文格式化、隐私打码与安全剪贴板工具库
+import type { components } from "@/shared/api/schema.generated";
 
 /**
  * 格式化算力单元（CU）数值，非有限值统一回退占位符
@@ -222,6 +223,42 @@ export function maskAccountAlias(alias: string, enabled = true): string {
   const letters = Array.from(alias);
   if (letters.length < 4) return (letters.length > 1 ? letters[0] : "") + "****";
   return letters.slice(0, 2).join("") + "****" + letters[letters.length - 1];
+}
+
+type PoolNode = components["schemas"]["PoolNodeOut"];
+type NodeLabel = Pick<PoolNode, "id" | "name" | "gpu_type"> & { mode?: string };
+type DeploymentNode = Pick<components["schemas"]["RecipeDeploymentOut"], "node_id" | "node_name" | "mode">;
+
+// 仅在本页会话内编号。同名卡、同型号卡和不同模式互不混淆，切换排序、筛选或路由不重新编号。
+const nodeNumbers = new Map<string, number>();
+export function formatNodeLabel(node: NodeLabel, privacy: boolean): string {
+  if (!privacy) return node.name;
+  const gpu = node.gpu_type?.trim() || "显卡";
+  if (!node.id) return gpu;
+  const key = (node.mode || "") + ":" + node.id;
+  if (!nodeNumbers.has(key)) nodeNumbers.set(key, nodeNumbers.size + 1);
+  return `${gpu} #${String(nodeNumbers.get(key)).padStart(2, "0")}`;
+}
+
+export function formatDeploymentNode(dep: DeploymentNode, host: PoolNode | null | undefined, privacy: boolean): string {
+  return formatNodeLabel({
+    id: dep.node_id, mode: dep.mode, name: dep.node_name,
+    gpu_type: host && host.id === dep.node_id && host.mode === dep.mode ? host.gpu_type : ""
+  }, privacy);
+}
+
+// 历史部署名称可能与显卡池现名不同，节点被移除后也要覆盖原名。
+export function maskDeploymentText(
+  text: string | null | undefined, privacy: boolean, host?: PoolNode | null, dep?: DeploymentNode | null
+): string {
+  if (!text || !privacy) return text || "";
+  const names = [dep?.node_name, host?.name, host?.account_alias, host?.ssh_user, host?.ssh_host, host?.colab_endpoint]
+    .map(value => value?.trim() || "").filter(Boolean);
+  // 短别名按独立词匹配，避免 A 破坏 CUDA、1 破坏 10/31 或 12.1 等诊断依据。
+  const short = new Set(names.filter(name => /^[A-Za-z0-9]{1,3}$/.test(name)));
+  const targets = names.filter(name => !short.has(name)).map(value => ({ value, kind: "user" as const }));
+  const masked = maskPrivacyText(text, true, targets);
+  return short.size === 0 ? masked : masked.replace(/[A-Za-z0-9]+(?:[./:]\d+)*%?/g, word => short.has(word) ? "***" : word);
 }
 
 /**

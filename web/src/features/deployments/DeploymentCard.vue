@@ -33,7 +33,7 @@ import {
 } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { copyToClipboard, formatShortTime, maskAccountAlias } from "@/shared/utils/format";
+import { copyToClipboard, formatDeploymentNode, formatShortTime, maskDeploymentText } from "@/shared/utils/format";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -45,6 +45,7 @@ import type { AccountPoints } from "../accounts/poolAccountPoints";
 import { deploymentAudioProtocol } from "../playground/audioCapabilities";
 import {
   adaptLiveStatusTextForModality,
+  awaitingOnlineProbe,
   CONTEXT_PRESETS,
   resolveStartupProgress,
   resolveModalityUiMeta
@@ -135,13 +136,11 @@ const isReadyNow = computed(() => {
   return (st === "running" || st === "deployed") && Boolean(props.deployment.ready_at);
 });
 // 已运行模型的远端探针可能暂时不可达，仍保留首次就绪时的启动耗时。
-const runningWithUnknownProbe = computed(() =>
-  props.liveStatus?.stage === "unknown" && ["running", "deployed"].includes(props.deployment.status)
-);
-const isStarting = computed(() => props.active && !isReadyNow.value && !runningWithUnknownProbe.value);
+const waitingForProbe = computed(() => awaitingOnlineProbe(props.liveStatus, props.deployment));
+const isStarting = computed(() => props.active && !isReadyNow.value && !waitingForProbe.value);
 // 只有明确的启动阶段才提供入口，老版本的运行记录可能没有 ready_at。
 const canViewProgress = computed(() => {
-  if (!props.active || props.liveStatus?.ready) return false;
+  if (!props.active || props.liveStatus?.ready || waitingForProbe.value) return false;
   const stage = props.liveStatus?.stage;
   return ["deploying", "starting", "loading", "downloading", "compiling"].includes(
     stage && stage !== "unknown" ? stage : props.deployment.status
@@ -196,14 +195,17 @@ const modalityMeta = computed(() =>
   resolveModalityUiMeta(effectiveProtocol.value, props.deployment.model_name)
 );
 
-const startupProgress = computed(() => resolveStartupProgress(props.liveStatus));
+function displayText(text?: string) {
+  return maskDeploymentText(text, ui.privacyMask, props.hostNode, props.deployment);
+}
+const startupProgress = computed(() => resolveStartupProgress(props.liveStatus, props.deployment));
 const adaptedStage = computed(() =>
   adaptLiveStatusTextForModality(
     effectiveProtocol.value,
     props.deployment.model_name,
     props.liveStatus?.ready ? "ready" : props.liveStatus?.stage,
-    props.liveStatus?.stage_label,
-    props.liveStatus?.hint,
+    waitingForProbe.value && props.liveStatus?.stage === "starting" ? "等待探活确认" : displayText(props.liveStatus?.stage_label),
+    displayText(props.liveStatus?.hint),
     startupProgress.value
   )
 );
@@ -217,13 +219,13 @@ const modelIcons = {
 } as const;
 
 const logLines = computed<string[]>(() => {
-  if (props.liveStatus?.recent_logs?.length) return props.liveStatus.recent_logs;
-  return props.deployment.logs || [];
+  const recent = props.liveStatus?.recent_logs;
+  return (recent?.length ? recent : props.deployment.logs || []).map(displayText);
 });
 
 const logsPlainText = computed(() => logLines.value.join("\n"));
 const diagnosis = computed(() => {
-  if (props.active && props.liveStatus?.ready) return null;
+  if (props.active && (props.liveStatus?.ready || waitingForProbe.value)) return null;
   if (!props.active && (props.deployment.status || "").toLowerCase() === "stopped") return null;
   return diagnoseDeploymentLogs(logLines.value, props.liveStatus?.stage === "failed" ? "failed" : props.deployment.status, CONTEXT_PRESETS);
 });
@@ -333,7 +335,7 @@ onBeforeUnmount(() => {
               <Pin class="h-3 w-3" aria-hidden="true" />已置顶
             </span>
             <StatusBadge
-              :title="probeError"
+              :title="displayText(probeError) || undefined"
               :tone="
                 !active
                   ? deployment.status === 'failed'
@@ -422,7 +424,7 @@ onBeforeUnmount(() => {
           @click="emit('navigate-fix', '/workbench')"
         >
           <Terminal class="h-3 w-3 shrink-0" />
-          <span class="min-w-0 [overflow-wrap:anywhere]">{{ maskAccountAlias(deployment.node_name, ui.privacyMask) }}</span>
+          <span class="min-w-0 [overflow-wrap:anywhere]">{{ formatDeploymentNode(deployment, hostNode, ui.privacyMask) }}</span>
         </button>
         <span
           v-if="hostNode"
@@ -589,11 +591,11 @@ onBeforeUnmount(() => {
           </div>
           <span
             v-if="hostNode.last_keep_alive_error"
-            :title="hostNode.last_keep_alive_error"
+            :title="displayText(hostNode.last_keep_alive_error)"
             class="inline-flex max-w-full items-center gap-1 break-words text-[10px] text-amber-700 dark:text-amber-300"
           >
             <AlertTriangle class="h-3 w-3 shrink-0" />
-            <span class="truncate">上次保活告警：{{ hostNode.last_keep_alive_error }}</span>
+            <span class="truncate">上次保活告警：{{ displayText(hostNode.last_keep_alive_error) }}</span>
           </span>
         </template>
       </div>

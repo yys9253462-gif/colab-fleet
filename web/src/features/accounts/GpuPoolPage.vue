@@ -11,7 +11,7 @@ import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu, maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
+import { formatCu, formatNodeLabel, maskPrivacyText } from "@/shared/utils/format";
 import PoolNodesSection, { type NodeDeploymentBrief, type PoolStateFilter } from "./PoolNodesSection.vue";
 import PoolOverview from "./PoolOverview.vue";
 import { nodeStopCopy } from "./nodeRelease";
@@ -44,8 +44,8 @@ const pendingStopNode = ref<PoolNodeOut | null>(null);
 const protectedStop = ref<{ node: PoolNodeOut; kind: StopConflict } | null>(null);
 const pendingResetNode = ref<PoolNodeOut | null>(null);
 const stopCopy = computed(() => (pendingStopNode.value ? nodeStopCopy(pendingStopNode.value, ui.privacyMask) : null));
-function displayNodeName(name?: string | null): string {
-  return name ? maskAccountAlias(name, ui.privacyMask) : "";
+function displayNodeName(node?: PoolNodeOut | null): string {
+  return node ? formatNodeLabel(node, ui.privacyMask) : "";
 }
 function maskNodeText(text: string | undefined, node?: PoolNodeOut | string | null): string | undefined {
   if (!text) return text;
@@ -126,10 +126,10 @@ async function reconcileNode(node: PoolNodeOut) {
     });
     if (result.online) {
       failedCloudNodeIds.delete(node.id);
-      ui.notify("info", "显卡仍在线", `已保留「${displayNodeName(node.name)}」。如需停机，请点击「${nodeStopCopy(node, ui.privacyMask).action}」。`);
+      ui.notify("info", "显卡仍在线", `已保留「${displayNodeName(node)}」。如需停机，请点击「${nodeStopCopy(node, ui.privacyMask).action}」。`);
     } else if (result.removed) {
       failedCloudNodeIds.delete(node.id);
-      ui.notify("success", "已清理显卡记录", maskNodeText(result.message, node) || displayNodeName(node.name));
+      ui.notify("success", "已清理显卡记录", maskNodeText(result.message, node) || displayNodeName(node));
     } else {
       notifyNodeError(new Error(result.message || "未能确认显卡状态，请稍后重试。"), node, "核对");
     }
@@ -207,7 +207,7 @@ const heartbeatMutation = useMutation({
     );
   },
   onSuccess: (res, node) => {
-    const label = displayNodeName(node.name);
+    const label = displayNodeName(node);
     if (res.ok) {
       ui.notify("success", maskNodeText(res.message, node) || `「${label}」心跳探测成功`, res.token_refreshed ? "已刷新代理令牌" : undefined);
     } else if (res.session_gone) {
@@ -257,7 +257,7 @@ const startNodeMutation = useMutation({
   onSuccess: (res, node) => {
     ui.notify(
       "success",
-      `自有主机「${displayNodeName(res.name || node.name)}」已重新启用`,
+      `自有主机「${displayNodeName(res.name ? res : node)}」已重新启用`,
       "主机连通正常，已恢复至显卡池可随时部署模型"
     );
     invalidateAll();
@@ -449,6 +449,7 @@ async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
 function deployOnNode(node: PoolNodeOut): void {
   draftStore.setDeployNodeDraft({
     nodeId: node.id,
+    nodeMode: node.mode,
     nodeName: node.name,
     gpuType: node.gpu_type,
     vramTotalGb: node.vram_total_gb,
@@ -617,7 +618,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
     <ConfirmActionModal
       :open="protectedStop !== null"
       :title="protectedStop?.kind === 'training' ? '正在训练，已阻止释放' : '显卡已被独占，已阻止释放'"
-      :description="protectedStop ? `「${displayNodeName(protectedStop.node.name)}」仍在使用。建议先停止训练或解除独占。${protectedStop.node.source_type === 'ssh' ? '强制停用只会断开面板管理，不会关闭自有主机。' : '强制释放会断开云端实例，未保存的训练进度可能丢失。'}` : ''"
+      :description="protectedStop ? `「${displayNodeName(protectedStop.node)}」仍在使用。建议先停止训练或解除独占。${protectedStop.node.source_type === 'ssh' ? '强制停用只会断开面板管理，不会关闭自有主机。' : '强制释放会断开云端实例，未保存的训练进度可能丢失。'}` : ''"
       tone="danger"
       require-check-text="我已核对显卡，接受中断训练或其他任务的风险"
       confirm-label="强制停止并结算"
@@ -629,7 +630,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
     <ConfirmActionModal
       :open="pendingDeleteNode !== null"
       title="移除已停机节点记录"
-      :description="`确定移除已停机节点「${displayNodeName(pendingDeleteNode?.name)}」？`"
+      :description="`确定移除已停机节点「${displayNodeName(pendingDeleteNode)}」？`"
       confirm-label="确认移除"
       :loading="deleteNodeMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteNode = null; }"
@@ -639,8 +640,8 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
       :open="pendingForceDeleteNode !== null"
       :title="isActiveAccountMissing(pendingForceDeleteNode) ? '移除无主显卡本地记录' : '强制移除云端显卡本地记录'"
       :description="isActiveAccountMissing(pendingForceDeleteNode)
-        ? `确定从显卡池移除「${displayNodeName(pendingForceDeleteNode?.name)}」的本地记录？`
-        : `确定强制移除「${displayNodeName(pendingForceDeleteNode?.name)}」的本地记录？此操作不会向云端发送停机请求。`"
+        ? `确定从显卡池移除「${displayNodeName(pendingForceDeleteNode)}」的本地记录？`
+        : `确定强制移除「${displayNodeName(pendingForceDeleteNode)}」的本地记录？此操作不会向云端发送停机请求。`"
       :bullets="forceDeleteBullets"
       tone="danger"
       :confirm-label="isActiveAccountMissing(pendingForceDeleteNode) ? '确认移除本地记录' : '确认强制移除'"
