@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -116,7 +116,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	}
 
 	probeEpoch := s.nodeEpoch(dep.NodeID)
-	activeBefore := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
+	activeBefore, snapshotErr := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
 	t0 := time.Now()
 	stdout, _, exitCode, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, probeScript, 20*time.Second)
 	latMS := int(time.Since(t0).Milliseconds())
@@ -198,12 +198,18 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if transitionedToFailed {
 		expectedActiveAfter = removeStringFromSlice(activeBefore, dep.ID)
 	}
-	telemetryAccepted := true
-	if parsed.VRAMUsedGB != nil || parsed.GPUUtilPercent != nil {
-		telemetryAccepted = s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, expectedActiveAfter, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent)
-	}
-	if telemetryAccepted && parsed.GPUTemperatureC != nil && s.OnNodeTelemetry != nil {
-		s.OnNodeTelemetry(dep.NodeID, parsed.GPUTemperatureC)
+	// 进度属于部署，显存和温度属于整张卡。拒绝迟到采样时也要清空响应，
+	// 否则浏览器仍会让这次旧读数覆盖已刷新的节点快照。
+	if parsed.VRAMUsedGB != nil || parsed.VRAMTotalGB != nil || parsed.GPUUtilPercent != nil || parsed.GPUTemperatureC != nil {
+		if snapshotErr != nil {
+			slog.Warn("获取部署集合失败，已跳过本次显卡遥测", "deployment_id", dep.ID)
+		}
+		if snapshotErr != nil || !s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, expectedActiveAfter, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent) {
+			parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.VRAMPercent = nil, nil, nil
+			parsed.GPUUtilPercent, parsed.GPUTemperatureC = nil, nil
+		} else if parsed.GPUTemperatureC != nil && s.OnNodeTelemetry != nil {
+			s.OnNodeTelemetry(dep.NodeID, parsed.GPUTemperatureC)
+		}
 	}
 	// 只有当前端口已确认部署模型身份，才向用户报告该模型的速度。
 	var speed *DeploymentInferenceSpeed
@@ -492,30 +498,22 @@ func (s *Service) resetProbeFailure(depID string) {
 	delete(s.probeFails, depID)
 }
 
-func (s *Service) nodeActiveDeploymentIDs(ctx context.Context, nodeID, mode string) []string {
-	return s.nodeActiveDeploymentIDsFrom(ctx, s.store.Reader(), nodeID, mode)
-}
-
-func (s *Service) nodeActiveDeploymentIDsFrom(ctx context.Context, q interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, nodeID, mode string) []string {
-	rows, err := q.QueryContext(ctx, `
-SELECT id FROM recipe_deployments
-WHERE node_id = ? AND mode = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
-ORDER BY id`, nodeID, mode)
+func (s *Service) nodeActiveDeploymentIDs(ctx context.Context, nodeID, mode string) ([]string, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id FROM recipe_deployments
+WHERE node_id = ? AND mode = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, nodeID, mode)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
-		if scanErr := rows.Scan(&id); scanErr == nil {
-			ids = append(ids, id)
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
+		ids = append(ids, id)
 	}
-	sort.Strings(ids)
-	return ids
+	return ids, rows.Err()
 }
 
 func removeStringFromSlice(src []string, target string) []string {
@@ -526,18 +524,6 @@ func removeStringFromSlice(src []string, target string) []string {
 		}
 	}
 	return out
-}
-
-func sameStringSlice(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func derefString(p *string) string {
@@ -564,24 +550,38 @@ func (s *Service) writeBackNodeGPUGuarded(ctx context.Context, dep RecipeDeploym
 	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
 		return false
 	}
-	currentActive := s.nodeActiveDeploymentIDsFrom(ctx, s.store.SQL, dep.NodeID, dep.Mode)
-	if !sameStringSlice(currentActive, expectedActiveIDs) {
-		return false
+	// 把集合校验放进同一条写入语句，避免检查后、写入前同卡部署又发生变化。
+	// id 是主键，活跃总数相等且没有集合外成员时，两个集合才相同。
+	const active = ` FROM recipe_deployments d WHERE d.node_id=pool_nodes.id
+		AND d.mode=pool_nodes.mode AND d.status IN (` + core.ActiveDeploymentStatusSQLIn + `)`
+	where := nodeGPUWhere + " AND mode=? AND (SELECT COUNT(*)" + active + ")=?"
+	args := []any{dep.NodeID, dep.Mode, len(expectedActiveIDs)}
+	if len(expectedActiveIDs) > 0 {
+		marks := strings.Repeat(",?", len(expectedActiveIDs))[1:]
+		where += " AND NOT EXISTS (SELECT 1" + active + " AND d.id NOT IN (" + marks + "))"
+		for _, id := range expectedActiveIDs {
+			args = append(args, id)
+		}
 	}
-	var nodeStatus string
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT status FROM pool_nodes WHERE id = ? AND mode = ?`, dep.NodeID, dep.Mode).Scan(&nodeStatus); err != nil {
-		return false
+	if usedGB == nil && totalGB == nil && utilPct == nil {
+		// 只有温度时不更新时间戳，也必须验证同卡会话仍一致。
+		var one int
+		return s.store.Reader().QueryRowContext(ctx, "SELECT 1 FROM pool_nodes "+where, args...).Scan(&one) == nil
 	}
-	if nodeStatus != "running" && nodeStatus != "warm" {
-		return false
-	}
-	s.writeBackNodeGPU(ctx, dep.NodeID, usedGB, totalGB, utilPct)
-	return true
+	return s.updateNodeGPU(ctx, usedGB, totalGB, utilPct, where, args...)
 }
 
+const nodeGPUWhere = "WHERE id = ? AND status IN ('running', 'warm')"
+
 func (s *Service) writeBackNodeGPU(ctx context.Context, nodeID string, usedGB, totalGB, utilPct *float64) {
-	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `
+	s.updateNodeGPU(ctx, usedGB, totalGB, utilPct, nodeGPUWhere, nodeID)
+}
+
+func (s *Service) updateNodeGPU(ctx context.Context, usedGB, totalGB, utilPct *float64, where string, keys ...any) bool {
+	args := append([]any{usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO()}, keys...)
+	var updated int64
+	err := db.RunWithRetry(ctx, 3, func() error {
+		result, err := s.store.SQL.ExecContext(ctx, `
 UPDATE pool_nodes SET
 	vram_used_gb = COALESCE(?, vram_used_gb),
 	vram_total_gb = COALESCE(?, vram_total_gb),
@@ -589,7 +589,16 @@ UPDATE pool_nodes SET
 	vram_used_observed = vram_used_observed OR ?,
 	gpu_util_observed = gpu_util_observed OR ?,
 	updated_at = ?
-WHERE id = ? AND status IN ('running', 'warm')`, usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO(), nodeID)
+`+where, args...)
+		if err != nil {
+			return err
+		}
+		updated, err = result.RowsAffected()
 		return err
 	})
+	if err != nil {
+		slog.Warn("回写显卡遥测失败，已丢弃本次采样", "错误类型", fmt.Sprintf("%T", err))
+		return false
+	}
+	return updated == 1
 }
