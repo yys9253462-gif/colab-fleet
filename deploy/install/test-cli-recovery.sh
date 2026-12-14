@@ -51,6 +51,11 @@ cat > "$work/bin/tool" <<'SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
 tool=$(basename "$0")
+if [[ $tool == python ]]; then
+  [[ $1 == -I ]] || exit 34
+  shift
+fi
+[[ ! -v PIP_USER && ! -v PIP_TARGET && ! -v PYTHONUSERBASE ]] || exit 35
 if [[ $tool == python && $1 == -c ]]; then
   [[ $2 == *keyrings.alt.file* && -f $fixture/keyring ]]
   exit
@@ -59,7 +64,7 @@ if [[ $tool == colab ]]; then
   [[ $1 == version ]]
   exit
 fi
-if [[ $tool == uv && $1 == --version ]]; then exit 0; fi
+if [[ $tool == uv && $1 == --version ]]; then echo "uv 0.12.3"; exit 0; fi
 if [[ $tool == uv && $1 == python ]]; then exit 0; fi
 if [[ $tool == uv && $1 == venv ]]; then
   mkdir -p "$fixture/app/cli/bin"
@@ -67,13 +72,13 @@ if [[ $tool == uv && $1 == venv ]]; then
   exit
 fi
 printf '%s %s\n' "$tool" "$*" >> "$fixture/events"
-if [[ " $* " == *' install '* && " $* " == *' uv '* ]]; then
+if [[ " $* " == *' install '* && " $* " == *' uv==0.12.3 '* ]]; then
   if [[ -f $fixture/uv-installed && " $* " != *' --force-reinstall '* ]]; then exit; fi
   touch "$fixture/uv-installed"
   cp "$0" "$fixture/app/cli-bootstrap/bin/uv"
   exit
 fi
-[[ " $* " == *' google-colab-cli==0.8.1 '* && " $* " == *' keyrings.alt '* ]] || exit 31
+[[ " $* " == *' google-colab-cli==0.8.1 '* && " $* " == *' keyrings.alt==5.0.2 '* ]] || exit 31
 if [[ -f $fixture/offline ]]; then exit 32; fi
 # 包管理器已记录相同版本时不重复解包，除非要求重新安装。
 if [[ -f $fixture/installed && " $* " != *' --force-reinstall '* && " $* " != *' --reinstall '* ]]; then exit; fi
@@ -93,7 +98,7 @@ init() {
 run() {
   # 独立子进程保留安装器 set -e 行为。
   set +e
-  (set -e; install_cli) > "$fixture/out" 2>&1
+  (set -e; export PIP_USER=1 PIP_TARGET="$work/not-allowed" PYTHONUSERBASE="$work/not-allowed"; install_cli) > "$fixture/out" 2>&1
   result=$?
   set -e
 }

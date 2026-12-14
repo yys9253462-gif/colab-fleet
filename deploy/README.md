@@ -37,6 +37,7 @@ SSH 终端运行首页的一行命令即可进入中文菜单。选 **1** 安装
 | **4 手动指定网站目录** | 供已有自定义路径的用户使用。填写宿主机上现有的网站根目录，例如 `/var/www/html`。 |
 | **5 只自动复用网站** | 直接查找公网 80 对应的网站，无需填写目录，不尝试监听任何端口。适合已有网站且 443 未对公网放行的情况。 |
 | **6 反代转发协作** | 免建目录、免重建容器。适用于 Docker Nginx、Nginx Proxy Manager、Traefik、HAProxy、1Panel 或关闭管理接口的 Caddy 等纯反代，由现有反代将 `http://公网IP/.well-known/acme-challenge/` 转发至本机校验端口（如 `127.0.0.1:18080` 或容器网桥地址 `172.x.0.1:18080`）。 |
+| **7 仅用 Caddy 零停机内存协作** | 现有宿主机或 Docker Caddy 的本机管理接口可用时使用，验证后撤回临时规则。 |
 
 本机端口空闲不代表公网可达。请在安全组及防火墙放行所选端口，确认公网流量直达本机同一端口。自动模式在提交订单前选择端口，若 80 可监听但公网被拦截，请选 **9 → 3**，不要反复下单。证书机构只接受[规定的验证端口](https://letsencrypt.org/docs/challenge-types/)，不能用面板的 `8443` 代替。改变验证方式不用重启面板，定时续期会沿用你的设置。
 
@@ -125,6 +126,8 @@ sudo colab-fleet --upgrade && sudo colab-fleet --status
 
 选 7 会先列出清理范围。只有在交互终端输入大写 `DELETE` 才会执行，直接回车取消。可用 `sudo colab-fleet --purge --dry-run` 预览，`sudo colab-fleet --purge` 仍需交互确认。选 6 后也能重新运行首页短命令选 7。
 
+卸载会先停面板，再停更新监听和执行服务。更新队列中已拒收的空目录会被清理。非空拒收目录会移到仅管理员可访问的 `/run/colab-fleet-update.rejected-*` 临时目录，按提示在重启前核对和备份。未知文件或可疑路径会中止清理。
+
 **卸载不会替你释放 Google 云卡。** 有在线或未核实停费的云卡、进行中的抢卡、训练或部署任务时，彻底卸载会中止。请先在面板核对，若已普通卸载可先恢复面板。发现目录归属不明或有挂载点时请先检查路径。清理中断后可按提示重新进入菜单核对，切勿直接删除系统目录。
 
 共享的 Nginx、Caddy、证书以及自行导出到外部的备份会保留。支持颜色的终端会突出危险操作，如需纯文本显示，可运行 `sudo env NO_COLOR=1 colab-fleet`。
@@ -157,7 +160,7 @@ PostgreSQL 使用服务原有的 `COLAB_NEXUS_DATABASE_URL`，省略 `--db-path`
 python -B -X utf8 scripts/verify-project.py
 ```
 
-脚本依次安装锁定依赖、构建前端、检查类型、在临时目录核对 OpenAPI 和生成类型，再运行前端单元测试、发行工具回归、Go 静态检查和全量测试。任一步失败即停止。加上 `--browser` 会用临时演练面板检查查询缓存、菜单与网关、跨标签会话和账号迁移。浏览器测试需要事先安装 Python Playwright 和 Chromium。脚本不会覆盖已有契约或执行发布。
+脚本依次安装锁定依赖、构建前端、检查类型、在临时目录核对 OpenAPI 和生成类型，再运行前端单元测试、发行工具回归、Go 静态检查和全量测试。任一步失败即停止。使用 `--browser` 运行 6 项浏览器核心回归，覆盖查询缓存、菜单与网关、跨标签会话、账号迁移、后台恢复和关键操作流程。`--browser-all` 运行全部浏览器脚本，`--race` 增加 Go 竞态检查，`--installer` 运行离线安装与发行检查。`--full` 同时启用后三项。浏览器测试需要事先安装 Python Playwright 和 Chromium。脚本不会覆盖已有契约或执行发布。
 
 也可以按下面的步骤手工构建。
 
@@ -172,7 +175,7 @@ CGO_ENABLED=0 go build -tags "with_quic,with_utls" -trimpath -ldflags="-s -w" -o
 
 接口变更后先运行 `go run -tags "with_quic,with_utls" ./cmd/colab-nexus openapi --out web/src/shared/api/openapi.json`，再到 `web` 目录执行 `pnpm run gen:api` 和 `pnpm run typecheck`。Go 测试依赖编译好的前端资源。
 
-从标签源码打公开发行包时，请在 PowerShell 将 `$tag` 设为对应的正式发行标签，再运行 `pwsh -File scripts/build-release.ps1 -Version $tag -PublicRelease`。使用空的输出目录。公开构建始终重新生成前端资源，禁止跳过。
+从标签源码打公开发行包时，请在 PowerShell 将 `$tag` 设为对应的正式发行标签，再运行 `pwsh -File scripts/build-release.ps1 -Version $tag -PublicRelease`。使用空的输出目录，建议用默认的 `dist`，或通过 `-OutputDir` 指定仓库外的新目录。仓库内的自定义目录会产生未跟踪文件，下次公开构建前请先移出发行产物。公开构建始终重新生成前端资源，禁止跳过。
 
 需要拆开控制面、网关和后台任务时，先配置共享主密钥 `COLAB_NEXUS_MASTER_KEY`、数据库口令 `NEXUS_PG_PASSWORD` 和独立的缓存口令 `NEXUS_REDIS_PASSWORD`（请使用至少 32 位随机十六进制字符，以免影响连接地址解析），再使用[多实例 Compose 配置](docker-compose.scaled.yml)。
 
@@ -208,4 +211,4 @@ python -I -B scripts/verify-release.py ./download --version v2.2.12 --compare ./
 
 多实例模式下，控制面（`control`）和后台任务机（`worker`）共用 `nexus_data` 挂载到 `/app/data`，并保持一致的 Google OAuth 与官方 CLI 环境变量配置。首次从未挂载卷的旧版升级时，先备份原容器对应目录，在恢复到持久卷并确认文件权限前保留旧容器。已有数据库请沿用实际口令，新配置不会重置数据库。缓存设为 256 MB 上限，内存不足时拒绝新增写入，不会为腾空间提前淘汰分布式锁。
 
-若在宿主机部署外层反向代理（如 Nginx 或 Caddy）转发至 `gateway-proxy` 的映射端口（默认 `127.0.0.1:18766`），容器内看到的对端地址是 Docker 网桥宿主机网关（例如 `172.18.0.1`），而非 `127.0.0.1`。由于 [gateway.Caddyfile](gateway.Caddyfile) 默认仅将 `127.0.0.1/32` 设为可信代理并启用 `trusted_proxies_strict`，未配置 `NEXUS_FRONT_PROXY` 时外层反代透传的 `X-Forwarded-For` 会被丢弃，后端 `gateway` 剥离内网地址后全网客户端来源 IP 将塌缩为容器内网地址，导致误限流和审计失真。请先运行 `docker network inspect <Compose网络名>` 查看 `IPAM.Config[].Gateway`，再将 `NEXUS_FRONT_PROXY` 设为该网桥宿主机网关的精确单地址（例如 `NEXUS_FRONT_PROXY=172.18.0.1/32`）；不要放宽为整个私网网段，防止同网桥其他容器伪造客户端来源头。
+多实例 Compose 默认网桥为 `172.28.0.0/24`，宿主机网关为 `172.28.0.1`。宿主机外层反向代理通过 `127.0.0.1:18766` 转发到 `gateway-proxy` 时，[gateway.Caddyfile](gateway.Caddyfile) 默认信任 `172.28.0.1/32` 并启用 `trusted_proxies_strict`。修改网桥或将外层代理移到其他容器后，用 `docker network inspect <Compose网络名>` 核对实际来源，并把 `NEXUS_FRONT_PROXY` 设为该代理的精确单地址。调整网段时同步修改 `NEXUS_BRIDGE_SUBNET` 和 `NEXUS_BRIDGE_GATEWAY`。勿信任整个私网，以免其他容器伪造客户端地址。

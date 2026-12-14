@@ -4,6 +4,7 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /
 umask 077
+unset PIP_USER PIP_TARGET PIP_PREFIX PYTHONUSERBASE PYTHONPATH PYTHONHOME
 
 repo=yys9253462-gif/colab-fleet
 app=/opt/colab-nexus-v2
@@ -20,10 +21,29 @@ installer_progress() {
   local transfer='^[[:space:]]*(Downloading|Using cached)[[:space:]]+([^[:space:]]+)'
   local wheel='^([A-Za-z0-9][A-Za-z0-9._]{0,100})-[A-Za-z0-9][A-Za-z0-9.%_+!-]*-[A-Za-z0-9._-]+\.whl(\.metadata)?$'
   local bytes='\(([0-9]+(\.[0-9]+)? (bytes|kB|MB|GB|KiB|MiB|GiB))\)[[:space:]]*$'
-  while IFS= read -r line; do
+  local last=$SECONDS rc
+  while :; do
+    # 只传存活信号。总时限仍由宿主和 CLI 的 timeout 控制。
+    if IFS= read -r -t 45 line; then
+      if ((SECONDS - last >= 45)); then echo NEXUS_WSL_HEARTBEAT; last=$SECONDS; fi
+    else
+      rc=$?
+      ((rc > 128)) || break
+      echo NEXUS_WSL_HEARTBEAT
+      last=$SECONDS
+      continue
+    fi
     info=''
     if [[ $line =~ $collecting ]]; then
       info="NEXUS_WSL_PACKAGE=${BASH_REMATCH[1]}"
+    elif [[ $line == 'Downloading cpython-'* || $line == 'Using CPython '* ]]; then
+      info='NEXUS_WSL_ACTION=uv-python'
+    elif [[ $line == 'Resolved '* ]]; then
+      info='NEXUS_WSL_ACTION=uv-resolve'
+    elif [[ $line == 'Prepared '* || ( $line == 'Downloading '*\(*MiB\) && $line != *'.whl'* ) ]]; then
+      info='NEXUS_WSL_ACTION=uv-prepare'
+    elif [[ $line == 'Installed '* ]]; then
+      info='NEXUS_WSL_ACTION=cli-unpack'
     elif [[ $line =~ $transfer ]]; then
       action=download; [[ ${BASH_REMATCH[1]} != 'Using cached' ]] || action=cache
       file=${BASH_REMATCH[2]%%[?#]*}; file=${file##*/}
@@ -46,7 +66,7 @@ valid_port() { [[ $1 =~ ^[1-9][0-9]{0,4}$ && $1 -ge 1024 && $1 -le 65535 ]]; }
 release_api_limited() {
   [[ $1 != 429 ]] || return 0
   [[ $1 == 403 ]] || return 1
-  python3 - "$2" "$3" <<'PY'
+  python3 -I - "$2" "$3" <<'PY'
 import json
 import re
 import sys
@@ -101,7 +121,7 @@ ensure_tools() {
   ((${#packages[@]})) || return 0
   echo 'NEXUS_WSL_ACTION=system-tools'
   # PowerShell 通过 bash -s 发送本文件，不能把余下的脚本传给包管理器或安装钩子。
-  apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 update -qq </dev/null >/dev/null 2>&1 &&
+  apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 update -qq </dev/null 2>&1 | installer_progress &&
     DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -o Acquire::Retries=2 -o DPkg::Lock::Timeout=60 install -y --no-install-recommends --reinstall "${packages[@]}" </dev/null 2>&1 | installer_progress ||
     die '无法安装系统工具，请检查软件源和网络后重试。'
   [[ -z $(missing_tools) ]] || die '系统工具安装后仍不完整，请检查软件源和磁盘空间后重试。'
@@ -148,7 +168,7 @@ else
   release_root="https://github.com/$repo/releases"
   if [[ $api_status == 200 ]]; then
     # 标签和安装器摘要必须来自同一份正式发行回执。
-    release_info=$(python3 - "$tmp/release.json" 2>/dev/null <<'PY'
+    release_info=$(python3 -I - "$tmp/release.json" 2>/dev/null <<'PY'
 import json
 import re
 import sys
@@ -183,7 +203,7 @@ PY
     if [[ $location == "$release" || ${#release} -gt 48 || ! $release =~ ^v$number\.$number\.$number$ ]]; then
       die 'GitHub 正式发行页未指向同一仓库的正式版本，已取消安装。'
     fi
-    "${fetch[@]}" "$release_root/download/$release/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" ||
+    "${fetch[@]}" "$release_root/download/$release/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" 2>&1 | installer_progress ||
       die '无法下载该正式版本的 SHA-256 清单，请稍后重试。'
     installer_sha=$(awk '
       { sub(/\r$/, "") }
@@ -196,7 +216,7 @@ PY
   else
     die "GitHub 正式版查询返回 HTTP $api_status，请稍后重试。"
   fi
-  "${fetch[@]}" "$release_root/download/$release/install.sh" -o "$tmp/install.sh" ||
+  "${fetch[@]}" "$release_root/download/$release/install.sh" -o "$tmp/install.sh" 2>&1 | installer_progress ||
     die '从 GitHub 下载安装器失败，请检查网络，然后重新打开云卡安装器。'
   printf '%s  %s\n' "$installer_sha" "$tmp/install.sh" | sha256sum --check --status ||
     die '安装器文件的 SHA-256 与正式发行不符，请重新下载。'
@@ -221,20 +241,20 @@ owner_ready() {
 base="http://127.0.0.1:$port"
 probe() { curl --noproxy '*' -fsS --connect-timeout 1 --max-time 2 "$base$1"; }
 for ((i=0; i<30; i++)); do
-  if owner_ready && probe /api/ready 2>/dev/null | python3 -c 'import sys,json; sys.exit(json.load(sys.stdin).get("ready") is not True)' 2>/dev/null; then
+  if owner_ready && probe /api/ready 2>/dev/null | python3 -I -c 'import sys,json; sys.exit(json.load(sys.stdin).get("ready") is not True)' 2>/dev/null; then
     break
   fi
   sleep 1
 done
 ((i<30)) || die '面板尚未就绪或端口被其他程序占用。请在所选发行版中运行 sudo colab-fleet --status 核对服务。'
-probe /api/health | python3 -c 'import sys,json; h=json.load(sys.stdin); sys.exit(h.get("mode") != "live" or h.get("status") != "ok")' ||
+probe /api/health | python3 -I -c 'import sys,json; h=json.load(sys.stdin); sys.exit(h.get("mode") != "live" or h.get("status") != "ok")' ||
   die '现有面板未处于健康的真实模式，请先核对其设置和运行状态。'
 
 printf 'NEXUS_WSL_PANEL=%s\n' "$port"
 echo 'NEXUS_WSL_ACTION=cli-check'
 cli_ready() {
   [[ -x $app/cli/bin/colab ]] &&
-    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -c 'import keyrings.alt.file' </dev/null >/dev/null &&
+    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -I -c 'import keyrings.alt.file' </dev/null >/dev/null &&
     timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version </dev/null >/dev/null
 }
 if ! cli_ready; then

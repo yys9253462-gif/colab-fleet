@@ -236,6 +236,15 @@ if (-not $DryRun -and -not (Test-Path -LiteralPath $DistPath)) {
     New-Item -ItemType Directory -Path $DistPath -Force | Out-Null
 }
 
+# 先核对并归档干净源码。自定义输出目录可能位于仓库内，写入二进制后将出现未跟踪文件。
+if ($PublicRelease) {
+    Assert-CommandExists -CommandName "python" -Hint "公开发行需生成第三方许可及对应源码归档"
+    $projectSource = "colab-fleet-source.zip"
+    Invoke-Checked -WorkDir $RepoRoot -FilePath "python" -Arguments @(
+        "scripts/export-public-source.py", (Join-Path $DistPath $projectSource),
+        "--ref", $sourceRef, "--release-zip", $ResolvedVersion
+    )
+}
 $ldFlags = "-s -w -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.Version=$ResolvedVersion -X github.com/yys9253462-gif/colab-nexus-v2/internal/core.BuildTime=$BuildTime"
 $targets = @(
     @{ OS = "windows"; Arch = "amd64"; File = "colab-nexus-v2-windows-amd64.exe" },
@@ -269,12 +278,6 @@ foreach ($t in $targets) {
 # 步骤 4：桌面包固定文件清单，避免将本机数据或配置一起发布。
 Write-Stage "步骤 4/4：打包 Windows 统一图形启动器并计算发布产物 SHA-256 校验和"
 if ($PublicRelease) {
-    Assert-CommandExists -CommandName "python" -Hint "公开发行需生成第三方许可及对应源码归档"
-    $projectSource = "colab-fleet-source.zip"
-    Invoke-Checked -WorkDir $RepoRoot -FilePath "python" -Arguments @(
-        "scripts/export-public-source.py", (Join-Path $DistPath $projectSource),
-        "--ref", $sourceRef, "--release-zip", $ResolvedVersion
-    )
     $builtFiles.Add($projectSource)
     Invoke-Checked -WorkDir $RepoRoot -FilePath "python" -Arguments @("scripts/package-third-party.py", $DistPath)
     foreach ($name in @("LICENSE", "install.sh")) {

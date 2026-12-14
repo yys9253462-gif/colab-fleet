@@ -6,6 +6,21 @@ guest=$(realpath "$(dirname "$0")")/install-wsl2-guest.sh
 t=$(mktemp -d)
 trap 'rm -rf -- "$t"' EXIT
 export T=$t
+# 缩短真实进度过滤器的读超时，模拟长时间无输出与 uv 的不同阶段。
+(
+  source <(sed -n '/^installer_progress() {$/,/^}$/p' "$guest" | sed 's/read -r -t 45/read -r -t 0.05/')
+  {
+    echo 'Downloading cpython-3.12-linux-x86_64-gnu (download)'
+    /usr/bin/sleep 0.18
+    echo 'Resolved 22 packages in 1.1s'
+    echo 'Prepared 22 packages in 3.2s'
+    echo 'Installed 22 packages in 0.1s'
+  } | installer_progress >"$t/progress"
+  for tag in HEARTBEAT ACTION=uv-python ACTION=uv-resolve ACTION=uv-prepare ACTION=cli-unpack; do
+    grep -Fxq "NEXUS_WSL_$tag" "$t/progress" || { echo "缺少进度 $tag"; exit 1; }
+  done
+  echo '通过 WSL 静默心跳与 uv 进度'
+)
 unset NEXUS_WSL_CLI_TIMEOUT
 mkdir -p "$t/bin" "$t/systemd"
 echo fixture > "$t/ca.crt"

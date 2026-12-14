@@ -81,6 +81,49 @@ class PackagingGuards(unittest.TestCase):
         body=source("../install.sh")
         self.assertTrue("proxy_set_header X-Real-IP" in body and "header_up -X-Real-IP" in body)
 
+    def test_installer_includes_cli_and_guest(self):
+        verify = source("verify-project.py")
+        checks = verify.split("INSTALLER_SHELL_CHECKS = (", 1)[1].split("\n)", 1)[0]
+        for name in ("deploy/install/test-cli-recovery.sh", "deploy/windows/test-wsl2-guest.sh"):
+            self.assertIn(name, checks)
+            self.assertEqual(verify.count(name), 1)
+
+    def test_public_source_precedes_custom_output(self):
+        plan = source("build-release.ps1")
+        export = plan.index('"scripts/export-public-source.py"')
+        self.assertLess(plan.index("git -C $RepoRoot ls-files --others"), export)
+        self.assertLess(export, plan.index("foreach ($t in $targets)"))
+        self.assertEqual(plan.count("$builtFiles.Add($projectSource)"), 1)
+        self.assertIn('"--others", "--exclude-standard", "-z"', source("export-public-source.py"))
+
+    def test_manual_unit_defaults(self):
+        unit = source("../deploy/colab-nexus-v2.service.template")
+        for field in ("HOME=/var/lib/colab-nexus-v2", "COLAB_NEXUS_HOST=127.0.0.1",
+                      "COLAB_NEXUS_DATA_DIR=/var/lib/colab-nexus-v2",
+                      "COLAB_NEXUS_CLI_BIN=/opt/colab-nexus-v2/cli/bin/colab"):
+            self.assertIn("Environment=" + field, unit)
+            self.assertLess(unit.index("Environment=" + field), unit.index("EnvironmentFile=-"))
+        self.assertIn("StateDirectory=colab-nexus-v2", unit)
+
+    def test_cli_versions_and_isolation(self):
+        cli = source("../install.sh").split("\ninstall_cli() {")[1].split("\nhealth() {")[0]
+        self.assertEqual(cli.count("keyrings.alt==5.0.2"), 2)
+        self.assertIn("uv==0.12.3", cli)
+        for name in ("PIP_USER", "PIP_TARGET", "PYTHONUSERBASE"):
+            self.assertIn(name, cli)
+
+    def test_streaming_site(self):
+        site = next(line for line in source("../install.sh").splitlines() if "header_up -X-Real-IP" in line)
+        self.assertIn("flush_interval -1", site)
+
+    def test_deployment_instructions(self):
+        guide = source("../deploy/README.md")
+        for text in ("172.28.0.1/32", "172.28.0.0/24", "**7 ", "--browser-all", "--race", "--installer", "--full"):
+            self.assertIn(text, guide)
+        migration = source("../docs/MIGRATION_FROM_V1.md")
+        self.assertIn("--v1-master-key-stdin", migration)
+        self.assertNotIn("--v1-master-key ", migration)
+
     def test_container_readiness(self):
         body=source("../deploy/test-container-live.sh")
         self.assertTrue("OSError" in body and "HTTPException" in body)

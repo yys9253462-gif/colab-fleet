@@ -34,6 +34,17 @@ if violations:
 print("通过 静态守卫：install.sh 全部 python3 调用均已启用 -I 隔离模式")
 PY
 
+# WSL 客体包含包检测命令，只检查实际解释器调用。
+guest=$(realpath "$(dirname "$0")/../windows/install-wsl2-guest.sh")
+python3 -I - "$script" "$guest" <<'PY'
+from pathlib import Path
+import re, sys
+for name in sys.argv[1:]:
+    invocations = re.findall(r'(?:\bpython3|/bin/python")\s+(-[a-zA-Z-]*)', Path(name).read_text(encoding="utf-8"))
+    assert invocations and all(opt == "-I" for opt in invocations), (name, invocations)
+print("通过 安装器和 WSL 客体的系统与虚拟环境 Python 隔离")
+PY
+
 # 2) 动态投毒验证：在当前工作目录及 PYTHONPATH 中放置同名标准库陷阱，确认关键函数零中招。
 poison="$work/poison"
 mkdir -p "$poison" "$work/tmp" "$work/state" "$work/inbox" "$work/data"

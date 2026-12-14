@@ -50,6 +50,10 @@ systemctl() {
       if [[ $* == *"$service" && -f race ]]; then
         python3 -c "import sqlite3; db=sqlite3.connect('lab/data/nexus_v2.db');db.execute(\"INSERT INTO racer_tasks VALUES('pending')\");db.commit()"
       fi;;
+    stop)
+      [[ $2 == colab-fleet-update.service && -f stopped && ! -e refuse-update-stop ]] || return 1
+      echo "$*" >>events
+      echo 'stop-post' >"$update_state/status.json";;
     daemon-reload) :;;
     show)
       if [[ $* == *LoadState* ]]; then
@@ -161,6 +165,36 @@ verify_kept
 run purge
 verify_gone
 echo '通过：普通卸载保留，随后可再次彻底清理'
+fresh
+mkdir lab/run/inbox/rejected-1234567890123456789
+mkdir lab/run/inbox/rejected-1234567890123456790
+ln -s "$work/outside" lab/run/inbox/rejected-1234567890123456790/keep
+run remove
+verify_kept
+[[ ! -e lab/run && ! -e lab/updater && -f outside/keep ]] || { echo '拒收目录残留或误清外部文件'; exit 1; }
+quarantined=(lab/run.rejected-*/rejected-1234567890123456790/keep)
+[[ -L ${quarantined[0]} && $(readlink "${quarantined[0]}") == "$work/outside" ]]
+grep -Fxq 'stop colab-fleet-update.service' events
+[[ $(grep -n 'disable --now colab-nexus-v2.service' events | cut -d: -f1) -lt $(grep -n 'disable --now colab-fleet-update.path' events | cut -d: -f1) ]]
+echo '通过：先停面板，后停更新监视和执行单元，清理拒收目录且不跟随链接'
+fresh
+mkdir lab/run/inbox/rejected-1234567890123456789
+run purge
+verify_gone
+echo '通过：拒收空目录不妨碍彻底卸载'
+fresh
+ln -s "$work/outside" lab/run/inbox/rejected-1234567890123456789
+if run purge; then exit 1; fi
+verify_kept
+[[ ! -e events && -f outside/keep ]]
+echo '通过：假冒拒收目录的链接在卸载前拦截'
+fresh
+touch refuse-update-stop
+if run remove; then exit 1; fi
+rm -f refuse-update-stop
+verify_kept
+[[ -f lab/update.service && -f lab/updater/status.json && -f lab/conf/panel-updates ]]
+echo '通过：更新服务停止失败保留单元和归属记录'
 failed=0
 for reason in no-marker wrong-home busy train deploy data-link backup-link refuse-stop refuse-user foreign foreign-unit unexpected-file unexpected-inbox unexpected-backup cloud unconfirmed race; do
   fresh

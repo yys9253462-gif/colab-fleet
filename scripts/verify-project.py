@@ -51,6 +51,8 @@ INSTALLER_PYTHON_CHECKS = (
 
 # 无需 root 容器与外部公网的离线 Shell 安装/运维回归清单。
 INSTALLER_SHELL_CHECKS = (
+    ("官方命令行离线恢复", ("deploy/install/test-cli-recovery.sh",), False),
+    ("Windows WSL 客体离线回归", ("deploy/windows/test-wsl2-guest.sh",), False),
     ("安装器 Python 隔离与回滚守卫", ("deploy/install/test-python-isolation.sh",), False),
     ("公网地址管理状态回读", ("deploy/install/test-ip-admin.sh",), False),
     ("交互式运维菜单回归", ("deploy/install/test-vps-menu.sh",), False),
@@ -71,8 +73,6 @@ INSTALLER_ENVIRONMENT_ONLY = (
     "deploy/install/test-panel-updates.sh（需一次性 systemd 容器与双版本正式发行包）",
     "deploy/install/test-port-fallback.sh（需一次性 Podman/systemd 容器）",
     "deploy/install/test-ip-https.sh（需普通用户权限与对应平台 Linux 二进制）",
-    "deploy/install/test-cli-recovery.sh（待与最新隔离模式替身对齐）",
-    "deploy/windows/test-wsl2-guest.sh（需专用客体模拟环境核对）",
 )
 
 WINDOWS_OFFLINE_SCRIPTS = ("lifecycle", "reuse", "install", "bootstrap", "window")

@@ -502,6 +502,10 @@ function Install-NexusGuest([int]$preferredPort) {
                     if ($Matches[3]) { $label += "（$($Matches[3])）" }
                     Write-NexusEvent activity cli $label
                 }
+                '^NEXUS_WSL_HEARTBEAT$' { continue }
+                '^NEXUS_WSL_ACTION=uv-python$' { Write-NexusEvent activity cli '正在准备 Python 运行环境。' }
+                '^NEXUS_WSL_ACTION=uv-resolve$' { Write-NexusEvent activity cli '已解析命令行依赖。' }
+                '^NEXUS_WSL_ACTION=uv-prepare$' { Write-NexusEvent activity cli '正在下载和准备命令行依赖。' }
                 '^NEXUS_WSL_ACTION=cli-unpack$' { Write-NexusEvent activity cli '下载已完成，正在安装 Python 依赖。' }
                 '^NEXUS_WSL_HINT=space$' { $hintText = '请先为 Linux 发行版释放磁盘空间，再重试。' }
                 '^NEXUS_WSL_HINT=lock$' { $hintText = '另一个安装进程正在运行，请等待它结束再重试。' }

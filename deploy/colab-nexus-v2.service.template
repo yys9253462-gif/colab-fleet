@@ -8,6 +8,12 @@ Type=simple
 User=colab-nexus-svc
 Group=colab-nexus-svc
 WorkingDirectory=/opt/colab-nexus-v2
+StateDirectory=colab-nexus-v2
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/colab-nexus-v2
+Environment=COLAB_NEXUS_HOST=127.0.0.1
+Environment=COLAB_NEXUS_DATA_DIR=/var/lib/colab-nexus-v2
+Environment=COLAB_NEXUS_CLI_BIN=/opt/colab-nexus-v2/cli/bin/colab
 EnvironmentFile=-/opt/colab-nexus-v2/.env
 ExecStart=/opt/colab-nexus-v2/colab-nexus serve
 Restart=on-failure

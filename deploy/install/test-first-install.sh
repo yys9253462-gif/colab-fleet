@@ -28,6 +28,15 @@ interactive() {
   printf '1\nn\n' | timeout 8 script -qec "bash '$script' --dry-run --port auto --domain panel.example.test" /dev/null > "$work/menu" &&
     ! grep -q 'simulation' "$work/menu" && grep -q '真实模式' "$work/menu" && grep -q '模式 live' "$work/menu" && grep -q '跳过官方 Colab CLI' "$work/menu"
 }
+distinct_local_port() {
+  # 本地端口第一次与已选公网端口相同，应重问并采用下一次输入。
+  (
+    public_ip=8.8.8.8 public_port=8443
+    source <(sed -n '/^valid_port() /p; /^ask_port() {$/,/^}$/p' "$script")
+    ask() { local reply; read -r reply || return 1; printf '%s\n' "$reply"; }
+    [[ $(ask_port <<< $'8443\n8766') == 8766 ]]
+  )
+}
 legacy() {
   mkdir "$work/config"
   printf '%s\n' '星穹算力台 VPS 安装器 1' > "$work/config/managed"
@@ -51,6 +60,7 @@ check mode_arg
 check automatic
 check cli_optional
 check interactive
+check distinct_local_port
 check legacy
 check retained_install
 ((fails == 0))

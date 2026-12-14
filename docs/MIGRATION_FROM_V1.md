@@ -18,10 +18,15 @@
 ./colab-nexus migrate-v1 --from /path/to/colab-nexus/data
 ```
 
-若一代主密钥来自环境变量（而非 `data/vault/master.key`），可显式附加参数：
+若一代主密钥由环境变量提供，请在 Bash 中关闭命令跟踪，用隐藏输入和标准输入传递主密钥。先加上 `--dry-run` 核对，确认后删除该参数并再次执行。下列子 Shell 结束后自动释放临时变量。
 
 ```bash
-./colab-nexus migrate-v1 --from /path/to/colab-nexus/data --v1-master-key "<你的一代主密钥>"
+(
+  set +x
+  read -r -s -p '请输入一代主密钥：' migration_key || exit 1
+  printf '\n' >&2
+  printf '%s\n' "$migration_key" | ./colab-nexus migrate-v1 --from /path/to/colab-nexus/data --v1-master-key-stdin --dry-run
+)
 ```
 
 ## 第三步：直接启动二代服务

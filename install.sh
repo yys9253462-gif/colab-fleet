@@ -133,6 +133,10 @@ ask_port() {
   local value
   while :; do
     value=$(ask '面板本地端口，直接回车自动选择' auto) || return 1
+    if [[ -n $public_ip && $value == "$public_port" ]]; then
+      echo '本地端口不能与公网 HTTPS 端口相同，请换一个端口或按回车自动选择。' >&2
+      continue
+    fi
     if valid_port "$value"; then printf '%s\n' "$value"; return; fi
     echo '请输入 auto 或 1024 至 65535 之间的端口。' >&2
   done
@@ -814,6 +818,7 @@ fetch_binary() {
 
 install_cli() {
   require_managed
+  unset PIP_USER PIP_TARGET PIP_PREFIX PYTHONUSERBASE PYTHONPATH PYTHONHOME
   command -v ssh >/dev/null || apt_install openssh-client
   if cli_available; then say '官方 Colab CLI 可用。'; return; fi
   local env_dir=$app/cli pip_options=() uv_options=()
@@ -829,15 +834,15 @@ install_cli() {
     python3 -I -m venv "$env_dir" || die '无法创建 Python 虚拟环境，请检查 python3-venv 是否与系统 Python 版本匹配。'
   fi
   if [[ $env_dir == "$app/cli" ]]; then
-    "$env_dir/bin/python" -m pip --disable-pip-version-check install "${pip_options[@]}" 'google-colab-cli==0.8.1' keyrings.alt
+    "$env_dir/bin/python" -I -u -m pip --disable-pip-version-check install "${pip_options[@]}" 'google-colab-cli==0.8.1' 'keyrings.alt==5.0.2'
   else
-    if [[ ! -x $env_dir/bin/uv ]] || ! "$env_dir/bin/uv" --version >/dev/null 2>&1; then
-      "$env_dir/bin/python" -m pip --disable-pip-version-check install --force-reinstall uv
+    if [[ ! -x $env_dir/bin/uv ]] || ! "$env_dir/bin/uv" --version 2>/dev/null | grep -Eq '^uv 0\.12\.3( |$)'; then
+      "$env_dir/bin/python" -I -u -m pip --disable-pip-version-check install --force-reinstall 'uv==0.12.3'
     fi
     export UV_PYTHON_INSTALL_DIR="$app/python" UV_CACHE_DIR="$tmp/uv-cache"
     "$env_dir/bin/uv" python install --no-bin 3.12
     "$env_dir/bin/uv" venv --allow-existing --python 3.12 "$app/cli"
-    "$env_dir/bin/uv" pip install --python "$app/cli/bin/python" "${uv_options[@]}" 'google-colab-cli==0.8.1' keyrings.alt
+    "$env_dir/bin/uv" pip install --python "$app/cli/bin/python" "${uv_options[@]}" 'google-colab-cli==0.8.1' 'keyrings.alt==5.0.2'
   fi
   chmod -R a+rX "$app/cli"
   if [[ -d $app/python ]]; then chmod -R a+rX "$app/python"; fi
@@ -846,8 +851,9 @@ install_cli() {
 }
 
 cli_available() {
+  unset PIP_USER PIP_TARGET PIP_PREFIX PYTHONUSERBASE PYTHONPATH PYTHONHOME
   [[ -x $app/cli/bin/colab && -x $app/cli/bin/python ]] &&
-    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -c 'import keyrings.alt.file' &&
+    timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/python" -I -c 'import keyrings.alt.file' &&
     timeout -k 5 30 runuser -u "$user" -- env HOME="$data" "$app/cli/bin/colab" version
 }
 
@@ -2044,7 +2050,7 @@ PY
     awk -v line="$include" '$0!=line' "$caddyfile" > "$tmp/Caddyfile.next"
     cat "$tmp/Caddyfile.next" > "$caddyfile"; rm -f "$site"
   else
-    printf '# %s\n%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\theader_up -X-Real-IP\n\t}\n}\n' "$marker" "$domain" "$port" > "$tmp/site.next"
+    printf '# %s\n%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\theader_up -X-Real-IP\n\t\tflush_interval -1\n\t}\n}\n' "$marker" "$domain" "$port" > "$tmp/site.next"
     install -m 0644 "$tmp/site.next" "$site"
     if ! grep -Fxq "$include" "$caddyfile"; then printf '\n%s\n' "$include" >> "$caddyfile"; fi
   fi
@@ -2322,12 +2328,39 @@ UNIT
 
 disable_panel_updates() {
   [[ $(saved panel-updates) == 1 ]] || return 0
+  local path rejected name quarantine=''
+  for path in "$update_run" "$update_run/inbox" "$update_state"; do
+    [[ ! -L $path && $(realpath -m -- "$path") == "$path" &&
+       ( ! -e $path || ( -d $path && $(stat -c %u "$path") == 0 ) ) ]] || die "更新目录归属异常，已保留 $path"
+  done
   systemctl disable --now colab-fleet-update.path
-  rm -f -- "$update_run/enabled" "$update_run/inbox/request" "$update_unit.path" "$update_unit.service" "$update_tmpfiles"
-  rmdir -- "$update_run/inbox" "$update_run" 2>/dev/null || true
+  # 自身执行升级时不能等待自身退出。卸载须等一次性服务和 ExecStopPost 一并收尾。
+  if [[ $action != process-panel-update && -f $update_unit.service ]]; then
+    systemctl stop colab-fleet-update.service
+  fi
+  rm -f -- "$update_run/enabled" "$update_run/inbox/request"
+  for rejected in "$update_run"/inbox/rejected-*; do
+    [[ -e $rejected || -L $rejected ]] || continue
+    name=$(basename -- "$rejected")
+    [[ $name =~ ^rejected-[0-9]+$ && -d $rejected && ! -L $rejected ]] ||
+      die '有未知的更新队列条目，请核对后再继续。'
+    if ! rmdir -- "$rejected" 2>/dev/null; then
+      # 服务账号可在队列中创建任意内容。原子移出，不递归删除、不跟随子链接、不跨挂载复制。
+      if [[ -z $quarantine ]]; then
+        quarantine=$(mktemp -d "$update_run.rejected-XXXXXXXX")
+        say "非空拒收目录将隔离在 $quarantine，请在重启前核对。"
+      fi
+      python3 -I - "$rejected" "$quarantine/$name" <<'PY'
+import os, sys
+os.rename(sys.argv[1], sys.argv[2])
+PY
+    fi
+  done
   rm -f -- "$update_state/status.json"
-  rmdir -- "$update_state" 2>/dev/null || true
-  rm -f -- "$conf/panel-updates"
+  for path in "$update_run/inbox" "$update_run" "$update_state"; do
+    if [[ -d $path ]]; then rmdir -- "$path" || die "目录 $path 仍有未知文件，已保留更新配置。"; fi
+  done
+  rm -f -- "$update_unit.path" "$update_unit.service" "$update_tmpfiles" "$conf/panel-updates"
   systemctl daemon-reload
 }
 
@@ -2469,7 +2502,7 @@ purge_layout() {
   done
   # --one-file-system 无法单独防止同一文件系统内的绑定挂载，先核对整棵目录。
   python3 -I - "$data" "$backup_dir" "$app" "$conf" "$update_run" "$update_state" <<'PY'
-import os,sys
+import os,re,sys
 data, backups, app, conf, run, updater = sys.argv[1:]
 for folder, known in [
     (app, {"colab-nexus", "colab-nexus.new", "colab-nexus.recovery", "install.sh", "install.sh.new", "cli", "cli-bootstrap", "python", "ip-https"}),
@@ -2478,8 +2511,11 @@ for folder, known in [
     (os.path.join(app, "ip-https"), {"cert.pem", "key.pem", "auto-renew"}),
     (run, {"inbox", "enabled"}), (os.path.join(run, "inbox"), set()), (updater, {"status.json"}),
 ]:
-    if folder == os.path.join(run, "inbox") and os.path.isdir(folder) and os.listdir(folder):
-        sys.exit("更新队列中仍有请求或遗留文件，请先核对后再卸载。")
+    if folder == os.path.join(run, "inbox") and os.path.isdir(folder):
+        for entry in os.scandir(folder):
+            if not re.fullmatch(r"rejected-[0-9]+", entry.name) or not entry.is_dir(follow_symlinks=False):
+                sys.exit("更新队列中仍有请求或遗留文件，请先核对后再卸载。")
+            known.add(entry.name)
     if os.path.isdir(folder) and set(os.listdir(folder)) - known:
         sys.exit(f"{folder} 含有来源不明的文件，请先核对并移出。")
 if os.path.isdir(backups):
@@ -2616,8 +2652,8 @@ remove_install() {
   if [[ -f $data/nexus_v2.db ]]; then check_database; fi
   if [[ -n $(saved domain) ]]; then proxy_transaction remove; fi
   printf '%s\n' "$(saved mode)" > "$retained_mode"
-  disable_panel_updates
   systemctl disable --now "$service"
+  disable_panel_updates
   if [[ $action == purge ]]; then
     [[ $(systemctl show -p ActiveState --value "$service") == inactive ]] || die '服务没有完全停止，已保留数据。'
     purge_check_tasks
