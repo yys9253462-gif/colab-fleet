@@ -9,14 +9,20 @@ import (
 	"strings"
 )
 
-var secretRedactRe = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_\-]{8,}|hf_[A-Za-z0-9]{8,}|Bearer\s+\S+)`)
+// proxyCredRedactRe 脱敏含账密段的代理链接（支持密码含冒号或单凭据段），保留协议与目标主机便于排障。
+var proxyCredRedactRe = regexp.MustCompile(`(?i)\b((?:https?|socks5h?|socks4a?)://)([^/\s@]+)@`)
 
-// RedactSecretText 清洗错误日志中的密钥与令牌片段，严防凭据经接口响应或数据库泄露。
+// secretRedactRe 覆盖系统网关密钥、HuggingFace 令牌、会话令牌、流票据、谷歌令牌、JWT、GitHub 令牌及鉴权头。
+var secretRedactRe = regexp.MustCompile(`(?i)(sk-nexus-[A-Za-z0-9_\-]{6,}|sk-[A-Za-z0-9_\-]{8,}|hf_[A-Za-z0-9_\-]{8,}|nxs_[A-Za-z0-9_\-]{6,}|nxt_[A-Za-z0-9_\-]{6,}|ya29\.[A-Za-z0-9_\-\.]{10,}|1//[A-Za-z0-9_\-\.]{10,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{6,}|gh[pousr]_[A-Za-z0-9_]{16,}|Bearer\s+\S+|x-api-key\s*[:=]\s*\S+)`)
+
+// RedactSecretText 清洗错误日志中的密钥与令牌片段并剥离 NUL（\x00）与非法 UTF-8，严防凭据泄露或投毒数据库。
 func RedactSecretText(raw string) string {
-	cleaned := strings.TrimSpace(raw)
+	cleaned := strings.ReplaceAll(strings.ToValidUTF8(raw, ""), "\x00", "")
+	cleaned = strings.TrimSpace(cleaned)
 	if cleaned == "" {
 		return ""
 	}
+	cleaned = proxyCredRedactRe.ReplaceAllString(cleaned, "${1}[已脱敏]@")
 	cleaned = secretRedactRe.ReplaceAllString(cleaned, "[已脱敏]")
 	runes := []rune(cleaned)
 	if len(runes) > 400 {
@@ -115,8 +121,8 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 	}
 }
 
-// classifyEmbeddedUpstreamClientError 识别上游在 HTTP 200 JSON/SSE 体内嵌返回明确 4xx 客户端错误的场景，
-// 防止超上下文或模型不存在等 4xx 业务错被错包为 502 并误熔断健康节点。
+// classifyEmbeddedUpstreamClientError 识别上游在 HTTP 200 JSON/SSE 体内嵌返回明确 4xx/500 业务错误的场景，
+// 防止超上下文、限流、模型不存在或单次 500 业务错被错包为 502 并误熔断健康节点。
 func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *UpstreamStatusError {
 	if errVal == nil {
 		return nil
@@ -125,33 +131,54 @@ func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *Upstr
 	if !ok {
 		return nil
 	}
-	codeNum := 0
-	switch c := errMap["code"].(type) {
-	case float64:
-		codeNum = int(c)
-	case int:
-		codeNum = c
-	}
-	if codeNum == 0 {
-		if sc, ok := errMap["status"].(float64); ok {
-			codeNum = int(sc)
+	parseStatusInt := func(raw any) int {
+		switch c := raw.(type) {
+		case float64:
+			return int(c)
+		case int:
+			return c
+		case int64:
+			return int(c)
+		case json.Number:
+			if n, err := c.Int64(); err == nil {
+				return int(n)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(c)); err == nil {
+				return n
+			}
 		}
+		return 0
+	}
+	codeNum := parseStatusInt(errMap["code"])
+	if codeNum == 0 {
+		codeNum = parseStatusInt(errMap["status"])
+	}
+	codeStr := ""
+	if cs, ok := errMap["code"].(string); ok {
+		codeStr = strings.ToLower(strings.TrimSpace(cs))
 	}
 	typ := strings.ToLower(strings.TrimSpace(fmt.Sprint(errMap["type"])))
 	msg := strings.TrimSpace(fmt.Sprint(errMap["message"]))
 	lowMsg := strings.ToLower(msg)
 
-	if codeNum < 400 || codeNum >= 500 {
+	if codeNum < 400 || codeNum > 500 {
 		switch {
+		case typ == "rate_limit_error" || typ == "rate_limit_exceeded" || typ == "too_many_requests" ||
+			codeStr == "rate_limit_exceeded" || codeStr == "rate_limit_error" || codeStr == "too_many_requests":
+			codeNum = 429
 		case typ == "exceed_context_size_error" || typ == "context_length_exceeded" ||
+			codeStr == "context_length_exceeded" || codeStr == "exceed_context_size_error" ||
 			strings.Contains(lowMsg, "maximum context length") ||
 			strings.Contains(lowMsg, "exceeds the maximum") ||
 			strings.Contains(lowMsg, "exceeds context"):
 			codeNum = 400
-		case typ == "not_found_error" || typ == "model_not_found":
+		case typ == "not_found_error" || typ == "model_not_found" || codeStr == "model_not_found":
 			codeNum = 404
-		case typ == "invalid_request_error":
+		case typ == "invalid_request_error" || codeStr == "invalid_request_error":
 			codeNum = 400
+		case typ == "internal_error" || typ == "server_error" || codeStr == "internal_error" || codeStr == "server_error":
+			codeNum = 500
 		default:
 			return nil
 		}

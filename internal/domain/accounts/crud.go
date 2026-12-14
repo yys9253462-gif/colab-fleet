@@ -124,7 +124,15 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 		} else {
 			if binding == nil && strings.TrimSpace(email) != "" {
 				var dupExists bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE LOWER(TRIM(email))=LOWER(TRIM(?)))`, email).Scan(&dupExists); err != nil {
+				if err := tx.QueryRowContext(
+					ctx,
+					`SELECT EXISTS(
+						SELECT 1 FROM accounts WHERE LOWER(TRIM(email))=LOWER(TRIM(?))
+						UNION ALL
+						SELECT 1 FROM google_account_bindings WHERE email_key=LOWER(TRIM(?))
+					)`,
+					email, email,
+				).Scan(&dupExists); err != nil {
 					return err
 				}
 				if dupExists {
@@ -163,7 +171,16 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 				if err := binding.register(ctx, tx, binding.targetID, email); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE accounts SET credentials_encrypted=?,updated_at=? WHERE id=?`, credsEnc, nowISO, binding.targetID); err != nil {
+				if _, err := tx.ExecContext(
+					ctx,
+					`UPDATE accounts
+					 SET credentials_encrypted=?,
+					     last_error=NULL,
+					     status=CASE WHEN status='expired' THEN 'active' ELSE status END,
+					     updated_at=?
+					 WHERE id=?`,
+					credsEnc, nowISO, binding.targetID,
+				); err != nil {
 					return err
 				}
 				item, err := s.readAccountView(ctx, tx, binding.targetID, now, false)
@@ -236,8 +253,12 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 	}
 
 	if binding != nil && binding.targetID != "" {
+		s.notifyAccountMutated(created.ID)
 		s.writeAuditLog(ctx, actor, "account.reauthorize", created.ID, "ok", fmt.Sprintf("原账号「%s」重新授权", created.Alias), nil)
 	} else if created.ID == accID {
+		if initCU > 0 {
+			s.notifyBatchesChanged()
+		}
 		s.writeAuditLog(ctx, actor, "account.create", accID, "ok", fmt.Sprintf("新建账号「%s」（%s）", alias, MaskEmail(email)), nil)
 	}
 	return created, nil
@@ -271,23 +292,28 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			}
 		}
 		var alias, email, tier, role, status, note, proxyEnc, credsEnc string
-		var cliManaged bool
+		var cliManaged, oauthBound bool
 		var storageID, proxyMasked, cooldownUntil sql.NullString
 		scanErr := tx.QueryRowContext(
 			ctx,
 			`SELECT alias, email, tier, role, storage_account_id, status, note,
-			        proxy_encrypted, proxy_url_masked, credentials_encrypted, cooldown_until, `+ManagedCLIAccountSQL+`
+			        proxy_encrypted, proxy_url_masked, credentials_encrypted, cooldown_until, `+ManagedCLIAccountSQL+`,
+			        EXISTS(SELECT 1 FROM google_account_bindings b WHERE b.account_id = accounts.id)
 			 FROM accounts WHERE id = ?`+s.accountWriteLock(),
 			accountID,
-		).Scan(&alias, &email, &tier, &role, &storageID, &status, &note, &proxyEnc, &proxyMasked, &credsEnc, &cooldownUntil, &cliManaged)
+		).Scan(&alias, &email, &tier, &role, &storageID, &status, &note, &proxyEnc, &proxyMasked, &credsEnc, &cooldownUntil, &cliManaged, &oauthBound)
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return ErrNotFound
 		}
 		if scanErr != nil {
 			return scanErr
 		}
-		if cliManaged && (len(input.CredentialsJSON) > 0 || input.Email != nil && !strings.EqualFold(strings.TrimSpace(*input.Email), email)) {
+		emailChanged := input.Email != nil && !strings.EqualFold(strings.TrimSpace(*input.Email), strings.TrimSpace(email))
+		if cliManaged && (len(input.CredentialsJSON) > 0 || emailChanged) {
 			return fmt.Errorf("%w：CLI 账号身份由原生授权环境管理", ErrConflict)
+		}
+		if oauthBound && emailChanged {
+			return fmt.Errorf("%w：已绑定 Google 开放授权身份的账号不支持直接修改邮箱，请重新授权或重建账号", ErrConflict)
 		}
 
 		if input.Alias != nil {
@@ -303,11 +329,19 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 				return err
 			}
 			var duplicate bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM accounts WHERE id<>? AND LOWER(TRIM(email))=LOWER(TRIM(?)) AND `+ManagedCLIAccountSQL+")", accountID, v).Scan(&duplicate); err != nil {
+			if err := tx.QueryRowContext(
+				ctx,
+				`SELECT EXISTS(
+					SELECT 1 FROM accounts WHERE id<>? AND LOWER(TRIM(email))=LOWER(TRIM(?))
+					UNION ALL
+					SELECT 1 FROM google_account_bindings WHERE account_id<>? AND email_key=LOWER(TRIM(?))
+				)`,
+				accountID, v, accountID, v,
+			).Scan(&duplicate); err != nil {
 				return err
 			}
 			if duplicate {
-				return fmt.Errorf("%w：此邮箱已有官方 CLI 账号", ErrConflict)
+				return fmt.Errorf("%w：邮箱「%s」已被其他账号使用，请勿重复配置", ErrConflict, v)
 			}
 			email = v
 		}

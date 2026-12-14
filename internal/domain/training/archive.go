@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var errIncompleteWeight = errors.New("训练结果归档不完整")
@@ -25,6 +26,9 @@ func (s *Service) openWeightDownload(ctx context.Context, id string) (weightDown
 	job, err := s.Get(ctx, id)
 	if err != nil {
 		return weightDownload{}, err
+	}
+	if job.Status != StatusDone {
+		return weightDownload{}, ErrNotFound
 	}
 	if s.voices == nil {
 		return weightDownload{}, ErrNotFound
@@ -141,8 +145,11 @@ func archiveFileHash(path string) ([32]byte, error) {
 }
 
 func (s *Service) discardUnregisteredArchive(ctx context.Context, job Job, dir string, created os.FileInfo) error {
+	// 停机或上游登记超时取消时仍须以独立短超时完成引用核对与孤儿目录清理，防止泄露 4~8 GiB 权重并阻断续传。
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	var refs int
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM voice_profiles WHERE id = ?) +
+	err := s.store.Reader().QueryRowContext(cleanCtx, `SELECT (SELECT COUNT(*) FROM voice_profiles WHERE id = ?) +
 		(SELECT COUNT(*) FROM training_jobs WHERE voice_id = ? AND id <> ?)`, job.VoiceID, job.VoiceID, job.ID).Scan(&refs)
 	if err != nil || refs != 0 {
 		return err

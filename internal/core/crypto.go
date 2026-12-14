@@ -16,9 +16,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,24 +31,35 @@ import (
 
 const (
 	// PBKDF2Iterations 与一代安全规格保持逐字节一致，支持老口令无缝登录。
-	PBKDF2Iterations           = 260_000
-	v2CipherPrefix             = "v2gcm:"
-	fernetVersion              = byte(0x80)
-	vaultTempPrefix            = ".vault-"
-	defaultVaultTempStaleAge   = time.Minute
-	exclusiveFallbackWaitLimit = 200 * time.Millisecond
-	exclusiveFallbackPollStep  = 5 * time.Millisecond
+	PBKDF2Iterations          = 260_000
+	v2CipherPrefix            = "v2gcm:"
+	fernetVersion             = byte(0x80)
+	vaultTempPrefix           = ".vault-"
+	vaultInitLockName         = ".vault.init.lock"
+	defaultVaultTempStaleAge  = time.Minute
+	defaultVaultLockStaleAge  = 30 * time.Second
+	defaultVaultInitWaitLimit = 5 * time.Second
+	exclusiveFallbackPollStep = 10 * time.Millisecond
+	minMasterKeyFileLen       = 16
 )
 
 var (
 	// ErrInvalidCiphertext 表示密文签名或认证标签校验失败。
 	ErrInvalidCiphertext = errors.New("凭据密文校验失败，可能主密钥不匹配或密文已损坏")
+	// ErrEmptyMasterKey 表示保险箱主密钥为空或未初始化，严禁使用空密钥派生公开可复现密钥。
+	ErrEmptyMasterKey = errors.New("保险箱主密钥为空或未初始化，禁止执行加解密")
 
 	// linkFileFunc 默认调用 os.Link，单测可替换以真实模拟不支持硬链接的文件系统错误。
 	linkFileFunc = os.Link
+	// renameFileFunc 默认调用 os.Rename，单测可替换以验证原子重命名失败时不残留损坏主密钥文件。
+	renameFileFunc = os.Rename
 
 	// vaultTempStaleAge 控制清理异常退出遗留临时主密钥文件的静默宽限期，避免误删并发冷启动在途文件。
 	vaultTempStaleAge = defaultVaultTempStaleAge
+	// vaultLockStaleAge 控制清理异常崩溃遗留初始化锁文件的超时阈值。
+	vaultLockStaleAge = defaultVaultLockStaleAge
+	// vaultInitWaitLimit 控制并发冷启动等待初始化锁释放或主密钥落盘的上限时间。
+	vaultInitWaitLimit = defaultVaultInitWaitLimit
 )
 
 // UTCNowISO 返回统一协调世界时文本格式（与一代接口格式完全一致）。
@@ -141,27 +154,38 @@ type Vault struct {
 // OpenVault 加载或原子创建本地主密钥并构造加密保险箱实例。
 func OpenVault(vaultDir, envMasterKey string) (*Vault, error) {
 	secret := strings.TrimSpace(envMasterKey)
-	if secret == "" {
-		if err := os.MkdirAll(vaultDir, 0o700); err != nil {
-			return nil, fmt.Errorf("创建保险箱目录失败: %w", err)
+	if secret != "" {
+		if vaultDir != "" {
+			// 切换至环境变量主密钥模式后，若历史目录已存在仍清理陈旧临时密钥文件，绝不新建目录。
+			cleanupStaleVaultTempFiles(vaultDir, filepath.Join(vaultDir, "master.key"))
 		}
-		keyFile := filepath.Join(vaultDir, "master.key")
-		cleanupStaleVaultTempFiles(vaultDir, keyFile)
-		existing, err := os.ReadFile(keyFile)
-		if errors.Is(err, os.ErrNotExist) {
-			if err = publishMasterKey(vaultDir, keyFile); err != nil {
-				return nil, err
-			}
-			existing, err = os.ReadFile(keyFile)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("读取保险箱主密钥失败: %w", err)
-		}
-		secret = strings.TrimSpace(string(existing))
-		if secret == "" {
-			return nil, errors.New("保险箱主密钥文件为空，请从原始备份恢复，不要重新生成")
-		}
+		return NewVaultWithSecret(vaultDir, secret), nil
 	}
+
+	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建保险箱目录失败: %w", err)
+	}
+	keyFile := filepath.Join(vaultDir, "master.key")
+	cleanupStaleVaultTempFiles(vaultDir, keyFile)
+
+	existing, err := os.ReadFile(keyFile)
+	if errors.Is(err, os.ErrNotExist) {
+		if err = publishMasterKey(vaultDir, keyFile); err != nil {
+			return nil, err
+		}
+		existing, err = os.ReadFile(keyFile)
+	}
+	if err == nil && !isCompleteMasterKeyPayload(existing) && initLockExists(vaultDir) {
+		existing, err = waitMasterKeyUntilLockClears(vaultDir, keyFile)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取保险箱主密钥失败: %w", err)
+	}
+	secret, err = parseAndValidateMasterKeyPayload(existing)
+	if err != nil {
+		return nil, err
+	}
+	warnInsecureMasterKeyPermissions(keyFile)
 	return NewVaultWithSecret(vaultDir, secret), nil
 }
 
@@ -185,24 +209,44 @@ func (v *Vault) OpaqueRecordID(purpose string, record []byte) string {
 }
 
 // NewVaultWithSecret 使用显式主密钥字符串构造加密保险箱（供迁移器与隔离单测使用）。
+// 当传入空主密钥时绝不派生公开可复现密钥，后续任意加解密调用均将返回 ErrEmptyMasterKey。
 func NewVaultWithSecret(vaultDir, rawMasterSecret string) *Vault {
+	secret := strings.TrimSpace(rawMasterSecret)
 	v := &Vault{
 		vaultDir:     vaultDir,
-		rawMasterKey: strings.TrimSpace(rawMasterSecret),
+		rawMasterKey: secret,
 	}
-	v.fernetKey = sha256.Sum256([]byte(v.rawMasterKey))
-	v.gcmKey = sha256.Sum256([]byte("colab-nexus-v2-aes256gcm:" + v.rawMasterKey))
+	if secret != "" {
+		v.fernetKey = sha256.Sum256([]byte(secret))
+		v.gcmKey = sha256.Sum256([]byte("colab-nexus-v2-aes256gcm:" + secret))
+	}
 	return v
+}
+
+func (v *Vault) requireMasterKey() ([32]byte, [32]byte, error) {
+	if v == nil {
+		return [32]byte{}, [32]byte{}, ErrEmptyMasterKey
+	}
+	v.mu.RLock()
+	secret := v.rawMasterKey
+	gcmKey := v.gcmKey
+	fernetKey := v.fernetKey
+	v.mu.RUnlock()
+	if secret == "" {
+		return [32]byte{}, [32]byte{}, ErrEmptyMasterKey
+	}
+	return gcmKey, fernetKey, nil
 }
 
 // Encrypt 使用二代 AES-256-GCM 认证加密敏感文本。
 func (v *Vault) Encrypt(plaintext string) (string, error) {
+	key, _, err := v.requireMasterKey()
+	if err != nil {
+		return "", err
+	}
 	if plaintext == "" {
 		return "", nil
 	}
-	v.mu.RLock()
-	key := v.gcmKey
-	v.mu.RUnlock()
 
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
@@ -222,6 +266,9 @@ func (v *Vault) Encrypt(plaintext string) (string, error) {
 
 // Decrypt 解密密文：优先解二代 AES-256-GCM，若无二代前缀则自动按一代 Fernet 协议校验解密。
 func (v *Vault) Decrypt(ciphertext string) (string, error) {
+	if _, _, err := v.requireMasterKey(); err != nil {
+		return "", err
+	}
 	trimmed := strings.TrimSpace(ciphertext)
 	if trimmed == "" {
 		return "", nil
@@ -233,13 +280,14 @@ func (v *Vault) Decrypt(ciphertext string) (string, error) {
 }
 
 func (v *Vault) decryptGCM(encoded string) (string, error) {
+	key, _, err := v.requireMasterKey()
+	if err != nil {
+		return "", err
+	}
 	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", fmt.Errorf("%w: 编码格式异常", ErrInvalidCiphertext)
 	}
-	v.mu.RLock()
-	key := v.gcmKey
-	v.mu.RUnlock()
 
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
@@ -262,6 +310,10 @@ func (v *Vault) decryptGCM(encoded string) (string, error) {
 
 // DecryptFernet 逐字节兼容 Python cryptography.fernet.Fernet 密文格式（不校过期时间，与一代保持一致）。
 func (v *Vault) DecryptFernet(token string) (string, error) {
+	_, fernetKey, err := v.requireMasterKey()
+	if err != nil {
+		return "", err
+	}
 	raw, err := decodeFernetBase64(token)
 	if err != nil {
 		return "", fmt.Errorf("%w: 编码无效", ErrInvalidCiphertext)
@@ -271,10 +323,8 @@ func (v *Vault) DecryptFernet(token string) (string, error) {
 		return "", fmt.Errorf("%w: 版本或长度不合法", ErrInvalidCiphertext)
 	}
 
-	v.mu.RLock()
-	signingKey := v.fernetKey[:16]
-	encKey := v.fernetKey[16:32]
-	v.mu.RUnlock()
+	signingKey := fernetKey[:16]
+	encKey := fernetKey[16:32]
 
 	payload := raw[:len(raw)-32]
 	sig := raw[len(raw)-32:]
@@ -308,10 +358,12 @@ func (v *Vault) DecryptFernet(token string) (string, error) {
 
 // EncryptFernet 生成标准 Fernet 密文（主要用于迁移器跨格式互操作与反向单元测试）。
 func (v *Vault) EncryptFernet(plaintext string) (string, error) {
-	v.mu.RLock()
-	signingKey := v.fernetKey[:16]
-	encKey := v.fernetKey[16:32]
-	v.mu.RUnlock()
+	_, fernetKey, err := v.requireMasterKey()
+	if err != nil {
+		return "", err
+	}
+	signingKey := fernetKey[:16]
+	encKey := fernetKey[16:32]
 
 	iv := make([]byte, aes.BlockSize)
 	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
@@ -341,6 +393,9 @@ func (v *Vault) EncryptFernet(plaintext string) (string, error) {
 
 // EncryptJSON 将任意结构体或映射序列化后加密。
 func (v *Vault) EncryptJSON(payload any) (string, error) {
+	if _, _, err := v.requireMasterKey(); err != nil {
+		return "", err
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
@@ -350,6 +405,9 @@ func (v *Vault) EncryptJSON(payload any) (string, error) {
 
 // DecryptJSON 解密密文并反序列化至目标对象。
 func (v *Vault) DecryptJSON(ciphertext string, dst any) error {
+	if _, _, err := v.requireMasterKey(); err != nil {
+		return err
+	}
 	plain, err := v.Decrypt(ciphertext)
 	if err != nil {
 		return err
@@ -391,7 +449,7 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 }
 
 // publishMasterKey 先写完并同步私有临时文件，再优先以不可覆盖硬链接原子发布；
-// 遇不支持硬链接的文件系统时安全回退为 O_CREATE|O_EXCL 独占创建，并在任意返回或异常路径清理临时文件。
+// 遇不支持硬链接的文件系统时改用独立初始化锁文件 + 已同步临时文件原子重命名，彻底消除空读、半写可见与视窗删除共享冲突。
 func publishMasterKey(dir, path string) error {
 	candidate, err := RandomURLToken(48)
 	if err != nil {
@@ -429,50 +487,145 @@ func publishMasterKey(dir, path string) error {
 		return nil
 	}
 	if errors.Is(linkErr, os.ErrExist) {
+		if initLockExists(dir) {
+			if _, waitErr := waitMasterKeyUntilLockClears(dir, path); waitErr != nil {
+				return waitErr
+			}
+		}
 		return nil
 	}
 	if !isHardLinkUnsupported(linkErr) {
 		return fmt.Errorf("发布保险箱文件失败: %w", linkErr)
 	}
-	return publishMasterKeyExclusiveFallback(dir, path, payload)
+	return publishMasterKeyLockedRename(dir, path, tmpPath)
 }
 
-// publishMasterKeyExclusiveFallback 在不支持硬链接的挂载卷上通过独占创建发布主密钥，写入失败时回滚删除目标文件。
-func publishMasterKeyExclusiveFallback(dir, path, payload string) error {
-	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			waitMasterKeyContentReady(path)
+// publishMasterKeyLockedRename 在不支持硬链接的挂载卷上通过独立锁文件串行保护，再将已落盘的完整临时文件原子重命名为 master.key。
+// 任何写盘或重命名失败均只清理临时文件与锁文件，绝不触碰或残留空/半截 master.key。
+func publishMasterKeyLockedRename(dir, path, tmpPath string) error {
+	lockPath := filepath.Join(dir, vaultInitLockName)
+	deadline := time.Now().Add(vaultInitWaitLimit)
+
+	for {
+		if data, err := os.ReadFile(path); err == nil {
+			if isCompleteMasterKeyPayload(data) || !initLockExists(dir) {
+				return nil
+			}
+		}
+
+		lockFile, lockErr := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if lockErr == nil {
+			_, _ = lockFile.WriteString(strconv.Itoa(os.Getpid()) + " " + time.Now().UTC().Format(time.RFC3339Nano) + "\n")
+			_ = lockFile.Close()
+			defer func() {
+				_ = os.Remove(lockPath)
+			}()
+
+			if _, statErr := os.Stat(path); statErr == nil {
+				return nil
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf("检查保险箱文件状态失败: %w", statErr)
+			}
+
+			if renameErr := renameFileFunc(tmpPath, path); renameErr != nil {
+				if data, rErr := os.ReadFile(path); rErr == nil && isCompleteMasterKeyPayload(data) {
+					return nil
+				}
+				return fmt.Errorf("发布保险箱文件失败: %w", renameErr)
+			}
+			syncDirBestEffort(dir)
 			return nil
 		}
-		return fmt.Errorf("发布保险箱文件失败: %w", err)
-	}
-	_, writeErr := dst.WriteString(payload)
-	if writeErr == nil {
-		writeErr = dst.Sync()
-	}
-	if closeErr := dst.Close(); writeErr == nil {
-		writeErr = closeErr
-	}
-	if writeErr != nil {
-		_ = os.Remove(path)
-		return fmt.Errorf("保存保险箱文件失败: %w", writeErr)
-	}
-	syncDirBestEffort(dir)
-	return nil
-}
 
-// waitMasterKeyContentReady 在并发冷启动命中独占创建冲突时短暂等待胜出者完成落盘，防止读到空文件。
-func waitMasterKeyContentReady(path string) {
-	deadline := time.Now().Add(exclusiveFallbackWaitLimit)
-	for {
-		if data, err := os.ReadFile(path); err == nil && bytes.Contains(data, []byte("\n")) && strings.TrimSpace(string(data)) != "" {
-			return
+		if !errors.Is(lockErr, os.ErrExist) {
+			return fmt.Errorf("创建保险箱初始化锁失败: %w", lockErr)
+		}
+
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) >= vaultLockStaleAge {
+			_ = os.Remove(lockPath)
+			continue
 		}
 		if !time.Now().Before(deadline) {
-			return
+			return fmt.Errorf("等待保险箱主密钥初始化锁超时（锁文件 %s 未释放，请检查存储卷状态）", vaultInitLockName)
 		}
 		time.Sleep(exclusiveFallbackPollStep)
+	}
+}
+
+func initLockExists(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, vaultInitLockName))
+	return err == nil
+}
+
+// waitMasterKeyUntilLockClears 在初始化锁存在期间轮询等待 master.key 完整落盘，超时必须显式报错绝不静默放行。
+func waitMasterKeyUntilLockClears(dir, path string) ([]byte, error) {
+	deadline := time.Now().Add(vaultInitWaitLimit)
+	for {
+		if data, err := os.ReadFile(path); err == nil && isCompleteMasterKeyPayload(data) {
+			return data, nil
+		}
+		if !initLockExists(dir) {
+			return os.ReadFile(path)
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("等待保险箱主密钥落盘超时（初始化锁 %s 仍被占用）", vaultInitLockName)
+		}
+		time.Sleep(exclusiveFallbackPollStep)
+	}
+}
+
+func isCompleteMasterKeyPayload(data []byte) bool {
+	if !bytes.Contains(data, []byte("\n")) {
+		return false
+	}
+	_, err := parseAndValidateMasterKeyPayload(data)
+	return err == nil
+}
+
+func parseAndValidateMasterKeyPayload(data []byte) (string, error) {
+	if bytes.IndexByte(data, 0) >= 0 {
+		return "", errors.New("保险箱主密钥文件包含非法空字节已损坏，请从原始备份恢复，不要重新生成")
+	}
+	for _, b := range data {
+		if b < 0x20 && b != '\n' && b != '\r' && b != '\t' {
+			return "", errors.New("保险箱主密钥文件包含非法控制字符已损坏，请从原始备份恢复，不要重新生成")
+		}
+		if b == 0x7f {
+			return "", errors.New("保险箱主密钥文件包含非法控制字符已损坏，请从原始备份恢复，不要重新生成")
+		}
+	}
+	nonEmptyLines := 0
+	var secret string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" {
+			continue
+		}
+		nonEmptyLines++
+		secret = trimmed
+	}
+	if nonEmptyLines == 0 {
+		return "", errors.New("保险箱主密钥文件为空，请从原始备份恢复，不要重新生成")
+	}
+	if nonEmptyLines > 1 {
+		return "", errors.New("保险箱主密钥文件包含多行异常内容已损坏，请从原始备份恢复，不要重新生成")
+	}
+	if len(secret) < minMasterKeyFileLen {
+		return "", errors.New("保险箱主密钥文件长度异常或已截断损坏，请从原始备份恢复，不要重新生成")
+	}
+	return secret, nil
+}
+
+func warnInsecureMasterKeyPermissions(keyFile string) {
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(keyFile)
+	if err != nil {
+		return
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		slog.Warn("保险箱主密钥文件权限过宽，建议收紧为 0600", "path", keyFile, "mode", fmt.Sprintf("%04o", perm))
 	}
 }
 
@@ -493,15 +646,15 @@ func isHardLinkUnsupported(err error) bool {
 	}
 	if runtime.GOOS == "windows" {
 		var errno syscall.Errno
-		if errors.As(err, &errno) && (errno == 1 || errno == 50) {
-			// 视窗系统下 FAT32/exFAT 常返回错误码 1，网络挂载卷常返回错误码 50。
+		if errors.As(err, &errno) && (errno == 1 || errno == 50 || errno == 87 || errno == 120) {
+			// 视窗系统下 FAT32/exFAT、虚拟卷及网络挂载卷常返回错误码 1/50/87/120。
 			return true
 		}
 	}
 	return false
 }
 
-// cleanupStaleVaultTempFiles 清理此前异常退出或强杀遗留的 .vault-* 临时主密钥文件，避免明文候选密钥滞留磁盘。
+// cleanupStaleVaultTempFiles 清理此前异常退出或强杀遗留的 .vault-* 临时主密钥文件与过期初始化锁，避免明文候选密钥滞留磁盘。
 func cleanupStaleVaultTempFiles(dir, keyFile string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -512,6 +665,10 @@ func cleanupStaleVaultTempFiles(dir, keyFile string) {
 	if staleAge < 0 {
 		staleAge = 0
 	}
+	lockStaleAge := vaultLockStaleAge
+	if lockStaleAge < 0 {
+		lockStaleAge = 0
+	}
 	keySettled := false
 	if keyInfo, statErr := os.Stat(keyFile); statErr == nil && keyInfo.Mode().IsRegular() && keyInfo.Size() > 0 {
 		if now.Sub(keyInfo.ModTime()) >= staleAge {
@@ -519,7 +676,17 @@ func cleanupStaleVaultTempFiles(dir, keyFile string) {
 		}
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasPrefix(entry.Name(), vaultTempPrefix) {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == vaultInitLockName {
+			if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) >= lockStaleAge {
+				_ = os.Remove(filepath.Join(dir, name))
+			}
+			continue
+		}
+		if !strings.HasPrefix(name, vaultTempPrefix) {
 			continue
 		}
 		info, infoErr := entry.Info()
@@ -527,7 +694,7 @@ func cleanupStaleVaultTempFiles(dir, keyFile string) {
 			continue
 		}
 		if keySettled || now.Sub(info.ModTime()) >= staleAge {
-			_ = os.Remove(filepath.Join(dir, entry.Name()))
+			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
 }

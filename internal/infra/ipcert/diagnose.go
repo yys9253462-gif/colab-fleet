@@ -13,13 +13,21 @@ import (
 )
 
 func localLoopbackSites(ip string) []localSite {
+	return localLoopbackSitesFrom(ip, net.InterfaceAddrs)
+}
+
+func localLoopbackSitesFrom(ip string, interfaceAddrs func() ([]net.Addr, error)) []localSite {
 	addrs := []string{"127.0.0.1"}
-	local, _ := net.InterfaceAddrs()
-	for _, a := range local {
-		prefix, err := netip.ParsePrefix(a.String())
-		if err == nil && prefix.Addr().Unmap().String() == ip {
-			addrs = []string{ip}
-			break
+	if interfaceAddrs != nil {
+		local, _ := interfaceAddrs()
+		for _, a := range local {
+			prefix, err := netip.ParsePrefix(a.String())
+			if err == nil && prefix.Addr().Unmap().String() == ip {
+				if ip != "127.0.0.1" {
+					addrs = []string{ip, "127.0.0.1"}
+				}
+				break
+			}
 		}
 	}
 	sites := make([]localSite, 0, len(addrs))
@@ -34,31 +42,51 @@ func localLoopbackSites(ip string) []localSite {
 
 // probePort80Symptom 只读探测公网 IP 80 端口对 ACME 验证路径的真实返回，用于给出人类一眼看懂的排障诊断。
 func probePort80Symptom(ctx context.Context, ip string, sites []localSite) string {
-	if len(sites) == 0 || sites[0].httpAddr == "" {
-		return "无法确定本机 80 端口探测地址"
-	}
-	site := sites[0]
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	const probePath = "/.well-known/acme-challenge/colab-fleet-probe"
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://"+ip+probePath, nil)
-	if err != nil {
-		return "无法构造探测请求"
+	var chosen localSite
+	var res *http.Response
+	var probeCtx context.Context
+	var cancel context.CancelFunc
+	for _, site := range sites {
+		if site.httpAddr == "" {
+			continue
+		}
+		if cancel != nil {
+			cancel()
+		}
+		probeCtx, cancel = context.WithTimeout(ctx, 2*time.Second)
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://"+ip+probePath, nil)
+		if err != nil {
+			cancel()
+			return "无法构造探测请求"
+		}
+		req.Header.Set("Cache-Control", "no-store")
+		req.Header.Set("User-Agent", "Colab-Fleet-IP-Diagnose")
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return new(net.Dialer).DialContext(ctx, "tcp4", site.httpAddr)
+			},
+			DisableKeepAlives:      true,
+			DisableCompression:     true,
+			MaxResponseHeaderBytes: 16384,
+		}
+		resp, err := tr.RoundTrip(req)
+		if err == nil {
+			chosen = site
+			res = resp
+			break
+		}
 	}
-	req.Header.Set("Cache-Control", "no-store")
-	req.Header.Set("User-Agent", "Colab-Fleet-IP-Diagnose")
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return new(net.Dialer).DialContext(ctx, "tcp4", site.httpAddr)
-		},
-		DisableKeepAlives:      true,
-		DisableCompression:     true,
-		MaxResponseHeaderBytes: 16384,
+	if cancel != nil {
+		defer cancel()
 	}
-	res, err := tr.RoundTrip(req)
-	if err != nil {
+	if res == nil {
+		if len(sites) == 0 {
+			return "无法确定本机 80 端口探测地址"
+		}
 		return "连接本机 80 端口失败"
 	}
+	site := chosen
 	status := res.StatusCode
 	serverHdr := strings.TrimSpace(res.Header.Get("Server"))
 	loc, _ := res.Location()

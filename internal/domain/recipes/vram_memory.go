@@ -146,7 +146,7 @@ func isRecognizedQuantValue(q string) bool {
 		return true
 	}
 	switch q {
-	case "q8_0", "q6_k", "q5_k_m", "q3_k_m":
+	case "q8_0", "q6_k", "q5_k_m", "q3_k_m", "q2_k", "iq1_s", "mxfp4":
 		return true
 	}
 	return false

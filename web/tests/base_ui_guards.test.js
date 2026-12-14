@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import * as vue from "vue";
+import { parse as parseSfc } from "vue/compiler-sfc";
+import * as formatUtil from "../src/shared/utils/format.ts";
 import { translateHttpError, translateNetworkError } from "../src/shared/utils/friendlyErrors.ts";
 import { decodeBase64ToBlobUrl, isSafeMediaMime, sanitizeMediaMime } from "../src/features/playground/errorGuidance.ts";
 import { isPublicGrantAccount } from "../src/features/racer/racerAccounts.ts";
@@ -13,8 +16,49 @@ const source = name => readFileSync(path(name),"utf8");
 const feature = name => source("features/" + name + ".vue");
 const shell = () => source("app/layout/AppShell.vue");
 const match = (s,r) => assert.ok(r.test(s),String(r));
+const stubIcon = new Proxy({}, { get: () => ({}) });
 
-test("抢卡草稿传递最低显存",()=>match(source("features/racer/useRacerDraft.ts"),/draft\.minVramGb/));
+function execModule(code, imports = {}, globals = {}) {
+  const exportsObj = {};
+  const { outputText } = ts.transpileModule(code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+  });
+  runInNewContext(outputText, {
+    console, Date, Math, Number, String, Array, Object, Set, Map, RegExp, Error, Promise, URL, URLSearchParams,
+    DOMException, Event, EventTarget, AbortController, setTimeout, clearTimeout, setInterval, clearInterval,
+    ...globals,
+    exports: exportsObj,
+    require(name) {
+      if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "lucide-vue-next") return stubIcon;
+      if (name.endsWith(".css") || name.endsWith(".vue")) return {};
+      throw new Error("未提供依赖 " + name);
+    }
+  });
+  return exportsObj;
+}
+
+function execSfcSetup(rel, exportNames, imports = {}, globals = {}) {
+  const { descriptor } = parseSfc(source(rel), { filename: rel });
+  const body = (descriptor.scriptSetup?.content ?? "") + (exportNames.length ? `\nexport { ${exportNames.join(", ")} };\n` : "");
+  return execModule(body, imports, globals);
+}
+
+test("抢卡草稿传递最低显存",()=>{
+  const pending = { minVramGb: 48, gpuTiers: ["A100-80GB"] };
+  const draftMod = execModule(source("features/racer/useRacerDraft.ts"), {
+    vue,
+    "vue-router": { useRoute: () => ({ query: {} }), useRouter: () => ({ replace: async () => {} }) },
+    "@/shared/stores/draftStore": { useDraftStore: () => ({ racerDraft: pending, consumeRacerDraft: () => pending }) }
+  });
+  const scope = vue.effectScope();
+  try {
+    const { form } = scope.run(() => draftMod.useRacerDraft(vue.ref(false)));
+    assert.equal(form.minVramGB, 48);
+  } finally {
+    scope.stop();
+  }
+});
 test("退登和切模式都清理草稿",()=>{
   for(const name of ["app/App.vue","features/settings/useSettingsDraft.ts","app/layout/ShellDialogs.vue"])match(source(name),/clearSessionDrafts/);
 });
@@ -23,12 +67,48 @@ test("跳过导航不改变哈希，刷新失败不提示成功",()=>{
   match(shell(),/href="#main-content"[\s\S]{0,160}@click\.prevent/);match(shell(),/throwOnError:\s*true/);
 });
 test("隐私模式不显示明文邮箱或两字短别名",()=>{
+  assert.ok(!formatUtil.maskEmail("alice.ops@example.com", true).includes("alice.ops"));
+  assert.ok(!formatUtil.maskAccountAlias("主卡", true).includes("主卡"));
   match(feature("settings/AccountTransferPanel"),/maskEmail\(item.email/);
   match(feature("ledger/LedgerPage"),/maskAccountAlias\(alias/);
 });
-test("网关配置异常时拦截误写，后台刷新保留草稿",()=>{
-  const s=feature("settings/GatewayRoutingPanel");
-  for(const r of [/QueryErrorBanner/,/dirty/,/Number.isFinite/,/isError/])match(s,r);
+test("网关配置异常时拦截误写，后台刷新保留草稿", async ()=>{
+  const gwData = vue.ref({ routing_strategy: "round_robin", circuit_breaker_threshold: 3, circuit_breaker_cooldown_seconds: 60, max_retries: 2, timeout_seconds: 300 });
+  const gwError = vue.ref(false);
+  let mutFn = null;
+  const scope = vue.effectScope();
+  try {
+    const panel = scope.run(() => execSfcSetup(
+      "features/settings/GatewayRoutingPanel.vue",
+      ["routingStrategy", "dirty", "threshold", "validation", "canSave"],
+      {
+        vue,
+        "@tanstack/vue-query": {
+          useQuery: () => ({ data: gwData, isError: gwError, isLoading: vue.ref(false), isFetching: vue.ref(false), refetch() {} }),
+          useMutation: (opts) => { mutFn = opts.mutationFn; return { isPending: vue.ref(false), mutate() {} }; },
+          useQueryClient: () => ({ setQueryData() {}, invalidateQueries() {} })
+        },
+        "@/shared/api/client": { apiFetch: async () => ({}) },
+        "@/shared/stores/uiStore": { useUiStore: () => ({ notify() {} }) },
+        "@/shared/utils/format": formatUtil
+      }
+    ));
+    // 用户编辑后标 dirty，后台刷新返回新配置不得冲掉用户未保存草稿
+    panel.routingStrategy.value = "failover";
+    panel.dirty.value = true;
+    gwData.value = { routing_strategy: "lowest_cost", circuit_breaker_threshold: 5, circuit_breaker_cooldown_seconds: 90, max_retries: 1, timeout_seconds: 200 };
+    await vue.nextTick();
+    assert.equal(panel.routingStrategy.value, "failover");
+    // 参数非法或查询异常时保存入口拦截误写
+    panel.threshold.value = NaN;
+    assert.ok(panel.validation.value.length > 0);
+    assert.throws(() => mutFn(), /整数|重试/);
+    panel.threshold.value = 3;
+    gwError.value = true;
+    assert.throws(() => mutFn(), /尚未成功加载/);
+  } finally {
+    scope.stop();
+  }
 });
 test("授权草稿能触发懒加载",()=>match(feature("accounts/AccountsPage"),/hasPendingCLI/));
 test("实时流只在等待重连时响应网络恢复",()=>match(source("shared/api/useEventStream.ts"),/status.value !== "reconnecting"/));
@@ -133,11 +213,42 @@ test("终端历史反搜直发在 Python 模式沿用当前语言，仅快捷芯
   match(term, /sendCommand\(cmd,\s*\{\s*forceBash:\s*false\s*\}\)/);
 });
 test("显卡池完整处理 error 异常态的徽章、高亮与筛选",()=>{
-  const pool = feature("accounts/PoolNodesSection");
-  match(pool, /status === "error"[\s\S]{0,80}label:\s*"异常"[\s\S]{0,40}tone:\s*"danger"/);
-  match(pool, /function isAttentionNode[\s\S]{0,120}node\.status === "error"/);
-  match(pool, /stateFilter\.value === "attention" && !isAttentionNode\(n\)/);
-  match(pool, /:class="\{\s*attention:\s*isAttentionNode\(node\)\s*\}"/);
+  const remoteNodeMod = execModule(source("features/accounts/remoteNode.ts"), {
+    vue,
+    "@/shared/utils/safeStorage": { safeLocal: { getItem: () => null, setItem() {}, removeByPrefix() {} } }
+  });
+  const nodeReleaseMod = execModule(source("features/accounts/nodeRelease.ts"), {
+    "@/shared/utils/format": formatUtil,
+    "./remoteNode": remoteNodeMod
+  });
+  const errNode = { id: "n-err", name: "异常显卡", source_type: "ssh", status: "error", mode: "live", gpu_type: "T4-16GB" };
+  const okNode = { id: "n-ok", name: "正常显卡", source_type: "ssh", status: "running", mode: "live", gpu_type: "T4-16GB" };
+  const propsData = vue.reactive({
+    nodes: [errNode, okNode], loading: false, togglingNodeId: null, clearingStopped: false,
+    reconcilingIds: new Set(), accounts: [], deploymentsByNode: {}, initialStateFilter: "attention"
+  });
+  const scope = vue.effectScope();
+  try {
+    const sec = scope.run(() => execSfcSetup(
+      "features/accounts/PoolNodesSection.vue",
+      ["nodeStatusMeta", "isAttentionNode", "filteredNodes"],
+      {
+        vue,
+        "@/shared/stores/uiStore": { useUiStore: () => ({ privacyMask: false }) },
+        "@/shared/utils/format": formatUtil,
+        "./nodeRelease": nodeReleaseMod,
+        "./remoteNode": remoteNodeMod,
+        "./useNodeAccountPoints": { useNodeAccountPoints: () => ({ nowMs: vue.ref(Date.now()), nodePoints: () => undefined }) }
+      },
+      { withDefaults: (d) => d, defineProps: () => propsData, defineEmits: () => () => {} }
+    ));
+    assert.deepEqual(JSON.parse(JSON.stringify(sec.nodeStatusMeta(errNode))), { label: "异常", tone: "danger", pulse: false });
+    assert.equal(sec.isAttentionNode(errNode), true);
+    assert.equal(sec.isAttentionNode(okNode), false);
+    assert.deepEqual(sec.filteredNodes.value.map((n) => n.id), ["n-err"]);
+  } finally {
+    scope.stop();
+  }
 });
 test("抢卡自动清洗脏地区码并对齐公开网页授权账号单选限制",()=>{
   assert.equal(isPublicGrantAccount({ cli_managed: true, cli_web_oauth: true, cu_balance_reported: false }), true);
@@ -165,6 +276,8 @@ test("抢卡自动清洗脏地区码并对齐公开网页授权账号单选限�
   match(racer, /solePublicAccount/);
 });
 test("五大核心页面录屏隐私打码覆盖齐全",()=>{
+  assert.ok(!formatUtil.maskPrivacyText("节点「美西A100」通过 m-s-abcd1234 失败", true, [{ value: "美西A100", kind: "alias" }]).includes("美西A100"));
+  assert.ok(!formatUtil.maskPrivacyText("节点「美西A100」通过 m-s-abcd1234 失败", true).includes("m-s-abcd1234"));
   match(feature("dashboard/DashboardPage"), /maskAccountAlias\(node\.account_alias,\s*ui\.privacyMask\)/);
   match(feature("dashboard/DashboardPage"), /displayNodeName\(dep\.node_name\)/);
   match(feature("accounts/AccountBatchesModal"), /maskAccountAlias\(props\.account\.alias,\s*ui\.privacyMask\)/);
@@ -175,9 +288,74 @@ test("五大核心页面录屏隐私打码覆盖齐全",()=>{
   match(feature("racer/ZeroCUT4Form"), /maskAccountAlias\(account\.alias,\s*ui\.privacyMask\)/);
   match(feature("proxies/ProxiesPage"), /ui\.privacyMask \? "订阅同步异常，详情已隐藏" : sub\.last_error/);
 });
-test("语音试验场异步部署元数据水合不清空预填音色",()=>{
-  match(feature("playground/AudioPanel"), /sameModelHydrating/);
-  match(feature("playground/AudioPanel"), /pendingHydrationPrefill/);
+test("语音试验场异步部署元数据水合不清空预填音色，用户手动编辑后不再覆写", async ()=>{
+  const audioCapsMod = execModule(source("features/playground/audioCapabilities.ts"), {
+    "./kokoroSpeakers": execModule(source("features/playground/kokoroSpeakers.ts"))
+  });
+  const selectedVoice = vue.ref("");
+  const propsData = vue.reactive({
+    model: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+    apiKey: "sk-test-fake",
+    protocol: "audio-speech",
+    recipeId: undefined,
+    deploymentPending: true,
+    prefillPrompt: { id: 1, text: "水合预填台词", params: { voice: "Vivian", speed: 1.25, response_format: "wav" } }
+  });
+  const scope = vue.effectScope();
+  try {
+    const panel = scope.run(() => execSfcSetup(
+      "features/playground/AudioPanel.vue",
+      ["inputText", "speedInput", "responseFormat"],
+      {
+        vue: { ...vue, onBeforeUnmount: () => {}, onDeactivated: () => {} },
+        "./modelFetch": { modelFetch: async () => ({}) },
+        "@/shared/api/client": { resolveApiUrl: (p) => p },
+        "@/shared/stores/uiStore": { useUiStore: () => ({ notify() {} }) },
+        "@/shared/utils/format": formatUtil,
+        "@/shared/utils/friendlyErrors": { translateHttpError: () => "", translateNetworkError: () => "" },
+        "./audioCapabilities": audioCapsMod,
+        "./useSpeechVoice": {
+          useSpeechVoice: () => ({
+            selection: selectedVoice, editorText: vue.ref(""), speakerGroups: vue.ref([]), designs: vue.ref([]),
+            customAllowed: vue.ref(false), customLabel: vue.ref(""), compatible: vue.ref([]),
+            libraryEnabled: vue.ref(false), libraryState: vue.ref("idle"), savedVoice: vue.ref(null),
+            select: (v) => { selectedVoice.value = v; },
+            loadVoices() {}, updateVoices() {}, resolve: (t) => ({ input: t, voice: selectedVoice.value, params: {} }),
+            restore: (p) => { if (p?.voice) selectedVoice.value = String(p.voice); }
+          })
+        },
+        "./archiveResult": { archiveNodeId: () => undefined },
+        "./downloadName": { buildReadableDownloadName: () => "out.wav" },
+        "./errorGuidance": { classifyPlaygroundError: () => null, sanitizeMediaMime }
+      },
+      { defineProps: () => propsData, defineEmits: () => () => {} }
+    ));
+    await vue.nextTick();
+    assert.equal(panel.inputText.value, "水合预填台词");
+    assert.equal(selectedVoice.value, "Vivian");
+    assert.equal(panel.speedInput.value, 1.25);
+
+    // 异步水合返回 recipeId：不得清空已预填的音色与语速
+    propsData.recipeId = "qwen3-tts-custom";
+    propsData.deploymentPending = false;
+    await vue.nextTick();
+    assert.equal(selectedVoice.value, "Vivian");
+    assert.equal(panel.speedInput.value, 1.25);
+
+    // 新的待水合预填到来后，用户主动改写台词必须撤销待水合预填，避免随后水合覆盖用户草稿
+    propsData.recipeId = undefined;
+    propsData.deploymentPending = true;
+    await vue.nextTick();
+    propsData.prefillPrompt = { id: 2, text: "第二次预填", params: { voice: "Serena", speed: 1.5 } };
+    await vue.nextTick();
+    panel.inputText.value = "用户刚改的台词";
+    propsData.recipeId = "qwen3-tts-custom";
+    propsData.deploymentPending = false;
+    await vue.nextTick();
+    assert.equal(panel.inputText.value, "用户刚改的台词");
+  } finally {
+    scope.stop();
+  }
   match(feature("playground/PlaygroundPage"), /:deployment-pending=/);
 });
 test("媒体 Base64 解码严格执行安全白名单，严禁生成 HTML 或 SVG 同源 Blob",()=>{
@@ -191,14 +369,39 @@ test("媒体 Base64 解码严格执行安全白名单，严禁生成 HTML 或 SV
   }
   assert.throws(() => decodeBase64ToBlobUrl("data:image/png;base64,QQ==", "video/mp4", "video"), /不受支持的媒体类型/);
   assert.equal(sanitizeMediaMime("text/html", "video/mp4", "video"), "video/mp4");
+  assert.equal(sanitizeMediaMime("text/html", "audio/wav", "audio"), "audio/wav");
+  assert.equal(sanitizeMediaMime("image/svg+xml", "audio/mpeg", "audio"), "audio/mpeg");
   const created = decodeBase64ToBlobUrl("data:image/png;base64,QQ==", "image/png", "image");
   assert.ok(created.startsWith("blob:"));
   URL.revokeObjectURL(created);
   match(feature("playground/VideoPanel"), /isSafeMediaMime\(declaredMime,\s*"video"\)/);
   match(feature("playground/ImagePanel"), /decodeBase64ToBlobUrl\(entry\.b64_json,\s*"image\/png",\s*"image"\)/);
 });
-test("网关遗留策略允许保存、账本演练模式保留钻取、部署页合并活跃模型",()=>{
-  match(feature("settings/GatewayRoutingPanel"), /canSave = computed\(\(\) => dirty\.value \|\| Boolean\(normalizedLegacyStrategy\.value\)\)/);
+test("网关遗留策略允许保存、账本演练模式保留钻取、部署页合并活跃模型", async ()=>{
+  const gwData = vue.ref({ routing_strategy: "", circuit_breaker_threshold: 3, circuit_breaker_cooldown_seconds: 60, max_retries: 2, timeout_seconds: 300 });
+  const scope = vue.effectScope();
+  try {
+    const gw = scope.run(() => execSfcSetup(
+      "features/settings/GatewayRoutingPanel.vue",
+      ["routingStrategy", "normalizedLegacyStrategy", "canSave"],
+      {
+        vue,
+        "@tanstack/vue-query": {
+          useQuery: () => ({ data: gwData, isError: vue.ref(false), isLoading: vue.ref(false), isFetching: vue.ref(false), refetch() {} }),
+          useMutation: () => ({ isPending: vue.ref(false), mutate() {} }),
+          useQueryClient: () => ({ setQueryData() {}, invalidateQueries() {} })
+        },
+        "@/shared/api/client": { apiFetch: async () => ({}) },
+        "@/shared/stores/uiStore": { useUiStore: () => ({ notify() {} }) },
+        "@/shared/utils/format": formatUtil
+      }
+    ));
+    assert.equal(gw.routingStrategy.value, "lowest_latency");
+    assert.equal(gw.normalizedLegacyStrategy.value, "（空配置）");
+    assert.equal(gw.canSave.value, true);
+  } finally {
+    scope.stop();
+  }
   match(feature("ledger/LedgerPage"), /syncingServerMode/);
   match(feature("ledger/LedgerPage"), /enabled:\s*modeResolved/);
   match(feature("deployments/DeploymentsPage"), /needsActiveSupplement/);

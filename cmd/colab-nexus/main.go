@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/app"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -101,27 +103,58 @@ const (
 	httpShutdownDrainTimeout = 4 * time.Second
 )
 
+func validateListenHost(host string) (string, error) {
+	clean := strings.TrimSpace(host)
+	if clean == "" {
+		return "", errors.New("监听主机地址不能为空")
+	}
+	if strings.IndexFunc(clean, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", fmt.Errorf("监听主机地址包含非法空白或控制字符：%q", host)
+	}
+	if ip := net.ParseIP(strings.Trim(clean, "[]")); ip != nil {
+		return ip.String(), nil
+	}
+	if strings.ContainsAny(clean, ":/\\@?#") {
+		return "", fmt.Errorf("监听主机地址格式不合法：%q", host)
+	}
+	return clean, nil
+}
+
 func resolveServeSettings(args []string) (core.Settings, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	hostFlag := fs.String("host", "", "覆盖服务监听主机地址")
 	portFlag := fs.Int("port", 0, "覆盖服务监听端口")
 	roleFlag := fs.String("role", "", "覆盖进程角色（all/control/gateway/worker）")
 	if err := fs.Parse(args); err != nil {
 		return core.Settings{}, err
 	}
+	if fs.NArg() != 0 {
+		return core.Settings{}, fmt.Errorf("serve 不支持多余的位置参数：%s", strings.Join(fs.Args(), " "))
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
 
 	settings := core.LoadSettings()
-	if *hostFlag != "" {
-		settings.Host = *hostFlag
+	if visited["host"] {
+		cleanHost, err := validateListenHost(*hostFlag)
+		if err != nil {
+			return core.Settings{}, err
+		}
+		settings.Host = cleanHost
 	}
-	if *portFlag < 0 || *portFlag > 65535 {
-		return core.Settings{}, errors.New("端口必须在 1 至 65535 之间")
-	}
-	if *portFlag > 0 {
+	if visited["port"] {
+		if *portFlag < 1 || *portFlag > 65535 {
+			return core.Settings{}, errors.New("端口必须在 1 至 65535 之间")
+		}
 		settings.Port = *portFlag
 	}
-	if *roleFlag != "" {
-		switch role := core.ProcessRole(*roleFlag); role {
+	if visited["role"] {
+		cleanRole := strings.ToLower(strings.TrimSpace(*roleFlag))
+		switch role := core.ProcessRole(cleanRole); role {
 		case core.RoleAll, core.RoleControl, core.RoleGateway, core.RoleWorker:
 			settings.Role = role
 		default:
@@ -139,6 +172,7 @@ func runServe(args []string) error {
 	settings, err := resolveServeSettings(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Println("用法：colab-nexus serve [--host 地址] [--port 端口] [--role all|control|gateway|worker]")
 			return nil
 		}
 		return err
@@ -262,39 +296,67 @@ func splitRoleWarnings(settings core.Settings) []string {
 
 func runMigrateV1(args []string) error {
 	fs := flag.NewFlagSet("migrate-v1", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	fromDir := fs.String("from", "", "一代数据目录路径（包含 nexus.db 与 vault/master.key）")
 	v1MasterKey := fs.String("v1-master-key", "", "可选显式指定一代主密钥（留空自动读取源目录 vault/master.key）")
+	v1MasterKeyStdin := fs.Bool("v1-master-key-stdin", false, "从标准输入读取一代主密钥（避免命令行参数暴露于进程表）")
 	dryRun := fs.Bool("dry-run", false, "仅演练校验解密与行数，绝不在目标目录创建数据库或主密钥")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Println("用法：colab-nexus migrate-v1 --from <一代数据目录> [--v1-master-key-stdin | --v1-master-key <密钥>] [--dry-run]")
 			return nil
 		}
 		return err
 	}
-	if *fromDir == "" {
+	if fs.NArg() != 0 {
+		return fmt.Errorf("migrate-v1 不支持多余的位置参数：%s", strings.Join(fs.Args(), " "))
+	}
+	cleanFrom := strings.TrimSpace(*fromDir)
+	if cleanFrom == "" {
 		return errors.New("必须通过 --from 指定一代数据目录")
+	}
+	masterKey := strings.TrimSpace(*v1MasterKey)
+	if *v1MasterKeyStdin {
+		if masterKey != "" {
+			return errors.New("不能同时指定 --v1-master-key 与 --v1-master-key-stdin")
+		}
+		rawKey, readErr := io.ReadAll(io.LimitReader(os.Stdin, 4096))
+		if readErr != nil {
+			return fmt.Errorf("从标准输入读取一代主密钥失败: %w", readErr)
+		}
+		masterKey = strings.TrimSpace(string(rawKey))
+		if masterKey == "" {
+			return errors.New("标准输入未提供有效的一代主密钥")
+		}
 	}
 
 	ctx := context.Background()
 	var dstStore *db.Store
 	var dstVault *core.Vault
-	// 严格零写盘红线：--dry-run 演练绝不调用 app.New，避免在空目录创建 nexus_v2.db 或 vault/master.key。
+	// 严格零写盘红线：--dry-run 演练绝不初始化目标库或主密钥；真实迁移也仅初始化存储与保险箱，不拉起完整业务与集群控制循环。
 	if !*dryRun {
 		settings := core.LoadSettings()
-		application, err := app.New(ctx, settings)
+		if err := settings.ValidateRuntime(); err != nil {
+			return err
+		}
+		store, err := db.OpenAuto(ctx, settings.DBPath, settings.DatabaseURL)
 		if err != nil {
 			return err
 		}
 		defer func() {
-			_ = application.Close()
+			_ = store.Close()
 		}()
-		dstStore = application.Store
-		dstVault = application.Vault
+		vault, err := core.OpenVault(settings.VaultDir, settings.MasterKeyEnv)
+		if err != nil {
+			return err
+		}
+		dstStore = store
+		dstVault = vault
 	}
 
 	report, err := migratev1.Run(ctx, dstStore, dstVault, migratev1.Options{
-		SourceDataDir: *fromDir,
-		V1MasterKey:   *v1MasterKey,
+		SourceDataDir: cleanFrom,
+		V1MasterKey:   masterKey,
 		DryRun:        *dryRun,
 	})
 	if err != nil {
@@ -309,14 +371,61 @@ func runMigrateV1(args []string) error {
 	return nil
 }
 
+// writeFileAtomic 将内容经同目录临时文件落盘、同步并原子重命名，避免中断留下半截文件。
+func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error {
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func runExportOpenAPI(args []string) error {
 	fs := flag.NewFlagSet("openapi", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
 	outPath := fs.String("out", "web/src/shared/api/openapi.json", "导出 OpenAPI 3.1 契约文件路径")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Println("用法：colab-nexus openapi [--out web/src/shared/api/openapi.json]")
 			return nil
 		}
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("openapi 不支持多余的位置参数：%s", strings.Join(fs.Args(), " "))
+	}
+	cleanOut := strings.TrimSpace(*outPath)
+	if cleanOut == "" {
+		return errors.New("必须通过 --out 指定有效的导出文件路径")
 	}
 
 	application := app.NewOpenAPIOnly()
@@ -324,31 +433,35 @@ func runExportOpenAPI(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+	if err := writeFileAtomic(cleanOut, append(data, '\n'), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(*outPath, append(data, '\n'), 0o644); err != nil {
-		return err
-	}
-	log.Printf("已导出最新 OpenAPI 3.1 接口契约至 %s（%d 字节）", *outPath, len(data))
+	log.Printf("已导出最新 OpenAPI 3.1 接口契约至 %s（%d 字节）", cleanOut, len(data))
 	return nil
 }
 
 func runDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	fs.SetOutput(os.Stdout)
-	fs.Usage = func() {
+	fs.SetOutput(io.Discard)
+	usage := func() {
 		fmt.Println("用法：colab-nexus doctor")
 		fmt.Println("只读体检当前环境变量、原生代理核编译能力与数据库初始化状态（严禁新建库或写盘）。")
 	}
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			usage()
 			return nil
 		}
 		return err
 	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("doctor 不支持多余的位置参数：%s", strings.Join(fs.Args(), " "))
+	}
 
 	settings := core.LoadSettings()
+	if err := settings.ValidateRuntime(); err != nil {
+		return fmt.Errorf("运行配置校验未通过: %w", err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -358,11 +471,11 @@ func runDoctor(args []string) error {
 		buildInfo.EngineName, buildInfo.EngineVersion, buildInfo.QUICEnabled, buildInfo.UTLSEnabled)
 
 	// 严守零写盘只读原则：绝不调用 app.New，不建目录、不建库、不生成主密钥。
-	if settings.DatabaseURL != "" {
+	if strings.TrimSpace(settings.DatabaseURL) != "" {
 		store, err := db.OpenExisting(ctx, "", settings.DatabaseURL, true)
 		if err != nil {
 			fmt.Printf("数据库：PostgreSQL（未初始化或不可连接：%v）\n", err)
-			return nil
+			return fmt.Errorf("PostgreSQL 连通性或初始化检查失败: %w", err)
 		}
 		defer store.Close()
 		initialized, activeSessions, chkErr := auth.CheckAdminRecovery(ctx, store)
@@ -374,15 +487,25 @@ func runDoctor(args []string) error {
 		return nil
 	}
 
-	if info, statErr := os.Stat(settings.DBPath); statErr != nil || !info.Mode().IsRegular() {
-		fmt.Printf("数据库：%s（未初始化：文件尚不存在，请先运行 colab-nexus serve 完成首次初始化）\n", settings.DBPath)
-		return nil
+	info, statErr := os.Stat(settings.DBPath)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			// 保留既定零写盘契约：全新空数据目录尚未建库时提示未初始化并返回退出码 0。
+			fmt.Printf("数据库：%s（未初始化：文件尚不存在，请先运行 colab-nexus serve 完成首次初始化）\n", settings.DBPath)
+			return nil
+		}
+		fmt.Printf("数据库：%s（无法访问：%v）\n", settings.DBPath, statErr)
+		return fmt.Errorf("无法访问数据库文件 %s: %w", settings.DBPath, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		fmt.Printf("数据库：%s（目标不是常规文件）\n", settings.DBPath)
+		return fmt.Errorf("数据库路径 %s 不是常规文件", settings.DBPath)
 	}
 
 	store, err := db.OpenExisting(ctx, settings.DBPath, "", true)
 	if err != nil {
 		fmt.Printf("数据库：%s（未完成二代基线初始化或权限不足：%v）\n", settings.DBPath, err)
-		return nil
+		return fmt.Errorf("检查已有数据库失败: %w", err)
 	}
 	defer store.Close()
 

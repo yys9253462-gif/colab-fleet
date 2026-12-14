@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'install-wsl2.ps1')
 $src = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'wsl2-window.ps1'))
 $ast = [Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
-foreach ($func in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Close-Launcher','Stop-WindowWorker'}, $false)) {
+foreach ($func in $ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Close-Launcher','Stop-WindowWorker','Start-WindowWorkerProcess'}, $false)) {
     . ([scriptblock]::Create($func.Extent.Text))
 }
 $issues = [Collections.Generic.List[string]]::new()
@@ -54,8 +54,47 @@ public class DistroSession {
             try { if (-not $guest.HasExited) { $guest.Kill(); [void]$guest.WaitForExit(2000) } } catch {}
             try { $guest.Dispose() } catch {}
         }
+        # 验证 wsl2-window.ps1 的 Start-WindowWorkerProcess 在 CP65001 下同样零 BOM 注入。
+        $winWorkerInfo = [Diagnostics.ProcessStartInfo]::new($fake, '/bin/cat')
+        $winWorkerInfo.CreateNoWindow = $true
+        $winWorkerInfo.UseShellExecute = $false
+        $winWorkerInfo.RedirectStandardInput = $true
+        $winWorkerInfo.RedirectStandardOutput = $true
+        $winWorkerInfo.RedirectStandardError = $true
+        $winWorker = Start-WindowWorkerProcess $winWorkerInfo
+        try {
+            if ($winWorker.WaitForExit(250)) { $issues.Add("CP65001 下 Start-WindowWorkerProcess 提前退出（退出码 $($winWorker.ExitCode)）") }
+            Stop-WindowWorker $winWorker
+        } finally {
+            try { if (-not $winWorker.HasExited) { $winWorker.Kill(); [void]$winWorker.WaitForExit(2000) } } catch {}
+            try { $winWorker.Dispose() } catch {}
+        }
     } finally {
         if ($null -ne $savedEncoding) { try { [Console]::InputEncoding = $savedEncoding } catch {} }
+    }
+
+    # 验证 Wait-NexusWorkerShutdown 遇到父管道异常断开（IOException）时平滑收口不抛未捕获异常。
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+public class BrokenPipeStream : MemoryStream {
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) {
+        var tcs = new TaskCompletionSource<int>();
+        tcs.SetException(new IOException("模拟父进程管道断开"));
+        return tcs.Task;
+    }
+}
+'@
+    $brokenPipe = New-Object BrokenPipeStream
+    try {
+        $aliveSession = [pscustomobject]@{ HasExited = $false }
+        Wait-NexusWorkerShutdown $brokenPipe $aliveSession 40
+    } catch {
+        $issues.Add("父管道 IOException 未平滑收口：$($_.Exception.Message)")
+    } finally {
+        $brokenPipe.Dispose()
     }
 
     # 验证 Wait-NexusWorkerShutdown 遇到意外前置 3 字节 UTF-8 BOM 时持续保活，直到写端真正关闭返回 0（EOF）才退出。

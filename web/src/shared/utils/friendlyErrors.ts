@@ -303,11 +303,12 @@ export function translateHttpError(
  * 将浏览器 fetch 网络层抛错译为易懂的中文建议
  */
 export function translateNetworkError(err: unknown): string {
-  if ((err instanceof Error && err.name === "TimeoutError") ||
+  const errName = err instanceof Error || (typeof DOMException !== "undefined" && err instanceof DOMException) ? err.name : "";
+  if (errName === "TimeoutError" ||
       /\b(?:timeout|timed out|deadline exceeded)\b/i.test(err instanceof Error ? err.message : String(err))) {
     return "请求超时，请检查网络连接后重试";
   }
-  if (err instanceof DOMException && err.name === "AbortError") {
+  if (errName === "AbortError") {
     return "请求已主动取消或超出等待时限";
   }
   const msg = err instanceof Error ? err.message : String(err || "");

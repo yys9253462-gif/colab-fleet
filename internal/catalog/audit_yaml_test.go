@@ -14,24 +14,70 @@ func TestAuditYAMLIndent(t *testing.T) {
 	}
 }
 
-// TestAuditAudioYAMLSecurityBaseline 验证音频模型清单无硬编码 trust_remote_code=True 与全网卡 0.0.0.0 暴露。
-func TestAuditAudioYAMLSecurityBaseline(t *testing.T) {
+var (
+	catalogTrustAssignRe = regexp.MustCompile(`(?i)trust_remote_code\s*=\s*(?:true|1)\b`)
+	catalogTrustFlagRe   = regexp.MustCompile(`--trust-remote-code\b`)
+	catalogWildcardRe    = regexp.MustCompile(`\b0\.0\.0\.0\b`)
+	catalogUnboundedRead = regexp.MustCompile(`await\s+file\.read\(\s*\)`)
+)
+
+// scanCatalogSecurityViolations 检查单份内置模型清单是否违反安全基线（全网卡绑定、硬编码远端代码执行、无界内存读取）。
+func scanCatalogSecurityViolations(file, text string) []string {
+	rules := []struct {
+		name string
+		re   *regexp.Regexp
+	}{
+		{name: "残留硬编码 trust_remote_code=True/1", re: catalogTrustAssignRe},
+		{name: "残留命令行参数 --trust-remote-code", re: catalogTrustFlagRe},
+		{name: "残留全网卡 0.0.0.0 绑定", re: catalogWildcardRe},
+		{name: "残留无体积上限 await file.read()", re: catalogUnboundedRead},
+	}
+	var hits []string
+	for _, r := range rules {
+		if loc := r.re.FindString(text); loc != "" {
+			hits = append(hits, file+" "+r.name+": "+loc)
+		}
+	}
+	return hits
+}
+
+// TestAuditAllModelsYAMLSecurityBaseline 全量审计全部 5 份内置模型清单，确保无全网卡 0.0.0.0、无 --trust-remote-code 与无界读取。
+func TestAuditAllModelsYAMLSecurityBaseline(t *testing.T) {
 	files, err := EmbeddedFiles()
 	if err != nil {
 		t.Fatalf("读取内嵌模型清单失败: %v", err)
 	}
-	raw, ok := files["models/audio.yaml"]
-	if !ok {
-		t.Fatal("缺少 models/audio.yaml")
+	expectedFiles := []string{
+		"models/llm.yaml",
+		"models/uncensored.yaml",
+		"models/image.yaml",
+		"models/video.yaml",
+		"models/audio.yaml",
 	}
-	text := string(raw)
-	trustRe := regexp.MustCompile(`(?i)trust_remote_code\s*=\s*(?:true|1)\b`)
-	wildcardRe := regexp.MustCompile(`\b0\.0\.0\.0\b`)
-	if loc := trustRe.FindString(text); loc != "" {
-		t.Errorf("models/audio.yaml 残留硬编码远端代码执行参数: %q", loc)
+	if len(files) != len(expectedFiles) {
+		t.Fatalf("预期审计 %d 份模型清单文件，实际仅加载 %d 份", len(expectedFiles), len(files))
 	}
-	if loc := wildcardRe.FindString(text); loc != "" {
-		t.Errorf("models/audio.yaml 残留全网卡 0.0.0.0 绑定: %q", loc)
+	for _, name := range expectedFiles {
+		raw, ok := files[name]
+		if !ok {
+			t.Fatalf("缺少必需的模型清单文件 %s", name)
+		}
+		for _, hit := range scanCatalogSecurityViolations(name, string(raw)) {
+			t.Error(hit)
+		}
+	}
+
+	// 反向自检：确认审计扫描器面对四类违规样本均可真实报红而非伪绿。
+	badSamples := map[string]string{
+		"wildcard.yaml":  `start_command: "llama-server --host 0.0.0.0 --port {port}"`,
+		"cli_trust.yaml": `start_command: "vllm serve --host 127.0.0.1 --trust-remote-code"`,
+		"py_trust.yaml":  `start_command: "AutoModel(model='x', trust_remote_code=True)"`,
+		"unbounded.yaml": `start_command: "data = await file.read()"`,
+	}
+	for name, sample := range badSamples {
+		if got := scanCatalogSecurityViolations(name, sample); len(got) == 0 {
+			t.Errorf("反向自检失败：扫描器未拦截违规清单样本 %s", name)
+		}
 	}
 
 	cat := MustLoad()
@@ -39,16 +85,16 @@ func TestAuditAudioYAMLSecurityBaseline(t *testing.T) {
 	if !ok {
 		t.Fatal("内置清单缺少 model-whisper-large-v3-turbo")
 	}
-	if !strings.Contains(whisper.Workflow.StartCommand, "host='127.0.0.1'") {
-		t.Errorf("Whisper 回退命令必须绑定 127.0.0.1，实际: %s", whisper.Workflow.StartCommand)
+	if !strings.Contains(whisper.Workflow.StartCommand, "127.0.0.1") || strings.Contains(whisper.Workflow.StartCommand, "file.read()") {
+		t.Errorf("Whisper 清单启动命令必须收口至 127.0.0.1 且不含无界读取，实际: %s", whisper.Workflow.StartCommand)
 	}
 
 	sv, ok := cat.Get("model-funasr-sensevoice-small")
 	if !ok {
 		t.Fatal("内置清单缺少 model-funasr-sensevoice-small")
 	}
-	if !strings.Contains(sv.Workflow.StartCommand, "host='127.0.0.1'") || !strings.Contains(sv.Workflow.StartCommand, "trust_remote_code=False") {
-		t.Errorf("SenseVoice 回退命令未对齐 127.0.0.1 与 trust_remote_code=False，实际: %s", sv.Workflow.StartCommand)
+	if !strings.Contains(sv.Workflow.StartCommand, "127.0.0.1") || !strings.Contains(sv.Workflow.StartCommand, "trust_remote_code=False") || strings.Contains(sv.Workflow.StartCommand, "file.read()") {
+		t.Errorf("SenseVoice 清单启动命令未对齐 127.0.0.1 与 trust_remote_code=False，实际: %s", sv.Workflow.StartCommand)
 	}
 	if !slices.Contains(sv.Workflow.Packages, "modelscope") || !slices.Contains(sv.Workflow.Packages, "huggingface_hub") {
 		t.Errorf("SenseVoice 依赖列表应包含 modelscope 与 huggingface_hub，实际: %v", sv.Workflow.Packages)

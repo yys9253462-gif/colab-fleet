@@ -22,6 +22,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
+import { maskAccountAlias } from "@/shared/utils/format";
 import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useVramMatrix, describeEstimate } from "./useVramMatrix";
@@ -224,10 +225,24 @@ const needsReplaceConfirm = computed(
   () => Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "replace" && !confirmReplaceBusy.value
 );
 
-watch([selectedNodeId, estimate], () => {
-  confirmReplaceBusy.value = false;
+let strategyInitializedNodeId = "";
+
+watch([selectedNodeId, estimate], ([nodeId], prev) => {
+  const prevNodeId = prev?.[0] ?? "";
   forceOverride.value = false;
-  if (capacity.value) busyStrategy.value = canCoexistOnBusyNode.value ? "coexist" : "replace";
+  if (nodeId !== prevNodeId) {
+    strategyInitializedNodeId = "";
+    confirmReplaceBusy.value = false;
+  }
+  if (!capacity.value) return;
+  if (strategyInitializedNodeId !== nodeId) {
+    strategyInitializedNodeId = nodeId;
+    busyStrategy.value = canCoexistOnBusyNode.value ? "coexist" : "replace";
+  } else if (busyStrategy.value === "coexist" && !canCoexistOnBusyNode.value) {
+    // 仅在同卡重算后原「同卡混部」策略超出显存红线变得不可行时切换为替换，绝不静默覆盖用户已选定的替换策略。
+    busyStrategy.value = "replace";
+    confirmReplaceBusy.value = false;
+  }
 });
 
 function chooseNode(id: string) {
@@ -265,6 +280,7 @@ watch(
     selectedNodeId.value = props.preferredNodeId || "";
     hasExplicitTarget = Boolean(selectedNodeId.value);
     mustReselectNode.value = false;
+    strategyInitializedNodeId = "";
   },
   { immediate: true }
 );
@@ -281,7 +297,7 @@ function formatNodeOption(n: PoolNodeOut): string {
   const busy = activeModelByNode.value.get(n.id);
   const statusTag = needsOccupancyCheck(n) ? "[占用待核实]"
     : !cap ? "" : cap.active_deployments || busy ? `[忙·${busy?.slice(0, 12) || `${cap.active_deployments} 个部署`}]` : "[空闲]";
-  return `${srcTag}${statusTag} ${n.name} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
+  return `${srcTag}${statusTag} ${maskAccountAlias(n.name, ui.privacyMask)} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
 }
 
 async function handleSubmit(): Promise<void> {
@@ -305,7 +321,7 @@ async function handleSubmit(): Promise<void> {
       }
     });
     deployResult.value = dep;
-    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${dep.node_name}`);
+    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${maskAccountAlias(dep.node_name, ui.privacyMask)}`);
     emit("deployed", dep);
   } catch (err) {
     deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
@@ -353,7 +369,7 @@ function goRacer(): void {
     :title="deployResult ? `已下发 · ${deployResult.recipe_name}` : `部署 · ${recipe?.name || ''}`"
     :subtitle="
       deployResult
-        ? `承载节点：${deployResult.node_name}（${nodeSourceShortLabel(chosenNode)}）· 网关三件套已自动签发`
+        ? `承载节点：${maskAccountAlias(deployResult.node_name, ui.privacyMask)}（${nodeSourceShortLabel(chosenNode)}）· 网关三件套已自动签发`
         : recipe
         ? `${estimate ? `${describeEstimate(estimate)} ${dynamicVramGb} GB · ` : ''}预计磁盘 ${recipe.estimated_disk_gb} GB · 建议 ${recipe.default_gpu}`
         : ''

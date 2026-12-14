@@ -2,10 +2,15 @@ package gateway
 
 import (
 	"context"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -106,7 +111,24 @@ func (s *Service) DroppedRequestLogs() int64 {
 }
 
 func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayRequestLog) {
-	_ = db.RunWithRetry(ctx, 3, func() error {
+	if len(entries) == 0 || s.store == nil || s.store.SQL == nil {
+		return
+	}
+	var fallbackMode string
+	for i := range entries {
+		entries[i] = sanitizeRequestLogEntry(entries[i])
+		if entries[i].Mode == "" {
+			if fallbackMode == "" {
+				fallbackMode = string(s.RuntimeMode(ctx))
+			}
+			entries[i].Mode = fallbackMode
+		}
+		if entries[i].StatusCode != 200 || entries[i].Mode != string(core.ModeLive) {
+			entries[i].timings = nativeTimings{}
+		}
+	}
+
+	batchErr := db.RunWithRetry(ctx, 3, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -119,6 +141,18 @@ func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayReques
 		}
 		return tx.Commit()
 	})
+	if batchErr == nil || len(entries) <= 1 || ctx.Err() != nil {
+		return
+	}
+	// G-03：批写事务因单条坏行报错（如 PG 编码/约束错误）整批回滚时，自动降级逐条独立写入跳过坏行，保留其余正常计量流水。
+	for _, entry := range entries {
+		if err := db.RunWithRetry(ctx, 2, func() error {
+			_, execErr := s.store.SQL.ExecContext(ctx, insertRequestLogSQL, entry.insertArgs()...)
+			return execErr
+		}); err != nil {
+			slog.Warn("单条网关计量日志降级写入失败已跳过", "log_id", entry.ID, "protocol", entry.Protocol, "error", RedactSecretText(err.Error()))
+		}
+	}
 }
 
 const insertRequestLogSQL = `INSERT INTO gateway_requests (
@@ -128,10 +162,59 @@ const insertRequestLogSQL = `INSERT INTO gateway_requests (
 	timings_generation_tps, timings_observed_at
 ) VALUES (?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, NULLIF(?, ''), ?, ?, NULLIF(?, ''))`
 
+// stripNULAndInvalidUTF8 剥离 PostgreSQL 文本列严禁的 NUL（\x00）字节并修复非法 UTF-8 序列。
+func stripNULAndInvalidUTF8(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return strings.ReplaceAll(strings.ToValidUTF8(raw, ""), "\x00", "")
+}
+
+// sanitizeLogModel 剥离控制字符与 NUL 字节并按字节上限安全截断（不切破多字节 UTF-8 字符）。
+func sanitizeLogModel(raw string) string {
+	clean := stripNULAndInvalidUTF8(strings.TrimSpace(raw))
+	if clean == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(clean), MaxRequestModelBytes))
+	for _, r := range clean {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		rl := utf8.RuneLen(r)
+		if rl < 0 {
+			continue
+		}
+		if b.Len()+rl > MaxRequestModelBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// sanitizeRequestLogEntry 统一清洗所有将进入内存队列及数据库的日志字符串，杜绝大字段撑爆队列或 NUL 字符投毒事务。
+func sanitizeRequestLogEntry(entry GatewayRequestLog) GatewayRequestLog {
+	entry.ID = stripNULAndInvalidUTF8(strings.TrimSpace(entry.ID))
+	entry.Protocol = strings.ToLower(stripNULAndInvalidUTF8(strings.TrimSpace(entry.Protocol)))
+	entry.Model = sanitizeLogModel(entry.Model)
+	entry.NodeID = stripNULAndInvalidUTF8(strings.TrimSpace(entry.NodeID))
+	entry.KeyID = stripNULAndInvalidUTF8(strings.TrimSpace(entry.KeyID))
+	entry.RoutingStrategy = stripNULAndInvalidUTF8(strings.TrimSpace(entry.RoutingStrategy))
+	entry.Mode = stripNULAndInvalidUTF8(strings.TrimSpace(entry.Mode))
+	entry.ErrorMessage = RedactSecretText(entry.ErrorMessage)
+	entry.CreatedAt = stripNULAndInvalidUTF8(strings.TrimSpace(entry.CreatedAt))
+	entry.timings.deploymentID = stripNULAndInvalidUTF8(strings.TrimSpace(entry.timings.deploymentID))
+	entry.timings.observedAt = stripNULAndInvalidUTF8(strings.TrimSpace(entry.timings.observedAt))
+	return entry
+}
+
 func (e GatewayRequestLog) insertArgs() []any {
+	clean := sanitizeRequestLogEntry(e)
 	return []any{
-		e.ID, e.Protocol, e.Model, e.NodeID, e.KeyID, e.RoutingStrategy, e.StatusCode,
-		e.PromptTokens, e.CompletionTokens, e.LatencyMS, e.Mode, RedactSecretText(e.ErrorMessage),
-		e.CreatedAt, e.timings.deploymentID, e.timings.promptTPS, e.timings.generationTPS, e.timings.observedAt,
+		clean.ID, clean.Protocol, clean.Model, clean.NodeID, clean.KeyID, clean.RoutingStrategy, clean.StatusCode,
+		clean.PromptTokens, clean.CompletionTokens, clean.LatencyMS, clean.Mode, clean.ErrorMessage,
+		clean.CreatedAt, clean.timings.deploymentID, clean.timings.promptTPS, clean.timings.generationTPS, clean.timings.observedAt,
 	}
 }

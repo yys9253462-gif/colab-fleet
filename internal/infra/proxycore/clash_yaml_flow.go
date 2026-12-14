@@ -8,7 +8,7 @@ import (
 
 func parseFlowMapping(raw string) (map[string]any, bool) {
 	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+	if !isSingleWrappedFlow(s, '{', '}') {
 		return nil, false
 	}
 	inner := strings.TrimSpace(s[1 : len(s)-1])
@@ -29,7 +29,7 @@ func parseFlowMapping(raw string) (map[string]any, bool) {
 
 func parseFlowSequence(raw string) ([]any, bool) {
 	s := strings.TrimSpace(raw)
-	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+	if !isSingleWrappedFlow(s, '[', ']') {
 		return nil, false
 	}
 	inner := strings.TrimSpace(s[1 : len(s)-1])
@@ -46,6 +46,81 @@ func parseFlowSequence(raw string) ([]any, bool) {
 		res = append(res, parseYAMLValue(p))
 	}
 	return res, true
+}
+
+// isSingleWrappedFlow 校验 s 是否整体由一对匹配的 openCh/closeCh 包裹且中途不提前归零闭合，
+// 防止如 "[🇺🇸] 洛杉矶 [1x]" 这类首尾恰好带方括号的普通节点名被误判为流式数组导致名称与地区丢失。
+func isSingleWrappedFlow(s string, openCh, closeCh byte) bool {
+	if len(s) < 2 || s[0] != openCh || s[len(s)-1] != closeCh {
+		return false
+	}
+	depth := 1
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			if isQuoteStart(s, i) {
+				inDouble = true
+			}
+		case '\'':
+			if isQuoteStart(s, i) {
+				inSingle = true
+			}
+		default:
+			if ch == openCh {
+				if isQuoteStart(s, i) {
+					depth++
+				}
+			} else if ch == closeCh {
+				if isFlowCloseToken(s, i) {
+					depth--
+					if depth == 0 && i < len(s)-1 {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return depth == 0 && !inSingle && !inDouble
+}
+
+// isFlowCloseToken 判断位置 i 处的流式闭合符（} 或 ]）是否构成结构闭合（后接串尾、空白或流式分隔符），
+// 既可识别 "[🇺🇸] 洛杉矶 [1x]" 中的中途闭合，又能防止 "a}b" 词中裸露右括号错误递减外层深度。
+func isFlowCloseToken(s string, i int) bool {
+	if i+1 >= len(s) {
+		return true
+	}
+	switch s[i+1] {
+	case ' ', '\t', ',', '}', ']', '#':
+		return true
+	default:
+		return false
+	}
 }
 
 func splitTopLevelComma(s string) []string {
@@ -98,18 +173,22 @@ func splitTopLevelComma(s string) []string {
 			}
 			cur.WriteByte(ch)
 		case '{':
-			depthBrace++
+			if isQuoteStart(s, i) {
+				depthBrace++
+			}
 			cur.WriteByte(ch)
 		case '}':
-			if depthBrace > 0 {
+			if depthBrace > 0 && isFlowCloseToken(s, i) {
 				depthBrace--
 			}
 			cur.WriteByte(ch)
 		case '[':
-			depthBracket++
+			if isQuoteStart(s, i) {
+				depthBracket++
+			}
 			cur.WriteByte(ch)
 		case ']':
-			if depthBracket > 0 {
+			if depthBracket > 0 && isFlowCloseToken(s, i) {
 				depthBracket--
 			}
 			cur.WriteByte(ch)
@@ -283,16 +362,24 @@ func isBalancedFlow(s string) bool {
 				inSingle = true
 			}
 		case '{':
-			depthBrace++
+			if isQuoteStart(s, i) {
+				depthBrace++
+			}
 		case '}':
-			depthBrace--
+			if depthBrace > 0 && isFlowCloseToken(s, i) {
+				depthBrace--
+			}
 		case '[':
-			depthBracket++
+			if isQuoteStart(s, i) {
+				depthBracket++
+			}
 		case ']':
-			depthBracket--
+			if depthBracket > 0 && isFlowCloseToken(s, i) {
+				depthBracket--
+			}
 		}
 	}
-	return depthBrace <= 0 && depthBracket <= 0
+	return depthBrace == 0 && depthBracket == 0 && !inSingle && !inDouble
 }
 
 // isQuoteStart 依据 YAML 标量边界判定位置 i 是否为引号字符串或流式集合起点。

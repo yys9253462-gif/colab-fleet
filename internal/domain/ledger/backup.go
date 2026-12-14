@@ -119,7 +119,18 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		if err := json.Unmarshal([]byte(paramsJSON), &item.ExtractedParams); err != nil {
 			return backupRowWarning("自定义配方", item.ID, "提取参数字段的 JSON 无法解析"), nil
 		}
-		return backupRowWarning("自定义配方", item.ID, item.restoreIssue()), nil
+		if issue := item.restoreIssue(); issue != "" {
+			return backupRowWarning("自定义配方", item.ID, issue), nil
+		}
+		// 严格履行 redacted=true 安全契约：导出自定义配方时对 workflow_json 与 extracted_params 执行凭据脱敏。
+		wfClean, wfRedacted := sanitizeBackupWorkflow(item.Workflow)
+		epClean, epRedacted := sanitizeBackupExtractedParams(item.ExtractedParams)
+		item.Workflow = wfClean
+		item.ExtractedParams = epClean
+		if wfRedacted || epRedacted {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("已对自定义配方 %q 中的敏感凭据字段执行脱敏处理。", item.ID))
+		}
+		return "", nil
 	})
 	if err != nil {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取自定义配方失败: %w", err)
@@ -185,6 +196,9 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 
 	// 阶段一：全量静态预校验（零写库，任何异常立即返回 400 杜绝半落库撕裂）。
 	if snap.Settings != nil {
+		if hasDisallowedBackupControl(snap.Settings.SiteTitle, false) {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 站点标题包含非法控制字符", ErrInvalidLedgerInput)
+		}
 		if utf8.RuneCountInString(snap.Settings.SiteTitle) > 60 {
 			return BackupRestoreResult{}, fmt.Errorf("%w: 站点标题不能超过 60 个字符", ErrInvalidLedgerInput)
 		}
@@ -268,13 +282,14 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		defer tx.Rollback()
 
 		if snap.Settings != nil {
-			if m := strings.ToLower(strings.TrimSpace(snap.Settings.Mode)); m == "live" || m == "simulation" {
-				if err := upsertSettingInTx(ctx, tx, "runtime_mode", m, nowISO); err != nil {
+			// 与 UpdateSettings 保持完全一致的字典序写键顺序，避免与并发设置更新在 PostgreSQL 下发生行锁死锁。
+			if snap.Settings.BillingReconcileIntervalSeconds >= 60 {
+				if err := upsertSettingInTx(ctx, tx, "billing_reconcile_interval_seconds", snap.Settings.BillingReconcileIntervalSeconds, nowISO); err != nil {
 					return err
 				}
 			}
-			if title := strings.TrimSpace(snap.Settings.SiteTitle); title != "" {
-				if err := upsertSettingInTx(ctx, tx, "site_title", title, nowISO); err != nil {
+			if snap.Settings.KeepAliveDefaultIntervalSeconds >= 60 {
+				if err := upsertSettingInTx(ctx, tx, "keep_alive_default_interval_seconds", snap.Settings.KeepAliveDefaultIntervalSeconds, nowISO); err != nil {
 					return err
 				}
 			}
@@ -284,13 +299,13 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 					return err
 				}
 			}
-			if snap.Settings.BillingReconcileIntervalSeconds >= 60 {
-				if err := upsertSettingInTx(ctx, tx, "billing_reconcile_interval_seconds", snap.Settings.BillingReconcileIntervalSeconds, nowISO); err != nil {
+			if m := strings.ToLower(strings.TrimSpace(snap.Settings.Mode)); m == "live" || m == "simulation" {
+				if err := upsertSettingInTx(ctx, tx, "runtime_mode", m, nowISO); err != nil {
 					return err
 				}
 			}
-			if snap.Settings.KeepAliveDefaultIntervalSeconds >= 60 {
-				if err := upsertSettingInTx(ctx, tx, "keep_alive_default_interval_seconds", snap.Settings.KeepAliveDefaultIntervalSeconds, nowISO); err != nil {
+			if title := strings.TrimSpace(snap.Settings.SiteTitle); title != "" {
+				if err := upsertSettingInTx(ctx, tx, "site_title", title, nowISO); err != nil {
 					return err
 				}
 			}
@@ -332,14 +347,13 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 			if err != nil {
 				return err
 			}
+			restoredPresetIDs := make(map[string]struct{}, len(snap.RacerPresets))
 			for _, p := range snap.RacerPresets {
 				cleanID := strings.TrimSpace(p.ID)
 				cleanName := strings.TrimSpace(p.Name)
-				tiersRaw, _ := json.Marshal(p.GPUTiers)
-				accs := p.AccountIDs
-				if accs == nil {
-					accs = []string{}
-				}
+				tiers := cleanBackupStringList(p.GPUTiers)
+				tiersRaw, _ := json.Marshal(tiers)
+				accs := cleanBackupStringList(p.AccountIDs)
 				accsRaw, _ := json.Marshal(accs)
 				contInt := 0
 				if p.Continuous {
@@ -369,7 +383,7 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 					); execErr != nil {
 						return execErr
 					}
-					res.RestoredPresetsCount++
+					restoredPresetIDs[existingByNameID] = struct{}{}
 					continue
 				}
 				if nameLookupErr != nil && !errors.Is(nameLookupErr, sql.ErrNoRows) {
@@ -397,12 +411,15 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				); execErr != nil {
 					return execErr
 				}
-				res.RestoredPresetsCount++
+				restoredPresetIDs[cleanID] = struct{}{}
 			}
+			res.RestoredPresetsCount = len(restoredPresetIDs)
 			if err := check(); err != nil {
 				return err
 			}
-			res.RestoredSections = append(res.RestoredSections, "racer_presets")
+			if res.RestoredPresetsCount > 0 {
+				res.RestoredSections = append(res.RestoredSections, "racer_presets")
+			}
 		}
 
 		if len(snap.WorkbenchSnippets) > 0 {
@@ -415,6 +432,7 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 			if err != nil {
 				return err
 			}
+			restoredSnippetIDs := make(map[string]struct{}, len(snap.WorkbenchSnippets))
 			for _, sn := range snap.WorkbenchSnippets {
 				cleanID := strings.TrimSpace(sn.ID)
 				cleanTitle := strings.TrimSpace(sn.Title)
@@ -436,12 +454,15 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				); execErr != nil {
 					return execErr
 				}
-				res.RestoredSnippetsCount++
+				restoredSnippetIDs[cleanID] = struct{}{}
 			}
+			res.RestoredSnippetsCount = len(restoredSnippetIDs)
 			if err := check(); err != nil {
 				return err
 			}
-			res.RestoredSections = append(res.RestoredSections, "workbench_snippets")
+			if res.RestoredSnippetsCount > 0 {
+				res.RestoredSections = append(res.RestoredSections, "workbench_snippets")
+			}
 		}
 
 		if len(snap.CustomRecipes) > 0 {
@@ -454,13 +475,18 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 			if err != nil {
 				return err
 			}
+			restoredRecipeIDs := make(map[string]struct{}, len(snap.CustomRecipes))
+			skippedBuiltinSet := make(map[string]struct{})
 			for _, r := range snap.CustomRecipes {
 				rid := strings.TrimSpace(r.ID)
 				var isBuiltin int
 				chkErr := tx.QueryRowContext(ctx, `SELECT builtin FROM recipes WHERE id = ?`, rid).Scan(&isBuiltin)
 				if chkErr == nil && isBuiltin == 1 {
 					// 铁血保护官方内置模型配方，绝不允许被备份快照覆写！
-					res.SkippedBuiltinRecipeIDs = append(res.SkippedBuiltinRecipeIDs, rid)
+					if _, dup := skippedBuiltinSet[rid]; !dup {
+						skippedBuiltinSet[rid] = struct{}{}
+						res.SkippedBuiltinRecipeIDs = append(res.SkippedBuiltinRecipeIDs, rid)
+					}
 					continue
 				}
 				if chkErr != nil && !errors.Is(chkErr, sql.ErrNoRows) {
@@ -516,12 +542,15 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				); execErr != nil {
 					return execErr
 				}
-				res.RestoredRecipesCount++
+				restoredRecipeIDs[rid] = struct{}{}
 			}
+			res.RestoredRecipesCount = len(restoredRecipeIDs)
 			if err := check(); err != nil {
 				return err
 			}
-			res.RestoredSections = append(res.RestoredSections, "custom_recipes")
+			if res.RestoredRecipesCount > 0 {
+				res.RestoredSections = append(res.RestoredSections, "custom_recipes")
+			}
 		}
 
 		return tx.Commit()
@@ -529,6 +558,7 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 	if err != nil {
 		return BackupRestoreResult{}, fmt.Errorf("原子恢复配置快照失败: %w", err)
 	}
+	s.InvalidatePreflightCache()
 
 	if res.RestoredRecipesCount > 0 && s.onRecipesRestored != nil {
 		s.onRecipesRestored()

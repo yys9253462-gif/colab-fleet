@@ -7,6 +7,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type AccountCreateInput = components["schemas"]["AccountCreateInput"];
@@ -165,7 +166,12 @@ const saveMutation = useMutation({
     emit("saved");
   },
   onError: (err) => {
-    ui.notify("error", isEdit.value ? "更新账号失败" : "新建账号失败", err instanceof Error ? err.message : "");
+    const detail = maskPrivacyText(err instanceof Error ? err.message : "", ui.privacyMask, [
+      { value: form.alias, kind: "alias" },
+      { value: form.email, kind: "email" },
+      { value: props.editing?.proxy_url_masked, kind: "sensitive" }
+    ]);
+    ui.notify("error", isEdit.value ? "更新账号失败" : "新建账号失败", detail);
   }
 });
 
@@ -316,7 +322,7 @@ function handleSubmit(): void {
           v-model="form.proxy_url"
           type="text"
           :disabled="form.clear_proxy"
-          :placeholder="editing?.proxy_url_masked ? `已绑定 ${editing.proxy_url_masked}` : 'socks5://127.0.0.1:7890'"
+          :placeholder="editing?.proxy_url_masked ? `已绑定 ${maskSensitive(editing.proxy_url_masked, ui.privacyMask)}` : 'socks5://127.0.0.1:7890'"
           class="nexus-input font-mono disabled:opacity-50"
           :aria-invalid="Boolean(fieldErrors.proxy_url)"
           :aria-describedby="fieldErrors.proxy_url ? 'acc-proxy-error' : undefined"

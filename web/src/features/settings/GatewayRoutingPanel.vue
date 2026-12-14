@@ -77,7 +77,7 @@ watch(
       normalizedLegacyStrategy.value = "";
     } else {
       routingStrategy.value = "lowest_latency";
-      normalizedLegacyStrategy.value = raw;
+      normalizedLegacyStrategy.value = raw || "（空配置）";
     }
     threshold.value = cfg.circuit_breaker_threshold;
     cooldownSec.value = cfg.circuit_breaker_cooldown_seconds;

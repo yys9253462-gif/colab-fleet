@@ -1,12 +1,10 @@
 # 当宿主机外层反向代理（如 Nginx/Caddy）转发到 gateway-proxy 映射端口（默认 127.0.0.1:18766）时，
-# 容器内收到的对端 TCP 地址为 Docker 网桥宿主机网关（例如 172.18.0.1），而非 127.0.0.1。
-# 若未设置 NEXUS_FRONT_PROXY，默认 127.0.0.1/32 与 trusted_proxies_strict 会丢弃外层 X-Forwarded-For，
-# 导致后端 gateway 剥离私网网段后全网来源 IP 塌缩为容器内网地址（影响限流与审计）。
-# 请将 NEXUS_FRONT_PROXY 设为该 Compose 网桥的宿主机网关精确地址（例如 172.18.0.1/32，可用 docker network inspect 查询），
+# 容器内收到的对端 TCP 地址为 Compose 固定网桥的宿主机网关（默认 172.28.0.1），而非 127.0.0.1。
+# 若修改了 docker-compose.scaled.yml 的网桥网关或存在独立外层代理，请同步设置 NEXUS_FRONT_PROXY 为该精确来源地址（如 172.28.0.1/32），
 # 切勿放宽为整段私网 CIDR，避免同网桥其他容器伪造转发头。
 {
     servers {
-        trusted_proxies static {$NEXUS_FRONT_PROXY:127.0.0.1/32}
+        trusted_proxies static {$NEXUS_FRONT_PROXY:172.28.0.1/32}
         trusted_proxies_strict
     }
 }

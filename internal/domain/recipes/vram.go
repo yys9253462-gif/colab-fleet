@@ -3,10 +3,13 @@ package recipes
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/runtimes"
 )
 
@@ -71,6 +74,8 @@ func resolveQuantBytesFactor(raw string) (float64, string) {
 		return v, q
 	}
 	switch {
+	case strings.Contains(q, "mxfp4"):
+		return 0.55, "mxfp4"
 	case strings.Contains(q, "q8"):
 		return 1.05, "q8_0"
 	case strings.Contains(q, "q6"):
@@ -81,6 +86,10 @@ func resolveQuantBytesFactor(raw string) (float64, string) {
 		return 0.55, "gguf_q4"
 	case strings.Contains(q, "q3"), strings.Contains(q, "iq3"):
 		return 0.45, "q3_k_m"
+	case strings.Contains(q, "q2"), strings.Contains(q, "iq2"):
+		return 0.36, "q2_k"
+	case strings.Contains(q, "iq1"):
+		return 0.26, "iq1_s"
 	case strings.Contains(q, "fp16"), strings.Contains(q, "bf16"), strings.Contains(q, "f16"):
 		return 2.0, "bf16"
 	case strings.Contains(q, "fp8"):
@@ -138,16 +147,22 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	basis := "generic"
 	nativeKV := strings.EqualFold(strings.TrimSpace(req.Quantization), runtimes.Qwen4NativeKVProfile)
 	supportedModel := false
+	useRecipeBaseline := rec != nil && (rec.ParamsB <= 0 || req.ModelParamsB == rec.ParamsB)
+	var recipeParams map[string]any
+	var targetModel string
+	var isVLLMEngine bool
 	// 显式改为完全不同的参数量时，矩阵是手工假设，不应复用该配方的已测基线。
-	if rec != nil && (rec.ParamsB <= 0 || req.ModelParamsB == rec.ParamsB) {
+	if useRecipeBaseline {
 		contextKey, quantKey := memoryParamKeys(*rec)
-		params := map[string]any{quantKey: req.Quantization, contextKey: req.ContextLength}
+		recipeParams = map[string]any{quantKey: req.Quantization, contextKey: req.ContextLength}
 		if strings.TrimSpace(req.ModelID) != "" {
-			params["model_id"] = req.ModelID
+			recipeParams["model_id"] = strings.TrimSpace(req.ModelID)
 		}
-		breakdown, basis = recipeMemory(*rec, params, req.BatchSize, req.ExtraOverheadGB)
+		breakdown, basis = recipeMemory(*rec, recipeParams, req.BatchSize, req.ExtraOverheadGB)
+		targetModel = resolveModelName(*rec, recipeParams)
+		isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
 		if nativeKV {
-			supportedModel = strings.EqualFold(memoryProfileRepo(*rec, params), runtimes.Qwen4NativeKVModel)
+			supportedModel = strings.EqualFold(memoryProfileRepo(*rec, recipeParams), runtimes.Qwen4NativeKVModel)
 		}
 	} else {
 		bytesFactor, quantKey := resolveQuantBytesFactor(req.Quantization)
@@ -156,36 +171,84 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 		}
 		req.Quantization = quantKey
 		breakdown = genericMemory(req.ModelParamsB, bytesFactor, req.ContextLength, req.BatchSize, req.ExtraOverheadGB)
+		targetModel = strings.TrimSpace(req.ModelID)
+		if rec != nil {
+			if targetModel == "" {
+				targetModel = resolveModelName(*rec, nil)
+			}
+			isVLLMEngine = ResolveAdapter(*rec).EngineKind() == string(catalog.EngineVLLM)
+		} else {
+			isVLLMEngine = !strings.Contains(strings.ToLower(targetModel), "gguf")
+		}
 	}
 	requiredVRAMGB := breakdown.totalGB()
 	diskExceeded := req.EstimatedDiskGB > DiskLimitGB
+
+	// 与部署门禁 adaptT4Precision 对齐：T4 硬件拦截原生 FP8 仓库，对动态 FP8 自动按 bitsandbytes 4-bit 降级试算。
+	t4NativeFP8Blocked := isVLLMEngine && isNativeFP8Repo(targetModel)
+	t4FallbackActive := false
+	t4RequiredVRAMGB := requiredVRAMGB
+	if isVLLMEngine && !t4NativeFP8Blocked && strings.EqualFold(strings.TrimSpace(req.Quantization), "fp8") {
+		t4FallbackActive = true
+		if useRecipeBaseline {
+			bnbParams := cloneParamsMap(recipeParams)
+			bnbParams["quantization"] = "bitsandbytes"
+			t4Breakdown, _ := recipeMemory(*rec, bnbParams, req.BatchSize, req.ExtraOverheadGB)
+			t4RequiredVRAMGB = t4Breakdown.totalGB()
+		} else {
+			t4RequiredVRAMGB = genericMemory(req.ModelParamsB, quantBytesPerParam["bitsandbytes"], req.ContextLength, req.BatchSize, req.ExtraOverheadGB).totalGB()
+		}
+	}
 
 	tiersOut := make([]GPUTierEvaluation, 0, len(gpuTiers))
 	safeAlts := make([]string, 0, len(gpuTiers))
 
 	for _, tier := range gpuTiers {
-		ratio := roundTo(requiredVRAMGB/tier.VRAMGB, 4)
+		isT4 := strings.Contains(strings.ToUpper(tier.GPUType), "T4")
+		tierRequired := requiredVRAMGB
+		tierT4Fallback := isT4 && t4FallbackActive
+		if tierT4Fallback {
+			tierRequired = t4RequiredVRAMGB
+		}
+		ratio := roundTo(tierRequired/tier.VRAMGB, 4)
 		percent := roundTo(ratio*100.0, 1)
-		headroom := roundTo(tier.VRAMGB-requiredVRAMGB, 2)
+		headroom := roundTo(tier.VRAMGB-tierRequired, 2)
 
 		var status, reason string
 		switch {
 		case nativeKV && (!supportedModel || !supportsQwen4NativeKVGPU(tier.GPUType)):
 			status, reason = "blocked", "NVFP4 缓存档仅支持本款 Qwen4 vLLM 配方和 G4（RTX PRO 6000 Blackwell）显卡"
+		case isT4 && t4NativeFP8Blocked:
+			status, reason = "blocked", "显卡架构不兼容拦截：T4（16GB，Turing sm_75）硬件不支持原生 FP8 模型，建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡"
 		case diskExceeded:
 			status = "blocked"
 			reason = fmt.Sprintf("预计磁盘占用 %.1f GB 超出协作笔记本安全上限 %.0f GB，已触发硬拦截", req.EstimatedDiskGB, DiskLimitGB)
-		case requiredVRAMGB > tier.VRAMGB*VRAMHardLimitRatio:
+		case tierRequired > tier.VRAMGB*VRAMHardLimitRatio:
 			status = "blocked"
-			reason = fmt.Sprintf("预计显存 %.2f GB 超出 %s 安全上限（%.1f / %.0f GB），存在爆显存风险，硬拦截",
-				requiredVRAMGB, tier.GPUType, tier.VRAMGB*VRAMHardLimitRatio, tier.VRAMGB)
-		case requiredVRAMGB > tier.VRAMGB*VRAMTightRatio:
+			if tierT4Fallback {
+				reason = fmt.Sprintf("T4 不支持动态 FP8，已按自动降级 bitsandbytes 4-bit 试算（预计显存 %.2f GB），仍超出 %s 安全上限（%.1f / %.0f GB），硬拦截",
+					tierRequired, tier.GPUType, tier.VRAMGB*VRAMHardLimitRatio, tier.VRAMGB)
+			} else {
+				reason = fmt.Sprintf("预计显存 %.2f GB 超出 %s 安全上限（%.1f / %.0f GB），存在爆显存风险，硬拦截",
+					tierRequired, tier.GPUType, tier.VRAMGB*VRAMHardLimitRatio, tier.VRAMGB)
+			}
+		case tierRequired > tier.VRAMGB*VRAMTightRatio:
 			status = "tight"
-			reason = fmt.Sprintf("显存占用率 %.1f%% 偏紧（剩余 %.2f GB），建议降低上下文或启用量化", percent, headroom)
+			if tierT4Fallback {
+				reason = fmt.Sprintf("T4 不支持动态 FP8，部署时将自动降级 bitsandbytes 4-bit（试算显存 %.2f GB，占用率 %.1f%% 偏紧，剩余 %.2f GB）",
+					tierRequired, percent, headroom)
+			} else {
+				reason = fmt.Sprintf("显存占用率 %.1f%% 偏紧（剩余 %.2f GB），建议降低上下文或启用量化", percent, headroom)
+			}
 			safeAlts = append(safeAlts, tier.GPUType)
 		default:
 			status = "safe"
-			reason = fmt.Sprintf("预计占空卡显存 %.1f%%，低于 92%% 安全上限，卡上剩余 %.2f GB", percent, headroom)
+			if tierT4Fallback {
+				reason = fmt.Sprintf("T4 不支持动态 FP8，部署时将自动降级 bitsandbytes 4-bit（试算显存 %.2f GB，占空卡 %.1f%%，剩余 %.2f GB）",
+					tierRequired, percent, headroom)
+			} else {
+				reason = fmt.Sprintf("预计占空卡显存 %.1f%%，低于 92%% 安全上限，卡上剩余 %.2f GB", percent, headroom)
+			}
 			safeAlts = append(safeAlts, tier.GPUType)
 		}
 
@@ -213,6 +276,8 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 	switch {
 	case diskExceeded:
 		advice = fmt.Sprintf("当前磁盘需求（%.1f GB）超出 %.0f GB 安全上限，请精简权重或改用大盘自有安全外壳服务器。", req.EstimatedDiskGB, DiskLimitGB)
+	case recommended != nil && strings.Contains(strings.ToUpper(*recommended), "T4") && t4FallbackActive:
+		advice = fmt.Sprintf("推荐优先选用「%s」显卡运行（T4 自动降级 bitsandbytes 4-bit 试算显存 %.2f GB，标准 FP8 预计 %.2f GB）。", *recommended, t4RequiredVRAMGB, requiredVRAMGB)
 	case recommended != nil:
 		advice = fmt.Sprintf("推荐优先选用「%s」显卡运行（预计显存 %.2f GB）。", *recommended, requiredVRAMGB)
 	default:
@@ -245,9 +310,23 @@ func evaluateMemoryMatrix(req VRAMMatrixRequest, rec *RecipeOut) VRAMMatrixRespo
 
 // EvaluateVRAMMatrixWithRecipe 支持按可选 recipe_id 自动补齐参数量、量化精度、上下文与磁盘占用后再核算六档显存矩阵。
 func (s *Service) EvaluateVRAMMatrixWithRecipe(ctx context.Context, req VRAMMatrixRequest) (VRAMMatrixResponse, error) {
+	req.RecipeID = strings.TrimSpace(req.RecipeID)
+	req.ReconfigureDeploymentID = strings.TrimSpace(req.ReconfigureDeploymentID)
+	if req.RecipeID == "" && req.ReconfigureDeploymentID != "" {
+		mode := s.currentMode(ctx)
+		var rid string
+		err := s.store.Reader().QueryRowContext(ctx, "SELECT recipe_id FROM recipe_deployments WHERE id = ? AND mode = ?", req.ReconfigureDeploymentID, mode).Scan(&rid)
+		if errors.Is(err, sql.ErrNoRows) {
+			return VRAMMatrixResponse{}, ErrNotFound
+		}
+		if err != nil {
+			return VRAMMatrixResponse{}, err
+		}
+		req.RecipeID = strings.TrimSpace(rid)
+	}
 	var recipe *RecipeOut
-	if rid := strings.TrimSpace(req.RecipeID); rid != "" {
-		rec, err := s.GetRecipe(ctx, rid)
+	if req.RecipeID != "" {
+		rec, err := s.GetRecipe(ctx, req.RecipeID)
 		if err != nil {
 			return VRAMMatrixResponse{}, err
 		}

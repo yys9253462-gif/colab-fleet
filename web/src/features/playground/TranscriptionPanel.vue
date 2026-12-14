@@ -11,7 +11,12 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import { formatBytes } from "@/shared/utils/format";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import CopyButton from "@/shared/components/CopyButton.vue";
-import { classifyPlaygroundError, type PlaygroundErrorGuide } from "./errorGuidance";
+import {
+  classifyPlaygroundError,
+  isSafeMediaMime,
+  sanitizeMediaMime,
+  type PlaygroundErrorGuide
+} from "./errorGuidance";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 
 const props = defineProps<{
@@ -103,6 +108,22 @@ function cancelTranscribe(notify = true): void {
   loading.value = false;
 }
 
+const ALLOWED_AUDIO_EXT_RE = /\.(?:wav|mp3|m4a|mp4|webm|ogg|oga|opus|flac|aac|wma|amr)$/i;
+const ALLOWED_AUDIO_CONTAINER_MIMES = new Set(["video/mp4", "video/webm", "application/ogg"]);
+
+function isAllowedAudioFile(selection: File): boolean {
+  const mime = (selection.type || "").split(";", 1)[0].trim().toLowerCase();
+  const name = (selection.name || "").trim();
+  const extOk = ALLOWED_AUDIO_EXT_RE.test(name);
+  if (mime) {
+    const mimeOk = isSafeMediaMime(mime, "audio") || ALLOWED_AUDIO_CONTAINER_MIMES.has(mime);
+    if (!mimeOk) return false;
+    const hasExt = /\.[a-z0-9]{1,10}$/i.test(name);
+    return !hasExt || extOk;
+  }
+  return extOk;
+}
+
 function applyFile(selection?: File | null): void {
   cancelTranscribe(false);
   error.value = "";
@@ -111,13 +132,19 @@ function applyFile(selection?: File | null): void {
   revokePreview();
   file.value = null;
   if (!selection) return;
+  if (!isAllowedAudioFile(selection)) {
+    error.value = "仅支持 WAV / MP3 / M4A / FLAC / OGG / WebM / MP4 等音频格式，已拦截不受支持的文件类型。";
+    if (fileInputRef.value) fileInputRef.value.value = "";
+    return;
+  }
   if (!selection.size || selection.size > 32 * 1024 * 1024) {
     error.value = selection.size ? "文件超过 32 MiB，请选择更小的录音文件。" : "录音文件为空，请重新选择。";
     if (fileInputRef.value) fileInputRef.value.value = "";
     return;
   }
   file.value = selection;
-  previewUrl.value = URL.createObjectURL(selection);
+  const safePreviewMime = sanitizeMediaMime(selection.type, "audio/mpeg", "audio");
+  previewUrl.value = URL.createObjectURL(new Blob([selection], { type: safePreviewMime }));
 }
 
 function chooseFile(event: Event): void {

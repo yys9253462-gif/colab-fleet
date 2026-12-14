@@ -8,8 +8,11 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	windowssetup "github.com/yys9253462-gif/colab-nexus-v2/deploy/windows"
@@ -33,10 +36,52 @@ func handleDesktopLaunch(args []string) (bool, error) {
 	return dispatchDesktopLaunch(args, windowssetup.Run, startNativeDesktop, app.ApplyDesktopUpdate)
 }
 
+// resolveDesktopDataDir 统一解析原生桌面实例使用的数据目录（优先 COLAB_NEXUS_DATA_DIR，否则回退用户缓存目录）。
+func resolveDesktopDataDir() (string, error) {
+	dataDir := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATA_DIR"))
+	if dataDir == "" {
+		base, err := os.UserCacheDir()
+		if err != nil {
+			return "", fmt.Errorf("获取本机用户目录失败：%w", err)
+		}
+		dataDir = filepath.Join(base, "ColabNexus", "data")
+	}
+	return filepath.Abs(dataDir)
+}
+
+// isReadOnlyLauncherOptions 判断启动器参数是否仅用于只读体检或输出帮助信息。
+func isReadOnlyLauncherOptions(options []string) bool {
+	for _, arg := range options {
+		switch arg {
+		case "--check", "-check", "--help", "-help", "-h":
+			return true
+		}
+	}
+	return false
+}
+
+// isDesktopUpdatingInCurrentEnv 无创探测当前数据目录是否正被桌面更新助手持锁换包。
+func isDesktopUpdatingInCurrentEnv() bool {
+	dataDir, err := resolveDesktopDataDir()
+	if err != nil {
+		return false
+	}
+	return isDesktopUpdatingInDir(dataDir)
+}
+
 // 参数决定入口，不依赖浏览器、资源管理器或下载后的文件名。
 func dispatchDesktopLaunch(args []string, setup func([]string, bool) error, native func(bool) error, update func([]string) error) (bool, error) {
 	launch := func(options []string, graphical bool) (bool, error) {
+		// Windows 默认双击（无参数）及图形启动入口在拉起 PowerShell 安装窗并锁死程序映像前，
+		// 必须先探测 desktop.lock 更新中标记并毫秒级避让退出，防止击穿 10 秒换包窗口或误入云卡安装流。
+		if !isReadOnlyLauncherOptions(options) && isDesktopUpdatingInCurrentEnv() {
+			log.Printf("桌面版正在安装更新，本次重复启动已立即避让退出。")
+			return true, errDesktopUpdating
+		}
 		err := setup(options, graphical)
+		if errors.Is(err, windowssetup.ErrDesktopUpdating) {
+			return true, errDesktopUpdating
+		}
 		if errors.Is(err, windowssetup.ErrNativeDesktop) {
 			return true, native(false)
 		}
@@ -82,15 +127,7 @@ func startNativeDesktop(noBrowser bool) error {
 }
 
 func runDesktop(noBrowser bool) error {
-	dataDir := os.Getenv("COLAB_NEXUS_DATA_DIR")
-	if dataDir == "" {
-		base, err := os.UserCacheDir()
-		if err != nil {
-			return fmt.Errorf("获取本机用户目录失败：%w", err)
-		}
-		dataDir = filepath.Join(base, "ColabNexus", "data")
-	}
-	dataDir, err := filepath.Abs(dataDir)
+	dataDir, err := resolveDesktopDataDir()
 	if err != nil {
 		return err
 	}
@@ -129,11 +166,14 @@ func runDesktop(noBrowser bool) error {
 	defer lock.Truncate(0)
 
 	settings := core.LoadSettings()
+	settings.Host, settings.Role = "127.0.0.1", core.RoleAll
+	settings.DBPath = filepath.Join(dataDir, "nexus_v2.db")
+	settings.DatabaseURL, settings.RedisURL = "", ""
+	settings.PublicBaseURL, settings.RootPath = "", ""
+	settings.TrustProxyHeaders = false
 	if err := settings.ValidateRuntime(); err != nil {
 		return err
 	}
-	settings.Host, settings.Role = "127.0.0.1", core.RoleAll
-	settings.DBPath = filepath.Join(dataDir, "nexus_v2.db")
 	// 旧桌面库可能仅靠进程环境维持演练模式，升级时应沿用它的配置。
 	if settings.Mode == core.ModeSimulation {
 		info, statErr := os.Stat(settings.DBPath)
@@ -144,9 +184,6 @@ func runDesktop(noBrowser bool) error {
 			return fmt.Errorf("无法检查桌面数据库 %s：%w", settings.DBPath, statErr)
 		}
 	}
-	settings.DatabaseURL, settings.RedisURL = "", ""
-	settings.PublicBaseURL, settings.RootPath = "", ""
-	settings.TrustProxyHeaders = false
 	listener, err := desktopListener(settings.Port, os.Getenv("COLAB_NEXUS_PORT") == "")
 	if err != nil {
 		return fmt.Errorf("监听本机端口失败：%w", err)
@@ -156,9 +193,30 @@ func runDesktop(noBrowser bool) error {
 		listener.Close()
 		return fmt.Errorf("保存桌面端口失败：%w", err)
 	}
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	app.BindDesktopUpdateLifecycle(ctx)
+	defer func() {
+		app.ShutdownDesktopUpdates(2 * time.Second)
+		app.BindDesktopUpdateLifecycle(context.Background())
+	}()
+	// 收到系统中断信号时先中止在途自更新下载协程并清理临时文件，再触发服务停机避免关库竞态。
+	go func() {
+		select {
+		case <-sigCtx.Done():
+			app.ShutdownDesktopUpdates(2 * time.Second)
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	// 自更新移交助手完成后由更新协程内部调用 RequestDesktopShutdown，此处直接取消服务上下文避免自等死锁。
 	settings.RequestDesktopShutdown = cancel
+	stopFromWindow := func() {
+		app.ShutdownDesktopUpdates(2 * time.Second)
+		cancel()
+	}
 	var panelDone chan struct{}
 	err = serveOnListener(ctx, settings, listener, func() {
 		url := "http://" + listener.Addr().String() + "/"
@@ -170,7 +228,7 @@ func runDesktop(noBrowser bool) error {
 			panelDone = make(chan struct{})
 			go func() {
 				defer close(panelDone)
-				windowssetup.ShowNativePanel(ctx, url, cancel, noBrowser)
+				windowssetup.ShowNativePanel(ctx, url, dataDir, stopFromWindow, noBrowser)
 			}()
 		}
 	})

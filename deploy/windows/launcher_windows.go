@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,9 +19,13 @@ import (
 // 只有用户在窗口中明确选择自有主机时才启动原生服务。
 var ErrNativeDesktop = errors.New("用户选择原生面板")
 
+// ErrDesktopUpdating 表示桌面更新助手正独占持有 desktop.lock 执行程序替换，重复启动必须立即避让退出。
+var ErrDesktopUpdating = errors.New("桌面版正在安装更新，请稍候片刻后再打开")
+
 const (
-	missingWPFExitCode = 41
-	nativeExitCode     = 42
+	missingWPFExitCode        = 41
+	nativeExitCode            = 42
+	desktopUpdatingLockMarker = "updating-0000-0000-0000-000000000000"
 )
 
 func showDialog(message string, flags uint32) (int32, error) {
@@ -50,10 +55,49 @@ func Run(args []string, graphical bool) error {
 		graphical = false
 	}
 	err := runDesktopWSL2(*checkOnly, graphical)
-	if err != nil && graphical && !errors.Is(err, ErrNativeDesktop) {
+	if err != nil && graphical && !errors.Is(err, ErrNativeDesktop) && !errors.Is(err, ErrDesktopUpdating) {
 		_, _ = showDialog(err.Error(), windows.MB_OK|windows.MB_ICONERROR)
 	}
 	return err
+}
+
+// resolveDesktopDataDir 定位原生桌面实例使用的数据目录（与 runDesktop 保持一致）。
+func resolveDesktopDataDir(localAppData string) string {
+	if custom := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATA_DIR")); custom != "" {
+		if abs, err := filepath.Abs(custom); err == nil {
+			return abs
+		}
+		return custom
+	}
+	return filepath.Join(localAppData, "ColabNexus", "data")
+}
+
+// isDesktopUpdating 只读无创检测指定数据目录是否正在被更新助手持锁替换可执行文件。
+// 绝不新建目录或锁文件，且要求同时满足“首字节被独占锁定”与“偏移 1 匹配更新中标记”，避免残留文件误判。
+func isDesktopUpdating(dataDir string) bool {
+	if strings.TrimSpace(dataDir) == "" {
+		return false
+	}
+	lock, err := os.Open(filepath.Join(dataDir, "desktop.lock"))
+	if err != nil {
+		return false
+	}
+	defer lock.Close()
+	err = windows.LockFileEx(
+		windows.Handle(lock.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, new(windows.Overlapped),
+	)
+	if err == nil {
+		_ = windows.UnlockFileEx(windows.Handle(lock.Fd()), 0, 1, 0, new(windows.Overlapped))
+		return false
+	}
+	if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false
+	}
+	var stored [len(desktopUpdatingLockMarker)]byte
+	n, readErr := lock.ReadAt(stored[:], 1)
+	return readErr == nil && n == len(stored) && string(stored[:]) == desktopUpdatingLockMarker
 }
 
 func lockDesktopWSL2(dir string) (*os.File, error) {
@@ -77,6 +121,12 @@ func runDesktopWSL2(checkOnly, graphical bool) error {
 	if err != nil {
 		return fmt.Errorf("获取当前 Windows 用户目录失败：%w", err)
 	}
+	if !checkOnly {
+		// 更新助手正在换包期间，双击启动器不得拉起 PowerShell 窗口或长期锁定目标 .exe 映像。
+		if isDesktopUpdating(resolveDesktopDataDir(local)) {
+			return ErrDesktopUpdating
+		}
+	}
 	if !checkOnly && !graphical {
 		base := filepath.Join(local, "ColabNexus")
 		if err := os.MkdirAll(base, 0700); err != nil {
@@ -96,6 +146,11 @@ func runDesktopWSL2(checkOnly, graphical bool) error {
 	cmd, err := desktopWSL2Process(dir, checkOnly, graphical)
 	if err != nil {
 		return err
+	}
+	if graphical {
+		if dataDir := resolveDesktopDataDir(local); dataDir != "" {
+			cmd.Args = append(cmd.Args, "-DataDir", dataDir)
+		}
 	}
 	if !graphical {
 		cmd.Stdin = os.Stdin
@@ -133,15 +188,54 @@ func launcherError(err error, graphical bool) error {
 	return fmt.Errorf("Windows PowerShell 未能完成启动流程：%w", err)
 }
 
-// 原生模式也显示状态窗口。窗口退出时停止当前进程，程序自更新时反向关闭窗口。
-func ShowNativePanel(ctx context.Context, url string, stop context.CancelFunc, noBrowser bool) {
-	defer stop()
-	if err := showNativePanel(ctx, url, noBrowser); err != nil && ctx.Err() == nil {
-		_, _ = showDialog("自有主机面板窗口无法启动。请确认 Windows PowerShell 和图形组件可用。", windows.MB_OK|windows.MB_ICONERROR)
+// ShowNativePanel 显示原生模式状态窗口。仅当用户主动关闭已打开的窗口时停止后台服务；
+// 若受限环境（如精简版缺失 WPF 或脚本策略限制）导致窗口或浏览器无法拉起，绝不倒逼健康后台服务自杀。
+func ShowNativePanel(ctx context.Context, url, dataDir string, stop context.CancelFunc, noBrowser bool) {
+	runNativePanelWindow(ctx, url, dataDir, stop, noBrowser, showNativePanel, openNativeBrowserURL, showDialog)
+}
+
+func runNativePanelWindow(
+	ctx context.Context,
+	url, dataDir string,
+	stop context.CancelFunc,
+	noBrowser bool,
+	launcher func(context.Context, string, string, bool) error,
+	fallbackOpen func(string) error,
+	notify func(string, uint32) (int32, error),
+) {
+	err := launcher(ctx, url, dataDir, noBrowser)
+	if err == nil {
+		// 窗口成功展示后由用户主动关闭退出，按预期优雅停止原生后台服务。
+		if ctx.Err() == nil && stop != nil {
+			stop()
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	// 状态窗口拉起失败时保留后台服务继续运行，绝不因图形层故障杀死刚启动或刚自更新成功的本机面板。
+	log.Printf("自有主机面板状态窗口未能启动（%v），后台服务将继续在 %s 运行。", err, url)
+	if noBrowser {
+		return
+	}
+	if fallbackOpen != nil && fallbackOpen(url) == nil {
+		return
+	}
+	if notify != nil {
+		_, _ = notify("自有主机面板状态窗口无法启动，但后台服务已在 "+url+" 正常运行。请复制并在浏览器中访问该地址。", windows.MB_OK|windows.MB_ICONWARNING)
 	}
 }
 
-func showNativePanel(ctx context.Context, url string, noBrowser bool) error {
+func openNativeBrowserURL(url string) error {
+	target, err := windows.UTF16PtrFromString(url)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, nil, target, nil, nil, windows.SW_SHOWNORMAL)
+}
+
+func showNativePanel(ctx context.Context, url, dataDir string, noBrowser bool) error {
 	const prefix = "http://127.0.0.1:"
 	port, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(url, prefix), "/"), 10, 16)
 	if err != nil || port == 0 || url != prefix+strconv.FormatUint(port, 10)+"/" {
@@ -162,6 +256,9 @@ func showNativePanel(ctx context.Context, url string, noBrowser bool) error {
 	}
 	window := exec.CommandContext(ctx, cmd.Path, cmd.Args[1:]...)
 	window.Args = append(window.Args, "-NativeAddress", url)
+	if dataDir != "" {
+		window.Args = append(window.Args, "-DataDir", dataDir)
+	}
 	if noBrowser {
 		window.Args = append(window.Args, "-NoAutoOpen")
 	}

@@ -36,6 +36,9 @@ type Service struct {
 	probeMu    sync.Mutex
 	probeFails map[string]int
 
+	nodeEpochMu sync.Mutex
+	nodeEpochs  map[string]uint64
+
 	hubClient    *http.Client
 	hubBaseURL   string
 	hubMirrorURL string
@@ -102,6 +105,7 @@ func NewService(store *db.Store, settings core.Settings, cat *catalog.Catalog, e
 		nodeLocks:    nodeLocks,
 		executor:     executor,
 		probeFails:   make(map[string]int),
+		nodeEpochs:   make(map[string]uint64),
 		hubClient:    newSafeHubHTTPClient(15 * time.Second),
 		hubBaseURL:   "https://huggingface.co",
 		hubMirrorURL: "https://hf-mirror.com",
@@ -130,6 +134,31 @@ func (s *Service) nowUTC() time.Time {
 
 func (s *Service) nowISO() string {
 	return s.nowUTC().Format("2006-01-02T15:04:05Z")
+}
+
+// nodeEpoch 返回节点当前操作代际号，供无锁探针回写显存前检测在途是否发生过重置、停服或替换。
+func (s *Service) nodeEpoch(nodeID string) uint64 {
+	s.nodeEpochMu.Lock()
+	defer s.nodeEpochMu.Unlock()
+	if s.nodeEpochs == nil {
+		return 0
+	}
+	return s.nodeEpochs[strings.TrimSpace(nodeID)]
+}
+
+// bumpNodeEpoch 在节点重置、停服、部署或重载后递增操作代际号，作废所有在途旧探针的陈旧显存快照。
+func (s *Service) bumpNodeEpoch(nodeID string) uint64 {
+	id := strings.TrimSpace(nodeID)
+	if id == "" {
+		return 0
+	}
+	s.nodeEpochMu.Lock()
+	defer s.nodeEpochMu.Unlock()
+	if s.nodeEpochs == nil {
+		s.nodeEpochs = make(map[string]uint64)
+	}
+	s.nodeEpochs[id]++
+	return s.nodeEpochs[id]
 }
 
 func (s *Service) encryptGatewayKey(rawKey string) (string, error) {

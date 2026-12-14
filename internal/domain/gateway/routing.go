@@ -133,6 +133,7 @@ func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) 
 	threshold := max(1, cfg.CircuitBreakerThreshold)
 	cooldown := time.Duration(max(5, cfg.CircuitBreakerCooldownSeconds)) * time.Second
 
+	now := time.Now()
 	s.circuitMu.Lock()
 	defer s.circuitMu.Unlock()
 	st, ok := s.circuits[nodeID]
@@ -140,10 +141,17 @@ func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) 
 		st = &circuitState{}
 		s.circuits[nodeID] = st
 	}
+	// 熔断冷却期满自动恢复或连续失败间隔超出冷却窗口时复位失败计数，杜绝恢复后单次抖动秒熔断与慢累积误伤。
+	if (!st.openUntil.IsZero() && !now.Before(st.openUntil)) ||
+		(!st.lastFailureAt.IsZero() && now.Sub(st.lastFailureAt) >= cooldown) {
+		st.failures = 0
+		st.openUntil = time.Time{}
+	}
 	st.failures++
+	st.lastFailureAt = now
 	st.lastErrText = RedactSecretText(reason)
 	if st.failures >= threshold {
-		st.openUntil = time.Now().Add(cooldown)
+		st.openUntil = now.Add(cooldown)
 	}
 }
 
@@ -233,7 +241,7 @@ func (s *Service) loadNodeAvgLatencyMap(ctx context.Context, mode string) map[st
 
 	res := make(map[string]float64)
 	cutoff := now.UTC().Add(-24 * time.Hour).Format("2006-01-02T15:04:05Z")
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT node_id, AVG(latency_ms)
 		 FROM gateway_requests
@@ -358,7 +366,7 @@ func (s *Service) orderTargets(targets []RouteTarget, strategy string) []RouteTa
 	switch strategy {
 	case "round_robin":
 		sort.SliceStable(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
-		offset := int(s.rrCursor.Add(1)-1) % len(out)
+		offset := int((s.rrCursor.Add(1) - 1) % uint64(len(out)))
 		rotated := append(out[offset:], out[:offset]...)
 		return rotated
 	case "lowest_cost":

@@ -9,15 +9,32 @@ const props = defineProps<{
   stats: components["schemas"]["PoolStats"] | undefined;
   loading: boolean;
   missingReadings?: number;
+  stoppedRetainedCount?: number;
 }>();
 
 const metrics = computed(() => {
   const stats = props.stats;
+  const runningNodes = stats?.running_nodes ?? 0;
+  const warmNodes = stats?.warm_nodes ?? 0;
+  const onlineNodes = runningNodes + warmNodes;
+  const sshNodes = stats?.ssh_nodes ?? 0;
+  const totalNodes = stats?.total_nodes ?? 0;
+  const retainedStopped = props.stoppedRetainedCount ?? 0;
+  const runningParts: string[] = [];
+  if (warmNodes > 0) {
+    runningParts.push(`运行 ${runningNodes} · 热池 ${warmNodes}`);
+  } else {
+    runningParts.push(`在池活跃 ${Math.max(0, totalNodes - retainedStopped)} 台`);
+  }
+  runningParts.push(`自有主机 ${sshNodes} 台`);
+  if (retainedStopped > 0) {
+    runningParts.push(`另保留 ${retainedStopped} 台 72h 停机记录`);
+  }
   return [
     {
-      key: "running", icon: Cpu, label: "运行中显卡",
-      value: stats?.running_nodes ?? 0, unit: "台",
-      note: `共 ${stats?.total_nodes ?? 0} 台 · 自有主机 ${stats?.ssh_nodes ?? 0} 台`
+      key: "running", icon: Cpu, label: "在线显卡",
+      value: onlineNodes, unit: "台",
+      note: runningParts.join(" · ")
     },
     {
       key: "memory", icon: MemoryStick, label: "在线总显存",

@@ -244,6 +244,78 @@ export function maskEmail(email: string | null | undefined, enabled = true): str
   return `${maskedLocal}${domain}`;
 }
 
+export interface PrivacyMaskTarget {
+  value?: string | null;
+  kind?: "alias" | "sensitive" | "email" | "user";
+}
+
+const PRIVACY_EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const PRIVACY_COLAB_ENDPOINT_RE = /\bm-(?:s|hm|tpu|gpu)-[A-Za-z0-9_-]{4,}\b/g;
+const PRIVACY_URL_RE = /\b(?:https?|socks5h?|ssh):\/\/[^\s'"<>）)」】]+/gi;
+const PRIVACY_IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}\b/g;
+const PRIVACY_QUOTED_ENTITY_RE = /(账号|节点|订阅|主机|自有主机|显卡)「([^」]{1,120})」/g;
+
+function maskUrlForPrivacy(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const hostMasked = maskSensitive(u.hostname, true, 2, 3);
+    const portPart = u.port ? `:${u.port}` : "";
+    const authPart = u.username || u.password ? "***@" : "";
+    return `${u.protocol}//${authPart}${hostMasked}${portPart}`;
+  } catch {
+    return maskSensitive(rawUrl, true, 6, 4);
+  }
+}
+
+/**
+ * 面向日志正文、吐司回执与错误提示的统一录屏隐私脱敏管道
+ */
+export function maskPrivacyText(
+  text: string | null | undefined,
+  enabled = true,
+  targets: ReadonlyArray<PrivacyMaskTarget> = []
+): string {
+  if (!text) return "";
+  if (!enabled) return text;
+  let out = text;
+
+  // 先按长度降序替换调用方已知的账号别名、节点名、订阅名、主机与用户名
+  const normalized = targets
+    .map((item) => ({
+      raw: (item.value ?? "").trim(),
+      kind: item.kind ?? "alias"
+    }))
+    .filter((item) => item.raw.length > 0)
+    .sort((a, b) => b.raw.length - a.raw.length);
+
+  const seen = new Set<string>();
+  for (const item of normalized) {
+    const dedupKey = `${item.kind}:${item.raw}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    let replacement = "";
+    if (item.kind === "email") replacement = maskEmail(item.raw, true);
+    else if (item.kind === "user") replacement = "***";
+    else if (item.kind === "sensitive") replacement = maskSensitive(item.raw, true);
+    else replacement = maskAccountAlias(item.raw, true);
+    if (replacement && out.includes(item.raw)) {
+      out = out.split(item.raw).join(replacement);
+    }
+  }
+
+  // 再对正文中的网址、邮箱、云端运行时标识、网际协议地址与书名号实体兜底脱敏
+  out = out.replace(PRIVACY_URL_RE, (m) => maskUrlForPrivacy(m));
+  out = out.replace(PRIVACY_EMAIL_RE, (m) => maskEmail(m, true));
+  out = out.replace(PRIVACY_COLAB_ENDPOINT_RE, (m) => maskSensitive(m, true, 4, 2));
+  out = out.replace(PRIVACY_IPV4_RE, (m) => (m === "127.0.0.1" || m === "0.0.0.0" ? m : maskSensitive(m, true, 3, 2)));
+  out = out.replace(PRIVACY_QUOTED_ENTITY_RE, (full, prefix: string, inner: string) => {
+    if (inner.includes("****")) return full;
+    return `${prefix}「${maskAccountAlias(inner, true)}」`;
+  });
+
+  return out;
+}
+
 /**
  * 跨环境安全剪贴板复制（优先现代异步接口，非加密上下文自动降级传统选区复制）
  */

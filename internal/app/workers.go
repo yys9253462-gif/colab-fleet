@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -159,51 +160,135 @@ const (
 	trainingCoordinatorLockKey       = "training:coordinator"
 	trainingCoordinatorLockTTL       = 30 * time.Second
 	trainingCoordinatorRetryInterval = 15 * time.Second
+	trainingCoordinatorScanInterval  = time.Minute
 )
 
-// 每轮巡检必须重新取锁，最长不超过一份租约。任务本身的归属和续约独立于巡检。
+// startTrainingCoordinator 异步启动训练分布式协调循环：
+// 1. 通过独立协程异步抢锁，绝不阻塞服务启动与监听端口就绪；
+// 2. 使用 bus.TryLockLease 自动续租并实时监听 lease.Lost()，一旦失锁立即取消训练主控循环防双主脑裂，随后降级重试抢锁；
+// 3. 协调锁绑定独立上下文，直到停机排水末段训练协程收尾后由 releaseTrainingCoordinator 统一释放，防止提前交锁引发竞态。
 func (a *Application) startTrainingCoordinator(ctx context.Context) {
 	if a.Training == nil || !a.Settings.HasControl() {
 		return
 	}
-	if a.Bus == nil {
-		a.Training.Start(ctx)
+	a.workerMu.Lock()
+	if a.shuttingDown.Load() || a.trainingCoordCancel != nil {
+		a.workerMu.Unlock()
 		return
 	}
+	coordCtx, coordCancel := context.WithCancel(context.WithoutCancel(ctx))
+	a.trainingCoordCancel = coordCancel
+	a.workerMu.Unlock()
+
+	if a.Bus == nil {
+		a.trainingCoordWG.Go(func() {
+			a.Training.Start(coordCtx)
+		})
+		return
+	}
+
 	retry := a.trainingCoordRetry
 	if retry <= 0 {
 		retry = trainingCoordinatorRetryInterval
 	}
-	scan := func() func() {
-		scanCtx, cancel := context.WithTimeout(ctx, trainingCoordinatorLockTTL*2/3)
-		defer cancel()
-		release, ok, err := a.Bus.TryLock(scanCtx, trainingCoordinatorLockKey, trainingCoordinatorLockTTL)
-		if err != nil && ctx.Err() == nil {
-			log.Printf("[星穹二代] 训练巡检锁申请失败，将在下轮重试：%v", err)
-		}
-		if !ok || err != nil {
-			return func() {}
-		}
-		if scanCtx.Err() == nil {
-			a.Training.RecoverStaleJobs(scanCtx)
-		}
-		return release
+	scanInterval := a.trainingCoordScanInterval
+	if scanInterval <= 0 {
+		scanInterval = trainingCoordinatorScanInterval
 	}
-	release := scan()
-	if !a.launchWorker(func() {
-		defer func() { release() }()
-		ticker := time.NewTicker(retry)
-		defer ticker.Stop()
+	lockTTL := a.trainingCoordTTL
+	if lockTTL <= 0 {
+		lockTTL = trainingCoordinatorLockTTL
+	}
+
+	a.trainingCoordWG.Go(func() {
 		for {
-			select {
-			case <-ctx.Done():
+			if coordCtx.Err() != nil {
 				return
-			case <-ticker.C:
-				release()
-				release = scan()
+			}
+			lease, acquired, err := bus.TryLockLease(coordCtx, a.Bus, trainingCoordinatorLockKey, lockTTL, 0)
+			if err != nil {
+				if coordCtx.Err() != nil || errors.Is(err, bus.ErrBusClosed) {
+					return
+				}
+				log.Printf("[星穹二代] 训练协调锁申请失败，将在下轮重试：%v", err)
+			}
+			if !acquired || err != nil || lease == nil {
+				timer := time.NewTimer(retry)
+				select {
+				case <-coordCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				continue
+			}
+
+			// 成功持有协调租约：实时监听 lease.Lost()，失锁瞬间取消主控上下文，彻底阻断双主脑裂。
+			leadCtx, leadCancel := context.WithCancel(coordCtx)
+			watchDone := make(chan struct{})
+			go func() {
+				defer close(watchDone)
+				select {
+				case <-lease.Lost():
+					leadCancel()
+				case <-leadCtx.Done():
+				}
+			}()
+
+			a.runTrainingCoordinatorLeadLoop(leadCtx, scanInterval)
+			leadCancel()
+			<-watchDone
+			lease.Release()
+
+			if coordCtx.Err() != nil {
+				return
+			}
+			log.Printf("[星穹二代] 训练协调锁已失锁，已立即取消本副本训练协调主控循环并降级待命")
+			timer := time.NewTimer(retry)
+			select {
+			case <-coordCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
 		}
-	}) {
-		release()
+	})
+}
+
+func (a *Application) runTrainingCoordinatorLeadLoop(leadCtx context.Context, scanInterval time.Duration) {
+	if leadCtx.Err() != nil {
+		return
 	}
+	a.Training.RecoverStaleJobs(leadCtx)
+	if leadCtx.Err() != nil {
+		return
+	}
+	ticker := time.NewTicker(scanInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-leadCtx.Done():
+			return
+		case <-ticker.C:
+			if leadCtx.Err() != nil {
+				return
+			}
+			a.Training.RecoverStaleJobs(leadCtx)
+		}
+	}
+}
+
+// releaseTrainingCoordinator 在停机排水末段训练协程收敛后取消协调循环并等待协调锁安全释放。
+func (a *Application) releaseTrainingCoordinator() {
+	if a == nil {
+		return
+	}
+	a.workerMu.Lock()
+	cancel := a.trainingCoordCancel
+	a.trainingCoordCancel = nil
+	a.workerMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.trainingCoordWG.Wait()
 }

@@ -147,7 +147,7 @@ func (s *Service) forwardAnthropicStream(
 				chunk, err := decodeChatChunk(raw)
 				if err != nil {
 					var upErr *UpstreamStatusError
-					if errors.As(err, &upErr) && upErr.StatusCode >= 400 && upErr.StatusCode < 500 {
+					if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
 						streamStatus, streamErrMsg = upErr.StatusCode, upErr.Message
 					} else {
 						streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
@@ -260,7 +260,13 @@ func (s *Service) forwardAnthropicStream(
 		streamStatus = 499
 		streamErrMsg = "客户端在 Anthropic 流式输出途中断开连接"
 	} else if streamStatus != http.StatusOK {
-		emit("error", map[string]any{"type": "error", "error": map[string]string{"type": "api_error", "message": streamErrMsg}})
+		emit("error", map[string]any{
+			"type": "error",
+			"error": map[string]string{
+				"type":    anthropicErrorType(streamStatus),
+				"message": RedactSecretText(streamErrMsg),
+			},
+		})
 	} else {
 		closeOpenBlock()
 		if compTok == 0 {
@@ -279,13 +285,17 @@ func (s *Service) forwardAnthropicStream(
 
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: streamStatus,
+		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: string(core.ModeLive),
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		timings:   timings,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
 	})
 	if streamStatus != http.StatusOK {
-		return true, errors.New(streamErrMsg)
+		return true, &UpstreamStatusError{
+			StatusCode:        streamStatus,
+			Message:           RedactSecretText(streamErrMsg),
+			ShouldTripCircuit: streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout,
+		}
 	}
 	return true, nil
 }
@@ -303,17 +313,18 @@ func (s *Service) writeAnthropicUnary(
 	started time.Time,
 	timings nativeTimings,
 ) {
+	mode := string(s.RuntimeMode(r.Context()))
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusOK,
+		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: mode,
 		PromptTokens: inTok, CompletionTokens: outTok,
 		timings:   timings,
 		LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 	})
 
 	w.Header().Set("X-Nexus-Node-Id", target.NodeID)
-	w.Header().Set("X-Nexus-Mode", string(s.RuntimeMode(r.Context())))
+	w.Header().Set("X-Nexus-Mode", mode)
 
 	if !isStream {
 		blocks := make([]map[string]any, 0, 2+len(toolUses))

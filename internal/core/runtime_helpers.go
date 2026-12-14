@@ -5,6 +5,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -137,13 +140,14 @@ func NormalizeRoutingStrategy(raw string) (string, bool) {
 }
 
 // ResolveOriginFromHeaders 从 Host 与 X-Forwarded-Proto 安全解析公网源址（如 https://example.com）：
-// 对逗号分隔的多级反代 X-Forwarded-Proto 仅取首段并严格校验 http/https，严防协议与头注入污染。
+// 对逗号分隔的多级反代头仅取首段，严格按 RFC 3986 校验 host[:port] 合法性（拒绝控制字符、特殊符号、越界端口及无括号 IPv6），
+// 并严格校验 http/https 协议，严防协议与头注入污染。
 func ResolveOriginFromHeaders(host, forwardedProto string) string {
 	cleanHost := strings.TrimSpace(host)
 	if idx := strings.IndexByte(cleanHost, ','); idx >= 0 {
 		cleanHost = strings.TrimSpace(cleanHost[:idx])
 	}
-	if cleanHost == "" || strings.ContainsAny(cleanHost, " \t\r\n/\\@?#") {
+	if !isValidOriginHost(cleanHost) {
 		return ""
 	}
 
@@ -161,4 +165,98 @@ func ResolveOriginFromHeaders(host, forwardedProto string) string {
 		}
 	}
 	return proto + "://" + cleanHost
+}
+
+func isValidOriginHost(cleanHost string) bool {
+	if cleanHost == "" {
+		return false
+	}
+	for i := 0; i < len(cleanHost); i++ {
+		c := cleanHost[i]
+		if c <= 0x20 || c >= 0x7f {
+			return false
+		}
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '-' || c == ':' || c == '[' || c == ']') {
+			return false
+		}
+	}
+
+	if strings.HasPrefix(cleanHost, "[") {
+		endBracket := strings.IndexByte(cleanHost, ']')
+		if endBracket <= 1 {
+			return false
+		}
+		addr, err := netip.ParseAddr(cleanHost[1:endBracket])
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return false
+		}
+		rest := cleanHost[endBracket+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") || !isValidOriginPort(rest[1:]) {
+				return false
+			}
+		}
+	} else {
+		if strings.ContainsAny(cleanHost, "[]") {
+			return false
+		}
+		hostPart := cleanHost
+		switch strings.Count(cleanHost, ":") {
+		case 0:
+		case 1:
+			colon := strings.IndexByte(cleanHost, ':')
+			hostPart = cleanHost[:colon]
+			if !isValidOriginPort(cleanHost[colon+1:]) {
+				return false
+			}
+		default:
+			// 拒绝未加方括号的裸 IPv6 地址（如 ::1）或畸形多冒号主机。
+			return false
+		}
+		if !isValidOriginHostNameOrIPv4(hostPart) {
+			return false
+		}
+	}
+
+	u, err := url.Parse("http://" + cleanHost)
+	return err == nil && u.Host == cleanHost && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && u.User == nil
+}
+
+func isValidOriginPort(portStr string) bool {
+	if portStr == "" || len(portStr) > 5 {
+		return false
+	}
+	for i := 0; i < len(portStr); i++ {
+		if portStr[i] < '0' || portStr[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(portStr)
+	return err == nil && p >= 1 && p <= 65535
+}
+
+func isValidOriginHostNameOrIPv4(hostPart string) bool {
+	if hostPart == "" || len(hostPart) > 253 {
+		return false
+	}
+	if addr, err := netip.ParseAddr(hostPart); err == nil {
+		return addr.Is4()
+	}
+	labels := strings.Split(hostPart, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }

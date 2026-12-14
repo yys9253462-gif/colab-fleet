@@ -144,7 +144,10 @@ func (b *colabRuntimeBridge) loadTunnelOpts(ctx context.Context, nodeID string, 
 		pURL, tokenPlain = rURL, rTok
 		tokenExp = sql.NullString{String: expiry, Valid: true}
 	}
-	outboundProxy := b.resolveDefaultProxyForAccount(ctx, accountID.String)
+	outboundProxy, pErr := b.resolveDefaultProxyForAccount(ctx, accountID.String)
+	if pErr != nil {
+		return colab.TunnelConnectOptions{}, src, pErr
+	}
 	expires, _ := parseRFC3339Flexible(tokenExp.String)
 	return colab.TunnelConnectOptions{
 		NodeID:              nodeID,
@@ -178,8 +181,9 @@ func (b *colabRuntimeBridge) refreshNodeProxyToken(ctx context.Context, nodeID, 
 		expAt := item.RuntimeProxyInfo.ExpiresAt(time.Now().UTC()).Format("2006-01-02T15:04:05Z")
 		if encTok, encErr := b.vault.Encrypt(pTok); encErr == nil {
 			_ = db.RunWithRetry(ctx, 3, func() error {
+				// 仅允许更新未停机节点，严禁在途令牌刷新覆写已停机留痕卡或推进其 updated_at 击穿 72 小时护账窗。
 				_, uErr := b.store.SQL.ExecContext(ctx,
-					`UPDATE pool_nodes SET proxy_url = ?, proxy_token_encrypted = ?, proxy_token_expires_at = ?, updated_at = ? WHERE id = ?`,
+					`UPDATE pool_nodes SET proxy_url = ?, proxy_token_encrypted = ?, proxy_token_expires_at = ?, updated_at = ? WHERE id = ? AND status != 'stopped'`,
 					pURL, encTok, expAt, core.UTCNowISO(), nodeID)
 				return uErr
 			})
@@ -204,13 +208,12 @@ func (b *colabRuntimeBridge) ExecNodeCommand(ctx context.Context, nodeID, comman
 	return b.execNodeIO(ctx, nodeID, command, timeout, nil, nil)
 }
 
-// UploadToNode 把本地数据流式写到节点上的文件（先写临时文件再改名，避免半截文件）。
+// UploadToNode 把本地数据流式写到节点上的受控目录文件（umask 077、逐级拒绝符号链接与属主校验、独占临时文件原子改名）。
 func (b *colabRuntimeBridge) UploadToNode(ctx context.Context, nodeID, remotePath string, r io.Reader) error {
-	if !safeRemoteFileRe.MatchString(remotePath) {
-		return fmt.Errorf("远端路径不合法: %s", remotePath)
+	cmd, err := buildSafeRemoteUploadCommand(remotePath)
+	if err != nil {
+		return err
 	}
-	q := "'" + remotePath + "'"
-	cmd := `mkdir -p "$(dirname ` + q + `)" && cat > ` + q + `.part && mv -f ` + q + `.part ` + q
 	_, stderr, code, err := b.execNodeIO(ctx, nodeID, cmd, 0, r, nil)
 	if err != nil {
 		return err
@@ -221,12 +224,13 @@ func (b *colabRuntimeBridge) UploadToNode(ctx context.Context, nodeID, remotePat
 	return nil
 }
 
-// DownloadFromNode 把节点上的文件流式读到 w。
+// DownloadFromNode 把节点上的受控目录文件流式读到 w（逐级拒绝符号链接并核验普通文件）。
 func (b *colabRuntimeBridge) DownloadFromNode(ctx context.Context, nodeID, remotePath string, w io.Writer) error {
-	if !safeRemoteFileRe.MatchString(remotePath) {
-		return fmt.Errorf("远端路径不合法: %s", remotePath)
+	cmd, err := buildSafeRemoteDownloadCommand(remotePath)
+	if err != nil {
+		return err
 	}
-	_, stderr, code, err := b.execNodeIO(ctx, nodeID, "cat '"+remotePath+"'", 0, nil, w)
+	_, stderr, code, err := b.execNodeIO(ctx, nodeID, cmd, 0, nil, w)
 	if err != nil {
 		return err
 	}
@@ -301,9 +305,120 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// buildPythonHeredocCommand 使用每次随机生成的 128 位十六进制后缀构造安全多行脚本分隔符，彻底阻断正文闭合注入。
-// safeRemoteFileRe 限定可传输的远端文件路径（训练目录与训练音色缓存目录）。
-var safeRemoteFileRe = regexp.MustCompile(`^/(content/nexus_train|tmp/nexus_voice_loras)/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,5}$`)
+const (
+	remoteTrainDirPrefix     = "/content/nexus_train"
+	remoteVoiceLoraDirPrefix = "$HOME/.cache/colab-nexus/voice_loras"
+)
+
+// safeRemoteFileRe 限定可传输的远端文件路径：仅允许训练工作目录与当前用户私有 0700 音色目录，严禁公用 /tmp/nexus_voice_loras。
+var safeRemoteFileRe = regexp.MustCompile(`^(/content/nexus_train|\$HOME/\.cache/colab-nexus/voice_loras)/[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*){0,5}$`)
+
+func parseSafeRemoteFilePath(remotePath string) (isPrivateVoiceDir bool, relParts []string, err error) {
+	if strings.Contains(remotePath, "..") || !safeRemoteFileRe.MatchString(remotePath) {
+		return false, nil, fmt.Errorf("远端路径不合法: %s", remotePath)
+	}
+	var rel string
+	switch {
+	case strings.HasPrefix(remotePath, remoteVoiceLoraDirPrefix+"/"):
+		isPrivateVoiceDir = true
+		rel = strings.TrimPrefix(remotePath, remoteVoiceLoraDirPrefix+"/")
+	case strings.HasPrefix(remotePath, remoteTrainDirPrefix+"/"):
+		rel = strings.TrimPrefix(remotePath, remoteTrainDirPrefix+"/")
+	default:
+		return false, nil, fmt.Errorf("远端路径不合法: %s", remotePath)
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) == 0 {
+		return false, nil, fmt.Errorf("远端路径不合法: %s", remotePath)
+	}
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return false, nil, fmt.Errorf("远端路径不合法: %s", remotePath)
+		}
+	}
+	return isPrivateVoiceDir, parts, nil
+}
+
+func buildSafeRemoteDirPrelude(isPrivateVoiceDir bool, dirParts []string, createMissing bool) string {
+	var b strings.Builder
+	b.WriteString("set -e; umask 077; ")
+	if isPrivateVoiceDir {
+		b.WriteString(`H="${HOME:-}"; `)
+		b.WriteString(`if [ -n "$H" ] && [ "$H" != "/" ] && [ "$H" != "/tmp" ] && [ ! -L "$H" ] && [ -d "$H" ]; then `)
+		b.WriteString(`BASE="$H/.cache/colab-nexus/voice_loras"; `)
+		b.WriteString(`for d in "$H/.cache" "$H/.cache/colab-nexus" "$BASE"; do `)
+		b.WriteString(`if [ -L "$d" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
+		if createMissing {
+			b.WriteString(`if [ ! -e "$d" ]; then mkdir -m 0700 "$d"; fi; `)
+		}
+		b.WriteString(`if [ ! -d "$d" ] || [ ! -O "$d" ]; then echo "unsafe dir owner" >&2; exit 1; fi; `)
+		b.WriteString(`done; `)
+		b.WriteString(`else `)
+		b.WriteString(`BASE="/tmp/colab-nexus-voice-loras-$(id -u)"; `)
+		b.WriteString(`if [ -L "$BASE" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
+		if createMissing {
+			b.WriteString(`if [ ! -e "$BASE" ]; then mkdir -m 0700 "$BASE"; fi; `)
+		}
+		b.WriteString(`if [ ! -d "$BASE" ] || [ ! -O "$BASE" ]; then echo "unsafe dir owner" >&2; exit 1; fi; `)
+		b.WriteString(`fi; `)
+		if createMissing {
+			b.WriteString(`chmod 0700 "$BASE"; `)
+		}
+	} else {
+		b.WriteString(`BASE='/content/nexus_train'; `)
+		b.WriteString(`if [ -L "$BASE" ]; then echo "refuse symlink dir" >&2; exit 1; fi; `)
+		if createMissing {
+			b.WriteString(`if [ ! -e "$BASE" ]; then mkdir -p -m 0700 "$BASE"; fi; `)
+		}
+		b.WriteString(`if [ ! -d "$BASE" ]; then echo "unsafe train dir" >&2; exit 1; fi; `)
+	}
+	b.WriteString(`CUR="$BASE"; `)
+	for _, seg := range dirParts {
+		b.WriteString(`CUR="$CUR/`)
+		b.WriteString(seg)
+		b.WriteString(`"; if [ -L "$CUR" ]; then echo "refuse symlink subdir" >&2; exit 1; fi; `)
+		if createMissing {
+			b.WriteString(`if [ ! -e "$CUR" ]; then mkdir -m 0700 "$CUR"; fi; `)
+		}
+		b.WriteString(`if [ ! -d "$CUR" ] || [ ! -O "$CUR" ]; then echo "unsafe subdir owner" >&2; exit 1; fi; `)
+	}
+	return b.String()
+}
+
+func buildSafeRemoteUploadCommand(remotePath string) (string, error) {
+	isPrivateVoiceDir, parts, err := parseSafeRemoteFilePath(remotePath)
+	if err != nil {
+		return "", err
+	}
+	dirParts := parts[:len(parts)-1]
+	fileName := parts[len(parts)-1]
+	var b strings.Builder
+	b.WriteString(buildSafeRemoteDirPrelude(isPrivateVoiceDir, dirParts, true))
+	b.WriteString(`TARGET="$CUR/`)
+	b.WriteString(fileName)
+	b.WriteString(`"; if [ -L "$TARGET" ]; then echo "refuse symlink target" >&2; exit 1; fi; `)
+	b.WriteString(`TMP=$(mktemp "$CUR/.nexus_part.XXXXXX"); trap 'rm -f "$TMP"' EXIT; `)
+	b.WriteString(`chmod 0600 "$TMP"; cat > "$TMP"; `)
+	b.WriteString(`if [ -L "$TARGET" ]; then echo "refuse symlink target" >&2; exit 1; fi; `)
+	b.WriteString(`mv -f "$TMP" "$TARGET"; trap - EXIT`)
+	return b.String(), nil
+}
+
+func buildSafeRemoteDownloadCommand(remotePath string) (string, error) {
+	isPrivateVoiceDir, parts, err := parseSafeRemoteFilePath(remotePath)
+	if err != nil {
+		return "", err
+	}
+	dirParts := parts[:len(parts)-1]
+	fileName := parts[len(parts)-1]
+	var b strings.Builder
+	b.WriteString(buildSafeRemoteDirPrelude(isPrivateVoiceDir, dirParts, false))
+	b.WriteString(`TARGET="$CUR/`)
+	b.WriteString(fileName)
+	b.WriteString(`"; if [ -L "$TARGET" ] || [ ! -f "$TARGET" ]; then echo "refuse symlink or non-regular file" >&2; exit 1; fi; `)
+	b.WriteString(`cat -- "$TARGET"`)
+	return b.String(), nil
+}
 
 func buildPythonHeredocCommand(code string) string {
 	var raw [16]byte

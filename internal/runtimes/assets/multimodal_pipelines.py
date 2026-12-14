@@ -352,7 +352,7 @@ class _AudReq(BaseModel):
     # 「我的音色」克隆：控制面随请求下发参考录音（WAV base64）与录音文字。
     reference_audio_b64: Optional[str] = Field(default=None, max_length=4_300_000)
     reference_text: Optional[str] = Field(default=None, max_length=1000)
-    # 「我的音色」训练音色：节点 /tmp/nexus_voice_loras/<lora_id>/ 下的 LoRA 权重，缺失时返回 409 由控制面推送
+    # 「我的音色」训练音色：节点当前用户私有音色目录（$HOME/.cache/colab-nexus/voice_loras/<lora_id>/ 或回退目录）下的 LoRA 权重，缺失时返回 409 由控制面推送
     lora_id: Optional[str] = Field(default=None, pattern=r"^voice-[a-f0-9]{12}$")
 
 

@@ -23,13 +23,25 @@ def empty_service(binary, mode):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("COLAB_NEXUS_")}
         env.update(COLAB_NEXUS_HOST="127.0.0.1", COLAB_NEXUS_MODE=mode,
                    COLAB_NEXUS_PORT=str(port), COLAB_NEXUS_DATA_DIR=data)
+        stderr_path = Path(data) / "service-stderr.log"
+        stderr_file = stderr_path.open("wb")
         service = subprocess.Popen([binary, "serve"], cwd=data, env=env,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.DEVNULL, stderr=stderr_file)
+
+        def stderr_tail():
+            try:
+                stderr_file.flush()
+                text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+                lines = text.splitlines()[-20:]
+                return "\n" + "\n".join(lines) if lines else ""
+            except OSError:
+                return ""
+
         try:
             api = pw.request.new_context(base_url=origin)
             for _ in range(100):
                 if service.poll() is not None:
-                    raise RuntimeError("本地测试服务提前退出")
+                    raise RuntimeError(f"本地测试服务提前退出（退出码 {service.returncode}）{stderr_tail()}")
                 try:
                     health = api.get("/api/health", timeout=1000)
                     if health.ok and health.json().get("mode") == mode:
@@ -38,7 +50,7 @@ def empty_service(binary, mode):
                     pass
                 time.sleep(.1)
             else:
-                raise RuntimeError("本地测试服务未就绪")
+                raise RuntimeError(f"本地测试服务未就绪{stderr_tail()}")
 
             with pw.chromium.launch() as browser:
                 yield origin, browser, api, data
@@ -46,6 +58,7 @@ def empty_service(binary, mode):
         finally:
             service.terminate()
             service.wait(timeout=10)
+            stderr_file.close()
 
 
 @contextmanager

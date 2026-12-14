@@ -184,6 +184,8 @@ if ($PublicRelease -and -not $DryRun) {
         Assert-CommandExists -CommandName "git" -Hint "公开发行需确认源码对应的 Git 提交"
         $sourceRef = & git -C $RepoRoot rev-parse --verify "HEAD^{commit}"
         if ($LASTEXITCODE -ne 0) { throw "无法确认公开工作树的构建提交" }
+        & git -C $RepoRoot diff --quiet HEAD --
+        if ($LASTEXITCODE -ne 0) { throw '公开工作树存在未提交改动，请先提交后再构建公开发行包。' }
         $untracked = & git -C $RepoRoot ls-files --others --exclude-standard
         if ($LASTEXITCODE -ne 0 -or $untracked) { throw '请先核对未跟踪文件，使用干净工作树构建。' }
     } elseif ([string]::IsNullOrWhiteSpace($Version)) {
@@ -207,6 +209,14 @@ if (-not $SkipOpenAPI) {
         "--out", "web/src/shared/api/openapi.json"
     )
     Invoke-Checked -WorkDir $WebDir -FilePath "pnpm" -Arguments @("run", "gen:api")
+    if ($PublicRelease -and -not $DryRun -and (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) {
+        & git -C $RepoRoot diff --quiet HEAD --
+        $dirtyAfterOpenAPI = $LASTEXITCODE -ne 0
+        $untrackedAfterOpenAPI = & git -C $RepoRoot ls-files --others --exclude-standard
+        if ($dirtyAfterOpenAPI -or $LASTEXITCODE -ne 0 -or $untrackedAfterOpenAPI) {
+            throw '步骤 1 刷新 OpenAPI 契约或前端类型后工作树产生变更，请先核对并提交契约变更后再执行公开发行构建。'
+        }
+    }
 } else {
     Write-Stage "步骤 1/4：已按参数跳过 OpenAPI 导出"
 }

@@ -28,8 +28,8 @@ const router = useRouter();
 const ui = useUiStore();
 
 function accountChannelTag(acc: Account): string {
-  if (acc.cli_managed && !acc.cli_web_oauth) return "CLI多区域";
-  if (acc.cli_web_oauth) return "公开直连";
+  if (isPublicGrantAccount(acc)) return "公开直连";
+  if (acc.cli_managed) return "CLI多区域";
   return "多区域";
 }
 </script>

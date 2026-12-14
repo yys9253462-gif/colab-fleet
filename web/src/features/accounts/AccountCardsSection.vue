@@ -11,12 +11,12 @@ import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu, maskAccountAlias, maskEmail, maskSensitive } from "@/shared/utils/format";
+import { formatCu, maskAccountAlias, maskEmail, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { ACCOUNT_RUNWAY_TIERS, GPU_TIER_SPECS, type GpuTierSpec } from "@/shared/utils/gpuTiers";
 
 type AccountOut = components["schemas"]["AccountOut"];
 
-export type AccountCardFilter = "all" | "active" | "cooldown" | "expiring" | "unreported";
+export type AccountCardFilter = "all" | "active" | "cooldown" | "issue" | "expiring" | "unreported";
 
 const props = withDefaults(
   defineProps<{
@@ -94,12 +94,32 @@ onBeforeUnmount(() => {
   window.clearTimeout(searchTimer);
 });
 
+function isIssueAccount(acc: AccountOut): boolean {
+  return (
+    acc.status === "paused" ||
+    acc.status === "frozen" ||
+    acc.status === "expired" ||
+    Boolean(acc.last_error?.trim())
+  );
+}
+
+function formatAccountLastError(acc: AccountOut): string {
+  const raw = (acc.last_error ?? "").trim();
+  if (!raw) return "";
+  return maskPrivacyText(raw, ui.privacyMask, [
+    { value: acc.alias, kind: "alias" },
+    { value: acc.email, kind: "email" },
+    { value: acc.proxy_url_masked, kind: "sensitive" }
+  ]);
+}
+
 const statusCounts = computed(() => {
   const list = props.accounts;
   return {
     all: list.length,
     active: list.filter((a) => a.status === "active").length,
     cooldown: list.filter((a) => a.status === "cooldown").length,
+    issue: list.filter(isIssueAccount).length,
     expiring: list.filter((a) => (a.expiring_soon_cu || 0) > 0).length,
     unreported: list.filter((a) => a.cu_balance_reported === false).length
   };
@@ -114,6 +134,7 @@ const filteredAccounts = computed(() => {
   const list = props.accounts.filter((acc) => {
     if (statusFilter.value === "active" && acc.status !== "active") return false;
     if (statusFilter.value === "cooldown" && acc.status !== "cooldown") return false;
+    if (statusFilter.value === "issue" && !isIssueAccount(acc)) return false;
     if (statusFilter.value === "expiring" && (acc.expiring_soon_cu || 0) <= 0) return false;
     if (statusFilter.value === "unreported" && acc.cu_balance_reported !== false) return false;
     if (!kw) return true;
@@ -277,6 +298,7 @@ function formatRunwayHours(cu: number, rate: number): string {
               { k: 'all', l: '全部' },
               { k: 'active', l: '健康' },
               { k: 'cooldown', l: '冷却' },
+              { k: 'issue', l: '异常/暂停' },
               { k: 'expiring', l: '临期' },
               { k: 'unreported', l: '未公开' }
             ] as const)"
@@ -343,6 +365,7 @@ function formatRunwayHours(cu: number, rate: number): string {
               <div class="identity-line">
                 <span class="truncate font-semibold" :title="displayAlias(acc.alias)">{{ displayAlias(acc.alias) }}</span>
                 <StatusBadge :label="status.label" :tone="status.tone" size="xs" dot />
+                <StatusBadge v-if="acc.role === 'storage'" label="纯存储号" tone="info" size="xs" />
               </div>
               <div class="account-email truncate" :title="maskEmail(acc.email, ui.privacyMask)">
                 {{ maskEmail(acc.email, ui.privacyMask) }}
@@ -386,6 +409,10 @@ function formatRunwayHours(cu: number, rate: number): string {
                 <Cpu class="size-3.5" />空闲
               </span>
             </div>
+            <div v-if="formatAccountLastError(acc)" role="status" class="mb-2 flex items-start gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-800 dark:text-rose-200">
+              <ShieldAlert class="mt-0.5 size-3.5 shrink-0 text-rose-600 dark:text-rose-400" aria-hidden="true" />
+              <span class="min-w-0 break-words">最近故障：{{ formatAccountLastError(acc) }}</span>
+            </div>
             <div v-if="acc.cu_balance_reported === false" class="account-message">
               <RefreshCw v-if="acc.cli_managed && !acc.cli_web_oauth" />
               <ShieldAlert v-else />
@@ -418,9 +445,9 @@ function formatRunwayHours(cu: number, rate: number): string {
               >
                 <button
                   v-for="tier in tiers" :key="tier.tier" type="button"
-                  :disabled="acc.active_gpu_count > 0"
+                  :disabled="acc.active_gpu_count > 0 || acc.role === 'storage'"
                   :class="{ suggested: tier.recommended }"
-                  :title="acc.active_gpu_count > 0 ? '此账号已有显卡' : `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
+                  :title="acc.role === 'storage' ? '纯存储号仅用于挂载云盘，如需抢卡请改为算力号或存算一体号' : acc.active_gpu_count > 0 ? '此账号已有显卡' : `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
                   @click="emit('race-account', { account: acc, gpuTier: tier.tier })"
                 >
                   <span>{{ tier.label }}</span>
@@ -436,12 +463,12 @@ function formatRunwayHours(cu: number, rate: number): string {
             <button
               v-if="acc.status === 'active'" type="button"
               class="lead-action"
-              :disabled="acc.active_gpu_count > 0"
-              :title="acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
+              :disabled="acc.active_gpu_count > 0 || acc.role === 'storage'"
+              :title="acc.role === 'storage' ? '纯存储号仅用于挂载云盘，如需抢卡请先在编辑中改为算力号或存算一体号' : acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
               @click="emit('race-account', { account: acc })"
             >
               <Cpu v-if="acc.active_gpu_count > 0" /><Zap v-else />
-              {{ acc.active_gpu_count > 0 ? "已有显卡" : "去抢卡" }}
+              {{ acc.role === "storage" ? "纯存储号" : acc.active_gpu_count > 0 ? "已有显卡" : "去抢卡" }}
             </button>
             <button
               v-if="acc.status === 'cooldown'" type="button"
@@ -460,7 +487,8 @@ function formatRunwayHours(cu: number, rate: number): string {
             <button type="button" @click="emit('batches', acc)"><Clock3 />批次</button>
             <button type="button" @click="emit('edit', acc)"><Pencil />编辑</button>
             <AccountMoreActions
-              :can-reauthorize="!acc.cli_managed"
+              :can-reauthorize="true"
+              :reauthorize-label="acc.cli_managed ? '重新命令行授权' : '重新授权'"
               @reauthorize="emit('reauthorize', acc)"
               @delete="emit('delete', acc)"
             />

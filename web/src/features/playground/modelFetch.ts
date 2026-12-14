@@ -1,6 +1,6 @@
-// 模型输出允许外链与栅格图，不接受可执行文档或任意地址协议。
+// 模型输出允许外链与栅格图，不接受可执行文档或任意地址协议（与 errorGuidance.ts 的 SAFE_IMAGE_MIMES 严格一致）。
 export function isRasterData(raw: string) {
-  return /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,/i.test(raw);
+  return /^data:image\/(?:png|jpeg|gif|webp|avif);base64,/i.test(raw.trim());
 }
 
 // 从等待响应头开始计时，每个数据块到达后重新计时。活跃的长生成没有总时长限制。

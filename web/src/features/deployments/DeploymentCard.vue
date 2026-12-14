@@ -33,7 +33,7 @@ import {
 } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { copyToClipboard, formatShortTime } from "@/shared/utils/format";
+import { copyToClipboard, formatShortTime, maskAccountAlias } from "@/shared/utils/format";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -422,7 +422,7 @@ onBeforeUnmount(() => {
           @click="emit('navigate-fix', '/workbench')"
         >
           <Terminal class="h-3 w-3 shrink-0" />
-          <span class="min-w-0 [overflow-wrap:anywhere]">{{ deployment.node_name }}</span>
+          <span class="min-w-0 [overflow-wrap:anywhere]">{{ maskAccountAlias(deployment.node_name, ui.privacyMask) }}</span>
         </button>
         <span
           v-if="hostNode"

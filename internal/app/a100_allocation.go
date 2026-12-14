@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
@@ -20,14 +21,20 @@ func (b *colabRuntimeBridge) measureAllocatedA100(ctx context.Context, req racer
 	if b.tunnels == nil || ctx.Err() != nil {
 		return
 	}
+	expires, _ := parseRFC3339Flexible(result.ProxyTokenExpiresAt)
 	opts := colab.TunnelConnectOptions{
 		NodeID: result.RuntimeID, RuntimeID: result.ColabEndpoint, CLIProfile: profile,
 		CLISessionName: result.CLISessionName, PublicV1Beta: result.PublicV1Beta,
-		ProxyURL: result.ProxyURL, ProxyToken: result.ProxyToken, SSHUser: "root",
-		DialContext: colab.DialContextFunc(req.DialContext),
+		ProxyURL: result.ProxyURL, ProxyToken: result.ProxyToken, ProxyTokenExpiresAt: expires,
+		SSHUser: "root", DialContext: colab.DialContextFunc(req.DialContext),
 	}
 	if profile == nil && req.DialContext == nil {
-		opts.OutboundProxyURL = b.resolveDefaultProxyForAccount(ctx, req.AccountID)
+		outboundProxy, pErr := b.resolveDefaultProxyForAccount(ctx, req.AccountID)
+		if pErr != nil {
+			slog.Warn("解析 A100 显存探测出口代理失败，已跳过实测避免直连谷歌", "account_id", req.AccountID, "error", colab.RedactSecrets(pErr.Error()))
+			return
+		}
+		opts.OutboundProxyURL = outboundProxy
 	}
 	// 入池会分配正式节点编号。临时隧道在本次核对返回时即关闭。
 	defer b.tunnels.InvalidateNode(opts.NodeID)

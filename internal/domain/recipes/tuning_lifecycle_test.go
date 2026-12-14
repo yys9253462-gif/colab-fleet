@@ -170,16 +170,16 @@ func TestEngineReloadCannotReviveDeploymentStoppedInFlight(t *testing.T) {
 			if !errors.Is(err, ErrConflict) {
 				t.Errorf("已停服的部署不能被迟到的重载回执重新上线，实际 %v", err)
 			}
-			if err != nil && strings.Contains(err.Error(), "请到远端工作台核对") != (at == "重载回执前") {
-				t.Error("端口复核提示与实际下发的重载阶段不符")
+			if err != nil && strings.Contains(err.Error(), "已自动清理节点") != (at == "重载回执前") {
+				t.Errorf("孤儿进程清理提示与实际下发的重载阶段不符，err=%v", err)
 			}
-			expected := 2
+			expected := 3 // 清理旧端口 + 新端口重载 + 写库失败后自动清理新端口孤儿进程
 			if at == "清理后" {
 				expected = 1
 			}
 			after := readTuningState(t, store, dep.ID)
 			if calls != expected || after.deployments != 1 || after.successes != 0 || after.status != "stopped" {
-				t.Errorf("已有停服回执，测试执行器被调用 %d 次，部署数 %d，成功审计 %d", calls, after.deployments, after.successes)
+				t.Errorf("已有停服回执，测试执行器被调用 %d 次（期望 %d），部署数 %d，成功审计 %d", calls, expected, after.deployments, after.successes)
 			}
 		})
 	}

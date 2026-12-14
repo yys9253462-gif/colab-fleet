@@ -58,7 +58,8 @@ export function classifyPlaygroundError(statusCode: number, message: string): Pl
   };
 }
 
-const SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+// 与 modelFetch.ts 的 isRasterData 保持同一图像安全白名单集合（支持 png/jpeg/webp/gif/avif，严禁 svg）
+const SAFE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/avif"]);
 const SAFE_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/ogg"]);
 const SAFE_AUDIO_MIME_RE = /^audio\/[a-z0-9][a-z0-9.+-]{0,31}$/;
 

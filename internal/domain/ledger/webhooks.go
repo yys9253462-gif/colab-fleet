@@ -8,14 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -36,18 +39,39 @@ type storedWebhookItem struct {
 }
 
 func validateWebhookURL(raw string) error {
-	if strings.ContainsAny(raw, "\r\n\x00 ") {
+	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return fmt.Errorf("%w: 告警 Webhook 地址包含非法空白或控制字符", ErrInvalidLedgerInput)
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Opaque != "" || u.Host == "" {
 		return fmt.Errorf("%w: 告警 Webhook 地址格式不合法", ErrInvalidLedgerInput)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("%w: 告警 Webhook 仅支持 http 或 https 协议", ErrInvalidLedgerInput)
 	}
+	if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%w: 告警 Webhook 端口不能为空", ErrInvalidLedgerInput)
+	}
+	if port := u.Port(); port != "" {
+		n, pErr := strconv.ParseUint(port, 10, 16)
+		if pErr != nil || n == 0 {
+			return fmt.Errorf("%w: 告警 Webhook 端口须在 1 至 65535 之间", ErrInvalidLedgerInput)
+		}
+	}
+	rawHost := strings.TrimSpace(u.Hostname())
+	host := strings.TrimSuffix(strings.ToLower(strings.Trim(rawHost, "[]")), ".")
+	if host == "" || strings.ContainsRune(rawHost, '%') {
+		return fmt.Errorf("%w: 告警 Webhook 地址缺少有效主机名", ErrInvalidLedgerInput)
+	}
 	return nil
+}
+
+// isMaskedWebhookURL 仅识别服务端视图层回显的脱敏掩码形态（"***"、".../***"、"...?***"），
+// 避免将路径中间合法包含 "***" 的真实新回调地址误判为脱敏掩码。
+func isMaskedWebhookURL(raw string) bool {
+	clean := strings.TrimSpace(raw)
+	return clean == "***" || strings.HasSuffix(clean, "/***") || strings.HasSuffix(clean, "?***")
 }
 
 func (s *Service) decodeStoredWebhooks(raw string) ([]storedWebhookItem, error) {
@@ -193,11 +217,18 @@ func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []st
 			Channel:   strings.TrimSpace(wh.Channel),
 			Enabled:   wh.Enabled,
 			Events:    events,
-			HasSecret: wh.HasSecret,
+			HasSecret: false, // 当前版本未启用回调签名密钥，服务端强制置为 false 防虚假状态标识。
+		}
+		if hasDisallowedBackupControl(rec.ID, false) || hasDisallowedBackupControl(rec.Name, false) || hasDisallowedBackupControl(rec.Channel, false) {
+			return nil, fmt.Errorf("%w: 告警通道名称、编号或类型包含非法控制字符", ErrInvalidLedgerInput)
 		}
 		rawURL := strings.TrimSpace(wh.URL)
-		if rawURL != "" {
-			if strings.Contains(rawURL, "***") {
+		if rawURL == "" {
+			if wh.Enabled {
+				return nil, fmt.Errorf("%w: 已启用的告警通道必须填写有效的回调地址", ErrInvalidLedgerInput)
+			}
+		} else {
+			if isMaskedWebhookURL(rawURL) {
 				prev, found := byID[rec.ID]
 				// 旧客户端可能没有发送编号。只在名称唯一时兼容原有的切换开关等操作。
 				if rec.ID == "" && len(byName[name]) == 1 {
@@ -210,7 +241,7 @@ func (s *Service) encodeWebhooksForStorage(incoming []WebhookItem, existing []st
 				if err != nil {
 					return nil, err
 				}
-				if full == "" || strings.Contains(full, "***") || (rec.ID == "" && MaskWebhookURL(rawURL) != MaskWebhookURL(full)) {
+				if full == "" || isMaskedWebhookURL(full) || (rawURL != "***" && MaskWebhookURL(rawURL) != MaskWebhookURL(full)) {
 					return nil, fmt.Errorf("%w: 无法确认原告警地址，请刷新列表或重新填写完整地址", ErrInvalidLedgerInput)
 				}
 				rec.ID = prev.ID
@@ -273,13 +304,14 @@ func (s *Service) toWebhookViews(stored []storedWebhookItem) []WebhookItem {
 			URL:       masked,
 			Enabled:   item.Enabled,
 			Events:    events,
-			HasSecret: item.HasSecret,
+			HasSecret: false,
 		})
 	}
 	return views
 }
 
 // GetDecryptedWebhooks 解密读取全部完整告警通道 URL（仅限服务端告警派发器与内部校验调用）。
+// 采用单条容错隔离策略：某条通道密文损坏或无法解密时记录告警日志并跳过，绝不中断整批读取。
 func (s *Service) GetDecryptedWebhooks(ctx context.Context) ([]DecryptedWebhookItem, error) {
 	stored, err := s.readStoredWebhooks(s.store.Reader().QueryRowContext(ctx, webhookRowQuery))
 	if err != nil {
@@ -287,9 +319,10 @@ func (s *Service) GetDecryptedWebhooks(ctx context.Context) ([]DecryptedWebhookI
 	}
 	out := make([]DecryptedWebhookItem, 0, len(stored))
 	for _, item := range stored {
-		fullURL, err := s.storedWebhookAddress(item)
-		if err != nil {
-			return nil, err
+		fullURL, decErr := s.storedWebhookAddress(item)
+		if decErr != nil {
+			log.Printf("[告警通道] 跳过解密失败的通道（id=%s enabled=%v）: 密文无法解密或保险箱未就绪", item.ID, item.Enabled)
+			continue
 		}
 		out = append(out, DecryptedWebhookItem{
 			ID:        item.ID,
@@ -298,7 +331,7 @@ func (s *Service) GetDecryptedWebhooks(ctx context.Context) ([]DecryptedWebhookI
 			URL:       fullURL,
 			Enabled:   item.Enabled,
 			Events:    item.Events,
-			HasSecret: item.HasSecret,
+			HasSecret: false,
 		})
 	}
 	return out, nil
@@ -339,31 +372,52 @@ func (s *Service) TestWebhook(ctx context.Context, req WebhookTestRequest, actor
 	targetURL := strings.TrimSpace(req.URL)
 	channel := strings.ToLower(strings.TrimSpace(req.Channel))
 	name := strings.TrimSpace(req.Name)
+	reqID := strings.TrimSpace(req.ID)
 
-	if targetURL == "" || strings.Contains(targetURL, "***") {
-		if strings.TrimSpace(req.ID) == "" && name == "" {
+	if targetURL == "" || isMaskedWebhookURL(targetURL) {
+		if reqID == "" && name == "" {
 			return WebhookTestResult{}, fmt.Errorf("%w: 请提供待测试的告警通道编号或完整回调地址", ErrInvalidLedgerInput)
 		}
-		hooks, err := s.GetDecryptedWebhooks(ctx)
+		stored, err := s.readStoredWebhooks(s.store.Reader().QueryRowContext(ctx, webhookRowQuery))
 		if err != nil {
 			return WebhookTestResult{}, err
 		}
-		found := false
-		for _, h := range hooks {
-			if (req.ID != "" && h.ID == req.ID) || (req.ID == "" && name != "" && h.Name == name) {
-				targetURL = h.URL
-				if channel == "" {
-					channel = strings.ToLower(strings.TrimSpace(h.Channel))
+		var matched *storedWebhookItem
+		nameMatches := 0
+		for i := range stored {
+			h := &stored[i]
+			if reqID != "" {
+				if h.ID == reqID {
+					matched = h
+					break
 				}
-				if name == "" {
-					name = h.Name
-				}
-				found = true
-				break
+				continue
+			}
+			if name != "" && strings.TrimSpace(h.Name) == name {
+				nameMatches++
+				matched = h
 			}
 		}
-		if !found || targetURL == "" {
+		if reqID == "" && nameMatches > 1 {
+			return WebhookTestResult{}, fmt.Errorf("%w: 存在多个同名告警通道，请提供通道编号进行测试", ErrInvalidLedgerInput)
+		}
+		if matched == nil {
 			return WebhookTestResult{}, fmt.Errorf("%w: 未找到对应的已托管告警通知通道", ErrInvalidLedgerInput)
+		}
+		// 仅对目标通道执行单条解密，避免无关通道密文损坏拖垮其他健康通道测试。
+		decURL, err := s.storedWebhookAddress(*matched)
+		if err != nil {
+			return WebhookTestResult{}, err
+		}
+		targetURL = strings.TrimSpace(decURL)
+		if channel == "" {
+			channel = strings.ToLower(strings.TrimSpace(matched.Channel))
+		}
+		if name == "" {
+			name = matched.Name
+		}
+		if targetURL == "" {
+			return WebhookTestResult{}, fmt.Errorf("%w: 目标告警通知通道尚未配置有效回调地址", ErrInvalidLedgerInput)
 		}
 	}
 
@@ -396,28 +450,59 @@ func (s *Service) TestWebhook(ctx context.Context, req WebhookTestRequest, actor
 	return res, nil
 }
 
-// DispatchAlert 向所有已启用且订阅该事件的告警通道广播真实告警（单通道异常互不阻塞）。
+// DispatchAlert 向所有已启用且订阅该事件的告警通道广播真实告警（单通道异常或解密失败互不阻塞）。
 func (s *Service) DispatchAlert(ctx context.Context, eventType, title, body string) int {
-	hooks, err := s.GetDecryptedWebhooks(ctx)
-	if err != nil || len(hooks) == 0 {
+	stored, err := s.readStoredWebhooks(s.store.Reader().QueryRowContext(ctx, webhookRowQuery))
+	if err != nil {
+		log.Printf("[告警派发] 读取告警通道配置失败: %v", err)
+		return 0
+	}
+	if len(stored) == 0 {
 		return 0
 	}
 	var sent atomic.Int32
 	var wg sync.WaitGroup
 	slots := make(chan struct{}, 4)
-	for _, h := range hooks {
+
+dispatchLoop:
+	for _, item := range stored {
 		if ctx.Err() != nil {
 			break
 		}
-		if !h.Enabled || strings.TrimSpace(h.URL) == "" {
+		if !item.Enabled {
 			continue
 		}
-		if len(h.Events) > 0 && !webhookMatchesEvent(h.Events, eventType) {
+		if len(item.Events) > 0 && !webhookMatchesEvent(item.Events, eventType) {
 			continue
 		}
-		slots <- struct{}{}
+		fullURL, decErr := s.storedWebhookAddress(item)
+		if decErr != nil {
+			log.Printf("[告警派发] 跳过解密失败的已启用通道（id=%s）: 密文无法解密或保险箱未就绪", item.ID)
+			continue
+		}
+		fullURL = strings.TrimSpace(fullURL)
+		if fullURL == "" {
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			break dispatchLoop
+		}
+		if ctx.Err() != nil {
+			<-slots
+			break
+		}
+		target := DecryptedWebhookItem{
+			ID:      item.ID,
+			Name:    item.Name,
+			Channel: item.Channel,
+			URL:     fullURL,
+			Enabled: item.Enabled,
+			Events:  item.Events,
+		}
 		wg.Add(1)
-		go func() {
+		go func(h DecryptedWebhookItem) {
 			defer wg.Done()
 			defer func() { <-slots }()
 			if ctx.Err() != nil {
@@ -434,7 +519,7 @@ func (s *Service) DispatchAlert(ctx context.Context, eventType, title, body stri
 			if res := s.deliverWebhook(ctx, h.Channel, h.URL, eventType, title, body, pinnedAddrs); res.OK {
 				sent.Add(1)
 			}
-		}()
+		}(target)
 	}
 	wg.Wait()
 	return int(sent.Load())
@@ -452,6 +537,67 @@ func webhookMatchesEvent(events []string, target string) bool {
 
 var errWebhookRedirectBlocked = errors.New("安全策略禁止告警回调跟随 HTTP 重定向")
 
+const (
+	// maxWebhookDialAddrs 限制单次告警投递最多尝试的公网 IP 数量（IPv4 优先），防止多 IP 串行耗尽 8 秒总超时。
+	maxWebhookDialAddrs  = 4
+	webhookSingleDialMax = 3 * time.Second
+	webhookSingleDialMin = 1200 * time.Millisecond
+)
+
+// prepareWebhookDialAddrs 先对全部候选地址做公网安全黑名单复核，再去重按 IPv4 优先排序并限制上限。
+func prepareWebhookDialAddrs(targets []netip.Addr) ([]netip.Addr, error) {
+	v4 := make([]netip.Addr, 0, len(targets))
+	v6 := make([]netip.Addr, 0, len(targets))
+	seen := make(map[netip.Addr]struct{}, len(targets))
+	for _, raw := range targets {
+		ip := raw.Unmap()
+		if !proxycore.IsPublicSafeIP(ip) {
+			return nil, fmt.Errorf("%w: 告警目标解析结果命中非公网安全黑名单", ErrInvalidLedgerInput)
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		if ip.Is4() {
+			v4 = append(v4, ip)
+		} else {
+			v6 = append(v6, ip)
+		}
+	}
+	ordered := append(v4, v6...)
+	if len(ordered) > maxWebhookDialAddrs {
+		ordered = ordered[:maxWebhookDialAddrs]
+	}
+	return ordered, nil
+}
+
+func webhookDialAttemptTimeout(dCtx context.Context, addrsLeft int) time.Duration {
+	remaining := 8 * time.Second
+	if deadline, ok := dCtx.Deadline(); ok {
+		remaining = time.Until(deadline)
+	}
+	if remaining <= 0 {
+		return 0
+	}
+	if addrsLeft <= 1 {
+		if remaining > 4*time.Second {
+			return 4 * time.Second
+		}
+		return remaining
+	}
+	budget := remaining / time.Duration(addrsLeft)
+	if remaining > webhookSingleDialMin && budget < webhookSingleDialMin {
+		budget = webhookSingleDialMin
+	}
+	if budget > webhookSingleDialMax {
+		budget = webhookSingleDialMax
+	}
+	if budget > remaining {
+		budget = remaining
+	}
+	return budget
+}
+
 func (s *Service) deliverWebhook(ctx context.Context, channel, targetURL, eventType, title, body string, pinnedAddrs []netip.Addr) WebhookTestResult {
 	payload := buildWebhookPayload(channel, eventType, title, body, s.nowISO())
 	raw, _ := json.Marshal(payload)
@@ -465,7 +611,7 @@ func (s *Service) deliverWebhook(ctx context.Context, channel, targetURL, eventT
 	httpReq.Header.Set("Content-Type", "application/json; charset=utf-8")
 	httpReq.Header.Set("User-Agent", "ColabNexus-Alert/2.0")
 
-	baseDialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 0}
+	baseDialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 0}
 	transport := &http.Transport{
 		Proxy:                 nil, // 显式禁用环境变量代理，防止借出站代理绕过内网隔离。
 		DisableKeepAlives:     true,
@@ -486,12 +632,22 @@ func (s *Service) deliverWebhook(ctx context.Context, channel, targetURL, eventT
 					return nil, ssrfErr
 				}
 			}
+			ordered, prepErr := prepareWebhookDialAddrs(targets)
+			if prepErr != nil {
+				return nil, prepErr
+			}
 			var lastErr error
-			for _, ip := range targets {
-				if !proxycore.IsPublicSafeIP(ip) {
-					return nil, fmt.Errorf("%w: 告警目标解析结果命中非公网安全黑名单", ErrInvalidLedgerInput)
+			for i, ip := range ordered {
+				if err := dCtx.Err(); err != nil {
+					return nil, err
 				}
-				conn, dErr := baseDialer.DialContext(dCtx, network, net.JoinHostPort(ip.String(), port))
+				budget := webhookDialAttemptTimeout(dCtx, len(ordered)-i)
+				if budget <= 0 {
+					return nil, context.DeadlineExceeded
+				}
+				attemptCtx, attemptCancel := context.WithTimeout(dCtx, budget)
+				conn, dErr := baseDialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+				attemptCancel()
 				if dErr == nil {
 					return conn, nil
 				}

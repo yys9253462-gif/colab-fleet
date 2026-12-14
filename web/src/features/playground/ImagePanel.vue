@@ -253,33 +253,39 @@ async function generateImage(): Promise<void> {
     const elapsed = ((performance.now() - started) / 1000).toFixed(2);
     const displaySize = params.size || "模型最优画幅";
     const items: GeneratedImageItem[] = [];
-    for (let idx = 0; idx < (parsed.data || []).length; idx += 1) {
-      const entry = (parsed.data || [])[idx];
-      let src = "";
-      let isBlob = false;
-      if (entry.b64_json) {
-        src = decodeBase64ToBlobUrl(entry.b64_json, "image/png", "image");
-        isBlob = true;
-      } else if (entry.url && isRasterData(entry.url)) {
-        src = decodeBase64ToBlobUrl(entry.url, "image/png", "image");
-        isBlob = true;
-      } else if (entry.url && isSafeHttpUrl(entry.url)) {
-        src = entry.url;
+    try {
+      for (let idx = 0; idx < (parsed.data || []).length; idx += 1) {
+        const entry = (parsed.data || [])[idx];
+        let src = "";
+        let isBlob = false;
+        if (entry.b64_json) {
+          src = decodeBase64ToBlobUrl(entry.b64_json, "image/png", "image");
+          isBlob = true;
+        } else if (entry.url && isRasterData(entry.url)) {
+          src = decodeBase64ToBlobUrl(entry.url, "image/png", "image");
+          isBlob = true;
+        } else if (entry.url && isSafeHttpUrl(entry.url)) {
+          src = entry.url;
+        }
+        if (src) {
+          items.push({
+            id: `img-${Date.now()}-${idx}`,
+            src,
+            isBlob,
+            prompt,
+            size: displaySize,
+            latencySec: elapsed,
+            simulated
+          });
+        }
       }
-      if (src) {
-        items.push({
-          id: `img-${Date.now()}-${idx}`,
-          src,
-          isBlob,
-          prompt,
-          size: displaySize,
-          latencySec: elapsed,
-          simulated
-        });
-      }
+    } catch (decodeErr) {
+      // 多图批次解码中途抛错时释放已创建的前序对象链接，防止内存泄漏
+      for (const it of items) revokeItem(it);
+      throw decodeErr;
     }
 
-    if (isUnmounted) {
+    if (isUnmounted || controller.signal.aborted) {
       for (const it of items) revokeItem(it);
       return;
     }

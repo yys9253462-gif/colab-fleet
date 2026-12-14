@@ -1,11 +1,25 @@
-"""内置语音转写服务端。分块限额读取上传录音，解码后用真实采样数计算音频时长，并仅绑定本机回环。"""
+"""内置语音转写服务端。有界并发闸门、分块流式写入受限私有临时文件、单缓冲零拷贝解码并仅绑定本机回环。"""
+import asyncio
 import os
 import subprocess
 import sys
+import tempfile
+import time
+from pathlib import Path
 
 # 默认单次上传音频体积上限（单位：MiB），与统一网关 32 MiB 限制对齐。
 DEFAULT_MAX_UPLOAD_MB = 32
+DEFAULT_MAX_CONCURRENT = 2
+MAX_DURATION_SECONDS = 7200
+SAMPLE_RATE = 16000
+MAX_PCM_BYTES = MAX_DURATION_SECONDS * SAMPLE_RATE * 4
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+ALLOWED_RESPONSE_FORMATS = ("json", "text", "srt", "vtt")
+
+
+def _default_http_exc():
+    from fastapi import HTTPException
+    return HTTPException
 
 
 def resolve_max_upload_bytes(env=None):
@@ -21,12 +35,72 @@ def resolve_max_upload_bytes(env=None):
     return mb * 1024 * 1024
 
 
+def resolve_max_concurrent(env=None):
+    """解析并发转写上限：读取 NEXUS_ASR_MAX_CONCURRENT，默认 2，钳位至 1..8 防并发解码内存耗尽。"""
+    src = os.environ if env is None else env
+    raw = (src.get("NEXUS_ASR_MAX_CONCURRENT") or "").strip()
+    try:
+        limit = int(raw) if raw else DEFAULT_MAX_CONCURRENT
+    except ValueError:
+        limit = DEFAULT_MAX_CONCURRENT
+    if limit <= 0:
+        return DEFAULT_MAX_CONCURRENT
+    return min(limit, 8)
+
+
+def validate_response_format(response_format, exc_cls=None):
+    """校验并归一化转写响应格式，仅放行 json / text / srt / vtt。"""
+    fmt = (response_format or "json").strip().lower()
+    if fmt not in ALLOWED_RESPONSE_FORMATS:
+        err_type = exc_cls or _default_http_exc()
+        raise err_type(422, f"不支持的 response_format（仅支持 {', '.join(ALLOWED_RESPONSE_FORMATS)}）")
+    return fmt
+
+
+def _format_limit_desc(max_bytes):
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)} MiB"
+    return f"{max_bytes} 字节"
+
+
+def resolve_private_temp_dir(env=None):
+    """返回当前用户私有 0700 临时目录，避免在公用 /tmp 中暴露上传音频或遭遇符号链接竞态。"""
+    src = os.environ if env is None else env
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    run_dir = (src.get("NEXUS_RUN_DIR") or "").strip()
+    if run_dir:
+        rn = run_dir.rstrip("/")
+        if not rn or rn == "/tmp":
+            raise RuntimeError("语音转写私有临时目录路径非法")
+        chain = [Path(run_dir), Path(run_dir) / "asr_tmp"]
+    else:
+        home = src.get("HOME") or ""
+        h_norm = home.rstrip("/")
+        if h_norm and h_norm != "/tmp" and not os.path.islink(home) and os.path.isdir(home):
+            hp = Path(h_norm)
+            chain = [hp / ".cache", hp / ".cache" / "colab-nexus", hp / ".cache" / "colab-nexus" / "run", hp / ".cache" / "colab-nexus" / "run" / "asr_tmp"]
+        else:
+            uid = my_uid if my_uid is not None else "user"
+            rbase = Path(tempfile.gettempdir()) / f"colab-nexus-run-{uid}" if os.name != "posix" else Path(f"/tmp/colab-nexus-run-{uid}")
+            chain = [rbase, rbase / "asr_tmp"]
+    for d in chain:
+        if d.is_symlink():
+            raise RuntimeError("语音转写私有临时目录存在非法符号链接")
+        if not d.exists():
+            d.mkdir(mode=0o700)
+        if d.is_symlink() or not d.is_dir() or (my_uid is not None and d.lstat().st_uid != my_uid):
+            raise RuntimeError("语音转写私有临时目录属主异常")
+    base = chain[-1]
+    if os.name == "posix":
+        os.chmod(base, 0o700)
+    return base
+
+
 def read_upload_limited(stream, max_bytes=None, chunk_size=UPLOAD_CHUNK_BYTES, exc_cls=None):
     """在全局推理锁外分块读取上传流并强制校验体积上限，超限立即返回 HTTP 413 防内存耗尽。"""
     if max_bytes is None:
         max_bytes = resolve_max_upload_bytes()
-    if exc_cls is None:
-        from fastapi import HTTPException as exc_cls
+    err_type = exc_cls or _default_http_exc()
     buf = bytearray()
     step = max(1, int(chunk_size or UPLOAD_CHUNK_BYTES))
     while True:
@@ -36,12 +110,41 @@ def read_upload_limited(stream, max_bytes=None, chunk_size=UPLOAD_CHUNK_BYTES, e
             break
         buf.extend(chunk)
         if len(buf) > max_bytes:
-            if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
-                limit_desc = f"{max_bytes // (1024 * 1024)} MiB"
-            else:
-                limit_desc = f"{max_bytes} 字节"
-            raise exc_cls(413, f"上传音频体积超过上限（最大 {limit_desc}），请压缩或分段后重试")
+            raise err_type(413, f"上传音频体积超过上限（最大 {_format_limit_desc(max_bytes)}），请压缩或分段后重试")
     return bytes(buf)
+
+
+def spool_upload_limited(stream, max_bytes=None, chunk_size=UPLOAD_CHUNK_BYTES, exc_cls=None, temp_dir=None):
+    """分块流式写入受限私有临时文件并强控上限，超限立刻删盘并返 HTTP 413（避免内存驻留且支持 m4a/mp4 寻址）。"""
+    if max_bytes is None:
+        max_bytes = resolve_max_upload_bytes()
+    err_type = exc_cls or _default_http_exc()
+    tdir = Path(temp_dir) if temp_dir is not None else resolve_private_temp_dir()
+    step = max(1, int(chunk_size or UPLOAD_CHUNK_BYTES))
+    written = 0
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=str(tdir), prefix="asr_", suffix=".bin", delete=False) as tf:
+            tmp_path = tf.name
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            while True:
+                remaining = max_bytes - written
+                chunk = stream.read(min(step, remaining + 1))
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise err_type(413, f"上传音频体积超过上限（最大 {_format_limit_desc(max_bytes)}），请压缩或分段后重试")
+                tf.write(chunk)
+        return tmp_path
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def resolve_sensevoice_hub(env=None):
@@ -124,66 +227,177 @@ def subtitle(text, duration, chunks, vtt):
     return "\n".join(lines) + "\n"
 
 
-def decode(raw):
+def decode_file(audio_path, exc_cls=None, max_pcm_bytes=MAX_PCM_BYTES, timeout_s=180):
+    """通过本地私有临时文件调用 ffmpeg 解码（兼容尾置 moov 的 m4a/mp4），流式写入单缓冲 bytearray 零拷贝防内存翻倍。"""
     import numpy as np
-    from fastapi import HTTPException
+    err_type = exc_cls or _default_http_exc()
+    cmd = [
+        "ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file",
+        "-i", str(audio_path), "-t", str(MAX_DURATION_SECONDS + 1),
+        "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1",
+    ]
     try:
-        audio = subprocess.run(
-            ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "pipe",
-             "-i", "pipe:0", "-t", "7201", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
-            input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=180, check=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
-        raise HTTPException(503, "转写节点缺少 FFmpeg，请安装后重试")
-    except (subprocess.SubprocessError, ValueError):
-        raise HTTPException(422, "无法解码录音，请检查格式或时长")
-    arr = np.frombuffer(audio.stdout, dtype="<f4")
-    if not arr.size or arr.size > 7200 * 16000:
-        raise HTTPException(422, "需要有效录音，单次最长 2 小时")
-    return arr.copy()
+        raise err_type(503, "转写节点缺少 FFmpeg，请安装后重试")
+    except (subprocess.SubprocessError, OSError):
+        raise err_type(422, "无法解码录音，请检查格式或时长")
+
+    pcm = bytearray()
+    deadline = time.monotonic() + float(timeout_s)
+    try:
+        assert proc.stdout is not None
+        while True:
+            if time.monotonic() > deadline:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+            chunk = proc.stdout.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            pcm.extend(chunk)
+            if len(pcm) > max_pcm_bytes:
+                proc.kill()
+                proc.wait(timeout=5)
+                raise err_type(422, "需要有效录音，单次最长 2 小时")
+        rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+    except err_type:
+        raise
+    except (subprocess.SubprocessError, OSError, ValueError):
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        raise err_type(422, "无法解码录音，请检查格式或时长")
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+
+    if rc != 0:
+        raise err_type(422, "无法解码录音，请检查格式或时长")
+    rem = len(pcm) % 4
+    if rem:
+        del pcm[-rem:]
+    if not pcm or len(pcm) > max_pcm_bytes:
+        raise err_type(422, "需要有效录音，单次最长 2 小时")
+    # bytearray 本身为可写缓冲区，np.frombuffer 零拷贝直出可写 float32 数组，彻底消除原 arr.copy() 的双倍峰值内存。
+    return np.frombuffer(pcm, dtype="<f4")
+
+
+def decode(src, exc_cls=None):
+    """解码音频文件路径或字节流：字节流先落私有临时文件再交 ffmpeg 寻址解码并立即清理。"""
+    if isinstance(src, (str, os.PathLike)):
+        return decode_file(src, exc_cls=exc_cls)
+    tdir = resolve_private_temp_dir()
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=str(tdir), prefix="asr_raw_", suffix=".bin", delete=False) as tf:
+            tmp_path = tf.name
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            tf.write(src)
+        return decode_file(tmp_path, exc_cls=exc_cls)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def transcribe_upload(stream, response_format, mid, whisper, engine, postprocess, guard, max_upload_bytes,
-                      decode_fn=decode, exc_cls=None):
-    """先在全局推理锁外分块限额读取并解码录音，再持锁执行模型转写。"""
-    raw = read_upload_limited(stream, max_bytes=max_upload_bytes, exc_cls=exc_cls)
-    data = decode_fn(raw)
-    timed = response_format in ("srt", "vtt")
-    with guard:
-        if whisper:
-            result = engine({"array": data, "sampling_rate": 16000}, return_timestamps=timed or len(data) > 480000)
-            text = (result.get("text") or "").strip()
-            chunks = result.get("chunks")
+                      decode_fn=decode, exc_cls=None, concurrency_gate=None, temp_dir=None):
+    """先经有界并发闸门并在锁外流式落盘解码录音，再持锁执行模型转写。"""
+    err_type = exc_cls or _default_http_exc()
+    fmt = validate_response_format(response_format, exc_cls=err_type)
+    gate_acquired = False
+    if concurrency_gate is not None:
+        gate_acquired = bool(concurrency_gate.acquire(blocking=False))
+        if not gate_acquired:
+            raise err_type(429, "语音转写服务繁忙（并发队列已满），请稍后重试")
+    try:
+        if decode_fn is decode:
+            tmp_path = spool_upload_limited(stream, max_bytes=max_upload_bytes, exc_cls=err_type, temp_dir=temp_dir)
+            try:
+                data = decode_file(tmp_path, exc_cls=err_type)
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
         else:
-            output = engine.generate(input=data, cache={}, language="auto", use_itn=True)
-            text = postprocess(output[0].get("text", "")) if output else ""
-            chunks = None
-    return text, len(data) / 16000, chunks
+            raw = read_upload_limited(stream, max_bytes=max_upload_bytes, exc_cls=err_type)
+            data = decode_fn(raw)
+        timed = fmt in ("srt", "vtt")
+        with guard:
+            if whisper:
+                result = engine({"array": data, "sampling_rate": SAMPLE_RATE}, return_timestamps=timed or len(data) > 480000)
+                text = (result.get("text") or "").strip()
+                chunks = result.get("chunks")
+            else:
+                output = engine.generate(input=data, cache={}, language="auto", use_itn=True)
+                text = postprocess(output[0].get("text", "")) if output else ""
+                chunks = None
+        return text, len(data) / SAMPLE_RATE, chunks
+    finally:
+        if gate_acquired:
+            concurrency_gate.release()
 
 
 def serve():
     import torch
     import uvicorn
-    from fastapi import FastAPI, File, Form, UploadFile
+    from fastapi import FastAPI, File, Form, HTTPException, UploadFile
     from fastapi.responses import PlainTextResponse
     from threading import Lock
     mid = os.environ["MODEL_ID"]
     whisper = os.environ["NEXUS_ASR"] == "whisper"
     max_upload_bytes = resolve_max_upload_bytes()
+    max_concurrent = resolve_max_concurrent()
     cuda = torch.cuda.is_available()
     engine, postprocess = load_asr_engine(mid, whisper, cuda)
     app = FastAPI()
     guard = Lock()
+    sem = asyncio.Semaphore(max_concurrent)
+
+    if hasattr(app, "middleware"):
+        from fastapi.responses import JSONResponse
+
+        @app.middleware("http")
+        async def limit_body_size(request, call_next):
+            raw_len = request.headers.get("content-length")
+            if raw_len:
+                try:
+                    if int(raw_len) > max_upload_bytes + 2 * 1024 * 1024:
+                        return JSONResponse(status_code=413, content={"detail": f"上传音频体积超过上限（最大 {_format_limit_desc(max_upload_bytes)}），请压缩或分段后重试"})
+                except ValueError:
+                    pass
+            return await call_next(request)
+
     app.get("/health")(lambda: {"status": "ok", "model": mid})
 
     @app.post("/v1/audio/transcriptions")
-    def asr(file: UploadFile = File(...), model: str = Form(mid), response_format: str = Form("json")):
-        text, duration, chunks = transcribe_upload(
-            file.file, response_format, mid, whisper, engine, postprocess, guard, max_upload_bytes)
-        if response_format in ("srt", "vtt"):
-            vtt = response_format == "vtt"
+    async def asr(file: UploadFile = File(...), model: str = Form(mid), response_format: str = Form("json")):
+        fmt = validate_response_format(response_format, exc_cls=HTTPException)
+        if sem.locked():
+            raise HTTPException(429, f"语音转写服务繁忙（最多同时处理 {max_concurrent} 路请求），请稍后重试")
+        await sem.acquire()
+        try:
+            text, duration, chunks = await asyncio.to_thread(
+                transcribe_upload,
+                file.file, fmt, mid, whisper, engine, postprocess, guard, max_upload_bytes,
+            )
+        finally:
+            sem.release()
+        if fmt in ("srt", "vtt"):
+            vtt = fmt == "vtt"
             return PlainTextResponse(subtitle(text, duration, chunks, vtt),
                                      media_type="text/vtt" if vtt else "application/x-subrip")
-        if response_format == "text":
+        if fmt == "text":
             return PlainTextResponse(text)
         return {"text": text, "model": mid}
 

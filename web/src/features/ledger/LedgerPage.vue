@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 算力账本与系统审计主页面（双口径切换、折线/峰值柱状图切换、账单导出、脱敏审计导出与历史清理）
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
@@ -139,6 +139,8 @@ const summaryQuery = useQuery({
     apiFetch<LedgerSummaryOut>(`/api/ledger/summary?mode=${mode.value}&days=${days.value}`)
 });
 
+// TanStack Query v5 在 enabled=false 期间 isLoading 为 false，必须叠加 !modeResolved 防止冷启空态→骨架屏→数据双闪烁
+const summaryPending = computed(() => !modeResolved.value || summaryQuery.isLoading.value);
 const summary = computed(() => summaryQuery.data.value);
 
 // 与顶栏及账号池保持 100% 同源口径：优先消费后端统一后的 total_cu_remaining / total_cu_balance
@@ -165,6 +167,7 @@ watch([mode, days], () => {
     return;
   }
   drillAccountId.value = "";
+  drillGpuType.value = "";
 });
 watch(filterableAccounts, items => {
   if (
@@ -206,12 +209,20 @@ function todayStamp(): string {
 }
 
 const hasLedgerFilters = computed(() => Boolean(drillAccountId.value) || drillGpuType.value !== "");
+let isUnmounted = false;
+let csvExportCtrl: AbortController | null = null;
+let auditExportCtrl: AbortController | null = null;
 
 async function exportLedgerCsv(): Promise<void> {
   if (exportingCsv.value) return;
   exportingCsv.value = true;
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 120000);
+  csvExportCtrl = controller;
+  let timedOut = false;
+  const timeout = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 120000);
   try {
     const qs = ledgerRecordParams(mode.value, days.value, drillAccountId.value, drillGpuType.value);
     const scope = [mode.value === "live" ? "真实云端" : "仿真演练", `近 ${days.value} 天`];
@@ -230,11 +241,13 @@ async function exportLedgerCsv(): Promise<void> {
       method: "GET",
       headers, signal: controller.signal
     });
+    if (isUnmounted || controller.signal.aborted) return;
     handleUnauthorizedResponse(res.status, token);
     if (!res.ok) {
       throw new Error(`导出失败（状态码 ${res.status}）`);
     }
     const text = await res.text();
+    if (isUnmounted || controller.signal.aborted) return;
     const bomText = text.startsWith("\ufeff") ? text : `\ufeff${text}`;
     const blob = new Blob([bomText], { type: "text/csv;charset=utf-8;" });
     triggerBlobDownload(blob, filename);
@@ -252,9 +265,12 @@ async function exportLedgerCsv(): Promise<void> {
       ui.notify("info", "中文算力账单已导出", `${scope.join(" · ")}。服务未提供行数统计，请核对下载记录。`);
     }
   } catch (err) {
-    ui.notify("error", "导出中文账单失败", controller.signal.aborted ? "导出超时，请缩短统计周期后重试" : err instanceof Error ? err.message : "");
+    if (isUnmounted) return;
+    if (controller.signal.aborted && !timedOut) return;
+    ui.notify("error", "导出中文账单失败", timedOut ? "导出超时，请缩短统计周期后重试" : err instanceof Error ? err.message : "");
   } finally {
     window.clearTimeout(timeout);
+    if (csvExportCtrl === controller) csvExportCtrl = null;
     exportingCsv.value = false;
   }
 }
@@ -266,8 +282,11 @@ async function exportSanitizedAudit(): Promise<void> {
   if (auditStatus.value) query.set("status", auditStatus.value);
   const stamp = todayStamp();
   exportingAudit.value = true;
+  const controller = new AbortController();
+  auditExportCtrl = controller;
   try {
-    const data = await apiFetch<AuditExportOut>(`/api/ledger/audit/export?${query}`);
+    const data = await apiFetch<AuditExportOut>(`/api/ledger/audit/export?${query}`, { signal: controller.signal });
+    if (isUnmounted || controller.signal.aborted) return;
     const payload = {
       exported_at: data.exported_at,
       window_days: data.window_days,
@@ -287,11 +306,21 @@ async function exportSanitizedAudit(): Promise<void> {
         : `共导出 ${payload.items.length} 条记录`
     );
   } catch (err) {
+    if (isUnmounted || controller.signal.aborted) return;
     ui.notify("error", "导出脱敏审计失败", err instanceof Error ? err.message : "");
   } finally {
+    if (auditExportCtrl === controller) auditExportCtrl = null;
     exportingAudit.value = false;
   }
 }
+
+onBeforeUnmount(() => {
+  isUnmounted = true;
+  csvExportCtrl?.abort();
+  csvExportCtrl = null;
+  auditExportCtrl?.abort();
+  auditExportCtrl = null;
+});
 
 const pruneMutation = useMutation({
   mutationFn: () =>
@@ -373,31 +402,31 @@ const pruneMutation = useMutation({
       ]"
     />
 
-    <section class="ledger-metrics" aria-label="账本摘要" :aria-busy="summaryQuery.isLoading.value">
+    <section class="ledger-metrics" aria-label="账本摘要" :aria-busy="summaryPending">
       <div class="metric-card nexus-card-hover balance">
         <BalanceOrbit class="ledger-orbit" />
         <span class="metric-label"><span><Coins aria-hidden="true" /></span>全池剩余计算单元</span>
-        <span v-if="summaryQuery.isLoading.value" class="nexus-skeleton h-8 w-28 max-w-full" />
+        <span v-if="summaryPending" class="nexus-skeleton h-8 w-28 max-w-full" />
         <span v-else class="metric-amount"><strong class="metric-value tabular-nums">{{ poolTotalRemaining.toFixed(1) }}</strong>计算单元</span>
-        <span class="metric-detail">{{ summaryQuery.isLoading.value ? "正在读取…" : runwaySubtitle }}</span>
+        <span class="metric-detail">{{ summaryPending ? "正在读取…" : runwaySubtitle }}</span>
       </div>
       <div class="metric-card nexus-card-hover today">
         <span class="metric-label"><span><Flame aria-hidden="true" /></span>今日已耗算力</span>
-        <span v-if="summaryQuery.isLoading.value" class="nexus-skeleton h-8 w-28 max-w-full" />
+        <span v-if="summaryPending" class="nexus-skeleton h-8 w-28 max-w-full" />
         <span v-else class="metric-amount"><strong class="metric-value tabular-nums">{{ formatLedgerAmount(summary?.today_consumed_cu ?? 0) }}</strong>计算单元</span>
         <span class="metric-detail">{{ mode === 'live' ? '真实云端实扣' : '仿真演练' }} · 按 UTC 统计</span>
       </div>
       <div class="metric-card nexus-card-hover window">
         <span class="metric-label"><span><Activity aria-hidden="true" /></span>近 {{ days }} 天窗口消耗</span>
-        <span v-if="summaryQuery.isLoading.value" class="nexus-skeleton h-8 w-28 max-w-full" />
+        <span v-if="summaryPending" class="nexus-skeleton h-8 w-28 max-w-full" />
         <span v-else class="metric-amount"><strong class="metric-value tabular-nums">{{ formatLedgerAmount(summary?.window_consumed_cu ?? 0) }}</strong>计算单元</span>
-        <span class="metric-detail">{{ summaryQuery.isLoading.value ? "正在读取…" : `日均 ${((summary?.window_consumed_cu ?? 0) / days).toFixed(2)} 计算单元/天` }}</span>
+        <span class="metric-detail">{{ summaryPending ? "正在读取…" : `日均 ${((summary?.window_consumed_cu ?? 0) / days).toFixed(2)} 计算单元/天` }}</span>
       </div>
       <div class="metric-card nexus-card-hover cumulative">
         <span class="metric-label"><span><BarChart3 aria-hidden="true" /></span>口径累计总消耗</span>
-        <span v-if="summaryQuery.isLoading.value" class="nexus-skeleton h-8 w-28 max-w-full" />
+        <span v-if="summaryPending" class="nexus-skeleton h-8 w-28 max-w-full" />
         <span v-else class="metric-amount"><strong class="metric-value tabular-nums">{{ (summary?.total_consumed_cu ?? 0).toFixed(2) }}</strong>计算单元</span>
-        <span class="metric-detail">{{ summaryQuery.isLoading.value ? "正在读取…" : `真实 ${formatCu(summary?.live_total_cu, 1)} · 仿真 ${formatCu(summary?.simulation_total_cu, 1)}` }}</span>
+        <span class="metric-detail">{{ summaryPending ? "正在读取…" : `真实 ${formatCu(summary?.live_total_cu, 1)} · 仿真 ${formatCu(summary?.simulation_total_cu, 1)}` }}</span>
       </div>
     </section>
 
@@ -437,7 +466,7 @@ const pruneMutation = useMutation({
             </button>
           </div>
         </div>
-        <div v-if="summaryQuery.isLoading.value && curveData.length === 0" class="space-y-1.5">
+        <div v-if="summaryPending && curveData.length === 0" class="space-y-1.5">
           <div class="flex h-5 items-center justify-between">
             <div class="nexus-skeleton h-3.5 w-44" />
             <div class="nexus-skeleton h-3.5 w-20" />
@@ -493,8 +522,11 @@ const pruneMutation = useMutation({
         </div>
 
         <div v-if="breakdownTab === 'gpu'" class="distribution">
+          <div v-if="summaryPending && byGpuList.length === 0" role="status" aria-label="正在读取显卡消耗分布" class="space-y-2.5 py-2">
+            <div v-for="i in 3" :key="i" class="nexus-skeleton h-10 w-full rounded-lg" />
+          </div>
           <EmptyState
-            v-if="byGpuList.length === 0"
+            v-else-if="byGpuList.length === 0"
             compact
             illustration="chart"
             title="暂无显卡档位消耗分布"
@@ -532,8 +564,11 @@ const pruneMutation = useMutation({
         </div>
 
         <div v-else class="distribution">
+          <div v-if="summaryPending && byAccountList.length === 0" role="status" aria-label="正在读取账号消耗分布" class="space-y-2.5 py-2">
+            <div v-for="i in 3" :key="i" class="nexus-skeleton h-10 w-full rounded-lg" />
+          </div>
           <EmptyState
-            v-if="byAccountList.length === 0"
+            v-else-if="byAccountList.length === 0"
             compact
             illustration="shield"
             title="暂无账号消耗分布"
@@ -613,6 +648,7 @@ const pruneMutation = useMutation({
         v-model:gpu-filter="drillGpuType"
         :mode="mode"
         :days="days"
+        :enabled="modeResolved"
         :accounts="filterableAccounts"
         :gpu-types="byGpuList"
         @go-racer="router.push('/racer')"

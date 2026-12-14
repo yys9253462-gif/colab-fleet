@@ -3,8 +3,10 @@ package racer
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,31 +25,51 @@ const (
 )
 
 type proxyTripEntry struct {
-	strikes int
-	until   time.Time
+	strikes      int
+	until        time.Time
+	trippedRound int
+	trippedGen   uint64
+}
+
+type slotCursorState struct {
+	index int
+	round int
 }
 
 // proxyCircuitBreaker 维护单次任务内各代理节点的真实冷却时间窗口与槽位轮换指针，
-// 防止全挂地区槽位每轮重置熔断并无限死磕首节点。
+// 防止全挂地区槽位每轮重置熔断并无限死磕首节点，同时对同轮/同代共享代理连带故障去重并阻止游标倒退。
 type proxyCircuitBreaker struct {
 	entries     map[string]proxyTripEntry
-	slotCursors map[string]int
+	slotCursors map[string]slotCursorState
 }
 
 func newProxyCircuitBreaker() *proxyCircuitBreaker {
 	return &proxyCircuitBreaker{
 		entries:     make(map[string]proxyTripEntry),
-		slotCursors: make(map[string]int),
+		slotCursors: make(map[string]slotCursorState),
 	}
 }
 
-// trip 记录代理节点故障、按指数退避设置冷却时间（30s → 60s → 120s → 180s），
-// 并在提供所属槽位时推进该槽位的候选轮换指针，避免正常未熔断场景错误轮换掉健康主代理。
-func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, now time.Time) time.Duration {
+// trip 记录代理节点故障、按指数退避设置冷却时间（30s → 60s → 120s → 180s），返回本次冷却时长及是否为新触发的熔断。
+// 1. 同轮、同代共享拨号器或在冷却窗口内的连带报错直接去重，避免多账号共享节点时单次故障瞬间叠加至 180 秒；
+// 2. slotCursors 仅允许当前或更新轮次且当前游标正指向该故障节点时前移，禁止晚到旧错倒退游标。
+func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round int, dialerGen uint64, now time.Time) (time.Duration, bool) {
 	if b == nil || strings.TrimSpace(nodeID) == "" {
-		return 0
+		return 0, false
 	}
-	entry := b.entries[nodeID]
+	entry, exists := b.entries[nodeID]
+	if exists {
+		stillCooling := now.Before(entry.until)
+		sameRound := round > 0 && entry.trippedRound == round
+		sameGen := dialerGen > 0 && entry.trippedGen == dialerGen
+		if stillCooling || sameRound || sameGen {
+			remain := time.Duration(0)
+			if stillCooling {
+				remain = entry.until.Sub(now)
+			}
+			return remain, false
+		}
+	}
 	entry.strikes++
 	cooldown := proxyTripBaseCooldown
 	for i := 1; i < entry.strikes && cooldown < proxyTripMaxCooldown; i++ {
@@ -57,16 +79,32 @@ func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, now time
 		cooldown = proxyTripMaxCooldown
 	}
 	entry.until = now.Add(cooldown)
+	entry.trippedRound = round
+	entry.trippedGen = dialerGen
 	b.entries[nodeID] = entry
+
 	if slot != nil && !slot.IsDirect && len(slot.Candidates) > 1 {
+		n := len(slot.Candidates)
 		for idx, c := range slot.Candidates {
-			if c.NodeID == nodeID {
-				b.slotCursors[slot.RegionCode] = (idx + 1) % len(slot.Candidates)
-				break
+			if c.NodeID != nodeID {
+				continue
 			}
+			cur := b.slotCursors[slot.RegionCode]
+			// 仅当轮次不早于游标记录轮次，且游标正指向当前故障节点时，才单调前移至下一候选。
+			if (round == 0 || round >= cur.round) && cur.index%n == idx {
+				nextRound := cur.round
+				if round > nextRound {
+					nextRound = round
+				}
+				b.slotCursors[slot.RegionCode] = slotCursorState{
+					index: (idx + 1) % n,
+					round: nextRound,
+				}
+			}
+			break
 		}
 	}
-	return cooldown
+	return cooldown, true
 }
 
 // isTripped 判断指定代理节点在 now 时刻是否仍处于熔断冷却期内。
@@ -96,7 +134,7 @@ func (b *proxyCircuitBreaker) pickCandidate(slot RegionExitSlot, used map[string
 	}
 	start := 0
 	if b != nil && !slot.IsDirect {
-		start = b.slotCursors[slot.RegionCode] % n
+		start = b.slotCursors[slot.RegionCode].index % n
 	}
 	for offset := 0; offset < n; offset++ {
 		idx := (start + offset) % n
@@ -336,6 +374,54 @@ func (s *Service) resolveRegionSlots(ctx context.Context, enabled bool, regionCo
 				c = *cand
 				if c.Dial == nil {
 					c.Dial = dial
+				}
+			}
+			// 回退路径统一包装为按需 OpenDialer：首次领用预建句柄，熔断驱逐后冷却恢复时重新向 regionProvider 拉取全新拨号器。
+			if !c.IsDirect && c.OpenDialer == nil && c.Dial != nil {
+				regionCode := code
+				provider := s.regionProvider
+				var initMu sync.Mutex
+				initDial := c.Dial
+				initClose := c.Close
+				c.Dial = nil
+				c.OpenDialer = func(openCtx context.Context) (DialFunc, func() error, error) {
+					initMu.Lock()
+					if initDial != nil {
+						d, cl := initDial, initClose
+						initDial, initClose = nil, nil
+						initMu.Unlock()
+						return d, cl, nil
+					}
+					initMu.Unlock()
+					freshDial, freshCand, freshErr := provider.PickRegionDialer(openCtx, regionCode)
+					if freshErr != nil {
+						return nil, nil, freshErr
+					}
+					if freshCand != nil {
+						if freshDial == nil {
+							freshDial = freshCand.Dial
+						}
+						if freshDial == nil && freshCand.OpenDialer != nil {
+							return freshCand.OpenDialer(openCtx)
+						}
+						if freshDial != nil {
+							return freshDial, freshCand.Close, nil
+						}
+					}
+					if freshDial == nil {
+						return nil, nil, errors.New("区域代理提供方未返回可用拨号器")
+					}
+					return freshDial, nil, nil
+				}
+				c.Close = func() error {
+					initMu.Lock()
+					cl := initClose
+					initDial, initClose = nil, nil
+					initMu.Unlock()
+					if cl != nil {
+						return cl()
+					}
+					return nil
 				}
 			}
 			slots = append(slots, RegionExitSlot{

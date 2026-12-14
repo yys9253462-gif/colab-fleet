@@ -164,6 +164,39 @@ func (s *Service) startOAuthPKCE(ctx context.Context, input PKCEStartInputBody, 
 		sessionID = "pkce-" + uuid.NewString()
 	}
 
+	// 先在事务外构造授权链接（含 oauthFactory 与 BuildAuthURL），失败时不写库避免产生孤儿会话与环境记录。
+	var authURL, instructions string
+	if mode == core.ModeSimulation {
+		q := url.Values{}
+		clientID := oauthCfg.ClientID
+		if clientID == "" {
+			clientID = "SIMULATION-PKCE-CLIENT"
+		}
+		q.Set("client_id", clientID)
+		q.Set("redirect_uri", oauthCfg.RedirectURI)
+		q.Set("response_type", "code")
+		q.Set("scope", oauthCfg.Scopes)
+		q.Set("state", state)
+		q.Set("code_challenge", pkcePair.CodeChallenge)
+		q.Set("code_challenge_method", "S256")
+		q.Set("nexus_mode", "simulation")
+		if cleanEmail != "" {
+			q.Set("login_hint", cleanEmail)
+		}
+		authURL = "https://oauth-sim.colab-nexus.invalid/authorize?" + q.Encode()
+		instructions = "【离线演练模式】第 1 步已生成 PKCE 会话；第 2 步可提交任意测试授权码或完整回调链接完成演练换证。"
+	} else {
+		oauthClient, clientErr := s.oauthFactory(oauthCfg, cleanProxy)
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		authURL, err = oauthClient.BuildAuthURL(state, pkcePair.CodeChallenge, cleanEmail)
+		if err != nil {
+			return nil, err
+		}
+		instructions = "点「新窗口打开」，在 Google 登录目标账号并确认授权。跳回本站后，复制地址栏的完整链接，再切回当前标签粘贴提交。授权会话有效期为 15 分钟。"
+	}
+
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -207,38 +240,6 @@ func (s *Service) startOAuthPKCE(ctx context.Context, input PKCEStartInputBody, 
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	var authURL, instructions string
-	if mode == core.ModeSimulation {
-		q := url.Values{}
-		clientID := oauthCfg.ClientID
-		if clientID == "" {
-			clientID = "SIMULATION-PKCE-CLIENT"
-		}
-		q.Set("client_id", clientID)
-		q.Set("redirect_uri", oauthCfg.RedirectURI)
-		q.Set("response_type", "code")
-		q.Set("scope", oauthCfg.Scopes)
-		q.Set("state", state)
-		q.Set("code_challenge", pkcePair.CodeChallenge)
-		q.Set("code_challenge_method", "S256")
-		q.Set("nexus_mode", "simulation")
-		if cleanEmail != "" {
-			q.Set("login_hint", cleanEmail)
-		}
-		authURL = "https://oauth-sim.colab-nexus.invalid/authorize?" + q.Encode()
-		instructions = "【离线演练模式】第 1 步已生成 PKCE 会话；第 2 步可提交任意测试授权码或完整回调链接完成演练换证。"
-	} else {
-		oauthClient, clientErr := s.oauthFactory(oauthCfg, cleanProxy)
-		if clientErr != nil {
-			return nil, clientErr
-		}
-		authURL, err = oauthClient.BuildAuthURL(state, pkcePair.CodeChallenge, cleanEmail)
-		if err != nil {
-			return nil, err
-		}
-		instructions = "点「新窗口打开」，在 Google 登录目标账号并确认授权。跳回本站后，复制地址栏的完整链接，再切回当前标签粘贴提交。授权会话有效期为 15 分钟。"
 	}
 
 	s.writeAuditLog(ctx, actor, "account.oauth_pkce_start", sessionID, "ok", fmt.Sprintf("启动账号「%s」PKCE 开放授权（模式：%s）", alias, mode), nil)
@@ -329,18 +330,23 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 		proxyPlain = strings.TrimSpace(proxyPlain)
 	}
 	// 换证与用户信息查询的有效出口代理：优先使用会话独立代理；定向重授权时沿用目标账号代理；
-	// 均为空时统一回退面板加密存储的系统默认出口代理，但绝不把系统默认代理写死为新账号独立代理。
+	// 均为空时统一回退面板加密存储的系统默认出口代理（解密或校验失败严阻直连谷歌），且绝不写死为新账号独立代理。
 	exchangeProxy := proxyPlain
-	if exchangeProxy == "" && meta.ReauthorizeAccountID != "" {
-		targetProxy, proxyErr := s.accountEgressProxy(ctx, meta.ReauthorizeAccountID)
-		if proxyErr == nil {
-			exchangeProxy = targetProxy
-		} else if !errors.Is(proxyErr, sql.ErrNoRows) {
-			return nil, proxyErr
+	if mode != core.ModeSimulation {
+		if exchangeProxy == "" && meta.ReauthorizeAccountID != "" {
+			targetProxy, proxyErr := s.accountEgressProxy(ctx, meta.ReauthorizeAccountID)
+			if proxyErr == nil {
+				exchangeProxy = targetProxy
+			} else if !errors.Is(proxyErr, sql.ErrNoRows) {
+				return nil, proxyErr
+			}
 		}
-	}
-	if exchangeProxy == "" {
-		exchangeProxy = s.resolveSystemDefaultProxy(ctx)
+		if exchangeProxy == "" {
+			exchangeProxy, err = s.resolveSystemDefaultProxy(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	resolvedEmail := strings.TrimSpace(meta.Email)
@@ -412,12 +418,13 @@ func (s *Service) exchangeOAuthPKCE(ctx context.Context, input PKCEExchangeInput
 		if subject == "" {
 			return nil, fmt.Errorf("%w：Google 未返回稳定的用户身份标识，请重新发起授权", ErrInvalidInput)
 		}
+		// 不将站点动态管理的 client_secret 静态冻结在单账号密文中：刷新令牌时按 client_id 动态取站点最新客户端密钥，
+		// 避免管理员在 Google Cloud 轮换客户端密钥并更新面板配置后存量账号集体失效。
 		credentials = map[string]any{
 			"type":          "google_oauth_pkce",
 			"mode":          "live",
 			"colab_api":     "public_v1beta",
 			"client_id":     oauthCfg.ClientID,
-			"client_secret": oauthCfg.ClientSecret,
 			"access_token":  tok.AccessToken,
 			"refresh_token": tok.RefreshToken,
 			"token_type":    tok.TokenType,
@@ -506,6 +513,28 @@ func (s *Service) ensureValidAccessToken(ctx context.Context, accountID, credsEn
 	return token, err
 }
 
+// lockTokenRefresh 串行化同一账号的 OAuth 临期刷新，避免并发协程重复打爆谷歌令牌端点或在刷新令牌轮换时竞争。
+func (s *Service) lockTokenRefresh(ctx context.Context, accountID string) (func(), error) {
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		active, loaded := s.tokenRefreshes.LoadOrStore(accountID, done)
+		if !loaded {
+			return func() {
+				s.tokenRefreshes.Delete(accountID)
+				close(done)
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-active.(chan struct{}):
+		}
+	}
+}
+
 func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, credsEnc, proxyPlain string) (string, bool, error) {
 	creds, merged, err := s.decodeAccountCredentials(ctx, credsEnc)
 	if err != nil {
@@ -528,20 +557,68 @@ func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, creds
 		return "", false, fmt.Errorf("%w：账号缺少有效访问令牌与刷新令牌，请重新授权", colab.ErrAuth)
 	}
 
+	// 单账号单飞互斥：等待方拿锁后优先重读数据库最新密文，若已被前序协程刷新成功则直接复用。
+	unlockRefresh, err := s.lockTokenRefresh(ctx, accountID)
+	if err != nil {
+		return "", false, err
+	}
+	defer unlockRefresh()
+
+	if s.store != nil && s.store.SQL != nil {
+		var latestEnc string
+		if qErr := s.store.SQL.QueryRowContext(ctx, `SELECT credentials_encrypted FROM accounts WHERE id=?`, accountID).Scan(&latestEnc); qErr == nil && latestEnc != "" && latestEnc != credsEnc {
+			latestCreds, latestMerged, decErr := s.decodeAccountCredentials(ctx, latestEnc)
+			if decErr == nil {
+				credsEnc = latestEnc
+				creds = latestCreds
+				merged = latestMerged
+				public = merged["colab_api"] == "public_v1beta"
+				tok = creds.EffectiveAccessToken()
+				now = s.now()
+				exp, hasExpiry = creds.EffectiveExpiresAt()
+				if tok != "" && (!hasExpiry || exp.After(now.Add(2*time.Minute))) {
+					return tok, public, nil
+				}
+				refreshTok = strings.TrimSpace(creds.RefreshToken)
+				if refreshTok == "" {
+					if tok != "" && exp.After(now) {
+						return tok, public, nil
+					}
+					return "", false, fmt.Errorf("%w：账号缺少有效访问令牌与刷新令牌，请重新授权", colab.ErrAuth)
+				}
+			}
+		}
+	}
+
 	oauthCfg := s.resolveOAuthConfig(ctx)
 	oauthClient, err := s.oauthFactory(oauthCfg, proxyPlain)
 	if err != nil {
 		return "", false, err
 	}
-	refreshed, err := oauthClient.RefreshToken(ctx, refreshTok, creds.TokenURI, creds.ClientID, creds.ClientSecret)
+	effectiveClientID := strings.TrimSpace(creds.ClientID)
+	effectiveClientSecret := strings.TrimSpace(creds.ClientSecret)
+	matchedSiteClient := false
+	if cfgID := strings.TrimSpace(oauthCfg.ClientID); cfgID != "" && (effectiveClientID == "" || effectiveClientID == cfgID) {
+		effectiveClientID = cfgID
+		matchedSiteClient = true
+		if cfgSecret := strings.TrimSpace(oauthCfg.ClientSecret); cfgSecret != "" {
+			effectiveClientSecret = cfgSecret
+		}
+	}
+	refreshed, err := oauthClient.RefreshToken(ctx, refreshTok, creds.TokenURI, effectiveClientID, effectiveClientSecret)
 	if err != nil {
 		return "", false, err
 	}
 
+	now = s.now()
 	merged["access_token"] = refreshed.AccessToken
 	merged["token"] = refreshed.AccessToken
 	if refreshed.RefreshToken != "" {
 		merged["refresh_token"] = refreshed.RefreshToken
+	}
+	if matchedSiteClient {
+		// 解除旧静态客户端密钥冻结，后续刷新始终跟随站点当前有效客户端密钥。
+		delete(merged, "client_secret")
 	}
 	merged["expires_at"] = formatISOUTC(refreshed.ExpiresAt)
 	merged["refreshed_at"] = formatISOUTC(now)
@@ -607,11 +684,21 @@ func (s *Service) EnsureAccountAccess(ctx context.Context, accountID string) (ac
 			// 专属代理解密失败时不能静默直连谷歌，否则会暴露服务器真实出口并触发账号风控。
 			return "", "", false, fmt.Errorf("账号 %s 专属出口代理解密失败，已拒绝直连谷歌: %w", accountID, decErr)
 		}
-		proxyPlain = strings.TrimSpace(decProxy)
+		if clean := strings.TrimSpace(decProxy); clean != "" {
+			validated, valErr := validateProxyURL(clean)
+			if valErr != nil {
+				return "", "", false, fmt.Errorf("账号 %s 专属出口代理未通过安全校验，已拒绝直连谷歌: %w", accountID, valErr)
+			}
+			proxyPlain = validated
+		}
 	}
 	if proxyPlain == "" {
-		// 与同步、运行时调用保持同一出口：账号未配专属代理时，令牌刷新也走系统默认代理。
-		proxyPlain = s.resolveSystemDefaultProxy(ctx)
+		// 与同步、运行时调用保持同一出口：账号未配专属代理时，令牌刷新也走系统默认代理；解析或解密失败严阻直连。
+		var sysErr error
+		proxyPlain, sysErr = s.resolveSystemDefaultProxy(ctx)
+		if sysErr != nil {
+			return "", "", false, sysErr
+		}
 	}
 	accessToken, publicV1Beta, err = s.resolveValidAccountGrant(ctx, accountID, credsEnc, proxyPlain)
 	return accessToken, proxyPlain, publicV1Beta, err

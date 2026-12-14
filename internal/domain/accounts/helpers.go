@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
@@ -162,10 +165,50 @@ func normalizeStatus(raw string) (string, error) {
 	return clean, nil
 }
 
-// validateProxyURL 校验并规范化独立出口代理地址，严防控制字符与非法协议注入。
+var (
+	blockedProxyIPPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("100.100.100.200/32"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("255.255.255.255/32"),
+		netip.MustParsePrefix("fd00:ec2::254/128"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("ff00::/8"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("2001::/32"),
+	}
+	ipv4CompatPrefix = netip.MustParsePrefix("::/96")
+
+	// lookupProxyHostIPs 可在单元测试中替换为确定性替身，默认执行短超时解析预检拦截指向云元数据或未授权回环的域名。
+	lookupProxyHostIPs = defaultLookupProxyHostIPs
+)
+
+func defaultLookupProxyHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if isReservedTestDomain(host) {
+		return nil, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	return net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
+}
+
+func isReservedTestDomain(host string) bool {
+	return host == "invalid" || strings.HasSuffix(host, ".invalid") ||
+		host == "test" || strings.HasSuffix(host, ".test") ||
+		host == "example" || strings.HasSuffix(host, ".example") ||
+		host == "example.com" || strings.HasSuffix(host, ".example.com") ||
+		host == "example.org" || strings.HasSuffix(host, ".example.org") ||
+		host == "example.net" || strings.HasSuffix(host, ".example.net")
+}
+
+// validateProxyURL 校验并规范化独立出口代理地址，严防控制字符、非法协议、隐式云元数据主机与未授权回环注入。
 func validateProxyURL(raw string) (string, error) {
 	for _, r := range raw {
-		if r < 32 || r == 127 {
+		if unicode.IsControl(r) {
 			return "", fmt.Errorf("%w：代理地址包含非法控制字符或换行符", ErrInvalidInput)
 		}
 	}
@@ -176,45 +219,136 @@ func validateProxyURL(raw string) (string, error) {
 	if len(clean) > 512 {
 		return "", fmt.Errorf("%w：代理地址长度不能超过 512 个字符", ErrInvalidInput)
 	}
-	if strings.ContainsAny(clean, " \t") {
+	if strings.IndexFunc(clean, unicode.IsSpace) >= 0 {
 		return "", fmt.Errorf("%w：代理地址不允许包含空白字符", ErrInvalidInput)
 	}
 	parsed, err := url.Parse(clean)
-	if err != nil {
+	if err != nil || parsed.Host == "" || parsed.Opaque != "" {
 		return "", fmt.Errorf("%w：代理地址格式无效", ErrInvalidInput)
 	}
 	if !validProxies[strings.ToLower(parsed.Scheme)] {
 		return "", fmt.Errorf("%w：代理协议仅支持 http、https、socks5 或 socks5h", ErrInvalidInput)
 	}
-	host := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(parsed.Hostname()), "[]")), ".")
-	if host == "" {
+	if parsed.RawQuery != "" || parsed.Fragment != "" || (parsed.Path != "" && parsed.Path != "/") {
+		return "", fmt.Errorf("%w：代理地址不允许包含路径、查询参数或锚点片段", ErrInvalidInput)
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return "", fmt.Errorf("%w：代理端口不能为空", ErrInvalidInput)
+	}
+	rawHost := strings.TrimSpace(parsed.Hostname())
+	if strings.Contains(rawHost, "%") {
+		return "", fmt.Errorf("%w：代理主机名不允许包含区域标识（%%）", ErrInvalidInput)
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.Trim(rawHost, "[]")), ".")
+	if host == "" || len(host) > 255 {
 		return "", fmt.Errorf("%w：代理地址缺少有效主机名", ErrInvalidInput)
 	}
 	if isCloudMetadataProxyHost(host) {
-		return "", fmt.Errorf("%w：安全策略禁止将云厂商元数据地址配置为出口代理", ErrInvalidInput)
+		return "", fmt.Errorf("%w：安全策略禁止将云厂商元数据、链路本地或未指定地址配置为出口代理", ErrInvalidInput)
 	}
+	var portNum int
+	hasPort := false
 	if portStr := parsed.Port(); portStr != "" {
 		p, err := strconv.Atoi(portStr)
 		if err != nil || p < 1 || p > 65535 {
 			return "", fmt.Errorf("%w：代理端口必须在 1 至 65535 之间", ErrInvalidInput)
 		}
+		portNum = p
+		hasPort = true
+	}
+	if isExplicitStdLoopbackHost(host) {
+		if !hasPort || portNum < 1024 {
+			return "", fmt.Errorf("%w：本机回环代理必须显式指定 1024 至 65535 的非特权代理端口", ErrInvalidInput)
+		}
+		return clean, nil
+	}
+	if isDisallowedLoopbackHost(host) {
+		return "", fmt.Errorf("%w：安全策略禁止使用混淆或非标准回环地址作为出口代理", ErrInvalidInput)
+	}
+	if _, isIP := proxycore.ParseObfuscatedIP(host); !isIP {
+		// 对普通域名执行非阻塞短超时解析预检：若当前解析结果命中云元数据、链路本地、未指定或回环地址，直接拦截。
+		if addrs, err := lookupProxyHostIPs(context.Background(), host); err == nil {
+			for _, addr := range addrs {
+				a := addr.Unmap()
+				if isBlockedProxyIP(a) || a.IsLoopback() {
+					return "", fmt.Errorf("%w：安全策略禁止将解析至云元数据、链路本地或本机回环的域名配置为出口代理", ErrInvalidInput)
+				}
+			}
+		}
 	}
 	return clean, nil
 }
 
-// isCloudMetadataProxyHost 识别常见云厂商元数据主机名与链路本地/阿里云元数据 IP（含混淆数值写法）。
-func isCloudMetadataProxyHost(host string) bool {
-	switch host {
-	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
-		"metadata.azure.internal", "metadata.tencentyun.com",
-		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254":
+func isExplicitStdLoopbackHost(host string) bool {
+	return host == "127.0.0.1" || host == "::1" || host == "localhost"
+}
+
+func isDisallowedLoopbackHost(host string) bool {
+	if host == "ip6-localhost" || host == "ip6-loopback" || host == "localhost.localdomain" ||
+		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".localdomain") {
 		return true
 	}
 	if addr, ok := proxycore.ParseObfuscatedIP(host); ok {
 		a := addr.Unmap()
-		if a.IsLinkLocalUnicast() || a.String() == "100.100.100.200" || strings.EqualFold(a.String(), "fd00:ec2::254") {
+		if a.IsLoopback() {
+			// 仅放行显式标准写法 127.0.0.1 / ::1（由上层校验非特权端口），阻断 127.0.0.2、127.1、0x7f000001、::ffff:127.0.0.1 等。
+			return !isExplicitStdLoopbackHost(host)
+		}
+	}
+	return false
+}
+
+func isBlockedProxyIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	a := addr.Unmap()
+	if a.IsLoopback() {
+		return false
+	}
+	if a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if ipv4CompatPrefix.Contains(a) {
+		return true
+	}
+	for _, pfx := range blockedProxyIPPrefixes {
+		if pfx.Contains(a) {
 			return true
 		}
+	}
+	return false
+}
+
+// isCloudMetadataProxyHost 识别常见云厂商元数据主机名（含隐式子域、通配解析）与链路本地/未指定/隧道嵌入地址（含混淆数值写法）。
+func isCloudMetadataProxyHost(host string) bool {
+	switch host {
+	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
+		"instance-data.ec2.internal", "metadata.azure.internal", "metadata.tencentyun.com",
+		"metadata.nic.internal", "metadata.packet.net",
+		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254":
+		return true
+	}
+	for _, suf := range []string{
+		".metadata", ".metadata.google.internal", ".metadata.goog",
+		".instance-data", ".instance-data.ec2.internal",
+		".metadata.azure.internal", ".metadata.tencentyun.com",
+	} {
+		if strings.HasSuffix(host, suf) {
+			return true
+		}
+	}
+	for _, marker := range []string{
+		"169.254.169.254", "169-254-169-254",
+		"169.254.170.2", "169-254-170-2",
+		"100.100.100.200", "100-100-100-200",
+	} {
+		if strings.Contains(host, marker) {
+			return true
+		}
+	}
+	if addr, ok := proxycore.ParseObfuscatedIP(host); ok {
+		return isBlockedProxyIP(addr)
 	}
 	return false
 }

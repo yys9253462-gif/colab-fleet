@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 // finishArchiveRetryBase 归档最终写库失败时的指数退避基准间隔（单测可缩窄）。
@@ -49,6 +48,9 @@ func (s *Service) save(ctx context.Context, j Job) {
 	if j.VoiceID == "" {
 		j.VoiceID = "voice-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
 		if err := s.updateSaving(ctx, j.ID, "voice_id = ?", j.VoiceID); err != nil {
+			if errors.Is(err, ErrConflict) {
+				return
+			}
 			s.failUnlessShuttingDown(ctx, j.ID, "保存训练音色编号失败："+err.Error())
 			return
 		}
@@ -119,6 +121,9 @@ func (s *Service) save(ctx context.Context, j Job) {
 			drivePath = strings.TrimSpace(path)
 			// 云盘复制先于服务器下载完成。及时记录回执，后续下载中断也能找到已保存的副本。
 			if err := s.updateSaving(ctx, j.ID, "drive_path = ?, lora_bytes = ?, sample_available = ?", drivePath, loraBytes, false); err != nil {
+				if errors.Is(err, ErrConflict) {
+					return
+				}
 				s.failUnlessShuttingDown(ctx, j.ID, "记录云盘保存位置失败："+err.Error()+"，请到云盘核对："+drivePath)
 				return
 			}
@@ -136,16 +141,37 @@ func (s *Service) save(ctx context.Context, j Job) {
 		return
 	}
 	sample, sampleErr := s.publishTrainingSample(ctx, j, out)
+	if sampleErr != nil {
+		if s.isShuttingDown() || ctx.Err() != nil {
+			return
+		}
+		notes = append(notes, sampleErr.Error())
+	}
+	// 试听若已落盘替换，即使恰逢优雅停机也需用独立短超时把可用标记写回库，防续传永久丢失试听。
+	sampleDBCtx := ctx
+	var cancelSampleDB context.CancelFunc
+	if sampleErr == nil {
+		sampleDBCtx, cancelSampleDB = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	}
+	sampleUpdateErr := s.updateSaving(sampleDBCtx, j.ID, "sample_available = ?", sampleErr == nil)
+	if cancelSampleDB != nil {
+		cancelSampleDB()
+	}
 	if s.isShuttingDown() || ctx.Err() != nil {
 		return
 	}
-	if sampleErr != nil {
-		notes = append(notes, sampleErr.Error())
-	}
-	// 音色登记后即使进程重启，快速恢复也能辨别此次试听是否发布成功。
-	if err := s.updateSaving(ctx, j.ID, "sample_available = ?", sampleErr == nil); err != nil {
-		s.failUnlessShuttingDown(ctx, j.ID, "记录训练试听状态失败："+err.Error())
-		return
+	if sampleUpdateErr != nil {
+		if errors.Is(sampleUpdateErr, ErrConflict) {
+			return
+		}
+		// 仅存云盘且已落库云盘回执时，试听仅为可选附件，绝不因写试听标记失败将已成功的云盘归档标红失败。
+		if j.SaveDrive && !j.SaveServer && drivePath != "" {
+			slog.Warn("记录仅存云盘任务试听状态失败，保留云盘成果继续收尾", "job", j.ID, "error", sampleUpdateErr)
+			notes = append(notes, "记录训练试听状态失败")
+		} else {
+			s.failUnlessShuttingDown(ctx, j.ID, "记录训练试听状态失败："+sampleUpdateErr.Error())
+			return
+		}
 	}
 	if j.SaveServer {
 		vdir := s.voices.VoiceLoraDir(j.VoiceID)
@@ -184,6 +210,9 @@ func (s *Service) save(ctx context.Context, j Job) {
 			// 只有未随云盘回执记录的大小才需要另行保存。
 			if err := s.updateSaving(ctx, j.ID, "lora_bytes = ?", loraBytes); err != nil {
 				cleanupStage()
+				if errors.Is(err, ErrConflict) {
+					return
+				}
 				s.failUnlessShuttingDown(ctx, j.ID, "保存训练归档信息失败："+err.Error())
 				return
 			}
@@ -202,14 +231,28 @@ func (s *Service) save(ctx context.Context, j Job) {
 			finish, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer done()
 			if leaseErr := s.renewLease(finish, j.ID, StatusSaving); leaseErr != nil {
+				if newDirectory != nil && !errors.Is(leaseErr, ErrConflict) {
+					cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					_ = s.discardUnregisteredArchive(cleanCtx, j, vdir, newDirectory)
+					cleanCancel()
+				}
 				return
 			}
 			if _, err := s.voices.RegisterTrainedVoice(finish, j.VoiceID, j.Name, spec.Label+" 训练任务 "+j.ID, spec.ID, sample); err != nil {
 				if newDirectory != nil {
-					if leaseErr := s.renewLease(finish, j.ID, StatusSaving); leaseErr != nil {
+					// 使用独立短超时上下文而非已可能耗尽的 finish，确保停机取消或登记超时后可靠清理 4~8 GiB 未登记目录。
+					cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					leaseErr := s.renewLease(cleanCtx, j.ID, StatusSaving)
+					if leaseErr == nil {
+						err = errors.Join(err, s.discardUnregisteredArchive(cleanCtx, j, vdir, newDirectory))
+					} else if !errors.Is(leaseErr, ErrConflict) {
+						err = errors.Join(err, s.discardUnregisteredArchive(cleanCtx, j, vdir, newDirectory))
+					}
+					cleanCancel()
+					if errors.Is(leaseErr, ErrConflict) {
+						cleanupStage()
 						return
 					}
-					err = errors.Join(err, s.discardUnregisteredArchive(finish, j, vdir, newDirectory))
 				}
 				cleanupStage()
 				s.failUnlessShuttingDown(ctx, j.ID, "登记音色失败："+err.Error())
@@ -283,7 +326,7 @@ func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, driv
 		writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := s.updateSaving(writeCtx, j.ID,
 			"status = ?, error = '', message = ?, voice_id = ?, drive_path = ?, lora_bytes = ?, finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''",
-			StatusDone, msg, voiceID, drivePath, loraBytes, core.UTCNowISO(),
+			StatusDone, msg, voiceID, drivePath, loraBytes, s.sharedNowISO(writeCtx),
 		)
 		cancel()
 		if err == nil || errors.Is(err, ErrConflict) {
@@ -294,8 +337,10 @@ func (s *Service) finishArchive(ctx context.Context, j Job, spec ModelSpec, driv
 	}
 
 	// 最终登记结果已可独立恢复。用 finished_at 标记无需显卡的收尾任务，不误判为失败。
-	if err := s.updateSaving(ctx, j.ID, "message=?, error=?, drive_path=?, lora_bytes=?, finished_at=?",
-		"归档已保存，等待重试写入完成状态", lastErr.Error(), drivePath, loraBytes, core.UTCNowISO()); err != nil {
+	pendingCtx, cancelPending := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancelPending()
+	if err := s.updateSaving(pendingCtx, j.ID, "message=?, error=?, drive_path=?, lora_bytes=?, finished_at=?",
+		"归档已保存，等待重试写入完成状态", lastErr.Error(), drivePath, loraBytes, s.sharedNowISO(pendingCtx)); err != nil {
 		return errors.Join(lastErr, err)
 	}
 	return lastErr

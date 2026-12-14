@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -25,6 +27,7 @@ const (
 	streamTicketTTL       = 30 * time.Second
 	streamTicketMaxItems  = 2048
 	minAdminPasswordChars = 8
+	maxAdminPasswordChars = 128
 )
 
 var (
@@ -36,10 +39,16 @@ var (
 	ErrInvalidCredentials = errors.New("管理员口令不正确")
 	// ErrWeakPassword 表示口令长度不足。
 	ErrWeakPassword = errors.New("管理员口令长度不能少于 8 位")
+	// ErrPasswordTooLong 表示口令长度超过上限。
+	ErrPasswordTooLong = errors.New("管理员口令长度不能超过 128 位")
+	// ErrInvalidPasswordChars 表示口令包含非法编码或控制字符。
+	ErrInvalidPasswordChars = errors.New("管理员口令须为有效 UTF-8 且不能包含控制字符")
 	// ErrUnauthorized 表示会话令牌无效或已失效。
 	ErrUnauthorized = errors.New("会话无效或已过期，请重新登录")
 	// ErrRateLimited 表示触发防爆破登录限流。
 	ErrRateLimited = errors.New("失败尝试过多，已触发防爆破临时锁定")
+	// ErrRateLimitUnavailable 表示共享防爆破存储因高并发竞争或异常暂时未能完成记账（失效关闭）。
+	ErrRateLimitUnavailable = errors.New("认证防爆破服务暂时繁忙，请稍后重试")
 	// ErrInvalidPurpose 表示不支持的流票据用途。
 	ErrInvalidPurpose = errors.New("不支持的流票据用途，仅允许 racer_sse 或 workbench_ws")
 	// ErrStreamTicketLimitReached 表示待消费流票据数量达到上限。
@@ -49,13 +58,54 @@ var (
 	errSessionPrefixFormat = errors.New("会话前缀仅允许包含十六进制字符")
 )
 
+// RateLimitError 携带防爆破建议等待秒数的结构化限流错误，支持 errors.Is(err, ErrRateLimited)。
+type RateLimitError struct {
+	RetryAfterSeconds int
+}
+
+func (e *RateLimitError) Error() string {
+	if e != nil && e.RetryAfterSeconds > 0 {
+		return fmt.Sprintf("失败尝试过多，已触发防爆破临时锁定，请 %d 秒后重试", e.RetryAfterSeconds)
+	}
+	return ErrRateLimited.Error()
+}
+
+func (e *RateLimitError) Unwrap() error {
+	return ErrRateLimited
+}
+
+func validateAdminPassword(password string, minChars int) error {
+	if !utf8.ValidString(password) || strings.IndexFunc(password, unicode.IsControl) >= 0 {
+		return ErrInvalidPasswordChars
+	}
+	if utf8.RuneCountInString(password) > maxAdminPasswordChars {
+		return ErrPasswordTooLong
+	}
+	if utf8.RuneCountInString(strings.TrimSpace(password)) < minChars {
+		return ErrWeakPassword
+	}
+	return nil
+}
+
+func validateCurrentPasswordInput(password string) error {
+	if !utf8.ValidString(password) || strings.IndexFunc(password, unicode.IsControl) >= 0 {
+		return ErrInvalidPasswordChars
+	}
+	if utf8.RuneCountInString(password) > maxAdminPasswordChars {
+		return ErrPasswordTooLong
+	}
+	return nil
+}
+
 // Service 承载管理员安全认证与会话生命周期业务。
 type Service struct {
 	store      *db.Store
 	sessionTTL time.Duration
 
-	limitMu  sync.Mutex
-	failures map[string][]time.Time
+	limitMu      sync.Mutex
+	failures     map[string][]time.Time
+	lockedUntil  map[string]time.Time
+	lastAdminRev string
 
 	ticketMu sync.Mutex
 	tickets  map[string]streamTicketEntry
@@ -104,10 +154,11 @@ func NewService(store *db.Store, sessionTTLHours int) *Service {
 		sessionTTLHours = 168
 	}
 	return &Service{
-		store:      store,
-		sessionTTL: time.Duration(sessionTTLHours) * time.Hour,
-		failures:   make(map[string][]time.Time),
-		tickets:    make(map[string]streamTicketEntry),
+		store:       store,
+		sessionTTL:  time.Duration(sessionTTLHours) * time.Hour,
+		failures:    make(map[string][]time.Time),
+		lockedUntil: make(map[string]time.Time),
+		tickets:     make(map[string]streamTicketEntry),
 	}
 }
 
@@ -168,13 +219,13 @@ func (s *Service) Status(ctx context.Context, rawToken string) (AuthStatus, erro
 
 // SetupAdmin 执行首次管理员口令初始化并签发登录会话。
 func (s *Service) SetupAdmin(ctx context.Context, password string) (token string, expiresAt string, err error) {
-	clean := strings.TrimSpace(password)
-	if utf8.RuneCountInString(clean) < minAdminPasswordChars {
-		return "", "", ErrWeakPassword
+	if err := validateAdminPassword(password, minAdminPasswordChars); err != nil {
+		return "", "", err
 	}
 
+	// 预检改走只读连接池，防止已初始化系统遭遇匿名 /api/auth/setup 洪泛抢占 SQLite 唯一写连接。
 	var existing int
-	if scanErr := s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(1) FROM admin_auth WHERE id = 1`).Scan(&existing); scanErr != nil {
+	if scanErr := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(1) FROM admin_auth WHERE id = 1`).Scan(&existing); scanErr != nil {
 		return "", "", scanErr
 	}
 	if existing > 0 {
@@ -217,15 +268,23 @@ func (s *Service) SetupAdmin(ctx context.Context, password string) (token string
 	if err != nil {
 		return "", "", fmt.Errorf("保存管理员初始口令和首个会话失败: %w", err)
 	}
-	s.writeAuthAudit(ctx, "auth.setup", "admin", "ok", "完成管理员初始化")
+	s.recordLocalAdminRevision(hashHex, now)
+	maskedSource := MaskClientSource(normalizeLimitKey(clientSourceFromCtx(ctx)))
+	s.writeAuthAuditWithMeta(ctx, "auth.setup", maskedSource, "ok", "完成管理员初始化", map[string]any{
+		"source": maskedSource,
+	})
 	return token, expiresAt, nil
 }
 
 // Login 校验管理员口令并实施滑动窗口防爆破保护。
 func (s *Service) Login(ctx context.Context, password, clientKey string) (token string, expiresAt string, retryAfterSec int, err error) {
 	clientKey = normalizeLimitKey(clientKey)
-	if retry := s.reserveLoginAttempt(clientKey); retry > 0 {
-		return "", "", retry, ErrRateLimited
+	retry, limitErr := s.reserveLoginAttemptCtx(ctx, clientKey)
+	if limitErr != nil {
+		return "", "", 0, limitErr
+	}
+	if retry > 0 {
+		return "", "", retry, &RateLimitError{RetryAfterSeconds: retry}
 	}
 
 	var storedHash, storedSalt string
@@ -234,64 +293,88 @@ func (s *Service) Login(ctx context.Context, password, clientKey string) (token 
 		`SELECT password_hash, password_salt FROM admin_auth WHERE id = 1`,
 	).Scan(&storedHash, &storedSalt)
 	if errors.Is(scanErr, sql.ErrNoRows) {
-		s.releaseLoginReservation(clientKey)
+		s.releaseLoginReservationCtx(ctx, clientKey)
 		return "", "", 0, ErrNotInitialized
 	}
 	if scanErr != nil {
-		s.releaseLoginReservation(clientKey)
+		s.releaseLoginReservationCtx(ctx, clientKey)
 		return "", "", 0, fmt.Errorf("读取管理员口令记录失败: %w", scanErr)
 	}
 
 	if !core.VerifyPassword(password, storedHash, storedSalt) {
-		// 失败名额已在 reserveLoginAttempt 中预占，这里不再重复记账。
+		// 失败名额已在 reserveLoginAttemptCtx 中预占，这里不再重复记账。
 		s.writeAuthAudit(ctx, "auth.login_failed", MaskClientSource(clientKey), "failed", "管理员口令校验未通过")
-		if retry := s.CheckRateLimit(clientKey); retry > 0 {
-			return "", "", retry, ErrRateLimited
+		retry, chkErr := s.checkRateLimitCtx(ctx, clientKey)
+		if chkErr != nil {
+			return "", "", 0, chkErr
+		}
+		if retry > 0 {
+			return "", "", retry, &RateLimitError{RetryAfterSeconds: retry}
 		}
 		return "", "", 0, ErrInvalidCredentials
 	}
 
-	s.ClearLoginFailures(clientKey)
 	tok, exp, err := s.createSession(ctx, storedHash, storedSalt)
-	if err == nil {
-		s.writeAuthAudit(ctx, "auth.login", MaskClientSource(clientKey), "ok", "管理员登录成功")
-		// 顺带回收超过 24 小时的过期或已吊销历史会话，防止数据库长期堆积。
-		_, _ = s.CleanupStaleSessions(ctx)
+	if err != nil {
+		return "", "", 0, err
 	}
-	return tok, exp, 0, err
+	// 仅在会话创建落盘成功后再清空失败计数，并移除热路径 24h 清理以保护后台 Worker 的 7 天吊销审计窗口。
+	s.ClearLoginFailuresCtx(ctx, clientKey)
+	s.writeAuthAudit(ctx, "auth.login", MaskClientSource(clientKey), "ok", "管理员登录成功")
+	return tok, exp, 0, nil
 }
 
 // ChangePassword 校验旧口令并更新为新口令，同时吊销所有其余历史会话与待消费流票据。
 func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPassword, keepRawToken string) error {
-	cleanNew := strings.TrimSpace(newPassword)
-	if utf8.RuneCountInString(cleanNew) < minAdminPasswordChars || utf8.RuneCountInString(currentPassword) > 128 || utf8.RuneCountInString(newPassword) > 128 {
-		return ErrWeakPassword
+	if err := validateCurrentPasswordInput(currentPassword); err != nil {
+		return err
 	}
+	if err := validateAdminPassword(newPassword, minAdminPasswordChars); err != nil {
+		return err
+	}
+
+	// 先完成防爆破限流预占，再经只读连接查库，避免已锁定来源继续冲击主写连接。
+	source := normalizeLimitKey(clientSourceFromCtx(ctx))
+	retry, limitErr := s.reserveLoginAttemptCtx(ctx, source)
+	if limitErr != nil {
+		return limitErr
+	}
+	if retry > 0 {
+		return &RateLimitError{RetryAfterSeconds: retry}
+	}
+
 	var storedHash, storedSalt string
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT password_hash, password_salt FROM admin_auth WHERE id = 1`).Scan(&storedHash, &storedSalt); err != nil {
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT password_hash, password_salt FROM admin_auth WHERE id = 1`).Scan(&storedHash, &storedSalt); err != nil {
+		s.releaseLoginReservationCtx(ctx, source)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotInitialized
 		}
 		return err
 	}
-	source := normalizeLimitKey(clientSourceFromCtx(ctx))
-	if s.reserveLoginAttempt(source) > 0 {
-		return ErrRateLimited
-	}
 	if !core.VerifyPassword(currentPassword, storedHash, storedSalt) {
 		s.writeAuthAudit(ctx, "auth.password_failed", MaskClientSource(source), "failed", "当前口令校验失败")
+		retry, chkErr := s.checkRateLimitCtx(ctx, source)
+		if chkErr != nil {
+			return chkErr
+		}
+		if retry > 0 {
+			return &RateLimitError{RetryAfterSeconds: retry}
+		}
 		return ErrInvalidCredentials
 	}
 
-	s.ClearLoginFailures(source)
 	nextHash, nextSalt, err := core.HashPassword(newPassword, "")
 	if err != nil {
+		s.releaseLoginReservationCtx(ctx, source)
 		return err
 	}
 	keepHash := core.HashToken(strings.TrimSpace(keepRawToken))
 	nowISO := core.UTCNowISO()
+	var revokedSessions int64
 
+	// 严格保持全局统一锁序：admin_auth -> admin_sessions -> control_stream_tickets（与 RecoverAdminPassword 对齐防 AB-BA 死锁）。
 	err = db.RunWithRetry(ctx, 5, func() error {
+		revokedSessions = 0
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
@@ -315,9 +398,11 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 			return ErrInvalidCredentials
 		}
 		if keepHash != "" {
-			if _, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE token_hash <> ?`, keepHash); execErr != nil {
+			revRes, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND token_hash <> ?`, keepHash)
+			if execErr != nil {
 				return execErr
 			}
+			revokedSessions, _ = revRes.RowsAffected()
 		}
 		if s.shared() {
 			if _, execErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets`); execErr != nil {
@@ -326,25 +411,59 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		}
 		return tx.Commit()
 	})
-	if err == nil {
-		s.ResetStreamTickets()
-		s.writeAuthAudit(ctx, "auth.password_changed", "admin", "ok", "已修改管理员口令")
+	if err != nil {
+		if !errors.Is(err, ErrInvalidCredentials) {
+			s.releaseLoginReservationCtx(ctx, source)
+		}
+		return err
 	}
-	return err
+
+	s.recordLocalAdminRevision(nextHash, nowISO)
+	// 仅在改密事务成功提交后再清空失败计数；且不再重复执行 PG 全表删票据，防止误杀提交瞬间新签发的合法流票据。
+	s.ClearLoginFailuresCtx(ctx, source)
+	s.clearMemoryStreamTickets()
+	maskedSource := MaskClientSource(source)
+	s.writeAuthAuditWithMeta(ctx, "auth.password_changed", maskedSource, "ok", "已修改管理员口令", map[string]any{
+		"source":           maskedSource,
+		"revoked_sessions": revokedSessions,
+	})
+	return nil
 }
 
 func (s *Service) writeAuthAudit(ctx context.Context, action, resource, status, detail string) {
+	s.writeAuthAuditWithMeta(ctx, action, resource, status, detail, nil)
+}
+
+func (s *Service) writeAuthAuditWithMeta(ctx context.Context, action, resource, status, detail string, metadata map[string]any) {
 	if s.store == nil || s.store.SQL == nil {
 		return
 	}
-	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	metaJSON := "{}"
+	if len(metadata) > 0 {
+		if raw, err := json.Marshal(metadata); err == nil {
+			metaJSON = string(raw)
+		}
+	}
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(base), 3*time.Second)
 	defer cancel()
-	_, _ = s.store.SQL.ExecContext(
-		auditCtx,
-		`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
-		 VALUES (?, 'admin', ?, ?, ?, ?, '{}', ?)`,
-		"aud-"+uuid.NewString()[:12], action, resource, status, detail, core.UTCNowISO(),
-	)
+	auditID := "aud-" + uuid.NewString()[:12]
+	nowISO := core.UTCNowISO()
+	err := db.RunWithRetry(auditCtx, 3, func() error {
+		_, execErr := s.store.SQL.ExecContext(
+			auditCtx,
+			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			 VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)`,
+			auditID, action, resource, status, detail, metaJSON, nowISO,
+		)
+		return execErr
+	})
+	if err != nil {
+		log.Printf("[星穹二代] 写入认证安全审计失败（动作=%s，资源=%s，状态=%s）：%v", action, resource, status, err)
+	}
 }
 
 // ExtractBearerToken 从认证请求头提取令牌原文。

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 星穹算力台二代：平台级 GGUF / llama-server 自动安装、智能选片与 --reasoning-format 自动识别启动脚本
 set -e
+umask 077
 
 export NEXUS_GGUF_REPO="{{MODEL_ID}}"
 export NEXUS_GGUF_QUANT="{{QUANT_TAG}}"
@@ -26,13 +27,36 @@ if [ -n "${NEXUS_HF_TOKEN:-}" ]; then
   export HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN"
 fi
 
-# 将按需安装、权重拉取与服务启动统一并入后台 runner（前台秒返，彻底规避 180s 前台 SSH 超时）
-RUNNER_SCRIPT="/tmp/nexus_gguf_runner_${NEXUS_GGUF_PORT}.sh"
-LOG_FILE="/tmp/nexus_gguf_${NEXUS_GGUF_PORT}.log"
+# 将按需安装、权重拉取与服务启动并入用户私有 0700 目录下的后台 runner（拆清有效 HOME 与 /tmp 回退分支，绝不对 /tmp 或 / 执行 chmod）
+_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
+if [ -n "${NEXUS_RUN_DIR:-}" ]; then
+  _nr="$NEXUS_RUN_DIR"; while [ "$_nr" != "/" ] && [ "${_nr%/}" != "$_nr" ]; do _nr="${_nr%/}"; done
+  case "$_nr" in ""|/|/tmp) echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1 ;; esac
+  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
+  mkdir -p "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+elif [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
+  NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
+  for _nd in "$_nh/.cache" "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"; do
+    [ ! -L "$_nd" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
+    [ -e "$_nd" ] || mkdir -m 700 "$_nd" 2>/dev/null || true
+    [ -d "$_nd" ] && [ ! -L "$_nd" ] && [ -O "$_nd" ] || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+  done
+  chmod 700 "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"
+else
+  NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
+  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
+  [ -e "$NEXUS_RUN_DIR" ] || mkdir -m 700 "$NEXUS_RUN_DIR" 2>/dev/null || true
+  [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+fi
+export NEXUS_RUN_DIR
+RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_gguf_runner_${NEXUS_GGUF_PORT}.sh"
+LOG_FILE="${NEXUS_RUN_DIR}/nexus_gguf_${NEXUS_GGUF_PORT}.log"
 rm -f "$RUNNER_SCRIPT"
 cat <<'__NEXUS_GGUF_RUNNER__' > "$RUNNER_SCRIPT"
 #!/usr/bin/env bash
 set -e
+umask 077
+echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_GGUF_PORT}.pid" 2>/dev/null || true
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE="1"
 if "${NEXUS_MM_PY:-python3}" -c "import hf_transfer" >/dev/null 2>&1; then
@@ -71,7 +95,7 @@ else
 fi
 
 # 阶段 B：权重解析拉取与推理拉起（带前置防爆盘体检与 3 秒字节进度）
-export NEXUS_GGUF_PATH_FILE="/tmp/nexus_gguf_path_${NEXUS_GGUF_PORT}.txt"
+export NEXUS_GGUF_PATH_FILE="${NEXUS_RUN_DIR}/nexus_gguf_path_${NEXUS_GGUF_PORT}.txt"
 rm -f "$NEXUS_GGUF_PATH_FILE"
 python3 - <<'__NEXUS_GGUF_RESOLVER__'
 {{GGUF_RESOLVER_PY}}
@@ -112,8 +136,8 @@ else
 fi
 __NEXUS_GGUF_RUNNER__
 chmod 700 "$RUNNER_SCRIPT"
-[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
 {{PORT_GUARD_BLOCK}}
+[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
 nohup bash "$RUNNER_SCRIPT" > "$LOG_FILE" 2>&1 &
 sleep 2
 tail -n 25 "$LOG_FILE" 2>/dev/null || true

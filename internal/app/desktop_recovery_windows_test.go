@@ -8,10 +8,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"golang.org/x/sys/windows"
 )
@@ -374,7 +379,246 @@ func TestDesktopReadyCanonicalVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer proc.Release()
-	if err = waitDesktopReady(srv.Listener.Addr().(*net.TCPAddr).Port, "v2.2.23", proc); err != nil || probes.Load() != 1 {
+	if err = waitDesktopReady("", srv.Listener.Addr().(*net.TCPAddr).Port, "v2.2.23", proc); err != nil || probes.Load() != 1 {
 		t.Fatal("漏掉不带 v 的同版本健康回执")
+	}
+}
+
+func TestWaitDesktopReadyFollowsDynamicPortAndChecksInstanceID(t *testing.T) {
+	dir := t.TempDir()
+	otherID := uuid.NewString()
+	targetID := uuid.NewString()
+
+	// 旧端口被另一个同版本面板占用，验证 waitDesktopReady 绝不会误把它当成本次新启动的实例。
+	var otherProbes atomic.Int32
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			otherProbes.Add(1)
+			fmt.Fprintf(w, `{"status":"ok","version":"v2.2.30","instance_id":"%s"}`, otherID)
+		} else {
+			fmt.Fprint(w, `{"ready":true}`)
+		}
+	}))
+	defer otherSrv.Close()
+	oldPort := otherSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	// 新版遇端口冲突自动回退到随机空闲端口，稍后写入 desktop.port 与 desktop.lock 实例编号。
+	var targetProbes atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			targetProbes.Add(1)
+			fmt.Fprintf(w, `{"status":"ok","version":"v2.2.30","instance_id":"%s"}`, targetID)
+		} else {
+			fmt.Fprint(w, `{"ready":true}`)
+		}
+	}))
+	defer targetSrv.Close()
+	newPort := targetSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	if err := os.WriteFile(filepath.Join(dir, "desktop.port"), []byte(strconv.Itoa(oldPort)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lockFile, err := os.OpenFile(filepath.Join(dir, "desktop.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockFile.Close()
+	if err := windows.LockFileEx(windows.Handle(lockFile.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockFile.WriteAt([]byte(desktopStartingLockMarker), 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟新版启动 200ms 后改用随机空闲端口并落盘 desktop.port 与真实 instance_id。
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = os.WriteFile(filepath.Join(dir, "desktop.port"), []byte(strconv.Itoa(newPort)), 0600)
+		_, _ = lockFile.WriteAt([]byte(targetID), 1)
+	}()
+
+	proc, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proc.Release()
+
+	start := time.Now()
+	if err := waitDesktopReadyWithTimeout(dir, oldPort, "v2.2.30", proc, 4*time.Second); err != nil {
+		t.Fatalf("新版切换随机空闲端口后未识别就绪：%v", err)
+	}
+	if targetProbes.Load() == 0 {
+		t.Fatal("未向动态切换的新端口发起健康校验，可能误认了旧端口上的其他实例")
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("动态端口切换识别耗时异常：%v", time.Since(start))
+	}
+
+	// 若 desktop.port 仍指向旧端口上的他人实例（instance_id 不匹配），必须严格拒绝并超时。
+	if err := os.WriteFile(filepath.Join(dir, "desktop.port"), []byte(strconv.Itoa(oldPort)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitDesktopReadyWithTimeout(dir, oldPort, "v2.2.30", proc, 600*time.Millisecond); err == nil {
+		t.Fatal("旧端口上的他人同版本实例 instance_id 不匹配，却被误判就绪")
+	}
+}
+
+func TestTerminateDesktopProcessReapsTimedOutChild(t *testing.T) {
+	// 启动一个真实驻留的阻塞子进程（不依赖外部网络），验证超时后 terminateDesktopProcess 彻底结束它，不遗留幽灵进程。
+	sys, err := windows.GetSystemDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(filepath.Join(sys, "WindowsPowerShell", "v1.0", "powershell.exe"), "-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	t.Cleanup(func() {
+		if processStart(pid) != 0 {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+	})
+	if processStart(pid) == 0 {
+		t.Fatal("测试子进程未成功存活")
+	}
+	// 用不存在端口触发短超时，再执行回收，验证进程被彻底终止。
+	if err := waitDesktopReadyWithTimeout(t.TempDir(), 1, "v2.2.30", cmd.Process, 350*time.Millisecond); err == nil {
+		t.Fatal("未监听实例不应被判就绪")
+	}
+	terminateDesktopProcess(cmd.Process)
+	if processStart(pid) != 0 {
+		t.Fatalf("超时回收后子进程 %d 仍存活，存在幽灵实例泄漏", pid)
+	}
+}
+
+func TestDesktopRollbackWaitsBeyond300msLockContention(t *testing.T) {
+	if desktopRollbackLockWait < 3*time.Second {
+		t.Fatalf("回滚抢锁等待时间过短（%v），至少需 3 秒以上", desktopRollbackLockWait)
+	}
+	dir := t.TempDir()
+	backup := filepath.Join(dir, "desktop-updates", "backup-lockwait")
+	if err := os.MkdirAll(backup, 0700); err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(backup, "previous.exe")
+	target := filepath.Join(dir, "target.exe")
+	if err := os.WriteFile(helper, []byte("old-exe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("new-exe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "nexus_v2.db")
+	snap := filepath.Join(backup, "nexus_v2.db")
+	ctx := t.Context()
+	store, err := db.Open(ctx, path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.SQL.ExecContext(ctx, "CREATE TABLE rollback_fixture(value TEXT); INSERT INTO rollback_fixture VALUES ('before')")
+	if err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	_, err = store.SQL.ExecContext(ctx, "VACUUM INTO ?", snap)
+	if err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	_, err = store.SQL.ExecContext(ctx, "INSERT INTO goose_db_version(version_id,is_applied) VALUES (9002,1); UPDATE rollback_fixture SET value='after'")
+	store.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟并发进程短暂占锁 600ms（明显超过旧版 300ms 限制）后释放，验证回滚耐心抢锁并完成恢复。
+	release := holdDesktopLock(t, dir)
+	go func() {
+		time.Sleep(600 * time.Millisecond)
+		release()
+	}()
+	if err := restorePreviousDesktop(target, helper, dir); err != nil {
+		t.Fatalf("短暂占锁 600ms 释放后未能完成回滚：%v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "old-exe" {
+		t.Fatalf("程序未成功回滚为旧版：%q %v", got, err)
+	}
+}
+
+func TestValidateDesktopUpdatePathsHandlesJunctionAndShortPath(t *testing.T) {
+	base := t.TempDir()
+	realData := filepath.Join(base, "Long Directory Name Data")
+	backupDir := filepath.Join(realData, "desktop-updates", "backup-123")
+	realAppDir := filepath.Join(base, "Long Application Folder")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(realAppDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(backupDir, "previous.exe")
+	target := filepath.Join(realAppDir, "colab-nexus.exe")
+	stage := filepath.Join(realAppDir, ".colab-fleet-stage.new")
+	for _, f := range []string{helper, target, stage} {
+		if err := os.WriteFile(f, []byte("bin"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantDigest := strings.Repeat("a", 64)
+
+	// 1. 使用 Windows 目录联接（Junction，普通用户无需提权）分别映射数据目录与应用目录，验证跨联接形态比对通过。
+	dataJunction := filepath.Join(base, "data-link")
+	appJunction := filepath.Join(base, "app-link")
+	if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", dataJunction, realData).CombinedOutput(); err != nil {
+		t.Fatalf("创建数据目录联接失败：%v %s", err, string(out))
+	}
+	if out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", appJunction, realAppDir).CombinedOutput(); err != nil {
+		t.Fatalf("创建程序目录联接失败：%v %s", err, string(out))
+	}
+	normHelper, normData, normTarget, normStage, trusted, err := validateDesktopUpdatePaths(
+		helper,
+		dataJunction,
+		filepath.Join(appJunction, "colab-nexus.exe"),
+		stage,
+		wantDigest,
+	)
+	if err != nil || !trusted {
+		t.Fatalf("目录联接场景下路径归属校验误拒：trusted=%v err=%v", trusted, err)
+	}
+	if !strings.EqualFold(filepath.Dir(normTarget), filepath.Dir(normStage)) ||
+		!strings.EqualFold(filepath.Dir(filepath.Dir(filepath.Dir(normHelper))), normData) {
+		t.Fatalf("规范化后路径归属不一致：helper=%q data=%q target=%q stage=%q", normHelper, normData, normTarget, normStage)
+	}
+
+	// 2. 若当前文件系统启用了 8.3 短路径名，进一步验证短路径与长路径交叉比对。
+	if src, convErr := windows.UTF16PtrFromString(realData); convErr == nil {
+		buf := make([]uint16, 512)
+		if n, sErr := windows.GetShortPathName(src, &buf[0], uint32(len(buf))); sErr == nil && n > 0 && int(n) < len(buf) {
+			shortData := windows.UTF16ToString(buf[:n])
+			if _, _, _, _, ok, vErr := validateDesktopUpdatePaths(helper, shortData, target, stage, wantDigest); vErr != nil || !ok {
+				t.Fatalf("8.3 短路径 %q 与长路径 helper %q 比对失败：%v", shortData, helper, vErr)
+			}
+		}
+	}
+
+	// 3. 越权/伪造路径仍必须被严格拒绝，且 cleanupTrustedDesktopStage 绝不删除目录外或非暂存命名的文件。
+	outside := filepath.Join(base, "keep-me.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, trusted, err := validateDesktopUpdatePaths(helper, realData, target, outside, wantDigest); err == nil || !trusted {
+		t.Fatalf("外部暂存路径应被拒绝且识别可信助手：trusted=%v err=%v", trusted, err)
+	}
+	cleanupTrustedDesktopStage(target, outside)
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("cleanupTrustedDesktopStage 误删了非暂存外部文件：%v", err)
+	}
+	// 合法暂存文件在失败收口时应被清理。
+	cleanupTrustedDesktopStage(filepath.Join(appJunction, "colab-nexus.exe"), stage)
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("cleanupTrustedDesktopStage 未清理跨联接的合法暂存文件：%v", err)
 	}
 }

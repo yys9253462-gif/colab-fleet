@@ -108,22 +108,19 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		if netType, ok := isSupportedV2RayNetwork(norm.Network); !ok {
 			return NodeConfig{}, fmt.Errorf("%w：%s（仅支持 tcp/ws/grpc/httpupgrade/http/h2）", ErrUnsupportedTransport, netType)
 		}
-		norm.Password = strings.TrimSpace(norm.Password)
-		if norm.Password == "" {
+		if strings.TrimSpace(norm.Password) == "" {
 			return NodeConfig{}, fmt.Errorf("%w：Trojan 缺少密码", ErrUnsupportedProtocol)
 		}
 		norm.TLS = true
 	case "shadowsocks", "ss":
 		norm.Protocol = "shadowsocks"
 		norm.Method = strings.TrimSpace(norm.Method)
-		norm.Password = strings.TrimSpace(norm.Password)
-		if norm.Method == "" || norm.Password == "" {
+		if norm.Method == "" || strings.TrimSpace(norm.Password) == "" {
 			return NodeConfig{}, fmt.Errorf("%w：Shadowsocks 缺少加密方式或密码", ErrUnsupportedProtocol)
 		}
 		norm.Plugin, norm.PluginOpts = SanitizeSSPlugin(norm.Plugin, norm.PluginOpts)
 	case "hysteria2":
-		norm.Password = strings.TrimSpace(norm.Password)
-		if norm.Password == "" {
+		if strings.TrimSpace(norm.Password) == "" {
 			return NodeConfig{}, fmt.Errorf("%w：Hysteria2 缺少认证密码", ErrUnsupportedProtocol)
 		}
 		norm.TLS = true
@@ -145,8 +142,7 @@ func ValidateAndNormalizeConfig(cfg NodeConfig, opts OutboundBuildOptions) (Node
 		norm.UDPRelayMode = sanitizeTUICUDPMode(norm.UDPRelayMode)
 		norm.TLS = true
 	case "anytls":
-		norm.Password = strings.TrimSpace(norm.Password)
-		if norm.Password == "" {
+		if strings.TrimSpace(norm.Password) == "" {
 			return NodeConfig{}, fmt.Errorf("%w：AnyTLS 缺少认证密码", ErrUnsupportedProtocol)
 		}
 		norm.TLS = true
@@ -225,12 +221,13 @@ func BuildSingboxOutbound(tag string, cfg NodeConfig, opts OutboundBuildOptions)
 		return option.Outbound{Type: C.TypeTrojan, Tag: tag, Options: tOpts}, nil
 
 	case "shadowsocks":
+		plugin, pluginOpts := SanitizeSSPlugin(norm.Plugin, norm.PluginOpts)
 		sOpts := &option.ShadowsocksOutboundOptions{
 			ServerOptions: srv,
 			Method:        norm.Method,
 			Password:      norm.Password,
-			Plugin:        norm.Plugin,
-			PluginOptions: norm.PluginOpts,
+			Plugin:        plugin,
+			PluginOptions: pluginOpts,
 		}
 		return option.Outbound{Type: C.TypeShadowsocks, Tag: tag, Options: sOpts}, nil
 

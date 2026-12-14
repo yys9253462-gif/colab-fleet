@@ -38,6 +38,11 @@ WINDOWS_MEMBERS = {WIN: WIN, NOTICES: NOTICES, "LICENSE": "LICENSE",
                    "使用说明.txt": "deploy/windows/使用说明.txt"}
 LEGACY_WINDOWS_MEMBERS = {**WINDOWS_MEMBERS, "安装或打开 Colab 云卡.exe": LEGACY_CLOUD,
                           "启动星穹算力台.cmd": "deploy/windows/start.cmd"}
+BUILDINFO_MAGIC = b"\xff Go buildinf:"
+MODINFO_START = b"\x30\x77\xaf\x0c\x92\x74\x08\x02\x41\xe1\xc1\x07\xe6\xd6\x18\xe6"
+MODINFO_END = b"\xf9\x32\x43\x31\x86\x18\x20\x72\x00\x82\x42\x10\x41\x16\xd8\xf2"
+EXPECTED_MODULE = "github.com/yys9253462-gif/colab-nexus-v2"
+REQUIRED_BUILD_TAGS = frozenset({"with_quic", "with_utls"})
 # 仅复用受信的本地导出规则，绝不从待验目录或 ZIP 加载脚本。
 is_public = runpy.run_path(str(Path(__file__).with_name("export-public-source.py")))["is_public"]
 
@@ -140,6 +145,12 @@ def check_source(folder, version, sums, repo, commit):
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             require(name not in sums or digest == sums[name], f"源码与独立附件不一致 {name}")
             refs[name] = digest
+        # 强制核验 Linux 安装脚本与短引导脚本均为纯 LF 且无 UTF-8 BOM。
+        for script_name in ("install.sh", "i"):
+            if script_name in files:
+                raw_script = z.read(prefix + script_name)
+                require(not raw_script.startswith(b"\xef\xbb\xbf"), f"Linux 脚本包含 UTF-8 BOM：{script_name}")
+                require(b"\r" not in raw_script, f"Linux 脚本包含 CR/CRLF 换行符：{script_name}")
         if repo is not None:
             listing = git_listing(repo, oid)
             require(files == listing.keys(), "项目源码与 Git 提交文件清单不符")
@@ -190,6 +201,140 @@ def windows_subsystem(data):
     return int.from_bytes(data[header + 68:header + 70], "little")
 
 
+def _decode_uvarint(data, pos):
+    value = 0
+    shift = 0
+    for _ in range(10):
+        if pos >= len(data):
+            return None, pos
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+    return None, pos
+
+
+def _unquote_build_value(raw):
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+        return re.sub(r"\\(.)", r"\1", inner)
+    return raw
+
+
+def parse_go_buildinfo(data):
+    """纯 Python 解析 Go 1.18+ 内嵌构建信息段，无需依赖本机 Go 工具链。"""
+    start = 0
+    while (idx := data.find(BUILDINFO_MAGIC, start)) != -1:
+        start = idx + 1
+        if idx + 32 > len(data):
+            break
+        ptr_size = data[idx + 14]
+        flags = data[idx + 15]
+        if ptr_size not in (4, 8) or not (flags & 2):
+            continue
+        ver_len, pos = _decode_uvarint(data, idx + 32)
+        if ver_len is None or ver_len == 0 or ver_len > 256 or pos + ver_len > len(data):
+            continue
+        go_ver_raw = data[pos:pos + ver_len]
+        if not go_ver_raw.startswith(b"go1."):
+            continue
+        pos += ver_len
+        mod_len, pos = _decode_uvarint(data, pos)
+        if mod_len is None or mod_len < 32 or mod_len > (8 << 20) or pos + mod_len > len(data):
+            continue
+        mod_raw = data[pos:pos + mod_len]
+        if not (mod_raw.startswith(MODINFO_START) and mod_raw.endswith(MODINFO_END)):
+            continue
+        try:
+            go_ver = go_ver_raw.decode("ascii")
+            mod_text = mod_raw[16:-16].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        info = {"go_version": go_ver, "path": "", "mod": "", "build": {}}
+        for line in mod_text.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0] == "path":
+                info["path"] = parts[1]
+            elif len(parts) >= 2 and parts[0] == "mod":
+                info["mod"] = parts[1]
+            elif len(parts) >= 2 and parts[0] == "build":
+                kv = parts[1]
+                if "=" in kv:
+                    key, val = kv.split("=", 1)
+                    info["build"][key] = _unquote_build_value(val)
+                else:
+                    info["build"][kv] = ""
+        return info
+    return None
+
+
+def _has_executable_sections(name, data):
+    if len(data) >= 4096:
+        return True
+    if name in (WIN, LEGACY_CLOUD):
+        pe = int.from_bytes(data[60:64], "little")
+        if pe + 8 <= len(data):
+            return int.from_bytes(data[pe + 6:pe + 8], "little") > 0
+        return False
+    if len(data) >= 64:
+        e_phnum = int.from_bytes(data[56:58], "little")
+        e_shnum = int.from_bytes(data[60:62], "little")
+        return e_phnum > 0 or e_shnum > 0
+    return False
+
+
+def check_go_buildinfo(name, data, version, *, previous=False):
+    info = parse_go_buildinfo(data)
+    if info is None:
+        if BUILDINFO_MAGIC in data or _has_executable_sections(name, data):
+            raise ValueError(f"程序缺少有效的 Go 构建信息段 {name}")
+        return
+    mod_path = info.get("mod", "")
+    main_path = info.get("path", "")
+    require(mod_path == EXPECTED_MODULE or main_path.startswith(EXPECTED_MODULE + "/"),
+            f"程序主模块路径不符 {name}")
+    if name in BINARIES:
+        raw_tags = info["build"].get("-tags", "")
+        tags = {t.strip() for t in re.split(r"[\s,]+", raw_tags) if t.strip()}
+        require(REQUIRED_BUILD_TAGS <= tags,
+                f"程序缺少必需的 Go 构建标签（with_quic,with_utls）{name}")
+    ldflags = info["build"].get("-ldflags", "")
+    if "Version=" in ldflags:
+        expected_v = f"Version=v{version}"
+        ok = expected_v in ldflags or (previous and f"Version={version}" in ldflags)
+        require(ok, f"程序构建信息中的内嵌版本标记不符 {name}")
+
+
+def _valid_version_boundary(data, idx):
+    if idx == 0:
+        return True
+    prev = data[idx - 1]
+    if prev < 0x20 or prev >= 0x7F:
+        return True
+    # 拒绝前导小写字母、数字及标识符/路径/引号字符（防止 xyzv2.2.28\0、pkg/v2.2.28\0、1v2.2.28\0 假阳性）。
+    if prev in b"abcdefghijklmnopqrstuvwxyz0123456789_/-.:=\"'":
+        return False
+    # 仅放行链接器只读段紧邻的 4 字节二进制浮点/整型常量（如 \0\0\x60? 或 \0\0\xa0D），
+    # 要求其前 2 字节内至少含一个 NUL 或非打印字节，拦截 XYZv2.2.28\0、foo?v2.2.28\0 等可打印文本误匹配。
+    window = data[max(0, idx - 3):idx - 1]
+    return any(b < 0x20 or b >= 0x7F for b in window)
+
+
+def has_embedded_version(data, version, *, previous=False):
+    suffix = version.encode("ascii") + b"\0"
+    needle = b"v" + suffix
+    start = 0
+    while (idx := data.find(needle, start)) != -1:
+        if _valid_version_boundary(data, idx):
+            return True
+        start = idx + 1
+    if previous and (b"\0" + suffix) in data:
+        return True
+    return False
+
+
 def verify(folder, version, *, trusted=None, compare=None, repo=None, commit=None, previous=False):
     folder = folder.resolve(strict=True)
     version = version.removeprefix("v")
@@ -211,11 +356,10 @@ def verify(folder, version, *, trusted=None, compare=None, repo=None, commit=Non
         if name in (WIN, LEGACY_CLOUD):
             expected = 3 if legacy and name == WIN else 2
             require(windows_subsystem(data) == expected, f"Windows 程序图形或控制台子系统不符 {name}")
-        # Go 的 -X 字符串以 NUL 结束，但前一个字节可以属于相邻常量。
-        # 发行标签的 v 本身分隔版本数字。兼容无 v 的旧版时仍要求左侧 NUL，
-        # 防止把 12.0.1 的数字后缀当作 2.0.1。
-        suffix = version.encode("ascii") + b"\0"
-        require(b"v" + suffix in data or b"\0" + suffix in data,
+        check_go_buildinfo(name, data, version, previous=previous)
+        # Go 的 -X 字符串以 NUL 结束，但前一个字节可以属于相邻二进制只读常量。
+        # 校验左侧边界以拦截普通可打印文本子串（如 xyzv2.2.28\0）假阳性；兼容无 v 旧版仍要求左侧 NUL。
+        require(has_embedded_version(data, version, previous=previous),
                 f"程序内嵌版本标记不符 {name}")
     count = len(assets) + 1
     print(f"附件 {count}/{count}、ZIP 3/3 完整" + ("，两个目录一致" if compare else "")

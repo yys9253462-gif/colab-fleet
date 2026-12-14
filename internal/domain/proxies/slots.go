@@ -194,7 +194,8 @@ func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDiale
 		name, protocol, rc, rLabel, rFlag, cfgEnc string
 		lat                                       sql.NullInt64
 	)
-	err := s.store.Reader().QueryRowContext(ctx, `
+	// 与 ListRegionCandidates 保持一致走主写库强一致读取，消除读写分离主从延迟导致新同步节点误报不存在。
+	err := s.store.SQL.QueryRowContext(ctx, `
 		SELECT n.name, n.protocol, n.region_code, n.region_label, n.region_flag, n.config_encrypted, n.latency_ms
 		FROM proxy_nodes n
 		LEFT JOIN proxy_subscriptions s ON n.subscription_id = s.id

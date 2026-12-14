@@ -2,12 +2,14 @@ package accounts
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +46,15 @@ func hasEnvControlChars(v string) bool {
 // buildCLIProfileVerifyEnv 构造隔离且安全的官方命令行核验环境变量：
 // 保留 Python 沙箱隔离，同时按需透传系统基础、自定义根证书以及受检出口代理配置。
 func buildCLIProfileVerifyEnv(profile, webADC, systemProxy string, lookupEnv func(string) (string, bool)) []string {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	reqTimeout := 45
+	if rawTimeout, ok := lookupEnv("COLAB_NEXUS_CLI_REQUEST_TIMEOUT"); ok {
+		if v, err := strconv.Atoi(strings.TrimSpace(rawTimeout)); err == nil && v >= 15 && v <= 180 {
+			reqTimeout = v
+		}
+	}
 	dataDir := filepath.Join(profile, ".local", "share")
 	env := []string{
 		"HOME=" + profile,
@@ -59,13 +70,13 @@ func buildCLIProfileVerifyEnv(profile, webADC, systemProxy string, lookupEnv fun
 		"PYTHONNOUSERSITE=1",
 		"PYTHONSAFEPATH=1",
 		"NO_COLOR=1",
+		"COLAB_CLI_ASSIGN_RETRIES=0",
+		"COLAB_CLI_RETRY_BACKOFF=0",
+		fmt.Sprintf("COLAB_CLI_REQUEST_TIMEOUT=%d", reqTimeout),
 		"PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring",
 	}
 	if webADC != "" {
 		env = append(env, "GOOGLE_APPLICATION_CREDENTIALS="+webADC)
-	}
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
 	}
 	// 按白名单透传系统基础变量及自定义证书链路径，避免 Windows 与企业内网证书场景验权失败。
 	for _, name := range []string{
@@ -135,6 +146,21 @@ func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 	defer s.cliVerification.Unlock()
 
 	cleanProfile := filepath.Clean(profile)
+	// 与 colab.CLIProfile 共用同一目录操作锁 .nexus-operation.lock，防止验证与并发抢卡/同步争抢 sessions.json 和密钥环。
+	opLease, acquired, leaseErr := colab.TryCLIEnvironmentLease(filepath.Join(cleanProfile, ".nexus-operation.lock"))
+	if leaseErr != nil {
+		return CLIProfileStatus{"unavailable", "无法锁定目标官方 CLI 环境目录，请检查目录权限。"}
+	}
+	if !acquired {
+		return CLIProfileStatus{"busy", "目标官方 CLI 环境目录正在被其他任务使用，请稍后重试。"}
+	}
+	defer opLease.Close()
+
+	sysProxy, proxyErr := s.resolveSystemDefaultProxy(ctx)
+	if proxyErr != nil {
+		return CLIProfileStatus{"unavailable", "系统默认出口代理配置异常或解密失败，已拒绝直连谷歌，请先在系统设置中重新保存默认代理。"}
+	}
+
 	args := []string{"--config", filepath.Join(cleanProfile, "sessions.json")}
 	webADC := ""
 	if cliProfile.UsesWebADC() {
@@ -147,7 +173,7 @@ func (s *Service) VerifyCLIProfile(ctx context.Context) CLIProfileStatus {
 	defer cancel()
 	cmd := exec.CommandContext(checkCtx, filepath.Clean(bin), args...)
 	cmd.Dir = cleanProfile
-	cmd.Env = buildCLIProfileVerifyEnv(cleanProfile, webADC, s.resolveSystemDefaultProxy(ctx), os.LookupEnv)
+	cmd.Env = buildCLIProfileVerifyEnv(cleanProfile, webADC, sysProxy, os.LookupEnv)
 	// stdin 默认为关闭。授权链接、账号身份、令牌和 CLI 原始诊断均不对网页输出。
 	cmd.WaitDelay = time.Second
 	output, err := cmd.CombinedOutput()

@@ -125,27 +125,11 @@ const subNameById = computed<Record<string, string>>(() => {
   return map;
 });
 
-const failedNodes = computed(() => filteredNodes.value.filter((n) => n.last_test_ok === false));
-const failedEnabledNodes = computed(() => failedNodes.value.filter((n) => n.enabled));
-const failedCount = computed(() => failedNodes.value.length);
-const disabledCount = computed(() => props.nodes.filter((n) => !n.enabled).length);
-const hasAnyFilter = computed(
-  () =>
-    selectedRegion.value !== "ALL" ||
-    localSubId.value !== "ALL" ||
-    statusFilter.value !== "all" ||
-    Boolean(searchKeyword.value.trim())
-);
-
-const filteredNodes = computed(() => {
+const scopedNodes = computed(() => {
   const kw = debouncedKeyword.value;
-  const list = props.nodes.filter((n) => {
+  return props.nodes.filter((n) => {
     if (selectedRegion.value !== "ALL" && n.region_code !== selectedRegion.value) return false;
     if (localSubId.value !== "ALL" && n.subscription_id !== localSubId.value) return false;
-    if (statusFilter.value === "healthy" && !n.last_test_ok) return false;
-    if (statusFilter.value === "failed" && n.last_test_ok !== false) return false;
-    if (statusFilter.value === "enabled" && !n.enabled) return false;
-    if (statusFilter.value === "disabled" && n.enabled) return false;
     if (!kw) return true;
     return (
       n.name.toLowerCase().includes(kw) ||
@@ -154,6 +138,20 @@ const filteredNodes = computed(() => {
       n.region_label.toLowerCase().includes(kw) ||
       n.region_code.toLowerCase().includes(kw)
     );
+  });
+});
+
+// 状态筛选标签计数统一基于当前地区 + 订阅 + 搜索范围（不含状态筛选本身），避免切到「仅健康」时「仅异常」角标归零
+const tabFailedCount = computed(() => scopedNodes.value.filter((n) => n.last_test_ok === false).length);
+const tabDisabledCount = computed(() => scopedNodes.value.filter((n) => !n.enabled).length);
+
+const filteredNodes = computed(() => {
+  const list = scopedNodes.value.filter((n) => {
+    if (statusFilter.value === "healthy" && !n.last_test_ok) return false;
+    if (statusFilter.value === "failed" && n.last_test_ok !== false) return false;
+    if (statusFilter.value === "enabled" && !n.enabled) return false;
+    if (statusFilter.value === "disabled" && n.enabled) return false;
+    return true;
   });
   if (!sortByLatency.value) return list;
   return [...list].sort((a, b) => {
@@ -166,6 +164,17 @@ const filteredNodes = computed(() => {
     return score(a) - score(b);
   });
 });
+
+const failedNodes = computed(() => filteredNodes.value.filter((n) => n.last_test_ok === false));
+const failedEnabledNodes = computed(() => failedNodes.value.filter((n) => n.enabled));
+const failedCount = computed(() => failedNodes.value.length);
+const hasAnyFilter = computed(
+  () =>
+    selectedRegion.value !== "ALL" ||
+    localSubId.value !== "ALL" ||
+    statusFilter.value !== "all" ||
+    Boolean(searchKeyword.value.trim())
+);
 
 const totalPages = computed(() => {
   if (pageSize.value <= 0) return 1;
@@ -388,9 +397,9 @@ function protocolBadgeMeta(raw: string) {
               v-for="tab in ([
                 { k: 'all', l: '全部' },
                 { k: 'healthy', l: '仅健康' },
-                { k: 'failed', l: failedCount > 0 ? `仅异常 (${failedCount})` : '仅异常' },
+                { k: 'failed', l: tabFailedCount > 0 ? `仅异常 (${tabFailedCount})` : '仅异常' },
                 { k: 'enabled', l: '已启用' },
-                { k: 'disabled', l: disabledCount > 0 ? `已停用 (${disabledCount})` : '已停用' }
+                { k: 'disabled', l: tabDisabledCount > 0 ? `已停用 (${tabDisabledCount})` : '已停用' }
               ] as const)"
               :key="tab.k"
               type="button"
@@ -517,7 +526,7 @@ function protocolBadgeMeta(raw: string) {
                       v-if="subNameById[node.subscription_id] && subscriptions.length > 1"
                       class="max-w-[120px] truncate rounded bg-nexus-surface px-1.5 py-[1px] text-xs text-nexus-muted"
                     >
-                      {{ maskAccountAlias(subNameById[node.subscription_id], ui.privacyMask) }}
+                      {{ subNameById[node.subscription_id] }}
                     </span>
                   </div>
                 </div>
@@ -601,7 +610,7 @@ function protocolBadgeMeta(raw: string) {
                 <td class="px-3 py-3">
                   <div class="text-sm font-semibold text-nexus-text">{{ maskAccountAlias(node.name, ui.privacyMask) }}</div>
                   <div v-if="subscriptions.length > 1 && subNameById[node.subscription_id]" class="node-source">
-                    {{ maskAccountAlias(subNameById[node.subscription_id], ui.privacyMask) }}
+                    {{ subNameById[node.subscription_id] }}
                   </div>
                   <div class="mt-0.5 font-mono text-xs text-nexus-muted">
                     {{ maskSensitive(`${node.server_masked}:${node.port}`, ui.privacyMask) }}

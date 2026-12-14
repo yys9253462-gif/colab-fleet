@@ -144,7 +144,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 		_ = os.RemoveAll(dir)
 		return Job{}, err
 	}
-	at, err := s.store.SharedUTC(ctx)
+	at, err := s.sharedNow(ctx)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return Job{}, err

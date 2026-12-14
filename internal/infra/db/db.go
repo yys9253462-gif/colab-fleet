@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math/rand/v2"
@@ -106,7 +107,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 	opts := []goose.ProviderOption{goose.WithDisableGlobalRegistry(true)}
 	if s.Dialect == DialectPostgres {
 		dialect = goose.DialectPostgres
-		locker, err := lock.NewPostgresSessionLocker()
+		// 配置 1 秒轮询、最多等待 60 秒的会话锁超时，避免异常残留会话锁导致启动长时间挂死。
+		locker, err := lock.NewPostgresSessionLocker(lock.WithLockTimeout(1, 60))
 		if err != nil {
 			return err
 		}
@@ -148,39 +150,108 @@ var postgresFinancialRealColumns = []postgresColumnSpec{
 	{Table: "pool_nodes", Column: "cu_per_hour"},
 }
 
+const (
+	postgresFinancialAlterLockTimeoutSQL = "SET LOCAL lock_timeout = '5s'"
+	maxRetryBackoffDelay                 = 5 * time.Second
+)
+
+type postgresTableColumns struct {
+	Table   string
+	Columns []string
+}
+
+func groupedPostgresFinancialColumns() []postgresTableColumns {
+	groups := make([]postgresTableColumns, 0, 5)
+	indexByTable := make(map[string]int, 5)
+	for _, spec := range postgresFinancialRealColumns {
+		idx, ok := indexByTable[spec.Table]
+		if !ok {
+			idx = len(groups)
+			indexByTable[spec.Table] = idx
+			groups = append(groups, postgresTableColumns{Table: spec.Table})
+		}
+		groups[idx].Columns = append(groups[idx].Columns, spec.Column)
+	}
+	return groups
+}
+
+type columnTypeQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func findPostgresRealColumns(ctx context.Context, q columnTypeQuerier, table string, cols []string) ([]string, error) {
+	const typeQuery = `SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`
+	pending := make([]string, 0, len(cols))
+	for _, col := range cols {
+		var dataType string
+		err := q.QueryRowContext(ctx, typeQuery, table, col).Scan(&dataType)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("查询 PostgreSQL 财务列 %s.%s 类型失败: %w", table, col, err)
+		}
+		if strings.EqualFold(strings.TrimSpace(dataType), "real") {
+			pending = append(pending, col)
+		}
+	}
+	return pending, nil
+}
+
+// ensurePostgresDoublePrecisionFinancialColumns 按单表拆分事务、先设 SET LOCAL lock_timeout 再持咨询锁，
+// 并将同表多列合并为单条 ALTER TABLE 升级为 DOUBLE PRECISION，消除多次全表重写与跨表锁队列雪崩。
 func (s *Store) ensurePostgresDoublePrecisionFinancialColumns(ctx context.Context) error {
 	if s == nil || s.SQL == nil || s.Dialect != DialectPostgres {
 		return nil
 	}
+	for _, group := range groupedPostgresFinancialColumns() {
+		// 快速无锁预检：已全部升级为双精度的表直接跳过，不申请写事务或咨询锁。
+		pending, err := findPostgresRealColumns(ctx, s.SQL, group.Table, group.Columns)
+		if err != nil {
+			return err
+		}
+		if len(pending) == 0 {
+			continue
+		}
+
+		if err := s.upgradePostgresTableFinancialColumns(ctx, group.Table, pending); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) upgradePostgresTableFinancialColumns(ctx context.Context, table string, cols []string) error {
 	tx, err := s.SQL.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("启动财务列升级事务失败: %w", err)
+		return fmt.Errorf("启动表 %s 财务列升级事务失败: %w", table, err)
 	}
 	defer tx.Rollback()
-	// Goose 在 Up 返回后已释放迁移锁。后置精度校准必须跨副本串行执行。
-	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1852143733, 24)"); err != nil {
-		return fmt.Errorf("获取财务列升级锁失败: %w", err)
+
+	// 先设置事务级锁等待超时，避免持锁/等锁阻塞线上查询形成连接池雪崩。
+	if _, err := tx.ExecContext(ctx, postgresFinancialAlterLockTimeoutSQL); err != nil {
+		return fmt.Errorf("设置表 %s 财务列升级 lock_timeout 失败: %w", table, err)
 	}
-	const typeQuery = `SELECT data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 AND column_name = $2`
-	for _, col := range postgresFinancialRealColumns {
-		var dataType string
-		err := tx.QueryRowContext(ctx, typeQuery, col.Table, col.Column).Scan(&dataType)
-		if err == sql.ErrNoRows {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("查询 PostgreSQL 财务列 %s.%s 类型失败: %w", col.Table, col.Column, err)
-		}
-		if !strings.EqualFold(strings.TrimSpace(dataType), "real") {
-			continue
-		}
-		alterSQL := fmt.Sprintf(
-			"ALTER TABLE %s ALTER COLUMN %s TYPE DOUBLE PRECISION USING %s::double precision",
-			col.Table, col.Column, col.Column,
-		)
-		if _, err := tx.ExecContext(ctx, alterSQL); err != nil {
-			return fmt.Errorf("升级 PostgreSQL 财务列 %s.%s 为 DOUBLE PRECISION 失败: %w", col.Table, col.Column, err)
-		}
+	// Goose 在 Up 返回后已释放迁移锁，后置精度校准跨副本串行互斥。
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1852143733, 24)"); err != nil {
+		return fmt.Errorf("获取表 %s 财务列升级锁失败: %w", table, err)
+	}
+	// 持锁后二次复核列类型，保证并发滚动升级严格幂等。
+	pending, err := findPostgresRealColumns(ctx, tx, table, cols)
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return tx.Commit()
+	}
+
+	clauses := make([]string, 0, len(pending))
+	for _, col := range pending {
+		clauses = append(clauses, fmt.Sprintf("ALTER COLUMN %s TYPE DOUBLE PRECISION USING %s::double precision", col, col))
+	}
+	alterSQL := fmt.Sprintf("ALTER TABLE %s %s", table, strings.Join(clauses, ", "))
+	if _, err := tx.ExecContext(ctx, alterSQL); err != nil {
+		return fmt.Errorf("升级 PostgreSQL 财务表 %s（%s）为 DOUBLE PRECISION 失败: %w", table, strings.Join(pending, ","), err)
 	}
 	return tx.Commit()
 }
@@ -190,15 +261,19 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.SQL.PingContext(ctx)
 }
 
-// Close 优雅关闭数据库连接。
+// Close 优雅关闭读写数据库连接池，合并返回关闭错误。
 func (s *Store) Close() error {
-	if s == nil || s.SQL == nil {
+	if s == nil {
 		return nil
 	}
+	var readErr, writeErr error
 	if s.ReadSQL != nil {
-		_ = s.ReadSQL.Close()
+		readErr = s.ReadSQL.Close()
 	}
-	return s.SQL.Close()
+	if s.SQL != nil {
+		writeErr = s.SQL.Close()
+	}
+	return errors.Join(readErr, writeErr)
 }
 
 // CheckpointWALPassive 对 SQLite 执行非阻塞 WAL 被动检查点，控制 WAL 文件体积膨胀且绝不阻塞并发读写。
@@ -225,6 +300,7 @@ func buildSQLiteDSN(dbPath string, readOnly bool) string {
 		q.Set("mode", "ro")
 		q.Add("_pragma", "busy_timeout(15000)")
 		q.Add("_pragma", "foreign_keys(ON)")
+		q.Add("_pragma", "cache_size(-16000)")
 		q.Add("_pragma", "temp_store(MEMORY)")
 	} else {
 		q.Set("_txlock", "immediate")
@@ -253,7 +329,14 @@ func RunWithRetry(ctx context.Context, maxRetries int, fn func() error) error {
 		if attempt >= maxRetries || !isRetryableDBError(err) {
 			return err
 		}
-		delay := base*(1<<attempt) + time.Duration(rand.IntN(30))*time.Millisecond
+		shift := attempt
+		if shift > 6 {
+			shift = 6
+		}
+		delay := base*(1<<shift) + time.Duration(rand.IntN(30))*time.Millisecond
+		if delay > maxRetryBackoffDelay {
+			delay = maxRetryBackoffDelay
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

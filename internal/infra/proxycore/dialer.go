@@ -71,6 +71,7 @@ type Dialer struct {
 	outbound         adapter.Outbound
 	fallbacks        []adapter.Outbound
 	cfg              NodeConfig
+	resolver         DNSResolver
 	allowPrivateDest bool
 	closed           bool
 }
@@ -243,8 +244,63 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		fallbacks:        fallbacks,
 		outbound:         out,
 		cfg:              normCfg,
+		resolver:         dOpts.resolver,
 		allowPrivateDest: dOpts.allowPrivateTargetForTest,
 	}, nil
+}
+
+// isTrustedGoogleProxyTarget 判断经代理访问的目标域名是否属于谷歌官方域名白名单。
+// 在本地 DNS 缺失或受污染的环境下，对白名单域名跳过本地 DNS 阻断，由远端代理出口直接解析。
+func isTrustedGoogleProxyTarget(host string) bool {
+	clean := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	for _, suffix := range []string{
+		"google.com",
+		"googleapis.com",
+		"googleusercontent.com",
+		"gstatic.com",
+		"colab.dev",
+		"google.dev",
+	} {
+		if clean == suffix || strings.HasSuffix(clean, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateProxyTargetHost 对经代理发出的目标主机执行静态安全检查与解析后防内网/云元数据纵深校验。
+func validateProxyTargetHost(ctx context.Context, host string, resolver DNSResolver) error {
+	if err := ValidateServerSafe(host); err != nil {
+		return fmt.Errorf("%w：禁止经代理探测内网或云元数据目标地址", err)
+	}
+	clean := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	if _, isIP := ParseObfuscatedIP(clean); isIP {
+		return nil
+	}
+	// 显式注入解析器时对所有域名严格核验；使用系统默认解析器时，跳过谷歌官方受信任域以防本地污染误杀代理。
+	if resolver == nil && isTrustedGoogleProxyTarget(clean) {
+		return nil
+	}
+	activeResolver := resolver
+	if activeResolver == nil {
+		activeResolver = net.DefaultResolver
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	addrs, err := activeResolver.LookupNetIP(lookupCtx, "ip", clean)
+	if err != nil {
+		// 显式解析器或上下文已取消时按真实失败处理；系统默认解析器仅因本地无直连外网 DNS 失败时交由远端代理解析。
+		if resolver != nil {
+			return fmt.Errorf("%w：目标域名解析失败（%s）", ErrSSRFBlocked, MaskServer(clean))
+		}
+		return nil
+	}
+	for _, a := range addrs {
+		if !IsPublicSafeIP(a.Unmap()) {
+			return fmt.Errorf("%w：目标域名解析指向回环、私网或云元数据地址，禁止经代理访问（%s）", ErrSSRFBlocked, MaskServer(clean))
+		}
+	}
+	return nil
 }
 
 // DialContext 实现标准 net.Dialer / http.Transport.DialContext 接口，经由内嵌代理出站建立加密连接。
@@ -260,6 +316,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	out := d.outbound
 	fallbacks := d.fallbacks
 	cfg := d.cfg
+	resolver := d.resolver
 	allowPrivateDest := d.allowPrivateDest
 	d.mu.RUnlock()
 
@@ -268,8 +325,8 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		return nil, fmt.Errorf("目标地址格式不合法：%s", SanitizeError(addr, 80))
 	}
 	if !allowPrivateDest {
-		if err := ValidateServerSafe(host); err != nil {
-			return nil, fmt.Errorf("%w：禁止经代理探测内网或云元数据目标地址", err)
+		if err := validateProxyTargetHost(ctx, host, resolver); err != nil {
+			return nil, err
 		}
 	}
 
@@ -281,9 +338,13 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		if d.IsClosed() {
+			return nil, ErrDialerClosed
+		}
 		attempt := ctx
 		var cancel context.CancelFunc
-		if left := len(fallbacks) - index; left > 0 {
+		left := len(fallbacks) - index
+		if left > 0 {
 			budget := defaultDialAttemptBudget
 			if deadline, ok := ctx.Deadline(); ok {
 				remaining := time.Until(deadline)
@@ -295,18 +356,36 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			if budget > 0 {
 				attempt, cancel = context.WithTimeout(ctx, budget)
 			}
+		} else if len(fallbacks) > 0 {
+			// 多候补场景下若外层未设截止时间，对末位出口也施加合理上限，避免遇丢包黑洞长期挂死。
+			if _, hasDL := ctx.Deadline(); !hasDL {
+				attempt, cancel = context.WithTimeout(ctx, defaultDialAttemptBudget*2)
+			}
 		}
 		conn, err := out.DialContext(attempt, network, dest)
 		if cancel != nil {
 			cancel()
 		}
 		if err == nil {
+			if d.IsClosed() {
+				_ = conn.Close()
+				return nil, ErrDialerClosed
+			}
 			return conn, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if d.IsClosed() {
+			return nil, fmt.Errorf("%w：%s", ErrDialerClosed, ScrubSecrets(err.Error(), cfg))
+		}
 		if index == len(fallbacks) {
+			if errors.Is(err, ErrDialerClosed) {
+				return nil, fmt.Errorf("%w：%s", ErrDialerClosed, ScrubSecrets(err.Error(), cfg))
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return nil, fmt.Errorf("经由代理连接失败（%w）：%s", net.ErrClosed, ScrubSecrets(err.Error(), cfg))
+			}
 			return nil, fmt.Errorf("经由代理连接失败：%s", ScrubSecrets(err.Error(), cfg))
 		}
 		out = fallbacks[index]

@@ -19,7 +19,7 @@ const (
 
 // 从数据库确认任务仍归执行者所有。写入长时间不可用时，应在回收阈值之前停止继续申请。
 func (s *Service) watchOwner(ctx context.Context, id string, cancel context.CancelFunc) {
-	last := time.Now()
+	last := s.nowUTC()
 	tick := time.NewTicker(ownerHeartbeatInterval)
 	defer tick.Stop()
 	for {
@@ -35,8 +35,8 @@ func (s *Service) watchOwner(ctx context.Context, id string, cancel context.Canc
 					cancel()
 					return
 				}
-				last = time.Now()
-			} else if time.Since(last) > staleOwnerLimit/2 {
+				last = s.nowUTC()
+			} else if s.nowUTC().Sub(last) > staleOwnerLimit/2 {
 				cancel()
 				return
 			}
@@ -88,7 +88,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, owner_heartbeat_at FROM racer_tasks WHERE status IN `+ActiveTaskStatusesSQL,
+		`SELECT id, owner_heartbeat_at, COALESCE(created_at, '') FROM racer_tasks WHERE status IN `+ActiveTaskStatusesSQL,
 	)
 	if err != nil {
 		return err
@@ -96,16 +96,18 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 	defer rows.Close()
 
 	type candidate struct {
-		id    string
-		stamp string
+		id        string
+		stamp     string
+		malformed bool
 	}
 	var pending []candidate
 	for rows.Next() {
 		var (
-			id string
-			hb sql.NullString
+			id        string
+			hb        sql.NullString
+			createdAt string
 		)
-		if err := rows.Scan(&id, &hb); err != nil {
+		if err := rows.Scan(&id, &hb, &createdAt); err != nil {
 			return err
 		}
 		s.mu.RLock()
@@ -114,16 +116,33 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 		if owned {
 			continue
 		}
-		// 旧控制面不会续心跳，也不会出现在本进程的 activeCancels 中。
-		// 创建时间无法证明任务已经停止，只允许回收曾有可解析心跳的任务。
-		if !hb.Valid || strings.TrimSpace(hb.String) == "" {
+		// 旧控制面不会续心跳（库中为 NULL 或空串），也不会出现在本进程的 activeCancels 中。
+		// 严格保留 478d0e7 滚动升级保护约定：严禁仅凭创建时间回收 NULL/空串旧任务。
+		if !hb.Valid || hb.String == "" {
 			continue
 		}
-		at, ok := core.ParseUTCTimestamp(hb.String)
-		if !ok || !at.Before(cutoff) {
-			continue
+		trimmedHB := strings.TrimSpace(hb.String)
+		if trimmedHB != "" {
+			if at, ok := core.ParseUTCTimestamp(trimmedHB); ok {
+				if !at.Before(cutoff) {
+					continue
+				}
+				pending = append(pending, candidate{id: id, stamp: hb.String})
+				continue
+			}
 		}
-		pending = append(pending, candidate{id: id, stamp: hb.String})
+		// 纯空白心跳串或无法解析的畸形非空时间戳：退化按 created_at 兜底判定，若超期或创建时间同样畸形则告警回收防永久占坑。
+		if trimmedCreated := strings.TrimSpace(createdAt); trimmedCreated != "" {
+			if cat, ok := core.ParseUTCTimestamp(trimmedCreated); ok && !cat.Before(cutoff) {
+				continue
+			}
+		}
+		rawDesc := "(纯空白)"
+		if trimmedHB != "" {
+			rawDesc = SanitizeErrorText(trimmedHB, 64)
+		}
+		log.Printf("[星穹二代] 检测到抢卡任务 %s 存在空白或畸形心跳时间戳（%s），已纳入失联任务回收", id, rawDesc)
+		pending = append(pending, candidate{id: id, stamp: hb.String, malformed: true})
 	}
 	if err := rows.Err(); err != nil {
 		return err

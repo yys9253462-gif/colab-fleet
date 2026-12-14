@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,9 +104,17 @@ func TestCredentialTransferLegacyOrigin(t *testing.T) {
 			if name == "演练网页" {
 				a.Credentials = map[string]any{"type": "simulation_oauth_pkce", "mode": "simulation"}
 			} else {
-				a.CLIFiles = map[string]string{"settings.json": "e30="}
 				if name == "网页命令行" {
+					a.CLIFiles = map[string]string{
+						"settings.json": "e30=",
+						"web-adc.json":  base64.StdEncoding.EncodeToString([]byte(`{"type":"authorized_user","refresh_token":"FAKE-LEGACY-WEB-TEST-ONLY"}`)),
+					}
 					a.Credentials = map[string]any{"colab_api": "public_v1beta", "mode": "live", "google_email": a.Email}
+				} else {
+					a.CLIFiles = map[string]string{
+						"settings.json":                                "e30=",
+						".local/share/python_keyring/keyring_pass.cfg": base64.StdEncoding.EncodeToString([]byte("[google_2Dcolab_2Dcli]\noauth_5ftoken = FAKE-LEGACY-NATIVE-TEST-ONLY\n")),
+					}
 				}
 			}
 			raw, err := plainTransfer(transferPayload{Accounts: []transferAccount{a}}, dst.now())

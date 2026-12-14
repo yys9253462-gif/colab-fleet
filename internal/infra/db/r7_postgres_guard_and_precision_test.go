@@ -78,11 +78,12 @@ func TestProxiesServiceContainsNoSQLiteRowid(t *testing.T) {
 }
 
 type fakePGColumnState struct {
-	mu        sync.Mutex
-	colTypes  map[string]string
-	alters    []string
-	locked    bool
-	lockCount int
+	mu               sync.Mutex
+	colTypes         map[string]string
+	alters           []string
+	locked           bool
+	lockCount        int
+	lockTimeoutCount int
 }
 
 type fakePGDriver struct {
@@ -121,6 +122,10 @@ func (c *fakePGConn) QueryContext(_ context.Context, query string, args []driver
 func (c *fakePGConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
+	if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(query)), "SET LOCAL LOCK_TIMEOUT") {
+		c.state.lockTimeoutCount++
+		return driver.RowsAffected(0), nil
+	}
 	if strings.Contains(query, "pg_advisory_xact_lock") {
 		c.state.locked = true
 		c.state.lockCount++
@@ -131,8 +136,8 @@ func (c *fakePGConn) ExecContext(_ context.Context, query string, _ []driver.Nam
 	}
 	c.state.alters = append(c.state.alters, query)
 	for _, spec := range postgresFinancialRealColumns {
-		prefix := "ALTER TABLE " + spec.Table + " ALTER COLUMN " + spec.Column + " TYPE DOUBLE PRECISION"
-		if strings.HasPrefix(query, prefix) {
+		if strings.HasPrefix(query, "ALTER TABLE "+spec.Table+" ") &&
+			strings.Contains(query, "ALTER COLUMN "+spec.Column+" TYPE DOUBLE PRECISION") {
 			c.state.colTypes[spec.Table+"."+spec.Column] = "double precision"
 		}
 	}
@@ -194,13 +199,16 @@ func TestPostgresFinancialColumnsIdempotentDoublePrecisionUpgrade(t *testing.T) 
 		t.Fatalf("SQLite 方言绝不能执行 ALTER TABLE，实际执行了 %d 次", len(state.alters))
 	}
 
-	// 2. PostgreSQL 首次执行：精确升级 7 个仍为 real 的列，跳过已是 double precision 的列。
+	// 2. PostgreSQL 首次执行：按 4 张含 real 列的表合并为 4 条 ALTER TABLE 升级全部 7 列，跳过已是 double precision 的列。
 	pgStore := &Store{SQL: pgDB, Dialect: DialectPostgres}
 	if err := pgStore.ensurePostgresDoublePrecisionFinancialColumns(ctx); err != nil {
 		t.Fatalf("PostgreSQL 财务列升级失败: %v", err)
 	}
-	if len(state.alters) != 7 {
-		t.Fatalf("期望精确执行 7 条 DOUBLE PRECISION 升级语句，实际 %d 条: %v", len(state.alters), state.alters)
+	if len(state.alters) != 4 {
+		t.Fatalf("期望 4 张表合并执行 4 条 DOUBLE PRECISION 升级语句，实际 %d 条: %v", len(state.alters), state.alters)
+	}
+	if state.lockTimeoutCount != 4 {
+		t.Fatalf("期望每张表升级事务均设置 SET LOCAL lock_timeout（共 4 次），实际 %d 次", state.lockTimeoutCount)
 	}
 	for _, stmt := range state.alters {
 		if strings.Contains(stmt, "burn_rate_per_hour") {
@@ -208,6 +216,11 @@ func TestPostgresFinancialColumnsIdempotentDoublePrecisionUpgrade(t *testing.T) 
 		}
 		if !strings.Contains(stmt, "TYPE DOUBLE PRECISION USING") {
 			t.Fatalf("ALTER 语句缺少安全显式 USING 双精度转换: %s", stmt)
+		}
+	}
+	for col, dt := range state.colTypes {
+		if dt != "double precision" {
+			t.Fatalf("列 %s 未升级为 double precision，实际 %q", col, dt)
 		}
 	}
 

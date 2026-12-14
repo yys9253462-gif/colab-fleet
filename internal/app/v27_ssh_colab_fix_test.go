@@ -353,7 +353,7 @@ func TestV27LoadTunnelOptsProxyRefreshWindowAndErrors(t *testing.T) {
 	if _, err := store.SQL.ExecContext(ctx, `UPDATE accounts SET proxy_encrypted = ? WHERE id = 'acc-own'`, liveProxyEnc); err != nil {
 		t.Fatal(err)
 	}
-	kaOpts, kaExp := bridge.buildKeepAliveTunnelOpts(ctx, "node-own-proxy", "acc-own", false, &colab.ListedAssignment{
+	kaOpts, kaExp, kaErr := bridge.buildKeepAliveTunnelOpts(ctx, "node-own-proxy", "acc-own", false, &colab.ListedAssignment{
 		Endpoint: "ep-own",
 		RuntimeProxyInfo: colab.RuntimeProxyInfo{
 			URL:                   "https://runtime-keepalive.colab.invalid",
@@ -361,8 +361,8 @@ func TestV27LoadTunnelOptsProxyRefreshWindowAndErrors(t *testing.T) {
 			TokenExpiresInSeconds: 3600,
 		},
 	})
-	if kaOpts.OutboundProxyURL != mockProxy.URL || kaExp == "" {
-		t.Fatalf("PingKeepAlive 构造的隧道选项未透传账号专属代理: opts=%+v exp=%q", kaOpts, kaExp)
+	if kaErr != nil || kaOpts.OutboundProxyURL != mockProxy.URL || kaExp == "" {
+		t.Fatalf("PingKeepAlive 构造的隧道选项未透传账号专属代理: opts=%+v exp=%q err=%v", kaOpts, kaExp, kaErr)
 	}
 	kaOpts.HandshakeTimeout = 2 * time.Second
 	_, _ = tunnels.ExecCommand(ctx, kaOpts, "echo probe")

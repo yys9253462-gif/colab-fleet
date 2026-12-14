@@ -184,10 +184,11 @@ type NodeProbeItem struct {
 
 // TestNodesResult 汇总批量测活的整体结果与逐节点明细。
 type TestNodesResult struct {
-	Tested  int                `json:"tested" doc:"本次参与测活的节点总数"`
-	Healthy int                `json:"healthy" doc:"测活通过节点数"`
-	Failed  int                `json:"failed" doc:"测活失败节点数"`
-	Message string             `json:"message" doc:"中文测活汇总文案"`
-	Results []NodeProbeItem    `json:"results" doc:"逐节点测活结果明细"`
-	Regions []RegionSummaryOut `json:"regions" doc:"刷新后的按地区汇总"`
+	Tested    int                `json:"tested" doc:"本次参与测活的节点总数"`
+	Healthy   int                `json:"healthy" doc:"测活通过节点数"`
+	Failed    int                `json:"failed" doc:"测活失败节点数"`
+	Cancelled int                `json:"cancelled,omitempty" doc:"因上下文取消而未落库的节点数"`
+	Message   string             `json:"message" doc:"中文测活汇总文案"`
+	Results   []NodeProbeItem    `json:"results" doc:"逐节点测活结果明细"`
+	Regions   []RegionSummaryOut `json:"regions" doc:"刷新后的按地区汇总"`
 }

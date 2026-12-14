@@ -5521,6 +5521,10 @@
             "description": "运行状态：running/warm/stopped/orphan/error",
             "type": "string"
           },
+          "stopped_at": {
+            "description": "节点首次停机时刻（UTC，停机后不可变）",
+            "type": "string"
+          },
           "updated_at": {
             "description": "节点更新时间",
             "type": "string"
@@ -5597,6 +5601,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "retained_stopped_nodes": {
+            "description": "72 小时对账保留窗内已确认停机的云端显卡数",
+            "format": "int64",
+            "type": "integer"
+          },
           "running_nodes": {
             "description": "运行中节点数",
             "format": "int64",
@@ -5613,7 +5622,7 @@
             "type": "number"
           },
           "total_nodes": {
-            "description": "节点总数",
+            "description": "有效纳管节点总数（不含 72 小时停机护账留痕云卡）",
             "format": "int64",
             "type": "integer"
           },
@@ -5635,6 +5644,7 @@
         },
         "required": [
           "total_nodes",
+          "retained_stopped_nodes",
           "running_nodes",
           "warm_nodes",
           "orphan_nodes",
@@ -7044,6 +7054,14 @@
             "description": "UTF-8 文件正文",
             "type": "string"
           },
+          "etag": {
+            "description": "文件内容 SHA-256 校验标识，可用于保存乐观锁",
+            "type": "string"
+          },
+          "modified_at": {
+            "description": "文件最后修改时间（UTC ISO）",
+            "type": "string"
+          },
           "node_id": {
             "description": "节点编号",
             "type": "string"
@@ -7071,6 +7089,10 @@
         "properties": {
           "is_dir": {
             "description": "是否为目录",
+            "type": "boolean"
+          },
+          "is_symlink": {
+            "description": "是否为符号链接（不穿透链接判定目录）",
             "type": "boolean"
           },
           "modified_at": {
@@ -7153,8 +7175,16 @@
       "RemoteFileMutationResult": {
         "additionalProperties": false,
         "properties": {
+          "etag": {
+            "description": "写入后的文件内容 SHA-256 校验标识",
+            "type": "string"
+          },
           "message": {
             "description": "中文操作回执",
+            "type": "string"
+          },
+          "modified_at": {
+            "description": "写入后的最后修改时间（UTC ISO）",
             "type": "string"
           },
           "ok": {
@@ -7183,6 +7213,16 @@
         "properties": {
           "content": {
             "description": "文件文本内容",
+            "type": "string"
+          },
+          "expected_etag": {
+            "description": "可选乐观锁：期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突",
+            "maxLength": 128,
+            "type": "string"
+          },
+          "expected_modified_at": {
+            "description": "可选乐观锁：期望的当前文件最后修改时间（UTC ISO），不匹配时返回 409 冲突",
+            "maxLength": 64,
             "type": "string"
           },
           "path": {
@@ -7662,14 +7702,17 @@
           },
           "command": {
             "description": "新命令正文",
+            "maxLength": 4096,
             "type": "string"
           },
           "description": {
             "description": "新用途说明",
+            "maxLength": 240,
             "type": "string"
           },
           "title": {
             "description": "新书签标题",
+            "maxLength": 80,
             "type": "string"
           }
         },
@@ -7678,6 +7721,10 @@
       "SshHostPinBody": {
         "additionalProperties": false,
         "properties": {
+          "corrupted": {
+            "description": "已存主机指纹记录是否损坏（损坏时建议核实主机身份后重置指纹）",
+            "type": "boolean"
+          },
           "fingerprint": {
             "description": "已钉扎的公开主机指纹",
             "type": "string"
@@ -7688,6 +7735,10 @@
           },
           "key_type": {
             "description": "已钉扎的公钥算法类型",
+            "type": "string"
+          },
+          "message": {
+            "description": "中文状态说明",
             "type": "string"
           },
           "node_id": {
@@ -7713,6 +7764,16 @@
       "SshHostPinResetBody": {
         "additionalProperties": false,
         "properties": {
+          "affected_node_ids": {
+            "description": "共享同一规范化主机与端口、同步失效隧道的全部自有安全外壳节点编号",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "cleared": {
             "description": "是否实际清除了历史已钉扎指纹",
             "type": "boolean"
@@ -8518,6 +8579,11 @@
       "TestNodesResult": {
         "additionalProperties": false,
         "properties": {
+          "cancelled": {
+            "description": "因上下文取消而未落库的节点数",
+            "format": "int64",
+            "type": "integer"
+          },
           "failed": {
             "description": "测活失败节点数",
             "format": "int64",
@@ -8670,7 +8736,7 @@
             "type": "number"
           },
           "lock_holder": {
-            "description": "更新独占锁持有者（空串表示释放锁）",
+            "description": "已禁止通过局部更新修改独占锁，请改用专用认领/解锁接口",
             "maxLength": 64,
             "type": "string"
           },
@@ -9145,7 +9211,7 @@
             ]
           },
           "has_secret": {
-            "description": "是否已配置签名密钥",
+            "description": "是否已配置签名密钥（当前版本未启用回调签名，恒为 false）",
             "type": "boolean"
           },
           "id": {
@@ -10642,16 +10708,15 @@
     },
     "/api/auth/change-password": {
       "post": {
-        "description": "当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401。",
+        "description": "当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401，连续输错触发防爆破锁定时返回 429。",
         "operationId": "post-auth-change-password",
         "parameters": [
           {
-            "description": "管理员会话令牌",
+            "description": "管理员会话令牌（Bearer）",
             "in": "header",
             "name": "Authorization",
-            "required": true,
             "schema": {
-              "description": "管理员会话令牌",
+              "description": "管理员会话令牌（Bearer）",
               "type": "string"
             }
           }
@@ -10706,6 +10771,16 @@
               }
             },
             "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Too Many Requests"
           },
           "500": {
             "content": {
@@ -11117,12 +11192,11 @@
         "operationId": "post-auth-stream-ticket",
         "parameters": [
           {
-            "description": "管理员会话令牌",
+            "description": "管理员会话令牌（Bearer）",
             "in": "header",
             "name": "Authorization",
-            "required": true,
             "schema": {
-              "description": "管理员会话令牌",
+              "description": "管理员会话令牌（Bearer）",
               "type": "string"
             }
           }

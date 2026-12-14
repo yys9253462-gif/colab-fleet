@@ -2,6 +2,7 @@
 # 星穹算力台二代：平台级多模态（生图/音画视频/语音与音乐）隔离虚拟环境与防毒扩展补装启动脚本
 set -e
 set -f
+umask 077
 
 export NEXUS_MM_MODALITY="{{MODALITY}}"
 export NEXUS_MM_REPO="{{MODEL_ID}}"
@@ -35,10 +36,31 @@ if [ -n "${NEXUS_HF_TOKEN:-}" ]; then
   export HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN"
 fi
 
-# 阶段 A：先写入多模态 FastAPI/Uvicorn 服务端源码与独立后台 runner（把重型依赖安装全部并入后台，避免 180s 前台 SSH 超时）
-SERVER_SCRIPT="/tmp/nexus_mm_server_${NEXUS_MM_PORT}.py"
-RUNNER_SCRIPT="/tmp/nexus_mm_runner_${NEXUS_MM_PORT}.sh"
-LOG_FILE="/tmp/nexus_mm_${NEXUS_MM_PORT}.log"
+# 阶段 A：在用户私有 0700 目录写入多模态 FastAPI/Uvicorn 服务端源码与后台 runner（拆清有效 HOME 与 /tmp 回退分支，绝不对 /tmp 或 / 执行 chmod）
+_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
+if [ -n "${NEXUS_RUN_DIR:-}" ]; then
+  _nr="$NEXUS_RUN_DIR"; while [ "$_nr" != "/" ] && [ "${_nr%/}" != "$_nr" ]; do _nr="${_nr%/}"; done
+  case "$_nr" in ""|/|/tmp) echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1 ;; esac
+  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
+  mkdir -p "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+elif [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
+  NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
+  for _nd in "$_nh/.cache" "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"; do
+    [ ! -L "$_nd" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
+    [ -e "$_nd" ] || mkdir -m 700 "$_nd" 2>/dev/null || true
+    [ -d "$_nd" ] && [ ! -L "$_nd" ] && [ -O "$_nd" ] || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+  done
+  chmod 700 "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"
+else
+  NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
+  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }
+  [ -e "$NEXUS_RUN_DIR" ] || mkdir -m 700 "$NEXUS_RUN_DIR" 2>/dev/null || true
+  [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+fi
+export NEXUS_RUN_DIR
+SERVER_SCRIPT="${NEXUS_RUN_DIR}/nexus_mm_server_${NEXUS_MM_PORT}.py"
+RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_mm_runner_${NEXUS_MM_PORT}.sh"
+LOG_FILE="${NEXUS_RUN_DIR}/nexus_mm_${NEXUS_MM_PORT}.log"
 rm -f "$SERVER_SCRIPT" "$RUNNER_SCRIPT"
 cat <<'__NEXUS_MM_SERVER__' > "$SERVER_SCRIPT"
 {{MULTIMODAL_SERVER_PY}}
@@ -49,6 +71,8 @@ cat <<'__NEXUS_MM_RUNNER__' > "$RUNNER_SCRIPT"
 #!/usr/bin/env bash
 set -e
 set -f
+umask 077
+echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_MM_PORT}.pid" 2>/dev/null || true
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE="1"
 export HF_HUB_DOWNLOAD_TIMEOUT="60"
@@ -91,7 +115,10 @@ NEXUS_MISSING_PKGS=$("$NEXUS_MM_PY" - {{INSTALL_PKGS}} <<'__NEXUS_MM_PKG_CHK__'
 import importlib.metadata as md, re, sys
 missing = []
 for pkg in sys.argv[1:]:
-    # 支持 name==1.2 / name>=1 / name[extra] 写法：先取包名查已装版本，再按版本约束比对，避免每次都判缺失重复安装。
+    # 含可选扩展 [extra] 的依赖保守走安装检查，防止漏装扩展子依赖；其余按包名与版本约束精确核验。
+    if "[" in pkg:
+        missing.append(pkg)
+        continue
     name = re.split(r"[\[<>=!~;\s]", pkg, maxsplit=1)[0]
     try:
         installed = md.version(name)
@@ -213,7 +240,7 @@ if ! "$NEXUS_MM_PY" -c "import {{VERIFY_IMPORTS}}" >/dev/null 2>&1; then
   exit 1
 fi
 
-export NEXUS_MM_PATH_FILE="/tmp/nexus_mm_path_${NEXUS_MM_PORT}.txt"
+export NEXUS_MM_PATH_FILE="${NEXUS_RUN_DIR}/nexus_mm_path_${NEXUS_MM_PORT}.txt"
 rm -f "$NEXUS_MM_PATH_FILE"
 "$NEXUS_MM_PY" - <<'__NEXUS_MM_DOWNLOADER__'
 {{MM_DOWNLOADER_PY}}
@@ -275,11 +302,11 @@ __NEXUS_DIFFUSERS_PREFLIGHT__
 fi
 
 echo "[星穹多模态] 权重已就绪，正在拉起并预加载 HTTP 服务（端口 ${NEXUS_MM_PORT}）..."
-exec "$NEXUS_MM_PY" "/tmp/nexus_mm_server_${NEXUS_MM_PORT}.py"
+exec "$NEXUS_MM_PY" "${NEXUS_RUN_DIR}/nexus_mm_server_${NEXUS_MM_PORT}.py"
 __NEXUS_MM_RUNNER__
 chmod 700 "$RUNNER_SCRIPT"
-[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
 {{PORT_GUARD_BLOCK}}
+[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
 nohup bash "$RUNNER_SCRIPT" > "$LOG_FILE" 2>&1 &
 sleep 2
 tail -n 25 "$LOG_FILE" 2>/dev/null || true

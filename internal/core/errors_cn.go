@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/danielgtaylor/huma/v2"
 )
@@ -53,8 +54,22 @@ func HumanizeInternalError(fallback string, err error) string {
 		return "缺少必填字段，请补全信息后重试"
 	case strings.Contains(lower, "sqlite_busy"),
 		strings.Contains(lower, "database is locked"),
-		strings.Contains(lower, "database table is locked"):
-		return "数据库当前正忙，请稍候片刻再试"
+		strings.Contains(lower, "database table is locked"),
+		strings.Contains(lower, "deadlock detected"),
+		strings.Contains(lower, "40p01"),
+		strings.Contains(lower, "could not serialize access"),
+		strings.Contains(lower, "40001"),
+		strings.Contains(lower, "lock timeout"),
+		strings.Contains(lower, "55p03"),
+		strings.Contains(lower, "could not obtain lock"):
+		return "数据库当前正忙或发生并发冲突，请稍候片刻再试"
+	case strings.Contains(lower, "violates check constraint"),
+		strings.Contains(lower, "check constraint failed"):
+		return "输入数据不符合业务约束条件，请检查后重试"
+	case strings.Contains(lower, "out of range for type"),
+		strings.Contains(lower, "value too long for type"),
+		strings.Contains(lower, "numeric field overflow"):
+		return "输入数值或长度超出允许范围，请调整后重试"
 	case strings.Contains(lower, "sql: no rows"):
 		return "未找到目标记录，可能已被删除"
 	case strings.Contains(lower, "context deadline exceeded"),
@@ -126,14 +141,84 @@ func TranslateValidationMessageCN(raw string) string {
 		return "必须为数组列表"
 	case strings.Contains(lower, "expected object"):
 		return "必须为对象结构"
+	case strings.Contains(lower, "rfc 3339"),
+		strings.Contains(lower, "date-time"),
+		strings.Contains(lower, "expected string to be date"):
+		return "时间格式不正确，请使用标准时间格式（如 2026-01-01T00:00:00Z）"
+	case strings.Contains(lower, "rfc 3986"),
+		strings.Contains(lower, "expected string to be uri"),
+		strings.Contains(lower, "expected string to be url"):
+		return "链接地址格式不正确，请检查后重试"
+	case strings.Contains(lower, "expected string to be ipv4"),
+		strings.Contains(lower, "expected string to be ipv6"),
+		strings.Contains(lower, "expected string to be ip"):
+		return "地址格式不正确，请输入有效的网络地址"
+	case strings.Contains(lower, "expected string to be uuid"):
+		return "唯一标识格式不正确"
+	case strings.Contains(lower, "cannot unmarshal"):
+		return "请求字段类型不匹配，请检查输入格式后重试"
+	case strings.Contains(lower, "unknown field"):
+		return "请求体包含不支持的字段，请检查后重试"
 	case strings.Contains(lower, "error parsing json"),
 		strings.Contains(lower, "invalid character"),
-		strings.Contains(lower, "unexpected end of json"):
+		strings.Contains(lower, "unexpected end of json"),
+		strings.Contains(lower, "unexpected eof"):
 		return "请求体 JSON 格式有误，请检查语法后重试"
 	case strings.Contains(lower, "validation failed"):
 		return "请求参数校验未通过，请检查输入格式与范围"
 	default:
-		return trimmed
+		if containsChinese(trimmed) {
+			return trimmed
+		}
+		return "请求参数格式或取值不符合要求，请检查后重试"
+	}
+}
+
+func containsChinese(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func chineseHTTPStatusTitle(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "请求参数无效"
+	case http.StatusUnauthorized:
+		return "未授权访问"
+	case http.StatusForbidden:
+		return "无权访问"
+	case http.StatusNotFound:
+		return "资源不存在"
+	case http.StatusMethodNotAllowed:
+		return "请求方法不被允许"
+	case http.StatusRequestTimeout:
+		return "请求超时"
+	case http.StatusConflict:
+		return "资源状态冲突"
+	case http.StatusPreconditionFailed:
+		return "前置条件未满足"
+	case http.StatusRequestEntityTooLarge:
+		return "请求体过大"
+	case http.StatusUnsupportedMediaType:
+		return "不支持的媒体类型"
+	case http.StatusUnprocessableEntity:
+		return "参数校验未通过"
+	case http.StatusTooManyRequests:
+		return "请求过于频繁"
+	case http.StatusInternalServerError:
+		return "服务端内部异常"
+	case http.StatusBadGateway:
+		return "上游网关异常"
+	case http.StatusServiceUnavailable:
+		return "服务暂不可用"
+	case http.StatusGatewayTimeout:
+		return "上游响应超时"
+	default:
+		return "请求处理异常"
 	}
 }
 
@@ -160,6 +245,7 @@ func InstallHumaChineseErrors() {
 				}
 			}
 
+			title := chineseHTTPStatusTitle(status)
 			detailMsg := strings.TrimSpace(msg)
 			lowerMsg := strings.ToLower(detailMsg)
 			switch {
@@ -167,34 +253,14 @@ func InstallHumaChineseErrors() {
 				detailMsg = "请求参数校验未通过，请检查输入格式与范围"
 			case lowerMsg == "error unmarshaling json" || strings.HasPrefix(lowerMsg, "error parsing json"):
 				detailMsg = "请求体 JSON 解析失败，请检查请求格式"
-			case detailMsg == "":
-				detailMsg = http.StatusText(status)
+			case detailMsg == "" || strings.EqualFold(detailMsg, http.StatusText(status)):
+				detailMsg = title
 			default:
 				if status == http.StatusUnprocessableEntity || status == http.StatusBadRequest {
 					detailMsg = TranslateValidationMessageCN(detailMsg)
+				} else if !containsChinese(detailMsg) {
+					detailMsg = title
 				}
-			}
-
-			title := http.StatusText(status)
-			switch status {
-			case http.StatusBadRequest:
-				title = "请求参数无效"
-			case http.StatusUnauthorized:
-				title = "未授权访问"
-			case http.StatusForbidden:
-				title = "无权访问"
-			case http.StatusNotFound:
-				title = "资源不存在"
-			case http.StatusConflict:
-				title = "资源状态冲突"
-			case http.StatusUnprocessableEntity:
-				title = "参数校验未通过"
-			case http.StatusTooManyRequests:
-				title = "请求过于频繁"
-			case http.StatusInternalServerError:
-				title = "服务端内部异常"
-			case http.StatusServiceUnavailable:
-				title = "服务暂不可用"
 			}
 
 			return &huma.ErrorModel{

@@ -1,28 +1,100 @@
-// 本文件封装单次任务的拨号器管理、已确认分配的运行时补释和提供方报错转换。
+// 本文件封装单次任务的共享拨号器池（代际防回写、并发建连合并、引用计数延迟关闭）、已确认分配的运行时补释和提供方报错转换。
 package racer
 
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"time"
 )
 
-// dialerPool 管理单次抢卡任务期间按需创建的全部代理拨号器，确保故障时立即驱逐并在任务结束时 100% 关闭零泄漏。
+// defaultEvictCloseTimeout 被驱逐的共享拨号器若仍有在途请求未返回，超过此兜底宽限后强制关闭底层连接，避免极端挂死导致资源泄漏。
+const defaultEvictCloseTimeout = 90 * time.Second
+
+type pooledDialer struct {
+	nodeID     string
+	gen        uint64
+	dial       DialFunc
+	closeFn    func() error
+	refs       int
+	retired    bool
+	closed     bool
+	evictTimer *time.Timer
+	closeOnce  sync.Once
+}
+
+func (d *pooledDialer) closeUnderlying() {
+	if d == nil {
+		return
+	}
+	d.closeOnce.Do(func() {
+		if d.evictTimer != nil {
+			d.evictTimer.Stop()
+		}
+		if d.closeFn != nil {
+			_ = d.closeFn()
+		}
+	})
+}
+
+// dialerLease 表示单路探测协程对某代共享代理拨号器的借用租约，协程退出时必须调用 release 归还引用计数。
+type dialerLease struct {
+	pool    *dialerPool
+	entry   *pooledDialer
+	dial    DialFunc
+	gen     uint64
+	relOnce sync.Once
+}
+
+func (l *dialerLease) release() {
+	if l == nil || l.pool == nil || l.entry == nil {
+		return
+	}
+	l.relOnce.Do(func() {
+		l.pool.releaseEntry(l.entry)
+	})
+}
+
+type inflightDial struct {
+	gen     uint64
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	entry   *pooledDialer
+	err     error
+}
+
+// dialerPool 管理单次抢卡任务期间按需创建与静态回退的全部代理拨号器：
+// 1. 按 nodeID 使用 singleflight 合并同轮并发建连，杜绝多账号重复建连浪费套接字；
+// 2. 按 nodeID 维护递增代际编号 gen，建连期间若触发驱逐绝不将旧代坏拨号器回写活跃表；
+// 3. evict 时仅移出活跃表并标记弃用，通过引用计数等待同轮健康在途使用者全部释放（或兜底超时）后再关闭，杜绝暴力切断雪崩；
+// 4. 任务结束 closeAll 时 100% 关闭全部活跃、弃用及未领用拨号器实现零泄漏。
 type dialerPool struct {
-	mu      sync.Mutex
-	dials   map[string]DialFunc
-	nodeCl  map[string]func() error
-	closers []func() error
-	seenCl  map[string]struct{}
+	mu            sync.Mutex
+	closed        bool
+	evictTimeout  time.Duration
+	gens          map[string]uint64
+	active        map[string]*pooledDialer
+	inflight      map[string]*inflightDial
+	retired       map[*pooledDialer]struct{}
+	evictedStatic map[string]bool
+	unusedClosers map[string]func() error
+	closers       []func() error
+	seenCl        map[string]struct{}
 }
 
 func newDialerPool() *dialerPool {
 	return &dialerPool{
-		dials:  make(map[string]DialFunc),
-		nodeCl: make(map[string]func() error),
-		seenCl: make(map[string]struct{}),
+		evictTimeout:  defaultEvictCloseTimeout,
+		gens:          make(map[string]uint64),
+		active:        make(map[string]*pooledDialer),
+		inflight:      make(map[string]*inflightDial),
+		retired:       make(map[*pooledDialer]struct{}),
+		evictedStatic: make(map[string]bool),
+		unusedClosers: make(map[string]func() error),
+		seenCl:        make(map[string]struct{}),
 	}
 }
 
@@ -31,93 +103,373 @@ func (p *dialerPool) registerSlotClosers(slots []RegionExitSlot) {
 	defer p.mu.Unlock()
 	for _, sl := range slots {
 		for _, cand := range sl.Candidates {
-			if cand.Close != nil {
-				key := "slot:" + cand.NodeID
-				if _, ok := p.seenCl[key]; !ok {
-					p.seenCl[key] = struct{}{}
-					p.closers = append(p.closers, cand.Close)
+			if cand.Close == nil {
+				continue
+			}
+			cleanID := strings.TrimSpace(cand.NodeID)
+			if cleanID != "" && cand.Dial != nil && cand.OpenDialer == nil {
+				// 静态拨号器在被首次领用前暂存关闭钩子，领用后转交 pooledDialer 按引用计数统一管理，避免重复关闭。
+				if _, exists := p.unusedClosers[cleanID]; !exists {
+					p.unusedClosers[cleanID] = cand.Close
 				}
+				continue
+			}
+			key := "slot:" + cleanID
+			if _, ok := p.seenCl[key]; !ok {
+				p.seenCl[key] = struct{}{}
+				p.closers = append(p.closers, cand.Close)
 			}
 		}
 	}
 }
 
+func (p *dialerPool) currentGenLocked(nodeID string) uint64 {
+	if p.gens[nodeID] == 0 {
+		p.gens[nodeID] = 1
+	}
+	return p.gens[nodeID]
+}
+
+// acquireDial 兼容仅需拨号函数的轻量调用点（如单测直接验证建连取消分类）。
 func (p *dialerPool) acquireDial(ctx context.Context, cand *RegionCandidate) (DialFunc, error) {
-	if cand == nil || cand.IsDirect {
-		return nil, nil
-	}
-	if cand.Dial != nil {
-		return cand.Dial, nil
-	}
-	if cand.OpenDialer == nil {
-		return nil, nil
-	}
-
-	p.mu.Lock()
-	if existing, ok := p.dials[cand.NodeID]; ok {
-		p.mu.Unlock()
-		return existing, nil
-	}
-	p.mu.Unlock()
-
-	dial, closeFn, err := cand.OpenDialer(ctx)
+	lease, err := p.acquireLease(ctx, cand)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
-		}
-		return nil, &ProxyRouteError{Message: err.Error()}
+		return nil, err
 	}
-
-	p.mu.Lock()
-	if existing, ok := p.dials[cand.NodeID]; ok {
-		p.mu.Unlock()
-		if closeFn != nil {
-			_ = closeFn()
-		}
-		return existing, nil
+	if lease == nil {
+		return nil, nil
 	}
-	p.dials[cand.NodeID] = dial
-	if closeFn != nil {
-		p.nodeCl[cand.NodeID] = closeFn
-	}
-	p.mu.Unlock()
+	dial := lease.dial
+	lease.release()
 	return dial, nil
 }
 
-// evict 在代理节点熔断或探测超时时驱逐并关闭其损坏的拨号器缓存，确保冷却期结束后按需重建全新拨号器。
-func (p *dialerPool) evict(nodeID string) {
+// acquireLease 借用指定代理节点的当前活跃拨号器租约（带 singleflight 并发合并、代际校验与引用计数）。
+func (p *dialerPool) acquireLease(ctx context.Context, cand *RegionCandidate) (*dialerLease, error) {
+	if cand == nil || cand.IsDirect {
+		return nil, nil
+	}
+	nodeID := strings.TrimSpace(cand.NodeID)
+	if nodeID == "" {
+		if cand.Dial != nil {
+			return &dialerLease{dial: cand.Dial}, nil
+		}
+		if cand.OpenDialer == nil {
+			return nil, nil
+		}
+		nodeID = "anon-proxy"
+	}
+
+	// 静态拨号器路径（无 OpenDialer）：同样纳入活跃表、引用计数与驱逐管理，避免被驱逐后继续复用坏连接。
+	if cand.OpenDialer == nil {
+		if cand.Dial == nil {
+			return nil, nil
+		}
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, context.Canceled
+		}
+		if entry, ok := p.active[nodeID]; ok && !entry.retired {
+			entry.refs++
+			p.mu.Unlock()
+			return &dialerLease{pool: p, entry: entry, dial: entry.dial, gen: entry.gen}, nil
+		}
+		if p.evictedStatic[nodeID] && cand.Close != nil {
+			p.mu.Unlock()
+			return nil, &ProxyRouteError{Message: "代理拨号器已驱逐关闭"}
+		}
+		closeFn := cand.Close
+		if unused, ok := p.unusedClosers[nodeID]; ok {
+			closeFn = unused
+			delete(p.unusedClosers, nodeID)
+		}
+		gen := p.currentGenLocked(nodeID)
+		entry := &pooledDialer{
+			nodeID:  nodeID,
+			gen:     gen,
+			dial:    cand.Dial,
+			closeFn: closeFn,
+			refs:    1,
+		}
+		p.active[nodeID] = entry
+		p.mu.Unlock()
+		return &dialerLease{pool: p, entry: entry, dial: entry.dial, gen: entry.gen}, nil
+	}
+
+	// 动态懒建连路径（带 singleflight 与代际防回写）：最多尝试两代以应对建连瞬间恰好被驱逐的竞态。
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, context.Canceled
+		}
+		if entry, ok := p.active[nodeID]; ok && !entry.retired {
+			entry.refs++
+			p.mu.Unlock()
+			return &dialerLease{pool: p, entry: entry, dial: entry.dial, gen: entry.gen}, nil
+		}
+
+		curGen := p.currentGenLocked(nodeID)
+		call := p.inflight[nodeID]
+		if call == nil || call.gen != curGen {
+			callCtx, callCancel := context.WithCancel(context.Background())
+			call = &inflightDial{
+				gen:     curGen,
+				done:    make(chan struct{}),
+				cancel:  callCancel,
+				waiters: 1,
+			}
+			p.inflight[nodeID] = call
+			go p.runSingleflightDial(nodeID, cand, callCtx, call)
+		} else {
+			call.waiters++
+		}
+		p.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			p.detachWaiter(call)
+			return nil, ctx.Err()
+		case <-call.done:
+			p.detachWaiter(call)
+		}
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if call.err != nil {
+			if errors.Is(call.err, errDialerStaleGeneration) && attempt == 0 {
+				continue
+			}
+			return nil, call.err
+		}
+		if call.entry == nil {
+			return nil, &ProxyRouteError{Message: "代理拨号器初始化返回空句柄"}
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return nil, context.Canceled
+		}
+		if !call.entry.retired && p.active[nodeID] == call.entry {
+			call.entry.refs++
+			p.mu.Unlock()
+			return &dialerLease{pool: p, entry: call.entry, dial: call.entry.dial, gen: call.entry.gen}, nil
+		}
+		p.mu.Unlock()
+		// 极窄窗口：建连刚成功瞬间被驱逐，下一轮按新代际重建一次。
+	}
+	return nil, &ProxyRouteError{Message: "代理节点拨号器处于频繁驱逐重建中"}
+}
+
+var errDialerStaleGeneration = errors.New("代理拨号器建连期间代际已变更")
+
+func (p *dialerPool) detachWaiter(call *inflightDial) {
+	if call == nil {
+		return
+	}
+	p.mu.Lock()
+	call.waiters--
+	shouldCancel := call.waiters <= 0
+	p.mu.Unlock()
+	if shouldCancel && call.cancel != nil {
+		call.cancel()
+	}
+}
+
+func (p *dialerPool) runSingleflightDial(nodeID string, cand *RegionCandidate, callCtx context.Context, call *inflightDial) {
+	defer call.cancel()
+	dial, closeFn, err := cand.OpenDialer(callCtx)
+	if err != nil {
+		classified := err
+		if callCtx.Err() != nil {
+			classified = callCtx.Err()
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			classified = &ProxyRouteError{Message: err.Error()}
+		}
+		p.mu.Lock()
+		if p.inflight[nodeID] == call {
+			delete(p.inflight, nodeID)
+		}
+		call.err = classified
+		close(call.done)
+		p.mu.Unlock()
+		return
+	}
+
+	var closeObsolete func() error
+	p.mu.Lock()
+	if p.inflight[nodeID] == call {
+		delete(p.inflight, nodeID)
+	}
+	switch {
+	case p.closed:
+		call.err = context.Canceled
+		closeObsolete = closeFn
+	case p.gens[nodeID] != call.gen:
+		// 建连期间该节点已发生驱逐（代际递增），绝不将旧代拨号器回写活跃缓存，立即丢弃并关闭。
+		call.err = errDialerStaleGeneration
+		closeObsolete = closeFn
+	case p.active[nodeID] != nil && !p.active[nodeID].retired:
+		call.entry = p.active[nodeID]
+		closeObsolete = closeFn
+	default:
+		entry := &pooledDialer{
+			nodeID:  nodeID,
+			gen:     call.gen,
+			dial:    dial,
+			closeFn: closeFn,
+		}
+		p.active[nodeID] = entry
+		call.entry = entry
+	}
+	close(call.done)
+	p.mu.Unlock()
+
+	if closeObsolete != nil {
+		_ = closeObsolete()
+	}
+}
+
+func (p *dialerPool) releaseEntry(entry *pooledDialer) {
+	if entry == nil {
+		return
+	}
+	var shouldClose bool
+	p.mu.Lock()
+	if entry.refs > 0 {
+		entry.refs--
+	}
+	if entry.refs == 0 && entry.retired && !entry.closed {
+		entry.closed = true
+		delete(p.retired, entry)
+		shouldClose = true
+	}
+	p.mu.Unlock()
+	if shouldClose {
+		entry.closeUnderlying()
+	}
+}
+
+func (p *dialerPool) forceCloseRetired(entry *pooledDialer) {
+	if entry == nil {
+		return
+	}
+	var shouldClose bool
+	p.mu.Lock()
+	if entry.retired && !entry.closed {
+		entry.closed = true
+		delete(p.retired, entry)
+		shouldClose = true
+	}
+	p.mu.Unlock()
+	if shouldClose {
+		entry.closeUnderlying()
+	}
+}
+
+// evict 在代理节点熔断时推进代际并将对应拨号器标记弃用、移出活跃表（阻止后续新请求复用）。
+// 若仍有同轮其他健康账号在使用该拨号器（refs > 0），绝不暴力同步关闭，待最后一个在途使用者释放或兜底超时后再关闭；
+// 若传入 expectedGen > 0 且当前活跃拨号器已是更新一代，则忽略晚到旧错，防止误逐新一代健康拨号器。
+func (p *dialerPool) evict(nodeID string, expectedGen uint64) {
 	cleanID := strings.TrimSpace(nodeID)
 	if cleanID == "" {
 		return
 	}
+	var closeNow *pooledDialer
 	p.mu.Lock()
-	delete(p.dials, cleanID)
-	closeFn := p.nodeCl[cleanID]
-	delete(p.nodeCl, cleanID)
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	entry := p.active[cleanID]
+	if entry != nil {
+		if expectedGen > 0 && entry.gen != expectedGen {
+			p.mu.Unlock()
+			return
+		}
+		p.gens[cleanID] = max(p.gens[cleanID], entry.gen) + 1
+		entry.retired = true
+		delete(p.active, cleanID)
+		p.evictedStatic[cleanID] = true
+		if entry.refs == 0 {
+			entry.closed = true
+			closeNow = entry
+		} else {
+			p.retired[entry] = struct{}{}
+			timeout := p.evictTimeout
+			if timeout <= 0 {
+				timeout = defaultEvictCloseTimeout
+			}
+			entry.evictTimer = time.AfterFunc(timeout, func() {
+				p.forceCloseRetired(entry)
+			})
+		}
+	} else {
+		// 即使尚未进入活跃表（例如建连阶段失败或正有旧代并发建连在飞），也推进代际阻断旧代回写。
+		cur := p.currentGenLocked(cleanID)
+		if expectedGen == 0 || cur == expectedGen {
+			p.gens[cleanID] = cur + 1
+		}
+		p.evictedStatic[cleanID] = true
+	}
 	p.mu.Unlock()
-	if closeFn != nil {
-		_ = closeFn()
+
+	if closeNow != nil {
+		closeNow.closeUnderlying()
 	}
 }
 
 func (p *dialerPool) closeAll() {
 	p.mu.Lock()
-	list := make([]func() error, 0, len(p.closers)+len(p.nodeCl))
+	p.closed = true
+	var toCloseEntries []*pooledDialer
+	for _, entry := range p.active {
+		if entry != nil && !entry.closed {
+			entry.retired = true
+			entry.closed = true
+			toCloseEntries = append(toCloseEntries, entry)
+		}
+	}
+	for entry := range p.retired {
+		if entry != nil && !entry.closed {
+			entry.closed = true
+			toCloseEntries = append(toCloseEntries, entry)
+		}
+	}
+	var toCancel []context.CancelFunc
+	for _, call := range p.inflight {
+		if call != nil && call.cancel != nil {
+			toCancel = append(toCancel, call.cancel)
+		}
+	}
+	list := make([]func() error, 0, len(p.closers)+len(p.unusedClosers))
 	list = append(list, p.closers...)
-	for _, fn := range p.nodeCl {
+	for _, fn := range p.unusedClosers {
 		if fn != nil {
 			list = append(list, fn)
 		}
 	}
 	p.closers = nil
-	clear(p.dials)
-	clear(p.nodeCl)
+	clear(p.active)
+	clear(p.retired)
+	clear(p.inflight)
+	clear(p.unusedClosers)
 	clear(p.seenCl)
 	p.mu.Unlock()
 
+	for _, cancel := range toCancel {
+		cancel()
+	}
+	for _, entry := range toCloseEntries {
+		entry.closeUnderlying()
+	}
 	for _, fn := range list {
 		if fn != nil {
 			_ = fn()
@@ -134,6 +486,9 @@ func (s *Service) releaseWithGuard(parentCtx context.Context, req ReleaseRequest
 	timeout := 15 * time.Second
 	if req.CLISessionName != "" && req.Mode == "live" {
 		timeout = 3 * time.Minute
+	}
+	if s.IsShuttingDown() {
+		log.Printf("[星穹二代] 停机期间仍在执行云端运行时释放（账号=%s，端点=%s，超时=%v）", req.AccountID, req.ColabEndpoint, timeout)
 	}
 	relCtx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()

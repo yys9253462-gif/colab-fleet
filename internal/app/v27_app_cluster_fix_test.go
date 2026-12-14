@@ -65,6 +65,16 @@ func TestV27GracefulShutdownEarlyCancelAndBoundedParallelClose(t *testing.T) {
 	}
 }
 
+type nonClosingBus struct {
+	bus.Bus
+}
+
+func (b nonClosingBus) Close() error { return nil }
+
+func (b nonClosingBus) TryLockLease(ctx context.Context, key string, ttl, maxHold time.Duration) (bus.LockLease, bool, error) {
+	return bus.TryLockLease(ctx, b.Bus, key, ttl, maxHold)
+}
+
 func TestV27MultiReplicaTrainingCoordinatorPreventsFalseKillAndFailover(t *testing.T) {
 	ctx := t.Context()
 	tmp := t.TempDir()
@@ -91,8 +101,9 @@ func TestV27MultiReplicaTrainingCoordinatorPreventsFalseKillAndFailover(t *testi
 	ctrlB := newCtrl(18902)
 	sharedBus := bus.NewMemoryBus()
 	t.Cleanup(func() { _ = sharedBus.Close() })
-	ctrlA.Bus = sharedBus
-	ctrlB.Bus = sharedBus
+	// 模拟多副本共用外部存活的集群总线：单副本 Close() 仅释放自身锁并断连，不关闭整套集群共享总线。
+	ctrlA.Bus = nonClosingBus{Bus: sharedBus}
+	ctrlB.Bus = nonClosingBus{Bus: sharedBus}
 
 	// 写入一条历史遗留 preparing 任务，由首副本 A 启动时同步恢复。
 	if _, err := ctrlA.Store.SQL.ExecContext(ctx,
@@ -104,8 +115,15 @@ func TestV27MultiReplicaTrainingCoordinatorPreventsFalseKillAndFailover(t *testi
 	ctrlA.StartWorkers(ctxA)
 
 	var oldStatus string
-	if err := ctrlA.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-old-01'`).Scan(&oldStatus); err != nil || oldStatus != "failed" {
-		t.Fatalf("首副本未恢复历史遗留准备任务: status=%q err=%v", oldStatus, err)
+	deadlineOld := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineOld) {
+		if err := ctrlA.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-old-01'`).Scan(&oldStatus); err == nil && oldStatus == "failed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if oldStatus != "failed" {
+		t.Fatalf("首副本未恢复历史遗留准备任务: status=%q", oldStatus)
 	}
 
 	// 模拟副本 A 正在执行的新 preparing 任务，随后副本 B 重启启动 StartWorkers。
@@ -117,6 +135,7 @@ func TestV27MultiReplicaTrainingCoordinatorPreventsFalseKillAndFailover(t *testi
 	ctxB, cancelB := context.WithCancel(ctx)
 	defer cancelB()
 	ctrlB.StartWorkers(ctxB)
+	time.Sleep(100 * time.Millisecond)
 
 	var liveStatus string
 	if err := ctrlA.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-live-a'`).Scan(&liveStatus); err != nil || liveStatus != "preparing" {

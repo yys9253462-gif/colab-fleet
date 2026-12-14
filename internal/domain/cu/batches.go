@@ -15,10 +15,27 @@ const (
 	// 官方实扣与停机去重通过流水前缀相互识别。最小记账额只用于流水，不用于余额对齐。
 	LiveBalanceSyncLedgerNotePrefix = "谷歌官方账单余额同步实扣"
 	LiveBalanceSyncLedgerMinDelta   = 0.005
+	// balanceSyncTolerance 为账号余额校准容差，严格小于四位小数半步长 0.00005，
+	// 确保 IEEE 754 边界值（如 2.00005）在 NeedsWrite 与 Settle 之间判据完全一致，杜绝无效写事务循环。
+	balanceSyncTolerance = 0.00001
 )
 
 func Round(amount float64) float64 {
-	return math.Round(amount*10000) / 10000
+	if math.IsNaN(amount) || math.IsInf(amount, 0) {
+		return 0
+	}
+	scaled := amount * 10000
+	if math.IsInf(scaled, 0) {
+		return 0
+	}
+	return math.Round(scaled) / 10000
+}
+
+func sanitizeNonNegative(amount float64) float64 {
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
+		return 0
+	}
+	return amount
 }
 
 // RunwayHours 按账本四位精度判零，保留不足六分钟的小额续航。
@@ -27,7 +44,10 @@ func RunwayHours(balance, rate float64) *float64 {
 	if rate <= 0 {
 		return nil
 	}
-	hours := Round(max(0, balance)) / rate
+	hours := Round(sanitizeNonNegative(balance)) / rate
+	if math.IsNaN(hours) || math.IsInf(hours, 0) {
+		return nil
+	}
 	if hours >= 0.1 {
 		hours = math.Round(hours*10) / 10
 	} else if hours > 0 {
@@ -57,7 +77,11 @@ func Expired(raw string, now time.Time) bool {
 
 func (b *Batch) prepare(now time.Time) {
 	b.granted, _ = core.ParseUTCTimestamp(b.GrantedAt)
-	b.RemainingCU = max(0, b.RemainingCU)
+	b.GrantedCU = sanitizeNonNegative(b.GrantedCU)
+	if math.IsNaN(b.RemainingCU) || math.IsInf(b.RemainingCU, 0) || b.RemainingCU < 0 {
+		b.RemainingCU = 0
+		b.amountChanged = true
+	}
 	end, ok := core.ParseUTCTimestamp(b.ExpiresAt)
 	if !ok {
 		b.expires = time.Time{}
@@ -70,7 +94,9 @@ func (b *Batch) prepare(now time.Time) {
 	b.ExpiresAt = normalized
 	b.expired = !end.After(now)
 	if b.expired {
-		b.amountChanged = b.RemainingCU > 0
+		if b.RemainingCU > 0 {
+			b.amountChanged = true
+		}
 		b.RemainingCU = 0
 		return
 	}
@@ -97,19 +123,23 @@ func (bs Batches) Prepare(now time.Time) {
 // Totals 仅在完全没有批次时保留裸余额。已有批次全部过期或耗尽时余额为零。
 func (bs Batches) Totals(fallback float64) (active, soon float64) {
 	if len(bs) == 0 {
-		return Round(max(0, fallback)), 0
+		return Round(sanitizeNonNegative(fallback)), 0
 	}
 	for _, b := range bs {
-		active += b.RemainingCU
+		active += sanitizeNonNegative(b.RemainingCU)
 		if !b.expires.IsZero() && b.DaysLeft <= ExpiringSoonDays {
-			soon += b.RemainingCU
+			soon += sanitizeNonNegative(b.RemainingCU)
 		}
 	}
 	return Round(active), Round(soon)
 }
 
 func (bs Batches) NeedsWrite(balance, active float64) bool {
-	if len(bs) > 0 && Round(balance) != active {
+	if math.IsNaN(balance) || math.IsInf(balance, 0) || balance < 0 {
+		return true
+	}
+	target := Round(sanitizeNonNegative(active))
+	if len(bs) > 0 && (Round(balance) != target || math.Abs(balance-target) >= balanceSyncTolerance) {
 		return true
 	}
 	for _, b := range bs {

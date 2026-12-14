@@ -96,7 +96,44 @@ for advanced in ["Loading safetensors checkpoint shards: 18%| 6/33", "Compiling 
                  "Loading checkpoint shards: 24%", "Compiling: 48%| 12/25",
                  "Compiling a graph for dynamic shape took 1.56 s", "Graph capturing finished"]:
     assert not replay([(1,True)], [advanced])
-print("Qwen4 的 33 个分片、冷缓存、热缓存、旧修订、稀疏文件、阶段切换和父进程退出均通过")
+
+# 融合回归 1（冲突 1）：私有运行目录 NEXUS_VLLM_LOG_FILE / NEXUS_RUN_DIR 优先于 /tmp，且拒绝端口不匹配文件名。
+import os
+priv = repo / "priv_run"
+priv.mkdir()
+priv_log = priv / "nexus_vllm_8000.log"
+priv_log.write_bytes(b"ok")
+os.environ["NEXUS_VLLM_LOG_FILE"] = str(priv_log)
+os.environ["NEXUS_RUN_DIR"] = str(priv)
+assert ns["resolve_log_path"](8000) == priv_log
+os.environ["NEXUS_VLLM_LOG_FILE"] = str(priv / "nexus_vllm_9999.log")
+assert ns["resolve_log_path"](8000) == priv_log
+os.environ.pop("NEXUS_VLLM_LOG_FILE", None)
+os.environ.pop("NEXUS_RUN_DIR", None)
+
+# 融合回归 2（隐患 A）：配置 HF_TOKEN 时复用给同一模型，未配置时返回 False。
+os.environ.pop("HF_TOKEN", None)
+os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
+assert ns["resolve_hf_token"]() is False
+os.environ["HF_TOKEN"] = "hf_fake_token_test_only"
+assert ns["resolve_hf_token"]() == "hf_fake_token_test_only"
+os.environ.pop("HF_TOKEN", None)
+
+# 融合回归 3（隐患 C）：非 LFS / 镜像省略 oid 时，指向 blobs 内部的软链正常计入，越界软链仍被拦截。
+snap_nolfs = repo / "snapshots" / ("c" * 40)
+snap_nolfs.mkdir(parents=True)
+blob_ok = blobs / "git-blob-1"
+blob_ok.write_bytes(b"x" * 512)
+outside = repo / "outside.bin"
+outside.write_bytes(b"y" * 512)
+try:
+    (snap_nolfs / "model-00001-of-00002.safetensors").symlink_to(blob_ok)
+    (snap_nolfs / "model-00002-of-00002.safetensors").symlink_to(outside)
+    w_nolfs = [("model-00001-of-00002.safetensors", 512, None), ("model-00002-of-00002.safetensors", 512, None)]
+    assert ns["sample"](snap_nolfs, blobs, w_nolfs) == (1, False)
+except (OSError, NotImplementedError):
+    pass
+print("Qwen4 的 33 个分片、冷缓存、热缓存、旧修订、稀疏文件、阶段切换、私有日志路径与非LFS软链均通过")
 `
 	cmd := exec.Command(python, "-I", "-B", "-X", "utf8", "-c", test)
 	cmd.Dir = t.TempDir()

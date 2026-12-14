@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -41,7 +42,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	if err != nil {
 		return DeploymentLiveStatusResponse{}, err
 	}
-	port := extractPort(dep.Params, nil, defaultPortForProtocol(dep.TuningProtocol))
+	port := resolveDeploymentPort(dep.Params, nil, derefString(dep.AccessURL), dep.TuningProtocol)
 	nowTime := s.nowUTC()
 	now := nowTime.Format("2006-01-02T15:04:05Z")
 	readyAt := strings.TrimSpace(dep.ReadyAt)
@@ -114,6 +115,8 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		}, nil
 	}
 
+	probeEpoch := s.nodeEpoch(dep.NodeID)
+	activeBefore := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
 	t0 := time.Now()
 	stdout, _, exitCode, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, probeScript, 20*time.Second)
 	latMS := int(time.Since(t0).Milliseconds())
@@ -128,13 +131,6 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	}
 
 	parsed := ParseLiveProbeOutput(stdout)
-	if parsed.VRAMUsedGB != nil || parsed.GPUUtilPercent != nil {
-		s.writeBackNodeGPU(ctx, dep.NodeID, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent)
-	}
-	if parsed.GPUTemperatureC != nil && s.OnNodeTelemetry != nil {
-		s.OnNodeTelemetry(dep.NodeID, parsed.GPUTemperatureC)
-	}
-
 	// 暂时探活超时的在线模型不能重放启动期旧进度。
 	if dep.Status == "running" || dep.Status == "deployed" {
 		parsed.StartupProgress = nil
@@ -167,8 +163,8 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			}
 		}
 	}
-	// 远端调用期间，重配、停服或另一个探针都可能抢先完成。
-	// 条件写入未命中或本次无需写入时，核对实际状态，不回显过期的就绪标记和速度。
+	// 远端调用期间，重配、停服、重置或另一个探针都可能抢先完成。
+	// 必须先完成状态跃迁与当前部署状态复核，再在代际与节点锁守卫下回写显卡显存，彻底杜绝迟到探针把已重置空卡污染为假满载。
 	var evidence string
 	if nextStatus == "failed" {
 		hint = deploymentFailureReason(parsed)
@@ -177,10 +173,14 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 			parsed.Logs = []string{evidence}
 		}
 	}
+	transitionedToFailed := false
 	if nextStatus != dep.Status {
 		readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
 			return DeploymentLiveStatusResponse{}, err
+		}
+		if err == nil && nextStatus == "failed" {
+			transitionedToFailed = true
 		}
 	}
 	if nextStatus == dep.Status || err != nil {
@@ -190,9 +190,20 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		}
 		if current != dep.Status || err != nil {
 			dep.Status, dep.ReadyAt = current, readyAt
-			dep.Logs = nil // 迟到的探针不能把旧日志归给当前部署。
+			dep.Logs = nil // 迟到的探针不能把旧日志与旧显存归给当前部署。
 			return currentDeploymentStatus(dep, port, s.nowUTC(), errors.Is(err, ErrConflict)), nil
 		}
+	}
+	expectedActiveAfter := activeBefore
+	if transitionedToFailed {
+		expectedActiveAfter = removeStringFromSlice(activeBefore, dep.ID)
+	}
+	telemetryAccepted := true
+	if parsed.VRAMUsedGB != nil || parsed.GPUUtilPercent != nil {
+		telemetryAccepted = s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, expectedActiveAfter, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent)
+	}
+	if telemetryAccepted && parsed.GPUTemperatureC != nil && s.OnNodeTelemetry != nil {
+		s.OnNodeTelemetry(dep.NodeID, parsed.GPUTemperatureC)
 	}
 	// 只有当前端口已确认部署模型身份，才向用户报告该模型的速度。
 	var speed *DeploymentInferenceSpeed
@@ -481,6 +492,93 @@ func (s *Service) resetProbeFailure(depID string) {
 	delete(s.probeFails, depID)
 }
 
+func (s *Service) nodeActiveDeploymentIDs(ctx context.Context, nodeID, mode string) []string {
+	return s.nodeActiveDeploymentIDsFrom(ctx, s.store.Reader(), nodeID, mode)
+}
+
+func (s *Service) nodeActiveDeploymentIDsFrom(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, nodeID, mode string) []string {
+	rows, err := q.QueryContext(ctx, `
+SELECT id FROM recipe_deployments
+WHERE node_id = ? AND mode = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)
+ORDER BY id`, nodeID, mode)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr == nil {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func removeStringFromSlice(src []string, target string) []string {
+	out := make([]string, 0, len(src))
+	for _, item := range src {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// writeBackNodeGPUGuarded 在节点操作锁、本机操作代际号及活跃部署集合指纹三重守卫下回写显卡遥测，
+// 防止长达 20 秒的无锁探针在节点重置/停服/替换后迟到覆盖纯净卡的显存导致“假满载变砖”。
+func (s *Service) writeBackNodeGPUGuarded(ctx context.Context, dep RecipeDeploymentOut, expectedEpoch uint64, expectedActiveIDs []string, usedGB, totalGB, utilPct *float64) bool {
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return false
+	}
+	if s.nodeLocks != nil {
+		unlock, acquired, err := s.nodeLocks.TryLock(ctx, "recipes:node:"+dep.Mode+":"+dep.NodeID, 15*time.Second)
+		if err != nil || !acquired {
+			// 节点正在执行重置、停服、部署或重载操作，本次探针快照已过时，直接放弃回写。
+			return false
+		}
+		defer unlock()
+	}
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return false
+	}
+	currentActive := s.nodeActiveDeploymentIDsFrom(ctx, s.store.SQL, dep.NodeID, dep.Mode)
+	if !sameStringSlice(currentActive, expectedActiveIDs) {
+		return false
+	}
+	var nodeStatus string
+	if err := s.store.SQL.QueryRowContext(ctx, `SELECT status FROM pool_nodes WHERE id = ? AND mode = ?`, dep.NodeID, dep.Mode).Scan(&nodeStatus); err != nil {
+		return false
+	}
+	if nodeStatus != "running" && nodeStatus != "warm" {
+		return false
+	}
+	s.writeBackNodeGPU(ctx, dep.NodeID, usedGB, totalGB, utilPct)
+	return true
+}
+
 func (s *Service) writeBackNodeGPU(ctx context.Context, nodeID string, usedGB, totalGB, utilPct *float64) {
 	_ = db.RunWithRetry(ctx, 3, func() error {
 		_, err := s.store.SQL.ExecContext(ctx, `
@@ -491,7 +589,7 @@ UPDATE pool_nodes SET
 	vram_used_observed = vram_used_observed OR ?,
 	gpu_util_observed = gpu_util_observed OR ?,
 	updated_at = ?
-WHERE id = ?`, usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO(), nodeID)
+WHERE id = ? AND status IN ('running', 'warm')`, usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO(), nodeID)
 		return err
 	})
 }

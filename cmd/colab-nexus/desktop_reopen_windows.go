@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -27,6 +28,29 @@ func isDesktopUpdatingLock(lock *os.File) bool {
 	var stored [len(app.DesktopUpdatingLockMarker)]byte
 	n, err := lock.ReadAt(stored[:], 1)
 	return err == nil && n == len(stored) && string(stored[:]) == app.DesktopUpdatingLockMarker
+}
+
+// isDesktopUpdatingInDir 只读无创检测指定数据目录的 desktop.lock 是否处于活跃更新独占态。
+// 不创建任何目录或文件；仅在首字节确被排他锁定且偏移 1 为更新中占位标识时返回 true。
+func isDesktopUpdatingInDir(dataDir string) bool {
+	lock, err := os.Open(filepath.Join(dataDir, "desktop.lock"))
+	if err != nil {
+		return false
+	}
+	defer lock.Close()
+	err = windows.LockFileEx(
+		windows.Handle(lock.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, new(windows.Overlapped),
+	)
+	if err == nil {
+		_ = windows.UnlockFileEx(windows.Handle(lock.Fd()), 0, 1, 0, new(windows.Overlapped))
+		return false
+	}
+	if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false
+	}
+	return isDesktopUpdatingLock(lock)
 }
 
 type desktopHealth struct {

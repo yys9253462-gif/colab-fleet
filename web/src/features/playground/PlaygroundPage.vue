@@ -179,13 +179,16 @@ function normalizeTabParam(raw: unknown, modelName = ""): ActiveTab | null {
   return null;
 }
 
-function syncUrlQuery(tab: ActiveTab, model: string): void {
+function syncUrlQuery(tab: ActiveTab, model: string, voiceId?: string): void {
   const curTab = typeof route.query.tab === "string" ? route.query.tab : "";
   const curModel = typeof route.query.model === "string" ? route.query.model : "";
+  const curVoiceId = typeof route.query.voiceId === "string" ? route.query.voiceId.trim() : "";
   const cleanModel = model.trim();
-  if (curTab === tab && curModel === cleanModel && !route.query.openKeys) return;
+  const nextVoiceId = tab === "audio" ? (voiceId !== undefined ? voiceId.trim() : curVoiceId) : "";
+  if (curTab === tab && curModel === cleanModel && curVoiceId === nextVoiceId && !route.query.openKeys) return;
   const nextQuery: Record<string, string> = { tab };
   if (cleanModel) nextQuery.model = cleanModel;
+  if (nextVoiceId) nextQuery.voiceId = nextVoiceId;
   void router.replace({ path: "/playground", query: nextQuery });
 }
 
@@ -277,7 +280,7 @@ function applyLaunchContext(): void {
     } else {
       ui.notify("info", `已为您锁定「${TAB_LABEL_MAP[resolvedTab]}」模型「${targetModel}」`, "点击右上角「签发」即可 1 秒生成会话密钥并自动保活");
     }
-    syncUrlQuery(resolvedTab, targetModel);
+    syncUrlQuery(resolvedTab, targetModel, resolvedVoiceId);
   } else if (queryTabRaw || queryModel || queryVoiceId) {
     const resolvedTab =
       normalizeTabParam(queryTabRaw, queryModel) ??
@@ -304,8 +307,8 @@ onMounted(() => {
 });
 
 watch(
-  () => [route.query.tab, route.query.model, route.query.openKeys] as const,
-  ([nextTab, nextModel, openKeys]) => {
+  () => [route.query.tab, route.query.model, route.query.voiceId, route.query.openKeys] as const,
+  ([nextTab, nextModel, nextVoiceId, openKeys], prev) => {
     if (openKeys === "1") {
       keysDrawerOpen.value = true;
       syncUrlQuery(activeTab.value, selectedModel.value);
@@ -318,6 +321,17 @@ watch(
     if (cleanModel && cleanModel !== selectedModel.value) {
       selectedModel.value = cleanModel;
       lockedLaunchModel.value = cleanModel;
+    }
+    const cleanVoiceId = typeof nextVoiceId === "string" ? nextVoiceId.trim() : "";
+    const prevVoiceId = typeof prev?.[2] === "string" ? prev[2].trim() : "";
+    const targetTab = resolvedTab ?? activeTab.value;
+    if (cleanVoiceId && cleanVoiceId !== prevVoiceId && targetTab === "audio") {
+      prefillSeq += 1;
+      prefillPrompt.value = {
+        id: prefillSeq,
+        text: "",
+        params: { voice_selection: "saved:" + cleanVoiceId }
+      };
     }
   }
 );
@@ -449,10 +463,11 @@ function switchTab(tab: ActiveTab): void {
   activeTab.value = tab;
   const nextModel = currentTabOnlineDeps.value[0]?.model_name || "";
   selectedModel.value = nextModel;
-  syncUrlQuery(tab, nextModel);
+  syncUrlQuery(tab, nextModel, "");
 }
 
 function handleModelSelect(val: string): void {
+  const prevModel = selectedModel.value;
   lockedLaunchModel.value = "";
   prefillPrompt.value = null;
   selectedModel.value = val;
@@ -463,7 +478,7 @@ function handleModelSelect(val: string): void {
       activeTab.value = depTab;
     }
   }
-  syncUrlQuery(activeTab.value, val);
+  syncUrlQuery(activeTab.value, val, val === prevModel ? undefined : "");
 }
 
 function handleReuseTask(task: PlaygroundTask): void {
@@ -488,7 +503,9 @@ function handleReuseTask(task: PlaygroundTask): void {
     customModelMode.value = true;
     selectedModel.value = task.model;
   }
-  syncUrlQuery(targetTab, selectedModel.value);
+  const reusedVoiceSel = typeof paramsObj.voice_selection === "string" ? paramsObj.voice_selection.trim() : "";
+  const reusedVoiceId = targetTab === "audio" && reusedVoiceSel.startsWith("saved:") ? reusedVoiceSel.slice(6).trim() : "";
+  syncUrlQuery(targetTab, selectedModel.value, reusedVoiceId);
   prefillSeq += 1;
   if (targetTab === "transcription") {
     const langVal = typeof paramsObj.language === "string" ? paramsObj.language.trim() : "";

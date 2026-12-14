@@ -5,14 +5,17 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/cu"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 // SettlementPlan 描述一次停机释放前计算出的防重扣结算方案。
@@ -111,7 +114,7 @@ func ComputeStopSettlement(
 		   l.cu_consumed * CAST(? AS DOUBLE PRECISION) / (CAST(? AS DOUBLE PRECISION) +
 		   (SELECT COALESCE(SUM(p.cu_per_hour),0) FROM pool_nodes p WHERE p.account_id=l.account_id AND p.mode=l.mode
 		    AND p.source_type='colab' AND p.id<>? AND p.cu_per_hour>0 AND p.created_at<=l.created_at
-		    AND (p.status IN ('running','warm','orphan') OR (p.status='stopped' AND p.updated_at>=l.created_at)))) END), 0.0)
+		    AND (p.status IN ('running','warm','orphan') OR (p.status='stopped' AND COALESCE(NULLIF(p.stopped_at,''), p.updated_at)>=l.created_at)))) END), 0.0)
 		 FROM ledger_records l
 		 WHERE account_id = ?
 		   AND mode = 'live'
@@ -161,6 +164,108 @@ func ComputeStopSettlement(
 		AlreadySyncedCU: alreadySynced,
 		DedupSkipped:    false,
 	}, nil
+}
+
+// settleCloudNodeStopInTx 在已赢得 status<>'stopped' -> 'stopped' 状态跃迁的同一事务内完成云卡停机估算结算、
+// 账本流水落库与实机 90 天批次 FIFO 扣减，供 StopNode、保活 SessionGone、ReconcileNode 与失联复核共用，杜绝并发漏结算。
+func settleCloudNodeStopInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	dialect db.Dialect,
+	nodeID, accountID, accountAlias, nodeName, gpuType, mode string,
+	cuPerHour float64,
+	createdAtISO, reason string,
+	now time.Time,
+) (SettlementPlan, error) {
+	cleanAccountID := strings.TrimSpace(accountID)
+	if cleanAccountID == "" || cuPerHour <= 0 {
+		return SettlementPlan{}, nil
+	}
+	alias := strings.TrimSpace(accountAlias)
+	if dialect == db.DialectPostgres && mode == string(core.ModeLive) {
+		// PostgreSQL 读已提交下停机结算"先读批次后整体写回"会与同账号并发停机或余额同步互相覆盖，先按账号行锁串行。
+		var dbAlias string
+		err := tx.QueryRowContext(ctx, "SELECT COALESCE(alias, '') FROM accounts WHERE id = ? FOR UPDATE", cleanAccountID).Scan(&dbAlias)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return SettlementPlan{}, err
+		}
+		if alias == "" {
+			alias = strings.TrimSpace(dbAlias)
+		}
+	} else if alias == "" {
+		var dbAlias string
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(alias, '') FROM accounts WHERE id = ?", cleanAccountID).Scan(&dbAlias); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return SettlementPlan{}, err
+		}
+		alias = strings.TrimSpace(dbAlias)
+	}
+
+	plan, err := ComputeStopSettlement(ctx, tx, cleanAccountID, nodeID, mode, cuPerHour, createdAtISO, now)
+	if err != nil {
+		return SettlementPlan{}, err
+	}
+	nowISO := now.UTC().Format("2006-01-02T15:04:05Z")
+	if plan.SettledCU > 0 && !plan.DedupSkipped {
+		cleanReason := strings.TrimSpace(reason)
+		if cleanReason == "" {
+			cleanReason = "停机结算"
+		}
+		note := fmt.Sprintf("节点停机估算补记：%s（%s）", nodeName, cleanReason)
+		if plan.AlreadySyncedCU > 0 {
+			note = fmt.Sprintf("节点停机估算尾差补记（已扣除同步流水 %.4f CU）：%s", plan.AlreadySyncedCU, cleanReason)
+		}
+		if err := WriteLedgerRecordInTx(
+			ctx, tx, cleanAccountID, alias, nodeID, gpuType, mode, note,
+			plan.SettledMinutes, plan.SettledCU, nowISO,
+		); err != nil {
+			return SettlementPlan{}, err
+		}
+		// 仅实机模式扣减真实账号的 90 天算力批次与余额，严禁演练模式动用真实账务。
+		if mode == string(core.ModeLive) {
+			// 账本按秒记录，批次是否到期必须按本次结算的完整时刻判断。
+			if err := DeductAccountCUBatchesInTx(ctx, tx, cleanAccountID, plan.SettledCU, now.UTC().Format(time.RFC3339Nano)); err != nil {
+				return SettlementPlan{}, err
+			}
+		}
+	}
+	return plan, nil
+}
+
+// hasStoppedEndpointAtOrAfter 判断同账号同模式同端点是否存在已确认停机且停机时刻不早于 start 的留痕记录，
+// 用于 72 小时旧端点复用防污染卫兵，阻止旧会话开卡时间回拨或污染新卡。
+func hasStoppedEndpointAtOrAfter(
+	ctx context.Context,
+	q interface {
+		QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	},
+	accountID, mode, endpoint string,
+	start time.Time,
+) (bool, error) {
+	cleanAcc := strings.TrimSpace(accountID)
+	cleanEp := strings.TrimSpace(endpoint)
+	if cleanAcc == "" || cleanEp == "" {
+		return false, nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT COALESCE(NULLIF(stopped_at, ''), updated_at) FROM pool_nodes
+		WHERE source_type = 'colab' AND account_id = ? AND mode = ?
+		  AND TRIM(COALESCE(colab_endpoint, '')) = ?
+		  AND status = 'stopped' AND verified_stopped = 1`,
+		cleanAcc, mode, cleanEp)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	startUTC := start.UTC()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return false, err
+		}
+		if stoppedAt, ok := parseISOUTC(strings.TrimSpace(raw)); ok && !stoppedAt.Before(startUTC) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // DeductAccountCUBatchesInTx 按 90 天先到期先扣（FIFO）顺序扣减有效批次并同步 accounts.cu_balance。

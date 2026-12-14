@@ -181,11 +181,25 @@ func TestRedisIncrWindowBoundaryNoCrossBucketLeakAndRealPTTL(t *testing.T) {
 		t.Fatalf("超窗 PTTL 校准失败: cnt=%d rem=%v err=%v", cnt, rem, err)
 	}
 
-	// 模拟时钟回拨跨回上一窗口：窗口号变化必须立即重置为 1 且按目标窗口剩余时间设置 TTL。
+	// 模拟时钟回拨跨回上一窗口：必须保持单调不回退（绝不清零已消耗配额），且将异常/超窗 PTTL 收口为整窗上限防提前放水。
 	setTime(1_800_000_119_500) // 回拨至上一窗口最后 500ms
 	cnt, rem, err = rb.IncrWindow(ctx, "gwkey:pttl", time.Minute)
-	if err != nil || cnt != 1 || rem != 500*time.Millisecond {
-		t.Fatalf("时钟回拨跨窗口未重置计数或退避时长错误: cnt=%d rem=%v err=%v", cnt, rem, err)
+	if err != nil || cnt != 6 || rem != time.Minute {
+		t.Fatalf("时钟回拨跨窗口应保持单调累加并收口 PTTL 为整窗上限: cnt=%d rem=%v err=%v", cnt, rem, err)
+	}
+
+	// 时钟重新前进回到原窗口（30000002）：沿用原桶继续累加，严禁二次清零。
+	setTime(1_800_000_120_500)
+	cnt, rem, err = rb.IncrWindow(ctx, "gwkey:pttl", time.Minute)
+	if err != nil || cnt != 7 || rem <= 0 || rem > time.Minute {
+		t.Fatalf("时钟回拨后重回原窗口不应重置计数: cnt=%d rem=%v err=%v", cnt, rem, err)
+	}
+
+	// 时钟真正推进到下一窗口（30000003）：正常开启新窗口并将计数重置为 1。
+	setTime(1_800_000_180_000)
+	cnt, rem, err = rb.IncrWindow(ctx, "gwkey:pttl", time.Minute)
+	if err != nil || cnt != 1 || rem != time.Minute {
+		t.Fatalf("推进至下一新窗口应重置计数为 1 并校准 60s TTL: cnt=%d rem=%v err=%v", cnt, rem, err)
 	}
 }
 
@@ -298,6 +312,41 @@ func TestRedisURLParseErrorNeverLeaksPassword(t *testing.T) {
 			name:      "缺少协议头导致敏感串被误判为协议名",
 			rawURL:    "FAKE-SCHEME-SECRET:6379/0",
 			forbidden: []string{"FAKE-SCHEME-SECRET"},
+		},
+		{
+			name:      "数字前缀密码含未转义井号被错解析为片段",
+			rawURL:    "redis://admin:12345#FAKE-HASH-SECRET@127.0.0.1:6379/0",
+			forbidden: []string{"12345", "FAKE-HASH-SECRET", "admin:12345"},
+		},
+		{
+			name:      "无用户名数字前缀密码含未转义井号",
+			rawURL:    "redis://:54321#FAKE-NOUSER-HASH@127.0.0.1:6379/0",
+			forbidden: []string{"54321", "FAKE-NOUSER-HASH"},
+		},
+		{
+			name:      "数字前缀密码含未转义问号被错解析为查询串",
+			rawURL:    "redis://admin:23456?FAKE-QMARK-SECRET@127.0.0.1:6379/0",
+			forbidden: []string{"23456", "FAKE-QMARK-SECRET", "admin:23456"},
+		},
+		{
+			name:      "无用户名数字前缀密码含未转义问号",
+			rawURL:    "redis://:65432?FAKE-NOUSER-QMARK@127.0.0.1:6379/0",
+			forbidden: []string{"65432", "FAKE-NOUSER-QMARK"},
+		},
+		{
+			name:      "密码同时含未转义艾特与井号致中间段错落主机字段",
+			rawURL:    "redis://admin:FAKE1@FAKE2#FAKE3@127.0.0.1:6379/0",
+			forbidden: []string{"FAKE1", "FAKE2", "FAKE3"},
+		},
+		{
+			name:      "密码同时含未转义艾特与问号致中间段错落主机字段",
+			rawURL:    "redis://admin:FAKE4@FAKE5?FAKE6@127.0.0.1:6379/0",
+			forbidden: []string{"FAKE4", "FAKE5", "FAKE6"},
+		},
+		{
+			name:      "套接字连接串密码含未转义斜杠与艾特",
+			rawURL:    "unix://admin:12345/FAKE-UNIX-SECRET@/run/redis.sock",
+			forbidden: []string{"12345", "FAKE-UNIX-SECRET"},
 		},
 	}
 

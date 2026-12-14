@@ -80,8 +80,8 @@ func TestSyncPendingStopReusesOnlyUnverifiedCard(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.SQL.Exec(`INSERT INTO pool_nodes(id,name,account_id,source_type,mode,status,verified_stopped,gpu_type,colab_endpoint,keep_alive_enabled,last_heartbeat_at,created_at,updated_at,runtime_started_at)
-				VALUES('old','测试卡',?,'colab','live','stopped',?,'T4-16GB','ep',0,?,?,?,?)`, acc.ID, tc.verified, earlier, earlier, earlier, earlier); err != nil {
+			if _, err := store.SQL.Exec(`INSERT INTO pool_nodes(id,name,account_id,source_type,mode,status,verified_stopped,gpu_type,colab_endpoint,keep_alive_enabled,heartbeat_failed_at,last_heartbeat_at,created_at,updated_at,runtime_started_at)
+				VALUES('old','测试卡',?,'colab','live','stopped',?,'T4-16GB','ep',0,?,?,?,?,?)`, acc.ID, tc.verified, earlier, earlier, earlier, earlier, earlier); err != nil {
 				t.Fatal(err)
 			}
 			got, err := svc.SyncAccount(ctx, acc.ID, "test")
@@ -90,16 +90,21 @@ func TestSyncPendingStopReusesOnlyUnverifiedCard(t *testing.T) {
 			}
 			var count int
 			var status, started, created string
+			var hbFailed *string
 			var verified, keep int
-			if err := store.Reader().QueryRow(`SELECT (SELECT COUNT(*) FROM pool_nodes WHERE account_id=?),status,verified_stopped,keep_alive_enabled,runtime_started_at,created_at FROM pool_nodes WHERE id='old'`, acc.ID).
-				Scan(&count, &status, &verified, &keep, &started, &created); err != nil {
+			if err := store.Reader().QueryRow(`SELECT (SELECT COUNT(*) FROM pool_nodes WHERE account_id=?),status,verified_stopped,keep_alive_enabled,heartbeat_failed_at,runtime_started_at,created_at FROM pool_nodes WHERE id='old'`, acc.ID).
+				Scan(&count, &status, &verified, &keep, &hbFailed, &started, &created); err != nil {
 				t.Fatal(err)
 			}
-			if count != tc.wantRows || len(got.SyncedNodes) != 1 || verified != tc.verified || keep != 0 || started != earlier {
-				t.Fatalf("原卡和新卡未正确区分，共 %d 条，在线 %d，原卡确认、保活和开卡时间 %d %d %s", count, len(got.SyncedNodes), verified, keep, started)
+			wantKeep := 1
+			if tc.verified == 1 {
+				wantKeep = 0
 			}
-			if tc.verified == 0 && (status != "running" || created != formatISOUTC(now)) {
-				t.Fatalf("待复核卡未正确恢复，状态 %s，计费起点 %s", status, created)
+			if count != tc.wantRows || len(got.SyncedNodes) != 1 || verified != tc.verified || keep != wantKeep || started != earlier {
+				t.Fatalf("原卡和新卡未正确区分，共 %d 条，在线 %d，原卡确认、保活和开卡时间 %d %d(期望 %d) %s", count, len(got.SyncedNodes), verified, keep, wantKeep, started)
+			}
+			if tc.verified == 0 && (status != "running" || created != formatISOUTC(now) || hbFailed != nil) {
+				t.Fatalf("待复核卡未正确恢复，状态 %s，计费起点 %s，心跳失败标记 %v", status, created, hbFailed)
 			}
 			if tc.verified == 1 && (status != "stopped" || created != earlier) {
 				t.Fatal("错误改写了已确认的历史卡")

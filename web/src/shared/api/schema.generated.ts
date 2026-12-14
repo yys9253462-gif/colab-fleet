@@ -395,7 +395,7 @@ export interface paths {
         put?: never;
         /**
          * 修改管理员口令并吊销其余历史会话
-         * @description 当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401。
+         * @description 当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401，连续输错触发防爆破锁定时返回 429。
          */
         post: operations["post-auth-change-password"];
         delete?: never;
@@ -4663,6 +4663,8 @@ export interface components {
             ssh_user?: string;
             /** @description 运行状态：running/warm/stopped/orphan/error */
             status: string;
+            /** @description 节点首次停机时刻（UTC，停机后不可变） */
+            stopped_at?: string;
             /** @description 节点更新时间 */
             updated_at: string;
             /** @description 是否已通过停费二次复核确认 */
@@ -4703,6 +4705,11 @@ export interface components {
             orphan_nodes: number;
             /**
              * Format: int64
+             * @description 72 小时对账保留窗内已确认停机的云端显卡数
+             */
+            retained_stopped_nodes: number;
+            /**
+             * Format: int64
              * @description 运行中节点数
              */
             running_nodes: number;
@@ -4718,7 +4725,7 @@ export interface components {
             total_burn_rate_per_hour: number;
             /**
              * Format: int64
-             * @description 节点总数
+             * @description 有效纳管节点总数（不含 72 小时停机护账留痕云卡）
              */
             total_nodes: number;
             /**
@@ -5340,6 +5347,10 @@ export interface components {
         RemoteFileContentResult: {
             /** @description UTF-8 文件正文 */
             content: string;
+            /** @description 文件内容 SHA-256 校验标识，可用于保存乐观锁 */
+            etag?: string;
+            /** @description 文件最后修改时间（UTC ISO） */
+            modified_at?: string;
             /** @description 节点编号 */
             node_id: string;
             /** @description 文件相对路径 */
@@ -5353,6 +5364,8 @@ export interface components {
         RemoteFileEntry: {
             /** @description 是否为目录 */
             is_dir: boolean;
+            /** @description 是否为符号链接（不穿透链接判定目录） */
+            is_symlink?: boolean;
             /** @description 最后修改时间（UTC ISO） */
             modified_at: string;
             /** @description 文件或目录名称 */
@@ -5383,8 +5396,12 @@ export interface components {
             path: string;
         };
         RemoteFileMutationResult: {
+            /** @description 写入后的文件内容 SHA-256 校验标识 */
+            etag?: string;
             /** @description 中文操作回执 */
             message: string;
+            /** @description 写入后的最后修改时间（UTC ISO） */
+            modified_at?: string;
             /** @description 操作是否成功 */
             ok: boolean;
             /** @description 目标相对路径 */
@@ -5398,6 +5415,10 @@ export interface components {
         RemoteFileWriteInput: {
             /** @description 文件文本内容 */
             content: string;
+            /** @description 可选乐观锁：期望的当前文件 SHA-256 校验标识，不匹配时返回 409 冲突 */
+            expected_etag?: string;
+            /** @description 可选乐观锁：期望的当前文件最后修改时间（UTC ISO），不匹配时返回 409 冲突 */
+            expected_modified_at?: string;
             /** @description 文件相对路径 */
             path: string;
         };
@@ -5588,12 +5609,16 @@ export interface components {
             title?: string;
         };
         SshHostPinBody: {
+            /** @description 已存主机指纹记录是否损坏（损坏时建议核实主机身份后重置指纹） */
+            corrupted?: boolean;
             /** @description 已钉扎的公开主机指纹 */
             fingerprint?: string;
             /** @description 规范化后的目标主机与端口 */
             host: string;
             /** @description 已钉扎的公钥算法类型 */
             key_type?: string;
+            /** @description 中文状态说明 */
+            message?: string;
             /** @description 算力节点编号 */
             node_id: string;
             /** @description 是否已记录首次握手公钥指纹 */
@@ -5602,6 +5627,8 @@ export interface components {
             pinned_at?: string;
         };
         SshHostPinResetBody: {
+            /** @description 共享同一规范化主机与端口、同步失效隧道的全部自有安全外壳节点编号 */
+            affected_node_ids?: string[] | null;
             /** @description 是否实际清除了历史已钉扎指纹 */
             cleared: boolean;
             /** @description 规范化后的目标主机与端口 */
@@ -5966,6 +5993,11 @@ export interface components {
         TestNodesResult: {
             /**
              * Format: int64
+             * @description 因上下文取消而未落库的节点数
+             */
+            cancelled?: number;
+            /**
+             * Format: int64
              * @description 测活失败节点数
              */
             failed: number;
@@ -6031,7 +6063,7 @@ export interface components {
              * @description 更新显卡利用率（0~100）
              */
             gpu_util_percent?: number;
-            /** @description 更新独占锁持有者（空串表示释放锁） */
+            /** @description 已禁止通过局部更新修改独占锁，请改用专用认领/解锁接口 */
             lock_holder?: string;
             /** @description 更新节点名称 */
             name?: string;
@@ -6225,7 +6257,7 @@ export interface components {
             enabled: boolean;
             /** @description 订阅告警事件类型 */
             events?: string[] | null;
-            /** @description 是否已配置签名密钥 */
+            /** @description 是否已配置签名密钥（当前版本未启用回调签名，恒为 false） */
             has_secret?: boolean;
             /** @description 通道编号 */
             id?: string;
@@ -7217,9 +7249,9 @@ export interface operations {
     "post-auth-change-password": {
         parameters: {
             query?: never;
-            header: {
-                /** @description 管理员会话令牌 */
-                Authorization: string;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
             };
             path?: never;
             cookie?: never;
@@ -7259,6 +7291,15 @@ export interface operations {
             };
             /** @description Unprocessable Entity */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7573,9 +7614,9 @@ export interface operations {
     "post-auth-stream-ticket": {
         parameters: {
             query?: never;
-            header: {
-                /** @description 管理员会话令牌 */
-                Authorization: string;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
             };
             path?: never;
             cookie?: never;

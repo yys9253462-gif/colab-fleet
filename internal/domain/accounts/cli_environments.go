@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -118,7 +119,7 @@ func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnv
 		return out, err
 	}
 	if err := s.cleanupCLIEnvironments(ctx); err != nil {
-		return out, err
+		slog.Warn("创建新 CLI 环境前清理过期目录部分失败，已跳过故障项并继续创建新环境", "error", colab.RedactSecrets(err.Error()))
 	}
 	id := "cli-" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	path := filepath.Join(root, id)
@@ -145,6 +146,10 @@ func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnv
 
 // BeginCLIProfileLogin leases a pending environment exclusively to the interactive terminal.
 func BeginCLIProfileLogin(ctx context.Context, store *db.Store, dataDir, id string) (string, func() error, error) {
+	return beginCLIProfileLoginAt(ctx, store, dataDir, id, time.Now().UTC())
+}
+
+func beginCLIProfileLoginAt(ctx context.Context, store *db.Store, dataDir, id string, now time.Time) (string, func() error, error) {
 	dir, err := checkedCLIProfile(dataDir, id)
 	if err != nil {
 		return "", nil, err
@@ -157,7 +162,7 @@ func BeginCLIProfileLogin(ctx context.Context, store *db.Store, dataDir, id stri
 		return "", nil, fmt.Errorf("%w：登录环境正在使用", ErrConflict)
 	}
 	res, err := store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='authenticating',login_revision=login_revision+1
-		WHERE id=? AND result_status IN ('pending','authenticating') AND expires_at>?`, id, formatISOUTC(time.Now()))
+		WHERE id=? AND result_status IN ('pending','authenticating') AND expires_at>?`, id, formatISOUTC(now))
 	if err != nil {
 		lease.Close()
 		return "", nil, err
@@ -173,10 +178,12 @@ func BeginCLIProfileLogin(ctx context.Context, store *db.Store, dataDir, id stri
 	}
 	finish := func() error {
 		defer lease.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		finishCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := store.SQL.ExecContext(ctx, "UPDATE cli_account_environments SET result_status='pending' WHERE id=? AND result_status='authenticating'", id)
-		return err
+		return db.RunWithRetry(finishCtx, 5, func() error {
+			_, execErr := store.SQL.ExecContext(finishCtx, "UPDATE cli_account_environments SET result_status='pending' WHERE id=? AND result_status='authenticating'", id)
+			return execErr
+		})
 	}
 	return dir, finish, nil
 }
@@ -364,12 +371,9 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 	}
 	if record.status == "expired" || record.expires <= formatISOUTC(s.now()) {
 		if err := s.cleanupCLIEnvironments(ctx); err != nil {
-			return out, err
+			slog.Warn("核验已过期 CLI 环境时清理过期目录部分失败", "environment_id", id, "error", colab.RedactSecrets(err.Error()))
 		}
 		return out, fmt.Errorf("%w：CLI 登录环境已过期，请重新创建", ErrConflict)
-	}
-	if record.status == "authenticating" {
-		return record.completion(), nil
 	}
 	dir, err := checkedCLIProfile(s.settings.DataDir, id)
 	if err != nil {
@@ -378,7 +382,8 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 		}
 		return out, err
 	}
-	lease, ok, err := colab.TryCLIEnvironmentLease(dir + ".login.lock")
+	lockPath := dir + ".login.lock"
+	lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
 	if err != nil {
 		return out, err
 	}
@@ -389,7 +394,26 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 		}
 		return current.completion(), nil
 	}
-	defer lease.Close()
+	leaseClosed := false
+	closeLease := func() {
+		if !leaseClosed {
+			leaseClosed = true
+			_ = lease.Close()
+		}
+	}
+	defer closeLease()
+
+	// 若数据库停留在 authenticating 但已成功取得非阻塞文件租约锁，说明原登录进程已异常退出或归位遇锁忙，
+	// 立即自动归位为 pending，避免账号别名被无主 authenticating 僵尸态卡死 30 分钟。
+	if record.status == "authenticating" {
+		if recoverErr := db.RunWithRetry(ctx, 5, func() error {
+			_, execErr := s.store.SQL.ExecContext(ctx, "UPDATE cli_account_environments SET result_status='pending' WHERE id=? AND result_status='authenticating' AND login_revision=?", id, record.revision)
+			return execErr
+		}); recoverErr != nil {
+			return out, recoverErr
+		}
+		record.status = "pending"
+	}
 	bin, err := cliExecutable()
 	if err != nil {
 		return out, err
@@ -398,8 +422,12 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 	if err != nil {
 		return out, err
 	}
-	// 登记核验身份时尚未形成账号独立代理，统一回退注入系统默认出口代理以打通受限网络。
-	profile.SetDefaultProxy(s.resolveSystemDefaultProxy(ctx))
+	// 登记核验身份时尚未形成账号独立代理，统一回退注入系统默认出口代理以打通受限网络；默认代理异常时严阻直连。
+	sysProxy, proxyErr := s.resolveSystemDefaultProxy(ctx)
+	if proxyErr != nil {
+		return out, proxyErr
+	}
+	profile.SetDefaultProxy(sysProxy)
 	check, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	identity, err := profile.WhoAmI(check)
@@ -418,10 +446,14 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 		return out, err
 	}
 	if record.status == "already_registered" {
+		closeLease()
+		_ = os.Remove(lockPath)
 		if err := s.removeCLIProfile(id); err != nil {
 			return out, err
 		}
 	} else if record.status == "registered" {
+		closeLease()
+		_ = os.Remove(lockPath)
 		out = record.completion()
 		if _, err := s.SyncAccount(ctx, record.accountID, "admin"); err != nil {
 			out.Message = "CLI 账号已添加。余额与实例尚未同步，请在账号卡片重试同步。"
@@ -475,21 +507,29 @@ func (s *Service) cleanupCLIEnvironments(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, id := range ids {
 		if err := s.cleanupExpiredCLIEnvironment(ctx, id); err != nil {
-			return err
+			slog.Warn("清理过期 CLI 环境目录失败，已跳过并继续清理其余目录", "environment_id", id, "error", colab.RedactSecrets(err.Error()))
+			errs = append(errs, fmt.Errorf("清理过期 CLI 环境 %s 失败: %w", id, err))
+			continue
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *Service) cleanupExpiredCLIEnvironment(ctx context.Context, id string) error {
-	root, err := cliProfilesRoot(s.settings.DataDir, false)
-	if err != nil {
-		return err
-	}
 	if !cliEnvironmentID.MatchString(id) {
 		return ErrInvalidInput
+	}
+	root, err := cliProfilesRoot(s.settings.DataDir, false)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// CLI 根目录本身不存在，物理凭据目录已无残留，直接回收数据库过期记录。
+			_, delErr := s.store.SQL.ExecContext(ctx, "DELETE FROM cli_account_environments WHERE id=? AND result_status='expired'", id)
+			return delErr
+		}
+		return err
 	}
 	lockPath := filepath.Join(root, id+".login.lock")
 	lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
@@ -499,7 +539,7 @@ func (s *Service) cleanupExpiredCLIEnvironment(ctx context.Context, id string) e
 	if !ok {
 		return nil
 	}
-	if err := s.removeCLIProfile(id); err != nil {
+	if err := s.removeCLIProfile(id); err != nil && !os.IsNotExist(err) {
 		lease.Close()
 		return err
 	}

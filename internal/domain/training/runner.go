@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,8 +24,18 @@ func pythonCmd(sub string, spec ModelSpec) string {
 	if sub == "prep" {
 		return `E=/opt/nexus-envs/nexus-asr; [ -w /opt/nexus-envs ] || E="$HOME/.local/opt/nexus-envs/nexus-asr"; PY="$E/bin/python"
 if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
-  command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >/dev/null 2>&1
-  uv venv -q --python 3.11 "$E" >/dev/null 2>&1; uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >"$call/asr.log" 2>&1 || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0; }
+  mkdir -p "$(dirname "$E")" >/dev/null 2>&1 || true
+  _install_asr() {
+    if ! "$PY" -c "import funasr, librosa, soundfile, torch" >/dev/null 2>&1; then
+      command -v uv >/dev/null 2>&1 || python3 -m pip install -q uv >/dev/null 2>&1
+      uv venv -q --python 3.11 "$E" >/dev/null 2>&1; uv pip install -q --python "$PY" torch torchaudio funasr librosa soundfile >"$call/asr.log" 2>&1
+    fi
+  }
+  if command -v flock >/dev/null 2>&1; then
+    ( flock -x 9; _install_asr ) 9>"${E}.lock"
+  else
+    _install_asr
+  fi || { echo "` + resultMark + `{\"ok\":false,\"error\":\"创建语音识别环境失败\"}"; tail -c 800 "$call/asr.log" >&2; exit 0; }
 fi`
 	}
 	return `PY=/opt/nexus-envs/` + spec.Env + `/bin/python; [ -x "$PY" ] || PY="$HOME/.local/opt/nexus-envs/` + spec.Env + `/bin/python"; [ -x "$PY" ] || { echo "` + resultMark + `{\"ok\":false,\"error\":\"这张卡上没有 ` + spec.Label + ` 运行环境，请先部署 ` + spec.Label + `\"}"; exit 0; }`
@@ -148,7 +159,7 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 		return Job{}, fmt.Errorf("%w: %s 的训练步数需在 %d～%d 之间", ErrInvalid, spec.Label, spec.MinSteps, spec.MaxSteps)
 	}
 	segJSON, _ := json.Marshal(j.Segments)
-	at, err := s.store.SharedUTC(ctx)
+	at, err := s.sharedNow(ctx)
 	if err != nil {
 		return Job{}, err
 	}
@@ -175,33 +186,51 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 	defer cancelLaunch()
 	stopShutdown := context.AfterFunc(s.baseCtx, cancelLaunch)
 	defer stopShutdown()
-	stopHB := s.runOwnerHeartbeat(ctx, id, []string{StatusTraining}, cancelLaunch)
+	var leaseLost atomic.Bool
+	stopHB := s.runOwnerHeartbeat(ctx, id, []string{StatusTraining}, func() {
+		leaseLost.Store(true)
+		cancelLaunch()
+	})
 	defer stopHB()
 	upCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	err = s.nodes.UploadToNode(upCtx, j.NodeID, remoteJobDir(id)+"/train_manifest.jsonl", bytes.NewReader(manifest.Bytes()))
 	cancel()
 	if err != nil {
+		if leaseLost.Load() {
+			return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
+		}
 		return s.rejectLaunch(ctx, id, fmt.Errorf("写入训练清单失败：%w", err))
+	}
+	if leaseLost.Load() {
+		return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
 	}
 	if err := ctx.Err(); err != nil {
 		return s.rejectLaunch(ctx, id, err)
 	}
 	if err := s.renewLease(ctx, id, StatusTraining); err != nil {
+		if errors.Is(err, ErrConflict) {
+			return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
+		}
 		return s.rejectLaunch(ctx, id, err)
 	}
 	out, err := s.runScript(ctx, j.NodeID, "train", id, spec, map[string]any{"model": spec.ID, "steps": steps, "language": j.Language}, launchTimeout)
 	if err != nil {
+		if leaseLost.Load() {
+			return Job{}, fmt.Errorf("%w: 训练启动期间失去任务归属，请刷新查看", ErrConflict)
+		}
 		if out != nil {
 			return s.rejectLaunch(ctx, id, fmt.Errorf("%w: %s", ErrInvalid, err.Error()))
 		}
+		stopHB()
 		s.watch(id, lease)
 		return Job{}, fmt.Errorf("未收到训练启动回执，正在核实显卡状态：%w", err)
 	}
 	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer done()
 	msg := fmt.Sprintf("%s 训练已启动（%d 句）", spec.Label, used)
-	err = s.finishPendingLaunch(dbCtx, id, StatusTraining, msg, core.UTCNowISO())
+	err = s.finishPendingLaunch(dbCtx, id, StatusTraining, msg, s.sharedNowISO(dbCtx))
 	if !errors.Is(err, ErrConflict) {
+		stopHB()
 		s.watch(id, lease)
 	}
 	if err != nil {
@@ -292,7 +321,7 @@ func (s *Service) monitor(id string, lease ownerLease) {
 					stage = "训练中"
 				}
 				writeErr = s.updateTraining(monCtx, id, "progress_step = ?, progress_total = ?, loss = ?, message = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
-					int(step), int(total), loss, specOf(j.Model).Label+" "+stage, core.UTCNowISO())
+					int(step), int(total), loss, specOf(j.Model).Label+" "+stage, s.sharedNowISO(monCtx))
 			case "done":
 				writeErr = s.updateTraining(monCtx, id, "status = ?, message = ?, progress_step = ?, loss = ?", StatusSaving, "训练完成，正在保存结果", int(total), loss)
 				if writeErr == nil {
@@ -306,9 +335,9 @@ func (s *Service) monitor(id string, lease ownerLease) {
 			default:
 				if out["state"] == "idle" && j.StartedAt == "" {
 					// 回执丢失后引导命令可能仍在准备模型。等启动时限过去并确认空闲，再允许重试。
-					reservedAt, err := time.Parse(time.RFC3339, j.UpdatedAt)
-					now, clockErr := s.store.SharedUTC(monCtx)
-					if clockErr != nil || (err == nil && now.Sub(reservedAt) < launchTimeout) {
+					reservedAt, ok := core.ParseUTCTimestamp(j.UpdatedAt)
+					now, clockErr := s.sharedNow(monCtx)
+					if clockErr != nil || (ok && now.Sub(reservedAt) < launchTimeout) {
 						break
 					}
 					writeErr = s.finishPendingLaunch(monCtx, id, StatusReview, "显卡未启动训练，可以重试", "")
@@ -325,7 +354,7 @@ func (s *Service) monitor(id string, lease ownerLease) {
 			}
 		}
 		if failure != "" {
-			writeErr = s.updateTraining(monCtx, id, "status = ?, error = ?, message = '', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''", StatusFailed, failure, core.UTCNowISO())
+			writeErr = s.updateTraining(monCtx, id, "status = ?, error = ?, message = '', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''", StatusFailed, failure, s.sharedNowISO(monCtx))
 			if writeErr == nil {
 				slog.Warn("训练任务失败", "job", id, "error", failure)
 				return

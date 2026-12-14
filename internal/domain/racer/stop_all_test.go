@@ -2,6 +2,7 @@ package racer
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -49,8 +50,15 @@ func TestStopAllOnlyCancelsCurrentMode(t *testing.T) {
 			t.Errorf("任务 %s 应为 %s，实际为 %s，%v", id, wantStatus, task.Status, err)
 		}
 	}
-	// 已知任务 ID 的取消仍应精确送达，即使任务来自先前的运行模式。
+	// 跨运行模式按 ID 停止另一模式任务必须返回状态冲突，严防跨标签页误停生产实机任务。
+	if _, err := env.svc.StopTask(ctx, "live-pending", "test"); !errors.Is(err, ErrTaskConflict) || live.Err() != nil {
+		t.Errorf("跨模式按 ID 停止原实机任务应被拒绝且不得取消，实际 err=%v liveErr=%v", err, live.Err())
+	}
+	// 切回 live 模式后，再按 ID 停止该实机任务应精确送达。
+	if _, err := env.store.SQL.ExecContext(ctx, `INSERT OR REPLACE INTO system_settings(key,value_json,updated_at) VALUES('runtime_mode','"live"',?)`, now); err != nil {
+		t.Fatal(err)
+	}
 	if result, err := env.svc.StopTask(ctx, "live-pending", "test"); err != nil || result.StoppedCount != 1 || live.Err() == nil {
-		t.Errorf("按 ID 停止原实机任务失败：%+v，%v", result, err)
+		t.Errorf("切回实机模式后按 ID 停止原实机任务失败：%+v，%v", result, err)
 	}
 }

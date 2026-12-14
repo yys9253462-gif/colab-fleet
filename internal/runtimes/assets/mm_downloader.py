@@ -53,6 +53,42 @@ def is_ignored(rel_path, patterns):
                 return True
     return False
 
+def active_protected_dirs(cache_root, path_glob):
+    """扫描当前运行目录与历史 /tmp 中登记的活跃模型路径文件，避免共存下载清理误删在跑模型目录。"""
+    protected = set()
+    root_resolved = Path(cache_root).resolve()
+    search_dirs = []
+    run_dir = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
+    if run_dir:
+        search_dirs.append(Path(run_dir))
+    home = (os.environ.get("HOME") or "").strip().rstrip("/")
+    if home and home != "/tmp" and not os.path.islink(home) and os.path.isdir(home):
+        search_dirs.append(Path(home) / ".cache" / "colab-nexus" / "run")
+    if hasattr(os, "getuid"):
+        search_dirs.append(Path(f"/tmp/colab-nexus-run-{os.getuid()}"))
+    search_dirs.append(Path("/tmp"))
+    for sdir in search_dirs:
+        try:
+            if not sdir.is_dir() or sdir.is_symlink():
+                continue
+            for pf in sdir.glob(path_glob):
+                if pf.is_symlink() or not pf.is_file():
+                    continue
+                raw = pf.read_text(encoding="utf-8", errors="ignore").strip()
+                if not raw:
+                    continue
+                cand = Path(raw).resolve()
+                if cand == root_resolved:
+                    continue
+                for cur in (cand, *cand.parents):
+                    if cur.parent == root_resolved:
+                        protected.add(cur)
+                        break
+        except OSError:
+            continue
+    return protected
+
+
 def main():
     repo_id = (os.environ.get("NEXUS_MM_REPO") or "").strip()
     path_file = (os.environ.get("NEXUS_MM_PATH_FILE") or "").strip()
@@ -129,10 +165,12 @@ def main():
     remain_needed = max(0, total_bytes - existing_bytes)
     free_bytes = shutil.disk_usage(str(target_dir)).free
     if remain_needed > 0 and free_bytes < int(remain_needed * 1.05):
-        # 空间不足时先按最久未使用顺序清理其他模型的缓存目录（当前模型不动），清够为止。
+        # 空间不足时先按最久未使用顺序清理其他未在用模型的缓存目录（当前模型与共存运行中模型绝不删除），清够为止。
+        protected = active_protected_dirs(cache_root, "nexus_mm_path_*.txt")
+        protected.add(target_dir.resolve())
         others = []
         for d in Path(cache_root).iterdir():
-            if d.is_dir() and not d.is_symlink() and d.resolve() != target_dir.resolve():
+            if d.is_dir() and not d.is_symlink() and d.resolve() not in protected:
                 try:
                     others.append((d.stat().st_mtime, d))
                 except OSError:

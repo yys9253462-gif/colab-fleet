@@ -17,6 +17,7 @@ import { apiFetch, getStoredToken, resolveApiUrl, handleUnauthorizedResponse } f
 import { triggerBlobDownload } from "@/shared/utils/download";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias } from "@/shared/utils/format";
 import { trainingAvailability } from "./trainingAvailability";
 import TrainingOverview from "./TrainingOverview.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
@@ -136,6 +137,9 @@ const recordSec = ref(0);
 let audioSelection = 0;
 let recorder: MediaRecorder | null = null;
 let recTimer = 0;
+let isUnmounted = false;
+let createAbortCtrl: AbortController | null = null;
+const downloadControllers = new Map<string, AbortController>();
 
 watch(voxNodes, (list) => {
   if (!list.find((n) => n.id === nodeId.value)?.ready) nodeId.value = list.find((n) => n.ready)?.id ?? "";
@@ -231,23 +235,40 @@ async function toggleRecord() {
 const nameProblem = computed(() => voiceNameError(name.value));
 const canCreate = computed(() => !converting.value && !nameProblem.value && name.value.trim() && nodeId.value && wavB64.value && !creating.value && voxNodes.value.find((n) => n.id === nodeId.value)?.ready);
 
+function cancelCreate() {
+  if (createAbortCtrl) {
+    createAbortCtrl.abort();
+    createAbortCtrl = null;
+  }
+}
+
 async function create() {
   if (!canCreate.value) return;
   creating.value = true;
+  const controller = new AbortController();
+  createAbortCtrl = controller;
   try {
     const j = await apiFetch<Job>("/api/training/jobs", {
       method: "POST",
       body: { name: name.value.trim(), model: modelId.value, node_id: nodeId.value, audio_b64: wavB64.value, language: language.value },
-      timeoutMs: 10 * 60 * 1000
+      timeoutMs: 10 * 60 * 1000,
+      signal: controller.signal
     });
+    if (isUnmounted || controller.signal.aborted) return;
     ui.notify("success", "录音已上传", "正在显卡上切句并识别文字，约 1～3 分钟");
     name.value = "";
     clearAudio();
     selectedId.value = j.id;
     await qc.invalidateQueries({ queryKey: ["training-jobs"] });
   } catch (err) {
+    if (isUnmounted) return;
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      ui.notify("info", "已取消本次录音上传");
+      return;
+    }
     ui.notify("error", "新建训练失败", err instanceof Error ? err.message : "");
   } finally {
+    if (createAbortCtrl === controller) createAbortCtrl = null;
     creating.value = false;
   }
 }
@@ -521,23 +542,38 @@ function tryVoice(target: Job) {
     nodeId: active.node_id, apiKey: active.gateway_access?.api_key || undefined,
     voiceId: target.voice_id || undefined, sourceLabel: "训练音色试听"
   });
-  void router.push({ path: "/playground", query: { tab: "audio", model: active.model_name } });
+  const query: Record<string, string> = { tab: "audio", model: active.model_name };
+  if (target.voice_id?.trim()) query.voiceId = target.voice_id.trim();
+  void router.push({ path: "/playground", query });
+}
+
+function cancelDownloadLora(jobId: string) {
+  const ctrl = downloadControllers.get(jobId);
+  if (ctrl) ctrl.abort();
 }
 
 async function downloadLora() {
   const selected = job.value;
   if (!selected || downloadingJobs.value.has(selected.id)) return;
   const { id, name, model, lora_bytes: expectedBytes } = selected;
+  const controller = new AbortController();
+  downloadControllers.set(id, controller);
   downloadingJobs.value.add(id);
   try {
     const weight = model === "qwen3tts" ? "model" : model === "omnivoice" ? "adapter_model" : "lora_weights";
     const suggested = `${name}-${model}-${weight}.safetensors`;
     const token = getStoredToken();
     const handle = await selectWeightTarget(expectedBytes, suggested);
+    if (isUnmounted || controller.signal.aborted) return;
     if (token !== getStoredToken()) throw new Error("登录状态已改变，请重新下载。");
     const res = await fetch(resolveApiUrl(`/api/training/jobs/${encodeURIComponent(id)}/lora`), {
-      headers: { Authorization: `Bearer ${token}` }
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal
     });
+    if (isUnmounted || controller.signal.aborted) {
+      await res.body?.cancel();
+      return;
+    }
     handleUnauthorizedResponse(res.status, token);
     if (!res.ok) {
       const detail = await res.json().catch(() => null);
@@ -552,17 +588,27 @@ async function downloadLora() {
     } else {
       const parts: BlobPart[] = [];
       await writeWeights(res, expectedBytes, new WritableStream({ write(chunk) { parts.push(chunk.slice().buffer); } }));
+      if (isUnmounted || controller.signal.aborted) return;
       triggerBlobDownload(new Blob(parts), archiveName(res.headers.get("Content-Disposition"), suggested), 10000);
     }
   } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") return;
+    if (isUnmounted) return;
+    if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+      ui.notify("info", `已取消下载「${name}」训练结果`);
+      return;
+    }
     ui.notify("error", `下载「${name}」训练结果失败`, translateNetworkError(err));
   } finally {
+    if (downloadControllers.get(id) === controller) downloadControllers.delete(id);
     downloadingJobs.value.delete(id);
   }
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true;
+  cancelCreate();
+  for (const ctrl of downloadControllers.values()) ctrl.abort();
+  downloadControllers.clear();
   stopPreview();
   clearAudio();
   if (recorder?.state === "recording") recorder.stop();
@@ -642,6 +688,14 @@ function showTasks() {
       :jobs-unavailable="!jobsQ.data.value"
     />
 
+    <QueryErrorBanner
+      v-if="nodesQ.isError.value || depsQ.isError.value"
+      :title="nodesQ.isError.value ? '在线显卡列表加载失败' : '在线模型部署状态加载失败'"
+      :message="(nodesQ.isError.value ? nodesQ.error.value?.message : depsQ.error.value?.message) || undefined"
+      :retrying="nodesQ.isFetching.value || depsQ.isFetching.value"
+      @retry="() => { if (nodesQ.isError.value) void nodesQ.refetch(); if (depsQ.isError.value) void depsQ.refetch(); }"
+    />
+
     <section class="training-create nexus-card" aria-label="新建训练">
       <div>
         <h3 class="step-heading"><span>01</span>选择训练模型</h3>
@@ -676,13 +730,15 @@ function showTasks() {
             <select id="training-gpu" v-model="nodeId" class="nexus-select">
               <option value="" disabled>选择显卡</option>
               <option v-for="n in voxNodes" :key="n.id" :value="n.id" :disabled="!n.ready">
-                {{ n.name }} · {{ n.gpu }}{{ n.ready ? "" : `（${n.reason || "未部署 " + curModel.deployHint}）` }}
+                {{ maskAccountAlias(n.name, ui.privacyMask) }} · {{ n.gpu }}{{ n.ready ? "" : `（${n.reason || "未部署 " + curModel.deployHint}）` }}
               </option>
             </select>
             <button v-if="voxNodes.length && voxNodes.every((n) => !n.ready && !n.reason)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
               先去部署 {{ curModel.deployHint }} →
             </button>
-            <span v-if="!voxNodes.length" class="text-xs text-nexus-muted">没有运行中的显卡，请先<RouterLink to="/racer" class="text-nexus-accent hover:underline">抢卡</RouterLink></span>
+            <span v-if="nodesQ.isError.value" class="text-xs text-rose-600 dark:text-rose-400">显卡列表读取失败，请点击上方横幅重试</span>
+            <span v-else-if="nodesQ.isLoading.value && !voxNodes.length" class="text-xs text-nexus-muted">正在读取在线显卡…</span>
+            <span v-else-if="!voxNodes.length" class="text-xs text-nexus-muted">没有运行中的显卡，请先<RouterLink to="/racer" class="text-nexus-accent hover:underline">抢卡</RouterLink></span>
             <span v-else-if="voxNodes.some((n) => n.ready)" class="block text-xs text-nexus-muted">
               已找到就绪的 {{ curModel.deployHint }}，请预留至少 {{ curModel.vram }} GB 显存
             </span>
@@ -729,10 +785,15 @@ function showTasks() {
         </div>
         <div class="upload-footer">
           <p>显卡会自动切分短句并识别文字，下一步可逐句试听和修改。</p>
-          <button type="button" class="nexus-btn-primary" :disabled="!canCreate" @click="create">
-            <Loader2 v-if="creating" class="motion-safe:animate-spin" /><Upload v-else aria-hidden="true" />
-            {{ creating ? "上传中…" : "上传并整理录音" }}
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button v-if="creating" type="button" class="nexus-btn-secondary border-rose-500/40 text-rose-600 dark:text-rose-300" @click="cancelCreate">
+              <XCircle class="h-3.5 w-3.5" />取消上传
+            </button>
+            <button type="button" class="nexus-btn-primary" :disabled="!canCreate" @click="create">
+              <Loader2 v-if="creating" class="motion-safe:animate-spin" /><Upload v-else aria-hidden="true" />
+              {{ creating ? "上传中…" : "上传并整理录音" }}
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -768,7 +829,7 @@ function showTasks() {
             <strong>{{ j.name }}</strong>
             <span class="status-label" :class="statusClass(j)">{{ statusLabel(j) }}</span>
           </span>
-          <span class="job-meta">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ j.node_name || j.node_id }} · {{ fmtSec(j.source_seconds) }}</span>
+          <span class="job-meta">{{ modelOf(j.model).label.replace("（推荐）", "") }} · {{ maskAccountAlias(j.node_name || j.node_id, ui.privacyMask) }} · {{ fmtSec(j.source_seconds) }}</span>
           <span v-if="j.status === 'training' && j.progress_total" class="mt-2 block h-1.5 overflow-hidden rounded bg-nexus-elevated">
             <span class="block h-full rounded-full bg-nexus-accent" :style="{ width: `${progressPercent(j.progress_step, j.progress_total)}%` }" />
           </span>
@@ -787,7 +848,7 @@ function showTasks() {
           <span class="section-icon"><AudioLines aria-hidden="true" /></span>
           <div>
             <h2 class="text-base font-semibold text-nexus-text">{{ job.name }}</h2>
-            <p class="text-xs text-nexus-muted">{{ jobModel.label }} · {{ job.node_name || job.node_id }} · 录音 {{ fmtSec(job.source_seconds) }} · {{ job.segment_count }} 句</p>
+            <p class="text-xs text-nexus-muted">{{ jobModel.label }} · {{ maskAccountAlias(job.node_name || job.node_id, ui.privacyMask) }} · 录音 {{ fmtSec(job.source_seconds) }} · {{ job.segment_count }} 句</p>
           </div>
           <span class="status-label" :class="statusClass(job)">{{ statusLabel(job) }}</span>
         </div>
@@ -900,6 +961,14 @@ function showTasks() {
             <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" :disabled="downloadingJobs.has(job.id)" @click="downloadLora">
               <component :is="downloadingJobs.has(job.id) ? Loader2 : Download" class="h-3.5 w-3.5" :class="{ 'motion-safe:animate-spin': downloadingJobs.has(job.id) }" />
               {{ downloadingJobs.has(job.id) ? "正在下载" : "下载训练结果" }}（{{ job.lora_bytes > 1073741824 ? (job.lora_bytes / 1073741824).toFixed(1) + " GB" : (job.lora_bytes / 1048576).toFixed(0) + " MB" }}）
+            </button>
+            <button
+              v-if="hasServerVoice && downloadingJobs.has(job.id)"
+              type="button"
+              class="nexus-btn-secondary border-rose-500/40 py-1.5 text-rose-600 dark:text-rose-300"
+              @click="cancelDownloadLora(job.id)"
+            >
+              <XCircle class="h-3.5 w-3.5" />取消下载
             </button>
             <button v-if="hasServerVoice" type="button" class="nexus-btn-secondary py-1.5" @click="tryVoice(job)">去试验场使用</button>
           </div>

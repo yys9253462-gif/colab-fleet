@@ -56,10 +56,9 @@ func (s *Service) handleJSONMediaForward(
 		writeJSONBodyReadError(w, "openai", err)
 		return
 	}
-	modelName, _ := payload["model"].(string)
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "缺少必填字段 model", "invalid_request_error", "missing_model")
+	modelName, modelErrCode, modelErrMsg := validateRequestModelName(payload["model"])
+	if modelErrMsg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", modelErrCode)
 		return
 	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, protocol, started) {
@@ -94,7 +93,7 @@ func (s *Service) handleJSONMediaForward(
 		}
 		s.LogRequest(r.Context(), GatewayRequestLog{
 			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: http.StatusOK,
+			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
@@ -126,7 +125,7 @@ func (s *Service) handleJSONMediaForward(
 			ApplyTuningToVideoPayload(forward, target.Tuning)
 			if err := validateVideoSteps(target.ModelName, forward); err != nil {
 				s.LogRequest(r.Context(), GatewayRequestLog{Protocol: protocol, Model: modelName, KeyID: key.ID, NodeID: target.NodeID,
-					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error()})
+					RoutingStrategy: strategy, StatusCode: http.StatusUnprocessableEntity, Mode: string(core.ModeLive), LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: err.Error()})
 				writeOpenAIError(w, http.StatusUnprocessableEntity, err.Error(), "invalid_request_error", "invalid_video_steps")
 				return
 			}
@@ -137,10 +136,11 @@ func (s *Service) handleJSONMediaForward(
 			s.RecordNodeSuccess(target.NodeID)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: http.StatusOK,
+				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(),
 			})
 			copyPassthroughHeaders(w.Header(), respHeaders)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 			w.Header().Set("X-Nexus-Mode", string(core.ModeLive))
 			ct := respHeaders.Get("Content-Type")
@@ -153,7 +153,7 @@ func (s *Service) handleJSONMediaForward(
 			return
 		}
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
+			Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			return
 		}
@@ -162,7 +162,7 @@ func (s *Service) handleJSONMediaForward(
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.LogRequest(r.Context(), GatewayRequestLog{
 				Protocol: protocol, Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode,
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeUpstreamStatusError(w, upErr)
@@ -177,7 +177,7 @@ func (s *Service) handleJSONMediaForward(
 	}
 	s.LogRequest(r.Context(), GatewayRequestLog{
 		Protocol: protocol, Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway,
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
@@ -209,23 +209,41 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		writeJSONBodyReadError(w, "openai", err)
 		return
 	}
-	modelName, _ := payload["model"].(string)
-	modelName = strings.TrimSpace(modelName)
+	modelName, modelErrCode, modelErrMsg := validateRequestModelName(payload["model"])
+	if modelErrMsg != "" && modelErrCode == "invalid_model" {
+		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", modelErrCode)
+		return
+	}
 	inputText, _ := payload["input"].(string)
 	if modelName == "" || strings.TrimSpace(inputText) == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "语音合成请求必须提供非空 model 与 input 字段", "invalid_request_error", "invalid_audio_request")
 		return
 	}
-	// 严格执行 512 字符音色/曲风描述长度上限校验。
-	if voiceStr, exists := payload["voice"].(string); exists && len([]rune(voiceStr)) > MaxAudioVoiceChars {
-		writeOpenAIError(
-			w,
-			http.StatusBadRequest,
-			fmt.Sprintf("音色或曲风描述 voice 长度超出 %d 字符上限", MaxAudioVoiceChars),
-			"invalid_request_error",
-			"voice_too_long",
-		)
-		return
+	// G-07：非字符串类型 voice 显式拒收 422（杜绝数组/对象绕过 512 字符限制直达上游），字符串严格校验 512 字符上限。
+	var clientVoice string
+	if rawVoice, exists := payload["voice"]; exists && rawVoice != nil {
+		voiceStr, ok := rawVoice.(string)
+		if !ok {
+			writeOpenAIError(
+				w,
+				http.StatusUnprocessableEntity,
+				"音色参数 voice 必须为字符串类型",
+				"invalid_request_error",
+				"invalid_audio_voice",
+			)
+			return
+		}
+		if len([]rune(voiceStr)) > MaxAudioVoiceChars {
+			writeOpenAIError(
+				w,
+				http.StatusBadRequest,
+				fmt.Sprintf("音色或曲风描述 voice 长度超出 %d 字符上限", MaxAudioVoiceChars),
+				"invalid_request_error",
+				"voice_too_long",
+			)
+			return
+		}
+		clientVoice = voiceStr
 	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-audio", started) {
 		return
@@ -247,8 +265,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 「我的音色」：按每个候选部署自身的热调默认音色独立查库并校验兼容性，故障切换至备用节点时不再错用首节点默认音色。
-	clientVoice, _ := payload["voice"].(string)
+	// 「我的音色」与 G-07 顺序修复：按每个候选部署先独立应用部署级调优覆写（含 OverrideClient=true），再查自定义音色并校验最终待转发载荷。
 	type preparedSpeechTarget struct {
 		target     RouteTarget
 		cloneVoice *resolvedVoice
@@ -281,14 +298,20 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, http.StatusInternalServerError, "读取音色失败", "server_error", "voice_lookup_failed")
 			return
 		}
-		checkPayload := payload
 		if cloneVoice != nil {
 			supported, msg := targetSupportsCustomVoice(t, cloneVoice, modelName)
 			if !supported {
 				cloneUnsupportedMsg = msg
 				continue
 			}
-			checkPayload = cloneShallowMap(payload)
+		}
+		checkPayload := cloneShallowMap(payload)
+		delete(checkPayload, "lora_id")
+		delete(checkPayload, "reference_audio_b64")
+		delete(checkPayload, "reference_text")
+		// 先应用部署级调优覆写（确保 OverrideClient=true 对音色、格式、语速、步数与种子在校验前生效）。
+		ApplyTuningToAudioPayload(checkPayload, compatibleAudioTuning(t))
+		if cloneVoice != nil {
 			delete(checkPayload, "voice") // 克隆或训练音色由参考录音/权重决定声音，按默认音色通过参数校验
 		}
 		if vErr := validateSpeechTarget(t, checkPayload); vErr != nil {
@@ -319,16 +342,17 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
 		target := prepared[0].target
-		if f, _ := payload["response_format"].(string); f != "" && !strings.EqualFold(f, "wav") {
+		if f, _ := prepared[0].payload["response_format"].(string); f != "" && !strings.EqualFold(f, "wav") {
 			writeOpenAIError(w, http.StatusUnprocessableEntity, "演练音频仅提供 WAV，请使用 response_format=wav", "invalid_request_error", "unsupported_audio_format")
 			return
 		}
 		s.LogRequest(r.Context(), GatewayRequestLog{
 			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: http.StatusOK,
+			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
 		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
 		w.WriteHeader(http.StatusOK)
@@ -350,10 +374,6 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(target.ModelName) != "" {
 			forward["model"] = target.ModelName
 		}
-		delete(forward, "lora_id")
-		delete(forward, "reference_audio_b64")
-		delete(forward, "reference_text")
-		ApplyTuningToAudioPayload(forward, compatibleAudioTuning(target))
 		if cloneVoice != nil {
 			forward["voice"] = "default"
 			if cloneVoice.kind == "lora" {
@@ -377,10 +397,11 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			s.RecordNodeSuccess(target.NodeID)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: http.StatusOK,
+				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(),
 			})
 			copyPassthroughHeaders(w.Header(), respHeaders)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			ct := respHeaders.Get("Content-Type")
 			if ct == "" {
 				ct = "audio/wav"
@@ -393,7 +414,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
+			Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			return
 		}
@@ -402,7 +423,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.LogRequest(r.Context(), GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode,
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeUpstreamStatusError(w, upErr)
@@ -417,7 +438,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	s.LogRequest(r.Context(), GatewayRequestLog{
 		Protocol: "openai-audio", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway,
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")

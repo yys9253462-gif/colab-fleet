@@ -99,7 +99,7 @@ func parseSingboxOutboundEntry(entry map[string]any) (*NormalizedNode, string) {
 		// 严格继承红线：存在主端口时将 server_ports 存为备用 HopPorts，默认回退主 server_port，严防跳跃到未放行端口假死。
 		if hopPorts, _ := ParseServerPortsList(anyStringSlice(entry["server_ports"])); len(hopPorts) > 0 {
 			cfg.HopPorts = hopPorts
-			if iv := anyString(entry["hop_interval"]); validDurationRE.MatchString(iv) {
+			if iv := sanitizeHopInterval(anyString(entry["hop_interval"])); iv != "" {
 				cfg.HopInterval = iv
 			}
 		}

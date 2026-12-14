@@ -16,7 +16,7 @@ import RacerOverview from "./RacerOverview.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
 import RacerLogTerminal from "./RacerLogTerminal.vue";
 import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
@@ -114,8 +114,16 @@ const proxiesQuery = useQuery({ queryKey: ["proxies-overview"], queryFn: () => a
 const presetsQuery = useQuery({ queryKey: ["racer-presets"], queryFn: () => apiFetch<ListPresetsOutputBody>("/api/racer/presets") });
 const tasksQuery = useQuery({ queryKey: ["racer-tasks"], queryFn: () => apiFetch<ListTasksOutputBody>("/api/racer/tasks?limit=40"), refetchInterval: 6_000 });
 
-const { form, singleAccount, singleGpu, draftSourceBanner, autoSelectedRegionsDone, minVramGB, numericInputError } =
-  useRacerDraft(singleMode);
+const {
+  form,
+  singleAccount,
+  singleGpu,
+  draftSourceBanner,
+  autoSelectedRegionsDone,
+  hadSavedNonEmptyRegions,
+  minVramGB,
+  numericInputError
+} = useRacerDraft(singleMode);
 
 function buildRequest(): StartRacerRequest {
   if (singleMode.value) {
@@ -141,10 +149,13 @@ function buildRequest(): StartRacerRequest {
   if (mixedPublicAccounts.value) throw new Error("请单独选择一个通过云端公开接口申请的账号");
   if (numericInputError.value) throw new Error(numericInputError.value);
   if (regionInputError.value) throw new Error(regionInputError.value);
-  const validRegionCodes = proxiesQuery.data.value
-    ? pruneUnavailableRegions(form.regionCodes, regions.value.map((r) => r.region_code))
-    : [...form.regionCodes];
-  const useRegions = !directOnly.value && form.multiRegionEnabled && validRegionCodes.length > 0;
+  // 校验与提交严格复用同一份已清洗有效地区集；显式关闭本机直连且无有效地区时严禁静默退化为直连。
+  const effectiveRegions = [...validRegionCodes.value];
+  if (!directOnly.value && form.multiRegionEnabled && !form.includeDirectRegion && effectiveRegions.length === 0) {
+    throw new Error("当前没有可用的已选代理地区，且已关闭本机直连；请先选择可用地区或显式允许本机直连。");
+  }
+  const useRegions = !directOnly.value && form.multiRegionEnabled && effectiveRegions.length > 0;
+  const includeDirect = directOnly.value || !form.multiRegionEnabled ? true : form.includeDirectRegion;
   return {
     name: form.name.trim() || "多区域并发抢卡",
     gpu_priority: [...form.gpuPriority],
@@ -153,8 +164,8 @@ function buildRequest(): StartRacerRequest {
     max_attempts: form.maxAttempts,
     account_ids: selectedAccountIds.value ?? undefined,
     multi_region_enabled: useRegions,
-    region_codes: useRegions ? validRegionCodes : undefined,
-    include_direct_region: !useRegions || form.includeDirectRegion,
+    region_codes: useRegions ? effectiveRegions : undefined,
+    include_direct_region: includeDirect,
     region_probe_concurrency: !useRegions ? 1 : Math.max(1, Math.min(6, Math.round(form.regionProbeConcurrency || 3))),
     auto_keep_alive: form.autoKeepAlive
   };
@@ -188,7 +199,7 @@ const startMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
   },
   onError: (err) => {
-    ui.notify("error", "启动抢卡失败", err instanceof Error ? err.message : "");
+    ui.notify("error", "启动抢卡失败", maskRacerText(err instanceof Error ? err.message : ""));
     return refreshAfterRequestError(err);
   },
   onSettled: () => {
@@ -198,7 +209,11 @@ const startMutation = useMutation({
 
 function triggerStartRacer(): void {
   if (zeroCUMode.value || !(singleMode.value ? canStartSingle.value : canStartRace.value)) return;
-  dispatchStart(buildRequest());
+  try {
+    dispatchStart(buildRequest());
+  } catch (err) {
+    ui.notify("error", "无法启动抢卡", maskRacerText(err instanceof Error ? err.message : "请检查当前抢卡配置"));
+  }
 }
 
 function submitZeroCUT4(accountID: string, autoKeepAlive: boolean): void {
@@ -276,7 +291,7 @@ const retryTaskMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
   },
   onError: (err) => {
-    ui.notify("error", "重试抢卡失败", err instanceof Error ? err.message : "");
+    ui.notify("error", "重试抢卡失败", maskRacerText(err instanceof Error ? err.message : ""));
     return refreshAfterRequestError(err);
   },
   onSettled: () => {
@@ -312,7 +327,17 @@ function selectTaskForReplay(taskId: string): void {
   terminalSection.value?.scrollIntoView({ block: "start" });
 }
 
-const accounts = computed(() => (accountsQuery.data.value?.items ?? []).filter((a) => a.role !== "storage"));
+const allAccounts = computed(() => accountsQuery.data.value?.items ?? []);
+const privacyTargets = computed(() =>
+  allAccounts.value.flatMap((acc) => [
+    { value: acc.alias, kind: "alias" as const },
+    { value: acc.email, kind: "email" as const }
+  ])
+);
+function maskRacerText(text: string | null | undefined): string {
+  return maskPrivacyText(text, ui.privacyMask, privacyTargets.value);
+}
+const accounts = computed(() => allAccounts.value.filter((a) => a.role !== "storage"));
 const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gpu_count === 0));
 const healthyAccounts = computed(() => freeAccounts.value.filter(canRaceNormally));
 // 与后端 persistence.go 单选限制保持同源：公开网页授权账号不可参与默认全池，仅支持显式单选直连。
@@ -360,20 +385,35 @@ const totalComputeCu = computed(() => participatingHealthy.value.reduce(
   (sum, acc) => sum + (acc.cu_balance_reported === false ? 0 : acc.cu_balance),
   0
 ));
+const regions = computed(() => proxiesQuery.data.value?.regions ?? []);
+const enabledRegionCodes = computed(() =>
+  regions.value.filter((r) => r.enabled_nodes > 0).map((r) => r.region_code)
+);
+const validRegionCodes = computed(() =>
+  proxiesQuery.data.value
+    ? pruneUnavailableRegions(form.regionCodes, enabledRegionCodes.value)
+    : [...form.regionCodes]
+);
+const healthyRegionsCount = computed(() => regions.value.filter((r) => r.healthy_nodes > 0).length);
+
 const selectedPublicAccount = computed(() => form.accountIds !== null && participating.value.some(isPublicGrantAccount));
 const directOnly = computed(() => selectedPublicAccount.value);
 const mixedPublicAccounts = computed(() => selectedPublicAccount.value && participating.value.length > 1);
-const regionInputError = computed(() =>
-  !directOnly.value && form.multiRegionEnabled && !form.regionCodes.length && !form.includeDirectRegion
-    ? "请选择至少一个地区，或允许本机直连。" : ""
-);
+const regionInputError = computed(() => {
+  if (directOnly.value || !form.multiRegionEnabled || form.includeDirectRegion) return "";
+  if (proxiesQuery.data.value && enabledRegionCodes.value.length === 0) {
+    return "当前代理池没有已启用的可用地区，且已关闭本机直连；请先到「代理节点池」启用节点或允许本机直连。";
+  }
+  if (!validRegionCodes.value.length) {
+    return "请选择至少一个可用代理地区，或允许本机直连。";
+  }
+  return "";
+});
 const canStartRace = computed(() =>
   Boolean(requestMode.value) && participating.value.length > 0 && !mixedPublicAccounts.value && form.gpuPriority.length > 0 &&
   !numericInputError.value && !regionInputError.value
 );
 
-const regions = computed(() => proxiesQuery.data.value?.regions ?? []);
-const healthyRegionsCount = computed(() => regions.value.filter((r) => r.healthy_nodes > 0).length);
 const presets = computed(() => presetsQuery.data.value?.items ?? []);
 const hasTaskList = computed(() => tasksQuery.data.value !== undefined);
 const tasks = computed(() => tasksQuery.data.value?.items ?? []);
@@ -449,16 +489,47 @@ const taskRows = computed(() => taskListWithHistory.value.map(task => {
 
 const retryBlockReasons = computed(() => {
   const reasons: Record<string, string> = {};
-  const occupied = accounts.value.filter((acc) => acc.active_gpu_count > 0);
+  const allById = new Map(allAccounts.value.map((acc) => [acc.id, acc]));
   for (const task of tasks.value) {
     if (isActiveRacerTask(task)) continue;
     if (task.zero_cu_t4 && accountsQuery.data.value && !zeroCUAccounts.value.some((acc) => task.account_ids?.includes(acc.id))) {
       reasons[task.id] = "原账号当前不符合零余额 T4 的申请条件。";
     } else if (task.account_ids?.length) {
-      const aliases = occupied
-        .filter((acc) => task.account_ids?.includes(acc.id))
-        .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
-      if (aliases.length) reasons[task.id] = `${aliases.join("、")} 已有显卡，请重新选择参与账号。`;
+      if (accountsQuery.data.value) {
+        const missingOrStorage: string[] = [];
+        const matched: Account[] = [];
+        for (const id of task.account_ids) {
+          const found = allById.get(id);
+          if (!found || found.role === "storage") {
+            missingOrStorage.push(found ? maskAccountAlias(found.alias, ui.privacyMask) : id);
+          } else {
+            matched.push(found);
+          }
+        }
+        const occupiedAliases = matched
+          .filter((acc) => acc.active_gpu_count > 0)
+          .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
+        const inactiveAliases = matched
+          .filter((acc) => acc.status !== "active")
+          .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
+        const zeroBalanceAliases = matched
+          .filter((acc) => acc.cu_balance_reported && acc.cu_balance <= 0)
+          .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
+        const hasPublic = matched.some(isPublicGrantAccount);
+        const multiRegionTask = (task.region_codes?.length ?? 0) > 0;
+
+        if (missingOrStorage.length > 0) {
+          reasons[task.id] = "原任务指定账号已删除或已改为纯存储号，请重新选择参与账号。";
+        } else if (occupiedAliases.length > 0) {
+          reasons[task.id] = `${occupiedAliases.join("、")} 已有显卡，请重新选择参与账号。`;
+        } else if (inactiveAliases.length > 0) {
+          reasons[task.id] = `${inactiveAliases.join("、")} 当前处于冷却、暂停或冻结状态，暂无法重试。`;
+        } else if (zeroBalanceAliases.length > 0) {
+          reasons[task.id] = `${zeroBalanceAliases.join("、")} 当前余额已归零，请充值、换号或使用零余额 T4 通道。`;
+        } else if (hasPublic && (matched.length > 1 || multiRegionTask)) {
+          reasons[task.id] = "包含云端公开接口直连账号的任务仅支持单账号直连，无法按原多账号或多区域参数重试。";
+        }
+      }
     } else if (accountsQuery.data.value && !poolEligibleAccounts.value.length) {
       reasons[task.id] = publicOnlyAccounts.value.length
         ? "当前仅剩公开接口直连账号，需单独选择账号启动，无法以全池模式重试。"
@@ -509,19 +580,38 @@ function selectRecommendedRegions(): void {
   form.regionCodes = rec.length > 0 ? rec : regions.value.filter((r) => r.enabled_nodes > 0).map((r) => r.region_code);
 }
 
-// 代理池同步后自动清洗本地持久化草稿中已不存在的脏地区码；首次加载健康地区时再自动预选推荐区域
+// 同步监听代理池与 form.regionCodes（覆盖跨页草稿、?region= 路由注入与旧持久化草稿），及时清洗失效或全停用地区码
 watch(
-  [() => proxiesQuery.data.value, regions],
-  ([overview, list]) => {
+  [() => proxiesQuery.data.value, enabledRegionCodes, () => [...form.regionCodes]],
+  ([overview, enabledCodes, currentCodes]) => {
     if (!overview) return;
-    const cleaned = pruneUnavailableRegions(form.regionCodes, list.map((r) => r.region_code));
+    const cleaned = pruneUnavailableRegions(currentCodes, enabledCodes);
+    const removedCodes = currentCodes.filter((code) => !cleaned.includes(code));
     const changed =
-      cleaned.length !== form.regionCodes.length ||
-      cleaned.some((code, idx) => code !== form.regionCodes[idx]);
+      cleaned.length !== currentCodes.length ||
+      cleaned.some((code, idx) => code !== currentCodes[idx]);
     if (changed) {
+      // 历史持久化草稿全部失效归零时，若有可用地区自动回填推荐地区；否则保留空态交由校验拦截（严禁退化直连）
+      if (cleaned.length === 0 && hadSavedNonEmptyRegions.value && form.multiRegionEnabled && enabledCodes.length > 0) {
+        hadSavedNonEmptyRegions.value = false;
+        autoSelectedRegionsDone.value = true;
+        selectRecommendedRegions();
+        ui.notify("info", "已清理失效的历史代理地区", `原地区（${removedCodes.join(" / ")}）已不可用，已为您切换为当前推荐地区`);
+        return;
+      }
+      hadSavedNonEmptyRegions.value = false;
       form.regionCodes = cleaned;
+      if (removedCodes.length > 0) {
+        ui.notify(
+          "info",
+          "已自动移除不可用的代理地区",
+          `地区 ${removedCodes.join(" / ")} 不在当前已启用代理池中，已从勾选列表清除`
+        );
+      }
+      return;
     }
-    if (autoSelectedRegionsDone.value || list.length === 0) return;
+    hadSavedNonEmptyRegions.value = false;
+    if (autoSelectedRegionsDone.value || enabledCodes.length === 0) return;
     autoSelectedRegionsDone.value = true;
     if (form.multiRegionEnabled && form.regionCodes.length === 0) {
       selectRecommendedRegions();
@@ -628,7 +718,7 @@ function deployWonTask(task: RacerTaskOut): void {
       :has-tasks="hasTaskList" :running="runningTasksCount" :active-summary="overviewSummary"
       :wins="totalWonCount" :winner="latestWonTask?.winner_gpu_type"
       :accounts="healthyAccounts.length" :participating="participatingHealthy.length" :balance="totalComputeCu"
-      :direct-only="directOnly" :multi-region="form.multiRegionEnabled" :selected-regions="form.regionCodes.length"
+      :direct-only="directOnly" :multi-region="form.multiRegionEnabled" :selected-regions="validRegionCodes.length"
       :healthy-regions="healthyRegionsCount" :regions="regions.length"
       :tasks-loading="tasksQuery.isLoading.value" :accounts-loading="accountsQuery.isLoading.value"
       :regions-loading="proxiesQuery.isLoading.value" :accounts-failed="accountsQuery.isError.value"
@@ -805,7 +895,7 @@ function deployWonTask(task: RacerTaskOut): void {
                 :regions="regions"
                 :input-error="regionInputError"
                 :multi-region-enabled="form.multiRegionEnabled"
-                :region-codes="form.regionCodes"
+                :region-codes="validRegionCodes"
                 :include-direct-region="form.includeDirectRegion"
                 :region-probe-concurrency="form.regionProbeConcurrency"
                 :auto-keep-alive="form.autoKeepAlive"
@@ -887,6 +977,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :active-started-at="activeRunningTask?.created_at"
             :clearing="clearHistoryMutation.isPending.value"
             :clear-token="terminalClearToken"
+            :privacy-targets="privacyTargets"
             @task-event="handleStreamEvent"
             @stream-ready="refreshActiveTaskLogs"
             @show-all="selectedTaskId = null"
@@ -903,6 +994,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :retrying-task-id="retryingTaskId"
             :retry-block-reasons="retryBlockReasons"
             :deleting-task-id="deletingTaskId"
+            :privacy-targets="privacyTargets"
             @select="selectTaskForReplay"
             @stop="(id) => stopMutation.mutate(id)"
             @retry="(task) => retryTaskMutation.mutate(task)"

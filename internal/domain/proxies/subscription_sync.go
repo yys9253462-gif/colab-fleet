@@ -18,7 +18,7 @@ import (
 func (s *Service) SyncSubscription(ctx context.Context, subID string, actor string) (*SubscriptionOut, error) {
 	cleanID := strings.TrimSpace(subID)
 	var name, sourceType, urlEnc string
-	err := s.store.Reader().QueryRowContext(ctx,
+	err := s.store.SQL.QueryRowContext(ctx,
 		`SELECT name, source_type, url_encrypted FROM proxy_subscriptions WHERE id = ?`,
 		cleanID,
 	).Scan(&name, &sourceType, &urlEnc)
@@ -74,7 +74,8 @@ func (s *Service) SyncSubscription(ctx context.Context, subID string, actor stri
 		fmt.Sprintf("已同步订阅「%s」（最新节点 %d 个，覆盖 %d 个地区，过滤 %d 条）", name, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal),
 		map[string]any{"node_count": len(parseRes.Nodes), "region_count": len(regionSet), "skipped_vless_encryption": parseRes.SkippedVLESSEncryption})
 
-	return s.getSubscriptionByID(ctx, cleanID)
+	// 写后即读走主写库，避免读写分离主从延迟回显陈旧节点与地区数。
+	return s.getSubscriptionByIDFrom(ctx, s.store.SQL, cleanID)
 }
 
 // UpdateSubscriptionContent 原地覆盖粘贴型订阅正文，复用事务内原位增量更新引擎，保留既有节点 ID 与手工停用状态。
@@ -84,7 +85,7 @@ func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, r
 	}
 	cleanID := strings.TrimSpace(subID)
 	var name, sourceType string
-	err := s.store.Reader().QueryRowContext(ctx,
+	err := s.store.SQL.QueryRowContext(ctx,
 		`SELECT name, source_type FROM proxy_subscriptions WHERE id = ?`,
 		cleanID,
 	).Scan(&name, &sourceType)
@@ -124,7 +125,8 @@ func (s *Service) UpdateSubscriptionContent(ctx context.Context, subID string, r
 		fmt.Sprintf("已原位覆盖粘贴订阅「%s」正文（最新节点 %d 个，覆盖 %d 个地区，过滤 %d 条）", name, len(parseRes.Nodes), len(regionSet), parseRes.SkippedTotal),
 		map[string]any{"node_count": len(parseRes.Nodes), "region_count": len(regionSet), "skipped_total": parseRes.SkippedTotal})
 
-	return s.getSubscriptionByID(ctx, cleanID)
+	// 写后即读走主写库，避免读写分离主从延迟回显陈旧节点与地区数。
+	return s.getSubscriptionByIDFrom(ctx, s.store.SQL, cleanID)
 }
 
 // applySubscriptionNodesInTx 在同一事务内执行原位增量更新：
@@ -166,15 +168,17 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 		}
 
 		type existingRow struct {
-			id              string
-			name            string
-			protocol        string
-			server          string
-			port            int
-			configEncrypted string
+			id               string
+			name             string
+			protocol         string
+			server           string
+			port             int
+			regionCode       string
+			colabRecommended bool
+			configEncrypted  string
 		}
 		rows, err := tx.QueryContext(ctx, `
-			SELECT id, name, protocol, server, port, config_encrypted
+			SELECT id, name, protocol, server, port, region_code, colab_recommended, config_encrypted
 			FROM proxy_nodes
 			WHERE subscription_id = ?
 			ORDER BY created_at ASC, id ASC
@@ -183,15 +187,19 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 			return err
 		}
 		var oldRows []existingRow
-		oldEncByID := make(map[string]string)
+		oldByID := make(map[string]existingRow)
 		for rows.Next() {
-			var er existingRow
-			if scanErr := rows.Scan(&er.id, &er.name, &er.protocol, &er.server, &er.port, &er.configEncrypted); scanErr != nil {
+			var (
+				er     existingRow
+				recInt int
+			)
+			if scanErr := rows.Scan(&er.id, &er.name, &er.protocol, &er.server, &er.port, &er.regionCode, &recInt, &er.configEncrypted); scanErr != nil {
 				_ = rows.Close()
 				return scanErr
 			}
+			er.colabRecommended = recInt == 1
 			oldRows = append(oldRows, er)
-			oldEncByID[er.id] = er.configEncrypted
+			oldByID[er.id] = er
 		}
 		if rErr := rows.Err(); rErr != nil {
 			_ = rows.Close()
@@ -262,9 +270,11 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 				recInt = 1
 			}
 			if existingID := matchedIDs[i]; existingID != "" {
-				// 配置（密码、UUID 等）有变化时清空旧健康标记并标记失效，避免沿用旧凭据的"健康"结果与僵尸拨号器。
+				// 配置（密码、UUID 等）有变化时清空旧健康标记并标记失效，避免沿用旧凭据的"健康"结果与僵尸拨号器；
+				// 若原位改名导致地区归属或 Colab 推荐状态变化（如 US 改为受限区 HK），同样驱逐旧拨号器防跨区错用。
 				configChanged := true
-				oldEnc := oldEncByID[existingID]
+				oldRow := oldByID[existingID]
+				oldEnc := oldRow.configEncrypted
 				if oldEnc != "" {
 					var oldCfg map[string]any
 					if s.vault.DecryptJSON(oldEnc, &oldCfg) == nil {
@@ -277,6 +287,8 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 						configChanged = string(oldRaw) != string(newRaw)
 					}
 				}
+				regionChanged := !strings.EqualFold(strings.TrimSpace(oldRow.regionCode), strings.TrimSpace(n.RegionCode)) ||
+					oldRow.colabRecommended != n.ColabRecommended
 				cfgEnc := oldEnc
 				healthReset := ""
 				if configChanged || cfgEnc == "" {
@@ -289,6 +301,8 @@ func (s *Service) applySubscriptionNodesInTx(ctx context.Context, subID string, 
 						removedIDs = append(removedIDs, existingID)
 						healthReset = ", latency_ms = NULL, last_test_ok = NULL, last_tested_at = NULL, last_error = NULL"
 					}
+				} else if regionChanged {
+					removedIDs = append(removedIDs, existingID)
 				}
 				if _, err := tx.ExecContext(ctx, `
 					UPDATE proxy_nodes

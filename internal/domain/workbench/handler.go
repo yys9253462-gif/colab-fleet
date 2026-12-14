@@ -281,7 +281,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Path:         "/api/workbench/{node_id}/files/content",
 		Summary:      "在线编辑或新建目标节点远端文本文件",
 		Tags:         []string{"远程节点工作台"},
-		MaxBodyBytes: 14 * 1024 * 1024, // 显式放宽至 14 MB 以承载较大文本与脚本文件保存
+		MaxBodyBytes: 32 * 1024 * 1024, // 放宽至 32 MB 以覆盖 10 MB 文本在 JSON 大量换行/引号/反斜杠转义后的请求体预算
 	}, func(ctx context.Context, input *fileContentPutReq) (*struct{ Body RemoteFileMutationResult }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
@@ -342,7 +342,7 @@ func mapWorkbenchError(err error, fallback string) error {
 	switch {
 	case errors.Is(err, ErrNodeNotFound):
 		return huma.Error404NotFound(err.Error())
-	case errors.Is(err, ErrNodeStopped), errors.Is(err, ErrSimulationNode):
+	case errors.Is(err, ErrNodeStopped), errors.Is(err, ErrSimulationNode), errors.Is(err, ErrFileConflict):
 		return huma.Error409Conflict(err.Error())
 	case errors.Is(err, ErrInvalidInput):
 		return huma.Error400BadRequest(err.Error())

@@ -13,6 +13,43 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+const (
+	sessionTokenPrefix = "nxs_"
+	minSessionTokenLen = 20
+	maxSessionTokenLen = 128
+)
+
+// isPlausibleSessionToken 预检管理员会话令牌基本格式（nxs_ 前缀、合法长度与安全字符集），
+// 在公开注销入口提前拦截明显伪造的垃圾令牌，杜绝匿名洪泛打入数据库。
+func isPlausibleSessionToken(raw string) bool {
+	if !strings.HasPrefix(raw, sessionTokenPrefix) {
+		return false
+	}
+	if len(raw) < minSessionTokenLen || len(raw) > maxSessionTokenLen {
+		return false
+	}
+	for i := len(sessionTokenPrefix); i < len(raw); i++ {
+		ch := raw[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateSessionPrefix(prefix string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(prefix))
+	if len(clean) < 8 || len(clean) > 64 {
+		return "", errSessionPrefixLength
+	}
+	for _, ch := range clean {
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return "", errSessionPrefixFormat
+		}
+	}
+	return clean, nil
+}
+
 func (s *Service) createSession(ctx context.Context, verifiedHash, verifiedSalt string) (token, expiresAt string, err error) {
 	err = db.RunWithRetry(ctx, 5, func() error {
 		var insertErr error
@@ -33,10 +70,10 @@ func (s *Service) insertVerifiedSession(ctx context.Context, verifiedHash, verif
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 	expISO := now.Add(s.sessionTTL).Format("2006-01-02T15:04:05Z")
 
-	// Do not issue a session against a password that changed after verification.
+	// 校验口令摘要未在签发前被并发改密或恢复变更。
 	query := `INSERT INTO admin_sessions (token_hash, created_at, expires_at, revoked)
 		SELECT ?,?,?,0 FROM admin_auth WHERE id=1 AND password_hash=? AND password_salt=?`
-	if s.store.Dialect == db.DialectPostgres {
+	if s.isRealPostgres() {
 		query += " FOR SHARE"
 	}
 	res, err := exec(ctx, query, tokenHash, nowISO, expISO, verifiedHash, verifiedSalt)
@@ -64,9 +101,13 @@ func (s *Service) VerifySession(ctx context.Context, rawToken string) (bool, err
 }
 
 func (s *Service) verifySessionHash(ctx context.Context, tokenHash string) (bool, error) {
+	return verifySessionHashQuery(ctx, s.store.Reader(), tokenHash)
+}
+
+func verifySessionHashQuery(ctx context.Context, q sqlQueryRower, tokenHash string) (bool, error) {
 	var expiresAt string
 	var revoked int
-	err := s.store.Reader().QueryRowContext(
+	err := q.QueryRowContext(
 		ctx,
 		`SELECT expires_at, revoked FROM admin_sessions WHERE token_hash = ?`,
 		tokenHash,
@@ -83,28 +124,66 @@ func (s *Service) verifySessionHash(ctx context.Context, tokenHash string) (bool
 	return expiresAt > core.UTCNowISO(), nil
 }
 
-// Logout 吊销指定会话令牌，同时清理该会话关联的内存与共享流票据并写入安全审计。
-// 仅当确实命中一条尚未吊销的真实会话（RowsAffected > 0）时才写审计，彻底杜绝伪造随机 Bearer 淹没审计日志表。
+// Logout 吊销指定会话令牌，同时在同事务内清理该会话关联的共享流票据并写入安全审计。
+// 先通过令牌格式预检与只读库存在性校验拦截匿名伪造洪泛，严禁伪造令牌占用主写连接或扫删流票据表。
 func (s *Service) Logout(ctx context.Context, rawToken string) error {
 	clean := strings.TrimSpace(rawToken)
-	if clean == "" {
+	if !isPlausibleSessionToken(clean) {
 		return nil
 	}
 	tokenHash := core.HashToken(clean)
+
+	// 只读预检确认该会话真实存在且尚未吊销，避免伪造 nxs_ 令牌洪泛阻塞 SQLite 单写连接。
+	var revoked int
+	readErr := s.store.Reader().QueryRowContext(
+		ctx,
+		`SELECT revoked FROM admin_sessions WHERE token_hash = ?`,
+		tokenHash,
+	).Scan(&revoked)
+	if errors.Is(readErr, sql.ErrNoRows) {
+		return nil
+	}
+	if readErr != nil {
+		return readErr
+	}
+	if revoked != 0 {
+		return nil
+	}
+
 	var affected int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE token_hash = ? AND revoked = 0`, tokenHash)
+		affected = 0
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		res, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1 WHERE token_hash = ? AND revoked = 0`, tokenHash)
 		if execErr != nil {
 			return execErr
 		}
-		affected, _ = res.RowsAffected()
+		n, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		// 仅当确实吊销了有效会话时才清理共享流票据表，且合并进同一事务。
+		if n > 0 && s.shared() {
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets WHERE session_hash = ?`, tokenHash); delErr != nil {
+				return delErr
+			}
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+		affected = n
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	s.evictTicketsBySessionHash(tokenHash, false)
 	if affected > 0 {
+		s.evictMemoryTicketsBySessionHash(tokenHash, false)
 		prefix := tokenHash
 		if len(prefix) > 12 {
 			prefix = prefix[:12]
@@ -155,48 +234,62 @@ func (s *Service) ListSessions(ctx context.Context, currentRawToken string) ([]S
 	return items, rows.Err()
 }
 
-// RevokeSessionByPrefix 按脱敏哈希前缀吊销单个会话（仅接受十六进制字符防通配符注入），并同步清理该会话未过期流票据。
+// RevokeSessionByPrefix 按脱敏哈希前缀吊销单个会话（仅接受十六进制字符防通配符注入），并同事务清理该会话未过期共享流票据。
 func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int64, error) {
-	clean := strings.ToLower(strings.TrimSpace(prefix))
-	if len(clean) < 8 || len(clean) > 64 {
-		return 0, errSessionPrefixLength
-	}
-	for _, ch := range clean {
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
-			return 0, errSessionPrefixFormat
-		}
+	clean, err := validateSessionPrefix(prefix)
+	if err != nil {
+		return 0, err
 	}
 	var revokedHashes []string
-	err := db.RunWithRetry(ctx, 5, func() error {
+	err = db.RunWithRetry(ctx, 5, func() error {
 		revokedHashes = nil
-		rows, queryErr := s.store.SQL.QueryContext(ctx,
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		rows, queryErr := tx.QueryContext(ctx,
 			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? RETURNING token_hash`,
 			core.UTCNowISO(), clean+"%")
 		if queryErr != nil {
 			return queryErr
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var h string
 			if scanErr := rows.Scan(&h); scanErr != nil {
+				_ = rows.Close()
 				return scanErr
 			}
 			revokedHashes = append(revokedHashes, h)
 		}
-		return rows.Err()
+		rowsErr := rows.Err()
+		_ = rows.Close()
+		if rowsErr != nil {
+			return rowsErr
+		}
+
+		if s.shared() && len(revokedHashes) > 0 {
+			for _, h := range revokedHashes {
+				if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets WHERE session_hash = ?`, h); delErr != nil {
+					return delErr
+				}
+			}
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return 0, err
 	}
 	for _, h := range revokedHashes {
-		s.evictTicketsBySessionHash(h, false)
+		s.evictMemoryTicketsBySessionHash(h, false)
 	}
 	return int64(len(revokedHashes)), nil
 }
 
-// CleanupStaleSessions 清理已过期或已吊销超过 24 小时的历史管理员会话行，防数据库膨胀。
+// CleanupStaleSessions 清理已自然过期以及已吊销超过 7 天的历史管理员会话行，保护 7 天吊销审计窗口。
 func (s *Service) CleanupStaleSessions(ctx context.Context) (int64, error) {
-	return s.CleanupExpiredAndRevokedSessions(ctx, 24*time.Hour)
+	return s.CleanupExpiredAndRevokedSessions(ctx, 7*24*time.Hour)
 }
 
 // CleanupExpiredAndRevokedSessions 安全清理已自然过期的会话以及已吊销超过指定保留期的历史会话，绝不触碰有效会话。
@@ -258,24 +351,49 @@ func (s *Service) StartSessionCleanupWorker(ctx context.Context, interval time.D
 	}
 }
 
-// RevokeOtherSessions 吊销除当前会话外的全部其余设备会话，同步清理其余会话内存与共享流票据并写入审计日志。
+// RevokeOtherSessions 吊销除当前会话外的全部其余设备会话，并在同事务内清理其余会话共享流票据后写入审计日志。
 func (s *Service) RevokeOtherSessions(ctx context.Context, currentRawToken string) (int64, error) {
 	keepHash := core.HashToken(strings.TrimSpace(currentRawToken))
 	var affected int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx,
+		affected = 0
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		res, execErr := tx.ExecContext(ctx,
 			`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash <> ?`,
 			core.UTCNowISO(), keepHash)
 		if execErr != nil {
 			return execErr
 		}
-		affected, execErr = res.RowsAffected()
-		return execErr
+		n, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		if s.shared() {
+			if keepHash == "" {
+				if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets`); delErr != nil {
+					return delErr
+				}
+			} else {
+				if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets WHERE session_hash <> ?`, keepHash); delErr != nil {
+					return delErr
+				}
+			}
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+		affected = n
+		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	s.evictTicketsBySessionHash(keepHash, true)
+	s.evictMemoryTicketsBySessionHash(keepHash, true)
 	s.writeAuthAudit(ctx, "auth.sessions_revoked_others", "sessions", "ok", fmt.Sprintf("已一键吊销其余 %d 台设备登录会话", affected))
 	return affected, nil
 }

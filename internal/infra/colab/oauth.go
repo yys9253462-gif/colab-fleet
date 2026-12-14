@@ -50,8 +50,8 @@ var (
 )
 
 var (
-	secretTokenRedactRe = regexp.MustCompile(`(?i)(Bearer\s+[^\s,'"]+|ya29\.[A-Za-z0-9\-_]+|1//[A-Za-z0-9\-_]+|eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+)`)
-	proxyCredRedactRe   = regexp.MustCompile(`(?i)(https?|socks5h?)://[^/\s:@]+:[^/\s@]+@`)
+	secretTokenRedactRe = regexp.MustCompile(`(?i)(Bearer\s+[^\s,'"]+|ya29\.[A-Za-z0-9\-_]+|1//[A-Za-z0-9\-_]+|eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+|sk-nexus-[A-Za-z0-9\-_]+|\bhf_[A-Za-z0-9\-_]+|\bnxs_[A-Za-z0-9\-_]+|\bnxt_[A-Za-z0-9\-_]+)`)
+	proxyCredRedactRe   = regexp.MustCompile(`(?i)(https?|socks5h?)://[^\s/]+@`)
 	querySecretRedactRe = regexp.MustCompile(`(?i)([?&](?:colab-runtime-proxy-token|access_token|refresh_token|token|key|secret|password)=)[^&\s"'<>]+`)
 )
 
@@ -434,7 +434,10 @@ func ExtractCodeAndState(rawInput string) (code string, state string, err error)
 	return text, "", nil
 }
 
-// BuildHTTPClient 构造禁止自动重定向（防 302 SSRF）且支持自定义拨号器或代理地址的 HTTP 客户端。
+// BuildHTTPClient 构造禁止自动重定向（防 302 SSRF）且支持自定义拨号器或出口代理的安全 HTTP 客户端：
+// 1）传入自定义 dialer 时强制忽略 proxyURL，杜绝双代理叠加；
+// 2）未传自定义 dialer 时，底层拨号器实施解析后 IP 核验与拨号锁址（阻断云元数据/链路本地，消除 DNS 重绑定）；
+// 3）统一兼容 http/https/socks5/socks5h 代理协议。
 func BuildHTTPClient(dialer DialContextFunc, proxyURL string, timeout time.Duration) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
@@ -448,16 +451,24 @@ func BuildHTTPClient(dialer DialContextFunc, proxyURL string, timeout time.Durat
 	}
 	if dialer != nil {
 		tr.DialContext = dialer
+		tr.Proxy = nil
 	} else {
 		nd := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-		tr.DialContext = nd.DialContext
-	}
-	if cleanProxy := strings.TrimSpace(proxyURL); cleanProxy != "" {
-		parsed, err := url.Parse(cleanProxy)
-		if err != nil {
-			return nil, fmt.Errorf("代理地址格式无效: %w", err)
+		tr.DialContext = newPinnedSafeDialContext(nd)
+		if cleanProxy := strings.TrimSpace(proxyURL); cleanProxy != "" {
+			parsed, _, _, err := parseAndValidateOutboundProxyURL(cleanProxy)
+			if err != nil {
+				return nil, fmt.Errorf("代理地址无效: %w", err)
+			}
+			// Go 标准库 net/http 对 socks5 与 socks5h 均采用远端域名解析；
+			// 将 socks5h 规范为 socks5 确保兼容全版本 Go 标准库而不报 unsupported protocol scheme。
+			if strings.EqualFold(parsed.Scheme, "socks5h") {
+				cp := *parsed
+				cp.Scheme = "socks5"
+				parsed = &cp
+			}
+			tr.Proxy = http.ProxyURL(parsed)
 		}
-		tr.Proxy = http.ProxyURL(parsed)
 	}
 	return &http.Client{
 		Transport: tr,

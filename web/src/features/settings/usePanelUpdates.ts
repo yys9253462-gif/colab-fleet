@@ -17,6 +17,8 @@ function createPanelUpdates() {
   const ui = useUiStore();
   const route = useRoute();
   const verifyingRequest = ref(false);
+  const verifyBaselineUpdatedAt = ref(0);
+  let consecutiveIdleChecks = 0;
   const installPending = useIsMutating({ mutationKey: panelInstallKey });
   const query = useQuery({
     ...panelUpdateQuery,
@@ -32,7 +34,33 @@ function createPanelUpdates() {
   const activeInstall = computed(() => installing(status.value?.install_state));
   const waiting = computed(() => activeInstall.value || verifyingRequest.value || installPending.value > 0);
   const requestError = ref("");
-  watch(query.dataUpdatedAt, () => { verifyingRequest.value = false; });
+
+  function startInstallVerification(): void {
+    verifyBaselineUpdatedAt.value = query.dataUpdatedAt.value;
+    consecutiveIdleChecks = 0;
+    verifyingRequest.value = true;
+  }
+
+  function stopInstallVerification(): void {
+    verifyingRequest.value = false;
+    consecutiveIdleChecks = 0;
+  }
+
+  watch(query.dataUpdatedAt, (updatedAt) => {
+    if (!verifyingRequest.value) return;
+    // 忽略进入断连复核态之前或同时刻返回的旧缓存刷新，避免提前熄灭复核态。
+    if (updatedAt <= verifyBaselineUpdatedAt.value) return;
+    const state = status.value?.install_state;
+    if (installing(state) || state === "succeeded" || state === "failed") {
+      stopInstallVerification();
+      return;
+    }
+    // 仅在连续 2 次新查询均返回空闲态（跨越轮询间隔）后，才确认服务端未受理并结束复核。
+    consecutiveIdleChecks += 1;
+    if (consecutiveIdleChecks >= 2) {
+      stopInstallVerification();
+    }
+  });
   watch(() => status.value?.checked_at, () => { requestError.value = ""; });
 
   const check = useMutation({
@@ -70,7 +98,10 @@ function createPanelUpdates() {
     if (checking.value || waiting.value) return;
     check.mutate();
   }
-  return { query, status, checking, checkError, stale, available, checkNow, activeInstall, waiting, verifyingRequest };
+  return {
+    query, status, checking, checkError, stale, available, checkNow, activeInstall, waiting,
+    verifyingRequest, startInstallVerification, stopInstallVerification
+  };
 }
 
 const updatesKey: InjectionKey<ReturnType<typeof createPanelUpdates>> = Symbol("控制台版本");

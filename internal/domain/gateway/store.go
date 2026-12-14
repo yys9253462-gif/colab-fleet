@@ -15,9 +15,10 @@ import (
 )
 
 type circuitState struct {
-	failures    int
-	openUntil   time.Time
-	lastErrText string
+	failures      int
+	openUntil     time.Time
+	lastFailureAt time.Time
+	lastErrText   string
 }
 
 type nodeLatencyCacheEntry struct {
@@ -219,10 +220,10 @@ func NewService(store *db.Store, opts ...Option) *Service {
 	return s
 }
 
-// RuntimeMode 读取当前生效运行模式（统一通过 core.ResolveRuntimeMode 优先 runtime_mode 兜底 mode）。
+// RuntimeMode 读取当前生效运行模式（统一经由读侧连接 Reader 查询，避免与单机唯一主写连接争用）。
 func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
 	if s.store == nil || s.store.SQL == nil {
 		return s.defaultMode
 	}
-	return core.ResolveRuntimeMode(ctx, s.store.SQL, s.defaultMode)
+	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
 }

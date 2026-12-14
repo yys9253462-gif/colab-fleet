@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"time"
@@ -107,15 +108,47 @@ func (s *Service) persistWinnerNode(
 			// The reconciliation worker or orphan scanner can have already seen
 			// this assignment while its create operation was being polled.
 			var existing string
-			err := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode='live' AND source_type='colab' AND status!='stopped' LIMIT 1`, w.account.id, w.res.ColabEndpoint).Scan(&existing)
+			err := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode=? AND source_type='colab' AND status!='stopped' LIMIT 1`, w.account.id, w.res.ColabEndpoint, mode).Scan(&existing)
 			if err == nil {
 				// 同步可能已按 A100 的目录默认规格登记，胜出入池必须采用本轮核对的实测档位。
 				var measuredLabel, measuredGB any
 				if strings.HasPrefix(w.res.GPUType, "A100-") && w.res.VerifiedVRAMGB > 0 {
 					measuredLabel, measuredGB = w.res.GPUType, w.res.VerifiedVRAMGB
 				}
-				// 合并已扫描节点时，若本次胜出结果缺失代理地址、令牌或内核标识，严禁以空串覆写既有有效值。
-				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes SET name=?, zero_cu_t4=?, cu_per_hour=COALESCE(?, cu_per_hour), gpu_type=COALESCE(?, gpu_type), vram_total_gb=COALESCE(?, vram_total_gb), note='', status='running', lock_holder=?, locked_at=?, keep_alive_enabled=?, keep_alive_interval_seconds=?, last_keep_alive_at=?, allocated_region=?, endpoint_url=COALESCE(NULLIF(?, ''), endpoint_url), proxy_url=COALESCE(NULLIF(?, ''), proxy_url), proxy_token_encrypted=COALESCE(NULLIF(?, ''), proxy_token_encrypted), proxy_token_expires_at=COALESCE(NULLIF(?, ''), proxy_token_expires_at), jupyter_kernel_id=COALESCE(NULLIF(?, ''), jupyter_kernel_id), notebook_hash=COALESCE(NULLIF(?, ''), notebook_hash), cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name), verified_stopped=0, updated_at=? WHERE id=?`, nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB, holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg, w.res.EndpointURL, w.res.ProxyURL, encToken, tokenExpiresAt, w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName, nowISO, existing)
+				// 合并已扫描节点时：
+				// 1. 仅当本次携带新令牌（encToken != ""）时才同步覆盖密文与过期时间（新令牌无过期时间时清空旧过期时间，防止错配）；
+				// 2. 无新令牌时保留既有密文与过期时间；
+				// 3. 绝不以空备注、空归属锁或空区域覆写既有有效元数据。
+				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes
+					SET name=?,
+					    zero_cu_t4=?,
+					    cu_per_hour=COALESCE(?, cu_per_hour),
+					    gpu_type=COALESCE(?, gpu_type),
+					    vram_total_gb=COALESCE(?, vram_total_gb),
+					    status='running',
+					    lock_holder=COALESCE(?, lock_holder),
+					    locked_at=COALESCE(?, locked_at),
+					    keep_alive_enabled=?,
+					    keep_alive_interval_seconds=?,
+					    last_keep_alive_at=?,
+					    allocated_region=COALESCE(?, allocated_region),
+					    endpoint_url=COALESCE(NULLIF(?, ''), endpoint_url),
+					    proxy_url=COALESCE(NULLIF(?, ''), proxy_url),
+					    proxy_token_encrypted=CASE WHEN ? <> '' THEN ? ELSE proxy_token_encrypted END,
+					    proxy_token_expires_at=CASE WHEN ? <> '' THEN ? ELSE proxy_token_expires_at END,
+					    jupyter_kernel_id=COALESCE(NULLIF(?, ''), jupyter_kernel_id),
+					    notebook_hash=COALESCE(NULLIF(?, ''), notebook_hash),
+					    cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name),
+					    verified_stopped=0,
+					    updated_at=?
+					WHERE id=?`,
+					nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB,
+					holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg,
+					w.res.EndpointURL, w.res.ProxyURL,
+					encToken, encToken, encToken, tokenExpiresAt,
+					w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
+					nowISO, existing,
+				)
 				if err != nil {
 					return err
 				}
@@ -186,7 +219,10 @@ func (s *Service) persistTaskState(
 	winner *winnerEntry,
 	cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips int,
 	finishedAt string,
-) {
+) error {
+	if s.store == nil || s.store.SQL == nil {
+		return nil
+	}
 	rawLogs, _ := json.Marshal(logs)
 	rawTail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
 	var winAcc, winNode, winGPU, finArg any
@@ -200,22 +236,65 @@ func (s *Service) persistTaskState(
 	if finishedAt != "" {
 		finArg = finishedAt
 	}
-	_ = db.RunWithRetry(ctx, 5, func() error {
-		_, err := s.store.SQL.ExecContext(
-			ctx,
-			`UPDATE racer_tasks
-			 SET status = CASE WHEN status='cancelled' THEN status ELSE ? END, winner_account_id = ?, winner_node_id = ?,
-			     winner_gpu_type = ?, winner_vram_gb = ?,
-			     cancelled_peers_count = ?, released_duplicates_count = ?,
-			     downgrade_rejections = ?, cooldown_skips = ?,
-			     logs_json = ?, logs_tail_json = ?, finished_at = ?
-			 WHERE id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))`,
-			status, winAcc, winNode, winGPU, winVRAM,
-			cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
-			string(rawLogs), string(rawTail), finArg, taskID, status, status,
-		)
-		return err
-	})
+	execUpdate := func(runCtx context.Context) error {
+		return db.RunWithRetry(runCtx, 5, func() error {
+			_, err := s.store.SQL.ExecContext(
+				runCtx,
+				`UPDATE racer_tasks
+				 SET status = CASE WHEN status='cancelled' THEN status ELSE ? END, winner_account_id = ?, winner_node_id = ?,
+				     winner_gpu_type = ?, winner_vram_gb = ?,
+				     cancelled_peers_count = ?, released_duplicates_count = ?,
+				     downgrade_rejections = ?, cooldown_skips = ?,
+				     logs_json = ?, logs_tail_json = ?, finished_at = ?
+				 WHERE id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))`,
+				status, winAcc, winNode, winGPU, winVRAM,
+				cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
+				string(rawLogs), string(rawTail), finArg, taskID, status, status,
+			)
+			return err
+		})
+	}
+
+	err := execUpdate(ctx)
+	if err == nil {
+		return nil
+	}
+	// 关键终态（或包含待核对释放告警）绝不静默丢弃：额外执行短退避重试并在最终失败时记录结构化中文告警。
+	isCritical := finishedAt != "" || !isActiveTaskStatus(status)
+	if !isCritical {
+		for _, entry := range logs {
+			if entry.Type == "release_unconfirmed" {
+				isCritical = true
+				break
+			}
+		}
+	}
+	if isCritical {
+		backoffs := []time.Duration{80 * time.Millisecond, 160 * time.Millisecond, 320 * time.Millisecond}
+		for _, delay := range backoffs {
+			retryCtx := ctx
+			var cancel context.CancelFunc
+			if retryCtx == nil || retryCtx.Err() != nil {
+				retryCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-retryCtx.Done():
+				timer.Stop()
+			}
+			err = execUpdate(retryCtx)
+			if cancel != nil {
+				cancel()
+			}
+			if err == nil {
+				return nil
+			}
+		}
+	}
+	log.Printf("[星穹二代] 持久化抢卡任务状态失败（任务=%s，目标状态=%s，关键终态=%t）：%s",
+		taskID, status, isCritical, SanitizeErrorText(err.Error(), 240))
+	return err
 }
 
 func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
@@ -303,8 +382,21 @@ func (s *Service) loadEligibleAccounts(
 	emit func(string, string, string, string, string, int),
 	attempt int,
 ) ([]candidateAccount, accountAvailability, error) {
+	return s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), mode, filterIDs, zeroCUT4, cooldownSkips, emit, attempt)
+}
+
+func (s *Service) loadEligibleAccountsWithReader(
+	ctx context.Context,
+	reader taskHistoryReader,
+	mode string,
+	filterIDs []string,
+	zeroCUT4 bool,
+	cooldownSkips *int,
+	emit func(string, string, string, string, string, int),
+	attempt int,
+) ([]candidateAccount, accountAvailability, error) {
 	skipped := accountAvailability{publicOnly: make(map[string]bool)}
-	rows, err := s.store.Reader().QueryContext(
+	rows, err := reader.QueryContext(
 		ctx,
 		`SELECT id, alias, tier, role, status, cu_balance, COALESCE(cooldown_until, ''), `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
 		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode=?),

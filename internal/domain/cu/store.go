@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -56,6 +57,9 @@ func (bs Batches) SaveChanges(ctx context.Context, exec executor) error {
 
 // Settle 在现有事务内清理过期批次、扣款和校准账号余额。金额为零时仅做校准。
 func Settle(ctx context.Context, exec executor, accountID string, amount float64, now time.Time) (Batches, float64, float64, error) {
+	if math.IsNaN(amount) || math.IsInf(amount, 0) {
+		amount = 0
+	}
 	bs, err := Load(ctx, exec, accountID, now)
 	if err != nil {
 		return nil, 0, 0, err
@@ -69,10 +73,14 @@ func Settle(ctx context.Context, exec executor, accountID string, amount float64
 		if err != nil {
 			return nil, 0, 0, err
 		}
-		if amount <= 0 {
-			return bs, Round(max(0, fallback)), 0, nil
+		invalidFallback := math.IsNaN(fallback) || math.IsInf(fallback, 0) || fallback < 0
+		if amount <= 0 && !invalidFallback {
+			return bs, Round(fallback), 0, nil
 		}
-		fallback -= Round(amount)
+		fallback = sanitizeNonNegative(fallback)
+		if amount > 0 {
+			fallback -= Round(amount)
+		}
 	} else {
 		bs.Deduct(amount)
 		if err := bs.SaveChanges(ctx, exec); err != nil {
@@ -81,7 +89,8 @@ func Settle(ctx context.Context, exec executor, accountID string, amount float64
 	}
 	active, soon := bs.Totals(fallback)
 	_, err = exec.ExecContext(ctx, `UPDATE accounts SET cu_balance = ?, updated_at = ?
-		WHERE id = ? AND ABS(cu_balance - ?) >= 0.00005`, active, now.UTC().Format(time.RFC3339), accountID, active)
+		WHERE id = ? AND (cu_balance < 0 OR ABS(cu_balance - ?) >= ?)`,
+		active, now.UTC().Format(time.RFC3339), accountID, active, balanceSyncTolerance)
 	if err != nil {
 		return nil, 0, 0, err
 	}

@@ -2,6 +2,7 @@
 import { computed, ref, useId, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ChevronDown } from "lucide-vue-next";
+import { safeLocal } from "@/shared/utils/safeStorage";
 import { navGroups, overviewItem, type NavItem } from "./navigation";
 
 const props = defineProps<{
@@ -21,7 +22,7 @@ const storageKey = "nexus_v2_navigation_closed_groups";
 function readClosedGroups(): string[] {
   if (props.mobile) return [];
   try {
-    const saved: unknown = JSON.parse(localStorage.getItem(storageKey) || "[]");
+    const saved: unknown = JSON.parse(safeLocal.getItem(storageKey) || "[]");
     return Array.isArray(saved) ? navGroups.map(group => group.key).filter(key => saved.includes(key)) : [];
   } catch {
     return [];
@@ -34,11 +35,7 @@ function toggleGroup(key: string) {
     ? closedGroups.value.filter(closed => closed !== key)
     : [...closedGroups.value, key];
   if (!props.mobile) {
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(closedGroups.value));
-    } catch {
-      // 浏览器禁用存储时，折叠选择仍在当前页面生效。
-    }
+    safeLocal.setItem(storageKey, JSON.stringify(closedGroups.value));
   }
 }
 

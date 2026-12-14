@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -125,9 +126,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 				delete(s.recentStarts, k)
 			}
 		}
-		if prevAt, ok := s.recentStarts[fp]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
-			s.mu.Unlock()
-			return RacerTaskOut{}, fmt.Errorf("%w: 检测到重复提交，请勿短时间内连续双击启动相同抢卡任务", ErrTaskConflict)
+		if !retried {
+			if prevAt, ok := s.recentStarts[fp]; ok && now.Sub(prevAt) < racerDuplicateStartWindow {
+				s.mu.Unlock()
+				return RacerTaskOut{}, fmt.Errorf("%w: 检测到重复提交，请勿短时间内连续双击启动相同抢卡任务", ErrTaskConflict)
+			}
 		}
 		// 对显式指定账号的异步抢卡，检查是否同账号正处于短窗并发提交期（防不同任务名并发轰炸同一账号）。
 		if len(reqAccSet) > 0 && !retried {
@@ -216,7 +219,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		if current != mode {
 			return racerModeConflict()
 		}
-		// 事务内复查并发上限与单账号/全池防重（含历史 queued 状态），杜绝跨副本并发穿透。
+		// 事务内复查并发上限、账号占用显卡与准入资格、以及单账号/全池防重（含历史 queued 状态），杜绝跨副本并发穿透。
 		txRunningSets, err := s.runningAccountSetsWithReader(ctx, tx, activeMode)
 		if err != nil {
 			return fmt.Errorf("检查运行中抢卡任务失败: %w", err)
@@ -224,7 +227,24 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		if len(txRunningSets) >= maxConcurrentRacerTasks {
 			return fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请先停止旧任务后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
 		}
-		if conflictAcc, conflict := findRunningAccountConflict(txRunningSets, reqAccSet, skipped.publicOnly); conflict {
+		txCooldownSkips := 0
+		txEligible, txSkipped, err := s.loadEligibleAccountsWithReader(ctx, tx, activeMode, req.AccountIDs, req.ZeroCUT4, &txCooldownSkips, func(string, string, string, string, string, int) {}, 0)
+		if err != nil {
+			return fmt.Errorf("事务内复核候选算力账号失败: %w", err)
+		}
+		if req.MultiRegionEnabled && len(reqAccSet) > 0 && len(txSkipped.publicOnly) > 0 {
+			return fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发", ErrInvalidRacerInput)
+		}
+		if len(txSkipped.occupied) > 0 && (len(reqAccSet) > 0 || len(txEligible) == 0 && txSkipped.cooling == 0) {
+			return fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(txSkipped.occupied, "、"))
+		}
+		if len(txEligible) == 0 {
+			if txSkipped.cooling > 0 {
+				return fmt.Errorf("%w: 当前暂无可用的空闲算力账号（%d 个处于限流冷却期），请先解除冷却或稍后重试", ErrInvalidRacerInput, txSkipped.cooling)
+			}
+			return fmt.Errorf("%w: %s", ErrInvalidRacerInput, txSkipped.reason(req.ZeroCUT4))
+		}
+		if conflictAcc, conflict := findRunningAccountConflict(txRunningSets, reqAccSet, txSkipped.publicOnly); conflict {
 			if conflictAcc != "" {
 				return fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict, conflictAcc)
 			}
@@ -259,8 +279,14 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if s.IsShuttingDown() {
 		s.mu.Unlock()
 		cancel()
-		if _, err := s.store.SQL.ExecContext(context.WithoutCancel(ctx), "UPDATE racer_tasks SET status='cancelled',finished_at=? WHERE id=? AND status='pending'", core.UTCNowISO(), taskID); err != nil {
-			return RacerTaskOut{}, err
+		rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer rollbackCancel()
+		if rbErr := db.RunWithRetry(rollbackCtx, 5, func() error {
+			_, execErr := s.store.SQL.ExecContext(rollbackCtx, "UPDATE racer_tasks SET status='cancelled',finished_at=? WHERE id=? AND status='pending'", core.UTCNowISO(), taskID)
+			return execErr
+		}); rbErr != nil {
+			log.Printf("[星穹二代] 停机临界回滚新建抢卡任务 %s 失败：%v", taskID, rbErr)
+			return RacerTaskOut{}, rbErr
 		}
 		return RacerTaskOut{}, fmt.Errorf("%w: 服务正在停机，请稍后重试", ErrInvalidRacerInput)
 	}
@@ -350,7 +376,7 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
 	}
 	req.ExpectedMode = orig.Mode
-	return s.startTask(ctx, req, actor, true)
+	return s.startTask(ctx, req, actor, !isActiveTaskStatus(orig.Status))
 }
 
 func racerModeConflict() error {

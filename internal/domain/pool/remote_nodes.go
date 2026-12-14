@@ -36,10 +36,22 @@ type remoteNodeKey struct {
 }
 
 type remoteRecord struct {
-	attempted, observed time.Time
-	running             bool
-	failed              bool
-	data                RemoteNodeObservation
+	attempted, observed   time.Time
+	running               bool
+	failed                bool
+	sourceUpdatedAt       string
+	sourceHeartbeatAt     string
+	sourceVRAMObserved    bool
+	sourceGPUUtilObserved bool
+	data                  RemoteNodeObservation
+}
+
+type pendingRemoteProbe struct {
+	key                   remoteNodeKey
+	sourceUpdatedAt       string
+	sourceHeartbeatAt     string
+	sourceVRAMObserved    bool
+	sourceGPUUtilObserved bool
 }
 
 type remoteNodeCache struct {
@@ -48,18 +60,85 @@ type remoteNodeCache struct {
 	slots     chan struct{}
 	mu        sync.Mutex
 	records   map[remoteNodeKey]*remoteRecord
-	pending   []remoteNodeKey
+	pending   []pendingRemoteProbe
 	wg        sync.WaitGroup
 	nextSweep time.Time
+}
+
+var (
+	activeRemoteCachesMu sync.Mutex
+	activeRemoteCaches   = make(map[*remoteNodeCache]struct{})
+)
+
+func registerRemoteCache(prev, next *remoteNodeCache) {
+	activeRemoteCachesMu.Lock()
+	defer activeRemoteCachesMu.Unlock()
+	if prev != nil {
+		delete(activeRemoteCaches, prev)
+	}
+	for c := range activeRemoteCaches {
+		if c.lifetime == nil || c.lifetime.Err() != nil {
+			delete(activeRemoteCaches, c)
+		}
+	}
+	if next != nil {
+		activeRemoteCaches[next] = struct{}{}
+	}
+}
+
+func invalidateRemoteCacheEntry(c *remoteNodeCache, cleanID string) {
+	if c == nil || cleanID == "" {
+		return
+	}
+	c.mu.Lock()
+	for key := range c.records {
+		if key.NodeID == cleanID {
+			delete(c.records, key)
+		}
+	}
+	if len(c.pending) > 0 {
+		filtered := c.pending[:0]
+		for _, item := range c.pending {
+			if item.key.NodeID != cleanID {
+				filtered = append(filtered, item)
+			}
+		}
+		clear(c.pending[len(filtered):])
+		c.pending = filtered
+	}
+	c.mu.Unlock()
+}
+
+func invalidateActiveRemoteCaches(nodeID string) {
+	cleanID := strings.TrimSpace(nodeID)
+	if cleanID == "" {
+		return
+	}
+	activeRemoteCachesMu.Lock()
+	caches := make([]*remoteNodeCache, 0, len(activeRemoteCaches))
+	for c := range activeRemoteCaches {
+		if c.lifetime == nil || c.lifetime.Err() != nil {
+			delete(activeRemoteCaches, c)
+			continue
+		}
+		caches = append(caches, c)
+	}
+	activeRemoteCachesMu.Unlock()
+	for _, c := range caches {
+		invalidateRemoteCacheEntry(c, cleanID)
+	}
 }
 
 // SetRemoteNodeProbe 注入只读观测器。异步任务跟随服务生命周期，页面断开不影响后续轮询。
 func (s *Service) SetRemoteNodeProbe(lifetime context.Context, probe func(context.Context, RemoteNodeTarget) (RemoteNodeObservation, error)) {
 	if lifetime == nil || probe == nil {
-		s.remote.Store(nil)
+		prev := s.remote.Swap(nil)
+		registerRemoteCache(prev, nil)
 		return
 	}
-	s.remote.Store(&remoteNodeCache{lifetime: lifetime, probe: probe, slots: make(chan struct{}, 2), records: make(map[remoteNodeKey]*remoteRecord)})
+	next := &remoteNodeCache{lifetime: lifetime, probe: probe, slots: make(chan struct{}, 2), records: make(map[remoteNodeKey]*remoteRecord)}
+	prev := s.remote.Swap(next)
+	registerRemoteCache(prev, next)
 }
 
 // RefreshRemoteNodes 在账号同步提交后调用，只排队，不等待远端。
@@ -122,9 +201,16 @@ func (s *Service) observeRemoteNode(n *NodeOut, schedule bool) {
 	if rec != nil && rec.failed {
 		interval = 30 * time.Second
 	}
-	if schedule && (rec == nil || !rec.running && now.Sub(rec.attempted) >= interval) && !slices.Contains(c.pending, k) &&
+	isPending := slices.ContainsFunc(c.pending, func(item pendingRemoteProbe) bool { return item.key == k })
+	if schedule && (rec == nil || !rec.running && now.Sub(rec.attempted) >= interval) && !isPending &&
 		(len(c.pending)+len(c.records) < maxRemoteRecords || rec != nil && len(c.pending) < maxRemoteRecords) {
-		c.pending = append(c.pending, k)
+		c.pending = append(c.pending, pendingRemoteProbe{
+			key:                   k,
+			sourceUpdatedAt:       n.UpdatedAt,
+			sourceHeartbeatAt:     n.LastHeartbeatAt,
+			sourceVRAMObserved:    n.vramUsedObserved,
+			sourceGPUUtilObserved: n.gpuUtilObserved,
+		})
 		s.dispatchRemoteLocked(c)
 		rec = c.records[k]
 	}
@@ -133,60 +219,50 @@ func (s *Service) observeRemoteNode(n *NodeOut, schedule bool) {
 		return
 	}
 	data, at := rec.data, rec.observed
+	rowChanged := (rec.sourceUpdatedAt != "" && n.UpdatedAt != rec.sourceUpdatedAt) ||
+		(rec.sourceHeartbeatAt != "" && n.LastHeartbeatAt != rec.sourceHeartbeatAt) ||
+		(n.vramUsedObserved && !rec.sourceVRAMObserved) ||
+		(n.gpuUtilObserved && !rec.sourceGPUUtilObserved)
 	c.mu.Unlock()
-	applyRemoteObservation(n, data, at)
+	applyRemoteObservationWithChangeHint(n, data, at, rowChanged)
 }
 
 // 同一节点只排队一次，等待名额不占用协程和实际探测超时预算。
 func (s *Service) dispatchRemoteLocked(c *remoteNodeCache) {
 	for len(c.pending) > 0 && len(c.slots) < cap(c.slots) && c.lifetime.Err() == nil && s.remote.Load() == c {
-		key := c.pending[0]
+		item := c.pending[0]
 		c.pending = c.pending[1:]
-		rec := c.records[key]
+		rec := c.records[item.key]
 		if rec == nil {
 			rec = &remoteRecord{}
-			c.records[key] = rec
+			c.records[item.key] = rec
 		}
 		c.slots <- struct{}{}
 		rec.running = true
 		rec.attempted = s.nowUTC()
-		c.wg.Go(func() { s.refreshObservation(c, key, rec) })
+		c.wg.Go(func() { s.refreshObservation(c, item, rec) })
 	}
+}
+
+// InvalidateRemoteNodeLocal 仅清理当前副本进程内指定节点的远端观测缓存与待探测队列（不触发外发广播，专供跨副本控制总线回调调用）。
+func (s *Service) InvalidateRemoteNodeLocal(nodeID string) {
+	cleanID := strings.TrimSpace(nodeID)
+	if s == nil || cleanID == "" {
+		return
+	}
+	invalidateRemoteCacheEntry(s.remote.Load(), cleanID)
 }
 
 // InvalidateRemoteNode 主动清理指定节点的远端观测缓存与待探测队列，
 // 防止节点停机、核对清理、删除或重置显卡后继续回显过期的远端模型与显存观测数据。
 func (s *Service) InvalidateRemoteNode(nodeID string) {
-	cleanID := strings.TrimSpace(nodeID)
-	if s == nil || cleanID == "" {
-		return
-	}
-	c := s.remote.Load()
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	for key := range c.records {
-		if key.NodeID == cleanID {
-			delete(c.records, key)
-		}
-	}
-	if len(c.pending) > 0 {
-		filtered := c.pending[:0]
-		for _, key := range c.pending {
-			if key.NodeID != cleanID {
-				filtered = append(filtered, key)
-			}
-		}
-		clear(c.pending[len(filtered):])
-		c.pending = filtered
-	}
-	c.mu.Unlock()
+	s.InvalidateRemoteNodeLocal(nodeID)
 }
 
 // WaitRemoteNodeProbes 在取消探测生命周期后调用。与最后一次派发互斥，关库前等候写回退出。
 func (s *Service) WaitRemoteNodeProbes() {
 	if c := s.remote.Swap(nil); c != nil {
+		registerRemoteCache(c, nil)
 		c.mu.Lock()
 		c.pending = nil
 		c.mu.Unlock()
@@ -194,7 +270,8 @@ func (s *Service) WaitRemoteNodeProbes() {
 	}
 }
 
-func (s *Service) refreshObservation(c *remoteNodeCache, k remoteNodeKey, rec *remoteRecord) {
+func (s *Service) refreshObservation(c *remoteNodeCache, item pendingRemoteProbe, rec *remoteRecord) {
+	k := item.key
 	ctx, cancel := context.WithTimeout(c.lifetime, 30*time.Second)
 	defer cancel()
 	data, err := c.probe(ctx, k.RemoteNodeTarget)
@@ -209,7 +286,7 @@ func (s *Service) refreshObservation(c *remoteNodeCache, k remoteNodeKey, rec *r
 					_, execErr := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET runtime_started_at=? WHERE id=? AND account_id=? AND colab_endpoint=? AND created_at=?
 						AND COALESCE(cli_session_name,'')=? AND runtime_started_at IS NULL AND source_type='colab' AND mode='live' AND status IN ('running','warm')
 						AND NOT EXISTS(SELECT 1 FROM pool_nodes old WHERE old.source_type='colab' AND old.mode='live' AND old.account_id=? AND old.colab_endpoint=?
-						AND old.status='stopped' AND old.verified_stopped=1 AND old.updated_at>=?)`, stamp, k.NodeID, k.AccountID, k.Endpoint, k.created, k.SessionName, k.AccountID, k.Endpoint, stamp)
+						AND old.status='stopped' AND old.verified_stopped=1 AND COALESCE(NULLIF(old.stopped_at,''), old.updated_at)>=?)`, stamp, k.NodeID, k.AccountID, k.Endpoint, k.created, k.SessionName, k.AccountID, k.Endpoint, stamp)
 					return execErr
 				})
 			}
@@ -229,7 +306,12 @@ func (s *Service) refreshObservation(c *remoteNodeCache, k remoteNodeKey, rec *r
 		// 未过期的最后成功样本仍按原时间展示，不因失败延长有效期。
 		return
 	}
-	rec.observed = s.nowUTC()
+	// 对齐秒级精度，与库内秒级 updated_at / last_heartbeat_at 同口径比较，根治同秒重置或心跳被旧观测反杀。
+	rec.observed = s.nowUTC().Truncate(time.Second)
+	rec.sourceUpdatedAt = item.sourceUpdatedAt
+	rec.sourceHeartbeatAt = item.sourceHeartbeatAt
+	rec.sourceVRAMObserved = item.sourceVRAMObserved
+	rec.sourceGPUUtilObserved = item.sourceGPUUtilObserved
 	rec.data = data
 }
 
@@ -259,10 +341,15 @@ func cleanRemoteObservation(raw RemoteNodeObservation) RemoteNodeObservation {
 }
 
 func applyRemoteObservation(n *NodeOut, data RemoteNodeObservation, observed time.Time) {
+	applyRemoteObservationWithChangeHint(n, data, observed, false)
+}
+
+func applyRemoteObservationWithChangeHint(n *NodeOut, data RemoteNodeObservation, observed time.Time, rowChangedSinceProbe bool) {
+	obsSec := observed.UTC().Truncate(time.Second)
 	if n.RuntimeStartedAt == nil {
 		created, ok := parseISOUTC(n.CreatedAt)
 		usable := func(at time.Time) bool {
-			return ok && at.Unix() > 0 && !at.After(created.Add(time.Minute)) && !at.After(observed)
+			return ok && at.Unix() > 0 && !at.After(created.Add(time.Minute)) && !at.After(obsSec)
 		}
 		if usable(data.StartedAt) {
 			stamp := data.StartedAt.UTC().Format(time.RFC3339)
@@ -272,18 +359,24 @@ func applyRemoteObservation(n *NodeOut, data RemoteNodeObservation, observed tim
 			n.RuntimeEstimatedAt = &stamp
 		}
 	}
+	// 时间戳过期守卫覆盖 RemoteModels、RemoteObservedAt 与 Telemetry：
+	// 若节点在观测之后被重置/更新（updated_at > obsSec），或同秒内发生实测写回/行变更，一律抑制旧观测回显。
+	if updated, ok := parseISOUTC(n.UpdatedAt); ok {
+		if updated.After(obsSec) {
+			return
+		}
+		if updated.Equal(obsSec) && (n.vramUsedObserved || n.gpuUtilObserved || rowChangedSinceProbe) {
+			return
+		}
+	}
 	n.RemoteModels = slices.Clone(data.Models)
 	if data.Telemetry != nil || len(data.Models) > 0 || n.RuntimeEstimatedAt != nil || !data.StartedAt.IsZero() {
-		stamp := observed.UTC().Format(time.RFC3339)
+		stamp := obsSec.Format(time.RFC3339)
 		n.RemoteObservedAt = &stamp
 	}
 	if t := data.Telemetry; t != nil {
 		if n.vramUsedObserved || n.gpuUtilObserved {
-			if last, ok := parseISOUTC(n.LastHeartbeatAt); ok && last.After(observed) {
-				return
-			}
-			// 节点重置显卡等操作会回写实测显存并推进 updated_at（未必改 last_heartbeat_at），不得被旧观测缓存覆盖。
-			if updated, ok := parseISOUTC(n.UpdatedAt); ok && updated.After(observed) {
+			if last, ok := parseISOUTC(n.LastHeartbeatAt); ok && !last.Before(obsSec) {
 				return
 			}
 		}

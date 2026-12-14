@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -235,29 +237,47 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	var renderedCmd string
 	if managedASR {
 		// 托管语音转写服务端直接从环境变量读取端口、模型仓库与镜像配置，严禁对嵌入 Python 源码执行盲目 {key} 模板替换以免破坏字典与格式化字符串字面量。
+		// 在独立隔离虚拟环境中按需补装依赖（保护宿主机 CUDA torch），并将服务端落盘为具名脚本 nexus_asr_server_<port>.py 杜绝孤儿 python3 - 逃逸。
 		pySrc := strings.ReplaceAll(strings.ReplaceAll(runtimes.TranscriptionServer(), "\r\n", "\n"), "\r", "\n")
 		if hasDisallowedControl(pySrc, true) {
 			return "", fmt.Errorf("内置语音转写服务端脚本包含非法控制字符，已拦截")
 		}
 		asrDelim := randomHeredocDelimiter("NEXUS_ASR_CODE_", pySrc)
+		verifyMods := "fastapi, uvicorn, numpy, soundfile, transformers, accelerate"
+		if asrEngine == "sensevoice" {
+			verifyMods = "fastapi, uvicorn, numpy, soundfile, funasr, modelscope, huggingface_hub"
+		}
 		renderedCmd = "command -v ffmpeg >/dev/null || { echo '转写需要 FFmpeg，请先安装'; exit 1; }\n" +
-			"python3 -m pip install -q fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
-			"NEXUS_ASR=" + asrEngine + " python3 - <<'" + asrDelim + "'\n" +
-			strings.TrimRight(pySrc, "\n") + "\n" + asrDelim
+			"NEXUS_ASR_ENV_ROOT=\"/opt/nexus-envs/asr-" + asrEngine + "\"\n" +
+			"mkdir -p \"/opt/nexus-envs\" 2>/dev/null || NEXUS_ASR_ENV_ROOT=\"$HOME/.local/opt/nexus-envs/asr-" + asrEngine + "\"\n" +
+			"mkdir -p \"$(dirname \"$NEXUS_ASR_ENV_ROOT\")\" 2>/dev/null || true\n" +
+			"NEXUS_ASR_PY=\"python3\"\n" +
+			"if [ ! -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ]; then\n" +
+			"  python3 -m venv --system-site-packages \"$NEXUS_ASR_ENV_ROOT\" 2>/dev/null || true\n" +
+			"fi\n" +
+			"if [ -x \"$NEXUS_ASR_ENV_ROOT/bin/python\" ]; then\n" +
+			"  NEXUS_ASR_PY=\"$NEXUS_ASR_ENV_ROOT/bin/python\"\n" +
+			"  export VIRTUAL_ENV=\"$NEXUS_ASR_ENV_ROOT\"\n" +
+			"  export PATH=\"$NEXUS_ASR_ENV_ROOT/bin:$PATH\"\n" +
+			"fi\n" +
+			"NEXUS_ASR_CUDA_BEFORE=$(\"$NEXUS_ASR_PY\" -c \"import torch; print(1 if torch.cuda.is_available() else 0)\" 2>/dev/null || echo 0)\n" +
+			"if ! \"$NEXUS_ASR_PY\" -c \"import " + verifyMods + "\" >/dev/null 2>&1; then\n" +
+			"  \"$NEXUS_ASR_PY\" -m pip install --disable-pip-version-check --no-input -q --upgrade-strategy only-if-needed fastapi uvicorn python-multipart numpy soundfile " + asrDeps + "\n" +
+			"fi\n" +
+			"if [ \"$NEXUS_ASR_CUDA_BEFORE\" = \"1\" ]; then\n" +
+			"  \"$NEXUS_ASR_PY\" -c \"import torch; assert torch.cuda.is_available()\" || { echo '[语音转写] 严重拦截：依赖安装后 torch CUDA 异常' >&2; exit 1; }\n" +
+			"fi\n" +
+			"ASR_SERVER_SCRIPT=\"${NEXUS_RUN_DIR}/nexus_asr_server_${PORT}.py\"\n" +
+			"rm -f \"$ASR_SERVER_SCRIPT\"\n" +
+			"cat <<'" + asrDelim + "' > \"$ASR_SERVER_SCRIPT\"\n" +
+			strings.TrimRight(pySrc, "\n") + "\n" + asrDelim + "\n" +
+			"chmod 700 \"$ASR_SERVER_SCRIPT\"\n" +
+			"NEXUS_ASR=" + asrEngine + " exec \"$NEXUS_ASR_PY\" \"$ASR_SERVER_SCRIPT\""
 	} else {
-		renderedCmd = strings.ReplaceAll(strings.ReplaceAll(rawCmd, "\r\n", "\n"), "\r", "\n")
-		renderedCmd = strings.ReplaceAll(renderedCmd, "{port}", strconv.Itoa(port))
-		renderedCmd = strings.ReplaceAll(renderedCmd, "{model_id}", modelID)
-		for k, v := range mergedParams {
-			placeholder := "{" + strings.TrimSpace(k) + "}"
-			if !strings.Contains(renderedCmd, placeholder) {
-				continue
-			}
-			safeVal, sErr := runtimes.SanitizeShellValue(toString(v), k)
-			if sErr != nil {
-				return "", sErr
-			}
-			renderedCmd = strings.ReplaceAll(renderedCmd, placeholder, safeVal)
+		var rErr error
+		renderedCmd, rErr = renderCustomStartCommand(rawCmd, modelID, port, mergedParams, recipe.ExtractedParams)
+		if rErr != nil {
+			return "", rErr
 		}
 	}
 
@@ -265,6 +285,8 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("# 星穹算力台二代：自定义配方工作流后台安全启动脚本\n")
 	b.WriteString("set -e\n")
+	b.WriteString("set -f\n")
+	b.WriteString("umask 077\n")
 	b.WriteString(fmt.Sprintf("export PORT=%d\n", port))
 	b.WriteString(fmt.Sprintf("export NEXUS_CUSTOM_PORT=%d\n", port))
 	b.WriteString(fmt.Sprintf("export MODEL_ID=\"%s\"\n", modelID))
@@ -272,22 +294,120 @@ func (CustomAdapter) renderScriptWithEnv(recipe RecipeOut, mergedParams map[stri
 	b.WriteString(fmt.Sprintf("NEXUS_HF_TOKEN=\"%s\"\n", safeToken))
 	b.WriteString("if [ -n \"${NEXUS_HF_ENDPOINT:-}\" ]; then export HF_ENDPOINT=\"$NEXUS_HF_ENDPOINT\"; fi\n")
 	b.WriteString("if [ -n \"${NEXUS_HF_TOKEN:-}\" ]; then export HF_TOKEN=\"$NEXUS_HF_TOKEN\"; export HUGGING_FACE_HUB_TOKEN=\"$NEXUS_HF_TOKEN\"; fi\n")
-	b.WriteString(fmt.Sprintf("RUNNER_SCRIPT=\"/tmp/nexus_custom_runner_%d.sh\"\n", port))
-	b.WriteString(fmt.Sprintf("LOG_FILE=\"/tmp/nexus_custom_%d.log\"\n", port))
+	b.WriteString("_nh=\"${HOME:-}\"; while [ \"$_nh\" != \"/\" ] && [ \"${_nh%/}\" != \"$_nh\" ]; do _nh=\"${_nh%/}\"; done\n")
+	b.WriteString("if [ -n \"${NEXUS_RUN_DIR:-}\" ]; then\n")
+	b.WriteString("  _nr=\"$NEXUS_RUN_DIR\"; while [ \"$_nr\" != \"/\" ] && [ \"${_nr%/}\" != \"$_nr\" ]; do _nr=\"${_nr%/}\"; done\n")
+	b.WriteString("  case \"$_nr\" in \"\"|/|/tmp) echo \"[安全拦截] 私有运行目录路径非法\" >&2; exit 1 ;; esac\n")
+	b.WriteString("  [ ! -L \"$NEXUS_RUN_DIR\" ] || { echo \"[安全拦截] 私有运行目录存在符号链接\" >&2; exit 1; }\n")
+	b.WriteString("  mkdir -p \"$NEXUS_RUN_DIR\" && [ -d \"$NEXUS_RUN_DIR\" ] && [ ! -L \"$NEXUS_RUN_DIR\" ] && [ -O \"$NEXUS_RUN_DIR\" ] && chmod 700 \"$NEXUS_RUN_DIR\" || { echo \"[安全拦截] 私有运行目录属主异常\" >&2; exit 1; }\n")
+	b.WriteString("elif [ -n \"$_nh\" ] && [ \"$_nh\" != \"/\" ] && [ \"$_nh\" != \"/tmp\" ] && [ ! -L \"$_nh\" ] && [ -d \"$_nh\" ]; then\n")
+	b.WriteString("  NEXUS_RUN_DIR=\"$_nh/.cache/colab-nexus/run\"\n")
+	b.WriteString("  for _nd in \"$_nh/.cache\" \"$_nh/.cache/colab-nexus\" \"$NEXUS_RUN_DIR\"; do\n")
+	b.WriteString("    [ ! -L \"$_nd\" ] || { echo \"[安全拦截] 私有运行目录存在符号链接\" >&2; exit 1; }\n")
+	b.WriteString("    [ -e \"$_nd\" ] || mkdir -m 700 \"$_nd\" 2>/dev/null || true\n")
+	b.WriteString("    [ -d \"$_nd\" ] && [ ! -L \"$_nd\" ] && [ -O \"$_nd\" ] || { echo \"[安全拦截] 私有运行目录属主异常\" >&2; exit 1; }\n")
+	b.WriteString("  done\n")
+	b.WriteString("  chmod 700 \"$_nh/.cache/colab-nexus\" \"$NEXUS_RUN_DIR\"\n")
+	b.WriteString("else\n")
+	b.WriteString("  NEXUS_RUN_DIR=\"/tmp/colab-nexus-run-$(id -u)\"\n")
+	b.WriteString("  [ ! -L \"$NEXUS_RUN_DIR\" ] || { echo \"[安全拦截] 私有运行目录存在符号链接\" >&2; exit 1; }\n")
+	b.WriteString("  [ -e \"$NEXUS_RUN_DIR\" ] || mkdir -m 700 \"$NEXUS_RUN_DIR\" 2>/dev/null || true\n")
+	b.WriteString("  [ -d \"$NEXUS_RUN_DIR\" ] && [ ! -L \"$NEXUS_RUN_DIR\" ] && [ -O \"$NEXUS_RUN_DIR\" ] && chmod 700 \"$NEXUS_RUN_DIR\" || { echo \"[安全拦截] 私有运行目录属主异常\" >&2; exit 1; }\n")
+	b.WriteString("fi\n")
+	b.WriteString("export NEXUS_RUN_DIR\n")
+	b.WriteString(fmt.Sprintf("RUNNER_SCRIPT=\"${NEXUS_RUN_DIR}/nexus_custom_runner_%d.sh\"\n", port))
+	b.WriteString(fmt.Sprintf("LOG_FILE=\"${NEXUS_RUN_DIR}/nexus_custom_%d.log\"\n", port))
 	heredocDelim := randomHeredocDelimiter("__NEXUS_CUSTOM_RUNNER_", renderedCmd)
 	b.WriteString("rm -f \"$RUNNER_SCRIPT\"\n")
 	b.WriteString(fmt.Sprintf("cat <<'%s' > \"$RUNNER_SCRIPT\"\n", heredocDelim))
 	b.WriteString("#!/usr/bin/env bash\n")
 	b.WriteString("set -e\n")
+	b.WriteString("set -f\n")
+	b.WriteString("umask 077\n")
+	b.WriteString(fmt.Sprintf("echo \"$$\" > \"${NEXUS_RUN_DIR}/nexus_port_%d.pid\" 2>/dev/null || true\n", port))
 	b.WriteString(strings.TrimRight(renderedCmd, "\n") + "\n")
 	b.WriteString(heredocDelim + "\n")
 	b.WriteString("chmod 700 \"$RUNNER_SCRIPT\"\n")
-	b.WriteString("[ -L \"$LOG_FILE\" ] && rm -f \"$LOG_FILE\"\n")
 	b.WriteString(strings.TrimRight(portGuard, "\n") + "\n")
+	b.WriteString("[ -L \"$LOG_FILE\" ] && rm -f \"$LOG_FILE\"\n")
 	b.WriteString("nohup bash \"$RUNNER_SCRIPT\" > \"$LOG_FILE\" 2>&1 &\n")
 	b.WriteString("sleep 2\n")
 	b.WriteString("tail -n 25 \"$LOG_FILE\" 2>/dev/null || true\n")
 	return b.String(), nil
+}
+
+// customUnquotedForbiddenChars 定义未加引号自定义占位符禁止携带的空白、通配符与分组元字符，防止命令行参数注入与通配符展开。
+const customUnquotedForbiddenChars = " \t*?[]()"
+
+// placeholderAppearsUnquoted 检测模板中是否存在未紧邻成对引号包裹的占位符实例。
+func placeholderAppearsUnquoted(tpl, placeholder string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(tpl[offset:], placeholder)
+		if idx < 0 {
+			return false
+		}
+		abs := offset + idx
+		end := abs + len(placeholder)
+		quoted := abs > 0 && end < len(tpl) && ((tpl[abs-1] == '"' && tpl[end] == '"') || (tpl[abs-1] == '\'' && tpl[end] == '\''))
+		if !quoted {
+			return true
+		}
+		offset = end
+	}
+}
+
+// renderCustomStartCommand 对自定义启动命令执行单遍确定性占位符替换（strings.NewReplacer），
+// 杜绝映射无序遍历导致的二次替换，并对数值参数及未加引号占位符拦截空格、通配符与括号注入。
+func renderCustomStartCommand(rawCmd, modelID string, port int, mergedParams map[string]any, extractedParams []map[string]any) (string, error) {
+	renderedCmd := strings.ReplaceAll(strings.ReplaceAll(rawCmd, "\r\n", "\n"), "\r", "\n")
+	numericKeys := make(map[string]bool)
+	for _, item := range extractedParams {
+		if k := strings.TrimSpace(toString(item["key"])); k != "" && strings.EqualFold(strings.TrimSpace(toString(item["type"])), "number") {
+			numericKeys[k] = true
+		}
+	}
+	if strings.ContainsAny(modelID, customUnquotedForbiddenChars) && placeholderAppearsUnquoted(renderedCmd, "{model_id}") {
+		return "", fmt.Errorf("参数 model_id 含非法空白或通配符字符，已安全拦截")
+	}
+
+	keys := make([]string, 0, len(mergedParams))
+	for k := range mergedParams {
+		ck := strings.TrimSpace(k)
+		if ck == "" || ck == "port" || ck == "model_id" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	pairs := make([]string, 0, 4+len(keys)*2)
+	pairs = append(pairs, "{port}", strconv.Itoa(port), "{model_id}", modelID)
+	seenPlaceholders := map[string]bool{"{port}": true, "{model_id}": true}
+	for _, k := range keys {
+		ck := strings.TrimSpace(k)
+		placeholder := "{" + ck + "}"
+		if seenPlaceholders[placeholder] || !strings.Contains(renderedCmd, placeholder) {
+			continue
+		}
+		seenPlaceholders[placeholder] = true
+		v := mergedParams[k]
+		safeVal, sErr := runtimes.SanitizeShellValue(toString(v), ck)
+		if sErr != nil {
+			return "", sErr
+		}
+		_, isNumVal := v.(float64)
+		_, isIntVal := v.(int)
+		_, isInt64Val := v.(int64)
+		isNumeric := numericKeys[ck] || isNumVal || isIntVal || isInt64Val
+		if isNumeric || placeholderAppearsUnquoted(renderedCmd, placeholder) {
+			if strings.ContainsAny(safeVal, customUnquotedForbiddenChars) {
+				return "", fmt.Errorf("参数 %s 含空白、通配符或括号元字符，已拦截命令行参数注入", ck)
+			}
+		}
+		pairs = append(pairs, placeholder, safeVal)
+	}
+	return strings.NewReplacer(pairs...).Replace(renderedCmd), nil
 }
 
 // randomHeredocDelimiter 生成带 24 位密码学随机十六进制后缀的多行文本分隔符，彻底杜绝自定义脚本正文提前闭合注入。
@@ -543,6 +663,17 @@ func extractPort(params, wf map[string]any, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// resolveDeploymentPort 统一按 params -> workflow -> access_url(本机回环) -> 协议默认端口 优先级解析部署端口，消除选卡/重配/停服/探针口径分裂。
+func resolveDeploymentPort(params, wf map[string]any, accessURL, protocol string) int {
+	fallback := defaultPortForProtocol(protocol)
+	if u, err := url.Parse(strings.TrimSpace(accessURL)); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
+		if n, err := strconv.Atoi(u.Port()); err == nil && n >= 1 && n <= 65535 {
+			fallback = n
+		}
+	}
+	return extractPort(params, wf, fallback)
 }
 
 func extractIntParam(params, wf map[string]any, key string, fallback int) int {

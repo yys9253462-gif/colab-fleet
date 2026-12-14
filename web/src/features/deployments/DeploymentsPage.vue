@@ -11,6 +11,7 @@ import { apiFetch, resolveApiUrl } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { useDraftStore } from "@/shared/stores/draftStore";
+import { maskAccountAlias } from "@/shared/utils/format";
 import { deploymentAudioProtocol, playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import DeploymentOverview from "./DeploymentOverview.vue";
@@ -109,7 +110,57 @@ const activeDepsQuery = useQuery({
 });
 const accountsQuery = useAccountSummary(60_000);
 const nodesQuery = usePoolNodes(60_000, true);
-// 历史超 100 条时合并全量活跃部署查询，防止早期常驻运行中模型被倒序分页截断隐身。
+type DeploymentWithOptionalUpdated = RecipeDeploymentOut & { updated_at?: string | null };
+
+function serverRevisionMs(dep: DeploymentWithOptionalUpdated): number | null {
+  const raw = dep.updated_at?.trim();
+  if (!raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function deploymentProgressRank(dep: RecipeDeploymentOut): number {
+  const s = (dep.status || "").toLowerCase();
+  if (s === "stopped" || s === "failed") return 3;
+  if (s === "running" || s === "deployed") return dep.ready_at ? 2 : 1;
+  return 0;
+}
+
+function pickNewerDeployment(
+  recentItem: RecipeDeploymentOut,
+  activeItem: RecipeDeploymentOut,
+  activeQueryNewer: boolean
+): RecipeDeploymentOut {
+  const recentRev = serverRevisionMs(recentItem as DeploymentWithOptionalUpdated);
+  const activeRev = serverRevisionMs(activeItem as DeploymentWithOptionalUpdated);
+  if (recentRev !== null && activeRev !== null && recentRev !== activeRev) {
+    return activeRev > recentRev ? activeItem : recentItem;
+  }
+  // 部署状态单向走向终态：近期快照已停服/失败时，绝不被迟到的旧活跃查询覆写复活。
+  if (!isActiveStatus(recentItem.status) && isActiveStatus(activeItem.status)) {
+    return recentItem;
+  }
+  if (!isActiveStatus(activeItem.status) && isActiveStatus(recentItem.status)) {
+    return activeItem;
+  }
+  const recentReady = recentItem.ready_at ? Date.parse(recentItem.ready_at) : NaN;
+  const activeReady = activeItem.ready_at ? Date.parse(activeItem.ready_at) : NaN;
+  if (Number.isFinite(recentReady) && Number.isFinite(activeReady) && recentReady !== activeReady) {
+    return activeReady > recentReady ? activeItem : recentItem;
+  }
+  const rankDiff = deploymentProgressRank(activeItem) - deploymentProgressRank(recentItem);
+  if (rankDiff !== 0) return rankDiff > 0 ? activeItem : recentItem;
+  return activeQueryNewer ? activeItem : recentItem;
+}
+
+const activeSupplementPending = computed(
+  () => needsActiveSupplement.value && activeDepsQuery.isPending.value
+);
+const deploymentsOverviewLoading = computed(
+  () => depsQuery.isLoading.value || activeSupplementPending.value
+);
+
+// 历史超 100 条时合并全量活跃部署查询，按服务端 updated_at 与终态不可逆规则择新，防止早期常驻运行中模型隐身或刚停服模型复活。
 const deployments = computed<RecipeDeploymentOut[]>(() => {
   const recentItems = depsQuery.data.value?.items || [];
   if (!needsActiveSupplement.value) return recentItems;
@@ -118,10 +169,11 @@ const deployments = computed<RecipeDeploymentOut[]>(() => {
   if (recentItems.length === 0) return activeItems;
   const byId = new Map<string, RecipeDeploymentOut>();
   const activeNewer = activeDepsQuery.dataUpdatedAt.value >= depsQuery.dataUpdatedAt.value;
-  const secondary = activeNewer ? recentItems : activeItems;
-  const primary = activeNewer ? activeItems : recentItems;
-  for (const item of secondary) byId.set(item.id, item);
-  for (const item of primary) byId.set(item.id, item);
+  for (const item of recentItems) byId.set(item.id, item);
+  for (const item of activeItems) {
+    const existing = byId.get(item.id);
+    byId.set(item.id, existing ? pickNewerDeployment(existing, item, activeNewer) : item);
+  }
   return Array.from(byId.values()).sort((a, b) => {
     const cmp = (b.created_at || "").localeCompare(a.created_at || "");
     return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
@@ -175,8 +227,15 @@ const onlineNodes = computed(() => nodes.value.filter((n) => n.status === "runni
 // 优先消费后端全量统计字段，彻底避免历史超过 30 条时页签计数被截断失真
 const totalAllCount = computed(() => Math.max(depsQuery.data.value?.total ?? 0, deployments.value.length));
 const totalRunningCount = computed(() => {
-  const reported = depsQuery.data.value?.running_count;
-  return reported !== undefined ? Math.max(reported, activeDeployments.value.length) : activeDeployments.value.length;
+  const recentData = depsQuery.data.value;
+  const activeData = needsActiveSupplement.value ? activeDepsQuery.data.value : undefined;
+  if (activeData && activeDepsQuery.dataUpdatedAt.value >= depsQuery.dataUpdatedAt.value) {
+    return activeData.running_count ?? activeDeployments.value.length;
+  }
+  if (recentData?.running_count !== undefined) {
+    return recentData.running_count;
+  }
+  return activeDeployments.value.length;
 });
 const totalFailedCount = computed(() =>
   depsQuery.data.value?.failed_count !== undefined ? depsQuery.data.value.failed_count : failedDeployments.value.length
@@ -296,10 +355,17 @@ const remoteMatches = computed(() => {
 // 同一轮经常有多个部署同时就绪。首个状态变化启动短计时，慢探测不会推迟已有的刷新。
 let listRefreshTimer: number | undefined;
 
+function cancelListRefresh(): void {
+  if (listRefreshTimer !== undefined) {
+    window.clearTimeout(listRefreshTimer);
+    listRefreshTimer = undefined;
+  }
+}
+
 function flushListRefresh() {
   if (listRefreshTimer === undefined) return;
-  window.clearTimeout(listRefreshTimer);
-  listRefreshTimer = undefined;
+  cancelListRefresh();
+  if (isUnmounted) return;
   void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
 }
 
@@ -326,6 +392,7 @@ watch(deployments, (current, previous) => {
     if (!status || !isActiveStatus(status) ||
         (status !== before.status && status !== "running" && status !== "deployed")) {
       discardProbe(before.id);
+      if (!status || !isActiveStatus(status)) autoProbedIds.delete(before.id);
     }
   }
 });
@@ -388,10 +455,10 @@ async function refreshProbe(depId: string): Promise<void> {
   }
 }
 
-async function probeAllActive(silent = false): Promise<void> {
-  const targets = activeDeployments.value;
+async function probeDeployments(targets: RecipeDeploymentOut[], silent = false): Promise<void> {
   if (targets.length === 0 || isUnmounted) return;
-  probingAll.value = true;
+  for (const d of targets) autoProbedIds.add(d.id);
+  if (!silent) probingAll.value = true;
   try {
     const results = await Promise.all(targets.map((d) => probeOne(d.id)));
     if (isUnmounted) return;
@@ -410,11 +477,15 @@ async function probeAllActive(silent = false): Promise<void> {
       }
     }
   } finally {
-    probingAll.value = false;
+    if (!silent) probingAll.value = false;
   }
 }
 
-const autoProbedRef = ref(false);
+async function probeAllActive(silent = false): Promise<void> {
+  await probeDeployments(activeDeployments.value, silent);
+}
+
+const autoProbedIds = new Set<string>();
 let startingPollTimer: number | null = null;
 let pageHidden = false;
 
@@ -488,7 +559,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isUnmounted = true;
   for (const id of pendingProbes.keys()) discardProbe(id);
-  flushListRefresh();
+  autoProbedIds.clear();
+  cancelListRefresh();
   clearStartingPoll();
   if (searchTimer !== null) {
     window.clearTimeout(searchTimer);
@@ -501,9 +573,9 @@ onBeforeUnmount(() => {
 watch(
   activeDeployments,
   (list) => {
-    if (list.length > 0 && !autoProbedRef.value) {
-      autoProbedRef.value = true;
-      void probeAllActive(true);
+    const unprobed = list.filter((d) => !autoProbedIds.has(d.id));
+    if (unprobed.length > 0 && !isUnmounted) {
+      void probeDeployments(unprobed, true);
     }
   },
   { immediate: true }
@@ -572,12 +644,13 @@ const keepAliveMutation = useMutation({
     });
   },
   onSuccess: (res, payload) => {
+    const safeNodeName = maskAccountAlias(payload.node.name, ui.privacyMask);
     ui.notify(
       "success",
       res?.message ||
         (payload.enabled
-          ? `已更新「${payload.node.name}」自动保活（每 ${Math.round(payload.intervalSeconds / 60)} 分钟）`
-          : `已关闭「${payload.node.name}」自动保活`)
+          ? `已更新「${safeNodeName}」自动保活（每 ${Math.round(payload.intervalSeconds / 60)} 分钟）`
+          : `已关闭「${safeNodeName}」自动保活`)
     );
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
   },
@@ -599,12 +672,33 @@ const stopMutation = useMutation({
     apiFetch<{ message: string }>(`/api/recipes/deployments/${encodeURIComponent(depId)}/stop`, { method: "POST" }),
   onSuccess: (res, depId) => {
     delete freshKeyMap[depId];
+    autoProbedIds.delete(depId);
+    discardProbe(depId);
     stopTarget.value = null;
     ui.notify("success", res.message || "模型已安全下线停服");
-    void Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] }),
-      queryClient.invalidateQueries({ queryKey: ["pool-nodes"] })
-    ]);
+    void (async () => {
+      // 先取消旧在途部署查询并同步收敛两路缓存，防止迟到旧活跃查询把刚停服模型复活或残留计数。
+      await queryClient.cancelQueries({ queryKey: ["recipe-deployments"] });
+      queryClient.setQueriesData<components["schemas"]["DeploymentListResponse"]>(
+        { queryKey: ["recipe-deployments"] },
+        (old) => {
+          if (!old) return old;
+          const hadActive = (old.items || []).some((d) => d.id === depId && isActiveStatus(d.status));
+          return {
+            ...old,
+            items: (old.items || []).map((d) => (d.id === depId ? { ...d, status: "stopped" } : d)),
+            running_count:
+              hadActive && old.running_count !== undefined
+                ? Math.max(0, old.running_count - 1)
+                : old.running_count
+          };
+        }
+      );
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] }),
+        queryClient.invalidateQueries({ queryKey: ["pool-nodes"] })
+      ]);
+    })();
   },
   onError: (err) => ui.notify("error", "下线模型失败", err instanceof Error ? err.message : undefined)
 });
@@ -743,13 +837,13 @@ function refreshAll(): void {
     </header>
 
     <DeploymentOverview
-      :active-count="activeDeployments.length"
+      :active-count="totalRunningCount"
       :remote-count="remoteModels.length"
-      :covered-count="activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length"
+      :covered-count="Math.min(activeDeployments.filter((d) => Boolean(d.gateway_access?.api_key_prefix)).length, totalRunningCount)"
       :online-count="onlineNodes.length"
       :idle-count="idleOnlineCount"
       :gateway-url="defaultGatewayBaseUrl"
-      :loading="depsQuery.isLoading.value"
+      :loading="deploymentsOverviewLoading"
       :nodes-loading="nodesQuery.isLoading.value"
     />
 
@@ -757,6 +851,7 @@ function refreshAll(): void {
       :items="mergedNodeItems"
       :now-ms="nowMs"
       :idle-count="idleOnlineCount"
+      :deployments-loading="deploymentsOverviewLoading"
       :pinned-id="pinnedNode?.id"
       :pinned-mode="pinnedNode?.mode"
       :has-pinned-results="Boolean(pinnedNode && filteredDeployments.some(isPinnedDeployment))"
@@ -825,13 +920,13 @@ function refreshAll(): void {
       <ul>
         <li v-for="item of remoteMatches" :key="item.node.id + ':' + item.name">
           <strong>{{ item.name }}</strong>
-          <span>{{ item.node.name }}</span>
+          <span>{{ maskAccountAlias(item.node.name, ui.privacyMask) }}</span>
         </li>
       </ul>
     </section>
 
     <!-- 首屏 1:1 等高加载骨架屏（对齐真实部署卡高度与底部操作栏，消灭冷启 CLS 跳动） -->
-    <div v-if="(depsQuery.isLoading.value && deployments.length === 0) || (statusFilter === 'active' && needsActiveSupplement && activeDepsQuery.isLoading.value && activeDeployments.length === 0)" class="space-y-4">
+    <div v-if="(depsQuery.isLoading.value && deployments.length === 0) || (statusFilter === 'active' && activeSupplementPending && activeDeployments.length === 0)" class="space-y-4">
       <div v-for="i in 2" :key="i" class="nexus-card flex min-h-[280px] min-w-0 flex-col justify-between space-y-3.5 rounded-2xl p-5">
         <div class="space-y-3">
           <div class="flex items-center justify-between gap-3">
@@ -943,7 +1038,7 @@ function refreshAll(): void {
       v-if="progressTarget"
       open
       :title="`部署进度 · ${progressTarget.name}`"
-      :subtitle="`承载节点 ${progressTarget.nodeName} · 关闭窗口不会中断部署`"
+      :subtitle="`承载节点 ${maskAccountAlias(progressTarget.nodeName, ui.privacyMask)} · 关闭窗口不会中断部署`"
       size="lg"
       @close="progressId = ''"
     >
@@ -985,7 +1080,7 @@ function refreshAll(): void {
     <ConfirmActionModal
       :open="Boolean(stopTarget)"
       title="确认下线停服在线模型"
-      :description="`即将停止运行在「${stopTarget?.node_name || ''}」上的模型「${stopTarget?.model_name || ''}」，释放显存并关闭对应推理路由。`"
+      :description="`即将停止运行在「${maskAccountAlias(stopTarget?.node_name || '', ui.privacyMask)}」上的模型「${stopTarget?.model_name || ''}」，释放显存并关闭对应推理路由。`"
       :bullets="['远端推理进程与端口将被安全清理，绑定专属密钥同步停用', '显卡节点本身保持在线不被释放，可随时部署新模型']"
       tone="danger"
       confirm-label="确认下线停服"

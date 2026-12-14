@@ -239,7 +239,7 @@ cli_ready() {
 }
 if ! cli_ready; then
   echo 'NEXUS_WSL_ACTION=cli-install'
-  PYTHONUNBUFFERED=1 PIP_PROGRESS_BAR=off PIP_NO_INPUT=1 bash "$app/install.sh" --install-cli </dev/null 2>&1 | installer_progress && cli_ready ||
+  PYTHONUNBUFFERED=1 PIP_PROGRESS_BAR=off PIP_NO_INPUT=1 timeout -k 15 "${NEXUS_WSL_CLI_TIMEOUT:-600}" bash "$app/install.sh" --install-cli </dev/null 2>&1 | installer_progress && cli_ready ||
     die '官方 Colab CLI 未就绪，请检查网络和 Python 软件源后重试。'
 fi
 printf 'NEXUS_WSL_READY=%s\n' "$port"

@@ -208,9 +208,10 @@ func TestCredentialTransferCrossPlatformRoundTrip(t *testing.T) {
 			if err != nil || profileDir == "" {
 				t.Fatalf("导入后应保持为官方原生命令行账号而非降级为无凭据号: dir=%q err=%v", profileDir, err)
 			}
-			rawKeyring, err := os.ReadFile(filepath.Join(profileDir, filepath.FromSlash(tc.keyringPath)))
+			wantKeyring := targetTransferOSPath(tc.keyringPath)
+			rawKeyring, err := os.ReadFile(filepath.Join(profileDir, filepath.FromSlash(wantKeyring)))
 			if err != nil || !strings.Contains(string(rawKeyring), tc.tokenMarker) {
-				t.Fatalf("导入后密钥环文件丢失或内容异常: err=%v body=%q", err, string(rawKeyring))
+				t.Fatalf("导入后密钥环文件未重映射到目标平台路径 %q 或内容异常: err=%v body=%q", wantKeyring, err, string(rawKeyring))
 			}
 			if _, err := os.Stat(filepath.Join(profileDir, "ignored.txt")); !os.IsNotExist(err) {
 				t.Fatalf("非白名单文件 ignored.txt 不应被迁移")
@@ -293,8 +294,8 @@ func TestCredentialTransferBlocksMissingEmptyOrSymlinkCLICredential(t *testing.T
 // TestPKCEExchangeFallsBackToSystemDefaultProxyWithoutPersisting 验证 PKCE 换证（含网页 CLI 与定向重授权）代理优先级与默认回退，且不污染账号独立代理。
 func TestPKCEExchangeFallsBackToSystemDefaultProxyWithoutPersisting(t *testing.T) {
 	ctx := context.Background()
-	const sysProxy = "http://sys-default.proxy.invalid:7890"
-	const accProxy = "socks5://dedicated.proxy.invalid:1080"
+	const sysProxy = "http://198.51.100.77:7890"
+	const accProxy = "socks5://198.51.100.78:1080"
 
 	var capturedProxies []string
 	grant := &bindingOAuthFixture{
@@ -436,7 +437,7 @@ func TestPKCEExchangeFallsBackToSystemDefaultProxyWithoutPersisting(t *testing.T
 // TestCLIWebLoginAndCompleteEnvironmentInjectSystemDefaultProxy 验证原生 CLI 网页登录与登记核验子进程均收到系统默认出口代理。
 func TestCLIWebLoginAndCompleteEnvironmentInjectSystemDefaultProxy(t *testing.T) {
 	ctx := context.Background()
-	const sysProxy = "http://cli-sys-proxy.example.invalid:8888"
+	const sysProxy = "http://198.51.100.88:8888"
 
 	svc, store, vault, _ := newTestEnv(t, core.ModeLive)
 	t.Cleanup(svc.Shutdown)

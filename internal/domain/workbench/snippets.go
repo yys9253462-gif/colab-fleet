@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -34,10 +35,10 @@ type SnippetCreateInput struct {
 
 // SnippetPatchInput 局部修改常用命令书签入参。
 type SnippetPatchInput struct {
-	Title       *string `json:"title,omitempty" doc:"新书签标题"`
-	Command     *string `json:"command,omitempty" doc:"新命令正文"`
+	Title       *string `json:"title,omitempty" maxLength:"80" doc:"新书签标题"`
+	Command     *string `json:"command,omitempty" maxLength:"4096" doc:"新命令正文"`
 	Category    *string `json:"category,omitempty" doc:"新分类标识"`
-	Description *string `json:"description,omitempty" doc:"新用途说明"`
+	Description *string `json:"description,omitempty" maxLength:"240" doc:"新用途说明"`
 }
 
 var snippetCategoryAliasMap = map[string]string{
@@ -183,12 +184,18 @@ func (s *Service) UpdateSnippet(ctx context.Context, id string, patch SnippetPat
 		if t == "" {
 			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, "书签标题不能为空")
 		}
+		if utf8.RuneCountInString(t) > 80 {
+			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, "书签标题长度不能超过 80 个字符")
+		}
 		title = t
 	}
 	if patch.Command != nil {
 		c := strings.TrimSpace(*patch.Command)
 		if c == "" {
 			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, "命令正文不能为空")
+		}
+		if utf8.RuneCountInString(c) > 4096 {
+			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, "命令正文长度不能超过 4096 个字符")
 		}
 		command = c
 	}
@@ -200,7 +207,11 @@ func (s *Service) UpdateSnippet(ctx context.Context, id string, patch SnippetPat
 		category = cat
 	}
 	if patch.Description != nil {
-		description = strings.TrimSpace(*patch.Description)
+		d := strings.TrimSpace(*patch.Description)
+		if utf8.RuneCountInString(d) > 240 {
+			return Snippet{}, s.invalidSnippetPatch(ctx, cleanID, "书签用途说明长度不能超过 240 个字符")
+		}
+		description = d
 	}
 	var cur Snippet
 	err := db.RunWithRetry(ctx, 5, func() error {

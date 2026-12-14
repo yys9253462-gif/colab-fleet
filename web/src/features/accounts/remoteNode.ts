@@ -1,5 +1,6 @@
 import { shallowReactive } from "vue";
 import type { components } from "@/shared/api/schema.generated";
+import { safeSession } from "@/shared/utils/safeStorage";
 
 type Node = components["schemas"]["PoolNodeOut"];
 type Snapshot = {
@@ -19,11 +20,7 @@ let sessionRevision = 0;
 export function clearNodeSnapshots() {
   sessionRevision++;
   records.clear();
-  try {
-    for (const k of Object.keys(sessionStorage)) {
-      if (k.startsWith(prefix)) sessionStorage.removeItem(k);
-    }
-  } catch { /* 浏览器已禁用存储。 */ }
+  safeSession.removeByPrefix(prefix);
 }
 
 export function isDiscoveredCloud(node: Node) {
@@ -88,11 +85,11 @@ export function savedNodeSnapshot(node: Node, now = Date.now()): Snapshot | null
   if (!records.has(identity)) {
     records.set(identity, null);
     try {
-      const data = sessionStorage.getItem(storageKey);
+      const data = safeSession.getItem(storageKey);
       if (data) {
         const saved = validate(JSON.parse(data), node, now);
         void fingerprint(node).then(id => {
-          if (id === saved.fingerprint && records.get(identity) === null && sessionStorage.getItem(storageKey) === data) {
+          if (id === saved.fingerprint && records.get(identity) === null && safeSession.getItem(storageKey) === data) {
             records.set(identity, saved);
           }
         }).catch(() => undefined);
@@ -116,11 +113,11 @@ export async function importSnapshot(node: Node, file: File) {
   if (s.fingerprint !== await fingerprint(node)) throw new Error("快照不属于这张显卡，请核对原面板中的云端实例。");
   if (revision !== sessionRevision) throw new Error("登录状态已变化，请重新导入。");
   if ((savedNodeSnapshot(node)?.capturedAt ?? 0) > s.capturedAt) throw new Error("已有更新的快照。");
-  try { sessionStorage.setItem(key(node), JSON.stringify(s)); } catch { /* 浏览器禁用存储时仅在内存展示。 */ }
+  safeSession.setItem(key(node), JSON.stringify(s));
   records.set(key(node) + node.colab_endpoint, s);
 }
 
 export function removeSnapshot(node: Node) {
   records.delete(key(node) + node.colab_endpoint);
-  try { sessionStorage.removeItem(key(node)); } catch { /* 浏览器已禁用存储。 */ }
+  safeSession.removeItem(key(node));
 }

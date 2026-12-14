@@ -2,6 +2,7 @@ package windowssetup
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -150,4 +152,129 @@ $stream.Dispose()`
 	if err := check(); err != nil {
 		t.Fatalf("旧窗口释放锁后应允许重试：%v", err)
 	}
+}
+
+func TestRunDesktopWSL2YieldsDuringDesktopUpdateLock(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "desktop.lock")
+	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = windows.LockFileEx(windows.Handle(holder.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	if _, err = holder.WriteAt([]byte(desktopUpdatingLockMarker), 1); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = holder.Close() })
+	t.Setenv("COLAB_NEXUS_DATA_DIR", dir)
+
+	start := time.Now()
+	if err := Run(nil, true); !errors.Is(err, ErrDesktopUpdating) {
+		t.Fatalf("更新锁持有期间 Run(nil, true) 未立即避让：%v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Run(nil, true) 避让耗时过长（%v），会阻塞程序替换", elapsed)
+	}
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if isDesktopUpdating(dir) {
+		t.Fatal("排他锁已释放，残留标记不应继续被判为更新中")
+	}
+}
+
+func TestRunNativePanelWindowFailureDoesNotKillService(t *testing.T) {
+	const panelURL = "http://127.0.0.1:18765/"
+	const dataDir = `C:\temp\custom-data`
+
+	// 1. 状态窗口正常展示后由用户关闭（launcher 返回 nil）：必须触发 stop() 优雅退出后台服务。
+	t.Run("normal-close-stops-service", func(t *testing.T) {
+		stopped := 0
+		var gotDataDir string
+		runNativePanelWindow(
+			context.Background(),
+			panelURL,
+			dataDir,
+			func() { stopped++ },
+			false,
+			func(_ context.Context, _ string, dir string, _ bool) error {
+				gotDataDir = dir
+				return nil
+			},
+			func(string) error { t.Fatal("正常关闭不应回退打开浏览器"); return nil },
+			func(string, uint32) (int32, error) { t.Fatal("正常关闭不应弹窗"); return 0, nil },
+		)
+		if stopped != 1 || gotDataDir != dataDir {
+			t.Fatalf("正常关闭状态窗后未停止服务或未传递数据目录：stopped=%d dir=%q", stopped, gotDataDir)
+		}
+	})
+
+	// 2. 状态窗口拉起失败但默认浏览器可打开：绝不停止后台服务，也不弹阻塞错误框。
+	t.Run("window-failed-browser-fallback-keeps-service", func(t *testing.T) {
+		stopped, opened, notified := 0, 0, 0
+		runNativePanelWindow(
+			context.Background(),
+			panelURL,
+			dataDir,
+			func() { stopped++ },
+			false,
+			func(context.Context, string, string, bool) error { return errors.New("缺失 WPF") },
+			func(u string) error {
+				if u != panelURL {
+					t.Fatalf("浏览器回退地址不符：%q", u)
+				}
+				opened++
+				return nil
+			},
+			func(string, uint32) (int32, error) { notified++; return 0, nil },
+		)
+		if stopped != 0 || opened != 1 || notified != 0 {
+			t.Fatalf("窗口拉起失败回退浏览器后行为异常：stopped=%d opened=%d notified=%d", stopped, opened, notified)
+		}
+	})
+
+	// 3. 状态窗口与默认浏览器双双失败：仍绝不杀后台服务，改为给出带访问地址的非破坏提示。
+	t.Run("window-and-browser-failed-keeps-service", func(t *testing.T) {
+		stopped, notified := 0, 0
+		var msg string
+		runNativePanelWindow(
+			context.Background(),
+			panelURL,
+			dataDir,
+			func() { stopped++ },
+			false,
+			func(context.Context, string, string, bool) error { return errors.New("策略拦截") },
+			func(string) error { return errors.New("无默认浏览器") },
+			func(text string, _ uint32) (int32, error) {
+				notified++
+				msg = text
+				return 0, nil
+			},
+		)
+		if stopped != 0 || notified != 1 || !strings.Contains(msg, panelURL) {
+			t.Fatalf("双失败场景不得停服且应提示服务地址：stopped=%d notified=%d msg=%q", stopped, notified, msg)
+		}
+	})
+
+	// 4. 自更新后台恢复模式（noBrowser=true）下拉窗失败：不杀服务、不重开浏览器、不弹阻塞窗。
+	t.Run("resume-no-browser-failed-silent-keeps-service", func(t *testing.T) {
+		stopped, opened, notified := 0, 0, 0
+		runNativePanelWindow(
+			context.Background(),
+			panelURL,
+			dataDir,
+			func() { stopped++ },
+			true,
+			func(context.Context, string, string, bool) error { return errors.New("无图形会话") },
+			func(string) error { opened++; return nil },
+			func(string, uint32) (int32, error) { notified++; return 0, nil },
+		)
+		if stopped != 0 || opened != 0 || notified != 0 {
+			t.Fatalf("静默恢复下拉窗失败不应停服或弹窗：stopped=%d opened=%d notified=%d", stopped, opened, notified)
+		}
+	})
 }

@@ -25,7 +25,7 @@ import { isOnline, decodeSnippet } from "./consoleState";
 import { apiFetch } from "@/shared/api/client";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatLatencyMs, formatShortTime, formatVramPair } from "@/shared/utils/format";
+import { formatLatencyMs, formatShortTime, formatVramPair, maskAccountAlias } from "@/shared/utils/format";
 import type { components } from "@/shared/api/schema.generated";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -313,9 +313,12 @@ const selectedNode = computed<PoolNodeOut | null>(() => nodes.value.find((n) => 
 const canExecute = computed(() => isOnline(selectedNode.value?.status));
 
 function formatNodeDisplay(node: PoolNodeOut): string {
-  const name = (node.name || node.id).trim();
+  const rawName = (node.name || node.id).trim();
+  const name = maskAccountAlias(rawName, ui.privacyMask);
   const gpu = (node.gpu_type || "").trim();
-  return !gpu || name.toLowerCase().includes(gpu.toLowerCase()) ? name : `${name} · ${gpu}`;
+  if (!gpu) return name;
+  if (!ui.privacyMask && rawName.toLowerCase().includes(gpu.toLowerCase())) return name;
+  return `${name} · ${gpu}`;
 }
 
 const historyQuery = useQuery({
@@ -559,6 +562,28 @@ onBeforeUnmount(() => {
       :retrying="nodesQuery.isFetching.value"
       @retry="nodesQuery.refetch()"
     />
+    <div
+      v-else-if="nodesQuery.isLoading.value && nodes.length === 0"
+      role="status"
+      aria-label="正在加载工作台节点"
+      class="workspace-body"
+    >
+      <div class="workspace-main space-y-4">
+        <div class="nexus-card space-y-3 rounded-2xl p-5">
+          <div class="flex items-center justify-between gap-3">
+            <div class="nexus-skeleton h-8 w-44 rounded-lg" />
+            <div class="nexus-skeleton h-8 w-36 rounded-lg" />
+          </div>
+          <div class="nexus-skeleton h-44 w-full rounded-xl" />
+        </div>
+      </div>
+      <div class="min-w-0">
+        <div class="nexus-card space-y-3 rounded-2xl p-4">
+          <div class="nexus-skeleton h-5 w-28 rounded" />
+          <div v-for="i in 3" :key="i" class="nexus-skeleton h-12 w-full rounded-lg" />
+        </div>
+      </div>
+    </div>
     <EmptyState
       v-else-if="!nodesQuery.isLoading.value && nodes.length === 0"
       class="workspace-empty"

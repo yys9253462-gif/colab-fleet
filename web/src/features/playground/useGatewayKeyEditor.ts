@@ -40,14 +40,33 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
   });
 
   const latestIssuedKey = ref<GatewayKeyCreateResult | null>(null);
+  const origExpiryLocal = ref("");
+  const origExpiryIso = ref("");
 
   const isEditMode = computed(() => Boolean(editingKey.value));
   const hasScopeSelected = computed(() => form.scopes.length > 0);
   const hasMcpRead = computed(() => form.scopes.includes("mcp_read"));
   const hasMcpFull = computed(() => form.scopes.includes("mcp"));
 
+  // 编辑既有密钥时，若未改动原始自定义到期时间（含已过期密钥），允许直接保存备注/限速/白名单等字段
+  const isUnchangedOriginalExpiry = computed(() =>
+    Boolean(
+      editingKey.value &&
+      origExpiryIso.value &&
+      form.expiryPreset === "custom" &&
+      form.customExpiryLocal.trim() === origExpiryLocal.value
+    )
+  );
+
   const expiryPreviewText = computed(() => {
     if (form.expiryPreset === "never") return "长期有效（永不过期）";
+    if (isUnchangedOriginalExpiry.value) {
+      const origMs = new Date(origExpiryIso.value).getTime();
+      if (Number.isFinite(origMs) && origMs <= Date.now()) {
+        return `保持原到期时间（已于 ${formatShortTime(origExpiryIso.value)} 过期，可直接保存其他字段）`;
+      }
+      return `将于 ${formatShortTime(origExpiryIso.value)} 自动失效`;
+    }
     const iso = computeExpiryIso(form.expiryPreset, form.customExpiryLocal);
     if (!iso) return "请选择晚于当前时刻的有效到期时间";
     return `将于 ${formatShortTime(iso)} 自动失效`;
@@ -73,6 +92,8 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
     form.scopes = ["chat", "messages", "images", "videos", "audio", "embeddings", "mcp_read"];
     form.expiryPreset = "never";
     form.customExpiryLocal = "";
+    origExpiryLocal.value = "";
+    origExpiryIso.value = "";
     form.restrictModels = false;
     form.allowedModels = [];
     customModelInput.value = "";
@@ -87,11 +108,16 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
     form.rate_limit_rpm = k.rate_limit_rpm || 60;
     form.scopes = Array.isArray(k.scopes) && k.scopes.length > 0 ? [...k.scopes] : ["chat"];
     if (k.expires_at) {
+      const localVal = toLocalDatetimeInput(k.expires_at);
       form.expiryPreset = "custom";
-      form.customExpiryLocal = toLocalDatetimeInput(k.expires_at);
+      form.customExpiryLocal = localVal;
+      origExpiryLocal.value = localVal;
+      origExpiryIso.value = k.expires_at;
     } else {
       form.expiryPreset = "never";
       form.customExpiryLocal = "";
+      origExpiryLocal.value = "";
+      origExpiryIso.value = "";
     }
     const existingModels = normalizeAllowedModels(k.allowed_models || []);
     form.restrictModels = existingModels.length > 0;
@@ -165,7 +191,7 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
         name: string;
         rate_limit_rpm: number;
         scopes: string[];
-        expires_at: string;
+        expires_at?: string;
         allowed_models: string[];
       };
     }) =>
@@ -194,7 +220,10 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
       formError.value = "已启用模型白名单模式，请至少选择或输入 1 款允许调用的模型，或切回「不限模型」";
       return;
     }
-    const expiresIso = computeExpiryIso(form.expiryPreset, form.customExpiryLocal);
+    const preserveOrigExpiry = isUnchangedOriginalExpiry.value;
+    const expiresIso = preserveOrigExpiry
+      ? origExpiryIso.value
+      : computeExpiryIso(form.expiryPreset, form.customExpiryLocal);
     if (expiresIso === null) {
       formError.value = "自定义过期时间无效或早于当前时刻，请重新选择";
       return;
@@ -209,7 +238,7 @@ export function useGatewayKeyEditor(isOpen: () => boolean, keyCount: () => numbe
           name: cleanName,
           rate_limit_rpm: rpm,
           scopes: [...form.scopes],
-          expires_at: expiresIso,
+          ...(preserveOrigExpiry ? {} : { expires_at: expiresIso }),
           allowed_models: cleanModels
         }
       });

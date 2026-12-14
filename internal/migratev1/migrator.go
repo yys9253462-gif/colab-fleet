@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -56,6 +58,9 @@ var encryptedColumnsByTable = map[string]map[string]bool{
 		"ssh_credential_encrypted": true,
 		"proxy_token_encrypted":    true,
 	},
+	"gateway_keys": {
+		"key_encrypted": true,
+	},
 	"proxy_subscriptions": {
 		"url_encrypted": true,
 	},
@@ -79,6 +84,7 @@ type TableReport struct {
 	PreservedRows      int    `json:"preserved_rows,omitempty"`
 	MigratedRows       int    `json:"migrated_rows"`
 	SecretsReencrypted int    `json:"secrets_reencrypted"`
+	Warning            string `json:"warning,omitempty"`
 }
 
 // Report 汇总整次一代无损迁移的核验结论。
@@ -92,6 +98,7 @@ type Report struct {
 	KeyringTokensRecovered int           `json:"keyring_tokens_recovered"`
 	VaultFilesRecovered    int           `json:"vault_files_recovered"`
 	IntegrityOK            bool          `json:"integrity_ok"`
+	Warnings               []string      `json:"warnings,omitempty"`
 	Tables                 []TableReport `json:"tables"`
 }
 
@@ -130,6 +137,9 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 		return nil, fmt.Errorf("只读打开一代数据库失败: %w", err)
 	}
 	defer srcDB.Close()
+	if pingErr := srcDB.PingContext(ctx); pingErr != nil {
+		return nil, fmt.Errorf("只读探测一代数据库失败（若源库处于 WAL 模式且目录不可写，请先复制源目录或执行检查点后重试）: %w", pingErr)
+	}
 
 	report := &Report{
 		SourceDir:   srcDir,
@@ -180,6 +190,17 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 			commonCols = srcCols
 		}
 		if len(commonCols) == 0 {
+			var srcRowCnt int
+			_ = srcDB.QueryRowContext(ctx, "SELECT COUNT(1) FROM "+table).Scan(&srcRowCnt)
+			warnMsg := fmt.Sprintf("一代源表 %s 与二代目标表无公共列，已跳过迁移（源表行数 %d）", table, srcRowCnt)
+			slog.Warn(warnMsg, "table", table, "source_rows", srcRowCnt, "source_columns", srcCols)
+			report.Tables = append(report.Tables, TableReport{
+				Table:         table,
+				SourcePresent: true,
+				SourceRows:    srcRowCnt,
+				Warning:       warnMsg,
+			})
+			report.Warnings = append(report.Warnings, warnMsg)
 			continue
 		}
 
@@ -197,9 +218,9 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 		report.VaultFilesRecovered += recoveredVaults
 	}
 
-	report.IntegrityOK = true
+	report.IntegrityOK = len(report.Warnings) == 0
 	for _, tr := range report.Tables {
-		if tr.SourcePresent && tr.SourceRows != tr.MigratedRows+tr.PreservedRows {
+		if tr.Warning != "" || (tr.SourcePresent && tr.SourceRows != tr.MigratedRows+tr.PreservedRows) {
 			report.IntegrityOK = false
 			break
 		}
@@ -249,6 +270,19 @@ func migrateTable(
 	dryRun bool,
 ) (TableReport, int, int, error) {
 	tr := TableReport{Table: table, SourcePresent: true}
+	colIndex := make(map[string]int, len(cols))
+	for i, c := range cols {
+		colIndex[c] = i
+	}
+	if table == "accounts" {
+		_, hasProfileCol := colIndex["cli_profile_dir"]
+		if _, hasID := colIndex["id"]; hasID {
+			if collErr := detectAccountExternalPathCollisions(ctx, srcDB, hasProfileCol, srcDir); collErr != nil {
+				return tr, 0, 0, collErr
+			}
+		}
+	}
+
 	colList := strings.Join(cols, ", ")
 	rows, err := srcDB.QueryContext(ctx, fmt.Sprintf("SELECT %s FROM %s", colList, table))
 	if err != nil {
@@ -257,6 +291,11 @@ func migrateTable(
 	defer rows.Close()
 
 	encCols := encryptedColumnsByTable[table]
+	sortedEncCols := make([]string, 0, len(encCols))
+	for colName := range encCols {
+		sortedEncCols = append(sortedEncCols, colName)
+	}
+	slices.Sort(sortedEncCols)
 	placeholders := make([]string, len(cols))
 	for i := range cols {
 		placeholders[i] = "?"
@@ -287,11 +326,6 @@ func migrateTable(
 	insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) %s", table, colList,
 		strings.Join(placeholders, ", "), primaryKey, conflictAction)
 
-	colIndex := make(map[string]int, len(cols))
-	for i, c := range cols {
-		colIndex[c] = i
-	}
-
 	recoveredTokens := 0
 	recoveredVaults := 0
 
@@ -307,7 +341,7 @@ func migrateTable(
 		}
 
 		// 将密文字段从一代 Fernet 解密并转存为二代 AES-256-GCM。
-		for colName := range encCols {
+		for _, colName := range sortedEncCols {
 			idx, ok := colIndex[colName]
 			if !ok {
 				continue
@@ -359,7 +393,13 @@ func migrateTable(
 			credIdx, hasCred := colIndex["credentials_encrypted"]
 			if hasID && hasCred {
 				accID := anyToString(vals[idIdx])
-				mergedCred, fromVault, fromKeyring, recErr := recoverAccountExternalCredentials(srcDir, accID, anyToString(vals[credIdx]), srcVault, dstVault)
+				var cliProfileDir string
+				if profIdx, hasProf := colIndex["cli_profile_dir"]; hasProf {
+					cliProfileDir = strings.TrimSpace(anyToString(vals[profIdx]))
+				}
+				mergedCred, fromVault, fromKeyring, recErr := recoverAccountExternalCredentialsEx(
+					srcDir, accID, cliProfileDir, anyToString(vals[credIdx]), srcVault, dstVault, dryRun,
+				)
 				if recErr != nil {
 					return tr, recoveredTokens, recoveredVaults, recErr
 				}
@@ -373,7 +413,9 @@ func migrateTable(
 					if strings.TrimSpace(anyToString(vals[credIdx])) == "" {
 						tr.SecretsReencrypted++
 					}
-					vals[credIdx] = mergedCred
+					if !dryRun {
+						vals[credIdx] = mergedCred
+					}
 				}
 			}
 		}
@@ -409,19 +451,147 @@ func migrateTable(
 	return tr, recoveredTokens, recoveredVaults, rows.Err()
 }
 
+func detectAccountExternalPathCollisions(ctx context.Context, srcDB *sql.DB, hasProfileCol bool, srcDir string) error {
+	query := "SELECT id, '' FROM accounts"
+	if hasProfileCol {
+		query = "SELECT id, COALESCE(cli_profile_dir, '') FROM accounts"
+	}
+	rows, err := srcDB.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	profileOwners := make(map[string][]string)
+	vaultOwners := make(map[string][]string)
+	for rows.Next() {
+		var accID, profDir string
+		if scanErr := rows.Scan(&accID, &profDir); scanErr != nil {
+			return scanErr
+		}
+		safeID := sanitizeIdent(accID)
+		if safeID != "" {
+			vaultFile := filepath.Clean(filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", safeID)))
+			vaultOwners[vaultFile] = append(vaultOwners[vaultFile], accID)
+		}
+		resolvedProfileDir, resErr := resolveAccountProfileDir(srcDir, accID, profDir)
+		if resErr != nil {
+			continue
+		}
+		cleanProfileDir := filepath.Clean(resolvedProfileDir)
+		profileOwners[cleanProfileDir] = append(profileOwners[cleanProfileDir], accID)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for vaultFile, owners := range vaultOwners {
+		if len(owners) <= 1 {
+			continue
+		}
+		if info, statErr := os.Stat(vaultFile); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			return fmt.Errorf("检测到多个账号（%s）清洗后映射到同一保险箱文件 %s，存在跨账号凭据串号风险，请先清理冲突后重试", strings.Join(owners, ", "), filepath.Base(vaultFile))
+		}
+	}
+	for profDir, owners := range profileOwners {
+		if len(owners) <= 1 {
+			continue
+		}
+		if info, statErr := os.Stat(profDir); statErr == nil && info.IsDir() {
+			return fmt.Errorf("检测到多个账号（%s）映射到同一外部隔离目录 %s，存在跨账号目录串号风险，请先明确设置 cli_profile_dir", strings.Join(owners, ", "), filepath.Base(profDir))
+		}
+	}
+	return nil
+}
+
+// resolveAccountProfileDir 优先根据 accounts.cli_profile_dir 定位隔离目录（严格防范路径穿越），
+// 仅在 cli_profile_dir 为空时回退至 cli_profiles/<sanitizeIdent(accID)>。
+func resolveAccountProfileDir(srcDir, accID, cliProfileDir string) (string, error) {
+	profilesRoot := filepath.Join(srcDir, "cli_profiles")
+	raw := strings.TrimSpace(cliProfileDir)
+	if raw != "" {
+		if filepath.IsAbs(raw) {
+			cleaned := filepath.Clean(raw)
+			if rel, relErr := filepath.Rel(srcDir, cleaned); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return cleaned, nil
+			}
+			base := filepath.Base(cleaned)
+			if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
+				return "", fmt.Errorf("账号 %s 的 cli_profile_dir 路径非法: %q", accID, raw)
+			}
+			return filepath.Join(profilesRoot, base), nil
+		}
+		slashed := filepath.ToSlash(raw)
+		for _, seg := range strings.Split(slashed, "/") {
+			if seg == ".." {
+				return "", fmt.Errorf("账号 %s 的 cli_profile_dir 包含非法上级路径跳转: %q", accID, raw)
+			}
+		}
+		cleanedRel := filepath.Clean(filepath.FromSlash(slashed))
+		if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("账号 %s 的 cli_profile_dir 路径无效: %q", accID, raw)
+		}
+		var candidate string
+		if strings.HasPrefix(slashed, "cli_profiles/") {
+			candidate = filepath.Join(srcDir, cleanedRel)
+		} else {
+			candidate = filepath.Join(profilesRoot, cleanedRel)
+		}
+		rel, relErr := filepath.Rel(profilesRoot, candidate)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("账号 %s 的 cli_profile_dir 超出 cli_profiles 隔离根目录: %q", accID, raw)
+		}
+		return candidate, nil
+	}
+
+	safeID := sanitizeIdent(accID)
+	if accID == "" || safeID == "" {
+		return "", errors.New("迁移账号标识不能映射为有效的配置目录")
+	}
+	return filepath.Join(profilesRoot, safeID), nil
+}
+
+func shouldBackfillCredKey(existing any, exists bool) bool {
+	if !exists || existing == nil {
+		return true
+	}
+	if s, ok := existing.(string); ok && strings.TrimSpace(s) == "" {
+		return true
+	}
+	return false
+}
+
 func recoverAccountExternalCredentials(
 	srcDir, accID, currentV2Cipher string,
 	srcVault, dstVault *core.Vault,
 ) (updatedV2Cipher string, fromVault bool, fromKeyring bool, err error) {
-	if accID == "" || sanitizeIdent(accID) == "" {
+	return recoverAccountExternalCredentialsEx(srcDir, accID, "", currentV2Cipher, srcVault, dstVault, false)
+}
+
+func recoverAccountExternalCredentialsEx(
+	srcDir, accID, cliProfileDir, currentV2Cipher string,
+	srcVault, dstVault *core.Vault,
+	dryRun bool,
+) (updatedV2Cipher string, fromVault bool, fromKeyring bool, err error) {
+	safeID := sanitizeIdent(accID)
+	if accID == "" || safeID == "" {
 		return "", false, false, errors.New("迁移账号标识不能映射为有效的配置目录")
 	}
+	profileDir, dirErr := resolveAccountProfileDir(srcDir, accID, cliProfileDir)
+	if dirErr != nil {
+		return "", false, false, dirErr
+	}
+
 	merged := make(map[string]any)
 	// 原凭据非 JSON 对象时不能静默丢弃：能解密则原文保留到保留键；都解不开时，若确有外部凭据要合并则中止，避免覆盖原凭据。
 	var baseErr error
 	if currentV2Cipher != "" {
+		decryptOrder := []*core.Vault{dstVault, srcVault}
+		if dryRun {
+			decryptOrder = []*core.Vault{srcVault, dstVault}
+		}
 		decoded := false
-		for _, v := range []*core.Vault{dstVault, srcVault} {
+		for _, v := range decryptOrder {
 			if v == nil {
 				continue
 			}
@@ -443,8 +613,10 @@ func recoverAccountExternalCredentials(
 		}
 	}
 
-	// 1. 尝试恢复一代 data/vault/account_<id>.enc
-	vaultFile := filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", sanitizeIdent(accID)))
+	mergedChanged := false
+
+	// 1. 尝试恢复一代 data/vault/account_<id>.enc（仅补缺，严禁覆写库内较新凭据）
+	vaultFile := filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", safeID))
 	if rawBytes, readErr := os.ReadFile(vaultFile); readErr == nil && len(strings.TrimSpace(string(rawBytes))) > 0 {
 		if srcVault == nil {
 			return "", false, false, fmt.Errorf("发现一代保险箱文件 %s 但缺少一代主密钥", vaultFile)
@@ -454,25 +626,33 @@ func recoverAccountExternalCredentials(
 			return "", false, false, fmt.Errorf("解密一代保险箱文件 %s 失败: %w", vaultFile, decErr)
 		}
 		for k, v := range filePayload {
-			if _, exists := merged[k]; !exists {
+			if existing, exists := merged[k]; shouldBackfillCredKey(existing, exists) {
 				merged[k] = v
+				mergedChanged = true
 			}
 		}
 		fromVault = true
 	}
 
-	// 2. 尝试恢复一代隔离目录 keyring.enc 与原生 keyring_pass.cfg 中的 OAuth 令牌
-	profileDir := filepath.Join(srcDir, "cli_profiles", sanitizeIdent(accID))
+	// 2. 尝试恢复一代隔离目录 keyring.enc 与原生 keyring_pass.cfg 中的 OAuth 令牌（优先 cli_profile_dir，仅补缺严禁以旧覆新）
 	if tokJSON, ok, kErr := readV1ProfileOAuthToken(profileDir, srcVault); kErr != nil {
 		return "", fromVault, false, kErr
 	} else if ok && tokJSON != "" {
 		var parsed map[string]any
 		if json.Unmarshal([]byte(tokJSON), &parsed) == nil && len(parsed) > 0 {
 			for k, v := range parsed {
-				merged[k] = v
+				if existing, exists := merged[k]; shouldBackfillCredKey(existing, exists) {
+					merged[k] = v
+					mergedChanged = true
+				}
 			}
 		} else {
-			merged["oauth_token_raw"] = tokJSON
+			_, hasRefresh := merged["refresh_token"]
+			_, hasAccess := merged["access_token"]
+			if existing, exists := merged["oauth_token_raw"]; shouldBackfillCredKey(existing, exists) && !hasRefresh && !hasAccess {
+				merged["oauth_token_raw"] = tokJSON
+				mergedChanged = true
+			}
 		}
 		fromKeyring = true
 	}
@@ -483,8 +663,11 @@ func recoverAccountExternalCredentials(
 	if baseErr != nil {
 		return "", fromVault, fromKeyring, baseErr
 	}
-	if dstVault == nil {
-		// 纯只读干跑模式无需写入二代密文，仅回传非空哨兵值以统计重加密计数。
+	if !mergedChanged {
+		return currentV2Cipher, fromVault, fromKeyring, nil
+	}
+	if dryRun || dstVault == nil {
+		// 纯只读干跑模式严禁调用目标保险箱加密，仅回传非空哨兵值以统计重加密计数。
 		return "dry-run-verified", fromVault, fromKeyring, nil
 	}
 	enc, encErr := dstVault.EncryptJSON(merged)
@@ -495,16 +678,17 @@ func recoverAccountExternalCredentials(
 }
 
 // reencryptSystemSettingValue 递归解密并重加密 system_settings 中的嵌套密文（默认出口代理与外部告警通道回调地址）。
+// 当已知密文配置键 JSON 结构损坏或格式不符时必须返回错误，严禁静默透传旧密文与误报 IntegrityOK。
 func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.Vault, dryRun bool) (string, int, error) {
 	trimmed := strings.TrimSpace(rawJSON)
-	if trimmed == "" {
+	if trimmed == "" || trimmed == "null" {
 		return rawJSON, 0, nil
 	}
 	switch key {
 	case "default_proxy_encrypted":
 		var encVal string
 		if err := json.Unmarshal([]byte(trimmed), &encVal); err != nil {
-			return rawJSON, 0, nil
+			return "", 0, fmt.Errorf("解析 system_settings.default_proxy_encrypted JSON 字符串失败，拒绝静默透传旧密文: %w", err)
 		}
 		encVal = strings.TrimSpace(encVal)
 		if encVal == "" {
@@ -532,13 +716,26 @@ func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.V
 
 	case "webhooks":
 		var items []map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &items); err != nil || len(items) == 0 {
+		if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+			return "", 0, fmt.Errorf("解析 system_settings.webhooks JSON 数组失败，拒绝静默透传未重加密告警密文: %w", err)
+		}
+		if len(items) == 0 {
 			return rawJSON, 0, nil
 		}
 		reencCount := 0
 		for i := range items {
+			if items[i] == nil {
+				continue
+			}
 			for _, field := range []string{"url_encrypted", "secret_encrypted"} {
-				rawEnc, _ := items[i][field].(string)
+				rawVal, exists := items[i][field]
+				if !exists || rawVal == nil {
+					continue
+				}
+				rawEnc, ok := rawVal.(string)
+				if !ok {
+					return "", 0, fmt.Errorf("system_settings.webhooks[%d].%s 密文字段类型异常，拒绝静默透传", i, field)
+				}
 				rawEnc = strings.TrimSpace(rawEnc)
 				if rawEnc == "" {
 					continue
@@ -620,15 +817,16 @@ func parseKeyringPassINI(path, section, key string) (string, bool) {
 		rawLine := scanner.Text()
 		trimmed := strings.TrimSpace(rawLine)
 
-		// Python configparser 续行以空格或制表符缩进开头，需拼接到上一个键的值中。
+		// Python configparser 续行以空格或制表符缩进开头，且多行块内部允许出现空行。
 		if capturing {
-			if len(rawLine) > 0 && (rawLine[0] == ' ' || rawLine[0] == '\t') {
-				if trimmed != "" {
-					valBuilder.WriteString(trimmed)
-				}
+			if trimmed == "" {
 				continue
 			}
-			// 遇到新节、新键或空行结束当前多行值收集。
+			if len(rawLine) > 0 && (rawLine[0] == ' ' || rawLine[0] == '\t') {
+				valBuilder.WriteString(trimmed)
+				continue
+			}
+			// 遇到新节或新键时结束当前多行值收集。
 			break
 		}
 

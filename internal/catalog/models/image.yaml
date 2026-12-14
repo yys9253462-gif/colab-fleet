@@ -22,7 +22,7 @@ models:
       resolution: "1024x1024"
       steps: 8
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2.1-Turbo"}
       - {key: "steps", label: "默认采样步数", type: "number", default: 8}
@@ -50,7 +50,7 @@ models:
       resolution: "1024x1024"
       steps: 40
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Qwen/Qwen-Image-2.1"}
       - {key: "steps", label: "默认采样步数", type: "number", default: 40}
@@ -79,7 +79,7 @@ models:
       steps: 4
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       ignore_patterns: ["flux-2-klein-4b.safetensors"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "black-forest-labs/FLUX.2-klein-4B"}
       - {key: "steps", label: "推理步数", type: "number", default: 4}
@@ -106,7 +106,7 @@ models:
       resolution: "1024x1024"
       steps: 9
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Tongyi-MAI/Z-Image-Turbo"}
       - {key: "steps", label: "采样步数", type: "number", default: 9}
@@ -133,7 +133,7 @@ models:
       resolution: "1024x1024"
       steps: 50
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "Tongyi-MAI/Z-Image"}
       - {key: "steps", label: "采样步数", type: "number", default: 50}
@@ -161,7 +161,7 @@ models:
       resolution: "1024x1024"
       steps: 50
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "zai-org/GLM-Image"}
       - {key: "steps", label: "采样步数", type: "number", default: 50}
@@ -189,7 +189,7 @@ models:
       resolution: "1024x1024"
       steps: 50
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "meituan-longcat/LongCat-Image"}
       - {key: "steps", label: "采样步数", type: "number", default: 50}
@@ -218,7 +218,7 @@ models:
       steps: 40
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       ignore_patterns: ["Chroma1-HD.safetensors"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "lodestones/Chroma1-HD"}
       - {key: "steps", label: "采样步数", type: "number", default: 40}
@@ -247,7 +247,7 @@ models:
       steps: 4
       packages: ["huggingface_hub", "diffusers", "transformers", "accelerate", "safetensors", "pillow", "einops", "sentencepiece", "protobuf", "fastapi", "uvicorn"]
       ignore_patterns: ["sd_xl_turbo_1.0.safetensors", "sd_xl_turbo_1.0_fp16.safetensors", "*.onnx", "*.onnx_data", "*.bin", "vae_decoder/*", "vae_encoder/*"]
-      start_command: "echo '由平台级多模态生图引擎统一拉起 0.0.0.0:{port}'"
+      start_command: "echo '由平台级多模态生图引擎统一拉起 127.0.0.1:{port}'"
     extracted_params:
       - {key: "model_id", label: "开源模型仓库标识", type: "string", default: "stabilityai/sdxl-turbo"}
       - {key: "steps", label: "采样步数", type: "number", default: 4}

@@ -7,10 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -90,13 +88,7 @@ WHERE node_id = ? AND mode = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn
 		}
 		var params map[string]any
 		_ = json.Unmarshal([]byte(rawParams), &params)
-		fallback := defaultPortForProtocol(protocol)
-		if u, uErr := url.Parse(access.String); uErr == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
-			if n, aErr := strconv.Atoi(u.Port()); aErr == nil && n > 0 && n <= 65535 {
-				fallback = n
-			}
-		}
-		item.Port = extractPort(params, nil, fallback)
+		item.Port = resolveDeploymentPort(params, nil, access.String, protocol)
 		out = append(out, item)
 	}
 	rowsErr := rows.Err()
@@ -307,16 +299,39 @@ INSERT INTO recipe_deployments (
 	})
 	if err != nil {
 		if mode == string(core.ModeLive) {
+			s.bumpNodeEpoch(node.ID)
+			var extraErrs []error
 			if writeErr := s.stopReplacedAfterFailedDeploy(ctx, replacedDeps); writeErr != nil {
-				return RecipeDeploymentOut{}, errors.Join(err, writeErr)
+				extraErrs = append(extraErrs, writeErr)
 			}
-		}
-		if mode == string(core.ModeLive) && errors.Is(err, ErrNotFound) {
-			return RecipeDeploymentOut{}, fmt.Errorf("%w: 节点已受理启动，但配方已被删除，未登记新部署。请到工作台核对节点 %s 的端口 %d", ErrConflict, node.ID, port)
+			// 远端已受理新进程但后续本地写库事务失败：尽力清理目标端口回收远端孤儿进程（仅当该端口无其他活跃部署占用时执行）。
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+			defer cleanCancel()
+			orphanCleaned := false
+			if s.checkNodePort(cleanCtx, node.ID, mode, "", port) == nil {
+				if cleanErr := s.cleanDeploymentPort(cleanCtx, node.ID, port); cleanErr != nil {
+					extraErrs = append(extraErrs, fmt.Errorf("写库失败后回收远端孤儿进程（端口 %d）失败: %w", port, cleanErr))
+					s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "failed", fmt.Sprintf("写库失败后清理端口 %d 失败：%v", port, cleanErr))
+				} else {
+					orphanCleaned = true
+					s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "ok", fmt.Sprintf("写库失败后已自动清理节点 %s 端口 %d 孤儿进程", node.ID, port))
+				}
+			}
+			if errors.Is(err, ErrNotFound) {
+				msg := fmt.Sprintf("节点已受理启动，但配方已被删除，未登记新部署。请到工作台核对节点 %s 的端口 %d", node.ID, port)
+				if orphanCleaned {
+					msg = fmt.Sprintf("节点已受理启动，但配方已被删除，未登记新部署（已自动清理节点 %s 端口 %d 远端孤儿进程）", node.ID, port)
+				}
+				return RecipeDeploymentOut{}, errors.Join(append([]error{fmt.Errorf("%w: %s", ErrConflict, msg)}, extraErrs...)...)
+			}
+			if len(extraErrs) > 0 {
+				return RecipeDeploymentOut{}, errors.Join(append([]error{err}, extraErrs...)...)
+			}
 		}
 		return RecipeDeploymentOut{}, err
 	}
 
+	s.bumpNodeEpoch(node.ID)
 	s.writeAudit(ctx, actor, "recipe.deploy", depID, "ok", fmt.Sprintf("部署模型 %s 至节点 %s（模式 %s，替换旧部署 %d 个）", modelName, node.ID, mode, len(replacedDeps)))
 	return s.getDeploymentOut(ctx, depID, publicOrigin, &rawKey)
 }

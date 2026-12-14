@@ -2,6 +2,8 @@ package pool
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -18,42 +20,42 @@ const vanishedGracePeriod = 5 * time.Minute
 const stoppedCloudRetentionWindow = 72 * time.Hour
 
 // PurgeStoppedCloudNodes 自动清理已确认停止（verified_stopped=1）的云端显卡记录，返回删除条数。
-// 实机模式仅自动清理已超过 72 小时对账结算窗的记录（72 小时内保留护账，用户仍可主动手动清除）；
-// 演练模式不涉及谷歌官方对账，直接自动清理。自有主机停用后可重新启用，不在此清理。
+// 实机模式仅自动清理已超过 72 小时对账结算窗的记录（按不可变 stopped_at 判定，72 小时内保留护账，用户仍可主动手动清除）；
+// 演练模式不涉及谷歌官方对账，直接自动清理；同时清理跨模式下超窗历史留痕。自有主机停用后可重新启用，不在此清理。
 func (s *Service) PurgeStoppedCloudNodes(ctx context.Context, actor string) int {
-	mode := string(s.effectiveMode(ctx))
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, updated_at FROM pool_nodes
-		WHERE source_type = 'colab' AND status = 'stopped' AND verified_stopped = 1 AND mode = ?`, mode)
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id, mode, COALESCE(NULLIF(stopped_at, ''), updated_at) FROM pool_nodes
+		WHERE source_type = 'colab' AND status = 'stopped' AND verified_stopped = 1`)
 	if err != nil {
 		return 0
 	}
 	cutoff := s.nowUTC().Add(-stoppedCloudRetentionWindow)
-	var ids []string
+	idsByMode := make(map[string][]string)
 	for rows.Next() {
-		var id, updatedAt string
-		if rows.Scan(&id, &updatedAt) != nil {
+		var id, mode, stoppedRaw string
+		if rows.Scan(&id, &mode, &stoppedRaw) != nil {
 			continue
 		}
 		if mode == string(core.ModeLive) {
-			stoppedAt, ok := parseISOUTC(strings.TrimSpace(updatedAt))
+			stoppedAt, ok := parseISOUTC(strings.TrimSpace(stoppedRaw))
 			if !ok || !stoppedAt.Before(cutoff) {
 				continue
 			}
 		}
-		ids = append(ids, id)
+		idsByMode[mode] = append(idsByMode[mode], id)
 	}
 	_ = rows.Close()
-	if len(ids) == 0 {
-		return 0
+	totalRemoved := 0
+	for _, mode := range []string{string(core.ModeLive), string(core.ModeSimulation)} {
+		ids := idsByMode[mode]
+		if len(ids) == 0 {
+			continue
+		}
+		res, clearErr := s.clearStoppedNodesInMode(ctx, mode, ids, actor)
+		if clearErr == nil {
+			totalRemoved += res.Removed
+		}
 	}
-	res, err := s.ClearStoppedNodes(ctx, ids, actor)
-	if err != nil {
-		return 0
-	}
-	for _, id := range ids {
-		s.InvalidateRemoteNode(id)
-	}
-	return res.Removed
+	return totalRemoved
 }
 
 type scanCandidate struct {
@@ -87,7 +89,8 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode st
 	cutoff := s.nowUTC().Add(-vanishedGracePeriod)
 	var second map[string]bool
 	var firstErr error
-	nowISO := s.nowISO()
+	now := s.nowUTC()
+	nowISO := now.Format("2006-01-02T15:04:05Z")
 	for _, c := range nodes {
 		if ctx.Err() != nil {
 			if firstErr == nil {
@@ -129,16 +132,33 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode st
 				return txErr
 			}
 			defer tx.Rollback()
-			res, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes
-				SET status = 'stopped', verified_stopped = 1, keep_alive_enabled = 0, lock_holder = NULL, locked_at = NULL,
-				    vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE, proxy_token_encrypted = '', jupyter_kernel_id = NULL, updated_at = ?
+			var gpuType string
+			var cuPerHour float64
+			execErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
+				SET status = 'stopped',
+				    stopped_at = COALESCE(NULLIF(stopped_at, ''), ?),
+				    verified_stopped = 1, keep_alive_enabled = 0, lock_holder = NULL, locked_at = NULL,
+				    vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+				    proxy_token_encrypted = '', jupyter_kernel_id = NULL,
+				    gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
+				    updated_at = ?
 				WHERE id=? AND account_id=? AND mode=? AND source_type='colab' AND TRIM(colab_endpoint)=?
-				AND status=? AND created_at=? AND colab_presence_revision=? AND verified_stopped=0`, nowISO, c.id, accountID, mode, c.ep, c.status, c.created, c.revision)
+				AND status=? AND created_at=? AND colab_presence_revision=? AND verified_stopped=0
+				RETURNING gpu_type, cu_per_hour`,
+				nowISO, nowISO, c.id, accountID, mode, c.ep, c.status, c.created, c.revision).Scan(&gpuType, &cuPerHour)
+			if errors.Is(execErr, sql.ErrNoRows) {
+				return nil
+			}
 			if execErr != nil {
 				return execErr
 			}
-			if n, err := res.RowsAffected(); err != nil || n == 0 {
-				return err
+			if c.status != "stopped" {
+				if _, err := settleCloudNodeStopInTx(
+					ctx, tx, s.store.Dialect, c.id, accountID, "", c.name, gpuType, mode, cuPerHour,
+					c.created, "云端运行时已被谷歌回收", now,
+				); err != nil {
+					return err
+				}
 			}
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, c.id, "云端运行时已被谷歌回收", nowISO); err != nil {
 				return err

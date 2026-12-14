@@ -48,12 +48,15 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 	qs := u.Query()
 	user, pass := "", ""
 	if u.User != nil {
-		user = strings.TrimSpace(u.User.Username())
+		rawUser := u.User.Username()
+		user = strings.TrimSpace(rawUser)
 		if p, hasP := u.User.Password(); hasP {
 			pass = strings.TrimSpace(p)
-			if scheme == "anytls" || scheme == "trojan" {
-				user = u.User.Username() + ":" + p
+			if scheme == "anytls" || scheme == "trojan" || scheme == "hysteria2" || scheme == "hy2" {
+				user = rawUser + ":" + p
 			}
+		} else if scheme == "anytls" || scheme == "trojan" || scheme == "hysteria2" || scheme == "hy2" {
+			user = rawUser
 		}
 	}
 
@@ -130,10 +133,7 @@ func parseShareURI(rawLine string) (*NormalizedNode, string) {
 
 	case "hysteria2", "hy2":
 		password := user
-		if pass != "" {
-			password = user + ":" + pass
-		}
-		if password == "" {
+		if strings.TrimSpace(password) == "" {
 			return nil, skipUnsupported
 		}
 		cfg := NodeConfig{
@@ -349,14 +349,41 @@ func parseShadowsocksURI(rest string) (*NormalizedNode, string) {
 		Password: password,
 	}
 	if rawQuery != "" {
-		if qs, qErr := url.ParseQuery(rawQuery); qErr == nil {
-			if rawPlugin := firstQS(qs, "plugin"); rawPlugin != "" {
-				pName, pOpts, _ := strings.Cut(rawPlugin, ";")
-				cfg.Plugin, cfg.PluginOpts = SanitizeSSPlugin(pName, pOpts)
-			}
+		if rawPlugin := extractSSQueryParam(rawQuery, "plugin"); rawPlugin != "" {
+			pName, pOpts, _ := strings.Cut(rawPlugin, ";")
+			cfg.Plugin, cfg.PluginOpts = SanitizeSSPlugin(pName, pOpts)
 		}
 	}
 	return buildNormalizedNode(fragName, "shadowsocks", server, port, cfg)
+}
+
+// extractSSQueryParam 从 Shadowsocks 分享链接查询串中提取指定参数值，
+// 兼容未将分号编码为 %3B 的机场链接（避免 Go 1.17+ url.ParseQuery 遇裸分号整段报错丢弃 plugin）。
+func extractSSQueryParam(rawQuery, key string) string {
+	for _, seg := range strings.Split(rawQuery, "&") {
+		if seg == "" {
+			continue
+		}
+		kRaw, vRaw, ok := strings.Cut(seg, "=")
+		if !ok {
+			continue
+		}
+		k, err := url.QueryUnescape(kRaw)
+		if err != nil {
+			k = safePathUnescape(kRaw)
+		}
+		if !strings.EqualFold(strings.TrimSpace(k), key) {
+			continue
+		}
+		v, err := url.QueryUnescape(vRaw)
+		if err != nil {
+			v = safePathUnescape(vRaw)
+		}
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // preprocessHy2PortRangeURI 在标准 url.Parse 前安全提取 hy2://pass@host:20000-30000 主机位端口跳跃范围，

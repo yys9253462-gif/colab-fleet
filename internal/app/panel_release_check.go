@@ -41,7 +41,9 @@ type panelReleaseCache struct {
 
 type panelUpdateChecker struct {
 	mu            sync.Mutex
+	saveMu        sync.Mutex
 	installing    sync.Mutex
+	baseCtx       context.Context
 	current       string // 仅用于比较的正式版本号
 	officialBuild bool
 	client        *http.Client
@@ -52,6 +54,15 @@ type panelUpdateChecker struct {
 	lastAttempt   time.Time
 	lastError     error
 	inFlight      chan struct{}
+}
+
+func (c *panelUpdateChecker) setBaseContext(ctx context.Context) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.baseCtx = ctx
+	c.mu.Unlock()
 }
 
 func newPanelUpdateChecker(version, build, dir string) *panelUpdateChecker {
@@ -181,7 +192,9 @@ func (c *panelUpdateChecker) fetchReleases(ctx context.Context) ([]PanelReleaseI
 	}
 	var recent []githubPanelRelease
 	if err := c.fetch(ctx, panelReleasesAPI+"?per_page=20", &recent); err != nil {
-		return nil, err
+		// 次要历史发行列表拉取失败（如限流或体积超限）时降级保留已取得的 latest，绝不丢弃最新版本结果。
+		log.Printf("[星穹二代] 拉取历史发行说明列表失败（已保留最新正式版 %s）：%v", latest.Tag, err)
+		return result, nil
 	}
 	seen := map[string]bool{latest.Tag: true}
 	for _, r := range recent {
@@ -196,7 +209,10 @@ func (c *panelUpdateChecker) fetchReleases(ctx context.Context) ([]PanelReleaseI
 	return result[:min(10, len(result))], nil
 }
 
-// 仅在完整取得发行信息后替换缓存。
+const panelReleaseFetchTimeout = 15 * time.Second
+
+// 仅在完整取得发行信息后替换缓存；单飞拉取脱离首个请求上下文（改用内部有界超时上下文），
+// 避免首个客户端提前断连连带击穿并发确认请求并污染全局冷却期。
 func (c *panelUpdateChecker) check(ctx context.Context, minAge time.Duration) error {
 	c.mu.Lock()
 	if done := c.inFlight; done != nil {
@@ -216,29 +232,77 @@ func (c *panelUpdateChecker) check(ctx context.Context, minAge time.Duration) er
 		c.mu.Unlock()
 		return err
 	}
-	c.inFlight = make(chan struct{})
+	done := make(chan struct{})
+	c.inFlight = done
+	base := c.baseCtx
+	if base == nil {
+		base = context.Background()
+	}
 	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		close(c.inFlight)
-		c.inFlight = nil
-		c.mu.Unlock()
+
+	go func() {
+		var (
+			releases []PanelReleaseInfo
+			fetchErr error
+		)
+		defer func() {
+			if rec := recover(); rec != nil {
+				fetchErr = errors.New("检查更新时发生未预期异常，请稍后重试")
+				log.Printf("[星穹二代] 检查 GitHub 发行版本触发未捕获异常：%q", sanitizePanicValue(rec))
+			}
+			var (
+				toSave   *panelReleaseCache
+				savePath string
+			)
+			c.mu.Lock()
+			if base.Err() == nil {
+				c.lastError = fetchErr
+				c.lastAttempt = time.Now()
+				if fetchErr == nil {
+					c.cache = panelReleaseCache{CheckedAt: c.lastAttempt.UTC(), Releases: releases}
+					if c.cachePath != "" {
+						copied := panelReleaseCache{
+							CheckedAt: c.cache.CheckedAt,
+							Releases:  append([]PanelReleaseInfo(nil), c.cache.Releases...),
+						}
+						toSave = &copied
+						savePath = c.cachePath
+					}
+				}
+			}
+			c.mu.Unlock()
+
+			// 磁盘持久化移出 c.mu 临界区，避免慢盘 I/O 阻塞并发 GET /api/system/updates 查询。
+			if toSave != nil && savePath != "" {
+				c.saveMu.Lock()
+				if saveErr := saveReleaseCache(savePath, *toSave); saveErr != nil {
+					log.Printf("保存 GitHub 发行信息缓存失败：%v", saveErr)
+				}
+				c.saveMu.Unlock()
+			}
+
+			c.mu.Lock()
+			if c.inFlight == done {
+				c.inFlight = nil
+			}
+			close(done)
+			c.mu.Unlock()
+		}()
+
+		fetchCtx, cancel := context.WithTimeout(base, panelReleaseFetchTimeout)
+		defer cancel()
+		releases, fetchErr = c.fetchReleases(fetchCtx)
 	}()
-	releases, err := c.fetchReleases(ctx)
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lastError = err
-	c.lastAttempt = time.Now()
-	if err != nil {
-		return err
-	}
-	c.cache = panelReleaseCache{CheckedAt: c.lastAttempt.UTC(), Releases: releases}
-	if c.cachePath != "" {
-		if saveErr := saveReleaseCache(c.cachePath, c.cache); saveErr != nil {
-			log.Printf("保存 GitHub 发行信息缓存失败：%v", saveErr)
-		}
-	}
-	return nil
+	err := c.lastError
+	c.mu.Unlock()
+	return err
 }
 
 func saveReleaseCache(path string, cache panelReleaseCache) error {
@@ -248,6 +312,9 @@ func saveReleaseCache(path string, cache panelReleaseCache) error {
 	}
 	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(cache)
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}

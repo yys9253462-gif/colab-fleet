@@ -27,7 +27,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatShortTime, maskSensitive } from "@/shared/utils/format";
+import { formatShortTime, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import ProxyNodesTable, { type ProxyStatusFilter } from "./ProxyNodesTable.vue";
 import ProxySubscriptionModal from "./ProxySubscriptionModal.vue";
 
@@ -95,6 +95,17 @@ function refreshOverview() {
   return queryClient.invalidateQueries({ queryKey: ["proxies-overview"] });
 }
 
+function maskProxyText(text: string | null | undefined, extra?: Array<{ value?: string | null; kind?: "alias" | "sensitive" }>): string {
+  const targets = [
+    ...(extra ?? []),
+    ...subscriptions.value.flatMap((s) => [
+      { value: s.name, kind: "alias" as const },
+      { value: s.url_masked, kind: "sensitive" as const }
+    ])
+  ];
+  return maskPrivacyText(text, ui.privacyMask, targets);
+}
+
 const syncSubMutation = useMutation({
   mutationFn: (id: string) => {
     syncingSubIds.value.add(id);
@@ -106,7 +117,12 @@ const syncSubMutation = useMutation({
     const label = sub.name ? maskAccountAlias(sub.name, ui.privacyMask) : "";
     ui.notify("success", `订阅「${label}」已同步`, `共 ${sub.node_count} 个节点`);
   },
-  onError: (err) => ui.notify("error", "同步订阅失败", err instanceof Error ? err.message : ""),
+  onError: (err) =>
+    ui.notify(
+      "error",
+      "同步订阅失败",
+      ui.privacyMask ? "同步失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
+    ),
   onSettled: (_sub, _error, id) => {
     syncingSubIds.value.delete(id);
     void refreshOverview();
@@ -114,16 +130,27 @@ const syncSubMutation = useMutation({
 });
 
 const deleteSubMutation = useMutation({
-  mutationFn: (id: string) =>
-    apiFetch<SimpleDeleteOutputBody>(`/api/proxies/subscriptions/${encodeURIComponent(id)}`, {
+  mutationFn: (sub: SubscriptionOut) =>
+    apiFetch<SimpleDeleteOutputBody>(`/api/proxies/subscriptions/${encodeURIComponent(sub.id)}`, {
       method: "DELETE"
     }),
-  onSuccess: (res) => {
+  onSuccess: (res, sub) => {
     pendingDeleteSub.value = null;
-    ui.notify("success", res.message || "已删除订阅源及关联节点");
+    if (activeSubFilterId.value === sub.id) {
+      activeSubFilterId.value = "ALL";
+    }
+    ui.notify(
+      "success",
+      maskProxyText(res.message, [{ value: sub.name, kind: "alias" }]) || "已删除订阅源及关联节点"
+    );
     refreshOverview();
   },
-  onError: (err) => ui.notify("error", "删除订阅失败", err instanceof Error ? err.message : "")
+  onError: (err, sub) =>
+    ui.notify(
+      "error",
+      "删除订阅失败",
+      ui.privacyMask ? "删除失败，隐私模式下已隐藏报错明细" : maskProxyText(err instanceof Error ? err.message : "", [{ value: sub.name, kind: "alias" }])
+    )
 });
 
 const testMutation = useMutation({
@@ -137,12 +164,17 @@ const testMutation = useMutation({
   onSuccess: (res) => {
     ui.notify(
       res.healthy > 0 ? "success" : "info",
-      res.message || `并发测活完成：通过 ${res.healthy}/${res.tested}`,
+      maskProxyText(res.message) || `并发测活完成：通过 ${res.healthy}/${res.tested}`,
       res.failed > 0 ? `失败 ${res.failed} 个，可在下方明细查看诊断` : undefined
     );
     refreshOverview();
   },
-  onError: (err) => ui.notify("error", "批量测活失败", err instanceof Error ? err.message : ""),
+  onError: (err) =>
+    ui.notify(
+      "error",
+      "批量测活失败",
+      ui.privacyMask ? "批量测活失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
+    ),
   onSettled: () => {
     testingScope.value = null;
   }
@@ -162,12 +194,17 @@ const toggleRegionMutation = useMutation({
   onSuccess: (res) => {
     ui.notify(
       "success",
-      res.message || `地区 ${res.region_code} 已${res.enabled ? "批量启用" : "批量停用"}`,
+      maskProxyText(res.message) || `地区 ${res.region_code} 已${res.enabled ? "批量启用" : "批量停用"}`,
       `共更新 ${res.updated_count} 个节点`
     );
     refreshOverview();
   },
-  onError: (err) => ui.notify("error", "按地区批量切换失败", err instanceof Error ? err.message : ""),
+  onError: (err) =>
+    ui.notify(
+      "error",
+      "按地区批量切换失败",
+      ui.privacyMask ? "切换失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
+    ),
   onSettled: () => {
     togglingRegionCode.value = null;
   }
@@ -204,14 +241,22 @@ function toggleNode(node: ProxyNodeOut): void {
 }
 
 const deleteNodeMutation = useMutation({
-  mutationFn: (id: string) =>
-    apiFetch<SimpleDeleteOutputBody>(`/api/proxies/nodes/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  onSuccess: (res) => {
+  mutationFn: (node: ProxyNodeOut) =>
+    apiFetch<SimpleDeleteOutputBody>(`/api/proxies/nodes/${encodeURIComponent(node.id)}`, { method: "DELETE" }),
+  onSuccess: (res, node) => {
     pendingDeleteNode.value = null;
-    ui.notify("success", res.message || "代理节点已删除");
+    ui.notify(
+      "success",
+      maskProxyText(res.message, [{ value: node.name, kind: "alias" }]) || "代理节点已删除"
+    );
     refreshOverview();
   },
-  onError: (err) => ui.notify("error", "删除节点失败", err instanceof Error ? err.message : "")
+  onError: (err) =>
+    ui.notify(
+      "error",
+      "删除节点失败",
+      ui.privacyMask ? "删除失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
+    )
 });
 
 // 确认框内只保留选择范围，当前测活状态由服务端在写事务中复核。
@@ -235,7 +280,11 @@ function useFailedBatch(action: "disable" | "delete") {
       return refreshOverview();
     },
     onError: (err) => {
-      ui.notify("error", `批量${verb}异常节点失败`, err instanceof Error ? err.message : "");
+      ui.notify(
+        "error",
+        `批量${verb}异常节点失败`,
+        ui.privacyMask ? "操作失败，隐私模式下已隐藏报错明细" : (err instanceof Error ? err.message : "")
+      );
     }
   });
 }
@@ -247,6 +296,12 @@ const overview = computed(() => overviewQuery.data.value);
 const subscriptions = computed(() => overview.value?.subscriptions ?? []);
 const regions = computed(() => overview.value?.regions ?? []);
 const allNodes = computed(() => overview.value?.nodes ?? []);
+
+watch(subscriptions, (list) => {
+  if (activeSubFilterId.value !== "ALL" && !list.some((s) => s.id === activeSubFilterId.value)) {
+    activeSubFilterId.value = "ALL";
+  }
+});
 const isTotallyEmpty = computed(
   () => Boolean(overview.value) && subscriptions.value.length === 0 && allNodes.value.length === 0
 );
@@ -470,7 +525,7 @@ function runTestNode(node: ProxyNodeOut): void {
       confirm-label="确认删除"
       :loading="deleteSubMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteSub = null; }"
-      @confirm="pendingDeleteSub && deleteSubMutation.mutate(pendingDeleteSub.id)"
+      @confirm="pendingDeleteSub && deleteSubMutation.mutate(pendingDeleteSub)"
     />
     <ConfirmActionModal
       :open="pendingDeleteNode !== null"
@@ -479,7 +534,7 @@ function runTestNode(node: ProxyNodeOut): void {
       confirm-label="确认删除"
       :loading="deleteNodeMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteNode = null; }"
-      @confirm="pendingDeleteNode && deleteNodeMutation.mutate(pendingDeleteNode.id)"
+      @confirm="pendingDeleteNode && deleteNodeMutation.mutate(pendingDeleteNode)"
     />
     <ConfirmActionModal
       :open="pendingBatchDeleteNodes.length > 0"

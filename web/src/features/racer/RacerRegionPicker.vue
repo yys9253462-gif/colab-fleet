@@ -71,16 +71,19 @@ function latencyDotClass(r: RegionItem): string {
       <template v-else>
         <div class="region-options">
           <button v-for="r in props.regions" :key="r.region_code" type="button"
-            class="picker-option region-choice" :aria-pressed="props.regionCodes.includes(r.region_code)"
+            class="picker-option region-choice"
+            :disabled="r.enabled_nodes <= 0"
+            :title="r.enabled_nodes <= 0 ? '该地区当前无已启用代理节点' : undefined"
+            :aria-pressed="r.enabled_nodes > 0 && props.regionCodes.includes(r.region_code)"
             @click="emit('toggle-region', r.region_code)">
             <RegionFlag :code="r.region_code" size="sm" class="region-flag" />
             <span class="region-label">{{ r.region_label }}</span>
             <span class="region-latency num-tabular">
               <i aria-hidden="true" :class="latencyDotClass(r)" />
-              {{ r.healthy_nodes > 0 ? formatLatencyMs(r.best_latency_ms) : `${r.enabled_nodes}点` }}
+              {{ r.enabled_nodes <= 0 ? "已停用" : r.healthy_nodes > 0 ? formatLatencyMs(r.best_latency_ms) : `${r.enabled_nodes}点` }}
             </span>
             <span aria-hidden="true" class="picker-mark">
-              <Check v-if="props.regionCodes.includes(r.region_code)" />
+              <Check v-if="r.enabled_nodes > 0 && props.regionCodes.includes(r.region_code)" />
             </span>
           </button>
         </div>

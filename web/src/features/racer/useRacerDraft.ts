@@ -21,6 +21,9 @@ interface RacerRegionPrefs {
   autoKeepAlive?: boolean;
 }
 
+// 浏览器禁用存储时的进程内回退缓存，确保切页返回不丢失地区偏好；真实存储可用时始终以真实存储为准。
+let fallbackRegionPrefs: RacerRegionPrefs | null = null;
+
 function normalizeRegionCodes(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
@@ -45,20 +48,21 @@ export function pruneUnavailableRegions(selected: readonly string[], availableCo
 function readRegionPrefs(): RacerRegionPrefs | null {
   try {
     const raw = localStorage.getItem(REGION_PREFS_KEY);
-    if (!raw) return null;
+    if (!raw) return fallbackRegionPrefs;
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object") return null;
+    if (!parsed || typeof parsed !== "object") return fallbackRegionPrefs;
     return parsed as RacerRegionPrefs;
   } catch {
-    return null;
+    return fallbackRegionPrefs;
   }
 }
 
 function saveRegionPrefs(prefs: RacerRegionPrefs): void {
   try {
     localStorage.setItem(REGION_PREFS_KEY, JSON.stringify(prefs));
+    fallbackRegionPrefs = null;
   } catch {
-    // 无痕或存储受限时忽略持久化失败
+    fallbackRegionPrefs = { ...prefs, regionCodes: prefs.regionCodes ? [...prefs.regionCodes] : undefined };
   }
 }
 
@@ -93,7 +97,9 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
   const route = useRoute();
   const draftStore = useDraftStore();
   const initialPrefs = readRegionPrefs();
+  const initialRegionCodes = normalizeRegionCodes(initialPrefs?.regionCodes);
   const hasSavedRegionCodes = Array.isArray(initialPrefs?.regionCodes);
+  const hadSavedNonEmptyRegions = ref(initialRegionCodes.length > 0);
 
   const draftSourceBanner = ref("");
   const singleAccount = ref("");
@@ -109,7 +115,7 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
     // null 表示全池。手动取消最后一个账号后，保留空名单直到用户明确恢复全池。
     accountIds: null as string[] | null,
     multiRegionEnabled: initialPrefs?.multiRegionEnabled ?? true,
-    regionCodes: normalizeRegionCodes(initialPrefs?.regionCodes),
+    regionCodes: initialRegionCodes,
     includeDirectRegion: initialPrefs?.includeDirectRegion ?? true,
     regionProbeConcurrency:
       typeof initialPrefs?.regionProbeConcurrency === "number" &&
@@ -229,5 +235,5 @@ export function useRacerDraft(singleMode: Readonly<Ref<boolean>>) {
     return "";
   });
 
-  return { form, singleAccount, singleGpu, draftSourceBanner, autoSelectedRegionsDone, minVramGB, numericInputError };
+  return { form, singleAccount, singleGpu, draftSourceBanner, autoSelectedRegionsDone, hadSavedNonEmptyRegions, minVramGB, numericInputError };
 }

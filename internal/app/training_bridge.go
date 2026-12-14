@@ -117,8 +117,11 @@ func (b *colabRuntimeBridge) startDriveCLI(ctx context.Context, nodeID string) (
 	return cli.StartDriveMountContext(ctx, session, "/content/drive")
 }
 
-// CloseDriveMounts 在停服关库前停止接收授权并等待本实例启动的 CLI 退出。
-func (b *colabRuntimeBridge) CloseDriveMounts() {
+// CancelDriveMounts 在停机排水初段非阻塞取消进行中的云盘挂载授权子进程，避免阻塞 MarkShuttingDown。
+func (b *colabRuntimeBridge) CancelDriveMounts() {
+	if b == nil {
+		return
+	}
 	d := &b.driveMounts
 	d.mu.Lock()
 	d.closed = true
@@ -132,7 +135,12 @@ func (b *colabRuntimeBridge) CloseDriveMounts() {
 	}
 	clear(d.m)
 	d.mu.Unlock()
-	d.jobs.Wait()
+}
+
+// CloseDriveMounts 在停服关库前停止接收授权并等待本实例启动的 CLI 退出。
+func (b *colabRuntimeBridge) CloseDriveMounts() {
+	b.CancelDriveMounts()
+	b.driveMounts.jobs.Wait()
 }
 
 func (b *colabRuntimeBridge) releaseDriveMount(nodeID string, attempt *driveMountAttempt) {
@@ -204,7 +212,7 @@ func (b *colabRuntimeBridge) PushVoiceLora(ctx context.Context, nodeID, voiceID,
 		if err != nil {
 			return err
 		}
-		err = b.UploadToNode(ctx, nodeID, "/tmp/nexus_voice_loras/"+voiceID+"/"+name, f)
+		err = b.UploadToNode(ctx, nodeID, remoteVoiceLoraDirPrefix+"/"+voiceID+"/"+name, f)
 		_ = f.Close()
 		if err != nil {
 			return err

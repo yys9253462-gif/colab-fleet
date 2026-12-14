@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -24,18 +25,34 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 	if !req.IncludeNodeCapacity {
 		return resp, nil
 	}
+	req.RecipeID = strings.TrimSpace(req.RecipeID)
+	req.ReconfigureDeploymentID = strings.TrimSpace(req.ReconfigureDeploymentID)
 	mode := s.currentMode(ctx)
 	if req.ReconfigureDeploymentID != "" {
-		var recipeID string
-		err := s.store.Reader().QueryRowContext(ctx, "SELECT recipe_id FROM recipe_deployments WHERE id = ? AND mode = ?", req.ReconfigureDeploymentID, mode).Scan(&recipeID)
+		var recipeID, depNodeID, depStatus string
+		err := s.store.Reader().QueryRowContext(ctx, "SELECT recipe_id, node_id, status FROM recipe_deployments WHERE id = ? AND mode = ?", req.ReconfigureDeploymentID, mode).Scan(&recipeID, &depNodeID, &depStatus)
 		if errors.Is(err, sql.ErrNoRows) {
 			return VRAMMatrixResponse{}, ErrNotFound
 		}
 		if err != nil {
 			return VRAMMatrixResponse{}, err
 		}
-		if req.RecipeID != recipeID {
+		if !core.IsActiveDeploymentStatus(depStatus) {
+			return VRAMMatrixResponse{}, fmt.Errorf("%w: 重配目标部署当前为 %s 状态，已结束无法原地重配", ErrConflict, depStatus)
+		}
+		if req.RecipeID != "" && req.RecipeID != recipeID {
 			return VRAMMatrixResponse{}, fmt.Errorf("%w: 重配部署与所选配方不匹配", ErrBadRequest)
+		}
+		var nodeStatus string
+		nErr := s.store.Reader().QueryRowContext(ctx, "SELECT status FROM pool_nodes WHERE id = ? AND mode = ?", depNodeID, mode).Scan(&nodeStatus)
+		if errors.Is(nErr, sql.ErrNoRows) {
+			return VRAMMatrixResponse{}, fmt.Errorf("%w: 原目标算力节点 %s 已不存在", ErrNotFound, depNodeID)
+		}
+		if nErr != nil {
+			return VRAMMatrixResponse{}, nErr
+		}
+		if nodeStatus != "running" && nodeStatus != "warm" {
+			return VRAMMatrixResponse{}, fmt.Errorf("%w: 原目标算力节点 %s 当前为 %s 状态，已离线无法原地重配", ErrConflict, depNodeID, nodeStatus)
 		}
 	}
 	nodes, err := s.capacityNodes(ctx, mode, "", req.ReconfigureDeploymentID)
@@ -53,7 +70,7 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 
 // capacityNodes 在同一份读快照上核算部署预留和节点遥测，供选卡、原地重配与网页预检共用。
 func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID string) ([]candidateNode, error) {
-	query := `SELECT n.id, n.name, n.gpu_type, n.vram_total_gb, COALESCE(n.vram_used_gb,0),
+	query := `SELECT n.id, n.name, n.gpu_type, COALESCE(n.source_type, 'colab'), n.vram_total_gb, COALESCE(n.vram_used_gb,0),
 	n.disk_total_gb, n.status, n.mode, n.created_at,
 	COALESCE(d.id,''), COALESCE(d.params_json,'{}'), COALESCE(r.id,''), COALESCE(r.category,''),
 	COALESCE(r.builtin,0), COALESCE(r.estimated_vram_gb,0), COALESCE(r.model_repo,''),
@@ -81,7 +98,7 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 		var n candidateNode
 		var rec RecipeOut
 		var depID, paramsJSON, workflowJSON, defaultsJSON string
-		if err := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB,
+		if err := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.SourceType, &n.VRAMTotalGB, &n.VRAMUsedGB,
 			&n.DiskTotalGB, &n.Status, &n.Mode, &n.CreatedAt, &depID, &paramsJSON, &rec.ID, &rec.Category,
 			&rec.Builtin, &rec.EstimatedVRAMGB, &rec.ModelRepo, &rec.ParamsB, &rec.DefaultQuant, &workflowJSON, &defaultsJSON); err != nil {
 			return nil, err
@@ -101,6 +118,9 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 				json.Unmarshal([]byte(defaultsJSON), &rec.ExtractedParams) == nil {
 				gb := EstimateDynamicVRAMGB(rec, params)
 				isVLLM := ResolveAdapter(rec).EngineKind() == string(catalog.EngineVLLM)
+				if isVLLM {
+					acc.anyVLLM = true
+				}
 				acc.knownTotal += gb
 				if depID == excludeID {
 					acc.excludedFound = true
@@ -142,14 +162,16 @@ type nodeCapAccum struct {
 	excludedUnknown     bool
 	remainingHasVLLM    bool
 	remainingHasUnknown bool
+	anyVLLM             bool
 	anyUnknown          bool
 }
 
 // finalizeNodeCapacity 汇总节点在共存、原地重配与全量替换三种场景下的不可回收显存占用：
 //  1. 节点无活跃本站部署时，遥测显存均视为外部未归属占用，共存与替换模式一律保留；
-//  2. 替换模式（清理该节点全部活跃部署）或原地重配该节点唯一活跃部署时，整卡由本站推理引擎占用的遥测显存
-//     （含高吞吐引擎默认 90% 键值缓存预留池、多模态运行时显存缓存及缺失配方的历史旧部署）均可完整回收；
-//  3. 多模型共存或同卡保留其他部署时，严格依据剩余实测与动态预估显存把关，防止超配爆显存。
+//  2. 自有 SSH 主机上若所有活跃本站部署均为已知非 vLLM 引擎，实测显存超出本站理论总占用的部分视为非本站外部程序占用，
+//     在替换部署或唯一部署原地重配时严格保留，严禁直接归零导致真机爆显存；
+//  3. Colab 专享卡（或含 vLLM 默认 90% 预留缓存池/未知历史部署）在全量替换或唯一部署原地重配时完整回收本站显存；
+//  4. 多模型共存或同卡保留其他部署时，严格依据剩余实测与动态预估显存把关，防止超配爆显存。
 func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
 	measured := maxFloat(0, node.VRAMUsedGB)
 	if acc.totalActiveDeps == 0 {
@@ -157,12 +179,17 @@ func finalizeNodeCapacity(node *candidateNode, acc nodeCapAccum) {
 		node.ReplaceOccupiedVRAMGB = measured
 		return
 	}
-	// 全量替换会清理节点上全部活跃本站部署（含缺失配方的旧部署），整卡本站引擎占用均可回收。
-	node.ReplaceOccupiedVRAMGB = 0
+	isSSH := strings.EqualFold(strings.TrimSpace(node.SourceType), "ssh")
+	externalReserve := 0.0
+	if isSSH && !acc.anyVLLM && !acc.anyUnknown {
+		externalReserve = roundTo(maxFloat(0, measured-acc.knownTotal), 2)
+	}
+	// 全量替换会清理节点上全部活跃本站部署；自有主机保留非本站外部程序显存占用。
+	node.ReplaceOccupiedVRAMGB = externalReserve
 
-	// 原地重配该节点上唯一的活跃部署，同样会释放整卡本站引擎占用（避免把 90% 预留缓存池误算作外部占用）。
+	// 原地重配该节点上唯一的活跃部署：自有主机保留非本站外部显存占用，Colab 云卡或 vLLM 整卡缓存池可完整回收。
 	if acc.excludedFound && node.ActiveDepCount == 0 {
-		node.OccupiedVRAMGB = 0
+		node.OccupiedVRAMGB = externalReserve
 		return
 	}
 

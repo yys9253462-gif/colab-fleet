@@ -28,9 +28,10 @@ func (a *Application) apiGzipMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if !requestAcceptsGzip(r.Header.Get("Accept-Encoding")) {
-			// 未携带压缩协商头时也显式声明 Vary，避免反代按非压缩副本误复用缓存分桶。
-			addVaryAcceptEncoding(w.Header())
-			next.ServeHTTP(w, r)
+			// 未携带压缩协商头时仅对白名单内容类型与 304 对称补齐 Vary: Accept-Encoding，
+			// 避免二进制下载等非压缩白名单响应两端策略不对称，同时防止反代按非压缩副本误复用缓存分桶。
+			vw := &apiVaryResponseWriter{ResponseWriter: w}
+			next.ServeHTTP(vw, r)
 			return
 		}
 		gw := &apiGzipResponseWriter{
@@ -43,7 +44,7 @@ func (a *Application) apiGzipMiddleware(next http.Handler) http.Handler {
 				gw.finish()
 				return
 			}
-			// 下游发生未捕获异常时严禁刷出半截缓冲或默认 200 状态码，仅回收压缩器，交由外层异常恢复中间件返回 500。
+			// 下游发生未捕获异常时严禁刷出半截缓冲或默认 200 状态码，仅回收压缩器，交由外层异常恢复中间件返回 500 或中止连接。
 			gw.abort()
 		}()
 		next.ServeHTTP(gw, r)
@@ -126,6 +127,44 @@ func isAPIWhiteListedContentType(ct string) bool {
 	}
 }
 
+type apiVaryResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *apiVaryResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *apiVaryResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	if code == http.StatusNotModified {
+		addVaryAcceptEncoding(w.Header())
+	} else if w.Header().Get("Content-Encoding") == "" && isAPIWhiteListedContentType(w.Header().Get("Content-Type")) {
+		addVaryAcceptEncoding(w.Header())
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *apiVaryResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" && len(p) > 0 {
+			w.Header().Set("Content-Type", http.DetectContentType(p))
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *apiVaryResponseWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
 type apiGzipResponseWriter struct {
 	http.ResponseWriter
 	statusCode  int
@@ -146,8 +185,11 @@ func (w *apiGzipResponseWriter) WriteHeader(code int) {
 	}
 	w.statusCode = code
 	w.wroteHeader = true
-	// 无响应体状态码（1xx / 204 / 304）直接透传不缓冲。
+	// 无响应体状态码（1xx / 204 / 304）直接透传不缓冲；304 遵循 RFC 9110 §15.4.5 补齐 Vary: Accept-Encoding。
 	if (code >= 100 && code < 200) || code == http.StatusNoContent || code == http.StatusNotModified {
+		if code == http.StatusNotModified {
+			addVaryAcceptEncoding(w.Header())
+		}
 		w.decided = true
 		w.useGzip = false
 		w.ResponseWriter.WriteHeader(code)

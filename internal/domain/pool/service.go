@@ -35,6 +35,7 @@ type Service struct {
 
 	onNodeInvalidated       func(nodeID string)
 	onNodeDeleted           func(ctx context.Context, node NodeOut)
+	onSSHHostChanged        func(ctx context.Context, oldNode NodeOut)
 	hasActiveTraining       func(ctx context.Context, nodeID string) (bool, error)
 	sshReachabilityProbe    func(ctx context.Context, opts colab.SSHDirectOptions) error
 	allowLoopbackSSHForTest bool
@@ -83,6 +84,11 @@ func (s *Service) SetOnNodeDeleted(fn func(ctx context.Context, node NodeOut)) {
 	s.onNodeDeleted = fn
 }
 
+// SetOnSSHHostChanged 注入自有安全外壳节点修改主机地址或端口后的旧地址清理回调（如清理孤立主机指纹）。
+func (s *Service) SetOnSSHHostChanged(fn func(ctx context.Context, oldNode NodeOut)) {
+	s.onSSHHostChanged = fn
+}
+
 // SetHasActiveTraining 注入节点活跃训练检测回调（例如 training.Service.HasActiveTrainingOnNode），用于防止误停、误删或误认领正在训练的显卡节点。
 func (s *Service) SetHasActiveTraining(fn func(ctx context.Context, nodeID string) (bool, error)) {
 	s.hasActiveTraining = fn
@@ -101,7 +107,7 @@ func (s *Service) invalidateNodeTunnel(nodeID string) {
 	if cleanID == "" {
 		return
 	}
-	s.InvalidateRemoteNode(cleanID)
+	s.InvalidateRemoteNodeLocal(cleanID)
 	if s.onNodeInvalidated != nil {
 		s.onNodeInvalidated(cleanID)
 	}
@@ -110,6 +116,12 @@ func (s *Service) invalidateNodeTunnel(nodeID string) {
 func (s *Service) notifyNodeDeleted(ctx context.Context, node NodeOut) {
 	if s != nil && s.onNodeDeleted != nil && strings.TrimSpace(node.ID) != "" {
 		s.onNodeDeleted(ctx, node)
+	}
+}
+
+func (s *Service) notifySSHHostChanged(ctx context.Context, oldNode NodeOut) {
+	if s != nil && s.onSSHHostChanged != nil && strings.TrimSpace(oldNode.ID) != "" {
+		s.onSSHHostChanged(ctx, oldNode)
 	}
 }
 
@@ -164,7 +176,7 @@ const nodeSelectColumns = `
 	       n.colab_endpoint, n.cli_session_name,
 	       n.keep_alive_enabled, n.keep_alive_interval_seconds, n.keep_alive_count,
 	       n.last_keep_alive_at, n.last_keep_alive_error, n.allocated_region,
-	       n.mode, n.verified_stopped, n.last_heartbeat_at, n.created_at, n.updated_at, n.runtime_started_at,
+	       n.mode, n.verified_stopped, n.last_heartbeat_at, n.created_at, n.updated_at, n.runtime_started_at, n.stopped_at,
 	       (COALESCE(a.status,'')='active'), (a.id IS NOT NULL)
 	FROM pool_nodes n
 	LEFT JOIN accounts a ON a.id = n.account_id
@@ -211,7 +223,12 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 		if depOverlay[node.ID].depCount == 0 {
 			s.observeRemoteNode(&node, true)
 		}
-		stats.TotalNodes++
+		// 72 小时对账留痕的已确认停机云卡单独计入 RetainedStoppedNodes，不污染有效纳管总数 TotalNodes。
+		if node.SourceType == "colab" && node.Status == "stopped" && node.VerifiedStopped {
+			stats.RetainedStoppedNodes++
+		} else {
+			stats.TotalNodes++
+		}
 		if node.SourceType == "ssh" {
 			stats.SSHNodes++
 		}
@@ -343,7 +360,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 		n                                                           NodeOut
 		accountID, lockHolder, lockedAt, endpointURL                sql.NullString
 		sshHost, sshUser, sshAuthType, sshCredEnc, colabEp, cliSess sql.NullString
-		lastKeepAliveAt, lastKeepAliveErr, allocRegion              sql.NullString
+		lastKeepAliveAt, lastKeepAliveErr, allocRegion, stoppedAt   sql.NullString
 		keepAliveInt, verifiedInt                                   int
 		accountExists                                               bool
 	)
@@ -356,14 +373,17 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 		&colabEp, &cliSess,
 		&keepAliveInt, &n.KeepAliveIntervalSeconds, &n.KeepAliveCount,
 		&lastKeepAliveAt, &lastKeepAliveErr, &allocRegion,
-		&n.Mode, &verifiedInt, &n.LastHeartbeatAt, &n.CreatedAt, &n.UpdatedAt, &n.RuntimeStartedAt,
+		&n.Mode, &verifiedInt, &n.LastHeartbeatAt, &n.CreatedAt, &n.UpdatedAt, &n.RuntimeStartedAt, &stoppedAt,
 		&n.remoteEligible, &accountExists,
 	)
 	if err != nil {
 		return NodeOut{}, err
 	}
 	n.AccountID = nullStrPtr(accountID)
-	n.AccountMissing = n.SourceType == "colab" && (!accountExists || strings.TrimSpace(accountID.String) == "")
+	n.VerifiedStopped = verifiedInt == 1
+	isRetainedStoppedCloud := n.SourceType == "colab" && n.Status == "stopped" && n.VerifiedStopped
+	// 72 小时对账留痕的已确认停机云卡在删号后属正常留痕，不得误标为高危无主幽灵卡（E-05）。
+	n.AccountMissing = n.SourceType == "colab" && !isRetainedStoppedCloud && (!accountExists || strings.TrimSpace(accountID.String) == "")
 	n.LockHolder = nullStrPtr(lockHolder)
 	n.LockedAt = nullStrPtr(lockedAt)
 	n.EndpointURL = nullStrPtr(endpointURL)
@@ -377,8 +397,9 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 	n.LastKeepAliveAt = nullStrPtr(lastKeepAliveAt)
 	n.LastKeepAliveError = nullStrPtr(lastKeepAliveErr)
 	n.AllocatedRegion = nullStrPtr(allocRegion)
-	n.VerifiedStopped = verifiedInt == 1
-	n.CanClearStoppedGPU = n.SourceType == "colab" && n.Status == "stopped" && n.VerifiedStopped && knownGPU(n.GPUType)
+	n.StoppedAt = nullStrPtr(stoppedAt)
+	// 所有已确认停止的云端实例（含 CPU/TPU/新型号显卡）均允许清理，不再按 knownGPU 硬过滤（POOL-09）。
+	n.CanClearStoppedGPU = isRetainedStoppedCloud
 	n.VRAMPercent = CalcVRAMPercent(n.VRAMUsedGB, n.VRAMTotalGB)
 	return n, nil
 }
@@ -436,6 +457,7 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 	endpoint := fmt.Sprintf("ssh://%s@%s:%d", user, host, port)
 
 	initialStatus := "running"
+	initialStoppedAt := ""
 	var initialProbeErr sql.NullString
 	if activeMode == string(core.ModeLive) && s.sshReachabilityProbe != nil {
 		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -451,6 +473,7 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 		cancel()
 		if probeErr != nil {
 			initialStatus = "stopped"
+			initialStoppedAt = nowISO
 			safeErr := SanitizeLogError(probeErr.Error(), 200)
 			if safeErr == "" {
 				safeErr = "首次连通探活失败，已暂标为已停用，排查网络后可一键重新启用"
@@ -471,13 +494,13 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 			`INSERT INTO pool_nodes (
 				id, name, note, source_type, account_id, gpu_type,
 				vram_total_gb, vram_used_gb, disk_total_gb, disk_used_gb,
-				gpu_util_percent, cu_per_hour, status, endpoint_url,
+				gpu_util_percent, cu_per_hour, status, stopped_at, endpoint_url,
 				ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_credential_encrypted,
 				mode, verified_stopped, last_keep_alive_error, last_heartbeat_at, created_at, updated_at
-			) VALUES (?, ?, ?, 'ssh', NULL, ?, ?, 0.0, ?, 0.0, 0.0, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, 'ssh', NULL, ?, ?, 0.0, ?, 0.0, 0.0, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
 			nodeID, name, strings.TrimSpace(req.Note), gpu,
 			RoundFloat(req.VRAMTotalGB, 2), RoundFloat(diskGB, 2),
-			initialStatus, endpoint, host, port, user, authType, encCred,
+			initialStatus, initialStoppedAt, endpoint, host, port, user, authType, encCred,
 			activeMode, initialProbeErr, nowISO, nowISO, nowISO,
 		)
 		if execErr != nil {
@@ -494,15 +517,72 @@ func (s *Service) CreateSSHNode(ctx context.Context, req CreateSSHNodeRequest, a
 	return s.GetNode(ctx, nodeID)
 }
 
-// ClaimNodeLock 仅当节点当前未被加锁且无活跃训练任务时原子写入独占锁持有者，返回是否认领成功。
+// claimTrainingGuardTokenPrefix 标识由 ClaimNodeLock 登记的短时认领保护令牌前缀：
+// 对 training.reserveNode（查全表 COUNT）同样生效以阻断并发开训，但 ClaimNodeLock 自身写事务仅被非认领型维护保护（停机/删卡/重置）阻断，
+// 避免多智能体并发认领同一空闲卡时互相误判为外部维护而双双落败。
+const claimTrainingGuardTokenPrefix = "claim:"
+
+// guardClaimTrainingReservation 在 ClaimNodeLock 回调检查期间向 training_node_guards 写入带 claim: 前缀的保护记录，
+// 语义与 db.Store.GuardTrainingReservation 等价，完成后独立释放。
+func (s *Service) guardClaimTrainingReservation(ctx context.Context, nodeID string) (context.Context, func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	token := claimTrainingGuardTokenPrefix + uuid.NewString()
+	err := db.RunWithRetry(ctx, 3, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if s.store.Dialect == db.DialectPostgres {
+			var locked string
+			if err := tx.QueryRowContext(ctx, "SELECT id FROM pool_nodes WHERE id = ? FOR UPDATE", nodeID).Scan(&locked); err != nil {
+				return err
+			}
+		}
+		now := time.Now()
+		if s.store.Dialect == db.DialectPostgres {
+			if err := tx.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM training_node_guards WHERE expires_at <= ?", now.Unix()); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO training_node_guards(token,node_id,expires_at) VALUES (?,?,?)", token, nodeID, now.Add(6*time.Minute).Unix()); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return ctx, func() {
+		cancel()
+		finish, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		if err := db.RunWithRetry(finish, 3, func() error {
+			_, err := s.store.SQL.ExecContext(finish, "DELETE FROM training_node_guards WHERE token = ?", token)
+			return err
+		}); err != nil {
+			log.Printf("认领保护暂未释放，将在租期结束后自动失效（节点=%s）：%s", nodeID, SanitizeLogError(err.Error(), 200))
+		}
+	}, nil
+}
+
+// ClaimNodeLock 在同一写事务内原子校验运行模式、在线态、无独占锁、无活跃训练任务及无外部非认领型维护保护（training_node_guards），
+// 消除与训练预留之间的跨事务 TOCTOU 竞态，同时确保多并发认领同一空闲卡严格恰有 1 胜 N-1 负，返回是否认领成功。
 func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (NodeOut, bool, error) {
 	cleanHolder := strings.TrimSpace(holder)
 	if cleanHolder == "" {
 		return NodeOut{}, false, fmt.Errorf("%w: 锁持有者不能为空", ErrInvalidInput)
 	}
 	cleanNodeID := strings.TrimSpace(nodeID)
-	if s.hasActiveTraining != nil && cleanNodeID != "" {
-		guarded, unguard, err := s.store.GuardTrainingReservation(ctx, cleanNodeID)
+	if cleanNodeID == "" {
+		return NodeOut{}, false, nil
+	}
+	if s.hasActiveTraining != nil {
+		guarded, unguard, err := s.guardClaimTrainingReservation(ctx, cleanNodeID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return NodeOut{}, false, nil
 		}
@@ -519,81 +599,220 @@ func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (Nod
 			return NodeOut{}, false, nil
 		}
 	}
-	nowISO := core.UTCNowISO()
-	var affected int64
+	activeMode := string(s.effectiveMode(ctx))
+	nowISO := s.nowISO()
+	var claimed bool
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET lock_holder = ?, locked_at = ?, updated_at = ?
-			WHERE id = ? AND (lock_holder IS NULL OR TRIM(lock_holder) = '') AND status IN ('running', 'warm')`, cleanHolder, nowISO, nowISO, cleanNodeID)
-		if e != nil {
-			return e
+		claimed = false
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
 		}
-		affected, _ = res.RowsAffected()
+		defer tx.Rollback()
+
+		nodeQuery := `SELECT status, mode, COALESCE(lock_holder, '') FROM pool_nodes WHERE id = ?`
+		if s.store.Dialect == db.DialectPostgres {
+			// 与 training.reserveNode 保持相同行锁顺序（先锁 pool_nodes 行），彻底消除并发 TOCTOU。
+			nodeQuery += ` FOR UPDATE`
+		}
+		var nodeStatus, nodeMode, curHolder string
+		if err := tx.QueryRowContext(ctx, nodeQuery, cleanNodeID).Scan(&nodeStatus, &nodeMode, &curHolder); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if nodeMode != activeMode || (nodeStatus != "running" && nodeStatus != "warm") || strings.TrimSpace(curHolder) != "" {
+			return nil
+		}
+
+		// 在同一写事务内复核活跃训练任务，阻断与 training.reserveNode 的并发竞态。
+		var activeJobs int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM training_jobs WHERE node_id = ? AND status IN ('preparing', 'training', 'saving') AND finished_at = ''`,
+			cleanNodeID,
+		).Scan(&activeJobs); err != nil {
+			return err
+		}
+		if activeJobs > 0 {
+			return nil
+		}
+
+		// 在同一写事务内仅拦截外部非认领型维护保护（如停机/删卡/重置登记的普通令牌），
+		// 并发认领彼此通过 pool_nodes 行锁与 lock_holder='' 原子竞争，保证严格 1 胜 N-1 负不双败。
+		guardNow := time.Now()
+		if s.store.Dialect == db.DialectPostgres {
+			if err := tx.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&guardNow); err != nil {
+				return err
+			}
+		}
+		var externalMaintenanceGuards int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM training_node_guards WHERE node_id = ? AND expires_at > ? AND token NOT LIKE ?`,
+			cleanNodeID, guardNow.Unix(), claimTrainingGuardTokenPrefix+"%",
+		).Scan(&externalMaintenanceGuards); err != nil {
+			return err
+		}
+		if externalMaintenanceGuards > 0 {
+			return nil
+		}
+
+		res, execErr := tx.ExecContext(ctx, `UPDATE pool_nodes SET lock_holder = ?, locked_at = ?, updated_at = ?
+			WHERE id = ? AND mode = ? AND (lock_holder IS NULL OR TRIM(lock_holder) = '') AND status IN ('running', 'warm')`,
+			cleanHolder, nowISO, nowISO, cleanNodeID, activeMode)
+		if execErr != nil {
+			return execErr
+		}
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		if affected == 0 {
+			return nil
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		claimed = true
 		return nil
 	})
-	if err != nil || affected == 0 {
+	if err != nil || !claimed {
 		return NodeOut{}, false, err
 	}
 	out, err := s.GetNode(ctx, cleanNodeID)
 	return out, err == nil, err
 }
 
+// UnlockNodeByHolder 按预期持有者执行原子比较并交换（CAS）释放独占锁（供 MCP WithNodeUnlocker 等并发路径使用）：
+// - 节点不存在返回 false, ErrNodeNotFound；跨模式操作返回 false, ErrNodeStateConflict；
+// - expectedHolder 非空且节点当前被其他持有者独占，拒绝误解并返回 false, ErrNodeStateConflict；
+// - 节点当前已无独占锁，幂等返回 false, nil；
+// - 命中持有者（或 expectedHolder 为空强制解锁）成功释放独占锁并返回 true, nil。
+func (s *Service) UnlockNodeByHolder(ctx context.Context, id, expectedHolder string) (bool, error) {
+	return s.unlockNodeAtomic(ctx, id, expectedHolder, "admin")
+}
+
 // UnlockNode 仅释放指定节点的独占锁，绝不停止云端实例或下线已部署的模型服务。
 func (s *Service) UnlockNode(ctx context.Context, nodeID, actor string) (NodeOut, error) {
-	existing, err := s.GetNode(ctx, nodeID)
-	if err != nil {
+	if _, err := s.unlockNodeAtomic(ctx, nodeID, "", actor); err != nil {
 		return NodeOut{}, err
 	}
-	if existing.LockHolder == nil || strings.TrimSpace(*existing.LockHolder) == "" {
-		return existing, nil
+	return s.GetNode(ctx, strings.TrimSpace(nodeID))
+}
+
+func (s *Service) unlockNodeAtomic(ctx context.Context, nodeID, expectedHolder, actor string) (bool, error) {
+	cleanID := strings.TrimSpace(nodeID)
+	if cleanID == "" {
+		return false, ErrNodeNotFound
 	}
+	wantHolder := strings.TrimSpace(expectedHolder)
+	activeMode := string(s.effectiveMode(ctx))
 	nowISO := s.nowISO()
-	prevHolder := strings.TrimSpace(*existing.LockHolder)
-	err = db.RunWithRetry(ctx, 5, func() error {
+	var unlocked bool
+	err := db.RunWithRetry(ctx, 5, func() error {
+		unlocked = false
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
-		if _, execErr := tx.ExecContext(
+
+		nodeQuery := `SELECT name, mode, COALESCE(lock_holder, '') FROM pool_nodes WHERE id = ?`
+		if s.store.Dialect == db.DialectPostgres {
+			nodeQuery += ` FOR UPDATE`
+		}
+		var nodeName, nodeMode, rawHolder string
+		if err := tx.QueryRowContext(ctx, nodeQuery, cleanID).Scan(&nodeName, &nodeMode, &rawHolder); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNodeNotFound
+			}
+			return err
+		}
+		if nodeMode != activeMode {
+			return fmt.Errorf("%w: 节点属于 %s 模式，与当前运行模式（%s）不一致，已拒绝跨模式解锁", ErrNodeStateConflict, nodeMode, activeMode)
+		}
+		curHolder := strings.TrimSpace(rawHolder)
+		if curHolder == "" {
+			return nil
+		}
+		if wantHolder != "" && curHolder != wantHolder {
+			return fmt.Errorf("%w: 节点当前由「%s」独占，与传入的持有者「%s」不一致，已拒绝误解锁", ErrNodeStateConflict, curHolder, wantHolder)
+		}
+
+		res, execErr := tx.ExecContext(
 			ctx,
-			`UPDATE pool_nodes SET lock_holder = NULL, locked_at = NULL, updated_at = ? WHERE id = ?`,
-			nowISO, existing.ID,
-		); execErr != nil {
+			`UPDATE pool_nodes SET lock_holder = NULL, locked_at = NULL, updated_at = ?
+			 WHERE id = ? AND mode = ? AND (? = '' OR TRIM(COALESCE(lock_holder, '')) = ?)`,
+			nowISO, cleanID, activeMode, wantHolder, wantHolder,
+		)
+		if execErr != nil {
 			return execErr
 		}
-		writeAuditInTx(ctx, tx, actor, "pool.node_unlocked", existing.ID, "ok",
-			fmt.Sprintf("释放算力节点「%s」独占锁（原持有者：%s）", existing.Name, prevHolder),
-			map[string]any{"previous_holder": prevHolder}, nowISO)
-		return tx.Commit()
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		if affected == 0 {
+			return fmt.Errorf("%w: 独占锁持有状态已变更，请刷新后重试", ErrNodeStateConflict)
+		}
+		writeAuditInTx(ctx, tx, actor, "pool.node_unlocked", cleanID, "ok",
+			fmt.Sprintf("释放算力节点「%s」独占锁（原持有者：%s）", nodeName, curHolder),
+			map[string]any{"previous_holder": curHolder}, nowISO)
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		unlocked = true
+		return nil
 	})
 	if err != nil {
-		return NodeOut{}, err
+		return false, err
 	}
-	return s.GetNode(ctx, existing.ID)
+	return unlocked, nil
 }
 
-// UpdateNode 局部更新节点名称、备注、自有 SSH 参数/加密凭据、实时遥测或独占锁。
+// UpdateNode 局部更新节点名称、备注、自有 SSH 参数/加密凭据或实时遥测（严禁经本接口覆写独占锁）。
 func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeRequest, actor string) (NodeOut, error) {
 	existing, err := s.GetNode(ctx, nodeID)
 	if err != nil {
 		return NodeOut{}, err
 	}
+	activeMode := string(s.effectiveMode(ctx))
+	if existing.Mode != activeMode {
+		return NodeOut{}, fmt.Errorf("%w: 节点属于 %s 模式，与当前运行模式（%s）不一致，已拒绝跨模式更新", ErrNodeStateConflict, existing.Mode, activeMode)
+	}
+	if req.LockHolder != nil {
+		return NodeOut{}, fmt.Errorf("%w: 禁止通过局部更新接口直接修改独占锁，请改用专用认领/解锁接口", ErrInvalidInput)
+	}
+	if existing.SourceType != "ssh" &&
+		(req.Status != nil || req.GPUType != nil || req.SSHHost != nil || req.SSHPort != nil ||
+			req.SSHUser != nil || req.SSHAuthType != nil || req.SSHCredential != nil) {
+		return NodeOut{}, fmt.Errorf("%w: 非自有安全外壳（SSH）节点不支持修改状态、显卡型号或安全外壳连接参数", ErrInvalidInput)
+	}
+	telemetryRequested := req.VRAMUsedGB != nil || req.GPUUtilPercent != nil || req.GPUTemperatureC != nil
+	if existing.Status == "stopped" && telemetryRequested {
+		return NodeOut{}, fmt.Errorf("%w: 已停机节点不支持写入在线显卡遥测", ErrNodeStateConflict)
+	}
 
 	nowISO := s.nowISO()
 	sets := make([]string, 0, 12)
-	args := make([]any, 0, 14)
+	args := make([]any, 0, 16)
 
 	if req.Name != nil {
 		clean := strings.TrimSpace(*req.Name)
 		if clean == "" {
 			return NodeOut{}, fmt.Errorf("%w: 节点名称不能为空", ErrInvalidInput)
 		}
-		sets = append(sets, "name = ?")
-		args = append(args, clean)
+		if clean != existing.Name {
+			sets = append(sets, "name = ?")
+			args = append(args, clean)
+		}
 	}
 	if req.Note != nil {
-		sets = append(sets, "note = ?")
-		args = append(args, strings.TrimSpace(*req.Note))
+		cleanNote := strings.TrimSpace(*req.Note)
+		if cleanNote != existing.Note {
+			sets = append(sets, "note = ?")
+			args = append(args, cleanNote)
+		}
 	}
 	if req.VRAMTotalGB != nil {
 		if *req.VRAMTotalGB <= 0 || *req.VRAMTotalGB > 1024 {
@@ -623,32 +842,40 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		sets = append(sets, "gpu_temperature_c = ?")
 		args = append(args, *req.GPUTemperatureC)
 	}
-	if req.LockHolder != nil {
-		holder := strings.TrimSpace(*req.LockHolder)
-		if holder == "" {
-			sets = append(sets, "lock_holder = NULL", "locked_at = NULL")
-		} else {
-			sets = append(sets, "lock_holder = ?", "locked_at = ?")
-			args = append(args, holder, nowISO)
-		}
-	}
 	needInvalidateTunnel := false
 	statusUpdated := false
+	sshHostOrPortChanged := false
 	if existing.SourceType == "ssh" {
+		oldHost := strings.TrimSpace(derefStr(existing.SSHHost))
+		oldPort := existing.SSHPort
+		if oldPort <= 0 {
+			oldPort = 22
+		}
 		sshChanged, stChanged, sshErr := s.appendSSHUpdates(ctx, existing, &sets, &args, req)
 		if sshErr != nil {
 			return NodeOut{}, sshErr
 		}
 		needInvalidateTunnel = sshChanged
 		statusUpdated = stChanged
+		if req.SSHHost != nil && strings.TrimSpace(*req.SSHHost) != oldHost {
+			sshHostOrPortChanged = true
+		}
+		if req.SSHPort != nil && *req.SSHPort != oldPort {
+			sshHostOrPortChanged = true
+		}
 	}
 
-	if req.VRAMTotalGB != nil || req.VRAMUsedGB != nil || req.GPUUtilPercent != nil || req.GPUTemperatureC != nil {
+	// 无任何实际变更时不执行写库，避免无意义推进 updated_at（POOL-11）。
+	if len(sets) == 0 {
+		return existing, nil
+	}
+
+	if req.VRAMTotalGB != nil || telemetryRequested {
 		sets = append(sets, "last_heartbeat_at = ?")
 		args = append(args, nowISO)
 	}
 	sets = append(sets, "updated_at = ?")
-	args = append(args, nowISO, existing.ID)
+	args = append(args, nowISO, existing.ID, activeMode)
 
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
@@ -656,24 +883,35 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 			return txErr
 		}
 		defer tx.Rollback()
-		whereClause := " WHERE id = ?"
+		whereClause := " WHERE id = ? AND mode = ?"
 		if statusUpdated {
 			// 数据库层原子护栏：防止并发停机窗口内借 running/warm 局部更新把已停用节点复活为在线态。
-			whereClause = " WHERE id = ? AND status IN ('running', 'warm')"
+			whereClause += " AND status IN ('running', 'warm')"
+		} else if telemetryRequested {
+			whereClause += " AND status <> 'stopped'"
 		}
 		q := "UPDATE pool_nodes SET " + strings.Join(sets, ", ") + whereClause
 		res, execErr := tx.ExecContext(ctx, q, args...)
 		if execErr != nil {
 			return execErr
 		}
-		if statusUpdated {
-			affected, affErr := res.RowsAffected()
-			if affErr != nil {
-				return affErr
+		affected, affErr := res.RowsAffected()
+		if affErr != nil {
+			return affErr
+		}
+		if affected == 0 {
+			var curStatus, curMode string
+			qErr := tx.QueryRowContext(ctx, `SELECT status, mode FROM pool_nodes WHERE id = ?`, existing.ID).Scan(&curStatus, &curMode)
+			if errors.Is(qErr, sql.ErrNoRows) {
+				return ErrNodeNotFound
 			}
-			if affected == 0 {
+			if qErr != nil {
+				return qErr
+			}
+			if statusUpdated {
 				return fmt.Errorf("%w: 节点已处于非在线状态，禁止通过局部更新切换状态，请先刷新或调用 POST /api/pool/nodes/%s/start 重新启用", ErrNodeStateConflict, existing.ID)
 			}
+			return fmt.Errorf("%w: 节点状态或运行模式已变更，本次更新未生效", ErrNodeStateConflict)
 		}
 		writeAuditInTx(ctx, tx, actor, "pool.node_updated", existing.ID, "ok",
 			fmt.Sprintf("更新算力节点「%s」属性", existing.Name), nil, nowISO)
@@ -684,6 +922,9 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 	}
 	if needInvalidateTunnel {
 		s.invalidateNodeTunnel(existing.ID)
+	}
+	if sshHostOrPortChanged {
+		s.notifySSHHostChanged(ctx, existing)
 	}
 	return s.GetNode(ctx, existing.ID)
 }
@@ -814,6 +1055,10 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 	if err != nil {
 		return err
 	}
+	activeMode := string(s.effectiveMode(ctx))
+	if node.Mode != activeMode {
+		return fmt.Errorf("%w: 节点属于 %s 模式，与当前运行模式（%s）不一致，已拒绝跨模式删除", ErrNodeStateConflict, node.Mode, activeMode)
+	}
 	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, node.ID)
 	if err != nil {
 		return err
@@ -836,10 +1081,12 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 		defer tx.Rollback()
 		var deleted sql.Result
 		if force {
-			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ?`, node.ID)
+			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?`, node.ID, activeMode)
 		} else {
-			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ?
-				AND (lock_holder IS NULL OR TRIM(lock_holder) = '') AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))`, node.ID)
+			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ? AND mode = ?
+				AND (lock_holder IS NULL OR TRIM(lock_holder) = '')
+				AND NOT EXISTS (SELECT 1 FROM training_jobs WHERE node_id = pool_nodes.id AND status IN ('preparing', 'training', 'saving') AND finished_at = '')
+				AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))`, node.ID, activeMode)
 		}
 		if err != nil {
 			return err
@@ -852,7 +1099,11 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			if force {
 				return ErrNodeNotFound
 			}
-			return fmt.Errorf("%w: 云端节点必须先完成释放复核，才能移除记录", ErrNodeStateConflict)
+			var exists bool
+			if qErr := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id = ?)`, node.ID).Scan(&exists); qErr == nil && !exists {
+				return ErrNodeNotFound
+			}
+			return fmt.Errorf("%w: 节点当前仍被占用或云端节点尚未完成释放复核，无法移除记录", ErrNodeStateConflict)
 		}
 		if force {
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, node.ID, "节点本地记录已被强制移除", nowISO); err != nil {
@@ -900,21 +1151,12 @@ func recordNodeRemovalInTx(ctx context.Context, tx *sql.Tx, actor, nodeID, name,
 		fmt.Sprintf("删除算力节点记录「%s」（来源：%s）", name, sourceType), nil, nowISO)
 }
 
-// The public Colab API also stores CPU, TPU and previously unknown accelerators in gpu_type.
-func knownGPU(gpuType string) bool {
-	label := strings.TrimPrefix(strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(gpuType)), "NVIDIA "), "TESLA ")
-	if label == "RTX PRO 6000 BLACKWELL SERVER EDITION" {
-		return true // Native nvidia-smi name for the G4.
-	}
-	for known := range colab.OfficialGPUSpecs {
-		if strings.EqualFold(label, known) {
-			return true
-		}
-	}
-	return false
+// ClearStoppedNodes 批量清除当前运行模式下已确认停止（verified_stopped=1）的云端记录（涵盖 CPU/TPU/新型号显卡）。
+func (s *Service) ClearStoppedNodes(ctx context.Context, nodeIDs []string, actor string) (ClearStoppedNodesResult, error) {
+	return s.clearStoppedNodesInMode(ctx, string(s.effectiveMode(ctx)), nodeIDs, actor)
 }
 
-func (s *Service) ClearStoppedNodes(ctx context.Context, nodeIDs []string, actor string) (ClearStoppedNodesResult, error) {
+func (s *Service) clearStoppedNodesInMode(ctx context.Context, mode string, nodeIDs []string, actor string) (ClearStoppedNodesResult, error) {
 	ids := slices.Clone(nodeIDs)
 	slices.Sort(ids) // Acquire overlapping batches' row locks in the same order.
 	ids = slices.Compact(ids)
@@ -928,23 +1170,11 @@ func (s *Service) ClearStoppedNodes(ctx context.Context, nodeIDs []string, actor
 			return err
 		}
 		defer tx.Rollback()
-		const eligible = "id = ? AND source_type = 'colab' AND status = 'stopped' AND verified_stopped = 1"
+		const eligible = "id = ? AND mode = ? AND source_type = 'colab' AND status = 'stopped' AND verified_stopped = 1"
 		removed := 0
 		for _, id := range ids {
-			var gpuType string
-			err := tx.QueryRowContext(ctx, "SELECT gpu_type FROM pool_nodes WHERE "+eligible, id).Scan(&gpuType)
-			if err == sql.ErrNoRows {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if !knownGPU(gpuType) {
-				continue
-			}
-			// Recheck both eligibility and the observed hardware in the actual delete.
 			var name string
-			err = tx.QueryRowContext(ctx, "DELETE FROM pool_nodes WHERE "+eligible+" AND gpu_type = ? RETURNING name", id, gpuType).Scan(&name)
+			err := tx.QueryRowContext(ctx, "DELETE FROM pool_nodes WHERE "+eligible+" RETURNING name", id, mode).Scan(&name)
 			if err == sql.ErrNoRows {
 				continue
 			}

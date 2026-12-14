@@ -2,7 +2,9 @@
 echo "[分词器预检] 正在检查 Qwen4 兼容词表和对话模板..."
 NEXUS_QWEN4_DIR=$(HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - <<'__NEXUS_QWEN4_COMPAT__'
 import hashlib
+import os
 from pathlib import Path
+import shutil
 import sys
 
 REPO = "OpenUncensored/Qwen4-35B-A3B-Uncensored"
@@ -35,6 +37,24 @@ def valid(snapshot):
     return True
 
 
+def prune_stray_entries(snapshot):
+    """重拉校验前清理 tokenizer-compat 内多余杂文件，避免 force_download 不删旧杂项导致永久校验死锁。"""
+    folder = snapshot / "tokenizer-compat"
+    if not folder.is_dir() or folder.is_symlink():
+        return
+    allowed = {Path(f).name for f in FILES}
+    for entry in list(folder.iterdir()):
+        if entry.name in allowed:
+            continue
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+        except OSError:
+            pass
+
+
 def prepare():
     from huggingface_hub import snapshot_download
     opts = dict(repo_id=REPO, revision=REVISION, allow_patterns=list(FILES), token=False)
@@ -45,7 +65,17 @@ def prepare():
         cached = None
     if cached is not None and valid(cached):
         return cached / "tokenizer-compat"
-    snapshot = Path(snapshot_download(**opts, force_download=cached is not None))
+    if cached is not None:
+        prune_stray_entries(cached)
+    try:
+        snapshot = Path(snapshot_download(**opts, force_download=cached is not None))
+    except Exception:
+        # 匿名下载遇云卡共享出口限流（如 429）且已配置 HF_TOKEN 时才回退使用令牌重试。
+        tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+        if not tok:
+            raise
+        snapshot = Path(snapshot_download(**{**opts, "token": tok}, force_download=cached is not None))
+    prune_stray_entries(snapshot)
     if not valid(snapshot):
         raise InvalidSnapshot
     return snapshot / "tokenizer-compat"

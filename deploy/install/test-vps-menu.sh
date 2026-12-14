@@ -202,6 +202,11 @@ ip_validation_existing() (
   echo alpn >config/ip-validation
   plan $'9\n\n' && grep -q '操作 ip-certificate' output &&
     grep -q '验证方式：TLS-ALPN-01' output || exit 1
+  echo caddy >config/ip-validation
+  plan $'9\n\n' && grep -q '操作 ip-certificate' output &&
+    grep -q '验证方式：Caddy' output || exit 1
+  plan $'9\n7\n' && grep -q '操作 ip-certificate' output &&
+    grep -q '验证方式：Caddy' output || exit 1
   printf 'webroot\n/var/www/example\n' >config/ip-validation
   plan $'9\n\n\n' && grep -q '验证方式：网站目录 /var/www/example' output || exit 1
   bash ./menu.sh --dry-run --renew-ip-certificate </dev/null >output &&
@@ -245,6 +250,8 @@ s.bind(p)
 PY
   cat >"$work/docker-bin/docker" <<'FAKE'
 #!/bin/bash
+# 核验 suggest_relay_listen 隔离了继承的远程 DOCKER_HOST/DOCKER_CONTEXT 并锁定本机套接字。
+[[ ${DOCKER_HOST:-} == "unix://$docker_sock" && -z ${DOCKER_CONTEXT:-} && ${DOCKER_CONFIG:-} == /proc/self ]] || exit 91
 if [[ $1 == ps ]]; then
   cat "$work/docker-ps.out"
 elif [[ $1 == inspect ]]; then
@@ -252,6 +259,7 @@ elif [[ $1 == inspect ]]; then
   case "$cid" in
     cid_wrong_prefix) echo '172.19.0.1';;
     cid_wrong_dot) echo '172.20.0.1';;
+    cid_udp_only) echo '172.21.0.1';;
     cid_exact) echo '172.22.0.1';;
     cid_comma) echo '172.23.0.1';;
   esac
@@ -261,14 +269,24 @@ FAKE
   export work
   export PATH="$work/docker-bin:/usr/bin:/bin"
   export docker_sock="$work/docker.sock"
+  export DOCKER_HOST='tcp://203.0.113.99:2375'
+  export DOCKER_CONTEXT='remote-untrusted'
   cat >"$work/docker-ps.out" <<'EOF'
 cid_wrong_prefix 18.8.8.8:80->80/tcp
 cid_wrong_dot 8x8x8x8:80->80/tcp
+cid_udp_only 0.0.0.0:80->80/udp, 8.8.8.8:80->80/udp
 cid_exact 8.8.8.8:80->80/tcp
 EOF
   plan $'9\ny\n6\n\n\n' &&
     grep -q '验证方式：反代转发协作（临时监听 172.22.0.1:18080' output &&
     grep -Fq 'http://8.8.8.8 {' output || exit 1
+  cat >"$work/docker-ps.out" <<'EOF'
+cid_wrong_prefix 18.8.8.8:80->80/tcp
+cid_wrong_dot 8x8x8x8:80->80/tcp
+cid_udp_only 0.0.0.0:80->80/udp, 8.8.8.8:80->80/udp
+EOF
+  plan $'9\ny\n6\n\n\n' &&
+    grep -q '验证方式：反代转发协作（临时监听 127.0.0.1:18080' output || exit 1
   cat >"$work/docker-ps.out" <<'EOF'
 cid_wrong_prefix 18.8.8.8:80->80/tcp
 cid_wrong_dot 8x8x8x8:80->80/tcp
@@ -282,6 +300,18 @@ cid_wrong_dot 8x8x8x8:80->80/tcp
 EOF
   plan $'9\ny\n6\n\n\n' &&
     grep -q '验证方式：反代转发协作（临时监听 127.0.0.1:18080' output
+)
+ip_settings_no_trailing_newline() (
+  # 兼容手工编辑后缺少尾换行的单行 ip-https 配置，并拒绝多行配置。
+  source <(sed -n '/^public_ipv4() {$/,/^}$/p; /^read_ip_settings() {$/,/^}$/p; /^valid_port() /p' "$src")
+  conf="$work/ip-https-test"
+  mkdir -p "$conf"
+  printf '8.8.8.8 8443' >"$conf/ip-https"
+  read_ip_settings && [[ $public_ip == 8.8.8.8 && $public_port == 8443 ]] || exit 1
+  printf '8.8.8.8 8443\nextra-line\n' >"$conf/ip-https"
+  ! read_ip_settings || exit 1
+  : >"$conf/ip-https"
+  ! read_ip_settings
 )
 check readme_entry
 require_root_before_config() {
@@ -317,6 +347,7 @@ check ip_validation_invalid
 check ip_validation_existing
 check ip_relay_menu_guide_and_pause
 check ip_relay_suggest_exact_public_ip
+check ip_settings_no_trailing_newline
 
 # 使用原菜单、操作分派、域名绑定函数，隔离 systemd、证书服务及管理员设置。
 mkdir -p test

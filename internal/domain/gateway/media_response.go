@@ -4,6 +4,7 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -37,19 +38,30 @@ func simulationMediaItem(modality, model string) map[string]any {
 func validateModelResponse(path, mediaType, format string, body []byte) error {
 	mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mediaType, ";", 2)[0]))
 	raw := bytes.TrimSpace(body)
-	bad := &UpstreamStatusError{StatusCode: http.StatusBadGateway, Message: "上游返回了与请求不符的模型响应"}
+	// G-06：上游返回与请求契约不符的 200 脏响应/错页时必须置 ShouldTripCircuit=true，触发多节点故障切换与节点熔断。
+	bad := &UpstreamStatusError{
+		StatusCode:        http.StatusBadGateway,
+		Message:           "上游返回了与请求不符的模型响应",
+		ErrorType:         "upstream_error",
+		ErrorCode:         "invalid_upstream_response",
+		ShouldTripCircuit: true,
+	}
 	if len(raw) == 0 {
 		if path == "/v1/audio/transcriptions" && format == "text" && mediaType == "text/plain" {
 			return nil
 		}
 		return bad
 	}
-	sniffed := http.DetectContentType(raw)
-	if mediaType == "text/html" || strings.HasPrefix(sniffed, "text/html") {
+	sniffed := strings.ToLower(strings.TrimSpace(strings.SplitN(http.DetectContentType(raw), ";", 2)[0]))
+	// G-02：全部媒体/音频/转写/向量端点全局拒绝可执行标记文档类型（HTML/SVG/XHTML/XML）。
+	if isForbiddenMarkupMIME(mediaType) || isForbiddenMarkupMIME(sniffed) {
 		return bad
 	}
-	wantsWAV := path == "/v1/audio/speech" && strings.EqualFold(format, "wav")
-	if mediaType == "text/event-stream" && path != "/v1/embeddings" && !wantsWAV {
+	// G-01：严禁事件流早退放行图像、视频、语音合成、语音转写或向量响应，仅允许对话/文本流式路径。
+	if mediaType == "text/event-stream" {
+		if path != "/v1/chat/completions" && path != "/v1/messages" {
+			return bad
+		}
 		sawEvent := false
 		for _, line := range bytes.Split(raw, []byte{'\n'}) {
 			data, ok := bytes.CutPrefix(line, []byte("data:"))
@@ -74,6 +86,7 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		}
 		return bad
 	}
+	wantsWAV := path == "/v1/audio/speech" && strings.EqualFold(format, "wav")
 	switch path {
 	case "/v1/images/generations", "/v1/videos/generations":
 		kind := "image"
@@ -81,6 +94,9 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			kind = "video"
 		}
 		if raw[0] != '{' {
+			if looksLikeExecutableMarkup(raw) {
+				return bad
+			}
 			// 裸二进制响应若携带显式 Content-Type，须命中安全栅格图或安全视频白名单（仅额外豁免通用二进制流）。
 			if mediaType != "" && mediaType != "application/octet-stream" && !isSafeMediaMIME(mediaType, kind) {
 				return bad
@@ -129,7 +145,11 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			}
 		}
 	case "/v1/audio/speech":
-		if strings.Contains(mediaType, "json") || mediaType == "text/plain" && format != "pcm" || json.Valid(raw) {
+		if strings.Contains(mediaType, "json") || (mediaType == "text/plain" && format != "pcm") || json.Valid(raw) || looksLikeExecutableMarkup(raw) {
+			return bad
+		}
+		// 即使客户端请求原始 PCM，也严禁上游透传非音频/非二进制流类型（如 SVG、XML、脚本等）。
+		if mediaType != "" && !strings.HasPrefix(mediaType, "audio/") && mediaType != "application/octet-stream" {
 			return bad
 		}
 		isWAV := hasWAVHeader(body)
@@ -165,8 +185,14 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			if json.Unmarshal(raw, &res) != nil || hasResponseError(res.Error) || res.Text == nil && res.Segments == nil && res.Words == nil {
 				return bad
 			}
-		} else if !strings.HasPrefix(mediaType, "text/") && mediaType != "application/x-subrip" && !strings.HasPrefix(sniffed, "text/plain") {
-			return bad
+		} else {
+			if mediaType != "" {
+				if !isSafeTranscriptionTextMIME(mediaType) {
+					return bad
+				}
+			} else if !strings.HasPrefix(sniffed, "text/plain") || looksLikeExecutableMarkup(raw) {
+				return bad
+			}
 		}
 	case "/v1/embeddings":
 		var res struct {
@@ -210,6 +236,47 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 }
 
 func hasResponseError(raw json.RawMessage) bool { return len(raw) != 0 && string(raw) != "null" }
+
+// isForbiddenMarkupMIME 拦截浏览器可执行脚本或含活动内容的标记文档类型。
+func isForbiddenMarkupMIME(rawMIME string) bool {
+	mt := strings.ToLower(strings.TrimSpace(strings.SplitN(rawMIME, ";", 2)[0]))
+	switch mt {
+	case "text/html", "image/svg+xml", "application/xhtml+xml", "text/xml", "application/xml":
+		return true
+	default:
+		return strings.HasSuffix(mt, "+xml")
+	}
+}
+
+// isSafeTranscriptionTextMIME 仅放行语音转写纯文本及标准字幕媒体类型。
+func isSafeTranscriptionTextMIME(mt string) bool {
+	switch mt {
+	case "text/plain", "text/vtt", "text/srt", "application/x-subrip":
+		return true
+	default:
+		return false
+	}
+}
+
+// looksLikeExecutableMarkup 识别以 HTML/SVG/XML/注释等活动标记开头的文本多态载荷。
+func looksLikeExecutableMarkup(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	trimmed = bytes.TrimPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF})
+	trimmed = bytes.TrimSpace(trimmed)
+	if len(trimmed) == 0 || trimmed[0] != '<' {
+		return false
+	}
+	head := strings.ToLower(string(trimmed[:min(len(trimmed), 256)]))
+	for _, prefix := range []string{
+		"<!doctype", "<html", "<head", "<body", "<script", "<iframe",
+		"<object", "<embed", "<svg", "<?xml", "<!--",
+	} {
+		if strings.HasPrefix(head, prefix) {
+			return true
+		}
+	}
+	return false
+}
 
 // isSafeMediaMIME 仅放行安全栅格图（PNG/JPEG/WebP/GIF）与安全视频容器（MP4/WebM/Ogg），严禁 SVG、HTML 等可执行类型。
 func isSafeMediaMIME(rawMIME, kind string) bool {
@@ -256,20 +323,77 @@ func validBase64Media(raw, kind string) bool {
 
 func matchesMediaFormat(raw []byte, kind string) bool {
 	sniffed := strings.ToLower(strings.TrimSpace(strings.SplitN(http.DetectContentType(raw), ";", 2)[0]))
-	if isSafeMediaMIME(sniffed, kind) {
-		return true
+	if isForbiddenMarkupMIME(sniffed) || looksLikeExecutableMarkup(raw) {
+		return false
 	}
 	if kind == "video" {
-		// 仅放行标准 ISO BMFF（MP4）ftyp 盒（排除 AVIF/HEIF 图像品牌），不放行 SVG 或文本伪装体。
-		if len(raw) >= 12 && string(raw[4:8]) == "ftyp" {
-			brand := string(raw[8:12])
-			imageBrand := brand == "avif" || brand == "avis" || brand == "heic" || brand == "heix" || brand == "mif1" || brand == "msf1"
-			return !imageBrand
-		}
-		// 按 RFC 3533 严格校验 Ogg 首帧页头（版本号=0、保留标志位=0、含起始页标志 0x02、至少 1 个分段），彻底封堵 "OggS<html>..." 纯文本多态绕过。
-		if len(raw) >= 28 && bytes.HasPrefix(raw, []byte("OggS")) && raw[4] == 0 && (raw[5]&0xf8) == 0 && (raw[5]&0x02) != 0 && raw[26] > 0 {
+		// WebM 由 EBML 魔数精确识别；MP4 与 Ogg 严禁直接采信标准库宽松嗅探，必须经严格盒头/页头校验。
+		if sniffed == "video/webm" {
 			return true
 		}
+		if isValidMP4FTYPHeader(raw) {
+			return true
+		}
+		if isValidOggBOSHeader(raw) {
+			return true
+		}
+		return false
 	}
-	return false
+	return isSafeMediaMIME(sniffed, kind)
+}
+
+// isValidMP4FTYPHeader 严格校验 ISO BMFF MP4 ftyp 盒头：
+// 1) 前 4 字节大端盒长必须在 [16, 1024] 且按 4 字节对齐（前 2 字节必为 0x0000，杜绝 "<!--" / "<svg" 等文本多态载荷）；
+// 2) 非截断样本长度须覆盖完整 ftyp 盒；
+// 3) 主品牌必须命中安全视频品牌白名单（排除 AVIF/HEIF 图像品牌与任意伪造文本）。
+func isValidMP4FTYPHeader(raw []byte) bool {
+	if len(raw) < 16 || raw[0] == '<' || string(raw[4:8]) != "ftyp" {
+		return false
+	}
+	boxSize := binary.BigEndian.Uint32(raw[0:4])
+	if boxSize < 16 || boxSize > 1024 || boxSize%4 != 0 {
+		return false
+	}
+	if len(raw) < int(boxSize) && len(raw) < 512 {
+		return false
+	}
+	return isSafeVideoFTYPBrand(string(raw[8:12]))
+}
+
+func isSafeVideoFTYPBrand(brand string) bool {
+	switch brand {
+	case "isom", "iso2", "iso3", "iso4", "iso5", "iso6",
+		"mp41", "mp42", "mp71", "avc1", "hvc1", "hev1",
+		"M4V ", "m4v ", "f4v ", "dash", "msdh", "msix",
+		"3gp4", "3gp5", "3gp6", "3gp7", "3g2a", "qt  ":
+		return true
+	default:
+		return false
+	}
+}
+
+// isValidOggBOSHeader 按 RFC 3533 严格校验 Ogg 首帧起始页（BOS）：
+// 版本号=0、保留标志位=0、含起始页标志 0x02、严禁续页标志 0x01、分段表边界完整且声明载荷非空。
+func isValidOggBOSHeader(raw []byte) bool {
+	if len(raw) < 28 || !bytes.HasPrefix(raw, []byte("OggS")) {
+		return false
+	}
+	if raw[4] != 0 || (raw[5]&0xf8) != 0 || (raw[5]&0x02) == 0 || (raw[5]&0x01) != 0 {
+		return false
+	}
+	numSegments := int(raw[26])
+	if numSegments <= 0 || len(raw) < 27+numSegments {
+		return false
+	}
+	payloadLen := 0
+	for i := 0; i < numSegments; i++ {
+		payloadLen += int(raw[27+i])
+	}
+	if payloadLen <= 0 || len(raw) <= 27+numSegments {
+		return false
+	}
+	if 27+numSegments+payloadLen <= 512 && len(raw) < 27+numSegments+payloadLen {
+		return false
+	}
+	return true
 }

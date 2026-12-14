@@ -48,7 +48,7 @@ def _apply_voxcpm_lora(pipe: Any, lora_id: Optional[str]) -> None:
     global _VOXCPM_LORA_CURRENT
     lid = (lora_id or "").strip()
     if not lid:
-        if _VOXCPM_LORA_READY and _VOXCPM_LORA_CURRENT:
+        if _VOXCPM_LORA_READY:
             pipe.set_lora_enabled(False)
         return
     if not _VOXCPM_LORA_READY:
@@ -66,14 +66,41 @@ def _apply_voxcpm_lora(pipe: Any, lora_id: Optional[str]) -> None:
 
 
 def _trained_dir(lora_id: str, weight_file: str) -> Path:
+    import os
     import re
-    base = Path(VOICE_LORA_DIR)
-    if not re.fullmatch(r"voice-[a-f0-9]{12}", lora_id) or base.is_symlink():
+    if not re.fullmatch(r"voice-[a-f0-9]{12}", lora_id):
         raise HTTPException(status_code=422, detail="训练音色标识无效")
-    d = base / lora_id
-    if d.is_symlink() or d.resolve().parent != base.resolve() or (d / weight_file).is_symlink():
+    raw_base = globals().get("VOICE_LORA_DIR") or ""
+    if not raw_base:
+        resolver = globals().get("_default_voice_lora_dir")
+        raw_base = resolver() if resolver else ""
+    if not raw_base:
         raise HTTPException(status_code=422, detail="训练音色目录异常")
-    if not (d / weight_file).is_file():
+    base = Path(raw_base)
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    checks = [base]
+    if base.name == "voice_loras" and base.parent.name == "colab-nexus" and base.parent.parent.name == ".cache":
+        if base.parent.parent.parent.is_symlink():
+            raise HTTPException(status_code=422, detail="训练音色目录异常")
+        checks = [base.parent.parent, base.parent, base]
+    for p in checks:
+        if p.is_symlink():
+            raise HTTPException(status_code=422, detail="训练音色目录异常")
+        if p.exists() and (not p.is_dir() or (my_uid is not None and p.lstat().st_uid != my_uid)):
+            raise HTTPException(status_code=422, detail="训练音色目录异常")
+    if not base.exists():
+        raise HTTPException(status_code=409, detail="lora_missing")
+    d = base / lora_id
+    if d.is_symlink():
+        raise HTTPException(status_code=422, detail="训练音色目录异常")
+    if d.exists() and (not d.is_dir() or (my_uid is not None and d.lstat().st_uid != my_uid)):
+        raise HTTPException(status_code=422, detail="训练音色目录异常")
+    w = d / weight_file
+    if w.is_symlink() or d.resolve().parent != base.resolve():
+        raise HTTPException(status_code=422, detail="训练音色目录异常")
+    if w.exists() and my_uid is not None and w.lstat().st_uid != my_uid:
+        raise HTTPException(status_code=422, detail="训练音色文件属主异常")
+    if not w.is_file():
         raise HTTPException(status_code=409, detail="lora_missing")
     return d
 

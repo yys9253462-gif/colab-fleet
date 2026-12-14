@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,12 +28,178 @@ import (
 const desktopAsset = "colab-nexus-v2-windows-amd64.exe"
 const officialFleetRepository = "yys9253462-gif/colab-fleet"
 
-var desktopQueueMu sync.Mutex
+var (
+	desktopQueueMu       sync.Mutex
+	desktopUpdates       = newDesktopUpdateManager()
+	stageDesktopUpdateFn = stageDesktopUpdate
+	setDesktopProgressFn = setDesktopProgressWithOptions
+)
 
 type desktopProgress struct {
 	State, Tag, Message string
 	PID                 int
 	Started             int64
+	InProcess           bool `json:"InProcess,omitempty"`
+}
+
+type desktopUpdateTask struct {
+	tag       string
+	cancel    context.CancelFunc
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func (t *desktopUpdateTask) markDone() {
+	t.closeOnce.Do(func() {
+		close(t.done)
+	})
+}
+
+type desktopUpdateManager struct {
+	mu                  sync.Mutex
+	parentCtx           context.Context
+	active              map[string]*desktopUpdateTask
+	unpersistedFailures map[string]desktopProgress
+}
+
+func newDesktopUpdateManager() *desktopUpdateManager {
+	return &desktopUpdateManager{
+		parentCtx:           context.Background(),
+		active:              make(map[string]*desktopUpdateTask),
+		unpersistedFailures: make(map[string]desktopProgress),
+	}
+}
+
+func desktopUpdateKey(dataDir string) string {
+	clean := filepath.Clean(strings.TrimSpace(dataDir))
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	return strings.ToLower(clean)
+}
+
+// BindDesktopUpdateLifecycle 将桌面后台自更新协程挂接到桌面进程生命周期上下文。
+// 当外部触发停机或关闭状态窗口时，在途下载/备份协程会立即收到取消信号并有序清理临时文件。
+func BindDesktopUpdateLifecycle(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	desktopUpdates.mu.Lock()
+	desktopUpdates.parentCtx = ctx
+	desktopUpdates.mu.Unlock()
+}
+
+// ShutdownDesktopUpdates 取消本进程内全部在途桌面自更新协程，并在超时窗口内等待其完成清理退出。
+func ShutdownDesktopUpdates(timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	desktopUpdates.mu.Lock()
+	tasks := make([]*desktopUpdateTask, 0, len(desktopUpdates.active))
+	for _, task := range desktopUpdates.active {
+		tasks = append(tasks, task)
+	}
+	desktopUpdates.mu.Unlock()
+	for _, task := range tasks {
+		task.cancel()
+	}
+	if len(tasks) == 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for _, task := range tasks {
+		select {
+		case <-task.done:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func (m *desktopUpdateManager) parentContext() context.Context {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.parentCtx == nil {
+		return context.Background()
+	}
+	return m.parentCtx
+}
+
+func (m *desktopUpdateManager) isActive(dataDir string) bool {
+	key := desktopUpdateKey(dataDir)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.active[key]
+	return ok
+}
+
+func (m *desktopUpdateManager) begin(dataDir, tag string, cancel context.CancelFunc) *desktopUpdateTask {
+	key := desktopUpdateKey(dataDir)
+	task := &desktopUpdateTask{
+		tag:    tag,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	m.mu.Lock()
+	m.active[key] = task
+	delete(m.unpersistedFailures, key)
+	m.mu.Unlock()
+	return task
+}
+
+func (m *desktopUpdateManager) abort(dataDir string, task *desktopUpdateTask) {
+	key := desktopUpdateKey(dataDir)
+	m.mu.Lock()
+	if m.active[key] == task {
+		delete(m.active, key)
+	}
+	m.mu.Unlock()
+	task.cancel()
+	task.markDone()
+}
+
+func (m *desktopUpdateManager) finish(dataDir string, task *desktopUpdateTask) {
+	key := desktopUpdateKey(dataDir)
+	m.mu.Lock()
+	if m.active[key] == task {
+		delete(m.active, key)
+	}
+	m.mu.Unlock()
+	task.markDone()
+}
+
+func (m *desktopUpdateManager) recordFailure(dataDir, tag, msg string) {
+	key := desktopUpdateKey(dataDir)
+	m.mu.Lock()
+	m.unpersistedFailures[key] = desktopProgress{State: "failed", Tag: tag, Message: msg}
+	m.mu.Unlock()
+}
+
+func (m *desktopUpdateManager) clearFailure(dataDir string) {
+	key := desktopUpdateKey(dataDir)
+	m.mu.Lock()
+	delete(m.unpersistedFailures, key)
+	m.mu.Unlock()
+}
+
+func (m *desktopUpdateManager) unpersistedFailure(dataDir string) (desktopProgress, bool) {
+	key := desktopUpdateKey(dataDir)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.unpersistedFailures[key]
+	return p, ok
+}
+
+func (m *desktopUpdateManager) recordFailureAndFinish(dataDir, tag, msg string, task *desktopUpdateTask) {
+	if writeErr := setDesktopProgressFn(dataDir, tag, "failed", msg, 0, false); writeErr != nil {
+		// 严禁静默吞掉写盘失败：记录明确日志并在内存中保留失败态，防止同进程永久卡死在 running。
+		log.Printf("[星穹二代] 写入桌面更新失败状态落盘失败（目标版本 %s）：%v；原始原因：%s", tag, writeErr, msg)
+		m.recordFailure(dataDir, tag, msg)
+	} else {
+		m.clearFailure(dataDir)
+	}
+	m.finish(dataDir, task)
 }
 
 func processStart(pid int) int64 {
@@ -93,11 +260,15 @@ func readDesktopFileWithRetry(path string, maxAttempts int, delay time.Duration)
 }
 
 func setDesktopProgress(data, tag, state, msg string, pid int) error {
+	return setDesktopProgressWithOptions(data, tag, state, msg, pid, false)
+}
+
+func setDesktopProgressWithOptions(data, tag, state, msg string, pid int, inProcess bool) error {
 	root := filepath.Join(data, "desktop-updates")
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return err
 	}
-	progress := desktopProgress{State: state, Tag: tag, Message: msg, PID: pid}
+	progress := desktopProgress{State: state, Tag: tag, Message: msg, PID: pid, InProcess: inProcess}
 	if pid > 0 {
 		progress.Started = processStart(pid)
 	}
@@ -149,10 +320,35 @@ func inspectPanelUpdate(s core.Settings) panelUpdatePlatform {
 		result.Message = "上次更新状态文件已损坏，请核对当前版本后重新检查并重试。"
 		return result
 	}
-	result.State, result.Tag, result.Message = st.State, st.Tag, st.Message
-	if st.State == "running" && (st.Started == 0 || processStart(st.PID) != st.Started) {
+	// 对状态枚举实施严格白名单收敛：Windows 桌面端不存在 queued 排队态，过期/残留排队态及未知枚举值统一降级为可重试失败态。
+	switch st.State {
+	case "", "idle":
+		result.State, result.Tag, result.Message = "idle", st.Tag, st.Message
+	case "succeeded", "failed":
+		result.State, result.Tag, result.Message = st.State, st.Tag, st.Message
+	case "queued":
 		result.State = "failed"
-		result.Message = "上次更新进程已退出。请核对当前版本，必要时重新检查并重试。"
+		result.Tag = st.Tag
+		result.Message = "检测到不支持或已过期的排队更新状态，请核对当前版本后重新检查并重试。"
+	case "running":
+		result.State, result.Tag, result.Message = "running", st.Tag, st.Message
+		if st.Started == 0 || processStart(st.PID) != st.Started {
+			result.State = "failed"
+			result.Message = "上次更新进程已退出。请核对当前版本，必要时重新检查并重试。"
+		} else if st.PID == os.Getpid() {
+			if fail, ok := desktopUpdates.unpersistedFailure(s.DataDir); ok {
+				result.State = "failed"
+				result.Tag = fail.Tag
+				result.Message = fail.Message
+			} else if st.InProcess && !desktopUpdates.isActive(s.DataDir) {
+				result.State = "failed"
+				result.Message = "上次更新任务已结束，但未能写入最终状态。请核对当前版本后重新检查并重试。"
+			}
+		}
+	default:
+		result.State = "failed"
+		result.Tag = st.Tag
+		result.Message = "上次更新状态文件包含无法识别的状态，请核对当前版本后重新检查并重试。"
 	}
 	return result
 }
@@ -161,21 +357,42 @@ func enqueuePanelUpdate(_ context.Context, s core.Settings, store *db.Store, tag
 	desktopQueueMu.Lock()
 	defer desktopQueueMu.Unlock()
 	state := inspectPanelUpdate(s)
-	if !state.Supported || state.State == "running" {
+	if !state.Supported || state.State == "running" || desktopUpdates.isActive(s.DataDir) {
 		return errors.New("桌面更新当前不可用或正在进行")
 	}
 	if !officialPanelTag(tag) {
 		return errors.New("请选择正式发行版本")
 	}
-	if err := setDesktopProgress(s.DataDir, tag, "running", "正在下载并校验 Windows 发行文件。", os.Getpid()); err != nil {
+	parentCtx := desktopUpdates.parentContext()
+	if parentCtx.Err() != nil {
+		return errors.New("桌面应用正在退出，无法启动更新")
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 8*time.Minute)
+	task := desktopUpdates.begin(s.DataDir, tag, cancel)
+	if err := setDesktopProgressFn(s.DataDir, tag, "running", "正在下载并校验 Windows 发行文件。", os.Getpid(), true); err != nil {
+		desktopUpdates.abort(s.DataDir, task)
 		return err
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 		defer cancel()
-		if err := stageDesktopUpdate(ctx, s, store, tag); err != nil {
-			_ = setDesktopProgress(s.DataDir, tag, "failed", err.Error(), 0)
+		defer func() {
+			if r := recover(); r != nil {
+				msg := fmt.Sprintf("桌面自更新后台任务发生异常：%v", r)
+				log.Printf("[星穹二代] %s", msg)
+				desktopUpdates.recordFailureAndFinish(s.DataDir, tag, msg, task)
+				return
+			}
+			desktopUpdates.finish(s.DataDir, task)
+		}()
+		if err := stageDesktopUpdateFn(ctx, s, store, tag); err != nil {
+			msg := err.Error()
+			if errors.Is(err, context.Canceled) && parentCtx.Err() != nil {
+				msg = "桌面应用已关闭，本次更新已取消。"
+			}
+			desktopUpdates.recordFailureAndFinish(s.DataDir, tag, msg, task)
+			return
 		}
+		desktopUpdates.clearFailure(s.DataDir)
 	}()
 	return nil
 }
@@ -274,6 +491,9 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	if err = stage.Close(); err != nil {
 		return err
 	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	if err = panelUpdateTasksIdle(ctx, store); err != nil {
 		return err
 	}
@@ -292,6 +512,9 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	if err = copyDesktopFile(target, helper); err != nil {
 		return fmt.Errorf("保留旧程序失败：%w", err)
 	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	// VACUUM INTO 在数据库在线时生成一致的单文件快照，包含 WAL 已提交的事务。
 	snapshot := filepath.Join(backup, "nexus_v2.db")
 	if _, err = store.SQL.ExecContext(ctx, "VACUUM INTO ?", snapshot); err != nil {
@@ -306,6 +529,9 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	_ = check.Close()
 	if err != nil || integrity != "ok" {
 		return errors.New("数据库备份完整性检查失败，已取消更新")
+	}
+	if err = ctx.Err(); err != nil {
+		return err
 	}
 	if err = panelUpdateTasksIdle(ctx, store); err != nil {
 		return err
@@ -322,7 +548,7 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	if err = cmd.Start(); err != nil {
 		return fmt.Errorf("启动桌面更新助手失败：%w", err)
 	}
-	if err = setDesktopProgress(s.DataDir, tag, "running", "已保存旧程序和数据库，正在重启面板。", cmd.Process.Pid); err != nil {
+	if err = setDesktopProgressFn(s.DataDir, tag, "running", "已保存旧程序和数据库，正在重启面板。", cmd.Process.Pid, false); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return err

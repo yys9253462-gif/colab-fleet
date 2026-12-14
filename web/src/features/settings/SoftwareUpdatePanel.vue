@@ -19,7 +19,10 @@ const auth = useAuthStore();
 const route = useRoute();
 const section = ref<HTMLElement | null>(null);
 const confirmTag = ref("");
-const { query, status, activeInstall, verifyingRequest, checking, checkError, waiting, checkNow: requestCheck } = usePanelUpdates();
+const {
+  query, status, activeInstall, verifyingRequest, checking, checkError, waiting,
+  checkNow: requestCheck, startInstallVerification, stopInstallVerification
+} = usePanelUpdates();
 function focusUpdate() {
   void nextTick(() => {
     if (route.hash !== "#software-updates") return;
@@ -34,14 +37,24 @@ onMounted(() => {
 });
 const install = useMutation({
   mutationKey: panelInstallKey,
-  mutationFn: (tag: string) => apiFetch<PanelUpdateStatus>(updateEndpoint + "/install", { method: "POST", body: { tag } }),
+  mutationFn: async (tag: string) => {
+    // 发起安装前取消早先在途轮询，防止旧轮询响应覆盖安装结果或提前熄灭断连复核态。
+    await client.cancelQueries({ queryKey });
+    return apiFetch<PanelUpdateStatus>(updateEndpoint + "/install", { method: "POST", body: { tag } });
+  },
   onSuccess: async (result) => {
+    stopInstallVerification();
     await client.cancelQueries({ queryKey });
     client.setQueryData(queryKey, result);
   },
   onError: async (error) => {
-    // 服务可能在响应抵达浏览器前重启。只重读状态，避免重复提交安装。
-    verifyingRequest.value = error instanceof ApiError && (error.status === 0 || error.status >= 500);
+    // 服务可能在响应抵达浏览器前重启。只重读状态并连续复核，避免旧缓存或单次瞬态空闲误报并解锁重复提交。
+    if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) {
+      await client.cancelQueries({ queryKey });
+      startInstallVerification();
+    } else {
+      stopInstallVerification();
+    }
     await query.refetch();
   },
   onSettled: () => { confirmTag.value = ""; }
@@ -87,7 +100,7 @@ function confirmInstall() {
     confirmTag.value = "";
     return;
   }
-  verifyingRequest.value = false;
+  stopInstallVerification();
   install.mutate(confirmTag.value);
 }
 function reloadPanel() {

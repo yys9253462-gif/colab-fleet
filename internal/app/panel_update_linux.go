@@ -4,13 +4,13 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -41,17 +41,21 @@ func linuxUpdateEnabled() bool {
 	return err == nil && inbox.IsDir()
 }
 
-func readUpdateFile(path string) ([]byte, error) {
+func readUpdateFile(path string) ([]byte, time.Time, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 8192 {
-		return nil, errors.New("更新状态文件无效")
+	if err != nil {
+		return nil, time.Time{}, err
 	}
-	return io.ReadAll(io.LimitReader(f, 8192))
+	if !fi.Mode().IsRegular() || fi.Size() > 8192 {
+		return nil, fi.ModTime(), errLinuxUpdateFileCorrupted
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, 8192))
+	return data, fi.ModTime(), readErr
 }
 
 func inspectPanelUpdate(settings core.Settings) panelUpdatePlatform {
@@ -61,56 +65,14 @@ func inspectPanelUpdate(settings core.Settings) panelUpdatePlatform {
 	if !linuxUpdateEnabled() {
 		return panelUpdatePlatform{Hint: panelUpdateEnableHint, State: "idle"}
 	}
-	p := panelUpdatePlatform{Supported: true, State: "idle"}
-	data, err := readUpdateFile(panelUpdateStatusPath)
-	if err == nil {
-		var record struct {
-			State        string `json:"status"`
-			Tag, Message string
-			BootID       string `json:"boot_id"`
-		}
-		decodeErr := json.Unmarshal(data, &record)
-		validTag := officialPanelTag(record.Tag) || (record.Tag == "" && record.State == "failed")
-		if decodeErr == nil && validTag && (record.State == "running" || record.State == "succeeded" || record.State == "failed") {
-			p.State = record.State
-			p.Tag = record.Tag
-			p.Message = record.Message
-			if p.State == "running" && record.BootID != "" {
-				boot, bootErr := os.ReadFile("/proc/sys/kernel/random/boot_id")
-				if bootErr == nil && strings.TrimSpace(string(boot)) != record.BootID {
-					if canonicalPanelVersion(core.Version) == p.Tag {
-						p.State = "succeeded"
-						p.Message = "主机重启后已运行目标版本。"
-					} else {
-						p.State = "failed"
-						p.Message = "主机在更新期间重启，请核对服务状态后重试。"
-					}
-				}
-			}
-		} else {
-			p.Supported = false
-			p.Hint = "更新服务状态文件异常，请检查 sudo journalctl -u colab-fleet-update.service。"
-		}
-	} else if !os.IsNotExist(err) {
-		p.Supported = false
-		p.Hint = "无法读取更新服务状态，请检查更新服务的日志和文件权限。"
-	}
-	req, err := readUpdateFile(filepath.Join(panelUpdateInbox, "request"))
-	if err == nil {
-		tag := strings.TrimSpace(string(req))
-		if !officialPanelTag(tag) {
-			p.Supported = false
-			p.Hint = "更新队列中的版本无效，请检查更新服务日志。"
-		} else if p.State != "running" || p.Tag != tag {
-			p.State = "queued"
-			p.Tag = tag
-			p.Message = "更新请求已提交，等待系统服务处理。"
-		}
-	} else if !os.IsNotExist(err) {
-		p.Supported = false
-		p.Hint = "无法读取更新队列，请检查系统更新服务和目录权限。"
-	}
-	return p
+	statusData, statusMod, statusErr := readUpdateFile(panelUpdateStatusPath)
+	reqData, _, reqErr := readUpdateFile(filepath.Join(panelUpdateInbox, "request"))
+	bootRaw, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return evaluateLinuxPanelUpdateState(
+		statusData, statusErr, statusMod,
+		reqData, reqErr,
+		core.Version, strings.TrimSpace(string(bootRaw)), time.Now(),
+	)
 }
 
 func enqueuePanelUpdate(ctx context.Context, settings core.Settings, _ *db.Store, tag string) error {

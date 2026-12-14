@@ -18,20 +18,23 @@ var (
 )
 
 // checkAssetSecurityViolations 扫描单个脚本资产是否违反远端代码默认禁用与本地回环隔离基线。
+// 全部内嵌脚本资产一律零豁免，严禁任何硬编码 --trust-remote-code 或环境变量回退覆写；
+// 仅在控制面显式授权时由模板占位符 {{TRUST_REMOTE_CODE_FLAG}} 按需注入。
 func checkAssetSecurityViolations(file, text string) []string {
-	rules := []struct {
-		name string
-		re   *regexp.Regexp
-	}{
-		{name: "禁用命令行参数 --trust-remote-code", re: auditTrustCLIRe},
-		{name: "禁用硬编码 trust_remote_code=True/1", re: auditTrustAssignRe},
-		{name: "禁用全网卡监听 0.0.0.0", re: auditWildcardIPRe},
-	}
 	var hits []string
-	for _, rule := range rules {
-		if loc := rule.re.FindString(text); loc != "" {
-			hits = append(hits, fmt.Sprintf("%s 违反安全基线（%s），命中片段: %q", file, rule.name, loc))
+	for lineNo, line := range strings.Split(text, "\n") {
+		if loc := auditTrustCLIRe.FindString(line); loc != "" {
+			hits = append(hits, fmt.Sprintf("%s:%d 违反安全基线（禁用硬编码命令行参数 --trust-remote-code），命中片段: %q", file, lineNo+1, loc))
 		}
+		if loc := auditTrustAssignRe.FindString(line); loc != "" {
+			hits = append(hits, fmt.Sprintf("%s:%d 违反安全基线（禁用硬编码 trust_remote_code=True/1），命中片段: %q", file, lineNo+1, loc))
+		}
+		if loc := auditWildcardIPRe.FindString(line); loc != "" {
+			hits = append(hits, fmt.Sprintf("%s:%d 违反安全基线（禁用全网卡监听 0.0.0.0），命中片段: %q", file, lineNo+1, loc))
+		}
+	}
+	if file == "vllm_launcher.sh" && strings.Contains(text, `export NEXUS_TRUST_REMOTE_CODE="${NEXUS_TRUST_REMOTE_CODE:-`) {
+		hits = append(hits, fmt.Sprintf("%s 违反安全基线（禁止宿主机环境变量反向覆写 NEXUS_TRUST_REMOTE_CODE）", file))
 	}
 	return hits
 }
@@ -39,16 +42,21 @@ func checkAssetSecurityViolations(file, text string) []string {
 func TestAuditRuntimeGuards(t *testing.T) {
 	mm := mustReadAsset("multimodal_launcher.sh")
 	vl := mustReadAsset("vllm_launcher.sh")
+	hp := mustReadAsset("health_probe.sh")
 	for name, ok := range map[string]bool{
-		"宿主机探测":     !strings.Contains(mm, "NEXUS_SYS_TORCH_VER=$(python3"),
-		"依赖通配符":     strings.Contains(mm, "set -f") && strings.Contains(vl, "set -f"),
-		"远端代码默认禁用":  !strings.Contains(vl, "--trust-remote-code") && !auditTrustAssignRe.MatchString(vl),
-		"夜间包失败不标记":  !strings.Contains(vl, "\n    __nexus_install_nightly_vllm\n    NEXUS_NIGHTLY_DONE=1"),
-		"下载前检查跳转":   !strings.Contains(vl, "r=u.urlopen(sys.argv[1]"),
-		"视频参考图":     strings.Contains(mustReadAsset("multimodal_video_image.py"), "req.image_url"),
-		"启动诊断":      strings.Contains(mustReadAsset("health_probe.sh"), "OOMKilled"),
-		"启动路径":      strings.Contains(mustReadAsset("gguf_installer.py"), "shlex.quote"),
-		"端口清理祖先白名单": strings.Contains(mustReadAsset("port_cleanup.sh"), "NEXUS_ANCESTORS"),
+		"宿主机探测":       !strings.Contains(mm, "NEXUS_SYS_TORCH_VER=$(python3"),
+		"依赖通配符":       strings.Contains(mm, "set -f") && strings.Contains(vl, "set -f"),
+		"远端代码策略严格锁定":  strings.Contains(vl, `export NEXUS_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"`) && !strings.Contains(vl, `${NEXUS_TRUST_REMOTE_CODE:-{{TRUST_REMOTE_CODE}}}`),
+		"远端代码条件透传引擎":  strings.Contains(vl, `NEXUS_VLLM_TRUST_ARGS="{{TRUST_REMOTE_CODE_FLAG}}"`) && strings.Contains(vl, `${NEXUS_VLLM_TRUST_ARGS:-}`),
+		"远端代码无硬编码赋值":  !auditTrustAssignRe.MatchString(vl),
+		"夜间包无激进跨索引策略": !strings.Contains(vl, "unsafe-best-match"),
+		"夜间包失败不标记":    !strings.Contains(vl, "\n    __nexus_install_nightly_vllm\n    NEXUS_NIGHTLY_DONE=1"),
+		"下载前检查跳转":     !strings.Contains(vl, "r=u.urlopen(sys.argv[1]"),
+		"视频参考图":       strings.Contains(mustReadAsset("multimodal_video_image.py"), "req.image_url"),
+		"启动诊断":        strings.Contains(hp, "OOMKilled"),
+		"探针祖先白名单与禁代理": strings.Contains(hp, "NEXUS_ANCESTORS") && strings.Contains(hp, "--noproxy '*'"),
+		"启动路径":        strings.Contains(mustReadAsset("gguf_installer.py"), "shlex.quote"),
+		"端口清理祖先白名单":   strings.Contains(mustReadAsset("port_cleanup.sh"), "NEXUS_ANCESTORS"),
 	} {
 		if !ok {
 			t.Errorf("%s 约束未满足", name)
@@ -85,7 +93,7 @@ func TestAuditAllAssetsNoTrustRemoteCodeOrWildcardBind(t *testing.T) {
 	}
 }
 
-// TestVLLMPreflightTrustRemoteCodeBehavior 实跑提取自 vllm_launcher.sh 的架构预检逻辑，验证默认禁用与环境变量显式开启。
+// TestVLLMPreflightTrustRemoteCodeBehavior 实跑提取自 vllm_launcher.sh 的架构预检与策略锁定逻辑，验证宿主机环境变量无法反向覆写且显式开启时附加 --trust-remote-code。
 func TestVLLMPreflightTrustRemoteCodeBehavior(t *testing.T) {
 	defaultScript, err := RenderVLLMLauncher(VLLMParams{
 		ModelID: "org/test-vllm",
@@ -94,8 +102,8 @@ func TestVLLMPreflightTrustRemoteCodeBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatalf("渲染默认 vLLM 脚本失败: %v", err)
 	}
-	if !strings.Contains(defaultScript, `export NEXUS_TRUST_REMOTE_CODE="${NEXUS_TRUST_REMOTE_CODE:-0}"`) {
-		t.Fatal("默认渲染的 vLLM 脚本必须将 NEXUS_TRUST_REMOTE_CODE 默认置为 0")
+	if !strings.Contains(defaultScript, `export NEXUS_TRUST_REMOTE_CODE="0"`) || strings.Contains(defaultScript, `export NEXUS_TRUST_REMOTE_CODE="${NEXUS_TRUST_REMOTE_CODE:-`) || strings.Contains(defaultScript, "--trust-remote-code") {
+		t.Fatal("默认渲染的 vLLM 脚本必须将 NEXUS_TRUST_REMOTE_CODE 严格锁定为 0 且零残留 --trust-remote-code")
 	}
 	enabledScript, err := RenderVLLMLauncher(VLLMParams{
 		ModelID:         "org/test-vllm",
@@ -105,8 +113,39 @@ func TestVLLMPreflightTrustRemoteCodeBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatalf("渲染显式信任远端代码 vLLM 脚本失败: %v", err)
 	}
-	if !strings.Contains(enabledScript, `export NEXUS_TRUST_REMOTE_CODE="${NEXUS_TRUST_REMOTE_CODE:-1}"`) {
-		t.Fatal("显式开启 TrustRemoteCode 时必须将 NEXUS_TRUST_REMOTE_CODE 默认置为 1")
+	if !strings.Contains(enabledScript, `export NEXUS_TRUST_REMOTE_CODE="1"`) || !strings.Contains(enabledScript, `NEXUS_VLLM_TRUST_ARGS="--trust-remote-code"`) {
+		t.Fatal("显式开启 TrustRemoteCode 时必须将 NEXUS_TRUST_REMOTE_CODE 锁定为 1 并注入 --trust-remote-code")
+	}
+	// 用真实 bash 验证：宿主机残留 NEXUS_TRUST_REMOTE_CODE=1 时，默认脚本仍锁定为 0 且不传 --trust-remote-code；开启脚本实际附加 --trust-remote-code。
+	var bashBin string
+	for _, cand := range []string{`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files\Git\usr\bin\bash.exe`, "bash"} {
+		if p, lErr := exec.LookPath(cand); lErr == nil {
+			bashBin = p
+			break
+		}
+	}
+	if bashBin != "" {
+		runAssign := func(script string, preEnv string) string {
+			var lines []string
+			for _, l := range strings.Split(script, "\n") {
+				if strings.HasPrefix(l, "export NEXUS_TRUST_REMOTE_CODE=") || strings.HasPrefix(l, "NEXUS_VLLM_TRUST_ARGS=") {
+					lines = append(lines, l)
+				}
+			}
+			probe := "export NEXUS_TRUST_REMOTE_CODE=" + preEnv + "\n" + strings.Join(lines, "\n") + "\nprintf 'VAL=%s|ARGS=%s\\n' \"$NEXUS_TRUST_REMOTE_CODE\" \"$NEXUS_VLLM_TRUST_ARGS\"\n"
+			c := exec.Command(bashBin, "-c", probe)
+			out, rErr := c.CombinedOutput()
+			if rErr != nil {
+				t.Fatalf("bash 验证 NEXUS_TRUST_REMOTE_CODE 失败: %v\n%s", rErr, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+		if got := runAssign(defaultScript, "1"); got != "VAL=0|ARGS=" {
+			t.Fatalf("宿主机预设 1 时默认脚本仍必须锁定为 0 且不传 --trust-remote-code，实际 %q", got)
+		}
+		if got := runAssign(enabledScript, "0"); got != "VAL=1|ARGS=--trust-remote-code" {
+			t.Fatalf("控制面显式开启时必须锁定为 1 并附加 --trust-remote-code，实际 %q", got)
+		}
 	}
 
 	py, err := exec.LookPath("python")

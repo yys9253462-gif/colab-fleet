@@ -2,7 +2,7 @@
 import { onBeforeUnmount, ref, useId, watch } from "vue";
 import { Ellipsis, KeyRound, Trash2 } from "lucide-vue-next";
 
-defineProps<{ canReauthorize: boolean }>();
+defineProps<{ canReauthorize: boolean; reauthorizeLabel?: string }>();
 const emit = defineEmits<{ reauthorize: []; delete: [] }>();
 const id = useId();
 const root = ref<HTMLElement>();
@@ -41,7 +41,7 @@ onBeforeUnmount(unbind);
     </button>
     <div v-if="open" :id="id" class="more-popup" role="group" aria-label="账号管理">
       <button v-if="canReauthorize" type="button" @click="close(); emit('reauthorize')">
-        <KeyRound class="size-4" />重新授权
+        <KeyRound class="size-4" />{{ reauthorizeLabel || "重新授权" }}
       </button>
       <button type="button" class="text-rose-700 dark:text-rose-300" @click="close(); emit('delete')">
         <Trash2 class="size-4" />删除

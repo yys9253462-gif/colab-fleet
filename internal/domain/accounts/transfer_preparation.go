@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -14,12 +15,21 @@ import (
 	"github.com/google/uuid"
 )
 
+type preparedTransferBatch struct {
+	grantedCU   float64
+	remainingCU float64
+	grantedAt   string
+	expiresAt   string
+	note        string
+}
+
 // 只有基础字段校验通过后才设置 email。凭据和目录的准备错误等事务内查重后再报告，
 // 保留已有账号优先跳过、同一文件内前一条失败后仍可导入下一条的语义。
 type preparedTransferAccount struct {
 	alias, email, tier, role, note, status string
 	proxyEnc, credsEnc, cliID              string
 	proxyMasked                            sql.NullString
+	batches                                []preparedTransferBatch
 	err                                    error
 }
 
@@ -57,12 +67,24 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 	}
 
 	row.alias, row.email, row.tier, row.role, row.note, row.status = alias, email, tier, role, note, status
+	row.batches = make([]preparedTransferBatch, 0, len(acc.Batches))
 	for _, b := range acc.Batches {
 		granted, ok := parseISOUTC(b.GrantedAt)
 		expires, valid := parseISOUTC(b.ExpiresAt)
-		if !ok || !valid || !expires.After(granted) || b.GrantedCU < 0 || b.RemainingCU < 0 || b.RemainingCU > b.GrantedCU || math.IsNaN(b.GrantedCU+b.RemainingCU) || math.IsInf(b.GrantedCU+b.RemainingCU, 0) {
+		if !ok || !valid || !expires.After(granted) || b.GrantedCU < 0 || b.GrantedCU > MaxSingleBatchGrantedCU || b.RemainingCU < 0 || b.RemainingCU > b.GrantedCU || math.IsNaN(b.GrantedCU+b.RemainingCU) || math.IsInf(b.GrantedCU+b.RemainingCU, 0) {
 			return fmt.Errorf("%w：计算单元批次的发放量、剩余量或有效期无效", ErrInvalidInput)
 		}
+		cleanNote, noteErr := sanitizeNote(b.Note)
+		if noteErr != nil {
+			return fmt.Errorf("%w：计算单元批次备注包含非法字符", ErrInvalidInput)
+		}
+		row.batches = append(row.batches, preparedTransferBatch{
+			grantedCU:   round4(b.GrantedCU),
+			remainingCU: round4(b.RemainingCU),
+			grantedAt:   formatISOUTC(granted),
+			expiresAt:   formatISOUTC(expires),
+			note:        truncateRunes(cleanNote, 200),
+		})
 	}
 	if strings.TrimSpace(acc.ProxyURL) != "" {
 		clean, err := validateProxyURL(acc.ProxyURL)
@@ -86,6 +108,50 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	names := make([]string, 0, len(acc.CLIFiles))
+	for name := range acc.CLIFiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	type decodedCLIFile struct {
+		targetRel string
+		raw       []byte
+	}
+	decoded := make([]decodedCLIFile, 0, len(names))
+	normalizedEncoded := make(map[string]string, len(names))
+	seenTargets := make(map[string]string, len(names))
+	remaining := transferMaxCLIBytes
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, ok := safeTransferPath(name)
+		encoded := acc.CLIFiles[name]
+		if !ok {
+			return fmt.Errorf("%w：CLI 环境文件 %q 无效", ErrInvalidInput, name)
+		}
+		targetRel := targetTransferOSPath(rel)
+		targetKey := strings.ToLower(targetRel)
+		if prev, dup := seenTargets[targetKey]; dup {
+			return fmt.Errorf("%w：CLI 环境文件 %q 与 %q 归一化后路径冲突，已拒绝导入", ErrInvalidInput, prev, name)
+		}
+		seenTargets[targetKey] = name
+		raw, err := decodeTransferCLIFile(encoded, remaining)
+		if err != nil || len(raw) > remaining {
+			return fmt.Errorf("%w：CLI 环境文件 %q 无效", ErrInvalidInput, name)
+		}
+		remaining -= len(raw)
+		decoded = append(decoded, decodedCLIFile{targetRel: targetRel, raw: raw})
+		normalizedEncoded[targetRel] = encoded
+	}
+	nativeCLI := len(acc.Credentials) == 0 && strings.TrimSpace(acc.BindingMode) == ""
+	if !hasNonEmptyCLICredential(normalizedEncoded, nativeCLI) {
+		if nativeCLI {
+			return fmt.Errorf("%w：CLI 环境缺少非空的密钥环凭据文件（keyring_pass.cfg），已拒绝导入以免生成无法修复的残缺账号", ErrInvalidInput)
+		}
+		return fmt.Errorf("%w：CLI 环境缺少非空的认证凭据文件（web-adc.json 或 keyring_pass.cfg），已拒绝导入以免失去登录态", ErrInvalidInput)
+	}
+
 	root, err := cliProfilesRoot(s.settings.DataDir, true)
 	if err != nil {
 		return err
@@ -97,36 +163,28 @@ func (s *Service) prepareTransferAccount(ctx context.Context, acc transferAccoun
 	}
 	// 只接管本次独占创建的目录。调用方统一在释放写连接后清理未提交的目录。
 	row.cliID = cliID
-	names := make([]string, 0, len(acc.CLIFiles))
-	for name := range acc.CLIFiles {
-		names = append(names, name)
+	cliRoot, err := os.OpenRoot(cliDir)
+	if err != nil {
+		return err
 	}
-	sort.Strings(names)
-	remaining := transferMaxCLIBytes
-	for _, name := range names {
+	defer cliRoot.Close()
+
+	for _, f := range decoded {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rel, ok := safeTransferPath(name)
-		encoded := acc.CLIFiles[name]
-		if !ok {
-			return fmt.Errorf("%w：CLI 环境文件 %q 无效", ErrInvalidInput, name)
+		parent := path.Dir(f.targetRel)
+		if parent != "." && parent != "" {
+			if err := cliRoot.MkdirAll(filepath.FromSlash(parent), 0o700); err != nil {
+				return err
+			}
 		}
-		raw, err := decodeTransferCLIFile(encoded, remaining)
-		if err != nil || len(raw) > remaining {
-			return fmt.Errorf("%w：CLI 环境文件 %q 无效", ErrInvalidInput, name)
-		}
-		remaining -= len(raw)
-		target := filepath.Join(cliDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(target, raw, 0o600); err != nil {
+		if err := cliRoot.WriteFile(filepath.FromSlash(f.targetRel), f.raw, 0o600); err != nil {
 			return err
 		}
 	}
 	// 会话清单属于原服务器的在用实例，新环境从空清单开始。
-	return os.WriteFile(filepath.Join(cliDir, "sessions.json"), []byte("{}"), 0o600)
+	return cliRoot.WriteFile("sessions.json", []byte("{}"), 0o600)
 }
 
 // 标准导出无换行。较长的输入只允许额外包含 Base64 忽略的回车、换行，

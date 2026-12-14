@@ -71,7 +71,7 @@ func FetchSubscription(ctx context.Context, rawURL string, opts FetchOptions) (s
 
 	// 对整个重定向链路施加总超时预算（默认 25 秒；若显式传入更短超时则取其值），杜绝按跳乘法放大拖死请求。
 	totalBudget := 25 * time.Second
-	if opts.Timeout > 0 {
+	if opts.Timeout > 0 && opts.Timeout < totalBudget {
 		totalBudget = opts.Timeout
 	}
 	fetchCtx, cancelFetch := context.WithTimeout(ctx, totalBudget)
@@ -193,6 +193,9 @@ func fetchSingleHop(
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || osTimeout(err) {
+			if timeout < time.Second {
+				return "", "", "", 0, fmt.Errorf("拉取远程订阅超时（超过 %.1f 秒未响应），请检查订阅链接可达性", timeout.Seconds())
+			}
 			return "", "", "", 0, fmt.Errorf("拉取远程订阅超时（超过 %.0f 秒未响应），请检查订阅链接可达性", timeout.Seconds())
 		}
 		return "", "", "", 0, fmt.Errorf("拉取远程订阅网络异常：%s", SanitizeError(err.Error(), 160))

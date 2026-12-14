@@ -45,7 +45,12 @@ func (b *colabRuntimeBridge) accountCLI(ctx context.Context, accountID string) (
 	if cached, ok := b.cliVerifyCache[accountID]; ok && now.Before(cached.expiresAt) {
 		b.cliVerifyMu.Unlock()
 		if cached.profile != nil {
-			cached.profile.SetDefaultProxy(b.resolveDefaultProxyForAccount(ctx, accountID))
+			proxyURL, pErr := b.resolveDefaultProxyForAccount(ctx, accountID)
+			if pErr != nil {
+				b.EvictAccountCLICache(accountID)
+				return nil, pErr
+			}
+			cached.profile.SetDefaultProxy(proxyURL)
 		}
 		return cached.profile, nil
 	}
@@ -111,7 +116,11 @@ func (b *colabRuntimeBridge) accountCLIUnverifiedFast(ctx context.Context, accou
 	if profile.UsesWebADC() {
 		return nil, errors.New("该 CLI 环境使用网页授权，但账号缺少对应的 Google 绑定，请重新绑定")
 	}
-	profile.SetDefaultProxy(b.resolveDefaultProxyForAccount(ctx, accountID))
+	proxyURL, err := b.resolveDefaultProxyForAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	profile.SetDefaultProxy(proxyURL)
 	return profile, nil
 }
 
@@ -128,7 +137,10 @@ func (b *colabRuntimeBridge) resolveVerifiedAccountCLI(ctx context.Context, acco
 	if profile.UsesWebADC() {
 		return nil, "", "", "", errors.New("该 CLI 环境使用网页授权，但账号缺少对应的 Google 绑定，请重新绑定")
 	}
-	proxyURL := b.resolveDefaultProxyForAccount(ctx, accountID)
+	proxyURL, err := b.resolveDefaultProxyForAccount(ctx, accountID)
+	if err != nil {
+		return nil, "", "", "", err
+	}
 	profile.SetDefaultProxy(proxyURL)
 	email, err := b.registeredCLIEmail(ctx, accountID)
 	if err != nil {

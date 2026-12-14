@@ -173,7 +173,7 @@ func TestSharedLoginLimitsTableFullEvictsOldestUnlockedAndAllowsLegitAdmin(t *te
 		t.Fatalf("新来源入表后共享限流表超出容量上限: got=%d max=%d", total, loginMaxTrackedKeys)
 	}
 
-	// 场景 4：2048 条全为已锁定行时，新合法管理员改密或登录预占仍不得因表满收到 429 拒绝服务，且已锁定攻击者继续被拦截。
+	// 场景 4：2048 条全为有效已锁定行时，严禁淘汰任何已锁定行（堵死 IPv6 /64 刷满自洗白），新来源返回保护性限流且不零计数放行。
 	if _, err := nodeA.store.SQL.ExecContext(ctx, "DELETE FROM control_login_limits"); err != nil {
 		t.Fatal(err)
 	}
@@ -194,13 +194,17 @@ func TestSharedLoginLimitsTableFullEvictsOldestUnlockedAndAllowsLegitAdmin(t *te
 		}
 	}
 	seedSharedLoginLimitRows(t, nodeA, allLocked)
-	if err := nodeB.ChangePassword(WithClientSource(ctx, "203.0.113.90"), adminPass, adminPass, ""); err != nil {
-		t.Fatalf("全表 2048 条均已锁定时新合法管理员操作不应被误锁: err=%v", err)
+	if err := nodeB.ChangePassword(WithClientSource(ctx, "203.0.113.90"), adminPass, adminPass, ""); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("全表 2048 条均已锁定时必须失效关闭保护锁定行而非淘汰洗白或零计数放行: err=%v", err)
 	}
-	// 尚未被淘汰的已锁定来源继续触发锁定。
-	newestLocked := allLocked[len(allLocked)-1].key
-	if _, _, retrySec, err := nodeB.Login(ctx, adminPass, newestLocked); !errors.Is(err, ErrRateLimited) || retrySec <= 0 {
-		t.Fatalf("已锁定攻击者应继续被限流拦截: retry=%d err=%v", retrySec, err)
+	// 最早与最新已锁定攻击者必须全部完整保留，绝不允许因新来源请求被提前洗白。
+	for _, victim := range []string{allLocked[0].key, allLocked[len(allLocked)-1].key} {
+		if _, _, retrySec, err := nodeB.Login(ctx, adminPass, victim); !errors.Is(err, ErrRateLimited) || retrySec <= 0 {
+			t.Fatalf("已锁定攻击者 %s 被非法淘汰或绕过限流: retry=%d err=%v", victim, retrySec, err)
+		}
+	}
+	if total := countTableRows(t, nodeA, "SELECT COUNT(*) FROM control_login_limits"); total != loginMaxTrackedKeys {
+		t.Fatalf("全表锁定保护期间已锁定行数不应减少，预期 %d 实际 %d", loginMaxTrackedKeys, total)
 	}
 }
 
@@ -478,9 +482,14 @@ func TestSingleNodeRevokeSessionByPrefixEvictsMemoryStreamTicket(t *testing.T) {
 
 func TestSharedSQLPostgresDialectCompatibility(t *testing.T) {
 	queries := []string{
-		sqlSharedDeleteExpiredOrZeroLimits,
+		sqlSharedDeleteExpiredLimitsOrderedPG,
 		sqlSharedReserveLimit,
-		sqlSharedEvictLimits,
+		sqlSharedEvictUnlockedLimitsPG,
+		sqlSharedClearActiveLimitsOrderedPG,
+		sqlSharedDeleteExpiredTicketsOrderedPG,
+		`SELECT pg_advisory_xact_lock(?, ?)`,
+		`SELECT to_regclass(?) IS NOT NULL`,
+		`DELETE FROM control_stream_tickets WHERE ticket_hash = ? RETURNING session_hash, purpose, expires_ms`,
 		`UPDATE admin_sessions SET revoked = 1 WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? RETURNING token_hash`,
 		`DELETE FROM control_stream_tickets WHERE session_hash = ?`,
 		`DELETE FROM control_stream_tickets WHERE session_hash <> ?`,

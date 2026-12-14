@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { AlertCircle, Bell, LoaderCircle, Pencil, Plus, Power, Send, Trash2, Webhook } from "lucide-vue-next";
+import { AlertCircle, Bell, Eye, EyeOff, LoaderCircle, Pencil, Plus, Power, Send, Trash2, Webhook } from "lucide-vue-next";
 import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
@@ -35,6 +35,8 @@ const queryClient = useQueryClient();
 
 // 告警通道新增/编辑弹窗、内联报错、删除确认与测试状态
 const webhookModalOpen = ref(false);
+const revealWebhookUrl = ref(false);
+const maskWebhookUrlInput = computed(() => ui.privacyMask && !revealWebhookUrl.value);
 const editingWebhookTarget = ref<WebhookItem | null>(null);
 const webhookFormError = ref("");
 const unresolvedTarget = ref(false);
@@ -63,9 +65,17 @@ watch(
   { flush: "sync" }
 );
 
+watch(
+  () => [ui.privacyMask, webhookModalOpen.value] as const,
+  () => {
+    revealWebhookUrl.value = false;
+  }
+);
+
 function openCreateWebhookModal(): void {
   formSession++;
   unresolvedTarget.value = false;
+  revealWebhookUrl.value = false;
   editingWebhookTarget.value = null;
   webhookForm.name = "";
   webhookForm.channel = "generic";
@@ -78,6 +88,7 @@ function openCreateWebhookModal(): void {
 function openEditWebhookModal(wh: WebhookItem): void {
   formSession++;
   unresolvedTarget.value = false;
+  revealWebhookUrl.value = false;
   editingWebhookTarget.value = wh;
   webhookForm.name = wh.name || "";
   webhookForm.channel = wh.channel || "generic";
@@ -455,15 +466,30 @@ function deleteWebhookItem(target: DeleteRequest): void {
             <option value="discord">Discord 频道回调</option>
           </select>
         </label>
-        <label class="block space-y-1">
-          <span class="font-medium text-nexus-muted">回调地址（HTTP / HTTPS）</span>
+        <div class="space-y-1">
+          <div class="flex items-center justify-between gap-2">
+            <label for="webhook-url-input" class="font-semibold text-nexus-text">回调地址（HTTP / HTTPS）</label>
+            <button
+              v-if="ui.privacyMask"
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-nexus-secondary transition hover:bg-nexus-elevated hover:text-nexus-text"
+              :aria-pressed="revealWebhookUrl"
+              @click="revealWebhookUrl = !revealWebhookUrl"
+            >
+              <EyeOff v-if="revealWebhookUrl" class="h-3 w-3" aria-hidden="true" />
+              <Eye v-else class="h-3 w-3" aria-hidden="true" />
+              {{ revealWebhookUrl ? "隐藏地址" : "临时显示" }}
+            </button>
+          </div>
           <input
+            id="webhook-url-input"
             v-model="webhookForm.url"
-            type="url"
+            :type="maskWebhookUrlInput ? 'password' : 'url'"
+            autocomplete="off"
             placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
             class="nexus-input font-mono"
           />
-        </label>
+        </div>
         <label class="setting-toggle">
           <input v-model="webhookForm.enabled" type="checkbox" class="setting-switch" />
           <span>{{ editingWebhookTarget ? "启用此告警通道派发" : "创建后立即启用告警派发" }}</span>

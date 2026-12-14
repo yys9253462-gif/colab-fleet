@@ -21,7 +21,7 @@ import {
 import { resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatBytes } from "@/shared/utils/format";
-import { isSafeMediaUrl } from "@/shared/utils/safeUrl";
+import { isSafeHttpUrl } from "@/shared/utils/safeUrl";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -347,10 +347,10 @@ async function generateVideo(): Promise<void> {
     } else if (/^data:/i.test(directUrl.trim())) {
       videoUrl = decodeBase64ToBlobUrl(directUrl, "video/mp4", "video");
       isBlob = true;
-    } else if (isSafeMediaUrl(directUrl)) {
+    } else if (isSafeHttpUrl(directUrl)) {
       videoUrl = directUrl.trim();
     } else {
-      // 上游返回的地址会绑定到"下载 MP4"链接，非 http(s)/blob 协议（如 javascript:）一律丢弃。
+      // 上游返回的地址会绑定到"下载 MP4"链接，非 http(s) 协议（如 javascript:、blob:）一律丢弃。
       throw new Error("服务端返回的视频地址协议不受支持，已拦截");
     }
 

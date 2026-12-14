@@ -26,10 +26,9 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		writeJSONBodyReadError(w, "openai", err)
 		return
 	}
-	modelName, _ := payload["model"].(string)
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "缺少必填字段 model", "invalid_request_error", "missing_model")
+	modelName, modelErrCode, modelErrMsg := validateRequestModelName(payload["model"])
+	if modelErrMsg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", modelErrCode)
 		return
 	}
 	if payload["input"] == nil {
@@ -81,7 +80,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}
 		s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 			Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: http.StatusOK,
+			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			PromptTokens: promptTok, LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
@@ -117,7 +116,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 			}
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: http.StatusOK,
+				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 				PromptTokens: promptTok, LatencyMS: time.Since(started).Milliseconds(),
 			})
 			copyPassthroughHeaders(w.Header(), respHdr)
@@ -134,7 +133,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}
 		lastErr = callErr
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
+			Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			return
 		}
@@ -142,7 +141,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-embeddings", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode,
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeUpstreamStatusError(w, upErr)
@@ -157,7 +156,7 @@ func (s *Service) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "openai-embeddings", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway,
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")

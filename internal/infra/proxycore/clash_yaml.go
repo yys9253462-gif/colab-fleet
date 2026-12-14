@@ -100,7 +100,8 @@ func ParseClashYAMLProxies(raw string) ([]map[string]any, bool) {
 		if strings.HasPrefix(afterDash, "{") {
 			flowText := afterDash
 			nextIdx := i + 1
-			for !isBalancedFlow(flowText) && nextIdx < len(block) && block[nextIdx].indent > listIndent {
+			for !isBalancedFlow(flowText) && nextIdx < len(block) &&
+				(block[nextIdx].indent > listIndent || (block[nextIdx].indent == listIndent && !isYAMLListMarker(block[nextIdx].text))) {
 				flowText += " " + block[nextIdx].text
 				nextIdx++
 			}
@@ -168,16 +169,32 @@ func parseYAMLBlockMapping(lines []yamlLine, start int, baseIndent int) (map[str
 			continue
 		}
 		if valStr != "" {
-			// 兼容块级映射中跨行的流式对象或流式数组（如 ws-opts: {\n path: /ws\n}）
+			// 兼容块级映射中跨行的流式对象或流式数组（如 ws-opts: {\n path: /ws\n}），
+			// 同时在未闭合单边左括号标量（如 name: [US 洛杉矶）遇到同缩进键值对或无法闭合时止损回退，绝不吞噬后续字段。
 			if (strings.HasPrefix(valStr, "{") || strings.HasPrefix(valStr, "[")) && !isBalancedFlow(valStr) {
 				flowText := valStr
 				nextIdx := i + 1
+				aborted := false
 				for !isBalancedFlow(flowText) && nextIdx < len(lines) && lines[nextIdx].indent >= baseIndent {
+					if lines[nextIdx].indent == baseIndent {
+						t := lines[nextIdx].text
+						if !strings.HasPrefix(t, "}") && !strings.HasPrefix(t, "]") {
+							if k2, _, hasC := splitYAMLKeyValue(t); hasC && k2 != "" {
+								aborted = true
+								break
+							}
+						}
+					}
 					flowText += " " + lines[nextIdx].text
 					nextIdx++
 				}
-				result[key] = parseYAMLValue(flowText)
-				i = nextIdx
+				if !aborted && isBalancedFlow(flowText) {
+					result[key] = parseYAMLValue(flowText)
+					i = nextIdx
+					continue
+				}
+				result[key] = valStr
+				i++
 				continue
 			}
 			result[key] = parseYAMLValue(valStr)

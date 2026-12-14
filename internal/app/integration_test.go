@@ -423,6 +423,17 @@ proxies:
 		"reason":               "全链路集成测试收尾防重扣验证",
 	}
 	stopPath := "/api/pool/nodes/" + targetNodeID + "/stop"
+	// 演练模式下跨模式停 live 真卡应被模式隔离防线拦截（409）。
+	if recCross := doAppJSON(t, a, http.MethodPost, stopPath, adminTok, stopBody); recCross.Code != http.StatusConflict {
+		t.Fatalf("演练模式下跨模式停 live 节点应返回 409，实际 %d body=%s", recCross.Code, recCross.Body.String())
+	}
+	// 切换至 live 运行模式后再验证缺失远端标识拦停与确认停机防重扣。
+	if _, err := a.Store.SQL.Exec(
+		`INSERT INTO system_settings (key, value_json, updated_at) VALUES ('runtime_mode', '"live"', ?) ON CONFLICT(key) DO UPDATE SET value_json = '"live"', updated_at = excluded.updated_at`,
+		core.UTCNowISO(),
+	); err != nil {
+		t.Fatalf("切换测试运行模式至 live 失败: %v", err)
+	}
 	if rec := doAppJSON(t, a, http.MethodPost, stopPath, adminTok, stopBody); rec.Code < 400 {
 		t.Fatal("缺失远端标识不能确认停机")
 	}
@@ -430,7 +441,7 @@ proxies:
 		t.Fatal(err)
 	}
 	provider := confirmedRuntimeFixture{newColabRuntimeBridge(a.Store, a.Vault, a.Accounts, a.Tunnels)}
-	a.Pool = pool.NewService(a.Store, a.Vault, a.Bus, a.Bus, a.Settings.Mode, provider)
+	a.Pool = pool.NewService(a.Store, a.Vault, a.Bus, a.Bus, core.ModeLive, provider)
 	a.mountRoutes()
 	recStop := doAppJSON(t, a, http.MethodPost, stopPath, adminTok, stopBody)
 	if recStop.Code != http.StatusOK {

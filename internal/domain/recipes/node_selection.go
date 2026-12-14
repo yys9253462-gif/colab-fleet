@@ -6,9 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -19,6 +17,7 @@ type candidateNode struct {
 	ID                    string
 	Name                  string
 	GPUType               string
+	SourceType            string
 	VRAMTotalGB           float64
 	VRAMUsedGB            float64
 	DiskTotalGB           float64
@@ -206,13 +205,7 @@ func (s *Service) checkNodePort(ctx context.Context, nodeID, mode, excludeID str
 		}
 		var params map[string]any
 		_ = json.Unmarshal([]byte(raw), &params)
-		fallback := defaultPortForProtocol(protocol)
-		if u, err := url.Parse(access.String); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
-			if n, err := strconv.Atoi(u.Port()); err == nil && n > 0 && n <= 65535 {
-				fallback = n
-			}
-		}
-		if extractPort(params, nil, fallback) == port {
+		if resolveDeploymentPort(params, nil, access.String, protocol) == port {
 			return fmt.Errorf("%w: 节点端口 %d 已有活跃部署，请使用其他端口或先停止原部署", ErrConflict, port)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"net/http"
 	"testing"
+	"time"
 )
 
 func TestAuditControlRecoversTraining(t *testing.T) {
@@ -20,9 +21,14 @@ func TestAuditControlRecoversTraining(t *testing.T) {
 	a.updates = nil
 	a.StartWorkers(ctx)
 	var status string
-	if err = a.Store.Reader().QueryRow("SELECT status FROM training_jobs WHERE id='audit'").Scan(&status); err != nil || status != "failed" {
-		t.Errorf("控制面重启应恢复未完成的准备任务：%s %v", status, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err = a.Store.Reader().QueryRow("SELECT status FROM training_jobs WHERE id='audit'").Scan(&status); err == nil && status == "failed" {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
+	t.Errorf("控制面重启应异步恢复未完成的准备任务：%s %v", status, err)
 }
 func TestAuditDriveEmptyAuthorization(t *testing.T) {
 	b := &colabRuntimeBridge{}

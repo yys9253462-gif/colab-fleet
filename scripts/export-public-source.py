@@ -119,6 +119,63 @@ def copy_source(response, output):
         output.write(block)
 
 
+def verify_no_git_tree(root, source, prefix, tag, *, excluded_dirs=(), excluded_files=()):
+    """正向核对官方归档每个文件字节一致，并反向遍历本地目录拦截任何多余或未审计文件。"""
+    root_resolved = Path(root).resolve()
+    skip_dirs = {"web/node_modules", "web/dist"}
+    skip_files = set()
+    for item in excluded_dirs:
+        p = Path(item).resolve()
+        if p == root_resolved or not p.is_relative_to(root_resolved):
+            continue
+        rel = p.relative_to(root_resolved).as_posix()
+        top = PurePosixPath(rel).parts[0]
+        # 绝不允许把输出目录放进源码目录树来绕过审计。
+        if top not in SOURCE_DIRS and top != "docs":
+            skip_dirs.add(rel)
+    for item in excluded_files:
+        p = Path(item).resolve()
+        if p != root_resolved and p.is_relative_to(root_resolved):
+            skip_files.add(p.relative_to(root_resolved).as_posix())
+
+    expected_files = set()
+    for entry in source.infolist():
+        if entry.is_dir():
+            continue
+        rel = entry.filename.removeprefix(prefix)
+        if rel == entry.filename or not is_public(rel):
+            raise ValueError("官方标签归档内包含意外路径")
+        expected_files.add(rel)
+        local = root_resolved / rel
+        if local.is_symlink() or not local.is_file() or local.resolve() != local or local.read_bytes() != source.read(entry):
+            raise ValueError(f"当前源码与官方 {tag} 不一致：{rel}")
+
+    for dirpath, dirnames, filenames in os.walk(root_resolved, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(root_resolved)
+        rel_prefix = "" if rel_dir == Path(".") else rel_dir.as_posix()
+        kept_dirs = []
+        for dirname in sorted(dirnames):
+            rel = dirname if not rel_prefix else f"{rel_prefix}/{dirname}"
+            full = Path(dirpath) / dirname
+            if rel in skip_dirs:
+                if full.is_symlink():
+                    raise ValueError(f"本地源码目录包含符号链接：{rel}")
+                continue
+            if full.is_symlink():
+                raise ValueError(f"本地源码目录包含符号链接：{rel}")
+            kept_dirs.append(dirname)
+        dirnames[:] = kept_dirs
+        for filename in sorted(filenames):
+            rel = filename if not rel_prefix else f"{rel_prefix}/{filename}"
+            if rel in skip_files:
+                continue
+            full = Path(dirpath) / filename
+            if full.is_symlink() or not full.is_file():
+                raise ValueError(f"本地源码目录包含链接或特殊文件：{rel}")
+            if rel not in expected_files:
+                raise ValueError(f"本地目录存在官方 {tag} 归档之外的多余文件：{rel}")
+
+
 def archive_release(ref, version, destination):
     if not re.fullmatch(r"v?[0-9][A-Za-z0-9._+-]{0,79}", version):
         raise ValueError("请指定有效的公开发行版本号")
@@ -146,7 +203,7 @@ def archive_release(ref, version, destination):
             subprocess.run(["git", "archive", "--format=zip", "--prefix=" + prefix, "-o", str(archive), commit],
                            cwd=ROOT, check=True)
         else:
-            # 从标签源码 ZIP 构建时没有 Git 对象。使用同版本官方归档，核对其中的源码。
+            # 从标签源码 ZIP 构建时没有 Git 对象。使用同版本官方归档，双向核对本地目录与归档完全一致。
             url = f"https://github.com/yys9253462-gif/colab-fleet/archive/refs/tags/{tag}.zip"
             with build_opener(SourceRedirect()).open(url, timeout=60) as response, archive.open("wb") as output:
                 copy_source(response, output)
@@ -156,15 +213,9 @@ def archive_release(ref, version, destination):
                 commit = source.comment.decode("ascii")
                 if not re.fullmatch(r"[0-9a-f]{40}", commit):
                     raise ValueError("官方标签源码缺少提交标识")
-                for entry in source.infolist():
-                    if entry.is_dir():
-                        continue
-                    rel = entry.filename.removeprefix(prefix)
-                    if rel == entry.filename or not is_public(rel):
-                        raise ValueError("官方标签归档内包含意外路径")
-                    local = ROOT / rel
-                    if local.resolve() != local or local.read_bytes() != source.read(entry):
-                        raise ValueError(f"当前源码与官方 {tag} 不一致：{rel}")
+                excluded_dirs = [destination.parent, Path(tmp)]
+                verify_no_git_tree(ROOT, source, prefix, tag,
+                                   excluded_dirs=excluded_dirs, excluded_files=[destination])
         archive.replace(destination)
     print(f"项目源码 ZIP 已生成：{tag}，公开提交 {commit[:12]}")
 

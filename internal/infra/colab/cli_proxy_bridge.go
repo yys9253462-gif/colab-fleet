@@ -25,6 +25,10 @@ var ErrCLIProxyFailed = errors.New("官方 Colab CLI 经由区域代理连接失
 // ErrCLIAllocationTimeout 表示请求已成功经由通道送达谷歌机房，但谷歌后端分配显卡等待超时（通道健康，绝不应熔断代理）。
 var ErrCLIAllocationTimeout = errors.New("谷歌机房分配显卡等待超时")
 
+// defaultMaxCLIProxyBridgeConns 限制本地临时代理桥最大同时处理的客户端连接数，
+// 防止多用户宿主机上低权限进程借半开连接耗尽协程与套接字资源。
+const defaultMaxCLIProxyBridgeConns = 64
+
 // cliProxyBridge 在 127.0.0.1 随机端口上为单次官方命令行探测提供轻量、短命、带一次性随机鉴权的 HTTP CONNECT 代理桥，
 // 底层直接复用代理池内嵌 sing-box 拨号器（DialContextFunc），用完即关、零端口与协程泄漏。
 type cliProxyBridge struct {
@@ -35,6 +39,7 @@ type cliProxyBridge struct {
 	expectedAuth      string
 	dial              DialContextFunc
 	allowTestTarget   bool
+	connSem           chan struct{}
 	forwardedUpstream atomic.Bool
 
 	mu          sync.Mutex
@@ -45,7 +50,8 @@ type cliProxyBridge struct {
 }
 
 type cliProxyBridgeOptions struct {
-	allowTestTarget bool
+	allowTestTarget    bool
+	maxConcurrentConns int
 }
 
 func startCLIProxyBridge(dial DialContextFunc, opts ...cliProxyBridgeOptions) (*cliProxyBridge, error) {
@@ -55,6 +61,10 @@ func startCLIProxyBridge(dial DialContextFunc, opts ...cliProxyBridgeOptions) (*
 	var opt cliProxyBridgeOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	maxConns := opt.maxConcurrentConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxCLIProxyBridgeConns
 	}
 
 	rawSecret := make([]byte, 18)
@@ -77,6 +87,7 @@ func startCLIProxyBridge(dial DialContextFunc, opts ...cliProxyBridgeOptions) (*
 		expectedAuth:    authToken,
 		dial:            dial,
 		allowTestTarget: opt.allowTestTarget,
+		connSem:         make(chan struct{}, maxConns),
 		conns:           make(map[net.Conn]struct{}),
 	}
 
@@ -161,12 +172,21 @@ func (b *cliProxyBridge) acceptLoop() {
 		if err != nil {
 			return
 		}
+		select {
+		case b.connSem <- struct{}{}:
+		default:
+			// 超出最大并发连接上限时立即拒收关闭，严防低权进程靠半开连接耗尽协程。
+			_ = conn.Close()
+			continue
+		}
 		if !b.trackConn(conn) {
+			<-b.connSem
 			_ = conn.Close()
 			return
 		}
 		b.wg.Add(1)
 		go func(c net.Conn) {
+			defer func() { <-b.connSem }()
 			defer b.wg.Done()
 			defer b.untrackConn(c)
 			defer c.Close()
@@ -248,7 +268,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 	_ = client.SetReadDeadline(time.Time{})
 
 	if !b.checkProxyAuth(req.Header.Get("Proxy-Authorization")) {
-		b.recordDialError(errors.New("本地临时代理桥鉴权失败（HTTP 407）"))
+		// 未认证请求（HTTP 407）绝不写入 lastDialErr 首次锁定故障态，严防本机低权用户零成本毒化触发健康区域代理熔断。
 		_, _ = io.WriteString(client, "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"colab-cli\"\r\nConnection: close\r\n\r\n")
 		return
 	}
@@ -405,8 +425,8 @@ func (b *cliProxyBridge) pipeBiDirectional(client, upstream net.Conn, bufferedCl
 		// 仅记录真实上游写错误（含 sing-box 懒握手失败），本地客户端读 RST 绝不误记为代理故障。
 		recordIfUpstreamBroken(rec.writeErr)
 		peerClosing.Store(true)
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
@@ -418,8 +438,8 @@ func (b *cliProxyBridge) pipeBiDirectional(client, upstream net.Conn, bufferedCl
 			recordIfUpstreamBroken(copyErr)
 		}
 		peerClosing.Store(true)
-		if tc, ok := client.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := client.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}()

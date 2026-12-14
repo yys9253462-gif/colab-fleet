@@ -143,23 +143,82 @@ Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
         $controls.Message.Text -notmatch '策略' -or $controls.Heading.Text -match '会话已结束') {
         throw '未收到任何进度的工作进程异常退出时，应提示检查 PowerShell 和脚本策略并允许重试'
     }
-    . $uiFile -NativeAddress 'http://127.0.0.1:17654/'
-    Trigger-Loaded
-    if ($session.Worker -or $opened.Count -ne 5 -or $opened[4] -ne 'http://127.0.0.1:17654/') { throw '原生入口意外触发云卡检查' }
-    Show-Sample 'native'
-    $nativeSession = $session
-    . $uiFile
-    Trigger-Loaded
-    if ($session.Worker -or $session.Mode -ne 'forwarded' -or -not $nativeSession.Wake.WaitOne(0)) {
-        throw '原生面板已打开时无参数双击必须唤醒原窗口，不能进入安装流程'
+    $savedDataDirEnv = $env:COLAB_NEXUS_DATA_DIR
+    $env:COLAB_NEXUS_DATA_DIR = ''
+    try {
+        . $uiFile -NativeAddress 'http://127.0.0.1:17654/'
+        Trigger-Loaded
+        if ($session.Worker -or $opened.Count -ne 5 -or $opened[4] -ne 'http://127.0.0.1:17654/') { throw '原生入口意外触发云卡检查' }
+        Show-Sample 'native'
+        $nativeSession = $session
+        . $uiFile
+        Trigger-Loaded
+        if ($session.Worker -or $session.Mode -ne 'forwarded' -or -not $nativeSession.Wake.WaitOne(0)) {
+            throw '原生面板已打开时无参数双击必须唤醒原窗口，不能进入安装流程'
+        }
+        $nativeSession.Wake.Dispose()
+
+        # 验证不同数据目录派生独立唤醒事件名，不会跨目录误唤醒（16-WQA-09）。
+        $dirA = Join-Path $directory 'data-a'
+        $dirB = Join-Path $directory 'data-b'
+        if ((Get-NativeWindowSignal $dirA) -ceq (Get-NativeWindowSignal $dirB)) {
+            throw '不同数据目录派生的原生唤醒事件名发生冲突'
+        }
+        . $uiFile -NativeAddress 'http://127.0.0.1:17655/' -NoAutoOpen -DataDir $dirA
+        Trigger-Loaded
+        $nativeSessionA = $session
+        . $uiFile -NativeAddress 'http://127.0.0.1:17656/' -NoAutoOpen -DataDir $dirB
+        Trigger-Loaded
+        $nativeSessionB = $session
+        try {
+            if (-not (Request-ExistingWindow (Get-NativeWindowSignal $dirA))) { throw '自定义数据目录 A 唤醒失败' }
+            if (-not $nativeSessionA.Wake.WaitOne(0) -or $nativeSessionB.Wake.WaitOne(0)) {
+                throw '唤醒数据目录 A 时错误触发了数据目录 B 的唤醒事件'
+            }
+        } finally {
+            $nativeSessionA.Wake.Dispose()
+            $nativeSessionB.Wake.Dispose()
+        }
+
+        . $uiFile -NativeAddress 'http://127.0.0.1:17654/' -NoAutoOpen
+        Trigger-Loaded
+        if ($session.Worker -or $opened.Count -ne 5 -or $session.Mode -ne 'native') { throw '升级后应只恢复原生状态窗口' }
+        Click 'Action'
+        if ($opened.Count -ne 6) { throw '更新窗口无法手动打开面板' }
+        $session.Wake.Dispose()
+
+        # 验证 working 阶段允许用户经确认安全取消并关闭窗口，而非死禁关闭（16-WQA-08）。
+        foreach ($f in 'once','finish','lost','restart') {
+            $p = Join-Path $directory $f
+            if ([IO.File]::Exists($p)) { [IO.File]::Delete($p) }
+        }
+        [IO.File]::WriteAllText($stub, $fixture, $utf8)
+        [IO.File]::WriteAllText((Join-Path $directory 'once'), '1')
+        . $uiFile
+        function Start-Process { param([string]$FilePath) $opened.Add($FilePath) }
+        Trigger-Loaded
+        Wait-For { $session.Mode -eq 'working' -and $session.Worker -and $controls.Message.Text -match 'ipython' }
+        function Confirm-CancelWorkingClose { return $false }
+        $denyArgs = [ComponentModel.CancelEventArgs]::new($false)
+        $closingMethod = [Windows.Window].GetMethod('OnClosing', [Reflection.BindingFlags]'Instance,NonPublic')
+        $closingMethod.Invoke($window, @($denyArgs))
+        if (-not $denyArgs.Cancel -or $session.Mode -ne 'working' -or -not $session.Worker -or $session.Worker.HasExited) {
+            throw 'working 阶段用户取消关窗确认后，应继续保留窗口和工作进程'
+        }
+        function Confirm-CancelWorkingClose { return $true }
+        $allowArgs = [ComponentModel.CancelEventArgs]::new($false)
+        $closingMethod.Invoke($window, @($allowArgs))
+        if ($allowArgs.Cancel -or $session.Mode -ne 'cancelled') {
+            throw 'working 阶段用户确认关闭后，窗口不应再强制拦截关闭'
+        }
+        $workerId = $session.Worker.Id
+        Close-Launcher
+        if ($session.Worker -or $session.Lock) { throw 'working 阶段用户确认关窗后未清理工作进程或安装锁' }
+        if (Get-Process -Id $workerId -ErrorAction SilentlyContinue) { throw 'working 阶段确认关窗后工作进程仍残留' }
+    } finally {
+        $env:COLAB_NEXUS_DATA_DIR = $savedDataDirEnv
     }
-    $nativeSession.Wake.Dispose()
-    . $uiFile -NativeAddress 'http://127.0.0.1:17654/' -NoAutoOpen
-    Trigger-Loaded
-    if ($session.Worker -or $opened.Count -ne 5 -or $session.Mode -ne 'native') { throw '升级后应只恢复原生状态窗口' }
-    Click 'Action'
-    if ($opened.Count -ne 6) { throw '更新窗口无法手动打开面板' }
-    Write-Host '通过：无点击首启、锁、重复事件、打开地址、后台依赖、错误恢复、日志过滤、关闭、重启和原生模式。'
+    Write-Host '通过：无点击首启、锁、重复事件、打开地址、后台依赖、错误恢复、日志过滤、关闭、重启、原生模式、多目录事件隔离和取消关窗。'
 } finally {
     if ($heldLock) { $heldLock.Dispose() }
     [IO.File]::WriteAllText((Join-Path $directory 'finish'),'1')

@@ -7,7 +7,7 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
 
 type CreateSubscriptionInput = components["schemas"]["CreateSubscriptionInput"];
 type CreateSubscriptionResult = components["schemas"]["CreateSubscriptionResult"];
@@ -55,16 +55,25 @@ function stopFileRead(): void {
   if (reader?.readyState === FileReader.LOADING) reader.abort();
 }
 
-function clearFileSource(): void {
+function clearFileSource(resetAutoName = false): void {
   stopFileRead();
   loadedFileName.value = "";
-  if (autoNamed) form.name = "";
-  autoNamed = false;
+  if (resetAutoName && autoNamed) {
+    form.name = "";
+    autoNamed = false;
+  }
   formError.value = "";
 }
 
+function handleRawContentInput(): void {
+  // 微调已导入正文仅解除文件来源标记，保留已自动填入的订阅备注名
+  clearFileSource(false);
+}
+
 function switchMode(mode: "url" | "raw"): void {
-  if (mode !== form.mode) stopFileRead();
+  if (mode !== form.mode) {
+    clearFileSource(true);
+  }
   form.mode = mode;
   formError.value = "";
 }
@@ -73,7 +82,7 @@ watch(
   () => [props.open, props.editingSubscription?.id ?? ""] as const,
   ([isOpen]) => {
     editorVersion++;
-    clearFileSource();
+    clearFileSource(true);
     submitMutation.reset();
     if (!isOpen) return;
     form.mode = props.editingSubscription ? "raw" : "url";
@@ -136,7 +145,7 @@ function handleConfigFileSelect(ev: Event): void {
   const file = input.files?.[0];
   input.value = "";
   if (!file) return;
-  clearFileSource();
+  clearFileSource(true);
   form.raw_content = "";
   if (file.size > MAX_CONFIG_FILE_BYTES) {
     formError.value = "所选配置文件超过 4 MiB 上限，请精简后再导入";
@@ -154,12 +163,12 @@ function handleConfigFileSelect(ev: Event): void {
     }
     form.raw_content = content;
     loadedFileName.value = file.name;
-    if (!isUpdateContentMode.value && !form.name.trim()) {
+    if (!isUpdateContentMode.value && (!form.name.trim() || autoNamed)) {
       form.name = file.name.replace(/\.(?:ya?ml|json|txt)$/i, "").slice(0, 48);
       autoNamed = true;
     }
     formError.value = "";
-    ui.notify("success", "已加载本地代理配置文件", file.name);
+    ui.notify("success", "已加载本地代理配置文件", ui.privacyMask ? "配置文件名在隐私模式下已隐藏" : file.name);
   };
   function readFailed(): void {
     if (activeReader.value !== reader) return;
@@ -232,7 +241,7 @@ const submitMutation = useMutation({
     });
     return { kind: "created" as const, res: created };
   },
-  onSuccess: (outcome, { version }) => {
+  onSuccess: (outcome, { version, draft }) => {
     emit("created");
     if (version !== editorVersion) return;
     if (outcome.kind === "updated") {
@@ -247,16 +256,26 @@ const submitMutation = useMutation({
       const detail = `识别格式：${res.detected_format_label} · 导入 ${res.imported_nodes} 个节点${
         res.skipped_total > 0 ? `（跳过 ${res.skipped_total} 条无效或受限项）` : ""
       }`;
-      ui.notify("success", res.message || "代理订阅导入成功", detail);
+      const safeTitle = maskPrivacyText(res.message || "代理订阅导入成功", ui.privacyMask, [
+        { value: res.subscription?.name, kind: "alias" },
+        { value: draft.name, kind: "alias" },
+        { value: draft.url, kind: "sensitive" }
+      ]);
+      ui.notify("success", safeTitle || "代理订阅导入成功", detail);
     }
     emit("update:open", false);
   },
-  onError: (err, { version, id }) => {
+  onError: (err, { version, id, draft }) => {
     if (version !== editorVersion) return;
     const title = id ? "更新订阅正文失败" : "导入代理订阅失败";
-    const msg = err instanceof Error ? err.message : title;
-    formError.value = msg;
-    ui.notify("error", title, msg);
+    const rawMsg = err instanceof Error ? err.message : title;
+    const safeMsg = maskPrivacyText(rawMsg, ui.privacyMask, [
+      { value: draft.name, kind: "alias" },
+      { value: draft.url, kind: "sensitive" },
+      { value: props.editingSubscription?.name, kind: "alias" }
+    ]);
+    formError.value = safeMsg;
+    ui.notify("error", title, ui.privacyMask ? "操作失败，隐私模式下已脱敏报错明细" : safeMsg);
   }
 });
 </script>
@@ -350,7 +369,7 @@ const submitMutation = useMutation({
             />
             <span v-if="loadedFileName" class="file-feedback">
               <FileText class="h-3 w-3" />
-              {{ loadedFileName }}
+              {{ ui.privacyMask ? "已读取本地配置文件" : loadedFileName }}
             </span>
             <span v-else-if="activeReader" role="status" class="text-[11px] text-nexus-muted">正在读取文件…</span>
             <button
@@ -369,7 +388,7 @@ const submitMutation = useMutation({
           rows="7"
           placeholder="每行粘贴一条分享链接，或直接粘贴 / 导入 sing-box JSON、Clash YAML、Base64 订阅正文"
           class="nexus-input p-3 font-mono leading-relaxed"
-          @input="clearFileSource"
+          @input="handleRawContentInput"
         />
         <div
           v-if="rawPreviewMeta"

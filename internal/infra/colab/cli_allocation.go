@@ -104,7 +104,7 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 	}
 	var gateway *APIError
 	if dialErr := bridge.LastDialError(); dialErr != nil && attemptErr != nil && !errors.As(attemptErr, &gateway) {
-		// 仅当本地代理桥确实录到拨号、懒握手或 403/407 故障时，才归类为代理故障并附真实底层错因。
+		// 仅当本地代理桥确实录到已认证请求的拨号、懒握手或 403 白名单拦截故障时，才归类为代理故障并附真实底层错因。
 		attemptErr = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
 		if !bridge.forwardedUpstream.Load() {
 			// 本次代理桥从未连接上游，没有云端申请需要核对。

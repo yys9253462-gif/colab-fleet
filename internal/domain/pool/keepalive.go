@@ -29,6 +29,10 @@ func (s *Service) ToggleKeepAlive(
 	if err != nil {
 		return KeepAliveToggleResult{}, err
 	}
+	activeMode := string(s.effectiveMode(ctx))
+	if node.Mode != activeMode {
+		return KeepAliveToggleResult{}, fmt.Errorf("%w: 节点属于 %s 模式，与当前运行模式（%s）不一致，已拒绝跨模式调整保活", ErrNodeStateConflict, node.Mode, activeMode)
+	}
 	if req.Enabled && node.Status != "running" && node.Status != "warm" {
 		return KeepAliveToggleResult{}, fmt.Errorf("%w: 仅运行中或热池节点支持开启自动保活", ErrNodeStateConflict)
 	}
@@ -58,8 +62,8 @@ func (s *Service) ToggleKeepAlive(
 			ctx,
 			`UPDATE pool_nodes
 			 SET keep_alive_enabled = ?, keep_alive_interval_seconds = ?, updated_at = ?
-			 WHERE id = ? AND (? = 0 OR status IN ('running', 'warm'))`,
-			enabledInt, interval, nowISO, node.ID, enabledInt,
+			 WHERE id = ? AND mode = ? AND (? = 0 OR status IN ('running', 'warm'))`,
+			enabledInt, interval, nowISO, node.ID, activeMode, enabledInt,
 		)
 		if execErr != nil {
 			return execErr
@@ -209,7 +213,7 @@ dispatch:
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_ = s.executeKeepAliveForNode(ctx, cand.id, cand.name, cand.accountID, cand.colabEp, cand.cliSess, cand.mode, cand.count, true)
+			_, _ = s.executeKeepAliveForNode(ctx, cand.id, cand.name, cand.accountID, cand.colabEp, cand.cliSess, cand.mode, cand.count, true, "keepalive-worker")
 		}()
 	}
 	wg.Wait()
@@ -224,10 +228,14 @@ func (s *Service) HeartbeatNode(ctx context.Context, nodeID, actor string) (Hear
 	if err != nil {
 		return HeartbeatResult{}, err
 	}
+	activeMode := string(s.effectiveMode(ctx))
+	if node.Mode != activeMode {
+		return HeartbeatResult{}, fmt.Errorf("%w: 节点属于 %s 模式，与当前运行模式（%s）不一致，已拒绝跨模式心跳探测", ErrNodeStateConflict, node.Mode, activeMode)
+	}
 	if node.Status != "running" && node.Status != "warm" {
 		return HeartbeatResult{}, fmt.Errorf("%w: 仅运行中或热池节点支持立即执行心跳探测", ErrNodeStateConflict)
 	}
-	res := s.executeKeepAliveForNode(
+	res, execErr := s.executeKeepAliveForNode(
 		ctx,
 		node.ID,
 		node.Name,
@@ -237,7 +245,11 @@ func (s *Service) HeartbeatNode(ctx context.Context, nodeID, actor string) (Hear
 		node.Mode,
 		node.KeepAliveCount,
 		false,
+		actor,
 	)
+	if execErr != nil {
+		return HeartbeatResult{}, execErr
+	}
 	statusText := "ok"
 	if !res.OK {
 		statusText = "warning"
@@ -270,7 +282,8 @@ func (s *Service) executeKeepAliveForNode(
 	nodeID, nodeName, accountID, colabEp, cliSess, mode string,
 	prevCount int,
 	automatic bool,
-) HeartbeatResult {
+	actor string,
+) (HeartbeatResult, error) {
 	now := s.nowUTC()
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 
@@ -288,7 +301,21 @@ func (s *Service) executeKeepAliveForNode(
 				created_at,COALESCE(cli_session_name,''),COALESCE(proxy_url,''),COALESCE(proxy_token_encrypted,'')`,
 			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &zeroCUT4, &prevCount, &before.created, &before.alias, &before.url, &before.token)
 	}); err != nil {
-		return heartbeatSaveFailure(nodeID, prevCount, err)
+		if errors.Is(err, sql.ErrNoRows) {
+			var exists bool
+			if qErr := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id=?)", nodeID).Scan(&exists); qErr == nil && !exists {
+				if !automatic {
+					return HeartbeatResult{}, ErrNodeNotFound
+				}
+				return heartbeatSaveFailure(nodeID, prevCount, ErrNodeNotFound), nil
+			}
+			conflictErr := fmt.Errorf("%w: 节点状态已变更，无法执行心跳探测", ErrNodeStateConflict)
+			if !automatic {
+				return HeartbeatResult{}, conflictErr
+			}
+			return heartbeatSaveFailure(nodeID, prevCount, conflictErr), nil
+		}
+		return heartbeatSaveFailure(nodeID, prevCount, err), nil
 	}
 	// 每个成功心跳将 presence 与计数各加一。两者之差变化表示另外的账号同步已经确认会话。
 	externalAtStart := presence - int64(prevCount)
@@ -306,7 +333,7 @@ func (s *Service) executeKeepAliveForNode(
 		res.ErrorMessage = err.Error()
 	}
 
-	// 场景 A：云端明确确认会话已终止回收 → 自动置 stopped + 关闭保活 + 级联下线关联推理部署 + 广播告警。
+	// 场景 A：云端明确确认会话已终止回收 → 自动置 stopped + 写入不可变 stopped_at + 清锁清令牌 + 补做停机结算 + 级联下线关联推理部署 + 广播告警。
 	if res.SessionGone {
 		saveErr := db.RunWithRetry(ctx, 5, func() error {
 			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
@@ -314,22 +341,36 @@ func (s *Service) executeKeepAliveForNode(
 				return txErr
 			}
 			defer tx.Rollback()
+			var dbNodeName, gpuType, dbCreatedAt string
+			var cuPerHour float64
 			err := tx.QueryRowContext(
 				ctx,
 				`UPDATE pool_nodes
-				 SET status = 'stopped', keep_alive_enabled = 0, verified_stopped = 1,
+				 SET status = 'stopped',
+				     stopped_at = COALESCE(NULLIF(stopped_at, ''), ?),
+				     keep_alive_enabled = 0, verified_stopped = 1,
+				     lock_holder = NULL, locked_at = NULL,
+				     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
 				     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
 				     last_keep_alive_error = '云端会话已终止回收', heartbeat_failed_at=NULL, gpu_temperature_c=NULL, updated_at = ?
 				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=?
 				   AND status IN ('running','warm') AND heartbeat_revision=? AND colab_presence_revision-keep_alive_count=?
-				 RETURNING keep_alive_count`,
-				nowISO, nodeID, mode, accountID, colabEp, ticket, externalAtStart,
-			).Scan(&prevCount)
+				 RETURNING keep_alive_count, name, gpu_type, cu_per_hour, created_at`,
+				nowISO, nowISO, nodeID, mode, accountID, colabEp, ticket, externalAtStart,
+			).Scan(&prevCount, &dbNodeName, &gpuType, &cuPerHour, &dbCreatedAt)
 			if errors.Is(err, sql.ErrNoRows) {
 				return errHeartbeatNotApplied
 			}
 			if err != nil {
 				return err
+			}
+			if sourceType == "colab" && accountID != "" {
+				if _, err := settleCloudNodeStopInTx(
+					ctx, tx, s.store.Dialect, nodeID, accountID, "", dbNodeName, gpuType, mode, cuPerHour,
+					dbCreatedAt, "保活心跳确认云端会话已终止回收", now,
+				); err != nil {
+					return err
+				}
 			}
 			if _, err := CascadeStopNodeDeploymentsInTx(ctx, tx, nodeID, "云端会话已终止回收", nowISO); err != nil {
 				return err
@@ -337,17 +378,22 @@ func (s *Service) executeKeepAliveForNode(
 			if err := RecalculateAccountBurnRateInTx(ctx, tx, accountID, mode, nowISO); err != nil {
 				return err
 			}
-			writeAuditInTx(ctx, tx, "keepalive-worker", "pool.keep_alive_session_gone", nodeID, "warning",
+			writeAuditInTx(ctx, tx, actor, "pool.keep_alive_session_gone", nodeID, "warning",
 				fmt.Sprintf("保活心跳发现节点「%s」云端会话已回收，已自动停机并级联下线关联模型", nodeName), nil, nowISO)
 			return tx.Commit()
 		})
 		if saveErr != nil {
 			if errors.Is(saveErr, errHeartbeatNotApplied) {
-				if readErr := s.store.Reader().QueryRowContext(ctx, "SELECT keep_alive_count FROM pool_nodes WHERE id=?", nodeID).Scan(&prevCount); readErr != nil && !errors.Is(readErr, sql.ErrNoRows) {
+				if readErr := s.store.Reader().QueryRowContext(ctx, "SELECT keep_alive_count FROM pool_nodes WHERE id=?", nodeID).Scan(&prevCount); errors.Is(readErr, sql.ErrNoRows) {
+					if !automatic {
+						return HeartbeatResult{}, ErrNodeNotFound
+					}
+					saveErr = ErrNodeNotFound
+				} else if readErr != nil {
 					saveErr = readErr
 				}
 			}
-			return heartbeatSaveFailure(nodeID, prevCount, saveErr)
+			return heartbeatSaveFailure(nodeID, prevCount, saveErr), nil
 		}
 		s.invalidateNodeTunnel(nodeID)
 		s.publishPoolEvent(ctx, map[string]any{
@@ -365,7 +411,7 @@ func (s *Service) executeKeepAliveForNode(
 			KeepAliveCount: prevCount,
 			ErrorMessage:   "云端会话已终止回收",
 			Message:        fmt.Sprintf("节点「%s」云端会话已终止回收，已自动标记停机并级联下线关联部署", nodeName),
-		}
+		}, nil
 	}
 
 	// 场景 B：瞬时网络抖动或临时报错 → 写入脱敏告警并记录退避（绝不篡改 last_keep_alive_at 与 status）。
@@ -381,12 +427,19 @@ func (s *Service) executeKeepAliveForNode(
 				AND colab_presence_revision-keep_alive_count=? AND heartbeat_result_revision<? RETURNING keep_alive_count`,
 				safeErr, ticket, nowISO, nowISO, nodeID, mode, accountID, colabEp, externalAtStart, ticket).Scan(&prevCount)
 			if errors.Is(err, sql.ErrNoRows) {
-				return s.store.Reader().QueryRowContext(ctx, "SELECT keep_alive_count FROM pool_nodes WHERE id=?", nodeID).Scan(&prevCount)
+				readErr := s.store.Reader().QueryRowContext(ctx, "SELECT keep_alive_count FROM pool_nodes WHERE id=?", nodeID).Scan(&prevCount)
+				if errors.Is(readErr, sql.ErrNoRows) {
+					return ErrNodeNotFound
+				}
+				return readErr
 			}
 			return err
 		})
 		if saveErr != nil {
-			return heartbeatSaveFailure(nodeID, prevCount, saveErr)
+			if errors.Is(saveErr, ErrNodeNotFound) && !automatic {
+				return HeartbeatResult{}, ErrNodeNotFound
+			}
+			return heartbeatSaveFailure(nodeID, prevCount, saveErr), nil
 		}
 		aliveOnFailure := sourceType != "ssh"
 		msg := fmt.Sprintf("节点「%s」本次心跳探测失败：%s", nodeName, safeErr)
@@ -400,7 +453,7 @@ func (s *Service) executeKeepAliveForNode(
 			KeepAliveCount: prevCount,
 			ErrorMessage:   safeErr,
 			Message:        msg,
-		}
+		}, nil
 	}
 
 	// 场景 C：保活成功 → 无论有无 Telemetry 均强制落库刷新后的 proxy_url / proxy_token_encrypted / proxy_token_expires_at（BUG-V2-03）。
@@ -408,7 +461,7 @@ func (s *Service) executeKeepAliveForNode(
 	if res.ProxyToken != "" && s.vault != nil {
 		enc, err := s.vault.Encrypt(res.ProxyToken)
 		if err != nil {
-			return heartbeatSaveFailure(nodeID, prevCount, err)
+			return heartbeatSaveFailure(nodeID, prevCount, err), nil
 		}
 		encProxyToken = enc
 	}
@@ -460,12 +513,18 @@ func (s *Service) executeKeepAliveForNode(
 		return tx.Commit()
 	})
 	if saveErr != nil {
-		return heartbeatSaveFailure(nodeID, prevCount, saveErr)
+		if errors.Is(saveErr, errHeartbeatNotApplied) && !automatic {
+			var exists bool
+			if qErr := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id=?)", nodeID).Scan(&exists); qErr == nil && !exists {
+				return HeartbeatResult{}, ErrNodeNotFound
+			}
+		}
+		return heartbeatSaveFailure(nodeID, prevCount, saveErr), nil
 	}
 	hb.OK, hb.Alive = true, true
 	hb.VRAMPercent = CalcVRAMPercent(hb.VRAMUsedGB, hb.VRAMTotalGB)
 	hb.Message = fmt.Sprintf("节点「%s」保活心跳成功（累计 %d 次）", nodeName, hb.KeepAliveCount)
-	return hb
+	return hb, nil
 }
 
 type heartbeatTimes struct{ keepAlive, heartbeat, updated string }
@@ -528,7 +587,17 @@ func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket 
 var errHeartbeatNotApplied = errors.New("节点状态已被其他云端观测更新，本次心跳结果未应用")
 
 func heartbeatSaveFailure(nodeID string, count int, err error) HeartbeatResult {
-	message := "心跳结果未保存：" + SanitizeLogError(err.Error(), 200)
+	var message string
+	switch {
+	case errors.Is(err, sql.ErrNoRows), errors.Is(err, ErrNodeNotFound):
+		message = "节点记录已不存在或状态已变更，本次心跳结果未保存"
+	case errors.Is(err, errHeartbeatNotApplied):
+		message = errHeartbeatNotApplied.Error()
+	case errors.Is(err, ErrNodeStateConflict):
+		message = err.Error()
+	default:
+		message = "心跳结果未保存：" + core.HumanizeInternalError("数据库暂不可用，请稍后重试", err)
+	}
 	return HeartbeatResult{NodeID: nodeID, KeepAliveCount: count, Message: message, ErrorMessage: message}
 }
 

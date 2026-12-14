@@ -5,7 +5,8 @@ import { ArrowUpRight, TriangleAlert, ChevronDown, ChevronUp, Clock, Cpu, Eye, H
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
-import { formatDateTime, formatShortTime } from "@/shared/utils/format";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { formatDateTime, formatShortTime, maskPrivacyText, type PrivacyMaskTarget } from "@/shared/utils/format";
 import { isActiveRacerTask, isWonTask } from "./taskStatus";
 
 type RacerTaskOut = components["schemas"]["RacerTaskOut"];
@@ -20,9 +21,16 @@ const props = withDefaults(
     retryingTaskId?: string | null;
     retryBlockReasons: Record<string, string>;
     deletingTaskId?: string | null;
+    privacyTargets?: ReadonlyArray<PrivacyMaskTarget>;
   }>(),
-  { loading: false, clearing: false, retryingTaskId: null, deletingTaskId: null }
+  { loading: false, clearing: false, retryingTaskId: null, deletingTaskId: null, privacyTargets: () => [] }
 );
+
+const ui = useUiStore();
+
+function maskTaskText(raw: string | null | undefined): string {
+  return maskPrivacyText(raw, ui.privacyMask, props.privacyTargets);
+}
 
 const emit = defineEmits<{
   (e: "select", taskId: string): void;
@@ -147,7 +155,7 @@ function taskRounds(task: RacerTaskOut): number {
 
         <div class="task-title">
           <button type="button" class="task-name" :aria-pressed="selectedTaskId === task.id"
-            @click.stop="emit('select', task.id)">{{ task.name }}</button>
+            @click.stop="emit('select', task.id)">{{ maskTaskText(task.name) }}</button>
           <StatusBadge :label="taskStatusMeta(task).label" :tone="taskStatusMeta(task).tone"
             :pulse="taskStatusMeta(task).pulse" dot size="sm" />
           <span v-if="selectedTaskId === task.id" class="replaying">
@@ -178,7 +186,7 @@ function taskRounds(task: RacerTaskOut): number {
 
         <p v-if="retryBlockReasons[task.id]" class="blocked-reason">{{ retryBlockReasons[task.id] }}</p>
         <p v-if="task.zero_cu_t4 && task.status === 'failed'" class="quota-failure">
-          {{ task.logs?.find(entry => entry.type === "task_failed")?.message }}
+          {{ maskTaskText(task.logs?.find(entry => entry.type === "task_failed")?.message) }}
         </p>
         <div v-if="unconfirmedTasks.has(task.id)" class="recheck-notice" @click.stop>
           <TriangleAlert aria-hidden="true" />

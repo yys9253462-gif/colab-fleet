@@ -115,7 +115,12 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc, err = BuildHTTPClient(opts.DialContext, opts.OutboundProxyURL, timeout)
+		outboundProxy := opts.OutboundProxyURL
+		if opts.DialContext != nil {
+			// 自定义拨号器（如区域代理池）生效时屏蔽静态代理地址，杜绝双代理叠加。
+			outboundProxy = ""
+		}
+		hc, err = BuildHTTPClient(opts.DialContext, outboundProxy, timeout)
 		if err != nil {
 			return nil, err
 		}

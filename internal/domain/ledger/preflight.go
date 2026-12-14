@@ -74,7 +74,11 @@ func (s *Service) GetPreflight(ctx context.Context) (PreflightReportOut, error) 
 
 // 同账号、同到期时间的有效余额先在库内汇总。历史时间可能带时区或小数秒，按 UTC 时刻判断 (now, now+14天]。
 func (s *Service) preflightExpiry(ctx context.Context, now time.Time) (float64, int, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `
+	return s.preflightExpiryWithReader(ctx, s.store.Reader(), now)
+}
+
+func (s *Service) preflightExpiryWithReader(ctx context.Context, reader ledgerReader, now time.Time) (float64, int, error) {
+	rows, err := reader.QueryContext(ctx, `
 		SELECT b.account_id, b.expires_at, SUM(b.remaining_cu)
 		FROM cu_batches b JOIN accounts ON accounts.id = b.account_id
 		WHERE b.remaining_cu > 0 AND accounts.status IN ('active','cooldown')
@@ -129,7 +133,15 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 
 	now := s.nowUTC()
 	nowISO := now.Format("2006-01-02T15:04:05Z")
-	sevenDaysAgo := now.AddDate(0, 0, -7).Format("2006-01-02T15:04:05Z")
+	sevenDaysAgo := now.AddDate(0, 0, -7)
+	sevenDaysAgoKey := formatUTCTimelineKey(sevenDaysAgo)
+
+	tx, err := s.beginReadSnapshot(ctx)
+	if err != nil {
+		return PreflightReportOut{}, fmt.Errorf("开启系统体检只读快照失败: %w", err)
+	}
+	defer tx.Rollback()
+	mode = s.resolveModeWithReader(ctx, tx, "")
 
 	report := PreflightReportOut{
 		Checks:             make([]PreflightCheckItem, 0, 6),
@@ -139,14 +151,13 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		CheckedAt:          nowISO,
 	}
 
-	// SQL 1：单次往返合并 8 张核心表行数 + 管理员安全态 + 有效会话 + 近 7 天失败登录（原 11 条 SQL 合为 1 条）。
+	// SQL 1：单次往返合并 8 张核心表行数 + 管理员安全态 + 有效会话 + 近 7 天失败登录（统一时间轴键）。
 	var (
 		cntAccounts, cntPoolNodes, cntDeployments, cntLedger   int
 		cntAudits, cntProxies, cntGatewayKeys, cntAdminSession int
-		initialized, usingDefault                              int
+		initialized, usingDefault, nonCanonicalFailed          int
 	)
-	reader := s.store.Reader()
-	coreErr := reader.QueryRowContext(
+	coreErr := tx.QueryRowContext(
 		ctx,
 		`SELECT
 		   (SELECT COUNT(1) FROM accounts),
@@ -160,16 +171,39 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		   (SELECT COUNT(1) FROM admin_auth WHERE id = 1),
 		   (SELECT COALESCE(MAX(using_default_password), 0) FROM admin_auth WHERE id = 1),
 		   (SELECT COUNT(1) FROM admin_sessions WHERE revoked = 0 AND expires_at > ?),
-		   (SELECT COUNT(1) FROM audit_logs WHERE action = 'auth.login_failed' AND created_at >= ?)`,
-		nowISO, sevenDaysAgo,
+		   (SELECT COUNT(1) FROM audit_logs WHERE action = 'auth.login_failed' AND `+utcTimelineIsCanonicalSQL+` AND (`+utcTimelineKeySQL+`) >= ?),
+		   (SELECT CASE WHEN EXISTS(SELECT 1 FROM audit_logs WHERE action = 'auth.login_failed' AND NOT (`+utcTimelineIsCanonicalSQL+`)) THEN 1 ELSE 0 END)`,
+		nowISO, sevenDaysAgoKey,
 	).Scan(
 		&cntAccounts, &cntPoolNodes, &cntDeployments, &cntLedger,
 		&cntAudits, &cntProxies, &cntGatewayKeys, &cntAdminSession,
 		&initialized, &usingDefault, &report.ActiveSessionsCount, &report.RecentFailedLogins,
+		&nonCanonicalFailed,
 	)
 	if coreErr != nil {
 		// 查询失败时各项均为 0，若继续会误报"管理员口令未初始化"等结论，直接返回错误。
 		return report, fmt.Errorf("读取系统核心状态失败: %w", coreErr)
+	}
+	if nonCanonicalFailed != 0 {
+		rows, qErr := tx.QueryContext(ctx, `SELECT created_at FROM audit_logs WHERE action = 'auth.login_failed' AND NOT (`+utcTimelineIsCanonicalSQL+`)`)
+		if qErr != nil {
+			return report, fmt.Errorf("读取非标准时间失败登录记录失败: %w", qErr)
+		}
+		for rows.Next() {
+			var rawTS string
+			if scanErr := rows.Scan(&rawTS); scanErr != nil {
+				rows.Close()
+				return report, fmt.Errorf("读取非标准时间失败登录记录失败: %w", scanErr)
+			}
+			if parsed, ok := parseLedgerTimelineUTC(rawTS); ok && !parsed.Before(sevenDaysAgo) {
+				report.RecentFailedLogins++
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			return report, fmt.Errorf("读取非标准时间失败登录记录失败: %w", rowsErr)
+		}
+		rows.Close()
 	}
 	report.TableCounts["accounts"] = cntAccounts
 	report.TableCounts["pool_nodes"] = cntPoolNodes
@@ -181,21 +215,21 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 	report.TableCounts["admin_sessions"] = cntAdminSession
 
 	if s.store != nil && s.store.Dialect == db.DialectPostgres {
-		_ = reader.QueryRowContext(ctx, `SELECT COALESCE(pg_database_size(current_database()), 0)`).Scan(&report.DBSizeBytes)
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(pg_database_size(current_database()), 0)`).Scan(&report.DBSizeBytes)
 	} else if s.settings.DBPath != "" {
 		if fi, err := os.Stat(s.settings.DBPath); err == nil {
 			report.DBSizeBytes = fi.Size()
 		}
 	}
 
-	// SQL 2：单次往返合并算力来源、代理池、在线/游离节点与活跃部署/密钥统计（原 8 条 SQL 合为 1 条）。
+	// SQL 2：单次往返合并算力来源、代理池、在线/游离节点与活跃部署/密钥统计（严禁吞错返回假零结果或写入缓存）。
 	var (
 		activeAccs, sshNodes         int
 		enabledProxies, healthyProxy int
 		onlineNodes, orphanNodes     int
 		runningDeps, activeKeys      int
 	)
-	_ = reader.QueryRowContext(
+	if stateErr := tx.QueryRowContext(
 		ctx,
 		`SELECT
 		   (SELECT COUNT(1) FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid')),
@@ -212,12 +246,17 @@ func (s *Service) GetPreflightWithFresh(ctx context.Context, fresh bool) (Prefli
 		&enabledProxies, &healthyProxy,
 		&onlineNodes, &orphanNodes,
 		&runningDeps, &activeKeys,
-	)
+	); stateErr != nil {
+		return report, fmt.Errorf("读取系统运行态统计失败: %w", stateErr)
+	}
 
 	// SQL 3：只统计活跃且余额已公开账号的临期批次，读取失败时不缓存空结果。
-	amount, accounts, err := s.preflightExpiry(ctx, now)
+	amount, accounts, err := s.preflightExpiryWithReader(ctx, tx, now)
 	if err != nil {
 		return report, fmt.Errorf("读取临期计算单元失败: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return report, fmt.Errorf("提交系统体检只读快照失败: %w", err)
 	}
 	report.ExpiringSoonCU, report.ExpiringAccountsCount = amount, accounts
 

@@ -54,7 +54,17 @@ const restoreSelection = shallowRef<RestoreSelection | null>(null);
 const lastRestoreResult = ref<BackupRestoreResult | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const readingFile = ref(false);
+const validatingText = ref(false);
 let activeReader: FileReader | null = null;
+let validateTimer: number | null = null;
+
+function cancelValidateTimer(): void {
+  if (validateTimer !== null) {
+    window.clearTimeout(validateTimer);
+    validateTimer = null;
+  }
+  validatingText.value = false;
+}
 
 const exportMutation = useMutation({
   mutationFn: () => apiFetch<RedactedBackupSnapshot>("/api/system/backup"),
@@ -85,19 +95,20 @@ const restoreMutation = useMutation({
     if (restoreSelection.value === selection) {
       lastRestoreResult.value = res;
       restoreSelection.value = null;
-      ui.notify("success", res.message || "脱敏配置快照已原子恢复");
     }
+    // 即使在恢复期间切换了设置页签，也必须发出全局结果通知，绝不静默吞掉回执。
+    ui.notify("success", res.message || "脱敏配置快照已原子恢复");
     // 旧页签的首次读取可能晚于恢复。先取消这些查询，避免旧结果把缓存重新标成最新。
     const affected = new Set([
       "system-settings", "settings-gateway-config", "gateway-config", "recipes-catalog",
-      "racer-presets", "workbench-snippets", "accounts-summary", "system-preflight"
+      "racer-presets", "workbench-snippets", "accounts-summary", "system-preflight",
+      "ledger-summary", "ledger-records", "ledger-audit"
     ]);
     const filters = { predicate: (q: { queryKey: readonly unknown[] }) => affected.has(String(q.queryKey[0])) };
     await queryClient.cancelQueries(filters);
     await queryClient.invalidateQueries(filters);
   },
-  onError: (err, selection) => {
-    if (restoreSelection.value !== selection) return;
+  onError: (err) => {
     ui.notify(
       "error",
       "恢复配置快照失败",
@@ -186,6 +197,7 @@ function handleDropFile(ev: DragEvent): void {
 }
 
 function clearImportDraft(): void {
+  cancelValidateTimer();
   const reader = activeReader;
   activeReader = null;
   readingFile.value = false;
@@ -205,11 +217,22 @@ function editImportText(event: Event): void {
   const text = (event.target as HTMLTextAreaElement).value;
   clearImportDraft();
   importRawText.value = text;
-  validateBackupText(text);
+  if (!text.trim()) return;
+  // 粘贴或增删接近 2MB 上限的备份文本时做 250ms 防抖校验，避免逐字触发全量正则与 JSON 解析卡顿主线程。
+  validatingText.value = true;
+  validateTimer = window.setTimeout(() => {
+    validateTimer = null;
+    validatingText.value = false;
+    validateBackupText(importRawText.value);
+  }, 250);
 }
 
 function requestRestore(): void {
-  if (readingFile.value || !parsedSnapshot.value || parseError.value || restoreMutation.isPending.value) return;
+  if (validateTimer !== null) {
+    cancelValidateTimer();
+    validateBackupText(importRawText.value);
+  }
+  if (readingFile.value || validatingText.value || !parsedSnapshot.value || parseError.value || restoreMutation.isPending.value) return;
   restoreSelection.value = { snapshot: parsedSnapshot.value, filename: importFileName.value };
 }
 
@@ -499,12 +522,12 @@ const restoreWarnings = computed(() => {
 
         <button
           type="button"
-          :disabled="readingFile || !parsedSnapshot || Boolean(parseError) || restoreMutation.isPending.value"
+          :disabled="readingFile || validatingText || !parsedSnapshot || Boolean(parseError) || restoreMutation.isPending.value"
           class="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-500/40 bg-indigo-500/12 px-4 py-2.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-45 dark:text-indigo-300"
           @click="requestRestore"
         >
           <ArchiveRestore class="h-4 w-4" />
-          {{ readingFile ? "正在读取备份文件…" : parsedSnapshot ? "确认并原子恢复上方配置快照" : "请先选择或粘贴有效的脱敏备份文件" }}
+          {{ readingFile ? "正在读取备份文件…" : validatingText ? "正在校验快照内容…" : parsedSnapshot ? "确认并原子恢复上方配置快照" : "请先选择或粘贴有效的脱敏备份文件" }}
         </button>
       </section>
     </div>

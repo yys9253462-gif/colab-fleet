@@ -164,6 +164,52 @@ STUB
   [[ ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
   grep -Fq '重载宿主机 Nginx 失败，内存可能仍保留已删除的临时站点' "$lab/log"
   echo '通过 宿主机 Nginx 清理重载失败保留签发结果并告警'
+  # 6) E-10 回归：在 if 条件（禁用 set -e）下调用时，mktemp 失败或返回空文件名严禁空串恒等误判下单。
+  : >"$lab/calls"
+  rm -f -- "$lab/out6.pem" "$lab/out6b.pem"
+  if (
+    mktemp() {
+      if [[ $* == *acme-challenge/fleet-ip-* ]]; then return 1; fi
+      command mktemp "$@"
+    }
+    curl() { return 22; }
+    issue_ip_via_host_nginx "$lab/out6.pem"
+  ) >"$lab/log" 2>&1; then
+    echo '错误：if 条件下 mktemp 失败不应误判自检通过' >&2; exit 1
+  fi
+  [[ ! -s $lab/out6.pem && ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
+  grep -Fq '创建宿主机 Nginx 临时自检探针失败' "$lab/log"
+  if (
+    mktemp() {
+      if [[ $* == *acme-challenge/fleet-ip-* ]]; then printf '%s/\n' "$lab/webroot"; return 0; fi
+      command mktemp "$@"
+    }
+    curl() { return 22; }
+    issue_ip_via_host_nginx "$lab/out6b.pem"
+  ) >"$lab/log" 2>&1; then
+    echo '错误：mktemp 返回空文件名时不应放行下单' >&2; exit 1
+  fi
+  [[ ! -s $lab/out6b.pem && ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
+  grep -Fq '创建宿主机 Nginx 临时自检探针失败' "$lab/log"
+  echo '通过 if 条件禁用 set -e 时 mktemp 失败与空文件名均阻断下单并清理现场'
+  # 7) E-10 中断清理回归：探针文件残留时 ip_nginx_cleanup 须先删探针再安全删除空验证目录。
+  (
+    local abort_dir abort_probe
+    abort_dir=$(mktemp -d "$lab/webroot/abort-XXXXXXXX")
+    mkdir -p "$abort_dir/.well-known/acme-challenge"
+    abort_probe="$abort_dir/.well-known/acme-challenge/fleet-ip-leftover"
+    printf 'token' >"$abort_probe"
+    printf '%s\n' "$ip_nginx_marker" >"$tmp/ip-nginx-challenge.conf"
+    cp "$tmp/ip-nginx-challenge.conf" "$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
+    ip_nginx_challenge="$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
+    ip_nginx_webroot="$abort_dir"
+    ip_nginx_webroot_id=$(command stat -c '%d:%i' "$abort_dir")
+    ip_nginx_probe="$abort_probe"
+    ip_nginx_reloaded=0
+    ip_nginx_cleanup
+    [[ ! -e $abort_probe && ! -e $abort_dir ]]
+  )
+  echo '通过 异常中断清理同步删除自检探针并回收临时目录'
 )
 if [[ ${2:-} == --nginx-only ]]; then
   test_host_nginx_challenge

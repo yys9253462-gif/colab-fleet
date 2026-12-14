@@ -86,21 +86,14 @@ func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 			}
 			// 非活跃账号同步必然因冻结被拒，即使 include_disabled 也只能如实跳过，不再记为失败。
 			if row.status != "active" {
-				bal := round2(row.bal)
+				bal := round4(row.bal)
 				items[i] = SyncAllItem{AccountID: row.id, Alias: row.alias, OK: true, Skipped: true, CUBalance: &bal, Status: row.status, Error: "账号非活跃状态，已自动跳过"}
 				return
 			}
-			if !input.IncludeDisabled {
-				if row.status != "active" {
-					bal := round2(row.bal)
-					items[i] = SyncAllItem{AccountID: row.id, Alias: row.alias, OK: true, Skipped: true, CUBalance: &bal, Status: row.status, Error: "账号非活跃状态，已自动跳过"}
-					return
-				}
-				if row.role == "storage" {
-					bal := round2(row.bal)
-					items[i] = SyncAllItem{AccountID: row.id, Alias: row.alias, OK: true, Skipped: true, CUBalance: &bal, Status: row.status, Error: "纯存储角色账号无需同步云端算力，已跳过"}
-					return
-				}
+			if !input.IncludeDisabled && row.role == "storage" {
+				bal := round4(row.bal)
+				items[i] = SyncAllItem{AccountID: row.id, Alias: row.alias, OK: true, Skipped: true, CUBalance: &bal, Status: row.status, Error: "纯存储角色账号无需同步云端算力，已跳过"}
+				return
 			}
 
 			sem <- struct{}{}
@@ -111,7 +104,7 @@ func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 
 			res, syncErr := s.SyncAccount(callCtx, row.id, actor)
 			if syncErr != nil {
-				bal := round2(row.bal)
+				bal := round4(row.bal)
 				items[i] = SyncAllItem{
 					AccountID: row.id,
 					Alias:     row.alias,
@@ -122,7 +115,7 @@ func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 				}
 				return
 			}
-			bal := round2(res.Account.CUBalance)
+			bal := round4(res.Account.CUBalance)
 			items[i] = SyncAllItem{
 				AccountID:        row.id,
 				Alias:            res.Account.Alias,
@@ -239,7 +232,7 @@ func (s *Service) runReconcile(ctx context.Context, interval time.Duration) (*Re
 	}
 
 	if err := s.cleanupCLIEnvironments(ctx); err != nil {
-		return nil, interval, err
+		slog.Warn("后台定时账单对账前置清理过期 CLI 环境部分失败，继续执行全池账单对账", "error", colab.RedactSecrets(err.Error()))
 	}
 	targetIDs, next, err := s.reconcileSchedule(ctx, interval)
 	if err != nil {

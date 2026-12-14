@@ -70,11 +70,7 @@ class AccountBatchLifecycleTest(unittest.TestCase):
                     # 使用真实服务时钟。到期后先观察没有任何交互的浏览器，再用独立 GET 读取后端。
                     remaining_ms = int((cutoff - datetime.now(timezone.utc)).total_seconds() * 1000)
                     self.assertGreater(remaining_ms, 0, "夹具未能在到期前完成初次观察")
-                    page.wait_for_timeout(remaining_ms + 120)
-                    try:
-                        expect(balance).to_contain_text("22.0 计算单元", timeout=3000)
-                    except AssertionError:
-                        pass
+                    expect(balance).to_contain_text("22.0 计算单元", timeout=remaining_ms + 3500)
                     observed = (balance.get_by_text("22.0 计算单元", exact=True).count(),
                                 expiring.get_by_text("0.0 计算单元", exact=True).count(),
                                 totals.get_by_text("1 笔", exact=True).count(),
@@ -131,11 +127,7 @@ class AccountBatchLifecycleTest(unittest.TestCase):
                     expect(expiring).to_contain_text("0.0 计算单元")
                     remaining = int((entrance - datetime.now(timezone.utc)).total_seconds() * 1000)
                     self.assertGreater(remaining, 0)
-                    page.wait_for_timeout(remaining + 120)
-                    try:
-                        expect(expiring).to_contain_text("13.0 计算单元", timeout=3000)
-                    except AssertionError:
-                        pass
+                    expect(expiring).to_contain_text("13.0 计算单元", timeout=remaining + 3500)
                     observed = (expiring.get_by_text("13.0 计算单元", exact=True).count(),
                                 dlg.get_by_role("button", name="去消纳", exact=True).count(),
                                 block(dlg, "进入临期窗口").get_by_text(re.compile("临期.*剩 14 天")).count())

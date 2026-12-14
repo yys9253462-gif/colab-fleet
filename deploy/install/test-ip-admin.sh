@@ -37,6 +37,25 @@ with http.server.HTTPServer(("127.0.0.1",0),Status) as srv:
     assert not pathlib.Path("nexus_v2.db").exists()
     pathlib.Path("nexus_v2.db").symlink_to("saved.db")
     check(False)
+    pathlib.Path("nexus_v2.db").unlink()
+    pathlib.Path("saved.db").rename("nexus_v2.db")
+    check(True)
+    # 15-F-09：拦截父目录符号链接、WAL/SHM/journal 伴生符号链接与硬链接。
+    pathlib.Path("target.bin").write_bytes(b"sidecar")
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = pathlib.Path("nexus_v2.db" + suffix)
+        side.symlink_to("target.bin")
+        check(False)
+        side.unlink()
+    pathlib.Path("hardlink.db").hardlink_to("nexus_v2.db")
+    check(False)
+    pathlib.Path("hardlink.db").unlink()
+    linked_dir = pathlib.Path("linked-data")
+    linked_dir.symlink_to(pathlib.Path.cwd())
+    r = subprocess.run(["bash", "-eu", "-c", script + "\nensure_admin"], env={
+        "port": str(srv.server_port), "data": str(linked_dir), "PATH": "/usr/bin:/bin"
+    }, stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+    assert r.returncode != 0, "未拦截符号链接父目录"
     srv.shutdown()
-print("通过 匿名状态隐藏默认标记时，由本机只读核验独立管理员口令")
+print("通过 匿名状态隐藏默认标记时，由本机只读核验独立管理员口令（含父目录与 WAL/SHM 防护）")
 PY

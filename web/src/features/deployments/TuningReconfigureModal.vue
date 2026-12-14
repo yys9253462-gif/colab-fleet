@@ -342,6 +342,15 @@ async function handleSave(): Promise<void> {
 
 const hostIsSsh = computed(() => isSshNode(props.hostNode));
 
+// 内联隐私打码（避免为仅作用于副标题的脱敏逻辑引入额外外部依赖，保持隔离单测稳定）
+function displayNodeName(name?: string | null): string {
+  const raw = name || "";
+  if (!ui.privacyMask || !raw) return raw;
+  const letters = Array.from(raw);
+  if (letters.length < 4) return (letters.length > 1 ? letters[0] : "") + "****";
+  return letters.slice(0, 2).join("") + "****" + letters[letters.length - 1];
+}
+
 const modalTitle = computed(() => {
   if (protocol.value === "openai-video") return "视频生成 · 参数热调";
   if (protocol.value === "openai-image") return "图像生成 · 参数热调";
@@ -364,7 +373,7 @@ const engineBadgeLabel = computed(() => {
   <ModalDialog
     :open="open"
     :title="modalTitle"
-    :subtitle="deployment ? `${deployment.model_name} · ${deployment.node_name}` : ''"
+    :subtitle="deployment ? `${deployment.model_name} · ${displayNodeName(deployment.node_name)}` : ''"
     size="lg"
     width-class="max-w-2xl [overflow-wrap:anywhere]"
     :busy="saving"
@@ -599,6 +608,17 @@ const engineBadgeLabel = computed(() => {
           </label>
         </div>
 
+        <div
+          v-if="hardwareBlocked"
+          role="alert"
+          class="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-rose-700 dark:text-rose-300"
+        >
+          <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0" />
+          <span>
+            当前承载显卡{{ hostNode?.gpu_type ? `（${hostNode.gpu_type}）` : "" }}不支持 NVFP4 键值缓存量化（仅适用于 G4 Blackwell 架构显卡），无法强制覆盖，请切换其他精度档位。
+          </span>
+        </div>
+
         <div v-if="deployment?.quant_param_key && realQuantOptions.length > 0" class="space-y-1.5">
           <span class="tuning-label">模型精度与量化档位</span>
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -660,10 +680,10 @@ const engineBadgeLabel = computed(() => {
             ? "正在生效..."
             : activeTab === "hot"
             ? "保存并立即热生效（零中断）"
-            : !reconfigVramCheck
-            ? (loading ? "正在核算显存…" : "等待显存估算")
             : hardwareBlocked
             ? "当前显卡不支持 NVFP4 缓存，请切换精度"
+            : !reconfigVramCheck
+            ? (loading ? "正在核算显存…" : "等待显存估算")
             : reconfigBlocked
             ? "显存超红线（请降档或勾选覆盖）"
             : reconfigDirty

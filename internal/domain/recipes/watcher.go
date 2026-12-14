@@ -108,22 +108,22 @@ func resolveHFEnvFromOS() (hfEndpoint, hfToken string) {
 	return hfEndpoint, hfToken
 }
 
-// expectedLogFileForDeployment 根据部署所使用的引擎类型与端口推导唯一对应的远端日志文件，严防串读旧部署日志。
+// expectedLogFileForDeployment 根据部署所使用的引擎类型与端口推导唯一对应的远端日志文件名（由探针在当前用户私有 0700 目录解析），严防串读旧部署日志。
 func expectedLogFileForDeployment(dep RecipeDeploymentOut, port int) string {
 	switch strings.ToLower(strings.TrimSpace(dep.EngineType)) {
 	case "custom":
-		return fmt.Sprintf("/tmp/nexus_custom_%d.log", port)
+		return fmt.Sprintf("nexus_custom_%d.log", port)
 	case string(catalog.EngineVLLM):
-		return fmt.Sprintf("/tmp/nexus_vllm_%d.log", port)
+		return fmt.Sprintf("nexus_vllm_%d.log", port)
 	case string(catalog.EngineLlamaServer), "gguf", "llama.cpp":
-		return fmt.Sprintf("/tmp/nexus_gguf_%d.log", port)
+		return fmt.Sprintf("nexus_gguf_%d.log", port)
 	case string(catalog.EngineDiffusersImage), string(catalog.EngineDiffusersVideo),
 		string(catalog.EngineTTSServer), string(catalog.EngineAudioServer):
-		return fmt.Sprintf("/tmp/nexus_mm_%d.log", port)
+		return fmt.Sprintf("nexus_mm_%d.log", port)
 	default:
 		if dep.TuningProtocol != "" && dep.TuningProtocol != string(catalog.ProtocolChat) {
-			return fmt.Sprintf("/tmp/nexus_mm_%d.log", port)
+			return fmt.Sprintf("nexus_mm_%d.log", port)
 		}
-		return fmt.Sprintf("/tmp/nexus_vllm_%d.log", port)
+		return fmt.Sprintf("nexus_vllm_%d.log", port)
 	}
 }

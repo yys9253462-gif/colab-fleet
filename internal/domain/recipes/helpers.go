@@ -201,8 +201,16 @@ func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
 	if cfg.Speed != nil && (*cfg.Speed < 0.25 || *cfg.Speed > 4.0) {
 		return fmt.Errorf("%w: speed 必须在 0.25~4.0 之间", ErrBadRequest)
 	}
-	if cfg.ResponseFormat != nil && *cfg.ResponseFormat != "wav" && *cfg.ResponseFormat != "mp3" {
-		return fmt.Errorf("%w: response_format 仅支持 wav 或 mp3", ErrBadRequest)
+	if cfg.ResponseFormat != nil {
+		rf := strings.ToLower(strings.TrimSpace(*cfg.ResponseFormat))
+		if proto == "audio-transcriptions" {
+			if rf != "json" && rf != "text" && rf != "srt" && rf != "vtt" {
+				return fmt.Errorf("%w: 语音转写 response_format 仅支持 json、text、srt 或 vtt", ErrBadRequest)
+			}
+			*cfg.ResponseFormat = rf
+		} else if *cfg.ResponseFormat != "wav" && *cfg.ResponseFormat != "mp3" {
+			return fmt.Errorf("%w: response_format 仅支持 wav 或 mp3", ErrBadRequest)
+		}
 	}
 	return nil
 }

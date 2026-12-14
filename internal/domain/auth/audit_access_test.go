@@ -38,7 +38,7 @@ func TestAuditAuthenticationEvents(t *testing.T) {
 	if err = s.ChangePassword(ctx, next, old, token); !errors.Is(err, ErrRateLimited) {
 		t.Error("已限制的来源不应继续尝试改密")
 	}
-	if err = s.ChangePassword(t.Context(), strings.Repeat("a", 129), next, token); !errors.Is(err, ErrWeakPassword) {
-		t.Error("未拒绝过长输入")
+	if err = s.ChangePassword(t.Context(), strings.Repeat("a", 129), next, token); !errors.Is(err, ErrPasswordTooLong) {
+		t.Errorf("未以超长口令错误拒绝过长输入，实际 %v", err)
 	}
 }

@@ -34,6 +34,11 @@ func (c AudioControls) SupportsCustomVoice() bool {
 	return c.Clone || strings.TrimSpace(c.TrainFamily) != ""
 }
 
+// IsKnown 返回当前控制对象是否对应已知内置语音/音乐合成模型家族。
+func (c AudioControls) IsKnown() bool {
+	return c.Speed || c.Steps || c.Seed || c.Clone || strings.TrimSpace(c.TrainFamily) != "" || strings.TrimSpace(c.voice) != ""
+}
+
 // ValidateCustomVoice 校验指定的自定义或训练音色是否与当前模型兼容，不兼容时返回明确中文说明。
 func (c AudioControls) ValidateCustomVoice(custom CustomVoiceSpec) error {
 	kind := strings.ToLower(strings.TrimSpace(custom.Kind))
@@ -100,6 +105,11 @@ func (c AudioControls) ValidateWithCustomVoice(
 
 func (c AudioControls) validateVoiceWithCustom(voice string, resolveCustom func(voice string) (CustomVoiceSpec, bool, error)) error {
 	if isDefaultVoiceAlias(voice) {
+		return nil
+	}
+	// 纯曲风/文本描述型模型（如 MiniMax-Music3，既不支持克隆也不支持训练音色）直接放行自由描述词，
+	// 避免描述词碰巧与「我的音色」库中某条跨系列记录重名时被误拦。
+	if c.voice == "description" && !c.SupportsCustomVoice() {
 		return nil
 	}
 	if resolveCustom != nil {

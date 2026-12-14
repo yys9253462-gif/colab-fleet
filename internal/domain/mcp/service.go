@@ -35,6 +35,12 @@ const (
 	maxUnauthAuditGlobalPerWindow = 30
 	// maxUnauthAuditTrackedIPs 来源限流表最大追踪键数量，防止随机来源地址打爆内存。
 	maxUnauthAuditTrackedIPs = 1024
+	// maxAnonAuthAttemptsPerIPPerWindow 单来源 IP 在单窗口内允许触发匿名/无效鉴权尝试的上限（超限后在查库前直接返 429）。
+	maxAnonAuthAttemptsPerIPPerWindow = 60
+	// maxIdentifiedRejectAuditPerKeyPerWindow 已识别过期密钥 401 或 403/429 拒绝审计单键每窗口采样上限。
+	maxIdentifiedRejectAuditPerKeyPerWindow = 10
+	// maxIdentifiedRejectAuditGlobalPerWindow 已识别过期密钥 401 或 403/429 拒绝审计独立全局上限（与匿名 401 桶完全隔离防饿死）。
+	maxIdentifiedRejectAuditGlobalPerWindow = 120
 )
 
 // ErrWriteScopeRequired 表示当前密钥仅拥有只读权限（mcp_read），被禁止调用写操作或远端触达工具。
@@ -169,18 +175,32 @@ type unauthAuditBucket struct {
 	count       int
 }
 
-// unauthAuditLimiter 对未认证 401 审计写入实施按来源地址与全局双上限限流，防止公网匿名洪峰打满写锁或撑爆审计表。
+// unauthAuditLimiter 对未认证或拒绝类审计写入实施按来源键与全局双上限限流，防止公网匿名洪峰或越权刷库打满写锁。
 type unauthAuditLimiter struct {
 	mu          sync.Mutex
 	nowFn       func() time.Time
+	maxPerKey   int
+	maxGlobal   int
 	globalStart time.Time
 	globalCount int
 	perIP       map[string]unauthAuditBucket
 }
 
 func newUnauthAuditLimiter() *unauthAuditLimiter {
+	return newScopedAuditLimiter(maxUnauthAuditPerIPPerWindow, maxUnauthAuditGlobalPerWindow)
+}
+
+func newScopedAuditLimiter(maxPerKey, maxGlobal int) *unauthAuditLimiter {
+	if maxPerKey <= 0 {
+		maxPerKey = maxUnauthAuditPerIPPerWindow
+	}
+	if maxGlobal <= 0 {
+		maxGlobal = maxUnauthAuditGlobalPerWindow
+	}
 	return &unauthAuditLimiter{
-		perIP: make(map[string]unauthAuditBucket),
+		maxPerKey: maxPerKey,
+		maxGlobal: maxGlobal,
+		perIP:     make(map[string]unauthAuditBucket),
 	}
 }
 
@@ -195,6 +215,14 @@ func (l *unauthAuditLimiter) allow(source string) bool {
 	if l == nil {
 		return true
 	}
+	perKeyLimit := l.maxPerKey
+	if perKeyLimit <= 0 {
+		perKeyLimit = maxUnauthAuditPerIPPerWindow
+	}
+	globalLimit := l.maxGlobal
+	if globalLimit <= 0 {
+		globalLimit = maxUnauthAuditGlobalPerWindow
+	}
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -208,7 +236,7 @@ func (l *unauthAuditLimiter) allow(source string) bool {
 			}
 		}
 	}
-	if l.globalCount >= maxUnauthAuditGlobalPerWindow {
+	if l.globalCount >= globalLimit {
 		return false
 	}
 
@@ -232,13 +260,111 @@ func (l *unauthAuditLimiter) allow(source string) bool {
 	} else if now.Sub(b.windowStart) >= unauthAuditWindow {
 		b = unauthAuditBucket{windowStart: now}
 	}
-	if b.count >= maxUnauthAuditPerIPPerWindow {
+	if b.count >= perKeyLimit {
 		return false
 	}
 	b.count++
 	l.perIP[key] = b
 	l.globalCount++
 	return true
+}
+
+// anonAuthRateLimiter 在 POST /mcp 鉴权查库前按来源 IP 对高频匿名/无效密钥探测实施前置限流。
+type anonAuthRateLimiter struct {
+	mu       sync.Mutex
+	nowFn    func() time.Time
+	maxPerIP int
+	perIP    map[string]unauthAuditBucket
+}
+
+func newAnonAuthRateLimiter(maxPerIP int) *anonAuthRateLimiter {
+	if maxPerIP <= 0 {
+		maxPerIP = maxAnonAuthAttemptsPerIPPerWindow
+	}
+	return &anonAuthRateLimiter{
+		maxPerIP: maxPerIP,
+		perIP:    make(map[string]unauthAuditBucket),
+	}
+}
+
+func (l *anonAuthRateLimiter) now() time.Time {
+	if l != nil && l.nowFn != nil {
+		return l.nowFn()
+	}
+	return time.Now()
+}
+
+// allow 检查来源 IP 当前是否已达到匿名/无效鉴权上限；超限时返回 (false, retryAfterSec) 以在查库前直接拦截。
+func (l *anonAuthRateLimiter) allow(source string) (bool, int) {
+	if l == nil || l.maxPerIP <= 0 {
+		return true, 0
+	}
+	key := strings.TrimSpace(source)
+	if key == "" {
+		key = "unknown"
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, exists := l.perIP[key]
+	if !exists {
+		return true, 0
+	}
+	elapsed := now.Sub(b.windowStart)
+	if elapsed >= unauthAuditWindow {
+		delete(l.perIP, key)
+		return true, 0
+	}
+	if b.count >= l.maxPerIP {
+		rem := int((unauthAuditWindow - elapsed + time.Second - 1) / time.Second)
+		if rem < 1 {
+			rem = 1
+		}
+		return false, rem
+	}
+	return true, 0
+}
+
+// recordFailure 记录单次未识别身份的匿名/无效密钥鉴权失败。
+func (l *anonAuthRateLimiter) recordFailure(source string) {
+	if l == nil || l.maxPerIP <= 0 {
+		return
+	}
+	key := strings.TrimSpace(source)
+	if key == "" {
+		key = "unknown"
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, exists := l.perIP[key]
+	if !exists {
+		if len(l.perIP) >= maxUnauthAuditTrackedIPs {
+			for k, item := range l.perIP {
+				if now.Sub(item.windowStart) >= unauthAuditWindow {
+					delete(l.perIP, k)
+				}
+			}
+			if len(l.perIP) >= maxUnauthAuditTrackedIPs {
+				// 表满仍优先驱逐最旧窗口条目，避免新攻击源逃逸前置限流。
+				var oldestKey string
+				var oldestTime time.Time
+				for k, item := range l.perIP {
+					if oldestKey == "" || item.windowStart.Before(oldestTime) {
+						oldestKey, oldestTime = k, item.windowStart
+					}
+				}
+				if oldestKey != "" {
+					delete(l.perIP, oldestKey)
+				}
+			}
+		}
+		b = unauthAuditBucket{windowStart: now}
+	} else if now.Sub(b.windowStart) >= unauthAuditWindow {
+		b = unauthAuditBucket{windowStart: now}
+	}
+	b.count++
+	l.perIP[key] = b
 }
 
 // Service 承载 JSON-RPC 2.0 MCP 工具分发与实时算力池只读/受控操作能力。
@@ -255,18 +381,34 @@ type Service struct {
 	listFiles           RemoteFileLister
 	logRequest          RequestLogger
 	defaultMode         core.RuntimeMode
+	anonAuthLimiter     *anonAuthRateLimiter
 	unauthAudit         *unauthAuditLimiter
+	expiredKeyAudit     *unauthAuditLimiter
+	deniedAudit         *unauthAuditLimiter
 	unauthWriteSem      chan struct{}
 	droppedUnauthAudits atomic.Int64
+	droppedRejectAudits atomic.Int64
+}
+
+// WithAnonAuthRateLimit 覆盖单来源 IP 每分钟匿名/无效鉴权尝试上限（默认 60；供高敏部署或单测收紧）。
+func WithAnonAuthRateLimit(maxPerIP int) Option {
+	return func(s *Service) {
+		if maxPerIP > 0 {
+			s.anonAuthLimiter = newAnonAuthRateLimiter(maxPerIP)
+		}
+	}
 }
 
 // NewService 初始化原生模型上下文协议服务。
 func NewService(store *db.Store, opts ...Option) *Service {
 	s := &Service{
-		store:          store,
-		defaultMode:    core.ModeLive,
-		unauthAudit:    newUnauthAuditLimiter(),
-		unauthWriteSem: make(chan struct{}, 1),
+		store:           store,
+		defaultMode:     core.ModeLive,
+		anonAuthLimiter: newAnonAuthRateLimiter(maxAnonAuthAttemptsPerIPPerWindow),
+		unauthAudit:     newUnauthAuditLimiter(),
+		expiredKeyAudit: newScopedAuditLimiter(maxIdentifiedRejectAuditPerKeyPerWindow, maxIdentifiedRejectAuditGlobalPerWindow),
+		deniedAudit:     newScopedAuditLimiter(maxIdentifiedRejectAuditPerKeyPerWindow, maxIdentifiedRejectAuditGlobalPerWindow),
+		unauthWriteSem:  make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -276,12 +418,34 @@ func NewService(store *db.Store, opts ...Option) *Service {
 	return s
 }
 
-// DroppedUnauthAudits 返回因超频限流或非阻塞保护而主动丢弃的未认证 401 审计记录计数。
+func (s *Service) allowAnonAuthAttempt(source string) (bool, int) {
+	if s == nil || s.anonAuthLimiter == nil {
+		return true, 0
+	}
+	return s.anonAuthLimiter.allow(source)
+}
+
+func (s *Service) recordAnonAuthFailure(source string) {
+	if s == nil || s.anonAuthLimiter == nil {
+		return
+	}
+	s.anonAuthLimiter.recordFailure(source)
+}
+
+// DroppedUnauthAudits 返回因超频限流或非阻塞保护而主动丢弃的匿名未认证 401 审计记录计数。
 func (s *Service) DroppedUnauthAudits() int64 {
 	if s == nil {
 		return 0
 	}
 	return s.droppedUnauthAudits.Load()
+}
+
+// DroppedRejectAudits 返回因采样限流或非阻塞保护而主动丢弃的已识别过期 401 及 403/429 拒绝审计记录计数。
+func (s *Service) DroppedRejectAudits() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.droppedRejectAudits.Load()
 }
 
 // ToolDefinition 描述暴露给编程智能体的单个 MCP 工具元数据。
@@ -319,7 +483,7 @@ func ToolsSchemaForScope(readOnly bool) []ToolDefinition {
 
 func paginatedListSchema(filters map[string]any) map[string]any {
 	filters["limit"] = map[string]any{"type": "integer", "minimum": 1, "maximum": maxListPageSize, "default": maxListPageSize, "description": "本页最多返回的条数"}
-	filters["offset"] = map[string]any{"type": "integer", "minimum": 0, "default": 0, "description": "跳过前多少条符合条件的记录，从 0 开始"}
+	filters["offset"] = map[string]any{"type": "integer", "minimum": 0, "maximum": maxListPageOffset, "default": 0, "description": "跳过前多少条符合条件的记录，从 0 开始（上限 100000）"}
 	return map[string]any{"type": "object", "properties": filters, "additionalProperties": false}
 }
 
@@ -412,29 +576,29 @@ func ToolsSchema() []ToolDefinition {
 		},
 		{
 			Name:        "unlock_node",
-			Description: "安全解除指定算力节点的独占锁（仅清空 lock_holder），保留节点继续在线运行及其上已部署的全部模型，绝不触发停机或销毁实例。",
+			Description: "安全解除指定算力节点的独占锁（仅清空 lock_holder），保留节点继续在线运行及其上已部署的全部模型，绝不触发停机或销毁实例。必须明确提供 holder 以核验锁归属，禁止省略持有人强解他人独占锁。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"node_id": map[string]any{"type": "string", "description": "目标算力节点编号"},
-					"holder":  map[string]any{"type": "string", "description": "可选锁持有人标识（填写时仅在当前持有人匹配时解除，防误解他人独占锁）"},
+					"holder":  map[string]any{"type": "string", "description": "必填锁持有人标识（仅在当前持有人匹配时解除，严禁省略持有人强解他人独占锁）"},
 					"reason":  map[string]any{"type": "string", "description": "解除独占锁原因说明"},
 				},
-				"required":             []string{"node_id"},
+				"required":             []string{"node_id", "holder"},
 				"additionalProperties": false,
 			},
 		},
 		{
 			Name:        "release_node",
-			Description: "【高危不可逆】停机并回收指定算力节点实例以停止计费，将级联下线该节点上运行的全部在线模型并中断未保存任务。若仅需解除独占锁并保留节点与模型，请改用 unlock_node 工具（或显式传 action=\"unlock\"）；执行停机必须显式传 confirm_stop=true 或 action=\"stop\"。",
+			Description: "【高危不可逆】停机并回收指定算力节点实例以停止计费，将级联下线该节点上运行的全部在线模型并中断未保存任务。若仅需解除独占锁并保留节点与模型，请改用 unlock_node 工具（或显式传 action=\"unlock\" 且提供 holder）；执行停机必须显式传 confirm_stop=true 或 action=\"stop\"（严禁同时传 action=\"stop\" 与 confirm_stop=false）。",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"node_id":      map[string]any{"type": "string", "description": "目标算力节点编号"},
-					"action":       map[string]any{"type": "string", "enum": []string{"unlock", "stop"}, "description": "动作类型：unlock=仅解除独占锁并保留节点与模型；stop=停机回收节点并级联下线全部模型"},
-					"confirm_stop": map[string]any{"type": "boolean", "default": false, "description": "高危停机二次确认开关：设为 true（或 action=\"stop\"）才允许真正停机回收并下线全部模型"},
-					"force":        map[string]any{"type": "boolean", "default": false, "description": "停机时是否强制忽略独占锁回收释放（仅停机动作生效）"},
-					"holder":       map[string]any{"type": "string", "description": "可选锁持有人标识（仅在 action=\"unlock\" 时用于核对归属）"},
+					"action":       map[string]any{"type": "string", "enum": []string{"unlock", "stop"}, "description": "动作类型：unlock=仅解除独占锁并保留节点与模型（须传 holder）；stop=停机回收节点并级联下线全部模型"},
+					"confirm_stop": map[string]any{"type": "boolean", "default": false, "description": "高危停机二次确认开关：设为 true（或 action=\"stop\" 且未传 confirm_stop=false）才允许真正停机回收并下线全部模型"},
+					"force":        map[string]any{"type": "boolean", "default": false, "description": "停机时是否强制忽略独占锁回收释放（仅停机动作生效，禁止与 action=\"unlock\" 混用）"},
+					"holder":       map[string]any{"type": "string", "description": "锁持有人标识（仅在 action=\"unlock\" 时必填，禁止与停机动作混用）"},
 					"reason":       map[string]any{"type": "string", "description": "停机回收或解除独占锁说明"},
 				},
 				"required":             []string{"node_id"},
@@ -657,7 +821,7 @@ func sanitizeAuditMethod(raw string) string {
 }
 
 func truncateValidUTF8(raw string, maxRunes int) string {
-	valid := strings.ToValidUTF8(strings.TrimSpace(raw), "")
+	valid := strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(raw), ""), "\x00", "")
 	if maxRunes <= 0 || valid == "" {
 		return ""
 	}
@@ -673,27 +837,48 @@ func (s *Service) recordMCPAudit(ctx context.Context, keyID, method string, stat
 }
 
 func (s *Service) recordMCPAuditWithSource(ctx context.Context, clientSource, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
-	cleanKeyID := strings.TrimSpace(keyID)
-	isUnauth := statusCode == http.StatusUnauthorized
-	if isUnauth {
-		limitKey := strings.TrimSpace(clientSource)
-		if limitKey == "" && cleanKeyID != "" {
-			limitKey = "key:" + cleanKeyID
-		}
-		// 对未认证 401 审计实施按来源地址与全局限流采样，避免匿名洪峰打垮数据库或挤爆异步队列。
-		if s.unauthAudit != nil && !s.unauthAudit.allow(limitKey) {
+	cleanKeyID := strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(keyID), ""), "\x00", "")
+	cleanSource := strings.TrimSpace(clientSource)
+
+	isAnonUnauth := statusCode == http.StatusUnauthorized && cleanKeyID == ""
+	isExpiredKey := statusCode == http.StatusUnauthorized && cleanKeyID != ""
+	isDeniedOrLimited := statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests
+	isSampledReject := isAnonUnauth || isExpiredKey || isDeniedOrLimited
+
+	switch {
+	case isAnonUnauth:
+		// 匿名未认证 401 独立走来源 IP + 全局 30/min 限流池，绝不与已识别过期密钥共用配额。
+		if s.unauthAudit != nil && !s.unauthAudit.allow(cleanSource) {
 			s.droppedUnauthAudits.Add(1)
+			return
+		}
+	case isExpiredKey:
+		// 已识别过期密钥 401 使用独立采样桶按 keyID 计配额，匿名扫描洪峰无法饿死过期密钥审计。
+		if s.expiredKeyAudit != nil && !s.expiredKeyAudit.allow("expired:"+cleanKeyID) {
+			s.droppedRejectAudits.Add(1)
+			return
+		}
+	case isDeniedOrLimited:
+		// 403 越权与 429 限流重放纳入独立采样限流，防止高频刷爆审计表或挤丢正常推理计量。
+		limitKey := cleanSource
+		if cleanKeyID != "" {
+			limitKey = fmt.Sprintf("key:%s:%d", cleanKeyID, statusCode)
+		} else {
+			limitKey = fmt.Sprintf("ip:%s:%d", cleanSource, statusCode)
+		}
+		if s.deniedAudit != nil && !s.deniedAudit.allow(limitKey) {
+			s.droppedRejectAudits.Add(1)
 			return
 		}
 	}
 
 	cleanMethod := sanitizeAuditMethod(method)
-	// 按字符截断错误信息：按字节截断会切出非法 UTF-8，PostgreSQL 会拒绝整条审计写入。
+	// 按字符截断错误信息并剥离 \x00：防止非法 UTF-8 或空字节导致 PostgreSQL 拒绝审计写入。
 	cleanErr := truncateValidUTF8(errMsg, maxMCPAuditErrRunes)
 
 	auditTimeout := 3 * time.Second
-	if isUnauth && s.logRequest == nil {
-		// 未注入异步日志队列时对 401 直写采用极短超时，严禁长时间阻塞请求主路径。
+	if isSampledReject && s.logRequest == nil {
+		// 未注入异步日志队列时对拒绝类直写采用极短超时，严禁长时间阻塞请求主路径。
 		auditTimeout = 500 * time.Millisecond
 	}
 	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditTimeout)
@@ -706,14 +891,18 @@ func (s *Service) recordMCPAuditWithSource(ctx context.Context, clientSource, ke
 	if s.store == nil || s.store.SQL == nil {
 		return
 	}
-	if isUnauth {
-		// 未注入异步队列时，401 写库采用非阻塞并发闸门 + 单次直写（严禁 3 次同步重试），存在写锁竞争立即丢弃防 DoS。
+	if isSampledReject {
+		// 未注入异步队列时，401/403/429 写库采用非阻塞并发闸门 + 单次直写（严禁 3 次同步重试），存在写锁竞争立即丢弃防 DoS。
 		if s.unauthWriteSem != nil {
 			select {
 			case s.unauthWriteSem <- struct{}{}:
 				defer func() { <-s.unauthWriteSem }()
 			default:
-				s.droppedUnauthAudits.Add(1)
+				if isAnonUnauth {
+					s.droppedUnauthAudits.Add(1)
+				} else {
+					s.droppedRejectAudits.Add(1)
+				}
 				return
 			}
 		}

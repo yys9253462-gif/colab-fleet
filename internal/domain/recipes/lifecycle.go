@@ -133,6 +133,7 @@ FROM voice_profiles WHERE name_key = ?`, key).Scan(&vp.Name, &vp.Kind, &vp.Train
 	if err != nil {
 		return nil, fmt.Errorf("查询自定义音色库失败: %w", err)
 	}
+	vp.Kind = strings.ToLower(strings.TrimSpace(vp.Kind))
 	vp.HasAudio = hasAudio == 1
 	if vp.Kind != "lora" && !vp.HasAudio {
 		return nil, nil
@@ -141,12 +142,27 @@ FROM voice_profiles WHERE name_key = ?`, key).Scan(&vp.Name, &vp.Kind, &vp.Train
 }
 
 func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeDeploymentOut, modelName string, cfg RuntimeTuningConfig) error {
+	if dep.TuningProtocol == string(catalog.ProtocolAudioTranscriptions) {
+		// 语音转写协议不使用语音合成（TTS）音色与仅输出 WAV 约束。
+		return nil
+	}
 	if !strings.Contains(dep.TuningProtocol, "audio") {
 		return nil
 	}
 	recipe, err := s.GetRecipe(ctx, dep.RecipeID)
-	if err != nil || !recipe.Builtin {
+	if err != nil {
 		return err
+	}
+	targetModel := strings.TrimSpace(modelName)
+	if targetModel == "" {
+		targetModel = dep.ModelName
+	}
+	controls := catalog.BuiltinAudioControls(targetModel)
+	if !recipe.Builtin {
+		// 克隆的内置音频配方若仍由平台语音合成适配器托管且命中已知内置模型家族，同样强制执行音色与参数防错护栏。
+		if ResolveAdapter(recipe).EngineKind() != string(catalog.EngineTTSServer) || !controls.IsKnown() {
+			return nil
+		}
 	}
 	voice, format, speed := "", "", 1.0
 	if cfg.Voice != nil {
@@ -158,11 +174,6 @@ func (s *Service) validateDeploymentAudioTuning(ctx context.Context, dep RecipeD
 	if cfg.Speed != nil {
 		speed = *cfg.Speed
 	}
-	targetModel := strings.TrimSpace(modelName)
-	if targetModel == "" {
-		targetModel = dep.ModelName
-	}
-	controls := catalog.BuiltinAudioControls(targetModel)
 	var lookupErr error
 	err = controls.ValidateWithCustomVoice(voice, format, speed, cfg.Steps != nil, cfg.Seed != nil, func(v string) (catalog.CustomVoiceSpec, bool, error) {
 		vp, qErr := s.lookupCustomVoiceProfile(ctx, v)
@@ -211,15 +222,15 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		mergedParams[k] = v
 	}
 
+	targetModel := dep.ModelName
+	if engineChanged {
+		if recCheck, rErr := s.GetRecipe(ctx, dep.RecipeID); rErr == nil {
+			targetModel = resolveModelName(recCheck, mergedParams)
+		}
+	}
 	if req.RuntimeTuning != nil {
 		if err := validateRuntimeTuning(req.RuntimeTuning, dep.TuningProtocol); err != nil {
 			return DeploymentReconfigureResponse{}, err
-		}
-		targetModel := dep.ModelName
-		if engineChanged {
-			if recCheck, rErr := s.GetRecipe(ctx, dep.RecipeID); rErr == nil {
-				targetModel = resolveModelName(recCheck, mergedParams)
-			}
 		}
 		if err := s.validateDeploymentAudioTuning(ctx, dep, targetModel, *req.RuntimeTuning); err != nil {
 			return DeploymentReconfigureResponse{}, err
@@ -229,6 +240,12 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	nextTuning := dep.RuntimeTuning
 	if req.RuntimeTuning != nil {
 		nextTuning = *req.RuntimeTuning
+	}
+	if req.RuntimeTuning == nil && engineChanged && !strings.EqualFold(strings.TrimSpace(targetModel), strings.TrimSpace(dep.ModelName)) {
+		// 原地重配切换目标模型但未传新热调时，仍需按新模型重检沿用的旧音频调优，防残留不兼容音色/参数。
+		if err := s.validateDeploymentAudioTuning(ctx, dep, targetModel, nextTuning); err != nil {
+			return DeploymentReconfigureResponse{}, err
+		}
 	}
 	tuningBytes, _ := json.Marshal(nextTuning)
 
@@ -292,8 +309,8 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		return DeploymentReconfigureResponse{}, err
 	}
 
-	oldPort := extractPort(dep.Params, rec.WorkflowJSON, defaultPortForProtocol(dep.TuningProtocol))
-	port := extractPort(mergedParams, rec.WorkflowJSON, defaultPortForProtocol(dep.TuningProtocol))
+	oldPort := resolveDeploymentPort(dep.Params, rec.WorkflowJSON, derefString(dep.AccessURL), dep.TuningProtocol)
+	port := extractPort(mergedParams, rec.WorkflowJSON, oldPort)
 	mergedParams["port"] = port
 	if err := s.checkNodePort(ctx, dep.NodeID, dep.Mode, dep.ID, port); err != nil {
 		return DeploymentReconfigureResponse{}, err
@@ -342,6 +359,14 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			// 只有端口变更时已主动清理旧端口，或脚本里的端口守卫确实执行完毕（输出完成标记）时，才能断定旧进程已不在；
 			// 脚本在守卫之前就失败时旧进程仍健康，不能落为 failed。
 			oldKilled := port != oldPort || strings.Contains(reloadOut, runtimes.PortGuardDoneMarker)
+			s.bumpNodeEpoch(dep.NodeID)
+			if port != oldPort {
+				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+				defer cleanCancel()
+				if s.checkNodePort(cleanCtx, dep.NodeID, dep.Mode, dep.ID, port) == nil {
+					_ = s.cleanDeploymentPort(cleanCtx, dep.NodeID, port)
+				}
+			}
 			if err := s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, fmt.Sprintf("原地重载下发失败（退出码 %d）", code)); err != nil {
 				return DeploymentReconfigureResponse{}, err
 			}
@@ -421,15 +446,34 @@ INSERT INTO recipe_deployments (
 		return tx.Commit()
 	})
 	if err != nil {
-		if dep.Mode == string(core.ModeLive) && errors.Is(err, errDeploymentNoLongerActive) {
-			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 节点已接收重载，原部署的状态已改变，本次没有发布新部署。请到远端工作台核对节点 %s 的端口 %d", ErrConflict, dep.NodeID, port)
-		}
 		if dep.Mode == string(core.ModeLive) {
-			err = errors.Join(err, s.markDeploymentAfterFailedReload(ctx, dep.ID, port != oldPort, fmt.Sprintf("远端已收到重载，部署记录写入失败，请核对端口 %d", port)))
+			s.bumpNodeEpoch(dep.NodeID)
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+			defer cleanCancel()
+			var cleanErr error
+			orphanCleaned := false
+			if s.checkNodePort(cleanCtx, dep.NodeID, dep.Mode, dep.ID, port) == nil {
+				cleanErr = s.cleanDeploymentPort(cleanCtx, dep.NodeID, port)
+				if cleanErr == nil {
+					orphanCleaned = true
+					s.writeAudit(cleanCtx, actor, "deployment.reconfigure_orphan_cleanup", dep.ID, "ok", fmt.Sprintf("重载写库失败后已自动清理节点 %s 端口 %d 孤儿进程", dep.NodeID, port))
+				} else {
+					s.writeAudit(cleanCtx, actor, "deployment.reconfigure_orphan_cleanup", dep.ID, "failed", fmt.Sprintf("重载写库失败后清理节点 %s 端口 %d 失败：%v", dep.NodeID, port, cleanErr))
+				}
+			}
+			if errors.Is(err, errDeploymentNoLongerActive) {
+				msg := fmt.Sprintf("节点已接收重载，原部署的状态已改变，本次没有发布新部署。请到远端工作台核对节点 %s 的端口 %d", dep.NodeID, port)
+				if orphanCleaned {
+					msg = fmt.Sprintf("节点已接收重载，原部署的状态已改变，本次没有发布新部署（已自动清理节点 %s 端口 %d 孤儿进程）", dep.NodeID, port)
+				}
+				return DeploymentReconfigureResponse{}, errors.Join(fmt.Errorf("%w: %s", ErrConflict, msg), cleanErr)
+			}
+			err = errors.Join(err, cleanErr, s.markDeploymentAfterFailedReload(ctx, dep.ID, port != oldPort || orphanCleaned, fmt.Sprintf("远端已收到重载，部署记录写入失败，请核对端口 %d", port)))
 		}
 		return DeploymentReconfigureResponse{}, fmt.Errorf("保存原地重建部署记录失败: %w", err)
 	}
 
+	s.bumpNodeEpoch(dep.NodeID)
 	rebuilt, err := s.getDeploymentOut(ctx, newDepID, publicOrigin, nil)
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
@@ -470,7 +514,7 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		return alreadyStopped, nil
 	}
 
-	port := extractPort(dep.Params, nil, defaultPortForProtocol(dep.TuningProtocol))
+	port := resolveDeploymentPort(dep.Params, nil, derefString(dep.AccessURL), dep.TuningProtocol)
 	if dep.Mode == string(core.ModeLive) {
 		if err := s.checkNodePort(ctx, dep.NodeID, dep.Mode, dep.ID, port); err != nil {
 			return DeploymentStopResponse{}, err
@@ -478,6 +522,7 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		if err := s.cleanDeploymentPort(ctx, dep.NodeID, port); err != nil {
 			return DeploymentStopResponse{}, err
 		}
+		s.bumpNodeEpoch(dep.NodeID)
 		// 显卡已确认清理。调用方断线后仍需在持有节点锁期间回写路由、孤立密钥和审计。
 		var done context.CancelFunc
 		ctx, done = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -527,6 +572,7 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 	if !changed {
 		return alreadyStopped, nil
 	}
+	s.bumpNodeEpoch(dep.NodeID)
 	s.resetProbeFailure(dep.ID)
 	s.writeAudit(ctx, actor, "deployment.stop", dep.ID, "ok", fmt.Sprintf("下线模型 %s（节点 %s 端口 %d），仅停用无其他活跃部署引用的专属密钥", dep.ModelName, dep.NodeID, port))
 	return DeploymentStopResponse{

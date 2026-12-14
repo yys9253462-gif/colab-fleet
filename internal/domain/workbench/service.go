@@ -53,6 +53,8 @@ var (
 	ErrSnippetLimitReached = errors.New("命令书签数量已达 100 条上限，请先清理旧书签")
 	// ErrExecutorUnavailable 实时云端模式下未配置远端节点执行器。
 	ErrExecutorUnavailable = errors.New("实时云端模式远端命令执行通道尚未就绪")
+	// ErrFileConflict 远端文件已被其他操作修改（乐观锁版本冲突）。
+	ErrFileConflict = errors.New("远端文件已被其他操作修改，请刷新最新内容后重试")
 )
 
 // NodeTarget 描述待执行命令的目标节点摘要。
@@ -141,6 +143,10 @@ type Service struct {
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 
+	bgMu         sync.Mutex
+	bgWG         sync.WaitGroup
+	shuttingDown bool
+
 	simFilesMu    sync.Mutex
 	simFiles      map[string]map[string]*simFileEntry
 	simFilesOrder map[string]uint64
@@ -173,13 +179,56 @@ func (s *Service) ShutdownCh() <-chan struct{} {
 	return s.shutdownCh
 }
 
-// CloseStreams 立即广播关闭全部工作台交互终端长连接，防止停机卡满超时。
+// CloseStreams 立即非阻塞广播关闭全部工作台交互终端长连接，防止停机卡满超时。
 func (s *Service) CloseStreams() {
 	s.shutdownOnce.Do(func() {
+		s.bgMu.Lock()
+		s.shuttingDown = true
 		if s.shutdownCh != nil {
 			close(s.shutdownCh)
 		}
+		s.bgMu.Unlock()
 	})
+}
+
+func (s *Service) acquireBgTask() bool {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.shuttingDown {
+		return false
+	}
+	s.bgWG.Add(1)
+	return true
+}
+
+func (s *Service) releaseBgTask() {
+	s.bgWG.Done()
+}
+
+// ShutdownWithTimeout 关闭全部工作台交互终端并在超时预算内等待在途终端与命令执行协程优雅排水完成。
+func (s *Service) ShutdownWithTimeout(timeout time.Duration) bool {
+	s.CloseStreams()
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// Shutdown 以默认超时优雅排空工作台交互终端与在途命令执行协程。
+func (s *Service) Shutdown() {
+	_ = s.ShutdownWithTimeout(10 * time.Second)
 }
 
 // RuntimeMode 统一经由 core.ResolveRuntimeMode 读取当前系统运行模式（优先 runtime_mode，兜底 mode）。

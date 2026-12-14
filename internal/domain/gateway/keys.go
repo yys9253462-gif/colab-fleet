@@ -16,7 +16,7 @@ import (
 
 // ListKeys 列出全部网关密钥元数据（管理员态下对已加密存储的密钥解密回填 RawKey；历史未加密存量密钥留空回退前缀）。
 func (s *Service) ListKeys(ctx context.Context) ([]GatewayKey, error) {
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
 		        COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
@@ -60,7 +60,7 @@ func (s *Service) GetKey(ctx context.Context, id string) (GatewayKey, error) {
 	var item GatewayKey
 	var keyHash, keyEnc, scopesJSON, allowedJSON string
 	var enabled int
-	err := s.store.SQL.QueryRowContext(
+	err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
 		        COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),

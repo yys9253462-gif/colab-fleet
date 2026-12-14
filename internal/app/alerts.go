@@ -19,20 +19,46 @@ const (
 	AlertRacerFailed      = "racer.failed"
 	AlertNodeSessionGone  = "node.session_gone"
 	alertQueueSize        = 64
+	alertDispatchWorkers  = 4
 	alertDispatchDeadline = 30 * time.Second
-	alertDedupTTL         = 30 * time.Second
-	alertDedupLockPrefix  = "alert:dedup:"
+	// alertDedupTTL 显著大于单条投递超时与队列积压窗口，防止慢回调队头阻塞导致多副本重复推送。
+	alertDedupTTL        = 3 * time.Minute
+	alertDedupLockPrefix = "alert:dedup:"
 )
 
 type alertJob struct {
 	event, title, body, dedupKey string
 }
 
-func alertDedupKey(event string, raw []byte) string {
-	return alertDedupLockPrefix + core.HashToken(event+"|"+strings.TrimSpace(string(raw)))
+// alertDedupKeyFromParts 按业务语义构造稳定去重键，彻底剥离动态时间戳与次要字段抖动。
+func alertDedupKeyFromParts(event string, parts ...string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(event))
+	for _, p := range parts {
+		b.WriteByte('|')
+		b.WriteString(strings.TrimSpace(p))
+	}
+	return alertDedupLockPrefix + core.HashToken(b.String())
 }
 
-// startAlertDispatcher 订阅抢卡与保活事件总线，把关键事件转成告警，经有界队列串行投递到已配置的 Webhook 通道。
+// alertDedupKey 保留兼容入口：对 JSON 载荷先剥离动态 timestamp/updated_at/created_at/seq 字段再做哈希，防时间戳穿透。
+func alertDedupKey(event string, raw []byte) string {
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) == nil && len(obj) > 0 {
+		delete(obj, "timestamp")
+		delete(obj, "time")
+		delete(obj, "created_at")
+		delete(obj, "updated_at")
+		delete(obj, "seq")
+		delete(obj, "event_source")
+		if canonical, err := json.Marshal(obj); err == nil {
+			return alertDedupLockPrefix + core.HashToken(strings.TrimSpace(event)+"|"+string(canonical))
+		}
+	}
+	return alertDedupLockPrefix + core.HashToken(strings.TrimSpace(event)+"|"+strings.TrimSpace(string(raw)))
+}
+
+// startAlertDispatcher 订阅抢卡与保活事件总线，把关键事件转成告警，经有界队列以受控小并发投递到已配置的 Webhook 通道。
 // 队列满时丢弃（告警不能反压业务流程），每条投递有总超时。
 func (a *Application) startAlertDispatcher(ctx context.Context) {
 	if a.Bus == nil || a.Ledger == nil {
@@ -46,20 +72,22 @@ func (a *Application) startAlertDispatcher(ctx context.Context) {
 			log.Printf("[星穹二代] 告警队列已满，丢弃告警：%s", j.title)
 		}
 	}
-	a.launchWorker(func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case j := <-jobs:
-				dctx, cancel := context.WithTimeout(ctx, alertDispatchDeadline)
-				if a.claimAlertDedup(dctx, j) {
-					a.Ledger.DispatchAlert(dctx, j.event, j.title, j.body)
+	for i := 0; i < alertDispatchWorkers; i++ {
+		a.launchWorker(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case j := <-jobs:
+					dctx, cancel := context.WithTimeout(ctx, alertDispatchDeadline)
+					if a.claimAlertDedup(dctx, j) {
+						a.Ledger.DispatchAlert(dctx, j.event, j.title, j.body)
+					}
+					cancel()
 				}
-				cancel()
 			}
-		}
-	})
+		})
+	}
 
 	racerCh, racerStop := a.Bus.Subscribe(ctx, racer.TopicRacerEvents)
 	poolCh, poolStop := a.Bus.Subscribe(ctx, pool.TopicPoolEvents)
@@ -116,20 +144,29 @@ func racerAlert(raw []byte) (alertJob, bool) {
 		return alertJob{}, false
 	}
 	msg := strings.TrimSpace(ev.Message)
+	taskID := strings.TrimSpace(ev.TaskID)
 	switch ev.Type {
 	case "winner_locked":
+		key := alertDedupKey(AlertRacerWon, raw)
+		if taskID != "" {
+			key = alertDedupKeyFromParts(AlertRacerWon, "task:"+taskID)
+		}
 		return alertJob{
 			event:    AlertRacerWon,
 			title:    "抢卡成功",
 			body:     fmt.Sprintf("任务 %s：%s", ev.TaskID, msg),
-			dedupKey: alertDedupKey(AlertRacerWon, raw),
+			dedupKey: key,
 		}, true
 	case "task_failed":
+		key := alertDedupKey(AlertRacerFailed, raw)
+		if taskID != "" {
+			key = alertDedupKeyFromParts(AlertRacerFailed, "task:"+taskID)
+		}
 		return alertJob{
 			event:    AlertRacerFailed,
 			title:    "抢卡任务失败",
 			body:     fmt.Sprintf("任务 %s：%s", ev.TaskID, msg),
-			dedupKey: alertDedupKey(AlertRacerFailed, raw),
+			dedupKey: key,
 		}, true
 	}
 	return alertJob{}, false
@@ -138,6 +175,7 @@ func racerAlert(raw []byte) (alertJob, bool) {
 func poolAlert(raw []byte) (alertJob, bool) {
 	var ev struct {
 		Type     string `json:"type"`
+		NodeID   string `json:"node_id"`
 		NodeName string `json:"node_name"`
 		Message  string `json:"message"`
 	}
@@ -145,11 +183,19 @@ func poolAlert(raw []byte) (alertJob, bool) {
 		return alertJob{}, false
 	}
 	if ev.Type == "keep_alive_session_gone" {
+		msg := strings.TrimSpace(ev.Message)
+		nodeID := strings.TrimSpace(ev.NodeID)
+		key := alertDedupKey(AlertNodeSessionGone, raw)
+		if nodeID != "" {
+			key = alertDedupKeyFromParts(AlertNodeSessionGone, "node:"+nodeID)
+		} else if strings.TrimSpace(ev.NodeName) != "" || msg != "" {
+			key = alertDedupKeyFromParts(AlertNodeSessionGone, "name:"+strings.TrimSpace(ev.NodeName), "msg:"+msg)
+		}
 		return alertJob{
 			event:    AlertNodeSessionGone,
 			title:    "算力节点会话已被回收",
-			body:     strings.TrimSpace(ev.Message),
-			dedupKey: alertDedupKey(AlertNodeSessionGone, raw),
+			body:     msg,
+			dedupKey: key,
 		}, true
 	}
 	return alertJob{}, false

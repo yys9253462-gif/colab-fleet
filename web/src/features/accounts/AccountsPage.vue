@@ -11,7 +11,7 @@ import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import BeginnerTipBanner from "@/features/onboarding/BeginnerTipBanner.vue";
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCu, maskAccountAlias } from "@/shared/utils/format";
+import { formatCu, maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
 import { clearPendingOAuth, hasPendingCLI, loginChangedEvent, readPendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
 import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
@@ -42,7 +42,7 @@ const accountsQuery = useAccountSummary();
 const invalidateAll = useInvalidatePoolData();
 
 function parseAccountFilterQuery(raw: unknown): AccountCardFilter {
-  if (raw === "active" || raw === "cooldown" || raw === "expiring" || raw === "unreported") {
+  if (raw === "active" || raw === "cooldown" || raw === "issue" || raw === "expiring" || raw === "unreported") {
     return raw;
   }
   return "all";
@@ -52,6 +52,7 @@ const initialAccountFilter = ref<AccountCardFilter>(parseAccountFilterQuery(rout
 const initialAccountKeyword = ref<string>(typeof route.query.q === "string" ? route.query.q : "");
 const accountFormOpen = ref(false);
 const cliAccountOpen = ref(false);
+const cliReauthorizeAccount = ref<AccountOut | null>(null);
 const editingAccount = ref<AccountOut | null>(null);
 const oauthOpen = ref(false);
 const oauthAccount = ref<AccountOut | null>(null);
@@ -115,9 +116,41 @@ function closeForLoginChange(): void {
   oauthAccount.value = null;
 }
 
+function maskAccountMessage(text: string | null | undefined, acc?: Partial<AccountOut> | null): string {
+  const targets = [
+    ...(acc ? [
+      { value: acc.alias, kind: "alias" as const },
+      { value: acc.email, kind: "email" as const },
+      { value: acc.proxy_url_masked, kind: "sensitive" as const }
+    ] : []),
+    ...accounts.value.flatMap((item) => [
+      { value: item.alias, kind: "alias" as const },
+      { value: item.email, kind: "email" as const }
+    ])
+  ];
+  return maskPrivacyText(text, ui.privacyMask, targets);
+}
+
+function openCLIModal(target: AccountOut | null = null): void {
+  cliReauthorizeAccount.value = target;
+  cliAccountOpen.value = true;
+}
+
+function handleReauthorize(acc: AccountOut): void {
+  if (acc.cli_managed) {
+    openCLIModal(acc);
+    return;
+  }
+  openOAuth(acc);
+}
+
+watch(cliAccountOpen, (open) => {
+  if (!open) cliReauthorizeAccount.value = null;
+});
+
 watch(accountsQuery.data, restoreOAuth);
 watch(() => accountsQuery.data.value?.mode, (mode) => {
-  if (mode === "live" && !pendingRestore && !oauthOpen.value && !route.query.cli_oauth && hasPendingCLI()) {
+  if (mode === "live" && !pendingRestore && !oauthOpen.value && hasPendingCLI()) {
     cliAccountOpen.value = true;
   }
 }, { immediate: true });
@@ -134,14 +167,15 @@ const syncAllMutation = useMutation({
       body: { include_disabled: false }
     }),
   onSuccess: (res) => {
+    const safeMsg = maskAccountMessage(res.message);
     if (res.failed > 0) {
-      ui.notify("error", res.succeeded > 0 ? "部分账号同步失败" : "批量同步失败", res.message);
+      ui.notify("error", res.succeeded > 0 ? "部分账号同步失败" : "批量同步失败", safeMsg);
     } else {
-      ui.notify(res.succeeded > 0 ? "success" : "info", res.message);
+      ui.notify(res.succeeded > 0 ? "success" : "info", safeMsg);
     }
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "全量同步失败", err instanceof Error ? err.message : "")
+  onError: (err) => ui.notify("error", "全量同步失败", maskAccountMessage(err instanceof Error ? err.message : ""))
 });
 const failedSyncItems = computed(() => (syncAllMutation.data.value?.items ?? []).filter((item) => !item.ok && !item.skipped));
 
@@ -153,20 +187,24 @@ const syncOneMutation = useMutation({
     });
   },
   onSuccess: (res) => {
+    const safeMsg = maskAccountMessage(res.message, res.account);
     if (res.ccu_info?.balance_unavailable) {
       ui.notify(
         "info",
-        res.message ||
+        safeMsg ||
           (res.account.cli_managed && !res.account.cli_web_oauth
             ? "命令行账本余额待同步。"
             : "已同步云端实例，云端公开接口未提供计算单元余额。")
       );
     } else {
-      ui.notify("success", res.message || "账号余额与节点已同步");
+      ui.notify("success", safeMsg || "账号余额与节点已同步");
     }
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "单号同步失败", err instanceof Error ? err.message : ""),
+  onError: (err, id) => {
+    const target = accounts.value.find((a) => a.id === id) ?? null;
+    ui.notify("error", "单号同步失败", maskAccountMessage(err instanceof Error ? err.message : "", target));
+  },
   onSettled: (_data, _error, id) => {
     syncingAccountIds.value.delete(id);
   }
@@ -181,10 +219,10 @@ const clearCooldownMutation = useMutation({
     );
   },
   onSuccess: (res, acc) => {
-    ui.notify("success", res.message || `已解除「${maskAccountAlias(acc.alias, ui.privacyMask)}」的限流冷却`);
+    ui.notify("success", maskAccountMessage(res.message, acc) || `已解除「${maskAccountAlias(acc.alias, ui.privacyMask)}」的限流冷却`);
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "解除冷却失败", err instanceof Error ? err.message : ""),
+  onError: (err, acc) => ui.notify("error", "解除冷却失败", maskAccountMessage(err instanceof Error ? err.message : "", acc)),
   onSettled: () => {
     clearingCooldownId.value = null;
   }
@@ -196,21 +234,21 @@ const clearAllCooldownsMutation = useMutation({
       method: "POST"
     }),
   onSuccess: (res) => {
-    ui.notify("success", res.message || `已批量解除 ${res.cleared_count ?? 0} 个账号的冷却状态`);
+    ui.notify("success", maskAccountMessage(res.message) || `已批量解除 ${res.cleared_count ?? 0} 个账号的冷却状态`);
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "批量解除冷却失败", err instanceof Error ? err.message : "")
+  onError: (err) => ui.notify("error", "批量解除冷却失败", maskAccountMessage(err instanceof Error ? err.message : ""))
 });
 
 const deleteAccountMutation = useMutation({
-  mutationFn: (id: string) =>
-    apiFetch<DeleteAccountOutBody>(`/api/accounts/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  onSuccess: (res) => {
+  mutationFn: (acc: AccountOut) =>
+    apiFetch<DeleteAccountOutBody>(`/api/accounts/${encodeURIComponent(acc.id)}`, { method: "DELETE" }),
+  onSuccess: (res, acc) => {
     pendingDeleteAccount.value = null;
-    ui.notify("success", res.message || "账号已从保险库删除");
+    ui.notify("success", maskAccountMessage(res.message, acc) || "账号已从保险库删除");
     invalidateAll();
   },
-  onError: (err) => ui.notify("error", "删除账号失败", err instanceof Error ? err.message : "")
+  onError: (err, acc) => ui.notify("error", "删除账号失败", maskAccountMessage(err instanceof Error ? err.message : "", acc))
 });
 
 const accounts = computed(() => accountsQuery.data.value?.items ?? []);
@@ -219,8 +257,8 @@ const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simu
 // 入门引导直达现有表单。打开表单本身不会创建授权环境，刷新和返回也不会再次弹窗。
 watch([() => route.query.connect, () => accountsQuery.data.value?.mode], ([connect, mode]) => {
   if (connect !== "colab" || !mode) return;
-  if (mode === "live" && !pendingRestore && !oauthOpen.value && !route.query.cli_oauth) {
-    cliAccountOpen.value = true;
+  if (mode === "live" && !pendingRestore && !oauthOpen.value) {
+    openCLIModal();
   }
   const { connect: _, ...query } = route.query;
   void router.replace({ path: route.path, query, hash: route.hash });
@@ -271,7 +309,7 @@ function openBatches(acc: AccountOut): void {
 
 function raceWithAccount(payload: { account: AccountOut; gpuTier?: string }): void {
   const { account, gpuTier } = payload;
-  if (account.active_gpu_count > 0) return;
+  if (account.active_gpu_count > 0 || account.role === "storage") return;
   const chosenTier = gpuTier || account.recommended_gpu || "L4-24GB";
   draftStore.setRacerDraft({
     gpuTiers: [chosenTier],
@@ -351,7 +389,7 @@ function viewNodesForAccount(acc: AccountOut): void {
           type="button"
           class="nexus-btn-primary"
           :class="{ 'col-span-2': !isSimulationMode }"
-          @click="cliAccountOpen = true"
+          @click="openCLIModal()"
         >
           <Terminal aria-hidden="true" />
           原生命令行授权
@@ -379,7 +417,7 @@ function viewNodesForAccount(acc: AccountOut): void {
       <summary class="cursor-pointer py-3 font-semibold text-rose-700 dark:text-rose-300">查看失败账号（{{ failedSyncItems.length }}）</summary>
       <ul class="space-y-2 break-words border-t border-rose-500/20 py-3">
         <li v-for="item in failedSyncItems" :key="item.account_id">
-          <strong>{{ maskAccountAlias(item.alias || item.account_id, ui.privacyMask) }}</strong> · {{ item.error || "未返回具体原因" }}
+          <strong>{{ maskAccountAlias(item.alias || item.account_id, ui.privacyMask) }}</strong> · {{ ui.privacyMask ? (item.error ? maskAccountMessage(item.error, { alias: item.alias }) : "未返回具体原因") : (item.error || "未返回具体原因") }}
         </li>
       </ul>
     </details>
@@ -438,8 +476,8 @@ function viewNodesForAccount(acc: AccountOut): void {
       @edit="openEditAccount"
       @delete="(acc) => (pendingDeleteAccount = acc)"
       @open-oauth="openOAuth()"
-      @open-cli="cliAccountOpen = true"
-      @reauthorize="openOAuth"
+      @open-cli="openCLIModal()"
+      @reauthorize="handleReauthorize"
       @open-create="openCreateAccount"
       @view-nodes="viewNodesForAccount"
       @race-account="raceWithAccount"
@@ -447,9 +485,10 @@ function viewNodesForAccount(acc: AccountOut): void {
 
     <AccountFormModal v-if="accountFormOpen" v-model:open="accountFormOpen" :editing="editingAccount" @saved="invalidateAll" />
     <CLIAccountModal
-      v-if="cliAccountOpen || Boolean(route.query.cli_oauth)"
+      v-if="cliAccountOpen"
       v-model:open="cliAccountOpen"
-      :auto-resume="!pendingRestore && !oauthOpen && !route.query.cli_oauth"
+      :auto-resume="!pendingRestore && !oauthOpen"
+      :reauthorize-account="cliReauthorizeAccount"
       @completed="invalidateAll"
     />
     <OAuthPkceModal v-if="oauthOpen" v-model:open="oauthOpen" :account="oauthAccount" :resume="resumedStep" @completed="invalidateAll" />
@@ -462,7 +501,7 @@ function viewNodesForAccount(acc: AccountOut): void {
       confirm-label="确认删除"
       :loading="deleteAccountMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingDeleteAccount = null; }"
-      @confirm="pendingDeleteAccount && deleteAccountMutation.mutate(pendingDeleteAccount.id)"
+      @confirm="pendingDeleteAccount && deleteAccountMutation.mutate(pendingDeleteAccount)"
     />
   </div>
 </template>

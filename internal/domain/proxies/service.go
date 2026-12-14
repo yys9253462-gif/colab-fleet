@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -27,6 +28,11 @@ type Service struct {
 
 	invalidCbMu        sync.RWMutex
 	onNodesInvalidated func(nodeIDs []string)
+
+	// 并发测活乱序写回防护：按单调测活代际拦截先启动、后返回的旧探测覆盖新健康结果。
+	probeSeq       atomic.Uint64
+	probeCommitMu  sync.Mutex
+	probeCommitted map[string]uint64
 }
 
 // NewService 创建代理订阅与节点领域服务实例。

@@ -41,76 +41,81 @@ func (s *Service) importTransferRows(ctx context.Context, accounts []transferAcc
 		}
 		sort.Strings(emails)
 	}
-	tx, err := s.store.SQL.BeginTx(ctx, nil)
-	if err != nil {
-		return out, false, err
-	}
-	defer tx.Rollback()
-	for i, email := range emails {
-		if i > 0 && emails[i-1] == email {
-			continue
+	var needClient bool
+	err := db.RunWithRetry(ctx, 5, func() error {
+		out = CredentialImportOutput{Items: make([]CredentialImportItem, 0, len(accounts)), Warnings: []string{}, OAuthClient: "none"}
+		needClient = false
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
 		}
-		if err = s.lockEmailRegistration(ctx, tx, email); err != nil {
-			return out, false, err
-		}
-	}
-	needClient := false
-	for i, acc := range accounts {
-		if _, err = tx.ExecContext(ctx, "SAVEPOINT transfer_account"); err != nil {
-			return out, false, err
-		}
-		item := CredentialImportItem{Alias: acc.Alias, Email: MaskEmail(acc.Email)}
-		id, msg, rowErr := s.importTransferAccount(ctx, tx, acc, &rows[i])
-		switch {
-		case rowErr != nil:
-			if _, err = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT transfer_account"); err != nil {
-				return out, false, err
+		defer tx.Rollback()
+		for i, email := range emails {
+			if i > 0 && emails[i-1] == email {
+				continue
 			}
-			item.Result, item.Message = "failed", "写入账号失败，请检查数据及本机存储后重试"
-			if errors.Is(rowErr, ErrInvalidInput) || errors.Is(rowErr, ErrConflict) {
-				item.Message = rowErr.Error()
+			if err := s.lockEmailRegistration(ctx, tx, email); err != nil {
+				return err
 			}
-			out.Failed++
-		case id == "":
-			item.Result, item.Message = "skipped", msg
-			out.Skipped++
-		default:
-			item.Result, item.Message, item.AccountID = "created", msg, id
-			needClient = needClient || acc.needsTransferClient()
-			out.Created++
 		}
-		if _, err = tx.ExecContext(ctx, "RELEASE SAVEPOINT transfer_account"); err != nil {
-			return out, false, err
+		for i, acc := range accounts {
+			if _, err := tx.ExecContext(ctx, "SAVEPOINT transfer_account"); err != nil {
+				return err
+			}
+			item := CredentialImportItem{Alias: acc.Alias, Email: MaskEmail(acc.Email)}
+			id, msg, rowErr := s.importTransferAccount(ctx, tx, acc, &rows[i])
+			switch {
+			case rowErr != nil:
+				if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT transfer_account"); err != nil {
+					return err
+				}
+				item.Result, item.Message = "failed", "写入账号失败，请检查数据及本机存储后重试"
+				if errors.Is(rowErr, ErrInvalidInput) || errors.Is(rowErr, ErrConflict) {
+					item.Message = rowErr.Error()
+				}
+				out.Failed++
+			case id == "":
+				item.Result, item.Message = "skipped", msg
+				out.Skipped++
+			default:
+				item.Result, item.Message, item.AccountID = "created", msg, id
+				needClient = needClient || acc.needsTransferClient()
+				out.Created++
+			}
+			if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT transfer_account"); err != nil {
+				return err
+			}
+			out.Items = append(out.Items, item)
 		}
-		out.Items = append(out.Items, item)
-	}
-	for i, item := range out.Items {
-		addr := strings.TrimSpace(accounts[i].StorageEmail)
-		if item.Result != "created" || addr == "" {
-			continue
-		}
-		var storageID string
-		var matches int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(id),'') FROM accounts
+		for i, item := range out.Items {
+			addr := strings.TrimSpace(accounts[i].StorageEmail)
+			if item.Result != "created" || addr == "" {
+				continue
+			}
+			var storageID string
+			var matches int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(id),'') FROM accounts
       WHERE LOWER(TRIM(email))=LOWER(TRIM(?)) AND role IN ('storage','hybrid')`, addr).Scan(&matches, &storageID); err != nil {
-			return out, false, err
+				return err
+			}
+			if matches != 1 || storageID == item.AccountID {
+				out.Warnings = append(out.Warnings, fmt.Sprintf("第 %d 个账号的存储账号不存在、重复或指向自身，请手动确认绑定。", i+1))
+				continue
+			}
+			res, e := tx.ExecContext(ctx, "UPDATE accounts SET storage_account_id = ? WHERE id = ?", storageID, item.AccountID)
+			if e != nil {
+				return fmt.Errorf("存储关联写入失败，本次导入已回滚: %w", e)
+			}
+			if n, e := res.RowsAffected(); e != nil {
+				return e
+			} else if n != 1 {
+				return fmt.Errorf("%w：存储关联未写入，本次导入已回滚", ErrConflict)
+			}
 		}
-		if matches != 1 || storageID == item.AccountID {
-			out.Warnings = append(out.Warnings, fmt.Sprintf("第 %d 个账号的存储账号不存在、重复或指向自身，请手动确认绑定。", i+1))
-			continue
-		}
-		res, e := tx.ExecContext(ctx, "UPDATE accounts SET storage_account_id = ? WHERE id = ?", storageID, item.AccountID)
-		if e != nil {
-			return out, false, fmt.Errorf("存储关联写入失败，本次导入已回滚: %w", e)
-		}
-		if n, e := res.RowsAffected(); e != nil {
-			return out, false, e
-		} else if n != 1 {
-			return out, false, fmt.Errorf("%w：存储关联未写入，本次导入已回滚", ErrConflict)
-		}
-	}
-	if err = tx.Commit(); err != nil {
-		return out, false, err
+		return tx.Commit()
+	})
+	if err != nil {
+		return CredentialImportOutput{Items: make([]CredentialImportItem, 0), Warnings: []string{}, OAuthClient: "none"}, false, err
 	}
 	for i, item := range out.Items {
 		if item.Result == "created" {
@@ -145,9 +150,9 @@ func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc tra
 		round4(acc.CUBalance), round4(acc.CUTotalGranted), nowISO, nowISO); err != nil {
 		return "", "", err
 	}
-	for _, b := range acc.Batches {
+	for _, b := range row.batches {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			"batch-"+uuid.NewString()[:10], accID, round4(b.GrantedCU), round4(b.RemainingCU), b.GrantedAt, b.ExpiresAt, truncateRunes(b.Note, 200)); err != nil {
+			"batch-"+uuid.NewString()[:10], accID, b.grantedCU, b.remainingCU, b.grantedAt, b.expiresAt, b.note); err != nil {
 			return "", "", err
 		}
 	}

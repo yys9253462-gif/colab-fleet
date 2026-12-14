@@ -8,6 +8,11 @@ $script:NexusSupportsDistroId = $null
 $script:NexusWSL = Join-Path ([Environment]::SystemDirectory) 'wsl.exe'
 
 $script:NexusStage = 'wsl'
+$script:NexusConfirmTimeoutSec = 30
+$script:NexusConfirmProbeTimeoutMs = 8000
+$script:NexusWSLTimeoutOverrideMs = 0
+$script:NexusGuestIdleTimeoutSec = 300
+$script:NexusGuestTotalTimeoutSec = 1200
 
 function Write-NexusEvent([string]$type, [string]$stage, [string]$message, [string]$url) {
     $script:NexusStage = $stage
@@ -84,10 +89,19 @@ function Wait-NexusWorkerShutdown([IO.Stream]$inputPipe, $session, [int]$pollMs 
     $buffer = New-Object byte[] 64
     while ($true) {
         $signal = $inputPipe.ReadAsync($buffer, 0, $buffer.Length)
-        while (-not $signal.Wait($pollMs)) {
-            if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
+        try {
+            while (-not $signal.Wait($pollMs)) {
+                if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
+            }
+            $bytesRead = $signal.GetAwaiter().GetResult()
+        } catch {
+            # 父进程异常崩溃导致管道断开（IOException，可能在 Wait 或 GetResult 时抛出）时，若保活会话仍存活则按正常关窗收口释放。
+            if ($_.Exception.GetBaseException() -is [IO.IOException]) {
+                if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
+                return
+            }
+            throw
         }
-        $bytesRead = $signal.GetAwaiter().GetResult()
         if ($bytesRead -eq 0) { return }
         if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
     }
@@ -123,7 +137,7 @@ function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
         $out = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
         $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $probe = $arguments -in '--status','--help'
-        $wait = if ($probe) { 8000 } else { 30000 }
+        $wait = if ($probe) { 8000 } elseif ($script:NexusWSLTimeoutOverrideMs -gt 0) { $script:NexusWSLTimeoutOverrideMs } else { 30000 }
         if (-not $process.WaitForExit($wait)) {
             if (-not $process.HasExited) { $process.Kill() }
             [void]$process.WaitForExit(2000)
@@ -440,10 +454,26 @@ function Install-NexusGuest([int]$preferredPort) {
         $complete = $false
         $failure = ''
         $hintText = ''
+        $totalClock = [Diagnostics.Stopwatch]::StartNew()
+        $idleClock = [Diagnostics.Stopwatch]::StartNew()
+        $nextLine = $first
+        $first = $null
         while ($true) {
-            if ($pending.Count) { $line = $pending.Dequeue() }
-            elseif ($first) { $line = $first.GetAwaiter().GetResult(); $first = $null }
-            else { $line = $process.StandardOutput.ReadLine() }
+            if ($pending.Count) {
+                $line = $pending.Dequeue()
+                $idleClock.Restart()
+            } else {
+                if (-not $nextLine) { $nextLine = $process.StandardOutput.ReadLineAsync() }
+                while (-not $nextLine.Wait(500)) {
+                    if ($idleClock.Elapsed.TotalSeconds -ge $script:NexusGuestIdleTimeoutSec -or
+                        $totalClock.Elapsed.TotalSeconds -ge $script:NexusGuestTotalTimeoutSec) {
+                        throw "等待「$script:NexusDistro」安装进度超时，请检查网络和 WSL 状态后重试。"
+                    }
+                }
+                $line = $nextLine.GetAwaiter().GetResult()
+                $nextLine = $null
+                $idleClock.Restart()
+            }
             if ($null -eq $line) { break }
             switch -CaseSensitive -Regex ($line) {
                 '^NEXUS_WSL_PANEL=([1-9][0-9]{0,4})$' {
@@ -479,8 +509,12 @@ function Install-NexusGuest([int]$preferredPort) {
                 '^NEXUS_WSL_READY=([1-9][0-9]{0,4})$' { $complete = $port -gt 0 -and $port -eq [int]$Matches[1] }
             }
         }
-        $process.WaitForExit()
-        [void]$discard.GetAwaiter().GetResult()
+        if (-not $process.WaitForExit(15000)) {
+            throw "等待「$script:NexusDistro」安装进程收尾超时，请检查 WSL 状态后重试。"
+        }
+        if (-not $discard.Wait(3000)) {
+            throw "读取「$script:NexusDistro」安装收尾状态超时，请稍后重试。"
+        }
         if ($process.ExitCode -ne 0 -or -not $complete -or $failure) {
             if ($hintText) { throw $hintText }
             if ($failure) { throw $failure }
@@ -580,25 +614,44 @@ function Confirm-NexusGuest([int]$port) {
     $probe = '{0} {1} --user root --cd / --exec /usr/bin/curl -fsS --max-time 4 --noproxy * {2}/api/health' -f $target[0], (Format-NexusArgument $target[1]), $url
     $lastMismatch = $null
     $guestUnavailable = $false
-    for ($i = 0; $i -lt 15; $i++) {
-        if ($i -gt 0) { Start-Sleep -Milliseconds 700 }
-        try {
-            $hostPanel = Read-NexusLoopbackJson "$url/api/health"
-            $ready = Read-NexusLoopbackJson "$url/api/ready"
-            if ($ready.ready -ne $true -or $hostPanel.status -ne 'ok' -or $hostPanel.mode -ne 'live') { continue }
-            # 同一不匹配的实例不反复启动 WSL 探针，最后一次仍重新核对两端。
-            if ($lastMismatch -and $i -lt 14 -and (Test-NexusSamePanel $lastMismatch $hostPanel)) { continue }
-            $guestUnavailable = $true
-            $health = Read-NexusWSLCommand $probe -GuestOutput
-            if ($health.ExitCode -ne 0) { continue }
-            $guest = $health.Text | ConvertFrom-Json -ErrorAction Stop
-            $guestUnavailable = $false
-            # 没有 NetTCPIP 模块时，只接受两端实例编号完全一致的面板。
-            if ($null -eq $foreign -and -not $hostPanel.PSObject.Properties['instance_id']) { break }
-            if (Test-NexusSamePanel $guest $hostPanel) { return }
-            $lastMismatch = $hostPanel
-        } catch { }
+    $guestTimedOut = $false
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    $savedTimeout = $script:NexusWSLTimeoutOverrideMs
+    $script:NexusWSLTimeoutOverrideMs = $script:NexusConfirmProbeTimeoutMs
+    try {
+        for ($i = 0; $i -lt 15; $i++) {
+            if ($i -gt 0) {
+                if ($deadline.Elapsed.TotalSeconds -ge $script:NexusConfirmTimeoutSec) { break }
+                Start-Sleep -Milliseconds 700
+            }
+            if ($deadline.Elapsed.TotalSeconds -ge $script:NexusConfirmTimeoutSec) { break }
+            try {
+                $hostPanel = Read-NexusLoopbackJson "$url/api/health"
+                $ready = Read-NexusLoopbackJson "$url/api/ready"
+                if ($ready.ready -ne $true -or $hostPanel.status -ne 'ok' -or $hostPanel.mode -ne 'live') { continue }
+                # 同一不匹配的实例不反复启动 WSL 探针，最后一次仍重新核对两端。
+                if ($lastMismatch -and $i -lt 14 -and (Test-NexusSamePanel $lastMismatch $hostPanel)) { continue }
+                $guestUnavailable = $true
+                $health = Read-NexusWSLCommand $probe -GuestOutput
+                if ($health.ExitCode -ne 0) { continue }
+                $guest = $health.Text | ConvertFrom-Json -ErrorAction Stop
+                $guestUnavailable = $false
+                # 没有 NetTCPIP 模块时，只接受两端实例编号完全一致的面板。
+                if ($null -eq $foreign -and -not $hostPanel.PSObject.Properties['instance_id']) { break }
+                if (Test-NexusSamePanel $guest $hostPanel) { return }
+                $lastMismatch = $hostPanel
+            } catch {
+                # 客体探活命令发生超时时立即收敛退出，禁止被吞错后继续空转 15 轮形成 7.5 分钟挂死。
+                if ($guestUnavailable -and $_.Exception.Message -match '超时') {
+                    $guestTimedOut = $true
+                    break
+                }
+            }
+        }
+    } finally {
+        $script:NexusWSLTimeoutOverrideMs = $savedTimeout
     }
+    if ($guestTimedOut) { throw "等待「$script:NexusDistro」响应健康检查超时，请检查 WSL 运行状态后重新打开云卡安装入口。" }
     if ($guestUnavailable) { throw "读取「$script:NexusDistro」内的面板状态失败。请重新打开云卡安装入口。" }
     throw "Windows 尚未在端口 $port 连到「$script:NexusDistro」中的真实面板。请检查该端口是否被本机程序占用，以及 WSL 的 localhost 转发设置，再次打开云卡入口。"
 }

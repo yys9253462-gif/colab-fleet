@@ -140,8 +140,9 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 		}
 	}
 	expAt := ""
-	if res.RuntimeProxyInfo.TokenExpiresInSeconds > 0 {
-		expAt = time.Now().UTC().Add(time.Duration(res.RuntimeProxyInfo.TokenExpiresInSeconds) * time.Second).Format("2006-01-02T15:04:05Z")
+	if strings.TrimSpace(res.RuntimeProxyInfo.Token) != "" {
+		// 零秒数回执通过 RuntimeProxyInfo.ExpiresAt 兜底（默认 3600s），防止公开 API A100 探卡被拒或写空库字段。
+		expAt = res.RuntimeProxyInfo.ExpiresAt(time.Now().UTC()).Format("2006-01-02T15:04:05Z")
 	}
 	allocatedRegion := strings.TrimSpace(req.RegionLabel)
 	if allocatedRegion == "" {

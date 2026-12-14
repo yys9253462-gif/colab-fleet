@@ -4,7 +4,7 @@ import NodeChip from "./NodeChip.vue";
 import type { components } from "@/shared/api/schema.generated";
 import { missingCloudReadings, type remoteNodeSummary } from "@/features/accounts/remoteNode";
 import NodeExpiryCountdown from "@/features/accounts/NodeExpiryCountdown.vue";
-import { formatShortTime } from "@/shared/utils/format";
+import { formatShortTime, maskAccountAlias } from "@/shared/utils/format";
 import { useUiStore } from "@/shared/stores/uiStore";
 import {
   formatSshEndpoint,
@@ -30,6 +30,7 @@ defineProps<{
   items: MergedNodeStatus[];
   nowMs: number;
   idleCount: number;
+  deploymentsLoading?: boolean;
   pinnedId?: string;
   pinnedMode?: PoolNodeOut["mode"];
   hasPinnedResults: boolean;
@@ -63,7 +64,9 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
     <div class="node-header">
       <div class="node-count">
         <h2>在线显卡</h2>
-        <span class="num-tabular">共 {{ items.length }} 张 · 空闲 {{ idleCount }} 张</span>
+        <span class="num-tabular">
+          共 {{ items.length }} 张<template v-if="deploymentsLoading"> · 核对模型占用中…</template><template v-else> · 空闲 {{ idleCount }} 张</template>
+        </span>
       </div>
       <span v-if="items.some(item => item.busyModels.length)" role="status" :class="{ 'text-nexus-accent': pinnedId }">
         {{ pinnedId
@@ -84,7 +87,7 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
             <NodeChip />
             <div class="min-w-0">
               <div class="node-name">
-                <strong :title="item.node.name">{{ item.node.name }}</strong>
+                <strong :title="ui.privacyMask ? undefined : item.node.name">{{ maskAccountAlias(item.node.name, ui.privacyMask) }}</strong>
                 <span
                   v-if="item.node.gpu_type && !item.node.name.toLowerCase().includes(item.node.gpu_type.toLowerCase())"
                   class="gpu-type truncate nexus-display"
@@ -108,6 +111,7 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
                   <span class="load-state">{{ item.busyModels.length > 1 ? `${item.busyModels.length} 个模型` : "承载中" }}</span>
                   <span class="truncate" :title="item.busyModels.join('、')">{{ item.busyModels.join(" + ") }}</span>
                 </template>
+                <span v-else-if="deploymentsLoading" class="load-state">正在核对模型占用…</span>
                 <template v-else-if="isSshNode(item.node)">
                   <span class="load-state">空闲常驻</span>
                   <span class="truncate">{{ formatSshEndpoint(item.node, ui.privacyMask) || "零计算单元托管" }}</span>
@@ -144,7 +148,7 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
               工作台
             </button>
             <button
-              v-if="!item.busyModels.length && item.remote === undefined"
+              v-if="!item.busyModels.length && item.remote === undefined && !deploymentsLoading"
               type="button"
               class="node-pick"
               @click="emit('pick-model', item.node)"
@@ -154,7 +158,7 @@ function toggleFromCard(event: MouseEvent, item: MergedNodeStatus) {
             <button
               v-else-if="item.busyModels.length"
               type="button"
-              :aria-label="`置顶 ${item.node.name} 的模型`"
+              :aria-label="`置顶 ${maskAccountAlias(item.node.name, ui.privacyMask)} 的模型`"
               :aria-pressed="pinnedId === item.node.id && pinnedMode === item.node.mode"
               :title="pinnedId === item.node.id && pinnedMode === item.node.mode ? '取消置顶并恢复默认顺序' : `将 ${item.busyModels.join('、')} 置顶`"
               class="node-pin"

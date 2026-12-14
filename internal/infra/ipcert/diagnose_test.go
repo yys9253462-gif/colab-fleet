@@ -52,3 +52,50 @@ func TestAutoFailureDiagnosisReportsContainerAndRedirect(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalLoopbackSitesKeepsLoopbackFallbackOnDirectNIC(t *testing.T) {
+	directAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+			&net.IPNet{IP: net.ParseIP(testIP), Mask: net.CIDRMask(24, 32)},
+		}, nil
+	}
+	sites := localLoopbackSitesFrom(testIP, directAddrs)
+	if len(sites) != 2 || sites[0].httpAddr != testIP+":80" || sites[1].httpAddr != "127.0.0.1:80" {
+		t.Fatalf("直连公网网卡主机必须保留 127.0.0.1 回退探测，实际：%#v", sites)
+	}
+
+	natAddrs := func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("10.0.0.8"), Mask: net.CIDRMask(24, 32)},
+		}, nil
+	}
+	natSites := localLoopbackSitesFrom(testIP, natAddrs)
+	if len(natSites) != 1 || natSites[0].httpAddr != "127.0.0.1:80" {
+		t.Fatalf("NAT 主机应使用 127.0.0.1 探测，实际：%#v", natSites)
+	}
+}
+
+func TestProbePort80SymptomFallsBackToSecondSite(t *testing.T) {
+	// 构造一个已关闭端口作为首个不可达地址，第二个地址为可达回环服务，验证诊断回退。
+	dead, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := dead.Addr().String()
+	_ = dead.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Server", "nginx")
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	got := probePort80Symptom(t.Context(), testIP, []localSite{
+		{httpAddr: deadAddr},
+		{httpAddr: srv.Listener.Addr().String()},
+	})
+	if !strings.Contains(got, "nginx") || !strings.Contains(got, "HTTP 404") {
+		t.Fatalf("首个候选不可达时未回退至第二个回环探测点，实际：%q", got)
+	}
+}

@@ -33,7 +33,11 @@ func (b *colabRuntimeBridge) observationCLI(ctx context.Context, accountID strin
 	if err != nil {
 		return nil, err
 	}
-	profile.SetDefaultProxy(b.resolveDefaultProxyForAccount(ctx, accountID))
+	proxyURL, err := b.resolveDefaultProxyForAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	profile.SetDefaultProxy(proxyURL)
 	identity, err := profile.WhoAmI(ctx)
 	if err != nil {
 		return nil, err

@@ -1,4 +1,5 @@
 import { shallowRef } from "vue";
+import { safeSession } from "@/shared/utils/safeStorage";
 
 // 只重试当前构建里的同源分包。不能根据报错地址随意执行代码，也不能把依赖当成页面组件。
 const assetRoot = new URL(/* @vite-ignore */ "./", import.meta.url);
@@ -109,11 +110,9 @@ export async function reportModuleProblem(path: string, canReplace?: () => boole
   if (!updated || moduleProblem.value !== problem) return;
   moduleProblem.value = { path, updated };
   if (!canReplace?.() || document.hidden) return;
-  try {
-    const key = "nexus:module-reload";
-    const last = Number(sessionStorage.getItem(key));
-    if (Date.now() - last < 60_000) return;
-    sessionStorage.setItem(key, String(Date.now()));
-  } catch { return; }
+  const key = "nexus:module-reload";
+  const last = Number(safeSession.getItem(key));
+  if (Number.isFinite(last) && Date.now() - last < 60_000) return;
+  safeSession.setItem(key, String(Date.now()));
   reloadModulePage(path);
 }

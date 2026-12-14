@@ -18,7 +18,43 @@ import (
 
 // Provider postings may be batched. Allow two default 15-minute sync cycles
 // when checking plausibility; this tolerance is never charged as runtime.
-const balancePostingGrace = 30 * time.Minute
+const (
+	balancePostingGrace         = 30 * time.Minute
+	stoppedNodeSettlementWindow = 72 * time.Hour
+)
+
+// hasPoolStoppedAtCol 在当前事务内以标准 SAVEPOINT 安全探测 pool_nodes 是否已包含 0031 迁移新增的 stopped_at 列，
+// 从而在未迁移旧库与已迁移新库（SQLite / PostgreSQL）上均保持零报错兼容。
+func hasPoolStoppedAtCol(ctx context.Context, tx *sql.Tx) bool {
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT check_pool_stopped_at`); err != nil {
+		return false
+	}
+	var dummy string
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(stopped_at,''), updated_at) FROM pool_nodes LIMIT 1`).Scan(&dummy)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		_, _ = tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT check_pool_stopped_at`)
+		_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT check_pool_stopped_at`)
+		return false
+	}
+	_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT check_pool_stopped_at`)
+	return true
+}
+
+func poolNodeStopTimeColumnExpr(ctx context.Context, tx *sql.Tx) string {
+	if hasPoolStoppedAtCol(ctx, tx) {
+		return "COALESCE(NULLIF(stopped_at,''), updated_at)"
+	}
+	return "updated_at"
+}
+
+type stoppedBillingCandidate struct {
+	id         string
+	gpuType    string
+	rate       float64
+	createdAt  string
+	stoppedAt  string
+	maxAllowed float64
+}
 
 // 同时兼容旧版同步审计的余额字段；缺失或未公开的余额不能当成 0。
 type officialBalanceSnapshot struct {
@@ -68,12 +104,16 @@ func reconcileLiveCUBalanceTx(
 				}
 			}
 			if remToRestore := batches.Restore(diff); remToRestore > 0 {
-				newGrant = min(remToRestore, round4(diff-offset))
+				newGrant = min(remToRestore, round4(math.Max(0, diff-offset)))
+				batchNote := "谷歌官方余额增额同步"
+				if newGrant == 0 {
+					batchNote = "谷歌官方余额回补同步"
+				}
 				if _, err := tx.ExecContext(
 					ctx,
 					`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
 					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-					"batch-"+uuid.NewString()[:10], accountID, remToRestore, remToRestore, nowISO, expiresISO, "谷歌官方余额增额同步",
+					"batch-"+uuid.NewString()[:10], accountID, remToRestore, remToRestore, nowISO, expiresISO, batchNote,
 				); err != nil {
 					return 0, err
 				}
@@ -95,26 +135,24 @@ func reconcileLiveCUBalanceTx(
 				}
 				elapsed := now.Sub(previous.at)
 				rate := math.Max(previous.rate, officialRate)
-				// 两次观测均无在用卡，仍可能有一张在这段时间内创建并确认停机的卡。
-				// 只采信唯一的完整窗口，后续归属校验仍会拒绝多个候选或不合理用量。
-				if rate == 0 && !previous.at.IsZero() && elapsed > 0 {
-					var count int
-					var recentRate float64
-					if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(cu_per_hour),0) FROM pool_nodes
-						WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1
-						AND created_at>=? AND updated_at>=created_at AND updated_at<=?
-						AND NOT EXISTS (SELECT 1 FROM pool_nodes current_node WHERE current_node.account_id=? AND current_node.mode='live'
-						  AND current_node.source_type='colab' AND current_node.status IN ('running','warm','orphan'))`,
-						accountID, formatISOUTC(previous.at), nowISO, accountID).Scan(&count, &recentRate); err != nil {
+				var delayedCard *stoppedBillingCandidate
+				// 两次观测均无在用卡时，除了检查本次观测区间内新建并停机的唯一卡外，
+				// 还必须回溯 72 小时停机保护窗（优先匹配存在未抵消停机估算冲回的唯一停机卡），
+				// 避免单卡停机估算后因中途同步推进观测时间、谷歌延迟出账时真实消耗掉入未确认余额调整。
+				if rate == 0 && !previous.at.IsZero() && elapsed >= 0 {
+					delayedCard, err = lookupStoppedNodeForDelayedBillingTx(ctx, tx, accountID, previous.at, now, deltaConsumed)
+					if err != nil {
 						return 0, err
 					}
-					if count == 1 {
-						rate = recentRate
+					if delayedCard != nil {
+						rate = delayedCard.rate
 					}
 				}
 				limit := rate*(elapsed+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
-				if deltaConsumed > LiveBalanceSyncLedgerMinDelta && !previous.at.IsZero() && elapsed >= 0 && rate > 0 && deltaConsumed <= limit {
-					loggedConsumed, err = writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at))
+				if delayedCard != nil && deltaConsumed > LiveBalanceSyncLedgerMinDelta && deltaConsumed <= delayedCard.maxAllowed {
+					loggedConsumed, err = writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), delayedCard)
+				} else if deltaConsumed > LiveBalanceSyncLedgerMinDelta && !previous.at.IsZero() && elapsed >= 0 && rate > 0 && deltaConsumed <= limit {
+					loggedConsumed, err = writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), nil)
 				} else if deltaConsumed > LiveBalanceSyncLedgerMinDelta {
 					err = writeAccountBalanceAdjustment(ctx, tx, accountID, curBal, target, nowISO)
 				}
@@ -144,7 +182,7 @@ func reconcileLiveCUBalanceTx(
 			if err != nil {
 				return 0, err
 			}
-			newGrant = round4(newGrant - offset)
+			newGrant = round4(math.Max(0, newGrant-offset))
 		}
 		batchNote := "谷歌官方首次同步余额"
 		if oldTotalGranted > 0 && newGrant == 0 {
@@ -162,6 +200,12 @@ func reconcileLiveCUBalanceTx(
 		}
 	}
 
+	var curTotalGranted float64
+	if err := tx.QueryRowContext(ctx, `SELECT cu_total_granted FROM accounts WHERE id = ?`, accountID).Scan(&curTotalGranted); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	nextTotalGranted := round4(math.Max(target, round4(curTotalGranted)+round4(newGrant)))
+
 	snapshot, err := json.Marshal(officialBalanceSnapshot{Amount: &target, ObservedStopIDs: observedStops})
 	if err != nil {
 		return 0, err
@@ -170,10 +214,10 @@ func reconcileLiveCUBalanceTx(
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE accounts
-		 SET cu_balance = ?, cu_total_granted = CASE WHEN cu_total_granted + ? > ? THEN cu_total_granted + ? ELSE ? END,
+		 SET cu_balance = ?, cu_total_granted = ?,
 		     last_cu_observed_at = ?, last_cu_observed_balance = ?, last_cu_observed_rate = ?, last_cu_official_snapshot = ?, updated_at = ?
 		 WHERE id = ?`,
-		target, newGrant, target, newGrant, target, nowISO, target, officialRate, string(snapshot), nowISO, accountID,
+		target, nextTotalGranted, nowISO, target, officialRate, string(snapshot), nowISO, accountID,
 	); err != nil {
 		return 0, err
 	}
@@ -326,12 +370,196 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 	return amount, nil
 }
 
+// lookupStoppedNodeForDelayedBillingTx 在当前无活跃云端卡时，为谷歌延迟出账查找唯一可归属的已确认停机云卡：
+// 1. 优先匹配本次观测区间 [previousAt, now] 内创建并确认停机的唯一云卡；
+// 2. 否则回溯 72 小时停机保护窗（优先采用 stopped_at，兼容旧库 updated_at）：
+//   - 若存在恰好一张卡具有未完全抵消的「停机估算冲回」待出账记录，精准锁定该卡；
+//   - 否则若 72 小时窗内仅有唯一一张已确认停机云卡，则按其自身生命周期运行时长上限核验并归属。
+func lookupStoppedNodeForDelayedBillingTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	previousAt, now time.Time,
+	deltaConsumed float64,
+) (*stoppedBillingCandidate, error) {
+	var activeCnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pool_nodes
+		WHERE account_id=? AND source_type='colab' AND mode='live' AND status IN ('running','warm','orphan')`,
+		accountID).Scan(&activeCnt); err != nil {
+		return nil, err
+	}
+	if activeCnt > 0 {
+		return nil, nil
+	}
+
+	stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
+	prevISO := formatISOUTC(previousAt)
+	nowISO := formatISOUTC(now)
+	elapsed := now.Sub(previousAt)
+
+	type rawStopRow struct {
+		id               string
+		gpuType          string
+		cuPerHour        float64
+		createdAt        string
+		runtimeStartedAt string
+		stoppedAt        string
+	}
+	queryStopped := func(query string, args ...any) ([]rawStopRow, error) {
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var list []rawStopRow
+		for rows.Next() {
+			var r rawStopRow
+			if err := rows.Scan(&r.id, &r.gpuType, &r.cuPerHour, &r.createdAt, &r.runtimeStartedAt, &r.stoppedAt); err != nil {
+				return nil, err
+			}
+			list = append(list, r)
+		}
+		return list, rows.Err()
+	}
+
+	buildCandidate := func(r rawStopRow, pendingReversed float64, includeElapsed bool) *stoppedBillingCandidate {
+		rate := r.cuPerHour
+		if rate <= 0 {
+			rate = colab.GetGPUSpec(r.gpuType).CUPerHour
+		}
+		if rate <= 0 {
+			return nil
+		}
+		stopTime, stopOK := parseISOUTC(r.stoppedAt)
+		startTime, startOK := parseISOUTC(r.createdAt)
+		if rtStart, ok := parseISOUTC(r.runtimeStartedAt); ok && (!stopOK || !rtStart.After(stopTime)) {
+			startTime, startOK = rtStart, true
+		}
+		if !startOK || !stopOK || startTime.After(now) || stopTime.Before(startTime) {
+			return nil
+		}
+		runDur := stopTime.Sub(startTime)
+		if includeElapsed && elapsed > runDur {
+			runDur = elapsed
+		}
+		runCap := rate*(runDur+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
+		maxAllowed := runCap
+		if pendingReversed > 0 {
+			offsetCap := pendingReversed + rate*balancePostingGrace.Hours() + LiveBalanceSyncLedgerMinDelta
+			if offsetCap > maxAllowed {
+				maxAllowed = offsetCap
+			}
+		}
+		if deltaConsumed > maxAllowed {
+			return nil
+		}
+		gpu := r.gpuType
+		if gpu == "" {
+			gpu = "Colab-Cloud"
+		}
+		return &stoppedBillingCandidate{
+			id:         r.id,
+			gpuType:    gpu,
+			rate:       rate,
+			createdAt:  r.createdAt,
+			stoppedAt:  r.stoppedAt,
+			maxAllowed: maxAllowed,
+		}
+	}
+
+	// 1. 本次观测区间内新建并确认停机的唯一云卡。
+	if elapsed > 0 {
+		intervalRows, err := queryStopped(
+			`SELECT id, gpu_type, cu_per_hour, created_at, COALESCE(runtime_started_at,''), `+stopExpr+`
+			 FROM pool_nodes
+			 WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1
+			   AND created_at>=? AND `+stopExpr+`>=created_at AND `+stopExpr+`<=?`,
+			accountID, prevISO, nowISO,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if len(intervalRows) == 1 {
+			if cand := buildCandidate(intervalRows[0], 0, true); cand != nil {
+				return cand, nil
+			}
+		}
+	}
+
+	// 2. 回溯 72 小时停机保护窗查找延迟出账停机卡。
+	windowStartISO := formatISOUTC(now.Add(-stoppedNodeSettlementWindow))
+	windowRows, err := queryStopped(
+		`SELECT id, gpu_type, cu_per_hour, created_at, COALESCE(runtime_started_at,''), `+stopExpr+`
+		 FROM pool_nodes
+		 WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1
+		   AND `+stopExpr+`>=? AND `+stopExpr+`<=?
+		 ORDER BY `+stopExpr+` DESC, id ASC`,
+		accountID, windowStartISO, nowISO,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(windowRows) == 0 {
+		return nil, nil
+	}
+
+	// 按时间顺序统计 72 小时内每个节点尚未被后续实扣抵消的停机估算冲回净额。
+	pendingByNode := make(map[string]float64, len(windowRows))
+	ledRows, err := tx.QueryContext(ctx, `SELECT node_id, cu_consumed, note FROM ledger_records
+		WHERE account_id=? AND mode='live' AND node_id IS NOT NULL AND created_at>=? AND created_at<=?
+		  AND ((note LIKE ? AND cu_consumed<0) OR (note LIKE ? AND cu_consumed>0))
+		ORDER BY created_at ASC, id ASC`,
+		accountID, windowStartISO, nowISO, settlementOffsetNotePrefix+"%", LiveBalanceSyncLedgerNotePrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	for ledRows.Next() {
+		var nodeID, note string
+		var consumed float64
+		if scanErr := ledRows.Scan(&nodeID, &consumed, &note); scanErr != nil {
+			_ = ledRows.Close()
+			return nil, scanErr
+		}
+		if strings.HasPrefix(note, settlementOffsetNotePrefix) && consumed < 0 {
+			pendingByNode[nodeID] = round4(pendingByNode[nodeID] + (-consumed))
+		} else if strings.HasPrefix(note, LiveBalanceSyncLedgerNotePrefix) && consumed > 0 {
+			pendingByNode[nodeID] = round4(math.Max(0, pendingByNode[nodeID]-consumed))
+		}
+	}
+	if closeErr := ledRows.Close(); closeErr != nil {
+		return nil, closeErr
+	}
+	if err := ledRows.Err(); err != nil {
+		return nil, err
+	}
+
+	var matchedByOffset []rawStopRow
+	for _, r := range windowRows {
+		if pendingByNode[r.id] > LiveBalanceSyncLedgerMinDelta {
+			matchedByOffset = append(matchedByOffset, r)
+		}
+	}
+	if len(matchedByOffset) == 1 {
+		r := matchedByOffset[0]
+		return buildCandidate(r, pendingByNode[r.id], false), nil
+	}
+	if len(matchedByOffset) > 1 {
+		return nil, nil
+	}
+	if len(windowRows) == 1 {
+		r := windowRows[0]
+		return buildCandidate(r, pendingByNode[r.id], false), nil
+	}
+	return nil, nil
+}
+
 func writeBalanceSyncLedgerTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	accountID string,
 	oldBal, newBal, deltaConsumed, officialRate float64,
 	nowISO, previousISO string,
+	delayedCard *stoppedBillingCandidate,
 ) (float64, error) {
 	var alias string
 	_ = tx.QueryRowContext(ctx, `SELECT alias FROM accounts WHERE id = ?`, accountID).Scan(&alias)
@@ -369,11 +597,13 @@ func writeBalanceSyncLedgerTx(
 	}
 
 	type allocItem struct {
-		nodeID    sql.NullString
-		gpuType   string
-		cu        float64
-		rate      float64
-		createdAt string
+		nodeID          sql.NullString
+		gpuType         string
+		cu              float64
+		rate            float64
+		createdAt       string
+		fromDelayedStop bool
+		maxAllowed      float64
 	}
 	allocs := make([]allocItem, 0, max(1, len(activeNodes)))
 
@@ -388,8 +618,21 @@ func writeBalanceSyncLedgerTx(
 		if gpu == "" {
 			gpu = "Colab-Cloud"
 		}
-		allocs = append(allocs, allocItem{nodeID: sql.NullString{String: n.ID, Valid: true}, gpuType: gpu, cu: deltaConsumed, rate: rate, createdAt: n.createdAt})
+		allocs = append(allocs, allocItem{nodeID: sql.NullString{String: n.ID, Valid: true}, gpuType: gpu, cu: round4(deltaConsumed), rate: rate, createdAt: n.createdAt})
 	case 0:
+		if delayedCard != nil {
+			allocs = append(allocs, allocItem{
+				nodeID:          sql.NullString{String: delayedCard.id, Valid: true},
+				gpuType:         delayedCard.gpuType,
+				cu:              round4(deltaConsumed),
+				rate:            delayedCard.rate,
+				createdAt:       delayedCard.createdAt,
+				fromDelayedStop: true,
+				maxAllowed:      delayedCard.maxAllowed,
+			})
+			break
+		}
+		stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
 		var recentID, recentGPU, createdAt string
 		var recentRate float64
 		var candidateCount int
@@ -397,8 +640,8 @@ func writeBalanceSyncLedgerTx(
 			ctx,
 			`SELECT id, gpu_type, cu_per_hour, created_at, COUNT(*) OVER ()
 			 FROM pool_nodes
-			 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND updated_at >= ? AND updated_at <= ?
-			 ORDER BY updated_at DESC
+			 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND `+stopExpr+` >= ? AND `+stopExpr+` <= ?
+			 ORDER BY `+stopExpr+` DESC
 			 LIMIT 1`,
 			accountID, previousISO, nowISO,
 		).Scan(&recentID, &recentGPU, &recentRate, &createdAt, &candidateCount)
@@ -410,15 +653,39 @@ func writeBalanceSyncLedgerTx(
 			if recentGPU == "" {
 				recentGPU = "Colab-Cloud"
 			}
-			allocs = append(allocs, allocItem{nodeID: sql.NullString{String: recentID, Valid: true}, gpuType: recentGPU, cu: deltaConsumed, rate: rate, createdAt: createdAt})
+			allocs = append(allocs, allocItem{nodeID: sql.NullString{String: recentID, Valid: true}, gpuType: recentGPU, cu: round4(deltaConsumed), rate: rate, createdAt: createdAt})
 		} else if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
 			return 0, scanErr
+		} else if errors.Is(scanErr, sql.ErrNoRows) {
+			// 本次观测区间未命中时回溯 72 小时停机保护窗。
+			nowTime, okNow := parseISOUTC(nowISO)
+			prevTime, okPrev := parseISOUTC(previousISO)
+			if okNow && okPrev {
+				fallbackCard, fbErr := lookupStoppedNodeForDelayedBillingTx(ctx, tx, accountID, prevTime, nowTime, deltaConsumed)
+				if fbErr != nil {
+					return 0, fbErr
+				}
+				if fallbackCard != nil {
+					allocs = append(allocs, allocItem{
+						nodeID:          sql.NullString{String: fallbackCard.id, Valid: true},
+						gpuType:         fallbackCard.gpuType,
+						cu:              round4(deltaConsumed),
+						rate:            fallbackCard.rate,
+						createdAt:       fallbackCard.createdAt,
+						fromDelayedStop: true,
+						maxAllowed:      fallbackCard.maxAllowed,
+					})
+					break
+				}
+			}
+			return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
 		} else {
 			return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
 		}
 	default:
 		weights := make([]float64, len(activeNodes))
 		totalW := 0.0
+		maxWeightIdx := 0
 		for i, n := range activeNodes {
 			w := n.CUPerHour
 			if w <= 0 {
@@ -429,17 +696,40 @@ func writeBalanceSyncLedgerTx(
 			}
 			weights[i] = w
 			totalW += w
-		}
-		accSum := 0.0
-		for i, n := range activeNodes {
-			var part float64
-			if i < len(activeNodes)-1 {
-				part = round4(deltaConsumed * (weights[i] / totalW))
-				accSum = round4(accSum + part)
-			} else {
-				part = round4(math.Max(0, deltaConsumed-accSum))
+			if w > weights[maxWeightIdx] {
+				maxWeightIdx = i
 			}
-			if part > 0.0001 {
+		}
+		targetDelta := round4(deltaConsumed)
+		parts := make([]float64, len(activeNodes))
+		accSum := 0.0
+		for i := range activeNodes {
+			if i < len(activeNodes)-1 {
+				parts[i] = round4(targetDelta * (weights[i] / totalW))
+				accSum = round4(accSum + parts[i])
+			} else {
+				rem := round4(targetDelta - accSum)
+				if rem < 0 {
+					// 四位小数进位溢出时从最大分摊项精确扣回，保证非负且总和零误差。
+					overflow := round4(-rem)
+					maxIdx := 0
+					for j := 1; j < i; j++ {
+						if parts[j] > parts[maxIdx] {
+							maxIdx = j
+						}
+					}
+					parts[maxIdx] = round4(math.Max(0, parts[maxIdx]-overflow))
+					reSum := 0.0
+					for j := 0; j < i; j++ {
+						reSum = round4(reSum + parts[j])
+					}
+					rem = round4(math.Max(0, targetDelta-reSum))
+				}
+				parts[i] = rem
+			}
+		}
+		for i, n := range activeNodes {
+			if parts[i] > 0.0001 {
 				rate := n.CUPerHour
 				if rate <= 0 {
 					rate = weights[i]
@@ -448,14 +738,32 @@ func writeBalanceSyncLedgerTx(
 				if gpu == "" {
 					gpu = "Colab-Cloud"
 				}
-				allocs = append(allocs, allocItem{nodeID: sql.NullString{String: n.ID, Valid: true}, gpuType: gpu, cu: part, rate: rate, createdAt: n.createdAt})
+				allocs = append(allocs, allocItem{nodeID: sql.NullString{String: n.ID, Valid: true}, gpuType: gpu, cu: parts[i], rate: rate, createdAt: n.createdAt})
 			}
+		}
+		if len(allocs) == 0 && targetDelta > 0 {
+			n := activeNodes[maxWeightIdx]
+			rate := n.CUPerHour
+			if rate <= 0 {
+				rate = weights[maxWeightIdx]
+			}
+			gpu := n.GPUType
+			if gpu == "" {
+				gpu = "Colab-Cloud"
+			}
+			allocs = append(allocs, allocItem{nodeID: sql.NullString{String: n.ID, Valid: true}, gpuType: gpu, cu: targetDelta, rate: rate, createdAt: n.createdAt})
 		}
 	}
 
 	now, _ := parseISOUTC(nowISO)
 	previous, _ := parseISOUTC(previousISO)
 	for _, a := range allocs {
+		if a.fromDelayedStop {
+			if a.rate <= 0 || a.cu > a.maxAllowed {
+				return 0, writeAccountBalanceAdjustment(ctx, tx, accountID, oldBal, newBal, nowISO)
+			}
+			continue
+		}
 		start, known := parseISOUTC(a.createdAt)
 		if !known || a.rate <= 0 || start.After(now) || (start.After(previous) &&
 			a.cu > a.rate*(now.Sub(start)+balancePostingGrace).Hours()+LiveBalanceSyncLedgerMinDelta) {
@@ -463,11 +771,13 @@ func writeBalanceSyncLedgerTx(
 		}
 	}
 	syncNote := fmt.Sprintf("%s（%.2f → %.2f CU），节点用量与时长按费率估算", LiveBalanceSyncLedgerNotePrefix, oldBal, newBal)
+	loggedTotal := 0.0
 	for _, a := range allocs {
 		estMin := 0.0
 		if a.rate > 0.01 {
 			estMin = round2(math.Min(1440.0, math.Max(1.0, (a.cu/a.rate)*60.0)))
 		}
+		cuVal := round4(a.cu)
 		if _, err := tx.ExecContext(
 			ctx,
 			`INSERT INTO ledger_records (
@@ -480,12 +790,13 @@ func writeBalanceSyncLedgerTx(
 			a.nodeID,
 			a.gpuType,
 			estMin,
-			round4(a.cu),
+			cuVal,
 			syncNote,
 			nowISO,
 		); err != nil {
 			return 0, err
 		}
+		loggedTotal = round4(loggedTotal + cuVal)
 	}
-	return deltaConsumed, nil
+	return loggedTotal, nil
 }

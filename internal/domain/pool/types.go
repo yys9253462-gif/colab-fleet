@@ -97,21 +97,23 @@ type NodeOut struct {
 	RemoteModels             []string `json:"remote_models,omitempty" doc:"同一云端实例只读识别的模型名称，不提供本地部署权限"`
 	RemoteObservedAt         *string  `json:"remote_observed_at,omitempty" doc:"最近一次成功观测远端实例的时间（UTC）"`
 	RuntimeEstimatedAt       *string  `json:"runtime_estimated_at,omitempty" doc:"从远端实例估计的开卡时间（UTC），仅供展示"`
+	StoppedAt                *string  `json:"stopped_at,omitempty" doc:"节点首次停机时刻（UTC，停机后不可变）"`
 	UpdatedAt                string   `json:"updated_at" doc:"节点更新时间"`
 }
 
 // PoolStats 汇总当前算力池核心规模与实时燃烧率指标。
 type PoolStats struct {
-	TotalNodes         int     `json:"total_nodes" doc:"节点总数"`
-	RunningNodes       int     `json:"running_nodes" doc:"运行中节点数"`
-	WarmNodes          int     `json:"warm_nodes" doc:"热池待命节点数"`
-	OrphanNodes        int     `json:"orphan_nodes" doc:"游离告警节点数"`
-	SSHNodes           int     `json:"ssh_nodes" doc:"自有安全外壳显卡节点数"`
-	ActiveBillingNodes int     `json:"active_billing_nodes" doc:"当前正在计费的云端显卡节点数"`
-	TotalBurnRatePerHr float64 `json:"total_burn_rate_per_hour" doc:"当前全池每小时总算力燃烧速率（CU/h）"`
-	TotalVRAMGB        float64 `json:"total_vram_gb" doc:"在线显卡总显存容量（GB）"`
-	UsedVRAMGB         float64 `json:"used_vram_gb" doc:"在线显卡已占用显存（GB）"`
-	Mode               string  `json:"mode" doc:"当前运行模式"`
+	TotalNodes           int     `json:"total_nodes" doc:"有效纳管节点总数（不含 72 小时停机护账留痕云卡）"`
+	RetainedStoppedNodes int     `json:"retained_stopped_nodes" doc:"72 小时对账保留窗内已确认停机的云端显卡数"`
+	RunningNodes         int     `json:"running_nodes" doc:"运行中节点数"`
+	WarmNodes            int     `json:"warm_nodes" doc:"热池待命节点数"`
+	OrphanNodes          int     `json:"orphan_nodes" doc:"游离告警节点数"`
+	SSHNodes             int     `json:"ssh_nodes" doc:"自有安全外壳显卡节点数"`
+	ActiveBillingNodes   int     `json:"active_billing_nodes" doc:"当前正在计费的云端显卡节点数"`
+	TotalBurnRatePerHr   float64 `json:"total_burn_rate_per_hour" doc:"当前全池每小时总算力燃烧速率（CU/h）"`
+	TotalVRAMGB          float64 `json:"total_vram_gb" doc:"在线显卡总显存容量（GB）"`
+	UsedVRAMGB           float64 `json:"used_vram_gb" doc:"在线显卡已占用显存（GB）"`
+	Mode                 string  `json:"mode" doc:"当前运行模式"`
 }
 
 // CreateSSHNodeRequest 新增自有 SSH 显卡服务器纳管请求。
@@ -142,7 +144,7 @@ type UpdateNodeRequest struct {
 	SSHUser         *string  `json:"ssh_user,omitempty" maxLength:"64" doc:"更新安全外壳用户名"`
 	SSHAuthType     *string  `json:"ssh_auth_type,omitempty" doc:"更新安全外壳认证方式"`
 	SSHCredential   *string  `json:"ssh_credential,omitempty" maxLength:"16384" doc:"更新安全外壳凭据（入库即加密）"`
-	LockHolder      *string  `json:"lock_holder,omitempty" maxLength:"64" doc:"更新独占锁持有者（空串表示释放锁）"`
+	LockHolder      *string  `json:"lock_holder,omitempty" maxLength:"64" doc:"已禁止通过局部更新修改独占锁，请改用专用认领/解锁接口"`
 	Status          *string  `json:"status,omitempty" doc:"更新节点状态（仅允许 SSH 节点在 running/warm/stopped 间切换）"`
 }
 

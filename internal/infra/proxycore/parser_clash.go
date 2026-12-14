@@ -220,7 +220,12 @@ func applyClashTransport(cfg *NodeConfig, entry map[string]any) {
 	case "http", "h2":
 		cfg.Network = "http"
 		if h, ok := entry["h2-opts"].(map[string]any); ok {
-			cfg.HTTPPath = firstNonEmpty(anyString(h["path"]), "/")
+			paths := anyStringSlice(h["path"])
+			if len(paths) > 0 {
+				cfg.HTTPPath = paths[0]
+			} else {
+				cfg.HTTPPath = "/"
+			}
 			cfg.HTTPHosts = anyStringSlice(h["host"])
 			cfg.HTTPHeaders = anyHeadersMap(h["headers"])
 			if len(cfg.HTTPHosts) == 0 {

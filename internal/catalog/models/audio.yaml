@@ -193,7 +193,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "transformers", "accelerate", "soundfile", "fastapi", "uvicorn", "python-multipart"]
-      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart transformers accelerate soundfile && python3 -c \"import io,os,torch,soundfile as sf,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from transformers import pipeline; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); pipe=pipeline('automatic-speech-recognition',model=mid,torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32,device=0 if torch.cuda.is_available() else -1); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n data=await file.read(); arr,sr=sf.read(io.BytesIO(data)); res=pipe({'array':arr,'sampling_rate':sr}); txt=(res.get('text') or '').strip(); return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='127.0.0.1',port={port})\""
+      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，32 MiB 限流与并发闸门）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "openai/whisper-large-v3-turbo"}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}
@@ -219,7 +219,7 @@ models:
       port: 8090
       health_path: "/health"
       packages: ["huggingface_hub", "funasr", "modelscope", "soundfile", "fastapi", "uvicorn", "python-multipart"]
-      start_command: "python3 -m pip install -q fastapi uvicorn python-multipart funasr huggingface_hub modelscope soundfile && python3 -c \"import os,tempfile,torch,uvicorn; from fastapi import FastAPI,File,Form,UploadFile; from fastapi.responses import PlainTextResponse; from funasr import AutoModel; from funasr.utils.postprocess_utils import rich_transcription_postprocess; app=FastAPI(); mid=os.environ.get('ASR_MODEL_ID','{model_id}'); hub=os.environ.get('NEXUS_FUNASR_HUB','hf'); dev='cuda:0' if torch.cuda.is_available() else 'cpu'; m=AutoModel(model=mid,hub=hub,trust_remote_code=False,device=dev); app.get('/health')(lambda:{'status':'ok','model':mid});\n@app.post('/v1/audio/transcriptions')\nasync def asr(file:UploadFile=File(...),model:str=Form(mid),response_format:str=Form('json')):\n raw=await file.read();\n with tempfile.NamedTemporaryFile(suffix='.wav',delete=True) as tf:\n  tf.write(raw); tf.flush(); out=m.generate(input=tf.name,cache={},language='auto',use_itn=True)\n txt=rich_transcription_postprocess(out[0].get('text','')) if out else ''; return PlainTextResponse(txt) if response_format=='text' else {'text':txt,'model':mid}\nuvicorn.run(app,host='127.0.0.1',port={port})\""
+      start_command: "echo '由平台级托管语音转写服务（transcription_server.py，127.0.0.1:{port}，trust_remote_code=False，32 MiB 限流与并发闸门）统一拉起'"
     extracted_params:
       - {key: "model_id", label: "开源语音转写仓库标识", type: "string", default: "FunAudioLLM/SenseVoiceSmall"}
       - {key: "port", label: "语音转写服务端口", type: "number", default: 8090}

@@ -83,3 +83,69 @@ func TestDesktopRunAndReopenYieldImmediatelyDuringUpdateLock(t *testing.T) {
 		t.Fatalf("更新期间 runDesktop 避让耗时过长：%v", elapsed)
 	}
 }
+
+func TestDesktopDefaultDoubleClickYieldsDuringUpdateLock(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "desktop.lock")
+	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = windows.LockFileEx(windows.Handle(holder.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	if _, err = holder.WriteAt([]byte(app.DesktopUpdatingLockMarker), 1); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = holder.Close() })
+	t.Setenv("COLAB_NEXUS_DATA_DIR", dir)
+
+	// 1. 无参数双击、--gui、desktop-wsl2 均必须在进入 windowssetup.Run 前毫秒避让，绝不拉起安装窗锁死 EXE。
+	for _, args := range [][]string{nil, {"--gui"}, {"desktop-wsl2"}} {
+		setupCalls := 0
+		start := time.Now()
+		handled, dispatchErr := dispatchDesktopLaunch(args, func([]string, bool) error {
+			setupCalls++
+			return nil
+		}, nil, nil)
+		if !handled || !errors.Is(dispatchErr, errDesktopUpdating) || setupCalls != 0 {
+			t.Fatalf("参数 %v 更新期间未避让：handled=%v err=%v setupCalls=%d", args, handled, dispatchErr, setupCalls)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("参数 %v 更新期间避让耗时过长：%v", args, elapsed)
+		}
+	}
+
+	// 2. handleDesktopLaunch(nil) 端到端入口同样毫秒避让退出且不启动 PowerShell。
+	start := time.Now()
+	handled, err := handleDesktopLaunch(nil)
+	if !handled || !errors.Is(err, errDesktopUpdating) {
+		t.Fatalf("默认双击入口 handleDesktopLaunch(nil) 未返回避让错误：handled=%v err=%v", handled, err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("默认双击入口避让耗时过长：%v", elapsed)
+	}
+
+	// 3. 只读检查（--check）不受更新锁阻塞，仍正常分发。
+	checkCalls := 0
+	if handled, err := dispatchDesktopLaunch([]string{"--check"}, func([]string, bool) error {
+		checkCalls++
+		return nil
+	}, nil, nil); !handled || err != nil || checkCalls != 1 {
+		t.Fatalf("只读检查不应被更新锁拦截：handled=%v err=%v calls=%d", handled, err, checkCalls)
+	}
+
+	// 4. 模拟更新助手异常退出释放排他锁但文件内仍残留更新标记：绝不能永久误判锁死双击入口。
+	if err := holder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	setupCalls := 0
+	if handled, err := dispatchDesktopLaunch(nil, func([]string, bool) error {
+		setupCalls++
+		return nil
+	}, nil, nil); !handled || err != nil || setupCalls != 1 {
+		t.Fatalf("更新锁释放后（即便残留旧标记）应恢复正常启动：handled=%v err=%v calls=%d", handled, err, setupCalls)
+	}
+}

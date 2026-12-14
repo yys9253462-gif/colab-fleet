@@ -6,12 +6,13 @@ import (
 	"sync"
 )
 
-// liveDialerRegistry 登记正在被抢卡任务使用的节点拨号器，并按节点维护单调递增的失效代数；
-// 当节点凭据更新、停用或删除时立即递增代数并关闭本机在用实例，违背"停用即生效"或复用僵尸拨号器的路径会被即时阻断。
+// liveDialerRegistry 登记正在被抢卡任务使用的节点拨号器，并按节点与全局维护单调递增的失效代数；
+// 当节点凭据更新、停用、删除或收到全量失效广播时立即递增代数并关闭本机在用实例，违背"停用即生效"或复用僵尸拨号器的路径会被即时阻断。
 type liveDialerRegistry struct {
-	mu   sync.Mutex
-	byID map[string]map[*RegionDialer]struct{}
-	gen  map[string]uint64
+	mu     sync.Mutex
+	byID   map[string]map[*RegionDialer]struct{}
+	gen    map[string]uint64
+	allGen uint64
 }
 
 func (s *Service) liveDialers() *liveDialerRegistry {
@@ -34,7 +35,7 @@ func (s *Service) SetOnNodesInvalidated(fn func(nodeIDs []string)) {
 	s.invalidCbMu.Unlock()
 }
 
-// DialerGeneration 返回指定代理节点当前的拨号器失效代数；每次凭据更新、停用或删除都会严格单调递增。
+// DialerGeneration 返回指定代理节点当前的拨号器失效代数（含全局失效代数）；每次凭据更新、停用、删除或全量失效都会严格单调递增。
 func (s *Service) DialerGeneration(nodeID string) uint64 {
 	id := strings.TrimSpace(nodeID)
 	if s == nil || id == "" {
@@ -43,7 +44,7 @@ func (s *Service) DialerGeneration(nodeID string) uint64 {
 	reg := s.liveDialers()
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	return reg.gen[id]
+	return reg.allGen + reg.gen[id]
 }
 
 // InvalidateLocalNodes 仅在本进程内递增节点拨号器代数并关闭其在用拨号器（不再次触发失效回调），
@@ -57,6 +58,28 @@ func (s *Service) InvalidateLocalNodes(nodeIDs ...string) int {
 		return 0
 	}
 	return s.invalidateLocalNodes(cleanIDs)
+}
+
+// InvalidateAllLocalNodes 在本进程内递增全局拨号器失效代数并关闭全部在用节点拨号器（不再次触发失效回调），
+// 供集群控制面收到空目标或大批量全量代理失效广播时执行本机全量清理，严防广播回环。
+func (s *Service) InvalidateAllLocalNodes() int {
+	if s == nil {
+		return 0
+	}
+	reg := s.liveDialers()
+	var victims []*RegionDialer
+	reg.mu.Lock()
+	reg.allGen++
+	for _, set := range reg.byID {
+		for rd := range set {
+			victims = append(victims, rd)
+		}
+	}
+	reg.mu.Unlock()
+	for _, rd := range victims {
+		_ = rd.Close()
+	}
+	return len(victims)
 }
 
 // trackDialer 登记新建的节点拨号器并绑定当前代数；关闭时自动注销。
@@ -77,7 +100,7 @@ func (s *Service) trackDialer(rd *RegionDialer) *RegionDialer {
 		reg.mu.Unlock()
 	}
 	reg.mu.Lock()
-	rd.Generation = reg.gen[rd.NodeID]
+	rd.Generation = reg.allGen + reg.gen[rd.NodeID]
 	set := reg.byID[rd.NodeID]
 	if set == nil {
 		set = make(map[*RegionDialer]struct{})
@@ -88,11 +111,12 @@ func (s *Service) trackDialer(rd *RegionDialer) *RegionDialer {
 	return rd
 }
 
-// 先登记，后复核快照。复核之前发生的变更由查库兜底，之后的变更由关闭通知接管。
+// 先登记，后强制走主写库复核快照（彻底消除主从只读副本复制延迟导致的停用/换密逃逸）。
+// 复核之前发生的变更由查主库兜底，之后的变更由关闭通知接管。
 func (s *Service) trackCurrentDialer(ctx context.Context, rd *RegionDialer, snapshot string) (*RegionDialer, error) {
 	s.trackDialer(rd)
 	var valid bool
-	err := s.store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM proxy_nodes n LEFT JOIN proxy_subscriptions s ON s.id=n.subscription_id
+	err := s.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM proxy_nodes n LEFT JOIN proxy_subscriptions s ON s.id=n.subscription_id
 		WHERE n.id=? AND n.enabled=1 AND COALESCE(s.enabled,1)=1 AND n.config_encrypted=?)`, rd.NodeID, snapshot).Scan(&valid)
 	if err != nil || !valid {
 		_ = rd.Close()

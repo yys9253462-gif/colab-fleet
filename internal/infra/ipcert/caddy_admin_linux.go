@@ -33,35 +33,21 @@ func containerAdminDialer(pid int) (func(context.Context, string, string) (net.C
 		if addr != caddyAdminAddr {
 			return nil, errors.New("仅允许连接容器回环 Caddy 管理端口")
 		}
-		type result struct {
-			conn net.Conn
-			err  error
-		}
-		ch := make(chan result, 1)
-		go func() {
+		return dialWithCancelGuard(ctx, func(dialCtx context.Context) (net.Conn, error) {
 			runtime.LockOSThread()
 			// 故意不解锁 OS 线程：协程退出后 Go 运行时自动回收该线程，确保主进程其他协程网络命名空间绝对隔离。
 			f, err := os.Open(nsPath)
 			if err != nil {
-				ch <- result{err: fmt.Errorf("无法打开容器网络命名空间：%w", err)}
-				return
+				return nil, fmt.Errorf("无法打开容器网络命名空间：%w", err)
 			}
 			err = unix.Setns(int(f.Fd()), unix.CLONE_NEWNET)
 			_ = f.Close()
 			if err != nil {
-				ch <- result{err: fmt.Errorf("无法切入容器网络命名空间：%w", err)}
-				return
+				return nil, fmt.Errorf("无法切入容器网络命名空间：%w", err)
 			}
 			d := &net.Dialer{Timeout: 2 * time.Second}
-			conn, err := d.DialContext(ctx, "tcp4", caddyAdminAddr)
-			ch <- result{conn: conn, err: err}
-		}()
-		select {
-		case res := <-ch:
-			return res.conn, res.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+			return d.DialContext(dialCtx, "tcp4", caddyAdminAddr)
+		})
 	}
 	return dial, false, true
 }

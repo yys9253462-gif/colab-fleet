@@ -38,7 +38,17 @@ type SSHDirectOptions struct {
 	HostKeyAlgorithms []string
 }
 
-type sshHostKeyTypeCtxKey struct{}
+type (
+	sshHostKeyTypeCtxKey     struct{}
+	sshLegacyTargetCtxKey    struct{}
+)
+
+const (
+	// maxDirectSSHDialAddrs 限制自有 SSH 域名单次握手最多尝试的解析地址数（IPv4 优先），防多 IP 域名切碎预算。
+	maxDirectSSHDialAddrs = 5
+	// minDirectSSHAttemptBudget 为自有 SSH 多地址回退时单次 TCP 拨号的保底超时下限。
+	minDirectSSHAttemptBudget = 1500 * time.Millisecond
+)
 
 // WithSSHHostKeyType 将当前 SSH 握手协商得到的服务端公钥算法类型写入上下文，供上层指纹校验器持久化。
 func WithSSHHostKeyType(ctx context.Context, keyType string) context.Context {
@@ -58,6 +68,51 @@ func SSHHostKeyTypeFromContext(ctx context.Context) string {
 		return ""
 	}
 	v, _ := ctx.Value(sshHostKeyTypeCtxKey{}).(string)
+	return strings.TrimSpace(v)
+}
+
+// LegacySSHHostTarget 返回旧版未剥离 IPv6 方括号或未规范化 IP 时落库的原始 host:port 目标键；
+// 若与 NormalizeSSHHostTarget 规范化结果相同或输入非法则返回空串，供上层兼容旧键查表与平滑迁移。
+func LegacySSHHostTarget(host string, port int) string {
+	if port <= 0 {
+		port = 22
+	}
+	if port > 65535 {
+		return ""
+	}
+	canonical, err := NormalizeSSHHostTarget(host, port)
+	if err != nil {
+		return ""
+	}
+	rawHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if rawHost == "" {
+		return ""
+	}
+	legacy := net.JoinHostPort(rawHost, strconv.Itoa(port))
+	if legacy == canonical {
+		return ""
+	}
+	return legacy
+}
+
+// WithSSHLegacyHostTarget 将历史未规范化 SSH 目标键写入上下文，供上层 VerifyHost 与 PreferredHostKeyAlgorithm 兼容旧键查表。
+func WithSSHLegacyHostTarget(ctx context.Context, legacyTarget string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clean := strings.TrimSpace(legacyTarget)
+	if clean == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sshLegacyTargetCtxKey{}, clean)
+}
+
+// SSHLegacyHostTargetFromContext 从上下文读取历史未规范化 SSH 目标键（若无差异或未注入则返回空串）。
+func SSHLegacyHostTargetFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(sshLegacyTargetCtxKey{}).(string)
 	return strings.TrimSpace(v)
 }
 
@@ -319,6 +374,12 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 	if port <= 0 {
 		port = 22
 	}
+	target, normErr := NormalizeSSHHostTarget(opts.Host, port)
+	if normErr != nil {
+		return nil, normErr
+	}
+	legacyTarget := LegacySSHHostTarget(opts.Host, port)
+
 	timeout := opts.HandshakeTimeout
 	if timeout <= 0 {
 		timeout = defaultTunnelTimeout
@@ -337,17 +398,26 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
 	for i, host := range pinnedHosts {
 		addr = net.JoinHostPort(host, strconv.Itoa(port))
-		deadline, _ := dialCtx.Deadline()
-		attempt, stop := context.WithTimeout(dialCtx, time.Until(deadline)/time.Duration(len(pinnedHosts)-i))
-		rawConn, err = dialer.DialContext(attempt, "tcp", addr)
-		stop()
+		attemptCtx := dialCtx
+		var stop context.CancelFunc
+		if left := len(pinnedHosts) - 1 - i; left > 0 {
+			if deadline, ok := dialCtx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					err = context.DeadlineExceeded
+					break
+				}
+				budget := computeSSHAttemptBudget(remaining, left)
+				attemptCtx, stop = context.WithTimeout(dialCtx, budget)
+			}
+		}
+		rawConn, err = dialer.DialContext(attemptCtx, "tcp", addr)
+		if stop != nil {
+			stop()
+		}
 		if err == nil || dialCtx.Err() != nil {
 			break
 		}
-	}
-	target, normErr := NormalizeSSHHostTarget(opts.Host, port)
-	if normErr != nil {
-		return nil, normErr
 	}
 	if err != nil {
 		return nil, fmt.Errorf("连接自有 SSH 服务器 %s 失败: %s", target, RedactSecrets(err.Error()))
@@ -366,11 +436,13 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 		}
 	}()
 
+	// 将历史未规范化目标键注入回调上下文，确保上层 ssh_identity 在算法查表与指纹校验环节可平滑回退核验旧键并迁移。
+	lookupCtx := WithSSHLegacyHostTarget(dialCtx, legacyTarget)
 	hostKeyAlgos := slices.Clone(opts.HostKeyAlgorithms)
 	if len(hostKeyAlgos) == 0 {
 		pinnedAlgo := ""
 		if opts.preferredKeyAlgo != nil {
-			pinnedAlgo = opts.preferredKeyAlgo(dialCtx, target)
+			pinnedAlgo = opts.preferredKeyAlgo(lookupCtx, target)
 		}
 		hostKeyAlgos = sshHostKeyAlgorithmsForPinned(pinnedAlgo)
 	}
@@ -384,7 +456,7 @@ func openDirectSSHTunnel(ctx context.Context, opts SSHDirectOptions, targetKey s
 				}
 				return errors.New("未配置自有主机指纹校验")
 			}
-			verifyCtx := WithSSHHostKeyType(dialCtx, key.Type())
+			verifyCtx := WithSSHHostKeyType(lookupCtx, key.Type())
 			return opts.verifyHost(verifyCtx, target, ssh.FingerprintSHA256(key))
 		},
 		HostKeyAlgorithms: hostKeyAlgos,
@@ -600,7 +672,30 @@ func resolveAndAssertSSHHost(ctx context.Context, host string, allowLoopbackForT
 			*dst = append(*dst, u.String())
 		}
 	}
-	return append(v4, v6...), nil
+	ordered := append(v4, v6...)
+	if len(ordered) > maxDirectSSHDialAddrs {
+		ordered = ordered[:maxDirectSSHDialAddrs]
+	}
+	return ordered, nil
+}
+
+// computeSSHAttemptBudget 为多 IP 自有 SSH 域名计算单次 TCP 拨号超时预算，
+// 在剩余预算充裕时保障首地址至少获得 1.5 秒（防止 3 秒探活超时遇 8~16 地址域名被切碎误杀）。
+func computeSSHAttemptBudget(remaining time.Duration, fallbacksLeft int) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	if fallbacksLeft <= 0 {
+		return remaining
+	}
+	budget := remaining / 2
+	if remaining > minDirectSSHAttemptBudget && budget < minDirectSSHAttemptBudget {
+		budget = minDirectSSHAttemptBudget
+	}
+	if budget > remaining {
+		budget = remaining
+	}
+	return budget
 }
 
 func parseSSHObfuscatedIP(clean string) (netip.Addr, bool) {

@@ -104,6 +104,16 @@ func (s *Service) OAuthCallback(w http.ResponseWriter, r *http.Request) {
 	values := url.Values{"cli_oauth": {result}}
 	if id != "" {
 		values.Set("cli_session", id)
+		// 回调收敛后立即清除本次一次性浏览器绑定 Cookie，防止多次绑定累积撑爆请求头。
+		http.SetCookie(w, &http.Cookie{
+			Name:     "__Host-colab-cli-" + id,
+			Value:    "",
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   -1,
+		})
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -159,37 +169,59 @@ func (s *Service) completeCLIWebOAuth(r *http.Request, q url.Values) (string, st
 		return next, id
 	}
 	root, err := cliProfilesRoot(s.settings.DataDir, false)
+	lockPath := ""
 	if err == nil {
+		lockPath = filepath.Join(root, web.EnvironmentID+".login.lock")
 		var lease *os.File
 		var acquired bool
-		lease, acquired, err = colab.TryCLIEnvironmentLease(filepath.Join(root, web.EnvironmentID+".login.lock"))
+		lease, acquired, err = colab.TryCLIEnvironmentLease(lockPath)
 		if err == nil && acquired {
-			defer lease.Close()
 			_, err = s.exchangeOAuthPKCE(ctx, PKCEExchangeInputBody{SessionID: id, State: q.Get("state"), Code: q.Get("code")}, "admin", web)
+			_ = lease.Close()
+			_ = os.Remove(lockPath)
 		} else if err == nil {
 			err = errors.New("CLI 环境正在使用")
 		}
 	}
 	cleanup, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
+	cleanupFailedArtifacts := func() {
+		// 凡异常或未落库成功，必须无条件立即删除可能已写入明文刷新令牌的 web-adc.json 目录，
+		// 并标记环境过期，绝不等待 15 分钟过期回收。
+		_ = s.removeCLIProfile(web.EnvironmentID)
+		if lockPath != "" {
+			_ = os.Remove(lockPath)
+		}
+		_ = db.RunWithRetry(cleanup, 3, func() error {
+			_, e := s.store.SQL.ExecContext(cleanup, "UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status<>'registered'", web.EnvironmentID)
+			return e
+		})
+	}
 	if err != nil {
 		// Never expose provider diagnostics, authorization codes or tokens through the redirect.
+		cleanupFailedArtifacts()
 		markErr := db.RunWithRetry(cleanup, 3, func() error {
 			_, e := s.store.SQL.ExecContext(cleanup, "UPDATE oauth_pkce_sessions SET web_result='failed',consumed=1 WHERE session_id=? AND web_result='exchanging'", id)
 			return e
 		})
 		if markErr != nil {
-			// 状态没能落为 failed 时也要立即删除可能已写入刷新令牌的 CLI 目录，不能等 15 分钟过期清理。
-			_ = s.removeCLIProfile(web.EnvironmentID)
 			return "failed", id
 		}
 		s.writeAuditLog(cleanup, "admin", "account.cli_web_oauth", id, "error", "网页 CLI 授权未完成，请重新发起授权。", nil)
 	}
 	if s.store.SQL.QueryRowContext(cleanup, "SELECT web_result FROM oauth_pkce_sessions WHERE session_id=?", id).Scan(&result) != nil {
+		// 复查结果失败时同样必须清理未确认提交的目录，杜绝明文凭据残留。
+		var registered bool
+		if qErr := s.store.SQL.QueryRowContext(cleanup, "SELECT EXISTS(SELECT 1 FROM cli_account_environments WHERE id=? AND result_status='registered')", web.EnvironmentID).Scan(&registered); qErr != nil || !registered {
+			cleanupFailedArtifacts()
+		}
 		return "failed", id
 	}
-	if result == "failed" || result == "already_registered" {
+	if result != "registered" {
 		_ = s.removeCLIProfile(web.EnvironmentID)
+		if lockPath != "" {
+			_ = os.Remove(lockPath)
+		}
 	}
 	return s.webOAuthResult(r.Context(), id, result), id
 }
@@ -265,6 +297,10 @@ func (s *Service) installWebCLIProfile(ctx context.Context, id, email string, cf
 	if err := colab.WriteCLIWebADC(dir, cfg.ClientID, cfg.ClientSecret, refresh); err != nil {
 		return err
 	}
-	_, err = s.cliSyncProvider(ctx, dir, email, s.resolveSystemDefaultProxy(ctx))
+	sysProxy, err := s.resolveSystemDefaultProxy(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.cliSyncProvider(ctx, dir, email, sysProxy)
 	return err
 }

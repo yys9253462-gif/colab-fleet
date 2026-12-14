@@ -102,7 +102,8 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 			n.id ASC
 	`, where)
 
-	rows, err := s.store.Reader().QueryContext(ctx, query, args...)
+	// 走主写库强一致选节点，消除主从延迟导致选出刚停用或漏选刚同步节点。
+	rows, err := s.store.SQL.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("检索区域可用代理节点失败: %w", err)
 	}
@@ -206,6 +207,8 @@ type singleProbeOutcome struct {
 	cancelled       bool
 	sanitizedErrMsg string
 	cfgEnc          string
+	startedAt       string
+	probeEpoch      uint64
 }
 
 func (s *Service) probeSingleNode(ctx context.Context, target probeTarget, timeout time.Duration) singleProbeOutcome {
@@ -362,7 +365,11 @@ func formatProxyProbeErrorCN(raw string) string {
 }
 
 func (s *Service) loadSubscriptionStats(ctx context.Context) (map[string]*subStat, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT subscription_id, region_code, enabled, last_test_ok FROM proxy_nodes`)
+	return s.loadSubscriptionStatsFrom(ctx, s.store.Reader())
+}
+
+func (s *Service) loadSubscriptionStatsFrom(ctx context.Context, reader subscriptionReader) (map[string]*subStat, error) {
+	rows, err := reader.QueryContext(ctx, `SELECT subscription_id, region_code, enabled, last_test_ok FROM proxy_nodes`)
 	if err != nil {
 		return nil, err
 	}
@@ -400,7 +407,15 @@ func (s *Service) subscriptionSyncFailure(ctx context.Context, subID, rawErr, no
 }
 
 func (s *Service) getSubscriptionByID(ctx context.Context, subID string) (*SubscriptionOut, error) {
-	subs, err := s.ListSubscriptions(ctx)
+	return s.getSubscriptionByIDFrom(ctx, s.store.Reader(), subID)
+}
+
+func (s *Service) getSubscriptionByIDFrom(ctx context.Context, reader subscriptionReader, subID string) (*SubscriptionOut, error) {
+	statMap, err := s.loadSubscriptionStatsFrom(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
+	subs, err := s.listSubscriptionDetails(ctx, reader, statMap)
 	if err != nil {
 		return nil, err
 	}

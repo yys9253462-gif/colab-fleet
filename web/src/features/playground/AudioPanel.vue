@@ -27,7 +27,7 @@ import OmniVoiceAttributes from "./OmniVoiceAttributes.vue";
 import { useSpeechVoice } from "./useSpeechVoice";
 import { archiveNodeId, type PlaygroundArchiveResult } from "./archiveResult";
 import { buildReadableDownloadName } from "./downloadName";
-import { classifyPlaygroundError, type PlaygroundErrorGuide } from "./errorGuidance";
+import { classifyPlaygroundError, sanitizeMediaMime, type PlaygroundErrorGuide } from "./errorGuidance";
 
 interface AudioOutputItem {
   id: string;
@@ -75,23 +75,40 @@ const audios = ref<AudioOutputItem[]>([]);
 let ticker: number | null = null;
 let abortCtrl: AbortController | null = null;
 let isUnmounted = false;
+let applyingPrefill = false;
 let pendingHydrationPrefill: { id: number; text: string; params?: Record<string, unknown> } | null = null;
 
 const hasOverride = computed(() => Boolean(selection.value || speedInput.value !== "" || responseFormat.value));
 
 function applyPrefill(p: { id: number; text: string; params?: Record<string, unknown> }): void {
   if (operation.value !== "speech") return;
-  if (p.text) {
-    inputText.value = p.text;
-  }
-  restore(p.params);
-  if (p.params) {
-    const spd = Number(p.params.speed);
-    speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? spd : "";
-    const fmt = typeof p.params.response_format === "string" ? p.params.response_format.toLowerCase() : "";
-    responseFormat.value = fmt === "wav" || fmt === "mp3" ? fmt : "";
+  applyingPrefill = true;
+  try {
+    if (p.text) {
+      inputText.value = p.text;
+    }
+    restore(p.params);
+    if (p.params) {
+      const spd = Number(p.params.speed);
+      speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? spd : "";
+      const fmt = typeof p.params.response_format === "string" ? p.params.response_format.toLowerCase() : "";
+      responseFormat.value = fmt === "wav" || fmt === "mp3" ? fmt : "";
+    }
+  } finally {
+    applyingPrefill = false;
   }
 }
+
+// 用户一旦主动编辑台词、音色或音频参数，立刻放弃尚未消费的异步水合预填，避免后台刷新覆写草稿
+watch(
+  [inputText, selection, editorText, speedInput, responseFormat],
+  () => {
+    if (!applyingPrefill && pendingHydrationPrefill) {
+      pendingHydrationPrefill = null;
+    }
+  },
+  { flush: "sync" }
+);
 
 watch(
   [() => props.model, () => props.protocol, () => props.recipeId],
@@ -110,7 +127,7 @@ watch(
       // 异步部署元数据首次水合：保留预填或已选音色与参数，并在需要时按完整能力重新校准预填。
       if (pendingHydrationPrefill && pendingHydrationPrefill.id === props.prefillPrompt?.id) {
         applyPrefill(pendingHydrationPrefill);
-        if (!props.deploymentPending && nextRecipeId !== undefined && nextModel.trim()) {
+        if (!props.deploymentPending && (nextRecipeId !== undefined || nextModel.trim())) {
           pendingHydrationPrefill = null;
         }
       }
@@ -126,6 +143,16 @@ watch(
 );
 
 watch(
+  () => props.deploymentPending,
+  (pending) => {
+    // 部署列表首屏查询结束后若模型仍未匹配到在线部署（已下线或手输模型），立即清空待水合预填防延后覆写
+    if (!pending && props.recipeId === undefined) {
+      pendingHydrationPrefill = null;
+    }
+  }
+);
+
+watch(
   () => props.prefillPrompt?.id,
   () => {
     const p = props.prefillPrompt;
@@ -134,8 +161,11 @@ watch(
       return;
     }
     applyPrefill(p);
-    pendingHydrationPrefill =
-      props.deploymentPending || props.recipeId === undefined || !props.model.trim() ? p : null;
+    const awaitingHydration =
+      props.deploymentPending === true ||
+      !props.model.trim() ||
+      (props.deploymentPending === undefined && props.recipeId === undefined);
+    pendingHydrationPrefill = awaitingHydration ? p : null;
   },
   { immediate: true }
 );
@@ -325,13 +355,16 @@ async function generateAudio(): Promise<void> {
       throw new Error(translateHttpError(res.status, parsedErr, raw));
     }
 
-    const blob = await res.blob();
+    const rawBlob = await res.blob();
     if (isUnmounted || abortCtrl !== controller) return;
-    await verifyAudio(blob);
+    await verifyAudio(rawBlob);
     if (isUnmounted || abortCtrl !== controller) return;
-    const ct = (res.headers.get("content-type") || blob.type).toLowerCase();
-    const isMP3 = ct.includes("mpeg") || ct.includes("mp3") || (!ct.includes("wav") && body.response_format === "mp3");
+    const contentType = (res.headers.get("content-type") || rawBlob.type || "").toLowerCase();
+    const isMP3 = contentType.includes("mpeg") || contentType.includes("mp3") || (!contentType.includes("wav") && body.response_format === "mp3");
     const ext = isMP3 ? "mp3" : "wav";
+    const fallbackMime = isMP3 ? "audio/mpeg" : "audio/wav";
+    const safeType = sanitizeMediaMime(contentType, fallbackMime, "audio");
+    const blob = new Blob([rawBlob], { type: safeType });
     const url = URL.createObjectURL(blob);
     const elapsed = ((performance.now() - started) / 1000).toFixed(2);
     const simulated = res.headers.get("X-Nexus-Mode") === "simulation";

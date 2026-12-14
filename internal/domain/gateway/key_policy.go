@@ -70,6 +70,9 @@ func normalizeAllowedModels(models []string) ([]string, error) {
 			return nil, fmt.Errorf("%w: 单个密钥的模型白名单最多允许 200 项", ErrInvalidRequest)
 		}
 	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%w: 模型白名单不能为空白项，如需不限模型请传空数组 []", ErrInvalidRequest)
+	}
 	return out, nil
 }
 

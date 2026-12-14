@@ -7,7 +7,8 @@ import (
 	"testing"
 )
 
-// 用真实 Bash 执行夜间版安装函数，模拟官方索引只提供轮子地址、没有 SHA256 的情况。
+// 用真实 Bash 执行夜间版安装函数，验证 VER-P2-08：缺失 64 位 SHA256 时拒绝无验签直链并回退官方索引，
+// 携带有效 64 位 SHA256 且验签通过后走本地轮子安装与 pip 降级，且全局禁用 unsafe-best-match。
 func TestVLLMNightlyInstallWithoutHash(t *testing.T) {
 	var bash string
 	for _, candidate := range []string{`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files\Git\usr\bin\bash.exe`, "bash"} {
@@ -25,6 +26,9 @@ func TestVLLMNightlyInstallWithoutHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.Contains(launcher, "unsafe-best-match") {
+		t.Fatal("vllm_launcher.sh 严禁再启用 --index-strategy unsafe-best-match")
+	}
 	const signature = "__nexus_install_nightly_vllm() {"
 	_, body, ok := strings.Cut(launcher, signature)
 	if !ok {
@@ -34,43 +38,95 @@ func TestVLLMNightlyInstallWithoutHash(t *testing.T) {
 	if !ok {
 		t.Fatal("夜间版安装函数不完整")
 	}
-	const commands = `set -e
+	// 子用例 1：索引页未提供 64 位 SHA256 时，必须拒绝直接安装远端直链并回退官方夜间索引。
+	t.Run("无64位摘要拒绝直链回退官方索引", func(t *testing.T) {
+		const commands = `set -e
 unset NEXUS_WHL_LOCAL
 uv() { :; }
-__nexus_run_uv_pip() { echo uv-install; return "$uv_result"; }
+__nexus_run_uv_pip() { echo "uv-args:$*"; return "$uv_result"; }
 python3() {
   case "$1" in
     -) printf '%s\n' 'https://wheels.vllm.ai/test/vllm-nightly.whl' ;;
-    -m) echo pip-install; return "$pip_result" ;;
+    -m) echo "pip-install:$*"; return 99 ;;
+    *) return 99 ;;
+  esac
+}
+uv_result=$1
+`
+		for _, tc := range []struct {
+			name, uv string
+			wantCode int
+		}{
+			{"官方索引回退成功", "0", 0},
+			{"官方索引回退失败", "1", 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.Command(bash, "-s", "--", tc.uv)
+				cmd.Stdin = strings.NewReader(commands + signature + body + "\n}\n__nexus_install_nightly_vllm\necho next-stage\n")
+				out, err := cmd.CombinedOutput()
+				if err != nil && cmd.ProcessState == nil {
+					t.Fatal(err)
+				}
+				logs := string(out)
+				if cmd.ProcessState.ExitCode() != tc.wantCode ||
+					!strings.Contains(logs, "缺少 64 位 sha256 校验摘要") ||
+					strings.Contains(logs, "https://wheels.vllm.ai/test/vllm-nightly.whl") ||
+					strings.Contains(logs, "pip-install:") ||
+					!strings.Contains(logs, "uv-args:--prerelease=allow -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly") {
+					t.Fatalf("无摘要拒绝直链行为异常，退出码 %d（期望 %d），日志：\n%s", cmd.ProcessState.ExitCode(), tc.wantCode, logs)
+				}
+			})
+		}
+	})
+
+	// 子用例 2：索引页给出有效 64 位 SHA256 且验签通过后，安装本地轮子并保留 uv 失败降级 pip 语义。
+	t.Run("64位摘要验签通过后走本地安装与降级", func(t *testing.T) {
+		const commands = `set -e
+unset NEXUS_WHL_LOCAL
+uv() { :; }
+__nexus_run_uv_pip() { echo "uv-install:$*"; return "$uv_result"; }
+python3() {
+  case "$1" in
+    -) printf '%s\n%s\n' 'https://wheels.vllm.ai/test/vllm-0.9.0-cp38-abi3-manylinux_2_31_x86_64.whl' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ;;
+    -c)
+      case "$2" in
+        *unquote*) echo 'vllm-0.9.0-cp38-abi3-manylinux_2_31_x86_64.whl' ;;
+        *hashlib*) : > "$4"; return 0 ;;
+        *) return 99 ;;
+      esac ;;
+    -m) echo "pip-install:$*"; return "$pip_result" ;;
     *) return 99 ;;
   esac
 }
 uv_result=$1
 pip_result=$2
 `
-	for _, tc := range []struct {
-		name, uv, pip string
-		wantPip       bool
-		wantCode      int
-	}{
-		{"uv安装成功", "0", "42", false, 0},
-		{"回退pip安装成功", "1", "0", true, 0},
-		{"两种安装均失败", "1", "42", true, 42},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command(bash, "-s", "--", tc.uv, tc.pip)
-			cmd.Stdin = strings.NewReader(commands + signature + body + "\n}\n__nexus_install_nightly_vllm\necho next-stage\n")
-			out, err := cmd.CombinedOutput()
-			if err != nil && cmd.ProcessState == nil {
-				t.Fatal(err)
-			}
-			logs := string(out)
-			if cmd.ProcessState.ExitCode() != tc.wantCode || !strings.Contains(logs, "uv-install") ||
-				strings.Contains(logs, "pip-install") != tc.wantPip || strings.Contains(logs, "next-stage") != (tc.wantCode == 0) {
-				t.Fatalf("退出码 %d（期望 %d），安装日志：\n%s", cmd.ProcessState.ExitCode(), tc.wantCode, logs)
-			}
-		})
-	}
+		for _, tc := range []struct {
+			name, uv, pip string
+			wantPip       bool
+			wantCode      int
+		}{
+			{"uv本地安装成功", "0", "42", false, 0},
+			{"回退pip本地安装成功", "1", "0", true, 0},
+			{"两种安装均失败", "1", "42", true, 42},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := exec.Command(bash, "-s", "--", tc.uv, tc.pip)
+				cmd.Stdin = strings.NewReader(commands + signature + body + "\n}\n__nexus_install_nightly_vllm\necho next-stage\n")
+				out, err := cmd.CombinedOutput()
+				if err != nil && cmd.ProcessState == nil {
+					t.Fatal(err)
+				}
+				logs := string(out)
+				if cmd.ProcessState.ExitCode() != tc.wantCode || !strings.Contains(logs, "sha256 校验通过") ||
+					!strings.Contains(logs, "uv-install:") ||
+					strings.Contains(logs, "pip-install:") != tc.wantPip ||
+					strings.Contains(logs, "next-stage") != (tc.wantCode == 0) {
+					t.Fatalf("退出码 %d（期望 %d），安装日志：\n%s", cmd.ProcessState.ExitCode(), tc.wantCode, logs)
+				}
+			})
+		}
+	})
 }
 
 // TestVLLMNightlyWheelResolverAndCooperativeSelfHeal 验证直链强装、域名白名单、版本打印、tiktoken 兜底与协同复检逻辑。

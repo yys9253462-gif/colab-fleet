@@ -167,6 +167,40 @@ for phase, expected in [("cold", ""), ("cached", ""), ("load", "加载失败"),
         assert call["token"] is False and set(call["allow_patterns"]) == names
     if len(calls) > 1:
         assert calls[1]["force_download"] == (phase != "cold")
+
+# 融合回归 1（隐患 B）：tokenizer-compat 残留杂文件时，重拉自动清理杂文件并校验通过，不再永久死锁。
+(folder / "stray_garbage.tmp").write_bytes(b"junk")
+calls = []
+phase = "repair"
+out2 = io.StringIO()
+with contextlib.redirect_stdout(out2):
+    ns["main"]()
+assert out2.getvalue().strip() == str(folder)
+assert not (folder / "stray_garbage.tmp").exists()
+
+# 融合回归 2（隐患 A）：匿名下载遇限流失败且配置了 HF_TOKEN 时自动带令牌重试成功，无配置不泄漏。
+import os
+(folder / "tokenizer.json").write_bytes(b"corrupt")
+calls = []
+def download_fallback(**opts):
+    calls.append(opts)
+    if opts.get("local_files_only"):
+        return str(root)
+    if opts.get("token") is False:
+        raise OSError("429 rate limited")
+    for name in names:
+        (root / name).write_bytes(name.encode())
+    return str(root)
+sys.modules["huggingface_hub"] = types.SimpleNamespace(snapshot_download=download_fallback)
+os.environ["HF_TOKEN"] = "hf_fake_retry_token_test_only"
+try:
+    out3 = io.StringIO()
+    with contextlib.redirect_stdout(out3):
+        ns["main"]()
+    assert out3.getvalue().strip() == str(folder)
+    assert len(calls) == 3 and calls[1]["token"] is False and calls[2]["token"] == "hf_fake_retry_token_test_only"
+finally:
+    os.environ.pop("HF_TOKEN", None)
 `
 	cmd := exec.Command(python, "-I", "-B", "-X", "utf8", "-c", check)
 	cmd.Dir = t.TempDir()

@@ -101,7 +101,18 @@ _VOXCPM_LORA_CURRENT: str = ""
 _OMNI_PEFT: Any = None
 _OMNI_ADAPTERS: List[str] = []
 _QWEN_TRAINED: Dict[str, Any] = {}
-VOICE_LORA_DIR = "/tmp/nexus_voice_loras"
+def _default_voice_lora_dir(env: Optional[Dict[str, str]] = None, uid: Optional[int] = None) -> str:
+    """解析当前用户私有训练音色目录（与控制面 node_access.go 保持完全一致，绝不使用公用固定路径）。"""
+    src = os.environ if env is None else env
+    h = src.get("HOME") or ""
+    h_norm = h.rstrip("/")
+    if h_norm and h_norm != "/tmp" and not os.path.islink(h) and os.path.isdir(h):
+        return str(Path(h_norm) / ".cache" / "colab-nexus" / "voice_loras")
+    u = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
+    return f"/tmp/colab-nexus-voice-loras-{u}"
+
+
+VOICE_LORA_DIR = _default_voice_lora_dir()
 # 加载过程中发生的降级回退说明（会在 /health 中如实上报，便于控制台识别"看似就绪实则降级"）。
 _FALLBACK_NOTE: str = ""
 _PIPELINE_CLS_NAME: str = ""

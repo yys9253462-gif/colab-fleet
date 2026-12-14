@@ -159,28 +159,47 @@ func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (ma
 	return map[string]any{"items": items, "total": len(items)}, nil
 }
 
-const maxListPageSize = 200
+const (
+	maxListPageSize   = 200
+	maxListPageOffset = 100000
+)
 
 type listQuery struct {
 	columns, from, orderBy string
 	args                   []any
 }
 
-func (s *Service) readListPage(ctx context.Context, mode string, input map[string]any, q listQuery, scan func(*sql.Rows) (map[string]any, error)) (map[string]any, error) {
+func parseListPagination(input map[string]any) (int64, int64, error) {
 	limit, offset := int64(maxListPageSize), int64(0)
 	if raw, present := input["limit"]; present {
 		n, ok := raw.(float64)
-		if !ok || n != math.Trunc(n) || n < 1 || n > maxListPageSize {
-			return nil, fmt.Errorf("limit 必须是 1 到 %d 之间的整数", maxListPageSize)
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) || n < 1 || n > maxListPageSize {
+			return 0, 0, fmt.Errorf("limit 必须是 1 到 %d 之间的整数", maxListPageSize)
 		}
 		limit = int64(n)
 	}
 	if raw, present := input["offset"]; present {
 		n, ok := raw.(float64)
-		if !ok || n != math.Trunc(n) || n < 0 || n >= 1<<63 {
-			return nil, fmt.Errorf("offset 必须是非负的 64 位整数")
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) || n < 0 || n > maxListPageOffset {
+			return 0, 0, fmt.Errorf("offset 必须是 0 到 %d 之间的整数", maxListPageOffset)
 		}
 		offset = int64(n)
+	}
+	return limit, offset, nil
+}
+
+func (s *Service) readListPage(ctx context.Context, mode string, input map[string]any, q listQuery, scan func(*sql.Rows) (map[string]any, error)) (map[string]any, error) {
+	return s.readListPageWithBuilder(ctx, input, false, func(string) listQuery { return q }, mode, scan)
+}
+
+func (s *Service) readModeScopedListPage(ctx context.Context, input map[string]any, build func(mode string) listQuery, scan func(*sql.Rows) (map[string]any, error)) (map[string]any, error) {
+	return s.readListPageWithBuilder(ctx, input, true, build, "", scan)
+}
+
+func (s *Service) readListPageWithBuilder(ctx context.Context, input map[string]any, resolveModeInTx bool, build func(mode string) listQuery, fixedMode string, scan func(*sql.Rows) (map[string]any, error)) (map[string]any, error) {
+	limit, offset, err := parseListPagination(input)
+	if err != nil {
+		return nil, err
 	}
 	opts := &sql.TxOptions{ReadOnly: true}
 	if s.store.Dialect == db.DialectPostgres {
@@ -191,6 +210,14 @@ func (s *Service) readListPage(ctx context.Context, mode string, input map[strin
 		return nil, err
 	}
 	defer tx.Rollback()
+	mode := fixedMode
+	if resolveModeInTx {
+		mode, err = s.readToolMode(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	q := build(mode)
 	rows, err := tx.QueryContext(ctx, "SELECT "+q.columns+q.from+" ORDER BY "+q.orderBy+" LIMIT ? OFFSET ?", append(q.args, limit, offset)...)
 	if err != nil {
 		return nil, err
@@ -221,34 +248,33 @@ func (s *Service) readListPage(ctx context.Context, mode string, input map[strin
 }
 
 func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[string]any, error) {
-	mode, err := s.readToolMode(ctx, s.store.Reader())
-	if err != nil {
-		return nil, err
-	}
-	clauses := []string{"mode = ?"}
-	qArgs := []any{mode}
-	if v, _ := args["status"].(string); strings.TrimSpace(v) != "" {
-		clauses = append(clauses, "status = ?")
-		qArgs = append(qArgs, strings.TrimSpace(v))
-	}
-	if v, _ := args["source_type"].(string); strings.TrimSpace(v) != "" {
-		clauses = append(clauses, "source_type = ?")
-		qArgs = append(qArgs, strings.TrimSpace(v))
-	}
-	if v, _ := args["gpu_type"].(string); strings.TrimSpace(v) != "" {
-		clauses = append(clauses, "gpu_type = ?")
-		qArgs = append(qArgs, strings.TrimSpace(v))
-	}
-
-	q := listQuery{
-		columns: `id, name, source_type, COALESCE(account_id, ''), gpu_type,
+	statusFilter, _ := args["status"].(string)
+	sourceFilter, _ := args["source_type"].(string)
+	gpuFilter, _ := args["gpu_type"].(string)
+	return s.readModeScopedListPage(ctx, args, func(mode string) listQuery {
+		clauses := []string{"mode = ?"}
+		qArgs := []any{mode}
+		if v := strings.TrimSpace(statusFilter); v != "" {
+			clauses = append(clauses, "status = ?")
+			qArgs = append(qArgs, v)
+		}
+		if v := strings.TrimSpace(sourceFilter); v != "" {
+			clauses = append(clauses, "source_type = ?")
+			qArgs = append(qArgs, v)
+		}
+		if v := strings.TrimSpace(gpuFilter); v != "" {
+			clauses = append(clauses, "gpu_type = ?")
+			qArgs = append(qArgs, v)
+		}
+		return listQuery{
+			columns: `id, name, source_type, COALESCE(account_id, ''), gpu_type,
 	             vram_total_gb, vram_used_gb, gpu_util_percent, cu_per_hour,
 	             status, COALESCE(lock_holder, ''), updated_at`,
-		from:    " FROM pool_nodes WHERE " + strings.Join(clauses, " AND "),
-		orderBy: "updated_at DESC, id DESC",
-		args:    qArgs,
-	}
-	return s.readListPage(ctx, mode, args, q, func(rows *sql.Rows) (map[string]any, error) {
+			from:    " FROM pool_nodes WHERE " + strings.Join(clauses, " AND "),
+			orderBy: "updated_at DESC, id DESC",
+			args:    qArgs,
+		}
+	}, func(rows *sql.Rows) (map[string]any, error) {
 		var id, name, src, accID, gpu, st, holder, updatedAt string
 		var vt, vu, util, rate float64
 		if scanErr := rows.Scan(&id, &name, &src, &accID, &gpu, &vt, &vu, &util, &rate, &st, &holder, &updatedAt); scanErr != nil {
@@ -272,29 +298,26 @@ func (s *Service) toolListNodes(ctx context.Context, args map[string]any) (map[s
 }
 
 func (s *Service) toolListModels(ctx context.Context, args map[string]any) (map[string]any, error) {
-	mode, err := s.readToolMode(ctx, s.store.Reader())
-	if err != nil {
-		return nil, err
-	}
 	protoFilter, _ := args["protocol"].(string)
 	protoFilter = strings.TrimSpace(protoFilter)
-
-	q := listQuery{
-		columns: `d.id, d.model_name, d.recipe_name, d.node_id, COALESCE(n.gpu_type, ''),
+	return s.readModeScopedListPage(ctx, args, func(mode string) listQuery {
+		q := listQuery{
+			columns: `d.id, d.model_name, d.recipe_name, d.node_id, COALESCE(n.gpu_type, ''),
 	             d.status, d.gateway_protocol, COALESCE(d.gateway_endpoint_url, ''), d.created_at`,
-		from: ` FROM recipe_deployments d
+			from: ` FROM recipe_deployments d
 	      JOIN pool_nodes n ON n.id = d.node_id
 	      WHERE ` + core.RoutableDeploymentSQL,
-		orderBy: "d.created_at DESC, d.id DESC",
-		args:    []any{mode},
-	}
-	if protoFilter == "openai-audio" {
-		q.from += " AND d.gateway_protocol IN ('openai-audio','audio-speech','audio-transcriptions','openai-transcription','openai-audio-transcriptions')"
-	} else if protoFilter != "" {
-		q.from += ` AND d.gateway_protocol = ?`
-		q.args = append(q.args, protoFilter)
-	}
-	return s.readListPage(ctx, mode, args, q, func(rows *sql.Rows) (map[string]any, error) {
+			orderBy: "d.created_at DESC, d.id DESC",
+			args:    []any{mode},
+		}
+		if protoFilter == "openai-audio" {
+			q.from += " AND d.gateway_protocol IN ('openai-audio','audio-speech','audio-transcriptions','openai-transcription','openai-audio-transcriptions')"
+		} else if protoFilter != "" {
+			q.from += ` AND d.gateway_protocol = ?`
+			q.args = append(q.args, protoFilter)
+		}
+		return q
+	}, func(rows *sql.Rows) (map[string]any, error) {
 		var id, model, rname, nid, gpu, st, proto, ep, createdAt string
 		if scanErr := rows.Scan(&id, &model, &rname, &nid, &gpu, &st, &proto, &ep, &createdAt); scanErr != nil {
 			return nil, scanErr
@@ -431,7 +454,11 @@ func (s *Service) toolClaimOrRaceGPU(ctx context.Context, args map[string]any) (
 		return nil, fmt.Errorf("当前服务未挂载智能领卡/并发抢卡回调（claim_or_race_gpu 不可用）")
 	}
 	minVRAM := 16.0
-	if v, ok := args["min_vram_gb"].(float64); ok && v > 0 {
+	if raw, exists := args["min_vram_gb"]; exists && raw != nil {
+		v, ok := raw.(float64)
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 2048 {
+			return nil, fmt.Errorf("min_vram_gb 必须是大于 0 且不超过 2048 的有限数字")
+		}
 		minVRAM = v
 	}
 	var gpuPriority []string
@@ -470,6 +497,10 @@ func (s *Service) toolUnlockNode(ctx context.Context, args map[string]any) (map[
 	if s.unlockNode == nil {
 		return nil, fmt.Errorf("当前服务未挂载算力节点仅解锁回调（unlock_node 不可用）")
 	}
+	// VER-P2-07：严格要求明确持有人语义，绝不允许因省略 holder 强行解除他人独占锁。
+	if holder == "" {
+		return nil, fmt.Errorf("unlock_node 必须明确提供非空 holder（当前独占锁持有人标识），禁止省略持有人强行解除他人锁")
+	}
 	return s.unlockNode(ctx, strings.TrimSpace(nodeID), holder, reason)
 }
 
@@ -490,12 +521,14 @@ func (s *Service) toolReleaseNode(ctx context.Context, args map[string]any) (map
 		return nil, fmt.Errorf("release_node 的 action 仅支持 unlock（仅释放独占锁）或 stop（高危停机回收）")
 	}
 	var confirmStop bool
+	var confirmProvided bool
 	if raw, exists := args["confirm_stop"]; exists && raw != nil {
 		v, ok := raw.(bool)
 		if !ok {
 			return nil, fmt.Errorf("release_node 的 confirm_stop 参数必须为布尔值")
 		}
 		confirmStop = v
+		confirmProvided = true
 	}
 	var force bool
 	if raw, exists := args["force"]; exists && raw != nil {
@@ -504,6 +537,14 @@ func (s *Service) toolReleaseNode(ctx context.Context, args map[string]any) (map
 			return nil, fmt.Errorf("release_node 的 force 参数必须为布尔值")
 		}
 		force = v
+	}
+	var holder string
+	if raw, exists := args["holder"]; exists && raw != nil {
+		v, ok := raw.(string)
+		if !ok {
+			return nil, fmt.Errorf("release_node 的 holder 参数必须为字符串")
+		}
+		holder = strings.TrimSpace(v)
 	}
 	var reason string
 	if raw, exists := args["reason"]; exists && raw != nil {
@@ -517,11 +558,21 @@ func (s *Service) toolReleaseNode(ctx context.Context, args map[string]any) (map
 		if confirmStop {
 			return nil, fmt.Errorf("release_node 不能同时传入 action=unlock 与 confirm_stop=true，请明确选择仅解锁或停机回收")
 		}
+		if force {
+			return nil, fmt.Errorf("release_node 在 action=unlock 仅解锁模式下不支持 force=true，请改用 unlock_node 并传入明确 holder")
+		}
 		return s.toolUnlockNode(ctx, args)
+	}
+	// VER-P2-07：显式拒绝反向冲突参数 action="stop" 搭配 confirm_stop=false，防止意外停机毁卡。
+	if action == "stop" && confirmProvided && !confirmStop {
+		return nil, fmt.Errorf("release_node 参数冲突：不能同时传入 action=stop 与 confirm_stop=false，请明确是否确认停机回收")
 	}
 	// 防止智能体误以为 release_node 仅释放独占锁而无条件销毁在线显卡及全部在线模型。
 	if action != "stop" && !confirmStop {
 		return nil, fmt.Errorf("安全拦截：release_node 会停机回收算力节点并级联下线该节点上的全部在线模型；若仅需解除独占锁并保留节点，请改用 unlock_node 工具（或显式传 action=\"unlock\"）；如确认执行停机回收，请显式传入 confirm_stop=true 或 action=\"stop\"")
+	}
+	if holder != "" {
+		return nil, fmt.Errorf("release_node 停机回收模式不支持 holder 参数；如仅需按持有人解除独占锁，请改用 unlock_node 工具")
 	}
 	if s.releaseNode == nil {
 		return nil, fmt.Errorf("当前服务未挂载算力节点停机回收回调（release_node 不可用）")

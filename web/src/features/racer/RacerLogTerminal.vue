@@ -5,6 +5,8 @@ import { Activity, RefreshCw, Search, Terminal, Timer, Trash2, Wifi, WifiOff, X 
 import type { components } from "@/shared/api/schema.generated";
 import { useEventStream } from "@/shared/api/useEventStream";
 import CopyButton from "@/shared/components/CopyButton.vue";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { maskAccountAlias, maskPrivacyText, type PrivacyMaskTarget } from "@/shared/utils/format";
 
 type RacerLogEntry = components["schemas"]["RacerLogEntry"];
 
@@ -27,7 +29,11 @@ const props = defineProps<{
   clearing?: boolean;
   /** 外部通知同步清屏的递增令牌 */
   clearToken?: number;
+  /** 隐私打码已知脱敏实体（账号别名、邮箱等） */
+  privacyTargets?: ReadonlyArray<PrivacyMaskTarget>;
 }>();
+
+const ui = useUiStore();
 
 const emit = defineEmits<{
   (e: "task-event", entry: Partial<RacerLogEntry>): void;
@@ -219,7 +225,8 @@ const visibleLines = computed(() => {
   if (!search) return scoped;
   const terms = search.split(/\s+/);
   return scoped.filter(line => {
-    const text = [line.region, line.message, line.type, cardEventLabels[line.type]].join(" ").toLowerCase();
+    const renderedMsg = renderLogMessage(line, !props.taskId);
+    const text = [line.region, renderedMsg, line.type, cardEventLabels[line.type]].join(" ").toLowerCase();
     return terms.every(term => text.includes(term));
   });
 });
@@ -311,17 +318,37 @@ function cleanLogMessage(raw: string): string {
     .trim();
 }
 
-function displayMessage(line: DisplayLogLine): string {
-  const message = cleanLogMessage(line.message);
+// 针对后端 `账号别名·通道` 复合前缀在原账号已删除场景下的兜底脱敏
+const ALIAS_CHANNEL_PREFIX_RE = /(^|[\s[（(【])([^\s[（(【「」:：·]{1,40})·(CLI|公开|多区域|直连|网页|原生|代理)/g;
+
+function maskLogBody(raw: string): string {
+  const cleaned = cleanLogMessage(raw);
+  if (!ui.privacyMask) return cleaned;
+  let masked = maskPrivacyText(cleaned, true, props.privacyTargets ?? []);
+  masked = masked.replace(ALIAS_CHANNEL_PREFIX_RE, (full, lead: string, alias: string, channel: string) => {
+    if (alias.includes("****")) return full;
+    return `${lead}${maskAccountAlias(alias, true)}·${channel}`;
+  });
+  return masked;
+}
+
+function renderLogMessage(line: DisplayLogLine, includeWinDuration: boolean): string {
+  const message = maskLogBody(line.message);
+  if (!includeWinDuration) return message;
   // 全部日志可能混合多个任务，仅为对应的胜出事件补上计时。
   const elapsed = line.taskId && (line.type === "winner_locked" || line.type === "won")
     ? props.winDurations.get(line.taskId) : "";
   return elapsed ? `${message} · 总耗时 ${elapsed}` : message;
 }
 
+const displayTaskName = computed(() => {
+  const raw = props.taskName || props.taskId || "";
+  return ui.privacyMask ? maskPrivacyText(raw, true, props.privacyTargets ?? []) : raw;
+});
+
 const copyableLogsText = computed(() =>
   visibleLines.value
-    .map((l) => `[${shortClock(l.timestamp)}]${l.region ? ` [${l.region}]` : ""} ${displayMessage(l)}`)
+    .map((l) => `[${shortClock(l.timestamp)}]${l.region ? ` [${l.region}]` : ""} ${renderLogMessage(l, true)}`)
     .join("\n")
 );
 
@@ -341,7 +368,7 @@ watch(
     <header class="terminal-head">
       <div class="terminal-title">
         <span class="terminal-icon"><Terminal aria-hidden="true" /></span>
-        <h3>{{ taskId ? `任务日志 · ${taskName || taskId}` : "并发抢卡实时事件流" }}</h3>
+        <h3>{{ taskId ? `任务日志 · ${displayTaskName}` : "并发抢卡实时事件流" }}</h3>
       </div>
       <div class="terminal-status">
         <span class="line-count num-tabular">{{ visibleLines.length }} 条</span>
@@ -414,7 +441,7 @@ watch(
           <span v-if="line.attempt">第 {{ line.attempt }} 轮 · </span>{{ cardEventLabels[line.type] }}
         </span>
         <span class="log-message" :class="lineMeta(line.type).textClass">
-          {{ taskId ? cleanLogMessage(line.message) : displayMessage(line) }}
+          {{ renderLogMessage(line, !taskId) }}
         </span>
       </div>
 

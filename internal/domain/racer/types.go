@@ -14,6 +14,12 @@ import (
 const (
 	// TopicRacerEvents 是抢卡任务全生命周期实时日志在 bus.EventBus 上的广播主题。
 	TopicRacerEvents = "racer.events"
+	// TopicRacerHistoryCleared 是清空抢卡实时事件流回放缓冲的跨副本同步广播主题。
+	TopicRacerHistoryCleared = "racer.history.cleared"
+	// DefaultMaxSSEStreamsPerSession 单个管理员会话允许同时建立的最大 SSE 实时事件流并发数。
+	DefaultMaxSSEStreamsPerSession = 4
+	// DefaultMaxSSEStreamsGlobal 单个控制面实例允许同时建立的全局最大 SSE 实时事件流并发数。
+	DefaultMaxSSEStreamsGlobal = 64
 	// MaxPresetsLimit 策略预设库上限数量。
 	MaxPresetsLimit = core.RacerPresetLimit
 	// DefaultReplayBufferSize 进程内保留的最近抢卡事件条数，供新连入的 SSE 客户端回放。

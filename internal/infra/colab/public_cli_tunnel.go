@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
@@ -18,9 +19,27 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// Google Colab CLI 0.8.1 checks its Google account when a runtime token has
-// less than five minutes left. The application's own REST client refreshes it.
-const cliTokenRefreshMargin = 5 * time.Minute
+const (
+	// Google Colab CLI 0.8.1 checks its Google account when a runtime token has
+	// less than five minutes left. The application's own REST client refreshes it.
+	cliTokenRefreshMargin = 5 * time.Minute
+	// PublicCLITokenRefreshMargin 声明公开接口运行时代理令牌推荐提前主动刷新阈值（6 分钟），
+	// 为官方 CLI 5 分钟续期阈值与单次隧道握手预留安全缓冲。
+	PublicCLITokenRefreshMargin = 6 * time.Minute
+	// maxPublicCLIHandshakeReserve 限制计入令牌过期校验的握手预留上限，避免超大超时与 6 分钟提前刷新窗口冲突。
+	maxPublicCLIHandshakeReserve = 55 * time.Second
+)
+
+// NeedsPublicCLITokenRefresh 判断公开接口运行时代理令牌是否缺失、已过期或已落入 6 分钟提前刷新边界。
+func NeedsPublicCLITokenRefresh(expiresAt, now time.Time) bool {
+	if expiresAt.IsZero() {
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return !expiresAt.After(now.Add(PublicCLITokenRefreshMargin))
+}
 
 type cliSession struct {
 	Name           string    `json:"name"`
@@ -107,8 +126,8 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 			return nil, errCLIWrongSession
 		}
 	} else {
-		if !opts.ProxyTokenExpiresAt.After(time.Now().Add(cliTokenRefreshMargin + timeout)) {
-			return nil, ErrTunnelAuth
+		if err := validatePublicCLITokenExpiry(opts.ProxyTokenExpiresAt, timeout, time.Now()); err != nil {
+			return nil, err
 		}
 		target, err := url.Parse(opts.ProxyURL)
 		if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil ||
@@ -159,7 +178,29 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 	var cmd *exec.Cmd
 	var proxyBridge *cliProxyBridge
 	if p := opts.CLIProfile; p != nil {
-		cmd = p.command(lifeCtx, "ssh", "--proxy-mode", "-s", opts.CLISessionName, "-i", keyFile)
+		var extraEnv []string
+		if opts.DialContext != nil {
+			bridge, bErr := startCLIProxyBridge(opts.DialContext)
+			if bErr != nil {
+				cancel()
+				_ = os.RemoveAll(dir)
+				return nil, bErr
+			}
+			proxyBridge = bridge
+			extraEnv = buildCLIProxyOverrideEnv(bridge.ProxyURL())
+		} else if dp := p.currentDefaultProxy(); dp != "" {
+			effectiveProxy, bridge, pErr := prepareCLIOutboundProxy(ctx, dp)
+			if pErr != nil {
+				cancel()
+				_ = os.RemoveAll(dir)
+				return nil, pErr
+			}
+			proxyBridge = bridge
+			if effectiveProxy != "" && effectiveProxy != dp {
+				extraEnv = buildCLIProxyOverrideEnv(effectiveProxy)
+			}
+		}
+		cmd = p.commandWithEnv(lifeCtx, extraEnv, "ssh", "--proxy-mode", "-s", opts.CLISessionName, "-i", keyFile)
 	} else {
 		effectiveProxy := ""
 		if opts.DialContext != nil {
@@ -172,13 +213,14 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 			proxyBridge = bridge
 			effectiveProxy = bridge.ProxyURL()
 		} else if rawProxy := strings.TrimSpace(opts.OutboundProxyURL); rawProxy != "" {
-			cleanProxy, ok := sanitizeCLIProxyURL(rawProxy)
-			if !ok {
+			resolvedProxy, bridge, pErr := prepareCLIOutboundProxy(ctx, rawProxy)
+			if pErr != nil {
 				cancel()
 				_ = os.RemoveAll(dir)
-				return nil, errors.New("Colab 隧道出口代理地址格式无效，请检查账号代理或系统默认代理配置")
+				return nil, pErr
 			}
-			effectiveProxy = cleanProxy
+			proxyBridge = bridge
+			effectiveProxy = resolvedProxy
 		}
 		cmd = exec.CommandContext(lifeCtx, bin, "--config", configFile, "ssh", "--proxy-mode", "-s", name, "-i", keyFile)
 		// 与 profile 路径一致：主进程崩溃时随之退出，且关闭时不因孙进程继承 stdout 而卡死在 Wait。
@@ -278,22 +320,83 @@ func startCLIProxy(cmd *exec.Cmd, directory string) (net.Conn, <-chan struct{}, 
 	return socket, done, nil
 }
 
-// sanitizeCLIProxyURL 校验并规范化用于注入官方 CLI 子进程环境的出口代理地址，拦截控制字符与不支持的协议。
+// validatePublicCLITokenExpiry 核验公开接口运行时代理令牌过期时间：
+// 对零值、已过期或已落入 5 分钟官方 CLI 刷新阈值与握手预留边界内返回包装 ErrTunnelAuth 的清晰中文错误。
+func validatePublicCLITokenExpiry(expiresAt time.Time, timeout time.Duration, now time.Time) error {
+	if expiresAt.IsZero() {
+		return fmt.Errorf("%w：缺少公开接口运行时代理令牌过期时间（ProxyTokenExpiresAt 为零值），请先刷新运行时代理令牌", ErrTunnelAuth)
+	}
+	reserve := timeout
+	if reserve < 0 {
+		reserve = 0
+	}
+	if reserve > maxPublicCLIHandshakeReserve {
+		reserve = maxPublicCLIHandshakeReserve
+	}
+	requiredMargin := cliTokenRefreshMargin + reserve
+	if !expiresAt.After(now.Add(requiredMargin)) {
+		remaining := expiresAt.Sub(now)
+		if remaining <= 0 {
+			return fmt.Errorf("%w：公开接口运行时代理令牌已过期，请刷新令牌后重试", ErrTunnelAuth)
+		}
+		return fmt.Errorf("%w：公开接口运行时代理令牌即将进入刷新边界（剩余 %d 秒，低于 5 分钟安全余量与握手预留），请先触发 6 分钟提前刷新", ErrTunnelAuth, int(remaining.Seconds()))
+	}
+	return nil
+}
+
+// buildCLIProxyOverrideEnv 生成单次覆盖 CLI 子进程出口代理的全套大小写环境变量与回环白名单。
+func buildCLIProxyOverrideEnv(proxyURL string) []string {
+	clean := strings.TrimSpace(proxyURL)
+	if clean == "" {
+		return nil
+	}
+	return []string{
+		"HTTP_PROXY=" + clean,
+		"HTTPS_PROXY=" + clean,
+		"ALL_PROXY=" + clean,
+		"http_proxy=" + clean,
+		"https_proxy=" + clean,
+		"all_proxy=" + clean,
+		"NO_PROXY=localhost,127.0.0.1,::1",
+		"no_proxy=localhost,127.0.0.1,::1",
+	}
+}
+
+// prepareCLIOutboundProxy 校验供外部 CLI 子进程使用的出口代理：
+// 1）IP 字面量（含混淆 IP 规范化）经云元数据/链路本地拦截后无 DNS 重绑定风险，可直接透传；
+// 2）外部域名代理先执行解析后 IP 安全核验，再拉起本地临时回环代理桥由宿主锁址转发，彻底杜绝子进程二次解析绕过。
+func prepareCLIOutboundProxy(ctx context.Context, rawProxy string) (string, *cliProxyBridge, error) {
+	parsed, cleanProxy, isLiteralIP, err := parseAndValidateOutboundProxyURL(rawProxy)
+	if err != nil {
+		if errors.Is(err, ErrProxyAddressBlocked) {
+			return "", nil, err
+		}
+		return "", nil, fmt.Errorf("Colab 隧道出口代理地址格式无效，请检查账号代理或系统默认代理配置：%w", err)
+	}
+	if isLiteralIP {
+		return cleanProxy, nil, nil
+	}
+	if _, err := resolveAndPinSafeProxyAddrs(ctx, parsed.Hostname()); err != nil {
+		return "", nil, err
+	}
+	upstreamDial, err := newPinnedUpstreamProxyDialer(parsed)
+	if err != nil {
+		return "", nil, err
+	}
+	bridge, err := startCLIProxyBridge(upstreamDial)
+	if err != nil {
+		return "", nil, err
+	}
+	return bridge.ProxyURL(), bridge, nil
+}
+
+// sanitizeCLIProxyURL 校验并规范化用于注入官方 CLI 子进程环境的出口代理地址，拦截控制字符、空主机名、非法协议与云元数据地址。
 func sanitizeCLIProxyURL(raw string) (string, bool) {
-	clean := strings.TrimSpace(raw)
-	if clean == "" || strings.ContainsAny(clean, "\r\n\x00 ") {
+	_, clean, _, err := parseAndValidateOutboundProxyURL(raw)
+	if err != nil {
 		return "", false
 	}
-	parsed, err := url.Parse(clean)
-	if err != nil || strings.TrimSpace(parsed.Host) == "" {
-		return "", false
-	}
-	switch strings.ToLower(strings.TrimSpace(parsed.Scheme)) {
-	case "http", "https", "socks5", "socks5h":
-		return clean, true
-	default:
-		return "", false
-	}
+	return clean, true
 }
 
 // buildPublicCLITunnelEnv 为公开接口模式下的官方 CLI 隧道子进程构造隔离环境变量白名单：

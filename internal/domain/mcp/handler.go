@@ -65,6 +65,23 @@ func MountMCP(r chi.Router, svc *Service) {
 		var keyID string
 		readOnly := false
 		if svc.verifyScopedKey != nil || svc.verifyKey != nil {
+			// VER-P2-06：在调用鉴权查库前先对高频匿名/无效密钥来源 IP 实施前置限流，阻断公网扫描放大数据库读压。
+			if allowed, retrySec := svc.allowAnonAuthAttempt(clientSource); !allowed {
+				errMsg := "来源地址鉴权失败过于频繁，请稍后重试"
+				svc.recordMCPAuditWithSource(req.Context(), clientSource, "", "mcp.auth", http.StatusTooManyRequests, time.Since(started).Milliseconds(), errMsg)
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      nil,
+					"error": map[string]any{
+						"code":    -32001,
+						"message": errMsg,
+					},
+				})
+				return
+			}
 			rawKey := extractAPIKey(req)
 			var statusCode int
 			var err error
@@ -77,7 +94,11 @@ func MountMCP(r chi.Router, svc *Service) {
 				if statusCode <= 0 {
 					statusCode = http.StatusUnauthorized
 				}
-				svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, "mcp.auth", statusCode, time.Since(started).Milliseconds(), err.Error())
+				if statusCode == http.StatusUnauthorized && strings.TrimSpace(keyID) == "" {
+					svc.recordAnonAuthFailure(clientSource)
+				}
+				safeErrMsg := sanitizePublicAuthError(statusCode, err.Error())
+				svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, "mcp.auth", statusCode, time.Since(started).Milliseconds(), safeErrMsg)
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				if statusCode == http.StatusTooManyRequests {
 					retrySec := 60
@@ -93,7 +114,7 @@ func MountMCP(r chi.Router, svc *Service) {
 					"id":      nil,
 					"error": map[string]any{
 						"code":    -32001,
-						"message": err.Error(),
+						"message": safeErrMsg,
 					},
 				})
 				return
@@ -106,14 +127,14 @@ func MountMCP(r chi.Router, svc *Service) {
 			var maxBytesErr *http.MaxBytesError
 			if errors.As(err, &maxBytesErr) {
 				errMsg := "请求体超过 1 MB 安全上限，请精简 JSON-RPC 参数后重试"
-				svc.recordMCPAudit(req.Context(), keyID, "mcp.parse", http.StatusRequestEntityTooLarge, time.Since(started).Milliseconds(), errMsg)
+				svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, "mcp.parse", http.StatusRequestEntityTooLarge, time.Since(started).Milliseconds(), errMsg)
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				_, _ = w.Write(rpcErr(nil, -32600, errMsg))
 				return
 			}
 			errMsg := "读取 JSON-RPC 报文失败"
-			svc.recordMCPAudit(req.Context(), keyID, "mcp.parse", http.StatusBadRequest, time.Since(started).Milliseconds(), errMsg)
+			svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, "mcp.parse", http.StatusBadRequest, time.Since(started).Milliseconds(), errMsg)
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write(rpcErr(nil, -32700, errMsg))
@@ -126,12 +147,12 @@ func MountMCP(r chi.Router, svc *Service) {
 		reqCtx = context.WithValue(reqCtx, originKey{}, origin)
 		respBody, isNotification := svc.HandleJSONRPC(reqCtx, body)
 		if isNotification {
-			svc.recordMCPAudit(req.Context(), keyID, methodTag, http.StatusAccepted, time.Since(started).Milliseconds(), "")
+			svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, methodTag, http.StatusAccepted, time.Since(started).Milliseconds(), "")
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}
 		auditCode, auditErr := inspectRPCResponseStatus(respBody)
-		svc.recordMCPAudit(req.Context(), keyID, methodTag, auditCode, time.Since(started).Milliseconds(), auditErr)
+		svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, methodTag, auditCode, time.Since(started).Milliseconds(), auditErr)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if auditCode == http.StatusForbidden {
 			w.WriteHeader(http.StatusForbidden)
@@ -140,6 +161,24 @@ func MountMCP(r chi.Router, svc *Service) {
 		}
 		_, _ = w.Write(respBody)
 	})
+}
+
+// sanitizePublicAuthError 防止底层数据库/SQL 报错原文经公网鉴权失败响应外泄。
+func sanitizePublicAuthError(statusCode int, raw string) string {
+	clean := truncateValidUTF8(raw, maxMCPAuditErrRunes)
+	if statusCode >= http.StatusInternalServerError {
+		return "网关鉴权存储暂不可用，请稍后重试"
+	}
+	low := strings.ToLower(clean)
+	for _, needle := range []string{"sql:", "sqlite", "pq:", "pgconn", "database is locked", "no such table", "syntax error at or near"} {
+		if strings.Contains(low, needle) {
+			return "网关鉴权存储暂不可用，请稍后重试"
+		}
+	}
+	if clean == "" {
+		return "网关接口密钥无效或已禁用"
+	}
+	return clean
 }
 
 func extractMCPClientSource(r *http.Request, settings core.Settings) string {

@@ -22,7 +22,47 @@ from pathlib import Path
 
 MARK = "__NEXUS_TRAIN__"
 CACHE = Path(os.environ.get("NEXUS_MM_CACHE_DIR") or "/tmp/nexus_mm_models")
-LORA_CACHE = Path("/tmp/nexus_voice_loras")
+def _default_lora_cache(env=None, uid=None):
+    """返回当前用户私有音色目录（与控制面 node_access.go 保持完全一致）。"""
+    src = os.environ if env is None else env
+    h = src.get("HOME") or ""
+    h_norm = h.rstrip("/")
+    if h_norm and h_norm != "/tmp" and not os.path.islink(h) and os.path.isdir(h):
+        return Path(h_norm) / ".cache" / "colab-nexus" / "voice_loras"
+    u = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
+    return Path(f"/tmp/colab-nexus-voice-loras-{u}")
+
+
+def resolve_lora_cache(env=None, create=False, uid=None):
+    """解析并逐级校验私有音色目录的非符号链接与属主权限（与控制面 node_access.go 一致）。"""
+    src = os.environ if env is None else env
+    h = src.get("HOME") or ""
+    h_norm = h.rstrip("/")
+    my_uid = os.getuid() if (uid is None and hasattr(os, "getuid")) else uid
+    use_home = bool(h_norm) and h_norm != "/tmp" and not os.path.islink(h) and os.path.isdir(h)
+    if use_home:
+        hp = Path(h_norm)
+        chain = [hp / ".cache", hp / ".cache" / "colab-nexus", hp / ".cache" / "colab-nexus" / "voice_loras"]
+        base = chain[-1]
+    else:
+        u = my_uid if my_uid is not None else 0
+        base = Path(f"/tmp/colab-nexus-voice-loras-{u}")
+        chain = [base]
+    for d in chain:
+        if d.is_symlink():
+            raise RuntimeError(f"音色缓存目录存在非法符号链接: {d}")
+        if create and not d.exists():
+            d.mkdir(mode=0o700)
+        if d.exists():
+            if not d.is_dir() or (my_uid is not None and d.lstat().st_uid != my_uid):
+                raise RuntimeError(f"音色缓存目录属主或类型异常: {d}")
+    if create and base.exists() and os.name == "posix":
+        os.chmod(base, 0o700)
+    return base
+
+
+_DEFAULT_LORA_CACHE = _default_lora_cache()
+LORA_CACHE = _DEFAULT_LORA_CACHE
 SRC_ROOT = Path("/content/nexus_train")
 SR = 24000
 EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF☀-➿️]")

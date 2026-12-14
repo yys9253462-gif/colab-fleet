@@ -1,14 +1,18 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"golang.org/x/sys/windows"
 )
 
@@ -217,4 +221,138 @@ func TestSetDesktopProgressRetriesSharingViolationAndRecoversCorruptStatus(t *te
 			t.Fatalf("损坏的状态文件不应锁死更新入口：%+v", got)
 		}
 	}
+}
+
+func TestInspectPanelUpdateNormalizesQueuedAndUnknownStates(t *testing.T) {
+	if windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("提升权限环境下桌面自更新默认禁用")
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "desktop-updates")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	statusPath := filepath.Join(root, "status.json")
+	s := core.Settings{DataDir: dir, RequestDesktopShutdown: func() {}}
+
+	cases := []struct {
+		name      string
+		raw       string
+		wantState string
+	}{
+		{name: "queued-degrades-to-failed", raw: `{"State":"queued","Tag":"v2.2.30","Message":"排队中"}`, wantState: "failed"},
+		{name: "unknown-enum-degrades-to-failed", raw: `{"State":"error","Tag":"v2.2.30","Message":"未知"}`, wantState: "failed"},
+		{name: "empty-normalizes-to-idle", raw: `{"State":"","Tag":"","Message":""}`, wantState: "idle"},
+		{name: "succeeded-preserved", raw: `{"State":"succeeded","Tag":"v2.2.30","Message":"已完成"}`, wantState: "succeeded"},
+		{name: "failed-preserved", raw: `{"State":"failed","Tag":"v2.2.30","Message":"上次失败"}`, wantState: "failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(statusPath, []byte(tc.raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got := inspectPanelUpdate(s)
+			if !got.Supported || got.State != tc.wantState {
+				t.Fatalf("用例 %s 状态不符：got=%+v wantState=%q", tc.name, got, tc.wantState)
+			}
+		})
+	}
+}
+
+func TestEnqueueDesktopUpdateLifecycleShutdownAndWriteFailureRecovery(t *testing.T) {
+	if windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("提升权限环境下桌面自更新默认禁用")
+	}
+	origStage := stageDesktopUpdateFn
+	origSet := setDesktopProgressFn
+	t.Cleanup(func() {
+		stageDesktopUpdateFn = origStage
+		setDesktopProgressFn = origSet
+		BindDesktopUpdateLifecycle(context.Background())
+		ShutdownDesktopUpdates(time.Second)
+	})
+
+	// 1. 验证后台自更新协程纳入可控停机生命周期：触发 ShutdownDesktopUpdates 后立即收到取消并有序退出。
+	t.Run("shutdown-cancels-and-drains-worker", func(t *testing.T) {
+		dir := t.TempDir()
+		s := core.Settings{DataDir: dir, RequestDesktopShutdown: func() {}}
+		lifeCtx, lifeCancel := context.WithCancel(context.Background())
+		defer lifeCancel()
+		BindDesktopUpdateLifecycle(lifeCtx)
+
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		stageDesktopUpdateFn = func(ctx context.Context, _ core.Settings, _ *db.Store, _ string) error {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return ctx.Err()
+		}
+		setDesktopProgressFn = setDesktopProgressWithOptions
+
+		if err := enqueuePanelUpdate(context.Background(), s, nil, "v2.2.99"); err != nil {
+			t.Fatalf("入队桌面更新失败：%v", err)
+		}
+		<-started
+		if got := inspectPanelUpdate(s); got.State != "running" {
+			t.Fatalf("下载期间状态应为 running，实际 %+v", got)
+		}
+		if err := enqueuePanelUpdate(context.Background(), s, nil, "v2.2.99"); err == nil {
+			t.Fatal("同目录已有下载任务运行时不应允许重复入队")
+		}
+		lifeCancel()
+		ShutdownDesktopUpdates(2 * time.Second)
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("停机后后台自更新协程未收到取消信号")
+		}
+		if got := inspectPanelUpdate(s); got.State != "failed" || !strings.Contains(got.Message, "已取消") {
+			t.Fatalf("停机取消后状态未收敛为 failed：%+v", got)
+		}
+	})
+
+	// 2. 验证写入失败态落盘失败时不会因同进程 PID 存活而永久卡死在 running，且保留真实错误并允许重试。
+	t.Run("write-failure-does-not-stick-in-running", func(t *testing.T) {
+		dir := t.TempDir()
+		s := core.Settings{DataDir: dir, RequestDesktopShutdown: func() {}}
+		BindDesktopUpdateLifecycle(context.Background())
+
+		stageDesktopUpdateFn = func(context.Context, core.Settings, *db.Store, string) error {
+			return errors.New("模拟下载网络中断")
+		}
+		setDesktopProgressFn = func(data, tag, state, msg string, pid int, inProcess bool) error {
+			if state == "failed" {
+				return errors.New("模拟磁盘满无法写入失败态")
+			}
+			return setDesktopProgressWithOptions(data, tag, state, msg, pid, inProcess)
+		}
+		if err := enqueuePanelUpdate(context.Background(), s, nil, "v2.2.99"); err != nil {
+			t.Fatalf("入队失败：%v", err)
+		}
+		// 等待后台任务退出。
+		deadline := time.Now().Add(2 * time.Second)
+		for desktopUpdates.isActive(dir) && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if desktopUpdates.isActive(dir) {
+			t.Fatal("失败的后台任务未注销活跃状态")
+		}
+		// 磁盘 status.json 此时仍为本进程 PID 的 running，但 inspectPanelUpdate 必须收敛为 failed 且保留真实原因。
+		got := inspectPanelUpdate(s)
+		if !got.Supported || got.State != "failed" || !strings.Contains(got.Message, "模拟下载网络中断") {
+			t.Fatalf("写失败态落盘失败后仍卡死或丢失原因：%+v", got)
+		}
+		// 恢复落盘能力后，应可直接再次发起更新重试。
+		done := make(chan struct{})
+		setDesktopProgressFn = setDesktopProgressWithOptions
+		stageDesktopUpdateFn = func(context.Context, core.Settings, *db.Store, string) error {
+			defer close(done)
+			return nil
+		}
+		if err := enqueuePanelUpdate(context.Background(), s, nil, "v2.2.99"); err != nil {
+			t.Fatalf("收敛失败态后无法重新发起更新：%v", err)
+		}
+		<-done
+	})
 }

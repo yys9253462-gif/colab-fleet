@@ -523,12 +523,19 @@ func tunnelTargetKey(opts TunnelConnectOptions) string {
 	if user == "" {
 		user = "root"
 	}
+	hasCustomDial := opts.DialContext != nil
 	if opts.CLIProfile != nil {
 		proxyDigest := tunnelProxyDigest(opts.CLIProfile.currentDefaultProxy())
+		if hasCustomDial {
+			proxyDigest = "custom-dial"
+		}
 		return "profile-cli:" + opts.CLIProfile.home + "|" + opts.CLISessionName + "|" + opts.RuntimeID + "|" + user + "|" + proxyDigest
 	}
 	proxyURL := strings.TrimRight(strings.TrimSpace(opts.ProxyURL), "/")
 	outboundDigest := tunnelProxyDigest(opts.OutboundProxyURL)
+	if hasCustomDial {
+		outboundDigest = "custom-dial"
+	}
 	if opts.PublicV1Beta {
 		return "official-cli:" + opts.RuntimeID + "|" + proxyURL + "|" + user + "|" + outboundDigest
 	}

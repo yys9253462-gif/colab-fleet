@@ -1,6 +1,7 @@
 // 全局轻量界面状态仓（黑曜石/云瓷双主题、外观密度、字号无级调控、热同步站点标题、共享高频弹窗宿主与防遮挡吐司）
 import { defineStore } from "pinia";
 import { computed, onScopeDispose, ref, watch } from "vue";
+import { safeLocal } from "@/shared/utils/safeStorage";
 
 export interface ToastAction {
   label: string;
@@ -46,13 +47,9 @@ export function clampFontScale(raw: number): number {
 }
 
 export function readStoredFontScale(): number {
-  try {
-    const saved = localStorage.getItem(FONT_SCALE_STORAGE_KEY);
-    if (!saved) return FONT_SCALE_DEFAULT;
-    return clampFontScale(Number(saved));
-  } catch {
-    return FONT_SCALE_DEFAULT;
-  }
+  const saved = safeLocal.getItem(FONT_SCALE_STORAGE_KEY);
+  if (!saved) return FONT_SCALE_DEFAULT;
+  return clampFontScale(Number(saved));
 }
 
 export function applyFontScaleToDocument(percent: number): void {
@@ -73,32 +70,20 @@ export function applyDensityToDocument(mode: UiDensity): void {
 }
 
 function readInitialDarkMode(): boolean {
-  try {
-    const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    // 默认黑曜石深色主题，充分尊重已保存的浅色偏好
-    return saved !== "light";
-  } catch {
-    return true;
-  }
+  const saved = safeLocal.getItem(THEME_STORAGE_KEY);
+  // 默认黑曜石深色主题，充分尊重已保存的浅色偏好
+  return saved !== "light";
 }
 
 function readInitialDensity(): UiDensity {
-  try {
-    return localStorage.getItem(DENSITY_STORAGE_KEY) === "compact" ? "compact" : "comfortable";
-  } catch {
-    return "comfortable";
-  }
+  return safeLocal.getItem(DENSITY_STORAGE_KEY) === "compact" ? "compact" : "comfortable";
 }
 
-function readStoredPrivacy(): boolean | null | undefined {
-  try {
-    const value = localStorage.getItem(PRIVACY_STORAGE_KEY);
-    if (value === "1") return true;
-    if (value === "0") return false;
-    return null;
-  } catch {
-    return undefined;
-  }
+function readStoredPrivacy(): boolean | null {
+  const value = safeLocal.getItem(PRIVACY_STORAGE_KEY);
+  if (value === "1") return true;
+  if (value === "0") return false;
+  return null;
 }
 
 export const useUiStore = defineStore("ui", () => {
@@ -148,20 +133,12 @@ export const useUiStore = defineStore("ui", () => {
   applyDensityToDocument(density.value);
 
   watch(darkMode, (val) => {
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, val ? "dark" : "light");
-    } catch {
-      // 忽略无痕浏览器存储受限异常
-    }
+    safeLocal.setItem(THEME_STORAGE_KEY, val ? "dark" : "light");
     applyThemeClass(val);
   });
 
   watch(density, (val) => {
-    try {
-      localStorage.setItem(DENSITY_STORAGE_KEY, val);
-    } catch {
-      // 忽略存储受限
-    }
+    safeLocal.setItem(DENSITY_STORAGE_KEY, val);
     applyDensityToDocument(val);
   });
 
@@ -173,8 +150,9 @@ export const useUiStore = defineStore("ui", () => {
       } catch {
         return;
       }
-      const stored = readStoredPrivacy();
-      if (stored !== undefined) manualPrivacy.value = stored;
+      if (event.key === null) safeLocal.clearMemory();
+      else safeLocal.invalidateMemoryKey(PRIVACY_STORAGE_KEY);
+      manualPrivacy.value = readStoredPrivacy();
     };
     window.addEventListener("storage", syncPrivacy);
     onScopeDispose(() => window.removeEventListener("storage", syncPrivacy));
@@ -186,11 +164,7 @@ export const useUiStore = defineStore("ui", () => {
       fontScale.value = safe;
       return;
     }
-    try {
-      localStorage.setItem(FONT_SCALE_STORAGE_KEY, String(safe));
-    } catch {
-      // 忽略存储受限
-    }
+    safeLocal.setItem(FONT_SCALE_STORAGE_KEY, String(safe));
     applyFontScaleToDocument(safe);
   });
 
@@ -235,12 +209,8 @@ export const useUiStore = defineStore("ui", () => {
 
   function setPrivacyPreference(value: boolean | null) {
     manualPrivacy.value = value;
-    try {
-      if (value === null) localStorage.removeItem(PRIVACY_STORAGE_KEY);
-      else localStorage.setItem(PRIVACY_STORAGE_KEY, value ? "1" : "0");
-    } catch {
-      // 存储受限时，这次手动选择仍在当前页面生效。
-    }
+    if (value === null) safeLocal.removeItem(PRIVACY_STORAGE_KEY);
+    else safeLocal.setItem(PRIVACY_STORAGE_KEY, value ? "1" : "0");
   }
 
   function togglePrivacyMask() {

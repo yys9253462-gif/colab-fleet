@@ -132,7 +132,7 @@ const runningDeploymentsCount = computed(
     deploymentsQuery.data.value?.running_count ??
     (deploymentsQuery.data.value?.items ?? []).filter((d) => {
       const s = (d.status || "").toLowerCase();
-      return s !== "stopped" && s !== "failed";
+      return s !== "stopped" && s !== "failed" && s !== "error" && s !== "stopping";
     }).length
 );
 

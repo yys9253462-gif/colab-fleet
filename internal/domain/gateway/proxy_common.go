@@ -15,9 +15,38 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 const maxV1JSONBodyBytes = 4 * 1024 * 1024 // 4 MiB 单次推理请求体保护上限
+
+// validateRequestModelName 统一校验全部 /v1/* 请求中的 model 字段：
+// 必须为非空字符串、字节长度 <= MaxRequestModelBytes 且不含 NUL（\x00）或控制字符。
+func validateRequestModelName(raw any) (string, string, string) {
+	if raw == nil {
+		return "", "missing_model", "缺少必填字段 model"
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", "invalid_model", "字段 model 必须为字符串类型"
+	}
+	if strings.ContainsRune(s, 0) {
+		return "", "invalid_model", "字段 model 不能包含空字节或非法控制字符"
+	}
+	clean := strings.TrimSpace(s)
+	if clean == "" {
+		return "", "missing_model", "缺少必填字段 model"
+	}
+	if len(clean) > MaxRequestModelBytes {
+		return "", "invalid_model", fmt.Sprintf("字段 model 长度超出 %d 字节上限", MaxRequestModelBytes)
+	}
+	for _, r := range clean {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return "", "invalid_model", "字段 model 不能包含非法控制字符"
+		}
+	}
+	return clean, "", ""
+}
 
 // 在响应头提交前处理调用方取消。单次上游调用自身超时仍按原策略切换节点。
 func (s *Service) finishCanceledRequest(w http.ResponseWriter, r *http.Request, started time.Time, entry GatewayRequestLog) bool {
@@ -118,7 +147,15 @@ func (s *Service) authenticateV1Scopes(w http.ResponseWriter, r *http.Request, a
 		})
 		writeError(w, http.StatusTooManyRequests, err.Error(), "rate_limit_error", "rate_limit_exceeded")
 	case errors.Is(err, ErrKeyScopeDenied):
+		if consumeRPM {
+			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
+				Protocol: protocol, Model: "-", KeyID: key.ID, RoutingStrategy: DefaultRoutingStrategy,
+				StatusCode: http.StatusForbidden, ErrorMessage: err.Error(),
+			})
+		}
 		writeError(w, http.StatusForbidden, err.Error(), "permission_error", "insufficient_scope")
+	case errors.Is(err, ErrKeyVerifyUnavailable):
+		writeError(w, http.StatusServiceUnavailable, ErrKeyVerifyUnavailable.Error(), "server_error", "auth_store_unavailable")
 	default:
 		writeError(w, http.StatusUnauthorized, ErrKeyUnauthorized.Error(), "authentication_error", "invalid_api_key")
 	}

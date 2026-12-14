@@ -243,12 +243,32 @@ def cmd_status(job, args):
 
 
 def place(src, dst):
-    """大文件优先硬链接（同一磁盘不占额外空间），失败再复制。"""
+    """大文件优先硬链接（同一磁盘不占额外空间），失败再复制；绝不写入符号链接目标。"""
+    if dst.is_symlink():
+        raise RuntimeError(f"拒绝写入符号链接文件: {dst}")
     dst.unlink(missing_ok=True)
     try:
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
+    if os.name == "posix":
+        os.chmod(dst, 0o600)
+
+
+def ensure_lora_base():
+    """确保音色缓存根目录存在且逐级非符号链接、属主合法与 0700 权限（兼容单测覆写 LORA_CACHE）。"""
+    if LORA_CACHE == _DEFAULT_LORA_CACHE:
+        return resolve_lora_cache(create=True)
+    base = Path(LORA_CACHE)
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    if base.is_symlink():
+        raise RuntimeError(f"音色缓存目录存在非法符号链接: {base}")
+    base.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if base.is_symlink() or not base.is_dir() or (my_uid is not None and base.lstat().st_uid != my_uid):
+        raise RuntimeError(f"音色缓存目录属主或类型异常: {base}")
+    if os.name == "posix":
+        os.chmod(base, 0o700)
+    return base
 
 
 def save_sample(response, out):
@@ -306,10 +326,22 @@ def cmd_export(job, args):
     voice_id = re.sub(r"[^A-Za-z0-9_-]", "", args.get("voice_id") or "")
     result = {"ok": True, "model": model, "files": {}}
     if voice_id:
-        dst = LORA_CACHE / voice_id
-        dst.mkdir(parents=True, exist_ok=True)
-        for f in files:
-            place(out / f, dst / f)
+        try:
+            base = ensure_lora_base()
+            dst = base / voice_id
+            if dst.is_symlink() or dst.resolve().parent != base.resolve():
+                raise RuntimeError("音色目录存在非法符号链接或路径逃逸")
+            if not dst.exists():
+                dst.mkdir(mode=0o700)
+            my_uid = os.getuid() if hasattr(os, "getuid") else None
+            if dst.is_symlink() or not dst.is_dir() or (my_uid is not None and dst.lstat().st_uid != my_uid):
+                raise RuntimeError("音色目录属主或类型异常")
+            if os.name == "posix":
+                os.chmod(dst, 0o700)
+            for f in files:
+                place(out / f, dst / f)
+        except RuntimeError as exc:
+            fail(str(exc))
         port = int(args.get("port") or 8090)
         text = (args.get("sample_text") or "你好，这是训练完成后的专属音色，听听看像不像。")[:200]
         try:

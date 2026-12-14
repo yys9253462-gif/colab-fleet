@@ -1,6 +1,15 @@
 # 星穹算力台二代：按目标端口安全精准清理旧推理进程（绝不误杀其他端口服务、隧道守护进程或当前执行会话）
 NEXUS_CLEAN_PORT={{PORT}}
+_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
+if [ -z "${NEXUS_RUN_DIR:-}" ]; then
+  if [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
+    NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"
+  else
+    NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"
+  fi
+fi
 # 收集本脚本自身及祖先进程号白名单，避免外层 shell 命令行含匹配关键字时误杀正在执行的部署/清理会话。
+NEXUS_SELF=$$
 NEXUS_ANCESTORS=" $$ "
 _nexus_p=$$
 for _nexus_i in 1 2 3 4 5 6 7 8; do
@@ -11,7 +20,7 @@ done
 if command -v fuser >/dev/null 2>&1; then
   fuser -k "${NEXUS_CLEAN_PORT}/tcp" >/dev/null 2>&1 || true
 fi
-PIDS=$(ps -ef 2>/dev/null | grep -v grep | grep -E "vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|uvicorn" | grep -E "(--port[= ]*${NEXUS_CLEAN_PORT}|-p[= ]*${NEXUS_CLEAN_PORT}|:${NEXUS_CLEAN_PORT}|_${NEXUS_CLEAN_PORT}\.sh|_${NEXUS_CLEAN_PORT}\.py)([^0-9]|$)" | awk -v anc="$NEXUS_ANCESTORS" '!index(anc, " " $2 " ") {print $2}' || true)
+PIDS=$(ps -ef 2>/dev/null | awk -v anc="$NEXUS_ANCESTORS" -v self="$NEXUS_SELF" '!index(anc, " " $2 " ") && $3 != self' | grep -E "vllm\.entrypoints|llama-server|llama_cpp\.server|nexus_gguf_runner_|nexus_mm_runner_|nexus_mm_server_|nexus_vllm_runner_|nexus_custom_runner_|nexus_asr_server_|uvicorn" | grep -E "(--port[= ]*${NEXUS_CLEAN_PORT}|-p[= ]*${NEXUS_CLEAN_PORT}|:${NEXUS_CLEAN_PORT}|_${NEXUS_CLEAN_PORT}\.sh|_${NEXUS_CLEAN_PORT}\.py)([^0-9]|$)" | awk -v anc="$NEXUS_ANCESTORS" '!index(anc, " " $2 " ") {print $2}' || true)
 PIDS=$(echo "${PIDS:-}" | tr ' \t' '\n' | awk -v anc="$NEXUS_ANCESTORS" 'NF && !seen[$0]++ && !index(anc, " " $0 " ")' | tr '\n' ' ' || true)
 PIDS=$(echo "${PIDS:-}")
 if [ -n "${PIDS:-}" ]; then
@@ -58,4 +67,7 @@ sys.exit("目标端口仍在监听，无法确认模型进程已停止")
 __NEXUS_CHECK_PORT__
 fi
 rm -f -- "/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json" || exit 1
+if [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
+  rm -f -- "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" "${NEXUS_RUN_DIR}/nexus_model_${NEXUS_CLEAN_PORT}.json" 2>/dev/null || true
+fi
 echo "__NEXUS_PORT_GUARD_DONE__"

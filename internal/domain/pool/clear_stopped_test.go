@@ -56,7 +56,8 @@ func TestClearStoppedNodesSnapshotAndGuards(t *testing.T) {
 		t.Fatalf("list count=%d, err=%v", len(nodes), err)
 	}
 	for _, node := range nodes {
-		want := node.ID == "retired" || node.ID == "resumed" || node.ID == "untargeted"
+		want := node.ID == "retired" || node.ID == "resumed" || node.ID == "untargeted" ||
+			node.ID == "cpu" || node.ID == "tpu" || node.ID == "unknown"
 		if node.CanClearStoppedGPU != want {
 			t.Fatalf("unexpected list eligibility for %s: %t", node.ID, node.CanClearStoppedGPU)
 		}
@@ -69,18 +70,21 @@ func TestClearStoppedNodesSnapshotAndGuards(t *testing.T) {
 	if rec := env.doJSON(t, http.MethodPost, path, req, false); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated clear returned %d", rec.Code)
 	}
-	for _, want := range []ClearStoppedNodesResult{{Removed: 1, Skipped: 9}, {Removed: 0, Skipped: 10}} {
+	// POOL-09：CPU / TPU / 未知型号的已确认停机云卡同样允许批量清除；仅运行中/待复核/SSH/热池/游离卡被跳过。
+	for _, want := range []ClearStoppedNodesResult{{Removed: 4, Skipped: 6}, {Removed: 0, Skipped: 10}} {
 		rec := env.doJSON(t, http.MethodPost, path, req, true)
 		var got ClearStoppedNodesResult
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != http.StatusOK || got != want {
 			t.Fatalf("clear: HTTP %d, result=%+v, want=%+v, err=%v", rec.Code, got, want, err)
 		}
 	}
-	requireClearCount(t, env, 9, "SELECT COUNT(*) FROM pool_nodes WHERE id <> 'retired'")
+	requireClearCount(t, env, 6, "SELECT COUNT(*) FROM pool_nodes")
+	requireClearCount(t, env, 0, "SELECT COUNT(*) FROM pool_nodes WHERE id IN ('retired','cpu','tpu','unknown')")
 	requireClearCount(t, env, 1, "SELECT COUNT(*) FROM recipe_deployments WHERE node_id='resumed' AND status='running'")
 	requireClearCount(t, env, 1, "SELECT COUNT(*) FROM recipe_deployments WHERE node_id='retired' AND status='stopped'")
 	requireClearCount(t, env, 1, "SELECT COUNT(*) FROM ledger_records WHERE node_id='retired' AND cu_consumed=2.5")
 	requireClearCount(t, env, 1, "SELECT COUNT(*) FROM audit_logs WHERE action='pool.node_deleted' AND resource='retired'")
+	requireClearCount(t, env, 4, "SELECT COUNT(*) FROM audit_logs WHERE action='pool.node_deleted'")
 	if env.op.releaseCalls != 0 {
 		t.Fatal("clearing local records invoked the provider release operation")
 	}

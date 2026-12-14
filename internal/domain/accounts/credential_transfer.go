@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -189,6 +190,12 @@ func openTransfer(bundle, passphrase string) (transferPayload, error) {
 		return transferPayload{}, fmt.Errorf("%w：迁移文件版本 %d 不受支持，请升级本机程序后再导入", ErrInvalidInput, env.Version)
 	}
 	if env.Payload != nil {
+		if strings.TrimSpace(env.Ciphertext) != "" || strings.TrimSpace(env.Nonce) != "" {
+			return transferPayload{}, fmt.Errorf("%w：迁移文件同时包含明文与密文字段，格式无效", ErrInvalidInput)
+		}
+		if strings.TrimSpace(passphrase) != "" {
+			return transferPayload{}, fmt.Errorf("%w：该迁移文件为明文格式，但输入了迁移口令；为防明文绕过加密校验已拒绝导入，请清空口令后重试", ErrInvalidInput)
+		}
 		return *env.Payload, nil
 	}
 	if passphrase == "" {
@@ -316,7 +323,7 @@ func readCLIProfileFiles(dir string) (map[string]string, error) {
 			return nil
 		}
 		// 通过目录根句柄二次核验非符号链接普通文件并读取，防范遍历与读取间隙的路径替换逃逸。
-		nativeRel := filepath.FromSlash(clean)
+		nativeRel := filepath.FromSlash(rel)
 		info, err := root.Lstat(nativeRel)
 		if err != nil {
 			return err
@@ -335,7 +342,9 @@ func readCLIProfileFiles(dir string) (map[string]string, error) {
 		if total > transferMaxCLIBytes {
 			return errors.New("CLI 环境文件过大")
 		}
-		files[clean] = base64.StdEncoding.EncodeToString(data)
+		if _, exists := files[clean]; !exists || rel == clean {
+			files[clean] = base64.StdEncoding.EncodeToString(data)
+		}
 		return nil
 	})
 	return files, err
@@ -358,10 +367,56 @@ func safeTransferPath(rel string) (string, bool) {
 		strings.Contains(clean, "/../") || clean != rel || cliTransferSkipped(clean) {
 		return "", false
 	}
-	if _, ok := allowedTransferPaths[strings.ToLower(clean)]; ok {
+	lower := strings.ToLower(clean)
+	if _, ok := allowedTransferPaths[lower]; ok {
+		if lower == "web-adc.json" {
+			return "web-adc.json", true
+		}
 		return clean, true
 	}
 	return "", false
+}
+
+// remapTransferPathForOS 按目标操作系统将白名单内的命令行密钥环与配置文件重映射到官方 CLI 实际读取的权威路径。
+func remapTransferPathForOS(clean, targetGOOS string) string {
+	lower := strings.ToLower(clean)
+	if lower == "web-adc.json" {
+		return "web-adc.json"
+	}
+	if lower == "settings.json" {
+		return "settings.json"
+	}
+	base := path.Base(lower)
+	switch base {
+	case "keyring_pass.cfg", "crypted_pass.cfg", "keyringrc.cfg":
+		switch targetGOOS {
+		case "windows":
+			return ".local/share/Python Keyring/" + base
+		case "darwin":
+			return "Library/Application Support/python_keyring/" + base
+		default:
+			return ".local/share/python_keyring/" + base
+		}
+	case "settings.json":
+		appDir := "colab-cli"
+		if strings.Contains(lower, "/colab/settings.json") {
+			appDir = "colab"
+		}
+		switch targetGOOS {
+		case "windows":
+			return ".local/share/" + appDir + "/settings.json"
+		case "darwin":
+			return "Library/Application Support/" + appDir + "/settings.json"
+		default:
+			return ".config/" + appDir + "/settings.json"
+		}
+	}
+	return clean
+}
+
+// targetTransferOSPath 按当前运行平台重映射白名单内的命令行相对路径。
+func targetTransferOSPath(clean string) string {
+	return remapTransferPathForOS(clean, runtime.GOOS)
 }
 
 // hasNonEmptyCLICredential 校验导出的官方命令行文件中是否包含非空的关键认证凭据文件。
@@ -543,6 +598,7 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 		out.Warnings = append(out.Warnings, "迁移文件不含谷歌 OAuth 客户端。网页授权方式接入的账号需要本机配置同一组客户端 ID 和密钥后才能刷新令牌。")
 	}
 	if out.Created > 0 {
+		s.notifyBatchesChanged()
 		out.Warnings = append(out.Warnings, "同一个谷歌账号请不要在两台服务器上同时使用：两边都会抢卡、保活和扫描，可能把对方开的卡当成游离卡纳管甚至停掉。确认旧服务器不再使用这些账号后再开始抢卡。")
 	}
 	s.writeAuditLog(ctx, actor, "account.credentials_import", "accounts", "ok",
@@ -553,30 +609,51 @@ func (s *Service) ImportCredentials(ctx context.Context, in CredentialImportInpu
 
 // adoptTransferOAuthClient 本机未配置谷歌 OAuth 客户端时保存迁移文件里的客户端（加密存入系统设置）。
 func (s *Service) adoptTransferOAuthClient(ctx context.Context, client transferOAuthClient) (string, error) {
+	inType := strings.ToLower(strings.TrimSpace(client.ClientType))
+	switch inType {
+	case "", "web", "desktop":
+	default:
+		return "", fmt.Errorf("%w：迁移文件中的 OAuth 客户端类型 %q 不受支持", ErrInvalidInput, client.ClientType)
+	}
+	inID := strings.TrimSpace(client.ClientID)
+	inSecret := strings.TrimSpace(client.ClientSecret)
+
 	cfg := s.resolveOAuthConfig(ctx)
 	if current := strings.TrimSpace(cfg.ClientID); current != "" {
-		if current == strings.TrimSpace(client.ClientID) {
+		curType := strings.ToLower(strings.TrimSpace(cfg.ClientType))
+		if curType == "" {
+			curType = "web"
+		}
+		normInType := inType
+		if normInType == "" {
+			normInType = "web"
+		}
+		sameSecret := strings.TrimSpace(cfg.ClientSecret) == inSecret || (curType == "desktop" && normInType == "desktop")
+		if current == inID && curType == normInType && sameSecret {
 			return "same", nil
 		}
 		return "different", nil
 	}
 	secretEnc := ""
-	if strings.TrimSpace(client.ClientSecret) != "" {
-		enc, err := s.vault.Encrypt(strings.TrimSpace(client.ClientSecret))
+	if inSecret != "" {
+		enc, err := s.vault.Encrypt(inSecret)
 		if err != nil {
 			return "", err
 		}
 		secretEnc = enc
 	}
 	raw, err := json.Marshal(map[string]string{
-		"client_type": strings.TrimSpace(client.ClientType), "client_id": strings.TrimSpace(client.ClientID),
+		"client_type": inType, "client_id": inID,
 		"client_secret_encrypted": secretEnc, "redirect_uri": "",
 	})
 	if err != nil {
 		return "", err
 	}
-	_, err = s.store.SQL.ExecContext(ctx, `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('google_oauth_client', ?, ?)
-		ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`, string(raw), formatISOUTC(s.now()))
+	err = db.RunWithRetry(ctx, 5, func() error {
+		_, execErr := s.store.SQL.ExecContext(ctx, `INSERT INTO system_settings (key, value_json, updated_at) VALUES ('google_oauth_client', ?, ?)
+			ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`, string(raw), formatISOUTC(s.now()))
+		return execErr
+	})
 	if err != nil {
 		return "", err
 	}

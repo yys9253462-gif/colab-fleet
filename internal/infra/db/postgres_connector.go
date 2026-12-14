@@ -3,12 +3,12 @@ package db
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 
 	"github.com/jackc/pgx/v5/stdlib"
 )
 
-// Convert application placeholders at the pgx boundary so queries on DB, Tx and
-// prepared statements share the same binding rules.
+// 在 pgx 驱动边界统一改写问号占位符，使直连、事务与预编译语句共享完全一致的占位符语义。
 type rebindingConnector struct{ driver.Connector }
 
 func (c rebindingConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -16,7 +16,12 @@ func (c rebindingConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &rebindingConn{conn.(*stdlib.Conn)}, nil
+	pgConn, ok := conn.(*stdlib.Conn)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("PostgreSQL 底层连接类型不匹配，无法启用占位符改写")
+	}
+	return &rebindingConn{pgConn}, nil
 }
 
 type rebindingConn struct{ *stdlib.Conn }
@@ -30,15 +35,9 @@ func (c *rebindingConn) PrepareContext(ctx context.Context, query string) (drive
 }
 
 func (c *rebindingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if len(args) != 0 {
-		query = RebindQuery(DialectPostgres, query)
-	}
-	return c.Conn.ExecContext(ctx, query, args)
+	return c.Conn.ExecContext(ctx, RebindQuery(DialectPostgres, query), args)
 }
 
 func (c *rebindingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if len(args) != 0 {
-		query = RebindQuery(DialectPostgres, query)
-	}
-	return c.Conn.QueryContext(ctx, query, args)
+	return c.Conn.QueryContext(ctx, RebindQuery(DialectPostgres, query), args)
 }

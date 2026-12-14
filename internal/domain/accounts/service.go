@@ -82,6 +82,7 @@ type Service struct {
 	clock               func() time.Time
 
 	accountSyncs      sync.Map // 仅保存正在同步的账号及其完成通知
+	tokenRefreshes    sync.Map // 仅保存正在刷新 OAuth 访问令牌的账号互斥通知（防临期并发重复刷新）
 	cliVerification   sync.Mutex
 	cliWebMu          sync.Mutex
 	cliWebSessions    map[string]*managedCLIWebLogin
@@ -565,6 +566,7 @@ func (s *Service) DeleteAccount(ctx context.Context, accountID, actor string) er
 		return err
 	}
 	s.notifyAccountMutated(accountID)
+	s.notifyBatchesChanged()
 	if profile != "" {
 		if err := s.cleanupExpiredCLIEnvironment(context.WithoutCancel(ctx), profile); err != nil {
 			s.writeAuditLog(ctx, actor, "account.profile_cleanup", accountID, "warning", "账号已删除，凭据目录等待下一次回收", nil)

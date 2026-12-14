@@ -147,14 +147,14 @@ var (
 		re   *regexp.Regexp
 		repl string
 	}{
-		{regexp.MustCompile(`(https?://)[^/\s:@]+:[^/\s@]+@`), `${1}***:***@`},
-		{regexp.MustCompile(`(socks5?://)[^/\s:@]+:[^/\s@]+@`), `${1}***:***@`},
+		{regexp.MustCompile(`(?i)(https?://)[^\s/]+@`), `${1}***:***@`},
+		{regexp.MustCompile(`(?i)(socks5h?://)[^\s/]+@`), `${1}***:***@`},
 		{regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`), `***-uuid-***`},
 		{regexp.MustCompile(`(?i)\b((?:Bearer|Basic|Token)\s+)[A-Za-z0-9\-_.=+/]{6,}`), `${1}***`},
 		{regexp.MustCompile(`(?i)\b((?:password|passwd|pwd|secret|token|uuid|pbk|auth|key|api[_-]?key)\s*[:=]\s*['"]?)([^\s'",;&}{]+)`), `${1}***`},
 		{regexp.MustCompile(`(密码\s*[:：]?\s*)([^\s'",;，。]+)`), `${1}***`},
 		{regexp.MustCompile(`[A-Za-z]:\\[^\s'",;]+`), `[已脱敏路径]`},
-		{regexp.MustCompile(`(?:/opt/colab-nexus|/root|/home/[^/\s'",;]+|/Users/[^/\s'",;]+)(?:/[^\s'",;]*)?`), `[已脱敏路径]`},
+		{regexp.MustCompile(`(?:/opt/colab-nexus|/root|/home/[^/\s'",;]+|/Users/[^/\s'",;]+|/etc|/proc|/var/lib|/var/run)(?:/[^\s'",;]*)?`), `[已脱敏路径]`},
 	}
 )
 
@@ -173,8 +173,9 @@ func SanitizeVLESSFlow(raw string) string {
 	return ""
 }
 
-// SanitizeSSPlugin 严格按白名单校验 Shadowsocks SIP003 插件，严防任意可执行路径注入。
-// 同时兼容 Clash 常见的 plugin: obfs / simple-obfs 写法，统一规范化为 sing-box 内置插件名 obfs-local 与标准参数键名。
+// SanitizeSSPlugin 严格按白名单校验 Shadowsocks SIP003 插件，严防任意可执行路径与本地证书路径注入。
+// 同时兼容 Clash 常见的 plugin: obfs / simple-obfs 写法与 v2ray-plugin 全入口参数清洗，
+// 统一规范化为 sing-box 内置插件名与安全参数白名单。
 func SanitizeSSPlugin(pluginRaw, optsRaw string) (string, string) {
 	plugin := strings.ToLower(strings.TrimSpace(pluginRaw))
 	switch plugin {
@@ -189,8 +190,11 @@ func SanitizeSSPlugin(pluginRaw, optsRaw string) (string, string) {
 	if opts == "" || len(opts) > ssPluginOptsMaxLen || hasControlChars(opts) {
 		return plugin, ""
 	}
-	if plugin == "obfs-local" {
+	switch plugin {
+	case "obfs-local":
 		opts = normalizeObfsPluginOpts(opts)
+	case "v2ray-plugin":
+		opts = normalizeV2RayPluginOpts(opts)
 	}
 	if len(opts) > ssPluginOptsMaxLen {
 		return plugin, ""
@@ -198,44 +202,244 @@ func SanitizeSSPlugin(pluginRaw, optsRaw string) (string, string) {
 	return plugin, opts
 }
 
-// normalizeObfsPluginOpts 将 Clash 风格的 obfs 选项键（mode/host）规范化为 SIP003 obfs-local 键名（obfs/obfs-host）。
-func normalizeObfsPluginOpts(raw string) string {
-	segments := strings.Split(raw, ";")
-	hasObfs := false
-	hasObfsHost := false
-	for _, seg := range segments {
-		k, _, ok := strings.Cut(strings.TrimSpace(seg), "=")
-		if !ok {
+type sip003OptPair struct {
+	key    string
+	val    string
+	hasVal bool
+}
+
+// parseSIP003PluginOpts 严格按 SIP003 反斜杠转义语义解析插件参数串，
+// 彻底杜绝攻击者使用 c\ert=/etc/passwd 或转义分号绕过参数键白名单检查。
+func parseSIP003PluginOpts(raw string) []sip003OptPair {
+	var pairs []sip003OptPair
+	n := len(raw)
+	for i := 0; i < n; {
+		for i < n && (raw[i] == ';' || raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		var kb strings.Builder
+		hasEq := false
+		malformed := false
+		for i < n {
+			ch := raw[i]
+			if ch == '=' {
+				hasEq = true
+				i++
+				break
+			}
+			if ch == ';' {
+				i++
+				break
+			}
+			if ch == '\\' {
+				i++
+				if i >= n {
+					malformed = true
+					break
+				}
+				ch = raw[i]
+			}
+			kb.WriteByte(ch)
+			i++
+		}
+		if malformed {
+			break
+		}
+		key := strings.TrimSpace(kb.String())
+		if !hasEq {
+			if key != "" {
+				pairs = append(pairs, sip003OptPair{key: key, hasVal: false})
+			}
 			continue
 		}
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "obfs":
-			hasObfs = true
-		case "obfs-host":
-			hasObfsHost = true
+		var vb strings.Builder
+		for i < n {
+			ch := raw[i]
+			if ch == ';' {
+				i++
+				break
+			}
+			if ch == '\\' {
+				i++
+				if i >= n {
+					malformed = true
+					break
+				}
+				ch = raw[i]
+			}
+			vb.WriteByte(ch)
+			i++
+		}
+		if malformed {
+			break
+		}
+		if key != "" {
+			pairs = append(pairs, sip003OptPair{key: key, val: strings.TrimSpace(vb.String()), hasVal: true})
 		}
 	}
-	out := make([]string, 0, len(segments))
-	for _, seg := range segments {
-		trimmed := strings.TrimSpace(seg)
-		if trimmed == "" {
+	return pairs
+}
+
+// escapeSIP003Value 按 SIP003 约定转义值中的反斜杠、分号与等号，防止单字段值注出伪造新键（如 host=a;cert=/etc/passwd）。
+func escapeSIP003Value(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch == '\\' || ch == ';' || ch == '=' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+// normalizeV2RayPluginOpts 对 Shadowsocks v2ray-plugin 实施严格参数键白名单与值规范化：
+// 明确禁止 cert / certRaw 等任意本地文件读取或自定义证书注入参数；
+// 仅放行 mode（限 websocket）、host、path、tls、mux，并在全入口统一省略 tls=false 与规范化 mux 布尔值为 1/0。
+func normalizeV2RayPluginOpts(raw string) string {
+	pairs := parseSIP003PluginOpts(raw)
+	if len(pairs) == 0 {
+		return ""
+	}
+	var (
+		modeVal string
+		hostVal string
+		pathVal string
+		tlsOn   bool
+		hasMux  bool
+		muxVal  string
+	)
+	for _, p := range pairs {
+		lk := strings.ToLower(strings.TrimSpace(p.key))
+		switch lk {
+		case "mode":
+			if p.hasVal && strings.EqualFold(strings.TrimSpace(p.val), "websocket") {
+				modeVal = "websocket"
+			}
+		case "host":
+			if p.hasVal {
+				v := strings.TrimSpace(p.val)
+				if v != "" && !hasControlChars(v) {
+					hostVal = v
+				}
+			}
+		case "path":
+			if p.hasVal {
+				v := strings.TrimSpace(p.val)
+				if v != "" && !hasControlChars(v) {
+					pathVal = v
+				}
+			}
+		case "tls":
+			if !p.hasVal {
+				tlsOn = true
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(p.val)) {
+			case "1", "true", "yes", "on":
+				tlsOn = true
+			case "", "0", "false", "no", "off":
+				// sing-box v2ray-plugin 只要存在 tls 键即强制启用加密，假值必须彻底清除该键。
+				tlsOn = false
+			}
+		case "mux":
+			if !p.hasVal {
+				hasMux = true
+				muxVal = "1"
+				continue
+			}
+			lv := strings.ToLower(strings.TrimSpace(p.val))
+			switch lv {
+			case "true", "yes", "on":
+				hasMux = true
+				muxVal = "1"
+			case "false", "no", "off":
+				hasMux = true
+				muxVal = "0"
+			default:
+				if iv, err := strconv.Atoi(lv); err == nil && iv >= 0 && iv <= 1024 {
+					hasMux = true
+					muxVal = strconv.Itoa(iv)
+				}
+			}
+		default:
+			// 非白名单键（含 cert、certRaw、loglevel 等）一律静默剥离，严防本地文件探测与非法选项注入。
+		}
+	}
+
+	out := make([]string, 0, 5)
+	if hostVal != "" {
+		out = append(out, "host="+escapeSIP003Value(hostVal))
+	}
+	if modeVal != "" {
+		out = append(out, "mode="+modeVal)
+	}
+	if hasMux {
+		out = append(out, "mux="+muxVal)
+	}
+	if pathVal != "" {
+		out = append(out, "path="+escapeSIP003Value(pathVal))
+	}
+	if tlsOn {
+		out = append(out, "tls=true")
+	}
+	return strings.Join(out, ";")
+}
+
+// normalizeObfsPluginOpts 按白名单将 Clash/SIP003 obfs 选项键（mode/host）规范化为 obfs-local 键名（obfs/obfs-host）。
+func normalizeObfsPluginOpts(raw string) string {
+	pairs := parseSIP003PluginOpts(raw)
+	if len(pairs) == 0 {
+		return ""
+	}
+	var (
+		explicitObfs     string
+		fallbackObfs     string
+		explicitObfsHost string
+		fallbackObfsHost string
+	)
+	for _, p := range pairs {
+		if !p.hasVal {
 			continue
 		}
-		k, v, ok := strings.Cut(trimmed, "=")
-		if !ok {
-			out = append(out, trimmed)
+		lk := strings.ToLower(strings.TrimSpace(p.key))
+		v := strings.TrimSpace(p.val)
+		if v == "" || hasControlChars(v) {
 			continue
 		}
-		lk := strings.ToLower(strings.TrimSpace(k))
-		if lk == "mode" && !hasObfs {
-			out = append(out, "obfs="+strings.TrimSpace(v))
-			continue
+		switch lk {
+		case "obfs":
+			if lv := strings.ToLower(v); lv == "http" || lv == "tls" {
+				explicitObfs = lv
+			}
+		case "mode":
+			if lv := strings.ToLower(v); lv == "http" || lv == "tls" {
+				fallbackObfs = lv
+			}
+		case "obfs-host":
+			explicitObfsHost = v
+		case "host":
+			fallbackObfsHost = v
 		}
-		if lk == "host" && !hasObfsHost {
-			out = append(out, "obfs-host="+strings.TrimSpace(v))
-			continue
-		}
-		out = append(out, trimmed)
+	}
+	obfsMode := explicitObfs
+	if obfsMode == "" {
+		obfsMode = fallbackObfs
+	}
+	obfsHost := explicitObfsHost
+	if obfsHost == "" {
+		obfsHost = fallbackObfsHost
+	}
+	out := make([]string, 0, 2)
+	if obfsMode != "" {
+		out = append(out, "obfs="+obfsMode)
+	}
+	if obfsHost != "" {
+		out = append(out, "obfs-host="+escapeSIP003Value(obfsHost))
 	}
 	return strings.Join(out, ";")
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"log"
 	"strings"
 	"time"
 
@@ -11,19 +12,27 @@ import (
 const (
 	// controlInvalidateProxyNode 跨副本广播指定代理节点（空串表示全量订阅节点）拨号器缓存失效。
 	controlInvalidateProxyNode = "proxy_node_invalidate"
+	// controlDisconnectSessionStream 跨副本广播断开指定会话哈希关联的在线抢卡 SSE 事件流。
+	controlDisconnectSessionStream = "session_stream_disconnect"
+	// controlDisconnectOtherSessionStreams 跨副本广播断开除保留会话哈希外的其余在线抢卡 SSE 事件流。
+	controlDisconnectOtherSessionStreams = "session_stream_disconnect_others"
 	// maxPerNodeProxyBroadcast 单次批量变更节点数超过阈值时合并为全量代理拨号器失效广播，避免控制频道风暴。
 	maxPerNodeProxyBroadcast = 64
+	// tunnelInvalidateTimeout 单节点隧道失效异步执行的超时观察上限，彻底消除慢握手队头阻塞。
+	tunnelInvalidateTimeout    = 5 * time.Second
+	tunnelInvalidateMaxWorkers = 8
 )
 
-// wireClusterControl 挂载跨副本控制广播，包括配置与配方目录失效、熔断复位、隧道失效、代理拨号器失效及抢卡取消。
+// wireClusterControl 挂载跨副本控制广播，包括配置与配方目录失效、熔断复位、节点重置与隧道失效、代理拨号器失效及抢卡取消。
 func (a *Application) wireClusterControl() {
 	invalidateNode := func(nodeID string) {
 		if a.bridge != nil {
 			a.bridge.routeCache.dropNode(nodeID)
 		}
-		if a.Tunnels != nil {
-			a.Tunnels.InvalidateNode(nodeID)
+		if a.Pool != nil {
+			a.Pool.InvalidateRemoteNodeLocal(nodeID)
 		}
+		a.invalidateNodeTunnelBounded(nodeID)
 		a.publishClusterControl(bus.ControlInvalidateNodeTunnel, nodeID)
 	}
 	if a.Pool != nil {
@@ -77,6 +86,16 @@ func (a *Application) wireClusterControl() {
 		a.Recipes.SetOnCatalogChanged(func() {
 			a.publishClusterControl(bus.ControlInvalidateRecipeCatalog, "")
 		})
+		// 一键重置节点后清理本机远端观测与路由缓存，并广播跨副本失效，杜绝多控制面长达 5 分钟回显已销毁旧模型。
+		a.Recipes.SetOnNodeReset(func(nodeID string) {
+			if a.Pool != nil {
+				a.Pool.InvalidateRemoteNodeLocal(nodeID)
+			}
+			if a.bridge != nil {
+				a.bridge.routeCache.dropNode(nodeID)
+			}
+			a.publishClusterControl(bus.ControlInvalidateNodeTunnel, nodeID)
+		})
 	}
 	if a.Proxies != nil {
 		// 代理订阅同步、删改节点或停用节点时，同步驱逐本机抢卡拨号器池并跨副本广播失效。
@@ -86,7 +105,93 @@ func (a *Application) wireClusterControl() {
 	}
 }
 
-// broadcastProxyNodesInvalidated 立即驱逐本机抢卡拨号器缓存，并按批向集群其余副本广播代理拨号器失效。
+// invalidateNodeTunnelBounded 在有界超时内执行本机单节点隧道断开，避免慢握手或异常连接无限阻塞业务调用方。
+func (a *Application) invalidateNodeTunnelBounded(nodeID string) {
+	cleanID := strings.TrimSpace(nodeID)
+	if a == nil || a.Tunnels == nil || cleanID == "" {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		a.Tunnels.InvalidateNode(cleanID)
+		close(done)
+	}()
+	timer := time.NewTimer(tunnelInvalidateTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		log.Printf("[星穹二代] 断开节点 %s 隧道超过 %v 仍在收敛（已转后台完成，不阻塞主链路）", cleanID, tunnelInvalidateTimeout)
+	}
+}
+
+// invalidateNodeTunnelAsync 按节点去重并经有界并发槽位异步执行节点隧道失效，彻底消除集群控制循环队头阻塞。
+func (a *Application) invalidateNodeTunnelAsync(nodeID string) {
+	cleanID := strings.TrimSpace(nodeID)
+	if a == nil || a.Tunnels == nil || cleanID == "" {
+		return
+	}
+	a.tunnelInvMu.Lock()
+	if a.tunnelInvState == nil {
+		a.tunnelInvState = make(map[string]int)
+	}
+	if a.tunnelInvSem == nil {
+		a.tunnelInvSem = make(chan struct{}, tunnelInvalidateMaxWorkers)
+	}
+	if a.tunnelInvState[cleanID] > 0 {
+		// 已有失效任务在途，标记为 2 以便本轮结束后补做一次失效，避免遗漏后续更新。
+		a.tunnelInvState[cleanID] = 2
+		a.tunnelInvMu.Unlock()
+		return
+	}
+	a.tunnelInvState[cleanID] = 1
+	sem := a.tunnelInvSem
+	a.tunnelInvMu.Unlock()
+
+	go func() {
+		sem <- struct{}{}
+		defer func() { <-sem }()
+		for {
+			a.invalidateNodeTunnelBounded(cleanID)
+			a.tunnelInvMu.Lock()
+			if a.tunnelInvState[cleanID] == 2 {
+				a.tunnelInvState[cleanID] = 1
+				a.tunnelInvMu.Unlock()
+				continue
+			}
+			delete(a.tunnelInvState, cleanID)
+			a.tunnelInvMu.Unlock()
+			return
+		}
+	}()
+}
+
+// disconnectSessionStreamsCluster 立即断开本机并跨副本广播断开指定会话哈希的在线抢卡 SSE 流。
+func (a *Application) disconnectSessionStreamsCluster(sessionHash string) {
+	clean := strings.TrimSpace(sessionHash)
+	if a == nil || clean == "" {
+		return
+	}
+	if a.Racer != nil {
+		a.Racer.DisconnectSessionStreams(clean)
+	}
+	a.publishClusterControl(controlDisconnectSessionStream, clean)
+}
+
+// disconnectOtherSessionStreamsCluster 立即断开本机并跨副本广播断开除保留会话外的其余在线抢卡 SSE 流。
+func (a *Application) disconnectOtherSessionStreamsCluster(keepSessionHash string) {
+	if a == nil {
+		return
+	}
+	clean := strings.TrimSpace(keepSessionHash)
+	if a.Racer != nil {
+		a.Racer.DisconnectOtherSessionStreams(clean)
+	}
+	a.publishClusterControl(controlDisconnectOtherSessionStreams, clean)
+}
+
+// broadcastProxyNodesInvalidated 立即驱逐本机抢卡拨号器缓存，并向集群其余副本广播代理拨号器失效；
+// 单次变更超过 maxPerNodeProxyBroadcast（64）个节点时合并为单条空目标全量广播，彻底消除控制频道消息风暴。
 func (a *Application) broadcastProxyNodesInvalidated(nodeIDs []string) {
 	if a == nil {
 		return
@@ -114,14 +219,11 @@ func (a *Application) broadcastProxyNodesInvalidated(nodeIDs []string) {
 	if a.proxyAdapter != nil {
 		a.proxyAdapter.EvictProxyNodes(clean...)
 	}
-	// 按批聚合节点编号广播，避免大订阅同步时逐节点发送产生控制频道消息风暴，同时确保远端副本可精确递增每节点代数。
-	for start := 0; start < len(clean); start += maxPerNodeProxyBroadcast {
-		end := start + maxPerNodeProxyBroadcast
-		if end > len(clean) {
-			end = len(clean)
-		}
-		a.publishClusterControl(controlInvalidateProxyNode, strings.Join(clean[start:end], ","))
+	if len(clean) > maxPerNodeProxyBroadcast {
+		a.publishClusterControl(controlInvalidateProxyNode, "")
+		return
 	}
+	a.publishClusterControl(controlInvalidateProxyNode, strings.Join(clean, ","))
 }
 
 // invalidateLocalProxyDialers 处理来自其他副本的代理拨号器失效广播，同步驱逐本机代理服务与抢卡池缓存（不二次广播防回环）。
@@ -131,6 +233,9 @@ func (a *Application) invalidateLocalProxyDialers(target string) {
 	}
 	raw := strings.TrimSpace(target)
 	if raw == "" {
+		if a.Proxies != nil {
+			a.Proxies.InvalidateAllLocalNodes()
+		}
 		if a.proxyAdapter != nil {
 			a.proxyAdapter.EvictAllProxyNodes()
 		}
@@ -144,6 +249,9 @@ func (a *Application) invalidateLocalProxyDialers(target string) {
 		}
 	}
 	if len(ids) == 0 {
+		if a.Proxies != nil {
+			a.Proxies.InvalidateAllLocalNodes()
+		}
 		if a.proxyAdapter != nil {
 			a.proxyAdapter.EvictAllProxyNodes()
 		}
@@ -172,7 +280,13 @@ func (a *Application) publishClusterControl(action, target string) {
 	}
 	pubCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = bus.PublishClusterControl(pubCtx, a.Bus, a.instanceID, action, target)
+	if err := bus.PublishClusterControl(pubCtx, a.Bus, a.instanceID, action, target); err != nil {
+		nowUnix := time.Now().Unix()
+		prev := a.lastPubWarnUnix.Load()
+		if nowUnix-prev >= 10 && a.lastPubWarnUnix.CompareAndSwap(prev, nowUnix) {
+			log.Printf("[星穹二代] 发布跨副本集群控制广播失败（动作=%s）：%v", action, err)
+		}
+	}
 }
 
 func (a *Application) handleClusterControl(msg bus.ClusterControlMessage) {
@@ -194,11 +308,14 @@ func (a *Application) handleClusterControl(msg bus.ClusterControlMessage) {
 			_, _ = a.Gateway.ResetCircuitBreakersLocal(msg.Target)
 		}
 	case bus.ControlInvalidateNodeTunnel:
-		if a.bridge != nil && msg.Target != "" {
-			a.bridge.routeCache.dropNode(msg.Target)
-		}
-		if a.Tunnels != nil && msg.Target != "" {
-			a.Tunnels.InvalidateNode(msg.Target)
+		if msg.Target != "" {
+			if a.bridge != nil {
+				a.bridge.routeCache.dropNode(msg.Target)
+			}
+			if a.Pool != nil {
+				a.Pool.InvalidateRemoteNodeLocal(msg.Target)
+			}
+			a.invalidateNodeTunnelAsync(msg.Target)
 		}
 	case bus.ControlInvalidateAccount:
 		a.invalidateAccountCache(msg.Target)
@@ -212,6 +329,14 @@ func (a *Application) handleClusterControl(msg bus.ClusterControlMessage) {
 		}
 	case controlInvalidateProxyNode:
 		a.invalidateLocalProxyDialers(msg.Target)
+	case controlDisconnectSessionStream:
+		if a.Racer != nil && strings.TrimSpace(msg.Target) != "" {
+			a.Racer.DisconnectSessionStreams(strings.TrimSpace(msg.Target))
+		}
+	case controlDisconnectOtherSessionStreams:
+		if a.Racer != nil {
+			a.Racer.DisconnectOtherSessionStreams(strings.TrimSpace(msg.Target))
+		}
 	}
 }
 

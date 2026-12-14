@@ -69,7 +69,7 @@ func TestPhase2GGUFLayersCustomStartCommandHFEnvAndClientPresets(t *testing.T) {
 		t.Fatalf("自定义部署 EngineType 应为 custom，实际 %s", depCustom.EngineType)
 	}
 	lastCmd := execStub.calls[len(execStub.calls)-1]
-	for _, needle := range []string{"/tmp/nexus_custom_runner_8015.sh", "/tmp/nexus_custom_8015.log", "sglang.launch_server", "https://hf-mirror.example.test", "FAKE-HF-ENV-TEST-ONLY"} {
+	for _, needle := range []string{"${NEXUS_RUN_DIR}/nexus_custom_runner_8015.sh", "${NEXUS_RUN_DIR}/nexus_custom_8015.log", "sglang.launch_server", "https://hf-mirror.example.test", "FAKE-HF-ENV-TEST-ONLY"} {
 		if !strings.Contains(lastCmd, needle) {
 			t.Fatalf("自定义部署下发脚本缺少 %s", needle)
 		}
@@ -202,8 +202,8 @@ func TestPhase2TelemetryLogIsolationTempCallbackAutoFailAndStartingWatcher(t *te
 		t.Fatalf("进程退出应判 stage=failed: res=%+v err=%v", liveFail, err)
 	}
 	probeCmd := execStub.calls[len(execStub.calls)-1]
-	if !strings.Contains(probeCmd, "EXPECTED_LOG='/tmp/nexus_mm_8200.log'") {
-		t.Fatalf("探针未传入精确 ExpectedLogFile=/tmp/nexus_mm_8200.log")
+	if !strings.Contains(probeCmd, "EXPECTED_LOG='nexus_mm_8200.log'") {
+		t.Fatalf("探针未传入精确 ExpectedLogFile=nexus_mm_8200.log")
 	}
 	if gotNodeID != "node-watch" || gotTemp != 39.0 {
 		t.Fatalf("OnNodeTelemetry 未回传显卡温度: node=%s temp=%.1f", gotNodeID, gotTemp)

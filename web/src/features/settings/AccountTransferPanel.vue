@@ -27,13 +27,16 @@ const importEncrypted = ref(false);
 const importing = ref(false);
 const importResult = ref<ImportOut | null>(null);
 
-// 会话切换时网络可能已经返回，下载和展示结果前仍需核对所属会话。
-const login = currentLoginMarker();
-const controller = new AbortController();
+// 会话切换时网络可能已经返回，下载和展示结果前仍需核对所属会话与当前中止控制器。
+let login = currentLoginMarker();
+let controller = new AbortController();
+let disposed = false;
 let pendingReader: FileReader | null = null;
+let activeExportCtrl: AbortController | null = null;
+let activeImportCtrl: AbortController | null = null;
 
-function active() {
-  return !controller.signal.aborted && login === currentLoginMarker();
+function activeFor(sessionLogin = login, ctrl = controller): boolean {
+  return !disposed && !ctrl.signal.aborted && sessionLogin === currentLoginMarker();
 }
 
 function clearSelection() {
@@ -47,17 +50,27 @@ function clearSelection() {
   importResult.value = null;
 }
 
-
-function discardTransfers() {
+function discardTransfers(rearm = false) {
   controller.abort();
+  activeExportCtrl = null;
+  activeImportCtrl = null;
+  exporting.value = false;
+  importing.value = false;
   clearSelection();
   lastExport.value = null;
+  if (rearm && !disposed) {
+    // 登录态变更但组件未重新挂载时，立即重建控制器并同步会话标记，避免后续迁移操作永久处于中止死锁。
+    login = currentLoginMarker();
+    controller = new AbortController();
+  }
 }
 
-window.addEventListener(loginChangedEvent, discardTransfers);
+const handleLoginChanged = () => discardTransfers(true);
+window.addEventListener(loginChangedEvent, handleLoginChanged);
 onScopeDispose(() => {
-  window.removeEventListener(loginChangedEvent, discardTransfers);
-  discardTransfers();
+  disposed = true;
+  window.removeEventListener(loginChangedEvent, handleLoginChanged);
+  discardTransfers(false);
 });
 
 function displayDetail(text: string) {
@@ -65,23 +78,29 @@ function displayDetail(text: string) {
 }
 
 async function doExport() {
-  if (exporting.value || !active()) return;
+  const opLogin = login;
+  const opCtrl = controller;
+  if (exporting.value || !activeFor(opLogin, opCtrl)) return;
   exporting.value = true;
+  activeExportCtrl = opCtrl;
   try {
     const out = await apiFetch<ExportOut>("/api/accounts/credentials/export", {
       method: "POST",
       body: {},
-      signal: controller.signal,
+      signal: opCtrl.signal,
       timeoutMs: 180000
     });
-    if (!active()) return;
+    if (!activeFor(opLogin, opCtrl)) return;
     triggerBlobDownload(new Blob([out.bundle], { type: "application/json" }), out.file_name, 10000);
     lastExport.value = { ...out, bundle: "" };
     ui.notify("success", `已导出 ${out.accounts} 个账号`, "文件含全部账号令牌，请妥善保管，迁移完成后删除");
   } catch (err) {
-    if (active()) ui.notify("error", "导出账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
+    if (activeFor(opLogin, opCtrl)) ui.notify("error", "导出账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
   } finally {
-    exporting.value = false;
+    if (activeExportCtrl === opCtrl) {
+      activeExportCtrl = null;
+      exporting.value = false;
+    }
   }
 }
 
@@ -89,7 +108,9 @@ function onFile(e: Event) {
   const input = e.target as HTMLInputElement;
   const f = input.files?.[0];
   input.value = "";
-  if (!f || importing.value || !active()) return;
+  const opLogin = login;
+  const opCtrl = controller;
+  if (!f || importing.value || !activeFor(opLogin, opCtrl)) return;
   clearSelection();
   if (f.size > 60 * 1024 * 1024) {
     ui.notify("error", "文件过大", "账号迁移文件不能超过 60 MiB");
@@ -98,14 +119,14 @@ function onFile(e: Event) {
   const reader = new FileReader();
   pendingReader = reader;
   function readFailed() {
-    if (pendingReader !== reader || !active()) return;
+    if (pendingReader !== reader || !activeFor(opLogin, opCtrl)) return;
     pendingReader = null;
     ui.notify("error", "文件读取失败", "请检查文件是否可用，再重新选择。");
   }
   reader.onerror = readFailed;
   reader.onabort = readFailed;
   reader.onload = () => {
-    if (pendingReader !== reader || !active()) return;
+    if (pendingReader !== reader || !activeFor(opLogin, opCtrl)) return;
     pendingReader = null;
     const text = String(reader.result || "");
     try {
@@ -125,16 +146,19 @@ function onFile(e: Event) {
 }
 
 async function doImport() {
-  if (!active() || !importText.value || (importEncrypted.value && !importPass.value) || importing.value) return;
+  const opLogin = login;
+  const opCtrl = controller;
+  if (!activeFor(opLogin, opCtrl) || !importText.value || (importEncrypted.value && !importPass.value) || importing.value) return;
   importing.value = true;
+  activeImportCtrl = opCtrl;
   try {
     const out = await apiFetch<ImportOut>("/api/accounts/credentials/import", {
       method: "POST",
       body: importEncrypted.value ? { bundle: importText.value, passphrase: importPass.value } : { bundle: importText.value },
-      signal: controller.signal,
+      signal: opCtrl.signal,
       timeoutMs: 180000
     });
-    if (!active()) return;
+    if (!activeFor(opLogin, opCtrl)) return;
     importResult.value = out;
     importPass.value = "";
     // 账号摘要变化会由导航统一重查引导进度，避免重复请求。导入只会新建账号，不会修改显卡与部署。
@@ -142,12 +166,15 @@ async function doImport() {
     if (out.created) affected.push("accounts-summary", "ledger-summary", "ledger-summary-30d", "system-preflight");
     if (out.oauth_client === "saved") affected.push("accounts-oauth-config", "system-settings");
     await Promise.all(affected.map(key => qc.invalidateQueries({ queryKey: [key] })));
-    if (!active()) return;
+    if (!activeFor(opLogin, opCtrl)) return;
     ui.notify(out.failed ? "info" : "success", `新建 ${out.created} 个、跳过 ${out.skipped} 个${out.failed ? `、失败 ${out.failed} 个` : ""}`, "详情见下方导入结果");
   } catch (err) {
-    if (active()) ui.notify("error", "导入账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
+    if (activeFor(opLogin, opCtrl)) ui.notify("error", "导入账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
   } finally {
-    importing.value = false;
+    if (activeImportCtrl === opCtrl) {
+      activeImportCtrl = null;
+      importing.value = false;
+    }
   }
 }
 

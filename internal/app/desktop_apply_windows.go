@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"io"
 	"net/http"
 	"os"
@@ -19,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"golang.org/x/sys/windows"
 )
 
@@ -26,10 +27,20 @@ import (
 // 让更新期间被用户顺手双击拉起的桌面实例立刻识别正在升级并迅速退出，避免抢锁或长时间占用程序映像。
 const DesktopUpdatingLockMarker = "updating-0000-0000-0000-000000000000"
 
+// desktopStartingLockMarker 与桌面主入口约定的启动中占位标识一致，表示实例已持锁但尚未写入实际端口与实例编号。
+const desktopStartingLockMarker = "00000000-0000-0000-0000-000000000000"
+
 const (
 	// 替换可执行文件的重试总时长设为 10 秒，覆盖旧版双击唤醒 5 秒轮询窗口与常见杀毒扫描占用期。
 	desktopReplaceAttempts = 50
 	desktopReplaceDelay    = 200 * time.Millisecond
+)
+
+var (
+	// 回滚前抢占 desktop.lock 的等待上限，与更新前 5 秒等待窗口对齐，避免瞬时并发占锁打断可自愈回滚。
+	desktopRollbackLockWait = 5 * time.Second
+	// 等待新版或回滚版桌面就绪的超时上限。
+	desktopReadyWaitTimeout = 45 * time.Second
 )
 
 // acquireDesktopUpdateLock 独占锁定数据目录的 desktop.lock 首字节并写入更新中标识，
@@ -101,11 +112,15 @@ func ApplyDesktopUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(filepath.Dir(filepath.Dir(filepath.Dir(helper))), data) || !strings.EqualFold(filepath.Base(helper), "previous.exe") ||
-		!strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(helper))), "desktop-updates") ||
-		!filepath.IsAbs(target) || !filepath.IsAbs(stage) || !strings.EqualFold(filepath.Dir(target), filepath.Dir(stage)) ||
-		!strings.HasPrefix(filepath.Base(stage), ".colab-fleet-") || !strings.HasSuffix(stage, ".new") || len(want) != 64 {
-		return errors.New("更新文件位置不匹配")
+	helper, data, target, stage, trustedHelper, pathErr := validateDesktopUpdatePaths(helper, data, target, stage, want)
+	if pathErr != nil {
+		// 若已确认当前进程为合法数据目录下的更新助手，记录失败状态并清理位于目标同目录的合法暂存文件，
+		// 避免原面板已关闭后状态卡死在 running 或磁盘残留大体积 .new 文件。
+		if trustedHelper {
+			cleanupTrustedDesktopStage(target, stage)
+			_ = setDesktopProgress(data, tag, "failed", "更新文件位置不匹配，已取消替换。请重新打开桌面版。", 0)
+		}
+		return pathErr
 	}
 	state := func(status, msg string) error { return setDesktopProgress(data, tag, status, msg, 0) }
 	wait, err := windows.WaitForSingleObject(parent, 60000)
@@ -129,8 +144,12 @@ func ApplyDesktopUpdate(args []string) error {
 	if err != nil {
 		old, restartErr := startUpdatedDesktop(target, data, port)
 		if restartErr == nil {
-			restartErr = waitDesktopReady(port, core.Version, old)
-			_ = old.Release()
+			restartErr = waitDesktopReady(data, port, core.Version, old)
+			if restartErr != nil {
+				terminateDesktopProcess(old)
+			} else {
+				_ = old.Release()
+			}
 		}
 		msg := "更新未能替换程序：" + err.Error()
 		if restartErr != nil {
@@ -141,23 +160,24 @@ func ApplyDesktopUpdate(args []string) error {
 	}
 	proc, err := startUpdatedDesktop(target, data, port)
 	if err == nil {
-		err = waitDesktopReady(port, tag, proc)
+		err = waitDesktopReady(data, port, tag, proc)
 	}
 	if err == nil {
 		_ = proc.Release()
 		return state("succeeded", "桌面版已更新并通过就绪检查。")
 	}
-	if proc != nil {
-		_ = proc.Kill()
-		_, _ = proc.Wait()
-	}
+	terminateDesktopProcess(proc)
 	rollbackErr := restorePreviousDesktop(target, helper, data)
 	if rollbackErr == nil {
 		var old *os.Process
 		old, rollbackErr = startUpdatedDesktop(target, data, port)
 		if rollbackErr == nil {
-			rollbackErr = waitDesktopReady(port, core.Version, old)
-			_ = old.Release()
+			rollbackErr = waitDesktopReady(data, port, core.Version, old)
+			if rollbackErr != nil {
+				terminateDesktopProcess(old)
+			} else {
+				_ = old.Release()
+			}
 		}
 	}
 	msg := fmt.Sprintf("新版启动校验失败，旧程序和数据库备份在 %s。", filepath.Dir(helper))
@@ -205,14 +225,244 @@ func startUpdatedDesktop(exe, data string, port int) (*os.Process, error) {
 	return cmd.Process, nil
 }
 
-func waitDesktopReady(port int, version string, proc *os.Process) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+// windowsLongPath 使用系统长路径接口将 8.3 短路径还原为规范长路径。
+func windowsLongPath(p string) string {
+	src, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return p
+	}
+	buf := make([]uint16, max(len(p)+64, 260))
+	for {
+		n, err := windows.GetLongPathName(src, &buf[0], uint32(len(buf)))
+		if err != nil || n == 0 {
+			return p
+		}
+		if int(n) < len(buf) {
+			return windows.UTF16ToString(buf[:n])
+		}
+		buf = make([]uint16, n+1)
+	}
+}
+
+// windowsFinalPath 通过 Windows 内核 GetFinalPathNameByHandle 一次性解析 NTFS 目录联接（Junction）、
+// 符号链接与 8.3 短路径，弥补 Go 标准库 filepath.EvalSymlinks 不展开挂载点/目录联接的缺口。
+func windowsFinalPath(p string) (string, bool) {
+	ptr, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return "", false
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return "", false
+	}
+	defer windows.CloseHandle(h)
+	// Win32 GetFinalPathNameByHandle 标志：FILE_NAME_NORMALIZED(0x0) | VOLUME_NAME_DOS(0x0) 返回规范化 DOS 长路径。
+	const fileNameNormalizedDOS = 0
+	buf := make([]uint16, max(len(p)+64, 260))
+	for {
+		n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), fileNameNormalizedDOS)
+		if err != nil || n == 0 {
+			return "", false
+		}
+		if int(n) < len(buf) {
+			return stripWindowsExtendedPrefix(windows.UTF16ToString(buf[:n])), true
+		}
+		buf = make([]uint16, n+1)
+	}
+}
+
+func stripWindowsExtendedPrefix(p string) string {
+	if rest, ok := strings.CutPrefix(p, `\\?\UNC\`); ok {
+		return `\\` + rest
+	}
+	if strings.HasPrefix(p, `\\?\`) && len(p) >= 6 && p[5] == ':' {
+		return p[4:]
+	}
+	return p
+}
+
+// canonicalizeWindowsPath 解析 Windows 符号链接、目录联接（Junction）与 8.3 短路径，返回统一可比对的绝对长路径。
+func canonicalizeWindowsPath(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", errors.New("路径为空")
+	}
+	abs, err := filepath.Abs(raw)
+	if err != nil {
+		return "", err
+	}
+	clean := filepath.Clean(abs)
+	if finalPath, ok := windowsFinalPath(clean); ok {
+		return filepath.Clean(finalPath), nil
+	}
+	// 目标文件尚未落地或临时不可见时，优先解析已存在的父目录（同样穿透目录联接与短路径），再拼回文件名。
+	if dirFinal, ok := windowsFinalPath(filepath.Dir(clean)); ok {
+		return filepath.Clean(filepath.Join(dirFinal, filepath.Base(clean))), nil
+	}
+	resolved, evalErr := filepath.EvalSymlinks(clean)
+	if evalErr != nil {
+		dirResolved, dirErr := filepath.EvalSymlinks(filepath.Dir(clean))
+		if dirErr == nil {
+			resolved = filepath.Join(dirResolved, filepath.Base(clean))
+		} else {
+			resolved = clean
+		}
+	}
+	resolved = stripWindowsExtendedPrefix(windowsLongPath(filepath.Clean(resolved)))
+	return filepath.Clean(resolved), nil
+}
+
+// validateDesktopUpdatePaths 对更新助手、数据目录、目标程序与暂存文件先做规范化，再执行严格位置归属校验。
+// 返回的 trustedHelper 为 true 表示已确认助手位于合法数据目录的 desktop-updates/<备份目录>/previous.exe。
+func validateDesktopUpdatePaths(helper, data, target, stage, want string) (normHelper, normData, normTarget, normStage string, trustedHelper bool, err error) {
+	normHelper, err = canonicalizeWindowsPath(helper)
+	if err != nil {
+		return helper, data, target, stage, false, errors.New("更新文件位置不匹配")
+	}
+	normData, err = canonicalizeWindowsPath(data)
+	if err != nil {
+		return normHelper, data, target, stage, false, errors.New("更新文件位置不匹配")
+	}
+	trustedHelper = strings.EqualFold(filepath.Base(normHelper), "previous.exe") &&
+		strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(normHelper))), "desktop-updates") &&
+		strings.EqualFold(filepath.Dir(filepath.Dir(filepath.Dir(normHelper))), normData)
+	if !trustedHelper {
+		return normHelper, normData, target, stage, false, errors.New("更新文件位置不匹配")
+	}
+	if !filepath.IsAbs(target) || !filepath.IsAbs(stage) {
+		return normHelper, normData, target, stage, true, errors.New("更新文件位置不匹配")
+	}
+	normTarget, err = canonicalizeWindowsPath(target)
+	if err != nil {
+		return normHelper, normData, target, stage, true, errors.New("更新文件位置不匹配")
+	}
+	normStage, err = canonicalizeWindowsPath(stage)
+	if err != nil {
+		return normHelper, normData, normTarget, stage, true, errors.New("更新文件位置不匹配")
+	}
+	if !strings.EqualFold(filepath.Dir(normTarget), filepath.Dir(normStage)) ||
+		!strings.HasPrefix(filepath.Base(normStage), ".colab-fleet-") ||
+		!strings.HasSuffix(normStage, ".new") || len(want) != 64 {
+		return normHelper, normData, normTarget, normStage, true, errors.New("更新文件位置不匹配")
+	}
+	if _, hexErr := hex.DecodeString(want); hexErr != nil {
+		return normHelper, normData, normTarget, normStage, true, errors.New("更新文件位置不匹配")
+	}
+	return normHelper, normData, normTarget, normStage, true, nil
+}
+
+// cleanupTrustedDesktopStage 仅清理经确认与目标程序同目录且命名符合暂存规则的 .new 文件，绝不删除任意外部路径。
+func cleanupTrustedDesktopStage(target, stage string) {
+	if !filepath.IsAbs(target) || !filepath.IsAbs(stage) {
+		return
+	}
+	normTarget, err1 := canonicalizeWindowsPath(target)
+	normStage, err2 := canonicalizeWindowsPath(stage)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	if strings.EqualFold(filepath.Dir(normTarget), filepath.Dir(normStage)) &&
+		strings.HasPrefix(filepath.Base(normStage), ".colab-fleet-") &&
+		strings.HasSuffix(normStage, ".new") {
+		_ = os.Remove(normStage)
+	}
+}
+
+// terminateDesktopProcess 强制终止超时或校验失败的子进程并回收句柄，杜绝遗留失控幽灵实例。
+func terminateDesktopProcess(proc *os.Process) {
+	if proc == nil {
+		return
+	}
+	_ = proc.Kill()
+	_, _ = proc.Wait()
+}
+
+// readDesktopPortFile 读取数据目录中最新记录的本机端口，供动态端口回退时跟踪新版实际监听地址。
+func readDesktopPortFile(data string) (int, bool) {
+	if data == "" {
+		return 0, false
+	}
+	raw, err := os.ReadFile(filepath.Join(data, "desktop.port"))
+	if err != nil {
+		return 0, false
+	}
+	text := strings.TrimSpace(string(raw))
+	port, err := strconv.Atoi(text)
+	if err != nil || port < 1 || port > 65535 || text != strconv.Itoa(port) {
+		return 0, false
+	}
+	return port, true
+}
+
+// probeDesktopLockInstance 无创探测数据目录的 desktop.lock 是否已被启动后的桌面实例独占持有，
+// 并返回偏移 1 记录的公开实例编号、是否为旧版无编号锁、或是否仍处于启动/更新过渡态。
+func probeDesktopLockInstance(data string) (locked bool, instanceID string, legacy bool, transitioning bool) {
+	lock, err := os.Open(filepath.Join(data, "desktop.lock"))
+	if err != nil {
+		return false, "", false, false
+	}
+	defer lock.Close()
+	err = windows.LockFileEx(
+		windows.Handle(lock.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, new(windows.Overlapped),
+	)
+	if err == nil {
+		// 能够立即拿到共享锁说明当前没有桌面实例独占持锁。
+		_ = windows.UnlockFileEx(windows.Handle(lock.Fd()), 0, 1, 0, new(windows.Overlapped))
+		return false, "", false, false
+	}
+	if !errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return false, "", false, false
+	}
+	var stored [len(desktopStartingLockMarker)]byte
+	n, readErr := lock.ReadAt(stored[:], 1)
+	if n == 0 && errors.Is(readErr, io.EOF) {
+		// 旧版未在锁文件偏移 1 写入实例编号，按兼容路径继续核验端口与启动时间。
+		return true, "", true, false
+	}
+	if readErr != nil || n != len(stored) {
+		return true, "", false, true
+	}
+	marker := string(stored[:])
+	if marker == desktopStartingLockMarker || marker == DesktopUpdatingLockMarker {
+		return true, "", false, true
+	}
+	if uuid.Validate(marker) != nil {
+		return true, "", false, true
+	}
+	return true, marker, false, false
+}
+
+func waitDesktopReady(data string, port int, version string, proc *os.Process) error {
+	return waitDesktopReadyWithTimeout(data, port, version, proc, desktopReadyWaitTimeout)
+}
+
+func waitDesktopReadyWithTimeout(data string, preferredPort int, version string, proc *os.Process, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = desktopReadyWaitTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	base := "http://127.0.0.1:" + strconv.Itoa(port) + "/api/"
-	client := &http.Client{Timeout: 1500 * time.Millisecond, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	waitStart := time.Now()
+	procCreated := processStart(proc.Pid)
+	if procCreated == 0 {
+		return errors.New("新启动的桌面进程已退出")
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	defer client.CloseIdleConnections()
-	get := func(path string, dest any) bool {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	get := func(base, path string, dest any) bool {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+		if err != nil {
+			return false
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			return false
@@ -220,23 +470,82 @@ func waitDesktopReady(port int, version string, proc *os.Process) error {
 		defer resp.Body.Close()
 		return resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(dest) == nil
 	}
+	sleep := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(250 * time.Millisecond):
+			return true
+		}
+	}
 	for ctx.Err() == nil {
-		if processStart(proc.Pid) == 0 {
+		if cur := processStart(proc.Pid); cur == 0 || cur != procCreated {
 			return errors.New("新启动的桌面进程已退出")
 		}
-		var h struct{ Version, Status string }
-		var r struct{ Ready bool }
-		if get("health", &h) && h.Status == "ok" && (h.Version == version ||
-			(canonicalPanelVersion(version) != "" && canonicalPanelVersion(h.Version) == canonicalPanelVersion(version))) && get("ready", &r) && r.Ready {
-			return nil
+		probePort := preferredPort
+		wantInstanceID := ""
+		legacyLock := false
+		if data != "" {
+			locked, instID, legacy, transitioning := probeDesktopLockInstance(data)
+			if !locked || transitioning {
+				if !sleep() {
+					break
+				}
+				continue
+			}
+			wantInstanceID, legacyLock = instID, legacy
+			// 动态重读 desktop.port：新版若因端口占用或系统保留段回退随机空闲端口，可立刻跟踪新端口完成就绪校验。
+			if dynamicPort, ok := readDesktopPortFile(data); ok {
+				probePort = dynamicPort
+			}
 		}
-		time.Sleep(250 * time.Millisecond)
+		if probePort >= 1 && probePort <= 65535 {
+			base := "http://127.0.0.1:" + strconv.Itoa(probePort) + "/api/"
+			var h struct {
+				Version    string    `json:"version"`
+				Status     string    `json:"status"`
+				InstanceID string    `json:"instance_id"`
+				CheckedAt  time.Time `json:"checked_at"`
+				UptimeSec  int64     `json:"uptime_sec"`
+			}
+			var r struct {
+				Ready bool `json:"ready"`
+			}
+			versionOK := func(got string) bool {
+				return got == version || (canonicalPanelVersion(version) != "" && canonicalPanelVersion(got) == canonicalPanelVersion(version))
+			}
+			identityOK := func() bool {
+				if wantInstanceID != "" {
+					return h.InstanceID == wantInstanceID
+				}
+				if legacyLock {
+					// 旧版无实例编号时，结合 desktop.port 修改时间或进程启动窗口核对，防止误认占用旧端口的无关老进程。
+					if !h.CheckedAt.IsZero() && h.UptimeSec >= 0 && h.UptimeSec <= h.CheckedAt.Unix() {
+						booted := time.Unix(h.CheckedAt.Unix()-h.UptimeSec, 0)
+						if info, statErr := os.Stat(filepath.Join(data, "desktop.port")); statErr == nil {
+							if booted.Sub(info.ModTime()).Abs() > 10*time.Second {
+								return false
+							}
+						} else if booted.Before(waitStart.Add(-10 * time.Second)) {
+							return false
+						}
+					}
+				}
+				return true
+			}
+			if get(base, "health", &h) && h.Status == "ok" && versionOK(h.Version) && identityOK() && get(base, "ready", &r) && r.Ready {
+				return nil
+			}
+		}
+		if !sleep() {
+			break
+		}
 	}
 	return errors.New("桌面版启动超时")
 }
 
 func restorePreviousDesktop(target, helper, data string) error {
-	releaseLock, err := acquireDesktopUpdateLock(data, 300*time.Millisecond)
+	releaseLock, err := acquireDesktopUpdateLock(data, desktopRollbackLockWait)
 	if err != nil {
 		return err
 	}

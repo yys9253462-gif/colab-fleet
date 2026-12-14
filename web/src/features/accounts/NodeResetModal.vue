@@ -3,15 +3,16 @@
 import { computed, ref, watch } from "vue";
 import { Cpu, FolderMinus, Layers, MemoryStick, RotateCcw, TriangleAlert } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { maskAccountAlias, maskPrivacyText } from "@/shared/utils/format";
 import "./poolDialog.css";
 import { isDiscoveredCloud } from "./remoteNode";
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
 type NodeResetResponse = components["schemas"]["NodeResetResponse"];
+type NodeResetRequest = components["schemas"]["NodeResetRequest"];
 
 const props = defineProps<{
   open: boolean;
@@ -27,32 +28,69 @@ const emit = defineEmits<{
 
 const ui = useUiStore();
 const clearCache = ref(false);
+const trainingConflict = ref(false);
+const trainingConflictDetail = ref("");
+const forceResetConfirmed = ref(false);
 const busy = ref(false);
 const isSSH = computed(() => props.node?.source_type === "ssh");
 
+function resetLocalState(): void {
+  clearCache.value = false;
+  trainingConflict.value = false;
+  trainingConflictDetail.value = "";
+  forceResetConfirmed.value = false;
+}
+
 watch(
-  () => props.open,
-  (v) => {
-    if (v) clearCache.value = false;
+  () => [props.open, props.node?.id] as const,
+  ([v]) => {
+    if (v) resetLocalState();
   }
 );
 
+function isTrainingConflictError(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 409) return false;
+  const text = err.detail || err.message || "";
+  return text.includes("模型训练任务") || text.includes("正在执行") || text.includes("force=true");
+}
+
 async function confirmReset(): Promise<void> {
   if (!props.node || busy.value) return;
+  if (trainingConflict.value && !forceResetConfirmed.value) return;
   busy.value = true;
   try {
+    const body: NodeResetRequest = {
+      clear_cache: clearCache.value,
+      ...(trainingConflict.value && forceResetConfirmed.value ? { force: true } : {})
+    };
     const res = await apiFetch<NodeResetResponse>(`/api/recipes/nodes/${encodeURIComponent(props.node.id)}/reset`, {
       method: "POST",
-      body: { clear_cache: clearCache.value },
+      body,
       timeoutMs: 3 * 60_000
     });
     const vram =
       res.vram_used_gb != null && res.vram_total_gb != null ? `显存 ${res.vram_used_gb} / ${res.vram_total_gb} GB` : "";
-    ui.notify("success", res.message || "显卡已重置", vram);
+    const msg = maskPrivacyText(res.message || "显卡已重置", ui.privacyMask, [
+      { value: props.node.name, kind: "alias" }
+    ]);
+    ui.notify("success", msg || "显卡已重置", vram);
     emit("done", res);
     emit("update:open", false);
   } catch (err) {
-    ui.notify("error", "重置显卡失败", err instanceof Error ? err.message : "");
+    if (!trainingConflict.value && isTrainingConflictError(err)) {
+      trainingConflict.value = true;
+      forceResetConfirmed.value = false;
+      trainingConflictDetail.value = maskPrivacyText(
+        err instanceof ApiError ? err.detail : err instanceof Error ? err.message : "",
+        ui.privacyMask,
+        [{ value: props.node.name, kind: "alias" }]
+      );
+      return;
+    }
+    const detail = maskPrivacyText(err instanceof Error ? err.message : "", ui.privacyMask, [
+      { value: props.node.name, kind: "alias" }
+    ]);
+    ui.notify("error", "重置显卡失败", detail);
   } finally {
     busy.value = false;
   }
@@ -118,13 +156,47 @@ async function confirmReset(): Promise<void> {
           <span class="mt-0.5 block text-nexus-muted">默认保留缓存。删除可释放磁盘空间，下次部署需要重新下载权重。</span>
         </span>
       </label>
+
+      <section
+        v-if="trainingConflict"
+        role="alert"
+        aria-live="assertive"
+        class="space-y-3 rounded-xl border border-rose-500/45 bg-rose-500/10 p-3.5 text-rose-800 dark:text-rose-200"
+      >
+        <div class="flex items-start gap-2">
+          <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" aria-hidden="true" />
+          <div class="min-w-0 space-y-1">
+            <h4 class="font-semibold">检测到进行中的模型训练任务，已拦截常规重置</h4>
+            <p class="text-xs leading-relaxed opacity-90">
+              {{ trainingConflictDetail || "该显卡当前正在执行模型训练任务。建议先前往训练页面停止任务，避免丢失未保存权重。" }}
+            </p>
+          </div>
+        </div>
+        <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-rose-500/35 bg-nexus-surface/80 p-2.5 text-xs text-nexus-text">
+          <input
+            v-model="forceResetConfirmed"
+            type="checkbox"
+            class="mt-0.5 h-4 w-4 shrink-0 rounded accent-rose-600"
+            :disabled="busy"
+          />
+          <span>
+            <strong class="font-semibold text-rose-700 dark:text-rose-300">强制终止训练并重置显卡</strong>
+            <span class="mt-0.5 block text-nexus-muted">我已确认该节点正在训练，接受中断训练任务且未保存进度可能丢失的风险。</span>
+          </span>
+        </label>
+      </section>
     </div>
     <template #footer>
       <div class="pool-dialog-actions">
         <button type="button" class="nexus-btn-secondary" :disabled="busy" @click="emit('update:open', false)">取消</button>
-        <button type="button" class="nexus-btn-danger" :disabled="busy || !node" @click="confirmReset">
+        <button
+          type="button"
+          class="nexus-btn-danger"
+          :disabled="busy || !node || (trainingConflict && !forceResetConfirmed)"
+          @click="confirmReset"
+        >
           <RotateCcw class="h-3.5 w-3.5" :class="{ 'motion-safe:animate-spin': busy }" aria-hidden="true" />
-          {{ busy ? "正在重置…" : "确认重置" }}
+          {{ busy ? "正在重置…" : trainingConflict ? "强制终止训练并重置" : "确认重置" }}
         </button>
       </div>
     </template>

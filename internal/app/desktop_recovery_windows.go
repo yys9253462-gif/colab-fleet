@@ -144,7 +144,7 @@ func (p *desktopDatabaseRestorePlan) rollbackMoved(cause error) error {
 // 程序未能替换，先撤出刚放入的快照，再按本次实际隔离的清单恢复原现场。
 // 若原主库不存在，也须撤出快照，保留原有孤立日志。备份快照始终留在原位。
 func (p *desktopDatabaseRestorePlan) undoApplied(cause error) error {
-	if !p.needed {
+	if p == nil || !p.needed {
 		return cause
 	}
 	stage := filepath.Join(p.dir, "restore.db")

@@ -35,9 +35,13 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer r.MultipartForm.RemoveAll()
-	modelName := strings.TrimSpace(r.PostFormValue("model"))
-	if modelName == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "缺少必填表单字段 model", "invalid_request_error", "missing_model")
+	rawModelName := r.PostFormValue("model")
+	modelName, modelErrCode, modelErrMsg := validateRequestModelName(rawModelName)
+	if modelErrMsg != "" {
+		if modelErrCode == "missing_model" {
+			modelErrMsg = "缺少必填表单字段 model"
+		}
+		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", modelErrCode)
 		return
 	}
 	file, header, fErr := r.FormFile("file")
@@ -83,9 +87,10 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		}
 		s.LogRequest(r.Context(), GatewayRequestLog{
 			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-			RoutingStrategy: strategy, StatusCode: http.StatusOK,
+			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 			LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 		})
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
 		writeSimulatedTranscription(w, format)
@@ -105,10 +110,11 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			s.RecordNodeSuccess(target.NodeID)
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: http.StatusOK,
+				RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(),
 			})
 			copyPassthroughHeaders(w.Header(), respHdr)
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			if respCT == "" {
 				respCT = "application/json; charset=utf-8"
 			}
@@ -120,7 +126,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
+			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			return
 		}
@@ -129,7 +135,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode,
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeUpstreamStatusError(w, upErr)
@@ -144,7 +150,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway,
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")

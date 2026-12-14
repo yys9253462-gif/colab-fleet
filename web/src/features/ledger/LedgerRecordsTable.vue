@@ -37,8 +37,10 @@ const props = withDefaults(
     accountFilter?: string;
     /** 外部双向联动钻取的显卡档位 */
     gpuFilter?: LedgerGpuFilter;
+    /** 口径就绪门控：等待全局运行模式解析前暂缓发起流水查询 */
+    enabled?: boolean;
   }>(),
-  { accountFilter: "", gpuFilter: "" }
+  { accountFilter: "", gpuFilter: "", enabled: true }
 );
 
 const emit = defineEmits<{
@@ -112,9 +114,11 @@ const queryUrl = computed(() => {
 
 const recordsQuery = useQuery({
   queryKey: computed(() => ["ledger-records", queryUrl.value]),
+  enabled: computed(() => props.enabled),
   queryFn: () => apiFetch<RecordsListRes>(queryUrl.value),
   placeholderData: keepPreviousData
 });
+const recordsPending = computed(() => !props.enabled || recordsQuery.isLoading.value);
 
 const items = computed(() => (recordsQuery.data.value?.items ?? []).map(row => ({ ...row, amount: resolveAmountDisplay(row) })));
 const total = computed(() => recordsQuery.data.value?.total ?? 0);
@@ -175,7 +179,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
 </script>
 
 <template>
-  <section ref="sectionRef" class="ledger-table nexus-card usage-table" :aria-busy="recordsQuery.isFetching.value">
+  <section ref="sectionRef" class="ledger-table nexus-card usage-table" :aria-busy="recordsPending || recordsQuery.isFetching.value">
     <!-- 顶部筛选条 -->
     <div class="table-tools" role="group" aria-label="账单流水筛选">
       <div class="table-filters">
@@ -232,11 +236,11 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
       :retrying="recordsQuery.isFetching.value"
       @retry="recordsQuery.refetch()"
     />
-    <div v-else-if="recordsQuery.isLoading.value && !items.length" role="status" class="loading-rows" aria-label="正在读取账单流水">
+    <div v-else-if="recordsPending && !items.length" role="status" class="loading-rows" aria-label="正在读取账单流水">
       <div v-for="n in 3" :key="n" class="nexus-skeleton h-11 w-full" />
     </div>
     <EmptyState
-      v-else-if="!recordsQuery.isLoading.value && items.length === 0"
+      v-else-if="!recordsPending && items.length === 0"
       :title="hasActiveFilter ? '当前筛选条件下暂无账单流水' : '所选窗口内暂无算力消耗流水'"
       :description="
         hasActiveFilter

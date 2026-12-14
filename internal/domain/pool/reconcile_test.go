@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 )
 
 type reconcileOperator struct {
@@ -23,7 +22,7 @@ func TestReconcileOneCloudNode(t *testing.T) {
 	for _, state := range []string{"running", "orphan", "stopped", "error"} {
 		t.Run(state, func(t *testing.T) {
 			env := stopReceiptFixture(t)
-			if _, err := env.store.SQL.Exec("UPDATE pool_nodes SET status=?,cli_session_name='',created_at=? WHERE id='target'", state, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			if _, err := env.store.SQL.Exec("UPDATE pool_nodes SET status=?,cli_session_name='' WHERE id='target'", state); err != nil {
 				t.Fatal(err)
 			}
 			op := &reconcileOperator{}
@@ -47,16 +46,35 @@ func TestReconcileOneCloudNode(t *testing.T) {
 				Message         string
 			}
 			if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &result) != nil || !result.Removed || result.Online || result.Message == "" {
-				t.Fatalf("清理未成功：%d", r.Code)
+				t.Fatalf("核对未成功：%d %s", r.Code, r.Body.String())
 			}
 			got := readStopState(t, env, "target", "a")
-			if got.nodes != 0 || got.onlineModels != 0 || got.enabled != 0 || got.ledger != 0 || got.burn != 0 || got.balance != 100 || got.remaining != 100 {
-				t.Fatalf("已消失卡残留或产生额外结算：%+v", got)
+			// P-10：实机模式核对确认云卡已消失后，转入 72 小时停机护账留痕（不直接物理删行）；
+			// 非 stopped 态同步补做停机结算，待复核 stopped 态仅升级 verified_stopped=1 不重复结算。
+			wantLedger := 1
+			wantBalance := 95.0
+			if state == "stopped" {
+				wantLedger = 0
+				wantBalance = 100.0
 			}
-			requireClearCount(t, env, 1, "SELECT count(*) FROM audit_logs WHERE resource='target' AND action='pool.node_deleted'")
+			if got.nodes != 1 || got.running != 0 || got.keepalive != 0 || got.verified != 1 || got.onlineModels != 0 || got.enabled != 0 || got.ledger != wantLedger || got.burn != 0 || got.balance != wantBalance || got.remaining != wantBalance {
+				t.Fatalf("核对转入 72h 护账留痕或结算异常：%+v (wantLedger=%d wantBal=%.1f)", got, wantLedger, wantBalance)
+			}
+			var stoppedAt string
+			if err := env.store.Reader().QueryRow("SELECT stopped_at FROM pool_nodes WHERE id='target'").Scan(&stoppedAt); err != nil || stoppedAt == "" {
+				t.Fatalf("核对转停机必须写入不可变 stopped_at，实际=%q err=%v", stoppedAt, err)
+			}
+			requireClearCount(t, env, 1, "SELECT count(*) FROM audit_logs WHERE resource='target' AND action='pool.node_reconciled'")
 			if readStopState(t, env, "other", "b") != before {
 				t.Fatal("影响了其他卡")
 			}
+			// 对已确认停机的 72h 留痕卡再次调用核对：不访问云端，直接物理清理；第三次返回 404。
+			second := env.doJSON(t, http.MethodPost, path, nil, true)
+			if second.Code != 200 || called != 1 || op.releaseCalls != 0 || op.keepAliveCalls != 0 {
+				t.Fatalf("二次清理已确认停机留痕应不访云端并成功，实际 HTTP %d called=%d", second.Code, called)
+			}
+			requireClearCount(t, env, 0, "SELECT count(*) FROM pool_nodes WHERE id='target'")
+			requireClearCount(t, env, 1, "SELECT count(*) FROM audit_logs WHERE resource='target' AND action='pool.node_deleted'")
 			if again := env.doJSON(t, http.MethodPost, path, nil, true); again.Code != 404 || called != 1 || op.releaseCalls != 0 || op.keepAliveCalls != 0 {
 				t.Fatalf("清理应仅核对一次，不能下发停卡或心跳，重复清理响应 %d", again.Code)
 			}

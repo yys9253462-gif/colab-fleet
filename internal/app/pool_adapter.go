@@ -143,7 +143,10 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 		return pool.KeepAliveResult{Alive: false, ErrorMessage: err.Error()}, err
 	}
 	if item != nil {
-		opts, expAt := b.buildKeepAliveTunnelOpts(ctx, req.NodeID, req.AccountID, cli.UsesPublicAPI(), item)
+		opts, expAt, optsErr := b.buildKeepAliveTunnelOpts(ctx, req.NodeID, req.AccountID, cli.UsesPublicAPI(), item)
+		if optsErr != nil {
+			return pool.KeepAliveResult{Alive: false, ErrorMessage: optsErr.Error()}, optsErr
+		}
 		tel := b.probeColabTelemetryQuick(ctx, opts)
 		return pool.KeepAliveResult{
 			Alive:               true,
@@ -184,22 +187,28 @@ func confirmedAssignment(ctx context.Context, cli *colab.Client, token, endpoint
 	return nil, colab.ConfirmLegacyInventory(ctx, token, info, first, cli.ListAssignments)
 }
 
-func (b *colabRuntimeBridge) buildKeepAliveTunnelOpts(ctx context.Context, nodeID, accountID string, publicV1Beta bool, item *colab.ListedAssignment) (colab.TunnelConnectOptions, string) {
-	expAt := ""
-	if item.RuntimeProxyInfo.TokenExpiresInSeconds > 0 {
-		expAt = time.Now().UTC().Add(time.Duration(item.RuntimeProxyInfo.TokenExpiresInSeconds) * time.Second).Format("2006-01-02T15:04:05Z")
+func (b *colabRuntimeBridge) buildKeepAliveTunnelOpts(ctx context.Context, nodeID, accountID string, publicV1Beta bool, item *colab.ListedAssignment) (colab.TunnelConnectOptions, string, error) {
+	outboundProxy, err := b.resolveDefaultProxyForAccount(ctx, accountID)
+	if err != nil {
+		return colab.TunnelConnectOptions{}, "", err
 	}
-	expires, _ := parseRFC3339Flexible(expAt)
+	expAt := ""
+	var expires time.Time
+	if strings.TrimSpace(item.RuntimeProxyInfo.Token) != "" {
+		// 统一经 RuntimeProxyInfo.ExpiresAt 兜底零秒数令牌（默认 3600s），避免写空库字段破坏 6 分钟提前刷新。
+		expires = item.RuntimeProxyInfo.ExpiresAt(time.Now().UTC())
+		expAt = expires.Format("2006-01-02T15:04:05Z")
+	}
 	return colab.TunnelConnectOptions{
 		NodeID:              nodeID,
 		ProxyURL:            item.RuntimeProxyInfo.URL,
 		ProxyToken:          item.RuntimeProxyInfo.Token,
 		SSHUser:             "root",
-		OutboundProxyURL:    b.resolveDefaultProxyForAccount(ctx, accountID),
+		OutboundProxyURL:    outboundProxy,
 		PublicV1Beta:        publicV1Beta,
 		RuntimeID:           item.Endpoint,
 		ProxyTokenExpiresAt: expires,
-	}, expAt
+	}, expAt, nil
 }
 
 func (b *colabRuntimeBridge) probeColabTelemetryQuick(ctx context.Context, opts colab.TunnelConnectOptions) *pool.TelemetrySnapshot {

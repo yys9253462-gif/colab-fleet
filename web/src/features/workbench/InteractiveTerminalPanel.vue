@@ -109,6 +109,7 @@ const reconnectBanner = ref<{ code: number; attempt: number; countdownSec: numbe
 const RECONNECT_DELAYS_SEC = [2, 4, 8] as const;
 
 let ws: WebSocket | null = null;
+let ticketAbortCtrl: AbortController | null = null;
 let heartbeatTimer: number | null = null;
 let cmdTimer: number | null = null;
 let reconnectTimer: number | null = null;
@@ -162,12 +163,17 @@ function openReverseSearch(): void {
 }
 
 function pickHistoryCommand(cmd: string, autoSend = false): void {
-  commandInput.value = cmd;
   searchOpen.value = false;
   if (autoSend && connState.value === "connected") {
-    // 历史反搜直发沿用当前所选终端语言（Python 模式绝不强转 Bash）
-    sendCommand(cmd, { forceBash: false });
+    if (runningCmd.value) return;
+    // 历史反搜直发沿用当前所选终端语言（Python 模式绝不强转 Bash），成功发送后清空输入框与游标防止回车二次误发
+    if (sendCommand(cmd, { forceBash: false })) {
+      historyCursor.value = -1;
+      commandInput.value = "";
+    }
+    void nextTick(() => inputRef.value?.focus());
   } else {
+    commandInput.value = cmd;
     void nextTick(() => inputRef.value?.focus());
   }
 }
@@ -324,6 +330,10 @@ function scheduleAutoReconnect(closeCode: number) {
 
 function disconnect(silent = false, isUserAction = true) {
   connectSeq += 1;
+  if (ticketAbortCtrl) {
+    ticketAbortCtrl.abort();
+    ticketAbortCtrl = null;
+  }
   if (isUserAction) {
     manualDisconnect = true;
     cancelAutoReconnect();
@@ -388,11 +398,15 @@ async function connectTerminal(isAutoRetry = false) {
     true
   );
 
+  const myTicketCtrl = new AbortController();
+  ticketAbortCtrl = myTicketCtrl;
   try {
     const ticketRes = await apiFetch<StreamTicketRes>("/api/auth/stream-ticket", {
       method: "POST",
-      body: { purpose: "workbench_ws" }
+      body: { purpose: "workbench_ws" },
+      signal: myTicketCtrl.signal
     });
+    if (ticketAbortCtrl === myTicketCtrl) ticketAbortCtrl = null;
     if (isUnmounted || mySeq !== connectSeq || targetNodeId !== props.nodeId) return;
     const url = buildWsUrl(targetNodeId, ticketRes.ticket);
     const socket = new WebSocket(url);
@@ -500,7 +514,8 @@ async function connectTerminal(isAutoRetry = false) {
       }
     };
   } catch (err) {
-    if (isUnmounted || mySeq !== connectSeq) return;
+    if (ticketAbortCtrl === myTicketCtrl) ticketAbortCtrl = null;
+    if (isUnmounted || mySeq !== connectSeq || myTicketCtrl.signal.aborted) return;
     connState.value = "error";
     const msg = err instanceof Error ? err.message : "申请终端票据失败";
     appendLine("error", `接入失败：${msg}`);
@@ -525,12 +540,12 @@ function cancelCommand() {
   if (runningCmd.value && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel" }));
 }
 
-function sendCommand(rawCmd?: string, options?: { forceBash?: boolean }) {
+function sendCommand(rawCmd?: string, options?: { forceBash?: boolean }): boolean {
   const cmd = (rawCmd ?? commandInput.value).trim();
-  if (!cmd || runningCmd.value) return;
+  if (!cmd || runningCmd.value) return false;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     ui.notify("info", "终端尚未连接", "请先点击「连接终端」建立会话");
-    return;
+    return false;
   }
   const selectedLanguage = commandLanguage(language.value, Boolean(options?.forceBash));
   appendLine("input", `[${selectedLanguage}] $ ${cmd}`, undefined, true);
@@ -542,11 +557,15 @@ function sendCommand(rawCmd?: string, options?: { forceBash?: boolean }) {
       language: selectedLanguage
     })
   );
-  recordHistory(cmd);
+  // Python 模式下点击快捷排障（强制 Bash）不写入交互历史，避免后续按上键或反搜直发把 Shell 命令误送给 Python 解释器
+  if (!(options?.forceBash && language.value !== "bash")) {
+    recordHistory(cmd);
+  }
   if (rawCmd === undefined) {
     historyCursor.value = -1;
     commandInput.value = "";
   }
+  return true;
 }
 
 function handleInputKeydown(ev: KeyboardEvent) {
@@ -789,7 +808,9 @@ const statusMeta = computed(() => {
           <button
             v-if="connState === 'connected'"
             type="button"
-            class="shrink-0 rounded bg-emerald-600/80 px-2 py-0.5 text-[10px] font-sans font-medium text-white hover:bg-emerald-500"
+            :disabled="runningCmd"
+            :title="runningCmd ? '当前命令正在执行，请等待完成或先取消执行' : '立即按当前终端语言发送该历史命令'"
+            class="shrink-0 rounded bg-emerald-600/80 px-2 py-0.5 text-[10px] font-sans font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
             @click="pickHistoryCommand(cmd, true)"
           >
             直发

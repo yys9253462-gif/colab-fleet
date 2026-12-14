@@ -222,6 +222,43 @@ Assert-Equal (Test-NexusForeignListener 8765) $false
             ($reason -and $reason -notmatch 'Windows 尚未在端口')) { $failures += $scenario }
     }
     if ($failures.Count) { throw "Windows 转发身份复核结果不符：$($failures -join '、')" }
+
+    # 验证客体探活命令遇超时立即中止（不再空 catch 连续重试 15 次挂死 7.5 分钟，16-WQA-08）。
+    $timeoutCalls = 0
+    function Read-NexusWSLCommand([string]$arguments, [switch]$GuestOutput) {
+        if ($arguments -eq '--help') { return [pscustomobject]@{ExitCode=0; Text='--distribution-id'} }
+        $script:timeoutProbeCalls++
+        throw '等待 Windows 报告 WSL 状态超时，请稍后重新打开云卡安装入口。'
+    }
+    function Read-NexusLoopbackJson([string]$url) {
+        if ($url.EndsWith('/ready')) { return [pscustomobject]@{ready=$true} }
+        return Sample-Panel $false
+    }
+    $script:timeoutProbeCalls = 0
+    $timeoutErr = ''
+    try { Confirm-NexusGuest 18765 } catch { $timeoutErr = $_.Exception.Message }
+    if ($script:timeoutProbeCalls -ne 1 -or $timeoutErr -notmatch '超时') {
+        throw "WSL 客体探活超时未立即收敛中止：calls=$($script:timeoutProbeCalls) err=$timeoutErr"
+    }
+
+    # 验证 Confirm-NexusGuest 整体截止时间生效，不会无限拖延。
+    $savedConfirmSec = $script:NexusConfirmTimeoutSec
+    $script:NexusConfirmTimeoutSec = 0.05
+    try {
+        $script:deadlineLoopCalls = 0
+        function Read-NexusLoopbackJson([string]$url) {
+            $script:deadlineLoopCalls++
+            [Threading.Thread]::Sleep(35)
+            throw '模拟端口尚未连通'
+        }
+        $deadlineErr = ''
+        try { Confirm-NexusGuest 18765 } catch { $deadlineErr = $_.Exception.Message }
+        if (-not $deadlineErr -or $script:deadlineLoopCalls -ge 10) {
+            throw "Confirm-NexusGuest 总超时上限未生效：calls=$($script:deadlineLoopCalls) err=$deadlineErr"
+        }
+    } finally {
+        $script:NexusConfirmTimeoutSec = $savedConfirmSec
+    }
 }
 
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,8765)
@@ -244,6 +281,14 @@ using System.Security.Cryptography;
 public class WslFixture {
     public static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "--help") { Console.WriteLine("--distribution-id"); return 0; }
+        if (Environment.GetEnvironmentVariable("NEXUS_WSL_TEST_HANG") == "1") {
+            using (var sr = Console.OpenStandardInput()) {
+                byte[] buf = new byte[4096];
+                while (sr.Read(buf, 0, buf.Length) > 0) {}
+            }
+            System.Threading.Thread.Sleep(20000);
+            return 0;
+        }
         if (args.Length != 11 || args[0] != "--distribution-id" || args[1] != "{62eba968-439b-42e5-9d53-9b01d7633276}" ||
             String.Join(" ", args, 2, 9) != "--user root --cd / --exec /bin/bash -s -- 18765") return 2;
         using (SHA256 sha = SHA256.Create()) {
@@ -328,9 +373,26 @@ public class WslFixture {
     try { Install-NexusGuest 18765; throw '子进程错误未传递' } catch {
         if ($_.Exception.Message -notmatch '退出码 4') { throw }
     }
+    $env:NEXUS_WSL_TEST_FAIL = $null
+    # 验证客体脚本长期无输出时触发空闲超时保护并中止子进程（16-WQA-08）。
+    $savedIdleSec = $script:NexusGuestIdleTimeoutSec
+    $script:NexusGuestIdleTimeoutSec = 1
+    $env:NEXUS_WSL_TEST_HANG = '1'
+    try {
+        $hangWatch = [Diagnostics.Stopwatch]::StartNew()
+        $hangErr = ''
+        try { $null = Install-NexusGuest 18765 } catch { $hangErr = $_.Exception.Message }
+        if ($hangErr -notmatch '超时' -or $hangWatch.Elapsed.TotalSeconds -gt 8) {
+            throw "客体安装挂死未触发空闲超时保护：elapsed=$($hangWatch.Elapsed.TotalSeconds) err=$hangErr"
+        }
+    } finally {
+        $env:NEXUS_WSL_TEST_HANG = $null
+        $script:NexusGuestIdleTimeoutSec = $savedIdleSec
+    }
 } finally {
     $env:NEXUS_WSL_TEST_SHA = $null
     $env:NEXUS_WSL_TEST_FAIL = $null
+    $env:NEXUS_WSL_TEST_HANG = $null
     [IO.File]::Delete($fake)
     [IO.Directory]::Delete($fixtureDir)
 }

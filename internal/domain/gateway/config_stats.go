@@ -35,7 +35,7 @@ func (s *Service) GetConfig(ctx context.Context) (GatewayConfig, error) {
 		VideoMinTimeoutSeconds:        MinVideoTimeoutSeconds,
 		UpdatedAt:                     core.UTCNowISO(),
 	}
-	err := s.store.SQL.QueryRowContext(
+	err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT routing_strategy, circuit_breaker_threshold, circuit_breaker_cooldown_seconds,
 		        max_retries, timeout_seconds, updated_at
@@ -153,9 +153,8 @@ func (s *Service) UpdateConfig(ctx context.Context, patch GatewayConfigPatchInpu
 }
 
 // LogRequest 记录单次统一网关调用计量与状态日志。
+// 启用异步批写队列时，入队阶段纯内存零数据库查询（缺失 Mode 留待后台刷盘协程经只读连接统一补齐），彻底杜绝主写锁争用。
 func (s *Service) LogRequest(ctx context.Context, entry GatewayRequestLog) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
 	if s.store == nil || s.store.SQL == nil {
 		return
 	}
@@ -165,19 +164,24 @@ func (s *Service) LogRequest(ctx context.Context, entry GatewayRequestLog) {
 	if entry.CreatedAt == "" {
 		entry.CreatedAt = core.UTCNowISO()
 	}
-	if entry.Mode == "" {
-		entry.Mode = string(s.RuntimeMode(ctx))
-	}
-	entry.Protocol = strings.ToLower(strings.TrimSpace(entry.Protocol))
-	if entry.StatusCode != 200 || entry.Mode != string(core.ModeLive) {
+	entry = sanitizeRequestLogEntry(entry)
+	if entry.StatusCode != 200 || (entry.Mode != "" && entry.Mode != string(core.ModeLive)) {
 		entry.timings = nativeTimings{}
 	}
 	if s.logWriter != nil {
 		s.logWriter.enqueue(entry)
 		return
 	}
-	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, insertRequestLogSQL, entry.insertArgs()...)
+	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if entry.Mode == "" {
+		entry.Mode = string(s.RuntimeMode(logCtx))
+	}
+	if entry.StatusCode != 200 || entry.Mode != string(core.ModeLive) {
+		entry.timings = nativeTimings{}
+	}
+	_ = db.RunWithRetry(logCtx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(logCtx, insertRequestLogSQL, entry.insertArgs()...)
 		return err
 	})
 }
@@ -200,7 +204,7 @@ func (s *Service) GetUsageStats(ctx context.Context, windowHours int) (GatewayUs
 		OpenCircuitNodeIDs: s.OpenCircuitNodes(),
 	}
 	var avgLatency sql.NullFloat64
-	err := s.store.SQL.QueryRowContext(
+	err := s.store.Reader().QueryRowContext(
 		ctx,
 		`SELECT COUNT(1),
 		        COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 400 THEN 1 ELSE 0 END), 0),
@@ -223,7 +227,7 @@ func (s *Service) GetUsageStats(ctx context.Context, windowHours int) (GatewayUs
 		stats.AvgLatencyMS = float64(int(avgLatency.Float64*10+0.5)) / 10
 	}
 
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT protocol, COUNT(1) FROM gateway_requests WHERE mode = ? AND created_at >= ? GROUP BY protocol`,
 		mode, cutoff,
@@ -304,12 +308,12 @@ func (s *Service) ListRequestsFiltered(ctx context.Context, q GatewayRequestQuer
 
 	whereSQL := strings.Join(where, " AND ")
 	var totalMatched int
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM gateway_requests WHERE `+whereSQL, args...).Scan(&totalMatched); err != nil {
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM gateway_requests WHERE `+whereSQL, args...).Scan(&totalMatched); err != nil {
 		return nil, 0, err
 	}
 
 	listArgs := append(append([]any(nil), args...), limit, offset)
-	rows, err := s.store.SQL.QueryContext(
+	rows, err := s.store.Reader().QueryContext(
 		ctx,
 		`SELECT id, protocol, model, COALESCE(node_id, ''), COALESCE(key_id, ''), routing_strategy,
 		        status_code, prompt_tokens, completion_tokens, latency_ms, mode, COALESCE(error_message, ''), created_at
@@ -373,7 +377,7 @@ func (s *Service) GetModelMetrics(ctx context.Context, hours, limit int) ([]Gate
 	}
 	mode := string(s.RuntimeMode(ctx))
 	since := time.Now().UTC().Add(-time.Duration(hours) * time.Hour).Format("2006-01-02T15:04:05Z")
-	rows, err := s.store.SQL.QueryContext(ctx, `
+	rows, err := s.store.Reader().QueryContext(ctx, `
 SELECT model, protocol,
        COUNT(*) AS total_cnt,
        COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END), 0) AS ok_cnt,
@@ -419,7 +423,7 @@ func (s *Service) GetStatusBreakdown(ctx context.Context, hours int) (GatewaySta
 		Mode:        mode,
 		WindowHours: hours,
 	}
-	err := s.store.SQL.QueryRowContext(ctx, `
+	err := s.store.Reader().QueryRowContext(ctx, `
 SELECT COUNT(*),
        COALESCE(SUM(CASE WHEN status_code >= 200 AND status_code < 300 THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END), 0),

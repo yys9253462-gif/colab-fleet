@@ -3,11 +3,13 @@ package ledger
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -177,180 +179,193 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		out.TotalConsumedCU = out.LiveTotalCU
 	}
 
-	// 2. 统计今日已耗与近 N 天每日消耗（统一 UTC 排序键窗口，连续自然日空日自动补零）。
-	dayMap := make(map[string]DailyCurvePoint, days)
-	err = querySummaryRows(
+	// 2. 检测当前口径下是否存在非标准时间行（如非零时区偏移、小写 z、平年 2 月 29 日等）。
+	// 常规全标准 UTC 库直接走索引快路径；存在特殊时间行时切换精确 UTC 聚合，确保曲线、账号与显卡分布严格勾稽。
+	var hasNonCanonical int
+	if err := tx.QueryRowContext(
 		ctx,
-		tx,
-		`SELECT substr(`+utcTimelineKeySQL+`, 1, 10) AS day_key,
-		        COALESCE(SUM(cu_consumed), 0.0),
-		        COALESCE(SUM(duration_minutes), 0.0),
-		        COUNT(1)
-		 FROM ledger_records
-		 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
-		 GROUP BY day_key
-		 ORDER BY day_key ASC`,
-		func(rows *sql.Rows) error {
-			var pt DailyCurvePoint
-			if err := rows.Scan(&pt.Date, &pt.ConsumedCU, &pt.DurationMinutes, &pt.RecordsCount); err != nil {
-				return err
-			}
-			pt.ConsumedCU = RoundFloat(pt.ConsumedCU, 4)
-			pt.DurationMinutes = RoundFloat(pt.DurationMinutes, 2)
-			dayMap[pt.Date] = pt
-			return nil
-		}, mode, startDate, endDate,
-	)
-	if err != nil {
+		`SELECT CASE WHEN EXISTS(
+			SELECT 1 FROM ledger_records
+			WHERE mode = ? AND balance_adjustment_cu = 0 AND NOT (`+utcTimelineIsCanonicalSQL+`)
+		) THEN 1 ELSE 0 END`,
+		mode,
+	).Scan(&hasNonCanonical); err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询每日账单曲线失败: %w", err)
 	}
 
-	for i := 0; i < days; i++ {
-		dKey := startDay.AddDate(0, 0, i).Format("2006-01-02")
-		if pt, ok := dayMap[dKey]; ok {
-			out.DailyCurve = append(out.DailyCurve, pt)
-			out.WindowConsumedCU = RoundFloat(out.WindowConsumedCU+pt.ConsumedCU, 4)
-			if dKey == todayPrefix {
-				out.TodayConsumedCU = pt.ConsumedCU
-			}
-		} else {
-			out.DailyCurve = append(out.DailyCurve, DailyCurvePoint{Date: dKey})
+	if hasNonCanonical != 0 {
+		if err := s.populateSummaryWindowPrecise(ctx, tx, mode, days, startDay, endDay, startDate, endDate, todayPrefix, &out); err != nil {
+			return LedgerSummaryOut{}, err
 		}
-	}
-
-	// 3. 按账号分布（近 N 天窗口，统一 UTC 排序键表达式与当前口径隔离）。
-	hTimelineKey := utcTimelineKeyForColumn("h.created_at")
-	err = querySummaryRows(
-		ctx,
-		tx,
-		`WITH spend AS (
-			SELECT COALESCE(account_id, '') AS account_key,
-			       CASE WHEN COALESCE(account_id, '') = '' THEN COALESCE(account_alias, '') ELSE '' END AS legacy_alias,
-			       SUM(cu_consumed) AS consumed, COUNT(*) AS entries
-			FROM ledger_records
-			WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
-			GROUP BY account_key, legacy_alias
-		)
-		SELECT s.account_key,
-		       CASE WHEN s.account_key = '' THEN s.legacy_alias ELSE COALESCE(NULLIF(a.alias, ''),
-		           (SELECT h.account_alias FROM ledger_records h
-		            WHERE h.account_id = s.account_key AND h.mode = ? AND (`+hTimelineKey+`) < ? AND h.account_alias <> ''
-		            ORDER BY (`+hTimelineKey+`) DESC, h.id DESC LIMIT 1), '') END,
-		       s.consumed, s.entries
-		FROM spend s LEFT JOIN accounts a ON a.id = s.account_key
-		ORDER BY s.consumed DESC, s.account_key, s.legacy_alias`,
-		func(rows *sql.Rows) error {
-			var st AccountSpendStat
-			if err := rows.Scan(&st.AccountID, &st.AccountAlias, &st.ConsumedCU, &st.RecordsCount); err != nil {
-				return err
-			}
-			st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
-			out.ByAccount = append(out.ByAccount, st)
-			return nil
-		}, mode, startDate, endDate, mode, endDate,
-	)
-	if err != nil {
-		return LedgerSummaryOut{}, fmt.Errorf("查询账号消耗分布失败: %w", err)
-	}
-
-	// 4. 按显卡分布，已关联显卡的停机估算冲回直接按原卡型计入。
-	gpuMap := make(map[string]*GPUSpendStat)
-	err = querySummaryRows(
-		ctx,
-		tx,
-		`SELECT gpu_type, COALESCE(SUM(cu_consumed), 0.0), COALESCE(SUM(duration_minutes), 0.0), COUNT(1)
-		 FROM ledger_records
-		 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
-		   AND NOT (gpu_type = '' AND (note LIKE ? OR cu_consumed < 0))
-		 GROUP BY gpu_type`,
-		func(rows *sql.Rows) error {
-			var st GPUSpendStat
-			if err := rows.Scan(&st.GPUType, &st.ConsumedCU, &st.DurationMinutes, &st.RecordsCount); err != nil {
-				return err
-			}
-			cp := st
-			gpuMap[st.GPUType] = &cp
-			return nil
-		}, mode, startDate, endDate, liveSettlementOffsetNotePrefix+"%",
-	)
-	if err != nil {
-		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
-	}
-
-	// 旧版合并冲回没有原流水编号。只允许回补同一窗口内、同一账号尚未
-	// 抵扣的估算。新版带卡型的冲回已在上面的 GROUP BY 里计入，不能再扣一次。
-	type legacyEstimate struct {
-		gpu, node string
-		left      float64
-	}
-	var account string
-	var pending []legacyEstimate
-	err = querySummaryRows(
-		ctx, tx,
-		`SELECT account_id,gpu_type,COALESCE(node_id,''),cu_consumed
-         FROM ledger_records
-         WHERE mode=? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu=0
-           AND account_id IS NOT NULL AND account_id<>''
-           AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))
-         ORDER BY account_id, (`+utcTimelineKeySQL+`), CASE WHEN cu_consumed>0 THEN 0 ELSE 1 END, id`,
-		func(rows *sql.Rows) error {
-			var id, gpu, node string
-			var amount float64
-			if err := rows.Scan(&id, &gpu, &node, &amount); err != nil {
-				return err
-			}
-			if id != account {
-				pending = pending[:0]
-				account = id
-			}
-			if amount > 0 {
-				pending = append(pending, legacyEstimate{gpu, node, cu.Round(amount)})
+	} else {
+		// 2. 统计今日已耗与近 N 天每日消耗（统一 UTC 排序键窗口，连续自然日空日自动补零）。
+		dayMap := make(map[string]DailyCurvePoint, days)
+		err = querySummaryRows(
+			ctx,
+			tx,
+			`SELECT substr(`+utcTimelineKeySQL+`, 1, 10) AS day_key,
+			        COALESCE(SUM(cu_consumed), 0.0),
+			        COALESCE(SUM(duration_minutes), 0.0),
+			        COUNT(1)
+			 FROM ledger_records
+			 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
+			 GROUP BY day_key
+			 ORDER BY day_key ASC`,
+			func(rows *sql.Rows) error {
+				var pt DailyCurvePoint
+				if err := rows.Scan(&pt.Date, &pt.ConsumedCU, &pt.DurationMinutes, &pt.RecordsCount); err != nil {
+					return err
+				}
+				pt.ConsumedCU = RoundFloat(pt.ConsumedCU, 4)
+				pt.DurationMinutes = RoundFloat(pt.DurationMinutes, 2)
+				dayMap[pt.Date] = pt
 				return nil
-			}
-			left := cu.Round(-amount)
-			counted := map[string]bool{}
-			for i := len(pending) - 1; i >= 0 && left > 0; i-- {
-				e := &pending[i]
-				if (node != "" && e.node != node) || (gpu != "" && e.gpu != gpu) {
-					continue
-				}
-				take := min(left, e.left)
-				if st := gpuMap[e.gpu]; gpu == "" && st != nil && take > 0 {
-					st.ConsumedCU -= take
-					if !counted[e.gpu] {
-						st.RecordsCount++
-						counted[e.gpu] = true
-					}
-				}
-				left = cu.Round(left - take)
-				e.left = cu.Round(e.left - take)
-			}
-			for len(pending) > 0 && pending[len(pending)-1].left <= 0 {
-				pending = pending[:len(pending)-1]
-			}
-			return nil
-		}, mode, startDate, endDate, liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%",
-	)
-	if err != nil {
-		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
-	}
+			}, mode, startDate, endDate,
+		)
+		if err != nil {
+			return LedgerSummaryOut{}, fmt.Errorf("查询每日账单曲线失败: %w", err)
+		}
 
-	for _, st := range gpuMap {
-		st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
-		st.DurationMinutes = RoundFloat(st.DurationMinutes, 2)
-		// 同一窗口内完全抵消的项目隐藏。跨日冲回可能只有负数，
-		// 保留已知卡型的净退款，避免正消费分项之和高于窗口净耗。
-		if st.ConsumedCU == 0 || (st.GPUType == "" && st.ConsumedCU < 0) {
-			continue
+		for i := 0; i < days; i++ {
+			dKey := startDay.AddDate(0, 0, i).Format("2006-01-02")
+			if pt, ok := dayMap[dKey]; ok {
+				out.DailyCurve = append(out.DailyCurve, pt)
+				out.WindowConsumedCU = RoundFloat(out.WindowConsumedCU+pt.ConsumedCU, 4)
+				if dKey == todayPrefix {
+					out.TodayConsumedCU = pt.ConsumedCU
+				}
+			} else {
+				out.DailyCurve = append(out.DailyCurve, DailyCurvePoint{Date: dKey})
+			}
 		}
-		out.ByGPU = append(out.ByGPU, *st)
+
+		// 3. 按账号分布（近 N 天窗口，统一 UTC 排序键表达式与当前口径隔离）。
+		hTimelineKey := utcTimelineKeyForColumn("h.created_at")
+		err = querySummaryRows(
+			ctx,
+			tx,
+			`WITH spend AS (
+				SELECT COALESCE(account_id, '') AS account_key,
+				       CASE WHEN COALESCE(account_id, '') = '' THEN COALESCE(account_alias, '') ELSE '' END AS legacy_alias,
+				       SUM(cu_consumed) AS consumed, COUNT(*) AS entries
+				FROM ledger_records
+				WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
+				GROUP BY account_key, legacy_alias
+			)
+			SELECT s.account_key,
+			       CASE WHEN s.account_key = '' THEN s.legacy_alias ELSE COALESCE(NULLIF(a.alias, ''),
+			           (SELECT h.account_alias FROM ledger_records h
+			            WHERE h.account_id = s.account_key AND h.mode = ? AND (`+hTimelineKey+`) < ? AND h.account_alias <> ''
+			            ORDER BY (`+hTimelineKey+`) DESC, h.id DESC LIMIT 1), '') END,
+			       s.consumed, s.entries
+			FROM spend s LEFT JOIN accounts a ON a.id = s.account_key
+			ORDER BY s.consumed DESC, s.account_key, s.legacy_alias`,
+			func(rows *sql.Rows) error {
+				var st AccountSpendStat
+				if err := rows.Scan(&st.AccountID, &st.AccountAlias, &st.ConsumedCU, &st.RecordsCount); err != nil {
+					return err
+				}
+				st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
+				out.ByAccount = append(out.ByAccount, st)
+				return nil
+			}, mode, startDate, endDate, mode, endDate,
+		)
+		if err != nil {
+			return LedgerSummaryOut{}, fmt.Errorf("查询账号消耗分布失败: %w", err)
+		}
+
+		// 4. 按显卡分布，已关联显卡的停机估算冲回直接按原卡型计入。
+		gpuMap := make(map[string]*GPUSpendStat)
+		err = querySummaryRows(
+			ctx,
+			tx,
+			`SELECT gpu_type, COALESCE(SUM(cu_consumed), 0.0), COALESCE(SUM(duration_minutes), 0.0), COUNT(1)
+			 FROM ledger_records
+			 WHERE mode = ? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu = 0
+			   AND NOT (gpu_type = '' AND (note LIKE ? OR cu_consumed < 0))
+			 GROUP BY gpu_type`,
+			func(rows *sql.Rows) error {
+				var st GPUSpendStat
+				if err := rows.Scan(&st.GPUType, &st.ConsumedCU, &st.DurationMinutes, &st.RecordsCount); err != nil {
+					return err
+				}
+				cp := st
+				gpuMap[st.GPUType] = &cp
+				return nil
+			}, mode, startDate, endDate, liveSettlementOffsetNotePrefix+"%",
+		)
+		if err != nil {
+			return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
+		}
+
+		// 旧版合并冲回没有原流水编号。只允许回补同一窗口、72 小时结算回看上限内、同一账号尚未
+		// 抵扣的估算。新版带卡型的冲回已在上面的 GROUP BY 里计入，不能再扣一次。
+		type legacyEstimate struct {
+			gpu, node string
+			at        time.Time
+			left      float64
+		}
+		var account string
+		var pending []legacyEstimate
+		err = querySummaryRows(
+			ctx, tx,
+			`SELECT account_id,gpu_type,COALESCE(node_id,''),cu_consumed,created_at
+	         FROM ledger_records
+	         WHERE mode=? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu=0
+	           AND account_id IS NOT NULL AND account_id<>''
+	           AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))
+	         ORDER BY account_id, (`+utcTimelineKeySQL+`), CASE WHEN cu_consumed>0 THEN 0 ELSE 1 END, id`,
+			func(rows *sql.Rows) error {
+				var id, gpu, node, stamp string
+				var amount float64
+				if err := rows.Scan(&id, &gpu, &node, &amount, &stamp); err != nil {
+					return err
+				}
+				if id != account {
+					pending = pending[:0]
+					account = id
+				}
+				at, _ := parseLedgerTimelineUTC(stamp)
+				if amount > 0 {
+					pending = append(pending, legacyEstimate{gpu: gpu, node: node, at: at, left: cu.Round(amount)})
+					return nil
+				}
+				left := cu.Round(-amount)
+				counted := map[string]bool{}
+				for i := len(pending) - 1; i >= 0 && left > 0; i-- {
+					e := &pending[i]
+					if e.left <= 0 {
+						continue
+					}
+					if !at.IsZero() && !e.at.IsZero() && at.Sub(e.at) > settlementDedupWindow {
+						continue
+					}
+					if (node != "" && e.node != node) || (gpu != "" && e.gpu != gpu) {
+						continue
+					}
+					take := min(left, e.left)
+					if st := gpuMap[e.gpu]; gpu == "" && st != nil && take > 0 {
+						st.ConsumedCU -= take
+						if !counted[e.gpu] {
+							st.RecordsCount++
+							counted[e.gpu] = true
+						}
+					}
+					left = cu.Round(left - take)
+					e.left = cu.Round(e.left - take)
+				}
+				for len(pending) > 0 && pending[len(pending)-1].left <= 0 {
+					pending = pending[:len(pending)-1]
+				}
+				return nil
+			}, mode, startDate, endDate, liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%",
+		)
+		if err != nil {
+			return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
+		}
+
+		out.ByGPU = finalizeGPUSpendStats(gpuMap)
 	}
-	sort.Slice(out.ByGPU, func(i, j int) bool {
-		if out.ByGPU[i].ConsumedCU != out.ByGPU[j].ConsumedCU {
-			return out.ByGPU[i].ConsumedCU > out.ByGPU[j].ConsumedCU
-		}
-		return out.ByGPU[i].GPUType < out.ByGPU[j].GPUType
-	})
 
 	// 5. 计算全池非禁用已知余额账号总余额（与 /api/accounts 的 total_cu_balance 100% 同源）与可调度算力号余额（与 usable_cu_balance 100% 同源）。
 	balances, err := ReadAccountBalances(ctx, tx, now, "")
@@ -382,6 +397,306 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		out.EstimatedRunwayHours = EstimateRunwayHours(dispatchableCU, rawBurnRate)
 	}
 	return out, nil
+}
+
+func finalizeGPUSpendStats(gpuMap map[string]*GPUSpendStat) []GPUSpendStat {
+	out := make([]GPUSpendStat, 0, len(gpuMap))
+	for _, st := range gpuMap {
+		st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
+		st.DurationMinutes = RoundFloat(st.DurationMinutes, 2)
+		// 同一窗口内完全抵消的项目隐藏。跨日冲回可能只有负数，
+		// 保留已知卡型的净退款，避免正消费分项之和高于窗口净耗。
+		if st.ConsumedCU == 0 || (st.GPUType == "" && st.ConsumedCU < 0) {
+			continue
+		}
+		out = append(out, *st)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ConsumedCU != out[j].ConsumedCU {
+			return out[i].ConsumedCU > out[j].ConsumedCU
+		}
+		return out[i].GPUType < out[j].GPUType
+	})
+	return out
+}
+
+// populateSummaryWindowPrecise 在存在非零时区偏移、小写 z 或非法日历日期时，
+// 按真实 UTC 时刻在同一份精确入窗记录集上同时聚合每日曲线、按账号分布与按显卡分布，确保三者严格勾稽。
+func (s *Service) populateSummaryWindowPrecise(
+	ctx context.Context,
+	tx *sql.Tx,
+	mode string,
+	days int,
+	startDay, endDay time.Time,
+	startDate, endDate, todayPrefix string,
+	out *LedgerSummaryOut,
+) error {
+	type windowRecord struct {
+		id           string
+		accountID    string
+		accountAlias string
+		nodeID       string
+		gpuType      string
+		durationMin  float64
+		cuConsumed   float64
+		note         string
+		at           time.Time
+	}
+
+	records := make([]windowRecord, 0)
+	err := querySummaryRows(
+		ctx,
+		tx,
+		`SELECT id, COALESCE(account_id, ''), COALESCE(account_alias, ''), COALESCE(node_id, ''),
+		        COALESCE(gpu_type, ''), duration_minutes, cu_consumed, COALESCE(note, ''), created_at
+		 FROM ledger_records
+		 WHERE mode = ? AND balance_adjustment_cu = 0
+		   AND ((`+utcTimelineWindowSQL+`) OR NOT (`+utcTimelineIsCanonicalSQL+`))`,
+		func(rows *sql.Rows) error {
+			var r windowRecord
+			var stamp string
+			if err := rows.Scan(&r.id, &r.accountID, &r.accountAlias, &r.nodeID, &r.gpuType,
+				&r.durationMin, &r.cuConsumed, &r.note, &stamp); err != nil {
+				return err
+			}
+			at, ok := inUTCTimelineWindow(stamp, startDay, endDay)
+			if !ok {
+				return nil
+			}
+			r.at = at
+			records = append(records, r)
+			return nil
+		}, mode, startDate, endDate,
+	)
+	if err != nil {
+		return fmt.Errorf("查询每日账单曲线失败: %w", err)
+	}
+
+	// 1. 每日曲线与窗口净耗
+	dayMap := make(map[string]*DailyCurvePoint, days)
+	type accGroupKey struct {
+		accountID   string
+		legacyAlias string
+	}
+	accMap := make(map[accGroupKey]*AccountSpendStat)
+	gpuMap := make(map[string]*GPUSpendStat)
+
+	for _, r := range records {
+		dayKey := r.at.UTC().Format("2006-01-02")
+		pt := dayMap[dayKey]
+		if pt == nil {
+			pt = &DailyCurvePoint{Date: dayKey}
+			dayMap[dayKey] = pt
+		}
+		pt.ConsumedCU += r.cuConsumed
+		pt.DurationMinutes += r.durationMin
+		pt.RecordsCount++
+
+		ak := accGroupKey{accountID: r.accountID}
+		if r.accountID == "" {
+			ak.legacyAlias = r.accountAlias
+		}
+		ast := accMap[ak]
+		if ast == nil {
+			ast = &AccountSpendStat{AccountID: r.accountID, AccountAlias: ak.legacyAlias}
+			accMap[ak] = ast
+		}
+		ast.ConsumedCU += r.cuConsumed
+		ast.RecordsCount++
+
+		isExcludedUnassigned := r.gpuType == "" && (strings.HasPrefix(r.note, liveSettlementOffsetNotePrefix) || r.cuConsumed < 0)
+		if !isExcludedUnassigned {
+			gst := gpuMap[r.gpuType]
+			if gst == nil {
+				gst = &GPUSpendStat{GPUType: r.gpuType}
+				gpuMap[r.gpuType] = gst
+			}
+			gst.ConsumedCU += r.cuConsumed
+			gst.DurationMinutes += r.durationMin
+			gst.RecordsCount++
+		}
+	}
+
+	for i := 0; i < days; i++ {
+		dKey := startDay.AddDate(0, 0, i).Format("2006-01-02")
+		if pt, ok := dayMap[dKey]; ok {
+			rounded := DailyCurvePoint{
+				Date:            dKey,
+				ConsumedCU:      RoundFloat(pt.ConsumedCU, 4),
+				DurationMinutes: RoundFloat(pt.DurationMinutes, 2),
+				RecordsCount:    pt.RecordsCount,
+			}
+			out.DailyCurve = append(out.DailyCurve, rounded)
+			out.WindowConsumedCU = RoundFloat(out.WindowConsumedCU+rounded.ConsumedCU, 4)
+			if dKey == todayPrefix {
+				out.TodayConsumedCU = rounded.ConsumedCU
+			}
+		} else {
+			out.DailyCurve = append(out.DailyCurve, DailyCurvePoint{Date: dKey})
+		}
+	}
+
+	// 2. 补齐账号别名（优先当前账号表，已删除账号回退到窗口终点前最新一条非空历史别名）
+	if len(accMap) > 0 {
+		liveAliases := make(map[string]string)
+		if err := querySummaryRows(ctx, tx, `SELECT id, alias FROM accounts`, func(rows *sql.Rows) error {
+			var id, alias string
+			if err := rows.Scan(&id, &alias); err != nil {
+				return err
+			}
+			if alias != "" {
+				liveAliases[id] = alias
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("查询账号消耗分布失败: %w", err)
+		}
+
+		missingAliasIDs := make(map[string]struct{})
+		for ak, ast := range accMap {
+			if ak.accountID == "" {
+				continue
+			}
+			if alias := liveAliases[ak.accountID]; alias != "" {
+				ast.AccountAlias = alias
+			} else {
+				missingAliasIDs[ak.accountID] = struct{}{}
+			}
+		}
+		if len(missingAliasIDs) > 0 {
+			type aliasCandidate struct {
+				alias string
+				at    time.Time
+				id    string
+			}
+			bestAlias := make(map[string]aliasCandidate, len(missingAliasIDs))
+			if err := querySummaryRows(ctx, tx, `
+				SELECT id, account_id, account_alias, created_at
+				FROM ledger_records
+				WHERE mode = ? AND account_id IS NOT NULL AND account_id <> '' AND account_alias <> ''`,
+				func(rows *sql.Rows) error {
+					var id, accID, alias, stamp string
+					if err := rows.Scan(&id, &accID, &alias, &stamp); err != nil {
+						return err
+					}
+					if _, need := missingAliasIDs[accID]; !need {
+						return nil
+					}
+					at, ok := parseLedgerTimelineUTC(stamp)
+					if !ok || !at.Before(endDay) {
+						return nil
+					}
+					cur, exists := bestAlias[accID]
+					if !exists || at.After(cur.at) || (at.Equal(cur.at) && id > cur.id) {
+						bestAlias[accID] = aliasCandidate{alias: alias, at: at, id: id}
+					}
+					return nil
+				}, mode); err != nil {
+				return fmt.Errorf("查询账号消耗分布失败: %w", err)
+			}
+			for ak, ast := range accMap {
+				if ak.accountID != "" && ast.AccountAlias == "" {
+					if cand, ok := bestAlias[ak.accountID]; ok {
+						ast.AccountAlias = cand.alias
+					}
+				}
+			}
+		}
+
+		for _, ast := range accMap {
+			ast.ConsumedCU = RoundFloat(ast.ConsumedCU, 4)
+			out.ByAccount = append(out.ByAccount, *ast)
+		}
+		slices.SortFunc(out.ByAccount, func(a, b AccountSpendStat) int {
+			if c := cmp.Compare(b.ConsumedCU, a.ConsumedCU); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.AccountID, b.AccountID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.AccountAlias, b.AccountAlias)
+		})
+	}
+
+	// 3. 旧版合并冲回在精确 UTC 序下按 72 小时回看上限与估算余额限额摊销
+	var settleRows []windowRecord
+	for _, r := range records {
+		if r.accountID == "" {
+			continue
+		}
+		isEst := strings.HasPrefix(r.note, liveSettlementNotePrefix) && r.cuConsumed > 0
+		isOff := strings.HasPrefix(r.note, liveSettlementOffsetNotePrefix) && r.cuConsumed < 0
+		if isEst || isOff {
+			settleRows = append(settleRows, r)
+		}
+	}
+	slices.SortFunc(settleRows, func(a, b windowRecord) int {
+		if c := cmp.Compare(a.accountID, b.accountID); c != 0 {
+			return c
+		}
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		aRank, bRank := 1, 1
+		if a.cuConsumed > 0 {
+			aRank = 0
+		}
+		if b.cuConsumed > 0 {
+			bRank = 0
+		}
+		if c := cmp.Compare(aRank, bRank); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+
+	type legacyEstimate struct {
+		gpu, node string
+		at        time.Time
+		left      float64
+	}
+	var account string
+	var pending []legacyEstimate
+	for _, r := range settleRows {
+		if r.accountID != account {
+			pending = pending[:0]
+			account = r.accountID
+		}
+		if r.cuConsumed > 0 {
+			pending = append(pending, legacyEstimate{gpu: r.gpuType, node: r.nodeID, at: r.at, left: cu.Round(r.cuConsumed)})
+			continue
+		}
+		left := cu.Round(-r.cuConsumed)
+		counted := map[string]bool{}
+		for i := len(pending) - 1; i >= 0 && left > 0; i-- {
+			e := &pending[i]
+			if e.left <= 0 {
+				continue
+			}
+			if !r.at.IsZero() && !e.at.IsZero() && r.at.Sub(e.at) > settlementDedupWindow {
+				continue
+			}
+			if (r.nodeID != "" && e.node != r.nodeID) || (r.gpuType != "" && e.gpu != r.gpuType) {
+				continue
+			}
+			take := min(left, e.left)
+			if st := gpuMap[e.gpu]; r.gpuType == "" && st != nil && take > 0 {
+				st.ConsumedCU -= take
+				if !counted[e.gpu] {
+					st.RecordsCount++
+					counted[e.gpu] = true
+				}
+			}
+			left = cu.Round(left - take)
+			e.left = cu.Round(e.left - take)
+		}
+		for len(pending) > 0 && pending[len(pending)-1].left <= 0 {
+			pending = pending[:len(pending)-1]
+		}
+	}
+
+	out.ByGPU = finalizeGPUSpendStats(gpuMap)
+	return nil
 }
 
 func querySummaryRows(ctx context.Context, reader ledgerReader, query string, visit func(*sql.Rows) error, args ...any) error {
@@ -419,20 +734,36 @@ type ledgerRecordFilter struct {
 }
 
 func (s *Service) resolveRecordFilter(ctx context.Context, filter ledgerRecordFilter) (ledgerRecordFilter, error) {
+	return s.resolveRecordFilterWithReader(ctx, s.store.Reader(), filter)
+}
+
+func (s *Service) resolveRecordFilterWithReader(ctx context.Context, reader ledgerReader, filter ledgerRecordFilter) (ledgerRecordFilter, error) {
 	filter.gpuType = strings.TrimSpace(filter.gpuType)
 	if filter.gpuUnassigned && filter.gpuType != "" {
 		return ledgerRecordFilter{}, fmt.Errorf("%w：不能同时筛选指定显卡档位和未关联显卡的流水", ErrInvalidLedgerInput)
 	}
-	filter.mode = s.resolveMode(ctx, filter.mode)
+	filter.mode = s.resolveModeWithReader(ctx, reader, filter.mode)
 	return filter, nil
 }
 
 func (s *Service) listFilteredRecords(ctx context.Context, query ledgerRecordFilter, limit, offset int) ([]LedgerRecordOut, int, error) {
-	filter, err := s.resolveRecordFilter(ctx, query)
+	tx, err := s.beginReadSnapshot(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
-	return s.listRecordsWithMaxLimit(ctx, s.store.Reader(), filter, limit, offset, 500)
+	defer tx.Rollback()
+	filter, err := s.resolveRecordFilterWithReader(ctx, tx, query)
+	if err != nil {
+		return nil, 0, err
+	}
+	items, total, err := s.listRecordsWithMaxLimit(ctx, tx, filter, limit, offset, 500)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
 }
 
 type ledgerReader interface {
@@ -456,18 +787,91 @@ func (s *Service) listRecordsWithMaxLimit(
 		offset = 0
 	}
 
-	where := []string{"mode = ?"}
-	args := []any{filter.mode}
+	baseWhere := []string{"mode = ?"}
+	baseArgs := []any{filter.mode}
 	if c := strings.TrimSpace(filter.accountID); c != "" {
-		where = append(where, "account_id = ?")
-		args = append(args, c)
+		baseWhere = append(baseWhere, "account_id = ?")
+		baseArgs = append(baseArgs, c)
 	}
 	if filter.gpuUnassigned {
-		where = append(where, "gpu_type = ''")
+		baseWhere = append(baseWhere, "gpu_type = ''")
 	} else if filter.gpuType != "" {
-		where = append(where, "gpu_type = ?")
-		args = append(args, filter.gpuType)
+		baseWhere = append(baseWhere, "gpu_type = ?")
+		baseArgs = append(baseArgs, filter.gpuType)
 	}
+	baseClause := "WHERE " + strings.Join(baseWhere, " AND ")
+
+	var hasNonCanonical int
+	if err := reader.QueryRowContext(
+		ctx,
+		`SELECT CASE WHEN EXISTS(SELECT 1 FROM ledger_records `+baseClause+` AND NOT (`+utcTimelineIsCanonicalSQL+`)) THEN 1 ELSE 0 END`,
+		baseArgs...,
+	).Scan(&hasNonCanonical); err != nil {
+		return nil, 0, err
+	}
+
+	if hasNonCanonical != 0 {
+		where := append([]string(nil), baseWhere...)
+		args := append([]any(nil), baseArgs...)
+		var startDay, endDay time.Time
+		if filter.days > 0 {
+			startDay, endDay = UTCDayWindow(s.nowUTC(), filter.days)
+			where = append(where, "(("+utcTimelineWindowSQL+") OR NOT ("+utcTimelineIsCanonicalSQL+"))")
+			args = append(args, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly))
+		}
+		rows, err := reader.QueryContext(
+			ctx,
+			`SELECT id, account_id, account_alias, node_id, gpu_type,
+			        duration_minutes, cu_consumed, balance_adjustment_cu, mode, note, created_at
+			 FROM ledger_records WHERE `+strings.Join(where, " AND ")+` ORDER BY id DESC`,
+			args...,
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rows.Close()
+
+		all := make([]LedgerRecordOut, 0)
+		for rows.Next() {
+			var (
+				r             LedgerRecordOut
+				accID, nodeID sql.NullString
+			)
+			if scanErr := rows.Scan(&r.ID, &accID, &r.AccountAlias, &nodeID, &r.GPUType,
+				&r.DurationMinutes, &r.CUConsumed, &r.BalanceAdjustmentCU, &r.Mode, &r.Note, &r.CreatedAt); scanErr != nil {
+				return nil, 0, scanErr
+			}
+			if filter.days > 0 {
+				if _, ok := inUTCTimelineWindow(r.CreatedAt, startDay, endDay); !ok {
+					continue
+				}
+			}
+			if accID.Valid && accID.String != "" {
+				v := accID.String
+				r.AccountID = &v
+			}
+			if nodeID.Valid && nodeID.String != "" {
+				v := nodeID.String
+				r.NodeID = &v
+			}
+			all = append(all, r)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, 0, err
+		}
+		slices.SortFunc(all, func(a, b LedgerRecordOut) int {
+			return compareTimelineDesc(a.CreatedAt, a.ID, b.CreatedAt, b.ID)
+		})
+		total := len(all)
+		if offset >= total {
+			return []LedgerRecordOut{}, total, nil
+		}
+		endIdx := min(total, offset+limit)
+		return all[offset:endIdx], total, nil
+	}
+
+	where := append([]string(nil), baseWhere...)
+	args := append([]any(nil), baseArgs...)
 	if filter.days > 0 {
 		start, end := UTCDayWindow(s.nowUTC(), filter.days)
 		where = append(where, utcTimelineWindowSQL)
@@ -541,15 +945,15 @@ func (s *Service) beginReadSnapshot(ctx context.Context) (*sql.Tx, error) {
 
 func (s *Service) exportRecordsCSV(ctx context.Context, query ledgerRecordFilter) (ledgerCSV, error) {
 	const maxExportRows = 5000
-	filter, err := s.resolveRecordFilter(ctx, query)
-	if err != nil {
-		return ledgerCSV{}, err
-	}
 	tx, err := s.beginReadSnapshot(ctx)
 	if err != nil {
 		return ledgerCSV{}, err
 	}
 	defer tx.Rollback()
+	filter, err := s.resolveRecordFilterWithReader(ctx, tx, query)
+	if err != nil {
+		return ledgerCSV{}, err
+	}
 	items, matched, err := s.listRecordsWithMaxLimit(ctx, tx, filter, maxExportRows, 0, maxExportRows)
 	if err != nil {
 		return ledgerCSV{}, err
@@ -611,41 +1015,113 @@ const (
 	settlementDedupWindow = 72 * time.Hour
 )
 
+func isProtectedSettlementRecord(note string, balanceAdj float64) bool {
+	if balanceAdj != 0 {
+		return true
+	}
+	return strings.HasPrefix(note, liveBalanceSyncNotePrefix) ||
+		strings.HasPrefix(note, liveSettlementNotePrefix) ||
+		strings.HasPrefix(note, liveSettlementOffsetNotePrefix)
+}
+
 // PruneRecords 按保留天数清理过旧的历史账单流水（支持按口径仅清理演练模式记录）。
 func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam, actor string) (int64, error) {
 	if olderThanDays < 0 || olderThanDays > 3650 {
 		return 0, fmt.Errorf("%w: 保留天数必须在 0 至 3650 天之间", ErrInvalidLedgerInput)
 	}
 	now := s.nowUTC()
-	cutoffKey := formatUTCTimelineKey(now.AddDate(0, 0, -olderThanDays))
+	cutoffTime := now.AddDate(0, 0, -olderThanDays)
+	cutoffKey := formatUTCTimelineKey(cutoffTime)
 	cleanMode := strings.ToLower(strings.TrimSpace(modeParam))
 	if cleanMode != "" && cleanMode != string(core.ModeLive) && cleanMode != string(core.ModeSimulation) {
 		return 0, fmt.Errorf("%w: 运行口径仅允许 live、simulation 或留空", ErrInvalidLedgerInput)
 	}
 
 	// 停机结算与冲回闭环依赖近 72 小时（含边界 >=）内的官方余额同步实扣、节点停机估算、停机估算冲回与余额校准流水，清理时必须完整保护。
-	settleGuardKey := formatUTCTimelineKey(now.Add(-settlementDedupWindow))
+	settleGuardTime := now.Add(-settlementDedupWindow)
+	settleGuardKey := formatUTCTimelineKey(settleGuardTime)
 	const keepSettlementRefs = ` AND NOT (mode = 'live' AND (` + utcTimelineKeySQL + `) >= ? AND (note LIKE ? OR note LIKE ? OR note LIKE ? OR balance_adjustment_cu <> 0))`
 	var deleted int64
 	err := db.RunWithRetry(ctx, 5, func() error {
+		deleted = 0
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
 		var (
 			res sql.Result
 			e   error
 		)
 		if cleanMode != "" {
-			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE mode = ? AND (`+utcTimelineKeySQL+`) <= ?`+keepSettlementRefs,
+			res, e = tx.ExecContext(ctx, `DELETE FROM ledger_records WHERE mode = ? AND `+utcTimelineIsCanonicalSQL+` AND (`+utcTimelineKeySQL+`) <= ?`+keepSettlementRefs,
 				cleanMode, cutoffKey, settleGuardKey,
 				liveBalanceSyncNotePrefix+"%", liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%")
 		} else {
-			res, e = s.store.SQL.ExecContext(ctx, `DELETE FROM ledger_records WHERE (`+utcTimelineKeySQL+`) <= ?`+keepSettlementRefs,
+			res, e = tx.ExecContext(ctx, `DELETE FROM ledger_records WHERE `+utcTimelineIsCanonicalSQL+` AND (`+utcTimelineKeySQL+`) <= ?`+keepSettlementRefs,
 				cutoffKey, settleGuardKey,
 				liveBalanceSyncNotePrefix+"%", liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%")
 		}
 		if e != nil {
 			return e
 		}
-		deleted, _ = res.RowsAffected()
-		return nil
+		if n, _ := res.RowsAffected(); n > 0 {
+			deleted += n
+		}
+
+		// 对含非零时区偏移、小写 z 等非标准时间行按真实 UTC 时刻精确裁定，严防负偏移提前失去 72 小时结算保护。
+		nonCanonQuery := `SELECT id, mode, COALESCE(note, ''), balance_adjustment_cu, created_at FROM ledger_records WHERE NOT (` + utcTimelineIsCanonicalSQL + `)`
+		nonCanonArgs := make([]any, 0, 1)
+		if cleanMode != "" {
+			nonCanonQuery = `SELECT id, mode, COALESCE(note, ''), balance_adjustment_cu, created_at FROM ledger_records WHERE mode = ? AND NOT (` + utcTimelineIsCanonicalSQL + `)`
+			nonCanonArgs = append(nonCanonArgs, cleanMode)
+		}
+		rows, qErr := tx.QueryContext(ctx, nonCanonQuery, nonCanonArgs...)
+		if qErr != nil {
+			return qErr
+		}
+		var toDelete []string
+		for rows.Next() {
+			var id, rowMode, note, rawTS string
+			var adj float64
+			if scanErr := rows.Scan(&id, &rowMode, &note, &adj, &rawTS); scanErr != nil {
+				rows.Close()
+				return scanErr
+			}
+			if parsed, ok := parseLedgerTimelineUTC(rawTS); ok {
+				if parsed.After(cutoffTime) {
+					continue
+				}
+				if rowMode == string(core.ModeLive) && !parsed.Before(settleGuardTime) && isProtectedSettlementRecord(note, adj) {
+					continue
+				}
+				toDelete = append(toDelete, id)
+				continue
+			}
+			if rawTS <= cutoffKey {
+				if rowMode == string(core.ModeLive) && rawTS >= settleGuardKey && isProtectedSettlementRecord(note, adj) {
+					continue
+				}
+				toDelete = append(toDelete, id)
+			}
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			rows.Close()
+			return rowsErr
+		}
+		rows.Close()
+
+		for _, id := range toDelete {
+			dRes, dErr := tx.ExecContext(ctx, `DELETE FROM ledger_records WHERE id = ?`, id)
+			if dErr != nil {
+				return dErr
+			}
+			if n, _ := dRes.RowsAffected(); n > 0 {
+				deleted += n
+			}
+		}
+		return tx.Commit()
 	})
 	if err != nil {
 		return 0, fmt.Errorf("清理历史账单流水失败: %w", err)
@@ -656,7 +1132,7 @@ func (s *Service) PruneRecords(ctx context.Context, olderThanDays int, modeParam
 	return deleted, nil
 }
 
-func auditLogFilter(now time.Time, action, actor, statusFilter string, days int) (string, []any) {
+func auditLogBaseFilter(action, actor, statusFilter string) ([]string, []any) {
 	where := make([]string, 0, 4)
 	args := make([]any, 0, 6)
 	if c := strings.TrimSpace(action); c != "" {
@@ -671,6 +1147,11 @@ func auditLogFilter(now time.Time, action, actor, statusFilter string, days int)
 		where = append(where, "status = ?")
 		args = append(args, c)
 	}
+	return where, args
+}
+
+func auditLogFilter(now time.Time, action, actor, statusFilter string, days int) (string, []any) {
+	where, args := auditLogBaseFilter(action, actor, statusFilter)
 	if days > 0 {
 		start, end := UTCDayWindow(now, days)
 		where = append(where, utcTimelineWindowSQL)
@@ -684,7 +1165,7 @@ func auditLogFilter(now time.Time, action, actor, statusFilter string, days int)
 	return whereClause, args
 }
 
-// ListAuditLogs 分页倒序检索系统安全与操作审计日志。
+// ListAuditLogs 在一致只读快照中分页倒序检索系统安全与操作审计日志。
 func (s *Service) ListAuditLogs(
 	ctx context.Context,
 	action, actor, statusFilter string,
@@ -697,16 +1178,92 @@ func (s *Service) ListAuditLogs(
 		offset = 0
 	}
 
-	whereClause, args := auditLogFilter(s.nowUTC(), action, actor, statusFilter, days)
+	now := s.nowUTC()
+	tx, err := s.beginReadSnapshot(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+
+	baseWhere, baseArgs := auditLogBaseFilter(action, actor, statusFilter)
+	nonCanonWhere := append(append([]string(nil), baseWhere...), "NOT ("+utcTimelineIsCanonicalSQL+")")
+	var hasNonCanonical int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT CASE WHEN EXISTS(SELECT 1 FROM audit_logs WHERE `+strings.Join(nonCanonWhere, " AND ")+`) THEN 1 ELSE 0 END`,
+		baseArgs...,
+	).Scan(&hasNonCanonical); err != nil {
+		return nil, 0, err
+	}
+
+	if hasNonCanonical != 0 {
+		where := append([]string(nil), baseWhere...)
+		args := append([]any(nil), baseArgs...)
+		var startDay, endDay time.Time
+		if days > 0 {
+			startDay, endDay = UTCDayWindow(now, days)
+			where = append(where, "(("+utcTimelineWindowSQL+") OR NOT ("+utcTimelineIsCanonicalSQL+"))")
+			args = append(args, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly))
+		}
+		whereClause := ""
+		if len(where) > 0 {
+			whereClause = "WHERE " + strings.Join(where, " AND ")
+		}
+		rows, err := tx.QueryContext(
+			ctx,
+			`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
+			 FROM audit_logs `+whereClause,
+			args...,
+		)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer rows.Close()
+
+		all := make([]AuditLogOut, 0)
+		for rows.Next() {
+			var (
+				a       AuditLogOut
+				metaRaw string
+			)
+			if scanErr := rows.Scan(&a.ID, &a.Actor, &a.Action, &a.Resource, &a.Status, &a.Detail, &metaRaw, &a.CreatedAt); scanErr != nil {
+				return nil, 0, scanErr
+			}
+			if days > 0 {
+				if _, ok := inUTCTimelineWindow(a.CreatedAt, startDay, endDay); !ok {
+					continue
+				}
+			}
+			a.Metadata = make(map[string]any)
+			_ = json.Unmarshal([]byte(metaRaw), &a.Metadata)
+			all = append(all, a)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, 0, err
+		}
+		slices.SortFunc(all, func(a, b AuditLogOut) int {
+			return compareTimelineDesc(a.CreatedAt, a.ID, b.CreatedAt, b.ID)
+		})
+		total := len(all)
+		if offset >= total {
+			return []AuditLogOut{}, total, nil
+		}
+		endIdx := min(total, offset+limit)
+		return all[offset:endIdx], total, nil
+	}
+
+	whereClause, args := auditLogFilter(now, action, actor, statusFilter, days)
 
 	var total int
-	reader := s.store.Reader()
-	if err := reader.QueryRowContext(ctx, "SELECT COUNT(1) FROM audit_logs "+whereClause, args...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(1) FROM audit_logs "+whereClause, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 
 	qArgs := append(append([]any{}, args...), limit, offset)
-	rows, err := reader.QueryContext(
+	rows, err := tx.QueryContext(
 		ctx,
 		`SELECT id, actor, action, resource, status, detail, metadata_json, created_at
 		 FROM audit_logs `+whereClause+`
@@ -731,14 +1288,92 @@ func (s *Service) ListAuditLogs(
 		_ = json.Unmarshal([]byte(metaRaw), &a.Metadata)
 		items = append(items, a)
 	}
-	return items, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
 }
 
 // ExportAuditLogs 从同一份已提交快照取得总数和最多一万条可导出的审计字段。
 func (s *Service) ExportAuditLogs(ctx context.Context, action, actor, statusFilter string, days int) (AuditExportOut, error) {
 	now := s.nowUTC()
+	tx, err := s.beginReadSnapshot(ctx)
+	if err != nil {
+		return AuditExportOut{}, err
+	}
+	defer tx.Rollback()
+
+	baseWhere, baseArgs := auditLogBaseFilter(action, actor, statusFilter)
+	nonCanonWhere := append(append([]string(nil), baseWhere...), "NOT ("+utcTimelineIsCanonicalSQL+")")
+	var hasNonCanonical int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT CASE WHEN EXISTS(SELECT 1 FROM audit_logs WHERE `+strings.Join(nonCanonWhere, " AND ")+`) THEN 1 ELSE 0 END`,
+		baseArgs...,
+	).Scan(&hasNonCanonical); err != nil {
+		return AuditExportOut{}, err
+	}
+
+	if hasNonCanonical != 0 {
+		where := append([]string(nil), baseWhere...)
+		args := append([]any(nil), baseArgs...)
+		var startDay, endDay time.Time
+		if days > 0 {
+			startDay, endDay = UTCDayWindow(now, days)
+			where = append(where, "(("+utcTimelineWindowSQL+") OR NOT ("+utcTimelineIsCanonicalSQL+"))")
+			args = append(args, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly))
+		}
+		whereClause := ""
+		if len(where) > 0 {
+			whereClause = "WHERE " + strings.Join(where, " AND ")
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id, created_at, actor, action, resource, status, detail FROM audit_logs `+whereClause, args...)
+		if err != nil {
+			return AuditExportOut{}, err
+		}
+		defer rows.Close()
+		type auditExportRow struct {
+			id   string
+			item AuditExportItem
+		}
+		all := make([]auditExportRow, 0)
+		for rows.Next() {
+			var row auditExportRow
+			if err := rows.Scan(&row.id, &row.item.CreatedAt, &row.item.Actor, &row.item.Action, &row.item.Resource, &row.item.Status, &row.item.Detail); err != nil {
+				return AuditExportOut{}, err
+			}
+			if days > 0 {
+				if _, ok := inUTCTimelineWindow(row.item.CreatedAt, startDay, endDay); !ok {
+					continue
+				}
+			}
+			if row.item.Actor == "" {
+				row.item.Actor = "系统"
+			}
+			all = append(all, row)
+		}
+		if err := rows.Err(); err != nil {
+			return AuditExportOut{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return AuditExportOut{}, err
+		}
+		slices.SortFunc(all, func(a, b auditExportRow) int {
+			return compareTimelineDesc(a.item.CreatedAt, a.id, b.item.CreatedAt, b.id)
+		})
+		limit := min(len(all), 10000)
+		out := AuditExportOut{ExportedAt: now, WindowDays: days, Total: len(all), Sanitized: true, Items: make([]AuditExportItem, 0, limit)}
+		for i := 0; i < limit; i++ {
+			out.Items = append(out.Items, all[i].item)
+		}
+		return out, nil
+	}
+
 	filter, args := auditLogFilter(now, action, actor, statusFilter, days)
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT created_at, actor, action, resource, status, detail, COUNT(*) OVER()
+	rows, err := tx.QueryContext(ctx, `SELECT created_at, actor, action, resource, status, detail, COUNT(*) OVER()
 		FROM audit_logs `+filter+` ORDER BY `+utcTimelineOrderSQL+` LIMIT 10000`, args...)
 	if err != nil {
 		return AuditExportOut{}, err
@@ -758,6 +1393,9 @@ func (s *Service) ExportAuditLogs(ctx context.Context, action, actor, statusFilt
 	if err := rows.Err(); err != nil {
 		return AuditExportOut{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return AuditExportOut{}, err
+	}
 	return out, nil
 }
 
@@ -774,12 +1412,15 @@ func (s *Service) writeAudit(ctx context.Context, actor, action, resource, statu
 			metaRaw = string(b)
 		}
 	}
-	_, _ = s.store.SQL.ExecContext(
-		ctx,
-		`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, metaRaw, s.nowISO(),
-	)
+	_ = db.RunWithRetry(ctx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(
+			ctx,
+			`INSERT INTO audit_logs (id, actor, action, resource, status, detail, metadata_json, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, metaRaw, s.nowISO(),
+		)
+		return err
+	})
 }
 
 // escapeLikePattern 转义模糊匹配通配符（反斜杠、百分号与下划线），防止用户搜索词被当作 SQL 通配符扩大范围。

@@ -10,9 +10,10 @@ import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatDateTime, maskAccountAlias } from "@/shared/utils/format";
+import { formatDateTime, maskAccountAlias, maskEmail, maskPrivacyText } from "@/shared/utils/format";
 import { currentLoginMarker, loginChangedEvent } from "@/shared/utils/pendingOAuth";
 
+type AccountOut = components["schemas"]["AccountOut"];
 type Environment = components["schemas"]["CLIEnvironmentStart"];
 type Completion = components["schemas"]["CLIEnvironmentCompletion"];
 type Status = components["schemas"]["CLIEnvironmentStatus"];
@@ -27,7 +28,7 @@ interface Draft {
   commandStyle: "service" | "path";
 }
 
-const props = defineProps<{ open: boolean; autoResume: boolean }>();
+const props = defineProps<{ open: boolean; autoResume: boolean; reauthorizeAccount?: AccountOut | null }>();
 const emit = defineEmits<{ (e: "update:open", open: boolean): void; (e: "completed"): void }>();
 const ui = useUiStore();
 
@@ -141,9 +142,14 @@ function setEnvironment(data: Environment): void {
 
 function reportCompletion(id: string, status: string, message?: string): void {
   clearEnvironment(id);
+  const safeMsg = maskPrivacyText(message, ui.privacyMask, [
+    { value: alias.value, kind: "alias" },
+    { value: props.reauthorizeAccount?.alias, kind: "alias" },
+    { value: props.reauthorizeAccount?.email, kind: "email" }
+  ]);
   ui.notify(
     status === "registered" ? "success" : "info",
-    message || (status === "registered" ? "原生命令行授权账号已添加" : "该谷歌账号已在账号池中")
+    safeMsg || (status === "registered" ? "原生命令行授权账号已添加" : "该谷歌账号已在账号池中")
   );
   emit("completed");
   emit("update:open", false);
@@ -182,7 +188,12 @@ function restore(): void {
   window.clearTimeout(expiryTimer);
 
   const stored = safeLocal.getItem(draftKey);
-  if (!stored) return;
+  if (!stored) {
+    if (props.reauthorizeAccount?.alias) {
+      alias.value = props.reauthorizeAccount.alias;
+    }
+    return;
+  }
   let draft: Draft;
   try {
     draft = JSON.parse(stored);
@@ -522,6 +533,21 @@ onBeforeUnmount(() => {
 
     <form id="colab-cli-account" class="auth-body space-y-4" @submit.prevent="submit">
       <template v-if="!environment">
+        <div
+          v-if="reauthorizeAccount"
+          role="note"
+          class="flex items-start gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <Info class="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-300" aria-hidden="true" />
+          <div class="min-w-0 space-y-1">
+            <p class="font-semibold">
+              重新授权原生命令行账号「{{ maskAccountAlias(reauthorizeAccount.alias, ui.privacyMask) }}」（{{ maskEmail(reauthorizeAccount.email, ui.privacyMask) }}）
+            </p>
+            <p class="leading-relaxed opacity-90">
+              请在下方获取新官方授权链接；若提示该谷歌邮箱已在账号池中，请先确认名下无活跃显卡后删除旧条目再完成重新绑定，或在服务器终端刷新对应命令行登录态。
+            </p>
+          </div>
+        </div>
         <div class="auth-note">
           <ShieldCheck class="mt-0.5 h-4 w-4 shrink-0 text-nexus-accent" aria-hidden="true" />
           <div>

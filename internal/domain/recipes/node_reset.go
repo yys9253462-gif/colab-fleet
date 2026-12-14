@@ -95,12 +95,15 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		if s.executor == nil {
 			return NodeResetResponse{}, fmt.Errorf("实时模式未挂载远端执行器，无法重置节点")
 		}
-		script := runtimes.RenderNodeReset(sourceType != "ssh", req.ClearCache)
+		script := runtimes.RenderNodeReset(sourceType != "ssh", req.ClearCache, req.Force)
 		stdout, stderr, code, execErr := s.executor.ExecNodeCommand(ctx, cleanID, script, 90*time.Second)
 		parsed := parseNodeResetOutput(stdout)
 		parsed.Logs = append(parsed.Logs, nonEmptyLines(stderr)...)
 		if execErr != nil || code != 0 || !strings.Contains(stdout, runtimes.NodeResetDoneMarker) {
 			// 进程可能已被部分结束：部署记录仍按"已下线"回写，避免网关继续路由到已死端口。
+			if parsed.KilledProcesses > 0 {
+				s.bumpNodeEpoch(cleanID)
+			}
 			if parsed.KilledProcesses > 0 && len(deps) > 0 {
 				if writeErr := s.stopReplacedAfterFailedDeploy(ctx, deps); writeErr != nil {
 					return NodeResetResponse{}, errors.Join(fmt.Errorf("远端重置未完成（退出码 %d）", code), writeErr)
@@ -116,7 +119,8 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 		out.Logs = append(out.Logs, "离线演练模式：已模拟结束推理进程并清理临时文件")
 	}
 
-	// 远端已确认重置。优先提交停服与密钥回收，不让后续遥测写入失败恢复失效路由。
+	// 远端已确认重置。递增节点代际作废所有在途旧探针，并优先提交停服与密钥回收，不让后续遥测写入失败恢复失效路由。
+	s.bumpNodeEpoch(cleanID)
 	ctx, finish := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer finish()
 	if err := s.stopReplacedAfterFailedDeploy(ctx, deps); err != nil {

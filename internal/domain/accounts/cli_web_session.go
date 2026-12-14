@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +52,9 @@ func (m *managedCLIWebLogin) release() {
 			_ = m.session.Close()
 		}
 		if m.finish != nil {
-			_ = m.finish()
+			if err := m.finish(); err != nil {
+				slog.Warn("回收 CLI 网页托管登录会话状态失败", "environment_id", m.id, "error", colab.RedactSecrets(err.Error()))
+			}
 		}
 	})
 	<-m.released
@@ -185,37 +188,52 @@ func (s *Service) StartCLIWebLogin(ctx context.Context, id string, forceRestart 
 		return out, err
 	}
 
-	dir, finish, err := BeginCLIProfileLogin(ctx, s.store, s.settings.DataDir, id)
+	ttl := expiresTime.Sub(now)
+	if ttl < 60*time.Second {
+		_, _ = s.CancelCLIWebLogin(ctx, id)
+		_ = s.cleanupCLIEnvironments(ctx)
+		return out, fmt.Errorf("%w：CLI 登录环境剩余有效期不足 60 秒，请重新创建登录环境", ErrConflict)
+	}
+	if ttl > colab.DefaultCLILoginSessionTTL {
+		ttl = colab.DefaultCLILoginSessionTTL
+	}
+
+	dir, finish, err := beginCLIProfileLoginAt(ctx, s.store, s.settings.DataDir, id, now)
 	if err != nil {
 		return out, err
 	}
 
 	profile, err := colab.NewCLIProfile(bin, dir)
 	if err != nil {
-		_ = finish()
+		if finishErr := finish(); finishErr != nil {
+			slog.Warn("初始化 CLI 环境失败后归位状态失败", "environment_id", id, "error", colab.RedactSecrets(finishErr.Error()))
+		}
 		return out, err
 	}
-	// 原生命令行网页登录尚无账号独立代理，统一注入面板加密存储的系统默认出口代理。
-	profile.SetDefaultProxy(s.resolveSystemDefaultProxy(ctx))
-
-	ttl := expiresTime.Sub(now)
-	if ttl > colab.DefaultCLILoginSessionTTL {
-		ttl = colab.DefaultCLILoginSessionTTL
+	// 原生命令行网页登录尚无账号独立代理，统一注入面板加密存储的系统默认出口代理；默认代理异常时严阻直连。
+	sysProxy, proxyErr := s.resolveSystemDefaultProxy(ctx)
+	if proxyErr != nil {
+		if finishErr := finish(); finishErr != nil {
+			slog.Warn("默认代理校验失败后归位 CLI 环境状态失败", "environment_id", id, "error", colab.RedactSecrets(finishErr.Error()))
+		}
+		return out, proxyErr
 	}
-	if ttl < 30*time.Second {
-		ttl = 30 * time.Second
-	}
+	profile.SetDefaultProxy(sysProxy)
 
 	session, err := profile.StartWebLogin(ctx, ttl)
 	if err != nil {
-		_ = finish()
+		if finishErr := finish(); finishErr != nil {
+			slog.Warn("启动 CLI 网页登录失败后归位状态失败", "environment_id", id, "error", colab.RedactSecrets(finishErr.Error()))
+		}
 		return out, err
 	}
 
 	// 若该独立环境本身已经完成登录，直接释放会话并走标准登记与同步。
 	if _, already := session.AlreadyAuthorized(); already {
 		_ = session.Close()
-		_ = finish()
+		if finishErr := finish(); finishErr != nil {
+			slog.Warn("CLI 环境已授权分支归位状态失败，后续将由核验探锁兜底", "environment_id", id, "error", colab.RedactSecrets(finishErr.Error()))
+		}
 		comp, compErr := s.completeCLIEnvironment(ctx, id)
 		if compErr != nil {
 			return out, compErr

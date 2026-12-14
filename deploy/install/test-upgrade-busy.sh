@@ -70,4 +70,24 @@ mv "$data/real.db" "$data/nexus_v2.db"
 ln -s "$work/backup.db" "$work/backup-link.db"
 if check_database "$work/backup-link.db" >"$work/result" 2>&1; then echo '门禁未拦截符号链接备份路径'; exit 1; fi
 grep -q '符号链接' "$work/result"
-echo '通过：三种在途抢卡、三种在途训练、部署任务与符号链接均拦截升级，隔离模式下终态允许备份并通过完整性校验。'
+# 15-F-09：拦截父目录符号链接、WAL/SHM/journal 伴生文件符号链接及硬链接数据库。
+mkdir -p "$work/real-data"
+cp "$data/nexus_v2.db" "$work/real-data/nexus_v2.db"
+ln -s "$work/real-data" "$work/linked-data"
+if data="$work/linked-data" check_database >"$work/result" 2>&1; then echo '门禁未拦截符号链接数据父目录'; exit 1; fi
+grep -q '符号链接' "$work/result"
+printf 'sidecar' >"$work/side-target"
+for ext in -wal -shm -journal; do
+  ln -s "$work/side-target" "$data/nexus_v2.db$ext"
+  if check_database >"$work/result" 2>&1; then echo "门禁未拦截伴生符号链接 $ext"; exit 1; fi
+  grep -q '符号链接' "$work/result"
+  rm -f "$data/nexus_v2.db$ext"
+done
+ln "$data/nexus_v2.db" "$work/hardlink.db"
+if check_database >"$work/result" 2>&1; then echo '门禁未拦截硬链接数据库'; exit 1; fi
+rm -f "$work/hardlink.db"
+ln -s "$work/side-target" "$work/backup2.db-wal"
+if check_database "$work/backup2.db" >"$work/result" 2>&1; then echo '门禁未拦截备份伴生符号链接'; exit 1; fi
+grep -q '符号链接' "$work/result"
+rm -f "$work/backup2.db-wal"
+echo '通过：三种在途抢卡、三种在途训练、部署任务、父目录与 WAL/SHM 伴生文件符号链接及硬链接均拦截升级。'

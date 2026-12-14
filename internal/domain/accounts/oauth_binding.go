@@ -154,15 +154,37 @@ func (b *oauthBinding) register(ctx context.Context, tx *sql.Tx, accountID, emai
 	if n == 1 {
 		return nil
 	}
-	var same int
 	if b.targetID != "" {
+		var same int
 		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM google_account_bindings WHERE account_id=? AND mode=? AND email_key=? AND COALESCE(google_subject_hash,'')=?`, accountID, string(b.mode), key, subject).Scan(&same)
 		if err != nil {
 			return err
 		}
+		if same == 1 {
+			return nil
+		}
+		// 早期迁移或历史绑定行缺失 google_subject_hash（库内为 NULL 或空串）时，
+		// 核验新主体哈希未被同模式其他账号占用后原子回填，解除定向重授权死锁。
+		if subject != "" {
+			var usedByOther bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM google_account_bindings WHERE account_id<>? AND mode=? AND google_subject_hash=?)`, accountID, string(b.mode), subject).Scan(&usedByOther); err != nil {
+				return err
+			}
+			if usedByOther {
+				return fmt.Errorf("%w：此 Google 身份或邮箱已绑定，请在原账号上选择「重新授权」", ErrConflict)
+			}
+			upRes, err := tx.ExecContext(ctx, `UPDATE google_account_bindings SET google_subject_hash=?
+				WHERE account_id=? AND mode=? AND email_key=? AND COALESCE(google_subject_hash,'')=''`,
+				subject, accountID, string(b.mode), key)
+			if err != nil {
+				return err
+			}
+			if updated, err := upRes.RowsAffected(); err != nil {
+				return err
+			} else if updated == 1 {
+				return nil
+			}
+		}
 	}
-	if same != 1 {
-		return fmt.Errorf("%w：此 Google 身份或邮箱已绑定，请在原账号上选择「重新授权」", ErrConflict)
-	}
-	return nil
+	return fmt.Errorf("%w：此 Google 身份或邮箱已绑定，请在原账号上选择「重新授权」", ErrConflict)
 }

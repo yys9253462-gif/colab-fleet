@@ -182,7 +182,7 @@ func TestWorkbenchRemoteRootSlash(t *testing.T) {
 	executor := &pythonCaptureExec{}
 	svc.executor = executor
 	_, _ = svc.ListFiles(t.Context(), "demo", "sub")
-	code := "import os,posixpath,json;os.path=posixpath;os.sep='/';os.path.realpath=lambda x: '/' if x=='.' else x;os.listdir=lambda _: [];os.path.isdir=lambda _:True\n" + executor.lastCode
+	code := "import os,posixpath,json;os.supports_dir_fd=set();os.path=posixpath;os.sep='/';os.path.realpath=lambda x: '/' if x=='.' else x;os.listdir=lambda _: [];os.path.isdir=lambda _:True\n" + executor.lastCode
 	cmd := exec.CommandContext(t.Context(), "python", "-I", "-B", "-c", code)
 	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "[]" {
 		t.Fatalf("根目录子项越界误报: %s %v", out, err)

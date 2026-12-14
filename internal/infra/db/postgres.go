@@ -64,8 +64,11 @@ func ValidatePostgresDSN(rawDSN string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w：%s", ErrInvalidPostgresDSN, sanitizePostgresURLParseError(err))
 	}
-	if parsed.User == nil && strings.Contains(parsed.Path, "@") {
-		return "", fmt.Errorf("%w：连接串路径包含异常 @ 符号（若密码含 / 请先执行网址百分号编码）", ErrInvalidPostgresDSN)
+	if hasSuspiciousPostgresURLFragmentOrAt(cleaned, parsed) {
+		return "", fmt.Errorf("%w：连接串包含未转义 # 或异常 @ 符号（若密码含 /、?、#、@ 等特殊字符，请先执行网址百分号编码）", ErrInvalidPostgresDSN)
+	}
+	if parsed.User == nil && strings.HasSuffix(parsed.Host, ":") {
+		return "", fmt.Errorf("%w：连接串端口不能为空（若密码含 ? 或 : 请先执行网址百分号编码）", ErrInvalidPostgresDSN)
 	}
 	host := strings.TrimSpace(parsed.Hostname())
 	if host == "" && strings.TrimSpace(parsed.Query().Get("host")) == "" {
@@ -110,17 +113,38 @@ func sanitizePostgresURLParseError(err error) string {
 	}
 }
 
+func hasSuspiciousPostgresURLFragmentOrAt(cleaned string, parsed *url.URL) bool {
+	if parsed == nil || strings.Contains(cleaned, "#") || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return true
+	}
+	return strings.Contains(parsed.Path, "@") ||
+		strings.Contains(parsed.RawPath, "@") ||
+		strings.Contains(parsed.RawQuery, "@") ||
+		strings.Contains(parsed.Fragment, "@") ||
+		strings.Contains(parsed.RawFragment, "@")
+}
+
 // MaskDSN 对数据库连接串中的密码执行脱敏保护，杜绝在日志或报错中明文泄露凭据。
+// 同时覆盖标准 postgres:// URI、含未转义 #/?/@ 的畸形 URI、非标准协议头 URI 以及 libpq 键值对串（password=...）。
 func MaskDSN(rawDSN string) string {
 	cleaned := strings.TrimSpace(rawDSN)
+	if cleaned == "" {
+		return ""
+	}
 	if !IsPostgresURL(cleaned) {
-		return cleaned
+		return maskNonPostgresDSN(cleaned)
+	}
+	if strings.Contains(cleaned, "#") {
+		return "<invalid-postgres-dsn>"
 	}
 	parsed, err := url.Parse(cleaned)
 	if err != nil {
 		return "<invalid-postgres-dsn>"
 	}
-	if parsed.User == nil && strings.Contains(parsed.Path, "@") {
+	if hasSuspiciousPostgresURLFragmentOrAt(cleaned, parsed) {
+		return "<invalid-postgres-dsn>"
+	}
+	if parsed.User == nil && strings.HasSuffix(parsed.Host, ":") {
 		return "<invalid-postgres-dsn>"
 	}
 	if parsed.User != nil {
@@ -128,8 +152,110 @@ func MaskDSN(rawDSN string) string {
 		if _, hasPwd := parsed.User.Password(); hasPwd {
 			return fmt.Sprintf("%s://%s:***@%s%s", parsed.Scheme, user, parsed.Host, parsed.Path)
 		}
+		return fmt.Sprintf("%s://%s@%s%s", parsed.Scheme, user, parsed.Host, parsed.Path)
 	}
 	return fmt.Sprintf("%s://%s%s", parsed.Scheme, parsed.Host, parsed.Path)
+}
+
+func maskNonPostgresDSN(cleaned string) string {
+	if strings.Contains(cleaned, "://") {
+		if strings.Contains(cleaned, "#") {
+			return "<invalid-postgres-dsn>"
+		}
+		u, err := url.Parse(cleaned)
+		if err != nil {
+			return "<invalid-postgres-dsn>"
+		}
+		if hasSuspiciousPostgresURLFragmentOrAt(cleaned, u) {
+			return "<invalid-postgres-dsn>"
+		}
+		if u.User != nil {
+			user := u.User.Username()
+			if _, hasPwd := u.User.Password(); hasPwd {
+				return fmt.Sprintf("%s://%s:***@%s%s", u.Scheme, user, u.Host, u.Path)
+			}
+			return fmt.Sprintf("%s://%s@%s%s", u.Scheme, user, u.Host, u.Path)
+		}
+		return fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, u.Path)
+	}
+
+	masked, hadSecretKV := maskLibpqPasswordKV(cleaned)
+	if hadSecretKV {
+		return masked
+	}
+	if atIdx := strings.IndexByte(cleaned, '@'); atIdx >= 0 && strings.Contains(cleaned[:atIdx], ":") {
+		return "<invalid-postgres-dsn>"
+	}
+	return cleaned
+}
+
+// maskLibpqPasswordKV 对 libpq 风格键值对连接串中的 password/passwd/pwd 键值（支持单引号、双引号及反斜杠转义）执行原地脱敏。
+func maskLibpqPasswordKV(s string) (string, bool) {
+	var out strings.Builder
+	out.Grow(len(s))
+	i := 0
+	n := len(s)
+	maskedAny := false
+
+	for i < n {
+		// 复制分隔空白或分号。
+		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ';') {
+			out.WriteByte(s[i])
+			i++
+		}
+		if i >= n {
+			break
+		}
+		keyStart := i
+		for i < n && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != ';' {
+			i++
+		}
+		key := s[keyStart:i]
+		wsStart := i
+		for i < n && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= n || s[i] != '=' {
+			out.WriteString(s[keyStart:i])
+			continue
+		}
+		// 写入键名、等号前的空白、等号本身及等号后的空白。
+		out.WriteString(s[keyStart:wsStart])
+		out.WriteString(s[wsStart : i+1])
+		i++ // 跳过 '='
+		for i < n && (s[i] == ' ' || s[i] == '\t') {
+			out.WriteByte(s[i])
+			i++
+		}
+		valStart := i
+		if i < n && (s[i] == '\'' || s[i] == '"') {
+			quote := s[i]
+			i++
+			for i < n {
+				if s[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if s[i] == quote {
+					i++
+					break
+				}
+				i++
+			}
+		} else {
+			for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != ';' {
+				i++
+			}
+		}
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		if lowerKey == "password" || lowerKey == "passwd" || lowerKey == "pwd" {
+			out.WriteString("***")
+			maskedAny = true
+		} else {
+			out.WriteString(s[valStart:i])
+		}
+	}
+	return out.String(), maskedAny
 }
 
 // OpenPostgres 使用 pgx/v5/stdlib 驱动连接外部 PostgreSQL，完成连接池调优、探针验活与顺序版本迁移。
@@ -212,7 +338,8 @@ func (s *Store) Rebind(query string) string {
 }
 
 // RebindQuery 将标准问号（?）占位符按目标方言安全转换为 $1, $2, ...，
-// 严格跳过单引号字符串字面量、双引号标识符与 SQL 单行/块注释内的问号字符。
+// 严格跳过单引号字符串、PostgreSQL 扩展转义串（E'...'）、美元引用（$$...$$ / $tag$...$tag$）、
+// 双引号标识符以及 SQL 单行与嵌套块注释内的问号字符，并支持将 ?? 转义为字面量问号 ?。
 func RebindQuery(dialect Dialect, query string) string {
 	if dialect != DialectPostgres || !strings.ContainsRune(query, '?') {
 		return query
@@ -222,9 +349,11 @@ func RebindQuery(dialect Dialect, query string) string {
 
 	argIdx := 1
 	inSingleQuote := false
+	inEscapeQuote := false
 	inDoubleQuote := false
 	inLineComment := false
-	inBlockComment := false
+	blockCommentDepth := 0
+	dollarTag := ""
 
 	for i := 0; i < len(query); i++ {
 		ch := query[i]
@@ -240,12 +369,49 @@ func RebindQuery(dialect Dialect, query string) string {
 			}
 			continue
 		}
-		if inBlockComment {
-			out.WriteByte(ch)
-			if ch == '*' && next == '/' {
+		if blockCommentDepth > 0 {
+			if ch == '/' && next == '*' {
+				blockCommentDepth++
+				out.WriteByte(ch)
 				out.WriteByte(next)
 				i++
-				inBlockComment = false
+				continue
+			}
+			if ch == '*' && next == '/' {
+				blockCommentDepth--
+				out.WriteByte(ch)
+				out.WriteByte(next)
+				i++
+				continue
+			}
+			out.WriteByte(ch)
+			continue
+		}
+		if dollarTag != "" {
+			if strings.HasPrefix(query[i:], dollarTag) {
+				out.WriteString(dollarTag)
+				i += len(dollarTag) - 1
+				dollarTag = ""
+			} else {
+				out.WriteByte(ch)
+			}
+			continue
+		}
+		if inEscapeQuote {
+			if ch == '\\' && i+1 < len(query) {
+				out.WriteByte(ch)
+				out.WriteByte(next)
+				i++
+				continue
+			}
+			out.WriteByte(ch)
+			if ch == '\'' {
+				if next == '\'' {
+					out.WriteByte(next)
+					i++
+				} else {
+					inEscapeQuote = false
+				}
 			}
 			continue
 		}
@@ -281,16 +447,32 @@ func RebindQuery(dialect Dialect, query string) string {
 			out.WriteByte(next)
 			i++
 		case ch == '/' && next == '*':
-			inBlockComment = true
+			blockCommentDepth = 1
 			out.WriteByte(ch)
 			out.WriteByte(next)
 			i++
+		case (ch == 'E' || ch == 'e') && next == '\'' && (i == 0 || !isSQLIdentChar(query[i-1])):
+			inEscapeQuote = true
+			out.WriteByte(ch)
+			out.WriteByte(next)
+			i++
+		case ch == '$':
+			if tag, ok := matchDollarQuoteTag(query, i); ok {
+				dollarTag = tag
+				out.WriteString(tag)
+				i += len(tag) - 1
+			} else {
+				out.WriteByte(ch)
+			}
 		case ch == '\'':
 			inSingleQuote = true
 			out.WriteByte(ch)
 		case ch == '"':
 			inDoubleQuote = true
 			out.WriteByte(ch)
+		case ch == '?' && next == '?':
+			out.WriteByte('?')
+			i++
 		case ch == '?':
 			out.WriteByte('$')
 			out.WriteString(strconv.Itoa(argIdx))
@@ -300,6 +482,34 @@ func RebindQuery(dialect Dialect, query string) string {
 		}
 	}
 	return out.String()
+}
+
+func isDollarTagStart(ch byte) bool {
+	return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' || ch >= 0x80
+}
+
+func isDollarTagContinue(ch byte) bool {
+	return isDollarTagStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+func matchDollarQuoteTag(query string, pos int) (string, bool) {
+	if pos >= len(query) || query[pos] != '$' {
+		return "", false
+	}
+	if pos+1 < len(query) && query[pos+1] == '$' {
+		return "$$", true
+	}
+	if pos+1 >= len(query) || !isDollarTagStart(query[pos+1]) {
+		return "", false
+	}
+	j := pos + 2
+	for j < len(query) && isDollarTagContinue(query[j]) {
+		j++
+	}
+	if j < len(query) && query[j] == '$' {
+		return query[pos : j+1], true
+	}
+	return "", false
 }
 
 // ValidateDialectCompatibility 校验 SQL 是否包含目标数据库方言不支持的专有语法，便于双库兼容核查。
@@ -313,20 +523,47 @@ func ValidateDialectCompatibility(dialect Dialect, query string) error {
 	}
 	sanitized := stripSQLLiteralsAndComments(trimmed)
 	upper := strings.ToUpper(sanitized)
+	normalized := collapseSQLWhitespace(upper)
 	for _, token := range []struct {
 		pattern string
 		hint    string
 	}{
 		{"INSERT OR REPLACE", "PostgreSQL 不支持 INSERT OR REPLACE，请改用 INSERT ... ON CONFLICT DO UPDATE"},
 		{"INSERT OR IGNORE", "PostgreSQL 不支持 INSERT OR IGNORE，请改用 INSERT ... ON CONFLICT DO NOTHING"},
-		{"PRAGMA ", "PostgreSQL 不支持 SQLite 专有 PRAGMA 指令"},
+		{"INSERT OR ABORT", "PostgreSQL 不支持 SQLite 专有 INSERT OR ABORT 语法"},
+		{"INSERT OR FAIL", "PostgreSQL 不支持 SQLite 专有 INSERT OR FAIL 语法"},
+		{"INSERT OR ROLLBACK", "PostgreSQL 不支持 SQLite 专有 INSERT OR ROLLBACK 语法"},
 	} {
-		if strings.Contains(upper, token.pattern) {
+		if strings.Contains(normalized, token.pattern) {
 			return fmt.Errorf("%w：%s", ErrDialectIncompatible, token.hint)
 		}
 	}
-	if hasSQLWord(upper, "ROWID") {
-		return fmt.Errorf("%w：PostgreSQL 表不包含 SQLite 隐式 rowid 列，请改用显式主键列（如 id）", ErrDialectIncompatible)
+	for _, wordRule := range []struct {
+		word string
+		hint string
+	}{
+		{"PRAGMA", "PostgreSQL 不支持 SQLite 专有 PRAGMA 指令"},
+		{"ROWID", "PostgreSQL 表不包含 SQLite 隐式 rowid 列，请改用显式主键列（如 id）"},
+		{"SQLITE_MASTER", "PostgreSQL 不包含 SQLite 专有元数据表 sqlite_master"},
+		{"SQLITE_SCHEMA", "PostgreSQL 不包含 SQLite 专有元数据表 sqlite_schema"},
+	} {
+		if hasSQLWord(normalized, wordRule.word) {
+			return fmt.Errorf("%w：%s", ErrDialectIncompatible, wordRule.hint)
+		}
+	}
+	for _, fnRule := range []struct {
+		name string
+		hint string
+	}{
+		{"IFNULL", "PostgreSQL 不支持 SQLite 专有 IFNULL 函数，请改用标准 COALESCE"},
+		{"STRFTIME", "PostgreSQL 不支持 SQLite 专有 STRFTIME 函数，请改用标准时间函数"},
+		{"JULIANDAY", "PostgreSQL 不支持 SQLite 专有 JULIANDAY 函数"},
+		{"DATETIME", "PostgreSQL 不支持 SQLite 专有 DATETIME(...) 函数"},
+		{"GROUP_CONCAT", "PostgreSQL 不支持 SQLite 专有 GROUP_CONCAT 函数，请改用 STRING_AGG"},
+	} {
+		if hasSQLFunction(normalized, fnRule.name) {
+			return fmt.Errorf("%w：%s", ErrDialectIncompatible, fnRule.hint)
+		}
 	}
 	if hasUnaliasedFromSubquery(upper) {
 		return fmt.Errorf("%w：PostgreSQL 要求 FROM (...) 派生子查询必须声明别名（如 AS sub）", ErrDialectIncompatible)
@@ -334,14 +571,16 @@ func ValidateDialectCompatibility(dialect Dialect, query string) error {
 	return nil
 }
 
-// stripSQLLiteralsAndComments 剥离 SQL 单/双引号字面量与单行/块注释，保留词法空白与括号结构供静态方言核查使用。
+// stripSQLLiteralsAndComments 剥离 SQL 单/双引号字面量、扩展转义串、美元引用与单行/嵌套块注释，保留词法空白与括号结构供静态方言核查使用。
 func stripSQLLiteralsAndComments(query string) string {
 	var out strings.Builder
 	out.Grow(len(query))
 	inSingle := false
+	inEscape := false
 	inDouble := false
 	inLine := false
-	inBlock := false
+	blockDepth := 0
+	dollarTag := ""
 	for i := 0; i < len(query); i++ {
 		ch := query[i]
 		next := byte(0)
@@ -355,11 +594,41 @@ func stripSQLLiteralsAndComments(query string) string {
 			}
 			continue
 		}
-		if inBlock {
-			if ch == '*' && next == '/' {
-				inBlock = false
-				out.WriteByte(' ')
+		if blockDepth > 0 {
+			if ch == '/' && next == '*' {
+				blockDepth++
 				i++
+				continue
+			}
+			if ch == '*' && next == '/' {
+				blockDepth--
+				if blockDepth == 0 {
+					out.WriteByte(' ')
+				}
+				i++
+			}
+			continue
+		}
+		if dollarTag != "" {
+			if strings.HasPrefix(query[i:], dollarTag) {
+				i += len(dollarTag) - 1
+				dollarTag = ""
+				out.WriteByte(' ')
+			}
+			continue
+		}
+		if inEscape {
+			if ch == '\\' && i+1 < len(query) {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				if next == '\'' {
+					i++
+				} else {
+					inEscape = false
+					out.WriteByte(' ')
+				}
 			}
 			continue
 		}
@@ -391,9 +660,21 @@ func stripSQLLiteralsAndComments(query string) string {
 			out.WriteByte(' ')
 			i++
 		case ch == '/' && next == '*':
-			inBlock = true
+			blockDepth = 1
 			out.WriteByte(' ')
 			i++
+		case (ch == 'E' || ch == 'e') && next == '\'' && (i == 0 || !isSQLIdentChar(query[i-1])):
+			inEscape = true
+			out.WriteByte(' ')
+			i++
+		case ch == '$':
+			if tag, ok := matchDollarQuoteTag(query, i); ok {
+				dollarTag = tag
+				out.WriteByte(' ')
+				i += len(tag) - 1
+			} else {
+				out.WriteByte(ch)
+			}
 		case ch == '\'':
 			inSingle = true
 			out.WriteByte(' ')
@@ -405,6 +686,46 @@ func stripSQLLiteralsAndComments(query string) string {
 		}
 	}
 	return out.String()
+}
+
+func collapseSQLWhitespace(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		prevSpace = false
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func hasSQLFunction(upper, fnName string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(upper[offset:], fnName)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(fnName)
+		leftOK := start == 0 || !isSQLIdentChar(upper[start-1])
+		rightOK := end < len(upper) && !isSQLIdentChar(upper[end])
+		if leftOK && rightOK {
+			pos := skipSQLSpaces(upper, end)
+			if pos < len(upper) && upper[pos] == '(' {
+				return true
+			}
+		}
+		offset = start + 1
+	}
 }
 
 func isSQLIdentChar(ch byte) bool {
@@ -492,6 +813,9 @@ func hasUnaliasedFromSubquery(upper string) bool {
 		if !leftOK || !rightOK {
 			continue
 		}
+		if isExpressionFromContext(upper, start) {
+			continue
+		}
 		pos := skipSQLSpaces(upper, end)
 		if pos >= len(upper) || upper[pos] != '(' {
 			continue
@@ -537,4 +861,37 @@ func hasUnaliasedFromSubquery(upper string) bool {
 			return true
 		}
 	}
+}
+
+// isExpressionFromContext 判断 FROM 是否位于 EXTRACT/TRIM/SUBSTRING/OVERLAY 等标准 SQL 函数括号参数内，
+// 避免误拦 EXTRACT(EPOCH FROM (NOW() - created_at)) 等合法 PostgreSQL 表达式。
+func isExpressionFromContext(upper string, fromStart int) bool {
+	depth := 0
+	for i := fromStart - 1; i >= 0; i-- {
+		switch upper[i] {
+		case ')':
+			depth++
+		case '(':
+			if depth > 0 {
+				depth--
+				continue
+			}
+			j := i - 1
+			for j >= 0 && (upper[j] == ' ' || upper[j] == '\t' || upper[j] == '\r' || upper[j] == '\n') {
+				j--
+			}
+			end := j + 1
+			for j >= 0 && isSQLIdentChar(upper[j]) {
+				j--
+			}
+			fnWord := upper[j+1 : end]
+			switch fnWord {
+			case "EXTRACT", "TRIM", "SUBSTRING", "OVERLAY":
+				return true
+			default:
+				return false
+			}
+		}
+	}
+	return false
 }

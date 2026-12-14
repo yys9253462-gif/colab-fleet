@@ -31,6 +31,7 @@ func (p *CLIProfile) currentDefaultProxy() string {
 func (p *CLIProfile) UsesWebADC() bool { return p.webADC != "" }
 
 // SetDefaultProxy 配置原生命令行默认出口代理（当未传入单次多区域代理桥时生效）。
+// 复用 sanitizeCLIProxyURL 严格校验协议、主机名非空与云元数据黑名单；空串清空配置，非法值忽略以保持既有合法配置。
 func (p *CLIProfile) SetDefaultProxy(proxyURL string) {
 	if p == nil {
 		return
@@ -42,13 +43,8 @@ func (p *CLIProfile) SetDefaultProxy(proxyURL string) {
 		p.defaultProxy = ""
 		return
 	}
-	if strings.ContainsAny(clean, "\r\n\x00 ") {
-		return
-	}
-	lower := strings.ToLower(clean)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "socks5://") || strings.HasPrefix(lower, "socks5h://") {
-		p.defaultProxy = clean
+	if validated, ok := sanitizeCLIProxyURL(clean); ok {
+		p.defaultProxy = validated
 	}
 }
 

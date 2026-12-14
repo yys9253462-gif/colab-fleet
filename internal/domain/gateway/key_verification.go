@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -36,8 +38,13 @@ func (s *Service) VerifyGatewayKeyAnyScopeNoRPM(ctx context.Context, rawKey stri
 
 func (s *Service) verifyGatewayKeyCore(ctx context.Context, rawKey string, allowedScopes []string, consumeRPM bool) (GatewayKey, error) {
 	clean := strings.TrimSpace(rawKey)
-	if !strings.HasPrefix(clean, "sk-nexus-") {
+	if !strings.HasPrefix(clean, "sk-nexus-") || len(clean) > 256 || strings.ContainsRune(clean, 0) {
 		return GatewayKey{}, ErrKeyUnauthorized
+	}
+	for _, r := range clean {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return GatewayKey{}, ErrKeyUnauthorized
+		}
 	}
 	keyHash := core.HashToken(clean)
 	var item GatewayKey
@@ -55,7 +62,8 @@ func (s *Service) verifyGatewayKeyCore(ctx context.Context, rawKey string, allow
 		return GatewayKey{}, ErrKeyUnauthorized
 	}
 	if err != nil {
-		return GatewayKey{}, err
+		slog.Warn("校验网关密钥查询数据库失败", "error", RedactSecretText(err.Error()))
+		return GatewayKey{}, ErrKeyVerifyUnavailable
 	}
 	// ① 先验启用
 	item.Enabled = enabled != 0

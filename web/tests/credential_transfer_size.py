@@ -2,6 +2,7 @@
 import base64
 import json
 import sys
+import unittest
 import urllib.error
 import urllib.request
 from browser_simulation import simulation
@@ -25,7 +26,7 @@ def run(binary):
         for i in range(12):
             acc = {"alias": f"样本{i}", "tier": "free", "role": "compute",
                    "email": f"sample{i}@example.invalid", "status": "active",
-                   "cli_files": {"sample.dat": sample}}
+                   "cli_files": {".local/share/python_keyring/keyring_pass.cfg": sample}}
             payload = {"format": "colab-fleet-accounts", "version": 1, "payload": {"accounts": [acc]}}
             status, data = post(origin, headers, "import", {"bundle": json.dumps(payload)})
             assert status == 200 and data["created"] == 1
@@ -42,5 +43,11 @@ def run(binary):
         assert oversize == 400
 
 
+class CredentialTransferSizeTest(unittest.TestCase):
+    def test_account_bundle_roundtrip_and_oversize_rejection(self):
+        run(BINARY)
+
+
 if __name__ == "__main__":
-    run(sys.argv[1])
+    BINARY = sys.argv.pop(1)
+    unittest.main()

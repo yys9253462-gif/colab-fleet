@@ -24,10 +24,9 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		writeJSONBodyReadError(w, "anthropic", err)
 		return
 	}
-	modelName, _ := payload["model"].(string)
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		writeAnthropicError(w, http.StatusBadRequest, "缺少必填字段 model")
+	modelName, _, modelErrMsg := validateRequestModelName(payload["model"])
+	if modelErrMsg != "" {
+		writeAnthropicError(w, http.StatusBadRequest, modelErrMsg)
 		return
 	}
 	rawMsgs, okMsgs := payload["messages"].([]any)
@@ -83,7 +82,11 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 			}
 			lastErr = sErr
 			if sentHeader {
-				// 响应头已发出，绝不重发或误熔断健康节点
+				// 响应头已发出，绝不重发响应；但上游流中 502 断流/坏帧或 504 空闲超时需计入熔断计数，防坏节点成为流式黑洞。
+				var upErr *UpstreamStatusError
+				if errors.As(sErr, &upErr) && upErr.ShouldTripCircuit {
+					s.RecordNodeFailure(r.Context(), target.NodeID, upErr.Message)
+				}
 				return
 			}
 		} else {
@@ -99,7 +102,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		}
 
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
+			Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			return
 		}
@@ -107,7 +110,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 				Protocol: "anthropic", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode,
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeAnthropicError(w, upErr.StatusCode, upErr.Message)
@@ -122,7 +125,7 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	}
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "anthropic", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway,
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeAnthropicError(w, http.StatusBadGateway, errMsg)
@@ -132,24 +135,28 @@ func writeAnthropicError(w http.ResponseWriter, statusCode int, message string) 
 	writeAnthropicErrorWithCode(w, statusCode, message, "")
 }
 
-func writeAnthropicErrorWithCode(w http.ResponseWriter, statusCode int, message, code string) {
-	errType := "api_error"
+func anthropicErrorType(statusCode int) string {
 	switch statusCode {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
-		errType = "invalid_request_error"
+		return "invalid_request_error"
 	case http.StatusUnauthorized:
-		errType = "authentication_error"
+		return "authentication_error"
 	case http.StatusForbidden:
-		errType = "permission_error"
+		return "permission_error"
 	case http.StatusNotFound:
-		errType = "not_found_error"
+		return "not_found_error"
 	case http.StatusTooManyRequests:
-		errType = "rate_limit_error"
+		return "rate_limit_error"
 	case http.StatusServiceUnavailable, 529:
-		errType = "overloaded_error"
+		return "overloaded_error"
+	default:
+		return "api_error"
 	}
+}
+
+func writeAnthropicErrorWithCode(w http.ResponseWriter, statusCode int, message, code string) {
 	errObj := map[string]string{
-		"type":    errType,
+		"type":    anthropicErrorType(statusCode),
 		"message": RedactSecretText(message),
 	}
 	if strings.TrimSpace(code) != "" {

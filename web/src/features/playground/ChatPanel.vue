@@ -2,7 +2,7 @@
 import { modelFetch } from "./modelFetch";
 import BalanceOrbit from "@/features/dashboard/BalanceOrbit.vue";
 // 对话流式试验场面板（旗舰 2×2 空态示范提问卡、5 套人设高亮、单条编辑重发与删除、清空二次确认、无密钥秒签与可读导出）
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from "vue";
 import {
   ArrowDown,
   ArrowUpRight,
@@ -411,12 +411,34 @@ function handleChatGlobalKeydown(ev: KeyboardEvent): void {
   }
 }
 
-onMounted(() => {
+let globalKeydownBound = false;
+
+function bindChatGlobalKeydown(): void {
+  if (globalKeydownBound) return;
   window.addEventListener("keydown", handleChatGlobalKeydown);
+  globalKeydownBound = true;
+}
+
+function unbindChatGlobalKeydown(): void {
+  if (!globalKeydownBound) return;
+  window.removeEventListener("keydown", handleChatGlobalKeydown);
+  globalKeydownBound = false;
+}
+
+onMounted(() => {
+  bindChatGlobalKeydown();
+});
+
+onActivated(() => {
+  bindChatGlobalKeydown();
+});
+
+onDeactivated(() => {
+  unbindChatGlobalKeydown();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener("keydown", handleChatGlobalKeydown);
+  unbindChatGlobalKeydown();
   stopStreaming();
   if (scrollRafId !== null) {
     window.cancelAnimationFrame(scrollRafId);

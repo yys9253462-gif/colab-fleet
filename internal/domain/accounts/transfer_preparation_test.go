@@ -19,7 +19,14 @@ func (p transferProbe) MarshalJSON() ([]byte, error) {
 }
 
 func transferCLIAccount(alias string) transferAccount {
-	return transferAccount{Alias: alias, Email: alias + "@example.invalid", CLIFiles: map[string]string{"settings.json": "e30="}}
+	return transferAccount{
+		Alias: alias,
+		Email: alias + "@example.invalid",
+		CLIFiles: map[string]string{
+			"settings.json":                                "e30=",
+			".local/share/python_keyring/keyring_pass.cfg": base64.StdEncoding.EncodeToString([]byte("[google_2Dcolab_2Dcli]\noauth_5ftoken = FAKE-PREP-TOKEN-TEST-ONLY\n")),
+		},
+	}
 }
 
 func checkTransferProfiles(t *testing.T, dir string, want int) {
@@ -98,8 +105,14 @@ func TestTransferPreparationCleanup(t *testing.T) {
 		_, err := store.SQL.Exec("CREATE TRIGGER fail_cli BEFORE INSERT ON cli_account_environments WHEN (SELECT alias FROM accounts WHERE id=NEW.account_id)='bad' BEGIN SELECT RAISE(ABORT,'test'); END")
 		qaTransferCheck(t, err)
 		large, bad, good, dup := transferCLIAccount("large"), transferCLIAccount("bad"), transferCLIAccount("good"), transferCLIAccount("dup")
-		large.CLIFiles["extra"] = base64.StdEncoding.EncodeToString(make([]byte, transferMaxCLIBytes))
-		good.CLIFiles["settings.json"] = large.CLIFiles["extra"] + "\r\n"
+		maxPayload := make([]byte, transferMaxCLIBytes)
+		for i := range maxPayload {
+			maxPayload[i] = 'A'
+		}
+		large.CLIFiles["extra"] = base64.StdEncoding.EncodeToString(maxPayload)
+		good.CLIFiles = map[string]string{
+			".local/share/python_keyring/keyring_pass.cfg": base64.StdEncoding.EncodeToString(maxPayload) + "\r\n",
+		}
 		bad.Email, dup.Email = good.Email, good.Email
 		dup.CLIFiles["broken"] = "!"
 		out, _, err := svc.importTransferRows(t.Context(), []transferAccount{large, bad, good, dup})
@@ -110,7 +123,7 @@ func TestTransferPreparationCleanup(t *testing.T) {
 		checkTransferProfiles(t, dir, 1)
 		profile, err := svc.NativeCLIProfile(t.Context(), out.Items[2].AccountID)
 		qaTransferCheck(t, err)
-		info, err := os.Stat(filepath.Join(profile, "settings.json"))
+		info, err := os.Stat(filepath.Join(profile, filepath.FromSlash(targetTransferOSPath(".local/share/python_keyring/keyring_pass.cfg"))))
 		qaTransferCheck(t, err)
 		if info.Size() != transferMaxCLIBytes {
 			t.Fatal("刚好达到上限的 CLI 文件未完整保留")

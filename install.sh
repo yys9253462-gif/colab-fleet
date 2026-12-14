@@ -25,7 +25,7 @@ ip_renew_unit=/etc/systemd/system/colab-fleet-ip-renew
 ip_ca_bundle=/etc/ssl/certs/ca-certificates.crt
 ip_agree=0
 ip_validation=auto ip_webroot='' ip_relay_listen='' ip_method_given=0
-ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot=''
+ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot='' ip_nginx_probe=''
 ip_nginx_recovery_pending=0 ip_nginx_webroot_id=''
 ip_nginx_marker="# $marker · IP 证书临时校验"
 ip_nginx_stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
@@ -148,9 +148,12 @@ public_ipv4() {
     !(a==198 && (b==18 || b==19 || (b==51 && c==100))) && !(a==203 && b==0 && c==113)))
 }
 read_ip_settings() {
-  local extra
+  local extra=''
+  local -a lines=()
   [[ -f $conf/ip-https && ! -L $conf/ip-https ]] || return 1
-  read -r public_ip public_port extra < "$conf/ip-https" || return 1
+  mapfile -t lines < "$conf/ip-https" || return 1
+  ((${#lines[@]} == 1)) || return 1
+  IFS=' ' read -r public_ip public_port extra <<<"${lines[0]}" || return 1
   [[ -z $extra && $public_port != auto ]] && public_ipv4 "$public_ip" && valid_port "$public_port"
 }
 # IP_METHOD_BEGIN
@@ -231,25 +234,31 @@ show_ip_ports() {
   done
 }
 suggest_relay_listen() {
-  local gw='' sock=${docker_sock:-/run/docker.sock}
+  local gw='' cid='' sock=${docker_sock:-/run/docker.sock}
   if command -v docker >/dev/null 2>&1 && [[ -S $sock ]]; then
-    # 按空格与逗号拆项并以字面量前缀匹配 0.0.0.0:80-> 与 <公网IP>:80->（无前置冒号且点号精确匹配）。
-    gw=$(docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null |
+    # 隔离继承的远程 Docker 上下文并固定本机宿主套接字，仅匹配 TCP 80 端口映射。
+    cid=$(env -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+      DOCKER_HOST="unix://$sock" DOCKER_CONFIG=/proc/self \
+      docker ps --format '{{.ID}} {{.Ports}}' 2>/dev/null |
       awk -v ip="${public_ip:-}" '
         {
           id = $1
           sub(/^[^[:space:]]+[[:space:]]*/, "")
           n = split($0, items, /[[:space:],]+/)
           for (i = 1; i <= n; i++) {
-            if (index(items[i], "0.0.0.0:80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1)) {
+            if (items[i] ~ /\/tcp$/ && (index(items[i], "0.0.0.0:80->") == 1 || (ip != "" && index(items[i], ip ":80->") == 1))) {
               print id
               exit
             }
           }
         }
-      ' |
-      xargs -r docker inspect --format '{{range .NetworkSettings.Networks}}{{if .Gateway}}{{.Gateway}}{{"\n"}}{{end}}{{end}}' 2>/dev/null |
-      awk '/^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/{print; exit}' || true)
+      ' || true)
+    if [[ -n $cid ]]; then
+      gw=$(env -u DOCKER_CONTEXT -u DOCKER_TLS_VERIFY -u DOCKER_CERT_PATH \
+        DOCKER_HOST="unix://$sock" DOCKER_CONFIG=/proc/self \
+        docker inspect --format '{{range .NetworkSettings.Networks}}{{if .Gateway}}{{.Gateway}}{{"\n"}}{{end}}{{end}}' -- "$cid" 2>/dev/null |
+        awk '/^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/{print; exit}' || true)
+    fi
   fi
   if [[ -n $gw ]]; then printf '%s:18080\n' "$gw"; else printf '127.0.0.1:18080\n'; fi
 }
@@ -277,12 +286,13 @@ ask_ip_method() {
     say '原验证方式无法读取，请重新选择。取消会保留原设置。'
     ip_validation=auto ip_webroot='' ip_relay_listen=''
   fi
-  case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; reuse) default=5;; relay) default=6;; caddy) default=1;; esac
+  case $ip_validation in auto) default=1;; http) default=2;; alpn) default=3;; webroot) default=4;; reuse) default=5;; relay) default=6;; caddy) default=7;; esac
   show_ip_ports
   say '  [1] 自动（推荐：空闲 80/443 → 复用网站 → Caddy/Nginx 零停机协作）'
   say '  [2] 只用 80（HTTP-01）    [3] 只用 443（TLS-ALPN-01）'
   say '  [4] 手动指定网站目录      [5] 只自动复用网站（不监听端口）'
   say '  [6] 反代转发协作（免挂载目录，适用于 Docker/NPM/Traefik/自定义反代）'
+  say '  [7] 仅用 Caddy 零停机内存协作（不改磁盘配置、不重启容器）'
   say '  [0] 取消，原设置不变'
   while :; do
     choice=$(ask '选择验证方式，后续续期也会使用' "$default")
@@ -291,6 +301,7 @@ ask_ip_method() {
       2) ip_validation=http ip_webroot='' ip_relay_listen=''; break;;
       3) ip_validation=alpn ip_webroot='' ip_relay_listen=''; break;;
       5) ip_validation=reuse ip_webroot='' ip_relay_listen=''; break;;
+      7) ip_validation=caddy ip_webroot='' ip_relay_listen=''; break;;
       4) say '请填公网 IP 默认网站在宿主机上的实际根目录，不要包含 .well-known/acme-challenge。'
          say '需要能从公网 http://该IP/.well-known/acme-challenge/ 读取该目录下的验证文件。'
          path=$(ask '网站根目录（例如 /var/www/html，输入 0 取消）' "$ip_webroot")
@@ -310,7 +321,7 @@ ask_ip_method() {
          fi
          say '请输入合法的本机回环或私网 IPv4:端口（端口 1024 至 65535），不要填 0.0.0.0 或公网 IP。';;
       0) say '已取消，原设置不变。'; exit 0;;
-      *) say '请输入 0 至 6 之间的选项。';;
+      *) say '请输入 0 至 7 之间的选项。';;
     esac
   done
 }
@@ -601,10 +612,29 @@ cleanup() {
   fi
   if ((rollback_nginx)); then nginx_restore; fi
   if ((rollback_proxy)); then
-    cp -p -- "$tmp/Caddyfile.before" "$caddyfile"
-    if ((had_site)); then cp -p -- "$tmp/site.before" "$site"; else rm -f -- "$site"; fi
-    if ((previously_active)); then systemctl reload caddy || say '需要手工检查 Caddy 重载'; else systemctl stop caddy || true; fi
-    say '已还原本次操作之前的反代配置。'
+    local caddy_restored=1
+    cp -p -- "$tmp/Caddyfile.before" "$caddyfile" || caddy_restored=0
+    if ((had_site)); then
+      cp -p -- "$tmp/site.before" "$site" || caddy_restored=0
+    else
+      rm -f -- "$site" || caddy_restored=0
+    fi
+    if ((caddy_restored)); then
+      if ((previously_active)); then
+        if systemctl reload caddy; then
+          say '已还原本次操作之前的反代配置。'
+        else
+          preserve_tmp=1
+          say "已还原反代文件，但重载 Caddy 失败。原配置副本保留在 $tmp，请手工核对 $caddyfile 并执行 sudo systemctl reload caddy。" >&2
+        fi
+      else
+        systemctl stop caddy || true
+        say '已还原本次操作之前的反代配置。'
+      fi
+    else
+      preserve_tmp=1
+      say "自动还原 Caddy 配置失败。安装器已保留 $tmp 中的原配置副本，请手工恢复 $caddyfile 与 $site 后执行 sudo caddy validate --config $caddyfile && sudo systemctl reload caddy。" >&2
+    fi
   fi
   if ((!preserve_tmp)); then rm -rf -- "$tmp"; fi
   exit "$code"
@@ -629,7 +659,7 @@ base_tools() {
 occupied() { [[ -n $(ss -H -lnt "sport = :$1") ]]; }
 select_port() {
   local preferred=$port
-  port=$(python3 - "$preferred" "${public_port:-}" <<'PY'
+  port=$(python3 -I - "$preferred" "${public_port:-}" <<'PY'
 import errno, socket, subprocess, sys
 start = 8765 if sys.argv[1] == "auto" else int(sys.argv[1])
 time_wait = None
@@ -675,7 +705,7 @@ latest_release_tag() {
     die '读取 GitHub 发行版失败。请检查网络连接，或在终端用 --tag 指定发行版本。'
   case "$status" in
     200)
-      value=$(python3 - "$tmp/latest.json" <<'PY'
+      value=$(python3 -I - "$tmp/latest.json" <<'PY'
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as file:
@@ -697,7 +727,7 @@ PY
       fi;;
     403|429)
       if [[ $status == 403 ]]; then
-        python3 - "$tmp/latest.headers" "$tmp/latest.json" <<'PY' || die 'GitHub 拒绝读取发行信息，请检查仓库和访问权限。'
+        python3 -I - "$tmp/latest.headers" "$tmp/latest.json" <<'PY' || die 'GitHub 拒绝读取发行信息，请检查仓库和访问权限。'
 import json, re, sys
 from pathlib import Path
 
@@ -793,10 +823,10 @@ install_cli() {
     uv_options+=(--reinstall)
   fi
   # 只有系统 Python 低于 3.12 时才额外创建引导环境。
-  if ! python3 -c 'import sys; sys.exit(sys.version_info < (3,12))'; then env_dir=$app/cli-bootstrap; fi
-  if ! python3 -m venv "$env_dir"; then
+  if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3,12))'; then env_dir=$app/cli-bootstrap; fi
+  if ! python3 -I -m venv "$env_dir"; then
     apt_install python3-venv
-    python3 -m venv "$env_dir" || die '无法创建 Python 虚拟环境，请检查 python3-venv 是否与系统 Python 版本匹配。'
+    python3 -I -m venv "$env_dir" || die '无法创建 Python 虚拟环境，请检查 python3-venv 是否与系统 Python 版本匹配。'
   fi
   if [[ $env_dir == "$app/cli" ]]; then
     "$env_dir/bin/python" -m pip --disable-pip-version-check install "${pip_options[@]}" 'google-colab-cli==0.8.1' keyrings.alt
@@ -830,7 +860,7 @@ health() {
   runuser -u "$user" -- ss -H -lntp "sport = :$port" |
     awk -v addr="127.0.0.1:$port" -v owner="pid=$pid," '$4==addr && index($0,owner){ok=1} END{exit !ok}' || return 1
   curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/health" |
-    python3 -c 'import json,sys; h=json.load(sys.stdin); norm=lambda v: v[1:] if v.startswith("v") else v; sys.exit(h["status"]!="ok" or (sys.argv[1]!="" and norm(h["version"])!=norm(sys.argv[1])))' "$1" &&
+    python3 -I -c 'import json,sys; h=json.load(sys.stdin); norm=lambda v: v[1:] if v.startswith("v") else v; sys.exit(h["status"]!="ok" or (sys.argv[1]!="" and norm(h["version"])!=norm(sys.argv[1])))' "$1" &&
     curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/ready" >/dev/null
 }
 wait_health() {
@@ -851,24 +881,56 @@ access_hint() {
 }
 ensure_admin() {
   python3 -I - "$port" "$data/nexus_v2.db" <<'PY'
-import getpass, json, pathlib, sqlite3, sys, urllib.request
+import getpass, json, os, pathlib, sqlite3, stat, sys, urllib.request
 from contextlib import closing
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 base = "http://127.0.0.1:" + sys.argv[1] + "/api/auth/"
-def initialized():
-    with opener.open(base + "status", timeout=5) as response:
-        status = json.load(response)
-        if status.get("initialized") is not True:
-            return False
-        # 匿名状态不会披露默认口令标志，只读核对安装器管理的本机库。
-        path = pathlib.Path(sys.argv[2])
-        if path.is_symlink() or not path.is_file():
+def inspect_safe_db(path):
+    parent = path.parent
+    if parent.is_symlink() or not parent.is_dir() or parent.resolve() != parent.absolute():
+        sys.exit("无法核实本机管理员初始化状态（数据目录路径异常或为符号链接），已停止开放公网。")
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        sys.exit("无法核实本机管理员初始化状态（数据目录异常或为符号链接），已停止开放公网。")
+    try:
+        dir_stat = os.fstat(dir_fd)
+        parent_lstat = os.lstat(parent)
+        if (dir_stat.st_dev, dir_stat.st_ino) != (parent_lstat.st_dev, parent_lstat.st_ino):
+            sys.exit("无法核实本机管理员初始化状态（数据目录在检查期间发生变化），已停止开放公网。")
+        try:
+            main_info = os.lstat(path.name, dir_fd=dir_fd)
+        except OSError:
             sys.exit("无法核实本机管理员初始化状态，已停止开放公网。")
+        if stat.S_ISLNK(main_info.st_mode) or not stat.S_ISREG(main_info.st_mode) or main_info.st_nlink != 1:
+            sys.exit("无法核实本机管理员初始化状态（数据库文件异常或为符号链接），已停止开放公网。")
+        for suffix in ("-wal", "-shm", "-journal"):
+            try:
+                side_info = os.lstat(path.name + suffix, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                sys.exit("无法核实本机管理员初始化状态（数据库伴生文件异常），已停止开放公网。")
+            if stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode) or side_info.st_nlink != 1:
+                sys.exit("无法核实本机管理员初始化状态（数据库伴生文件为符号链接或硬链接），已停止开放公网。")
         try:
             with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
                 state = db.execute("SELECT using_default_password FROM admin_auth WHERE id=1").fetchone()
         except sqlite3.Error:
             sys.exit("无法读取本机管理员初始化状态，已停止开放公网。")
+        after_info = os.lstat(path.name, dir_fd=dir_fd)
+        if (after_info.st_dev, after_info.st_ino) != (main_info.st_dev, main_info.st_ino) or after_info.st_nlink != 1:
+            sys.exit("无法核实本机管理员初始化状态（数据库文件在读取期间发生变化），已停止开放公网。")
+        return state
+    finally:
+        os.close(dir_fd)
+def initialized():
+    with opener.open(base + "status", timeout=5) as response:
+        status = json.load(response)
+        if status.get("initialized") is not True:
+            return False
+        # 匿名状态不会披露默认口令标志，只读核对安装器管理的本机库及其父目录、WAL/SHM 伴生文件。
+        state = inspect_safe_db(pathlib.Path(sys.argv[2]))
         if state != (0,) or status.get("using_default_password"):
             sys.exit("请通过 SSH 转发登录并更改默认口令，再开放公网入口。")
         return True
@@ -945,10 +1007,19 @@ WantedBy=timers.target
 UNIT
 }
 ip_require_support() {
+  local help_out=''
   [[ -x $app/install.sh && -x $app/colab-nexus ]] &&
-    grep -Fq -- 'auto|http|alpn|reuse' "$app/install.sh" &&
-    "$app/colab-nexus" ip-certificate --help 2>&1 | grep -F -- 'reuse' >/dev/null ||
+    help_out=$("$app/colab-nexus" ip-certificate --help 2>&1) ||
     die '当前面板尚不支持自动复用网站。请先选 4 升级，再选 9。'
+  grep -Fq -- 'auto|http|alpn|reuse' "$app/install.sh" &&
+    grep -Fq -- 'reuse' <<<"$help_out" ||
+    die '当前面板尚不支持自动复用网站。请先选 4 升级，再选 9。'
+  if [[ ${ip_validation:-auto} == caddy || ${ip_validation:-auto} == relay ]]; then
+    grep -Fq -- 'auto|http|alpn|reuse|caddy' "$app/install.sh" &&
+      grep -Fq -- "$ip_validation" <<<"$help_out" &&
+      { [[ $ip_validation != relay ]] || grep -Fq -- 'relay-listen' <<<"$help_out"; } ||
+      die "当前面板尚不支持 $ip_validation 反代协作验证。请先选 4 升级，再选 9。"
+  fi
   local ext path overrides
   for ext in timer service; do
     path=$(systemctl show -p FragmentPath --value "colab-fleet-ip-renew.$ext") || die '无法检查续期服务归属。'
@@ -1028,6 +1099,72 @@ ip_nginx_remove_webroot() {
   [[ ! -L $dir/.well-known && ! -L $dir/.well-known/acme-challenge ]] || return 0
   rmdir -- "$dir/.well-known/acme-challenge" "$dir/.well-known" "$dir" 2>/dev/null || true
 }
+# 确保重载时刻越过目录与文件 st_ctime 所在的内核 SC_CLK_TCK 滴答，避免新工作进程启动时刻向下取整后撞上布局时间门禁。
+ip_nginx_wait_clock_tick() {
+  python3 -I - "$@" <<'PY'
+import os, sys, time
+from pathlib import Path
+times = []
+for raw in sys.argv[1:]:
+    if not raw:
+        continue
+    p = Path(raw)
+    try:
+        times.append(max(p.stat().st_ctime, p.lstat().st_ctime))
+    except OSError:
+        continue
+if not times:
+    sys.exit(0)
+step = 1.0 / max(1, os.sysconf("SC_CLK_TCK"))
+target = max(times) + 2.5 * step
+wait = target - time.time()
+if 0 < wait <= 0.5:
+    time.sleep(wait)
+PY
+}
+# 宿主机 nginx -s reload 为异步发信号；重载后轮询确认新工作进程已接管且启动时刻严格晚于目录 st_ctime。
+ip_nginx_wait_reload_settled() {
+  local pid=''
+  pid=$(systemctl show -p MainPID --value nginx 2>/dev/null) || pid=''
+  [[ $pid =~ ^[1-9][0-9]*$ && -r /proc/$pid/task/$pid/children ]] || return 0
+  python3 -I - "$pid" "$@" <<'PY'
+import os, sys, time
+from pathlib import Path
+pid = sys.argv[1]
+master = Path("/proc") / pid
+targets = [Path(raw) for raw in sys.argv[2:] if raw]
+max_ctime = 0.0
+for p in targets:
+    try:
+        max_ctime = max(max_ctime, p.stat().st_ctime, p.lstat().st_ctime)
+    except OSError:
+        continue
+if max_ctime <= 0.0:
+    sys.exit(0)
+clk = os.sysconf("SC_CLK_TCK")
+deadline = time.monotonic() + 5.0
+while True:
+    boot = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME)
+    started = []
+    try:
+        children = (master / "task" / pid / "children").read_text().split()
+    except OSError:
+        sys.exit(1)
+    for child in children:
+        try:
+            proc = Path("/proc") / child
+            if (proc / "cmdline").read_bytes().rstrip(b"\0") == b"nginx: worker process":
+                ticks = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+                started.append(boot + ticks / clk)
+        except (FileNotFoundError, ProcessLookupError, OSError, ValueError, IndexError):
+            continue
+    if started and min(started) > max_ctime:
+        sys.exit(0)
+    if time.monotonic() >= deadline:
+        sys.exit("等待宿主机 Nginx 新工作进程接管超时（启动时刻未越过目录修改时间）。")
+    time.sleep(0.05)
+PY
+}
 ip_nginx_clean_stale() {
   local stale=$1 expected_marker="${ip_nginx_marker:-# $marker · IP 证书临时校验}" first_line=''
   [[ -e $stale || -L $stale ]] || return 0
@@ -1046,9 +1183,12 @@ ip_nginx_clean_stale() {
 }
 ip_nginx_cleanup() {
   [[ -n ${ip_nginx_challenge:-} ]] || return 0
-  local file=$ip_nginx_challenge expected=${ip_nginx_expected_layout:-} reloaded=${ip_nginx_reloaded:-0} webroot=${ip_nginx_webroot:-}
-  local rc=0 current layout_err="$tmp/ip-nginx-cleanup-layout.err" test_log="$tmp/ip-nginx-cleanup-test.log"
-  ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot=''
+  local file=$ip_nginx_challenge expected=${ip_nginx_expected_layout:-} reloaded=${ip_nginx_reloaded:-0} webroot=${ip_nginx_webroot:-} probe=${ip_nginx_probe:-}
+  local rc=0 current layout_err="$tmp/ip-nginx-cleanup-layout.err" test_log="$tmp/ip-nginx-cleanup-test.log" settle_err="$tmp/ip-nginx-cleanup-settle.err"
+  ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot='' ip_nginx_probe=''
+  if [[ -n $probe && ! -L $probe && -f $probe ]]; then
+    rm -f -- "$probe" || true
+  fi
   if [[ -L $file || ! -f $file ]] || ! cmp -s -- "$tmp/ip-nginx-challenge.conf" "$file" || ! rm -- "$file"; then
     say "警告：临时校验文件 $file 已变化或无法删除，未自动重载。请核对后手工清理。" >&2
     rc=1
@@ -1068,9 +1208,16 @@ ip_nginx_cleanup() {
         cat -- "$test_log" >&2 || true
         say '请修复后执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
         rc=1
-      elif ! systemctl reload nginx; then
-        say '警告：清理宿主机 Nginx 临时校验文件后重载宿主机 Nginx 失败，内存可能仍保留已删除的临时站点。请执行 sudo nginx -t && sudo systemctl reload nginx 排查。' >&2
-        rc=1
+      else
+        ip_nginx_wait_clock_tick "${file%/*}" || true
+        if ! systemctl reload nginx; then
+          say '警告：清理宿主机 Nginx 临时校验文件后重载宿主机 Nginx 失败，内存可能仍保留已删除的临时站点。请执行 sudo nginx -t && sudo systemctl reload nginx 排查。' >&2
+          rc=1
+        elif ! ip_nginx_wait_reload_settled "${file%/*}" 2>"$settle_err"; then
+          say "警告：清理宿主机 Nginx 临时校验文件后等待新工作进程接管失败：$(cat "$settle_err" 2>/dev/null)" >&2
+          say '请执行 sudo nginx -t && sudo systemctl reload nginx 确认已加载最新配置。' >&2
+          rc=1
+        fi
       fi
     else
       say '警告：清理宿主机 Nginx 临时校验文件后缺少布局快照，无法自动重载。请执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
@@ -1080,11 +1227,13 @@ ip_nginx_cleanup() {
   return "$rc"
 }
 issue_ip_via_host_nginx() {
-  local out=$1 layout nginx_site_path nginx_v6_http ip_webroot_tmp challenge receipt attempt rc=1
+  # 本函数在 if 条件上下文中执行，Bash 会禁用 set -e，所有关键步骤必须显式判断返回码。
+  local out=$1 layout nginx_site_path nginx_v6_http ip_webroot_tmp challenge='' receipt='' attempt rc=1
   local expected_marker="${ip_nginx_marker:-# $marker · IP 证书临时校验}"
-  local layout_err="$tmp/ip-nginx-layout.err" snap_err="$tmp/ip-nginx-snapshot.err" dir stale
+  local layout_err="$tmp/ip-nginx-layout.err" snap_err="$tmp/ip-nginx-snapshot.err" settle_err="$tmp/ip-nginx-mount-settle.err" dir stale
   local -a settings stale_dirs
   ip_nginx_recovery_pending=0
+  ip_nginx_probe=''
   command -v nginx >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 || return 1
   ss -Hlntp '( sport = :80 )' 2>/dev/null | grep -F '"nginx"' >/dev/null || return 1
   declare -F nginx_layout >/dev/null || return 1
@@ -1093,7 +1242,7 @@ issue_ip_via_host_nginx() {
   else
     stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
   fi
-  # 删除前检查配置和包含目录的修改时间。残留文件与本次挂载共用一次经过布局核验的重载。
+  # 删除前先经布局与时间门禁核查，拦截未发布草稿配置；残留清理与本次挂载共用一次受控重载。
   if ! layout=$(domain=$public_ip nginx_layout ip-add 2>"$layout_err"); then
     if [[ -s $layout_err ]]; then
       say "宿主机 Nginx 临时校验未通过布局检查：$(cat "$layout_err")" >&2
@@ -1103,7 +1252,7 @@ issue_ip_via_host_nginx() {
     return 1
   fi
   mapfile -t settings <<<"$layout"
-  [[ ${#settings[@]} == 4 && -n ${settings[3]} ]] || return 1
+  [[ ${#settings[@]} == 4 && -n ${settings[0]} && -n ${settings[3]} ]] || return 1
   nginx_site_path=${settings[0]} nginx_v6_http=${settings[1]} ip_nginx_expected_layout=${settings[3]}
   local challenge_conf=${nginx_site_path%/*}/zzzz-colab-fleet-ip-challenge.conf
   for dir in "${stale_dirs[@]}"; do
@@ -1117,14 +1266,21 @@ issue_ip_via_host_nginx() {
     ip_nginx_clean_stale "$challenge_conf" || return 1
     [[ ! -e $challenge_conf && ! -L $challenge_conf ]] || return 1
   fi
-  # 每次使用独立目录，绝不修改或删除原网站已有的目录和权限。
+  # 每次使用独立目录，绝不修改或删除原网站已有的目录和权限；逐级校验父目录与子目录非符号链接。
   local base=${ip_nginx_webroot_base:-/var/www/colab-fleet-ip-acme}
-  [[ ! -L $base ]] || return 1
-  mkdir -p -m 0755 -- "${base%/*}" || return 1
+  local base_parent=${base%/*}
+  [[ -n $base_parent && ! -L $base_parent && ! -L $base ]] || return 1
+  mkdir -p -m 0755 -- "$base_parent" || return 1
+  [[ ! -L $base_parent && -d $base_parent ]] || return 1
   ip_webroot_tmp=$(mktemp -d -- "$base-XXXXXXXX") || return 1
-  ip_nginx_webroot_id=$(stat -c '%d:%i' "$ip_webroot_tmp") || return 1
+  if ! ip_nginx_webroot_id=$(stat -c '%d:%i' "$ip_webroot_tmp") || [[ -z $ip_nginx_webroot_id ]]; then
+    rmdir -- "$ip_webroot_tmp" 2>/dev/null || true
+    ip_nginx_webroot_id=''
+    return 1
+  fi
   if ! chmod 0755 "$ip_webroot_tmp" ||
-      ! install -d -m 0755 "$ip_webroot_tmp/.well-known" "$ip_webroot_tmp/.well-known/acme-challenge"; then
+      ! install -d -m 0755 "$ip_webroot_tmp/.well-known" "$ip_webroot_tmp/.well-known/acme-challenge" ||
+      [[ -L $ip_webroot_tmp || -L $ip_webroot_tmp/.well-known || -L $ip_webroot_tmp/.well-known/acme-challenge || ! -d $ip_webroot_tmp/.well-known/acme-challenge ]]; then
     ip_nginx_remove_webroot "$ip_webroot_tmp"
     return 1
   fi
@@ -1140,7 +1296,15 @@ issue_ip_via_host_nginx() {
 }
 NGINX
   } > "$tmp/ip-nginx-challenge.conf" || { ip_nginx_remove_webroot "$ip_webroot_tmp"; return 1; }
-  if ! (set -C; umask 022; cat "$tmp/ip-nginx-challenge.conf" >"$challenge_conf"); then
+  if ! (
+    set -C
+    umask 022
+    exec 3>"$challenge_conf"
+    if ! cat "$tmp/ip-nginx-challenge.conf" >&3; then
+      rm -f -- "$challenge_conf"
+      exit 1
+    fi
+  ); then
     ip_nginx_remove_webroot "$ip_webroot_tmp"
     return 1
   fi
@@ -1156,31 +1320,45 @@ NGINX
   elif ! nginx -t >"$tmp/ip-nginx-test.log" 2>&1; then
     say '宿主机 Nginx 临时校验配置未通过 nginx -t，已回滚临时文件：' >&2
     cat -- "$tmp/ip-nginx-test.log" >&2 || true
-  elif ! systemctl reload nginx; then
-    say '宿主机 Nginx 重载临时校验配置失败，已回滚临时文件。请检查 sudo nginx -t 与 sudo journalctl -u nginx -n 30。' >&2
   else
-    ip_nginx_reloaded=1
-    if ! challenge=$(mktemp "$ip_webroot_tmp/.well-known/acme-challenge/fleet-ip-XXXXXXXX") ||
-        ! printf '%s' "${challenge##*/}" > "$challenge" || ! chmod 0644 "$challenge"; then
-      [[ -z $challenge ]] || rm -f -- "$challenge"
-      ip_nginx_cleanup || ip_nginx_recovery_pending=1
-      return 1
-    fi
-    receipt=''
-    for attempt in {1..15}; do
-      receipt=$(curl -q --noproxy '*' -fsS --max-time 2 -H "Host: $public_ip" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
-      if [[ $receipt == "${challenge##*/}" ]]; then break; fi
-      sleep .2
-    done
-    rm -f -- "$challenge"
-    if [[ $receipt == "${challenge##*/}" ]]; then
-      say '检测到宿主机 Nginx 占用 80 端口，已挂载独立临时公网 IP 验证配置（零停机，签完即自动还原）。'
-      if "$app/colab-nexus" ip-certificate --ip "$public_ip" --account-dir "$ip_acme_dir" \
-          --tls-dir "$ip_dir" --agree-tos --validation webroot --webroot "$ip_webroot_tmp" >"$out"; then
-        rc=0
-      fi
+    ip_nginx_wait_clock_tick "$challenge_conf" "${challenge_conf%/*}" || true
+    if ! systemctl reload nginx; then
+      say '宿主机 Nginx 重载临时校验配置失败，已回滚临时文件。请检查 sudo nginx -t 与 sudo journalctl -u nginx -n 30。' >&2
     else
-      say '宿主机 Nginx 临时校验自检未命中本机验证文件，已取消下单并还原配置。' >&2
+      ip_nginx_reloaded=1
+      if ! ip_nginx_wait_reload_settled "$challenge_conf" "${challenge_conf%/*}" 2>"$settle_err"; then
+        say "宿主机 Nginx 挂载临时校验后等待新工作进程接管失败：$(cat "$settle_err" 2>/dev/null)" >&2
+      else
+        challenge=$(mktemp "$ip_webroot_tmp/.well-known/acme-challenge/fleet-ip-XXXXXXXX") || challenge=''
+        if [[ -z $challenge || -z ${challenge##*/} || -L $challenge || ! -f $challenge ]]; then
+          say '创建宿主机 Nginx 临时自检探针失败，已取消下单并还原配置。' >&2
+        else
+          ip_nginx_probe=$challenge
+          if ! printf '%s' "${challenge##*/}" > "$challenge" || ! chmod 0644 "$challenge"; then
+            say '写入宿主机 Nginx 临时自检探针失败，已取消下单并还原配置。' >&2
+            rm -f -- "$challenge" || true
+            ip_nginx_probe=''
+          else
+            receipt=''
+            for attempt in {1..15}; do
+              receipt=$(curl -q --noproxy '*' -fsS --max-time 2 -H "Host: $public_ip" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
+              if [[ -n "${challenge##*/}" && "$receipt" == "${challenge##*/}" ]]; then break; fi
+              sleep .2
+            done
+            rm -f -- "$challenge" || true
+            ip_nginx_probe=''
+            if [[ -n "${challenge##*/}" && "$receipt" == "${challenge##*/}" ]]; then
+              say '检测到宿主机 Nginx 占用 80 端口，已挂载独立临时公网 IP 验证配置（零停机，签完即自动还原）。'
+              if "$app/colab-nexus" ip-certificate --ip "$public_ip" --account-dir "$ip_acme_dir" \
+                  --tls-dir "$ip_dir" --agree-tos --validation webroot --webroot "$ip_webroot_tmp" >"$out"; then
+                rc=0
+              fi
+            else
+              say '宿主机 Nginx 临时校验自检未命中本机验证文件，已取消下单并还原配置。' >&2
+            fi
+          fi
+        fi
+      fi
     fi
   fi
   if ! ip_nginx_cleanup; then
@@ -1222,9 +1400,9 @@ renew_ip_certificate() {
   local ip_nginx_recovery_pending=0
   require_managed
   check_ip_files
-  ip_require_support
   [[ -f $ip_dir/auto-renew && -f $ip_unit ]] || die '尚未启用公网 IP 自动签发。请在菜单选 9。'
   read_ip_validation
+  ip_require_support
   ip_method_hint
   if ip_cert_trusted "$ip_dir/cert.pem" && openssl x509 -in "$ip_dir/cert.pem" -noout -checkend 216000 >/dev/null; then
     ip_cert_loaded || die '证书有效但面板未加载，请检查面板服务和证书权限。'
@@ -1275,14 +1453,20 @@ activate_ip_certificate() {
   ip_renew_timer > "$tmp/ip.timer"
   install -m 0644 "$tmp/ip.service" "$ip_renew_unit.service"
   install -m 0644 "$tmp/ip.timer" "$ip_renew_unit.timer"
-  printf '%s\n' "$public_ip" > "$ip_dir/auto-renew"
-  chmod 0644 "$ip_dir/auto-renew"
+  local renewfile
+  renewfile=$(mktemp "$ip_dir/.auto-renew-XXXXXXXX") || die '无法创建自动续期标记临时文件。'
+  if ! printf '%s\n' "$public_ip" > "$renewfile" || ! chmod 0644 "$renewfile" || ! mv -fT -- "$renewfile" "$ip_dir/auto-renew"; then
+    rm -f -- "$renewfile"
+    die '写入自动续期标记失败，请检查磁盘空间后重试。'
+  fi
   # 只保存数据，不执行配置文件。续期任务与首次申请使用同一验证方式。
   local choicefile target_value=$ip_webroot
   if [[ $ip_validation == relay ]]; then target_value=${ip_relay_listen:-}; fi
-  choicefile=$(mktemp "$conf/.ip-validation-XXXXXXXX")
-  printf '%s\n%s\n' "$ip_validation" "$target_value" > "$choicefile"
-  mv -fT -- "$choicefile" "$conf/ip-validation"
+  choicefile=$(mktemp "$conf/.ip-validation-XXXXXXXX") || die '无法创建验证策略临时文件。'
+  if ! printf '%s\n%s\n' "$ip_validation" "$target_value" > "$choicefile" || ! mv -fT -- "$choicefile" "$conf/ip-validation"; then
+    rm -f -- "$choicefile"
+    die '写入验证策略失败，请检查磁盘空间后重试。'
+  fi
   systemctl daemon-reload
   systemctl enable --now colab-fleet-ip-renew.timer
   systemctl is-active --quiet colab-fleet-ip-renew.timer &&
@@ -1396,7 +1580,7 @@ disable_ip() {
 
 # 读取 Nginx 自己解析出的文件列表。只输出安装片段路径和监听族，不输出站点配置。
 nginx_layout() {
-  python3 - "$1" "$domain" "$(systemctl show -p MainPID --value nginx)" "$(saved nginx-site)" "$(saved nginx-layout-sha)" "$(saved nginx-sha)" <<'PY'
+  python3 -I - "$1" "$domain" "$(systemctl show -p MainPID --value nginx)" "$(saved nginx-site)" "$(saved nginx-layout-sha)" "$(saved nginx-sha)" <<'PY'
 import fnmatch, glob, hashlib, os, re, subprocess, sys, time
 from pathlib import Path
 
@@ -1541,7 +1725,10 @@ nginx_reload() {
     say '其他 Nginx 配置在操作期间发生变化，平滑重载已取消。请审阅现有配置，运行 sudo nginx -t 后自行重载。' >&2
     return 1
   }
-  nginx -t >"$tmp/nginx-test.log" 2>&1 && systemctl reload nginx
+  nginx -t >"$tmp/nginx-test.log" 2>&1 || return 1
+  if [[ -n ${nginx_site:-} ]]; then ip_nginx_wait_clock_tick "${nginx_site%/*}" "$nginx_site" || true; fi
+  systemctl reload nginx || return 1
+  if [[ -n ${nginx_site:-} ]]; then ip_nginx_wait_reload_settled "${nginx_site%/*}" || true; fi
 }
 
 nginx_restore() {
@@ -1620,7 +1807,7 @@ nginx_lineage() {
 }
 
 nginx_certificate_loaded() {
-  python3 - "$1" "/etc/letsencrypt/live/$(nginx_lineage "$1")/cert.pem" <<'PY'
+  python3 -I - "$1" "/etc/letsencrypt/live/$(nginx_lineage "$1")/cert.pem" <<'PY'
 import socket, ssl, sys
 from pathlib import Path
 domain, cert = sys.argv[1:]
@@ -1641,7 +1828,7 @@ nginx_migrate_renew_hook() {
   [[ -e $renewal ]] || return 0
   [[ ! -L $renewal && $(cat "/var/www/$lineage/.colab-fleet-owner" 2>/dev/null) == "$name" ]] ||
     die "请先核对 $renewal 的归属，未更改续签钩子"
-  python3 - "$renewal" "$nginx_cert_hook" <<'PY'
+  python3 -I - "$renewal" "$nginx_cert_hook" <<'PY'
 import fcntl, os, re, stat, sys, tempfile
 from pathlib import Path
 path, hook = Path(sys.argv[1]), sys.argv[2].encode()
@@ -1753,11 +1940,11 @@ nginx_transaction() {
     local receipt
     for attempt in {1..20}; do
       receipt=$(curl -q --noproxy '*' -fsS --max-time 2 -H "Host: $domain" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
-      if [[ $receipt == "${challenge##*/}" ]]; then break; fi
+      if [[ -n "${challenge##*/}" && "$receipt" == "${challenge##*/}" ]]; then break; fi
       sleep .2
     done
     rm -f -- "$challenge"
-    [[ $receipt == "${challenge##*/}" ]] || die 'Nginx 未提供本站的 HTTP 验证文件。请检查 80 的监听、server_name 和 include 后重试'
+    [[ -n "${challenge##*/}" && "$receipt" == "${challenge##*/}" ]] || die 'Nginx 未提供本站的 HTTP 验证文件。请检查 80 的监听、server_name 和 include 后重试'
     if [[ $domain != "$old_domain" ]]; then nginx_new_renewal=$certfile; fi
     if [[ -f $certfile.paused && ! -e $certfile ]]; then mv -- "$certfile.paused" "$certfile"; fi
     nginx_migrate_renew_hook "$domain"
@@ -1773,7 +1960,7 @@ nginx_transaction() {
     install -m 0644 "$tmp/nginx.next" "$nginx_site"
     nginx_reload || die 'HTTPS 站点重载失败。请核对 sudo nginx -t 与 sudo journalctl -u nginx 后重试'
     curl -q --noproxy '*' -fsS --retry 4 --retry-all-errors --max-time 4 --resolve "$domain:443:127.0.0.1" "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
-      python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json" ||
+      python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json" ||
       die 'HTTPS 证书或面板就绪检查失败。请核对证书链、面板监听端口及 sudo journalctl -u nginx，正在恢复原站点'
     save nginx-site "$nginx_site"; save nginx-sha "$(sha256sum "$nginx_site" | cut -d' ' -f1)"
     save nginx-layout-sha "$nginx_expected_layout"; save domain "$domain"
@@ -1812,7 +1999,7 @@ caddy_transaction() {
   if systemctl is-active --quiet caddy; then
     previously_active=1
     current_pid=$(systemctl show caddy --property=MainPID --value)
-    python3 - "$current_pid" "$caddyfile" <<'PY'
+    python3 -I - "$current_pid" "$caddyfile" <<'PY'
 import sys
 args = open("/proc/" + str(int(sys.argv[1])) + "/cmdline","rb").read().decode().split("\0")
 if "--resume" in args or not any(pair == ("--config", sys.argv[2]) for pair in zip(args,args[1:])):
@@ -1829,14 +2016,14 @@ PY
   if ((previously_active)); then
     curl -q --noproxy '*' -fsS --max-time 3 http://127.0.0.1:2019/config/ -o "$tmp/running.json" ||
       die '不能核对 Caddy 当前配置，请在现有反代手工添加站点'
-    python3 - "$tmp/base.json" "$tmp/running.json" <<'PY'
+    python3 -I - "$tmp/base.json" "$tmp/running.json" <<'PY'
 import json,sys
 if json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])):
     sys.exit("Caddy 运行配置与磁盘不一致，已停止自动修改。")
 PY
   fi
   if [[ $operation == add && $domain != "$old_domain" ]]; then
-    python3 - "$tmp/base.json" "$domain" <<'PY'
+    python3 -I - "$tmp/base.json" "$domain" <<'PY'
 import fnmatch,json,sys
 def hosts(obj):
     if isinstance(obj,dict):
@@ -1875,7 +2062,7 @@ bind_domain() {
   if [[ -f $conf/nginx-site ]]; then https_verified=1; return; fi
   if curl -q --noproxy '*' -fsS --resolve "$domain:443:127.0.0.1" --retry 3 --retry-all-errors --max-time 5 \
       "https://$domain/api/ready" -o "$tmp/public.json" 2>/dev/null &&
-      python3 -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json"; then
+      python3 -I -c 'import json,sys; sys.exit(json.load(open(sys.argv[1])).get("ready") is not True)' "$tmp/public.json"; then
     https_verified=1
     say "HTTPS 证书和反代已通过本机 TLS 校验：https://$domain"
   else
@@ -1967,26 +2154,70 @@ fresh_install() {
 check_database() {
   python3 -I - "$data/nexus_v2.db" "${1:-}" <<'PY'
 from contextlib import closing
-import pathlib, sqlite3, sys
+import os, pathlib, sqlite3, stat, sys
+def check_db_and_sidecars(path, *, allow_missing_main=False, label="数据库路径"):
+    parent = path.parent
+    if parent.is_symlink() or not parent.is_dir() or parent.resolve() != parent.absolute():
+        sys.exit(f"{label}父目录异常或为符号链接，本次操作已停止。")
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        sys.exit(f"{label}父目录异常或为符号链接，本次操作已停止。")
+    try:
+        dir_stat = os.fstat(dir_fd)
+        parent_lstat = os.lstat(parent)
+        if (dir_stat.st_dev, dir_stat.st_ino) != (parent_lstat.st_dev, parent_lstat.st_ino):
+            sys.exit(f"{label}父目录在检查期间发生变化，本次操作已停止。")
+        main_info = None
+        try:
+            main_info = os.lstat(path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if not allow_missing_main:
+                sys.exit(f"{label}异常或为符号链接，本次操作已停止。")
+        except OSError:
+            sys.exit(f"{label}异常或为符号链接，本次操作已停止。")
+        if main_info is not None:
+            if stat.S_ISLNK(main_info.st_mode) or not stat.S_ISREG(main_info.st_mode) or main_info.st_nlink != 1:
+                sys.exit(f"{label}异常或为符号链接，本次操作已停止。")
+        for suffix in ("-wal", "-shm", "-journal"):
+            try:
+                side_info = os.lstat(path.name + suffix, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                sys.exit(f"{label}伴生文件异常或为符号链接，本次操作已停止。")
+            if stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode) or side_info.st_nlink != 1:
+                sys.exit(f"{label}伴生文件异常或为符号链接，本次操作已停止。")
+        return dir_fd, main_info
+    except BaseException:
+        os.close(dir_fd)
+        raise
 src = pathlib.Path(sys.argv[1])
-if src.is_symlink() or not src.is_file():
-    sys.exit("数据库路径异常或为符号链接，本次操作已停止。")
-with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-    busy = db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
-    if busy:
-        sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
-        "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading') LIMIT 1"
-    ).fetchone():
-        sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
-    if sys.argv[2]:
-        dst = pathlib.Path(sys.argv[2])
-        if dst.is_symlink():
-            sys.exit("数据库备份路径为符号链接，本次操作已停止。")
-        with closing(sqlite3.connect(str(dst))) as dest:
-            db.backup(dest)
-            if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                sys.exit("SQLite 备份未通过完整性校验。")
+src_fd, main_info = check_db_and_sidecars(src, allow_missing_main=False, label="数据库路径")
+try:
+    with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        busy = db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
+        if busy:
+            sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
+            "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading') LIMIT 1"
+        ).fetchone():
+            sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
+        if sys.argv[2]:
+            dst = pathlib.Path(sys.argv[2])
+            dst_fd, _ = check_db_and_sidecars(dst, allow_missing_main=True, label="数据库备份路径")
+            try:
+                with closing(sqlite3.connect(str(dst))) as dest:
+                    db.backup(dest)
+                    if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                        sys.exit("SQLite 备份未通过完整性校验。")
+            finally:
+                os.close(dst_fd)
+    after_info = os.lstat(src.name, dir_fd=src_fd)
+    if (after_info.st_dev, after_info.st_ino) != (main_info.st_dev, main_info.st_ino) or after_info.st_nlink != 1:
+        sys.exit("数据库路径在检查期间发生变化或为符号链接，本次操作已停止。")
+finally:
+    os.close(src_fd)
 PY
 }
 upgrade() {
@@ -2109,12 +2340,14 @@ sync_panel_updates() {
 }
 
 update_result() {
-  python3 - "$update_state" "$1" "$2" "$3" <<'PY'
+  python3 -I - "$update_state" "$1" "$2" "$3" <<'PY'
 from datetime import datetime, timezone
 import json, os, sys, tempfile
 from pathlib import Path
+def clean(text):
+    return text.encode("utf-8", errors="replace").decode("utf-8")
 directory, status, tag, message = sys.argv[1:]
-record = dict(status=status, tag=tag, message=message,
+record = dict(status=clean(status), tag=clean(tag), message=clean(message),
               updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
               boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
@@ -2127,7 +2360,7 @@ PY
 }
 
 read_update_request() {
-  python3 - "$update_run/inbox/request" "$user" <<'PY'
+  python3 -I - "$update_run/inbox/request" "$user" <<'PY'
 import os, pwd, re, stat, sys
 try:
     fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -2174,7 +2407,7 @@ process_panel_update() {
     require_managed
     [[ $(saved repo) == "$official_repo" ]] || die '此实例应通过原安装方式更新。'
     repo=$official_repo; tag=$requested; port=$(saved port); mode=$(saved mode); offline=''
-    python3 - "$(saved tag)" "$tag" <<'PY' || die '请重新检查更新，面板只接受比已安装版本更高的正式版。'
+    python3 -I - "$(saved tag)" "$tag" <<'PY' || die '请重新检查更新，面板只接受比已安装版本更高的正式版。'
 import re, sys
 def version(tag):
     parts = (tag[1:] if tag.startswith("v") else tag).split(".")
@@ -2196,7 +2429,24 @@ PY
   if ((result == 0)); then
     update_result succeeded "$requested" "已更新至 $requested，服务健康检查通过。"
   else
-    detail=$(awk '/^安装器：|^存在进行中的抢卡或训练任务|^存在进行中的模型部署或停止任务|^SQLite 备份未通过完整性校验|^数据库(备份)?路径/ {last=$0} END {print substr(last,1,350)}' "$tmp/progress")
+    detail=$(python3 -I - "$tmp/progress" <<'PY'
+import re, sys
+from pathlib import Path
+pat = re.compile(
+    r"^(?:安装器：|存在进行中的抢卡或训练任务|存在进行中的模型部署或停止任务|SQLite 备份未通过完整性校验|数据库(?:备份)?路径|请核对 .*中自定义的续签钩子|Certbot 正在运行)"
+)
+last = ""
+try:
+    text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+except OSError:
+    text = ""
+for line in text.splitlines():
+    if pat.search(line):
+        last = line
+if last:
+    print(last[:350])
+PY
+    ) || detail=''
     update_result failed "$requested" "${detail:-更新未完成。请运行 sudo journalctl -u colab-fleet-update.service -n 40 查看原因。}"
   fi
   consume_update_request
@@ -2272,22 +2522,44 @@ purge_identity() {
 }
 
 purge_check_tasks() {
-  [[ -f $data/nexus_v2.db ]] || return 0
+  [[ -e $data/nexus_v2.db || -L $data/nexus_v2.db ]] || return 0
   python3 -I - "$data/nexus_v2.db" <<'PY'
-import sqlite3,sys
+from contextlib import closing
+import os, sqlite3, stat, sys
 from pathlib import Path
-db = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True, timeout=5)
-for table, states in [
-    ("racer_tasks", ("pending", "queued", "starting", "running")),
-    ("training_jobs", ("pending", "queued", "starting", "running", "preparing", "training", "saving")),
-    ("recipe_deployments", ("pending", "queued", "deploying", "starting", "loading", "downloading", "reloading", "stopping")),
-]:
-    slots = ",".join("?" for _ in states)
-    if db.execute(f"SELECT 1 FROM {table} WHERE status IN ({slots}) LIMIT 1", states).fetchone():
-        sys.exit("存在进行中的抢卡、训练或模型部署任务，未清除数据。")
-if db.execute("""SELECT 1 FROM pool_nodes WHERE mode='live' AND source_type='colab'
-    AND (status IN ('running','warm','orphan') OR (status='stopped' AND COALESCE(verified_stopped,0)=0)) LIMIT 1""").fetchone():
-    sys.exit("仍有在线或待核对的云卡，清除账号后可能无法管理计费。请先在显卡池核对。若已卸载，请选 1 恢复面板。")
+src = Path(sys.argv[1])
+parent = src.parent
+if parent.is_symlink() or not parent.is_dir() or parent.resolve() != parent.absolute():
+    sys.exit("数据目录路径异常或为符号链接，未清除数据。")
+try:
+    dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit("数据目录路径异常或为符号链接，未清除数据。")
+try:
+    main_info = os.lstat(src.name, dir_fd=dir_fd)
+    if stat.S_ISLNK(main_info.st_mode) or not stat.S_ISREG(main_info.st_mode) or main_info.st_nlink != 1:
+        sys.exit("数据库文件异常或为符号链接，未清除数据。")
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            side_info = os.lstat(src.name + suffix, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode) or side_info.st_nlink != 1:
+            sys.exit("数据库伴生文件异常或为符号链接，未清除数据。")
+    with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+        for table, states in [
+            ("racer_tasks", ("pending", "queued", "starting", "running")),
+            ("training_jobs", ("pending", "queued", "starting", "running", "preparing", "training", "saving")),
+            ("recipe_deployments", ("pending", "queued", "deploying", "starting", "loading", "downloading", "reloading", "stopping")),
+        ]:
+            slots = ",".join("?" for _ in states)
+            if db.execute(f"SELECT 1 FROM {table} WHERE status IN ({slots}) LIMIT 1", states).fetchone():
+                sys.exit("存在进行中的抢卡、训练或模型部署任务，未清除数据。")
+        if db.execute("""SELECT 1 FROM pool_nodes WHERE mode='live' AND source_type='colab'
+            AND (status IN ('running','warm','orphan') OR (status='stopped' AND COALESCE(verified_stopped,0)=0)) LIMIT 1""").fetchone():
+            sys.exit("仍有在线或待核对的云卡，清除账号后可能无法管理计费。请先在显卡池核对。若已卸载，请选 1 恢复面板。")
+finally:
+    os.close(dir_fd)
 PY
 }
 

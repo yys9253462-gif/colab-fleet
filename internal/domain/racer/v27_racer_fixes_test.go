@@ -202,17 +202,19 @@ func TestV27TaskFinishedHookCancelsQuicklyOnShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("旧签名阻塞回调停机时亦不卡满 5 秒超时", func(t *testing.T) {
+	t.Run("旧签名回调纳入任务等待组监管且遵守停机超时上限", func(t *testing.T) {
 		alloc := &scriptedAllocator{fn: func(context.Context, AllocateRequest) (*AllocateResult, error) {
 			return nil, errors.New("模拟本轮无卡")
 		}}
 		env := newRacerTestEnv(t, alloc, nil)
+		env.svc.SetShutdownWait(300*time.Millisecond, 0)
 		started := make(chan struct{})
 		releaseLegacy := make(chan struct{})
-		t.Cleanup(func() { close(releaseLegacy) })
+		finished := make(chan struct{})
 		env.svc.SetOnTaskFinished(func([]string) {
 			close(started)
 			<-releaseLegacy
+			close(finished)
 		})
 
 		if _, err := env.svc.StartTask(t.Context(), StartRacerRequest{
@@ -227,10 +229,21 @@ func TestV27TaskFinishedHookCancelsQuicklyOnShutdown(t *testing.T) {
 			t.Fatal("未触发旧签名兜底回调")
 		}
 
+		// 在宽限窗口内放行回调，验证 Shutdown 会等待 tasksWG 内回调执行完毕再返回（不泄漏脱离监管的匿名协程）。
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			close(releaseLegacy)
+		}()
 		t0 := time.Now()
 		env.svc.Shutdown()
-		if elapsed := time.Since(t0); elapsed >= 2*time.Second {
-			t.Fatalf("旧签名阻塞回调停机等待过长，实际耗时 %v", elapsed)
+		elapsed := time.Since(t0)
+		select {
+		case <-finished:
+		default:
+			t.Fatal("Shutdown 返回时旧签名回调尚未结束，存在脱离 tasksWG 监管的泄漏风险")
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("旧签名回调已快速完成，停机耗时异常过长：%v", elapsed)
 		}
 	})
 }

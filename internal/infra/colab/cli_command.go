@@ -230,7 +230,30 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 	outerTimeout := max(75*time.Second, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 	check, cancel := context.WithTimeout(ctx, outerTimeout)
 	defer cancel()
-	cmd := p.commandWithEnv(check, extraEnv, args...)
+
+	// 若未显式传入单次代理且账号默认代理为外部域名，则经宿主解析核验并由本地回环代理桥锁址转发，防子进程二次解析绕过。
+	hasExplicitProxy := false
+	for _, kv := range extraEnv {
+		if strings.HasPrefix(strings.ToUpper(kv), "HTTPS_PROXY=") || strings.HasPrefix(strings.ToUpper(kv), "HTTP_PROXY=") {
+			hasExplicitProxy = true
+			break
+		}
+	}
+	effectiveExtraEnv := extraEnv
+	if !p.directOnly && !hasExplicitProxy {
+		if dp := p.currentDefaultProxy(); dp != "" {
+			resolvedProxy, bridge, pErr := prepareCLIOutboundProxy(check, dp)
+			if pErr != nil {
+				return "", pErr
+			}
+			if bridge != nil {
+				defer func() { _ = bridge.Close() }()
+				effectiveExtraEnv = append(append([]string(nil), extraEnv...), buildCLIProxyOverrideEnv(resolvedProxy)...)
+			}
+		}
+	}
+
+	cmd := p.commandWithEnv(check, effectiveExtraEnv, args...)
 	var out, diag cliOutput
 	cmd.Stdout, cmd.Stderr = &out, &diag
 	err := cmd.Run()

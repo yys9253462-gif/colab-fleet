@@ -48,9 +48,16 @@ def sample(snapshot, blobs, weights, since=0):
         path = snapshot / name
         try:
             if path.is_symlink():
-                if not oid or path.resolve() != blobs / oid:
-                    continue
-                path = blobs / oid
+                resolved = path.resolve()
+                if oid:
+                    if resolved != blobs / oid:
+                        continue
+                    path = blobs / oid
+                else:
+                    # 非 LFS 分片或镜像站省略 lfs.sha256 时，只要软链目标仍在当前仓库 blobs 下即放行计数。
+                    if resolved.parent != blobs:
+                        continue
+                    path = resolved
             item = path.lstat()
             if stat.S_ISREG(item.st_mode) and item.st_size == size:
                 complete += 1
@@ -96,13 +103,42 @@ def observe(snapshot, blobs, weights, log, live, pause, emit, since=0):
         pause()
 
 
+def resolve_log_path(port):
+    """优先读取启动器导出的用户私有 0700 日志路径，兼容旧版 /tmp 回退，且要求文件名严格匹配目标端口。"""
+    expected = f"nexus_vllm_{port}.log"
+    candidates = []
+    env_log = (os.environ.get("NEXUS_VLLM_LOG_FILE") or "").strip()
+    if env_log:
+        p = Path(env_log)
+        if p.name == expected:
+            candidates.append(p)
+    run_dir = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
+    if run_dir:
+        candidates.append(Path(run_dir) / expected)
+    candidates.append(Path("/tmp") / expected)
+    for cand in candidates:
+        try:
+            st = cand.lstat()
+            if stat.S_ISREG(st.st_mode):
+                return cand
+        except OSError:
+            continue
+    return candidates[0]
+
+
+def resolve_hf_token():
+    """复用启动器已传给同模型推理引擎的 HF_TOKEN，防止云卡匿名限流或门控模型静默失灵。"""
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    return tok if tok else False
+
+
 def main():
     parent = int(sys.argv[1])
     model = os.environ["NEXUS_CHECK_MODEL_ID"]
     if parent != os.getppid() or not re.fullmatch(r"[\w.-]+/[\w.-]+", model) or ".." in model:
         return
-    # 使用 runner 已经打开的日志，防止同端口重部署后仍报告上一轮下载。
-    name = Path(f"/tmp/nexus_vllm_{int(os.environ['NEXUS_VLLM_PORT'])}.log")
+    # 使用 runner 已经打开的私有目录日志（兼容旧 /tmp 回退），防止同端口重部署后仍报告上一轮下载。
+    name = resolve_log_path(int(os.environ["NEXUS_VLLM_PORT"]))
     target = os.fstat(1)
     if not stat.S_ISREG(target.st_mode):
         return
@@ -119,7 +155,7 @@ def main():
         log.seek(target.st_size)
         signal.alarm(15)
         from huggingface_hub import HfApi, constants
-        info = HfApi(token=False).model_info(model, files_metadata=True, timeout=6)
+        info = HfApi(token=resolve_hf_token()).model_info(model, files_metadata=True, timeout=6)
         if not re.fullmatch("[0-9a-f]{40}", info.sha or ""):
             return
         weights = manifest(info)

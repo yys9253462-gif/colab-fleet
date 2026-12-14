@@ -110,6 +110,7 @@ def fake_rmtree(p):
 
 script = sys.stdin.read()
 with mock.patch.object(os, 'sep', '/'), \
+     mock.patch.object(os, 'supports_dir_fd', set()), \
      mock.patch.object(os, 'path', posixpath), \
      mock.patch.object(posixpath, 'realpath', side_effect=fake_realpath), \
      mock.patch.object(posixpath, 'islink', side_effect=fake_islink), \

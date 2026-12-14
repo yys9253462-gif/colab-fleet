@@ -155,3 +155,55 @@ grep -Fq '存在进行中的模型部署或停止任务' "$work/面板更新透�
 check_database() { echo 'SQLite 备份未通过完整性校验。' >&2; return 1; }
 expect_case 面板更新透传备份完整性失败 failed 0 panel
 grep -Fq 'SQLite 备份未通过完整性校验' "$work/面板更新透传备份完整性失败/message"
+
+# 15-F-08：超 350 字节中文报错按 UTF-8 字符安全截断不抛编码崩溃，并透传续签钩子报错。
+(
+  source <(sed -n '/^update_result() {$/,/^}$/p' "$script")
+  update_state="$work/utf8-state"
+  mkdir -p "$update_state"
+  check_database() { :; }
+  upgrade() {
+    python3 -I - <<'PY' >&2
+print("安装器：升级失败，旧程序已还原但健康检查仍异常。" + "数据库备份路径与详细排障说明" * 40)
+PY
+    return 1
+  }
+  tmp="$work/utf8-long"; mkdir -p "$tmp"
+  tag='' offline='' update_run="$tmp/run"
+  mkdir -p "$update_run/inbox"; touch "$update_run/inbox/request"
+  process_panel_update >"$tmp/log" 2>&1
+  python3 -I - "$update_state/status.json" <<'PY'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert rec["status"] == "failed", rec
+assert rec["message"].startswith("安装器：升级失败"), rec
+assert len(rec["message"]) == 350, len(rec["message"])
+assert "\ufffd" not in rec["message"], rec["message"]
+PY
+  echo '通过 面板更新超长中文报错按字符安全截断并成功写入 UTF-8 状态'
+  upgrade() {
+    echo 'Certbot 正在运行。请等待续签结束后重新绑定面板域名。' >&2
+    return 1
+  }
+  tmp="$work/renew-busy"; mkdir -p "$tmp"
+  update_run="$tmp/run"; mkdir -p "$update_run/inbox"; touch "$update_run/inbox/request"
+  process_panel_update >"$tmp/log" 2>&1
+  python3 -I - "$update_state/status.json" <<'PY'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert rec["status"] == "failed" and "Certbot 正在运行" in rec["message"], rec
+PY
+  upgrade() {
+    echo '请核对 /etc/letsencrypt/renewal/colab-fleet-demo.conf 中自定义的续签钩子，并将面板证书的 renew_hook 设为 /usr/local/bin/colab-fleet --reload-certificate' >&2
+    return 1
+  }
+  tmp="$work/renew-custom"; mkdir -p "$tmp"
+  update_run="$tmp/run"; mkdir -p "$update_run/inbox"; touch "$update_run/inbox/request"
+  process_panel_update >"$tmp/log" 2>&1
+  python3 -I - "$update_state/status.json" <<'PY'
+import json, pathlib, sys
+rec = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert rec["status"] == "failed" and "自定义的续签钩子" in rec["message"], rec
+PY
+  echo '通过 面板更新完整透传 Certbot 占用与自定义续签钩子报错'
+)

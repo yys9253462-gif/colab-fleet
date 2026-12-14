@@ -4,6 +4,7 @@ package core
 import (
 	"bufio"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -60,6 +61,7 @@ type Settings struct {
 }
 
 // LoadDotEnv 从指定路径静默加载键值对（已存在的进程环境变量优先，绝不覆写）。
+// 自动剥离 UTF-8 BOM（\ufeff）、兼容可选 export 前缀，并安全剥离未加引号行内 # 注释与引号后尾注释。
 func LoadDotEnv(path string) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -68,27 +70,77 @@ func LoadDotEnv(path string) {
 	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	firstLine := true
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		rawLine := scanner.Text()
+		if firstLine {
+			rawLine = strings.TrimPrefix(rawLine, "\ufeff")
+			firstLine = false
+		}
+		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if strings.HasPrefix(line, "export ") || strings.HasPrefix(line, "export\t") {
+			line = strings.TrimSpace(line[len("export"):])
 		}
 		idx := strings.IndexByte(line, '=')
 		if idx <= 0 {
 			continue
 		}
-		key := strings.TrimSpace(line[:idx])
-		val := strings.TrimSpace(line[idx+1:])
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
-		}
+		key := strings.TrimSpace(strings.TrimPrefix(line[:idx], "\ufeff"))
 		if key == "" {
 			continue
 		}
+		val := parseDotEnvValue(line[idx+1:])
 		if _, exists := os.LookupEnv(key); !exists {
 			_ = os.Setenv(key, val)
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		slog.Warn("读取 .env 配置文件失败", "path", path, "error", scanErr)
+	}
+}
+
+func parseDotEnvValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	if val[0] == '"' || val[0] == '\'' {
+		quote := val[0]
+		closeIdx := -1
+		for i := 1; i < len(val); i++ {
+			if quote == '"' && val[i] == '\\' && i+1 < len(val) && val[i+1] == '"' {
+				i++
+				continue
+			}
+			if val[i] == quote {
+				closeIdx = i
+				break
+			}
+		}
+		if closeIdx >= 1 {
+			rest := strings.TrimSpace(val[closeIdx+1:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				inner := val[1:closeIdx]
+				if quote == '"' {
+					inner = strings.ReplaceAll(inner, `\"`, `"`)
+				}
+				return inner
+			}
+		}
+	}
+	if val[0] == '#' {
+		return ""
+	}
+	for i := 1; i < len(val); i++ {
+		if val[i] == '#' && (val[i-1] == ' ' || val[i-1] == '\t') {
+			return strings.TrimSpace(val[:i])
+		}
+	}
+	return val
 }
 
 // LoadSettings 解析环境变量与默认值，生成校验后的全局运行配置。

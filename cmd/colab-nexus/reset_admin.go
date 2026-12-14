@@ -7,7 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/user"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,26 +21,119 @@ import (
 
 const resetUsage = "用法：reset-admin-password (--check | --password-stdin) [--db-path /绝对路径/nexus_v2.db]"
 
+// 以下系统探测函数可由同包单元测试替换，用于离线验证类 Unix 下 root 跨用户写盘属主护栏行为。
+var (
+	currentEUIDFunc   = os.Geteuid
+	pathOwnerUIDFunc  = lookupPathOwnerUID
+	lookupUserNameFn  = lookupUnixUsername
+	enforceOwnerGuard = runtime.GOOS != "windows"
+)
+
+func lookupPathOwnerUID(path string) (int, bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	sys := info.Sys()
+	if sys == nil {
+		return -1, true, nil
+	}
+	v := reflect.ValueOf(sys)
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return -1, true, nil
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return -1, true, nil
+	}
+	uidField := v.FieldByName("Uid")
+	if !uidField.IsValid() {
+		return -1, true, nil
+	}
+	switch uidField.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return int(uidField.Uint()), true, nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return int(uidField.Int()), true, nil
+	default:
+		return -1, true, nil
+	}
+}
+
+func lookupUnixUsername(uid int) string {
+	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil && strings.TrimSpace(u.Username) != "" {
+		return strings.TrimSpace(u.Username)
+	}
+	return fmt.Sprintf("uid:%d", uid)
+}
+
+// guardCrossUserWriteOwnership 在类 Unix 环境下拦截以 root 身份直接写入非 root 属主数据库或凭据目录的高危误操作，
+// 防止新生成的 -wal/-shm 或 CLI 凭据/锁文件变为 root:root 导致低权限托管服务彻底失写。
+func guardCrossUserWriteOwnership(cmdName string, paths ...string) error {
+	if !enforceOwnerGuard {
+		return nil
+	}
+	if currentEUIDFunc() != 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(paths))
+	for _, raw := range paths {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		clean = filepath.Clean(clean)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		uid, exists, err := pathOwnerUIDFunc(clean)
+		if err != nil || !exists || uid <= 0 {
+			continue
+		}
+		owner := lookupUserNameFn(uid)
+		return fmt.Errorf(
+			"安全拦截：当前以 root 身份执行 %s，但目标路径 %q 属于非特权服务账号 %s；直接写入会将数据库日志或凭据属主改为 root 导致服务失写。请改用服务账号执行（例如：sudo -u %s ...）",
+			cmdName, clean, owner, owner,
+		)
+	}
+	return nil
+}
+
 func runResetAdmin(args []string, in io.Reader, out io.Writer) error {
 	fs := flag.NewFlagSet("reset-admin-password", flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // Never echo an argument accidentally supplied as a password.
 	check := fs.Bool("check", false, "")
 	passwordStdin := fs.Bool("password-stdin", false, "")
 	explicitPath := fs.String("db-path", "", "")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *check == *passwordStdin {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = fmt.Fprintln(out, resetUsage)
+			return nil
+		}
+		return errors.New(resetUsage)
+	}
+	if fs.NArg() != 0 || *check == *passwordStdin {
 		return errors.New(resetUsage)
 	}
 	databaseURL := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATABASE_URL"))
-	path := *explicitPath
+	path := strings.TrimSpace(*explicitPath)
 	if path != "" && databaseURL != "" {
 		return errors.New("同时指定了 SQLite 文件和 PostgreSQL 配置，请只选一个目标数据库")
 	}
 	if databaseURL == "" {
 		if path == "" {
-			path = os.Getenv("COLAB_NEXUS_DB_PATH")
+			path = strings.TrimSpace(os.Getenv("COLAB_NEXUS_DB_PATH"))
 		}
-		if path == "" && os.Getenv("COLAB_NEXUS_DATA_DIR") != "" {
-			path = filepath.Join(os.Getenv("COLAB_NEXUS_DATA_DIR"), "nexus_v2.db")
+		if path == "" {
+			if dataDir := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATA_DIR")); dataDir != "" {
+				path = filepath.Join(dataDir, "nexus_v2.db")
+			}
 		}
 		if !filepath.IsAbs(path) {
 			return errors.New("请明确指定已部署二代数据库的绝对路径，或提供服务使用的 COLAB_NEXUS_DATABASE_URL")
@@ -47,6 +144,15 @@ func runResetAdmin(args []string, in io.Reader, out io.Writer) error {
 			info, err := file.Stat()
 			if err != nil || info.Mode()&os.ModeCharDevice != 0 {
 				return errors.New("请通过专用管道或受保护的输入文件传入新口令，不能直接在此终端输入")
+			}
+		}
+		if databaseURL == "" {
+			cleanDB := filepath.Clean(path)
+			if err := guardCrossUserWriteOwnership(
+				"reset-admin-password",
+				cleanDB, cleanDB+"-wal", cleanDB+"-shm", filepath.Dir(cleanDB),
+			); err != nil {
+				return err
 			}
 		}
 	}
@@ -95,6 +201,10 @@ func runResetAdmin(args []string, in io.Reader, out io.Writer) error {
 	}
 	if err != nil {
 		return errors.New("恢复事务执行失败，请核对数据库连接、写权限和审计表状态")
+	}
+	if databaseURL == "" {
+		_, err = fmt.Fprintf(out, "数据库：%s\n管理员口令已更新，已撤销 %d 个有效会话。单机模式如先前触发防爆破锁定，后台检测到口令变更将自动解除（或重启服务后立即可用），请通过网页登录。\n", kind, sessions)
+		return err
 	}
 	_, err = fmt.Fprintf(out, "数据库：%s\n管理员口令已更新，已撤销 %d 个有效会话。请通过网页登录。\n", kind, sessions)
 	return err

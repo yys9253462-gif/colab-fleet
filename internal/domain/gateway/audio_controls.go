@@ -1,16 +1,24 @@
 package gateway
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
 )
 
 func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
+	var voice string
+	if rawVoice, exists := payload["voice"]; exists && rawVoice != nil {
+		v, ok := rawVoice.(string)
+		if !ok {
+			return errors.New("音色参数 voice 必须为字符串类型")
+		}
+		voice = v
+	}
 	if !t.builtinAudio {
 		return nil
 	}
-	voice, _ := payload["voice"].(string)
 	format, _ := payload["response_format"].(string)
 	speed, ok := payload["speed"].(float64)
 	if !ok {

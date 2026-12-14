@@ -84,9 +84,9 @@ func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "模型标识包含非法的 URL 编码字符", "invalid_request_error", "invalid_model_id")
 		return
 	}
-	modelID := strings.TrimSpace(decodedID)
-	if modelID == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "模型标识不能为空", "invalid_request_error", "invalid_model_id")
+	modelID, _, modelErrMsg := validateRequestModelName(decodedID)
+	if modelErrMsg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", "invalid_model_id")
 		return
 	}
 	models, err := s.ListAvailableModels(r.Context())
@@ -94,11 +94,25 @@ func (s *Service) handleRetrieveModel(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusInternalServerError, "查询模型档案失败", "server_error", "models_query_failed")
 		return
 	}
+	var best *OpenAIModelObject
+	bestLevel := 0
 	for _, m := range filterModelsForKey(models, key) {
-		if allowedModelMatches(m.ID, modelID) {
-			writeJSON(w, http.StatusOK, m)
-			return
+		if !allowedModelMatches(m.ID, modelID) {
+			continue
 		}
+		lvl := modelNameMatchLevel(m.ID, modelID)
+		if lvl > bestLevel {
+			cp := m
+			best = &cp
+			bestLevel = lvl
+			if lvl == 3 {
+				break
+			}
+		}
+	}
+	if best != nil {
+		writeJSON(w, http.StatusOK, *best)
+		return
 	}
 	writeOpenAIError(w, http.StatusNotFound, fmt.Sprintf("未找到模型：%s", modelID), "invalid_request_error", "model_not_found")
 }
@@ -114,10 +128,9 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeJSONBodyReadError(w, "openai", err)
 		return
 	}
-	modelName, _ := payload["model"].(string)
-	modelName = strings.TrimSpace(modelName)
-	if modelName == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "缺少必填字段 model", "invalid_request_error", "missing_model")
+	modelName, modelErrCode, modelErrMsg := validateRequestModelName(payload["model"])
+	if modelErrMsg != "" {
+		writeOpenAIError(w, http.StatusBadRequest, modelErrMsg, "invalid_request_error", modelErrCode)
 		return
 	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-chat", started) {
@@ -164,7 +177,11 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}
 			lastErr = sErr
 			if sentHeader {
-				// 响应头已发往客户端，流式中途故障或超时绝不重试且严禁误熔断健康节点
+				// 响应头已发往客户端，绝不重发响应；但上游流中 502 断流/坏帧或 504 空闲超时需计入熔断计数，防坏节点成为流式黑洞。
+				var upErr *UpstreamStatusError
+				if errors.As(sErr, &upErr) && upErr.ShouldTripCircuit {
+					s.RecordNodeFailure(r.Context(), target.NodeID, upErr.Message)
+				}
 				return
 			}
 		} else {
@@ -177,7 +194,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		}
 
 		if s.finishCanceledRequest(w, r, started, GatewayRequestLog{
-			Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy,
+			Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID, RoutingStrategy: strategy, Mode: string(core.ModeLive),
 		}) {
 			return
 		}
@@ -186,7 +203,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
 			s.LogRequest(r.Context(), GatewayRequestLog{
 				Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-				RoutingStrategy: strategy, StatusCode: upErr.StatusCode,
+				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
 				LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: upErr.Message,
 			})
 			writeUpstreamStatusError(w, upErr)
@@ -202,7 +219,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	s.LogRequest(r.Context(), GatewayRequestLog{
 		Protocol: "openai-chat", Model: modelName, NodeID: lastNodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway,
+		RoutingStrategy: strategy, StatusCode: http.StatusBadGateway, Mode: string(core.ModeLive),
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: errMsg,
 	})
 	writeOpenAIError(w, http.StatusBadGateway, errMsg, "upstream_error", "upstream_unavailable")
@@ -364,7 +381,7 @@ func (s *Service) forwardChatStream(
 					chunkObj = chunk
 					if err != nil {
 						var upErr *UpstreamStatusError
-						if errors.As(err, &upErr) && upErr.StatusCode >= 400 && upErr.StatusCode < 500 {
+						if errors.As(err, &upErr) && !upErr.ShouldTripCircuit && upErr.StatusCode >= 400 {
 							streamStatus, streamErrMsg = upErr.StatusCode, upErr.Message
 						} else {
 							streamStatus, streamErrMsg = http.StatusBadGateway, err.Error()
@@ -423,13 +440,21 @@ func (s *Service) forwardChatStream(
 	} else if streamStatus >= 400 && streamStatus != 499 {
 		errType := "upstream_error"
 		errCode := "stream_interrupted"
-		if streamStatus >= 400 && streamStatus < 500 {
+		switch {
+		case streamStatus == http.StatusTooManyRequests:
+			errType = "rate_limit_error"
+			errCode = "upstream_rate_limited"
+		case streamStatus >= 400 && streamStatus < 500:
 			errType = "invalid_request_error"
 			errCode = fmt.Sprintf("upstream_http_%d", streamStatus)
-		} else if streamStatus == http.StatusGatewayTimeout {
+		case streamStatus == http.StatusInternalServerError:
+			errType = "upstream_model_error"
+			errCode = "upstream_http_500"
+		case streamStatus == http.StatusGatewayTimeout:
 			errCode = "stream_idle_timeout"
 		}
-		b, _ := json.Marshal(map[string]any{"error": map[string]string{"message": streamErrMsg, "type": errType, "code": errCode}})
+		safeErrMsg := RedactSecretText(streamErrMsg)
+		b, _ := json.Marshal(map[string]any{"error": map[string]string{"message": safeErrMsg, "type": errType, "code": errCode}})
 		fmt.Fprintf(w, "\ndata: %s\n\n", b)
 		if canFlush {
 			flusher.Flush()
@@ -448,13 +473,17 @@ func (s *Service) forwardChatStream(
 	modelName, _ := origPayload["model"].(string)
 	s.LogRequest(context.WithoutCancel(r.Context()), GatewayRequestLog{
 		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: streamStatus,
+		RoutingStrategy: strategy, StatusCode: streamStatus, Mode: string(core.ModeLive),
 		PromptTokens: usagePrompt, CompletionTokens: usageComp,
 		timings:   timings,
 		LatencyMS: time.Since(started).Milliseconds(), ErrorMessage: streamErrMsg,
 	})
 	if streamStatus != http.StatusOK {
-		return true, errors.New(streamErrMsg)
+		return true, &UpstreamStatusError{
+			StatusCode:        streamStatus,
+			Message:           RedactSecretText(streamErrMsg),
+			ShouldTripCircuit: streamStatus == http.StatusBadGateway || streamStatus == http.StatusGatewayTimeout,
+		}
 	}
 	return true, nil
 }
@@ -481,7 +510,7 @@ func (s *Service) serveSimulationChat(
 
 	s.LogRequest(r.Context(), GatewayRequestLog{
 		Protocol: "openai-chat", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
-		RoutingStrategy: strategy, StatusCode: http.StatusOK,
+		RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
 		PromptTokens: promptTok, CompletionTokens: compTok,
 		LatencyMS: max(int64(1), time.Since(started).Milliseconds()),
 	})

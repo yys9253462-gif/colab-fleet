@@ -376,9 +376,14 @@ func MountCSVExport(r chi.Router, svc *Service, authSvc *auth.Service) {
 		q := req.URL.Query()
 		days := 0
 		if dStr := strings.TrimSpace(q.Get("days")); dStr != "" {
-			if v, pErr := strconv.Atoi(dStr); pErr == nil && v >= 0 && v <= 365 {
-				days = v
+			v, pErr := strconv.Atoi(dStr)
+			if pErr != nil || v < 0 || v > 365 {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"detail":"days 必须为 0 至 365 之间的整数"}`))
+				return
 			}
+			days = v
 		}
 		var unassigned bool
 		if raw := strings.TrimSpace(q.Get("gpu_unassigned")); raw != "" {

@@ -155,7 +155,8 @@ func (s *Service) CreateSubscription(ctx context.Context, input CreateSubscripti
 		_, _ = s.TestNodes(ctx, TestNodesInput{NodeIDs: insertedNodeIDs, TimeoutSeconds: 6}, actor)
 	}
 
-	subOut, err := s.getSubscriptionByID(ctx, subID)
+	// 写后即读走主写库，避免读写分离主从延迟导致刚创建的订阅返回 404。
+	subOut, err := s.getSubscriptionByIDFrom(ctx, s.store.SQL, subID)
 	if err != nil {
 		return nil, err
 	}

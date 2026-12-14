@@ -2,7 +2,7 @@
 # 星穹算力台二代：平台级 vLLM 高速下载、架构自检、上下文安全钳位、PTX 自愈与动态解析器探测启动脚本
 set -e
 set -f
-
+umask 077
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 export HF_XET_HIGH_PERFORMANCE="1"
 export HF_HUB_DOWNLOAD_TIMEOUT="60"
@@ -10,15 +10,9 @@ export HF_HUB_DOWNLOAD_TIMEOUT="60"
 if [ -z "${MAX_JOBS:-}" ]; then
   _nexus_mem_kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)
   _nexus_cpus=$(nproc 2>/dev/null || echo 4)
-  if [ "${_nexus_mem_kb:-0}" -ge 33554432 ] 2>/dev/null; then
-    [ "${_nexus_cpus:-4}" -gt 12 ] && MAX_JOBS=12 || MAX_JOBS="${_nexus_cpus:-4}"
-  else
-    MAX_JOBS=4
-  fi
+  if [ "${_nexus_mem_kb:-0}" -ge 33554432 ] 2>/dev/null; then [ "${_nexus_cpus:-4}" -gt 12 ] && MAX_JOBS=12 || MAX_JOBS="${_nexus_cpus:-4}"; else MAX_JOBS=4; fi
 fi
-export MAX_JOBS
-export FLASHINFER_NVCC_THREADS="${FLASHINFER_NVCC_THREADS:-2}"
-export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}"
+export MAX_JOBS FLASHINFER_NVCC_THREADS="${FLASHINFER_NVCC_THREADS:-2}" VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-1800}"
 
 export NEXUS_CHECK_MODEL_ID="{{MODEL_ID}}"
 export NEXUS_VLLM_PORT="{{PORT}}"
@@ -26,33 +20,34 @@ export NEXUS_VLLM_MAX_LEN="{{MAX_MODEL_LEN}}"
 export NEXUS_VLLM_SELECTED_QUANT="{{SELECTED_QUANT}}"
 export NEXUS_VLLM_QUANT_FLAGS="{{QUANT_FLAGS}}"
 export NEXUS_REQUIRE_BNB="{{REQUIRE_BNB}}"
-export NEXUS_TRUST_REMOTE_CODE="${NEXUS_TRUST_REMOTE_CODE:-{{TRUST_REMOTE_CODE}}}"
+export NEXUS_TRUST_REMOTE_CODE="{{TRUST_REMOTE_CODE}}"
 NEXUS_HF_ENDPOINT="{{HF_ENDPOINT}}"
 NEXUS_HF_TOKEN="{{HF_TOKEN}}"
-
-if [ -n "${NEXUS_HF_ENDPOINT:-}" ]; then
-  export HF_ENDPOINT="$NEXUS_HF_ENDPOINT"
-fi
-if [ -n "${NEXUS_HF_TOKEN:-}" ]; then
-  export HF_TOKEN="$NEXUS_HF_TOKEN"
-  export HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN"
-fi
-
-# 将重型 uv/pip 安装、架构自检与引擎启动并入独立后台 runner，彻底避免 180s 前台 SSH 超时
-RUNNER_SCRIPT="/tmp/nexus_vllm_runner_${NEXUS_VLLM_PORT}.sh"
-LOG_FILE="/tmp/nexus_vllm_${NEXUS_VLLM_PORT}.log"
+[ -n "${NEXUS_HF_ENDPOINT:-}" ] && export HF_ENDPOINT="$NEXUS_HF_ENDPOINT"
+if [ -n "${NEXUS_HF_TOKEN:-}" ]; then export HF_TOKEN="$NEXUS_HF_TOKEN"; export HUGGING_FACE_HUB_TOKEN="$NEXUS_HF_TOKEN"; fi
+# 将重型安装、预检与启动并入用户私有 0700 目录下的后台 runner（拆清有效 HOME 与 /tmp 回退分支，绝不对 /tmp 或 / 执行 chmod）
+_nh="${HOME:-}"; while [ "$_nh" != "/" ] && [ "${_nh%/}" != "$_nh" ]; do _nh="${_nh%/}"; done
+if [ -n "${NEXUS_RUN_DIR:-}" ]; then
+  _nr="$NEXUS_RUN_DIR"; while [ "$_nr" != "/" ] && [ "${_nr%/}" != "$_nr" ]; do _nr="${_nr%/}"; done
+  case "$_nr" in ""|/|/tmp) echo "[安全拦截] 私有运行目录路径非法" >&2; exit 1 ;; esac
+  [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }; mkdir -p "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+elif [ -n "$_nh" ] && [ "$_nh" != "/" ] && [ "$_nh" != "/tmp" ] && [ ! -L "$_nh" ] && [ -d "$_nh" ]; then
+  NEXUS_RUN_DIR="$_nh/.cache/colab-nexus/run"; for _nd in "$_nh/.cache" "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"; do [ ! -L "$_nd" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }; [ -e "$_nd" ] || mkdir -m 700 "$_nd" 2>/dev/null || true; [ -d "$_nd" ] && [ ! -L "$_nd" ] && [ -O "$_nd" ] || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }; done; chmod 700 "$_nh/.cache/colab-nexus" "$NEXUS_RUN_DIR"
+else
+  NEXUS_RUN_DIR="/tmp/colab-nexus-run-$(id -u)"; [ ! -L "$NEXUS_RUN_DIR" ] || { echo "[安全拦截] 私有运行目录存在符号链接" >&2; exit 1; }; [ -e "$NEXUS_RUN_DIR" ] || mkdir -m 700 "$NEXUS_RUN_DIR" 2>/dev/null || true; [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ] && chmod 700 "$NEXUS_RUN_DIR" || { echo "[安全拦截] 私有运行目录属主异常" >&2; exit 1; }
+fi; export NEXUS_RUN_DIR
+RUNNER_SCRIPT="${NEXUS_RUN_DIR}/nexus_vllm_runner_${NEXUS_VLLM_PORT}.sh"
+LOG_FILE="${NEXUS_RUN_DIR}/nexus_vllm_${NEXUS_VLLM_PORT}.log"
+export NEXUS_VLLM_LOG_FILE="$LOG_FILE"
 rm -f "$RUNNER_SCRIPT"
 cat <<'__NEXUS_VLLM_RUNNER__' > "$RUNNER_SCRIPT"
 #!/usr/bin/env bash
-set -e
-set -f
+set -e; set -f; umask 077
+echo "$$" > "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_VLLM_PORT}.pid" 2>/dev/null || true
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 NEXUS_T_ALL=$(date +%s 2>/dev/null || echo 0)
-NEXUS_VLLM_EXTRA_ARGS=""
-NEXUS_VLLM_DTYPE="bfloat16"
-NEXUS_VLLM_MM_ATTN_ARGS=""
-NEXUS_VLLM_ATTN_ARGS=""
-NEXUS_VLLM_PARSER_ARGS=""
+NEXUS_VLLM_EXTRA_ARGS="" NEXUS_VLLM_DTYPE="bfloat16" NEXUS_VLLM_MM_ATTN_ARGS="" NEXUS_VLLM_ATTN_ARGS="" NEXUS_VLLM_PARSER_ARGS=""
+
 __nexus_print_vllm_versions() {
   python3 -c 'import importlib.metadata as m, sys
 def _v(p):
@@ -165,26 +160,31 @@ __NEXUS_NIGHTLY_WHL_RESOLVE__
       case "$NEXUS_NIGHTLY_WHL_URL" in *[!A-Za-z0-9._/%+@:~-]*) NEXUS_NIGHTLY_WHL_URL="" ;; esac ;;
     *) NEXUS_NIGHTLY_WHL_URL="" ;;
   esac
-  # 索引给出 sha256 时先下载到私有临时目录校验（拒绝跳出官方域名），通过后从本地文件安装；校验失败回退官方索引。
-  if [ -n "${NEXUS_NIGHTLY_WHL_URL:-}" ] && [ "${#NEXUS_NIGHTLY_WHL_SHA}" -eq 64 ]; then
-    NEXUS_WHL_LOCAL="$(mktemp -d)/$(python3 -c 'import sys,urllib.parse as p;print(p.unquote(sys.argv[1].rsplit("/",1)[-1]))' "$NEXUS_NIGHTLY_WHL_URL")"  # %2B 需还原为 +，否则 pip/uv 拒绝非法轮子文件名
-    if python3 -c 'import hashlib,sys,urllib.parse as p,urllib.request as u;h=hashlib.sha256();r=u.build_opener(type("NoRedirect",(u.HTTPRedirectHandler,),{"redirect_request":lambda *a:None})()).open(sys.argv[1],timeout=300);f=open(sys.argv[2],"wb");ok=p.urlsplit(r.geturl()).netloc.lower()=="wheels.vllm.ai";[(h.update(c),f.write(c)) for c in iter(lambda:r.read(1<<20),b"")];f.close();sys.exit(0 if ok and h.hexdigest()==sys.argv[3] else 1)' "$NEXUS_NIGHTLY_WHL_URL" "$NEXUS_WHL_LOCAL" "$NEXUS_NIGHTLY_WHL_SHA"; then
-      echo "[自动升级] 夜间版轮子 sha256 校验通过"; NEXUS_NIGHTLY_WHL_URL="$NEXUS_WHL_LOCAL"
+  # 夜间版直链强制校验 64 位 sha256 摘要（先下载至私有临时目录并禁止重定向），缺失摘要拒绝直链并回退官方夜间索引。
+  if [ -n "${NEXUS_NIGHTLY_WHL_URL:-}" ]; then
+    if [ "${#NEXUS_NIGHTLY_WHL_SHA}" -ne 64 ]; then
+      echo "[自动升级] 夜间版轮子缺少 64 位 sha256 校验摘要，拒绝无验签直链并回退官方夜间索引"
+      NEXUS_NIGHTLY_WHL_URL=""
     else
-      echo "[自动升级] 夜间版轮子下载或 sha256 校验失败，回退官方夜间索引"; rm -rf "${NEXUS_WHL_LOCAL%/*}"; NEXUS_NIGHTLY_WHL_URL=""
+      NEXUS_WHL_LOCAL="$(mktemp -d "${NEXUS_RUN_DIR:-/tmp}/whl.XXXXXX")/$(python3 -c 'import sys,urllib.parse as p;print(p.unquote(sys.argv[1].rsplit("/",1)[-1]))' "$NEXUS_NIGHTLY_WHL_URL")"
+      if python3 -c 'import hashlib,sys,urllib.parse as p,urllib.request as u;h=hashlib.sha256();r=u.build_opener(type("NoRedirect",(u.HTTPRedirectHandler,),{"redirect_request":lambda *a:None})()).open(sys.argv[1],timeout=300);f=open(sys.argv[2],"wb");ok=p.urlsplit(r.geturl()).netloc.lower()=="wheels.vllm.ai";[(h.update(c),f.write(c)) for c in iter(lambda:r.read(1<<20),b"")];f.close();sys.exit(0 if ok and h.hexdigest()==sys.argv[3] else 1)' "$NEXUS_NIGHTLY_WHL_URL" "$NEXUS_WHL_LOCAL" "$NEXUS_NIGHTLY_WHL_SHA"; then
+        echo "[自动升级] 夜间版轮子 sha256 校验通过"; NEXUS_NIGHTLY_WHL_URL="$NEXUS_WHL_LOCAL"
+      else
+        echo "[自动升级] 夜间版轮子下载或 sha256 校验失败，回退官方夜间索引"; rm -rf "${NEXUS_WHL_LOCAL%/*}"; NEXUS_NIGHTLY_WHL_URL=""
+      fi
     fi
   fi
   if [ -n "${NEXUS_NIGHTLY_WHL_URL:-}" ]; then
     echo "[自动升级] 已解析夜间版精确轮子直链：${NEXUS_NIGHTLY_WHL_URL}"
-    if ! __nexus_run_uv_pip --prerelease=allow --reinstall-package vllm "$NEXUS_NIGHTLY_WHL_URL" --torch-backend=auto --extra-index-url "$NIGHTLY_URL" --index-strategy unsafe-best-match; then
+    if ! __nexus_run_uv_pip --prerelease=allow --reinstall-package vllm "$NEXUS_NIGHTLY_WHL_URL" --torch-backend=auto --extra-index-url "$NIGHTLY_URL"; then
       echo "[自动升级] uv 直链安装异常，降级使用 pip 强制覆写夜间版轮子（不重装 torch）..."
       python3 -m pip install -q --force-reinstall --no-deps "$NEXUS_NIGHTLY_WHL_URL" || install_rc=$?
     fi
     if [ -n "$NEXUS_WHL_LOCAL" ]; then rm -rf "${NEXUS_WHL_LOCAL%/*}"; fi
     return "$install_rc"
   else
-    echo "[自动升级] 未解析到夜间版直链，回退通过官方夜间索引尝试升级..."
-    __nexus_run_uv_pip --prerelease=allow -U vllm --torch-backend=auto --extra-index-url "$NIGHTLY_URL" --index-strategy unsafe-best-match
+    echo "[自动升级] 未解析到已验签夜间版直链，回退通过官方夜间索引尝试升级..."
+    __nexus_run_uv_pip --prerelease=allow -U vllm --torch-backend=auto --extra-index-url "$NIGHTLY_URL"
   fi
 }
 # 阶段 A：[阶段 1/4 安装与加速] 空白新卡极速安装（前沿模型一步直装夜间版防双装）并激活 hf_transfer
@@ -254,7 +254,7 @@ except Exception as exc:
         print(f"[自检警告] 拉取 config.json 遇网络或权限波动，不阻塞启动：{type(exc).__name__}")
         sys.exit(0)
     if "trust_remote_code" in str(exc).lower():
-        print("[架构预检] 目标仓库需要执行远端代码，当前默认禁用（显式设置环境变量 NEXUS_TRUST_REMOTE_CODE 开启）")
+        print("[架构预检] 目标仓库需要执行远端代码，当前默认禁用（请在自定义配方显式开启远端代码信任开关）")
         sys.exit(0)
     if _is_arch_err(exc):
         print(f"[架构预检] 当前 vLLM 暂不识别目标架构：{str(exc)[:200]}")
@@ -471,30 +471,23 @@ if flags:
 __NEXUS_VLLM_PARSER_PROBE__
   )
 fi
-case "${NEXUS_VLLM_PARSER_ARGS:-}" in
-  *[!A-Za-z0-9_.[:blank:]-]*) NEXUS_VLLM_PARSER_ARGS="" ;;
-esac
+
+case "${NEXUS_VLLM_PARSER_ARGS:-}" in *[!A-Za-z0-9_.[:blank:]-]*) NEXUS_VLLM_PARSER_ARGS="" ;; esac
+NEXUS_VLLM_TRUST_ARGS="{{TRUST_REMOTE_CODE_FLAG}}"
 # 阶段 F：[阶段 3/4 启动引擎拉取权重与加载显存] 在后台 runner 中直接 exec 启动 vLLM OpenAI 兼容服务端
 echo "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_ALL ))s，正在启动 vLLM 服务..."
 python3 -u - "$$" <<'__NEXUS_WEIGHT_PROGRESS__' 2>/dev/null &
 {{WEIGHT_PROGRESS}}
 __NEXUS_WEIGHT_PROGRESS__
 exec python3 -m vllm.entrypoints.openai.api_server \
-  --model "$NEXUS_CHECK_MODEL_ID" \
-  "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" \
-  --host 127.0.0.1 \
-  --port "$NEXUS_VLLM_PORT" \
-  --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" \
-  --dtype "${NEXUS_VLLM_DTYPE:-bfloat16}" \
-  ${NEXUS_VLLM_QUANT_FLAGS:-} \
-  ${NEXUS_VLLM_EXTRA_ARGS:-} \
-  ${NEXUS_VLLM_MM_ATTN_ARGS:-} \
-  ${NEXUS_VLLM_ATTN_ARGS:-} \
-  ${NEXUS_VLLM_PARSER_ARGS:-}
+  --model "$NEXUS_CHECK_MODEL_ID" "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" --host 127.0.0.1 --port "$NEXUS_VLLM_PORT" \
+  --max-model-len "${NEXUS_VLLM_MAX_LEN:-16384}" --dtype "${NEXUS_VLLM_DTYPE:-bfloat16}" \
+  ${NEXUS_VLLM_TRUST_ARGS:-} ${NEXUS_VLLM_QUANT_FLAGS:-} ${NEXUS_VLLM_EXTRA_ARGS:-} \
+  ${NEXUS_VLLM_MM_ATTN_ARGS:-} ${NEXUS_VLLM_ATTN_ARGS:-} ${NEXUS_VLLM_PARSER_ARGS:-}
 __NEXUS_VLLM_RUNNER__
 chmod 700 "$RUNNER_SCRIPT"
-[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
 {{PORT_GUARD_BLOCK}}
+[ -L "$LOG_FILE" ] && rm -f "$LOG_FILE"
 nohup bash "$RUNNER_SCRIPT" > "$LOG_FILE" 2>&1 &
 sleep 2
 tail -n 25 "$LOG_FILE" 2>/dev/null || true

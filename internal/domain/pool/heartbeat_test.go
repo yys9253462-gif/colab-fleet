@@ -222,6 +222,7 @@ func TestSimulationHeartbeatPreserves96GBVRAMTotalAndClampsUsage(t *testing.T) {
 	}
 
 	// 2. 完整 GPU 采样的已用量故意超过 96GB，仍须夹紧到已报告的总量。
+	env.svc.mode = "simulation"
 	temp := 45.0
 	env.op.keepAliveResult = KeepAliveResult{
 		Alive: true,

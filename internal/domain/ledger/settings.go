@@ -7,7 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -128,8 +131,8 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 	}
 	if req.SiteTitle != nil {
 		title := strings.TrimSpace(*req.SiteTitle)
-		if title == "" || len([]rune(title)) > 60 {
-			return SystemSettingsOut{}, fmt.Errorf("%w: 站点标题不能为空且不得超过 60 字", ErrInvalidLedgerInput)
+		if title == "" || len([]rune(title)) > 60 || hasDisallowedBackupControl(title, false) {
+			return SystemSettingsOut{}, fmt.Errorf("%w: 站点标题不能为空、不得包含控制字符且不得超过 60 字", ErrInvalidLedgerInput)
 		}
 		updates["site_title"] = title
 	}
@@ -171,21 +174,32 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 	if len(updates) > 0 || req.Webhooks != nil {
 		nowISO := s.nowISO()
 		var saved SystemSettingsOut
+		var changedKeys []string
 		err := db.RunWithRetry(ctx, 5, func() error {
 			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 			if txErr != nil {
 				return txErr
 			}
 			defer tx.Rollback()
+			txUpdates := make(map[string]any, len(updates)+1)
+			for k, v := range updates {
+				txUpdates[k] = v
+			}
 			if req.Webhooks != nil {
 				channels, err := s.prepareWebhooksInTx(ctx, tx, *req.Webhooks, req.ExpectedWebhooksRevision, nowISO)
 				if err != nil {
 					return err
 				}
-				updates["webhooks"] = channels
+				txUpdates["webhooks"] = channels
 			}
-			for k, v := range updates {
-				if err := upsertSettingInTx(ctx, tx, k, v, nowISO); err != nil {
+			// 按字典序确定性写键，彻底消除 PostgreSQL 并发多键更新时的 AB-BA 行锁死锁（40P01）。
+			keys := make([]string, 0, len(txUpdates))
+			for k := range txUpdates {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				if err := upsertSettingInTx(ctx, tx, k, txUpdates[k], nowISO); err != nil {
 					return err
 				}
 			}
@@ -198,15 +212,13 @@ func (s *Service) UpdateSettings(ctx context.Context, req UpdateSettingsRequest,
 				return err
 			}
 			saved = view
+			changedKeys = keys
 			return nil
 		})
 		if err != nil {
 			return SystemSettingsOut{}, fmt.Errorf("写入系统设置失败: %w", err)
 		}
-		changedKeys := make([]string, 0, len(updates))
-		for k := range updates {
-			changedKeys = append(changedKeys, k)
-		}
+		s.InvalidatePreflightCache()
 		s.writeAudit(ctx, actor, "settings.updated", "system_settings", "ok",
 			fmt.Sprintf("更新系统全局设置（共 %d 项）", len(changedKeys)),
 			map[string]any{"keys": changedKeys})
@@ -390,13 +402,38 @@ func upsertSettingInTx(ctx context.Context, tx *sql.Tx, key string, val any, now
 	return err
 }
 
+var (
+	proxyValidDomainRE    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$`)
+	proxyNumericSegmentRE = regexp.MustCompile(`^(?:0x[0-9a-f]+|[0-9]+)$`)
+	proxyPrefixZeroNet    = netip.MustParsePrefix("0.0.0.0/8")
+	proxyPrefixNAT64Well  = netip.MustParsePrefix("64:ff9b::/96")
+	proxyPrefixNAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	proxyPrefix6to4       = netip.MustParsePrefix("2002::/16")
+	proxyPrefixV4Compat   = netip.MustParsePrefix("::/96")
+	proxyPrefixTeredo     = netip.MustParsePrefix("2001::/32")
+	proxyAddrAliyunMeta   = netip.MustParseAddr("100.100.100.200")
+	proxyAddrOracleMeta   = netip.MustParseAddr("192.0.0.192")
+	proxyAddrAWSV6Meta    = netip.MustParseAddr("fd00:ec2::254")
+	proxyAddrBroadcast    = netip.MustParseAddr("255.255.255.255")
+)
+
 func validateProxyURL(raw string) error {
 	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return fmt.Errorf("%w: 代理地址包含非法空白或控制字符", ErrInvalidLedgerInput)
 	}
+	if strings.ContainsRune(raw, '\\') {
+		return fmt.Errorf("%w: 代理地址包含非法反斜杠字符", ErrInvalidLedgerInput)
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Opaque != "" || u.Host == "" {
 		return fmt.Errorf("%w: 代理地址格式不合法", ErrInvalidLedgerInput)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
+		return fmt.Errorf("%w: 代理协议仅支持 http/https/socks5/socks5h", ErrInvalidLedgerInput)
+	}
+	if u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return fmt.Errorf("%w: 代理地址不得包含子路径、查询参数或片段", ErrInvalidLedgerInput)
 	}
 	if strings.HasSuffix(u.Host, ":") {
 		return fmt.Errorf("%w: 代理端口不能为空", ErrInvalidLedgerInput)
@@ -407,31 +444,141 @@ func validateProxyURL(raw string) error {
 			return fmt.Errorf("%w: 代理端口须在 1 至 65535 之间", ErrInvalidLedgerInput)
 		}
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" && scheme != "socks5" && scheme != "socks5h" {
-		return fmt.Errorf("%w: 代理协议仅支持 http/https/socks5/socks5h", ErrInvalidLedgerInput)
+	rawHost := strings.TrimSpace(u.Hostname())
+	if rawHost == "" || strings.ContainsRune(rawHost, '%') {
+		return fmt.Errorf("%w: 代理地址缺少有效主机名或包含非法区域标识", ErrInvalidLedgerInput)
 	}
-	host := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(u.Hostname()), "[]")), ".")
-	if host == "" {
+	host := strings.TrimSuffix(strings.ToLower(strings.Trim(rawHost, "[]")), ".")
+	if host == "" || len(host) > 255 {
 		return fmt.Errorf("%w: 代理地址缺少有效主机名", ErrInvalidLedgerInput)
 	}
 	if isCloudMetadataProxyHost(host) {
-		return fmt.Errorf("%w: 安全策略禁止将云厂商元数据地址配置为默认出口代理", ErrInvalidLedgerInput)
+		return fmt.Errorf("%w: 安全策略禁止将云厂商元数据或保留地址配置为默认出口代理", ErrInvalidLedgerInput)
+	}
+	if _, stdIP := netip.ParseAddr(host); stdIP != nil {
+		if _, obfOK := proxycore.ParseObfuscatedIP(host); obfOK || isSuspiciousNumericHost(host) {
+			return fmt.Errorf("%w: 安全策略禁止将伪装数值主机配置为默认出口代理", ErrInvalidLedgerInput)
+		}
+		if !proxyValidDomainRE.MatchString(host) {
+			return fmt.Errorf("%w: 代理主机名包含非法字符", ErrInvalidLedgerInput)
+		}
 	}
 	return nil
 }
 
-func isCloudMetadataProxyHost(host string) bool {
-	switch host {
-	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
-		"metadata.azure.internal", "metadata.tencentyun.com",
-		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254":
+func isSuspiciousNumericHost(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 {
 		return true
 	}
-	if addr, ok := proxycore.ParseObfuscatedIP(host); ok {
-		a := addr.Unmap()
-		if a.IsLinkLocalUnicast() || a.String() == "100.100.100.200" || strings.EqualFold(a.String(), "fd00:ec2::254") {
+	allNumeric := true
+	for _, seg := range parts {
+		if !proxyNumericSegmentRE.MatchString(seg) {
+			allNumeric = false
+			break
+		}
+	}
+	if allNumeric {
+		return true
+	}
+	// RFC 1123 合法公网顶级域不能为纯数字或十六进制数。
+	last := parts[len(parts)-1]
+	return len(parts) >= 2 && proxyNumericSegmentRE.MatchString(last)
+}
+
+func isCloudMetadataProxyHost(host string) bool {
+	switch host {
+	case "metadata", "metadata.google.internal", "metadata.goog", "metadata.nic.google",
+		"instance-data", "instance-data.ec2.internal",
+		"metadata.azure.internal", "metadata.tencentyun.com", "metadata.aliyun.com",
+		"metadata.packet.net", "metadata.platformequinix.com",
+		"169.254.169.254", "169.254.170.2", "100.100.100.200", "192.0.0.192", "fd00:ec2::254":
+		return true
+	}
+	for _, suf := range []string{
+		".metadata.google.internal",
+		".metadata.goog",
+		".metadata.azure.internal",
+		".metadata.tencentyun.com",
+		".metadata.aliyun.com",
+		".ec2.internal",
+		".compute.internal",
+		".internal.cloudapp.net",
+	} {
+		if strings.HasSuffix(host, suf) {
 			return true
+		}
+	}
+	if hasWildcardDNSMetadataHint(host) {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return isDisallowedProxyIP(addr)
+	}
+	if addr, ok := proxycore.ParseObfuscatedIP(host); ok {
+		return isDisallowedProxyIP(addr)
+	}
+	return false
+}
+
+func hasWildcardDNSMetadataHint(host string) bool {
+	wildcardSuffixes := []string{".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me"}
+	matched := false
+	for _, suf := range wildcardSuffixes {
+		if strings.HasSuffix(host, suf) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false
+	}
+	for _, hint := range []string{
+		"169.254.", "169-254-", "a9fe",
+		"100.100.100.200", "100-100-100-200", "646464c8",
+		"192.0.0.192", "192-0-0-192",
+		"fd00-ec2",
+	} {
+		if strings.Contains(host, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDisallowedProxyIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	a := addr.Unmap()
+	if a.IsUnspecified() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() ||
+		a.IsMulticast() || a.IsInterfaceLocalMulticast() {
+		return true
+	}
+	if a == proxyAddrAliyunMeta || a == proxyAddrOracleMeta || a == proxyAddrAWSV6Meta || a == proxyAddrBroadcast {
+		return true
+	}
+	if proxyPrefixZeroNet.Contains(a) {
+		return true
+	}
+	if a.Is6() && !a.IsLoopback() {
+		b := a.As16()
+		switch {
+		case proxyPrefixNAT64Well.Contains(a), proxyPrefixNAT64Local.Contains(a), proxyPrefixV4Compat.Contains(a):
+			embedded := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
+			if isDisallowedProxyIP(embedded) {
+				return true
+			}
+		case proxyPrefix6to4.Contains(a):
+			embedded := netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]})
+			if isDisallowedProxyIP(embedded) {
+				return true
+			}
+		case proxyPrefixTeredo.Contains(a):
+			embedded := netip.AddrFrom4([4]byte{^b[12], ^b[13], ^b[14], ^b[15]})
+			if isDisallowedProxyIP(embedded) {
+				return true
+			}
 		}
 	}
 	return false

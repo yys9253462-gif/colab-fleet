@@ -4,18 +4,61 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"log"
+	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-// 单机 SQLite 保留原有滑动窗口。多副本的 PostgreSQL 通过原子条件更新共享名额。
+// 单机 SQLite 保留内存滑动窗口；多副本 PostgreSQL 通过共享控制表与安全行锁协同防爆破与流票据。
 func (s *Service) shared() bool { return s.store != nil && s.store.Dialect == db.DialectPostgres }
 
+func isSQLiteDriver(conn *sql.DB) bool {
+	if conn == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(fmt.Sprintf("%T", conn.Driver())), "sqlite")
+}
+
+// isRealPostgres 区分真实 PostgreSQL 驱动与单测中借 SQLite 模拟的共享方言路径。
+func (s *Service) isRealPostgres() bool {
+	return s.shared() && s.store.SQL != nil && !isSQLiteDriver(s.store.SQL)
+}
+
 const (
-	sqlSharedDeleteExpiredOrZeroLimits = `DELETE FROM control_login_limits WHERE expires_ms <= ? OR attempts <= 0`
-	sqlSharedReserveLimit              = `INSERT INTO control_login_limits(source_hash, masked, attempts, expires_ms)
+	sharedOpTimeout          = 5 * time.Second
+	sharedBatchDeleteLimit   = 128
+	sharedReserveMaxRounds   = 4
+	sharedFullCapBackoffMax  = 30
+	sharedLimitAdvisoryKey1  = 1852143733
+	sharedLimitAdvisoryKey2  = 29
+	sharedTicketAdvisoryKey1 = 1852143733
+	sharedTicketAdvisoryKey2 = 30
+
+	// 按主键有序分批清理过期防爆破行，移除无索引的 OR attempts <= 0，真实 PG 附加 SKIP LOCKED 消除死锁。
+	sqlSharedDeleteExpiredLimitsOrderedPG = `DELETE FROM control_login_limits
+	WHERE source_hash IN (
+		SELECT source_hash
+		FROM control_login_limits
+		WHERE expires_ms <= ?
+		ORDER BY source_hash ASC
+		LIMIT ?
+		FOR UPDATE SKIP LOCKED
+	)`
+	sqlSharedDeleteExpiredLimitsOrdered = `DELETE FROM control_login_limits
+	WHERE source_hash IN (
+		SELECT source_hash
+		FROM control_login_limits
+		WHERE expires_ms <= ?
+		ORDER BY source_hash ASC
+		LIMIT ?
+	)`
+
+	// 原子预占一次失败名额并实施滑动续期：每次未锁定失败均刷新到期时间，触发锁定时完整锁定整个窗口，彻底消除固定窗口末秒闪解。
+	sqlSharedReserveLimit = `INSERT INTO control_login_limits(source_hash, masked, attempts, expires_ms)
 	SELECT ?, ?, 1, ?
 	WHERE EXISTS (SELECT 1 FROM control_login_limits WHERE source_hash = ?)
 	   OR (SELECT COUNT(*) FROM control_login_limits) < ?
@@ -24,121 +67,289 @@ const (
 			WHEN control_login_limits.expires_ms <= ? THEN 1
 			ELSE control_login_limits.attempts + 1
 		END,
-		expires_ms = CASE
-			WHEN control_login_limits.expires_ms <= ? THEN EXCLUDED.expires_ms
-			ELSE control_login_limits.expires_ms
-		END
+		expires_ms = EXCLUDED.expires_ms
 	WHERE control_login_limits.expires_ms <= ? OR control_login_limits.attempts < ?`
-	sqlSharedEvictLimits = `DELETE FROM control_login_limits
+
+	// 满表淘汰严格保护所有有效已锁定行（仅限 attempts < 锁定阈值），按最低失败次数 + 最老更新时间 + 主键顺序淘汰。
+	sqlSharedEvictUnlockedLimitsPG = `DELETE FROM control_login_limits
 	WHERE source_hash IN (
 		SELECT source_hash
 		FROM control_login_limits
-		ORDER BY CASE WHEN attempts < ? THEN 0 ELSE 1 END ASC, expires_ms ASC, source_hash ASC
+		WHERE attempts < ?
+		ORDER BY attempts ASC, expires_ms ASC, source_hash ASC
+		LIMIT ?
+		FOR UPDATE SKIP LOCKED
+	)`
+	sqlSharedEvictUnlockedLimits = `DELETE FROM control_login_limits
+	WHERE source_hash IN (
+		SELECT source_hash
+		FROM control_login_limits
+		WHERE attempts < ?
+		ORDER BY attempts ASC, expires_ms ASC, source_hash ASC
+		LIMIT ?
+	)`
+
+	// 一键清空活跃防爆破记录时按主键有序分批删除，降低并发登录下的行锁反转死锁风险。
+	sqlSharedClearActiveLimitsOrderedPG = `DELETE FROM control_login_limits
+	WHERE source_hash IN (
+		SELECT source_hash
+		FROM control_login_limits
+		WHERE expires_ms > ? AND attempts > 0
+		ORDER BY source_hash ASC
+		LIMIT ?
+		FOR UPDATE SKIP LOCKED
+	)`
+	sqlSharedClearActiveLimitsOrdered = `DELETE FROM control_login_limits
+	WHERE source_hash IN (
+		SELECT source_hash
+		FROM control_login_limits
+		WHERE expires_ms > ? AND attempts > 0
+		ORDER BY source_hash ASC
+		LIMIT ?
+	)`
+
+	// 流票据清理过期行同样按主键有序分批删除。
+	sqlSharedDeleteExpiredTicketsOrderedPG = `DELETE FROM control_stream_tickets
+	WHERE ticket_hash IN (
+		SELECT ticket_hash
+		FROM control_stream_tickets
+		WHERE expires_ms <= ?
+		ORDER BY ticket_hash ASC
+		LIMIT ?
+		FOR UPDATE SKIP LOCKED
+	)`
+	sqlSharedDeleteExpiredTicketsOrdered = `DELETE FROM control_stream_tickets
+	WHERE ticket_hash IN (
+		SELECT ticket_hash
+		FROM control_stream_tickets
+		WHERE expires_ms <= ?
+		ORDER BY ticket_hash ASC
 		LIMIT ?
 	)`
 )
 
-func (s *Service) sharedAttempt(key string, reserve bool) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+type sqlQueryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func deriveSharedContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(ctx, sharedOpTimeout)
+}
+
+func (s *Service) sharedCheckRateLimit(ctx context.Context, key string) (int, error) {
+	opCtx, cancel := deriveSharedContext(ctx)
 	defer cancel()
-	now := time.Now().UnixMilli()
-	id := core.HashToken(key)
-	if !reserve {
-		return s.querySharedLockRetry(ctx, s.store.Reader(), id, now)
-	}
-	if err := db.RunWithRetry(ctx, 3, func() error {
-		_, execErr := s.store.SQL.ExecContext(ctx, sqlSharedDeleteExpiredOrZeroLimits, now)
-		return execErr
-	}); err != nil {
-		return 3
-	}
-	masked := MaskClientSource(key)
-	expiresMS := now + loginWindowDuration.Milliseconds()
-	reserved, err := s.tryReserveSharedLimit(ctx, id, masked, now, expiresMS)
-	if err != nil {
-		return 3
-	}
-	if reserved {
-		return 0
-	}
-	// 首次预占写入 0 行：先确认该来源是否已入表并达到锁定阈值，避免误伤新合法来源。
-	var count int
-	var expires int64
-	err = s.store.SQL.QueryRowContext(
-		ctx,
-		"SELECT attempts, expires_ms FROM control_login_limits WHERE source_hash = ? AND expires_ms > ?",
-		id, now,
-	).Scan(&count, &expires)
-	if err == nil {
-		if count >= loginMaxFailures {
-			return max(1, int((expires-now+999)/1000))
-		}
-		// 来源尚未锁定（例如并发归还预占或刚重置窗口），再尝试一次预占。
-		reserved, err = s.tryReserveSharedLimit(ctx, id, masked, now, expiresMS)
+	id := core.HashToken(normalizeLimitKey(key))
+	return s.querySharedLockRetry(opCtx, s.store.Reader(), id, time.Now().UnixMilli())
+}
+
+// sharedReserveAttempt 在共享防爆破表中原子预占一次失败名额。
+// 硬不变量：仅当本次请求已可靠写入或递增计数时才返回 (0, nil)；
+// 遇来源已锁定或全表被已锁定行占满时返回 (retrySec > 0, nil)；
+// 遇数据库异常或竞争耗尽时返回真实错误，严禁返回 0 放行或把库错伪装为 429。
+func (s *Service) sharedReserveAttempt(ctx context.Context, key string) (int, error) {
+	opCtx, cancel := deriveSharedContext(ctx)
+	defer cancel()
+	cleanKey := normalizeLimitKey(key)
+	id := core.HashToken(cleanKey)
+	masked := MaskClientSource(cleanKey)
+
+	for round := 0; round < sharedReserveMaxRounds; round++ {
+		now := time.Now().UnixMilli()
+		expiresMS := now + loginWindowDuration.Milliseconds()
+
+		reserved, err := s.tryReserveSharedLimit(opCtx, id, masked, now, expiresMS)
 		if err != nil {
-			return 3
+			return 0, err
 		}
 		if reserved {
-			return 0
+			return 0, nil
 		}
-		return s.querySharedLockRetry(ctx, s.store.SQL, id, now)
+
+		// 首次预占未写入：先查本来源是否已入表并处于活跃锁定状态。
+		var count int
+		var expires int64
+		err = s.store.SQL.QueryRowContext(
+			opCtx,
+			"SELECT attempts, expires_ms FROM control_login_limits WHERE source_hash = ?",
+			id,
+		).Scan(&count, &expires)
+		if err == nil {
+			if expires > now && count >= loginMaxFailures {
+				return max(1, int((expires-now+999)/1000)), nil
+			}
+			// 并发刚归还预占或原窗口刚到期，直接进入下一轮重新预占。
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+
+		// 新来源尚未入表，说明共享表已达容量上限：在单事务内有序清过期、按优先级淘汰未锁定行并原子写入。
+		reserved, retrySec, err := s.evictAndReserveSharedLimit(opCtx, id, masked, now, expiresMS)
+		if err != nil {
+			return 0, err
+		}
+		if reserved {
+			return 0, nil
+		}
+		if retrySec > 0 {
+			return retrySec, nil
+		}
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 3
-	}
-	// 新来源不在限流表中，说明因共享表触及容量上限（2048）未能写入：先清理过期/零值行并按「最老未锁定优先，其次最老」腾槽后重试。
-	if err := s.evictSharedLimitsForCapacity(ctx, now); err != nil {
-		return 3
-	}
-	reserved, err = s.tryReserveSharedLimit(ctx, id, masked, now, expiresMS)
+
+	// 有限轮次仍未能完成预占：复查是否已锁定，绝不失效放行返回 0。
+	retry, err := s.querySharedLockRetry(opCtx, s.store.SQL, id, time.Now().UnixMilli())
 	if err != nil {
-		return 3
+		return 0, err
 	}
-	if reserved {
-		return 0
+	if retry > 0 {
+		return retry, nil
 	}
-	// 极高并发下若腾出的空位瞬时被他副本占用，仅当当前来源确实已入表且触发锁定时才返回锁定秒数；
-	// 对未入表的新合法来源绝不因表满误返锁定码。
-	return s.querySharedLockRetry(ctx, s.store.SQL, id, now)
+	return 0, fmt.Errorf("%w: 共享防爆破表高并发竞争未完成记账", ErrRateLimitUnavailable)
 }
 
 func (s *Service) tryReserveSharedLimit(ctx context.Context, id, masked string, now, expiresMS int64) (bool, error) {
 	var reserved bool
 	err := db.RunWithRetry(ctx, 3, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, sqlSharedReserveLimit,
-			id, masked, expiresMS, id, loginMaxTrackedKeys, now, now, now, loginMaxFailures)
-		if execErr != nil {
-			return execErr
-		}
-		n, affErr := res.RowsAffected()
-		if affErr != nil {
-			return affErr
-		}
-		reserved = n == 1
-		return nil
+		var execErr error
+		reserved, execErr = execSharedReserveLimit(ctx, s.store.SQL, id, masked, now, expiresMS)
+		return execErr
 	})
 	return reserved, err
 }
 
-func (s *Service) evictSharedLimitsForCapacity(ctx context.Context, now int64) error {
-	return db.RunWithRetry(ctx, 3, func() error {
-		if _, err := s.store.SQL.ExecContext(ctx, sqlSharedDeleteExpiredOrZeroLimits, now); err != nil {
-			return err
-		}
-		var total int
-		if err := s.store.SQL.QueryRowContext(ctx, "SELECT COUNT(*) FROM control_login_limits").Scan(&total); err != nil {
-			return err
-		}
-		if total < loginMaxTrackedKeys {
-			return nil
-		}
-		evictCount := total - loginMaxTrackedKeys + 1
-		_, err := s.store.SQL.ExecContext(ctx, sqlSharedEvictLimits, loginMaxFailures, evictCount)
-		return err
-	})
+func execSharedReserveLimit(ctx context.Context, q sqlExecer, id, masked string, now, expiresMS int64) (bool, error) {
+	res, err := q.ExecContext(ctx, sqlSharedReserveLimit,
+		id, masked, expiresMS, id, loginMaxTrackedKeys, now, now, loginMaxFailures)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
-func (s *Service) querySharedLockRetry(ctx context.Context, q *sql.DB, id string, now int64) int {
+func (s *Service) deleteExpiredSharedLimitsTx(ctx context.Context, tx *sql.Tx, now int64) error {
+	query := sqlSharedDeleteExpiredLimitsOrdered
+	if s.isRealPostgres() {
+		query = sqlSharedDeleteExpiredLimitsOrderedPG
+	}
+	maxBatches := (loginMaxTrackedKeys / sharedBatchDeleteLimit) + 4
+	for i := 0; i < maxBatches; i++ {
+		res, err := tx.ExecContext(ctx, query, now, sharedBatchDeleteLimit)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n < sharedBatchDeleteLimit {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (s *Service) evictAndReserveSharedLimit(ctx context.Context, id, masked string, now, expiresMS int64) (reserved bool, retrySec int, err error) {
+	err = db.RunWithRetry(ctx, 3, func() error {
+		reserved = false
+		retrySec = 0
+
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+
+		// 真实 PostgreSQL 在满表冷路径加事务级咨询锁，避免多连接互相争抢同一空槽。
+		if s.isRealPostgres() {
+			if _, lockErr := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(?, ?)", sharedLimitAdvisoryKey1, sharedLimitAdvisoryKey2); lockErr != nil {
+				return lockErr
+			}
+		}
+
+		if delErr := s.deleteExpiredSharedLimitsTx(ctx, tx, now); delErr != nil {
+			return delErr
+		}
+
+		var total int
+		if cntErr := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM control_login_limits").Scan(&total); cntErr != nil {
+			return cntErr
+		}
+
+		if total >= loginMaxTrackedKeys {
+			evictNeed := total - loginMaxTrackedKeys + 1
+			evictQuery := sqlSharedEvictUnlockedLimits
+			if s.isRealPostgres() {
+				evictQuery = sqlSharedEvictUnlockedLimitsPG
+			}
+			res, evictErr := tx.ExecContext(ctx, evictQuery, loginMaxFailures, evictNeed)
+			if evictErr != nil {
+				return evictErr
+			}
+			evicted, affErr := res.RowsAffected()
+			if affErr != nil {
+				return affErr
+			}
+			if total-int(evicted) >= loginMaxTrackedKeys {
+				// 全部容量均已被仍在有效期内的已锁定攻击源占满：严禁淘汰已锁定行，返回短时全局保护退避。
+				var minExp sql.NullInt64
+				if minErr := tx.QueryRowContext(ctx, "SELECT MIN(expires_ms) FROM control_login_limits WHERE expires_ms > ?", now).Scan(&minExp); minErr != nil {
+					return minErr
+				}
+				wait := 3
+				if minExp.Valid && minExp.Int64 > now {
+					wait = max(1, int((minExp.Int64-now+999)/1000))
+					if wait > sharedFullCapBackoffMax {
+						wait = sharedFullCapBackoffMax
+					}
+				}
+				if commitErr := tx.Commit(); commitErr != nil {
+					return commitErr
+				}
+				retrySec = wait
+				return nil
+			}
+		}
+
+		ok, resErr := execSharedReserveLimit(ctx, tx, id, masked, now, expiresMS)
+		if resErr != nil {
+			return resErr
+		}
+		if ok {
+			if commitErr := tx.Commit(); commitErr != nil {
+				return commitErr
+			}
+			reserved = true
+			return nil
+		}
+
+		// 同一事务内若未能插入，检查是否已被并发锁定。
+		retry, qErr := s.querySharedLockRetry(ctx, tx, id, now)
+		if qErr != nil {
+			return qErr
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return commitErr
+		}
+		retrySec = retry
+		return nil
+	})
+	return reserved, retrySec, err
+}
+
+func (s *Service) querySharedLockRetry(ctx context.Context, q sqlQueryRower, id string, now int64) (int, error) {
 	var expires int64
 	var count int
 	err := q.QueryRowContext(
@@ -147,67 +358,91 @@ func (s *Service) querySharedLockRetry(ctx context.Context, q *sql.DB, id string
 		id, now,
 	).Scan(&count, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0
+		return 0, nil
 	}
 	if err != nil {
-		return 3
+		return 0, err
 	}
 	if count < loginMaxFailures {
-		return 0
+		return 0, nil
 	}
-	return max(1, int((expires-now+999)/1000))
+	return max(1, int((expires-now+999)/1000)), nil
 }
 
-func (s *Service) sharedFailureCount(key string) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func (s *Service) sharedFailureCount(ctx context.Context, key string) (int, error) {
+	opCtx, cancel := deriveSharedContext(ctx)
 	defer cancel()
 	var count int
 	err := s.store.SQL.QueryRowContext(
-		ctx,
+		opCtx,
 		"SELECT attempts FROM control_login_limits WHERE source_hash = ? AND expires_ms > ?",
-		core.HashToken(key), time.Now().UnixMilli(),
+		core.HashToken(normalizeLimitKey(key)), time.Now().UnixMilli(),
 	).Scan(&count)
-	if err != nil {
-		return 0
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
 	}
-	return count
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
-func (s *Service) releaseSharedLimit(clientKey string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func (s *Service) releaseSharedLimit(ctx context.Context, clientKey string) {
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(base), 3*time.Second)
 	defer cancel()
-	id := core.HashToken(clientKey)
-	_ = db.RunWithRetry(ctx, 3, func() error {
-		tx, err := s.store.SQL.BeginTx(ctx, nil)
+	id := core.HashToken(normalizeLimitKey(clientKey))
+	if err := db.RunWithRetry(opCtx, 3, func() error {
+		tx, err := s.store.SQL.BeginTx(opCtx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if _, err := tx.ExecContext(ctx, "UPDATE control_login_limits SET attempts = attempts - 1 WHERE source_hash = ? AND attempts > 0", id); err != nil {
+		if _, err := tx.ExecContext(opCtx, "UPDATE control_login_limits SET attempts = attempts - 1 WHERE source_hash = ? AND attempts > 0", id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM control_login_limits WHERE source_hash = ? AND attempts <= 0", id); err != nil {
+		if _, err := tx.ExecContext(opCtx, "DELETE FROM control_login_limits WHERE source_hash = ? AND attempts <= 0", id); err != nil {
 			return err
 		}
 		return tx.Commit()
+	}); err != nil {
+		log.Printf("[星穹二代] 归还共享防爆破预占名额失败（来源=%s）：%v", MaskClientSource(clientKey), err)
+	}
+}
+
+func (s *Service) clearSharedLoginFailures(ctx context.Context, clientKey string) error {
+	opCtx, cancel := deriveSharedContext(ctx)
+	defer cancel()
+	id := core.HashToken(normalizeLimitKey(clientKey))
+	return db.RunWithRetry(opCtx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(opCtx, "DELETE FROM control_login_limits WHERE source_hash = ?", id)
+		return err
 	})
 }
 
-func (s *Service) sharedSnapshot() []LockoutEntry {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func (s *Service) sharedSnapshot(ctx context.Context) ([]LockoutEntry, error) {
+	opCtx, cancel := deriveSharedContext(ctx)
 	defer cancel()
-	out := []LockoutEntry{}
 	now := time.Now().UnixMilli()
-	rows, err := s.store.Reader().QueryContext(ctx, "SELECT masked,attempts,expires_ms FROM control_login_limits WHERE expires_ms>? AND attempts>0 ORDER BY attempts DESC,source_hash", now)
+	rows, err := s.store.Reader().QueryContext(
+		opCtx,
+		"SELECT masked, attempts, expires_ms FROM control_login_limits WHERE expires_ms > ? AND attempts > 0 ORDER BY attempts DESC, source_hash",
+		now,
+	)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer rows.Close()
+
+	out := make([]LockoutEntry, 0)
 	for rows.Next() {
 		var item LockoutEntry
 		var expires int64
-		if rows.Scan(&item.MaskedSource, &item.FailedAttempts, &expires) != nil {
-			break
+		if scanErr := rows.Scan(&item.MaskedSource, &item.FailedAttempts, &expires); scanErr != nil {
+			return nil, scanErr
 		}
 		item.IsLocked = item.FailedAttempts >= loginMaxFailures
 		if item.IsLocked {
@@ -215,44 +450,124 @@ func (s *Service) sharedSnapshot() []LockoutEntry {
 		}
 		out = append(out, item)
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func (s *Service) editLimits(q string, args ...any) int {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+func (s *Service) sharedClearAllLockouts(ctx context.Context) (int, error) {
+	opCtx, cancel := deriveSharedContext(ctx)
 	defer cancel()
-	var affected int64
-	err := db.RunWithRetry(ctx, 3, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, q, args...)
-		if execErr != nil {
-			return execErr
+	now := time.Now().UnixMilli()
+	query := sqlSharedClearActiveLimitsOrdered
+	if s.isRealPostgres() {
+		query = sqlSharedClearActiveLimitsOrderedPG
+	}
+
+	var cleared int64
+	maxBatches := (loginMaxTrackedKeys / sharedBatchDeleteLimit) + 4
+	for i := 0; i < maxBatches; i++ {
+		var batch int64
+		err := db.RunWithRetry(opCtx, 3, func() error {
+			res, execErr := s.store.SQL.ExecContext(opCtx, query, now, sharedBatchDeleteLimit)
+			if execErr != nil {
+				return execErr
+			}
+			n, affErr := res.RowsAffected()
+			if affErr != nil {
+				return affErr
+			}
+			batch = n
+			return nil
+		})
+		if err != nil {
+			return 0, err
 		}
-		affected, _ = res.RowsAffected()
-		return nil
-	})
-	if err != nil {
-		return 0
+		cleared += batch
+		if batch < sharedBatchDeleteLimit {
+			break
+		}
 	}
-	return int(affected)
+
+	// 顺带有序清理残留的已过期行，但不计入活跃清除条数；若失败仅告警不影响已完成的活跃清理。
+	_ = db.RunWithRetry(opCtx, 2, func() error {
+		tx, txErr := s.store.SQL.BeginTx(opCtx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer tx.Rollback()
+		if err := s.deleteExpiredSharedLimitsTx(opCtx, tx, now); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	return int(cleared), nil
 }
 
-func (s *Service) storeTicket(raw, purpose, session string, now, exp time.Time) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if _, err := s.store.SQL.ExecContext(ctx, "DELETE FROM control_stream_tickets WHERE expires_ms<=?", now.UnixMilli()); err != nil {
-		return err
+func (s *Service) deleteExpiredSharedTicketsTx(ctx context.Context, tx *sql.Tx, now int64) error {
+	query := sqlSharedDeleteExpiredTicketsOrdered
+	if s.isRealPostgres() {
+		query = sqlSharedDeleteExpiredTicketsOrderedPG
 	}
-	res, err := s.store.SQL.ExecContext(ctx, `INSERT INTO control_stream_tickets(ticket_hash,session_hash,purpose,expires_ms)
- SELECT ?,?,?,? WHERE (SELECT COUNT(*) FROM control_stream_tickets) < ?`, core.HashToken(raw), core.HashToken(session), purpose, exp.UnixMilli(), streamTicketMaxItems)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return ErrStreamTicketLimitReached
+	maxBatches := (streamTicketMaxItems / sharedBatchDeleteLimit) + 4
+	for i := 0; i < maxBatches; i++ {
+		res, err := tx.ExecContext(ctx, query, now, sharedBatchDeleteLimit)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n < sharedBatchDeleteLimit {
+			return nil
+		}
 	}
 	return nil
+}
+
+func (s *Service) storeTicket(ctx context.Context, raw, purpose, session string, now, exp time.Time) error {
+	opCtx, cancel := deriveSharedContext(ctx)
+	defer cancel()
+	ticketHash := core.HashToken(raw)
+	sessionHash := core.HashToken(session)
+	nowMS := now.UnixMilli()
+	expMS := exp.UnixMilli()
+
+	return db.RunWithRetry(opCtx, 3, func() error {
+		tx, err := s.store.SQL.BeginTx(opCtx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		// 真实 PostgreSQL 用事务级咨询锁严格保证多副本并发下不突破 2048 配额上限且避免删插死锁。
+		if s.isRealPostgres() {
+			if _, lockErr := tx.ExecContext(opCtx, "SELECT pg_advisory_xact_lock(?, ?)", sharedTicketAdvisoryKey1, sharedTicketAdvisoryKey2); lockErr != nil {
+				return lockErr
+			}
+		}
+
+		if err := s.deleteExpiredSharedTicketsTx(opCtx, tx, nowMS); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(
+			opCtx,
+			`INSERT INTO control_stream_tickets(ticket_hash, session_hash, purpose, expires_ms)
+			 SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM control_stream_tickets) < ?`,
+			ticketHash, sessionHash, purpose, expMS, streamTicketMaxItems,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return ErrStreamTicketLimitReached
+		}
+		return tx.Commit()
+	})
 }

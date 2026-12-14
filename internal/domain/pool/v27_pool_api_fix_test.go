@@ -234,7 +234,8 @@ func TestV27ForceDeleteSimulationDoesNotOverwriteLiveBurnRate(t *testing.T) {
 		t.Fatalf("写入演练关联部署失败: %v", err)
 	}
 
-	// 强制移除演练云卡：仅删演练记录与演练部署，严禁覆写实机燃烧率或扣减真实算力余额。
+	// 切换至演练模式后强制移除演练云卡：仅删演练记录与演练部署，严禁覆写实机燃烧率或扣减真实算力余额。
+	env.svc.mode = core.ModeSimulation
 	if err := env.svc.ForceDeleteNode(ctx, "node-sim-force", "admin"); err != nil {
 		t.Fatalf("强制移除演练云卡失败: %v", err)
 	}
@@ -254,7 +255,8 @@ func TestV27ForceDeleteSimulationDoesNotOverwriteLiveBurnRate(t *testing.T) {
 		t.Fatalf("演练关联部署应级联停止，实际: %s", simDepStatus)
 	}
 
-	// 对照验证：实机模式下强制移除真实云卡仍正常重算账号燃烧率回 0。
+	// 对照验证：切回实机模式后强制移除真实云卡仍正常重算账号燃烧率回 0。
+	env.svc.mode = core.ModeLive
 	if err := env.svc.ForceDeleteNode(ctx, "node-live-keep", "admin"); err != nil {
 		t.Fatalf("强制移除实机云卡失败: %v", err)
 	}

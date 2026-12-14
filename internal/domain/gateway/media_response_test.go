@@ -64,6 +64,8 @@ func TestHTTPMediaAndEmbeddingResponses(t *testing.T) {
 				reply{"audio/mpeg", "ID3-test"}, reply{"text/event-stream", "data: {}\n\n"})
 		}
 		for n, sample := range all {
+			// 502 脏响应现已正确计入节点熔断，连续测试多个坏样本前复位熔断态以隔离单个用例。
+			h.gwSvc.ResetCircuitBreakers("")
 			replies <- sample
 			body := bytes.NewBufferString(`{"model":"` + ep.model + `","input":"hello","prompt":"hello"}`)
 			if ep.path == "audio/speech" {

@@ -25,7 +25,7 @@ var (
 	safeHTTPSURLRe   = regexp.MustCompile(`^https://[A-Za-z0-9._-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?$`)
 	safePipPkgRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,80}(?:==[A-Za-z0-9.+_-]{1,32})?$`)
 	safeHealthRe     = regexp.MustCompile(`^/[A-Za-z0-9._/-]{0,120}$`)
-	safeLogFileRe    = regexp.MustCompile(`^/tmp/nexus_[A-Za-z0-9._-]{1,80}\.log$`)
+	safeLogFileRe    = regexp.MustCompile(`^(?:/tmp/)?nexus_[A-Za-z0-9._-]{1,80}\.log$`)
 	safeIgnoreRe     = regexp.MustCompile(`^[A-Za-z0-9._/*?-]{1,120}$`)
 )
 
@@ -214,11 +214,16 @@ func RenderPortCleanup(port int) (string, error) {
 const NodeResetDoneMarker = "__NEXUS_RESET_DONE__"
 
 // RenderNodeReset 渲染一键重置显卡节点脚本。killAllGPU 仅用于 Colab 云卡（整机专供本站）；
-// 自有主机只结束本站拉起的进程，绝不触碰用户机器上的其他显卡任务。
-func RenderNodeReset(killAllGPU, clearCache bool) string {
+// 自有主机只结束本站拉起的进程（可选 killTraining 为真时同步终止残留训练进程），绝不触碰用户机器上的其他显卡任务。
+func RenderNodeReset(killAllGPU, clearCache bool, killTraining ...bool) string {
+	killTrain := false
+	if len(killTraining) > 0 && killTraining[0] {
+		killTrain = true
+	}
 	return strings.NewReplacer(
 		"{{KILL_ALL_GPU}}", boolFlag(killAllGPU),
 		"{{CLEAR_CACHE}}", boolFlag(clearCache),
+		"{{KILL_TRAINING}}", boolFlag(killTrain),
 	).Replace(mustReadAsset("node_reset.sh")) + "\n"
 }
 
@@ -282,6 +287,11 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		tokenizerSetup = mustReadAsset("qwen4_tokenizer.sh")
 	}
 
+	trustFlag := ""
+	if p.TrustRemoteCode {
+		trustFlag = "--trust-remote-code"
+	}
+
 	r := strings.NewReplacer(
 		"{{MODEL_ID}}", modelID,
 		"{{PORT}}", strconv.Itoa(port),
@@ -293,6 +303,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
 		"{{REQUIRE_BNB}}", bnbFlag,
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),
+		"{{TRUST_REMOTE_CODE_FLAG}}", trustFlag,
 		"{{HF_ENDPOINT}}", hfEndpoint,
 		"{{HF_TOKEN}}", hfToken,
 		"{{INSTALL_PKGS}}", quoteShellArgs(pkgs),

@@ -16,8 +16,8 @@ const (
 	MaxBackupRecipes = 200
 	// MaxBackupPresets 单次脱敏配置恢复允许导入的最大抢卡策略预设条数。
 	MaxBackupPresets = core.RacerPresetLimit
-	// MaxBackupSnippets 单次脱敏配置恢复允许导入的最大工作台命令书签条数。
-	MaxBackupSnippets = 200
+	// MaxBackupSnippets 单次脱敏配置恢复允许导入的最大工作台命令书签条数（与单库容量上限严格一致）。
+	MaxBackupSnippets = core.WorkbenchSnippetLimit
 )
 
 var (
@@ -125,7 +125,7 @@ type WebhookItem struct {
 	URL       string   `json:"url" doc:"脱敏回调地址"`
 	Enabled   bool     `json:"enabled" doc:"是否启用"`
 	Events    []string `json:"events,omitempty" doc:"订阅告警事件类型"`
-	HasSecret bool     `json:"has_secret,omitempty" doc:"是否已配置签名密钥"`
+	HasSecret bool     `json:"has_secret,omitempty" doc:"是否已配置签名密钥（当前版本未启用回调签名，恒为 false）"`
 }
 
 // SystemSettingsOut 系统全局设置对外视图（敏感代理仅返脱敏掩码）。

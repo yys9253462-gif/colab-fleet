@@ -96,6 +96,7 @@ type Service struct {
 	stopOnce         sync.Once
 	baseCtx          context.Context
 	baseCancel       context.CancelFunc
+	nowFn            func(context.Context) (time.Time, error)
 }
 
 func NewService(store *db.Store, nodes NodeOps, drive DriveMounter, voices VoiceRegistry, dataDir string, mode core.RuntimeMode) *Service {
@@ -235,6 +236,7 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
  FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id
  WHERE j.status IN (?, ?, ?) AND (n.id IS NULL OR n.mode = ?)`, StatusPreparing, StatusTraining, StatusSaving, mode)
 	if err != nil {
+		slog.Warn("查询待恢复训练任务失败", "error", err)
 		return
 	}
 	type pend struct {
@@ -251,8 +253,9 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 
 	myID := s.getInstanceID()
 	clusterMode := s.isClusterOwnership()
-	now, clockErr := s.store.SharedUTC(ctx)
+	now, clockErr := s.sharedNow(ctx)
 	if clockErr != nil {
+		slog.Warn("读取训练恢复基准时钟失败", "error", clockErr)
 		return
 	}
 	nowISO := now.Format(time.RFC3339Nano)
@@ -401,16 +404,16 @@ func (s *Service) runOwnerHeartbeat(ctx context.Context, id string, expectedStat
 				return
 			case <-ticker.C:
 				checkCtx, cancel := context.WithTimeout(hbCtx, 8*time.Second)
-				args := make([]any, 0, 4+len(expectedStatuses))
-				now, clockErr := s.store.SharedUTC(checkCtx)
-				args = append(args, now.Format(time.RFC3339Nano), id, lease.owner, lease.token)
-				for _, st := range expectedStatuses {
-					args = append(args, st)
-				}
 				var affected int64
 				err := db.RunWithRetry(checkCtx, 2, func() error {
+					now, clockErr := s.sharedNow(checkCtx)
 					if clockErr != nil {
 						return clockErr
+					}
+					args := make([]any, 0, 4+len(expectedStatuses))
+					args = append(args, now.Format(time.RFC3339Nano), id, lease.owner, lease.token)
+					for _, st := range expectedStatuses {
+						args = append(args, st)
 					}
 					res, execErr := s.store.SQL.ExecContext(checkCtx, query, args...)
 					if execErr != nil {
@@ -463,9 +466,10 @@ func (s *Service) releaseOwnerLease(ctx context.Context, id string, statuses []s
 func (s *Service) fail(ctx context.Context, id, msg string) {
 	slog.Warn("训练任务失败", "job", id, "error", msg)
 	// 仅保存云盘时，预分配的编号只用于显卡生成试听，并不对应服务器音色。
-	if err := s.updateSaving(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
+	err := s.updateSaving(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
 		owner_id = '', owner_heartbeat_at = '', owner_token = '',
-		voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END`, StatusFailed, msg, core.UTCNowISO()); err != nil {
+		voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END`, StatusFailed, msg, s.sharedNowISO(ctx))
+	if err != nil && !errors.Is(err, ErrConflict) {
 		slog.Error("记录训练失败状态失败", "job", id, "error", err)
 	}
 }
@@ -473,7 +477,7 @@ func (s *Service) fail(ctx context.Context, id, msg string) {
 func (s *Service) failPreparing(ctx context.Context, id, msg string) {
 	slog.Warn("录音整理任务失败", "job", id, "error", msg)
 	err := s.updatePreparing(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
-		owner_id = '', owner_heartbeat_at = '', owner_token = ''`, StatusFailed, msg, core.UTCNowISO())
+		owner_id = '', owner_heartbeat_at = '', owner_token = ''`, StatusFailed, msg, s.sharedNowISO(ctx))
 	if err != nil && !errors.Is(err, ErrConflict) {
 		slog.Error("记录录音整理失败状态失败", "job", id, "error", err)
 	}
@@ -592,7 +596,7 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 	defer cancel()
 	err = s.updatePreparing(dbCtx, j.ID,
 		"status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''",
-		StatusCancelled, core.UTCNowISO(),
+		StatusCancelled, s.sharedNowISO(dbCtx),
 	)
 	if errors.Is(err, ErrConflict) {
 		latest, readErr := s.Get(dbCtx, j.ID)
@@ -611,7 +615,7 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 }
 
 func (s *Service) recordStopped(ctx context.Context, id string) error {
-	err := s.updateTraining(ctx, id, "status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''", StatusCancelled, core.UTCNowISO())
+	err := s.updateTraining(ctx, id, "status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''", StatusCancelled, s.sharedNowISO(ctx))
 	if errors.Is(err, ErrConflict) {
 		// 轮询可能已在停止请求返回前记录了同一份停止回执。
 		job, readErr := s.Get(ctx, id)

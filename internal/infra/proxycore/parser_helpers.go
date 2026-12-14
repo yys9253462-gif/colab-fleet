@@ -189,29 +189,16 @@ func formatPluginOpts(v any) string {
 }
 
 // formatSSPluginOpts 将字符串或字典形态的 Shadowsocks SIP003 插件参数序列化为确定顺序的分号键值对，
-// 兼容布尔参数（如 tls: true / mux: false）及 Clash 风格的 obfs/v2ray-plugin 键名映射。
+// 并对值做 SIP003 转义与全入口白名单规范化（兼容布尔/字符串形态的 tls=false 与 mux=false，杜绝 cert= 注入）。
 func formatSSPluginOpts(pluginRaw string, v any) string {
 	switch x := v.(type) {
 	case string:
-		return x
-	case map[string]any:
-		plugin := strings.ToLower(strings.TrimSpace(pluginRaw))
-		isObfs := plugin == "obfs" || plugin == "simple-obfs" || plugin == "obfs-local"
-		isV2Ray := plugin == "v2ray-plugin"
-
-		hasExplicitObfs := false
-		hasExplicitObfsHost := false
-		if isObfs {
-			for k := range x {
-				switch strings.ToLower(strings.TrimSpace(k)) {
-				case "obfs":
-					hasExplicitObfs = true
-				case "obfs-host":
-					hasExplicitObfsHost = true
-				}
-			}
+		if strings.TrimSpace(pluginRaw) != "" {
+			_, cleaned := SanitizeSSPlugin(pluginRaw, x)
+			return cleaned
 		}
-
+		return strings.TrimSpace(x)
+	case map[string]any:
 		keys := make([]string, 0, len(x))
 		for k := range x {
 			keys = append(keys, k)
@@ -221,44 +208,21 @@ func formatSSPluginOpts(pluginRaw string, v any) string {
 		var pairs []string
 		for _, k := range keys {
 			ks := strings.TrimSpace(k)
-			if ks == "" {
+			if ks == "" || hasControlChars(ks) {
 				continue
 			}
-			val := x[k]
-			lk := strings.ToLower(ks)
-			if isObfs {
-				if lk == "mode" && !hasExplicitObfs {
-					ks = "obfs"
-				} else if lk == "host" && !hasExplicitObfsHost {
-					ks = "obfs-host"
-				}
+			vs := anyString(x[k])
+			if vs == "" || hasControlChars(vs) {
+				continue
 			}
-			if isV2Ray {
-				if lk == "tls" {
-					// sing-box v2ray-plugin 只要参数中存在 tls 键即强制启用 TLS，tls: false 必须省略以防误开。
-					if !anyBool(val, true) {
-						continue
-					}
-					pairs = append(pairs, "tls=true")
-					continue
-				}
-				if lk == "mux" {
-					if b, isBool := val.(bool); isBool {
-						if b {
-							pairs = append(pairs, "mux=1")
-						} else {
-							pairs = append(pairs, "mux=0")
-						}
-						continue
-					}
-				}
-			}
-			vs := anyString(val)
-			if vs != "" {
-				pairs = append(pairs, ks+"="+vs)
-			}
+			pairs = append(pairs, escapeSIP003Value(ks)+"="+escapeSIP003Value(vs))
 		}
-		return strings.Join(pairs, ";")
+		joined := strings.Join(pairs, ";")
+		if strings.TrimSpace(pluginRaw) != "" {
+			_, cleaned := SanitizeSSPlugin(pluginRaw, joined)
+			return cleaned
+		}
+		return joined
 	}
 	return ""
 }

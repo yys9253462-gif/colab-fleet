@@ -20,6 +20,9 @@ function isLocalStorageEvent(event: StorageEvent): boolean {
 export function onStoredSessionChange(notify: (hasSession: boolean) => void) {
   const handleStorage = (event: StorageEvent) => {
     if (!isLocalStorageEvent(event) || (event.key !== TOKEN_STORAGE_KEY && event.key !== null)) return;
+    // 跨标签页真实存储变化优先于进程内配额回退缓存，避免旧令牌劫持登出同步。
+    if (event.key === null) safeLocal.clearMemory();
+    else safeLocal.invalidateMemoryKey(TOKEN_STORAGE_KEY);
     clearPendingOAuth();
     window.dispatchEvent(new Event(loginChangedEvent));
     // 连续退出、重新登录时，早到的事件可能已经过时。
@@ -144,6 +147,20 @@ function reserveRead(signal?: AbortSignal) {
   });
 }
 
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  return "name" in err && (err as { name?: unknown }).name === "AbortError";
+}
+
+function createAbortError(message = "请求已取消"): Error {
+  if (typeof DOMException !== "undefined") {
+    return new DOMException(message, "AbortError");
+  }
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
 export async function apiFetch<T>(
   path: string,
   options: {
@@ -169,11 +186,31 @@ export async function apiFetch<T>(
   // 默认超时：后端或网络挂起时，弹窗的 busy 状态会让关闭按钮失效，没有超时用户只能刷新页面。
   const timeoutMs =
     options.timeoutMs ?? (LONG_REQUEST_PATH_RE.test(path) ? LONG_REQUEST_TIMEOUT_MS : DEFAULT_REQUEST_TIMEOUT_MS);
-  let signal = options.signal;
-  if (timeoutMs > 0 && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    signal =
-      signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeoutSignal]) : signal ?? timeoutSignal;
+  const externalSignal = options.signal;
+  let signal: AbortSignal | undefined = externalSignal;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let detachExternalAbort: (() => void) | undefined;
+  let timedOut = false;
+
+  // 使用 AbortController + 定时器组合外部取消与超时，兼容无 AbortSignal.any 环境并精确区分超时与主动取消。
+  if (timeoutMs > 0 && typeof AbortController !== "undefined") {
+    const controller = new AbortController();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        const forwardAbort = () => controller.abort(externalSignal.reason);
+        externalSignal.addEventListener("abort", forwardAbort, { once: true });
+        detachExternalAbort = () => externalSignal.removeEventListener("abort", forwardAbort);
+      }
+    }
+    timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      const timeoutReason =
+        typeof DOMException !== "undefined" ? new DOMException("请求超时", "TimeoutError") : new Error("Request timeout");
+      controller.abort(timeoutReason);
+    }, timeoutMs);
+    signal = controller.signal;
   }
 
   let res: Response;
@@ -183,7 +220,7 @@ export async function apiFetch<T>(
     if ((!options.method || options.method.toUpperCase() === "GET") && sharedReads.has(path.split("?", 1)[0])) {
       release = await reserveRead(signal);
       if (!options.skipAuth && requestToken !== getStoredToken()) {
-        throw new DOMException("会话已切换", "AbortError");
+        throw createAbortError("会话已切换");
       }
     }
     res = await fetch(resolveApiUrl(path), {
@@ -195,8 +232,19 @@ export async function apiFetch<T>(
     if (!options.skipAuth) handleUnauthorizedResponse(res.status, requestToken);
     rawText = await res.text();
   } catch (err) {
+    // 保留非超时的主动取消 / 会话切换 AbortError 语义，供查询框架与组件卸载路径正确识别。
+    if (!timedOut && (externalSignal?.aborted || isAbortError(err))) {
+      throw isAbortError(err) ? err : createAbortError();
+    }
+    if (timedOut) {
+      const timeoutErr =
+        typeof DOMException !== "undefined" ? new DOMException("请求超时", "TimeoutError") : new Error("Request timeout");
+      throw new ApiError(0, translateNetworkError(timeoutErr));
+    }
     throw new ApiError(0, translateNetworkError(err));
   } finally {
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+    detachExternalAbort?.();
     release?.();
   }
 

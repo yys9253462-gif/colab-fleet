@@ -1,5 +1,5 @@
 ﻿# 统一启动器只接收受控进度，系统检测与补装由独立工作进程执行。
-param([string]$NativeAddress = '', [switch]$NoAutoOpen)
+param([string]$NativeAddress = '', [switch]$NoAutoOpen, [string]$DataDir = '')
 $ErrorActionPreference = 'Stop'
 # 启动窗口创建前无处显示依赖错误，交给外层 EXE 提示。
 try {
@@ -252,6 +252,26 @@ function Get-WindowSignal([string]$directory) {
         return 'Local\ColabNexus-' + [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '')
     } finally { $hash.Dispose() }
 }
+# 原生模式按实际数据目录哈希派生唤醒事件，避免不同 COLAB_NEXUS_DATA_DIR 实例互相冲突或误唤醒。
+function Get-NativeSignalDirectory([string]$explicitDataDir) {
+    $candidate = $explicitDataDir
+    if ([string]::IsNullOrWhiteSpace($candidate)) { $candidate = $env:COLAB_NEXUS_DATA_DIR }
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        $appData = [Environment]::GetFolderPath('LocalApplicationData')
+        $candidate = Join-Path (Join-Path $appData 'ColabNexus') 'data'
+    }
+    try { $candidate = [IO.Path]::GetFullPath($candidate) } catch {}
+    $trimmed = $candidate.TrimEnd('\', '/')
+    if ($trimmed) { return $trimmed }
+    return $candidate
+}
+function Get-NativeWindowSignal([string]$explicitDataDir) {
+    return (Get-WindowSignal (Get-NativeSignalDirectory $explicitDataDir)) + '-native'
+}
+function Confirm-CancelWorkingClose {
+    $answer = [Windows.MessageBox]::Show($window, '当前正在准备环境或安装依赖。确定要取消并关闭窗口吗？选「否」将继续留在当前窗口运行。', '取消并关闭', 'YesNo', 'Question', 'No')
+    return $answer -eq 'Yes'
+}
 function Request-ExistingWindow([string]$name) {
     try {
         $wake = [Threading.EventWaitHandle]::OpenExisting($name)
@@ -292,7 +312,7 @@ function Start-Installation {
     try {
         $appData = [Environment]::GetFolderPath('LocalApplicationData')
         $lockDirectory = [IO.Directory]::CreateDirectory((Join-Path $appData 'ColabNexus'))
-        if (Request-ExistingWindow ((Get-WindowSignal $lockDirectory.FullName) + '-native')) {
+        if (Request-ExistingWindow (Get-NativeWindowSignal $DataDir)) {
             $session.Mode = 'forwarded'
             $window.Close()
             return
@@ -397,8 +417,11 @@ $controls.DetailsToggle.Add_Click({
 $window.Add_Closing({
     param($sender,$eventArgs)
     if ($session.Mode -eq 'working' -and $session.Worker) {
-        $eventArgs.Cancel = $true
-        $window.WindowState = 'Minimized'
+        if (-not (Confirm-CancelWorkingClose)) {
+            $eventArgs.Cancel = $true
+            return
+        }
+        $session.Mode = 'cancelled'
     }
 })
 $window.Add_Loaded({
@@ -407,8 +430,7 @@ $window.Add_Loaded({
         $session.Url = Get-PanelAddress $NativeAddress
         if (-not $session.Url) { throw '原生面板端口无效' }
         $session.Mode = 'native'
-        $appData = [Environment]::GetFolderPath('LocalApplicationData')
-        $nativeSignal = (Get-WindowSignal (Join-Path $appData 'ColabNexus')) + '-native'
+        $nativeSignal = Get-NativeWindowSignal $DataDir
         $session.Wake = [Threading.EventWaitHandle]::new($false,[Threading.EventResetMode]::AutoReset,$nativeSignal)
         $controls.BrandTitle.Text = '自有主机面板'
         $controls.Heading.Text = 'Windows 原生面板已就绪'

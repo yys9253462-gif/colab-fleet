@@ -174,8 +174,10 @@ func TestCredentialTransferRoundTrip(t *testing.T) {
 		b, _ := os.ReadFile(filepath.Join(cliID, filepath.FromSlash(rel)))
 		return string(b)
 	}
-	if !strings.Contains(read(".local/share/python_keyring/keyring_pass.cfg"), "FAKE-TOKEN-TEST-ONLY") || read(".config/colab-cli/settings.json") == "" {
-		t.Fatal("命令行凭证或设置没有迁移")
+	wantKeyring := targetTransferOSPath(".local/share/python_keyring/keyring_pass.cfg")
+	wantSettings := targetTransferOSPath(".config/colab-cli/settings.json")
+	if !strings.Contains(read(wantKeyring), "FAKE-TOKEN-TEST-ONLY") || read(wantSettings) == "" {
+		t.Fatalf("命令行凭证或设置未按目标系统权威路径迁移: keyring=%q settings=%q", wantKeyring, wantSettings)
 	}
 	if read("sessions.json") != "{}" {
 		t.Fatalf("会话清单应为空，实际 %q", read("sessions.json"))

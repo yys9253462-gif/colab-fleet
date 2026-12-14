@@ -37,6 +37,8 @@ import type { components } from "@/shared/api/schema.generated";
 import GpuTelemetryBar from "@/shared/components/GpuTelemetryBar.vue";
 import DashboardMetric from "./DashboardMetric.vue";
 import GpuIllustration from "@/features/accounts/GpuIllustration.vue";
+import { needsReleaseCheck } from "@/features/accounts/nodeRelease";
+import { missingCloudReadings } from "@/features/accounts/remoteNode";
 import MiniLineChart, { type ChartDataPoint } from "@/shared/components/MiniLineChart.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
@@ -194,11 +196,20 @@ const curvePoints = computed<ChartDataPoint[]>(() =>
 );
 
 const allNodes = computed(() => nodesQuery.data.value?.items ?? []);
+const retainedStoppedNodes = computed(() =>
+  allNodes.value.filter((n) => n.source_type === "colab" && n.status === "stopped" && Boolean(n.verified_stopped))
+);
+const activePoolNodes = computed(() =>
+  allNodes.value.filter((n) => !(n.source_type === "colab" && n.status === "stopped" && Boolean(n.verified_stopped)))
+);
 const onlineNodes = computed(() =>
   allNodes.value.filter((n) => n.status === "running" || n.status === "warm")
 );
 const warningNodes = computed(() =>
-  allNodes.value.filter((n) => n.status === "orphan" || n.status === "error")
+  allNodes.value.filter((n) => {
+    const activeMissing = n.source_type === "colab" && Boolean(n.account_missing) && !(n.status === "stopped" && Boolean(n.verified_stopped));
+    return n.status === "orphan" || n.status === "error" || needsReleaseCheck(n) || activeMissing;
+  })
 );
 
 const fleetVramUsed = computed(() =>
@@ -233,19 +244,19 @@ const allDeployments = computed(() => deploymentsQuery.data.value?.items ?? []);
 const totalDeploymentsCount = computed(
   () => deploymentsQuery.data.value?.total ?? allDeployments.value.length
 );
-// 全新零数据空库工作台（0 账号且 0 节点且 0 模型）：自动把四步快速上手路线图置顶首屏黄金位
+// 全新零数据空库工作台（0 账号且 0 活跃节点且 0 模型）：自动把四步快速上手路线图置顶首屏黄金位，避免 72 小时停机保留记录误隐藏引导
 const isBrandNewWorkspace = computed(
   () =>
     !accountsQuery.isLoading.value &&
     !nodesQuery.isLoading.value &&
     accountItems.value.length === 0 &&
-    allNodes.value.length === 0 &&
+    activePoolNodes.value.length === 0 &&
     allDeployments.value.length === 0
 );
 const runningDeployments = computed(() =>
   allDeployments.value.filter((d) => {
     const st = (d.status || "").toLowerCase();
-    return st !== "stopped" && st !== "failed";
+    return st !== "stopped" && st !== "failed" && st !== "error" && st !== "stopping";
   })
 );
 const runningDeploymentsCount = computed(
@@ -558,7 +569,9 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         :icon="Cpu"
         :amount="onlineNodes.length"
         unit="台在线"
-        :note="`运行模型 ${runningDeploymentsCount} 个 · 池内共 ${allNodes.length} 台`"
+        :note="retainedStoppedNodes.length > 0
+          ? `运行模型 ${runningDeploymentsCount} 个 · 活跃 ${activePoolNodes.length} 台（另保留 ${retainedStoppedNodes.length} 台 72h 停机记录）`
+          : `运行模型 ${runningDeploymentsCount} 个 · 池内共 ${activePoolNodes.length} 台`"
         :loading="nodesQuery.isLoading.value || deploymentsQuery.isLoading.value"
         to="/gpu-pool"
       >
@@ -597,7 +610,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         <p>请前往显卡池核对运行状态，避免闲置显卡继续计费。</p>
       </div>
       <div class="notice-actions">
-        <button type="button" class="nexus-btn-danger" @click="router.push('/gpu-pool')">前往处理</button>
+        <button type="button" class="nexus-btn-danger" @click="router.push({ path: '/gpu-pool', query: { state: 'attention' } })">前往处理</button>
       </div>
     </section>
 
@@ -715,7 +728,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           <p>{{ accountsQuery.data.value?.burn_forecast_text || "云端协作卡与自有主机的显存、负载和温度" }}</p>
         </div>
         <button type="button" class="panel-link" @click="router.push('/gpu-pool')">
-          全部节点（{{ allNodes.length }}）<ArrowRight aria-hidden="true" />
+          {{ retainedStoppedNodes.length > 0 ? `全部节点（活跃 ${activePoolNodes.length} · 保留 ${retainedStoppedNodes.length}）` : `全部节点（${activePoolNodes.length}）` }}<ArrowRight aria-hidden="true" />
         </button>
       </div>
 
@@ -766,13 +779,13 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           </div>
           <GpuTelemetryBar
             panel
-            :vram-used-gb="node.vram_used_gb"
-            :vram-total-gb="node.vram_total_gb"
-            :vram-percent="node.vram_percent"
-            :gpu-util-percent="node.gpu_util_percent"
-            :temperature-c="node.gpu_temperature_c"
-            :source-label="node.keep_alive_enabled ? `保活 #${node.keep_alive_count}` : '节点快照'"
-            :live="node.status === 'running'"
+            :vram-used-gb="missingCloudReadings(node) ? null : node.vram_used_gb"
+            :vram-total-gb="missingCloudReadings(node) ? null : node.vram_total_gb"
+            :vram-percent="missingCloudReadings(node) ? null : node.vram_percent"
+            :gpu-util-percent="missingCloudReadings(node) ? null : node.gpu_util_percent"
+            :temperature-c="missingCloudReadings(node) ? null : node.gpu_temperature_c"
+            :source-label="missingCloudReadings(node) ? '遥测待核实' : (node.keep_alive_enabled ? `保活 #${node.keep_alive_count}` : '节点快照')"
+            :live="!missingCloudReadings(node) && node.status === 'running'"
           />
         </article>
       </div>

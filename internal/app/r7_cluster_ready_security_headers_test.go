@@ -62,11 +62,22 @@ func TestDynamicAPICacheHeadersSecurityHeadersAndRecipesPreserved(t *testing.T) 
 
 		reqHTTPS := httptest.NewRequest(http.MethodGet, p, nil)
 		reqHTTPS.RemoteAddr = "127.0.0.1:8080"
-		reqHTTPS.Header.Set("X-Forwarded-Proto", "https, http")
+		// 从右向左采信最靠近后端的可信代理追加协议：客户端伪造首段 http 不得剥离 HTTPS 保护。
+		reqHTTPS.Header.Set("X-Forwarded-Proto", "http, https")
 		recHTTPS := httptest.NewRecorder()
 		application.Router.ServeHTTP(recHTTPS, reqHTTPS)
 		if gotHSTS := recHTTPS.Header().Get("Strict-Transport-Security"); gotHSTS != defaultStrictTransportHeader {
 			t.Fatalf("HTTPS 代理请求 %s 应下发 %q，实际 %q", p, defaultStrictTransportHeader, gotHSTS)
+		}
+
+		// 反向验证：客户端伪造首段 https 但可信代理实际追加 http 时不得下发 HSTS。
+		reqSpoof := httptest.NewRequest(http.MethodGet, p, nil)
+		reqSpoof.RemoteAddr = "127.0.0.1:8080"
+		reqSpoof.Header.Set("X-Forwarded-Proto", "https, http")
+		recSpoof := httptest.NewRecorder()
+		application.Router.ServeHTTP(recSpoof, reqSpoof)
+		if gotHSTS := recSpoof.Header().Get("Strict-Transport-Security"); gotHSTS != "" {
+			t.Fatalf("可信代理末段为 http 时不应下发 HSTS，实际 %q", gotHSTS)
 		}
 	}
 
@@ -337,6 +348,8 @@ func TestReadyEndpointWithRealRedisBusDetectsOutage(t *testing.T) {
 						for _, ch := range args[1:] {
 							_, _ = io.WriteString(conn, fmt.Sprintf("*3\r\n$11\r\nunsubscribe\r\n$%d\r\n%s\r\n:0\r\n", len(ch), ch))
 						}
+					case "PUBLISH":
+						_, _ = io.WriteString(conn, ":0\r\n")
 					default:
 						_, _ = io.WriteString(conn, "+OK\r\n")
 					}

@@ -31,12 +31,12 @@ type codeMatcher struct {
 }
 
 var (
-	// trafficUnitRE 剥离 "100 GB"、"50GB"、"1.5 TB"、"1000 Mbps" 等流量/带宽单位，杜绝误中英国代码 GB。
-	trafficUnitRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])\d+(?:\.\d+)?\s*(?:pb|tb|gb|mb|kb|tbps|gbps|mbps|kbps)(?:[^a-z]|$)`)
+	// trafficUnitRE 剥离 "100 GB"、"50GB"、"Node100GB"、"1.5 TB"、"1000 Mbps" 等流量/带宽单位，杜绝误中英国代码 GB。
+	trafficUnitRE = regexp.MustCompile(`(?i)(^|[^0-9])\d+(?:\.\d+)?\s*(?:pb|tb|gb|mb|kb|tbps|gbps|mbps|kbps)([^a-z]|$)`)
 
-	// carrierRouteRE 剥离 CN2/CN2GIA/CU9929/CMI/CMIN2 等常见运营商专线与回程标签，
+	// carrierRouteRE 剥离 CN2/CN2GIA/CU9929/CMI/CMIN2 等常见运营商专线与回程标签（兼容 US01CN2/JP2CN2GIA 等数字紧贴前缀），
 	// 防止无国旗海外优化节点被 CN/CU 受限区代码误杀；裸 CN2 要求后接非字母数字以防误剥 CN20 等中国大陆编号。
-	carrierRouteRE = regexp.MustCompile(`(?i)(^|[^a-z0-9])(?:(?:cn2\s*[-_ ]?\s*(?:gia|gt)|cu\s*[-_ ]?\s*(?:9929|4837|169|vip|ii|bgp)|cmin2|cm-in2|cmi|ctgnet|ctg|as9929|as4837|as4134|iepl|iplc)([^a-z]|$)|cn2([^a-z0-9]|$))`)
+	carrierRouteRE = regexp.MustCompile(`(?i)(^|[^a-z])(?:(?:cn2\s*[-_ ]?\s*(?:gia|gt)|cu\s*[-_ ]?\s*(?:9929|4837|169|vip|ii|bgp)|cmin2|cm-in2|cmi|ctgnet|ctg|as9929|as4837|as4134|iepl|iplc)([^a-z]|$)|cn2([^a-z0-9]|$))`)
 
 	// fakeNodeKeywords 仅保留明确机场公告/流量/到期短语，避免泛英文词误杀真实业务节点。
 	fakeNodeKeywords = []string{
@@ -413,8 +413,8 @@ func DetectRegion(name string) RegionMeta {
 		}
 	}
 
-	// 3. 清洗流量/带宽单位与运营商专线后缀后再执行国家与机场代码匹配（支持 HK01/US01/JP02/SG_03，屏蔽 100 GB / CN2 / CU9929 / CMI 误命中）
-	cleaned := stripCarrierRouteTags(trafficUnitRE.ReplaceAllString(raw, " "))
+	// 3. 清洗流量/带宽单位与运营商专线后缀后再执行国家与机场代码匹配（支持 HK01/US01/JP02/SG_03，屏蔽 Node100GB / US01CN2 / CU9929 / CMI 误命中）
+	cleaned := stripCarrierRouteTags(stripTrafficUnits(raw))
 	for _, cm := range codeMatchers {
 		if !cm.re.MatchString(cleaned) {
 			continue
@@ -437,6 +437,19 @@ func DetectRegion(name string) RegionMeta {
 		return regionMetaByKey["CN"]
 	}
 	return regionMetaByKey["UN"]
+}
+
+// stripTrafficUnits 迭代剥离节点名称中的流量/带宽单位，同时保留前导非数字字符（如 US100GB -> "US "）与后导分隔符。
+func stripTrafficUnits(raw string) string {
+	cur := raw
+	for i := 0; i < 4; i++ {
+		next := trafficUnitRE.ReplaceAllString(cur, "$1 $2")
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
 }
 
 // stripCarrierRouteTags 迭代剥离节点名称中的运营商跨境专线后缀，并保留两侧分隔符以便相邻标签连续清洗。

@@ -25,8 +25,10 @@ func (b *colabRuntimeBridge) ResolveEndpointForDeployment(ctx context.Context, d
 		if localURL, err := b.forwardResolved(ctx, nodeID, endpointURL, hit); err == nil {
 			return localURL, nil
 		}
-		b.routeCache.dropNode(nodeID)
+		// 缓存转发失败时联动失效路由缓存与旧隧道并推进代际，避免继续复用僵尸连接。
+		b.invalidateNodeTunnelAndRoute(nodeID)
 	}
+	startGen := b.routeCache.gen(nodeID)
 	opts, sourceType, err := b.loadTunnelOpts(ctx, nodeID, false)
 	if err != nil {
 		cleanFallback := strings.TrimRight(strings.TrimSpace(endpointURL), "/")
@@ -47,20 +49,28 @@ func (b *colabRuntimeBridge) ResolveEndpointForDeployment(ctx context.Context, d
 		if fErr != nil {
 			return "", fErr
 		}
-		b.routeCache.put(cacheKey, nodeID, resolvedRoute{sourceType: "ssh", sshOpts: sshOpts, remotePort: remotePort})
+		b.routeCache.putIfGen(cacheKey, nodeID, startGen, resolvedRoute{sourceType: "ssh", sshOpts: sshOpts, remotePort: remotePort})
 		return strings.TrimRight(localURL, "/"), nil
 	}
-	if sourceType != "colab" || !canOpenColabTunnel(opts) {
-		return strings.TrimRight(endpointURL, "/"), nil
+	if sourceType == "colab" {
+		if !canOpenColabTunnel(opts) {
+			// 云端节点缺失隧道凭据或代理地址时严禁回退未校验 endpointURL，必须显式报错拦截。
+			return "", fmt.Errorf("云端节点 %s 缺少有效的隧道凭据或代理地址，无法建立转发隧道", nodeID)
+		}
+		localURL, activeOpts, writeGen, fErr := b.ensureColabForwardWithRefreshGen(ctx, nodeID, opts, startGen, remotePort, b.tunnels.EnsureForward, b.loadTunnelOpts)
+		if fErr != nil {
+			return "", fErr
+		}
+		if canOpenColabTunnel(activeOpts) {
+			b.routeCache.putIfGen(cacheKey, nodeID, writeGen, resolvedRoute{sourceType: "colab", opts: activeOpts, remotePort: remotePort})
+		}
+		return strings.TrimRight(localURL, "/"), nil
 	}
-	localURL, activeOpts, fErr := b.ensureColabForwardWithRefresh(ctx, nodeID, opts, remotePort, b.tunnels.EnsureForward, b.loadTunnelOpts)
-	if fErr != nil {
-		return "", fErr
+	cleanFallback := strings.TrimRight(strings.TrimSpace(endpointURL), "/")
+	if cleanFallback != "" && (strings.HasPrefix(cleanFallback, "http://") || strings.HasPrefix(cleanFallback, "https://")) {
+		return cleanFallback, nil
 	}
-	if canOpenColabTunnel(activeOpts) {
-		b.routeCache.put(cacheKey, nodeID, resolvedRoute{sourceType: "colab", opts: activeOpts, remotePort: remotePort})
-	}
-	return strings.TrimRight(localURL, "/"), nil
+	return "", fmt.Errorf("节点 %s 缺少合法的直连推理端点", nodeID)
 }
 
 // ensureColabForwardWithRefresh 使用当前隧道参数建立转发；遇到代理令牌失效（ErrTunnelAuth）时强制刷新凭据重试，
@@ -73,20 +83,33 @@ func (b *colabRuntimeBridge) ensureColabForwardWithRefresh(
 	ensureForward func(context.Context, colab.TunnelConnectOptions, int) (string, error),
 	reloadOpts func(context.Context, string, bool) (colab.TunnelConnectOptions, string, error),
 ) (string, colab.TunnelConnectOptions, error) {
+	localURL, activeOpts, _, err := b.ensureColabForwardWithRefreshGen(ctx, nodeID, opts, b.routeCache.gen(nodeID), remotePort, ensureForward, reloadOpts)
+	return localURL, activeOpts, err
+}
+
+func (b *colabRuntimeBridge) ensureColabForwardWithRefreshGen(
+	ctx context.Context,
+	nodeID string,
+	opts colab.TunnelConnectOptions,
+	startGen uint64,
+	remotePort int,
+	ensureForward func(context.Context, colab.TunnelConnectOptions, int) (string, error),
+	reloadOpts func(context.Context, string, bool) (colab.TunnelConnectOptions, string, error),
+) (string, colab.TunnelConnectOptions, uint64, error) {
+	writeGen := startGen
 	localURL, fErr := ensureForward(ctx, opts, remotePort)
 	if fErr != nil && errors.Is(fErr, colab.ErrTunnelAuth) {
-		if b.tunnels != nil {
-			b.tunnels.InvalidateNode(nodeID)
-		}
-		b.routeCache.dropNode(nodeID)
+		b.invalidateNodeTunnelAndRoute(nodeID)
+		freshGen := b.routeCache.gen(nodeID)
 		if freshOpts, _, rErr := reloadOpts(ctx, nodeID, true); rErr == nil && canOpenColabTunnel(freshOpts) {
 			localURL, fErr = ensureForward(ctx, freshOpts, remotePort)
 			if fErr == nil {
 				opts = freshOpts
+				writeGen = freshGen
 			}
 		}
 	}
-	return localURL, opts, fErr
+	return localURL, opts, writeGen, fErr
 }
 
 // forwardResolved 用缓存的隧道参数与远端端口直接建立或复用转发（跳过每请求 3~6 次数据库读取与解密）。

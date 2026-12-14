@@ -1,7 +1,7 @@
 <script setup lang="ts">
-// 显卡池节点列表（来源筛选、立即心跳、工作台直达、编辑名称备注、保活开关与停机结算）
-import { computed, ref } from "vue";
-import { Activity, ArrowUpRight, Boxes, CalendarClock, Clock3, Globe2, HardDrive, HeartPulse, Hourglass, ListChecks, LoaderCircle, Pencil, Play, PowerOff, Rocket, RotateCcw, Search, Server, Terminal, Trash2, X } from "lucide-vue-next";
+// 显卡池节点列表（来源筛选、立即心跳、工作台直达、编辑主机配置与指纹、保活开关与停机结算）
+import { computed, ref, watch } from "vue";
+import { Activity, ArrowUpRight, Boxes, CalendarClock, Clock3, Fingerprint, Globe2, HardDrive, HeartPulse, Hourglass, ListChecks, LoaderCircle, Pencil, Play, PowerOff, Rocket, RotateCcw, Search, Server, Terminal, Trash2, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
 import PoolTelemetry from "./PoolTelemetry.vue";
@@ -9,7 +9,7 @@ import PoolNodeEditor from "./PoolNodeEditor.vue";
 import GpuIllustration from "./GpuIllustration.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { formatCuRate, formatDuration, formatShortTime, maskAccountAlias, maskSensitive } from "@/shared/utils/format";
+import { formatCuRate, formatDuration, formatShortTime, maskAccountAlias, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { cloudNodeExpiryAt, displayNodeStart, needsReleaseCheck, nodeStopCopy } from "./nodeRelease";
 import { isDiscoveredCloud, remoteNodeSummary } from "./remoteNode";
 import NodeSnapshot from "./NodeSnapshot.vue";
@@ -18,6 +18,8 @@ import NodeExpiryCountdown from "./NodeExpiryCountdown.vue";
 import { useNodeAccountPoints } from "./useNodeAccountPoints";
 
 type PoolNodeOut = components["schemas"]["PoolNodeOut"];
+type UpdateNodeRequest = components["schemas"]["UpdateNodeRequest"];
+export type PoolStateFilter = "all" | "online" | "attention" | "stopped";
 
 export interface NodeDeploymentBrief {
   id: string;
@@ -62,6 +64,7 @@ const props = withDefaults(
     failedCloudNodeIds?: ReadonlySet<string>;
     accountFilterId?: string | null;
     accountFilterLabel?: string;
+    initialStateFilter?: PoolStateFilter;
   }>(),
   {
     heartbeatingNodeId: null,
@@ -73,7 +76,8 @@ const props = withDefaults(
     updatingMeta: false,
     failedCloudNodeIds: () => new Set<string>(),
     accountFilterId: null,
-    accountFilterLabel: ""
+    accountFilterLabel: "",
+    initialStateFilter: "all"
   }
 );
 
@@ -83,7 +87,8 @@ const emit = defineEmits<{
   (e: "heartbeat", node: PoolNodeOut): void;
   (e: "batch-heartbeat", nodes: PoolNodeOut[]): void;
   (e: "view-deployments", node: PoolNodeOut): void;
-  (e: "update-meta", payload: { nodeId: string; name: string; note: string }, done: () => void): void;
+  (e: "update-meta", payload: { nodeId: string; patch: UpdateNodeRequest }, done: () => void): void;
+  (e: "ssh-pin-reset"): void;
   (e: "toggle-keep-alive", node: PoolNodeOut): void;
   (e: "request-start", node: PoolNodeOut): void;
   (e: "request-stop", node: PoolNodeOut): void;
@@ -121,10 +126,16 @@ function balanceRunsOutBeforeExpiry(node: PoolNodeOut): boolean {
   return expiresAt != null && hours != null && hours > 0 && hours * 3_600_000 < expiresAt - nowMs.value;
 }
 const sourceFilter = ref<"all" | "colab" | "ssh">("all");
-const stateFilter = ref<"all" | "online" | "attention">("all");
+const stateFilter = ref<PoolStateFilter>(props.initialStateFilter);
+watch(
+  () => props.initialStateFilter,
+  (next) => {
+    if (next) stateFilter.value = next;
+  }
+);
 
 const editingNode = ref<PoolNodeOut | null>(null);
-function saveMeta(payload: { nodeId: string; name: string; note: string }) {
+function saveMeta(payload: { nodeId: string; patch: UpdateNodeRequest }) {
   emit("update-meta", payload, () => {
     if (editingNode.value?.id === payload.nodeId) editingNode.value = null;
   });
@@ -141,8 +152,17 @@ function clearFilters() {
   if (props.accountFilterId) emit("clear-account-filter");
 }
 
+function isVerifiedStoppedCloud(node: PoolNodeOut): boolean {
+  return node.source_type === "colab" && node.status === "stopped" && Boolean(node.verified_stopped);
+}
+
+// 仅仍运行或尚未确认停费的无主云卡才属于高危异常；已完成停机复核的 72 小时对账保留卡不再误标红警。
 function isAccountMissing(node: PoolNodeOut): boolean {
-  return node.source_type === "colab" && Boolean(node.account_missing);
+  return node.source_type === "colab" && Boolean(node.account_missing) && !isVerifiedStoppedCloud(node);
+}
+
+function isStoppedAccountMissing(node: PoolNodeOut): boolean {
+  return isVerifiedStoppedCloud(node) && Boolean(node.account_missing);
 }
 
 function isAttentionNode(node: PoolNodeOut): boolean {
@@ -155,6 +175,10 @@ function canForceRemoveCloud(node: PoolNodeOut): boolean {
   return isAttentionNode(node) || props.failedCloudNodeIds.has(node.id);
 }
 
+const stoppedNodesCount = computed(() =>
+  props.nodes.filter((n) => n.status === "stopped" && !needsReleaseCheck(n)).length
+);
+
 const filteredNodes = computed(() => {
   const keyword = search.value.trim().toLowerCase();
   return props.nodes.filter((n) => {
@@ -162,6 +186,7 @@ const filteredNodes = computed(() => {
     if (props.accountFilterId && n.account_id !== props.accountFilterId) return false;
     if (stateFilter.value === "online" && n.status !== "running" && n.status !== "warm") return false;
     if (stateFilter.value === "attention" && !isAttentionNode(n)) return false;
+    if (stateFilter.value === "stopped" && (n.status !== "stopped" || needsReleaseCheck(n))) return false;
     if (!keyword) return true;
     const deployments = nodeDeployments(n.id);
     const models = deployments.length ? deployments.map(d => d.name) : remoteNodeSummary(n, nowMs.value)?.models ?? [];
@@ -169,6 +194,18 @@ const filteredNodes = computed(() => {
       .some(field => field?.toLowerCase().includes(keyword));
   });
 });
+
+function formatNodeErrorReason(node: PoolNodeOut): string {
+  const raw = (node.last_keep_alive_error ?? "").trim();
+  if (!raw) return "";
+  return maskPrivacyText(raw, ui.privacyMask, [
+    { value: node.name, kind: "alias" },
+    { value: node.account_alias, kind: "alias" },
+    { value: node.ssh_host, kind: "sensitive" },
+    { value: node.ssh_user, kind: "user" },
+    { value: node.colab_endpoint, kind: "sensitive" }
+  ]);
+}
 
 const onlineFilteredNodes = computed(() =>
   filteredNodes.value.filter((n) => n.status === "running" || n.status === "warm")
@@ -217,7 +254,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
   if (node.source_type === "ssh") {
     parts.push("不消耗计算单元");
     if (node.ssh_host) {
-      const userPrefix = node.ssh_user ? `${node.ssh_user}@` : "";
+      const userPrefix = node.ssh_user ? `${ui.privacyMask ? "***" : node.ssh_user}@` : "";
       parts.push(`${userPrefix}${maskSensitive(node.ssh_host, ui.privacyMask)}:${node.ssh_port}`);
     }
     return parts.join(" · ");
@@ -248,7 +285,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
         </button>
       </div>
       <div class="resource-filters" role="group" aria-label="显卡状态">
-        <button v-for="st in ([{ k: 'all', l: '全部状态' }, { k: 'online', l: '运行中' }, { k: 'attention', l: '异常待复核' }] as const)"
+        <button v-for="st in ([{ k: 'all', l: '全部状态' }, { k: 'online', l: '运行中' }, { k: 'attention', l: '异常待复核' }, { k: 'stopped', l: stoppedNodesCount > 0 ? `已停止 (${stoppedNodesCount})` : '已停止' }] as const)"
           :key="st.k" type="button" :aria-pressed="stateFilter === st.k" @click="stateFilter = st.k">
           {{ st.l }}
         </button>
@@ -334,8 +371,13 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               {{ reconcilingIds.has(node.id) ? "正在核对…" : "核对并清理" }}
             </button>
           </div>
-          <button type="button" class="edit-node" title="编辑节点名称与备注"
-            aria-label="编辑节点名称与备注" @click="editingNode = node">
+          <button
+            type="button"
+            class="edit-node"
+            :title="node.source_type === 'ssh' ? '编辑主机配置与公钥指纹' : '编辑节点名称与备注'"
+            :aria-label="node.source_type === 'ssh' ? '编辑主机配置与公钥指纹' : '编辑节点名称与备注'"
+            @click="editingNode = node"
+          >
             <Pencil />
           </button>
           <p v-if="node.note" class="node-note">备注：{{ node.note }}</p>
@@ -343,6 +385,20 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
 
         <div v-if="isAccountMissing(node)" class="node-warning">
           所属账号已删除，无法联动云端探活或释放。如确认云端实例已消失，可点击下方「移除本地记录」清理。
+        </div>
+        <div v-if="needsReleaseCheck(node)" class="node-warning">
+          云端尚未确认释放，仍可能产生费用。「核对并清理」只移除已确认离线的记录，不会停卡。
+          <span v-if="formatNodeErrorReason(node)" class="mt-0.5 block opacity-90">原因：{{ formatNodeErrorReason(node) }}</span>
+        </div>
+        <div v-if="node.status === 'orphan'" class="node-warning">
+          发现未纳管的云端会话，请核对是否仍在使用。
+        </div>
+        <div v-if="node.status === 'error'" class="node-warning">
+          {{ node.source_type === "ssh" ? "该自有主机近期连通或状态异常，请先探活自检、检查凭据/主机指纹，或直接点击重新启用恢复。" : "该云端显卡处于异常状态，请点击「核对并清理」确认运行状态，避免意外计费。" }}
+          <span v-if="formatNodeErrorReason(node)" class="mt-0.5 block opacity-90">最近故障：{{ formatNodeErrorReason(node) }}</span>
+        </div>
+        <div v-if="isVerifiedStoppedCloud(node) && node.mode === 'live'" class="px-[var(--node-pad)] pt-2.5 text-xs text-nexus-muted">
+          72 小时对账保留 · 停机于 {{ formatShortTime(node.stopped_at || node.updated_at) }}（用于核对云端延迟出账，确认无需对账可直接移除）
         </div>
         <div v-if="node.status === 'running' || node.status === 'warm' || nodeDeployments(node.id).length"
           class="gpu-models">
@@ -365,21 +421,13 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
             :node="node" :models="nodeDeployments(node.id).map(d => d.name)" :now-ms="nowMs"
             :observed-at="deploymentsObservedAt" :receiving="isDiscoveredCloud(node) && !nodeDeployments(node.id).length" />
         </div>
-        <div v-else-if="needsReleaseCheck(node)" class="node-warning">
-          云端尚未确认释放，仍可能产生费用。「核对并清理」只移除已确认离线的记录，不会停卡。
-        </div>
-        <div v-else-if="node.status === 'orphan'" class="node-warning">
-          发现未纳管的云端会话，请核对是否仍在使用。
-        </div>
-        <div v-else-if="node.status === 'error'" class="node-warning">
-          {{ node.source_type === "ssh" ? "该自有主机近期连通或状态异常，请排查主机网络与凭据后重试。" : "该云端显卡处于异常状态，请点击「核对并清理」确认运行状态，避免意外计费。" }}
-        </div>
 
         <div class="gpu-readings" :class="{ 'has-account': node.source_type === 'colab' }">
           <PoolTelemetry :node="node" />
           <NodeAccountPoints v-if="node.source_type === 'colab'" role="group" aria-label="账号与续航"
             class="node-balance" :account="nodePoints(node)" :label="node.account_alias"
-            :linked="Boolean(node.account_id)" :account-missing="isAccountMissing(node)" :simulation="node.mode === 'simulation'" />
+            :linked="Boolean(node.account_id)" :account-missing="isAccountMissing(node)"
+            :stopped-account-missing="isStoppedAccountMissing(node)" :simulation="node.mode === 'simulation'" />
           <dl v-else-if="node.source_type === 'ssh'" class="host-data">
             <div>
               <dt><HardDrive /> 磁盘用量</dt>
@@ -439,7 +487,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               工作台
             </button>
             <button
-              v-if="node.status === 'running' || node.status === 'warm'"
+              v-if="node.status === 'running' || node.status === 'warm' || (node.source_type === 'ssh' && node.status === 'error')"
               type="button"
               :disabled="heartbeatingNodeId === node.id"
               class="plain-action"
@@ -448,6 +496,16 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
             >
               <Activity class="h-3 w-3" :class="heartbeatingNodeId === node.id ? 'animate-spin' : ''" />
               {{ node.source_type === "ssh" ? "探活自检" : "立即心跳" }}
+            </button>
+            <button
+              v-if="node.source_type === 'ssh'"
+              type="button"
+              class="plain-action"
+              title="查看或重置主机公钥指纹，更新主机地址、端口与登录凭据"
+              @click="editingNode = node"
+            >
+              <Fingerprint class="h-3 w-3" />
+              连接与指纹
             </button>
             <button
               v-if="node.source_type !== 'ssh' && (node.status === 'running' || node.status === 'warm')"
@@ -467,14 +525,15 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
               {{ node.keep_alive_enabled ? `保活 #${node.keep_alive_count}` : "开启保活" }}
             </button>
             <button
-              v-if="enableSshRestart && node.source_type === 'ssh' && node.status === 'stopped'"
+              v-if="enableSshRestart && node.source_type === 'ssh' && (node.status === 'stopped' || node.status === 'error')"
               type="button"
               :disabled="startingNodeId === node.id"
               class="lead-action bg-emerald-500/10 text-emerald-800 enabled:hover:bg-emerald-500/20 dark:text-emerald-300"
+              :title="node.status === 'error' ? '探测连通性并从异常态恢复启用' : '探测连通性并重新启用该自有主机'"
               @click="emit('request-start', node)"
             >
               <Play class="h-3 w-3" />
-              {{ startingNodeId === node.id ? "启用中..." : "重新启用" }}
+              {{ startingNodeId === node.id ? "启用中..." : node.status === "error" ? "重新启用 / 恢复" : "重新启用" }}
             </button>
             <button
               v-if="node.status === 'running' || node.status === 'warm'"
@@ -521,7 +580,7 @@ function formatNodeMetaLine(node: PoolNodeOut): string {
     </div>
 
     <PoolNodeEditor v-if="editingNode" :node="editingNode" :saving="updatingMeta"
-      @close="editingNode = null" @save="saveMeta" />
+      @close="editingNode = null" @save="saveMeta" @pin-reset="emit('ssh-pin-reset')" />
   </section>
 </template>
 

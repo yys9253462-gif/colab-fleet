@@ -29,15 +29,36 @@ func leaseFrom(ctx context.Context) (ownerLease, bool) {
 	return l, ok
 }
 
+func (s *Service) sharedNow(ctx context.Context) (time.Time, error) {
+	if s.nowFn != nil {
+		now, err := s.nowFn(ctx)
+		return now.UTC(), err
+	}
+	return s.store.SharedUTC(ctx)
+}
+
+func (s *Service) sharedNowISO(ctx context.Context) string {
+	if now, err := s.sharedNow(ctx); err == nil {
+		return now.Format(time.RFC3339Nano)
+	}
+	return core.UTCNowISO()
+}
+
 func (s *Service) updateOwned(ctx context.Context, id, status, extra, set string, args ...any) error {
 	l, ok := leaseFrom(ctx)
 	if !ok {
 		return ErrConflict
 	}
-	args = append(args, core.UTCNowISO(), id, status, l.owner, l.token)
 	return db.RunWithRetry(ctx, 3, func() error {
+		now, err := s.sharedNow(ctx)
+		if err != nil {
+			return err
+		}
+		execArgs := make([]any, 0, len(args)+5)
+		execArgs = append(execArgs, args...)
+		execArgs = append(execArgs, now.Format(time.RFC3339Nano), id, status, l.owner, l.token)
 		result, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET `+set+`, updated_at = ?
-   WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ?`+extra, args...)
+   WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ?`+extra, execArgs...)
 		if err != nil {
 			return err
 		}
@@ -66,7 +87,7 @@ func (s *Service) renewLease(ctx context.Context, id, status string) error {
 		return ErrConflict
 	}
 	return db.RunWithRetry(ctx, 3, func() error {
-		now, err := s.store.SharedUTC(ctx)
+		now, err := s.sharedNow(ctx)
 		if err != nil {
 			return err
 		}

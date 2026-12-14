@@ -3,9 +3,11 @@ package racer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"sync"
@@ -24,7 +26,43 @@ const (
 	racerDuplicateStartWindow = 3 * time.Second
 	// ActiveTaskStatusesSQL 用于任务统计、历史清理和面板升级门禁，包含旧版 queued 排队状态。
 	ActiveTaskStatusesSQL = "('pending', 'running', 'queued')"
+	// defaultSSEHeartbeatInterval SSE 实时事件流心跳与周期会话复核默认间隔。
+	defaultSSEHeartbeatInterval = 15 * time.Second
+	// shutdownCLIReleaseGrace 停机时若仍有实机 CLI 运行时释放正在收尾，追加的额外保护宽限窗口。
+	shutdownCLIReleaseGrace = 4 * time.Second
 )
+
+type activeSSEStream struct {
+	id          uint64
+	sessionHash string
+	revokeOnce  sync.Once
+	revokeCh    chan struct{}
+}
+
+func (st *activeSSEStream) revoke() {
+	if st == nil {
+		return
+	}
+	st.revokeOnce.Do(func() {
+		close(st.revokeCh)
+	})
+}
+
+type pendingReleaseRecord struct {
+	id            uint64
+	taskID        string
+	accountID     string
+	colabEndpoint string
+	region        string
+	isCLI         bool
+	startedAt     time.Time
+}
+
+type historyClearBroadcast struct {
+	EventSource string `json:"event_source"`
+	Mode        string `json:"mode"`
+	ClearedAt   string `json:"cleared_at"`
+}
 
 // Service 管理抢卡任务生命周期、策略预设与事件流广播。
 type Service struct {
@@ -38,22 +76,38 @@ type Service struct {
 	// startMu 串行保护 StartTask 的并发上限核验、同参/同账号防重窗口与原子插库，彻底根治多路并发穿透刷卡竞态。
 	startMu sync.Mutex
 
-	mu                  sync.RWMutex
-	eventSource         string
-	eventSeq            int64
-	activeCancels       map[string]context.CancelFunc
-	activeLogs          map[string]*activeTaskLog
-	recentEventsByMode  map[string][]RacerLogEntry
-	recentStarts        map[string]time.Time
-	recentAccountStarts map[string]time.Time
+	mu                   sync.RWMutex
+	eventSource          string
+	eventSeqBase         int64
+	eventSeq             int64
+	activeCancels        map[string]context.CancelFunc
+	activeLogs           map[string]*activeTaskLog
+	activeReleases       map[uint64]*pendingReleaseRecord
+	releaseNextID        uint64
+	recentEventsByMode   map[string][]RacerLogEntry
+	lastClearedSeqByMode map[string]int64
+	recentStarts         map[string]time.Time
+	recentAccountStarts  map[string]time.Time
 
-	shutdownOnce      sync.Once
-	shutdownCh        chan struct{}
-	shutdownCtx       context.Context
-	shutdownCancel    context.CancelFunc
-	onTasksStopped    func(taskIDs []string)
-	onTaskFinished    func(accountIDs []string)
-	onTaskFinishedCtx func(ctx context.Context, accountIDs []string)
+	sseMu                sync.Mutex
+	sseNextID            uint64
+	sseStreams           map[uint64]*activeSSEStream
+	sseBySession         map[string]int
+	sseMaxPerSession     int
+	sseMaxGlobal         int
+	sseHeartbeatInterval time.Duration
+
+	shutdownOnce         sync.Once
+	shutdownCh           chan struct{}
+	shutdownCtx          context.Context
+	shutdownCancel       context.CancelFunc
+	shutdownBaseWait     time.Duration
+	shutdownReleaseGrace time.Duration
+	onTasksStopped       func(taskIDs []string)
+	onHistoryCleared     func(mode string)
+	onTaskFinished       func(accountIDs []string)
+	onTaskFinishedCtx    func(ctx context.Context, accountIDs []string)
+	sessionValidator     func(ctx context.Context, sessionHash string) bool
 
 	// nowFunc 允许单元测试推进时钟以验证代理冷却退避与心跳超时逻辑。
 	nowFunc func() time.Time
@@ -64,11 +118,12 @@ type Service struct {
 	tasksWG sync.WaitGroup
 }
 
-// shutdownTaskWait 停机时等待在途抢卡协程收尾的上限（与 7 秒 HTTP 排水合计需小于 systemd TimeoutStopSec=15）。
+// shutdownTaskWait 停机时等待在途抢卡协程收尾的基础上限（与 7 秒 HTTP 排水合计需小于 systemd TimeoutStopSec=15）。
 const shutdownTaskWait = 5 * time.Second
 
 // SetOnTaskFinished 注册抢卡任务结束后的兜底回调：参数为本任务实际探测过的账号。
-// 用于立刻核对这些账号在谷歌侧是否有本站未登记的运行时（抢到却没锁住的卡），并纳管为正常卡。
+//
+// Deprecated: 请改用 SetOnTaskFinishedWithContext，避免无上下文回调在停机时无法立即取消。
 func (s *Service) SetOnTaskFinished(fn func(accountIDs []string)) {
 	s.mu.Lock()
 	s.onTaskFinished = fn
@@ -83,6 +138,230 @@ func (s *Service) SetOnTaskFinishedWithContext(fn func(ctx context.Context, acco
 	s.onTaskFinishedCtx = fn
 	s.onTaskFinished = nil
 	s.mu.Unlock()
+}
+
+// SetOnHistoryCleared 注册清空实时事件流回放缓冲后的可选回调，供应用层接入集群控制广播。
+func (s *Service) SetOnHistoryCleared(fn func(mode string)) {
+	s.mu.Lock()
+	s.onHistoryCleared = fn
+	s.mu.Unlock()
+}
+
+// SetSessionValidator 注册 SSE 实时事件流周期复核管理员会话有效性的可选钩子函数（入参为会话哈希）。
+// 未显式注入时，SSE 默认自动回退使用 auth.Service.VerifySessionHash 复核。
+func (s *Service) SetSessionValidator(fn func(ctx context.Context, sessionHash string) bool) {
+	s.mu.Lock()
+	s.sessionValidator = fn
+	s.mu.Unlock()
+}
+
+// SetSSEStreamLimits 配置单会话与全局 SSE 实时事件流最大并发连接上限（传入 <=0 表示沿用默认值）。
+func (s *Service) SetSSEStreamLimits(maxPerSession, maxGlobal int) {
+	s.sseMu.Lock()
+	if maxPerSession > 0 {
+		s.sseMaxPerSession = maxPerSession
+	}
+	if maxGlobal > 0 {
+		s.sseMaxGlobal = maxGlobal
+	}
+	s.sseMu.Unlock()
+}
+
+// SetShutdownWait 配置停机基础等待时长及实机 CLI 运行时释放的额外宽限时长。
+func (s *Service) SetShutdownWait(baseWait, releaseGrace time.Duration) {
+	s.mu.Lock()
+	if baseWait > 0 {
+		s.shutdownBaseWait = baseWait
+	}
+	if releaseGrace >= 0 {
+		s.shutdownReleaseGrace = releaseGrace
+	}
+	s.mu.Unlock()
+}
+
+// DisconnectSessionStreams 立即主动断开属于指定会话哈希的全部在线 SSE 实时事件流，返回触发断开的流数量。
+func (s *Service) DisconnectSessionStreams(sessionHash string) int {
+	cleanHash := strings.TrimSpace(sessionHash)
+	if cleanHash == "" {
+		return 0
+	}
+	s.sseMu.Lock()
+	var targets []*activeSSEStream
+	for _, st := range s.sseStreams {
+		if st.sessionHash == cleanHash {
+			targets = append(targets, st)
+		}
+	}
+	s.sseMu.Unlock()
+	for _, st := range targets {
+		st.revoke()
+	}
+	return len(targets)
+}
+
+// DisconnectOtherSessionStreams 立即主动断开除 keepSessionHash 外的全部在线 SSE 实时事件流（空串断开全部），返回断开数量。
+func (s *Service) DisconnectOtherSessionStreams(keepSessionHash string) int {
+	keep := strings.TrimSpace(keepSessionHash)
+	s.sseMu.Lock()
+	var targets []*activeSSEStream
+	for _, st := range s.sseStreams {
+		if keep == "" || st.sessionHash != keep {
+			targets = append(targets, st)
+		}
+	}
+	s.sseMu.Unlock()
+	for _, st := range targets {
+		st.revoke()
+	}
+	return len(targets)
+}
+
+func (s *Service) acquireSSEStream(sessionHash string) (*activeSSEStream, bool, string) {
+	s.sseMu.Lock()
+	defer s.sseMu.Unlock()
+	if s.sseStreams == nil {
+		s.sseStreams = make(map[uint64]*activeSSEStream)
+	}
+	if s.sseBySession == nil {
+		s.sseBySession = make(map[string]int)
+	}
+	maxPerSession := s.sseMaxPerSession
+	if maxPerSession <= 0 {
+		maxPerSession = DefaultMaxSSEStreamsPerSession
+	}
+	maxGlobal := s.sseMaxGlobal
+	if maxGlobal <= 0 {
+		maxGlobal = DefaultMaxSSEStreamsGlobal
+	}
+	if len(s.sseStreams) >= maxGlobal {
+		return nil, false, fmt.Sprintf("实时事件流全局并发连接已达上限（%d 条），请关闭闲置页面后重试", maxGlobal)
+	}
+	if sessionHash != "" && s.sseBySession[sessionHash] >= maxPerSession {
+		return nil, false, fmt.Sprintf("当前登录会话的实时事件流并发连接已达上限（%d 条），请关闭多余标签页后重试", maxPerSession)
+	}
+	s.sseNextID++
+	st := &activeSSEStream{
+		id:          s.sseNextID,
+		sessionHash: sessionHash,
+		revokeCh:    make(chan struct{}),
+	}
+	s.sseStreams[st.id] = st
+	if sessionHash != "" {
+		s.sseBySession[sessionHash]++
+	}
+	return st, true, ""
+}
+
+func (s *Service) releaseSSEStream(streamID uint64) {
+	s.sseMu.Lock()
+	st, ok := s.sseStreams[streamID]
+	if ok {
+		delete(s.sseStreams, streamID)
+		if st.sessionHash != "" {
+			if cur := s.sseBySession[st.sessionHash]; cur <= 1 {
+				delete(s.sseBySession, st.sessionHash)
+			} else {
+				s.sseBySession[st.sessionHash] = cur - 1
+			}
+		}
+	}
+	s.sseMu.Unlock()
+}
+
+func (s *Service) sseHeartbeatPeriod() time.Duration {
+	s.sseMu.Lock()
+	d := s.sseHeartbeatInterval
+	s.sseMu.Unlock()
+	if d <= 0 {
+		return defaultSSEHeartbeatInterval
+	}
+	return d
+}
+
+// ClearLocalEventBuffer 仅清空本副本指定运行模式的事件回放缓冲（不触发二次广播防回环），返回清除的事件条数。
+func (s *Service) ClearLocalEventBuffer(mode string) int {
+	modeKey := normalizeEventMode(mode, s.mode)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recentEventsByMode == nil {
+		return 0
+	}
+	cleared := len(s.recentEventsByMode[modeKey])
+	delete(s.recentEventsByMode, modeKey)
+	if s.lastClearedSeqByMode == nil {
+		s.lastClearedSeqByMode = make(map[string]int64)
+	}
+	s.lastClearedSeqByMode[modeKey] = s.eventSeq
+	return cleared
+}
+
+func (s *Service) publishHistoryCleared(ctx context.Context, modeKey string) {
+	s.mu.RLock()
+	cb := s.onHistoryCleared
+	origin := s.eventSource
+	s.mu.RUnlock()
+	if s.bus != nil {
+		payload, err := json.Marshal(historyClearBroadcast{
+			EventSource: origin,
+			Mode:        modeKey,
+			ClearedAt:   s.nowUTC().Format(time.RFC3339Nano),
+		})
+		if err == nil {
+			pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			_ = s.bus.Publish(pubCtx, TopicRacerHistoryCleared, payload)
+			cancel()
+		}
+	}
+	if cb != nil {
+		cb(modeKey)
+	}
+}
+
+func (s *Service) trackActiveRelease(taskID, accountID, endpoint, region string, isCLI bool) uint64 {
+	now := s.nowUTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeReleases == nil {
+		s.activeReleases = make(map[uint64]*pendingReleaseRecord)
+	}
+	s.releaseNextID++
+	id := s.releaseNextID
+	s.activeReleases[id] = &pendingReleaseRecord{
+		id:            id,
+		taskID:        taskID,
+		accountID:     accountID,
+		colabEndpoint: endpoint,
+		region:        region,
+		isCLI:         isCLI,
+		startedAt:     now,
+	}
+	return id
+}
+
+func (s *Service) untrackActiveRelease(id uint64) {
+	if id == 0 {
+		return
+	}
+	s.mu.Lock()
+	delete(s.activeReleases, id)
+	s.mu.Unlock()
+}
+
+func (s *Service) hasActiveCLIReleases() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.activeReleases {
+		if rec != nil && rec.isCLI {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) hasActiveReleases() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.activeReleases) > 0
 }
 
 func (s *Service) nowUTC() time.Time {
@@ -143,8 +422,13 @@ func (s *Service) CancelLocalTask(taskID string) int {
 		cancel()
 		cancelled = 1
 	}
-	if cancelled > 0 && s.recentAccountStarts != nil {
-		clear(s.recentAccountStarts)
+	if cancelled > 0 {
+		if s.recentStarts != nil {
+			clear(s.recentStarts)
+		}
+		if s.recentAccountStarts != nil {
+			clear(s.recentAccountStarts)
+		}
 	}
 	s.mu.Unlock()
 	return cancelled
@@ -179,50 +463,93 @@ func NewService(
 	// 兼容旧客户端的数值 SSE 游标。每次启动使用不同的初始序号，控制在
 	// JavaScript 安全整数范围内，另用完整来源标识隔离同时运行的控制面。
 	source := uuid.New()
-	return &Service{
-		eventSource:         source.String(),
-		eventSeq:            int64(binary.BigEndian.Uint64(source[:8]) >> 12),
-		store:               store,
-		vault:               vault,
-		bus:                 eventBus,
-		mode:                mode,
-		allocator:           allocator,
-		regionProvider:      regionProvider,
-		activeCancels:       make(map[string]context.CancelFunc),
-		activeLogs:          make(map[string]*activeTaskLog),
-		recentEventsByMode:  make(map[string][]RacerLogEntry),
-		recentStarts:        make(map[string]time.Time),
-		recentAccountStarts: make(map[string]time.Time),
-		shutdownCh:          make(chan struct{}),
-		shutdownCtx:         shutdownCtx,
-		shutdownCancel:      shutdownCancel,
+	initSeq := int64(binary.BigEndian.Uint64(source[:8]) >> 12)
+	svc := &Service{
+		eventSource:          source.String(),
+		eventSeqBase:         initSeq,
+		eventSeq:             initSeq,
+		store:                store,
+		vault:                vault,
+		bus:                  eventBus,
+		mode:                 mode,
+		allocator:            allocator,
+		regionProvider:       regionProvider,
+		activeCancels:        make(map[string]context.CancelFunc),
+		activeLogs:           make(map[string]*activeTaskLog),
+		activeReleases:       make(map[uint64]*pendingReleaseRecord),
+		recentEventsByMode:   make(map[string][]RacerLogEntry),
+		lastClearedSeqByMode: make(map[string]int64),
+		recentStarts:         make(map[string]time.Time),
+		recentAccountStarts:  make(map[string]time.Time),
+		sseStreams:           make(map[uint64]*activeSSEStream),
+		sseBySession:         make(map[string]int),
+		sseMaxPerSession:     DefaultMaxSSEStreamsPerSession,
+		sseMaxGlobal:         DefaultMaxSSEStreamsGlobal,
+		sseHeartbeatInterval: defaultSSEHeartbeatInterval,
+		shutdownCh:           make(chan struct{}),
+		shutdownCtx:          shutdownCtx,
+		shutdownCancel:       shutdownCancel,
+		shutdownBaseWait:     shutdownTaskWait,
+		shutdownReleaseGrace: shutdownCLIReleaseGrace,
 	}
+	if eventBus != nil {
+		ch, unsub := eventBus.Subscribe(shutdownCtx, TopicRacerHistoryCleared)
+		go func() {
+			defer unsub()
+			for {
+				select {
+				case <-shutdownCtx.Done():
+					return
+				case ev, ok := <-ch:
+					if !ok {
+						return
+					}
+					var msg historyClearBroadcast
+					if json.Unmarshal(ev.Payload, &msg) != nil {
+						continue
+					}
+					if msg.EventSource != "" && msg.EventSource == svc.eventSource {
+						continue
+					}
+					svc.ClearLocalEventBuffer(msg.Mode)
+				}
+			}
+		}()
+	}
+	return svc
 }
 
 // StopTask 立即取消指定抢卡任务；若 taskID 为空则取消当前模式下的全部在途任务。
+// 无论是否指定 taskID，均严格校验当前运行模式隔离，避免跨标签页切换模式后误停另一模式的在途抢卡任务。
 func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacerResult, error) {
 	cleanID := strings.TrimSpace(taskID)
-	filter, target := "id = ?", cleanID
-	if cleanID == "" {
-		mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
-		if err != nil {
-			return StopRacerResult{}, fmt.Errorf("核对停止任务的运行模式失败：%w", err)
-		}
-		filter, target = "mode = ?", string(mode)
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil {
+		return StopRacerResult{}, fmt.Errorf("核对停止任务的运行模式失败：%w", err)
 	}
+	activeMode := string(mode)
 	var stopped []string
-	err := db.RunWithRetry(ctx, 5, func() error {
-		rows, err := s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=?
-			WHERE `+filter+` AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), target)
-		if err != nil {
-			return err
+	err = db.RunWithRetry(ctx, 5, func() error {
+		var (
+			rows *sql.Rows
+			qErr error
+		)
+		if cleanID == "" {
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=?
+				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), activeMode)
+		} else {
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=?
+				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), cleanID, activeMode)
+		}
+		if qErr != nil {
+			return qErr
 		}
 		defer rows.Close()
 		stopped = make([]string, 0)
 		for rows.Next() {
 			var id string
-			if err := rows.Scan(&id); err != nil {
-				return err
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				return scanErr
 			}
 			stopped = append(stopped, id)
 		}
@@ -237,8 +564,13 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 			cancel()
 		}
 	}
-	if len(stopped) > 0 && s.recentAccountStarts != nil {
-		clear(s.recentAccountStarts)
+	if len(stopped) > 0 {
+		if s.recentStarts != nil {
+			clear(s.recentStarts)
+		}
+		if s.recentAccountStarts != nil {
+			clear(s.recentAccountStarts)
+		}
 	}
 	onStopped := s.onTasksStopped
 	s.mu.Unlock()
@@ -253,6 +585,9 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 			task, err := s.GetTask(ctx, cleanID)
 			if err != nil {
 				return StopRacerResult{}, err
+			}
+			if !strings.EqualFold(task.Mode, activeMode) {
+				return StopRacerResult{}, racerModeConflict()
 			}
 			if task.Status == "succeeded" {
 				msg = "申请已完成。可在「显卡池」查看或释放该运行时。"
@@ -305,23 +640,156 @@ func (s *Service) CloseStreams() {
 }
 
 // Shutdown 服务停机时优雅取消全部在途抢卡协程并关闭所有实时推送长连接。
+// 若基础等待窗口到期时仍有实机 CLI 释放收尾，自动追加宽限时间；若宽限到期仍未完成，明确落盘 release_unconfirmed 告警。
 func (s *Service) Shutdown() {
 	s.CloseStreams()
 	s.mu.Lock()
-	for _, cancel := range s.activeCancels {
-		cancel()
+	activeIDs := make([]string, 0, len(s.activeCancels))
+	for id, cancel := range s.activeCancels {
+		activeIDs = append(activeIDs, id)
+		if cancel != nil {
+			cancel()
+		}
 	}
 	clear(s.activeCancels)
+	baseWait := s.shutdownBaseWait
+	releaseGrace := s.shutdownReleaseGrace
 	s.mu.Unlock()
+
+	if baseWait <= 0 {
+		baseWait = shutdownTaskWait
+	}
+	if releaseGrace < 0 {
+		releaseGrace = 0
+	}
 
 	done := make(chan struct{})
 	go func() {
 		s.tasksWG.Wait()
 		close(done)
 	}()
+
+	baseTimer := time.NewTimer(baseWait)
 	select {
 	case <-done:
-	case <-time.After(shutdownTaskWait):
+		baseTimer.Stop()
+		return
+	case <-baseTimer.C:
+	}
+
+	if releaseGrace > 0 && s.hasActiveReleases() {
+		log.Printf("[星穹二代] 抢卡引擎停机排水：仍有在途云端运行时释放尚未完成，追加宽限 %v 等待收尾", releaseGrace)
+		graceTimer := time.NewTimer(releaseGrace)
+		select {
+		case <-done:
+			graceTimer.Stop()
+			return
+		case <-graceTimer.C:
+		}
+	}
+
+	s.finalizeTimedOutTasksOnShutdown(activeIDs)
+}
+
+func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
+	if s.store == nil || s.store.SQL == nil {
+		return
+	}
+	nowISO := core.UTCNowISO()
+	s.mu.Lock()
+	seen := make(map[string]struct{}, len(initialActiveIDs)+len(s.activeLogs))
+	for _, id := range initialActiveIDs {
+		if id != "" {
+			seen[id] = struct{}{}
+		}
+	}
+	for id := range s.activeLogs {
+		if id != "" {
+			seen[id] = struct{}{}
+		}
+	}
+	releasesByTask := make(map[string][]pendingReleaseRecord)
+	for _, rec := range s.activeReleases {
+		if rec == nil {
+			continue
+		}
+		if rec.taskID != "" {
+			seen[rec.taskID] = struct{}{}
+			releasesByTask[rec.taskID] = append(releasesByTask[rec.taskID], *rec)
+		}
+	}
+	type taskSnapshot struct {
+		id       string
+		logs     []RacerLogEntry
+		releases []pendingReleaseRecord
+		inActive bool
+	}
+	snapshots := make([]taskSnapshot, 0, len(seen))
+	for id := range seen {
+		run := s.activeLogs[id]
+		rels := releasesByTask[id]
+		if run == nil && len(rels) == 0 {
+			continue
+		}
+		var entries []RacerLogEntry
+		if run != nil {
+			entries = append([]RacerLogEntry(nil), run.entries...)
+		}
+		snapshots = append(snapshots, taskSnapshot{
+			id:       id,
+			logs:     entries,
+			releases: rels,
+			inActive: run != nil,
+		})
+		delete(s.activeLogs, id)
+	}
+	for id, rec := range s.activeReleases {
+		if rec != nil {
+			if _, ok := seen[rec.taskID]; ok {
+				delete(s.activeReleases, id)
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	if len(snapshots) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	for _, snap := range snapshots {
+		logs := snap.logs
+		if len(snap.releases) > 0 {
+			for _, rec := range snap.releases {
+				detail := fmt.Sprintf("服务停机排水超时，云端运行时 %s 的释放结果尚未确认。请在服务恢复后前往「账号」同步并到「显卡池」扫描核对游离卡。", rec.colabEndpoint)
+				logs = append(logs, RacerLogEntry{
+					Type:      "release_unconfirmed",
+					TaskID:    snap.id,
+					AccountID: rec.accountID,
+					NodeID:    rec.colabEndpoint,
+					Region:    rec.region,
+					Message:   detail,
+					Timestamp: nowISO,
+				})
+				log.Printf("[星穹二代] 停机排水超时告警：任务 %s 账号 %s 运行时 %s 释放尚未确认，已落盘 release_unconfirmed 留痕", snap.id, rec.accountID, rec.colabEndpoint)
+				s.writeAudit(ctx, "system", "racer.shutdown_release_unconfirmed", snap.id, "warning", detail, nowISO)
+			}
+		} else if snap.inActive {
+			detail := "服务停机排水超时，抢卡任务已强制终止。若当时有在途云端申请，请在重启后同步账号并核对显卡池。"
+			logs = append(logs, RacerLogEntry{
+				Type:      "release_unconfirmed",
+				TaskID:    snap.id,
+				Message:   detail,
+				Timestamp: nowISO,
+			})
+			log.Printf("[星穹二代] 停机排水超时告警：任务 %s 未能在停机窗口内收尾，已强制落盘终止并标记待核对", snap.id)
+			s.writeAudit(ctx, "system", "racer.shutdown_timeout", snap.id, "warning", detail, nowISO)
+		}
+		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
+			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
+		}
 	}
 }
 
@@ -478,9 +946,12 @@ func (s *Service) RecentEventsForMode(mode string, limit int) []RacerLogEntry {
 	return out
 }
 
-// RecentEventsSince 返回指定运行模式下序号严格大于 sinceSeq 的缓冲事件（当 sinceSeq <= 0 时退化为最近 limit 条），
-// 供 SSE 断点续传与订阅去重游标衔接使用。
+// RecentEventsSince 返回指定运行模式下序号严格大于 sinceSeq 的缓冲事件（最多返回最新的 limit 条；limit <= 0 时返回 nil；
+// 当 sinceSeq <= 0 时退化为最近 limit 条），供 SSE 断点续传与订阅去重游标衔接使用。
 func (s *Service) RecentEventsSince(mode string, sinceSeq int64, limit int) []RacerLogEntry {
+	if limit <= 0 {
+		return nil
+	}
 	if sinceSeq <= 0 {
 		return s.RecentEventsForMode(mode, limit)
 	}
@@ -491,7 +962,7 @@ func (s *Service) RecentEventsSince(mode string, sinceSeq int64, limit int) []Ra
 	if len(buf) == 0 {
 		return nil
 	}
-	out := make([]RacerLogEntry, 0, len(buf))
+	out := make([]RacerLogEntry, 0, min(len(buf), limit))
 	for _, ev := range buf {
 		if ev.Seq > sinceSeq {
 			out = append(out, ev)
@@ -500,5 +971,10 @@ func (s *Service) RecentEventsSince(mode string, sinceSeq int64, limit int) []Ra
 	if len(out) == 0 {
 		return nil
 	}
-	return out
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	res := make([]RacerLogEntry, len(out))
+	copy(res, out)
+	return res
 }

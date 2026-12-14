@@ -68,6 +68,10 @@ func clientSourceFromCtx(ctx context.Context) string {
 	return "unknown"
 }
 
+func isPasswordValidationError(err error) bool {
+	return errors.Is(err, ErrWeakPassword) || errors.Is(err, ErrPasswordTooLong) || errors.Is(err, ErrInvalidPasswordChars)
+}
+
 // RegisterRoutes 向 Huma 注册健康探针与完整管理员认证路由。
 func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 	instanceID := ready.InstanceID
@@ -140,7 +144,8 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		return out, nil
 	})
 
-	if ready.Settings.Role != "" && !ready.Settings.HasControl() {
+	// 空服务或非控制面角色不注册管理员鉴权路由，防止误装配引发空指针崩溃。
+	if svc == nil || (ready.Settings.Role != "" && !ready.Settings.HasControl()) {
 		return
 	}
 	huma.Register(api, huma.Operation{
@@ -184,7 +189,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 			if errors.Is(err, ErrAlreadyInitialized) {
 				return nil, huma.Error409Conflict(err.Error())
 			}
-			if errors.Is(err, ErrWeakPassword) {
+			if isPasswordValidationError(err) {
 				return nil, huma.Error400BadRequest(err.Error())
 			}
 			return nil, huma.Error500InternalServerError("初始化管理员口令失败")
@@ -223,6 +228,8 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 					huma.NewError(http.StatusTooManyRequests, msg),
 					http.Header{"Retry-After": []string{strconv.Itoa(retrySec)}},
 				)
+			case errors.Is(err, ErrRateLimitUnavailable):
+				return nil, huma.Error503ServiceUnavailable(ErrRateLimitUnavailable.Error())
 			case errors.Is(err, ErrNotInitialized):
 				return nil, huma.Error412PreconditionFailed(err.Error())
 			case errors.Is(err, ErrInvalidCredentials):
@@ -255,8 +262,11 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		Summary:     "注销当前登录会话",
 		Tags:        []string{"管理员鉴权"},
 	}, func(ctx context.Context, input *authHeaderInput) (*simpleOkOutput, error) {
-		if err := svc.Logout(ctx, ExtractBearerToken(input.Authorization)); err != nil {
-			return nil, huma.Error500InternalServerError("注销当前会话失败")
+		raw := ExtractBearerToken(input.Authorization)
+		if isPlausibleSessionToken(raw) {
+			if err := svc.Logout(ctx, raw); err != nil {
+				return nil, huma.Error500InternalServerError("注销当前会话失败")
+			}
 		}
 		out := &simpleOkOutput{}
 		out.Body.OK = true
@@ -265,7 +275,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 	})
 
 	type changePwdInput struct {
-		Authorization string `header:"Authorization" required:"true" doc:"管理员会话令牌"`
+		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		Body          struct {
 			CurrentPassword string `json:"current_password" minLength:"1" maxLength:"128" doc:"当前口令"`
 			NewPassword     string `json:"new_password" minLength:"8" maxLength:"128" doc:"新口令（至少 8 位）"`
@@ -276,8 +286,8 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		Method:      http.MethodPost,
 		Path:        "/api/auth/change-password",
 		Summary:     "修改管理员口令并吊销其余历史会话",
-		Description: "当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401。",
-		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized},
+		Description: "当前口令填写错误时返回 400，可以在原会话中修正后重试。登录会话失效时返回 401，连续输错触发防爆破锁定时返回 429。",
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusTooManyRequests},
 		Tags:        []string{"管理员鉴权"},
 	}, func(ctx context.Context, input *changePwdInput) (*simpleOkOutput, error) {
 		raw, err := MustAuth(ctx, svc, input.Authorization)
@@ -285,16 +295,27 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 			return nil, err
 		}
 		if err := svc.ChangePassword(ctx, input.Body.CurrentPassword, input.Body.NewPassword, raw); err != nil {
-			if errors.Is(err, ErrRateLimited) {
-				return nil, huma.NewError(http.StatusTooManyRequests, "当前口令尝试过多，请稍后再试")
-			}
-			if errors.Is(err, ErrInvalidCredentials) {
+			switch {
+			case errors.Is(err, ErrRateLimited):
+				retrySec := 1
+				var rlErr *RateLimitError
+				if errors.As(err, &rlErr) && rlErr.RetryAfterSeconds > 0 {
+					retrySec = rlErr.RetryAfterSeconds
+				}
+				msg := fmt.Sprintf("当前口令尝试过多，请 %d 秒后重试", retrySec)
+				return nil, huma.ErrorWithHeaders(
+					huma.NewError(http.StatusTooManyRequests, msg),
+					http.Header{"Retry-After": []string{strconv.Itoa(retrySec)}},
+				)
+			case errors.Is(err, ErrRateLimitUnavailable):
+				return nil, huma.Error503ServiceUnavailable(ErrRateLimitUnavailable.Error())
+			case errors.Is(err, ErrInvalidCredentials):
 				return nil, huma.Error400BadRequest("当前管理员口令不正确，请重新输入")
-			}
-			if errors.Is(err, ErrWeakPassword) {
+			case isPasswordValidationError(err):
 				return nil, huma.Error400BadRequest(err.Error())
+			default:
+				return nil, huma.Error500InternalServerError("修改管理员口令失败")
 			}
-			return nil, huma.Error500InternalServerError("修改管理员口令失败")
 		}
 		out := &simpleOkOutput{}
 		out.Body.OK = true
@@ -357,7 +378,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 	})
 
 	type streamTicketInput struct {
-		Authorization string `header:"Authorization" required:"true" doc:"管理员会话令牌"`
+		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		Body          struct {
 			Purpose string `json:"purpose" default:"racer_sse" doc:"流票据用途（racer_sse 或 workbench_ws）"`
 		}
@@ -385,7 +406,7 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		if purpose == "" {
 			purpose = "racer_sse"
 		}
-		t, exp, ttl, err := svc.IssueStreamTicket(purpose, raw)
+		t, exp, ttl, err := svc.IssueStreamTicketContext(ctx, purpose, raw)
 		if err != nil {
 			switch {
 			case errors.Is(err, ErrInvalidPurpose):
@@ -421,10 +442,14 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		if _, err := MustAuth(ctx, svc, input.Authorization); err != nil {
 			return nil, err
 		}
+		items, err := svc.LockoutsSnapshotContext(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("查询防爆破登录限流态势失败")
+		}
 		out := &lockoutsOutput{}
 		out.Body.WindowSeconds = int(loginWindowDuration.Seconds())
 		out.Body.MaxAttempts = loginMaxFailures
-		out.Body.Items = svc.LockoutsSnapshot()
+		out.Body.Items = items
 		return out, nil
 	})
 
@@ -445,7 +470,10 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		if _, err := MustAuth(ctx, svc, input.Authorization); err != nil {
 			return nil, err
 		}
-		cleared := svc.ClearAllLockouts()
+		cleared, err := svc.ClearAllLockoutsContext(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("清除防爆破登录锁定记录失败")
+		}
 		msg := fmt.Sprintf("已清除 %d 条防爆破登录锁定记录", cleared)
 		if cleared == 0 {
 			msg = "当前没有活跃的防爆破登录锁定记录"
@@ -473,7 +501,10 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		if err != nil {
 			return nil, err
 		}
-		cleanPrefix := strings.ToLower(strings.TrimSpace(input.Prefix))
+		cleanPrefix, valErr := validateSessionPrefix(input.Prefix)
+		if valErr != nil {
+			return nil, huma.Error400BadRequest(valErr.Error())
+		}
 		currentHash := core.HashToken(raw)
 		if strings.HasPrefix(currentHash, cleanPrefix) {
 			return nil, huma.Error409Conflict("不能直接踢出当前正在使用的会话，如需退出请点击安全注销")

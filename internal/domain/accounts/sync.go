@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"time"
@@ -50,7 +51,7 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max])
 }
 
-// accountEgressProxy 返回账号访问谷歌的有效出口：账号专属代理优先，其次系统默认代理；专属代理解密失败时报错而不是直连。
+// accountEgressProxy 返回账号访问谷歌的有效出口：账号专属代理优先，其次系统默认代理；任一代理解密或校验失败时报错而不是静默直连。
 func (s *Service) accountEgressProxy(ctx context.Context, accountID string) (string, error) {
 	var proxyEnc string
 	if err := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(proxy_encrypted, '') FROM accounts WHERE id = ?`, accountID).Scan(&proxyEnc); err != nil {
@@ -62,29 +63,61 @@ func (s *Service) accountEgressProxy(ctx context.Context, accountID string) (str
 			return "", fmt.Errorf("账号 %s 专属出口代理解密失败，已拒绝直连谷歌: %w", accountID, err)
 		}
 		if clean := strings.TrimSpace(plain); clean != "" {
-			return clean, nil
+			validated, err := validateProxyURL(clean)
+			if err != nil {
+				return "", fmt.Errorf("账号 %s 专属出口代理未通过安全校验，已拒绝直连谷歌: %w", accountID, err)
+			}
+			return validated, nil
 		}
 	}
-	return s.resolveSystemDefaultProxy(ctx), nil
+	return s.resolveSystemDefaultProxy(ctx)
 }
 
-func (s *Service) resolveSystemDefaultProxy(ctx context.Context) string {
-	if s.store == nil || s.store.SQL == nil || s.vault == nil {
-		return ""
+func (s *Service) resolveSystemDefaultProxy(ctx context.Context) (string, error) {
+	if s == nil || s.store == nil || s.store.SQL == nil {
+		return "", nil
 	}
 	var raw string
-	if err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&raw); err != nil {
-		return ""
+	err := s.store.SQL.QueryRowContext(ctx, `SELECT value_json FROM system_settings WHERE key = 'default_proxy_encrypted'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		slog.Warn("读取系统默认出口代理配置失败，已拒绝退回直连谷歌", "error", colab.RedactSecrets(err.Error()))
+		return "", fmt.Errorf("读取系统默认出口代理配置失败，已拒绝直连谷歌: %w", err)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == `""` || trimmed == "null" {
+		return "", nil
 	}
 	var enc string
-	if json.Unmarshal([]byte(raw), &enc) != nil || strings.TrimSpace(enc) == "" {
-		return ""
+	if err := json.Unmarshal([]byte(trimmed), &enc); err != nil {
+		slog.Warn("解析系统默认出口代理配置失败，已拒绝退回直连谷歌", "error", colab.RedactSecrets(err.Error()))
+		return "", fmt.Errorf("系统默认出口代理配置已损坏（无法解析），已拒绝直连谷歌: %w", err)
+	}
+	enc = strings.TrimSpace(enc)
+	if enc == "" {
+		return "", nil
+	}
+	if s.vault == nil {
+		slog.Warn("主密钥保险箱未初始化，无法解密系统默认出口代理，已拒绝退回直连谷歌")
+		return "", errors.New("主密钥保险箱未初始化，无法解密系统默认出口代理，已拒绝直连谷歌")
 	}
 	plain, err := s.vault.Decrypt(enc)
 	if err != nil {
-		return ""
+		slog.Warn("系统默认出口代理解密失败，已拒绝退回直连谷歌", "error", colab.RedactSecrets(err.Error()))
+		return "", fmt.Errorf("系统默认出口代理解密失败，已拒绝直连谷歌: %w", err)
 	}
-	return strings.TrimSpace(plain)
+	clean := strings.TrimSpace(plain)
+	if clean == "" {
+		return "", nil
+	}
+	validated, err := validateProxyURL(clean)
+	if err != nil {
+		slog.Warn("系统默认出口代理未通过安全校验，已拒绝退回直连谷歌", "error", colab.RedactSecrets(err.Error()))
+		return "", fmt.Errorf("系统默认出口代理未通过安全校验，已拒绝直连谷歌: %w", err)
+	}
+	return validated, nil
 }
 
 // SyncAccount 同步指定账号的谷歌官方计算单元余额、小时燃速与活跃云端协作实例。
@@ -138,22 +171,52 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	}
 	defer unlockSync()
 
-	// 短写操作预订请求顺序，跨进程也有序；访问上游时不占用数据库写连接。
-	var revision int64
-	err = db.RunWithRetry(ctx, 5, func() error {
-		return s.store.SQL.QueryRowContext(ctx, `UPDATE accounts SET sync_revision=sync_revision+1
-			WHERE id=? RETURNING sync_revision`, accountID).Scan(&revision)
-	})
+	// 拿锁后复核账号最新状态、别名与邮箱，防止等待前次同步期间账号被冻结或修改后仍继续同步。
+	err = s.store.SQL.QueryRowContext(
+		ctx,
+		`SELECT alias, status, email FROM accounts WHERE id = ?`,
+		accountID,
+	).Scan(&alias, &status, &email)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if resultErr != nil && ctx.Err() == nil {
-			s.recordAccountLastError(ctx, accountID, revision, resultErr)
+	if status != "active" {
+		return nil, fmt.Errorf("%w（当前状态：%s）", ErrAccountFrozen, status)
+	}
+
+	// 短写操作预订请求顺序，跨进程也有序；访问上游时不占用数据库写连接。
+	var revision int64
+	err = db.RunWithRetry(ctx, 5, func() error {
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE accounts SET sync_revision=sync_revision+1
+			WHERE id=? AND status='active' RETURNING sync_revision`, accountID).Scan(&revision)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		var curStatus string
+		if checkErr := s.store.SQL.QueryRowContext(ctx, `SELECT status FROM accounts WHERE id = ?`, accountID).Scan(&curStatus); errors.Is(checkErr, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		} else if checkErr == nil && curStatus != "active" {
+			return nil, fmt.Errorf("%w（当前状态：%s）", ErrAccountFrozen, curStatus)
 		}
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resultErr == nil || errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		// 遇到 45 秒单账号同步超时（context.DeadlineExceeded）时仍需使用独立短超时上下文落盘 last_error，避免吞掉故障诊断。
+		writeCtx := ctx
+		var cancel context.CancelFunc
+		if writeCtx.Err() != nil {
+			writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+		}
+		s.recordAccountLastError(writeCtx, accountID, revision, resultErr)
 	}()
 	profileDir, err := s.NativeCLIProfile(ctx, accountID)
 	if err != nil {
@@ -172,9 +235,11 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		accessToken, proxyPlain, publicV1Beta, err = s.EnsureAccountAccess(ctx, accountID)
 		if err == nil {
 			if strings.TrimSpace(proxyPlain) == "" {
-				proxyPlain = s.resolveSystemDefaultProxy(ctx)
+				proxyPlain, err = s.resolveSystemDefaultProxy(ctx)
 			}
-			colabClient, err = s.colabFactory(proxyPlain, publicV1Beta)
+			if err == nil {
+				colabClient, err = s.colabFactory(proxyPlain, publicV1Beta)
+			}
 		}
 	}
 	if err != nil {
@@ -245,16 +310,18 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 
 	err = db.RunWithRetry(ctx, 5, func() error {
 		stopped = nil
+		loggedConsumed = 0
+		superseded = false
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
-		// 在触碰节点、余额、批次或账本前确认这是最新的成功快照。
+		// 在触碰节点、余额、批次或账本前确认账号仍处于活跃态且这是最新的成功快照。
 		// 更新的请求若只取得失败回执，仍可接纳这里的成功数据，但保留它的诊断。
 		claim, err := tx.ExecContext(ctx, `UPDATE accounts SET sync_applied_revision=?, sync_balance_unavailable=?,
 			last_error=CASE WHEN sync_revision=? THEN NULL ELSE last_error END, updated_at=?
-			WHERE id=? AND sync_applied_revision<?`, revision, unavailable, revision, nowISO, accountID, revision)
+			WHERE id=? AND status='active' AND sync_applied_revision<?`, revision, unavailable, revision, nowISO, accountID, revision)
 		if err != nil {
 			return err
 		}
@@ -263,9 +330,22 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			return err
 		}
 		if applied == 0 {
+			var curStatus string
+			var appliedRev int64
+			checkErr := tx.QueryRowContext(ctx, `SELECT status, sync_applied_revision FROM accounts WHERE id=?`, accountID).Scan(&curStatus, &appliedRev)
+			if errors.Is(checkErr, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			if checkErr != nil {
+				return checkErr
+			}
+			if curStatus != "active" {
+				return fmt.Errorf("%w（当前状态：%s）", ErrAccountFrozen, curStatus)
+			}
 			superseded = true
 			return nil
 		}
+		hasStoppedAt := hasPoolStoppedAtCol(ctx, tx)
 
 		remoteEndpoints := make(map[string]bool, len(assignments))
 		for _, rt := range assignments {
@@ -318,8 +398,12 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 				scanErr = sql.ErrNoRows
 			}
 			if scanErr == nil && existingID != "" {
-				// 待复核卡仍在云端时复用记录和保活开关。上次停机可能已经结算，
-				// 重新纳管只重置本地计费起点，真实开卡时间 runtime_started_at 仍沿用。
+				// 待复核卡仍在云端时复活为 running，必须同步恢复自动保活开关并清空历史心跳失败标记（与扫描复活一致）；
+				// 上次停机可能已经结算，重新纳管只重置本地计费起点，真实开卡时间 runtime_started_at 仍沿用。
+				stoppedAtClearSQL := ""
+				if hasStoppedAt {
+					stoppedAtClearSQL = "stopped_at = CASE WHEN status='stopped' THEN '' ELSE stopped_at END,\n\t\t\t\t\t     "
+				}
 				update, execErr := tx.ExecContext(
 					ctx,
 					`UPDATE pool_nodes
@@ -327,7 +411,9 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 					     vram_total_gb = CASE WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') AND vram_total_gb>0 THEN vram_total_gb ELSE ? END,
 					     created_at = CASE WHEN status='stopped' THEN ? ELSE created_at END,
 					     status = CASE WHEN status='stopped' THEN 'running' ELSE status END,
-					     cu_per_hour = CASE WHEN zero_cu_t4=0 THEN ? WHEN ? THEN 0 ELSE cu_per_hour END,
+					     keep_alive_enabled = CASE WHEN status='stopped' THEN 1 ELSE keep_alive_enabled END,
+					     heartbeat_failed_at = CASE WHEN status='stopped' THEN NULL ELSE heartbeat_failed_at END,
+					     `+stoppedAtClearSQL+`cu_per_hour = CASE WHEN zero_cu_t4=0 THEN ? WHEN ? THEN 0 ELSE cu_per_hour END,
 					     colab_presence_revision = colab_presence_revision + 1,
 					     colab_endpoint = ?,
 					     cli_session_name = COALESCE(NULLIF(?,''),cli_session_name),
@@ -388,7 +474,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		}
 
 		// 将云端已终止消失的本地活跃节点标记停机并级联下线其模型部署。
-		if err := markVanishedNodesStoppedTx(ctx, tx, accountID, remoteEndpoints, candidates, nowISO, &stopped); err != nil {
+		if err := markVanishedNodesStoppedTx(ctx, tx, accountID, remoteEndpoints, candidates, nowISO, hasStoppedAt, &stopped); err != nil {
 			return err
 		}
 
@@ -561,21 +647,40 @@ func confirmPublicListOmissions(ctx context.Context, client ColabAPI, token stri
 	return assignments, nil
 }
 
-func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID string, remoteEndpoints map[string]bool, locals []reconcileNode, nowISO string, stopped *[]string) error {
+func markVanishedNodesStoppedTx(ctx context.Context, tx *sql.Tx, accountID string, remoteEndpoints map[string]bool, locals []reconcileNode, nowISO string, hasStoppedAt bool, stopped *[]string) error {
 	for _, ln := range locals {
 		if ln.ep != "" && !remoteEndpoints[ln.ep] {
-			result, execErr := tx.ExecContext(
-				ctx,
-				`UPDATE pool_nodes
-				 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
-				     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
-				     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
-				     verified_stopped = 1, keep_alive_enabled=0, updated_at = ?
-				 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'
-				 AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
-				 AND updated_at=? AND colab_presence_revision=?`,
-				nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision,
-			)
+			var result sql.Result
+			var execErr error
+			if hasStoppedAt {
+				result, execErr = tx.ExecContext(
+					ctx,
+					`UPDATE pool_nodes
+					 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
+					     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+					     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
+					     verified_stopped = 1, keep_alive_enabled=0,
+					     stopped_at = CASE WHEN COALESCE(stopped_at,'')='' THEN ? ELSE stopped_at END,
+					     updated_at = ?
+					 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'
+					 AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
+					 AND updated_at=? AND colab_presence_revision=?`,
+					nowISO, nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision,
+				)
+			} else {
+				result, execErr = tx.ExecContext(
+					ctx,
+					`UPDATE pool_nodes
+					 SET status = 'stopped', lock_holder = NULL, locked_at = NULL,
+					     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+					     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
+					     verified_stopped = 1, keep_alive_enabled=0, updated_at = ?
+					 WHERE id = ? AND account_id = ? AND TRIM(colab_endpoint) = ? AND mode='live' AND source_type='colab'
+					 AND ((status IN ('running','warm','orphan') AND NOT ?) OR (status='stopped' AND verified_stopped=0 AND ?))
+					 AND updated_at=? AND colab_presence_revision=?`,
+					nowISO, ln.id, accountID, ln.ep, ln.pendingStop, ln.pendingStop, ln.updatedAt, ln.revision,
+				)
+			}
 			if execErr != nil {
 				return execErr
 			}

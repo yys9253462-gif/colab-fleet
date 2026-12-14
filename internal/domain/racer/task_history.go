@@ -83,7 +83,15 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 		buf := s.recentEventsByMode[modeKey]
 		res.ClearedEvents = sort.Search(len(buf), func(i int) bool { return buf[i].Seq > lastEvent })
 		s.recentEventsByMode[modeKey] = slices.Delete(buf, 0, res.ClearedEvents)
+		if s.lastClearedSeqByMode == nil {
+			s.lastClearedSeqByMode = make(map[string]int64)
+		}
+		if lastEvent > s.lastClearedSeqByMode[modeKey] {
+			s.lastClearedSeqByMode[modeKey] = lastEvent
+		}
 		s.mu.Unlock()
+		// 经事件总线与可选集群控制回调同步通知其余副本清空同模式回放缓冲。
+		s.publishHistoryCleared(ctx, modeKey)
 	}
 
 	switch {
@@ -119,22 +127,29 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 	return res, nil
 }
 
-// DeleteTask 安全删除单条已结束的抢卡历史任务（运行中/待启动任务返回 ErrTaskConflict）。
+// DeleteTask 安全删除单条已结束的抢卡历史任务（运行中/待启动/排队任务或跨运行模式任务返回 ErrTaskConflict）。
 func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
 	cleanID := strings.TrimSpace(taskID)
 	if cleanID == "" {
 		return ErrTaskNotFound
 	}
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
+	if err != nil {
+		return fmt.Errorf("核对删除任务的运行模式失败：%w", err)
+	}
+	activeMode := string(mode)
 	task, err := s.GetTask(ctx, cleanID)
 	if err != nil {
 		return err
 	}
-	switch task.Status {
-	case "pending", "running", "queued":
+	if !strings.EqualFold(task.Mode, activeMode) {
+		return racerModeConflict()
+	}
+	if isActiveTaskStatus(task.Status) {
 		return fmt.Errorf("%w: 任务仍在运行中，请先停止后再删除", ErrTaskConflict)
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND status NOT IN `+ActiveTaskStatusesSQL, cleanID)
+		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND mode = ? AND status NOT IN `+ActiveTaskStatusesSQL, cleanID, activeMode)
 		if execErr != nil {
 			return execErr
 		}
@@ -152,6 +167,15 @@ func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
 	}
 	s.writeAudit(ctx, actor, "racer.task_deleted", cleanID, "ok", fmt.Sprintf("删除已结束抢卡任务「%s」", task.Name), core.UTCNowISO())
 	return nil
+}
+
+func isActiveTaskStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "pending", "running", "queued":
+		return true
+	default:
+		return false
+	}
 }
 
 // ListTasks 按创建时间倒序查询当前运行模式下的抢卡历史任务。
@@ -184,7 +208,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
 		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4,
-		        CASE WHEN status IN ('pending', 'running') OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
+		        CASE WHEN status IN `+ActiveTaskStatusesSQL+` OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
 		        mode, created_at, finished_at
 		 FROM racer_tasks
 		 WHERE mode = ?
@@ -196,7 +220,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 	}
 	defer rows.Close()
 
-	// 列表视图对历史任务的巨型日志数组执行尾部瘦身（运行中或最新第 1 条保留尾部 60 条，其余历史保留尾部 12 条），
+	// 列表视图对历史任务的巨型日志数组执行尾部瘦身（运行中/排队中或最新第 1 条保留尾部 60 条，其余历史保留尾部 12 条），
 	// 既保留轮次统计与胜出/报错终态供列表和终端回看，又杜绝几十 KB 历史日志拖慢跨国渲染。
 	// 已结束任务直接读取落库时写好的尾部列，不再整列读出全量日志。
 	items := make([]RacerTaskOut, 0)
@@ -206,7 +230,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 			return nil, scanErr
 		}
 		capLogs := listHistoryTaskMaxLogs
-		if len(items) == 0 || t.Status == "pending" || t.Status == "running" {
+		if len(items) == 0 || isActiveTaskStatus(t.Status) {
 			capLogs = listRecentTaskMaxLogs
 		}
 		t.Logs = taskLogTail(t.Logs, capLogs)
@@ -216,7 +240,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		return nil, err
 	}
 	// 最新一条若已结束，读到的是 12 条尾部，补读全量日志后截到 60 条供终端回看。
-	if len(items) > 0 && items[0].Status != "pending" && items[0].Status != "running" && len(items[0].Logs) >= listHistoryTaskMaxLogs {
+	if len(items) > 0 && !isActiveTaskStatus(items[0].Status) && len(items[0].Logs) >= listHistoryTaskMaxLogs {
 		var full string
 		if err := reader.QueryRowContext(ctx, `SELECT logs_json FROM racer_tasks WHERE id = ?`, items[0].ID).Scan(&full); err != nil {
 			return nil, err

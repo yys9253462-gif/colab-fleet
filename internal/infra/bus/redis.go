@@ -31,13 +31,17 @@ type Bus interface {
 	Ping(ctx context.Context) error
 }
 
-// 编译期断言两种实现均满足完整 Bus 接口契约。
+// 编译期断言两种实现均满足完整 Bus 及扩展能力接口契约。
 var (
 	_ Bus = (*MemoryBus)(nil)
 	_ Bus = (*RedisBus)(nil)
 
 	_ RenewingLocker    = (*MemoryBus)(nil)
 	_ RenewingLocker    = (*RedisBus)(nil)
+	_ LeaseLocker       = (*MemoryBus)(nil)
+	_ LeaseLocker       = (*RedisBus)(nil)
+	_ ReadySubscriber   = (*MemoryBus)(nil)
+	_ ReadySubscriber   = (*RedisBus)(nil)
 	_ SharedRateCounter = (*RedisBus)(nil)
 )
 
@@ -60,8 +64,8 @@ end
 return 0
 `)
 
-// incrWindowScript 使用服务端时钟按窗口分桶计数，首行开启命令级复制兼容 Redis 5/6，
-// 以单键哈希隔离相邻窗口防止临界串计数，并依据键的真实剩余生命周期返回退避毫秒数。
+// incrWindowScript 使用服务端时钟按单调窗口分桶计数，首行开启命令级复制兼容 Redis 5/6，
+// 以单键哈希隔离相邻窗口防止临界串计数；仅在窗口号单调前进时重置计数，时钟回拨或主从切换滞后绝不清零已消耗配额。
 var incrWindowScript = redis.NewScript(`
 if redis.replicate_commands then
 	redis.replicate_commands()
@@ -69,26 +73,32 @@ end
 local now = redis.call("TIME")
 local ms = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 local window = tonumber(ARGV[1])
-local bucket = string.format("%.0f", math.floor(ms / window))
+local bucketNum = math.floor(ms / window)
+local bucket = string.format("%.0f", bucketNum)
 local rem = window - (ms % window)
 local curBucket = redis.call("HGET", KEYS[1], "bucket")
+local curBucketNum = tonumber(curBucket)
 local count
-if curBucket ~= bucket then
+local fallbackTTL = rem
+if not curBucketNum or bucketNum > curBucketNum then
 	redis.call("HSET", KEYS[1], "bucket", bucket, "count", 1)
 	redis.call("PEXPIRE", KEYS[1], rem)
 	count = 1
 else
 	count = redis.call("HINCRBY", KEYS[1], "count", 1)
 	if count == 1 then
-		redis.call("HSET", KEYS[1], "bucket", bucket)
+		redis.call("HSET", KEYS[1], "bucket", curBucket)
+	end
+	if bucketNum < curBucketNum then
+		fallbackTTL = window
 	end
 end
 local pttl = redis.call("PTTL", KEYS[1])
 if pttl <= 0 or pttl > window then
-	redis.call("PEXPIRE", KEYS[1], rem)
+	redis.call("PEXPIRE", KEYS[1], fallbackTTL)
 	pttl = redis.call("PTTL", KEYS[1])
 	if pttl <= 0 or pttl > window then
-		pttl = rem
+		pttl = fallbackTTL
 	end
 end
 return {count, pttl}
@@ -161,13 +171,26 @@ func NewRedisBusWithClient(client redis.UniversalClient, prefix string) *RedisBu
 	}
 }
 
-// ParseAndValidateRedisURL 校验 Redis 连接地址协议与格式（拦截控制字符、不支持的协议，并对解析报错严格脱敏）。
+// hasSuspiciousRedisURLFragmentOrAt 检测连接串是否包含 URL 片段标识 #，
+// 或在路径、查询串、片段中残留未转义的 @（典型诱因：数字前缀密码含未转义 #/?// 导致主机构造错位与明文泄露）。
+func hasSuspiciousRedisURLFragmentOrAt(cleaned string, parsed *url.URL) bool {
+	if strings.Contains(cleaned, "#") || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return true
+	}
+	return strings.Contains(parsed.Path, "@") ||
+		strings.Contains(parsed.RawPath, "@") ||
+		strings.Contains(parsed.RawQuery, "@") ||
+		strings.Contains(parsed.Fragment, "@") ||
+		strings.Contains(parsed.RawFragment, "@")
+}
+
+// ParseAndValidateRedisURL 校验 Redis 连接地址协议与格式（拦截控制字符、不支持的协议、未转义 #/?/@ 凭据错位，并对解析报错严格脱敏）。
 func ParseAndValidateRedisURL(rawURL string) (*redis.Options, error) {
 	cleaned := strings.TrimSpace(rawURL)
 	if cleaned == "" {
 		return nil, ErrInvalidRedisURL
 	}
-	if strings.ContainsAny(cleaned, "\r\n\x00 ") {
+	if strings.ContainsAny(cleaned, "\r\n\t\x00 ") {
 		return nil, fmt.Errorf("%w：地址包含非法空白或控制字符", ErrInvalidRedisURL)
 	}
 	parsed, err := url.Parse(cleaned)
@@ -178,7 +201,14 @@ func ParseAndValidateRedisURL(rawURL string) (*redis.Options, error) {
 	if scheme != "redis" && scheme != "rediss" && scheme != "unix" {
 		return nil, fmt.Errorf("%w：不支持的协议类型", ErrInvalidRedisURL)
 	}
-	if scheme != "unix" && strings.TrimSpace(parsed.Hostname()) == "" {
+	if hasSuspiciousRedisURLFragmentOrAt(cleaned, parsed) {
+		return nil, fmt.Errorf("%w：连接串包含未转义的特殊字符（若密码含 @、#、?、/ 等字符，请先执行网址百分号编码）", ErrInvalidRedisURL)
+	}
+	if scheme == "unix" {
+		if parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
+			return nil, fmt.Errorf("%w：连接串套接字路径格式无效", ErrInvalidRedisURL)
+		}
+	} else if strings.TrimSpace(parsed.Hostname()) == "" {
 		return nil, fmt.Errorf("%w：缺少有效主机地址", ErrInvalidRedisURL)
 	}
 	opts, err := redis.ParseURL(cleaned)
@@ -225,24 +255,51 @@ func sanitizeRedisURLParseError(err error) string {
 }
 
 // MaskRedisURL 对 Redis 连接串中的账号密码执行强脱敏，供日志与异常文本安全输出。
+// 同步拦截未转义 #、Path/RawQuery/Fragment 含 @ 以及缺失有效主机名的畸形串，杜绝数字前缀密码明文外泄。
 func MaskRedisURL(rawURL string) string {
-	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err == nil && parsed.Scheme == "unix" && strings.HasPrefix(parsed.Path, "/") {
-		return "unix://" + parsed.Path
-	}
-	if err != nil || parsed.Host == "" {
+	cleaned := strings.TrimSpace(rawURL)
+	if cleaned == "" || strings.ContainsAny(cleaned, "\r\n\t\x00 ") {
 		return "<invalid-redis-url>"
 	}
-	if parsed.User == nil && strings.Contains(parsed.Path, "@") {
+	parsed, err := url.Parse(cleaned)
+	if err != nil {
+		return "<invalid-redis-url>"
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "redis" && scheme != "rediss" && scheme != "unix" {
+		return "<invalid-redis-url>"
+	}
+	if hasSuspiciousRedisURLFragmentOrAt(cleaned, parsed) {
+		return "<invalid-redis-url>"
+	}
+	if scheme == "unix" {
+		if parsed.Host != "" || !strings.HasPrefix(parsed.Path, "/") {
+			return "<invalid-redis-url>"
+		}
+		if parsed.User != nil {
+			return "unix://***:***@" + parsed.Path
+		}
+		return "unix://" + parsed.Path
+	}
+	if parsed.Host == "" || strings.TrimSpace(parsed.Hostname()) == "" {
 		return "<invalid-redis-url>"
 	}
 	if parsed.User != nil {
-		return fmt.Sprintf("%s://***:***@%s%s", parsed.Scheme, parsed.Host, parsed.Path)
+		return fmt.Sprintf("%s://***:***@%s%s", scheme, parsed.Host, parsed.Path)
 	}
-	return fmt.Sprintf("%s://%s%s", parsed.Scheme, parsed.Host, parsed.Path)
+	return fmt.Sprintf("%s://%s%s", scheme, parsed.Host, parsed.Path)
 }
 
 func (b *RedisBus) isClosed() bool {
+	if b == nil {
+		return true
+	}
+	if b.closeCh == nil {
+		b.lifecycleMu.RLock()
+		closed := b.closed
+		b.lifecycleMu.RUnlock()
+		return closed
+	}
 	select {
 	case <-b.closeCh:
 		return true
@@ -262,7 +319,7 @@ func (b *RedisBus) lockKey(key string) string {
 // Ping 实时探测 Redis 分布式总线连接健康状态，供 /api/ready 生产就绪探针验活。
 func (b *RedisBus) Ping(ctx context.Context) error {
 	if b == nil || b.client == nil || b.isClosed() {
-		return errors.New("Redis 分布式总线未初始化或已关闭")
+		return fmt.Errorf("Redis 分布式总线未初始化或%w", ErrBusClosed)
 	}
 	pingCtx := ctx
 	if pingCtx == nil {
@@ -279,14 +336,17 @@ func (b *RedisBus) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Publish 通过 Redis Pub/Sub 向指定主题跨实例广播实时事件。
+// Publish 通过 Redis Pub/Sub 向指定主题跨实例广播实时事件；总线关闭后返回包含 ErrBusClosed 的明确错误。
 func (b *RedisBus) Publish(ctx context.Context, topic string, payload []byte) error {
 	cleanTopic := strings.TrimSpace(topic)
 	if cleanTopic == "" {
 		return errors.New("广播事件的主题名称不能为空")
 	}
-	if b.isClosed() {
-		return nil
+	if b == nil || b.client == nil || b.isClosed() {
+		return fmt.Errorf("事件发布失败：%w", ErrBusClosed)
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if err := b.client.Publish(ctx, b.eventChannel(cleanTopic), payload).Err(); err != nil {
 		return fmt.Errorf("通过 Redis 发布事件至主题 %s 失败: %w", cleanTopic, err)
@@ -295,40 +355,104 @@ func (b *RedisBus) Publish(ctx context.Context, topic string, payload []byte) er
 }
 
 // Subscribe 订阅指定主题，返回带缓冲的只读事件通道与幂等取消函数；底层连接中断时自动指数退避重连。
-// 通过 lifecycleMu 读锁严格与 Close 互斥，杜绝停机瞬间并发订阅触发 WaitGroup 复用 panic。
+// 派生上下文同时联动调用方 ctx 与总线 closeCh，确保 Close() 在毫秒级打断任何握手或接收阻塞。
 func (b *RedisBus) Subscribe(ctx context.Context, topic string) (<-chan Event, func()) {
+	ch, cancel, _ := b.subscribeInternal(ctx, topic, false)
+	return ch, cancel
+}
+
+// SubscribeReady 订阅指定主题，并同步等待首次 Redis SUBSCRIBE 握手确认及本地消费通道启动完毕后再返回。
+// 适用于抢卡实时事件流等需要零漏消息窗口的场景；若首轮握手期间遇总线关闭、上下文取消或建连失败则立即返回错误。
+func (b *RedisBus) SubscribeReady(ctx context.Context, topic string) (<-chan Event, func(), error) {
+	return b.subscribeInternal(ctx, topic, true)
+}
+
+func (b *RedisBus) subscribeInternal(ctx context.Context, topic string, waitReady bool) (<-chan Event, func(), error) {
 	ch := make(chan Event, defaultRedisChannelBufSize)
 	cleanTopic := strings.TrimSpace(topic)
 	if cleanTopic == "" {
 		close(ch)
-		return ch, func() {}
+		return ch, func() {}, errors.New("订阅事件的主题名称不能为空")
+	}
+	if b == nil {
+		close(ch)
+		return ch, func() {}, fmt.Errorf("Redis 分布式总线未初始化或%w", ErrBusClosed)
+	}
+	if waitReady && ctx != nil && ctx.Err() != nil {
+		close(ch)
+		return ch, func() {}, ctx.Err()
 	}
 
 	b.lifecycleMu.RLock()
 	if b.closed || b.isClosed() {
 		b.lifecycleMu.RUnlock()
 		close(ch)
-		return ch, func() {}
+		return ch, func() {}, fmt.Errorf("订阅失败：%w", ErrBusClosed)
 	}
+	if waitReady && b.client == nil {
+		b.lifecycleMu.RUnlock()
+		close(ch)
+		return ch, func() {}, errors.New("Redis 客户端未初始化，无法建立订阅")
+	}
+	closeCh := b.closeCh
 	b.wg.Add(1)
 	b.lifecycleMu.RUnlock()
 
-	subCtx, subCancel := context.WithCancel(ctx)
+	subCtx, subCancel, cleanupBusCtx := deriveBusContext(ctx, closeCh)
 	var cancelOnce sync.Once
 	cancel := func() {
 		cancelOnce.Do(subCancel)
 	}
 
+	var firstResult chan error
+	if waitReady {
+		firstResult = make(chan error, 1)
+	}
+
 	go func() {
-		defer cancel()
-		b.runSubscribeLoop(subCtx, cleanTopic, ch)
+		defer func() {
+			cancel()
+			cleanupBusCtx()
+			close(ch)
+			b.wg.Done()
+		}()
+		b.runSubscribeLoop(subCtx, cleanTopic, ch, firstResult)
 	}()
-	return ch, cancel
+
+	if !waitReady {
+		return ch, cancel, nil
+	}
+
+	select {
+	case err := <-firstResult:
+		if err != nil {
+			cancel()
+			return ch, func() {}, err
+		}
+		return ch, cancel, nil
+	case <-subCtx.Done():
+		cancel()
+		if b.isClosed() {
+			return ch, func() {}, fmt.Errorf("订阅失败：%w", ErrBusClosed)
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return ch, func() {}, ctx.Err()
+		}
+		return ch, func() {}, subCtx.Err()
+	}
 }
 
-func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan Event) {
-	defer b.wg.Done()
-	defer close(out)
+func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan Event, firstResult chan<- error) {
+	reportFirst := func(err error) {
+		if firstResult == nil {
+			return
+		}
+		select {
+		case firstResult <- err:
+		default:
+		}
+		firstResult = nil
+	}
 
 	channelName := b.eventChannel(topic)
 	backoff := b.reconnectBase
@@ -342,12 +466,41 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 
 	for {
 		if ctx.Err() != nil || b.isClosed() {
+			if b.isClosed() {
+				reportFirst(fmt.Errorf("订阅失败：%w", ErrBusClosed))
+			} else {
+				reportFirst(ctx.Err())
+			}
 			return
 		}
-		pubsub := b.client.Subscribe(ctx, channelName)
-		_, subErr := pubsub.ReceiveTimeout(ctx, 3*time.Second)
-		if subErr != nil {
+		if b.client == nil {
+			reportFirst(errors.New("Redis 客户端未初始化"))
+			return
+		}
+
+		// 先获取零网络开销的 PubSub 句柄并绑定 ctx 取消即关闭底层连接，
+		// 确保 Bus.Close() 或取消订阅可在毫秒级打断 Subscribe 握手与 ReceiveTimeout 阻塞读。
+		pubsub := b.client.Subscribe(ctx)
+		stopClose := context.AfterFunc(ctx, func() {
 			_ = pubsub.Close()
+		})
+		subErr := pubsub.Subscribe(ctx, channelName)
+		if subErr == nil {
+			_, subErr = pubsub.ReceiveTimeout(ctx, 3*time.Second)
+		}
+		if subErr != nil {
+			stopClose()
+			_ = pubsub.Close()
+			if firstResult != nil {
+				if b.isClosed() {
+					reportFirst(fmt.Errorf("订阅失败：%w", ErrBusClosed))
+				} else if ctx.Err() != nil {
+					reportFirst(ctx.Err())
+				} else {
+					reportFirst(fmt.Errorf("建立 Redis 主题 %s 订阅握手失败: %w", topic, subErr))
+				}
+				return
+			}
 			if !b.waitReconnect(ctx, backoff) {
 				return
 			}
@@ -355,20 +508,23 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 			continue
 		}
 
-		// 订阅握手成功后重置退避计时。
+		// 订阅握手成功后重置退避计时，先启动消息消费通道再发出就绪信号，确保零漏消息窗口。
 		backoff = b.reconnectBase
 		if backoff <= 0 {
 			backoff = defaultRedisReconnectBase
 		}
-
 		msgCh := pubsub.Channel(redis.WithChannelSize(64))
+		reportFirst(nil)
+
 		disconnected := false
 		for !disconnected {
 			select {
 			case <-ctx.Done():
+				stopClose()
 				_ = pubsub.Close()
 				return
 			case <-b.closeCh:
+				stopClose()
 				_ = pubsub.Close()
 				return
 			case msg, ok := <-msgCh:
@@ -386,6 +542,7 @@ func (b *RedisBus) runSubscribeLoop(ctx context.Context, topic string, out chan 
 				})
 			}
 		}
+		stopClose()
 		_ = pubsub.Close()
 		if !b.waitReconnect(ctx, backoff) {
 			return
@@ -432,8 +589,14 @@ func (b *RedisBus) TryLock(ctx context.Context, key string, ttl time.Duration) (
 	if ttl < time.Millisecond {
 		return func() {}, false, errors.New("分布式互斥锁租期不能小于 1 毫秒")
 	}
-	if b.isClosed() {
-		return func() {}, false, errors.New("分布式总线已关闭，无法获取互斥锁")
+	if b == nil || b.client == nil || b.isClosed() {
+		return func() {}, false, fmt.Errorf("无法获取分布式互斥锁：%w", ErrBusClosed)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return func() {}, false, err
 	}
 
 	token, err := generateLockToken()
@@ -452,6 +615,9 @@ func (b *RedisBus) TryLock(ctx context.Context, key string, ttl time.Duration) (
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
+			if b.isClosed() || b.client == nil {
+				return
+			}
 			unlockCtx, cancel := context.WithTimeout(context.Background(), defaultRedisUnlockTimeout)
 			defer cancel()
 			_, _ = b.releaseLockByToken(unlockCtx, fullKey, token)
@@ -460,56 +626,104 @@ func (b *RedisBus) TryLock(ctx context.Context, key string, ttl time.Duration) (
 	return release, true, nil
 }
 
-// TryLockRenewing 获取跨实例分布式锁并在持有期间按 ttl/3 周期以令牌校验续期。
-func (b *RedisBus) TryLockRenewing(ctx context.Context, key string, ttl, maxHold time.Duration) (func(), bool, error) {
+// TryLockLease 获取跨实例分布式锁并返回支持失锁通知的自动续租租约句柄。
+// 续租协程纳入 RedisBus.wg 统一管理，响应 ctx.Done() 与总线 Close()；
+// 遇锁易主、客户端关闭、超过 maxHold 或持续断连耗尽租期时立即关闭 Lost() 并退出续租协程。
+func (b *RedisBus) TryLockLease(ctx context.Context, key string, ttl, maxHold time.Duration) (LockLease, bool, error) {
 	cleanKey := strings.TrimSpace(key)
 	if cleanKey == "" {
-		return func() {}, false, errors.New("分布式互斥锁键名不能为空")
+		return nil, false, errors.New("分布式互斥锁键名不能为空")
 	}
 	if ttl < time.Millisecond {
-		return func() {}, false, errors.New("分布式互斥锁租期不能小于 1 毫秒")
+		return nil, false, errors.New("分布式互斥锁租期不能小于 1 毫秒")
 	}
-	if b.isClosed() {
-		return func() {}, false, errors.New("分布式总线已关闭，无法获取互斥锁")
+	if b == nil || b.client == nil || b.isClosed() {
+		return nil, false, fmt.Errorf("无法获取分布式互斥锁：%w", ErrBusClosed)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
 	token, err := generateLockToken()
 	if err != nil {
-		return func() {}, false, fmt.Errorf("生成分布式锁随机令牌失败: %w", err)
+		return nil, false, fmt.Errorf("生成分布式锁随机令牌失败: %w", err)
 	}
 	fullKey := b.lockKey(cleanKey)
+	acquiredAt := time.Now()
 	acquired, err := b.client.SetNX(ctx, fullKey, token, ttl).Result()
 	if err != nil {
-		return func() {}, false, fmt.Errorf("申请 Redis 分布式互斥锁失败: %w", err)
+		return nil, false, fmt.Errorf("申请 Redis 分布式互斥锁失败: %w", err)
 	}
 	if !acquired {
-		return func() {}, false, nil
+		return nil, false, nil
 	}
-	stop := startRenewal(ttl, maxHold, func() bool {
-		if b.isClosed() {
-			return false
-		}
-		rctx, cancel := context.WithTimeout(context.Background(), defaultRedisUnlockTimeout)
-		defer cancel()
-		res, rErr := extendLockScript.Run(rctx, b.client, []string{fullKey}, token, ttl.Milliseconds()).Int64()
-		// 网络抖动时继续尝试下一次续期；明确返回 0 表示锁已易主。
-		return rErr != nil || res > 0
+
+	b.lifecycleMu.RLock()
+	if b.closed || b.isClosed() {
+		b.lifecycleMu.RUnlock()
+		unlockCtx, cancel := context.WithTimeout(context.Background(), defaultRedisUnlockTimeout)
+		_, _ = b.releaseLockByToken(unlockCtx, fullKey, token)
+		cancel()
+		return nil, false, fmt.Errorf("无法获取分布式互斥锁：%w", ErrBusClosed)
+	}
+	closeCh := b.closeCh
+	b.wg.Add(1)
+	b.lifecycleMu.RUnlock()
+
+	lease, stop := startRenewal(renewalConfig{
+		ctx:           ctx,
+		busCloseCh:    closeCh,
+		ttl:           ttl,
+		maxHold:       maxHold,
+		leaseDeadline: acquiredAt.Add(ttl),
+		onDone:        b.wg.Done,
+		extend: func(callCtx context.Context) renewOutcome {
+			if b.isClosed() || b.client == nil {
+				return renewLost
+			}
+			res, rErr := extendLockScript.Run(callCtx, b.client, []string{fullKey}, token, ttl.Milliseconds()).Int64()
+			if rErr == nil {
+				if res > 0 {
+					return renewOK
+				}
+				// 脚本明确返回 0 表示锁已过期或已易主。
+				return renewLost
+			}
+			if errors.Is(rErr, redis.ErrClosed) || b.isClosed() || strings.Contains(rErr.Error(), "WRONGTYPE") {
+				return renewLost
+			}
+			// 暂态网络抖动允许在当前租期剩余窗口内继续重试；若耗尽租期则由外层 expiryTimer 强制撤权失锁。
+			return renewRetryable
+		},
 	})
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			stop()
-			unlockCtx, cancel := context.WithTimeout(context.Background(), defaultRedisUnlockTimeout)
-			defer cancel()
-			_, _ = b.releaseLockByToken(unlockCtx, fullKey, token)
-		})
+	lease.releaseFn = func() {
+		stop()
+		if b.isClosed() || b.client == nil {
+			return
+		}
+		unlockCtx, cancel := context.WithTimeout(context.Background(), defaultRedisUnlockTimeout)
+		defer cancel()
+		_, _ = b.releaseLockByToken(unlockCtx, fullKey, token)
 	}
-	return release, true, nil
+	return lease, true, nil
+}
+
+// TryLockRenewing 获取跨实例分布式锁并在持有期间按 ttl/3 周期以令牌校验续期（保留既有签名，底层复用 TryLockLease）。
+func (b *RedisBus) TryLockRenewing(ctx context.Context, key string, ttl, maxHold time.Duration) (func(), bool, error) {
+	lease, ok, err := b.TryLockLease(ctx, key, ttl, maxHold)
+	if err != nil || !ok || lease == nil {
+		return func() {}, ok, err
+	}
+	return lease.Release, true, nil
 }
 
 // IncrWindow 实现跨实例共享的固定窗口计数，返回当前窗口计数与键的真实剩余生命周期。
 func (b *RedisBus) IncrWindow(ctx context.Context, key string, window time.Duration) (int64, time.Duration, error) {
 	if b == nil || b.client == nil || b.isClosed() {
-		return 0, 0, errors.New("分布式总线已关闭")
+		return 0, 0, fmt.Errorf("无法执行限速计数：%w", ErrBusClosed)
 	}
 	cleanKey := strings.TrimSpace(key)
 	if cleanKey == "" {
@@ -546,20 +760,25 @@ func (b *RedisBus) releaseLockByToken(ctx context.Context, fullKey, token string
 	return res > 0, nil
 }
 
-// Close 优雅终止全部活跃订阅协程并释放由自身创建的 Redis 连接池。
-// 先持 lifecycleMu 写锁置位 closed 并关闭 closeCh，再解锁等待 WaitGroup 归零，确保与 Subscribe 绝对互斥零竞态。
+// Close 优雅终止全部活跃订阅与续租协程并释放由自身创建的 Redis 连接池。
+// 先持 lifecycleMu 写锁置位 closed 并关闭 closeCh，再关闭自有连接池以打断在飞请求，最后等待 WaitGroup 归零。
 func (b *RedisBus) Close() error {
+	if b == nil {
+		return nil
+	}
 	var closeErr error
 	b.closeOnce.Do(func() {
 		b.lifecycleMu.Lock()
 		b.closed = true
-		close(b.closeCh)
+		if b.closeCh != nil {
+			close(b.closeCh)
+		}
 		b.lifecycleMu.Unlock()
 
-		b.wg.Wait()
 		if b.ownsClient && b.client != nil {
 			closeErr = b.client.Close()
 		}
+		b.wg.Wait()
 	})
 	return closeErr
 }

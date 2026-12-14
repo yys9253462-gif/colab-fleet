@@ -17,6 +17,8 @@ const (
 	MinVideoTimeoutSeconds = 600
 	// MaxAudioVoiceChars 语音与音乐合成音色/曲风描述最大允许字符数。
 	MaxAudioVoiceChars = 512
+	// MaxRequestModelBytes 全部 /v1/* 请求中 model 字段最大允许字节数，防超大模型名灌爆审计队列与数据库。
+	MaxRequestModelBytes = 256
 	// DefaultRoutingStrategy 默认智能路由策略。
 	DefaultRoutingStrategy = "lowest_latency"
 	// PlaygroundArtifactTrimBytes 试验场列表默认裁剪内联 data: URI 的字节阈值（4096 字节）。
@@ -39,6 +41,7 @@ var validKeyScopes = map[string]bool{
 var (
 	ErrKeyNotFound             = errors.New("网关密钥不存在")
 	ErrKeyUnauthorized         = errors.New("网关接口密钥无效或已禁用")
+	ErrKeyVerifyUnavailable    = errors.New("网关鉴权存储暂不可用，请稍后重试")
 	ErrKeyExpired              = errors.New("当前网关接口密钥已过期，请续期或轮换密钥")
 	ErrKeyScopeDenied          = errors.New("当前网关密钥缺少访问该协议所需的作用域权限")
 	ErrModelNotAllowed         = errors.New("当前网关密钥未授权访问该模型")
