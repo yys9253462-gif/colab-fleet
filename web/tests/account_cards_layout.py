@@ -58,6 +58,7 @@ class AccountCardsTest(unittest.TestCase):
 
     def check(self, page, origin, width):
         data = sample_accounts()
+        data["items"][3]["note"] = "合成备注4"
         errors, writes = [], []
         page.set_default_timeout(5500)
         page.on("pageerror", lambda e: errors.append(type(e).__name__))
@@ -98,11 +99,22 @@ class AccountCardsTest(unittest.TestCase):
         expect(more).to_be_focused()
         page.get_by_label("账号列表排序方式").select_option("balance_desc")
         expect(cards.first).to_contain_text("2,055.4 计算单元")
-        page.get_by_label("搜索算力账号").fill("demo4")
+        # 隐私开启时只允许按卡片可见文本搜索，不能通过隐藏的邮箱、别名或备注推断身份。
+        search = page.get_by_label("搜索算力账号")
+        for hidden in ("demo4", "demo4@example.test", "A4", "合成备注4"):
+            search.fill(hidden)
+            expect(cards).to_have_count(0)
+        search.fill("de***4@example.test")
+        expect(cards).to_have_count(1)
+        expect(cards.first).to_contain_text("419.4 计算单元")
+        expect(cards.first).not_to_contain_text("demo4@example.test")
+        page.get_by_role("button", name="关闭隐私打码", exact=True).click()
+        search.fill("demo4")
         expect(cards).to_have_count(1)
         expect(cards.first).to_contain_text("419.4 计算单元")
         cards.first.get_by_role("button", name="更多操作", exact=True).click()
         expect(cards.first.get_by_role("button", name="重新授权", exact=True)).to_have_count(0)
+        expect(cards.first.get_by_role("button", name="重新命令行授权", exact=True)).to_be_visible()
         page.get_by_role("heading").first.click()
         expect(cards.first.get_by_role("button", name="更多操作", exact=True)).to_have_attribute("aria-expanded", "false")
         page.get_by_role("button", name="重置", exact=True).click()
