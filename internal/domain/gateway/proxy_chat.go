@@ -138,7 +138,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeOpenAIError(w, http.StatusBadRequest, baseErrMsg, "invalid_request_error", baseErrCode)
 		return
 	}
-	normPayload, _, prepErrCode, prepErrMsg := prepareChatRequestPayload(payload)
+	normPayload, policy, prepErrCode, prepErrMsg := prepareChatRequestPayload(payload)
 	if prepErrMsg != "" {
 		writeOpenAIError(w, http.StatusBadRequest, prepErrMsg, "invalid_request_error", prepErrCode)
 		return
@@ -179,7 +179,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		target := targets[i]
 		lastNodeID = target.NodeID
 		if isStream {
-			sentHeader, sErr := s.forwardChatStream(w, r, key, target, strategy, normPayload, streamHeaderTimeout, streamIdleTimeout, started)
+			sentHeader, sErr := s.forwardChatStreamWithPolicy(w, r, key, target, strategy, normPayload, policy, streamHeaderTimeout, streamIdleTimeout, started)
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return
@@ -194,7 +194,7 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 		} else {
-			sErr := s.forwardChatUnary(w, r, key, target, strategy, normPayload, timeout, started)
+			sErr := s.forwardChatUnaryWithPolicy(w, r, key, target, strategy, normPayload, policy, timeout, started)
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return
@@ -271,6 +271,20 @@ func (s *Service) forwardChatUnary(
 	timeout time.Duration,
 	started time.Time,
 ) error {
+	return s.forwardChatUnaryWithPolicy(w, r, key, target, strategy, origPayload, extractChatToolPolicy(origPayload), timeout, started)
+}
+
+func (s *Service) forwardChatUnaryWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy string,
+	origPayload map[string]any,
+	policy chatToolPolicy,
+	timeout time.Duration,
+	started time.Time,
+) error {
 	upCtx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
@@ -296,8 +310,8 @@ func (s *Service) forwardChatUnary(
 	if err != nil {
 		return err
 	}
-	// 当请求携带工具且上游未解析而将 <tool_call> 泄露在正文或思考尾部时，按工具白名单兜底结构化提取。
-	extractFallbackToolCallsFromCompletion(respObj, extractChatToolPolicy(origPayload))
+	// 执行策略级响应规范化：<tool_call> 兜底提取、白名单过滤、零参清理、字符串化字段解包与旧版回写。
+	applyPolicyToChatCompletion(respObj, policy)
 
 	promptTok, compTok := unaryChatUsage(origPayload, respObj)
 	modelName, _ := origPayload["model"].(string)
@@ -327,6 +341,21 @@ func (s *Service) forwardChatStream(
 	target RouteTarget,
 	strategy string,
 	origPayload map[string]any,
+	headerTimeout time.Duration,
+	idleTimeout time.Duration,
+	started time.Time,
+) (bool, error) {
+	return s.forwardChatStreamWithPolicy(w, r, key, target, strategy, origPayload, extractChatToolPolicy(origPayload), headerTimeout, idleTimeout, started)
+}
+
+func (s *Service) forwardChatStreamWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy string,
+	origPayload map[string]any,
+	policy chatToolPolicy,
 	headerTimeout time.Duration,
 	idleTimeout time.Duration,
 	started time.Time,
@@ -368,7 +397,7 @@ func (s *Service) forwardChatStream(
 	streamErrCode := ""
 	sawChoices, sawDone := false, false
 	skipNextBlank := false
-	toolNorm := newOpenAIStreamToolNormalizer(extractChatToolPolicy(origPayload))
+	toolNorm := newOpenAIStreamToolNormalizer(policy)
 	var timings nativeTimings
 
 	writeExtraChunk := func(extra map[string]any) error {

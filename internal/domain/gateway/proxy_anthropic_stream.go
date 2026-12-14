@@ -18,9 +18,12 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
-const maxAnthropicQueuedToolArgBytes = 8 << 20
+const (
+	maxAnthropicQueuedToolArgBytes = 8 << 20
+	maxZeroParamToolBufferBytes    = 16 << 10
+)
 
-// anthropicStreamToolSlot 追踪流式阶段单个工具调用槽位的完整生命周期，支撑延迟开块、单活块串行闭合与无参补齐。
+// anthropicStreamToolSlot 追踪流式阶段单个工具调用槽位的完整生命周期，支撑延迟开块、单活块串行闭合、白名单拦截与无参清洗。
 type anthropicStreamToolSlot struct {
 	slotKey    int
 	rawOAIIdx  int
@@ -30,6 +33,7 @@ type anthropicStreamToolSlot struct {
 	name       string
 	started    bool
 	closed     bool
+	dropped    bool
 	blkIdx     int
 	emittedArg bool
 	pendingArg strings.Builder
@@ -67,8 +71,24 @@ func extractAnthropicStreamArgChunk(raw any) string {
 	return string(b)
 }
 
-// forwardAnthropicStream 真流式读取上游 OpenAI SSE 并实时边收边转译刷出 Anthropic 事件流。
-// 仅建连与响应头受 headerTimeout 约束，流式读阶段改由逐帧空闲超时 watchdog 护航，避免长思考被总超时误杀。
+func cleanZeroParamStreamArgs(toolName, rawArgs string, schema map[string]any) string {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" || hasDSMLTagText(trimmed) {
+		return "{}"
+	}
+	parsed := normalizeAnthropicToolInputObject(trimmed)
+	cleaned := sanitizeZeroParamToolInput(toolName, parsed, schema)
+	if len(cleaned) == 0 {
+		return "{}"
+	}
+	b, err := json.Marshal(cleaned)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return "{}"
+	}
+	return string(b)
+}
+
+// forwardAnthropicStream 保留既有 10 参数签名供历史调用方与单测复用，内部委派至带工具元数据的流式转译实现。
 func (s *Service) forwardAnthropicStream(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -76,6 +96,23 @@ func (s *Service) forwardAnthropicStream(
 	target RouteTarget,
 	strategy, modelName string,
 	oaiPayload map[string]any,
+	headerTimeout time.Duration,
+	idleTimeout time.Duration,
+	started time.Time,
+) (bool, error) {
+	return s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, oaiPayload, anthropicTranslationResult{}, headerTimeout, idleTimeout, started)
+}
+
+// forwardAnthropicStreamWithMeta 真流式读取上游 OpenAI SSE 并实时边收边转译刷出 Anthropic 事件流。
+// 仅建连与响应头受 headerTimeout 约束，流式读阶段改由逐帧空闲超时 watchdog 护航，避免长思考被总超时误杀。
+func (s *Service) forwardAnthropicStreamWithMeta(
+	w http.ResponseWriter,
+	r *http.Request,
+	key GatewayKey,
+	target RouteTarget,
+	strategy, modelName string,
+	oaiPayload map[string]any,
+	meta anthropicTranslationResult,
 	headerTimeout time.Duration,
 	idleTimeout time.Duration,
 	started time.Time,
@@ -161,9 +198,55 @@ func (s *Service) forwardAnthropicStream(
 	nextSlotKey := 0
 	queuedToolArgBytes := 0
 	emittedToolUse := false
+	completedToolUseCount := 0
+
+	isToolNameAllowed := func(name string) bool {
+		if meta.forbidAllTools {
+			return false
+		}
+		if len(meta.allowedToolNames) == 0 {
+			return true
+		}
+		_, allowed := meta.allowedToolNames[name]
+		return allowed
+	}
+
+	isZeroParamTool := func(name string) bool {
+		if len(meta.zeroParamTools) == 0 {
+			return false
+		}
+		_, ok := meta.zeroParamTools[name]
+		return ok
+	}
+
+	discardToolSlot := func(slot *anthropicStreamToolSlot) {
+		if slot == nil || slot.closed {
+			return
+		}
+		slot.closed = true
+		slot.dropped = true
+		if slot.pendingArg.Len() > 0 {
+			queuedToolArgBytes = max(0, queuedToolArgBytes-slot.pendingArg.Len())
+			slot.pendingArg.Reset()
+		}
+		if slot.rawID != "" {
+			closedToolIDs[slot.rawID] = struct{}{}
+		}
+		if activeToolSlot == slot {
+			activeToolSlot = nil
+		}
+	}
 
 	closeSingleBlock := func() {
 		if openKind != "" && openSingleIdx >= 0 {
+			if openKind == "thinking" {
+				// 闭合思考块前补发一帧 signature_delta，对齐官方 Anthropic 思考块事件契约。
+				emit("content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": openSingleIdx,
+					"delta": map[string]any{"type": "signature_delta", "signature": ""},
+				})
+			}
 			emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": openSingleIdx})
 			openKind = ""
 			openSingleIdx = -1
@@ -185,6 +268,10 @@ func (s *Service) forwardAnthropicStream(
 
 	startToolSlot := func(slot *anthropicStreamToolSlot) {
 		if slot.started || slot.closed || slot.name == "" {
+			return
+		}
+		if !isToolNameAllowed(slot.name) {
+			discardToolSlot(slot)
 			return
 		}
 		closeSingleBlock()
@@ -213,25 +300,58 @@ func (s *Service) forwardAnthropicStream(
 		}
 	}
 
-	finishToolSlot := func(slot *anthropicStreamToolSlot) {
+	finishToolSlot := func(slot *anthropicStreamToolSlot, truncatedByLength bool) {
 		if slot == nil || slot.closed {
 			return
 		}
+		if slot.name == "" || !isToolNameAllowed(slot.name) {
+			discardToolSlot(slot)
+			return
+		}
+		slotComplete := slot.progress.complete()
+		// 若因 length 截断结束：未开块且参数为空/未闭合的残缺工具直接丢弃，严禁伪造 "{}" 或误判为完整 tool_use。
+		if truncatedByLength && !slot.started && !slotComplete {
+			discardToolSlot(slot)
+			return
+		}
 		if !slot.started {
-			if slot.name == "" {
-				slot.closed = true
-				if slot.pendingArg.Len() > 0 {
-					queuedToolArgBytes = max(0, queuedToolArgBytes-slot.pendingArg.Len())
+			if isZeroParamTool(slot.name) {
+				rawArgs := slot.pendingArg.String()
+				if len(rawArgs) > 0 {
+					queuedToolArgBytes = max(0, queuedToolArgBytes-len(rawArgs))
 					slot.pendingArg.Reset()
 				}
-				return
+				var schema map[string]any
+				if meta.toolSchemas != nil {
+					schema = meta.toolSchemas[slot.name]
+				}
+				cleanJSON := cleanZeroParamStreamArgs(slot.name, rawArgs, schema)
+				startToolSlot(slot)
+				if !slot.started {
+					return
+				}
+				emitToolArgDelta(slot, cleanJSON)
+			} else {
+				startToolSlot(slot)
+				if !slot.started {
+					return
+				}
 			}
-			startToolSlot(slot)
 		}
-		if !slot.emittedArg {
-			// 无参工具补发合法空 JSON 对象分片，防止客户端拼接空串解析报错。
-			emitToolArgDelta(slot, "{}")
+
+		if truncatedByLength {
+			// 已开块但遇 length 截断时绝不补发 "{}"，仅当已发出完整闭合 JSON 对象才计为可执行工具调用。
+			if slot.emittedArg && slotComplete {
+				completedToolUseCount++
+			}
+		} else {
+			if !slot.emittedArg {
+				// 无参工具在正常结束时补发合法空 JSON 对象分片，防止客户端拼接空串解析报错。
+				emitToolArgDelta(slot, "{}")
+			}
+			completedToolUseCount++
 		}
+
 		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": slot.blkIdx})
 		slot.closed = true
 		if slot.rawID != "" {
@@ -269,13 +389,13 @@ func (s *Service) forwardAnthropicStream(
 		return seen
 	}
 
-	closeToolBlocks := func() {
+	closeToolBlocksWithLength := func(truncatedByLength bool) {
 		if activeToolSlot != nil {
-			finishToolSlot(activeToolSlot)
+			finishToolSlot(activeToolSlot, truncatedByLength)
 		}
 		for _, sl := range toolSlots {
 			if !sl.closed {
-				finishToolSlot(sl)
+				finishToolSlot(sl, truncatedByLength)
 			}
 		}
 		toolSlots = toolSlots[:0]
@@ -286,9 +406,17 @@ func (s *Service) forwardAnthropicStream(
 		queuedToolArgBytes = 0
 	}
 
-	closeOpenBlock := func() {
+	closeToolBlocks := func() {
+		closeToolBlocksWithLength(false)
+	}
+
+	closeOpenBlockWithLength := func(truncatedByLength bool) {
 		closeSingleBlock()
-		closeToolBlocks()
+		closeToolBlocksWithLength(truncatedByLength)
+	}
+
+	closeOpenBlock := func() {
+		closeOpenBlockWithLength(false)
 	}
 
 	emitText := func(kind, value string) {
@@ -360,23 +488,38 @@ func (s *Service) forwardAnthropicStream(
 		rawIdx, hasIdx := extractAnthropicStreamToolIndex(tcm)
 		var slot *anthropicStreamToolSlot
 		if tcID != "" {
-			if existing := rawIDToSlot[tcID]; existing != nil && !existing.closed {
-				slot = existing
-			}
-		}
-		if slot == nil && hasIdx {
-			if existing := oaiIdxToSlot[rawIdx]; existing != nil && !existing.closed {
-				// 识别常见开源后端「新工具复用 index: 0 但换新 id（或无 id 换新 name 且旧参数已闭合）」，自动拆新槽位。
-				reusedByNewID := tcID != "" && existing.rawID != "" && existing.rawID != tcID
-				reusedByNewName := tcID == "" && trimmedName != "" && existing.name != "" && trimmedName != existing.name && existing.progress.complete()
-				if !reusedByNewID && !reusedByNewName {
+			if existing := rawIDToSlot[tcID]; existing != nil {
+				if existing.dropped {
+					return true
+				}
+				if !existing.closed {
 					slot = existing
 				}
 			}
 		}
+		if slot == nil && hasIdx {
+			if existing := oaiIdxToSlot[rawIdx]; existing != nil {
+				// 识别常见开源后端「新工具复用 index: 0 但换新 id（或无 id 换新 name 且旧参数已闭合）」，自动拆新槽位。
+				reusedByNewID := tcID != "" && existing.rawID != "" && existing.rawID != tcID
+				reusedByNewName := tcID == "" && trimmedName != "" && existing.name != "" && trimmedName != existing.name && (existing.progress.complete() || existing.dropped)
+				if !reusedByNewID && !reusedByNewName {
+					if existing.dropped {
+						return true
+					}
+					if !existing.closed {
+						slot = existing
+					}
+				}
+			}
+		}
 		if slot == nil && !hasIdx && tcID == "" {
-			if lastToolSlot != nil && !lastToolSlot.closed {
-				slot = lastToolSlot
+			if lastToolSlot != nil {
+				if lastToolSlot.dropped {
+					return true
+				}
+				if !lastToolSlot.closed {
+					slot = lastToolSlot
+				}
 			} else if trimmedName == "" {
 				// 缺少槽位归属且无函数名的孤立残片直接忽略，避免开出空名工具块。
 				return true
@@ -410,19 +553,28 @@ func (s *Service) forwardAnthropicStream(
 		}
 		lastToolSlot = slot
 
+		// 函数名已稳定且收到参数分片时，立刻校验工具白名单；未声明的幽灵/截断工具静默丢弃且不阻塞后续内容。
+		if slot.name != "" && !slot.started && argChunk != "" && !isToolNameAllowed(slot.name) {
+			discardToolSlot(slot)
+			return true
+		}
+
 		if argChunk != "" {
 			slot.progress.add(argChunk)
 		}
 
 		// 若当前活跃工具块已收齐完整 JSON 对象且此刻切换到其他槽位，立刻闭合旧活块以推进单活块队列。
 		if activeToolSlot != nil && activeToolSlot != slot && activeToolSlot.progress.complete() {
-			finishToolSlot(activeToolSlot)
+			finishToolSlot(activeToolSlot, false)
 		}
 
-		// 仅当当前无其他活跃块、轮到队首未闭合槽位、已获得非空函数名且已有参数到达时立即开块直推。
-		if activeToolSlot == nil {
+		// 严格零参数工具采用小缓冲延迟至闭合再清洗下发，防止流中泄漏 DSML 标签或同名垃圾键。
+		holdZeroParam := slot.name != "" && !slot.started && isZeroParamTool(slot.name) && slot.pendingArg.Len()+len(argChunk) <= maxZeroParamToolBufferBytes
+
+		// 仅当当前无其他活跃块、轮到队首未闭合槽位、已获得非空函数名且已有参数到达（且非零参延迟清洗）时立即开块直推。
+		if activeToolSlot == nil && !holdZeroParam {
 			head := firstUnclosedToolSlot()
-			if head != nil && head.name != "" && (head == slot && argChunk != "" || head.pendingArg.Len() > 0) {
+			if head != nil && head.name != "" && !isZeroParamTool(head.name) && (head == slot && argChunk != "" || head.pendingArg.Len() > 0) {
 				startToolSlot(head)
 			}
 		}
@@ -580,14 +732,19 @@ func (s *Service) forwardAnthropicStream(
 			"error": errObj,
 		})
 	} else {
+		isLengthTruncated := strings.EqualFold(rawFinishReason, "length")
 		// 先闭合所有活跃及排队中的工具块，再刷出暂存文本并闭合末块，确保严格单活块生命周期。
-		closeOpenBlock()
+		closeOpenBlockWithLength(isLengthTruncated)
 		flushPending()
 		closeSingleBlock()
 		if !hasReportedComp {
 			compTok = (accRunes + 2) / 3
 		}
-		stopReason := mapAnthropicStopReason(rawFinishReason, emittedToolUse)
+		hasExecutableToolUse := emittedToolUse
+		if isLengthTruncated {
+			hasExecutableToolUse = completedToolUseCount > 0
+		}
+		stopReason := mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
 		emit("message_delta", map[string]any{
 			"type":  "message_delta",
 			"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
@@ -678,6 +835,7 @@ func (s *Service) writeAnthropicUnary(
 	if thinking != "" {
 		emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""}})
 		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "thinking_delta", "thinking": thinking}})
+		emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "signature_delta", "signature": ""}})
 		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
 		idx++
 	}

@@ -701,3 +701,591 @@ func TestR35ToolingErrorDiagnosticsAndTuning(t *testing.T) {
 		}
 	})
 }
+
+func TestR35OpenAILiveAuditL2ToL9Fixes(t *testing.T) {
+	h := newGatewayHarness(t, core.ModeLive)
+	apiKey := createTestAPIKey(t, h)
+
+	var lastReq map[string]any
+	var replyMode string
+	var replyUnary string
+	var replyFrames []string
+	var replyStatus int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		lastReq = nil
+		_ = json.Unmarshal(raw, &lastReq)
+		if replyStatus >= 400 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(replyStatus)
+			_, _ = io.WriteString(w, replyUnary)
+			return
+		}
+		if replyMode == "stream" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			for _, f := range replyFrames {
+				_, _ = io.WriteString(w, "data: "+f+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, replyUnary)
+	}))
+	defer up.Close()
+	h.seedDeployment(t, "node-l2-l9", "G4", up.URL, "org/qwen-audit", "openai-chat", "live", "{}", 10, 500)
+
+	t.Run("L2_禁止工具调用无工具历史直接剥离工具且有历史保留并附加文本约束", func(t *testing.T) {
+		replyStatus = 200
+		replyMode = "unary"
+		replyUnary = `{"id":"l2","choices":[{"index":0,"message":{"role":"assistant","content":"直接回答"},"finish_reason":"stop"}]}`
+
+		// 无工具交互历史：直接剥离 tools、tool_choice、parallel_tool_calls。
+		rec1 := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"messages":[{"role":"user","content":"北京是哪国首都"}],
+			"tools":[{"type":"function","function":{"name":"get_weather"}}],
+			"tool_choice":"none",
+			"parallel_tool_calls":true
+		}`)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("期望 200，实际 %d: %s", rec1.Code, rec1.Body.String())
+		}
+		for _, k := range []string{"tools", "tool_choice", "parallel_tool_calls"} {
+			if _, exists := lastReq[k]; exists {
+				t.Errorf("无工具历史下 tool_choice=none 应剥离 %s，实际残留: %+v", k, lastReq)
+			}
+		}
+
+		// 旧版 function_call="none" 且无历史同样直接剥离。
+		rec1b := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"messages":[{"role":"user","content":"你好"}],
+			"functions":[{"name":"get_weather"}],
+			"function_call":"none"
+		}`)
+		if rec1b.Code != http.StatusOK || lastReq["tools"] != nil || lastReq["tool_choice"] != nil {
+			t.Fatalf("旧版 function_call=none 未剥离工具: code=%d req=%+v", rec1b.Code, lastReq)
+		}
+
+		// 历史含工具调用：保留 tools 与 tool_choice="none"，并向系统消息末尾附加自然语言回复约束。
+		rec2 := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"messages":[
+				{"role":"system","content":"你是助手。"},
+				{"role":"user","content":"查上海天气"},
+				{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"上海\"}"}}]},
+				{"role":"tool","tool_call_id":"c1","content":"晴 25度"},
+				{"role":"user","content":"用一句话总结"}
+			],
+			"tools":[{"type":"function","function":{"name":"get_weather"}}],
+			"tool_choice":"none"
+		}`)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("期望 200，实际 %d: %s", rec2.Code, rec2.Body.String())
+		}
+		if lastReq["tool_choice"] != "none" || lastReq["tools"] == nil {
+			t.Fatalf("含工具历史时应保留 tools 与 tool_choice=none: %+v", lastReq)
+		}
+		sysMsg := lastReq["messages"].([]any)[0].(map[string]any)["content"].(string)
+		if !strings.Contains(sysMsg, "你是助手。") || !strings.Contains(sysMsg, "tool_choice=none") {
+			t.Fatalf("含工具历史未向 system 附加禁止调工具约束: %q", sysMsg)
+		}
+	})
+
+	t.Run("L3_旧版functions与function_call在非流式与流式完整回写function_call", func(t *testing.T) {
+		replyStatus = 200
+		replyMode = "unary"
+		replyUnary = `{
+			"id":"l3-u",
+			"choices":[{
+				"index":0,
+				"finish_reason":"tool_calls",
+				"message":{
+					"role":"assistant",
+					"content":"",
+					"tool_calls":[
+						{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}},
+						{"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{}"}}
+					]
+				}
+			}]
+		}`
+		reqUnary := `{
+			"model":"org/qwen-audit",
+			"messages":[{"role":"user","content":"查北京天气"}],
+			"functions":[
+				{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}},
+				{"name":"get_time"}
+			],
+			"function_call":"auto"
+		}`
+		recU := postOpenAIChat(t, h.router, apiKey, reqUnary)
+		if recU.Code != http.StatusOK {
+			t.Fatalf("非流式旧版函数回写失败 %d: %s", recU.Code, recU.Body.String())
+		}
+		var uOut map[string]any
+		_ = json.Unmarshal(recU.Body.Bytes(), &uOut)
+		ch0 := uOut["choices"].([]any)[0].(map[string]any)
+		msg := ch0["message"].(map[string]any)
+		if ch0["finish_reason"] != "function_call" || msg["tool_calls"] != nil {
+			t.Fatalf("非流式未回写 function_call 或残留 tool_calls: %+v", ch0)
+		}
+		fc, ok := msg["function_call"].(map[string]any)
+		if !ok || fc["name"] != "get_weather" || fc["arguments"] != `{"city":"北京"}` {
+			t.Fatalf("非流式回写 function_call 内容不符: %+v", fc)
+		}
+
+		// 流式旧版回写：首槽转 delta.function_call（首帧带 name 与 arguments:""），丢弃副槽位，finish_reason 改为 function_call。
+		replyMode = "stream"
+		replyFrames = []string{
+			`{"id":"l3-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"get_weather"}}]},"finish_reason":null}]}`,
+			`{"id":"l3-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"get_time","arguments":"{}"}}]},"finish_reason":null}]}`,
+			`{"id":"l3-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"上海\"}"}}]},"finish_reason":null}]}`,
+			`{"id":"l3-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		}
+		recS := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"stream":true,
+			"messages":[{"role":"user","content":"查上海天气"}],
+			"functions":[{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}},{"name":"get_time"}],
+			"function_call":"auto"
+		}`)
+		rawS := recS.Body.String()
+		if strings.Contains(rawS, `"tool_calls"`) {
+			t.Fatalf("旧版流式响应不应泄露 tool_calls 字段:\n%s", rawS)
+		}
+		var gotName, gotArgs, gotFR string
+		var sawFirstEmptyArg bool
+		for _, line := range strings.Split(rawS, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") || strings.HasSuffix(line, "[DONE]") {
+				continue
+			}
+			var chunk map[string]any
+			if json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &chunk) != nil {
+				continue
+			}
+			c0 := chunk["choices"].([]any)[0].(map[string]any)
+			if fr, _ := c0["finish_reason"].(string); fr != "" {
+				gotFR = fr
+			}
+			if d, ok := c0["delta"].(map[string]any); ok {
+				if fc, ok := d["function_call"].(map[string]any); ok {
+					if n, _ := fc["name"].(string); n != "" {
+						gotName += n
+						if a, exists := fc["arguments"]; exists && a == "" {
+							sawFirstEmptyArg = true
+						}
+					}
+					if a, _ := fc["arguments"].(string); a != "" {
+						gotArgs += a
+					}
+				}
+			}
+		}
+		if !sawFirstEmptyArg || gotName != "get_weather" || gotArgs != `{"city":"上海"}` || gotFR != "function_call" {
+			t.Fatalf("旧版流式回写异常: firstEmpty=%v name=%q args=%q fr=%q\n%s", sawFirstEmptyArg, gotName, gotArgs, gotFR, rawS)
+		}
+	})
+
+	t.Run("L4与L8_原生工具白名单过滤与length截断禁补空对象及流式首帧补arguments空串", func(t *testing.T) {
+		replyStatus = 200
+		// 1. 非流式：仅含幽灵工具 write -> 过滤后删除 tool_calls，finish_reason 还原为 stop；含合法工具且 length 截断 -> 绝不改写 length。
+		replyMode = "unary"
+		replyUnary = `{
+			"id":"l4-ghost",
+			"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"g1","type":"function","function":{"name":"write","arguments":"{}"}}]}}]
+		}`
+		recG := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"messages":[{"role":"user","content":"查天气"}],
+			"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+		}`)
+		var gOut map[string]any
+		_ = json.Unmarshal(recG.Body.Bytes(), &gOut)
+		gCh := gOut["choices"].([]any)[0].(map[string]any)
+		if gCh["finish_reason"] != "stop" || gCh["message"].(map[string]any)["tool_calls"] != nil {
+			t.Fatalf("非流式幽灵工具未过滤或 finish_reason 未还原 stop: %+v", gCh)
+		}
+
+		// 非流式 length 截断：混杂幽灵工具与合法工具时，仅留合法工具且保持 finish_reason="length"。
+		replyUnary = `{
+			"id":"l4-len",
+			"choices":[{"index":0,"finish_reason":"length","message":{"role":"assistant","content":"","tool_calls":[
+				{"id":"g1","type":"function","function":{"name":"f","arguments":"{}"}},
+				{"id":"ok1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"京"}}
+			]}}]
+		}`
+		recLen := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"messages":[{"role":"user","content":"查天气"}],
+			"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+		}`)
+		var lOut map[string]any
+		_ = json.Unmarshal(recLen.Body.Bytes(), &lOut)
+		lCh := lOut["choices"].([]any)[0].(map[string]any)
+		lTCs := lCh["message"].(map[string]any)["tool_calls"].([]any)
+		if lCh["finish_reason"] != "length" || len(lTCs) != 1 || lTCs[0].(map[string]any)["function"].(map[string]any)["name"] != "get_weather" {
+			t.Fatalf("非流式 length 截断白名单处理异常: %+v", lCh)
+		}
+
+		// 2. 流式：首槽幽灵 write 被静默过滤，合法槽位 get_weather 序号仍从 0 起且首帧补 arguments:""；
+		// 遇 finish_reason="length" 且该合法槽位未收到任何参数时，严禁补发 "{}" 且严禁覆写 length！
+		replyMode = "stream"
+		replyFrames = []string{
+			`{"id":"l4-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c_ghost","type":"function","function":{"name":"write","arguments":"{\"a\":1}"}}]},"finish_reason":null}]}`,
+			`{"id":"l4-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c_real","type":"function","function":{"name":"get_weather"}}]},"finish_reason":null}]}`,
+			`{"id":"l4-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}`,
+		}
+		recS := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"stream":true,
+			"messages":[{"role":"user","content":"查天气"}],
+			"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+		}`)
+		rawS := recS.Body.String()
+		if strings.Contains(rawS, `"write"`) {
+			t.Fatalf("流式幽灵工具未被静默过滤:\n%s", rawS)
+		}
+		if strings.Contains(rawS, `"{}"`) {
+			t.Fatalf("length 截断下严禁补发 {} 参数:\n%s", rawS)
+		}
+		if !strings.Contains(rawS, `"index":0`) || !strings.Contains(rawS, `"arguments":""`) || !strings.Contains(rawS, `"finish_reason":"length"`) {
+			t.Fatalf("流式首帧补 arguments:\"\"、索引从 0 连续或保留 length 失败:\n%s", rawS)
+		}
+	})
+
+	t.Run("L5与L9_局部ref展开去重与循环ref保护及字符串化对象数组自动解包", func(t *testing.T) {
+		replyStatus = 200
+		replyMode = "unary"
+		// 上游错误地把嵌套 object（filter）与 array（tags）及嵌套项对象输出成 JSON 字符串，同时保留合法 string 字段 note。
+		replyUnary = `{
+			"id":"l5-u",
+			"choices":[{
+				"index":0,
+				"finish_reason":"tool_calls",
+				"message":{
+					"role":"assistant",
+					"content":"",
+					"tool_calls":[{
+						"id":"c_l5",
+						"type":"function",
+						"function":{
+							"name":"query_metrics",
+							"arguments":"{\"filter\":\"{\\\"metric\\\":\\\"cpu\\\",\\\"range\\\":\\\"{\\\\\\\"min\\\\\\\":1}\\\"}\",\"tags\":\"[\\\"prod\\\",\\\"edge\\\"]\",\"note\":\"{\\\"keep_as_string\\\":true}\"}"
+						}
+					}]
+				}
+			}]
+		}`
+		reqBody := `{
+			"model":"org/qwen-audit",
+			"messages":[{"role":"user","content":"查指标"}],
+			"tools":[
+				{
+					"type":"function",
+					"function":{
+						"name":"query_metrics",
+						"description":"旧版重复定义应被覆盖",
+						"parameters":{"type":"object","properties":{"old":{"type":"string"}}}
+					}
+				},
+				{
+					"type":"function",
+					"function":{
+						"name":"query_metrics",
+						"description":"新版定义",
+						"parameters":{
+							"type":"object",
+							"$defs":{
+								"Range":{"type":"object","properties":{"min":{"type":"integer"}}},
+								"Filter":{"type":"object","properties":{"metric":{"type":"string"},"range":{"$ref":"#/$defs/Range"}}}
+							},
+							"properties":{
+								"filter":{"$ref":"#/$defs/Filter"},
+								"tags":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]},
+								"note":{"type":"string"}
+							}
+						}
+					}
+				},
+				{
+					"type":"function",
+					"function":{
+						"name":"cyclic_tree",
+						"parameters":{
+							"type":"object",
+							"$defs":{
+								"Node":{"type":"object","properties":{"next":{"$ref":"#/$defs/Node"}}}
+							},
+							"properties":{"root":{"$ref":"#/$defs/Node"}}
+						}
+					}
+				}
+			]
+		}`
+		rec := postOpenAIChat(t, h.router, apiKey, reqBody)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("期望 200，实际 %d: %s", rec.Code, rec.Body.String())
+		}
+
+		// 验证 L9 去重（3 项去重为 2 项，query_metrics 保留后者覆盖并处于位置 0）与 L5 $defs 展开删除 / 循环 $defs 保留。
+		upTools := lastReq["tools"].([]any)
+		if len(upTools) != 2 {
+			t.Fatalf("重复同名工具未去重，期望 2 个实际 %d: %+v", len(upTools), upTools)
+		}
+		fn0 := upTools[0].(map[string]any)["function"].(map[string]any)
+		if fn0["name"] != "query_metrics" || fn0["description"] != "新版定义" {
+			t.Fatalf("同名去重未后者覆盖保序: %+v", fn0)
+		}
+		p0 := fn0["parameters"].(map[string]any)
+		if _, hasDefs := p0["$defs"]; hasDefs {
+			t.Fatalf("可完全展开的 $defs 应在发往上游前移除: %+v", p0)
+		}
+		filterSchema := p0["properties"].(map[string]any)["filter"].(map[string]any)
+		rangeSchema := filterSchema["properties"].(map[string]any)["range"].(map[string]any)
+		if rangeSchema["type"] != "object" {
+			t.Fatalf("嵌套 $ref 未递归内联展开: %+v", filterSchema)
+		}
+		fn1 := upTools[1].(map[string]any)["function"].(map[string]any)
+		p1 := fn1["parameters"].(map[string]any)
+		if _, hasCyclicDefs := p1["$defs"]; !hasCyclicDefs {
+			t.Fatalf("存在循环引用时应安全保留 $defs 防失效: %+v", p1)
+		}
+
+		// 验证 L5 非流式响应字符串化字段自动解包，且声明为 string 的 note 保持原串。
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		argsStr := out["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["arguments"].(string)
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(argsStr), &decoded); err != nil {
+			t.Fatalf("解包后 arguments 非合法 JSON: %s", argsStr)
+		}
+		filterObj, okF := decoded["filter"].(map[string]any)
+		rangeObj, okR := filterObj["range"].(map[string]any)
+		tagsArr, okT := decoded["tags"].([]any)
+		noteStr, okN := decoded["note"].(string)
+		if !okF || !okR || rangeObj["min"] != float64(1) || !okT || len(tagsArr) != 2 || !okN || noteStr != `{"keep_as_string":true}` {
+			t.Fatalf("字符串化字段解包或 string 保护异常: %+v", decoded)
+		}
+	})
+
+	t.Run("L6_强制模式下零参数工具清理同名垃圾键与DSML标签泄漏", func(t *testing.T) {
+		replyStatus = 200
+		reqTools := `[{"type":"function","function":{"name":"get_server_time","parameters":{"type":"object","properties":{},"additionalProperties":false}}}]`
+
+		// 非流式：同名键携带 <｜DSML｜invoke> 泄漏 -> 清洗为 "{}"。
+		replyMode = "unary"
+		replyUnary = `{
+			"id":"l6-u",
+			"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[
+				{"id":"c_zp","type":"function","function":{"name":"get_server_time","arguments":"{\"get_server_time\":\"<｜DSML｜invoke>\\n</｜DSML｜parameter>\"}"}}
+			]}}]
+		}`
+		recU := postOpenAIChat(t, h.router, apiKey, `{"model":"org/qwen-audit","messages":[{"role":"user","content":"几点"}],"tools":`+reqTools+`,"tool_choice":"required"}`)
+		var uOut map[string]any
+		_ = json.Unmarshal(recU.Body.Bytes(), &uOut)
+		gotArg := uOut["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["arguments"].(string)
+		if gotArg != "{}" {
+			t.Fatalf("非流式零参工具 DSML 泄漏未清洗为 {}: %q", gotArg)
+		}
+
+		// 流式：分片吐出同名垃圾键与 DSML 标签 -> 客户端绝不收到垃圾分片，闭合时收到单帧干净 "{}"。
+		replyMode = "stream"
+		replyFrames = []string{
+			`{"id":"l6-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c_zps","type":"function","function":{"name":"get_server_time","arguments":"{\"get_server_time\":"}}]},"finish_reason":null}]}`,
+			`{"id":"l6-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"<｜DSML｜invoke>\"}"}}]},"finish_reason":null}]}`,
+			`{"id":"l6-s","model":"org/qwen-audit","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+		}
+		recS := postOpenAIChat(t, h.router, apiKey, `{"model":"org/qwen-audit","stream":true,"messages":[{"role":"user","content":"几点"}],"tools":`+reqTools+`,"tool_choice":"required"}`)
+		rawS := recS.Body.String()
+		if strings.Contains(rawS, "DSML") || strings.Contains(rawS, `\"get_server_time\"`) {
+			t.Fatalf("流式零参工具泄漏垃圾标签或同名垃圾键给客户端:\n%s", rawS)
+		}
+		if !strings.Contains(rawS, `"arguments":"{}"`) || !strings.Contains(rawS, `"finish_reason":"tool_calls"`) {
+			t.Fatalf("流式零参工具未下发干净 {} 与终结原因:\n%s", rawS)
+		}
+	})
+
+	t.Run("L7_纯文本上游拒图返回专用错误码image_not_supported与清晰中文指引", func(t *testing.T) {
+		replyStatus = http.StatusBadRequest
+		replyMode = "unary"
+		replyUnary = `{"error":{"message":"At most 0 image(s) may be provided in one request.","type":"BadRequestError","code":400}}`
+
+		rec := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-audit",
+			"messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}]
+		}`)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("期望 400，实际 %d: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `"code":"image_not_supported"`) || !strings.Contains(body, "纯文本模式运行") {
+			t.Fatalf("纯文本拒图未返回 image_not_supported 或中文提示: %s", body)
+		}
+		if h.gwSvc.IsCircuitOpen("node-l2-l9") {
+			t.Fatal("纯文本拒图 400 不得触发节点熔断")
+		}
+
+		// 同步验证 422 拒图分类。
+		err422 := gateway.ClassifyUpstreamHTTPStatus("对话推理引擎", 422, []byte(`{"detail":"This model does not support image inputs"}`))
+		if err422.ErrorCode != "image_not_supported" || err422.ShouldTripCircuit || !strings.Contains(err422.Message, "纯文本模式") {
+			t.Fatalf("422 拒图分类异常: %+v", err422)
+		}
+	})
+}
+
+func TestR35OpenAIVerifierP1AndP2Regressions(t *testing.T) {
+	h := newGatewayHarness(t, core.ModeLive)
+	apiKey := createTestAPIKey(t, h)
+
+	var lastReq map[string]any
+	var streamReply []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		lastReq = nil
+		_ = json.Unmarshal(raw, &lastReq)
+		if isStream, _ := lastReq["stream"].(bool); isStream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			for _, f := range streamReply {
+				_, _ = io.WriteString(w, "data: "+f+"\n\n")
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"ok","choices":[{"index":0,"message":{"role":"assistant","content":"完成"},"finish_reason":"stop"}]}`)
+	}))
+	defer up.Close()
+	h.seedDeployment(t, "node-verif-reg", "G4", up.URL, "org/qwen-reg", "openai-chat", "live", "{}", 10, 500)
+
+	t.Run("P1_1_工具参数属性名为definitions与$defs时双协议展开均完整保留", func(t *testing.T) {
+		// 1. 开放接口：无 $ref 直接声明 properties.definitions 与 properties.$defs，且列在 required。
+		rec1 := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-reg",
+			"messages":[{"role":"user","content":"查词典"}],
+			"tools":[{
+				"type":"function",
+				"function":{
+					"name":"save_glossary",
+					"parameters":{
+						"type":"object",
+						"properties":{
+							"word":{"type":"string"},
+							"definitions":{"type":"array","items":{"type":"string"}},
+							"$defs":{"type":"object","properties":{"tag":{"type":"string"}}}
+						},
+						"required":["word","definitions"]
+					}
+				}
+			}]
+		}`)
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("期望 200，实际 %d: %s", rec1.Code, rec1.Body.String())
+		}
+		upTools := lastReq["tools"].([]any)
+		p0 := upTools[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+		props0 := p0["properties"].(map[string]any)
+		if _, hasDefProp := props0["definitions"]; !hasDefProp {
+			t.Fatalf("开放接口无 $ref 时误删了 properties.definitions: %+v", p0)
+		}
+		if _, hasDefsProp := props0["$defs"]; !hasDefsProp {
+			t.Fatalf("开放接口无 $ref 时误删了 properties.$defs: %+v", p0)
+		}
+
+		// 2. 开放接口：同时包含顶层 $defs 引用展开 与 业务参数 properties.definitions。
+		rec2 := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-reg",
+			"messages":[{"role":"user","content":"查词典"}],
+			"tools":[{
+				"type":"function",
+				"function":{
+					"name":"save_glossary_ref",
+					"parameters":{
+						"type":"object",
+						"$defs":{"Entry":{"type":"object","properties":{"meaning":{"type":"string"}}}},
+						"properties":{
+							"definitions":{"type":"array","items":{"$ref":"#/$defs/Entry"}}
+						},
+						"required":["definitions"]
+					}
+				}
+			}]
+		}`)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("期望 200，实际 %d: %s", rec2.Code, rec2.Body.String())
+		}
+		p1 := lastReq["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)
+		if _, hasTopDefs := p1["$defs"]; hasTopDefs {
+			t.Fatalf("顶层已展开的 $defs 定义池应移除: %+v", p1)
+		}
+		defProp, ok := p1["properties"].(map[string]any)["definitions"].(map[string]any)
+		if !ok || defProp["items"].(map[string]any)["type"] != "object" {
+			t.Fatalf("含 $ref 时 properties.definitions 丢失或未展开: %+v", p1)
+		}
+
+		// 3. 克劳德协议：同样完整保留 input_schema.properties.definitions。
+		antReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+			"model":"org/qwen-reg",
+			"max_tokens":64,
+			"messages":[{"role":"user","content":"查词典"}],
+			"tools":[{
+				"name":"save_glossary",
+				"input_schema":{
+					"type":"object",
+					"properties":{
+						"word":{"type":"string"},
+						"definitions":{"type":"array","items":{"type":"string"}}
+					},
+					"required":["word","definitions"]
+				}
+			}]
+		}`))
+		antReq.Header.Set("x-api-key", apiKey)
+		antReq.Header.Set("Content-Type", "application/json")
+		antRec := httptest.NewRecorder()
+		h.router.ServeHTTP(antRec, antReq)
+		if antRec.Code != http.StatusOK {
+			t.Fatalf("克劳德请求失败 %d: %s", antRec.Code, antRec.Body.String())
+		}
+		antProps := lastReq["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["properties"].(map[string]any)
+		if _, hasDefProp := antProps["definitions"]; !hasDefProp {
+			t.Fatalf("克劳德协议误删了 properties.definitions: %+v", antProps)
+		}
+	})
+
+	t.Run("P2_1_流式原生function_call无tool_calls时保持finish_reason为function_call", func(t *testing.T) {
+		streamReply = []string{
+			`{"id":"fc-native","model":"org/qwen-reg","choices":[{"index":0,"delta":{"role":"assistant","function_call":{"name":"legacy_lookup","arguments":""}},"finish_reason":null}]}`,
+			`{"id":"fc-native","model":"org/qwen-reg","choices":[{"index":0,"delta":{"function_call":{"arguments":"{\"q\":\"test\"}"}},"finish_reason":null}]}`,
+			`{"id":"fc-native","model":"org/qwen-reg","choices":[{"index":0,"delta":{},"finish_reason":"function_call"}]}`,
+		}
+		rec := postOpenAIChat(t, h.router, apiKey, `{
+			"model":"org/qwen-reg",
+			"stream":true,
+			"messages":[{"role":"user","content":"调用旧函数"}]
+		}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("期望 200，实际 %d: %s", rec.Code, rec.Body.String())
+		}
+		raw := rec.Body.String()
+		if !strings.Contains(raw, `"finish_reason":"function_call"`) || strings.Contains(raw, `"finish_reason":"stop"`) {
+			t.Fatalf("原生流式 delta.function_call 的 finish_reason 被误改写:\n%s", raw)
+		}
+	})
+}

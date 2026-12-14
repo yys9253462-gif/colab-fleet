@@ -23,6 +23,7 @@ type verifiedAnthropicBlock struct {
 	name      string
 	signature string
 	hasSig    bool
+	sigDeltas int
 	starts    int
 	stops     int
 	text      strings.Builder
@@ -115,6 +116,8 @@ func parseAndVerifyAnthropicSSE(t *testing.T, body string) verifiedAnthropicStre
 				blk.text.WriteString(anthropicStringField(delta, "text"))
 			case "thinking_delta":
 				blk.thinking.WriteString(anthropicStringField(delta, "thinking"))
+			case "signature_delta":
+				blk.sigDeltas++
 			case "input_json_delta":
 				blk.argDeltas++
 				blk.jsonArgs.WriteString(anthropicStringField(delta, "partial_json"))
@@ -157,7 +160,10 @@ func parseAndVerifyAnthropicSSE(t *testing.T, body string) verifiedAnthropicStre
 		if blk.starts != 1 || blk.stops != 1 {
 			t.Fatalf("块 index=%d 生命周期计数异常: starts=%d stops=%d", blk.index, blk.starts, blk.stops)
 		}
-		if blk.kind == "tool_use" {
+		if blk.kind == "thinking" && blk.sigDeltas < 1 {
+			t.Fatalf("思考块 index=%d 闭合前未补发 signature_delta", blk.index)
+		}
+		if blk.kind == "tool_use" && res.stopReason != "max_tokens" {
 			if blk.argDeltas == 0 {
 				t.Fatalf("工具块 %s(%s) 未发出任何 input_json_delta 分片", blk.name, blk.id)
 			}
@@ -311,14 +317,14 @@ func TestR35AnthropicToolsRequestTranslation(t *testing.T) {
 	if tcObj["name"] != "read_file" || outSpecific["parallel_tool_calls"] != false {
 		t.Fatalf("指定工具选择转译异常: %+v", outSpecific)
 	}
-	outUnknownChoice := translateAnthropicToOpenAI(map[string]any{
+	_, errUnknownChoice := translateAnthropicRequest(map[string]any{
 		"model":       "Qwen/Qwen3-32B",
 		"tools":       []any{map[string]any{"name": "read_file"}},
 		"tool_choice": map[string]any{"type": "tool", "name": "not_declared"},
 		"messages":    []any{map[string]any{"role": "user", "content": "hi"}},
-	}, false)
-	if _, hasTC := outUnknownChoice["tool_choice"]; hasTC {
-		t.Fatalf("tool_choice 指向未声明工具时不应下发: %+v", outUnknownChoice["tool_choice"])
+	}, false, false)
+	if errUnknownChoice == nil {
+		t.Fatal("tool_choice 指向未声明工具时必须报错返回 400")
 	}
 	outNoneChoice := translateAnthropicToOpenAI(map[string]any{
 		"model":       "Qwen/Qwen3-32B",
@@ -326,8 +332,11 @@ func TestR35AnthropicToolsRequestTranslation(t *testing.T) {
 		"tool_choice": map[string]any{"type": "none", "disable_parallel_tool_use": true},
 		"messages":    []any{map[string]any{"role": "user", "content": "hi"}},
 	}, false)
-	if outNoneChoice["tool_choice"] != "none" {
-		t.Fatalf("tool_choice=none 转译异常: %+v", outNoneChoice["tool_choice"])
+	if _, hasTools := outNoneChoice["tools"]; hasTools {
+		t.Fatalf("无工具历史且 tool_choice=none 时应剥离 tools 避免空回复黑洞: %+v", outNoneChoice["tools"])
+	}
+	if _, hasTC := outNoneChoice["tool_choice"]; hasTC {
+		t.Fatalf("无工具历史且 tool_choice=none 时不应下发 tool_choice: %+v", outNoneChoice["tool_choice"])
 	}
 	if _, hasParallel := outNoneChoice["parallel_tool_calls"]; hasParallel {
 		t.Fatalf("tool_choice=none 不应附带 parallel_tool_calls: %+v", outNoneChoice["parallel_tool_calls"])
@@ -813,4 +822,462 @@ func TestR35AnthropicStreamToolStateMachineHardening(t *testing.T) {
 			t.Fatalf("尾帧真实用量未同步或精确零被估算覆盖: has=%v in=%d out=%d", res.hasUsage, res.inTokens, res.outTokens)
 		}
 	})
+}
+
+func TestR35AnthropicL1StrictValidationErrors(t *testing.T) {
+	svc, _, router, _, apiKey := openPhase2GatewayEnv(t, core.ModeLive)
+	upstreamHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"已通过"}}]}`))
+	}))
+	defer upstream.Close()
+	seedR29NodeAndDep(t, svc, "node-l1", upstream.URL, "org/l1-model", "openai-chat", "live", "", "", false)
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("x-api-key", apiKey)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// stream: null 必须视为 false 正常放行。
+	recNullStream := post(`{"model":"org/l1-model","stream":null,"messages":[{"role":"user","content":"hi"}]}`)
+	if recNullStream.Code != http.StatusOK || upstreamHits != 1 {
+		t.Fatalf("stream:null 应按 false 正常放行，实际 code=%d hits=%d body=%s", recNullStream.Code, upstreamHits, recNullStream.Body.String())
+	}
+
+	// 各类非法请求均须在网关本地拦截返回 400 及精确中文错误码，绝不触达上游。
+	invalidCases := []struct {
+		name     string
+		body     string
+		wantCode string
+	}{
+		{"stream为字符串", `{"model":"org/l1-model","stream":"true","messages":[{"role":"user","content":"hi"}]}`, "invalid_request"},
+		{"stream为数字", `{"model":"org/l1-model","stream":1,"messages":[{"role":"user","content":"hi"}]}`, "invalid_request"},
+		{"无工具传tool_choice=any", `{"model":"org/l1-model","tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}`, "invalid_tool_choice"},
+		{"空工具数组传tool_choice=any", `{"model":"org/l1-model","tools":[],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}`, "invalid_tool_choice"},
+		{"仅托管工具被过滤后传tool_choice=any", `{"model":"org/l1-model","tools":[{"type":"web_search_20250305","name":"web_search"}],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"hi"}]}`, "invalid_tool_choice"},
+		{"无工具传tool_choice=tool", `{"model":"org/l1-model","tool_choice":{"type":"tool","name":"read_file"},"messages":[{"role":"user","content":"hi"}]}`, "invalid_tool_choice"},
+		{"tool_choice=tool缺函数名", `{"model":"org/l1-model","tools":[{"name":"read_file"}],"tool_choice":{"type":"tool","name":"   "},"messages":[{"role":"user","content":"hi"}]}`, "invalid_tool_choice"},
+		{"tool_choice=tool未声明函数", `{"model":"org/l1-model","tools":[{"name":"read_file"}],"tool_choice":{"type":"tool","name":"unknown_fn"},"messages":[{"role":"user","content":"hi"}]}`, "invalid_tool_choice"},
+		{"tool_choice.type非法值", `{"model":"org/l1-model","tools":[{"name":"read_file"}],"tool_choice":{"type":"required"},"messages":[{"role":"user","content":"hi"}]}`, "invalid_tool_choice"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := upstreamHits
+			rec := post(tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("预期 HTTP 400，实际 %d body=%s", rec.Code, rec.Body.String())
+			}
+			if upstreamHits != before {
+				t.Fatalf("非法请求不应转发至上游，hits 从 %d 增至 %d", before, upstreamHits)
+			}
+			var resp map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("错误响应不是合法 JSON: %v", err)
+			}
+			errObj := resp["error"].(map[string]any)
+			if errObj["code"] != tc.wantCode || errObj["type"] != "invalid_request_error" {
+				t.Fatalf("错误码或类型不匹配: wantCode=%s got=%+v", tc.wantCode, errObj)
+			}
+		})
+	}
+}
+
+func TestR35AnthropicL2ToolChoiceNoneNoEmptyHole(t *testing.T) {
+	// 1. 历史不含工具交互：直接剥离 tools / tool_choice / parallel_tool_calls。
+	resNoHist, err := translateAnthropicRequest(map[string]any{
+		"model":       "Qwen/Qwen3-32B",
+		"tools":       []any{map[string]any{"name": "get_weather", "input_schema": map[string]any{"type": "object"}}},
+		"tool_choice": map[string]any{"type": "none"},
+		"messages":    []any{map[string]any{"role": "user", "content": "用一句话介绍你自己"}},
+	}, false, false)
+	if err != nil {
+		t.Fatalf("合法 tool_choice=none 不应报错: %v", err)
+	}
+	if _, hasTools := resNoHist.payload["tools"]; hasTools {
+		t.Fatalf("无工具历史时应移除 tools: %+v", resNoHist.payload["tools"])
+	}
+	if _, hasTC := resNoHist.payload["tool_choice"]; hasTC {
+		t.Fatalf("无工具历史时应移除 tool_choice: %+v", resNoHist.payload["tool_choice"])
+	}
+
+	// 2. 历史含工具交互：保留 tools 与 tool_choice=none，并附加克制系统提示。
+	resWithHist, err := translateAnthropicRequest(map[string]any{
+		"model":       "Qwen/Qwen3-32B",
+		"system":      "你是资深工程师",
+		"tools":       []any{map[string]any{"name": "get_weather", "input_schema": map[string]any{"type": "object"}}},
+		"tool_choice": map[string]any{"type": "none"},
+		"messages": []any{
+			map[string]any{"role": "user", "content": "查北京天气"},
+			map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "call_1", "name": "get_weather", "input": map[string]any{}}}},
+			map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": "call_1", "content": "晴 24C"}}},
+		},
+	}, false, false)
+	if err != nil {
+		t.Fatalf("含工具历史 tool_choice=none 不应报错: %v", err)
+	}
+	if resWithHist.payload["tool_choice"] != "none" || resWithHist.payload["tools"] == nil {
+		t.Fatalf("含工具历史时应保留 tools 与 tool_choice=none: %+v", resWithHist.payload)
+	}
+	sysMsg := resWithHist.payload["messages"].([]any)[0].(map[string]any)
+	if sysMsg["role"] != "system" || !strings.Contains(sysMsg["content"].(string), "禁止调用任何工具") {
+		t.Fatalf("含工具历史时未附加禁止调用工具系统提示: %+v", sysMsg)
+	}
+}
+
+func TestR35AnthropicL4WhitelistAndLengthTruncation(t *testing.T) {
+	svc, _, router, _, apiKey := openPhase2GatewayEnv(t, core.ModeLive)
+	mode := "unary_ghost"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		switch mode {
+		case "unary_ghost":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"u1","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":"已处理","tool_calls":[{"id":"c1","type":"function","function":{"name":"write","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"f","arguments":"{}"}}]}}]}`))
+		case "stream_ghost":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"cg","function":{"name":"write","arguments":"{\"a\":1}"}}]}}]}`+"\n\n")
+			_, _ = io.WriteString(w, "data: "+`{"choices":[{"delta":{"content":"普通回复"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+		case "stream_length_partial":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"cp","function":{"name":"read_file","arguments":"{\"path\":\"a.go"}}]}}]}`+"\n\n")
+			_, _ = io.WriteString(w, "data: "+`{"choices":[{"delta":{},"finish_reason":"length"}]}`+"\n\ndata: [DONE]\n\n")
+		case "stream_length_empty":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: "+`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"ce","function":{"name":"read_file","arguments":""}}]},"finish_reason":"length"}]}`+"\n\ndata: [DONE]\n\n")
+		}
+	}))
+	defer upstream.Close()
+	seedR29NodeAndDep(t, svc, "node-l4", upstream.URL, "org/l4-model", "openai-chat", "live", "", "", false)
+
+	callAPI := func(stream bool) *httptest.ResponseRecorder {
+		reqBody := `{"model":"org/l4-model","stream":false,"tools":[{"name":"read_file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"go"}]}`
+		if stream {
+			reqBody = strings.Replace(reqBody, `"stream":false`, `"stream":true`, 1)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(reqBody))
+		req.Header.Set("x-api-key", apiKey)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. 非流式过滤未声明幽灵工具，且无有效工具剩余时不再误返 tool_use。
+	mode = "unary_ghost"
+	rec1 := callAPI(false)
+	var resp1 map[string]any
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+	if resp1["stop_reason"] != "end_turn" || strings.Contains(rec1.Body.String(), `"type":"tool_use"`) {
+		t.Fatalf("非流式未过滤幽灵工具或错判 stop_reason: %s", rec1.Body.String())
+	}
+
+	// 2. 流式静默丢弃白名单外幽灵工具，正常透出后续文本且 stop_reason=end_turn。
+	mode = "stream_ghost"
+	rec2 := callAPI(true)
+	res2 := parseAndVerifyAnthropicSSE(t, rec2.Body.String())
+	if len(res2.blocks) != 1 || res2.blocks[0].kind != "text" || res2.stopReason != "end_turn" {
+		t.Fatalf("流式幽灵工具未静默丢弃: blocks=%+v stop=%s", res2.blocks, res2.stopReason)
+	}
+
+	// 3. 流式 length 截断且工具参数未闭合：绝不补 "{}"，stop_reason 必须为 max_tokens。
+	mode = "stream_length_partial"
+	rec3 := callAPI(true)
+	res3 := parseAndVerifyAnthropicSSE(t, rec3.Body.String())
+	if res3.stopReason != "max_tokens" {
+		t.Fatalf("未闭合截断工具不应覆写 stop_reason 为 tool_use，实际 %s", res3.stopReason)
+	}
+	if strings.Contains(rec3.Body.String(), `"partial_json":"{}"`) {
+		t.Fatalf("length 截断残缺工具严禁伪造补发 {}: %s", rec3.Body.String())
+	}
+
+	// 4. 流式 length 截断且仅收到空参数工具名：直接丢弃不开块，stop_reason=max_tokens。
+	mode = "stream_length_empty"
+	rec4 := callAPI(true)
+	res4 := parseAndVerifyAnthropicSSE(t, rec4.Body.String())
+	if len(res4.blocks) != 0 || res4.stopReason != "max_tokens" {
+		t.Fatalf("length 截断空参数工具应丢弃且返 max_tokens: blocks=%d stop=%s", len(res4.blocks), res4.stopReason)
+	}
+}
+
+func TestR35AnthropicL5SchemaRefInlineAndUnwrap(t *testing.T) {
+	svc, _, router, _, apiKey := openPhase2GatewayEnv(t, core.ModeLive)
+	var capturedUpstream map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &capturedUpstream)
+		w.Header().Set("Content-Type", "application/json")
+		// 上游将嵌套对象 config 与数组 tags 误编码为字符串。
+		_, _ = w.Write([]byte(`{
+			"id":"l5-1",
+			"choices":[{
+				"index":0,
+				"finish_reason":"tool_calls",
+				"message":{
+					"role":"assistant",
+					"tool_calls":[{
+						"id":"call_l5",
+						"type":"function",
+						"function":{
+							"name":"deploy_app",
+							"arguments":"{\"config\":\"{\\\"replicas\\\":3,\\\"canary\\\":true}\",\"tags\":\"[\\\"prod\\\",\\\"v35\\\"]\"}"
+						}
+					}]
+				}
+			}]
+		}`))
+	}))
+	defer upstream.Close()
+	seedR29NodeAndDep(t, svc, "node-l5", upstream.URL, "org/l5-model", "openai-chat", "live", "", "", false)
+
+	reqBody := `{
+		"model":"org/l5-model",
+		"tools":[{
+			"name":"deploy_app",
+			"input_schema":{
+				"type":"object",
+				"$defs":{
+					"DeployCfg":{
+						"type":"object",
+						"properties":{"replicas":{"type":"integer"},"canary":{"type":"boolean"}}
+					}
+				},
+				"properties":{
+					"config":{"$ref":"#/$defs/DeployCfg"},
+					"tags":{"type":"array","items":{"type":"string"}}
+				}
+			}
+		}],
+		"messages":[{"role":"user","content":"部署应用"}]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(reqBody))
+	req.Header.Set("x-api-key", apiKey)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("L5 请求失败: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 1. 验证发往上游的 schema 已展开 $ref。
+	upToolsBytes, _ := json.Marshal(capturedUpstream["tools"])
+	if strings.Contains(string(upToolsBytes), `"$ref"`) {
+		t.Fatalf("工具参数中的局部 $ref 未内联展开: %s", upToolsBytes)
+	}
+	if !strings.Contains(string(upToolsBytes), `"replicas"`) {
+		t.Fatalf("展开后的 schema 缺少 DeployCfg 属性: %s", upToolsBytes)
+	}
+
+	// 2. 验证非流式响应已自动解包字符串化的嵌套对象与数组。
+	var resp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	toolBlk := resp["content"].([]any)[0].(map[string]any)
+	inp := toolBlk["input"].(map[string]any)
+	cfgObj, okCfg := inp["config"].(map[string]any)
+	if !okCfg || cfgObj["replicas"].(float64) != 3 || cfgObj["canary"] != true {
+		t.Fatalf("字符串化嵌套对象 config 未自动解包: %+v", inp)
+	}
+	tagsArr, okTags := inp["tags"].([]any)
+	if !okTags || len(tagsArr) != 2 || tagsArr[0] != "prod" {
+		t.Fatalf("字符串化数组字段 tags 未自动解包: %+v", inp)
+	}
+}
+
+func TestR35AnthropicL6ZeroParamSanitizationAndDSML(t *testing.T) {
+	svc, _, router, _, apiKey := openPhase2GatewayEnv(t, core.ModeLive)
+	mode := "unary"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if mode == "unary" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"l6-u",
+				"choices":[{
+					"index":0,
+					"finish_reason":"tool_calls",
+					"message":{
+						"role":"assistant",
+						"tool_calls":[
+							{"id":"c1","type":"function","function":{"name":"get_time","arguments":"{\"get_time\":\"<｜DSML｜invoke>\"}"}},
+							{"id":"c2","type":"function","function":{"name":"strict_ping","arguments":"{\"unexpected\":123}"}}
+						]
+					}
+				}]
+			}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, frame := range []map[string]any{
+			{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "cs1", "function": map[string]any{"name": "get_time", "arguments": `{"get_time":"<｜DSML｜`}}}}}}},
+			{"choices": []any{map[string]any{"delta": map[string]any{"tool_calls": []any{map[string]any{"index": 0, "function": map[string]any{"arguments": `bad>"}`}}}}}}},
+			{"choices": []any{map[string]any{"finish_reason": "tool_calls", "delta": map[string]any{"tool_calls": []any{map[string]any{"index": 1, "id": "cs2", "function": map[string]any{"name": "strict_ping", "arguments": `{"extra":"<|DSML|x>"}`}}}}}}},
+		} {
+			b, _ := json.Marshal(frame)
+			_, _ = io.WriteString(w, "data: "+string(b)+"\n\n")
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	seedR29NodeAndDep(t, svc, "node-l6", upstream.URL, "org/l6-model", "openai-chat", "live", "", "", false)
+
+	reqTemplate := `{
+		"model":"org/l6-model",
+		"stream":%v,
+		"tools":[
+			{"name":"get_time","input_schema":{"type":"object","properties":{}}},
+			{"name":"strict_ping","input_schema":{"type":"object","properties":{},"additionalProperties":false}}
+		],
+		"tool_choice":{"type":"any"},
+		"messages":[{"role":"user","content":"查时间"}]
+	}`
+
+	// 1. 非流式：同名垃圾键、DSML 标签与 additionalProperties=false 多余键全部归一为 {}。
+	reqU := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(strings.Replace(reqTemplate, "%v", "false", 1)))
+	reqU.Header.Set("x-api-key", apiKey)
+	recU := httptest.NewRecorder()
+	router.ServeHTTP(recU, reqU)
+	if recU.Code != http.StatusOK {
+		t.Fatalf("L6 非流式失败: code=%d body=%s", recU.Code, recU.Body.String())
+	}
+	var respU map[string]any
+	_ = json.Unmarshal(recU.Body.Bytes(), &respU)
+	for _, rawBlk := range respU["content"].([]any) {
+		inp := rawBlk.(map[string]any)["input"].(map[string]any)
+		if len(inp) != 0 {
+			t.Fatalf("零参数工具非流式未清洗为空对象: %+v", rawBlk)
+		}
+	}
+
+	// 2. 流式：严格无参工具延迟清洗，不向客户端泄漏 DSML 或同名垃圾键，统一输出干净 {}。
+	mode = "stream"
+	reqS := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(strings.Replace(reqTemplate, "%v", "true", 1)))
+	reqS.Header.Set("x-api-key", apiKey)
+	recS := httptest.NewRecorder()
+	router.ServeHTTP(recS, reqS)
+	if recS.Code != http.StatusOK {
+		t.Fatalf("L6 流式失败: code=%d body=%s", recS.Code, recS.Body.String())
+	}
+	if strings.Contains(recS.Body.String(), "DSML") {
+		t.Fatalf("流式响应泄漏了内部 DSML 标签: %s", recS.Body.String())
+	}
+	resS := parseAndVerifyAnthropicSSE(t, recS.Body.String())
+	if len(resS.blocks) != 2 || resS.blocks[0].jsonArgs.String() != "{}" || resS.blocks[1].jsonArgs.String() != "{}" {
+		t.Fatalf("流式零参数工具未全部输出干净 {}: %+v", resS.blocks)
+	}
+}
+
+func TestR35AnthropicL7ToolResultImageFallbackRetry(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "非流式"
+		if stream {
+			name = "流式"
+		}
+		t.Run(name+"纯文本上游拒图400自动降级文本占位重试且不熔断", func(t *testing.T) {
+			svc, _, router, _, apiKey := openPhase2GatewayEnv(t, core.ModeLive)
+			attempts := 0
+			var secondBody string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				attempts++
+				raw, _ := io.ReadAll(r.Body)
+				bodyStr := string(raw)
+				if strings.Contains(bodyStr, `"image_url"`) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"message":"At most 0 image(s) may be provided in one request."}}`))
+					return
+				}
+				secondBody = bodyStr
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: "+`{"choices":[{"delta":{"content":"已按文本降级继续完成"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"ok-fb","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"已按文本降级继续完成"}}]}`))
+			}))
+			defer upstream.Close()
+			seedR29NodeAndDep(t, svc, "node-l7", upstream.URL, "org/text-only-model", "openai-chat", "live", "", "", false)
+
+			reqPayload := map[string]any{
+				"model":  "org/text-only-model",
+				"stream": stream,
+				"messages": []any{
+					map[string]any{"role": "user", "content": "截个屏"},
+					map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "tool_use", "id": "call_shot", "name": "screenshot", "input": map[string]any{}}}},
+					map[string]any{
+						"role": "user",
+						"content": []any{
+							map[string]any{
+								"type":        "tool_result",
+								"tool_use_id": "call_shot",
+								"content": []any{
+									map[string]any{"type": "text", "text": "截图完成"},
+									map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "AQID"}},
+								},
+							},
+						},
+					},
+				},
+			}
+			rawReq, _ := json.Marshal(reqPayload)
+			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(string(rawReq)))
+			req.Header.Set("x-api-key", apiKey)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK || attempts != 2 {
+				t.Fatalf("预期自动降级重试 1 次后返 200，实际 code=%d attempts=%d body=%s", rec.Code, attempts, rec.Body.String())
+			}
+			if !strings.Contains(secondBody, "已自动降级为文本占位继续执行") || strings.Contains(secondBody, `"image_url"`) {
+				t.Fatalf("降级重试载荷未移除图片或缺少中文降级占位: %s", secondBody)
+			}
+			if !strings.Contains(rec.Body.String(), "已按文本降级继续完成") {
+				t.Fatalf("降级重试响应正文异常: %s", rec.Body.String())
+			}
+			if svc.IsCircuitOpen("node-l7") {
+				t.Fatal("纯文本模型拒图降级重试成功，绝不应计入节点熔断")
+			}
+		})
+	}
+}
+
+func TestR35AnthropicL9ToolDedupAndThinkingSignatureDelta(t *testing.T) {
+	// 1. 工具定义同名去重（按裁剪后名称，后者覆盖前者且保留原顺序）。
+	res, err := translateAnthropicRequest(map[string]any{
+		"model": "Qwen/Qwen3-32B",
+		"tools": []any{
+			map[string]any{"name": "alpha", "description": "旧alpha", "input_schema": map[string]any{"type": "object", "properties": map[string]any{"old": map[string]any{"type": "string"}}}},
+			map[string]any{"name": "beta", "description": "唯一beta", "input_schema": map[string]any{"type": "object"}},
+			map[string]any{"name": " alpha ", "description": "新alpha", "input_schema": map[string]any{"type": "object", "properties": map[string]any{"new": map[string]any{"type": "integer"}}}},
+		},
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	}, false, false)
+	if err != nil {
+		t.Fatalf("同名去重不应报错: %v", err)
+	}
+	oaiTools := res.payload["tools"].([]any)
+	if len(oaiTools) != 2 {
+		t.Fatalf("同名去重后应剩 2 个工具，实际 %d: %+v", len(oaiTools), oaiTools)
+	}
+	fn0 := oaiTools[0].(map[string]any)["function"].(map[string]any)
+	fn1 := oaiTools[1].(map[string]any)["function"].(map[string]any)
+	if fn0["name"] != "alpha" || fn0["description"] != "新alpha" || fn1["name"] != "beta" {
+		t.Fatalf("同名去重未按后者覆盖前者保序: fn0=%+v fn1=%+v", fn0, fn1)
+	}
+
+	// 2. 流式 thinking 块闭合前必补发 signature_delta。
+	sse := "data: " + `{"choices":[{"delta":{"reasoning_content":"深度推理中"}}]}` + "\n\n" +
+		"data: " + `{"choices":[{"delta":{"content":"最终结论"},"finish_reason":"stop"}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+	w, fErr := r35Forward(t, true, sse, "never")
+	if fErr != nil {
+		t.Fatalf("流式思考转译失败: %v", fErr)
+	}
+	parsed := parseAndVerifyAnthropicSSE(t, w.Body.String())
+	if len(parsed.blocks) != 2 || parsed.blocks[0].kind != "thinking" || parsed.blocks[0].sigDeltas != 1 {
+		t.Fatalf("流式 thinking 块未精确补发 1 帧 signature_delta: %+v", parsed.blocks)
+	}
 }

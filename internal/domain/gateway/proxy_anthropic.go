@@ -15,6 +15,29 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
+const (
+	anthropicToolChoiceNoneSystemPrompt = "当前轮次禁止调用任何工具，请仅基于已有上下文直接用自然语言回答，不要输出任何工具调用。"
+	anthropicToolImageFallbackNotice    = "[工具返回了图片内容，但当前在线模型以纯文本模式运行，已自动降级为文本占位继续执行]"
+)
+
+type anthropicRequestError struct {
+	code    string
+	message string
+}
+
+func (e *anthropicRequestError) Error() string {
+	return e.message
+}
+
+type anthropicTranslationResult struct {
+	payload             map[string]any
+	allowedToolNames    map[string]struct{}
+	toolSchemas         map[string]map[string]any
+	zeroParamTools      map[string]struct{}
+	forbidAllTools      bool
+	hasToolResultImages bool
+}
+
 func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	key, ok := s.authenticateV1(w, r, "messages", "anthropic")
@@ -39,7 +62,29 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "anthropic", started) {
 		return
 	}
-	isStream, _ := payload["stream"].(bool)
+
+	isStream := false
+	if rawStream, exists := payload["stream"]; exists {
+		if rawStream == nil {
+			delete(payload, "stream")
+		} else if b, ok := rawStream.(bool); ok {
+			isStream = b
+		} else {
+			writeAnthropicErrorWithCode(w, http.StatusBadRequest, "字段 stream 必须为布尔类型", "invalid_request")
+			return
+		}
+	}
+
+	translated, tErr := translateAnthropicRequest(payload, isStream, false)
+	if tErr != nil {
+		var reqErr *anthropicRequestError
+		if errors.As(tErr, &reqErr) {
+			writeAnthropicErrorWithCode(w, http.StatusBadRequest, reqErr.message, reqErr.code)
+		} else {
+			writeAnthropicErrorWithCode(w, http.StatusBadRequest, tErr.Error(), "invalid_request")
+		}
+		return
+	}
 
 	cfg, _ := s.GetConfig(r.Context())
 	targets, strategy, rErr := s.resolveModelTargetsWithConfig(r.Context(), cfg, modelName, "chat", key.AllowedModels)
@@ -65,7 +110,19 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	oaiPayload := translateAnthropicToOpenAI(payload, isStream)
+	oaiPayload := translated.payload
+	var fallbackTranslated *anthropicTranslationResult
+	getFallbackPayload := func() map[string]any {
+		if fallbackTranslated == nil {
+			fb, fbErr := translateAnthropicRequest(payload, isStream, true)
+			if fbErr != nil {
+				return nil
+			}
+			fallbackTranslated = &fb
+		}
+		return fallbackTranslated.payload
+	}
+
 	maxAttempts := min(len(targets), max(1, cfg.MaxRetries+1))
 	timeout := EffectiveUpstreamTimeout(cfg.TimeoutSeconds, "chat")
 	streamHeaderTimeout := s.effectiveStreamHeaderTimeout(cfg.TimeoutSeconds)
@@ -77,7 +134,15 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 		target := targets[i]
 		lastNodeID = target.NodeID
 		if isStream {
-			sentHeader, sErr := s.forwardAnthropicStream(w, r, key, target, strategy, modelName, oaiPayload, streamHeaderTimeout, streamIdleTimeout, started)
+			sentHeader, sErr := s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, oaiPayload, translated, streamHeaderTimeout, streamIdleTimeout, started)
+			if sErr != nil && !sentHeader && translated.hasToolResultImages {
+				var upErr *UpstreamStatusError
+				if errors.As(sErr, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
+					if fbPayload := getFallbackPayload(); fbPayload != nil {
+						sentHeader, sErr = s.forwardAnthropicStreamWithMeta(w, r, key, target, strategy, modelName, fbPayload, *fallbackTranslated, streamHeaderTimeout, streamIdleTimeout, started)
+					}
+				}
+			}
 			if sErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
 				return
@@ -92,11 +157,23 @@ func (s *Service) handleAnthropicMessages(w http.ResponseWriter, r *http.Request
 				return
 			}
 		} else {
-			oaiResp, callErr := s.callOpenAIForAnthropic(r.Context(), target, oaiPayload, timeout)
+			activePayload := oaiPayload
+			activeMeta := translated
+			oaiResp, callErr := s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
+			if callErr != nil && translated.hasToolResultImages {
+				var upErr *UpstreamStatusError
+				if errors.As(callErr, &upErr) && isUpstreamImageUnsupportedError(upErr.StatusCode, upErr.Message) {
+					if fbPayload := getFallbackPayload(); fbPayload != nil {
+						activePayload = fbPayload
+						activeMeta = *fallbackTranslated
+						oaiResp, callErr = s.callOpenAIForAnthropic(r.Context(), target, activePayload, timeout)
+					}
+				}
+			}
 			if callErr == nil {
 				s.RecordNodeSuccess(target.NodeID)
-				thinking, text, toolUses, stopReason := extractOpenAIAssistantParts(oaiResp)
-				pTok, cTok := unaryChatUsage(oaiPayload, oaiResp)
+				thinking, text, toolUses, stopReason := extractOpenAIAssistantPartsWithMeta(oaiResp, activeMeta)
+				pTok, cTok := unaryChatUsage(activePayload, oaiResp)
 				s.writeAnthropicUnary(w, r, key, target, strategy, modelName, thinking, text, toolUses, stopReason, pTok, cTok, false, started, engineTimings(target.DeploymentID, oaiResp))
 				return
 			}
@@ -169,6 +246,52 @@ func writeAnthropicErrorWithCode(w http.ResponseWriter, statusCode int, message,
 
 // translateAnthropicToOpenAI 将克劳德协议请求体（含 system、tools、tool_choice、tool_use、tool_result、thinking）转为开放接口对话协议。
 func translateAnthropicToOpenAI(in map[string]any, stream bool) map[string]any {
+	res, _ := translateAnthropicRequest(in, stream, false)
+	return res.payload
+}
+
+func hasOpenAIToolHistory(msgs []any) bool {
+	for _, item := range msgs {
+		mm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if role, _ := mm["role"].(string); role == "tool" {
+			return true
+		}
+		if tcs, ok := mm["tool_calls"].([]any); ok && len(tcs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func appendSystemInstructionToOpenAIMessages(msgs []any, instruction string) []any {
+	if strings.TrimSpace(instruction) == "" {
+		return msgs
+	}
+	if len(msgs) > 0 {
+		if first, ok := msgs[0].(map[string]any); ok && anthropicStringField(first, "role") == "system" {
+			existing := anthropicStringField(first, "content")
+			if strings.Contains(existing, instruction) {
+				return msgs
+			}
+			if strings.TrimSpace(existing) == "" {
+				first["content"] = instruction
+			} else {
+				first["content"] = existing + "\n\n" + instruction
+			}
+			return msgs
+		}
+	}
+	out := make([]any, 0, len(msgs)+1)
+	out = append(out, map[string]any{"role": "system", "content": instruction})
+	out = append(out, msgs...)
+	return out
+}
+
+func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultImages bool) (anthropicTranslationResult, error) {
+	res := anthropicTranslationResult{}
 	msgs := make([]any, 0)
 	if sysStr, ok := in["system"].(string); ok && strings.TrimSpace(sysStr) != "" {
 		msgs = append(msgs, map[string]any{"role": "system", "content": sysStr})
@@ -193,7 +316,11 @@ func translateAnthropicToOpenAI(in map[string]any, stream bool) map[string]any {
 				continue
 			}
 			role, _ := mm["role"].(string)
-			msgs = append(msgs, translateAnthropicMessage(role, mm["content"])...)
+			converted, hasImg := translateAnthropicMessage(role, mm["content"], stripToolResultImages)
+			if hasImg {
+				res.hasToolResultImages = true
+			}
+			msgs = append(msgs, converted...)
 		}
 	}
 	msgs = repairAnthropicOpenAIToolMessages(msgs)
@@ -218,17 +345,40 @@ func translateAnthropicToOpenAI(in map[string]any, stream bool) map[string]any {
 			}
 		}
 	}
+
+	var oaiTools []any
 	var validToolNames map[string]struct{}
+	var toolSchemas map[string]map[string]any
+	var zeroParamTools map[string]struct{}
 	if rawTools, ok := in["tools"].([]any); ok && len(rawTools) > 0 {
-		oaiTools, names := translateAnthropicTools(rawTools)
+		oaiTools, validToolNames, toolSchemas, zeroParamTools = translateAnthropicTools(rawTools)
 		if len(oaiTools) > 0 {
 			out["tools"] = oaiTools
-			validToolNames = names
+			res.allowedToolNames = validToolNames
+			res.toolSchemas = toolSchemas
+			res.zeroParamTools = zeroParamTools
 		}
 	}
-	// 仅在存在有效工具定义时下发 tool_choice 与 parallel_tool_calls，避免无工具时触发上游 400 拒绝。
+
+	tcVal, disableParallel, tcErr := translateAnthropicToolChoice(in["tool_choice"], validToolNames)
+	if tcErr != nil {
+		res.payload = out
+		return res, tcErr
+	}
+
 	if len(validToolNames) > 0 {
-		if tcVal, disableParallel := translateAnthropicToolChoice(in["tool_choice"], validToolNames); tcVal != nil || disableParallel {
+		if tcStr, ok := tcVal.(string); ok && tcStr == "none" {
+			res.forbidAllTools = true
+			if !hasOpenAIToolHistory(msgs) {
+				// 历史不含工具交互时直接移除 tools 与 tool_choice，消除开源模型在 tool_choice=none 下的空回复黑洞。
+				delete(out, "tools")
+				delete(out, "tool_choice")
+				delete(out, "parallel_tool_calls")
+			} else {
+				out["tool_choice"] = "none"
+				out["messages"] = appendSystemInstructionToOpenAIMessages(msgs, anthropicToolChoiceNoneSystemPrompt)
+			}
+		} else {
 			if tcVal != nil {
 				out["tool_choice"] = tcVal
 			}
@@ -236,8 +386,12 @@ func translateAnthropicToOpenAI(in map[string]any, stream bool) map[string]any {
 				out["parallel_tool_calls"] = false
 			}
 		}
+	} else if tcStr, ok := tcVal.(string); ok && tcStr == "none" {
+		res.forbidAllTools = true
 	}
-	return out
+
+	res.payload = out
+	return res, nil
 }
 
 func isAnthropicServerManagedTool(toolType string) bool {
@@ -293,6 +447,9 @@ func normalizeAnthropicToolParametersSchema(raw any) map[string]any {
 	}
 	cloned := make(map[string]any, len(src)+2)
 	maps.Copy(cloned, src)
+	if inlined := inlineLocalSchemaRefs(cloned); inlined != nil {
+		cloned = inlined
+	}
 	typ, _ := cloned["type"].(string)
 	typ = strings.TrimSpace(typ)
 	if typ == "" {
@@ -307,9 +464,13 @@ func normalizeAnthropicToolParametersSchema(raw any) map[string]any {
 	return cloned
 }
 
-func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}) {
+func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}, map[string]map[string]any, map[string]struct{}) {
 	oaiTools := make([]any, 0, len(rawTools))
 	validNames := make(map[string]struct{}, len(rawTools))
+	toolSchemas := make(map[string]map[string]any, len(rawTools))
+	zeroParamTools := make(map[string]struct{})
+	nameToPos := make(map[string]int, len(rawTools))
+
 	for _, item := range rawTools {
 		tm, ok := item.(map[string]any)
 		if !ok {
@@ -334,56 +495,80 @@ func translateAnthropicTools(rawTools []any) ([]any, map[string]struct{}) {
 			continue
 		}
 		desc, _ := tm["description"].(string)
+		normSchema := normalizeAnthropicToolParametersSchema(schema)
 		fn := map[string]any{
 			"name":        name,
 			"description": desc,
-			"parameters":  normalizeAnthropicToolParametersSchema(schema),
+			"parameters":  normSchema,
 		}
-		oaiTools = append(oaiTools, map[string]any{"type": "function", "function": fn})
+		entry := map[string]any{"type": "function", "function": fn}
+		if pos, dup := nameToPos[name]; dup {
+			// 同名工具定义按裁剪名确定性去重（后者覆盖前者且保留原顺序）。
+			oaiTools[pos] = entry
+		} else {
+			nameToPos[name] = len(oaiTools)
+			oaiTools = append(oaiTools, entry)
+		}
 		validNames[name] = struct{}{}
+		toolSchemas[name] = normSchema
+		if isZeroParamToolSchema(normSchema) {
+			zeroParamTools[name] = struct{}{}
+		} else {
+			delete(zeroParamTools, name)
+		}
 	}
-	return oaiTools, validNames
+	return oaiTools, validNames, toolSchemas, zeroParamTools
 }
 
-func translateAnthropicToolChoice(rawChoice any, validNames map[string]struct{}) (choice any, disableParallel bool) {
+func translateAnthropicToolChoice(rawChoice any, validNames map[string]struct{}) (choice any, disableParallel bool, err error) {
 	if rawChoice == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	if s, ok := rawChoice.(string); ok {
 		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "auto":
-			return "auto", false
-		case "any", "required":
-			return "required", false
+			return "auto", false, nil
+		case "any":
+			if len(validNames) == 0 {
+				return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: "tool_choice 为 any 时必须至少声明一个有效工具"}
+			}
+			return "required", false, nil
 		case "none":
-			return "none", false
+			return "none", false, nil
 		default:
-			return nil, false
+			return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: "字段 tool_choice 仅支持 auto、any、none 或 tool"}
 		}
 	}
 	tc, ok := rawChoice.(map[string]any)
 	if !ok {
-		return nil, false
+		return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: "字段 tool_choice 格式非法，必须为对象"}
 	}
 	choiceType := strings.ToLower(strings.TrimSpace(anthropicStringField(tc, "type")))
 	disable, _ := tc["disable_parallel_tool_use"].(bool)
 	switch choiceType {
 	case "auto":
-		return "auto", disable
+		return "auto", disable, nil
 	case "any":
-		return "required", disable
+		if len(validNames) == 0 {
+			return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: "tool_choice 为 any 时必须至少声明一个有效工具"}
+		}
+		return "required", disable, nil
 	case "none":
-		return "none", false
+		return "none", false, nil
 	case "tool":
 		tn := strings.TrimSpace(anthropicStringField(tc, "name"))
-		if tn != "" {
-			if _, exists := validNames[tn]; exists {
-				return map[string]any{"type": "function", "function": map[string]any{"name": tn}}, disable
-			}
+		if tn == "" {
+			return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: "tool_choice 为 tool 时必须提供非空的工具名称 name"}
 		}
-		return nil, disable
+		if len(validNames) == 0 {
+			return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: "tool_choice 指定调用工具时必须先在 tools 中声明有效工具"}
+		}
+		if _, exists := validNames[tn]; !exists {
+			return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("tool_choice 指定的工具「%s」未在 tools 中声明", tn)}
+		}
+		return map[string]any{"type": "function", "function": map[string]any{"name": tn}}, disable, nil
 	default:
-		return nil, disable
+		return nil, false, &anthropicRequestError{code: "invalid_tool_choice", message: "字段 tool_choice.type 仅支持 auto、any、none 或 tool"}
 	}
 }
 
@@ -393,6 +578,58 @@ func anthropicStringField(m map[string]any, key string) string {
 	}
 	v, _ := m[key].(string)
 	return v
+}
+
+func hasDSMLTagText(s string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.Contains(s, "<｜DSML｜") ||
+		strings.Contains(s, "｜DSML｜") ||
+		strings.Contains(s, "<|DSML|") ||
+		strings.Contains(s, "|DSML|")
+}
+
+func containsDSMLArtifact(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return hasDSMLTagText(x)
+	case map[string]any:
+		for k, val := range x {
+			if hasDSMLTagText(k) || containsDSMLArtifact(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			if containsDSMLArtifact(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sanitizeZeroParamToolInput 针对零参数工具清理模型误吐的同名垃圾键、DSML 内部标签或 additionalProperties=false 多余键。
+func sanitizeZeroParamToolInput(toolName string, inputObj map[string]any, schema map[string]any) map[string]any {
+	if len(inputObj) == 0 {
+		return map[string]any{}
+	}
+	if containsDSMLArtifact(inputObj) {
+		return map[string]any{}
+	}
+	if schema != nil {
+		if addProps, ok := schema["additionalProperties"].(bool); ok && !addProps {
+			return map[string]any{}
+		}
+	}
+	trimmedTool := strings.TrimSpace(toolName)
+	for k := range inputObj {
+		if trimmedTool != "" && strings.EqualFold(strings.TrimSpace(k), trimmedTool) {
+			return map[string]any{}
+		}
+	}
+	return inputObj
 }
 
 // sanitizeAnthropicToolID 将工具调用编号清洗为符合克劳德协议 `^[a-zA-Z0-9_-]+$` 且单响应内唯一的合法标识。
@@ -525,19 +762,20 @@ func translateAnthropicImageBlock(bm map[string]any) (map[string]any, bool) {
 	}
 }
 
-func translateAnthropicMessage(role string, rawContent any) []any {
+func translateAnthropicMessage(role string, rawContent any, stripToolResultImages bool) ([]any, bool) {
 	if s, ok := rawContent.(string); ok {
-		return []any{map[string]any{"role": role, "content": s}}
+		return []any{map[string]any{"role": role, "content": s}}, false
 	}
 	blocks, ok := rawContent.([]any)
 	if !ok {
-		return []any{map[string]any{"role": role, "content": ""}}
+		return []any{map[string]any{"role": role, "content": ""}}, false
 	}
 
 	textChunks := make([]string, 0, len(blocks))
 	thinkingChunks := make([]string, 0)
 	multimodalParts := make([]any, 0, len(blocks))
 	hasImage := false
+	hasToolResultImages := false
 	toolCalls := make([]any, 0)
 	toolResults := make([]any, 0)
 	for _, b := range blocks {
@@ -591,14 +829,23 @@ func translateAnthropicMessage(role string, rawContent any) []any {
 				}
 			}
 			if len(images) > 0 {
-				if strings.TrimSpace(contentText) == "" {
-					contentText = "[工具返回了图片，详见紧随其后的用户消息]"
+				hasToolResultImages = true
+				if stripToolResultImages {
+					if strings.TrimSpace(contentText) == "" {
+						contentText = anthropicToolImageFallbackNotice
+					} else {
+						contentText += "\n" + anthropicToolImageFallbackNotice
+					}
 				} else {
-					contentText += "\n[工具附带图片详见紧随其后的用户消息]"
-				}
-				hasImage = true
-				for _, img := range images {
-					multimodalParts = append(multimodalParts, img)
+					if strings.TrimSpace(contentText) == "" {
+						contentText = "[工具返回了图片，详见紧随其后的用户消息]"
+					} else {
+						contentText += "\n[工具附带图片详见紧随其后的用户消息]"
+					}
+					hasImage = true
+					for _, img := range images {
+						multimodalParts = append(multimodalParts, img)
+					}
 				}
 			}
 			toolResults = append(toolResults, map[string]any{
@@ -628,7 +875,7 @@ func translateAnthropicMessage(role string, rawContent any) []any {
 		}
 		out = append(out, msg)
 	}
-	return out
+	return out, hasToolResultImages
 }
 
 // repairAnthropicOpenAIToolMessages 校验并兜底修复跨消息的 tool_calls 与 role:"tool" 配对，
@@ -882,6 +1129,10 @@ func mapAnthropicStopReason(rawFinishReason string, hasToolUses bool) string {
 }
 
 func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, toolUses []map[string]any, stopReason string) {
+	return extractOpenAIAssistantPartsWithMeta(resp, anthropicTranslationResult{})
+}
+
+func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTranslationResult) (thinking, text string, toolUses []map[string]any, stopReason string) {
 	choices, ok := resp["choices"].([]any)
 	if !ok || len(choices) == 0 {
 		return "", "", nil, "end_turn"
@@ -900,18 +1151,37 @@ func extractOpenAIAssistantParts(resp map[string]any) (thinking, text string, to
 
 	usedIDs := make(map[string]struct{})
 	appendToolCall := func(rawID string, fn map[string]any) {
-		if fn == nil {
+		if fn == nil || meta.forbidAllTools {
 			return
 		}
 		name := strings.TrimSpace(anthropicStringField(fn, "name"))
 		if name == "" {
 			return
 		}
+		// 若本次请求声明了工具白名单，过滤掉上游幻觉或截断产生的未声明幽灵工具。
+		if len(meta.allowedToolNames) > 0 {
+			if _, allowed := meta.allowedToolNames[name]; !allowed {
+				return
+			}
+		}
+		inputObj := normalizeAnthropicToolInputObject(fn["arguments"])
+		var schema map[string]any
+		if meta.toolSchemas != nil {
+			schema = meta.toolSchemas[name]
+		}
+		if schema != nil {
+			if unwrapped := unwrapStringifiedSchemaFields(inputObj, schema); unwrapped != nil {
+				inputObj = unwrapped
+			}
+		}
+		if _, isZero := meta.zeroParamTools[name]; isZero {
+			inputObj = sanitizeZeroParamToolInput(name, inputObj, schema)
+		}
 		toolUses = append(toolUses, map[string]any{
 			"type":  "tool_use",
 			"id":    sanitizeAnthropicToolID(rawID, usedIDs),
 			"name":  name,
-			"input": normalizeAnthropicToolInputObject(fn["arguments"]),
+			"input": inputObj,
 		})
 	}
 

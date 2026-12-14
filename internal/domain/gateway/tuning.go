@@ -181,6 +181,9 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 			strings.Contains(low, "too many tokens") {
 			errCode = "context_length_exceeded"
 			friendlyHint = "（输入超出模型当前上下文上限，请精简对话历史或在「我的在线模型」调大上下文窗口）"
+		} else if isUpstreamImageUnsupportedError(statusCode, reason) {
+			errCode = "image_not_supported"
+			friendlyHint = "（当前在线模型以纯文本模式运行，不支持图片或多模态视觉输入，请移除图片内容或切换至视觉多模态模型）"
 		} else if tcCode, tcHint := classifyToolingErrorHint(statusCode, low); tcCode != "" {
 			errCode = tcCode
 			friendlyHint = tcHint
@@ -197,7 +200,10 @@ func ClassifyUpstreamHTTPStatus(serviceLabel string, statusCode int, rawBody []b
 	case statusCode == 422:
 		errType = "invalid_request_error"
 		errCode = "unprocessable_entity"
-		if tcCode, tcHint := classifyToolingErrorHint(statusCode, low); tcCode != "" {
+		if isUpstreamImageUnsupportedError(statusCode, reason) {
+			errCode = "image_not_supported"
+			friendlyHint = "（当前在线模型以纯文本模式运行，不支持图片或多模态视觉输入，请移除图片内容或切换至视觉多模态模型）"
+		} else if tcCode, tcHint := classifyToolingErrorHint(statusCode, low); tcCode != "" {
 			errCode = tcCode
 			friendlyHint = tcHint
 		}
@@ -282,6 +288,7 @@ func classifyEmbeddedUpstreamClientError(serviceLabel string, errVal any) *Upstr
 		case typ == "invalid_request_error" || typ == "badrequesterror" || typ == "bad_request_error" ||
 			typ == "validation_error" || typ == "requestvalidationerror" ||
 			codeStr == "invalid_request_error" || codeStr == "bad_request" || codeStr == "invalid_request" ||
+			isUpstreamImageUnsupportedError(400, msg) ||
 			strings.Contains(lowMsg, "--enable-auto-tool-choice") ||
 			strings.Contains(lowMsg, "--tool-call-parser") ||
 			strings.Contains(lowMsg, "requires --jinja"):
