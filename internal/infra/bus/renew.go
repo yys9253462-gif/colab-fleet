@@ -323,11 +323,13 @@ func (b *MemoryBus) TryLockLease(ctx context.Context, key string, ttl, maxHold t
 	if ctx != nil && ctx.Err() != nil {
 		return nil, false, ctx.Err()
 	}
-	if b != nil && b.closeCh == nil {
+	var closeCh <-chan struct{}
+	if b != nil {
 		b.mu.Lock()
 		if !b.closed && b.closeCh == nil {
 			b.closeCh = make(chan struct{})
 		}
+		closeCh = b.closeCh
 		b.mu.Unlock()
 	}
 	cleanKey := strings.TrimSpace(key)
@@ -338,7 +340,7 @@ func (b *MemoryBus) TryLockLease(ctx context.Context, key string, ttl, maxHold t
 
 	lease, stop := startRenewal(renewalConfig{
 		ctx:           ctx,
-		busCloseCh:    b.closeCh,
+		busCloseCh:    closeCh,
 		ttl:           ttl,
 		maxHold:       maxHold,
 		leaseDeadline: acquiredAt.Add(ttl),

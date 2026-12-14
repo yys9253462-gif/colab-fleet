@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -66,7 +67,8 @@ type DistLock interface {
 }
 
 type memorySubEntry struct {
-	stop func() bool
+	sendMu sync.Mutex
+	stop   func() bool
 }
 
 type memoryLockEntry struct {
@@ -83,6 +85,7 @@ type MemoryBus struct {
 	locks       map[string]memoryLockEntry
 	closed      bool
 
+	discarded atomic.Uint64
 	closeOnce sync.Once
 	closeCh   chan struct{}
 	wg        sync.WaitGroup
@@ -100,14 +103,6 @@ func NewMemoryBus() *MemoryBus {
 func (b *MemoryBus) isClosed() bool {
 	if b == nil {
 		return true
-	}
-	if b.closeCh != nil {
-		select {
-		case <-b.closeCh:
-			return true
-		default:
-			return false
-		}
 	}
 	b.mu.RLock()
 	closed := b.closed
@@ -144,22 +139,27 @@ func (b *MemoryBus) Publish(_ context.Context, topic string, payload []byte) err
 		return fmt.Errorf("事件发布失败：%w", ErrBusClosed)
 	}
 	subs := b.subscribers[cleanTopic]
-	for ch := range subs {
+	for ch, sub := range subs {
+		// 同一订阅的淘汰与入队为一个操作，其他订阅仍可并发发布。
+		sub.sendMu.Lock()
 		select {
 		case ch <- ev:
 		default:
 			select {
 			case <-ch:
+				b.discarded.Add(1)
 			default:
 			}
-			select {
-			case ch <- ev:
-			default:
-			}
+			// 订阅通道带缓冲且仅当前发布者可写，消费者只能腾出更多位置。
+			ch <- ev
 		}
+		sub.sendMu.Unlock()
 	}
 	return nil
 }
+
+// DiscardedEvents 返回慢订阅累计淘汰的旧事件数。
+func (b *MemoryBus) DiscardedEvents() uint64 { return b.discarded.Load() }
 
 // Subscribe 订阅指定主题并返回一个只读事件通道与取消订阅清理函数。
 // 采用 Go 1.21+ context.AfterFunc 注册取消回调并在主动 cancel 或总线关闭时解绑，彻底杜绝匿名常驻协程泄漏。
