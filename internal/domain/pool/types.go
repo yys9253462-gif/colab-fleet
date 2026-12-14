@@ -50,6 +50,7 @@ type TelemetrySnapshot struct {
 
 // NodeOut 为混合算力池单节点对外脱敏视图（绝不包含明文私钥、SSH 密码或代理令牌）。
 type NodeOut struct {
+	gpuSampleRevision        int64
 	vramUsedObserved         bool
 	gpuUtilObserved          bool
 	remoteEligible           bool

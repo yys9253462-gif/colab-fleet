@@ -160,7 +160,7 @@ func (s *Service) SetNodeTemperature(nodeID string, tempC float64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	tempC = RoundFloat(tempC, 1)
-	if _, err := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET gpu_temperature_c=?
+	if _, err := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,gpu_temperature_c=?
 		WHERE id=? AND status IN ('running','warm') AND (gpu_temperature_c IS NULL OR gpu_temperature_c<>?)`,
 		tempC, nodeID, tempC); err != nil {
 		log.Printf("保存节点温度失败：%s", SanitizeLogError(err.Error(), 200))
@@ -169,7 +169,7 @@ func (s *Service) SetNodeTemperature(nodeID string, tempC float64) {
 
 const nodeSelectColumns = `
 	SELECT n.id, n.name, n.note, n.source_type, n.account_id, COALESCE(a.alias, ''),
-	       n.gpu_type, n.vram_total_gb, n.vram_used_gb, n.vram_used_observed, n.gpu_util_observed, n.disk_total_gb, n.disk_used_gb,
+	       n.gpu_type, n.vram_total_gb, n.vram_used_gb, n.vram_used_observed, n.gpu_util_observed,n.gpu_sample_revision, n.disk_total_gb, n.disk_used_gb,
 	       n.gpu_util_percent, n.gpu_temperature_c, n.cu_per_hour, n.status, n.lock_holder, n.locked_at,
 	       n.warm_ttl_seconds, n.idle_seconds, n.endpoint_url,
 	       n.ssh_host, n.ssh_port, n.ssh_user, n.ssh_auth_type, n.ssh_credential_encrypted,
@@ -366,7 +366,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 	)
 	err := rows.Scan(
 		&n.ID, &n.Name, &n.Note, &n.SourceType, &accountID, &n.AccountAlias,
-		&n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.vramUsedObserved, &n.gpuUtilObserved, &n.DiskTotalGB, &n.DiskUsedGB,
+		&n.GPUType, &n.VRAMTotalGB, &n.VRAMUsedGB, &n.vramUsedObserved, &n.gpuUtilObserved, &n.gpuSampleRevision, &n.DiskTotalGB, &n.DiskUsedGB,
 		&n.GPUUtilPercent, &n.GPUTemperatureC, &n.CUPerHour, &n.Status, &lockHolder, &lockedAt,
 		&n.WarmTTLSeconds, &n.IdleSeconds, &endpointURL,
 		&sshHost, &n.SSHPort, &sshUser, &sshAuthType, &sshCredEnc,
@@ -602,6 +602,7 @@ func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (Nod
 	activeMode := string(s.effectiveMode(ctx))
 	nowISO := s.nowISO()
 	var claimed bool
+	var out NodeOut
 	err := db.RunWithRetry(ctx, 5, func() error {
 		claimed = false
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
@@ -670,6 +671,25 @@ func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (Nod
 		if affected == 0 {
 			return nil
 		}
+		// 在提交前读取脱敏快照。回查失败与认领一起回滚，避免返回错误但留下独占锁。
+		rows, err := tx.QueryContext(ctx, nodeSelectColumns+`WHERE n.id=?`, cleanNodeID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			return ErrNodeNotFound
+		}
+		out, err = s.scanNodeRow(rows)
+		if err != nil {
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
@@ -679,8 +699,7 @@ func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (Nod
 	if err != nil || !claimed {
 		return NodeOut{}, false, err
 	}
-	out, err := s.GetNode(ctx, cleanNodeID)
-	return out, err == nil, err
+	return out, true, nil
 }
 
 // UnlockNodeByHolder 按预期持有者执行原子比较并交换（CAS）释放独占锁（供 MCP WithNodeUnlocker 等并发路径使用）：
@@ -871,7 +890,7 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 	}
 
 	if req.VRAMTotalGB != nil || telemetryRequested {
-		sets = append(sets, "last_heartbeat_at = ?")
+		sets = append(sets, "last_heartbeat_at = ?", "gpu_revision=gpu_revision+1", "gpu_sample_revision=gpu_revision+1")
 		args = append(args, nowISO)
 	}
 	sets = append(sets, "updated_at = ?")
@@ -890,8 +909,14 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		} else if telemetryRequested {
 			whereClause += " AND status <> 'stopped'"
 		}
+		// 认证方式和凭据必须基于同一快照更新，避免并发修改令校验失效。
+		writeArgs := args
+		if existing.SourceType == "ssh" && (req.SSHAuthType != nil || req.SSHCredential != nil || needInvalidateTunnel) {
+			whereClause += " AND COALESCE(ssh_auth_type,'')=? AND COALESCE(ssh_host,'')=? AND COALESCE(ssh_user,'')=? AND ssh_port=?"
+			writeArgs = append(args, derefStr(existing.SSHAuthType), derefStr(existing.SSHHost), derefStr(existing.SSHUser), existing.SSHPort)
+		}
 		q := "UPDATE pool_nodes SET " + strings.Join(sets, ", ") + whereClause
-		res, execErr := tx.ExecContext(ctx, q, args...)
+		res, execErr := tx.ExecContext(ctx, q, writeArgs...)
 		if execErr != nil {
 			return execErr
 		}
@@ -955,9 +980,8 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		}
 		*sets = append(*sets, "ssh_host = ?")
 		*args = append(*args, h)
+		endpointChanged = endpointChanged || nextHost != h
 		nextHost = h
-		sshChanged = true
-		endpointChanged = true
 	}
 	if req.SSHPort != nil {
 		if *req.SSHPort < 1 || *req.SSHPort > 65535 {
@@ -965,9 +989,8 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		}
 		*sets = append(*sets, "ssh_port = ?")
 		*args = append(*args, *req.SSHPort)
+		endpointChanged = endpointChanged || nextPort != *req.SSHPort
 		nextPort = *req.SSHPort
-		sshChanged = true
-		endpointChanged = true
 	}
 	if req.SSHUser != nil {
 		u := strings.TrimSpace(*req.SSHUser)
@@ -976,9 +999,8 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		}
 		*sets = append(*sets, "ssh_user = ?")
 		*args = append(*args, u)
+		endpointChanged = endpointChanged || nextUser != u
 		nextUser = u
-		sshChanged = true
-		endpointChanged = true
 	}
 	if req.SSHAuthType != nil {
 		at := strings.ToLower(strings.TrimSpace(*req.SSHAuthType))
@@ -987,11 +1009,16 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		}
 		*sets = append(*sets, "ssh_auth_type = ?")
 		*args = append(*args, at)
+		if nextAuthType != at && strings.TrimSpace(derefStr(req.SSHCredential)) == "" {
+			return false, false, fmt.Errorf("%w: 切换 SSH 认证方式必须提供新的对应凭据", ErrInvalidInput)
+		}
 		nextAuthType = at
-		sshChanged = true
 	}
 	if req.SSHCredential != nil && strings.TrimSpace(*req.SSHCredential) != "" {
 		cleanCred := strings.TrimSpace(*req.SSHCredential)
+		if nextAuthType == "password" && strings.Contains(cleanCred, "PRIVATE KEY-----") {
+			return false, false, fmt.Errorf("%w: 私钥不可用作 SSH 密码", ErrInvalidInput)
+		}
 		if nextAuthType == "key" {
 			if keyErr := colab.ValidateSSHPrivateKey(cleanCred); keyErr != nil {
 				return false, false, fmt.Errorf("%w: %s", ErrInvalidInput, keyErr.Error())
@@ -1004,17 +1031,8 @@ func (s *Service) appendSSHUpdates(ctx context.Context, existing NodeOut, sets *
 		*sets = append(*sets, "ssh_credential_encrypted = ?")
 		*args = append(*args, enc)
 		sshChanged = true
-	} else if req.SSHAuthType != nil && nextAuthType == "key" {
-		// 仅切换认证方式为 key 但未提供新私钥时，校验既有加密凭据确实为合法私钥。
-		var oldEnc string
-		if qErr := s.store.SQL.QueryRowContext(ctx, `SELECT COALESCE(ssh_credential_encrypted, '') FROM pool_nodes WHERE id = ?`, existing.ID).Scan(&oldEnc); qErr == nil && strings.TrimSpace(oldEnc) != "" {
-			if oldPlain, dErr := s.vault.Decrypt(oldEnc); dErr == nil {
-				if keyErr := colab.ValidateSSHPrivateKey(oldPlain); keyErr != nil {
-					return false, false, fmt.Errorf("%w: 切换为私钥认证时请同步提供合法私钥：%s", ErrInvalidInput, keyErr.Error())
-				}
-			}
-		}
 	}
+	sshChanged = sshChanged || endpointChanged
 	if endpointChanged && nextHost != "" && nextUser != "" {
 		*sets = append(*sets, "endpoint_url = ?")
 		*args = append(*args, fmt.Sprintf("ssh://%s@%s:%d", nextUser, nextHost, nextPort))

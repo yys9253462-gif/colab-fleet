@@ -28,19 +28,7 @@ type SettlementPlan struct {
 
 // parseISOUTC 解析统一 UTC ISO 时间文本，兼容标准 RFC3339 与带小数秒格式。
 func parseISOUTC(raw string) (time.Time, bool) {
-	if raw == "" {
-		return time.Time{}, false
-	}
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		"2006-01-02T15:04:05Z",
-		"2006-01-02 15:04:05",
-	} {
-		if t, err := time.Parse(layout, raw); err == nil {
-			return t.UTC(), true
-		}
-	}
-	return time.Time{}, false
+	return core.ParseUTCTimestamp(raw)
 }
 
 // ComputeStopSettlement 执行防双重记账结算计算：
@@ -89,48 +77,20 @@ func ComputeStopSettlement(
 			sinceTime = candidate
 		}
 	}
-	sinceISO := sinceTime.Format("2006-01-02T15:04:05Z")
-
-	// The reconciled balance already incorporates the entire interval up to an
-	// unexplained adjustment. Its GPU share is unknown. Estimate only the tail.
-	var adjustment sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(created_at) FROM ledger_records
-		WHERE account_id=? AND mode='live' AND balance_adjustment_cu <> 0
-		  AND created_at >= ? AND created_at <= ?`,
-		accountID, sinceISO, nowUTC.Format(time.RFC3339)).Scan(&adjustment); err != nil {
+	charges, adjustment, err := cu.StopCharges(ctx, tx, accountID, nodeID, LiveBalanceSyncLedgerNotePrefix, sinceTime, nowUTC)
+	if err != nil {
 		return SettlementPlan{}, err
 	}
-	if at, valid := parseISOUTC(adjustment.String); valid && (!hasCreated || !at.Before(createdAt)) {
-		elapsedMin = math.Min(4320, math.Max(0, nowUTC.Sub(at).Minutes()))
+	if !adjustment.IsZero() {
+		elapsedMin = math.Min(4320, math.Max(0, nowUTC.Sub(adjustment).Minutes()))
 		estimatedCU = RoundFloat(elapsedMin*cuPerHour/60, 4)
-	} else {
-		adjustment = sql.NullString{}
 	}
 	var alreadySynced float64
-	// 旧数据缺少节点编号时，按该笔入账时段内同账号各卡费率分摊，避免每张卡都抵扣整笔。
-	err := tx.QueryRowContext(
-		ctx,
-		`SELECT COALESCE(SUM(CASE WHEN l.node_id IS NOT NULL THEN l.cu_consumed ELSE
-		   l.cu_consumed * CAST(? AS DOUBLE PRECISION) / (CAST(? AS DOUBLE PRECISION) +
-		   (SELECT COALESCE(SUM(p.cu_per_hour),0) FROM pool_nodes p WHERE p.account_id=l.account_id AND p.mode=l.mode
-		    AND p.source_type='colab' AND p.id<>? AND p.cu_per_hour>0 AND p.created_at<=l.created_at
-		    AND (p.status IN ('running','warm','orphan') OR (p.status='stopped' AND COALESCE(NULLIF(p.stopped_at,''), p.updated_at)>=l.created_at)))) END), 0.0)
-		 FROM ledger_records l
-		 WHERE account_id = ?
-		   AND mode = 'live'
-		   AND note LIKE ?
-		   AND created_at >= ? AND created_at <= ?
-		   AND (?='' OR created_at > ?)
-		   AND (node_id = ? OR node_id IS NULL)`,
-		cuPerHour, cuPerHour, nodeID, accountID,
-		LiveBalanceSyncLedgerNotePrefix+"%",
-		sinceISO, nowUTC.Format(time.RFC3339),
-		adjustment.String,
-		adjustment.String,
-		nodeID,
-	).Scan(&alreadySynced)
-	if err != nil {
-		return SettlementPlan{}, fmt.Errorf("查询已同步官方实扣流水失败: %w", err)
+	for _, c := range charges {
+		if !adjustment.IsZero() && !c.At.After(adjustment) {
+			continue
+		}
+		alreadySynced += c.Amount * cuPerHour / (cuPerHour + c.OtherRates)
 	}
 	alreadySynced = RoundFloat(alreadySynced, 4)
 
@@ -394,5 +354,18 @@ func writeAuditInTx(ctx context.Context, execer interface {
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		"aud-"+uuid.NewString()[:12], actor, action, resource, status, detail, metaRaw, nowISO,
 	)
+	return err
+}
+
+// 停机、扫描和同步统一先锁账号再锁节点。已删除账号不阻断停机。
+func lockSettlementAccount(ctx context.Context, tx *sql.Tx, dialect db.Dialect, account string) error {
+	if dialect != db.DialectPostgres || account == "" {
+		return nil
+	}
+	var id string
+	err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id=? FOR UPDATE", account).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
 	return err
 }

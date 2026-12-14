@@ -83,6 +83,9 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 		defer tx.Rollback()
 		plan = SettlementPlan{}
 		if retainFor72h {
+			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, account); err != nil {
+				return err
+			}
 			// 等待官方清单时可能刚完成一次心跳、换绑或重新纳管，晚到的结论不能覆盖更新的在线证据。
 			var name, gpuType string
 			var cuPerHour float64
@@ -95,7 +98,8 @@ func (s *Service) ReconcileNode(ctx context.Context, id, actor string) (Reconcil
 				    locked_at = NULL,
 				    proxy_token_encrypted = '',
 				    jupyter_kernel_id = NULL,
-				    vram_used_gb = 0.0,
+				    gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
+ vram_used_gb = 0.0,
 				    gpu_util_percent = 0.0,
 				    vram_used_observed = FALSE,
 				    gpu_util_observed = FALSE,

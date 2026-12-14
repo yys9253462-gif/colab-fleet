@@ -2,12 +2,14 @@
 package accounts
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -308,34 +310,24 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 	if err != nil || previous.at.IsZero() {
 		return 0, err
 	}
-	sinceISO := formatISOUTC(previous.at)
+	end, ok := parseISOUTC(nowISO)
+	if !ok {
+		return 0, ErrInvalidInput
+	}
 	seen := make(map[string]bool, len(previous.observedStopIDs))
 	for _, id := range previous.observedStopIDs {
 		seen[id] = true
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id,node_id,gpu_type,cu_consumed,created_at FROM ledger_records
-        WHERE account_id=? AND mode='live' AND created_at>=? AND created_at<=?
-          AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))
-        ORDER BY created_at DESC,id DESC`, accountID, sinceISO, nowISO, settlementNotePrefix+"%", settlementOffsetNotePrefix+"%")
+	estimates := []settlementEntry{}
+	entries, err := settlementEntries(ctx, tx, accountID, previous.at, end, settlementNotePrefix, settlementOffsetNotePrefix)
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-	type estimate struct {
-		id, gpu string
-		node    sql.NullString
-		amount  float64
-	}
-	var estimates []estimate
 	var pending float64
-	for rows.Next() {
-		var e estimate
-		var stamp string
-		if err := rows.Scan(&e.id, &e.node, &e.gpu, &e.amount, &stamp); err != nil {
-			return 0, err
-		}
+	slices.Reverse(entries)
+	for _, e := range entries {
 		// 同秒冲回已和观测一起提交。旧观测没有采样边界时，不推测同秒先后。
-		if stamp == sinceISO && (previous.observedStopIDs == nil || seen[e.id] || e.amount < 0) {
+		if e.at.Equal(previous.at) && (previous.observedStopIDs == nil || seen[e.id] || e.amount < 0) {
 			continue
 		}
 		e.amount = round4(e.amount)
@@ -343,9 +335,6 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 		if e.amount > 0 {
 			estimates = append(estimates, e)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return 0, err
 	}
 	amount := round4(min(positiveDiff, pending))
 	if amount <= LiveBalanceSyncLedgerMinDelta {
@@ -393,8 +382,7 @@ func lookupStoppedNodeForDelayedBillingTx(
 	}
 
 	stopExpr := poolNodeStopTimeColumnExpr(ctx, tx)
-	prevISO := formatISOUTC(previousAt)
-	nowISO := formatISOUTC(now)
+
 	elapsed := now.Sub(previousAt)
 
 	type rawStopRow struct {
@@ -467,37 +455,30 @@ func lookupStoppedNodeForDelayedBillingTx(
 		}
 	}
 
-	// 1. 本次观测区间内新建并确认停机的唯一云卡。
-	if elapsed > 0 {
-		intervalRows, err := queryStopped(
-			`SELECT id, gpu_type, cu_per_hour, created_at, COALESCE(runtime_started_at,''), `+stopExpr+`
-			 FROM pool_nodes
-			 WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1
-			   AND created_at>=? AND `+stopExpr+`>=created_at AND `+stopExpr+`<=?`,
-			accountID, prevISO, nowISO,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if len(intervalRows) == 1 {
-			if cand := buildCandidate(intervalRows[0], 0, true); cand != nil {
-				return cand, nil
-			}
-		}
-	}
-
-	// 2. 回溯 72 小时停机保护窗查找延迟出账停机卡。
-	windowStartISO := formatISOUTC(now.Add(-stoppedNodeSettlementWindow))
-	windowRows, err := queryStopped(
-		`SELECT id, gpu_type, cu_per_hour, created_at, COALESCE(runtime_started_at,''), `+stopExpr+`
-		 FROM pool_nodes
-		 WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1
-		   AND `+stopExpr+`>=? AND `+stopExpr+`<=?
-		 ORDER BY `+stopExpr+` DESC, id ASC`,
-		accountID, windowStartISO, nowISO,
-	)
+	// 旧库时间可能带偏移或空格，不能直接在 SQL 中按原文截断窗口。
+	all, err := queryStopped(`SELECT id,gpu_type,cu_per_hour,created_at,COALESCE(runtime_started_at,''),`+stopExpr+`
+ FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live' AND status='stopped' AND verified_stopped=1`, accountID)
 	if err != nil {
 		return nil, err
+	}
+	var intervalRows, windowRows []rawStopRow
+	windowStart := now.Add(-stoppedNodeSettlementWindow)
+	for _, r := range all {
+		stop, ok := parseISOUTC(r.stoppedAt)
+		if !ok || stop.After(now) {
+			continue
+		}
+		if !stop.Before(windowStart) {
+			windowRows = append(windowRows, r)
+		}
+		if start, ok := parseISOUTC(r.createdAt); ok && elapsed > 0 && !start.Before(previousAt) && !stop.Before(start) {
+			intervalRows = append(intervalRows, r)
+		}
+	}
+	if len(intervalRows) == 1 {
+		if cand := buildCandidate(intervalRows[0], 0, true); cand != nil {
+			return cand, nil
+		}
 	}
 	if len(windowRows) == 0 {
 		return nil, nil
@@ -505,34 +486,17 @@ func lookupStoppedNodeForDelayedBillingTx(
 
 	// 按时间顺序统计 72 小时内每个节点尚未被后续实扣抵消的停机估算冲回净额。
 	pendingByNode := make(map[string]float64, len(windowRows))
-	ledRows, err := tx.QueryContext(ctx, `SELECT node_id, cu_consumed, note FROM ledger_records
-		WHERE account_id=? AND mode='live' AND node_id IS NOT NULL AND created_at>=? AND created_at<=?
-		  AND ((note LIKE ? AND cu_consumed<0) OR (note LIKE ? AND cu_consumed>0))
-		ORDER BY created_at ASC, id ASC`,
-		accountID, windowStartISO, nowISO, settlementOffsetNotePrefix+"%", LiveBalanceSyncLedgerNotePrefix+"%")
+	entries, err := settlementEntries(ctx, tx, accountID, windowStart, now, LiveBalanceSyncLedgerNotePrefix, settlementOffsetNotePrefix)
 	if err != nil {
 		return nil, err
 	}
-	for ledRows.Next() {
-		var nodeID, note string
-		var consumed float64
-		if scanErr := ledRows.Scan(&nodeID, &consumed, &note); scanErr != nil {
-			_ = ledRows.Close()
-			return nil, scanErr
+	for _, e := range entries {
+		if !e.node.Valid {
+			continue
 		}
-		if strings.HasPrefix(note, settlementOffsetNotePrefix) && consumed < 0 {
-			pendingByNode[nodeID] = round4(pendingByNode[nodeID] + (-consumed))
-		} else if strings.HasPrefix(note, LiveBalanceSyncLedgerNotePrefix) && consumed > 0 {
-			pendingByNode[nodeID] = round4(math.Max(0, pendingByNode[nodeID]-consumed))
-		}
+		id := e.node.String
+		pendingByNode[id] = round4(math.Max(0, pendingByNode[id]-e.amount))
 	}
-	if closeErr := ledRows.Close(); closeErr != nil {
-		return nil, closeErr
-	}
-	if err := ledRows.Err(); err != nil {
-		return nil, err
-	}
-
 	var matchedByOffset []rawStopRow
 	for _, r := range windowRows {
 		if pendingByNode[r.id] > LiveBalanceSyncLedgerMinDelta {
@@ -636,16 +600,29 @@ func writeBalanceSyncLedgerTx(
 		var recentID, recentGPU, createdAt string
 		var recentRate float64
 		var candidateCount int
-		scanErr := tx.QueryRowContext(
-			ctx,
-			`SELECT id, gpu_type, cu_per_hour, created_at, COUNT(*) OVER ()
-			 FROM pool_nodes
-			 WHERE account_id = ? AND source_type = 'colab' AND mode = 'live' AND `+stopExpr+` >= ? AND `+stopExpr+` <= ?
-			 ORDER BY `+stopExpr+` DESC
-			 LIMIT 1`,
-			accountID, previousISO, nowISO,
-		).Scan(&recentID, &recentGPU, &recentRate, &createdAt, &candidateCount)
-		if scanErr == nil && candidateCount == 1 {
+		from, okFrom := parseISOUTC(previousISO)
+		to, okTo := parseISOUTC(nowISO)
+		recentRows, qErr := tx.QueryContext(ctx, `SELECT id,gpu_type,cu_per_hour,created_at,`+stopExpr+` FROM pool_nodes WHERE account_id=? AND source_type='colab' AND mode='live'`, accountID)
+		if qErr != nil {
+			return 0, qErr
+		}
+		for recentRows.Next() {
+			var id, gpu, created, stamp string
+			var rate float64
+			if err := recentRows.Scan(&id, &gpu, &rate, &created, &stamp); err != nil {
+				recentRows.Close()
+				return 0, err
+			}
+			if at, ok := parseISOUTC(stamp); ok && okFrom && okTo && !at.Before(from) && !at.After(to) {
+				candidateCount++
+				recentID, recentGPU, recentRate, createdAt = id, gpu, rate, created
+			}
+		}
+		recentRows.Close()
+		if err := recentRows.Err(); err != nil {
+			return 0, err
+		}
+		if candidateCount == 1 {
 			rate := officialRate
 			if rate <= 0 {
 				rate = recentRate
@@ -654,9 +631,7 @@ func writeBalanceSyncLedgerTx(
 				recentGPU = "Colab-Cloud"
 			}
 			allocs = append(allocs, allocItem{nodeID: sql.NullString{String: recentID, Valid: true}, gpuType: recentGPU, cu: round4(deltaConsumed), rate: rate, createdAt: createdAt})
-		} else if scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
-			return 0, scanErr
-		} else if errors.Is(scanErr, sql.ErrNoRows) {
+		} else if candidateCount == 0 {
 			// 本次观测区间未命中时回溯 72 小时停机保护窗。
 			nowTime, okNow := parseISOUTC(nowISO)
 			prevTime, okPrev := parseISOUTC(previousISO)
@@ -799,4 +774,40 @@ func writeBalanceSyncLedgerTx(
 		loggedTotal = round4(loggedTotal + cuVal)
 	}
 	return loggedTotal, nil
+}
+
+type settlementEntry struct {
+	id, gpu string
+	node    sql.NullString
+	amount  float64
+	at      time.Time
+}
+
+func settlementEntries(ctx context.Context, tx *sql.Tx, account string, start, end time.Time, positive, negative string) ([]settlementEntry, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,node_id,gpu_type,cu_consumed,created_at FROM ledger_records WHERE account_id=? AND mode='live'
+ AND substr(trim(created_at),1,10) BETWEEN ? AND ?
+ AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))`, account, start.UTC().AddDate(0, 0, -1).Format(time.DateOnly), end.UTC().AddDate(0, 0, 1).Format(time.DateOnly), positive+"%", negative+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []settlementEntry
+	for rows.Next() {
+		var e settlementEntry
+		var raw string
+		if err := rows.Scan(&e.id, &e.node, &e.gpu, &e.amount, &raw); err != nil {
+			return nil, err
+		}
+		if at, ok := parseISOUTC(raw); ok && !at.Before(start) && !at.After(end) {
+			e.at = at
+			entries = append(entries, e)
+		}
+	}
+	slices.SortFunc(entries, func(a, b settlementEntry) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	return entries, rows.Err()
 }

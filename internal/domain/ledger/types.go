@@ -321,7 +321,11 @@ func MaskWebhookURL(raw string) string {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return "***"
 	}
-	base := strings.ToLower(u.Scheme) + "://" + u.Host
+	base := strings.ToLower(u.Scheme) + "://"
+	if u.User != nil {
+		base += "***@"
+	}
+	base += u.Host
 	// 路径任何一段都可能是凭据（如 Telegram 的 /bot<TOKEN>/sendMessage、Slack 的 /services/T../B../xxx），一律整体隐藏。
 	if u.Path != "" && u.Path != "/" {
 		return base + "/***"

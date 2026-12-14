@@ -43,6 +43,7 @@ type remoteRecord struct {
 	sourceHeartbeatAt     string
 	sourceVRAMObserved    bool
 	sourceGPUUtilObserved bool
+	sampleRevision        int64
 	data                  RemoteNodeObservation
 }
 
@@ -52,6 +53,7 @@ type pendingRemoteProbe struct {
 	sourceHeartbeatAt     string
 	sourceVRAMObserved    bool
 	sourceGPUUtilObserved bool
+	sampleRevision        int64
 }
 
 type remoteNodeCache struct {
@@ -210,6 +212,7 @@ func (s *Service) observeRemoteNode(n *NodeOut, schedule bool) {
 			sourceHeartbeatAt:     n.LastHeartbeatAt,
 			sourceVRAMObserved:    n.vramUsedObserved,
 			sourceGPUUtilObserved: n.gpuUtilObserved,
+			sampleRevision:        n.gpuSampleRevision,
 		})
 		s.dispatchRemoteLocked(c)
 		rec = c.records[k]
@@ -219,7 +222,7 @@ func (s *Service) observeRemoteNode(n *NodeOut, schedule bool) {
 		return
 	}
 	data, at := rec.data, rec.observed
-	rowChanged := (rec.sourceUpdatedAt != "" && n.UpdatedAt != rec.sourceUpdatedAt) ||
+	rowChanged := rec.sampleRevision != n.gpuSampleRevision || (rec.sourceUpdatedAt != "" && n.UpdatedAt != rec.sourceUpdatedAt) ||
 		(rec.sourceHeartbeatAt != "" && n.LastHeartbeatAt != rec.sourceHeartbeatAt) ||
 		(n.vramUsedObserved && !rec.sourceVRAMObserved) ||
 		(n.gpuUtilObserved && !rec.sourceGPUUtilObserved)
@@ -277,6 +280,17 @@ func (s *Service) refreshObservation(c *remoteNodeCache, item pendingRemoteProbe
 	data, err := c.probe(ctx, k.RemoteNodeTarget)
 	if err == nil {
 		data = cleanRemoteObservation(data)
+		if s.store != nil {
+			for _, stamp := range []*time.Time{&data.StartedAt, &data.EstimatedAt} {
+				if stamp.IsZero() {
+					continue
+				}
+				blocked, checkErr := hasStoppedEndpointAtOrAfter(ctx, s.store.SQL, k.AccountID, "live", k.Endpoint, *stamp)
+				if blocked || checkErr != nil {
+					*stamp = time.Time{}
+				}
+			}
+		}
 		if started := data.StartedAt; s.store != nil && s.remote.Load() == c && started.Unix() > 0 && !started.After(s.nowUTC()) {
 			// 仅明确开卡回执允许持久化。匹配原节点、纳管时刻和别名，防止旧回执回填到重建实例。
 			// 持久化独立使用写锁重试且与内存观测解耦，写库瞬时受阻时绝不丢弃刚采集的远端模型与遥测样本。
@@ -307,7 +321,8 @@ func (s *Service) refreshObservation(c *remoteNodeCache, item pendingRemoteProbe
 		return
 	}
 	// 对齐秒级精度，与库内秒级 updated_at / last_heartbeat_at 同口径比较，根治同秒重置或心跳被旧观测反杀。
-	rec.observed = s.nowUTC().Truncate(time.Second)
+	rec.observed = rec.attempted.Truncate(time.Second)
+	rec.sampleRevision = item.sampleRevision
 	rec.sourceUpdatedAt = item.sourceUpdatedAt
 	rec.sourceHeartbeatAt = item.sourceHeartbeatAt
 	rec.sourceVRAMObserved = item.sourceVRAMObserved
@@ -345,6 +360,9 @@ func applyRemoteObservation(n *NodeOut, data RemoteNodeObservation, observed tim
 }
 
 func applyRemoteObservationWithChangeHint(n *NodeOut, data RemoteNodeObservation, observed time.Time, rowChangedSinceProbe bool) {
+	if rowChangedSinceProbe {
+		return
+	}
 	obsSec := observed.UTC().Truncate(time.Second)
 	if n.RuntimeStartedAt == nil {
 		created, ok := parseISOUTC(n.CreatedAt)

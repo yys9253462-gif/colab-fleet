@@ -67,7 +67,7 @@ func Settle(ctx context.Context, exec executor, accountID string, amount float64
 	var fallback float64
 	if len(bs) == 0 {
 		err := exec.QueryRowContext(ctx, `SELECT cu_balance FROM accounts WHERE id = ?`, accountID).Scan(&fallback)
-		if errors.Is(err, sql.ErrNoRows) && amount <= 0 {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, 0, 0, nil
 		}
 		if err != nil {

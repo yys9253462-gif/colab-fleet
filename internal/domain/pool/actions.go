@@ -36,7 +36,18 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		return StopNodeResult{}, err
 	}
 	defer unguard()
+	// 保护登记前可能已有其他请求认领。主库复查后再执行远端操作。
+	var holder string
+	if err := s.store.SQL.QueryRowContext(ctx, "SELECT COALESCE(lock_holder,'') FROM pool_nodes WHERE id=? AND mode=? AND created_at=?", node.ID, activeMode, node.CreatedAt).Scan(&holder); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return StopNodeResult{}, ErrNodeNotFound
+		}
+		return StopNodeResult{}, err
+	}
 	if !req.Force {
+		if strings.TrimSpace(holder) != "" {
+			return StopNodeResult{}, ErrNodeStateConflict
+		}
 		if err := s.checkActiveTrainingOnNode(ctx, node.ID); err != nil {
 			return StopNodeResult{}, err
 		}
@@ -97,6 +108,9 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		}
 		defer tx.Rollback()
 
+		if err := lockSettlementAccount(ctx, tx, s.store.Dialect, derefStr(node.AccountID)); err != nil {
+			return err
+		}
 		verifiedFlag := 0
 		if verifiedStopped {
 			verifiedFlag = 1
@@ -109,10 +123,11 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			     keep_alive_enabled = 0, verified_stopped = ?,
 			     proxy_token_encrypted = CASE WHEN ? = 1 THEN '' ELSE proxy_token_encrypted END,
 			     jupyter_kernel_id = CASE WHEN ? = 1 THEN NULL ELSE jupyter_kernel_id END,
-			     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+			     gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
+ vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
 			     gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 			     updated_at = ?
-			 WHERE id = ? AND mode = ? AND status <> 'stopped'`, nowISO, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID, activeMode)
+			 WHERE id = ? AND mode = ? AND status <> 'stopped' AND (? OR TRIM(COALESCE(lock_holder,''))='')`, nowISO, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID, activeMode, req.Force)
 		if err != nil {
 			return err
 		}
@@ -124,6 +139,15 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		cascaded = 0
 		var confirmed int64
 		if changed == 0 {
+			if !req.Force {
+				var locked bool
+				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id=? AND TRIM(COALESCE(lock_holder,''))<>'')", node.ID).Scan(&locked); err != nil {
+					return err
+				}
+				if locked {
+					return ErrNodeStateConflict
+				}
+			}
 			if verifiedStopped {
 				upgrade, err := tx.ExecContext(ctx, `UPDATE pool_nodes
 					SET verified_stopped = 1,
@@ -132,7 +156,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 					    proxy_token_encrypted = '', jupyter_kernel_id = NULL,
 					    gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 					    updated_at = ?
-					WHERE id = ? AND mode = ? AND status = 'stopped' AND verified_stopped = 0`, nowISO, nowISO, node.ID, activeMode)
+					WHERE id = ? AND mode = ? AND status = 'stopped' AND verified_stopped = 0 AND (? OR TRIM(COALESCE(lock_holder,''))='')`, nowISO, nowISO, node.ID, activeMode, req.Force)
 				if err != nil {
 					return err
 				}

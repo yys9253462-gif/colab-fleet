@@ -132,13 +132,17 @@ func (s *Service) markVanishedCloudNodes(ctx context.Context, accountID, mode st
 				return txErr
 			}
 			defer tx.Rollback()
+			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, accountID); err != nil {
+				return err
+			}
 			var gpuType string
 			var cuPerHour float64
 			execErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
 				SET status = 'stopped',
 				    stopped_at = COALESCE(NULLIF(stopped_at, ''), ?),
 				    verified_stopped = 1, keep_alive_enabled = 0, lock_holder = NULL, locked_at = NULL,
-				    vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+				    gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
+ vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
 				    proxy_token_encrypted = '', jupyter_kernel_id = NULL,
 				    gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 				    updated_at = ?

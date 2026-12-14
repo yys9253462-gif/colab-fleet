@@ -15,12 +15,13 @@ func ParseUTCTimestamp(raw string) (time.Time, bool) {
 	if clean == "" {
 		return time.Time{}, false
 	}
-	layouts := []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02T15:04:05Z",
-		"2006-01-02 15:04:05",
+	if len(clean) >= 19 && (clean[10] == ' ' || clean[10] == 't') {
+		clean = clean[:10] + "T" + clean[11:]
 	}
+	if strings.HasSuffix(clean, "z") {
+		clean = clean[:len(clean)-1] + "Z"
+	}
+	layouts := []string{time.RFC3339Nano, "2006-01-02T15:04:05-0700", "2006-01-02T15:04:05"}
 	for _, layout := range layouts {
 		if t, err := time.Parse(layout, clean); err == nil {
 			return t.UTC(), true

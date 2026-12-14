@@ -186,6 +186,9 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 		var commonCols []string
 		if dstStore != nil && dstStore.SQL != nil {
 			commonCols = intersectColumns(srcCols, dstColsByTable[table])
+			if table == "pool_nodes" && slices.Contains(commonCols, "status") && !slices.Contains(dstColsByTable[table], "stopped_at") {
+				return nil, errors.New("目标显卡池缺少 stopped_at，请先完成数据库升级再迁移")
+			}
 		} else {
 			commonCols = srcCols
 		}
@@ -271,7 +274,7 @@ func migrateTable(
 ) (TableReport, int, int, error) {
 	tr := TableReport{Table: table, SourcePresent: true}
 	selectSQL := fmt.Sprintf("SELECT %s FROM %s", strings.Join(cols, ", "), table)
-	if table == "pool_nodes" && !dryRun && slices.Contains(cols, "status") {
+	if table == "pool_nodes" && slices.Contains(cols, "id") && slices.Contains(cols, "status") {
 		var err error
 		selectSQL, cols, err = legacyPoolNodeSelect(ctx, srcDB, cols)
 		if err != nil {
@@ -518,22 +521,22 @@ func resolveAccountProfileDir(srcDir, accID, cliProfileDir string) (string, erro
 	profilesRoot := filepath.Join(srcDir, "cli_profiles")
 	raw := strings.TrimSpace(cliProfileDir)
 	if raw != "" {
-		if filepath.IsAbs(raw) {
-			cleaned := filepath.Clean(raw)
-			if rel, relErr := filepath.Rel(srcDir, cleaned); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return cleaned, nil
-			}
-			base := filepath.Base(cleaned)
-			if base == "" || base == "." || base == ".." || strings.ContainsAny(base, `/\`) {
-				return "", fmt.Errorf("账号 %s 的 cli_profile_dir 路径非法: %q", accID, raw)
-			}
-			return filepath.Join(profilesRoot, base), nil
-		}
-		slashed := filepath.ToSlash(raw)
+		slashed := strings.ReplaceAll(raw, "\\", "/")
 		for _, seg := range strings.Split(slashed, "/") {
 			if seg == ".." {
 				return "", fmt.Errorf("账号 %s 的 cli_profile_dir 包含非法上级路径跳转: %q", accID, raw)
 			}
+		}
+		if filepath.IsAbs(raw) || strings.HasPrefix(slashed, "/") || (len(slashed) > 2 && slashed[1:3] == ":/") {
+			cleaned := filepath.Clean(filepath.FromSlash(slashed))
+			if rel, relErr := filepath.Rel(profilesRoot, cleaned); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return cleaned, nil
+			}
+			base := filepath.Base(cleaned)
+			if base == "" || base == "." || base == ".." || strings.Contains(base, ":") || strings.ContainsAny(base, `/\`) {
+				return "", fmt.Errorf("账号 %s 的 cli_profile_dir 路径非法: %q", accID, raw)
+			}
+			return filepath.Join(profilesRoot, base), nil
 		}
 		cleanedRel := filepath.Clean(filepath.FromSlash(slashed))
 		if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {

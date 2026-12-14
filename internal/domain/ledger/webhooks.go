@@ -71,7 +71,9 @@ func validateWebhookURL(raw string) error {
 // 避免将路径中间合法包含 "***" 的真实新回调地址误判为脱敏掩码。
 func isMaskedWebhookURL(raw string) bool {
 	clean := strings.TrimSpace(raw)
-	return clean == "***" || strings.HasSuffix(clean, "/***") || strings.HasSuffix(clean, "?***")
+	u, err := url.Parse(clean)
+	maskedUser := err == nil && u.User != nil && u.User.Username() == "***"
+	return maskedUser || clean == "***" || strings.HasSuffix(clean, "/***") || strings.HasSuffix(clean, "?***")
 }
 
 func (s *Service) decodeStoredWebhooks(raw string) ([]storedWebhookItem, error) {

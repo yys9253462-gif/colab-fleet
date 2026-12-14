@@ -32,7 +32,7 @@ const utcTimelineKeySQL = `CASE WHEN length(created_at) >= 19
 // utcTimelineIsCanonicalSQL 判断 created_at 是否已属于可由 utcTimelineKeySQL 准确归一化的合法零偏移 UTC 文本。
 // 凡含非零时区偏移（如 +08:00 / -08:00）、小写 z、平年 2 月 29 日、4 月 31 日或异常格式的行均返回假，
 // 供上层自动切换精确 UTC 解析，既不破坏迁移 0025 索引命中，又保证跨时区与脏日期严格勾稽。
-const utcTimelineIsCanonicalSQL = `(length(created_at) >= 19
+const utcTimelineIsCanonicalSQL = `(CASE WHEN length(created_at) >= 19
  AND substr(created_at,5,1)='-' AND substr(created_at,8,1)='-'
  AND substr(created_at,11,1) IN ('T',' ') AND substr(created_at,14,1)=':' AND substr(created_at,17,1)=':'
  AND ltrim(substr(created_at,1,4)||substr(created_at,6,2)||substr(created_at,9,2)||
@@ -42,10 +42,10 @@ const utcTimelineIsCanonicalSQL = `(length(created_at) >= 19
  AND (substr(created_at,20) IN ('','Z','+00:00','-00:00') OR
       (substr(created_at,20,1) IN ('.',',') AND substr(created_at,21,1) BETWEEN '0' AND '9'
        AND ltrim(substr(created_at,21),'0123456789') IN ('','Z','+00:00','-00:00')))
- AND NOT (substr(created_at,6,2) IN ('04','06','09','11') AND substr(created_at,9,2)='31')
+ THEN NOT (substr(created_at,6,2) IN ('04','06','09','11') AND substr(created_at,9,2)='31')
  AND NOT (substr(created_at,6,2)='02' AND (substr(created_at,9,2)>'29' OR
      (substr(created_at,9,2)='29' AND (CAST(substr(created_at,1,4) AS INTEGER)%4<>0 OR
-         (substr(created_at,3,2)='00' AND CAST(substr(created_at,1,4) AS INTEGER)%400<>0))))))`
+         (substr(created_at,3,2)='00' AND CAST(substr(created_at,1,4) AS INTEGER)%400<>0))))) ELSE FALSE END)`
 
 const utcTimelineOrderSQL = "(" + utcTimelineKeySQL + ") DESC, id DESC"
 const utcTimelineWindowSQL = "(" + utcTimelineKeySQL + ") >= ? AND (" + utcTimelineKeySQL + ") < ?"

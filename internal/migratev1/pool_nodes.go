@@ -42,8 +42,18 @@ func legacyPoolNodeSelect(ctx context.Context, src *sql.DB, cols []string) (stri
 			fields[i] = "n." + col
 		}
 	}
+	// 一代部分表没有时钟列，目标表要求非空。保留未知时间为空串，不借用导入时刻。
+	clock := func(col string) string {
+		if slices.Contains(cols, col) {
+			return "COALESCE(" + col + ",'') AS " + col
+		}
+		cols = append(cols, col)
+		fields = append(fields, "''")
+		return "'' AS " + col
+	}
+	created, updated := clock("created_at"), clock("updated_at")
 	query := `WITH pool_nodes AS (
-        SELECT id, status, created_at, updated_at, ` + known + ` AS stopped_at FROM main.pool_nodes
+        SELECT id, status, ` + created + ", " + updated + `, ` + known + ` AS stopped_at FROM main.pool_nodes
     ), audit_logs AS (` + audit + `)
     SELECT ` + strings.Join(fields, ", ") + ` FROM main.pool_nodes AS n
     LEFT JOIN (` + times + `) AS s ON s.id=n.id`

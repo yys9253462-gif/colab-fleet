@@ -290,16 +290,16 @@ func (s *Service) executeKeepAliveForNode(
 	var sourceType string
 	type observedRoute struct{ created, alias, url, token string }
 	var before observedRoute
-	var presence, ticket int64
+	var presence, ticket, gpuTicket int64
 	var zeroCUT4 bool
 	// 数据库签发顺序在不同服务和同一秒内也唯一；网络探测不持有事务或锁。
 	if err := db.RunWithRetry(ctx, 5, func() error {
-		return s.store.SQL.QueryRowContext(ctx, `UPDATE pool_nodes SET heartbeat_revision=heartbeat_revision+1
+		return s.store.SQL.QueryRowContext(ctx, `UPDATE pool_nodes SET heartbeat_revision=heartbeat_revision+1,gpu_revision=gpu_revision+1
 			WHERE id=? AND mode=? AND (NOT ? OR keep_alive_enabled=1)
 			AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=? AND status IN ('running','warm')
-			RETURNING source_type, colab_presence_revision, heartbeat_revision, zero_cu_t4, keep_alive_count,
+			RETURNING source_type, colab_presence_revision, heartbeat_revision,gpu_revision, zero_cu_t4, keep_alive_count,
 				created_at,COALESCE(cli_session_name,''),COALESCE(proxy_url,''),COALESCE(proxy_token_encrypted,'')`,
-			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &zeroCUT4, &prevCount, &before.created, &before.alias, &before.url, &before.token)
+			nodeID, mode, automatic, accountID, colabEp).Scan(&sourceType, &presence, &ticket, &gpuTicket, &zeroCUT4, &prevCount, &before.created, &before.alias, &before.url, &before.token)
 	}); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			var exists bool
@@ -328,6 +328,8 @@ func (s *Service) executeKeepAliveForNode(
 		CLISessionName:      cliSess,
 		Mode:                mode,
 	})
+	now = s.nowUTC()
+	nowISO = now.Format(time.RFC3339)
 	if err != nil {
 		res.SessionGone = false
 		res.ErrorMessage = err.Error()
@@ -341,6 +343,9 @@ func (s *Service) executeKeepAliveForNode(
 				return txErr
 			}
 			defer tx.Rollback()
+			if err := lockSettlementAccount(ctx, tx, s.store.Dialect, accountID); err != nil {
+				return err
+			}
 			var dbNodeName, gpuType, dbCreatedAt string
 			var cuPerHour float64
 			err := tx.QueryRowContext(
@@ -351,7 +356,8 @@ func (s *Service) executeKeepAliveForNode(
 				     keep_alive_enabled = 0, verified_stopped = 1,
 				     lock_holder = NULL, locked_at = NULL,
 				     proxy_token_encrypted = '', jupyter_kernel_id = NULL,
-				     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+				     gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
+ vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
 				     last_keep_alive_error = '云端会话已终止回收', heartbeat_failed_at=NULL, gpu_temperature_c=NULL, updated_at = ?
 				 WHERE id = ? AND mode=? AND COALESCE(account_id,'')=? AND COALESCE(colab_endpoint,'')=?
 				   AND status IN ('running','warm') AND heartbeat_revision=? AND colab_presence_revision-keep_alive_count=?
@@ -498,7 +504,7 @@ func (s *Service) executeKeepAliveForNode(
 		}
 		if adopt {
 			times.advance(now)
-			if err := saveHeartbeatSample(ctx, tx, nodeID, ticket, times, sessionOnly, sample, token); err != nil {
+			if err := saveHeartbeatSample(ctx, tx, nodeID, ticket, gpuTicket, times, sessionOnly, sample, token); err != nil {
 				return err
 			}
 		}
@@ -543,7 +549,7 @@ func (times *heartbeatTimes) advance(now time.Time) {
 	times.updated = later(times.updated)
 }
 
-func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket int64, times heartbeatTimes, sessionOnly bool, res KeepAliveResult, encProxyToken string) error {
+func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket, gpuTicket int64, times heartbeatTimes, sessionOnly bool, res KeepAliveResult, encProxyToken string) error {
 	// df 可以单独成功。缺少 GPU 总量时用 NULL 保留已保存的 GPU 观测，完整采样的零值照常写入。
 	var gpuTotal, gpuUsed, gpuUtil, temp, diskTotal any
 	var diskUsed float64
@@ -560,6 +566,18 @@ func saveHeartbeatSample(ctx context.Context, tx *sql.Tx, nodeID string, ticket 
 		if total := RoundFloat(sample.DiskTotalGB, 2); total > 0 {
 			diskTotal = total
 			diskUsed = min(diskUsed, total)
+		}
+	}
+	if gpuTotal != nil {
+		// 心跳令牌仍应按心跳序列刷新。只丢弃比其他进程显卡采样旧的 GPU 部分。
+		result, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET gpu_sample_revision=? WHERE id=? AND gpu_sample_revision<?", gpuTicket, nodeID, gpuTicket)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			gpuTotal, gpuUsed, gpuUtil, temp = nil, nil, nil, nil
 		}
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE pool_nodes SET heartbeat_sample_revision=?, last_keep_alive_at=?, last_heartbeat_at=?,
