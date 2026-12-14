@@ -47,7 +47,9 @@ func TestTextGatewayDistinguishesCallerCancellation(t *testing.T) {
 		}
 		for _, stage := range stages {
 			t.Run(tc.name+"/"+stage, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				// 竞态检测下新建临时数据库和执行迁移可能超过五秒，不能消耗请求的取消预算。
+				h := newGatewayHarness(t, core.ModeLive)
+				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var primaryHits, backupHits atomic.Int32
 				primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +77,6 @@ func TestTextGatewayDistinguishesCallerCancellation(t *testing.T) {
 				}))
 				defer backup.Close()
 
-				h := newGatewayHarness(t, core.ModeLive)
 				var attempts []string
 				gateway.WithEndpointResolver(func(_ context.Context, id, endpoint, _ string) (string, error) {
 					attempts = append(attempts, id)
@@ -97,14 +98,16 @@ func TestTextGatewayDistinguishesCallerCancellation(t *testing.T) {
 				h.seedDeployment(t, "primary", "GPU", primary.URL, "text", "openai-chat", "live", "{}", 1, 100)
 				h.seedDeployment(t, "backup", "GPU", backup.URL, "text", "openai-chat", "live", "{}", 1, 10)
 				body := fmt.Sprintf(`{"model":"text","messages":[{"role":"user","content":"好"}],"input":"好","stream":%t}`, tc.stream)
-				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body)).WithContext(ctx)
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("Authorization", "Bearer "+createTestAPIKey(t, h))
 				rec := &textResponseRecorder{ResponseRecorder: httptest.NewRecorder()}
 				if stage == "响应头发出后取消" {
 					rec.cancelOnOK = cancel
 				}
-				h.router.ServeHTTP(rec, req)
+				requestCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+				defer stop()
+				h.router.ServeHTTP(rec, req.WithContext(requestCtx))
 
 				wantHTTP, wantLogStatus, wantNode := 499, 499, "primary"
 				wantAttempts, wantBackupHits := []string{"primary"}, int32(0)

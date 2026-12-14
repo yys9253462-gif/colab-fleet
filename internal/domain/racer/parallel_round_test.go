@@ -132,8 +132,7 @@ func TestLiveConcurrencyCountsAllocatorCallsNotRegions(t *testing.T) {
 	started := make(chan string, 6)
 	hold := make(chan struct{})
 	finish := make(chan struct{})
-	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
+	var deadline context.Context
 	env := newRacerTestEnv(t, &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
 		started <- r.RegionCode
 		wait := hold
@@ -150,6 +149,8 @@ func TestLiveConcurrencyCountsAllocatorCallsNotRegions(t *testing.T) {
 		}
 	}}, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
+	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
 	task, err := env.svc.StartTask(t.Context(), req, "test")
 	if err != nil {
 		t.Fatal(err)

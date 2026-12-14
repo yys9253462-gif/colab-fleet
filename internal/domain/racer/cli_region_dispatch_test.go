@@ -42,8 +42,7 @@ func TestNativeCLIUnconfirmedCancelsInFlightRegions(t *testing.T) {
 	req.MaxAttempts = 3
 	var calls atomic.Int32
 	all := make(chan struct{})
-	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
+	var deadline context.Context
 	env := newRacerTestEnv(t, &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
 		if calls.Add(1) == 6 {
 			close(all)
@@ -64,6 +63,9 @@ func TestNativeCLIUnconfirmedCancelsInFlightRegions(t *testing.T) {
 		}
 	}}, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
+	// 从调度请求开始计时，临时数据库的迁移不占用抢卡时限。
+	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
 	task, err := env.svc.StartTask(deadline, req, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -81,8 +83,7 @@ func TestNativeCLIUnconfirmedCancelsInFlightRegions(t *testing.T) {
 
 func TestNativeCLINoCapacityWithParallelAccounts(t *testing.T) {
 	regions, req := cliRegionFixture()
-	deadline, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
+	var deadline context.Context
 	var mu sync.Mutex
 	seen := map[string]map[string]bool{}
 	all := make(chan struct{})
@@ -112,6 +113,9 @@ func TestNativeCLINoCapacityWithParallelAccounts(t *testing.T) {
 	}}, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
 	registerTestCLIAccount(t, env, "acc-r2")
+	// 从调度请求开始计时，临时数据库的迁移不占用抢卡时限。
+	deadline, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
 	task, err := env.svc.StartTask(deadline, req, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -132,8 +136,7 @@ func TestNativeCLINoCapacityWithParallelAccounts(t *testing.T) {
 func TestNativeCLIWinnerDrainsActivePeerAcrossAccounts(t *testing.T) {
 	regions, req := cliRegionFixture()
 	req.RegionProbeConcurrency = 1
-	deadline, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
+	var deadline context.Context
 	req.GPUPriority = []string{"T4-16GB"}
 	peerStarted := make(chan struct{})
 	var calls atomic.Int32
@@ -161,6 +164,9 @@ func TestNativeCLIWinnerDrainsActivePeerAcrossAccounts(t *testing.T) {
 	env := newRacerTestEnv(t, alloc, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
 	registerTestCLIAccount(t, env, "acc-r2")
+	// 从调度请求开始计时，临时数据库的迁移不占用抢卡时限。
+	deadline, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
 	task, err := env.svc.StartTask(deadline, req, "test")
 	if err != nil {
 		t.Fatal(err)
@@ -178,8 +184,7 @@ func TestNativeCLIParallelRejectsDowngradeBeforeWin(t *testing.T) {
 	req.MinVRAMGB = 24
 	var calls atomic.Int32
 	started := make(chan struct{})
-	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
+	var deadline context.Context
 	alloc := &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
 		calls.Add(1)
 		card := cliReceipt(r, "ep-"+r.RegionCode)
@@ -197,6 +202,9 @@ func TestNativeCLIParallelRejectsDowngradeBeforeWin(t *testing.T) {
 	}}
 	env := newRacerTestEnv(t, alloc, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
+	// 从调度请求开始计时，临时数据库的迁移不占用抢卡时限。
+	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
 	task, err := env.svc.StartTask(deadline, req, "test")
 	if err != nil {
 		t.Fatal(err)
