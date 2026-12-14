@@ -126,27 +126,44 @@ class ProxySubscriptionSelectionTest(unittest.TestCase):
                 raw.fill(FIRST)
                 with page.expect_request(origin + base + "/alpha/content"):
                     save.click()
-            else:
-                select("慢故障甲.txt" if case == "迟到读取错误" else "慢甲.txt", FIRST)
-            cancel()
-            same = case == "关闭重开"
-            editor.nth(0 if same else 1).click()
-            dialog.get_by_role("heading", name="更新订阅正文 · " + ("演练甲" if same else "演练乙")).wait_for()
-            target = base + ("/alpha/content" if same else "/beta/content")
-            if not same:
-                raw.fill(SECOND)
-            if case.startswith("旧更新"):
+                # 提交期间锁定编辑器，禁止重复提交或切到另一个订阅。
+                self.assertTrue(save.is_disabled())
+                self.assertTrue(dialog.get_by_role("button", name="取消", exact=True).is_disabled())
+                page.keyboard.press("Escape")
+                settle()
+                self.assertTrue(dialog.is_visible())
+                self.assertEqual(raw.input_value(), FIRST)
+                self.assertEqual(sent, [(base + "/alpha/content", {"content": FIRST})])
                 status = 200 if case == "旧更新成功" else 503
                 payload = overview["subscriptions"][0] if status == 200 else {"detail": "甲订阅暂时不可更新"}
                 self.assertEqual(len(held), 1)
                 with page.expect_response(lambda r: r.url.endswith("/alpha/content") and r.status == status):
                     held[0].fulfill(status=status, json=payload)
+                if status == 200:
+                    dialog.wait_for(state="hidden")
+                else:
+                    dialog.get_by_role("alert").wait_for()
+                    self.assertIn(payload["detail"], dialog.get_by_role("alert").inner_text())
+                    self.assertEqual(raw.input_value(), FIRST)
+                    self.assertTrue(save.is_enabled())
+                    cancel()
+            else:
+                select("慢故障甲.txt" if case == "迟到读取错误" else "慢甲.txt", FIRST)
+                cancel()
+            same = case == "关闭重开"
+            editor.nth(0 if same else 1).click()
+            dialog.get_by_role("heading", name="更新订阅正文 · " + ("演练甲" if same else "演练乙")).wait_for()
+            target = base + ("/alpha/content" if same else "/beta/content")
+            if not same:
+                self.assertEqual(raw.input_value(), "", "乙订阅带入了甲的旧草稿")
+                raw.fill(SECOND)
+            if case.startswith("旧更新"):
                 settle()
                 page.evaluate("""() => Promise.all(document.getAnimations()
                     .filter(a => a.effect.getTiming().iterations === 1)
                     .map(a => a.finished.catch(() => {})))""")
                 self.assertTrue(dialog.is_visible(), "甲的旧更新回执关闭了乙的编辑弹窗")
-                self.assertEqual(sent[0], (base + "/alpha/content", {"content": FIRST}))
+                self.assertEqual(raw.input_value(), SECOND)
             else:
                 release()
             self.assertFalse(dialog.get_by_role("alert").is_visible(), "旧回执错误显示到了新弹窗")

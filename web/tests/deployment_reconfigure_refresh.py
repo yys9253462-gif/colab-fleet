@@ -134,7 +134,9 @@ class DeploymentReconfigureRefreshTest(unittest.TestCase):
             page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
             self.assertEqual(len(probes), count, "已失败的部署仍被轮询")
         else:
-            expect(card.get_by_text("演练重新加载", exact=True)).to_be_visible(timeout=1600)
+            # 缺少 hint 的旧探针使用当前阶段的标准文案，不能复用原模型的就绪状态。
+            expect(card.get_by_text("正在加载分片", exact=True)).to_be_visible(timeout=1600)
+            self.assertTrue(card.get_by_role("progressbar", name="加载分片", exact=True).is_visible())
             self.assertIn("starting", probes)
             dep["status"] = "running"
             page.clock.fast_forward(8500)

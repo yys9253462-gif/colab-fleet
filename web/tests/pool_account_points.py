@@ -74,8 +74,8 @@ class PoolAccountPointsTest(unittest.TestCase):
 
                         runway = "账号预计可用时长"
                         for name in ("云卡一", "云卡二", "已停止云卡"):
-                            expect(value(name, "剩余计算点")).to_have_text("120.00 CU")
-                            expect(value(name, "预计可用计算点")).to_have_text("75.00 CU")
+                            expect(value(name, "剩余计算点")).to_have_text("120.00 计算单元")
+                            expect(value(name, "预计可用计算点")).to_have_text("75.00 计算单元")
                             expect(value(name, runway)).to_have_text("5 小时")
                         expect(value("长续航卡", runway)).to_have_text("2 天 2 小时")
                         expiry = card("长续航卡").locator('[title^="开卡满 24 小时"]')
@@ -84,8 +84,8 @@ class PoolAccountPointsTest(unittest.TestCase):
                         expect(expiry).not_to_contain_text(runway)
                         expect(value("离线卡", runway)).to_have_text("暂无消耗")
                         expect(value("即将耗尽卡", runway)).to_have_text("不足 1 分钟")
-                        expect(value("零额卡", "剩余计算点")).to_have_text("0.00 CU")
-                        expect(value("零额卡", "预计可用计算点")).to_have_text("0.00 CU")
+                        expect(value("零额卡", "剩余计算点")).to_have_text("0.00 计算单元")
+                        expect(value("零额卡", "预计可用计算点")).to_have_text("0.00 计算单元")
                         expect(value("零额卡", runway)).to_have_text("0 分钟")
                         expect(value("未同步云卡", "剩余计算点")).to_have_text("待同步")
                         expect(value("未同步云卡", runway)).to_have_text("待同步")
@@ -111,9 +111,9 @@ class PoolAccountPointsTest(unittest.TestCase):
                         expect(value("云卡一", runway)).to_have_text("5 小时")
                         page.get_by_role("button", name="全部状态", exact=True).click()
                         page.clock.fast_forward(120_000)
-                        expect(value("云卡一", "预计可用计算点")).to_have_text("74.50 CU")
+                        expect(value("云卡一", "预计可用计算点")).to_have_text("74.50 计算单元")
                         expect(value("云卡一", runway)).to_have_text("4 小时 58 分钟")
-                        expect(value("云卡二", "剩余计算点")).to_have_text("120.00 CU")
+                        expect(value("云卡二", "剩余计算点")).to_have_text("120.00 计算单元")
                         self.assertEqual(details, [])
                         self.assertEqual(errors, [])
                     finally:

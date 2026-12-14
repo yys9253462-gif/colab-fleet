@@ -156,22 +156,22 @@ class DiscoveredNodeAccountPointsTest(unittest.TestCase):
                 duration = f"{dur_h} 时 {dur_m} 分" if dur_h else f"{dur_m} 分"
                 prefix = "已运行" if exact else "已纳管"
                 expect(host_card.get_by_text(re.compile("^" + prefix + r"\s*" + duration)).last).to_be_visible()
-            expected = {"时间回执晚到": ("79.67 CU", "3 小时 59 分钟"), "真实开卡晚于同步": ("82.50 CU", "4 小时 7 分钟"),
-                        "无法解析建档仍用官方时间": ("82.50 CU", "4 小时 7 分钟"), "一分钟时差可用": ("85.17 CU", "4 小时 15 分钟"),
-                        "既有准确时间": ("85.00 CU", "4 小时 15 分钟")}.get(case, ("待同步", "待同步"))
+            expected = {"时间回执晚到": ("79.67 计算单元", "3 小时 59 分钟"), "真实开卡晚于同步": ("82.50 计算单元", "4 小时 7 分钟"),
+                        "无法解析建档仍用官方时间": ("82.50 计算单元", "4 小时 7 分钟"), "一分钟时差可用": ("85.17 计算单元", "4 小时 15 分钟"),
+                        "既有准确时间": ("85.00 计算单元", "4 小时 15 分钟")}.get(case, ("待同步", "待同步"))
             for label in ("甲卡", "收录卡"):
-                self.assertEqual(values(label), ("100.00 CU", *expected))
+                self.assertEqual(values(label), ("100.00 计算单元", *expected))
             self.assertFalse(errors or writes)
             self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))
             return
 
-        expected, runway = {"先同步后发现": ("待同步", "待同步"), "先发现后同步": ("80.00 CU", "4 小时"),
-                            "发现时同步": ("80.00 CU", "4 小时"), "官方开卡时间": ("85.00 CU", "4 小时 15 分钟"),
-                            "已知零余额": ("0.00 CU", "0 分钟"), "费率未核实": ("待核对费率", "待核对费率")}[case]
+        expected, runway = {"先同步后发现": ("待同步", "待同步"), "先发现后同步": ("80.00 计算单元", "4 小时"),
+                            "发现时同步": ("80.00 计算单元", "4 小时"), "官方开卡时间": ("85.00 计算单元", "4 小时 15 分钟"),
+                            "已知零余额": ("0.00 计算单元", "0 分钟"), "费率未核实": ("待核对费率", "待核对费率")}[case]
         for label in ("甲卡", "收录卡"):
-            self.assertEqual(values(label), (f"{balance:.2f} CU", expected, runway),
+            self.assertEqual(values(label), (f"{balance:.2f} 计算单元", expected, runway),
                              "同一账号的估算必须依据可核实的开卡时间和全账号费率")
-        self.assertEqual(values("其他卡"), ("100.00 CU", "98.00 CU", "2 天 1 小时"))
+        self.assertEqual(values("其他卡"), ("100.00 计算单元", "98.00 计算单元", "2 天 1 小时"))
         self.assertFalse(card("自有卡").get_by_text("账号预计可用时长", exact=True).count())
         self.assertFalse(card("自有卡").get_by_text("距自动销卡还剩", exact=False).count())
         gpu_expiry = card("收录卡").locator('span[title*="开卡满 24 小时"]')
@@ -196,7 +196,7 @@ class DiscoveredNodeAccountPointsTest(unittest.TestCase):
             with page.expect_response(lambda r: r.url == origin + "/api/accounts" and r.ok):
                 page.clock.fast_forward(60_000)
             for label in ("甲卡", "收录卡"):
-                expect(value(label, "预计可用计算点")).to_have_text("95.00 CU")
+                expect(value(label, "预计可用计算点")).to_have_text("95.00 计算单元")
                 expect(value(label, "账号预计可用时长")).to_have_text("4 小时 45 分钟")
         self.assertFalse(errors or writes)
         self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))

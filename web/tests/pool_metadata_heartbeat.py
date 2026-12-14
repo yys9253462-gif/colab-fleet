@@ -17,9 +17,10 @@ class PoolMetadataHeartbeatTest(unittest.TestCase):
             with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, data):
                 stamp = "2026-01-02T09:37:00Z"
                 with closing(sqlite3.connect(Path(data, "nexus_v2.db"))) as db, db:
-                    db.execute("""INSERT INTO pool_nodes (id,name,source_type,gpu_type,status,mode,
+                    db.execute("""INSERT INTO pool_nodes (id,name,source_type,gpu_type,status,mode,ssh_host,ssh_user,
                         vram_total_gb,created_at,updated_at,last_heartbeat_at)
-                        VALUES ('fixture-host','自有测试卡','ssh','T4','running','simulation',16,?,?,?)""", (stamp, stamp, stamp))
+                        VALUES ('fixture-host','自有测试卡','ssh','T4','running','simulation',
+                                'fixture.example.invalid','fixture',16,?,?,?)""", (stamp, stamp, stamp))
                     db.execute("""INSERT INTO recipe_deployments(id,recipe_id,recipe_name,node_id,node_name,
                         status,mode,model_name,created_at) VALUES ('fixture-dep','model-qwen3-8b','测试配方',
                         'fixture-host','自有测试卡','running','simulation','测试模型',?)""", (stamp,))
@@ -37,13 +38,14 @@ class PoolMetadataHeartbeatTest(unittest.TestCase):
                     expect(last).to_be_visible()
                     previous = last.inner_text()
                     pool.goto(origin + "/#/gpu-pool")
-                    pool.get_by_role("button", name="编辑节点名称与备注").click()
+                    pool.get_by_role("button", name="编辑主机配置与公钥指纹", exact=True).click()
                     dialog = pool.get_by_role("dialog")
                     dialog.get_by_label("节点展示名称").fill("编辑后的测试卡")
-                    dialog.get_by_placeholder("记录承载的模型、到期提醒或网络线路说明").fill("仅更新备注")
+                    dialog.get_by_label("节点备注（可选）", exact=True).fill("仅更新备注")
                     with pool.expect_response(lambda r: r.request.method == "PATCH" and r.url.endswith("/api/pool/nodes/fixture-host")) as saved:
                         dialog.get_by_role("button", name="保存更改").click()
                     self.assertTrue(saved.value.ok)
+                    self.assertEqual(saved.value.request.post_data_json, {"name": "编辑后的测试卡", "note": "仅更新备注"})
                     node = saved.value.json()
                     self.assertEqual((node["name"], node["note"]), ("编辑后的测试卡", "仅更新备注"))
                     models.reload()

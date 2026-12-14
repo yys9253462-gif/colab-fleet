@@ -79,8 +79,8 @@ class DeploymentAccountPointsTest(unittest.TestCase):
                         def metric(name, field):
                             return card(name).get_by_text(field, exact=True).locator("..").locator("dd")
 
-                        def check_shared(name, points="1,000.00 CU", runway="2 天 2 小时"):
-                            expect(metric(name, "剩余计算点")).to_have_text("1,080.00 CU", timeout=2500)
+                        def check_shared(name, points="1,000.00 计算单元", runway="2 天 2 小时"):
+                            expect(metric(name, "剩余计算点")).to_have_text("1,080.00 计算单元", timeout=2500)
                             expect(metric(name, "预计可用计算点")).to_have_text(points)
                             expect(metric(name, "账号预计可用时长")).to_have_text(runway)
 
@@ -114,7 +114,7 @@ class DeploymentAccountPointsTest(unittest.TestCase):
                         expect(page.locator("article")).to_have_count(1)
                         check_shared("模型乙")
                         page.clock.fast_forward(120_000)
-                        check_shared("模型乙", "999.33 CU", "2 天 1 小时")
+                        check_shared("模型乙", "999.33 计算单元", "2 天 1 小时")
                         card("模型乙").get_by_role("button", name="实时日志", exact=True).click()
                         expect(card("模型乙").get_by_role("button", name="收起日志", exact=True)).to_be_visible()
                         self.assertTrue(all(url == origin + "/api/accounts" for url in account_requests))

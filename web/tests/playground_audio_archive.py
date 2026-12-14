@@ -47,7 +47,8 @@ class PlaygroundAudioArchiveTest(unittest.TestCase):
                     page.set_default_timeout(5000)
                     errors = watch_errors(page)
                     models_list = models_fixture()
-                    page.route("**/api/recipes/deployments", lambda r: r.fulfill(json={"items": models_list, "total": len(models_list)}))
+                    page.route(self.origin + "/api/recipes/deployments?status=active&limit=200",
+                               lambda r: r.fulfill(json={"items": models_list, "total": len(models_list)}))
                     page.goto(self.origin + "/#/playground?tab=" + tab + "&model=" + quote(models[0], safe=""))
                     select = page.get_by_label("选择在线模型")
                     expect(select).to_have_value(models[0])

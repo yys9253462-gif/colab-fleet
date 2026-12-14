@@ -73,6 +73,18 @@ def fixture(page, origin, data):
     return issues
 
 
+def check_unconfirmed_actions(page, card):
+    # 待复核卡不能直接移除。单独的强制移除仅针对本地记录，并要求再次确认。
+    expect(card.get_by_role("button", name="移除", exact=True)).to_have_count(0)
+    card.get_by_role("button", name="强制移除", exact=True).click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text("此操作不会向云端发送停机请求")
+    expect(dialog.get_by_role("checkbox")).not_to_be_checked()
+    expect(dialog.get_by_role("button", name="确认强制移除", exact=True)).to_be_disabled()
+    dialog.get_by_role("button", name="取消", exact=True).click()
+    expect(dialog).to_be_hidden()
+
+
 class PoolLayoutTest(unittest.TestCase):
     def test_reconcile_only_selected_cloud_card(self):
         with simulation(BINARY) as (origin, password, browser, *_):
@@ -172,7 +184,7 @@ class PoolLayoutTest(unittest.TestCase):
                 expect(page.get_by_text("显卡核对未确认，仍可能计费", exact=True)).to_be_visible()
                 expect(page.get_by_text("前往「我的在线模型」点击刷新探活", exact=False)).to_have_count(0)
                 expect(card.get_by_role("button", name="重试释放")).to_be_enabled()
-                expect(card.get_by_role("button", name="移除")).to_have_count(0)
+                check_unconfirmed_actions(page, card)
                 self.assertIn(issues, [[], ["error"]])
             finally:
                 ctx.close()
@@ -201,7 +213,7 @@ class PoolLayoutTest(unittest.TestCase):
                             search.fill(term)
                             expect(cards).to_have_count(1)
                             expect(cards.first).to_contain_text("MiniMax-H3")
-                        expect(cards.first.get_by_role("group", name="账号与续航")).to_contain_text("2,046.13 CU")
+                        expect(cards.first.get_by_role("group", name="账号与续航")).to_contain_text("2,046.13 计算单元")
                         expect(cards.first.get_by_role("progressbar", name="显存占用率")).to_have_attribute("aria-valuenow", "49")
                         expect(page.get_by_role("button", name="全部在线卡一键心跳（1）")).to_be_visible()
                         search.press("Escape")
@@ -220,7 +232,7 @@ class PoolLayoutTest(unittest.TestCase):
                         page.get_by_role("button", name="异常待复核", exact=True).click()
                         expect(cards).to_have_count(1)
                         expect(cards.first.get_by_role("button", name="重试释放")).to_be_visible()
-                        expect(cards.first.get_by_role("button", name="移除")).to_have_count(0)
+                        check_unconfirmed_actions(page, cards.first)
                         page.get_by_role("button", name="自有主机", exact=True).click()
                         expect(cards).to_have_count(0)
                         page.get_by_role("button", name="重置筛选").click()
