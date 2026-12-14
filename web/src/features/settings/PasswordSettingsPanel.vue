@@ -96,6 +96,7 @@ const changePwdMutation = useMutation({
 });
 
 function handleChangePassword(): void {
+  if (changePwdMutation.isPending.value) return;
   formError.value = "";
   if (!currentPassword.value) {
     formError.value = "请输入当前管理员口令";
@@ -126,6 +127,7 @@ function handleChangePassword(): void {
           <label class="ops-label" for="settings-currentPassword">当前口令</label>
           <div class="password-control">
             <input
+              :disabled="changePwdMutation.isPending.value"
               id="settings-currentPassword"
               v-model="currentPassword"
               :type="showCurrentPwd ? 'text' : 'password'"
@@ -149,6 +151,7 @@ function handleChangePassword(): void {
           <label class="ops-label" for="settings-newPassword">新管理员口令（至少 8 位）</label>
           <div class="password-control">
             <input
+              :disabled="changePwdMutation.isPending.value"
               id="settings-newPassword"
               v-model="newPassword"
               :type="showNewPwd ? 'text' : 'password'"
@@ -196,6 +199,7 @@ function handleChangePassword(): void {
           </div>
           <div class="password-control">
             <input
+              :disabled="changePwdMutation.isPending.value"
               id="settings-confirmPassword"
               v-model="confirmPassword"
               :aria-invalid="confirmMismatch"

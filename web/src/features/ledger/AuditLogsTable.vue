@@ -231,16 +231,16 @@ function buildCopyAudit(row: AuditLogOut): string {
     </div>
 
     <QueryErrorBanner
-      v-if="auditQuery.isError.value && items.length === 0"
+      v-if="auditQuery.isError.value"
       :message="auditQuery.error.value instanceof Error ? auditQuery.error.value.message : undefined"
       :retrying="auditQuery.isFetching.value"
       @retry="auditQuery.refetch()"
     />
-    <div v-else-if="auditQuery.isLoading.value && !items.length" role="status" class="loading-rows" aria-label="正在读取审计记录">
+    <div v-if="auditQuery.isLoading.value && !items.length" role="status" class="loading-rows" aria-label="正在读取审计记录">
       <div v-for="n in 3" :key="n" class="nexus-skeleton h-11 w-full" />
     </div>
     <EmptyState
-      v-else-if="!auditQuery.isLoading.value && items.length === 0"
+      v-else-if="!auditQuery.isError.value && !auditQuery.isLoading.value && items.length === 0"
       :title="hasActiveFilter ? '当前筛选下暂无匹配审计日志' : '所选窗口内暂无系统审计日志'"
       :description="
         hasActiveFilter
@@ -253,7 +253,7 @@ function buildCopyAudit(row: AuditLogOut): string {
       @primary="resetFilters"
     />
 
-    <template v-else>
+    <template v-else-if="items.length">
       <!-- 窄屏显示可展开的明细卡片 -->
       <div
         class="mobile-entries transition-opacity duration-150"

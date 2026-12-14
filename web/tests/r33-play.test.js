@@ -90,7 +90,12 @@ test("F13 预设上限在发请求前验证", async () => {
 test("F14 日志支持上滚暂停和重新跟随", () => {
   const src = source("RacerLogTerminal.vue");
   assert.match(src, /@scroll=/);
-  assert.match(src, /scrollHeight.*scrollTop.*clientHeight/);
+  const autoScroll=ref(true);
+  const {pauseWhenScrolledUp}=section("RacerLogTerminal.vue","function pauseWhenScrolledUp","watch(", {
+    autoScroll,logViewport:ref({scrollHeight:700,clientHeight:300,scrollTop:110})
+  },"pauseWhenScrolledUp");
+  pauseWhenScrolledUp();
+  assert.equal(autoScroll.value,false);
 });
 
 test("F15 地区启停和重试按标识独立解锁", () => {

@@ -117,7 +117,9 @@ const voxNodes = computed(() => {
     .filter((n) => n.status === "running" || n.status === "warm")
     .map((n) => ({
       id: n.id, name: n.name, gpu: n.gpu_type,
-      ...trainingAvailability(n, deployments, jobs.value, curModel.value.deployPattern)
+      ...(jobsQ.data.value && !jobsQ.isError.value
+        ? trainingAvailability(n, deployments, jobs.value, curModel.value.deployPattern)
+        : { ready: false, reason: "任务占用待核对" })
     }));
 });
 
@@ -209,6 +211,15 @@ async function toggleRecord() {
     const current = new MediaRecorder(stream);
     const chunks: Blob[] = [];
     current.ondataavailable = (ev) => ev.data.size > 0 && chunks.push(ev.data);
+    current.onerror = () => {
+      current.onstop = null;
+      current.stream.getTracks().forEach(t => t.stop());
+      if (recorder !== current) return;
+      window.clearInterval(recTimer);
+      recording.value = false;
+      recorder = null;
+      if (selection === audioSelection) ui.notify("error", "录音中断，请重新录制");
+    };
     current.onstop = () => {
       current.stream.getTracks().forEach((t) => t.stop());
       window.clearInterval(recTimer);
@@ -347,7 +358,8 @@ const usedSeconds = computed(() => Math.round(edits.value.filter((s) => s.enable
 const jobModel = computed(() => modelOf(job.value?.model));
 const drive = ref<DriveStatus | null>(null);
 const driveBusy = ref(false);
-const starting = ref(false);
+const startingIds = ref(new Set<string>());
+const starting = computed(() => startingIds.value.has(selectedId.value));
 
 let driveRequest = 0;
 watch([review, () => review.value?.saveDrive], ([draft]) => {
@@ -386,8 +398,8 @@ async function updateDrive(action: "check" | "begin" | "finish") {
 
 async function start() {
   const draft = review.value;
-  if (!draft || draft.id !== selectedId.value || starting.value) return;
-  starting.value = true;
+  if (!draft || draft.id !== selectedId.value || starting.value || actionJobs.value.has(draft.id)) return;
+  startingIds.value.add(draft.id);
   try {
     await apiFetch(`/api/training/jobs/${encodeURIComponent(draft.id)}/start`, {
       method: "POST",
@@ -404,9 +416,12 @@ async function start() {
     ui.notify("success", "已开始训练", "训练在显卡上独立运行，关掉页面也不会中断");
     await refreshAll();
   } catch (err) {
+    if (err instanceof Error && "status" in err && err.status === 409) {
+      await Promise.all([refreshAll(), nodesQ.refetch(), depsQ.refetch()]);
+    }
     ui.notify("error", "开始训练失败", err instanceof Error ? err.message : "");
   } finally {
-    starting.value = false;
+    startingIds.value.delete(draft.id);
   }
 }
 
@@ -453,7 +468,7 @@ async function cancelJob() {
 
 async function deleteJob() {
   const id = job.value?.id;
-  if (!id || id !== selectedId.value || actionJobs.value.has(id) || !confirmAction("delete")) return;
+  if (!id || id !== selectedId.value || actionJobs.value.has(id) || startingIds.value.has(id) || !confirmAction("delete")) return;
   actionJobs.value.add(id);
   try {
     await apiFetch(`/api/training/jobs/${encodeURIComponent(id)}`, { method: "DELETE", timeoutMs: 120000 });
@@ -682,9 +697,9 @@ function showTasks() {
     <TrainingOverview
       :total="jobs.length" v-bind="activity"
       :matched="voxNodes.filter(n => n.ready).length" :model="curModel.label.replace('（推荐）', '')"
-      :gpu-loading="nodesQ.isLoading.value || depsQ.isLoading.value"
+      :gpu-loading="nodesQ.isLoading.value || depsQ.isLoading.value || jobsQ.isLoading.value"
       :jobs-loading="jobsQ.isLoading.value"
-      :gpu-unavailable="!nodesQ.data.value || !depsQ.data.value"
+      :gpu-unavailable="!nodesQ.data.value || !depsQ.data.value || !jobsQ.data.value || jobsQ.isError.value"
       :jobs-unavailable="!jobsQ.data.value"
     />
 
@@ -700,7 +715,7 @@ function showTasks() {
       <div>
         <h3 class="step-heading"><span>01</span>选择训练模型</h3>
         <div class="training-models" role="group" aria-label="训练模型">
-          <button v-for="m in MODELS" :key="m.id" type="button" :aria-pressed="modelId === m.id"
+          <button v-for="m in MODELS" :disabled="creating" :key="m.id" type="button" :aria-pressed="modelId === m.id"
             class="model-choice" :data-model="m.id" @click="modelId = m.id">
             <span class="model-caption">
               <span class="model-symbol"><AudioLines aria-hidden="true" /></span>
@@ -721,19 +736,19 @@ function showTasks() {
         <div class="training-inputs">
           <label class="min-w-0 space-y-1.5">
             <span class="text-xs font-medium text-nexus-secondary">音色名</span>
-            <input v-model="name" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
+            <input v-model="name" :disabled="creating" maxlength="40" class="nexus-input" placeholder="例如：我的声音" />
             <span v-if="nameProblem" role="alert" class="block text-xs text-rose-600">{{ nameProblem }}</span>
             <span v-else class="block text-xs text-nexus-muted">训练完成后用于语音接口的 voice 参数</span>
           </label>
           <div class="min-w-0 space-y-1.5">
             <label for="training-gpu" class="text-xs font-medium text-nexus-secondary">在哪张卡上训练</label>
-            <select id="training-gpu" v-model="nodeId" class="nexus-select">
+            <select id="training-gpu" v-model="nodeId" :disabled="creating" class="nexus-select">
               <option value="" disabled>选择显卡</option>
               <option v-for="n in voxNodes" :key="n.id" :value="n.id" :disabled="!n.ready">
                 {{ maskAccountAlias(n.name, ui.privacyMask) }} · {{ n.gpu }}{{ n.ready ? "" : `（${n.reason || "未部署 " + curModel.deployHint}）` }}
               </option>
             </select>
-            <button v-if="voxNodes.length && voxNodes.every((n) => !n.ready && !n.reason)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
+            <button v-if="voxNodes.length && voxNodes.some((n) => !n.ready && !n.reason)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
               先去部署 {{ curModel.deployHint }} →
             </button>
             <span v-if="nodesQ.isError.value" class="text-xs text-rose-600 dark:text-rose-400">显卡列表读取失败，请点击上方横幅重试</span>
@@ -745,7 +760,7 @@ function showTasks() {
           </div>
           <label class="min-w-0 space-y-1.5">
             <span class="text-xs font-medium text-nexus-secondary">录音语言</span>
-            <select v-model="language" class="nexus-select">
+            <select v-model="language" :disabled="creating" class="nexus-select">
               <option value="auto">自动识别</option>
               <option value="zh">普通话</option>
               <option value="yue">粤语</option>
@@ -767,9 +782,9 @@ function showTasks() {
             <p>仅可使用你本人或已获授权的声音。请在安静环境下单人自然说话，避免背景音乐。</p>
           </div>
           <div class="record-actions">
-            <label class="nexus-btn-secondary relative min-h-11 focus-within:ring-2 focus-within:ring-nexus-accent sm:min-h-9" :class="creating || recording || converting ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
+            <label class="nexus-btn-secondary relative min-h-11 focus-within:ring-2 focus-within:ring-nexus-accent sm:min-h-9" :class="creating || recording || converting || requestingMic ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'">
               <Upload class="h-3.5 w-3.5" />选择录音文件
-              <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="sr-only" :disabled="creating || recording || converting" @change="onFile" />
+              <input type="file" accept="audio/*,.wav,.mp3,.m4a,.ogg,.webm,.flac" class="sr-only" :disabled="creating || recording || converting || requestingMic" @change="onFile" />
             </label>
             <button type="button" class="nexus-btn-secondary min-h-11 sm:min-h-9" :disabled="creating || requestingMic || converting" :class="recording ? 'border-rose-500/50 text-rose-600' : ''" @click="toggleRecord">
               <component :is="recording ? Square : Mic" class="h-3.5 w-3.5" />{{ requestingMic ? "正在打开麦克风…" : recording ? `停止录音（${fmtSec(recordSec)}）` : "现场录音" }}
@@ -882,13 +897,13 @@ function showTasks() {
           </div>
           <div class="segment-list max-h-[28rem] space-y-1.5 overflow-y-auto pr-1">
             <div v-for="(s, i) in edits" :key="s.idx" class="segment" :class="{ omitted: !s.enabled, playing: playing === `${job.id}:${s.idx}` }">
-              <input v-model="s.enabled" :aria-label="'第 ' + (i + 1) + ' 句参与训练'" type="checkbox" class="h-4 w-4 shrink-0" :title="s.enabled ? '取消勾选则不参与训练' : '勾选参与训练'" />
+              <input v-model="s.enabled" :disabled="starting" :aria-label="'第 ' + (i + 1) + ' 句参与训练'" type="checkbox" class="h-4 w-4 shrink-0" :title="s.enabled ? '取消勾选则不参与训练' : '勾选参与训练'" />
               <button type="button" class="nexus-btn-secondary shrink-0 px-1.5 py-1"
                 :aria-label="playing === `${job.id}:${s.idx}` ? '暂停试听' : '试听此句'" @click="play(job.id, s.idx)">
                 <component :is="playing === `${job.id}:${s.idx}` ? Pause : Play" class="h-3 w-3" />
               </button>
               <span class="segment-time">第 {{ i + 1 }} 句 · {{ (s.end - s.start).toFixed(1) }} 秒</span>
-              <input v-model="s.text" :aria-label="'第 ' + (i + 1) + ' 句文字'" maxlength="300" class="nexus-input min-w-0 flex-1 py-1 text-xs" />
+              <input v-model="s.text" :disabled="starting" :aria-label="'第 ' + (i + 1) + ' 句文字'" maxlength="300" class="nexus-input min-w-0 flex-1 py-1 text-xs" />
             </div>
           </div>
 
@@ -896,37 +911,37 @@ function showTasks() {
           <div class="review-settings">
             <label class="space-y-1">
               <span class="text-xs text-nexus-muted">{{ jobModel.stepsLabel }}（越多越像，也越久）</span>
-              <select v-model.number="review.steps" class="nexus-select">
+              <select v-model.number="review.steps" :disabled="starting" class="nexus-select">
                 <option v-for="o in jobModel.stepOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
               </select>
               <span class="text-[11px] text-nexus-muted">时间按 G4 显卡估算，训练期间按显卡正常计费</span>
             </label>
             <div class="space-y-1.5">
               <span class="text-xs text-nexus-muted">训练结果保存到</span>
-              <label class="flex items-center gap-2"><input v-model="review.saveServer" type="checkbox" class="h-4 w-4" />服务器（登记为「我的音色」，任何卡部署 {{ jobModel.deployHint }} 都能用；{{ jobModel.resultSize }}）</label>
-              <label class="flex items-center gap-2"><input v-model="review.saveDrive" type="checkbox" class="h-4 w-4" /><Cloud class="h-3.5 w-3.5" />该账号的谷歌云盘</label>
+              <label class="flex items-center gap-2"><input v-model="review.saveServer" :disabled="starting" type="checkbox" class="h-4 w-4" />服务器（登记为「我的音色」，任何卡部署 {{ jobModel.deployHint }} 都能用；{{ jobModel.resultSize }}）</label>
+              <label class="flex items-center gap-2"><input v-model="review.saveDrive" :disabled="starting" type="checkbox" class="h-4 w-4" /><Cloud class="h-3.5 w-3.5" />该账号的谷歌云盘</label>
               <div v-if="review.saveDrive" class="ml-6 space-y-1.5 text-xs">
                 <div v-if="driveBusy" class="flex items-center gap-1 text-nexus-muted"><Loader2 class="h-3 w-3 motion-safe:animate-spin" />处理中…</div>
                 <template v-else-if="drive?.mounted">
                   <div class="flex items-center gap-1 text-emerald-700 dark:text-emerald-300"><CheckCircle2 class="h-3.5 w-3.5" />云盘已挂载，会保存到「我的云端硬盘/星穹训练」</div>
-                  <label class="flex items-center gap-2"><input v-model="review.driveDataset" type="checkbox" class="h-3.5 w-3.5" />同时保存切好的录音和文字（训练数据）</label>
+                  <label class="flex items-center gap-2"><input v-model="review.driveDataset" :disabled="starting" type="checkbox" class="h-3.5 w-3.5" />同时保存切好的录音和文字（训练数据）</label>
                 </template>
                 <template v-else-if="drive?.pending">
                   <p class="text-nexus-muted">已打开谷歌授权页（没弹出就<a :href="safeHref(drive.auth_url)" target="_blank" rel="noopener noreferrer" class="text-nexus-accent underline">点这里</a>），登录这个账号并点「允许」，然后：</p>
-                  <button type="button" class="nexus-btn-primary px-2 py-1" @click="updateDrive('finish')">我已授权</button>
+                  <button type="button" class="nexus-btn-primary px-2 py-1" :disabled="starting" @click="updateDrive('finish')">我已授权</button>
                 </template>
                 <template v-else>
                   <p class="text-nexus-muted">{{ drive?.message || "挂载前需要完成该账号的谷歌授权。" }}</p>
                   <div class="flex flex-wrap gap-2">
-                    <button type="button" class="nexus-btn-secondary px-2 py-1" @click="updateDrive('begin')"><Cloud class="h-3.5 w-3.5" />挂载谷歌云盘</button>
-                    <button type="button" class="nexus-btn-secondary px-2 py-1" @click="updateDrive('check')"><RefreshCw class="h-3.5 w-3.5" />重新查询云盘状态</button>
+                    <button type="button" class="nexus-btn-secondary px-2 py-1" :disabled="starting" @click="updateDrive('begin')"><Cloud class="h-3.5 w-3.5" />挂载谷歌云盘</button>
+                    <button type="button" class="nexus-btn-secondary px-2 py-1" :disabled="starting" @click="updateDrive('check')"><RefreshCw class="h-3.5 w-3.5" />重新查询云盘状态</button>
                   </div>
                 </template>
               </div>
             </div>
           </div>
           <div class="training-actions">
-            <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" :disabled="actionJobs.has(job.id)" @click="deleteJob">
+            <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" :disabled="starting || actionJobs.has(job.id)" @click="deleteJob">
               <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : "删除任务" }}
             </button>
             <button type="button" class="nexus-btn-primary py-1.5" :disabled="starting || usedCount < 10 || (!review.saveServer && !review.saveDrive) || (review.saveDrive && !drive?.mounted)" @click="start">
@@ -979,7 +994,7 @@ function showTasks() {
 
         <p v-if="(job.status === 'done' || job.status === 'failed') && job.drive_path?.trim()" class="usage-tip">谷歌云盘位置：{{ job.drive_path }}</p>
         <div v-if="['done', 'failed', 'cancelled'].includes(job.status)" class="training-actions">
-          <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" :disabled="actionJobs.has(job.id)" @click="deleteJob">
+          <button type="button" class="delete-job nexus-btn-secondary py-1.5" :class="{ confirming: pendingAction === 'delete' }" :disabled="starting || actionJobs.has(job.id)" @click="deleteJob">
             <Trash2 class="h-3.5 w-3.5" />{{ pendingAction === "delete" ? "再点一次删除" : hasServerVoice ? "删除任务（音色保留）" : "删除任务" }}
           </button>
         </div>

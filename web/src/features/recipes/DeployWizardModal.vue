@@ -314,6 +314,7 @@ async function handleSubmit(): Promise<void> {
     deployError.value = "请先勾选下方替换确认，或切换为「同卡混部」/「改用空闲显卡」";
     return;
   }
+  const submittedNode = chosenNode.value;
   deploying.value = true;
   deployError.value = "";
   try {
@@ -329,10 +330,14 @@ async function handleSubmit(): Promise<void> {
       }
     });
     deployResult.value = dep;
-    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${formatDeploymentNode(dep, chosenNode.value, ui.privacyMask)}`);
+    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${formatDeploymentNode(dep, submittedNode, ui.privacyMask)}`);
     emit("deployed", dep);
   } catch (err) {
-    deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
+    if (submittedNode.id === chosenNode.value?.id) {
+      deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
+    } else {
+      ui.notify("error", "原显卡部署失败，请核对所选显卡后重试");
+    }
   } finally {
     deploying.value = false;
   }

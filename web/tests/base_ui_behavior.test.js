@@ -4,7 +4,7 @@ import { runInNewContext } from "node:vm";
 import assert from "node:assert/strict";
 import ts from "typescript";
 import * as vue from "vue";
-import { formatDeploymentNode, formatNodeLabel, maskAccountAlias, maskDeploymentText } from "../src/shared/utils/format.ts";
+import { resetNodeLabels, formatDeploymentNode, formatNodeLabel, maskAccountAlias, maskDeploymentText } from "../src/shared/utils/format.ts";
 
 test("部署日志遮盖独立短别名，同时保留引擎名、阶段计数和小数", () => {
   const message = "账号 A 主机 1 CUDA out of memory，分片 10/31，12.1 GB，1%";
@@ -106,7 +106,7 @@ test("存储禁用时授权只在内存保持，过期或跨登录不恢复，�
   const { clearSessionDrafts } = isolated("shared/utils/sessionDrafts.ts", {
     "@/features/accounts/remoteNode": {clearNodeSnapshots:()=>snapshots++},
     "@/shared/stores/draftStore": {useDraftStore:()=>({clearAllDrafts:()=>drafts++})},
-    "./pendingOAuth": pending, "./safeStorage":storage
+    "./format": { resetNodeLabels }, "./pendingOAuth": pending, "./safeStorage":storage
   });
   const sessionKey="nexus_v2_playground_session_api_key";
   storage.safeSession.setItem(sessionKey,"仅测试");

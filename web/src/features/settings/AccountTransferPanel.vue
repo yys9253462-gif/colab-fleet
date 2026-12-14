@@ -52,6 +52,7 @@ function clearSelection() {
 
 function discardTransfers(rearm = false) {
   controller.abort();
+  if (rearm) activeImportCtrl?.abort();
   activeExportCtrl = null;
   activeImportCtrl = null;
   exporting.value = false;
@@ -147,31 +148,33 @@ function onFile(e: Event) {
 
 async function doImport() {
   const opLogin = login;
-  const opCtrl = controller;
-  if (!activeFor(opLogin, opCtrl) || !importText.value || (importEncrypted.value && !importPass.value) || importing.value) return;
+  if (!activeFor(opLogin, controller) || !importText.value || (importEncrypted.value && !importPass.value) || importing.value) return;
+  // 切换设置分组只卸载表单。已发出的写入继续收取回执，换登录后丢弃。
+  const importController = new AbortController();
+  const currentSession = () => !importController.signal.aborted && opLogin === currentLoginMarker();
   importing.value = true;
-  activeImportCtrl = opCtrl;
+  activeImportCtrl = importController;
   try {
     const out = await apiFetch<ImportOut>("/api/accounts/credentials/import", {
       method: "POST",
       body: importEncrypted.value ? { bundle: importText.value, passphrase: importPass.value } : { bundle: importText.value },
-      signal: opCtrl.signal,
+      signal: importController.signal,
       timeoutMs: 180000
     });
-    if (!activeFor(opLogin, opCtrl)) return;
-    importResult.value = out;
+    if (!currentSession()) return;
+    if (!disposed) importResult.value = out;
     importPass.value = "";
     // 账号摘要变化会由导航统一重查引导进度，避免重复请求。导入只会新建账号，不会修改显卡与部署。
     const affected = ["ledger-audit"];
     if (out.created) affected.push("accounts-summary", "ledger-summary", "ledger-summary-30d", "system-preflight");
     if (out.oauth_client === "saved") affected.push("accounts-oauth-config", "system-settings");
     await Promise.all(affected.map(key => qc.invalidateQueries({ queryKey: [key] })));
-    if (!activeFor(opLogin, opCtrl)) return;
-    ui.notify(out.failed ? "info" : "success", `新建 ${out.created} 个、跳过 ${out.skipped} 个${out.failed ? `、失败 ${out.failed} 个` : ""}`, "详情见下方导入结果");
+    if (!currentSession()) return;
+    ui.notify(out.failed ? "info" : "success", `新建 ${out.created} 个、跳过 ${out.skipped} 个${out.failed ? `、失败 ${out.failed} 个` : ""}`, disposed ? "可到账号页核对结果" : "详情见下方导入结果");
   } catch (err) {
-    if (activeFor(opLogin, opCtrl)) ui.notify("error", "导入账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
+    if (currentSession()) ui.notify("error", "导入账号凭证失败", err instanceof Error ? displayDetail(err.message) : "");
   } finally {
-    if (activeImportCtrl === opCtrl) {
+    if (activeImportCtrl === importController) {
       activeImportCtrl = null;
       importing.value = false;
     }

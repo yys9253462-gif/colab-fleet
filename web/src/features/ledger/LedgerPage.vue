@@ -181,6 +181,13 @@ watch(filterableAccounts, items => {
   }
 });
 
+watch(byGpuList, items => {
+  if (modeResolved.value && summaryQuery.isSuccess.value && !summaryQuery.isFetching.value &&
+      drillGpuType.value !== "" && !items.some(item => (item.gpu_type || null) === drillGpuType.value)) {
+    drillGpuType.value = "";
+  }
+});
+
 const maxGpuSpend = computed(() => Math.max(0.01, ...byGpuList.value.map((x) => Math.abs(x.consumed_cu))));
 const maxAccountSpend = computed(() =>
   Math.max(0.01, ...byAccountList.value.map((x) => x.consumed_cu))
@@ -214,7 +221,7 @@ let csvExportCtrl: AbortController | null = null;
 let auditExportCtrl: AbortController | null = null;
 
 async function exportLedgerCsv(): Promise<void> {
-  if (exportingCsv.value) return;
+  if (!modeResolved.value || exportingCsv.value) return;
   exportingCsv.value = true;
   const controller = new AbortController();
   csvExportCtrl = controller;
@@ -323,12 +330,12 @@ onBeforeUnmount(() => {
 });
 
 const pruneMutation = useMutation({
-  mutationFn: () =>
+  mutationFn: (request: { days: number; mode: string }) =>
     apiFetch<PruneLedgerResult>("/api/ledger/records/prune", {
       method: "POST",
       body: {
-        older_than_days: Math.max(1, Math.round(pruneDays.value || 90)),
-        mode: mode.value
+        older_than_days: Math.max(1, Math.round(request.days || 90)),
+        mode: request.mode
       }
     }),
   onSuccess: (res) => {
@@ -348,7 +355,7 @@ const pruneMutation = useMutation({
 <template>
   <div class="ledger-page">
     <QueryErrorBanner
-      v-if="summaryQuery.isError.value && !summaryQuery.data.value"
+      v-if="summaryQuery.isError.value"
       title="算力账本汇总加载失败"
       :message="summaryQuery.error.value instanceof Error ? summaryQuery.error.value.message : undefined"
       :retrying="summaryQuery.isFetching.value"
@@ -373,7 +380,7 @@ const pruneMutation = useMutation({
         </div>
       </div>
       <div class="export-actions" role="group" aria-label="导出与清理">
-        <button type="button" :disabled="exportingCsv" :aria-busy="exportingCsv"
+        <button type="button" :disabled="!modeResolved || exportingCsv" :aria-busy="exportingCsv"
           class="nexus-btn-primary" title="导出当前模式、时间范围及筛选条件下的 CSV 账单" @click="exportLedgerCsv">
           <Download aria-hidden="true" />
           {{ exportingCsv ? "导出中..." : hasLedgerFilters ? "导出筛选账单" : "导出账单" }}
@@ -383,7 +390,7 @@ const pruneMutation = useMutation({
           <FileJson aria-hidden="true" />
           {{ exportingAudit ? "导出中..." : auditAction.trim() || auditStatus ? "导出筛选审计" : "导出审计" }}
         </button>
-        <button type="button" class="nexus-btn-danger" @click="pruneOpen = true">
+        <button type="button" class="nexus-btn-danger" :disabled="!modeResolved || pruneMutation.isPending.value" @click="pruneOpen = true">
           <Trash2 aria-hidden="true" />清理历史
         </button>
         <button type="button" class="nexus-btn-secondary" :aria-busy="summaryQuery.isFetching.value" @click="summaryQuery.refetch()">
@@ -678,6 +685,7 @@ const pruneMutation = useMutation({
               v-for="d in ([30, 60, 90, 180] as const)"
               :key="d"
               type="button"
+              :disabled="pruneMutation.isPending.value"
               :aria-pressed="pruneDays === d"
               @click="pruneDays = d"
             >
@@ -686,12 +694,12 @@ const pruneMutation = useMutation({
           </div>
         </div>
         <div class="prune-actions">
-          <button type="button" class="nexus-btn-secondary py-1.5" @click="pruneOpen = false">取消</button>
+          <button type="button" class="nexus-btn-secondary py-1.5" :disabled="pruneMutation.isPending.value" @click="pruneOpen = false">取消</button>
           <button
             type="button"
             :disabled="pruneMutation.isPending.value"
             class="nexus-btn-danger py-1.5 font-semibold"
-            @click="pruneMutation.mutate()"
+            @click="modeResolved && pruneMutation.mutate({ days: pruneDays, mode })"
           >
             {{ pruneMutation.isPending.value ? "清理中..." : `确认清理 ${pruneDays} 天前流水` }}
           </button>

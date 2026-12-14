@@ -30,7 +30,7 @@ defineProps<{
       <span class="metric-label"><span><Cpu /></span>匹配模型的显卡<ArrowUpRight aria-hidden="true" /></span>
       <span v-if="gpuLoading" class="nexus-skeleton h-7 w-20 max-w-full" />
       <span v-else class="metric-value">{{ gpuUnavailable ? "—" : matched }}<small v-if="!gpuUnavailable">台</small></span>
-      <span>{{ gpuLoading ? "正在读取…" : gpuUnavailable ? "显卡或模型列表暂不可用" : `已部署或正在启动 ${model}` }}</span>
+      <span>{{ gpuLoading ? "正在读取…" : gpuUnavailable ? "显卡、模型或任务待核对" : `可用于训练 ${model}` }}</span>
     </button>
     <div class="metric-card nexus-card archived" :aria-busy="jobsLoading">
       <span class="metric-label"><span><CircleCheck /></span>已完成训练</span>

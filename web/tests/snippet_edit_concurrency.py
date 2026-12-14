@@ -40,7 +40,7 @@ class SnippetEditConcurrencyTest(unittest.TestCase):
                     page.keyboard.press("Escape")
                     expect(dialog).to_be_visible()
                     self.assertEqual(len(held), 1)
-                    self.assertEqual(held[0].request.post_data_json, {"description": "已保存至旧书签"})
+                    self.assertEqual(held[0].request.post_data_json, {"description": "已保存至旧书签", "expected_updated_at": created.json()["updated_at"]})
                     with page.expect_request(list_url), page.expect_response(
                             lambda r: r.url.endswith(path) and r.request.method == "PATCH") as response:
                         held[0].continue_()
@@ -96,8 +96,8 @@ class SnippetEditConcurrencyTest(unittest.TestCase):
                     self.assertTrue(note.value.ok)
                     saved = note.value.json()
                     self.assertEqual((saved["title"], saved["description"]), ("演练新标题", "仅调整说明"))
-                    self.assertEqual(title.value.request.post_data_json, {"title": "演练新标题"})
-                    self.assertEqual(note.value.request.post_data_json, {"description": "仅调整说明"})
+                    self.assertEqual(title.value.request.post_data_json, {"title": "演练新标题", "expected_updated_at": created.json()["updated_at"]})
+                    self.assertEqual(note.value.request.post_data_json, {"description": "仅调整说明", "expected_updated_at": title.value.json()["updated_at"]})
                     second.reload()
                     second.get_by_placeholder("搜索书签标题或命令...").fill("演练新标题")
                     second.get_by_title("编辑书签", exact=True).click()
@@ -106,7 +106,7 @@ class SnippetEditConcurrencyTest(unittest.TestCase):
                     with second.expect_response(lambda r: r.request.method == "PATCH" and r.url.endswith(path)) as cleared:
                         b.get_by_role("button", name="保存书签").click()
                     self.assertTrue(cleared.value.ok)
-                    self.assertEqual(cleared.value.request.post_data_json, {"description": ""})
+                    self.assertEqual(cleared.value.request.post_data_json, {"description": "", "expected_updated_at": saved["updated_at"]})
                     self.assertEqual(cleared.value.json()["description"], "")
                     self.assertEqual(executions, [])
                     self.assertEqual(errors, [])

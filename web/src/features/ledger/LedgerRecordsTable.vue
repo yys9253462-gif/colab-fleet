@@ -234,16 +234,16 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
     </div>
 
     <QueryErrorBanner
-      v-if="recordsQuery.isError.value && items.length === 0"
+      v-if="recordsQuery.isError.value"
       :message="recordsQuery.error.value instanceof Error ? recordsQuery.error.value.message : undefined"
       :retrying="recordsQuery.isFetching.value"
       @retry="recordsQuery.refetch()"
     />
-    <div v-else-if="recordsPending && !items.length" role="status" class="loading-rows" aria-label="正在读取账单流水">
+    <div v-if="recordsPending && !items.length" role="status" class="loading-rows" aria-label="正在读取账单流水">
       <div v-for="n in 3" :key="n" class="nexus-skeleton h-11 w-full" />
     </div>
     <EmptyState
-      v-else-if="!recordsPending && items.length === 0"
+      v-else-if="!recordsQuery.isError.value && !recordsPending && items.length === 0"
       :title="hasActiveFilter ? '当前筛选条件下暂无账单流水' : '所选窗口内暂无算力消耗流水'"
       :description="
         hasActiveFilter
@@ -258,7 +258,7 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
       @secondary="emit('switch-mode', mode === 'live' ? 'simulation' : 'live')"
     />
 
-    <template v-else>
+    <template v-else-if="items.length">
       <!-- 窄屏显示可展开的明细卡片 -->
       <div
         class="mobile-entries transition-opacity duration-150"

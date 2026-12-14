@@ -429,6 +429,7 @@ function handleFillSnippet(item: SnippetItem): void {
 }
 
 function handleRunSnippet(item: SnippetItem): void {
+  if (execMutation.isPending.value) return;
   const snippet = decodeSnippet(item.command);
   language.value = snippet.language;
   codeText.value = snippet.command;
@@ -444,6 +445,7 @@ function handleEditorKeydown(ev: KeyboardEvent): void {
 }
 
 function runQuickDiagnostic(command: string, label: string): void {
+  if (execMutation.isPending.value) return;
   language.value = "bash";
   codeText.value = command;
   switchWorkTab("exec");
@@ -659,6 +661,7 @@ onBeforeUnmount(() => {
               <span class="text-nexus-muted">一键诊断</span>
               <button
                 v-for="item in QUICK_DIAGNOSTICS"
+                :disabled="execMutation.isPending.value"
                 :key="item.label"
                 type="button"
                 class="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg bg-nexus-elevated/75 px-3 py-1 font-medium text-nexus-secondary transition hover:bg-nexus-accent-soft hover:text-nexus-accent"
@@ -919,7 +922,7 @@ onBeforeUnmount(() => {
         <RemoteFilesPanel
           v-if="visitedTabs.files"
           v-show="activeTab === 'files'"
-          :node-id="selectedNode?.id || ''"
+          :node-id="selectedNodeId || ''"
           :node-label="selectedNode ? formatNodeDisplay(selectedNode) : ''"
           :source-type="selectedNode?.source_type || ''"
           :can-access="canExecute"
@@ -930,7 +933,7 @@ onBeforeUnmount(() => {
         <InteractiveTerminalPanel
           v-if="visitedTabs.terminal"
           v-show="activeTab === 'terminal'"
-          :node-id="selectedNode?.id || ''"
+          :node-id="selectedNodeId || ''"
           :node-label="selectedNode ? formatNodeDisplay(selectedNode) : ''"
           :node-status="selectedNode?.status || 'stopped'"
           :source-type="selectedNode?.source_type || ''"
@@ -941,7 +944,7 @@ onBeforeUnmount(() => {
       <!-- 右侧命令书签库 -->
       <div class="min-w-0">
         <SnippetLibraryPanel
-          :can-run-now="canExecute"
+          :can-run-now="canExecute && !execMutation.isPending.value"
           :draft-command="draftSnippetCommand"
           @fill="handleFillSnippet"
           @run="handleRunSnippet"

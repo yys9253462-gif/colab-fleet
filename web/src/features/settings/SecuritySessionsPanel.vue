@@ -16,6 +16,7 @@ import PasswordSettingsPanel from "./PasswordSettingsPanel.vue";
 type LockoutEntry = components["schemas"]["LockoutEntry"];
 
 interface SessionsRes {
+  server_time?: string;
   items: SessionItemModel[] | null;
   total: number;
 }
@@ -42,6 +43,8 @@ const sessionsQuery = useQuery({
     const data = await apiFetch<SessionsRes>("/api/auth/sessions", {
       onServerDate: value => { serverTime = value; }
     });
+    const timestamp = Date.parse(data.server_time ?? "");
+    if (Number.isFinite(timestamp)) serverTime = timestamp;
     return { ...data, serverTime, receivedAt: performance.now(), localTime: Date.now() };
   }
 });
@@ -113,16 +116,28 @@ watch(sessionsQuery.data, (snapshot, _, onCleanup) => {
   const baseTime = snapshot.serverTime ?? snapshot.localTime;
   const receivedAt = snapshot.receivedAt;
   let timer: number | undefined;
+  const wallAt = snapshot.localTime;
+  let lastCalibration = -Infinity;
   function tick() {
     window.clearTimeout(timer);
-    const now = baseTime + Math.max(0, performance.now() - receivedAt);
+    if (document.hidden) return;
+    const elapsed = Math.max(0, performance.now() - receivedAt);
+    const drift = Date.now() - wallAt - elapsed;
+    const unverified = snapshot?.serverTime === undefined && items.some(item => sessionDeadline(item) <= wallAt);
+    const needsCalibration = drift > 5000 || unverified;
+    // 挂钟可能被手动调整，仅用漂移触发校时，避免按本机时间误删有效会话。
+    if (needsCalibration && elapsed - lastCalibration >= 60_000 && (drift > 5000 || elapsed >= 60_000)) {
+      lastCalibration = elapsed;
+      void sessionsQuery.refetch({ cancelRefetch: false });
+    }
+    const now = baseTime + elapsed;
     nowMs.value = now;
     let next = Infinity;
     for (const item of items) {
       const deadline = sessionDeadline(item);
       if (deadline > now && deadline < next) next = deadline;
     }
-    if (Number.isFinite(next)) {
+    if (Number.isFinite(next) || needsCalibration) {
       timer = window.setTimeout(tick, Math.min(60_000, next - now));
     }
   }
@@ -136,16 +151,17 @@ watch(sessionsQuery.data, (snapshot, _, onCleanup) => {
 
 watch(sessions, active => {
   const target = pendingRevokeSession.value;
-  if (target && !active.some(item => item.token_prefix === target.token_prefix && !item.is_current)) {
+  if (!revokeSingleMutation.isPending.value && target && !active.some(item => item.token_prefix === target.token_prefix && !item.is_current)) {
     pendingRevokeSession.value = null;
   }
-  if (otherSessionCount.value === 0) revokeConfirmOpen.value = false;
+  if (!revokeOthersMutation.isPending.value && otherSessionCount.value === 0) revokeConfirmOpen.value = false;
 });
 
 function formatRemainingExpiry(expiresAt: string): { text: string; urgent: boolean } {
   const ts = Date.parse(expiresAt);
   if (!Number.isFinite(ts)) return { text: "未知", urgent: false };
   const diffSec = Math.ceil((ts - nowMs.value) / 1000);
+  if (diffSec <= 0 && sessionsQuery.data.value?.serverTime === undefined) return { text: "待核对", urgent: true };
   if (diffSec <= 0) return { text: "已过期", urgent: true };
   const days = Math.floor(diffSec / 86400);
   const hours = Math.floor((diffSec % 86400) / 3600);
@@ -164,7 +180,7 @@ const revokeSingleMutation = useMutation({
     );
   },
   onSuccess: (res, prefix) => {
-    pendingRevokeSession.value = null;
+    if (pendingRevokeSession.value?.token_prefix === prefix) pendingRevokeSession.value = null;
     ui.notify("success", res.message || `已吊销设备会话 ${prefix}`);
     void auth.refreshStatus();
     void queryClient.invalidateQueries({ queryKey: ["settings-auth-sessions"] });
@@ -204,6 +220,8 @@ const revokeOthersMutation = useMutation({
     ui.notify("error", "踢出其余设备失败", err instanceof Error ? err.message : "请稍后重试");
   }
 });
+
+const revocationBusy = computed(() => revokeSingleMutation.isPending.value || revokeOthersMutation.isPending.value);
 
 const clearLockoutsMutation = useMutation({
   mutationFn: () =>
@@ -248,7 +266,7 @@ const clearLockoutsMutation = useMutation({
           <button
             v-if="sessionsQuery.data.value"
             type="button"
-            :disabled="otherSessionCount === 0"
+            :disabled="revocationBusy || otherSessionCount === 0"
             class="inline-flex items-center gap-1 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-600 transition hover:bg-rose-500/18 disabled:cursor-not-allowed disabled:opacity-45 dark:text-rose-300"
             @click="revokeConfirmOpen = true"
           >
@@ -325,7 +343,7 @@ const clearLockoutsMutation = useMutation({
             <button
               v-else
               type="button"
-              :disabled="revokingPrefix === item.token_prefix"
+              :disabled="revocationBusy"
               class="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/20 disabled:opacity-45 dark:text-rose-400"
               @click="pendingRevokeSession = item"
             >
@@ -389,7 +407,7 @@ const clearLockoutsMutation = useMutation({
                 <button
                   v-else
                   type="button"
-                  :disabled="revokingPrefix === item.token_prefix"
+                  :disabled="revocationBusy"
                   class="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-500/20 disabled:opacity-45 dark:text-rose-400"
                   @click="pendingRevokeSession = item"
                 >

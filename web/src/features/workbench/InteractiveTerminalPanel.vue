@@ -411,7 +411,10 @@ async function connectTerminal(isAutoRetry = false) {
     const url = buildWsUrl(targetNodeId, ticketRes.ticket);
     const socket = new WebSocket(url);
     ws = socket;
-    let lastPacketAt = Date.now();
+    let lastPacketAt = performance.now();
+    let pendingPingAt: number | null = null;
+    let previousTick = performance.now();
+    let allowedWakeRetry = true;
 
     socket.onopen = () => {
       if (isUnmounted || mySeq !== connectSeq || ws !== socket) {
@@ -426,16 +429,27 @@ async function connectTerminal(isAutoRetry = false) {
       connState.value = "connected";
       cancelAutoReconnect();
       stopHeartbeat();
-      lastPacketAt = Date.now();
+      pendingPingAt = null;
       heartbeatTimer = window.setInterval(() => {
         if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
-        if (heartbeatExpired(lastPacketAt, Date.now())) {
+        const now = performance.now();
+        const suspended = now - previousTick >= 45_000;
+        previousTick = now;
+        if (pendingPingAt !== null && suspended && allowedWakeRetry) {
+          // 已发心跳后休眠，给尚未派发的响应一次宽限机会。
+          pendingPingAt = null;
+          allowedWakeRetry = false;
+        }
+        if (pendingPingAt !== null && heartbeatExpired(pendingPingAt, now)) {
           appendLine("error", "终端 45 秒未收到响应，已断开过期连接。");
           disconnect(true, false);
           scheduleAutoReconnect(1006);
           return;
         }
-        socket.send(JSON.stringify({ type: "ping" }));
+        if (pendingPingAt === null && now - lastPacketAt >= 15_000) {
+          socket.send(JSON.stringify({ type: "ping" }));
+          pendingPingAt = now;
+        }
       }, 15_000);
       if (wasRecovering) {
         appendLine("system", "终端连接已自动恢复，可继续输入命令。", undefined, true);
@@ -447,7 +461,9 @@ async function connectTerminal(isAutoRetry = false) {
       if (isUnmounted || mySeq !== connectSeq || ws !== socket) return;
       try {
         const frame = JSON.parse(String(event.data || "{}")) as WsServerFrame;
-        lastPacketAt = Date.now();
+        lastPacketAt = performance.now();
+        allowedWakeRetry = true;
+        pendingPingAt = null;
         if (frame.type === "pong") return;
         if (frame.type === "clear") {
           stopCmdTimer(true);
@@ -605,8 +621,9 @@ function handleInputKeydown(ev: KeyboardEvent) {
 
 watch(
   [() => props.nodeId, isNodeStopped],
-  () => {
+  ([node], [previousNode]) => {
     disconnect(true, true);
+    if (node === previousNode) return;
     lines.value = [];
     userNearBottom.value = true;
   }

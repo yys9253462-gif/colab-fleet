@@ -21,6 +21,7 @@ interface SnippetSaveRequest {
   revision: number;
   title: string;
   body: SnippetPatch;
+  original?: SnippetItem | null;
 }
 
 type SnippetCategoryKey = "general" | "gpu" | "model" | "network" | "cleanup";
@@ -122,6 +123,10 @@ const activeCategories = computed<SnippetCategoryKey[]>(() => {
   return CATEGORY_OPTIONS.map((o) => o.value).filter((v) => set.has(v));
 });
 
+watch(activeCategories, categories => {
+  if (!categories.some(category => category === categoryFilter.value)) categoryFilter.value = "all";
+});
+
 const filteredSnippets = computed(() => {
   const kw = searchKeyword.value.trim().toLowerCase();
   return allSnippets.value.filter((item) => {
@@ -168,11 +173,19 @@ function openEditModal(item: SnippetItem): void {
 }
 
 const saveMutation = useMutation({
-  mutationFn: (request: SnippetSaveRequest) => {
-    if (request.id) {
+  mutationFn: async (request: SnippetSaveRequest) => {
+    if (request.id && request.original) {
+      // 允许其他窗口独立修改不同字段。同字段冲突在本地拦截，最后一次读取到提交之间仍由服务端锁定。
+      const latest = await apiFetch<SnippetListRes>("/api/workbench/snippets?check=edit");
+      const current = latest.items?.find(item => item.id === request.id);
+      if (!current?.updated_at) throw new Error("无法核对最新书签，请刷新后重试");
+      for (const field of ["title", "category", "command", "description"] as const) {
+        if (request.body[field] !== undefined && current[field] !== request.original[field] &&
+            current[field] !== request.body[field]) throw new Error("其他窗口已修改同一字段，请复制草稿后重新打开核对。");
+      }
       return apiFetch<SnippetItem>(
         `/api/workbench/snippets/${encodeURIComponent(request.id)}`,
-        { method: "PATCH", body: request.body }
+        { method: "PATCH", body: { ...request.body, expected_updated_at: current.updated_at } }
       );
     }
     return apiFetch<SnippetItem>("/api/workbench/snippets", {
@@ -230,7 +243,7 @@ function handleSaveSubmit(): void {
     editorOpen.value = false;
     return;
   }
-  saveMutation.mutate({ id: original?.id, revision: editorRevision, title, body });
+  saveMutation.mutate({ original, id: original?.id, revision: editorRevision, title, body });
 }
 </script>
 
@@ -392,7 +405,7 @@ function handleSaveSubmit(): void {
       :busy="saveMutation.isPending.value"
     >
       <template #icon><span class="bookmark-mark"><Bookmark aria-hidden="true" /></span></template>
-      <div class="bookmark-form space-y-3 text-xs">
+      <fieldset :disabled="saveMutation.isPending.value" class="bookmark-form min-w-0 space-y-3 text-xs">
         <div>
           <label for="snippet-title" class="mb-1 block font-medium text-nexus-muted">书签名称</label>
           <input
@@ -453,7 +466,7 @@ function handleSaveSubmit(): void {
             class="nexus-input bg-nexus-bg"
           />
         </div>
-      </div>
+      </fieldset>
       <template #footer>
         <button type="button" class="nexus-btn-secondary"  :disabled="saveMutation.isPending.value" @click="editorOpen = false">
           取消

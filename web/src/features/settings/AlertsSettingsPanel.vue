@@ -40,6 +40,7 @@ const maskWebhookUrlInput = computed(() => ui.privacyMask && !revealWebhookUrl.v
 const editingWebhookTarget = ref<WebhookItem | null>(null);
 const webhookFormError = ref("");
 const unresolvedTarget = ref(false);
+let openedRevision = "";
 let formSession = 0;
 let formRevision = 0;
 interface DeleteRequest {
@@ -89,6 +90,7 @@ function openEditWebhookModal(wh: WebhookItem): void {
   formSession++;
   unresolvedTarget.value = false;
   revealWebhookUrl.value = false;
+  openedRevision = settingsQuery.data.value?.webhooks_revision ?? "";
   editingWebhookTarget.value = wh;
   webhookForm.name = wh.name || "";
   webhookForm.channel = wh.channel || "generic";
@@ -121,8 +123,21 @@ function changedFields(draft: WebhookFields, baseline: WebhookFields): Partial<W
   return changes;
 }
 
+function conflicts(before: WebhookFields, current: WebhookFields, changes: Partial<WebhookFields>) {
+  const remote = changedFields(current, before);
+  if ((changes.url !== undefined && remote.channel !== undefined) ||
+      (changes.channel !== undefined && remote.url !== undefined)) return true;
+  return (Object.keys(changes) as (keyof WebhookFields)[]).some(key =>
+    remote[key] !== undefined && remote[key] !== changes[key]);
+}
+
+function sameWebhook(item: WebhookItem, target: WebhookItem) {
+  return target.id ? item.id === target.id : item === target;
+}
+
 function rebaseEditor(target: WebhookItem, previous: WebhookFields) {
   const edits = changedFields(webhookForm, previous);
+  openedRevision = settingsQuery.data.value?.webhooks_revision ?? "";
   editingWebhookTarget.value = target;
   Object.assign(webhookForm, fieldsOf(target), edits);
 }
@@ -194,7 +209,7 @@ const updateWebhooksMutation = useMutation({
         const sameDraft = editor.revision === formRevision;
         const target = editingWebhookTarget.value;
         if (target && latest) {
-          const current = latest.find(row => row.id === target.id);
+          const current = latest.find(row => sameWebhook(row, target));
           if (!current) {
             unresolvedTarget.value = true;
             webhookFormError.value = "最新列表中已没有此通道。当前草稿已保留，可复制需要的修改。";
@@ -206,7 +221,7 @@ const updateWebhooksMutation = useMutation({
       } else {
         if (deleting) {
           if (pendingDeleteWebhook.value !== deleting) return;
-          const current = latest?.find(row => row.id === deleting.item.id);
+          const current = latest?.find(row => sameWebhook(row, deleting.item));
           if (current && refreshed.data?.webhooks_revision) {
             pendingDeleteWebhook.value = { item: current, revision: refreshed.data.webhooks_revision };
           } else if (latest) note = "最新列表中已没有此通道，可以关闭确认窗口。";
@@ -280,7 +295,7 @@ function submitWebhookForm(): void {
   if (!snapshot) return;
   const { items } = snapshot;
   const index = editing
-    ? items.findIndex(item => editing.id ? item.id === editing.id : item === editing)
+    ? items.findIndex(item => sameWebhook(item, editing))
     : items.length;
   if (index < 0) {
     webhookFormError.value = "列表中已找不到原通道，请重新选择要编辑的通道。";
@@ -288,14 +303,25 @@ function submitWebhookForm(): void {
   }
   const submitted = { ...webhookForm };
   const clean = { ...submitted, name: cleanName, url: cleanUrl };
-  items[index] = editing ? { ...items[index], ...changedFields(clean, fieldsOf(editing)) } : clean;
+  if (editing) {
+    const before = fieldsOf(editing);
+    const changes = changedFields(clean, before);
+    if (openedRevision !== snapshot.expectedRevision && conflicts(before, fieldsOf(items[index]), changes)) {
+      rebaseEditor(items[index], before);
+      webhookFormError.value = "其他操作已更改同一字段或关联的通道和地址。已保留草稿，请核对后重试。";
+      return;
+    }
+    items[index] = { ...items[index], ...changes };
+  } else {
+    items[index] = clean;
+  }
   updateWebhooksMutation.mutate({ ...snapshot, editor: { session: formSession, revision: formRevision, index, submitted } });
 }
 
 function toggleWebhookEnabled(target: WebhookItem): void {
   const snapshot = snapshotForWrite();
   if (!snapshot) return;
-  const index = snapshot.items.findIndex(item => item.id === target.id);
+  const index = snapshot.items.findIndex(item => sameWebhook(item, target));
   if (index < 0) return;
   snapshot.items[index] = { ...snapshot.items[index], enabled: !target.enabled };
   updateWebhooksMutation.mutate(snapshot);
@@ -310,7 +336,7 @@ function deleteWebhookItem(target: DeleteRequest): void {
   if (updateWebhooksMutation.isPending.value) return;
   const snapshot = snapshotForWrite();
   if (!snapshot) return;
-  const index = snapshot.items.findIndex(item => item.id === target.item.id);
+  const index = snapshot.items.findIndex(item => sameWebhook(item, target.item));
   if (index < 0) {
     deleteConflict.value = "最新列表中已没有此通道，可以关闭确认窗口。";
     return;

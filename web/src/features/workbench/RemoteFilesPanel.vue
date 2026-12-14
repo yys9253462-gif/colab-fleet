@@ -46,9 +46,14 @@ interface RemoteFilesListRes {
   total: number;
 }
 
-interface RemoteFileContentRes {
-  node_id: string;
+interface FileVersion {
   path: string;
+  etag?: string;
+  modified_at?: string;
+}
+
+interface RemoteFileContentRes extends FileVersion {
+  node_id: string;
   content: string;
   size: number;
 }
@@ -102,6 +107,8 @@ const editorTextareaRef = ref<HTMLTextAreaElement | null>(null);
 
 // 文件读写编辑弹窗 + 双视图阅读/编辑 + 脏态保护
 const editorOpen = ref(false);
+const editorVersion = ref<FileVersion | null>(null);
+const conflict = ref<FileVersion | null>(null);
 const editorIsNew = ref(false);
 const editorMode = ref<"preview" | "edit">("preview");
 const editorPath = ref("");
@@ -238,7 +245,15 @@ async function loadDir(targetPath: string): Promise<void> {
 
 watch(
   () => [props.nodeId, props.canAccess] as const,
-  () => {
+  ([node,online], previous) => {
+    const previousNode = previous?.[0];
+    if (node === previousNode) {
+      if (online) void loadDir(currentPath.value);
+      else { dirReqSeq++; loading.value = false; }
+      return;
+    }
+    conflict.value = null;
+    editorVersion.value = null;
     nodeViewRevision++;
     editorSession.value += 1;
     editorOpen.value = false;
@@ -287,7 +302,7 @@ function joinRelPath(base: string, child: string): string {
   return cleanBase ? `${cleanBase}/${cleanChild}` : cleanChild;
 }
 
-async function readTextFile(nodeId: string, path: string): Promise<string> {
+async function readTextFile(nodeId: string, path: string): Promise<RemoteFileContentRes> {
   const res = await apiFetch<RemoteFileContentRes>(
     `/api/workbench/${encodeURIComponent(nodeId)}/files/content?path=${encodeURIComponent(path)}`
   );
@@ -301,7 +316,7 @@ async function readTextFile(nodeId: string, path: string): Promise<string> {
   if (res.size > MAX_EDITABLE_BYTES) {
     throw new Error("文件已超过 2 MiB 在线读取上限，请刷新目录后重试");
   }
-  return res.content;
+  return res;
 }
 
 async function openItem(item: RemoteFileItem): Promise<void> {
@@ -324,8 +339,9 @@ async function openItem(item: RemoteFileItem): Promise<void> {
   editorOpen.value = true;
   editorLoading.value = true;
   try {
-    const text = await readTextFile(props.nodeId, item.path);
+    const { content: text, path, etag, modified_at } = await readTextFile(props.nodeId, item.path);
     if (session !== editorSession.value) return;
+    editorVersion.value = { path, etag, modified_at };
     editorContent.value = text;
     editorOrigContent.value = text;
   } catch (err) {
@@ -354,7 +370,7 @@ async function downloadTextFile(item: RemoteFileItem): Promise<void> {
   downloadingFiles.value.add(key);
   const source = `${props.nodeLabel || nodeId} · ${item.path}`;
   try {
-    const text = await readTextFile(nodeId, item.path);
+    const { content: text } = await readTextFile(nodeId, item.path);
     const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
     triggerBlobDownload(blob, item.name, 1000);
     ui.notify("success", `已下载文本文件「${item.name}」`, source);
@@ -367,6 +383,7 @@ async function downloadTextFile(item: RemoteFileItem): Promise<void> {
 
 function openCreateFile(): void {
   editorSession.value += 1;
+  editorVersion.value = null;
   editorIsNew.value = true;
   editorMode.value = "edit";
   editorPath.value = joinRelPath(currentPath.value, "notes.txt");
@@ -395,7 +412,7 @@ function handleEditorOpenChange(nextOpen: boolean): void {
 }
 
 function handleEditorGlobalKeydown(ev: KeyboardEvent): void {
-  if (!editorOpen.value || discardConfirmOpen.value) return;
+  if (!editorOpen.value || discardConfirmOpen.value || conflict.value) return;
   if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "s") {
     ev.preventDefault();
     if (editorIsNew.value || editorMode.value === "edit" || editorDirty.value) {
@@ -454,22 +471,37 @@ function confirmDiscardChanges(): void {
   editorOpen.value = false;
 }
 
-async function saveFileContent(): Promise<void> {
+async function saveFileContent(confirmed?: FileVersion): Promise<void> {
   const target = editorPath.value.trim();
-  if (!editorOpen.value || !target || editorSaving.value || editorLoading.value) return;
+  if (!props.canAccess || !editorOpen.value || !target || editorSaving.value || editorLoading.value) return;
   const session = editorSession.value;
   const nodeId = props.nodeId;
   const content = editorContent.value;
+  if (new Blob([content]).size > MAX_EDITABLE_BYTES) {
+    ui.notify("error", "内容超过 2 MiB 在线编辑上限，请缩减后再保存");
+    return;
+  }
+  if (confirmed && confirmed.path !== target) return;
+  const base = confirmed ?? (editorVersion.value?.path === target ? editorVersion.value : null);
+  if (base && !base.etag && !base.modified_at) {
+    ui.notify("error", "缺少文件版本信息，请重新打开文件核对");
+    return;
+  }
   savingSession.value = session;
   try {
-    const res = await apiFetch<{ ok: boolean; message?: string }>(
+    const res = await apiFetch<FileVersion & { ok: boolean; message?: string }>(
       `/api/workbench/${encodeURIComponent(nodeId)}/files/content`,
       {
         method: "PUT",
-        body: { path: target, content }
+        body: {
+          path: target, content,
+          expected_etag: base ? base.etag : "new",
+          expected_modified_at: base?.modified_at
+        }
       }
     );
     if (session !== editorSession.value || nodeId !== props.nodeId) return;
+    editorVersion.value = { path: target, etag: res.etag, modified_at: res.modified_at };
     editorOrigPath.value = target;
     editorOrigContent.value = content;
     const changedSinceSave = editorDirty.value;
@@ -478,11 +510,30 @@ async function saveFileContent(): Promise<void> {
     void loadDir(currentPath.value);
   } catch (err) {
     if (session === editorSession.value && nodeId === props.nodeId) {
+      if (err instanceof Error && "status" in err && err.status === 409) {
+        // 仅覆盖重新读取过并经用户确认的版本，确认期间的再次写入仍触发冲突。
+        try {
+          const { etag, modified_at } = await readTextFile(nodeId, target);
+          if (session !== editorSession.value || nodeId !== props.nodeId || target !== editorPath.value.trim()) return;
+          if (etag || modified_at) {
+            conflict.value = { path: target, etag, modified_at };
+            return;
+          }
+        } catch { /* 文件可能已被移除，保留本地修改。 */ }
+        if (session === editorSession.value) ui.notify("error", "远端文件已更改或删除，请保留草稿后重新打开核对");
+        return;
+      }
       ui.notify("error", "保存远端文件失败", err instanceof Error ? err.message : undefined);
     }
   } finally {
     if (savingSession.value === session) savingSession.value = undefined;
   }
+}
+
+function confirmOverwrite() {
+  const version = conflict.value;
+  conflict.value = null;
+  if (version) void saveFileContent(version);
 }
 
 async function createDirectory(): Promise<void> {
@@ -955,11 +1006,11 @@ async function confirmDelete(): Promise<void> {
         />
       </div>
       <template #footer>
-        <button type="button" class="nexus-btn-secondary" @click="requestCloseEditor">关闭</button>
+        <button type="button" class="nexus-btn-secondary" :disabled="editorSaving" @click="requestCloseEditor">关闭</button>
         <button
           v-if="editorIsNew || editorMode === 'edit' || editorDirty"
           type="button"
-          :disabled="editorSaving || editorLoading || !editorPath.trim()"
+          :disabled="!canAccess || editorSaving || editorLoading || !editorPath.trim()"
           class="nexus-btn-primary"
           @click="void saveFileContent()"
         >
@@ -968,6 +1019,16 @@ async function confirmDelete(): Promise<void> {
         </button>
       </template>
     </ModalDialog>
+
+    <ConfirmActionModal
+      :open="Boolean(conflict)"
+      title="远端已有同名文件或版本已变更"
+      :description="`文件「${conflict?.path}」已有其他内容。覆盖会丢失远端修改，取消可保留当前草稿。`"
+      tone="danger"
+      confirm-label="确认覆盖当前版本"
+      @update:open="(v) => { if (!v) conflict = null; }"
+      @confirm="confirmOverwrite"
+    />
 
     <ConfirmActionModal
       :open="discardConfirmOpen"

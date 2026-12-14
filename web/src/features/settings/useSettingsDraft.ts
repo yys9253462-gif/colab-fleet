@@ -44,8 +44,8 @@ function createSettingsDraft(enabled: Ref<boolean>) {
   // 告警或备份也会刷新配置。保留用户正在编辑的字段，其余字段跟随最新服务端值。
   watch(query.data, (saved, previous) => {
     if (!saved) return;
-    const before = normalizedFields(editableFields(previous));
-    const draft = normalizedFields(form);
+    const before = editableFields(previous);
+    const draft = form;
     const after = editableFields(saved);
     function merge<K extends keyof Fields>(key: K) {
       if (!previous || draft[key] === before[key]) form[key] = after[key];
@@ -74,13 +74,14 @@ function createSettingsDraft(enabled: Ref<boolean>) {
   const dirty = computed(() => Object.keys(changes.value).length > 0);
 
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (!query.data.value) throw new Error("请先重新读取设置");
-      if (!dirty.value) return Promise.resolve(query.data.value);
-      return apiFetch<Settings>("/api/settings", { method: "PATCH", body: changes.value });
+      const previousMode = query.data.value.mode;
+      const saved = dirty.value ? await apiFetch<Settings>("/api/settings", { method: "PATCH", body: changes.value }) : query.data.value;
+      return { saved, previousMode };
     },
-    onSuccess: saved => {
-      const modeChanged = saved.mode !== query.data.value?.mode;
+    onSuccess: ({ saved, previousMode }) => {
+      const modeChanged = saved.mode !== previousMode;
       Object.assign(form, editableFields(saved));
       proxyInput.value = "";
       queryClient.setQueryData(queryKey, saved);
