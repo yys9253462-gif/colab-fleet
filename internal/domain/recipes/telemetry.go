@@ -20,6 +20,7 @@ import (
 
 // LiveProbeParsed 表示从远端探针标准输出解析出的结构化状态与显卡遥测。
 type LiveProbeParsed struct {
+	StartupProgress *DeploymentStartupProgress
 	InferenceSpeed  *DeploymentInferenceSpeed
 	HTTPCode        int
 	hasHTTPStatus   bool
@@ -134,6 +135,10 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 		s.OnNodeTelemetry(dep.NodeID, parsed.GPUTemperatureC)
 	}
 
+	// 暂时探活超时的在线模型不能重放启动期旧进度。
+	if dep.Status == "running" || dep.Status == "deployed" {
+		parsed.StartupProgress = nil
+	}
 	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, strings.EqualFold(dep.EngineType, "custom"))
 	nextStatus := dep.Status
 	if core.IsActiveDeploymentStatus(dep.Status) {
@@ -202,7 +207,7 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	return DeploymentLiveStatusResponse{
 		DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
 		Stage: stage, StageLabel: label, Ready: ready, ProcessAlive: parsed.ProcessAlive,
-		Port: port, LatencyMS: latMS, RecentLogs: parsed.Logs, Hint: hint, InferenceSpeed: speed,
+		Port: port, LatencyMS: latMS, RecentLogs: parsed.Logs, Hint: hint, InferenceSpeed: speed, StartupProgress: parsed.StartupProgress,
 		VRAMUsedGB: parsed.VRAMUsedGB, VRAMTotalGB: parsed.VRAMTotalGB, VRAMPercent: parsed.VRAMPercent,
 		GPUUtilPercent: parsed.GPUUtilPercent, GPUTemperatureC: parsed.GPUTemperatureC,
 		ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, nextStatus, nowTime),
@@ -377,6 +382,10 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 			parseGPUMetricsLine(strings.TrimPrefix(line, "__NEXUS_GPU__:"), &out)
 		}
 	}
+	// 在压缩日志窗口前提取进度，避免后几行普通输出挤走分片计数。
+	if out.hasHTTPStatus && out.HTTPCode != 200 && out.hasProcessState && out.ProcessAlive {
+		out.StartupProgress = latestStartupProgress(out.Logs)
+	}
 	out.Logs = limitProbeLogs(out.Logs)
 	return out
 }
@@ -440,15 +449,18 @@ func classifyLiveStage(p LiveProbeParsed, expectedModel string, customEngine boo
 		}
 		return "ready", "已就绪", true, fmt.Sprintf("模型「%s」已就绪并通过端口探活，可立即调用。", expectedModel)
 	}
-	joined := strings.ToLower(strings.Join(p.Logs, "\n"))
 	if !p.ProcessAlive {
 		return "failed", "进程已退出", false, "推理进程已退出且端口未监听，请检查日志中的显存或依赖提示。"
 	}
-	if strings.Contains(joined, "download") || strings.Contains(joined, "拉取") || strings.Contains(joined, "fetching") {
-		return "downloading", "正在拉取权重", false, "正在从开源模型仓库高速下载权重文件，请耐心等待。"
-	}
-	if strings.Contains(joined, "loading") || strings.Contains(joined, "加载") || strings.Contains(joined, "weight") {
-		return "loading", "正在加载显存", false, "权重已就绪，正在载入显卡显存与初始化引擎。"
+	if progress := p.StartupProgress; progress != nil {
+		switch progress.Phase {
+		case "downloading":
+			return "downloading", "下载权重", false, "正在下载模型权重。"
+		case "loading":
+			return "loading", "加载分片", false, "引擎正在加载权重并初始化显存。"
+		case "compiling":
+			return "compiling", "编译引擎", false, "正在编译推理引擎，完成后还需确认服务就绪。"
+		}
 	}
 	return "starting", "启动中", false, "远端服务进程存活，正在完成初始化监听。"
 }

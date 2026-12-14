@@ -233,7 +233,7 @@ export function resolveModalityUiMeta(
     pendingActionLabel: "前往试验场（就绪后试聊）",
     readyStageLabel: "大语言模型已就绪，可立即流式对话",
     readyHint: "远端推理服务已绿灯就绪，现在即可前往试验场流式试聊，或把三件套粘贴到外部软件。",
-    waitingHint: "首次拉起需下载权重并装入显存（通常 1~5 分钟）；请先趁加载间隙复制保存专属密钥。",
+    waitingHint: "正在检查引擎和模型文件。首次启动耗时取决于下载、加载和编译进度。",
     badgeClass:
       cat === "uncensored"
         ? "border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300"
@@ -248,8 +248,15 @@ export function adaptLiveStatusTextForModality(
   modelName: string | null | undefined,
   stage: string | undefined,
   rawStageLabel: string | undefined,
-  rawHint: string | undefined
+  rawHint: string | undefined,
+  progress?: StartupDisplay | null
 ): { stageLabel: string; hint: string } {
+  if (progress && (stage !== progress.phase || !rawHint || !rawStageLabel)) {
+    return {
+      stageLabel: "正在" + progress.title,
+      hint: "进度按当前阶段单独计算，完成后还需确认服务就绪。"
+    };
+  }
   const meta = resolveModalityUiMeta(protocol, modelName);
   if (meta.kind === "chat") {
     return {
@@ -509,29 +516,94 @@ export interface DownloadProgressInfo {
   summaryText: string | null;
 }
 
-/** 从云端启动日志末尾提取权重下载百分比、速度与分片进度 */
-export function extractDownloadProgress(logs?: string[] | null): DownloadProgressInfo {
-  if (!Array.isArray(logs) || logs.length === 0) {
-    return { percent: null, speedText: null, summaryText: null };
+type LiveStatus = components["schemas"]["DeploymentLiveStatusResponse"];
+type ProgressReport = NonNullable<LiveStatus["startup_progress"]>;
+const phaseTitles = { downloading: "下载权重", loading: "加载分片", compiling: "编译引擎" } as const;
+type Phase = keyof typeof phaseTitles;
+export interface StartupDisplay extends DownloadProgressInfo {
+  phase: Phase;
+  title: string;
+}
+
+function isMeasuredStage(stage: string): stage is Phase {
+  return stage === "downloading" || stage === "loading" || stage === "compiling";
+}
+
+function formatCounts(done: number, total: number, unit?: string): string {
+  if (unit === "bytes") {
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    const i = Math.min(units.length - 1, Math.floor(Math.log2(total) / 10));
+    const format = (n: number) => Number((n / 1024 ** i).toFixed(2));
+    return `${format(done)}/${format(total)} ${units[i]}`;
   }
-  for (let i = logs.length - 1; i >= 0; i--) {
-    const lines = String(logs[i] ?? "").split(/[\r\n]+/);
-    for (const line of lines.reverse()) {
-      if (!/download|下载|正在拉取|Fetching\s+\d+\s+files|\.safetensors|\.gguf|\b(?:[GMK]i?B)\/s\b/i.test(line)) continue;
-      if (/KV cache usage|installing|安装依赖|\.whl\b/i.test(line)) continue;
-      const pct = line.match(/\b(\d{1,3}(?:\.\d+)?)\s*%/);
-      if (!pct || Number(pct[1]) > 100) continue;
-      const speed = line.match(/\d+(?:\.\d+)?\s*(?:[GMK]i?)?B\/s/i);
-      const size = line.match(/\d+(?:\.\d+)?\s*[GMK](?:i?B)?\s*\/\s*\d+(?:\.\d+)?\s*[GMK](?:i?B)?/i);
-      const files = line.match(/Fetching\s+\d+\s+files.*?(\d+\s*\/\s*\d+)/i);
+  const suffix = unit === "shards" ? " 分片" : unit === "files" ? " 文件" :
+    unit === "steps" ? " 步" : unit === "graphs" ? " 张计算图" : "";
+  return `${done}/${total}${suffix}`;
+}
+
+function displayProgress(phase: Phase, report: ProgressReport): StartupDisplay {
+  const { completed, total, percent } = report;
+  let ratio = typeof percent === "number" && percent >= 0 && percent <= 100 ? percent : null;
+  let summary = report.summary_text || null;
+  if (typeof completed === "number" && Number.isSafeInteger(completed) &&
+      typeof total === "number" && Number.isSafeInteger(total) && total > 0 && completed >= 0 && completed <= total) {
+    // 四舍五入不能让未完成的阶段提前显示 100%。
+    ratio = completed === total ? 100 : Math.min(99.9, Math.round(completed * 1000 / total) / 10);
+    summary = formatCounts(completed, total, report.unit);
+  }
+  return {
+    title: phaseTitles[phase], phase, percent: ratio, summaryText: summary,
+    speedText: phase === "downloading" ? report.speed_text || null : null
+  };
+}
+
+// 旧接口没有 startup_progress。只从同一行取值，按时间倒序识别阶段，不能拼接其他阶段的数字。
+function legacyProgress(logs: readonly string[] | null | undefined): ProgressReport | null {
+  const lines = (logs ?? []).slice(-30).join("\n").split(/[\r\n]+/);
+  for (const line of lines.reverse()) {
+    if (/application startup complete|uvicorn running on|started server process|engine startup complete|服务端口已就绪/i.test(line)) return null;
+    if (/KV cache usage|installing|安装依赖|\.whl\b|\.tar\.gz\b|tokenizer\.json|compilation_config[=:]|download_dir[=:]/i.test(line)) continue;
+    if (/-\d+-of-\d+\.(?:safetensors|bin|gguf)\b|\bcompiling\b.*\btook\s+\d/i.test(line)) continue;
+    const marker = line.match(/\[权重下载进度\]\s+(bytes|files)\s+(\d+)\/(\d+)/);
+    if (marker) return { phase: "downloading", unit: marker[1], completed: Number(marker[2]), total: Number(marker[3]) };
+    const pct = line.match(/\b(\d{1,3}(?:\.\d+)?)\s*%/);
+    const percent = pct && !/memory|utilization/i.test(line) ? Number(pct[1]) : undefined;
+    const graph = /capturing (?:cuda\s*)?graphs?/i.test(line);
+    const compiling = graph || /\bcompiling\b|(?:torch\.compile|compilation)\s*(?:progress|:)|编译引擎/i.test(line);
+    if (compiling || /loading (?:safetensors )?(?:checkpoint )?shards?|loading safetensors|加载分片/i.test(line)) {
+      const count = line.slice(Math.max(0, line.search(/compiling|capturing|loading|编译引擎|加载分片/i))).match(/\b(\d+)\s*\/\s*(\d+)\b/);
       return {
-        percent: Math.round(Number(pct[1])),
-        speedText: speed?.[0].replace(/\s+/g, " ") ?? null,
-        summaryText: size?.[0].replace(/\s+/g, "") ?? (files ? "分片 " + files[1].replace(/\s+/g, "") : null)
+        phase: compiling ? "compiling" : "loading", percent, unit: graph ? "graphs" : compiling ? "steps" : "shards",
+        ...(count ? { completed: Number(count[1]), total: Number(count[2]) } : {})
       };
     }
+    if (!pct || !/weights?\b|下载进度|正在拉取|Fetching\s+\d+\s+files|\.safetensors\b|\.gguf\b/i.test(line)) continue;
+    const speed = line.match(/\d+(?:\.\d+)?\s*(?:[GMK]i?)?B\/s/i);
+    const size = line.match(/\d+(?:\.\d+)?\s*[GMK](?:i?B)?\s*\/\s*\d+(?:\.\d+)?\s*[GMK](?:i?B)?/i);
+    const files = line.match(/Fetching\s+\d+\s+files.*?(\d+\s*\/\s*\d+)/i);
+    return {
+      phase: "downloading", percent, speed_text: speed?.[0].replace(/\s+/g, " "),
+      summary_text: size?.[0].replace(/\s+/g, "") ?? (files ? "分片 " + files[1].replace(/\s+/g, "") : undefined)
+    };
   }
-  return { percent: null, speedText: null, summaryText: null };
+  return null;
+}
+
+export function extractDownloadProgress(logs?: string[] | null): DownloadProgressInfo {
+  const report = legacyProgress(logs);
+  if (report?.phase !== "downloading") return { percent: null, speedText: null, summaryText: null };
+  const { percent, speedText, summaryText } = displayProgress("downloading", report);
+  return { percent, speedText, summaryText };
+}
+
+export function resolveStartupProgress(live?: LiveStatus | null): StartupDisplay | null {
+  if (!live || live.ready || !["starting", "deploying", "downloading", "loading", "compiling"].includes(live.stage)) return null;
+  const { stage, startup_progress: report } = live;
+  if (report && isMeasuredStage(report.phase)) return displayProgress(report.phase, report);
+  const old = legacyProgress(live.recent_logs);
+  if (old && isMeasuredStage(old.phase) && !(stage === "compiling" && old.phase !== "compiling") &&
+      !(stage === "loading" && old.phase === "downloading")) return displayProgress(old.phase, old);
+  return isMeasuredStage(stage) ? displayProgress(stage, { phase: stage }) : null;
 }
 
 export function triggerJsonDownload(filename: string, data: unknown): void {

@@ -46,9 +46,10 @@ import { deploymentAudioProtocol } from "../playground/audioCapabilities";
 import {
   adaptLiveStatusTextForModality,
   CONTEXT_PRESETS,
-  extractDownloadProgress,
+  resolveStartupProgress,
   resolveModalityUiMeta
 } from "../recipes/vramEstimate";
+import DeploymentStartupProgress from "../recipes/DeploymentStartupProgress.vue";
 import { classifyLogLineTone, diagnoseDeploymentLogs } from "../recipes/deployDiagnostics";
 import {
   formatSshEndpoint,
@@ -142,7 +143,7 @@ const isStarting = computed(() => props.active && !isReadyNow.value && !runningW
 const canViewProgress = computed(() => {
   if (!props.active || props.liveStatus?.ready) return false;
   const stage = props.liveStatus?.stage;
-  return ["deploying", "starting", "loading", "downloading"].includes(
+  return ["deploying", "starting", "loading", "downloading", "compiling"].includes(
     stage && stage !== "unknown" ? stage : props.deployment.status
   );
 });
@@ -195,13 +196,15 @@ const modalityMeta = computed(() =>
   resolveModalityUiMeta(effectiveProtocol.value, props.deployment.model_name)
 );
 
+const startupProgress = computed(() => resolveStartupProgress(props.liveStatus));
 const adaptedStage = computed(() =>
   adaptLiveStatusTextForModality(
     effectiveProtocol.value,
     props.deployment.model_name,
     props.liveStatus?.ready ? "ready" : props.liveStatus?.stage,
     props.liveStatus?.stage_label,
-    props.liveStatus?.hint
+    props.liveStatus?.hint,
+    startupProgress.value
   )
 );
 
@@ -219,7 +222,6 @@ const logLines = computed<string[]>(() => {
 });
 
 const logsPlainText = computed(() => logLines.value.join("\n"));
-const downloadProgress = computed(() => extractDownloadProgress(logLines.value));
 const diagnosis = computed(() => {
   if (props.active && props.liveStatus?.ready) return null;
   if (!props.active && (props.deployment.status || "").toLowerCase() === "stopped") return null;
@@ -441,22 +443,11 @@ onBeforeUnmount(() => {
           </span>
         </div>
       </div>
-      <!-- 启动中内嵌实时权重下载进度条（非就绪且日志出现下载进度时展示） -->
-      <div
-        v-if="active && !liveStatus?.ready && downloadProgress.percent !== null"
-        class="space-y-1 rounded-xl border border-sky-500/30 bg-sky-500/8 px-3 py-2 text-[11px] text-sky-800 dark:text-sky-200"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-2 font-mono">
-          <span>正在拉取模型权重 {{ downloadProgress.summaryText || "" }}</span>
-          <span>{{ downloadProgress.percent }}%{{ downloadProgress.speedText ? ` · ${downloadProgress.speedText}` : "" }}</span>
-        </div>
-        <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
-          <div
-            class="h-full rounded-full bg-nexus-accent"
-            :style="{ width: `${Math.min(100, Math.max(4, downloadProgress.percent))}%` }"
-          />
-        </div>
-      </div>
+      <DeploymentStartupProgress
+        v-if="canViewProgress && startupProgress"
+        class="rounded-xl border border-sky-500/25 bg-sky-500/5 px-3 py-2.5"
+        :progress="startupProgress"
+      />
 
       <!-- 部署报错中文智能排障诊断卡（失败记录或日志检出致命报错时直出） -->
       <div

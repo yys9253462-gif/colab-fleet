@@ -15,6 +15,7 @@ test("不把下载、启动、混部、独占和正在训练的显卡标为可�
   }
   assert.equal(state([target,{...target,model_name:"org/other"}]).ready,false);
   assert.equal(state([target,{...target,status:"starting"}]).ready,false);
+  assert.equal(state([target,{...target,status:"compiling"}]).ready,false);
   assert.equal(state([target,{...target,status:"failed"}]).ready,true);
   assert.equal(state([target],[],{...base,lock_holder:"other"}).ready,false);
   assert.equal(state([target,{...target,node_id:"second",model_name:"org/other"}]).ready,true);

@@ -13,7 +13,7 @@ interface TrainingJob {
   status: string;
 }
 
-const pending = new Set(["starting", "loading", "downloading", "deploying", "reloading", "stopping"]);
+const pending = new Set(["starting", "loading", "downloading", "compiling", "deploying", "reloading", "stopping"]);
 const occupied = new Set(["preparing", "training", "saving"]);
 
 // 列表是选择前的提示。提交时仍由服务端事务复核，避免把正在下载的模型视为可训练。

@@ -8,7 +8,8 @@ import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
-import { adaptLiveStatusTextForModality, CONTEXT_PRESETS, extractDownloadProgress } from "./vramEstimate";
+import { adaptLiveStatusTextForModality, CONTEXT_PRESETS, resolveStartupProgress } from "./vramEstimate";
+import DeploymentStartupProgress from "./DeploymentStartupProgress.vue";
 import { classifyLogLineTone, diagnoseDeploymentLogs, type DiagnosisActionKind } from "./deployDiagnostics";
 import {
   formatSshEndpoint,
@@ -61,7 +62,7 @@ const logLines = computed<string[]>(() => {
 
 const logsPlainText = computed(() => logLines.value.join("\n"));
 
-const downloadProgress = computed(() => extractDownloadProgress(logLines.value));
+const startupProgress = computed(() => resolveStartupProgress(liveStatus.value));
 
 // 重启和失败记录也可能带有上次的 ready_at，进度以本次实时状态为准。
 const isStopped = computed(() => isDeploymentStopped(props.deployment.status, liveStatus.value?.stage));
@@ -90,7 +91,8 @@ const adaptedStatus = computed(() =>
     props.deployment.model_name,
     isReady.value ? "ready" : liveStatus.value?.stage,
     liveStatus.value?.stage_label,
-    liveStatus.value?.hint
+    liveStatus.value?.hint,
+    startupProgress.value
   )
 );
 
@@ -142,7 +144,7 @@ const elapsedBadgeText = computed(() => {
 });
 
 const activeMilestoneIdx = computed(() =>
-  resolveDeployMilestoneIndex(liveStatus.value?.stage || props.deployment.status, isReady.value, logLines.value)
+  resolveDeployMilestoneIndex(startupProgress.value?.phase || liveStatus.value?.stage || props.deployment.status, isReady.value, logLines.value)
 );
 
 function stopElapsedTimer(): void {
@@ -293,23 +295,15 @@ onBeforeUnmount(stopElapsedTimer);
             <Check v-if="isReady || idx < activeMilestoneIdx" class="h-2.5 w-2.5" />
             <span v-else>{{ ms.step }}</span>
           </span>
-          <span class="break-words">{{ ms.label }}</span>
+          <span class="break-words">{{ idx === 2 && startupProgress?.phase === "compiling" ? startupProgress.title : ms.label }}</span>
         </div>
       </div>
 
-      <!-- 若从日志中解析到真实权重下载进度，展示实时进度条 -->
-      <div v-if="!isReady && !isFailed && !isStopped && downloadProgress.percent !== null" class="space-y-1 pt-0.5">
-        <div class="flex flex-wrap items-center justify-between gap-1 font-mono text-[11px]">
-          <span>权重拉取进度 {{ downloadProgress.summaryText || "" }}</span>
-          <span>{{ downloadProgress.percent }}%{{ downloadProgress.speedText ? ` · ${downloadProgress.speedText}` : "" }}</span>
-        </div>
-        <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-900/20 dark:bg-slate-950/60">
-          <div
-            class="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500 transition-all duration-300"
-            :style="{ width: `${Math.min(100, Math.max(4, downloadProgress.percent))}%` }"
-          />
-        </div>
-      </div>
+      <DeploymentStartupProgress
+        v-if="!isReady && !isFailed && !isStopped && startupProgress"
+        class="pt-1"
+        :progress="startupProgress"
+      />
     </div>
 
     <!-- 部署报错中文智能排障诊断卡 -->

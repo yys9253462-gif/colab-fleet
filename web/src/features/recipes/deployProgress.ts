@@ -145,6 +145,7 @@ export function resolveDeployMilestoneIndex(
   if (ready) return 3;
   const normStage = (stage || "").trim().toLowerCase();
   if (normStage === "ready" || normStage === "running") return 3;
+  if (["downloading", "loading", "compiling"].includes(normStage)) return 2;
 
   const tail = Array.isArray(logs) ? logs.slice(-80).join("\n") : "";
 
@@ -153,14 +154,9 @@ export function resolveDeployMilestoneIndex(
     return 1;
   }
 
-  // 第 4 步：进程服务端口已监听就绪
-  if (/(application startup complete|uvicorn running on|starting vllm api server on|listening on http)/i.test(tail)) {
-    return 3;
-  }
-
   // 第 3 步：拉取权重、装入显存、编译图缓存
   if (
-    /(downloading|fetching\s+\d+\s+files|safetensors|loading\s+weights|loading\s+model|model\s+loading\s+took|kv\s+cache|capturing\s+cudagraph|torch\.compile|downloading\s+shards|已下载|拉取权重|加载权重|装入显存)/i.test(
+    /(compiling|编译引擎|loading checkpoint shards|downloading|fetching\s+\d+\s+files|safetensors|loading\s+weights|loading\s+model|model\s+loading\s+took|kv\s+cache|capturing\s+cudagraph|torch\.compile|downloading\s+shards|已下载|拉取权重|加载权重|装入显存)/i.test(
       tail
     ) ||
     /(download|weight|load|warm|init_model|loading)/i.test(normStage)

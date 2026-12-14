@@ -289,6 +289,7 @@ func RenderVLLMLauncher(p VLLMParams) (string, error) {
 		"{{SELECTED_QUANT}}", normQuant,
 		"{{QUANT_FLAGS}}", quantFlags,
 		"{{TOKENIZER_SETUP}}", tokenizerSetup,
+		"{{WEIGHT_PROGRESS}}", strings.TrimRight(mustReadAsset("vllm_weight_progress.py"), "\n"),
 		"{{GPU_CAP_CHECK}}", strings.TrimRight(mustReadAsset("vllm_gpu_capability.py"), "\n"),
 		"{{REQUIRE_BNB}}", bnbFlag,
 		"{{TRUST_REMOTE_CODE}}", boolFlag(p.TrustRemoteCode),

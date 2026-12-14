@@ -338,29 +338,41 @@ type DeploymentInferenceSpeed struct {
 	PromptTokensPerSecond     *float64 `json:"prompt_tokens_per_second,omitempty" doc:"提示词处理速度（token/s）"`
 }
 
+// DeploymentStartupProgress 记录当前阶段的实测进度。缺少计量数据时不填百分比，0 表示确实处于起点。
+type DeploymentStartupProgress struct {
+	Phase       string   `json:"phase" doc:"当前阶段 downloading、loading 或 compiling"`
+	Percent     *float64 `json:"percent,omitempty" minimum:"0" maximum:"100" doc:"当前阶段的百分比，未上报时省略"`
+	Completed   *int64   `json:"completed,omitempty" doc:"已完成数，与 total 使用相同单位"`
+	Total       int64    `json:"total,omitempty" doc:"该阶段已知总量"`
+	Unit        string   `json:"unit,omitempty" doc:"计量单位 bytes、files、shards、steps 或 graphs"`
+	SpeedText   string   `json:"speed_text,omitempty" doc:"当前下载速度，含单位"`
+	SummaryText string   `json:"summary_text,omitempty" doc:"下载器直接报告的已下载量和总量"`
+}
+
 // DeploymentLiveStatusResponse 表示单个部署的实时启动阶段、脱敏日志与单卡遥测状态。
 type DeploymentLiveStatusResponse struct {
-	InferenceSpeed  *DeploymentInferenceSpeed `json:"inference_speed,omitempty" doc:"引擎已报告的速度，缺失的阶段没有可用样本"`
-	DeploymentID    string                    `json:"deployment_id"`
-	NodeID          string                    `json:"node_id"`
-	ModelName       string                    `json:"model_name"`
-	Mode            string                    `json:"mode"`
-	Stage           string                    `json:"stage"` // ready | loading | downloading | starting | failed | stopped | unknown
-	StageLabel      string                    `json:"stage_label"`
-	Ready           bool                      `json:"ready"`
-	ProcessAlive    bool                      `json:"process_alive"`
-	Port            int                       `json:"port"`
-	LatencyMS       int                       `json:"latency_ms"`
-	RecentLogs      []string                  `json:"recent_logs"`
-	Hint            string                    `json:"hint"`
-	VRAMUsedGB      *float64                  `json:"vram_used_gb,omitempty"`
-	VRAMTotalGB     *float64                  `json:"vram_total_gb,omitempty"`
-	VRAMPercent     *float64                  `json:"vram_percent,omitempty"`
-	GPUUtilPercent  *float64                  `json:"gpu_util_percent,omitempty"`
-	GPUTemperatureC *float64                  `json:"gpu_temperature_c,omitempty"`
-	ReadyAt         string                    `json:"ready_at,omitempty"`
-	ElapsedSeconds  int                       `json:"elapsed_seconds"`
-	CheckedAt       string                    `json:"checked_at"`
+	StartupProgress *DeploymentStartupProgress `json:"startup_progress,omitempty" doc:"当前阶段启动进度，就绪、失败或无可识别阶段时省略"`
+	InferenceSpeed  *DeploymentInferenceSpeed  `json:"inference_speed,omitempty" doc:"引擎已报告的速度，缺失的阶段没有可用样本"`
+	DeploymentID    string                     `json:"deployment_id"`
+	NodeID          string                     `json:"node_id"`
+	ModelName       string                     `json:"model_name"`
+	Mode            string                     `json:"mode"`
+	Stage           string                     `json:"stage"` // ready | compiling | loading | downloading | starting | failed | stopped | unknown
+	StageLabel      string                     `json:"stage_label"`
+	Ready           bool                       `json:"ready"`
+	ProcessAlive    bool                       `json:"process_alive"`
+	Port            int                        `json:"port"`
+	LatencyMS       int                        `json:"latency_ms"`
+	RecentLogs      []string                   `json:"recent_logs"`
+	Hint            string                     `json:"hint"`
+	VRAMUsedGB      *float64                   `json:"vram_used_gb,omitempty"`
+	VRAMTotalGB     *float64                   `json:"vram_total_gb,omitempty"`
+	VRAMPercent     *float64                   `json:"vram_percent,omitempty"`
+	GPUUtilPercent  *float64                   `json:"gpu_util_percent,omitempty"`
+	GPUTemperatureC *float64                   `json:"gpu_temperature_c,omitempty"`
+	ReadyAt         string                     `json:"ready_at,omitempty"`
+	ElapsedSeconds  int                        `json:"elapsed_seconds"`
+	CheckedAt       string                     `json:"checked_at"`
 }
 
 // DeploymentHealthResponse 表示单部署只读存活探测结果。

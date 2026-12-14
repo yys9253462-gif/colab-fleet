@@ -2273,6 +2273,10 @@
           "stage_label": {
             "type": "string"
           },
+          "startup_progress": {
+            "$ref": "#/components/schemas/DeploymentStartupProgress",
+            "description": "当前阶段启动进度，就绪、失败或无可识别阶段时省略"
+          },
           "vram_percent": {
             "format": "double",
             "type": "number"
@@ -2341,6 +2345,48 @@
           "restarted",
           "preserved_api_key",
           "message"
+        ],
+        "type": "object"
+      },
+      "DeploymentStartupProgress": {
+        "additionalProperties": false,
+        "properties": {
+          "completed": {
+            "description": "已完成数，与 total 使用相同单位",
+            "format": "int64",
+            "type": "integer"
+          },
+          "percent": {
+            "description": "当前阶段的百分比，未上报时省略",
+            "format": "double",
+            "maximum": 100,
+            "minimum": 0,
+            "type": "number"
+          },
+          "phase": {
+            "description": "当前阶段 downloading、loading 或 compiling",
+            "type": "string"
+          },
+          "speed_text": {
+            "description": "当前下载速度，含单位",
+            "type": "string"
+          },
+          "summary_text": {
+            "description": "下载器直接报告的已下载量和总量",
+            "type": "string"
+          },
+          "total": {
+            "description": "该阶段已知总量",
+            "format": "int64",
+            "type": "integer"
+          },
+          "unit": {
+            "description": "计量单位 bytes、files、shards、steps 或 graphs",
+            "type": "string"
+          }
+        },
+        "required": [
+          "phase"
         ],
         "type": "object"
       },

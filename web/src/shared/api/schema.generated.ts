@@ -3216,6 +3216,8 @@ export interface components {
             recent_logs: string[] | null;
             stage: string;
             stage_label: string;
+            /** @description 当前阶段启动进度，就绪、失败或无可识别阶段时省略 */
+            startup_progress?: components["schemas"]["DeploymentStartupProgress"];
             /** Format: double */
             vram_percent?: number;
             /** Format: double */
@@ -3235,6 +3237,31 @@ export interface components {
             message: string;
             preserved_api_key: boolean;
             restarted: boolean;
+        };
+        DeploymentStartupProgress: {
+            /**
+             * Format: int64
+             * @description 已完成数，与 total 使用相同单位
+             */
+            completed?: number;
+            /**
+             * Format: double
+             * @description 当前阶段的百分比，未上报时省略
+             */
+            percent?: number;
+            /** @description 当前阶段 downloading、loading 或 compiling */
+            phase: string;
+            /** @description 当前下载速度，含单位 */
+            speed_text?: string;
+            /** @description 下载器直接报告的已下载量和总量 */
+            summary_text?: string;
+            /**
+             * Format: int64
+             * @description 该阶段已知总量
+             */
+            total?: number;
+            /** @description 计量单位 bytes、files、shards、steps 或 graphs */
+            unit?: string;
         };
         DeploymentStopResponse: {
             already_stopped: boolean;

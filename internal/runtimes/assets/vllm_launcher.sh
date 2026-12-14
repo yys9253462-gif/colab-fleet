@@ -471,13 +471,14 @@ if flags:
 __NEXUS_VLLM_PARSER_PROBE__
   )
 fi
-
 case "${NEXUS_VLLM_PARSER_ARGS:-}" in
   *[!A-Za-z0-9_.[:blank:]-]*) NEXUS_VLLM_PARSER_ARGS="" ;;
 esac
-
 # 阶段 F：[阶段 3/4 启动引擎拉取权重与加载显存] 在后台 runner 中直接 exec 启动 vLLM OpenAI 兼容服务端
 echo "[阶段 3/4 启动引擎拉取权重与加载显存] 引擎准备完成，用时 $(( $(date +%s 2>/dev/null || echo 0) - NEXUS_T_ALL ))s，正在启动 vLLM 服务..."
+python3 -u - "$$" <<'__NEXUS_WEIGHT_PROGRESS__' 2>/dev/null &
+{{WEIGHT_PROGRESS}}
+__NEXUS_WEIGHT_PROGRESS__
 exec python3 -m vllm.entrypoints.openai.api_server \
   --model "$NEXUS_CHECK_MODEL_ID" \
   "${NEXUS_VLLM_TOKENIZER_ARGS[@]}" \

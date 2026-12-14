@@ -1,0 +1,141 @@
+"""旁路观察 vLLM 的权重下载。只统计目标修订中已完整提交的分片。"""
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import sys
+import time
+
+
+def manifest(info):
+    """只接受单一且连续的根目录权重集，避免把备选精度、子模型和镜像副本加在一起。"""
+    files = {f.rfilename: f for f in info.siblings if "/" not in f.rfilename}
+    for base, suffix in [("model", "safetensors"), ("pytorch_model", "bin")]:
+        names = [name for name in files if name.endswith("." + suffix)]
+        if names:
+            break
+    if not names or len(names) > 4096:
+        return []
+    pattern = re.compile(rf"{base}-(\d+)-of-(\d+)\.{suffix}")
+    # 同一仓库可含 edit.safetensors 等辅助文件。只计完整的标准模型分片集；
+    # 如果同时提供同名整模型和分片，则不猜测引擎采用哪一个。
+    shards = [name for name in names if pattern.fullmatch(name)]
+    if shards:
+        if base + "." + suffix in names:
+            return []
+        names = shards
+    result = []
+    seen = set()
+    for name in names:
+        if len(names) != 1 or name != base + "." + suffix:
+            match = pattern.fullmatch(name)
+            if not match or int(match[2]) != len(names) or not 1 <= int(match[1]) <= len(names):
+                return []
+            seen.add(int(match[1]))
+        size = files[name].size
+        if not isinstance(size, int) or size <= 0:
+            return []
+        lfs = getattr(files[name], "lfs", None)
+        oid = lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
+        result.append((name, size, oid if re.fullmatch("[0-9a-f]{64}", oid or "") else None))
+    return result if len(names) == 1 or len(seen) == len(names) else []
+
+
+def sample(snapshot, blobs, weights, since=0):
+    complete, active = 0, False
+    for name, size, oid in weights:
+        path = snapshot / name
+        try:
+            if path.is_symlink():
+                if not oid or path.resolve() != blobs / oid:
+                    continue
+                path = blobs / oid
+            item = path.lstat()
+            if stat.S_ISREG(item.st_mode) and item.st_size == size:
+                complete += 1
+                continue
+        except OSError:
+            pass
+        if oid and not active:
+            try:
+                # Xet 可能稀疏写入或预分配全部长度，半截文件仅作为下载活动的信号。
+                part = (blobs / (oid + ".incomplete")).lstat()
+                active = stat.S_ISREG(part.st_mode) and part.st_mtime >= since
+            except OSError:
+                pass
+    return complete, active
+
+
+ADVANCED = re.compile(
+    rb"\bloading (?:safetensors |model |sharded )?(?:checkpoint|weight) shards|"
+    rb"(?:loading weights|model loading) took|\bcompiling(?:\s+(?:gpu|cuda|graphs?|a graph|kernel)|[^\r\n]{0,160}\d%)|"
+    rb"capturing cuda|graph capturing|application startup complete|uvicorn running on", re.I)
+NATIVE = re.compile(rb"(?:download|\.safetensors|\.bin)[^\r\n]*?\d+(?:\.\d+)?%", re.I)
+
+
+def observe(snapshot, blobs, weights, log, live, pause, emit, since=0):
+    total = len(weights)
+    previous = last_report = None
+    while live():
+        count, active = sample(snapshot, blobs, weights, since)
+        # 已有完整缓存时，不能把引擎初始化阶段误报为刚下载完毕。
+        if count == total and previous is None:
+            return
+        lines = log.read(262145)
+        if len(lines) > 262144 or ADVANCED.search(lines) or (total == 1 and NATIVE.search(lines)):
+            return
+        if count != last_report and (active or (previous is not None and count > previous)):
+            if not live():
+                return
+            emit(f"[权重下载进度] files {count}/{total}")
+            last_report = count
+        if count == total:
+            return
+        previous = count
+        pause()
+
+
+def main():
+    parent = int(sys.argv[1])
+    model = os.environ["NEXUS_CHECK_MODEL_ID"]
+    if parent != os.getppid() or not re.fullmatch(r"[\w.-]+/[\w.-]+", model) or ".." in model:
+        return
+    # 使用 runner 已经打开的日志，防止同端口重部署后仍报告上一轮下载。
+    name = Path(f"/tmp/nexus_vllm_{int(os.environ['NEXUS_VLLM_PORT'])}.log")
+    target = os.fstat(1)
+    if not stat.S_ISREG(target.st_mode):
+        return
+    since = time.time() - 2
+
+    def live():
+        return os.getppid() == parent and os.path.samestat(name.lstat(), target)
+
+    if not live():
+        return
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as log:
+        if not os.path.samestat(os.fstat(log.fileno()), target):
+            return
+        log.seek(target.st_size)
+        signal.alarm(15)
+        from huggingface_hub import HfApi, constants
+        info = HfApi(token=False).model_info(model, files_metadata=True, timeout=6)
+        if not re.fullmatch("[0-9a-f]{40}", info.sha or ""):
+            return
+        weights = manifest(info)
+        if not weights:
+            return
+        root = Path(constants.HF_HUB_CACHE).resolve() / ("models--" + model.replace("/", "--"))
+        snapshot, blobs = root / "snapshots" / info.sha, root / "blobs"
+        if snapshot.resolve() != snapshot or blobs.resolve() != blobs:
+            return
+        signal.alarm(1800)
+        observe(snapshot, blobs, weights, log, live, lambda: time.sleep(3), print, since)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        # 网络受限、私有仓库或缓存格式变化时，不输出异常中的仓库地址，不干预引擎。
+        pass
