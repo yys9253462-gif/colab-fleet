@@ -167,8 +167,7 @@ func (CustomAdapter) RenderScript(recipe RecipeOut, mergedParams map[string]any,
 }
 
 // resolveManagedASREngine 识别应注入平台内置语音转写服务端（transcription_server.py）的配方。
-// 同时支持流水线标识（pipeline_kind）、内置与克隆来源编号以及协议/引擎特征，避免克隆内置转写配方后退化为废弃内联命令；
-// 若非内置自定义配方显式开启 use_custom_start_command，则尊重用户自定义命令不覆盖。
+// 明确声明的流水线和内置来源沿用托管服务。仅在没有自定义命令时按协议与引擎兼容旧配方。
 func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed bool) {
 	if !recipe.Builtin && extractBoolParam(recipe.WorkflowJSON, "use_custom_start_command") {
 		return "", "", false
@@ -188,6 +187,9 @@ func resolveManagedASREngine(recipe RecipeOut) (engine, deps string, managed boo
 		case "model-funasr-sensevoice-small":
 			return "sensevoice", "funasr modelscope huggingface_hub", true
 		}
+	}
+	if !recipe.Builtin && strings.TrimSpace(toString(recipe.WorkflowJSON["start_command"])) != "" {
+		return "", "", false
 	}
 	proto := declaredGatewayProtocol(recipe.WorkflowJSON)
 	eng := strings.ToLower(strings.TrimSpace(extractStringParam(nil, recipe.WorkflowJSON, "engine", "")))
@@ -318,8 +320,11 @@ func shouldUseCustomStartCommand(recipe RecipeOut) bool {
 	case string(catalog.EngineVLLM), string(catalog.EngineLlamaServer), "gguf", "llama.cpp",
 		string(catalog.EngineDiffusersImage), "image",
 		string(catalog.EngineDiffusersVideo), "video-diffusers", "video",
-		string(catalog.EngineTTSServer), string(catalog.EngineAudioServer), "audio":
+		string(catalog.EngineTTSServer), "audio":
 		return false
+	case string(catalog.EngineAudioServer):
+		// 旧版转写配方使用通用音频协议。保留已有命令，避免回落到语音合成适配器。
+		return declaredGatewayProtocol(recipe.WorkflowJSON) == catalog.ProtocolAudio
 	default:
 		return true
 	}

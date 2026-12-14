@@ -733,7 +733,7 @@ func (c *busyRetryConn) ExecContext(ctx context.Context, query string, args []dr
 	return nil, driver.ErrSkip
 }
 
-// TestV27OwnerHeartbeatRecoversLegacyNullAndRetriesBusy 验证历史空心跳任务回收、本机任务保护、单条失败不中断遍历与写锁重试。
+// TestV27OwnerHeartbeatRecoversLegacyNullAndRetriesBusy 验证历史空心跳任务保护、本机任务保护、单条失败不中断遍历与写锁重试。
 func TestV27OwnerHeartbeatRecoversLegacyNullAndRetriesBusy(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	ctx := t.Context()
@@ -792,11 +792,11 @@ func TestV27OwnerHeartbeatRecoversLegacyNullAndRetriesBusy(t *testing.T) {
 	if statusOf("stale-hb") != "cancelled" {
 		t.Fatalf("超时心跳任务未回收，状态=%s", statusOf("stale-hb"))
 	}
-	if statusOf("legacy-null-old") != "cancelled" {
-		t.Fatalf("超过 24 小时的历史空心跳任务未回收，状态=%s", statusOf("legacy-null-old"))
+	if statusOf("legacy-null-old") != "queued" {
+		t.Fatalf("不能仅凭创建时间回收旧实例的排队任务，状态=%s", statusOf("legacy-null-old"))
 	}
 	if statusOf("legacy-empty-fresh") != "pending" {
-		t.Fatalf("24 小时宽容期内的空心跳任务不应被误回收，状态=%s", statusOf("legacy-empty-fresh"))
+		t.Fatalf("空心跳任务不应被误回收，状态=%s", statusOf("legacy-empty-fresh"))
 	}
 	if statusOf("local-owned-null") != "running" {
 		t.Fatalf("本机活跃任务不应被回收，状态=%s", statusOf("local-owned-null"))

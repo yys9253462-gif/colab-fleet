@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -42,34 +43,80 @@ func desktopSchema(ctx context.Context, name string) ([]int64, error) {
 	return versions, rows.Err()
 }
 
-// desktopDatabaseHasDirtyJournal 检查数据库是否存在非空预写日志或回滚日志。
-// 新版崩溃或被强杀后往往残留未刷盘的 -wal/-journal，此时绝不能将当前库视作干净未改动状态保留。
-func desktopDatabaseHasDirtyJournal(file string) (bool, error) {
-	for _, suffix := range []string{"-wal", "-journal"} {
-		info, err := os.Lstat(file + suffix)
-		if os.IsNotExist(err) {
-			continue
-		}
+// 崩溃后已提交的写入或迁移可能只在 WAL 中。让 SQLite 在副本上重建共享索引、
+// 恢复事务并检查日志，绝不在活动库或隔离现场上执行检查点或迁移。
+func desktopDatabaseCompatible(ctx context.Context, file, backup string, old []int64, wal, journal bool) (bool, error) {
+	if wal || journal {
+		dir, err := os.MkdirTemp(backup, "check-*")
 		if err != nil {
 			return false, err
 		}
-		if !info.Mode().IsRegular() {
-			return false, errors.New("数据库或附属文件类型异常")
+		defer os.RemoveAll(dir)
+		probe := filepath.Join(dir, "probe.db")
+		for _, suffix := range []string{"", "-wal", "-journal"} {
+			if suffix == "-wal" && !wal || suffix == "-journal" && !journal {
+				continue
+			}
+			if err := copyDesktopFile(file+suffix, probe+suffix); err != nil {
+				return false, fmt.Errorf("无法创建数据库检查副本：%w", err)
+			}
 		}
-		if info.Size() > 0 {
-			return true, nil
+		s, err := db.OpenExisting(ctx, probe, "", false)
+		if err != nil {
+			return false, ctx.Err()
 		}
+		if wal {
+			// SQLite 会忽略损坏的 WAL 头，不能仅凭主库可读就判定日志有效。
+			var busy, frames, saved int
+			err = s.SQL.QueryRowContext(ctx, "PRAGMA wal_checkpoint(FULL)").Scan(&busy, &frames, &saved)
+			if err != nil || busy != 0 || frames <= 0 || frames != saved {
+				_ = s.Close()
+				return false, ctx.Err()
+			}
+		}
+		if err = s.Close(); err != nil {
+			return false, err
+		}
+		file = probe
 	}
-	return false, nil
+	current, err := desktopSchema(ctx, file)
+	return err == nil && slices.Equal(current, old), ctx.Err()
 }
 
 // desktopDatabaseRestorePlan 封装两阶段数据库恢复预备结果，确保先验证快照并准备好恢复文件，再执行替换。
 type desktopDatabaseRestorePlan struct {
-	needed bool
-	file   string
-	dir    string
-	stage  string
-	moved  []string
+	needed  bool
+	file    string
+	dir     string
+	stage   string
+	moved   []string
+	pending string
+}
+
+// 进程若在两次替换之间中断，隔离目录里的清单记录原库及配套日志的精确集合。
+// 清单仅用于核对恢复现场，不会把磁盘中的路径直接作为重命名指令执行。
+func (p *desktopDatabaseRestorePlan) recordPending() error {
+	f, err := os.OpenFile(filepath.Join(p.dir, "rollback-pending.json"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	p.pending = f.Name()
+	record := struct {
+		Phase    string
+		Original []string
+	}{"原库已隔离，快照与程序替换待确认", p.moved}
+	err = json.NewEncoder(f).Encode(record)
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+func (p *desktopDatabaseRestorePlan) finish() {
+	if p.pending != "" {
+		_ = os.Remove(p.pending)
+		p.pending = ""
+	}
 }
 
 func (p *desktopDatabaseRestorePlan) cleanup() {
@@ -83,12 +130,29 @@ func (p *desktopDatabaseRestorePlan) rollbackMoved(cause error) error {
 	if p == nil {
 		return cause
 	}
-	for _, name := range p.moved {
+	// 逆序恢复，先放回原主库，再恢复与其匹配的日志。程序仍为新版时不能给旧快照配上新版日志。
+	for _, name := range slices.Backward(p.moved) {
 		if e := renameDesktopFileWithRetry(filepath.Join(p.dir, filepath.Base(name)), name, 25, 40*time.Millisecond); e != nil {
-			cause = errors.Join(cause, e)
+			return errors.Join(cause, fmt.Errorf("数据库现场恢复未完成，请核对 %s：%w", p.dir, e))
 		}
 	}
+	p.moved = nil
+	p.finish()
 	return cause
+}
+
+// 程序未能替换，先撤出刚放入的快照，再按本次实际隔离的清单恢复原现场。
+// 若原主库不存在，也须撤出快照，保留原有孤立日志。备份快照始终留在原位。
+func (p *desktopDatabaseRestorePlan) undoApplied(cause error) error {
+	if !p.needed {
+		return cause
+	}
+	stage := filepath.Join(p.dir, "restore.db")
+	if err := renameDesktopFileWithRetry(p.file, stage, 25, 40*time.Millisecond); err != nil {
+		return errors.Join(cause, fmt.Errorf("程序未替换，撤回快照失败，请核对 %s：%w", p.dir, err))
+	}
+	p.stage = stage
+	return p.rollbackMoved(cause)
 }
 
 // prepareDesktopDatabaseRestore 在不动当前程序与数据文件的前提下校验升级前快照完整性，
@@ -104,7 +168,7 @@ func prepareDesktopDatabaseRestore(data, backup string) (*desktopDatabaseRestore
 		return nil, fmt.Errorf("数据库快照无效：%w", err)
 	}
 	// 提前校验当前库及全部附属文件类型，防止覆盖或移动符号链接、目录等异常目标。
-	fileExists := false
+	var fileExists, wal, journal bool
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		info, statErr := os.Lstat(file + suffix)
 		if os.IsNotExist(statErr) {
@@ -113,21 +177,22 @@ func prepareDesktopDatabaseRestore(data, backup string) (*desktopDatabaseRestore
 		if statErr != nil || !info.Mode().IsRegular() {
 			return nil, errors.New("数据库或附属文件类型异常")
 		}
-		if suffix == "" {
+		switch suffix {
+		case "":
 			fileExists = true
+		case "-wal":
+			wal = info.Size() > 0
+		case "-journal":
+			journal = info.Size() > 0
 		}
 	}
 	if fileExists {
-		dirtyJournal, journalErr := desktopDatabaseHasDirtyJournal(file)
-		if journalErr != nil {
-			return nil, journalErr
+		compatible, err := desktopDatabaseCompatible(ctx, file, backup, old, wal, journal)
+		if err != nil {
+			return nil, err
 		}
-		// 仅在无未刷盘日志、当前库完整可读且迁移版本与快照完全一致时，才保留当前库写入。
-		// 若当前库损坏、残缺、只读检查失败、残留未刷盘 WAL 或版本变化，一律隔离现场并用干净快照还原。
-		if !dirtyJournal {
-			if current, curErr := desktopSchema(ctx, file); curErr == nil && slices.Equal(current, old) {
-				return &desktopDatabaseRestorePlan{needed: false, file: file}, nil
-			}
+		if compatible {
+			return &desktopDatabaseRestorePlan{needed: false, file: file}, nil
 		}
 	}
 	dir := filepath.Join(backup, "failed-database")
@@ -175,6 +240,9 @@ func (p *desktopDatabaseRestorePlan) apply() error {
 		}
 		p.moved = append(p.moved, src)
 	}
+	if err := p.recordPending(); err != nil {
+		return p.rollbackMoved(err)
+	}
 	if err := renameDesktopFileWithRetry(p.stage, p.file, 25, 40*time.Millisecond); err != nil {
 		return p.rollbackMoved(err)
 	}
@@ -182,13 +250,16 @@ func (p *desktopDatabaseRestorePlan) apply() error {
 	return nil
 }
 
-// 仅在候选进程已退出且持有桌面实例锁期间执行。相同迁移版本且无损坏/未刷盘日志时保留已有写入。
-// 发生迁移、损坏或残留未刷盘 WAL 时，先校验快照完好，再将当前数据库与配套日志隔离保留在独立目录并用快照还原。
+// 仅在候选进程已退出且持有桌面实例锁期间执行。兼容库保留已有写入，损坏或迁移后才隔离还原。
 func restoreDesktopDatabase(data, backup string) error {
 	plan, err := prepareDesktopDatabaseRestore(data, backup)
 	if err != nil {
 		return err
 	}
 	defer plan.cleanup()
-	return plan.apply()
+	if err := plan.apply(); err != nil {
+		return err
+	}
+	plan.finish()
+	return nil
 }

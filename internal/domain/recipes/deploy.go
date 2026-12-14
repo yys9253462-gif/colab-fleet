@@ -137,6 +137,11 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	}
 	defer release()
 	// 节点加锁后基于原始参数重新执行架构兼容适配、动态显存预检与端口冲突复核，避免锁等待期间并发改变节点状态
+	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, node.ID)
+	if err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	defer unguard()
 	plan, err = s.selectTargetNodePlan(ctx, rec, mergedParams, &node.ID, mode, req.ForceOverride, req.ReplaceExisting, 0, port)
 	if err != nil {
 		return RecipeDeploymentOut{}, err

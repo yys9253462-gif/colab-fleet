@@ -15,6 +15,7 @@ import { formatCu, maskAccountAlias } from "@/shared/utils/format";
 import PoolNodesSection, { type NodeDeploymentBrief } from "./PoolNodesSection.vue";
 import PoolOverview from "./PoolOverview.vue";
 import { nodeStopCopy } from "./nodeRelease";
+import { stopConflict, stopPayload, type StopConflict, type StopIntent } from "./stopPolicy";
 import { isDiscoveredCloud, missingCloudReadings } from "./remoteNode";
 import { useAccountSummary, usePoolNodes, useInvalidatePoolData } from "./poolQueries";
 
@@ -39,6 +40,7 @@ const queryClient = useQueryClient();
 const sshModalOpen = ref(false);
 const orphanResult = ref<OrphanScanResult | null>(null);
 const pendingStopNode = ref<PoolNodeOut | null>(null);
+const protectedStop = ref<{ node: PoolNodeOut; kind: StopConflict } | null>(null);
 const pendingResetNode = ref<PoolNodeOut | null>(null);
 const stopCopy = computed(() => (pendingStopNode.value ? nodeStopCopy(pendingStopNode.value, ui.privacyMask) : null));
 function displayNodeName(name?: string | null): string {
@@ -126,13 +128,14 @@ async function reconcileNode(node: PoolNodeOut) {
 }
 
 const stopNodeMutation = useMutation({
-  mutationFn: (node: PoolNodeOut) =>
+  mutationFn: ({ node, intent }: { node: PoolNodeOut; intent: StopIntent }) =>
     apiFetch<StopNodeResult>(`/api/pool/nodes/${encodeURIComponent(node.id)}/stop`, {
       method: "POST",
-      body: { enforce_double_check: true, force: true, reason: "用户主动一键停机结算" }
+      body: stopPayload(intent)
     }),
-  onSuccess: (res, node) => {
+  onSuccess: (res, { node }) => {
     pendingStopNode.value = null;
+    protectedStop.value = null;
     failedCloudNodeIds.delete(node.id);
     ui.notify(
       "success",
@@ -140,8 +143,18 @@ const stopNodeMutation = useMutation({
       `本站本次记账 ${formatCu(res.settled_cu, 2)} · 已下线 ${res.cascaded_deployments} 个模型部署`
     );
   },
-  onError: (err, node) => {
+  onError: (err, { node, intent }) => {
     pendingStopNode.value = null;
+    protectedStop.value = null;
+    const kind = err instanceof ApiError ? stopConflict(err.status, err.detail) : null;
+    if (kind && intent === "normal") {
+      protectedStop.value = { node, kind };
+      return;
+    }
+    if (err instanceof ApiError && err.status === 409) {
+      ui.notify("error", "显卡未释放", err.detail);
+      return;
+    }
     notifyNodeError(err, node, "释放");
   },
   onSettled: invalidateAll
@@ -562,7 +575,19 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
       :confirm-label="pendingStopDeployments.length > 0 ? `仍要${stopCopy?.action ?? '停机'}` : (stopCopy?.action ?? '确认')"
       :loading="stopNodeMutation.isPending.value"
       @update:open="(v) => { if (!v) pendingStopNode = null; }"
-      @confirm="pendingStopNode && stopNodeMutation.mutate(pendingStopNode)"
+      @confirm="pendingStopNode && stopNodeMutation.mutate({ node: pendingStopNode, intent: 'normal' })"
+    />
+    <ConfirmActionModal
+      :open="protectedStop !== null"
+      :title="protectedStop?.kind === 'training' ? '正在训练，已阻止释放' : '显卡已被独占，已阻止释放'"
+      :description="protectedStop ? `「${displayNodeName(protectedStop.node.name)}」仍在使用。建议先停止训练或解除独占。${protectedStop.node.source_type === 'ssh' ? '强制停用只会断开面板管理，不会关闭自有主机。' : '强制释放会断开云端实例，未保存的训练进度可能丢失。'}` : ''"
+      tone="danger"
+      require-check-text="我已核对显卡，接受中断训练或其他任务的风险"
+      confirm-label="强制停止并结算"
+      cancel-label="保留显卡"
+      :loading="stopNodeMutation.isPending.value"
+      @update:open="(v) => { if (!v) protectedStop = null; }"
+      @confirm="protectedStop && stopNodeMutation.mutate({ node: protectedStop.node, intent: 'confirmed-force' })"
     />
     <ConfirmActionModal
       :open="pendingDeleteNode !== null"

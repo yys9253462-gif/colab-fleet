@@ -89,6 +89,7 @@ type Service struct {
 	clusterOwnership bool
 	recoveryStarted  bool
 	watching         map[string]bool
+	launching        map[string]bool
 	prep             map[string]*prepEntry
 	bg               sync.WaitGroup
 	stop             chan struct{}
@@ -109,6 +110,7 @@ func NewService(store *db.Store, nodes NodeOps, drive DriveMounter, voices Voice
 		instanceID:       "train-ctrl-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		clusterOwnership: clusterMode,
 		watching:         map[string]bool{},
+		launching:        map[string]bool{},
 		prep:             map[string]*prepEntry{},
 		stop:             make(chan struct{}),
 		baseCtx:          baseCtx,
@@ -172,7 +174,7 @@ func (s *Service) HasActiveTrainingOnNode(ctx context.Context, nodeID string) (b
 	var cnt int
 	err := s.store.SQL.QueryRowContext(
 		ctx,
-		`SELECT COUNT(1) FROM training_jobs WHERE node_id = ? AND status IN (?, ?, ?)`,
+		`SELECT COUNT(1) FROM training_jobs WHERE node_id = ? AND status IN (?, ?, ?) AND finished_at = ''`,
 		cleanID, StatusPreparing, StatusTraining, StatusSaving,
 	).Scan(&cnt)
 	if err != nil {
@@ -190,17 +192,14 @@ func (s *Service) Start(ctx context.Context) {
 		return
 	}
 	s.RecoverStaleJobs(ctx)
-	if !s.isClusterOwnership() {
-		return
-	}
 	s.mu.Lock()
-	if s.recoveryStarted {
+	if s.recoveryStarted || s.isShuttingDown() {
 		s.mu.Unlock()
 		return
 	}
 	s.recoveryStarted = true
-	s.mu.Unlock()
 	s.bg.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.bg.Done()
 		interval := ownerRecoveryInterval
@@ -232,19 +231,19 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 	if err != nil || mode != core.ModeLive {
 		return
 	}
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, '')
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, ''), j.owner_token, j.updated_at
  FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id
  WHERE j.status IN (?, ?, ?) AND (n.id IS NULL OR n.mode = ?)`, StatusPreparing, StatusTraining, StatusSaving, mode)
 	if err != nil {
 		return
 	}
 	type pend struct {
-		id, status, ownerID, heartbeat string
+		id, status, ownerID, heartbeat, token, updated string
 	}
 	var list []pend
 	for rows.Next() {
 		var p pend
-		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat) == nil {
+		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat, &p.token, &p.updated) == nil {
 			list = append(list, p)
 		}
 	}
@@ -252,8 +251,11 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 
 	myID := s.getInstanceID()
 	clusterMode := s.isClusterOwnership()
-	now := time.Now().UTC()
-	nowISO := now.Format(time.RFC3339)
+	now, clockErr := s.store.SharedUTC(ctx)
+	if clockErr != nil {
+		return
+	}
+	nowISO := now.Format(time.RFC3339Nano)
 
 	for _, p := range list {
 		if s.isShuttingDown() {
@@ -261,14 +263,25 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 		}
 		s.mu.Lock()
 		localPrep := s.prep[p.id] != nil
-		localWatch := s.watching[p.id]
+		localWatch := s.watching[p.id] || s.launching[p.id]
 		s.mu.Unlock()
 		if (p.status == StatusPreparing && localPrep) || (p.status != StatusPreparing && localWatch) {
 			continue
 		}
 
+		// 旧版本尚未写入归属标识。给准备、启动和长归档留出正常执行时间；
+		// 主动释放租约有明确标记，不需要等待兼容窗口。
+		if clusterMode && p.ownerID == "" && p.token == "" {
+			grace := 40 * time.Minute
+			if p.status == StatusSaving {
+				grace = 3 * time.Hour
+			}
+			if at, ok := core.ParseUTCTimestamp(p.updated); ok && now.Sub(at) < grace {
+				continue
+			}
+		}
 		// 多副本集群模式：若任务归属其他控制面实例且心跳仍在有效租期内，严格跳过绝不误杀或并发归档。
-		if clusterMode && p.ownerID != "" && p.ownerID != myID {
+		if clusterMode && p.ownerID != "" {
 			if at, ok := core.ParseUTCTimestamp(p.heartbeat); ok && now.Sub(at) < staleOwnerTimeout {
 				continue
 			}
@@ -281,34 +294,16 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			}
 			var changed int64
 			err := db.RunWithRetry(ctx, 3, func() error {
-				var res sql.Result
-				var execErr error
-				if clusterMode {
-					res, execErr = s.store.SQL.ExecContext(ctx,
-						`UPDATE training_jobs
-						 SET status = ?, error = ?, message = '', finished_at = ?,
-						     owner_id = '', owner_heartbeat_at = '',
-						     voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END,
-						     updated_at = ?
-						 WHERE id = ? AND status = ? AND COALESCE(owner_id, '') = ? AND COALESCE(owner_heartbeat_at, '') = ?`,
-						StatusFailed, msg, nowISO, nowISO, p.id, StatusPreparing, p.ownerID, p.heartbeat,
-					)
-				} else {
-					res, execErr = s.store.SQL.ExecContext(ctx,
-						`UPDATE training_jobs
-						 SET status = ?, error = ?, message = '', finished_at = ?,
-						     owner_id = '', owner_heartbeat_at = '',
-						     voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END,
-						     updated_at = ?
-						 WHERE id = ? AND status = ?`,
-						StatusFailed, msg, nowISO, nowISO, p.id, StatusPreparing,
-					)
+				res, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+     SET status=?, error=?, message='',finished_at=?,owner_id='',owner_heartbeat_at='',owner_token='',
+     voice_id=CASE WHEN save_server=0 THEN '' ELSE voice_id END, updated_at=?
+     WHERE id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=?`,
+					StatusFailed, msg, nowISO, nowISO, p.id, StatusPreparing, p.ownerID, p.heartbeat, p.token)
+				if err != nil {
+					return err
 				}
-				if execErr != nil {
-					return execErr
-				}
-				changed, execErr = res.RowsAffected()
-				return execErr
+				changed, err = res.RowsAffected()
+				return err
 			})
 			if err != nil {
 				slog.Error("回收中断的录音整理任务失败", "job", p.id, "error", err)
@@ -318,35 +313,25 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			continue
 		}
 
-		// training / saving：通过原子条件更新认领归属权后再启动监控，防止多副本同时拉起重复归档。
-		if clusterMode {
-			var claimed int64
-			err := db.RunWithRetry(ctx, 3, func() error {
-				res, execErr := s.store.SQL.ExecContext(ctx,
-					`UPDATE training_jobs
-					 SET owner_id = ?, owner_heartbeat_at = ?, updated_at = ?
-					 WHERE id = ? AND status = ? AND COALESCE(owner_id, '') = ? AND COALESCE(owner_heartbeat_at, '') = ?`,
-					myID, nowISO, nowISO, p.id, p.status, p.ownerID, p.heartbeat,
-				)
-				if execErr != nil {
-					return execErr
-				}
-				claimed, execErr = res.RowsAffected()
-				return execErr
-			})
-			if err != nil || claimed == 0 {
-				continue
+		// 认领不刷新 updated_at，避免丢失回执的任务每次接管都重新等待启动超时。
+		lease := s.newLease()
+		var claimed int64
+		err := db.RunWithRetry(ctx, 3, func() error {
+			res, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+     SET owner_id=?, owner_heartbeat_at=?, owner_token=?
+     WHERE id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=?`,
+				lease.owner, nowISO, lease.token, p.id, p.status, p.ownerID, p.heartbeat, p.token)
+			if err != nil {
+				return err
 			}
-		} else {
-			_ = db.RunWithRetry(ctx, 3, func() error {
-				_, execErr := s.store.SQL.ExecContext(ctx,
-					`UPDATE training_jobs SET owner_id = ?, owner_heartbeat_at = ? WHERE id = ? AND status = ?`,
-					myID, nowISO, p.id, p.status,
-				)
-				return execErr
-			})
+			claimed, err = res.RowsAffected()
+			return err
+		})
+		if err != nil {
+			slog.Warn("恢复训练任务认领失败，将在下轮重试", "job", p.id, "error", err)
+		} else if claimed == 1 {
+			s.watch(p.id, lease)
 		}
-		s.watch(p.id)
 	}
 }
 
@@ -354,8 +339,10 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 // 供 Application.MarkShuttingDown() 毫秒级触发，绝不阻塞主流程。
 func (s *Service) BeginShutdown() {
 	s.stopOnce.Do(func() {
+		s.mu.Lock()
 		close(s.stop)
 		s.baseCancel()
+		s.mu.Unlock()
 	})
 }
 
@@ -395,9 +382,9 @@ func (s *Service) runOwnerHeartbeat(ctx context.Context, id string, expectedStat
 	}
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	myID := s.getInstanceID()
+	lease, _ := leaseFrom(ctx)
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(expectedStatuses)), ",")
-	query := `UPDATE training_jobs SET owner_heartbeat_at = ? WHERE id = ? AND owner_id = ? AND status IN (` + placeholders + `)`
+	query := `UPDATE training_jobs SET owner_heartbeat_at = ? WHERE id = ? AND owner_id = ? AND owner_token = ? AND status IN (` + placeholders + `)`
 
 	go func() {
 		defer close(done)
@@ -407,19 +394,24 @@ func (s *Service) runOwnerHeartbeat(ctx context.Context, id string, expectedStat
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		lastSuccess := time.Now()
 		for {
 			select {
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
 				checkCtx, cancel := context.WithTimeout(hbCtx, 8*time.Second)
-				args := make([]any, 0, 3+len(expectedStatuses))
-				args = append(args, core.UTCNowISO(), id, myID)
+				args := make([]any, 0, 4+len(expectedStatuses))
+				now, clockErr := s.store.SharedUTC(checkCtx)
+				args = append(args, now.Format(time.RFC3339Nano), id, lease.owner, lease.token)
 				for _, st := range expectedStatuses {
 					args = append(args, st)
 				}
 				var affected int64
 				err := db.RunWithRetry(checkCtx, 2, func() error {
+					if clockErr != nil {
+						return clockErr
+					}
 					res, execErr := s.store.SQL.ExecContext(checkCtx, query, args...)
 					if execErr != nil {
 						return execErr
@@ -428,7 +420,11 @@ func (s *Service) runOwnerHeartbeat(ctx context.Context, id string, expectedStat
 					return execErr
 				})
 				cancel()
-				if err == nil && affected == 0 && hbCtx.Err() == nil {
+				if err == nil && affected > 0 {
+					lastSuccess = time.Now()
+					continue
+				}
+				if (err == nil || time.Since(lastSuccess) >= staleOwnerTimeout/2) && hbCtx.Err() == nil {
 					if onLost != nil {
 						onLost()
 					}
@@ -444,15 +440,15 @@ func (s *Service) runOwnerHeartbeat(ctx context.Context, id string, expectedStat
 }
 
 // releaseOwnerLease 优雅停机退出前主动释放本机持有的任务租约，不改动任务状态（保留 saving/training 供新实例秒级续传）。
-func (s *Service) releaseOwnerLease(id string, statuses []string) {
+func (s *Service) releaseOwnerLease(ctx context.Context, id string, statuses []string) {
 	if s.store == nil || s.store.SQL == nil || len(statuses) == 0 {
 		return
 	}
-	myID := s.getInstanceID()
+	lease, _ := leaseFrom(ctx)
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(statuses)), ",")
-	query := `UPDATE training_jobs SET owner_id = '', owner_heartbeat_at = '' WHERE id = ? AND owner_id = ? AND status IN (` + placeholders + `)`
-	args := make([]any, 0, 2+len(statuses))
-	args = append(args, id, myID)
+	query := `UPDATE training_jobs SET owner_id = '', owner_heartbeat_at = '', owner_token = 'released' WHERE id = ? AND owner_id = ? AND owner_token = ? AND status IN (` + placeholders + `)`
+	args := make([]any, 0, 3+len(statuses))
+	args = append(args, id, lease.owner, lease.token)
 	for _, st := range statuses {
 		args = append(args, st)
 	}
@@ -464,51 +460,11 @@ func (s *Service) releaseOwnerLease(id string, statuses []string) {
 	})
 }
 
-func (s *Service) update(ctx context.Context, id, set string, args ...any) error {
-	args = append(args, core.UTCNowISO(), id)
-	return db.RunWithRetry(ctx, 3, func() error {
-		_, e := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET `+set+`, updated_at = ? WHERE id = ?`, args...)
-		return e
-	})
-}
-
-// 轮询和停止命令的回执都可能迟到，只允许它们修改仍在训练中的任务。
-func (s *Service) updateTraining(ctx context.Context, id, set string, args ...any) error {
-	args = append(args, core.UTCNowISO(), id, StatusTraining)
-	return db.RunWithRetry(ctx, 3, func() error {
-		res, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET `+set+`, updated_at = ? WHERE id = ? AND status = ?`, args...)
-		if err != nil {
-			return err
-		}
-		changed, err := res.RowsAffected()
-		if err == nil && changed == 0 {
-			return fmt.Errorf("%w: 训练状态已变化，请刷新查看", ErrConflict)
-		}
-		return err
-	})
-}
-
-// 仅允许修改仍处于录音整理中的任务，防止准备阶段迟到的成功或失败回执覆盖已取消状态。
-func (s *Service) updatePreparing(ctx context.Context, id, set string, args ...any) error {
-	args = append(args, core.UTCNowISO(), id, StatusPreparing)
-	return db.RunWithRetry(ctx, 3, func() error {
-		res, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET `+set+`, updated_at = ? WHERE id = ? AND status = ?`, args...)
-		if err != nil {
-			return err
-		}
-		changed, err := res.RowsAffected()
-		if err == nil && changed == 0 {
-			return fmt.Errorf("%w: 录音整理状态已变化，请刷新查看", ErrConflict)
-		}
-		return err
-	})
-}
-
 func (s *Service) fail(ctx context.Context, id, msg string) {
 	slog.Warn("训练任务失败", "job", id, "error", msg)
 	// 仅保存云盘时，预分配的编号只用于显卡生成试听，并不对应服务器音色。
-	if err := s.update(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
-		owner_id = '', owner_heartbeat_at = '',
+	if err := s.updateSaving(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
+		owner_id = '', owner_heartbeat_at = '', owner_token = '',
 		voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END`, StatusFailed, msg, core.UTCNowISO()); err != nil {
 		slog.Error("记录训练失败状态失败", "job", id, "error", err)
 	}
@@ -517,7 +473,7 @@ func (s *Service) fail(ctx context.Context, id, msg string) {
 func (s *Service) failPreparing(ctx context.Context, id, msg string) {
 	slog.Warn("录音整理任务失败", "job", id, "error", msg)
 	err := s.updatePreparing(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
-		owner_id = '', owner_heartbeat_at = ''`, StatusFailed, msg, core.UTCNowISO())
+		owner_id = '', owner_heartbeat_at = '', owner_token = ''`, StatusFailed, msg, core.UTCNowISO())
 	if err != nil && !errors.Is(err, ErrConflict) {
 		slog.Error("记录录音整理失败状态失败", "job", id, "error", err)
 	}
@@ -525,7 +481,7 @@ func (s *Service) failPreparing(ctx context.Context, id, msg string) {
 
 const jobCols = `j.id, j.kind, j.model, j.language, j.name, j.node_id, COALESCE(n.name, ''), j.status, j.message, j.source_seconds, j.segments_json, j.steps,
 	j.save_server, j.save_drive, j.drive_dataset, j.progress_step, j.progress_total, j.loss, j.error, j.voice_id, j.drive_path,
-	j.lora_bytes, j.started_at, j.finished_at, j.created_at, j.updated_at, j.sample_available`
+	j.lora_bytes, j.started_at, j.finished_at, j.created_at, j.updated_at, j.sample_available,j.owner_id,j.owner_token`
 
 func (s *Service) scanJob(row interface{ Scan(...any) error }, withSegments bool) (Job, error) {
 	var j Job
@@ -533,7 +489,7 @@ func (s *Service) scanJob(row interface{ Scan(...any) error }, withSegments bool
 	var ss, sd, dd int
 	err := row.Scan(&j.ID, &j.Kind, &j.Model, &j.Language, &j.Name, &j.NodeID, &j.NodeName, &j.Status, &j.Message, &j.SourceSeconds, &segs, &j.Steps,
 		&ss, &sd, &dd, &j.ProgressStep, &j.ProgressTotal, &j.Loss, &j.Error, &j.VoiceID, &j.DrivePath,
-		&j.LoraBytes, &j.StartedAt, &j.FinishedAt, &j.CreatedAt, &j.UpdatedAt, &j.samplePublished)
+		&j.LoraBytes, &j.StartedAt, &j.FinishedAt, &j.CreatedAt, &j.UpdatedAt, &j.samplePublished, &j.lease.owner, &j.lease.token)
 	if err != nil {
 		return j, err
 	}
@@ -590,6 +546,7 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	ctx = j.lease.bind(ctx)
 	if j.Status == StatusPreparing {
 		return s.cancelPreparing(ctx, j)
 	}
@@ -620,13 +577,21 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 	s.mu.Lock()
 	entry := s.prep[j.ID]
 	s.mu.Unlock()
+	// 远端先禁止本轮准备再清理同会话进程。缺少有效回执时不释放训练占用。
+	out, err := s.runScript(ctx, j.NodeID, "cancel", j.ID, specOf(j.Model), map[string]any{"stage": "prep", "token": j.lease.token}, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("未能确认远端准备进程停止：%w", err)
+	}
+	if stopped, _ := out["stopped"].(bool); !stopped {
+		return fmt.Errorf("%w: 远端准备进程尚未停止", ErrConflict)
+	}
 	if entry != nil {
 		entry.markUserCancelled()
 	}
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	err := s.updatePreparing(dbCtx, j.ID,
-		"status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = ''",
+	err = s.updatePreparing(dbCtx, j.ID,
+		"status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''",
 		StatusCancelled, core.UTCNowISO(),
 	)
 	if errors.Is(err, ErrConflict) {
@@ -646,7 +611,7 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 }
 
 func (s *Service) recordStopped(ctx context.Context, id string) error {
-	err := s.updateTraining(ctx, id, "status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = ''", StatusCancelled, core.UTCNowISO())
+	err := s.updateTraining(ctx, id, "status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''", StatusCancelled, core.UTCNowISO())
 	if errors.Is(err, ErrConflict) {
 		// 轮询可能已在停止请求返回前记录了同一份停止回执。
 		job, readErr := s.Get(ctx, id)
@@ -683,7 +648,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if count == 0 {
 		return fmt.Errorf("%w: 任务进行中，请先停止", ErrConflict)
 	}
-	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	_, _ = s.runScript(cctx, j.NodeID, "cleanup", id, specOf(j.Model), nil, 80*time.Second)
 	cancel()
 	_ = os.RemoveAll(s.jobDir(id))

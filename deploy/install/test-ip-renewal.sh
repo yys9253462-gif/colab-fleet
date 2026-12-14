@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 [[ $EUID != 0 ]] || { echo '请以普通用户运行此测试'; exit 1; }
 src=$(realpath "$1")
+python3 -I -X utf8 "$(dirname "$0")/test-ip-nginx-layout.py" "$src"
 test_host_nginx_challenge() (
   # 离线验证宿主机 Nginx 临时校验：强杀残留归属验证清理、拒因透出、挂载/清理重载失败回滚报错。
   local lab
@@ -18,10 +19,12 @@ test_host_nginx_challenge() (
   local tmp="$lab/tmp" app="$lab/app" ip_acme_dir="$lab/acme" ip_dir="$lab/ip-dir" public_ip=8.8.8.8
   source <(sed -n '
     /^say() /p
-    /^ip_nginx_remove_webroot() {$/,/^wait_ip_certificate() {$/ { /^wait_ip_certificate() {/!p; }
+    /^die() /p
+    /^ip_nginx_remove_webroot() {$/,/^activate_ip_certificate() {$/ { /^activate_ip_certificate() {/!p; }
   ' "$src")
   cat >"$app/colab-nexus" <<'STUB'
 #!/usr/bin/env bash
+[[ " $* " != *" --validation auto "* ]] || exit 1
 printf 'CERT-ISSUED-OK\n'
 STUB
   chmod 700 "$app/colab-nexus"
@@ -39,7 +42,7 @@ STUB
     echo "systemctl $*" >>"$lab/calls"
     local count
     count=$(grep -c '^systemctl reload nginx$' "$lab/calls" || true)
-    if [[ ${fail_reload_on:-0} == "$count" ]]; then return 1; fi
+    if [[ $* == 'reload nginx' && ${fail_reload_on:-0} == "$count" ]]; then return 1; fi
     return 0
   }
   curl() {
@@ -47,28 +50,89 @@ STUB
     printf '%s' "${url##*/}"
   }
   nginx_layout() {
-    if [[ $1 == add ]]; then
+    if [[ $1 == add || $1 == ip-add ]]; then
       if [[ ${layout_fail:-0} == 1 ]]; then
         echo '站点含动态或正则 server_name，无法排除域名冲突。' >&2
         return 1
       fi
       # 模拟真实 nginx_layout：残留同名文件存在时 add 阶段会因 server_name 冲突报错。
-      if [[ -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]; then
+      if [[ $1 == add && -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]; then
         echo '域名已由已有 Nginx 站点管理。' >&2
         return 1
       fi
       printf '%s\nno\nno\n%s\n' "$lab/nginx/zzzz-colab-fleet.conf" 'snap-ok'
-    elif [[ $1 == snapshot ]]; then
+    elif [[ $1 == ip-snapshot ]]; then
+      if [[ ${site_changed:-} == before || ( ${site_changed:-} == after && ! -e $stale ) ]]; then
+        echo '托管域名站点与保存记录不同' >&2
+        return 1
+      fi
       printf '%s\n' "${snapshot_val:-snap-ok}"
     fi
   }
-  # 1) 强杀残留带归属标记：验证标记后安全清理 + nginx -t + reload，不自锁并成功完成签发。
+  local failed=0 stale="$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
+  : >"$lab/calls"
+  printf '%s\nserver { listen 80; server_name 8.8.8.8; }\n' "$ip_nginx_marker" >"$stale"
+  if layout_fail=1 issue_ip_via_host_nginx "$lab/rejected.pem" >"$lab/log" 2>&1 ||
+      grep -q '^systemctl reload nginx$' "$lab/calls" || [[ ! -f $stale || -s $lab/rejected.pem ]]; then
+    echo '错误：未经布局许可就删除残留文件或重载 Nginx' >&2
+    failed=1
+  fi
+  rm -f -- "$stale"
+  mkdir -p "$ip_nginx_webroot_base/.well-known/acme-challenge"
+  : >"$lab/calls"
+  if ! issue_ip_via_host_nginx "$lab/existing.pem" >"$lab/log" 2>&1 ||
+      [[ ! -d $ip_nginx_webroot_base/.well-known/acme-challenge ]]; then
+    echo '错误：安装器移除了原有空目录' >&2
+    failed=1
+  fi
+  # 用纯文本模拟签发和加载，站点还原失败时仍须校验并应用证书。
+  local ip_unit="$lab/ip.conf" ip_validation=auto service=fixture public_port=8443
+  mkdir -p "$ip_dir"
+  touch "$ip_unit" "$ip_dir/auto-renew"
+  echo ORIGINAL >"$ip_dir/cert.pem"
+  require_managed() { :; }
+  check_ip_files() { :; }
+  ip_require_support() { :; }
+  read_ip_validation() { :; }
+  ip_method_hint() { :; }
+  ip_listener_owned() { :; }
+  ip_cert_trusted() { grep -qx 'CERT-ISSUED-OK' "$1"; }
+  ip_cert_loaded() { ip_cert_trusted "$ip_dir/cert.pem"; }
+  replace_ip_certificate() { cp "$1" "$ip_dir/cert.pem"; }
+  openssl() { :; }
+  : >"$lab/calls"
+  if ! (fail_reload_on=2 renew_ip_certificate) >"$lab/log" 2>&1 ||
+      ! ip_cert_loaded || ! grep -q '已加载新证书' "$lab/log" || ! grep -q '待恢复' "$lab/log"; then
+    echo '错误：已签证书未生效或未提示站点待恢复' >&2
+    cat "$lab/log" >&2
+    failed=1
+  fi
+  [[ $failed == 0 ]] || exit 1
+  echo '通过 残留清理前检查布局、保留原有空目录、还原失败仍验证并加载已签证书'
+  : >"$lab/calls"
+  if site_changed=before issue_ip_via_host_nginx "$lab/changed.pem" >"$lab/log" 2>&1 ||
+      grep -q '^systemctl reload nginx$' "$lab/calls" || [[ -e $stale || -s $lab/changed.pem ]]; then
+    echo '错误：挂载过程中主站已变化，仍发布配置或申请证书' >&2
+    exit 1
+  fi
+  grep -q '托管域名站点与保存记录不同' "$lab/log"
+  echo ORIGINAL >"$ip_dir/cert.pem"
+  : >"$lab/calls"
+  if ! (site_changed=after renew_ip_certificate) >"$lab/log" 2>&1 || ! ip_cert_loaded ||
+      [[ -e $stale || $(grep -c '^systemctl reload nginx$' "$lab/calls") != 1 ]] ||
+      ! grep -q '托管域名站点与保存记录不同' "$lab/log" || ! grep -q '证书已生效.*待恢复' "$lab/log"; then
+    echo '错误：签发期间主站变化，仍执行还原重载或遗漏已签证书' >&2
+    cat "$lab/log" >&2
+    exit 1
+  fi
+  echo '通过 挂载、还原前复核域名配置，主站变化时停止重载并保留已签证书'
+  # 1) 强杀残留带归属标记：通过布局许可后清理，只为挂载和还原各重载一次。
   : >"$lab/calls"
   printf '%s\nserver { listen 80; server_name 8.8.8.8; }\n' "$ip_nginx_marker" >"$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
   issue_ip_via_host_nginx "$lab/out.pem" >"$lab/log" 2>&1
   [[ $(cat "$lab/out.pem") == CERT-ISSUED-OK && ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
   grep -Fq '已核验归属标记并清理' "$lab/log"
-  [[ $(grep -c '^nginx -t$' "$lab/calls") == 3 && $(grep -c '^systemctl reload nginx$' "$lab/calls") == 3 ]]
+  [[ $(grep -c '^nginx -t$' "$lab/calls") == 2 && $(grep -c '^systemctl reload nginx$' "$lab/calls") == 2 ]]
   echo '通过 宿主机 Nginx 强杀残留带归属标记自清理并恢复续期'
   # 2) 残留无归属标记文件：拒绝清理并保留文件。
   printf '# foreign file\nserver {}\n' >"$lab/nginx/zzzz-colab-fleet-ip-challenge.conf"
@@ -93,14 +157,13 @@ STUB
   [[ ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
   grep -Fq '重载临时校验配置失败，已回滚临时文件' "$lab/log"
   echo '通过 宿主机 Nginx 挂载重载失败明确报错并回滚临时文件'
-  # 5) 清理阶段 reload 失败：严禁 || true 静默成功，必须返回非零并告警。
+  # 5) 清理阶段 reload 失败：签发成功和还原状态独立，必须明确告警。
   : >"$lab/calls"
-  if fail_reload_on=2 issue_ip_via_host_nginx "$lab/out5.pem" >"$lab/log" 2>&1; then
-    echo '错误：清理重载失败时不应静默返回成功' >&2; exit 1
-  fi
+  fail_reload_on=2 issue_ip_via_host_nginx "$lab/out5.pem" >"$lab/log" 2>&1
+  [[ ${ip_nginx_recovery_pending:-0} == 1 && $(cat "$lab/out5.pem") == CERT-ISSUED-OK ]]
   [[ ! -e $lab/nginx/zzzz-colab-fleet-ip-challenge.conf ]]
   grep -Fq '重载宿主机 Nginx 失败，内存可能仍保留已删除的临时站点' "$lab/log"
-  echo '通过 宿主机 Nginx 清理重载失败拒绝静默放行并告警'
+  echo '通过 宿主机 Nginx 清理重载失败保留签发结果并告警'
 )
 if [[ ${2:-} == --nginx-only ]]; then
   test_host_nginx_challenge

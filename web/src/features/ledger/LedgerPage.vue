@@ -178,7 +178,7 @@ watch(filterableAccounts, items => {
   }
 });
 
-const maxGpuSpend = computed(() => Math.max(0.01, ...byGpuList.value.map((x) => x.consumed_cu)));
+const maxGpuSpend = computed(() => Math.max(0.01, ...byGpuList.value.map((x) => Math.abs(x.consumed_cu))));
 const maxAccountSpend = computed(() =>
   Math.max(0.01, ...byAccountList.value.map((x) => x.consumed_cu))
 );
@@ -518,13 +518,14 @@ const pruneMutation = useMutation({
                 {{ item.gpu_type || "未关联显卡" }}
               </span>
               <span class="num-tabular text-xs text-nexus-secondary">
+                <span v-if="item.consumed_cu < 0" class="mr-1 text-emerald-600 dark:text-emerald-400">净冲回</span>
                 <span class="distribution-amount">{{ formatLedgerAmount(item.consumed_cu) }}</span> 计算单元 · {{ item.duration_minutes.toFixed(0) }} 分钟
               </span>
             </div>
             <div class="distribution-track">
               <div
                 class="distribution-fill"
-                :style="{ width: `${Math.max(4, (item.consumed_cu / maxGpuSpend) * 100)}%` }"
+                :style="{ background: item.consumed_cu < 0 ? '#10b981' : undefined, width: `${Math.max(4, (Math.abs(item.consumed_cu) / maxGpuSpend) * 100)}%` }"
               />
             </div>
           </button>

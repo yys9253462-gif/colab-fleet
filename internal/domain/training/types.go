@@ -66,6 +66,7 @@ type Job struct {
 	CreatedAt     string    `json:"created_at"`
 	UpdatedAt     string    `json:"updated_at"`
 
+	lease           ownerLease
 	samplePublished *bool // nil 表示旧版归档没有记录试听发布结果。
 }
 

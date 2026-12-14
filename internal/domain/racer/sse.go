@@ -2,6 +2,7 @@
 package racer
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -45,11 +46,14 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
-		// 先注册事件总线订阅，再读取历史回放并按单调序号去重游标衔接，彻底消除回放与订阅窗口间的漏消息竞态。
+		// 先注册事件总线订阅，再读取历史回放并按来源进行去重，彻底消除回放与订阅窗口间的漏消息竞态。
 		var (
 			ch    <-chan bus.Event
 			unsub func()
 		)
+		svc.mu.RLock()
+		beforeSubscribe := svc.eventSeq
+		svc.mu.RUnlock()
 		if !onceOnly && svc.bus != nil {
 			ch, unsub = svc.bus.Subscribe(ctx, TopicRacerEvents)
 			defer unsub()
@@ -67,16 +71,28 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			flusher.Flush()
 		}
 
-		// 严格按当前运行模式回放历史事件，记录已发最大序号供实时流去重衔接，并下发标准 SSE id 字段支持断点续传。
-		sentMaxSeq := lastEventID
-		for _, ev := range svc.RecentEventsSince(streamMode, lastEventID, replayCount) {
-			if raw, err := json.Marshal(ev); err == nil {
-				writeSSEEventFrame(w, "racer", ev.Seq, raw)
-				if ev.Seq > sentMaxSeq {
-					sentMaxSeq = ev.Seq
-				}
+		// 断点只在本实例、同一模式的回放缓冲中有效。切换实例或重启后，
+		// 即使客户端仍带有旧的较大游标，也按正常的首次连接处理。
+		history := svc.RecentEventsForMode(streamMode, DefaultReplayBufferSize)
+		start := max(0, len(history)-replayCount)
+		cursor := beforeSubscribe
+		for i, ev := range history {
+			if ev.Seq == lastEventID && lastEventID > 0 {
+				start = i + 1
+				cursor = lastEventID
+				break
 			}
 		}
+		sendLocal := func(ev RacerLogEntry) {
+			if raw, err := json.Marshal(ev); err == nil {
+				writeSSEEventFrame(w, "racer", ev.Seq, raw)
+				cursor = ev.Seq
+			}
+		}
+		for _, ev := range history[start:] {
+			sendLocal(ev)
+		}
+		var peers peerEventWindow
 		if canFlush {
 			flusher.Flush()
 		}
@@ -111,13 +127,28 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 					if parsed.Mode != "" && !strings.EqualFold(parsed.Mode, streamMode) {
 						continue
 					}
-					if parsed.Seq > 0 && parsed.Seq <= sentMaxSeq {
-						continue
+					if parsed.EventSource != "" && parsed.EventSource == svc.eventSource && parsed.Seq > 0 {
+						if parsed.Seq <= cursor {
+							continue
+						}
+						// 本机先登记到回放区再发布。若并发发布乱序，先补齐本机
+						// 游标后的较早事件，防止游标提前越过尚未下发的消息。
+						if cursor > 0 && parsed.Seq > cursor+1 {
+							for _, earlier := range svc.RecentEventsSince(streamMode, cursor, 0) {
+								if earlier.Seq >= parsed.Seq {
+									break
+								}
+								sendLocal(earlier)
+							}
+						}
+						sendLocal(parsed)
+					} else {
+						if peers.duplicate(parsed) {
+							continue
+						}
+						// 外部事件不推进本机回放游标，浏览器保留最近的本机 id。
+						writeSSEEventFrame(w, "racer", 0, ev.Payload)
 					}
-					if parsed.Seq > sentMaxSeq {
-						sentMaxSeq = parsed.Seq
-					}
-					writeSSEEventFrame(w, "racer", parsed.Seq, ev.Payload)
 				} else {
 					writeSSEEventFrame(w, "racer", 0, ev.Payload)
 				}
@@ -205,4 +236,36 @@ func parseQueryInt(raw string, fallback, minVal, maxVal int) int {
 		return maxVal
 	}
 	return val
+}
+
+// 只记录订阅窗口内的精确事件，不能拿较大的序号过滤另一实例或同源迟到的消息。
+// 有界环形表同时限制来源数量和乱序缓存，旧版缺少来源时以完整事件区分。
+type peerEventWindow struct {
+	seen map[[32]byte]bool
+	ring [2 * DefaultReplayBufferSize][32]byte
+	next int
+}
+
+func (w *peerEventWindow) duplicate(ev RacerLogEntry) bool {
+	if ev.Seq <= 0 {
+		return false
+	}
+	var key [32]byte
+	if ev.EventSource != "" {
+		key = sha256.Sum256([]byte(ev.EventSource + ":" + strconv.FormatInt(ev.Seq, 10)))
+	} else {
+		raw, _ := json.Marshal(ev)
+		key = sha256.Sum256(raw)
+	}
+	if w.seen[key] {
+		return true
+	}
+	if w.seen == nil {
+		w.seen = make(map[[32]byte]bool)
+	}
+	delete(w.seen, w.ring[w.next])
+	w.seen[key] = true
+	w.ring[w.next] = key
+	w.next = (w.next + 1) % len(w.ring)
+	return false
 }

@@ -126,6 +126,7 @@ export function useEventStream<T = unknown>(
   const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 30_000);
 
   let source: EventSource | null = null;
+  let cursorTarget = "";
   let retryTimer: number | null = null;
   let manualClosed = false;
   let generation = 0;
@@ -242,7 +243,19 @@ export function useEventStream<T = unknown>(
 
     if (manualClosed || currentGen !== generation) return;
 
-    const streamUrl = buildTicketStreamUrl(targetPath, ticket, "sse");
+    // 换票必须新建 EventSource，浏览器不会把上一连接的 Last-Event-ID 一并传给它。
+    // 更换模式或订阅地址时，游标只能由新流重新建立。
+    if (targetPath !== cursorTarget) {
+      lastEventId.value = "";
+      cursorTarget = targetPath;
+    }
+    const cursor = lastEventId.value;
+    const canResume = purpose === "racer_sse" && /^[1-9]\d{0,18}$/.test(cursor)
+      && !/[?&]last_event_id=/.test(targetPath);
+    const path = canResume
+      ? `${targetPath}${targetPath.includes("?") ? "&" : "?"}last_event_id=${cursor}`
+      : targetPath;
+    const streamUrl = buildTicketStreamUrl(path, ticket, "sse");
     const es = new EventSource(streamUrl);
     source = es;
 

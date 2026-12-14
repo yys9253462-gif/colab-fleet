@@ -62,6 +62,20 @@ func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec
 			return fmt.Errorf("%w: 这张卡当前已被「%s」独占锁定，无法启动训练，请先解锁或更换其他卡", ErrConflict, holder)
 		}
 
+		now := time.Now()
+		if s.store.Dialect == db.DialectPostgres {
+			if err := tx.QueryRowContext(ctx, "SELECT clock_timestamp()").Scan(&now); err != nil {
+				return err
+			}
+		}
+		var guards int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM training_node_guards WHERE node_id = ? AND expires_at > ?", nodeID, now.Unix()).Scan(&guards); err != nil {
+			return err
+		}
+		if guards != 0 {
+			return fmt.Errorf("%w: 这张卡正在执行节点操作，请稍后重试", ErrConflict)
+		}
+
 		// 校验同卡活跃模型部署冲突：正在启动/下载中的部署，或其他非目标语音模型的在线部署，均会与训练争抢显存。
 		depRows, err := tx.QueryContext(ctx,
 			`SELECT status, COALESCE(model_name, ''), COALESCE(recipe_name, '')
@@ -90,6 +104,9 @@ func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec
 		}
 		_ = depRows.Close()
 
+		if len(deps) == 0 {
+			return fmt.Errorf("%w: 目标模型已不在线，请重新部署后再训练", ErrConflict)
+		}
 		for _, d := range deps {
 			label := strings.TrimSpace(d.recipeName)
 			if label == "" {
@@ -107,7 +124,7 @@ func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec
 		}
 
 		var busy int
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM training_jobs WHERE node_id = ? AND status IN (?, ?, ?)",
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM training_jobs WHERE node_id = ? AND status IN (?, ?, ?) AND finished_at = ''",
 			nodeID, StatusPreparing, StatusTraining, StatusSaving).Scan(&busy); err != nil {
 			return err
 		}
@@ -131,26 +148,21 @@ func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec
 
 // training 且 started_at 为空表示已保留启动参数，尚未取得远端回执。
 func (s *Service) finishPendingLaunch(ctx context.Context, id, status, message, started string) error {
-	now := core.UTCNowISO()
-	return db.RunWithRetry(ctx, 3, func() error {
-		if status == StatusReview {
-			_, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
-				SET status = ?, message = ?, started_at = ?, owner_id = '', owner_heartbeat_at = '', updated_at = ?
-				WHERE id = ? AND status = ? AND started_at = ''`, status, message, started, now, id, StatusTraining)
-			return err
-		}
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
-			SET status = ?, message = ?, started_at = ?, owner_id = ?, owner_heartbeat_at = ?, updated_at = ?
-			WHERE id = ? AND status = ? AND started_at = ''`, status, message, started, s.getInstanceID(), now, now, id, StatusTraining)
-		return err
-	})
+	set := "status = ?, message = ?, started_at = ?"
+	if status == StatusReview {
+		set += ",owner_id='',owner_heartbeat_at='',owner_token=''"
+	}
+	return s.updateOwned(ctx, id, StatusTraining, " AND started_at = ''", set, status, message, started)
 }
 
 func (s *Service) rejectLaunch(ctx context.Context, id string, cause error) (Job, error) {
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if err := s.finishPendingLaunch(dbCtx, id, StatusReview, "启动未完成，可检查后重试", ""); err != nil {
-		s.watch(id)
+		if !errors.Is(err, ErrConflict) {
+			lease, _ := leaseFrom(ctx)
+			s.watch(id, lease)
+		}
 		return Job{}, errors.Join(cause, err)
 	}
 	return Job{}, cause

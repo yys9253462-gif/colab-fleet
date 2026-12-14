@@ -3,6 +3,7 @@ package racer
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -37,6 +39,7 @@ type Service struct {
 	startMu sync.Mutex
 
 	mu                  sync.RWMutex
+	eventSource         string
 	eventSeq            int64
 	activeCancels       map[string]context.CancelFunc
 	activeLogs          map[string]*activeTaskLog
@@ -173,7 +176,12 @@ func NewService(
 		allocator = defaultSimulationAllocator{}
 	}
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	// 兼容旧客户端的数值 SSE 游标。每次启动使用不同的初始序号，控制在
+	// JavaScript 安全整数范围内，另用完整来源标识隔离同时运行的控制面。
+	source := uuid.New()
 	return &Service{
+		eventSource:         source.String(),
+		eventSeq:            int64(binary.BigEndian.Uint64(source[:8]) >> 12),
 		store:               store,
 		vault:               vault,
 		bus:                 eventBus,
@@ -378,6 +386,7 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 
 	s.mu.Lock()
 	s.eventSeq++
+	ev.EventSource = s.eventSource
 	ev.Seq = s.eventSeq
 	if run := s.activeLogs[ev.TaskID]; run != nil {
 		if ev.InFlight != nil {

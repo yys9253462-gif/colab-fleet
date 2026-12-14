@@ -63,6 +63,11 @@ func (s *Service) publishTrainingSample(ctx context.Context, j Job, out map[stri
 			return nil, errors.New("本次试听未保存：下载内容与导出文件的校验值不符")
 		}
 	}
+	if _, leased := leaseFrom(ctx); leased {
+		if err := s.renewLease(ctx, j.ID, StatusSaving); err != nil {
+			return nil, err
+		}
+	}
 	if err := os.Rename(tmp.Name(), filepath.Join(dir, "sample.wav")); err != nil {
 		return nil, errors.New("本次试听未保存：无法替换任务的试听文件")
 	}

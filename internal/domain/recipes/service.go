@@ -619,10 +619,10 @@ func (s *Service) UpdateCustomRecipe(ctx context.Context, recipeID string, req R
 			return RecipeOut{}, fmt.Errorf("%w: start_command 包含非法控制字符", ErrBadRequest)
 		}
 		rec.WorkflowJSON["start_command"] = cleanCmd
+		rec.WorkflowJSON["use_custom_start_command"] = strings.TrimSpace(cleanCmd) != ""
 		if err := validateAudioStartCommand(rec.WorkflowJSON); err != nil {
 			return RecipeOut{}, err
 		}
-		rec.WorkflowJSON["use_custom_start_command"] = strings.TrimSpace(cleanCmd) != ""
 		changed = true
 	}
 	portPtr := req.ServicePort

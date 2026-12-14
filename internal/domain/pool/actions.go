@@ -27,6 +27,11 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 	if node.LockHolder != nil && *node.LockHolder != "" && !req.Force {
 		return StopNodeResult{}, fmt.Errorf("%w: 节点当前被「%s」独占锁定，请先解锁或传入 force=true 强制释放", ErrNodeStateConflict, *node.LockHolder)
 	}
+	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, node.ID)
+	if err != nil {
+		return StopNodeResult{}, err
+	}
+	defer unguard()
 	if !req.Force {
 		if err := s.checkActiveTrainingOnNode(ctx, node.ID); err != nil {
 			return StopNodeResult{}, err

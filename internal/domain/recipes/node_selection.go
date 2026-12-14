@@ -96,13 +96,13 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 		wantID := strings.TrimSpace(*requestedNodeID)
 		for _, n := range nodes {
 			if n.ID == wantID {
-				if !forceOverride && s.hasActiveTraining != nil {
+				if s.hasActiveTraining != nil {
 					busy, tErr := s.hasActiveTraining(ctx, n.ID)
 					if tErr != nil {
 						return nodeSelectionPlan{}, fmt.Errorf("检查目标节点活跃训练状态失败: %w", tErr)
 					}
 					if busy {
-						return nodeSelectionPlan{}, fmt.Errorf("%w: 目标节点 %s 当前正在执行模型训练任务，已拦截部署以避免显存争抢（请等待训练结束或开启强制覆盖）", ErrConflict, n.Name)
+						return nodeSelectionPlan{}, fmt.Errorf("%w: 目标节点 %s 当前正在执行模型训练任务，已拦截部署以避免显存争抢（请等待训练结束）", ErrConflict, n.Name)
 					}
 				}
 				plan, evalErr := evaluateCandidateForDeploy(n, rec, params, forceOverride, replaceExisting, explicitRequiredVRAMGB)
@@ -127,7 +127,7 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 	var hasResourceErr bool
 	skippedTraining := 0
 	for _, n := range nodes {
-		if !forceOverride && s.hasActiveTraining != nil {
+		if s.hasActiveTraining != nil {
 			busy, tErr := s.hasActiveTraining(ctx, n.ID)
 			if tErr != nil {
 				return nodeSelectionPlan{}, fmt.Errorf("检查候选节点活跃训练状态失败: %w", tErr)
@@ -152,7 +152,7 @@ func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, param
 	}
 	if len(suitable) == 0 {
 		if skippedTraining > 0 && !hasResourceErr && firstArchErr == nil {
-			return nodeSelectionPlan{}, fmt.Errorf("%w: 当前在线显卡均存在进行中的训练任务，暂无法自动分配部署（请等待训练完成或开启强制覆盖）", ErrConflict)
+			return nodeSelectionPlan{}, fmt.Errorf("%w: 当前在线显卡均存在进行中的训练任务，暂无法自动分配部署（请等待训练完成）", ErrConflict)
 		}
 		if firstArchErr != nil && !hasResourceErr {
 			return nodeSelectionPlan{}, firstArchErr

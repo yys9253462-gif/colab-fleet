@@ -2,7 +2,7 @@
 // 1. P1-09：优雅停机取消 save()/prepare() 根上下文、迅速收敛并保留 saving 状态供重启断点续传；多控制面归属心跳防跨副本误杀；
 // 2. P1-36：训练启动前原子校验节点独占锁与活跃部署冲突，导出 HasActiveTrainingOnNode 跨模块互斥查询；
 // 3. P1-37：0029 双库兼容 BIGINT 迁移在 SQLite 升降级幂等、通过 PostgreSQL 方言守卫并无损存取 4~8 GiB 64 位权重字节数；
-// 4. P1-38：允许取消卡住的 preparing 任务立即释放节点；finishArchive 写库失败退避重试自愈，彻底失败则妥善收尾绝不永久卡死 saving。
+// 4. P1-38：允许取消卡住的 preparing 任务立即释放节点；finishArchive 写库失败退避重试自愈，已归档后写库失败仅重试回执。
 package training
 
 import (
@@ -534,7 +534,7 @@ func TestV27TrainingLoraBytesBigintMigrationAnd64BitRoundTrip(t *testing.T) {
 // TestV27TrainingCancelStuckPreparingAndFinishArchiveRetry 验证 P1-38：
 // 1. 允许随时取消卡在上传或切句阶段的 preparing 任务，立刻打断远端阻塞并释放节点；
 // 2. finishArchive 写库瞬时失败通过退避重试自愈为 done；
-// 3. finishArchive 持续写库失败耗尽重试后妥善收尾为 failed 并释放节点，绝不永久僵死于 saving。
+// 3. finishArchive 重试耗尽后保留已归档结果和待写回信息，释放节点并自动补写。
 func TestV27TrainingCancelStuckPreparingAndFinishArchiveRetry(t *testing.T) {
 	t.Run("取消卡住的preparing任务立即中断并释放节点", func(t *testing.T) {
 		ctx := t.Context()
@@ -681,15 +681,40 @@ func TestV27TrainingCancelStuckPreparingAndFinishArchiveRetry(t *testing.T) {
 		}
 
 		svc.Start(ctx)
-		failed := waitJobStatus(t, svc, jobID, StatusFailed)
-		if !strings.Contains(failed.Error, "模拟持续写入失败") || !strings.Contains(failed.Error, node.drivePathOut) {
-			t.Fatalf("彻底失败收尾应保留错误详情与云盘副本提示，实际 error=%q", failed.Error)
-		}
-		if failed.DrivePath != node.drivePathOut {
-			t.Fatalf("彻底失败收尾不得丢失已确认云盘路径，实际 %q", failed.DrivePath)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			pending, err := svc.Get(ctx, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pending.FinishedAt != "" {
+				if pending.Status != StatusSaving || !strings.Contains(pending.Error, "模拟持续写入失败") || pending.DrivePath != node.drivePathOut {
+					t.Fatalf("丢失已保存的归档信息：%+v", pending)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("未记录归档待写回状态")
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
 		if active, err := svc.HasActiveTrainingOnNode(ctx, "node-v27"); err != nil || active {
-			t.Fatalf("彻底失败收尾后必须释放显卡占用，实际 active=%v err=%v", active, err)
+			t.Fatalf("已归档后仍锁卡，active=%v err=%v", active, err)
 		}
+		if _, err := store.SQL.Exec("DROP TRIGGER permanent_done_fail"); err != nil {
+			t.Fatal(err)
+		}
+		for time.Now().Before(deadline) {
+			svc.RecoverStaleJobs(ctx)
+			j, err := svc.Get(ctx, jobID)
+			if err == nil && j.Status == StatusDone {
+				if j.Error != "" || j.DrivePath != node.drivePathOut || node.exportCalls.Load() != 1 {
+					t.Fatalf("重试回执重复导出或丢失信息：%+v", j)
+				}
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("数据库恢复后未能补写归档状态")
 	})
 }

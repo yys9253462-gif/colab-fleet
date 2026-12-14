@@ -99,7 +99,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 	if err != nil {
 		return Job{}, fmt.Errorf("%w: 找不到这张卡", ErrInvalid)
 	}
-	if status != "running" {
+	if status != "running" && status != "warm" {
 		return Job{}, fmt.Errorf("%w: 这张卡当前不在运行中", ErrInvalid)
 	}
 	model := in.Model
@@ -144,20 +144,36 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 		_ = os.RemoveAll(dir)
 		return Job{}, err
 	}
-	now := core.UTCNowISO()
-	ownerID := s.getInstanceID()
-	err = s.reserveNode(ctx, nodeID, spec, `INSERT INTO training_jobs (id, kind, model, language, name, node_id, status, message, source_seconds, steps, owner_id, owner_heartbeat_at, created_at, updated_at)
-		VALUES (?, 'voice', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, model, lang, name, nodeID, StatusPreparing, "正在把录音上传到显卡", sec, spec.DefaultSteps, ownerID, now, now, now)
+	at, err := s.store.SharedUTC(ctx)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return Job{}, err
 	}
-	prepCtx, prepCancel := context.WithCancel(s.baseCtx)
+	now := at.Format(time.RFC3339Nano)
+	lease := s.newLease()
+	prepCtx, prepCancel := context.WithCancel(lease.bind(s.baseCtx))
 	entry := &prepEntry{cancel: prepCancel}
 	s.mu.Lock()
+	if s.isShuttingDown() {
+		s.mu.Unlock()
+		prepCancel()
+		_ = os.RemoveAll(dir)
+		return Job{}, ErrConflict
+	}
+	s.bg.Add(1)
 	s.prep[id] = entry
 	s.mu.Unlock()
-	s.bg.Add(1)
+	err = s.reserveNode(ctx, nodeID, spec, `INSERT INTO training_jobs (id, kind, model, language, name, node_id, status, message, source_seconds, steps, owner_id, owner_token, owner_heartbeat_at, created_at, updated_at)
+		VALUES (?, 'voice', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, model, lang, name, nodeID, StatusPreparing, "正在把录音上传到显卡", sec, spec.DefaultSteps, lease.owner, lease.token, now, now, now)
+	if err != nil {
+		prepCancel()
+		s.bg.Done()
+		s.mu.Lock()
+		delete(s.prep, id)
+		s.mu.Unlock()
+		_ = os.RemoveAll(dir)
+		return Job{}, err
+	}
 	go func() {
 		defer s.bg.Done()
 		defer func() {
@@ -180,7 +196,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (Job, error) {
 func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lang string) {
 	if entry.isUserCancelled() || s.isShuttingDown() || ctx.Err() != nil {
 		if !entry.isUserCancelled() && s.isShuttingDown() {
-			s.releaseOwnerLease(id, []string{StatusPreparing})
+			s.releaseOwnerLease(ctx, id, []string{StatusPreparing})
 		}
 		return
 	}
@@ -195,7 +211,7 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 			return
 		}
 		if s.isShuttingDown() {
-			s.releaseOwnerLease(id, []string{StatusPreparing})
+			s.releaseOwnerLease(ctx, id, []string{StatusPreparing})
 			return
 		}
 		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -218,7 +234,7 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 	}
 	if entry.isUserCancelled() || s.isShuttingDown() || ctx.Err() != nil {
 		if !entry.isUserCancelled() && s.isShuttingDown() {
-			s.releaseOwnerLease(id, []string{StatusPreparing})
+			s.releaseOwnerLease(ctx, id, []string{StatusPreparing})
 		}
 		return
 	}
@@ -227,7 +243,7 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 			return
 		}
 		if s.isShuttingDown() {
-			s.releaseOwnerLease(id, []string{StatusPreparing})
+			s.releaseOwnerLease(ctx, id, []string{StatusPreparing})
 			return
 		}
 	}
@@ -242,7 +258,7 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 		return
 	}
 	if s.isShuttingDown() {
-		s.releaseOwnerLease(id, []string{StatusPreparing})
+		s.releaseOwnerLease(ctx, id, []string{StatusPreparing})
 		return
 	}
 	rawSegs, _ := json.Marshal(out["segments"])
@@ -254,6 +270,6 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 	b, _ := json.Marshal(segs)
 	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer done()
-	_ = s.updatePreparing(dbCtx, id, "status = ?, message = ?, segments_json = ?, owner_id = '', owner_heartbeat_at = ''",
+	_ = s.updatePreparing(dbCtx, id, "status = ?, message = ?, segments_json = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''",
 		StatusReview, fmt.Sprintf("已切成 %d 句，请检查文字后开始训练", len(segs)), string(b))
 }

@@ -26,6 +26,7 @@ ip_ca_bundle=/etc/ssl/certs/ca-certificates.crt
 ip_agree=0
 ip_validation=auto ip_webroot='' ip_relay_listen='' ip_method_given=0
 ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot=''
+ip_nginx_recovery_pending=0 ip_nginx_webroot_id=''
 ip_nginx_marker="# $marker · IP 证书临时校验"
 ip_nginx_stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
 tmp='' rollback_proxy=0 previously_active=0 had_site=0
@@ -1021,11 +1022,11 @@ except (OSError,ValueError):
 PY
 }
 ip_nginx_remove_webroot() {
-  local dir=${1:-}
-  [[ -n $dir && ! -L $dir && -d $dir ]] || return 0
-  rmdir -- "$dir/.well-known/acme-challenge" 2>/dev/null || true
-  rmdir -- "$dir/.well-known" 2>/dev/null || true
-  rmdir -- "$dir" 2>/dev/null || true
+  local dir=${1:-} id=${ip_nginx_webroot_id:-}
+  ip_nginx_webroot_id=''
+  [[ -n $dir && -n $id && ! -L $dir && -d $dir && $(stat -c '%d:%i' "$dir") == "$id" ]] || return 0
+  [[ ! -L $dir/.well-known && ! -L $dir/.well-known/acme-challenge ]] || return 0
+  rmdir -- "$dir/.well-known/acme-challenge" "$dir/.well-known" "$dir" 2>/dev/null || true
 }
 ip_nginx_clean_stale() {
   local stale=$1 expected_marker="${ip_nginx_marker:-# $marker · IP 证书临时校验}" first_line=''
@@ -1039,17 +1040,8 @@ ip_nginx_clean_stale() {
     say "检测到宿主机 Nginx 临时校验文件 $stale 缺少本安装器归属标记，拒绝自动清理。请人工核对后重试。" >&2
     return 1
   fi
-  say "检测到上次异常中断残留的宿主机 Nginx 临时校验文件 $stale，已核验归属标记并清理。" >&2
   rm -f -- "$stale" || { say "清理残留的宿主机 Nginx 临时校验文件 $stale 失败。" >&2; return 1; }
-  if ! nginx -t >"$tmp/ip-nginx-stale-test.log" 2>&1; then
-    say "清理残留临时校验文件 $stale 后 Nginx 配置检测失败：" >&2
-    cat -- "$tmp/ip-nginx-stale-test.log" >&2 || true
-    return 1
-  fi
-  if ! systemctl reload nginx; then
-    say "清理残留临时校验文件 $stale 后重载宿主机 Nginx 失败，请手动执行 sudo nginx -t && sudo systemctl reload nginx。" >&2
-    return 1
-  fi
+  say "检测到上次异常中断残留的宿主机 Nginx 临时校验文件 $stale，已核验归属标记并清理。" >&2
   return 0
 }
 ip_nginx_cleanup() {
@@ -1057,14 +1049,14 @@ ip_nginx_cleanup() {
   local file=$ip_nginx_challenge expected=${ip_nginx_expected_layout:-} reloaded=${ip_nginx_reloaded:-0} webroot=${ip_nginx_webroot:-}
   local rc=0 current layout_err="$tmp/ip-nginx-cleanup-layout.err" test_log="$tmp/ip-nginx-cleanup-test.log"
   ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_webroot=''
-  if ! rm -f -- "$file"; then
-    say "警告：删除宿主机 Nginx 临时校验文件 $file 失败，请手工清理后执行 sudo nginx -t && sudo systemctl reload nginx。" >&2
+  if [[ -L $file || ! -f $file ]] || ! cmp -s -- "$tmp/ip-nginx-challenge.conf" "$file" || ! rm -- "$file"; then
+    say "警告：临时校验文件 $file 已变化或无法删除，未自动重载。请核对后手工清理。" >&2
     rc=1
   fi
   ip_nginx_remove_webroot "$webroot"
-  if ((reloaded)); then
+  if ((reloaded && !rc)); then
     if [[ -n $expected ]] && declare -F nginx_layout >/dev/null; then
-      if ! current=$(nginx_layout snapshot 2>"$layout_err"); then
+      if ! current=$(nginx_layout ip-snapshot 2>"$layout_err"); then
         say "警告：清理宿主机 Nginx 临时校验文件后核对配置布局失败，内存可能仍保留已删除的临时站点。原因：$(cat "$layout_err" 2>/dev/null)" >&2
         say '请人工核对配置并执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
         rc=1
@@ -1092,6 +1084,7 @@ issue_ip_via_host_nginx() {
   local expected_marker="${ip_nginx_marker:-# $marker · IP 证书临时校验}"
   local layout_err="$tmp/ip-nginx-layout.err" snap_err="$tmp/ip-nginx-snapshot.err" dir stale
   local -a settings stale_dirs
+  ip_nginx_recovery_pending=0
   command -v nginx >/dev/null 2>&1 && command -v ss >/dev/null 2>&1 || return 1
   ss -Hlntp '( sport = :80 )' 2>/dev/null | grep -F '"nginx"' >/dev/null || return 1
   declare -F nginx_layout >/dev/null || return 1
@@ -1100,13 +1093,8 @@ issue_ip_via_host_nginx() {
   else
     stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
   fi
-  for dir in "${stale_dirs[@]}"; do
-    stale=$dir/zzzz-colab-fleet-ip-challenge.conf
-    if [[ -e $stale || -L $stale ]]; then
-      ip_nginx_clean_stale "$stale" || return 1
-    fi
-  done
-  if ! layout=$(domain=$public_ip nginx_layout add 2>"$layout_err"); then
+  # 删除前检查配置和包含目录的修改时间。残留文件与本次挂载共用一次经过布局核验的重载。
+  if ! layout=$(domain=$public_ip nginx_layout ip-add 2>"$layout_err"); then
     if [[ -s $layout_err ]]; then
       say "宿主机 Nginx 临时校验未通过布局检查：$(cat "$layout_err")" >&2
     else
@@ -1115,18 +1103,31 @@ issue_ip_via_host_nginx() {
     return 1
   fi
   mapfile -t settings <<<"$layout"
+  [[ ${#settings[@]} == 4 && -n ${settings[3]} ]] || return 1
   nginx_site_path=${settings[0]} nginx_v6_http=${settings[1]} ip_nginx_expected_layout=${settings[3]}
   local challenge_conf=${nginx_site_path%/*}/zzzz-colab-fleet-ip-challenge.conf
+  for dir in "${stale_dirs[@]}"; do
+    stale=$dir/zzzz-colab-fleet-ip-challenge.conf
+    if [[ $stale != "$challenge_conf" && ( -e $stale || -L $stale ) ]]; then
+      say "残留的临时校验文件 $stale 不在当前托管站点目录，未自动清理，请人工核对。" >&2
+      return 1
+    fi
+  done
   if [[ -e $challenge_conf || -L $challenge_conf ]]; then
     ip_nginx_clean_stale "$challenge_conf" || return 1
     [[ ! -e $challenge_conf && ! -L $challenge_conf ]] || return 1
   fi
-  ip_webroot_tmp=${ip_nginx_webroot_base:-/var/www/colab-fleet-ip-acme}
-  if [[ -L $ip_webroot_tmp ]]; then
-    say "宿主机 Nginx 临时验证目录 $ip_webroot_tmp 为符号链接，已拒绝使用。" >&2
+  # 每次使用独立目录，绝不修改或删除原网站已有的目录和权限。
+  local base=${ip_nginx_webroot_base:-/var/www/colab-fleet-ip-acme}
+  [[ ! -L $base ]] || return 1
+  mkdir -p -m 0755 -- "${base%/*}" || return 1
+  ip_webroot_tmp=$(mktemp -d -- "$base-XXXXXXXX") || return 1
+  ip_nginx_webroot_id=$(stat -c '%d:%i' "$ip_webroot_tmp") || return 1
+  if ! chmod 0755 "$ip_webroot_tmp" ||
+      ! install -d -m 0755 "$ip_webroot_tmp/.well-known" "$ip_webroot_tmp/.well-known/acme-challenge"; then
+    ip_nginx_remove_webroot "$ip_webroot_tmp"
     return 1
   fi
-  install -d -m 0755 "$ip_webroot_tmp" "$ip_webroot_tmp/.well-known" "$ip_webroot_tmp/.well-known/acme-challenge"
   {
     printf '%s\n' "$expected_marker"
     printf 'server {\n    listen 80;\n'
@@ -1138,15 +1139,19 @@ issue_ip_via_host_nginx() {
     location / { return 404; }
 }
 NGINX
-  } > "$tmp/ip-nginx-challenge.conf"
+  } > "$tmp/ip-nginx-challenge.conf" || { ip_nginx_remove_webroot "$ip_webroot_tmp"; return 1; }
+  if ! (set -C; umask 022; cat "$tmp/ip-nginx-challenge.conf" >"$challenge_conf"); then
+    ip_nginx_remove_webroot "$ip_webroot_tmp"
+    return 1
+  fi
   ip_nginx_challenge=$challenge_conf
   ip_nginx_webroot=$ip_webroot_tmp
   ip_nginx_reloaded=0
-  install -m 0644 "$tmp/ip-nginx-challenge.conf" "$challenge_conf"
   local current
-  if ! current=$(nginx_layout snapshot 2>"$snap_err"); then
+  if ! current=$(nginx_layout ip-snapshot 2>"$snap_err"); then
     say "宿主机 Nginx 临时校验快照核验失败：$(cat "$snap_err" 2>/dev/null)" >&2
-  elif [[ $current != "$ip_nginx_expected_layout" ]]; then
+  elif [[ $current != "$ip_nginx_expected_layout" || -L $challenge_conf || ! -f $challenge_conf ]] ||
+      ! cmp -s -- "$tmp/ip-nginx-challenge.conf" "$challenge_conf"; then
     say '宿主机 Nginx 配置在挂载临时校验期间发生变化，已取消并回滚临时文件。' >&2
   elif ! nginx -t >"$tmp/ip-nginx-test.log" 2>&1; then
     say '宿主机 Nginx 临时校验配置未通过 nginx -t，已回滚临时文件：' >&2
@@ -1155,8 +1160,12 @@ NGINX
     say '宿主机 Nginx 重载临时校验配置失败，已回滚临时文件。请检查 sudo nginx -t 与 sudo journalctl -u nginx -n 30。' >&2
   else
     ip_nginx_reloaded=1
-    challenge=$(mktemp "$ip_webroot_tmp/.well-known/acme-challenge/fleet-ip-XXXXXXXX")
-    printf '%s' "${challenge##*/}" > "$challenge"; chmod 0644 "$challenge"
+    if ! challenge=$(mktemp "$ip_webroot_tmp/.well-known/acme-challenge/fleet-ip-XXXXXXXX") ||
+        ! printf '%s' "${challenge##*/}" > "$challenge" || ! chmod 0644 "$challenge"; then
+      [[ -z $challenge ]] || rm -f -- "$challenge"
+      ip_nginx_cleanup || ip_nginx_recovery_pending=1
+      return 1
+    fi
     receipt=''
     for attempt in {1..15}; do
       receipt=$(curl -q --noproxy '*' -fsS --max-time 2 -H "Host: $public_ip" "http://127.0.0.1/.well-known/acme-challenge/${challenge##*/}" 2>/dev/null) || receipt=''
@@ -1175,7 +1184,8 @@ NGINX
     fi
   fi
   if ! ip_nginx_cleanup; then
-    rc=1
+    ip_nginx_recovery_pending=1
+    say '警告：宿主机 Nginx 站点待恢复，请核对配置并手动执行 sudo nginx -t && sudo systemctl reload nginx。' >&2
   fi
   return "$rc"
 }
@@ -1209,6 +1219,7 @@ replace_ip_certificate() {
   fi
 }
 renew_ip_certificate() {
+  local ip_nginx_recovery_pending=0
   require_managed
   check_ip_files
   ip_require_support
@@ -1243,6 +1254,9 @@ renew_ip_certificate() {
     die '新证书未通过面板握手验证，已恢复原证书。'
   fi
   say "已验证 Let's Encrypt 公网 IP 证书，面板已加载新证书，无需重启。"
+  if ((ip_nginx_recovery_pending)); then
+    say '证书已生效，宿主机 Nginx 站点仍待恢复。请核对配置后手动重载，无需重新申请证书。' >&2
+  fi
   openssl x509 -in "$ip_dir/cert.pem" -noout -enddate
 }
 activate_ip_certificate() {
@@ -1382,11 +1396,12 @@ disable_ip() {
 
 # 读取 Nginx 自己解析出的文件列表。只输出安装片段路径和监听族，不输出站点配置。
 nginx_layout() {
-  python3 - "$1" "$domain" "$(systemctl show -p MainPID --value nginx)" "$(saved nginx-site)" "$(saved nginx-layout-sha)" <<'PY'
+  python3 - "$1" "$domain" "$(systemctl show -p MainPID --value nginx)" "$(saved nginx-site)" "$(saved nginx-layout-sha)" "$(saved nginx-sha)" <<'PY'
 import fnmatch, glob, hashlib, os, re, subprocess, sys, time
 from pathlib import Path
 
-action, domain, pid, recorded_site, verified_layout = sys.argv[1:]
+action, domain, pid, recorded_site, verified_layout, site_sha = sys.argv[1:]
+snapshot = action in ("snapshot", "ip-snapshot")
 def refuse(message):
     sys.exit(message + "。请先核对 sudo nginx -t、sudo ss -lntp，或在现有站点中手工配置反向代理。")
 
@@ -1462,7 +1477,7 @@ for path, lines in files.items():
                 stack.pop()
         elif args:
             name = args[0]
-            if action != "snapshot" and str(path) != recorded_site and "$colab_fleet_connection" in args:
+            if not snapshot and str(path) != recorded_site and "$colab_fleet_connection" in args:
                 refuse("已有站点定义或引用同名的 WebSocket 连接变量")
             if path == root and stack == ["http"] and name in ("server", "include"):
                 last = args[1] if name == "include" and len(args) == 2 else None
@@ -1472,7 +1487,9 @@ for path, lines in files.items():
                     parent = root.parent/parent
                 if parent.is_dir():
                     check_times.add(parent)
-            if action == "add" and name == "server_name" and str(path) != recorded_site:
+            # IP 验证仅跳过待替换片段自身的名称冲突。归属、全局布局和时间检查仍然生效。
+            replacing = action == "ip-add" and path.name == "zzzz-colab-fleet-ip-challenge.conf" and path.parent in (Path("/etc/nginx/sites-enabled"), Path("/etc/nginx/conf.d"))
+            if action in ("add", "ip-add") and name == "server_name" and str(path) != recorded_site and not replacing:
                 for value in args[1:]:
                     value = value.lower().rstrip(".")
                     if value.startswith("~") or "$" in value or "\\" in value:
@@ -1487,6 +1504,16 @@ if last not in ("/etc/nginx/sites-enabled/*", "/etc/nginx/conf.d/*.conf"):
 folder = Path(last).parent
 if folder.is_symlink() or not folder.is_dir() or any(s.name > min(managed_names) and s.name not in managed_names for s in map(Path,glob.glob(last))):
     refuse("无法在既有虚拟主机之后安全添加托管站点")
+# 域名绑定需自行更换站点，通用布局摘要因而排除了托管文件。IP 续期不应发布任何域名改动，
+# 必须在清理残留前、挂载及还原重载前分别验证摘要之外的文件。
+if action in ("ip-add", "ip-snapshot"):
+    site = folder / "zzzz-colab-fleet.conf"
+    if folder / "zzzz-colab-fleet-challenge.conf" in files:
+        refuse("检测到托管域名的临时校验配置，无法随 IP 验证一起重载")
+    if recorded_site or site in files:
+        if (str(site) != recorded_site or site not in files or site.is_symlink() or not site.is_file()
+                or hashlib.sha256(site.read_bytes()).hexdigest() != site_sha):
+            refuse("托管域名站点与保存记录不同，已取消 IP 验证配置重载")
 digest = hashlib.sha256()
 for path, lines in sorted(files.items()):
     if path.parent == folder and path.name in managed_names:
@@ -1494,7 +1521,7 @@ for path, lines in sorted(files.items()):
     digest.update(os.fsencode(path) + b"\0")
     digest.update("".join(lines).encode(errors="surrogateescape") + b"\0")
 layout = digest.hexdigest()
-if action == "snapshot":
+if snapshot:
     print(layout)
     sys.exit()
 if not recorded_site or layout != verified_layout:

@@ -102,3 +102,29 @@ test("隐私模式对短别名按字符处理",()=>{
     assert.equal(maskAccountAlias(s,false),s);
   }
 });
+
+test("抢卡换票重连携带上次游标，切换模式后不带旧游标", async () => {
+  const created = [];
+  const win = { addEventListener(){}, removeEventListener(){}, clearTimeout(){} };
+  class FakeSource {
+    constructor(url){this.url=new URL(url,"http://local.invalid");created.push(this)}
+    addEventListener(n,fn){this[n]=fn}
+    close(){}
+  }
+  let count=0;
+  const {useEventStream}=isolated("shared/api/useEventStream.ts",{
+    "./client":{apiFetch:async()=>({ticket:"example-"+(++count)}),resolveApiUrl:path=>path}
+  },{window:win,EventSource:FakeSource,navigator:{onLine:true},URL});
+  const path=vue.ref("/api/racer/stream?mode=simulation&replay=30");
+  const s=useEventStream({url:path,purpose:"racer_sse",events:["racer"]});
+  await s.connect();
+  assert.equal(created[0].url.searchParams.has("last_event_id"),false);
+  created[0].racer({lastEventId:"9912",data:"{}"});
+  await s.reconnect();
+  assert.equal(created[1].url.searchParams.get("ticket"),"example-2");
+  assert.equal(created[1].url.searchParams.get("last_event_id"),"9912");
+  path.value="/api/racer/stream?mode=live&replay=30";
+  await s.reconnect();
+  assert.equal(created[2].url.searchParams.has("last_event_id"),false);
+  s.disconnect();
+});

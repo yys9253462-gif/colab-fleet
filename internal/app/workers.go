@@ -161,8 +161,7 @@ const (
 	trainingCoordinatorRetryInterval = 15 * time.Second
 )
 
-// startTrainingCoordinator 以分布式续租锁选举唯一控制面协调者执行训练任务恢复与监控，
-// 防止多控制面副本滚动重启时并发执行恢复而误杀它机正在进行的录音准备任务。
+// 每轮巡检必须重新取锁，最长不超过一份租约。任务本身的归属和续约独立于巡检。
 func (a *Application) startTrainingCoordinator(ctx context.Context) {
 	if a.Training == nil || !a.Settings.HasControl() {
 		return
@@ -171,49 +170,40 @@ func (a *Application) startTrainingCoordinator(ctx context.Context) {
 		a.Training.Start(ctx)
 		return
 	}
-	holdLock := func(release func()) {
-		if !a.launchWorker(func() {
-			defer release()
-			<-ctx.Done()
-		}) {
-			release()
+	retry := a.trainingCoordRetry
+	if retry <= 0 {
+		retry = trainingCoordinatorRetryInterval
+	}
+	scan := func() func() {
+		scanCtx, cancel := context.WithTimeout(ctx, trainingCoordinatorLockTTL*2/3)
+		defer cancel()
+		release, ok, err := a.Bus.TryLock(scanCtx, trainingCoordinatorLockKey, trainingCoordinatorLockTTL)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("[星穹二代] 训练巡检锁申请失败，将在下轮重试：%v", err)
 		}
+		if !ok || err != nil {
+			return func() {}
+		}
+		if scanCtx.Err() == nil {
+			a.Training.RecoverStaleJobs(scanCtx)
+		}
+		return release
 	}
-	release, acquired, lockErr := bus.TryLockRenewing(ctx, a.Bus, trainingCoordinatorLockKey, trainingCoordinatorLockTTL, 0)
-	if lockErr == nil && acquired {
-		a.Training.Start(ctx)
-		holdLock(release)
-		return
-	}
-	if lockErr != nil && ctx.Err() == nil {
-		log.Printf("[星穹二代] 申请训练协调者分布式锁异常，稍后重试接管：%v", lockErr)
-	}
-	// 未抢到锁表明已有活跃主控制面负责训练恢复与监控，本副本仅后台待命，待前任下线释放锁后自动接管。
-	retryEvery := a.trainingCoordRetry
-	if retryEvery <= 0 {
-		retryEvery = trainingCoordinatorRetryInterval
-	}
-	a.launchWorker(func() {
-		ticker := time.NewTicker(retryEvery)
+	release := scan()
+	if !a.launchWorker(func() {
+		defer func() { release() }()
+		ticker := time.NewTicker(retry)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				rel, ok, err := bus.TryLockRenewing(ctx, a.Bus, trainingCoordinatorLockKey, trainingCoordinatorLockTTL, 0)
-				if err != nil || !ok {
-					continue
-				}
-				if ctx.Err() != nil {
-					rel()
-					return
-				}
-				a.Training.Start(ctx)
-				defer rel()
-				<-ctx.Done()
-				return
+				release()
+				release = scan()
 			}
 		}
-	})
+	}) {
+		release()
+	}
 }

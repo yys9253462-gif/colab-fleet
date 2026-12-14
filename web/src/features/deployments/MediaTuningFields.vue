@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { useQuery } from "@tanstack/vue-query";
+import { apiFetch } from "@/shared/api/client";
+import type { components } from "@/shared/api/schema.generated";
 // 视频、图像、音频三模态参数热调表单子组件（补齐音频快捷预设按钮，与 TuningReconfigureModal 联动）
 import { audioCapabilities, speakerOptions } from "../playground/audioCapabilities";
+import { canUseVoiceLibrary, supportsLibraryVoice } from "./tuningVoice";
 
 export interface MediaTuningDraft {
   preset: string;
@@ -54,6 +58,21 @@ const nField = field("n");
 const voiceField = field("voice");
 const speedField = field("speed");
 const formatField = field("response_format");
+
+const libraryEnabled = computed(() => props.protocol === "openai-audio" && canUseVoiceLibrary(props.audioCaps));
+const voices = useQuery({
+  queryKey: ["tuning-voices"],
+  enabled: libraryEnabled,
+  staleTime: 0,
+  gcTime: 0,
+  queryFn: ({ signal }) => apiFetch<components["schemas"]["VoicesOutBody"]>("/api/gateway/voices", { signal })
+});
+const compatibleVoices = computed(() =>
+  (voices.data.value?.items ?? []).filter(profile => supportsLibraryVoice(props.audioCaps, profile))
+);
+const speakers = computed(() => props.audioCaps.voice === "qwen" ? speakerOptions.qwen : []);
+const unlistedVoice = computed(() => voiceField.value && !speakers.value.includes(voiceField.value)
+  && !compatibleVoices.value.some(profile => profile.name === voiceField.value));
 </script>
 
 <template>
@@ -257,36 +276,57 @@ const formatField = field("response_format");
       </button>
     </div>
 
-    <label v-if="audioCaps.voice !== 'none'" class="block space-y-1">
+    <div v-if="audioCaps.voice !== 'none' || libraryEnabled" class="space-y-1">
       <div class="flex flex-wrap items-center justify-between gap-1 font-medium text-nexus-secondary">
         <span>{{
           audioCaps.music
             ? "默认曲风、乐器与人声"
-            : ["kokoro", "qwen"].includes(audioCaps.voice)
-            ? "默认说话人音色标识"
+            : libraryEnabled || audioCaps.voice === "kokoro"
+            ? "默认音色"
             : "默认音色指令"
         }}</span>
         <span class="font-mono">{{ modelValue.voice.length }} / 512</span>
       </div>
       <template v-if="audioCaps.voice === 'kokoro'">
-        <input v-model="voiceField" class="nexus-input" list="tuning-kokoro-speakers" placeholder="例如 zf_xiaobei" />
+        <input v-model="voiceField" aria-label="默认音色" class="nexus-input" list="tuning-kokoro-speakers" placeholder="例如 zf_xiaobei" />
         <datalist id="tuning-kokoro-speakers">
           <option v-for="name in speakerOptions.kokoro" :key="name" :value="name" />
         </datalist>
       </template>
-      <select v-else-if="audioCaps.voice === 'qwen'" v-model="voiceField" class="nexus-select">
+      <select v-else-if="libraryEnabled || speakers.length" v-model="voiceField" class="nexus-select" aria-label="默认音色">
         <option value="">模型默认音色</option>
-        <option v-for="name in speakerOptions.qwen" :key="name" :value="name">{{ name }}</option>
+        <option v-if="unlistedVoice" :value="voiceField" disabled>
+          {{ audioCaps.voice === "description" ? "当前音色指令" : "当前设置 · " + voiceField }}
+        </option>
+        <optgroup v-if="speakers.length" label="内置说话人">
+          <option v-for="name in speakers" :key="name" :value="name">{{ name }}</option>
+        </optgroup>
+        <optgroup v-if="compatibleVoices.length" label="我的音色">
+          <option v-for="profile in compatibleVoices" :key="profile.id" :value="profile.name">
+            {{ profile.name }}（{{ profile.kind === "lora" ? "训练" : "克隆" }}）
+          </option>
+        </optgroup>
       </select>
+      <p v-if="libraryEnabled && voices.isFetching.value" role="status" class="text-xs text-nexus-muted">
+        正在读取我的音色…
+      </p>
+      <p v-else-if="libraryEnabled && voices.isError.value" role="status" class="text-xs text-amber-700 dark:text-amber-300">
+        读取我的音色失败，已保留当前设置。
+        <button type="button" class="underline" @click="voices.refetch()">重试</button>
+      </p>
+      <p v-else-if="libraryEnabled && !compatibleVoices.length" class="text-xs text-nexus-muted">
+        我的音色中暂无适用于该模型的音色。
+      </p>
       <textarea
-        v-else
+        v-if="audioCaps.voice === 'description' || audioCaps.voice === 'style'"
         v-model="voiceField"
+        :aria-label="audioCaps.music ? '默认曲风、乐器与人声' : '默认音色指令'"
         rows="3"
         maxlength="512"
         placeholder="例如：温暖女声配音；或音乐模型填「独立民谣木吉他、温暖女声、节奏舒缓，96 拍/分」"
         class="nexus-input resize-none"
       />
-    </label>
+    </div>
 
     <div class="grid grid-cols-1 items-end gap-3 sm:grid-cols-2">
       <label v-if="audioCaps.speed" class="space-y-1">

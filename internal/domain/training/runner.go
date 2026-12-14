@@ -40,15 +40,29 @@ func (s *Service) runScript(ctx context.Context, nodeID, sub, jobID string, spec
 	}
 	marker := "__NEXUS_VT_" + strings.ReplaceAll(uuid.NewString(), "-", "") + "__"
 	// 每次执行使用独立目录，避免状态查询、手动取消和后台保存互相截断源码或覆盖日志。
+	stageCmd := pythonCmd(sub, spec) + "\n" + `"$PY" "$call"/voice_train.py ` + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + ` 2>"$call/stderr"
+rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 "$call/stderr" >&2; }; exit 0`
+	if sub == "prep" || sub == "export" {
+		if lease, ok := leaseFrom(ctx); ok {
+			opts, _ := json.Marshal(map[string]string{"stage": sub, "token": lease.token})
+			stageCmd = `export call; python3 "$call"/voice_train.py stage ` + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(opts)) + " " + shellQuote(stageCmd)
+		}
+	}
 	cmd := `umask 077
 mkdir -p ` + remoteRoot + `/bin || exit 1
 call=$(mktemp -d ` + remoteRoot + `/bin/call.XXXXXXXX) || exit 1
 trap 'rm -f -- "$call/voice_train.py" "$call/stderr" "$call/asr.log"; rmdir -- "$call" 2>/dev/null || true' EXIT
 cat > "$call/voice_train.py" <<'` + marker + "' || exit 1\n" + runtimes.VoiceTrainScript() + "\n" + marker + "\n" +
-		pythonCmd(sub, spec) + "\n" + `"$PY" "$call"/voice_train.py ` + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + ` 2>"$call/stderr"
-rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 "$call/stderr" >&2; }; exit 0`
+		stageCmd
 	stdout, stderr, _, err := s.nodes.ExecNodeCommand(ctx, nodeID, cmd, timeout)
 	if err != nil {
+		if (sub == "prep" || sub == "export") && ctx.Err() != nil {
+			if lease, ok := leaseFrom(ctx); ok && lease.token != "" {
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				_, _ = s.runScript(cleanCtx, nodeID, "cancel", jobID, spec, map[string]any{"stage": sub, "token": lease.token}, 10*time.Second)
+				cancel()
+			}
+		}
 		return nil, fmt.Errorf("连接显卡失败：%v", err)
 	}
 	idx := strings.LastIndex(stdout, resultMark)
@@ -134,14 +148,35 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 		return Job{}, fmt.Errorf("%w: %s 的训练步数需在 %d～%d 之间", ErrInvalid, spec.Label, spec.MinSteps, spec.MaxSteps)
 	}
 	segJSON, _ := json.Marshal(j.Segments)
-	now := core.UTCNowISO()
-	ownerID := s.getInstanceID()
-	err = s.reserveNode(ctx, j.NodeID, spec, `UPDATE training_jobs SET status = ?, message = ?, segments_json = ?, steps = ?, save_server = ?, save_drive = ?,
-		drive_dataset = ?, progress_step = 0, progress_total = ?, started_at = '', error = '', owner_id = ?, owner_heartbeat_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
-		StatusTraining, "正在启动训练", string(segJSON), steps, b2i(in.SaveServer), b2i(in.SaveDrive), b2i(in.SaveDrive && in.DriveDataset), steps, ownerID, now, now, id, StatusReview)
+	at, err := s.store.SharedUTC(ctx)
 	if err != nil {
 		return Job{}, err
 	}
+	now := at.Format(time.RFC3339Nano)
+	s.mu.Lock()
+	if s.launching[id] || s.isShuttingDown() {
+		s.mu.Unlock()
+		return Job{}, ErrConflict
+	}
+	s.bg.Add(1)
+	defer s.bg.Done()
+	s.launching[id] = true
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); delete(s.launching, id); s.mu.Unlock() }()
+	lease := s.newLease()
+	ctx = lease.bind(ctx)
+	err = s.reserveNode(ctx, j.NodeID, spec, `UPDATE training_jobs SET status = ?, message = ?, segments_json = ?, steps = ?, save_server = ?, save_drive = ?,
+		drive_dataset = ?, progress_step = 0, progress_total = ?, started_at = '', error = '', owner_id = ?, owner_token = ?, owner_heartbeat_at = ?, updated_at = ? WHERE id = ? AND status = ?`,
+		StatusTraining, "正在启动训练", string(segJSON), steps, b2i(in.SaveServer), b2i(in.SaveDrive), b2i(in.SaveDrive && in.DriveDataset), steps, lease.owner, lease.token, now, now, id, StatusReview)
+	if err != nil {
+		return Job{}, err
+	}
+	ctx, cancelLaunch := context.WithCancel(ctx)
+	defer cancelLaunch()
+	stopShutdown := context.AfterFunc(s.baseCtx, cancelLaunch)
+	defer stopShutdown()
+	stopHB := s.runOwnerHeartbeat(ctx, id, []string{StatusTraining}, cancelLaunch)
+	defer stopHB()
 	upCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	err = s.nodes.UploadToNode(upCtx, j.NodeID, remoteJobDir(id)+"/train_manifest.jsonl", bytes.NewReader(manifest.Bytes()))
 	cancel()
@@ -151,19 +186,24 @@ func (s *Service) StartTraining(ctx context.Context, id string, in StartInput) (
 	if err := ctx.Err(); err != nil {
 		return s.rejectLaunch(ctx, id, err)
 	}
+	if err := s.renewLease(ctx, id, StatusTraining); err != nil {
+		return s.rejectLaunch(ctx, id, err)
+	}
 	out, err := s.runScript(ctx, j.NodeID, "train", id, spec, map[string]any{"model": spec.ID, "steps": steps, "language": j.Language}, launchTimeout)
 	if err != nil {
 		if out != nil {
 			return s.rejectLaunch(ctx, id, fmt.Errorf("%w: %s", ErrInvalid, err.Error()))
 		}
-		s.watch(id)
+		s.watch(id, lease)
 		return Job{}, fmt.Errorf("未收到训练启动回执，正在核实显卡状态：%w", err)
 	}
 	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer done()
 	msg := fmt.Sprintf("%s 训练已启动（%d 句）", spec.Label, used)
 	err = s.finishPendingLaunch(dbCtx, id, StatusTraining, msg, core.UTCNowISO())
-	s.watch(id)
+	if !errors.Is(err, ErrConflict) {
+		s.watch(id, lease)
+	}
 	if err != nil {
 		return Job{}, fmt.Errorf("显卡已启动训练，记录启动时间失败：%w", err)
 	}
@@ -177,15 +217,20 @@ func b2i(b bool) int {
 	return 0
 }
 
-func (s *Service) watch(id string) {
+func (s *Service) watch(id string, lease ownerLease) {
 	s.mu.Lock()
+	if s.isShuttingDown() {
+		s.mu.Unlock()
+		s.releaseOwnerLease(lease.bind(context.Background()), id, []string{StatusTraining, StatusSaving})
+		return
+	}
 	if s.watching[id] {
 		s.mu.Unlock()
 		return
 	}
 	s.watching[id] = true
-	s.mu.Unlock()
 	s.bg.Add(1)
+	s.mu.Unlock()
 	go func() {
 		defer s.bg.Done()
 		defer func() {
@@ -193,20 +238,18 @@ func (s *Service) watch(id string) {
 			delete(s.watching, id)
 			s.mu.Unlock()
 		}()
-		s.monitor(id)
+		s.monitor(id, lease)
 	}()
 }
 
-func (s *Service) monitor(id string) {
-	monCtx, monCancel := context.WithCancel(s.baseCtx)
+func (s *Service) monitor(id string, lease ownerLease) {
+	monCtx, monCancel := context.WithCancel(lease.bind(s.baseCtx))
 	defer monCancel()
 	stopHB := s.runOwnerHeartbeat(monCtx, id, []string{StatusTraining, StatusSaving}, monCancel)
 	defer stopHB()
 	defer func() {
-		if s.isShuttingDown() {
-			// 优雅停机退出前主动释放归属租约但保留 saving/training 状态，供重启后秒级断点续传。
-			s.releaseOwnerLease(id, []string{StatusTraining, StatusSaving})
-		}
+		// 监控异常退出时也主动释放，供下一次巡检续传。
+		s.releaseOwnerLease(monCtx, id, []string{StatusTraining, StatusSaving})
 	}()
 
 	failures := 0
@@ -215,7 +258,7 @@ func (s *Service) monitor(id string) {
 			return
 		}
 		j, err := s.Get(monCtx, id)
-		if err != nil {
+		if err != nil || j.lease != lease {
 			return
 		}
 		switch j.Status {
@@ -264,7 +307,8 @@ func (s *Service) monitor(id string) {
 				if out["state"] == "idle" && j.StartedAt == "" {
 					// 回执丢失后引导命令可能仍在准备模型。等启动时限过去并确认空闲，再允许重试。
 					reservedAt, err := time.Parse(time.RFC3339, j.UpdatedAt)
-					if err == nil && time.Since(reservedAt) < launchTimeout {
+					now, clockErr := s.store.SharedUTC(monCtx)
+					if clockErr != nil || (err == nil && now.Sub(reservedAt) < launchTimeout) {
 						break
 					}
 					writeErr = s.finishPendingLaunch(monCtx, id, StatusReview, "显卡未启动训练，可以重试", "")
@@ -281,7 +325,7 @@ func (s *Service) monitor(id string) {
 			}
 		}
 		if failure != "" {
-			writeErr = s.updateTraining(monCtx, id, "status = ?, error = ?, message = '', finished_at = ?, owner_id = '', owner_heartbeat_at = ''", StatusFailed, failure, core.UTCNowISO())
+			writeErr = s.updateTraining(monCtx, id, "status = ?, error = ?, message = '', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''", StatusFailed, failure, core.UTCNowISO())
 			if writeErr == nil {
 				slog.Warn("训练任务失败", "job", id, "error", failure)
 				return

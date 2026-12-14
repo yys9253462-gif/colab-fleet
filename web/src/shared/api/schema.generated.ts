@@ -4883,6 +4883,8 @@ export interface components {
              * @description 当前轮次
              */
             attempt?: number;
+            /** @description 事件来源实例本次启动的标识，空值为旧版事件 */
+            event_source?: string;
             /**
              * Format: int64
              * @description 当前在途显卡申请路数，包含等待分配回执的出口

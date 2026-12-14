@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -217,6 +218,140 @@ func TestDesktopRollbackRecoversCorruptedAndDirtyWALDatabase(t *testing.T) {
 				t.Fatalf("可执行文件未恢复为旧版本：%q err=%v", string(gotBin), err)
 			}
 		})
+	}
+}
+
+func TestDesktopRollbackCommittedWAL(t *testing.T) {
+	for _, scenario := range []string{"same-schema", "without-shm", "migration-in-wal", "busy-exe"} {
+		t.Run(scenario, func(t *testing.T) {
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := t.TempDir()
+			backup := filepath.Join(dir, "desktop-updates", "backup-test")
+			must(os.MkdirAll(backup, 0700))
+			target, helper := filepath.Join(dir, "target.exe"), filepath.Join(backup, "previous.exe")
+			must(os.WriteFile(target, []byte("new"), 0600))
+			must(os.WriteFile(helper, []byte("old"), 0600))
+			active, source := filepath.Join(dir, "nexus_v2.db"), filepath.Join(dir, "writer.db")
+			ctx := t.Context()
+			store, err := db.Open(ctx, source, "")
+			must(err)
+			defer store.Close()
+			run := func(stmt string, args ...any) {
+				t.Helper()
+				_, err := store.SQL.ExecContext(ctx, stmt, args...)
+				must(err)
+			}
+			run("PRAGMA wal_autocheckpoint=0")
+			run("CREATE TABLE rollback_fixture(value TEXT)")
+			run("INSERT INTO rollback_fixture VALUES ('before')")
+			run("VACUUM INTO ?", filepath.Join(backup, "nexus_v2.db"))
+			run("PRAGMA wal_checkpoint(TRUNCATE)")
+			if scenario == "migration-in-wal" || scenario == "busy-exe" {
+				run("INSERT INTO goose_db_version(version_id,is_applied) VALUES (9001,1)")
+			}
+			run("UPDATE rollback_fixture SET value='after'")
+			read := func(file string) string {
+				t.Helper()
+				s, err := db.OpenExisting(ctx, file, "", true)
+				must(err)
+				defer s.Close()
+				var val string
+				must(s.Reader().QueryRowContext(ctx, "SELECT value FROM rollback_fixture").Scan(&val))
+				return val
+			}
+			// 独立的写库保持静止，主文件仍为 before，已提交的 after 仅在日志中。
+			base := filepath.Join(dir, "main-only.db")
+			must(copyDesktopFile(source, base))
+			if read(base) != "before" {
+				t.Fatal("未形成仅写入 WAL 的已提交事务")
+			}
+			saved := map[string][]byte{}
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				if scenario == "without-shm" && suffix == "-shm" {
+					continue
+				}
+				must(copyDesktopFile(source+suffix, active+suffix))
+				saved[suffix], err = os.ReadFile(active + suffix)
+				must(err)
+			}
+			if len(saved["-wal"]) == 0 {
+				t.Fatal("未生成有效 WAL")
+			}
+			if scenario == "busy-exe" {
+				p, err := windows.UTF16PtrFromString(target)
+				must(err)
+				h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+				must(err)
+				defer windows.CloseHandle(h)
+			}
+			outcome := restorePreviousDesktop(target, helper, dir)
+			binary, err := os.ReadFile(target)
+			must(err)
+			if scenario == "busy-exe" {
+				if !isWindowsFileBusy(outcome) || string(binary) != "new" {
+					t.Fatalf("程序被占用时应保留新版并返回占用错误，得到 %q %v", binary, outcome)
+				}
+				for suffix, want := range saved {
+					got, err := os.ReadFile(active + suffix)
+					if err != nil || !bytes.Equal(got, want) {
+						t.Errorf("替换程序失败后未原样恢复 %s：%v", filepath.Base(active+suffix), err)
+					}
+				}
+			} else {
+				must(outcome)
+				if string(binary) != "old" {
+					t.Fatal("程序未回滚")
+				}
+			}
+			if scenario == "migration-in-wal" {
+				if read(active) != "before" || read(filepath.Join(backup, "failed-database", "nexus_v2.db")) != "after" {
+					t.Fatal("未检测到 WAL 中的迁移或未隔离原库")
+				}
+			} else if got := read(active); got != "after" {
+				t.Fatalf("回滚后活动库丢失已提交变更，得到 %q", got)
+			}
+		})
+	}
+}
+
+func TestDesktopRollbackRecoveryRecord(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "active.db")
+	stage := filepath.Join(dir, "restore.db")
+	quarantine := filepath.Join(dir, "failed-database")
+	if err := os.Mkdir(quarantine, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{file: "new", file + "-journal": "new-journal", stage: "before"} {
+		if err := os.WriteFile(name, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &desktopDatabaseRestorePlan{needed: true, file: file, stage: stage, dir: quarantine}
+	defer p.cleanup()
+	if err := p.apply(); err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(quarantine, "rollback-pending.json")
+	if data, err := os.ReadFile(record); err != nil || !bytes.Contains(data, []byte("active.db-journal")) {
+		t.Fatalf("缺少恢复清单或附属日志：%s，%v", data, err)
+	}
+	cause := fmt.Errorf("模拟程序替换失败")
+	if err := p.undoApplied(cause); err != cause {
+		t.Fatalf("撤回快照失败：%v", err)
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Fatal("事务已撤回，仍标为待恢复")
+	}
+	for name, value := range map[string]string{file: "new", file + "-journal": "new-journal"} {
+		if got, err := os.ReadFile(name); err != nil || string(got) != value {
+			t.Fatalf("未恢复 %s：%s，%v", name, got, err)
+		}
 	}
 }
 

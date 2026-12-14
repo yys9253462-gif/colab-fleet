@@ -254,6 +254,21 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		}, nil
 	}
 
+	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, dep.NodeID)
+	if err != nil {
+		return DeploymentReconfigureResponse{}, err
+	}
+	defer unguard()
+	if s.hasActiveTraining != nil {
+		busy, err := s.hasActiveTraining(ctx, dep.NodeID)
+		if err != nil {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("检查目标节点活跃训练状态失败: %w", err)
+		}
+		if busy {
+			return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 目标节点正在训练，请等待训练结束后再重载模型", ErrConflict)
+		}
+	}
+
 	// 场景 B：变更精度/上下文/帧数/端口等引擎参数 → 执行同卡显存防爆护栏 + 换端口停旧进程 + 原地重载并保留原专属密钥
 	rec, err := s.GetRecipe(ctx, dep.RecipeID)
 	if err != nil {

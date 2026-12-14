@@ -394,6 +394,10 @@ def stop_training(job):
 
 
 def cmd_cancel(job, args):
+    if args and args.get("stage"):
+        stop_stage(job, args["stage"], args.get("token", ""))
+        emit({"ok": True, "stopped": True})
+        return
     stop_training(job)
     marker = job / "stop_requested"
     exit_file = job / "exit_code"
@@ -415,6 +419,8 @@ def main():
         fail("任务目录不合法")
     args = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
     job.mkdir(parents=True, exist_ok=True)
+    if cmd == "stage":
+        run_stage(job, args["stage"], args["token"], sys.argv[4])
     fn = {"prep": cmd_prep, "train": cmd_train, "status": cmd_status, "export": cmd_export,
           "cancel": cmd_cancel, "cleanup": cmd_cleanup}.get(cmd)
     if fn is None:

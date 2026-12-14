@@ -5962,6 +5962,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "event_source": {
+            "description": "事件来源实例本次启动的标识，空值为旧版事件",
+            "type": "string"
+          },
           "in_flight": {
             "description": "当前在途显卡申请路数，包含等待分配回执的出口",
             "format": "int64",

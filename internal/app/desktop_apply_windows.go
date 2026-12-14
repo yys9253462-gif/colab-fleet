@@ -262,7 +262,8 @@ func restorePreviousDesktop(target, helper, data string) error {
 		return err
 	}
 	if err = replaceDesktopFile(rollbackName, target); err != nil {
-		return err
+		return dbPlan.undoApplied(err)
 	}
+	dbPlan.finish()
 	return nil
 }

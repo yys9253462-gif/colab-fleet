@@ -113,7 +113,7 @@ function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType
   const ts = entry.timestamp || new Date().toISOString();
   const parsedMs = Date.parse(ts);
   const timeMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
-  const uid = JSON.stringify([entry.task_id, seq, ts, entry.type, entry.account_id, entry.region, msg]);
+  const uid = JSON.stringify([("event_source" in entry ? entry.event_source : undefined), entry.task_id, seq, ts, entry.type, entry.account_id, entry.region, msg]);
   return {
     uid,
     seq,

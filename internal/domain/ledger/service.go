@@ -253,7 +253,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		return LedgerSummaryOut{}, fmt.Errorf("查询账号消耗分布失败: %w", err)
 	}
 
-	// 4. 按显卡分布：将无显卡标识的「停机估算冲回」优先归并回同账号近期估算显卡，无法归并或仍为空卡型负值时予以过滤，避免空卡型负数污染。
+	// 4. 按显卡分布，已关联显卡的停机估算冲回直接按原卡型计入。
 	gpuMap := make(map[string]*GPUSpendStat)
 	err = querySummaryRows(
 		ctx,
@@ -277,48 +277,59 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
 	}
 
-	oTimelineKey := utcTimelineKeyForColumn("o.created_at")
-	eTimelineKey := utcTimelineKeyForColumn("e.created_at")
+	// 旧版合并冲回没有原流水编号。只允许回补同一窗口内、同一账号尚未
+	// 抵扣的估算。新版带卡型的冲回已在上面的 GROUP BY 里计入，不能再扣一次。
+	type legacyEstimate struct {
+		gpu, node string
+		left      float64
+	}
+	var account string
+	var pending []legacyEstimate
 	err = querySummaryRows(
-		ctx,
-		tx,
-		`SELECT o.cu_consumed, o.duration_minutes,
-		        COALESCE((
-		            SELECT e.gpu_type
-		            FROM ledger_records e
-		            WHERE e.account_id = o.account_id
-		              AND e.mode = o.mode
-		              AND e.gpu_type <> ''
-		              AND e.note LIKE ?
-		              AND (`+eTimelineKey+`) <= (`+oTimelineKey+`)
-		            ORDER BY (`+eTimelineKey+`) DESC, e.id DESC
-		            LIMIT 1
-		        ), '')
-		 FROM ledger_records o
-		 WHERE o.mode = ? AND (`+oTimelineKey+`) >= ? AND (`+oTimelineKey+`) < ?
-		   AND o.balance_adjustment_cu = 0
-		   AND o.gpu_type = ''
-		   AND o.note LIKE ?
-		   AND o.cu_consumed < 0`,
+		ctx, tx,
+		`SELECT account_id,gpu_type,COALESCE(node_id,''),cu_consumed
+         FROM ledger_records
+         WHERE mode=? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu=0
+           AND account_id IS NOT NULL AND account_id<>''
+           AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))
+         ORDER BY account_id, (`+utcTimelineKeySQL+`), CASE WHEN cu_consumed>0 THEN 0 ELSE 1 END, id`,
 		func(rows *sql.Rows) error {
-			var (
-				cuDelta    float64
-				durDelta   float64
-				matchedGPU string
-			)
-			if err := rows.Scan(&cuDelta, &durDelta, &matchedGPU); err != nil {
+			var id, gpu, node string
+			var amount float64
+			if err := rows.Scan(&id, &gpu, &node, &amount); err != nil {
 				return err
 			}
-			if matchedGPU == "" {
+			if id != account {
+				pending = pending[:0]
+				account = id
+			}
+			if amount > 0 {
+				pending = append(pending, legacyEstimate{gpu, node, cu.Round(amount)})
 				return nil
 			}
-			if target, ok := gpuMap[matchedGPU]; ok {
-				target.ConsumedCU += cuDelta
-				target.DurationMinutes += durDelta
-				target.RecordsCount++
+			left := cu.Round(-amount)
+			counted := map[string]bool{}
+			for i := len(pending) - 1; i >= 0 && left > 0; i-- {
+				e := &pending[i]
+				if (node != "" && e.node != node) || (gpu != "" && e.gpu != gpu) {
+					continue
+				}
+				take := min(left, e.left)
+				if st := gpuMap[e.gpu]; gpu == "" && st != nil && take > 0 {
+					st.ConsumedCU -= take
+					if !counted[e.gpu] {
+						st.RecordsCount++
+						counted[e.gpu] = true
+					}
+				}
+				left = cu.Round(left - take)
+				e.left = cu.Round(e.left - take)
+			}
+			for len(pending) > 0 && pending[len(pending)-1].left <= 0 {
+				pending = pending[:len(pending)-1]
 			}
 			return nil
-		}, liveSettlementNotePrefix+"%", mode, startDate, endDate, liveSettlementOffsetNotePrefix+"%",
+		}, mode, startDate, endDate, liveSettlementNotePrefix+"%", liveSettlementOffsetNotePrefix+"%",
 	)
 	if err != nil {
 		return LedgerSummaryOut{}, fmt.Errorf("查询显卡消耗分布失败: %w", err)
@@ -327,11 +338,9 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	for _, st := range gpuMap {
 		st.ConsumedCU = RoundFloat(st.ConsumedCU, 4)
 		st.DurationMinutes = RoundFloat(st.DurationMinutes, 2)
-		if st.ConsumedCU <= 0 && (st.GPUType == "" || st.ConsumedCU < 0) {
-			continue
-		}
-		if st.ConsumedCU <= 0 {
-			// 被同窗口停机估算冲回完全抵消的卡型不再残留零值条目。
+		// 同一窗口内完全抵消的项目隐藏。跨日冲回可能只有负数，
+		// 保留已知卡型的净退款，避免正消费分项之和高于窗口净耗。
+		if st.ConsumedCU == 0 || (st.GPUType == "" && st.ConsumedCU < 0) {
 			continue
 		}
 		out.ByGPU = append(out.ByGPU, *st)

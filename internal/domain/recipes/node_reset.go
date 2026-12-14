@@ -57,6 +57,11 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 	}
 	defer release()
 
+	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, cleanID)
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	defer unguard()
 	// 加锁后复核节点在线态，防止等待锁期间节点已被停机或删除。
 	err = s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab'), status FROM pool_nodes WHERE id = ? AND mode = ?`, cleanID, mode).Scan(&sourceType, &status)
 	if errors.Is(err, sql.ErrNoRows) {

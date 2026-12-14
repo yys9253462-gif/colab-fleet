@@ -4,6 +4,7 @@ package pool
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -501,6 +502,15 @@ func (s *Service) ClaimNodeLock(ctx context.Context, nodeID, holder string) (Nod
 	}
 	cleanNodeID := strings.TrimSpace(nodeID)
 	if s.hasActiveTraining != nil && cleanNodeID != "" {
+		guarded, unguard, err := s.store.GuardTrainingReservation(ctx, cleanNodeID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return NodeOut{}, false, nil
+		}
+		if err != nil {
+			return NodeOut{}, false, err
+		}
+		defer unguard()
+		ctx = guarded
 		active, err := s.hasActiveTraining(ctx, cleanNodeID)
 		if err != nil {
 			return NodeOut{}, false, fmt.Errorf("检查节点活跃训练任务失败: %w", err)
@@ -804,7 +814,15 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 	if err != nil {
 		return err
 	}
+	ctx, unguard, err := s.store.GuardTrainingReservation(ctx, node.ID)
+	if err != nil {
+		return err
+	}
+	defer unguard()
 	if !force {
+		if node.LockHolder != nil && strings.TrimSpace(*node.LockHolder) != "" {
+			return fmt.Errorf("%w: 节点仍被独占，请先解锁再删除", ErrNodeStateConflict)
+		}
 		if trainErr := s.checkActiveTrainingOnNode(ctx, node.ID); trainErr != nil {
 			return trainErr
 		}
@@ -821,7 +839,7 @@ func (s *Service) deleteNode(ctx context.Context, nodeID, actor string, force bo
 			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ?`, node.ID)
 		} else {
 			deleted, err = tx.ExecContext(ctx, `DELETE FROM pool_nodes WHERE id = ?
-				AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))`, node.ID)
+				AND (lock_holder IS NULL OR TRIM(lock_holder) = '') AND (source_type != 'colab' OR (status = 'stopped' AND verified_stopped = 1))`, node.ID)
 		}
 		if err != nil {
 			return err

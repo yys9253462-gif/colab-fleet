@@ -236,6 +236,61 @@ def signal_members(group, members, sig):
             pass
 
 
+def stop_stage(job, stage, token):
+    import fcntl
+    if stage not in ("prep", "export") or not re.fullmatch("[a-zA-Z0-9-]{1,64}", token):
+        fail("无法核对原任务的阶段标识")
+    prefix = job / f".{stage}-{token}"
+    with open(str(prefix) + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        Path(str(prefix) + ".cancel").touch()
+        marker = Path(str(prefix) + ".json")
+        if not marker.exists():
+            return
+        ticket = json.loads(marker.read_text())
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            members = stop_members(ticket)
+            if not members:
+                break
+            ticket["members"] = members
+            marker.write_text(json.dumps(ticket))
+            signal_members(ticket["group"], members, sig)
+            for _ in range(20):
+                if not stop_members(ticket):
+                    break
+                time.sleep(.1)
+        if stop_members(ticket):
+            fail("仍有准备或导出进程未停止，请稍后重试")
+        marker.unlink(missing_ok=True)
+
+
+def run_stage(job, stage, token, script):
+    "准备依赖和执行脚本共用一个独立会话，登记前不允许子进程启动。"
+    import fcntl
+    if stage not in ("prep", "export") or not re.fullmatch("[a-zA-Z0-9-]{1,64}", token):
+        fail("阶段参数无效")
+    prefix = job / f".{stage}-{token}"
+    with open(str(prefix) + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if Path(str(prefix) + ".cancel").exists():
+            fail("该任务已取消")
+        marker = Path(str(prefix) + ".json")
+        if marker.exists() and stop_members(json.loads(marker.read_text())):
+            fail("该阶段仍在运行")
+        child = subprocess.Popen(["bash", "-c", "read -r ready || exit 1\n" + script],
+                                 start_new_session=True, stdin=subprocess.PIPE)
+        try:
+            ticket = {"group": child.pid, "members": live_group(child.pid),
+                      "boot": Path("/proc/sys/kernel/random/boot_id").read_text()}
+            if not ticket["members"]:
+                fail("无法核实准备或导出进程")
+            marker.write_text(json.dumps(ticket))
+            child.stdin.write(b"go\n")
+        finally:
+            child.stdin.close()
+    sys.exit(child.wait())
+
+
 def pip_ensure(pkg, module):
     try:
         __import__(module)

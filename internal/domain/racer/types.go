@@ -196,6 +196,7 @@ func (e *ProxyRouteError) Error() string {
 type RacerLogEntry struct {
 	InFlight        *int   `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，包含等待分配回执的出口"`
 	PeakConcurrency int    `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`
+	EventSource     string `json:"event_source,omitempty" doc:"事件来源实例本次启动的标识，空值为旧版事件"`
 	Seq             int64  `json:"seq" doc:"单调递增事件序号"`
 	Mode            string `json:"mode,omitempty" doc:"事件所属运行模式（live 或 simulation）"`
 	Type            string `json:"type" doc:"事件类型"`

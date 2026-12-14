@@ -17,6 +17,7 @@ import { apiFetch, getStoredToken, resolveApiUrl, handleUnauthorizedResponse } f
 import { triggerBlobDownload } from "@/shared/utils/download";
 import { translateHttpError, translateNetworkError } from "@/shared/utils/friendlyErrors";
 import { useUiStore } from "@/shared/stores/uiStore";
+import { trainingAvailability } from "./trainingAvailability";
 import TrainingOverview from "./TrainingOverview.vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { base64ToBlobUrl, blobToMonoWav, wavToBase64 } from "./audioPrep";
@@ -29,6 +30,7 @@ type ListNodesOutputBody = components["schemas"]["ListNodesOutputBody"];
 const ui = useUiStore();
 const router = useRouter();
 const drafts = useDraftStore();
+
 const qc = useQueryClient();
 const MAX_SEC = 15 * 60;
 const ACTIVE = ["preparing", "training", "saving"];
@@ -109,13 +111,13 @@ const modelOf = (id?: string) => MODELS.find((m) => m.id === id) ?? MODELS[0];
 const curModel = computed(() => modelOf(modelId.value));
 
 const voxNodes = computed(() => {
-  const pat = curModel.value.deployPattern;
-  const deps = (depsQ.data.value?.items ?? []).filter(
-    (d) => pat.test(d.model_name || "") && ["running", "deployed", "starting", "loading", "downloading", "deploying"].includes(d.status)
-  );
+  const deployments = depsQ.data.value?.items ?? [];
   return (nodesQ.data.value?.items ?? [])
-    .filter((n) => n.status === "running")
-    .map((n) => ({ id: n.id, name: n.name, gpu: n.gpu_type, ready: deps.some((d) => d.node_id === n.id) }));
+    .filter((n) => n.status === "running" || n.status === "warm")
+    .map((n) => ({
+      id: n.id, name: n.name, gpu: n.gpu_type,
+      ...trainingAvailability(n, deployments, jobs.value, curModel.value.deployPattern)
+    }));
 });
 
 // ---------- 新建 ----------
@@ -674,15 +676,15 @@ function showTasks() {
             <select id="training-gpu" v-model="nodeId" class="nexus-select">
               <option value="" disabled>选择显卡</option>
               <option v-for="n in voxNodes" :key="n.id" :value="n.id" :disabled="!n.ready">
-                {{ n.name }} · {{ n.gpu }}{{ n.ready ? "" : `（未部署 ${curModel.deployHint}）` }}
+                {{ n.name }} · {{ n.gpu }}{{ n.ready ? "" : `（${n.reason || "未部署 " + curModel.deployHint}）` }}
               </option>
             </select>
-            <button v-if="voxNodes.length && !voxNodes.some((n) => n.ready)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
+            <button v-if="voxNodes.length && voxNodes.every((n) => !n.ready && !n.reason)" type="button" class="text-xs text-nexus-accent hover:underline" @click="router.push('/recipes')">
               先去部署 {{ curModel.deployHint }} →
             </button>
             <span v-if="!voxNodes.length" class="text-xs text-nexus-muted">没有运行中的显卡，请先<RouterLink to="/racer" class="text-nexus-accent hover:underline">抢卡</RouterLink></span>
             <span v-else-if="voxNodes.some((n) => n.ready)" class="block text-xs text-nexus-muted">
-              需先部署 {{ curModel.deployHint }}，剩余显存 ≥ {{ curModel.vram }} GB
+              已找到就绪的 {{ curModel.deployHint }}，请预留至少 {{ curModel.vram }} GB 显存
             </span>
           </div>
           <label class="min-w-0 space-y-1.5">
@@ -795,8 +797,17 @@ function showTasks() {
         <p v-if="jobMessage" class="job-message">{{ jobMessage }}</p>
         <p v-if="job.error" role="alert" class="whitespace-pre-wrap rounded-lg border border-rose-500/30 bg-rose-500/5 p-2 text-xs text-rose-700 dark:text-rose-300">{{ job.error }}</p>
 
-        <div v-if="job.status === 'preparing' || job.status === 'saving'" class="flex items-center gap-2 text-nexus-muted">
-          <Loader2 class="h-4 w-4 motion-safe:animate-spin" />请稍候，页面会自动刷新
+        <div v-if="job.status === 'preparing' || job.status === 'saving'" class="flex flex-wrap items-center gap-2 text-nexus-muted">
+          <Loader2 class="h-4 w-4 shrink-0 motion-safe:animate-spin" />
+          <span>请稍候，页面会自动刷新</span>
+          <button
+            v-if="job.status === 'preparing'"
+            type="button"
+            class="nexus-btn-secondary ml-auto shrink-0 py-1.5"
+            :class="pendingAction === 'cancel' ? 'border-rose-500/50 text-rose-600' : ''"
+            :disabled="actionJobs.has(job.id)"
+            @click="cancelJob"
+          >{{ pendingAction === "cancel" ? "再点一次取消" : "取消整理" }}</button>
         </div>
 
         <p v-if="job.status === 'review' && listedJob?.status === 'review' && !review" class="text-xs text-nexus-muted">

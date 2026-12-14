@@ -18,6 +18,7 @@ import { useUiStore } from "@/shared/stores/uiStore";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import MediaTuningFields from "./MediaTuningFields.vue";
+import { canUseVoiceLibrary, persistedVoice } from "./tuningVoice";
 import { audioCapabilities, deploymentAudioProtocol, validSpeaker } from "../playground/audioCapabilities";
 import {
   CONTEXT_PRESETS,
@@ -175,7 +176,7 @@ function resetFromDeployment(dep: RecipeDeploymentOut): void {
   tuning.seed = rt.seed != null ? String(rt.seed) : "";
   tuning.n = rt.n ?? null;
   const caps = audioCaps.value;
-  tuning.voice = caps.voice !== "none" && validSpeaker(caps.voice, rt.voice || "") ? rt.voice || "" : "";
+  tuning.voice = persistedVoice(caps, rt.voice) ?? "";
   tuning.speed = caps.speed && rt.speed != null ? String(rt.speed) : "";
   tuning.response_format = !caps.builtin || rt.response_format === "wav" ? rt.response_format || "" : "";
 
@@ -289,8 +290,11 @@ async function handleSave(): Promise<void> {
       } else {
         const caps = audioCaps.value;
         if (!caps.speech) throw new Error("转写服务的语言与输出格式在上传录音时设置。");
-        if (!validSpeaker(caps.voice, tuning.voice)) throw new Error("请使用该模型的说话人音色标识。");
-        if (caps.voice !== "none") payload.voice = tuning.voice.trim() || undefined;
+        // 个人音色按名称由服务端核对克隆能力及训练模型，不能用内置说话人列表过滤。
+        if (!canUseVoiceLibrary(caps) && !validSpeaker(caps.voice, tuning.voice)) {
+          throw new Error("请使用该模型的说话人音色标识。");
+        }
+        payload.voice = persistedVoice(caps, tuning.voice);
         if (caps.speed) payload.speed = numOrUndef(tuning.speed);
         if (!caps.builtin || tuning.response_format === "wav") {
           payload.response_format = tuning.response_format || undefined;

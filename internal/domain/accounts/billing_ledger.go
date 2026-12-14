@@ -58,17 +58,17 @@ func reconcileLiveCUBalanceTx(
 		curBal, _ := batches.Totals(0)
 		diff := round4(target - curBal)
 		if diff > 0 {
-			// 正差额（如手动停机估算略超谷歌实际出账）优先回补最近被扣的未到期原批次，不延长到期日也不制造碎片批次；
-			// 仅当全部未到期原批次补满至原授信额后仍有剩余正差额（真实新充值）时，才追加一笔 90 天增额批次。
-			// 停机结算按估算值扣了批次并记了账，若谷歌此时还没出账，这里的正差额就是在回补那笔估算；
-			// 只回补批次不冲销账单的话，等谷歌真正出账时会再按实扣记一笔，同一段用量记两次。
+			// 先冲销估算。若原批次已被清走，仍应建立能承载回补余额的批次，
+			// 但不能把同一笔回补再次累计到历史授信。
+			var offset float64
 			if recordLedger {
-				if err := offsetUnbilledSettlementsTx(ctx, tx, accountID, diff, nowISO); err != nil {
+				offset, err = offsetUnbilledSettlementsTx(ctx, tx, accountID, diff, nowISO)
+				if err != nil {
 					return 0, err
 				}
 			}
 			if remToRestore := batches.Restore(diff); remToRestore > 0 {
-				newGrant = remToRestore
+				newGrant = min(remToRestore, round4(diff-offset))
 				if _, err := tx.ExecContext(
 					ctx,
 					`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
@@ -139,8 +139,17 @@ func reconcileLiveCUBalanceTx(
 			return 0, err
 		}
 		newGrant = round4(math.Max(0, target-round4(math.Max(0, oldBalance))))
+		if recordLedger && newGrant > 0 {
+			offset, err := offsetUnbilledSettlementsTx(ctx, tx, accountID, newGrant, nowISO)
+			if err != nil {
+				return 0, err
+			}
+			newGrant = round4(newGrant - offset)
+		}
 		batchNote := "谷歌官方首次同步余额"
-		if oldTotalGranted > 0 && newGrant > 0 {
+		if oldTotalGranted > 0 && newGrant == 0 {
+			batchNote = "谷歌官方余额回补同步"
+		} else if oldTotalGranted > 0 {
 			batchNote = "谷歌官方余额增额同步"
 		}
 		if _, err := tx.ExecContext(
@@ -248,57 +257,73 @@ const (
 	settlementOffsetNotePrefix = "停机估算冲回"
 )
 
-// offsetUnbilledSettlementsTx 在余额同步出现正差额时，按上次余额观测之后、尚未冲回的停机估算金额写一条负消耗流水冲回，
-// 冲回额不超过本次正差额。
-func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID string, positiveDiff float64, nowISO string) error {
+// 只冲回上次官方观测后产生的估算。余额没有逐卡出账顺序，部分冲回时先回补
+// 较晚的停机记录，每笔以该记录剩余估算封顶。返回实际冲回额，用于排除新增授信。
+func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID string, positiveDiff float64, nowISO string) (float64, error) {
 	previous, err := previousBalanceObservation(ctx, tx, accountID)
 	if err != nil || previous.at.IsZero() {
-		return err
+		return 0, err
 	}
 	sinceISO := formatISOUTC(previous.at)
-	query := `SELECT NULL, COALESCE(SUM(cu_consumed),0) FROM ledger_records
-		WHERE account_id=? AND mode='live' AND created_at>? AND (note LIKE ? OR note LIKE ?)`
-	args := []any{accountID, sinceISO, settlementNotePrefix + "%", settlementOffsetNotePrefix + "%"}
 	seen := make(map[string]bool, len(previous.observedStopIDs))
-	if previous.observedStopIDs != nil {
-		// 同秒冲回与其观测一起提交。只需找出上次观测后才登记的同秒停机估算；
-		// 已从账本清理的旧编号不会产生差额。
-		query += ` UNION ALL SELECT id,cu_consumed FROM ledger_records
-			WHERE account_id=? AND mode='live' AND created_at=? AND note LIKE ?`
-		args = append(args, accountID, sinceISO, settlementNotePrefix+"%")
-		for _, id := range previous.observedStopIDs {
-			seen[id] = true
-		}
+	for _, id := range previous.observedStopIDs {
+		seen[id] = true
 	}
-	rows, err := tx.QueryContext(ctx, query, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT id,node_id,gpu_type,cu_consumed,created_at FROM ledger_records
+        WHERE account_id=? AND mode='live' AND created_at>=? AND created_at<=?
+          AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))
+        ORDER BY created_at DESC,id DESC`, accountID, sinceISO, nowISO, settlementNotePrefix+"%", settlementOffsetNotePrefix+"%")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rows.Close()
+	type estimate struct {
+		id, gpu string
+		node    sql.NullString
+		amount  float64
+	}
+	var estimates []estimate
 	var pending float64
 	for rows.Next() {
-		var id sql.NullString
-		var cu float64
-		if err := rows.Scan(&id, &cu); err != nil {
-			return err
+		var e estimate
+		var stamp string
+		if err := rows.Scan(&e.id, &e.node, &e.gpu, &e.amount, &stamp); err != nil {
+			return 0, err
 		}
-		if !id.Valid || !seen[id.String] {
-			pending += cu
+		// 同秒冲回已和观测一起提交。旧观测没有采样边界时，不推测同秒先后。
+		if stamp == sinceISO && (previous.observedStopIDs == nil || seen[e.id] || e.amount < 0) {
+			continue
+		}
+		e.amount = round4(e.amount)
+		pending = round4(pending + e.amount)
+		if e.amount > 0 {
+			estimates = append(estimates, e)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return 0, err
 	}
-	amount := round4(math.Min(positiveDiff, pending))
+	amount := round4(min(positiveDiff, pending))
 	if amount <= LiveBalanceSyncLedgerMinDelta {
-		return nil
+		return 0, nil
 	}
-	note := fmt.Sprintf("%s（谷歌尚未出账，余额同步回补 %.4f CU）", settlementOffsetNotePrefix, amount)
-	_, err = tx.ExecContext(ctx, `INSERT INTO ledger_records
-		(id, account_id, account_alias, node_id, gpu_type, duration_minutes, cu_consumed, balance_adjustment_cu, mode, note, created_at)
-		SELECT ?, id, alias, NULL, '', 0, ?, 0, 'live', ?, ? FROM accounts WHERE id = ?`,
-		"led-"+uuid.NewString()[:10], -amount, note, nowISO, accountID)
-	return err
+	left := amount
+	for _, e := range estimates {
+		if left <= 0 {
+			break
+		}
+		part := min(left, e.amount)
+		note := fmt.Sprintf("%s（谷歌尚未出账，余额同步回补 %.4f CU，原流水 %s）", settlementOffsetNotePrefix, part, e.id)
+		_, err = tx.ExecContext(ctx, `INSERT INTO ledger_records
+            (id,account_id,account_alias,node_id,gpu_type,duration_minutes,cu_consumed,balance_adjustment_cu,mode,note,created_at)
+            SELECT ?,id,alias,?,?,0,?,0,'live',?,? FROM accounts WHERE id=?`,
+			"led-"+uuid.NewString()[:10], e.node, e.gpu, -part, note, nowISO, accountID)
+		if err != nil {
+			return 0, err
+		}
+		left = round4(left - part)
+	}
+	return amount, nil
 }
 
 func writeBalanceSyncLedgerTx(
