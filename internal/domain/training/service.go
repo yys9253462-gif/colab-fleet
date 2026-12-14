@@ -232,7 +232,7 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 	if err != nil || mode != core.ModeLive {
 		return
 	}
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, ''), j.owner_token, j.updated_at
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, ''), j.owner_token, j.updated_at, j.node_id,j.model
  FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id
  WHERE j.status IN (?, ?, ?) AND (n.id IS NULL OR n.mode = ?)`, StatusPreparing, StatusTraining, StatusSaving, mode)
 	if err != nil {
@@ -240,12 +240,12 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 		return
 	}
 	type pend struct {
-		id, status, ownerID, heartbeat, token, updated string
+		id, status, ownerID, heartbeat, token, updated, nodeID, model string
 	}
 	var list []pend
 	for rows.Next() {
 		var p pend
-		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat, &p.token, &p.updated) == nil {
+		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat, &p.token, &p.updated, &p.nodeID, &p.model) == nil {
 			list = append(list, p)
 		}
 	}
@@ -295,8 +295,33 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			if clusterMode && p.ownerID != "" && p.ownerID != myID {
 				msg = "原控制面实例失联打断了录音整理，请删除任务后重新上传"
 			}
+			// 先认领过期租约，确保已恢复心跳的控制面不会被取消。保留远端阶段标识，
+			// 收不到确认时继续占用节点，后续巡检可以使用同一标识重试。
+			if p.token == "" || p.token == "released" || !jobIDRe.MatchString(p.id) {
+				slog.Warn("缺少可验证的原准备阶段标识，保留任务占用", "job", p.id)
+				continue
+			}
+			owner := myID + "-recovery"
+			claim, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET owner_id=?,owner_heartbeat_at=? WHERE id=? AND node_id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=?`, owner, nowISO, p.id, p.nodeID, StatusPreparing, p.ownerID, p.heartbeat, p.token)
+			if err != nil {
+				slog.Warn("认领中断的准备任务失败", "job", p.id, "error", err)
+				continue
+			}
+			if n, e := claim.RowsAffected(); e != nil || n != 1 {
+				continue
+			}
+			p.ownerID, p.heartbeat = owner, nowISO
+			lease := ownerLease{owner, p.token}
+			stopCtx, cancel := context.WithTimeout(lease.bind(ctx), 15*time.Second)
+			err = s.confirmPrepStop(stopCtx, p.nodeID, p.id, p.model, p.token)
+			cancel()
+			if err != nil {
+				s.releaseOwnerLease(lease.bind(ctx), p.id, []string{StatusPreparing})
+				slog.Warn("未确认中断的录音整理已停止，保留节点占用", "job", p.id)
+				continue
+			}
 			var changed int64
-			err := db.RunWithRetry(ctx, 3, func() error {
+			err = db.RunWithRetry(ctx, 3, func() error {
 				res, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
      SET status=?, error=?, message='',finished_at=?,owner_id='',owner_heartbeat_at='',owner_token='',
      voice_id=CASE WHEN save_server=0 THEN '' ELSE voice_id END, updated_at=?
@@ -449,7 +474,7 @@ func (s *Service) releaseOwnerLease(ctx context.Context, id string, statuses []s
 	}
 	lease, _ := leaseFrom(ctx)
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(statuses)), ",")
-	query := `UPDATE training_jobs SET owner_id = '', owner_heartbeat_at = '', owner_token = 'released' WHERE id = ? AND owner_id = ? AND owner_token = ? AND status IN (` + placeholders + `)`
+	query := `UPDATE training_jobs SET owner_id = '', owner_heartbeat_at = '', owner_token = CASE WHEN status='preparing' THEN owner_token ELSE 'released' END WHERE id = ? AND owner_id = ? AND owner_token = ? AND status IN (` + placeholders + `)`
 	args := make([]any, 0, 3+len(statuses))
 	args = append(args, id, lease.owner, lease.token)
 	for _, st := range statuses {
@@ -516,6 +541,9 @@ func (s *Service) Get(ctx context.Context, id string) (Job, error) {
 	if err != nil {
 		return Job{}, err
 	}
+	if mode != core.ModeLive {
+		return Job{}, ErrNotFound
+	}
 	j, err := s.scanJob(s.store.Reader().QueryRowContext(ctx, `SELECT `+jobCols+` FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id WHERE j.id = ? AND (n.id IS NULL OR n.mode = ?)`, id, mode), true)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
@@ -527,6 +555,9 @@ func (s *Service) List(ctx context.Context) ([]Job, error) {
 	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
 	if err != nil {
 		return nil, err
+	}
+	if mode != core.ModeLive {
+		return []Job{}, nil
 	}
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT `+jobCols+` FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id WHERE n.id IS NULL OR n.mode = ? ORDER BY j.created_at DESC LIMIT 100`, mode)
 	if err != nil {
@@ -582,12 +613,9 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 	entry := s.prep[j.ID]
 	s.mu.Unlock()
 	// 远端先禁止本轮准备再清理同会话进程。缺少有效回执时不释放训练占用。
-	out, err := s.runScript(ctx, j.NodeID, "cancel", j.ID, specOf(j.Model), map[string]any{"stage": "prep", "token": j.lease.token}, 15*time.Second)
+	err := s.confirmPrepStop(ctx, j.NodeID, j.ID, j.Model, j.lease.token)
 	if err != nil {
-		return fmt.Errorf("未能确认远端准备进程停止：%w", err)
-	}
-	if stopped, _ := out["stopped"].(bool); !stopped {
-		return fmt.Errorf("%w: 远端准备进程尚未停止", ErrConflict)
+		return err
 	}
 	if entry != nil {
 		entry.markUserCancelled()
@@ -652,9 +680,34 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if count == 0 {
 		return fmt.Errorf("%w: 任务进行中，请先停止", ErrConflict)
 	}
-	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
-	_, _ = s.runScript(cctx, j.NodeID, "cleanup", id, specOf(j.Model), nil, 80*time.Second)
-	cancel()
-	_ = os.RemoveAll(s.jobDir(id))
+	if err := os.RemoveAll(s.jobDir(id)); err != nil {
+		return fmt.Errorf("已删除记录，清理本地录音失败: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isShuttingDown() {
+		s.bg.Add(1)
+		go func() {
+			defer s.bg.Done()
+			cctx, cancel := context.WithTimeout(s.baseCtx, 80*time.Second)
+			defer cancel()
+			if _, err := s.runScript(cctx, j.NodeID, "cleanup", id, specOf(j.Model), nil, 80*time.Second); err != nil {
+				slog.Warn("训练记录已删除，未确认远端临时文件清理结果", "job", id)
+			}
+		}()
+	}
+	return nil
+}
+func (s *Service) confirmPrepStop(ctx context.Context, nodeID, id, model, token string) error {
+	if token == "" || token == "released" {
+		return fmt.Errorf("%w: 缺少原准备阶段标识，无法安全确认停止", ErrConflict)
+	}
+	out, err := s.runScript(ctx, nodeID, "cancel", id, specOf(model), map[string]any{"stage": "prep", "token": token}, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("未能确认远端准备进程停止：%w", err)
+	}
+	if stopped, _ := out["stopped"].(bool); !stopped {
+		return fmt.Errorf("%w: 远端准备进程尚未停止", ErrConflict)
+	}
 	return nil
 }

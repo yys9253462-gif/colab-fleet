@@ -22,16 +22,14 @@ func wavSeconds(b []byte) (float64, error) {
 	}
 	var rate, ch, bits, format int
 	dataLen := -1
-	for off := 12; off+8 <= len(b); {
+	for off := 12; off <= len(b)-8; {
 		id := string(b[off : off+4])
-		size := int(binary.LittleEndian.Uint32(b[off+4 : off+8]))
+		declared := binary.LittleEndian.Uint32(b[off+4 : off+8])
 		body := off + 8
-		if body+size > len(b) {
-			if id != "data" {
-				return 0, errors.New("WAV 文件已损坏")
-			}
-			size = len(b) - body
+		if uint64(declared) > uint64(len(b)-body) {
+			return 0, errors.New("WAV 文件已损坏")
 		}
+		size := int(declared)
 		switch id {
 		case "fmt ":
 			if size < 16 {
@@ -44,7 +42,10 @@ func wavSeconds(b []byte) (float64, error) {
 		case "data":
 			dataLen = size
 		}
-		off = body + size + size%2
+		off = body + size
+		if size%2 != 0 && off < len(b) {
+			off++
+		}
 	}
 	if format != 1 || bits != 16 || ch < 1 || ch > 2 || rate < 16000 || rate > 48000 || dataLen <= 0 {
 		return 0, errors.New("仅支持 16 位 PCM WAV（网页上传会自动转换）")
@@ -246,6 +247,8 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 			s.releaseOwnerLease(ctx, id, []string{StatusPreparing})
 			return
 		}
+		handleAbortOrFail("记录录音整理阶段失败")
+		return
 	}
 	runCtx, cancel2 := context.WithTimeout(ctx, 25*time.Minute)
 	out, err := s.runScript(runCtx, nodeID, "prep", id, Models["voxcpm2"], map[string]any{"language": lang}, 25*time.Minute)
@@ -270,6 +273,8 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 	b, _ := json.Marshal(segs)
 	dbCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer done()
-	_ = s.updatePreparing(dbCtx, id, "status = ?, message = ?, segments_json = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''",
-		StatusReview, fmt.Sprintf("已切成 %d 句，请检查文字后开始训练", len(segs)), string(b))
+	if err := s.updatePreparing(dbCtx, id, "status = ?, message = ?, segments_json = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''",
+		StatusReview, fmt.Sprintf("已切成 %d 句，请检查文字后开始训练", len(segs)), string(b)); err != nil && !errors.Is(err, ErrConflict) {
+		handleAbortOrFail("录音已整理，保存待审结果失败")
+	}
 }

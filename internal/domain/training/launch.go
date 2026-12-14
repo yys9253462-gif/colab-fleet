@@ -52,7 +52,11 @@ func (s *Service) reserveNode(ctx context.Context, nodeID string, spec ModelSpec
 			}
 			return err
 		}
-		if nodeMode != string(core.ModeLive) {
+		mode, err := core.ReadRuntimeMode(ctx, tx, s.mode)
+		if err != nil {
+			return err
+		}
+		if mode != core.ModeLive || nodeMode != string(core.ModeLive) {
 			return fmt.Errorf("%w: 演练模式节点不能执行真实训练", ErrInvalid)
 		}
 		if nodeStatus != "running" && nodeStatus != "warm" {

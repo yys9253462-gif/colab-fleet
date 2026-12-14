@@ -65,7 +65,7 @@ call=$(mktemp -d ` + remoteRoot + `/bin/call.XXXXXXXX) || exit 1
 trap 'rm -f -- "$call/voice_train.py" "$call/stderr" "$call/asr.log"; rmdir -- "$call" 2>/dev/null || true' EXIT
 cat > "$call/voice_train.py" <<'` + marker + "' || exit 1\n" + runtimes.VoiceTrainScript() + "\n" + marker + "\n" +
 		stageCmd
-	stdout, stderr, _, err := s.nodes.ExecNodeCommand(ctx, nodeID, cmd, timeout)
+	stdout, stderr, exitCode, err := s.nodes.ExecNodeCommand(ctx, nodeID, cmd, timeout)
 	if err != nil {
 		if (sub == "prep" || sub == "export") && ctx.Err() != nil {
 			if lease, ok := leaseFrom(ctx); ok && lease.token != "" {
@@ -76,13 +76,11 @@ cat > "$call/voice_train.py" <<'` + marker + "' || exit 1\n" + runtimes.VoiceTra
 		}
 		return nil, fmt.Errorf("连接显卡失败：%v", err)
 	}
-	idx := strings.LastIndex(stdout, resultMark)
-	if idx < 0 {
+	stdout = strings.TrimRight(stdout, "\r\n")
+	last := stdout[strings.LastIndexByte(stdout, '\n')+1:]
+	line, ok := strings.CutPrefix(last, resultMark)
+	if !ok || exitCode != 0 {
 		return nil, fmt.Errorf("显卡没有返回结果：%s", tailText(stderr+stdout, 400))
-	}
-	line := stdout[idx+len(resultMark):]
-	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
-		line = line[:nl]
 	}
 	var out map[string]any
 	if err := json.Unmarshal([]byte(line), &out); err != nil {

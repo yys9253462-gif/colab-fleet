@@ -30,7 +30,7 @@ func TestTrainingDownloadValidatesArchivedWeight(t *testing.T) {
 	}
 	defer store.Close()
 	registry := gateway.NewService(store, gateway.WithVoiceLoras(filepath.Join(dir, "voices"), nil))
-	svc := training.NewService(store, nil, nil, gwAdapter{gw: registry}, dir, core.ModeSimulation)
+	svc := training.NewService(store, nil, nil, gwAdapter{gw: registry}, dir, core.ModeLive)
 	defer svc.Shutdown()
 	authSvc := auth.NewService(store, 24)
 	token, _, err := authSvc.SetupAdmin(ctx, "fixture-download-password")

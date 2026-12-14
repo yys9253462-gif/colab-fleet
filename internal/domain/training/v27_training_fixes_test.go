@@ -346,8 +346,8 @@ func TestV27TrainingMultiControlOwnershipPreventsCrossKill(t *testing.T) {
 	staleID := "train-c1c2c3c4c5c6"
 	staleTime := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
 	if _, err := store.SQL.Exec(
-		`INSERT INTO training_jobs (id, kind, model, language, name, node_id, status, owner_id, owner_heartbeat_at, created_at, updated_at)
-		 VALUES (?, 'voice', 'voxcpm2', 'zh', '失联副本任务', 'node-v27', 'preparing', 'ctrl-dead-c', ?, ?, ?)`,
+		`INSERT INTO training_jobs (id, kind, model, language, name, node_id, status, owner_id, owner_heartbeat_at, created_at, updated_at,owner_token)
+		 VALUES (?, 'voice', 'voxcpm2', 'zh', '失联副本任务', 'node-v27', 'preparing', 'ctrl-dead-c', ?, ?, ?, 'prep-dead-c')`,
 		staleID, staleTime, staleTime, staleTime,
 	); err != nil {
 		t.Fatal(err)
