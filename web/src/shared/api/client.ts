@@ -167,6 +167,8 @@ export async function apiFetch<T>(
     method?: string;
     body?: unknown;
     skipAuth?: boolean;
+    /** 设备倒计时以当前响应的服务端时间为准，不需要暴露其余响应头。 */
+    onServerDate?: (time: number) => void;
     signal?: AbortSignal;
     /** 请求超时毫秒数，默认 120 秒；传 0 关闭（长耗时操作自行传入 signal 控制）。 */
     timeoutMs?: number;
@@ -230,6 +232,10 @@ export async function apiFetch<T>(
       signal
     });
     if (!options.skipAuth) handleUnauthorizedResponse(res.status, requestToken);
+    if (res.ok && options.onServerDate) {
+      const serverDate = Date.parse(res.headers.get("Date") ?? "");
+      if (Number.isFinite(serverDate)) options.onServerDate(serverDate);
+    }
     rawText = await res.text();
   } catch (err) {
     // 保留非超时的主动取消 / 会话切换 AbortError 语义，供查询框架与组件卸载路径正确识别。

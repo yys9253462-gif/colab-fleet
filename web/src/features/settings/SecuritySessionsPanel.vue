@@ -37,7 +37,13 @@ const nowMs = ref(Date.now());
 
 const sessionsQuery = useQuery({
   queryKey: ["settings-auth-sessions"],
-  queryFn: () => apiFetch<SessionsRes>("/api/auth/sessions")
+  queryFn: async ({ signal }) => {
+    let serverTime: number | undefined;
+    const data = await apiFetch<SessionsRes>("/api/auth/sessions", {
+      signal, onServerDate: value => { serverTime = value; }
+    });
+    return { ...data, serverTime, receivedAt: performance.now(), localTime: Date.now() };
+  }
 });
 
 const lockoutsQuery = useQuery({
@@ -52,9 +58,16 @@ function sessionDeadline(item: SessionItemModel): number {
   return Number.isFinite(deadline) ? deadline : Infinity;
 }
 
-const reportedSessions = computed(() => sessionsQuery.data.value?.items ?? []);
-// 列表由服务端判断有效期，设备时间仅参与倒计时。
-const sessions = reportedSessions;
+// 用响应时间锚定本次快照，以单调时钟推进。缺 Date 时保留服务端刚确认有效、
+// 但按本机时间已过期的记录，避免设备时钟超前导致刚加载就误删设备。
+const sessions = computed(() => {
+  const snapshot = sessionsQuery.data.value;
+  if (!snapshot?.items) return [];
+  return snapshot.items.filter(item => {
+    const end = sessionDeadline(item);
+    return end > nowMs.value || (snapshot.serverTime === undefined && end <= snapshot.localTime);
+  });
+});
 const lockoutNowMs = ref(Date.now());
 const lockouts = computed(() => {
   const ageSeconds = Math.max(0, Math.floor((lockoutNowMs.value - lockoutsQuery.dataUpdatedAt.value) / 1000));
@@ -94,10 +107,13 @@ watch([lockoutsQuery.data, lockoutsQuery.dataUpdatedAt], ([snapshot, receivedAt]
   });
 }, { immediate: true });
 
-watch(reportedSessions, (items, _, onCleanup) => {
+watch(sessionsQuery.data, (snapshot, _, onCleanup) => {
+  if (!snapshot) return;
+  const items = snapshot.items ?? [];
   let timer: number | undefined;
   function tick() {
-    const now = Date.now();
+    window.clearTimeout(timer);
+    const now = (snapshot.serverTime ?? snapshot.localTime) + Math.max(0, performance.now() - snapshot.receivedAt);
     nowMs.value = now;
     let next = Infinity;
     for (const item of items) {
@@ -109,7 +125,11 @@ watch(reportedSessions, (items, _, onCleanup) => {
     }
   }
   tick();
-  onCleanup(() => window.clearTimeout(timer));
+  document.addEventListener("visibilitychange", tick);
+  onCleanup(() => {
+    window.clearTimeout(timer);
+    document.removeEventListener("visibilitychange", tick);
+  });
 }, { immediate: true });
 
 watch(sessions, active => {

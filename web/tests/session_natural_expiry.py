@@ -4,6 +4,7 @@ import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 from browser_simulation import login, simulation
 
@@ -14,7 +15,7 @@ class SessionNaturalExpiryTest(unittest.TestCase):
             for width in (1440, 390):
                 context = login(browser, width, origin, password)
                 try:
-                    for case in ("列表", "单设备确认", "全部确认", "刷新替换期限"):
+                    for case in ("列表", "单设备确认", "全部确认", "刷新替换期限", "本机快一小时", "本机慢一小时"):
                         with self.subTest(width=width, case=case):
                             page = context.new_page()
                             try:
@@ -26,8 +27,9 @@ class SessionNaturalExpiryTest(unittest.TestCase):
 
     def check_expiry(self, page, origin, case):
         start = datetime.now(timezone.utc).replace(microsecond=0)
-        page.clock.install(time=start - timedelta(seconds=2))
-        page.clock.pause_at(start)
+        client = start + timedelta(hours={"本机快一小时": 1, "本机慢一小时": -1}.get(case, 0))
+        page.clock.install(time=client - timedelta(seconds=2))
+        page.clock.pause_at(client)
 
         def iso(seconds):
             return (start + timedelta(seconds=seconds)).isoformat()
@@ -44,7 +46,8 @@ class SessionNaturalExpiryTest(unittest.TestCase):
         def serve(route):
             if route.request.method == "GET":
                 reads.append(1)
-                route.fulfill(json={"items": items, "total": len(items)})
+                headers = {"Date": format_datetime(start, usegmt=True)} if client != start else {}
+                route.fulfill(json={"items": items, "total": len(items)}, headers=headers)
             else:
                 writes.append(route.request.method)
                 route.abort()
