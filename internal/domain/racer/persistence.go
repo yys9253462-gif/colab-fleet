@@ -27,7 +27,8 @@ func (s *Service) persistWinnerNode(
 	kaInterval int,
 	nowISO string,
 ) (string, error) {
-	nodeID := "node-race-" + uuid.NewString()[:10]
+	freshNodeID := "node-race-" + uuid.NewString()[:10]
+	nodeID := freshNodeID
 	nodeName := fmt.Sprintf("竞速胜出 %s（%s）", w.res.GPUType, w.account.alias)
 	holder := strings.TrimSpace(req.AutoLockHolder)
 	var holderArg, lockedAtArg any
@@ -65,6 +66,8 @@ func (s *Service) persistWinnerNode(
 		regionArg = r
 	}
 	err := db.RunWithRetry(ctx, 5, func() error {
+		// 上次已回滚事务找到的节点未必仍可复用。
+		nodeID = freshNodeID
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
@@ -246,7 +249,8 @@ func (s *Service) persistTaskState(
 				     cancelled_peers_count = ?, released_duplicates_count = ?,
 				     downgrade_rejections = ?, cooldown_skips = ?,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
-				 WHERE id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))`,
+				 WHERE id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
+                    AND NOT (status='cancelled' AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
 				status, winAcc, winNode, winGPU, winVRAM,
 				cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
 				string(rawLogs), string(rawTail), finArg, taskID, status, status,

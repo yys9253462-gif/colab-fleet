@@ -263,7 +263,8 @@ func (p *dialerPool) acquireLease(ctx context.Context, cand *RegionCandidate) (*
 			return &dialerLease{pool: p, entry: call.entry, dial: call.entry.dial, gen: call.entry.gen}, nil
 		}
 		p.mu.Unlock()
-		// 极窄窗口：建连刚成功瞬间被驱逐，下一轮按新代际重建一次。
+		// 共享租约已被同轮其他请求熔断，不在本轮绕过冷却重连。
+		return nil, &ProxyRouteError{Message: "当前共享代理已熔断，请换用备用出口"}
 	}
 	return nil, &ProxyRouteError{Message: "代理节点拨号器处于频繁驱逐重建中"}
 }

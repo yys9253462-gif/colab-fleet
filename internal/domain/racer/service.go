@@ -66,12 +66,14 @@ type historyClearBroadcast struct {
 
 // Service 管理抢卡任务生命周期、策略预设与事件流广播。
 type Service struct {
-	store          *db.Store
-	vault          *core.Vault
-	bus            bus.EventBus
-	mode           core.RuntimeMode
-	allocator      RuntimeAllocator
-	regionProvider RegionDialerProvider
+	store            *db.Store
+	vault            *core.Vault
+	bus              bus.EventBus
+	broadcastPending []RacerLogEntry
+	broadcasting     bool
+	mode             core.RuntimeMode
+	allocator        RuntimeAllocator
+	regionProvider   RegionDialerProvider
 
 	// startMu 串行保护 StartTask 的并发上限核验、同参/同账号防重窗口与原子插库，彻底根治多路并发穿透刷卡竞态。
 	startMu sync.Mutex
@@ -741,7 +743,6 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			releases: rels,
 			inActive: run != nil,
 		})
-		delete(s.activeLogs, id)
 	}
 	for id, rec := range s.activeReleases {
 		if rec != nil {
@@ -787,6 +788,13 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			log.Printf("[星穹二代] 停机排水超时告警：任务 %s 未能在停机窗口内收尾，已强制落盘终止并标记待核对", snap.id)
 			s.writeAudit(ctx, "system", "racer.shutdown_timeout", snap.id, "warning", detail, nowISO)
 		}
+		// 仍在运行的收尾协程也必须看到停机告警，活动日志由原任务退出时回收。
+		s.mu.Lock()
+		if run := s.activeLogs[snap.id]; run != nil {
+			run.entries = append(run.entries, logs[len(snap.logs):]...)
+			logs = append([]RacerLogEntry(nil), run.entries...)
+		}
+		s.mu.Unlock()
 		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
 		}
@@ -879,11 +887,15 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 		buf = append(buf, ev)
 	}
 	s.recentEventsByMode[ev.Mode] = buf
+	// 在序号锁内入队，跨进程广播不占用抢卡、取消及多余卡释放路径。
+	local, _ := s.bus.(*bus.MemoryBus)
+	if local == nil && s.bus != nil && s.shutdownContext().Err() == nil {
+		s.enqueueBroadcastLocked(ev)
+	}
 	s.mu.Unlock()
-
-	if s.bus != nil {
+	if local != nil {
 		if raw, err := json.Marshal(ev); err == nil {
-			_ = s.bus.Publish(ctx, TopicRacerEvents, raw)
+			_ = local.Publish(ctx, TopicRacerEvents, raw)
 		}
 	}
 	return ev

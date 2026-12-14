@@ -269,7 +269,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		if multiRegionActive {
 			targets, regionCursor = planRegionDispatchWithBreaker(eligible, slots, concurrency, regionCursor, breaker, s.nowUTC())
 		}
-		if len(targets) == 0 && req.MultiRegionEnabled && !includeDirect {
+		if len(targets) == 0 && !includeDirect {
 			failureReason = "所选地区当前没有可用代理，已按设置停止申请。请在「代理节点池」检查线路，或重新选择可用地区。"
 			break
 		}
@@ -318,10 +318,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				outcomeCh <- probeOutcome{released: &releaseOutcome{card: card, kind: kind, reason: reason, verified: ok, localErr: localErr, releaseErr: relErr}}
 			}()
 		}
-		launchTarget := func(target DispatchTarget) {
+		launchTarget := func(target DispatchTarget) bool {
 			// 本轮一旦由首胜协程取消或出现待核对告警，前置严禁再派发任何备胎协程，避免空转与统计失真。
-			if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil || cleanupWarning != "" {
-				return
+			if roundCancelled || roundWon.Load() || roundCtx.Err() != nil || taskCtx.Err() != nil || cleanupWarning != "" {
+				return false
 			}
 			remaining++
 			inFlightWorkers.Add(1)
@@ -435,6 +435,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					roundCancel()
 				}
 			}(target)
+			return true
 		}
 
 		for _, tg := range targets {
@@ -460,13 +461,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				} else {
 					inFlight--
 				}
-				emitFinal("concurrency", "", "", "", "", attempt)
+				emit("concurrency", "", "", "", "", attempt)
 				if out.entered {
 					continue
 				}
 			}
 			if out.step != nil {
-				logAllocationAttempt(emitFinal, out.target, attempt, *out.step)
+				logAllocationAttempt(emit, out.target, attempt, *out.step)
 				continue
 			}
 			remaining--
@@ -551,18 +552,19 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
 						now := s.nowUTC()
 						_, newlyTripped := breaker.trip(out.target.Candidate.NodeID, out.target.Slot, attempt, out.dialerGen, now)
-						if newlyTripped {
+						if newlyTripped || out.dialerGen > 0 {
 							dPool.evict(out.target.Candidate.NodeID, out.dialerGen)
 						}
 						if out.target.Slot != nil {
 							usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
 							if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
-								emit("region_failover",
-									fmt.Sprintf("区域 %s 代理「%s」请求超时，已熔断并立即热切同国备胎「%s」",
-										regionLabel, out.target.Candidate.NodeName, backup.NodeName),
-									out.target.Account.id, "", regionLabel, attempt)
 								nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
-								launchTarget(nextTarget)
+								if launchTarget(nextTarget) {
+									emit("region_failover",
+										fmt.Sprintf("区域 %s 代理「%s」请求超时，已熔断并立即热切同国备胎「%s」",
+											regionLabel, out.target.Candidate.NodeName, backup.NodeName),
+										out.target.Account.id, "", regionLabel, attempt)
+								}
 								continue
 							}
 						}
@@ -583,18 +585,19 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 					now := s.nowUTC()
 					_, newlyTripped := breaker.trip(out.target.Candidate.NodeID, out.target.Slot, attempt, out.dialerGen, now)
-					if newlyTripped {
+					if newlyTripped || out.dialerGen > 0 {
 						dPool.evict(out.target.Candidate.NodeID, out.dialerGen)
 					}
 					if out.target.Slot != nil {
 						usedKey := out.target.Account.id + "|" + out.target.Slot.RegionCode
 						if backup := breaker.pickCandidate(*out.target.Slot, usedBySlotAcc[usedKey], now); backup != nil {
-							emit("region_failover",
-								fmt.Sprintf("区域 %s 代理「%s」异常（%s），已熔断并立即热切同国备胎「%s」",
-									regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN("代理出口："+proxyErr.Error()), backup.NodeName),
-								out.target.Account.id, "", regionLabel, attempt)
 							nextTarget := DispatchTarget{Account: out.target.Account, Slot: out.target.Slot, Candidate: backup}
-							launchTarget(nextTarget)
+							if launchTarget(nextTarget) {
+								emit("region_failover",
+									fmt.Sprintf("区域 %s 代理「%s」异常（%s），已熔断并立即热切同国备胎「%s」",
+										regionLabel, out.target.Candidate.NodeName, FormatProbeErrorCN("代理出口："+proxyErr.Error()), backup.NodeName),
+									out.target.Account.id, "", regionLabel, attempt)
+							}
 							continue
 						}
 					}

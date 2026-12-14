@@ -60,6 +60,9 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 	includeDirectFlag := 1
 	if req.IncludeDirectRegion != nil && !*req.IncludeDirectRegion {
+		if !req.MultiRegionEnabled {
+			return RacerTaskOut{}, fmt.Errorf("%w: 已禁止直连，请开启多地区并选择代理出口", ErrInvalidRacerInput)
+		}
 		includeDirectFlag = 0
 	}
 
@@ -159,8 +162,8 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
 	}
-	if req.MultiRegionEnabled && len(reqAccSet) > 0 && len(skipped.publicOnly) > 0 {
-		return RacerTaskOut{}, fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发", ErrInvalidRacerInput)
+	if (req.MultiRegionEnabled || len(reqAccSet) > 1) && len(reqAccSet) > 0 && len(skipped.publicOnly) > 0 {
+		return RacerTaskOut{}, fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发，且只选择一个公开授权账号", ErrInvalidRacerInput)
 	}
 	if len(skipped.occupied) > 0 && (len(reqAccSet) > 0 || len(eligible) == 0 && skipped.cooling == 0) {
 		return RacerTaskOut{}, fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(skipped.occupied, "、"))
@@ -232,8 +235,8 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		if err != nil {
 			return fmt.Errorf("事务内复核候选算力账号失败: %w", err)
 		}
-		if req.MultiRegionEnabled && len(reqAccSet) > 0 && len(txSkipped.publicOnly) > 0 {
-			return fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发", ErrInvalidRacerInput)
+		if (req.MultiRegionEnabled || len(reqAccSet) > 1) && len(reqAccSet) > 0 && len(txSkipped.publicOnly) > 0 {
+			return fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发，且只选择一个公开授权账号", ErrInvalidRacerInput)
 		}
 		if len(txSkipped.occupied) > 0 && (len(reqAccSet) > 0 || len(txEligible) == 0 && txSkipped.cooling == 0) {
 			return fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(txSkipped.occupied, "、"))
@@ -274,7 +277,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		return RacerTaskOut{}, fmt.Errorf("创建抢卡任务记录失败: %w", err)
 	}
 
-	taskCtx, cancel := context.WithCancel(context.Background())
+	parent := context.Background()
+	if req.ExecuteSync {
+		parent = ctx
+	}
+	taskCtx, cancel := context.WithCancel(parent)
 	s.mu.Lock()
 	if s.IsShuttingDown() {
 		s.mu.Unlock()
@@ -314,7 +321,10 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		defer s.tasksWG.Done()
 		defer cancel()
 		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
-		return s.GetTask(ctx, taskID)
+		// 同步请求取消后保留短暂的独立只读窗口，回传真实终态。
+		resultCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer done()
+		return s.GetTask(resultCtx, taskID)
 	}
 
 	go func() {
@@ -368,7 +378,7 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		MaxAttempts:            orig.MaxAttempts,
 		IntervalSeconds:        orig.IntervalSeconds,
 		CLIBackoffMode:         orig.CLIBackoffMode,
-		MultiRegionEnabled:     len(orig.RegionCodes) > 0,
+		MultiRegionEnabled:     !includeDirect || len(orig.RegionCodes) > 0,
 		RegionCodes:            orig.RegionCodes,
 		IncludeDirectRegion:    &includeDirect,
 		RegionProbeConcurrency: concurrency,
