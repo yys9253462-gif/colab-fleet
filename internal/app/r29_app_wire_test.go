@@ -569,6 +569,7 @@ func TestR29TrainingCoordinatorLeaseLossNonBlockingStartAndShutdownOrder(t *test
 	ctx := t.Context()
 	a := newTestApp(t, core.RoleControl, core.ModeLive)
 	a.updates = nil
+	stub := installRecoveryStub(a)
 	a.trainingCoordRetry = 30 * time.Millisecond
 	a.trainingCoordScanInterval = 40 * time.Millisecond
 
@@ -613,23 +614,11 @@ func TestR29TrainingCoordinatorLeaseLossNonBlockingStartAndShutdownOrder(t *test
 	<-leaseEntered
 	close(lockGate)
 
-	// 2. 插入待恢复任务确认首副本接管，然后外部触发 lease.Lost()，确认主控循环立即停止并释放租约（不再扫描新任务）。
-	if _, err := a.Store.SQL.ExecContext(ctx,
-		`INSERT INTO training_jobs (id,name,node_id,status,created_at,updated_at) VALUES ('train-r29-1','首轮恢复','n1','preparing','2026','2026')`,
-	); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		var st string
-		if a.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-r29-1'`).Scan(&st) == nil && st == "failed" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
+	// 2. 等待当前持锁副本确实完成回收，再模拟失锁。
+	seedPreparingJob(t, a, "train-000000000201", "n1", "prep-n1")
+	waitForConfirmedRecovery(t, a, "train-000000000201")
 	lease1.triggerLoss()
-	deadline = time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && !lease1.released.Load() {
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -637,16 +626,12 @@ func TestR29TrainingCoordinatorLeaseLossNonBlockingStartAndShutdownOrder(t *test
 		t.Fatal("训练协调锁触发 Lost() 后未立即退出主控循环并释放租约")
 	}
 
-	// 失锁降级后新插入的 preparing 任务不得被本副本错误扫描回收（防止双主脑裂）。
-	if _, err := a.Store.SQL.ExecContext(ctx,
-		`INSERT INTO training_jobs (id,name,node_id,status,created_at,updated_at) VALUES ('train-r29-after-loss','失锁后任务','n1','preparing','2026','2026')`,
-	); err != nil {
-		t.Fatal(err)
-	}
+	// 失锁后新任务仍具备可验证标识，确保未被回收是因为失锁。
+	seedPreparingJob(t, a, "train-000000000202", "n1", "prep-n1")
 	time.Sleep(120 * time.Millisecond)
 	var afterStatus string
-	if err := a.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-r29-after-loss'`).Scan(&afterStatus); err != nil || afterStatus != "preparing" {
-		t.Fatalf("失锁降级后本副本不应再扫描回收训练任务，实际 status=%q err=%v", afterStatus, err)
+	if err := a.Store.Reader().QueryRowContext(ctx, "SELECT status FROM training_jobs WHERE id='train-000000000202'").Scan(&afterStatus); err != nil || afterStatus != "preparing" || stub.calls.Load() != 1 {
+		t.Fatalf("失锁副本仍在回收任务 status=%q err=%v", afterStatus, err)
 	}
 
 	// 3. BUS-P2-09：停机排水顺序验证——仅调用 MarkShuttingDown（模拟 HTTP 4s 排水期）时协调锁不得提前释放，

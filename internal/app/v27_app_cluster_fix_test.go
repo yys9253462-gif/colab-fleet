@@ -105,55 +105,36 @@ func TestV27MultiReplicaTrainingCoordinatorPreventsFalseKillAndFailover(t *testi
 	ctrlA.Bus = nonClosingBus{Bus: sharedBus}
 	ctrlB.Bus = nonClosingBus{Bus: sharedBus}
 
-	// 写入一条历史遗留 preparing 任务，由首副本 A 启动时同步恢复。
-	if _, err := ctrlA.Store.SQL.ExecContext(ctx,
-		`INSERT INTO training_jobs (id,name,node_id,status,created_at,updated_at) VALUES ('train-old-01','旧准备任务','node-a','preparing','2026','2026')`,
-	); err != nil {
-		t.Fatalf("插入历史准备任务失败: %v", err)
-	}
+	stubA, stubB := installRecoveryStub(ctrlA), installRecoveryStub(ctrlB)
+	// 首副本恢复有原始标识的旧任务，并核对收到确切停止回执。
+	seedPreparingJob(t, ctrlA, "train-000000000101", "node-a", "prep-node-a")
 	ctxA, cancelA := context.WithCancel(ctx)
+	defer cancelA()
 	ctrlA.StartWorkers(ctxA)
-
-	var oldStatus string
-	deadlineOld := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadlineOld) {
-		if err := ctrlA.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-old-01'`).Scan(&oldStatus); err == nil && oldStatus == "failed" {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if oldStatus != "failed" {
-		t.Fatalf("首副本未恢复历史遗留准备任务: status=%q", oldStatus)
+	waitForConfirmedRecovery(t, ctrlA, "train-000000000101")
+	if stubA.calls.Load() != 1 {
+		t.Fatal("首副本没有且仅有一次远程确认")
 	}
 
-	// 模拟副本 A 正在执行的新 preparing 任务，随后副本 B 重启启动 StartWorkers。
-	if _, err := ctrlA.Store.SQL.ExecContext(ctx,
-		`INSERT INTO training_jobs (id,name,node_id,status,created_at,updated_at) VALUES ('train-live-a','副本A正在准备','node-a','preparing','2026','2026')`,
-	); err != nil {
-		t.Fatalf("插入副本 A 活跃准备任务失败: %v", err)
-	}
+	// B 启动时，A 持有协调租约。准备任务有完整标识，可以被接管但不能被 B 抢先执行。
+	seedPreparingJob(t, ctrlA, "train-000000000102", "node-a", "prep-node-a")
 	ctxB, cancelB := context.WithCancel(ctx)
 	defer cancelB()
 	ctrlB.StartWorkers(ctxB)
 	time.Sleep(100 * time.Millisecond)
-
-	var liveStatus string
-	if err := ctrlA.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-live-a'`).Scan(&liveStatus); err != nil || liveStatus != "preparing" {
-		t.Fatalf("副本 B 重启误杀了副本 A 正在进行的 preparing 任务: status=%q err=%v", liveStatus, err)
+	var status string
+	if err := ctrlA.Store.Reader().QueryRowContext(ctx, "SELECT status FROM training_jobs WHERE id='train-000000000102'").Scan(&status); err != nil || status != "preparing" || stubB.calls.Load() != 0 {
+		t.Fatalf("未获协调租约的副本不得发起回收：status=%q err=%v", status, err)
 	}
-
-	// 模拟副本 A 下线释放分布式协调锁，副本 B 应在故障转移重试周期内接管并恢复该孤儿准备任务。
 	cancelA()
-	_ = ctrlA.Close()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if err := ctrlB.Store.Reader().QueryRowContext(ctx, `SELECT status FROM training_jobs WHERE id='train-live-a'`).Scan(&liveStatus); err == nil && liveStatus == "failed" {
-			return
-		}
-		time.Sleep(25 * time.Millisecond)
+	if err := ctrlA.Close(); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("副本 A 下线释放锁后，副本 B 未按预期自动接管恢复，当前状态=%q", liveStatus)
+	waitForConfirmedRecovery(t, ctrlB, "train-000000000102")
+	if stubB.calls.Load() != 1 || stubA.calls.Load() != 1 {
+		t.Fatal("主备切换未按租约唯一确认")
+	}
+
 }
 
 func TestV27MultiReplicaAlertDedupDeliversExactlyOnce(t *testing.T) {

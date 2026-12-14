@@ -2,34 +2,109 @@ package app
 
 import (
 	"context"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"fmt"
 	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/training"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-func TestAuditControlRecoversTraining(t *testing.T) {
-	// 仅操作临时库中的 preparing 记录，没有节点、账号或远端训练进程。
-	a := newTestApp(t, core.RoleControl, core.ModeLive)
-	_, err := a.Store.SQL.Exec(`INSERT INTO training_jobs (id,name,node_id,status,created_at,updated_at) VALUES ('audit','示例','demo','preparing','2026','2026')`)
-	if err != nil {
+// 只模拟远端回执。控制面仍通过真实协调锁、节点状态和任务归属条件恢复。
+type recoveryNodeStub struct {
+	training.NodeOps
+	calls atomic.Int32
+}
+
+func (n *recoveryNodeStub) ExecNodeCommand(_ context.Context, node, command string, _ time.Duration) (string, string, int, error) {
+	n.calls.Add(1)
+	if !strings.Contains(command, "voice_train.py cancel '/content/nexus_train/train-") ||
+		!strings.Contains(command, `"stage":"prep"`) || !strings.Contains(command, `"token":"prep-`+node+`"`) {
+		return "", "", 1, fmt.Errorf("停止请求未携带原任务的准备阶段标识")
+	}
+	if node == "uncertain" {
+		return `__NEXUS_TRAIN__{"ok":true,"stopped":false}`, "", 0, nil
+	}
+	return `__NEXUS_TRAIN__{"ok":true,"stopped":true}`, "", 0, nil
+}
+
+func installRecoveryStub(a *Application) *recoveryNodeStub {
+	node := &recoveryNodeStub{}
+	a.Training.BeginShutdown()
+	a.Training = training.NewService(a.Store, node, nil, nil, a.Settings.DataDir, a.Settings.Mode)
+	a.Training.SetInstanceID(a.instanceID)
+	a.Training.SetClusterOwnership(true)
+	return node
+}
+
+func seedPreparingJob(t *testing.T, a *Application, id, node, token string) {
+	t.Helper()
+	if _, err := a.Store.SQL.ExecContext(t.Context(), `INSERT INTO pool_nodes(id,name,gpu_type,status,mode,last_heartbeat_at,created_at,updated_at)
+ VALUES(?,?,'T4','running','live','','','') ON CONFLICT(id) DO NOTHING`, node, node); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	a.updates = nil
-	a.StartWorkers(ctx)
-	var status string
+	if _, err := a.Store.SQL.ExecContext(t.Context(), `INSERT INTO training_jobs(id,name,node_id,status,created_at,updated_at,owner_token)
+ VALUES(?,?,?,'preparing','2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',?)`, id, id, node, token); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitForConfirmedRecovery(t *testing.T, a *Application, id string) {
+	t.Helper()
+	var status, finished, token string
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if err = a.Store.Reader().QueryRow("SELECT status FROM training_jobs WHERE id='audit'").Scan(&status); err == nil && status == "failed" {
+		if err := a.Store.Reader().QueryRowContext(t.Context(), "SELECT status,finished_at,owner_token FROM training_jobs WHERE id=?", id).Scan(&status, &finished, &token); err != nil {
+			t.Fatal(err)
+		}
+		if status == "failed" && finished != "" && token == "" {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Errorf("控制面重启应异步恢复未完成的准备任务：%s %v", status, err)
+	t.Fatalf("控制面未在确认停止后完成回收，任务 %s 状态 %s", id, status)
 }
+
+func TestAuditControlRecoversTraining(t *testing.T) {
+	a := newTestApp(t, core.RoleControl, core.ModeLive)
+	a.updates = nil
+	stub := installRecoveryStub(a)
+	seedPreparingJob(t, a, "train-000000000001", "confirmed", "prep-confirmed")
+	seedPreparingJob(t, a, "train-000000000002", "uncertain", "prep-uncertain")
+	seedPreparingJob(t, a, "train-000000000003", "legacy", "")
+	a.StartWorkers(t.Context())
+	waitForConfirmedRecovery(t, a, "train-000000000001")
+	// 等首轮扫描释放未确认任务的临时租约，确保观察的是回执后的状态。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var owner string
+		if err := a.Store.Reader().QueryRow("SELECT owner_id FROM training_jobs WHERE node_id='uncertain'").Scan(&owner); err != nil {
+			t.Fatal(err)
+		}
+		if stub.calls.Load() == 2 && owner == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("应仅向两个具备原始标识的任务请求停机确认，实际 %d", stub.calls.Load())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	for _, node := range []string{"legacy", "uncertain", "confirmed"} {
+		busy, err := a.Training.HasActiveTrainingOnNode(t.Context(), node)
+		if err != nil || busy != (node != "confirmed") {
+			t.Errorf("节点 %s 占用状态错误 busy=%t err=%v", node, busy, err)
+		}
+	}
+	var token string
+	if err := a.Store.Reader().QueryRow("SELECT owner_token FROM training_jobs WHERE node_id='uncertain'").Scan(&token); err != nil || token != "prep-uncertain" {
+		t.Error("未确认的准备任务失去重试标识")
+	}
+}
+
 func TestAuditDriveEmptyAuthorization(t *testing.T) {
 	b := &colabRuntimeBridge{}
 	ch := make(chan struct{})

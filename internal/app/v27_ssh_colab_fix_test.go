@@ -349,6 +349,12 @@ func TestV27LoadTunnelOptsProxyRefreshWindowAndErrors(t *testing.T) {
 	}))
 	defer mockProxy.Close()
 
+	// 非官方来源必须在 CONNECT 前拒绝。实际握手仅指向本地测试端点。
+	if _, err := colab.BuildSSHWSURL("https://runtime-keepalive.colab.invalid", "fixture"); err == nil {
+		t.Fatal("非官方运行时来源未被拦截")
+	}
+	localRuntime := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("隧道绕过专属代理直连运行时") }))
+	defer localRuntime.Close()
 	liveProxyEnc, _ := vault.Encrypt(mockProxy.URL)
 	if _, err := store.SQL.ExecContext(ctx, `UPDATE accounts SET proxy_encrypted = ? WHERE id = 'acc-own'`, liveProxyEnc); err != nil {
 		t.Fatal(err)
@@ -356,7 +362,7 @@ func TestV27LoadTunnelOptsProxyRefreshWindowAndErrors(t *testing.T) {
 	kaOpts, kaExp, kaErr := bridge.buildKeepAliveTunnelOpts(ctx, "node-own-proxy", "acc-own", false, &colab.ListedAssignment{
 		Endpoint: "ep-own",
 		RuntimeProxyInfo: colab.RuntimeProxyInfo{
-			URL:                   "https://runtime-keepalive.colab.invalid",
+			URL:                   localRuntime.URL,
 			Token:                 "FAKE-KA-TOK-TEST-ONLY",
 			TokenExpiresInSeconds: 3600,
 		},
@@ -369,7 +375,7 @@ func TestV27LoadTunnelOptsProxyRefreshWindowAndErrors(t *testing.T) {
 	if proxyHitCount.Load() < 1 {
 		t.Fatal("PingKeepAlive 数据面隧道未走配置的账号出口代理")
 	}
-	if seen, _ := proxySeenTarget.Load().(string); !strings.Contains(seen, "runtime-keepalive.colab.invalid") {
+	if seen, _ := proxySeenTarget.Load().(string); seen != "CONNECT "+localRuntime.Listener.Addr().String() {
 		t.Fatalf("出口代理收到的目标地址不符预期: %q", seen)
 	}
 
