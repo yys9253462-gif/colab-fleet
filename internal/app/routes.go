@@ -40,7 +40,7 @@ import (
 // NewOpenAPIOnly 构造仅用于离线导出完整十大领域 OpenAPI 3.1 契约文档的轻量路由实例（不触盘不占端口）。
 func NewOpenAPIOnly() *Application {
 	a := &Application{
-		Settings:  core.Settings{Role: core.RoleAll, Mode: core.ModeLive},
+		Settings: core.Settings{Role: core.RoleAll, Mode: core.ModeLive},
 		// 注入无存储纯内存认证服务占位，确保离线导出契约时完整注册全部管理员鉴权路由与组件定义。
 		Auth:      auth.NewService(nil, 168),
 		updates:   newPanelUpdateChecker(core.Version, core.BuildTime, ""),
@@ -81,7 +81,6 @@ func (a *Application) mountRoutes() {
 	r.Use(a.recoverPanicMiddleware)
 	r.Use(a.clientSourceMiddleware)
 	r.Use(a.apiGzipMiddleware)
-	r.Use(a.sessionRevocationMiddleware)
 
 	cfg := huma.DefaultConfig("星穹算力台二代接口契约", core.Version)
 	cfg.Info.Description = "星穹算力台（Go + Vue 3 全原生单二进制二代）十大领域控制面与零拷贝推理数据面标准接口契约。"
@@ -493,125 +492,6 @@ func (a *Application) recoverPanicMiddleware(next http.Handler) http.Handler {
 			_, _ = w.Write(body)
 		}()
 		next.ServeHTTP(pw, r)
-	})
-}
-
-type statusCaptureWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
-}
-
-func (w *statusCaptureWriter) WriteHeader(code int) {
-	if w.status == 0 {
-		w.status = code
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *statusCaptureWriter) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func (w *statusCaptureWriter) Flush() {
-	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
-		fl.Flush()
-	}
-}
-
-func (w *statusCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	hj, ok := w.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, errors.New("底层响应写入器不支持连接劫持")
-	}
-	return hj.Hijack()
-}
-
-func isValidHexPrefix(s string) bool {
-	if len(s) < 8 || len(s) > 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
-// sessionRevocationMiddleware 监听管理员注销、改密与踢出会话的成功响应，立即断开本机及集群各副本对应的在线抢卡 SSE 实时事件流。
-func (a *Application) sessionRevocationMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a == nil || a.Racer == nil {
-			next.ServeHTTP(w, r)
-			return
-		}
-		p := r.URL.Path
-		var kind string
-		var targetHashes []string
-		switch {
-		case r.Method == http.MethodPost && p == "/api/auth/logout":
-			kind = "logout"
-		case r.Method == http.MethodPost && p == "/api/auth/change-password":
-			kind = "revoke_others"
-		case r.Method == http.MethodPost && p == "/api/auth/sessions/revoke-others":
-			kind = "revoke_others"
-		case r.Method == http.MethodDelete && strings.HasPrefix(p, "/api/auth/sessions/"):
-			prefix := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(p, "/api/auth/sessions/")))
-			if !strings.Contains(prefix, "/") && isValidHexPrefix(prefix) {
-				kind = "revoke_prefix"
-				if a.Store != nil && a.Store.SQL != nil {
-					// 强制走主写库查询待踢会话，防止主从复制延迟导致刚签发的会话被漏查漏踢。
-					rows, err := a.Store.SQL.QueryContext(
-						r.Context(),
-						`SELECT token_hash FROM admin_sessions WHERE revoked = 0 AND token_hash LIKE ?`,
-						prefix+"%",
-					)
-					if err == nil {
-						for rows.Next() {
-							var h string
-							if rows.Scan(&h) == nil && strings.TrimSpace(h) != "" {
-								targetHashes = append(targetHashes, strings.TrimSpace(h))
-							}
-						}
-						_ = rows.Close()
-					}
-				}
-			}
-		default:
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		rawTok := auth.ExtractBearerToken(r.Header.Get("Authorization"))
-		sw := &statusCaptureWriter{ResponseWriter: w}
-		next.ServeHTTP(sw, r)
-		if sw.status < 200 || sw.status >= 300 {
-			return
-		}
-		switch kind {
-		case "logout":
-			if rawTok != "" {
-				a.disconnectSessionStreamsCluster(core.HashToken(rawTok))
-			}
-		case "revoke_others":
-			keepHash := ""
-			if rawTok != "" {
-				keepHash = core.HashToken(rawTok)
-			}
-			a.disconnectOtherSessionStreamsCluster(keepHash)
-		case "revoke_prefix":
-			for _, h := range targetHashes {
-				a.disconnectSessionStreamsCluster(h)
-			}
-		}
 	})
 }
 

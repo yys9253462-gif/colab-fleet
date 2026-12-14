@@ -136,6 +136,7 @@ func WithDefaultMode(mode core.RuntimeMode) Option {
 
 // Service 承载远程节点工作台与交互终端业务。
 type Service struct {
+	terminals   sync.Map // *terminalRegistration -> 会话哈希
 	store       *db.Store
 	executor    NodeExecutor
 	defaultMode core.RuntimeMode

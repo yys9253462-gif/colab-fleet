@@ -99,8 +99,9 @@ func validateCurrentPasswordInput(password string) error {
 
 // Service 承载管理员安全认证与会话生命周期业务。
 type Service struct {
-	store      *db.Store
-	sessionTTL time.Duration
+	onSessionRevoked func(hash string, others bool)
+	store            *db.Store
+	sessionTTL       time.Duration
 
 	limitMu      sync.Mutex
 	failures     map[string][]time.Time
@@ -422,6 +423,7 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	// 仅在改密事务成功提交后再清空失败计数；且不再重复执行 PG 全表删票据，防止误杀提交瞬间新签发的合法流票据。
 	s.ClearLoginFailuresCtx(ctx, source)
 	s.clearMemoryStreamTickets()
+	s.signalRevoked(keepHash, true)
 	maskedSource := MaskClientSource(source)
 	s.writeAuthAuditWithMeta(ctx, "auth.password_changed", maskedSource, "ok", "已修改管理员口令", map[string]any{
 		"source":           maskedSource,

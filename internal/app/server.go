@@ -66,28 +66,28 @@ type Application struct {
 	API       huma.API
 	updates   *panelUpdateChecker
 
-	startedAt           time.Time
-	shuttingDown        atomic.Bool
-	instanceID          string
-	controlCancel       context.CancelFunc
-	controlDone         chan struct{}
-	remoteCancel        context.CancelFunc
-	bridge              *colabRuntimeBridge
-	proxyAdapter        *proxyRegionAdapter
-	workerMu            sync.Mutex
-	workerWG            sync.WaitGroup
-	workerCancel        context.CancelFunc
-	trainingCoordCancel context.CancelFunc
-	trainingCoordWG     sync.WaitGroup
+	startedAt                 time.Time
+	shuttingDown              atomic.Bool
+	instanceID                string
+	controlCancel             context.CancelFunc
+	controlDone               chan struct{}
+	remoteCancel              context.CancelFunc
+	bridge                    *colabRuntimeBridge
+	proxyAdapter              *proxyRegionAdapter
+	workerMu                  sync.Mutex
+	workerWG                  sync.WaitGroup
+	workerCancel              context.CancelFunc
+	trainingCoordCancel       context.CancelFunc
+	trainingCoordWG           sync.WaitGroup
 	closeDrainTimeout         time.Duration
 	closeTunnelsTimeout       time.Duration
 	trainingCoordRetry        time.Duration
 	trainingCoordScanInterval time.Duration
 	trainingCoordTTL          time.Duration
-	tunnelInvMu         sync.Mutex
-	tunnelInvState      map[string]int
-	tunnelInvSem        chan struct{}
-	lastPubWarnUnix     atomic.Int64
+	tunnelInvMu               sync.Mutex
+	tunnelInvState            map[string]int
+	tunnelInvSem              chan struct{}
+	lastPubWarnUnix           atomic.Int64
 }
 
 // New 初始化数据库、加密保险箱、总线、原生隧道与全量十大业务域，并按进程角色挂载对应路由。
@@ -495,6 +495,13 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		startedAt:    time.Now(),
 		instanceID:   instanceID,
 	}
+	authSvc.SetSessionRevokedHook(func(hash string, others bool) {
+		if others {
+			a.disconnectOtherSessionStreamsCluster(hash)
+		} else {
+			a.disconnectSessionStreamsCluster(hash)
+		}
+	})
 	a.updates.setBaseContext(lifetime)
 	if settings.HasControl() {
 		poolSvc.SetRemoteNodeProbe(lifetime, bridge.observeRemoteNode)

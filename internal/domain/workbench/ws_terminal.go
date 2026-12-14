@@ -106,7 +106,17 @@ func MountWS(r chi.Router, svc *Service, authSvc *auth.Service) {
 		verifySession := func(ctx context.Context) (bool, error) {
 			return authSvc.VerifySessionHash(ctx, sessionHash)
 		}
-		serveTerminalLoop(req.Context(), conn, svc, node, verifySession)
+		sessionCtx, cancel := context.WithCancel(req.Context())
+		reg := &terminalRegistration{cancel: cancel}
+		svc.terminals.Store(reg, sessionHash)
+		defer svc.terminals.Delete(reg)
+		defer cancel()
+		// 关闭鉴权成功至登记之间的吊销窗口。
+		if ok, err := verifySession(sessionCtx); err != nil || !ok {
+			_ = conn.Close(websocket.StatusPolicyViolation, "请重新登录")
+			return
+		}
+		serveTerminalLoop(sessionCtx, conn, svc, node, verifySession)
 	}
 	r.Get("/api/workbench/ws/{node_id}", handler)
 	r.Get("/api/workbench/{node_id}/terminal", handler)
@@ -641,5 +651,17 @@ func writeWSError(w http.ResponseWriter, statusCode int, message string) {
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"detail": message,
+	})
+}
+
+type terminalRegistration struct{ cancel context.CancelFunc }
+
+// DisconnectSessionTerminals 断开指定会话，或除保留会话之外的所有终端。
+func (s *Service) DisconnectSessionTerminals(hash string, others bool) {
+	s.terminals.Range(func(k, v any) bool {
+		if (v.(string) == hash) != others {
+			k.(*terminalRegistration).cancel()
+		}
+		return true
 	})
 }

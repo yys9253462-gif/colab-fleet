@@ -175,6 +175,9 @@ func (a *Application) disconnectSessionStreamsCluster(sessionHash string) {
 	if a.Racer != nil {
 		a.Racer.DisconnectSessionStreams(clean)
 	}
+	if a.Workbench != nil {
+		a.Workbench.DisconnectSessionTerminals(clean, false)
+	}
 	a.publishClusterControl(controlDisconnectSessionStream, clean)
 }
 
@@ -186,6 +189,9 @@ func (a *Application) disconnectOtherSessionStreamsCluster(keepSessionHash strin
 	clean := strings.TrimSpace(keepSessionHash)
 	if a.Racer != nil {
 		a.Racer.DisconnectOtherSessionStreams(clean)
+	}
+	if a.Workbench != nil {
+		a.Workbench.DisconnectSessionTerminals(clean, true)
 	}
 	a.publishClusterControl(controlDisconnectOtherSessionStreams, clean)
 }
@@ -330,10 +336,16 @@ func (a *Application) handleClusterControl(msg bus.ClusterControlMessage) {
 	case controlInvalidateProxyNode:
 		a.invalidateLocalProxyDialers(msg.Target)
 	case controlDisconnectSessionStream:
+		if a.Workbench != nil && strings.TrimSpace(msg.Target) != "" {
+			a.Workbench.DisconnectSessionTerminals(strings.TrimSpace(msg.Target), false)
+		}
 		if a.Racer != nil && strings.TrimSpace(msg.Target) != "" {
 			a.Racer.DisconnectSessionStreams(strings.TrimSpace(msg.Target))
 		}
 	case controlDisconnectOtherSessionStreams:
+		if a.Workbench != nil {
+			a.Workbench.DisconnectSessionTerminals(strings.TrimSpace(msg.Target), true)
+		}
 		if a.Racer != nil {
 			a.Racer.DisconnectOtherSessionStreams(strings.TrimSpace(msg.Target))
 		}

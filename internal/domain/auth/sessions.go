@@ -184,6 +184,7 @@ func (s *Service) Logout(ctx context.Context, rawToken string) error {
 	}
 	if affected > 0 {
 		s.evictMemoryTicketsBySessionHash(tokenHash, false)
+		s.signalRevoked(tokenHash, false)
 		prefix := tokenHash
 		if len(prefix) > 12 {
 			prefix = prefix[:12]
@@ -283,6 +284,7 @@ func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int
 	}
 	for _, h := range revokedHashes {
 		s.evictMemoryTicketsBySessionHash(h, false)
+		s.signalRevoked(h, false)
 	}
 	return int64(len(revokedHashes)), nil
 }
@@ -394,6 +396,9 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, currentRawToken strin
 		return 0, err
 	}
 	s.evictMemoryTicketsBySessionHash(keepHash, true)
+	if affected > 0 {
+		s.signalRevoked(keepHash, true)
+	}
 	s.writeAuthAudit(ctx, "auth.sessions_revoked_others", "sessions", "ok", fmt.Sprintf("已一键吊销其余 %d 台设备登录会话", affected))
 	return affected, nil
 }
@@ -404,4 +409,12 @@ func (s *Service) VerifySessionHash(ctx context.Context, tokenHash string) (bool
 		return false, nil
 	}
 	return s.verifySessionHash(ctx, tokenHash)
+}
+
+// SetSessionRevokedHook 仅在服务装配期注册。事务提交后通知长连接，避免在鉴权前查库或凭 HTTP 状态猜测。
+func (s *Service) SetSessionRevokedHook(hook func(string, bool)) { s.onSessionRevoked = hook }
+func (s *Service) signalRevoked(hash string, others bool) {
+	if s.onSessionRevoked != nil {
+		s.onSessionRevoked(hash, others)
+	}
 }
