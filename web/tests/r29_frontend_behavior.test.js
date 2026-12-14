@@ -911,7 +911,7 @@ test("VER-E03：ProxyNodesTable 渲染移动端卡片与桌面端表格时，订
 // (c) E-03：抢卡脏地区清洗（含草稿与路由参数注入）+ 严禁静默改写 include_direct_region: true
 // ============================================================================
 
-test("E-03：RacerPage 监听草稿与路由注入自动清洗脏地区，关闭本机直连且无可用地区时绝不退化直连", async () => {
+async function withRacerPage(check) {
   const notifies = [];
   const ui = vue.reactive({
     privacyMask: false,
@@ -967,7 +967,7 @@ test("E-03：RacerPage 监听草稿与路由注入自动清洗脏地区，关闭
     const racer = scope.run(() =>
       loadSfcSetup(
         "features/racer/RacerPage.vue",
-        ["form", "validRegionCodes", "regionInputError", "canStartRace", "buildRequest"],
+        ["form", "validRegionCodes", "regionInputError", "canStartRace", "buildRequest", "tasksQuery", "retryBlockReasons"],
         {
           vue,
           "vue-router": { useRoute: () => route, useRouter: () => ({ replace: async () => {}, push: async () => {} }) },
@@ -994,6 +994,36 @@ test("E-03：RacerPage 监听草稿与路由注入自动清洗脏地区，关闭
     );
 
     await vue.nextTick();
+    await check({ racer, draftState, route, accountsData });
+  } finally {
+    scope.stop();
+  }
+}
+
+test("零余额 T4 允许合格原账号重试，普通任务仍拦截零余额账号", () =>
+  withRacerPage(({ racer, accountsData }) => {
+    const account = accountsData.value.items[0];
+    const task = { status: "failed", mode: "live", account_ids: [account.id] };
+    racer.tasksQuery.data.value.items = [
+      { ...task, id: "normal" },
+      { ...task, id: "zero", zero_cu_t4: true }
+    ];
+    const reasons = racer.retryBlockReasons;
+    assert.equal(reasons.value.normal, undefined);
+    assert.match(reasons.value.zero, /不符合零余额 T4/);
+    account.cu_balance = 0;
+    assert.match(reasons.value.normal, /余额已归零/);
+    assert.equal(reasons.value.zero, undefined, "已同步为零且空闲的原账号应可单次重试标准 T4");
+    account.active_gpu_count = 1;
+    assert.match(reasons.value.zero, /不符合零余额 T4/);
+    account.active_gpu_count = 0;
+    account.cu_balance_reported = false;
+    assert.match(reasons.value.zero, /不符合零余额 T4/);
+  })
+);
+
+test("E-03：RacerPage 监听草稿与路由注入自动清洗脏地区，关闭本机直连且无可用地区时绝不退化直连", () =>
+  withRacerPage(async ({ racer, draftState, route }) => {
     // 1. 历史草稿中的 JP（不存在）和 SG（enabled_nodes=0）必须自动洗掉，仅保留 US
     assert.deepEqual(Array.from(racer.form.regionCodes), ["US"]);
     assert.deepEqual(Array.from(racer.validRegionCodes.value), ["US"]);
@@ -1025,10 +1055,8 @@ test("E-03：RacerPage 监听草稿与路由注入自动清洗脏地区，关闭
     racer.form.regionCodes = ["DEAD_ZONE"];
     assert.deepEqual(Array.from(racer.validRegionCodes.value), []);
     assert.throws(() => racer.buildRequest(), /可用代理地区|本机直连/);
-  } finally {
-    scope.stop();
-  }
-});
+  })
+);
 
 // ============================================================================
 // (d) E-04 & E-05：挂部署异常卡告警横幅不被吞没 + 72 小时已确认停机卡不标红警

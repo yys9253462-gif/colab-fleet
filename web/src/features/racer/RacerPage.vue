@@ -524,7 +524,7 @@ const retryBlockReasons = computed(() => {
           reasons[task.id] = `${occupiedAliases.join("、")} 已有显卡，请重新选择参与账号。`;
         } else if (inactiveAliases.length > 0) {
           reasons[task.id] = `${inactiveAliases.join("、")} 当前处于冷却、暂停或冻结状态，暂无法重试。`;
-        } else if (zeroBalanceAliases.length > 0) {
+        } else if (!task.zero_cu_t4 && zeroBalanceAliases.length > 0) {
           reasons[task.id] = `${zeroBalanceAliases.join("、")} 当前余额已归零，请充值、换号或使用零余额 T4 通道。`;
         } else if (hasPublic && (matched.length > 1 || multiRegionTask)) {
           reasons[task.id] = "包含云端公开接口直连账号的任务仅支持单账号直连，无法按原多账号或多区域参数重试。";

@@ -304,7 +304,8 @@ class RacerBrowserTest(unittest.TestCase):
                     start = page.get_by_role("button", name="启动并发抢卡")
                     with self.subTest(width=width, case="全部出口取消后不能偷偷直连"):
                         expect(start).to_be_disabled(timeout=900)
-                        expect(page.get_by_text(re.compile("请选择至少一个地区，或允许本机直连"))).to_be_visible(timeout=900)
+                        alert = page.get_by_role("alert").get_by_text("请选择至少一个可用代理地区，或允许本机直连。", exact=True)
+                        expect(alert).to_be_visible(timeout=900)
                     direct.check()
                     expect(start).to_be_enabled()
                     direct.uncheck()
