@@ -270,6 +270,14 @@ func migrateTable(
 	dryRun bool,
 ) (TableReport, int, int, error) {
 	tr := TableReport{Table: table, SourcePresent: true}
+	selectSQL := fmt.Sprintf("SELECT %s FROM %s", strings.Join(cols, ", "), table)
+	if table == "pool_nodes" && !dryRun && slices.Contains(cols, "status") {
+		var err error
+		selectSQL, cols, err = legacyPoolNodeSelect(ctx, srcDB, cols)
+		if err != nil {
+			return tr, 0, 0, err
+		}
+	}
 	colIndex := make(map[string]int, len(cols))
 	for i, c := range cols {
 		colIndex[c] = i
@@ -284,7 +292,7 @@ func migrateTable(
 	}
 
 	colList := strings.Join(cols, ", ")
-	rows, err := srcDB.QueryContext(ctx, fmt.Sprintf("SELECT %s FROM %s", colList, table))
+	rows, err := srcDB.QueryContext(ctx, selectSQL)
 	if err != nil {
 		return tr, 0, 0, err
 	}
