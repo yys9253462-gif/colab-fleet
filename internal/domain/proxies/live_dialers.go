@@ -117,7 +117,7 @@ func (s *Service) trackCurrentDialer(ctx context.Context, rd *RegionDialer, snap
 	s.trackDialer(rd)
 	var valid bool
 	err := s.store.SQL.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM proxy_nodes n LEFT JOIN proxy_subscriptions s ON s.id=n.subscription_id
-		WHERE n.id=? AND n.enabled=1 AND COALESCE(s.enabled,1)=1 AND n.config_encrypted=?)`, rd.NodeID, snapshot).Scan(&valid)
+		WHERE n.id=? AND n.enabled=1 AND COALESCE(s.enabled,1)=1 AND n.config_encrypted=? AND (?='' OR UPPER(n.region_code)=?))`, rd.NodeID, snapshot, rd.RegionCode, strings.ToUpper(rd.RegionCode)).Scan(&valid)
 	if err != nil || !valid {
 		_ = rd.Close()
 		if err != nil {

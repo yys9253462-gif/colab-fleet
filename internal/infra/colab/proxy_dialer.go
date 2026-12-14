@@ -44,20 +44,20 @@ var (
 	outboundProxyBlockedHosts = map[string]struct{}{
 		"metadata":                 {},
 		"metadata.google.internal": {},
-		"metadata.goog":            {},
-		"instance-data":            {},
-		"metadata.azure.internal":  {},
-		"metadata.tencentyun.com":  {},
-		"fd00:ec2::254":            {},
-		"169.254.169.254":          {},
-		"169.254.170.2":            {},
-		"100.100.100.200":          {},
+		"metadata.goog":            {}, "metadata.aliyuncs.com": {}, "metadata.aliyun.com": {}, "192.0.0.192": {}, "metadata.nic.internal": {}, "metadata.packet.net": {}, "instance-data.ec2.internal": {},
+		"instance-data":           {},
+		"metadata.azure.internal": {},
+		"metadata.tencentyun.com": {},
+		"fd00:ec2::254":           {},
+		"169.254.169.254":         {},
+		"169.254.170.2":           {},
+		"100.100.100.200":         {},
 	}
 
 	outboundProxyBlockedPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("100.100.100.200/32"),
+		netip.MustParsePrefix("100.100.100.200/32"), netip.MustParsePrefix("192.0.0.192/32"),
 		netip.MustParsePrefix("224.0.0.0/4"),
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("255.255.255.255/32"),
@@ -364,6 +364,8 @@ func newPinnedUpstreamProxyDialer(parsedProxy *url.URL) (DialContextFunc, error)
 		if err != nil {
 			return nil, err
 		}
+		stop := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+		defer stop()
 		if dl, ok := ctx.Deadline(); ok {
 			_ = rawConn.SetDeadline(dl)
 		} else {
@@ -412,6 +414,10 @@ func newPinnedUpstreamProxyDialer(parsedProxy *url.URL) (DialContextFunc, error)
 				_ = conn.Close()
 				return nil, fmt.Errorf("上游代理拒绝建立隧道（HTTP %d）", resp.StatusCode)
 			}
+			if !stop() || ctx.Err() != nil {
+				_ = rawConn.Close()
+				return nil, ctx.Err()
+			}
 			_ = conn.SetDeadline(time.Time{})
 			if br.Buffered() > 0 {
 				return &bufferedProxyConn{Conn: conn, r: br}, nil
@@ -422,6 +428,10 @@ func newPinnedUpstreamProxyDialer(parsedProxy *url.URL) (DialContextFunc, error)
 			if err := performSOCKS5Handshake(rawConn, targetAddr, hasAuth, username, password); err != nil {
 				_ = rawConn.Close()
 				return nil, err
+			}
+			if !stop() || ctx.Err() != nil {
+				_ = rawConn.Close()
+				return nil, ctx.Err()
 			}
 			_ = rawConn.SetDeadline(time.Time{})
 			return rawConn, nil

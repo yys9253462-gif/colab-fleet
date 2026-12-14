@@ -332,6 +332,8 @@ func testPublicCLIProxyCommand(t *testing.T, bin string) {
 		t.Fatal("cache key did not isolate the runtime and transport")
 	}
 	manager.CloseAll()
+	// 后续错误路径用独立管理器验证，CloseAll 后旧管理器不再接受新连接。
+	manager = NewTunnelManager()
 	opts.ProxyToken = "synthetic-rejected"
 	if _, err := manager.ExecCommand(context.Background(), opts, "echo ok"); !errors.Is(err, ErrTunnelAuth) {
 		t.Fatalf("expected refreshable WebSocket auth rejection: %v", err)

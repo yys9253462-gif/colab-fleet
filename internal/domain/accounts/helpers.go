@@ -169,7 +169,7 @@ var (
 	blockedProxyIPPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
 		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("100.100.100.200/32"),
+		netip.MustParsePrefix("100.100.100.200/32"), netip.MustParsePrefix("192.0.0.192/32"),
 		netip.MustParsePrefix("224.0.0.0/4"),
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("255.255.255.255/32"),
@@ -325,7 +325,7 @@ func isCloudMetadataProxyHost(host string) bool {
 	switch host {
 	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
 		"instance-data.ec2.internal", "metadata.azure.internal", "metadata.tencentyun.com",
-		"metadata.nic.internal", "metadata.packet.net",
+		"metadata.nic.internal", "metadata.packet.net", "metadata.aliyuncs.com", "metadata.aliyun.com", "192.0.0.192",
 		"169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254":
 		return true
 	}

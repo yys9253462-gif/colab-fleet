@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -134,7 +135,19 @@ func (p *CLIProfile) Sessions(ctx context.Context) ([]CLIListedSession, error) {
 }
 
 func (p *CLIProfile) sessions(ctx context.Context) ([]CLIListedSession, error) {
-	output, err := p.run(ctx, "sessions")
+	return p.sessionsVia(ctx, nil)
+}
+func (p *CLIProfile) sessionsVia(ctx context.Context, dial DialContextFunc) ([]CLIListedSession, error) {
+	var env []string
+	if dial != nil {
+		bridge, err := startCLIProxyBridge(dial)
+		if err != nil {
+			return nil, fmt.Errorf("%w：清单出口不可用", ErrCLIProxyFailed)
+		}
+		defer bridge.Close()
+		env = buildCLIProxyOverrideEnv(bridge.ProxyURL())
+	}
+	output, err := p.runWithEnv(ctx, env, "sessions")
 	if errors.Is(err, errCLIReply) {
 		return nil, errCLISessionReply
 	}

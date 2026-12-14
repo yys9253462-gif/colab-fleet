@@ -18,8 +18,9 @@ type CLIProfile struct {
 	bin, home, webADC string
 	directOnly        bool
 	// proxyMu 保护 defaultProxy：同一 profile 会被 60 秒缓存共享给并发的多区域探测、扫描与释放调用。
-	proxyMu      sync.RWMutex
-	defaultProxy string
+	proxyMu         sync.RWMutex
+	defaultProxy    string
+	defaultProxyErr error
 }
 
 func (p *CLIProfile) currentDefaultProxy() string {
@@ -32,20 +33,27 @@ func (p *CLIProfile) UsesWebADC() bool { return p.webADC != "" }
 
 // SetDefaultProxy 配置原生命令行默认出口代理（当未传入单次多区域代理桥时生效）。
 // 复用 sanitizeCLIProxyURL 严格校验协议、主机名非空与云元数据黑名单；空串清空配置，非法值忽略以保持既有合法配置。
-func (p *CLIProfile) SetDefaultProxy(proxyURL string) {
+func (p *CLIProfile) SetDefaultProxy(proxyURL string) error {
 	if p == nil {
-		return
+		return errors.New("未初始化命令行环境")
 	}
-	clean := strings.TrimSpace(proxyURL)
+	validated, err := ValidateCLIProxy(proxyURL)
 	p.proxyMu.Lock()
 	defer p.proxyMu.Unlock()
-	if clean == "" {
-		p.defaultProxy = ""
-		return
-	}
-	if validated, ok := sanitizeCLIProxyURL(clean); ok {
+	p.defaultProxyErr = err
+	if err == nil {
 		p.defaultProxy = validated
 	}
+	return err
+}
+
+// ValidateCLIProxy 在读取默认出口和构造命令时统一检查配置。
+func ValidateCLIProxy(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	_, clean, _, err := parseAndValidateOutboundProxyURL(raw)
+	return clean, err
 }
 
 var (

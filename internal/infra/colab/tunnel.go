@@ -195,6 +195,7 @@ type nodeLockSlot struct {
 type SSHHostVerifier func(context.Context, string, string) error
 
 type TunnelManager struct {
+	closed     bool
 	VerifyHost SSHHostVerifier
 	// PreferredHostKeyAlgorithm 可选：按规范化 host:port 查询历史已钉扎的公钥算法，握手时优先置顶该算法避免多密钥漂移。
 	PreferredHostKeyAlgorithm func(ctx context.Context, target string) string
@@ -472,6 +473,7 @@ func (m *TunnelManager) CloseAll() int {
 		}
 	})
 	m.mu.Lock()
+	m.closed = true
 	all := make([]*nodeTunnel, 0, len(m.tunnels))
 	for id, tun := range m.tunnels {
 		all = append(all, tun)
@@ -493,6 +495,10 @@ func (m *TunnelManager) CloseAll() int {
 func (m *TunnelManager) getOrOpenLocked(ctx context.Context, opts TunnelConnectOptions, forceRebuild bool) (*nodeTunnel, error) {
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	existing := m.tunnels[opts.NodeID]
 	m.mu.Unlock()
 
@@ -513,6 +519,11 @@ func (m *TunnelManager) getOrOpenLocked(ctx context.Context, opts TunnelConnectO
 		return nil, err
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		tun.close()
+		return nil, net.ErrClosed
+	}
 	m.tunnels[opts.NodeID] = tun
 	m.mu.Unlock()
 	return tun, nil

@@ -30,14 +30,14 @@ var (
 		"ip6-loopback":             {},
 		"metadata":                 {},
 		"metadata.google.internal": {},
-		"metadata.goog":            {},
-		"instance-data":            {},
-		"metadata.azure.internal":  {},
-		"metadata.tencentyun.com":  {},
-		"fd00:ec2::254":            {},
-		"169.254.169.254":          {},
-		"169.254.170.2":            {},
-		"100.100.100.200":          {},
+		"metadata.goog":            {}, "metadata.aliyuncs.com": {}, "metadata.aliyun.com": {}, "192.0.0.192": {}, "metadata.nic.internal": {}, "metadata.packet.net": {}, "instance-data.ec2.internal": {},
+		"instance-data":           {},
+		"metadata.azure.internal": {},
+		"metadata.tencentyun.com": {},
+		"fd00:ec2::254":           {},
+		"169.254.169.254":         {},
+		"169.254.170.2":           {},
+		"100.100.100.200":         {},
 	}
 
 	blockedHostSuffixes = []string{

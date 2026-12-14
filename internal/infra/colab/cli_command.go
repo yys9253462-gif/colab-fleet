@@ -136,17 +136,28 @@ func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, e
 	if p.directOnly {
 		cmd.Env = append(cmd.Env, "NO_PROXY=*", "no_proxy=*")
 	} else if !hasExplicitProxy {
-		if dp := p.currentDefaultProxy(); dp != "" {
-			cmd.Env = append(cmd.Env,
-				"HTTP_PROXY="+dp,
-				"HTTPS_PROXY="+dp,
-				"ALL_PROXY="+dp,
-				"http_proxy="+dp,
-				"https_proxy="+dp,
-				"all_proxy="+dp,
-				"NO_PROXY=localhost,127.0.0.1,::1",
-				"no_proxy=localhost,127.0.0.1,::1",
-			)
+		p.proxyMu.RLock()
+		dp, configErr := p.defaultProxy, p.defaultProxyErr
+		p.proxyMu.RUnlock()
+		if configErr != nil {
+			cmd.Err = configErr
+			return cmd
+		}
+		if dp != "" {
+			resolved, bridge, err := prepareCLIOutboundProxy(ctx, dp)
+			if err != nil {
+				cmd.Err = err
+				return cmd
+			}
+			if bridge != nil {
+				if ctx.Done() == nil {
+					_ = bridge.Close()
+					cmd.Err = errors.New("代理桥需要可取消的命令上下文")
+					return cmd
+				}
+				context.AfterFunc(ctx, func() { _ = bridge.Close() })
+			}
+			cmd.Env = append(cmd.Env, buildCLIProxyOverrideEnv(resolved)...)
 		} else {
 			for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"} {
 				if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) != "" {
@@ -171,7 +182,9 @@ func (p *CLIProfile) InteractiveWhoAmI(ctx context.Context, stdin io.Reader, std
 		return err
 	}
 	defer unlock()
-	cmd := p.command(ctx, "whoami")
+	child, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := p.command(child, "whoami")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	return cmd.Run()
 }
@@ -231,29 +244,10 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 	check, cancel := context.WithTimeout(ctx, outerTimeout)
 	defer cancel()
 
-	// 若未显式传入单次代理且账号默认代理为外部域名，则经宿主解析核验并由本地回环代理桥锁址转发，防子进程二次解析绕过。
-	hasExplicitProxy := false
-	for _, kv := range extraEnv {
-		if strings.HasPrefix(strings.ToUpper(kv), "HTTPS_PROXY=") || strings.HasPrefix(strings.ToUpper(kv), "HTTP_PROXY=") {
-			hasExplicitProxy = true
-			break
-		}
+	cmd := p.commandWithEnv(check, extraEnv, args...)
+	if cmd.Err != nil {
+		return "", cmd.Err
 	}
-	effectiveExtraEnv := extraEnv
-	if !p.directOnly && !hasExplicitProxy {
-		if dp := p.currentDefaultProxy(); dp != "" {
-			resolvedProxy, bridge, pErr := prepareCLIOutboundProxy(check, dp)
-			if pErr != nil {
-				return "", pErr
-			}
-			if bridge != nil {
-				defer func() { _ = bridge.Close() }()
-				effectiveExtraEnv = append(append([]string(nil), extraEnv...), buildCLIProxyOverrideEnv(resolvedProxy)...)
-			}
-		}
-	}
-
-	cmd := p.commandWithEnv(check, effectiveExtraEnv, args...)
 	var out, diag cliOutput
 	cmd.Stdout, cmd.Stderr = &out, &diag
 	err := cmd.Run()

@@ -174,7 +174,10 @@ func (s *Service) ListRegionCandidates(ctx context.Context, regionCodes []string
 // DialNodeByID 按指定代理节点编号按需懒创建单个内嵌 sing-box 拨号器，调用方务必在任务结束时调用 Close() 回收。
 func (s *Service) DialNodeByID(ctx context.Context, nodeID string) (*RegionDialer, error) {
 	cleanID := strings.TrimSpace(nodeID)
-	if cleanID == "" || strings.EqualFold(cleanID, "direct") {
+	if cleanID == "" {
+		return nil, ErrNoAvailableNode
+	}
+	if strings.EqualFold(cleanID, "direct") {
 		directDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 		zero := 0
 		return &RegionDialer{

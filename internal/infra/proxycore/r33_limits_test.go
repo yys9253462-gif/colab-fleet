@@ -24,3 +24,11 @@ func TestR33FlowLimits(t *testing.T) {
 		t.Errorf("增量组装分配过多 %.0f", allocations)
 	}
 }
+
+func TestR33SubscriptionHostPolicy(t *testing.T) {
+	for _, name := range []string{"metadata.aliyuncs.com", "192.0.0.192"} {
+		if ValidateServerSafe(name) == nil {
+			t.Errorf("订阅未拦截保留地址 %s", name)
+		}
+	}
+}

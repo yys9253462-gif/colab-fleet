@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -85,16 +84,11 @@ func resolveCLILoginDefaultProxy(ctx context.Context, store *db.Store, settings 
 	if clean == "" {
 		return "", nil
 	}
-	parsed, err := url.Parse(clean)
-	if err != nil || parsed.Hostname() == "" {
-		return "", errors.New("系统默认出口代理地址格式非法，已拒绝直连谷歌")
+	validated, err := colab.ValidateCLIProxy(clean)
+	if err != nil {
+		return "", errors.New("系统默认出口代理不合法，已拒绝直连谷歌")
 	}
-	switch strings.ToLower(parsed.Scheme) {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return "", fmt.Errorf("系统默认出口代理协议不受支持（%s），已拒绝直连谷歌", parsed.Scheme)
-	}
-	return clean, nil
+	return validated, nil
 }
 
 func runCLILogin(args []string) (result error) {

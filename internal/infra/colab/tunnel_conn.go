@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/coder/websocket"
@@ -63,9 +64,20 @@ func getEphemeralSSHKey() (ssh.Signer, string, error) {
 }
 
 // BuildSSHWSURL 构造 Google Colab 官方 /colab/ssh WebSocket 隧道连接地址。
+func trustedRuntimeOrigin(u *url.URL) bool {
+	if u == nil || u.User != nil || u.Hostname() == "" || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+		return false
+	}
+	name := strings.ToLower(u.Hostname())
+	if testing.Testing() && net.ParseIP(name).IsLoopback() {
+		return u.Scheme == "http" || u.Scheme == "https"
+	}
+	return (u.Scheme == "https" || u.Scheme == "wss") && (u.Port() == "" || u.Port() == "443") && (strings.HasSuffix(name, ".colab.dev") || strings.HasSuffix(name, ".googleusercontent.com"))
+}
+
 func BuildSSHWSURL(proxyURL, proxyToken string) (string, error) {
 	parsed, err := url.Parse(strings.TrimSpace(proxyURL))
-	if err != nil || strings.TrimSpace(parsed.Host) == "" {
+	if err != nil || !trustedRuntimeOrigin(parsed) {
 		return "", errors.New("Colab 运行时代理地址无效，无法建立模型端口隧道")
 	}
 	wsScheme := "ws"

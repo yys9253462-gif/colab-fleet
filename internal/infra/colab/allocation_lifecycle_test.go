@@ -24,7 +24,7 @@ func awaitSignal(t *testing.T, f func() bool) {
 
 func TestA100ReceiptWaitsForPeerUnlockBeforeTelemetry(t *testing.T) {
 	p := fixtureCLIProfile(t)
-	_, leave, err := p.joinAllocations(t.Context(), "other")
+	_, leave, err := p.joinAllocations(t.Context(), "other", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestCLICancelledLeaderDoesNotAbortOtherPreflight(t *testing.T) {
 	request := func(ctx context.Context, name string) <-chan error {
 		ch := make(chan error, 1)
 		go func() {
-			_, done, err := p.joinAllocations(ctx, name)
+			_, done, err := p.joinAllocations(ctx, name, nil)
 			if done != nil {
 				done()
 			}

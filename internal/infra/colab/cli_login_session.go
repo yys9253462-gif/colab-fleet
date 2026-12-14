@@ -238,6 +238,7 @@ func (p *CLIProfile) StartWebLogin(ctx context.Context, sessionTTL time.Duration
 	}
 	go func() {
 		// 让 os/exec 在主进程退出后排空输出。助手继承写端时，已有 WaitDelay 会结束排空。
+		defer cancel()
 		err := cmd.Wait()
 		if errors.Is(err, exec.ErrWaitDelay) && sessionCtx.Err() == nil {
 			// 此错误表示主进程正常退出；成功身份仍须由下游从已缓存的完整回执解析。

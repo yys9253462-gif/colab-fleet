@@ -118,7 +118,7 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 	unlock, lockErr := p.lock(reconcile)
 	if lockErr == nil {
 		defer unlock()
-		after, listErr := p.sessions(reconcile)
+		after, listErr := p.sessionsVia(reconcile, dialFn)
 		if listErr == nil {
 			unattributed := false
 			for _, s := range after {

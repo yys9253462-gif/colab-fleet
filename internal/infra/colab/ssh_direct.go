@@ -39,8 +39,8 @@ type SSHDirectOptions struct {
 }
 
 type (
-	sshHostKeyTypeCtxKey     struct{}
-	sshLegacyTargetCtxKey    struct{}
+	sshHostKeyTypeCtxKey  struct{}
+	sshLegacyTargetCtxKey struct{}
 )
 
 const (
@@ -338,6 +338,10 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 		strings.TrimSpace(opts.User), strings.TrimSpace(opts.Host), port, authKind, credDigest[:8])
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	existing := m.tunnels[opts.NodeID]
 	m.mu.Unlock()
 
@@ -360,6 +364,11 @@ func (m *TunnelManager) getOrOpenSSHLocked(ctx context.Context, opts SSHDirectOp
 		return nil, err
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		tun.close()
+		return nil, net.ErrClosed
+	}
 	m.tunnels[opts.NodeID] = tun
 	m.mu.Unlock()
 	return tun, nil
@@ -540,14 +549,14 @@ var (
 		"ip6-loopback":             {},
 		"metadata":                 {},
 		"metadata.google.internal": {},
-		"metadata.goog":            {},
-		"instance-data":            {},
-		"metadata.azure.internal":  {},
-		"metadata.tencentyun.com":  {},
-		"fd00:ec2::254":            {},
-		"169.254.169.254":          {},
-		"169.254.170.2":            {},
-		"100.100.100.200":          {},
+		"metadata.goog":            {}, "metadata.aliyuncs.com": {}, "metadata.aliyun.com": {}, "192.0.0.192": {}, "metadata.nic.internal": {}, "metadata.packet.net": {}, "instance-data.ec2.internal": {},
+		"instance-data":           {},
+		"metadata.azure.internal": {},
+		"metadata.tencentyun.com": {},
+		"fd00:ec2::254":           {},
+		"169.254.169.254":         {},
+		"169.254.170.2":           {},
+		"100.100.100.200":         {},
 	}
 	sshBlockedIPPrefixes = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
@@ -555,7 +564,7 @@ var (
 		netip.MustParsePrefix("224.0.0.0/4"),
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("255.255.255.255/32"),
-		netip.MustParsePrefix("100.100.100.200/32"),
+		netip.MustParsePrefix("100.100.100.200/32"), netip.MustParsePrefix("192.0.0.192/32"),
 		netip.MustParsePrefix("::/96"), netip.MustParsePrefix("2001::/32"), netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("64:ff9b:1::/48"), netip.MustParsePrefix("2002::/16"),
 		netip.MustParsePrefix("fe80::/10"),
 		netip.MustParsePrefix("ff00::/8"),

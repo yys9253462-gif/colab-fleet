@@ -156,7 +156,15 @@ func TestPhase2ResolveEndpointNeverSwallowsLoadTunnelErrors(t *testing.T) {
 	if err == nil || got != "" {
 		t.Fatalf("节点缺失隧道参数时必须显式返回错误而非静默吞错: got=%q err=%v", got, err)
 	}
-	// 正向验证：非 colab/ssh 的测试静态外链在节点未入库时仍可安全回退。
+	if addr, err := bridge.ResolveEndpointForDeployment(ctx, "missing", "node-not-exist", "https://service.invalid/v1", "openai-chat"); err == nil || addr != "" {
+		t.Error("缺少节点时返回了直连地址")
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := bridge.ResolveEndpointForDeployment(cancelled, "", "missing", "http://127.0.0.1:18080", "openai-chat"); err == nil {
+		t.Error("查库失败不应降级直连")
+	}
+	// 仅允许没有部署编号的回环测试。
 	gotStatic, errStatic := bridge.ResolveEndpointForDeployment(ctx, "", "node-not-exist", "http://127.0.0.1:18080/", "openai-chat")
 	if errStatic != nil || gotStatic != "http://127.0.0.1:18080" {
 		t.Fatalf("静态外部直连回退失败: got=%q err=%v", gotStatic, errStatic)

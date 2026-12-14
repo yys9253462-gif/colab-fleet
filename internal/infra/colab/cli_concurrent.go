@@ -36,7 +36,7 @@ var cliAllocations = struct {
 	byHome map[string]*cliAllocationGroup
 }{byHome: make(map[string]*cliAllocationGroup)}
 
-func (p *CLIProfile) joinAllocations(ctx context.Context, name string) (*cliAllocationGroup, func(), error) {
+func (p *CLIProfile) joinAllocations(ctx context.Context, name string, dial DialContextFunc) (*cliAllocationGroup, func(), error) {
 	cliAllocations.Lock()
 	g := cliAllocations.byHome[p.home]
 	first := g == nil
@@ -77,7 +77,7 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string) (*cliAllo
 		defer cancel()
 		g.unlock, g.err = p.lock(preflight)
 		if g.err == nil {
-			g.err = g.snapshot(preflight, p)
+			g.err = g.snapshot(preflight, p, dial)
 		}
 		close(g.ready)
 	} else {
@@ -103,7 +103,7 @@ func (p *CLIProfile) joinAllocations(ctx context.Context, name string) (*cliAllo
 	return g, leave, nil
 }
 
-func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile) error {
+func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial DialContextFunc) error {
 	g.priorNames, g.priorEndpoints = map[string]bool{}, map[string]bool{}
 	local, err := p.localSessionIndex()
 	if err != nil {
@@ -112,7 +112,7 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile) error 
 	for name, s := range local {
 		g.priorNames[name], g.priorEndpoints[s.Endpoint] = true, true
 	}
-	rows, err := p.sessions(ctx)
+	rows, err := p.sessionsVia(ctx, dial)
 	if err != nil {
 		return err
 	}
@@ -144,7 +144,7 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	if !cliName.MatchString(name) || !slices.Contains([]string{"T4", "L4", "G4", "A100", "H100"}, accelerator) {
 		return nil, errors.New("Colab CLI 会话名或 GPU 型号无效")
 	}
-	g, leave, err := p.joinAllocations(ctx, name)
+	g, leave, err := p.joinAllocations(ctx, name, dialFn)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +219,7 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	cliAllocations.Unlock()
 	leave()
 	<-g.drained
-	g.once.Do(func() { g.reconcile(ctx, p) })
+	g.once.Do(func() { g.reconcile(ctx, p, dialFn) })
 	if s, ok := g.recovered[name]; ok {
 		return g.accept(name, s, cause)
 	}
@@ -231,7 +231,7 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 
 // 所有 new 均已退出，沿用本批的账号锁核对一次。不得在放锁后重新取锁，
 // 否则先完成的线路可能先执行 stop 或 sessions，剪掉暂未出现在云端的同批别名。
-func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
+func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile, dial DialContextFunc) {
 	defer close(g.released)
 	defer g.unlock()
 	g.recovered, g.checkErr = p.localSessionIndex()
@@ -244,7 +244,7 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 		}
 		check, done := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer done()
-		rows, err := p.sessions(check)
+		rows, err := p.sessionsVia(check, dial)
 		g.checkErr = err
 		if err != nil {
 			return

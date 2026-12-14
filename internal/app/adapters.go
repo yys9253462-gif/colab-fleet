@@ -194,7 +194,7 @@ func isAppCloudMetadataProxyHost(host string) bool {
 	switch host {
 	case "metadata", "metadata.google.internal", "metadata.goog", "instance-data",
 		"instance-data.ec2.internal", "metadata.azure.internal", "metadata.tencentyun.com",
-		"metadata.nic.internal", "metadata.packet.net",
+		"metadata.nic.internal", "metadata.packet.net", "metadata.aliyuncs.com", "metadata.aliyun.com",
 		"169.254.169.254", "169.254.170.2", "100.100.100.200", "192.0.0.192", "fd00:ec2::254":
 		return true
 	}

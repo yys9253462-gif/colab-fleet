@@ -130,7 +130,7 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 			return nil, err
 		}
 		target, err := url.Parse(opts.ProxyURL)
-		if err != nil || target.Scheme != "https" || target.Hostname() == "" || target.User != nil ||
+		if err != nil || target.Scheme != "https" || !trustedRuntimeOrigin(target) ||
 			!publicResourceSegment.MatchString(opts.RuntimeID) || strings.TrimSpace(opts.ProxyToken) == "" {
 			return nil, errors.New("所选 Colab REST 运行时的连接信息无效")
 		}

@@ -88,6 +88,11 @@ func runProfileCLIFixture(args []string) int {
 		}
 		fmt.Printf("Current balance: 15.2 compute units\nUsage rate: 1.96/hr\nActive assignments: %d\n", n)
 	case "sessions":
+		if _, err := os.Stat(filepath.Join(dir, "fixture-check-route")); err == nil {
+			if !strings.Contains(os.Getenv("HTTPS_PROXY"), "127.0.0.1:") {
+				return 3
+			}
+		}
 		if sessions == "" {
 			fmt.Println("[colab] No active sessions found on server.")
 		} else {

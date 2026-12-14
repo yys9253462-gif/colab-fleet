@@ -187,6 +187,20 @@ func TestR29CLILoginLookPathAndDefaultProxyFailClosed(t *testing.T) {
 		t.Fatalf("解密系统默认代理失败: got=%q want=%q err=%v", gotProxy, wantProxy, err)
 	}
 
+	badProxy, err := vault.Encrypt("http://example.invalid:99999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRaw, _ := json.Marshal(badProxy)
+	if _, err = store.SQL.ExecContext(ctx, "UPDATE system_settings SET value_json=? WHERE key='default_proxy_encrypted'", string(badRaw)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = resolveCLILoginDefaultProxy(ctx, store, settings); err == nil {
+		t.Error("命令行接受了非法端口")
+	}
+	if _, err = store.SQL.ExecContext(ctx, "UPDATE system_settings SET value_json=? WHERE key='default_proxy_encrypted'", string(rawJSON)); err != nil {
+		t.Fatal(err)
+	}
 	// 4. 密文损坏或主密钥不匹配时必须显式报错阻断直连，严禁静默降级直连谷歌！
 	badSettings := settings
 	badSettings.MasterKeyEnv = "FAKE-WRONG-MASTER-KEY-TEST-ONLY"

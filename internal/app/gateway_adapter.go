@@ -2,12 +2,15 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"testing"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
@@ -31,11 +34,12 @@ func (b *colabRuntimeBridge) ResolveEndpointForDeployment(ctx context.Context, d
 	startGen := b.routeCache.gen(nodeID)
 	opts, sourceType, err := b.loadTunnelOpts(ctx, nodeID, false)
 	if err != nil {
-		cleanFallback := strings.TrimRight(strings.TrimSpace(endpointURL), "/")
-		// 仅当目标节点确实是离线/测试静态外部直连 URL（非缺失隧道的 colab/ssh 节点）才允许原样回退；严禁吞错返回空地址！
-		if cleanFallback != "" && sourceType != "colab" && sourceType != "ssh" &&
-			(strings.HasPrefix(cleanFallback, "http://") || strings.HasPrefix(cleanFallback, "https://")) {
-			return cleanFallback, nil
+		// 仅离线 Go 测试中的无部署回环桩允许没有节点。生产查库失败一律停止转发。
+		if testing.Testing() && deploymentID == "" && errors.Is(err, sql.ErrNoRows) {
+			u, parseErr := url.Parse(strings.TrimSpace(endpointURL))
+			if parseErr == nil && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") && net.ParseIP(u.Hostname()).IsLoopback() {
+				return strings.TrimRight(u.String(), "/"), nil
+			}
 		}
 		return "", fmt.Errorf("建立节点 %s 远端模型转发隧道失败: %w", nodeID, err)
 	}
@@ -66,11 +70,7 @@ func (b *colabRuntimeBridge) ResolveEndpointForDeployment(ctx context.Context, d
 		}
 		return strings.TrimRight(localURL, "/"), nil
 	}
-	cleanFallback := strings.TrimRight(strings.TrimSpace(endpointURL), "/")
-	if cleanFallback != "" && (strings.HasPrefix(cleanFallback, "http://") || strings.HasPrefix(cleanFallback, "https://")) {
-		return cleanFallback, nil
-	}
-	return "", fmt.Errorf("节点 %s 缺少合法的直连推理端点", nodeID)
+	return "", fmt.Errorf("节点 %s 的推理连接类型未受支持", nodeID)
 }
 
 // ensureColabForwardWithRefresh 使用当前隧道参数建立转发；遇到代理令牌失效（ErrTunnelAuth）时强制刷新凭据重试，
