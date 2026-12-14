@@ -7,7 +7,23 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
+from playwright.sync_api import expect
+
 from browser_simulation import login, simulation
+
+
+def reopen_during_save(page, origin):
+    """保存时弹窗锁定。通过同页深链离开告警分组再返回，保留原页面尚未送达的 PATCH。"""
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_role("button", name="取消", exact=True)).to_be_disabled()
+    expect(dialog.get_by_role("button", name="关闭弹窗", exact=True)).to_be_disabled()
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_visible()
+    page.goto(origin + "/#/settings")
+    dialog.wait_for(state="hidden")
+    page.get_by_role("tab", name="告警通知", exact=True).click()
+    page.get_by_role("button", name="新增告警通道", exact=True).click()
+    expect(dialog.get_by_label("通道名称", exact=True)).to_have_value("")
 
 
 def store_items(data):
@@ -126,9 +142,7 @@ class AlertChannelDraftTest(unittest.TestCase):
             if same_editor:
                 name.fill("乙继续编辑")
             else:
-                dialog.get_by_role("button", name="取消", exact=True).click()
-                dialog.wait_for(state="hidden")
-                add.click()
+                reopen_during_save(page, origin)
                 name.fill("新建草稿")
                 url.fill("https://example.invalid/fixture/new")
                 dialog.get_by_role("checkbox").uncheck()

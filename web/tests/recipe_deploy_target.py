@@ -18,10 +18,15 @@ RECIPE = "model-kokoro-82m"
 
 
 def seed_nodes(db):
-    db.executemany("""INSERT INTO pool_nodes(id,name,gpu_type,status,vram_total_gb,
+    # 无所属账号的云卡只允许移除本地记录。每张演练卡关联独立的合成账号。
+    nodes = [(ALPHA, "甲演练卡", "G4-96GB", 96), (BETA, "乙演练卡", "L4", 24)]
+    db.executemany("""INSERT INTO accounts(id,alias,email,created_at,updated_at)
+        VALUES(?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+        [(node + "-owner", name + "账号", node + "@example.invalid") for node, name, _, _ in nodes])
+    db.executemany("""INSERT INTO pool_nodes(id,account_id,name,gpu_type,status,vram_total_gb,
         disk_total_gb,mode,created_at,updated_at,last_heartbeat_at)
-        VALUES(?,?,?,'running',?,195,'simulation', CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
-        [(ALPHA, "甲演练卡", "G4-96GB", 96), (BETA, "乙演练卡", "L4", 24)])
+        VALUES(?,?,?,?,'running',?,195,'simulation', CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
+        [(node, node + "-owner", name, gpu, vram) for node, name, gpu, vram in nodes])
 
 
 def enter_from_beta(page, origin):

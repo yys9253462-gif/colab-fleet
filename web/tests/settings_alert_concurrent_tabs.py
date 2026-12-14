@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from browser_simulation import login, simulation
+from settings_alert_channel_drafts import reopen_during_save
 
 
 class AlertConcurrentTabsTest(unittest.TestCase):
@@ -142,9 +143,7 @@ class AlertConcurrentTabsTest(unittest.TestCase):
             with old.expect_request(lambda r: r.url == route and r.method == "PATCH"):
                 old_action().click()
             dialog = old.get_by_role("dialog")
-            dialog.get_by_role("button", name="取消", exact=True).click()
-            dialog.wait_for(state="hidden")
-            old.get_by_role("button", name="新增告警通道").click()
+            reopen_during_save(old, origin)
             dialog.get_by_label("通道名称", exact=True).fill("新通道草稿")
             dialog.locator('input[type="url"]').fill("https://example.invalid/fixture/new")
             dialog.get_by_role("checkbox").uncheck()
