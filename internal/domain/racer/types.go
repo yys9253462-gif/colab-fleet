@@ -139,6 +139,7 @@ type AllocationAttempt struct {
 
 // AllocateResult 为单次成功抢到显卡的运行时结果。
 type AllocateResult struct {
+	MeasurementDeferred bool   `json:"-"` // 本轮无剩余时间实测，不能视作一次硬件故障。
 	CleanupWarning      string // 同次核对还发现无法归属的其他实例，不得纳管或释放
 	PublicV1Beta        bool
 	ManagedCLI          bool

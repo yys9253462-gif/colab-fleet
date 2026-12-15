@@ -15,6 +15,10 @@ import (
 // 原任务仍保留账号席位。正数为等待安装器接棒的租约截止时间，负数表示进程退出后可立即接管。
 const resumableSQL = "max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL AND status IN " + ActiveTaskStatusesSQL
 
+// Owned 仅由 reviewCheckpoint 以紧凑 JSON 写入。恢复有确定胜卡的手停任务时必须保留 cancelled，绝不恢复新申请。
+const pendingWinnerSQL = `review_json LIKE '%"Owned":{%' AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL`
+const recoverySQL = "(" + resumableSQL + " OR (status='cancelled' AND " + pendingWinnerSQL + "))"
+
 // suspendIfNeeded 在取消执行但未写入用户取消时保留原任务。只有原执行者可以交出所有权。
 // 读写失败也不得降为 cancelled；保留原记录，让启动恢复或失联接管再次核对。
 func (s *Service) suspendIfNeeded(taskID string, logs []RacerLogEntry) bool {
@@ -83,7 +87,7 @@ func (s *Service) settleStoppedAfterReadError(taskID string, logs []RacerLogEntr
 	var changed int64
 	err := db.RunWithRetry(ctx, 5, func() error {
 		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=?,logs_json=?,logs_tail_json=?
-            WHERE id=? AND owner_id=? AND status='cancelled' AND finished_at IS NULL`, core.UTCNowISO(), string(raw), string(tail), taskID, s.eventSource)
+            WHERE id=? AND owner_id=? AND status='cancelled' AND finished_at IS NULL AND NOT (`+pendingWinnerSQL+`)`, core.UTCNowISO(), string(raw), string(tail), taskID, s.eventSource)
 		if err != nil {
 			return err
 		}
@@ -112,7 +116,7 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 		return false, nil
 	}
 	orig, err := s.GetTask(ctx, id)
-	if err != nil || orig.MaxAttempts != 0 || orig.ZeroCUT4 || orig.FinishedAt != nil || !isActiveTaskStatus(orig.Status) {
+	if err != nil || orig.MaxAttempts != 0 || orig.ZeroCUT4 || orig.FinishedAt != nil || (!isActiveTaskStatus(orig.Status) && orig.Status != "cancelled") {
 		return false, err
 	}
 	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
@@ -134,8 +138,8 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	req.ResumeFrom = &orig
 	var taken bool
 	err = db.RunWithRetry(ctx, 5, func() error {
-		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='pending',owner_id=?,owner_heartbeat_at=?,suspend_requested=0
-    WHERE id=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=? AND `+resumableSQL, s.eventSource, s.nowUTC().Format(time.RFC3339Nano), id, owner, beat, lease)
+		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status=CASE WHEN status='cancelled' THEN status ELSE 'pending' END,owner_id=?,owner_heartbeat_at=?,suspend_requested=0
+    WHERE id=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=? AND `+recoverySQL, s.eventSource, s.nowUTC().Format(time.RFC3339Nano), id, owner, beat, lease)
 		if err != nil {
 			return err
 		}
@@ -161,14 +165,14 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	return true, nil
 }
 
-// RecoverInterruptedTasks 仅供无 Redis 的单机启动，旧进程已退出。手动停止和限次任务只结束，不恢复。
+// RecoverInterruptedTasks 仅供无 Redis 的单机启动，旧进程已退出。手动停止仅补办已确认胜卡的入池，绝不恢复申请。
 func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 	if s.store == nil || s.store.SQL == nil {
 		return 0, nil
 	}
 	var n int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		r, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=? WHERE `+UnsettledTaskSQL+` AND NOT (`+resumableSQL+`)`, core.UTCNowISO())
+		r, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=? WHERE `+UnsettledTaskSQL+` AND NOT (`+recoverySQL+`)`, core.UTCNowISO())
 		if err != nil {
 			return err
 		}
@@ -183,7 +187,7 @@ func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 }
 
 func (s *Service) resumeAvailable(ctx context.Context, startup bool) (int64, error) {
-	q := `SELECT id,owner_id,COALESCE(owner_heartbeat_at,''),suspend_requested FROM racer_tasks WHERE ` + resumableSQL
+	q := `SELECT id,owner_id,COALESCE(owner_heartbeat_at,''),suspend_requested FROM racer_tasks WHERE ` + recoverySQL
 	// 首次启动同样要等安装器确认，不得用启动行为绕过尚未到期的升级租约。
 	q += ` AND suspend_requested<=?`
 	args := []any{s.nowUTC().Unix()}
@@ -235,7 +239,7 @@ func (s *Service) settleOrphanedStops(ctx context.Context) error {
 	if s.eventSource == "" {
 		return nil
 	}
-	const scope = "owner_id=? AND status='cancelled' AND finished_at IS NULL"
+	const scope = "owner_id=? AND status='cancelled' AND finished_at IS NULL AND NOT (" + pendingWinnerSQL + ")"
 	rows, err := s.store.Reader().QueryContext(ctx, "SELECT id FROM racer_tasks WHERE "+scope, s.eventSource)
 	if err != nil {
 		return err

@@ -83,7 +83,7 @@ func TestV241NeverAdoptReusedPreflight(t *testing.T) {
 	if err != nil || res == nil || !res.ReusedExisting {
 		t.Fatal("未复现预检复用")
 	}
-	q := racer.ReviewRequest{AccountID: "demo", Mode: "live", Baseline: &racer.ReviewSnapshot{Kind: "legacy"}, Claims: []racer.ReviewClaim{{Kind: "legacy", NotebookHash: h, Accelerator: "G4"}}}
+	q := racer.ReviewRequest{AccountID: "demo", Mode: "live", Baseline: &racer.ReviewSnapshot{Kind: "legacy"}, Claims: []racer.ReviewClaim{{Kind: "legacy", NotebookHash: h, Accelerator: "G4", ObservedAt: time.Now()}}}
 	out := racer.ReviewSnapshot{Kind: "legacy"}
 	if err := reviewWeb(t.Context(), c, "fixture", q, &out); err == nil && len(out.Owned) != 0 {
 		t.Fatal("分配时判为复用，复核却将无创建凭证的同一实例认领")
@@ -273,10 +273,10 @@ func TestV241RegisteredWebEndpointIsNotUncertain(t *testing.T) {
 		})
 	}
 }
-func TestV241ExpiredAnonymousExactEndpointRemainsUnconfirmed(t *testing.T) {
+func TestV242ExpiredAnonymousExactEndpointIsRecoverable(t *testing.T) {
 	q := racer.ReviewRequest{Mode: "live", AccountID: "demo", Baseline: &racer.ReviewSnapshot{Kind: "cli"}, Claims: []racer.ReviewClaim{{Kind: "cli", Endpoint: "manual", Accelerator: "T4", ObservedAt: time.Now().Add(-11 * time.Minute)}}}
 	snap := racer.ReviewSnapshot{Kind: "cli"}
-	if err := reviewCLI(q, &snap, []colab.CLIListedSession{{Endpoint: "manual", Accelerator: "T4"}}, &colab.CCUInfo{AssignmentsCount: 1, ConsumptionRateHourly: 1.96}); err != nil || !snap.Uncertain || len(snap.Owned) != 0 {
-		t.Error("过期无名端点仍可被认领")
+	if err := reviewCLI(q, &snap, []colab.CLIListedSession{{Endpoint: "manual", Accelerator: "T4"}}, &colab.CCUInfo{AssignmentsCount: 1, ConsumptionRateHourly: 1.96}); err != nil || snap.Uncertain || len(snap.Owned) != 1 || snap.Owned[0].ColabEndpoint != "manual" {
+		t.Error("已确定的实例端点不应受无名匹配时限影响")
 	}
 }

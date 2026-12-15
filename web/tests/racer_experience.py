@@ -197,6 +197,30 @@ class RacerBrowserTest(unittest.TestCase):
                 finally:
                     context.close()
 
+    def test_unlimited_cli_account_can_request_inventory_check(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            add_account(api, headers, "owner")
+            view = api.get("/api/accounts", headers=headers).json()
+            view["mode"] = "live"
+            view["items"][0].update(cli_managed=True, cli_web_oauth=False, active_gpu_count=1)
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                page.route("**/api/accounts", lambda route: route.fulfill(json=view))
+                page.goto(origin + "/#/racer")
+                rounds = page.get_by_role("spinbutton", name="最大轮数")
+                rounds.fill("0")
+                owner = page.locator(".account-choice").first
+                expect(owner).to_be_enabled()
+                owner.click()
+                expect(owner).to_have_attribute("aria-pressed", "true")
+                expect(page.get_by_text("云端仍有实例或消费时不会申请", exact=False)).to_be_visible()
+                rounds.fill("1")
+                expect(owner).to_be_disabled()
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            finally:
+                context.close()
+
     def test_accounts_with_cards_cannot_race_until_released(self):
         for width in (1440, 390):
             with self.subTest(width=width), simulation(BINARY) as (origin, password, browser, api, headers, _):
@@ -358,7 +382,10 @@ class RacerBrowserTest(unittest.TestCase):
                     started, payload = click_post(page, start, "/api/racer/start")
                     self.assertEqual(payload["gpu_priority"], ["L4-24GB", "T4-16GB"])
                     self.assertEqual(payload["max_attempts"], 0)
-                    click_post(page, page.get_by_role("button", name="立即停止"), "/api/racer/stop")
+                    notice = "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放"
+                    expect(page.get_by_text(notice, exact=False).first).to_be_visible()
+                    reply, _ = click_post(page, page.get_by_role("button", name="立即停止"), "/api/racer/stop")
+                    self.assertIn(notice, reply["message"])
                     task = wait_for_task(api, headers, started["id"], "cancelled")
                     self.assertFalse(task.get("winner_node_id"))
                     # 显式清除本地夹具的冷却，再从已停止的历史任务独立重试。

@@ -16,7 +16,8 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
-var errInPool = errors.New("显卡池已登记此端点")
+// ErrInPool 表示显卡池已接管该实例，未向云端发起停机。
+var ErrInPool = errors.New("该实例已由显卡池纳管，未停止")
 
 func cannotIdentify(card *AllocateResult) bool {
 	return strings.TrimSpace(card.GPUType) == "" || (card.GPUType == "A100" && card.VerifiedVRAMGB <= 0)
@@ -29,7 +30,9 @@ type reviewRecord struct {
 	Isolated  bool
 	Until     time.Time
 	Unknown   int
-	Measuring map[string]bool `json:",omitempty"`
+	Hardware  map[string]hardwareFailure `json:",omitempty"`
+	Deferred  []string                   `json:",omitempty"`
+	Measuring map[string]bool            `json:",omitempty"`
 }
 
 type reviewOutcome struct {
@@ -59,6 +62,7 @@ type continuousRun struct {
 	lastWait        string
 	backoff         time.Duration
 	restored        bool
+	owned           *pendingWinner
 }
 
 func newContinuousRun(ctx context.Context, s *Service, id, mode, owner string) *continuousRun {
@@ -78,6 +82,7 @@ func (c *continuousRun) record(id string) *reviewRecord {
 }
 
 type reviewCheckpoint struct {
+	Owned    *pendingWinner `json:",omitempty"`
 	Accounts map[string]*reviewRecord
 	Alerts   map[string]time.Time
 }
@@ -95,7 +100,7 @@ func (c *continuousRun) writeCheckpoint(ctx context.Context, beforeCreate bool) 
 		guard = " AND (status IN " + ActiveTaskStatusesSQL + " OR status='cancelled')"
 		ctx = context.WithoutCancel(ctx)
 	}
-	raw, err := json.Marshal(reviewCheckpoint{Accounts: c.records, Alerts: c.alerts})
+	raw, err := json.Marshal(reviewCheckpoint{Owned: c.owned, Accounts: c.records, Alerts: c.alerts})
 	if err != nil {
 		return err
 	}
@@ -123,13 +128,16 @@ func (c *continuousRun) restore(req StartRacerRequest) error {
 	}
 	if req.ResumeFrom != nil {
 		var raw string
-		if err := c.svc.store.Reader().QueryRowContext(c.ctx, "SELECT review_json FROM racer_tasks WHERE id=? AND owner_id=?", c.id, c.owner).Scan(&raw); err != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.ctx), 4*time.Second)
+		defer cancel()
+		if err := c.svc.store.Reader().QueryRowContext(ctx, "SELECT review_json FROM racer_tasks WHERE id=? AND owner_id=?", c.id, c.owner).Scan(&raw); err != nil {
 			return err
 		}
 		var restored reviewCheckpoint
 		if err := json.Unmarshal([]byte(raw), &restored); err != nil {
 			return errors.New("原任务核对记录不可用")
 		}
+		c.owned = restored.Owned
 		if restored.Accounts != nil {
 			c.records = restored.Accounts
 		}
@@ -144,9 +152,10 @@ func (c *continuousRun) restore(req StartRacerRequest) error {
 			}
 			rec.Claims = slices.DeleteFunc(rec.Claims, func(claim ReviewClaim) bool { return claim.Resolved })
 			rec.Isolated = len(rec.Claims) > 0
-			if !rec.Isolated {
+			if !rec.Isolated && (c.owned == nil || c.owned.AccountID != id) {
 				rec.Baseline = nil
 				rec.Measuring = nil
+				rec.Deferred = nil
 			}
 		}
 	}
@@ -177,6 +186,9 @@ func (c *continuousRun) claim(id string, x ReviewClaim) error {
 	prior := slices.Clone(r.Claims)
 	if i >= 0 {
 		x.ObservedAt = r.Claims[i].ObservedAt
+		if x.ExitID == "" {
+			x.ExitID = r.Claims[i].ExitID
+		}
 		x.PostIntent = x.PostIntent || r.Claims[i].PostIntent
 	} else if x.ObservedAt.IsZero() {
 		x.ObservedAt = c.svc.nowUTC()
@@ -234,32 +246,33 @@ func matchesBaseline(s ReviewSnapshot, base *ReviewSnapshot) bool {
 	if base.Uncertain || (base.Owner != "" && s.Owner != base.Owner) || base.Kind != s.Kind {
 		return false
 	}
-	if slices.Equal(s.Endpoints, base.Endpoints) {
-		return math.Abs(base.Rate-s.Rate) < 1e-6
-	}
-	// 同一轮复核中由其他面板登记的节点也属于已知资源，不再当作本任务未定位实例。
-	if len(s.Registered) == 0 || len(s.Endpoints) <= len(base.Endpoints) {
+	// 基线内会话可能被用户或保活策略关闭。只核对新增端点的归属。
+	// 费率可以变化，但空清单仍有消费不能判稳。连续三次还需清单与费率彼此一致。
+	if len(s.Endpoints) == 0 && s.Rate != 0 {
 		return false
 	}
-	known := append(slices.Clone(base.Endpoints), s.Registered...)
-	slices.Sort(known)
-	return slices.Equal(s.Endpoints, slices.Compact(known))
+	for _, ep := range s.Endpoints {
+		if ep == "" || (!slices.Contains(base.Endpoints, ep) && !slices.Contains(s.Registered, ep)) {
+			return false
+		}
+	}
+	return true
 }
 func (c *continuousRun) request(id string) ReviewRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(id)
-	return ReviewRequest{AccountID: id, Mode: c.mode, Baseline: r.Baseline, Claims: slices.Clone(r.Claims)}
+	return ReviewRequest{MeasureFirst: slices.Clone(r.Deferred), AccountID: id, Mode: c.mode, Baseline: r.Baseline, Claims: slices.Clone(r.Claims)}
 }
 
-// 每个账号一轮内只准备一次。普通无库存回执不会重复拉取用量；留有超时线索时必须先复核。
+// 同一账号的并发出口通过 OnceValue 共享本轮快照，跨轮只保留未闭合申请的原始基线。
 func (c *continuousRun) prepare(ctx context.Context, id string) error {
 	if c.provider == nil {
 		return nil
 	}
 	q := c.request(id)
-	if q.Baseline != nil && len(q.Claims) == 0 {
-		return nil
+	if len(q.Claims) == 0 {
+		q.Baseline = nil
 	}
 	snapshot, err := c.query(ctx, q)
 	if err != nil {
@@ -269,17 +282,23 @@ func (c *continuousRun) prepare(ctx context.Context, id string) error {
 		if errors.Is(err, colab.ErrAuth) || errors.Is(err, colab.ErrBillingRestricted) {
 			return err
 		}
+		if len(q.Claims) == 0 {
+			return colab.ErrAllocationPreflight
+		}
 		return fmt.Errorf("%w，申请前暂时无法核对实例与计费", colab.ErrRuntimeCleanupUnconfirmed)
 	}
 	// 首次观测只描述已有资源，允许非空，但不能把无法核实的变化并入已有基线。
 	if snapshot.Uncertain || len(snapshot.Owned) > 0 || snapshot.Rate < 0 || math.IsNaN(snapshot.Rate) || math.IsInf(snapshot.Rate, 0) ||
 		(len(snapshot.Endpoints) == 0 && snapshot.Rate > 0) || (len(q.Claims) > 0 && !matchesBaseline(snapshot, q.Baseline)) {
+		if len(q.Claims) == 0 {
+			return colab.ErrAllocationPreflight
+		}
 		return fmt.Errorf("%w，申请前云端实例与基线不一致", colab.ErrRuntimeCleanupUnconfirmed)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(id)
-	if r.Baseline == nil {
+	if len(r.Claims) == 0 {
 		r.Baseline = &snapshot
 	}
 	return nil
@@ -345,7 +364,7 @@ func (c *continuousRun) wait(delay time.Duration) bool {
 // 核对与其他账号的申请独立进行。只有三个连续相符的读数才能消除未分配疑虑。
 func (c *continuousRun) startReviews() {
 	for id, r := range c.records {
-		if !r.Isolated || c.checking[id] || (r.Unknown == 0 && r.Until.After(c.svc.nowUTC())) {
+		if !r.Isolated || c.checking[id] || (len(r.Hardware) == 0 && r.Until.After(c.svc.nowUTC())) {
 			continue
 		}
 		c.checking[id] = true
@@ -425,6 +444,7 @@ func (c *continuousRun) released(id, ep string) {
 	defer c.mu.Unlock()
 	r := c.record(id)
 	delete(r.Measuring, ep)
+	r.Deferred = slices.DeleteFunc(r.Deferred, func(k string) bool { return k == ep })
 	prior := len(r.Claims)
 	r.Claims = slices.DeleteFunc(r.Claims, func(x ReviewClaim) bool { return x.Endpoint == ep && ep != "" })
 	if len(r.Claims) != prior && c.saveLocked(c.ctx) != nil {
@@ -464,19 +484,6 @@ func (c *continuousRun) cooldown(id string, d time.Duration) {
 		c.record(id).Isolated = true
 	}
 }
-func (c *continuousRun) coolUnknown(id string) (int, time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	r := c.record(id)
-	r.Unknown = min(7, r.Unknown+1)
-	d := hardwareBackoff(r.Unknown)
-	r.Until = c.svc.nowUTC().Add(d)
-	if err := c.saveLocked(c.ctx); err != nil {
-		r.Isolated = true
-	}
-	return r.Unknown, d
-}
-
 func (c *continuousRun) rememberEndpoint(card *AllocateResult) {
 	x := ReviewClaim{Kind: "legacy", Endpoint: card.ColabEndpoint, Name: card.CLISessionName, NotebookHash: card.NotebookHash, Region: card.AllocatedRegion}
 	if card.PublicV1Beta {
@@ -491,22 +498,22 @@ func (c *continuousRun) rememberEndpoint(card *AllocateResult) {
 }
 
 // 查询错误不等于被接管。未能确认事务结果时保留胜卡，交由原执行者重试。
-func (c *continuousRun) checkWinner(ctx context.Context) (node string, ownerLost bool, err error) {
+func (c *continuousRun) checkWinner(ctx context.Context) (node string, ownerLost, stopped bool, err error) {
 	var status, owner string
 	var finished bool
 	probe, done := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer done()
 	err = c.svc.store.Reader().QueryRowContext(probe, "SELECT status,owner_id,COALESCE(winner_node_id,''),finished_at IS NOT NULL FROM racer_tasks WHERE id=?", c.id).Scan(&status, &owner, &node, &finished)
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	if owner != c.owner {
-		return "", true, nil
+		return "", true, false, nil
 	}
 	if status == "succeeded" {
-		return node, true, nil
+		return node, true, false, nil
 	}
-	return "", finished, nil
+	return "", finished, status == "cancelled", nil
 }
 
 func nextProxyRetry(slots []RegionExitSlot, breaker *proxyCircuitBreaker, now time.Time) time.Duration {
@@ -595,6 +602,7 @@ func (c *continuousRun) closeReview(item reviewOutcome) bool {
 	if !r.Isolated {
 		r.Baseline = nil
 		r.Measuring = nil
+		r.Deferred = nil
 	}
 	if err := c.saveLocked(c.ctx); err != nil {
 		*r = original

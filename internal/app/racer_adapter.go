@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -231,7 +230,7 @@ func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseReque
 			return false, err
 		}
 		if slices.Contains(eps, strings.TrimSpace(req.ColabEndpoint)) {
-			return false, fmt.Errorf("%w：端点已在显卡池登记，跳过回收", pool.ErrStopNotVerified)
+			return false, racer.ErrInPool
 		}
 	}
 	// 仅在复核确认新端点属于该任务后，允许按端点双查并回收无别名的 CLI 实例。

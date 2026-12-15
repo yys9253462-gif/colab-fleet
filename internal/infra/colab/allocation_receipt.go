@@ -11,6 +11,9 @@ import (
 var ErrAllocationSuspended = errors.New("抢卡任务挂起中，未发出申请")
 var ErrAllocationClaimBusy = errors.New("暂时无法写入申请线索，未发出申请")
 
+// ErrAllocationPreflight 表示尚未创建实例，需重新读取账号清单后再申请。
+var ErrAllocationPreflight = errors.New("申请前的清单或用量暂时无法确认，未发出申请")
+
 // AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
 type AllocationReceipt struct {
 	// 仅不限轮数的抢卡任务启用。创建前落盘身份线索，失败必须阻断创建。

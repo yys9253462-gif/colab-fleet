@@ -87,8 +87,8 @@ func (s *Service) persistWinnerNode(
 			if req.MaxAttempts == 0 && !req.ZeroCUT4 {
 				guard = "(" + guard + " OR (status='cancelled' AND finished_at IS NULL AND max_attempts=0 AND zero_cu_t4=0 AND owner_id<>''))"
 			}
-			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?
-				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+guard, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID, s.eventSource)
+			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?,review_json=COALESCE(NULLIF(?,''),review_json)
+				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+guard, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, w.afterCommit, taskID, s.eventSource)
 			if err != nil {
 				return err
 			}
@@ -236,6 +236,7 @@ func (s *Service) persistTaskState(
 				     downgrade_rejections = ?, cooldown_skips = ?,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
 				 WHERE id = ? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
+                    AND NOT (status='cancelled' AND `+pendingWinnerSQL+`)
                     AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
 				status, winAcc, winNode, winGPU, winVRAM,
 				cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
@@ -381,7 +382,7 @@ func (s *Service) loadEligibleAccounts(
 	emit func(string, string, string, string, string, int),
 	attempt int,
 ) ([]candidateAccount, accountAvailability, error) {
-	return s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), mode, filterIDs, zeroCUT4, cooldownSkips, emit, attempt)
+	return s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), mode, filterIDs, zeroCUT4, cooldownSkips, emit, attempt, nil)
 }
 
 func (s *Service) loadEligibleAccountsWithReader(
@@ -393,6 +394,7 @@ func (s *Service) loadEligibleAccountsWithReader(
 	cooldownSkips *int,
 	emit func(string, string, string, string, string, int),
 	attempt int,
+	vacancy *cliVacancyCheck,
 ) ([]candidateAccount, accountAvailability, error) {
 	skipped := accountAvailability{publicOnly: make(map[string]bool)}
 	rows, err := reader.QueryContext(
@@ -433,8 +435,11 @@ func (s *Service) loadEligibleAccountsWithReader(
 			skipped.publicOnly[a.id] = true
 		}
 		if occupiedGPUs > 0 {
-			skipped.occupied = append(skipped.occupied, a.alias)
-			continue
+			if vacancy == nil || !managedCLI || publicGrant {
+				skipped.occupied = append(skipped.occupied, a.alias)
+				continue
+			}
+			a.requireVacantCLI = true
 		}
 		// 公开网页授权账号受上游 API 限制需显式单选；原生命令行账号即使尚未首次同步余额也允许参与全池/多号抢卡。
 		if a.status != "active" || a.role == "storage" {
@@ -465,7 +470,19 @@ func (s *Service) loadEligibleAccountsWithReader(
 		a.nativeCLI = managedCLI && !publicGrant
 		eligible = append(eligible, a)
 	}
-	return eligible, skipped, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, skipped, err
+	}
+	// 已读完并关闭查询游标，再取池记录及云端清单。
+	kept := eligible[:0]
+	for _, a := range eligible {
+		if a.requireVacantCLI && !vacancy.vacant(ctx, reader, a.id) {
+			skipped.occupied = append(skipped.occupied, a.alias)
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept, skipped, nil
 }
 
 func (s *Service) markAccountCooldown(ctx context.Context, accountID string, cooldownSec int) {

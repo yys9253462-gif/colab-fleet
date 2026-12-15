@@ -241,10 +241,7 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
 		g.before = reader.readBaseline(ctx, rows, receipt.canReview())
 	}
-	if receipt.canReview() && !receipt.baselineMatches(g.before, local) {
-		return fmt.Errorf("%w：派发前清单或用量与基线不一致", ErrRuntimeCleanupUnconfirmed)
-	}
-	return nil
+	return receipt.checkDispatchBaseline(g.before, local)
 }
 
 func (g *cliAllocationGroup) accept(name string, s CLIListedSession, cause error) (*CLIListedSession, error) {

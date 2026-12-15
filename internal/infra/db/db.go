@@ -329,7 +329,7 @@ func RunWithRetry(ctx context.Context, maxRetries int, fn func() error) error {
 		if err == nil {
 			return nil
 		}
-		if attempt >= maxRetries || !isRetryableDBError(err) {
+		if attempt >= maxRetries || !IsRetryableDBError(err) {
 			return err
 		}
 		shift := attempt
@@ -348,7 +348,8 @@ func RunWithRetry(ctx context.Context, maxRetries int, fn func() error) error {
 	}
 }
 
-func isRetryableDBError(err error) bool {
+// IsRetryableDBError 判断数据库临时锁冲突、死锁及事务序列化冲突，避免将暂时写入失败误判为业务失败。
+func IsRetryableDBError(err error) bool {
 	if err == nil {
 		return false
 	}

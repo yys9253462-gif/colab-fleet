@@ -101,8 +101,8 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 			reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
 			baseline = reader.readBaseline(ctx, before, receipt.canReview())
 		}
-		if receipt.canReview() && !receipt.baselineMatches(baseline, local) {
-			return nil, fmt.Errorf("%w：派发前清单或用量与基线不一致", ErrRuntimeCleanupUnconfirmed)
+		if err := receipt.checkDispatchBaseline(baseline, local); err != nil {
+			return nil, err
 		}
 		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before, baseline)
 	}
@@ -179,8 +179,8 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if receipt.canReview() && !receipt.baselineMatches(baseline, nil) {
-		return nil, fmt.Errorf("%w：派发前清单或用量与基线不一致", ErrRuntimeCleanupUnconfirmed)
+	if err := receipt.checkDispatchBaseline(baseline, nil); err != nil {
+		return nil, err
 	}
 	if err := receipt.record("", ""); err != nil {
 		return nil, err

@@ -44,6 +44,7 @@ func (c *busyReadConn) QueryContext(ctx context.Context, query string, args []dr
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 func TestUnlimitedFaultSequenceAcrossRestart(t *testing.T) {
+	t.Run("手动停止后立即重启", TestR42StoppedWinnerSurvivesImmediateRestart)
 	t.Run("胜卡入池时挂起", TestR41WinnerSurvivesSuspendOrStop)
 	t.Run("持卡重启", stressRestartWithPoolCard)
 	t.Run("旧线索后用户新开同型卡", stressManualAfterStable)

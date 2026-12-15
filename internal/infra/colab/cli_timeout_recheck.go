@@ -3,6 +3,7 @@ package colab
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -116,6 +117,21 @@ func (r *cliRecheckReader) checkTimeout(ctx context.Context, rows []CLIListedSes
 		return rows, false, err
 	}
 	return rows, true, nil
+}
+
+// 区分官方计费与清单本身冲突、以及两份可信快照跨时间发生正常变化。
+// 前者仍需按未定位消费隔离，后者没有发出创建请求，下轮重新准备即可。
+func (r *AllocationReceipt) checkDispatchBaseline(b *cliBillingBaseline, local map[string]CLIListedSession) error {
+	if !r.canReview() {
+		return nil
+	}
+	if b == nil {
+		return fmt.Errorf("%w：派发前无法确认清单与官方计费一致", ErrRuntimeCleanupUnconfirmed)
+	}
+	if !r.baselineMatches(b, local) {
+		return ErrAllocationPreflight
+	}
+	return nil
 }
 
 // 持有账号锁时再比对完整的端点集合与官方费率。未提供基线的旧调用方仍然要求空清单。

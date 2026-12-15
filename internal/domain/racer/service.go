@@ -538,10 +538,10 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 			qErr error
 		)
 		if cleanID == "" {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' THEN ? ELSE NULL END
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+pendingWinnerSQL+`) THEN ? ELSE NULL END
 				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), activeMode)
 		} else {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' THEN ? ELSE NULL END
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+pendingWinnerSQL+`) THEN ? ELSE NULL END
 				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), cleanID, activeMode)
 		}
 		if qErr != nil {
@@ -573,7 +573,7 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 		onStopped(append([]string(nil), stopped...))
 	}
 
-	msg := fmt.Sprintf("已向 %d 个任务下发停止指令，在途申请核对完成后可重试", len(stopped))
+	msg := fmt.Sprintf("已向 %d 个任务下发停止指令。不限轮数任务停止前已抢到的卡会入池并保活，如不需要请到显卡池释放。已关闭自动保活的任务沿用原设置。", len(stopped))
 	if len(stopped) == 0 {
 		msg = "当前没有正在运行中的抢卡任务"
 		if cleanID != "" {
@@ -755,6 +755,11 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 	defer cancel()
 
 	for _, snap := range snapshots {
+		// 已确认的胜卡由执行者继续登记或重启后按端点恢复，不得抢先盖上结束时间。
+		var pending bool
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+pendingWinnerSQL+")", snap.id).Scan(&pending); err != nil || pending {
+			continue
+		}
 		logs := snap.logs
 		if len(snap.releases) > 0 {
 			for _, rec := range snap.releases {

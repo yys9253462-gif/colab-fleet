@@ -161,7 +161,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 
 	// 先检查在途任务，再查其可能刚入池的赢家。任务结束与赢家节点入库在同一事务中提交。
 	tmpCooldownSkips := 0
-	eligible, skipped, err := s.loadEligibleAccounts(ctx, activeMode, req.AccountIDs, req.ZeroCUT4, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0)
+	vacancy := s.cliVacancyCheck(activeMode, req, nil)
+	eligible, skipped, err := s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), activeMode, req.AccountIDs, req.ZeroCUT4, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy)
+	if vacancy != nil {
+		vacancy.provider = nil
+	}
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
 	}
@@ -246,7 +250,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 			return fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请等待旧任务停止并完成核对后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
 		}
 		txCooldownSkips := 0
-		txEligible, txSkipped, err := s.loadEligibleAccountsWithReader(ctx, tx, activeMode, req.AccountIDs, req.ZeroCUT4, &txCooldownSkips, func(string, string, string, string, string, int) {}, 0)
+		txEligible, txSkipped, err := s.loadEligibleAccountsWithReader(ctx, tx, activeMode, req.AccountIDs, req.ZeroCUT4, &txCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy)
 		if err != nil {
 			return fmt.Errorf("事务内复核候选算力账号失败: %w", err)
 		}

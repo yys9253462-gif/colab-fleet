@@ -175,7 +175,7 @@ func TestReviewWebUsesExactIdentityWithoutCreating(t *testing.T) {
 					if mode != "owned" {
 						return replyReceipt(`{"endpoint":"foreign"}`), nil
 					}
-					return replyReceipt(`{"endpoint":"nexus-owned","acc":"G4"}`), nil
+					return replyReceipt(`{"endpoint":"nexus-owned","acc":"G4","runtimeProxyInfo":{"url":"https://example.invalid"}}`), nil
 				default:
 					t.Error("未预期的读取")
 					return nil, errors.New("未知请求")

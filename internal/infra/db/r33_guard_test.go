@@ -8,11 +8,11 @@ import (
 )
 
 func TestR33ReaderAndRetry(t *testing.T) {
-	if isRetryableDBError(errors.New("operation blocked")) || isRetryableDBError(errors.New("busywork")) {
+	if IsRetryableDBError(errors.New("operation blocked")) || IsRetryableDBError(errors.New("busywork")) {
 		t.Error("错误文本误判")
 	}
 	for _, msg := range []string{"database is locked", "SQLSTATE 40001", "deadlock detected", "SQLITE_BUSY"} {
-		if !isRetryableDBError(errors.New(msg)) {
+		if !IsRetryableDBError(errors.New(msg)) {
 			t.Errorf("应允许重试 %s", msg)
 		}
 	}

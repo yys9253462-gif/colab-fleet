@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -21,6 +22,8 @@ func (b *colabRuntimeBridge) ReviewAllocation(ctx context.Context, req racer.Rev
 }
 
 func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.ReviewRequest, measure func(context.Context, racer.AllocateRequest, *colab.CLIProfile, *racer.AllocateResult)) (racer.ReviewSnapshot, error) {
+	parent, finish := context.WithTimeout(parent, 55*time.Second)
+	defer finish()
 	ctx, stop := context.WithTimeout(parent, 25*time.Second)
 	defer stop()
 	var out racer.ReviewSnapshot
@@ -87,17 +90,36 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 	} else if err = reviewWeb(ctx, cli, token, req, &out); err != nil {
 		return out, err
 	}
-	out.Endpoints = append(out.Endpoints, managed...)
+	// 本地登记仅用于归属保护。派发前的清单必须与云端可见实例一一对应。
 	slices.Sort(out.Endpoints)
 	out.Endpoints = slices.Compact(out.Endpoints)
 	stop()
-	// 清单/用量与遥测是独立阶段。冷启动 SSH 不再只剩清单读取后的零碎时间。
-	probe, done := context.WithTimeout(parent, 25*time.Second)
-	defer done()
-	for _, card := range out.Owned {
-		if card.GPUType == "A100" {
-			measure(probe, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
+	// 每张 A100 单独计时。保留原始回执与线索顺序，仅把上轮来不及测的端点提前实测。
+	const budget = 25 * time.Second
+	deadline, _ := parent.Deadline()
+	cards := out.Owned
+	if len(req.MeasureFirst) > 0 && len(cards) > 1 {
+		// 多批卡轮流延期时，必须保留原等待顺序，避免清单末尾的实例始终排不到。
+		priority := make(map[string]int, len(req.MeasureFirst))
+		for i, endpoint := range req.MeasureFirst {
+			priority[endpoint] = len(req.MeasureFirst) - i
 		}
+		cards = slices.Clone(cards)
+		slices.SortStableFunc(cards, func(a, b *racer.AllocateResult) int {
+			return priority[b.ColabEndpoint] - priority[a.ColabEndpoint]
+		})
+	}
+	for _, card := range cards {
+		if card.GPUType != "A100" {
+			continue
+		}
+		if parent.Err() != nil || time.Until(deadline) < budget {
+			card.MeasurementDeferred = true
+			continue
+		}
+		probe, done := context.WithTimeout(parent, budget)
+		measure(probe, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
+		done()
 	}
 	return out, nil
 }
@@ -172,7 +194,7 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 			continue
 		}
 		i := slices.IndexFunc(req.Claims, func(c racer.ReviewClaim) bool {
-			if c.Resolved || c.Kind != "cli" || row.Name == "" && !recentAnonymousClaim(c) {
+			if c.Resolved || c.Kind != "cli" {
 				return false
 			}
 			if c.Endpoint != "" {
@@ -254,7 +276,8 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 	omitted := make(map[string]int)
 	linkedRows := make(map[string]colab.ListedAssignment)
 	for index, claim := range req.Claims {
-		if claim.Resolved || slices.Contains(out.Registered, claim.Endpoint) {
+		registered := claim.Endpoint != "" && slices.Contains(out.Registered, claim.Endpoint)
+		if claim.Resolved || (registered && (cli.UsesPublicAPI() || seen[claim.Endpoint])) {
 			continue
 		}
 		var item *colab.ListedAssignment
@@ -291,17 +314,35 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 			} else if claim.NotebookHash != "" {
 				linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator)
 				if e != nil {
+					// 404 无对应笔记本，412 只说明配额已满。都要继续核对其他线索、清单和官方计数。
+					var apiErr *colab.APIError
+					if errors.Is(e, colab.ErrTooManyAssignments) || (errors.As(e, &apiErr) && apiErr.StatusCode == http.StatusNotFound) {
+						continue
+					}
 					return e
 				}
 				if linked == nil {
+					continue
+				}
+				if registered {
+					// 胜卡可能已被另一轮同步纳管，但在网页清单里漏列。只补可见性，
+					// 不再认领，最终还要用官方计数核对所有补列的端点。
+					if linked.Endpoint == claim.Endpoint && strings.TrimSpace(linked.RuntimeProxyInfo.URL) != "" && info != nil && info.AssignmentsCount > len(rows) {
+						linkedRows[linked.Endpoint] = *linked
+					} else {
+						out.Uncertain = true
+					}
 					continue
 				}
 				// 同一 nbh 的预检本身也可能返回已存在的实例，不能把它当作已提交创建的凭证。
 				if slices.Contains(out.Registered, linked.Endpoint) && (claim.Endpoint == "" || claim.Endpoint == linked.Endpoint) {
 					continue
 				}
+				// v2.2.40 在 POST 前保存线索，但没有 PostIntent 与 ObservedAt 字段。
+				// 仅有 nbh 和端点、没有连接地址的 GET 回执不能证明已经分配。
+				submitted := claim.PostIntent || claim.ObservedAt.IsZero()
 				if inOriginal(req, linked.Endpoint) || (claim.Endpoint != "" && linked.Endpoint != claim.Endpoint) ||
-					(!claim.PostIntent && claim.Endpoint == "" && linked.RuntimeProxyInfo.URL != "") {
+					(!submitted && claim.Endpoint == "") || strings.TrimSpace(linked.RuntimeProxyInfo.URL) == "" {
 					out.Uncertain = true
 					continue
 				}
@@ -346,9 +387,11 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 		if _, err := colab.LegacyInventoryEndpoints(info, rows); err != nil {
 			out.Uncertain = true
 		} else {
-			for ep, index := range omitted {
+			for ep, linked := range linkedRows {
 				out.Endpoints = append(out.Endpoints, ep)
-				bindRecovered(out, req, req.Claims[index], linkedRows[ep])
+				if index, owned := omitted[ep]; owned {
+					bindRecovered(out, req, req.Claims[index], linked)
+				}
 			}
 		}
 	}

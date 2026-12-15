@@ -39,14 +39,14 @@ type slotCursorState struct {
 // proxyCircuitBreaker 维护单次任务内各代理节点的真实冷却时间窗口与槽位轮换指针，
 // 防止全挂地区槽位每轮重置熔断并无限死磕首节点，同时对同轮/同代共享代理连带故障去重并阻止游标倒退。
 type proxyCircuitBreaker struct {
-	hardware    map[string]proxyTripEntry
+	hardware    map[string]hardwareFailure
 	entries     map[string]proxyTripEntry
 	slotCursors map[string]slotCursorState
 }
 
 func newProxyCircuitBreaker() *proxyCircuitBreaker {
 	return &proxyCircuitBreaker{
-		hardware:    make(map[string]proxyTripEntry),
+		hardware:    make(map[string]hardwareFailure),
 		entries:     make(map[string]proxyTripEntry),
 		slotCursors: make(map[string]slotCursorState),
 	}
@@ -128,15 +128,19 @@ func (b *proxyCircuitBreaker) penalizeHardware(id string, slot *RegionExitSlot, 
 		return
 	}
 	if b.hardware == nil {
-		b.hardware = make(map[string]proxyTripEntry)
+		b.hardware = make(map[string]hardwareFailure)
 	}
 	e := b.hardware[id]
-	if e.trippedRound == round && round > 0 {
+	if e.stale(now) {
+		e = hardwareFailure{}
+	}
+	if e.trippedRound == round && round > 0 && now.Before(e.until) {
 		return
 	}
 	e.trippedRound = round
-	e.strikes = min(7, e.strikes+1)
-	e.until = now.Add(hardwareBackoff(e.strikes))
+	e.Last = now
+	e.Strikes = min(7, e.Strikes+1)
+	e.until = now.Add(hardwareBackoff(e.Strikes))
 	b.hardware[id] = e
 	b.advanceCandidate(id, slot, round)
 }
@@ -202,6 +206,9 @@ func planRegionDispatchWithBreaker(
 	directSlots := make([]RegionExitSlot, 0, 1)
 	for _, sl := range slots {
 		if sl.IsDirect || strings.EqualFold(sl.RegionCode, "DIRECT") {
+			if breaker.isTripped(hardwareDirect, now) {
+				continue
+			}
 			directSlots = append(directSlots, sl)
 		} else if len(sl.Candidates) > 0 {
 			proxySlots = append(proxySlots, sl)

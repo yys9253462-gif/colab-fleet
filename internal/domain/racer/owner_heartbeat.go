@@ -119,7 +119,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, owner_heartbeat_at, COALESCE(created_at, ''),owner_id,suspend_requested, CASE WHEN `+resumableSQL+` THEN 1 ELSE 0 END FROM racer_tasks WHERE `+UnsettledTaskSQL,
+		`SELECT id, owner_heartbeat_at, COALESCE(created_at, ''),owner_id,suspend_requested, CASE WHEN `+recoverySQL+` THEN 1 ELSE 0 END FROM racer_tasks WHERE `+UnsettledTaskSQL,
 	)
 	if err != nil {
 		return err
@@ -199,7 +199,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 		var affected int64
 		recErr := db.RunWithRetry(ctx, 5, func() error {
 			result, execErr := s.store.SQL.ExecContext(ctx,
-				`UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id=? AND owner_heartbeat_at=? AND owner_id=? AND `+UnsettledTaskSQL,
+				`UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id=? AND owner_heartbeat_at=? AND owner_id=? AND NOT (`+pendingWinnerSQL+`) AND `+UnsettledTaskSQL,
 				finishedAt, c.id, c.stamp, c.owner)
 			if execErr != nil {
 				return execErr

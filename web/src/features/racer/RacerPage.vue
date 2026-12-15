@@ -80,6 +80,7 @@ const presetModalOpen = ref(false);
 const pendingDeletePreset = ref<PresetOut | null>(null);
 const confirmClearTasksOpen = ref(false);
 const confirmStopAllOpen = ref(false);
+const stopWinnerNotice = "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放。已关闭自动保活的任务沿用原设置。";
 const pendingDeleteTask = ref<RacerTaskOut | null>(null);
 const selectedTaskId = ref<string | null>(null);
 const terminalSection = ref<HTMLElement | null>(null);
@@ -340,6 +341,13 @@ function maskRacerText(text: string | null | undefined): string {
 const accounts = computed(() => allAccounts.value.filter((a) => a.role !== "storage"));
 const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gpu_count === 0));
 const healthyAccounts = computed(() => freeAccounts.value.filter(canRaceNormally));
+// 仅显式选择时允许用官方 CLI 核实旧占用记录，单轮和零余额申请保持原限制。
+const recheckIds = computed(() => new Set(
+  requestMode.value === "live" && form.maxAttempts === 0
+    ? accounts.value.filter((acc) => acc.cli_managed && !acc.cli_web_oauth && acc.active_gpu_count > 0 &&
+        acc.status === "active" && !(acc.cu_balance_reported && acc.cu_balance <= 0)).map((acc) => acc.id)
+    : []
+));
 // 与后端 persistence.go 单选限制保持同源：公开网页授权账号不可参与默认全池，仅支持显式单选直连。
 const poolEligibleAccounts = computed(() => healthyAccounts.value.filter((acc) => !isPublicGrantAccount(acc)));
 const publicOnlyAccounts = computed(() => healthyAccounts.value.filter(isPublicGrantAccount));
@@ -371,7 +379,9 @@ const canStartSingle = computed(() => requestMode.value && singleSelected.value 
 
 const participating = computed(() => {
   const ids = form.accountIds;
-  return ids === null ? poolEligibleAccounts.value : healthyAccounts.value.filter((acc) => ids.includes(acc.id));
+  return ids === null ? poolEligibleAccounts.value : accounts.value.filter((acc) =>
+    ids.includes(acc.id) && (canRaceNormally(acc) || recheckIds.value.has(acc.id))
+  );
 });
 const selectedAccountIds = computed(() =>
   form.accountIds === null ? null : participating.value.map((acc) => acc.id)
@@ -636,7 +646,7 @@ function toggleSelection(list: string[], id: string): void {
 }
 
 function toggleAccount(acc: Account): void {
-  if (!canRaceNormally(acc)) return;
+  if (!canRaceNormally(acc) && !recheckIds.value.has(acc.id)) return;
   userResetPool.value = false;
   const ids = [...(selectedAccountIds.value ?? [])];
   toggleSelection(ids, acc.id);
@@ -935,6 +945,7 @@ function deployWonTask(task: RacerTaskOut): void {
             <hr class="border-nexus-border/60" />
 
             <RacerAccountPicker
+              :recheck-ids="recheckIds"
               :accounts="accounts"
               :selected-account-ids="selectedAccountIds"
               :healthy-count="healthyAccounts.length"
@@ -1015,6 +1026,10 @@ function deployWonTask(task: RacerTaskOut): void {
                 立即停止
               </button>
             </div>
+
+            <p v-if="activeRunningTask?.max_attempts === 0" class="text-xs leading-relaxed text-nexus-muted" role="status">
+              {{ stopWinnerNotice }}
+            </p>
 
             <div class="race-submit">
               <button
@@ -1125,7 +1140,7 @@ function deployWonTask(task: RacerTaskOut): void {
     <ConfirmActionModal
       :open="confirmStopAllOpen"
       title="停止全部抢卡任务"
-      :description="tasksQuery.isError.value ? '当前无法确认任务数量。确定停止当前模式下全部正在竞速的任务？' : `确定立即停止全部 ${stoppableCount} 个正在竞速的任务？已分到的运行时会按规则释放。`"
+      :description="tasksQuery.isError.value ? '当前无法确认任务数量。确定停止当前模式下全部正在竞速的任务？' + stopWinnerNotice : `确定停止全部 ${stoppableCount} 个正在竞速的任务？不限轮数任务${stopWinnerNotice}`"
       confirm-label="确认停止"
       :loading="stopMutation.isPending.value"
       @update:open="(v) => (confirmStopAllOpen = v)"

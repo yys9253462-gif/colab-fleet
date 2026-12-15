@@ -11,14 +11,16 @@ type ReviewProvider interface {
 }
 
 type ReviewRequest struct {
-	AccountID string
-	Mode      string
-	Claims    []ReviewClaim
-	Baseline  *ReviewSnapshot
+	MeasureFirst []string // 前轮排队未实测的端点，按等待顺序先测。
+	AccountID    string
+	Mode         string
+	Claims       []ReviewClaim
+	Baseline     *ReviewSnapshot
 }
 
 // ReviewClaim 可在申请前写入并在重启后恢复。不能包含凭据、地址或响应正文。
 type ReviewClaim struct {
+	ExitID     string    `json:",omitempty"` // 仅存派发出口编号，用于将测量失败归因到原出口。
 	PostIntent bool      // 旧网页已通过预检并登记待发送的 POST，单纯 GET 复用不作归属证明。
 	ObservedAt time.Time // 本轮首次登记申请的时间，复核不能刷新这个时间戳。
 
