@@ -35,7 +35,7 @@ func (t *RacerTaskOut) applyConcurrency(ev RacerLogEntry) {
 		return
 	}
 	n := *ev.InFlight
-	if t.Status != "running" && t.Status != "pending" && t.Status != "queued" {
+	if !t.isRunning() {
 		n = 0
 	}
 	t.InFlight = &n

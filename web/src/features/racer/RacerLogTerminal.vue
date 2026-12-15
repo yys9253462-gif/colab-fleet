@@ -25,6 +25,7 @@ const props = defineProps<{
   inFlight?: number;
   peakConcurrency?: number;
   queued?: boolean;
+  draining?: boolean;
   /** 最近一条活跃任务的创建时间（用于实时计时） */
   activeStartedAt?: string;
   /** 服务端正在清空实时事件流 */
@@ -147,16 +148,22 @@ function pushLine(entry: Partial<RacerLogEntry>, fallbackType: string): void {
 }
 
 // 父组件按模式重建终端。来自已替换会话的迟到撤销不能注销新会话。
-const streamSession = getStoredToken();
+let streamSession = "";
 const stream = useEventStream<Partial<RacerLogEntry>>({
   url: `/api/racer/stream?mode=${props.mode}&replay=120`,
   purpose: "racer_sse",
+  onTicketRequest: () => { streamSession = getStoredToken(); },
   autoConnect: true,
   events: ["ready", "racer", "shutdown", "gap", "session_revoked"],
   onMessage: (env) => {
     if (env.event === "session_revoked") {
-      stream.disconnect();
-      handleUnauthorizedResponse(401, streamSession);
+      const current = getStoredToken();
+      if (current && current !== streamSession) {
+        void stream.reconnect();
+      } else {
+        stream.disconnect();
+        handleUnauthorizedResponse(401, streamSession);
+      }
       return;
     }
     if (env.event === "gap") {
@@ -480,7 +487,7 @@ watch(
     </div>
 
     <div v-if="(runningCount ?? 0) > 0" class="terminal-progress">
-      <span class="terminal-target"><Activity aria-hidden="true" />{{ queued ? "任务排队中" : "竞速中" }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
+      <span class="terminal-target"><Activity aria-hidden="true" />{{ draining ? "收尾中" : queued ? "任务排队中" : "竞速中" }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
       <span class="terminal-meter num-tabular"
         title="当前并发是该任务此刻在途的申请数，峰值是该任务同时在途的最高申请数">
         <strong>{{ inFlight == null ? "当前并发待更新" : `当前并发 ${inFlight} 路` }}</strong>

@@ -243,6 +243,14 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 		} else {
 			session, err = cli.AllocateViaProxyWithReceipt(ctx, name, accel, false, dialFn, &attempt.receipt)
 		}
+		if req.OnAttempt != nil {
+			for _, late := range attempt.receipt.LateReleases {
+				req.OnAttempt(racer.AllocationAttempt{LateRelease: &racer.AllocateResult{
+					AccountID: req.AccountID, Mode: string(core.ModeLive), ColabEndpoint: late.Endpoint,
+					CLISessionName: late.Name, ManagedCLI: late.Name != "", AllocatedRegion: req.RegionLabel,
+				}})
+			}
+		}
 		if err != nil {
 			attempt.failed(err, !attempt.receipt.StopRetry && !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity))
 			if attempt.receipt.StopRetry && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrCLIProxyFailed)) {
@@ -361,6 +369,10 @@ func scanCLI(ctx context.Context, cli *colab.CLIProfile) ([]pool.RemoteAssignmen
 	if err != nil {
 		return nil, err
 	}
+	return remoteAssignmentsFromSessions(ctx, cli, sessions)
+}
+
+func remoteAssignmentsFromSessions(ctx context.Context, cli *colab.CLIProfile, sessions []colab.CLIListedSession) ([]pool.RemoteAssignment, error) {
 	out := make([]pool.RemoteAssignment, 0, len(sessions))
 	for _, session := range sessions {
 		spec := (colab.ListedAssignment{Accelerator: session.Accelerator}).PublicHardwareSpec()

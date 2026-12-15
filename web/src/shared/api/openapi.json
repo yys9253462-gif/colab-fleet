@@ -4812,6 +4812,11 @@
       "OrphanScanResult": {
         "additionalProperties": false,
         "properties": {
+          "busy_accounts": {
+            "description": "命令行环境正被使用、本次暂缓扫描的账号数",
+            "format": "int64",
+            "type": "integer"
+          },
           "errors": {
             "description": "部分账号扫描失败时的脱敏提示",
             "items": {

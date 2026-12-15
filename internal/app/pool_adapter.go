@@ -290,17 +290,31 @@ func (b *colabRuntimeBridge) ScanRemoteInventory(ctx context.Context, accountID 
 }
 
 func (b *colabRuntimeBridge) scanRemoteInventory(ctx context.Context, accountID string, checkUsage bool) ([]pool.RemoteAssignment, *colab.CCUInfo, error) {
-	if profile, err := b.accountCLI(ctx, accountID); err != nil {
+	resolve := b.accountCLI
+	if checkUsage {
+		// 人工扫描和抢卡收尾核验在同一租约中执行身份检查，不在这里抢先等待 whoami。
+		resolve = b.accountCLIUnverifiedFast
+	}
+	if profile, err := resolve(ctx, accountID); err != nil {
 		return nil, nil, err
 	} else if profile != nil {
-		list, err := scanCLI(ctx, profile)
-		if err != nil || !checkUsage || profile.UsesWebADC() {
+		if !checkUsage {
+			list, err := scanCLI(ctx, profile)
 			return list, nil, err
 		}
-		checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		info, err := profile.Usage(checkCtx)
-		return list, info, err
+		email, err := b.registeredCLIEmail(ctx, accountID)
+		if err != nil {
+			return nil, nil, err
+		}
+		rows, info, scanErr := profile.TryScanInventory(ctx, email)
+		if rows == nil && scanErr != nil {
+			return nil, nil, scanErr
+		}
+		list, err := remoteAssignmentsFromSessions(ctx, profile, rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		return list, info, scanErr
 	}
 	cli, tok, err := b.newColabClientForAccount(ctx, accountID, nil)
 	if err != nil {

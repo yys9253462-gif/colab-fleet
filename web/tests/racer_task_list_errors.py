@@ -22,6 +22,7 @@ class RacerTaskListErrorTest(unittest.TestCase):
                     [("queue-1", "旧版排队任务", "queued"), ("past-1", "已结束甲", "failed"),
                      ("past-2", "已结束乙", "cancelled")],
                 )
+                db.execute("UPDATE racer_tasks SET finished_at=CURRENT_TIMESTAMP WHERE id='past-2'")
             for width in (1440, 390):
                 with self.subTest(width=width):
                     context = login(browser, width, origin, password)
@@ -76,7 +77,7 @@ class RacerTaskListErrorTest(unittest.TestCase):
     def check_list(self, page, origin, initial):
         target = re.compile(re.escape(origin + "/api/racer/tasks") + r"(?:\?.*)?$")
         unavailable = initial
-        tasks = [dict(id="history-1", name="隔离历史记录", status="cancelled", mode="simulation",
+        tasks = [dict(id="history-1", name="隔离历史记录", status="cancelled", mode="simulation", finished_at="2026-01-01T00:01:00Z",
                       created_at="2026-01-01T00:00:00Z", gpu_priority=["T4-16GB"], logs=[]),
                  dict(id="active-2", name="隔离运行记录", status="running", mode="simulation",
                       created_at="2026-01-01T01:00:00Z", gpu_priority=["T4-16GB"], logs=[])]

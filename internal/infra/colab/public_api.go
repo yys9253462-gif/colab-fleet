@@ -101,7 +101,16 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 	if destination == nil {
 		return nil
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(destination); err != nil {
+	// 读到完整 JSON 仍可能在响应结束前断流。只有完整接收后才能判作业务响应异常。
+	const maxBody = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return fmt.Errorf("读取 Colab REST %s 响应失败: %w", path, err)
+	}
+	if len(raw) > maxBody {
+		return fmt.Errorf("%w：Colab REST %s 响应超出大小限制", ErrInvalidAllocationReply, path)
+	}
+	if err := json.Unmarshal(raw, destination); err != nil {
 		return fmt.Errorf("%w：Colab REST %s 响应无效: %w", ErrInvalidAllocationReply, path, err)
 	}
 	return nil

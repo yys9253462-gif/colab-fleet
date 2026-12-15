@@ -225,6 +225,7 @@ type OrphanNodeItem struct {
 
 // OrphanScanResult 跨账号游离显卡扫描结果。
 type OrphanScanResult struct {
+	BusyAccounts    int              `json:"busy_accounts,omitempty" doc:"命令行环境正被使用、本次暂缓扫描的账号数"`
 	ScannedAccounts int              `json:"scanned_accounts" doc:"本次扫描的活跃账号数"`
 	OrphansFound    int              `json:"orphans_found" doc:"新发现并登记告警的游离运行时数量"`
 	Items           []OrphanNodeItem `json:"items" doc:"游离运行时明细清单"`

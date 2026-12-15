@@ -12,15 +12,15 @@ from racer_layout import fixture, sample
 class RacerStreamState(unittest.TestCase):
     def test_racer_stream_state(self):
         with simulation(BINARY) as (origin, password, browser, *_):
-            for check in ("mode", "gap", "revoked", "truncated", "stop"):
+            for check in ("draining", "replaced", "mode", "gap", "revoked", "truncated", "stop"):
                 with self.subTest(check=check):
                     ctx = login(browser, 1440, origin, password)
                     try:
-                        self.exercise(ctx.new_page(), origin, check)
+                        self.exercise(ctx.new_page(), origin, check, password)
                     finally:
                         ctx.close()
 
-    def exercise(self, page, origin, check):
+    def exercise(self, page, origin, check, password):
         page.set_default_timeout(4500)
         page.add_init_script("""
         window.raceStreams = [];
@@ -43,10 +43,13 @@ class RacerStreamState(unittest.TestCase):
         msg = dict(task_id="check", seq=2**48, type="probe", message="补拉到的旧记录", timestamp=task["created_at"])
         path = "/api/racer/tasks/check/logs"
         views[path] = dict(logs=[], truncated=False)
+        if check == "draining":
+            task.update(status="cancelled", finished_at=None)
+            views[path] = dict(logs=[msg], truncated=False)
         if check == "truncated":
             warnings = [dict(msg, type="release_unconfirmed", account_id="acct1", message="代理连接中断，未收到分配回执")]
             task.update(status="failed", logs=warnings, truncated=False)
-        views["/api/racer/tasks"] = dict(items=[task], running_count=int(task["status"]=="running"), total=1)
+        views["/api/racer/tasks"] = dict(items=[task], running_count=int(task["status"]=="running" or check=="draining"), total=1)
         issues = fixture(page, origin, views)
         stops = []
         page.route("**/api/racer/stop", lambda route: stops.append(route))
@@ -54,7 +57,40 @@ class RacerStreamState(unittest.TestCase):
         row = page.get_by_role("button", name="回执检查", exact=True)
         row.wait_for()
         expect(page.locator("html")).to_have_attribute("data-race-streams", "1")
-        if check == "mode":
+        if check == "draining":
+            expect(page.locator(".race-history")).to_contain_text("收尾中", timeout=1700)
+            expect(page.locator(".active-race")).to_contain_text("收尾中")
+            expect(page.locator(".race-config-header")).to_contain_text("收尾中", timeout=1500)
+            expect(page.locator(".terminal-progress")).to_contain_text("收尾中")
+            expect(page.locator(".task-actions button")).to_have_count(0)
+            expect(page.get_by_role("button", name="停止全部")).to_be_disabled()
+            with page.expect_response(lambda r: r.url.endswith(path)):
+                row.click()
+            expect(page.locator(".terminal-viewport")).to_contain_text(msg["message"])
+            task.update(finished_at=task["created_at"])
+            views["/api/racer/tasks"]["running_count"] = 0
+            page.get_by_role("button", name="全局刷新", exact=True).click()
+            expect(page.locator(".race-history")).to_contain_text("已停止")
+            expect(page.locator(".terminal-progress")).to_have_count(0)
+        elif check == "replaced":
+            # 在同一个隔离服务登录新会话，让上一条流的撤销晚到。
+            page.route(origin + "/api/auth/login", lambda route: route.continue_())
+            page.evaluate("""async password => {
+                const response = await fetch('/api/auth/login', {
+                    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})
+                });
+                const login = await response.json();
+                if (!response.ok || !login.access_token) throw Error('新会话未建立');
+                localStorage.setItem('nexus_v2_admin_token', login.access_token);
+                raceStreams[0].send('session_revoked', {});
+            }""", password)
+            expect(page.locator("html")).to_have_attribute("data-race-streams", "2", timeout=2200)
+            self.assertTrue(page.evaluate("raceStreams[0].closed && !raceStreams[1].closed"))
+            page.evaluate("raceStreams[1].send('racer',{message:'新会话回执',type:'probe'})")
+            expect(page.locator(".terminal-viewport")).to_contain_text("新会话回执")
+            page.evaluate("raceStreams[1].send('session_revoked', {})")
+            page.wait_for_url("**/#/login**", timeout=2200)
+        elif check == "mode":
             page.evaluate("raceStreams[0].send('racer', {message:'旧模式独有日志',type:'probe'})")
             expect(page.locator(".terminal-viewport")).to_contain_text("旧模式独有日志")
             views["/api/accounts"]["mode"] = "live"

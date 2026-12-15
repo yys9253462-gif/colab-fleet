@@ -53,7 +53,7 @@ func (s *Service) touchOwnerHeartbeat(ctx context.Context, id string) (int64, er
 	err := db.RunWithRetry(ctx, 3, func() error {
 		result, execErr := s.store.SQL.ExecContext(
 			ctx,
-			"UPDATE racer_tasks SET owner_heartbeat_at=? WHERE id=? AND status IN "+ActiveTaskStatusesSQL,
+			"UPDATE racer_tasks SET owner_heartbeat_at=? WHERE id=? AND "+UnsettledTaskSQL,
 			s.nowUTC().Format("2006-01-02T15:04:05Z"),
 			id,
 		)

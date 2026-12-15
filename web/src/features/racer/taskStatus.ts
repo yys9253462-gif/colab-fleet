@@ -2,13 +2,19 @@ import type { components } from "@/shared/api/schema.generated";
 
 type RaceResult = Pick<components["schemas"]["RacerTaskOut"], "status" | "winner_gpu_type" | "created_at" | "finished_at">;
 
-export function isActiveRacerTask(task?: { status: string }): boolean {
-  return task?.status === "running" || task?.status === "pending" || task?.status === "queued";
+type TaskState = Pick<RaceResult, "status" | "finished_at">;
+
+export function isDrainingRacerTask(task?: TaskState): boolean {
+  return task?.status === "cancelled" && !task.finished_at;
+}
+
+export function isActiveRacerTask(task?: TaskState): boolean {
+  return isDrainingRacerTask(task) || task?.status === "running" || task?.status === "pending" || task?.status === "queued";
 }
 
 export function isWonTask(task: RaceResult): boolean {
   const status = (task.status || "").toLowerCase();
-  if (isActiveRacerTask({ status }) || ["failed", "cancelled", "canceled", "stopped"].includes(status)) return false;
+  if (isActiveRacerTask({ status, finished_at: task.finished_at }) || ["failed", "cancelled", "canceled", "stopped"].includes(status)) return false;
   return ["won", "succeeded", "completed"].includes(status) || Boolean(task.winner_gpu_type);
 }
 

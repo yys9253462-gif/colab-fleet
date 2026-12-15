@@ -43,6 +43,8 @@ export interface UseEventStreamOptions<T = unknown> {
   maxDelayMs?: number;
   /** 收到任意事件回调 */
   onMessage?: (envelope: StreamEventEnvelope<T>) => void;
+  /** 每次换票前同步执行，供调用方记录该连接所属的会话。 */
+  onTicketRequest?: () => void;
   /** 连接就绪回调 */
   onOpen?: () => void;
   /** 连接异常或重连失败回调 */
@@ -227,6 +229,7 @@ export function useEventStream<T = unknown>(
     status.value = retryCount.value > 0 ? "reconnecting" : "connecting";
     let ticket: string;
     try {
+      options.onTicketRequest?.();
       ticket = await requestStreamTicket(purpose);
     } catch (err) {
       if (manualClosed || currentGen !== generation) return;

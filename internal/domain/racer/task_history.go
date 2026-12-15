@@ -196,6 +196,13 @@ func isActiveTaskStatus(status string) bool {
 	}
 }
 
+// 列表按是否已经写入终态区分收尾和已停止。执行者续租和回收另由 UnsettledTaskSQL 保护。
+const runningTaskSQL = "(status IN " + ActiveTaskStatusesSQL + " OR (status='cancelled' AND finished_at IS NULL))"
+
+func (t *RacerTaskOut) isRunning() bool {
+	return isActiveTaskStatus(t.Status) || (t.Status == "cancelled" && t.FinishedAt == nil)
+}
+
 // ListTasks 按创建时间倒序查询当前运行模式下的抢卡历史任务。
 func (s *Service) ListTasks(ctx context.Context, limit int) ([]RacerTaskOut, error) {
 	reader := s.store.Reader()
@@ -226,7 +233,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
 		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4,
-		        CASE WHEN status IN `+ActiveTaskStatusesSQL+` OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
+		        CASE WHEN `+runningTaskSQL+` OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
 		        mode, created_at, finished_at
 		 FROM racer_tasks
 		 WHERE mode = ?
@@ -238,7 +245,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 	}
 	defer rows.Close()
 
-	// 列表视图对历史任务的巨型日志数组执行尾部瘦身（运行中/排队中或最新第 1 条保留尾部 60 条，其余历史保留尾部 12 条），
+	// 列表视图对历史任务的巨型日志数组执行尾部瘦身（运行、排队、收尾中或最新第 1 条保留尾部 60 条，其余历史保留尾部 12 条），
 	// 既保留轮次统计与胜出/报错终态供列表和终端回看，又杜绝几十 KB 历史日志拖慢跨国渲染。
 	// 已结束任务直接读取落库时写好的尾部列，不再整列读出全量日志。
 	items := make([]RacerTaskOut, 0)
@@ -248,7 +255,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 			return nil, scanErr
 		}
 		capLogs := listHistoryTaskMaxLogs
-		if len(items) == 0 || isActiveTaskStatus(t.Status) {
+		if len(items) == 0 || t.isRunning() {
 			capLogs = listRecentTaskMaxLogs
 		}
 		t.Truncated = logsTruncated(t.Logs, capLogs)
@@ -259,7 +266,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		return nil, err
 	}
 	// 最新一条若已结束，读到的是 12 条尾部，补读全量日志后截到 60 条供终端回看。
-	if len(items) > 0 && !isActiveTaskStatus(items[0].Status) && len(items[0].Logs) >= listHistoryTaskMaxLogs {
+	if len(items) > 0 && !items[0].isRunning() && len(items[0].Logs) >= listHistoryTaskMaxLogs {
 		var full string
 		if err := reader.QueryRowContext(ctx, `SELECT logs_json FROM racer_tasks WHERE id = ?`, items[0].ID).Scan(&full); err != nil {
 			return nil, err
@@ -302,7 +309,7 @@ func countTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.
 		`SELECT
 		     COUNT(1),
 		     COALESCE(SUM(CASE WHEN status IN ('succeeded', 'won') THEN 1 ELSE 0 END), 0),
-		     COALESCE(SUM(CASE WHEN status IN `+ActiveTaskStatusesSQL+` THEN 1 ELSE 0 END), 0)
+		     COALESCE(SUM(CASE WHEN `+runningTaskSQL+` THEN 1 ELSE 0 END), 0)
 		 FROM racer_tasks
 		 WHERE mode = ?`,
 		string(mode),

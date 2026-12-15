@@ -135,3 +135,39 @@ func TestNativeCLIParallelRoundEndToEnd(t *testing.T) {
 		t.Fatalf("期望一次共享用量预检、三次创建、两次停止和四次用量复核，实际命令：%s", commands)
 	}
 }
+
+func TestNativeCLITaskCleansLateAllocationAcrossRounds(t *testing.T) {
+	app, dir := cliRuntimeFixture(t)
+	for k, v := range map[string]string{"fixture-new-mode": "late-after-timeout", "fixture-command-log": ""} {
+		if err := os.WriteFile(filepath.Join(dir, k), []byte(v), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bridge := newColabRuntimeBridge(app.Store, app.Vault, app.Accounts, app.Tunnels)
+	svc := racer.NewService(app.Store, app.Vault, nil, core.ModeLive, bridge, isolatedRacerRegions{})
+	defer svc.Shutdown()
+	task, err := svc.StartTask(t.Context(), racer.StartRacerRequest{AccountIDs: []string{"acc-cli-rt"}, GPUPriority: []string{"G4-Blackwell-96GB"}, MaxAttempts: 2, IntervalSeconds: 0.05, ExecuteSync: true}, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, err := os.ReadFile(filepath.Join(dir, "fixture-command-log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stops := strings.Count(string(calls), "stop\n")
+	if task.Status != "succeeded" || task.ReleasedDuplicatesCount != 1 || stops != 1 || strings.Count(string(calls), "new\n") != 2 {
+		t.Fatalf("跨轮次迟到卡状态 %s，停止 %d 次，任务核销 %d 台", task.Status, stops, task.ReleasedDuplicatesCount)
+	}
+	events := 0
+	for _, l := range task.Logs {
+		if l.Type == "duplicate_released" {
+			events++
+		}
+		if l.Type == "release_unconfirmed" || l.NodeID == "late-before-round" || strings.Contains(l.Message, "late-before-round") {
+			t.Error("已核销迟到卡仍待核对或日志暴露端点")
+		}
+	}
+	if events != 1 {
+		t.Fatalf("迟到卡核销事件 %d，预期一次", events)
+	}
+}

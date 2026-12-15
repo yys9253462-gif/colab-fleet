@@ -4358,6 +4358,11 @@ export interface components {
             vram_total_gb: number;
         };
         OrphanScanResult: {
+            /**
+             * Format: int64
+             * @description 命令行环境正被使用、本次暂缓扫描的账号数
+             */
+            busy_accounts?: number;
             /** @description 部分账号扫描失败时的脱敏提示 */
             errors: string[] | null;
             /** @description 游离运行时明细清单 */

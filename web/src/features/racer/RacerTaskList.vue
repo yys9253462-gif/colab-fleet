@@ -7,7 +7,7 @@ import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatDateTime, formatShortTime, maskPrivacyText, type PrivacyMaskTarget } from "@/shared/utils/format";
-import { isActiveRacerTask, isWonTask } from "./taskStatus";
+import { isActiveRacerTask, isDrainingRacerTask, isWonTask } from "./taskStatus";
 
 type RacerTaskOut = components["schemas"]["RacerTaskOut"] & { completeLogs?: boolean };
 
@@ -98,6 +98,9 @@ const hiddenCount = computed(() => Math.max(0, filteredTasks.value.length - visi
 
 function taskStatusMeta(task: RacerTaskOut): { label: string; tone: StatusTone; pulse: boolean; barClass: string } {
   const st = (task.status || "").toLowerCase();
+  if (isDrainingRacerTask(task)) {
+    return { label: "收尾中", tone: "warning", pulse: true, barClass: "bg-amber-500" };
+  }
   if (isActiveRacerTask(task)) {
     return { label: st === "queued" ? "排队中" : "竞速中", tone: "info", pulse: true, barClass: "bg-nexus-accent" };
   }
@@ -222,7 +225,8 @@ function taskRounds(task: RacerTaskOut): number {
         </div>
 
         <div class="task-actions">
-          <button v-if="isActiveRacerTask(task)" type="button" class="nexus-btn-danger" :disabled="stopping"
+          <span v-if="isDrainingRacerTask(task)" class="text-xs text-nexus-muted">核对在途申请与退卡回执</span>
+          <button v-else-if="isActiveRacerTask(task)" type="button" class="nexus-btn-danger" :disabled="stopping"
             @click.stop="emit('stop', task.id)">
             <Square aria-hidden="true" /> 停止
           </button>

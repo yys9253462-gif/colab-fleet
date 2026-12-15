@@ -40,6 +40,7 @@ type probeOutcome struct {
 	res                *AllocateResult
 	err                error
 	step               *AllocationAttempt
+	slowRoute          bool
 	reportedAttempts   bool
 	allCardsNoCapacity bool
 }
@@ -60,6 +61,8 @@ type winnerEntry struct {
 
 func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartRacerRequest, regionCodes []string, actor, mode string) {
 	defer s.unregisterActiveTask(taskID)
+	taskCtx = colab.WithCLIAllocationTracking(taskCtx)
+	taskStarted := time.Now().UTC()
 	runLog := &activeTaskLog{mode: mode}
 	s.mu.Lock()
 	s.activeLogs[taskID] = runLog
@@ -389,10 +392,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					Mode:           mode,
 				}
 				// 逐卡回执与最终结果共用通道，只有调度协程写日志；同一出口的序号和先后次序保持一致。
-				reportedAttempts := false
+				reportedAttempts, slowRoute := false, false
 				capacityReceipts := 0
 				allocReq.OnAttempt = func(step AllocationAttempt) {
 					reportedAttempts = true
+					slowRoute = slowRoute || step.SlowRoute
 					if step.Outcome == "no_capacity" {
 						capacityReceipts++
 					}
@@ -422,6 +426,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					dialerGen:          dialerGen,
 					invoked:            true,
 					reportedAttempts:   reportedAttempts,
+					slowRoute:          slowRoute,
 					allCardsNoCapacity: capacityReceipts == len(cards),
 				}
 				owned := err == nil && res != nil && res.AccountID == tg.Account.id && strings.TrimSpace(res.ColabEndpoint) != ""
@@ -473,6 +478,14 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					continue
 				}
 			}
+			if out.step != nil && out.step.LateRelease != nil {
+				// 申请前快照已核实并释放同一任务较早轮次的迟到卡，不再二次请求停机。
+				card := out.step.LateRelease
+				localErr := s.reconcileReleasedPeer(taskCtx, taskStarted, card)
+				// 仅在本地复核使用端点，不向事件流暴露真实标识。
+				reportRelease(releaseOutcome{card: &AllocateResult{AccountID: card.AccountID, AllocatedRegion: card.AllocatedRegion}, kind: "duplicate_released", reason: "已核实并释放前次超时后迟到的多余显卡", verified: true, localErr: localErr})
+				continue
+			}
 			if out.step != nil {
 				if c := out.target.Candidate; out.step.SlowRoute && c != nil && !c.IsDirect {
 					breaker.advanceCandidate(c.NodeID, out.target.Slot, attempt)
@@ -509,7 +522,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				var rlErr *RateLimitError
 				if errors.As(out.err, &rlErr) {
-					if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+					if !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
 						breaker.recordHealthy(out.target.Candidate.NodeID)
 					}
 					cooldownSkips++
@@ -532,12 +545,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						out.target.Account.id, "", regionLabel, attempt)
 					continue
 				}
-				// 谷歌上游分配等待超时（代理通道已证实正常）不熔断代理，重置其连续故障计数。
+				// 上游等待超时不直接熔断，已标记慢出口的线路也不能清除之前的退避记录。
 				if errors.Is(out.err, colab.ErrCLIAllocationTimeout) {
 					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
 						continue
 					}
-					if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+					if !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
 						breaker.recordHealthy(out.target.Candidate.NodeID)
 					}
 					emit("probe_error", fmt.Sprintf("账号「%s」探测失败：%s",
@@ -551,7 +564,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					}
 					// 若已收到谷歌逐卡 HTTP 尝试回执且非拨号建连阶段超时，说明代理通道健康、超时源自谷歌上游响应缓慢，绝不误熔断代理。
 					if !out.dialStageErr && out.reportedAttempts {
-						if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+						if !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
 							breaker.recordHealthy(out.target.Candidate.NodeID)
 						}
 						emit("probe_error", fmt.Sprintf("账号「%s」谷歌上游响应超时（代理通道正常）",
@@ -621,7 +634,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						out.target.Account.id, "", regionLabel, attempt)
 					continue
 				}
-				if out.target.Candidate != nil && !out.target.Candidate.IsDirect && isUpstreamBusinessResponseErr(out.err, !out.dialStageErr && out.reportedAttempts) {
+				if !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect && isUpstreamBusinessResponseErr(out.err, !out.dialStageErr && out.reportedAttempts) {
 					breaker.recordHealthy(out.target.Candidate.NodeID)
 				}
 				if !out.reportedAttempts || !isNoCapacityErr(out.err) {
@@ -635,7 +648,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if out.res == nil {
 				continue
 			}
-			if out.target.Candidate != nil && !out.target.Candidate.IsDirect {
+			if !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
 				breaker.recordHealthy(out.target.Candidate.NodeID)
 			}
 			// Only the account and endpoint acknowledged by this allocation can

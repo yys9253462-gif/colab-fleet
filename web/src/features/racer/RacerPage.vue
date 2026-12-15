@@ -25,7 +25,7 @@ import RacerGpuPriority from "./RacerGpuPriority.vue";
 import { balanceLabel, canRaceNormally, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
 import { GPU_TIERS, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
-import { isActiveRacerTask, isWonTask, racerWinDuration } from "./taskStatus";
+import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration } from "./taskStatus";
 import { useRacerConcurrency } from "./useRacerConcurrency";
 import ZeroCUT4Form from "./ZeroCUT4Form.vue";
 
@@ -438,6 +438,19 @@ const activeRunningTask = computed(() =>
   selectedTaskId.value ? (isActiveRacerTask(selectedTask.value) ? selectedTask.value : undefined) : runningTasks.value[0]
 );
 
+const draining = computed(() => isDrainingRacerTask(activeRunningTask.value));
+const drainingCount = computed(() => runningTasks.value.filter(isDrainingRacerTask).length);
+
+const stoppableCount = computed(() => Math.max(0, runningTasksCount.value - drainingCount.value));
+const raceStatusLabel = computed(() => {
+  if (!hasTaskList.value) return tasksQuery.isLoading.value ? "读取中" : "状态未知";
+  if (!runningTasksCount.value) return "待命";
+  return [
+    stoppableCount.value ? `${stoppableCount.value} 任务竞速中` : "",
+    drainingCount.value ? `${drainingCount.value} 收尾中` : ""
+  ].filter(Boolean).join(" · ");
+});
+
 const wonTasks = computed(() => tasks.value.filter(isWonTask));
 const winDurations = computed(() => new Map(wonTasks.value.map(task => [task.id, racerWinDuration(task)])));
 const totalWonCount = computed(() => tasksQuery.data.value?.won_count ?? wonTasks.value.length);
@@ -457,7 +470,7 @@ const overviewSummary = computed(() => {
   const meter = activeCounts.value;
   if (!meter) return selectedTask.value ? `回看 · ${selectedTask.value.name}` : "";
   return [
-    meter.current == null ? "当前并发待更新" : `当前并发 ${meter.current} 路`,
+    draining.value ? "核对在途申请与退卡回执" : meter.current == null ? "当前并发待更新" : `当前并发 ${meter.current} 路`,
     meter.peak == null ? "" : `峰值 ${meter.peak} 路`,
     activeSummary.value
   ].filter(Boolean).join(" · ");
@@ -467,7 +480,7 @@ const selectedTaskActive = computed(() => isActiveRacerTask(selectedTask.value))
 const historyKey = computed(() => selectedTask.value && (selectedTaskActive.value || (selectedTask.value.truncated ?? (selectedTask.value.logs?.length ?? 0) >= 12))
   ? selectedTask.value.id : "");
 const taskLogsQuery = useQuery({
-  queryKey: computed(() => ["racer-task-logs", historyKey.value, selectedTask.value?.mode, selectedTask.value?.status]),
+  queryKey: computed(() => ["racer-task-logs", historyKey.value, selectedTask.value?.mode, selectedTask.value?.status, selectedTask.value?.finished_at]),
   enabled: computed(() => Boolean(historyKey.value)),
   queryFn: ({ queryKey, signal }) => apiFetch<components["schemas"]["RacerTaskLogs"]>(
     `/api/racer/tasks/${encodeURIComponent(String(queryKey[1]))}/logs`, { signal }
@@ -486,7 +499,7 @@ async function recoverStreamGap(): Promise<void> {
   const targets = selected ? tasks.value.filter(task => task.id === selected)
     : tasks.value.filter((task, i) => i === 0 || isActiveRacerTask(task));
   const results = await Promise.allSettled(targets.map(task => queryClient.fetchQuery({
-    queryKey: ["racer-task-logs", task.id, task.mode, task.status],
+    queryKey: ["racer-task-logs", task.id, task.mode, task.status, task.finished_at],
     queryFn: ({ signal }) => apiFetch<components["schemas"]["RacerTaskLogs"]>(
       `/api/racer/tasks/${encodeURIComponent(task.id)}/logs`, { signal }
     ),
@@ -876,7 +889,7 @@ function deployWonTask(task: RacerTaskOut): void {
               <p>按优先级轮询，首张显卡胜出后取消其余申请。</p>
             </div>
             <StatusBadge
-              :label="!hasTaskList ? (tasksQuery.isLoading.value ? '读取中' : '状态未知') : runningTasksCount > 0 ? `${runningTasksCount} 任务竞速中` : '待命'"
+              :label="raceStatusLabel"
               :tone="runningTasksCount > 0 ? 'info' : 'neutral'"
               :pulse="runningTasksCount > 0"
               dot size="xs"
@@ -963,9 +976,10 @@ function deployWonTask(task: RacerTaskOut): void {
             >
               <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
                 <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
-                <span class="break-words">{{ activeRunningTask.status === 'queued' ? '排队中' : '竞速中' }} · {{ overviewSummary }}</span>
+                <span class="break-words">{{ draining ? '收尾中' : activeRunningTask.status === 'queued' ? '排队中' : '竞速中' }} · {{ overviewSummary }}</span>
               </span>
               <button
+                v-if="!draining"
                 type="button"
                 class="shrink-0 font-semibold text-rose-600 hover:underline dark:text-rose-400"
                 :disabled="stopMutation.isPending.value"
@@ -993,7 +1007,7 @@ function deployWonTask(task: RacerTaskOut): void {
               </button>
               <button
                 type="button"
-                :disabled="stopMutation.isPending.value || (!tasksQuery.isError.value && runningTasksCount === 0)"
+                :disabled="stopMutation.isPending.value || (!tasksQuery.isError.value && stoppableCount === 0)"
                 class="nexus-btn-danger min-h-11 shrink-0 whitespace-nowrap font-semibold"
                 @click="confirmStopAllOpen = true"
               >
@@ -1026,6 +1040,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :in-flight="activeCounts?.current"
             :peak-concurrency="activeCounts?.peak"
             :queued="activeRunningTask?.status === 'queued'"
+            :draining="draining"
             :active-started-at="activeRunningTask?.created_at"
             :clearing="clearHistoryMutation.isPending.value"
             :clear-token="terminalClearToken"
@@ -1082,7 +1097,7 @@ function deployWonTask(task: RacerTaskOut): void {
     <ConfirmActionModal
       :open="confirmStopAllOpen"
       title="停止全部抢卡任务"
-      :description="tasksQuery.isError.value ? '当前无法确认任务数量。确定停止当前模式下全部正在竞速的任务？' : `确定立即停止全部 ${runningTasksCount} 个正在竞速的任务？已分到的运行时会按规则释放。`"
+      :description="tasksQuery.isError.value ? '当前无法确认任务数量。确定停止当前模式下全部正在竞速的任务？' : `确定立即停止全部 ${stoppableCount} 个正在竞速的任务？已分到的运行时会按规则释放。`"
       confirm-label="确认停止"
       :loading="stopMutation.isPending.value"
       @update:open="(v) => (confirmStopAllOpen = v)"

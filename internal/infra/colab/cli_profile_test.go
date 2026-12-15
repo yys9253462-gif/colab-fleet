@@ -71,6 +71,31 @@ func runProfileCLIFixture(args []string) int {
 		return 2
 	}
 	sessions := strings.TrimSpace(string(body))
+	if _, err := os.Stat(filepath.Join(dir, "fixture-late-guard")); err == nil {
+		switch args[2] {
+		case "usage":
+			n := 0
+			if sessions != "" {
+				n = len(strings.Split(sessions, "\n"))
+			}
+			fmt.Printf("Current balance: 20.00 compute units\nUsage rate: %.2f/hr\nActive assignments: %d\n", float64(n)*1.96, n)
+			return 0
+		case "stop":
+			if len(args) != 5 {
+				return 2
+			}
+			if err := os.WriteFile(filepath.Join(dir, "late-stopped"), []byte(args[4]), 0600); err != nil {
+				return 2
+			}
+			if strings.HasPrefix(sessions, "[?] "+args[4]+" |") {
+				_, rest, _ := strings.Cut(sessions, "\n")
+				if os.WriteFile(path, []byte(rest+"\n"), 0600) != nil {
+					return 2
+				}
+				return 0
+			}
+		}
+	}
 	if command, err := os.ReadFile(filepath.Join(dir, "fixture-read-timeout")); err == nil && string(command) == args[2] {
 		fmt.Fprintln(os.Stderr, "requests.exceptions.ReadTimeout: Read timed out.")
 		return 1

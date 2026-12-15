@@ -81,7 +81,18 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 			return nil, err
 		}
 		defer unlock()
+		var local map[string]CLIListedSession
+		if guard := p.lateGuard(ctx); guard != nil && len(guard.pending) > 0 {
+			local, err = p.localSessionIndex()
+			if err != nil {
+				return nil, fmt.Errorf("%w；超时后本地会话清单不可读", ErrRuntimeCleanupUnconfirmed)
+			}
+		}
 		before, err := p.sessions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		before, err = p.checkLateBeforeBaseline(ctx, nil, before, local, receipt)
 		if err != nil {
 			return nil, err
 		}
@@ -165,7 +176,9 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	attemptErr := p.runCLINew(ctx, name, accelerator, highMem, nil)
+	runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
+	attemptErr := p.runCLINew(runCtx, name, accelerator, highMem, nil)
+	stop()
 	receipt.observeCLI(attemptErr)
 	if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
 		return nil, attemptErr
@@ -184,6 +197,7 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		var idle bool
 		after, idle, err = reader.checkTimeout(reconcile, after, baseline, cliTimeoutSampleInterval)
 		if idle {
+			p.lateGuard(ctx).remember(p, baseline, map[string]string{name: accelerator})
 			return nil, ErrCLITimeoutNoAllocation
 		}
 	}
@@ -295,7 +309,20 @@ func cliStopOwner(rows []CLIListedSession, name, endpoint string) (bool, error) 
 }
 
 func (p *CLIProfile) stopLocked(ctx context.Context, name, endpoint string) error {
-	before, err := p.sessions(ctx)
+	return p.stopOnRouteLocked(ctx, name, endpoint, nil)
+}
+
+func (p *CLIProfile) stopOnRouteLocked(ctx context.Context, name, endpoint string, dial DialContextFunc) error {
+	var env []string
+	if dial != nil {
+		bridge, err := startCLIProxyBridge(dial)
+		if err != nil {
+			return err
+		}
+		defer bridge.Close()
+		env = buildCLIProxyOverrideEnv(bridge.ProxyURL())
+	}
+	before, err := p.sessionsVia(ctx, dial)
 	if err != nil {
 		return err
 	}
@@ -311,13 +338,13 @@ func (p *CLIProfile) stopLocked(ctx context.Context, name, endpoint string) erro
 			}
 			target = endpoint
 		}
-		if _, err = p.run(ctx, "stop", "-s", target); err != nil {
+		if _, err = p.runWithEnv(ctx, env, "stop", "-s", target); err != nil {
 			return err
 		}
 	}
 	var prior map[string]bool
 	for range 2 {
-		after, err := p.sessions(ctx)
+		after, err := p.sessionsVia(ctx, dial)
 		if err != nil {
 			return err
 		}
@@ -328,7 +355,11 @@ func (p *CLIProfile) stopLocked(ctx context.Context, name, endpoint string) erro
 		if found {
 			return errors.New("官方 Colab CLI 仍列有目标实例，释放尚未确认")
 		}
-		usage, err := p.usage(ctx)
+		output, err := p.runWithEnv(ctx, env, "usage")
+		if err != nil {
+			return err
+		}
+		usage, err := parseCLIUsage(output)
 		if err != nil {
 			return err
 		}

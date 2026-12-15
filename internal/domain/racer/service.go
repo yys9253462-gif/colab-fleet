@@ -24,7 +24,7 @@ const (
 	maxConcurrentRacerTasks = 5
 	// racerDuplicateStartWindow 相同参数抢卡请求防双击重复提交窗口。
 	racerDuplicateStartWindow = 3 * time.Second
-	// ActiveTaskStatusesSQL 用于任务统计、历史清理和面板升级门禁，包含旧版 queued 排队状态。
+	// ActiveTaskStatusesSQL 表示可继续派发或接收停止指令的状态，包含旧版 queued。
 	ActiveTaskStatusesSQL = "('pending', 'running', 'queued')"
 	// UnsettledTaskSQL 取消只停止派发，带执行者心跳的任务须等在途申请、退卡和终态落盘后才释放名额。
 	// 兼容旧版没有心跳和结束时间的历史记录，不能把它们当成收尾任务。
@@ -779,9 +779,9 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			log.Printf("[星穹二代] 停机排水超时告警：任务 %s 未能在停机窗口内收尾，已强制落盘终止并标记待核对", snap.id)
 			s.writeAudit(ctx, "system", "racer.shutdown_timeout", snap.id, "warning", detail, nowISO)
 		}
-		// 走同一条发布路径，同时更新活动日志、回放缓冲及跨实例告警。
+		// 仍更新活动日志、回放缓冲和跨实例告警。紧接着保存完整终态，不再额外同步写检查点。
 		for i := len(snap.logs); i < len(logs); i++ {
-			logs[i] = s.publishEvent(ctx, logs[i])
+			logs[i] = s.publishTaskEvent(ctx, logs[i], false)
 		}
 		s.mu.RLock()
 		if run := s.activeLogs[snap.id]; run != nil {
@@ -833,6 +833,10 @@ func normalizeEventMode(raw string, fallback core.RuntimeMode) string {
 }
 
 func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEntry {
+	return s.publishTaskEvent(ctx, ev, true)
+}
+
+func (s *Service) publishTaskEvent(ctx context.Context, ev RacerLogEntry, checkpoint bool) RacerLogEntry {
 	if ev.Timestamp == "" {
 		ev.Timestamp = s.nowUTC().Format("2006-01-02T15:04:05.000Z")
 	}
@@ -895,7 +899,7 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 		s.enqueueBroadcastLocked(ev)
 	}
 	s.mu.Unlock()
-	if criticalTaskLog(ev.Type) {
+	if checkpoint && criticalTaskLog(ev.Type) {
 		s.flushRunningLog(ctx, ev.TaskID)
 	}
 	if local != nil {

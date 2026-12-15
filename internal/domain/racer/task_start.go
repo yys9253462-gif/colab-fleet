@@ -316,22 +316,24 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	s.mu.Unlock()
 	unlockStart()
 
-	go func() { defer s.tasksWG.Done(); s.watchOwner(taskCtx, taskID, cancel) }()
-	if req.ExecuteSync {
+	// 停止申请后仍可能长时间等待云端回执与退卡。心跳和日志检查点随执行者退出而停止。
+	ownerCtx, stopOwner := context.WithCancel(context.WithoutCancel(taskCtx))
+	go func() { defer s.tasksWG.Done(); s.watchOwner(ownerCtx, taskID, cancel) }()
+	execute := func() {
 		defer s.tasksWG.Done()
 		defer cancel()
+		defer stopOwner()
 		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
+	}
+	if req.ExecuteSync {
+		execute()
 		// 同步请求取消后保留短暂的独立只读窗口，回传真实终态。
 		resultCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer done()
 		return s.GetTask(resultCtx, taskID)
 	}
 
-	go func() {
-		defer s.tasksWG.Done()
-		defer cancel()
-		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
-	}()
+	go execute()
 	return s.GetTask(ctx, taskID)
 }
 

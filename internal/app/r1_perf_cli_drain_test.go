@@ -78,6 +78,16 @@ func runAppCLIFixture(args []string) int {
 		fmt.Printf("Current balance: 88.5 compute units\nUsage rate: %.2f/hr\nActive assignments: %d\n", rate, n)
 		return 0
 	case "sessions":
+		// 超时复核第 4 次用量确认之后，只有下一轮申请前的清单出现无名迟到实例。
+		if mode, _ := os.ReadFile(filepath.Join(dir, "fixture-new-mode")); string(mode) == "late-after-timeout" {
+			calls, _ := os.ReadFile(filepath.Join(dir, "fixture-command-log"))
+			if strings.Count(string(calls), "usage\n") == 5 {
+				sessions = "[?] late-before-round | Hardware: G4 | Shape: STANDARD | Variant: GPU"
+				if os.WriteFile(statePath, []byte(sessions+"\n"), 0600) != nil || os.WriteFile(filepath.Join(dir, "fixture-new-mode"), nil, 0600) != nil {
+					return 2
+				}
+			}
+		}
 		if sessions == "" {
 			fmt.Println("[colab] No active sessions found on server.")
 		} else {
@@ -97,7 +107,7 @@ func runAppCLIFixture(args []string) int {
 				fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating G4. capacity temporarily unavailable.")
 				return 1
 			}
-		case "timeout-first":
+		case "timeout-first", "late-after-timeout":
 			if args[6] == "G4" {
 				fmt.Fprintln(os.Stderr, "[colab] Allocation request for G4 GPU timed out (timeout=45). Run colab sessions to check.")
 				return 1

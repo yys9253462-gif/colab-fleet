@@ -3,7 +3,9 @@ package racer
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
@@ -59,4 +61,56 @@ func TestNoCapacityRPCWithoutHTTP503CountsTowardHint(t *testing.T) {
 		}
 	}
 	t.Fatal("RPC 库存不足未计入连续无卡提示")
+}
+
+// 首轮故障冷却 30 秒，第三轮已核对无卡但出口仍然慢。
+// 若清掉故障计数，第四轮再失败 31 秒后会在第六轮错误恢复。
+func TestSlowRouteKeepsPriorBackoff(t *testing.T) {
+	for _, slow := range []bool{true, false} {
+		name := "慢出口"
+		if !slow {
+			name = "正常无库存回执"
+		}
+		t.Run(name, func(t *testing.T) {
+			regions, req := cliRegionFixture()
+			req.MaxAttempts = 6
+			req.GPUPriority = []string{"G4-Blackwell-96GB"}
+			req.IntervalSeconds = 0.05
+			now := time.Now()
+			var offset atomic.Int64
+			var used []int
+			env := newRacerTestEnv(t, &scriptedAllocator{fn: func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
+				i := r.AttemptIndex
+				if r.RegionCode == "JP" && (i == 2 || i == 5) {
+					offset.Add(31)
+				}
+				if r.RegionCode == "US" {
+					used = append(used, i)
+					if i == 1 || i == 4 {
+						return nil, &ProxyRouteError{Message: "拨号异常"}
+					}
+					if i == 3 {
+						r.OnAttempt(AllocationAttempt{Accelerator: "G4", Outcome: "no_capacity", Position: 1, Total: 1, SlowRoute: slow})
+						if slow {
+							return nil, colab.ErrCLITimeoutNoAllocation
+						}
+					}
+				}
+				return nil, colab.ErrNoCapacity
+			}}, regions)
+			registerTestCLIAccount(t, env, "acc-r1")
+			env.svc.nowFunc = func() time.Time { return now.Add(time.Duration(offset.Load()) * time.Second) }
+			_, err := env.svc.StartTask(t.Context(), req, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []int{1, 3, 4}
+			if !slow {
+				want = append(want, 6)
+			}
+			if !slices.Equal(used, want) {
+				t.Fatalf("预期美国出口在 %v 轮使用，实际 %v", want, used)
+			}
+		})
+	}
 }

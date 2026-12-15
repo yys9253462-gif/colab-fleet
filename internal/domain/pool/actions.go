@@ -495,7 +495,6 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 
 	successfulChecks := 0
 	for _, acc := range accs {
-		res.ScannedAccounts++
 		candidates, err := s.scanCandidates(ctx, acc.id, activeMode)
 		if err != nil {
 			return res, err
@@ -514,6 +513,11 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		} else {
 			remotes, scanErr = s.operator.ScanRemoteAssignments(ctx, acc.id)
 		}
+		if errors.Is(scanErr, colab.ErrCLIProfileBusy) {
+			res.BusyAccounts++
+			continue
+		}
+		res.ScannedAccounts++
 		if scanErr != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」扫描未完成：%s", acc.alias, SanitizeLogError(scanErr.Error(), 120)))
 			if remotes == nil {
@@ -728,8 +732,8 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		}
 	}
 	err = writeAuditInTx(ctx, s.store.SQL, actor, "pool.orphan_scanned", "pool_nodes", status,
-		fmt.Sprintf("游离实例巡检已扫描 %d 个账号，实际登记 %d 个实例，出现 %d 项错误", res.ScannedAccounts, res.OrphansFound, len(res.Errors)),
-		map[string]any{"scanned_accounts": res.ScannedAccounts, "orphans_found": res.OrphansFound, "error_count": len(res.Errors)}, nowISO)
+		fmt.Sprintf("游离实例巡检已扫描 %d 个账号，暂缓 %d 个，实际登记 %d 个实例，出现 %d 项错误", res.ScannedAccounts, res.BusyAccounts, res.OrphansFound, len(res.Errors)),
+		map[string]any{"scanned_accounts": res.ScannedAccounts, "busy_accounts": res.BusyAccounts, "orphans_found": res.OrphansFound, "error_count": len(res.Errors)}, nowISO)
 	if err != nil {
 		res.Errors = append(res.Errors, fmt.Sprintf("写入巡检审计失败：%s", SanitizeLogError(err.Error(), 120)))
 	}

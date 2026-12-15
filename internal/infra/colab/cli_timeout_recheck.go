@@ -22,7 +22,8 @@ func (*timeoutNoAllocationError) Is(target error) bool { return target == ErrNoC
 var ErrCLITimeoutNoAllocation error = &timeoutNoAllocationError{}
 
 func cliNewTimedOut(err error) bool {
-	return !errors.Is(err, errCLINotStarted) && (errors.Is(err, ErrCLIAllocationTimeout) || errors.Is(err, context.DeadlineExceeded))
+	// 只有进程自行报告的远端请求超时允许进入连续空读复核。控制面截止或停机杀掉 new 时可能已分配。
+	return !errors.Is(err, errCLINotStarted) && errors.Is(err, ErrCLIAllocationTimeout)
 }
 
 type cliBillingBaseline struct {

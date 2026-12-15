@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type CLIIdentity struct {
@@ -144,6 +145,39 @@ func parseCLIUsage(output string) (*CCUInfo, error) {
 		return nil, errCLIReply
 	}
 	return &CCUInfo{CurrentBalance: balance, ConsumptionRateHourly: rate, AssignmentsCount: count}, nil
+}
+
+// TryScanInventory 使用同一把账号锁核对身份、清单和用量。抢卡复核占锁时跳过本次扫描，
+// 既不把等待锁算作命令超时，也不允许另一条申请在清单和用量之间插队。
+func (p *CLIProfile) TryScanInventory(ctx context.Context, email string) ([]CLIListedSession, *CCUInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	lease, ok, err := TryCLIEnvironmentLease(filepath.Join(p.home, ".nexus-operation.lock"))
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ok {
+		return nil, nil, ErrCLIProfileBusy
+	}
+	defer lease.Close()
+	idCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	id, err := p.whoAmI(idCtx)
+	cancel()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !strings.EqualFold(id.Email, email) {
+		return nil, nil, errors.New("CLI 环境当前登录的账号与登记邮箱不同")
+	}
+	sessions, err := p.sessions(ctx)
+	if err != nil || p.UsesWebADC() {
+		return sessions, nil, err
+	}
+	usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	info, err := p.usage(usageCtx)
+	return sessions, info, err
 }
 
 // sessions may prune stale alias records, so serialize it with state-changing commands across workers.

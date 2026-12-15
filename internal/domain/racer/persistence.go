@@ -357,9 +357,6 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	_ = json.Unmarshal([]byte(gpuJSON), &t.GPUPriority)
 	_ = json.Unmarshal([]byte(regJSON), &t.RegionCodes)
 	_ = json.Unmarshal([]byte(logsJSON), &t.Logs)
-	if len(t.Logs) > 0 {
-		t.applyConcurrency(t.Logs[len(t.Logs)-1])
-	}
 	if t.AccountIDs == nil {
 		t.AccountIDs = []string{}
 	}
@@ -392,6 +389,9 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	if finAt.Valid && finAt.String != "" {
 		v := finAt.String
 		t.FinishedAt = &v
+	}
+	if len(t.Logs) > 0 {
+		t.applyConcurrency(t.Logs[len(t.Logs)-1])
 	}
 	return t, nil
 }

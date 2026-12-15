@@ -123,7 +123,8 @@ type AllocateRequest struct {
 
 // AllocationAttempt 是分配器对当前出口一次卡型尝试的观察结果。HTTPStatus 为 0 时没有可归属的 HTTP 状态。
 type AllocationAttempt struct {
-	SlowRoute       bool // 本档分配超时，与是否有待核对实例分开处理
+	LateRelease     *AllocateResult `json:"-"` // 已完成双重核对的前次超时迟到卡，供统计以及清理同步纳管的记录
+	SlowRoute       bool            // 本档分配超时，与是否有待核对实例分开处理
 	Accelerator     string
 	Position        int
 	Total           int
