@@ -23,8 +23,14 @@ func (s *Service) flushRunningLog(parent context.Context, id string) {
 
 	run.flushMu.Lock()
 	defer run.flushMu.Unlock()
+	now := s.nowUTC()
 	s.mu.RLock()
 	if s.activeLogs[id] != run || len(run.entries) == 0 || run.entries[len(run.entries)-1].Seq <= run.savedSeq {
+		s.mu.RUnlock()
+		return
+	}
+	// 仅次数和最近时间变化时五分钟批量保存一次。新增记录与关键事件不受此限制。
+	if run.lastNewSeq <= run.savedSeq && !run.savedAt.IsZero() && now.Before(run.savedAt.Add(5*time.Minute)) {
 		s.mu.RUnlock()
 		return
 	}
@@ -46,4 +52,5 @@ func (s *Service) flushRunningLog(parent context.Context, id string) {
 		return
 	}
 	run.savedSeq = entries[len(entries)-1].Seq
+	run.savedAt = now
 }

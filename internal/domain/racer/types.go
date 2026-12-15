@@ -102,6 +102,7 @@ type MultiSlotRegionProvider interface {
 
 // AllocateRequest 为单路抢卡探测参数。
 type AllocateRequest struct {
+	ReviewBaseline *ReviewSnapshot         `json:"-"`
 	OnReviewClaim  func(ReviewClaim) error `json:"-"`
 	Shutdown       context.Context         // 服务生命周期，和本轮首胜触发的取消相互独立
 	ZeroCUT4       bool
@@ -206,6 +207,10 @@ func (e *ProxyRouteError) Error() string {
 
 // RacerLogEntry 描述单条结构化抢卡过程事件（落库并通过 SSE 推送）。
 type RacerLogEntry struct {
+	FirstSeq        int64  `json:"first_seq,omitempty" doc:"合并前首条日志的本机序号"`
+	RepeatCount     int    `json:"repeat_count,omitempty" doc:"同一等待或隔离原因的累计出现次数"`
+	LastTimestamp   string `json:"last_timestamp,omitempty" doc:"合并日志的最后出现时间"`
+	TruncatedBefore bool   `json:"truncated_before,omitempty" doc:"本组日志已裁剪过部分记录"`
 	InFlight        *int   `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，包含等待分配回执的出口"`
 	PeakConcurrency int    `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`
 	EventSource     string `json:"event_source,omitempty" doc:"事件来源实例本次启动的标识，空值为旧版事件"`

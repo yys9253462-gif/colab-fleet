@@ -860,19 +860,7 @@ func (s *Service) publishTaskEvent(ctx context.Context, ev RacerLogEntry, checkp
 		}
 		// 单纯的计数变化只实时推送，不挤占任务的 500 条可读日志。
 		if ev.Type != "concurrency" {
-			run.entries = append(run.entries, ev)
-			if len(run.entries) > MaxTaskLogEntries {
-				// 保留计费相关回执，后续大批跳过日志不能覆盖待核对信息。
-				drop := 0
-				for drop < len(run.entries)-1 && criticalTaskLog(run.entries[drop].Type) {
-					drop++
-				}
-				if drop == 0 || drop == len(run.entries)-1 {
-					run.entries = run.entries[1:]
-				} else {
-					run.entries = slices.Delete(run.entries, drop, drop+1)
-				}
-			}
+			ev = run.appendReadable(ev)
 		}
 	}
 	if s.recentEventsByMode == nil {
@@ -892,7 +880,7 @@ func (s *Service) publishTaskEvent(ctx context.Context, ev RacerLogEntry, checkp
 		s.enqueueBroadcastLocked(ev)
 	}
 	s.mu.Unlock()
-	if checkpoint && criticalTaskLog(ev.Type) {
+	if checkpoint && criticalTaskLog(ev.Type) && ev.RepeatCount == 0 {
 		s.flushRunningLog(ctx, ev.TaskID)
 	}
 	if local != nil {

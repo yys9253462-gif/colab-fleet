@@ -1,6 +1,9 @@
 package racer
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // ReviewProvider 只读核对账号。仅向引擎返回经申请线索核实的新实例，由引擎统一决定入池或释放。
 type ReviewProvider interface {
@@ -16,6 +19,9 @@ type ReviewRequest struct {
 
 // ReviewClaim 可在申请前写入并在重启后恢复。不能包含凭据、地址或响应正文。
 type ReviewClaim struct {
+	PostIntent bool      // 旧网页已通过预检并登记待发送的 POST，单纯 GET 复用不作归属证明。
+	ObservedAt time.Time // 本轮首次登记申请的时间，复核不能刷新这个时间戳。
+
 	Resolved     bool   // 已收到明确的未分配回执，可删除此线索。
 	Kind         string // cli、legacy 或 public
 	Name         string // CLI 会话名
@@ -27,6 +33,8 @@ type ReviewClaim struct {
 }
 
 type ReviewSnapshot struct {
+	Registered []string `json:"-"` // 当前账号显卡池已登记的端点，仅用于同步基线、避免重复认领。
+
 	BoundClaims []ReviewClaim `json:"-"` // 与 Owned 一一对应，持久化后才能入池或退卡。
 	Owner       string        // 登记身份的不可逆摘要，重绑其他账号时不能继承所有权。
 	Kind        string

@@ -80,10 +80,15 @@ func (s *Service) persistWinnerNode(
 				return err
 			}
 		}
-		// 胜出结果与节点入池在同一事务中提交，避免与任意副本的停止指令产生竞态。
+		// 不限轮数任务的停止只禁止继续派发。已经获得的胜卡允许在收尾期原子入池；
+		// 必须仍是原执行者，不能覆盖已经结束或已交出执行权的任务。
 		commitWinner := func(id string) error {
+			guard := "status IN " + ActiveTaskStatusesSQL
+			if req.MaxAttempts == 0 && !req.ZeroCUT4 {
+				guard = "(" + guard + " OR (status='cancelled' AND finished_at IS NULL AND max_attempts=0 AND zero_cu_t4=0 AND owner_id<>''))"
+			}
 			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?
-				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND status IN `+ActiveTaskStatusesSQL, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID, s.eventSource)
+				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+guard, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID, s.eventSource)
 			if err != nil {
 				return err
 			}
@@ -194,42 +199,6 @@ func (s *Service) persistWinnerNode(
 		return commitWinner(nodeID)
 	})
 	return nodeID, err
-}
-
-func criticalTaskLog(kind string) bool {
-	return kind == "release_unconfirmed" || kind == "winner_pending"
-}
-
-// 列表按发生顺序保留最后的任务结果和两类关键回执。
-func taskLogTail(logs []RacerLogEntry, limit int) []RacerLogEntry {
-	if len(logs) <= limit {
-		return logs
-	}
-	if limit <= 0 {
-		return nil
-	}
-	unconfirmed, pending := -1, -1
-	for i := len(logs) - 1; i >= 0 && (unconfirmed < 0 || pending < 0); i-- {
-		switch logs[i].Type {
-		case "release_unconfirmed":
-			if unconfirmed < 0 {
-				unconfirmed = i
-			}
-		case "winner_pending":
-			if pending < 0 {
-				pending = i
-			}
-		}
-	}
-	start := len(logs) - limit
-	tail := make([]RacerLogEntry, 0, limit)
-	for _, idx := range []int{min(unconfirmed, pending), max(unconfirmed, pending)} {
-		if idx >= 0 && idx < start && len(tail)+1 < limit {
-			tail = append(tail, logs[idx])
-			start++
-		}
-	}
-	return append(tail, logs[start:]...)
 }
 
 func (s *Service) persistTaskState(

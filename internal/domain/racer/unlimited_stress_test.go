@@ -44,6 +44,10 @@ func (c *busyReadConn) QueryContext(ctx context.Context, query string, args []dr
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 func TestUnlimitedFaultSequenceAcrossRestart(t *testing.T) {
+	t.Run("胜卡入池时挂起", TestR41WinnerSurvivesSuspendOrStop)
+	t.Run("持卡重启", stressRestartWithPoolCard)
+	t.Run("旧线索后用户新开同型卡", stressManualAfterStable)
+	t.Run("连续无法核对A100", stressUnknownA100Backoff)
 	synctest.Test(t, func(t *testing.T) {
 		var seq, charged, peak, checks atomic.Int32
 		a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
@@ -62,9 +66,8 @@ func TestUnlimitedFaultSequenceAcrossRestart(t *testing.T) {
 		}
 		exec("CREATE TABLE observed_states(s TEXT); CREATE TRIGGER trace_race AFTER UPDATE OF status ON racer_tasks BEGIN INSERT INTO observed_states VALUES(NEW.status); END")
 		a.read = func(q ReviewRequest) (ReviewSnapshot, error) {
-			if q.Baseline != nil {
-				checks.Add(1)
-			}
+			// 已闭合的线索不能带入重启后的第一次基线读取。
+			checks.Add(1)
 			return ReviewSnapshot{Kind: "cli"}, nil
 		}
 		charge := func() {
@@ -143,7 +146,7 @@ func TestUnlimitedFaultSequenceAcrossRestart(t *testing.T) {
 			synctest.Wait()
 		}
 		got, err := next.GetTask(t.Context(), row.ID)
-		if err != nil || got.Status != "succeeded" || seq.Load() != 7 || peak.Load() != 1 || charged.Load() != 1 || checks.Load() <= before {
+		if err != nil || got.Status != "succeeded" || seq.Load() != 7 || peak.Load() != 1 || charged.Load() != 1 || checks.Load() != before+1 {
 			t.Fatalf("重启后状态 %s，申请 %d，最大计费卡 %d，当前 %d，复核 %d，错误 %v", got.Status, seq.Load(), peak.Load(), charged.Load(), checks.Load()-before, err)
 		}
 		for _, event := range []string{"release_unconfirmed", "round_waiting", "winner_retry", "task_resumed", "winner_locked"} {

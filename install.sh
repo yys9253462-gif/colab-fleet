@@ -867,7 +867,8 @@ health() {
     awk -v addr="127.0.0.1:$port" -v owner="pid=$pid," '$4==addr && index($0,owner){ok=1} END{exit !ok}' || return 1
   curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/health" |
     python3 -I -c 'import json,sys; h=json.load(sys.stdin); norm=lambda v: v[1:] if v.startswith("v") else v; sys.exit(h["status"]!="ok" or (sys.argv[1]!="" and norm(h["version"])!=norm(sys.argv[1])))' "$1" &&
-    curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/ready" >/dev/null
+    curl -q --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$port/api/ready" |
+    python3 -I -c 'import json,sys; sys.exit(json.load(sys.stdin).get("ready") is not True)'
 }
 wait_health() {
   local attempt; for attempt in {1..30}; do
@@ -2221,11 +2222,13 @@ try:
                 "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring') LIMIT 1"
             ).fetchone():
                 sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
-        blockers()
-        if modern and phase in ("request","verify"):
-            if phase=="request" and db.execute("SELECT 1 FROM racer_tasks WHERE "+eligible+" LIMIT 1").fetchone():
+        if phase!="approved":
+            blockers()
+        if modern and phase in ("request","verify","approved"):
+            if phase in ("request","approved") and db.execute("SELECT 1 FROM racer_tasks WHERE "+eligible+" LIMIT 1").fetchone():
                 # 由服务账号写入交接请求，禁止用 root 更改运行库及 WAL 的属主。
-                print("正在挂起不限轮数抢卡，等待在途申请与退卡完成。", flush=True)
+                if phase=="request":
+                    print("正在挂起不限轮数抢卡，等待在途申请与退卡完成。", flush=True)
                 pid = os.fork()
                 if pid==0:
                     try:
@@ -2238,13 +2241,20 @@ try:
                             os.setgid(user.pw_gid)
                             os.setuid(user.pw_uid)
                         with closing(sqlite3.connect(src.as_uri()+"?mode=rw",uri=True,timeout=5)) as writer:
-                            writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE "+eligible,(int(time.time())+300,))
+                            if phase=="approved":
+                                writer.execute("UPDATE racer_tasks SET suspend_requested=-1 WHERE "+eligible+" AND "+paused,(0,))
+                            else:
+                                writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE "+eligible,(int(time.time())+300,))
                             writer.commit()
                         os._exit(0)
                     except BaseException:
                         os._exit(1)
                 if os.waitpid(pid,0)[1]:
+                    if phase=="approved":
+                        sys.exit("安装器：未能提前解除挂起，任务将在租约到期后恢复。")
                     sys.exit("安装器：无法通知抢卡任务挂起，未切换程序。")
+            if phase=="approved":
+                sys.exit(0)
             until = time.monotonic() + (240 if phase=="request" else 0)
             while db.execute("SELECT 1 FROM racer_tasks WHERE "+eligible+" AND NOT ("+paused+") LIMIT 1",(int(time.time()),)).fetchone():
                 if time.monotonic()>=until:
@@ -2391,6 +2401,10 @@ upgrade() {
   cp -- "$app/colab-nexus" "$dest/colab-nexus"; cp -a -- "$conf" "$dest/config"
   check_database "$dest/nexus_v2.db"
   install -m 0755 "$tmp/binary" "$app/colab-nexus.new"; check_database
+  # 验证期间阻止候选程序续跑和新派发，即使旧租约在慢探针期间到期。
+  local validation_fd
+  exec {validation_fd}<"$app/colab-nexus.new"
+  flock -xn "$validation_fd" || die '无法锁定升级验证窗口，保留原程序。'
   mv -fT "$app/colab-nexus.new" "$app/colab-nexus"
   if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
     local database_result
@@ -2403,7 +2417,10 @@ upgrade() {
     die "升级失败，旧程序已还原但健康检查仍异常。$database_result。备份 $dest"
   fi
   install -m 0755 "$tmp/install.sh" "$app/install.sh.new"; mv -fT "$app/install.sh.new" "$app/install.sh"
-  save tag "$tag"; say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"
+  save tag "$tag"
+  pause_races=approved check_database || say '已通过升级验证，抢卡将按原租约恢复。'
+  exec {validation_fd}<&-
+  say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"
   if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
 }
 # 更新请求只能包含稳定版本号。下载地址、维护程序、锁、状态和 systemd 单元均由 root 管理。

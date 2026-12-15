@@ -2045,3 +2045,40 @@ test("14-P2-13：AccountTransferPanel 跨登录中止旧传输并重建 AbortCon
     scope.stop();
   }
 });
+
+test("抢卡等待多次更新在回放和实时流中只显示一次", () => {
+  const event = {
+    task_id: "waiting", event_source: "local", type: "round_waiting", seq: 7,
+    message: "等待核对，30 秒后复查。", timestamp: "2026-12-15T00:00:00Z"
+  };
+  const props = vue.reactive({ taskId: "waiting", mode: "simulation", seedLogs: [event], winDurations: new Map() });
+  let receive;
+  const scope = vue.effectScope();
+  try {
+    const term = scope.run(() => loadSfcSetup(
+      "features/racer/RacerLogTerminal.vue",
+      ["visibleLines", "copyableLogsText"],
+      {
+        vue: { ...vue, onBeforeUnmount: () => {} },
+        "@/shared/api/client": { getStoredToken: () => "", handleUnauthorizedResponse: () => {} },
+        "@/shared/api/useEventStream": { useEventStream: options => {
+          receive = data => options.onMessage({ event: "racer", data });
+          return { status: vue.ref("open"), errorMessage: vue.ref("") };
+        } },
+        "@/shared/stores/uiStore": { useUiStore: () => ({ privacyMask: false }) },
+        "@/shared/utils/format": formatUtil
+      },
+      { window: { setInterval: () => 1, clearInterval: () => {} }, defineProps: () => props, defineEmits: () => () => {} }
+    ));
+    const merged = { ...event, seq: 44, first_seq: 7, repeat_count: 8, last_timestamp: "2026-12-15T06:00:00Z" };
+    receive(merged);
+    receive(event);
+    assert.equal(term.visibleLines.value.length, 1);
+    assert.match(term.copyableLogsText.value, /累计 8 次/);
+    assert.equal(term.visibleLines.value[0].timestamp, merged.last_timestamp);
+    props.seedLogs = [{ ...merged, seq: 45, repeat_count: 9 }];
+    assert.match(term.copyableLogsText.value, /累计 9 次/);
+  } finally {
+    scope.stop();
+  }
+});

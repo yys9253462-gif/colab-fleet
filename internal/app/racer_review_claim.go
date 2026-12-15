@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
@@ -21,8 +22,16 @@ func (a *cardAttempt) trackClaim(req racer.AllocateRequest, c racer.ReviewClaim)
 	if c.Region == "" {
 		c.Region = req.RegionCode
 	}
+	if b := req.ReviewBaseline; b != nil {
+		a.receipt.ReviewEndpoints = b.Endpoints
+		a.receipt.ReviewRate = b.Rate
+	}
 	mark := &allocationClaim{claim: c}
 	a.receipt.RecordClaim = func(endpoint, op string) error {
+		mark.claim.PostIntent = mark.claim.Kind == "legacy"
+		if mark.claim.ObservedAt.IsZero() {
+			mark.claim.ObservedAt = time.Now().UTC()
+		}
 		mark.claim.Endpoint = endpoint
 		mark.claim.Operation = op
 		if err := req.OnReviewClaim(mark.claim); err != nil {
@@ -50,9 +59,13 @@ func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.Alloc
 	if c == nil || !c.recorded || err == nil || errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
 		return nil
 	}
+	// 超时复核暂时无新增、或代理中断，都不能证明创建请求没有到达云端。
+	if errors.Is(err, colab.ErrCLIProxyFailed) || errors.Is(err, colab.ErrCLITimeoutNoAllocation) {
+		return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
+	}
 	if receipt.Started && !errors.Is(err, colab.ErrNoCapacity) && !errors.Is(err, colab.ErrAuth) && !errors.Is(err, colab.ErrBillingRestricted) &&
 		!errors.Is(err, colab.ErrRateLimit) && !errors.Is(err, colab.ErrTooManyAssignments) && !errors.Is(err, colab.ErrAcceleratorRejected) &&
-		!errors.Is(err, colab.ErrCLIProxyFailed) && !(receipt.HTTPStatus >= 400 && receipt.HTTPStatus < 500) {
+		!(receipt.HTTPStatus >= 400 && receipt.HTTPStatus < 500) {
 		var op *colab.RuntimeOperationError
 		if !errors.As(err, &op) {
 			return colab.ErrRuntimeCleanupUnconfirmed

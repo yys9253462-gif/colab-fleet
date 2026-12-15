@@ -47,7 +47,11 @@ PY
 
 wait_health(){
   [[ $(cat "$state/running") == "$1" ]] || return 1
-  if [[ $1 == "$tag" ]]; then [[ $scenario == ip ]]; return; fi
+  if [[ $1 == "$tag" ]]; then
+    # 新版健康检查运行时，独立进程不得拿到恢复许可。
+    if ! flock -sn "$app/colab-nexus" true; then touch "$state/guarded"; fi
+    [[ $scenario == ip ]]; return
+  fi
   # 旧程序只能处理迁移前的库。
   python3 -I - "$data/nexus_v2.db" <<'PY' || return 1
 import sqlite3, sys
@@ -85,6 +89,7 @@ PY
   rc=$?
   set -e
   [[ $rc == 1 && $(saved tag) == v1.0.0 ]]
+  [[ -f $state/guarded ]] || { echo '新版未通过健康和入口验证前已有恢复许可'; return 1; }
   if [[ $scenario == stop-failed || $scenario == bad-backup || $scenario == unsafe-sidecar ]]; then
     [[ $(cat "$state/events") == $'restart\nstop' && ! -e $state/healthy ]]
     grep -q '未启动旧程序' "$state/result"

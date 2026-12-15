@@ -4928,9 +4928,16 @@ export interface components {
             event_source?: string;
             /**
              * Format: int64
+             * @description 合并前首条日志的本机序号
+             */
+            first_seq?: number;
+            /**
+             * Format: int64
              * @description 当前在途显卡申请路数，包含等待分配回执的出口
              */
             in_flight?: number;
+            /** @description 合并日志的最后出现时间 */
+            last_timestamp?: string;
             /** @description 中文过程说明 */
             message: string;
             /** @description 事件所属运行模式（live 或 simulation） */
@@ -4946,6 +4953,11 @@ export interface components {
             region?: string;
             /**
              * Format: int64
+             * @description 同一等待或隔离原因的累计出现次数
+             */
+            repeat_count?: number;
+            /**
+             * Format: int64
              * @description 单调递增事件序号
              */
             seq: number;
@@ -4953,6 +4965,8 @@ export interface components {
             task_id: string;
             /** @description 发生时间（UTC ISO8601） */
             timestamp: string;
+            /** @description 本组日志已裁剪过部分记录 */
+            truncated_before?: boolean;
             /** @description 事件类型 */
             type: string;
         };

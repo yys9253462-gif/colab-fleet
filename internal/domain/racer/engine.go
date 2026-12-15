@@ -237,6 +237,24 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 	var roundStarted time.Time
 	releaseAllocated := func(result *AllocateResult, reviewed bool) (bool, error, error) {
+		if continuous != nil && s.clustered {
+			// 远端停卡无法随事务回滚。先用同一条件更新续租，失权或写库异常时交给接管者核对。
+			check, done := context.WithTimeout(context.WithoutCancel(taskCtx), 4*time.Second)
+			n, err := s.touchOwnerHeartbeat(check, taskID)
+			done()
+			if err != nil || n != 1 {
+				return false, nil, errors.New("无法确认当前任务执行权，暂缓释放并等待核对")
+			}
+		}
+		if continuous != nil {
+			held, err := continuous.registered(taskCtx, result)
+			if err != nil {
+				return false, nil, err
+			}
+			if held {
+				return false, nil, errInPool
+			}
+		}
 		isCLI := result.CLISessionName != "" && mode == string(core.ModeLive)
 		relID := s.trackActiveRelease(taskID, result.AccountID, result.ColabEndpoint, result.AllocatedRegion, isCLI)
 		defer s.untrackActiveRelease(relID)
@@ -251,6 +269,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 	reportRelease := func(done releaseOutcome) {
 		card := done.card
+		if errors.Is(done.releaseErr, errInPool) {
+			continuous.released(card.AccountID, card.ColabEndpoint)
+			emitFinal("account_cooldown_skip", "该实例已由显卡池管理，未重复释放。", card.AccountID, "", card.AllocatedRegion, attempt)
+			return
+		}
 		if !done.verified {
 			detail := fmt.Sprintf("Google 尚未确认释放运行时 %s。", card.ColabEndpoint)
 			if done.releaseErr != nil {
@@ -282,6 +305,22 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	noCapacityStreak := make(map[string]int)
 	noCapacityHinted := make(map[string]bool)
 
+	// 显存不可核验与普通网络故障分开退避。只有实际识别出硬件后才重置计数。
+	hardwarePenalty := func(id, region string, target *DispatchTarget, why string) {
+		count, d := continuous.coolUnknown(id)
+		if target != nil && target.Candidate != nil && !target.Candidate.IsDirect {
+			breaker.penalizeHardware(target.Candidate.NodeID, target.Slot, attempt, s.nowUTC())
+		}
+		reason := fmt.Sprintf("账号「%s」%s，暂停该账号和出口 %d 秒。", continuous.accountLabel(id), why, int(d.Seconds()))
+		emit("account_cooldown_skip", reason, id, "", region, attempt)
+		if continuous.dueAlert("hardware:" + id) {
+			emit("racer_wait_alert", reason, id, "", region, attempt)
+		}
+		if count >= 3 {
+			continuous.isolate(id, s.nowUTC().Add(d))
+			announceReview(id, "连续多次无法核实显卡型号或显存")
+		}
+	}
 	var nowISO string
 	for winner != nil || untilSuccess || attempt < req.MaxAttempts {
 		if winner != nil {
@@ -307,17 +346,19 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					reportRelease(releaseOutcome{card: card, kind: "duplicate_released", reason: "已双重核对并释放另一账号的迟到重复卡。", verified: ok, localErr: localErr, releaseErr: relErr})
 				}
 			}
+			// 挂起、用户停止和临时心跳故障均只停止派发，不打断已取得的胜卡入池。
+			settleCtx, stopSettlement := context.WithTimeout(context.WithoutCancel(taskCtx), 30*time.Second)
 			var saveErr error
 			var node string
 			for i := 0; i < 3; i++ {
 				if i > 0 {
 					emit("winner_retry", fmt.Sprintf("等待重试入池，第 %d 次尝试。", i+1), winner.account.id, "", "", attempt)
-					if !sleepWithCancel(taskCtx, time.Duration(i)*time.Second) {
-						saveErr = taskCtx.Err()
+					if !sleepWithCancel(settleCtx, time.Duration(i)*time.Second) {
+						saveErr = settleCtx.Err()
 						break
 					}
 				}
-				saveCtx, stop := context.WithTimeout(taskCtx, 8*time.Second)
+				saveCtx, stop := context.WithTimeout(settleCtx, 8*time.Second)
 				nowISO = core.UTCNowISO()
 				node, saveErr = s.persistWinnerNode(saveCtx, taskID, winner, req, autoKeepAlive, kaInterval, nowISO)
 				stop()
@@ -325,6 +366,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					break
 				}
 			}
+			stopSettlement()
 			if saveErr == nil {
 				winner.res.RuntimeID = node
 				finalStatus = "succeeded"
@@ -334,7 +376,18 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				emitFinal("racer_wait_alert", "等待重试入池：显卡登记失败，将核对释放结果后再申请。", winner.account.id, "", "", attempt)
 			}
 			// 事务提交结果可能因断线而未知，不能仅凭返回值把已登记的胜卡释放。
-			committed, ownerLost := continuous.checkWinner(taskCtx, waitFor)
+			committed, ownerLost, checkErr := continuous.checkWinner(taskCtx)
+			if checkErr != nil {
+				// 一次核对窗口失败后不能把未知结果当作易主，下一次仍尝试登记同一张卡。
+				// 服务整体退出时由启动复核接手；升级和停止本身不取消这个等待。
+				emitFinal("round_waiting", "等待数据库恢复，保留已取得的胜卡并重新核对入池结果。", winner.account.id, "", "", attempt)
+				if !sleepWithCancel(s.shutdownContext(), continuous.pause("winner-db")) {
+					winner = nil
+					finalStatus = "cancelled"
+					break
+				}
+				continue
+			}
 			if committed != "" {
 				winner.res.RuntimeID = committed
 				finalStatus = "succeeded"
@@ -397,11 +450,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					continue
 				}
 				if item.clear {
-					rec.Isolated = false
-					rec.Until = time.Time{}
-					rec.Unknown = 0
-					if err := continuous.saveLocked(taskCtx); err != nil {
-						rec.Isolated = true
+					if !continuous.closeReview(item) {
 						continue
 					}
 					emit("account_resumed", "已连续三次确认实例与计费无新增，恢复该账号申请。", id, "", "", attempt)
@@ -417,7 +466,28 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						continue
 					}
 					seenCards[card.ColabEndpoint] = true
-					if winner == nil && taskCtx.Err() == nil && allocationRejection(priorities, req.MinVRAMGB, card) == "" {
+					if held, err := continuous.registered(taskCtx, card); err != nil || held {
+						if err != nil {
+							announceReview(id, "显卡池状态暂不可读，稍后再核对")
+						} else {
+							continuous.released(id, card.ColabEndpoint)
+							emit("account_cooldown_skip", "已由显卡池纳管的实例不再认领或释放。", id, "", card.AllocatedRegion, attempt)
+						}
+						continue
+					}
+					if winner == nil && cannotIdentify(card) {
+						if rec.Measuring == nil {
+							rec.Measuring = make(map[string]bool)
+						}
+						first := !rec.Measuring[card.ColabEndpoint]
+						rec.Measuring[card.ColabEndpoint] = true
+						hardwarePenalty(id, card.AllocatedRegion, nil, "复核时暂未测得显卡型号或容量")
+						// 保留首次测量失败的候选，下一次只重测该端点，不能先退卡再申请。
+						if first {
+							continue
+						}
+					}
+					if winner == nil && allocationRejection(priorities, req.MinVRAMGB, card) == "" {
 						winner = &winnerEntry{account: candidateAccount{id: id, alias: continuous.accountLabel(id)}, res: card}
 						emitFinal("winner_pending", "已找回本任务的达标实例，正在核对入池。", id, "", card.AllocatedRegion, attempt)
 						continue
@@ -678,6 +748,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					id := tg.Account.id
 					action, _ := preparations.LoadOrStore(id, sync.OnceValue(func() error { return continuous.prepare(roundCtx, id) }))
 					err = action.(func() error)()
+					allocReq.ReviewBaseline = continuous.request(id).Baseline
 					allocReq.OnReviewClaim = func(x ReviewClaim) error { return continuous.claim(id, x) }
 					if err == nil && continuous.blocked(id) {
 						err = context.Canceled
@@ -780,6 +851,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if out.err != nil {
 				if req.ZeroCUT4 {
 					failureReason = SanitizeErrorText(out.err.Error(), 280)
+				}
+				if continuous != nil && errors.Is(out.err, colab.ErrAllocationSuspended) {
+					emitFinal("gpu_skipped", "任务挂起中，本次申请未发出。", out.target.Account.id, "", regionLabel, attempt)
+					continue
+				}
+				if continuous != nil && errors.Is(out.err, colab.ErrAllocationClaimBusy) {
+					continuous.cooldown(out.target.Account.id, continuous.pause("db"))
+					emit("round_waiting", "等待数据库恢复，创建许可尚未保存，本次未申请。", out.target.Account.id, "", regionLabel, attempt)
+					continue
 				}
 				if errors.Is(out.err, colab.ErrRuntimeCleanupUnconfirmed) {
 					// The provider may still be provisioning a billable runtime. Do not
@@ -948,7 +1028,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if regionLabel != "" && out.res.AllocatedRegion == "" {
 				out.res.AllocatedRegion = regionLabel
 			}
-			if taskCtx.Err() != nil {
+			if taskCtx.Err() != nil && (continuous == nil || out.rejection != "") {
 				reap(out.res, "cancelled_runtime_released", "已确认释放取消时刚创建的运行时。")
 				continue
 			}
@@ -962,28 +1042,23 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」的迟到 A100 已自动释放并复核", out.target.Account.alias))
 				continue
 			}
-			if continuous != nil && strings.TrimSpace(out.res.GPUType) != "" && !(out.res.GPUType == "A100" && out.res.VerifiedVRAMGB <= 0) {
+			if continuous != nil && !cannotIdentify(out.res) {
+				if c := out.target.Candidate; c != nil {
+					delete(breaker.hardware, c.NodeID)
+				}
 				continuous.mu.Lock()
 				continuous.record(key.accountID).Unknown = 0
 				continuous.mu.Unlock()
 			}
 			if reason := out.rejection; reason != "" {
 				downgradeRejects++
-				if req.ZeroCUT4 || strings.TrimSpace(out.res.GPUType) == "" || (out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0) {
+				if req.ZeroCUT4 || cannotIdentify(out.res) {
 					if continuous == nil {
 						untilSuccess = false
 						req.MaxAttempts = attempt
 						failureReason = reason + "，本次实例已确认释放。请检查云端运行时连接后重试。"
 					} else {
-						count := continuous.coolUnknown(key.accountID)
-						if cand := out.target.Candidate; cand != nil && !cand.IsDirect {
-							breaker.trip(cand.NodeID, out.target.Slot, attempt, out.dialerGen, s.nowUTC())
-						}
-						emit("account_cooldown_skip", "显卡型号或显存暂时无法核实，暂停该账号和出口 30 秒。", key.accountID, "", regionLabel, attempt)
-						if count >= 3 {
-							continuous.isolate(key.accountID, s.nowUTC().Add(30*time.Second))
-							announceReview(key.accountID, "连续三次无法核实显卡型号或显存")
-						}
+						hardwarePenalty(key.accountID, regionLabel, &out.target, "显卡型号或显存暂时无法核实")
 					}
 				}
 				reap(out.res, "downgrade_rejected", fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason))

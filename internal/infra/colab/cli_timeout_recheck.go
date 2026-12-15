@@ -44,6 +44,10 @@ func (r *cliRecheckReader) readUsage(ctx context.Context) (*CCUInfo, error) {
 }
 
 func (r *cliRecheckReader) billingBaseline(ctx context.Context, rows []CLIListedSession) *cliBillingBaseline {
+	return r.readBaseline(ctx, rows, false)
+}
+
+func (r *cliRecheckReader) readBaseline(ctx context.Context, rows []CLIListedSession, knownAnonymous bool) *cliBillingBaseline {
 	info, err := r.readUsage(ctx)
 	if err != nil {
 		return nil
@@ -53,7 +57,7 @@ func (r *cliRecheckReader) billingBaseline(ctx context.Context, rows []CLIListed
 	}
 	b := &cliBillingBaseline{known: make(map[string]string, len(rows)), rate: info.ConsumptionRateHourly}
 	for _, s := range rows {
-		if s.Name == "" {
+		if s.Name == "" && !knownAnonymous {
 			return nil
 		}
 		b.known[s.Endpoint] = s.Name
@@ -112,4 +116,22 @@ func (r *cliRecheckReader) checkTimeout(ctx context.Context, rows []CLIListedSes
 		return rows, false, err
 	}
 	return rows, true, nil
+}
+
+// 持有账号锁时再比对完整的端点集合与官方费率。未提供基线的旧调用方仍然要求空清单。
+func (r *AllocationReceipt) baselineMatches(b *cliBillingBaseline, local map[string]CLIListedSession) bool {
+	if b == nil || len(b.known) != len(r.ReviewEndpoints) || b.rate != r.ReviewRate {
+		return false
+	}
+	for _, ep := range r.ReviewEndpoints {
+		if _, ok := b.known[ep]; !ok {
+			return false
+		}
+	}
+	for name, row := range local {
+		if server, ok := b.known[row.Endpoint]; !ok || server != name {
+			return false
+		}
+	}
+	return true
 }

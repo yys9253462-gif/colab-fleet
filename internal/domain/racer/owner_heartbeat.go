@@ -29,11 +29,14 @@ func (s *Service) watchOwner(ctx context.Context, id string, cancel context.Canc
 		case <-ctx.Done():
 			return
 		case <-checkpoint.C:
-			s.flushRunningLog(ctx, id)
+			// 另一副本可能在本实例处于最长五分钟退避时发出停止。先核对再刷日志。
+			var status, owner string
 			var requested int64
-			if err := s.store.Reader().QueryRowContext(ctx, "SELECT suspend_requested FROM racer_tasks WHERE id=? AND owner_id=?", id, s.eventSource).Scan(&requested); err == nil && requested > 0 {
+			if err := s.store.Reader().QueryRowContext(ctx, "SELECT status,owner_id,suspend_requested FROM racer_tasks WHERE id=?", id).Scan(&status, &owner, &requested); err == nil &&
+				(status == "cancelled" || requested > 0 || (owner != "" && owner != s.eventSource)) {
 				cancel()
 			}
+			s.flushRunningLog(ctx, id)
 		case <-tick.C:
 			check, stop := context.WithTimeout(ctx, 10*time.Second)
 			n, err := s.touchOwnerHeartbeat(check, id)
@@ -45,8 +48,9 @@ func (s *Service) watchOwner(ctx context.Context, id string, cancel context.Canc
 				}
 				last = s.nowUTC()
 			} else if s.clustered && s.nowUTC().Sub(last) > staleOwnerLimit/2 {
+				// 只停止派发。watchOwner 在执行者实际退出时由 stopOwner 结束，
+				// 期间仍需继续续租，防止迟到回执同时被另一实例复核和处置。
 				cancel()
-				return
 			}
 		}
 	}
@@ -79,6 +83,9 @@ func (s *Service) RunSuspendedRecovery(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		if err := s.settleOrphanedStops(ctx); err != nil && ctx.Err() == nil {
+			log.Print("结束已退出执行者的停止记录失败，稍后重试")
+		}
 		if _, err := s.resumeAvailable(ctx, false); err != nil && ctx.Err() == nil {
 			log.Print("恢复已挂起任务失败，稍后重试")
 		}

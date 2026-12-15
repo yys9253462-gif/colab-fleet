@@ -7,16 +7,22 @@ import (
 	"time"
 )
 
+// 已确认没有发出创建请求，不能送入云端待核对或归咎于代理。
+var ErrAllocationSuspended = errors.New("抢卡任务挂起中，未发出申请")
+var ErrAllocationClaimBusy = errors.New("暂时无法写入申请线索，未发出申请")
+
 // AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
 type AllocationReceipt struct {
 	// 仅不限轮数的抢卡任务启用。创建前落盘身份线索，失败必须阻断创建。
-	RecordClaim    func(endpoint, operation string) error `json:"-"`
-	LateReleases   []CLIListedSession                     `json:"-"` // 本次申请前已按归属核对和释放的上一档或上一轮迟到卡
-	CleanupWarning string                                 // 归属确认之外的额外风险，不包含实例标识
-	StopRetry      bool                                   // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
-	TimedOut       bool                                   // 已发出的 CLI 分配超时，核对结果另行判定
-	Started        bool
-	HTTPStatus     int
+	ReviewEndpoints []string                               `json:"-"`
+	ReviewRate      float64                                `json:"-"`
+	RecordClaim     func(endpoint, operation string) error `json:"-"`
+	LateReleases    []CLIListedSession                     `json:"-"` // 本次申请前已按归属核对和释放的上一档或上一轮迟到卡
+	CleanupWarning  string                                 // 归属确认之外的额外风险，不包含实例标识
+	StopRetry       bool                                   // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
+	TimedOut        bool                                   // 已发出的 CLI 分配超时，核对结果另行判定
+	Started         bool
+	HTTPStatus      int
 }
 
 func (r *AllocationReceipt) canReview() bool { return r != nil && r.RecordClaim != nil }
@@ -27,6 +33,9 @@ func (r *AllocationReceipt) record(endpoint, operation string) error {
 	}
 	if err := r.RecordClaim(endpoint, operation); err != nil {
 		r.StopRetry = true
+		if !r.Started && (errors.Is(err, ErrAllocationSuspended) || errors.Is(err, ErrAllocationClaimBusy)) {
+			return err
+		}
 		return errors.Join(ErrRuntimeCleanupUnconfirmed, err)
 	}
 	return nil

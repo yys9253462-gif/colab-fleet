@@ -22,10 +22,11 @@ func (s *Service) suspendIfNeeded(taskID string, logs []RacerLogEntry) bool {
 	defer cancel()
 	var status, owner string
 	var until int64
-	err := s.store.Reader().QueryRowContext(ctx, "SELECT status,owner_id,suspend_requested FROM racer_tasks WHERE id=?", taskID).Scan(&status, &owner, &until)
+	err := db.RunWithRetry(ctx, 3, func() error {
+		return s.store.Reader().QueryRowContext(ctx, "SELECT status,owner_id,suspend_requested FROM racer_tasks WHERE id=?", taskID).Scan(&status, &owner, &until)
+	})
 	if err != nil {
-		log.Printf("[星穹二代] 未能核对任务 %s 的停止原因，保留恢复记录", taskID)
-		return true
+		return s.settleStoppedAfterReadError(taskID, logs)
 	}
 	if owner != s.eventSource {
 		return true
@@ -65,13 +66,43 @@ func (s *Service) suspendIfNeeded(taskID string, logs []RacerLogEntry) bool {
 	}
 	if changed == 0 {
 		// 与用户停止指令交错时，交给原终态分支结束收尾。
-		return s.store.Reader().QueryRowContext(ctx, "SELECT status FROM racer_tasks WHERE id=? AND owner_id=?", taskID, s.eventSource).Scan(&status) != nil || status != "cancelled"
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT status FROM racer_tasks WHERE id=? AND owner_id=?", taskID, s.eventSource).Scan(&status); err != nil {
+			return s.settleStoppedAfterReadError(taskID, logs)
+		}
+		return status != "cancelled"
 	}
 	return true
 }
 
+// 只读连接持续出错时，用独立写入窗口核实用户停止指令，不能把升级挂起或已转移的任务改为取消。
+func (s *Service) settleStoppedAfterReadError(taskID string, logs []RacerLogEntry) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	raw, _ := json.Marshal(logs)
+	tail, _ := json.Marshal(taskLogTail(logs, listHistoryTaskMaxLogs))
+	var changed int64
+	err := db.RunWithRetry(ctx, 5, func() error {
+		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=?,logs_json=?,logs_tail_json=?
+            WHERE id=? AND owner_id=? AND status='cancelled' AND finished_at IS NULL`, core.UTCNowISO(), string(raw), string(tail), taskID, s.eventSource)
+		if err != nil {
+			return err
+		}
+		changed, err = result.RowsAffected()
+		return err
+	})
+	if err != nil || changed == 0 {
+		log.Printf("[星穹二代] 未能确认任务 %s 为本机手动停止，保留原记录以供恢复", taskID)
+		return true
+	}
+	// 回到原终态流程以保留 task_cancelled 事件和审计。即使再次故障，名额也已释放。
+	return false
+}
+
 // resumeTask 在原 ID 下接管，旧执行者心跳及其更新失效。接管者尚未核对时不直接申请显卡。
 func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease int64) (bool, error) {
+	if validatingUpgrade() || lease > s.nowUTC().Unix() {
+		return false, nil
+	}
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 	s.mu.RLock()
@@ -153,10 +184,10 @@ func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 
 func (s *Service) resumeAvailable(ctx context.Context, startup bool) (int64, error) {
 	q := `SELECT id,owner_id,COALESCE(owner_heartbeat_at,''),suspend_requested FROM racer_tasks WHERE ` + resumableSQL
-	var args []any
+	// 首次启动同样要等安装器确认，不得用启动行为绕过尚未到期的升级租约。
+	q += ` AND suspend_requested<=?`
+	args := []any{s.nowUTC().Unix()}
 	if !startup {
-		q += ` AND suspend_requested<=?`
-		args = append(args, s.nowUTC().Unix())
 		// 单机还有可能在上次启动读取失效或切换模式时遗留无主任务。
 		// 集群必须先走执行者超时判定，不能接管其他副本仍在运行的任务。
 		if s.clustered {
@@ -196,4 +227,45 @@ func (s *Service) resumeAvailable(ctx context.Context, startup bool) (int64, err
 		}
 	}
 	return n, errors.Join(errs...)
+}
+
+// 主写库在最终落盘窗口也不可用时，本实例仍在运行，不能等下次进程重启才释放名额。
+// 只核对本次进程所有、已停止且缺少终态的任务，其他副本由各自的执行者和失联接管负责。
+func (s *Service) settleOrphanedStops(ctx context.Context) error {
+	if s.eventSource == "" {
+		return nil
+	}
+	const scope = "owner_id=? AND status='cancelled' AND finished_at IS NULL"
+	rows, err := s.store.Reader().QueryContext(ctx, "SELECT id FROM racer_tasks WHERE "+scope, s.eventSource)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		// 排除刚创建或刚接管、还来不及注册执行协程的短窗口。
+		s.startMu.Lock()
+		s.mu.RLock()
+		owned := s.activeCancels[id] != nil || s.activeLogs[id] != nil
+		s.mu.RUnlock()
+		s.startMu.Unlock()
+		if owned {
+			continue
+		}
+		if _, err := s.store.SQL.ExecContext(ctx, "UPDATE racer_tasks SET finished_at=? WHERE id=? AND "+scope, core.UTCNowISO(), id, s.eventSource); err != nil {
+			return err
+		}
+	}
+	return nil
 }

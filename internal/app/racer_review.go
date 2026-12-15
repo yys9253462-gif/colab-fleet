@@ -17,6 +17,12 @@ var _ racer.ReviewProvider = (*colabRuntimeBridge)(nil)
 
 // ReviewAllocation 只核对证据，释放与入池始终由任务执行者决定。
 func (b *colabRuntimeBridge) ReviewAllocation(ctx context.Context, req racer.ReviewRequest) (racer.ReviewSnapshot, error) {
+	return b.reviewAllocation(ctx, req, b.measureAllocatedA100)
+}
+
+func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.ReviewRequest, measure func(context.Context, racer.AllocateRequest, *colab.CLIProfile, *racer.AllocateResult)) (racer.ReviewSnapshot, error) {
+	ctx, stop := context.WithTimeout(parent, 25*time.Second)
+	defer stop()
 	var out racer.ReviewSnapshot
 	if req.Mode == string(core.ModeSimulation) {
 		out.Kind = "simulation"
@@ -59,6 +65,17 @@ func (b *colabRuntimeBridge) ReviewAllocation(ctx context.Context, req racer.Rev
 			return out, errors.New("账号与原申请通道不匹配")
 		}
 	}
+	// 纳管或游离卡可能在超时和复核之间入池，任何已有节点都不是本次新建卡。
+	managed, err := b.reviewPoolEndpoints(ctx, req.AccountID)
+	if err != nil {
+		return out, err
+	}
+	out.Registered = managed
+	if len(managed) > 0 && req.Baseline != nil {
+		prior := *req.Baseline
+		prior.Endpoints = append(slices.Clone(prior.Endpoints), managed...)
+		req.Baseline = &prior
+	}
 	if profile != nil {
 		rows, info, err := profile.TryReviewInventory(ctx, email)
 		if err != nil {
@@ -70,13 +87,40 @@ func (b *colabRuntimeBridge) ReviewAllocation(ctx context.Context, req racer.Rev
 	} else if err = reviewWeb(ctx, cli, token, req, &out); err != nil {
 		return out, err
 	}
+	out.Endpoints = append(out.Endpoints, managed...)
 	slices.Sort(out.Endpoints)
+	out.Endpoints = slices.Compact(out.Endpoints)
+	stop()
+	// 清单/用量与遥测是独立阶段。冷启动 SSH 不再只剩清单读取后的零碎时间。
+	probe, done := context.WithTimeout(parent, 25*time.Second)
+	defer done()
 	for _, card := range out.Owned {
 		if card.GPUType == "A100" {
-			b.measureAllocatedA100(ctx, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
+			measure(probe, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
 		}
 	}
 	return out, nil
+}
+
+func (b *colabRuntimeBridge) reviewPoolEndpoints(ctx context.Context, id string) ([]string, error) {
+	if b.store == nil {
+		return nil, errors.New("无法核实当前显卡池归属")
+	}
+	rows, err := b.store.Reader().QueryContext(ctx, `SELECT DISTINCT TRIM(colab_endpoint) FROM pool_nodes
+ WHERE account_id=? AND mode='live' AND source_type='colab' AND status!='stopped' AND TRIM(COALESCE(colab_endpoint,''))<>''`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []string
+	for rows.Next() {
+		var ep string
+		if err := rows.Scan(&ep); err != nil {
+			return nil, err
+		}
+		result = append(result, ep)
+	}
+	return result, rows.Err()
 }
 
 func recoveredCard(req racer.ReviewRequest, c racer.ReviewClaim, item colab.ListedAssignment) *racer.AllocateResult {
@@ -106,6 +150,11 @@ func inOriginal(req racer.ReviewRequest, ep string) bool {
 	return req.Baseline != nil && slices.Contains(req.Baseline.Endpoints, ep)
 }
 
+func recentAnonymousClaim(c racer.ReviewClaim) bool {
+	age := time.Since(c.ObservedAt)
+	return !c.ObservedAt.IsZero() && age >= 0 && age <= 10*time.Minute
+}
+
 func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.CLIListedSession, info *colab.CCUInfo) error {
 	if info == nil || info.BalanceUnavailable {
 		return errors.New("CLI 未返回可核对的用量")
@@ -119,11 +168,11 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 	// 先识别已知会话名或确定的端点。明确名称不能被另一个同型号的新实例取代。
 	for _, row := range rows {
 		out.Endpoints = append(out.Endpoints, row.Endpoint)
-		if inOriginal(req, row.Endpoint) {
+		if len(req.Claims) == 0 || inOriginal(req, row.Endpoint) {
 			continue
 		}
 		i := slices.IndexFunc(req.Claims, func(c racer.ReviewClaim) bool {
-			if c.Resolved || c.Kind != "cli" {
+			if c.Resolved || c.Kind != "cli" || row.Name == "" && !recentAnonymousClaim(c) {
 				return false
 			}
 			if c.Endpoint != "" {
@@ -146,7 +195,7 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 		return nil
 	}
 	// 无名端点只能在申请前基线完整、仅有匹配数量的本任务同型号未决申请时认领。
-	if req.Baseline == nil || req.Baseline.Uncertain || out.Uncertain || len(req.Baseline.Endpoints) != 0 || len(unidentified) > len(req.Claims)-len(out.Owned) {
+	if req.Baseline == nil || req.Baseline.Uncertain || out.Uncertain || len(unidentified) > len(req.Claims)-len(out.Owned) {
 		out.Uncertain = true
 		return nil
 	}
@@ -154,7 +203,8 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 	for _, row := range unidentified {
 		match := -1
 		for i, c := range req.Claims {
-			if !used[i] && !c.Resolved && c.Kind == "cli" && c.Endpoint == "" && c.Name != "" && c.Accelerator != "" && strings.EqualFold(c.Accelerator, row.Accelerator) {
+			// 只按类型匹配的无名卡没有唯一身份。缺时间、未来时间和过期线索一律不据此认领。
+			if !used[i] && !c.Resolved && c.Kind == "cli" && c.Endpoint == "" && c.Name != "" && c.Accelerator != "" && strings.EqualFold(c.Accelerator, row.Accelerator) && recentAnonymousClaim(c) {
 				match = i
 				break
 			}
@@ -186,9 +236,6 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 		return err
 	}
 	if info != nil {
-		if _, err := colab.LegacyInventoryEndpoints(info, rows); err != nil {
-			return err
-		}
 		out.Rate = info.ConsumptionRateHourly
 	}
 	pending := make(map[string]colab.ListedAssignment)
@@ -199,12 +246,15 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 		}
 		seen[item.Endpoint] = true
 		out.Endpoints = append(out.Endpoints, item.Endpoint)
-		if !inOriginal(req, item.Endpoint) {
+		if len(req.Claims) > 0 && !inOriginal(req, item.Endpoint) {
 			pending[item.Endpoint] = item
 		}
 	}
-	for _, claim := range req.Claims {
-		if claim.Resolved {
+	// 先完整收集漏列的端点，不能按线索迭代顺序随便填满一个计费缺口。
+	omitted := make(map[string]int)
+	linkedRows := make(map[string]colab.ListedAssignment)
+	for index, claim := range req.Claims {
+		if claim.Resolved || slices.Contains(out.Registered, claim.Endpoint) {
 			continue
 		}
 		var item *colab.ListedAssignment
@@ -235,17 +285,26 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 				out.Endpoints = append(out.Endpoints, item.Endpoint)
 				pending[item.Endpoint] = *item
 			}
-		} else if claim.Endpoint != "" {
-			if row, ok := pending[claim.Endpoint]; ok {
+		} else {
+			if row, ok := pending[claim.Endpoint]; ok && claim.Endpoint != "" {
 				item = &row
-			}
-		} else if claim.NotebookHash != "" && len(pending) > 0 {
-			// 不用“本轮刚出现”推定归属，必须与该请求的笔记本标识对应。
-			linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator)
-			if e != nil {
-				return e
-			}
-			if linked != nil {
+			} else if claim.NotebookHash != "" {
+				linked, e := cli.LookupNotebookAssignment(ctx, token, claim.NotebookHash, claim.Accelerator)
+				if e != nil {
+					return e
+				}
+				if linked == nil {
+					continue
+				}
+				// 同一 nbh 的预检本身也可能返回已存在的实例，不能把它当作已提交创建的凭证。
+				if slices.Contains(out.Registered, linked.Endpoint) && (claim.Endpoint == "" || claim.Endpoint == linked.Endpoint) {
+					continue
+				}
+				if inOriginal(req, linked.Endpoint) || (claim.Endpoint != "" && linked.Endpoint != claim.Endpoint) ||
+					(!claim.PostIntent && claim.Endpoint == "" && linked.RuntimeProxyInfo.URL != "") {
+					out.Uncertain = true
+					continue
+				}
 				if row, ok := pending[linked.Endpoint]; ok {
 					if row.RuntimeProxyInfo.URL == "" {
 						row.RuntimeProxyInfo = linked.RuntimeProxyInfo
@@ -254,6 +313,16 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 						row.Accelerator = linked.Accelerator
 					}
 					item = &row
+				} else if !seen[linked.Endpoint] && info != nil && info.AssignmentsCount > len(rows) {
+					if _, duplicate := omitted[linked.Endpoint]; duplicate {
+						out.Uncertain = true
+						continue
+					}
+					omitted[linked.Endpoint] = index
+					linkedRows[linked.Endpoint] = *linked
+				} else {
+					// nbh 已有回执但清单和计数都尚未更新，不能记作一次稳定空读。
+					out.Uncertain = true
 				}
 			}
 		}
@@ -269,6 +338,19 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 		}
 		bindRecovered(out, req, claim, *item)
 		delete(pending, item.Endpoint)
+	}
+	if info != nil {
+		for _, item := range linkedRows {
+			rows = append(rows, item)
+		}
+		if _, err := colab.LegacyInventoryEndpoints(info, rows); err != nil {
+			out.Uncertain = true
+		} else {
+			for ep, index := range omitted {
+				out.Endpoints = append(out.Endpoints, ep)
+				bindRecovered(out, req, req.Claims[index], linkedRows[ep])
+			}
+		}
 	}
 	if len(pending) > 0 {
 		out.Uncertain = true

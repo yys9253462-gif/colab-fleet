@@ -39,12 +39,14 @@ type slotCursorState struct {
 // proxyCircuitBreaker 维护单次任务内各代理节点的真实冷却时间窗口与槽位轮换指针，
 // 防止全挂地区槽位每轮重置熔断并无限死磕首节点，同时对同轮/同代共享代理连带故障去重并阻止游标倒退。
 type proxyCircuitBreaker struct {
+	hardware    map[string]proxyTripEntry
 	entries     map[string]proxyTripEntry
 	slotCursors map[string]slotCursorState
 }
 
 func newProxyCircuitBreaker() *proxyCircuitBreaker {
 	return &proxyCircuitBreaker{
+		hardware:    make(map[string]proxyTripEntry),
 		entries:     make(map[string]proxyTripEntry),
 		slotCursors: make(map[string]slotCursorState),
 	}
@@ -118,7 +120,25 @@ func (b *proxyCircuitBreaker) isTripped(nodeID string, now time.Time) bool {
 		return false
 	}
 	entry, ok := b.entries[nodeID]
-	return ok && now.Before(entry.until)
+	return (ok && now.Before(entry.until)) || now.Before(b.hardware[nodeID].until)
+}
+
+func (b *proxyCircuitBreaker) penalizeHardware(id string, slot *RegionExitSlot, round int, now time.Time) {
+	if id == "" {
+		return
+	}
+	if b.hardware == nil {
+		b.hardware = make(map[string]proxyTripEntry)
+	}
+	e := b.hardware[id]
+	if e.trippedRound == round && round > 0 {
+		return
+	}
+	e.trippedRound = round
+	e.strikes = min(7, e.strikes+1)
+	e.until = now.Add(hardwareBackoff(e.strikes))
+	b.hardware[id] = e
+	b.advanceCandidate(id, slot, round)
 }
 
 // recordHealthy 在代理节点恢复正常通信后重置其连续故障次数。

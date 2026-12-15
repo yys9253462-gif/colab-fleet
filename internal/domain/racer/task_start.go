@@ -27,6 +27,9 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		return RacerTaskOut{}, fmt.Errorf("%w: 服务正在停机，请稍后重试", ErrInvalidRacerInput)
 	default:
 	}
+	if validatingUpgrade() {
+		return RacerTaskOut{}, fmt.Errorf("%w: 面板升级正在验证，暂不接受新申请", ErrTaskConflict)
+	}
 	if req.MaxAttempts < 0 {
 		return RacerTaskOut{}, fmt.Errorf("%w: 最大探测轮数不能为负数", ErrInvalidRacerInput)
 	}

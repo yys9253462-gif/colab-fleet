@@ -88,9 +88,6 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 				return nil, fmt.Errorf("%w；超时后本地会话清单不可读", ErrRuntimeCleanupUnconfirmed)
 			}
 		}
-		if receipt.canReview() && len(local) > 0 {
-			return nil, fmt.Errorf("%w：派发前发现本地实例回执", ErrRuntimeCleanupUnconfirmed)
-		}
 		before, err := p.sessions(ctx)
 		if err != nil {
 			return nil, err
@@ -102,7 +99,10 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		var baseline *cliBillingBaseline
 		if p.initialIdentity.Load() != nil {
 			reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
-			baseline = reader.billingBaseline(ctx, before)
+			baseline = reader.readBaseline(ctx, before, receipt.canReview())
+		}
+		if receipt.canReview() && !receipt.baselineMatches(baseline, local) {
+			return nil, fmt.Errorf("%w：派发前清单或用量与基线不一致", ErrRuntimeCleanupUnconfirmed)
 		}
 		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before, baseline)
 	}
@@ -179,8 +179,8 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if receipt.canReview() && (len(before) != 0 || baseline == nil) {
-		return nil, fmt.Errorf("%w：派发前无法确认清单与用量均为空", ErrRuntimeCleanupUnconfirmed)
+	if receipt.canReview() && !receipt.baselineMatches(baseline, nil) {
+		return nil, fmt.Errorf("%w：派发前清单或用量与基线不一致", ErrRuntimeCleanupUnconfirmed)
 	}
 	if err := receipt.record("", ""); err != nil {
 		return nil, err

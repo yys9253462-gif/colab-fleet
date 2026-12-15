@@ -227,9 +227,6 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	if err != nil {
 		return err
 	}
-	if receipt.canReview() && (len(rows) > 0 || len(local) > 0) {
-		return fmt.Errorf("%w：账号在派发前已出现实例", ErrRuntimeCleanupUnconfirmed)
-	}
 	if receipt != nil && len(receipt.LateReleases) > 0 {
 		for _, s := range receipt.LateReleases {
 			delete(g.priorNames, s.Name)
@@ -242,10 +239,10 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	// 一个账号整批只读一次用量。基线不可用时仍可接收明确回执，但绝不凭空清单继续。
 	if p.initialIdentity.Load() != nil && len(g.priorEndpoints) == len(rows) {
 		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
-		g.before = reader.billingBaseline(ctx, rows)
+		g.before = reader.readBaseline(ctx, rows, receipt.canReview())
 	}
-	if receipt.canReview() && g.before == nil {
-		return fmt.Errorf("%w：派发前无法确认清单与用量均为空", ErrRuntimeCleanupUnconfirmed)
+	if receipt.canReview() && !receipt.baselineMatches(g.before, local) {
+		return fmt.Errorf("%w：派发前清单或用量与基线不一致", ErrRuntimeCleanupUnconfirmed)
 	}
 	return nil
 }

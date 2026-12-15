@@ -6039,10 +6039,19 @@
             "description": "事件来源实例本次启动的标识，空值为旧版事件",
             "type": "string"
           },
+          "first_seq": {
+            "description": "合并前首条日志的本机序号",
+            "format": "int64",
+            "type": "integer"
+          },
           "in_flight": {
             "description": "当前在途显卡申请路数，包含等待分配回执的出口",
             "format": "int64",
             "type": "integer"
+          },
+          "last_timestamp": {
+            "description": "合并日志的最后出现时间",
+            "type": "string"
           },
           "message": {
             "description": "中文过程说明",
@@ -6065,6 +6074,11 @@
             "description": "所属探测区域",
             "type": "string"
           },
+          "repeat_count": {
+            "description": "同一等待或隔离原因的累计出现次数",
+            "format": "int64",
+            "type": "integer"
+          },
           "seq": {
             "description": "单调递增事件序号",
             "format": "int64",
@@ -6077,6 +6091,10 @@
           "timestamp": {
             "description": "发生时间（UTC ISO8601）",
             "type": "string"
+          },
+          "truncated_before": {
+            "description": "本组日志已裁剪过部分记录",
+            "type": "boolean"
           },
           "type": {
             "description": "事件类型",

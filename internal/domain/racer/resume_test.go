@@ -155,6 +155,12 @@ func TestUpgradeSuspendsAfterDrainAndRestoresOriginalID(t *testing.T) {
 		if _, err := env.svc.StartTask(ctx, StartRacerRequest{Name: "禁止插队", MaxAttempts: 1}, "test"); err == nil {
 			t.Fatal("升级前允许插入新任务")
 		}
+		if n, err := peer.RecoverInterruptedTasks(ctx); err != nil || n != 0 {
+			t.Fatalf("新版验证完成前提前恢复 %d %v", n, err)
+		}
+		if _, err := env.store.SQL.Exec("UPDATE racer_tasks SET suspend_requested=-1 WHERE id=?", task.ID); err != nil {
+			t.Fatal(err)
+		}
 		if n, err := peer.RecoverInterruptedTasks(ctx); err != nil || n != 1 {
 			t.Fatalf("升级重启没有恢复 %d %v", n, err)
 		}

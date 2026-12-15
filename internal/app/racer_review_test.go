@@ -55,7 +55,7 @@ func TestReviewPreservesCLIReceipt(t *testing.T) {
 		t.Fatal("空清单基线不正确")
 	}
 	req.Baseline = &before
-	req.Claims = []racer.ReviewClaim{{Kind: "cli", Name: "owned", Accelerator: "G4", Region: "JP"}}
+	req.Claims = []racer.ReviewClaim{{Kind: "cli", Name: "owned", Accelerator: "G4", Region: "JP", ObservedAt: time.Now()}}
 	for _, tc := range []struct {
 		name string
 		want bool
@@ -168,6 +168,9 @@ func TestReviewWebUsesExactIdentityWithoutCreating(t *testing.T) {
 					reads++
 					if r.URL.Query().Get("nbh") != nbh || r.URL.Query().Get("accelerator") != "G4" {
 						t.Error("旧版未携带准确的申请线索")
+					}
+					if mode == "idle" {
+						return replyReceipt(`{}`), nil
 					}
 					if mode != "owned" {
 						return replyReceipt(`{"endpoint":"foreign"}`), nil

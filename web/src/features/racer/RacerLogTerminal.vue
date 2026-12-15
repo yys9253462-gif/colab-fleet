@@ -48,6 +48,7 @@ const emit = defineEmits<{
 }>();
 
 interface DisplayLogLine {
+  repeatCount: number;
   uid: string;
   seq: number;
   timeMs: number;
@@ -122,12 +123,16 @@ function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType
   const msg = typeof entry.message === "string" ? entry.message.trim() : "";
   if (!msg) return;
   const seq = typeof entry.seq === "number" ? entry.seq : 0;
-  const ts = entry.timestamp || new Date().toISOString();
+  const ts = entry.last_timestamp || entry.timestamp || new Date().toISOString();
   const parsedMs = Date.parse(ts);
   const timeMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
-  const uid = JSON.stringify([("event_source" in entry ? entry.event_source : undefined), entry.task_id, seq, ts, entry.type, entry.account_id, entry.region, msg]);
+  // 同一等待记录的新 SSE 帧使用最新游标，但按原始序号更新同一行。
+  const uid = seq > 0 && (entry.type === "round_waiting" || entry.type === "account_isolated")
+    ? JSON.stringify([entry.event_source, entry.task_id, entry.first_seq || seq, entry.type, entry.account_id])
+    : JSON.stringify([entry.event_source, entry.task_id, seq, ts, entry.type, entry.account_id, entry.region, msg]);
   return {
     uid,
+    repeatCount: entry.repeat_count ?? 1,
     seq,
     timeMs,
     insertOrder,
@@ -142,8 +147,14 @@ function toLine(entry: Partial<RacerLogEntry>, insertOrder: number, fallbackType
 
 function pushLine(entry: Partial<RacerLogEntry>, fallbackType: string): void {
   const line = toLine(entry, nextInsertOrder++, fallbackType);
-  if (!line || liveLines.value.some((item) => item.uid === line.uid)) return;
-  liveLines.value.push(line);
+  if (!line) return;
+  const index = liveLines.value.findIndex(item => item.uid === line.uid);
+  if (index >= 0) {
+    if (liveLines.value[index].seq >= line.seq) return;
+    liveLines.value[index] = line;
+  } else {
+    liveLines.value.push(line);
+  }
   sortLinesStable(liveLines.value);
   if (liveLines.value.length > 400) liveLines.value.shift();
 }
@@ -193,13 +204,17 @@ const stream = useEventStream<Partial<RacerLogEntry>>({
 
 const scopedLines = computed(() => {
   const lines = new Map<string, DisplayLogLine>();
+  const keepNewest = (line: DisplayLogLine) => {
+    const previous = lines.get(line.uid);
+    if (!previous || line.seq > previous.seq) lines.set(line.uid, line);
+  };
   for (const [index, entry] of (props.seedLogs ?? []).entries()) {
     if (props.taskId && entry.task_id && entry.task_id !== props.taskId) continue;
     const line = toLine(entry, index);
-    if (line) lines.set(line.uid, line);
+    if (line) keepNewest(line);
   }
   for (const line of liveLines.value) {
-    if (!props.taskId || line.taskId === props.taskId) lines.set(line.uid, line);
+    if (!props.taskId || line.taskId === props.taskId) keepNewest(line);
   }
   const sorted = Array.from(lines.values());
   sortLinesStable(sorted);
@@ -365,7 +380,7 @@ function maskLogBody(raw: string): string {
 }
 
 function renderLogMessage(line: DisplayLogLine, includeWinDuration: boolean): string {
-  const message = maskLogBody(line.message);
+  const message = maskLogBody(line.message) + (line.repeatCount > 1 ? ` · 累计 ${line.repeatCount} 次` : "");
   if (!includeWinDuration) return message;
   // 全部日志可能混合多个任务，仅为对应的胜出事件补上计时。
   const elapsed = line.taskId && (line.type === "winner_locked" || line.type === "won")

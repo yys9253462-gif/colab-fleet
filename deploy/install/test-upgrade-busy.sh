@@ -137,3 +137,10 @@ with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()[0] > time.time()
 PY
 echo '通过：无限任务等待收尾回执后再备份，保留恢复参数。'
+pause_races=approved check_database
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT status,owner_id,suspend_requested FROM racer_tasks").fetchone()==("queued","",-1)
+PY
+echo '通过：验证通过后发出恢复许可。'

@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -177,7 +179,7 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 
 // 保留原有换档策略，同时把实际决策交给本次卡型的日志。
 func colabAllocationFailure(req racer.AllocateRequest, err error) (reason error, retry bool) {
-	if errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, colab.ErrAllocationSuspended) || errors.Is(err, colab.ErrAllocationClaimBusy) || errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err, false
 	}
 	proxied := !req.IsDirect && req.DialContext != nil
@@ -222,6 +224,16 @@ func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) s
 
 // Release 满足 racer.RuntimeAllocator：释放降级拦截或竞速多余实例。
 func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseRequest) (bool, error) {
+	// 入池和异步回收可能交错，操作前再次确认，禁止将已纳管实例误当重复卡停掉。
+	if req.Mode == string(core.ModeLive) && req.ColabEndpoint != "" && req.AccountID != "" {
+		eps, err := b.reviewPoolEndpoints(ctx, req.AccountID)
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(eps, strings.TrimSpace(req.ColabEndpoint)) {
+			return false, fmt.Errorf("%w：端点已在显卡池登记，跳过回收", pool.ErrStopNotVerified)
+		}
+	}
 	// 仅在复核确认新端点属于该任务后，允许按端点双查并回收无别名的 CLI 实例。
 	if req.Reviewed && req.Mode == string(core.ModeLive) && req.CLISessionName == "" && req.EnforceDoubleCheck {
 		profile, err := b.accountCLIUnverifiedFast(ctx, req.AccountID)
