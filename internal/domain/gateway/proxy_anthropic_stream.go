@@ -270,7 +270,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		if slot.started || slot.closed || slot.name == "" {
 			return
 		}
-		if !isToolNameAllowed(slot.name) {
+		if !isToolNameAllowed(slot.name) || (meta.disableParallel && emittedToolUse) {
 			discardToolSlot(slot)
 			return
 		}
@@ -552,6 +552,12 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			}
 		}
 		lastToolSlot = slot
+
+		// 首个合法工具一旦开块，只接收它的后续分片。未开块就被过滤的工具不占名额。
+		if meta.disableParallel && emittedToolUse && !slot.started {
+			discardToolSlot(slot)
+			return true
+		}
 
 		// 函数名已稳定且收到参数分片时，立刻校验工具白名单；未声明的幽灵/截断工具静默丢弃且不阻塞后续内容。
 		if slot.name != "" && !slot.started && argChunk != "" && !isToolNameAllowed(slot.name) {

@@ -35,6 +35,7 @@ type anthropicTranslationResult struct {
 	toolSchemas         map[string]map[string]any
 	zeroParamTools      map[string]struct{}
 	forbidAllTools      bool
+	disableParallel     bool
 	hasToolResultImages bool
 }
 
@@ -383,6 +384,7 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 				out["tool_choice"] = tcVal
 			}
 			if disableParallel {
+				res.disableParallel = true
 				out["parallel_tool_calls"] = false
 			}
 		}
@@ -1151,7 +1153,7 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 
 	usedIDs := make(map[string]struct{})
 	appendToolCall := func(rawID string, fn map[string]any) {
-		if fn == nil || meta.forbidAllTools {
+		if fn == nil || meta.forbidAllTools || (meta.disableParallel && len(toolUses) > 0) {
 			return
 		}
 		name := strings.TrimSpace(anthropicStringField(fn, "name"))

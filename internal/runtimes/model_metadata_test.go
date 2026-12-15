@@ -15,7 +15,7 @@ func TestModelMetadataBoundaries(t *testing.T) {
 		}
 	}
 	cleanup, err := RenderPortCleanup(8000)
-	if err != nil || !strings.Contains(cleanup, `rm -f -- "/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json"`) || strings.Contains(cleanup, "__NEXUS_MODEL_METADATA__") {
+	if err != nil || !strings.Contains(cleanup, `_nexus_meta="/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json"`) || !strings.Contains(cleanup, `rm -f -- "$_nexus_meta"`) || strings.Contains(cleanup, "__NEXUS_MODEL_METADATA__") {
 		t.Fatal("停服时未移除对应端口的模型清单", err)
 	}
 	if !strings.Contains(RenderNodeReset(true, false), "/tmp/nexus_model_[0-9]*.json") {
@@ -66,6 +66,12 @@ with patch("os.path.islink", return_value=True):
     except SystemExit:
         pass
 assert target.read_bytes() == b"previous"
+with patch("os.geteuid", create=True, return_value=target.stat().st_uid + 1):
+    try:
+        exec(src, {})
+    except SystemExit:
+        pass
+assert target.read_bytes() == b"previous", "不应覆盖其他用户的模型清单"
 with patch("os.replace", side_effect=OSError):
     try:
         exec(src, {})

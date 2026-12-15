@@ -221,3 +221,61 @@ func TestReconcileReleasedPeerScopeAndLateSync(t *testing.T) {
 		t.Fatalf("退卡后当前与其他账号同步序号 %d、%d", applied, other)
 	}
 }
+
+func TestLegacyWebWinnerReusesSyncedNode(t *testing.T) {
+	env := newRacerTestEnv(t, nil, nil)
+	now := core.UTCNowISO()
+	if _, err := env.store.SQL.Exec("INSERT INTO racer_tasks(id,name,status,mode,created_at) VALUES('task-web','测试','running','live',?)", now); err != nil {
+		t.Fatal(err)
+	}
+	// 等待其他区域退卡期间，账号同步已登记胜出端点。旧式网页分配没有公开接口或 CLI 标记。
+	insertPeerNode(t, env, "node-colab-web", "acc-r1", "live", "ep", "", now)
+	win := &winnerEntry{account: candidateAccount{id: "acc-r1", alias: "测试"}, res: &AllocateResult{
+		AccountID: "acc-r1", Mode: "live", ColabEndpoint: "ep", GPUType: "T4-16GB", VerifiedVRAMGB: 16, CUPerHour: 2,
+	}}
+	id, err := env.svc.persistWinnerNode(t.Context(), "task-web", win, StartRacerRequest{}, true, 300, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved string
+	var active int
+	var burn float64
+	if err := env.store.Reader().QueryRow(`SELECT winner_node_id,
+		(SELECT COUNT(*) FROM pool_nodes WHERE account_id='acc-r1' AND colab_endpoint='ep' AND status='running'),
+		(SELECT burn_rate_per_hour FROM accounts WHERE id='acc-r1')
+		FROM racer_tasks WHERE id='task-web' AND status='succeeded'`).Scan(&saved, &active, &burn); err != nil {
+		t.Fatal(err)
+	}
+	if id != "node-colab-web" || saved != id || active != 1 || burn != 2 {
+		t.Fatalf("胜卡活动记录 %d，燃速 %g，复用已同步节点 %t，任务绑定一致 %t", active, burn, id == "node-colab-web", saved == id)
+	}
+}
+
+func TestLegacyWebReleasedPeerOnlyRemovesCurrentSync(t *testing.T) {
+	env := newRacerTestEnv(t, nil, nil)
+	registerTestCLIAccount(t, env, "other")
+	start := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	at := start.Format(time.RFC3339)
+	insertPeerNode(t, env, "node-colab-peer", "acc-r1", "live", "ep", "", at)
+	insertPeerNode(t, env, "node-colab-old", "acc-r1", "live", "ep", "", start.Add(-time.Second).Format(time.RFC3339))
+	insertPeerNode(t, env, "node-colab-other", "other", "live", "ep", "", at)
+	insertPeerNode(t, env, "node-colab-win", "acc-r1", "live", "winner", "", at)
+	insertPeerNode(t, env, "node-colab-cli", "acc-r1", "live", "ep", "distinct-cli", at)
+	if _, err := env.store.SQL.Exec("UPDATE accounts SET burn_rate_per_hour=8 WHERE id='acc-r1'"); err != nil {
+		t.Fatal(err)
+	}
+	res := &AllocateResult{Mode: "live", AccountID: "acc-r1", ColabEndpoint: "ep"}
+	if err := env.svc.reconcileReleasedPeer(t.Context(), start, res); err != nil {
+		t.Fatal(err)
+	}
+	var peers, remaining, charges int
+	var burn float64
+	if err := env.store.Reader().QueryRow(`SELECT (SELECT COUNT(*) FROM pool_nodes WHERE id='node-colab-peer'),
+		(SELECT COUNT(*) FROM pool_nodes), (SELECT COUNT(*) FROM ledger_records), burn_rate_per_hour
+		FROM accounts WHERE id='acc-r1'`).Scan(&peers, &remaining, &charges, &burn); err != nil {
+		t.Fatal(err)
+	}
+	if peers != 0 || remaining != 4 || charges != 0 || burn != 6 {
+		t.Fatalf("多余卡 %d，剩余节点 %d，补扣 %d，燃速 %g", peers, remaining, charges, burn)
+	}
+}

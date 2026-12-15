@@ -6,6 +6,14 @@ import tempfile
 target = "/tmp/nexus_model_{{PORT}}.json"
 if os.path.islink(target):
     raise SystemExit(1)
+try:
+    owner = os.lstat(target).st_uid
+except FileNotFoundError:
+    pass
+else:
+    if hasattr(os, "geteuid") and owner != os.geteuid():
+        print("[提示] 已跳过其他用户的模型清单，未写入模型信息")
+        raise SystemExit(0)
 fd, staging = tempfile.mkstemp(dir="/tmp", prefix=".nexus-model-")
 try:
     with os.fdopen(fd, "wb") as out:

@@ -13,9 +13,11 @@ import (
 // reconcileReleasedPeer 只接收已核实释放的申请回执。取消竞速后仍须完成本地收尾，
 // 此处不再请求停机，也不按刚刚同步的实例补扣计算点。
 func (s *Service) reconcileReleasedPeer(ctx context.Context, roundStarted time.Time, result *AllocateResult) error {
-	if result == nil || (!result.ManagedCLI && !result.PublicV1Beta) || result.Mode != string(core.ModeLive) || roundStarted.IsZero() ||
+	// 旧网页与公开接口均没有 CLI 会话名，只核对本轮同账号、同端点的无会话名记录。
+	if result == nil || result.Mode != string(core.ModeLive) || roundStarted.IsZero() ||
 		strings.TrimSpace(result.AccountID) == "" || strings.TrimSpace(result.ColabEndpoint) == "" ||
-		(result.ManagedCLI && strings.TrimSpace(result.CLISessionName) == "") || (result.PublicV1Beta && result.CLISessionName != "") {
+		(result.ManagedCLI && (result.PublicV1Beta || strings.TrimSpace(result.CLISessionName) == "")) ||
+		(!result.ManagedCLI && result.CLISessionName != "") {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

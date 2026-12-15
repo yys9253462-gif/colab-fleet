@@ -2226,6 +2226,89 @@ finally:
     os.close(src_fd)
 PY
 }
+# 仅在新版已停止后调用。检查副本而非在服务目录中以 root 打开 WAL，避免改写现场和文件归属。
+rollback_database() {
+  python3 -I - "$data/nexus_v2.db" "$1" <<'PY'
+from contextlib import closing
+from pathlib import Path
+import os, shutil, sqlite3, stat, sys, tempfile
+
+live, backup = map(Path, sys.argv[1:])
+snapshot = backup / live.name
+failed = backup / "failed-database"
+
+def checked(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        sys.exit("数据库或伴生文件类型异常，拒绝恢复。")
+    return info
+
+def schema(path, *, immutable=True):
+    # 备份及待恢复文件均来自已完成的在线快照，不应附带事务日志。
+    uri = path.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=rw")
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            sys.exit("数据库完整性校验未通过。")
+        return db.execute("SELECT version_id FROM goose_db_version WHERE is_applied=1 ORDER BY version_id").fetchall()
+
+def restore():
+    if live.parent.resolve(strict=True) != live.parent or backup.resolve(strict=True) != backup:
+        sys.exit("数据库或备份父目录异常。")
+    checked(snapshot)
+    old = schema(snapshot)
+    info = checked(live)
+    sidecars = []
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = live.with_name(live.name + suffix)
+        try:
+            checked(side)
+        except FileNotFoundError:
+            continue
+        sidecars.append(side)
+    if sidecars:
+        # 崩溃前已提交的迁移可能只存在于 WAL。由 SQLite 在副本上重建共享索引并恢复事务。
+        with tempfile.TemporaryDirectory(dir=backup) as scratch:
+            for path in [live, *sidecars]:
+                if path.name != live.name + "-shm":
+                    shutil.copyfile(path, Path(scratch) / path.name)
+            current = schema(Path(scratch) / live.name, immutable=False)
+    else:
+        current = schema(live)
+    if current == old:
+        print("迁移版本一致，保留当前数据库")
+        return
+
+    with tempfile.NamedTemporaryFile(dir=live.parent, delete=False) as stage:
+        staged = Path(stage.name)
+        try:
+            with snapshot.open("rb") as source:
+                shutil.copyfileobj(source, stage)
+            stage.flush()
+            os.fchown(stage.fileno(), info.st_uid, info.st_gid)
+            os.fsync(stage.fileno())
+            if schema(staged) != old:
+                sys.exit("恢复文件的迁移版本校验失败。")
+            failed.mkdir(mode=0o700)
+            moved = []
+            try:
+                for path in [*sidecars, live]:
+                    shutil.move(path, failed / path.name)
+                    moved.append(path)
+                os.replace(staged, live)
+            except OSError:
+                for path in reversed(moved):
+                    shutil.move(failed / path.name, path)
+                raise
+        finally:
+            staged.unlink(missing_ok=True)
+    print("迁移版本已变更，数据库已恢复到升级前快照，失败现场在 " + str(failed))
+
+try:
+    restore()
+except (OSError, sqlite3.Error):
+    sys.exit("无法安全核对或恢复数据库，请检查原库、快照和磁盘空间。")
+PY
+}
 upgrade() {
   require_managed; base_tools
   [[ $repo == "$(saved repo)" && $port == "$(saved port)" && $mode == "$(saved mode)" ]] || die '升级应沿用已安装来源、端口与模式'
@@ -2266,9 +2349,14 @@ upgrade() {
   install -m 0755 "$tmp/binary" "$app/colab-nexus.new"; check_database
   mv -fT "$app/colab-nexus.new" "$app/colab-nexus"
   if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
-    install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery"; mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus"
-    if systemctl restart "$service" && wait_health "$(saved tag)"; then die "升级失败，上一版已恢复。备份 $dest"; fi
-    die "升级失败，旧程序已还原但健康检查仍异常。数据库备份 $dest/nexus_v2.db"
+    local database_result
+    systemctl stop "$service" || die "升级失败，无法停止新版服务，未恢复数据库，未启动旧程序。备份 $dest"
+    database_result=$(rollback_database "$dest") || die "升级失败，数据库恢复未完成，服务保持停止，未启动旧程序。请核对备份 $dest"
+    install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery" &&
+      mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus" ||
+      die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"
+    if systemctl start "$service" && wait_health "$(saved tag)"; then die "升级失败，旧程序已恢复并通过健康检查。$database_result。备份 $dest"; fi
+    die "升级失败，旧程序已还原但健康检查仍异常。$database_result。备份 $dest"
   fi
   install -m 0755 "$tmp/install.sh" "$app/install.sh.new"; mv -fT "$app/install.sh.new" "$app/install.sh"
   save tag "$tag"; say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"

@@ -216,7 +216,18 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 			if len(replacedDeps) > 0 || strings.Contains(stdout, runtimes.PortGuardDoneMarker) {
 				_, writeErr = s.settleGPUChange(ctx, node.ID, mode, replacedDeps)
 			}
-			return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %v", exitCode, execErr), writeErr)
+			// 脚本可能在启动进程后才报错或失联。持有节点锁，独立核实端口仍无活跃部署再回收。
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+			defer cancel()
+			var cleanupErr error
+			if checkErr := s.checkNodePort(cleanCtx, node.ID, mode, "", port); checkErr != nil {
+				cleanupErr = fmt.Errorf("未回收端口 %d，请核对占用情况: %w", port, checkErr)
+			} else if cleanErr := s.cleanDeploymentPort(cleanCtx, node.ID, port); cleanErr != nil {
+				cleanupErr = fmt.Errorf("下发失败后未能回收进程: %w", cleanErr)
+			} else if len(replacedDeps) == 0 && !strings.Contains(stdout, runtimes.PortGuardDoneMarker) {
+				_, writeErr = s.settleGPUChange(ctx, node.ID, mode, nil)
+			}
+			return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %v", exitCode, execErr), writeErr, cleanupErr)
 		}
 		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。
 		var finish context.CancelFunc

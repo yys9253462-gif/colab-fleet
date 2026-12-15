@@ -1836,6 +1836,7 @@ type streamToolSlot struct {
 	emittedType          bool
 	emittedName          bool
 	hasArgs              bool
+	progress             toolArgumentState
 	zeroParam            bool
 	flushedZeroParamArgs bool
 	zeroParamOverflow    bool
@@ -1909,6 +1910,7 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 		}
 		chIdx, _ := toIntIndex(ch["index"])
 		st := n.choiceState(chIdx)
+		firstNewIdx := st.nextEmitIdx
 		delta, _ := ch["delta"].(map[string]any)
 
 		if delta != nil {
@@ -1947,11 +1949,22 @@ func (n *openAIStreamToolNormalizer) processChunk(chunk map[string]any) (preChun
 		if fr != "" {
 			st.sentFinishReason = true
 			if pendingText := st.drainPendingTagText(); pendingText != "" {
-				preChunks = append(preChunks, n.makeDeltaChunk(chIdx, map[string]any{"content": pendingText}, nil))
+				if delta == nil {
+					delta = make(map[string]any)
+					ch["delta"] = delta
+				}
+				delta["content"] = asString(delta["content"]) + pendingText
+				changed = true
 			}
 			isLengthTrunc := fr == "length"
 			if st.nextEmitIdx > 0 {
 				if argFrames := n.buildClosingArgsChunks(st, chIdx, isLengthTrunc); len(argFrames) > 0 {
+					// 工具头与结束原因同帧时，先输出原增量，再补参，最后由原帧发送结束原因和用量。
+					if st.nextEmitIdx > firstNewIdx && (delta["tool_calls"] != nil || delta["function_call"] != nil) {
+						preChunks = append(preChunks, n.makeDeltaChunk(chIdx, delta, nil))
+						ch["delta"] = map[string]any{}
+						changed = true
+					}
 					preChunks = append(preChunks, argFrames...)
 				}
 				if !isLengthTrunc {
@@ -2157,14 +2170,16 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 			tcName = strings.TrimSpace(asString(fn["name"]))
 		}
 
-		// 匹配或开辟内部工具槽位：解决缺 index 与复用 index:0 换新 id 撞槽。
+		// 无 id 复用同一索引时，旧参数闭合后换函数才开新槽，避免误拆分片。
 		var slot *streamToolSlot
 		if tcID != "" {
 			slot = st.idToSlot[tcID]
 		}
 		if slot == nil && hasRawIdx {
 			if existing, ok := st.rawIdxToSlot[rawIdx]; ok {
-				if tcID == "" || existing.id == "" || existing.id == tcID {
+				reusedByNewID := tcID != "" && existing.id != "" && existing.id != tcID
+				reusedByNewName := tcID == "" && tcName != "" && existing.name != "" && tcName != existing.name && (existing.progress.complete() || existing.dropped)
+				if !reusedByNewID && !reusedByNewName {
 					slot = existing
 				}
 			}
@@ -2213,6 +2228,8 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 				}
 			}
 		}
+
+		slot.progress.add(argChunk)
 
 		// L4：有请求工具白名单时，若首帧尚无函数名则短暂缓存在槽位内；一旦见到非白名单函数名立刻静默丢弃。
 		if !slot.emittedStart {

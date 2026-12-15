@@ -35,8 +35,10 @@ check_database(){
   printf 'gate\n' >> "$state/gates"
   [[ -z ${1:-} ]] || printf 'fixture backup\n' > "$1"
 }
+rollback_database(){ printf '迁移版本一致，保留当前数据库\n'; }
 systemctl(){
-  [[ $1 == restart && $2 == "$service" ]] || die '意外的 systemd 操作'
+  if [[ $1 == stop && $2 == "$service" ]]; then return 0; fi
+  [[ ( $1 == restart || $1 == start ) && $2 == "$service" ]] || die '意外的 systemd 操作'
   printf 'restart\n' >> "$state/restarts"
   head -n 1 "$app/colab-nexus" > "$state/running"
   health_ok=1
@@ -188,3 +190,6 @@ for label in expired-ip other-listener valid-broken same-latest same-pinned same
   if ! verify_round "$label"; then printf '未通过 %s\n' "$label" >&2; failures=$((failures+1)); fi
 done
 ((failures==0))
+
+# 使用真实 SQLite 单独验证失败回滚，不能只看模拟服务重启次数。
+bash "$(dirname "$0")/test-upgrade-rollback.sh" "$script"

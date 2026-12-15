@@ -81,7 +81,11 @@ rm -f /tmp/nexus_*_runner_*.sh /tmp/nexus_mm_server_*.py /tmp/nexus_asr_server_*
 for meta in /tmp/nexus_model_[0-9]*.json; do
   port=${meta#/tmp/nexus_model_}
   case "${port%.json}" in *[!0-9]*) continue ;; esac
-  rm -f -- "$meta" || exit 1
+  if [ ! -L "$meta" ] && [ -O "$meta" ]; then
+    rm -f -- "$meta" || exit 1
+  elif [ -e "$meta" ] || [ -L "$meta" ]; then
+    echo "[提示] 已跳过其他用户的模型清单或符号链接" >&2
+  fi
 done
 echo "[重置] 已清理部署脚本、推理日志与临时文件"
 if [ "$NEXUS_CLEAR_CACHE" = "1" ]; then

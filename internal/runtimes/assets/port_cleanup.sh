@@ -73,7 +73,12 @@ for attempt in range(4):
 sys.exit("目标端口仍在监听，无法确认模型进程已停止")
 __NEXUS_CHECK_PORT__
 fi
-rm -f -- "/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json" || exit 1
+_nexus_meta="/tmp/nexus_model_${NEXUS_CLEAN_PORT}.json"
+if [ ! -L "$_nexus_meta" ] && [ -O "$_nexus_meta" ]; then
+  rm -f -- "$_nexus_meta" || exit 1
+elif [ -e "$_nexus_meta" ] || [ -L "$_nexus_meta" ]; then
+  echo "[提示] 已跳过其他用户的模型清单或符号链接" >&2
+fi
 if [ "$_nexus_run_ok" = 1 ] && _nexus_safe_path "$NEXUS_RUN_DIR" && [ -d "$NEXUS_RUN_DIR" ] && [ ! -L "$NEXUS_RUN_DIR" ] && [ -O "$NEXUS_RUN_DIR" ]; then
   rm -f -- "${NEXUS_RUN_DIR}/nexus_port_${NEXUS_CLEAN_PORT}.pid" "${NEXUS_RUN_DIR}/nexus_model_${NEXUS_CLEAN_PORT}.json" 2>/dev/null || true
 fi

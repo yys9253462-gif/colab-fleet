@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,7 +149,11 @@ func TestInitialDeployWithoutAcceptanceDoesNotAddDeployment(t *testing.T) {
 			insertTestNode(t, store, node, "合成卡", "G4-Blackwell-96GB", 96, 512, "live", core.UTCNowISO())
 			ctx, disconnect := context.WithCancel(t.Context())
 			defer disconnect()
-			exec := &initialDeployReceiptExecutor{onDispatch: func() (string, string, int, error) {
+			cleanup, err := runtimes.RenderPortCleanup(9021)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec := &initialDeployReceiptExecutor{expectedCleanup: cleanup, onDispatch: func() (string, string, int, error) {
 				if kind == "取消且没有成功回执" {
 					disconnect()
 					return "", "", 1, context.Canceled
@@ -161,9 +166,12 @@ func TestInitialDeployWithoutAcceptanceDoesNotAddDeployment(t *testing.T) {
 				disconnect()
 				wantCalls = 0
 			}
-			_, err := svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: "model-gpt-oss-120b-gguf", NodeID: &node, Params: map[string]any{"ctx_size": 16384, "port": 9021}}, "", "演练发起人")
+			_, err = svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: "model-gpt-oss-120b-gguf", NodeID: &node, Params: map[string]any{"ctx_size": 16384, "port": 9021}}, "", "演练发起人")
 			if err == nil || len(exec.starts) != wantCalls {
 				t.Fatalf("没有成功回执时应报告错误，收到 %d 次下发", len(exec.starts))
+			}
+			if len(exec.cleanups) != wantCalls {
+				t.Errorf("已下发 %d 次，预期按目标端口回收，实际回收 %d 次", wantCalls, len(exec.cleanups))
 			}
 			var deployments, keys, audits int
 			err = store.Reader().QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM recipe_deployments),
@@ -173,6 +181,73 @@ func TestInitialDeployWithoutAcceptanceDoesNotAddDeployment(t *testing.T) {
 			}
 			if deployments != 0 || keys != 0 || audits != 0 {
 				t.Errorf("未确认启动不应新增部署、专属路由或成功审计，实际 %d/%d/%d", deployments, keys, audits)
+			}
+		})
+	}
+}
+
+type failedLaunchExecutor func(context.Context, string) (string, string, int, error)
+
+func (f failedLaunchExecutor) ExecNodeCommand(ctx context.Context, _ string, cmd string, _ time.Duration) (string, string, int, error) {
+	return f(ctx, cmd)
+}
+
+func TestFailedLaunchCleansOnlyUnclaimedPort(t *testing.T) {
+	for _, kind := range []string{"非零退出", "请求超时", "端口被接管", "清理也失败"} {
+		t.Run(kind, func(t *testing.T) {
+			isolateInitialDeployEnvironment(t)
+			svc, store, _, _, _, _ := setupTestEnv(t, core.ModeLive)
+			node := "failed-launch"
+			insertTestNode(t, store, node, "目标卡", "G4-Blackwell-96GB", 96, 512, "live", core.UTCNowISO())
+			cleanup, err := runtimes.RenderPortCleanup(9021)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "端口被接管" {
+				_, err = svc.DeployRecipe(t.Context(), RecipeDeployRequest{RecipeID: "model-voxcpm2", NodeID: &node, Params: map[string]any{"port": 9010}}, "", "测试")
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			starts, cleaned := 0, 0
+			svc.executor = failedLaunchExecutor(func(c context.Context, cmd string) (string, string, int, error) {
+				if cmd == cleanup {
+					cleaned++
+					if deadline, ok := c.Deadline(); !ok || time.Until(deadline) > time.Minute || c.Err() != nil {
+						t.Error("清理需要独立且有时限的上下文")
+					}
+					if kind == "清理也失败" {
+						return "", "", 9, nil
+					}
+					return "", "", 0, nil
+				}
+				starts++
+				if kind == "端口被接管" {
+					if _, err := store.SQL.Exec(`UPDATE recipe_deployments SET params_json='{"port":9021}', access_url='http://127.0.0.1:9021' WHERE node_id=?`, node); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if kind == "请求超时" {
+					cancel()
+					return "", "", -1, context.DeadlineExceeded
+				}
+				return "", "", 17, nil
+			})
+			_, err = svc.DeployRecipe(ctx, RecipeDeployRequest{RecipeID: "model-voxcpm2", NodeID: &node, Params: map[string]any{"port": 9021}}, "", "测试")
+			if err == nil || starts != 1 {
+				t.Fatalf("未命中下发失败路径，执行次数 %d，错误 %v", starts, err)
+			}
+			want := 1
+			if kind == "端口被接管" {
+				want = 0
+			}
+			if cleaned != want {
+				t.Errorf("目标端口 9021 预期回收 %d 次，实际 %d 次", want, cleaned)
+			}
+			if kind == "清理也失败" && (!strings.Contains(err.Error(), "退出码 17") || !strings.Contains(err.Error(), "退出码 9")) {
+				t.Errorf("应同时报告下发和清理错误，得到 %v", err)
 			}
 		})
 	}

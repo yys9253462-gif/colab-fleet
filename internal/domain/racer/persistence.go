@@ -101,15 +101,14 @@ func (s *Service) persistWinnerNode(
 			}
 			return tx.Commit()
 		}
-		if w.res.PublicV1Beta || w.res.ManagedCLI {
+		// 任何分配路径在等待多余卡释放期间都可能已被账号同步纳管。空端点不具备查重依据。
+		if strings.TrimSpace(w.res.ColabEndpoint) != "" {
 			if s.store.Dialect == db.DialectPostgres {
 				var lockedID string
 				if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id=? FOR UPDATE", w.account.id).Scan(&lockedID); err != nil {
 					return err
 				}
 			}
-			// The reconciliation worker or orphan scanner can have already seen
-			// this assignment while its create operation was being polled.
 			var existing string
 			err := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode=? AND source_type='colab' AND status!='stopped' LIMIT 1`, w.account.id, w.res.ColabEndpoint, mode).Scan(&existing)
 			if err == nil {
