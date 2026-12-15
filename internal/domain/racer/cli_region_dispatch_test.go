@@ -183,24 +183,32 @@ func TestNativeCLIParallelRejectsDowngradeBeforeWin(t *testing.T) {
 	req.GPUPriority = []string{"L4-24GB"}
 	req.MinVRAMGB = 24
 	var calls atomic.Int32
-	started := make(chan struct{})
+	releaseStarted := make(chan struct{})
 	var deadline context.Context
 	alloc := &scriptedAllocator{fn: func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
 		calls.Add(1)
 		card := cliReceipt(r, "ep-"+r.RegionCode)
 		if r.RegionCode == "US" {
-			close(started)
 			return card, nil
 		}
 		select {
-		case <-started:
+		case <-releaseStarted:
 		case <-deadline.Done():
 			return nil, deadline.Err()
 		}
 		card.GPUType, card.VerifiedVRAMGB, card.VRAMTotalGB = "L4-24GB", 24, 24
 		return card, nil
 	}}
-	env := newRacerTestEnv(t, alloc, regions)
+	// 只有主循环已开始处理低配卡释放，才能保证此处测的是首胜前拦截。
+	// 在 Allocate 返回前发信号会让另一路先入队，变成首胜后的重复卡。
+	var once sync.Once
+	env := newRacerTestEnv(t, &blockingReleaseAllocator{
+		allocFn: alloc.Allocate,
+		releaseFn: func(ctx context.Context, r ReleaseRequest) (bool, error) {
+			once.Do(func() { close(releaseStarted) })
+			return alloc.Release(ctx, r)
+		},
+	}, regions)
 	registerTestCLIAccount(t, env, "acc-r1")
 	// 从调度请求开始计时，临时数据库的迁移不占用抢卡时限。
 	deadline, cancel := context.WithTimeout(t.Context(), 3*time.Second)

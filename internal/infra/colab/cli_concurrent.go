@@ -47,6 +47,7 @@ type cliAllocationGroup struct {
 	unlock                     func()
 	err                        error
 	priorNames, priorEndpoints map[string]bool
+	before                     *cliBillingBaseline
 
 	active        int
 	sealed        bool
@@ -65,6 +66,7 @@ type cliAllocationGroup struct {
 	healthy          []cliReadRoute
 	pendingRoutes    []cliReadRoute
 	cancelledPending int
+	timeoutPending   int
 	verifiedNoExtra  bool
 	once             sync.Once
 	recovered        map[string]CLIListedSession
@@ -212,6 +214,11 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	for _, s := range rows {
 		g.priorNames[s.Name], g.priorEndpoints[s.Endpoint] = true, true
 	}
+	// 一个账号整批只读一次用量。基线不可用时仍可接收明确回执，但绝不凭空清单继续。
+	if p.initialIdentity.Load() != nil && len(g.priorEndpoints) == len(rows) {
+		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
+		g.before = reader.billingBaseline(ctx, rows)
+	}
 	return nil
 }
 
@@ -253,32 +260,18 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	} else {
 		runner = p.directRunner()
 	}
-	attempt := cliLifetime(ctx)
-	if deadline, ok := ctx.Deadline(); ok {
-		var cancel context.CancelFunc
-		attempt, cancel = context.WithDeadline(attempt, deadline)
-		defer cancel()
-	}
 	if err := ctx.Err(); err != nil {
 		if bridge != nil {
 			_ = bridge.Close()
 		}
 		return nil, err
 	}
-	// 取消时为已经发出的申请留出回执窗口，逾期则沿用下方清单核对与待核对告警。
-	runCtx, stop := context.WithCancel(attempt)
-	detach := context.AfterFunc(ctx, func() {
-		select {
-		case <-runCtx.Done():
-		case <-time.After(5 * time.Second):
-			stop()
-		}
-	})
+	// 启动前仍响应本轮取消。发出后等待自身回执，不能因同轮另一出口先胜而强杀 new。
+	runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 	cliAllocations.Lock()
 	g.outstanding[name] = true
 	cliAllocations.Unlock()
 	cause := runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
-	detach()
 	stop()
 	receipt.observeCLI(cause)
 	if bridge != nil {
@@ -317,7 +310,11 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	if errors.Is(cause, ErrCLIProxyFailed) && dialFn != nil && ctx.Err() == nil {
 		g.proxyLost = true
 	}
-	if errors.Is(cause, context.Canceled) && ctx.Err() != nil {
+	if cliNewTimedOut(cause) {
+		g.timeoutPending++
+	}
+	// 首胜不会再强杀已发出的 new。进程自行退出而无回执时仍应核对仅有胜卡的情形。
+	if errors.Is(ctx.Err(), context.Canceled) {
 		g.cancelledPending++
 	}
 	cliAllocations.Unlock()
@@ -339,6 +336,9 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		return owned, err
 	}
 	if g.verifiedNoExtra {
+		if cliNewTimedOut(cause) {
+			return nil, ErrCLITimeoutNoAllocation
+		}
 		if g.cancelledPending > 0 {
 			return nil, context.Canceled
 		}
@@ -384,7 +384,7 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 	}()
 	// 只有完整、相符的连续空闲读数才能恢复同轮热切。恢复出本次实例时也禁止抢先再申请。
 	defer func() {
-		if !g.verifiedNoExtra || g.cancelledPending > 0 {
+		if !g.verifiedNoExtra || g.cancelledPending > 0 || len(g.claimed) > 0 {
 			g.retryBlocked = true
 		}
 	}()
@@ -396,7 +396,12 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 		if _, ok := g.recovered[name]; ok {
 			continue
 		}
-		check, done := context.WithTimeout(cliLifetime(ctx), cliRecheckBudget)
+		budget := cliRecheckBudget
+		onlyTimeouts := g.timeoutPending > 0 && g.timeoutPending == len(g.pending)
+		if onlyTimeouts {
+			budget = cliTimeoutRecheckBudget
+		}
+		check, done := context.WithTimeout(cliLifetime(ctx), budget)
 		defer done()
 		reader := g.recheckReader(p)
 		rows, err := reader.sessions(check)
@@ -410,7 +415,9 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 		cancelledPeers := g.cancelledPending == len(g.pending) && len(g.claimed) == 1
 		allAccounted := len(g.outstanding) == len(g.pending)
 		// 清单命令可能删除未出现在云端的别名，必须同时核对查询之前的本地快照。
-		if (proxyLost || cancelledPeers) && allAccounted &&
+		if onlyTimeouts && allAccounted && g.before != nil && len(g.claimed) == 0 && onlyKnownLocal(g.recovered, g.before.known) {
+			rows, g.verifiedNoExtra, g.checkErr = reader.checkTimeout(check, rows, g.before, cliTimeoutSampleInterval)
+		} else if (proxyLost || cancelledPeers) && allAccounted &&
 			len(g.priorEndpoints) == 0 && len(g.priorNames) == 0 &&
 			onlyKnownLocal(g.recovered, g.claimed) && matchesKnownSessions(rows, g.claimed) {
 			rows, g.verifiedNoExtra, g.checkErr = reader.checkNoExtraSessions(check, rows, g.claimed)

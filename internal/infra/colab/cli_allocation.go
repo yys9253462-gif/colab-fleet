@@ -85,7 +85,12 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		if err != nil {
 			return nil, err
 		}
-		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before)
+		var baseline *cliBillingBaseline
+		if p.initialIdentity.Load() != nil {
+			reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
+			baseline = reader.billingBaseline(ctx, before)
+		}
+		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before, baseline)
 	}
 
 	// 原生账号即使只有一个可用出口也须保留申请前快照和三轮复核。
@@ -149,7 +154,7 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 }
 
 // 调用方持有该账号的 CLI 文件锁，已有端点永远不能作为本次申请结果。
-func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator string, highMem bool, receipt *AllocationReceipt, before []CLIListedSession) (*CLIListedSession, error) {
+func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator string, highMem bool, receipt *AllocationReceipt, before []CLIListedSession, baseline *cliBillingBaseline) (*CLIListedSession, error) {
 	known := map[string]bool{}
 	for _, s := range before {
 		if s.Name == name {
@@ -157,17 +162,32 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		}
 		known[s.Endpoint] = true
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	attemptErr := p.runCLINew(ctx, name, accelerator, highMem, nil)
 	receipt.observeCLI(attemptErr)
 	if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
 		return nil, attemptErr
 	}
-	// A deadline during new does not prove the provider rejected the allocation.
-	// Inspect the same profile once even when the request's caller disconnected.
-	reconcile, done := context.WithTimeout(cliLifetime(ctx), 20*time.Second)
+	// 单路与零余额档同样要在账号锁内等待迟到的回执。零余额档仍只申请一次。
+	timeout := cliNewTimedOut(attemptErr) && baseline != nil
+	budget := 20 * time.Second
+	if timeout {
+		budget = cliTimeoutRecheckBudget
+	}
+	reconcile, done := context.WithTimeout(cliLifetime(ctx), budget)
 	defer done()
-	after, err := p.sessions(reconcile)
-	if err == nil {
+	reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
+	after, err := reader.sessions(reconcile)
+	if err == nil && timeout && matchesKnownSessions(after, baseline.known) {
+		var idle bool
+		after, idle, err = reader.checkTimeout(reconcile, after, baseline, cliTimeoutSampleInterval)
+		if idle {
+			return nil, ErrCLITimeoutNoAllocation
+		}
+	}
+	if err == nil || errors.Is(err, errCLIUsageConflict) {
 		unattributed := false
 		for _, s := range after {
 			if s.Name == name && !known[s.Endpoint] {

@@ -3,6 +3,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Activity, RefreshCw, Search, Terminal, Timer, Trash2, Wifi, WifiOff, X } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
+import { getStoredToken, handleUnauthorizedResponse } from "@/shared/api/client";
 import { useEventStream } from "@/shared/api/useEventStream";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
@@ -11,6 +12,7 @@ import { maskAccountAlias, maskPrivacyText, type PrivacyMaskTarget } from "@/sha
 type RacerLogEntry = components["schemas"]["RacerLogEntry"];
 
 const props = defineProps<{
+  mode: "simulation" | "live";
   /** 外部注入的历史任务日志（用于切换任务回看） */
   seedLogs?: RacerLogEntry[];
   taskId: string | null;
@@ -38,6 +40,7 @@ const ui = useUiStore();
 const emit = defineEmits<{
   (e: "task-event", entry: Partial<RacerLogEntry>): void;
   (e: "stream-ready"): void;
+  (e: "stream-gap"): void;
   (e: "clear-events"): void;
   (e: "show-all"): void;
 }>();
@@ -143,12 +146,23 @@ function pushLine(entry: Partial<RacerLogEntry>, fallbackType: string): void {
   if (liveLines.value.length > 400) liveLines.value.shift();
 }
 
+// 父组件按模式重建终端。来自已替换会话的迟到撤销不能注销新会话。
+const streamSession = getStoredToken();
 const stream = useEventStream<Partial<RacerLogEntry>>({
-  url: "/api/racer/stream?replay=30",
+  url: `/api/racer/stream?mode=${props.mode}&replay=120`,
   purpose: "racer_sse",
   autoConnect: true,
-  events: ["ready", "racer", "shutdown"],
+  events: ["ready", "racer", "shutdown", "gap", "session_revoked"],
   onMessage: (env) => {
+    if (env.event === "session_revoked") {
+      stream.disconnect();
+      handleUnauthorizedResponse(401, streamSession);
+      return;
+    }
+    if (env.event === "gap") {
+      emit("stream-gap");
+      return;
+    }
     if (env.event === "shutdown") {
       pushLine(
         {

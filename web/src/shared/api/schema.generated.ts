@@ -2431,6 +2431,8 @@ export interface components {
             has_credentials: boolean;
             /** @description 账号唯一标识 */
             id: string;
+            /** @description 官方计费或实例数与已定位云端会话不一致时的持续提示 */
+            inventory_warning?: string;
             /** @description 最近一次同步或执行异常摘要 */
             last_error?: string;
             /** @description 账号备注 */
@@ -4952,6 +4954,8 @@ export interface components {
         RacerTaskLogs: {
             /** @description 该任务已保存的事件，最多 500 条 */
             logs: components["schemas"]["RacerLogEntry"][] | null;
+            /** @description 任务日志是否已超出留存上限 */
+            truncated: boolean;
         };
         RacerTaskOut: {
             /** @description 指定账号列表 */
@@ -5033,6 +5037,8 @@ export interface components {
             released_duplicates_count: number;
             /** @description 任务状态：pending/running/succeeded/failed/cancelled */
             status: string;
+            /** @description 当前返回的任务日志是否省略较早记录 */
+            truncated: boolean;
             /** @description 是否持续抢卡模式 */
             until_success: boolean;
             /** @description 胜出账号编号 */

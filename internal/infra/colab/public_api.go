@@ -102,7 +102,7 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 		return nil
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(destination); err != nil {
-		return fmt.Errorf("Colab REST %s 响应无效: %w", path, err)
+		return fmt.Errorf("%w：Colab REST %s 响应无效: %w", ErrInvalidAllocationReply, path, err)
 	}
 	return nil
 }
@@ -206,6 +206,11 @@ func (c *Client) UsesPublicAPI() bool { return c.publicV1Beta }
 type RuntimeOperationError struct {
 	Code    int
 	Message string
+}
+
+// 只有后台操作明确返回 RESOURCE_EXHAUSTED 或 UNAVAILABLE 才允许按无库存换档。
+func (e *RuntimeOperationError) Is(target error) bool {
+	return target == ErrNoCapacity && (e.Code == 8 || e.Code == 14)
 }
 
 func (e *RuntimeOperationError) Error() string {

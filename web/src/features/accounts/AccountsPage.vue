@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InventoryWarning from "./InventoryWarning.vue";
 import { lazyModule } from "@/shared/lazyModule";
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -38,7 +39,7 @@ const route = useRoute();
 const router = useRouter();
 const ui = useUiStore();
 const draftStore = useDraftStore();
-const accountsQuery = useAccountSummary();
+const accountsQuery = useAccountSummary(60_000);
 const invalidateAll = useInvalidatePoolData();
 
 function parseAccountFilterQuery(raw: unknown): AccountCardFilter {
@@ -409,6 +410,8 @@ function viewNodesForAccount(acc: AccountOut): void {
         </button>
       </div>
     </header>
+
+    <InventoryWarning :accounts="accounts" />
 
     <AccountOverview :summary="accountsQuery.data.value" :loading="accountsQuery.isLoading.value" />
 

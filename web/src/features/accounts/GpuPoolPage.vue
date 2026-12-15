@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import InventoryWarning from "./InventoryWarning.vue";
 import { lazyModule } from "@/shared/lazyModule";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
 import { computed, defineAsyncComponent, reactive, ref } from "vue";
@@ -542,6 +543,8 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         </button>
       </div>
     </header>
+
+    <InventoryWarning :accounts="accounts" />
 
     <PoolOverview v-if="stats || nodesQuery.isLoading.value" :stats="stats" :loading="nodesQuery.isLoading.value"
       :missing-readings="nodes.filter(missingCloudReadings).length"

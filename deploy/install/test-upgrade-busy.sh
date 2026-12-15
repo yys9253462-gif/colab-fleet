@@ -91,3 +91,14 @@ if check_database "$work/backup2.db" >"$work/result" 2>&1; then echo '门禁未�
 grep -q '符号链接' "$work/result"
 rm -f "$work/backup2.db-wal"
 echo '通过：三种在途抢卡、三种在途训练、部署任务、父目录与 WAL/SHM 伴生文件符号链接及硬链接均拦截升级。'
+
+# 取消后仍需等待分配和释放回执，不能在写入终态前升级。
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN owner_heartbeat_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN finished_at TEXT")
+    db.execute("UPDATE racer_tasks SET status='cancelled', owner_heartbeat_at='2026-12-15T00:00:00Z'")
+PY
+if check_database >"$work/result" 2>&1; then echo '升级门禁漏过仍在收尾的任务'; exit 1; fi
+grep -q '存在进行中的抢卡' "$work/result"

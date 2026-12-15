@@ -1,0 +1,49 @@
+package racer
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+// 只保存变化的日志，不改动状态、结束时间和统计。迟到的快照不得写回已结束任务。
+func (s *Service) flushRunningLog(parent context.Context, id string) {
+	if s.store == nil || s.store.SQL == nil {
+		return
+	}
+	s.mu.RLock()
+	run := s.activeLogs[id]
+	s.mu.RUnlock()
+	if run == nil {
+		return
+	}
+
+	run.flushMu.Lock()
+	defer run.flushMu.Unlock()
+	s.mu.RLock()
+	if s.activeLogs[id] != run || len(run.entries) == 0 || run.entries[len(run.entries)-1].Seq <= run.savedSeq {
+		s.mu.RUnlock()
+		return
+	}
+	entries := append([]RacerLogEntry(nil), run.entries...)
+	s.mu.RUnlock()
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		log.Printf("[星穹二代] 抢卡任务 %s 的运行日志序列化失败", id)
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	err = db.RunWithRetry(ctx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=? WHERE id=? AND mode=? AND `+UnsettledTaskSQL, string(raw), id, run.mode)
+		return err
+	})
+	if err != nil {
+		log.Printf("[星穹二代] 抢卡任务 %s 的运行日志写入失败，下次会重试", id)
+		return
+	}
+	run.savedSeq = entries[len(entries)-1].Seq
+}

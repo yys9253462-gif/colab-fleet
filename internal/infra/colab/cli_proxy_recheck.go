@@ -98,21 +98,29 @@ func (r *cliRecheckReader) sessions(ctx context.Context) ([]CLIListedSession, er
 	return parseCLISessions(out)
 }
 
-// 仅当首次清单中没有未知实例才复查。复用同批授权出口和批次锁，不新建、不释放、不回退直连。
-// 连续核对期间保留任何矛盾证据。后到的精确回执仍交给原有归属检查和胜出流程。
-func (r *cliRecheckReader) checkNoExtraSessions(ctx context.Context, rows []CLIListedSession, known map[string]string) ([]CLIListedSession, bool, error) {
+func (r *cliRecheckReader) verifyIdentity(ctx context.Context) error {
 	owner := r.profile.initialIdentity.Load()
 	if owner == nil || *owner == "" {
-		return nil, false, ErrAuth
+		return ErrAuth
 	}
 	output, err := r.run(ctx, "whoami")
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	id, err := parseCLIIdentity(output)
 	if err != nil || !strings.EqualFold(id.Email, *owner) {
-		return nil, false, ErrAuth
+		return ErrAuth
 	}
+	return nil
+}
+
+// 仅当首次清单中没有未知实例才复查。复用同批授权出口和批次锁，不新建、不释放、不回退直连。
+// 连续核对期间保留任何矛盾证据。后到的精确回执仍交给原有归属检查和胜出流程。
+func (r *cliRecheckReader) checkNoExtraSessions(ctx context.Context, rows []CLIListedSession, known map[string]string) ([]CLIListedSession, bool, error) {
+	if err := r.verifyIdentity(ctx); err != nil {
+		return nil, false, err
+	}
+	var err error
 	var conflict error
 	for _, pause := range []time.Duration{0, 2 * time.Second, 4 * time.Second} {
 		if pause > 0 {

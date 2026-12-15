@@ -196,22 +196,40 @@ func (s *Service) persistWinnerNode(
 	return nodeID, err
 }
 
-// taskLogTail 为列表保留最后的任务结果，也让有待核对实例的任务在历史列表中仍有提示。
+func criticalTaskLog(kind string) bool {
+	return kind == "release_unconfirmed" || kind == "winner_pending"
+}
+
+// 列表按发生顺序保留最后的任务结果和两类关键回执。
 func taskLogTail(logs []RacerLogEntry, limit int) []RacerLogEntry {
 	if len(logs) <= limit {
 		return logs
 	}
-	cut := len(logs) - limit
-	tail := append([]RacerLogEntry(nil), logs[cut:]...)
-	for i := len(logs) - 1; i >= 0; i-- {
-		if logs[i].Type == "release_unconfirmed" {
-			if i < cut {
-				tail[0] = logs[i]
+	if limit <= 0 {
+		return nil
+	}
+	unconfirmed, pending := -1, -1
+	for i := len(logs) - 1; i >= 0 && (unconfirmed < 0 || pending < 0); i-- {
+		switch logs[i].Type {
+		case "release_unconfirmed":
+			if unconfirmed < 0 {
+				unconfirmed = i
 			}
-			break
+		case "winner_pending":
+			if pending < 0 {
+				pending = i
+			}
 		}
 	}
-	return tail
+	start := len(logs) - limit
+	tail := make([]RacerLogEntry, 0, limit)
+	for _, idx := range []int{min(unconfirmed, pending), max(unconfirmed, pending)} {
+		if idx >= 0 && idx < start && len(tail)+1 < limit {
+			tail = append(tail, logs[idx])
+			start++
+		}
+	}
+	return append(tail, logs[start:]...)
 }
 
 func (s *Service) persistTaskState(
@@ -240,7 +258,7 @@ func (s *Service) persistTaskState(
 	}
 	execUpdate := func(runCtx context.Context) error {
 		return db.RunWithRetry(runCtx, 5, func() error {
-			_, err := s.store.SQL.ExecContext(
+			result, err := s.store.SQL.ExecContext(
 				runCtx,
 				`UPDATE racer_tasks
 				 SET status = CASE WHEN status='cancelled' THEN status ELSE ? END, winner_account_id = ?, winner_node_id = ?,
@@ -249,11 +267,19 @@ func (s *Service) persistTaskState(
 				     downgrade_rejections = ?, cooldown_skips = ?,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
 				 WHERE id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
-                    AND NOT (status='cancelled' AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
+                    AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
 				status, winAcc, winNode, winGPU, winVRAM,
 				cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
 				string(rawLogs), string(rawTail), finArg, taskID, status, status,
 			)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err == nil && n == 0 {
+				// 状态保护（含停机排水告警）也可能拒绝迟到回执。留下可检索的线索，不反复重试覆盖它。
+				log.Printf("[星穹二代] 抢卡任务 %s 未写入目标状态 %s，记录不存在或已被终态保护", taskID, status)
+			}
 			return err
 		})
 	}
@@ -343,6 +369,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	if t.RegionCodes == nil {
 		t.RegionCodes = []string{}
 	}
+	t.Truncated = logsTruncated(t.Logs, MaxTaskLogEntries)
 	if t.Logs == nil {
 		t.Logs = []RacerLogEntry{}
 	}

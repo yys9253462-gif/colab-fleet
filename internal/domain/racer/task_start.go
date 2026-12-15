@@ -102,7 +102,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		return RacerTaskOut{}, fmt.Errorf("检查运行中抢卡任务失败: %w", err)
 	}
 	if len(runningSets) >= maxConcurrentRacerTasks {
-		return RacerTaskOut{}, fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请先停止旧任务后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
+		return RacerTaskOut{}, fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请等待旧任务停止并完成核对后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
 	}
 
 	reqAccSet := normalizeAccountIDSet(req.AccountIDs)
@@ -176,9 +176,9 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	}
 	if conflictAcc, conflict := findRunningAccountConflict(runningSets, reqAccSet, skipped.publicOnly); conflict {
 		if conflictAcc != "" {
-			return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict, conflictAcc)
+			return RacerTaskOut{}, fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict, conflictAcc)
 		}
-		return RacerTaskOut{}, fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict)
+		return RacerTaskOut{}, fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict)
 	}
 
 	taskID := "race-" + uuid.NewString()[:10]
@@ -228,7 +228,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 			return fmt.Errorf("检查运行中抢卡任务失败: %w", err)
 		}
 		if len(txRunningSets) >= maxConcurrentRacerTasks {
-			return fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请先停止旧任务后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
+			return fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请等待旧任务停止并完成核对后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
 		}
 		txCooldownSkips := 0
 		txEligible, txSkipped, err := s.loadEligibleAccountsWithReader(ctx, tx, activeMode, req.AccountIDs, req.ZeroCUT4, &txCooldownSkips, func(string, string, string, string, string, int) {}, 0)
@@ -249,9 +249,9 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		}
 		if conflictAcc, conflict := findRunningAccountConflict(txRunningSets, reqAccSet, txSkipped.publicOnly); conflict {
 			if conflictAcc != "" {
-				return fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict, conflictAcc)
+				return fmt.Errorf("%w: 账号 %s 已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict, conflictAcc)
 			}
-			return fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或先停止后再启动", ErrTaskConflict)
+			return fmt.Errorf("%w: 全池已有正在执行中的抢卡任务，请等待当前任务结束或停止后完成核对再启动", ErrTaskConflict)
 		}
 		_, err = tx.ExecContext(
 			ctx,
@@ -440,10 +440,11 @@ func (s *Service) runningAccountSets(ctx context.Context, mode string) ([]map[st
 }
 
 func (s *Service) runningAccountSetsWithReader(ctx context.Context, reader taskHistoryReader, mode string) ([]map[string]struct{}, error) {
+	guard, ids := s.executionGuard()
 	rows, err := reader.QueryContext(
 		ctx,
-		`SELECT account_ids_json FROM racer_tasks WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL,
-		mode,
+		`SELECT account_ids_json FROM racer_tasks WHERE mode = ? AND `+guard,
+		append([]any{mode}, ids...)...,
 	)
 	if err != nil {
 		return nil, err

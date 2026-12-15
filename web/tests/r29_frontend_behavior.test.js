@@ -479,6 +479,7 @@ test("E-02：RacerLogTerminal 与 RacerTaskList 开启隐私模式后全面脱�
     clearInterval: () => {}
   };
   const props = vue.reactive({
+    mode: "simulation",
     taskId: "task-9",
     taskName: "账号「深空主力A1」多区抢卡",
     winDurations: new Map([["task-9", "12 秒"]]),
@@ -507,6 +508,7 @@ test("E-02：RacerLogTerminal 与 RacerTaskList 开启隐私模式后全面脱�
         ["visibleLines", "filterKeyword", "renderLogMessage", "displayTaskName", "copyableLogsText"],
         {
           vue: { ...vue, onBeforeUnmount: () => {} },
+          "@/shared/api/client": { getStoredToken: () => "", handleUnauthorizedResponse: () => {} },
           "@/shared/api/useEventStream": {
             useEventStream: () => ({
               status: vue.ref("open"),

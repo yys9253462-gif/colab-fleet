@@ -2203,6 +2203,9 @@ src_fd, main_info = check_db_and_sidecars(src, allow_missing_main=False, label="
 try:
     with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
         busy = db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
+        fields = {row[1] for row in db.execute("PRAGMA table_info(racer_tasks)")}
+        if not busy and {"owner_heartbeat_at", "finished_at"} <= fields:
+            busy = db.execute("SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1").fetchone()
         if busy:
             sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(

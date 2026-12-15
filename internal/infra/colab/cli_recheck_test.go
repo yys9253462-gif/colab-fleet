@@ -13,9 +13,15 @@ import (
 	"time"
 )
 
+func lenMustRead(dir, name string) int {
+	b, _ := os.ReadFile(filepath.Join(dir, name))
+	return len(b)
+}
+
 // 仅在 CLI 子进程替身中模拟同一出口的回执，记录命令种类，不记录参数。
 func runRecheckTestCommand(dir, mode, verb string) (int, bool) {
-	if !(strings.HasPrefix(mode, "six") && verb == "sessions") && !strings.Contains(os.Getenv("HTTPS_PROXY"), "127.0.0.1:") {
+	preflight := verb == "sessions" || verb == "usage" && lenMustRead(dir, "recheck-usage") == 0
+	if mode != "direct-late" && !(strings.HasPrefix(mode, "six") && preflight) && !strings.Contains(os.Getenv("HTTPS_PROXY"), "127.0.0.1:") {
 		return 3, true
 	}
 	path := filepath.Join(dir, "recheck-"+verb)
@@ -23,7 +29,7 @@ func runRecheckTestCommand(dir, mode, verb string) (int, bool) {
 	if err := os.WriteFile(path, append(body, 'x'), 0600); err != nil {
 		return 3, true
 	}
-	if mode == "six-fallback" && (verb != "sessions" || len(body) > 0) {
+	if mode == "six-fallback" && ((verb != "sessions" && verb != "usage") || len(body) > 0) {
 		probe := filepath.Join(dir, "recheck-probe")
 		if os.WriteFile(probe, nil, 0600) != nil {
 			return 4, true
@@ -40,6 +46,9 @@ func runRecheckTestCommand(dir, mode, verb string) (int, bool) {
 		// 首次读取是批组预检，第二次是申请刚断开时的空快照。
 		if len(body) >= 2 {
 			switch mode {
+			case "direct-late":
+				fmt.Println("[late-direct] direct-ep | Hardware: G4 | Shape: STANDARD | Variant: GPU")
+				return 0, true
 			case "mixed":
 				fmt.Println("[parallel-broken-proxy] late-ep | Hardware: G4 | Shape: STANDARD | Variant: GPU")
 				fmt.Println("[?] mystery-ep | Hardware: G4 | Shape: STANDARD | Variant: GPU")
@@ -62,10 +71,13 @@ func runRecheckTestCommand(dir, mode, verb string) (int, bool) {
 		}
 	case "usage":
 		count, rate := 0, "0.00"
-		if mode == "active" {
+		if mode == "active" || mode == "existing" || mode == "rate-drift" || mode == "transient" && len(body) == 1 {
 			count = 1
 		}
-		if mode == "billing" {
+		if mode == "existing" || mode == "rate-drift" {
+			rate = "1.96"
+		}
+		if mode == "billing" || mode == "rate-drift" && len(body) == 1 {
 			rate = "12.35"
 		}
 		if mode == "missing" {
@@ -101,7 +113,7 @@ func TestR34ConcurrentProxyRecovery(t *testing.T) {
 			}
 			switch mode {
 			case "idle":
-				if got != nil || !errors.Is(err, ErrCLIProxyFailed) || errors.Is(err, ErrRuntimeCleanupUnconfirmed) || errors.Is(err, ErrNoCapacity) || times("usage") != 3 || times("sessions") != 4 {
+				if got != nil || !errors.Is(err, ErrCLIProxyFailed) || errors.Is(err, ErrRuntimeCleanupUnconfirmed) || errors.Is(err, ErrNoCapacity) || times("usage") != 4 || times("sessions") != 4 {
 					t.Fatalf("账号连续空闲时应只隔离异常出口，清单=%d 用量=%d 错误=%v", times("sessions"), times("usage"), err)
 				}
 			case "late":
@@ -141,6 +153,10 @@ func runSixWayRecheck(dir, path, name, accelerator string) int {
 		fmt.Fprintln(os.Stderr, "ColabRequestError: Failed to issue request POST https://colab.research.google.com/tun/m/assign: Too Many Requests")
 		return 1
 	}
+	if name == "kr-proxy" && string(mode) == "six-timeout" {
+		fmt.Fprintln(os.Stderr, "[colab] Allocation request for G4 GPU timed out.")
+		return 1
+	}
 	if name == "kr-proxy" {
 		return runProfileCLIProxyNewFixture(path, name, accelerator)
 	}
@@ -149,11 +165,19 @@ func runSixWayRecheck(dir, path, name, accelerator string) int {
 }
 
 func TestR34SixRoutesNoDuplicateAllocation(t *testing.T) {
+	testSixRoutes(t, "six")
+}
+func TestSixRoutesTimeoutConfirmsNoAllocation(t *testing.T) {
+	t.Parallel()
+	testSixRoutes(t, "six-timeout")
+}
+func testSixRoutes(t *testing.T, mode string) {
+	start := time.Now()
 	p := fixtureCLIProfile(t)
 	if _, err := p.WhoAmI(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	writeCLIState(t, p, "recheck", "six")
+	writeCLIState(t, p, "recheck", mode)
 	type result struct {
 		name    string
 		err     error
@@ -178,7 +202,14 @@ func TestR34SixRoutesNoDuplicateAllocation(t *testing.T) {
 	rejected := 0
 	for range 6 {
 		r := <-done
-		if r.name == "kr-proxy" {
+		if mode == "six-timeout" && r.receipt.StopRetry {
+			t.Errorf("%s 误停同批申请", r.name)
+		}
+		if r.name == "kr-proxy" && mode == "six-timeout" {
+			if !errors.Is(r.err, ErrNoCapacity) || errors.Is(r.err, ErrRuntimeCleanupUnconfirmed) || r.receipt.HTTPStatus != 0 {
+				t.Errorf("超时复核后未恢复换档，待核对=%v 无库存=%v", errors.Is(r.err, ErrRuntimeCleanupUnconfirmed), errors.Is(r.err, ErrNoCapacity))
+			}
+		} else if r.name == "kr-proxy" {
 			if !errors.Is(r.err, ErrCLIProxyIdle) || r.receipt.HTTPStatus != 0 {
 				t.Errorf("中断出口应独立复核：%v", r.err)
 			}
@@ -186,6 +217,12 @@ func TestR34SixRoutesNoDuplicateAllocation(t *testing.T) {
 			rejected++
 		} else {
 			t.Errorf("无库存回执丢失 %s %v", r.name, r.err)
+		}
+	}
+	if mode == "six-timeout" {
+		reads, bills := lenMustRead(p.home, "recheck-sessions"), lenMustRead(p.home, "recheck-usage")
+		if reads < 4 || bills < 4 || time.Since(start) < 60*time.Second || lenMustRead(p.home, "recheck-stop") != 0 {
+			t.Errorf("未完整比对申请前后清单和用量，清单 %d 次，用量 %d 次", reads, bills)
 		}
 	}
 	if rejected != 5 {
@@ -233,6 +270,67 @@ func TestR34CancelledPeerOnlyConfirmedWinnerRemains(t *testing.T) {
 				}
 			} else if !errors.Is(err, context.Canceled) || errors.Is(err, ErrRuntimeCleanupUnconfirmed) {
 				t.Fatalf("清单中仅有本批胜出卡，取消回执不应报清理失败：%v", err)
+			}
+		})
+	}
+}
+
+func TestDirectCLITimeoutRecoversDelayedSession(t *testing.T) {
+	t.Parallel()
+	p := fixtureCLIProfile(t)
+	if _, err := p.WhoAmI(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	writeCLIState(t, p, "recheck", "direct-late")
+	writeCLIState(t, p, "read-timeout", "new")
+	got, err := p.Allocate(t.Context(), "late-direct", "G4", false)
+	if err != nil || got == nil || got.Endpoint != "direct-ep" {
+		t.Fatalf("单路超时未取回迟到的本次会话，读取清单 %d 次", lenMustRead(p.home, "recheck-sessions"))
+	}
+}
+
+func TestCLITimeoutRejectsContradictoryObservations(t *testing.T) {
+	for _, mode := range []string{"existing", "rate-drift", "transient", "changed", "missing", "foreign", "late"} {
+		t.Run(mode, func(t *testing.T) {
+			p := fixtureCLIProfile(t)
+			if _, err := p.WhoAmI(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "existing" || mode == "rate-drift" {
+				writeCLIState(t, p, "sessions", "[old] old-ep | Hardware: T4 | Shape: STANDARD | Variant: GPU")
+			}
+			writeCLIState(t, p, "recheck", mode)
+			r := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: r35DropReply}}}
+			start, err := r.sessions(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := r.billingBaseline(t.Context(), start)
+			if mode == "missing" {
+				if before != nil {
+					t.Fatal("用量不可读不应生成基线")
+				}
+				return
+			}
+			if before == nil {
+				t.Fatal("未取得测试基线")
+			}
+			first, err := r.sessions(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen, idle, err := r.checkTimeout(t.Context(), first, before, 0)
+			if mode == "existing" {
+				if !idle || err != nil {
+					t.Fatalf("已有同一会话、计费未变应能确认无新分配 %v", err)
+				}
+				return
+			}
+			if idle || err == nil {
+				t.Fatal("用量、清单或身份存在冲突时不可继续申请")
+			}
+			if (mode == "late" || mode == "foreign") && len(seen) != 1 {
+				t.Fatal("应保留迟到会话归属线索")
 			}
 		})
 	}

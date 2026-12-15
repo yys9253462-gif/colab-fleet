@@ -1,14 +1,17 @@
 package colab
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"time"
 )
 
 // AllocationReceipt 只记录一次创建操作实际观察到的回执。不包含 URL、正文或账号数据。
 type AllocationReceipt struct {
 	CleanupWarning string // 归属确认之外的额外风险，不包含实例标识
 	StopRetry      bool   // 同批仍有待核对、命中配额/限流或已有胜者，不得换档或热切
+	TimedOut       bool   // 已发出的 CLI 分配超时，核对结果另行判定
 	Started        bool
 	HTTPStatus     int
 }
@@ -30,6 +33,7 @@ func (r *AllocationReceipt) observeCLI(err error) {
 		return
 	}
 	r.Started = true
+	r.TimedOut = cliNewTimedOut(err)
 	var apiErr *APIError
 	switch {
 	case errors.As(err, &apiErr):
@@ -41,4 +45,13 @@ func (r *AllocationReceipt) observeCLI(err error) {
 	case errors.Is(err, ErrTooManyAssignments):
 		r.HTTPStatus = http.StatusPreconditionFailed
 	}
+}
+
+// 创建一经发出，仍须收到回执以便按实例归属回收。保留服务关停和原请求的更早截止时间。
+func allocationReceiptContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	return context.WithDeadline(cliLifetime(ctx), deadline)
 }

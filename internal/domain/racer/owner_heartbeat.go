@@ -22,10 +22,14 @@ func (s *Service) watchOwner(ctx context.Context, id string, cancel context.Canc
 	last := s.nowUTC()
 	tick := time.NewTicker(ownerHeartbeatInterval)
 	defer tick.Stop()
+	checkpoint := time.NewTicker(2 * time.Second)
+	defer checkpoint.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-checkpoint.C:
+			s.flushRunningLog(ctx, id)
 		case <-tick.C:
 			check, stop := context.WithTimeout(ctx, 10*time.Second)
 			n, err := s.touchOwnerHeartbeat(check, id)
@@ -88,7 +92,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, owner_heartbeat_at, COALESCE(created_at, '') FROM racer_tasks WHERE status IN `+ActiveTaskStatusesSQL,
+		`SELECT id, owner_heartbeat_at, COALESCE(created_at, '') FROM racer_tasks WHERE `+UnsettledTaskSQL,
 	)
 	if err != nil {
 		return err
@@ -154,7 +158,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 		var affected int64
 		recErr := db.RunWithRetry(ctx, 5, func() error {
 			result, execErr := s.store.SQL.ExecContext(ctx,
-				`UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id=? AND owner_heartbeat_at=? AND status IN `+ActiveTaskStatusesSQL,
+				`UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id=? AND owner_heartbeat_at=? AND `+UnsettledTaskSQL,
 				finishedAt, c.id, c.stamp)
 			if execErr != nil {
 				return execErr

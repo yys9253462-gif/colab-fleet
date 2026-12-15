@@ -152,7 +152,7 @@ func TestLegacyGatewayAfterAllocationStopsBeforeSecondTier(t *testing.T) {
 	for _, tc := range []struct {
 		status, expectedPosts int
 		uncertain             bool
-	}{{502, 1, true}, {504, 1, true}, {503, 2, false}} {
+	}{{500, 1, true}, {501, 1, true}, {502, 1, true}, {504, 1, true}, {599, 1, true}, {503, 2, false}} {
 		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
 			posts := 0
 			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

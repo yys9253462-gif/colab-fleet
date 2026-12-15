@@ -12,15 +12,21 @@ func allocationRejection(priorities []string, minGB float64, result *AllocateRes
 	if device == "" {
 		return "未能核对云端返回的显卡型号"
 	}
-	if minGB > 0 && result.VerifiedVRAMGB < minGB {
-		return fmt.Sprintf("分配到 %s，显存 %g GB 低于下限 %g GB", result.GPUType, result.VerifiedVRAMGB, minGB)
-	}
 	spec, known := colab.OfficialGPUSpecs[device]
 	if !known {
 		spec, known = colab.OfficialGPUSpecs[colab.NormalizeGPULabel(device, result.VerifiedVRAMGB)]
 	}
 	if spec.Accelerator == "A100" && (result.VerifiedVRAMGB <= 0 || device == "A100") {
 		return "分配到 A100，但未能核对设备型号与显存"
+	}
+	// 驱动会预留部分显存。只对已实测确认的 A100 档位按标称容量选卡，入池仍保存原始读数。
+	capacity := result.VerifiedVRAMGB
+	if spec.Accelerator == "A100" && (device == "A100-40GB" || device == "A100-80GB") &&
+		capacity >= spec.VRAMGB*0.9 && capacity <= spec.VRAMGB+1 {
+		capacity = spec.VRAMGB
+	}
+	if minGB > 0 && capacity < minGB {
+		return fmt.Sprintf("分配到 %s，显存 %g GB 低于下限 %g GB", result.GPUType, capacity, minGB)
 	}
 	for _, tier := range priorities {
 		upper := strings.ToUpper(tier)

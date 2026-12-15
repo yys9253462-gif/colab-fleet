@@ -255,6 +255,10 @@
             "description": "账号唯一标识",
             "type": "string"
           },
+          "inventory_warning": {
+            "description": "官方计费或实例数与已定位云端会话不一致时的持续提示",
+            "type": "string"
+          },
           "last_error": {
             "description": "最近一次同步或执行异常摘要",
             "type": "string"
@@ -6095,9 +6099,14 @@
               "array",
               "null"
             ]
+          },
+          "truncated": {
+            "description": "任务日志是否已超出留存上限",
+            "type": "boolean"
           }
         },
         "required": [
+          "truncated",
           "logs"
         ],
         "type": "object"
@@ -6232,6 +6241,10 @@
             "description": "任务状态：pending/running/succeeded/failed/cancelled",
             "type": "string"
           },
+          "truncated": {
+            "description": "当前返回的任务日志是否省略较早记录",
+            "type": "boolean"
+          },
           "until_success": {
             "description": "是否持续抢卡模式",
             "type": "boolean"
@@ -6259,6 +6272,7 @@
           }
         },
         "required": [
+          "truncated",
           "id",
           "name",
           "status",

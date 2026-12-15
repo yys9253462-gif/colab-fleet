@@ -88,3 +88,29 @@ func TestRaceChecksSelectedA100SizeBeforeRegisteringWinner(t *testing.T) {
 		})
 	}
 }
+
+func TestA100MinVRAMUsesMeasuredTier(t *testing.T) {
+	for _, tc := range []struct {
+		label       string
+		gb, minimum float64
+	}{
+		{"A100-80GB", 79.16, 80}, {"A100-40GB", 39.55, 40},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			alloc := &scriptedAllocator{fn: func(_ context.Context, req AllocateRequest) (*AllocateResult, error) {
+				return &AllocateResult{AccountID: req.AccountID, RuntimeID: "owned", ColabEndpoint: "owned-endpoint", Mode: "live", GPUType: tc.label, VerifiedVRAMGB: tc.gb, VRAMTotalGB: tc.gb}, nil
+			}}
+			env := newRacerTestEnv(t, alloc, nil)
+			task, err := env.svc.StartTask(t.Context(), StartRacerRequest{GPUPriority: []string{tc.label}, MinVRAMGB: tc.minimum, MaxAttempts: 1, ExecuteSync: true}, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if task.Status != "succeeded" || task.WinnerVRAMGB == nil || *task.WinnerVRAMGB != tc.gb || len(alloc.releasedSnapshot()) != 0 {
+				t.Fatalf("实测 %.2f 下限 %.0f，状态 %s，错误退卡 %d 次", tc.gb, tc.minimum, task.Status, len(alloc.releasedSnapshot()))
+			}
+			if allocationRejection([]string{tc.label}, tc.minimum+1, &AllocateResult{GPUType: tc.label, VerifiedVRAMGB: tc.gb}) == "" {
+				t.Error("超过标称容量仍应拒绝")
+			}
+		})
+	}
+}

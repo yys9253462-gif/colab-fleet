@@ -506,10 +506,31 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				known[c.ep] = c
 			}
 		}
-		remotes, scanErr := s.operator.ScanRemoteAssignments(ctx, acc.id)
+		var remotes []RemoteAssignment
+		var info *colab.CCUInfo
+		var scanErr error
+		if scanner, ok := s.operator.(inventoryScanner); ok {
+			remotes, info, scanErr = scanner.ScanRemoteInventory(ctx, acc.id)
+		} else {
+			remotes, scanErr = s.operator.ScanRemoteAssignments(ctx, acc.id)
+		}
 		if scanErr != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」扫描失败：%s", acc.alias, SanitizeLogError(scanErr.Error(), 120)))
-			continue
+			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」扫描未完成：%s", acc.alias, SanitizeLogError(scanErr.Error(), 120)))
+			if remotes == nil {
+				continue
+			}
+		}
+		if info != nil {
+			listed := make([]string, 0, len(remotes))
+			for _, rem := range remotes {
+				listed = append(listed, rem.ColabEndpoint)
+			}
+			warning, err := RecordInventoryCheck(ctx, s.store, s.bus, acc.id, acc.revision, false, info, listed, s.nowUTC())
+			if err != nil {
+				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」计费复核结果保存失败", acc.alias))
+			} else if warning != "" {
+				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」%s", acc.alias, warning))
+			}
 		}
 		if len(remotes) == 0 {
 			successfulChecks++

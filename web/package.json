@@ -1,7 +1,7 @@
 {
   "name": "colab-nexus-v2-web",
   "private": true,
-  "version": "2.2.37",
+  "version": "2.2.38",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "description": "星穹算力台二代（Vue 3 组合式强类型前端控制面板）",

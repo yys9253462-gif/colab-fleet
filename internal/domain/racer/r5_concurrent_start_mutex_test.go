@@ -1,4 +1,4 @@
-// 本文件对单账号 20 路并发抢卡实施竞态压测，强断言仅 1 路成功落库、其余 19 路全部被 409 拦截，并验证停机后立即可重开。
+// 本文件对单账号 20 路并发抢卡实施竞态压测，强断言仅 1 路成功落库、其余 19 路全部被 409 拦截，并验证停止时保留同账号防抖窗口。
 package racer
 
 import (
@@ -8,7 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestR5SingleAccount20WayConcurrentStartTaskAtomicMutex(t *testing.T) {
@@ -91,13 +90,13 @@ func TestR5SingleAccount20WayConcurrentStartTaskAtomicMutex(t *testing.T) {
 		t.Fatalf("库中应仅落盘 1 条抢卡任务，实际发现 %d 条（存在并发竞态穿透）", totalRows)
 	}
 
-	// 停止唯一成功任务后，应立刻清理 recentAccountStarts 短窗记录，允许管理员马上重启同一账号。
+	// 停止任务不能让重复点击绕过账号短窗。明确重试在收尾完成后允许。
 	if _, err := env.svc.StopTask(context.Background(), winnerTaskID, "stress-tester"); err != nil {
 		t.Fatalf("停止任务 %s 失败: %v", winnerTaskID, err)
 	}
-	time.Sleep(30 * time.Millisecond)
+	waitRaceDrain(t, env.svc, winnerTaskID)
 
-	restarted, err := env.svc.StartTask(context.Background(), StartRacerRequest{
+	_, err := env.svc.StartTask(context.Background(), StartRacerRequest{
 		Name:                   "停机后立即重开任务",
 		AccountIDs:             []string{"acc-r1"},
 		GPUPriority:            []string{"T4"},
@@ -106,8 +105,7 @@ func TestR5SingleAccount20WayConcurrentStartTaskAtomicMutex(t *testing.T) {
 		MaxAttempts:            1,
 		IntervalSeconds:        30,
 	}, "stress-tester")
-	if err != nil {
-		t.Fatalf("手工停止任务后立即同账号重启不应被短窗误拦截，实际报错: %v", err)
+	if !errors.Is(err, ErrTaskConflict) {
+		t.Fatalf("手工停止任务后仍应保留同账号防抖，实际报错: %v", err)
 	}
-	_, _ = env.svc.StopTask(context.Background(), restarted.ID, "stress-tester")
 }

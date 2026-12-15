@@ -36,7 +36,7 @@ func (a *cardAttempt) report(outcome, detail string, retry bool) {
 	}
 	e := racer.AllocationAttempt{
 		Accelerator: a.cards[a.index], Position: a.index + 1, Total: len(a.cards),
-		Outcome: outcome, HTTPStatus: a.receipt.HTTPStatus, Detail: detail,
+		Outcome: outcome, HTTPStatus: a.receipt.HTTPStatus, Detail: detail, SlowRoute: a.receipt.TimedOut,
 	}
 	if outcome != "started" {
 		remaining := a.cards[a.index+1:]
@@ -71,7 +71,12 @@ func (a *cardAttempt) failed(err error, retry bool) {
 	case !a.receipt.Started && errors.As(err, &apiErr):
 		detail = fmt.Sprintf("准备申请时官方接口返回 HTTP %d，未发出创建请求", apiErr.StatusCode)
 	case errors.As(err, &opErr):
+		if errors.Is(err, colab.ErrNoCapacity) {
+			outcome = "no_capacity"
+		}
 		detail = fmt.Sprintf("官方创建操作失败（Google RPC %d）", opErr.Code)
+	case errors.Is(err, colab.ErrCLITimeoutNoAllocation):
+		outcome, detail = "no_capacity", "分配超时，连续复核实例与用量，已确认未分配"
 	case errors.Is(err, colab.ErrNoCapacity) && a.receipt.HTTPStatus == 503:
 		outcome, detail = "no_capacity", "官方返回无库存"
 	case errors.Is(err, colab.ErrRateLimit), errors.Is(err, colab.ErrTooManyAssignments):

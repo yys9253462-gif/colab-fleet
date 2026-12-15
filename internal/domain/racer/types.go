@@ -123,6 +123,7 @@ type AllocateRequest struct {
 
 // AllocationAttempt 是分配器对当前出口一次卡型尝试的观察结果。HTTPStatus 为 0 时没有可归属的 HTTP 状态。
 type AllocationAttempt struct {
+	SlowRoute       bool // 本档分配超时，与是否有待核对实例分开处理
 	Accelerator     string
 	Position        int
 	Total           int
@@ -268,6 +269,7 @@ type ClearRacerHistoryResult struct {
 
 // RacerTaskOut 抢卡任务状态与过程明细输出。
 type RacerTaskOut struct {
+	Truncated               bool  `json:"truncated" doc:"当前返回的任务日志是否省略较早记录"`
 	InFlight                *int  `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，旧任务未记录时省略"`
 	PeakConcurrency         int   `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`
 	ConcurrencySeq          int64 `json:"concurrency_seq,omitempty" doc:"并发快照对应的最新事件序号"`

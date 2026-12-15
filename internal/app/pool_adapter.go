@@ -281,18 +281,34 @@ func poolTelemetry(raw *colab.NodeTelemetry) *pool.TelemetrySnapshot {
 
 // ScanRemoteAssignments 满足 pool.ColabRuntimeOperator：拉取账号云端活跃运行时用于游离卡扫描。
 func (b *colabRuntimeBridge) ScanRemoteAssignments(ctx context.Context, accountID string) ([]pool.RemoteAssignment, error) {
+	list, _, err := b.scanRemoteInventory(ctx, accountID, false)
+	return list, err
+}
+
+func (b *colabRuntimeBridge) ScanRemoteInventory(ctx context.Context, accountID string) ([]pool.RemoteAssignment, *colab.CCUInfo, error) {
+	return b.scanRemoteInventory(ctx, accountID, true)
+}
+
+func (b *colabRuntimeBridge) scanRemoteInventory(ctx context.Context, accountID string, checkUsage bool) ([]pool.RemoteAssignment, *colab.CCUInfo, error) {
 	if profile, err := b.accountCLI(ctx, accountID); err != nil {
-		return nil, err
+		return nil, nil, err
 	} else if profile != nil {
-		return scanCLI(ctx, profile)
+		list, err := scanCLI(ctx, profile)
+		if err != nil || !checkUsage || profile.UsesWebADC() {
+			return list, nil, err
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		info, err := profile.Usage(checkCtx)
+		return list, info, err
 	}
 	cli, tok, err := b.newColabClientForAccount(ctx, accountID, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	list, err := cli.ListAssignments(ctx, tok)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]pool.RemoteAssignment, 0, len(list))
 	for _, item := range list {
@@ -310,5 +326,12 @@ func (b *colabRuntimeBridge) ScanRemoteAssignments(ctx context.Context, accountI
 			VRAMTotalGB: spec.VRAMGB, CUPerHour: spec.CUPerHour, EndpointURL: item.RuntimeProxyInfo.URL,
 		})
 	}
-	return out, nil
+	if !checkUsage || cli.UsesPublicAPI() {
+		return out, nil, nil
+	}
+	// 旧网页清单可以正常返回空数组，同时官方用量仍在增长。缺少计费回执时不影响已发现实例的纳管。
+	checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	info, err := cli.GetCCUInfo(checkCtx, tok)
+	return out, info, err
 }

@@ -418,7 +418,16 @@ const canStartRace = computed(() =>
 
 const presets = computed(() => presetsQuery.data.value?.items ?? []);
 const hasTaskList = computed(() => tasksQuery.data.value !== undefined);
-const tasks = computed(() => tasksQuery.data.value?.items ?? []);
+const streamMode = computed(() => accountsQuery.data.value?.mode);
+const tasks = computed(() => (tasksQuery.data.value?.items ?? []).filter(
+  task => !streamMode.value || !task.mode || task.mode === streamMode.value
+));
+watch(streamMode, (next, old) => {
+  if (!old || old === next) return;
+  selectedTaskId.value = null;
+  suppressSeedLogs.value = false;
+  void tasksQuery.refetch();
+});
 const { counts, recordLog, recordTask } = useRacerConcurrency(tasks);
 const runningTasks = computed(() => tasks.value.filter(isActiveRacerTask));
 const runningTasksCount = computed(
@@ -455,7 +464,7 @@ const overviewSummary = computed(() => {
 });
 // 运行中的细节可能早于 SSE 回放窗口，已结束任务的列表摘要最多 12 条。
 const selectedTaskActive = computed(() => isActiveRacerTask(selectedTask.value));
-const historyKey = computed(() => selectedTask.value && (selectedTaskActive.value || (selectedTask.value.logs?.length ?? 0) >= 12)
+const historyKey = computed(() => selectedTask.value && (selectedTaskActive.value || (selectedTask.value.truncated ?? (selectedTask.value.logs?.length ?? 0) >= 12))
   ? selectedTask.value.id : "");
 const taskLogsQuery = useQuery({
   queryKey: computed(() => ["racer-task-logs", historyKey.value, selectedTask.value?.mode, selectedTask.value?.status]),
@@ -464,6 +473,35 @@ const taskLogsQuery = useQuery({
     `/api/racer/tasks/${encodeURIComponent(String(queryKey[1]))}/logs`, { signal }
   ),
   staleTime: computed(() => selectedTaskActive.value ? 0 : 60_000),
+});
+// 断档时重新读取当前任务。全部日志视图补回活跃任务及最新任务，随后与实时流按事件去重。
+const recoveredLogs = ref<RacerLogEntry[]>([]);
+let gapGeneration = 0;
+async function recoverStreamGap(): Promise<void> {
+  const generation = ++gapGeneration;
+  const mode = streamMode.value;
+  const selected = selectedTaskId.value;
+  const fresh = await tasksQuery.refetch({ cancelRefetch: false });
+  if (generation !== gapGeneration || streamMode.value !== mode || selected !== selectedTaskId.value) return;
+  const targets = selected ? tasks.value.filter(task => task.id === selected)
+    : tasks.value.filter((task, i) => i === 0 || isActiveRacerTask(task));
+  const results = await Promise.allSettled(targets.map(task => queryClient.fetchQuery({
+    queryKey: ["racer-task-logs", task.id, task.mode, task.status],
+    queryFn: ({ signal }) => apiFetch<components["schemas"]["RacerTaskLogs"]>(
+      `/api/racer/tasks/${encodeURIComponent(task.id)}/logs`, { signal }
+    ),
+    staleTime: 0
+  })));
+  if (generation !== gapGeneration || streamMode.value !== mode || selected !== selectedTaskId.value) return;
+  recoveredLogs.value = results.flatMap((result, index) => result.status === "fulfilled"
+    ? (result.value.logs ?? []).filter(log => log.task_id === targets[index].id && (!log.mode || log.mode === mode)) : []);
+  if (fresh.isError || results.some(result => result.status === "rejected")) {
+    ui.notify("error", "抢卡日志补拉未完成", "请重新打开对应任务查看保留的日志。");
+  }
+}
+watch([streamMode, selectedTaskId, terminalClearToken], () => {
+  gapGeneration++;
+  recoveredLogs.value = [];
 });
 let streamOpened = false;
 function refreshActiveTaskLogs(): void {
@@ -482,8 +520,7 @@ const taskListWithHistory = computed(() => {
   return tasks.value.map(task => task.id === historyKey.value
     ? {
         ...task,
-        completeLogs: !isActiveRacerTask(task) && full.length > 0 && full.length < 500 &&
-          full.every(entry => entry.task_id === task.id && (entry.seq ?? 0) <= full.length),
+        truncated: taskLogsQuery.data.value?.truncated ?? full.length >= 500,
         logs: [...full.filter(entry => entry.task_id === task.id), ...(task.logs ?? [])]
       } : task);
 });
@@ -553,7 +590,7 @@ const activeSeedLogs = computed<RacerLogEntry[]>(() => {
   if (suppressSeedLogs.value) return [];
   const picked = selectedTaskId.value
     ? taskListWithHistory.value.find(task => task.id === selectedTaskId.value) : tasks.value[0];
-  return picked?.logs ?? [];
+  return [...recoveredLogs.value, ...(picked?.logs ?? [])];
 });
 
 function toggleSelection(list: string[], id: string): void {
@@ -931,6 +968,7 @@ function deployWonTask(task: RacerTaskOut): void {
               <button
                 type="button"
                 class="shrink-0 font-semibold text-rose-600 hover:underline dark:text-rose-400"
+                :disabled="stopMutation.isPending.value"
                 @click="stopMutation.mutate(activeRunningTask.id)"
               >
                 立即停止
@@ -975,6 +1013,10 @@ function deployWonTask(task: RacerTaskOut): void {
             <button type="button" class="nexus-btn-secondary" @click="taskLogsQuery.refetch()">重新加载</button>
           </div>
           <RacerLogTerminal
+            v-if="streamMode === 'live' || streamMode === 'simulation'"
+            :key="streamMode"
+            :mode="streamMode"
+            @stream-gap="recoverStreamGap"
             :seed-logs="activeSeedLogs"
             :win-durations="winDurations"
             :task-id="selectedTaskId"
@@ -1001,6 +1043,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :selected-task-id="selectedTaskId"
             :loading="tasksQuery.isLoading.value"
             :clearing="clearHistoryMutation.isPending.value"
+            :stopping="stopMutation.isPending.value"
             :retrying-task-ids="retryingTaskIds"
             :retry-block-reasons="retryBlockReasons"
             :deleting-task-id="deletingTaskId"

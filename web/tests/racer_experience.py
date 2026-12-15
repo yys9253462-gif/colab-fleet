@@ -89,7 +89,7 @@ class RacerBrowserTest(unittest.TestCase):
             view["items"] = [dict(template, id=key, alias=key, **changes) for key, changes in states.items()]
             reason = "Google 返回 T4 配额不足，本次申请已停止。"
             history = history_item("zero-quota", "上次 T4 申请", "failed", reason, "task_failed")
-            history.update(zero_cu_t4=True, account_ids=["zero"])
+            history.update(zero_cu_t4=True, account_ids=["zero"], mode="live")
             context = login(browser, 390, origin, password)
             try:
                 page = context.new_page()

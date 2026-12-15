@@ -13,6 +13,21 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+// 胜出写池与最终日志分两次落库，本机在这段间隙仍会继续写入。已取消的任务另由
+// UnsettledTaskSQL 跨实例保护，覆盖停止下发后尚在等待分配或退卡回执的时间。
+func (s *Service) executionGuard() (string, []any) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.activeLogs) == 0 {
+		return UnsettledTaskSQL, nil
+	}
+	ids := make([]any, 0, len(s.activeLogs))
+	for id := range s.activeLogs {
+		ids = append(ids, id)
+	}
+	return "(" + UnsettledTaskSQL + " OR id IN (?" + strings.Repeat(",?", len(ids)-1) + "))", ids
+}
+
 // ClearHistory 按需清空服务端实时事件流回放缓冲与当前模式下已结束的历史竞速任务（运行中任务与算力池节点始终受保护）。
 func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest, actor string) (ClearRacerHistoryResult, error) {
 	clearEvents := req.ClearEvents
@@ -47,7 +62,9 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 				return fmt.Errorf("核对清理历史的运行模式失败：%w", err)
 			}
 			targetMode = mode
-			rows, err := tx.ExecContext(ctx, `DELETE FROM racer_tasks WHERE mode = ? AND status NOT IN `+ActiveTaskStatusesSQL, mode)
+			guard, ids := s.executionGuard()
+			args := append([]any{mode}, ids...)
+			rows, err := tx.ExecContext(ctx, `DELETE FROM racer_tasks WHERE mode = ? AND NOT `+guard, args...)
 			if err != nil {
 				return err
 			}
@@ -56,7 +73,7 @@ func (s *Service) ClearHistory(ctx context.Context, req ClearRacerHistoryRequest
 				return err
 			}
 			var running int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM racer_tasks WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL, mode).Scan(&running); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM racer_tasks WHERE mode = ? AND `+guard, args...).Scan(&running); err != nil {
 				return err
 			}
 			if err := tx.Commit(); err != nil {
@@ -149,7 +166,8 @@ func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
 		return fmt.Errorf("%w: 任务仍在运行中，请先停止后再删除", ErrTaskConflict)
 	}
 	err = db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND mode = ? AND status NOT IN `+ActiveTaskStatusesSQL, cleanID, activeMode)
+		guard, ids := s.executionGuard()
+		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND mode = ? AND NOT `+guard, append([]any{cleanID, activeMode}, ids...)...)
 		if execErr != nil {
 			return execErr
 		}
@@ -233,6 +251,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		if len(items) == 0 || isActiveTaskStatus(t.Status) {
 			capLogs = listRecentTaskMaxLogs
 		}
+		t.Truncated = logsTruncated(t.Logs, capLogs)
 		t.Logs = taskLogTail(t.Logs, capLogs)
 		items = append(items, t)
 	}
@@ -247,6 +266,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		}
 		var logs []RacerLogEntry
 		if json.Unmarshal([]byte(full), &logs) == nil {
+			items[0].Truncated = logsTruncated(logs, listRecentTaskMaxLogs)
 			items[0].Logs = taskLogTail(logs, listRecentTaskMaxLogs)
 		}
 	}

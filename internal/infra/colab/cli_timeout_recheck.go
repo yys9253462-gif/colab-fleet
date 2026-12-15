@@ -1,0 +1,114 @@
+package colab
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+const (
+	cliTimeoutRecheckBudget  = 90 * time.Second
+	cliTimeoutSampleInterval = 20 * time.Second
+)
+
+type timeoutNoAllocationError struct{}
+
+func (*timeoutNoAllocationError) Error() string {
+	return "分配超时，连续核对实例与用量确认未分配"
+}
+func (*timeoutNoAllocationError) Is(target error) bool { return target == ErrNoCapacity }
+
+// ErrCLITimeoutNoAllocation 允许调度层按无库存继续，但不能伪造 HTTP 503 回执。
+var ErrCLITimeoutNoAllocation error = &timeoutNoAllocationError{}
+
+func cliNewTimedOut(err error) bool {
+	return !errors.Is(err, errCLINotStarted) && (errors.Is(err, ErrCLIAllocationTimeout) || errors.Is(err, context.DeadlineExceeded))
+}
+
+type cliBillingBaseline struct {
+	known map[string]string // 申请前的端点与会话名
+	rate  float64
+}
+
+func (r *cliRecheckReader) readUsage(ctx context.Context) (*CCUInfo, error) {
+	out, err := r.run(ctx, "usage")
+	if err != nil {
+		return nil, errCLIUsageUnavailable
+	}
+	info, err := parseCLIUsage(out)
+	if err != nil {
+		return nil, errCLIUsageUnavailable
+	}
+	return info, nil
+}
+
+func (r *cliRecheckReader) billingBaseline(ctx context.Context, rows []CLIListedSession) *cliBillingBaseline {
+	info, err := r.readUsage(ctx)
+	if err != nil {
+		return nil
+	}
+	if _, err := LegacyInventoryEndpoints(info, CLIAssignments(rows)); err != nil {
+		return nil
+	}
+	b := &cliBillingBaseline{known: make(map[string]string, len(rows)), rate: info.ConsumptionRateHourly}
+	for _, s := range rows {
+		if s.Name == "" {
+			return nil
+		}
+		b.known[s.Endpoint] = s.Name
+	}
+	return b
+}
+
+// 超时不能等同于拒绝。第 0、20、40、60 秒核对同一账号的清单及用量。
+// 读到新会话时立即交回批组核对归属。任一计费冲突均保留，避免下一次空读掩盖异常。
+func (r *cliRecheckReader) checkTimeout(ctx context.Context, rows []CLIListedSession, b *cliBillingBaseline, interval time.Duration) ([]CLIListedSession, bool, error) {
+	if !matchesKnownSessions(rows, b.known) {
+		return rows, false, errCLIUsageConflict
+	}
+	start := time.Now()
+	if err := r.verifyIdentity(ctx); err != nil {
+		return rows, false, err
+	}
+	var conflict error
+	for i := 0; i < 4; i++ {
+		if i > 0 {
+			timer := time.NewTimer(time.Until(start.Add(time.Duration(i) * interval)))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return rows, false, ctx.Err()
+			case <-timer.C:
+			}
+			var err error
+			rows, err = r.sessions(ctx)
+			if err != nil {
+				return rows, false, err
+			}
+			if !matchesKnownSessions(rows, b.known) {
+				return rows, false, errCLIUsageConflict
+			}
+		}
+		info, err := r.readUsage(ctx)
+		if err != nil {
+			return rows, false, err
+		}
+		if info.AssignmentsCount != len(b.known) || info.ConsumptionRateHourly != b.rate {
+			conflict = errCLIUsageConflict
+		}
+	}
+	if conflict != nil {
+		return rows, false, conflict
+	}
+	local, err := r.profile.localSessionIndex()
+	if err != nil {
+		return rows, false, err
+	}
+	if !onlyKnownLocal(local, b.known) {
+		return rows, false, errCLIUsageConflict
+	}
+	if err := ctx.Err(); err != nil {
+		return rows, false, err
+	}
+	return rows, true, nil
+}

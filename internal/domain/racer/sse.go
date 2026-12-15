@@ -51,7 +51,7 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 		lastEpoch, lastEventID := parseLastEventCursor(req)
 		rawReplay := strings.TrimSpace(req.URL.Query().Get("replay"))
 		hasExplicitReplay := rawReplay != ""
-		replayCount := parseQueryInt(rawReplay, 10, 0, 80)
+		replayCount := parseQueryInt(rawReplay, 10, 0, DefaultReplayBufferSize)
 		onceOnly := strings.EqualFold(strings.TrimSpace(req.URL.Query().Get("once")), "true") ||
 			strings.TrimSpace(req.URL.Query().Get("once")) == "1"
 

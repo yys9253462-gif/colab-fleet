@@ -82,7 +82,12 @@ func (p *CLIProfile) AllocateZeroCUT4(ctx context.Context, name, registeredEmail
 	if usage.AssignmentsCount != 0 {
 		return nil, 0, errors.New("官方报告账号仍有运行时，未提交 T4 申请")
 	}
-	session, err := direct.allocateDirectLocked(ctx, name, "T4", false, receipt, before)
+	direct.initialIdentity.Store(&identity.Email)
+	var baseline *cliBillingBaseline
+	if usage.ConsumptionRateHourly == 0 {
+		baseline = &cliBillingBaseline{known: map[string]string{}}
+	}
+	session, err := direct.allocateDirectLocked(ctx, name, "T4", false, receipt, before, baseline)
 	if err != nil {
 		return nil, 0, err
 	}

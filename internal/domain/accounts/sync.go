@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
@@ -272,7 +273,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	}
 	assignments, err := colabClient.ListAssignments(ctx, accessToken)
 	if err != nil {
-		return nil, err
+		return nil, s.recordIncompleteInventory(ctx, accountID, revision, ccuInfo, nil, err)
 	}
 	if publicV1Beta {
 		assignments, err = confirmPublicListOmissions(ctx, colabClient, accessToken, assignments, candidates)
@@ -289,7 +290,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, s.recordIncompleteInventory(ctx, accountID, revision, ccuInfo, assignments, err)
 	}
 
 	now := s.now()
@@ -307,7 +308,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	superseded := false
 	unavailable := ccuInfo.BalanceUnavailable
 	var stopped []string
-
+	observation := pool.InventoryObservation{Count: len(assignments), Rate: ccuInfo.ConsumptionRateHourly, ObservedAt: nowISO}
 	err = db.RunWithRetry(ctx, 5, func() error {
 		stopped = nil
 		loggedConsumed = 0
@@ -320,8 +321,9 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		// 在触碰节点、余额、批次或账本前确认账号仍处于活跃态且这是最新的成功快照。
 		// 更新的请求若只取得失败回执，仍可接纳这里的成功数据，但保留它的诊断。
 		claim, err := tx.ExecContext(ctx, `UPDATE accounts SET sync_applied_revision=?, sync_balance_unavailable=?,
+			inventory_observation=CASE WHEN sync_revision=? THEN ? ELSE inventory_observation END,
 			last_error=CASE WHEN sync_revision=? THEN NULL ELSE last_error END, updated_at=?
-			WHERE id=? AND status='active' AND sync_applied_revision<?`, revision, unavailable, revision, nowISO, accountID, revision)
+			WHERE id=? AND status='active' AND sync_applied_revision<?`, revision, unavailable, revision, observation.JSON(), revision, nowISO, accountID, revision)
 		if err != nil {
 			return err
 		}
@@ -776,4 +778,26 @@ func (s *Service) recordAccountLastError(ctx context.Context, accountID string, 
 			WHERE id=? AND sync_revision=? AND sync_applied_revision<?`, msg, formatISOUTC(s.now()), accountID, revision, revision)
 		return err
 	})
+}
+
+// 余额和端点快照必须作为整体拒收，但计费缺口不能随失败一起丢失。
+func (s *Service) recordIncompleteInventory(ctx context.Context, id string, revision int64, info *colab.CCUInfo, list []colab.ListedAssignment, cause error) error {
+	if info == nil || info.BalanceUnavailable || info.AssignmentsCount == 0 && info.ConsumptionRateHourly <= 0 {
+		return cause
+	}
+	endpoints := make([]string, 0, len(list))
+	for _, item := range list {
+		endpoints = append(endpoints, item.Endpoint)
+	}
+	pub, _ := s.lock.(bus.EventBus)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	warning, err := pool.RecordInventoryCheck(writeCtx, s.store, pub, id, revision, true, info, endpoints, s.now())
+	if err != nil {
+		return errors.Join(cause, fmt.Errorf("记录实例复核结果失败: %w", err))
+	}
+	if warning != "" {
+		return fmt.Errorf("%s %w", warning, cause)
+	}
+	return cause
 }

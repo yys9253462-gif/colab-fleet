@@ -83,6 +83,12 @@ func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round in
 	entry.trippedGen = dialerGen
 	b.entries[nodeID] = entry
 
+	b.advanceCandidate(nodeID, slot, round)
+	return cooldown, true
+}
+
+// 慢分配只轮换同国候选，不等同网络故障，不熔断唯一可用的出口。
+func (b *proxyCircuitBreaker) advanceCandidate(nodeID string, slot *RegionExitSlot, round int) {
 	if slot != nil && !slot.IsDirect && len(slot.Candidates) > 1 {
 		n := len(slot.Candidates)
 		for idx, c := range slot.Candidates {
@@ -104,7 +110,6 @@ func (b *proxyCircuitBreaker) trip(nodeID string, slot *RegionExitSlot, round in
 			break
 		}
 	}
-	return cooldown, true
 }
 
 // isTripped 判断指定代理节点在 now 时刻是否仍处于熔断冷却期内。

@@ -225,6 +225,7 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			return nil, errors.New("0 CU 档位只支持直连申请标准 T4")
 		}
 	}
+	var lastCapacityErr error = colab.ErrNoCapacity
 	for i, accel := range accels {
 		if err := ctx.Err(); err != nil {
 			skipCardAttempts(req, accels, i, "当前出口已取消，尚未开始此档申请")
@@ -249,6 +250,9 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			}
 		}
 		if !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity) {
+			if errors.Is(err, colab.ErrCLITimeoutNoAllocation) {
+				lastCapacityErr = err
+			}
 			continue
 		}
 		if errors.Is(err, colab.ErrCLIProxyFailed) || (dialFn != nil && errors.Is(err, colab.ErrGeoRestricted)) {
@@ -277,7 +281,7 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			CLISessionName: session.Name, ColabEndpoint: session.Endpoint, AllocatedRegion: req.RegionLabel,
 		}, nil
 	}
-	return nil, colab.ErrNoCapacity
+	return nil, lastCapacityErr
 }
 
 // A single omitted session must never take a working GPU out of the pool.

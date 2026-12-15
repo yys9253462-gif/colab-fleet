@@ -219,20 +219,29 @@ func TestConcurrentCancelledCLIHasReceiptGraceLimit(t *testing.T) {
 	p := fixtureCLIProfile(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	const name = "parallel-wait-direct"
 	done := make(chan error, 1)
 	go func() {
-		_, err := p.AllocateConcurrentWithReceipt(ctx, "parallel-deadline", "G4", false, nil, nil)
+		got, err := p.AllocateConcurrentWithReceipt(ctx, name, "G4", false, nil, nil)
+		if err == nil && (got == nil || got.Name != name || got.Endpoint != "endpoint-"+name) {
+			err = errors.New("丢失已发出的申请回执")
+		}
 		done <- err
 	}()
-	awaitSignal(t, func() bool { _, err := os.Stat(filepath.Join(p.home, "parallel-deadline.started")); return err == nil })
+	awaitSignal(t, func() bool { _, err := os.Stat(filepath.Join(p.home, name+".started")); return err == nil })
 	cancel()
+	// 在原五秒窗口之后才返回本次会话，必须交给上层按名释放。
+	time.Sleep(5500 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(p.home, name+".continue"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case err := <-done:
-		if !errors.Is(err, ErrRuntimeCleanupUnconfirmed) {
-			t.Fatalf("未回执结果不明：%v", err)
+		if err != nil {
+			t.Fatal("首胜取消后未收齐已发申请的迟到回执", err)
 		}
-	case <-time.After(7 * time.Second):
-		t.Fatal("取消后仍一直等待慢请求")
+	case <-time.After(6 * time.Second):
+		t.Fatal("未在回执到达后正常结束")
 	}
 }
 

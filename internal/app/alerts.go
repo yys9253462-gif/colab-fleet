@@ -15,12 +15,13 @@ import (
 
 // 告警事件类型（Webhook 通道的 events 订阅填写这些值，或留空 / "*" 订阅全部）。
 const (
-	AlertRacerWon         = "racer.won"
-	AlertRacerFailed      = "racer.failed"
-	AlertNodeSessionGone  = "node.session_gone"
-	alertQueueSize        = 64
-	alertDispatchWorkers  = 4
-	alertDispatchDeadline = 30 * time.Second
+	AlertRacerWon            = "racer.won"
+	AlertRacerFailed         = "racer.failed"
+	AlertNodeSessionGone     = "node.session_gone"
+	AlertUnlocatedAssignment = "account.unlocated_assignment"
+	alertQueueSize           = 64
+	alertDispatchWorkers     = 4
+	alertDispatchDeadline    = 30 * time.Second
 	// alertDedupTTL 显著大于单条投递超时与队列积压窗口，防止慢回调队头阻塞导致多副本重复推送。
 	alertDedupTTL        = 3 * time.Minute
 	alertDedupLockPrefix = "alert:dedup:"
@@ -174,13 +175,17 @@ func racerAlert(raw []byte) (alertJob, bool) {
 
 func poolAlert(raw []byte) (alertJob, bool) {
 	var ev struct {
-		Type     string `json:"type"`
-		NodeID   string `json:"node_id"`
-		NodeName string `json:"node_name"`
-		Message  string `json:"message"`
+		Type      string `json:"type"`
+		NodeID    string `json:"node_id"`
+		AccountID string `json:"account_id"`
+		NodeName  string `json:"node_name"`
+		Message   string `json:"message"`
 	}
 	if json.Unmarshal(raw, &ev) != nil {
 		return alertJob{}, false
+	}
+	if ev.Type == "unlocated_assignment" && ev.AccountID != "" {
+		return alertJob{event: AlertUnlocatedAssignment, title: "云端实例未定位，可能仍在扣费", body: ev.Message, dedupKey: alertDedupKeyFromParts(AlertUnlocatedAssignment, ev.AccountID)}, true
 	}
 	if ev.Type == "keep_alive_session_gone" {
 		msg := strings.TrimSpace(ev.Message)

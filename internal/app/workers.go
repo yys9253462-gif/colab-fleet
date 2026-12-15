@@ -47,6 +47,8 @@ func (a *Application) StartWorkers(ctx context.Context) {
 	if !a.Settings.HasWorker() {
 		return
 	}
+	// 在第一次对账前订阅，避免漏掉升级后首次发现的计费告警。
+	a.startAlertDispatcher(ctx)
 	if a.Accounts != nil {
 		a.launchWorker(func() { a.Accounts.StartBillingReconciler(ctx) })
 	}
@@ -62,7 +64,6 @@ func (a *Application) StartWorkers(ctx context.Context) {
 		a.launchWorker(func() { a.Auth.StartSessionCleanupWorker(ctx, time.Hour) })
 		log.Println("管理员过期与历史吊销会话定时清理协程已启动")
 	}
-	a.startAlertDispatcher(ctx)
 	if a.Store != nil {
 		a.launchWorker(func() { a.startStorageMaintenanceWorker(ctx, 30*time.Minute) })
 		log.Println("存储层 WAL 非阻塞检查点与过期授权会话周期清理协程已启动")

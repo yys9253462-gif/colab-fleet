@@ -131,7 +131,7 @@ func TestNativeCLIParallelRoundEndToEnd(t *testing.T) {
 		t.Fatal("最终清单应只剩下胜卡")
 	}
 	commands, err := os.ReadFile(filepath.Join(dir, "fixture-command-log"))
-	if err != nil || strings.Count(string(commands), "new\n") != 3 || strings.Count(string(commands), "stop\n") != 2 || strings.Count(string(commands), "usage\n") != 4 {
-		t.Fatalf("期望三次创建、两次停止和四次用量核对，实际命令：%s", commands)
+	if err != nil || strings.Count(string(commands), "new\n") != 3 || strings.Count(string(commands), "stop\n") != 2 || strings.Count(string(commands), "usage\n") != 5 || !strings.Contains(string(commands), "sessions\nusage\nnew\n") {
+		t.Fatalf("期望一次共享用量预检、三次创建、两次停止和四次用量复核，实际命令：%s", commands)
 	}
 }

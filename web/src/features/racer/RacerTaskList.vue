@@ -18,6 +18,7 @@ const props = withDefaults(
     selectedTaskId: string | null;
     loading?: boolean;
     clearing?: boolean;
+    stopping?: boolean;
     retryingTaskIds?: Set<string>;
     retryBlockReasons: Record<string, string>;
     deletingTaskId?: string | null;
@@ -55,7 +56,7 @@ const unconfirmedTasks = computed(() => new Set(
 // 兼容历史任务。列表通常只有末尾 12 条（首条 60 条），其中一条旧告警不能代表整个任务。
 function mayHaveEarlierWarnings(task: RacerTaskOut) {
   const logs = task.logs ?? [];
-  return !task.completeLogs && (logs.length >= 12 || logs.some(entry => (entry.seq ?? 0) > logs.length));
+  return task.truncated ?? (!task.completeLogs && logs.length >= 12);
 }
 function receiptNotice(task: RacerTaskOut): string {
   const warnings = task.logs?.filter(entry => entry.type === "release_unconfirmed") ?? [];
@@ -221,7 +222,7 @@ function taskRounds(task: RacerTaskOut): number {
         </div>
 
         <div class="task-actions">
-          <button v-if="isActiveRacerTask(task)" type="button" class="nexus-btn-danger"
+          <button v-if="isActiveRacerTask(task)" type="button" class="nexus-btn-danger" :disabled="stopping"
             @click.stop="emit('stop', task.id)">
             <Square aria-hidden="true" /> 停止
           </button>

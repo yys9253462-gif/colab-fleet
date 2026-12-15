@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
@@ -153,7 +154,7 @@ func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 	}, nil
 }
 
-// ListActiveColabAccountIDsForReconcile 筛选仍有运行、预热或游离云端实例的活跃计算账号。
+// ListActiveColabAccountIDsForReconcile 筛选仍有本地节点或上次官方观测仍有实例、消耗的活跃计算账号。
 // 离线演练（simulation）模式恒返回空列表，非 active 账号（frozen/paused/cooldown/expired）严格排除。
 func (s *Service) ListActiveColabAccountIDsForReconcile(ctx context.Context) ([]string, error) {
 	if s.ResolveRuntimeMode(ctx) != core.ModeLive {
@@ -168,8 +169,13 @@ func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration)
 	now := s.now()
 	// 只需读取近期证据；额外保留一天兼容迁移记录的日期格式和时区。
 	since := now.Add(-interval - 24*time.Hour).UTC().Format("2006-01-02")
-	rows, err := s.store.SQL.QueryContext(ctx, `
-		SELECT a.id, COALESCE(recent.last_checked, '') FROM accounts a
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT a.id, COALESCE(recent.last_checked, ''), COALESCE(a.inventory_observation,''),
+			a.last_cu_observed_rate, a.burn_rate_per_hour,
+			EXISTS (SELECT 1 FROM pool_nodes p WHERE p.account_id = a.id
+				AND p.source_type = 'colab' AND p.mode = 'live' AND p.status IN ('running', 'warm', 'orphan')),
+			COALESCE(a.last_error,'') LIKE '%活跃实例数或燃速与清单不一致%'
+		FROM accounts a
 		LEFT JOIN (
 			SELECT resource, MAX(created_at) AS last_checked FROM audit_logs
 			WHERE created_at >= ? AND ((action = 'account.sync_live' AND status = 'ok')
@@ -177,8 +183,6 @@ func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration)
 			GROUP BY resource
 		) recent ON recent.resource = a.id
 		WHERE a.status = 'active' AND a.role IN ('compute', 'hybrid')
-		  AND EXISTS (SELECT 1 FROM pool_nodes p WHERE p.account_id = a.id
-			AND p.source_type = 'colab' AND p.mode = 'live' AND p.status IN ('running', 'warm', 'orphan'))
 		ORDER BY a.id`, since)
 	if err != nil {
 		return nil, interval, err
@@ -188,9 +192,17 @@ func (s *Service) reconcileSchedule(ctx context.Context, interval time.Duration)
 	ids := make([]string, 0)
 	next := interval
 	for rows.Next() {
-		var id, lastChecked string
-		if err := rows.Scan(&id, &lastChecked); err != nil {
+		var id, lastChecked, raw string
+		var priorRate, localRate float64
+		var active, legacyMismatch bool
+		if err := rows.Scan(&id, &lastChecked, &raw, &priorRate, &localRate, &active, &legacyMismatch); err != nil {
 			return nil, interval, err
+		}
+		observation := pool.ReadInventoryObservation(raw)
+		// 旧库可能只保存了余额快照中的官方燃速或清单不一致的失败原因。下一次有效观测覆盖旧证据。
+		legacy := observation.ObservedAt == "" && (priorRate > 0 || localRate > 0 || legacyMismatch)
+		if !active && !legacy && observation.Count <= 0 && observation.Rate <= 0 {
+			continue
 		}
 		if last, ok := parseISOUTC(lastChecked); ok && interval > 0 {
 			if remaining := last.Add(interval).Sub(now); remaining > 0 {

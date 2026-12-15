@@ -60,8 +60,8 @@ func TestR35SixRoutesWithRateLimit(t *testing.T) {
 			t.Errorf("无库存回执丢失 %s %v", r.name, r.err)
 		}
 	}
-	if got, _ := os.ReadFile(filepath.Join(p.home, "recheck-usage")); len(got) != 3 {
-		t.Errorf("4*503 + 429 + 断线，复核次数 %d，期望 3", len(got))
+	if got, _ := os.ReadFile(filepath.Join(p.home, "recheck-usage")); len(got) != 4 {
+		t.Errorf("4*503 + 429 + 断线，含预检的用量读取次数 %d，期望 4", len(got))
 	}
 	if rejected != 4 {
 		t.Fatalf("明确无库存数 %d", rejected)
@@ -123,7 +123,7 @@ func TestR35ReadOnlyRecheck(t *testing.T) {
 				}
 				return
 			}
-			if got != nil || !errors.Is(err, ErrCLIProxyIdle) || times("usage") != 3 || times("sessions") != 4 {
+			if got != nil || !errors.Is(err, ErrCLIProxyIdle) || times("usage") != 4 || times("sessions") != 4 {
 				t.Errorf("空闲复核未完成，清单=%d 用量=%d 错误=%v", times("sessions"), times("usage"), err)
 			}
 		})
@@ -176,7 +176,7 @@ func TestR35ShutdownPrioritizesRelease(t *testing.T) {
 		_, err := p.AllocateConcurrentWithReceipt(ctx, "parallel-broken-proxy", "G4", false, r35DropReply, nil)
 		result <- err
 	}()
-	awaitSignal(t, func() bool { _, err := os.Stat(filepath.Join(p.home, "recheck-usage")); return err == nil })
+	awaitSignal(t, func() bool { return lenMustRead(p.home, "recheck-usage") > 1 })
 	stop()
 	release, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()

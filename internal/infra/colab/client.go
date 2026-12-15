@@ -42,6 +42,8 @@ var (
 	ErrTooManyAssignments = errors.New("当前谷歌账号活跃显卡实例数量已达上限（HTTP 412）")
 	// ErrAcceleratorRejected 表示谷歌机房拒绝目标显卡档位或无权限（HTTP 400）。
 	ErrAcceleratorRejected = errors.New("谷歌机房拒绝所选显卡档位，当前账号订阅或地区可能不支持该卡型")
+	// ErrInvalidAllocationReply 表示官方接口返回的分配预检或操作响应无效，不代表代理断线。
+	ErrInvalidAllocationReply = errors.New("谷歌分配接口返回无效响应")
 	// ErrNoCapacity 表示谷歌机房当前暂无空闲显卡（HTTP 503）。
 	ErrNoCapacity = errors.New("谷歌机房当前暂无空闲目标显卡（HTTP 503）")
 	// ErrGeoRestricted 表示当前出口地区不支持谷歌协作笔记本服务。
@@ -281,7 +283,7 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 		RuntimeProxyInfo RuntimeProxyInfo `json:"runtimeProxyInfo"`
 	}
 	if err := json.Unmarshal(getRaw, &step1); err != nil {
-		return nil, fmt.Errorf("解析谷歌分配预检响应失败: %w", err)
+		return nil, fmt.Errorf("%w：解析谷歌分配预检响应失败: %w", ErrInvalidAllocationReply, err)
 	}
 	if strings.TrimSpace(step1.Endpoint) != "" && strings.TrimSpace(step1.RuntimeProxyInfo.URL) != "" {
 		return &AssignResult{
@@ -294,17 +296,26 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	}
 	xsrfToken := strings.TrimSpace(step1.Token)
 	if xsrfToken == "" {
-		return nil, errors.New("谷歌分配预检响应缺少跨站防护令牌（X-Goog-Colab-Token）")
+		return nil, fmt.Errorf("%w：谷歌分配预检响应缺少跨站防护令牌（X-Goog-Colab-Token）", ErrInvalidAllocationReply)
 	}
 
 	// 第 2 步：POST /tun/m/assign 携带 X-Goog-Colab-Token 与 {} 请求体完成真实分配。
 	headers := map[string]string{
 		HeaderColabXSRFToken: xsrfToken,
 	}
-	postRaw, err := c.doTunnelRequestWithReceipt(ctx, http.MethodPost, "/tun/m/assign", query, headers, accessToken, opts.Receipt)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	timeout := c.httpClient.Timeout
+	if timeout <= 0 {
+		timeout = 45 * time.Second
+	}
+	postCtx, cancel := allocationReceiptContext(ctx, timeout)
+	defer cancel()
+	postRaw, err := c.doTunnelRequestWithReceipt(postCtx, http.MethodPost, "/tun/m/assign", query, headers, accessToken, opts.Receipt)
 	if err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode != http.StatusBadGateway && apiErr.StatusCode != http.StatusGatewayTimeout {
+		if errors.As(err, &apiErr) && (apiErr.StatusCode < 500 || errors.Is(err, ErrNoCapacity)) {
 			return nil, err
 		}
 		// A lost POST response can conceal a newly running instance. The

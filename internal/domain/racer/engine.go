@@ -217,7 +217,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 	}
 
-	// 每个账号连续"全部区域都返回 503"的轮数：达到阈值时给出一次明确原因提示，
+	// 每个账号连续"全部区域都未分配到卡"的轮数：达到阈值时给出一次明确原因提示，
 	// 避免日志里只有一长串同样的 503 而看不出是新号未接受服务条款还是真没库存。
 	probedAccounts := make(map[string]bool) // 本任务实际发起过分配请求的账号，任务结束后做兜底核对
 	noCapacityStreak := make(map[string]int)
@@ -233,7 +233,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if taskCtx.Err() != nil {
 				finalStatus = "cancelled"
 			} else {
-				emitFinal("task_failed", "读取申请任务状态失败。", "", "", "", attempt)
+				failureReason = "读取申请任务状态失败。"
 			}
 			break
 		}
@@ -245,7 +245,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 		eligible, skipped, loadErr := s.loadEligibleAccounts(taskCtx, mode, req.AccountIDs, req.ZeroCUT4, &cooldownSkips, emit, attempt)
 		if loadErr != nil {
-			emit("task_failed", "加载候选算力账号异常："+FormatProbeErrorCN(loadErr.Error()), "", "", "", attempt)
+			if taskCtx.Err() != nil {
+				finalStatus = "cancelled"
+			} else {
+				failureReason = "加载候选算力账号异常：" + FormatProbeErrorCN(loadErr.Error())
+			}
 			break
 		}
 		if len(eligible) == 0 {
@@ -257,7 +261,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				continue
 			}
-			if len(skipped.occupied) > 0 {
+			if skipped.cooling > 0 {
+				failureReason = fmt.Sprintf("第 %d 轮结束，%d 个账号仍处于限流冷却期，请稍后重试。", attempt, skipped.cooling)
+			} else if len(skipped.occupied) > 0 {
 				failureReason = fmt.Sprintf("账号「%s」已持有显卡，当前没有可申请的账号，抢卡已停止。", strings.Join(skipped.occupied, "、"))
 			} else {
 				failureReason = skipped.reason(req.ZeroCUT4)
@@ -387,7 +393,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				capacityReceipts := 0
 				allocReq.OnAttempt = func(step AllocationAttempt) {
 					reportedAttempts = true
-					if step.Outcome == "no_capacity" && step.HTTPStatus == 503 {
+					if step.Outcome == "no_capacity" {
 						capacityReceipts++
 					}
 					outcomeCh <- probeOutcome{target: tg, step: &step}
@@ -443,7 +449,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			launchTarget(tg)
 		}
 
-		roundNoCapacity := make(map[string]bool) // 账号 -> 本轮是否全部为 503
+		roundNoCapacity := make(map[string]bool) // 账号 -> 本轮是否均已确认无卡
 		roundAlias := make(map[string]string)
 		type allocationKey struct{ accountID, endpoint string }
 		acknowledged := make(map[allocationKey]bool)
@@ -468,6 +474,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 			}
 			if out.step != nil {
+				if c := out.target.Candidate; out.step.SlowRoute && c != nil && !c.IsDirect {
+					breaker.advanceCandidate(c.NodeID, out.target.Slot, attempt)
+				}
 				logAllocationAttempt(emit, out.target, attempt, *out.step)
 				continue
 			}
@@ -651,7 +660,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				continue
 			}
 
-			if (roundCancelled || (unconfirmed > 0 && roundCtx.Err() != nil)) && out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0 {
+			// 首胜后的回执只按重复卡回收，不能让迟到卡的型号或显存验证结果改变本轮终态。
+			if roundCancelled {
+				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」迟到的多余显卡已自动释放并复核", out.target.Account.alias))
+				continue
+			}
+			if unconfirmed > 0 && roundCtx.Err() != nil && out.res.GPUType == "A100" && out.res.VerifiedVRAMGB == 0 {
 				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」的迟到 A100 已自动释放并复核", out.target.Account.alias))
 				continue
 			}
@@ -663,11 +677,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					failureReason = reason + "，本次实例已确认释放。请检查云端运行时连接后重试。"
 				}
 				reap(out.res, "downgrade_rejected", fmt.Sprintf("账号「%s」%s，已确认释放本次实例", out.target.Account.alias, reason))
-				continue
-			}
-
-			if roundCancelled {
-				reap(out.res, "duplicate_released", fmt.Sprintf("账号「%s」多余的 %s 已自动释放并复核", out.target.Account.alias, out.res.GPUType))
 				continue
 			}
 
@@ -702,7 +711,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if noCapacityStreak[accID] >= noCapacityHintRounds && !noCapacityHinted[accID] {
 				noCapacityHinted[accID] = true
 				emit("no_capacity_hint", fmt.Sprintf(
-					"账号「%s」已连续 %d 轮在所有区域都收到谷歌 503（%s 无空闲库存）。如果是新绑定或首次用于抢卡的 Colab 账号，"+
+					"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
 						"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
 						"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
 					roundAlias[accID], noCapacityStreak[accID], priorities[0]), accID, "", "", attempt)
@@ -805,7 +814,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 
 }
 
-// noCapacityHintRounds 连续多少轮全部 503 后提示可能原因。
+// noCapacityHintRounds 连续多少轮均无可用显卡 后提示可能原因。
 const noCapacityHintRounds = 3
 
 // 判断机房库存只采用分配驱动的分类，代理 503 和无回执的申请单独核对。

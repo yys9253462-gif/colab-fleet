@@ -84,6 +84,7 @@ func (b *colabRuntimeBridge) Allocate(ctx context.Context, req racer.AllocateReq
 }
 
 func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string, req racer.AllocateRequest) (*racer.AllocateResult, error) {
+	ctx = colab.WithCLIAllocationShutdown(ctx, req.Shutdown)
 	accels := racer.AcceleratorPriority(req.GPUPriority)
 	var (
 		res       *colab.AssignResult
@@ -173,6 +174,15 @@ func colabAllocationFailure(req racer.AllocateRequest, err error) (reason error,
 			return &racer.ProxyRouteError{Message: apiErr.Error()}, false
 		}
 		return err, !errors.Is(err, colab.ErrAuth) && !errors.Is(err, colab.ErrBillingRestricted)
+	}
+	var operation *colab.RuntimeOperationError
+	switch {
+	case errors.As(err, &operation):
+		return err, errors.Is(err, colab.ErrNoCapacity)
+	case errors.Is(err, colab.ErrAcceleratorRejected):
+		return err, true
+	case errors.Is(err, colab.ErrInvalidAllocationReply), errors.Is(err, colab.ErrAuth):
+		return err, false
 	}
 	if proxied {
 		return &racer.ProxyRouteError{Message: err.Error()}, false

@@ -26,6 +26,9 @@ const (
 	racerDuplicateStartWindow = 3 * time.Second
 	// ActiveTaskStatusesSQL 用于任务统计、历史清理和面板升级门禁，包含旧版 queued 排队状态。
 	ActiveTaskStatusesSQL = "('pending', 'running', 'queued')"
+	// UnsettledTaskSQL 取消只停止派发，带执行者心跳的任务须等在途申请、退卡和终态落盘后才释放名额。
+	// 兼容旧版没有心跳和结束时间的历史记录，不能把它们当成收尾任务。
+	UnsettledTaskSQL = "(status IN " + ActiveTaskStatusesSQL + " OR (status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>''))"
 	// defaultSSEHeartbeatInterval SSE 实时事件流心跳与周期会话复核默认间隔。
 	defaultSSEHeartbeatInterval = 15 * time.Second
 	// shutdownCLIReleaseGrace 停机时若仍有实机 CLI 运行时释放正在收尾，追加的额外保护宽限窗口。
@@ -427,14 +430,6 @@ func (s *Service) CancelLocalTask(taskID string) int {
 		cancel()
 		cancelled = 1
 	}
-	if cancelled > 0 {
-		if s.recentStarts != nil {
-			clear(s.recentStarts)
-		}
-		if s.recentAccountStarts != nil {
-			clear(s.recentAccountStarts)
-		}
-	}
 	s.mu.Unlock()
 	return cancelled
 }
@@ -540,10 +535,10 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 			qErr error
 		)
 		if cleanID == "" {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=?
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' THEN ? ELSE NULL END
 				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), activeMode)
 		} else {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=?
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' THEN ? ELSE NULL END
 				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id`, core.UTCNowISO(), cleanID, activeMode)
 		}
 		if qErr != nil {
@@ -569,21 +564,13 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 			cancel()
 		}
 	}
-	if len(stopped) > 0 {
-		if s.recentStarts != nil {
-			clear(s.recentStarts)
-		}
-		if s.recentAccountStarts != nil {
-			clear(s.recentAccountStarts)
-		}
-	}
 	onStopped := s.onTasksStopped
 	s.mu.Unlock()
 	if len(stopped) > 0 && onStopped != nil {
 		onStopped(append([]string(nil), stopped...))
 	}
 
-	msg := fmt.Sprintf("已下发停止指令，共终止 %d 个抢卡任务", len(stopped))
+	msg := fmt.Sprintf("已向 %d 个任务下发停止指令，在途申请核对完成后可重试", len(stopped))
 	if len(stopped) == 0 {
 		msg = "当前没有正在运行中的抢卡任务"
 		if cleanID != "" {
@@ -815,7 +802,7 @@ func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 	}
 	var n int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE status IN `+ActiveTaskStatusesSQL, core.UTCNowISO())
+		res, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE `+UnsettledTaskSQL, core.UTCNowISO())
 		if err != nil {
 			return err
 		}
@@ -878,7 +865,16 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 		if ev.Type != "concurrency" {
 			run.entries = append(run.entries, ev)
 			if len(run.entries) > MaxTaskLogEntries {
-				run.entries = run.entries[len(run.entries)-MaxTaskLogEntries:]
+				// 保留计费相关回执，后续大批跳过日志不能覆盖待核对信息。
+				drop := 0
+				for drop < len(run.entries)-1 && criticalTaskLog(run.entries[drop].Type) {
+					drop++
+				}
+				if drop == 0 || drop == len(run.entries)-1 {
+					run.entries = run.entries[1:]
+				} else {
+					run.entries = slices.Delete(run.entries, drop, drop+1)
+				}
 			}
 		}
 	}
@@ -899,6 +895,9 @@ func (s *Service) publishEvent(ctx context.Context, ev RacerLogEntry) RacerLogEn
 		s.enqueueBroadcastLocked(ev)
 	}
 	s.mu.Unlock()
+	if criticalTaskLog(ev.Type) {
+		s.flushRunningLog(ctx, ev.TaskID)
+	}
 	if local != nil {
 		if raw, err := json.Marshal(ev); err == nil {
 			_ = local.Publish(ctx, TopicRacerEvents, raw)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -16,14 +17,17 @@ import (
 
 // RacerTaskLogs 包含单个任务仍然保留的完整事件记录。
 type RacerTaskLogs struct {
-	Logs []RacerLogEntry `json:"logs" doc:"该任务已保存的事件，最多 500 条"`
+	Truncated bool            `json:"truncated" doc:"任务日志是否已超出留存上限"`
+	Logs      []RacerLogEntry `json:"logs" doc:"该任务已保存的事件，最多 500 条"`
 }
 
 // 仅在任务存活期间共享引擎原有的日志缓冲。读快照受 Service.mu 保护，终态持久化后立即移除。
 type activeTaskLog struct {
-	mode    string
-	entries []RacerLogEntry
-	latest  RacerLogEntry
+	mode     string
+	entries  []RacerLogEntry
+	latest   RacerLogEntry
+	flushMu  sync.Mutex // 单个任务的定时和关键日志写入串行，数据库 I/O 不持有 Service.mu。
+	savedSeq int64
 }
 
 func (t *RacerTaskOut) applyConcurrency(ev RacerLogEntry) {
@@ -50,6 +54,12 @@ func (s *Service) fillConcurrency(tasks []RacerTaskOut) {
 	}
 }
 
+// 任务的首条可读事件是 task_started。达到存储上限时据此区分刚好写满和已滚动覆盖。
+// Seq 是整台服务共享的随机起点序号，不表示某个任务累计写入的条数。
+func logsTruncated(logs []RacerLogEntry, limit int) bool {
+	return len(logs) > limit || (len(logs) == limit && logs[0].Type != "task_started")
+}
+
 func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, error) {
 	id = strings.TrimSpace(id)
 	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
@@ -58,7 +68,7 @@ func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, e
 	}
 	s.mu.RLock()
 	if run := s.activeLogs[id]; run != nil && run.mode == string(mode) {
-		result := RacerTaskLogs{Logs: append([]RacerLogEntry{}, run.entries...)}
+		result := RacerTaskLogs{Logs: append([]RacerLogEntry{}, run.entries...), Truncated: logsTruncated(run.entries, MaxTaskLogEntries)}
 		s.mu.RUnlock()
 		return result, nil
 	}
@@ -76,6 +86,7 @@ func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, e
 	if err := json.Unmarshal([]byte(raw), &result.Logs); err != nil {
 		return RacerTaskLogs{}, fmt.Errorf("解析抢卡记录失败：%w", err)
 	}
+	result.Truncated = logsTruncated(result.Logs, MaxTaskLogEntries)
 	if len(result.Logs) > MaxTaskLogEntries {
 		result.Logs = result.Logs[len(result.Logs)-MaxTaskLogEntries:]
 	}

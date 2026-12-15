@@ -1056,7 +1056,7 @@ func TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers(t 
 
 // TestV29RacerP2FixesSuite 综合验证 RACER-P2-1、RACER-P2-2、RACER-P2-4 与 RACER-P2-5。
 func TestV29RacerP2FixesSuite(t *testing.T) {
-	t.Run("RACER-P2-1停止任务与快速重试不误拦409", func(t *testing.T) {
+	t.Run("RACER-P2-1停止收尾后显式重试不误拦409", func(t *testing.T) {
 		gate := make(chan struct{})
 		t.Cleanup(func() { close(gate) })
 		alloc := &scriptedAllocator{fn: func(ctx context.Context, _ AllocateRequest) (*AllocateResult, error) {
@@ -1078,15 +1078,20 @@ func TestV29RacerP2FixesSuite(t *testing.T) {
 		if _, err := env.svc.StopTask(t.Context(), t1.ID, "admin"); err != nil {
 			t.Fatal(err)
 		}
-		// 3 秒内以完全相同的任务名与参数重开，绝不能被 recentStarts 误拦 409！
-		t2, err := env.svc.StartTask(t.Context(), req, "admin")
+		// 停止不会清空其他任务的防抖窗口。显式重试须等旧任务所有回执完成。
+		waitRaceDrain(t, env.svc, t1.ID)
+		if _, err = env.svc.StartTask(t.Context(), req, "admin"); !errors.Is(err, ErrTaskConflict) {
+			t.Fatalf("重复点击仍应受短窗保护，实际 %v", err)
+		}
+		t2, err := env.svc.RetryTask(t.Context(), t1.ID, "admin")
 		if err != nil {
-			t.Fatalf("StopTask 后 3 秒内同参重开不应返回 409，实际 %v", err)
+			t.Fatalf("收尾后的显式重试被误拦：%v", err)
 		}
 		if _, err := env.svc.StopTask(t.Context(), t2.ID, "admin"); err != nil {
 			t.Fatal(err)
 		}
 		// 模拟已带「（重试）」后缀且刚结束的任务，3 秒内连续 RetryTask 必须放行。
+		waitRaceDrain(t, env.svc, t2.ID)
 		r1, err := env.svc.RetryTask(t.Context(), t2.ID, "admin")
 		if err != nil {
 			t.Fatalf("首次 RetryTask 失败：%v", err)
@@ -1094,6 +1099,7 @@ func TestV29RacerP2FixesSuite(t *testing.T) {
 		if _, err := env.svc.StopTask(t.Context(), r1.ID, "admin"); err != nil {
 			t.Fatal(err)
 		}
+		waitRaceDrain(t, env.svc, r1.ID)
 		r2, err := env.svc.RetryTask(t.Context(), r1.ID, "admin")
 		if err != nil {
 			t.Fatalf("对已带（重试）后缀的已结束任务 3 秒内再次 RetryTask 不应误拦 409，实际 %v", err)
