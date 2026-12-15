@@ -98,18 +98,34 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 		}
 		attempt := beginCardAttempt(req, accels, i)
 		nbh := colab.GenerateNotebookHash()
+		kind := "legacy"
+		if cli.UsesPublicAPI() {
+			kind = "public"
+		}
+		claim := attempt.trackClaim(req, racer.ReviewClaim{Kind: kind, NotebookHash: nbh, Accelerator: accel})
 		assignRes, assignErr := cli.Assign(ctx, tok, colab.AssignOptions{
 			NotebookHash: nbh, Variant: "GPU", Accelerator: accel, HighMem: false, Receipt: &attempt.receipt,
 		})
 		if assignErr == nil && assignRes != nil {
 			if assignRes.ReusedExisting {
 				attempt.report("error", "预检返回已有运行时，未创建新实例", false)
+				if req.OnReviewClaim != nil {
+					return nil, errors.Join(colab.ErrRuntimeCleanupUnconfirmed, errors.New("预检返回已有运行时，请核对账号"))
+				}
 				return nil, errors.New("Google 返回了已经存在的运行时，本次申请没有新建实例。请在账号池同步后查看。")
 			}
 			// 即使同毫秒 ctx 恰好已被其他胜出路取消，也必须返回已拿到的 assignRes 交由上层立刻补释并计入重复释放统计！
+			if err := claim.confirm(req, assignRes.Endpoint); err != nil {
+				attempt.failed(err, false)
+				return nil, err
+			}
 			attempt.allocated(assignRes.Accelerator, "官方创建回执")
 			res, chosenNBH, lastErr = assignRes, nbh, nil
 			break
+		}
+		if resolveErr := claim.resolve(req, attempt.receipt, assignErr); resolveErr != nil {
+			attempt.failed(resolveErr, false)
+			return nil, resolveErr
 		}
 		reason, retry := colabAllocationFailure(req, assignErr)
 		attempt.failed(assignErr, retry)
@@ -181,7 +197,7 @@ func colabAllocationFailure(req racer.AllocateRequest, err error) (reason error,
 		return err, errors.Is(err, colab.ErrNoCapacity)
 	case errors.Is(err, colab.ErrAcceleratorRejected):
 		return err, true
-	case errors.Is(err, colab.ErrInvalidAllocationReply), errors.Is(err, colab.ErrAuth):
+	case errors.Is(err, colab.ErrInvalidAllocationReply), errors.Is(err, colab.ErrAuth), errors.Is(err, colab.ErrBillingRestricted):
 		return err, false
 	}
 	if proxied {
@@ -206,7 +222,23 @@ func assignedEndpointHardware(items []colab.ListedAssignment, endpoint string) s
 
 // Release 满足 racer.RuntimeAllocator：释放降级拦截或竞速多余实例。
 func (b *colabRuntimeBridge) Release(ctx context.Context, req racer.ReleaseRequest) (bool, error) {
-	// 竞速回收只使用本次申请回执，不适用显卡池中跨控制台纳管的无别名端点。
+	// 仅在复核确认新端点属于该任务后，允许按端点双查并回收无别名的 CLI 实例。
+	if req.Reviewed && req.Mode == string(core.ModeLive) && req.CLISessionName == "" && req.EnforceDoubleCheck {
+		profile, err := b.accountCLIUnverifiedFast(ctx, req.AccountID)
+		if err != nil {
+			return false, err
+		}
+		if profile != nil {
+			email, err := b.registeredCLIEmail(ctx, req.AccountID)
+			if err != nil {
+				return false, err
+			}
+			if err = profile.StopAdopted(ctx, req.ColabEndpoint, email); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
 	return b.releaseRuntime(ctx, pool.ReleaseRuntimeRequest{
 		NodeID: req.RuntimeID, AccountID: req.AccountID, ColabEndpoint: req.ColabEndpoint,
 		EndpointURL: req.EndpointURL, CLISessionName: req.CLISessionName,

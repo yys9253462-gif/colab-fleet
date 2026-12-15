@@ -233,6 +233,7 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 		}
 		attempt := beginCardAttempt(req, accels, i)
 		name := "nexus-" + uuid.NewString()
+		claim := attempt.trackClaim(req, racer.ReviewClaim{Kind: "cli", Name: name, Accelerator: accel})
 		var session *colab.CLIListedSession
 		var err error
 		var officialRate float64
@@ -252,8 +253,15 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			}
 		}
 		if err != nil {
+			if resolveErr := claim.resolve(req, attempt.receipt, err); resolveErr != nil {
+				attempt.failed(resolveErr, false)
+				return nil, resolveErr
+			}
 			attempt.failed(err, !attempt.receipt.StopRetry && !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity))
 			if attempt.receipt.StopRetry && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrCLIProxyFailed)) {
+				if req.OnReviewClaim != nil {
+					return nil, fmt.Errorf("%w：同批已有实例、账号受限或待核对，暂停该账号追加申请", colab.ErrRuntimeCleanupUnconfirmed)
+				}
 				return nil, errors.New("同批已有实例、账号受限或待核对，暂停追加申请")
 			}
 		}
@@ -274,6 +282,10 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			return nil, &racer.RateLimitError{StatusCode: code, CooldownSeconds: 90, Message: err.Error()}
 		}
 		if err != nil {
+			return nil, err
+		}
+		if err := claim.confirm(req, session.Endpoint); err != nil {
+			attempt.failed(err, false)
 			return nil, err
 		}
 		attempt.allocated(session.Accelerator, "官方 CLI 会话")

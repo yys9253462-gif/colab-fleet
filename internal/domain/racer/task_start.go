@@ -186,6 +186,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	accJSON, _ := json.Marshal(nonNilStrings(req.AccountIDs))
 	gpuJSON, _ := json.Marshal(req.GPUPriority)
 	regJSON, _ := json.Marshal(normRegions)
+	req.OwnerID = s.eventSource
+	multiFlag := 0
+	if req.MultiRegionEnabled {
+		multiFlag = 1
+	}
 	zeroCUFlag := 0
 	if req.ZeroCUT4 {
 		zeroCUFlag = 1
@@ -214,6 +219,13 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 			if _, err := tx.ExecContext(ctx, pgRacerStartAdvisoryLockSQL(activeMode)); err != nil {
 				return err
 			}
+		}
+		var upgrading bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE suspend_requested>? AND `+resumableSQL+`)`, time.Now().Unix()).Scan(&upgrading); err != nil {
+			return err
+		}
+		if upgrading {
+			return fmt.Errorf("%w: 面板升级正在等待抢卡收尾，请稍后再试", ErrTaskConflict)
 		}
 		current, err := core.ReadRuntimeMode(ctx, tx, s.mode)
 		if err != nil {
@@ -259,11 +271,11 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 				id, name, status, account_ids_json, gpu_priority_json,
 				min_vram_gb, max_attempts, interval_seconds, cli_backoff_mode,
 				region_codes_json, region_probe_concurrency, include_direct_region,
-				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at,owner_heartbeat_at
-			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)`,
+				auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at,owner_heartbeat_at,owner_id,auto_lock_holder,multi_region_enabled
+			) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?)`,
 			taskID, name, string(accJSON), string(gpuJSON),
 			req.MinVRAMGB, req.MaxAttempts, req.IntervalSeconds, req.CLIBackoffMode,
-			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO, nowISO,
+			string(regJSON), req.RegionProbeConcurrency, includeDirectFlag, autoKeepAliveFlag, req.KeepAliveIntervalSec, zeroCUFlag, activeMode, nowISO, nowISO, req.OwnerID, req.AutoLockHolder, multiFlag,
 		)
 		if err != nil {
 			return err
@@ -286,6 +298,9 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if s.IsShuttingDown() {
 		s.mu.Unlock()
 		cancel()
+		if req.MaxAttempts == 0 && !req.ZeroCUT4 && s.suspendIfNeeded(taskID, nil) {
+			return s.GetTask(ctx, taskID)
+		}
 		rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer rollbackCancel()
 		if rbErr := db.RunWithRetry(rollbackCtx, 5, func() error {
@@ -316,15 +331,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	s.mu.Unlock()
 	unlockStart()
 
-	// 停止申请后仍可能长时间等待云端回执与退卡。心跳和日志检查点随执行者退出而停止。
-	ownerCtx, stopOwner := context.WithCancel(context.WithoutCancel(taskCtx))
-	go func() { defer s.tasksWG.Done(); s.watchOwner(ownerCtx, taskID, cancel) }()
-	execute := func() {
-		defer s.tasksWG.Done()
-		defer cancel()
-		defer stopOwner()
-		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
-	}
+	execute := s.taskExecution(taskCtx, cancel, taskID, req, normRegions, actor, activeMode)
 	if req.ExecuteSync {
 		execute()
 		// 同步请求取消后保留短暂的独立只读窗口，回传真实终态。
@@ -335,6 +342,18 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 
 	go execute()
 	return s.GetTask(ctx, taskID)
+}
+
+func (s *Service) taskExecution(taskCtx context.Context, cancel context.CancelFunc, taskID string, req StartRacerRequest, normRegions []string, actor, activeMode string) func() {
+	// 停止申请后仍可能长时间等待云端回执与退卡。心跳和日志检查点随执行者退出而停止。
+	ownerCtx, stopOwner := context.WithCancel(context.WithoutCancel(taskCtx))
+	go func() { defer s.tasksWG.Done(); s.watchOwner(ownerCtx, taskID, cancel) }()
+	return func() {
+		defer s.tasksWG.Done()
+		defer cancel()
+		defer stopOwner()
+		s.executeTask(taskCtx, taskID, req, normRegions, actor, activeMode)
+	}
 }
 
 func (s *Service) resolveDefaultKeepAliveInterval(ctx context.Context) int {
@@ -363,6 +382,12 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 	if !strings.HasSuffix(name, "（重试）") {
 		name += "（重试）"
 	}
+	req := previousRequest(orig)
+	req.Name = name
+	return s.startTask(ctx, req, actor, !isActiveTaskStatus(orig.Status))
+}
+
+func previousRequest(orig RacerTaskOut) StartRacerRequest {
 	includeDirect := true
 	if orig.IncludeDirectRegion != nil {
 		includeDirect = *orig.IncludeDirectRegion
@@ -373,7 +398,7 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 	}
 	req := StartRacerRequest{
 		ZeroCUT4:               orig.ZeroCUT4,
-		Name:                   name,
+		Name:                   orig.Name,
 		AccountIDs:             orig.AccountIDs,
 		GPUPriority:            orig.GPUPriority,
 		MinVRAMGB:              orig.MinVRAMGB,
@@ -388,7 +413,7 @@ func (s *Service) RetryTask(ctx context.Context, taskID, actor string) (RacerTas
 		KeepAliveIntervalSec:   orig.keepAliveIntervalSec,
 	}
 	req.ExpectedMode = orig.Mode
-	return s.startTask(ctx, req, actor, !isActiveTaskStatus(orig.Status))
+	return req
 }
 
 func racerModeConflict() error {

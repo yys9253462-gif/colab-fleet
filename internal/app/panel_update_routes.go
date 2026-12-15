@@ -179,7 +179,8 @@ func panelUpdateTasksIdle(ctx context.Context, store *db.Store) error {
 		return errors.New("无法核对抢卡、训练与模型部署任务，请稍后重试")
 	}
 	var busy bool
-	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE `+racer.UnsettledTaskSQL+`)
+	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE `+racer.UnsettledTaskSQL+`
+ AND (status='cancelled' OR max_attempts<>0 OR zero_cu_t4<>0 OR finished_at IS NOT NULL))
  OR EXISTS(SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving'))
  OR EXISTS(SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring'))`).Scan(&busy)
 	if err != nil {

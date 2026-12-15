@@ -513,6 +513,15 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	if err = panelUpdateTasksIdle(ctx, store); err != nil {
 		return err
 	}
+	release, err := suspendPanelRaces(ctx, store)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if !handedOff {
+			release()
+		}
+	}()
 	backup, err := os.MkdirTemp(filepath.Join(s.DataDir, "desktop-updates"), "backup-*")
 	if err != nil {
 		return err
@@ -550,6 +559,9 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 		return err
 	}
 	if err = panelUpdateTasksIdle(ctx, store); err != nil {
+		return err
+	}
+	if err := verifyPanelRacesSuspended(ctx, store); err != nil {
 		return err
 	}
 	var parent windows.Handle

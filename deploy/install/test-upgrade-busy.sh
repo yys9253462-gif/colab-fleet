@@ -102,3 +102,38 @@ with sqlite3.connect(sys.argv[1]) as db:
 PY
 if check_database >"$work/result" 2>&1; then echo '升级门禁漏过仍在收尾的任务'; exit 1; fi
 grep -q '存在进行中的抢卡' "$work/result"
+
+# 升级仅挂起可恢复的无限任务。由隔离写入者模拟面板完成收尾的确认回执。
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN max_attempts INTEGER DEFAULT 0")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN zero_cu_t4 INTEGER DEFAULT 0")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN suspend_requested INTEGER DEFAULT 0")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN owner_id TEXT DEFAULT 'test'")
+    db.execute("UPDATE racer_tasks SET status='running'")
+PY
+if check_database >"$work/result" 2>&1; then echo '非升级操作不能挂起无限任务'; exit 1; fi
+pause_races=preflight check_database
+python3 -I - "$data/nexus_v2.db" <<'PY' &
+import sqlite3,sys,time
+with sqlite3.connect(sys.argv[1]) as db:
+    for _ in range(200):
+        if db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()[0] > time.time():
+            db.execute("UPDATE racer_tasks SET status='queued',owner_id='',owner_heartbeat_at=NULL")
+            break
+        time.sleep(.05)
+    else:
+        sys.exit("没有收到停止派发请求")
+PY
+updater=$!
+pause_races=request check_database
+wait "$updater"
+pause_races=verify check_database "$work/paused.db"
+python3 -I - "$work/paused.db" <<'PY'
+import sqlite3,sys,time
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("SELECT status,owner_id FROM racer_tasks").fetchone()==("queued","")
+    assert db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()[0] > time.time()
+PY
+echo '通过：无限任务等待收尾回执后再备份，保留恢复参数。'

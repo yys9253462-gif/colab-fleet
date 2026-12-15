@@ -227,6 +227,9 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	if err != nil {
 		return err
 	}
+	if receipt.canReview() && (len(rows) > 0 || len(local) > 0) {
+		return fmt.Errorf("%w：账号在派发前已出现实例", ErrRuntimeCleanupUnconfirmed)
+	}
 	if receipt != nil && len(receipt.LateReleases) > 0 {
 		for _, s := range receipt.LateReleases {
 			delete(g.priorNames, s.Name)
@@ -240,6 +243,9 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	if p.initialIdentity.Load() != nil && len(g.priorEndpoints) == len(rows) {
 		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
 		g.before = reader.billingBaseline(ctx, rows)
+	}
+	if receipt.canReview() && g.before == nil {
+		return fmt.Errorf("%w：派发前无法确认清单与用量均为空", ErrRuntimeCleanupUnconfirmed)
 	}
 	return nil
 }
@@ -281,6 +287,21 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		}
 	} else {
 		runner = p.directRunner()
+	}
+	if err := ctx.Err(); err != nil {
+		if bridge != nil {
+			_ = bridge.Close()
+		}
+		return nil, err
+	}
+	if err := receipt.record("", ""); err != nil {
+		if bridge != nil {
+			_ = bridge.Close()
+		}
+		cliAllocations.Lock()
+		g.retryBlocked = true
+		cliAllocations.Unlock()
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		if bridge != nil {
@@ -332,7 +353,8 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	if errors.Is(cause, ErrCLIProxyFailed) && dialFn != nil && ctx.Err() == nil {
 		g.proxyLost = true
 	}
-	if cliNewTimedOut(cause) {
+	// 持久化复核由引擎按账号执行，不得在库内再次进入迟到自动退卡路径。
+	if !receipt.canReview() && cliNewTimedOut(cause) {
 		if g.timeoutPending == nil {
 			g.timeoutPending = make(map[string]string)
 		}

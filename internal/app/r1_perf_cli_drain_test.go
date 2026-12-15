@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/accounts"
@@ -100,6 +101,26 @@ func runAppCLIFixture(args []string) int {
 		}
 		modeBytes, _ := os.ReadFile(filepath.Join(dir, "fixture-new-mode"))
 		switch strings.TrimSpace(string(modeBytes)) {
+		case "review-uncertain-peer":
+			if err := os.WriteFile(filepath.Join(dir, "entered-"+args[4]), nil, 0600); err != nil {
+				return 2
+			}
+			end := time.Now().Add(10 * time.Second)
+			for {
+				names, _ := filepath.Glob(filepath.Join(dir, "entered-*"))
+				if len(names) >= 2 {
+					break
+				}
+				if time.Now().After(end) {
+					return 2
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if args[6] == "G4" {
+				fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating G4. capacity temporarily unavailable.")
+				return 1
+			}
+			return 2
 		case "parallel-round":
 			return runRacerCLINewFixture(dir, args[4], args[6])
 		case "empty-g4":

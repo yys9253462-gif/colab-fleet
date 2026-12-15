@@ -150,6 +150,15 @@ func parseCLIUsage(output string) (*CCUInfo, error) {
 // TryScanInventory 使用同一把账号锁核对身份、清单和用量。抢卡复核占锁时跳过本次扫描，
 // 既不把等待锁算作命令超时，也不允许另一条申请在清单和用量之间插队。
 func (p *CLIProfile) TryScanInventory(ctx context.Context, email string) ([]CLIListedSession, *CCUInfo, error) {
+	return p.tryInventory(ctx, email, false)
+}
+
+// TryReviewInventory 在 CLI 剪裁旧别名前保存端点，防止仅本地可见的回执被误认为从未分配。
+func (p *CLIProfile) TryReviewInventory(ctx context.Context, email string) ([]CLIListedSession, *CCUInfo, error) {
+	return p.tryInventory(ctx, email, true)
+}
+
+func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool) ([]CLIListedSession, *CCUInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -170,9 +179,21 @@ func (p *CLIProfile) TryScanInventory(ctx context.Context, email string) ([]CLIL
 	if !strings.EqualFold(id.Email, email) {
 		return nil, nil, errors.New("CLI 环境当前登录的账号与登记邮箱不同")
 	}
+	var local map[string]CLIListedSession
+	if review {
+		local, err = p.localSessionIndex()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	sessions, err := p.sessions(ctx)
 	if err != nil || p.UsesWebADC() {
 		return sessions, nil, err
+	}
+	for name, item := range local {
+		if found, err := cliOwner(sessions, name, item.Endpoint); err != nil || !found {
+			return nil, nil, errCLIUsageConflict
+		}
 	}
 	usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()

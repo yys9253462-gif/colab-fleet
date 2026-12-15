@@ -86,6 +86,7 @@ type Service struct {
 
 	mu                   sync.RWMutex
 	eventSource          string
+	clustered            bool
 	eventSeqBase         int64
 	eventSeq             int64
 	activeCancels        map[string]context.CancelFunc
@@ -464,7 +465,9 @@ func NewService(
 	// JavaScript 安全整数范围内，另用完整来源标识隔离同时运行的控制面。
 	source := uuid.New()
 	initSeq := int64(binary.BigEndian.Uint64(source[:8]) >> 12)
+	_, clustered := eventBus.(*bus.RedisBus)
 	svc := &Service{
+		clustered:            clustered,
 		eventSource:          source.String(),
 		eventSeqBase:         initSeq,
 		eventSeq:             initSeq,
@@ -788,28 +791,18 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 			logs = append([]RacerLogEntry(nil), run.entries...)
 		}
 		s.mu.RUnlock()
+		var resumable bool
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+resumableSQL+")", snap.id).Scan(&resumable); err != nil {
+			log.Printf("[星穹二代] 暂无法核对任务 %s 是否可续跑，保留现场", snap.id)
+			continue
+		}
+		if resumable && s.suspendIfNeeded(snap.id, logs) {
+			continue
+		}
 		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
 		}
 	}
-}
-
-// RecoverInterruptedTasks 在单机（role=all）启动时把上次进程遗留的在途任务标记为 cancelled。
-// 这些任务的执行协程已随旧进程消失，若不回收会永久占用并发上限与账号冲突检查。集群角色下无法区分归属实例，不应调用。
-func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
-	if s.store == nil || s.store.SQL == nil {
-		return 0, nil
-	}
-	var n int64
-	err := db.RunWithRetry(ctx, 5, func() error {
-		res, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE `+UnsettledTaskSQL, core.UTCNowISO())
-		if err != nil {
-			return err
-		}
-		n, _ = res.RowsAffected()
-		return nil
-	})
-	return n, err
 }
 
 func (s *Service) unregisterActiveTask(taskID string) {

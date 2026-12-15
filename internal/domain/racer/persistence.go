@@ -83,7 +83,7 @@ func (s *Service) persistWinnerNode(
 		// 胜出结果与节点入池在同一事务中提交，避免与任意副本的停止指令产生竞态。
 		commitWinner := func(id string) error {
 			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?
-				WHERE id=? AND status IN `+ActiveTaskStatusesSQL, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID)
+				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND status IN `+ActiveTaskStatusesSQL, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, taskID, s.eventSource)
 			if err != nil {
 				return err
 			}
@@ -266,11 +266,11 @@ func (s *Service) persistTaskState(
 				     cancelled_peers_count = ?, released_duplicates_count = ?,
 				     downgrade_rejections = ?, cooldown_skips = ?,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
-				 WHERE id = ? AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
+				 WHERE id = ? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
                     AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
 				status, winAcc, winNode, winGPU, winVRAM,
 				cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
-				string(rawLogs), string(rawTail), finArg, taskID, status, status,
+				string(rawLogs), string(rawTail), finArg, taskID, s.eventSource, status, status,
 			)
 			if err != nil {
 				return err

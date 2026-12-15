@@ -2158,9 +2158,9 @@ fresh_install() {
 }
 
 check_database() {
-  python3 -I - "$data/nexus_v2.db" "${1:-}" <<'PY'
+  python3 -I - "$data/nexus_v2.db" "${1:-}" "${pause_races:-}" "${user:-}" <<'PY'
 from contextlib import closing
-import os, pathlib, sqlite3, stat, sys
+import os, pathlib, sqlite3, stat, sys, time
 def check_db_and_sidecars(path, *, allow_missing_main=False, label="数据库路径"):
     parent = path.parent
     if parent.is_symlink() or not parent.is_dir() or parent.resolve() != parent.absolute():
@@ -2202,16 +2202,55 @@ src = pathlib.Path(sys.argv[1])
 src_fd, main_info = check_db_and_sidecars(src, allow_missing_main=False, label="数据库路径")
 try:
     with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-        busy = db.execute("SELECT (SELECT count(*) FROM racer_tasks WHERE status IN ('pending','queued','running')) + (SELECT count(*) FROM training_jobs WHERE status IN ('preparing','training','saving'))").fetchone()[0]
         fields = {row[1] for row in db.execute("PRAGMA table_info(racer_tasks)")}
-        if not busy and {"owner_heartbeat_at", "finished_at"} <= fields:
-            busy = db.execute("SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1").fetchone()
-        if busy:
-            sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
-        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
-            "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading') LIMIT 1"
-        ).fetchone():
-            sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
+        phase = sys.argv[3]
+        modern = {"owner_id","owner_heartbeat_at","finished_at","suspend_requested","zero_cu_t4","max_attempts"} <= fields
+        active = "status IN ('pending','queued','running')"
+        eligible = active + " AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL"
+        paused = "status='queued' AND owner_id='' AND suspend_requested>?"
+        def blockers():
+            busy = db.execute("SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving') LIMIT 1").fetchone()
+            guard = active if not modern or phase not in ("preflight","request","verify") else active + " AND NOT ("+eligible+")"
+            if not busy:
+                busy = db.execute("SELECT 1 FROM racer_tasks WHERE " + guard + " LIMIT 1").fetchone()
+            if not busy and {"owner_heartbeat_at", "finished_at"} <= fields:
+                busy = db.execute("SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1").fetchone()
+            if busy:
+                sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
+                "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring') LIMIT 1"
+            ).fetchone():
+                sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
+        blockers()
+        if modern and phase in ("request","verify"):
+            if phase=="request" and db.execute("SELECT 1 FROM racer_tasks WHERE "+eligible+" LIMIT 1").fetchone():
+                # 由服务账号写入交接请求，禁止用 root 更改运行库及 WAL 的属主。
+                print("正在挂起不限轮数抢卡，等待在途申请与退卡完成。", flush=True)
+                pid = os.fork()
+                if pid==0:
+                    try:
+                        if os.geteuid()==0 and sys.argv[4]:
+                            import pwd
+                            user = pwd.getpwnam(sys.argv[4])
+                            if user.pw_uid!=main_info.st_uid or not user.pw_uid:
+                                os._exit(1)
+                            os.setgroups([])
+                            os.setgid(user.pw_gid)
+                            os.setuid(user.pw_uid)
+                        with closing(sqlite3.connect(src.as_uri()+"?mode=rw",uri=True,timeout=5)) as writer:
+                            writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE "+eligible,(int(time.time())+300,))
+                            writer.commit()
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(1)
+                if os.waitpid(pid,0)[1]:
+                    sys.exit("安装器：无法通知抢卡任务挂起，未切换程序。")
+            until = time.monotonic() + (240 if phase=="request" else 0)
+            while db.execute("SELECT 1 FROM racer_tasks WHERE "+eligible+" AND NOT ("+paused+") LIMIT 1",(int(time.time()),)).fetchone():
+                if time.monotonic()>=until:
+                    sys.exit("安装器：抢卡尚未完成收尾，未切换程序，挂起任务将在租约到期后自动恢复。")
+                time.sleep(.25)
+            blockers()
         if sys.argv[2]:
             dst = pathlib.Path(sys.argv[2])
             dst_fd, _ = check_db_and_sidecars(dst, allow_missing_main=True, label="数据库备份路径")
@@ -2343,7 +2382,9 @@ upgrade() {
     if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
     say "当前已是 $tag"; return
   fi
+  local pause_races=request
   check_database
+  pause_races=verify
   local dest
   install -d -m 0700 /var/backups/colab-nexus-v2
   dest=$(mktemp -d "/var/backups/colab-nexus-v2/upgrade-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
@@ -2547,7 +2588,7 @@ PY
     local latest
     latest=$(latest_release_tag "$official_repo") || exit 1
     [[ $latest == "$tag" ]] || die '官方最新正式版已变化，请重新检查更新。'
-    check_database
+    pause_races=preflight check_database
     upgrade
     sync_panel_updates
   ) > "$tmp/progress" 2>&1

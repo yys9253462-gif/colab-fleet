@@ -26,6 +26,7 @@ const props = defineProps<{
   peakConcurrency?: number;
   queued?: boolean;
   draining?: boolean;
+  waitingLabel?: string;
   /** 最近一条活跃任务的创建时间（用于实时计时） */
   activeStartedAt?: string;
   /** 服务端正在清空实时事件流 */
@@ -310,11 +311,14 @@ const streamBadge = computed(() => {
 
 function lineMeta(type: string): { textClass: string; dotClass: string } {
   const t = type.toLowerCase();
-  if (t === "gpu_receipt" || t.includes("won") || t.includes("winner") || t.includes("success") || t.includes("ready")) {
+  if (t === "account_resumed" || t === "task_resumed" || t === "gpu_receipt" || t.includes("won") || t.includes("winner") || t.includes("success") || t.includes("ready")) {
     return { textClass: "text-emerald-300", dotClass: "bg-emerald-400" };
   }
   if (t.includes("error") || t.includes("fail") || t.includes("reject") || t.includes("unconfirmed")) {
     return { textClass: "text-rose-300", dotClass: "bg-rose-400" };
+  }
+  if (t === "round_waiting" || t === "account_isolated" || t === "task_suspended" || t.endsWith("_alert")) {
+    return { textClass: "text-amber-200 font-medium", dotClass: "bg-amber-400" };
   }
   if (t === "gpu_no_capacity" || t === "gpu_checked_idle" || t.includes("hint")) {
     return { textClass: "text-amber-200 font-medium", dotClass: "bg-amber-400" };
@@ -487,7 +491,7 @@ watch(
     </div>
 
     <div v-if="(runningCount ?? 0) > 0" class="terminal-progress">
-      <span class="terminal-target"><Activity aria-hidden="true" />{{ draining ? "收尾中" : queued ? "任务排队中" : "竞速中" }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
+      <span class="terminal-target"><Activity aria-hidden="true" />{{ waitingLabel || (draining ? "收尾中" : queued ? "任务排队中" : "竞速中") }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
       <span class="terminal-meter num-tabular"
         title="当前并发是该任务此刻在途的申请数，峰值是该任务同时在途的最高申请数">
         <strong>{{ inFlight == null ? "当前并发待更新" : `当前并发 ${inFlight} 路` }}</strong>

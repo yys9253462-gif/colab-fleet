@@ -37,6 +37,9 @@ func (a *Application) StartWorkers(ctx context.Context) {
 	if a.Settings.HasControl() && a.updates != nil {
 		a.launchWorker(func() { a.updates.run(ctx) })
 	}
+	if a.Racer != nil && a.Settings.HasControl() {
+		a.launchWorker(func() { a.Racer.RunSuspendedRecovery(ctx) })
+	}
 	if a.Racer != nil && strings.TrimSpace(a.Settings.RedisURL) != "" && (a.Settings.HasControl() || a.Settings.HasWorker()) {
 		a.launchWorker(func() { a.Racer.RunOwnerRecovery(ctx) })
 	}

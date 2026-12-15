@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 申请方式、竞速配置和任务回放共享同一份页面状态。
-import { computed, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import QueryErrorBanner from "@/shared/components/QueryErrorBanner.vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
@@ -25,7 +25,7 @@ import RacerGpuPriority from "./RacerGpuPriority.vue";
 import { balanceLabel, canRaceNormally, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
 import { GPU_TIERS, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
-import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration } from "./taskStatus";
+import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration, racerProgress, recordRacerProgress } from "./taskStatus";
 import { useRacerConcurrency } from "./useRacerConcurrency";
 import ZeroCUT4Form from "./ZeroCUT4Form.vue";
 
@@ -419,9 +419,27 @@ const canStartRace = computed(() =>
 const presets = computed(() => presetsQuery.data.value?.items ?? []);
 const hasTaskList = computed(() => tasksQuery.data.value !== undefined);
 const streamMode = computed(() => accountsQuery.data.value?.mode);
-const tasks = computed(() => (tasksQuery.data.value?.items ?? []).filter(
+const currentTasks = computed(() => (tasksQuery.data.value?.items ?? []).filter(
   task => !streamMode.value || !task.mode || task.mode === streamMode.value
 ));
+// 任务列表仅返回日志尾部。保留每个有效任务的最后状态，等服务器检查点追上实时回执。
+const liveProgress = reactive(new Map<string, Map<string, Partial<RacerLogEntry>>>());
+watch(currentTasks, rows => {
+  const active = new Set<string>();
+  for (const task of rows) {
+    if (!isActiveRacerTask(task) || task.max_attempts !== 0 || task.zero_cu_t4) continue;
+    active.add(task.id);
+    if (!liveProgress.has(task.id)) liveProgress.set(task.id, new Map());
+    const state = liveProgress.get(task.id)!;
+    for (const entry of task.logs ?? []) {
+      if (entry.task_id === task.id) recordRacerProgress(state, entry);
+    }
+  }
+  for (const id of liveProgress.keys()) if (!active.has(id)) liveProgress.delete(id);
+}, { immediate: true });
+const tasks = computed(() => currentTasks.value.map(task => ({
+  ...task, progress: racerProgress(task, liveProgress.get(task.id))
+})));
 watch(streamMode, (next, old) => {
   if (!old || old === next) return;
   selectedTaskId.value = null;
@@ -445,8 +463,11 @@ const stoppableCount = computed(() => Math.max(0, runningTasksCount.value - drai
 const raceStatusLabel = computed(() => {
   if (!hasTaskList.value) return tasksQuery.isLoading.value ? "读取中" : "状态未知";
   if (!runningTasksCount.value) return "待命";
+  const waiting = runningTasks.value.filter(task => task.progress.label);
+  const racing = Math.max(0, stoppableCount.value - waiting.length);
   return [
-    stoppableCount.value ? `${stoppableCount.value} 任务竞速中` : "",
+    racing ? `${racing} 任务竞速中` : "",
+    waiting.length === 1 ? waiting[0].progress.label : waiting.length ? `${waiting.length} 等待中` : "",
     drainingCount.value ? `${drainingCount.value} 收尾中` : ""
   ].filter(Boolean).join(" · ");
 });
@@ -464,6 +485,7 @@ function describeTask(t?: RacerTaskOut): string {
   const name = runningTasksCount.value > 1 && gpus ? `${t.name} · ` : "";
   return `${name}${gpus || t.name} · ${channel}`;
 }
+const activePhase = computed(() => activeRunningTask.value?.progress);
 const activeSummary = computed(() => describeTask(activeRunningTask.value));
 const activeCounts = computed(() => activeRunningTask.value ? counts(activeRunningTask.value) : undefined);
 const overviewSummary = computed(() => {
@@ -472,7 +494,8 @@ const overviewSummary = computed(() => {
   return [
     draining.value ? "核对在途申请与退卡回执" : meter.current == null ? "当前并发待更新" : `当前并发 ${meter.current} 路`,
     meter.peak == null ? "" : `峰值 ${meter.peak} 路`,
-    activeSummary.value
+    activePhase.value?.reason ? maskRacerText(activePhase.value.reason) : activeSummary.value,
+    activePhase.value?.isolated.length ? `${activePhase.value.isolated.length} 个账号等待核对` : ""
   ].filter(Boolean).join(" · ");
 });
 // 运行中的细节可能早于 SSE 回放窗口，已结束任务的列表摘要最多 12 条。
@@ -708,11 +731,15 @@ const TERMINAL_RACE_EVENTS = new Set([
   "task_failed",
   "stopped",
   "task_cancelled",
+  "task_resumed",
+  "task_suspended",
   "release_unconfirmed"
 ]);
 
 function handleStreamEvent(ev: Partial<RacerLogEntry>): void {
   recordLog(ev);
+  const state = ev.task_id && liveProgress.get(ev.task_id);
+  if (state) recordRacerProgress(state, ev);
   if (TERMINAL_RACE_EVENTS.has((ev.type || "").toLowerCase())) {
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
     void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
@@ -976,7 +1003,7 @@ function deployWonTask(task: RacerTaskOut): void {
             >
               <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
                 <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
-                <span class="break-words">{{ draining ? '收尾中' : activeRunningTask.status === 'queued' ? '排队中' : '竞速中' }} · {{ overviewSummary }}</span>
+                <span class="break-words">{{ activePhase?.label || (draining ? '收尾中' : activeRunningTask.status === 'queued' ? '排队中' : '竞速中') }} · {{ overviewSummary }}</span>
               </span>
               <button
                 v-if="!draining"
@@ -1041,6 +1068,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :peak-concurrency="activeCounts?.peak"
             :queued="activeRunningTask?.status === 'queued'"
             :draining="draining"
+            :waiting-label="activePhase?.label"
             :active-started-at="activeRunningTask?.created_at"
             :clearing="clearHistoryMutation.isPending.value"
             :clear-token="terminalClearToken"

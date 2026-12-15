@@ -102,7 +102,8 @@ type MultiSlotRegionProvider interface {
 
 // AllocateRequest 为单路抢卡探测参数。
 type AllocateRequest struct {
-	Shutdown       context.Context // 服务生命周期，和本轮首胜触发的取消相互独立
+	OnReviewClaim  func(ReviewClaim) error `json:"-"`
+	Shutdown       context.Context         // 服务生命周期，和本轮首胜触发的取消相互独立
 	ZeroCUT4       bool
 	ConcurrentCLI  bool // 同一原生账号本轮有多路实际出口，共用安全的并行申请路径
 	AccountID      string
@@ -161,6 +162,7 @@ type AllocateResult struct {
 
 // ReleaseRequest 为多余卡或降级拦截卡的释放参数。
 type ReleaseRequest struct {
+	Reviewed           bool `json:"-"`
 	AccountID          string
 	RuntimeID          string
 	ColabEndpoint      string
@@ -221,23 +223,25 @@ type RacerLogEntry struct {
 
 // StartRacerRequest 发起多账号多区域并发抢卡任务请求。
 type StartRacerRequest struct {
-	ExpectedMode           string   `json:"expected_mode,omitempty" enum:"live,simulation" doc:"界面显示的运行模式，与提交时实际模式不符则停止申请"`
-	ZeroCUT4               bool     `json:"zero_cu_t4,omitempty" doc:"对单个已同步为 0 CU 的账号单次直连申请标准 T4，提交前复核官方余额"`
-	Name                   string   `json:"name,omitempty" maxLength:"100" doc:"抢卡任务名称"`
-	AccountIDs             []string `json:"account_ids,omitempty" doc:"参与账号编号列表（留空自动选取全部健康有余额算力号）"`
-	GPUPriority            []string `json:"gpu_priority,omitempty" doc:"目标显卡优先级队列"`
-	MinVRAMGB              float64  `json:"min_vram_gb,omitempty" minimum:"0" maximum:"128" doc:"最低显存防降级门槛（GB，0 表示不限）"`
-	MaxAttempts            int      `json:"max_attempts,omitempty" minimum:"0" maximum:"100000" doc:"最大探测轮数（0 表示持续抢卡直到抢到）"`
-	IntervalSeconds        float64  `json:"interval_seconds,omitempty" minimum:"0.05" maximum:"3600" doc:"轮间等待秒数"`
-	CLIBackoffMode         string   `json:"cli_backoff_mode,omitempty" doc:"退避模式：fast 或 official"`
-	MultiRegionEnabled     bool     `json:"multi_region_enabled,omitempty" doc:"是否开启多国家节点并发抢卡"`
-	RegionCodes            []string `json:"region_codes,omitempty" doc:"勾选国家/地区代码列表（如 US/JP/SG）"`
-	RegionProbeConcurrency int      `json:"region_probe_concurrency,omitempty" minimum:"1" maximum:"6" doc:"单号每轮并发区域数（1~6，默认 3）"`
-	IncludeDirectRegion    *bool    `json:"include_direct_region,omitempty" doc:"并发槽位富余时是否补充本机直连（默认 true，绝不挤占已选国家）"`
-	AutoKeepAlive          *bool    `json:"auto_keep_alive,omitempty" doc:"抢到卡后是否默认开启自动保活（默认 true）"`
-	KeepAliveIntervalSec   int      `json:"keep_alive_interval_seconds,omitempty" minimum:"60" maximum:"1800" doc:"自动保活周期秒数（默认 300）"`
-	AutoLockHolder         string   `json:"auto_lock_holder,omitempty" maxLength:"64" doc:"抢到卡后的默认归属锁标识"`
-	ExecuteSync            bool     `json:"execute_sync,omitempty" doc:"是否同步等待任务结束后再返回（主要用于冒烟与单测）"`
+	ResumeFrom             *RacerTaskOut `json:"-"`
+	OwnerID                string        `json:"-"`
+	ExpectedMode           string        `json:"expected_mode,omitempty" enum:"live,simulation" doc:"界面显示的运行模式，与提交时实际模式不符则停止申请"`
+	ZeroCUT4               bool          `json:"zero_cu_t4,omitempty" doc:"对单个已同步为 0 CU 的账号单次直连申请标准 T4，提交前复核官方余额"`
+	Name                   string        `json:"name,omitempty" maxLength:"100" doc:"抢卡任务名称"`
+	AccountIDs             []string      `json:"account_ids,omitempty" doc:"参与账号编号列表（留空自动选取全部健康有余额算力号）"`
+	GPUPriority            []string      `json:"gpu_priority,omitempty" doc:"目标显卡优先级队列"`
+	MinVRAMGB              float64       `json:"min_vram_gb,omitempty" minimum:"0" maximum:"128" doc:"最低显存防降级门槛（GB，0 表示不限）"`
+	MaxAttempts            int           `json:"max_attempts,omitempty" minimum:"0" maximum:"100000" doc:"最大探测轮数（0 表示持续抢卡直到抢到）"`
+	IntervalSeconds        float64       `json:"interval_seconds,omitempty" minimum:"0.05" maximum:"3600" doc:"轮间等待秒数"`
+	CLIBackoffMode         string        `json:"cli_backoff_mode,omitempty" doc:"退避模式：fast 或 official"`
+	MultiRegionEnabled     bool          `json:"multi_region_enabled,omitempty" doc:"是否开启多国家节点并发抢卡"`
+	RegionCodes            []string      `json:"region_codes,omitempty" doc:"勾选国家/地区代码列表（如 US/JP/SG）"`
+	RegionProbeConcurrency int           `json:"region_probe_concurrency,omitempty" minimum:"1" maximum:"6" doc:"单号每轮并发区域数（1~6，默认 3）"`
+	IncludeDirectRegion    *bool         `json:"include_direct_region,omitempty" doc:"并发槽位富余时是否补充本机直连（默认 true，绝不挤占已选国家）"`
+	AutoKeepAlive          *bool         `json:"auto_keep_alive,omitempty" doc:"抢到卡后是否默认开启自动保活（默认 true）"`
+	KeepAliveIntervalSec   int           `json:"keep_alive_interval_seconds,omitempty" minimum:"60" maximum:"1800" doc:"自动保活周期秒数（默认 300）"`
+	AutoLockHolder         string        `json:"auto_lock_holder,omitempty" maxLength:"64" doc:"抢到卡后的默认归属锁标识"`
+	ExecuteSync            bool          `json:"execute_sync,omitempty" doc:"是否同步等待任务结束后再返回（主要用于冒烟与单测）"`
 }
 
 // StopRacerRequest 停止指定或全部运行中抢卡任务请求。

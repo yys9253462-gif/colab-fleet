@@ -7,9 +7,9 @@ import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatDateTime, formatShortTime, maskPrivacyText, type PrivacyMaskTarget } from "@/shared/utils/format";
-import { isActiveRacerTask, isDrainingRacerTask, isWonTask } from "./taskStatus";
+import { isActiveRacerTask, isDrainingRacerTask, isWonTask, type racerProgress } from "./taskStatus";
 
-type RacerTaskOut = components["schemas"]["RacerTaskOut"] & { completeLogs?: boolean };
+type RacerTaskOut = components["schemas"]["RacerTaskOut"] & { completeLogs?: boolean; progress?: ReturnType<typeof racerProgress> };
 
 const props = withDefaults(
   defineProps<{
@@ -50,7 +50,7 @@ const finishedCount = computed(
   () => props.tasks.filter((t) => !isActiveRacerTask(t)).length
 );
 const unconfirmedTasks = computed(() => new Set(
-  props.tasks.filter((task) => task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
+  props.tasks.filter((task) => !task.progress?.reviewing && task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
 ));
 
 // 兼容历史任务。列表通常只有末尾 12 条（首条 60 条），其中一条旧告警不能代表整个任务。
@@ -100,6 +100,9 @@ function taskStatusMeta(task: RacerTaskOut): { label: string; tone: StatusTone; 
   const st = (task.status || "").toLowerCase();
   if (isDrainingRacerTask(task)) {
     return { label: "收尾中", tone: "warning", pulse: true, barClass: "bg-amber-500" };
+  }
+  if (task.progress?.label) {
+    return { label: task.progress.label, tone: "warning", pulse: true, barClass: "bg-amber-500" };
   }
   if (isActiveRacerTask(task)) {
     return { label: st === "queued" ? "排队中" : "竞速中", tone: "info", pulse: true, barClass: "bg-nexus-accent" };
@@ -186,6 +189,7 @@ function taskRounds(task: RacerTaskOut): number {
             @click.stop="emit('select', task.id)">{{ maskTaskText(task.name) }}</button>
           <StatusBadge :label="taskStatusMeta(task).label" :tone="taskStatusMeta(task).tone"
             :pulse="taskStatusMeta(task).pulse" dot size="sm" />
+          <span v-if="task.progress?.resumed" class="replaying">已自动续跑</span>
           <span v-if="selectedTaskId === task.id" class="replaying">
             <Eye aria-hidden="true" /> 日志回看中
           </span>
@@ -212,6 +216,15 @@ function taskRounds(task: RacerTaskOut): number {
           </span>
         </div>
 
+        <div v-if="task.progress?.reason || task.progress?.isolated.length" class="recheck-notice" role="status">
+          <TriangleAlert aria-hidden="true" />
+          <div class="min-w-0">
+            <p v-if="task.progress.reason">{{ maskTaskText(task.progress.reason) }}</p>
+            <p v-for="(reason, i) in task.progress.isolated" :key="i">
+              等待核对 · {{ maskTaskText(reason) }}
+            </p>
+          </div>
+        </div>
         <p v-if="retryBlockReasons[task.id]" class="blocked-reason">{{ retryBlockReasons[task.id] }}</p>
         <p v-if="task.zero_cu_t4 && task.status === 'failed'" class="quota-failure">
           {{ maskTaskText(task.logs?.find(entry => entry.type === "task_failed")?.message) }}

@@ -147,11 +147,11 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 		}
 	})
 	if settings.HasControl() && strings.TrimSpace(settings.RedisURL) == "" {
-		// 单机控制面（未接外部分布式总线，即仅本副本运行）重启后，上次遗留的未结束抢卡任务已无执行协程，立即回收以免永久占用并发上限。
+		// 单机控制面重启后，先核对并恢复不限轮数的任务，其他遗留任务只回收名额。
 		if n, rErr := racerSvc.RecoverInterruptedTasks(ctx); rErr != nil {
 			log.Printf("[星穹二代] 回收上次遗留的抢卡任务失败：%v", rErr)
 		} else if n > 0 {
-			log.Printf("[星穹二代] 已将上次进程遗留的 %d 个抢卡任务标记为已取消", n)
+			log.Printf("[星穹二代] 已处理上次进程遗留的 %d 个抢卡任务", n)
 		}
 	}
 	recipesSvc := recipes.NewService(store, settings, cat, evBus, bridge)

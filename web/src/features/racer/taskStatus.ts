@@ -32,3 +32,63 @@ export function racerWinDuration(task: RaceResult): string {
   const prefix = hours ? `${hours} 小时 ` : "";
   return `${prefix}${minutes % 60} 分 ${seconds % 60} 秒`;
 }
+
+type TaskLog = Partial<components["schemas"]["RacerLogEntry"]>;
+type ProgressTask = Pick<components["schemas"]["RacerTaskOut"],
+  "id" | "status" | "finished_at" | "logs" | "max_attempts" | "zero_cu_t4">;
+
+const waitLabels = ["等待核对", "等待可用账号", "等待可用代理", "等待数据库恢复", "等待重试入池"];
+
+// 只留每个任务最后的轮次状态、每个账号最后的隔离状态和续跑标记。
+// 不同实例或重启后序号会重置，不能拿上一次启动的序号覆盖新事件。
+export function recordRacerProgress(states: Map<string, TaskLog>, entry: TaskLog): void {
+  function keep(key: string) {
+    const prev = states.get(key);
+    if (prev) {
+      if (entry.event_source === prev.event_source && entry.seq && prev.seq) {
+        if (entry.seq <= prev.seq) return;
+      } else if (Date.parse(entry.timestamp ?? "") < Date.parse(prev.timestamp ?? "")) return;
+    }
+    states.set(key, entry);
+  }
+  switch (entry.type) {
+    case "task_resumed":
+      keep("resume");
+      keep("round");
+      break;
+    case "task_suspended":
+    case "round_waiting":
+    case "probe":
+    case "winner_pending":
+      keep("round");
+      break;
+    case "account_isolated":
+    case "account_resumed":
+      if (entry.account_id) keep(`account:${entry.account_id}`);
+      break;
+  }
+}
+
+export function racerProgress(task: ProgressTask, live?: Map<string, TaskLog>) {
+  const state = { label: "", reason: "", isolated: [] as string[], resumed: false, reviewing: false };
+  if (task.zero_cu_t4 || task.max_attempts !== 0 || !isActiveRacerTask(task) || isDrainingRacerTask(task)) {
+    return state;
+  }
+  const latest = new Map<string, TaskLog>();
+  for (const entry of task.logs ?? []) {
+    if (entry.task_id === task.id) recordRacerProgress(latest, entry);
+  }
+  for (const event of live?.values() ?? []) recordRacerProgress(latest, event);
+  const round = latest.get("round");
+  if (round?.type === "task_suspended" || round?.type === "round_waiting") {
+    state.reason = round.message || "";
+    state.label = round.type === "task_suspended" ? "挂起中" :
+      waitLabels.find(label => state.reason.includes(label)) ?? "等待恢复";
+  }
+  state.resumed = latest.has("resume");
+  for (const event of latest.values()) {
+    if (event.type === "account_isolated" || event.type === "account_resumed") state.reviewing = true;
+    if (event.type === "account_isolated" && event.message) state.isolated.push(event.message);
+  }
+  return state;
+}

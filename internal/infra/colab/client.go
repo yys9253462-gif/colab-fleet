@@ -306,6 +306,12 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := opts.Receipt.record("", ""); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	timeout := c.httpClient.Timeout
 	if timeout <= 0 {
 		timeout = 45 * time.Second

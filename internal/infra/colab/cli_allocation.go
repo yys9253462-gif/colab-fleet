@@ -82,11 +82,14 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		}
 		defer unlock()
 		var local map[string]CLIListedSession
-		if guard := p.lateGuard(ctx); guard != nil && len(guard.pending) > 0 {
+		if guard := p.lateGuard(ctx); receipt.canReview() || (guard != nil && len(guard.pending) > 0) {
 			local, err = p.localSessionIndex()
 			if err != nil {
 				return nil, fmt.Errorf("%w；超时后本地会话清单不可读", ErrRuntimeCleanupUnconfirmed)
 			}
+		}
+		if receipt.canReview() && len(local) > 0 {
+			return nil, fmt.Errorf("%w：派发前发现本地实例回执", ErrRuntimeCleanupUnconfirmed)
 		}
 		before, err := p.sessions(ctx)
 		if err != nil {
@@ -176,6 +179,15 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if receipt.canReview() && (len(before) != 0 || baseline == nil) {
+		return nil, fmt.Errorf("%w：派发前无法确认清单与用量均为空", ErrRuntimeCleanupUnconfirmed)
+	}
+	if err := receipt.record("", ""); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
 	attemptErr := p.runCLINew(runCtx, name, accelerator, highMem, nil)
 	stop()
@@ -184,7 +196,7 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		return nil, attemptErr
 	}
 	// 单路与零余额档同样要在账号锁内等待迟到的回执。零余额档仍只申请一次。
-	timeout := cliNewTimedOut(attemptErr) && baseline != nil
+	timeout := !receipt.canReview() && cliNewTimedOut(attemptErr) && baseline != nil
 	budget := 20 * time.Second
 	if timeout {
 		budget = cliTimeoutRecheckBudget

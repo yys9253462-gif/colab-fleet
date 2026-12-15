@@ -30,6 +30,10 @@ func (s *Service) watchOwner(ctx context.Context, id string, cancel context.Canc
 			return
 		case <-checkpoint.C:
 			s.flushRunningLog(ctx, id)
+			var requested int64
+			if err := s.store.Reader().QueryRowContext(ctx, "SELECT suspend_requested FROM racer_tasks WHERE id=? AND owner_id=?", id, s.eventSource).Scan(&requested); err == nil && requested > 0 {
+				cancel()
+			}
 		case <-tick.C:
 			check, stop := context.WithTimeout(ctx, 10*time.Second)
 			n, err := s.touchOwnerHeartbeat(check, id)
@@ -40,7 +44,7 @@ func (s *Service) watchOwner(ctx context.Context, id string, cancel context.Canc
 					return
 				}
 				last = s.nowUTC()
-			} else if s.nowUTC().Sub(last) > staleOwnerLimit/2 {
+			} else if s.clustered && s.nowUTC().Sub(last) > staleOwnerLimit/2 {
 				cancel()
 				return
 			}
@@ -53,9 +57,9 @@ func (s *Service) touchOwnerHeartbeat(ctx context.Context, id string) (int64, er
 	err := db.RunWithRetry(ctx, 3, func() error {
 		result, execErr := s.store.SQL.ExecContext(
 			ctx,
-			"UPDATE racer_tasks SET owner_heartbeat_at=? WHERE id=? AND "+UnsettledTaskSQL,
+			"UPDATE racer_tasks SET owner_heartbeat_at=? WHERE id=? AND ((owner_id='' AND suspend_requested=0) OR owner_id=?) AND "+UnsettledTaskSQL,
 			s.nowUTC().Format("2006-01-02T15:04:05Z"),
-			id,
+			id, s.eventSource,
 		)
 		if execErr != nil {
 			return execErr
@@ -68,6 +72,22 @@ func (s *Service) touchOwnerHeartbeat(ctx context.Context, id string) (int64, er
 		return nil
 	})
 	return affected, err
+}
+
+// RunSuspendedRecovery 在更新中断或未完成交接时恢复已确认停派的任务。服务仍活跃的实例不得抢占。
+func (s *Service) RunSuspendedRecovery(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if _, err := s.resumeAvailable(ctx, false); err != nil && ctx.Err() == nil {
+			log.Print("恢复已挂起任务失败，稍后重试")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // RunOwnerRecovery 供接入分布式总线的控制面和后台实例调用。数据库条件更新允许多个副本同时巡检。
@@ -92,7 +112,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, owner_heartbeat_at, COALESCE(created_at, '') FROM racer_tasks WHERE `+UnsettledTaskSQL,
+		`SELECT id, owner_heartbeat_at, COALESCE(created_at, ''),owner_id,suspend_requested, CASE WHEN `+resumableSQL+` THEN 1 ELSE 0 END FROM racer_tasks WHERE `+UnsettledTaskSQL,
 	)
 	if err != nil {
 		return err
@@ -103,6 +123,9 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 		id        string
 		stamp     string
 		malformed bool
+		owner     string
+		lease     int64
+		resume    bool
 	}
 	var pending []candidate
 	for rows.Next() {
@@ -110,8 +133,11 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 			id        string
 			hb        sql.NullString
 			createdAt string
+			owner     string
+			lease     int64
+			resume    int
 		)
-		if err := rows.Scan(&id, &hb, &createdAt); err != nil {
+		if err := rows.Scan(&id, &hb, &createdAt, &owner, &lease, &resume); err != nil {
 			return err
 		}
 		s.mu.RLock()
@@ -131,7 +157,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 				if !at.Before(cutoff) {
 					continue
 				}
-				pending = append(pending, candidate{id: id, stamp: hb.String})
+				pending = append(pending, candidate{id: id, stamp: hb.String, owner: owner, lease: lease, resume: resume != 0})
 				continue
 			}
 		}
@@ -146,7 +172,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 			rawDesc = SanitizeErrorText(trimmedHB, 64)
 		}
 		log.Printf("[星穹二代] 检测到抢卡任务 %s 存在空白或畸形心跳时间戳（%s），已纳入失联任务回收", id, rawDesc)
-		pending = append(pending, candidate{id: id, stamp: hb.String, malformed: true})
+		pending = append(pending, candidate{id: id, stamp: hb.String, owner: owner, lease: lease, resume: resume != 0, malformed: true})
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -155,11 +181,19 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 	finishedAt := nowUTC.Format(time.RFC3339)
 	var firstErr error
 	for _, c := range pending {
+		if c.resume {
+			if c.lease <= nowUTC.Unix() {
+				if _, err := s.resumeTask(ctx, c.id, c.owner, c.stamp, c.lease); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+			continue
+		}
 		var affected int64
 		recErr := db.RunWithRetry(ctx, 5, func() error {
 			result, execErr := s.store.SQL.ExecContext(ctx,
-				`UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id=? AND owner_heartbeat_at=? AND `+UnsettledTaskSQL,
-				finishedAt, c.id, c.stamp)
+				`UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id=? AND owner_heartbeat_at=? AND owner_id=? AND `+UnsettledTaskSQL,
+				finishedAt, c.id, c.stamp, c.owner)
 			if execErr != nil {
 				return execErr
 			}

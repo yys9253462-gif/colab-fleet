@@ -17,6 +17,7 @@ import (
 const (
 	AlertRacerWon            = "racer.won"
 	AlertRacerFailed         = "racer.failed"
+	AlertRacerWaiting        = "racer.waiting"
 	AlertNodeSessionGone     = "node.session_gone"
 	AlertUnlocatedAssignment = "account.unlocated_assignment"
 	alertQueueSize           = 64
@@ -147,6 +148,34 @@ func racerAlert(raw []byte) (alertJob, bool) {
 	msg := strings.TrimSpace(ev.Message)
 	taskID := strings.TrimSpace(ev.TaskID)
 	switch ev.Type {
+	case "review_alert":
+		account := strings.TrimSpace(ev.AccountID)
+		if taskID == "" || account == "" || msg == "" {
+			return alertJob{}, false
+		}
+		// 与自动对账按账号去重，避免两条路径对同一个计费缺口重复提醒。
+		return alertJob{
+			event: AlertUnlocatedAssignment, title: "抢卡申请待核对，可能仍在扣费",
+			body:     fmt.Sprintf("任务 %s · %s", taskID, msg),
+			dedupKey: alertDedupKeyFromParts(AlertUnlocatedAssignment, account),
+		}, true
+	case "racer_wait_alert":
+		if taskID == "" || msg == "" {
+			return alertJob{}, false
+		}
+		// 引擎控制提醒周期。这里只折叠同一等待原因的跨副本回放，不合并不同账号。
+		reason := msg
+		for _, category := range []string{"需要重新授权", "账单限制", "等待核对", "等待可用账号", "等待可用代理", "等待数据库恢复", "等待重试入池"} {
+			if strings.Contains(msg, category) {
+				reason = category
+				break
+			}
+		}
+		return alertJob{
+			event: AlertRacerWaiting, title: "抢卡正在等待恢复",
+			body:     fmt.Sprintf("任务 %s · %s", taskID, msg),
+			dedupKey: alertDedupKeyFromParts(AlertRacerWaiting, taskID, ev.AccountID, reason),
+		}, true
 	case "winner_locked":
 		key := alertDedupKey(AlertRacerWon, raw)
 		if taskID != "" {

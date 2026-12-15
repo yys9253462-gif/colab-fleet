@@ -252,16 +252,36 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 	}
 	id := "nexus-" + uuid.NewString()
 	query := url.Values{"runtimeId": {id}, "requestId": {uuid.NewString()}}
+	if err := options.Receipt.record(id, ""); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var op publicOperation
 	if err := c.publicRequestWithReceipt(ctx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op, options.Receipt); err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode < 500 {
+		if errors.As(err, &apiErr) && (apiErr.StatusCode < 500 || options.Receipt.canReview() && errors.Is(err, ErrNoCapacity)) {
 			return nil, err
+		}
+		if options.Receipt.canReview() {
+			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
 		}
 		return nil, c.abandonPublicCreate(token, id, op, err)
 	}
+	if op.Name != "" && !op.Done && options.Receipt.canReview() {
+		if !validPublicOperation(op.Name) {
+			return nil, ErrRuntimeCleanupUnconfirmed
+		}
+		if err := options.Receipt.record(id, op.Name); err != nil {
+			return nil, err
+		}
+	}
 	op, err := c.waitPublicOperation(ctx, token, op)
 	if err != nil {
+		if options.Receipt.canReview() {
+			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
+		}
 		return nil, c.abandonPublicCreate(token, id, op, err)
 	}
 	if op.Error != nil {
@@ -269,10 +289,16 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 	}
 	var runtime publicRuntime
 	if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes/"+id, nil, token, nil, &runtime); err != nil {
+		if options.Receipt.canReview() {
+			return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
+		}
 		return nil, c.abandonPublicCreate(token, id, op, err)
 	}
 	assignment, err := runtime.assignment()
 	if err != nil || assignment.Endpoint != id || assignment.Accelerator != spec.Accelerator || assignment.RuntimeProxyInfo.URL == "" || assignment.RuntimeProxyInfo.Token == "" || assignment.RuntimeProxyInfo.TokenExpiresInSeconds <= 0 {
+		if options.Receipt.canReview() {
+			return nil, ErrRuntimeCleanupUnconfirmed
+		}
 		return nil, c.abandonPublicCreate(token, id, op, errors.New("Colab 新运行时的标识、加速器或连接信息与请求不符"))
 	}
 	return &AssignResult{Endpoint: id, NotebookHash: options.NotebookHash, Accelerator: assignment.Accelerator, RuntimeProxyInfo: assignment.RuntimeProxyInfo}, nil
@@ -282,14 +308,8 @@ func (c *Client) waitPublicOperation(ctx context.Context, token string, op publi
 	if op.Done {
 		return op, nil
 	}
-	segments := strings.Split(op.Name, "/")
-	if len(segments) < 2 || segments[0] != "operations" {
+	if !validPublicOperation(op.Name) {
 		return op, errors.New("Colab 返回无效的后台操作标识")
-	}
-	for _, segment := range segments {
-		if !publicResourceSegment.MatchString(segment) {
-			return op, errors.New("Colab 后台操作标识包含非法路径")
-		}
 	}
 	path := "/v1/" + op.Name
 	for !op.Done {

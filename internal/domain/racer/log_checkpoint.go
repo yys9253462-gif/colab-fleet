@@ -38,7 +38,7 @@ func (s *Service) flushRunningLog(parent context.Context, id string) {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	err = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=? WHERE id=? AND mode=? AND `+UnsettledTaskSQL, string(raw), id, run.mode)
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=? WHERE id=? AND mode=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+UnsettledTaskSQL, string(raw), id, run.mode, s.eventSource)
 		return err
 	})
 	if err != nil {
