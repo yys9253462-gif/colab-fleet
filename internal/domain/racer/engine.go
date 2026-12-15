@@ -147,9 +147,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 	}
 	emitWithCtx := func(pubCtx context.Context, evType, msg, accID, nodeID, region string, attempt int) {
-		if evType == "account_isolated" && continuous != nil && !continuous.dueAlert("isolation:"+accID+":"+core.HashToken(msg)) {
-			return
-		}
+		// 隔离与恢复是账号状态事件，不能限频丢弃，否则日志聚合后最新状态会停在「已恢复」。
+		// 重复的同因隔离由日志合并去重，外部提醒另有 review/unlocated 键限频。
 		n := inFlight
 		s.publishEvent(pubCtx, RacerLogEntry{
 			InFlight: &n, PeakConcurrency: peak,
@@ -599,6 +598,24 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				finalStatus = "cancelled"
 				break
 			}
+			// 加密失败是配置问题，不会自行恢复。继续派发只会反复抢到、退掉，每次都产生计费。
+			// 暂停派发并告警，每 5 分钟自检一次，配置恢复后自动继续。
+			if errors.Is(saveErr, errWinnerEncryption) {
+				vaultReady := false
+				for {
+					if _, err := s.encryptWinnerProxyToken("nexus-vault-self-check"); err == nil {
+						vaultReady = true
+						break
+					}
+					if !waitFor("vault", "等待人工处理：凭据保险箱或密钥配置错误，胜卡无法登记，已暂停新申请", 5*time.Minute) {
+						break
+					}
+				}
+				if !vaultReady {
+					finalStatus = "cancelled"
+					break
+				}
+			}
 			if !waitFor("pool", "等待重试入池，重新加载可用账号", 0) {
 				finalStatus = "cancelled"
 				break
@@ -995,6 +1012,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						if !allocReq.IsDirect {
 							x.ExitID = allocReq.CandidateID
 						}
+						// 同账号本轮已有不完整回执时，只允许已发出申请补写或闭合自己的线索，不再发出新的创建。
+						if !x.Resolved && webRound.Blocked(id) && !continuous.hasClaim(id, x) {
+							return ErrAccountRechecking
+						}
 						return continuous.claim(id, x)
 					}
 					if b := allocReq.ReviewBaseline; err == nil && tg.Account.requireVacantCLI && !tg.Account.vacantSnapshot(b) {
@@ -1124,6 +1145,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if out.err != nil {
 				if req.ZeroCUT4 {
 					failureReason = SanitizeErrorText(out.err.Error(), 280)
+				}
+				if continuous != nil && errors.Is(out.err, ErrAccountRechecking) {
+					emitFinal("gpu_skipped", "同账号本轮有创建回执不完整，等待核对，本次申请未发出。", out.target.Account.id, "", regionLabel, attempt)
+					continue
 				}
 				if continuous != nil && errors.Is(out.err, colab.ErrAllocationSuspended) {
 					emitFinal("gpu_skipped", "任务挂起中，本次申请未发出。", out.target.Account.id, "", regionLabel, attempt)
@@ -1422,6 +1447,25 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			cleanupWarning += fmt.Sprintf("另有 %d 个账号的部分出口未取得完整回执，请稍后同步相关账号并在显卡池扫描游离卡。", len(winner.delayedWeb))
 		}
 		emitFinal("winner_locked", fmt.Sprintf("第 %d 轮抢卡成功！账号「%s」锁定 %s（%.1fGB）", attempt, winner.account.alias, winner.res.GPUType, winner.res.VerifiedVRAMGB)+cleanupWarning, winner.account.id, winner.res.RuntimeID, winner.res.AllocatedRegion, attempt)
+		// 胜卡已入池。首胜时被中断、未取得完整回执的创建请求可能仍在云端完成，任务结束前补查一次：
+		// 查到就双查释放，查不到或账号在冷却中就发重要告警，不能只留一句提示。
+		if len(winner.delayedWeb) > 0 {
+			found, left := continuous.recheckDelayed(winner.delayedWeb)
+			// 任务已写入成功终态，检查点不再接受新线索，这里直接双查释放。
+			for _, item := range found {
+				for _, card := range item.cards {
+					if card == nil || card.AccountID != item.id || card.ColabEndpoint == "" ||
+						card.AccountID == winner.account.id && card.ColabEndpoint == winner.res.ColabEndpoint {
+						continue
+					}
+					ok, localErr, relErr := releaseAllocated(card, true)
+					reportRelease(releaseOutcome{card: card, kind: "duplicate_released", reason: "首胜时被中断的创建请求已在云端建出实例，已双重核对并释放。", verified: ok, localErr: localErr, releaseErr: relErr})
+				}
+			}
+			for _, id := range left {
+				alertWinner(id, fmt.Sprintf("账号「%s」有创建请求在首胜时被中断，未取得完整回执，云端可能已建出实例并计费。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", continuous.accountLabel(id)))
+			}
+		}
 	} else if winner != nil && finalStatus == "succeeded" {
 		saveCtx := context.Background()
 		if winner.res.PublicV1Beta || winner.res.ManagedCLI {

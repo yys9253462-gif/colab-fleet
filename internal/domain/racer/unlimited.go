@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -186,6 +187,14 @@ func sameReviewClaim(a, b ReviewClaim) bool {
 	return a.Endpoint != "" && a.Endpoint == b.Endpoint
 }
 
+// hasClaim 判断这是已登记线索的更新（同一次申请补写端点或闭合），还是一次新的创建。
+func (c *continuousRun) hasClaim(id string, x ReviewClaim) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.records[id]
+	return r != nil && slices.ContainsFunc(r.Claims, func(other ReviewClaim) bool { return sameReviewClaim(other, x) })
+}
+
 func (c *continuousRun) claim(id string, x ReviewClaim) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -243,6 +252,15 @@ func (c *continuousRun) query(ctx context.Context, q ReviewRequest) (ReviewSnaps
 	check, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
 	snap, err := c.provider.ReviewAllocation(check, q)
+	if err == nil && q.manualEndpoint != "" && c.manualResolved(check, q.AccountID, q.manualEndpoint, snap) {
+		// 原胜卡已由显卡池纳管，或管理员已核对并关闭提示：不再阻止该账号恢复，按常规三次稳定读数解除隔离。
+		// 管理员确认后，这张仍在运行的卡按已知资源计入，不再当作本任务的未归属新增。
+		if !slices.Contains(snap.Registered, q.manualEndpoint) {
+			snap.Registered = append(slices.Clone(snap.Registered), q.manualEndpoint)
+		}
+		c.clearManual(q.AccountID, q.manualEndpoint)
+		q.manualEndpoint = ""
+	}
 	if err == nil && q.manualEndpoint != "" {
 		if slices.Contains(snap.Endpoints, q.manualEndpoint) {
 			snap.Uncertain = true
@@ -255,6 +273,37 @@ func (c *continuousRun) query(ctx context.Context, q ReviewRequest) (ReviewSnaps
 	}
 	return snap, err
 }
+
+// manualResolved 判断转人工的原胜卡是否已有结论：显卡池已登记该端点，或管理员已在显卡池关闭对应的未定位提示。
+func (c *continuousRun) manualResolved(ctx context.Context, accountID, endpoint string, snap ReviewSnapshot) bool {
+	if slices.Contains(snap.Registered, endpoint) {
+		return true
+	}
+	acc, _ := json.Marshal(accountID)
+	ep, _ := json.Marshal(endpoint)
+	var n int
+	err := c.svc.store.Reader().QueryRowContext(ctx, `SELECT COUNT(1) FROM audit_logs u
+		WHERE u.action='racer.winner_unlocated' AND u.resource=?
+		  AND u.metadata_json LIKE ? AND u.metadata_json LIKE ?
+		  AND EXISTS (SELECT 1 FROM audit_logs r WHERE r.id = 'wack-' || u.id)`,
+		c.id, `%"account_id":`+string(acc)+`%`, `%"endpoint":`+string(ep)+`%`).Scan(&n)
+	return err == nil && n > 0
+}
+
+func (c *continuousRun) clearManual(accountID, endpoint string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.record(accountID)
+	if r.ManualEndpoint != endpoint {
+		return
+	}
+	r.ManualEndpoint = ""
+	if err := c.saveLocked(c.ctx); err != nil {
+		// 保存失败时下一次复核会再次判定，不影响安全性。
+		log.Printf("[抢卡] 任务 %s 解除人工核对标记暂未保存", c.id)
+	}
+}
+
 func matchesBaseline(s ReviewSnapshot, base *ReviewSnapshot) bool {
 	if s.Uncertain || len(s.Owned) != 0 || s.Rate < 0 || math.IsInf(s.Rate, 0) || math.IsNaN(s.Rate) {
 		return false
@@ -646,6 +695,35 @@ func (c *continuousRun) finishReviews(parent context.Context, delayedWeb map[str
 	}
 	wg.Wait()
 	return items
+}
+
+// recheckDelayed 在胜卡入池后，对首胜时被中断补查的账号按原线索再读一次。
+// 冷却中的账号不读，避免再次触发限流；未找到实例的账号交由调用方告警。
+func (c *continuousRun) recheckDelayed(delayed map[string]bool) (found []reviewOutcome, left []string) {
+	ids := slices.Sorted(maps.Keys(delayed))
+	for _, id := range ids {
+		c.mu.Lock()
+		r := c.records[id]
+		cooling := r != nil && r.Until.After(c.svc.nowUTC())
+		hasClaims := r != nil && len(r.Claims) > 0
+		c.mu.Unlock()
+		if !hasClaims {
+			continue
+		}
+		if cooling || c.provider == nil {
+			left = append(left, id)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(c.svc.shutdownContext(), 25*time.Second)
+		snap, err := c.query(ctx, c.request(id))
+		cancel()
+		if err == nil && len(snap.Owned) > 0 {
+			found = append(found, reviewOutcome{id: id, cards: snap.Owned, bound: snap.BoundClaims, uncertain: snap.Uncertain})
+			continue
+		}
+		left = append(left, id)
+	}
+	return found, left
 }
 
 func hardwareBackoff(n int) time.Duration {

@@ -2,6 +2,7 @@ package racer
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sync"
@@ -12,9 +13,37 @@ import (
 // WebRound 仅在一轮内共享实际返回的端点，不把申请前预留的运行时编号认作已分配。
 // 同一端点即使已交给清理协程，也可能短暂出现在同轮其他出口查到的清单里。
 type WebRound struct {
-	mu        sync.RWMutex
-	endpoints map[[2]string]bool
-	recheck   map[string]bool
+	mu         sync.RWMutex
+	endpoints  map[[2]string]bool
+	recheck    map[string]bool
+	incomplete map[string]bool
+}
+
+// ErrAccountRechecking 同账号本轮已有创建回执不完整、尚未核实。后续出口不得再发出创建请求。
+// 包装 ErrAllocationSuspended，回执层据此确认这次没有发出申请。
+var ErrAccountRechecking = fmt.Errorf("%w：同账号有创建回执不完整，暂停本轮后续申请", colab.ErrAllocationSuspended)
+
+// Incomplete 记录本轮出现了不完整的创建回执，并立即挡住同账号后续出口的新申请。
+func (w *WebRound) Incomplete(account string) {
+	if w == nil {
+		return
+	}
+	w.Recheck(account)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.incomplete == nil {
+		w.incomplete = map[string]bool{}
+	}
+	w.incomplete[account] = true
+}
+
+func (w *WebRound) Blocked(account string) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.incomplete[account]
 }
 
 func (w *WebRound) Assigned(account, ep string) {

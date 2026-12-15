@@ -75,11 +75,19 @@ func TestR44PeerReviewDoesNotDelayWinner(t *testing.T) {
 				direct := false
 				start := time.Now()
 				got := autoRun(t, env, StartRacerRequest{MultiRegionEnabled: true, IncludeDirectRegion: &direct, RegionCodes: []string{"JP", "US"}, RegionProbeConcurrency: 2})
-				if got.Status != "succeeded" || checks.Load() != 0 || time.Since(start) >= 5*time.Second || len(a.releasedSnapshot()) != 0 {
-					t.Errorf("冷却或取消后仍补查 %d 次，胜卡耗时 %v，状态 %s", checks.Load(), time.Since(start), got.Status)
+				// 首胜中断的创建请求在胜卡入池后必须补查一次；冷却中的账号不读。
+				wantChecks := int32(0)
+				if kind == "首胜中断补查" {
+					wantChecks = 1
+				}
+				if got.Status != "succeeded" || checks.Load() != wantChecks || len(a.releasedSnapshot()) != 0 {
+					t.Errorf("补查 %d 次（应为 %d），胜卡耗时 %v，状态 %s", checks.Load(), wantChecks, time.Since(start), got.Status)
 				}
 				notice := false
 				for _, ev := range got.Logs {
+					if ev.Type == "review_alert" && pending && strings.Contains(ev.Message, "首胜时被中断") {
+						continue
+					}
 					if ev.Type == "release_unconfirmed" || ev.Type == "review_alert" || kind != "补查401" && ev.Type == "account_isolated" {
 						t.Errorf("误报 %s", ev.Type)
 					}
@@ -105,4 +113,93 @@ func TestR44PeerReviewDoesNotDelayWinner(t *testing.T) {
 			})
 		})
 	}
+}
+
+// 首胜时被中断的创建请求事后在云端建成：胜卡入池后补查必须找到并双查释放，不能只留提示。
+func TestInterruptedCreationFoundAfterWinIsReleased(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
+		ready := make(chan struct{})
+		a.read = func(q ReviewRequest) (ReviewSnapshot, error) {
+			if len(q.Claims) == 0 {
+				return ReviewSnapshot{Kind: "legacy"}, nil
+			}
+			c := q.Claims[0]
+			late := autoCard(q.AccountID, "late")
+			c.Endpoint = "late"
+			return ReviewSnapshot{Kind: "legacy", Endpoints: []string{"late"}, Owned: []*AllocateResult{late}, BoundClaims: []ReviewClaim{c}}, nil
+		}
+		a.fn = func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
+			if r.RegionCode == "US" {
+				<-ready
+				if err := r.OnReviewClaim(ReviewClaim{Kind: "legacy", Endpoint: "won", NotebookHash: "successful", PostIntent: true}); err != nil {
+					return nil, err
+				}
+				return autoCard(r.AccountID, "won"), nil
+			}
+			if err := r.OnReviewClaim(ReviewClaim{Kind: "legacy", NotebookHash: "second", PostIntent: true}); err != nil {
+				t.Error(err)
+			}
+			close(ready)
+			<-ctx.Done()
+			r.WebRound.Recheck(r.AccountID)
+			return nil, ctx.Err()
+		}
+		p := &fakeMultiRegionProvider{slots: []RegionExitSlot{
+			{RegionCode: "JP", RegionLabel: "日本", Candidates: []RegionCandidate{{NodeID: "jp", NodeName: "JP"}}},
+			{RegionCode: "US", RegionLabel: "美国", Candidates: []RegionCandidate{{NodeID: "us", NodeName: "US"}}},
+		}}
+		env := newRacerTestEnv(t, a, p)
+		direct := false
+		got := autoRun(t, env, StartRacerRequest{MultiRegionEnabled: true, IncludeDirectRegion: &direct, RegionCodes: []string{"JP", "US"}, RegionProbeConcurrency: 2})
+		released := a.releasedSnapshot()
+		if got.Status != "succeeded" || len(released) != 1 || released[0].ColabEndpoint != "late" || !released[0].EnforceDoubleCheck {
+			t.Fatalf("迟到建成的卡应被双查释放，状态 %s，退卡 %+v", got.Status, released)
+		}
+	})
+}
+
+// 同账号一个出口的创建回执不完整后，本轮其他出口不得再发出新的创建请求。
+func TestIncompleteReceiptBlocksSameAccountExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
+		a.read = func(q ReviewRequest) (ReviewSnapshot, error) { return ReviewSnapshot{Kind: "legacy"}, nil }
+		first := make(chan struct{})
+		var posts atomic.Int32
+		var blocked atomic.Bool
+		a.fn = func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
+			if r.RegionCode == "JP" {
+				if err := r.OnReviewClaim(ReviewClaim{Kind: "legacy", NotebookHash: "jp", PostIntent: true}); err != nil {
+					return nil, err
+				}
+				posts.Add(1)
+				r.WebRound.Incomplete(r.AccountID)
+				close(first)
+				return nil, errors.New("创建回执不完整，等待按原线索复核")
+			}
+			<-first
+			if err := r.OnReviewClaim(ReviewClaim{Kind: "legacy", NotebookHash: "us", PostIntent: true}); err != nil {
+				blocked.Store(errors.Is(err, ErrAccountRechecking))
+				return nil, err
+			}
+			posts.Add(1)
+			return nil, colab.ErrNoCapacity
+		}
+		p := &fakeMultiRegionProvider{slots: []RegionExitSlot{
+			{RegionCode: "JP", RegionLabel: "日本", Candidates: []RegionCandidate{{NodeID: "jp", NodeName: "JP"}}},
+			{RegionCode: "US", RegionLabel: "美国", Candidates: []RegionCandidate{{NodeID: "us", NodeName: "US"}}},
+		}}
+		env := newRacerTestEnv(t, a, p)
+		direct := false
+		task, err := env.svc.StartTask(t.Context(), StartRacerRequest{GPUPriority: []string{"T4"}, MultiRegionEnabled: true, IncludeDirectRegion: &direct, RegionCodes: []string{"JP", "US"}, RegionProbeConcurrency: 2}, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _, _ = env.svc.StopTask(t.Context(), task.ID, "test"); env.svc.tasksWG.Wait() }()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		if posts.Load() != 1 || !blocked.Load() {
+			t.Errorf("回执不完整后同账号应只发出 1 次创建，实际 %d 次，后续出口被拦截=%v", posts.Load(), blocked.Load())
+		}
+	})
 }

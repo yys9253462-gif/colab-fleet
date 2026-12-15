@@ -3,6 +3,7 @@ package racer
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -99,6 +100,7 @@ func TestR44A100AfterLongShutdown(t *testing.T) {
 	})
 }
 
+// 保险箱配置错误不会自愈。退卡后必须暂停派发，不能反复抢到、退掉；配置恢复后自动继续。
 func TestR44DeterministicConfigurationFailureReturnsWinner(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
@@ -106,28 +108,47 @@ func TestR44DeterministicConfigurationFailureReturnsWinner(t *testing.T) {
 		e.svc.encryptTokenFn = func(string) (string, error) { return "", errors.New("测试保险箱配置缺失") }
 		var starts atomic.Int32
 		a.fn = func(ctx context.Context, r AllocateRequest) (*AllocateResult, error) {
-			if starts.Add(1) == 1 {
-				v := autoCard(r.AccountID, "cannot-save")
-				v.ProxyToken = "placeholder"
-				return v, nil
-			}
-			if len(a.releasedSnapshot()) != 1 {
+			n := starts.Add(1)
+			if len(a.releasedSnapshot()) != int(n-1) {
 				t.Error("重复申请早于确认退卡")
 			}
-			return autoCard(r.AccountID, "second"), nil
+			v := autoCard(r.AccountID, fmt.Sprintf("card-%d", n))
+			v.ProxyToken = "placeholder"
+			return v, nil
 		}
 		row, err := e.svc.StartTask(t.Context(), StartRacerRequest{GPUPriority: []string{"T4"}}, "test")
 		if err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(40 * time.Second)
+		defer func() { _, _ = e.svc.StopTask(t.Context(), row.ID, "test"); e.svc.tasksWG.Wait() }()
+		time.Sleep(30 * time.Minute)
 		synctest.Wait()
-		got, err := e.svc.GetTask(t.Context(), row.ID)
 		released := a.releasedSnapshot()
-		if err != nil || got.Status != "succeeded" || len(released) != 1 || !released[0].EnforceDoubleCheck || released[0].ColabEndpoint != "cannot-save" || starts.Load() != 2 {
-			t.Errorf("确定性配置错误未及时双查退卡，状态 %s，申请 %d，退卡 %d，错误 %v", got.Status, starts.Load(), len(released), err)
+		if starts.Load() != 1 || len(released) != 1 || !released[0].EnforceDoubleCheck || released[0].ColabEndpoint != "card-1" {
+			t.Fatalf("保险箱故障期间应只申请 1 次并双查退卡，实际申请 %d 次、退卡 %d 次", starts.Load(), len(released))
 		}
-		_, _ = e.svc.StopTask(t.Context(), row.ID, "test")
+		got, err := e.svc.GetTask(t.Context(), row.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiting := false
+		for _, l := range got.Logs {
+			if l.Type == "racer_wait_alert" && strings.Contains(l.Message, "保险箱") {
+				waiting = true
+			}
+		}
+		if !waiting || got.Status != "running" {
+			t.Errorf("应以运行中等待人工处理并告警，状态 %s，告警 %v", got.Status, waiting)
+		}
+		e.svc.mu.Lock()
+		e.svc.encryptTokenFn = func(p string) (string, error) { return "enc:" + p, nil }
+		e.svc.mu.Unlock()
+		time.Sleep(6 * time.Minute)
+		synctest.Wait()
+		got, err = e.svc.GetTask(t.Context(), row.ID)
+		if err != nil || got.Status != "succeeded" || starts.Load() != 2 {
+			t.Errorf("配置恢复后应自动继续并成功，状态 %s，申请 %d，错误 %v", got.Status, starts.Load(), err)
+		}
 	})
 }
 

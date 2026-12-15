@@ -68,7 +68,8 @@ func TestR44PostReleaseInventoryGrace(t *testing.T) {
 						case "review_alert":
 							alerts++
 						case "account_isolated":
-							isolations += max(1, line.RepeatCount)
+							// 仍在隔离中的同因重复由日志合并成一行，按隔离段计数。
+							isolations++
 						}
 					}
 					if alerts != want || isolations != want || retired.Load() != 1 {
@@ -92,6 +93,7 @@ func TestR44PostReleaseInventoryGrace(t *testing.T) {
 	}
 }
 
+// 隔离是状态事件，不能按小时丢弃。每次「恢复→再隔离」都必须留下记录，聚合后最新状态才是真实的隔离。
 func TestR44AccountIsolatedHourly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
@@ -102,26 +104,35 @@ func TestR44AccountIsolatedHourly(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _, _ = e.svc.StopTask(t.Context(), task.ID, "test"); e.svc.tasksWG.Wait() }()
-		for want := 1; want <= 2; want++ {
-			if want == 1 {
-				time.Sleep(59 * time.Minute)
-			} else {
-				time.Sleep(5 * time.Minute)
+		time.Sleep(59 * time.Minute)
+		synctest.Wait()
+		got, err := e.svc.GetTask(t.Context(), task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last, isolations, resumes := "", 0, 0
+		for _, line := range got.Logs {
+			switch line.Type {
+			case "account_isolated":
+				last, isolations = line.Type, isolations+1
+			case "account_resumed":
+				last, resumes = line.Type, resumes+1
 			}
-			synctest.Wait()
-			got, err := e.svc.GetTask(t.Context(), task.ID)
-			if err != nil {
-				t.Fatal(err)
+		}
+		if last != "account_isolated" {
+			t.Fatalf("账号此刻处于暂停，最新状态事件却是 %q（隔离事件被限频丢弃）", last)
+		}
+		if isolations != resumes+1 {
+			t.Errorf("每次恢复后再次隔离都应记录：隔离 %d 次，恢复 %d 次", isolations, resumes)
+		}
+		alerts := 0
+		for _, line := range got.Logs {
+			if line.Type == "racer_wait_alert" {
+				alerts++
 			}
-			total := 0
-			for _, line := range got.Logs {
-				if line.Type == "account_isolated" {
-					total += max(1, line.RepeatCount)
-				}
-			}
-			if total != want {
-				t.Errorf("同账号同原因隔离事件 %d 次，期望 %d 次", total, want)
-			}
+		}
+		if alerts != 1 {
+			t.Errorf("外部提醒仍应每小时一次，实际 %d 次", alerts)
 		}
 	})
 }

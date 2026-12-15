@@ -107,7 +107,8 @@ func (c *allocationClaim) resolveWeb(ctx context.Context, cli *colab.Client, tok
 	if req.WebRound == nil {
 		return colab.ErrRuntimeCleanupUnconfirmed
 	}
-	req.WebRound.Recheck(req.AccountID)
+	// 立即挡住同账号本轮后续出口，避免在核实之前再发出一次创建。
+	req.WebRound.Incomplete(req.AccountID)
 	return errors.New("创建回执不完整，等待按原线索复核")
 }
 
