@@ -996,6 +996,8 @@ func (e *pendingProxyFailure) Unwrap() error {
 // TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers 验证 VER-P2-15：
 // 路 B 失败与路 A 首胜紧邻到达、roundCancel() 生效后，主循环处理路 B 错误时严禁触发虚假热切与误计 cancelledPeers。
 func TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers(t *testing.T) {
+	// 每轮都申请新实例，模拟器不能把已核销端点当作下一次的新回执。
+	var newRuntime atomic.Int32
 	var backupCalls atomic.Int32
 	var jpErrDone chan struct{}
 	alloc := &scriptedAllocator{fn: func(ctx context.Context, req AllocateRequest) (*AllocateResult, error) {
@@ -1016,7 +1018,7 @@ func TestV29FirstWinRoundCancelStopsSpuriousFailoverAndAccurateCancelledPeers(t 
 			}
 			return &AllocateResult{
 				AccountID: req.AccountID, GPUType: "L4-24GB", VRAMTotalGB: 24, VerifiedVRAMGB: 24,
-				CUPerHour: 4.82, ColabEndpoint: "ep-us-fast-win", Mode: "live",
+				CUPerHour: 4.82, ColabEndpoint: fmt.Sprintf("ep-us-fast-win-%d", newRuntime.Add(1)), Mode: "live",
 			}, nil
 		default:
 			return nil, colab.ErrNoCapacity

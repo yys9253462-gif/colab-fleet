@@ -20,9 +20,10 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 	}
 	type listNodesOutput struct {
 		Body struct {
-			Items []NodeOut `json:"items" doc:"显卡池节点列表"`
-			Total int       `json:"total" doc:"符合条件的节点数量"`
-			Stats PoolStats `json:"stats" doc:"全局显卡池规模与燃烧率汇总"`
+			UnlocatedWinners []UnlocatedWinner `json:"unlocated_winners,omitempty" doc:"未完成登记的胜卡端点，不计为在用节点"`
+			Items            []NodeOut         `json:"items" doc:"显卡池节点列表"`
+			Total            int               `json:"total" doc:"符合条件的节点数量"`
+			Stats            PoolStats         `json:"stats" doc:"全局显卡池规模与燃烧率汇总"`
 		}
 	}
 	huma.Register(api, huma.Operation{
@@ -43,6 +44,12 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		out.Body.Items = items
 		out.Body.Total = len(items)
 		out.Body.Stats = stats
+		if input.SourceType == "" && input.Status == "" {
+			out.Body.UnlocatedWinners, err = svc.unlocatedWinners(ctx, items)
+			if err != nil {
+				return nil, huma.Error500InternalServerError("读取待核对胜卡失败")
+			}
+		}
 		return out, nil
 	})
 

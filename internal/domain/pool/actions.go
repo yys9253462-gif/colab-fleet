@@ -463,7 +463,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, alias, sync_applied_revision FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid') ORDER BY created_at ASC`,
+		`SELECT id, alias, email, sync_applied_revision FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid') ORDER BY created_at ASC`,
 	)
 	if err != nil {
 		return res, fmt.Errorf("查询活跃计算账号失败: %w", err)
@@ -471,12 +471,13 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 	type accPair struct {
 		id       string
 		alias    string
+		email    string
 		revision int64
 	}
 	var accs []accPair
 	for rows.Next() {
 		var a accPair
-		if scanErr := rows.Scan(&a.id, &a.alias, &a.revision); scanErr != nil {
+		if scanErr := rows.Scan(&a.id, &a.alias, &a.email, &a.revision); scanErr != nil {
 			_ = rows.Close()
 			return res, scanErr
 		}
@@ -688,6 +689,9 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 					return tx.Commit()
 				}
 				if activeMode == string(core.ModeLive) {
+					if err := BindNodeOwner(ctx, tx, acc.id, ep, acc.email); err != nil {
+						return err
+					}
 					if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
 						return err
 					}

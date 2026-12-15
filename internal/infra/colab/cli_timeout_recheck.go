@@ -45,25 +45,31 @@ func (r *cliRecheckReader) readUsage(ctx context.Context) (*CCUInfo, error) {
 }
 
 func (r *cliRecheckReader) billingBaseline(ctx context.Context, rows []CLIListedSession) *cliBillingBaseline {
-	return r.readBaseline(ctx, rows, false)
+	b, _ := r.readBaseline(ctx, rows, false)
+	return b
 }
 
-func (r *cliRecheckReader) readBaseline(ctx context.Context, rows []CLIListedSession, knownAnonymous bool) *cliBillingBaseline {
+func (r *cliRecheckReader) readBaseline(ctx context.Context, rows []CLIListedSession, knownAnonymous bool) (*cliBillingBaseline, error) {
 	info, err := r.readUsage(ctx)
 	if err != nil {
-		return nil
+		return nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead)
 	}
 	if _, err := LegacyInventoryEndpoints(info, CLIAssignments(rows)); err != nil {
-		return nil
+		if conflict := UnlocatedBilling(info, len(rows)); conflict != nil {
+			return nil, errors.Join(ErrRuntimeCleanupUnconfirmed, conflict)
+		}
+		// 锁内清单先出现用户会话而用量计数还没追上。本次尚未创建，重读两份
+		// 快照，不要拿旧基线把用户会话永久当作本任务无法归属的卡。
+		return nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead)
 	}
 	b := &cliBillingBaseline{known: make(map[string]string, len(rows)), rate: info.ConsumptionRateHourly}
 	for _, s := range rows {
 		if s.Name == "" && !knownAnonymous {
-			return nil
+			return nil, errCLIUsageConflict
 		}
 		b.known[s.Endpoint] = s.Name
 	}
-	return b
+	return b, nil
 }
 
 // 超时不能等同于拒绝。第 0、20、40、60 秒核对同一账号的清单及用量。
@@ -145,7 +151,8 @@ func (r *AllocationReceipt) baselineMatches(b *cliBillingBaseline, local map[str
 		}
 	}
 	for name, row := range local {
-		if server, ok := b.known[row.Endpoint]; !ok || server != name {
+		// 本地别名可能尚未清除。仅对仍在云端清单中的端点校验会话归属。
+		if server, ok := b.known[row.Endpoint]; ok && server != name {
 			return false
 		}
 	}

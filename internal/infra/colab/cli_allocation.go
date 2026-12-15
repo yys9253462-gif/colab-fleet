@@ -99,7 +99,10 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		var baseline *cliBillingBaseline
 		if p.initialIdentity.Load() != nil {
 			reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
-			baseline = reader.readBaseline(ctx, before, receipt.canReview())
+			baseline, err = reader.readBaseline(ctx, before, receipt.canReview())
+			if err != nil && receipt.canReview() {
+				return nil, err
+			}
 		}
 		if err := receipt.checkDispatchBaseline(baseline, local); err != nil {
 			return nil, err

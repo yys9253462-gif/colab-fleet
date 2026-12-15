@@ -45,6 +45,8 @@ func (c *busyReadConn) QueryContext(ctx context.Context, query string, args []dr
 }
 func TestUnlimitedFaultSequenceAcrossRestart(t *testing.T) {
 	t.Run("手动停止后立即重启", TestR42StoppedWinnerSurvivesImmediateRestart)
+	t.Run("手动停止后重启，停机期间同账号新开会话", func(t *testing.T) { runStoppedRecovery(t, "新开会话") })
+	t.Run("手动停止后账号被删除", func(t *testing.T) { runStoppedRecovery(t, "账号删除") })
 	t.Run("胜卡入池时挂起", TestR41WinnerSurvivesSuspendOrStop)
 	t.Run("持卡重启", stressRestartWithPoolCard)
 	t.Run("旧线索后用户新开同型卡", stressManualAfterStable)

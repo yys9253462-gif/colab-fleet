@@ -35,7 +35,8 @@ type ReviewClaim struct {
 }
 
 type ReviewSnapshot struct {
-	Registered []string `json:"-"` // 当前账号显卡池已登记的端点，仅用于同步基线、避免重复认领。
+	BillingConflict error    `json:"-"` // 仅区分本轮清单少列和空清单仍在计费，不保存上游错误。
+	Registered      []string `json:"-"` // 当前账号显卡池已登记的端点，仅用于同步基线、避免重复认领。
 
 	BoundClaims []ReviewClaim `json:"-"` // 与 Owned 一一对应，持久化后才能入池或退卡。
 	Owner       string        // 登记身份的不可逆摘要，重绑其他账号时不能继承所有权。

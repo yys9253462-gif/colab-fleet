@@ -126,19 +126,48 @@ func (c *continuousRun) coolUnknown(card *AllocateResult, target *DispatchTarget
 	return result
 }
 
+// 以账号和端点为单位保留等待历史。一次清单漏列或面板重启不能重置计时。
+type measurementWait struct {
+	FirstSeen time.Time
+	Deferrals int
+}
+
 // 超时前未轮到的端点排在下轮前面。保留原等待次序，新延迟的放队尾。
-func (c *continuousRun) queueMeasurements(id string, cards []*AllocateResult) {
-	pending := make(map[string]bool)
-	for _, card := range cards {
-		if card != nil && card.AccountID == id && card.MeasurementDeferred && card.ColabEndpoint != "" {
-			pending[card.ColabEndpoint] = true
-		}
-	}
+func (c *continuousRun) queueMeasurements(id string, cards []*AllocateResult) map[string]bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(id)
-	if len(pending) == 0 && len(r.Deferred) == 0 {
-		return
+	now := c.svc.nowUTC()
+	pending := make(map[string]bool)
+	expired := make(map[string]bool)
+	changed := false
+	for _, card := range cards {
+		if card == nil || card.AccountID != id || card.ColabEndpoint == "" || (!card.MeasurementDeferred && card.GPUType != "A100") {
+			continue
+		}
+		ep := card.ColabEndpoint
+		if pending[ep] || expired[ep] {
+			continue
+		}
+		wait := r.A100Wait[ep]
+		if wait.FirstSeen.IsZero() {
+			wait.FirstSeen = now
+		}
+		if card.MeasurementDeferred && wait.Deferrals < 5 {
+			wait.Deferrals++
+		}
+		if now.Sub(wait.FirstSeen) >= 10*time.Minute || wait.Deferrals >= 5 {
+			expired[ep] = true
+		} else if card.MeasurementDeferred {
+			pending[ep] = true
+		}
+		if r.A100Wait == nil {
+			r.A100Wait = make(map[string]measurementWait)
+		}
+		if r.A100Wait[ep] != wait {
+			r.A100Wait[ep] = wait
+			changed = true
+		}
 	}
 	next := make([]string, 0, len(pending))
 	for _, ep := range r.Deferred {
@@ -155,8 +184,10 @@ func (c *continuousRun) queueMeasurements(id string, cards []*AllocateResult) {
 	}
 	if !slices.Equal(next, r.Deferred) {
 		r.Deferred = next
-		if c.saveLocked(c.ctx) != nil {
-			r.Isolated = true
-		}
+		changed = true
 	}
+	if changed && c.saveLocked(c.ctx) != nil {
+		r.Isolated = true
+	}
+	return expired
 }

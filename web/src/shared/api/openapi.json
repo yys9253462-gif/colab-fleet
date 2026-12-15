@@ -1,6 +1,29 @@
 {
   "components": {
     "schemas": {
+      "AbandonOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "任务编号",
+            "type": "string"
+          },
+          "message": {
+            "description": "处理结果",
+            "type": "string"
+          },
+          "ok": {
+            "description": "是否已结束补登记",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "id",
+          "message"
+        ],
+        "type": "object"
+      },
       "AccountBatchesSummary": {
         "additionalProperties": false,
         "properties": {
@@ -4240,6 +4263,16 @@
             "description": "符合条件的节点数量",
             "format": "int64",
             "type": "integer"
+          },
+          "unlocated_winners": {
+            "description": "未完成登记的胜卡端点，不计为在用节点",
+            "items": {
+              "$ref": "#/components/schemas/UnlocatedWinner"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -6240,6 +6273,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "pending_winner": {
+            "description": "存在待登记胜卡，手动停止后可放弃补登记",
+            "type": "boolean"
+          },
           "region_codes": {
             "description": "参与多区域竞速的国家代码列表",
             "items": {
@@ -6295,6 +6332,7 @@
           }
         },
         "required": [
+          "pending_winner",
           "truncated",
           "id",
           "name",
@@ -8753,6 +8791,24 @@
           "name",
           "description",
           "inputSchema"
+        ],
+        "type": "object"
+      },
+      "UnlocatedWinner": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "description": "登记时间",
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "需到官方会话核对的实例端点",
+            "type": "string"
+          }
+        },
+        "required": [
+          "endpoint",
+          "created_at"
         ],
         "type": "object"
       },
@@ -15048,6 +15104,59 @@
           }
         },
         "summary": "删除单条已结束的抢卡历史任务",
+        "tags": [
+          "并发抢卡"
+        ]
+      }
+    },
+    "/api/racer/tasks/{id}/abandon-winner": {
+      "post": {
+        "operationId": "post-racer-abandon-winner",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "抢卡任务编号",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "抢卡任务编号",
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AbandonOutputBody"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "放弃已停止任务的胜卡补登记，不执行云端停机",
         "tags": [
           "并发抢卡"
         ]

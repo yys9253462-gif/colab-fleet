@@ -237,9 +237,13 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 		g.priorNames[s.Name], g.priorEndpoints[s.Endpoint] = true, true
 	}
 	// 一个账号整批只读一次用量。基线不可用时仍可接收明确回执，但绝不凭空清单继续。
-	if p.initialIdentity.Load() != nil && len(g.priorEndpoints) == len(rows) {
+	// 旧本地别名仍保护未决申请的归属，但不参与官方用量和可见端点的比较。
+	if p.initialIdentity.Load() != nil && (receipt.canReview() || len(g.priorEndpoints) == len(rows)) {
 		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
-		g.before = reader.readBaseline(ctx, rows, receipt.canReview())
+		g.before, err = reader.readBaseline(ctx, rows, receipt.canReview())
+		if err != nil && receipt.canReview() {
+			return err
+		}
 	}
 	return receipt.checkDispatchBaseline(g.before, local)
 }

@@ -37,7 +37,7 @@ type TaskLog = Partial<components["schemas"]["RacerLogEntry"]>;
 type ProgressTask = Pick<components["schemas"]["RacerTaskOut"],
   "id" | "status" | "finished_at" | "logs" | "max_attempts" | "zero_cu_t4">;
 
-const waitLabels = ["等待核对", "等待可用账号", "等待可用代理", "等待数据库恢复", "等待重试入池"];
+const waitLabels = ["等待人工处理未定位实例", "等待核对", "等待可用账号", "等待可用代理", "等待数据库恢复", "等待重试入池"];
 
 // 只留每个任务最后的轮次状态、每个账号最后的隔离状态和续跑标记。
 // 不同实例或重启后序号会重置，不能拿上一次启动的序号覆盖新事件。

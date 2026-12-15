@@ -1485,6 +1485,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/racer/tasks/{id}/abandon-winner": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 放弃已停止任务的胜卡补登记，不执行云端停机 */
+        post: operations["post-racer-abandon-winner"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/racer/tasks/{id}/logs": {
         parameters: {
             query?: never;
@@ -2288,6 +2305,14 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AbandonOutputBody: {
+            /** @description 任务编号 */
+            id: string;
+            /** @description 处理结果 */
+            message: string;
+            /** @description 是否已结束补登记 */
+            ok: boolean;
+        };
         AccountBatchesSummary: {
             /** @description 账号标识 */
             account_id: string;
@@ -4125,6 +4150,8 @@ export interface components {
              * @description 符合条件的节点数量
              */
             total: number;
+            /** @description 未完成登记的胜卡端点，不计为在用节点 */
+            unlocated_winners?: components["schemas"]["UnlocatedWinner"][] | null;
         };
         ListPresetsOutputBody: {
             /** @description 已保存抢卡策略预设列表 */
@@ -5042,6 +5069,8 @@ export interface components {
              * @description 任务实际最高并行申请路数
              */
             peak_concurrency?: number;
+            /** @description 存在待登记胜卡，手动停止后可放弃补登记 */
+            pending_winner: boolean;
             /** @description 参与多区域竞速的国家代码列表 */
             region_codes: string[] | null;
             /**
@@ -6072,6 +6101,12 @@ export interface components {
                 [key: string]: unknown;
             };
             name: string;
+        };
+        UnlocatedWinner: {
+            /** @description 登记时间 */
+            created_at: string;
+            /** @description 需到官方会话核对的实例端点 */
+            endpoint: string;
         };
         UpdateNodeInput: {
             /** @description 是否启用该代理节点 */
@@ -10007,6 +10042,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DeleteTaskOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
+    "post-racer-abandon-winner": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 抢卡任务编号 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AbandonOutputBody"];
                 };
             };
             /** @description Error */

@@ -36,6 +36,7 @@ function maskTaskText(raw: string | null | undefined): string {
 const emit = defineEmits<{
   (e: "select", taskId: string): void;
   (e: "stop", taskId: string): void;
+  (e: "abandon", taskId: string): void;
   (e: "retry", task: RacerTaskOut): void;
   (e: "delete-task", task: RacerTaskOut): void;
   (e: "deploy", task: RacerTaskOut): void;
@@ -98,6 +99,9 @@ const hiddenCount = computed(() => Math.max(0, filteredTasks.value.length - visi
 
 function taskStatusMeta(task: RacerTaskOut): { label: string; tone: StatusTone; pulse: boolean; barClass: string } {
   const st = (task.status || "").toLowerCase();
+  if (isDrainingRacerTask(task) && task.pending_winner) {
+    return { label: "胜卡待登记", tone: "warning", pulse: true, barClass: "bg-amber-500" };
+  }
   if (isDrainingRacerTask(task)) {
     return { label: "收尾中", tone: "warning", pulse: true, barClass: "bg-amber-500" };
   }
@@ -238,7 +242,11 @@ function taskRounds(task: RacerTaskOut): number {
         </div>
 
         <div class="task-actions">
-          <span v-if="isDrainingRacerTask(task)" class="text-xs text-nexus-muted">核对在途申请与退卡回执</span>
+          <template v-if="isDrainingRacerTask(task) && task.pending_winner">
+            <span class="text-xs text-nexus-muted">正在核对胜卡，最多等待 30 分钟</span>
+            <button type="button" class="nexus-btn-danger" @click.stop="emit('abandon', task.id)">放弃待登记</button>
+          </template>
+          <span v-else-if="isDrainingRacerTask(task)" class="text-xs text-nexus-muted">核对在途申请与退卡回执</span>
           <button v-else-if="isActiveRacerTask(task)" type="button" class="nexus-btn-danger" :disabled="stopping"
             @click.stop="emit('stop', task.id)">
             <Square aria-hidden="true" /> 停止

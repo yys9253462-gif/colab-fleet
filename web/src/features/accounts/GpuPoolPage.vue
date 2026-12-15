@@ -546,7 +546,7 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
       </div>
     </header>
 
-    <InventoryWarning :accounts="accounts" />
+    <InventoryWarning :accounts="accounts" :winners="nodesQuery.data.value?.unlocated_winners ?? []" />
 
     <PoolOverview v-if="stats || nodesQuery.isLoading.value" :stats="stats" :loading="nodesQuery.isLoading.value"
       :missing-readings="nodes.filter(missingCloudReadings).length"

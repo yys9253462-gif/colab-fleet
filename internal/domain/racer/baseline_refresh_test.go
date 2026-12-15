@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
@@ -89,7 +90,7 @@ func TestR42StalePoolCannotBlockOrBypassCLI(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
 				a.read = func(q ReviewRequest) (ReviewSnapshot, error) {
-					snap := ReviewSnapshot{Owner: "identity", Kind: "cli", Registered: []string{"gone"}}
+					snap := ReviewSnapshot{Owner: core.HashToken("r1@example.test"), Kind: "cli", Registered: []string{"gone"}}
 					switch name {
 					case "云端仍在":
 						snap.Endpoints = []string{"gone"}
@@ -106,7 +107,7 @@ func TestR42StalePoolCannotBlockOrBypassCLI(t *testing.T) {
 				if _, err := e.store.SQL.Exec(insertOccupiedGPU, "live"); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET colab_endpoint='gone',created_at=?,last_heartbeat_at=? WHERE id='held-gpu'", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)); err != nil {
+				if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET colab_endpoint='gone',account_owner_hash=?,created_at=?,last_heartbeat_at=? WHERE id='held-gpu'", core.HashToken("r1@example.test"), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)); err != nil {
 					t.Fatal(err)
 				}
 				var calls atomic.Int32
@@ -139,6 +140,9 @@ func TestR42StalePoolCannotBlockOrBypassCLI(t *testing.T) {
 func TestR42StopExplainsWinnerRetention(t *testing.T) {
 	for _, id := range []string{"window", ""} {
 		e, _ := reviewFixture(t, nil)
+		if _, err := e.store.SQL.Exec(`UPDATE racer_tasks SET owner_heartbeat_at='2026-01-01',max_attempts=0,auto_keep_alive=1,review_json='{"Owned":{"AccountID":"acc-r1","Claim":{"Endpoint":"winner"}}}' WHERE id='window'`); err != nil {
+			t.Fatal(err)
+		}
 		res, err := e.svc.StopTask(t.Context(), id, "test")
 		if err != nil || res.StoppedCount != 1 || !strings.Contains(res.Message, "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放") {
 			t.Errorf("缺少胜卡去向提示 %q %v", res.Message, err)
@@ -181,7 +185,7 @@ func TestR42SixHoursOfChangingInventory(t *testing.T) {
 		var cloud ReviewSnapshot
 		a.read = func(q ReviewRequest) (ReviewSnapshot, error) {
 			reads.Add(1)
-			snap := ReviewSnapshot{Owner: "identity", Kind: "cli"}
+			snap := ReviewSnapshot{Owner: core.HashToken("r1@example.test"), Kind: "cli"}
 			hour := int(time.Since(started) / time.Hour)
 			if hour == 1 || hour == 2 {
 				snap.Endpoints = []string{"user"}
@@ -226,7 +230,7 @@ func TestR42SixHoursOfChangingInventory(t *testing.T) {
 				if _, err := e.store.SQL.Exec(insertOccupiedGPU, "live"); err != nil {
 					t.Error(err)
 				}
-				if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET colab_endpoint='stale',created_at=?,last_heartbeat_at=? WHERE id='held-gpu'", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)); err != nil {
+				if _, err := e.store.SQL.Exec("UPDATE pool_nodes SET colab_endpoint='stale',account_owner_hash=?,created_at=?,last_heartbeat_at=? WHERE id='held-gpu'", core.HashToken("r1@example.test"), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)); err != nil {
 					t.Error(err)
 				}
 			}

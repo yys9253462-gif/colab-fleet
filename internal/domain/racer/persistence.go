@@ -100,6 +100,11 @@ func (s *Service) persistWinnerNode(
 				return context.Canceled
 			}
 			if mode == string(core.ModeLive) {
+				if w.res.ManagedCLI {
+					if err := pool.BindNodeOwner(ctx, tx, w.account.id, w.res.ColabEndpoint, ""); err != nil {
+						return err
+					}
+				}
 				if err := pool.RecalculateAccountBurnRateInTx(ctx, tx, w.account.id, mode, nowISO); err != nil {
 					return err
 				}
@@ -114,9 +119,17 @@ func (s *Service) persistWinnerNode(
 					return err
 				}
 			}
-			var existing string
-			err := tx.QueryRowContext(ctx, `SELECT id FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode=? AND source_type='colab' AND status!='stopped' LIMIT 1`, w.account.id, w.res.ColabEndpoint, mode).Scan(&existing)
+			var existing, status string
+			find := `SELECT id,status FROM pool_nodes WHERE account_id=? AND colab_endpoint=? AND mode=? AND source_type='colab' ORDER BY CASE WHEN status='stopped' THEN 1 ELSE 0 END LIMIT 1`
+			if s.store.Dialect == db.DialectPostgres {
+				find += " FOR UPDATE"
+			}
+			err := tx.QueryRowContext(ctx, find, w.account.id, w.res.ColabEndpoint, mode).Scan(&existing, &status)
 			if err == nil {
+				// 已由用户释放的端点不能因迟到的分配回执再生成节点。
+				if status == "stopped" {
+					return errWinnerStopped
+				}
 				// 同步可能已按 A100 的目录默认规格登记，胜出入池必须采用本轮核对的实测档位。
 				var measuredLabel, measuredGB any
 				if strings.HasPrefix(w.res.GPUType, "A100-") && w.res.VerifiedVRAMGB > 0 {
@@ -126,7 +139,7 @@ func (s *Service) persistWinnerNode(
 				// 1. 仅当本次携带新令牌（encToken != ""）时才同步覆盖密文与过期时间（新令牌无过期时间时清空旧过期时间，防止错配）；
 				// 2. 无新令牌时保留既有密文与过期时间；
 				// 3. 绝不以空备注、空归属锁或空区域覆写既有有效元数据。
-				_, err = tx.ExecContext(ctx, `UPDATE pool_nodes
+				result, err := tx.ExecContext(ctx, `UPDATE pool_nodes
 					SET name=?,
 					    zero_cu_t4=?,
 					    cu_per_hour=COALESCE(?, cu_per_hour),
@@ -135,9 +148,6 @@ func (s *Service) persistWinnerNode(
 					    status='running',
 					    lock_holder=COALESCE(?, lock_holder),
 					    locked_at=COALESCE(?, locked_at),
-					    keep_alive_enabled=?,
-					    keep_alive_interval_seconds=?,
-					    last_keep_alive_at=?,
 					    allocated_region=COALESCE(?, allocated_region),
 					    endpoint_url=COALESCE(NULLIF(?, ''), endpoint_url),
 					    proxy_url=COALESCE(NULLIF(?, ''), proxy_url),
@@ -148,9 +158,9 @@ func (s *Service) persistWinnerNode(
 					    cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name),
 					    verified_stopped=0,
 					    updated_at=?
-					WHERE id=?`,
+					WHERE id=? AND status!='stopped'`,
 					nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB,
-					holderArg, lockedAtArg, kaFlag, kaInterval, kaInit, regionArg,
+					holderArg, lockedAtArg, regionArg,
 					w.res.EndpointURL, w.res.ProxyURL,
 					encToken, encToken, encToken, tokenExpiresAt,
 					w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
@@ -158,6 +168,11 @@ func (s *Service) persistWinnerNode(
 				)
 				if err != nil {
 					return err
+				}
+				if n, err := result.RowsAffected(); err != nil {
+					return err
+				} else if n != 1 {
+					return errWinnerStopped
 				}
 				nodeID = existing
 				return commitWinner(nodeID)
@@ -311,7 +326,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 		&winAcc, &winNode, &winGPU, &winVRAM,
 		&t.CancelledPeersCount, &t.ReleasedDuplicatesCount,
 		&t.DowngradeRejections, &t.CooldownSkips,
-		&t.autoKeepAlive, &t.keepAliveIntervalSec, &t.ZeroCUT4, &logsJSON, &t.Mode, &t.CreatedAt, &finAt,
+		&t.autoKeepAlive, &t.keepAliveIntervalSec, &t.ZeroCUT4, &logsJSON, &t.Mode, &t.CreatedAt, &finAt, &t.PendingWinner,
 	)
 	if err != nil {
 		return RacerTaskOut{}, err
@@ -435,7 +450,7 @@ func (s *Service) loadEligibleAccountsWithReader(
 			skipped.publicOnly[a.id] = true
 		}
 		if occupiedGPUs > 0 {
-			if vacancy == nil || !managedCLI || publicGrant {
+			if len(filterSet) == 0 || vacancy == nil || !managedCLI || publicGrant {
 				skipped.occupied = append(skipped.occupied, a.alias)
 				continue
 			}
@@ -476,9 +491,18 @@ func (s *Service) loadEligibleAccountsWithReader(
 	// 已读完并关闭查询游标，再取池记录及云端清单。
 	kept := eligible[:0]
 	for _, a := range eligible {
-		if a.requireVacantCLI && !vacancy.vacant(ctx, reader, a.id) {
-			skipped.occupied = append(skipped.occupied, a.alias)
-			continue
+		if a.requireVacantCLI {
+			owner, reason := vacancy.verify(ctx, reader, a.id)
+			if reason != "" {
+				skipped.occupied = append(skipped.occupied, a.alias)
+				vacancy.reasons = append(vacancy.reasons, fmt.Sprintf("账号「%s」核对未通过，%s", a.alias, reason))
+				if reason == changedOwner && vacancy.provider != nil && (vacancy.run == nil || vacancy.run.dueAlert("owner:"+a.id)) {
+					s.warnVacancyOwner(ctx, a.id)
+				}
+				continue
+			}
+			a.vacancyOwner = owner
+			a.vacancyRows = vacancy.verified[a.id]
 		}
 		kept = append(kept, a)
 	}

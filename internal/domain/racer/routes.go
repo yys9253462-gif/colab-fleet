@@ -128,6 +128,30 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		ID            string `path:"id" minLength:"1" doc:"抢卡任务编号"`
 	}
+	type abandonOutput struct {
+		Body struct {
+			OK      bool   `json:"ok" doc:"是否已结束补登记"`
+			ID      string `json:"id" doc:"任务编号"`
+			Message string `json:"message" doc:"处理结果"`
+		}
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "post-racer-abandon-winner", Method: http.MethodPost,
+		Path: "/api/racer/tasks/{id}/abandon-winner", Summary: "放弃已停止任务的胜卡补登记，不执行云端停机", Tags: []string{"并发抢卡"},
+	}, func(ctx context.Context, input *taskIDInput) (*abandonOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		if err := svc.endPendingWinner(ctx, input.ID, nil, "管理员已放弃补登记"); err != nil {
+			return nil, mapRacerError(err)
+		}
+		out := &abandonOutput{}
+		out.Body.OK = true
+		out.Body.ID = input.ID
+		out.Body.Message = "已放弃待登记，未停止云端实例。请到 Colab 管理会话核对计费。"
+		return out, nil
+	})
+
 	type deleteTaskOutput struct {
 		Body struct {
 			OK      bool   `json:"ok" doc:"是否删除成功"`

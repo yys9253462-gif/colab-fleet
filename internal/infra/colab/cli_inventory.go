@@ -36,8 +36,9 @@ func CLIAssignments(sessions []CLIListedSession) []ListedAssignment {
 }
 
 var (
-	ErrCLILoginRequired = fmt.Errorf("%w：需要完成命令行登录", ErrAuth)
-	ErrCLIProfileBusy   = errors.New("命令行环境正在使用")
+	ErrCLILoginRequired    = fmt.Errorf("%w：需要完成命令行登录", ErrAuth)
+	ErrCLIProfileBusy      = errors.New("命令行环境正在使用")
+	ErrCLIIdentityMismatch = errors.New("CLI 环境当前登录的账号与登记邮箱不同")
 )
 
 // TryWhoAmI 只供人工验证，锁忙立即返回，整个进程执行期间持有同一把锁。
@@ -153,7 +154,7 @@ func (p *CLIProfile) TryScanInventory(ctx context.Context, email string) ([]CLIL
 	return p.tryInventory(ctx, email, false)
 }
 
-// TryReviewInventory 在 CLI 剪裁旧别名前保存端点，防止仅本地可见的回执被误认为从未分配。
+// TryReviewInventory 核对活跃云端会话与本地别名是否冲突，不把消失的旧别名当作云端实例。
 func (p *CLIProfile) TryReviewInventory(ctx context.Context, email string) ([]CLIListedSession, *CCUInfo, error) {
 	return p.tryInventory(ctx, email, true)
 }
@@ -177,7 +178,7 @@ func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool
 		return nil, nil, err
 	}
 	if !strings.EqualFold(id.Email, email) {
-		return nil, nil, errors.New("CLI 环境当前登录的账号与登记邮箱不同")
+		return nil, nil, ErrCLIIdentityMismatch
 	}
 	var local map[string]CLIListedSession
 	if review {
@@ -191,13 +192,20 @@ func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool
 		return sessions, nil, err
 	}
 	for name, item := range local {
-		if found, err := cliOwner(sessions, name, item.Endpoint); err != nil || !found {
+		if _, err := cliOwner(sessions, name, item.Endpoint); err != nil {
 			return nil, nil, errCLIUsageConflict
 		}
 	}
 	usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	info, err := p.usage(usageCtx)
+	if review && err != nil && !errors.Is(err, ErrAuth) && !errors.Is(err, ErrBillingRestricted) {
+		return nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, err)
+	}
+	if review && err == nil && info != nil && info.AssignmentsCount < len(sessions) {
+		// 与锁内派发核对一致，持续滞后的用量也计入连续读取失败。
+		return nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead)
+	}
 	return sessions, info, err
 }
 

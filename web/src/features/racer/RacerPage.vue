@@ -80,6 +80,7 @@ const presetModalOpen = ref(false);
 const pendingDeletePreset = ref<PresetOut | null>(null);
 const confirmClearTasksOpen = ref(false);
 const confirmStopAllOpen = ref(false);
+const pendingAbandon = ref<string | null>(null);
 const stopWinnerNotice = "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放。已关闭自动保活的任务沿用原设置。";
 const pendingDeleteTask = ref<RacerTaskOut | null>(null);
 const selectedTaskId = ref<string | null>(null);
@@ -248,6 +249,18 @@ const stopMutation = useMutation({
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
   },
   onError: (err) => ui.notify("error", "停止抢卡失败", err instanceof Error ? err.message : "")
+});
+
+const abandonWinner = useMutation({
+  mutationFn: (id: string) =>
+    apiFetch<components["schemas"]["AbandonOutputBody"]>(`/api/racer/tasks/${encodeURIComponent(id)}/abandon-winner`, { method: "POST" }),
+  onSuccess: (res) => {
+    pendingAbandon.value = null;
+    ui.notify("info", res.message);
+    void queryClient.invalidateQueries({ queryKey: ["pool-nodes"] });
+  },
+  onError: (err) => ui.notify("error", "放弃待登记失败", err instanceof Error ? err.message : ""),
+  onSettled: () => { void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] }); }
 });
 
 const deletePresetMutation = useMutation({
@@ -465,6 +478,15 @@ const selectedTask = computed(() => tasks.value.find(task => task.id === selecte
 const activeRunningTask = computed(() =>
   selectedTaskId.value ? (isActiveRacerTask(selectedTask.value) ? selectedTask.value : undefined) : runningTasks.value[0]
 );
+
+function willKeepWinner(task?: RacerTaskOut): boolean {
+  return !!task?.pending_winner && task.max_attempts === 0 && !task.zero_cu_t4;
+}
+const stopAllDescription = computed(() => {
+  if (tasksQuery.isError.value) return "当前无法确认任务数量。确定停止当前模式下全部正在竞速的任务？";
+  const notice = runningTasks.value.some((task) => !isDrainingRacerTask(task) && willKeepWinner(task)) ? stopWinnerNotice : "";
+  return `确定停止全部 ${stoppableCount.value} 个正在竞速的任务？${notice}`;
+});
 
 const draining = computed(() => isDrainingRacerTask(activeRunningTask.value));
 const drainingCount = computed(() => runningTasks.value.filter(isDrainingRacerTask).length);
@@ -1027,7 +1049,7 @@ function deployWonTask(task: RacerTaskOut): void {
               </button>
             </div>
 
-            <p v-if="activeRunningTask?.max_attempts === 0" class="text-xs leading-relaxed text-nexus-muted" role="status">
+            <p v-if="willKeepWinner(activeRunningTask) && !draining" class="text-xs leading-relaxed text-nexus-muted" role="status">
               {{ stopWinnerNotice }}
             </p>
 
@@ -1108,6 +1130,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :privacy-targets="privacyTargets"
             @select="selectTaskForReplay"
             @stop="(id) => stopMutation.mutate(id)"
+            @abandon="(id) => (pendingAbandon = id)"
             @retry="(task) => retryTaskMutation.mutate(task)"
             @delete-task="(task) => (pendingDeleteTask = task)"
             @deploy="deployWonTask"
@@ -1138,9 +1161,18 @@ function deployWonTask(task: RacerTaskOut): void {
     />
 
     <ConfirmActionModal
+      :open="pendingAbandon !== null"
+      title="放弃这张卡的补登记？"
+      description="放弃后会结束本地补登记，不会停止云端实例。显卡可能仍在计费，请到 Colab「管理会话」核对。端点会保留在显卡池的未定位实例中。"
+      confirm-label="确认放弃"
+      :loading="abandonWinner.isPending.value"
+      @update:open="(v) => { if (!v) pendingAbandon = null; }"
+      @confirm="pendingAbandon && abandonWinner.mutate(pendingAbandon)"
+    />
+    <ConfirmActionModal
       :open="confirmStopAllOpen"
       title="停止全部抢卡任务"
-      :description="tasksQuery.isError.value ? '当前无法确认任务数量。确定停止当前模式下全部正在竞速的任务？' + stopWinnerNotice : `确定停止全部 ${stoppableCount} 个正在竞速的任务？不限轮数任务${stopWinnerNotice}`"
+      :description="stopAllDescription"
       confirm-label="确认停止"
       :loading="stopMutation.isPending.value"
       @update:open="(v) => (confirmStopAllOpen = v)"

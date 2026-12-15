@@ -234,7 +234,7 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
 		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4,
 		        CASE WHEN `+runningTaskSQL+` OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
-		        mode, created_at, finished_at
+		        mode, created_at, finished_at, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END
 		 FROM racer_tasks
 		 WHERE mode = ?
 		 ORDER BY created_at DESC LIMIT ?`,
@@ -360,7 +360,7 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 		        winner_account_id, winner_node_id,
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
-		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at, finished_at
+		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at, finished_at, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END
 		 FROM racer_tasks WHERE id = ? LIMIT 1`,
 		strings.TrimSpace(taskID),
 	)

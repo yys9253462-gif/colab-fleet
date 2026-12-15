@@ -24,7 +24,9 @@ func (b *colabRuntimeBridge) ReviewAllocation(ctx context.Context, req racer.Rev
 func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.ReviewRequest, measure func(context.Context, racer.AllocateRequest, *colab.CLIProfile, *racer.AllocateResult)) (racer.ReviewSnapshot, error) {
 	parent, finish := context.WithTimeout(parent, 55*time.Second)
 	defer finish()
-	ctx, stop := context.WithTimeout(parent, 25*time.Second)
+	// 外层 55 秒不变。给确实响应较慢的清单留 40 秒，至少余 15 秒核实队首候选。
+	started := time.Now()
+	ctx, stop := context.WithTimeout(parent, 40*time.Second)
 	defer stop()
 	var out racer.ReviewSnapshot
 	if req.Mode == string(core.ModeSimulation) {
@@ -95,8 +97,6 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 	out.Endpoints = slices.Compact(out.Endpoints)
 	stop()
 	// 每张 A100 单独计时。保留原始回执与线索顺序，仅把上轮来不及测的端点提前实测。
-	const budget = 25 * time.Second
-	deadline, _ := parent.Deadline()
 	cards := out.Owned
 	if len(req.MeasureFirst) > 0 && len(cards) > 1 {
 		// 多批卡轮流延期时，必须保留原等待顺序，避免清单末尾的实例始终排不到。
@@ -109,19 +109,36 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 			return priority[b.ColabEndpoint] - priority[a.ColabEndpoint]
 		})
 	}
+	measureReviewCards(parent, started, cards, func(probe context.Context, card *racer.AllocateResult) {
+		measure(probe, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
+	})
+	return out, nil
+}
+
+func measureReviewCards(parent context.Context, started time.Time, cards []*racer.AllocateResult, measure func(context.Context, *racer.AllocateResult)) {
+	const budget = 25 * time.Second
+	deadline, _ := parent.Deadline()
+	// 慢清单后仅队首可尝试使用不足一整份的余量。上一张卡耗尽预算时，后续卡照常延期。
+	slow := time.Since(started) >= 30*time.Second
 	for _, card := range cards {
 		if card.GPUType != "A100" {
 			continue
 		}
-		if parent.Err() != nil || time.Until(deadline) < budget {
+		remaining := time.Until(deadline)
+		short := remaining < budget
+		if parent.Err() != nil || short && (!slow || remaining < 5*time.Second) {
 			card.MeasurementDeferred = true
 			continue
 		}
-		probe, done := context.WithTimeout(parent, budget)
-		measure(probe, racer.AllocateRequest{AccountID: req.AccountID}, profile, card)
+		slow = false
+		probe, done := context.WithTimeout(parent, min(budget, remaining))
+		measure(probe, card)
 		done()
+		if short && card.GPUType == "A100" {
+			// 缩短后的探测未得到实测值，不能当作完整测量失败。
+			card.MeasurementDeferred = true
+		}
 	}
-	return out, nil
 }
 
 func (b *colabRuntimeBridge) reviewPoolEndpoints(ctx context.Context, id string) ([]string, error) {
@@ -182,6 +199,7 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 		return errors.New("CLI 未返回可核对的用量")
 	}
 	if _, err := colab.LegacyInventoryEndpoints(info, colab.CLIAssignments(rows)); err != nil {
+		out.BillingConflict = colab.UnlocatedBilling(info, len(rows))
 		return err
 	}
 	out.Rate = info.ConsumptionRateHourly
@@ -327,7 +345,7 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 				if registered {
 					// 胜卡可能已被另一轮同步纳管，但在网页清单里漏列。只补可见性，
 					// 不再认领，最终还要用官方计数核对所有补列的端点。
-					if linked.Endpoint == claim.Endpoint && strings.TrimSpace(linked.RuntimeProxyInfo.URL) != "" && info != nil && info.AssignmentsCount > len(rows) {
+					if linked.Endpoint == claim.Endpoint && claim.Endpoint != "" && (claim.PostIntent || strings.TrimSpace(linked.RuntimeProxyInfo.URL) != "") && info != nil && info.AssignmentsCount > len(rows) {
 						linkedRows[linked.Endpoint] = *linked
 					} else {
 						out.Uncertain = true
@@ -339,10 +357,12 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 					continue
 				}
 				// v2.2.40 在 POST 前保存线索，但没有 PostIntent 与 ObservedAt 字段。
-				// 仅有 nbh 和端点、没有连接地址的 GET 回执不能证明已经分配。
+				// 旧格式的推定提交仍需有效地址。仅显式记录过 POST 且端点完全匹配，
+				// 才可以先收回实例，连接地址由后续账号同步补齐。
 				submitted := claim.PostIntent || claim.ObservedAt.IsZero()
+				exactPost := claim.PostIntent && claim.Endpoint != "" && claim.Endpoint == linked.Endpoint
 				if inOriginal(req, linked.Endpoint) || (claim.Endpoint != "" && linked.Endpoint != claim.Endpoint) ||
-					(!submitted && claim.Endpoint == "") || strings.TrimSpace(linked.RuntimeProxyInfo.URL) == "" {
+					(!submitted && claim.Endpoint == "") || (!exactPost && strings.TrimSpace(linked.RuntimeProxyInfo.URL) == "") {
 					out.Uncertain = true
 					continue
 				}
@@ -385,6 +405,7 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 			rows = append(rows, item)
 		}
 		if _, err := colab.LegacyInventoryEndpoints(info, rows); err != nil {
+			out.BillingConflict = colab.UnlocatedBilling(info, len(rows))
 			out.Uncertain = true
 		} else {
 			for ep, linked := range linkedRows {

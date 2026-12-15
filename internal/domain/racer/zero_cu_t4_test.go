@@ -148,8 +148,8 @@ func TestZeroCUT4WinnerAndWrongGPU(t *testing.T) {
 func TestZeroCUT4AdoptsDiscoveredNodeWithObservedRate(t *testing.T) {
 	env := newRacerTestEnv(t, nil, nil)
 	for _, statement := range []string{
-		`INSERT INTO pool_nodes(id,name,account_id,gpu_type,status,colab_endpoint,mode,last_heartbeat_at,created_at,updated_at,cu_per_hour,keep_alive_enabled)
-		  VALUES('found','found','acc-r1','T4-16GB','running','ep-test','live','2026-01-01','2026-01-01','2026-01-01',1.96,1)`,
+		`INSERT INTO pool_nodes(id,name,account_id,gpu_type,status,colab_endpoint,mode,last_heartbeat_at,created_at,updated_at,cu_per_hour,keep_alive_enabled,keep_alive_interval_seconds)
+		  VALUES('found','found','acc-r1','T4-16GB','running','ep-test','live','2026-01-01','2026-01-01','2026-01-01',1.96,1,600)`,
 		`INSERT INTO racer_tasks(id,name,status,created_at,zero_cu_t4) VALUES('task-t4','fixture','running','2026-01-01',1)`,
 	} {
 		if _, err := env.store.SQL.Exec(statement); err != nil {
@@ -161,10 +161,11 @@ func TestZeroCUT4AdoptsDiscoveredNodeWithObservedRate(t *testing.T) {
 	if err != nil || id != "found" {
 		t.Fatalf("未复用原节点: %s %v", id, err)
 	}
+	var interval int
 	var rate float64
 	var zero, keepAlive bool
-	if err = env.store.Reader().QueryRow("SELECT cu_per_hour, zero_cu_t4, keep_alive_enabled FROM pool_nodes WHERE id=?", id).Scan(&rate, &zero, &keepAlive); err != nil || rate != .12 || !zero || keepAlive {
-		t.Fatalf("已登记节点误用了默认费率或保活策略: 费率=%g 档位=%t 保活=%t %v", rate, zero, keepAlive, err)
+	if err = env.store.Reader().QueryRow("SELECT cu_per_hour, zero_cu_t4, keep_alive_enabled,keep_alive_interval_seconds FROM pool_nodes WHERE id=?", id).Scan(&rate, &zero, &keepAlive, &interval); err != nil || rate != .12 || !zero || !keepAlive || interval != 600 {
+		t.Fatalf("已登记节点误用了默认费率或保活策略: 费率=%g 档位=%t 保活=%t 间隔=%d %v", rate, zero, keepAlive, interval, err)
 	}
 }
 

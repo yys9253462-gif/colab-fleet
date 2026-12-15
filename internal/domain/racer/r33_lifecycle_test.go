@@ -193,8 +193,14 @@ func TestR33WinnerRetryFreshID(t *testing.T) {
 	defer func() { e.store.SQL = orig }()
 	w := winnerEntry{account: candidateAccount{id: "acc-r1", alias: "模拟"}, res: &AllocateResult{PublicV1Beta: true, Mode: "live", GPUType: "T4-16GB", ColabEndpoint: "demo", VRAMTotalGB: 16}}
 	id, err := e.svc.persistWinnerNode(t.Context(), "r", &w, StartRacerRequest{}, false, 300, "2026-12-14T00:00:00Z")
-	if n.Load() != 2 || err != nil || id == "old" {
-		t.Fatalf("重试沿用已停止卡主键 次数=%d 错误=%v", n.Load(), err)
+	// 旧要求只限制不可沿用旧主键。用户已将同一端点停机后，也不能换新主键重新插入。
+	if n.Load() != 2 || !errors.Is(err, errWinnerStopped) || id == "old" {
+		t.Fatalf("重试未识别已停止端点，次数=%d 错误=%v", n.Load(), err)
+	}
+	// 测试注入的停机也在同一事务内，回滚后只应留下原 orphan 记录。
+	var count, original int
+	if err := orig.QueryRow("SELECT COUNT(*),SUM(CASE WHEN id='old' AND status='orphan' THEN 1 ELSE 0 END) FROM pool_nodes WHERE colab_endpoint='demo'").Scan(&count, &original); err != nil || count != 1 || original != 1 {
+		t.Fatalf("重试后应仅保留原节点，节点=%d，原始=%d，错误=%v", count, original, err)
 	}
 }
 

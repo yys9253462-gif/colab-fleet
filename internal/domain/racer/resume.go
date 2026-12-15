@@ -120,7 +120,19 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 		return false, err
 	}
 	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.mode)
-	if err != nil || string(mode) != orig.Mode {
+	if err != nil {
+		return false, err
+	}
+	if string(mode) != orig.Mode {
+		// 旧模式绝不接管或发起云端操作。失联且已过补登记期限才允许本地结清。
+		if !orig.PendingWinner {
+			return false, nil
+		}
+		old := &inactiveWinner{mode: orig.Mode, owner: owner, beat: beat, lease: lease}
+		err = s.completePendingWinner(ctx, id, nil, "原运行模式的胜卡补登记已超时", old)
+		if errors.Is(err, ErrTaskConflict) || errors.Is(err, ErrTaskNotFound) {
+			return false, nil
+		}
 		return false, err
 	}
 	req := previousRequest(orig)

@@ -7,6 +7,26 @@ import (
 	"strings"
 )
 
+// 未定位消费与临时用量读取失败有不同的重试和告警策略。
+var (
+	ErrUnlocatedCount = errors.New("官方实例数多于可见清单")
+	ErrUnlocatedRate  = errors.New("实例清单为空但仍有消费")
+	ErrCLIUsageRead   = errors.New("未能读取官方 CLI 用量")
+)
+
+func UnlocatedBilling(info *CCUInfo, visible int) error {
+	if info == nil || info.BalanceUnavailable {
+		return nil
+	}
+	if info.AssignmentsCount > visible {
+		return ErrUnlocatedCount
+	}
+	if visible == 0 && info.ConsumptionRateHourly > 0 {
+		return ErrUnlocatedRate
+	}
+	return nil
+}
+
 // LegacyInventoryEndpoints checks the separately reported account count before
 // treating a legacy inventory as complete. A paid balance is not required.
 func LegacyInventoryEndpoints(info *CCUInfo, list []ListedAssignment) (map[string]bool, error) {

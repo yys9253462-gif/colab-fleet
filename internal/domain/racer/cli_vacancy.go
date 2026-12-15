@@ -2,71 +2,143 @@ package racer
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/pool"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-// 池对账可能比 CLI 清单慢。只在本次筛选中略过已核实消失的旧行，不修改池或账本。
-// 首次准入和事务复查共享证据。每轮重新核实，派发前还要在 CLI 账号锁内比对空基线。
+// 池对账可能比 CLI 清单慢。只有显式选中的账号才能核对占用，不能改变池或账本。
 type cliVacancyCheck struct {
 	provider ReviewProvider
-	blocked  func(string) bool
+	run      *continuousRun
 	verified map[string][]poolIdentity
+	reasons  []string
 }
+type poolIdentity struct{ id, endpoint, updated, owner string }
 
-type poolIdentity struct{ id, endpoint, updated string }
+const changedOwner = "账号换绑后旧邮箱可能仍有计费实例"
+const inventoryUnreadable = "官方清单或用量读取失败，请稍后重试"
 
 func (s *Service) cliVacancyCheck(mode string, req StartRacerRequest, run *continuousRun) *cliVacancyCheck {
 	provider, ok := s.allocator.(ReviewProvider)
-	if !ok || mode != "live" || req.ZeroCUT4 || req.MaxAttempts != 0 {
+	if !ok || mode != "live" || req.ZeroCUT4 || req.MaxAttempts != 0 || len(req.AccountIDs) == 0 {
 		return nil
 	}
-	check := &cliVacancyCheck{provider: provider, verified: make(map[string][]poolIdentity)}
-	if run != nil {
-		check.blocked = run.blocked
+	return &cliVacancyCheck{provider: provider, run: run, verified: make(map[string][]poolIdentity)}
+}
+func (v *cliVacancyCheck) conflict(aliases []string) error {
+	if v != nil && len(v.reasons) > 0 {
+		return fmt.Errorf("%w：%s", ErrTaskConflict, strings.Join(v.reasons, "。"))
 	}
-	return check
+	return fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(aliases, "、"))
 }
 
-func (v *cliVacancyCheck) vacant(ctx context.Context, reader taskHistoryReader, account string) bool {
-	if v == nil || v.blocked != nil && v.blocked(account) {
-		return false
+func (s *Service) warnVacancyOwner(ctx context.Context, id string) {
+	if s.bus == nil {
+		return
 	}
-	// 新登记或刚收到心跳的节点可能尚未在 Google 两侧可见。保留完整的 90 秒保护窗口。
-	rows, err := reader.QueryContext(ctx, `SELECT id,TRIM(COALESCE(colab_endpoint,'')),updated_at,created_at,COALESCE(last_heartbeat_at,'')
- FROM pool_nodes WHERE account_id=? AND mode='live' AND source_type='colab' AND status IN ('running','warm','orphan') ORDER BY id`, account)
+	raw, _ := json.Marshal(map[string]string{"type": "unlocated_assignment", "account_id": id, "message": changedOwner + "，请使用旧账号在 Colab 管理会话中核对。"})
+	_ = s.bus.Publish(ctx, pool.TopicPoolEvents, raw)
+}
+
+func (v *cliVacancyCheck) verify(ctx context.Context, reader taskHistoryReader, account string) (string, string) {
+	// 新登记或刚收到心跳的节点可能尚未在 Google 两侧可见。
+	rows, err := reader.QueryContext(ctx, `SELECT n.id,TRIM(COALESCE(n.colab_endpoint,'')),n.updated_at,n.created_at,COALESCE(n.last_heartbeat_at,''),n.account_owner_hash,a.email
+ FROM pool_nodes n JOIN accounts a ON a.id=n.account_id WHERE n.account_id=? AND n.mode='live' AND n.source_type='colab' AND n.status IN ('running','warm','orphan') ORDER BY n.id`, account)
 	if err != nil {
-		return false
+		return "", inventoryUnreadable
 	}
 	defer rows.Close()
 	var current []poolIdentity
 	cutoff := time.Now().UTC().Add(-90 * time.Second).Format(time.RFC3339)
+	var owner string
 	for rows.Next() {
 		var row poolIdentity
-		var created, heartbeat string
-		if err := rows.Scan(&row.id, &row.endpoint, &row.updated, &created, &heartbeat); err != nil || strings.TrimSpace(row.endpoint) == "" || created >= cutoff || heartbeat >= cutoff {
-			return false
+		var created, heartbeat, email string
+		if err := rows.Scan(&row.id, &row.endpoint, &row.updated, &created, &heartbeat, &row.owner, &email); err != nil || row.endpoint == "" || strings.TrimSpace(email) == "" {
+			return "", inventoryUnreadable
+		}
+		owner = core.HashToken(strings.ToLower(strings.TrimSpace(email)))
+		if row.owner != "" && row.owner != owner {
+			return "", changedOwner
+		}
+		if created >= cutoff || heartbeat >= cutoff {
+			return "", "节点在 90 秒内刚创建或收到过心跳，请稍后再核对"
 		}
 		current = append(current, row)
 	}
 	if rows.Err() != nil || len(current) == 0 {
-		return false
+		return "", inventoryUnreadable
 	}
-	if v.provider == nil { // 准入事务内只复用完全相同的行，不在事务中调用上游。
-		return slices.Equal(v.verified[account], current)
+	// 老版本只有原任务可能留下入池时的指纹，不能用当前登录身份倒推原归属。
+	for i := range current {
+		row := &current[i]
+		if row.owner == "" {
+			var raw string
+			var cp reviewCheckpoint
+			if reader.QueryRowContext(ctx, `SELECT review_json FROM racer_tasks WHERE winner_node_id=? AND winner_account_id=? AND mode='live' AND status='succeeded' ORDER BY finished_at DESC LIMIT 1`, row.id, account).Scan(&raw) != nil || json.Unmarshal([]byte(raw), &cp) != nil || cp.Accounts[account] == nil || cp.Accounts[account].Baseline == nil || cp.Accounts[account].Baseline.Owner == "" {
+				return "", "旧节点缺少原账号身份依据，请先同步账号并核对官方会话"
+			}
+			row.owner = cp.Accounts[account].Baseline.Owner
+			if row.owner != owner {
+				return "", changedOwner
+			}
+		}
+	}
+	if v.run != nil {
+		// 运行期统一由本轮 prepare 取云端快照，复用同一套计费隔离、告警和退避。
+		v.verified[account] = current
+		return owner, ""
+	}
+	if v.provider == nil { // 准入事务内不得调用上游，只复用相同账号和相同节点的证据。
+		if !slices.Equal(v.verified[account], current) {
+			return "", "显卡池记录已变化，请重新核对"
+		}
+		return owner, ""
 	}
 	probe, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	snap, err := v.provider.ReviewAllocation(probe, ReviewRequest{AccountID: account, Mode: "live"})
-	if err != nil || snap.Kind != "cli" || snap.Owner == "" || snap.Uncertain || len(snap.Owned) != 0 || len(snap.Endpoints) != 0 || snap.Rate != 0 {
-		return false
+	switch {
+	case errors.Is(err, colab.ErrCLIIdentityMismatch) || snap.Owner != "" && snap.Owner != owner:
+		return "", changedOwner
+	case errors.Is(inventoryError(snap, err), colab.ErrUnlocatedCount):
+		return "", "官方报告的实例数超过清单，请核对未定位实例"
+	case errors.Is(inventoryError(snap, err), colab.ErrUnlocatedRate):
+		return "", "清单为空但仍有消费，请到 Colab 核对计费"
+	case err != nil || snap.Kind != "cli" || snap.Owner == "":
+		return "", inventoryUnreadable
+	case len(snap.Owned) != 0 || len(snap.Endpoints) != 0:
+		return "", "云端仍有实例，请先在显卡池或 Colab 核对"
+	case snap.Rate > 0:
+		return "", "云端仍有消费，请到 Colab 核对计费"
+	case snap.Uncertain || snap.Rate != 0:
+		return "", inventoryUnreadable
 	}
 	for _, row := range current {
 		if !slices.Contains(snap.Registered, row.endpoint) {
-			return false
+			return "", "显卡池记录已变化，请重新核对"
 		}
 	}
 	v.verified[account] = current
+	return owner, ""
+}
+
+func (a candidateAccount) vacantSnapshot(b *ReviewSnapshot) bool {
+	if b == nil || b.Kind != "cli" || b.Owner != a.vacancyOwner || len(b.Endpoints) != 0 || b.Rate != 0 {
+		return false
+	}
+	for _, row := range a.vacancyRows {
+		if !slices.Contains(b.Registered, row.endpoint) {
+			return false
+		}
+	}
 	return true
 }

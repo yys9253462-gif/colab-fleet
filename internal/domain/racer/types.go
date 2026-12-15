@@ -280,6 +280,7 @@ type ClearRacerHistoryResult struct {
 
 // RacerTaskOut 抢卡任务状态与过程明细输出。
 type RacerTaskOut struct {
+	PendingWinner           bool  `json:"pending_winner" doc:"存在待登记胜卡，手动停止后可放弃补登记"`
 	Truncated               bool  `json:"truncated" doc:"当前返回的任务日志是否省略较早记录"`
 	InFlight                *int  `json:"in_flight,omitempty" doc:"当前在途显卡申请路数，旧任务未记录时省略"`
 	PeakConcurrency         int   `json:"peak_concurrency,omitempty" doc:"任务实际最高并行申请路数"`

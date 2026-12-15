@@ -468,6 +468,9 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			} else {
 				return scanErr
 			}
+			if err := pool.BindNodeOwner(ctx, tx, accountID, ep, email); err != nil {
+				return err
+			}
 			if start, ok := starts[ep]; ok {
 				if err := pool.RecordRuntimeStart(ctx, tx, accountID, string(core.ModeLive), ep, start); err != nil {
 					return err

@@ -124,7 +124,7 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 			res, chosenNBH, lastErr = assignRes, nbh, nil
 			break
 		}
-		if resolveErr := claim.resolve(req, attempt.receipt, assignErr); resolveErr != nil {
+		if resolveErr := claim.resolveWeb(ctx, cli, tok, req, attempt.receipt, assignErr); resolveErr != nil {
 			attempt.failed(resolveErr, false)
 			return nil, resolveErr
 		}

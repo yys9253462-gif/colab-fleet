@@ -211,7 +211,7 @@ func TestV242RegisteredWinnerOmittedByLegacyList(t *testing.T) {
 		{"原卡确实消失", 0, `{}`, false, false},
 		{"仍在计费但补查无记录", 1, `{}`, false, true},
 		{"清单和计数均滞后", 0, linked, false, true},
-		{"补查缺少地址", 1, `{"endpoint":"stored","acc":"G4"}`, false, true},
+		{"已提交且精确端点缺少地址", 1, `{"endpoint":"stored","acc":"G4"}`, true, false},
 		{"补查为其他端点", 1, `{"endpoint":"other","acc":"G4","runtimeProxyInfo":{"url":"https://example.invalid"}}`, false, true},
 		{"数量不一致", 2, linked, false, true},
 	} {

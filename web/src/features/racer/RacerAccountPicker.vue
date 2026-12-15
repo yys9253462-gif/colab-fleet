@@ -88,7 +88,7 @@ function accountChannelTag(acc: Account): string {
 
     <p v-if="recheckIds.size > 0" class="picker-notice">
       <Info aria-hidden="true" />
-      <span>如显卡已释放，可选中「核对占用」账号。启动时先查官方清单，云端仍有实例或消费时不会申请。</span>
+      <span>如显卡已释放，可选中「核对占用」账号。启动时先查官方清单，云端仍有实例或消费时不会申请。<strong v-if="selectedAccountIds?.some(id => recheckIds.has(id))">核对通过后会再申请一张新卡，原池记录会保留。</strong></span>
     </p>
     <p v-if="selectedAccountIds === null && poolEligibleCount === 0 && publicOnlyCount > 0" role="status" class="picker-notice warning">
       <Info aria-hidden="true" />

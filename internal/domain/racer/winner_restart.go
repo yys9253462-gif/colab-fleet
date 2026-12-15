@@ -2,16 +2,21 @@
 package racer
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"slices"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
 // 只保存身份与已核实规格，连接信息及凭据由恢复时的官方清单提供。
 type pendingWinner struct {
+	WonAt                     time.Time
+	ReleaseUntil              time.Time
 	AccountID                 string
 	Claim                     ReviewClaim
 	GPUType                   string
@@ -43,7 +48,11 @@ func (c *continuousRun) pinWinner(w *winnerEntry) error {
 			break
 		}
 	}
-	c.owned = &pendingWinner{AccountID: w.account.id, Claim: claim, GPUType: card.GPUType, VRAMGB: card.VerifiedVRAMGB, DiskGB: card.DiskTotalGB, CUPerHour: card.CUPerHour}
+	wonAt := c.svc.nowUTC()
+	if c.owned != nil && !c.owned.WonAt.IsZero() {
+		wonAt = c.owned.WonAt
+	}
+	c.owned = &pendingWinner{WonAt: wonAt, AccountID: w.account.id, Claim: claim, GPUType: card.GPUType, VRAMGB: card.VerifiedVRAMGB, DiskGB: card.DiskTotalGB, CUPerHour: card.CUPerHour}
 	return c.saveLocked(c.ctx)
 }
 
@@ -93,50 +102,91 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 	ctx := c.svc.shutdownContext()
 	p := c.owned
 	q := c.request(p.AccountID)
-	q.Claims = []ReviewClaim{p.Claim}
+	// 遗留记录缺基线时只能用官方清单确认消失，不能仅凭同型号认领。
+	if q.Baseline != nil && !q.Baseline.Uncertain {
+		q.Claims = []ReviewClaim{p.Claim}
+	} else {
+		q.Claims = nil
+	}
+	if p.WonAt.IsZero() {
+		// v2.2.42 还未记录补登记起点，为其留一次完整的复核窗口。
+		c.mu.Lock()
+		p.WonAt = c.svc.nowUTC()
+		err := c.saveLocked(ctx)
+		c.mu.Unlock()
+		if err != nil {
+			return nil, false
+		}
+	}
 	missing := 0
 	started := time.Now()
 	for ctx.Err() == nil {
+		if c.recoveryRemaining() <= 0 {
+			c.finishUnlocated("补登记已达 30 分钟上限")
+			return nil, false
+		}
 		_, lost, _, err := c.checkWinner(ctx)
 		if lost {
 			return nil, false
+		}
+		var alias string
+		var stopped bool
+		if err == nil {
+			err = c.svc.store.Reader().QueryRowContext(ctx, `SELECT alias,EXISTS(SELECT 1 FROM pool_nodes WHERE mode=? AND source_type='colab' AND account_id=? AND colab_endpoint=? AND status='stopped') FROM accounts WHERE id=?`, c.mode, p.AccountID, p.Claim.Endpoint, p.AccountID).Scan(&alias, &stopped)
+			if errors.Is(err, sql.ErrNoRows) {
+				c.finishUnlocated("原账号已删除")
+				return nil, false
+			}
+			if stopped {
+				c.released(p.AccountID, p.Claim.Endpoint)
+				if c.clearWinner() == nil {
+					alert(p.AccountID, errWinnerStopped.Error())
+					return nil, true
+				}
+				err = errWinnerStopped
+			}
 		}
 		var card *AllocateResult
 		var absent bool
 		if err == nil {
 			if c.provider == nil || c.mode == string(core.ModeSimulation) {
-				// 本地模拟分配器没有外部资源和凭据可查。
 				card = p.card(c.mode)
 			} else {
 				var snap ReviewSnapshot
-				snap, err = c.query(ctx, q)
-				if err == nil && (q.Baseline == nil || (q.Baseline.Owner != "" && snap.Owner != q.Baseline.Owner) || snap.Kind != q.Baseline.Kind) {
-					err = errors.New("原账号归属待确认")
+				probe, cancel := context.WithTimeout(ctx, c.recoveryRemaining())
+				snap, err = c.query(probe, q)
+				cancel()
+				if errors.Is(err, colab.ErrCLIIdentityMismatch) {
+					c.finishUnlocated(changedOwner)
+					return nil, false
+				}
+				// 桥接层在账号变化时同时返回新身份和错误，不能等待一条无法再归属的旧线索。
+				if q.Baseline != nil && ((q.Baseline.Owner != "" && snap.Owner != "" && snap.Owner != q.Baseline.Owner) || (q.Baseline.Kind != "" && snap.Kind != "" && snap.Kind != q.Baseline.Kind)) {
+					c.finishUnlocated("原账号身份或申请通道已变更")
+					return nil, false
 				}
 				if err == nil {
-					for _, v := range snap.Owned {
-						if v != nil && v.AccountID == p.AccountID && v.ColabEndpoint == p.Claim.Endpoint {
-							item := *v
+					visible := slices.Contains(snap.Endpoints, p.Claim.Endpoint)
+					matching := slices.IndexFunc(snap.Owned, func(v *AllocateResult) bool {
+						return v != nil && v.AccountID == p.AccountID && v.ColabEndpoint == p.Claim.Endpoint
+					})
+					// 只核对本次胜卡。其他会话或未决线索不影响这个端点的消失判定。
+					absent = !visible && matching < 0
+					if q.Baseline != nil && !q.Baseline.Uncertain && (q.Baseline.Owner == "" || snap.Owner == q.Baseline.Owner) && snap.Kind == q.Baseline.Kind {
+						if matching >= 0 {
+							item := *snap.Owned[matching]
 							card = &item
-							// 清单可能只返回通用 A100 档位，保留本次胜出前已测量的规格。
 							card.GPUType, card.VerifiedVRAMGB, card.VRAMTotalGB = p.GPUType, p.VRAMGB, p.VRAMGB
 							card.DiskTotalGB, card.CUPerHour = p.DiskGB, p.CUPerHour
-							break
+						} else if visible && slices.Contains(snap.Registered, p.Claim.Endpoint) {
+							card = p.card(c.mode)
 						}
 					}
-					if card == nil && slices.Contains(snap.Registered, p.Claim.Endpoint) && slices.Contains(snap.Endpoints, p.Claim.Endpoint) {
-						// 已被同步纳管，原子合并，不能因缺失新凭据覆盖已存凭据。
-						card = p.card(c.mode)
-					}
-					absent = card == nil && !slices.Contains(snap.Endpoints, p.Claim.Endpoint) && matchesBaseline(snap, q.Baseline)
 				}
 			}
 		}
 		if card != nil {
-			alias := ""
-			if err := c.svc.store.Reader().QueryRowContext(ctx, "SELECT alias FROM accounts WHERE id=?", p.AccountID).Scan(&alias); err == nil {
-				return &winnerEntry{account: candidateAccount{id: p.AccountID, alias: alias}, res: card, rechecked: true, checkpointed: true}, true
-			}
+			return &winnerEntry{account: candidateAccount{id: p.AccountID, alias: alias}, res: card, rechecked: true, checkpointed: true}, true
 		}
 		if absent && time.Since(started) >= 30*time.Second {
 			missing++
@@ -146,14 +196,14 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 		if missing >= 3 {
 			c.released(p.AccountID, p.Claim.Endpoint)
 			if c.clearWinner() == nil {
-				alert(p.AccountID, "原胜卡连续三次不在官方清单，已确认无新增计费实例，未重复申请。")
+				alert(p.AccountID, "原胜卡端点 "+p.Claim.Endpoint+" 连续三次未出现在官方清单，已结束本次补登记。")
 				return nil, true
 			}
 		}
 		if c.dueAlert("pending-winner") {
-			alert(p.AccountID, "仍在核对已获得的胜卡，暂不释放或重新申请。请核对显卡池与官方会话。")
+			alert(p.AccountID, "仍在核对已获得的胜卡端点 "+p.Claim.Endpoint+"，暂不释放或重新申请。请核对显卡池与官方会话。")
 		}
-		if !sleepWithCancel(ctx, 30*time.Second) {
+		if !sleepWithCancel(ctx, min(30*time.Second, c.recoveryRemaining())) {
 			break
 		}
 	}

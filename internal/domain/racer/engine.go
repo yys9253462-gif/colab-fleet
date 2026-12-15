@@ -15,7 +15,6 @@ import (
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
-	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
 type candidateAccount struct {
@@ -28,6 +27,8 @@ type candidateAccount struct {
 	cooldownUntil    string
 	nativeCLI        bool
 	requireVacantCLI bool
+	vacancyOwner     string
+	vacancyRows      []poolIdentity
 }
 
 type probeOutcome struct {
@@ -226,6 +227,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			emitFinal("review_alert", fmt.Sprintf("账号「%s」等待核对，暂停新申请。%s。请在 Colab 管理会话核对计费。", label, reason), id, "", "", attempt)
 		}
 	}
+	notifyInventory := func(id, label string, f inventoryFailures) {
+		reason := fmt.Sprintf("账号「%s」%s", label, f.message())
+		if !f.isolated() {
+			return
+		}
+		emit("account_isolated", reason, id, "", "", attempt)
+		if f.unlocated() {
+			if continuous.dueAlert("unlocated:" + id) {
+				emit("review_alert", reason, id, "", "", attempt)
+			}
+		} else if continuous.dueAlert("usage:" + id) {
+			emit("racer_wait_alert", reason, id, "", "", attempt)
+		}
+	}
 	var cancelPending context.CancelFunc
 	recordUnconfirmed := func(detail, accID, endpoint, region string) {
 		unconfirmed++
@@ -413,9 +428,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					return
 				}
 			}
+			if continuous.recoveryRemaining() <= 0 {
+				continuous.finishUnlocated("补登记已达 30 分钟上限")
+				return
+			}
 			winner.afterCommit = continuous.afterWinnerCommit()
 			// 挂起、用户停止和临时心跳故障均只停止派发，不打断已取得的胜卡入池。
-			settleCtx, stopSettlement := context.WithTimeout(context.WithoutCancel(taskCtx), 30*time.Second)
+			settleCtx, stopSettlement := context.WithTimeout(context.WithoutCancel(taskCtx), min(30*time.Second, continuous.recoveryRemaining()))
 			var saveErr error
 			var node string
 			for i := 0; i < 3; i++ {
@@ -430,7 +449,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				nowISO = core.UTCNowISO()
 				node, saveErr = s.persistWinnerNode(saveCtx, taskID, winner, req, autoKeepAlive, kaInterval, nowISO)
 				stop()
-				if saveErr == nil || errors.Is(saveErr, context.Canceled) {
+				if saveErr == nil || errors.Is(saveErr, context.Canceled) || errors.Is(saveErr, errWinnerStopped) {
 					break
 				}
 			}
@@ -449,7 +468,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				// 一次核对窗口失败后不能把未知结果当作易主，下一次仍尝试登记同一张卡。
 				// 服务整体退出时由启动复核接手；升级和停止本身不取消这个等待。
 				emitFinal("round_waiting", "等待数据库恢复，保留已取得的胜卡并重新核对入池结果。", winner.account.id, "", "", attempt)
-				if !sleepWithCancel(s.shutdownContext(), continuous.pause("winner-db")) {
+				if !sleepWithCancel(s.shutdownContext(), min(continuous.pause("winner-db"), continuous.recoveryRemaining())) {
 					return
 				}
 				continue
@@ -460,9 +479,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				break
 			}
 			if ownerLost {
+				return
+			}
+			if errors.Is(saveErr, errWinnerStopped) {
+				continuous.released(winner.account.id, winner.res.ColabEndpoint)
+				if continuous.clearWinner() != nil {
+					return
+				}
+				alertWinner(winner.account.id, errWinnerStopped.Error())
 				winner = nil
-				finalStatus = "cancelled"
-				break
+				if stopped || taskCtx.Err() != nil {
+					finalStatus = "cancelled"
+					break
+				}
+				continue
 			}
 			if s.IsShuttingDown() {
 				// 保留胜卡线索和未完成状态。重启后先恢复登记，手动停止的任务也不能漏掉。
@@ -483,8 +513,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				continue
 			}
-			if db.IsRetryableDBError(saveErr) || errors.Is(saveErr, context.DeadlineExceeded) || errors.Is(saveErr, context.Canceled) {
-				if !sleepWithCancel(s.shutdownContext(), continuous.pause("winner-db")) {
+			if !winnerRegistrationRejected(saveErr) {
+				if !sleepWithCancel(s.shutdownContext(), min(continuous.pause("winner-db"), continuous.recoveryRemaining())) {
+					return
+				}
+				continue
+			}
+			// 退卡与管理员放弃只能有一个先取得处置权。
+			if err := continuous.reserveWinnerRelease(); err != nil {
+				if errors.Is(err, context.Canceled) || !sleepWithCancel(s.shutdownContext(), time.Second) {
 					return
 				}
 				continue
@@ -565,16 +602,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				if item.clear || len(item.cards) > 0 {
 					delete(measurementPeers, id)
 				}
+				continuous.trackReviewInventory(item)
 				if item.clear {
 					if !continuous.closeReview(item) {
 						continue
 					}
 					emit("account_resumed", "已连续三次确认实例与计费无新增，恢复该账号申请。", id, "", "", attempt)
+				} else if len(item.cards) == 0 && item.inventory.Kind != "" {
+					notifyInventory(id, continuous.accountLabel(id), item.inventory)
 				} else if len(item.cards) == 0 {
 					announceReview(id, item.reason)
 				}
+				var expired map[string]bool
 				if len(item.cards) > 0 {
-					continuous.queueMeasurements(id, item.cards)
+					expired = continuous.queueMeasurements(id, item.cards)
 				}
 				seenCards := map[string]bool{}
 				for _, card := range item.cards {
@@ -594,17 +635,20 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 						continue
 					}
-					if winner == nil && card.MeasurementDeferred {
+					limitReached := expired[card.ColabEndpoint]
+					if winner == nil && card.MeasurementDeferred && !limitReached {
 						measurementPeers[id] = append(measurementPeers[id], card)
 						emit("round_waiting", "本轮实测时间不足，已保留该实例，下轮优先测量。", id, "", card.AllocatedRegion, attempt)
 						continue
 					}
-					if winner == nil && cannotIdentify(card) && hardwarePenalty(card, card.AllocatedRegion, nil, "复核时暂未测得显卡型号或容量") {
+					if winner == nil && limitReached {
+						hardwarePenalty(card, card.AllocatedRegion, nil, "A100 实测已累计延期 5 次或等待满 10 分钟，核对后退卡")
+					} else if winner == nil && cannotIdentify(card) && hardwarePenalty(card, card.AllocatedRegion, nil, "复核时暂未测得显卡型号或容量") {
 						// 首次实测失败时保留候选，下一次只重测该端点。
 						measurementPeers[id] = append(measurementPeers[id], card)
 						continue
 					}
-					if winner == nil && allocationRejection(priorities, req.MinVRAMGB, card) == "" {
+					if winner == nil && !limitReached && allocationRejection(priorities, req.MinVRAMGB, card) == "" {
 						winner = &winnerEntry{account: candidateAccount{id: id, alias: continuous.accountLabel(id)}, res: card}
 						rememberWinner(winner)
 						emitFinal("winner_pending", "已找回本任务的达标实例，正在核对入池。", id, "", card.AllocatedRegion, attempt)
@@ -660,6 +704,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			break
 		}
 		if continuous != nil {
+			inventoryWait, inventoryDelay := continuous.waitingInventory(eligible)
 			eligible = slices.DeleteFunc(eligible, func(a candidateAccount) bool { return continuous.blocked(a.id) })
 			if len(eligible) == 0 {
 				attempt--
@@ -668,6 +713,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					key, reason = "review", "等待核对，相关账号正在复查实例与计费"
 				}
 				delay := continuous.pause(key)
+				if inventoryWait != "" {
+					key, reason, delay = "review", inventoryWait, inventoryDelay
+				}
 				delay = continuous.limitDelay(delay)
 				if !waitFor(key, reason, delay) {
 					finalStatus = "cancelled"
@@ -885,8 +933,15 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 						}
 						return continuous.claim(id, x)
 					}
-					if b := allocReq.ReviewBaseline; err == nil && tg.Account.requireVacantCLI && (b == nil || b.Kind != "cli" || len(b.Endpoints) != 0 || b.Rate != 0) {
-						err = errors.New("显卡池占用状态发生变化，暂缓本次申请")
+					if b := allocReq.ReviewBaseline; err == nil && tg.Account.requireVacantCLI && !tg.Account.vacantSnapshot(b) {
+						if b != nil && b.Owner != tg.Account.vacancyOwner {
+							err = errors.New(changedOwner)
+							if continuous.dueAlert("owner:" + id) {
+								s.warnVacancyOwner(roundCtx, id)
+							}
+						} else {
+							err = errors.New("显卡池占用状态发生变化，暂缓本次申请")
+						}
 					}
 					if err == nil && continuous.blocked(id) {
 						err = context.Canceled
@@ -984,6 +1039,21 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					roundNoCapacity[out.target.Account.id] = isNoCap
 				} else {
 					roundNoCapacity[out.target.Account.id] = prev && isNoCap
+				}
+			}
+			if continuous != nil && out.invoked {
+				id := out.target.Account.id
+				if issue := inventoryIssue(out.err); issue != "" {
+					failures, first := continuous.deferInventory(id, issue)
+					if first {
+						reason := fmt.Sprintf("账号「%s」%s", out.target.Account.alias, failures.message())
+						emit("round_waiting", fmt.Sprintf("%s，%d 秒后复查。", reason, int(failures.delay().Seconds())), id, "", regionLabel, attempt)
+						notifyInventory(id, out.target.Account.alias, failures)
+					}
+					continue
+				}
+				if !errors.Is(out.err, context.Canceled) && continuous.clearInventory(id) {
+					emit("account_resumed", "已恢复读取账号清单与用量。", id, "", regionLabel, attempt)
 				}
 			}
 			if out.err != nil {
@@ -1302,7 +1372,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			saveCtx = taskCtx
 		}
 		nodeID, saveErr := s.persistWinnerNode(saveCtx, taskID, winner, req, autoKeepAlive, kaInterval, nowISO)
-		if saveErr != nil {
+		if errors.Is(saveErr, errWinnerStopped) {
+			finalStatus = "failed"
+			emitFinal("task_failed", errWinnerStopped.Error(), winner.account.id, winner.res.ColabEndpoint, winner.res.AllocatedRegion, attempt)
+			winner = nil
+		} else if saveErr != nil {
 			finalStatus = "failed"
 			if errors.Is(saveErr, context.Canceled) || saveCtx.Err() != nil {
 				finalStatus = "cancelled"

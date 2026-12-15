@@ -67,6 +67,9 @@ func runAppCLIFixture(args []string) int {
 
 	switch subCmd {
 	case "usage":
+		if _, err := os.Stat(filepath.Join(dir, "fixture-usage-failed")); err == nil {
+			return 1
+		}
 		n := 0
 		rate := 0.0
 		if sessions != "" {
@@ -75,6 +78,9 @@ func runAppCLIFixture(args []string) int {
 		}
 		if _, err := os.Stat(filepath.Join(dir, "fixture-usage-lag")); err == nil {
 			n++
+		}
+		if _, err := os.Stat(filepath.Join(dir, "fixture-usage-behind")); err == nil {
+			n, rate = 0, 0
 		}
 		fmt.Printf("Current balance: 88.5 compute units\nUsage rate: %.2f/hr\nActive assignments: %d\n", rate, n)
 		return 0

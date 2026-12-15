@@ -10,7 +10,7 @@ test("等待日志保留具体原因，续跑后在新一轮恢复竞速", () =>
   const logs = [log("task_suspended", "升级后自动续跑")];
   assert.equal(state(logs, { status: "queued" }).label, "挂起中");
   logs.push(log("task_resumed", "服务重启，自动续跑"));
-  for (const label of ["等待可用账号", "等待可用代理", "等待核对", "等待数据库恢复", "等待重试入池"]) {
+  for (const label of ["等待可用账号", "等待可用代理", "等待人工处理未定位实例", "等待核对", "等待数据库恢复", "等待重试入池"]) {
     const reason = `第 3 轮 · ${label}，30 秒后自动重试`;
     logs.push(log("round_waiting", reason));
     assert.equal(state(logs).label, label);

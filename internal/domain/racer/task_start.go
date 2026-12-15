@@ -173,7 +173,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		return RacerTaskOut{}, fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发，且只选择一个公开授权账号", ErrInvalidRacerInput)
 	}
 	if len(skipped.occupied) > 0 && (len(reqAccSet) > 0 || len(eligible) == 0 && skipped.cooling == 0) {
-		return RacerTaskOut{}, fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(skipped.occupied, "、"))
+		return RacerTaskOut{}, vacancy.conflict(skipped.occupied)
 	}
 	if len(eligible) == 0 {
 		if skipped.cooling > 0 {
@@ -258,7 +258,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 			return fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发，且只选择一个公开授权账号", ErrInvalidRacerInput)
 		}
 		if len(txSkipped.occupied) > 0 && (len(reqAccSet) > 0 || len(txEligible) == 0 && txSkipped.cooling == 0) {
-			return fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(txSkipped.occupied, "、"))
+			return vacancy.conflict(txSkipped.occupied)
 		}
 		if len(txEligible) == 0 {
 			if txSkipped.cooling > 0 {

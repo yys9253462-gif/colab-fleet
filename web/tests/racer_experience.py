@@ -215,9 +215,55 @@ class RacerBrowserTest(unittest.TestCase):
                 owner.click()
                 expect(owner).to_have_attribute("aria-pressed", "true")
                 expect(page.get_by_text("云端仍有实例或消费时不会申请", exact=False)).to_be_visible()
+                expect(page.get_by_text("核对通过后会再申请一张新卡，原池记录会保留", exact=False)).to_be_visible()
                 rounds.fill("1")
                 expect(owner).to_be_disabled()
                 self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            finally:
+                context.close()
+
+    def test_abandon_stopped_pending_winner(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, data):
+            saved = json.dumps({"Owned": {"AccountID": "removed", "Claim": {"Endpoint": "example-ep-43"}}}, separators=(",", ":"))
+            fixture_sql(data, """INSERT INTO racer_tasks
+                (id,name,mode,status,max_attempts,review_json,owner_id,owner_heartbeat_at,suspend_requested,created_at)
+                VALUES ('recover-me','等候胜卡登记','simulation','cancelled',0,?,'fixture','2026-01-01',4102444800,'2026-01-01')""", (saved,))
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                sent = []
+                path = "/api/racer/tasks/recover-me/abandon-winner"
+                page.on("request", lambda req: sent.append(req.method) if req.url.endswith(path) else None)
+                page.goto(origin + "/#/racer")
+                button = page.get_by_role("button", name="放弃待登记", exact=True)
+                expect(button).to_be_visible()
+                button.click()
+                expect(page.get_by_text("不会停止云端实例", exact=False)).to_be_visible()
+                self.assertFalse(sent)
+                with page.expect_response(lambda r: r.url.endswith(path)) as response:
+                    page.get_by_role("button", name="确认放弃", exact=True).click()
+                self.assertTrue(response.value.ok)
+                expect(button).to_have_count(0)
+                self.assertEqual(sent, ["POST"])
+                items = api.get("/api/pool/nodes", headers=headers).json()["unlocated_winners"]
+                self.assertEqual([item["endpoint"] for item in items], ["example-ep-43"])
+                page.goto(origin + "/#/gpu-pool")
+                expect(page.get_by_text("云端实例未定位", exact=False)).to_be_visible()
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            finally:
+                context.close()
+
+    def test_unlocated_endpoint_after_account_removed(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            view = api.get("/api/pool/nodes", headers=headers).json()
+            view["unlocated_winners"] = [{"endpoint": "example-ep-43", "created_at": "2026-12-15T00:00:00Z"}]
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                page.route("**/api/pool/nodes", lambda r: r.fulfill(json=view))
+                page.goto(origin + "/#/gpu-pool")
+                expect(page.get_by_text("example-ep-43", exact=True)).to_be_visible()
+                expect(page.get_by_text("云端实例未定位", exact=False)).to_be_visible()
             finally:
                 context.close()
 
@@ -383,9 +429,9 @@ class RacerBrowserTest(unittest.TestCase):
                     self.assertEqual(payload["gpu_priority"], ["L4-24GB", "T4-16GB"])
                     self.assertEqual(payload["max_attempts"], 0)
                     notice = "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放"
-                    expect(page.get_by_text(notice, exact=False).first).to_be_visible()
+                    expect(page.get_by_text(notice, exact=False)).to_have_count(0)
                     reply, _ = click_post(page, page.get_by_role("button", name="立即停止"), "/api/racer/stop")
-                    self.assertIn(notice, reply["message"])
+                    self.assertNotIn(notice, reply["message"])
                     task = wait_for_task(api, headers, started["id"], "cancelled")
                     self.assertFalse(task.get("winner_node_id"))
                     # 显式清除本地夹具的冷却，再从已停止的历史任务独立重试。
