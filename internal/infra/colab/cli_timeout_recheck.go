@@ -151,8 +151,8 @@ func (r *AllocationReceipt) baselineMatches(b *cliBillingBaseline, local map[str
 		}
 	}
 	for name, row := range local {
-		// 本地别名可能尚未清除。仅对仍在云端清单中的端点校验会话归属。
-		if server, ok := b.known[row.Endpoint]; ok && server != name {
+		// 经锁内检查后仍保留的别名都必须在云端清单中找到精确匹配。
+		if server, ok := b.known[row.Endpoint]; !ok || server != name {
 			return false
 		}
 	}

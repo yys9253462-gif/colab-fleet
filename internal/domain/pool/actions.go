@@ -614,10 +614,10 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						return err
 					}
 				}
-				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费并重新开启自动保活。
+				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费，保留手动保活选择。
 				if before.status == "stopped" {
 					err := tx.QueryRowContext(ctx, `UPDATE pool_nodes SET status='running', stopped_at='', created_at=?, updated_at=?,
-						last_heartbeat_at=?, keep_alive_enabled=1, last_keep_alive_at=?,
+						last_heartbeat_at=?, keep_alive_enabled=COALESCE(keep_alive_manual,1), last_keep_alive_at=CASE WHEN keep_alive_manual=0 THEN last_keep_alive_at ELSE ? END,
 						heartbeat_failed_at=NULL, last_keep_alive_error=NULL,
 						colab_presence_revision=colab_presence_revision+1, cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name),
 						runtime_started_at=COALESCE(runtime_started_at, NULLIF(?, '')) WHERE id=? AND account_id=?
@@ -643,7 +643,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				// 历史遗留的游离卡仍采用原有升级逻辑，回执引用其已登记的节点。
 				var upgradedID string
 				upErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
-					SET status = 'running', stopped_at = '', keep_alive_enabled = 1, last_keep_alive_at = ?, note = '',
+					SET status = 'running', stopped_at = '', keep_alive_enabled = COALESCE(keep_alive_manual,1), last_keep_alive_at = CASE WHEN keep_alive_manual=0 THEN last_keep_alive_at ELSE ? END, note = '',
 					    name = CASE WHEN name LIKE '游离实例%' THEN ? ELSE name END,
 					    allocated_region = COALESCE(NULLIF(allocated_region, ''), ?),
 					    cli_session_name = COALESCE(NULLIF(cli_session_name, ''), NULLIF(?, '')),

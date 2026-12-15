@@ -116,6 +116,7 @@ func allocateWithColabClient(ctx context.Context, cli *colab.Client, tok string,
 				return nil, errors.New("Google 返回了已经存在的运行时，本次申请没有新建实例。请在账号池同步后查看。")
 			}
 			// 即使同毫秒 ctx 恰好已被其他胜出路取消，也必须返回已拿到的 assignRes 交由上层立刻补释并计入重复释放统计！
+			req.WebRound.Assigned(req.AccountID, assignRes.Endpoint)
 			if err := claim.confirm(req, assignRes.Endpoint); err != nil {
 				attempt.failed(err, false)
 				return nil, err

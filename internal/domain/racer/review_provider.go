@@ -11,11 +11,12 @@ type ReviewProvider interface {
 }
 
 type ReviewRequest struct {
-	MeasureFirst []string // 前轮排队未实测的端点，按等待顺序先测。
-	AccountID    string
-	Mode         string
-	Claims       []ReviewClaim
-	Baseline     *ReviewSnapshot
+	manualEndpoint string
+	MeasureFirst   []string // 前轮排队未实测的端点，按等待顺序先测。
+	AccountID      string
+	Mode           string
+	Claims         []ReviewClaim
+	Baseline       *ReviewSnapshot
 }
 
 // ReviewClaim 可在申请前写入并在重启后恢复。不能包含凭据、地址或响应正文。

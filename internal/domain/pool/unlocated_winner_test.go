@@ -9,7 +9,7 @@ func TestR43UnlocatedWinnerSurvivesAccountRemoval(t *testing.T) {
 	e := newPoolTestEnv(t)
 	for _, mode := range []string{"live", "simulation"} {
 		raw, _ := json.Marshal(map[string]string{"account_id": "deleted", "mode": mode, "endpoint": mode + "-ep"})
-		if _, err := e.store.SQL.Exec("INSERT INTO audit_logs(id,action,resource,status,metadata_json,created_at) VALUES(?,'racer.winner_unlocated',?,'warning',?,'2026-01-01')", mode, "task-"+mode, string(raw)); err != nil {
+		if _, err := e.store.SQL.Exec("INSERT INTO audit_logs(id,action,resource,status,metadata_json,created_at) VALUES(?,'racer.winner_unlocated',?,'warning',?,?)", mode, "task-"+mode, string(raw), e.svc.nowISO()); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -249,6 +249,15 @@ class RacerBrowserTest(unittest.TestCase):
                 self.assertEqual([item["endpoint"] for item in items], ["example-ep-43"])
                 page.goto(origin + "/#/gpu-pool")
                 expect(page.get_by_text("云端实例未定位", exact=False)).to_be_visible()
+                close = page.get_by_role("button", name="已核对，关闭提示", exact=True)
+                expect(close).to_be_visible()
+                with page.expect_response(lambda r: r.url.endswith("/acknowledge")) as ack:
+                    close.click()
+                self.assertTrue(ack.value.ok)
+                expect(close).to_have_count(0)
+                page.reload()
+                expect(page.get_by_text("管理显卡", exact=True)).to_be_visible()
+                expect(page.get_by_text("云端实例未定位", exact=False)).to_have_count(0)
                 self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
             finally:
                 context.close()
@@ -264,6 +273,34 @@ class RacerBrowserTest(unittest.TestCase):
                 page.goto(origin + "/#/gpu-pool")
                 expect(page.get_by_text("example-ep-43", exact=True)).to_be_visible()
                 expect(page.get_by_text("云端实例未定位", exact=False)).to_be_visible()
+            finally:
+                context.close()
+
+    def test_registered_email_change_needs_confirmation(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            owner = add_account(api, headers, "email-edit")
+            view = api.get("/api/accounts", headers=headers).json()
+            view["items"][0].update(active_gpu_count=1, cli_managed=False)
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                page.route("**/api/accounts", lambda r: r.fulfill(json=view))
+                page.goto(origin + "/#/accounts")
+                page.get_by_role("button", name="编辑", exact=True).first.click()
+                email = page.locator("#acc-email-input")
+                email.fill("other@example.invalid")
+                consent = page.get_by_role("checkbox", name=re.compile("确认变更登记邮箱"))
+                expect(consent).to_be_visible()
+                save = page.get_by_role("button", name="保存账号", exact=True)
+                expect(save).to_be_disabled()
+                consent.check()
+                email.fill("verified@example.invalid")
+                expect(consent).not_to_be_checked()
+                consent.check()
+                with page.expect_response(lambda r: r.request.method == "PATCH" and r.url.endswith("/api/accounts/" + owner)) as res:
+                    save.click()
+                self.assertTrue(res.value.ok)
+                self.assertTrue(res.value.request.post_data_json.get("confirm_node_owner_change"))
             finally:
                 context.close()
 
@@ -428,7 +465,7 @@ class RacerBrowserTest(unittest.TestCase):
                     started, payload = click_post(page, start, "/api/racer/start")
                     self.assertEqual(payload["gpu_priority"], ["L4-24GB", "T4-16GB"])
                     self.assertEqual(payload["max_attempts"], 0)
-                    notice = "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放"
+                    notice = "停止前已抢到的卡会入池"
                     expect(page.get_by_text(notice, exact=False)).to_have_count(0)
                     reply, _ = click_post(page, page.get_by_role("button", name="立即停止"), "/api/racer/stop")
                     self.assertNotIn(notice, reply["message"])

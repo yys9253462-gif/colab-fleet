@@ -53,6 +53,31 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		return out, nil
 	})
 
+	type acknowledgeWinnerInput struct {
+		Authorization string `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
+		ID            string `path:"id" maxLength:"128" doc:"未定位实例提示编号"`
+	}
+	type acknowledgeWinnerOutput struct {
+		Body struct {
+			OK bool `json:"ok"`
+		}
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "acknowledge-unlocated-winner", Method: http.MethodPost,
+		Path:    "/api/pool/unlocated-winners/{id}/acknowledge",
+		Summary: "确认已核对并关闭未定位实例提示，不执行云端停机", Tags: []string{"显卡池"},
+	}, func(ctx context.Context, input *acknowledgeWinnerInput) (*acknowledgeWinnerOutput, error) {
+		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
+			return nil, err
+		}
+		if err := svc.acknowledgeWinner(ctx, input.ID); err != nil {
+			return nil, mapPoolError(err)
+		}
+		out := &acknowledgeWinnerOutput{}
+		out.Body.OK = true
+		return out, nil
+	})
+
 	type createSSHInput struct {
 		Authorization string               `header:"Authorization" doc:"管理员会话令牌（Bearer）"`
 		Body          CreateSSHNodeRequest `json:"body"`

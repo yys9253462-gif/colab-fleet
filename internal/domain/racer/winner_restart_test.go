@@ -89,7 +89,12 @@ func TestR42StoppedWinnerRechecksBeforeRelease(t *testing.T) {
 
 func stopWithWinner(t *testing.T) (*autoAllocator, *racerTestEnv, string, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
-	a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}}
+	return stopWithWinnerHook(t, nil)
+}
+
+func stopWithWinnerHook(t *testing.T, release func(ReleaseRequest) (bool, error)) (*autoAllocator, *racerTestEnv, string, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	a := &autoAllocator{scriptedAllocator: &scriptedAllocator{}, stop: release}
 	e := newRacerTestEnv(t, a, nil)
 	var starts, reviews atomic.Int32
 	card := func() *AllocateResult {

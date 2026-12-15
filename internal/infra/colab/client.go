@@ -446,7 +446,7 @@ func (c *Client) doTunnelRequestWithReceipt(ctx context.Context, method, path st
 	}
 	defer resp.Body.Close()
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	rawBody, err := receipt.readReply(resp, 2<<20)
 	if err != nil {
 		return nil, fmt.Errorf("读取谷歌隧道接口响应失败: %w", err)
 	}

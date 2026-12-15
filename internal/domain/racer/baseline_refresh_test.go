@@ -144,7 +144,7 @@ func TestR42StopExplainsWinnerRetention(t *testing.T) {
 			t.Fatal(err)
 		}
 		res, err := e.svc.StopTask(t.Context(), id, "test")
-		if err != nil || res.StoppedCount != 1 || !strings.Contains(res.Message, "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放") {
+		if err != nil || res.StoppedCount != 1 || !strings.Contains(res.Message, "停止前已抢到的卡会入池。保活优先沿用显卡池的手动设置") {
 			t.Errorf("缺少胜卡去向提示 %q %v", res.Message, err)
 		}
 	}

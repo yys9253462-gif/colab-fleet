@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -435,6 +436,29 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			return execErr
 		}
 
+		if emailChanged {
+			// 老版未定位提示未保存原身份。变更与登记同时提交，不回写旧审计，也不记录邮箱。
+			if _, err := tx.ExecContext(ctx, `INSERT INTO audit_logs(id,actor,action,resource,status,detail,created_at)
+ VALUES(?,?,'account.registered_email_changed',?,'ok','登记邮箱已变更，原身份未定位实例需人工核对',?)`, "aud-"+uuid.NewString(), actor, accountID, s.now().UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			// 仅在管理员明确变更登记邮箱时允许改写已有身份。拒绝时回滚同一事务中的账号更新。
+			const activeCloud = "account_id=? AND mode='live' AND source_type='colab' AND status IN ('running','warm','orphan')"
+			if !input.ConfirmNodeOwnerChange {
+				var bound bool
+				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE "+activeCloud+")", accountID).Scan(&bound); err != nil {
+					return err
+				}
+				if bound {
+					return fmt.Errorf("%w：请先核对原邮箱的云端会话，并确认修改关联显卡的登记身份", ErrConflict)
+				}
+			} else {
+				hash := core.HashToken(strings.ToLower(strings.TrimSpace(email)))
+				if _, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET account_owner_hash=?,updated_at=? WHERE "+activeCloud, hash, nowISO, accountID); err != nil {
+					return err
+				}
+			}
+		}
 		item, qErr := s.readAccountView(ctx, tx, accountID, now, true)
 		if qErr != nil {
 			return qErr

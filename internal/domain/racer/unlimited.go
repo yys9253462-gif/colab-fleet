@@ -25,19 +25,23 @@ func cannotIdentify(card *AllocateResult) bool {
 
 // 仅持久化判断申请归属所需的线索。实例连接参数、令牌和原始响应不得写进任务。
 type reviewRecord struct {
-	Inventory inventoryFailures `json:",omitzero"`
-	Baseline  *ReviewSnapshot
-	Claims    []ReviewClaim
-	Isolated  bool
-	Until     time.Time
-	Unknown   int
-	Hardware  map[string]hardwareFailure `json:",omitempty"`
-	A100Wait  map[string]measurementWait `json:",omitempty"`
-	Deferred  []string                   `json:",omitempty"`
-	Measuring map[string]bool            `json:",omitempty"`
+	ManualEndpoint string            `json:",omitempty"`
+	Inventory      inventoryFailures `json:",omitzero"`
+	ReleasedAt     time.Time         `json:",omitzero"`
+	Baseline       *ReviewSnapshot
+	Claims         []ReviewClaim
+	Isolated       bool
+	Until          time.Time
+	Unknown        int
+	Hardware       map[string]hardwareFailure `json:",omitempty"`
+	A100Wait       map[string]measurementWait `json:",omitempty"`
+	Deferred       []string                   `json:",omitempty"`
+	Measuring      map[string]bool            `json:",omitempty"`
 }
 
 type reviewOutcome struct {
+	stable    int
+	gate      error
 	inventory inventoryFailures
 	id        string
 	cards     []*AllocateResult
@@ -154,7 +158,7 @@ func (c *continuousRun) restore(req StartRacerRequest) error {
 				continue
 			}
 			rec.Claims = slices.DeleteFunc(rec.Claims, func(claim ReviewClaim) bool { return claim.Resolved })
-			rec.Isolated = len(rec.Claims) > 0 || rec.Inventory.isolated()
+			rec.Isolated = rec.ManualEndpoint != "" || len(rec.Claims) > 0 || rec.Inventory.isolated()
 			if !rec.Isolated && (c.owned == nil || c.owned.AccountID != id) {
 				rec.Baseline = nil
 				rec.Measuring = nil
@@ -238,7 +242,18 @@ func (c *continuousRun) query(ctx context.Context, q ReviewRequest) (ReviewSnaps
 	}
 	check, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
-	return c.provider.ReviewAllocation(check, q)
+	snap, err := c.provider.ReviewAllocation(check, q)
+	if err == nil && q.manualEndpoint != "" {
+		if slices.Contains(snap.Endpoints, q.manualEndpoint) {
+			snap.Uncertain = true
+		}
+		for _, card := range snap.Owned {
+			if card != nil && card.ColabEndpoint == q.manualEndpoint {
+				return ReviewSnapshot{}, errors.New("原胜卡仍待人工核对")
+			}
+		}
+	}
+	return snap, err
 }
 func matchesBaseline(s ReviewSnapshot, base *ReviewSnapshot) bool {
 	if s.Uncertain || len(s.Owned) != 0 || s.Rate < 0 || math.IsInf(s.Rate, 0) || math.IsNaN(s.Rate) {
@@ -266,7 +281,7 @@ func (c *continuousRun) request(id string) ReviewRequest {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(id)
-	return ReviewRequest{MeasureFirst: slices.Clone(r.Deferred), AccountID: id, Mode: c.mode, Baseline: r.Baseline, Claims: slices.Clone(r.Claims)}
+	return ReviewRequest{manualEndpoint: r.ManualEndpoint, MeasureFirst: slices.Clone(r.Deferred), AccountID: id, Mode: c.mode, Baseline: r.Baseline, Claims: slices.Clone(r.Claims)}
 }
 
 // 同一账号的并发出口通过 OnceValue 共享本轮快照，跨轮只保留未闭合申请的原始基线。
@@ -288,8 +303,8 @@ func (c *continuousRun) prepare(ctx context.Context, id string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(err, colab.ErrAuth) || errors.Is(err, colab.ErrBillingRestricted) {
-			return err
+		if gate := WebAccountError(err); gate != nil {
+			return gate
 		}
 		if len(q.Claims) == 0 {
 			return colab.ErrAllocationPreflight
@@ -373,7 +388,7 @@ func (c *continuousRun) wait(delay time.Duration) bool {
 // 核对与其他账号的申请独立进行。只有三个连续相符的读数才能消除未分配疑虑。
 func (c *continuousRun) startReviews() {
 	for id, r := range c.records {
-		if r.Inventory.Kind != "" && len(r.Claims) == 0 && !c.checking[id] {
+		if r.ManualEndpoint == "" && r.Inventory.Kind != "" && len(r.Claims) == 0 && !c.checking[id] {
 			if !r.Until.After(c.svc.nowUTC()) {
 				r.Isolated = false
 				r.Until = time.Time{}
@@ -399,8 +414,19 @@ func (c *continuousRun) review(q ReviewRequest) {
 	for c.ctx.Err() == nil {
 		started := time.Now()
 		snap, err := c.query(c.ctx, q)
-		failures.observe(inventoryIssue(inventoryError(snap, err)))
+		c.mu.Lock()
+		releasedAt := c.record(q.AccountID).ReleasedAt
+		c.mu.Unlock()
+		failures.observe(inventoryIssue(inventoryError(snap, err)), releasedAt, c.svc.nowUTC())
 		out := reviewOutcome{id: q.AccountID, reason: "暂未取得一致的云端实例与计费记录", inventory: failures}
+		delay := failures.delay() - time.Since(started)
+		if gate := WebAccountError(err); gate != nil {
+			out.gate = gate
+			delay = 10 * time.Minute
+			if limit, ok := gate.(*RateLimitError); ok {
+				delay = time.Duration(limit.CooldownSeconds) * time.Second
+			}
+		}
 		if err == nil {
 			out.cards = snap.Owned
 			out.bound = snap.BoundClaims
@@ -412,6 +438,7 @@ func (c *continuousRun) review(q ReviewRequest) {
 				}
 				prior = snap
 				stable++
+				out.stable = stable
 				out.reason = fmt.Sprintf("清单与计费已连续 %d/3 次符合申请前基线", stable)
 				out.clear = stable == 3
 				if out.clear {
@@ -431,7 +458,7 @@ func (c *continuousRun) review(q ReviewRequest) {
 		if out.clear || len(out.cards) > 0 {
 			return
 		}
-		if !sleepWithCancel(c.ctx, max(time.Second, failures.delay()-time.Since(started))) {
+		if !sleepWithCancel(c.ctx, max(time.Second, delay)) {
 			return
 		}
 	}
@@ -458,15 +485,26 @@ func (c *continuousRun) checkStatus() (bool, error) {
 	return status == "cancelled" || owner != c.owner || lease > 0, nil
 }
 func (c *continuousRun) released(id, ep string) {
+	c.finishEndpoint(id, ep, false)
+}
+
+// 已被显卡池纳管或清单里消失的端点只清理线索，不得为未核实的退卡开启宽限期。
+func (c *continuousRun) finishEndpoint(id, ep string, confirmed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(id)
+	if confirmed {
+		r.ReleasedAt = c.svc.nowUTC()
+		if r.Inventory.Kind == countConflict || r.Inventory.Kind == rateConflict {
+			r.Inventory = inventoryFailures{Kind: releaseGrace}
+		}
+	}
 	delete(r.Measuring, ep)
 	delete(r.A100Wait, ep)
 	r.Deferred = slices.DeleteFunc(r.Deferred, func(k string) bool { return k == ep })
 	prior := len(r.Claims)
 	r.Claims = slices.DeleteFunc(r.Claims, func(x ReviewClaim) bool { return x.Endpoint == ep && ep != "" })
-	if len(r.Claims) != prior && c.saveLocked(c.ctx) != nil {
+	if (confirmed || len(r.Claims) != prior) && c.saveLocked(c.ctx) != nil {
 		r.Isolated = true
 	}
 }
@@ -498,7 +536,10 @@ func (c *continuousRun) limitDelay(d time.Duration) time.Duration {
 func (c *continuousRun) cooldown(id string, d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.record(id).Until = c.svc.nowUTC().Add(d)
+	r := c.record(id)
+	if until := c.svc.nowUTC().Add(d); until.After(r.Until) {
+		r.Until = until
+	}
 	if c.saveLocked(c.ctx) != nil {
 		c.record(id).Isolated = true
 	}
@@ -560,7 +601,7 @@ func (c *continuousRun) bind(item reviewOutcome) bool {
 
 // 另一账号抢先胜出时，收齐已有的复核结果，补查同轮刚被隔离、尚未来得及启动轮询的账号。
 // 每个账号只读一次，未知结果保留原始待核对告警，不据此盲目结束任何实例。
-func (c *continuousRun) finishReviews(parent context.Context) []reviewOutcome {
+func (c *continuousRun) finishReviews(parent context.Context, delayedWeb map[string]bool) []reviewOutcome {
 	c.stop()
 	c.wg.Wait()
 	c.ctx, c.stop = context.WithCancel(parent)
@@ -581,6 +622,9 @@ func (c *continuousRun) finishReviews(parent context.Context) []reviewOutcome {
 	var mu sync.Mutex
 	limit := make(chan struct{}, 4)
 	for id, r := range c.records {
+		if _, skip := delayedWeb[id]; skip {
+			continue
+		}
 		if !r.Isolated || got[id] || len(r.Claims) == 0 {
 			continue
 		}
@@ -620,6 +664,7 @@ func (c *continuousRun) closeReview(item reviewOutcome) bool {
 	r.Isolated = len(r.Claims) > 0
 	if !r.Isolated {
 		r.Baseline = nil
+		r.ManualEndpoint = ""
 		r.Measuring = nil
 		r.Deferred = nil
 		r.A100Wait = nil

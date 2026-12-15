@@ -89,7 +89,11 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 				Status, Message string
 			}
 		}
-		decodeErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&response)
+		raw, readErr := receipt.readReply(resp, 64<<10)
+		if readErr != nil {
+			return fmt.Errorf("读取 Colab REST %s 错误响应失败: %w", path, readErr)
+		}
+		decodeErr := json.Unmarshal(raw, &response)
 		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, response.Error.Status+" "+response.Error.Message)
 		if decodeErr == nil && resp.StatusCode == http.StatusNotFound {
 			status, code := response.Error.Status, response.Error.Code
@@ -103,12 +107,9 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 	}
 	// 读到完整 JSON 仍可能在响应结束前断流。只有完整接收后才能判作业务响应异常。
 	const maxBody = 4 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	raw, err := receipt.readReply(resp, maxBody)
 	if err != nil {
 		return fmt.Errorf("读取 Colab REST %s 响应失败: %w", path, err)
-	}
-	if len(raw) > maxBody {
-		return fmt.Errorf("%w：Colab REST %s 响应超出大小限制", ErrInvalidAllocationReply, path)
 	}
 	if err := json.Unmarshal(raw, destination); err != nil {
 		return fmt.Errorf("%w：Colab REST %s 响应无效: %w", ErrInvalidAllocationReply, path, err)

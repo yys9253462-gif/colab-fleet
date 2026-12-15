@@ -41,7 +41,7 @@ func (s *Service) persistWinnerNode(
 	if w.res.ProxyToken != "" {
 		enc, encErr := s.encryptWinnerProxyToken(w.res.ProxyToken)
 		if encErr != nil {
-			return "", fmt.Errorf("加密胜出节点代理令牌失败: %w", encErr)
+			return "", fmt.Errorf("%w: %w", errWinnerEncryption, encErr)
 		}
 		encToken = enc
 		tokenExpiresAt = w.res.ProxyTokenExpiresAt
@@ -100,10 +100,8 @@ func (s *Service) persistWinnerNode(
 				return context.Canceled
 			}
 			if mode == string(core.ModeLive) {
-				if w.res.ManagedCLI {
-					if err := pool.BindNodeOwner(ctx, tx, w.account.id, w.res.ColabEndpoint, ""); err != nil {
-						return err
-					}
+				if err := pool.BindNodeOwner(ctx, tx, w.account.id, w.res.ColabEndpoint, ""); err != nil {
+					return err
 				}
 				if err := pool.RecalculateAccountBurnRateInTx(ctx, tx, w.account.id, mode, nowISO); err != nil {
 					return err
@@ -146,6 +144,7 @@ func (s *Service) persistWinnerNode(
 					    gpu_type=COALESCE(?, gpu_type),
 					    vram_total_gb=COALESCE(?, vram_total_gb),
 					    status='running',
+					    keep_alive_enabled=COALESCE(keep_alive_manual,CASE WHEN ?=0 THEN 0 ELSE keep_alive_enabled END),
 					    lock_holder=COALESCE(?, lock_holder),
 					    locked_at=COALESCE(?, locked_at),
 					    allocated_region=COALESCE(?, allocated_region),
@@ -160,7 +159,7 @@ func (s *Service) persistWinnerNode(
 					    updated_at=?
 					WHERE id=? AND status!='stopped'`,
 					nodeName, zeroCUFlag, refreshedRate, measuredLabel, measuredGB,
-					holderArg, lockedAtArg, regionArg,
+					kaFlag, holderArg, lockedAtArg, regionArg,
 					w.res.EndpointURL, w.res.ProxyURL,
 					encToken, encToken, encToken, tokenExpiresAt,
 					w.res.JupyterKernelID, w.res.NotebookHash, w.res.CLISessionName,
@@ -382,6 +381,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 }
 
 type accountAvailability struct {
+	nextReady   time.Duration
 	zeroBalance int
 	cooling     int
 	occupied    []string
@@ -478,6 +478,11 @@ func (s *Service) loadEligibleAccountsWithReader(
 		}
 		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {
 			skipped.cooling++
+			if until, err := time.Parse(time.RFC3339, a.cooldownUntil); err == nil {
+				if d := time.Until(until); d > 0 && (skipped.nextReady == 0 || d < skipped.nextReady) {
+					skipped.nextReady = d
+				}
+			}
 			*cooldownSkips++
 			emit("account_cooldown_skip", fmt.Sprintf("账号「%s」处于限流冷却期，已自动跳过", a.alias), a.id, "", "", attempt)
 			continue

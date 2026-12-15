@@ -164,9 +164,22 @@ func (g *cliLateGuard) clean(ctx context.Context, p *CLIProfile, dial DialContex
 }
 
 func (p *CLIProfile) checkLateBeforeBaseline(ctx context.Context, dial DialContextFunc, rows []CLIListedSession, local map[string]CLIListedSession, receipt *AllocationReceipt) ([]CLIListedSession, error) {
+	if receipt.canReview() {
+		if err := p.checkLocalAliases(ctx, local, rows); err != nil {
+			return nil, err
+		}
+	}
 	fresh, err := p.lateGuard(ctx).clean(ctx, p, dial, rows, local, receipt)
 	if err != nil {
 		return nil, fmt.Errorf("%w；超时后出现新会话，未能安全确认归属或释放，请先核对显卡池", ErrRuntimeCleanupUnconfirmed)
+	}
+	// 同一把账号锁内已双查释放的迟到卡，不再属于下一次快照。
+	if receipt != nil {
+		for _, s := range receipt.LateReleases {
+			if local[s.Name].Endpoint == s.Endpoint {
+				delete(local, s.Name)
+			}
+		}
 	}
 	return fresh, nil
 }

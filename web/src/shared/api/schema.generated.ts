@@ -1176,6 +1176,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pool/unlocated-winners/{id}/acknowledge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** 确认已核对并关闭未定位实例提示，不执行云端停机 */
+        post: operations["acknowledge-unlocated-winner"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/proxies/nodes": {
         parameters: {
             query?: never;
@@ -2500,6 +2517,8 @@ export interface components {
             clear_cooldown?: boolean;
             /** @description 是否显式清空该账号的独立出口代理 */
             clear_proxy?: boolean;
+            /** @description 明确确认修改登记邮箱及在用云端节点的绑定身份 */
+            confirm_node_owner_change?: boolean;
             /** @description 更新托管的 OAuth 凭据对象 */
             credentials_json?: {
                 [key: string]: unknown;
@@ -2518,6 +2537,9 @@ export interface components {
             storage_account_id?: string;
             /** @description 新的订阅档位 */
             tier?: string;
+        };
+        AcknowledgeWinnerOutputBody: {
+            ok: boolean;
         };
         AddBatchInput: {
             /**
@@ -4321,9 +4343,6 @@ export interface components {
             /** @description 操作是否成功 */
             ok: boolean;
         };
-        OkOutBody1: {
-            ok: boolean;
-        };
         OnboardingStateOut: {
             /** @description 是否已完成新手向导 */
             completed: boolean;
@@ -6107,6 +6126,8 @@ export interface components {
             created_at: string;
             /** @description 需到官方会话核对的实例端点 */
             endpoint: string;
+            /** @description 仅用于确认此条提示的审计编号 */
+            notice_id: string;
         };
         UpdateNodeInput: {
             /** @description 是否启用该代理节点 */
@@ -9286,6 +9307,41 @@ export interface operations {
             };
         };
     };
+    "acknowledge-unlocated-winner": {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description 管理员会话令牌（Bearer） */
+                Authorization?: string;
+            };
+            path: {
+                /** @description 未定位实例提示编号 */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AcknowledgeWinnerOutputBody"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+        };
+    };
     "get-proxies-nodes": {
         parameters: {
             query?: {
@@ -11610,7 +11666,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["OkOutBody1"];
+                    "application/json": components["schemas"]["OkOutBody"];
                 };
             };
             /** @description Error */

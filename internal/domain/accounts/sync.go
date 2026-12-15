@@ -247,7 +247,8 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		return nil, err
 	}
 
-	snapshotStarted := formatISOUTC(s.now())
+	snapshotAt := s.now()
+	snapshotStarted := formatISOUTC(snapshotAt)
 	var cutoff string
 	if publicV1Beta || profileDir != "" {
 		cutoff = snapshotStarted
@@ -267,6 +268,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			candidates = append(candidates, node)
 		}
 	}
+	notices, err := pool.WinnerNoticesForSync(ctx, s.store.Reader(), accountID, email, snapshotAt)
+	if err != nil {
+		return nil, err
+	}
 	ccuInfo, err := colabClient.GetCCUInfo(ctx, accessToken)
 	if err != nil {
 		return nil, err
@@ -277,6 +282,9 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	}
 	if publicV1Beta {
 		assignments, err = confirmPublicListOmissions(ctx, colabClient, accessToken, assignments, candidates)
+		if err == nil && len(notices) > 0 {
+			notices = confirmMissingPublicNotices(ctx, colabClient, accessToken, assignments, candidates, notices)
+		}
 	} else {
 		var endpoints map[string]bool
 		endpoints, err = colab.LegacyInventoryEndpoints(ccuInfo, assignments)
@@ -400,7 +408,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 				scanErr = sql.ErrNoRows
 			}
 			if scanErr == nil && existingID != "" {
-				// 待复核卡仍在云端时复活为 running，必须同步恢复自动保活开关并清空历史心跳失败标记（与扫描复活一致）；
+				// 待复核卡仍在云端时复活为 running，恢复用户的保活选择并清空历史心跳失败标记（与扫描复活一致）；
 				// 上次停机可能已经结算，重新纳管只重置本地计费起点，真实开卡时间 runtime_started_at 仍沿用。
 				stoppedAtClearSQL := ""
 				if hasStoppedAt {
@@ -413,7 +421,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 					     vram_total_gb = CASE WHEN ? AND gpu_type IN ('A100-40GB','A100-80GB') AND vram_total_gb>0 THEN vram_total_gb ELSE ? END,
 					     created_at = CASE WHEN status='stopped' THEN ? ELSE created_at END,
 					     status = CASE WHEN status='stopped' THEN 'running' ELSE status END,
-					     keep_alive_enabled = CASE WHEN status='stopped' THEN 1 ELSE keep_alive_enabled END,
+					     keep_alive_enabled = CASE WHEN status='stopped' THEN COALESCE(keep_alive_manual,1) ELSE keep_alive_enabled END,
 					     heartbeat_failed_at = CASE WHEN status='stopped' THEN NULL ELSE heartbeat_failed_at END,
 					     `+stoppedAtClearSQL+`cu_per_hour = CASE WHEN zero_cu_t4=0 THEN ? WHEN ? THEN 0 ELSE cu_per_hour END,
 					     colab_presence_revision = colab_presence_revision + 1,
@@ -483,6 +491,9 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			return err
 		}
 
+		if err := pool.CloseMissingWinnerNotices(ctx, tx, accountID, email, notices, remoteEndpoints, now); err != nil {
+			return err
+		}
 		if ccuInfo.BalanceUnavailable {
 			if err := pool.RecalculateAccountBurnRateInTx(ctx, tx, accountID, string(core.ModeLive), nowISO); err != nil {
 				return err
@@ -618,6 +629,35 @@ func activeReconcileNodes(ctx context.Context, store sqlExecutor, accountID stri
 		locals = append(locals, item)
 	}
 	return locals, rows.Err()
+}
+
+// 未入池的公开运行时没有可用的官方计费计数。列表漏列时必须再按端点核实一次，
+// 只有明确返回不存在才可关闭提示。暂时无法核对不应阻塞其他节点同步。
+func confirmMissingPublicNotices(ctx context.Context, client ColabAPI, token string, assignments []colab.ListedAssignment, candidates []reconcileNode, notices []pool.UnlocatedWinner) []pool.UnlocatedWinner {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	absent := make(map[string]bool)
+	// confirmPublicListOmissions 已逐个核实候选端点，可见的都已补回清单。
+	for _, n := range candidates {
+		absent[n.ep] = true
+	}
+	for _, item := range assignments {
+		absent[item.Endpoint] = false
+	}
+	getter, ok := client.(interface {
+		GetAssignment(context.Context, string, string) (*colab.ListedAssignment, error)
+	})
+	var confirmed []pool.UnlocatedWinner
+	for _, n := range notices {
+		if _, checked := absent[n.Endpoint]; !checked && ok && ctx.Err() == nil {
+			item, err := getter.GetAssignment(ctx, token, n.Endpoint)
+			absent[n.Endpoint] = err == nil && item == nil
+		}
+		if absent[n.Endpoint] {
+			confirmed = append(confirmed, n)
+		}
+	}
+	return confirmed
 }
 
 // A partial public list cannot establish that a billable runtime was deleted.

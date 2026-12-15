@@ -16,7 +16,7 @@ import (
 // 只保存身份与已核实规格，连接信息及凭据由恢复时的官方清单提供。
 type pendingWinner struct {
 	WonAt                     time.Time
-	ReleaseUntil              time.Time
+	Releasing                 bool `json:",omitempty"`
 	AccountID                 string
 	Claim                     ReviewClaim
 	GPUType                   string
@@ -57,7 +57,7 @@ func (c *continuousRun) pinWinner(w *winnerEntry) error {
 }
 
 // 入池事务同时移除这张卡的标记，保留同轮其他仍要核对的回执。
-func (c *continuousRun) afterWinnerCommit() string {
+func (c *continuousRun) afterWinnerCommit(delayedWeb map[string]bool) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.owned == nil {
@@ -66,9 +66,16 @@ func (c *continuousRun) afterWinnerCommit() string {
 	records := make(map[string]*reviewRecord, len(c.records))
 	for id, r := range c.records {
 		records[id] = r
-		if id == c.owned.AccountID {
+		priorIsolation, delayed := delayedWeb[id]
+		if id == c.owned.AccountID || delayed {
 			item := *r
-			item.Claims = slices.DeleteFunc(slices.Clone(r.Claims), func(x ReviewClaim) bool { return x.Endpoint == c.owned.Claim.Endpoint })
+			if id == c.owned.AccountID {
+				item.Claims = slices.DeleteFunc(slices.Clone(r.Claims), func(x ReviewClaim) bool { return x.Endpoint == c.owned.Claim.Endpoint })
+			}
+			if delayed {
+				// 仅在胜卡事务提交时去掉补查中断带来的临时隔离，未闭合线索原样保留。
+				item.Isolated = priorIsolation
+			}
 			records[id] = &item
 		}
 	}
@@ -122,8 +129,7 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 	started := time.Now()
 	for ctx.Err() == nil {
 		if c.recoveryRemaining() <= 0 {
-			c.finishUnlocated("补登记已达 30 分钟上限")
-			return nil, false
+			return nil, c.finishUnlocated("补登记已达 30 分钟上限")
 		}
 		_, lost, _, err := c.checkWinner(ctx)
 		if lost {
@@ -134,8 +140,7 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 		if err == nil {
 			err = c.svc.store.Reader().QueryRowContext(ctx, `SELECT alias,EXISTS(SELECT 1 FROM pool_nodes WHERE mode=? AND source_type='colab' AND account_id=? AND colab_endpoint=? AND status='stopped') FROM accounts WHERE id=?`, c.mode, p.AccountID, p.Claim.Endpoint, p.AccountID).Scan(&alias, &stopped)
 			if errors.Is(err, sql.ErrNoRows) {
-				c.finishUnlocated("原账号已删除")
-				return nil, false
+				return nil, c.finishUnlocated("原账号已删除")
 			}
 			if stopped {
 				c.released(p.AccountID, p.Claim.Endpoint)
@@ -157,13 +162,11 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 				snap, err = c.query(probe, q)
 				cancel()
 				if errors.Is(err, colab.ErrCLIIdentityMismatch) {
-					c.finishUnlocated(changedOwner)
-					return nil, false
+					return nil, c.finishUnlocated(changedOwner)
 				}
 				// 桥接层在账号变化时同时返回新身份和错误，不能等待一条无法再归属的旧线索。
 				if q.Baseline != nil && ((q.Baseline.Owner != "" && snap.Owner != "" && snap.Owner != q.Baseline.Owner) || (q.Baseline.Kind != "" && snap.Kind != "" && snap.Kind != q.Baseline.Kind)) {
-					c.finishUnlocated("原账号身份或申请通道已变更")
-					return nil, false
+					return nil, c.finishUnlocated("原账号身份或申请通道已变更")
 				}
 				if err == nil {
 					visible := slices.Contains(snap.Endpoints, p.Claim.Endpoint)
@@ -208,4 +211,51 @@ func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry,
 		}
 	}
 	return nil, false
+}
+
+// 在获得所有权的同一事务中扣除旧执行者最后活动到此次接管之间的空档。
+// 优雅挂起会清空心跳，改用挂起日志。仲裁和匿名归属线索仍按真实时间过期。
+func resumeRecoveryWindow(raw, beat string, logs []RacerLogEntry, now time.Time) (string, error) {
+	var cp reviewCheckpoint
+	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
+		return "", errors.New("原任务核对记录不可用")
+	}
+	last, _ := core.ParseUTCTimestamp(beat)
+	for _, e := range logs {
+		if t, ok := core.ParseUTCTimestamp(e.Timestamp); ok && t.After(last) && !t.After(now) {
+			last = t
+		}
+	}
+	// 心跳与突然退出间可能有一个心跳周期的误差。临界点重启至少留出一次完整复核和入池的预算。
+	shift := func(start time.Time, limit time.Duration) time.Time {
+		if start.IsZero() {
+			return now
+		}
+		elapsed := last.Sub(start)
+		if last.IsZero() {
+			elapsed = now.Sub(start)
+		}
+		return now.Add(-min(max(elapsed, 0), limit-90*time.Second))
+	}
+	changed := false
+	if p := cp.Owned; p != nil {
+		p.WonAt = shift(p.WonAt, winnerRecoveryLimit)
+		p.Releasing = false
+		changed = true
+	}
+	for _, r := range cp.Accounts {
+		if r == nil {
+			continue
+		}
+		for ep, w := range r.A100Wait {
+			w.FirstSeen = shift(w.FirstSeen, 10*time.Minute)
+			r.A100Wait[ep] = w
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, nil
+	}
+	updated, err := json.Marshal(cp)
+	return string(updated), err
 }

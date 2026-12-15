@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ExternalLink, TriangleAlert } from "lucide-vue-next";
+import { useMutation, useQueryClient } from "@tanstack/vue-query";
+import { apiFetch } from "@/shared/api/client";
+import { Check, ExternalLink, TriangleAlert } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskAccountAlias } from "@/shared/utils/format";
@@ -10,6 +12,13 @@ const props = defineProps<{
   winners?: components["schemas"]["UnlocatedWinner"][];
 }>();
 const ui = useUiStore();
+const query = useQueryClient();
+const acknowledge = useMutation({
+  mutationFn: (id: string) => apiFetch(`/api/pool/unlocated-winners/${encodeURIComponent(id)}/acknowledge`, { method: "POST" }),
+  onSuccess: () => ui.notify("success", "提示已关闭", "本次核对已记入审计日志，未执行停机。"),
+  onError: (err) => ui.notify("error", "关闭提示失败", err instanceof Error ? err.message : "请稍后重试"),
+  onSettled: () => query.invalidateQueries({ queryKey: ["pool-nodes"] })
+});
 const pending = computed(() => props.accounts.filter((item) => item.inventory_warning));
 </script>
 
@@ -22,11 +31,16 @@ const pending = computed(() => props.accounts.filter((item) => item.inventory_wa
         <strong>{{ maskAccountAlias(item.alias, ui.privacyMask) }}</strong> · {{ item.inventory_warning }}
       </p>
       <div v-if="winners?.length" class="mt-2">
-        <p>以下胜卡未完成登记。请在 Colab 管理会话中核对，放弃登记不会停止云端计费。</p>
+        <p>以下胜卡未完成登记。请在 Colab 管理会话中核对，关闭提示不会停止云端计费。</p>
         <ul class="mt-1 space-y-1">
-          <li v-for="winner in winners" :key="winner.endpoint">
-            <span>未定位实例 · </span>
-            <code>{{ ui.privacyMask ? "端点已隐藏" : winner.endpoint }}</code>
+          <li v-for="winner in winners" :key="winner.notice_id" class="flex flex-wrap items-center justify-between gap-2 py-1">
+            <span class="min-w-0">未定位实例 · <code>{{ ui.privacyMask ? "端点已隐藏" : winner.endpoint }}</code></span>
+            <button v-if="winner.notice_id" type="button" class="nexus-btn-secondary text-xs"
+              :disabled="acknowledge.isPending.value"
+              @click="acknowledge.mutate(winner.notice_id)">
+              <Check aria-hidden="true" />
+              {{ acknowledge.isPending.value && acknowledge.variables.value === winner.notice_id ? "正在关闭…" : "已核对，关闭提示" }}
+            </button>
           </li>
         </ul>
       </div>

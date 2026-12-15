@@ -61,9 +61,9 @@ func (s *Service) ToggleKeepAlive(
 		updated, execErr := tx.ExecContext(
 			ctx,
 			`UPDATE pool_nodes
-			 SET keep_alive_enabled = ?, keep_alive_interval_seconds = ?, updated_at = ?
+			 SET keep_alive_enabled = ?, keep_alive_interval_seconds = ?, keep_alive_manual=?, updated_at = ?
 			 WHERE id = ? AND mode = ? AND (? = 0 OR status IN ('running', 'warm'))`,
-			enabledInt, interval, nowISO, node.ID, activeMode, enabledInt,
+			enabledInt, interval, enabledInt, nowISO, node.ID, activeMode, enabledInt,
 		)
 		if execErr != nil {
 			return execErr

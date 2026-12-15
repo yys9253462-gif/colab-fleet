@@ -191,10 +191,9 @@ func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool
 	if err != nil || p.UsesWebADC() {
 		return sessions, nil, err
 	}
-	for name, item := range local {
-		if _, err := cliOwner(sessions, name, item.Endpoint); err != nil {
-			return nil, nil, errCLIUsageConflict
-		}
+	aliasErr := p.checkLocalAliases(ctx, local, sessions)
+	if aliasErr != nil && !errors.Is(aliasErr, ErrAllocationPreflight) {
+		return nil, nil, aliasErr
 	}
 	usageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -202,11 +201,37 @@ func (p *CLIProfile) tryInventory(ctx context.Context, email string, review bool
 	if review && err != nil && !errors.Is(err, ErrAuth) && !errors.Is(err, ErrBillingRestricted) {
 		return nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead, err)
 	}
-	if review && err == nil && info != nil && info.AssignmentsCount < len(sessions) {
-		// 与锁内派发核对一致，持续滞后的用量也计入连续读取失败。
-		return nil, nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead)
+	// 用量或同批其他会话可能晚于当前清单。新别名仍阻止派发，
+	// 但不能丢弃另一条已可核实的精确回执。
+	if err == nil && aliasErr != nil {
+		return sessions, info, aliasErr
 	}
 	return sessions, info, err
+}
+
+// 仅在名称和端点都不在官方清单中、且同一会话的创建记录证明已超过十分钟时，
+// 才能忽略本地别名。仅修改本次持锁快照，不改写 CLI 的 sessions.json。
+func (p *CLIProfile) checkLocalAliases(ctx context.Context, local map[string]CLIListedSession, rows []CLIListedSession) error {
+	var recent bool
+	for name, item := range local {
+		found, err := cliOwner(rows, name, item.Endpoint)
+		if err != nil {
+			return errCLIUsageConflict
+		}
+		if found {
+			continue
+		}
+		created, ok := p.SessionCreatedAt(ctx, name, item.Endpoint)
+		if !ok || time.Since(created) <= 10*time.Minute {
+			recent = true
+			continue
+		}
+		delete(local, name)
+	}
+	if recent {
+		return ErrAllocationPreflight
+	}
+	return nil
 }
 
 // sessions may prune stale alias records, so serialize it with state-changing commands across workers.

@@ -389,6 +389,10 @@
             "description": "是否显式清空该账号的独立出口代理",
             "type": "boolean"
           },
+          "confirm_node_owner_change": {
+            "description": "明确确认修改登记邮箱及在用云端节点的绑定身份",
+            "type": "boolean"
+          },
           "credentials_json": {
             "additionalProperties": {},
             "description": "更新托管的 OAuth 凭据对象",
@@ -423,6 +427,18 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "AcknowledgeWinnerOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
         "type": "object"
       },
       "AddBatchInput": {
@@ -4693,18 +4709,6 @@
         ],
         "type": "object"
       },
-      "OkOutBody1": {
-        "additionalProperties": false,
-        "properties": {
-          "ok": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "ok"
-        ],
-        "type": "object"
-      },
       "OnboardingStateOut": {
         "additionalProperties": false,
         "properties": {
@@ -8804,9 +8808,14 @@
           "endpoint": {
             "description": "需到官方会话核对的实例端点",
             "type": "string"
+          },
+          "notice_id": {
+            "description": "仅用于确认此条提示的审计编号",
+            "type": "string"
           }
         },
         "required": [
+          "notice_id",
           "endpoint",
           "created_at"
         ],
@@ -13882,6 +13891,59 @@
         ]
       }
     },
+    "/api/pool/unlocated-winners/{id}/acknowledge": {
+      "post": {
+        "operationId": "acknowledge-unlocated-winner",
+        "parameters": [
+          {
+            "description": "管理员会话令牌（Bearer）",
+            "in": "header",
+            "name": "Authorization",
+            "schema": {
+              "description": "管理员会话令牌（Bearer）",
+              "type": "string"
+            }
+          },
+          {
+            "description": "未定位实例提示编号",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "description": "未定位实例提示编号",
+              "maxLength": 128,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcknowledgeWinnerOutputBody"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "确认已核对并关闭未定位实例提示，不执行云端停机",
+        "tags": [
+          "显卡池"
+        ]
+      }
+    },
     "/api/proxies/nodes": {
       "get": {
         "operationId": "get-proxies-nodes",
@@ -17513,7 +17575,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/OkOutBody1"
+                  "$ref": "#/components/schemas/OkOutBody"
                 }
               }
             },

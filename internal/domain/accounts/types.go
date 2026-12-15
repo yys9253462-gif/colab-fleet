@@ -140,17 +140,18 @@ type AccountCreateInput struct {
 
 // AccountUpdateInput 描述局部更新账号的请求体。
 type AccountUpdateInput struct {
-	Alias            *string        `json:"alias,omitempty" doc:"新的账号展示别名"`
-	Email            *string        `json:"email,omitempty" doc:"新的邮箱地址"`
-	Tier             *string        `json:"tier,omitempty" doc:"新的订阅档位"`
-	Role             *string        `json:"role,omitempty" doc:"新的账号角色"`
-	StorageAccountID *string        `json:"storage_account_id,omitempty" doc:"新的绑定存储账号标识（空串表示解绑）"`
-	Status           *string        `json:"status,omitempty" doc:"新的状态（active/frozen/paused/cooldown/expired）"`
-	Note             *string        `json:"note,omitempty" doc:"新的备注说明"`
-	ProxyURL         *string        `json:"proxy_url,omitempty" doc:"新的独立代理地址（空串表示清空）"`
-	ClearProxy       *bool          `json:"clear_proxy,omitempty" doc:"是否显式清空该账号的独立出口代理"`
-	ClearCooldown    *bool          `json:"clear_cooldown,omitempty" doc:"是否立即清除限流冷却时间"`
-	CredentialsJSON  map[string]any `json:"credentials_json,omitempty" doc:"更新托管的 OAuth 凭据对象"`
+	ConfirmNodeOwnerChange bool           `json:"confirm_node_owner_change,omitempty" doc:"明确确认修改登记邮箱及在用云端节点的绑定身份"`
+	Alias                  *string        `json:"alias,omitempty" doc:"新的账号展示别名"`
+	Email                  *string        `json:"email,omitempty" doc:"新的邮箱地址"`
+	Tier                   *string        `json:"tier,omitempty" doc:"新的订阅档位"`
+	Role                   *string        `json:"role,omitempty" doc:"新的账号角色"`
+	StorageAccountID       *string        `json:"storage_account_id,omitempty" doc:"新的绑定存储账号标识（空串表示解绑）"`
+	Status                 *string        `json:"status,omitempty" doc:"新的状态（active/frozen/paused/cooldown/expired）"`
+	Note                   *string        `json:"note,omitempty" doc:"新的备注说明"`
+	ProxyURL               *string        `json:"proxy_url,omitempty" doc:"新的独立代理地址（空串表示清空）"`
+	ClearProxy             *bool          `json:"clear_proxy,omitempty" doc:"是否显式清空该账号的独立出口代理"`
+	ClearCooldown          *bool          `json:"clear_cooldown,omitempty" doc:"是否立即清除限流冷却时间"`
+	CredentialsJSON        map[string]any `json:"credentials_json,omitempty" doc:"更新托管的 OAuth 凭据对象"`
 }
 
 // PKCEStartInputBody 描述启动三步 OAuth2 PKCE 授权的请求体。

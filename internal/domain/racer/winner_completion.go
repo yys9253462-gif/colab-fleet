@@ -17,6 +17,7 @@ import (
 
 const winnerRecoveryLimit = 30 * time.Minute
 
+var errWinnerEncryption = errors.New("加密胜出节点代理令牌失败")
 var errWinnerStopped = errors.New("该胜卡已在显卡池释放，不再重复登记")
 
 // 只有可证明数据非法或冲突的错误才允许退掉已确定的胜卡。网络、磁盘与未知错误一律保卡。
@@ -31,6 +32,9 @@ func winnerRegistrationRejected(err error) bool {
 			return false
 		}
 	}
+	if errors.Is(err, errWinnerEncryption) {
+		return true
+	}
 	var pg interface{ SQLState() string }
 	if errors.As(err, &pg) {
 		return strings.HasPrefix(pg.SQLState(), "22") || strings.HasPrefix(pg.SQLState(), "23")
@@ -43,12 +47,18 @@ func winnerRegistrationRejected(err error) bool {
 	return false
 }
 
-// 放弃与远端退卡互斥。退卡最长三分钟，意外退出只保留短期保护，不会阻塞整个补登记期。
-func (c *continuousRun) reserveWinnerRelease() error {
+// 数据库中的标记与管理员放弃操作互斥，退卡实际返回后立即清除。
+// 执行者中途退出时，仅在下次成功接管任务所有权时清除原标记。
+func (c *continuousRun) setWinnerReleasing(active bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.owned.ReleaseUntil = c.svc.nowUTC().Add(4 * time.Minute)
-	return c.saveLocked(c.ctx)
+	before := c.owned.Releasing
+	c.owned.Releasing = active
+	if err := c.saveLocked(c.ctx); err != nil {
+		c.owned.Releasing = before
+		return err
+	}
+	return nil
 }
 
 func (c *continuousRun) recoveryRemaining() time.Duration {
@@ -56,19 +66,20 @@ func (c *continuousRun) recoveryRemaining() time.Duration {
 }
 
 // 补登记达到期限时只结束本地任务。写库临时失败时保留所有权并等数据库恢复，不能静默丢掉告警。
-func (c *continuousRun) finishUnlocated(reason string) {
+func (c *continuousRun) finishUnlocated(reason string) bool {
 	root := c.svc.shutdownContext()
 	for root.Err() == nil {
 		ctx, cancel := context.WithTimeout(root, 5*time.Second)
 		err := c.svc.endPendingWinner(ctx, c.id, c, reason)
 		cancel()
-		if err == nil || errors.Is(err, ErrTaskConflict) || errors.Is(err, ErrTaskNotFound) {
-			return
+		if err == nil {
+			return c.owned == nil
 		}
-		if !sleepWithCancel(root, 5*time.Second) {
-			return
+		if errors.Is(err, ErrTaskConflict) || errors.Is(err, ErrTaskNotFound) || !sleepWithCancel(root, 5*time.Second) {
+			return false
 		}
 	}
+	return false
 }
 
 // 调用者为 nil 表示管理员主动放弃。只允许当前模式下已停止、未结清的任务。
@@ -84,7 +95,7 @@ type inactiveWinner struct {
 }
 
 func (old *inactiveWinner) expired(p *pendingWinner, now time.Time) bool {
-	if old.lease > now.Unix() || p.ReleaseUntil.After(now) {
+	if old.lease > now.Unix() {
 		return false
 	}
 	lastBeat, valid := core.ParseUTCTimestamp(old.beat)
@@ -104,6 +115,7 @@ func (old *inactiveWinner) expired(p *pendingWinner, now time.Time) bool {
 
 func (s *Service) completePendingWinner(ctx context.Context, id string, run *continuousRun, reason string, old *inactiveWinner) error {
 	var ev RacerLogEntry
+	var resumed *reviewCheckpoint
 	err := db.RunWithRetry(ctx, 5, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
@@ -148,7 +160,7 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 			if status != "cancelled" {
 				return fmt.Errorf("%w，请先停止该任务", ErrTaskConflict)
 			}
-			if p.ReleaseUntil.After(now) {
+			if p.Releasing {
 				return fmt.Errorf("%w，正在核对退卡结果，请稍后再试", ErrTaskConflict)
 			}
 			actor = "admin"
@@ -171,16 +183,42 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		data, _ := json.Marshal(entries)
 		tail, _ := json.Marshal(taskLogTail(entries, listHistoryTaskMaxLogs))
 		cp.Owned = nil
-		if item := cp.Accounts[p.AccountID]; item != nil {
-			item.Claims = slices.DeleteFunc(item.Claims, func(x ReviewClaim) bool { return x.Endpoint == p.Claim.Endpoint })
+		// 只将无法确定归属的端点交给人工。仍在运行时保留原任务和账号席位，
+		// 原账号只有连续三次确认端点消失才可重新派发。
+		resumed = nil
+		if cp.Accounts == nil {
+			cp.Accounts = make(map[string]*reviewRecord)
+		}
+		item := cp.Accounts[p.AccountID]
+		if item == nil {
+			item = &reviewRecord{}
+			cp.Accounts[p.AccountID] = item
+		}
+		item.Claims = slices.DeleteFunc(item.Claims, func(x ReviewClaim) bool { return x.Endpoint == p.Claim.Endpoint })
+		if isActiveTaskStatus(status) {
+			item.ManualEndpoint = p.Claim.Endpoint
+			item.Isolated = true
+			item.Until = time.Time{}
+			item.Inventory = inventoryFailures{}
+			resumed = &cp
 		}
 		next, err := json.Marshal(cp)
 		if err != nil {
 			return err
 		}
 		stamp := now.Format(time.RFC3339Nano)
-		update := `UPDATE racer_tasks SET review_json=?,logs_json=?,logs_tail_json=?,status='cancelled',finished_at=?,suspend_requested=0 WHERE id=? AND mode=? AND owner_id=? AND status=? AND review_json=? AND ` + pendingWinnerSQL
-		args := []any{string(next), string(data), string(tail), stamp, id, mode, owner, status, raw}
+		update := `UPDATE racer_tasks SET review_json=?,logs_json=?,logs_tail_json=?`
+		args := []any{string(next), string(data), string(tail)}
+		if resumed == nil {
+			update += `,status='cancelled',finished_at=?`
+			args = append(args, stamp)
+		} else if old != nil {
+			// 原运行模式没有可接管的执行者。保持挂起，切回原模式后再恢复派发。
+			update += `,status='queued',owner_id='',owner_heartbeat_at=NULL,
+				suspend_requested=CASE WHEN suspend_requested=0 THEN -1 ELSE suspend_requested END`
+		}
+		update += ` WHERE id=? AND mode=? AND owner_id=? AND status=? AND review_json=? AND ` + pendingWinnerSQL
+		args = append(args, id, mode, owner, status, raw)
 		if old != nil {
 			update += ` AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=?`
 			args = append(args, old.beat, old.lease)
@@ -194,7 +232,11 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		} else if n != 1 {
 			return fmt.Errorf("%w，任务状态已更新，请刷新", ErrTaskConflict)
 		}
-		meta, _ := json.Marshal(map[string]string{"account_id": p.AccountID, "endpoint": p.Claim.Endpoint, "mode": mode})
+		metadata := map[string]string{"account_id": p.AccountID, "endpoint": p.Claim.Endpoint, "mode": mode}
+		if r := cp.Accounts[p.AccountID]; r != nil && r.Baseline != nil && r.Baseline.Owner != "" {
+			metadata["owner"] = r.Baseline.Owner
+		}
+		meta, _ := json.Marshal(metadata)
 		_, err = tx.ExecContext(ctx, `INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,?,'racer.winner_unlocated',?,'warning',?,?,?)`, "aud-"+uuid.NewString(), actor, id, msg, string(meta), stamp)
 		if err != nil {
 			return err
@@ -203,6 +245,12 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 	})
 	if err != nil {
 		return err
+	}
+	if resumed != nil && run != nil {
+		run.mu.Lock()
+		run.owned = nil
+		run.records = resumed.Accounts
+		run.mu.Unlock()
 	}
 	s.publishTaskEvent(ctx, ev, false)
 	return nil

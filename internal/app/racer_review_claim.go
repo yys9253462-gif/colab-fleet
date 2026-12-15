@@ -3,7 +3,7 @@ package app
 import (
 	"context"
 	"errors"
-	"slices"
+	"net/http"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/racer"
@@ -12,9 +12,8 @@ import (
 
 // 每个卡档独立登记。仅传递非敏感的资源标识，不复制命令输出或连接凭据。
 type allocationClaim struct {
-	claim         racer.ReviewClaim
-	recorded      bool
-	verifiedEmpty bool
+	claim    racer.ReviewClaim
+	recorded bool
 }
 
 func (a *cardAttempt) trackClaim(req racer.AllocateRequest, c racer.ReviewClaim) *allocationClaim {
@@ -57,29 +56,59 @@ func (c *allocationClaim) confirm(req racer.AllocateRequest, endpoint string) er
 	return nil
 }
 
-// 已发送的网页创建请求即使收到了拒绝，也可能在网络重试前实际分配了卡。
-// 必须对照原始申请清单，按本次 notebook 或运行时 ID 补查；冲突交由持续复核。
-func (c *allocationClaim) resolveWeb(ctx context.Context, cli *colab.Client, token string, req racer.AllocateRequest, receipt colab.AllocationReceipt, err error) error {
-	if c != nil && c.recorded && receipt.Started && err != nil && !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
-		base := req.ReviewBaseline
-		if base == nil || base.Uncertain || base.Kind != c.claim.Kind {
-			return colab.ErrRuntimeCleanupUnconfirmed
-		}
-		q := racer.ReviewRequest{AccountID: req.AccountID, Mode: req.Mode, Baseline: base, Claims: []racer.ReviewClaim{c.claim}}
-		timeout, cancel := context.WithTimeout(ctx, 25*time.Second)
-		defer cancel()
-		snap := racer.ReviewSnapshot{Kind: c.claim.Kind}
-		if e := reviewWeb(timeout, cli, token, q, &snap); e != nil || snap.Uncertain || len(snap.Owned) > 0 || len(snap.Endpoints) > len(base.Endpoints) || snap.Rate > base.Rate {
-			return colab.ErrRuntimeCleanupUnconfirmed
-		}
-		for _, ep := range snap.Endpoints {
-			if !slices.Contains(base.Endpoints, ep) {
-				return colab.ErrRuntimeCleanupUnconfirmed
-			}
-		}
-		c.verifiedEmpty = true
+// 已收到完整的业务拒绝或明确失败的后台操作，无需再次读取清单。
+func completeWebRejection(receipt colab.AllocationReceipt, err error) bool {
+	if !receipt.HTTPComplete || errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+		return false
 	}
-	return c.resolve(req, receipt, err)
+	var op *colab.RuntimeOperationError
+	if errors.As(err, &op) {
+		return true
+	}
+	return receipt.HTTPStatus >= 400 && receipt.HTTPStatus < 500 || receipt.HTTPStatus == http.StatusServiceUnavailable
+}
+
+// 只有结果不明的创建才做额外只读核对。一次空清单不足以允许立即换档。
+// 限流、授权错误及首胜中断仍保留持久化线索，不能因此重复创建。
+func (c *allocationClaim) resolveWeb(ctx context.Context, cli *colab.Client, token string, req racer.AllocateRequest, receipt colab.AllocationReceipt, err error) error {
+	if c == nil || !c.recorded || !receipt.Started || err == nil || completeWebRejection(receipt, err) {
+		return c.resolve(req, receipt, err)
+	}
+	base := req.ReviewBaseline
+	if base == nil || base.Uncertain || base.Kind != c.claim.Kind {
+		return colab.ErrRuntimeCleanupUnconfirmed
+	}
+	if ctx.Err() != nil {
+		req.WebRound.Recheck(req.AccountID)
+		return ctx.Err()
+	}
+	// 后台操作和读取连接信息也可能直接返回限流或授权失败。
+	if gate := racer.WebAccountError(err); gate != nil && receipt.HTTPStatus >= 200 && receipt.HTTPStatus < 300 {
+		req.WebRound.Recheck(req.AccountID)
+		return gate
+	}
+	q := racer.ReviewRequest{AccountID: req.AccountID, Mode: req.Mode, Baseline: base, Claims: []racer.ReviewClaim{c.claim}}
+	timeout, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	snap := racer.ReviewSnapshot{Kind: c.claim.Kind}
+	checkErr := reviewWebWithPeers(timeout, cli, token, q, &snap, req.WebRound)
+	if gate := racer.WebAccountError(checkErr); gate != nil {
+		req.WebRound.Recheck(req.AccountID)
+		return gate
+	}
+	if ctx.Err() != nil && checkErr != nil {
+		req.WebRound.Recheck(req.AccountID)
+		return ctx.Err()
+	}
+	if checkErr != nil || snap.Uncertain || len(snap.Owned) > 0 {
+		return colab.ErrRuntimeCleanupUnconfirmed
+	}
+	// 还没有本次分配的证据。沿用已有的三次稳定保护，但不把同轮已知卡报成游离卡。
+	if req.WebRound == nil {
+		return colab.ErrRuntimeCleanupUnconfirmed
+	}
+	req.WebRound.Recheck(req.AccountID)
+	return errors.New("创建回执不完整，等待按原线索复核")
 }
 
 // 只有能确认没有分配的回执才可删除申请线索。超时、断流和进程未正常返回都留给复核。
@@ -87,7 +116,7 @@ func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.Alloc
 	if c == nil || !c.recorded || err == nil || errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
 		return nil
 	}
-	if receipt.Started && (c.claim.Kind == "legacy" || c.claim.Kind == "public") && !c.verifiedEmpty {
+	if receipt.Started && (c.claim.Kind == "legacy" || c.claim.Kind == "public") && !completeWebRejection(receipt, err) {
 		return colab.ErrRuntimeCleanupUnconfirmed
 	}
 	// 超时复核暂时无新增、或代理中断，都不能证明创建请求没有到达云端。

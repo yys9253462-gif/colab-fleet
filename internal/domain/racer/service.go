@@ -532,7 +532,7 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 	}
 	activeMode := string(mode)
 	var stopped []string
-	var pending, keptAlive bool
+	var pending bool
 	err = db.RunWithRetry(ctx, 5, func() error {
 		var (
 			rows *sql.Rows
@@ -540,26 +540,25 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 		)
 		if cleanID == "" {
 			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+pendingWinnerSQL+`) THEN ? ELSE NULL END
-				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END, auto_keep_alive`, core.UTCNowISO(), activeMode)
+				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), activeMode)
 		} else {
 			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+pendingWinnerSQL+`) THEN ? ELSE NULL END
-				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END, auto_keep_alive`, core.UTCNowISO(), cleanID, activeMode)
+				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), cleanID, activeMode)
 		}
 		if qErr != nil {
 			return qErr
 		}
 		defer rows.Close()
 		stopped = make([]string, 0)
-		pending, keptAlive = false, false
+		pending = false
 		for rows.Next() {
 			var id string
-			var hasWinner, keep bool
-			if scanErr := rows.Scan(&id, &hasWinner, &keep); scanErr != nil {
+			var hasWinner bool
+			if scanErr := rows.Scan(&id, &hasWinner); scanErr != nil {
 				return scanErr
 			}
 			stopped = append(stopped, id)
 			pending = pending || hasWinner
-			keptAlive = keptAlive || (hasWinner && keep)
 		}
 		return rows.Err()
 	})
@@ -579,10 +578,8 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 	}
 
 	msg := fmt.Sprintf("已向 %d 个任务下发停止指令。", len(stopped))
-	if keptAlive {
-		msg += "停止前已抢到的卡会入池并保活，如不需要请到显卡池释放。已关闭自动保活的任务沿用原设置。"
-	} else if pending {
-		msg += "停止前已抢到的卡会入池，保活仍保持关闭。如不需要请到显卡池释放。"
+	if pending {
+		msg += "停止前已抢到的卡会入池。保活优先沿用显卡池的手动设置，未手动调整时按任务设置执行。如不需要请到显卡池释放。"
 	}
 	if len(stopped) == 0 {
 		msg = "当前没有正在运行中的抢卡任务"

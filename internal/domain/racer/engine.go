@@ -59,6 +59,7 @@ type releaseOutcome struct {
 }
 
 type winnerEntry struct {
+	delayedWeb   map[string]bool
 	afterCommit  string
 	rechecked    bool
 	checkpointed bool
@@ -146,6 +147,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 	}
 	emitWithCtx := func(pubCtx context.Context, evType, msg, accID, nodeID, region string, attempt int) {
+		if evType == "account_isolated" && continuous != nil && !continuous.dueAlert("isolation:"+accID+":"+core.HashToken(msg)) {
+			return
+		}
 		n := inFlight
 		s.publishEvent(pubCtx, RacerLogEntry{
 			InFlight: &n, PeakConcurrency: peak,
@@ -215,7 +219,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			delay = continuous.pause(key)
 		}
 		emit("round_waiting", fmt.Sprintf("%s，%d 秒后复查。", reason, max(1, int(delay.Seconds()))), "", "", "", attempt)
-		if key != "review" && continuous.dueAlert(key) {
+		if key != "review" && key != "cooldown" && continuous.dueAlert(key) {
 			emit("racer_wait_alert", reason, "", "", "", attempt)
 		}
 		return continuous.wait(delay)
@@ -240,6 +244,36 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		} else if continuous.dueAlert("usage:" + id) {
 			emit("racer_wait_alert", reason, id, "", "", attempt)
 		}
+	}
+	// 后台补查、派发前清单和正式申请按同一账号粒度处理上游限流及授权失败。
+	handleAccountGate := func(err error, target DispatchTarget, slow bool, region string) bool {
+		id := target.Account.id
+		if continuous != nil && (errors.Is(err, colab.ErrAuth) || errors.Is(err, colab.ErrBillingRestricted)) {
+			reason := "账号需要重新授权，暂停该账号 10 分钟，其他账号继续。"
+			if errors.Is(err, colab.ErrBillingRestricted) {
+				reason = "账号存在账单限制，请检查订阅和余额，暂停该账号 10 分钟。"
+			}
+			continuous.cooldown(id, 10*time.Minute)
+			emit("account_isolated", reason, id, "", region, attempt)
+			if continuous.dueAlert("auth:" + id) {
+				emit("racer_wait_alert", fmt.Sprintf("账号「%s」%s", target.Account.alias, reason), id, "", region, attempt)
+			}
+			return true
+		}
+		var rl *RateLimitError
+		if !errors.As(err, &rl) {
+			return false
+		}
+		if !slow && target.Candidate != nil && !target.Candidate.IsDirect {
+			breaker.recordHealthy(target.Candidate.NodeID)
+		}
+		cooldownSkips++
+		s.markAccountCooldown(context.Background(), id, rl.CooldownSeconds)
+		if continuous != nil {
+			continuous.cooldown(id, time.Duration(rl.CooldownSeconds)*time.Second)
+		}
+		emit("rate_limited", fmt.Sprintf("账号「%s」触发限流（HTTP %d），已独立冷却 %d 秒", target.Account.alias, rl.StatusCode, rl.CooldownSeconds), id, "", region, attempt)
+		return true
 	}
 	var cancelPending context.CancelFunc
 	recordUnconfirmed := func(detail, accID, endpoint, region string) {
@@ -311,8 +345,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			recordUnconfirmed(detail, card.AccountID, card.ColabEndpoint, card.AllocatedRegion)
 			return
 		}
-		if continuous != nil && card.ColabEndpoint != "" {
-			continuous.released(card.AccountID, card.ColabEndpoint)
+		if continuous != nil && card.AccountID != "" {
+			continuous.finishEndpoint(card.AccountID, card.ColabEndpoint, true)
 		}
 		if done.localErr != nil {
 			emitFinal("reconcile_failed", "云端已确认释放，本地记录核对失败。请在显卡池核对并清理。", card.AccountID, card.ColabEndpoint, card.AllocatedRegion, attempt)
@@ -397,7 +431,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			// 申请回执和核对回执可能交错到达。第一张合格卡保留，其他已经确认归属的实例双查释放。
 			seen := map[[2]string]bool{{winner.account.id, winner.res.ColabEndpoint}: true}
-			outcomes := continuous.finishReviews(taskCtx)
+			outcomes := continuous.finishReviews(taskCtx, winner.delayedWeb)
 			// 优先使用最新回执，未能补查的候选也必须走同一套显卡池保护和双查退卡。
 			for id, cards := range measurementPeers {
 				outcomes = append(outcomes, reviewOutcome{id: id, cards: cards})
@@ -429,10 +463,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 			}
 			if continuous.recoveryRemaining() <= 0 {
-				continuous.finishUnlocated("补登记已达 30 分钟上限")
-				return
+				if !continuous.finishUnlocated("补登记已达 30 分钟上限") {
+					return
+				}
+				winner = nil
+				continue
 			}
-			winner.afterCommit = continuous.afterWinnerCommit()
+			winner.afterCommit = continuous.afterWinnerCommit(winner.delayedWeb)
 			// 挂起、用户停止和临时心跳故障均只停止派发，不打断已取得的胜卡入池。
 			settleCtx, stopSettlement := context.WithTimeout(context.WithoutCancel(taskCtx), min(30*time.Second, continuous.recoveryRemaining()))
 			var saveErr error
@@ -520,7 +557,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				continue
 			}
 			// 退卡与管理员放弃只能有一个先取得处置权。
-			if err := continuous.reserveWinnerRelease(); err != nil {
+			if err := continuous.setWinnerReleasing(true); err != nil {
 				if errors.Is(err, context.Canceled) || !sleepWithCancel(s.shutdownContext(), time.Second) {
 					return
 				}
@@ -532,6 +569,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				reason = "复核后仍无法入池，已确认释放原卡。"
 			}
 			ok, localErr, relErr := releaseAllocated(winner.res, winner.rechecked)
+			for {
+				if err := continuous.setWinnerReleasing(false); err == nil {
+					break
+				} else if errors.Is(err, context.Canceled) || !sleepWithCancel(s.shutdownContext(), time.Second) {
+					return
+				}
+			}
 			reportRelease(releaseOutcome{card: winner.res, kind: "winner_released", reason: reason, verified: ok, localErr: localErr, releaseErr: relErr})
 			if !ok && winner.rechecked {
 				// 释放未确认，保持原端点待核对，不能把未知结果写成已结束。
@@ -603,11 +647,18 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					delete(measurementPeers, id)
 				}
 				continuous.trackReviewInventory(item)
+				if item.gate != nil {
+					handleAccountGate(item.gate, DispatchTarget{Account: candidateAccount{id: id, alias: continuous.accountLabel(id)}}, false, "")
+					continue
+				}
 				if item.clear {
 					if !continuous.closeReview(item) {
 						continue
 					}
 					emit("account_resumed", "已连续三次确认实例与计费无新增，恢复该账号申请。", id, "", "", attempt)
+				} else if item.stable > 0 {
+					// 正常累积的稳定读数只展示进度，不能据此断言有未定位扣费。
+					emit("round_waiting", item.reason, id, "", "", attempt)
 				} else if len(item.cards) == 0 && item.inventory.Kind != "" {
 					notifyInventory(id, continuous.accountLabel(id), item.inventory)
 				} else if len(item.cards) == 0 {
@@ -705,6 +756,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 		if continuous != nil {
 			inventoryWait, inventoryDelay := continuous.waitingInventory(eligible)
+			hadEligible := len(eligible) > 0
 			eligible = slices.DeleteFunc(eligible, func(a candidateAccount) bool { return continuous.blocked(a.id) })
 			if len(eligible) == 0 {
 				attempt--
@@ -713,6 +765,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					key, reason = "review", "等待核对，相关账号正在复查实例与计费"
 				}
 				delay := continuous.pause(key)
+				if !continuous.pending() && (skipped.cooling > 0 || hadEligible) {
+					key, reason = "cooldown", "等待账号冷却结束"
+					if skipped.nextReady > 0 {
+						delay = min(delay, skipped.nextReady)
+					}
+				}
 				if inventoryWait != "" {
 					key, reason, delay = "review", inventoryWait, inventoryDelay
 				}
@@ -818,6 +876,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		var inFlightWorkers atomic.Int32
 		var roundWon atomic.Bool
 		var preparations sync.Map
+		var webRound *WebRound
+		var interrupted map[string]bool
+		if continuous != nil {
+			webRound = &WebRound{}
+		}
 
 		// 退卡不能阻塞首胜取消或其他出口的回执。所有释放结束后才保存任务终态。
 		reap := func(card *AllocateResult, kind, reason string) {
@@ -926,6 +989,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					id := tg.Account.id
 					action, _ := preparations.LoadOrStore(id, sync.OnceValue(func() error { return continuous.prepare(roundCtx, id) }))
 					err = action.(func() error)()
+					allocReq.WebRound = webRound
 					allocReq.ReviewBaseline = continuous.request(id).Baseline
 					allocReq.OnReviewClaim = func(x ReviewClaim) error {
 						if !allocReq.IsDirect {
@@ -962,6 +1026,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				owned := err == nil && res != nil && res.AccountID == tg.Account.id && strings.TrimSpace(res.ColabEndpoint) != ""
 				if owned {
+					webRound.Assigned(tg.Account.id, res.ColabEndpoint)
 					out.rejection = allocationRejection(priorities, req.MinVRAMGB, res)
 				}
 				stillInFlight := finishWorker()
@@ -1088,29 +1153,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					recordUnconfirmed(fmt.Sprintf("账号「%s」：%s", out.target.Account.alias, out.err), out.target.Account.id, "", regionLabel)
 					continue
 				}
-				if continuous != nil && (errors.Is(out.err, colab.ErrAuth) || errors.Is(out.err, colab.ErrBillingRestricted)) {
-					id := out.target.Account.id
-					reason := "账号需要重新授权，暂停该账号 10 分钟，其他账号继续。"
-					if errors.Is(out.err, colab.ErrBillingRestricted) {
-						reason = "账号存在账单限制，请检查订阅和余额，暂停该账号 10 分钟。"
-					}
-					continuous.cooldown(id, 10*time.Minute)
-					emit("account_isolated", reason, id, "", regionLabel, attempt)
-					if continuous.dueAlert("auth:" + id) {
-						emit("racer_wait_alert", fmt.Sprintf("账号「%s」%s", out.target.Account.alias, reason), id, "", regionLabel, attempt)
-					}
-					continue
-				}
-				var rlErr *RateLimitError
-				if errors.As(out.err, &rlErr) {
-					if !out.slowRoute && out.target.Candidate != nil && !out.target.Candidate.IsDirect {
-						breaker.recordHealthy(out.target.Candidate.NodeID)
-					}
-					cooldownSkips++
-					s.markAccountCooldown(context.Background(), out.target.Account.id, rlErr.CooldownSeconds)
-					emit("rate_limited", fmt.Sprintf("账号「%s」触发限流（HTTP %d），已独立冷却隔离 %d 秒",
-						out.target.Account.alias, rlErr.StatusCode, rlErr.CooldownSeconds),
-						out.target.Account.id, "", regionLabel, attempt)
+				if handleAccountGate(out.err, out.target, out.slowRoute, regionLabel) {
 					continue
 				}
 				if continuous == nil && cleanupWarning != "" {
@@ -1118,6 +1161,12 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					continue
 				}
 				if errors.Is(out.err, context.Canceled) {
+					if out.invoked {
+						if interrupted == nil {
+							interrupted = make(map[string]bool)
+						}
+						interrupted[out.target.Account.id] = true
+					}
 					if roundCancelled || roundCtx.Err() != nil || taskCtx.Err() != nil {
 						continue
 					}
@@ -1306,6 +1355,10 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 
 		wg.Wait()
+		if winner != nil && continuous != nil {
+			winner.delayedWeb = continuous.pendingWebReceipts(webRound, winner, interrupted)
+		}
+		webRound.finish(continuous)
 		roundCancel()
 		cancelPending = nil
 
@@ -1365,6 +1418,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	}
 	nowISO = core.UTCNowISO()
 	if continuous != nil && winner != nil && finalStatus == "succeeded" {
+		if len(winner.delayedWeb) > 0 {
+			cleanupWarning += fmt.Sprintf("另有 %d 个账号的部分出口未取得完整回执，请稍后同步相关账号并在显卡池扫描游离卡。", len(winner.delayedWeb))
+		}
 		emitFinal("winner_locked", fmt.Sprintf("第 %d 轮抢卡成功！账号「%s」锁定 %s（%.1fGB）", attempt, winner.account.alias, winner.res.GPUType, winner.res.VerifiedVRAMGB)+cleanupWarning, winner.account.id, winner.res.RuntimeID, winner.res.AllocatedRegion, attempt)
 	} else if winner != nil && finalStatus == "succeeded" {
 		saveCtx := context.Background()

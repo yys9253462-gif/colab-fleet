@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 新建与编辑谷歌算力账号表单弹窗（禁用浏览器原生英文气泡，全中文行内校验标红与契约对齐）
-import { computed, reactive, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { useMutation } from "@tanstack/vue-query";
 import { LoaderCircle, LockKeyhole, Save, UserPen, UserPlus } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
@@ -42,6 +42,11 @@ const form = reactive({
   note: "",
   clear_cooldown: false
 });
+
+const confirmOwnerChange = ref(false);
+const changingEmail = computed(() => props.editing && !props.editing.cli_managed &&
+  form.email.trim().toLowerCase() !== props.editing.email.trim().toLowerCase());
+watch([() => form.email, () => props.editing?.id, () => props.open], () => { confirmOwnerChange.value = false; });
 
 const fieldErrors = reactive({
   alias: "",
@@ -131,7 +136,10 @@ const saveMutation = useMutation({
       }
       const payload: AccountUpdateInput = {};
       if (cleanAlias !== original.alias.trim()) payload.alias = cleanAlias;
-      if (cleanEmail !== original.email.trim()) payload.email = cleanEmail;
+      if (cleanEmail !== original.email.trim()) {
+        payload.email = cleanEmail;
+        if (changingEmail.value && confirmOwnerChange.value) payload.confirm_node_owner_change = true;
+      }
       if (form.tier !== (original.tier || "pro")) payload.tier = form.tier;
       if (form.role !== (original.role || "compute")) payload.role = form.role;
       if (form.status !== (original.status || "active")) payload.status = form.status;
@@ -182,7 +190,7 @@ const saveMutation = useMutation({
 
 function handleSubmit(): void {
   if (saveMutation.isPending.value) return;
-  if (!validateForm()) return;
+  if (!validateForm() || (changingEmail.value && !confirmOwnerChange.value)) return;
   saveMutation.mutate();
 }
 </script>
@@ -244,6 +252,10 @@ function handleSubmit(): void {
             @input="fieldErrors.email = ''"
             @blur="form.email = form.email.trim()"
           />
+          <label v-if="changingEmail" class="mt-2 flex items-start gap-2 rounded-lg bg-amber-500/10 p-3 leading-relaxed text-amber-800 dark:text-amber-200">
+            <input v-model="confirmOwnerChange" type="checkbox" class="mt-0.5 shrink-0" />
+            <span>确认变更登记邮箱，并更新关联显卡的登记身份。我已核对原邮箱下的会话，了解此操作不会转移或停止云端实例。</span>
+          </label>
           <p v-if="fieldErrors.email" id="acc-email-error" role="alert" class="mt-1 text-[11px] text-rose-700 dark:text-rose-300">
             {{ fieldErrors.email }}
           </p>
@@ -367,7 +379,7 @@ function handleSubmit(): void {
       <button
         type="submit"
         form="account-form"
-        :disabled="saveMutation.isPending.value"
+        :disabled="saveMutation.isPending.value || Boolean(changingEmail && !confirmOwnerChange)"
         class="nexus-btn-primary flex-[2] px-4 py-2 sm:flex-none"
       >
         <LoaderCircle v-if="saveMutation.isPending.value" class="h-4 w-4 motion-safe:animate-spin" aria-hidden="true" />

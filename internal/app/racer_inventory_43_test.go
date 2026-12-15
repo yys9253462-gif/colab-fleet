@@ -155,6 +155,7 @@ func TestR43CLILocalResidueAndUsage(t *testing.T) {
 					files["fixture-usage-failed"] = ""
 				} else {
 					files["sessions.json"] = `{"stale":{"endpoint":"old-remote","accelerator":"T4"}}`
+					history44(t, dir, 11*time.Minute)
 				}
 				for name, content := range files {
 					if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
@@ -230,6 +231,7 @@ func testUsagePauses(t *testing.T, usageErr error) {
 	})
 }
 
+// 只有状态码而未读完响应体，不得把创建线索当作完整拒绝关闭。
 func TestR43StartedWebRejectionKeepsClaim(t *testing.T) {
 	for _, kind := range []string{"legacy", "public"} {
 		for _, tc := range []struct {
@@ -254,6 +256,7 @@ func TestR43StartedWebRejectionKeepsClaim(t *testing.T) {
 	}
 }
 
+// 非 503 的服务端错误仍应补查。即使单次快照为空也不能立即换档。
 func TestR43WebRejectionRechecksBeforeResolving(t *testing.T) {
 	for _, public := range []bool{false, true} {
 		for _, increased := range []bool{false, true} {
@@ -262,8 +265,8 @@ func TestR43WebRejectionRechecksBeforeResolving(t *testing.T) {
 				client := receiptClient(t, public, func(r *http.Request) (*http.Response, error) {
 					if r.Method == http.MethodPost {
 						posts++
-						ret := replyReceipt(`{"error":{"code":503,"status":"UNAVAILABLE"}}`)
-						ret.StatusCode = 503
+						ret := replyReceipt(`{"error":{"code":502,"status":"UNAVAILABLE"}}`)
+						ret.StatusCode = 502
 						return ret, nil
 					}
 					switch r.URL.Path {
@@ -304,18 +307,11 @@ func TestR43WebRejectionRechecksBeforeResolving(t *testing.T) {
 				_, err := allocateWithColabClient(t.Context(), client, "fixture", racer.AllocateRequest{AccountID: "test", Mode: "live", GPUPriority: []string{"G4", "T4"}, ReviewBaseline: &racer.ReviewSnapshot{Kind: k}, OnReviewClaim: func(c racer.ReviewClaim) error {
 					if c.Resolved {
 						cleared++
-						if verified < cleared {
-							t.Error("先闭合后复核")
-						}
 					}
 					return nil
 				}})
-				if increased {
-					if verified != 1 || posts != 1 || cleared != 0 || !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
-						t.Errorf("新增实例仍换档或闭合，申请 %d 核对 %d 闭合 %d", posts, verified, cleared)
-					}
-				} else if verified != 2 || posts != 2 || cleared != 2 || !errors.Is(err, colab.ErrNoCapacity) {
-					t.Errorf("无新增时未按次序复核，申请 %d 核对 %d 闭合 %d", posts, verified, cleared)
+				if verified != 1 || posts != 1 || cleared != 0 || !errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed) {
+					t.Errorf("一次补查不应立即换档，申请 %d 核对 %d 闭合 %d", posts, verified, cleared)
 				}
 			})
 		}

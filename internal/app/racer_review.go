@@ -84,7 +84,11 @@ func (b *colabRuntimeBridge) reviewAllocation(parent context.Context, req racer.
 	if profile != nil {
 		rows, info, err := profile.TryReviewInventory(ctx, email)
 		if err != nil {
-			return out, err
+			if len(req.Claims) == 0 || info == nil || !errors.Is(err, colab.ErrAllocationPreflight) {
+				return out, err
+			}
+			// 同批有尚未可见的本地别名，保留未决线索，仅核实明确同名的会话。
+			out.Uncertain = true
 		}
 		if err = reviewCLI(req, &out, rows, info); err != nil {
 			return out, err
@@ -198,9 +202,13 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 	if info == nil || info.BalanceUnavailable {
 		return errors.New("CLI 未返回可核对的用量")
 	}
-	if _, err := colab.LegacyInventoryEndpoints(info, colab.CLIAssignments(rows)); err != nil {
-		out.BillingConflict = colab.UnlocatedBilling(info, len(rows))
-		return err
+	lagged := info.AssignmentsCount < len(rows)
+	namedOnly := lagged || out.Uncertain
+	if !lagged {
+		if _, err := colab.LegacyInventoryEndpoints(info, colab.CLIAssignments(rows)); err != nil {
+			out.BillingConflict = colab.UnlocatedBilling(info, len(rows))
+			return err
+		}
 	}
 	out.Rate = info.ConsumptionRateHourly
 	var unidentified []colab.CLIListedSession
@@ -209,6 +217,11 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 	for _, row := range rows {
 		out.Endpoints = append(out.Endpoints, row.Endpoint)
 		if len(req.Claims) == 0 || inOriginal(req, row.Endpoint) {
+			continue
+		}
+		// 清单领先于用量时，只有准确同名（且已绑定端点时端点也一致）的会话可认领。
+		if namedOnly && row.Name == "" {
+			out.Uncertain = true
 			continue
 		}
 		i := slices.IndexFunc(req.Claims, func(c racer.ReviewClaim) bool {
@@ -230,6 +243,11 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 		}
 		used[i] = true
 		bindRecovered(out, req, req.Claims[i], row.Assignment())
+	}
+	if namedOnly && len(out.Owned) == 0 {
+		// 不能用滞后快照放行新申请、按型号推断无名卡，或作为稳定的未分配证据。
+		out.Uncertain = true
+		return errors.Join(colab.ErrAllocationPreflight, colab.ErrCLIUsageRead)
 	}
 	if len(unidentified) == 0 {
 		return nil
@@ -263,6 +281,10 @@ func reviewCLI(req racer.ReviewRequest, out *racer.ReviewSnapshot, rows []colab.
 }
 
 func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.ReviewRequest, out *racer.ReviewSnapshot) error {
+	return reviewWebWithPeers(ctx, cli, token, req, out, nil)
+}
+
+func reviewWebWithPeers(ctx context.Context, cli *colab.Client, token string, req racer.ReviewRequest, out *racer.ReviewSnapshot, round *racer.WebRound) error {
 	var info *colab.CCUInfo
 	var err error
 	if !cli.UsesPublicAPI() {
@@ -405,8 +427,10 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 			rows = append(rows, item)
 		}
 		if _, err := colab.LegacyInventoryEndpoints(info, rows); err != nil {
-			out.BillingConflict = colab.UnlocatedBilling(info, len(rows))
-			out.Uncertain = true
+			if info.BalanceUnavailable || len(linkedRows) > 0 || !round.ExplainsCountLag(req.AccountID, req.Baseline, seen, info.AssignmentsCount) {
+				out.BillingConflict = colab.UnlocatedBilling(info, len(rows))
+				out.Uncertain = true
+			}
 		} else {
 			for ep, linked := range linkedRows {
 				out.Endpoints = append(out.Endpoints, ep)
@@ -416,8 +440,12 @@ func reviewWeb(ctx context.Context, cli *colab.Client, token string, req racer.R
 			}
 		}
 	}
-	if len(pending) > 0 {
-		out.Uncertain = true
+	// 补查期间其它出口也能收到回执，判断时再取本轮同账号已确认的端点。
+	for ep := range pending {
+		if !round.Known(req.AccountID, ep) {
+			out.Uncertain = true
+			break
+		}
 	}
 	return nil
 }

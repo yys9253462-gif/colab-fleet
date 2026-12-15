@@ -3,6 +3,8 @@ package colab
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"time"
 )
@@ -26,6 +28,25 @@ type AllocationReceipt struct {
 	TimedOut        bool                                   // 已发出的 CLI 分配超时，核对结果另行判定
 	Started         bool
 	HTTPStatus      int
+	HTTPComplete    bool // 创建回执状态码和响应体均读取完整；仅看到响应头不能确定拒绝。
+}
+
+// readReply 读取到 EOF 后才确认完整性。限流或无库存的错误 JSON 之后也可能断流。
+func (r *AllocationReceipt) readReply(resp *http.Response, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("%w：响应超出大小限制", ErrInvalidAllocationReply)
+	}
+	if resp.ContentLength > 0 && int64(len(raw)) != resp.ContentLength {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if r != nil {
+		r.HTTPComplete = true
+	}
+	return raw, nil
 }
 
 func (r *AllocationReceipt) canReview() bool { return r != nil && r.RecordClaim != nil }
@@ -47,6 +68,8 @@ func (r *AllocationReceipt) record(endpoint, operation string) error {
 func (r *AllocationReceipt) send(client *http.Client, req *http.Request) (*http.Response, error) {
 	if r != nil {
 		r.Started = true
+		r.HTTPStatus = 0
+		r.HTTPComplete = false
 	}
 	resp, err := client.Do(req)
 	if r != nil && err == nil {

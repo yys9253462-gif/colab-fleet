@@ -9,11 +9,13 @@ import (
 )
 
 const (
-	countConflict   = "count"
-	rateConflict    = "rate"
-	usageFailure    = "usage"
-	unlocatedWait   = "等待人工处理未定位实例"
-	unlocatedAction = "云端存在未列出的计费实例，请到 Colab 管理会话手动终止"
+	countConflict          = "count"
+	rateConflict           = "rate"
+	usageFailure           = "usage"
+	releaseGrace           = "release-grace"
+	billingSettlementDelay = 3 * time.Minute
+	unlocatedWait          = "等待人工处理未定位实例"
+	unlocatedAction        = "云端存在未列出的计费实例，请到 Colab 管理会话手动终止"
 )
 
 // 只在相同账号、相同失败类型之间累计，不将并发出口共享的一次读数重复计数。
@@ -59,7 +61,12 @@ func (f inventoryFailures) isolated() bool { return f.Kind != "" && f.Count >= f
 
 func (f inventoryFailures) unlocated() bool { return f.isolated() && f.Kind != usageFailure }
 
-func (f *inventoryFailures) observe(kind string) {
+// 只对本任务、本账号的已确认退卡放宽计费延迟。期间仍需重新读清单，不能以此放行创建。
+func (f *inventoryFailures) observe(kind string, releasedAt, now time.Time) {
+	if (kind == countConflict || kind == rateConflict) && !releasedAt.IsZero() && now.Before(releasedAt.Add(billingSettlementDelay)) {
+		*f = inventoryFailures{Kind: releaseGrace}
+		return
+	}
 	if f.Kind != kind || kind == "" {
 		*f = inventoryFailures{Kind: kind}
 	}
@@ -76,6 +83,9 @@ func (f inventoryFailures) delay() time.Duration {
 }
 
 func (f inventoryFailures) message() string {
+	if f.Kind == releaseGrace {
+		return "刚确认退卡，等待官方清单和用量同步，本次未申请"
+	}
 	if f.unlocated() {
 		return unlocatedAction
 	}
@@ -96,7 +106,7 @@ func (c *continuousRun) deferInventory(id, kind string) (inventoryFailures, bool
 	if r.Isolated || r.Until.After(c.svc.nowUTC()) {
 		return r.Inventory, false
 	}
-	r.Inventory.observe(kind)
+	r.Inventory.observe(kind, r.ReleasedAt, c.svc.nowUTC())
 	r.Until = c.svc.nowUTC().Add(r.Inventory.delay())
 	r.Isolated = r.Inventory.isolated()
 	if c.saveLocked(c.ctx) != nil {

@@ -289,9 +289,8 @@ func TestR43ManualAbandonStopsPendingCommit(t *testing.T) {
 
 func TestR43AbandonCannotRaceRemoteRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		a, e, id, _, _ := stopWithWinner(t)
 		wait := make(chan struct{})
-		a.stop = func(ReleaseRequest) (bool, error) { <-wait; return true, nil }
+		a, e, id, _, _ := stopWithWinnerHook(t, func(ReleaseRequest) (bool, error) { <-wait; return true, nil })
 		time.Sleep(9 * time.Second)
 		synctest.Wait()
 		res := e.doJSON(t, "POST", "/api/racer/tasks/"+id+"/abandon-winner", nil, true)

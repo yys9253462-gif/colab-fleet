@@ -102,6 +102,7 @@ type MultiSlotRegionProvider interface {
 
 // AllocateRequest 为单路抢卡探测参数。
 type AllocateRequest struct {
+	WebRound       *WebRound               `json:"-"`
 	ReviewBaseline *ReviewSnapshot         `json:"-"`
 	OnReviewClaim  func(ReviewClaim) error `json:"-"`
 	Shutdown       context.Context         // 服务生命周期，和本轮首胜触发的取消相互独立

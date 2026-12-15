@@ -136,9 +136,9 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 		return false, err
 	}
 	req := previousRequest(orig)
-	var accounts, regions, priority string
+	var accounts, regions, priority, checkpoint string
 	var multi int
-	err = s.store.Reader().QueryRowContext(ctx, `SELECT auto_lock_holder,multi_region_enabled,account_ids_json,region_codes_json,gpu_priority_json FROM racer_tasks WHERE id=?`, id).Scan(&req.AutoLockHolder, &multi, &accounts, &regions, &priority)
+	err = s.store.Reader().QueryRowContext(ctx, `SELECT auto_lock_holder,multi_region_enabled,account_ids_json,region_codes_json,gpu_priority_json,review_json FROM racer_tasks WHERE id=?`, id).Scan(&req.AutoLockHolder, &multi, &accounts, &regions, &priority, &checkpoint)
 	if err != nil {
 		return false, err
 	}
@@ -148,10 +148,14 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	req.MultiRegionEnabled = multi != 0 || len(req.RegionCodes) > 0 || (req.IncludeDirectRegion != nil && !*req.IncludeDirectRegion)
 	req.OwnerID = s.eventSource
 	req.ResumeFrom = &orig
+	adjusted, err := resumeRecoveryWindow(checkpoint, beat, orig.Logs, s.nowUTC())
+	if err != nil {
+		return false, err
+	}
 	var taken bool
 	err = db.RunWithRetry(ctx, 5, func() error {
-		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status=CASE WHEN status='cancelled' THEN status ELSE 'pending' END,owner_id=?,owner_heartbeat_at=?,suspend_requested=0
-    WHERE id=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=? AND `+recoverySQL, s.eventSource, s.nowUTC().Format(time.RFC3339Nano), id, owner, beat, lease)
+		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status=CASE WHEN status='cancelled' THEN status ELSE 'pending' END,owner_id=?,owner_heartbeat_at=?,suspend_requested=0,review_json=?
+    WHERE id=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=? AND review_json=? AND `+recoverySQL, s.eventSource, s.nowUTC().Format(time.RFC3339Nano), adjusted, id, owner, beat, lease, checkpoint)
 		if err != nil {
 			return err
 		}
