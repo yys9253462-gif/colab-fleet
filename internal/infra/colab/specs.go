@@ -128,32 +128,53 @@ var OfficialGPUSpecs = map[string]GPUSpec{
 }
 
 // GetGPUSpec 根据显卡档位或硬件名查询标准显存、磁盘与每小时计算单元参考费率。
+// 未知型号与 CPU 不再回退 T4：返回仅带原始标签、显存与费率为零的规格，调用方需按零值处理；
+// 需要区分已知与未知时改用 LookupGPUSpec。
 func GetGPUSpec(gpuType string) GPUSpec {
+	if spec, ok := LookupGPUSpec(gpuType); ok {
+		return spec
+	}
+	trimmed := strings.TrimSpace(gpuType)
+	return GPUSpec{Label: trimmed, Accelerator: strings.ToUpper(trimmed)}
+}
+
+// LookupGPUSpec 查询已知显卡规格；第二个返回值为 false 表示 CPU 或无法识别的型号。
+func LookupGPUSpec(gpuType string) (GPUSpec, bool) {
 	trimmed := strings.TrimSpace(gpuType)
 	if spec, ok := OfficialGPUSpecs[trimmed]; ok {
-		return spec
+		return spec, true
 	}
 	upper := strings.ToUpper(trimmed)
 	if spec, ok := OfficialGPUSpecs[upper]; ok {
-		return spec
+		return spec, true
 	}
 	switch {
 	case strings.Contains(upper, "G4") || strings.Contains(upper, "BLACKWELL"):
-		return OfficialGPUSpecs["G4-Blackwell-96GB"]
+		return OfficialGPUSpecs["G4-Blackwell-96GB"], true
 	case strings.Contains(upper, "H100"):
-		return OfficialGPUSpecs["H100-80GB"]
+		return OfficialGPUSpecs["H100-80GB"], true
 	case strings.Contains(upper, "A100") && strings.Contains(upper, "80"):
-		return OfficialGPUSpecs["A100-80GB"]
+		return OfficialGPUSpecs["A100-80GB"], true
 	case strings.Contains(upper, "A100"):
-		return OfficialGPUSpecs["A100-40GB"]
+		return OfficialGPUSpecs["A100-40GB"], true
 	case strings.Contains(upper, "L4"):
-		return OfficialGPUSpecs["L4-24GB"]
+		return OfficialGPUSpecs["L4-24GB"], true
 	case strings.Contains(upper, "T4"):
-		return OfficialGPUSpecs["T4-16GB"]
+		return OfficialGPUSpecs["T4-16GB"], true
 	case strings.Contains(upper, "4090"):
-		return OfficialGPUSpecs["RTX-4090"]
+		return OfficialGPUSpecs["RTX-4090"], true
 	default:
-		return OfficialGPUSpecs["T4-16GB"]
+		return GPUSpec{}, false
+	}
+}
+
+// IsCPUAccelerator 判断旧网页清单的加速器字段是否表示无显卡的 CPU 会话（NONE、CPU 或空）。
+func IsCPUAccelerator(accelerator string) bool {
+	switch strings.ToUpper(strings.TrimSpace(accelerator)) {
+	case "", "NONE", "CPU", "VARIANT_CPU":
+		return true
+	default:
+		return false
 	}
 }
 

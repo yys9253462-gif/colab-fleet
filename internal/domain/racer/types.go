@@ -175,6 +175,8 @@ type ReleaseRequest struct {
 	CLISessionName     string
 	EnforceDoubleCheck bool
 	Mode               string
+	// ManagedCLI 标记该实例由原生 CLI 托管。无名 CLI 卡同样走 CLI 停卡，需要 CLI 释放时限。
+	ManagedCLI bool `json:"-"`
 }
 
 // RuntimeAllocator 定义抢卡引擎对底层谷歌分配与释放驱动的最小解耦接口。

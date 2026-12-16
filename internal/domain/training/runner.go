@@ -369,6 +369,21 @@ func (s *Service) watch(id string, lease ownerLease) {
 	}()
 }
 
+// lostTransportThreshold 连续查询失败次数达到此值（约 3 分钟）后进入失联待核。
+const lostTransportThreshold = 9
+
+// lostTransportMessage 失联待核时写入任务说明，前端按原训练中状态显示并保留停止入口。
+const lostTransportMessage = "失联待核：连续 3 分钟连不上显卡，尚未确认远端训练已停止，显卡继续保留给本任务。" +
+	"恢复连接后会自动继续；也可点停止训练，或在显卡池确认停机后自动释放。"
+
+// monitorBackoff 失联后逐步拉长巡检间隔，最长为常规间隔的 15 倍。
+func monitorBackoff(failures int) time.Duration {
+	if failures < lostTransportThreshold {
+		return pollInterval
+	}
+	return pollInterval * time.Duration(min(failures-lostTransportThreshold+2, 15))
+}
+
 func (s *Service) monitor(id string, lease ownerLease) {
 	monCtx, monCancel := context.WithCancel(lease.bind(s.baseCtx))
 	defer monCancel()
@@ -404,8 +419,15 @@ func (s *Service) monitor(id string, lease ownerLease) {
 		var failure string
 		if err != nil {
 			failures++
-			if failures >= 9 {
-				failure = "连续 3 分钟连不上显卡，训练中断（显卡可能已被回收）：" + core.RedactSecrets(err.Error())
+			if failures >= lostTransportThreshold {
+				// 连不上不等于远端已停：只有节点已删除或在显卡池确认停机时才结束任务、释放占用；
+				// 否则保留节点占用，标为失联待核并退避继续巡检，用户仍可从停止入口人工终止。
+				missing, verifiedStopped, stateErr := s.nodeReclaimState(monCtx, j.NodeID)
+				if stateErr == nil && (missing || verifiedStopped) {
+					failure = "连续 3 分钟连不上显卡，且节点已确认停机或已删除，训练中断：" + core.RedactSecrets(err.Error())
+				} else if j.Message != lostTransportMessage {
+					writeErr = s.updateTraining(monCtx, id, "message = ?", lostTransportMessage)
+				}
 			}
 		} else {
 			failures = 0
@@ -487,7 +509,7 @@ func (s *Service) monitor(id string, lease ownerLease) {
 			return
 		case <-s.stop:
 			return
-		case <-time.After(pollInterval):
+		case <-time.After(monitorBackoff(failures)):
 		}
 	}
 }

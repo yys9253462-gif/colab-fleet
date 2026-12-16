@@ -274,6 +274,59 @@ def adopt_legacy_dir(legacy_root, target_dir, my_uid):
         pass
 
 
+DL_LOCK_NAME = ".nexus_download.lock"
+
+def open_dir_lock(d, blocking):
+    """打开目录内下载锁并加 fcntl.flock 独占锁；非阻塞拿不到时返回 None。无 fcntl 时抛 ImportError。"""
+    import fcntl
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(Path(d) / DL_LOCK_NAME), flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB))
+    except OSError:
+        os.close(fd)
+        if blocking:
+            raise
+        return None
+    return fd
+
+def reclaim_cache_dirs(candidates, need_free, free_bytes, log_prefix):
+    """按最久未用顺序挑选能非阻塞拿到下载锁的目录，先确认可回收总量足够再删；不够就一个都不删。
+    删除时保留锁文件和空目录本身，避免与刚开始下载到同名目录的进程竞争。"""
+    picked, gain = [], 0
+    try:
+        for _mt, d in sorted(candidates):
+            if free_bytes + gain >= need_free:
+                break
+            try:
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                fd = open_dir_lock(d, blocking=False)
+            except (OSError, ImportError):
+                continue
+            if fd is None:
+                continue
+            picked.append((d, fd))
+            gain += dir_bytes(d)
+        if free_bytes + gain < need_free:
+            return False
+        for d, _fd in picked:
+            print(f"{log_prefix} 磁盘不足，清理最久未用的模型缓存：{d.name}", flush=True)
+            for child in d.iterdir():
+                if child.name == DL_LOCK_NAME:
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+        return True
+    finally:
+        for _d, fd in picked:
+            os.close(fd)
+
 def main():
     repo_id = (os.environ.get("NEXUS_GGUF_REPO") or "").strip()
     quant_tag = (os.environ.get("NEXUS_GGUF_QUANT") or "").strip()
@@ -336,6 +389,11 @@ def main():
         raise ValueError("模型缓存子目录安全校验失败")
     if os.name == "posix":
         os.chmod(target_dir, 0o700)
+    # 下载全程持有目标目录锁（进程退出才释放），其他节点进程清理缓存时会跳过本目录。
+    try:
+        _dl_lock_fd = open_dir_lock(target_dir, blocking=True)
+    except ImportError:
+        _dl_lock_fd = None
 
     existing_bytes = sum(
         (target_dir / f).stat().st_size
@@ -346,7 +404,7 @@ def main():
     remain_needed = max(0, total_bytes - existing_bytes)
     free_bytes = shutil.disk_usage(str(target_dir)).free
     if remain_needed > 0 and free_bytes < int(remain_needed * 1.05):
-        # 空间不足时先按最久未使用顺序清理其他未在用且归属当前用户的缓存目录，清够为止。
+        # 空间不足时按最久未使用顺序回收未在用、归属当前用户且未被下载锁占用的缓存目录；先算够再删。
         ensure_safe_cache_root(cache_root_path, my_uid=my_uid, create=False)
         protected = active_protected_dirs(cache_root, "nexus_gguf_path_*.txt")
         protected.add(target_dir.resolve())
@@ -370,13 +428,7 @@ def main():
                     others.append((st_d.st_mtime, d))
                 except OSError:
                     pass
-        for _mt, d in sorted(others):
-            if free_bytes >= int(remain_needed * 1.05):
-                break
-            if d.is_symlink() or (my_uid is not None and d.lstat().st_uid != my_uid):
-                continue
-            print(f"[GGUF 下载] 磁盘不足，清理最久未用的模型缓存：{d.name}", flush=True)
-            shutil.rmtree(d, ignore_errors=True)
+        if reclaim_cache_dirs(others, int(remain_needed * 1.05), free_bytes, "[GGUF 下载]"):
             free_bytes = shutil.disk_usage(str(target_dir)).free
     if remain_needed > 0 and free_bytes < int(remain_needed * 1.05):
         req_gb = remain_needed / (1024 ** 3)

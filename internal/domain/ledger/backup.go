@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -306,7 +307,7 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 			OK:                      true,
 			RestoredSections:        make([]string, 0, 5),
 			SkippedBuiltinRecipeIDs: make([]string, 0),
-			Warnings:                warnings,
+			Warnings:                slices.Clone(warnings),
 		}
 		gatewayRestored = false
 
@@ -475,6 +476,17 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 				if !ok {
 					return fmt.Errorf("%w: 工作台命令书签分类不在合法白名单内", ErrInvalidLedgerInput)
 				}
+				// 快照里的脱敏占位无法还原原值。同 ID 已存在时保留本地条目，避免完整命令被占位符不可逆覆盖。
+				if backupSnippetHasRedaction(sn) {
+					var exists int
+					if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM workbench_snippets WHERE id = ?", cleanID).Scan(&exists); err != nil {
+						return err
+					}
+					if exists > 0 {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("工作台书签 %q 在快照中含脱敏占位，本地已有同编号条目，已跳过以保留原命令；如需覆盖请手工编辑。", cleanID))
+						continue
+					}
+				}
 				if _, execErr := tx.ExecContext(
 					ctx,
 					`INSERT INTO workbench_snippets (id, title, command, category, description, created_at, updated_at)
@@ -613,6 +625,16 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 		"warnings_count":            len(res.Warnings),
 	})
 	return res, nil
+}
+
+// backupSnippetHasRedaction 判断书签字段是否含导出脱敏留下的占位（[已脱敏] 或 ://***@）。
+func backupSnippetHasRedaction(sn BackupSnippetItem) bool {
+	for _, field := range []string{sn.Title, sn.Command, sn.Description} {
+		if strings.Contains(field, "[已脱敏]") || strings.Contains(field, "://***@") {
+			return true
+		}
+	}
+	return false
 }
 
 func buildBackupRestoreWarnings(snap RedactedBackupSnapshot) []string {

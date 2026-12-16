@@ -298,6 +298,22 @@ func (b *colabRuntimeBridge) ScanRemoteAssignments(ctx context.Context, accountI
 	return list, err
 }
 
+// remoteAssignmentFromListed 把云端清单项转换为扫描结果。CPU 会话没有显卡，返回 false 不纳管；
+// 未知型号保留原始标签并按 0 显存、0 费率上报，由扫描结果提示核对，不再回退成 16 GB T4。
+func remoteAssignmentFromListed(item colab.ListedAssignment, public bool) (pool.RemoteAssignment, bool) {
+	if colab.IsCPUAccelerator(item.Accelerator) {
+		return pool.RemoteAssignment{}, false
+	}
+	spec, ok := colab.LookupGPUSpec(colab.NormalizeGPULabel(item.Accelerator, 0))
+	if public || !ok {
+		spec = item.PublicHardwareSpec()
+	}
+	return pool.RemoteAssignment{
+		ColabEndpoint: item.Endpoint, GPUType: spec.Label,
+		VRAMTotalGB: spec.VRAMGB, CUPerHour: spec.CUPerHour, EndpointURL: item.RuntimeProxyInfo.URL,
+	}, true
+}
+
 func (b *colabRuntimeBridge) ScanRemoteInventory(ctx context.Context, accountID string) ([]pool.RemoteAssignment, *colab.CCUInfo, error) {
 	return b.scanRemoteInventory(ctx, accountID, true)
 }
@@ -339,19 +355,9 @@ func (b *colabRuntimeBridge) scanRemoteInventory(ctx context.Context, accountID 
 	}
 	out := make([]pool.RemoteAssignment, 0, len(list))
 	for _, item := range list {
-		label := colab.NormalizeGPULabel(item.Accelerator, 0)
-		spec := colab.OfficialGPUSpecs[label]
-		if spec.Label == "" {
-			spec = colab.OfficialGPUSpecs["T4-16GB"]
+		if rem, ok := remoteAssignmentFromListed(item, cli.UsesPublicAPI()); ok {
+			out = append(out, rem)
 		}
-		if cli.UsesPublicAPI() {
-			spec = item.PublicHardwareSpec()
-			label = spec.Label
-		}
-		out = append(out, pool.RemoteAssignment{
-			ColabEndpoint: item.Endpoint, GPUType: spec.Label,
-			VRAMTotalGB: spec.VRAMGB, CUPerHour: spec.CUPerHour, EndpointURL: item.RuntimeProxyInfo.URL,
-		})
 	}
 	if !checkUsage || cli.UsesPublicAPI() {
 		return out, nil, nil

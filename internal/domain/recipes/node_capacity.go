@@ -70,8 +70,13 @@ func (s *Service) withNodeCapacities(ctx context.Context, req VRAMMatrixRequest,
 
 // capacityNodes 在同一份读快照上核算部署预留和节点遥测，供选卡、原地重配与网页预检共用。
 func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID string) ([]candidateNode, error) {
+	return s.queryCapacityNodes(ctx, mode, nodeID, excludeID, false)
+}
+
+// queryCapacityNodes 的 excludeLocked 为 true 时（自动选卡）排除已被独占认领（lock_holder 非空）的节点。
+func (s *Service) queryCapacityNodes(ctx context.Context, mode, nodeID, excludeID string, excludeLocked bool) ([]candidateNode, error) {
 	query := `SELECT n.id, n.name, n.gpu_type, COALESCE(n.source_type, 'colab'), n.vram_total_gb, COALESCE(n.vram_used_gb,0),
-	n.disk_total_gb, n.status, n.mode, n.created_at,
+	n.disk_total_gb, n.status, n.mode, n.created_at, TRIM(COALESCE(n.lock_holder,'')),
 	COALESCE(d.id,''), COALESCE(d.params_json,'{}'), COALESCE(r.id,''), COALESCE(r.category,''),
 	COALESCE(r.builtin,0), COALESCE(r.estimated_vram_gb,0), COALESCE(r.model_repo,''),
 	COALESCE(r.params_b,0), COALESCE(r.default_quant,''), COALESCE(r.workflow_json,'{}'), COALESCE(r.extracted_params_json,'[]')
@@ -86,6 +91,9 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 	} else {
 		query += " AND n.status IN ('running','warm')"
 	}
+	if excludeLocked {
+		query += " AND TRIM(COALESCE(n.lock_holder,'')) = ''"
+	}
 	rows, err := s.store.Reader().QueryContext(ctx, query+" ORDER BY n.id, d.id", args...)
 	if err != nil {
 		return nil, err
@@ -99,7 +107,7 @@ func (s *Service) capacityNodes(ctx context.Context, mode, nodeID, excludeID str
 		var rec RecipeOut
 		var depID, paramsJSON, workflowJSON, defaultsJSON string
 		if err := rows.Scan(&n.ID, &n.Name, &n.GPUType, &n.SourceType, &n.VRAMTotalGB, &n.VRAMUsedGB,
-			&n.DiskTotalGB, &n.Status, &n.Mode, &n.CreatedAt, &depID, &paramsJSON, &rec.ID, &rec.Category,
+			&n.DiskTotalGB, &n.Status, &n.Mode, &n.CreatedAt, &n.LockHolder, &depID, &paramsJSON, &rec.ID, &rec.Category,
 			&rec.Builtin, &rec.EstimatedVRAMGB, &rec.ModelRepo, &rec.ParamsB, &rec.DefaultQuant, &workflowJSON, &defaultsJSON); err != nil {
 			return nil, err
 		}

@@ -494,7 +494,7 @@ func (s *Service) releaseWithGuard(parentCtx context.Context, req ReleaseRequest
 		base = context.WithoutCancel(parentCtx)
 	}
 	timeout := 15 * time.Second
-	if req.CLISessionName != "" && req.Mode == "live" {
+	if (req.CLISessionName != "" || req.ManagedCLI) && req.Mode == "live" {
 		timeout = 3 * time.Minute
 	}
 	if s.IsShuttingDown() {

@@ -24,6 +24,8 @@ type SettlementPlan struct {
 	SettledMinutes  float64
 	AlreadySyncedCU float64
 	DedupSkipped    bool
+	// UncoveredCU 是实机估算超过可用余额、批次未能扣到的部分。它不计入账本已扣，留待官方同步对账。
+	UncoveredCU float64
 }
 
 // parseISOUTC 解析统一 UTC ISO 时间文本，兼容标准 RFC3339 与带小数秒格式。
@@ -174,16 +176,30 @@ func settleCloudNodeStopInTx(
 		if plan.AlreadySyncedCU > 0 {
 			note = fmt.Sprintf("节点停机估算尾差补记（已扣除同步流水 %.4f CU）：%s", plan.AlreadySyncedCU, cleanReason)
 		}
-		if err := WriteLedgerRecordInTx(
-			ctx, tx, cleanAccountID, alias, nodeID, gpuType, mode, note,
-			plan.SettledMinutes, plan.SettledCU, nowISO,
-		); err != nil {
-			return SettlementPlan{}, err
-		}
 		// 仅实机模式扣减真实账号的 90 天算力批次与余额，严禁演练模式动用真实账务。
+		// 先扣批次再记账：余额最多扣到零，账本只能记录实际扣到的数额，否则残差会永久留在本地账本。
 		if mode == string(core.ModeLive) {
 			// 账本按秒记录，批次是否到期必须按本次结算的完整时刻判断。
-			if err := DeductAccountCUBatchesInTx(ctx, tx, cleanAccountID, plan.SettledCU, now.UTC().Format(time.RFC3339Nano)); err != nil {
+			applied, err := deductAccountCUBatchesAppliedInTx(ctx, tx, cleanAccountID, plan.SettledCU, now.UTC().Format(time.RFC3339Nano))
+			if err != nil {
+				return SettlementPlan{}, err
+			}
+			if uncovered := RoundFloat(plan.SettledCU-applied, 4); uncovered > 0 {
+				plan.UncoveredCU = uncovered
+				if applied > 0 {
+					plan.SettledMinutes = RoundFloat(plan.SettledMinutes*applied/plan.SettledCU, 2)
+				} else {
+					plan.SettledMinutes = 0
+				}
+				plan.SettledCU = applied
+				note += fmt.Sprintf("；余额不足，另有 %.4f CU 估算未扣，待官方同步对账", uncovered)
+			}
+		}
+		if plan.SettledCU > 0 {
+			if err := WriteLedgerRecordInTx(
+				ctx, tx, cleanAccountID, alias, nodeID, gpuType, mode, note,
+				plan.SettledMinutes, plan.SettledCU, nowISO,
+			); err != nil {
 				return SettlementPlan{}, err
 			}
 		}
@@ -241,6 +257,19 @@ func DeductAccountCUBatchesInTx(ctx context.Context, tx *sql.Tx, accountID strin
 	}
 	_, _, _, err := cu.Settle(ctx, tx, accountID, consumedCU, nowTime)
 	return err
+}
+
+// deductAccountCUBatchesAppliedInTx 与 DeductAccountCUBatchesInTx 相同，额外返回批次实际扣减额。
+func deductAccountCUBatchesAppliedInTx(ctx context.Context, tx *sql.Tx, accountID string, consumedCU float64, nowISO string) (float64, error) {
+	if accountID == "" || consumedCU <= 0 {
+		return 0, nil
+	}
+	nowTime, ok := core.ParseUTCTimestamp(nowISO)
+	if !ok {
+		nowTime = time.Now().UTC()
+	}
+	_, _, _, applied, err := cu.SettleApplied(ctx, tx, accountID, consumedCU, nowTime)
+	return applied, err
 }
 
 // WriteLedgerRecordInTx 在给定事务中写入一条算力消耗流水记录。

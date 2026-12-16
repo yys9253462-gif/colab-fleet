@@ -230,6 +230,7 @@ type OrphanScanResult struct {
 	OrphansFound    int              `json:"orphans_found" doc:"新发现并登记告警的游离运行时数量"`
 	Items           []OrphanNodeItem `json:"items" doc:"游离运行时明细清单"`
 	Errors          []string         `json:"errors" doc:"部分账号扫描失败时的脱敏提示"`
+	Warnings        []string         `json:"warnings,omitempty" doc:"已登记但需要人工核对的提示，例如无法识别显卡型号"`
 	ScannedAt       string           `json:"scanned_at" doc:"扫描完成时间"`
 }
 

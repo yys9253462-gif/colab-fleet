@@ -4545,6 +4545,8 @@ export interface components {
             scanned_accounts: number;
             /** @description 扫描完成时间 */
             scanned_at: string;
+            /** @description 已登记但需要人工核对的提示，例如无法识别显卡型号 */
+            warnings?: string[] | null;
         };
         OverviewOut: {
             /**

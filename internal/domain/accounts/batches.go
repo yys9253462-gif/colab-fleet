@@ -251,6 +251,10 @@ func (s *Service) AddBatch(ctx context.Context, accountID string, input AddBatch
 		if _, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, accountID, now); err != nil {
 			return err
 		}
+		// 手工入批只改本地余额，记入观测快照，下次同步计算官方变化时剔除。
+		if err := addManualBatchDeltaTx(ctx, tx, accountID, granted); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
 	if err != nil {
@@ -312,6 +316,10 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 			return scanErr
 		}
 
+		balBefore, _, _, err := syncAccountCUFromBatchesExec(ctx, tx, cleanAcc, now)
+		if err != nil {
+			return err
+		}
 		res, delErr := tx.ExecContext(ctx, `DELETE FROM cu_batches WHERE id = ? AND account_id = ?`, cleanBatch, cleanAcc)
 		if delErr != nil {
 			return delErr
@@ -334,14 +342,19 @@ func (s *Service) DeleteBatch(ctx context.Context, accountID, batchID, actor str
 			}
 			activeBal = round4(bal)
 		}
+		// 删批造成的本地余额减少记入观测快照，下次同步不会因此吞掉一次真实下降。
+		if err := addManualBatchDeltaTx(ctx, tx, cleanAcc, activeBal-round4(balBefore)); err != nil {
+			return err
+		}
 
-		// 统一采用 round4 规整写回累计授信、当前有效余额并同步校准观测余额基准，杜绝浮尾漂移及下次同步误记假系统外变动。
+		// 统一采用 round4 规整写回累计授信与当前有效余额。官方观测基准 last_cu_observed_balance 只由官方同步写入，
+		// 删批属于本地操作，改写它会让下次同步吞掉一次真实下降。
 		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE accounts
-			 SET cu_balance = ?, cu_total_granted = ?, last_cu_observed_balance = ?, updated_at = ?
+			 SET cu_balance = ?, cu_total_granted = ?, updated_at = ?
 			 WHERE id = ?`,
-			activeBal, nextTotalGranted, activeBal, nowISO, cleanAcc,
+			activeBal, nextTotalGranted, nowISO, cleanAcc,
 		); err != nil {
 			return err
 		}

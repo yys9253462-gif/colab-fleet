@@ -154,9 +154,10 @@ func (bs Batches) NeedsWrite(balance, active float64) bool {
 	return false
 }
 
-// Deduct 优先扣最先到期的批次，最多扣至余额归零。
-func (bs Batches) Deduct(amount float64) {
+// Deduct 优先扣最先到期的批次，最多扣至余额归零，返回实际扣减额。
+func (bs Batches) Deduct(amount float64) float64 {
 	left := Round(amount)
+	var applied float64
 	for i := range bs {
 		if left <= 0 {
 			break
@@ -169,7 +170,9 @@ func (bs Batches) Deduct(amount float64) {
 		b.RemainingCU = Round(b.RemainingCU - take)
 		b.amountChanged = true
 		left = Round(left - take)
+		applied = Round(applied + take)
 	}
+	return applied
 }
 
 // Restore 按扣款的严格逆序回补未过期原批次，仅返回超出原授信的增额。

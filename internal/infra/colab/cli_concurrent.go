@@ -84,6 +84,7 @@ type cliAllocationGroup struct {
 	pendingRoutes    []cliReadRoute
 	cancelledPending int
 	timeoutPending   map[string]string
+	timeoutSent      map[string]time.Time // 超时申请的发出时间
 	verifiedNoExtra  bool
 	verifiedTimeout  bool // 仅当真正完成 60 秒 checkTimeout 核对并确认无新增时置真
 	once             sync.Once
@@ -347,6 +348,7 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 	cliAllocations.Lock()
 	g.outstanding[name] = true
 	cliAllocations.Unlock()
+	sentAt := time.Now()
 	cause := runner.runCLINew(runCtx, name, accelerator, highMem, bridge)
 	stop()
 	receipt.observeCLI(cause)
@@ -396,6 +398,10 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 			g.timeoutPending = make(map[string]string)
 		}
 		g.timeoutPending[name] = accelerator
+		if g.timeoutSent == nil {
+			g.timeoutSent = make(map[string]time.Time)
+		}
+		g.timeoutSent[name] = sentAt
 	}
 	// 首胜不会再强杀已发出的 new。远端分配超时与 502/504 等网关异常不得计入 cancelledPeers，
 	// 避免绕过 60 秒核对或吞掉网关待核对告警。
@@ -508,7 +514,7 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 			rows, g.verifiedTimeout, g.checkErr = reader.checkTimeout(check, rows, g.before, cliTimeoutSampleInterval)
 			if g.verifiedTimeout {
 				g.verifiedNoExtra = true
-				p.lateGuard(g.leader).remember(p, g.before, g.timeoutPending)
+				p.lateGuard(g.leader).rememberSent(p, g.before, g.timeoutPending, g.timeoutSent)
 			}
 		} else if (proxyLost || cancelledPeers) && allAccounted &&
 			len(g.priorEndpoints) == 0 && len(g.priorNames) == 0 &&

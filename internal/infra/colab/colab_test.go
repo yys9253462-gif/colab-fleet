@@ -610,3 +610,22 @@ func handleMockSSHSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
 		return
 	}
 }
+
+// 未知型号与 CPU 不能静默回退成 T4。
+func TestP1A03GetGPUSpecNoSilentT4(t *testing.T) {
+	for _, name := range []string{"NONE", "CPU", "", "V100-32GB", "TPU-X"} {
+		spec := GetGPUSpec(name)
+		if spec.VRAMGB > 0 || spec.CUPerHour > 0 || spec.Label == "T4-16GB" {
+			t.Fatalf("GetGPUSpec(%q) 静默回退：%+v", name, spec)
+		}
+		if _, ok := LookupGPUSpec(name); ok {
+			t.Fatalf("LookupGPUSpec(%q) 不应识别为已知型号", name)
+		}
+	}
+	if spec, ok := LookupGPUSpec("t4"); !ok || spec.Label != "T4-16GB" {
+		t.Fatalf("已知型号查找失败：%+v %v", spec, ok)
+	}
+	if !IsCPUAccelerator("none") || !IsCPUAccelerator(" ") || !IsCPUAccelerator("CPU") || IsCPUAccelerator("T4") {
+		t.Fatal("CPU 加速器判定错误")
+	}
+}

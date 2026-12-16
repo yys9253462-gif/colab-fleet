@@ -206,6 +206,7 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		return nil, err
 	}
 	runCtx, stop := allocationReceiptContext(ctx, time.Duration(cliRequestTimeoutSeconds()+30)*time.Second)
+	sentAt := time.Now()
 	attemptErr := p.runCLINew(runCtx, name, accelerator, highMem, nil)
 	stop()
 	receipt.observeCLI(attemptErr)
@@ -242,7 +243,7 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		var idle bool
 		after, idle, err = reader.checkTimeout(reconcile, after, baseline, cliTimeoutSampleInterval)
 		if idle {
-			p.lateGuard(ctx).remember(p, baseline, map[string]string{name: accelerator})
+			p.lateGuard(ctx).rememberSent(p, baseline, map[string]string{name: accelerator}, map[string]time.Time{name: sentAt})
 			return nil, ErrCLITimeoutNoAllocation
 		}
 	}

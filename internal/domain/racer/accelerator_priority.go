@@ -1,6 +1,8 @@
 package racer
 
 import (
+	"math"
+	"slices"
 	"strings"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
@@ -25,6 +27,44 @@ func dispatchableGPUChoices(priority []string) []string {
 		return []string{"G4"}
 	}
 	return out
+}
+
+// acceptableGPUChoices 返回派发与验收共用的档位：按 dispatchableGPUChoices 的规则改写，
+// 再去掉标称显存上限达不到下限的档位。不做 G4 回退，结果为空表示没有能通过验收的组合。
+// 未限定容量的 A100 可能分到 80 GB 档，按 80 GB 计；TPU 等未知显存的档位不按显存剔除。
+func acceptableGPUChoices(priority []string, minGB float64) []string {
+	out := make([]string, 0, len(priority))
+	for _, tier := range priority {
+		if strings.TrimSpace(tier) == "" || colab.ToAccelerator(tier) == "NONE" {
+			continue
+		}
+		mapped := dispatchableGPUChoices([]string{tier})[0]
+		if minGB > 0 && tierCapacityGB(mapped) < minGB {
+			continue
+		}
+		if !slices.Contains(out, mapped) {
+			out = append(out, mapped)
+		}
+	}
+	return out
+}
+
+// tierCapacityGB 返回档位可能分到的最大标称显存，未知返回极大值。
+func tierCapacityGB(tier string) float64 {
+	upper := strings.ToUpper(tier)
+	switch colab.ToAccelerator(tier) {
+	case "A100":
+		if strings.Contains(upper, "40") && !strings.Contains(upper, "80") {
+			return 40
+		}
+		return 80
+	case "H100":
+		return 80
+	case "G4", "L4", "T4":
+		return colab.GetGPUSpec(tier).VRAMGB
+	default:
+		return math.MaxFloat64
+	}
 }
 
 // AcceleratorPriority 将抢卡优先级列表展开并去重为谷歌标准加速器队列（兼容历史混合写法 A100/H100）。

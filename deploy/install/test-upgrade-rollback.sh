@@ -16,8 +16,23 @@ ip_upgrade_ready(){ return 1; }
 systemctl(){
   [[ $2 == "$service" ]] || die '意外的服务名'
   printf '%s\n' "$1" >> "$state/events"
+  local old_running=0
+  if [[ -f $state/running && $(cat "$state/running") != "$tag" ]]; then old_running=1; fi
+  if ((old_running)) && [[ $1 == stop || $1 == restart ]] && [[ ! -e $state/old-drained ]]; then
+    # 旧服务在快照之后、退出之前仍提交写入（排水期间的最后一笔流水），或在窗口内新起训练任务。
+    touch "$state/old-drained"
+    python3 -I - "$data/nexus_v2.db" "$scenario" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    if sys.argv[2] == "late-blocker":
+        db.execute("INSERT INTO training_jobs VALUES('training')")
+    else:
+        db.execute("INSERT INTO ledger VALUES('old-service-last-write')")
+PY
+  fi
   if [[ $1 == stop ]]; then
-    [[ $scenario != stop-failed ]] || return 1
+    if [[ $scenario == stop-failed ]] && ! ((old_running)); then return 1; fi
+    if [[ $scenario == old-stop-failed ]] && ((old_running)); then return 1; fi
     rm -f "$state/running"
     return
   fi
@@ -84,6 +99,7 @@ test_upgrade_database_rollback(){
   mkdir -p "$app" "$data" "$conf" "$tmp"
   for key in repo port mode; do printf '%s\n' "${!key}" > "$conf/$key"; done
   printf 'v1.0.0\n' > "$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  cp "$app/colab-nexus" "$state/running"
   printf '%s\n' "$tag" > "$tmp/binary"
   printf 'enable_ip() { :; }\n' > "$tmp/install.sh"
   if [[ $scenario == ip ]]; then touch "$conf/ip-https"; fi
@@ -103,6 +119,7 @@ with sqlite3.connect(sys.argv[1]) as db:
         INSERT INTO goose_db_version VALUES(34, 1);
         CREATE TABLE records(value TEXT);
         INSERT INTO records VALUES('old');
+        CREATE TABLE ledger(note TEXT);
     """)
 os.chmod(sys.argv[1], 0o640)
 PY
@@ -112,9 +129,24 @@ PY
   rc=$?
   set -e
   [[ $rc == 1 && $(saved tag) == v1.0.0 ]]
+  if [[ $scenario == old-stop-failed || $scenario == late-blocker ]]; then
+    # 停旧服务或最终快照失败：不得切换程序，须重新启动原程序并解除挂起租约。
+    [[ $(cat "$state/events") == $'stop\nstart' && -f $state/healthy && ! -e $state/guarded ]] ||
+      { printf '%s 事件序列：%s\n' "$scenario" "$(tr '\n' ' ' < "$state/events")"; return 1; }
+    cmp "$app/colab-nexus" "$conf/tag"
+    [[ ! -e $app/colab-nexus.new ]]
+    python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
+    lease_val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert lease_val == -1, f"中止升级后未解除挂起租约：{lease_val}"
+PY
+    printf '通过 test_upgrade_database_rollback %s\n' "$scenario"
+    return
+  fi
   [[ -f $state/guarded ]] || { echo '新版未通过健康和入口验证前已有恢复许可'; return 1; }
   if [[ $scenario == stop-failed || $scenario == bad-backup || $scenario == unsafe-sidecar ]]; then
-    [[ $(cat "$state/events") == $'restart\nstop' && ! -e $state/healthy ]]
+    [[ $(cat "$state/events") == $'stop\nrestart\nstop' && ! -e $state/healthy ]]
     grep -q '未启动旧程序' "$state/result"
   else
     python3 -I - "$data/nexus_v2.db" "$scenario" "$backup_dir"/upgrade-* <<'PY'
@@ -131,6 +163,10 @@ with sqlite3.connect("file:" + live + "?mode=ro", uri=True) as db:
     assert not db.execute("SELECT name FROM sqlite_master WHERE name='upgraded'").fetchall()
     lease_val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
     assert lease_val == -1, f"{scenario} 回滚重启旧程序后未解除挂起租约：{lease_val}"
+    # 旧服务在前置快照之后提交的写入必须保留在回滚后的业务库，不能只留在 failed-database。
+    kept, = db.execute("SELECT count(*) FROM ledger WHERE note='old-service-last-write'").fetchone()
+    print(f"{scenario} 旧服务最后写入 after rollback={kept}，预期 1", flush=True)
+    assert kept == 1
 if scenario == "same":
     assert not failed.exists()
 elif scenario == "corrupt-live":
@@ -143,14 +179,15 @@ else:
     with sqlite3.connect("file:" + str(failed / "nexus_v2.db") + "?mode=ro", uri=True) as db:
         assert db.execute("SELECT version_id FROM goose_db_version ORDER BY version_id").fetchall() == ([(33,), (34,)] if scenario == "gap" else [(34,), (35,)])
 PY
-    [[ $(cat "$state/events") == $'restart\nstop\nstart' && -f $state/healthy ]]
+    [[ $(cat "$state/events") == $'stop\nrestart\nstop\nstart' && -f $state/healthy ]] ||
+      { printf '%s 事件序列：%s\n' "$scenario" "$(tr '\n' ' ' < "$state/events")"; return 1; }
     cmp "$app/colab-nexus" "$conf/tag"
     if [[ $scenario == same ]]; then grep -q '保留当前数据库' "$state/result"
     else grep -q '数据库已恢复' "$state/result"; fi
   fi
   printf '通过 test_upgrade_database_rollback %s\n' "$scenario"
 }
-for scenario in health ip clean gap same corrupt-live corrupt-wal stop-failed bad-backup unsafe-sidecar; do
+for scenario in health ip clean gap same corrupt-live corrupt-wal stop-failed bad-backup unsafe-sidecar old-stop-failed late-blocker; do
   test_upgrade_database_rollback "$scenario"
 done
 

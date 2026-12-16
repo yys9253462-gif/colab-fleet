@@ -254,6 +254,18 @@ func (s *Service) ListNodes(ctx context.Context, sourceType, statusFilter string
 	return items, stats, rows.Err()
 }
 
+// NodesWithActiveDeployments 返回当前运行模式下承载活跃模型部署的节点集合，供自动领卡优先避开。
+func (s *Service) NodesWithActiveDeployments(ctx context.Context) map[string]bool {
+	overlay := s.loadActiveDeploymentOverlayByNode(ctx, string(s.effectiveMode(ctx)))
+	out := make(map[string]bool, len(overlay))
+	for id, ov := range overlay {
+		if ov.depCount > 0 {
+			out[id] = true
+		}
+	}
+	return out
+}
+
 type nodeDeploymentOverlay struct {
 	depCount  int
 	estVRAMGB float64

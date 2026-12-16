@@ -370,6 +370,10 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 			if ep == "" {
 				continue
 			}
+			// 旧网页清单里加速器为 NONE/CPU/空的是普通 CPU 会话，没有显卡，不登记进显卡池。
+			if !publicV1Beta && profileDir == "" && colab.IsCPUAccelerator(rt.Accelerator) {
+				continue
+			}
 			remoteEndpoints[ep] = true
 			spec := colab.GetGPUSpec(rt.Accelerator)
 			if publicV1Beta || profileDir != "" {

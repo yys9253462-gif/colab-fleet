@@ -95,6 +95,8 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	if len(priorities) == 0 {
 		priorities = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
 	}
+	// 恢复的旧任务可能保存了未改写的档位，派发与验收按同一份映射核对。
+	priorities = acceptableGPUChoices(priorities, req.MinVRAMGB)
 	req.GPUPriority = priorities
 	cards := AcceleratorPriority(priorities)
 	var permissionSkips map[string]string
@@ -331,12 +333,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				return false, nil, ErrInPool
 			}
 		}
-		isCLI := result.CLISessionName != "" && mode == string(core.ModeLive)
+		isCLI := (result.CLISessionName != "" || result.ManagedCLI) && mode == string(core.ModeLive)
 		relID := s.trackActiveRelease(taskID, result.AccountID, result.ColabEndpoint, result.AllocatedRegion, isCLI)
 		defer s.untrackActiveRelease(relID)
 		verified, err := s.releaseWithGuard(taskCtx, ReleaseRequest{
 			Reviewed: reviewed || (continuous != nil && result.ManagedCLI && result.CLISessionName == ""), AccountID: result.AccountID, RuntimeID: result.RuntimeID, ColabEndpoint: result.ColabEndpoint,
 			EndpointURL: result.EndpointURL, CLISessionName: result.CLISessionName, EnforceDoubleCheck: true, Mode: mode,
+			ManagedCLI: result.ManagedCLI,
 		})
 		if !verified || err != nil {
 			return false, nil, err
@@ -737,6 +740,11 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			finalStatus = "cancelled"
 			break
 		}
+		// 有限轮数任务直接失败；不限轮数任务只能以胜卡入池或手动停止结束，改在下方等待。
+		if len(priorities) == 0 && continuous == nil {
+			failureReason = "所选档位的标称显存均达不到下限，抢到也会被释放，已停止申请。请调整档位或显存下限后重新创建任务。"
+			break
+		}
 		if continuous != nil {
 			stopped, err := continuous.checkStatus()
 			if err == nil && !stopped {
@@ -873,6 +881,14 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 				}
 				continuous.setVaultBlocked(false)
 				vaultRetryAt = time.Time{}
+			}
+			// 恢复的旧任务档位全部无效：不发申请，保持运行并按每小时限频告警，直到用户手动停止。
+			if len(priorities) == 0 {
+				if !waitFor("gpu-tiers", "所选显卡档位都达不到显存下限，请停止任务后修改档位或下限", 0) {
+					finalStatus = "cancelled"
+					break
+				}
+				continue
 			}
 		} else {
 			var storedStatus string

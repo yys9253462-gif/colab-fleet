@@ -105,7 +105,7 @@ func TestR7BatchValidationCleanupObservedCalibrationAndCallback(t *testing.T) {
 		t.Fatalf("新增批次成功后必须触发 SetOnBatchesChanged 回调")
 	}
 
-	// 再追加一笔将被删除的批次，并预设观测基准余额检验 DeleteBatch 同步校准 last_cu_observed_balance 且无浮尾误差
+	// 再追加一笔将被删除的批次，并预设观测基准余额检验 DeleteBatch 不改写 last_cu_observed_balance 且累计授信无浮尾误差
 	added2, err := svc.AddBatch(ctx, acc.ID, AddBatchInput{GrantedCU: 0.2, ValidDays: 30, Note: "误录批乙"}, "admin")
 	if err != nil {
 		t.Fatalf("追加第二笔批次失败：%v", err)
@@ -122,8 +122,9 @@ func TestR7BatchValidationCleanupObservedCalibrationAndCallback(t *testing.T) {
 	}
 	var obsBal, totalGranted float64
 	_ = store.SQL.QueryRowContext(ctx, `SELECT last_cu_observed_balance, cu_total_granted FROM accounts WHERE id = ?`, acc.ID).Scan(&obsBal, &totalGranted)
-	if obsBal != 10.1234 || totalGranted != 10.1234 {
-		t.Fatalf("删批后 last_cu_observed_balance 与 cu_total_granted 未按 round4 同步校准：obs=%.6f total=%.6f", obsBal, totalGranted)
+	// 官方观测基准只由官方同步写入，删批不得改写（P1 A04）。
+	if obsBal != 10.3234 || totalGranted != 10.1234 {
+		t.Fatalf("删批后应保留官方观测基准且 cu_total_granted 按 round4 校准：obs=%.6f total=%.6f", obsBal, totalGranted)
 	}
 
 	// 4. 注入 1 笔非标准空格时间戳已过期残批 + 1 笔剩余为 0 的已耗尽批 + 1 笔非标准空格时间戳未过期有效批，

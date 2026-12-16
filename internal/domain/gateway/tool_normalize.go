@@ -307,6 +307,7 @@ func schemaExpectsStringType(schema map[string]any, depth int) (wantString, allo
 	}
 	return sawString && !sawNonString, allowsNull
 }
+
 // unwrapStringifiedSchemaFields 将被上游解析器错误输出为 JSON 字符串的 object/array 字段自动单层解包还原。
 func unwrapStringifiedSchemaFields(obj map[string]any, schema map[string]any) map[string]any {
 	return unwrapStringifiedSchemaFieldsDepth(obj, schema, 0)
@@ -2113,6 +2114,16 @@ type openAIStreamToolNormalizer struct {
 	lastID    string
 	lastModel string
 	lastCreat any
+	// fatalErr 记录无法安全继续转发的流内错误（如函数名晚到且缓存参数超限），调用方须终止流并向客户端报错。
+	fatalErr error
+}
+
+// errDeferredToolArgsTooLarge 表示函数名晚到期间缓存的工具参数超过上限，继续转发只会下发残缺参数。
+var errDeferredToolArgsTooLarge = fmt.Errorf("上游流式工具调用在函数名到达前的参数超过 %d 字节缓存上限，已终止本次输出", maxDeferredNameArgBufferBytes)
+
+// streamError 返回规范化过程中出现的致命错误；非空时调用方不得继续转发当前帧。
+func (n *openAIStreamToolNormalizer) streamError() error {
+	return n.fatalErr
 }
 
 func newOpenAIStreamToolNormalizer(policy chatToolPolicy) *openAIStreamToolNormalizer {
@@ -2522,8 +2533,15 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 		if !slot.emittedStart {
 			if len(n.policy.allowedNames) > 0 {
 				if slot.name == "" {
-					if argChunk != "" && slot.pendingArgs.Len()+len(argChunk) <= maxDeferredNameArgBufferBytes {
-						slot.pendingArgs.WriteString(argChunk)
+					if argChunk != "" {
+						if slot.pendingArgs.Len()+len(argChunk) > maxDeferredNameArgBufferBytes {
+							// 超限时显式失败并丢弃该槽位，不能只丢前缀而在函数名到达后下发残缺尾部。
+							slot.dropped = true
+							slot.pendingArgs.Reset()
+							n.fatalErr = errDeferredToolArgsTooLarge
+						} else {
+							slot.pendingArgs.WriteString(argChunk)
+						}
 					}
 					changed = true
 					continue
@@ -2556,8 +2574,13 @@ func (n *openAIStreamToolNormalizer) applyNormalizedStreamToolCalls(st *streamCh
 			slot.zeroParam = n.policy.isZeroParamTool(slot.name)
 			slot.strictZeroParam = slot.zeroParam && schemaForbidsAdditionalProperties(n.policy.toolSchemas[slot.name])
 
+			usedDeferredArgs := slot.pendingArgs.Len() > 0
 			combinedArg := slot.pendingArgs.String() + argChunk
 			slot.pendingArgs.Reset()
+			if usedDeferredArgs {
+				// 合并了函数名到达前缓存的参数，必须改写当前帧下发 combinedArg，否则缓存前缀会丢失。
+				changed = true
+			}
 
 			if slot.zeroParam {
 				// L6：零参数工具在 4KiB 缓冲期内延迟清洗；超限时仅 additionalProperties:false 清洗为 "{}"，

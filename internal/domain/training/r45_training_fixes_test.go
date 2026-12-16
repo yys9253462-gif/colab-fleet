@@ -584,6 +584,13 @@ func TestR45P1CleanupOrphansSourceWavAndRemoteVoiceCache(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// 崩溃残留早于启动清理宽限期，回拨修改时间。
+		for _, p := range []string{orphanStage, orphanPrev, orphanPart} {
+			old := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
 		svc.Start(t.Context())
 
 		for _, gone := range []string{orphanStage, orphanPrev, orphanPart} {
@@ -895,6 +902,10 @@ func TestR45P2Fixes(t *testing.T) {
 		}
 		// 恢复删除函数并调用启动清理，残留的 -previous 旧备份必须被自动回收。
 		removeArchiveBackupFn = origRm
+		// 遗留旧备份早于启动清理宽限期，回拨修改时间。
+		if old := time.Now().Add(-time.Hour); os.Chtimes(backupPath, old, old) != nil {
+			t.Fatal("回拨旧备份修改时间失败")
+		}
 		svc.cleanupOrphanArtifacts(t.Context())
 		if _, err := os.Stat(backupPath); !os.IsNotExist(err) {
 			t.Fatalf("孤儿清理未回收遗留旧备份目录 %s：%v", backupPath, err)

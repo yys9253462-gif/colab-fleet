@@ -501,6 +501,14 @@ func (s *Service) forwardChatStreamWithPolicy(
 					}
 					var preChunks []map[string]any
 					preChunks, normChanged, suppressCurrent = toolNorm.processChunk(chunkObj)
+					if normErr := toolNorm.streamError(); normErr != nil {
+						// 工具参数已无法完整转发：终止本次输出并由下方统一写出明确的错误事件。
+						// 这是模型输出过长，不是节点故障，用 422 避免计入节点熔断。
+						streamStatus, streamErrMsg = http.StatusUnprocessableEntity, normErr.Error()
+						streamErrType, streamErrCode = "invalid_request_error", "tool_arguments_too_large"
+						cancelStream()
+						break
+					}
 					for _, pre := range preChunks {
 						if err := writeExtraChunk(pre); err != nil {
 							writeErr = err

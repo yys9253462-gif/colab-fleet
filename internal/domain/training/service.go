@@ -24,7 +24,6 @@ const (
 	minSourceSec              = 60
 	maxSourceSec              = 15 * 60
 	maxSourceBytes            = 45 << 20 // 15 分钟 24kHz 单声道 16 位约 43 MB
-	pollInterval              = 20 * time.Second
 	resultMark                = "__NEXUS_TRAIN__"
 	pendingExportFailPrefix   = "pending-export-fail:"
 	pendingExportResumePrefix = "pending-export-resume:"
@@ -32,6 +31,9 @@ const (
 
 var (
 	jobIDRe = regexp.MustCompile(`^train-[a-f0-9]{12}$`)
+
+	// pollInterval 训练状态巡检间隔（单测可安全缩窄）。
+	pollInterval = 20 * time.Second
 
 	// ownerHeartbeatInterval 多控制面归属租约续约间隔（单测可安全缩窄）。
 	ownerHeartbeatInterval = 30 * time.Second
@@ -256,6 +258,14 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
+// orphanArtifactGrace 内修改过的暂存文件视为可能在用：另一副本可能刚写入 source.wav 还未登记任务。
+const orphanArtifactGrace = 10 * time.Minute
+
+// recentlyModified 判断条目修改时间是否仍在宽限期内；读取失败时按在用处理。
+func recentlyModified(info os.FileInfo, err error) bool {
+	return err != nil || time.Since(info.ModTime()) < orphanArtifactGrace
+}
+
 // cleanupOrphanArtifacts 在服务启动时清理未被活跃归档引用的孤儿暂存目录、试听残片及非准备任务的遗留原录音。
 func (s *Service) cleanupOrphanArtifacts(ctx context.Context) {
 	if s.isShuttingDown() || s.store == nil || s.store.SQL == nil {
@@ -274,11 +284,17 @@ func (s *Service) cleanupOrphanArtifacts(ctx context.Context) {
 		`SELECT id, status, COALESCE(owner_id, ''), COALESCE(owner_heartbeat_at, '') FROM training_jobs WHERE status IN (?, ?) AND finished_at = ''`,
 		StatusPreparing, StatusSaving,
 	)
-	if err == nil {
+	if err != nil {
+		// 清单不完整就无法区分孤儿与在用文件，整体跳过本次清理。
+		slog.Warn("启动清理读取训练任务清单失败，跳过本次清理", "error", err)
+		return
+	}
+	inventoryErr := func() error {
+		defer rows.Close()
 		for rows.Next() {
 			var id, st, ownerID, hb string
-			if rows.Scan(&id, &st, &ownerID, &hb) != nil {
-				continue
+			if scanErr := rows.Scan(&id, &st, &ownerID, &hb); scanErr != nil {
+				return scanErr
 			}
 			if st == StatusPreparing {
 				activePreparing[id] = true
@@ -300,7 +316,11 @@ func (s *Service) cleanupOrphanArtifacts(ctx context.Context) {
 				}
 			}
 		}
-		_ = rows.Close()
+		return rows.Err()
+	}()
+	if inventoryErr != nil {
+		slog.Warn("启动清理遍历训练任务清单失败，跳过本次清理", "error", inventoryErr)
+		return
 	}
 
 	if s.voices != nil {
@@ -312,14 +332,11 @@ func (s *Service) cleanupOrphanArtifacts(ctx context.Context) {
 					if !strings.HasPrefix(name, ".nexus-archive-") || ent.Type()&os.ModeSymlink != 0 {
 						continue
 					}
-					if anyActiveOtherSaving {
-						if !strings.HasSuffix(name, "-previous") {
-							continue
-						}
-						info, statErr := ent.Info()
-						if statErr != nil || time.Since(info.ModTime()) < 5*time.Minute {
-							continue
-						}
+					if anyActiveOtherSaving && !strings.HasSuffix(name, "-previous") {
+						continue
+					}
+					if recentlyModified(ent.Info()) {
+						continue
 					}
 					target := filepath.Join(loraRoot, name)
 					if rmErr := os.RemoveAll(target); rmErr != nil {
@@ -347,7 +364,7 @@ func (s *Service) cleanupOrphanArtifacts(ctx context.Context) {
 						if f.Type()&os.ModeSymlink != 0 {
 							continue
 						}
-						if strings.HasPrefix(fname, ".sample-") && strings.HasSuffix(fname, ".part") {
+						if strings.HasPrefix(fname, ".sample-") && strings.HasSuffix(fname, ".part") && !recentlyModified(f.Info()) {
 							partPath := filepath.Join(jobPath, fname)
 							if rmErr := os.Remove(partPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 								slog.Warn("启动清理孤儿试听临时文件失败", "path", partPath, "error", rmErr)
@@ -358,7 +375,7 @@ func (s *Service) cleanupOrphanArtifacts(ctx context.Context) {
 			}
 			if !activePreparing[jobID] {
 				srcPath := filepath.Join(jobPath, "source.wav")
-				if info, lErr := os.Lstat(srcPath); lErr == nil && info.Mode().IsRegular() {
+				if info, lErr := os.Lstat(srcPath); lErr == nil && info.Mode().IsRegular() && !recentlyModified(info, nil) {
 					if rmErr := os.Remove(srcPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 						slog.Warn("启动清理遗留本地原录音失败", "path", srcPath, "error", rmErr)
 					}

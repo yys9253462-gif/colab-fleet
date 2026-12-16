@@ -57,34 +57,42 @@ func (bs Batches) SaveChanges(ctx context.Context, exec executor) error {
 
 // Settle 在现有事务内清理过期批次、扣款和校准账号余额。金额为零时仅做校准。
 func Settle(ctx context.Context, exec executor, accountID string, amount float64, now time.Time) (Batches, float64, float64, error) {
+	bs, active, soon, _, err := SettleApplied(ctx, exec, accountID, amount, now)
+	return bs, active, soon, err
+}
+
+// SettleApplied 与 Settle 相同，额外返回实际扣减额。余额最多扣到零，
+// 请求额超过可用余额时实际扣减额小于请求额，调用方不能把差额记成已扣。
+func SettleApplied(ctx context.Context, exec executor, accountID string, amount float64, now time.Time) (Batches, float64, float64, float64, error) {
 	if math.IsNaN(amount) || math.IsInf(amount, 0) {
 		amount = 0
 	}
 	bs, err := Load(ctx, exec, accountID, now)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
-	var fallback float64
+	var fallback, applied float64
 	if len(bs) == 0 {
 		err := exec.QueryRowContext(ctx, `SELECT cu_balance FROM accounts WHERE id = ?`, accountID).Scan(&fallback)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, 0, 0, nil
+			return nil, 0, 0, 0, nil
 		}
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 		invalidFallback := math.IsNaN(fallback) || math.IsInf(fallback, 0) || fallback < 0
 		if amount <= 0 && !invalidFallback {
-			return bs, Round(fallback), 0, nil
+			return bs, Round(fallback), 0, 0, nil
 		}
 		fallback = sanitizeNonNegative(fallback)
 		if amount > 0 {
+			applied = Round(min(Round(amount), fallback))
 			fallback -= Round(amount)
 		}
 	} else {
-		bs.Deduct(amount)
+		applied = bs.Deduct(amount)
 		if err := bs.SaveChanges(ctx, exec); err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 	}
 	active, soon := bs.Totals(fallback)
@@ -92,7 +100,7 @@ func Settle(ctx context.Context, exec executor, accountID string, amount float64
 		WHERE id = ? AND (cu_balance < 0 OR ABS(cu_balance - ?) >= ?)`,
 		active, now.UTC().Format(time.RFC3339), accountID, active, balanceSyncTolerance)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
-	return bs, active, soon, nil
+	return bs, active, soon, applied, nil
 }

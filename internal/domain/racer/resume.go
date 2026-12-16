@@ -5,8 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"maps"
+	"slices"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -200,9 +205,23 @@ func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 	if s.store == nil || s.store.SQL == nil {
 		return 0, nil
 	}
+	// 胜卡已入池、延迟补查前中断的任务：先只核对未闭合线索，再写结束时间。
+	settled, held, err := s.settleRestartedReviews(ctx)
+	if err != nil {
+		return 0, err
+	}
+	// 告警未能写入的任务保留未结束状态，下次启动再核对。
+	skip, args := "", []any{core.UTCNowISO()}
+	for _, id := range held {
+		skip += ",?"
+		args = append(args, id)
+	}
+	if skip != "" {
+		skip = " AND id NOT IN (" + skip[1:] + ")"
+	}
 	var n int64
-	err := db.RunWithRetry(ctx, 5, func() error {
-		r, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status=CASE WHEN status='succeeded' THEN 'succeeded' ELSE 'cancelled' END,finished_at=? WHERE `+UnsettledTaskSQL+` AND NOT (`+recoverySQL+`)`, core.UTCNowISO())
+	err = db.RunWithRetry(ctx, 5, func() error {
+		r, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status=CASE WHEN status='succeeded' THEN 'succeeded' ELSE 'cancelled' END,finished_at=? WHERE `+UnsettledTaskSQL+` AND NOT (`+recoverySQL+`)`+skip, args...)
 		if err != nil {
 			return err
 		}
@@ -212,6 +231,7 @@ func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	n += settled
 	resumed, err := s.resumeAvailable(ctx, true)
 	return n + resumed, err
 }
@@ -324,4 +344,124 @@ func (s *Service) rollbackShutdownResume(taskID string, logs []RacerLogEntry) {
 	}); err != nil {
 		log.Printf("[星穹二代] 停机回滚释放手停待登记胜卡 %s 所有权失败，将由集群超时接管", taskID)
 	}
+}
+
+// settleRestartedReviews 处理 succeeded 但未写结束时间、review_json 仍有未闭合线索的任务。
+// 只按原线索读取云端清单，不发新申请：查到未入池的实例就双查释放，查不清就写持久告警，最后写结束时间。
+// held 为告警写入失败、需保留未结束状态的任务。
+func (s *Service) settleRestartedReviews(ctx context.Context) (n int64, held []string, err error) {
+	type pendingTask struct{ id, mode, raw string }
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT id,COALESCE(mode,''),COALESCE(review_json,'') FROM racer_tasks
+	    WHERE status='succeeded' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' AND NOT (`+recoverySQL+`)`)
+	if err != nil {
+		return 0, nil, err
+	}
+	var tasks []pendingTask
+	for rows.Next() {
+		var t pendingTask
+		if err := rows.Scan(&t.id, &t.mode, &t.raw); err != nil {
+			rows.Close()
+			return 0, nil, err
+		}
+		tasks = append(tasks, t)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, nil, err
+	}
+	for _, t := range tasks {
+		var cp reviewCheckpoint
+		if t.raw == "" || json.Unmarshal([]byte(t.raw), &cp) != nil {
+			continue
+		}
+		open := map[string]bool{}
+		for id, r := range cp.Accounts {
+			if r != nil && slices.ContainsFunc(r.Claims, func(c ReviewClaim) bool { return !c.Resolved }) {
+				open[id] = true
+			}
+		}
+		if len(open) == 0 {
+			continue
+		}
+		left := s.recheckRestartedClaims(ctx, t.id, t.mode, cp, open)
+		if len(left) > 0 {
+			if err := s.warnRestartedClaims(ctx, t.id, t.mode, left); err != nil {
+				log.Printf("[星穹二代] 抢卡任务 %s 重启补查告警写入失败: %v", t.id, err)
+				held = append(held, t.id)
+				continue
+			}
+		}
+		var done int64
+		err := db.RunWithRetry(ctx, 5, func() error {
+			r, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=? WHERE id=? AND status='succeeded' AND finished_at IS NULL AND review_json=?`, core.UTCNowISO(), t.id, t.raw)
+			if err != nil {
+				return err
+			}
+			done, err = r.RowsAffected()
+			return err
+		})
+		n += done
+		if err != nil {
+			return n, held, err
+		}
+	}
+	return n, held, nil
+}
+
+// recheckRestartedClaims 返回仍无法确认的账号。已入池的实例不释放，读数报错、不确定或匹配不足均列入返回值。
+func (s *Service) recheckRestartedClaims(ctx context.Context, taskID, mode string, cp reviewCheckpoint, open map[string]bool) []string {
+	c := newContinuousRun(ctx, s, taskID, mode, s.eventSource)
+	defer c.close()
+	c.records = cp.Accounts
+	var left []string
+	for _, id := range slices.Sorted(maps.Keys(open)) {
+		expected := 0
+		for _, cl := range c.records[id].Claims {
+			if !cl.Resolved {
+				expected++
+			}
+		}
+		check, cancel := context.WithTimeout(c.svc.shutdownContext(), 25*time.Second)
+		snap, err := c.query(check, c.request(id))
+		cancel()
+		if err != nil {
+			left = append(left, id)
+			continue
+		}
+		matched := 0
+		failed := false
+		for _, card := range snap.Owned {
+			if card == nil || card.AccountID != id || card.ColabEndpoint == "" {
+				continue
+			}
+			held, err := c.registered(ctx, card)
+			if err != nil {
+				failed = true
+				continue
+			}
+			if held {
+				continue
+			}
+			matched++
+			ok, err := s.releaseWithGuard(ctx, ReleaseRequest{Reviewed: true, AccountID: card.AccountID, RuntimeID: card.RuntimeID, ColabEndpoint: card.ColabEndpoint,
+				EndpointURL: card.EndpointURL, CLISessionName: card.CLISessionName, EnforceDoubleCheck: true, Mode: mode, ManagedCLI: card.ManagedCLI})
+			if !ok || err != nil {
+				failed = true
+			}
+		}
+		if failed || snap.Uncertain || matched < expected {
+			left = append(left, id)
+		}
+	}
+	return left
+}
+
+func (s *Service) warnRestartedClaims(ctx context.Context, taskID, mode string, left []string) error {
+	msg := fmt.Sprintf("抢卡任务在胜卡入池后、补查其他创建请求前中断。重启后仍有 %d 个账号的创建请求无法确认是否建出实例，可能仍在计费。请到 Colab 管理会话核对，或在显卡池扫描游离卡。", len(left))
+	meta, _ := json.Marshal(map[string]any{"account_ids": left, "mode": mode, "phase": "restart_peer_recheck"})
+	return db.RunWithRetry(ctx, 5, func() error {
+		_, err := s.store.SQL.ExecContext(ctx, `INSERT INTO audit_logs (id,actor,action,resource,status,detail,metadata_json,created_at) VALUES(?,?,'racer.winner_unlocated',?,'warning',?,?,?)`,
+			"aud-"+uuid.NewString(), "system", taskID, msg, string(meta), core.UTCNowISO())
+		return err
+	})
 }

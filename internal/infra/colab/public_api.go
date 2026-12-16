@@ -377,6 +377,11 @@ func (c *Client) waitPublicOperation(ctx context.Context, token string, op publi
 	return op, nil
 }
 
+func structuredNoCapacity(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && !apiErr.unstructuredBody && !errors.Is(err, ErrInvalidAllocationReply) && errors.Is(err, ErrNoCapacity)
+}
+
 // A canceled HTTP client may have already created a billable runtime. Its unique
 // user-supplied id lets us remove only this request's runtime after its operation settles.
 func (c *Client) abandonPublicCreate(token, id string, op publicOperation, cause error) error {
@@ -395,7 +400,9 @@ func (c *Client) abandonPublicCreate(token, id string, op publicOperation, cause
 	removeCtx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 	defer stop()
 	err := c.publicDelete(removeCtx, token, id)
-	if err == nil && op.Done {
+	// 结构化的无库存拒绝没有建立后台操作，同样按运行时 ID 确认不存在，不能直接判为待核对。
+	// 超时等含义不明的回复仍保留待核对，后台可能仍在创建。
+	if err == nil && (op.Done || op.Name == "" && structuredNoCapacity(cause)) {
 		remaining, getErr := c.GetAssignment(removeCtx, token, id)
 		if getErr == nil && remaining == nil {
 			return cause

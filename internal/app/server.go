@@ -288,8 +288,9 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 			}
 			var chosen *pool.NodeOut
 			tried := map[string]bool{}
-			// 优先按指定显卡顺序匹配在线且未加锁的空闲节点
-			matchCandidate := func(wantGPU string) *pool.NodeOut {
+			busyNodes := poolSvc.NodesWithActiveDeployments(cCtx)
+			// 优先按指定显卡顺序匹配在线且未加锁的空闲节点；requireIdle 为真时排除承载活跃部署的节点。
+			matchCandidate := func(wantGPU string, requireIdle bool) *pool.NodeOut {
 				wantLower := strings.ToLower(strings.TrimSpace(wantGPU))
 				for i := range nodes {
 					if tried[nodes[i].ID] {
@@ -302,7 +303,11 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 					if n.LockHolder != nil && strings.TrimSpace(*n.LockHolder) != "" {
 						continue
 					}
-					if minVRAMGB > 0 && n.VRAMTotalGB < minVRAMGB {
+					// 按剩余显存过滤：已用显存（含部署估算）占掉的部分不能再分给智能体。
+					if minVRAMGB > 0 && n.VRAMTotalGB-n.VRAMUsedGB < minVRAMGB {
+						continue
+					}
+					if requireIdle && busyNodes[n.ID] {
 						continue
 					}
 					if wantLower != "" && !strings.Contains(strings.ToLower(n.GPUType), wantLower) {
@@ -316,14 +321,19 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 				}
 				return nil
 			}
+			// 先在全部优先级里找无活跃部署的节点，找不到再接受余量足够但已有部署的节点。
 			pick := func() *pool.NodeOut {
-				for _, gpu := range gpuPriority {
-					if c := matchCandidate(gpu); c != nil {
-						return c
+				for _, requireIdle := range []bool{true, false} {
+					for _, gpu := range gpuPriority {
+						if c := matchCandidate(gpu, requireIdle); c != nil {
+							return c
+						}
 					}
-				}
-				if len(gpuPriority) == 0 {
-					return matchCandidate("")
+					if len(gpuPriority) == 0 {
+						if c := matchCandidate("", requireIdle); c != nil {
+							return c
+						}
+					}
 				}
 				return nil
 			}

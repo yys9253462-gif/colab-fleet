@@ -24,6 +24,7 @@ type candidateNode struct {
 	Status                string
 	Mode                  string
 	CreatedAt             string
+	LockHolder            string // 独占认领持有人，空串表示未被认领
 	ActiveDepCount        int
 	OccupiedVRAMGB        float64
 	ReplaceOccupiedVRAMGB float64
@@ -82,7 +83,9 @@ func (s *Service) selectTargetNode(ctx context.Context, rec RecipeOut, params ma
 }
 
 func (s *Service) selectTargetNodePlan(ctx context.Context, rec RecipeOut, params map[string]any, requestedNodeID *string, mode string, forceOverride, replaceExisting bool, explicitRequiredVRAMGB float64, port int, skipped map[string]bool) (nodeSelectionPlan, error) {
-	nodes, err := s.capacityNodes(ctx, mode, "", "")
+	// 显式指定节点保留管理员例外；自动选卡只在未被独占认领的节点里挑。
+	autoPick := requestedNodeID == nil || strings.TrimSpace(*requestedNodeID) == ""
+	nodes, err := s.queryCapacityNodes(ctx, mode, "", "", autoPick)
 	if err != nil {
 		return nodeSelectionPlan{}, fmt.Errorf("查询可用算力节点失败: %w", err)
 	}

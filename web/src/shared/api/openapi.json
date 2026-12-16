@@ -5095,6 +5095,16 @@
           "scanned_at": {
             "description": "扫描完成时间",
             "type": "string"
+          },
+          "warnings": {
+            "description": "已登记但需要人工核对的提示，例如无法识别显卡型号",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [

@@ -64,6 +64,50 @@ type officialBalanceSnapshot struct {
 	Unavailable bool     `json:"balance_unavailable,omitempty"`
 	// nil 是没有边界证据的旧观测；空数组表示采样时确认该秒尚无停机估算。
 	ObservedStopIDs []string `json:"observed_stop_ids"`
+	// ManualBatchDeltaCU 是本次官方观测之后手工入批、删批造成的本地余额净变动。下次同步计算官方变化时剔除，
+	// 同步写入新观测时清零。到期与停机估算扣减仍留在本地余额里，与官方余额同向变化。
+	ManualBatchDeltaCU float64 `json:"manual_batch_delta_cu,omitempty"`
+}
+
+// addManualBatchDeltaTx 把手工批次操作造成的本地余额变动累加到当前官方观测快照。没有快照时无需记录。
+func addManualBatchDeltaTx(ctx context.Context, tx *sql.Tx, accountID string, delta float64) error {
+	if round4(delta) == 0 {
+		return nil
+	}
+	var raw sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT last_cu_official_snapshot FROM accounts WHERE id = ?`, accountID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var snap officialBalanceSnapshot
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" || json.Unmarshal([]byte(raw.String), &snap) != nil {
+		return nil
+	}
+	snap.ManualBatchDeltaCU = round4(snap.ManualBatchDeltaCU + delta)
+	out, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET last_cu_official_snapshot = ? WHERE id = ?`, string(out), accountID)
+	return err
+}
+
+// manualBatchDeltaTx 读取上次官方观测之后累计的手工批次净变动。
+func manualBatchDeltaTx(ctx context.Context, tx *sql.Tx, accountID string) (float64, error) {
+	var raw sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT last_cu_official_snapshot FROM accounts WHERE id = ?`, accountID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	var snap officialBalanceSnapshot
+	if !raw.Valid || json.Unmarshal([]byte(raw.String), &snap) != nil {
+		return 0, nil
+	}
+	return round4(snap.ManualBatchDeltaCU), nil
 }
 
 // reconcileLiveCUBalanceTx 同一事务内对齐批次余额、保存采样并记录超过微抖阈值的余额下降。
@@ -106,20 +150,43 @@ func reconcileSampledCUBalanceTx(
 	if err != nil {
 		return 0, err
 	}
+	// 官方变化的起点是本地余额剔除上次观测后的手工批次净变动。本地余额已按上次官方观测校准，
+	// 其后只因停机估算扣减和批次到期变化，两者都与官方余额同向；手工入批、删批是纯本地操作，
+	// 不能被当成官方消费，也不能抵掉一次真实下降。
+	officialStart := func(local float64) (float64, error) {
+		if !recordLedger {
+			return local, nil
+		}
+		manual, err := manualBatchDeltaTx(ctx, tx, accountID)
+		if err != nil {
+			return 0, err
+		}
+		return round4(math.Max(0, local-manual)), nil
+	}
 
 	if len(batches) > 0 {
 		curBal, _ := batches.Totals(0)
 		diff := round4(target - curBal)
-		if diff > 0 {
-			// 先冲销估算。若原批次已被清走，仍应建立能承载回补余额的批次，
-			// 但不能把同一笔回补再次累计到历史授信。
-			var offset float64
-			if recordLedger {
-				offset, err = offsetUnbilledSettlementsTx(ctx, tx, accountID, diff, nowISO)
-				if err != nil {
-					return 0, err
-				}
+		start, err := officialStart(curBal)
+		if err != nil {
+			return 0, err
+		}
+		ledgerDiff := round4(target - start)
+		// 先冲销估算。若原批次已被清走，仍应建立能承载回补余额的批次，
+		// 但不能把同一笔回补再次累计到历史授信。
+		var offset float64
+		if recordLedger && ledgerDiff > 0 {
+			offset, err = offsetUnbilledSettlementsTx(ctx, tx, accountID, ledgerDiff, nowISO)
+			if err != nil {
+				return 0, err
 			}
+		} else if recordLedger && start > 0 && -ledgerDiff > LiveBalanceSyncLedgerMinDelta {
+			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, start, target, officialRate, true, now, nowISO, debitISO)
+			if err != nil {
+				return 0, err
+			}
+		}
+		if diff > 0 {
 			if remToRestore := batches.Restore(diff); remToRestore > 0 {
 				newGrant = min(remToRestore, round4(math.Max(0, diff-offset)))
 				batchNote := "谷歌官方余额增额同步"
@@ -136,14 +203,7 @@ func reconcileSampledCUBalanceTx(
 				}
 			}
 		} else if diff < 0 {
-			deltaConsumed := -diff
-			batches.Deduct(deltaConsumed)
-			if recordLedger && curBal > 0 && deltaConsumed > LiveBalanceSyncLedgerMinDelta {
-				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, curBal, target, officialRate, true, now, nowISO, debitISO)
-				if err != nil {
-					return 0, err
-				}
-			}
+			batches.Deduct(-diff)
 		}
 		if err := batches.SaveChanges(ctx, tx); err != nil {
 			return 0, err
@@ -160,16 +220,20 @@ func reconcileSampledCUBalanceTx(
 			return 0, err
 		}
 		oldBal := round4(math.Max(0, oldBalance))
-		if recordLedger && oldBal > 0 && round4(oldBal-target) > LiveBalanceSyncLedgerMinDelta {
-			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, oldBal, target, officialRate, false, now, nowISO, debitISO)
+		start, err := officialStart(oldBal)
+		if err != nil {
+			return 0, err
+		}
+		if recordLedger && start > 0 && round4(start-target) > LiveBalanceSyncLedgerMinDelta {
+			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, start, target, officialRate, false, now, nowISO, debitISO)
 			if err != nil {
 				return 0, err
 			}
 		}
 		if target > 0 {
 			newGrant = round4(math.Max(0, target-oldBal))
-			if recordLedger && newGrant > 0 {
-				offset, err := offsetUnbilledSettlementsTx(ctx, tx, accountID, newGrant, nowISO)
+			if ledgerDiff := round4(target - start); recordLedger && newGrant > 0 && ledgerDiff > 0 {
+				offset, err := offsetUnbilledSettlementsTx(ctx, tx, accountID, ledgerDiff, nowISO)
 				if err != nil {
 					return 0, err
 				}
@@ -357,27 +421,9 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 	if !ok {
 		return 0, ErrInvalidInput
 	}
-	seen := make(map[string]bool, len(previous.observedStopIDs))
-	for _, id := range previous.observedStopIDs {
-		seen[id] = true
-	}
-	estimates := []settlementEntry{}
-	entries, err := settlementEntries(ctx, tx, accountID, previous.at, end, settlementNotePrefix, settlementOffsetNotePrefix)
+	pending, estimates, err := unbilledSettlementsTx(ctx, tx, accountID, previous, end)
 	if err != nil {
 		return 0, err
-	}
-	var pending float64
-	slices.Reverse(entries)
-	for _, e := range entries {
-		// 同秒冲回已和观测一起提交。旧观测没有采样边界时，不推测同秒先后。
-		if e.at.Equal(previous.at) && (previous.observedStopIDs == nil || seen[e.id] || e.amount < 0) {
-			continue
-		}
-		e.amount = round4(e.amount)
-		pending = round4(pending + e.amount)
-		if e.amount > 0 {
-			estimates = append(estimates, e)
-		}
 	}
 	amount := round4(min(positiveDiff, pending))
 	if amount <= LiveBalanceSyncLedgerMinDelta {
@@ -400,6 +446,33 @@ func offsetUnbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID stri
 		left = round4(left - part)
 	}
 	return amount, nil
+}
+
+// unbilledSettlementsTx 汇总上次官方观测后尚未冲回的停机估算净额，并按时间倒序返回正向估算记录。
+func unbilledSettlementsTx(ctx context.Context, tx *sql.Tx, accountID string, previous balanceObservation, end time.Time) (float64, []settlementEntry, error) {
+	seen := make(map[string]bool, len(previous.observedStopIDs))
+	for _, id := range previous.observedStopIDs {
+		seen[id] = true
+	}
+	estimates := []settlementEntry{}
+	entries, err := settlementEntries(ctx, tx, accountID, previous.at, end, settlementNotePrefix, settlementOffsetNotePrefix)
+	if err != nil {
+		return 0, nil, err
+	}
+	var pending float64
+	slices.Reverse(entries)
+	for _, e := range entries {
+		// 同秒冲回已和观测一起提交。旧观测没有采样边界时，不推测同秒先后。
+		if e.at.Equal(previous.at) && (previous.observedStopIDs == nil || seen[e.id] || e.amount < 0) {
+			continue
+		}
+		e.amount = round4(e.amount)
+		pending = round4(pending + e.amount)
+		if e.amount > 0 {
+			estimates = append(estimates, e)
+		}
+	}
+	return pending, estimates, nil
 }
 
 // lookupStoppedNodeForDelayedBillingTx 在当前无活跃云端卡时，为谷歌延迟出账查找唯一可归属的已确认停机云卡：

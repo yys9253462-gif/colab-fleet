@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -552,6 +553,8 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		var remotes []RemoteAssignment
 		var info *colab.CCUInfo
 		var scanErr error
+		// 记录云端读取开始时刻（截到秒，与 stopped_at 精度一致并偏保守），入库时据此拒绝期间已确认停机的端点。
+		scanStarted := s.nowUTC().Truncate(time.Second)
 		if scanner, ok := s.operator.(inventoryScanner); ok {
 			remotes, info, scanErr = scanner.ScanRemoteInventory(ctx, acc.id)
 		} else {
@@ -622,12 +625,15 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				regionArg = region
 			}
 			gpuType := strings.TrimSpace(rem.GPUType)
-			if gpuType == "" {
-				gpuType = "T4-16GB"
+			// CPU 会话没有显卡，不纳管进显卡池。
+			if gpuType != "" && colab.IsCPUAccelerator(gpuType) {
+				continue
 			}
-			vram := rem.VRAMTotalGB
-			if vram <= 0 {
-				vram = 16.0
+			// 未知型号不再回退成 16 GB T4：按上报显存（缺失为 0）登记，并提示人工核对。
+			vram := math.Max(0, rem.VRAMTotalGB)
+			_, knownHardware := colab.LookupGPUSpec(gpuType)
+			if !knownHardware && gpuType == "" {
+				gpuType = "未知型号"
 			}
 			rate := rem.CUPerHour
 			if rate < 0 {
@@ -733,6 +739,13 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 					}
 					return tx.Commit()
 				}
+				// 清单读取期间同端点可能已被另一轮扫描纳管、随后被释放并确认停机。
+				// 这份清单早于停机证据，不能据此重新登记；端点真被复用时由下一轮扫描重新读取后纳管。
+				if stoppedDuringScan, err := hasStoppedEndpointAtOrAfter(ctx, tx, acc.id, activeMode, ep, scanStarted); err != nil {
+					return err
+				} else if stoppedDuringScan {
+					return tx.Commit()
+				}
 				// 本地此前没有记录时，扫描返回前也可能已收到同账号的退卡回执。
 				// 插入时核对序号，避免旧清单把已退的副卡作为新实例再次纳管。
 				insert, execErr := tx.ExecContext(
@@ -786,6 +799,9 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 			successfulChecks++
 			if registeredID == "" {
 				continue
+			}
+			if !knownHardware {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("账号「%s」的云端实例 %s 显卡型号无法识别（%s），已按 %.0f GB 显存登记，请核对", acc.alias, ep, gpuType, vram))
 			}
 			res.OrphansFound++
 			res.Items = append(res.Items, OrphanNodeItem{

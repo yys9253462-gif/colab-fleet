@@ -14,6 +14,10 @@ type cliTrackingKey struct{}
 // 无限轮询也不能无限积累超时别名。达到保护容量时停止追加申请，要求核对。
 const maxLateCLINames = 512
 
+// 无名迟到卡只在申请发出后的这段时间内按同型名额认领，与不限轮数复核的十分钟判断一致。
+// 超出窗口的无名实例可能是用户在别处手动开启的，只告警不停卡。
+const cliLateUnnamedWindow = 10 * time.Minute
+
 // WithCLIAllocationTracking 只在本次任务内跨轮、跨档共享迟到回执的线索。CLIProfile 会因核验缓存过期而重建。
 func WithCLIAllocationTracking(ctx context.Context) context.Context {
 	if ctx.Value(cliTrackingKey{}) != nil {
@@ -27,8 +31,9 @@ type cliLateGuard struct {
 	mu          sync.Mutex
 	owner       string
 	prior       map[string]string
-	pending     map[string]string // 已经连续复核无新增的申请名称及所请求的加速器
-	remaining   map[string]int    // 无名回执仅消耗同档名额，不猜测它对应哪一路
+	pending     map[string]string    // 已经连续复核无新增的申请名称及所请求的加速器
+	sentAt      map[string]time.Time // 各申请名称的发出时间，用于限定无名实例的认领窗口
+	remaining   map[string]int       // 无名回执仅消耗同档名额，不猜测它对应哪一路
 	overflow    bool
 	poolMutated bool // 登记超时后本任务是否已合法接受新卡入池
 }
@@ -74,6 +79,11 @@ func (p *CLIProfile) lateGuard(ctx context.Context) *cliLateGuard {
 }
 
 func (g *cliLateGuard) remember(p *CLIProfile, b *cliBillingBaseline, names map[string]string) {
+	g.rememberSent(p, b, names, nil)
+}
+
+// rememberSent 登记超时申请；sent 缺少的名称按登记时间计，只会让窗口更晚结束，调用方应尽量传入发出时间。
+func (g *cliLateGuard) rememberSent(p *CLIProfile, b *cliBillingBaseline, names map[string]string, sent map[string]time.Time) {
 	if g == nil || b == nil || len(names) == 0 {
 		return
 	}
@@ -90,6 +100,7 @@ func (g *cliLateGuard) remember(p *CLIProfile, b *cliBillingBaseline, names map[
 			g.prior = map[string]string{}
 		}
 		g.pending = map[string]string{}
+		g.sentAt = map[string]time.Time{}
 		g.remaining = map[string]int{}
 		g.poolMutated = false
 	}
@@ -102,6 +113,11 @@ func (g *cliLateGuard) remember(p *CLIProfile, b *cliBillingBaseline, names map[
 			return
 		}
 		g.pending[name] = accel
+		at, ok := sent[name]
+		if !ok || at.IsZero() {
+			at = time.Now()
+		}
+		g.sentAt[name] = at
 		g.remaining[accel]++
 	}
 }
@@ -116,6 +132,17 @@ func (g *cliLateGuard) candidates(rows []CLIListedSession) ([]CLIListedSession, 
 
 func (g *cliLateGuard) candidatesLocked(rows []CLIListedSession) ([]CLIListedSession, error) {
 	remaining := maps.Clone(g.remaining)
+	// 无名实例只能消耗窗口内仍未闭合的同型申请名额。
+	fresh := map[string]int{}
+	now := time.Now()
+	for name, accel := range g.pending {
+		if at, ok := g.sentAt[name]; ok && now.Sub(at) <= cliLateUnnamedWindow {
+			fresh[accel]++
+		}
+	}
+	for accel, n := range fresh {
+		fresh[accel] = min(n, remaining[accel])
+	}
 	var matched []CLIListedSession
 	for _, s := range rows {
 		if name, ok := g.prior[s.Endpoint]; ok {
@@ -132,6 +159,12 @@ func (g *cliLateGuard) candidatesLocked(rows []CLIListedSession) ([]CLIListedSes
 		if !cliEndpointValue.MatchString(s.Endpoint) || remaining[accel] <= 0 || (s.Name != "" && g.pending[s.Name] != accel) {
 			return nil, errCLIWrongSession
 		}
+		if s.Name == "" {
+			if fresh[accel] <= 0 {
+				return nil, errCLIWrongSession
+			}
+			fresh[accel]--
+		}
 		remaining[accel]--
 		matched = append(matched, s)
 	}
@@ -145,11 +178,18 @@ func (g *cliLateGuard) confirmedLocked(s CLIListedSession) {
 	accel := strings.ToUpper(s.Accelerator)
 	if s.Name != "" {
 		delete(g.pending, s.Name)
+		delete(g.sentAt, s.Name)
 	}
 	g.remaining[accel]--
 	if g.remaining[accel] == 0 {
 		delete(g.remaining, accel)
-		maps.DeleteFunc(g.pending, func(_ string, card string) bool { return card == accel })
+		maps.DeleteFunc(g.pending, func(name string, card string) bool {
+			if card == accel {
+				delete(g.sentAt, name)
+				return true
+			}
+			return false
+		})
 	}
 }
 

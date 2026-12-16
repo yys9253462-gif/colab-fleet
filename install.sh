@@ -2719,15 +2719,29 @@ UNIT
     pause_races=release check_database || true
     die '无法锁定升级验证窗口，保留原程序。'
   fi
-  if ! mv -fT "$app/colab-nexus.new" "$app/colab-nexus"; then
+  # 前置快照只作完整性预检：旧服务那时仍可写。停止旧服务后再生成最终快照覆盖同一路径，回滚只用最终快照。
+  # 停服务、最终快照或替换程序任一步失败时，原程序文件未被替换，重新启动旧服务并解除挂起。
+  local switch_error=''
+  if ! systemctl stop "$service"; then
+    switch_error='无法停止旧服务'
+  elif ! check_database "$dest/nexus_v2.db"; then
+    switch_error='停止旧服务后的最终数据库快照未通过检查'
+  elif ! mv -fT "$app/colab-nexus.new" "$app/colab-nexus"; then
+    switch_error='无法替换程序文件'
+  fi
+  if [[ -n $switch_error ]]; then
     exec {validation_fd}<&-
     rm -f -- "$app/colab-nexus.new" || true
     if ((unit_refreshed)) && [[ -f $dest/colab-nexus-v2.service ]]; then
       install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" || true
       systemctl daemon-reload || true
     fi
+    if systemctl start "$service" && wait_health "$(saved tag)"; then
+      pause_races=release check_database || say '原程序已恢复，抢卡将在原租约到期后自动恢复。'
+      die "${switch_error}，未切换程序，原程序已重新启动并通过健康检查。备份 $dest"
+    fi
     pause_races=release check_database || true
-    die '无法替换程序文件，保留原程序。'
+    die "${switch_error}，未切换程序，原程序重新启动后健康检查异常，请检查 systemctl status $service。备份 $dest"
   fi
   if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
     local database_result

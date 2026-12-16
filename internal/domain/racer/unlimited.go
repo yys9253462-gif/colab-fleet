@@ -879,15 +879,37 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 	clear(c.checking)
 	c.mu.Unlock()
 	items := c.collect()
-	got := map[string]bool{}
+	isWinner := func(id, endpoint string) bool {
+		return winner != nil && id == winner.account.id && endpoint != "" && endpoint == winner.res.ColabEndpoint
+	}
+	// 已收到的结果按线索逐条比对：带卡结果只闭合与卡数相当的线索，清单稳定只闭合当时覆盖的线索。
+	type collected struct {
+		matched   map[string]bool
+		covered   []ReviewClaim
+		uncertain bool
+	}
+	got := map[string]*collected{}
 	for _, it := range items {
-		if len(it.cards) > 0 || it.clear {
-			got[it.id] = true
+		g := got[it.id]
+		if g == nil {
+			g = &collected{matched: map[string]bool{}}
+			got[it.id] = g
 		}
+		for _, card := range it.cards {
+			if card == nil || card.AccountID != it.id || card.ColabEndpoint == "" || isWinner(it.id, card.ColabEndpoint) {
+				continue
+			}
+			g.matched[card.ColabEndpoint] = true
+		}
+		if it.clear {
+			g.covered = append(g.covered, it.covered...)
+		}
+		g.uncertain = g.uncertain || it.uncertain
 	}
 	type pendingTarget struct {
 		req            ReviewRequest
 		expectedClaims int
+		known          map[string]bool
 	}
 	var targets []pendingTarget
 	c.mu.Lock()
@@ -895,15 +917,16 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 		if _, skip := delayedWeb[id]; skip {
 			continue
 		}
-		if !r.Isolated || got[id] || len(r.Claims) == 0 {
+		if !r.Isolated || len(r.Claims) == 0 {
 			continue
 		}
+		g := got[id]
 		expected := 0
 		for _, cl := range r.Claims {
-			if cl.Resolved {
+			if cl.Resolved || isWinner(id, cl.Endpoint) {
 				continue
 			}
-			if winner != nil && id == winner.account.id && cl.Endpoint != "" && cl.Endpoint == winner.res.ColabEndpoint {
+			if g != nil && slices.Contains(g.covered, cl) {
 				continue
 			}
 			expected++
@@ -911,7 +934,14 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 		if expected == 0 {
 			continue
 		}
-		targets = append(targets, pendingTarget{req: c.requestLocked(id), expectedClaims: expected})
+		known := map[string]bool{}
+		if g != nil {
+			if !g.uncertain && len(g.matched) >= expected {
+				continue
+			}
+			maps.Copy(known, g.matched)
+		}
+		targets = append(targets, pendingTarget{req: c.requestLocked(id), expectedClaims: expected, known: known})
 	}
 	c.mu.Unlock()
 
@@ -952,7 +982,8 @@ func (c *continuousRun) finishReviews(parent context.Context, winner *winnerEntr
 				addUnresolved(t.req.AccountID)
 				return
 			}
-			matched := map[string]bool{}
+			// 已收结果中的卡可能已被释放，与本次读数合并后再与未闭合线索数比较。
+			matched := maps.Clone(t.known)
 			for _, card := range snap.Owned {
 				if card == nil || card.AccountID != t.req.AccountID || card.ColabEndpoint == "" {
 					continue

@@ -566,6 +566,10 @@ func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployReq
 			guarded, unguard, err = s.guardTrainingReservation(locked, nodeID)
 			if err == nil {
 				plan, err = s.selectTargetNodePlan(guarded, rec, params, &nodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, nil)
+				if err == nil && !explicit && plan.node.LockHolder != "" {
+					// 锁内复核：自动选中后若节点已被独占认领，换下一张卡。
+					err = fmt.Errorf("%w: 节点 %s 已被独占认领", ErrConflict, plan.node.Name)
+				}
 				if err == nil {
 					return guarded, func() { unguard(); release() }, plan, nil
 				}
