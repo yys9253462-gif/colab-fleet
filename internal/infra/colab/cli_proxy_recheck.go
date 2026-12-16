@@ -136,13 +136,9 @@ func (r *cliRecheckReader) checkNoExtraSessions(ctx context.Context, rows []CLIL
 				return rows, false, err
 			}
 		}
-		out, err := r.run(ctx, "usage")
+		info, err := r.readUsage(ctx)
 		if err != nil {
-			return nil, false, errCLIUsageUnavailable
-		}
-		info, err := parseCLIUsage(out)
-		if err != nil {
-			return nil, false, errCLIUsageUnavailable
+			return nil, false, err
 		}
 		if _, err = LegacyInventoryEndpoints(info, CLIAssignments(rows)); err != nil {
 			conflict = errCLIUsageConflict

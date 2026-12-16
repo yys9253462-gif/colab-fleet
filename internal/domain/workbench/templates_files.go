@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -45,10 +46,13 @@ type RemoteFileEntry struct {
 
 // RemoteFileListResult 列出远端目录返回结果。
 type RemoteFileListResult struct {
-	NodeID string            `json:"node_id" doc:"节点编号"`
-	Path   string            `json:"path" doc:"当前相对目录路径"`
-	Items  []RemoteFileEntry `json:"items" doc:"目录内条目列表"`
-	Total  int               `json:"total" doc:"条目数量"`
+	NodeID         string            `json:"node_id" doc:"节点编号"`
+	Path           string            `json:"path" doc:"当前相对目录路径"`
+	Items          []RemoteFileEntry `json:"items" doc:"目录内条目列表"`
+	Total          int               `json:"total" doc:"本次返回的条目数量"`
+	TotalEntries   int               `json:"total_entries,omitempty" doc:"目录内有效条目总数（截断前总数）"`
+	Truncated      bool              `json:"truncated,omitempty" doc:"目录条目数超过单次浏览上限时是否已截断"`
+	SkippedInvalid int               `json:"skipped_invalid,omitempty" doc:"已跳过的非 UTF-8 异常编码文件名数量"`
 }
 
 // RemoteFileContentResult 读取远端文本文件内容返回结果。
@@ -213,14 +217,11 @@ def _close_fds(fds):
             pass
 def _push_symlink(root_real, stack, parts, dest):
     if os.path.isabs(dest):
-        norm = os.path.normpath(dest)
-        prefix = root_real.rstrip('/') + '/'
-        if norm == root_real:
-            target_parts = []
-        elif norm.startswith(prefix):
-            target_parts = [p for p in norm[len(prefix):].split('/') if p]
-        else:
+        root_segs = [p for p in root_real.split('/') if p]
+        dest_segs = [p for p in dest.split('/') if p and p != '.']
+        if len(dest_segs) < len(root_segs) or dest_segs[:len(root_segs)] != root_segs:
             raise SystemExit('PATH_ESCAPE')
+        target_parts = dest_segs[len(root_segs):]
         _close_fds(stack[1:])
         del stack[1:]
         parts[:0] = target_parts
@@ -346,6 +347,57 @@ def _open_dir_in_root(root_real, rel, create=False):
         raise
 `
 
+func simNodeUsedBytes(fs map[string]*simFileEntry) int64 {
+	var total int64
+	for _, entry := range fs {
+		if entry != nil && !entry.isDir {
+			total += int64(len(entry.content))
+		}
+	}
+	return total
+}
+
+func (s *Service) simTotalUsedBytesLocked() int64 {
+	var total int64
+	for _, fs := range s.simFiles {
+		total += simNodeUsedBytes(fs)
+	}
+	return total
+}
+
+func (s *Service) simByteLimits() (int64, int64) {
+	perNode := s.simMaxNodeBytes
+	if perNode <= 0 {
+		perNode = MaxSimBytesPerNode
+	}
+	total := s.simMaxTotalBytes
+	if total <= 0 {
+		total = MaxSimTotalBytes
+	}
+	return perNode, total
+}
+
+func (s *Service) evictOldestSimNodeLocked(excludeNodeID string) bool {
+	var oldestID string
+	var oldestSeq uint64
+	for id := range s.simFiles {
+		if id == excludeNodeID {
+			continue
+		}
+		seq := s.simFilesOrder[id]
+		if oldestID == "" || seq < oldestSeq {
+			oldestID = id
+			oldestSeq = seq
+		}
+	}
+	if oldestID == "" {
+		return false
+	}
+	delete(s.simFiles, oldestID)
+	delete(s.simFilesOrder, oldestID)
+	return true
+}
+
 func (s *Service) ensureSimNodeFS(nodeID string) map[string]*simFileEntry {
 	s.simFilesMu.Lock()
 	defer s.simFilesMu.Unlock()
@@ -361,22 +413,11 @@ func (s *Service) ensureSimNodeFSLocked(nodeID string) map[string]*simFileEntry 
 	}
 	fs, ok := s.simFiles[nodeID]
 	if !ok {
-		// 若驻留模拟节点数已达上限，按单调访问序号（确定性 LRU）淘汰最久未访问的旧节点沙箱，防长期演练内存慢漏。
+		// 若驻留模拟节点数已达上限，按单调访问序号淘汰最久未访问的旧节点沙箱，防长期演练内存慢漏。
 		for len(s.simFiles) >= MaxSimFileNodes {
-			var oldestID string
-			var oldestSeq uint64
-			for id := range s.simFiles {
-				seq := s.simFilesOrder[id]
-				if oldestID == "" || seq < oldestSeq {
-					oldestID = id
-					oldestSeq = seq
-				}
-			}
-			if oldestID == "" {
+			if !s.evictOldestSimNodeLocked(nodeID) {
 				break
 			}
-			delete(s.simFiles, oldestID)
-			delete(s.simFilesOrder, oldestID)
 		}
 		now := core.UTCNowISO()
 		fs = map[string]*simFileEntry{
@@ -428,6 +469,114 @@ func remoteWorkspaceRoot(node NodeTarget) string {
 	return "/content"
 }
 
+// classifyRemoteFileError 将远端文件操作脚本错误与基础设施故障严格分类，并剥离未预期脚本堆栈。
+func classifyRemoteFileError(opLabel string, out ExecOutput, execErr error) error {
+	rawStderr := strings.TrimSpace(out.Stderr)
+	if rawStderr != "" {
+		switch {
+		case strings.Contains(rawStderr, "VERSION_CONFLICT"):
+			return ErrFileConflict
+		case strings.Contains(rawStderr, "IN_PLACE_FILE_TOO_LARGE"):
+			return fmt.Errorf("%w: 目标文件超过 10 MB 在线原地覆盖上限，请改用终端命令行处理大文件", ErrFileTooLarge)
+		case strings.Contains(rawStderr, "FILE_TOO_LARGE"):
+			return fmt.Errorf("%w: 远端文件体积超出 10 MB 在线处理上限", ErrFileTooLarge)
+		case strings.Contains(rawStderr, "PATH_ESCAPE"):
+			return fmt.Errorf("%w: %s失败：路径越出允许工作区范围", ErrInvalidInput, opLabel)
+		case strings.Contains(rawStderr, "FILE_NOT_FOUND") || strings.Contains(rawStderr, "NOT_FOUND"):
+			return fmt.Errorf("%w: %s失败：目标文件或目录不存在", ErrFileNotFound, opLabel)
+		case strings.Contains(rawStderr, "NOT_DIR") || strings.Contains(rawStderr, "父路径不是目录"):
+			return fmt.Errorf("%w: %s失败：目标或父路径不是目录", ErrInvalidInput, opLabel)
+		case strings.Contains(rawStderr, "NOT_REGULAR_FILE") || strings.Contains(rawStderr, "目标不是普通文件"):
+			return fmt.Errorf("%w: %s失败：目标不是可在线操作的普通文件", ErrInvalidInput, opLabel)
+		}
+		// 保留原地覆写失败时的恢复副本文件名提示，但彻底剥离前置脚本调用堆栈（从末次出现提取，避开堆栈源码行）。
+		if idx := strings.LastIndex(rawStderr, "还原也失败，原内容已保存在 "); idx >= 0 {
+			notice := rawStderr[idx:]
+			if nl := strings.IndexAny(notice, "\r\n"); nl >= 0 {
+				notice = notice[:nl]
+			}
+			notice = strings.TrimSpace(notice)
+			if len(notice) > 240 {
+				notice = notice[:240]
+			}
+			return fmt.Errorf("%w: %s失败：%s", ErrRemoteFileIO, opLabel, notice)
+		}
+		if summary := extractSafeRemoteIOHint(rawStderr); summary != "" {
+			return fmt.Errorf("%w: %s失败：%s", ErrRemoteFileIO, opLabel, summary)
+		}
+	}
+
+	if execErr != nil {
+		if isRemoteInfraTransportError(execErr, rawStderr) {
+			return fmt.Errorf("%w: %s超时或远端连接中断，请稍后重试", ErrRemoteUnavailable, opLabel)
+		}
+		if rawStderr == "" {
+			return fmt.Errorf("%w: %s超时或远端通道异常，请稍后重试", ErrRemoteUnavailable, opLabel)
+		}
+	}
+	return fmt.Errorf("%w: %s发生未预期远端异常，请稍后通过终端排查", ErrRemoteFileIO, opLabel)
+}
+
+func extractSafeRemoteIOHint(stderr string) string {
+	lines := strings.Split(stderr, "\n")
+	var lastLine string
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line != "" {
+			lastLine = line
+			break
+		}
+	}
+	if lastLine == "" {
+		return ""
+	}
+	lower := strings.ToLower(lastLine)
+	// 仅放行明确的磁盘/权限类系统错误末行摘要，严禁透出堆栈帧或未知脚本异常明细。
+	isSafeIO := strings.HasPrefix(lastLine, "OSError:") ||
+		strings.HasPrefix(lastLine, "PermissionError:") ||
+		strings.HasPrefix(lastLine, "IsADirectoryError:") ||
+		strings.Contains(lower, "no space left on device") ||
+		strings.Contains(lower, "disk full") ||
+		strings.Contains(lower, "read-only file system") ||
+		strings.Contains(lower, "permission denied") ||
+		strings.Contains(lastLine, "文件未完整写入")
+	if !isSafeIO {
+		return ""
+	}
+	if strings.Contains(lastLine, `File "`) || strings.Contains(lower, "traceback") {
+		return ""
+	}
+	if len(lastLine) > 200 {
+		end := 200
+		for end > 0 && !utf8.RuneStart(lastLine[end]) {
+			end--
+		}
+		lastLine = lastLine[:end]
+	}
+	return lastLine
+}
+
+func isRemoteInfraTransportError(execErr error, rawStderr string) bool {
+	if execErr == nil {
+		return false
+	}
+	if errors.Is(execErr, context.DeadlineExceeded) || errors.Is(execErr, context.Canceled) {
+		return true
+	}
+	msg := strings.ToLower(execErr.Error() + " " + rawStderr)
+	for _, marker := range []string{
+		"timeout", "timed out", "deadline exceeded",
+		"eof", "broken pipe", "connection reset", "connection refused",
+		"ssh", "tunnel", "dial ", "handshake", "network is unreachable",
+		"no route to host", "closed network connection", "unavailable",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListFiles 列出指定节点工作区内的文件与子目录（支持演练沙箱与真实节点）。
 func (s *Service) ListFiles(ctx context.Context, nodeID, relPath string) (RemoteFileListResult, error) {
 	node, mode, err := s.checkNodeForFileOp(ctx, nodeID)
@@ -444,8 +593,11 @@ func (s *Service) ListFiles(ctx context.Context, nodeID, relPath string) (Remote
 		fs := s.ensureSimNodeFSLocked(node.ID)
 		if rel != "" {
 			ent, ok := fs[rel]
-			if !ok || !ent.isDir {
-				return RemoteFileListResult{}, fmt.Errorf("%w: 目录不存在「%s」", ErrInvalidInput, rel)
+			if !ok {
+				return RemoteFileListResult{}, fmt.Errorf("%w: 目录不存在「%s」", ErrFileNotFound, rel)
+			}
+			if !ent.isDir {
+				return RemoteFileListResult{}, fmt.Errorf("%w: 目标路径不是目录「%s」", ErrInvalidInput, rel)
 			}
 		}
 		items := make([]RemoteFileEntry, 0)
@@ -471,7 +623,13 @@ func (s *Service) ListFiles(ctx context.Context, nodeID, relPath string) (Remote
 			}
 			return items[i].Name < items[j].Name
 		})
-		return RemoteFileListResult{NodeID: node.ID, Path: rel, Items: items, Total: len(items)}, nil
+		return RemoteFileListResult{
+			NodeID:       node.ID,
+			Path:         rel,
+			Items:        items,
+			Total:        len(items),
+			TotalEntries: len(items),
+		}, nil
 	}
 
 	if s.executor == nil {
@@ -482,11 +640,33 @@ func (s *Service) ListFiles(ctx context.Context, nodeID, relPath string) (Remote
 	py := "import os, json, base64, datetime\n" + remoteDirFDHelperPy + fmt.Sprintf(`
 root = os.path.realpath(base64.b64decode(%q).decode('utf-8'))
 rel = base64.b64decode(%q).decode('utf-8')
+max_entries = %d
+def _valid_utf8_name(name):
+    try:
+        name.encode('utf-8', 'strict')
+        return True
+    except UnicodeEncodeError:
+        return False
 items = []
+skipped_invalid = 0
+truncated = False
+total_entries = 0
 if _USE_DIR_FD:
     dir_fd = _open_dir_in_root(root, rel, create=False)
     try:
-        for name in sorted(os.listdir(dir_fd)):
+        raw_names = os.listdir(dir_fd)
+        valid_names = []
+        for name in raw_names:
+            if _valid_utf8_name(name):
+                valid_names.append(name)
+            else:
+                skipped_invalid += 1
+        valid_names.sort()
+        total_entries = len(valid_names)
+        if total_entries > max_entries:
+            truncated = True
+            valid_names = valid_names[:max_entries]
+        for name in valid_names:
             try:
                 st = os.lstat(name, dir_fd=dir_fd)
                 is_symlink = stat.S_ISLNK(st.st_mode)
@@ -504,7 +684,19 @@ else:
         raise SystemExit('PATH_ESCAPE')
     if not os.path.isdir(target):
         raise SystemExit('NOT_DIR')
-    for name in sorted(os.listdir(target)):
+    raw_names = os.listdir(target)
+    valid_names = []
+    for name in raw_names:
+        if _valid_utf8_name(name):
+            valid_names.append(name)
+        else:
+            skipped_invalid += 1
+    valid_names.sort()
+    total_entries = len(valid_names)
+    if total_entries > max_entries:
+        truncated = True
+        valid_names = valid_names[:max_entries]
+    for name in valid_names:
         full = os.path.join(target, name)
         try:
             st = os.lstat(full)
@@ -516,24 +708,52 @@ else:
         except Exception:
             continue
 items.sort(key=lambda x: (not x['is_dir'], x['name']))
-print(json.dumps(items, ensure_ascii=False))
-`, rootB64, payloadB64)
+print(json.dumps({'items': items, 'truncated': truncated, 'total_entries': total_entries, 'skipped_invalid': skipped_invalid}, ensure_ascii=True))
+`, rootB64, payloadB64, MaxRemoteListEntries)
 	out, execErr := s.executor.Exec(ctx, node, "python", py, 30*time.Second)
 	if execErr != nil || out.ExitCode != 0 {
-		msg := strings.TrimSpace(out.Stderr)
-		if msg == "" && execErr != nil {
-			msg = execErr.Error()
-		}
-		return RemoteFileListResult{}, fmt.Errorf("%w: 读取远端目录失败：%s", ErrInvalidInput, msg)
+		return RemoteFileListResult{}, classifyRemoteFileError("读取远端目录", out, execErr)
 	}
+	trimmedOut := strings.TrimSpace(out.Stdout)
 	var items []RemoteFileEntry
-	if err := json.Unmarshal([]byte(strings.TrimSpace(out.Stdout)), &items); err != nil {
-		return RemoteFileListResult{}, fmt.Errorf("解析远端目录列表失败: %w", err)
+	var truncated bool
+	var totalEntries int
+	var skippedInvalid int
+	if strings.HasPrefix(trimmedOut, "[") {
+		if err := json.Unmarshal([]byte(trimmedOut), &items); err != nil {
+			return RemoteFileListResult{}, fmt.Errorf("解析远端目录列表失败: %w", err)
+		}
+		totalEntries = len(items)
+	} else {
+		var envelope struct {
+			Items          []RemoteFileEntry `json:"items"`
+			Truncated      bool              `json:"truncated"`
+			TotalEntries   int               `json:"total_entries"`
+			SkippedInvalid int               `json:"skipped_invalid"`
+		}
+		if err := json.Unmarshal([]byte(trimmedOut), &envelope); err != nil {
+			return RemoteFileListResult{}, fmt.Errorf("解析远端目录列表失败: %w", err)
+		}
+		items = envelope.Items
+		truncated = envelope.Truncated
+		totalEntries = envelope.TotalEntries
+		skippedInvalid = envelope.SkippedInvalid
 	}
 	if items == nil {
 		items = []RemoteFileEntry{}
 	}
-	return RemoteFileListResult{NodeID: node.ID, Path: rel, Items: items, Total: len(items)}, nil
+	if totalEntries < len(items) {
+		totalEntries = len(items)
+	}
+	return RemoteFileListResult{
+		NodeID:         node.ID,
+		Path:           rel,
+		Items:          items,
+		Total:          len(items),
+		TotalEntries:   totalEntries,
+		Truncated:      truncated,
+		SkippedInvalid: skippedInvalid,
+	}, nil
 }
 
 // ReadFileContent 读取远端工作区指定文本文件内容（限制 10 MB 防内存溢出）。
@@ -551,8 +771,11 @@ func (s *Service) ReadFileContent(ctx context.Context, nodeID, relPath string) (
 		defer s.simFilesMu.Unlock()
 		fs := s.ensureSimNodeFSLocked(node.ID)
 		ent, ok := fs[rel]
-		if !ok || ent.isDir {
-			return RemoteFileContentResult{}, fmt.Errorf("%w: 文件不存在「%s」", ErrInvalidInput, rel)
+		if !ok {
+			return RemoteFileContentResult{}, fmt.Errorf("%w: 文件不存在「%s」", ErrFileNotFound, rel)
+		}
+		if ent.isDir {
+			return RemoteFileContentResult{}, fmt.Errorf("%w: 目标路径是目录「%s」", ErrInvalidInput, rel)
 		}
 		return RemoteFileContentResult{
 			NodeID:     node.ID,
@@ -629,11 +852,7 @@ print(json.dumps({'b64': base64.b64encode(raw).decode('ascii'), 'etag': hashlib.
 `, rootB64, payloadB64, MaxRemoteFileSizeBytes)
 	out, execErr := s.executor.Exec(ctx, node, "python", py, 30*time.Second)
 	if execErr != nil || out.ExitCode != 0 {
-		msg := strings.TrimSpace(out.Stderr)
-		if msg == "" && execErr != nil {
-			msg = execErr.Error()
-		}
-		return RemoteFileContentResult{}, fmt.Errorf("%w: 读取远端文件失败：%s", ErrInvalidInput, msg)
+		return RemoteFileContentResult{}, classifyRemoteFileError("读取远端文件", out, execErr)
 	}
 	trimmedOut := strings.TrimSpace(out.Stdout)
 	var envelope struct {
@@ -650,7 +869,7 @@ print(json.dumps({'b64': base64.b64encode(raw).decode('ascii'), 'etag': hashlib.
 		return RemoteFileContentResult{}, fmt.Errorf("解码远端文件内容失败: %w", decErr)
 	}
 	if len(decoded) > MaxRemoteFileSizeBytes {
-		return RemoteFileContentResult{}, fmt.Errorf("%w: 读取远端文件失败：FILE_TOO_LARGE", ErrInvalidInput)
+		return RemoteFileContentResult{}, fmt.Errorf("%w: 远端文件体积超出 10 MB 在线读取上限", ErrFileTooLarge)
 	}
 	if !utf8.Valid(decoded) {
 		return RemoteFileContentResult{}, fmt.Errorf("%w: 工作台仅支持 UTF-8 文本，请先将文件副本转换为 UTF-8 编码", ErrInvalidInput)
@@ -681,7 +900,7 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 		return RemoteFileMutationResult{}, err
 	}
 	if len(in.Content) > MaxRemoteFileSizeBytes {
-		return RemoteFileMutationResult{}, fmt.Errorf("%w: 写入内容超出 10 MB 单次上限", ErrInvalidInput)
+		return RemoteFileMutationResult{}, fmt.Errorf("%w: 写入内容超出 10 MB 单次上限", ErrFileTooLarge)
 	}
 	expectedETag := strings.TrimSpace(in.ExpectedETag)
 	expectedMTime := strings.TrimSpace(in.ExpectedModifiedAt)
@@ -726,6 +945,27 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 		if len(fs)+need > MaxSimFilesPerNode {
 			return RemoteFileMutationResult{}, fmt.Errorf("%w: 演练工作区条目超过上限", ErrInvalidInput)
 		}
+		// 校验演练沙箱单节点与全局内存总字节上限，超出全局上限时按最近最少使用淘汰其他旧节点。
+		maxNodeBytes, maxTotalBytes := s.simByteLimits()
+		var oldSize int64
+		if item != nil {
+			oldSize = int64(len(item.content))
+		}
+		delta := int64(len(in.Content)) - oldSize
+		nodeBytes := simNodeUsedBytes(fs)
+		if delta > 0 {
+			if nodeBytes+delta > maxNodeBytes {
+				return RemoteFileMutationResult{}, fmt.Errorf("%w: 演练节点工作区总占用已达单节点内存上限，请先清理旧文件", ErrInvalidInput)
+			}
+			for s.simTotalUsedBytesLocked()+delta > maxTotalBytes {
+				if !s.evictOldestSimNodeLocked(node.ID) {
+					break
+				}
+			}
+			if s.simTotalUsedBytesLocked()+delta > maxTotalBytes {
+				return RemoteFileMutationResult{}, fmt.Errorf("%w: 演练模式全局内存沙箱总占用已达上限，请先清理旧文件", ErrInvalidInput)
+			}
+		}
 		// 校验完整条路径后再创建目录，避免失败时留下半成品。
 		for dir := path.Dir(rel); dir != "." && dir != "" && dir != "/"; dir = path.Dir(dir) {
 			if _, exists := fs[dir]; !exists {
@@ -759,14 +999,7 @@ func (s *Service) WriteFileContent(ctx context.Context, nodeID string, in Remote
 	}
 	out, execErr := stream.ExecPythonInput(ctx, node, py, strings.NewReader(in.Content), 120*time.Second)
 	if execErr != nil || out.ExitCode != 0 {
-		msg := strings.TrimSpace(out.Stderr)
-		if msg == "" && execErr != nil {
-			msg = execErr.Error()
-		}
-		if strings.Contains(msg, "VERSION_CONFLICT") {
-			return RemoteFileMutationResult{}, ErrFileConflict
-		}
-		return RemoteFileMutationResult{}, fmt.Errorf("%w: 写入远端文件失败：%s", ErrInvalidInput, msg)
+		return RemoteFileMutationResult{}, classifyRemoteFileError("写入远端文件", out, execErr)
 	}
 	etag := contentSHA256Hex([]byte(in.Content))
 	var receipt struct {
@@ -843,11 +1076,7 @@ print('OK')
 `, rootB64, payloadB64)
 	out, execErr := s.executor.Exec(ctx, node, "python", py, 30*time.Second)
 	if execErr != nil || out.ExitCode != 0 {
-		msg := strings.TrimSpace(out.Stderr)
-		if msg == "" && execErr != nil {
-			msg = execErr.Error()
-		}
-		return RemoteFileMutationResult{}, fmt.Errorf("%w: 创建远端目录失败：%s", ErrInvalidInput, msg)
+		return RemoteFileMutationResult{}, classifyRemoteFileError("创建远端目录", out, execErr)
 	}
 	return RemoteFileMutationResult{OK: true, Path: rel, Message: fmt.Sprintf("已创建远端目录「%s」", rel)}, nil
 }
@@ -867,7 +1096,7 @@ func (s *Service) DeletePath(ctx context.Context, nodeID, relPath string) (Remot
 		defer s.simFilesMu.Unlock()
 		fs := s.ensureSimNodeFSLocked(node.ID)
 		if _, ok := fs[rel]; !ok {
-			return RemoteFileMutationResult{}, fmt.Errorf("%w: 目标文件或目录不存在「%s」", ErrInvalidInput, rel)
+			return RemoteFileMutationResult{}, fmt.Errorf("%w: 目标文件或目录不存在「%s」", ErrFileNotFound, rel)
 		}
 		delete(fs, rel)
 		prefix := rel + "/"
@@ -936,11 +1165,7 @@ print('OK')
 `, rootB64, payloadB64)
 	out, execErr := s.executor.Exec(ctx, node, "python", py, 30*time.Second)
 	if execErr != nil || out.ExitCode != 0 {
-		msg := strings.TrimSpace(out.Stderr)
-		if msg == "" && execErr != nil {
-			msg = execErr.Error()
-		}
-		return RemoteFileMutationResult{}, fmt.Errorf("%w: 删除远端文件失败：%s", ErrInvalidInput, msg)
+		return RemoteFileMutationResult{}, classifyRemoteFileError("删除远端路径", out, execErr)
 	}
 	return RemoteFileMutationResult{OK: true, Path: rel, Message: fmt.Sprintf("已安全删除远端路径「%s」", rel)}, nil
 }

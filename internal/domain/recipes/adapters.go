@@ -555,7 +555,7 @@ func resolveProtocolAndScopes(recipe RecipeOut) (protocol string, scopes []strin
 		proto = catalog.ProtocolAudioSpeech
 	} else if !recipe.Builtin {
 		switch declared := declaredGatewayProtocol(recipe.WorkflowJSON); declared {
-		case catalog.ProtocolAudio, catalog.ProtocolAudioSpeech, catalog.ProtocolAudioTranscriptions:
+		case catalog.ProtocolImage, catalog.ProtocolVideo, catalog.ProtocolAudio, catalog.ProtocolAudioSpeech, catalog.ProtocolAudioTranscriptions:
 			proto = declared
 		}
 	}

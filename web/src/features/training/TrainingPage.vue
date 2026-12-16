@@ -288,7 +288,7 @@ async function create() {
 const selectedId = ref("");
 watch(jobs, (list) => {
   if (!selectedId.value && list.length) selectedId.value = list[0].id;
-});
+}, { immediate: true });
 const detailQ = useQuery({
   queryKey: computed(() => ["training-job", selectedId.value]),
   queryFn: () => apiFetch<Job>(`/api/training/jobs/${encodeURIComponent(selectedId.value)}`),

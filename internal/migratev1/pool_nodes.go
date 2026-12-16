@@ -36,9 +36,12 @@ func legacyPoolNodeSelect(ctx context.Context, src *sql.DB, cols []string) (stri
 	}
 	fields := make([]string, len(cols))
 	for i, col := range cols {
-		if col == "stopped_at" {
+		switch col {
+		case "stopped_at":
 			fields[i] = "COALESCE(s.stopped_at, '')"
-		} else {
+		case "created_at", "updated_at":
+			fields[i] = "COALESCE(n." + col + ", '')"
+		default:
 			fields[i] = "n." + col
 		}
 	}

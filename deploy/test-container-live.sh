@@ -3,7 +3,7 @@
 set -eu
 command -v colab >/dev/null || { echo '镜像内缺少官方 Colab CLI' >&2; exit 1; }
 command -v ssh >/dev/null
-python -c 'import keyrings.alt.file'
+python -I -c 'import keyrings.alt.file'
 colab version
 [ "$(id -u)" != 0 ]
 [ -w "$COLAB_NEXUS_DATA_DIR" ]
@@ -11,14 +11,16 @@ export COLAB_NEXUS_DATA_DIR="$(mktemp -d)"
 colab-nexus serve >/dev/null 2>&1 &
 panel_pid=$!
 trap 'kill "$panel_pid" 2>/dev/null || true; wait "$panel_pid" 2>/dev/null || true' EXIT
-python - <<'PY'
+python -I - <<'PY'
 import json
 import time
 from http.client import HTTPException
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
+
+opener = build_opener(ProxyHandler({}))
 
 def get(path):
-    with urlopen("http://127.0.0.1:8765" + path, timeout=2) as response:
+    with opener.open("http://127.0.0.1:8765" + path, timeout=2) as response:
         return json.load(response)
 
 for _ in range(80):

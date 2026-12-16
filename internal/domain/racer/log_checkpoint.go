@@ -41,10 +41,11 @@ func (s *Service) flushRunningLog(parent context.Context, id string) {
 		log.Printf("[星穹二代] 抢卡任务 %s 的运行日志序列化失败", id)
 		return
 	}
+	rawTail, _ := json.Marshal(taskLogTail(entries, listHistoryTaskMaxLogs))
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	err = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=? WHERE id=? AND mode=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+UnsettledTaskSQL, string(raw), id, run.mode, s.eventSource)
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET logs_json=?, logs_tail_json=? WHERE id=? AND mode=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+UnsettledTaskSQL, string(raw), string(rawTail), id, run.mode, s.eventSource)
 		return err
 	})
 	if err != nil {

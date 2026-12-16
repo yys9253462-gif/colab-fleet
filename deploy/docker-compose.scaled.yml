@@ -13,7 +13,7 @@ x-runtime-env: &runtime-env
   PGPASSWORD: ${NEXUS_PG_PASSWORD:?请设置独立数据库口令}
   COLAB_NEXUS_REDIS_URL: "redis://:${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}@redis:6379/0"
   COLAB_NEXUS_MASTER_KEY: "${COLAB_NEXUS_MASTER_KEY:?请设置共享加密主密钥}"
-  COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+  COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1}"
 
 x-panel: &panel
   build:
@@ -72,6 +72,8 @@ services:
       COLAB_NEXUS_CLI_BIN: "${COLAB_NEXUS_CLI_BIN:-}"
       COLAB_NEXUS_CLI_PROFILE_DIR: "${COLAB_NEXUS_CLI_PROFILE_DIR:-}"
       COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
+      # 仅信任宿主机外层反向代理进入网桥的精确来源地址，不信任整段私网或同网桥其他容器。
+      COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"
 
   gateway:
     <<: *panel
@@ -83,12 +85,15 @@ services:
       COLAB_NEXUS_ROLE: "gateway"
       COLAB_NEXUS_PUBLIC_BASE_URL: "${COLAB_NEXUS_PUBLIC_BASE_URL:-}"
       COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
+      # 仅信任同网桥固定地址的 gateway-proxy 单地址，避免其他同网桥容器绕过代理伪造转发头或误剥企业私网地址。
+      COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}/32"
 
   gateway-proxy:
     # 仅信任实际外层反向代理的精确来源地址；下方 default 网桥已固定为 172.28.0.0/24（宿主机网关 172.28.0.1），
     # 默认 NEXUS_FRONT_PROXY=172.28.0.1/32 与宿主机经 127.0.0.1:18766 转发进来的对端地址精确匹配，
+    # 且本代理使用固定网桥地址 172.28.0.250（NEXUS_GATEWAY_PROXY_IP）与 gateway 的单地址信任边界严格对齐，
     # 既避免外层 X-Forwarded-For 被丢弃导致来源 IP 塌缩，也不信任同网桥其他容器伪造转发头。
-    # 若与本机路由冲突，请同步调整 NEXUS_BRIDGE_SUBNET、NEXUS_BRIDGE_GATEWAY 与 NEXUS_FRONT_PROXY。
+    # 若与本机路由冲突，请同步调整 NEXUS_BRIDGE_SUBNET、NEXUS_BRIDGE_GATEWAY、NEXUS_FRONT_PROXY 与 NEXUS_GATEWAY_PROXY_IP。
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
@@ -98,6 +103,9 @@ services:
     depends_on:
       gateway:
         condition: service_healthy
+    networks:
+      default:
+        ipv4_address: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}"
     ports:
       - "127.0.0.1:18766:8765"
     volumes:

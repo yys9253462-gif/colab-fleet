@@ -106,7 +106,7 @@ func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetReq
 					return NodeResetResponse{}, errors.Join(fmt.Errorf("远端重置未完成（退出码 %d）", code), writeErr)
 				}
 			}
-			return NodeResetResponse{}, fmt.Errorf("远端重置未完成（退出码 %d）：%v %s", code, execErr, trimSnippet(stderr, 200))
+			return NodeResetResponse{}, fmt.Errorf("远端重置未完成（退出码 %d）：%s %s", code, redactSecrets(fmt.Sprint(execErr)), trimSnippet(stderr, 200))
 		}
 		out.KilledProcesses = parsed.KilledProcesses
 		out.RemainingGPUProcess = parsed.RemainingGPUProcess
@@ -196,7 +196,7 @@ func parseNodeResetOutput(stdout string) nodeResetParsed {
 		case strings.HasPrefix(line, "__NEXUS_"):
 		default:
 			if len(p.Logs) < 30 {
-				p.Logs = append(p.Logs, line)
+				p.Logs = append(p.Logs, redactSecrets(line))
 			}
 		}
 	}
@@ -206,7 +206,7 @@ func parseNodeResetOutput(stdout string) nodeResetParsed {
 func nonEmptyLines(s string) []string {
 	out := []string{}
 	for _, l := range strings.Split(s, "\n") {
-		if t := strings.TrimSpace(l); t != "" && len(out) < 10 {
+		if t := strings.TrimSpace(redactSecrets(l)); t != "" && len(out) < 10 {
 			out = append(out, t)
 		}
 	}

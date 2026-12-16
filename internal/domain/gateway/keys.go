@@ -270,34 +270,9 @@ func (s *Service) DeleteKey(ctx context.Context, id string) error {
 	return nil
 }
 
-// RotateKey 原地轮换指定网关密钥：生成新 sk-nexus-... 密钥并替换哈希与脱敏前缀，完整继承原名称、作用域、模型白名单、过期时间与限速配置，旧密钥立即失效。
+// RotateKey 原地轮换指定启用态网关密钥：在单个事务内以 UPDATE ... RETURNING 原子更新并读取最新档案，拒绝已停用密钥，旧密钥立即失效。
 func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateResult, error) {
 	cleanID := strings.TrimSpace(id)
-	var cur GatewayKey
-	var scopesJSON, allowedJSON string
-	var enabled int
-	err := s.store.SQL.QueryRowContext(
-		ctx,
-		`SELECT id, name, key_prefix, scopes_json,
-		        COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
-		        rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at
-		 FROM gateway_keys WHERE id = ?`,
-		cleanID,
-	).Scan(&cur.ID, &cur.Name, &cur.KeyPrefix, &scopesJSON, &allowedJSON, &cur.ExpiresAt, &cur.RateLimitRPM, &enabled, &cur.LastUsedAt, &cur.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return GatewayKeyCreateResult{}, ErrKeyNotFound
-	}
-	if err != nil {
-		return GatewayKeyCreateResult{}, err
-	}
-	cur.Enabled = enabled != 0
-	_ = json.Unmarshal([]byte(scopesJSON), &cur.Scopes)
-	if cur.Scopes == nil {
-		cur.Scopes = []string{}
-	}
-	cur.AllowedModels = parseAllowedModelsJSON(allowedJSON)
-	cur.IsExpired = isKeyExpiredAt(cur.ExpiresAt, time.Now().UTC())
-
 	rawKey, keyHash, keyPrefix, err := core.GenerateGatewayAPIKey()
 	if err != nil {
 		return GatewayKeyCreateResult{}, fmt.Errorf("生成轮换网关密钥失败: %w", err)
@@ -306,22 +281,48 @@ func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateRes
 	if err != nil {
 		return GatewayKeyCreateResult{}, err
 	}
+
+	var cur GatewayKey
+	var scopesJSON, allowedJSON string
+	var enabled int
+	var notFound, disabled bool
 	err = db.RunWithRetry(ctx, 5, func() error {
+		notFound, disabled = false, false
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		res, err := tx.ExecContext(ctx, `UPDATE gateway_keys SET key_hash = ?, key_prefix = ?, key_encrypted = ? WHERE id = ?`, keyHash, keyPrefix, keyEnc, cur.ID)
-		if err != nil {
-			return err
+		rowErr := tx.QueryRowContext(
+			ctx,
+			`UPDATE gateway_keys
+			 SET key_hash = ?, key_prefix = ?, key_encrypted = ?
+			 WHERE id = ? AND enabled != 0
+			 RETURNING id, name, key_prefix, scopes_json,
+			           COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''),
+			           rate_limit_rpm, enabled, COALESCE(last_used_at, ''), created_at`,
+			keyHash, keyPrefix, keyEnc, cleanID,
+		).Scan(
+			&cur.ID, &cur.Name, &cur.KeyPrefix, &scopesJSON, &allowedJSON,
+			&cur.ExpiresAt, &cur.RateLimitRPM, &enabled, &cur.LastUsedAt, &cur.CreatedAt,
+		)
+		if errors.Is(rowErr, sql.ErrNoRows) {
+			var existsEnabled int
+			chkErr := tx.QueryRowContext(ctx, `SELECT enabled FROM gateway_keys WHERE id = ?`, cleanID).Scan(&existsEnabled)
+			if errors.Is(chkErr, sql.ErrNoRows) {
+				notFound = true
+				return nil
+			}
+			if chkErr != nil {
+				return chkErr
+			}
+			disabled = true
+			return nil
 		}
-		if n, e := res.RowsAffected(); e != nil {
-			return e
-		} else if n == 0 {
-			return ErrKeyNotFound
+		if rowErr != nil {
+			return rowErr
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE recipe_deployments SET api_key_prefix=? WHERE api_key_id=?`, keyPrefix, cur.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE recipe_deployments SET api_key_prefix = ? WHERE api_key_id = ?`, keyPrefix, cur.ID); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -329,10 +330,22 @@ func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateRes
 	if err != nil {
 		return GatewayKeyCreateResult{}, fmt.Errorf("持久化轮换网关密钥失败: %w", err)
 	}
+	if notFound {
+		return GatewayKeyCreateResult{}, ErrKeyNotFound
+	}
+	if disabled {
+		return GatewayKeyCreateResult{}, fmt.Errorf("%w: 已停用的网关密钥不允许轮换，请先启用后再操作", ErrInvalidRequest)
+	}
+	cur.Enabled = enabled != 0
+	_ = json.Unmarshal([]byte(scopesJSON), &cur.Scopes)
+	if cur.Scopes == nil {
+		cur.Scopes = []string{}
+	}
+	cur.AllowedModels = parseAllowedModelsJSON(allowedJSON)
+	cur.IsExpired = isKeyExpiredAt(cur.ExpiresAt, time.Now().UTC())
 	s.rpmMu.Lock()
 	delete(s.rpmWindows, cur.ID)
 	s.rpmMu.Unlock()
-	cur.KeyPrefix = keyPrefix
 	cur.RawKey = rawKey
 	return GatewayKeyCreateResult{
 		Key:    cur,
@@ -340,41 +353,43 @@ func (s *Service) RotateKey(ctx context.Context, id string) (GatewayKeyCreateRes
 	}, nil
 }
 
-// PurgeDisabledKeys 批量物理清理全部已停用（enabled = 0）的历史网关密钥，铁血保护全部启用密钥。
+// PurgeDisabledKeys 通过单条原子 DELETE ... RETURNING id 物理清理已停用密钥，精准清理对应限流桶与活跃时间缓存。
 func (s *Service) PurgeDisabledKeys(ctx context.Context) (int, error) {
-	var disabledIDs []string
-	if rows, qErr := s.store.SQL.QueryContext(ctx, `SELECT id FROM gateway_keys WHERE enabled = 0`); qErr == nil {
-		for rows.Next() {
-			var kid string
-			if rows.Scan(&kid) == nil {
-				disabledIDs = append(disabledIDs, kid)
-			}
-		}
-		_ = rows.Close()
-	}
-	var deleted int64
+	var deletedIDs []string
 	err := db.RunWithRetry(ctx, 5, func() error {
-		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM gateway_keys WHERE enabled = 0`)
+		rows, execErr := s.store.SQL.QueryContext(ctx, `DELETE FROM gateway_keys WHERE enabled = 0 RETURNING id`)
 		if execErr != nil {
 			return execErr
 		}
-		deleted, _ = res.RowsAffected()
+		defer rows.Close()
+		ids := make([]string, 0)
+		for rows.Next() {
+			var kid string
+			if scanErr := rows.Scan(&kid); scanErr != nil {
+				return scanErr
+			}
+			ids = append(ids, kid)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return rowsErr
+		}
+		deletedIDs = ids
 		return nil
 	})
 	if err != nil {
 		return 0, fmt.Errorf("清理已停用网关密钥失败: %w", err)
 	}
-	if len(disabledIDs) > 0 {
+	if len(deletedIDs) > 0 {
 		s.rpmMu.Lock()
-		for _, kid := range disabledIDs {
+		for _, kid := range deletedIDs {
 			delete(s.rpmWindows, kid)
 		}
 		s.rpmMu.Unlock()
 		s.lastUsedMu.Lock()
-		for _, kid := range disabledIDs {
+		for _, kid := range deletedIDs {
 			delete(s.lastUsedAt, kid)
 		}
 		s.lastUsedMu.Unlock()
 	}
-	return int(deleted), nil
+	return len(deletedIDs), nil
 }

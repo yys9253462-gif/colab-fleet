@@ -39,17 +39,31 @@ func (c *Client) PublicOperationPending(ctx context.Context, token, name string)
 
 // LookupNotebookAssignment 仅做旧接口第一步，只接受对应笔记本已分配的实例。禁止在核对中发起 POST。
 func (c *Client) LookupNotebookAssignment(ctx context.Context, token, hash, accel string) (*ListedAssignment, error) {
-	if c.publicV1Beta || ValidateNotebookHash(hash) != nil || accel == "" {
+	if c.publicV1Beta || ValidateNotebookHash(hash) != nil || strings.TrimSpace(accel) == "" {
 		return nil, ErrInvalidAllocationReply
 	}
-	raw, err := c.doTunnelRequest(ctx, http.MethodGet, "/tun/m/assign", url.Values{"nbh": {hash}, "accelerator": {ToAccelerator(accel)}, "variant": {"GPU"}}, nil, token)
+	// 与 client.go 中 Assign 规则保持一致：按加速器类型推导 variant，NONE 时不传 accelerator 参数。
+	targetAccel := ToAccelerator(accel)
+	variant := "GPU"
+	if targetAccel == "NONE" {
+		variant = "DEFAULT"
+	}
+	query := url.Values{
+		"nbh":     {hash},
+		"variant": {variant},
+	}
+	if targetAccel != "" && targetAccel != "NONE" {
+		query.Set("accelerator", targetAccel)
+	}
+	raw, err := c.doTunnelRequest(ctx, http.MethodGet, "/tun/m/assign", query, nil, token)
 	if err != nil {
 		return nil, err
 	}
 	var reply struct {
 		Hash        string           `json:"nbh"`
 		Endpoint    string           `json:"endpoint"`
-		Accelerator string           `json:"acc"`
+		Accelerator string           `json:"accelerator"`
+		Acc         string           `json:"acc"`
 		Proxy       RuntimeProxyInfo `json:"runtimeProxyInfo"`
 	}
 	if err := json.Unmarshal(raw, &reply); err != nil {
@@ -61,5 +75,13 @@ func (c *Client) LookupNotebookAssignment(ctx context.Context, token, hash, acce
 	if strings.TrimSpace(reply.Endpoint) == "" {
 		return nil, nil
 	}
-	return &ListedAssignment{Endpoint: strings.TrimSpace(reply.Endpoint), Accelerator: reply.Accelerator, RuntimeProxyInfo: reply.Proxy}, nil
+	resolvedAccel := strings.TrimSpace(reply.Accelerator)
+	if resolvedAccel == "" {
+		resolvedAccel = strings.TrimSpace(reply.Acc)
+	}
+	return &ListedAssignment{
+		Endpoint:         strings.TrimSpace(reply.Endpoint),
+		Accelerator:      resolvedAccel,
+		RuntimeProxyInfo: reply.Proxy,
+	}, nil
 }

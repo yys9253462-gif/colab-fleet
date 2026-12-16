@@ -145,6 +145,23 @@ func runAppCLIFixture(args []string) int {
 		case "nocap":
 			fmt.Fprintln(os.Stderr, "[colab] Backend returned HTTP 503 while allocating L4. capacity temporarily unavailable.")
 			return 1
+		case "reject-h100":
+			if args[6] == "H100" {
+				fmt.Fprintln(os.Stderr, "[colab] Backend rejected accelerator 'H100'.")
+				return 1
+			}
+		case "reject-all":
+			fmt.Fprintf(os.Stderr, "[colab] Backend rejected accelerator '%s'.\n", args[6])
+			return 1
+		case "proxy-dial-fail":
+			// 经由环境变量中注入的本地代理桥真实发起一次目标白名单请求，触发代理拨号失败且零字节发往上游。
+			proxyClient := &http.Client{
+				Timeout:   5 * time.Second,
+				Transport: &http.Transport{Proxy: http.ProxyFromEnvironment},
+			}
+			_, _ = proxyClient.Get("https://colab.research.google.com/tun/m/assign")
+			fmt.Fprintln(os.Stderr, "requests.exceptions.ProxyError: Cannot connect to proxy.")
+			return 1
 		}
 		f, err := os.OpenFile(statePath, os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
@@ -353,7 +370,7 @@ func TestR1CLIRuntimeFullCoverageCacheAndEviction(t *testing.T) {
 }
 
 func TestCLITimeoutDoesNotStartSecondGPU(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateCLITempDir(t)
 	for name, value := range map[string]string{"fixture-new-mode": "timeout-first", "fixture-sessions": ""} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0600); err != nil {
 			t.Fatal(err)
@@ -443,7 +460,7 @@ func TestFindCLIRuntimeAfterSessionPrune(t *testing.T) {
 		{"目标行之后清单截断", notice + "\n" + active + "\n[other] incomplete", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateCLITempDir(t)
 			if err := os.WriteFile(filepath.Join(dir, "fixture-sessions"), []byte(tc.reply), 0600); err != nil {
 				t.Fatal(err)
 			}

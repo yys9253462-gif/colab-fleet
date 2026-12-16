@@ -13,6 +13,10 @@ $script:NexusConfirmProbeTimeoutMs = 8000
 $script:NexusWSLTimeoutOverrideMs = 0
 $script:NexusGuestIdleTimeoutSec = 300
 $script:NexusGuestTotalTimeoutSec = 1200
+$script:NexusParentCancel = $false
+$script:NexusParentPipe = $null
+$script:NexusParentReadTask = $null
+$script:NexusParentBuffer = $null
 
 function Write-NexusEvent([string]$type, [string]$stage, [string]$message, [string]$url) {
     $script:NexusStage = $stage
@@ -84,11 +88,46 @@ function Close-NexusStandardInput($process) {
     try { $process.StandardInput.Close() } catch {}
 }
 
-function Wait-NexusWorkerShutdown([IO.Stream]$inputPipe, $session, [int]$pollMs = 500) {
+function Start-NexusParentWatcher {
+    if (-not $GuiWorker -or $null -ne $script:NexusParentPipe) { return }
+    try {
+        $script:NexusParentPipe = [Console]::OpenStandardInput()
+        $script:NexusParentBuffer = New-Object byte[] 64
+        $script:NexusParentReadTask = $script:NexusParentPipe.ReadAsync($script:NexusParentBuffer, 0, $script:NexusParentBuffer.Length)
+    } catch {}
+}
+
+function Test-NexusParentCancelled {
+    if ($script:NexusParentCancel) { return $true }
+    if ($null -eq $script:NexusParentReadTask) { return $false }
+    while ($script:NexusParentReadTask.IsCompleted) {
+        try {
+            $bytesRead = $script:NexusParentReadTask.GetAwaiter().GetResult()
+        } catch {
+            if ($_.Exception.GetBaseException() -is [IO.IOException]) {
+                $script:NexusParentCancel = $true
+                return $true
+            }
+            $script:NexusParentReadTask = $null
+            return $false
+        }
+        if ($bytesRead -eq 0) {
+            $script:NexusParentCancel = $true
+            return $true
+        }
+        $script:NexusParentReadTask = $script:NexusParentPipe.ReadAsync($script:NexusParentBuffer, 0, $script:NexusParentBuffer.Length)
+    }
+    return $false
+}
+
+function Wait-NexusWorkerShutdown([IO.Stream]$inputPipe, $session, [int]$pollMs = 500, [Threading.Tasks.Task[int]]$pendingRead = $null) {
     # 持续排空标准输入管道直至 ReadAsync 返回 0（真正流结束 EOF），避免任何意外首字节（如 0xEF）触发误退出。
     $buffer = New-Object byte[] 64
+    $signal = $pendingRead
     while ($true) {
-        $signal = $inputPipe.ReadAsync($buffer, 0, $buffer.Length)
+        if ($null -eq $signal) {
+            $signal = $inputPipe.ReadAsync($buffer, 0, $buffer.Length)
+        }
         try {
             while (-not $signal.Wait($pollMs)) {
                 if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
@@ -102,6 +141,7 @@ function Wait-NexusWorkerShutdown([IO.Stream]$inputPipe, $session, [int]$pollMs 
             }
             throw
         }
+        $signal = $null
         if ($bytesRead -eq 0) { return }
         if ($session.HasExited) { throw "「$script:NexusDistro」会话已结束，请重新打开云卡安装入口。" }
     }
@@ -296,11 +336,20 @@ function Invoke-NexusWSLSetup([string[]]$options) {
         Close-NexusStandardInput $process
         $out = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-        $process.WaitForExit()
-        $out.Wait()
-        $err.Wait()
+        while (-not $process.WaitForExit(200)) {
+            if (Test-NexusParentCancelled) {
+                throw '用户已取消当前安装操作。'
+            }
+        }
+        [void]$out.Wait(3000)
+        [void]$err.Wait(3000)
         return $process.ExitCode
-    } finally { $process.Dispose() }
+    } finally {
+        if (-not $process.HasExited) {
+            try { $process.Kill(); [void]$process.WaitForExit(2000) } catch {}
+        }
+        $process.Dispose()
+    }
 }
 
 function Invoke-NexusDownload([string[]]$options) {
@@ -354,21 +403,21 @@ function Show-NexusWSLPlan {
 function Initialize-NexusWSL {
     if (-not (Test-NexusWSLExecutable)) {
         $result = Enable-NexusWindowsFeatures
-        if ($result -eq 3010) { return 3010 }
+        if ($result -in 3010,1641) { return 3010 }
         if ($result -ne 0) { throw "启用 Windows 可选功能失败（DISM 退出码 $result）。请检查 Windows 更新或联系设备管理员，再次打开云卡入口。" }
         if (-not (Test-NexusWSLExecutable)) { throw 'Windows 已处理可选功能，但系统 wsl.exe 仍不可用。请重启并安装 Windows 更新，再次打开云卡入口。' }
     }
     if (Use-NexusExistingDistro) { return 0 }
     if (-not (Test-NexusWSLStatus)) {
         $result = Install-NexusWSLPlatform
-        if ($result -eq 3010) { return 3010 }
+        if ($result -in 3010,1641) { return 3010 }
         if ($result -ne 0) { throw "启用 WSL2 失败（退出码 $result）。请检查 Windows 更新、系统策略及 BIOS/UEFI 的硬件虚拟化设置，再次打开云卡安装入口。" }
         if (-not (Test-NexusWSLStatus) -and (Test-NexusInstallOptions)) { return 3010 }
     }
     if (-not (Test-NexusInstallOptions)) {
         $result = Update-NexusWSL
         $script:NexusSupportsDistroId = $null
-        if ($result -eq 3010) { return 3010 }
+        if ($result -in 3010,1641) { return 3010 }
         if ($result -eq 0 -and -not (Test-NexusWSLStatus)) { return 3010 }
         if ($result -ne 0 -or -not (Test-NexusInstallOptions)) {
             throw "当前 WSL 缺少 Ubuntu 安装功能，自动更新后仍未就绪（退出码 $result）。请通过 Windows 更新及 Microsoft Store 将「适用于 Linux 的 Windows 子系统」更新后，再次打开云卡入口。"
@@ -379,7 +428,7 @@ function Initialize-NexusWSL {
     $script:NexusDistro = 'Ubuntu-24.04'
     $script:NexusDistroId = $null
     $result = Install-NexusUbuntu
-    if ($result -eq 3010) { return 3010 }
+    if ($result -in 3010,1641) { return 3010 }
     if ($result -ne 0) { throw "安装 Ubuntu 失败（退出码 $result）。请检查网络和硬件虚拟化。如果 wsl 不识别安装选项，请先用 wsl --update 更新，再次打开云卡安装入口。" }
     # 安装程序退出后，当前用户的注册记录可能仍在写入。等待原任务，不再次发起下载。
     for ($i=0; $i -le 30; $i++) {
@@ -439,6 +488,7 @@ function Install-NexusGuest([int]$preferredPort) {
         $write = $process.StandardInput.BaseStream.WriteAsync($bytes, 0, $bytes.Length)
         $first = $process.StandardOutput.ReadLineAsync()
         while (-not $write.IsCompleted) {
+            if (Test-NexusParentCancelled) { throw '用户已取消当前安装操作。' }
             if ($writeClock.Elapsed.TotalSeconds -ge 60) { throw '向 Linux 发行版发送安装脚本超时，请检查 WSL 状态。' }
             if ($first.IsCompleted) {
                 $line = $first.GetAwaiter().GetResult()
@@ -459,12 +509,14 @@ function Install-NexusGuest([int]$preferredPort) {
         $nextLine = $first
         $first = $null
         while ($true) {
+            if (Test-NexusParentCancelled) { throw '用户已取消当前安装操作。' }
             if ($pending.Count) {
                 $line = $pending.Dequeue()
                 $idleClock.Restart()
             } else {
                 if (-not $nextLine) { $nextLine = $process.StandardOutput.ReadLineAsync() }
-                while (-not $nextLine.Wait(500)) {
+                while (-not $nextLine.Wait(250)) {
+                    if (Test-NexusParentCancelled) { throw '用户已取消当前安装操作。' }
                     if ($idleClock.Elapsed.TotalSeconds -ge $script:NexusGuestIdleTimeoutSec -or
                         $totalClock.Elapsed.TotalSeconds -ge $script:NexusGuestTotalTimeoutSec) {
                         throw "等待「$script:NexusDistro」安装进度超时，请检查网络和 WSL 状态后重试。"
@@ -666,6 +718,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             try { [Console]::OutputEncoding = $utf8NoBom } catch {}
             try { [Console]::InputEncoding = $utf8NoBom } catch {}
+            Start-NexusParentWatcher
         }
         $os = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber
         if ([int]$os.CurrentBuildNumber -lt 19041) {
@@ -692,10 +745,16 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-NexusEvent ready ready '面板和官方 Colab CLI 均已就绪，可以接入 Google 账号。' $url
             if ($GuiWorker) {
                 # 窗口保留标准输入管道。窗口关闭（包括意外退出）时仅在读到真正 EOF（0 字节）后释放 WSL 保活。
-                $inputPipe = [Console]::OpenStandardInput()
-                try {
-                    Wait-NexusWorkerShutdown $inputPipe $session
-                } finally { $inputPipe.Dispose() }
+                if (-not (Test-NexusParentCancelled)) {
+                    $pipe = $script:NexusParentPipe
+                    $pending = $script:NexusParentReadTask
+                    $script:NexusParentReadTask = $null
+                    if ($null -eq $pipe) {
+                        $pipe = [Console]::OpenStandardInput()
+                        $script:NexusParentPipe = $pipe
+                    }
+                    Wait-NexusWorkerShutdown $pipe $session 500 $pending
+                }
             } else {
                 Write-Host '使用云卡面板期间请保留本窗口。'
                 while (-not $session.WaitForExit(1000)) {}
@@ -705,6 +764,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
     } catch {
         if ($GuiWorker) {
+            if ($script:NexusParentCancel) { exit 0 }
             # 手动抛出的安装提示已限定来源。框架异常可能包含远程响应正文或文件内容。
             $reason = 'Windows 未能完成这个步骤。请检查系统权限和网络后重试。'
             if ($_.Exception -is [Management.Automation.RuntimeException] -and $_.Exception.WasThrownFromThrowStatement) {
@@ -714,5 +774,10 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-NexusEvent error $script:NexusStage $reason
         } else { [Console]::Error.WriteLine($_.Exception.Message) }
         exit 1
+    } finally {
+        if ($null -ne $script:NexusParentPipe) {
+            try { $script:NexusParentPipe.Dispose() } catch {}
+            $script:NexusParentPipe = $null
+        }
     }
 }

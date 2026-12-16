@@ -10,9 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -101,17 +99,21 @@ func TestR35RegisteredTerminal(t *testing.T) {
 	}
 }
 func TestR35TerminalDirectory(t *testing.T) {
-	code := make(chan string, 1)
+	type sentCall struct {
+		lang string
+		cmd  string
+	}
+	calls := make(chan sentCall, 1)
 	s, _ := newV27WSTerminalFixture(t, NodeExecutorFunc(func(_ context.Context, _ NodeTarget, lang, cmd string, _ time.Duration) (ExecOutput, error) {
-		code <- cmd
+		calls <- sentCall{lang: lang, cmd: cmd}
 		return ExecOutput{Stdout: "/workspace/model\n"}, nil
 	}), nil)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	c := dialV27WS(t, ctx, s)
-	for _, command := range []string{"cd /workspace/model", "cd x\ry", "cd $(pwd)", "cd x > logfile", "print('ok')"} {
+	for _, command := range []string{"cd /workspace/model", "cd x\ry", "cd $(pwd)", "cd x > logfile", "from __future__ import annotations\nprint('ok')"} {
 		lang := "bash"
-		if strings.HasPrefix(command, "print") {
+		if strings.Contains(command, "print('ok')") {
 			lang = "python"
 		}
 		b, _ := json.Marshal(wsClientFrame{Type: "exec", Command: command, Language: lang})
@@ -121,26 +123,29 @@ func TestR35TerminalDirectory(t *testing.T) {
 		if _, _, err := c.Read(ctx); err != nil {
 			t.Fatal(err)
 		}
-		sent := <-code
+		got := <-calls
 		if lang == "python" {
-			// 仅执行本测试传入的固定 print；用临时目录代替虚拟节点的目录。
-			target := t.TempDir()
-			root := t.TempDir()
-			code := strings.ReplaceAll(sent, `"/workspace/model"`, strconv.Quote(target))
-			py := localPyExec{python: findLocalPython(t), dir: root}
-			out, err := py.Exec(ctx, NodeTarget{}, "python", code+"\nimport os\nprint(os.getcwd())", time.Second)
-			if err != nil {
-				t.Fatal(err)
+			// 外层壳负责切换到先前记录的目录并经标准输入传入脚本，绝不侵入脚本正文破坏前置导入语句。
+			if got.lang != "bash" || !strings.HasPrefix(got.cmd, "cd '/workspace/model'"+cwdGuardSuffix+"python3 - <<'") {
+				t.Fatalf("Python 外层目录切换包装异常: lang=%q cmd=%q", got.lang, got.cmd)
 			}
-			// Windows 路径可能同时包含两种分隔符，按目录实体比较，不能只检查子串。
-			lines := strings.Split(strings.TrimSpace(out.Stdout), "\n")
-			got, gotErr := os.Stat(strings.TrimSpace(lines[len(lines)-1]))
-			want, wantErr := os.Stat(target)
-			if gotErr != nil || wantErr != nil || !os.SameFile(got, want) {
-				t.Fatal("Python 未使用先前目录")
+			if strings.Contains(got.cmd, "os.chdir") {
+				t.Fatalf("严禁在 Python 正文顶部插入 chdir 语句: %q", got.cmd)
+			}
+			// 抽取嵌套脚本文档块并用本机解释器实跑，确认前置特性导入语句完整无语法错误。
+			firstNL := strings.IndexByte(got.cmd, '\n')
+			lastNL := strings.LastIndexByte(got.cmd, '\n')
+			if firstNL < 0 || lastNL <= firstNL {
+				t.Fatalf("未生成合法多行脚本块: %q", got.cmd)
+			}
+			innerPy := got.cmd[firstNL+1 : lastNL]
+			py := localPyExec{python: findLocalPython(t), dir: t.TempDir()}
+			out, err := py.Exec(ctx, NodeTarget{}, "python", innerPy, time.Second)
+			if err != nil || strings.TrimSpace(out.Stdout) != "ok" {
+				t.Fatalf("外层包装内的原始 Python 脚本执行异常: out=%+v err=%v", out, err)
 			}
 		}
-		if lang == "bash" && command != "cd /workspace/model" && strings.HasSuffix(sent, " && pwd") {
+		if lang == "bash" && command != "cd /workspace/model" && strings.HasSuffix(got.cmd, " && pwd") {
 			t.Error("复杂命令误更新目录", command)
 		}
 	}

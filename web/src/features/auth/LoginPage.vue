@@ -550,7 +550,7 @@ async function handleSubmit() {
 .entry-form .nexus-btn-primary:enabled { background-image: linear-gradient(125deg,#2d70f0 0%,var(--nexus-primary) 60%,#414eca); box-shadow: var(--nexus-shadow-glow); }
 .entry-form .nexus-btn-primary:enabled:hover { background-image: linear-gradient(125deg,#195bd6, #3349bd); }
 .entry-form input { min-height: 52px; padding-right: 46px; border-radius: 12px; }
-.entry-form h2 { font-size: clamp(1.5rem, 2.1vw, 1.875rem); letter-spacing: -.025em; line-height: 1.4; }
+.entry-form h2 { font-size: calc(clamp(1.5rem, 2.1vw, 1.875rem) * var(--nexus-font-scale, 1)); letter-spacing: -.025em; line-height: 1.4; }
 .entry-form label { font-size: var(--nexus-label-size); }
 .entry-form .nexus-btn-primary { min-height: 50px; border-radius: 12px; font-size: calc(.9375rem * var(--nexus-font-scale)); }
 .entry-form > p { padding-top: 18px; border-top: 1px solid var(--nexus-border); line-height: 1.7; }
@@ -580,7 +580,7 @@ async function handleSubmit() {
   .entry-form { padding: 1.25rem; }
   .entry-intro { margin-bottom: 1rem; }
   .brand-scene { padding-inline: 1.25rem; min-height: 96px; }
-  .brand-scene h1 { font-size: 1.125rem; }
+  .brand-scene h1 { font-size: calc(1.125rem * var(--nexus-font-scale, 1)); }
 }
 @media (max-height: 670px) and (max-width: 840px) {
   .brand-scene { min-height: 82px; padding-block: 16px; }

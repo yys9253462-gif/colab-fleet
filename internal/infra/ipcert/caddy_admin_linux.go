@@ -36,9 +36,9 @@ func containerAdminDialer(pid int) (func(context.Context, string, string) (net.C
 		return dialWithCancelGuard(ctx, func(dialCtx context.Context) (net.Conn, error) {
 			runtime.LockOSThread()
 			// 故意不解锁 OS 线程：协程退出后 Go 运行时自动回收该线程，确保主进程其他协程网络命名空间绝对隔离。
-			f, err := os.Open(nsPath)
+			f, err := openVerifiedNetNS(nsPath, targetInfo)
 			if err != nil {
-				return nil, fmt.Errorf("无法打开容器网络命名空间：%w", err)
+				return nil, err
 			}
 			err = unix.Setns(int(f.Fd()), unix.CLONE_NEWNET)
 			_ = f.Close()
@@ -50,4 +50,23 @@ func containerAdminDialer(pid int) (func(context.Context, string, string) (net.C
 		})
 	}
 	return dial, false, true
+}
+
+// openVerifiedNetNS 打开网络命名空间并严格核验句柄与初始发现时为同一命名空间对象，
+// 防止容器重启退出后操作系统复用同一进程号导致误切入其他容器或宿主机的网络命名空间。
+func openVerifiedNetNS(nsPath string, expected os.FileInfo) (*os.File, error) {
+	f, err := os.Open(nsPath)
+	if err != nil {
+		return nil, fmt.Errorf("无法打开容器网络命名空间：%w", err)
+	}
+	curInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("无法核验容器网络命名空间身份：%w", err)
+	}
+	if !os.SameFile(expected, curInfo) {
+		_ = f.Close()
+		return nil, errors.New("容器网络命名空间身份已变化（目标容器可能已重启或进程号已被复用），已中止切入")
+	}
+	return f, nil
 }

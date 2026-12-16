@@ -76,9 +76,9 @@ func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, e
 		return result, nil
 	}
 	s.mu.RUnlock()
-	var raw string
-	err = s.store.Reader().QueryRowContext(ctx, "SELECT logs_json FROM racer_tasks WHERE id=? AND mode=?",
-		id, string(mode)).Scan(&raw)
+	var raw, savedTail string
+	err = s.store.Reader().QueryRowContext(ctx, "SELECT logs_json, logs_tail_json FROM racer_tasks WHERE id=? AND mode=?",
+		id, string(mode)).Scan(&raw, &savedTail)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RacerTaskLogs{}, ErrTaskNotFound
 	}
@@ -87,11 +87,17 @@ func (s *Service) readTaskLogs(ctx context.Context, id string) (RacerTaskLogs, e
 	}
 	var result RacerTaskLogs
 	if err := json.Unmarshal([]byte(raw), &result.Logs); err != nil {
-		return RacerTaskLogs{}, fmt.Errorf("解析抢卡记录失败：%w", err)
+		// 主日志损坏时回退读取独立维护的 logs_tail_json，避免接口直接报 500 丢失可读尾部。
+		result.Logs = nil
+		if strings.TrimSpace(savedTail) == "" || json.Unmarshal([]byte(savedTail), &result.Logs) != nil {
+			return RacerTaskLogs{}, fmt.Errorf("解析抢卡记录失败：%w", err)
+		}
+		result.Truncated = true
+	} else {
+		result.Truncated = logsTruncated(result.Logs, MaxTaskLogEntries)
 	}
-	result.Truncated = logsTruncated(result.Logs, MaxTaskLogEntries)
 	if len(result.Logs) > MaxTaskLogEntries {
-		result.Logs = result.Logs[len(result.Logs)-MaxTaskLogEntries:]
+		result.Logs = taskLogTail(result.Logs, MaxTaskLogEntries)
 	}
 	if result.Logs == nil {
 		result.Logs = []RacerLogEntry{}

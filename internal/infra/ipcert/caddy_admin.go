@@ -266,9 +266,16 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 		}
 		staleCleaned = true
 		if len(meta.Routes) == 1 {
-			routesPath := "/config/apps/http/servers/" + url.PathEscape(name) + "/routes"
-			if err := t.deletePathWithRetry(routesPath); err != nil {
-				return nil, fmt.Errorf("清理 %s 残留空路由字段失败：%w", t.label, err)
+			// 删后先复核当前服务列表，仅当确认路由数组已为空时再删除 routes 字段，避免误删并发新增的用户业务路由。
+			current, inspectErr := t.inspectServers(ctx)
+			if inspectErr != nil {
+				return nil, fmt.Errorf("复核 %s 残留空路由字段失败：%w", t.label, inspectErr)
+			}
+			if srv, ok := current[name]; ok && srv.Routes != nil && len(srv.Routes) == 0 {
+				routesPath := "/config/apps/http/servers/" + url.PathEscape(name) + "/routes"
+				if err := t.deletePathWithRetry(routesPath); err != nil {
+					return nil, fmt.Errorf("清理 %s 残留空路由字段失败：%w", t.label, err)
+				}
 			}
 		}
 		break
@@ -308,6 +315,12 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 		}
 		targetPath := "/config/apps/http/servers/" + caddyTempServerID
 		if err := t.sendJSON(ctx, http.MethodPut, targetPath, serverBody); err != nil {
+			if shouldRollbackCaddyWrite(err) {
+				// 写入超时、取消或网络断开时服务端可能已完成生效，使用独立短超时尽力撤回，防止临时服务永久残留。
+				if rbErr := t.deletePathWithRetry(targetPath); rbErr != nil {
+					caddyWarnf("警告：向 %s 临时挂接 80 验证服务失败后回滚撤回失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, rbErr)
+				}
+			}
 			return nil, fmt.Errorf("向 %s 临时挂接 80 验证服务失败：%w", t.label, err)
 		}
 		return sync.OnceFunc(func() {
@@ -322,6 +335,11 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 	if hasRoutes {
 		// PUT 到 routes/0 在 Caddy 管理接口中表示在首位插入，不覆盖用户原有任何路由。
 		if err := t.sendJSON(ctx, http.MethodPut, routesPath+"/0", route); err != nil {
+			if shouldRollbackCaddyWrite(err) {
+				if rbErr := t.deletePathWithRetry(caddyTempRouteURL()); rbErr != nil {
+					caddyWarnf("警告：向 %s 首位插入临时验证路由失败后回滚撤回失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, rbErr)
+				}
+			}
 			return nil, fmt.Errorf("向 %s 首位插入临时验证路由失败：%w", t.label, err)
 		}
 		return sync.OnceFunc(func() {
@@ -332,26 +350,54 @@ func (t caddyTarget) inject(ctx context.Context, ip, token, proof string) (func(
 	}
 
 	if err := t.sendJSON(ctx, http.MethodPut, routesPath, []any{route}); err != nil {
+		if shouldRollbackCaddyWrite(err) {
+			t.cleanupEmptyServerTempRoute(serverName, routesPath)
+		}
 		return nil, fmt.Errorf("向 %s 写入临时验证路由失败：%w", t.label, err)
 	}
 	return sync.OnceFunc(func() {
-		if err := t.deletePathWithRetry(caddyTempRouteURL()); err != nil {
-			caddyWarnf("警告：撤回 %s 临时验证路由失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, err)
-			return
-		}
-		checkCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		defer cancel()
-		current, err := t.inspectServers(checkCtx)
-		if err != nil {
-			caddyWarnf("警告：已删除 %s 临时验证路由，但复核空路由字段失败（%v）；如遇域名绑定提示配置漂移，请执行 sudo systemctl reload caddy。", t.label, err)
-			return
-		}
-		if srv, ok := current[serverName]; ok && srv.Routes != nil && len(srv.Routes) == 0 {
-			if err := t.deletePathWithRetry(routesPath); err != nil {
-				caddyWarnf("警告：已删除 %s 临时验证路由，但清理空 routes 字段失败（%v），可能与磁盘配置产生漂移；请手动执行 sudo systemctl reload caddy。", t.label, err)
-			}
-		}
+		t.cleanupEmptyServerTempRoute(serverName, routesPath)
 	}), nil
+}
+
+// cleanupEmptyServerTempRoute 撤回挂在空路由服务上的临时验证路由，并在删后复核确认路由为空时移除空 routes 字段。
+func (t caddyTarget) cleanupEmptyServerTempRoute(serverName, routesPath string) {
+	if err := t.deletePathWithRetry(caddyTempRouteURL()); err != nil {
+		caddyWarnf("警告：撤回 %s 临时验证路由失败（%v），请核对配置并手动执行 sudo systemctl reload caddy。", t.label, err)
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	current, err := t.inspectServers(checkCtx)
+	if err != nil {
+		caddyWarnf("警告：已删除 %s 临时验证路由，但复核空路由字段失败（%v）；如遇域名绑定提示配置漂移，请执行 sudo systemctl reload caddy。", t.label, err)
+		return
+	}
+	if srv, ok := current[serverName]; ok && srv.Routes != nil && len(srv.Routes) == 0 {
+		if err := t.deletePathWithRetry(routesPath); err != nil {
+			caddyWarnf("警告：已删除 %s 临时验证路由，但清理空 routes 字段失败（%v），可能与磁盘配置产生漂移；请手动执行 sudo systemctl reload caddy。", t.label, err)
+		}
+	}
+}
+
+type caddyHTTPStatusError struct {
+	code int
+}
+
+func (e caddyHTTPStatusError) Error() string {
+	return fmt.Sprintf("状态码 %d", e.code)
+}
+
+// shouldRollbackCaddyWrite 仅对明确 4xx 客户端拒绝跳过回滚；超时、取消、网络断开与 5xx 均触发最佳努力撤回。
+func shouldRollbackCaddyWrite(err error) bool {
+	if err == nil {
+		return false
+	}
+	var st caddyHTTPStatusError
+	if errors.As(err, &st) {
+		return st.code < 400 || st.code >= 500
+	}
+	return true
 }
 
 func routeHasID(raw json.RawMessage, id string) bool {
@@ -384,7 +430,7 @@ func (t caddyTarget) sendJSON(ctx context.Context, method, path string, body any
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("状态码 %d", resp.StatusCode)
+		return caddyHTTPStatusError{code: resp.StatusCode}
 	}
 	return nil
 }

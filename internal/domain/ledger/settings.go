@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -40,7 +42,7 @@ func (s *Service) readSettings(ctx context.Context, reader ledgerReader) (System
 		WebhooksRevision:                initialWebhookRevision,
 		UpdatedAt:                       s.nowISO(),
 	}
-	if out.BillingReconcileIntervalSeconds <= 0 {
+	if out.BillingReconcileIntervalSeconds < 60 || out.BillingReconcileIntervalSeconds > 86400 {
 		out.BillingReconcileIntervalSeconds = 900
 	}
 
@@ -415,11 +417,35 @@ var (
 	proxyAddrOracleMeta   = netip.MustParseAddr("192.0.0.192")
 	proxyAddrAWSV6Meta    = netip.MustParseAddr("fd00:ec2::254")
 	proxyAddrBroadcast    = netip.MustParseAddr("255.255.255.255")
+
+	// lookupDefaultProxyHostIPs 可在单元测试中替换为确定性替身，默认执行短超时域名解析预检拦截指向云元数据或未授权回环的域名。
+	lookupDefaultProxyHostIPs = defaultLookupProxyHostIPs
 )
+
+func defaultLookupProxyHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	if isReservedProxyTestDomain(host) {
+		return nil, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	return net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
+}
+
+func isReservedProxyTestDomain(host string) bool {
+	return host == "invalid" || strings.HasSuffix(host, ".invalid") ||
+		host == "test" || strings.HasSuffix(host, ".test") ||
+		host == "example" || strings.HasSuffix(host, ".example") ||
+		host == "example.com" || strings.HasSuffix(host, ".example.com") ||
+		host == "example.org" || strings.HasSuffix(host, ".example.org") ||
+		host == "example.net" || strings.HasSuffix(host, ".example.net")
+}
 
 func validateProxyURL(raw string) error {
 	if strings.IndexFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return fmt.Errorf("%w: 代理地址包含非法空白或控制字符", ErrInvalidLedgerInput)
+	}
+	if len(raw) > 512 {
+		return fmt.Errorf("%w: 代理地址长度不能超过 512 个字符", ErrInvalidLedgerInput)
 	}
 	if strings.ContainsRune(raw, '\\') {
 		return fmt.Errorf("%w: 代理地址包含非法反斜杠字符", ErrInvalidLedgerInput)
@@ -438,11 +464,15 @@ func validateProxyURL(raw string) error {
 	if strings.HasSuffix(u.Host, ":") {
 		return fmt.Errorf("%w: 代理端口不能为空", ErrInvalidLedgerInput)
 	}
+	var portNum int
+	hasPort := false
 	if port := u.Port(); port != "" {
 		n, e := strconv.ParseUint(port, 10, 16)
 		if e != nil || n == 0 {
 			return fmt.Errorf("%w: 代理端口须在 1 至 65535 之间", ErrInvalidLedgerInput)
 		}
+		portNum = int(n)
+		hasPort = true
 	}
 	rawHost := strings.TrimSpace(u.Hostname())
 	if rawHost == "" || strings.ContainsRune(rawHost, '%') {
@@ -455,6 +485,16 @@ func validateProxyURL(raw string) error {
 	if isCloudMetadataProxyHost(host) {
 		return fmt.Errorf("%w: 安全策略禁止将云厂商元数据或保留地址配置为默认出口代理", ErrInvalidLedgerInput)
 	}
+	// 与账号代理校验策略对齐：仅允许显式标准回环主机搭配 1024 及以上非特权端口，严禁非标准回环与回环别名。
+	if isExplicitStdLoopbackProxyHost(host) {
+		if !hasPort || portNum < 1024 {
+			return fmt.Errorf("%w: 本机回环代理必须显式指定 1024 至 65535 的非特权代理端口", ErrInvalidLedgerInput)
+		}
+		return nil
+	}
+	if isDisallowedLoopbackProxyHost(host) {
+		return fmt.Errorf("%w: 安全策略禁止使用混淆或非标准回环地址作为默认出口代理", ErrInvalidLedgerInput)
+	}
 	if _, stdIP := netip.ParseAddr(host); stdIP != nil {
 		if _, obfOK := proxycore.ParseObfuscatedIP(host); obfOK || isSuspiciousNumericHost(host) {
 			return fmt.Errorf("%w: 安全策略禁止将伪装数值主机配置为默认出口代理", ErrInvalidLedgerInput)
@@ -462,8 +502,39 @@ func validateProxyURL(raw string) error {
 		if !proxyValidDomainRE.MatchString(host) {
 			return fmt.Errorf("%w: 代理主机名包含非法字符", ErrInvalidLedgerInput)
 		}
+		// 对普通域名执行短超时解析预检：若当前解析结果命中云元数据、保留网段或本机回环地址，直接拦截。
+		if addrs, err := lookupDefaultProxyHostIPs(context.Background(), host); err == nil {
+			for _, addr := range addrs {
+				a := addr.Unmap()
+				if isDisallowedProxyIP(a) || a.IsLoopback() {
+					return fmt.Errorf("%w: 安全策略禁止将解析至云元数据、保留地址或本机回环的域名配置为默认出口代理", ErrInvalidLedgerInput)
+				}
+			}
+		}
 	}
 	return nil
+}
+
+func isExplicitStdLoopbackProxyHost(host string) bool {
+	return host == "127.0.0.1" || host == "::1" || host == "localhost"
+}
+
+func isDisallowedLoopbackProxyHost(host string) bool {
+	if host == "ip6-localhost" || host == "ip6-loopback" || host == "localhost.localdomain" ||
+		strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".localdomain") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Unmap().IsLoopback() {
+			return !isExplicitStdLoopbackProxyHost(host)
+		}
+	}
+	if addr, ok := proxycore.ParseObfuscatedIP(host); ok {
+		if addr.Unmap().IsLoopback() {
+			return !isExplicitStdLoopbackProxyHost(host)
+		}
+	}
+	return false
 }
 
 func isSuspiciousNumericHost(host string) bool {

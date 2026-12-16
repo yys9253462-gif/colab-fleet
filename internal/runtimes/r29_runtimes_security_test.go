@@ -72,6 +72,7 @@ func TestR29HealthProbeAncestorsNoSelfMatchAndNoProxy(t *testing.T) {
 export HOME="` + homePOSIX + `"
 unset NEXUS_RUN_DIR
 TEST_SELF_PID=$$
+TEST_UID=$(id -u)
 TEST_CURL_LOG="` + curlLogPOSIX + `"
 : > "$TEST_CURL_LOG"
 ps() {
@@ -83,14 +84,16 @@ ps() {
     esac
     return 0
   fi
-  if [ "$1" = "-ef" ]; then
-    # 模拟 ps -ef 截断：自身与父壳层命令行仅保留前段 EXPECTED_LOG='nexus_vllm_8000.log' 而截掉了后续 grep
-    echo "root ${TEST_SELF_PID} 88001 0 00:00 ? 00:00:00 bash -c PORT=8000 EXPECTED_LOG='nexus_vllm_8000.log'"
-    echo "root 88001 88002 0 00:00 ? 00:00:00 sshd nexus_vllm_runner_8000.sh"
-    echo "root 99998 ${TEST_SELF_PID} 0 00:00 ? 00:00:00 grep -E vllm.entrypoints --port 8000"
+  case "$*" in
+    *"uid="*)
+      # 模拟自身与父壳层命令行仅保留前段 EXPECTED_LOG='nexus_vllm_8000.log'
+      echo "${TEST_UID} ${TEST_SELF_PID} 88001 S bash -c PORT=8000 EXPECTED_LOG='nexus_vllm_8000.log'"
+      echo "${TEST_UID} 88001 88002 S sshd nexus_vllm_runner_8000.sh"
+      echo "${TEST_UID} 99998 ${TEST_SELF_PID} S grep -E vllm.entrypoints --port 8000"
 ` + psExtra + `
-    return 0
-  fi
+      return 0
+      ;;
+  esac
   return 0
 }
 ss() { return 1; }
@@ -125,7 +128,7 @@ curl() {
 	}
 
 	// 场景 B：存在真实托管语音转写服务端进程 nexus_asr_server_8000.py -> 必须报告 ALIVE=1
-	outASR := runCase("alive_asr", `    echo "root 44444 1 0 00:00 ? 00:00:00 /opt/nexus-envs/asr-whisper/bin/python /home/u/.cache/colab-nexus/run/nexus_asr_server_8000.py"`, 7)
+	outASR := runCase("alive_asr", `      echo "${TEST_UID} 44444 1 S /opt/nexus-envs/asr-whisper/bin/python /home/u/.cache/colab-nexus/run/nexus_asr_server_8000.py"`, 7)
 	if !strings.Contains(outASR, "__NEXUS_ALIVE__:1") {
 		t.Fatalf("存在具名托管转写服务端时必须识别存活，实际输出:\n%s", outASR)
 	}
@@ -204,6 +207,7 @@ func TestR29NodeResetAncestorsEarlyKilledAndForceTraining(t *testing.T) {
 		killLogPOSIX := toPOSIXPathForBash(killLog)
 		harness := `set -e
 TEST_SELF_PID=$$
+TEST_UID=$(id -u)
 TEST_KILL_LOG="` + killLogPOSIX + `"
 : > "$TEST_KILL_LOG"
 ps() {
@@ -215,20 +219,18 @@ ps() {
     esac
     return 0
   fi
-  if [ "$1" = "-eo" ] && [ "$2" = "pid=,args=" ]; then
-    # 77001 是祖先且命令行含匹配词，77099 是 77001 的旁系子进程（绝不可被误杀）
-    echo "77001 bash -c vllm.entrypoints wrapper"
-    echo "77099 sleep 999"
-    echo "66001 python3 /root/.cache/colab-nexus/run/nexus_asr_server_8090.py"
-    echo "66002 python3 /content/nexus_train/job/voice_train.py --nexus_train_job"
-    return 0
-  fi
-  if [ "$1" = "-eo" ] && [ "$2" = "pid=,ppid=" ]; then
-    echo "77099 77001"
-    echo "66011 66001"
-    echo "66012 66002"
-    return 0
-  fi
+  case "$*" in
+    *"uid="*)
+      # 77001 是祖先且命令行含匹配词，77099 是 77001 的旁系子进程（绝不可被误杀）
+      echo "${TEST_UID} 77001 1 bash -c vllm.entrypoints wrapper"
+      echo "${TEST_UID} 77099 77001 sleep 999"
+      echo "${TEST_UID} 66001 1 python3 /root/.cache/colab-nexus/run/nexus_asr_server_8090.py"
+      echo "${TEST_UID} 66011 66001 python3 asr-child"
+      echo "${TEST_UID} 66002 1 python3 /content/nexus_train/job/voice_train.py --nexus_train_job"
+      echo "${TEST_UID} 66012 66002 python3 train-child"
+      return 0
+      ;;
+  esac
   return 0
 }
 kill() {

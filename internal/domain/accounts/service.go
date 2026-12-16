@@ -84,6 +84,7 @@ type Service struct {
 
 	accountSyncs      sync.Map // 仅保存正在同步的账号及其完成通知
 	tokenRefreshes    sync.Map // 仅保存正在刷新 OAuth 访问令牌的账号互斥通知（防临期并发重复刷新）
+	webADCSyncs       sync.Map // 仅保存正在同步网页命令行凭据文件的账号互斥通知（防轮换后并发争抢操作锁）
 	cliVerification   sync.Mutex
 	cliWebMu          sync.Mutex
 	cliWebSessions    map[string]*managedCLIWebLogin
@@ -680,20 +681,66 @@ func checkAccountReferences(ctx context.Context, tx *sql.Tx, id string, mode cor
 	if busy {
 		return fmt.Errorf("%w：请先解除存储绑定或结束关联部署、训练任务", ErrConflict)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT account_ids_json,mode FROM racer_tasks WHERE status IN ('pending','running','queued')`)
+	// 同时覆盖进行中与“已取消但尚在收尾”的抢卡任务，并核对胜出账号与未结清认领记录，避免先暂停再删号绕过保护。
+	rows, err := tx.QueryContext(ctx, `SELECT account_ids_json, mode, COALESCE(winner_account_id,''), COALESCE(review_json,'')
+		FROM racer_tasks
+		WHERE status IN ('pending','running','queued') OR (status = 'cancelled' AND finished_at IS NULL)`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var raw, taskMode string
-		if err := rows.Scan(&raw, &taskMode); err != nil {
+		var raw, taskMode, winnerID, reviewRaw string
+		if err := rows.Scan(&raw, &taskMode, &winnerID, &reviewRaw); err != nil {
 			return err
 		}
 		var ids []string
-		if err := json.Unmarshal([]byte(raw), &ids); err != nil || (len(ids) == 0 && eligible && taskMode == string(mode)) || slices.Contains(ids, id) {
+		if err := json.Unmarshal([]byte(raw), &ids); err != nil ||
+			(len(ids) == 0 && eligible && taskMode == string(mode)) ||
+			slices.Contains(ids, id) ||
+			strings.TrimSpace(winnerID) == id ||
+			racerReviewReferencesAccount(reviewRaw, id) {
 			return fmt.Errorf("%w：请先结束关联抢卡任务再删除账号", ErrConflict)
 		}
 	}
 	return rows.Err()
+}
+
+// racerReviewReferencesAccount 判断抢卡任务复核检查点中是否存在指定账号的未结清认领或复核记录。
+func racerReviewReferencesAccount(reviewRaw, accountID string) bool {
+	clean := strings.TrimSpace(reviewRaw)
+	if clean == "" || clean == "{}" {
+		return false
+	}
+	var cp struct {
+		Owned *struct {
+			AccountID string `json:"AccountID"`
+		} `json:"Owned"`
+		Accounts map[string]*struct {
+			ManualEndpoint string                     `json:"ManualEndpoint"`
+			Claims         []json.RawMessage          `json:"Claims"`
+			Isolated       bool                       `json:"Isolated"`
+			Measuring      map[string]bool            `json:"Measuring"`
+			A100Wait       map[string]json.RawMessage `json:"A100Wait"`
+			Deferred       []string                   `json:"Deferred"`
+		} `json:"Accounts"`
+	}
+	if err := json.Unmarshal([]byte(clean), &cp); err != nil {
+		// 复核记录损坏无法解析时保守拦截，避免删号打断在途收尾。
+		return true
+	}
+	if cp.Owned != nil && strings.TrimSpace(cp.Owned.AccountID) == accountID {
+		return true
+	}
+	if rec := cp.Accounts[accountID]; rec != nil {
+		if strings.TrimSpace(rec.ManualEndpoint) != "" ||
+			len(rec.Claims) > 0 ||
+			rec.Isolated ||
+			len(rec.Measuring) > 0 ||
+			len(rec.A100Wait) > 0 ||
+			len(rec.Deferred) > 0 {
+			return true
+		}
+	}
+	return false
 }

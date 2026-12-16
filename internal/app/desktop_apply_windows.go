@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"golang.org/x/sys/windows"
 )
 
@@ -171,6 +173,7 @@ func ApplyDesktopUpdate(args []string) error {
 				terminateDesktopProcess(old)
 			} else {
 				_ = old.Release()
+				approveDesktopSuspendedRaces(data)
 			}
 		}
 		msg := "更新未能替换程序：" + err.Error()
@@ -186,6 +189,7 @@ func ApplyDesktopUpdate(args []string) error {
 	}
 	if err == nil {
 		_ = proc.Release()
+		approveDesktopSuspendedRaces(data)
 		return state("succeeded", "桌面版已更新并通过就绪检查。")
 	}
 	terminateDesktopProcess(proc)
@@ -199,6 +203,7 @@ func ApplyDesktopUpdate(args []string) error {
 				terminateDesktopProcess(old)
 			} else {
 				_ = old.Release()
+				approveDesktopSuspendedRaces(data)
 			}
 		}
 	}
@@ -605,4 +610,27 @@ func restorePreviousDesktop(target, helper, data string) error {
 	}
 	dbPlan.finish()
 	return nil
+}
+
+// approveDesktopSuspendedRaces 在新版或回滚版通过桌面就绪检查后，打开既有本地数据库，
+// 将升级前挂起的持续抢卡任务 suspend_requested 置为 -1 以立即放行恢复与新任务提交。
+func approveDesktopSuspendedRaces(data string) {
+	if strings.TrimSpace(data) == "" {
+		return
+	}
+	dbPath := filepath.Join(data, "nexus_v2.db")
+	if info, err := os.Lstat(dbPath); err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	store, err := db.OpenExisting(ctx, dbPath, "", false)
+	if err != nil {
+		log.Printf("[星穹二代] 桌面就绪后打开数据库解除抢卡挂起失败（将在租约到期后自动恢复）：%v", err)
+		return
+	}
+	defer store.Close()
+	if _, err := approveSuspendedPanelRaces(ctx, store); err != nil {
+		log.Printf("[星穹二代] 桌面就绪后解除抢卡挂起失败（将在租约到期后自动恢复）：%v", err)
+	}
 }

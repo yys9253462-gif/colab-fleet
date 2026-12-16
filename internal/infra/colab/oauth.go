@@ -50,10 +50,39 @@ var (
 )
 
 var (
-	secretTokenRedactRe = regexp.MustCompile(`(?i)(Bearer\s+[^\s,'"]+|ya29\.[A-Za-z0-9\-_]+|1//[A-Za-z0-9\-_]+|eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+|sk-nexus-[A-Za-z0-9\-_]+|\bhf_[A-Za-z0-9\-_]+|\bnxs_[A-Za-z0-9\-_]+|\bnxt_[A-Za-z0-9\-_]+)`)
-	proxyCredRedactRe   = regexp.MustCompile(`(?i)(https?|socks5h?)://[^\s/]+@`)
-	querySecretRedactRe = regexp.MustCompile(`(?i)([?&](?:colab-runtime-proxy-token|access_token|refresh_token|token|key|secret|password)=)[^&\s"'<>]+`)
+	secretTokenRedactRe  = regexp.MustCompile(`(?i)(Bearer\s+[^\s,'"]+|\bBasic\s+[A-Za-z0-9+/=_-]{4,}|ya29\.[A-Za-z0-9\-_]+(?:\.[A-Za-z0-9\-_]+)*|1//[A-Za-z0-9\-_]+(?:\.[A-Za-z0-9\-_]+)*|GOCSPX-[A-Za-z0-9\-_]+|eyJ[A-Za-z0-9\-_]+\.eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+|sk-nexus-[A-Za-z0-9\-_]+|\bhf_[A-Za-z0-9\-_]+|\bnxs_[A-Za-z0-9\-_]+|\bnxt_[A-Za-z0-9\-_]+)`)
+	headerSecretRedactRe = regexp.MustCompile(`(?i)(X-Goog-Colab-Token\s*:\s*)[^\s,'"<>]+`)
+	proxyCredRedactRe    = regexp.MustCompile(`(?i)(https?|socks5h?)://[^\s/]+@`)
+	querySecretRedactRe  = regexp.MustCompile(`(?i)((?:^|[?&|,\s"'(;])(?:colab-runtime-proxy-token|access_token|refresh_token|client_secret|code|token|key|secret|password)=)[^&\s"'<>]+`)
 )
+
+// wrapSanitizedNetErr 统一脱敏底层网络传输错误，仅对上下文取消与超时保留哨兵错误链。
+func wrapSanitizedNetErr(ctx context.Context, action string, err error) error {
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return fmt.Errorf("%s已取消: %w", action, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return fmt.Errorf("%s超时: %w", action, context.DeadlineExceeded)
+	}
+	return fmt.Errorf("%s失败: %s", action, RedactSecrets(err.Error()))
+}
+
+// wrapSanitizedReadErr 统一脱敏响应体读取错误，保留取消、超时与完整性哨兵错误，杜绝网络层明文凭据外泄。
+func wrapSanitizedReadErr(ctx context.Context, action string, err error) error {
+	if errors.Is(err, context.Canceled) || (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) {
+		return fmt.Errorf("%s已取消: %w", action, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return fmt.Errorf("%s超时: %w", action, context.DeadlineExceeded)
+	}
+	if errors.Is(err, ErrInvalidAllocationReply) {
+		return fmt.Errorf("%s失败: %w", action, ErrInvalidAllocationReply)
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%s失败: %w", action, io.ErrUnexpectedEOF)
+	}
+	return fmt.Errorf("%s失败: %s", action, RedactSecrets(err.Error()))
+}
 
 // DialContextFunc 定义可注入的底层网络拨号函数，便于对接代理池或离线单测。
 type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -294,13 +323,13 @@ func (c *OAuthClient) FetchUserInfo(ctx context.Context, accessToken string) (*U
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求谷歌用户信息接口失败: %s", RedactSecrets(err.Error()))
+		return nil, wrapSanitizedNetErr(ctx, "请求谷歌用户信息接口", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("读取谷歌用户信息响应失败: %w", err)
+		return nil, wrapSanitizedReadErr(ctx, "读取谷歌用户信息响应", err)
 	}
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("%w: 用户信息接口返回状态码 %d（%s）", ErrAuth, resp.StatusCode, RedactSecrets(truncateText(string(body), 200)))
@@ -322,13 +351,13 @@ func (c *OAuthClient) postTokenForm(ctx context.Context, endpoint string, form u
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("连接谷歌令牌端点失败: %s", RedactSecrets(err.Error()))
+		return nil, wrapSanitizedNetErr(ctx, "连接谷歌令牌端点", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("读取谷歌令牌响应失败: %w", err)
+		return nil, wrapSanitizedReadErr(ctx, "读取谷歌令牌响应", err)
 	}
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("%w（状态码 %d）：%s", ErrOAuthExchangeFailed, resp.StatusCode, RedactSecrets(truncateText(string(body), 240)))
@@ -479,9 +508,10 @@ func BuildHTTPClient(dialer DialContextFunc, proxyURL string, timeout time.Durat
 	}, nil
 }
 
-// RedactSecrets 对错误日志中的谷歌访问令牌、刷新令牌、运行时代理查询串令牌及代理账密执行彻底脱敏。
+// RedactSecrets 对错误日志中的谷歌访问令牌、刷新令牌、基础认证、Colab 跨站令牌头、查询/表单参数及代理账密执行彻底脱敏。
 func RedactSecrets(raw string) string {
 	clean := querySecretRedactRe.ReplaceAllString(raw, "${1}***REDACTED***")
+	clean = headerSecretRedactRe.ReplaceAllString(clean, "${1}***REDACTED***")
 	clean = secretTokenRedactRe.ReplaceAllString(clean, "***REDACTED***")
 	clean = proxyCredRedactRe.ReplaceAllString(clean, "$1://***:***@")
 	return strings.TrimSpace(clean)

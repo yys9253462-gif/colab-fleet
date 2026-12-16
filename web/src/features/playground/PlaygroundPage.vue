@@ -112,7 +112,10 @@ const curlTesterOpen = ref(false);
 const pingResult = ref<GatewayPingResult | null>(null);
 const prefillPrompt = ref<{ id: number; text: string; params?: Record<string, unknown> } | null>(null);
 const prefillLang = ref<{ id: number; language: string } | null>(null);
+const pendingLaunchVoiceId = ref("");
+let preservingTabCorrection = false;
 watch(activeTab, () => {
+  if (preservingTabCorrection) return;
   prefillPrompt.value = null;
   prefillLang.value = null;
 }, { flush: "sync" });
@@ -158,7 +161,8 @@ function syncUrlQuery(tab: ActiveTab, model: string, voiceId?: string): void {
   const curModel = typeof route.query.model === "string" ? route.query.model : "";
   const curVoiceId = typeof route.query.voiceId === "string" ? route.query.voiceId.trim() : "";
   const cleanModel = model.trim();
-  const nextVoiceId = tab === "audio" ? (voiceId !== undefined ? voiceId.trim() : curVoiceId) : "";
+  const keepVoiceId = tab === "audio" || Boolean(lockedLaunchModel.value);
+  const nextVoiceId = keepVoiceId ? (voiceId !== undefined ? voiceId.trim() : curVoiceId) : "";
   if (curTab === tab && curModel === cleanModel && curVoiceId === nextVoiceId && !route.query.openKeys) return;
   const nextQuery: Record<string, string> = { tab };
   if (cleanModel) nextQuery.model = cleanModel;
@@ -166,18 +170,38 @@ function syncUrlQuery(tab: ActiveTab, model: string, voiceId?: string): void {
   void router.replace({ path: "/playground", query: nextQuery });
 }
 
-const countsByTab = computed<Record<ActiveTab, number>>(() => {
-  const c: Record<ActiveTab, number> = { chat: 0, image: 0, video: 0, audio: 0, transcription: 0 };
-  for (const d of onlineDeployments.value) {
-    c[getDepTab(d)] += 1;
-  }
-  return c;
-});
-
 function supportsTranscription(dep: RecipeDeploymentOut) {
   return audioCapabilities(dep.model_name,
     deploymentAudioProtocol(dep.gateway_access?.protocol, dep.tuning_protocol), dep.recipe_id).transcription;
 }
+
+const countsByTab = computed<Record<ActiveTab, number>>(() => {
+  const c: Record<ActiveTab, number> = { chat: 0, image: 0, video: 0, audio: 0, transcription: 0 };
+  for (const d of onlineDeployments.value) {
+    const tab = getDepTab(d);
+    c[tab] += 1;
+    if (tab === "audio" && supportsTranscription(d)) {
+      c.transcription += 1;
+    }
+  }
+  return c;
+});
+
+const onlineModelOptions = computed(() => {
+  const grouped = new Map<string, { modelName: string; tab: ActiveTab; count: number }>();
+  for (const dep of onlineDeployments.value) {
+    const modelName = dep.model_name.trim();
+    if (!modelName) continue;
+    const existing = grouped.get(modelName);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      grouped.set(modelName, { modelName, tab: getDepTab(dep), count: 1 });
+    }
+  }
+  return Array.from(grouped.values());
+});
+
 const currentTabOnlineDeps = computed(() =>
   onlineDeployments.value.filter((d) => {
     const tab = getDepTab(d);
@@ -188,12 +212,15 @@ const currentTabOnlineDeps = computed(() =>
   })
 );
 
-const selectedDep = computed(
-  () =>
-    currentTabOnlineDeps.value.find((d) => d.model_name === selectedModel.value) ??
-    onlineDeployments.value.find((d) => d.model_name === selectedModel.value) ??
+const selectedDep = computed(() => {
+  const cleanModel = selectedModel.value.trim();
+  if (!cleanModel) return null;
+  return (
+    currentTabOnlineDeps.value.find((d) => d.model_name.trim() === cleanModel) ??
+    onlineDeployments.value.find((d) => d.model_name.trim() === cleanModel) ??
     null
-);
+  );
+});
 const audioDeployment = computed(() => {
   const model = selectedModel.value.trim().toLowerCase();
   const available = currentTabOnlineDeps.value;
@@ -212,7 +239,7 @@ const audioDeployment = computed(() => {
 const unavailableModel = computed(
   () =>
     !selectedDep.value &&
-    Boolean(selectedModel.value) &&
+    Boolean(selectedModel.value.trim()) &&
     depsQuery.isSuccess.value && !customModelMode.value && !lockedLaunchModel.value
 );
 
@@ -223,7 +250,7 @@ const modalityMismatchDep = computed(() => {
   return depTab !== activeTab.value ? selectedDep.value : null;
 });
 
-const { apiKeyInput, invalidateKey, receiveDeploymentKey, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
+const { apiKeyInput, invalidateKey, receiveDeploymentKey, syncDeploymentKeyTab, usingDeploymentKey, canUseDeploymentKey, useDeploymentKey } =
   usePlaygroundKey(onlineDeployments, currentTabOnlineDeps, computed(() => selectedModel.value.trim()), activeTab);
 
 function followSelectedModel() {
@@ -252,7 +279,8 @@ function applyLaunchContext(): void {
       selectedModel.value = targetModel;
       lockedLaunchModel.value = targetModel;
     }
-    const resolvedVoiceId = draft.voiceId || queryVoiceId;
+    const resolvedVoiceId = (draft.voiceId || queryVoiceId).trim();
+    pendingLaunchVoiceId.value = resolvedVoiceId;
     if ((draft.prompt || resolvedVoiceId) && resolvedTab !== "transcription") {
       prefillSeq += 1;
       prefillPrompt.value = { id: prefillSeq, text: draft.prompt || "", params: resolvedVoiceId ? { voice_selection: "saved:" + resolvedVoiceId } : undefined };
@@ -275,6 +303,7 @@ function applyLaunchContext(): void {
       selectedModel.value = queryModel;
       lockedLaunchModel.value = queryModel;
     }
+    pendingLaunchVoiceId.value = queryVoiceId;
     if (queryVoiceId && resolvedTab === "audio") {
       prefillSeq += 1;
       prefillPrompt.value = { id: prefillSeq, text: "", params: { voice_selection: "saved:" + queryVoiceId } };
@@ -329,16 +358,53 @@ watch(
     if (depsQuery.isLoading.value && onlineDeployments.value.length === 0) return;
 
     if (lockedLaunchModel.value) {
-      const targetDep = onlineDeployments.value.find((d) => d.model_name === lockedLaunchModel.value);
+      const lockedName = lockedLaunchModel.value.trim();
+      const targetDep = onlineDeployments.value.find((d) => d.model_name.trim() === lockedName);
       if (targetDep) {
         const realTab = getDepTab(targetDep);
-        selectedModel.value = targetDep.model_name;
+        selectedModel.value = targetDep.model_name.trim();
         customModelMode.value = false;
         lockedLaunchModel.value = "";
+        const carriedVoiceId =
+          pendingLaunchVoiceId.value ||
+          (typeof prefillPrompt.value?.params?.voice_selection === "string" &&
+          prefillPrompt.value.params.voice_selection.startsWith("saved:")
+            ? prefillPrompt.value.params.voice_selection.slice(6).trim()
+            : "");
         if (realTab !== activeTab.value && !(activeTab.value === "transcription" && realTab === "audio" && supportsTranscription(targetDep))) {
-          activeTab.value = realTab;
-          syncUrlQuery(realTab, targetDep.model_name);
+          syncDeploymentKeyTab(targetDep.model_name, realTab);
+          preservingTabCorrection = true;
+          try {
+            activeTab.value = realTab;
+          } finally {
+            preservingTabCorrection = false;
+          }
+          if (realTab === "audio" && carriedVoiceId) {
+            const curParams = prefillPrompt.value?.params ?? {};
+            if (curParams.voice_selection !== "saved:" + carriedVoiceId) {
+              prefillSeq += 1;
+              prefillPrompt.value = {
+                id: prefillSeq,
+                text: prefillPrompt.value?.text || "",
+                params: { ...curParams, voice_selection: "saved:" + carriedVoiceId }
+              };
+            }
+          } else if (realTab === "transcription") {
+            prefillPrompt.value = null;
+          }
+          syncUrlQuery(realTab, targetDep.model_name, realTab === "audio" ? carriedVoiceId : "");
+        } else if (realTab === "audio" && carriedVoiceId) {
+          const curParams = prefillPrompt.value?.params ?? {};
+          if (curParams.voice_selection !== "saved:" + carriedVoiceId) {
+            prefillSeq += 1;
+            prefillPrompt.value = {
+              id: prefillSeq,
+              text: prefillPrompt.value?.text || "",
+              params: { ...curParams, voice_selection: "saved:" + carriedVoiceId }
+            };
+          }
         }
+        pendingLaunchVoiceId.value = "";
         return;
       }
       if (!depsQuery.isSuccess.value || depsQuery.isFetching.value) return;
@@ -451,51 +517,62 @@ async function deleteTask(id: string): Promise<boolean> {
 function switchTab(tab: ActiveTab): void {
   if (activeTab.value === tab) return;
   lockedLaunchModel.value = "";
+  pendingLaunchVoiceId.value = "";
+  prefillPrompt.value = null;
+  prefillLang.value = null;
   activeTab.value = tab;
-  const nextModel = currentTabOnlineDeps.value[0]?.model_name || "";
+  const tabDeps = currentTabOnlineDeps.value;
+  if (tabDeps.length > 0) {
+    customModelMode.value = false;
+  }
+  const nextModel = tabDeps[0]?.model_name.trim() || "";
   selectedModel.value = nextModel;
   syncUrlQuery(tab, nextModel, "");
 }
 
 function handleModelSelect(val: string): void {
-  const prevModel = selectedModel.value;
+  const prevModel = selectedModel.value.trim();
+  const cleanVal = val.trim();
   lockedLaunchModel.value = "";
+  pendingLaunchVoiceId.value = "";
   prefillPrompt.value = null;
-  selectedModel.value = val;
-  const dep = onlineDeployments.value.find((d) => d.model_name === val);
+  selectedModel.value = cleanVal;
+  const dep = onlineDeployments.value.find((d) => d.model_name.trim() === cleanVal);
   if (dep) {
     const depTab = getDepTab(dep);
     if (!(activeTab.value === "transcription" && depTab === "audio" && supportsTranscription(dep))) {
       activeTab.value = depTab;
     }
   }
-  syncUrlQuery(activeTab.value, val, val === prevModel ? undefined : "");
+  syncUrlQuery(activeTab.value, cleanVal, cleanVal === prevModel ? undefined : "");
 }
 
 function handleReuseTask(task: PlaygroundTask): void {
   const rawType = (task.task_type || "").toLowerCase();
+  const reuseModel = (task.model || "").trim();
   const paramsObj = (task.params && typeof task.params === "object" ? task.params : {}) as Record<string, unknown>;
   const isAsrTask =
     rawType === "transcription" ||
     String(paramsObj.operation || "").toLowerCase() === "transcription" ||
-    isTranscriptionModelName(task.model);
+    (rawType === "audio" && isTranscriptionModelName(reuseModel));
   const targetTab: ActiveTab = isAsrTask
     ? "transcription"
     : rawType === "image" || rawType === "video" || rawType === "audio"
     ? rawType
     : "chat";
-  lockedLaunchModel.value = task.model || "";
+  lockedLaunchModel.value = reuseModel;
   activeTab.value = targetTab;
-  const matchedOnline = onlineDeployments.value.some((d) => d.model_name === task.model);
+  const matchedOnline = onlineDeployments.value.some((d) => d.model_name.trim() === reuseModel);
   if (matchedOnline) {
     customModelMode.value = false;
-    selectedModel.value = task.model;
-  } else if (task.model && task.model !== "unknown") {
+    selectedModel.value = reuseModel;
+  } else if (reuseModel && reuseModel !== "unknown") {
     customModelMode.value = true;
-    selectedModel.value = task.model;
+    selectedModel.value = reuseModel;
   }
   const reusedVoiceSel = typeof paramsObj.voice_selection === "string" ? paramsObj.voice_selection.trim() : "";
   const reusedVoiceId = targetTab === "audio" && reusedVoiceSel.startsWith("saved:") ? reusedVoiceSel.slice(6).trim() : "";
+  pendingLaunchVoiceId.value = reusedVoiceId;
   syncUrlQuery(targetTab, selectedModel.value, reusedVoiceId);
   prefillSeq += 1;
   if (targetTab === "transcription") {
@@ -603,19 +680,19 @@ const historyTasks = computed(() => tasksQuery.data.value?.items || []);
         <div class="model-choice">
           <span class="hidden shrink-0 font-medium text-nexus-secondary sm:inline">测试模型</span>
           <select
-            v-if="onlineDeployments.length > 0 && !customModelMode"
-            :value="selectedModel"
+            v-if="onlineModelOptions.length > 0 && !customModelMode"
+            :value="selectedModel.trim()"
             aria-label="选择在线模型"
             class="nexus-select min-w-0 flex-1 min-h-11 sm:min-h-9"
             @change="handleModelSelect(($event.target as HTMLSelectElement).value)"
           >
-            <option value="" disabled>选择在线模型（{{ onlineDeployments.length }} 款）</option>
+            <option value="" disabled>选择在线模型（{{ onlineModelOptions.length }} 款）</option>
             <option
-              v-for="dep in onlineDeployments"
-              :key="dep.id"
-              :value="dep.model_name"
+              v-for="opt in onlineModelOptions"
+              :key="opt.modelName"
+              :value="opt.modelName"
             >
-              [{{ TAB_LABEL_MAP[getDepTab(dep)] }}] {{ dep.model_name }}
+              [{{ TAB_LABEL_MAP[opt.tab] }}] {{ opt.modelName }}{{ opt.count > 1 ? `（${opt.count} 实例）` : "" }}
             </option>
           </select>
           <input

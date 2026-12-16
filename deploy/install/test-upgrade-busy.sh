@@ -144,3 +144,115 @@ with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("SELECT status,owner_id,suspend_requested FROM racer_tasks").fetchone()==("queued","",-1)
 PY
 echo '通过：验证通过后发出恢复许可。'
+
+# WAL 模式下测试精确租约写入、阻塞退回自动释放，以及 pause_races=release 精准区分已交权(-1)与仍在跑(0)。
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("DELETE FROM racer_tasks")
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('queued',NULL,NULL,0,0,0,'')")
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('running','2026-12-15T00:00:00Z',NULL,0,0,0,'worker-1')")
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('cancelled',NULL,'2026-12-15T00:00:00Z',0,0,9999999999,'')")
+    db.commit()
+PY
+lease=4102444800
+python3 -I - "$data/nexus_v2.db" "$lease" <<'PY' &
+import sqlite3, sys, time
+lease = int(sys.argv[2])
+with sqlite3.connect(sys.argv[1]) as db:
+    for _ in range(200):
+        rows = db.execute("SELECT suspend_requested FROM racer_tasks WHERE owner_id='worker-1'").fetchall()
+        if rows and rows[0][0] == lease:
+            # 模拟挂起期间新起训练任务导致门禁在交权后拦截，同时将 worker-1 置为已交权。
+            db.execute("UPDATE racer_tasks SET status='queued',owner_id='',owner_heartbeat_at=NULL WHERE owner_id='worker-1'")
+            db.execute("UPDATE training_jobs SET status='training'")
+            db.commit()
+            break
+        time.sleep(.05)
+PY
+race_pid=$!
+if pause_races=request pause_lease=$lease check_database >"$work/result" 2>&1; then
+  echo '挂起期间并发新起训练任务应拦截并释放租约' >&2
+  exit 1
+fi
+wait "$race_pid"
+python3 -I - "$data/nexus_v2.db" "$lease" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    vals = [row[0] for row in db.execute("SELECT suspend_requested FROM racer_tasks ORDER BY rowid").fetchall()]
+    assert vals == [-1, -1, 9999999999], f"阻塞退出未按精确租约释放挂起：{vals}"
+    # 再测 pause_races=release：已交权置 -1，仍在跑置 0，其他租约不动。
+    db.execute("UPDATE training_jobs SET status='completed'")
+    db.execute("DELETE FROM racer_tasks")
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('queued',NULL,NULL,0,0,?,'')", (int(sys.argv[2]),))
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('running','2026-12-15T00:00:00Z',NULL,0,0,?,'worker-2')", (int(sys.argv[2]),))
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('queued',NULL,NULL,0,0,9999999999,'')")
+    db.commit()
+PY
+pause_races=release pause_lease=$lease check_database
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    vals = [row[0] for row in db.execute("SELECT suspend_requested FROM racer_tasks ORDER BY rowid").fetchall()]
+    assert vals == [-1, 0, 9999999999], f"release 阶段未精确释放租约：{vals}"
+PY
+echo '通过：WAL 模式下阻塞退出与 release 均按精确租约释放（已交权 -1，仍在跑 0）。'
+
+# 首胜入池后仍带执行者心跳的收尾中任务（succeeded 且 finished_at 为空）必须拦截升级，终态落盘后放行。
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DELETE FROM racer_tasks")
+    db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id) VALUES ('succeeded','2026-12-15T00:00:00Z',NULL,0,0,0,'worker-win')")
+    db.commit()
+PY
+if check_database >"$work/result" 2>&1; then echo '升级门禁漏过首胜后仍在收尾的抢卡任务'; exit 1; fi
+grep -q '存在进行中的抢卡' "$work/result"
+if pause_races=preflight check_database >"$work/result" 2>&1; then echo 'preflight 阶段漏过首胜后仍在收尾的抢卡任务'; exit 1; fi
+grep -q '存在进行中的抢卡' "$work/result"
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE racer_tasks SET finished_at='2026-12-15T00:01:00Z'")
+    db.commit()
+PY
+pause_races=preflight check_database
+
+# 存在 review_json 列时，任何未写终态且含待补登记胜卡（"Owned":{）的抢卡任务均必须拦截升级（含无心跳手停态与看似已挂起队列态）。
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN review_json TEXT")
+    db.execute("DELETE FROM racer_tasks")
+    db.execute("""INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id,review_json)
+        VALUES ('cancelled',NULL,NULL,0,0,0,'','{"Owned":{"endpoint":"https://x"}}')""")
+    db.commit()
+PY
+if check_database >"$work/result" 2>&1; then echo '升级门禁漏过无心跳待补登记胜卡任务'; exit 1; fi
+grep -q '存在进行中的抢卡' "$work/result"
+if pause_races=preflight check_database >"$work/result" 2>&1; then echo 'preflight 阶段漏过无心跳待补登记胜卡任务'; exit 1; fi
+grep -q '存在进行中的抢卡' "$work/result"
+
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("DELETE FROM racer_tasks")
+    db.execute("""INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,max_attempts,zero_cu_t4,suspend_requested,owner_id,review_json)
+        VALUES ('queued',NULL,NULL,0,0,4102444800,'','{"Owned":{"endpoint":"https://x"}}')""")
+    db.commit()
+PY
+if pause_races=preflight check_database >"$work/result" 2>&1; then echo 'preflight 阶段漏过队列态待补登记胜卡任务'; exit 1; fi
+grep -q '存在进行中的抢卡' "$work/result"
+if pause_races=verify check_database >"$work/result" 2>&1; then echo 'verify 阶段漏过队列态待补登记胜卡任务'; exit 1; fi
+grep -q '存在进行中的抢卡' "$work/result"
+
+# 写入终态后应正常放行升级检查。
+python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE racer_tasks SET status='cancelled', finished_at='2026-12-15T00:02:00Z'")
+    db.commit()
+PY
+pause_races=preflight check_database
+echo '通过：首胜后延迟收尾与待补登记胜卡均严格拦截升级，写入终态后放行。'

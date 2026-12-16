@@ -64,6 +64,8 @@ func (a *cardAttempt) failed(err error, retry bool) {
 	var opErr *colab.RuntimeOperationError
 	outcome, detail := "error", "未取得可确认的分配结果"
 	switch {
+	case errors.Is(err, colab.ErrCLIProxyIdle):
+		outcome, detail = "checked_idle", "代理中断，已连续三次核对，未发现运行实例或计费。本轮停用该出口"
 	case errors.Is(err, colab.ErrRuntimeCleanupUnconfirmed):
 		outcome, detail = "unconfirmed", "云端分配或释放未确认，需核对实例"
 	case errors.Is(err, context.Canceled):
@@ -89,8 +91,6 @@ func (a *cardAttempt) failed(err error, retry bool) {
 		detail = "账号账单或订阅受限"
 	case errors.Is(err, colab.ErrAcceleratorRejected):
 		detail = "官方拒绝所选卡型或账号没有该卡型权限"
-	case errors.Is(err, colab.ErrCLIProxyIdle):
-		outcome, detail = "checked_idle", "代理中断，已连续三次核对，未发现运行实例或计费。本轮停用该出口"
 	case errors.Is(err, colab.ErrCLIProxyFailed):
 		detail = "代理连接失败"
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, colab.ErrCLIAllocationTimeout):

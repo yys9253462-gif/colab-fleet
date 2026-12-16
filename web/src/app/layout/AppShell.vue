@@ -32,7 +32,7 @@ import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import BrandMark from "@/shared/components/BrandMark.vue";
 import NavigationMenu from "./NavigationMenu.vue";
-import { mobilePrimaryNav, navGroups, overviewItem, shortcutRoutes } from "./navigation";
+import { mobilePrimaryNav, navGroups, overviewItem, resolveShortcutRoute } from "./navigation";
 import FontScaleControl from "@/shared/components/FontScaleControl.vue";
 import MobileNavigationDrawer from "./MobileNavigationDrawer.vue";
 import ShellDialogs from "./ShellDialogs.vue";
@@ -60,47 +60,48 @@ const refreshingGlobal = ref(false);
 const showBackToTop = ref(false);
 const networkOffline = ref(typeof navigator !== "undefined" ? !navigator.onLine : false);
 
-// 轻量共享摘要查询（复用 TanStack 缓存，零额外开销）
+// 轻量共享摘要查询（复用 TanStack 缓存，统一透传取消信号便于并发队列回收）
 const settingsQuery = useQuery({
   queryKey: ["system-settings"],
-  queryFn: () => apiFetch<SystemSettingsOut>("/api/settings"),
+  queryFn: ({ signal }) => apiFetch<SystemSettingsOut>("/api/settings", { signal }),
   staleTime: 30_000
 });
 
 const accountsSummaryQuery = useQuery({
   queryKey: ["accounts-summary"],
-  queryFn: () => apiFetch<AccountListSummary>("/api/accounts"),
+  queryFn: ({ signal }) => apiFetch<AccountListSummary>("/api/accounts", { signal }),
   staleTime: 15_000
 });
 
 const nodesQuery = useQuery({
   queryKey: ["pool-nodes"],
-  queryFn: () => apiFetch<ListNodesOutputBody>("/api/pool/nodes"),
+  queryFn: ({ signal }) => apiFetch<ListNodesOutputBody>("/api/pool/nodes", { signal }),
   staleTime: 15_000
 });
 
 const deploymentsQuery = useQuery({
-  ...deploymentListQuery(),
+  ...deploymentListQuery({ status: "active" }),
   staleTime: 20_000
 });
 
 const proxiesQuery = useQuery({
   queryKey: ["proxies-overview"],
-  queryFn: () => apiFetch<OverviewOut>("/api/proxies/overview"),
+  queryFn: ({ signal }) => apiFetch<OverviewOut>("/api/proxies/overview", { signal }),
   staleTime: 60_000
 });
 
 const onboardingQuery = useQuery({
   queryKey: ["settings-onboarding"],
-  queryFn: () => apiFetch<OnboardingStateOut>("/api/settings/onboarding"),
+  queryFn: ({ signal }) => apiFetch<OnboardingStateOut>("/api/settings/onboarding", { signal }),
   staleTime: 30_000
 });
 
-// 热同步系统站点名称与默认隐私打码设置
+// 热同步系统站点名称、默认隐私打码设置与鉴权仓运行模式（确保登出后登录页徽章与当前模式一致）
 watch(
   () => settingsQuery.data.value,
   (cfg) => {
     if (!cfg) return;
+    auth.syncRuntimeMode(cfg.mode);
     ui.applySystemSettings({
       siteTitle: cfg.site_title,
       privacyMaskDefault: cfg.privacy_mask_default
@@ -280,7 +281,7 @@ function handleGlobalHotkeys(ev: KeyboardEvent): void {
   if (ev.isComposing || ev.keyCode === 229) return;
 
   // Ctrl+K / Cmd+K 随时呼出或收起全局超级指令面板（提交忙碌态保护不中断事务）
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+  if ((ev.ctrlKey || ev.metaKey) && (ev.code === "KeyK" || ev.key.toLowerCase() === "k")) {
     if (ui.hasBusyModal) return;
     ev.preventDefault();
     if (ui.commandPaletteOpen) {
@@ -299,9 +300,9 @@ function handleGlobalHotkeys(ev: KeyboardEvent): void {
       target.tagName === "SELECT" ||
       target.isContentEditable);
 
-  // Alt + 数字键切换核心页面（输入焦点内、提交忙碌态或业务弹窗打开时保护未保存草稿不被误切丢失）
+  // Alt/Option + 物理键位切换核心页面（兼容 macOS Option 组合键，输入焦点内或业务弹窗打开时保护草稿）
   if (ev.altKey && !ev.ctrlKey && !ev.metaKey) {
-    const destination = shortcutRoutes.get(ev.key);
+    const destination = resolveShortcutRoute(ev);
     if (!destination) return;
     if (inInput || ui.hasBusyModal) return;
     const hasBlockingBusinessModal =
@@ -370,7 +371,7 @@ onBeforeUnmount(() => {
             <button
               v-if="!sidebarCollapsed"
               type="button"
-              class="truncate text-[18px] font-semibold tracking-wide text-nexus-text transition hover:text-nexus-accent"
+              class="truncate text-lg font-semibold tracking-wide text-nexus-text transition hover:text-nexus-accent"
               @click="router.push('/dashboard')"
             >
               {{ ui.siteTitle }}
@@ -519,7 +520,7 @@ onBeforeUnmount(() => {
             <span v-if="currentGroup" aria-hidden="true" class="hidden shrink-0 items-center gap-2.5 text-sm text-nexus-muted min-[1380px]:inline-flex">
               {{ currentGroup }} <span class="text-nexus-muted/60">/</span>
             </span>
-            <h1 class="min-w-0 truncate whitespace-nowrap text-[16px] font-semibold tracking-tight text-nexus-text sm:text-[20px]">
+            <h1 class="topbar-title min-w-0 truncate whitespace-nowrap font-semibold tracking-tight text-nexus-text">
               {{ currentTitle }}
             </h1>
             <RouterLink v-if="updateAvailable && (route.path !== '/settings' || route.query.tab)"
@@ -857,6 +858,16 @@ onBeforeUnmount(() => {
 .rail-footer > div:first-child > button:first-child span:first-child { box-shadow: 0 0 0 4px rgb(148 186 246 / .09); }
 .rail-footer :deep(a) { padding-left: 6px; }
 .app-topbar { box-shadow: 0 3px 10px -5px rgb(18 45 84 / .09); }
+.topbar-title {
+  font-size: calc(1rem * var(--nexus-font-scale, 1));
+  line-height: calc(1.5rem * var(--nexus-font-scale, 1));
+}
+@media (min-width: 640px) {
+  .topbar-title {
+    font-size: calc(1.25rem * var(--nexus-font-scale, 1));
+    line-height: calc(1.75rem * var(--nexus-font-scale, 1));
+  }
+}
 .section-mark {
   background: linear-gradient(130deg, rgb(var(--workspace-halo) / .16), rgb(var(--workspace-halo) / .045));
   color: var(--workspace-ink);

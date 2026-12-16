@@ -69,7 +69,7 @@ watch(
 );
 
 async function reconnect() {
-  if (!(await auth.refreshStatus())) return;
+  if (!(await auth.refreshStatus(true))) return;
   if (!auth.authenticated && !route.meta.public) {
     await redirectToLogin();
   } else if (auth.authenticated && route.meta.public) {
@@ -111,7 +111,7 @@ function handleToastAction(item: ToastMessage) {
       <p role="status" class="text-sm tracking-wide">正在连接{{ ui.siteTitle }}并验证登录状态…</p>
     </div>
 
-    <div v-else-if="auth.statusError" class="flex min-h-[100dvh] items-center justify-center p-4">
+    <div v-else-if="auth.statusError && !auth.authenticated" class="flex min-h-[100dvh] items-center justify-center p-4">
       <section class="nexus-glass w-full max-w-md p-6 [overflow-wrap:anywhere]" role="alert">
         <span class="mb-4 grid size-11 place-items-center rounded-xl bg-rose-500/10 text-rose-700 dark:text-rose-300">
           <AlertCircle aria-hidden="true" class="size-6" />

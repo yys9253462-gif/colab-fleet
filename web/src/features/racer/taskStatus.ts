@@ -69,8 +69,58 @@ export function recordRacerProgress(states: Map<string, TaskLog>, entry: TaskLog
   }
 }
 
+function entryTimeMs(entry: TaskLog): number {
+  const raw = entry.last_timestamp || entry.timestamp || "";
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : Number.NaN;
+}
+
+function isEventLater(candidate: TaskLog, target: TaskLog, candidateIndex: number, targetIndex: number): boolean {
+  if (candidate.event_source && target.event_source && candidate.event_source === target.event_source &&
+      candidate.seq && target.seq) {
+    return candidate.seq > target.seq;
+  }
+  if (!candidate.event_source && !target.event_source && candidate.seq && target.seq) {
+    return candidate.seq > target.seq;
+  }
+  const candMs = entryTimeMs(candidate);
+  const targetMs = entryTimeMs(target);
+  if (Number.isFinite(candMs) && Number.isFinite(targetMs) && candMs !== targetMs) {
+    return candMs > targetMs;
+  }
+  return candidateIndex > targetIndex;
+}
+
+/** 按事件顺序及账号编号逐条核销未确认释放记录：仅同账号且存在更晚恢复记录时才算核清，无账号归属的停机超时告警永不核销。 */
+export function unresolvedReleaseUnconfirmed(
+  task: Pick<components["schemas"]["RacerTaskOut"], "id" | "logs">,
+  live?: Map<string, TaskLog>
+): TaskLog[] {
+  const combined: TaskLog[] = [];
+  for (const entry of task.logs ?? []) {
+    if (!entry.task_id || entry.task_id === task.id) combined.push(entry);
+  }
+  for (const event of live?.values() ?? []) {
+    if (!event.task_id || event.task_id === task.id) combined.push(event);
+  }
+  const resumed: Array<{ entry: TaskLog; index: number }> = [];
+  combined.forEach((entry, index) => {
+    if (entry.type === "account_resumed" && entry.account_id) {
+      resumed.push({ entry, index });
+    }
+  });
+  return combined.filter((entry, index) => {
+    if (entry.type !== "release_unconfirmed") return false;
+    if (!entry.account_id) return true;
+    return !resumed.some(
+      ({ entry: r, index: rIdx }) => r.account_id === entry.account_id && isEventLater(r, entry, rIdx, index)
+    );
+  });
+}
+
 export function racerProgress(task: ProgressTask, live?: Map<string, TaskLog>) {
-  const state = { label: "", reason: "", isolated: [] as string[], resumed: false, reviewing: false };
+  const hasUnconfirmedRelease = unresolvedReleaseUnconfirmed(task, live).length > 0;
+  const state = { label: "", reason: "", isolated: [] as string[], resumed: false, hasUnconfirmedRelease };
   if (task.zero_cu_t4 || task.max_attempts !== 0 || !isActiveRacerTask(task) || isDrainingRacerTask(task)) {
     return state;
   }
@@ -87,7 +137,6 @@ export function racerProgress(task: ProgressTask, live?: Map<string, TaskLog>) {
   }
   state.resumed = latest.has("resume");
   for (const event of latest.values()) {
-    if (event.type === "account_isolated" || event.type === "account_resumed") state.reviewing = true;
     if (event.type === "account_isolated" && event.message) state.isolated.push(event.message);
   }
   return state;

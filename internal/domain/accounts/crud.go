@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -101,7 +100,8 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 			if existingID != "" {
 				if binding != nil && binding.web != nil {
 					var conflict bool
-					err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM google_account_bindings WHERE account_id=? AND (mode<>? OR COALESCE(google_subject_hash,'')<>?))`, existingID, string(binding.mode), binding.subjectHash()).Scan(&conflict)
+					// 历史或导入绑定行可能缺少 google_subject_hash（NULL 或空串），仅在已有非空主体哈希且不一致时拦截。
+					err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM google_account_bindings WHERE account_id=? AND (mode<>? OR (COALESCE(google_subject_hash,'')<>'' AND google_subject_hash<>?)))`, existingID, string(binding.mode), binding.subjectHash()).Scan(&conflict)
 					if err != nil {
 						return err
 					}
@@ -196,7 +196,7 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 			}
 		}
 
-		boundStorage, bindErr := validateStorageBindingTx(ctx, tx, input.StorageAccountID, accID)
+		boundStorage, bindErr := s.validateStorageBindingTx(ctx, tx, input.StorageAccountID, accID)
 		if bindErr != nil {
 			return bindErr
 		}
@@ -294,15 +294,17 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 		}
 		var alias, email, tier, role, status, note, proxyEnc, credsEnc string
 		var cliManaged, oauthBound bool
+		var syncRevision, syncAppliedRevision int64
 		var storageID, proxyMasked, cooldownUntil sql.NullString
 		scanErr := tx.QueryRowContext(
 			ctx,
 			`SELECT alias, email, tier, role, storage_account_id, status, note,
-			        proxy_encrypted, proxy_url_masked, credentials_encrypted, cooldown_until, `+ManagedCLIAccountSQL+`,
+			        proxy_encrypted, proxy_url_masked, credentials_encrypted, cooldown_until,
+			        sync_revision, sync_applied_revision, `+ManagedCLIAccountSQL+`,
 			        EXISTS(SELECT 1 FROM google_account_bindings b WHERE b.account_id = accounts.id)
 			 FROM accounts WHERE id = ?`+s.accountWriteLock(),
 			accountID,
-		).Scan(&alias, &email, &tier, &role, &storageID, &status, &note, &proxyEnc, &proxyMasked, &credsEnc, &cooldownUntil, &cliManaged, &oauthBound)
+		).Scan(&alias, &email, &tier, &role, &storageID, &status, &note, &proxyEnc, &proxyMasked, &credsEnc, &cooldownUntil, &syncRevision, &syncAppliedRevision, &cliManaged, &oauthBound)
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -313,8 +315,8 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 		if cliManaged && (len(input.CredentialsJSON) > 0 || emailChanged) {
 			return fmt.Errorf("%w：CLI 账号身份由原生授权环境管理", ErrConflict)
 		}
-		if oauthBound && emailChanged {
-			return fmt.Errorf("%w：已绑定 Google 开放授权身份的账号不支持直接修改邮箱，请重新授权或重建账号", ErrConflict)
+		if oauthBound && (emailChanged || len(input.CredentialsJSON) > 0) {
+			return fmt.Errorf("%w：已绑定 Google 开放授权身份的账号不支持直接修改邮箱或凭据，请重新授权或重建账号", ErrConflict)
 		}
 
 		if input.Alias != nil {
@@ -384,7 +386,7 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			note = v
 		}
 		if input.StorageAccountID != nil {
-			bound, err := validateStorageBindingTx(ctx, tx, input.StorageAccountID, accountID)
+			bound, err := s.validateStorageBindingTx(ctx, tx, input.StorageAccountID, accountID)
 			if err != nil {
 				return err
 			}
@@ -424,26 +426,39 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			}
 		}
 
+		// 换绑邮箱或覆写凭据时推进同步版本号与应用版本号，令所有在途旧同步、旧错误和旧清单缺口回写自然失效。
+		if emailChanged || len(input.CredentialsJSON) > 0 {
+			nextRev := max(syncRevision, syncAppliedRevision) + 1
+			syncRevision = nextRev
+			syncAppliedRevision = nextRev
+		}
+
 		if _, execErr := tx.ExecContext(
 			ctx,
 			`UPDATE accounts
 			 SET alias = ?, email = ?, tier = ?, role = ?, storage_account_id = ?, status = ?, note = ?,
-			     proxy_encrypted = ?, proxy_url_masked = ?, credentials_encrypted = ?, cooldown_until = ?, updated_at = ?
+			     proxy_encrypted = ?, proxy_url_masked = ?, credentials_encrypted = ?, cooldown_until = ?,
+			     sync_revision = ?, sync_applied_revision = ?, updated_at = ?
 			 WHERE id = ?`,
 			alias, email, tier, role, storageID, status, note,
-			proxyEnc, proxyMasked, credsEnc, cooldownUntil, nowISO, accountID,
+			proxyEnc, proxyMasked, credsEnc, cooldownUntil, syncRevision, syncAppliedRevision, nowISO, accountID,
 		); execErr != nil {
 			return execErr
 		}
 
 		if emailChanged {
-			// 老版未定位提示未保存原身份。变更与登记同时提交，不回写旧审计，也不记录邮箱。
+			auditActor := strings.TrimSpace(actor)
+			if auditActor == "" {
+				auditActor = "admin"
+			}
+			// 老版未定位提示未保存原身份。变更与登记同时提交，不回写旧审计，也不记录邮箱；
+			// 采用固定 9 位小数 UTC 时间保证同秒整秒与小数秒在降序查询中的字典序严格单调。
 			if _, err := tx.ExecContext(ctx, `INSERT INTO audit_logs(id,actor,action,resource,status,detail,created_at)
- VALUES(?,?,'account.registered_email_changed',?,'ok','登记邮箱已变更，原身份未定位实例需人工核对',?)`, "aud-"+uuid.NewString(), actor, accountID, s.now().UTC().Format(time.RFC3339Nano)); err != nil {
+ VALUES(?,?,'account.registered_email_changed',?,'ok','登记邮箱已变更，原身份未定位实例需人工核对',?)`, "aud-"+uuid.NewString(), auditActor, accountID, s.now().UTC().Format("2006-01-02T15:04:05.000000000Z")); err != nil {
 				return err
 			}
-			// 仅在管理员明确变更登记邮箱时允许改写已有身份。拒绝时回滚同一事务中的账号更新。
-			const activeCloud = "account_id=? AND mode='live' AND source_type='colab' AND status IN ('running','warm','orphan')"
+			// 仅在管理员明确变更登记邮箱时允许改写已有身份（含待复核停机云端卡）。拒绝时回滚同一事务中的账号更新。
+			const activeCloud = "account_id=? AND mode='live' AND source_type='colab' AND (status IN ('running','warm','orphan') OR (status='stopped' AND verified_stopped=0))"
 			if !input.ConfirmNodeOwnerChange {
 				var bound bool
 				if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE "+activeCloud+")", accountID).Scan(&bound); err != nil {

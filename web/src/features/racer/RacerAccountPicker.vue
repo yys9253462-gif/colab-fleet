@@ -5,7 +5,7 @@ import { useRouter } from "vue-router";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskAccountAlias } from "@/shared/utils/format";
-import { balanceLabel, canRaceNormally, isPublicGrantAccount } from "./racerAccounts";
+import { balanceLabel, canRaceNormally, isAccountCooling, isPublicGrantAccount } from "./racerAccounts";
 import "./racerPicker.css";
 
 type Account = components["schemas"]["AccountOut"];
@@ -74,6 +74,7 @@ function accountChannelTag(acc: Account): string {
           <strong>{{ maskAccountAlias(acc.alias, ui.privacyMask) }}</strong>
           <span v-if="recheckIds.has(acc.id)" class="occupied">核对占用 · {{ acc.active_gpu_count }} 张</span>
           <span v-else-if="acc.active_gpu_count > 0" class="occupied">已有显卡 · {{ acc.active_gpu_count }} 张</span>
+          <span v-else-if="isAccountCooling(acc)" class="occupied">限流冷却中</span>
           <span v-else class="account-balance num-tabular">{{ balanceLabel(acc, false) }}</span>
         </span>
         <span class="channel" :class="{ native: acc.cli_managed && !acc.cli_web_oauth }">

@@ -40,6 +40,7 @@ const (
 	// 抢卡自带 5 秒基础等待、4 秒释放宽限及 2 秒落库期限，单独与 HTTP 排水并行启动。
 	closeParallelDrainTimeout  = 5 * time.Second
 	closeLogFlushTimeout       = 1500 * time.Millisecond
+	closeAlertDrainTimeout     = 1500 * time.Millisecond
 	closeTunnelsDefaultTimeout = 3 * time.Second
 	closeControlLoopTimeout    = 500 * time.Millisecond
 )
@@ -79,6 +80,13 @@ type Application struct {
 	workerMu                  sync.Mutex
 	workerWG                  sync.WaitGroup
 	workerCancel              context.CancelFunc
+	alertMu                   sync.Mutex
+	alertStarted              bool
+	alertCancel               context.CancelFunc
+	alertDrainCh              chan struct{}
+	alertDrainOnce            sync.Once
+	alertWG                   sync.WaitGroup
+	alertDedupMu              sync.Mutex
 	trainingCoordCancel       context.CancelFunc
 	trainingCoordWG           sync.WaitGroup
 	closeDrainTimeout         time.Duration
@@ -90,6 +98,18 @@ type Application struct {
 	tunnelInvState            map[string]int
 	tunnelInvSem              chan struct{}
 	lastPubWarnUnix           atomic.Int64
+}
+
+// isClusteredRuntime 统一集群判定：使用外部 PostgreSQL 数据库或配置了 Redis 总线时均按集群模式运行。
+func isClusteredRuntime(store *db.Store, settings core.Settings) bool {
+	return (store != nil && store.Dialect == db.DialectPostgres) || strings.TrimSpace(settings.RedisURL) != ""
+}
+
+func (a *Application) isClustered() bool {
+	if a == nil {
+		return false
+	}
+	return isClusteredRuntime(a.Store, a.Settings)
 }
 
 // New 初始化数据库、加密保险箱、总线、原生隧道与全量十大业务域，并按进程角色挂载对应路由。
@@ -123,7 +143,9 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	poolSvc := pool.NewService(store, vault, evBus, evBus, settings.Mode, bridge)
 	poolSvc.SetSSHReachabilityProbe(tunnels.ProbeSSHReachable)
 	proxyAdapter := NewProxyRegionAdapter(proxySvc)
+	clustered := isClusteredRuntime(store, settings)
 	racerSvc := racer.NewService(store, vault, evBus, settings.Mode, bridge, proxyAdapter)
+	racerSvc.SetClustered(clustered)
 	// racer.MountSSE 默认在未覆盖 sessionValidator 时直接调用 authSvc.VerifySessionHash，
 	// 从而精确区分“确认会话失效（立即断流）”与“瞬时数据库超时（连续 2 次失败才断流）”，避免通过单 bool 钩子把瞬时库错折算成误踢。
 	lifetime, cancelRemote := context.WithCancel(ctx)
@@ -146,14 +168,6 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 			log.Printf("[星穹二代] 抢卡结束兜底核对：已纳管 %d 张本站未登记的运行卡", res.OrphansFound)
 		}
 	})
-	if settings.HasControl() && strings.TrimSpace(settings.RedisURL) == "" {
-		// 单机控制面重启后，先核对并恢复不限轮数的任务，其他遗留任务只回收名额。
-		if n, rErr := racerSvc.RecoverInterruptedTasks(ctx); rErr != nil {
-			log.Printf("[星穹二代] 回收上次遗留的抢卡任务失败：%v", rErr)
-		} else if n > 0 {
-			log.Printf("[星穹二代] 已处理上次进程遗留的 %d 个抢卡任务", n)
-		}
-	}
 	recipesSvc := recipes.NewService(store, settings, cat, evBus, bridge)
 	recipesSvc.SetVault(vault)
 	recipesSvc.SetOnNodeReset(poolSvc.InvalidateRemoteNode)
@@ -173,7 +187,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	wbSvc := workbench.NewService(store, workbench.WithDefaultMode(settings.Mode), workbench.WithExecutor(bridge))
 	trainSvc := training.NewService(store, bridge, bridge, voiceRegistryAdapter{gw: gwSvc}, settings.DataDir, settings.Mode)
 	trainSvc.SetInstanceID(instanceID)
-	if strings.TrimSpace(settings.RedisURL) != "" {
+	if clustered {
 		trainSvc.SetClusterOwnership(true)
 	}
 	// 接入活跃训练互斥护栏：防止显卡池非强制停机/删卡/抢锁与配方自动选卡/重置节点误中断进行中的训练任务。
@@ -646,6 +660,8 @@ func (a *Application) Close() error {
 	if a.racerDone != nil {
 		<-a.racerDone
 	}
+	// 等抢卡收尾与终态事件广播完成后，留出短排水窗将排队与停机期产出的终态告警送出，再退订并关闭总线。
+	a.drainAlertDispatcher(closeAlertDrainTimeout)
 	if a.bridge != nil {
 		a.bridge.stopCLIVerification()
 	}

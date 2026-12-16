@@ -184,12 +184,14 @@ const revokeSingleMutation = useMutation({
     ui.notify("success", res.message || `已吊销设备会话 ${prefix}`);
     void auth.refreshStatus();
     void queryClient.invalidateQueries({ queryKey: ["settings-auth-sessions"] });
+    void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
   },
   onError: async (err, prefix) => {
     if (err instanceof ApiError && err.status === 404) {
       const refreshed = await sessionsQuery.refetch();
       if (refreshed.isSuccess && !refreshed.data.items?.some((item) => item.token_prefix === prefix)) {
         if (pendingRevokeSession.value?.token_prefix === prefix) pendingRevokeSession.value = null;
+        void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
         ui.notify("info", "该设备会话已结束");
         return;
       }
@@ -215,6 +217,7 @@ const revokeOthersMutation = useMutation({
     revokeConfirmOpen.value = false;
     void auth.refreshStatus();
     void queryClient.invalidateQueries({ queryKey: ["settings-auth-sessions"] });
+    void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
   },
   onError: (err) => {
     ui.notify("error", "踢出其余设备失败", err instanceof Error ? err.message : "请稍后重试");

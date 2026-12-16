@@ -193,17 +193,21 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 	hasGPU := parsed.VRAMUsedGB != nil || parsed.VRAMTotalGB != nil || parsed.GPUUtilPercent != nil || parsed.GPUTemperatureC != nil
 	transitionedToFailed := false
 	if nextStatus != dep.Status {
-		// 进程退出也使更早的显卡快照失效。如本次另有显卡读数，保留本票据供带条件的回写使用。
-		floor := ticket.seq
-		if hasGPU && snapshotErr == nil {
-			floor--
-		}
-		readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence, floor)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
-			return DeploymentLiveStatusResponse{}, err
-		}
-		if err == nil && nextStatus == "failed" {
-			transitionedToFailed = true
+		if snapshotErr != nil || ticket.seq <= 0 {
+			err = sql.ErrNoRows
+		} else {
+			// 状态跃迁与进程退出均须核验本探针票据未过期；若本次另有显卡读数，保留本票据供后续带条件回写使用。
+			floor := ticket.seq
+			if hasGPU {
+				floor--
+			}
+			readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence, probeEpoch, ticket, floor)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
+				return DeploymentLiveStatusResponse{}, err
+			}
+			if err == nil && nextStatus == "failed" {
+				transitionedToFailed = true
+			}
 		}
 	}
 	if nextStatus == dep.Status || err != nil {
@@ -254,13 +258,19 @@ func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (De
 }
 
 // 只在应用状态跃迁时与节点部署操作互斥，远端探测全程不占用节点锁。
-// 同端口重配会暂时停掉旧进程，此时不能据探针回执关闭路由和专属密钥。
-func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now, evidence string, floor int64) (string, error) {
+// 同端口重配或跨副本状态切换可能造成同名状态 ABA 复现，必须在持锁后校验本机节点代际与主库显卡采样版本号，过期探针直接丢弃。
+func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now, evidence string, expectedEpoch uint64, ticket gpuProbeTicket, floor int64) (string, error) {
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return "", sql.ErrNoRows
+	}
 	ctx, release, err := s.lockNodeOperation(ctx, dep.Mode, dep.NodeID)
 	if err != nil {
 		return "", err
 	}
 	defer release()
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return "", sql.ErrNoRows
+	}
 	var readyAt string
 	err = db.RunWithRetry(ctx, 3, func() error {
 		tx, err := s.store.SQL.BeginTx(ctx, nil)
@@ -268,9 +278,24 @@ func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeployme
 			return err
 		}
 		defer tx.Rollback()
-		if nextStatus == "failed" && floor > 0 {
-			if _, err := tx.ExecContext(ctx, "UPDATE pool_nodes SET gpu_sample_revision=? WHERE id=? AND mode=? AND gpu_sample_revision<? AND gpu_revision>=?", floor, dep.NodeID, dep.Mode, floor, floor); err != nil {
+		if ticket.seq > 0 {
+			nextSample := floor
+			if nextSample <= 0 {
+				nextSample = ticket.seq
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE pool_nodes
+				SET gpu_sample_revision = CASE WHEN gpu_sample_revision < ? THEN ? ELSE gpu_sample_revision END
+				WHERE id = ? AND mode = ? AND status IN ('running', 'warm') AND created_at = ? AND gpu_sample_revision < ? AND gpu_revision >= ?`,
+				nextSample, nextSample, dep.NodeID, dep.Mode, ticket.created, ticket.seq, ticket.seq)
+			if err != nil {
 				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 1 {
+				return sql.ErrNoRows
 			}
 		}
 		stamp := nextStatus == "running" || nextStatus == "failed"
@@ -408,7 +433,7 @@ func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
 			inLog = false
 		case inLog:
 			if line != "" {
-				out.Logs = append(out.Logs, secretTokenRe.ReplaceAllString(line, "[已脱敏]"))
+				out.Logs = append(out.Logs, redactSecrets(line))
 			}
 		case strings.HasPrefix(line, "__NEXUS_HTTP__:") && out.hasHTTPStatus:
 		case strings.HasPrefix(line, "__NEXUS_ALIVE__:") && out.hasProcessState:

@@ -29,7 +29,7 @@ ip_nginx_challenge='' ip_nginx_expected_layout='' ip_nginx_reloaded=0 ip_nginx_w
 ip_nginx_recovery_pending=0 ip_nginx_webroot_id=''
 ip_nginx_marker="# $marker · IP 证书临时校验"
 ip_nginx_stale_dirs=(/etc/nginx/sites-enabled /etc/nginx/conf.d)
-tmp='' rollback_proxy=0 previously_active=0 had_site=0
+tmp='' rollback_proxy=0 previously_active=0 previously_enabled=0 had_site=0
 nginx_site='' nginx_challenge='' nginx_new_renewal='' rollback_nginx=0 preserve_tmp=0
 nginx_cert_hook='/usr/local/bin/colab-fleet --reload-certificate'
 official_repo=yys9253462-gif/colab-fleet
@@ -71,7 +71,7 @@ value() { [[ $# -ge 2 && -n $2 && $2 != --* ]] || die "$1 需要参数"; }
 choose_action() { [[ $action == menu ]] || die '每次只能选择一个操作'; action=$1; }
 while (($#)); do
   case "$1" in
-    --install|--upgrade|--status|--install-cli|--remove|--purge|--reload-certificate|--enable-panel-updates|--process-panel-update|--finish-panel-update) choose_action "${1#--}";;
+    --install|--upgrade|--status|--install-cli|--remove|--purge|--reload-certificate|--enable-panel-updates|--sync-panel-updates|--process-panel-update|--finish-panel-update) choose_action "${1#--}";;
     --bind-domain) value "$@"; choose_action bind; domain=$2; shift;;
     --ip-certificate|--renew-ip-certificate) choose_action "${1#--}";;
     --agree-tos) ip_agree=1;;
@@ -598,7 +598,7 @@ lock_installer() {
     die '已有安装菜单正在更改此服务，请在操作结束后重试。'
   fi
 }
-if [[ $action != process-panel-update && $action != finish-panel-update ]]; then lock_installer; fi
+if [[ $action != process-panel-update && $action != finish-panel-update && ! ( $action == sync-panel-updates && ${COLAB_FLEET_HOLDING_LOCK:-0} == 1 ) ]]; then lock_installer; fi
 tmp=$(mktemp -d)
 cleanup() {
   local code=$?
@@ -632,7 +632,11 @@ cleanup() {
           say "已还原反代文件，但重载 Caddy 失败。原配置副本保留在 $tmp，请手工核对 $caddyfile 并执行 sudo systemctl reload caddy。" >&2
         fi
       else
-        systemctl stop caddy || true
+        if ((${previously_enabled:-0})); then
+          systemctl stop caddy || true
+        else
+          systemctl disable --now caddy || true
+        fi
         say '已还原本次操作之前的反代配置。'
       fi
     else
@@ -965,17 +969,26 @@ PY
 ip_settings() {
   printf '[Service]\nEnvironment=COLAB_NEXUS_IP_HTTPS_PORT=%s\nEnvironment=COLAB_NEXUS_IP_TLS_DIR=%s\n' "$public_port" "$ip_dir"
 }
+has_ip_renewal_files() {
+  local path
+  for path in "$ip_dir/auto-renew" "${ip_acme_dir:-}" "$conf/ip-validation" \
+              "${ip_renew_unit:+$ip_renew_unit.service}" "${ip_renew_unit:+$ip_renew_unit.timer}"; do
+    [[ -n $path ]] || continue
+    if [[ -e $path || -L $path ]]; then return 0; fi
+  done
+  return 1
+}
 check_ip_files() {
   read_ip_settings || die '公网 IP 配置异常，请先核对安装记录。'
   [[ ! -L $ip_dir && ! -L $unit.d && ! -L $ip_unit ]] || die '公网入口路径被重定向，已停止操作。'
   if [[ -e $ip_unit ]]; then
     [[ -f $ip_unit ]] && cmp -s "$ip_unit" <(ip_settings) || die '公网入口的 systemd 配置已被修改，已停止操作。'
   fi
-  if [[ -e $ip_dir/auto-renew || -L $ip_dir/auto-renew ]]; then ip_renew_layout; fi
+  if has_ip_renewal_files; then ip_renew_layout; fi
 }
 remove_ip_files() {
   check_ip_files
-  if [[ -e $ip_dir/auto-renew || -L $ip_dir/auto-renew ]]; then remove_ip_renewal || return 1; fi
+  if has_ip_renewal_files; then remove_ip_renewal || return 1; fi
   rm -f -- "$ip_unit" || return 1
   if ((ip_rollback)); then rm -f -- "$ip_unit.new" || return 1; fi
   rmdir -- "$unit.d" 2>/dev/null || true
@@ -1455,29 +1468,59 @@ activate_ip_certificate() {
     [[ -d $ip_webroot && ! -L $ip_webroot && $(realpath -e -- "$ip_webroot") == "${ip_webroot%/}" ]] ||
       die '网站目录必须存在，且不能经过符号链接。请填写宿主机上的实际目录。'
   fi
-  install -d -m 0700 "$ip_acme_dir"
-  ip_renew_service > "$tmp/ip.service"
-  ip_renew_timer > "$tmp/ip.timer"
-  install -m 0644 "$tmp/ip.service" "$ip_renew_unit.service"
-  install -m 0644 "$tmp/ip.timer" "$ip_renew_unit.timer"
-  local renewfile
-  renewfile=$(mktemp "$ip_dir/.auto-renew-XXXXXXXX") || die '无法创建自动续期标记临时文件。'
-  if ! printf '%s\n' "$public_ip" > "$renewfile" || ! chmod 0644 "$renewfile" || ! mv -fT -- "$renewfile" "$ip_dir/auto-renew"; then
-    rm -f -- "$renewfile"
-    die '写入自动续期标记失败，请检查磁盘空间后重试。'
+  local had_auto_renew=0 had_validation=0 validation_backup=''
+  if [[ -e $ip_dir/auto-renew ]]; then had_auto_renew=1; fi
+  if [[ -f $conf/ip-validation && ! -L $conf/ip-validation ]]; then
+    had_validation=1
+    validation_backup="$tmp/ip-validation.before"
+    cp -p -- "$conf/ip-validation" "$validation_backup"
   fi
-  # 只保存数据，不执行配置文件。续期任务与首次申请使用同一验证方式。
-  local choicefile target_value=$ip_webroot
+  local setup_ok=1 renewfile='' choicefile='' target_value=$ip_webroot
   if [[ $ip_validation == relay ]]; then target_value=${ip_relay_listen:-}; fi
-  choicefile=$(mktemp "$conf/.ip-validation-XXXXXXXX") || die '无法创建验证策略临时文件。'
-  if ! printf '%s\n%s\n' "$ip_validation" "$target_value" > "$choicefile" || ! mv -fT -- "$choicefile" "$conf/ip-validation"; then
-    rm -f -- "$choicefile"
-    die '写入验证策略失败，请检查磁盘空间后重试。'
+  if ! install -d -m 0700 "$ip_acme_dir" ||
+     ! ip_renew_service > "$tmp/ip.service" ||
+     ! ip_renew_timer > "$tmp/ip.timer" ||
+     ! install -m 0644 "$tmp/ip.service" "$ip_renew_unit.service" ||
+     ! install -m 0644 "$tmp/ip.timer" "$ip_renew_unit.timer"; then
+    setup_ok=0
   fi
-  systemctl daemon-reload
-  systemctl enable --now colab-fleet-ip-renew.timer
-  systemctl is-active --quiet colab-fleet-ip-renew.timer &&
-    systemctl is-enabled --quiet colab-fleet-ip-renew.timer || die '无法启动自动续期定时器，请检查 systemd 并重新选择 9。'
+  if ((setup_ok)); then
+    renewfile=$(mktemp "$ip_dir/.auto-renew-XXXXXXXX") || setup_ok=0
+    if ((setup_ok)); then
+      if ! printf '%s\n' "$public_ip" > "$renewfile" || ! chmod 0644 "$renewfile" || ! mv -fT -- "$renewfile" "$ip_dir/auto-renew"; then
+        rm -f -- "$renewfile" || true
+        setup_ok=0
+      fi
+    fi
+  fi
+  if ((setup_ok)); then
+    # 只保存数据，不执行配置文件。续期任务与首次申请使用同一验证方式。
+    choicefile=$(mktemp "$conf/.ip-validation-XXXXXXXX") || setup_ok=0
+    if ((setup_ok)); then
+      if ! printf '%s\n%s\n' "$ip_validation" "$target_value" > "$choicefile" || ! mv -fT -- "$choicefile" "$conf/ip-validation"; then
+        rm -f -- "$choicefile" || true
+        setup_ok=0
+      fi
+    fi
+  fi
+  if ((setup_ok)); then
+    if ! systemctl daemon-reload || ! systemctl enable --now colab-fleet-ip-renew.timer ||
+       ! systemctl is-active --quiet colab-fleet-ip-renew.timer ||
+       ! systemctl is-enabled --quiet colab-fleet-ip-renew.timer; then
+      setup_ok=0
+    fi
+  fi
+  if ((!setup_ok)); then
+    if ((!had_auto_renew)); then
+      if [[ -f $ip_renew_unit.timer ]]; then systemctl disable --now colab-fleet-ip-renew.timer || true; fi
+      rm -f -- "$ip_renew_unit.timer" "$ip_renew_unit.service" "$ip_dir/auto-renew" "$conf/ip-validation" || true
+      if [[ -d $ip_acme_dir && ! -e $ip_acme_dir/account.pem ]]; then rmdir -- "$ip_acme_dir" 2>/dev/null || true; fi
+      systemctl daemon-reload || true
+    elif ((had_validation)) && [[ -f $validation_backup ]]; then
+      cp -p -- "$validation_backup" "$conf/ip-validation" || true
+    fi
+    die '写入自动续期配置或启动定时器失败，已回滚本次半截变更。请检查磁盘空间与 systemd 后重试。'
+  fi
   say '已开启自动续期，每 6 小时检查一次，剩余有效期不超过 60 小时时自动申请。'
   renew_ip_certificate
 }
@@ -1566,9 +1609,16 @@ enable_ip() {
   ip_rollback=0
   if ((${ip_agree:-0})); then
     # 签发失败不影响既有入口，继续完成 CLI 安装并向用户报告真实证书状态。
+    # 子壳必须显式注册退出与信号陷阱，确保中断时清理宿主机 Nginx 临时校验文件并重载还原。
     local issue_rc=0
     set +e
-    (set -e; activate_ip_certificate)
+    (
+      set -e
+      trap 'if declare -F ip_nginx_cleanup >/dev/null; then ip_nginx_cleanup || true; fi' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      activate_ip_certificate
+    )
     issue_rc=$?
     set -e
     if ((issue_rc)); then say '正式证书暂未生效，已保留原入口。请选 3 查看续期状态，选 9 重试。'; fi
@@ -2003,6 +2053,12 @@ caddy_transaction() {
     apt_install caddy
   fi
   [[ -f $caddyfile && ! -L $caddyfile ]] || die "只支持常规的 $caddyfile，可为自定义反代手工添加站点"
+  previously_active=0
+  previously_enabled=0
+  had_site=0
+  if systemctl is-enabled --quiet caddy 2>/dev/null; then
+    previously_enabled=1
+  fi
   if systemctl is-active --quiet caddy; then
     previously_active=1
     current_pid=$(systemctl show caddy --property=MainPID --value)
@@ -2110,7 +2166,8 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 UNIT
-  install -m 0644 "$tmp/unit" "$unit"
+  install -m 0644 "$tmp/unit" "$unit.new"
+  mv -fT -- "$unit.new" "$unit"
   systemctl daemon-reload
 }
 fresh_install() {
@@ -2159,9 +2216,10 @@ fresh_install() {
 }
 
 check_database() {
-  python3 -I - "$data/nexus_v2.db" "${1:-}" "${pause_races:-}" "${user:-}" <<'PY'
+  python3 -I - "$data/nexus_v2.db" "${1:-}" "${pause_races:-}" "${user:-}" "${pause_lease:-}" <<'PY'
 from contextlib import closing
-import os, pathlib, sqlite3, stat, sys, time
+import os, pathlib, shutil, sqlite3, stat, sys, tempfile, time
+
 def check_db_and_sidecars(path, *, allow_missing_main=False, label="数据库路径"):
     parent = path.parent
     if parent.is_symlink() or not parent.is_dir() or parent.resolve() != parent.absolute():
@@ -2199,82 +2257,219 @@ def check_db_and_sidecars(path, *, allow_missing_main=False, label="数据库路
     except BaseException:
         os.close(dir_fd)
         raise
+
 src = pathlib.Path(sys.argv[1])
-src_fd, main_info = check_db_and_sidecars(src, allow_missing_main=False, label="数据库路径")
-try:
-    with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+dst_raw = sys.argv[2]
+phase = sys.argv[3]
+svc_user = sys.argv[4]
+lease_arg = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5].isdigit() else 0
+
+def run_db_operations(backup_target):
+    src_uri = src.absolute().as_uri()
+    active = "status IN ('pending','queued','running')"
+    eligible_base = active + " AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL"
+    paused = "status='queued' AND owner_id='' AND suspend_requested>?"
+
+    def eligible_sql(fields):
+        # 存在 review_json 列时，含待补登记胜卡的任务不得视为可挂起/可恢复任务。
+        if "review_json" in fields:
+            return eligible_base + """ AND COALESCE(review_json,'') NOT LIKE '%"Owned":{%'"""
+        return eligible_base
+
+    def check_blockers(conn, fields, modern):
+        busy = conn.execute("SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving') LIMIT 1").fetchone()
+        elig = eligible_sql(fields)
+        guard = active if not modern or phase not in ("preflight", "request", "verify") else active + " AND NOT (" + elig + ")"
+        if not busy:
+            busy = conn.execute("SELECT 1 FROM racer_tasks WHERE " + guard + " LIMIT 1").fetchone()
+        if not busy and {"owner_heartbeat_at", "finished_at"} <= fields:
+            # 同步拦截取消后退卡收尾与首胜入池后延迟补查收尾中的任务，防止在终态落盘前切换程序。
+            busy = conn.execute(
+                "SELECT 1 FROM racer_tasks WHERE status IN ('cancelled','succeeded') AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1"
+            ).fetchone()
+        if not busy and {"review_json", "finished_at"} <= fields:
+            # 与应用层升级门禁及卸载门禁对齐：拦截任何未写终态且含待补登记胜卡的抢卡任务。
+            busy = conn.execute(
+                """SELECT 1 FROM racer_tasks WHERE review_json LIKE '%"Owned":{%' AND finished_at IS NULL LIMIT 1"""
+            ).fetchone()
+        if busy:
+            sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and conn.execute(
+            "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring') LIMIT 1"
+        ).fetchone():
+            sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
+
+    def release_lease(target_lease):
+        if target_lease <= 0:
+            return False
+        try:
+            with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5)) as writer:
+                writer.execute(
+                    "UPDATE racer_tasks SET suspend_requested=CASE WHEN status='queued' AND owner_id='' THEN -1 ELSE 0 END WHERE suspend_requested=?",
+                    (target_lease,),
+                )
+                writer.commit()
+            return True
+        except BaseException:
+            return False
+
+    def write_backup(conn, target):
+        with closing(sqlite3.connect(str(target))) as dest:
+            conn.backup(dest)
+            if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                sys.exit("SQLite 备份未通过完整性校验。")
+
+    with closing(sqlite3.connect(src_uri + "?mode=ro", uri=True, timeout=5)) as db:
         fields = {row[1] for row in db.execute("PRAGMA table_info(racer_tasks)")}
-        phase = sys.argv[3]
-        modern = {"owner_id","owner_heartbeat_at","finished_at","suspend_requested","zero_cu_t4","max_attempts"} <= fields
-        active = "status IN ('pending','queued','running')"
-        eligible = active + " AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL"
-        paused = "status='queued' AND owner_id='' AND suspend_requested>?"
-        def blockers():
-            busy = db.execute("SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving') LIMIT 1").fetchone()
-            guard = active if not modern or phase not in ("preflight","request","verify") else active + " AND NOT ("+eligible+")"
-            if not busy:
-                busy = db.execute("SELECT 1 FROM racer_tasks WHERE " + guard + " LIMIT 1").fetchone()
-            if not busy and {"owner_heartbeat_at", "finished_at"} <= fields:
-                busy = db.execute("SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1").fetchone()
-            if busy:
-                sys.exit("存在进行中的抢卡或训练任务，本次操作已停止。")
-            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recipe_deployments'").fetchone() and db.execute(
-                "SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring') LIMIT 1"
-            ).fetchone():
-                sys.exit("存在进行中的模型部署或停止任务，本次操作已停止。")
-        if phase!="approved":
-            blockers()
-        if modern and phase in ("request","verify","approved"):
-            if phase in ("request","approved") and db.execute("SELECT 1 FROM racer_tasks WHERE "+eligible+" LIMIT 1").fetchone():
-                # 由服务账号写入交接请求，禁止用 root 更改运行库及 WAL 的属主。
-                if phase=="request":
-                    print("正在挂起不限轮数抢卡，等待在途申请与退卡完成。", flush=True)
-                pid = os.fork()
-                if pid==0:
-                    try:
-                        if os.geteuid()==0 and sys.argv[4]:
-                            import pwd
-                            user = pwd.getpwnam(sys.argv[4])
-                            if user.pw_uid!=main_info.st_uid or not user.pw_uid:
-                                os._exit(1)
-                            os.setgroups([])
-                            os.setgid(user.pw_gid)
-                            os.setuid(user.pw_uid)
-                        with closing(sqlite3.connect(src.as_uri()+"?mode=rw",uri=True,timeout=5)) as writer:
-                            if phase=="approved":
-                                writer.execute("UPDATE racer_tasks SET suspend_requested=-1 WHERE "+eligible+" AND "+paused,(0,))
-                            else:
-                                writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE "+eligible,(int(time.time())+300,))
-                            writer.commit()
-                        os._exit(0)
-                    except BaseException:
-                        os._exit(1)
-                if os.waitpid(pid,0)[1]:
-                    if phase=="approved":
-                        sys.exit("安装器：未能提前解除挂起，任务将在租约到期后恢复。")
-                    sys.exit("安装器：无法通知抢卡任务挂起，未切换程序。")
-            if phase=="approved":
-                sys.exit(0)
-            until = time.monotonic() + (240 if phase=="request" else 0)
-            while db.execute("SELECT 1 FROM racer_tasks WHERE "+eligible+" AND NOT ("+paused+") LIMIT 1",(int(time.time()),)).fetchone():
-                if time.monotonic()>=until:
-                    sys.exit("安装器：抢卡尚未完成收尾，未切换程序，挂起任务将在租约到期后自动恢复。")
-                time.sleep(.25)
-            blockers()
-        if sys.argv[2]:
-            dst = pathlib.Path(sys.argv[2])
-            dst_fd, _ = check_db_and_sidecars(dst, allow_missing_main=True, label="数据库备份路径")
+        modern = {"owner_id", "owner_heartbeat_at", "finished_at", "suspend_requested", "zero_cu_t4", "max_attempts"} <= fields
+        eligible = eligible_sql(fields)
+        if phase == "release":
+            need_release = modern and lease_arg > 0
+            need_write = False
+        else:
+            need_release = False
+            if phase != "approved":
+                check_blockers(db, fields, modern)
+            need_write = modern and phase in ("request", "approved") and bool(
+                db.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " LIMIT 1").fetchone()
+            )
+            if not modern or phase not in ("request", "verify", "approved"):
+                if backup_target is not None:
+                    write_backup(db, backup_target)
+                return
+
+    if phase == "release":
+        if need_release and not release_lease(lease_arg):
+            sys.exit("安装器：未能提前解除挂起，任务将在租约到期后恢复。")
+        return
+
+    lease_until = 0
+    if need_write:
+        if phase == "request":
+            print("正在挂起不限轮数抢卡，等待在途申请与退卡完成。", flush=True)
+            lease_until = lease_arg if lease_arg > 0 else int(time.time()) + 300
+        try:
+            with closing(sqlite3.connect(src_uri + "?mode=rw", uri=True, timeout=5)) as writer:
+                if phase == "approved":
+                    writer.execute("UPDATE racer_tasks SET suspend_requested=-1 WHERE " + eligible + " AND " + paused, (0,))
+                else:
+                    writer.execute("UPDATE racer_tasks SET suspend_requested=? WHERE " + eligible, (lease_until,))
+                writer.commit()
+        except (sqlite3.Error, OSError):
+            if phase == "approved":
+                sys.exit("安装器：未能提前解除挂起，任务将在租约到期后恢复。")
+            sys.exit("安装器：无法通知抢卡任务挂起，未切换程序。")
+
+    if phase == "approved":
+        return
+
+    until = time.monotonic() + (240 if phase == "request" else 0)
+    timed_out = False
+    blocked_exc = None
+    with closing(sqlite3.connect(src_uri + "?mode=ro", uri=True, timeout=5)) as db:
+        while db.execute("SELECT 1 FROM racer_tasks WHERE " + eligible + " AND NOT (" + paused + ") LIMIT 1", (int(time.time()),)).fetchone():
+            if time.monotonic() >= until:
+                timed_out = True
+                break
+            time.sleep(.25)
+        if not timed_out:
             try:
-                with closing(sqlite3.connect(str(dst))) as dest:
-                    db.backup(dest)
-                    if dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-                        sys.exit("SQLite 备份未通过完整性校验。")
+                check_blockers(db, fields, modern)
+            except SystemExit as exc:
+                blocked_exc = exc
+            else:
+                if backup_target is not None:
+                    write_backup(db, backup_target)
+    if timed_out:
+        if lease_until and release_lease(lease_until):
+            sys.exit("安装器：抢卡尚未完成收尾，未切换程序，已解除本次挂起请求。")
+        sys.exit("安装器：抢卡尚未完成收尾，未切换程序，挂起任务将在租约到期后自动恢复。")
+    if blocked_exc is not None:
+        if lease_until:
+            release_lease(lease_until)
+        raise blocked_exc
+
+src_fd, main_info = check_db_and_sidecars(src, allow_missing_main=False, label="数据库路径")
+dst_fd = None
+stage_dir = None
+try:
+    dst = None
+    if dst_raw:
+        dst = pathlib.Path(dst_raw)
+        dst_fd, _ = check_db_and_sidecars(dst, allow_missing_main=True, label="数据库备份路径")
+    need_drop = os.geteuid() == 0 and bool(svc_user)
+    if need_drop:
+        import pwd
+        pw = pwd.getpwnam(svc_user)
+        if pw.pw_uid != main_info.st_uid or not pw.pw_uid:
+            sys.exit("数据库路径属主与服务账号不一致，本次操作已停止。")
+        stage_file = None
+        if dst is not None:
+            stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=".upgrade-backup-", dir=src.parent))
+            os.chown(stage_dir, pw.pw_uid, pw.pw_gid)
+            os.chmod(stage_dir, 0o700)
+            stage_file = stage_dir / src.name
+        # 严格在打开任何 SQLite 连接前派生并降权至服务账号，禁止跨 fork 持有连接或以 root 触碰 WAL/-shm。
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(src_fd)
+                if dst_fd is not None:
+                    os.close(dst_fd)
+                os.setgroups([])
+                os.setgid(pw.pw_gid)
+                os.setuid(pw.pw_uid)
+                run_db_operations(stage_file)
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(0)
+            except SystemExit as exc:
+                if isinstance(exc.code, str):
+                    print(exc.code, file=sys.stderr, flush=True)
+                    os._exit(1)
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(exc.code if isinstance(exc.code, int) else 1)
+            except BaseException as exc:
+                print(str(exc), file=sys.stderr, flush=True)
+                os._exit(1)
+        _, status = os.waitpid(pid, 0)
+        if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+            sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+        if dst is not None:
+            in_fd = os.open(stage_file, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                in_info = os.fstat(in_fd)
+                if not stat.S_ISREG(in_info.st_mode) or in_info.st_nlink != 1 or in_info.st_uid != pw.pw_uid:
+                    sys.exit("SQLite 备份暂存文件属性异常。")
+                with os.fdopen(in_fd, "rb") as src_f:
+                    in_fd = -1
+                    with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as out_f:
+                        tmp_dst = pathlib.Path(out_f.name)
+                        try:
+                            shutil.copyfileobj(src_f, out_f)
+                            out_f.flush()
+                            os.fchmod(out_f.fileno(), 0o600)
+                            os.fsync(out_f.fileno())
+                            os.replace(tmp_dst, dst)
+                        except BaseException:
+                            tmp_dst.unlink(missing_ok=True)
+                            raise
             finally:
-                os.close(dst_fd)
+                if in_fd >= 0:
+                    os.close(in_fd)
+    else:
+        run_db_operations(dst)
     after_info = os.lstat(src.name, dir_fd=src_fd)
     if (after_info.st_dev, after_info.st_ino) != (main_info.st_dev, main_info.st_ino) or after_info.st_nlink != 1:
         sys.exit("数据库路径在检查期间发生变化或为符号链接，本次操作已停止。")
 finally:
+    if stage_dir is not None:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    if dst_fd is not None:
+        os.close(dst_fd)
     os.close(src_fd)
 PY
 }
@@ -2303,6 +2498,24 @@ def schema(path, *, immutable=True):
             sys.exit("数据库完整性校验未通过。")
         return db.execute("SELECT version_id FROM goose_db_version WHERE is_applied=1 ORDER BY version_id").fetchall()
 
+def probe_live(path, *, immutable=True):
+    # 探测失败新版留下的运行库；若完整性校验失败或迁移表受损，应允许恢复已校验完好的快照。
+    uri = path.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=rw")
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            if db.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                return False, None
+            return True, db.execute("SELECT version_id FROM goose_db_version WHERE is_applied=1 ORDER BY version_id").fetchall()
+    except sqlite3.Error:
+        return False, None
+
+def copy_fsync(src_path, dst_path):
+    with src_path.open("rb") as src_f, dst_path.open("wb") as dst_f:
+        shutil.copyfileobj(src_f, dst_f)
+        dst_f.flush()
+        os.fchmod(dst_f.fileno(), 0o600)
+        os.fsync(dst_f.fileno())
+
 def restore():
     if live.parent.resolve(strict=True) != live.parent or backup.resolve(strict=True) != backup:
         sys.exit("数据库或备份父目录异常。")
@@ -2323,10 +2536,10 @@ def restore():
             for path in [live, *sidecars]:
                 if path.name != live.name + "-shm":
                     shutil.copyfile(path, Path(scratch) / path.name)
-            current = schema(Path(scratch) / live.name, immutable=False)
+            live_ok, current = probe_live(Path(scratch) / live.name, immutable=False)
     else:
-        current = schema(live)
-    if current == old:
+        live_ok, current = probe_live(live)
+    if live_ok and current == old:
         print("迁移版本一致，保留当前数据库")
         return
 
@@ -2337,23 +2550,32 @@ def restore():
                 shutil.copyfileobj(source, stage)
             stage.flush()
             os.fchown(stage.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(stage.fileno(), stat.S_IMODE(info.st_mode))
             os.fsync(stage.fileno())
             if schema(staged) != old:
                 sys.exit("恢复文件的迁移版本校验失败。")
+            # 先完整复制失败现场落盘至 failed-database，再原子替换主库并清理伴生文件，避免跨分区逆向搬移破坏属主。
             failed.mkdir(mode=0o700)
-            moved = []
             try:
-                for path in [*sidecars, live]:
-                    shutil.move(path, failed / path.name)
-                    moved.append(path)
-                os.replace(staged, live)
-            except OSError:
-                for path in reversed(moved):
-                    shutil.move(failed / path.name, path)
+                for path in [live, *sidecars]:
+                    copy_fsync(path, failed / path.name)
+            except BaseException:
+                shutil.rmtree(failed, ignore_errors=True)
                 raise
+            os.replace(staged, live)
+            for side in sidecars:
+                side.unlink(missing_ok=True)
+            dir_fd = os.open(live.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         finally:
             staged.unlink(missing_ok=True)
-    print("迁移版本已变更，数据库已恢复到升级前快照，失败现场在 " + str(failed))
+    if not live_ok:
+        print("运行库校验失败，数据库已恢复到升级前快照，失败现场在 " + str(failed))
+    else:
+        print("迁移版本已变更，数据库已恢复到升级前快照，失败现场在 " + str(failed))
 
 try:
     restore()
@@ -2392,34 +2614,146 @@ upgrade() {
     if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
     say "当前已是 $tag"; return
   fi
-  local pause_races=request
+  local pause_lease pause_races=request
+  pause_lease=$(python3 -I -c 'import time; print(int(time.time()) + 300)')
   check_database
   pause_races=verify
-  local dest
-  install -d -m 0700 /var/backups/colab-nexus-v2
-  dest=$(mktemp -d "/var/backups/colab-nexus-v2/upgrade-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
-  cp -- "$app/colab-nexus" "$dest/colab-nexus"; cp -a -- "$conf" "$dest/config"
-  check_database "$dest/nexus_v2.db"
-  install -m 0755 "$tmp/binary" "$app/colab-nexus.new"; check_database
+  local dest='' unit_refreshed=0
+  if ! install -d -m 0700 /var/backups/colab-nexus-v2 ||
+     ! dest=$(mktemp -d "/var/backups/colab-nexus-v2/upgrade-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX") ||
+     ! cp -- "$app/colab-nexus" "$dest/colab-nexus" ||
+     ! cp -a -- "$conf" "$dest/config" ||
+     ! check_database "$dest/nexus_v2.db" ||
+     ! install -m 0755 "$tmp/binary" "$app/colab-nexus.new" ||
+     ! check_database; then
+    rm -f -- "$app/colab-nexus.new" || true
+    pause_races=release check_database || true
+    exit 1
+  fi
+  # 若现有主服务单元匹配官方历史模板且未被手工改写，则随升级原子刷新安全加固与文件句柄上限。
+  if [[ -n ${unit:-} && -f $unit && ! -L $unit ]]; then
+    local legacy_unit="$tmp/unit.legacy" target_unit="$tmp/unit.target"
+    cat > "$legacy_unit" <<UNIT
+[Unit]
+Description=星穹算力台
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=$user
+Group=$user
+WorkingDirectory=$app
+Environment=HOME=$data
+Environment=COLAB_NEXUS_HOST=127.0.0.1
+Environment=COLAB_NEXUS_PORT=$port
+Environment=COLAB_NEXUS_MODE=$mode
+Environment=COLAB_NEXUS_DATA_DIR=$data
+Environment=COLAB_NEXUS_CLI_BIN=$app/cli/bin/colab
+Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true
+Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
+ExecStart=$app/colab-nexus serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+    cat > "$target_unit" <<UNIT
+[Unit]
+Description=星穹算力台
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=$user
+Group=$user
+WorkingDirectory=$app
+Environment=HOME=$data
+Environment=COLAB_NEXUS_HOST=127.0.0.1
+Environment=COLAB_NEXUS_PORT=$port
+Environment=COLAB_NEXUS_MODE=$mode
+Environment=COLAB_NEXUS_DATA_DIR=$data
+Environment=COLAB_NEXUS_CLI_BIN=$app/cli/bin/colab
+Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true
+Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
+ExecStart=$app/colab-nexus serve
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+LimitNOFILE=65536
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+    if ! cmp -s -- "$unit" "$target_unit" && cmp -s -- "$unit" "$legacy_unit"; then
+      if ! cp -p -- "$unit" "$dest/colab-nexus-v2.service" ||
+         ! install -m 0644 "$target_unit" "$unit.new" ||
+         ! mv -fT -- "$unit.new" "$unit" ||
+         ! systemctl daemon-reload; then
+        rm -f -- "$unit.new" "$app/colab-nexus.new" || true
+        if [[ -f $dest/colab-nexus-v2.service ]]; then
+          install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" || true
+          systemctl daemon-reload || true
+        fi
+        pause_races=release check_database || true
+        die '无法刷新主服务单元配置，保留原程序。'
+      fi
+      unit_refreshed=1
+    fi
+  fi
   # 验证期间阻止候选程序续跑和新派发，即使旧租约在慢探针期间到期。
-  local validation_fd
-  exec {validation_fd}<"$app/colab-nexus.new"
-  flock -xn "$validation_fd" || die '无法锁定升级验证窗口，保留原程序。'
-  mv -fT "$app/colab-nexus.new" "$app/colab-nexus"
+  local validation_fd=''
+  if ! exec {validation_fd}<"$app/colab-nexus.new" || ! flock -xn "$validation_fd"; then
+    if [[ -n $validation_fd ]]; then exec {validation_fd}<&-; fi
+    rm -f -- "$app/colab-nexus.new" || true
+    if ((unit_refreshed)) && [[ -f $dest/colab-nexus-v2.service ]]; then
+      install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" || true
+      systemctl daemon-reload || true
+    fi
+    pause_races=release check_database || true
+    die '无法锁定升级验证窗口，保留原程序。'
+  fi
+  if ! mv -fT "$app/colab-nexus.new" "$app/colab-nexus"; then
+    exec {validation_fd}<&-
+    rm -f -- "$app/colab-nexus.new" || true
+    if ((unit_refreshed)) && [[ -f $dest/colab-nexus-v2.service ]]; then
+      install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" && mv -fT -- "$unit.recovery" "$unit" || true
+      systemctl daemon-reload || true
+    fi
+    pause_races=release check_database || true
+    die '无法替换程序文件，保留原程序。'
+  fi
   if ! systemctl restart "$service" || ! wait_health "$tag" || { [[ -f $conf/ip-https ]] && ! { if declare -F ip_upgrade_ready >/dev/null; then ip_upgrade_ready; else ip_ready; fi; }; }; then
     local database_result
     systemctl stop "$service" || die "升级失败，无法停止新版服务，未恢复数据库，未启动旧程序。备份 $dest"
     database_result=$(rollback_database "$dest") || die "升级失败，数据库恢复未完成，服务保持停止，未启动旧程序。请核对备份 $dest"
+    if ((unit_refreshed)) && [[ -f $dest/colab-nexus-v2.service ]]; then
+      install -m 0644 "$dest/colab-nexus-v2.service" "$unit.recovery" &&
+        mv -fT -- "$unit.recovery" "$unit" &&
+        systemctl daemon-reload ||
+        die "升级失败，$database_result。主服务单元还原失败，服务保持停止。备份 $dest"
+    fi
     install -m 0755 "$dest/colab-nexus" "$app/colab-nexus.recovery" &&
       mv -fT "$app/colab-nexus.recovery" "$app/colab-nexus" ||
       die "升级失败，$database_result。旧程序还原失败，服务保持停止。备份 $dest"
-    if systemctl start "$service" && wait_health "$(saved tag)"; then die "升级失败，旧程序已恢复并通过健康检查。$database_result。备份 $dest"; fi
+    if systemctl start "$service" && wait_health "$(saved tag)"; then
+      exec {validation_fd}<&-
+      pause_races=release check_database || say '旧程序已恢复，抢卡将在原租约到期后自动恢复。'
+      die "升级失败，旧程序已恢复并通过健康检查。$database_result。备份 $dest"
+    fi
+    exec {validation_fd}<&-
     die "升级失败，旧程序已还原但健康检查仍异常。$database_result。备份 $dest"
   fi
   install -m 0755 "$tmp/install.sh" "$app/install.sh.new"; mv -fT "$app/install.sh.new" "$app/install.sh"
   save tag "$tag"
-  pause_races=approved check_database || say '已通过升级验证，抢卡将按原租约恢复。'
   exec {validation_fd}<&-
+  pause_races=approved check_database || say '已通过升级验证，抢卡将按原租约恢复。'
   say "已升级到 $tag，原程序及通过完整性检查的数据库备份在 $dest"
   if [[ -f $conf/nginx-site ]]; then nginx_migrate_renew_hook "$(saved domain)"; fi
 }
@@ -2488,7 +2822,7 @@ disable_panel_updates() {
   done
   systemctl disable --now colab-fleet-update.path
   # 自身执行升级时不能等待自身退出。卸载须等一次性服务和 ExecStopPost 一并收尾。
-  if [[ $action != process-panel-update && -f $update_unit.service ]]; then
+  if [[ $action != process-panel-update && ${COLAB_FLEET_IN_PANEL_UPDATE:-0} != 1 && -f $update_unit.service ]]; then
     systemctl stop colab-fleet-update.service
   fi
   rm -f -- "$update_run/enabled" "$update_run/inbox/request"
@@ -2518,6 +2852,15 @@ PY
 }
 
 sync_panel_updates() {
+  # 升级落盘新版脚本后委托已安装脚本执行单元同步，避免旧版进程内存模板滞后一个版本生效。
+  if [[ ${COLAB_FLEET_SYNC_DELEGATED:-0} != 1 && $action != sync-panel-updates && -x ${app:-}/install.sh ]] &&
+     grep -Fq -- '--sync-panel-updates' "$app/install.sh"; then
+    local in_panel_update=0
+    if [[ $action == process-panel-update ]]; then in_panel_update=1; fi
+    COLAB_FLEET_SYNC_DELEGATED=1 COLAB_FLEET_HOLDING_LOCK=1 COLAB_FLEET_IN_PANEL_UPDATE=$in_panel_update \
+      bash "$app/install.sh" --sync-panel-updates 9>&-
+    return
+  fi
   if [[ $(saved repo) == "$official_repo" ]] && grep -Fq -- '--process-panel-update' "$app/install.sh"; then
     enable_panel_updates
   else
@@ -2714,8 +3057,9 @@ purge_check_tasks() {
   [[ -e $data/nexus_v2.db || -L $data/nexus_v2.db ]] || return 0
   python3 -I - "$data/nexus_v2.db" <<'PY'
 from contextlib import closing
-import os, sqlite3, stat, sys
+import os, shutil, sqlite3, stat, sys, tempfile
 from pathlib import Path
+
 src = Path(sys.argv[1])
 parent = src.parent
 if parent.is_symlink() or not parent.is_dir() or parent.resolve() != parent.absolute():
@@ -2724,29 +3068,78 @@ try:
     dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 except OSError:
     sys.exit("数据目录路径异常或为符号链接，未清除数据。")
+
+def copy_checked_file(name, dest_path):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            sys.exit("数据库文件或伴生文件异常，未清除数据。")
+        with os.fdopen(fd, "rb") as src_file:
+            fd = -1
+            with open(dest_path, "wb") as dst_file:
+                shutil.copyfileobj(src_file, dst_file)
+        return info
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
 try:
     main_info = os.lstat(src.name, dir_fd=dir_fd)
     if stat.S_ISLNK(main_info.st_mode) or not stat.S_ISREG(main_info.st_mode) or main_info.st_nlink != 1:
         sys.exit("数据库文件异常或为符号链接，未清除数据。")
+    side_names = []
     for suffix in ("-wal", "-shm", "-journal"):
+        side_name = src.name + suffix
         try:
-            side_info = os.lstat(src.name + suffix, dir_fd=dir_fd)
+            side_info = os.lstat(side_name, dir_fd=dir_fd)
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(side_info.st_mode) or not stat.S_ISREG(side_info.st_mode) or side_info.st_nlink != 1:
             sys.exit("数据库伴生文件异常或为符号链接，未清除数据。")
-    with closing(sqlite3.connect(src.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
-        for table, states in [
-            ("racer_tasks", ("pending", "queued", "starting", "running")),
-            ("training_jobs", ("pending", "queued", "starting", "running", "preparing", "training", "saving")),
-            ("recipe_deployments", ("pending", "queued", "deploying", "starting", "loading", "downloading", "reloading", "stopping")),
-        ]:
-            slots = ",".join("?" for _ in states)
-            if db.execute(f"SELECT 1 FROM {table} WHERE status IN ({slots}) LIMIT 1", states).fetchone():
-                sys.exit("存在进行中的抢卡、训练或模型部署任务，未清除数据。")
-        if db.execute("""SELECT 1 FROM pool_nodes WHERE mode='live' AND source_type='colab'
-            AND (status IN ('running','warm','orphan') OR (status='stopped' AND COALESCE(verified_stopped,0)=0)) LIMIT 1""").fetchone():
-            sys.exit("仍有在线或待核对的云卡，清除账号后可能无法管理计费。请先在显卡池核对。若已卸载，请选 1 恢复面板。")
+        if suffix != "-shm":
+            side_names.append(side_name)
+    # 在私有临时副本上读取核查，避免停服后 root 以 umask 077 直开 WAL 库在数据目录留下 root:root 0600 的 -shm。
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch_dir = Path(scratch)
+        copied_main = scratch_dir / src.name
+        copied_info = copy_checked_file(src.name, copied_main)
+        if (copied_info.st_dev, copied_info.st_ino) != (main_info.st_dev, main_info.st_ino):
+            sys.exit("数据库文件在核查期间发生变化，未清除数据。")
+        for side_name in side_names:
+            try:
+                copy_checked_file(side_name, scratch_dir / side_name)
+            except FileNotFoundError:
+                continue
+        after_info = os.lstat(src.name, dir_fd=dir_fd)
+        if (after_info.st_dev, after_info.st_ino) != (main_info.st_dev, main_info.st_ino) or after_info.st_nlink != 1:
+            sys.exit("数据库文件在核查期间发生变化，未清除数据。")
+        try:
+            with closing(sqlite3.connect(copied_main.resolve().as_uri() + "?mode=rw", uri=True, timeout=5)) as db:
+                for table, states in [
+                    ("racer_tasks", ("pending", "queued", "starting", "running")),
+                    ("training_jobs", ("pending", "queued", "starting", "running", "preparing", "training", "saving")),
+                    ("recipe_deployments", ("pending", "queued", "deploying", "starting", "loading", "downloading", "reloading", "reconfiguring", "stopping")),
+                ]:
+                    slots = ",".join("?" for _ in states)
+                    if db.execute(f"SELECT 1 FROM {table} WHERE status IN ({slots}) LIMIT 1", states).fetchone():
+                        sys.exit("存在进行中的抢卡、训练或模型部署任务，未清除数据。")
+                racer_fields = {row[1] for row in db.execute("PRAGMA table_info(racer_tasks)")}
+                if {"owner_heartbeat_at", "finished_at"} <= racer_fields:
+                    if db.execute(
+                        "SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'' LIMIT 1"
+                    ).fetchone():
+                        sys.exit("存在正在退卡收尾的抢卡任务，未清除数据。")
+                if {"review_json", "finished_at"} <= racer_fields:
+                    if db.execute(
+                        """SELECT 1 FROM racer_tasks WHERE status='cancelled' AND finished_at IS NULL AND review_json LIKE '%"Owned":{%' LIMIT 1"""
+                    ).fetchone():
+                        sys.exit("存在待补登记胜卡的抢卡任务，清除账号后可能无法管理计费云卡，未清除数据。")
+                if db.execute("""SELECT 1 FROM pool_nodes WHERE mode='live' AND source_type='colab'
+                    AND (status IN ('running','warm','orphan') OR (status='stopped' AND COALESCE(verified_stopped,0)=0)) LIMIT 1""").fetchone():
+                    sys.exit("仍有在线或待核对的云卡，清除账号后可能无法管理计费。请先在显卡池核对。若已卸载，请选 1 恢复面板。")
+        except sqlite3.Error:
+            sys.exit("无法安全核对数据库状态，未清除数据。")
 finally:
     os.close(dir_fd)
 PY
@@ -2881,6 +3274,7 @@ case "$action" in
   ip-certificate) activate_ip_certificate; ip_hint;;
   renew-ip-certificate) renew_ip_certificate;;
   enable-panel-updates) enable_panel_updates; say '面板更新服务已启用。';;
+  sync-panel-updates) require_managed; sync_panel_updates;;
   process-panel-update) process_panel_update;;
   finish-panel-update)
     if [[ ${SERVICE_RESULT:-success} != success && -d $update_state && ( -e $update_run/inbox/request || -L $update_run/inbox/request ) ]]; then

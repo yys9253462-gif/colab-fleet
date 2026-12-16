@@ -6,6 +6,7 @@ import { useMutation, useQueryClient } from "@tanstack/vue-query";
 import { ShieldAlert, Sparkles } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
+import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 
@@ -28,6 +29,7 @@ const VpsReverseProxyBuilder = defineAsyncComponent(
 
 defineProps<{ currentMode: "live" | "simulation"; totalCuBalance: number }>();
 const modeModalOpen = defineModel<boolean>("modeModalOpen", { required: true });
+const auth = useAuthStore();
 const ui = useUiStore();
 const queryClient = useQueryClient();
 type SystemSettingsOut = components["schemas"]["SystemSettingsOut"];
@@ -40,6 +42,7 @@ const switchModeMutation = useMutation({
     }),
   onSuccess: (res) => {
     modeModalOpen.value = false;
+    auth.syncRuntimeMode(res.mode);
     clearSessionDrafts();
     ui.notify(
       "success",

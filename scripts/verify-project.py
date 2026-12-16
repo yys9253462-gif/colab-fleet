@@ -184,7 +184,8 @@ def run_go_test_with_summary(title, packages, *, race=False, env=None):
     started = time.monotonic()
     cmd = ["go", "test", "-json", "-count=1", "-tags", TAGS]
     if race:
-        cmd.append("-race")
+        # 实测 WSL 下开启 -race 时单包耗时可达 15 分钟以上，显式放宽超时避免击穿默认 10m 限制。
+        cmd.extend(["-race", "-timeout", "25m"])
     cmd.extend(packages)
 
     proc = subprocess.Popen(

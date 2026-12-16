@@ -67,6 +67,7 @@ const HUB_HOT_KEYWORDS = [
 ] as const;
 
 const MAX_COLAB_DISK_HINT_GB = 195;
+const MAX_RECIPE_DISK_GB = 2000;
 
 const SAMPLE_WORKFLOW = JSON.stringify(
   {
@@ -324,8 +325,8 @@ function validateBasicFields(): string {
     return "预计显存必须大于 0 且不超过 512 GB";
   }
   const disk = Number(form.estimated_disk_gb);
-  if (!Number.isFinite(disk) || disk <= 0 || disk > 4096) {
-    return "预计磁盘空间必须大于 0 GB";
+  if (!Number.isFinite(disk) || disk <= 0 || disk > MAX_RECIPE_DISK_GB) {
+    return `预计磁盘空间必须大于 0 且不超过 ${MAX_RECIPE_DISK_GB} GB`;
   }
   const paramsB = Number(form.params_b);
   if (!Number.isFinite(paramsB) || paramsB < 0) {
@@ -638,7 +639,7 @@ async function importFromHub(item: HubSearchItem): Promise<void> {
           </label>
           <label class="space-y-1">
             <span class="text-nexus-muted">预计磁盘（GB）</span>
-            <input v-model.number="form.estimated_disk_gb" type="number" step="1" min="1" class="nexus-input font-mono" />
+            <input v-model.number="form.estimated_disk_gb" type="number" step="1" min="1" :max="MAX_RECIPE_DISK_GB" class="nexus-input font-mono" />
           </label>
         </div>
 

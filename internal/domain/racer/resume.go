@@ -15,19 +15,20 @@ import (
 // 原任务仍保留账号席位。正数为等待安装器接棒的租约截止时间，负数表示进程退出后可立即接管。
 const resumableSQL = "max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL AND status IN " + ActiveTaskStatusesSQL
 
+// PendingWinnerSQL 匹配仍持有待登记胜卡（review_json 含紧凑 Owned 节点）且尚未写入终态的不限轮数任务。
 // Owned 仅由 reviewCheckpoint 以紧凑 JSON 写入。恢复有确定胜卡的手停任务时必须保留 cancelled，绝不恢复新申请。
-const pendingWinnerSQL = `review_json LIKE '%"Owned":{%' AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL`
-const recoverySQL = "(" + resumableSQL + " OR (status='cancelled' AND " + pendingWinnerSQL + "))"
+const PendingWinnerSQL = `review_json LIKE '%"Owned":{%' AND max_attempts=0 AND zero_cu_t4=0 AND finished_at IS NULL`
+const recoverySQL = "(" + resumableSQL + " OR (status='cancelled' AND " + PendingWinnerSQL + "))"
 
 // suspendIfNeeded 在取消执行但未写入用户取消时保留原任务。只有原执行者可以交出所有权。
 // 读写失败也不得降为 cancelled；保留原记录，让启动恢复或失联接管再次核对。
 func (s *Service) suspendIfNeeded(taskID string, logs []RacerLogEntry) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	var status, owner string
+	var status, owner, taskMode string
 	var until int64
 	err := db.RunWithRetry(ctx, 3, func() error {
-		return s.store.Reader().QueryRowContext(ctx, "SELECT status,owner_id,suspend_requested FROM racer_tasks WHERE id=?", taskID).Scan(&status, &owner, &until)
+		return s.store.Reader().QueryRowContext(ctx, "SELECT status,owner_id,suspend_requested,mode FROM racer_tasks WHERE id=?", taskID).Scan(&status, &owner, &until, &taskMode)
 	})
 	if err != nil {
 		return s.settleStoppedAfterReadError(taskID, logs)
@@ -45,7 +46,7 @@ func (s *Service) suspendIfNeeded(taskID string, logs []RacerLogEntry) bool {
 	if until > 0 {
 		reason = "任务已挂起，升级完成后将核对云端申请并继续。"
 	}
-	s.publishTaskEvent(ctx, RacerLogEntry{TaskID: taskID, Type: "task_suspended", Message: reason}, false)
+	s.publishTaskEvent(ctx, RacerLogEntry{Mode: taskMode, TaskID: taskID, Type: "task_suspended", Message: reason}, false)
 	s.mu.RLock()
 	if run := s.activeLogs[taskID]; run != nil {
 		logs = append([]RacerLogEntry(nil), run.entries...)
@@ -87,7 +88,7 @@ func (s *Service) settleStoppedAfterReadError(taskID string, logs []RacerLogEntr
 	var changed int64
 	err := db.RunWithRetry(ctx, 5, func() error {
 		result, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET finished_at=?,logs_json=?,logs_tail_json=?
-            WHERE id=? AND owner_id=? AND status='cancelled' AND finished_at IS NULL AND NOT (`+pendingWinnerSQL+`)`, core.UTCNowISO(), string(raw), string(tail), taskID, s.eventSource)
+            WHERE id=? AND owner_id=? AND status='cancelled' AND finished_at IS NULL AND NOT (`+PendingWinnerSQL+`)`, core.UTCNowISO(), string(raw), string(tail), taskID, s.eventSource)
 		if err != nil {
 			return err
 		}
@@ -124,8 +125,21 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 		return false, err
 	}
 	if string(mode) != orig.Mode {
-		// 旧模式绝不接管或发起云端操作。失联且已过补登记期限才允许本地结清。
+		// 旧模式绝不接管或发起云端操作。
+		// 对已确认失联的无胜卡可续跑任务转为 queued 并交还执行权，避免残留 running 阻断新模式下的面板升级。
 		if !orig.PendingWinner {
+			if isActiveTaskStatus(orig.Status) && (orig.Status != "queued" || owner != "" || beat != "" || lease == 0) {
+				if err := db.RunWithRetry(ctx, 5, func() error {
+					_, execErr := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks
+						SET status='queued', owner_id='', owner_heartbeat_at=NULL,
+						    suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END
+						WHERE id=? AND mode=? AND owner_id=? AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=? AND `+resumableSQL+` AND NOT (`+PendingWinnerSQL+`)`,
+						id, orig.Mode, owner, beat, lease)
+					return execErr
+				}); err != nil {
+					return false, err
+				}
+			}
 			return false, nil
 		}
 		old := &inactiveWinner{mode: orig.Mode, owner: owner, beat: beat, lease: lease}
@@ -171,7 +185,7 @@ func (s *Service) resumeTask(ctx context.Context, id, owner, beat string, lease 
 	if s.IsShuttingDown() {
 		s.mu.Unlock()
 		cancel()
-		s.suspendIfNeeded(id, orig.Logs)
+		s.rollbackShutdownResume(id, orig.Logs)
 		return false, nil
 	}
 	s.tasksWG.Add(2)
@@ -188,7 +202,7 @@ func (s *Service) RecoverInterruptedTasks(ctx context.Context) (int64, error) {
 	}
 	var n int64
 	err := db.RunWithRetry(ctx, 5, func() error {
-		r, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=? WHERE `+UnsettledTaskSQL+` AND NOT (`+recoverySQL+`)`, core.UTCNowISO())
+		r, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks SET status=CASE WHEN status='succeeded' THEN 'succeeded' ELSE 'cancelled' END,finished_at=? WHERE `+UnsettledTaskSQL+` AND NOT (`+recoverySQL+`)`, core.UTCNowISO())
 		if err != nil {
 			return err
 		}
@@ -255,7 +269,9 @@ func (s *Service) settleOrphanedStops(ctx context.Context) error {
 	if s.eventSource == "" {
 		return nil
 	}
-	const scope = "owner_id=? AND status='cancelled' AND finished_at IS NULL AND NOT (" + pendingWinnerSQL + ")"
+	// 也覆盖首胜后延迟补查期间保持 finished_at 为空的 succeeded 行：执行协程已退出而终态落盘失败时，
+	// 单机模式没有失联回收，这类行会一直占用并发名额并拦住面板与安装器升级。
+	const scope = "owner_id=? AND status IN ('cancelled','succeeded') AND finished_at IS NULL AND NOT (" + PendingWinnerSQL + ")"
 	rows, err := s.store.Reader().QueryContext(ctx, "SELECT id FROM racer_tasks WHERE "+scope, s.eventSource)
 	if err != nil {
 		return err
@@ -288,4 +304,24 @@ func (s *Service) settleOrphanedStops(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// rollbackShutdownResume 在接管任务后瞬间遭遇进程停机时安全交还执行权：
+// 对可续跑任务写入 queued 挂起；对手停待登记胜卡任务同步释放 owner_id、清空心跳并置 suspend_requested=-1，
+// 使集群其他副本无需等待 5 分钟心跳超时即可接管补登记。
+func (s *Service) rollbackShutdownResume(taskID string, logs []RacerLogEntry) {
+	if s.suspendIfNeeded(taskID, logs) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := db.RunWithRetry(ctx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE racer_tasks
+			SET owner_id='', owner_heartbeat_at=NULL,
+			    suspend_requested=CASE WHEN suspend_requested>0 THEN suspend_requested ELSE -1 END
+			WHERE id=? AND owner_id=? AND status='cancelled' AND `+PendingWinnerSQL, taskID, s.eventSource)
+		return err
+	}); err != nil {
+		log.Printf("[星穹二代] 停机回滚释放手停待登记胜卡 %s 所有权失败，将由集群超时接管", taskID)
+	}
 }

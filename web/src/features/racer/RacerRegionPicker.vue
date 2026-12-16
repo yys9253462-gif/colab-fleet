@@ -12,13 +12,15 @@ const props = withDefaults(
   defineProps<{
     regions: RegionItem[];
     inputError: string;
+    loading?: boolean;
+    loadError?: boolean;
     multiRegionEnabled: boolean;
     regionCodes: string[];
     includeDirectRegion: boolean;
     regionProbeConcurrency?: number;
     autoKeepAlive: boolean;
   }>(),
-  { regionProbeConcurrency: 3 }
+  { regionProbeConcurrency: 3, loading: false, loadError: false }
 );
 
 const emit = defineEmits<{
@@ -29,6 +31,7 @@ const emit = defineEmits<{
   (e: "update:regionProbeConcurrency", val: number): void;
   (e: "update:autoKeepAlive", val: boolean): void;
   (e: "manage-proxies"): void;
+  (e: "retry-proxies"): void;
 }>();
 
 const CONCURRENCY_OPTIONS = [1, 2, 3, 4, 5, 6] as const;
@@ -66,7 +69,12 @@ function latencyDotClass(r: RegionItem): string {
       </p>
       <div v-if="props.regions.length === 0" class="picker-empty">
         <span class="picker-art" aria-hidden="true"><Globe /></span>
-        <p>尚无可选代理地区。{{ props.includeDirectRegion ? "当前将使用本机直连。" : "" }}可到「代理节点池」导入订阅。</p>
+        <template v-if="props.loadError">
+          <p>代理地区列表加载失败，暂无法校验或选择代理地区。</p>
+          <button type="button" class="picker-link" @click="emit('retry-proxies')">重新加载代理地区</button>
+        </template>
+        <p v-else-if="props.loading">正在加载可用代理地区列表…</p>
+        <p v-else>尚无可选代理地区。{{ props.includeDirectRegion ? "当前将使用本机直连。" : "" }}可到「代理节点池」导入订阅。</p>
       </div>
       <template v-else>
         <div class="region-options">

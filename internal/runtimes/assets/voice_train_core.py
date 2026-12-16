@@ -13,15 +13,41 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 MARK = "__NEXUS_TRAIN__"
-CACHE = Path(os.environ.get("NEXUS_MM_CACHE_DIR") or "/tmp/nexus_mm_models")
+
+
+def _default_mm_cache(env=None, uid=None):
+    """返回当前用户隔离的多模态模型缓存目录，与 mm_downloader.py 保持一致。"""
+    src = os.environ if env is None else env
+    h = (src.get("HOME") or "").strip()
+    h_norm = h.rstrip("/\\") if len(h) > 1 else h
+    if h_norm:
+        hp = Path(h_norm)
+        if (
+            hp.is_absolute()
+            and ".." not in hp.parts
+            and not h_norm.startswith("//")
+            and hp not in (Path("/"), Path("/tmp"))
+            and not any(os.path.islink(str(p)) for p in (hp, *hp.parents))
+            and os.path.isdir(h_norm)
+        ):
+            return hp / ".cache" / "colab-nexus" / "mm_models"
+    u = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else 0)
+    if uid is not None or os.name == "posix":
+        return Path(f"/tmp/colab-nexus-mm-models-{u}")
+    return Path(tempfile.gettempdir()) / f"colab-nexus-mm-models-{u}"
+
+
+CACHE = Path(os.environ.get("NEXUS_MM_CACHE_DIR") or str(_default_mm_cache()))
 def _default_lora_cache(env=None, uid=None):
     """返回当前用户私有音色目录（与控制面 node_access.go 保持完全一致）。"""
     src = os.environ if env is None else env
@@ -52,9 +78,9 @@ def resolve_lora_cache(env=None, create=False, uid=None):
         if d.is_symlink():
             raise RuntimeError(f"音色缓存目录存在非法符号链接: {d}")
         if create and not d.exists():
-            d.mkdir(mode=0o700)
+            d.mkdir(mode=0o700, exist_ok=True)
         if d.exists():
-            if not d.is_dir() or (my_uid is not None and d.lstat().st_uid != my_uid):
+            if d.is_symlink() or not d.is_dir() or (my_uid is not None and d.lstat().st_uid != my_uid):
                 raise RuntimeError(f"音色缓存目录属主或类型异常: {d}")
     if create and base.exists() and os.name == "posix":
         os.chmod(base, 0o700)
@@ -200,11 +226,62 @@ def ensure_repo(model):
 
 
 def find_model_dir(*names):
-    for n in names:
-        p = CACHE / n
-        if p.is_dir() and any(p.glob("*.safetensors")):
-            return p
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    roots = [CACHE]
+    if not (os.environ.get("NEXUS_MM_CACHE_DIR") or "").strip():
+        legacy = Path("/tmp/nexus_mm_models")
+        if legacy != CACHE and legacy.is_dir() and not legacy.is_symlink():
+            if my_uid is None or (legacy.lstat().st_uid == my_uid and (legacy.lstat().st_mode & 0o022) == 0):
+                roots.append(legacy)
+    for root in roots:
+        for n in names:
+            p = root / n
+            if not p.is_symlink() and p.is_dir() and any(p.glob("*.safetensors")):
+                if my_uid is None or p.lstat().st_uid == my_uid:
+                    return p
     return None
+
+
+def resolve_job_audio(job, raw_audio):
+    """严格校验清单音频相对路径：禁止绝对路径、路径穿越、软链逃逸，确保解析后严格落于任务目录内。"""
+    if not isinstance(raw_audio, str):
+        fail("训练清单包含非法音频路径类型")
+    rel = raw_audio.strip()
+    if not rel or "\x00" in rel or rel.startswith(("/", "\\")):
+        fail("训练清单包含越界或非法的音频路径")
+    rel_p = Path(rel)
+    if rel_p.is_absolute() or ".." in rel_p.parts:
+        fail("训练清单包含越界或非法的音频路径")
+    job_real = Path(job).resolve()
+    cur = Path(job)
+    for part in rel_p.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            fail("训练清单音频路径包含非法符号链接")
+    cand_real = cur.resolve()
+    try:
+        inside = os.path.commonpath([str(job_real), str(cand_real)]) == str(job_real)
+    except ValueError:
+        inside = False
+    if not inside or cand_real == job_real:
+        fail("训练清单包含越界或非法的音频路径")
+    return cand_real
+
+
+def parse_learning_rate(args, default, lo=1e-7, hi=1.0):
+    """严格校验学习率为合理区间内的有限正数，阻断 NaN/Inf/非正/布尔值写入配置与命令。"""
+    raw = args.get("learning_rate") if isinstance(args, dict) else None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return float(default)
+    if isinstance(raw, bool):
+        fail("学习率必须是合理区间内的有限正数")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        fail("学习率必须是合理区间内的有限正数")
+    if not math.isfinite(val) or val < lo or val > hi:
+        fail("学习率必须是合理区间内的有限正数")
+    return val
 
 
 def proc_alive(job):
@@ -212,7 +289,15 @@ def proc_alive(job):
         pid = int((job / "train.pid").read_text().strip())
         argv = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
         runner = str(job / "runner.sh")
-        owns = "nexus_train_job" in argv and (runner in argv or any(f'bash "{runner}" nexus_train_job' in arg for arg in argv))
+        quoted_runner = shlex.quote(runner)
+        owns = "nexus_train_job" in argv and (
+            runner in argv
+            or any(
+                f"bash {quoted_runner} nexus_train_job" in arg
+                or f'bash "{runner}" nexus_train_job' in arg
+                for arg in argv
+            )
+        )
         return pid if owns and group_member(pid, pid) is not None else 0
     except Exception:
         return 0
@@ -355,7 +440,10 @@ def write_runner(job, script_lines):
     (job / "runner.sh").write_text(body, encoding="utf-8")
     for f in ("train.log", "exit_code", "stop_requested"):
         (job / f).unlink(missing_ok=True)
-    runner = f'bash "{job}/runner.sh" nexus_train_job > "{job}/train.log" 2>&1; echo $? > "{job}/exit_code"'
+    runner_sh = shlex.quote(str(job / "runner.sh"))
+    train_log = shlex.quote(str(job / "train.log"))
+    exit_code = shlex.quote(str(job / "exit_code"))
+    runner = f"bash {runner_sh} nexus_train_job > {train_log} 2>&1; echo $? > {exit_code}"
     p = subprocess.Popen(["bash", "-c", runner, "nexus_train_job"], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     (job / "train.pid").write_text(str(p.pid))

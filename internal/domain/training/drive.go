@@ -5,13 +5,15 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 // DriveState 查询这张卡是否已挂载谷歌云盘。
 func (s *Service) DriveState(ctx context.Context, nodeID string) DriveStatus {
 	stdout, _, _, err := s.nodes.ExecNodeCommand(ctx, nodeID, `test -d /content/drive/MyDrive && echo MOUNTED || echo NO`, 45*time.Second)
 	if err != nil {
-		return DriveStatus{Message: "连接显卡失败：" + err.Error()}
+		return DriveStatus{Message: "连接显卡失败：" + core.RedactSecrets(err.Error())}
 	}
 	if strings.Contains(stdout, "MOUNTED") {
 		return DriveStatus{Mounted: true, Message: "谷歌云盘已挂载"}

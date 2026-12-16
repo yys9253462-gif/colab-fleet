@@ -5,10 +5,13 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
-// 按公布的工具契约检查客户端传入的每个字段。回调不得把参数拼错或类型异常解释为默认值。
-func validateWriteArguments(name string, args map[string]any) error {
+// validateToolArguments 按公布的工具契约检查客户端传入的每个字段（覆盖全部只读与写工具）。
+// 不得把参数拼错或类型异常静默解释为默认值；只读工具严格拒绝 null，写工具保留旧版可选字段传 null 等同省略的兼容契约。
+func validateToolArguments(name string, args map[string]any) error {
+	isWrite := IsWriteTool(name)
 	for _, tool := range ToolsSchema() {
 		if tool.Name != name {
 			continue
@@ -20,8 +23,8 @@ func validateWriteArguments(name string, args map[string]any) error {
 			if !ok {
 				return fmt.Errorf("%s 包含未声明的参数", name)
 			}
-			// 可选参数传 null 等同省略。先核对字段名，未知键即使为 null 也不接受。
-			if !slices.Contains(required, key) {
+			// 写工具的可选参数传 null 等同省略；只读工具保留对 days/limit/offset 及过滤参数传 null 拒绝的严格契约。
+			if isWrite && !slices.Contains(required, key) {
 				if value == nil {
 					delete(args, key)
 					continue
@@ -46,6 +49,11 @@ func validateWriteArguments(name string, args map[string]any) error {
 	}
 	// 未注册工具统一由分发器返回 JSON-RPC 参数错误。
 	return nil
+}
+
+// validateWriteArguments 保留原有校验入口以兼容内部调用与测试。
+func validateWriteArguments(name string, args map[string]any) error {
+	return validateToolArguments(name, args)
 }
 func matchesArgument(schema map[string]any, value any) bool {
 	switch schema["type"] {
@@ -76,8 +84,25 @@ func matchesArgument(schema map[string]any, value any) bool {
 		if !ok {
 			return false
 		}
+		if maxItems, ok := schema["maxItems"].(int); ok && maxItems >= 0 && len(values) > maxItems {
+			return false
+		}
+		itemMaxLen := 0
+		if itemsSchema, ok := schema["items"].(map[string]any); ok {
+			if ml, ok := itemsSchema["maxLength"].(int); ok && ml > 0 {
+				itemMaxLen = ml
+			}
+		}
 		for _, elem := range values {
-			if text, ok := elem.(string); !ok || strings.TrimSpace(text) == "" {
+			text, ok := elem.(string)
+			if !ok {
+				return false
+			}
+			trimmed := strings.TrimSpace(text)
+			if trimmed == "" {
+				return false
+			}
+			if itemMaxLen > 0 && (utf8.RuneCountInString(trimmed) > itemMaxLen || len(text) > itemMaxLen*4) {
 				return false
 			}
 		}

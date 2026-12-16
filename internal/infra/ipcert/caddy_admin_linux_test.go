@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,5 +79,44 @@ func TestContainerAdminLiveDockerCaddy(t *testing.T) {
 	}
 	if _, err := dial(context.Background(), "tcp4", "127.0.0.1:9999"); err == nil {
 		t.Fatal("容器拨号器不应允许连接非 Caddy 管理端口")
+	}
+}
+
+// TestOpenVerifiedNetNSDetectsPIDReuse 验证 P2-2：
+// 当目标路径对应的底层文件对象变化（模拟容器重启且 PID 被复用指向新命名空间）时，
+// openVerifiedNetNS 必须依据 os.SameFile 立即拒绝切入并返回明确错误。
+func TestOpenVerifiedNetNSDetectsPIDReuse(t *testing.T) {
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "ns_target")
+	pathB := filepath.Join(dir, "ns_reused")
+	if err := os.WriteFile(pathA, []byte("ns-a"), 0o600); err != nil {
+		t.Fatalf("创建初始命名空间模拟文件失败：%v", err)
+	}
+	if err := os.WriteFile(pathB, []byte("ns-b"), 0o600); err != nil {
+		t.Fatalf("创建复用命名空间模拟文件失败：%v", err)
+	}
+	expectedInfo, err := os.Stat(pathA)
+	if err != nil {
+		t.Fatalf("读取初始文件元信息失败：%v", err)
+	}
+
+	// 同一文件对象必须校验通过。
+	f, err := openVerifiedNetNS(pathA, expectedInfo)
+	if err != nil {
+		t.Fatalf("同一命名空间对象应校验通过：%v", err)
+	}
+	_ = f.Close()
+
+	// 替换为不同 inode 文件，模拟进程号复用指向其他命名空间。
+	if err := os.Rename(pathB, pathA); err != nil {
+		t.Fatalf("替换模拟命名空间路径失败：%v", err)
+	}
+	f2, err := openVerifiedNetNS(pathA, expectedInfo)
+	if err == nil {
+		_ = f2.Close()
+		t.Fatal("命名空间对象变化后必须拒绝切入，实际却放行")
+	}
+	if !strings.Contains(err.Error(), "已变化") {
+		t.Fatalf("期望返回命名空间身份变化报错，实际：%v", err)
 	}
 }

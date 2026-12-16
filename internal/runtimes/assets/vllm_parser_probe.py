@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
@@ -214,6 +215,7 @@ def _probe_main():
 
     def verify_loadable(name, mgrs, getter_name):
         checked = False
+        last_exc = None
         for mgr in mgrs:
             getter = getattr(mgr, getter_name, None)
             if not callable(getter):
@@ -223,9 +225,13 @@ def _probe_main():
                 if getter(name) is not None:
                     return True
             except Exception as exc:
-                print(f"[解析器探测] 跳过不可用解析器 {name}（{type(exc).__name__}: {str(exc)[:100]}）", file=sys.stderr)
-                return False
-        return True if not checked else False
+                last_exc = exc
+                continue
+        if not checked:
+            return True
+        if last_exc is not None:
+            print(f"[解析器探测] 跳过不可用解析器 {name}（{type(last_exc).__name__}: {str(last_exc)[:100]}）", file=sys.stderr)
+        return False
 
     def pick_ordered(cands, reg):
         if not cands or not reg:
@@ -308,15 +314,48 @@ def _probe_main():
     return " ".join(flags)
 
 
-with contextlib.redirect_stdout(sys.stderr):
-    _RESULT = _probe_main()
+_saved_fd1 = None
+try:
+    _out_fd = _OUT.fileno()
+    _err_fd = sys.stderr.fileno()
+    if _out_fd == 1 and _err_fd >= 0:
+        _OUT.flush()
+        sys.stderr.flush()
+        _saved_fd1 = os.dup(1)
+        os.dup2(_err_fd, 1)
+except Exception:
+    _saved_fd1 = None
+
+try:
+    with contextlib.redirect_stdout(sys.stderr):
+        _RESULT = _probe_main()
+finally:
+    if _saved_fd1 is not None:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        try:
+            os.dup2(_saved_fd1, 1)
+        finally:
+            os.close(_saved_fd1)
 
 _OUT_FILE = (os.environ.get("NEXUS_VLLM_PARSER_OUT") or "").strip()
 if _OUT_FILE:
     try:
         _p = Path(_OUT_FILE)
-        if not _p.is_symlink():
-            _p.write_bytes(((_RESULT + "\n") if _RESULT else "").encode("utf-8"))
+        if not _p.is_symlink() and not any(par.is_symlink() for par in _p.parents):
+            _flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+            _fd = os.open(str(_p), _flags, 0o600)
+            try:
+                _st = os.fstat(_fd)
+                _uid = os.getuid() if hasattr(os, "getuid") else None
+                if not stat.S_ISREG(_st.st_mode) or (_uid is not None and _st.st_uid != _uid):
+                    raise OSError("结果文件非当前用户普通文件")
+                os.write(_fd, ((_RESULT + "\n") if _RESULT else "").encode("utf-8"))
+            finally:
+                os.close(_fd)
     except Exception as _exc:
         print(f"[解析器探测] 写入结果文件失败（{type(_exc).__name__}）", file=sys.stderr)
 elif _RESULT:

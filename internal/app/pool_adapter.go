@@ -27,11 +27,8 @@ func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.Releas
 	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.ColabEndpoint) == "" {
 		return false, fmt.Errorf("%w: 缺少账号或远端端点标识", pool.ErrStopNotVerified)
 	}
-	profile, err := b.accountCLI(ctx, req.AccountID)
-	if errors.Is(err, context.Canceled) && ctx.Err() == nil && b.accounts != nil {
-		// 已取消共享核验时，补释使用本次释放自己的截止时间，仍需重新验证账号归属。
-		profile, _, _, _, err = b.resolveVerifiedAccountCLI(ctx, req.AccountID)
-	}
+	// 常规原生命令行释放绕过 60 秒身份核验缓存，在单次 .nexus-operation.lock 锁内先核对登记邮箱一致再查会话/停卡。
+	profile, err := b.accountCLIForVerifiedOp(ctx, req.AccountID)
 	if err != nil {
 		return false, err
 	}
@@ -39,7 +36,15 @@ func (b *colabRuntimeBridge) releaseRuntime(ctx context.Context, req pool.Releas
 		if fromPool && req.CLISessionName == "" && req.EnforceDoubleCheck {
 			return b.releaseAdoptedCLI(ctx, profile, req)
 		}
-		return releaseCLI(ctx, profile, req)
+		email, mailErr := b.registeredCLIEmail(ctx, req.AccountID)
+		if mailErr != nil {
+			return false, mailErr
+		}
+		verified, relErr := releaseCLIVerified(ctx, profile, email, req)
+		if errors.Is(relErr, colab.ErrCLIIdentityMismatch) {
+			b.EvictAccountCLICache(req.AccountID)
+		}
+		return verified, relErr
 	}
 	cli, tok, err := b.newColabClientForAccount(ctx, req.AccountID, nil)
 	if err != nil {
@@ -116,7 +121,8 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 	if strings.TrimSpace(req.AccountID) == "" || strings.TrimSpace(req.ColabEndpoint) == "" {
 		return pool.KeepAliveResult{ErrorMessage: "缺少账号或远端端点标识，无法核实云端会话状态"}, nil
 	}
-	profile, err := b.accountCLI(ctx, req.AccountID)
+	// 保活在可能判定 SessionGone 前绕过 60 秒缓存，取登记邮箱并在单次账号锁内先核验 whoAmI 一致再查会话与用量。
+	profile, err := b.accountCLIForVerifiedOp(ctx, req.AccountID)
 	if err != nil {
 		return pool.KeepAliveResult{}, err
 	}
@@ -124,9 +130,16 @@ func (b *colabRuntimeBridge) PingKeepAlive(ctx context.Context, req pool.KeepAli
 		return pool.KeepAliveResult{}, errors.New("无法从原生命令行账号核对零余额 T4 会话")
 	}
 	if profile != nil {
-		session, err := findCLIRuntime(ctx, profile, req.ColabEndpoint)
-		if err != nil {
-			return pool.KeepAliveResult{}, err
+		email, mailErr := b.registeredCLIEmail(ctx, req.AccountID)
+		if mailErr != nil {
+			return pool.KeepAliveResult{}, mailErr
+		}
+		session, findErr := profile.FindSessionVerified(ctx, req.ColabEndpoint, email)
+		if findErr != nil {
+			if errors.Is(findErr, colab.ErrCLIIdentityMismatch) {
+				b.EvictAccountCLICache(req.AccountID)
+			}
+			return pool.KeepAliveResult{}, findErr
 		}
 		if session == nil {
 			b.invalidateNodeTunnelAndRoute(req.NodeID)

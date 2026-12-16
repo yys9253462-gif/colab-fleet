@@ -33,6 +33,23 @@ type Service struct {
 	probeSeq       atomic.Uint64
 	probeCommitMu  sync.Mutex
 	probeCommitted map[string]uint64
+
+	// 服务级测活并发信号量，防止多次并发批量测活无界叠加拖垮资源。
+	probeSemOnce sync.Once
+	probeSem     chan struct{}
+}
+
+// serviceProbeSem 返回全服务共享的并发测活槽位，至少预留默认并发两倍空间以支持批测与定向测活并行。
+func (s *Service) serviceProbeSem() chan struct{} {
+	s.probeSemOnce.Do(func() {
+		single := maxPositive(s.cfg.concurrency, DefaultTestConcurrency)
+		limit := single * 2
+		if limit < DefaultTestConcurrency*2 {
+			limit = DefaultTestConcurrency * 2
+		}
+		s.probeSem = make(chan struct{}, limit)
+	})
+	return s.probeSem
 }
 
 // NewService 创建代理订阅与节点领域服务实例。

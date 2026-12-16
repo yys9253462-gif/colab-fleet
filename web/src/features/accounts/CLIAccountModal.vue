@@ -220,6 +220,15 @@ function restore(): void {
   void resumeActiveLink(draft.environment_id);
 }
 
+function isExpiredCLIError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if ([404, 410].includes(err.status)) return true;
+  return (
+    err.status === 409 &&
+    (err.message.includes("已过期") || err.message.includes("剩余有效期不足") || err.message.includes("请重新创建"))
+  );
+}
+
 async function resumeActiveLink(envId: string): Promise<void> {
   if (busy.value || restarting.value) return;
   const login = currentLoginMarker();
@@ -231,8 +240,7 @@ async function resumeActiveLink(envId: string): Promise<void> {
     await startWebLogin(envId, false, controller, login);
   } catch (err) {
     if (controller.signal.aborted || currentLoginMarker() !== login) return;
-    if (err instanceof ApiError && ([404, 410].includes(err.status)
-      || (err.status === 409 && err.message.includes("已过期")))) {
+    if (isExpiredCLIError(err)) {
       clearEnvironment(envId);
     }
     setMessage(err instanceof Error ? err.message : "暂时未能恢复官方授权链接，请点击重新生成。");
@@ -276,8 +284,7 @@ async function handleRegenerateLink(): Promise<void> {
     await startWebLogin(pending.environment_id, true, controller, login);
   } catch (err) {
     if (controller.signal.aborted || currentLoginMarker() !== login) return;
-    if (err instanceof ApiError && ([404, 410].includes(err.status)
-      || (err.status === 409 && err.message.includes("已过期")))) {
+    if (isExpiredCLIError(err)) {
       clearEnvironment(pending.environment_id);
     }
     setMessage(err instanceof Error ? err.message : "重新生成授权链接失败，请重试。");
@@ -340,8 +347,7 @@ async function handleManualComplete(): Promise<void> {
     reportCompletion(pending.environment_id, result.status, result.message);
   } catch (err) {
     if (controller.signal.aborted || currentLoginMarker() !== login) return;
-    if (err instanceof ApiError && ([404, 410].includes(err.status)
-      || (err.status === 409 && err.message.includes("已过期")))) {
+    if (isExpiredCLIError(err)) {
       clearEnvironment(pending.environment_id);
     }
     setMessage(err instanceof Error ? err.message : "核验失败，请重试。");
@@ -420,18 +426,21 @@ async function submit(): Promise<void> {
     }
   } catch (err) {
     if (controller.signal.aborted || currentLoginMarker() !== login) return;
-    if (pending) {
-      if (err instanceof ApiError && ([404, 410].includes(err.status)
-        || (err.status === 409 && err.message.includes("已过期")))) {
-        clearEnvironment(pending.environment_id);
+    // 读取最新 environment.value 而非提交前旧快照，确保首步创建环境后拉链失败也能正确清理失效草稿。
+    const activeEnv = environment.value;
+    if (activeEnv) {
+      if (isExpiredCLIError(err)) {
+        clearEnvironment(activeEnv.environment_id);
       } else {
-        // 核对后端会话是否已结束（例如谷歌拒绝该授权码），若已回到 pending 则清空失效链接提示一键重生成。
+        // 核对后端会话是否已过期或回到等待态，避免残留失效链接与草稿。
         const st = await apiFetch<Status>(
-          `/api/accounts/cli/environments/${encodeURIComponent(pending.environment_id)}/status`,
+          `/api/accounts/cli/environments/${encodeURIComponent(activeEnv.environment_id)}/status`,
           { signal: controller.signal }
         ).catch(() => null);
-        if (controller.signal.aborted || currentLoginMarker() !== login || environment.value?.environment_id !== pending.environment_id) return;
-        if (st && st.status === "pending") {
+        if (controller.signal.aborted || currentLoginMarker() !== login || environment.value?.environment_id !== activeEnv.environment_id) return;
+        if (st && st.status === "expired") {
+          clearEnvironment(activeEnv.environment_id);
+        } else if (st && st.status === "pending") {
           authUrl.value = "";
         }
       }

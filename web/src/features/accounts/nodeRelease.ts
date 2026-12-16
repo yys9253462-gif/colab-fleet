@@ -1,28 +1,17 @@
 import type { components } from "@/shared/api/schema.generated";
 import { formatNodeLabel } from "@/shared/utils/format";
-import { isDiscoveredCloud, savedNodeSnapshot } from "./remoteNode";
+import { isDiscoveredCloud, parseNodeCreatedAt, parseNodeTimestamp, savedNodeSnapshot } from "./remoteNode";
+
+export { parseNodeCreatedAt };
 
 type Node = components["schemas"]["PoolNodeOut"];
 
 const CLOCK_TOLERANCE_MS = 60_000;
 
-function parseNodeTimestamp(value: string | null | undefined): number | null {
-  if (typeof value !== "string" ||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
-  const at = Date.parse(value);
-  const localPart = value.slice(0, 19);
-  // Date.parse 会将 2 月 30 日顺延到 3 月；单独核对原始日历部分，兼容带偏移的时间。
-  const calendar = Date.parse(localPart + "Z");
-  return Number.isFinite(at) && Number.isFinite(calendar) &&
-    new Date(calendar).toISOString().slice(0, 19) === localPart ? at : null;
-}
-
 /** 官方确认的开卡时间优先；旧节点按原开卡回执或本站纳管时间展示。 */
 export function nodeStartInfo(node: Node, nowMs: number) {
-  // 旧 SQLite 建档时间没有时区标记，和后端 parseISOUTC 一样按 UTC 读取。
-  const rawCreated = node.created_at;
-  const recorded = parseNodeTimestamp(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(rawCreated)
-    ? rawCreated.replace(" ", "T") + "Z" : rawCreated);
+  // 旧版无时区建档时间按协调世界时补齐解析，与后端保持一致。
+  const recorded = parseNodeCreatedAt(node.created_at);
   const official = node.source_type === "colab" ? parseNodeTimestamp(node.runtime_started_at) : null;
   if (official !== null && official <= nowMs + CLOCK_TOLERANCE_MS &&
       (recorded === null || official <= recorded + CLOCK_TOLERANCE_MS)) {

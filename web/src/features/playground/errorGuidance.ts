@@ -22,10 +22,13 @@ export function classifyPlaygroundError(statusCode: number, message: string): Pl
     };
   }
 
+  const isCircuitOrBusy = /(熔断|circuit[ _-]+(?:breaker|(?:is )?open)|timeout|timed out|限流|rate.?limit|502|504|gateway|连接中断|网络|failed to fetch|忙碌|繁忙|过载|overload|排队|冷却|暂未响应|缺货)/.test(text);
+  const isExplicitNoModel = /(model.?not.?found|no.?available|没有在线|尚未就绪|未找到.*模型|已停服|未部署)/.test(text);
+
   if (
     statusCode === 404 ||
-    statusCode === 503 ||
-    /(model.?not.?found|no.?available|没有在线|尚未就绪|未找到.*模型|服务不可用|暂不可用|已停服|熔断)/.test(text)
+    (isExplicitNoModel && !isCircuitOrBusy) ||
+    (statusCode !== 503 && /(服务不可用|暂不可用)/.test(text) && !isCircuitOrBusy)
   ) {
     return {
       kind: "no_model",
@@ -39,12 +42,13 @@ export function classifyPlaygroundError(statusCode: number, message: string): Pl
     statusCode === 408 ||
     statusCode === 429 ||
     statusCode === 502 ||
+    statusCode === 503 ||
     statusCode === 504 ||
-    /(timeout|timed out|限流|rate.?limit|502|504|gateway|连接中断|网络|failed to fetch|忙碌)/.test(text)
+    isCircuitOrBusy
   ) {
     return {
       kind: "timeout_or_busy",
-      hint: "云端节点可能正处于模型冷加载、高并发排队或短时网络抖动，稍候几秒点击重试通常即可恢复。",
+      hint: "云端节点可能正处于模型冷加载、高并发排队、临时熔断冷却或短时网络抖动，稍候几秒点击重试通常即可恢复。",
       action: "retry",
       actionLabel: "一键重试"
     };

@@ -215,6 +215,10 @@ const panelReleaseFetchTimeout = 15 * time.Second
 // 避免首个客户端提前断连连带击穿并发确认请求并污染全局冷却期。
 func (c *panelUpdateChecker) check(ctx context.Context, minAge time.Duration) error {
 	c.mu.Lock()
+	base := c.baseCtx
+	if base == nil {
+		base = context.Background()
+	}
 	if done := c.inFlight; done != nil {
 		c.mu.Unlock()
 		select {
@@ -222,8 +226,15 @@ func (c *panelUpdateChecker) check(ctx context.Context, minAge time.Duration) er
 			return ctx.Err()
 		case <-done:
 		}
+		if err := base.Err(); err != nil {
+			return err
+		}
 		c.mu.Lock()
 		err := c.lastError
+		c.mu.Unlock()
+		return err
+	}
+	if err := base.Err(); err != nil {
 		c.mu.Unlock()
 		return err
 	}
@@ -234,10 +245,6 @@ func (c *panelUpdateChecker) check(ctx context.Context, minAge time.Duration) er
 	}
 	done := make(chan struct{})
 	c.inFlight = done
-	base := c.baseCtx
-	if base == nil {
-		base = context.Background()
-	}
 	c.mu.Unlock()
 
 	go func() {
@@ -298,6 +305,9 @@ func (c *panelUpdateChecker) check(ctx context.Context, minAge time.Duration) er
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-done:
+	}
+	if err := base.Err(); err != nil {
+		return err
 	}
 	c.mu.Lock()
 	err := c.lastError

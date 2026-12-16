@@ -87,6 +87,7 @@ const changePwdMutation = useMutation({
     formError.value = "";
     void auth.refreshStatus();
     void queryClient.invalidateQueries({ queryKey: ["settings-auth-sessions"] });
+    void queryClient.invalidateQueries({ queryKey: ["system-preflight"] });
   },
   onError: (err) => {
     const msg = err instanceof Error ? err.message : "请核对原口令是否正确";

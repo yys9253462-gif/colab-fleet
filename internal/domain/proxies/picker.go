@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 )
@@ -67,10 +68,11 @@ func (r *RegionDialer) Close() error {
 func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*RegionDialer, error) {
 	rc := strings.ToUpper(strings.TrimSpace(regionCode))
 	if rc == "DIRECT" {
-		directDialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		// 与 DialNodeByID 对齐，使用受云元数据与重绑定防线保护的安全直连拨号器。
+		directDialer := colab.NewServiceDialer(10 * time.Second)
 		zero := 0
 		return &RegionDialer{
-			DialContext: directDialer.DialContext,
+			DialContext: directDialer,
 			NodeID:      "direct",
 			NodeName:    "本机直连出口",
 			Protocol:    "direct",
@@ -133,6 +135,9 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 
 	var lastErr error
 	for _, c := range cands {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var nodeCfg proxycore.NodeConfig
 		if decErr := s.vault.DecryptJSON(c.cfgEnc, &nodeCfg); decErr != nil {
 			lastErr = errors.New("节点配置解密失败")
@@ -140,6 +145,9 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 		}
 		dialer, dErr := proxycore.NewDialer(ctx, nodeCfg, s.cfg.dialerOpts...)
 		if dErr != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			lastErr = dErr
 			continue
 		}
@@ -163,7 +171,13 @@ func (s *Service) PickRegionDialer(ctx context.Context, regionCode string) (*Reg
 		if err == nil {
 			return rd, nil
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		lastErr = err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	if lastErr != nil {

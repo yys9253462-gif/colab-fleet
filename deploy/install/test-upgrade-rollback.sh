@@ -24,6 +24,22 @@ systemctl(){
   [[ $1 == restart || $1 == start ]] || die '意外的服务操作'
   cp "$app/colab-nexus" "$state/running"
   [[ $(cat "$state/running") == "$tag" ]] || return 0
+  if [[ $scenario == corrupt-live ]]; then
+    printf 'not a valid sqlite database!!!' > "$data/nexus_v2.db"
+    rm -f "$data/nexus_v2.db-wal" "$data/nexus_v2.db-shm"
+    return 0
+  elif [[ $scenario == corrupt-wal ]]; then
+    python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("DROP TABLE goose_db_version")
+db.commit()
+import os
+os._exit(0)
+PY
+    return 0
+  fi
   python3 -I - "$data/nexus_v2.db" "$scenario" <<'PY'
 import os, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
@@ -72,16 +88,23 @@ test_upgrade_database_rollback(){
   printf 'enable_ip() { :; }\n' > "$tmp/install.sh"
   if [[ $scenario == ip ]]; then touch "$conf/ip-https"; fi
   python3 -I - "$data/nexus_v2.db" <<'PY'
-import sqlite3, sys
+import os, sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.executescript("""
-        CREATE TABLE racer_tasks(status TEXT);
+        CREATE TABLE racer_tasks(
+            status TEXT, owner_id TEXT DEFAULT '', owner_heartbeat_at TEXT,
+            finished_at TEXT, suspend_requested INTEGER DEFAULT 0,
+            zero_cu_t4 INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 0
+        );
+        INSERT INTO racer_tasks(status, owner_id, finished_at, suspend_requested, zero_cu_t4, max_attempts)
+            VALUES('queued', '', NULL, 0, 0, 0);
         CREATE TABLE training_jobs(status TEXT);
         CREATE TABLE goose_db_version(version_id INTEGER, is_applied INTEGER);
         INSERT INTO goose_db_version VALUES(34, 1);
         CREATE TABLE records(value TEXT);
         INSERT INTO records VALUES('old');
     """)
+os.chmod(sys.argv[1], 0o640)
 PY
   local rc=0
   set +e
@@ -96,17 +119,24 @@ PY
   else
     python3 -I - "$data/nexus_v2.db" "$scenario" "$backup_dir"/upgrade-* <<'PY'
 from pathlib import Path
-import sqlite3, sys
+import os, sqlite3, stat, sys
 live, scenario, dest = sys.argv[1:]
 failed = Path(dest) / "failed-database"
+assert stat.S_IMODE(os.stat(live).st_mode) == 0o640, f"恢复后权限模式丢失：{oct(os.stat(live).st_mode)}"
 with sqlite3.connect("file:" + live + "?mode=ro", uri=True) as db:
     version, = db.execute("SELECT max(version_id) FROM goose_db_version").fetchone()
     print(f"{scenario} 回滚后迁移号 {version}，预期 34", flush=True)
     assert version == 34
     assert db.execute("SELECT value FROM records").fetchone() == ("new" if scenario == "same" else "old",)
     assert not db.execute("SELECT name FROM sqlite_master WHERE name='upgraded'").fetchall()
+    lease_val, = db.execute("SELECT suspend_requested FROM racer_tasks").fetchone()
+    assert lease_val == -1, f"{scenario} 回滚重启旧程序后未解除挂起租约：{lease_val}"
 if scenario == "same":
     assert not failed.exists()
+elif scenario == "corrupt-live":
+    assert (failed / "nexus_v2.db").read_bytes() == b"not a valid sqlite database!!!"
+elif scenario == "corrupt-wal":
+    assert (failed / "nexus_v2.db").stat().st_size > 0
 else:
     for suffix in (("",) if scenario == "clean" else ("", "-wal", "-shm")):
         assert (failed / ("nexus_v2.db" + suffix)).stat().st_size > 0
@@ -120,6 +150,68 @@ PY
   fi
   printf '通过 test_upgrade_database_rollback %s\n' "$scenario"
 }
-for scenario in health ip clean gap same stop-failed bad-backup unsafe-sidecar; do
+for scenario in health ip clean gap same corrupt-live corrupt-wal stop-failed bad-backup unsafe-sidecar; do
   test_upgrade_database_rollback "$scenario"
 done
+
+# 验证跨大版本升级自动刷新匹配历史官方模板的主服务单元，且绝不覆写手工改动过的单元。
+(
+  state=$work/unit-refresh
+  app=$state/app data=$state/data conf=$state/conf tmp=$state/tmp backup_dir=$state/backups
+  unit=$state/colab-nexus-v2.service user=colab-nexus-svc
+  mkdir -p "$app" "$data" "$conf" "$tmp"
+  for key in repo port mode; do printf '%s\n' "${!key}" > "$conf/$key"; done
+  printf 'v2.2.26\n' > "$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  printf '%s\n' "$tag" > "$tmp/binary"
+  printf '#!/usr/bin/env bash\n' > "$tmp/install.sh"
+  python3 -I - "$data/nexus_v2.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.executescript("CREATE TABLE racer_tasks(status TEXT); CREATE TABLE training_jobs(status TEXT);")
+PY
+  cat > "$unit" <<UNIT
+[Unit]
+Description=星穹算力台
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=$user
+Group=$user
+WorkingDirectory=$app
+Environment=HOME=$data
+Environment=COLAB_NEXUS_HOST=127.0.0.1
+Environment=COLAB_NEXUS_PORT=$port
+Environment=COLAB_NEXUS_MODE=$mode
+Environment=COLAB_NEXUS_DATA_DIR=$data
+Environment=COLAB_NEXUS_CLI_BIN=$app/cli/bin/colab
+Environment=COLAB_NEXUS_TRUST_PROXY_HEADERS=true
+Environment=COLAB_NEXUS_TRUSTED_PROXIES=127.0.0.1,::1
+ExecStart=$app/colab-nexus serve
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target
+UNIT
+  say(){ printf '%s\n' "$*"; }
+  save(){ printf '%s\n' "$2" > "$conf/$1"; }
+  health(){ return 1; }
+  wait_health(){ return 0; }
+  systemctl(){ printf '%s\n' "$*" >> "$state/unit-events"; return 0; }
+  upgrade >"$state/out" 2>&1
+  grep -Fq 'LimitNOFILE=65536' "$unit"
+  grep -Fq 'ProtectSystem=full' "$unit"
+  grep -Fq 'daemon-reload' "$state/unit-events"
+  # 手工改写单元后再次升级：不得覆盖手工配置，也不触发多余 daemon-reload。
+  printf '# custom admin override\n' >> "$unit"
+  cp "$unit" "$state/unit.custom"
+  printf 'v2.2.45\n' > "$conf/tag"; cp "$conf/tag" "$app/colab-nexus"
+  tag=v2.2.46; printf '%s\n' "$tag" > "$tmp/binary"
+  : > "$state/unit-events"
+  upgrade >"$state/out2" 2>&1
+  cmp -s "$unit" "$state/unit.custom"
+  ! grep -Fq 'daemon-reload' "$state/unit-events"
+  echo '通过：跨大版本升级原子刷新官方旧单元并保留手工改写单元'
+)

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 // 可视化环形安全基线与开箱就绪体检中心弹窗（0~100 动态 SVG 圆环评分、逐项巡检卡片、一键直达修复与脱敏摘要复制）
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { useQueryClient } from "@tanstack/vue-query";
 import {
   AlertTriangle,
   ArrowRight,
@@ -12,11 +13,12 @@ import {
   ShieldCheck,
   XCircle
 } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import CopyButton from "@/shared/components/CopyButton.vue";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
 import { formatBytes, formatDateTime } from "@/shared/utils/format";
+import { normalizePreflightScore, resolvePreflightGrade } from "@/shared/utils/preflightGrade";
 
 export interface PreflightCheckItem {
   key: string;
@@ -86,27 +88,54 @@ const emit = defineEmits<{
 }>();
 
 const router = useRouter();
+const queryClient = useQueryClient();
 const loading = ref(false);
 const report = ref<PreflightReport | null>(null);
 const fallbackNotice = ref("");
+const checkError = ref("");
+let activeController: AbortController | null = null;
+let checkSeq = 0;
+
+function abortActiveCheck(): void {
+  activeController?.abort();
+  activeController = null;
+}
 
 async function runCheck(): Promise<void> {
+  abortActiveCheck();
+  const seq = ++checkSeq;
+  const controller = new AbortController();
+  activeController = controller;
   loading.value = true;
   fallbackNotice.value = "";
+  checkError.value = "";
   try {
-    const data = await apiFetch<PreflightReport>("/api/system/preflight");
+    const data = await apiFetch<PreflightReport>("/api/system/preflight", {
+      signal: controller.signal
+    });
+    if (seq !== checkSeq || controller.signal.aborted) return;
     report.value = data;
-  } catch {
-    // 若后端仍在启动或旧二进制尚未包含 preflight 接口，平滑降级聚合并发探活
+    // 回写共享体检缓存，使设置页与总览页同步呈现最新评分与会话数。
+    queryClient.setQueryData(["system-preflight"], data);
+  } catch (err) {
+    if (seq !== checkSeq || controller.signal.aborted) return;
+    // 仅当旧版后端未实现 /api/system/preflight（返回 404）时才走轻量聚合降级；401、超时或服务端故障直接报错退出。
+    if (!(err instanceof ApiError && err.status === 404)) {
+      report.value = null;
+      checkError.value = err instanceof Error && err.message ? err.message : "体检服务暂不可达，请检查网络连接后重试。";
+      return;
+    }
     try {
       const [health, accs, nodes, lockouts] = await Promise.all([
-        apiFetch<HealthFallback>("/api/health").catch(() => null),
-        apiFetch<{ total?: number; usable_cu_balance?: number; mode?: string }>("/api/accounts").catch(() => null),
-        apiFetch<{ total?: number; items?: Array<{ status: string }> }>("/api/pool/nodes").catch(() => null),
-        apiFetch<{ items?: Array<{ is_locked?: boolean; failed_attempts?: number }> }>("/api/auth/lockouts").catch(() => null)
+        apiFetch<HealthFallback>("/api/health", { signal: controller.signal }).catch(() => null),
+        apiFetch<{ total?: number; usable_cu_balance?: number; mode?: string }>("/api/accounts", { signal: controller.signal }).catch(() => null),
+        apiFetch<{ total?: number; items?: Array<{ status: string }> }>("/api/pool/nodes", { signal: controller.signal }).catch(() => null),
+        apiFetch<{ items?: Array<{ is_locked?: boolean; failed_attempts?: number }> }>("/api/auth/lockouts", { signal: controller.signal }).catch(() => null)
       ]);
+      if (seq !== checkSeq || controller.signal.aborted) return;
       if (!health && !accs && !nodes && !lockouts) {
         report.value = null;
+        checkError.value = "体检服务暂不可达，请检查网络连接后重试。";
         return;
       }
       const checks: PreflightCheckItem[] = [];
@@ -170,25 +199,35 @@ async function runCheck(): Promise<void> {
       // 保底结束
     }
   } finally {
-    loading.value = false;
+    if (activeController === controller) {
+      activeController = null;
+    }
+    if (seq === checkSeq) {
+      loading.value = false;
+    }
   }
 }
 
 watch(
   () => props.open,
   (val) => {
-    if (val) void runCheck();
+    if (val) {
+      void runCheck();
+    } else {
+      abortActiveCheck();
+      loading.value = false;
+    }
   },
   { immediate: true }
 );
 
-const score = computed(() => Math.max(0, Math.min(100, Math.round(report.value?.ready_score ?? 0))));
-const grade = computed(() => {
-  if (score.value >= 90) return { label: "A 级 · 极佳", stroke: "#10b981", text: "text-emerald-600 dark:text-emerald-400" };
-  if (score.value >= 75) return { label: "B 级 · 良好", stroke: "#3b82f6", text: "text-sky-600 dark:text-sky-400" };
-  if (score.value >= 55) return { label: "C 级 · 待优化", stroke: "#f59e0b", text: "text-amber-600 dark:text-amber-400" };
-  return { label: "D 级 · 需处理", stroke: "#f43f5e", text: "text-rose-600 dark:text-rose-400" };
+onBeforeUnmount(() => {
+  checkSeq += 1;
+  abortActiveCheck();
 });
+
+const score = computed(() => normalizePreflightScore(report.value?.ready_score) ?? 0);
+const grade = computed(() => resolvePreflightGrade(score.value));
 
 const ringRadius = 42;
 const ringCircumference = 2 * Math.PI * ringRadius;
@@ -265,7 +304,7 @@ function navigateFix(route?: string): void {
 
         <div class="min-w-0 flex-1 space-y-2.5 text-center sm:text-left">
           <div class="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
-            <span class="text-sm font-semibold" :class="grade.text">{{ grade.label }}</span>
+            <span class="text-sm font-semibold" :class="grade.textClass">{{ grade.label }}</span>
             <StatusBadge
               :tone="report.mode === 'simulation' ? 'warning' : 'success'"
               :label="report.mode === 'simulation' ? '仿真演练' : '真实云端'"
@@ -374,8 +413,8 @@ function navigateFix(route?: string): void {
     </div>
 
     <div v-else class="flex items-center gap-2 py-8 text-xs text-nexus-muted">
-      <ShieldAlert class="h-4 w-4 text-amber-500" />
-      体检服务暂不可达，请检查网络连接后重试。
+      <ShieldAlert class="h-4 w-4 shrink-0 text-amber-500" />
+      <span>{{ checkError || "体检服务暂不可达，请检查网络连接后重试。" }}</span>
     </div>
 
     <template #footer>

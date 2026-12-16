@@ -38,11 +38,41 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// extractCompleteDriveAuthURL 仅在授权链接后已出现空白/引号结束边界（或子进程已退出）时提取链接，
+// 并剥离常见外围包裹标点，防止分块写入或 stderr 插花造成链接截断。
+func extractCompleteDriveAuthURL(text string, exited bool) (string, bool) {
+	loc := driveAuthURLRe.FindStringIndex(text)
+	if loc == nil {
+		return "", false
+	}
+	if !exited && loc[1] >= len(text) {
+		return "", false
+	}
+	u := strings.TrimRight(text[loc[0]:loc[1]], ").,]>};")
+	if u == "" {
+		return "", false
+	}
+	return u, true
+}
+
+func findDriveAuthURL(stdout, stderr *syncBuffer, exited bool) (string, bool) {
+	if u, ok := extractCompleteDriveAuthURL(stdout.String(), exited); ok {
+		return u, true
+	}
+	return extractCompleteDriveAuthURL(stderr.String(), exited)
+}
+
+func validateDriveAuthURL(u string) bool {
+	parsed, err := url.Parse(u)
+	return err == nil && parsed.Host == "accounts.google.com" && parsed.Fragment == "" && len(parsed.Query()) > 0
+}
+
 // DriveMount 一次进行中的 `colab drivemount`：官方 CLI 打印谷歌授权链接后等待回车。
 type DriveMount struct {
 	AuthURL string
 	stdin   io.WriteCloser
-	out     *syncBuffer
+	stdout  *syncBuffer
+	stderr  *syncBuffer
 	done    chan struct{}
 	waitErr error
 	confirm sync.Once
@@ -71,16 +101,17 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cancel()
+		cmd.closeBridge()
 		return nil, err
 	}
-	out := &syncBuffer{}
-	cmd.Stdout, cmd.Stderr = out, out
+	stdout, stderr := &syncBuffer{}, &syncBuffer{}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		cancel()
 		return nil, err
 	}
-	m := &DriveMount{stdin: stdin, out: out, done: make(chan struct{}), cancel: cancel, Started: time.Now()}
+	m := &DriveMount{stdin: stdin, stdout: stdout, stderr: stderr, done: make(chan struct{}), cancel: cancel, Started: time.Now()}
 	go func() {
 		m.waitErr = cmd.Wait()
 		close(m.done)
@@ -91,10 +122,10 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 	tick := time.NewTicker(300 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		if u := driveAuthURLRe.FindString(out.String()); u != "" {
-			parsed, err := url.Parse(u)
-			if err != nil || parsed.Host != "accounts.google.com" || parsed.Fragment != "" || len(parsed.Query()) == 0 {
+		if u, ok := findDriveAuthURL(stdout, stderr, false); ok {
+			if !validateDriveAuthURL(u) {
 				m.Close()
+				<-m.done
 				return nil, errors.New("官方命令行返回了无效的云盘授权链接")
 			}
 			m.AuthURL = u
@@ -107,6 +138,12 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 			}
 			if err := m.result(); err != nil {
 				return nil, err
+			}
+			if u, ok := findDriveAuthURL(stdout, stderr, true); ok {
+				if !validateDriveAuthURL(u) {
+					return nil, errors.New("官方命令行返回了无效的云盘授权链接")
+				}
+				m.AuthURL = u
 			}
 			return m, nil
 		case <-deadline.C:
@@ -121,7 +158,14 @@ func (p *CLIProfile) StartDriveMountContext(owner context.Context, session, moun
 func (m *DriveMount) Done() <-chan struct{} { return m.done }
 
 func (m *DriveMount) diagnostic() string {
-	clean := driveDiagnosticURL.ReplaceAllString(m.out.String(), "[已隐藏授权链接]")
+	var parts []string
+	if s := strings.TrimSpace(m.stdout.String()); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(m.stderr.String()); s != "" {
+		parts = append(parts, s)
+	}
+	clean := driveDiagnosticURL.ReplaceAllString(strings.Join(parts, "\n"), "[已隐藏授权链接]")
 	return truncateCLIDiag(RedactSecrets(lastLines(clean, 4)), 300)
 }
 

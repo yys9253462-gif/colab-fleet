@@ -186,6 +186,8 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 				return nil, huma.Error409Conflict(err.Error())
 			case errors.Is(err, ErrInvalidInput):
 				return nil, huma.Error400BadRequest(err.Error())
+			case errors.Is(err, ErrNodeExecBusy):
+				return nil, huma.NewError(http.StatusTooManyRequests, err.Error())
 			case errors.Is(err, ErrExecutorUnavailable):
 				return nil, huma.Error503ServiceUnavailable(err.Error())
 			default:
@@ -343,14 +345,20 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 
 func mapWorkbenchError(err error, fallback string) error {
 	switch {
-	case errors.Is(err, ErrNodeNotFound):
+	case errors.Is(err, ErrNodeNotFound), errors.Is(err, ErrFileNotFound):
 		return huma.Error404NotFound(err.Error())
 	case errors.Is(err, ErrNodeStopped), errors.Is(err, ErrSimulationNode), errors.Is(err, ErrFileConflict):
 		return huma.Error409Conflict(err.Error())
+	case errors.Is(err, ErrFileTooLarge):
+		return huma.NewError(http.StatusRequestEntityTooLarge, err.Error())
+	case errors.Is(err, ErrNodeExecBusy):
+		return huma.NewError(http.StatusTooManyRequests, err.Error())
 	case errors.Is(err, ErrInvalidInput):
 		return huma.Error400BadRequest(err.Error())
-	case errors.Is(err, ErrExecutorUnavailable):
+	case errors.Is(err, ErrExecutorUnavailable), errors.Is(err, ErrRemoteUnavailable):
 		return huma.Error503ServiceUnavailable(err.Error())
+	case errors.Is(err, ErrRemoteFileIO):
+		return huma.Error500InternalServerError(err.Error())
 	default:
 		return huma.Error500InternalServerError(fallback)
 	}

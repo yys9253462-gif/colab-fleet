@@ -54,12 +54,13 @@ var (
 
 // APIError 表示谷歌协作笔记本隧道接口返回的结构化协议错误。
 type APIError struct {
-	publicNotFound bool
-	StatusCode     int
-	Method         string
-	Endpoint       string
-	Message        string
-	Err            error
+	publicNotFound   bool
+	unstructuredBody bool
+	StatusCode       int
+	Method           string
+	Endpoint         string
+	Message          string
+	Err              error
 }
 
 // Error 返回已脱敏的中文错误描述。
@@ -321,11 +322,12 @@ func (c *Client) Assign(ctx context.Context, accessToken string, opts AssignOpti
 	postRaw, err := c.doTunnelRequestWithReceipt(postCtx, http.MethodPost, "/tun/m/assign", query, headers, accessToken, opts.Receipt)
 	if err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && (apiErr.StatusCode < 500 || errors.Is(err, ErrNoCapacity)) {
+		if errors.As(err, &apiErr) &&
+			((apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
+				errors.Is(err, ErrNoCapacity)) {
 			return nil, err
 		}
-		// A lost POST response can conceal a newly running instance. The
-		// legacy API supplies no caller-selected runtime ID to compensate.
+		// 丢失 POST 回执可能掩盖云端已新建的计费实例，旧接口无调用方自选运行时 ID 可补释，必须进入待核对。
 		return nil, errors.Join(err, ErrRuntimeCleanupUnconfirmed)
 	}
 	var step2 struct {
@@ -448,7 +450,7 @@ func (c *Client) doTunnelRequestWithReceipt(ctx context.Context, method, path st
 
 	rawBody, err := receipt.readReply(resp, 2<<20)
 	if err != nil {
-		return nil, fmt.Errorf("读取谷歌隧道接口响应失败: %w", err)
+		return nil, wrapSanitizedReadErr(ctx, "读取谷歌隧道接口响应", err)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusPartialContent {

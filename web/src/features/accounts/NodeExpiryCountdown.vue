@@ -2,7 +2,7 @@
 import { computed } from "vue";
 import type { components } from "@/shared/api/schema.generated";
 import { formatDuration, formatShortTime } from "@/shared/utils/format";
-import { cloudNodeExpiryAt, displayNodeStart } from "./nodeRelease";
+import { cloudNodeExpiryAt, displayNodeStart, parseNodeCreatedAt } from "./nodeRelease";
 
 const props = defineProps<{ node: components["schemas"]["PoolNodeOut"]; nowMs: number; showHostStart?: boolean }>();
 const expiry = computed(() => {
@@ -11,11 +11,12 @@ const expiry = computed(() => {
   const start = displayNodeStart(props.node, props.nowMs);
   return { time: formatShortTime(at), leftMs: at - props.nowMs, start: formatShortTime(start.at), source: start.source };
 });
+const recordedStartTime = computed(() => formatShortTime(parseNodeCreatedAt(props.node.created_at) ?? props.node.created_at));
 </script>
 
 <template>
   <span v-if="showHostStart && expiry">承载显卡{{ expiry.source === 'estimate' ? '估算开卡' : '开卡' }} {{ expiry.start }}</span>
-  <span v-else-if="showHostStart && node.source_type === 'colab' && ['running', 'warm'].includes(node.status)">承载显卡纳管 {{ formatShortTime(node.created_at) }}</span>
+  <span v-else-if="showHostStart && node.source_type === 'colab' && ['running', 'warm'].includes(node.status)">承载显卡纳管 {{ recordedStartTime }}</span>
   <span v-if="expiry" :title="`开卡满 24 小时（${expiry.time}）为估算值，实际回收时间由云端决定`">
     距自动销卡还剩
     <span

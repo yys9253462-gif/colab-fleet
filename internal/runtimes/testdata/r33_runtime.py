@@ -104,6 +104,9 @@ rm(){ printf '%s\\n' "$@" >> "$TMPDIR/plans"; }
 sleep(){ :; }
 python3(){ exit 8; }
 """
+        (self.root/"legacy").mkdir(exist_ok=True)
+        (self.root/"legacy"/"nexus_model_9011.json").write_text("{}")
+        (self.root/"legacy"/"nexus_vllm_9011.log").write_text("")
         for shell in ("bash","dash"):
             for name,done in [("node_reset","__NEXUS_RESET_DONE__"),("port_cleanup","__NEXUS_PORT_GUARD_DONE__")]:
                 with self.subTest(shell=shell,name=name):

@@ -8,9 +8,11 @@ import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import ConfirmActionModal from "@/shared/components/ConfirmActionModal.vue";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
+import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { triggerBlobDownload } from "@/shared/utils/download";
 import { formatDateTime } from "@/shared/utils/format";
+import { clearSessionDrafts } from "@/shared/utils/sessionDrafts";
 import MigrationCommandPanel from "./MigrationCommandPanel.vue";
 
 type RedactedBackupSnapshot = components["schemas"]["RedactedBackupSnapshot"] & {
@@ -39,6 +41,7 @@ const EXCLUDED_ITEMS = [
 ];
 
 const router = useRouter();
+const auth = useAuthStore();
 const ui = useUiStore();
 const queryClient = useQueryClient();
 
@@ -98,11 +101,27 @@ const restoreMutation = useMutation({
     }
     // 即使在恢复期间切换了设置页签，也必须发出全局结果通知，绝不静默吞掉回执。
     ui.notify("success", res.message || "脱敏配置快照已原子恢复");
+    const restoredMode = selection.snapshot.settings?.mode;
+    const cachedMode = queryClient.getQueryData<{ mode?: string }>(["system-settings"])?.mode;
+    const modeChanged =
+      (restoredMode === "live" || restoredMode === "simulation") &&
+      (restoredMode !== cachedMode || restoredMode !== auth.runtimeMode);
+    if (restoredMode === "live" || restoredMode === "simulation") {
+      auth.syncRuntimeMode(restoredMode);
+    }
+    if (modeChanged || Boolean(restoredMode)) {
+      // 快照包含或切换运行模式时，与常规设置切模式保持一致：清空跨模式会话草稿并全量失效所有查询缓存。
+      clearSessionDrafts();
+      await queryClient.cancelQueries();
+      await queryClient.invalidateQueries();
+      return;
+    }
     // 旧页签的首次读取可能晚于恢复。先取消这些查询，避免旧结果把缓存重新标成最新。
     const affected = new Set([
       "system-settings", "settings-gateway-config", "gateway-config", "recipes-catalog",
-      "racer-presets", "workbench-snippets", "accounts-summary", "system-preflight",
-      "ledger-summary", "ledger-records", "ledger-audit"
+      "racer-presets", "workbench-snippets", "workbench-history", "accounts-summary",
+      "pool-nodes", "recipe-deployments", "training-jobs", "training-job",
+      "system-preflight", "ledger-summary", "ledger-records", "ledger-audit"
     ]);
     const filters = { predicate: (q: { queryKey: readonly unknown[] }) => affected.has(String(q.queryKey[0])) };
     await queryClient.cancelQueries(filters);

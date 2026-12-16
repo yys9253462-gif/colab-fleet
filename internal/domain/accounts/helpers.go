@@ -3,7 +3,9 @@ package accounts
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -16,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -510,7 +513,20 @@ func round4(v float64) float64 {
 	return cu.Round(v)
 }
 
+// validateStorageBindingTx 感知底层数据库方言校验证书绑定，PostgreSQL 下加行共享锁防止并发降级或删除存储号。
+func (s *Service) validateStorageBindingTx(ctx context.Context, exec sqlExecutor, storageAccountID *string, selfID string) (*string, error) {
+	dialect := db.DialectSQLite
+	if s != nil && s.store != nil {
+		dialect = s.store.Dialect
+	}
+	return validateStorageBindingTxDialect(ctx, exec, dialect, storageAccountID, selfID)
+}
+
 func validateStorageBindingTx(ctx context.Context, exec sqlExecutor, storageAccountID *string, selfID string) (*string, error) {
+	return validateStorageBindingTxDialect(ctx, exec, db.DialectSQLite, storageAccountID, selfID)
+}
+
+func validateStorageBindingTxDialect(ctx context.Context, exec sqlExecutor, dialect db.Dialect, storageAccountID *string, selfID string) (*string, error) {
 	if storageAccountID == nil {
 		return nil, nil
 	}
@@ -521,12 +537,17 @@ func validateStorageBindingTx(ctx context.Context, exec sqlExecutor, storageAcco
 	if selfID != "" && target == selfID {
 		return nil, fmt.Errorf("%w：存算分离模式下，计算号不能绑定自身作为独立存储号", ErrInvalidInput)
 	}
-	var exists int
-	if err := exec.QueryRowContext(ctx, `SELECT COUNT(1) FROM accounts WHERE id = ? AND role IN ('storage','hybrid')`, target).Scan(&exists); err != nil {
-		return nil, err
+	query := `SELECT id FROM accounts WHERE id = ? AND role IN ('storage','hybrid')`
+	if dialect == db.DialectPostgres {
+		// PostgreSQL 读已提交下使用非聚合行共享锁，避免与存储号降级或删除并发提交形成悬空绑定。
+		query += ` FOR SHARE`
 	}
-	if exists == 0 {
-		return nil, fmt.Errorf("%w：绑定的账号不存在或不具备存储角色（%s）", ErrInvalidInput, target)
+	var matchedID string
+	if err := exec.QueryRowContext(ctx, query, target).Scan(&matchedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w：绑定的账号不存在或不具备存储角色（%s）", ErrInvalidInput, target)
+		}
+		return nil, err
 	}
 	return &target, nil
 }

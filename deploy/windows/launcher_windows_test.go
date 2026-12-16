@@ -278,3 +278,120 @@ func TestRunNativePanelWindowFailureDoesNotKillService(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveLocalAppDataDirAlignsWithUserCacheDir(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "portable-local")
+	t.Setenv("LOCALAPPDATA", custom)
+	t.Setenv("COLAB_NEXUS_DATA_DIR", "")
+
+	gotLocal, err := resolveLocalAppDataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCache, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(gotLocal, wantCache) {
+		t.Fatalf("覆写 LOCALAPPDATA 后与 os.UserCacheDir() 不一致：got=%q want=%q", gotLocal, wantCache)
+	}
+	gotData := resolveDesktopDataDir(gotLocal)
+	wantData := filepath.Join(wantCache, "ColabNexus", "data")
+	if !strings.EqualFold(gotData, wantData) {
+		t.Fatalf("默认数据目录未对齐：got=%q want=%q", gotData, wantData)
+	}
+
+	// 验证仅覆写 LOCALAPPDATA（未设 COLAB_NEXUS_DATA_DIR）时，更新锁探测仍能精准命中并避让。
+	if err := os.MkdirAll(gotData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := os.OpenFile(filepath.Join(gotData, "desktop.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.LockFileEx(windows.Handle(holder.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	if _, err := holder.WriteAt([]byte(desktopUpdatingLockMarker), 1); err != nil {
+		holder.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = holder.Close() })
+	if err := Run(nil, true); !errors.Is(err, ErrDesktopUpdating) {
+		t.Fatalf("覆写 LOCALAPPDATA 下未探测到桌面更新锁：%v", err)
+	}
+}
+
+func TestPrepareRuntimeDirConvergesAndCleansStaleOnly(t *testing.T) {
+	local := t.TempDir()
+	runtimeBase := filepath.Join(local, "ColabNexus", "runtime")
+	if err := os.MkdirAll(runtimeBase, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 已释放锁的强杀残留目录应被启动清理回收。
+	staleLocked := filepath.Join(runtimeBase, "ColabNexus-WSL2-crashed")
+	if err := os.MkdirAll(staleLocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleLocked, "runtime.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleLocked, "install-wsl2.ps1"), []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 无锁文件但超过宽限期的陈旧目录应被回收。
+	staleOld := filepath.Join(runtimeBase, "ColabNexus-Desktop-old")
+	if err := os.MkdirAll(staleOld, 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-time.Minute)
+	if err := os.Chtimes(staleOld, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 无关用户目录必须保留。
+	unrelated := filepath.Join(runtimeBase, "custom-keep")
+	if err := os.MkdirAll(unrelated, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. 仍在活跃持锁的并发实例目录绝不能被误删。
+	activeDir, activeCleanup, err := prepareRuntimeDir(local, "ColabNexus-Desktop-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer activeCleanup()
+	if filepath.Dir(activeDir) != runtimeBase {
+		t.Fatalf("运行时目录未收敛至 ColabNexus\\runtime：%q", activeDir)
+	}
+
+	// 第二个实例启动时应清理两个残留目录，同时保留 activeDir 和 unrelated。
+	secondDir, secondCleanup, err := prepareRuntimeDir(local, "ColabNexus-WSL2-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondCleanup()
+	if filepath.Dir(secondDir) != runtimeBase {
+		t.Fatalf("第二个运行时目录未收敛至 ColabNexus\\runtime：%q", secondDir)
+	}
+	if _, err := os.Stat(staleLocked); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("未清理已释放锁的残留目录：%v", err)
+	}
+	if _, err := os.Stat(staleOld); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("未清理超龄无锁残留目录：%v", err)
+	}
+	if _, err := os.Stat(activeDir); err != nil {
+		t.Fatalf("误删正在活跃持锁的并发运行时目录：%v", err)
+	}
+	if _, err := os.Stat(unrelated); err != nil {
+		t.Fatalf("误删 runtime 下无关目录：%v", err)
+	}
+
+	secondCleanup()
+	if _, err := os.Stat(secondDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("正常退出清理未删除本次运行时目录：%v", err)
+	}
+}

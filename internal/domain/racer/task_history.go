@@ -165,6 +165,9 @@ func (s *Service) DeleteTask(ctx context.Context, taskID, actor string) error {
 	if isActiveTaskStatus(task.Status) {
 		return fmt.Errorf("%w: 任务仍在运行中，请先停止后再删除", ErrTaskConflict)
 	}
+	if task.PendingWinner {
+		return fmt.Errorf("%w: 任务仍有待登记胜卡，请等待入池或先放弃补登记后再删除", ErrTaskConflict)
+	}
 	err = db.RunWithRetry(ctx, 5, func() error {
 		guard, ids := s.executionGuard()
 		res, execErr := s.store.SQL.ExecContext(ctx, `DELETE FROM racer_tasks WHERE id = ? AND mode = ? AND NOT `+guard, append([]any{cleanID, activeMode}, ids...)...)
@@ -234,7 +237,8 @@ func listTasksForMode(ctx context.Context, reader taskHistoryReader, mode core.R
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
 		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4,
 		        CASE WHEN `+runningTaskSQL+` OR logs_tail_json = '' THEN logs_json ELSE logs_tail_json END,
-		        mode, created_at, finished_at, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END
+		        logs_tail_json,
+		        mode, created_at, finished_at, CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END
 		 FROM racer_tasks
 		 WHERE mode = ?
 		 ORDER BY created_at DESC LIMIT ?`,
@@ -360,7 +364,7 @@ func (s *Service) GetTask(ctx context.Context, taskID string) (RacerTaskOut, err
 		        winner_account_id, winner_node_id,
 		        winner_gpu_type, winner_vram_gb, cancelled_peers_count,
 		        released_duplicates_count, downgrade_rejections, cooldown_skips,
-		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, mode, created_at, finished_at, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END
+		        auto_keep_alive, keep_alive_interval_seconds, zero_cu_t4, logs_json, logs_tail_json, mode, created_at, finished_at, CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END
 		 FROM racer_tasks WHERE id = ? LIMIT 1`,
 		strings.TrimSpace(taskID),
 	)

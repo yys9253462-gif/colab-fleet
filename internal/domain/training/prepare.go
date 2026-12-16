@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -220,7 +221,8 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 		s.failPreparing(dbCtx, id, errMsg)
 	}
 
-	f, err := os.Open(filepath.Join(s.jobDir(id), "source.wav"))
+	srcPath := filepath.Join(s.jobDir(id), "source.wav")
+	f, err := os.Open(srcPath)
 	if err != nil {
 		handleAbortOrFail("本地录音文件丢失")
 		return
@@ -232,6 +234,10 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 	if err != nil {
 		handleAbortOrFail("上传录音到显卡失败：" + err.Error())
 		return
+	}
+	// 原始录音已完整上传至远端节点，本地副本不再需要，立即回收以防长期累积打满控制面磁盘。
+	if rmErr := os.Remove(srcPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		slog.Warn("上传录音后清理本地原录音副本失败", "job", id, "path", srcPath, "error", rmErr)
 	}
 	if entry.isUserCancelled() || s.isShuttingDown() || ctx.Err() != nil {
 		if !entry.isUserCancelled() && s.isShuttingDown() {
@@ -254,6 +260,20 @@ func (s *Service) prepare(ctx context.Context, entry *prepEntry, id, nodeID, lan
 	out, err := s.runScript(runCtx, nodeID, "prep", id, Models["voxcpm2"], map[string]any{"language": lang}, 25*time.Minute)
 	cancel2()
 	if err != nil {
+		if entry.isUserCancelled() {
+			return
+		}
+		if errors.Is(err, errStageStopUnconfirmed) {
+			if !s.isShuttingDown() {
+				dbCtx, cancelDB := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				_ = s.updatePreparing(dbCtx, id, "error = ?, message = ?", core.RedactSecrets(err.Error()), "录音整理连接中断，正在确认远端进程停止")
+				cancelDB()
+			}
+			// 远端停止尚未获明确回执，保留 preparing 与原阶段令牌 owner_token，仅释放 owner_id 交由失联巡检继续确认。
+			s.releaseOwnerLease(ctx, id, []string{StatusPreparing})
+			slog.Warn("录音整理失败且未确认远端进程停止，保留节点占用待巡检回收", "job", id, "error", core.RedactSecrets(err.Error()))
+			return
+		}
 		handleAbortOrFail(err.Error())
 		return
 	}

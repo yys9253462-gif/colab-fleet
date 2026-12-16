@@ -83,8 +83,88 @@ type ProbeResult = boolean | undefined;
 const pendingProbes = reactive(new Map<string, { controller: AbortController; request: Promise<ProbeResult> }>());
 const probeErrors = reactive<Record<string, string>>({});
 const liveMap = reactive<Record<string, LiveStatus>>({});
-// 仅保存在页面内存的重签一次性明文密钥（刷新即清）
+// 仅保存在页面内存的重签一次性明文密钥（刷新即清），附带版本与时间戳元数据防止覆盖服务端新重签密钥
+interface FreshKeyEntry {
+  key: string;
+  keyId: string;
+  prefix: string;
+  rotatedAt: number;
+  prevKey: string;
+  prevKeyId: string;
+  prevPrefix: string;
+  observedFromServer: boolean;
+}
 const freshKeyMap = reactive<Record<string, string>>({});
+const freshKeyMeta = new Map<string, FreshKeyEntry>();
+
+function clearFreshKey(depId: string): void {
+  delete freshKeyMap[depId];
+  freshKeyMeta.delete(depId);
+}
+
+function recordFreshKey(
+  updated: RecipeDeploymentOut,
+  previousAccess?: RecipeDeploymentOut["gateway_access"]
+): void {
+  const key = updated.gateway_access?.api_key;
+  if (!key) return;
+  freshKeyMap[updated.id] = key;
+  freshKeyMeta.set(updated.id, {
+    key,
+    keyId: updated.gateway_access?.api_key_id || "",
+    prefix: updated.gateway_access?.api_key_prefix || "",
+    rotatedAt: Date.now(),
+    prevKey: previousAccess?.api_key || "",
+    prevKeyId: previousAccess?.api_key_id || "",
+    prevPrefix: previousAccess?.api_key_prefix || "",
+    observedFromServer: false
+  });
+}
+
+function reconcileFreshKeyMap(list: RecipeDeploymentOut[], listFetchedAt: number): void {
+  if (freshKeyMeta.size === 0) return;
+  const byId = new Map(list.map((d) => [d.id, d]));
+  for (const [depId, meta] of Array.from(freshKeyMeta.entries())) {
+    const dep = byId.get(depId);
+    if (!dep || !isActiveStatus(dep.status)) {
+      clearFreshKey(depId);
+      continue;
+    }
+    const ga = dep.gateway_access;
+    const serverKey = ga?.api_key || "";
+    const serverKeyId = ga?.api_key_id || "";
+    const serverPrefix = ga?.api_key_prefix || "";
+
+    // 服务端列表已带回与本次重签一致的新明文时立即清理本地易失缓存，后续跨端轮换可直接透传最新密钥。
+    if (serverKey && serverKey === meta.key) {
+      clearFreshKey(depId);
+      continue;
+    }
+    const matchesRotatedMeta = Boolean(
+      (meta.keyId && serverKeyId === meta.keyId && (!meta.prefix || !serverPrefix || serverPrefix === meta.prefix)) ||
+      (!meta.keyId && meta.prefix && serverPrefix === meta.prefix)
+    );
+    if (matchesRotatedMeta && !serverKey) {
+      meta.observedFromServer = true;
+      continue;
+    }
+    // 服务端返回了既不同于本次重签也不同于重签前旧版本的新密钥/前缀/编号，说明已发生跨端重签。
+    const differsFromBoth = Boolean(
+      (serverKey && serverKey !== meta.key && serverKey !== meta.prevKey) ||
+      (serverKeyId && serverKeyId !== meta.keyId && serverKeyId !== meta.prevKeyId) ||
+      (serverPrefix && serverPrefix !== meta.prefix && serverPrefix !== meta.prevPrefix)
+    );
+    const fetchedAfterRotate = listFetchedAt > meta.rotatedAt;
+    const differsFromRotated = Boolean(
+      (serverKey && serverKey !== meta.key) ||
+      (meta.keyId && serverKeyId && serverKeyId !== meta.keyId) ||
+      (meta.prefix && serverPrefix && serverPrefix !== meta.prefix)
+    );
+    if (differsFromBoth || ((meta.observedFromServer || fetchedAfterRotate) && differsFromRotated)) {
+      clearFreshKey(depId);
+    }
+  }
+}
 
 const tuningTarget = ref<RecipeDeploymentOut | null>(null);
 const tuningOpen = ref(false);
@@ -400,6 +480,10 @@ async function refreshAfterTuning(updated: RecipeDeploymentOut): Promise<void> {
   if (id && id !== updated.id) {
     discardProbe(id);
     autoProbedIds.delete(id);
+    clearFreshKey(id);
+  }
+  if (updated.gateway_access?.api_key && freshKeyMap[updated.id] && freshKeyMap[updated.id] !== updated.gateway_access.api_key) {
+    clearFreshKey(updated.id);
   }
   const lists = { queryKey: ["recipe-deployments"] };
   const nodes = { queryKey: ["pool-nodes"] };
@@ -412,6 +496,14 @@ async function refreshAfterTuningError(id: string): Promise<void> {
   await queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
   if (!isUnmounted && activeDeployments.value.some(d => d.id === id)) void probeOne(id);
 }
+
+watch(
+  [deployments, () => depsQuery.dataUpdatedAt.value, () => activeDepsQuery.dataUpdatedAt.value],
+  ([current, recentAt, activeAt]) => {
+    reconcileFreshKeyMap(current, Math.max(recentAt || 0, activeAt || 0));
+  },
+  { flush: "sync" }
+);
 
 async function readProbe(depId: string, signal: AbortSignal): Promise<ProbeResult> {
   function retainProgress(errorStatus?: LiveStatus) {
@@ -620,10 +712,13 @@ const rotateKeyMutation = useMutation({
       body: { revoke_previous: true }
     }),
   onSuccess: (updated) => {
+    const prevAccess = deployments.value.find((d) => d.id === updated.id)?.gateway_access;
     rotateTarget.value = null;
-    if (updated.gateway_access?.api_key) freshKeyMap[updated.id] = updated.gateway_access.api_key;
+    recordFreshKey(updated, prevAccess);
     ui.notify("success", `模型「${updated.model_name}」专属密钥已重签`, "请立即复制保存新明文密钥");
-    void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+    void queryClient.cancelQueries({ queryKey: ["recipe-deployments"] }).finally(() => {
+      void queryClient.invalidateQueries({ queryKey: ["recipe-deployments"] });
+    });
   },
   onError: (err, id) => ui.notify("error", "重签密钥失败", deploymentMessage(id, err instanceof Error ? err.message : undefined))
 });
@@ -702,7 +797,7 @@ const stopMutation = useMutation({
   mutationFn: (depId: string) =>
     apiFetch<{ message: string }>(`/api/recipes/deployments/${encodeURIComponent(depId)}/stop`, { method: "POST" }),
   onSuccess: (res, depId) => {
-    delete freshKeyMap[depId];
+    clearFreshKey(depId);
     autoProbedIds.delete(depId);
     discardProbe(depId);
     stopTarget.value = null;

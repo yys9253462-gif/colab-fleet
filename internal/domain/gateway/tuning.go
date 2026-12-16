@@ -4,26 +4,20 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
-// proxyCredRedactRe 脱敏含账密段的代理链接（支持密码含冒号或单凭据段），保留协议与目标主机便于排障。
-var proxyCredRedactRe = regexp.MustCompile(`(?i)\b((?:https?|socks5h?|socks4a?)://)([^/\s@]+)@`)
-
-// secretRedactRe 覆盖系统网关密钥、HuggingFace 令牌、会话令牌、流票据、谷歌令牌、JWT、GitHub 令牌及鉴权头。
-var secretRedactRe = regexp.MustCompile(`(?i)(sk-nexus-[A-Za-z0-9_\-]{6,}|sk-[A-Za-z0-9_\-]{8,}|hf_[A-Za-z0-9_\-]{8,}|nxs_[A-Za-z0-9_\-]{6,}|nxt_[A-Za-z0-9_\-]{6,}|ya29\.[A-Za-z0-9_\-\.]{10,}|1//[A-Za-z0-9_\-\.]{10,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{6,}|gh[pousr]_[A-Za-z0-9_]{16,}|Bearer\s+\S+|x-api-key\s*[:=]\s*\S+)`)
-
-// RedactSecretText 清洗错误日志中的密钥与令牌片段并剥离 NUL（\x00）与非法 UTF-8，严防凭据泄露或投毒数据库。
+// RedactSecretText 复用全局 core.RedactSecrets 清洗错误日志中的各类凭据与令牌片段，并剥离 NUL（\x00）与非法 UTF-8 后限长 400 字符。
 func RedactSecretText(raw string) string {
 	cleaned := strings.ReplaceAll(strings.ToValidUTF8(raw, ""), "\x00", "")
 	cleaned = strings.TrimSpace(cleaned)
 	if cleaned == "" {
 		return ""
 	}
-	cleaned = proxyCredRedactRe.ReplaceAllString(cleaned, "${1}[已脱敏]@")
-	cleaned = secretRedactRe.ReplaceAllString(cleaned, "[已脱敏]")
+	cleaned = core.RedactSecrets(cleaned)
 	runes := []rune(cleaned)
 	if len(runes) > 400 {
 		return string(runes[:400])
@@ -508,7 +502,7 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 		if v == nil {
 			return
 		}
-		if _, exists := payload[k]; ov || !exists {
+		if ov || payload[k] == nil {
 			payload[k] = *v
 		}
 	}
@@ -516,17 +510,18 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 	setFloat("top_p", tuning.TopP)
 	setFloat("presence_penalty", tuning.PresencePenalty)
 	if tuning.TopK != nil {
-		if _, exists := payload["top_k"]; ov || !exists {
+		if ov || payload["top_k"] == nil {
 			payload["top_k"] = *tuning.TopK
 		}
 	}
 	if tuning.MaxTokens != nil {
-		_, hasMT := payload["max_tokens"]
-		_, hasMCT := payload["max_completion_tokens"]
+		hasMT := payload["max_tokens"] != nil
+		hasMCT := payload["max_completion_tokens"] != nil
 		if ov {
 			delete(payload, "max_completion_tokens")
 			payload["max_tokens"] = *tuning.MaxTokens
 		} else if !hasMT && !hasMCT {
+			delete(payload, "max_completion_tokens")
 			payload["max_tokens"] = *tuning.MaxTokens
 		}
 	}
@@ -552,10 +547,10 @@ func ApplyTuningToChatPayload(payload map[string]any, tuning *RuntimeTuning) {
 			}
 			enabled = false
 		}
-		if _, ok := ctk["reasoning_effort"]; ov || !ok {
+		if ov || ctk["reasoning_effort"] == nil {
 			ctk["reasoning_effort"] = effort
 		}
-		if _, ok := ctk["enable_thinking"]; ov || !ok {
+		if ov || ctk["enable_thinking"] == nil {
 			ctk["enable_thinking"] = enabled
 		}
 		payload["chat_template_kwargs"] = ctk
@@ -569,32 +564,32 @@ func ApplyTuningToImagePayload(payload map[string]any, tuning *RuntimeTuning) {
 	}
 	ov := tuning.OverrideClient
 	if tuning.Steps != nil {
-		_, has1 := payload["steps"]
-		_, has2 := payload["num_inference_steps"]
+		has1 := payload["steps"] != nil
+		has2 := payload["num_inference_steps"] != nil
 		if ov || (!has1 && !has2) {
 			delete(payload, "num_inference_steps")
 			payload["steps"] = *tuning.Steps
 		}
 	}
 	if tuning.GuidanceScale != nil {
-		if _, ok := payload["guidance_scale"]; ov || !ok {
+		if ov || payload["guidance_scale"] == nil {
 			payload["guidance_scale"] = *tuning.GuidanceScale
 		}
 	}
 	if tuning.Seed != nil {
-		if _, ok := payload["seed"]; ov || !ok {
+		if ov || payload["seed"] == nil {
 			payload["seed"] = *tuning.Seed
 		}
 	}
 	if tuning.N != nil {
-		if _, ok := payload["n"]; ov || !ok {
+		if ov || payload["n"] == nil {
 			payload["n"] = *tuning.N
 		}
 	}
 	if w, h, ok := parseResolutionWH(tuning.Resolution); ok {
-		_, hasS := payload["size"]
-		_, hasW := payload["width"]
-		_, hasH := payload["height"]
+		hasS := payload["size"] != nil
+		hasW := payload["width"] != nil
+		hasH := payload["height"] != nil
 		if ov || (!hasS && !hasW && !hasH) {
 			payload["size"] = fmt.Sprintf("%dx%d", w, h)
 			payload["width"] = w
@@ -610,40 +605,40 @@ func ApplyTuningToVideoPayload(payload map[string]any, tuning *RuntimeTuning) {
 	}
 	ov := tuning.OverrideClient
 	if tuning.Frames != nil {
-		_, has1 := payload["frames"]
-		_, has2 := payload["num_frames"]
+		has1 := payload["frames"] != nil
+		has2 := payload["num_frames"] != nil
 		if ov || (!has1 && !has2) {
 			delete(payload, "num_frames")
 			payload["frames"] = *tuning.Frames
 		}
 	}
 	if tuning.FPS != nil {
-		if _, ok := payload["fps"]; ov || !ok {
+		if ov || payload["fps"] == nil {
 			payload["fps"] = *tuning.FPS
 		}
 	}
 	if tuning.Steps != nil {
-		_, has1 := payload["steps"]
-		_, has2 := payload["num_inference_steps"]
+		has1 := payload["steps"] != nil
+		has2 := payload["num_inference_steps"] != nil
 		if ov || (!has1 && !has2) {
 			delete(payload, "num_inference_steps")
 			payload["steps"] = *tuning.Steps
 		}
 	}
 	if tuning.GuidanceScale != nil {
-		if _, ok := payload["guidance_scale"]; ov || !ok {
+		if ov || payload["guidance_scale"] == nil {
 			payload["guidance_scale"] = *tuning.GuidanceScale
 		}
 	}
 	if tuning.Seed != nil {
-		if _, ok := payload["seed"]; ov || !ok {
+		if ov || payload["seed"] == nil {
 			payload["seed"] = *tuning.Seed
 		}
 	}
 	if w, h, ok := parseResolutionWH(tuning.Resolution); ok {
-		_, hasR := payload["resolution"]
-		_, hasW := payload["width"]
-		_, hasH := payload["height"]
+		hasR := payload["resolution"] != nil
+		hasW := payload["width"] != nil
+		hasH := payload["height"] != nil
 		if ov || (!hasR && !hasW && !hasH) {
 			payload["width"] = w
 			payload["height"] = h
@@ -664,7 +659,7 @@ func ApplyTuningToAudioPayload(payload map[string]any, tuning *RuntimeTuning) {
 		payload["voice"] = cleanVoice
 	}
 	if tuning.Speed != nil {
-		if _, ok := payload["speed"]; ov || !ok {
+		if ov || payload["speed"] == nil {
 			payload["speed"] = *tuning.Speed
 		}
 	}
@@ -673,15 +668,15 @@ func ApplyTuningToAudioPayload(payload map[string]any, tuning *RuntimeTuning) {
 		payload["response_format"] = rf
 	}
 	if tuning.Steps != nil {
-		_, has1 := payload["steps"]
-		_, has2 := payload["num_inference_steps"]
+		has1 := payload["steps"] != nil
+		has2 := payload["num_inference_steps"] != nil
 		if ov || (!has1 && !has2) {
 			delete(payload, "num_inference_steps")
 			payload["steps"] = *tuning.Steps
 		}
 	}
 	if tuning.Seed != nil {
-		if _, ok := payload["seed"]; ov || !ok {
+		if ov || payload["seed"] == nil {
 			payload["seed"] = *tuning.Seed
 		}
 	}

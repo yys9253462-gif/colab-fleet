@@ -207,7 +207,7 @@ func (s *Service) startOAuthPKCE(ctx context.Context, input PKCEStartInputBody, 
 		}
 		defer tx.Rollback()
 
-		boundStorage, bindErr := validateStorageBindingTx(ctx, tx, input.StorageAccountID, "")
+		boundStorage, bindErr := s.validateStorageBindingTx(ctx, tx, input.StorageAccountID, "")
 		if bindErr != nil {
 			return bindErr
 		}
@@ -632,8 +632,9 @@ func (s *Service) resolveValidAccountGrant(ctx context.Context, accountID, creds
 	if refreshed.RefreshToken != "" {
 		merged["refresh_token"] = refreshed.RefreshToken
 	}
-	if matchedSiteClient {
-		// 解除旧静态客户端密钥冻结，后续刷新始终跟随站点当前有效客户端密钥。
+	if matchedSiteClient && strings.TrimSpace(oauthCfg.ClientSecret) != "" {
+		// 仅在站点已配置有效客户端密钥时解除旧静态密钥冻结，使后续刷新始终跟随站点有效密钥；
+		// 站点密钥为空时保留账号密文自带的 client_secret，避免下次自动续期失败。
 		delete(merged, "client_secret")
 	}
 	merged["expires_at"] = formatISOUTC(refreshed.ExpiresAt)
@@ -686,12 +687,13 @@ func (s *Service) EnsureAccountAccess(ctx context.Context, accountID string) (ac
 	if s == nil || s.store == nil || s.store.SQL == nil {
 		return "", "", false, errors.New("账号服务尚未初始化")
 	}
+	accountID = strings.TrimSpace(accountID)
 	var credsEnc, proxyEnc string
 	var webManaged bool
 	if scanErr := s.store.SQL.QueryRowContext(
 		ctx,
 		`SELECT credentials_encrypted, proxy_encrypted, `+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL+" FROM accounts WHERE id = ?",
-		strings.TrimSpace(accountID),
+		accountID,
 	).Scan(&credsEnc, &proxyEnc, &webManaged); scanErr != nil {
 		return "", "", false, fmt.Errorf("未找到账号 %s 凭据记录: %w", accountID, scanErr)
 	}

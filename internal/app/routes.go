@@ -143,11 +143,19 @@ func (a *Application) mountRoutes() {
 			OperationID: "stream-racer-events", Method: "GET", Path: "/api/racer/stream", Summary: "订阅抢卡任务事件（使用一次性票据或管理员会话）",
 			Parameters: []*huma.Param{
 				{Name: "ticket", In: "query", Schema: &huma.Schema{Type: "string"}},
+				{Name: "mode", In: "query", Schema: &huma.Schema{Type: "string", Enum: []any{"live", "simulation"}}},
+				{Name: "last_event_id", In: "query", Schema: &huma.Schema{Type: "string"}},
 				{Name: "replay", In: "query", Schema: &huma.Schema{Type: "integer"}},
 				{Name: "once", In: "query", Schema: &huma.Schema{Type: "boolean"}},
 				{Name: "Authorization", In: "header", Schema: &huma.Schema{Type: "string"}},
+				{Name: "Last-Event-ID", In: "header", Schema: &huma.Schema{Type: "string"}},
 			},
-			Responses: map[string]*huma.Response{"200": {Description: "抢卡事件流", Content: map[string]*huma.MediaType{"text/event-stream": {Schema: &huma.Schema{Type: "string"}}}}, "401": {Description: "会话或票据无效"}, "503": {Description: "服务正在退出"}},
+			Responses: map[string]*huma.Response{
+				"200": {Description: "抢卡事件流", Content: map[string]*huma.MediaType{"text/event-stream": {Schema: &huma.Schema{Type: "string"}}}},
+				"401": {Description: "会话或票据无效"},
+				"429": {Description: "实时事件流并发连接已达上限"},
+				"503": {Description: "服务正在退出"},
+			},
 		})
 		if a.Racer != nil {
 			racer.MountSSE(r, a.Racer, a.Auth)

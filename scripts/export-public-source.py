@@ -191,10 +191,14 @@ def archive_release(ref, version, destination):
                               cwd=ROOT, stdout=subprocess.DEVNULL).returncode:
                 raise ValueError("请从有官方 colab-fleet 远端的公开工作树构建项目源码包")
             commit = resolve_commit(ref)
-            if resolve_commit("HEAD") != commit or subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT).returncode:
-                raise ValueError("公开工作树有未提交的源码变化，或构建期间提交发生变动")
-            if subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=ROOT):
-                raise ValueError("公开工作树存在未跟踪文件，请在干净工作树构建")
+            if resolve_commit("HEAD") != commit:
+                raise ValueError("公开工作树构建期间提交发生变动")
+            status_out = subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=normal"],
+                cwd=ROOT,
+            )
+            if status_out.strip():
+                raise ValueError("公开工作树存在未提交改动、行尾变化或未跟踪文件，请在干净工作树构建")
             tag_ref = f"refs/tags/{tag}"
             if subprocess.run(["git", "show-ref", "--verify", "--quiet", tag_ref], cwd=ROOT).returncode == 0:
                 if resolve_commit(tag_ref) != commit:

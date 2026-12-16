@@ -65,6 +65,10 @@ func (p *CLIProfile) AllocateZeroCUT4(ctx context.Context, name, registeredEmail
 	if !strings.EqualFold(identity.Email, registeredEmail) {
 		return nil, 0, errors.New("CLI 环境已切换账号，未提交 T4 申请")
 	}
+	local, err := direct.localSessionIndex()
+	if err != nil {
+		return nil, 0, fmt.Errorf("无法核对本地 CLI 会话，未提交 T4 申请：%w", err)
+	}
 	before, err := direct.sessions(ctx)
 	if err != nil {
 		return nil, 0, fmt.Errorf("无法核对已有 CLI 会话，未提交 T4 申请：%w", err)
@@ -87,7 +91,7 @@ func (p *CLIProfile) AllocateZeroCUT4(ctx context.Context, name, registeredEmail
 	if usage.ConsumptionRateHourly == 0 {
 		baseline = &cliBillingBaseline{known: map[string]string{}}
 	}
-	session, err := direct.allocateDirectLocked(ctx, name, "T4", false, receipt, before, baseline)
+	session, err := direct.allocateDirectLocked(ctx, name, "T4", false, receipt, before, local, baseline)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -35,6 +35,9 @@ func extractAPIKey(r *http.Request) string {
 // GET /mcp 默认隐藏工具清单，且对 Accept: text/event-stream 的 SSE 探测按规范返回 405 Method Not Allowed。
 // 当构造 Service 时注入了 KeyVerifier，POST /mcp 将严格核验网关密钥与 mcp 作用域。
 func MountMCP(r chi.Router, svc *Service) {
+	if r == nil {
+		return
+	}
 	r.Get("/mcp", func(w http.ResponseWriter, req *http.Request) {
 		if strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/event-stream") {
 			w.Header().Set("Allow", http.MethodPost)
@@ -60,13 +63,20 @@ func MountMCP(r chi.Router, svc *Service) {
 	})
 
 	r.Post("/mcp", func(w http.ResponseWriter, req *http.Request) {
+		if svc == nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(rpcErr(nil, -32000, "MCP 服务尚未初始化，请稍后重试"))
+			return
+		}
 		started := time.Now()
 		clientSource := extractMCPClientSource(req, svc.originSettings)
 		var keyID string
 		readOnly := false
 		if svc.verifyScopedKey != nil || svc.verifyKey != nil {
-			// VER-P2-06：在调用鉴权查库前先对高频匿名/无效密钥来源 IP 实施前置限流，阻断公网扫描放大数据库读压。
-			if allowed, retrySec := svc.allowAnonAuthAttempt(clientSource); !allowed {
+			// VER-P2-06：在调用鉴权查库前按来源 IP 校验失败配额并申请在途并发查库槽位，阻断公网并发扫描穿透数据库。
+			allowed, retrySec, releaseAuth := svc.acquireAnonAuthAttempt(clientSource)
+			if !allowed {
 				errMsg := "来源地址鉴权失败过于频繁，请稍后重试"
 				svc.recordMCPAuditWithSource(req.Context(), clientSource, "", "mcp.auth", http.StatusTooManyRequests, time.Since(started).Milliseconds(), errMsg)
 				w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -85,17 +95,29 @@ func MountMCP(r chi.Router, svc *Service) {
 			rawKey := extractAPIKey(req)
 			var statusCode int
 			var err error
-			if svc.verifyScopedKey != nil {
-				keyID, readOnly, statusCode, err = svc.verifyScopedKey(req.Context(), rawKey)
-			} else {
-				keyID, statusCode, err = svc.verifyKey(req.Context(), rawKey, "mcp")
-			}
+			// 槽位仅覆盖鉴权查库阶段，查库结束立即释放或原子转为失败计数，不影响长耗时工具调用。
+			func() {
+				authFailed := false
+				defer func() {
+					releaseAuth(authFailed)
+				}()
+				if svc.verifyScopedKey != nil {
+					keyID, readOnly, statusCode, err = svc.verifyScopedKey(req.Context(), rawKey)
+				} else {
+					keyID, statusCode, err = svc.verifyKey(req.Context(), rawKey, "mcp")
+				}
+				if err != nil {
+					if statusCode <= 0 {
+						statusCode = http.StatusUnauthorized
+					}
+					if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
+						authFailed = true
+					}
+				}
+			}()
 			if err != nil {
 				if statusCode <= 0 {
 					statusCode = http.StatusUnauthorized
-				}
-				if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-					svc.recordAnonAuthFailure(clientSource)
 				}
 				safeErrMsg := sanitizePublicAuthError(statusCode, err.Error())
 				svc.recordMCPAuditWithSource(req.Context(), clientSource, keyID, "mcp.auth", statusCode, time.Since(started).Milliseconds(), safeErrMsg)
@@ -163,9 +185,9 @@ func MountMCP(r chi.Router, svc *Service) {
 	})
 }
 
-// sanitizePublicAuthError 防止底层数据库/SQL 报错原文经公网鉴权失败响应外泄。
+// sanitizePublicAuthError 防止底层数据库/SQL 报错原文及敏感凭据经公网鉴权失败响应外泄。
 func sanitizePublicAuthError(statusCode int, raw string) string {
-	clean := truncateValidUTF8(raw, maxMCPAuditErrRunes)
+	clean := truncateValidUTF8(redactSensitiveErrorText(raw), maxMCPAuditErrRunes)
 	if statusCode >= http.StatusInternalServerError {
 		return "网关鉴权存储暂不可用，请稍后重试"
 	}

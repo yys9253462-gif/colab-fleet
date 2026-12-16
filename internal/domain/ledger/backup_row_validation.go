@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/catalog"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 const (
@@ -26,6 +27,10 @@ const (
 	maxBackupRecipeDiskGB = 2000.0
 	// maxBackupPresetNameRunes 与抢卡预设接口（racer/presets.go）保持 60 字上限一致。
 	maxBackupPresetNameRunes = 60
+	// 工作台书签字段字符数上限，与工作台领域接口（workbench/snippets.go）保持完全一致。
+	maxBackupSnippetTitleRunes       = 80
+	maxBackupSnippetCommandRunes     = 4096
+	maxBackupSnippetDescriptionRunes = 240
 )
 
 var (
@@ -79,13 +84,82 @@ func (p BackupPresetItem) restoreIssue() string {
 	return ""
 }
 
+// normalizeBackupSnippetCategory 将工作台书签分类归一化为标准小写白名单标识（空串回落为通用分类）。
+func normalizeBackupSnippetCategory(raw string) (string, bool) {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	switch clean {
+	case "":
+		return "general", true
+	case "general", "gpu", "model", "network", "cleanup":
+		return clean, true
+	default:
+		return "", false
+	}
+}
+
+// validateBackupSiteTitle 校验备份系统设置中的站点标题合法性（允许空串表示恢复时保留目标站原值）。
+func validateBackupSiteTitle(title string) string {
+	if hasDisallowedBackupControl(title, false) {
+		return "站点标题包含非法控制字符"
+	}
+	if utf8.RuneCountInString(title) > 60 {
+		return "站点标题不能超过 60 个字符"
+	}
+	return ""
+}
+
+// validateBackupMode 校验备份系统设置中的运行模式合法性（允许空串）。
+func validateBackupMode(mode string) string {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m != "" && m != "live" && m != "simulation" {
+		return "运行模式不合法"
+	}
+	return ""
+}
+
+// validateBackupReconcileInterval 校验备份系统设置中的账单对账周期合法性（允许 0 表示忽略）。
+func validateBackupReconcileInterval(sec int) string {
+	if sec != 0 && (sec < 60 || sec > 86400) {
+		return "对账周期超出 60~86400 合法范围"
+	}
+	return ""
+}
+
+// validateBackupKeepAliveInterval 校验备份系统设置中的默认保活周期合法性（允许 0 表示忽略）。
+func validateBackupKeepAliveInterval(sec int) string {
+	if sec != 0 && (sec < 60 || sec > 1800) {
+		return "默认保活周期超出 60~1800 合法范围"
+	}
+	return ""
+}
+
+// validateBackupGatewayConfig 按与网关配置接口一致的上下限校验网关策略分节，返回归一化路由策略与中文错误原因。
+func validateBackupGatewayConfig(gw BackupGatewayConfigSection) (string, string) {
+	normalized, ok := core.NormalizeRoutingStrategy(gw.RoutingStrategy)
+	if !ok {
+		return "", "网关路由策略不受支持"
+	}
+	// 与网关配置接口的上下限保持一致，防止导入手改快照造成重试风暴或超长超时。
+	if gw.CircuitBreakerThreshold < 1 || gw.CircuitBreakerThreshold > 50 ||
+		gw.CircuitBreakerCooldownSeconds < 5 || gw.CircuitBreakerCooldownSeconds > 3600 ||
+		gw.MaxRetries < 0 || gw.MaxRetries > 10 ||
+		gw.TimeoutSeconds < 5 || gw.TimeoutSeconds > 3600 {
+		return "", "网关熔断或超时参数越界"
+	}
+	return normalized, ""
+}
+
 func (sn BackupSnippetItem) restoreIssue() string {
+	cleanID := strings.TrimSpace(sn.ID)
+	cleanTitle := strings.TrimSpace(sn.Title)
+	cleanCmd := strings.TrimSpace(sn.Command)
+	cleanDesc := strings.TrimSpace(sn.Description)
 	switch {
-	case strings.TrimSpace(sn.ID) == "":
+	case cleanID == "":
 		return "缺少编号"
-	case strings.TrimSpace(sn.Title) == "":
+	case cleanTitle == "":
 		return "缺少标题"
-	case strings.TrimSpace(sn.Command) == "":
+	case cleanCmd == "":
 		return "缺少命令内容"
 	case hasDisallowedBackupControl(sn.ID, false) ||
 		hasDisallowedBackupControl(sn.Title, false) ||
@@ -93,6 +167,15 @@ func (sn BackupSnippetItem) restoreIssue() string {
 		hasDisallowedBackupControl(sn.Command, true) ||
 		hasDisallowedBackupControl(sn.Description, true):
 		return "包含非法控制字符"
+	case utf8.RuneCountInString(cleanTitle) > maxBackupSnippetTitleRunes:
+		return "标题不能超过 80 个字符"
+	case utf8.RuneCountInString(cleanCmd) > maxBackupSnippetCommandRunes:
+		return "命令内容不能超过 4096 个字符"
+	case utf8.RuneCountInString(cleanDesc) > maxBackupSnippetDescriptionRunes:
+		return "用途说明不能超过 240 个字符"
+	}
+	if _, ok := normalizeBackupSnippetCategory(sn.Category); !ok {
+		return "分类不在合法白名单内"
 	}
 	return ""
 }
@@ -338,10 +421,47 @@ func containsNULAny(v any) bool {
 	return false
 }
 
+// splitBackupKeyWords 将配置键按驼峰、下划线、连字符与点号拆分为小写词段，用于区分凭据令牌与模型词元参数。
+func splitBackupKeyWords(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	var words []string
+	var buf []rune
+	runes := []rune(s)
+	flush := func() {
+		if len(buf) > 0 {
+			words = append(words, strings.ToLower(string(buf)))
+			buf = buf[:0]
+		}
+	}
+	for i, r := range runes {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			flush()
+			continue
+		}
+		if len(buf) > 0 && unicode.IsUpper(r) {
+			prev := runes[i-1]
+			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				flush()
+			}
+		}
+		buf = append(buf, unicode.ToLower(r))
+	}
+	flush()
+	return words
+}
+
+// isSensitiveBackupKey 判断配置键是否属于敏感凭据键；排除大语言模型词元计数与分词器类非凭据配置键。
 func isSensitiveBackupKey(keyHint string) bool {
 	lk := strings.ToLower(strings.TrimSpace(keyHint))
+	if lk == "" {
+		return false
+	}
 	for _, kw := range []string{
-		"token", "secret", "password", "passwd",
+		"secret", "password", "passwd",
 		"api_key", "apikey", "credential", "cookie",
 		"authorization", "private_key", "access_key",
 	} {
@@ -349,14 +469,96 @@ func isSensitiveBackupKey(keyHint string) bool {
 			return true
 		}
 	}
-	return false
+	if !strings.Contains(lk, "token") {
+		return false
+	}
+	words := splitBackupKeyWords(keyHint)
+	// 排除仅因分词器拼写（tokenizer/tokenize 等）带出子串的键，但保留同时包含独立令牌词段的键。
+	rest := make([]string, 0, len(words))
+	hasTokenWord := false
+	for _, w := range words {
+		switch w {
+		case "tokenizer", "tokenizers", "tokenize", "tokenization":
+			continue
+		}
+		rest = append(rest, w)
+		if strings.Contains(w, "token") {
+			hasTokenWord = true
+		}
+	}
+	if !hasTokenWord {
+		return false
+	}
+	// 含明确凭据语境词段时一律严格脱敏（含复数令牌集合与身份令牌）。
+	for i, w := range rest {
+		switch w {
+		case "auth", "api", "access", "refresh", "bearer", "session", "oauth", "csrf",
+			"hf", "huggingface", "github", "gh", "bot", "webhook", "nexus", "colab",
+			"proxy", "client", "user", "admin", "login", "private", "personal", "pat", "jwt":
+			return true
+		case "id":
+			if i+1 < len(rest) && (rest[i+1] == "token" || rest[i+1] == "tokens") {
+				return true
+			}
+		}
+	}
+	// 排除词元计数、上下文上限、吞吐速率与特殊词元编号等非凭据大语言模型配置键。
+	for i, w := range rest {
+		if w == "tokens" {
+			return false
+		}
+		if w == "token" {
+			if i > 0 {
+				switch rest[i-1] {
+				case "max", "min", "num", "n", "prompt", "completion", "input", "output", "total", "batch", "batched",
+					"eos", "bos", "pad", "unk", "sep", "cls", "mask", "stop", "special":
+					return false
+				}
+			}
+			if i+1 < len(rest) {
+				switch rest[i+1] {
+				case "limit", "limits", "count", "counts", "budget", "len", "length", "size",
+					"window", "rate", "speed", "cost", "price", "id", "ids", "healing", "dropout", "merging":
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func sanitizeBackupString(raw string) (string, bool) {
 	out := backupSecretTokenRe.ReplaceAllString(raw, "[已脱敏]")
 	out = backupURLCredRe.ReplaceAllString(out, "${1}://***@")
-	out = backupInlineSecretAssignRe.ReplaceAllString(out, "${1}=${2}[已脱敏]${4}")
+	out = replaceInlineBackupSecrets(out)
 	return out, out != raw
+}
+
+func replaceInlineBackupSecrets(raw string) string {
+	matches := backupInlineSecretAssignRe.FindAllStringSubmatchIndex(raw, -1)
+	if len(matches) == 0 {
+		return raw
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		key := raw[m[2]:m[3]]
+		if !isSensitiveBackupKey(key) {
+			continue
+		}
+		b.WriteString(raw[last:m[0]])
+		b.WriteString(key)
+		b.WriteByte('=')
+		b.WriteString(raw[m[4]:m[5]])
+		b.WriteString("[已脱敏]")
+		b.WriteString(raw[m[8]:m[9]])
+		last = m[1]
+	}
+	if last == 0 {
+		return raw
+	}
+	b.WriteString(raw[last:])
+	return b.String()
 }
 
 func sanitizeBackupAny(v any, keyHint string) (any, bool) {

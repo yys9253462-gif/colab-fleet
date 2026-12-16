@@ -373,8 +373,12 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		s.releaseLoginReservationCtx(ctx, source)
 		return err
 	}
-	keepHash := core.HashToken(strings.TrimSpace(keepRawToken))
-	nowISO := core.UTCNowISO()
+	keepToken := strings.TrimSpace(keepRawToken)
+	keepHash := ""
+	if keepToken != "" {
+		keepHash = core.HashToken(keepToken)
+	}
+	var nowISO string
 	var revokedSessions int64
 
 	// 仅在提交和修订登记期间互斥。包括驱动异常在内的所有退出路径都释放锁。
@@ -386,6 +390,7 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 		// 严格保持全局统一锁序：admin_auth -> admin_sessions -> control_stream_tickets（与 RecoverAdminPassword 对齐防 AB-BA 死锁）。
 		commitErr := db.RunWithRetry(ctx, 5, func() error {
 			revokedSessions = 0
+			nowISO = core.UTCNowISO()
 			tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 			if txErr != nil {
 				return txErr
@@ -409,7 +414,17 @@ func (s *Service) ChangePassword(ctx context.Context, currentPassword, newPasswo
 				return ErrInvalidCredentials
 			}
 			if keepHash != "" {
+				// 锁住 admin_auth 后在事务内复核调用方自身会话仍未吊销且未过期，阻断 PBKDF2 窗口内的已失效会话改密并反杀正常会话。
+				if verifyErr := s.verifyCallerSessionTx(ctx, tx, keepHash, nowISO, true); verifyErr != nil {
+					return verifyErr
+				}
 				revRes, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND token_hash <> ?`, nowISO, keepHash)
+				if execErr != nil {
+					return execErr
+				}
+				revokedSessions, _ = revRes.RowsAffected()
+			} else {
+				revRes, execErr := tx.ExecContext(ctx, `UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0`, nowISO)
 				if execErr != nil {
 					return execErr
 				}

@@ -42,6 +42,8 @@ function Show-Sample([string]$file) {
 function Trigger-Loaded {
     $window.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.FrameworkElement]::LoadedEvent))
 }
+$savedLocalAppDataEnv = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = $directory
 try {
     $ui = $source.Replace("[Environment]::GetFolderPath('LocalApplicationData')", '$PSScriptRoot')
     if ($ui -eq $source) { throw '无法确认测试窗口使用独立目录' }
@@ -187,7 +189,22 @@ Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
         if ($opened.Count -ne 6) { throw '更新窗口无法手动打开面板' }
         $session.Wake.Dispose()
 
-        # 验证 working 阶段允许用户经确认安全取消并关闭窗口，而非死禁关闭（16-WQA-08）。
+        # 验证仅覆写 %LOCALAPPDATA% 时 Get-NativeSignalDirectory 与 Get-NativeWindowSignal 自动跟随（对齐 os.UserCacheDir）。
+        $customLocal = Join-Path $directory 'portable-local'
+        $env:LOCALAPPDATA = $customLocal
+        try {
+            $expectedData = [IO.Path]::GetFullPath((Join-Path (Join-Path $customLocal 'ColabNexus') 'data'))
+            if ((Get-NativeSignalDirectory '') -cne $expectedData) {
+                throw "覆写 LOCALAPPDATA 后默认数据目录未对齐：实际 $(Get-NativeSignalDirectory '') 期望 $expectedData"
+            }
+            if ((Get-NativeWindowSignal '') -cne (Get-NativeWindowSignal $expectedData)) {
+                throw '覆写 LOCALAPPDATA 后默认原生唤醒事件与显式 DataDir 不一致'
+            }
+        } finally {
+            $env:LOCALAPPDATA = $directory
+        }
+
+        # 验证 working 阶段弹窗确认前暂停 DispatcherTimer，且若期间状态已变为 ready 则取消关窗并不覆写状态。
         foreach ($f in 'once','finish','lost','restart') {
             $p = Join-Path $directory $f
             if ([IO.File]::Exists($p)) { [IO.File]::Delete($p) }
@@ -196,30 +213,90 @@ Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
         [IO.File]::WriteAllText((Join-Path $directory 'once'), '1')
         . $uiFile
         function Start-Process { param([string]$FilePath) $opened.Add($FilePath) }
+        $script:windowTimer = [Windows.Threading.DispatcherTimer]::new()
+        $script:windowTimer.Interval = [TimeSpan]::FromSeconds(10)
+        $script:windowTimer.Start()
         Trigger-Loaded
         Wait-For { $session.Mode -eq 'working' -and $session.Worker -and $controls.Message.Text -match 'ipython' }
-        function Confirm-CancelWorkingClose { return $false }
+        $script:timerPausedDuringDialog = $false
+        function Confirm-CancelWorkingClose {
+            $script:timerPausedDuringDialog = -not $script:windowTimer.IsEnabled
+            return $false
+        }
         $denyArgs = [ComponentModel.CancelEventArgs]::new($false)
         $closingMethod = [Windows.Window].GetMethod('OnClosing', [Reflection.BindingFlags]'Instance,NonPublic')
         $closingMethod.Invoke($window, @($denyArgs))
+        if (-not $script:timerPausedDuringDialog -or -not $script:windowTimer.IsEnabled) {
+            throw 'working 弹窗确认期间未暂停定时器，或取消后未恢复定时器'
+        }
         if (-not $denyArgs.Cancel -or $session.Mode -ne 'working' -or -not $session.Worker -or $session.Worker.HasExited) {
             throw 'working 阶段用户取消关窗确认后，应继续保留窗口和工作进程'
         }
+        # 模拟确认框期间后台状态已转为 ready：即使返回 Yes，也不得覆写 ready 状态或强制关窗。
+        function Confirm-CancelWorkingClose {
+            $session.Mode = 'ready'
+            return $true
+        }
+        $readyRaceArgs = [ComponentModel.CancelEventArgs]::new($false)
+        $closingMethod.Invoke($window, @($readyRaceArgs))
+        if (-not $readyRaceArgs.Cancel -or $session.Mode -ne 'ready' -or -not $script:windowTimer.IsEnabled) {
+            throw '弹窗期间状态转为 ready 后仍被错误取消或强制关闭'
+        }
+        $session.Mode = 'working'
         function Confirm-CancelWorkingClose { return $true }
         $allowArgs = [ComponentModel.CancelEventArgs]::new($false)
         $closingMethod.Invoke($window, @($allowArgs))
         if ($allowArgs.Cancel -or $session.Mode -ne 'cancelled') {
             throw 'working 阶段用户确认关闭后，窗口不应再强制拦截关闭'
         }
+        $script:windowTimer.Stop()
         $workerId = $session.Worker.Id
         Close-Launcher
         if ($session.Worker -or $session.Lock) { throw 'working 阶段用户确认关窗后未清理工作进程或安装锁' }
         if (Get-Process -Id $workerId -ErrorAction SilentlyContinue) { throw 'working 阶段确认关窗后工作进程仍残留' }
+
+        # 验证 Start-WindowWorkerProcess 绑定 Win32 Job Object：强制回收父工作进程时同步终止孙进程树无孤儿残留。
+        $grandChildPidFile = Join-Path $directory 'grandchild.pid'
+        $treeScript = @"
+param([switch]`$GuiWorker)
+`$child = Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru
+[IO.File]::WriteAllText('$($grandChildPidFile.Replace("'","''"))', [string]`$child.Id)
+Start-Sleep -Seconds 60
+"@
+        [IO.File]::WriteAllText($stub, $treeScript, $utf8)
+        $treeInfo = [Diagnostics.ProcessStartInfo]::new()
+        $treeInfo.FileName = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+        $treeInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + $stub + '" -GuiWorker'
+        $treeInfo.UseShellExecute = $false; $treeInfo.CreateNoWindow = $true
+        $treeInfo.RedirectStandardInput = $true; $treeInfo.RedirectStandardOutput = $true; $treeInfo.RedirectStandardError = $true
+        $treeWorker = Start-WindowWorkerProcess $treeInfo
+        $grandChildId = 0
+        try {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while ($watch.Elapsed.TotalSeconds -lt 10 -and -not (Test-Path -LiteralPath $grandChildPidFile)) {
+                Start-Sleep -Milliseconds 50
+            }
+            if (-not (Test-Path -LiteralPath $grandChildPidFile)) { throw '测试孙进程未能启动' }
+            $grandChildId = [int]([IO.File]::ReadAllText($grandChildPidFile).Trim())
+            if (-not (Get-Process -Id $grandChildId -ErrorAction SilentlyContinue)) { throw '测试孙进程未处于运行态' }
+            Stop-WindowWorker $treeWorker
+            Start-Sleep -Milliseconds 200
+            if (Get-Process -Id $grandChildId -ErrorAction SilentlyContinue) {
+                throw "取消关窗回收工作进程后孙进程（PID=$grandChildId）仍滞留后台成孤儿"
+            }
+        } finally {
+            if ($grandChildId -gt 0) {
+                $leftover = Get-Process -Id $grandChildId -ErrorAction SilentlyContinue
+                if ($leftover) { try { $leftover.Kill() } catch {} }
+            }
+            if ([IO.File]::Exists($grandChildPidFile)) { [IO.File]::Delete($grandChildPidFile) }
+        }
     } finally {
         $env:COLAB_NEXUS_DATA_DIR = $savedDataDirEnv
     }
-    Write-Host '通过：无点击首启、锁、重复事件、打开地址、后台依赖、错误恢复、日志过滤、关闭、重启、原生模式、多目录事件隔离和取消关窗。'
+    Write-Host '通过：无点击首启、锁、重复事件、打开地址、后台依赖、错误恢复、日志过滤、关闭、重启、原生模式、多目录事件隔离、LOCALAPPDATA 对齐、定时暂停复核和进程树回收。'
 } finally {
+    $env:LOCALAPPDATA = $savedLocalAppDataEnv
     if ($heldLock) { $heldLock.Dispose() }
     [IO.File]::WriteAllText((Join-Path $directory 'finish'),'1')
     if (Get-Command Close-Launcher -CommandType Function -ErrorAction SilentlyContinue) { Close-Launcher }
@@ -228,5 +305,5 @@ Emit 'ready' 'ready' '重复就绪' 'http://127.0.0.1:18765/'
         if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
     }
     if ([IO.Directory]::Exists((Join-Path $directory 'ColabNexus'))) { [IO.Directory]::Delete((Join-Path $directory 'ColabNexus')) }
-    [IO.Directory]::Delete($directory)
+    [IO.Directory]::Delete($directory, $true)
 }

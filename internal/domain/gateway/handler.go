@@ -266,6 +266,9 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 			if errors.Is(err, ErrKeyNotFound) {
 				return nil, huma.Error404NotFound(err.Error())
 			}
+			if errors.Is(err, ErrInvalidRequest) {
+				return nil, huma.Error400BadRequest(err.Error())
+			}
 			return nil, huma.Error500InternalServerError("轮换网关密钥失败")
 		}
 		return &keyCreateOut{Body: res}, nil

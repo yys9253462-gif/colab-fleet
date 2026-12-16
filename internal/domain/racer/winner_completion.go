@@ -62,18 +62,26 @@ func (c *continuousRun) setWinnerReleasing(active bool) error {
 }
 
 func (c *continuousRun) recoveryRemaining() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.owned == nil {
+		return 0
+	}
 	return c.owned.WonAt.Add(winnerRecoveryLimit).Sub(c.svc.nowUTC())
 }
 
 // 补登记达到期限时只结束本地任务。写库临时失败时保留所有权并等数据库恢复，不能静默丢掉告警。
 func (c *continuousRun) finishUnlocated(reason string) bool {
-	root := c.svc.shutdownContext()
+	root := c.winnerContext()
 	for root.Err() == nil {
 		ctx, cancel := context.WithTimeout(root, 5*time.Second)
 		err := c.svc.endPendingWinner(ctx, c.id, c, reason)
 		cancel()
 		if err == nil {
-			return c.owned == nil
+			c.mu.Lock()
+			cleared := c.owned == nil
+			c.mu.Unlock()
+			return cleared
 		}
 		if errors.Is(err, ErrTaskConflict) || errors.Is(err, ErrTaskNotFound) || !sleepWithCancel(root, 5*time.Second) {
 			return false
@@ -92,6 +100,7 @@ func (s *Service) endPendingWinner(ctx context.Context, id string, run *continuo
 type inactiveWinner struct {
 	mode, owner, beat string
 	lease             int64
+	fallbackAt        time.Time
 }
 
 func (old *inactiveWinner) expired(p *pendingWinner, now time.Time) bool {
@@ -104,11 +113,14 @@ func (old *inactiveWinner) expired(p *pendingWinner, now time.Time) bool {
 	}
 	since := p.WonAt
 	if since.IsZero() {
-		// v2.2.42 未记录 WonAt。失联后再保留完整的补登记期限。
-		if !valid {
+		// v2.2.42 未记录 WonAt。失联后优先按最后心跳、否则回退按日志末尾时间或创建时间保留完整补登记期限。
+		if valid {
+			since = lastBeat
+		} else if !old.fallbackAt.IsZero() {
+			since = old.fallbackAt
+		} else {
 			return false
 		}
-		since = lastBeat
 	}
 	return !now.Before(since.Add(winnerRecoveryLimit))
 }
@@ -122,9 +134,9 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 			return err
 		}
 		defer tx.Rollback()
-		var mode, status, owner, raw, logs, savedTail string
+		var mode, status, owner, raw, logs, savedTail, createdAt string
 		var pending bool
-		err = tx.QueryRowContext(ctx, `SELECT mode,status,owner_id,review_json,logs_json,logs_tail_json,CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END FROM racer_tasks WHERE id=?`, id).Scan(&mode, &status, &owner, &raw, &logs, &savedTail, &pending)
+		err = tx.QueryRowContext(ctx, `SELECT mode,status,owner_id,review_json,logs_json,logs_tail_json,COALESCE(created_at,''),CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END FROM racer_tasks WHERE id=?`, id).Scan(&mode, &status, &owner, &raw, &logs, &savedTail, &createdAt, &pending)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrTaskNotFound
 		}
@@ -141,12 +153,38 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		p := cp.Owned
 		actor := "system"
 		now := s.nowUTC()
+		var entries []RacerLogEntry
+		logsCorrupt := false
+		if err := json.Unmarshal([]byte(logs), &entries); err != nil {
+			logsCorrupt = true
+			// 非关键历史损坏不能卡住退场，优先保留独立存储的日志尾部。
+			entries = nil
+			if json.Unmarshal([]byte(savedTail), &entries) != nil {
+				entries = nil
+			}
+		}
 		if old != nil {
 			active, e := core.ReadRuntimeMode(ctx, tx, s.mode)
 			if e != nil {
 				return e
 			}
-			if old.mode != mode || old.owner != owner || mode == string(active) || !old.expired(p, now) {
+			checkOld := *old
+			if checkOld.fallbackAt.IsZero() {
+				var latestLog time.Time
+				for _, item := range entries {
+					for _, rawTS := range []string{item.Timestamp, item.LastTimestamp} {
+						if ts, ok := core.ParseUTCTimestamp(rawTS); ok && ts.After(latestLog) && !ts.After(now) {
+							latestLog = ts
+						}
+					}
+				}
+				if !latestLog.IsZero() {
+					checkOld.fallbackAt = latestLog
+				} else if ts, ok := core.ParseUTCTimestamp(createdAt); ok {
+					checkOld.fallbackAt = ts
+				}
+			}
+			if checkOld.mode != mode || checkOld.owner != owner || mode == string(active) || !checkOld.expired(p, now) {
 				return ErrTaskConflict
 			}
 		} else if run == nil {
@@ -170,13 +208,7 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		msg := fmt.Sprintf("胜卡端点 %s，%s。", p.Claim.Endpoint, reason)
 		msg += "未确认云端已停止，请到 Colab 管理会话人工核对计费。"
 		ev = RacerLogEntry{Mode: mode, TaskID: id, Type: "review_alert", AccountID: p.AccountID, Message: msg, Timestamp: now.Format(time.RFC3339Nano)}
-		var entries []RacerLogEntry
-		if err := json.Unmarshal([]byte(logs), &entries); err != nil {
-			// 非关键历史损坏不能卡住退场，优先保留独立存储的日志尾部。
-			entries = nil
-			if json.Unmarshal([]byte(savedTail), &entries) != nil {
-				entries = nil
-			}
+		if logsCorrupt {
 			ev.Message += " 原任务日志损坏，已保留可读取的记录。"
 		}
 		entries = taskLogTail(append(entries, ev), MaxTaskLogEntries)
@@ -217,7 +249,7 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 			update += `,status='queued',owner_id='',owner_heartbeat_at=NULL,
 				suspend_requested=CASE WHEN suspend_requested=0 THEN -1 ELSE suspend_requested END`
 		}
-		update += ` WHERE id=? AND mode=? AND owner_id=? AND status=? AND review_json=? AND ` + pendingWinnerSQL
+		update += ` WHERE id=? AND mode=? AND owner_id=? AND status=? AND review_json=? AND ` + PendingWinnerSQL
 		args = append(args, id, mode, owner, status, raw)
 		if old != nil {
 			update += ` AND COALESCE(owner_heartbeat_at,'')=? AND suspend_requested=?`
@@ -251,6 +283,11 @@ func (s *Service) completePendingWinner(ctx context.Context, id string, run *con
 		run.owned = nil
 		run.records = resumed.Accounts
 		run.mu.Unlock()
+	}
+	if resumed == nil {
+		// 待登记胜卡已彻底结清或被管理员放弃：立即唤醒本机与集群其他副本的收尾协程，防止长期占用 activeLogs 报 409。
+		s.cancelLocalWinner(id)
+		s.publishWinnerSettled(ctx, id)
 	}
 	s.publishTaskEvent(ctx, ev, false)
 	return nil

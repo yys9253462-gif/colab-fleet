@@ -132,30 +132,82 @@ export const useUiStore = defineStore("ui", () => {
   applyFontScaleToDocument(fontScale.value);
   applyDensityToDocument(density.value);
 
+  const syncedFromStorage: {
+    darkMode: boolean | null;
+    density: UiDensity | null;
+    fontScale: number | null;
+  } = { darkMode: null, density: null, fontScale: null };
+
   watch(darkMode, (val) => {
-    safeLocal.setItem(THEME_STORAGE_KEY, val ? "dark" : "light");
+    if (syncedFromStorage.darkMode === val) {
+      syncedFromStorage.darkMode = null;
+    } else {
+      safeLocal.setItem(THEME_STORAGE_KEY, val ? "dark" : "light");
+    }
     applyThemeClass(val);
   });
 
   watch(density, (val) => {
-    safeLocal.setItem(DENSITY_STORAGE_KEY, val);
+    if (syncedFromStorage.density === val) {
+      syncedFromStorage.density = null;
+    } else {
+      safeLocal.setItem(DENSITY_STORAGE_KEY, val);
+    }
     applyDensityToDocument(val);
   });
 
   if (typeof window !== "undefined") {
-    const syncPrivacy = (event: StorageEvent) => {
-      if (event.key !== PRIVACY_STORAGE_KEY && event.key !== null) return;
+    const syncAppearanceAcrossTabs = (event: StorageEvent) => {
+      const key = event.key;
+      if (
+        key !== null &&
+        key !== PRIVACY_STORAGE_KEY &&
+        key !== THEME_STORAGE_KEY &&
+        key !== FONT_SCALE_STORAGE_KEY &&
+        key !== DENSITY_STORAGE_KEY
+      ) {
+        return;
+      }
       try {
         if (event.storageArea !== window.localStorage) return;
       } catch {
         return;
       }
-      if (event.key === null) safeLocal.clearMemory();
-      else safeLocal.invalidateMemoryKey(PRIVACY_STORAGE_KEY);
-      manualPrivacy.value = readStoredPrivacy();
+      if (key === null) {
+        safeLocal.clearMemory();
+      } else {
+        safeLocal.invalidateMemoryKey(key);
+      }
+      if (key === null || key === PRIVACY_STORAGE_KEY) {
+        manualPrivacy.value = readStoredPrivacy();
+      }
+      if (key === null || key === THEME_STORAGE_KEY) {
+        const nextDark = readInitialDarkMode();
+        if (darkMode.value !== nextDark) {
+          syncedFromStorage.darkMode = nextDark;
+          darkMode.value = nextDark;
+        }
+        applyThemeClass(nextDark);
+      }
+      if (key === null || key === FONT_SCALE_STORAGE_KEY) {
+        const nextScale = readStoredFontScale();
+        if (fontScale.value !== nextScale) {
+          syncedFromStorage.fontScale = nextScale;
+          fontScale.value = nextScale;
+        }
+        applyFontScaleToDocument(nextScale);
+      }
+      if (key === null || key === DENSITY_STORAGE_KEY) {
+        const nextDensity = readInitialDensity();
+        if (density.value !== nextDensity) {
+          syncedFromStorage.density = nextDensity;
+          density.value = nextDensity;
+        }
+        applyDensityToDocument(nextDensity);
+      }
     };
-    window.addEventListener("storage", syncPrivacy);
-    onScopeDispose(() => window.removeEventListener("storage", syncPrivacy));
+    window.addEventListener("storage", syncAppearanceAcrossTabs);
+    onScopeDispose(() => window.removeEventListener("storage", syncAppearanceAcrossTabs));
   }
 
   watch(fontScale, (val) => {
@@ -164,7 +216,11 @@ export const useUiStore = defineStore("ui", () => {
       fontScale.value = safe;
       return;
     }
-    safeLocal.setItem(FONT_SCALE_STORAGE_KEY, String(safe));
+    if (syncedFromStorage.fontScale === safe) {
+      syncedFromStorage.fontScale = null;
+    } else {
+      safeLocal.setItem(FONT_SCALE_STORAGE_KEY, String(safe));
+    }
     applyFontScaleToDocument(safe);
   });
 

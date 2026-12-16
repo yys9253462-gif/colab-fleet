@@ -534,7 +534,8 @@ func TestR29UnifiedPortResolutionFromAccessURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 模拟历史记录 params_json 不含 port，仅 access_url 记录 8019
+	// 模拟历史记录 params_json 不含 port，仅 access_url 记录 8019；设置匹配探针响应以保持部署在线态
+	execStub.probeStdout = "__NEXUS_HTTP__:200\n__NEXUS_ALIVE__:1\n__NEXUS_SERVED_MODELS__:hexgrad/Kokoro-82M\n"
 	if _, err := store.SQL.ExecContext(ctx, `UPDATE recipe_deployments SET params_json = '{}', access_url = 'http://127.0.0.1:8019' WHERE id = ?`, dep.ID); err != nil {
 		t.Fatal(err)
 	}

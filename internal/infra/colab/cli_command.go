@@ -98,7 +98,9 @@ func truncateCLIDiag(s string, maxRunes int) string {
 // CLI 的短命代理桥随子进程退出同步回收；即使启动失败也不依赖调用方取消。
 type cliCommand struct {
 	*exec.Cmd
-	finish func()
+	finish   func()
+	viaProxy bool
+	bridge   *cliProxyBridge
 }
 
 func (c *cliCommand) closeBridge() {
@@ -150,14 +152,19 @@ func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, e
 	}
 	hasExplicitProxy := false
 	for _, kv := range extraEnv {
-		if strings.HasPrefix(strings.ToUpper(kv), "HTTPS_PROXY=") || strings.HasPrefix(strings.ToUpper(kv), "HTTP_PROXY=") {
-			hasExplicitProxy = true
-			break
+		upper := strings.ToUpper(kv)
+		if strings.HasPrefix(upper, "HTTPS_PROXY=") || strings.HasPrefix(upper, "HTTP_PROXY=") || strings.HasPrefix(upper, "ALL_PROXY=") {
+			if _, val, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(val) != "" {
+				hasExplicitProxy = true
+				break
+			}
 		}
 	}
 	if p.directOnly {
 		cmd.Env = append(cmd.Env, "NO_PROXY=*", "no_proxy=*")
-	} else if !hasExplicitProxy {
+	} else if hasExplicitProxy {
+		cmd.viaProxy = true
+	} else {
 		p.proxyMu.RLock()
 		dp, configErr := p.defaultProxy, p.defaultProxyErr
 		p.proxyMu.RUnlock()
@@ -171,12 +178,14 @@ func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, e
 				cmd.Err = err
 				return cmd
 			}
+			cmd.viaProxy = true
 			if bridge != nil {
 				if ctx.Done() == nil {
 					_ = bridge.Close()
 					cmd.Err = errors.New("代理桥需要可取消的命令上下文")
 					return cmd
 				}
+				cmd.bridge = bridge
 				closeProxy := sync.OnceFunc(func() { _ = bridge.Close() })
 				stop := context.AfterFunc(ctx, closeProxy)
 				cmd.finish = func() { stop(); closeProxy() }
@@ -186,6 +195,9 @@ func (p *CLIProfile) profileCommand(ctx context.Context, program string, args, e
 			for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"} {
 				if v, ok := os.LookupEnv(name); ok && strings.TrimSpace(v) != "" {
 					cmd.Env = append(cmd.Env, name+"="+v)
+					if upper := strings.ToUpper(name); upper == "HTTP_PROXY" || upper == "HTTPS_PROXY" || upper == "ALL_PROXY" {
+						cmd.viaProxy = true
+					}
 				}
 			}
 		}
@@ -270,6 +282,7 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 
 	cmd := p.commandWithEnv(check, extraEnv, args...)
 	if cmd.Err != nil {
+		cmd.closeBridge()
 		return "", cmd.Err
 	}
 	var out, diag cliOutput
@@ -292,9 +305,16 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 	}
 	if err != nil {
 		line := strings.ToLower(diag.String() + "\n" + out.String())
-		viaProxy := len(extraEnv) > 0
+		viaProxy := cmd.viaProxy
 		summary := extractCLIDiagSummary(diag.String(), out.String())
+		var bridgeDialErr error
+		if cmd.bridge != nil {
+			bridgeDialErr = cmd.bridge.LastDialError()
+		}
 		wrapProxyErr := func() error {
+			if bridgeDialErr != nil {
+				return fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(bridgeDialErr.Error()))
+			}
 			if summary != "" {
 				return fmt.Errorf("%w：%s", ErrCLIProxyFailed, summary)
 			}
@@ -323,7 +343,7 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 			strings.Contains(line, "connection aborted") ||
 			strings.Contains(line, "failed to establish a new connection")):
 			return "", wrapProxyErr()
-		case !allocating && strings.Contains(line, "authorization code"):
+		case strings.Contains(line, "authorization code") && (!allocating || (!strings.Contains(line, "session ready") && !strings.Contains(line, "backend returned http"))):
 			return "", ErrCLILoginRequired
 		case !allocating && (strings.Contains(line, "http 401") || strings.Contains(line, "http 403") || strings.Contains(line, "unauthorized") || strings.Contains(line, "forbidden")):
 			return "", ErrAuth
@@ -331,14 +351,16 @@ func (p *CLIProfile) runWithEnv(ctx context.Context, extraEnv []string, args ...
 			return "", &APIError{StatusCode: 502, Message: "上游网关返回 HTTP 502"}
 		case !allocating && (strings.Contains(line, "http 504") || strings.Contains(line, "504 gateway timeout")):
 			return "", &APIError{StatusCode: 504, Message: "上游网关返回 HTTP 504"}
-		case !allocating && (strings.Contains(line, "http 503") || strings.Contains(line, "503 service unavailable") || strings.Contains(line, "no capacity")):
-			return "", ErrNoCapacity
-		case !allocating && (strings.Contains(line, "http 429") || strings.Contains(line, "429 too many requests")):
+		case !allocating && (strings.Contains(line, "http 503") || strings.Contains(line, "service unavailable")):
+			return "", &APIError{StatusCode: http.StatusServiceUnavailable, Message: "上游服务暂时不可用（HTTP 503）"}
+		case !allocating && (strings.Contains(line, "http 429") || strings.Contains(line, "429 too many requests") || strings.Contains(line, "too many requests")):
 			return "", ErrRateLimit
-		case !allocating && (strings.Contains(line, "http 412") || strings.Contains(line, "precondition failed") || strings.Contains(line, "too many active sessions") || strings.Contains(line, "allocation refused")):
-			return "", ErrTooManyAssignments
-		case !allocating && (strings.Contains(line, "http 400") || strings.Contains(line, "400 bad request") || strings.Contains(line, "backend rejected accelerator") || strings.Contains(line, "not have quota or entitlement")):
-			return "", ErrAcceleratorRejected
+		case !allocating && (strings.Contains(line, "http 412") || strings.Contains(line, "precondition failed")):
+			return "", &APIError{StatusCode: http.StatusPreconditionFailed, Message: "上游接口返回前置条件失败（HTTP 412）"}
+		case !allocating && (strings.Contains(line, "http 400") || strings.Contains(line, "400 bad request")):
+			return "", &APIError{StatusCode: http.StatusBadRequest, Message: "上游接口返回无效请求（HTTP 400）"}
+		case bridgeDialErr != nil:
+			return "", wrapProxyErr()
 		default:
 			if summary != "" {
 				return "", fmt.Errorf("官方 Colab CLI 命令失败：%s", summary)

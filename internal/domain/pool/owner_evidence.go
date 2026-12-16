@@ -15,7 +15,8 @@ import (
 
 // BindNodeOwner 只在真实清单确认或新卡入池时固定原始身份。不能用换绑后的账号覆盖已有证据。
 func BindNodeOwner(ctx context.Context, tx *sql.Tx, account, endpoint, email string) error {
-	if account == "" || endpoint == "" {
+	cleanEndpoint := strings.TrimSpace(endpoint)
+	if account == "" || cleanEndpoint == "" {
 		return nil
 	}
 	if email == "" {
@@ -26,8 +27,8 @@ func BindNodeOwner(ctx context.Context, tx *sql.Tx, account, endpoint, email str
 	if strings.TrimSpace(email) == "" {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE pool_nodes SET account_owner_hash=? WHERE account_id=? AND colab_endpoint=?
- AND source_type='colab' AND mode='live' AND status IN ('running','warm','orphan') AND account_owner_hash=''`, core.HashToken(strings.ToLower(strings.TrimSpace(email))), account, endpoint)
+	_, err := tx.ExecContext(ctx, `UPDATE pool_nodes SET account_owner_hash=? WHERE account_id=? AND TRIM(colab_endpoint)=?
+ AND source_type='colab' AND mode='live' AND status IN ('running','warm','orphan') AND account_owner_hash=''`, core.HashToken(strings.ToLower(strings.TrimSpace(email))), account, cleanEndpoint)
 	return err
 }
 
@@ -90,13 +91,25 @@ func (s *Service) unlocatedWinners(ctx context.Context, nodes []NodeOut) ([]Unlo
 	out := make([]UnlocatedWinner, 0, len(notices))
 	seen := map[[2]string]bool{}
 	for _, n := range notices {
-		key := [2]string{n.AccountID, n.Endpoint}
+		wantAccount := strings.TrimSpace(n.AccountID)
+		wantEndpoint := strings.TrimSpace(n.Endpoint)
+		key := [2]string{wantAccount, wantEndpoint}
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
+		// 仅将仍在用活跃云卡视为已入池并过滤，防止 72 小时停机留痕卡或非云端节点吞掉新的未定位胜卡告警。
 		if slices.ContainsFunc(nodes, func(node NodeOut) bool {
-			return node.AccountID != nil && *node.AccountID == n.AccountID && node.ColabEndpoint != nil && *node.ColabEndpoint == n.Endpoint
+			if node.SourceType != "colab" {
+				return false
+			}
+			switch node.Status {
+			case "running", "warm", "orphan":
+			default:
+				return false
+			}
+			return node.AccountID != nil && strings.TrimSpace(*node.AccountID) == wantAccount &&
+				node.ColabEndpoint != nil && strings.TrimSpace(*node.ColabEndpoint) == wantEndpoint
 		}) {
 			continue
 		}

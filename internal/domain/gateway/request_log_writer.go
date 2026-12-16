@@ -15,40 +15,57 @@ import (
 )
 
 const (
-	requestLogQueueSize  = 4096
-	requestLogBatchSize  = 64
-	requestLogFlushEvery = 200 * time.Millisecond
+	requestLogQueueSize         = 4096
+	requestLogBatchSize         = 64
+	requestLogFlushEvery        = 200 * time.Millisecond
+	requestLogBatchWriteTimeout = 5 * time.Second
+	requestLogCancelGrace       = 500 * time.Millisecond
 )
 
 // requestLogWriter 把网关计量日志攒批后用单个事务写入，请求路径只做一次非阻塞入队。
 // 每条 INSERT 要维护 7 棵 B 树并争用 SQLite 唯一写连接，逐条同步写会把写锁等待计入推理延迟。
 type requestLogWriter struct {
+	mu       sync.RWMutex
 	ch       chan GatewayRequestLog
 	dropped  atomic.Int64
+	stopped  atomic.Bool
 	done     chan struct{}
 	stopOnce sync.Once
 	stop     chan struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // WithAsyncRequestLog 启用计量日志异步批量写入（生产服务启用；测试默认同步写入便于断言）。
 func WithAsyncRequestLog() Option {
 	return func(s *Service) {
+		runCtx, cancel := context.WithCancel(context.Background())
 		s.logWriter = &requestLogWriter{
-			ch:   make(chan GatewayRequestLog, requestLogQueueSize),
-			done: make(chan struct{}),
-			stop: make(chan struct{}),
+			ch:     make(chan GatewayRequestLog, requestLogQueueSize),
+			done:   make(chan struct{}),
+			stop:   make(chan struct{}),
+			ctx:    runCtx,
+			cancel: cancel,
 		}
 		go s.logWriter.run(s)
 	}
 }
 
-func (w *requestLogWriter) enqueue(entry GatewayRequestLog) {
+// enqueue 将计量日志非阻塞投递至异步批写通道；若已进入停机态则返回 false 由调用方回退同步落盘。
+func (w *requestLogWriter) enqueue(entry GatewayRequestLog) bool {
+	w.mu.RLock()
+	if w.stopped.Load() {
+		w.mu.RUnlock()
+		return false
+	}
 	select {
 	case w.ch <- entry:
 	default:
 		// 队列满（写库长时间阻塞）时丢弃计量日志，绝不反压推理请求。
 		w.dropped.Add(1)
 	}
+	w.mu.RUnlock()
+	return true
 }
 
 func (w *requestLogWriter) run(s *Service) {
@@ -60,7 +77,15 @@ func (w *requestLogWriter) run(s *Service) {
 		if len(batch) == 0 {
 			return
 		}
-		s.insertRequestLogs(context.Background(), batch)
+		if w.ctx.Err() != nil {
+			s.recordDroppedRequestLogs(int64(len(batch)))
+			slog.Warn("异步网关计量日志批写因停机超时取消已丢弃", "count", len(batch), "error", w.ctx.Err())
+			batch = batch[:0]
+			return
+		}
+		writeCtx, writeCancel := context.WithTimeout(w.ctx, requestLogBatchWriteTimeout)
+		s.insertRequestLogs(writeCtx, batch)
+		writeCancel()
 		batch = batch[:0]
 	}
 	for {
@@ -74,6 +99,24 @@ func (w *requestLogWriter) run(s *Service) {
 			flush()
 		case <-w.stop:
 			for {
+				if w.ctx.Err() != nil {
+					remaining := len(batch)
+					batch = batch[:0]
+				drainCanceled:
+					for {
+						select {
+						case <-w.ch:
+							remaining++
+						default:
+							break drainCanceled
+						}
+					}
+					if remaining > 0 {
+						s.recordDroppedRequestLogs(int64(remaining))
+						slog.Warn("停机排水超时，剩余异步网关计量日志已放弃落盘", "count", remaining)
+					}
+					return
+				}
 				select {
 				case e := <-w.ch:
 					batch = append(batch, e)
@@ -89,25 +132,56 @@ func (w *requestLogWriter) run(s *Service) {
 	}
 }
 
-// FlushRequestLogs 停机时写完队列中剩余的计量日志（最多等待 timeout）。
+// FlushRequestLogs 停机时停止接收新异步日志并写完队列中剩余的计量日志（最多等待 timeout，超时取消在途写库防关库竞态）。
 func (s *Service) FlushRequestLogs(timeout time.Duration) {
 	w := s.logWriter
 	if w == nil {
 		return
 	}
-	w.stopOnce.Do(func() { close(w.stop) })
+	w.stopOnce.Do(func() {
+		w.mu.Lock()
+		w.stopped.Store(true)
+		close(w.stop)
+		w.mu.Unlock()
+	})
+	if timeout <= 0 {
+		w.cancel()
+		<-w.done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-w.done:
-	case <-time.After(timeout):
+		w.cancel()
+	case <-timer.C:
+		w.cancel()
+		grace := time.NewTimer(requestLogCancelGrace)
+		defer grace.Stop()
+		select {
+		case <-w.done:
+		case <-grace.C:
+		}
 	}
 }
 
-// DroppedRequestLogs 返回因队列满被丢弃的计量日志条数。
-func (s *Service) DroppedRequestLogs() int64 {
-	if s.logWriter == nil {
-		return 0
+func (s *Service) recordDroppedRequestLogs(n int64) {
+	if n <= 0 {
+		return
 	}
-	return s.logWriter.dropped.Load()
+	if s.logWriter != nil {
+		s.logWriter.dropped.Add(n)
+		return
+	}
+	s.syncDroppedLogs.Add(n)
+}
+
+// DroppedRequestLogs 返回因队列满、写库失败或停机超时被丢弃的计量日志总条数。
+func (s *Service) DroppedRequestLogs() int64 {
+	if s.logWriter != nil {
+		return s.logWriter.dropped.Load()
+	}
+	return s.syncDroppedLogs.Load()
 }
 
 func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayRequestLog) {
@@ -141,17 +215,36 @@ func (s *Service) insertRequestLogs(ctx context.Context, entries []GatewayReques
 		}
 		return tx.Commit()
 	})
-	if batchErr == nil || len(entries) <= 1 || ctx.Err() != nil {
+	if batchErr == nil {
+		return
+	}
+	if len(entries) <= 1 || ctx.Err() != nil {
+		s.recordDroppedRequestLogs(int64(len(entries)))
+		slog.Warn("网关计量日志批写失败已丢弃",
+			"count", len(entries),
+			"log_id", entries[0].ID,
+			"protocol", entries[0].Protocol,
+			"error", RedactSecretText(batchErr.Error()),
+		)
 		return
 	}
 	// G-03：批写事务因单条坏行报错（如 PG 编码/约束错误）整批回滚时，自动降级逐条独立写入跳过坏行，保留其余正常计量流水。
+	var failed int64
 	for _, entry := range entries {
+		if ctx.Err() != nil {
+			failed++
+			continue
+		}
 		if err := db.RunWithRetry(ctx, 2, func() error {
 			_, execErr := s.store.SQL.ExecContext(ctx, insertRequestLogSQL, entry.insertArgs()...)
 			return execErr
 		}); err != nil {
+			failed++
 			slog.Warn("单条网关计量日志降级写入失败已跳过", "log_id", entry.ID, "protocol", entry.Protocol, "error", RedactSecretText(err.Error()))
 		}
+	}
+	if failed > 0 {
+		s.recordDroppedRequestLogs(failed)
 	}
 }
 

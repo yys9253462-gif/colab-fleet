@@ -103,11 +103,32 @@ func (s *Service) importTransferRows(ctx context.Context, accounts []transferAcc
 			if item.Result != "created" || addr == "" {
 				continue
 			}
+			query := `SELECT id FROM accounts WHERE LOWER(TRIM(email))=LOWER(TRIM(?)) AND role IN ('storage','hybrid')`
+			if s.store.Dialect == db.DialectPostgres {
+				// PostgreSQL 读已提交下扫描加行共享锁，防止存储号并发降级或删除与导入回填同时提交。
+				query += ` FOR SHARE`
+			}
+			storageRows, qErr := tx.QueryContext(ctx, query, addr)
+			if qErr != nil {
+				return qErr
+			}
 			var storageID string
 			var matches int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(id),'') FROM accounts
-      WHERE LOWER(TRIM(email))=LOWER(TRIM(?)) AND role IN ('storage','hybrid')`, addr).Scan(&matches, &storageID); err != nil {
-				return err
+			for storageRows.Next() {
+				var cand string
+				if scanErr := storageRows.Scan(&cand); scanErr != nil {
+					_ = storageRows.Close()
+					return scanErr
+				}
+				matches++
+				if matches == 1 {
+					storageID = cand
+				}
+			}
+			rowErr := storageRows.Err()
+			_ = storageRows.Close()
+			if rowErr != nil {
+				return rowErr
 			}
 			if matches != 1 || storageID == item.AccountID {
 				out.Warnings = append(out.Warnings, fmt.Sprintf("第 %d 个账号的存储账号不存在、重复或指向自身，请手动确认绑定。", i+1))

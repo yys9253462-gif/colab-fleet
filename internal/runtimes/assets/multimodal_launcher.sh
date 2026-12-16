@@ -55,24 +55,111 @@ elif [ "$NEXUS_MM_ENV_PROFILE" = "kokoro" ]; then
   command -v espeak-ng >/dev/null 2>&1 || (command -v apt-get >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq espeak-ng) || true
 fi
 
-NEXUS_ENV_ROOT="/opt/nexus-envs/${NEXUS_MM_ENV_PROFILE}"
-mkdir -p "/opt/nexus-envs" 2>/dev/null || NEXUS_ENV_ROOT="$HOME/.local/opt/nexus-envs/${NEXUS_MM_ENV_PROFILE}"
-mkdir -p "$(dirname "$NEXUS_ENV_ROOT")" 2>/dev/null || true
+_nexus_mm_safe_chain() {
+  local p="$1"
+  case "$p" in /*) ;; *) return 1 ;; esac
+  case "$p/" in /|//|/tmp/|*//*|*/../*|*/./*) return 1 ;; esac
+  while [ -n "$p" ]; do
+    [ ! -L "$p" ] || return 1
+    p="${p%/*}"
+  done
+  return 0
+}
+_nexus_mm_dir_usable() {
+  local d="$1" _probe=""
+  _nexus_mm_safe_chain "$d" || return 1
+  if [ ! -e "$d" ]; then
+    mkdir -m 700 -p "$d" 2>/dev/null || return 1
+  fi
+  [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && [ -w "$d" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; st=os.lstat(sys.argv[1]); uid=os.getuid() if hasattr(os,"getuid") else None; ok=(uid is None or (st.st_uid==uid and (st.st_mode & 0o022)==0)); sys.exit(0 if ok else 1)' "$d" 2>/dev/null || return 1
+  fi
+  _probe="$d/.nexus-probe-$$"
+  mkdir "$_probe" 2>/dev/null || return 1
+  rmdir "$_probe" 2>/dev/null || true
+  return 0
+}
+_NEXUS_ENV_BASE=""
+if _nexus_mm_dir_usable "/opt/nexus-envs"; then
+  _NEXUS_ENV_BASE="/opt/nexus-envs"
+else
+  _mm_home="${HOME:-}"
+  while [ "$_mm_home" != "/" ] && [ "${_mm_home%/}" != "$_mm_home" ]; do _mm_home="${_mm_home%/}"; done
+  if _nexus_mm_safe_chain "$_mm_home" && [ -d "$_mm_home" ] && [ -O "$_mm_home" ]; then
+    _mm_fb="$_mm_home/.local/opt/nexus-envs"
+    for _md in "$_mm_home/.local" "$_mm_home/.local/opt" "$_mm_fb"; do
+      [ ! -L "$_md" ] || { _mm_fb=""; break; }
+      [ -e "$_md" ] || mkdir -m 700 "$_md" 2>/dev/null || true
+      [ -d "$_md" ] && [ ! -L "$_md" ] && [ -O "$_md" ] || { _mm_fb=""; break; }
+    done
+    if [ -n "$_mm_fb" ] && chmod 700 "$_mm_fb" 2>/dev/null && _nexus_mm_dir_usable "$_mm_fb"; then
+      _NEXUS_ENV_BASE="$_mm_fb"
+    fi
+  fi
+  if [ -z "$_NEXUS_ENV_BASE" ]; then
+    _mm_fb="${NEXUS_RUN_DIR}/envs"
+    mkdir -m 700 -p "$_mm_fb" 2>/dev/null || true
+    chmod 700 "$_mm_fb" 2>/dev/null || true
+    _NEXUS_ENV_BASE="$_mm_fb"
+  fi
+fi
+NEXUS_ENV_ROOT="${_NEXUS_ENV_BASE}/${NEXUS_MM_ENV_PROFILE}"
+if [ -L "$NEXUS_ENV_ROOT" ] || { [ -e "$NEXUS_ENV_ROOT" ] && { [ ! -d "$NEXUS_ENV_ROOT" ] || [ ! -O "$NEXUS_ENV_ROOT" ]; }; }; then
+  echo "[安全拦截] 多模态虚拟环境目录存在符号链接或属主异常：$NEXUS_ENV_ROOT" >&2
+  exit 1
+fi
 NEXUS_SYS_PY="$(command -v python3)"
 NEXUS_MM_PY="python3"
 NEXUS_USE_ISOLATED_VENV="0"
 NEXUS_USE_SYS_SITE_PKGS="0"
 
+_nexus_verify_mm_py() {
+  local py_bin="$1"
+  [ "$NEXUS_USE_ISOLATED_VENV" = "1" ] || return 0
+  _nexus_mm_safe_chain "$NEXUS_ENV_ROOT" || return 1
+  [ -d "$NEXUS_ENV_ROOT" ] && [ ! -L "$NEXUS_ENV_ROOT" ] && [ -O "$NEXUS_ENV_ROOT" ] || return 1
+  [ -d "$NEXUS_ENV_ROOT/bin" ] && [ ! -L "$NEXUS_ENV_ROOT/bin" ] && [ -O "$NEXUS_ENV_ROOT/bin" ] || return 1
+  [ -x "$py_bin" ] || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$NEXUS_ENV_ROOT" "$py_bin" <<'__NEXUS_PY_OWNER_CHK__' || return 1
+import os, sys
+from pathlib import Path
+env_root, py_bin = Path(sys.argv[1]), Path(sys.argv[2])
+uid = os.getuid() if hasattr(os, "getuid") else None
+if uid is None:
+    sys.exit(0)
+for d in (env_root.parent, env_root, env_root / "bin"):
+    if d.is_symlink() or not d.is_dir():
+        sys.exit(1)
+    st = d.lstat()
+    if st.st_uid != uid or (st.st_mode & 0o022) != 0:
+        sys.exit(1)
+if py_bin.lstat().st_uid != uid:
+    sys.exit(1)
+real_py = py_bin.resolve()
+st_r = real_py.stat()
+if st_r.st_uid not in (0, uid) or (st_r.st_mode & 0o002) != 0:
+    sys.exit(1)
+st_rp = real_py.parent.lstat()
+if st_rp.st_uid not in (0, uid) or (st_rp.st_mode & 0o002) != 0:
+    sys.exit(1)
+__NEXUS_PY_OWNER_CHK__
+  fi
+  return 0
+}
+
 if [ ! -x "$NEXUS_ENV_ROOT/bin/python" ]; then
   if [ "$NEXUS_MM_ENV_PROFILE" = "chatterbox" ]; then
-    python3 -m venv "$NEXUS_ENV_ROOT" 2>/dev/null || true
+    python3 -m venv "$NEXUS_ENV_ROOT" || echo "[星穹多模态] 警告：创建独立虚拟环境失败，将按兼容性检查继续" >&2
   else
-    python3 -m venv --system-site-packages "$NEXUS_ENV_ROOT" 2>/dev/null || true
+    python3 -m venv --system-site-packages "$NEXUS_ENV_ROOT" || echo "[星穹多模态] 警告：创建隔离虚拟环境失败，将按兼容性检查继续" >&2
   fi
 fi
 if [ -x "$NEXUS_ENV_ROOT/bin/python" ]; then
   NEXUS_MM_PY="$NEXUS_ENV_ROOT/bin/python"
   NEXUS_USE_ISOLATED_VENV="1"
+  _nexus_verify_mm_py "$NEXUS_MM_PY" || { echo "[安全拦截] 隔离虚拟环境解释器或父目录属主/权限异常，已拒绝执行" >&2; exit 1; }
   # BUG-V2-P3-04：显式导出 VIRTUAL_ENV 与 PATH，确保安装期及运行期 spacy/uv 等子进程正确识别隔离虚拟环境
   export VIRTUAL_ENV="$NEXUS_ENV_ROOT"
   export PATH="$NEXUS_ENV_ROOT/bin:$PATH"
@@ -271,6 +358,7 @@ __NEXUS_DIFFUSERS_PREFLIGHT__
   fi
 fi
 
+_nexus_verify_mm_py "$NEXUS_MM_PY" || { echo "[安全拦截] 执行前复核多模态解释器属主与父目录链异常，已中止启动" >&2; exit 1; }
 echo "[星穹多模态] 权重已就绪，正在拉起并预加载 HTTP 服务（端口 ${NEXUS_MM_PORT}）..."
 exec "$NEXUS_MM_PY" "${NEXUS_RUN_DIR}/nexus_mm_server_${NEXUS_MM_PORT}.py"
 __NEXUS_MM_RUNNER__

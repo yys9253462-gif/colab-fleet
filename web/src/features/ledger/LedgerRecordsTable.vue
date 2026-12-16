@@ -60,6 +60,10 @@ const jumpPageInput = ref("");
 const selectedAccountId = ref(props.accountFilter || "");
 const selectedGpuType = ref<LedgerGpuFilter>(props.gpuFilter);
 const namedGpuTypes = computed(() => props.gpuTypes.filter(gpu => gpu.gpu_type));
+// 若当前通过网址参数或仅含余额校准流水的账号不在汇总列表中，保留该已选选项避免下拉框回退为空白。
+const hasUnlistedSelectedAccount = computed(
+  () => Boolean(selectedAccountId.value) && !props.accounts.some(acc => acc.account_id === selectedAccountId.value)
+);
 // 原有选项值保留实际卡型名；额外的表单选项不能占用任何历史卡型的值。
 const unassignedOption = computed(() => {
   const names = new Set(namedGpuTypes.value.map(gpu => gpu.gpu_type));
@@ -192,6 +196,9 @@ function buildCopyText(row: LedgerRecordOut & { amount: ReturnType<typeof resolv
           class="nexus-select w-auto bg-nexus-bg px-3 py-1.5"
         >
           <option value="">全部账号</option>
+          <option v-if="hasUnlistedSelectedAccount" :value="selectedAccountId">
+            {{ maskAccountAlias(selectedAccountId, ui.privacyMask) }}（仅调账/已指定）
+          </option>
           <option v-for="acc in accounts" :key="acc.account_id" :value="acc.account_id">
             {{ maskAccountAlias(acc.account_alias || acc.account_id, ui.privacyMask) }}
             （{{ acc.records_count }} 笔）

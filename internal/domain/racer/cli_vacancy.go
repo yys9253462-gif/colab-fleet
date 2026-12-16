@@ -19,6 +19,7 @@ type cliVacancyCheck struct {
 	provider ReviewProvider
 	run      *continuousRun
 	verified map[string][]poolIdentity
+	failed   map[string]string
 	reasons  []string
 }
 type poolIdentity struct{ id, endpoint, updated, owner string }
@@ -26,12 +27,24 @@ type poolIdentity struct{ id, endpoint, updated, owner string }
 const changedOwner = "账号换绑后旧邮箱可能仍有计费实例"
 const inventoryUnreadable = "官方清单或用量读取失败，请稍后重试"
 
+var (
+	// errVacancyChangedOwner 表示持卡原生 CLI 账号运行期检测到身份已换绑，需直接隔离暂停并告警。
+	errVacancyChangedOwner = errors.New(changedOwner)
+	// errVacancyOccupied 表示持卡原生 CLI 账号运行期云端仍存在活跃实例或消费，需冷却退避等待空置。
+	errVacancyOccupied = errors.New("显卡池占用状态发生变化，暂缓本次申请")
+)
+
 func (s *Service) cliVacancyCheck(mode string, req StartRacerRequest, run *continuousRun) *cliVacancyCheck {
 	provider, ok := s.allocator.(ReviewProvider)
 	if !ok || mode != "live" || req.ZeroCUT4 || req.MaxAttempts != 0 || len(req.AccountIDs) == 0 {
 		return nil
 	}
-	return &cliVacancyCheck{provider: provider, run: run, verified: make(map[string][]poolIdentity)}
+	return &cliVacancyCheck{
+		provider: provider,
+		run:      run,
+		verified: make(map[string][]poolIdentity),
+		failed:   make(map[string]string),
+	}
 }
 func (v *cliVacancyCheck) conflict(aliases []string) error {
 	if v != nil && len(v.reasons) > 0 {
@@ -97,7 +110,10 @@ func (v *cliVacancyCheck) verify(ctx context.Context, reader taskHistoryReader, 
 		v.verified[account] = current
 		return owner, ""
 	}
-	if v.provider == nil { // 准入事务内不得调用上游，只复用相同账号和相同节点的证据。
+	if v.provider == nil { // 入锁与准入事务内不得调用上游，只复用锁外预检得到的精确拒绝理由或相同节点证据。
+		if reason, failed := v.failed[account]; failed {
+			return "", reason
+		}
 		if !slices.Equal(v.verified[account], current) {
 			return "", "显卡池记录已变化，请重新核对"
 		}
@@ -106,24 +122,30 @@ func (v *cliVacancyCheck) verify(ctx context.Context, reader taskHistoryReader, 
 	probe, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	snap, err := v.provider.ReviewAllocation(probe, ReviewRequest{AccountID: account, Mode: "live"})
+	var failReason string
 	switch {
 	case errors.Is(err, colab.ErrCLIIdentityMismatch) || snap.Owner != "" && snap.Owner != owner:
-		return "", changedOwner
+		failReason = changedOwner
 	case errors.Is(inventoryError(snap, err), colab.ErrUnlocatedCount):
-		return "", "官方报告的实例数超过清单，请核对未定位实例"
+		failReason = "官方报告的实例数超过清单，请核对未定位实例"
 	case errors.Is(inventoryError(snap, err), colab.ErrUnlocatedRate):
-		return "", "清单为空但仍有消费，请到 Colab 核对计费"
+		failReason = "清单为空但仍有消费，请到 Colab 核对计费"
 	case err != nil || snap.Kind != "cli" || snap.Owner == "":
-		return "", inventoryUnreadable
+		failReason = inventoryUnreadable
 	case len(snap.Owned) != 0 || len(snap.Endpoints) != 0:
-		return "", "云端仍有实例，请先在显卡池或 Colab 核对"
+		failReason = "云端仍有实例，请先在显卡池或 Colab 核对"
 	case snap.Rate > 0:
-		return "", "云端仍有消费，请到 Colab 核对计费"
+		failReason = "云端仍有消费，请到 Colab 核对计费"
 	case snap.Uncertain || snap.Rate != 0:
-		return "", inventoryUnreadable
+		failReason = inventoryUnreadable
+	}
+	if failReason != "" {
+		v.failed[account] = failReason
+		return "", failReason
 	}
 	for _, row := range current {
 		if !slices.Contains(snap.Registered, row.endpoint) {
+			v.failed[account] = "显卡池记录已变化，请重新核对"
 			return "", "显卡池记录已变化，请重新核对"
 		}
 	}

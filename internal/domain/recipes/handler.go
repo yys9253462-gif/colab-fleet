@@ -66,7 +66,7 @@ func mapServiceError(err error) error {
 		return huma.Error502BadGateway(err.Error())
 	default:
 		// 严禁把原始内部错误、SQL 报错或堆栈直接透传给客户端：先脱敏记内部日志，再返回清晰中文提示
-		raw := secretTokenRe.ReplaceAllString(err.Error(), "[已脱敏]")
+		raw := redactSecrets(err.Error())
 		low := strings.ToLower(raw)
 		if strings.Contains(low, "unique constraint") || strings.Contains(low, "duplicate key") {
 			return huma.Error409Conflict("已存在同名或冲突的模型配方记录，请修改后重试")

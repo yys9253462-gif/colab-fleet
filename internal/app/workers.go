@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
@@ -30,45 +29,61 @@ func (a *Application) StartWorkers(ctx context.Context) {
 		a.workerMu.Unlock()
 		return
 	}
-	ctx, a.workerCancel = context.WithCancel(ctx)
+	workerCtx, cancel := context.WithCancel(ctx)
+	a.workerCancel = cancel
 	a.workerWG.Add(1)
 	defer a.workerWG.Done()
 	a.workerMu.Unlock()
+
+	clustered := a.isClustered()
+	if a.Racer != nil {
+		a.Racer.SetClustered(clustered)
+	}
+	// 先通过同步就绪订阅启动告警转发器，确保随后单机恢复遗留任务、恢复巡检与首次账单对账发出的唯一告警不因订阅竞态丢失。
+	if a.Settings.HasWorker() {
+		a.startAlertDispatcher(ctx)
+	}
+	// 仅单机控制面启动时同步回收上次进程遗留任务；外部 PostgreSQL 或 Redis 集群走失联心跳回收，绝不强杀其他存活副本任务。
+	if a.Racer != nil && a.Settings.HasControl() && !clustered {
+		if n, rErr := a.Racer.RecoverInterruptedTasks(workerCtx); rErr != nil {
+			log.Printf("[星穹二代] 回收上次遗留的抢卡任务失败：%v", rErr)
+		} else if n > 0 {
+			log.Printf("[星穹二代] 已处理上次进程遗留的 %d 个抢卡任务", n)
+		}
+	}
 	if a.Settings.HasControl() && a.updates != nil {
-		a.launchWorker(func() { a.updates.run(ctx) })
+		a.launchWorker(func() { a.updates.run(workerCtx) })
 	}
 	if a.Racer != nil && a.Settings.HasControl() {
-		a.launchWorker(func() { a.Racer.RunSuspendedRecovery(ctx) })
+		a.launchWorker(func() { a.Racer.RunSuspendedRecovery(workerCtx) })
 	}
-	if a.Racer != nil && strings.TrimSpace(a.Settings.RedisURL) != "" && (a.Settings.HasControl() || a.Settings.HasWorker()) {
-		a.launchWorker(func() { a.Racer.RunOwnerRecovery(ctx) })
+	if a.Racer != nil && clustered && (a.Settings.HasControl() || a.Settings.HasWorker()) {
+		a.launchWorker(func() { a.Racer.RunOwnerRecovery(workerCtx) })
 	}
 	// 训练由持有分布式协调锁的单一控制面副本恢复与接管，避免多控制面副本重启误杀它机进行中的准备任务。
 	if a.Training != nil && a.Settings.HasControl() {
-		a.startTrainingCoordinator(ctx)
+		a.startTrainingCoordinator(workerCtx)
 	}
 	if !a.Settings.HasWorker() {
 		return
 	}
-	// 在第一次对账前订阅，避免漏掉升级后首次发现的计费告警。
-	a.startAlertDispatcher(ctx)
 	if a.Accounts != nil {
-		a.launchWorker(func() { a.Accounts.StartBillingReconciler(ctx) })
+		a.launchWorker(func() { a.Accounts.StartBillingReconciler(workerCtx) })
 	}
 	if a.Pool != nil {
-		a.launchWorker(func() { a.Pool.StartKeepAliveWorker(ctx, 30*time.Second) })
+		a.launchWorker(func() { a.Pool.StartKeepAliveWorker(workerCtx, 30*time.Second) })
 		log.Println("算力池节点自动保活后台协程已启动")
 	}
 	if a.Recipes != nil {
-		a.launchWorker(func() { a.Recipes.RunStartingWatcher(ctx) })
+		a.launchWorker(func() { a.Recipes.RunStartingWatcher(workerCtx) })
 		log.Println("配方启动态后台自动巡检协程已启动")
 	}
 	if a.Auth != nil {
-		a.launchWorker(func() { a.Auth.StartSessionCleanupWorker(ctx, time.Hour) })
+		a.launchWorker(func() { a.Auth.StartSessionCleanupWorker(workerCtx, time.Hour) })
 		log.Println("管理员过期与历史吊销会话定时清理协程已启动")
 	}
 	if a.Store != nil {
-		a.launchWorker(func() { a.startStorageMaintenanceWorker(ctx, 30*time.Minute) })
+		a.launchWorker(func() { a.startStorageMaintenanceWorker(workerCtx, 30*time.Minute) })
 		log.Println("存储层 WAL 非阻塞检查点与过期授权会话周期清理协程已启动")
 	}
 }

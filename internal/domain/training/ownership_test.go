@@ -60,7 +60,7 @@ func TestLaunchHeartbeatAndLocalRecovery(t *testing.T) {
 	node.onUpload = func(ctx context.Context, _ string) error {
 		svc.RecoverStaleJobs(ctx)
 		svc.mu.Lock()
-		watching := svc.watching[testClaimID]
+		watching := svc.watching[testClaimID] != ""
 		svc.mu.Unlock()
 		if watching {
 			t.Error("清单尚未上传，巡检已经拉起训练监控")

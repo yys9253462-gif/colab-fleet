@@ -71,6 +71,7 @@ type Dialer struct {
 	outbound         adapter.Outbound
 	fallbacks        []adapter.Outbound
 	cfg              NodeConfig
+	scrubHosts       []string
 	resolver         DNSResolver
 	allowPrivateDest bool
 	closed           bool
@@ -80,6 +81,9 @@ type Dialer struct {
 func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dialer, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var dOpts dialerOptions
 	for _, fn := range opts {
@@ -102,12 +106,17 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		return nil, err
 	}
 	var alternatives []string
+	var rawScrubHosts []string
+	rawScrubHosts = append(rawScrubHosts, cfg.Server, normCfg.Server)
 	if !dOpts.allowPrivateServerForTest {
 		// 生产环境无条件执行公网 IP / DNS SSRF 实解析复核（未注入自定义 resolver 时默认走系统解析器），
 		// 并将域名节点锁死为经校验的公网 IP 建连，彻底杜绝 DNS 重绑定 TOCTOU 绕过。
 		pinnedAddrs, ssrfErr := AssertHostDNSSSRFSafe(ctx, normCfg.Server, dOpts.resolver)
 		if ssrfErr != nil {
 			return nil, ssrfErr
+		}
+		for _, a := range pinnedAddrs {
+			rawScrubHosts = append(rawScrubHosts, a.Unmap().String())
 		}
 		if _, isIP := ParseObfuscatedIP(normCfg.Server); isIP && len(pinnedAddrs) > 0 {
 			// 规范化混淆公网 IP（如十进制 IPv4 或带 zone 的 IPv6），保证底层 sing-box 稳定建连。
@@ -202,6 +211,7 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 
 	// 复用同一组已完成安全校验的解析结果，所有出口均沿用原始 SNI 和 Host。
 	for i, ip := range alternatives {
+		rawScrubHosts = append(rawScrubHosts, ip)
 		next := normCfg
 		next.Server = ip
 		proxy, err := BuildSingboxOutbound(fmt.Sprintf("proxy-%d", i+1), next, buildOpts)
@@ -210,6 +220,11 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		}
 		boxOpts.Outbounds = append(boxOpts.Outbounds, proxy)
 	}
+	// 启动内嵌代理内核前再次响应上下文取消，杜绝已取消请求触发无谓的内核启停抖动。
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	scrubHosts := collectScrubHosts(normCfg.Server, rawScrubHosts...)
 	// 采用独立根上下文托管 sing-box 生命周期，避免单次调用 ctx 取消拖死复用的拨号器实例。
 	boxCtx := buildBoxContext(context.Background())
 	inst, err := box.New(box.Options{
@@ -217,11 +232,11 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		Options: boxOpts,
 	})
 	if err != nil {
-		return nil, translateSingboxError(err, normCfg)
+		return nil, translateSingboxError(err, normCfg, scrubHosts...)
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
-		return nil, translateSingboxError(err, normCfg)
+		return nil, translateSingboxError(err, normCfg, scrubHosts...)
 	}
 
 	out, loaded := inst.Outbound().Outbound("proxy")
@@ -244,6 +259,7 @@ func NewDialer(ctx context.Context, cfg NodeConfig, opts ...DialerOption) (*Dial
 		fallbacks:        fallbacks,
 		outbound:         out,
 		cfg:              normCfg,
+		scrubHosts:       scrubHosts,
 		resolver:         dOpts.resolver,
 		allowPrivateDest: dOpts.allowPrivateTargetForTest,
 	}, nil
@@ -316,6 +332,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	out := d.outbound
 	fallbacks := d.fallbacks
 	cfg := d.cfg
+	scrubHosts := d.scrubHosts
 	resolver := d.resolver
 	allowPrivateDest := d.allowPrivateDest
 	d.mu.RUnlock()
@@ -377,16 +394,16 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
 			return nil, ctx.Err()
 		}
 		if d.IsClosed() {
-			return nil, fmt.Errorf("%w：%s", ErrDialerClosed, ScrubSecrets(err.Error(), cfg))
+			return nil, fmt.Errorf("%w：%s", ErrDialerClosed, scrubErrorWithHosts(err.Error(), cfg, scrubHosts...))
 		}
 		if index == len(fallbacks) {
 			if errors.Is(err, ErrDialerClosed) {
-				return nil, fmt.Errorf("%w：%s", ErrDialerClosed, ScrubSecrets(err.Error(), cfg))
+				return nil, fmt.Errorf("%w：%s", ErrDialerClosed, scrubErrorWithHosts(err.Error(), cfg, scrubHosts...))
 			}
 			if errors.Is(err, net.ErrClosed) {
-				return nil, fmt.Errorf("经由代理连接失败（%w）：%s", net.ErrClosed, ScrubSecrets(err.Error(), cfg))
+				return nil, fmt.Errorf("经由代理连接失败（%w）：%s", net.ErrClosed, scrubErrorWithHosts(err.Error(), cfg, scrubHosts...))
 			}
-			return nil, fmt.Errorf("经由代理连接失败：%s", ScrubSecrets(err.Error(), cfg))
+			return nil, fmt.Errorf("经由代理连接失败：%s", scrubErrorWithHosts(err.Error(), cfg, scrubHosts...))
 		}
 		out = fallbacks[index]
 	}
@@ -451,12 +468,23 @@ func (d *Dialer) ProbeHTTP(ctx context.Context, targetURL string, timeout time.D
 		if errors.Is(err, context.DeadlineExceeded) || osTimeout(err) {
 			return 0, 0, fmt.Errorf("经代理探测超时（超过 %.0f 秒）", timeout.Seconds())
 		}
-		return 0, 0, fmt.Errorf("代理连通失败：%s", ScrubSecrets(err.Error(), d.cfg))
+		return 0, 0, fmt.Errorf("代理连通失败：%s", d.scrubError(err.Error()))
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	return elapsedMs, resp.StatusCode, nil
+}
+
+func (d *Dialer) scrubError(raw string) string {
+	if d == nil {
+		return SanitizeError(raw, 220)
+	}
+	d.mu.RLock()
+	cfg := d.cfg
+	hosts := d.scrubHosts
+	d.mu.RUnlock()
+	return scrubErrorWithHosts(raw, cfg, hosts...)
 }
 
 // Config 返回当前拨号器正在使用的规范化配置副本。
@@ -558,7 +586,7 @@ func selectPreferredPublicAddr(addrs []netip.Addr) (netip.Addr, bool) {
 	return ordered[0], true
 }
 
-func translateSingboxError(err error, cfg NodeConfig) error {
+func translateSingboxError(err error, cfg NodeConfig, extraHosts ...string) error {
 	if err == nil {
 		return nil
 	}
@@ -568,5 +596,5 @@ func translateSingboxError(err error, cfg NodeConfig) error {
 	if strings.Contains(strings.ToLower(err.Error()), "utls") && strings.Contains(strings.ToLower(err.Error()), "not included") {
 		return errors.New("当前二进制未启用 with_utls 构建标签，暂不支持 uTLS/Reality 指纹伪装（请使用 -tags \"with_quic,with_utls\" 编译）")
 	}
-	return fmt.Errorf("初始化原生代理拨号器失败：%s", ScrubSecrets(err.Error(), cfg))
+	return fmt.Errorf("初始化原生代理拨号器失败：%s", scrubErrorWithHosts(err.Error(), cfg, extraHosts...))
 }

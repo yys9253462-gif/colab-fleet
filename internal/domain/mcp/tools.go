@@ -4,17 +4,55 @@ package mcp
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/ledger"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/recipes"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
+
+const (
+	// maxClaimGPUPriorityItems 限制 claim_or_race_gpu 显卡优先级数组最大项数，防止读放大与任务表膨胀。
+	maxClaimGPUPriorityItems = 16
+	// maxClaimGPUPriorityItemRunes 限制单个显卡型号优先级项的最大字符数。
+	maxClaimGPUPriorityItemRunes = 64
+)
+
+// requireReadStore 统一校验只读数据库句柄，避免无存储服务实例触发空指针崩溃。
+func (s *Service) requireReadStore() (*db.Store, *sql.DB, error) {
+	if s == nil || s.store == nil {
+		return nil, nil, errors.New("当前 MCP 服务未挂载数据存储，只读查询暂不可用")
+	}
+	reader := s.store.Reader()
+	if reader == nil {
+		return nil, nil, errors.New("当前 MCP 服务未初始化只读数据库连接，只读查询暂不可用")
+	}
+	return s.store, reader, nil
+}
+
+// beginReadTx 在已校验的只读连接池上开启快照隔离级别的只读事务。
+func (s *Service) beginReadTx(ctx context.Context) (*sql.Tx, error) {
+	store, reader, err := s.requireReadStore()
+	if err != nil {
+		return nil, err
+	}
+	opts := &sql.TxOptions{ReadOnly: true}
+	if store.Dialect == db.DialectPostgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx, err := reader.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, wrapToolStorageError("开启只读事务", err)
+	}
+	return tx, nil
+}
 
 func (s *Service) readToolMode(ctx context.Context, reader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -27,11 +65,7 @@ func (s *Service) readToolMode(ctx context.Context, reader interface {
 }
 
 func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) {
-	opts := &sql.TxOptions{ReadOnly: true}
-	if s.store.Dialect == db.DialectPostgres {
-		opts.Isolation = sql.LevelRepeatableRead
-	}
-	reader, err := s.store.Reader().BeginTx(ctx, opts)
+	reader, err := s.beginReadTx(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +76,7 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 	}
 	balances, err := ledger.ReadAccountBalances(ctx, reader, time.Now().UTC(), "")
 	if err != nil {
-		return nil, fmt.Errorf("读取账号总览失败: %w", err)
+		return nil, wrapToolStorageError("读取账号总览", err)
 	}
 	totalAccounts := len(balances)
 	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
@@ -66,14 +100,14 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		mode,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("读取算力节点总览失败: %w", err)
+		return nil, wrapToolStorageError("读取算力节点总览", err)
 	}
 	for nodeRows.Next() {
 		var st, holder string
 		var vt, vu, rate float64
 		if scanErr := nodeRows.Scan(&st, &vt, &vu, &holder, &rate); scanErr != nil {
 			_ = nodeRows.Close()
-			return nil, scanErr
+			return nil, wrapToolStorageError("扫描算力节点总览", scanErr)
 		}
 		totalNodes++
 		nodeBurnRate += rate
@@ -92,7 +126,7 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 	}
 	_ = nodeRows.Close()
 	if err := nodeRows.Err(); err != nil {
-		return nil, fmt.Errorf("读取显卡总览失败: %w", err)
+		return nil, wrapToolStorageError("读取显卡总览游标", err)
 	}
 
 	var onlineModels int
@@ -101,11 +135,11 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 		`SELECT COUNT(1) FROM recipe_deployments d JOIN pool_nodes n ON n.id = d.node_id WHERE `+core.RoutableDeploymentSQL,
 		mode,
 	).Scan(&onlineModels); err != nil {
-		return nil, fmt.Errorf("读取在线模型数失败: %w", err)
+		return nil, wrapToolStorageError("读取在线模型数", err)
 	}
 
 	if err := reader.Commit(); err != nil {
-		return nil, err
+		return nil, wrapToolStorageError("提交总览只读事务", err)
 	}
 	// 与账本汇总口径保持一致：仅真实云端口径使用真实账号可调度余额折算续航，演练模式返回 nil 绝不混算。
 	var estimatedRunway *float64
@@ -133,11 +167,15 @@ func (s *Service) toolPoolOverview(ctx context.Context) (map[string]any, error) 
 }
 
 func (s *Service) toolListAccounts(ctx context.Context, args map[string]any) (map[string]any, error) {
-	statusFilter, _ := args["status"].(string)
-	statusFilter = strings.TrimSpace(statusFilter)
-	balances, err := ledger.ReadAccountBalances(ctx, s.store.Reader(), time.Now().UTC(), statusFilter)
+	_, reader, err := s.requireReadStore()
 	if err != nil {
 		return nil, err
+	}
+	statusFilter, _ := args["status"].(string)
+	statusFilter = strings.TrimSpace(statusFilter)
+	balances, err := ledger.ReadAccountBalances(ctx, reader, time.Now().UTC(), statusFilter)
+	if err != nil {
+		return nil, wrapToolStorageError("读取账号列表", err)
 	}
 	sort.SliceStable(balances, func(i, j int) bool {
 		if balances[i].CUBalanceReported != balances[j].CUBalanceReported {
@@ -201,11 +239,7 @@ func (s *Service) readListPageWithBuilder(ctx context.Context, input map[string]
 	if err != nil {
 		return nil, err
 	}
-	opts := &sql.TxOptions{ReadOnly: true}
-	if s.store.Dialect == db.DialectPostgres {
-		opts.Isolation = sql.LevelRepeatableRead
-	}
-	tx, err := s.store.Reader().BeginTx(ctx, opts)
+	tx, err := s.beginReadTx(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -220,29 +254,29 @@ func (s *Service) readListPageWithBuilder(ctx context.Context, input map[string]
 	q := build(mode)
 	rows, err := tx.QueryContext(ctx, "SELECT "+q.columns+q.from+" ORDER BY "+q.orderBy+" LIMIT ? OFFSET ?", append(q.args, limit, offset)...)
 	if err != nil {
-		return nil, err
+		return nil, wrapToolStorageError("查询分页列表", err)
 	}
 	defer rows.Close()
 	items := make([]map[string]any, 0)
 	for rows.Next() {
 		item, err := scan(rows)
 		if err != nil {
-			return nil, err
+			return nil, wrapToolStorageError("扫描分页行记录", err)
 		}
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, wrapToolStorageError("读取分页游标", err)
 	}
 	// 不满一页且末项存在时，偏移加实际行数就是总数。满页或越过末尾要在同一快照计数。
 	total := offset + int64(len(items))
 	if int64(len(items)) == limit || (len(items) == 0 && offset > 0) {
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+q.from, q.args...).Scan(&total); err != nil {
-			return nil, err
+			return nil, wrapToolStorageError("统计分页总数", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, wrapToolStorageError("提交分页只读事务", err)
 	}
 	return map[string]any{"mode": mode, "items": items, "total": total}, nil
 }
@@ -377,13 +411,9 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 
 	nowISO := now.Format("2006-01-02T15:04:05Z")
 	// 结算同时写入流水、扣减余额，账单的两次读取必须看到同一份提交。
-	opts := &sql.TxOptions{ReadOnly: true}
-	if s.store.Dialect == db.DialectPostgres {
-		opts.Isolation = sql.LevelRepeatableRead
-	}
-	tx, err := s.store.Reader().BeginTx(ctx, opts)
+	tx, err := s.beginReadTx(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("开始读取账单快照失败: %w", err)
+		return nil, err
 	}
 	defer tx.Rollback()
 	mode, err := s.readToolMode(ctx, tx)
@@ -400,14 +430,14 @@ func (s *Service) toolBillingSummary(ctx context.Context, args map[string]any) (
 		 WHERE mode = ? AND created_at >= ? AND created_at < ? AND balance_adjustment_cu = 0`,
 		now.Format(time.DateOnly), mode, mode, startDay.Format(time.DateOnly), endDay.Format(time.DateOnly),
 	).Scan(&todaySpent, &windowSpent, &totalBurn); err != nil {
-		return nil, fmt.Errorf("查询统计窗口算力消耗失败: %w", err)
+		return nil, wrapToolStorageError("查询统计窗口算力消耗", err)
 	}
 	balances, err := ledger.ReadAccountBalances(ctx, tx, now, "")
 	if err != nil {
-		return nil, fmt.Errorf("查询全池有效算力余额失败: %w", err)
+		return nil, wrapToolStorageError("查询全池有效算力余额", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("结束读取账单快照失败: %w", err)
+		return nil, wrapToolStorageError("结束读取账单快照", err)
 	}
 	totalBalance, dispatchableBalance := ledger.SummarizeAccountBalances(balances)
 	// 与账本汇总口径保持一致：仅真实云端口径使用真实账号可调度余额折算续航，演练模式返回 nil 绝不混算。
@@ -462,11 +492,34 @@ func (s *Service) toolClaimOrRaceGPU(ctx context.Context, args map[string]any) (
 		minVRAM = v
 	}
 	var gpuPriority []string
-	if rawList, ok := args["gpu_priority"].([]any); ok {
-		for _, item := range rawList {
-			if gs, ok := item.(string); ok && strings.TrimSpace(gs) != "" {
-				gpuPriority = append(gpuPriority, strings.TrimSpace(gs))
+	if rawList, exists := args["gpu_priority"]; exists && rawList != nil {
+		items, ok := rawList.([]any)
+		if !ok {
+			return nil, fmt.Errorf("claim_or_race_gpu 的 gpu_priority 必须为字符串数组")
+		}
+		if len(items) > maxClaimGPUPriorityItems {
+			return nil, fmt.Errorf("claim_or_race_gpu 的 gpu_priority 最多允许 %d 项", maxClaimGPUPriorityItems)
+		}
+		seen := make(map[string]struct{}, len(items))
+		gpuPriority = make([]string, 0, len(items))
+		for _, item := range items {
+			gs, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("claim_or_race_gpu 的 gpu_priority 每项必须为非空字符串")
 			}
+			clean := strings.TrimSpace(gs)
+			if clean == "" {
+				return nil, fmt.Errorf("claim_or_race_gpu 的 gpu_priority 不允许包含空白项")
+			}
+			if utf8.RuneCountInString(clean) > maxClaimGPUPriorityItemRunes || len(gs) > maxClaimGPUPriorityItemRunes*4 {
+				return nil, fmt.Errorf("claim_or_race_gpu 的 gpu_priority 单项长度不能超过 %d 个字符", maxClaimGPUPriorityItemRunes)
+			}
+			dedupKey := strings.ToLower(clean)
+			if _, dup := seen[dedupKey]; dup {
+				continue
+			}
+			seen[dedupKey] = struct{}{}
+			gpuPriority = append(gpuPriority, clean)
 		}
 	}
 	holder, _ := args["holder"].(string)

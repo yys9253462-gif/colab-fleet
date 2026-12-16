@@ -23,6 +23,28 @@ export function clearNodeSnapshots() {
   safeSession.removeByPrefix(prefix);
 }
 
+export function parseNodeTimestamp(value: string | null | undefined): number | null {
+  if (typeof value !== "string" ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  const at = Date.parse(value);
+  const localPart = value.slice(0, 19);
+  // 单独核对原始日历部分，防止非法日期被静默顺延，同时兼容带时区偏移的时间。
+  const calendar = Date.parse(localPart + "Z");
+  return Number.isFinite(at) && Number.isFinite(calendar) &&
+    new Date(calendar).toISOString().slice(0, 19) === localPart ? at : null;
+}
+
+/** 归一化旧版无时区建档时间（YYYY-MM-DD HH:MM:SS）为协调世界时毫秒，与后端保持一致。 */
+export function parseNodeCreatedAt(value: string | null | undefined): number | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,9})?$/.test(trimmed)
+    ? trimmed.replace(" ", "T") + "Z"
+    : trimmed;
+  return parseNodeTimestamp(normalized);
+}
+
 export function isDiscoveredCloud(node: Node) {
   return node.source_type === "colab" && (node.status === "running" || node.status === "warm") &&
     /^node-(colab|orphan|adopt)-/.test(node.id);
@@ -53,7 +75,7 @@ function validate(s: Snapshot, node: Node, now: number) {
       s.models.some(m => typeof m !== "string" || !m.trim() || m.length > 256 || /[\p{Cc}\p{Cf}]/u.test(m))) {
     throw new Error("文件格式不正确，请选择从原面板导出的显卡快照。");
   }
-  const firstSeen = Date.parse(node.created_at);
+  const firstSeen = parseNodeCreatedAt(node.created_at) ?? Date.parse(node.created_at);
   if (!Number.isSafeInteger(s.capturedAt) || s.capturedAt > now + 60_000 || now - s.capturedAt >= day ||
       (s.startedAt !== null && (!Number.isSafeInteger(s.startedAt) || s.startedAt > s.capturedAt + 60_000 ||
         s.startedAt > now + 60_000 || s.startedAt > firstSeen + 60_000 || now - s.startedAt >= day))) {

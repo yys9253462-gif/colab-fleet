@@ -70,12 +70,12 @@ const (
 		expires_ms = EXCLUDED.expires_ms
 	WHERE control_login_limits.expires_ms <= ? OR control_login_limits.attempts < ?`
 
-	// 满表淘汰严格保护所有有效已锁定行（仅限 attempts < 锁定阈值），按最低失败次数 + 最老更新时间 + 主键顺序淘汰。
+	// 满表淘汰严格保护所有有效已锁定行与当前请求来源本身（仅限 attempts < 锁定阈值且非本来源），按最低失败次数 + 最老更新时间 + 主键顺序淘汰。
 	sqlSharedEvictUnlockedLimitsPG = `DELETE FROM control_login_limits
 	WHERE source_hash IN (
 		SELECT source_hash
 		FROM control_login_limits
-		WHERE attempts < ?
+		WHERE attempts < ? AND source_hash <> ?
 		ORDER BY attempts ASC, expires_ms ASC, source_hash ASC
 		LIMIT ?
 		FOR UPDATE SKIP LOCKED
@@ -84,7 +84,7 @@ const (
 	WHERE source_hash IN (
 		SELECT source_hash
 		FROM control_login_limits
-		WHERE attempts < ?
+		WHERE attempts < ? AND source_hash <> ?
 		ORDER BY attempts ASC, expires_ms ASC, source_hash ASC
 		LIMIT ?
 	)`
@@ -283,6 +283,32 @@ func (s *Service) evictAndReserveSharedLimit(ctx context.Context, id, masked str
 			return delErr
 		}
 
+		// 淘汰前先尝试直接预约：若并发伙伴已将本来源入表或清过期已腾出空位，直接递增记账并提交，避免后续淘汰误删自身行。
+		ok, resErr := execSharedReserveLimit(ctx, tx, id, masked, now, expiresMS)
+		if resErr != nil {
+			return resErr
+		}
+		if ok {
+			if commitErr := tx.Commit(); commitErr != nil {
+				return commitErr
+			}
+			reserved = true
+			return nil
+		}
+
+		// 未写入时先核验本来源是否已被并发请求锁定，已锁定则直接返回剩余等待秒数，不再执行无意义淘汰。
+		retry, qErr := s.querySharedLockRetry(ctx, tx, id, now)
+		if qErr != nil {
+			return qErr
+		}
+		if retry > 0 {
+			if commitErr := tx.Commit(); commitErr != nil {
+				return commitErr
+			}
+			retrySec = retry
+			return nil
+		}
+
 		var total int
 		if cntErr := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM control_login_limits").Scan(&total); cntErr != nil {
 			return cntErr
@@ -294,7 +320,7 @@ func (s *Service) evictAndReserveSharedLimit(ctx context.Context, id, masked str
 			if s.isRealPostgres() {
 				evictQuery = sqlSharedEvictUnlockedLimitsPG
 			}
-			res, evictErr := tx.ExecContext(ctx, evictQuery, loginMaxFailures, evictNeed)
+			res, evictErr := tx.ExecContext(ctx, evictQuery, loginMaxFailures, id, evictNeed)
 			if evictErr != nil {
 				return evictErr
 			}
@@ -323,7 +349,7 @@ func (s *Service) evictAndReserveSharedLimit(ctx context.Context, id, masked str
 			}
 		}
 
-		ok, resErr := execSharedReserveLimit(ctx, tx, id, masked, now, expiresMS)
+		ok, resErr = execSharedReserveLimit(ctx, tx, id, masked, now, expiresMS)
 		if resErr != nil {
 			return resErr
 		}
@@ -336,7 +362,7 @@ func (s *Service) evictAndReserveSharedLimit(ctx context.Context, id, masked str
 		}
 
 		// 同一事务内若未能插入，检查是否已被并发锁定。
-		retry, qErr := s.querySharedLockRetry(ctx, tx, id, now)
+		retry, qErr = s.querySharedLockRetry(ctx, tx, id, now)
 		if qErr != nil {
 			return qErr
 		}
@@ -414,7 +440,12 @@ func (s *Service) releaseSharedLimit(ctx context.Context, clientKey string) {
 }
 
 func (s *Service) clearSharedLoginFailures(ctx context.Context, clientKey string) error {
-	opCtx, cancel := deriveSharedContext(ctx)
+	base := ctx
+	if base == nil {
+		base = context.Background()
+	}
+	// 脱离父请求取消信号，避免登录或改密成功提交后客户端瞬断导致失败计数残留、合法管理员被反锁 5 分钟。
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(base), 3*time.Second)
 	defer cancel()
 	id := core.HashToken(normalizeLimitKey(clientKey))
 	return db.RunWithRetry(opCtx, 3, func() error {

@@ -13,14 +13,21 @@ func (b *colabRuntimeBridge) ConfirmRuntimeAbsent(ctx context.Context, accountID
 	if b.accounts == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(endpoint) == "" {
 		return false, errors.New("缺少可核实的账号或云端实例")
 	}
-	// 即使身份缓存尚未过期，也要重新确认当前 CLI 所属邮箱。
-	profile, _, _, _, err := b.resolveVerifiedAccountCLI(ctx, accountID)
+	// 即使身份缓存尚未过期，也要绕过缓存并在单次账号锁内先核对当前 CLI 所属邮箱再查会话。
+	profile, err := b.accountCLIForVerifiedOp(ctx, accountID)
 	if err != nil {
 		return false, err
 	}
 	if profile != nil {
-		session, err := findCLIRuntime(ctx, profile, endpoint)
-		return err == nil && session == nil, err
+		email, mailErr := b.registeredCLIEmail(ctx, accountID)
+		if mailErr != nil {
+			return false, mailErr
+		}
+		session, findErr := profile.FindSessionVerified(ctx, endpoint, email)
+		if errors.Is(findErr, colab.ErrCLIIdentityMismatch) {
+			b.EvictAccountCLICache(accountID)
+		}
+		return findErr == nil && session == nil, findErr
 	}
 	client, token, err := b.newColabClientForAccount(ctx, accountID, nil)
 	if err != nil {

@@ -613,7 +613,7 @@ func ValidateSSHHostStatic(host string, allowLoopbackForTest bool) error {
 }
 
 func validateSSHAddrAllowed(addr netip.Addr, allowLoopbackForTest bool) error {
-	a := addr.Unmap()
+	a := addr.Unmap().WithZone("")
 	if !a.IsValid() {
 		return errors.New("SSH 主机地址解析结果无效")
 	}

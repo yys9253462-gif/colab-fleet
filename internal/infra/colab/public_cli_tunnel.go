@@ -90,6 +90,9 @@ func (d *cliDiagnostic) handshakeError() error {
 	return errors.New("官方 Colab CLI 未能连接所选运行时的 SSH 服务")
 }
 
+// beforePublicCLITunnelCommand 仅供包内单测注入并发时序，生产路径恒为 nil。
+var beforePublicCLITunnelCommand func()
+
 func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel, error) {
 	timeout := opts.HandshakeTimeout
 	if timeout <= 0 {
@@ -176,6 +179,7 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 	// contains only its REST connectionInfo and the per-connection public key.
 	lifeCtx, cancel := context.WithCancel(context.Background())
 	var cmd *exec.Cmd
+	var cliCmd *cliCommand
 	var proxyBridge *cliProxyBridge
 	if p := opts.CLIProfile; p != nil {
 		var extraEnv []string
@@ -200,11 +204,25 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 				return nil, pErr
 			}
 			proxyBridge = bridge
-			if effectiveProxy != "" && effectiveProxy != dp {
+			if effectiveProxy != "" {
 				extraEnv = buildCLIProxyOverrideEnv(effectiveProxy)
 			}
 		}
-		cmd = p.commandWithEnv(lifeCtx, extraEnv, "ssh", "--proxy-mode", "-s", opts.CLISessionName, "-i", keyFile).Cmd
+		if beforePublicCLITunnelCommand != nil {
+			beforePublicCLITunnelCommand()
+		}
+		cliCmd = p.commandWithEnv(lifeCtx, extraEnv, "ssh", "--proxy-mode", "-s", opts.CLISessionName, "-i", keyFile)
+		if cliCmd.Err != nil {
+			cmdErr := cliCmd.Err
+			cancel()
+			cliCmd.closeBridge()
+			if proxyBridge != nil {
+				_ = proxyBridge.Close()
+			}
+			_ = os.RemoveAll(dir)
+			return nil, cmdErr
+		}
+		cmd = cliCmd.Cmd
 	} else {
 		effectiveProxy := ""
 		if opts.DialContext != nil {
@@ -238,6 +256,9 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 	socket, done, err := startCLIProxy(cmd, dir)
 	if err != nil {
 		cancel()
+		if cliCmd != nil {
+			cliCmd.closeBridge()
+		}
 		if proxyBridge != nil {
 			_ = proxyBridge.Close()
 		}
@@ -247,6 +268,9 @@ func openPublicCLITunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeT
 	stop := func() {
 		cancel()
 		_ = socket.Close()
+		if cliCmd != nil {
+			cliCmd.closeBridge()
+		}
 		if proxyBridge != nil {
 			_ = proxyBridge.Close()
 		}

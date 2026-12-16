@@ -1,7 +1,7 @@
-// 管理员会话状态仓（对接后端 /api/auth/* 强类型契约，支持挂载前预取去重与登录响应同步消费零冗余往返）
+// 管理员会话状态仓（对接后端 /api/auth/* 强类型契约，区分冷启动首检与后台静默刷新，防止卸载路由树与登录竞态）
 import { defineStore } from "pinia";
 import { ref } from "vue";
-import { apiFetch, getStoredToken, onUnauthorized, setStoredToken } from "../api/client";
+import { ApiError, apiFetch, getStoredToken, onUnauthorized, setStoredToken } from "../api/client";
 import type { components } from "../api/schema.generated";
 import { useUiStore } from "./uiStore";
 
@@ -23,7 +23,10 @@ export const useAuthStore = defineStore("auth", () => {
   const ui = useUiStore();
   const initialized = ref<boolean>(true);
   const authenticated = ref<boolean>(false);
+  // 仅代表冷启动首次核验、未登录态重新核验或全屏错误页重试尚未完成，已登录态后台静默刷新不得再次置真以免卸载整棵路由树。
   const loading = ref<boolean>(true);
+  const bootChecked = ref<boolean>(false);
+  const refreshing = ref<boolean>(false);
   const statusError = ref("");
   const version = ref<string>("");
   const runtimeMode = ref<"live" | "simulation">("live");
@@ -31,11 +34,15 @@ export const useAuthStore = defineStore("auth", () => {
 
   let inFlightStatus: { controller: AbortController; result: Promise<boolean> } | null = null;
 
+  function syncRuntimeMode(mode?: string) {
+    if (mode === "simulation" || mode === "live") {
+      runtimeMode.value = mode;
+    }
+  }
+
   function applyPublicMeta(meta?: { mode?: string; site_title?: string; version?: string }) {
     if (!meta) return;
-    if (meta.mode === "simulation" || meta.mode === "live") {
-      runtimeMode.value = meta.mode;
-    }
+    syncRuntimeMode(meta.mode);
     if (typeof meta.site_title === "string" && meta.site_title.trim()) {
       ui.applySystemSettings({ siteTitle: meta.site_title });
     }
@@ -44,11 +51,17 @@ export const useAuthStore = defineStore("auth", () => {
     }
   }
 
-  function markSignedOut() {
-    // 退出已由当前浏览器确认，不再等待先前发出的状态请求。
+  function abortInFlightStatus() {
     inFlightStatus?.controller.abort();
     inFlightStatus = null;
+  }
+
+  function markSignedOut() {
+    // 退出已由当前浏览器确认，不再等待先前发出的状态请求。
+    abortInFlightStatus();
+    bootChecked.value = true;
     loading.value = false;
+    refreshing.value = false;
     authenticated.value = false;
     sessionCount.value = 0;
     statusError.value = "";
@@ -59,7 +72,7 @@ export const useAuthStore = defineStore("auth", () => {
     markSignedOut();
   });
 
-  async function readCurrentStatus(signal: AbortSignal): Promise<boolean> {
+  async function readCurrentStatus(signal: AbortSignal, background: boolean): Promise<boolean> {
     // 其他标签页可能在等待服务响应时完成登录或退出。
     for (;;) {
       let requestToken = "";
@@ -71,6 +84,7 @@ export const useAuthStore = defineStore("auth", () => {
         if (typeof data.authenticated !== "boolean" || typeof data.initialized !== "boolean") {
           throw new Error("服务返回了无法识别的会话状态");
         }
+        bootChecked.value = true;
         statusError.value = "";
         initialized.value = data.initialized;
         authenticated.value = data.authenticated;
@@ -84,6 +98,11 @@ export const useAuthStore = defineStore("auth", () => {
       } catch {
         if (signal.aborted) return false;
         if (requestToken !== getStoredToken()) continue;
+        if (background) {
+          // 已登录态的后台静默刷新失败不覆写全屏连接错误，仅轻提示以免冲掉当前工作区。
+          ui.notify("error", "刷新会话状态失败", "暂时无法连接管理服务，当前会话保持不变，请稍后重试");
+          return false;
+        }
         statusError.value = "暂时无法连接管理服务，请检查网络或稍后重试。";
         return false;
       }
@@ -92,19 +111,44 @@ export const useAuthStore = defineStore("auth", () => {
 
   async function refreshStatus(force = false): Promise<boolean> {
     if (inFlightStatus && !force) return inFlightStatus.result;
-    inFlightStatus?.controller.abort();
-    loading.value = true;
+    abortInFlightStatus();
+    const blocking = !bootChecked.value || !authenticated.value || Boolean(statusError.value);
+    if (blocking) {
+      loading.value = true;
+    }
+    refreshing.value = true;
     const controller = new AbortController();
-    const req = { controller, result: readCurrentStatus(controller.signal) };
+    const req = { controller, result: readCurrentStatus(controller.signal, !blocking) };
     inFlightStatus = req;
     try {
       return await req.result;
     } finally {
       if (inFlightStatus === req) {
-        loading.value = false;
+        if (blocking) {
+          loading.value = false;
+        }
+        refreshing.value = false;
         inFlightStatus = null;
       }
     }
+  }
+
+  function applyAuthenticatedToken(res: AuthTokenResponse) {
+    const token = typeof res?.access_token === "string" ? res.access_token.trim() : "";
+    if (!token) {
+      throw new ApiError(500, "登录服务未返回有效的访问令牌，请检查反向代理或后端服务配置");
+    }
+    // 写入新会话前中止旧的在途状态请求，防止慢响应或瞬断回写 statusError 覆盖刚登录的工作台。
+    abortInFlightStatus();
+    setStoredToken(token);
+    bootChecked.value = true;
+    initialized.value = true;
+    authenticated.value = true;
+    statusError.value = "";
+    loading.value = false;
+    refreshing.value = false;
+    sessionCount.value = Math.max(1, sessionCount.value);
+    applyPublicMeta(res);
   }
 
   async function setup(password: string) {
@@ -113,13 +157,7 @@ export const useAuthStore = defineStore("auth", () => {
       body: { password },
       skipAuth: true
     });
-    setStoredToken(res.access_token);
-    initialized.value = true;
-    authenticated.value = true;
-    statusError.value = "";
-    loading.value = false;
-    sessionCount.value = Math.max(1, sessionCount.value);
-    applyPublicMeta(res);
+    applyAuthenticatedToken(res);
   }
 
   async function login(password: string) {
@@ -128,13 +166,7 @@ export const useAuthStore = defineStore("auth", () => {
       body: { password },
       skipAuth: true
     });
-    setStoredToken(res.access_token);
-    initialized.value = true;
-    authenticated.value = true;
-    statusError.value = "";
-    loading.value = false;
-    sessionCount.value = Math.max(1, sessionCount.value);
-    applyPublicMeta(res);
+    applyAuthenticatedToken(res);
   }
 
   async function logout(): Promise<boolean | null> {
@@ -157,10 +189,13 @@ export const useAuthStore = defineStore("auth", () => {
     initialized,
     authenticated,
     loading,
+    bootChecked,
+    refreshing,
     statusError,
     version,
     runtimeMode,
     sessionCount,
+    syncRuntimeMode,
     refreshStatus,
     setup,
     login,

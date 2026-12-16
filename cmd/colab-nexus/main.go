@@ -273,12 +273,17 @@ func formatServeStartupLog(settings core.Settings) string {
 		settings.ListenAddr(), settings.Role, settings.Mode, dbLabel)
 }
 
-// splitRoleWarnings 检测多角色拆分部署（role != all）时的基础设施防呆缺口并产出醒目中文架构预警。
+// splitRoleWarnings 检测多角色拆分部署及外部 PostgreSQL 缺失 Redis 时的基础设施防呆缺口并产出醒目中文架构预警。
 func splitRoleWarnings(settings core.Settings) []string {
-	if settings.Role == "" || settings.Role == core.RoleAll {
-		return nil
-	}
 	var warnings []string
+	if settings.Role == "" || settings.Role == core.RoleAll {
+		if db.IsPostgresURL(settings.DatabaseURL) && strings.TrimSpace(settings.RedisURL) == "" {
+			warnings = append(warnings,
+				"[架构预警] 当前已配置外部 PostgreSQL（COLAB_NEXUS_DATABASE_URL）但未配置 Redis（COLAB_NEXUS_REDIS_URL）；系统已自动按集群模式保护抢卡与训练多副本互斥，但配置缓存失效、熔断复位、隧道失效及跨副本实时取消仅限本进程生效，多实例共享 PostgreSQL 请同时配置 Redis",
+			)
+		}
+		return warnings
+	}
 	if !db.IsPostgresURL(settings.DatabaseURL) {
 		warnings = append(warnings, fmt.Sprintf(
 			"[架构预警] 当前以拆分角色（%s）运行但未配置 PostgreSQL（COLAB_NEXUS_DATABASE_URL），SQLite 单文件库不支持多进程/跨主机共享写，生产拆分部署请改用外部 PostgreSQL",
@@ -337,6 +342,19 @@ func runMigrateV1(args []string) error {
 	if !*dryRun {
 		settings := core.LoadSettings()
 		if err := settings.ValidateRuntime(); err != nil {
+			return err
+		}
+		// 类 Unix 跨用户写盘属主护栏：阻断以 root 直接写入非特权服务账号的数据目录、保险箱或数据库文件。
+		ownerTargets := []string{
+			settings.DataDir,
+			settings.VaultDir,
+			filepath.Join(settings.VaultDir, "master.key"),
+		}
+		if strings.TrimSpace(settings.DatabaseURL) == "" {
+			cleanDB := filepath.Clean(settings.DBPath)
+			ownerTargets = append(ownerTargets, cleanDB, cleanDB+"-wal", cleanDB+"-shm", filepath.Dir(cleanDB))
+		}
+		if err := guardCrossUserWriteOwnership("migrate-v1", ownerTargets...); err != nil {
 			return err
 		}
 		store, err := db.OpenAuto(ctx, settings.DBPath, settings.DatabaseURL)

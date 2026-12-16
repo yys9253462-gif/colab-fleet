@@ -273,9 +273,9 @@ func TestV27ScanReviveUnverifiedStoppedCardReenablesKeepAlive(t *testing.T) {
 	if node.Status != "running" || !node.KeepAliveEnabled {
 		t.Fatalf("复活云卡必须恢复 running 且开启自动保活，实际 status=%s keep_alive=%v", node.Status, node.KeepAliveEnabled)
 	}
-	wantKA := scanAt.Format("2006-01-02T15:04:05Z")
-	if node.LastKeepAliveAt == nil || *node.LastKeepAliveAt != wantKA {
-		t.Fatalf("复活云卡必须写入 last_keep_alive_at=%s，实际 %v", wantKA, node.LastKeepAliveAt)
+	// 复活分支未发真实心跳，严禁伪刷 last_keep_alive_at，应保留原值（本例为 nil）。
+	if node.LastKeepAliveAt != nil {
+		t.Fatalf("复活云卡不得伪刷 last_keep_alive_at，期望保留 nil，实际 %v", *node.LastKeepAliveAt)
 	}
 	if node.CLISessionName == nil || *node.CLISessionName != "sess-revive" {
 		t.Fatalf("复活云卡不得丢失原 cli_session_name，实际 %v", node.CLISessionName)

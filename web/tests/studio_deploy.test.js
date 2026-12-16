@@ -43,9 +43,9 @@ test("下载进度只取同一权重行，忽略 KV 缓存与其他百分比",()
   assert.deepEqual(estimate.extractDownloadProgress(["model.safetensors: 35% 2GB/6GB 12 MB/s","Fetching 3 files: 66% 2/3"]),{percent:66,speedText:null,summaryText:"分片 2/3"});
   assert.equal(estimate.extractDownloadProgress(["KV cache usage: 0.0%"]).percent,null);
 });
-test("矩阵支持配方量化选项与 4096 GB 磁盘，模型对比用协议名",()=>{
+test("矩阵支持配方量化选项与 2000 GB 磁盘，模型对比用协议名",()=>{
   const matrix=read("recipes/VramMatrixModal.vue");
-  assert.match(matrix,/max="4096"/);
+  assert.match(matrix,/max="2000"/);
   assert.match(matrix,/quantParam.value\?\.options/);
   assert.match(read("recipes/useVramMatrix.ts"),/controller.abort/);
   assert.match(read("recipes/ModelCompareDrawer.vue"),/resolveModalityMeta\(item\)\.protocolLabel/);

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -320,10 +321,15 @@ func (s *Service) checkWebReauthorization(ctx context.Context, id string, cfg co
 	return nil
 }
 
+// webADCPrivateMode 检查网页命令行凭据文件在类 Unix 系统上是否满足仅属主可读写（0600，无组/其他位权限）。
+func webADCPrivateMode(goos string, mode os.FileMode) bool {
+	return goos == "windows" || mode.Perm()&0077 == 0
+}
+
 func webADCMatches(dir string, cfg colab.OAuthConfig, refresh string) bool {
 	path := filepath.Join(dir, "web-adc.json")
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 || !webADCPrivateMode(runtime.GOOS, info.Mode()) {
 		return false
 	}
 	f, err := os.Open(path)
@@ -344,9 +350,32 @@ func webADCMatches(dir string, cfg colab.OAuthConfig, refresh string) bool {
 	return json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&grant) == nil && grant.Type == "authorized_user" && grant.ID == cfg.ClientID && grant.Secret == cfg.ClientSecret && grant.Refresh == refresh
 }
 
+// lockWebADCSync 进程内按账号串行化 web-adc.json 同步写盘，防止密钥或刷新令牌轮换后并发争抢非阻塞操作锁误报 409。
+func (s *Service) lockWebADCSync(ctx context.Context, accountID string) (func(), error) {
+	done := make(chan struct{})
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		active, loaded := s.webADCSyncs.LoadOrStore(accountID, done)
+		if !loaded {
+			return func() {
+				s.webADCSyncs.Delete(accountID)
+				close(done)
+			}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-active.(chan struct{}):
+		}
+	}
+}
+
 // 仅同步已登记、已绑定站点网页授权的 CLI 环境。持有原生命令行操作锁后重读授权，
 // 较早返回的刷新结果不能覆盖管理员刚完成的定向重授权。
 func (s *Service) syncWebADC(ctx context.Context, id string, cfg colab.OAuthConfig) error {
+	id = strings.TrimSpace(id)
 	var profile, enc string
 	err := s.store.SQL.QueryRowContext(ctx, "SELECT cli_profile_dir,credentials_encrypted FROM accounts WHERE id=? AND "+ManagedCLIAccountSQL+" AND "+publicAccountBindingSQL, id).Scan(&profile, &enc)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -373,6 +402,15 @@ func (s *Service) syncWebADC(ctx context.Context, id string, cfg colab.OAuthConf
 	if creds.ClientID == "" || creds.ClientID != cfg.ClientID || cfg.ClientSecret == "" || creds.RefreshToken == "" {
 		return fmt.Errorf("%w：网页授权客户端已变更，请重新授权", ErrConflict)
 	}
+	if webADCMatches(dir, cfg, creds.RefreshToken) {
+		return nil
+	}
+	unlockADC, err := s.lockWebADCSync(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlockADC()
+	// 拿到进程内账号锁后复查磁盘凭据是否已由前序并发请求写好，避免无谓争抢非阻塞文件锁。
 	if webADCMatches(dir, cfg, creds.RefreshToken) {
 		return nil
 	}

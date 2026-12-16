@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -217,5 +218,35 @@ func TestAudioControlsCustomVoiceValidation(t *testing.T) {
 	}
 	if err := vox.ValidateWithCustomVoice("我的克隆声", "wav", 1.5, false, false, resolver); err == nil || !strings.Contains(err.Error(), "语速") {
 		t.Fatalf("VoxCPM2 有效自定义音色搭配不支持语速仍应拦截，实际 err=%v", err)
+	}
+}
+
+// TestAuditCatalogWorkflowParamConsistencyAndQuantOptions 验证全部 54 款内置模型的 workflow 字段与 extracted_params 默认值一致，
+// 且非预量化 AWQ 的 vLLM 仓库绝不暴露必崩的 awq 量化选项。
+func TestAuditCatalogWorkflowParamConsistencyAndQuantOptions(t *testing.T) {
+	cat := MustLoad()
+	for _, m := range cat.All() {
+		wfMap := m.Workflow.ToMap()
+		lowRepo := strings.ToLower(strings.TrimSpace(m.ModelRepo))
+		isPrequantAWQ := strings.Contains(lowRepo, "-awq") || strings.Contains(lowRepo, "_awq")
+		for _, p := range m.ExtractedParams {
+			defStr := strings.TrimSpace(fmt.Sprint(p.Default))
+			if wfVal, exists := wfMap[p.Key]; exists {
+				wfStr := strings.TrimSpace(fmt.Sprint(wfVal))
+				if wfStr != defStr {
+					t.Errorf("模型 %s 参数 %s 的 workflow 值（%q）与 extracted_params 默认值（%q）不一致", m.ID, p.Key, wfStr, defStr)
+				}
+			}
+			if len(p.Options) > 0 && !slices.Contains(p.Options, defStr) {
+				t.Errorf("模型 %s 参数 %s 的默认值 %q 不在 options %v 之中", m.ID, p.Key, defStr, p.Options)
+			}
+			if m.Workflow.Engine == string(EngineVLLM) && p.Key == "quantization" && !isPrequantAWQ {
+				if strings.EqualFold(defStr, "awq") || slices.ContainsFunc(p.Options, func(opt string) bool {
+					return strings.EqualFold(strings.TrimSpace(opt), "awq")
+				}) {
+					t.Errorf("非预量化 AWQ 仓库 %s（模型 %s）不得暴露 awq 量化选项，当前 options=%v", m.ModelRepo, m.ID, p.Options)
+				}
+			}
+		}
 	}
 }

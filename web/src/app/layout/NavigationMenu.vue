@@ -267,7 +267,7 @@ watch(() => route.path, path => {
   background: var(--nexus-surface);
   color: var(--nexus-text);
   box-shadow: 0 4px 14px rgb(0 0 0 / 12%);
-  font-size: .75rem;
+  font-size: calc(.75rem * var(--nexus-font-scale, 1));
 }
 .rail-hint kbd { margin-left: 4px; color: var(--nexus-muted); }
 @media (max-height: 800px) and (min-width: 1024px) {

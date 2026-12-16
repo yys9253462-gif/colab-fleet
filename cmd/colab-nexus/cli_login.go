@@ -46,6 +46,37 @@ func resolveCLILoginExecutable() (string, error) {
 	return absPath, nil
 }
 
+// openCLILoginVaultReadOnly 仅以只读方式加载已有主密钥用于解密默认代理，绝不自动建目录或生成新 master.key。
+func openCLILoginVaultReadOnly(settings core.Settings) (*core.Vault, error) {
+	if secret := strings.TrimSpace(settings.MasterKeyEnv); secret != "" {
+		return core.NewVaultWithSecret(settings.VaultDir, secret), nil
+	}
+	vaultDir := strings.TrimSpace(settings.VaultDir)
+	if vaultDir == "" {
+		return nil, errors.New("未配置环境变量主密钥且保险箱目录为空")
+	}
+	keyFile := filepath.Join(vaultDir, "master.key")
+	info, err := os.Lstat(keyFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("未找到主密钥文件 %s，请核对保险箱目录配置（只读模式绝不自动生成新密钥）", keyFile)
+		}
+		return nil, fmt.Errorf("检查主密钥文件状态失败: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("主密钥路径 %s 不是常规文件，拒绝读取", keyFile)
+	}
+	raw, err := os.ReadFile(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("只读读取主密钥文件失败: %w", err)
+	}
+	secret := strings.TrimSpace(string(raw))
+	if secret == "" {
+		return nil, fmt.Errorf("主密钥文件 %s 内容为空，请从原始备份恢复", keyFile)
+	}
+	return core.NewVaultWithSecret(vaultDir, secret), nil
+}
+
 // resolveCLILoginDefaultProxy 读取并解密系统默认出口代理，供 cli-login 注入子进程；
 // 若已配置非空系统默认代理但读取、解析、解密或格式校验任一环节失败，必须显式报错阻断直连谷歌。
 func resolveCLILoginDefaultProxy(ctx context.Context, store *db.Store, settings core.Settings) (string, error) {
@@ -72,9 +103,9 @@ func resolveCLILoginDefaultProxy(ctx context.Context, store *db.Store, settings 
 	if enc == "" {
 		return "", nil
 	}
-	vault, err := core.OpenVault(settings.VaultDir, settings.MasterKeyEnv)
+	vault, err := openCLILoginVaultReadOnly(settings)
 	if err != nil {
-		return "", fmt.Errorf("打开主密钥保险箱解密系统默认出口代理失败，已拒绝直连谷歌: %w", err)
+		return "", fmt.Errorf("只读打开主密钥保险箱解密系统默认出口代理失败，已拒绝直连谷歌: %w", err)
 	}
 	plain, err := vault.Decrypt(enc)
 	if err != nil {
@@ -114,9 +145,11 @@ func runCLILogin(args []string) (result error) {
 	defer cancel()
 	settings := core.LoadSettings()
 
-	// 类 Unix 跨用户写盘属主护栏：阻断 root 直接操作非 root 拥有的数据库或 CLI 凭据目录导致服务失写。
+	// 类 Unix 跨用户写盘属主护栏：阻断 root 直接操作非 root 拥有的数据库、保险箱或 CLI 凭据目录导致服务失写。
 	ownerTargets := []string{
 		settings.DataDir,
+		settings.VaultDir,
+		filepath.Join(settings.VaultDir, "master.key"),
 		filepath.Join(settings.DataDir, "cli_profiles"),
 		filepath.Join(settings.DataDir, "cli_profiles", envID),
 	}

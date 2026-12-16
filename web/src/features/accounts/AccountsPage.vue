@@ -16,6 +16,7 @@ import { formatCu, maskAccountAlias, maskPrivacyText } from "@/shared/utils/form
 import { clearPendingOAuth, hasPendingCLI, loginChangedEvent, readPendingOAuth, type OAuthStep } from "@/shared/utils/pendingOAuth";
 import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
+import { isAccountCooling } from "../racer/racerAccounts";
 import { useAccountSummary, useInvalidatePoolData } from "./poolQueries";
 
 const AccountBatchesModal = defineAsyncComponent(lazyModule("AccountBatchesModal", () => import("./AccountBatchesModal.vue")));
@@ -133,6 +134,10 @@ function maskAccountMessage(text: string | null | undefined, acc?: Partial<Accou
 }
 
 function openCLIModal(target: AccountOut | null = null): void {
+  if (isSimulationMode.value) {
+    ui.notify("info", "演练模式不支持原生命令行授权", "请切换至真实云端模式，或在演练模式下使用手动建档。");
+    return;
+  }
   cliReauthorizeAccount.value = target;
   cliAccountOpen.value = true;
 }
@@ -278,13 +283,13 @@ watch([() => route.query.connect, () => accountsQuery.data.value?.mode], ([conne
   void router.replace({ path: route.path, query, hash: route.hash });
 }, { immediate: true });
 
-const cooldownCount = computed(() => accounts.value.filter((acc) => acc.status === "cooldown").length);
+const cooldownCount = computed(() => accounts.value.filter((acc) => isAccountCooling(acc)).length);
 
 const expiringAccounts = computed(() =>
   accounts.value.filter((acc) => Number.isFinite(acc.expiring_soon_cu) && acc.expiring_soon_cu > 0)
 );
 const expiringRaceAccounts = computed(() => expiringAccounts.value.filter(
-  (acc) => acc.active_gpu_count === 0 && acc.status === "active" && acc.role !== "storage"
+  (acc) => acc.active_gpu_count === 0 && acc.status === "active" && !isAccountCooling(acc) && acc.role !== "storage"
 ));
 const expiringTotalCu = computed(() =>
   expiringAccounts.value.reduce((sum, acc) => sum + acc.expiring_soon_cu, 0)
@@ -323,7 +328,7 @@ function openBatches(acc: AccountOut): void {
 
 function raceWithAccount(payload: { account: AccountOut; gpuTier?: string }): void {
   const { account, gpuTier } = payload;
-  if (account.active_gpu_count > 0 || account.role === "storage") return;
+  if (account.active_gpu_count > 0 || account.role === "storage" || account.status !== "active" || isAccountCooling(account)) return;
   const chosenTier = gpuTier || account.recommended_gpu || "L4-24GB";
   draftStore.setRacerDraft({
     gpuTiers: [chosenTier],
@@ -393,16 +398,16 @@ function viewNodesForAccount(acc: AccountOut): void {
         <button
           v-if="isSimulationMode"
           type="button"
-          class="nexus-btn-secondary"
+          class="nexus-btn-primary col-span-2"
           @click="openCreateAccount"
         >
           <Plus aria-hidden="true" />
           手动建档（演练）
         </button>
         <button
+          v-else
           type="button"
-          class="nexus-btn-primary"
-          :class="{ 'col-span-2': !isSimulationMode }"
+          class="nexus-btn-primary col-span-2"
           @click="openCLIModal()"
         >
           <Terminal aria-hidden="true" />

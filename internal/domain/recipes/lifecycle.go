@@ -368,17 +368,27 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 			// 脚本在守卫之前就失败时旧进程仍健康，不能落为 failed。
 			oldKilled := port != oldPort || strings.Contains(reloadOut, runtimes.PortGuardDoneMarker)
 			s.bumpNodeEpoch(dep.NodeID)
-			if port != oldPort {
+			var cleanupErr error
+			if oldKilled {
 				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
 				defer cleanCancel()
-				if s.checkNodePort(cleanCtx, dep.NodeID, dep.Mode, dep.ID, port) == nil {
-					_ = s.cleanDeploymentPort(cleanCtx, dep.NodeID, port)
+				if checkErr := s.checkNodePort(cleanCtx, dep.NodeID, dep.Mode, dep.ID, port); checkErr != nil {
+					cleanupErr = fmt.Errorf("原地重载失败后未回收端口 %d，请核对占用情况: %w", port, checkErr)
+				} else if cleanErr := s.cleanDeploymentPort(cleanCtx, dep.NodeID, port); cleanErr != nil {
+					cleanupErr = fmt.Errorf("原地重载失败后未能回收端口 %d 进程: %w", port, cleanErr)
 				}
 			}
-			if err := s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, fmt.Sprintf("原地重载下发失败（退出码 %d）", code)); err != nil {
-				return DeploymentReconfigureResponse{}, err
+			markErr := s.markDeploymentAfterFailedReload(ctx, dep.ID, oldKilled, fmt.Sprintf("原地重载下发失败（退出码 %d）", code))
+			if oldKilled && cleanupErr == nil && errors.Is(markErr, errDeploymentNoLongerActive) {
+				// 原部署虽已并发失活，但节点可能仍在线；清理完孤儿端口后仍需推进显卡版本作废窗口内在途心跳。
+				if _, sErr := s.settleGPUChange(ctx, dep.NodeID, dep.Mode, nil); sErr != nil && !errors.Is(sErr, ErrConflict) {
+					cleanupErr = errors.Join(cleanupErr, sErr)
+				}
 			}
-			return DeploymentReconfigureResponse{}, fmt.Errorf("远端原地重载失败（退出码 %d）: %v", code, execErr)
+			if markErr != nil {
+				return DeploymentReconfigureResponse{}, errors.Join(markErr, cleanupErr)
+			}
+			return DeploymentReconfigureResponse{}, errors.Join(fmt.Errorf("远端原地重载失败（退出码 %d）: %s", code, redactSecrets(fmt.Sprint(execErr))), cleanupErr)
 		}
 		// 已收到节点重载回执，页面关闭不应撤销部署与密钥继承的本地事务。
 		var finish context.CancelFunc
@@ -408,6 +418,12 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		defer func() { _ = tx.Rollback() }()
 
 		if _, err := advanceGPURevision(ctx, tx, dep.NodeID, dep.Mode); err != nil {
+			if errors.Is(err, ErrConflict) {
+				var curStatus string
+				if qErr := tx.QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&curStatus); errors.Is(qErr, sql.ErrNoRows) || (qErr == nil && !core.IsActiveDeploymentStatus(curStatus)) {
+					return errDeploymentNoLongerActive
+				}
+			}
 			return err
 		}
 		// 与继承密钥、新部署记录在同一事务内确认旧部署仍然活跃。
@@ -473,13 +489,26 @@ INSERT INTO recipe_deployments (
 				}
 			}
 			if errors.Is(err, errDeploymentNoLongerActive) {
+				var settleErr error
+				if orphanCleaned {
+					// 清理完孤儿端口后原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存。
+					if _, sErr := s.settleGPUChange(cleanCtx, dep.NodeID, dep.Mode, nil); sErr != nil && !errors.Is(sErr, ErrConflict) {
+						settleErr = sErr
+					}
+				}
 				msg := fmt.Sprintf("节点已接收重载，原部署的状态已改变，本次没有发布新部署。请到远端工作台核对节点 %s 的端口 %d", dep.NodeID, port)
 				if orphanCleaned {
 					msg = fmt.Sprintf("节点已接收重载，原部署的状态已改变，本次没有发布新部署（已自动清理节点 %s 端口 %d 孤儿进程）", dep.NodeID, port)
 				}
-				return DeploymentReconfigureResponse{}, errors.Join(fmt.Errorf("%w: %s", ErrConflict, msg), cleanErr)
+				return DeploymentReconfigureResponse{}, errors.Join(fmt.Errorf("%w: %s", ErrConflict, msg), cleanErr, settleErr)
 			}
-			err = errors.Join(err, cleanErr, s.markDeploymentAfterFailedReload(ctx, dep.ID, port != oldPort || orphanCleaned, fmt.Sprintf("远端已收到重载，部署记录写入失败，请核对端口 %d", port)))
+			markErr := s.markDeploymentAfterFailedReload(ctx, dep.ID, port != oldPort || orphanCleaned, fmt.Sprintf("远端已收到重载，部署记录写入失败，请核对端口 %d", port))
+			if orphanCleaned && errors.Is(markErr, errDeploymentNoLongerActive) {
+				if _, sErr := s.settleGPUChange(cleanCtx, dep.NodeID, dep.Mode, nil); sErr != nil && !errors.Is(sErr, ErrConflict) {
+					cleanErr = errors.Join(cleanErr, sErr)
+				}
+			}
+			err = errors.Join(err, cleanErr, markErr)
 		}
 		return DeploymentReconfigureResponse{}, fmt.Errorf("保存原地重建部署记录失败: %w", err)
 	}
@@ -521,8 +550,16 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		PreviousStatus: "stopped", CurrentStatus: "stopped", AlreadyStopped: true,
 		Message: "该模型部署已处于停服状态（幂等返回）",
 	}
+	alreadyFailed := DeploymentStopResponse{
+		OK: true, DeploymentID: dep.ID, RecipeName: dep.RecipeName, ModelName: dep.ModelName,
+		PreviousStatus: "failed", CurrentStatus: "failed", AlreadyStopped: true,
+		Message: "该模型部署已处于失败终态，无需再次下线（幂等返回）",
+	}
 	if dep.Status == "stopped" {
 		return alreadyStopped, nil
+	}
+	if dep.Status == "failed" {
+		return alreadyFailed, nil
 	}
 
 	port := resolveDeploymentPort(dep.Params, nil, derefString(dep.AccessURL), dep.TuningProtocol)
@@ -541,6 +578,7 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 	}
 
 	changed := false
+	terminalStatus := "stopped"
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -548,33 +586,56 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		}
 		defer func() { _ = tx.Rollback() }()
 
+		// 保持“先锁节点、再更新部署与密钥”的事务锁序，与算力池停机级联结算一致防死锁；
+		// 节点已离线或移除时暂存冲突，先核验部署当前状态以保证并发节点停机时的幂等返回与已清理 404 可达。
+		var revErr error
 		if _, err := advanceGPURevision(ctx, tx, dep.NodeID, dep.Mode); err != nil {
-			// 演练停卡会移除模拟节点。仅当该编号确实已不存在时才允许结束遗留的演练记录。
-			if dep.Mode != string(core.ModeSimulation) || !errors.Is(err, ErrConflict) {
+			if !errors.Is(err, ErrConflict) {
 				return err
 			}
-			var exists int
-			if checkErr := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM pool_nodes WHERE id=?", dep.NodeID).Scan(&exists); checkErr != nil {
-				return checkErr
-			}
-			if exists != 0 {
-				return err
-			}
+			revErr = err
 		}
-		// 节点结算可能已同步停服。只对本次真正改变的部署处理路由和密钥。
-		var depKeyID sql.NullString
-		updateErr := tx.QueryRowContext(ctx, `UPDATE recipe_deployments SET status = 'stopped'
-			WHERE id = ? AND status <> 'stopped' RETURNING api_key_id`, dep.ID).Scan(&depKeyID)
-		if errors.Is(updateErr, sql.ErrNoRows) {
-			var current string
-			err := tx.QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current)
-			if errors.Is(err, sql.ErrNoRows) {
+
+		// 节点结算或探针可能已同步终结部署；已处于停服或失败终态时直接幂等结束且不改写终态。
+		var current string
+		if qErr := tx.QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current); qErr != nil {
+			if errors.Is(qErr, sql.ErrNoRows) {
 				return ErrNotFound
 			}
-			if err == nil && current != "stopped" {
-				return ErrConflict
+			return qErr
+		}
+		if current == "stopped" || current == "failed" {
+			terminalStatus = current
+			return nil
+		}
+		if revErr != nil {
+			// 仅当目标节点确已不存在或已处于非在线终态时，跳过显卡版本推进并继续停服残留活跃部署；
+			// 若节点仍在运行或模式不匹配，则保留原冲突错误。
+			var nodeStatus, nodeMode string
+			nErr := tx.QueryRowContext(ctx, `SELECT status, mode FROM pool_nodes WHERE id = ?`, dep.NodeID).Scan(&nodeStatus, &nodeMode)
+			if nErr != nil && !errors.Is(nErr, sql.ErrNoRows) {
+				return nErr
 			}
-			return err
+			if nErr == nil && (nodeMode != dep.Mode || nodeStatus == "running" || nodeStatus == "warm") {
+				return revErr
+			}
+		}
+
+		var depKeyID sql.NullString
+		updateErr := tx.QueryRowContext(ctx, `UPDATE recipe_deployments SET status = 'stopped'
+			WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`) RETURNING api_key_id`, dep.ID).Scan(&depKeyID)
+		if errors.Is(updateErr, sql.ErrNoRows) {
+			if qErr := tx.QueryRowContext(ctx, `SELECT status FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current); qErr != nil {
+				if errors.Is(qErr, sql.ErrNoRows) {
+					return ErrNotFound
+				}
+				return qErr
+			}
+			if current == "stopped" || current == "failed" {
+				terminalStatus = current
+				return nil
+			}
+			return ErrConflict
 		}
 		if updateErr != nil {
 			return updateErr
@@ -594,6 +655,9 @@ func (s *Service) StopDeployment(ctx context.Context, depID, actor string) (Depl
 		return DeploymentStopResponse{}, fmt.Errorf("更新部署停服状态失败: %w", err)
 	}
 	if !changed {
+		if terminalStatus == "failed" {
+			return alreadyFailed, nil
+		}
 		return alreadyStopped, nil
 	}
 	s.bumpNodeEpoch(dep.NodeID)
@@ -622,7 +686,7 @@ func (s *Service) cleanDeploymentPort(ctx context.Context, nodeID string, port i
 	}
 	_, _, code, err := s.executor.ExecNodeCommand(ctx, nodeID, cleanup, 30*time.Second)
 	if err != nil || code != 0 {
-		return fmt.Errorf("远端端口 %d 清理失败（退出码 %d）：%v", port, code, err)
+		return fmt.Errorf("远端端口 %d 清理失败（退出码 %d）：%s", port, code, redactSecrets(fmt.Sprint(err)))
 	}
 	return nil
 }
@@ -666,12 +730,8 @@ func (s *Service) RotateDeploymentKey(ctx context.Context, depID string, revokeP
 		return RecipeDeploymentOut{}, fmt.Errorf("生成新网关密钥失败: %w", err)
 	}
 	newKeyID := "gwk-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
-	var scopes []string
-	if rec, recErr := s.GetRecipe(ctx, dep.RecipeID); recErr == nil {
-		_, scopes = resolveProtocolAndScopes(rec)
-	} else {
-		scopes = scopesForProtocol(dep.TuningProtocol)
-	}
+	// 始终按部署已固化的网关协议推导作用域，避免自定义配方后续修改分类或协议后破坏重签密钥与线上路由的一致性。
+	scopes := scopesForProtocol(dep.TuningProtocol)
 	scopesBytes, _ := json.Marshal(scopes)
 	now := core.UTCNowISO()
 

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -147,8 +148,10 @@ var (
 		re   *regexp.Regexp
 		repl string
 	}{
-		{regexp.MustCompile(`(?i)(https?://)[^\s/]+@`), `${1}***:***@`},
-		{regexp.MustCompile(`(?i)(socks5h?://)[^\s/]+@`), `${1}***:***@`},
+		{regexp.MustCompile(`(?i)(https?://)[^\s"'<>()（）\[\]{}/?#，。；,;]+@`), `${1}***:***@`},
+		{regexp.MustCompile(`(?i)(socks5h?://)[^\s"'<>()（）\[\]{}/?#，。；,;]+@`), `${1}***:***@`},
+		// 通用 HTTP(S) 网络地址路径、查询串与片段脱敏兜底：保留协议与主机端口，隐去路径令牌与非标查询参数。
+		{regexp.MustCompile(`(?i)(https?://(?:[^\s"'<>()（）\[\]{}/?#，。；,;]+@)?(?:[^\s"'<>()（）\[\]{}/?#，。；,;]+|\[[0-9a-fA-F:]+\](?::\d+)?))(?:/[^\s"'<>()（）\[\]{}?#，。；]+(?:\?[^\s"'<>()（）\[\]{}，。；]*)?(?:#[^\s"'<>()（）\[\]{}，。；]*)?|/?\?[^\s"'<>()（）\[\]{}，。；]*|/?#[^\s"'<>()（）\[\]{}，。；]*)`), `${1}/***`},
 		{regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`), `***-uuid-***`},
 		{regexp.MustCompile(`(?i)\b((?:Bearer|Basic|Token)\s+)[A-Za-z0-9\-_.=+/]{6,}`), `${1}***`},
 		{regexp.MustCompile(`(?i)\b((?:password|passwd|pwd|secret|token|uuid|pbk|auth|key|api[_-]?key)\s*[:=]\s*['"]?)([^\s'",;&}{]+)`), `${1}***`},
@@ -507,8 +510,13 @@ func SanitizeError(raw string, maxLen int) string {
 	return text
 }
 
-// ScrubSecrets 从错误文本中主动抹除节点自身凭据后再执行通用脱敏。
+// ScrubSecrets 从错误文本中主动抹除节点自身凭据与服务器地址后再执行通用脱敏。
 func ScrubSecrets(raw string, cfg NodeConfig) string {
+	return scrubErrorWithHosts(raw, cfg)
+}
+
+// scrubErrorWithHosts 擦除节点敏感凭据、节点原始主机及全部已锁定公网地址（替换为 MaskServer 脱敏形式）。
+func scrubErrorWithHosts(raw string, cfg NodeConfig, extraHosts ...string) string {
 	text := raw
 	for _, secret := range []string{
 		cfg.Password,
@@ -523,7 +531,140 @@ func ScrubSecrets(raw string, cfg NodeConfig) string {
 			text = strings.ReplaceAll(text, s, "***")
 		}
 	}
+
+	hosts := collectScrubHosts(cfg.Server, extraHosts...)
+	for _, host := range hosts {
+		masked := MaskServer(host)
+		if masked != "" && masked != host {
+			text = replaceHostToken(text, host, masked)
+		}
+	}
 	return SanitizeError(text, 220)
+}
+
+// collectScrubHosts 收集节点原始主机及所有已解析/锁定公网地址并按长度降序去重，避免短串误伤长地址。
+func collectScrubHosts(primary string, extra ...string) []string {
+	seen := make(map[string]struct{}, len(extra)+2)
+	out := make([]string, 0, len(extra)+2)
+	add := func(raw string) {
+		clean := strings.TrimSuffix(strings.Trim(strings.TrimSpace(raw), "[]"), ".")
+		if clean == "" {
+			return
+		}
+		key := strings.ToLower(clean)
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			out = append(out, clean)
+		}
+		if addr, err := netip.ParseAddr(clean); err == nil {
+			norm := addr.Unmap().String()
+			nKey := strings.ToLower(norm)
+			if _, dup := seen[nKey]; !dup {
+				seen[nKey] = struct{}{}
+				out = append(out, norm)
+			}
+		}
+	}
+	add(primary)
+	for _, h := range extra {
+		add(h)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) > len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// replaceHostToken 在保留主机词边界的前提下将错误文本中的完整主机名或公网地址替换为脱敏文本（ASCII 不区分大小写）。
+func replaceHostToken(text, host, repl string) string {
+	if text == "" || host == "" {
+		return text
+	}
+	isV6 := strings.Contains(host, ":")
+	asciiHost := true
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			asciiHost = false
+			break
+		}
+	}
+	if !asciiHost {
+		return strings.ReplaceAll(text, host, repl)
+	}
+
+	hLen := len(host)
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		if i+hLen <= len(text) && asciiEqualFold(text[i:i+hLen], host) && hostBoundaryOK(text, i, i+hLen, isV6) {
+			b.WriteString(repl)
+			i += hLen
+			continue
+		}
+		b.WriteByte(text[i])
+		i++
+	}
+	return b.String()
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlphaNum(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+}
+
+func isHexOrColon(ch byte) bool {
+	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F') || ch == ':'
+}
+
+func hostBoundaryOK(text string, start, end int, isV6 bool) bool {
+	if start > 0 {
+		prev := text[start-1]
+		if isV6 {
+			if isHexOrColon(prev) {
+				return false
+			}
+		} else if isASCIIAlphaNum(prev) || prev == '.' || prev == '-' {
+			return false
+		}
+	}
+	if end < len(text) {
+		next := text[end]
+		if isV6 {
+			if isHexOrColon(next) {
+				return false
+			}
+		} else {
+			if isASCIIAlphaNum(next) || next == '-' {
+				return false
+			}
+			// 若紧随句点且句点后仍有字母数字（如更大域名或更长地址），说明当前仅为前缀片段，跳过误伤。
+			if next == '.' && end+1 < len(text) && isASCIIAlphaNum(text[end+1]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // MaskSubscriptionURL 脱敏订阅链接：保留协议与主机，隐去内嵌账密、查询令牌与敏感路径段。

@@ -7,7 +7,7 @@ import EmptyState from "@/shared/components/EmptyState.vue";
 import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatDateTime, formatShortTime, maskPrivacyText, type PrivacyMaskTarget } from "@/shared/utils/format";
-import { isActiveRacerTask, isDrainingRacerTask, isWonTask, type racerProgress } from "./taskStatus";
+import { isActiveRacerTask, isDrainingRacerTask, isWonTask, unresolvedReleaseUnconfirmed, type racerProgress } from "./taskStatus";
 
 type RacerTaskOut = components["schemas"]["RacerTaskOut"] & { completeLogs?: boolean; progress?: ReturnType<typeof racerProgress> };
 
@@ -51,16 +51,41 @@ const finishedCount = computed(
   () => props.tasks.filter((t) => !isActiveRacerTask(t)).length
 );
 const unconfirmedTasks = computed(() => new Set(
-  props.tasks.filter((task) => !task.progress?.reviewing && task.logs?.some((entry) => entry.type === "release_unconfirmed")).map((task) => task.id)
+  props.tasks
+    .filter((task) => task.progress?.hasUnconfirmedRelease ?? unresolvedReleaseUnconfirmed(task).length > 0)
+    .map((task) => task.id)
 ));
 
 // 兼容历史任务。列表通常只有末尾 12 条（首条 60 条），其中一条旧告警不能代表整个任务。
+function unresolvedWarnings(task: RacerTaskOut) {
+  const logs = task.logs ?? [];
+  const resumed = logs
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => entry.type === "account_resumed" && entry.account_id);
+  return logs.filter((entry, index) => {
+    if (entry.type !== "release_unconfirmed") return false;
+    if (!entry.account_id) return true;
+    return !resumed.some(({ entry: r, index: rIdx }) => {
+      if (r.account_id !== entry.account_id) return false;
+      if (r.event_source && entry.event_source && r.event_source === entry.event_source && r.seq && entry.seq) {
+        return r.seq > entry.seq;
+      }
+      if (!r.event_source && !entry.event_source && r.seq && entry.seq) {
+        return r.seq > entry.seq;
+      }
+      const rMs = Date.parse(r.last_timestamp || r.timestamp || "");
+      const eMs = Date.parse(entry.last_timestamp || entry.timestamp || "");
+      if (Number.isFinite(rMs) && Number.isFinite(eMs) && rMs !== eMs) return rMs > eMs;
+      return rIdx > index;
+    });
+  });
+}
 function mayHaveEarlierWarnings(task: RacerTaskOut) {
   const logs = task.logs ?? [];
   return task.truncated ?? (!task.completeLogs && logs.length >= 12);
 }
 function receiptNotice(task: RacerTaskOut): string {
-  const warnings = task.logs?.filter(entry => entry.type === "release_unconfirmed") ?? [];
+  const warnings = unresolvedWarnings(task);
   if (!mayHaveEarlierWarnings(task) && warnings.length && warnings.every(entry => !entry.node_id && entry.message?.includes("代理连接中断"))) {
     return "代理中断，未确认是否开卡。请先同步账号并扫描游离卡，确认没有新增计费后再重试。";
   }
@@ -71,7 +96,7 @@ function receiptNotice(task: RacerTaskOut): string {
 }
 
 function recheckTarget(task: RacerTaskOut): string {
-  const warnings = task.logs?.filter(entry => entry.type === "release_unconfirmed") ?? [];
+  const warnings = unresolvedWarnings(task);
   const id = warnings[0]?.account_id;
   return !mayHaveEarlierWarnings(task) && id && warnings.every(entry => entry.account_id === id)
     ? `/gpu-pool?account=${encodeURIComponent(id)}`

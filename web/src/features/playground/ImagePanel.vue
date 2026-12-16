@@ -51,6 +51,14 @@ const SIZE_OPTIONS = [
   { value: "768x1024", label: "768×1024 · 竖屏" }
 ];
 
+const BASE_STEP_OPTIONS: ReadonlyArray<{ v: number | null; l: string }> = [
+  { v: null, l: "模型最优" },
+  { v: 4, l: "4步" },
+  { v: 20, l: "20步" }
+];
+
+const BASE_COUNT_OPTIONS: ReadonlyArray<number> = [1, 2, 4];
+
 const SAMPLE_PROMPTS = [
   { label: "霓虹古镇海报", text: "雨夜赛博古镇，青石板倒映温暖灯光，清晰招牌汉字「星穹算力」，电影级写实光影" },
   { label: "水墨山水国风", text: "晨雾江南山水画卷，古亭与一叶扁舟，宣纸淡雅墨韵，高美学留白构图" }
@@ -90,6 +98,22 @@ let isUnmounted = false;
 const isSdxlTurbo = computed(() => /sdxl[-_]?turbo/i.test(props.model || ""));
 const hasOverride = computed(() => Boolean(size.value || steps.value !== null || count.value !== null));
 
+const stepOptions = computed(() => {
+  if (steps.value !== null && !BASE_STEP_OPTIONS.some((o) => o.v === steps.value)) {
+    return [...BASE_STEP_OPTIONS, { v: steps.value, l: `${steps.value}步（复用）` }];
+  }
+  return [...BASE_STEP_OPTIONS];
+});
+
+const countOptions = computed(() => {
+  const list = BASE_COUNT_OPTIONS.map((v) => ({ value: v, label: `${v} 张` }));
+  if (count.value !== null && !BASE_COUNT_OPTIONS.includes(count.value)) {
+    list.push({ value: count.value, label: `${count.value} 张（复用）` });
+    list.sort((a, b) => a.value - b.value);
+  }
+  return list;
+});
+
 watch(
   () => props.prefillPrompt?.id,
   () => {
@@ -99,10 +123,10 @@ watch(
       promptText.value = p.text;
     }
     if (p.params) {
-      const sz = typeof p.params.size === "string" ? p.params.size : "";
+      const sz = typeof p.params.size === "string" ? p.params.size.trim() : "";
       size.value = SIZE_OPTIONS.some((o) => o.value === sz) ? sz : "";
       const st = Number(p.params.steps);
-      steps.value = Number.isFinite(st) && st > 0 ? st : null;
+      steps.value = Number.isFinite(st) && st >= 1 && st <= 200 ? Math.round(st) : null;
       const n = Number(p.params.n);
       count.value = Number.isFinite(n) && n >= 1 && n <= 4 ? Math.round(n) : null;
     }
@@ -296,6 +320,9 @@ async function generateImage(): Promise<void> {
     const kept = combined.slice(0, MAX_IMAGES);
     const evicted = combined.slice(MAX_IMAGES);
     for (const old of evicted) revokeItem(old);
+    if (previewItem.value && evicted.some((old) => old.id === previewItem.value?.id)) {
+      previewItem.value = null;
+    }
     gallery.value = kept;
 
     const resultLabel = simulated ? "演练样图（未调用真实模型）" : `生成 ${items.length} 张图片`;
@@ -390,7 +417,7 @@ onBeforeUnmount(() => {
           <span class="block text-nexus-muted">推理步数</span>
           <div class="media-chips steps" role="group" aria-label="推理步数">
             <button
-              v-for="st in [{ v: null, l: '模型最优' }, { v: 4, l: '4步' }, { v: 20, l: '20步' }]"
+              v-for="st in stepOptions"
               :key="String(st.v)"
               type="button"
               :aria-pressed="steps === st.v"
@@ -404,9 +431,7 @@ onBeforeUnmount(() => {
           <span class="block text-nexus-muted">生成张数</span>
           <select v-model="count" class="nexus-select py-1.5">
             <option :value="null">跟随热调默认</option>
-            <option :value="1">1 张</option>
-            <option :value="2">2 张</option>
-            <option :value="4">4 张</option>
+            <option v-for="opt in countOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
         </label>
       </div>

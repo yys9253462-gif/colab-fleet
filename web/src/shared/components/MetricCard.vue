@@ -95,7 +95,7 @@ function handleClick(): void {
       <div v-if="loading" class="nexus-skeleton h-8 w-28" />
       <div v-else class="flex w-full flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
         <div class="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-          <span class="metric-value nexus-display break-words text-[1.5rem] font-semibold leading-tight text-nexus-text tabular-nums sm:text-[2rem]">
+          <span class="metric-value nexus-display break-words font-semibold leading-tight text-nexus-text tabular-nums">
             {{ value }}
           </span>
           <span v-if="unit" class="shrink-0 whitespace-nowrap text-[11px] font-medium text-nexus-muted sm:text-xs">
@@ -136,7 +136,7 @@ function handleClick(): void {
   box-shadow: inset 0 0 0 1px rgb(var(--mark) / .13);
 }
 .metric-mark :deep(svg) { stroke-width: 1.85; }
-.metric-value { overflow-wrap: anywhere; }
+.metric-value { font-size: calc(1.5rem * var(--nexus-font-scale, 1)); overflow-wrap: anywhere; }
 @media (min-width: 640px) {
   .metric-label { font-size: var(--nexus-label-size); font-weight: 550; }
   .metric-caption { position: relative; }
@@ -163,7 +163,7 @@ function handleClick(): void {
   }
   .metric-amount { margin-block: 6px 4px; }
   .metric-detail { font-size: var(--nexus-label-size); }
-  .metric-value { font-size: calc(2.125rem * var(--nexus-font-scale)); letter-spacing: -.035em; }
+  .metric-value { font-size: calc(2.125rem * var(--nexus-font-scale, 1)); letter-spacing: -.035em; }
 }
 @media (prefers-reduced-motion:no-preference) {
   button.metric-card .metric-mark { transition: transform .26s var(--nexus-ease); }

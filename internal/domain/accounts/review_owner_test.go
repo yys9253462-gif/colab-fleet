@@ -20,7 +20,11 @@ func TestR44ConfirmedEmailUpdatesOnlyBoundLiveCards(t *testing.T) {
 		}
 		old := core.HashToken(a.Email)
 		for _, state := range []string{"running", "warm", "orphan", "stopped"} {
-			if _, err = st.SQL.Exec("INSERT INTO pool_nodes(id,name,account_id,gpu_type,colab_endpoint,status,mode,last_heartbeat_at,created_at,updated_at,account_owner_hash) VALUES(?, 'test', ?, 'T4',?,?,'live','2026-01-01','2026-01-01','2026-01-01',?)", state, a.ID, state, state, old); err != nil {
+			verified := 0
+			if state == "stopped" {
+				verified = 1
+			}
+			if _, err = st.SQL.Exec("INSERT INTO pool_nodes(id,name,account_id,gpu_type,colab_endpoint,status,mode,verified_stopped,last_heartbeat_at,created_at,updated_at,account_owner_hash) VALUES(?, 'test', ?, 'T4',?,?,'live',?,'2026-01-01','2026-01-01','2026-01-01',?)", state, a.ID, state, state, verified, old); err != nil {
 				t.Fatal(err)
 			}
 		}

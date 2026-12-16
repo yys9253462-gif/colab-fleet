@@ -81,12 +81,12 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 			return nil, err
 		}
 		defer unlock()
-		var local map[string]CLIListedSession
-		if guard := p.lateGuard(ctx); receipt.canReview() || (guard != nil && len(guard.pending) > 0) {
-			local, err = p.localSessionIndex()
-			if err != nil {
+		local, err := p.localSessionIndex()
+		if err != nil {
+			if guard := p.lateGuard(ctx); receipt.canReview() || guard.hasPending() {
 				return nil, fmt.Errorf("%w；超时后本地会话清单不可读", ErrRuntimeCleanupUnconfirmed)
 			}
+			return nil, err
 		}
 		before, err := p.sessions(ctx)
 		if err != nil {
@@ -100,14 +100,14 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		if p.initialIdentity.Load() != nil {
 			reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{}}}
 			baseline, err = reader.readBaseline(ctx, before, receipt.canReview())
-			if err != nil && receipt.canReview() {
+			if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
 				return nil, err
 			}
 		}
 		if err := receipt.checkDispatchBaseline(baseline, local); err != nil {
 			return nil, err
 		}
-		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before, baseline)
+		return p.allocateDirectLocked(ctx, name, accelerator, highMem, receipt, before, local, baseline)
 	}
 
 	// 原生账号即使只有一个可用出口也须保留申请前快照和三轮复核。
@@ -135,11 +135,17 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 		return nil, attemptErr
 	}
 	var gateway *APIError
-	if dialErr := bridge.LastDialError(); dialErr != nil && attemptErr != nil && !errors.As(attemptErr, &gateway) {
-		// 仅当本地代理桥确实录到已认证请求的拨号、懒握手或 403 白名单拦截故障时，才归类为代理故障并附真实底层错因。
+	if dialErr := bridge.LastDialError(); dialErr != nil && attemptErr != nil &&
+		!errors.Is(attemptErr, context.DeadlineExceeded) &&
+		!errors.Is(attemptErr, ErrCLIAllocationTimeout) &&
+		!errors.As(attemptErr, &gateway) {
+		// 仅当本地代理桥确实录到已认证请求的拨号、懒握手或未转发上游时的 403 白名单拦截故障时，才归类为代理故障并附真实底层错因。
 		attemptErr = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
 		if !bridge.forwardedUpstream.Load() {
-			// 本次代理桥从未连接上游，没有云端申请需要核对。
+			// 本次代理桥从未连接上游，回执明确标记为未发出，无云端申请需要核对。
+			if receipt != nil {
+				receipt.Started = false
+			}
 			return nil, attemptErr
 		}
 	}
@@ -170,9 +176,17 @@ func (p *CLIProfile) AllocateViaProxyWithReceipt(ctx context.Context, name, acce
 	return nil, unconfirmedCLIAllocation(name, attemptErr, "未能取得账号锁以查询会话清单")
 }
 
-// 调用方持有该账号的 CLI 文件锁，已有端点永远不能作为本次申请结果。
-func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator string, highMem bool, receipt *AllocationReceipt, before []CLIListedSession, baseline *cliBillingBaseline) (*CLIListedSession, error) {
+// 调用方持有该账号的 CLI 文件锁，已有端点（含申请前本地别名）永远不能作为本次申请结果。
+func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator string, highMem bool, receipt *AllocationReceipt, before []CLIListedSession, localBefore map[string]CLIListedSession, baseline *cliBillingBaseline) (*CLIListedSession, error) {
 	known := map[string]bool{}
+	for localName, s := range localBefore {
+		if localName == name || s.Name == name {
+			return nil, fmt.Errorf("%w；会话 %s 已存在", ErrRuntimeCleanupUnconfirmed, name)
+		}
+		if ep := strings.TrimSpace(s.Endpoint); ep != "" {
+			known[ep] = true
+		}
+	}
 	for _, s := range before {
 		if s.Name == name {
 			return nil, fmt.Errorf("%w；会话 %s 已存在", ErrRuntimeCleanupUnconfirmed, name)
@@ -182,7 +196,7 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := receipt.checkDispatchBaseline(baseline, nil); err != nil {
+	if err := receipt.checkDispatchBaseline(baseline, localBefore); err != nil {
 		return nil, err
 	}
 	if err := receipt.record("", ""); err != nil {
@@ -198,8 +212,24 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 	if errors.Is(attemptErr, errCLINotStarted) || cliAllocationRejected(attemptErr) {
 		return nil, attemptErr
 	}
-	// 单路与零余额档同样要在账号锁内等待迟到的回执。零余额档仍只申请一次。
-	timeout := !receipt.canReview() && cliNewTimedOut(attemptErr) && baseline != nil
+	// 先于 sessions 读取本地 sessions.json 快照，避免云端清单短暂滞后时被官方 sessions 剪除新建别名或销毁本地建卡证据。
+	localAfter, localErr := p.localSessionIndex()
+	if localErr != nil {
+		return nil, unconfirmedCLIAllocation(name, attemptErr, "无法读取本地 CLI 会话清单")
+	}
+	if entry, ok := localAfter[name]; ok {
+		ep := strings.TrimSpace(entry.Endpoint)
+		if ep != "" {
+			if !cliEndpointValue.MatchString(ep) || known[ep] {
+				return nil, unconfirmedCLIAllocation(name, attemptErr, "实例归属冲突，不能将已有实例视为本次新卡")
+			}
+			owned := CLIListedSession{Name: name, Endpoint: ep, Accelerator: strings.TrimSpace(entry.Accelerator)}
+			p.lateGuard(ctx).recordAccepted(p, owned)
+			return &owned, nil
+		}
+	}
+	// 单路与零余额档同样要在账号锁内等待迟到的回执；进入超时复核前必须核对查询之前的本地快照。
+	timeout := !receipt.canReview() && cliNewTimedOut(attemptErr) && baseline != nil && onlyKnownLocal(localAfter, baseline.known)
 	budget := 20 * time.Second
 	if timeout {
 		budget = cliTimeoutRecheckBudget
@@ -217,14 +247,36 @@ func (p *CLIProfile) allocateDirectLocked(ctx context.Context, name, accelerator
 		}
 	}
 	if err == nil || errors.Is(err, errCLIUsageConflict) {
+		var owned *CLIListedSession
+		conflict := false
 		unattributed := false
 		for _, s := range after {
-			if s.Name == name && !known[s.Endpoint] {
-				return &s, nil
+			if s.Name == name {
+				if !cliEndpointValue.MatchString(s.Endpoint) || known[s.Endpoint] {
+					conflict = true
+				} else {
+					row := s
+					owned = &row
+				}
+				continue
 			}
 			if !known[s.Endpoint] {
 				unattributed = true
 			}
+		}
+		if conflict {
+			return nil, unconfirmedCLIAllocation(name, attemptErr, "实例归属冲突，不能将已有实例视为本次新卡")
+		}
+		if owned != nil {
+			p.lateGuard(ctx).recordAccepted(p, *owned)
+			if unattributed {
+				const warning = "云端新增无法归属的实例，请核对账号"
+				if receipt == nil {
+					return owned, unconfirmedCLIAllocation(name, attemptErr, warning)
+				}
+				receipt.CleanupWarning = warning
+			}
+			return owned, nil
 		}
 		if unattributed {
 			return nil, unconfirmedCLIAllocation(name, attemptErr, "云端存在无法归属的实例")
@@ -261,6 +313,90 @@ func cliOwner(rows []CLIListedSession, name, endpoint string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// FindSessionVerified 在单次 .nexus-operation.lock 账号锁内先核对当前 CLI 登录邮箱与登记邮箱一致，
+// 再依次读取会话清单、用量与二次复核清单，彻底消除缓存失效窗口内外部切号导致将计费实例误判离线或已停机的风险。
+func (p *CLIProfile) FindSessionVerified(ctx context.Context, endpoint, registeredEmail string) (*CLIListedSession, error) {
+	if p.UsesWebADC() {
+		return nil, errCLIWebCommand
+	}
+	wantEndpoint := strings.TrimSpace(endpoint)
+	wantEmail := strings.TrimSpace(registeredEmail)
+	if wantEndpoint == "" || wantEmail == "" {
+		return nil, errCLIWrongSession
+	}
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	identity, err := p.whoAmI(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(identity.Email, wantEmail) {
+		return nil, ErrCLIIdentityMismatch
+	}
+	p.initialIdentity.CompareAndSwap(nil, &identity.Email)
+	list, err := p.sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		if list[i].Endpoint == wantEndpoint {
+			return &list[i], nil
+		}
+	}
+	usage, err := p.usage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	recheck, err := p.sessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range recheck {
+		if recheck[i].Endpoint == wantEndpoint {
+			return &recheck[i], nil
+		}
+	}
+	first, err := LegacyInventoryEndpoints(usage, CLIAssignments(list))
+	if err != nil {
+		return nil, err
+	}
+	second, err := LegacyInventoryEndpoints(usage, CLIAssignments(recheck))
+	if err != nil {
+		return nil, err
+	}
+	if !maps.Equal(first, second) {
+		return nil, errors.New("官方 CLI 返回的两次实例清单不同，请稍后复核")
+	}
+	return nil, nil
+}
+
+// StopVerified 在单次 .nexus-operation.lock 账号锁内先核对当前 CLI 登录邮箱与登记邮箱一致，再执行停卡与二次复核，
+// 与 StopAdopted 保持同等级别的防切号误判停机护栏。
+func (p *CLIProfile) StopVerified(ctx context.Context, name, endpoint, registeredEmail string) error {
+	if p.UsesWebADC() {
+		return errCLIWebCommand
+	}
+	if !cliName.MatchString(name) || endpoint == "" || strings.TrimSpace(registeredEmail) == "" {
+		return errCLIWrongSession
+	}
+	unlock, err := p.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	identity, err := p.whoAmI(ctx)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(identity.Email, registeredEmail) {
+		return fmt.Errorf("%w：未释放显卡，请重新授权", ErrCLIIdentityMismatch)
+	}
+	return p.stopLocked(ctx, name, endpoint)
 }
 
 func (p *CLIProfile) Stop(ctx context.Context, name, endpoint string) error {

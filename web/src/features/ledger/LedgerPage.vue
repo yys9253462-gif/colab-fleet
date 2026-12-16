@@ -169,28 +169,23 @@ watch([mode, days], () => {
   drillAccountId.value = "";
   drillGpuType.value = "";
 });
-watch(filterableAccounts, items => {
+// 后端汇总 by_account/by_gpu 排除了余额校准流水，刷新时不得静默清空显式指定的账号或「未关联显卡」(null) 筛选。
+watch(byGpuList, items => {
   if (
     modeResolved.value &&
     summaryQuery.isSuccess.value &&
     !summaryQuery.isFetching.value &&
-    drillAccountId.value &&
-    !items.some(item => item.account_id === drillAccountId.value)
+    typeof drillGpuType.value === "string" &&
+    drillGpuType.value !== "" &&
+    !items.some(item => (item.gpu_type || null) === drillGpuType.value)
   ) {
-    drillAccountId.value = "";
-  }
-});
-
-watch(byGpuList, items => {
-  if (modeResolved.value && summaryQuery.isSuccess.value && !summaryQuery.isFetching.value &&
-      drillGpuType.value !== "" && !items.some(item => (item.gpu_type || null) === drillGpuType.value)) {
     drillGpuType.value = "";
   }
 });
 
 const maxGpuSpend = computed(() => Math.max(0.01, ...byGpuList.value.map((x) => Math.abs(x.consumed_cu))));
 const maxAccountSpend = computed(() =>
-  Math.max(0.01, ...byAccountList.value.map((x) => x.consumed_cu))
+  Math.max(0.01, ...byAccountList.value.map((x) => Math.abs(x.consumed_cu)))
 );
 
 const runwaySubtitle = computed(() => {
@@ -604,13 +599,14 @@ const pruneMutation = useMutation({
                 }}
               </span>
               <span class="num-tabular text-xs text-nexus-secondary">
+                <span v-if="item.consumed_cu < 0" class="mr-1 text-emerald-600 dark:text-emerald-400">净冲回</span>
                 <span class="distribution-amount">{{ formatLedgerAmount(item.consumed_cu) }}</span> 计算单元 · {{ item.records_count }} 笔
               </span>
             </div>
             <div class="distribution-track">
               <div
                 class="distribution-fill"
-                :style="{ width: `${Math.max(4, (item.consumed_cu / maxAccountSpend) * 100)}%` }"
+                :style="{ background: item.consumed_cu < 0 ? '#10b981' : undefined, width: `${Math.max(4, (Math.abs(item.consumed_cu) / maxAccountSpend) * 100)}%` }"
               />
             </div>
           </component>

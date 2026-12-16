@@ -114,6 +114,30 @@ Reset-Fixture 0 $true
 $script:installResult = 3010
 Assert-Equal (Initialize-NexusWSL) 3010
 
+# 四处重启码 1641（ERROR_SUCCESS_REBOOT_INITIATED）须与 3010 同等归一化返回 3010，不误报失败。
+Reset-Fixture 0 $false
+$script:hasWSL = $false
+$script:featureResult = 1641
+Assert-Equal (Initialize-NexusWSL) 3010
+Assert-Equal $script:installed 0
+
+Reset-Fixture 0 $false
+$script:adminResult = 1641
+Assert-Equal (Initialize-NexusWSL) 3010
+Assert-Equal $script:installed 0
+
+& {
+    Reset-Fixture 0 $true
+    $script:hasOptions = $false
+    function Update-NexusWSL { $script:hasOptions = $true; return 1641 }
+    Assert-Equal (Initialize-NexusWSL) 3010
+    Assert-Equal $script:installed 0
+}
+
+Reset-Fixture 0 $true
+$script:installResult = 1641
+Assert-Equal (Initialize-NexusWSL) 3010
+
 Reset-Fixture 0 $false
 $script:adminResult = 1223
 try { Initialize-NexusWSL; throw '应提示取消' } catch {
@@ -388,6 +412,34 @@ public class WslFixture {
     } finally {
         $env:NEXUS_WSL_TEST_HANG = $null
         $script:NexusGuestIdleTimeoutSec = $savedIdleSec
+    }
+
+    # 验证安装循环并行感知父进程关闭信号（EOF），立即中止挂起中的 wsl.exe 而不必干等 7 秒强杀。
+    $env:NEXUS_WSL_TEST_HANG = '1'
+    $savedCancel = $script:NexusParentCancel
+    $savedReadTask = $script:NexusParentReadTask
+    try {
+        $script:NexusParentCancel = $false
+        $script:NexusParentReadTask = [Threading.Tasks.Task]::FromResult(0)
+        $cancelWatch = [Diagnostics.Stopwatch]::StartNew()
+        $cancelErr = ''
+        $GuiWorker = $true
+        try { $null = Invoke-NexusWSLSetup @('--install') } catch { $cancelErr = $_.Exception.Message }
+        if ($cancelErr -notmatch '取消' -or $cancelWatch.Elapsed.TotalSeconds -gt 4) {
+            throw "Invoke-NexusWSLSetup 未快速感知父进程关闭信号：elapsed=$($cancelWatch.Elapsed.TotalSeconds) err=$cancelErr"
+        }
+        $script:NexusParentCancel = $false
+        $script:NexusParentReadTask = [Threading.Tasks.Task]::FromResult(0)
+        $cancelWatch.Restart()
+        $cancelErr = ''
+        try { $null = Install-NexusGuest 18765 } catch { $cancelErr = $_.Exception.Message }
+        if ($cancelErr -notmatch '取消' -or $cancelWatch.Elapsed.TotalSeconds -gt 4) {
+            throw "Install-NexusGuest 未快速感知父进程关闭信号：elapsed=$($cancelWatch.Elapsed.TotalSeconds) err=$cancelErr"
+        }
+    } finally {
+        $env:NEXUS_WSL_TEST_HANG = $null
+        $script:NexusParentCancel = $savedCancel
+        $script:NexusParentReadTask = $savedReadTask
     }
 } finally {
     $env:NEXUS_WSL_TEST_SHA = $null

@@ -525,7 +525,7 @@ func TestR35AnthropicUnaryResponseToolHardening(t *testing.T) {
 				"id":"chat-r35-1",
 				"choices":[{
 					"index":0,
-					"finish_reason":"length",
+					"finish_reason":"tool_calls",
 					"message":{
 						"role":"assistant",
 						"reasoning_content":"先校验工具参数",
@@ -540,6 +540,20 @@ func TestR35AnthropicUnaryResponseToolHardening(t *testing.T) {
 					}
 				}],
 				"usage":{"prompt_tokens":18,"completion_tokens":11}
+			}`))
+		case "length_complete":
+			_, _ = w.Write([]byte(`{
+				"id":"chat-r35-len-ok",
+				"choices":[{
+					"index":0,
+					"finish_reason":"length",
+					"message":{
+						"role":"assistant",
+						"tool_calls":[
+							{"id":"call_ok","type":"function","function":{"name":"tool_ok","arguments":"{\"city\":\"Tokyo\"}"}}
+						]
+					}
+				}]
 			}`))
 		case "all_invalid":
 			_, _ = w.Write([]byte(`{
@@ -595,7 +609,7 @@ func TestR35AnthropicUnaryResponseToolHardening(t *testing.T) {
 		t.Fatalf("响应不是合法 JSON: %v", err)
 	}
 	if resp["stop_reason"] != "tool_use" {
-		t.Fatalf("产出有效工具调用时即使上游 finish_reason=length 也必须返 tool_use，实际 %v", resp["stop_reason"])
+		t.Fatalf("产出有效工具调用时必须返 tool_use，实际 %v", resp["stop_reason"])
 	}
 	blocks := resp["content"].([]any)
 	// 1 thinking + 1 text + 4 valid tool_use（空名工具已过滤）
@@ -629,6 +643,15 @@ func TestR35AnthropicUnaryResponseToolHardening(t *testing.T) {
 	}
 	if blocks[4].(map[string]any)["input"].(map[string]any)["n"].(float64) != 42 {
 		t.Fatalf("对象型直出参数丢失: %+v", blocks[4])
+	}
+
+	// 场景 1b：全部工具参数完整合法时，即使上游 finish_reason=length 仍返回 tool_use。
+	mode = "length_complete"
+	recLenOK := callUnary()
+	var respLenOK map[string]any
+	_ = json.Unmarshal(recLenOK.Body.Bytes(), &respLenOK)
+	if respLenOK["stop_reason"] != "tool_use" {
+		t.Fatalf("全部工具参数完整时即使上游 finish_reason=length 也应返 tool_use，实际 %v", respLenOK["stop_reason"])
 	}
 
 	// 场景 2：全无效工具项时绝不返回 stop_reason=tool_use

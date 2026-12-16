@@ -28,10 +28,12 @@ type nodeLatencyCacheEntry struct {
 }
 
 const (
-	defaultLastUsedWriteInterval = 60 * time.Second
-	defaultConfigCacheTTL        = 15 * time.Second
-	defaultLatencyCacheTTL       = 20 * time.Second
-	rpmWindowSweepInterval       = 60 * time.Second
+	defaultLastUsedWriteInterval        = 60 * time.Second
+	defaultConfigCacheTTL               = 15 * time.Second
+	defaultLatencyCacheTTL              = 20 * time.Second
+	rpmWindowSweepInterval              = 60 * time.Second
+	rpmWindowHighWatermarkSweepInterval = 5 * time.Second
+	rpmWindowHighWatermark              = 128
 )
 
 // Option 定义构造网关服务时的可选扩展项。
@@ -149,15 +151,16 @@ type Service struct {
 	circuitMu sync.RWMutex
 	circuits  map[string]*circuitState
 
-	rpmMu        sync.Mutex
-	voiceCache   voiceCache
-	voiceLoraDir string
-	loraPusher   LoraPusher
-	voiceFlights singleflight.Group
-	pushMu       sync.Mutex
-	pushing      map[string]bool
-	logWriter    *requestLogWriter
-	sharedRate   bus.SharedRateCounter
+	rpmMu           sync.Mutex
+	voiceCache      voiceCache
+	voiceLoraDir    string
+	loraPusher      LoraPusher
+	voiceFlights    singleflight.Group
+	pushMu          sync.Mutex
+	pushing         map[string]bool
+	logWriter       *requestLogWriter
+	syncDroppedLogs atomic.Int64
+	sharedRate      bus.SharedRateCounter
 	// sharedRateDownUntil 共享计数失败后的冷却截止时间（UnixNano），冷却期内直接走进程内计数，避免每个请求都等满超时。
 	sharedRateDownUntil atomic.Int64
 	rpmWindows          map[string][]time.Time

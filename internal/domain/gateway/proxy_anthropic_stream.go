@@ -146,8 +146,10 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	msgID := "msg_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 	promptTok := estimateChatPromptTokens(oaiPayload)
 	compTok := 0
-	hasReportedPrompt := false
-	hasReportedComp := false
+	hasDirectPrompt := false
+	hasDirectComp := false
+	hasResolvedPrompt := false
+	hasResolvedComp := false
 	accRunes := 0
 
 	writeFailed := false
@@ -199,6 +201,7 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	queuedToolArgBytes := 0
 	emittedToolUse := false
 	completedToolUseCount := 0
+	hasTruncatedToolUse := false
 
 	isToolNameAllowed := func(name string) bool {
 		if meta.forbidAllTools {
@@ -280,6 +283,15 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		slot.started = true
 		slot.cleanID = sanitizeAnthropicToolID(slot.rawID, usedCleanIDs)
 		emittedToolUse = true
+		if meta.disableParallel {
+			// 禁用并行工具下首个合法工具一经开块，立即清理其余未开块槽位并回收暂存缓冲，
+			// 避免残留残缺次槽位阻断后续正文流式刷出。
+			for _, other := range toolSlots {
+				if other != slot && !other.closed {
+					discardToolSlot(other)
+				}
+			}
+		}
 		accRunes += utf8.RuneCountInString(slot.name)
 		emit("content_block_start", map[string]any{
 			"type":  "content_block_start",
@@ -304,13 +316,14 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		if slot == nil || slot.closed {
 			return
 		}
-		if slot.name == "" || !isToolNameAllowed(slot.name) {
+		if slot.name == "" || !isToolNameAllowed(slot.name) || (meta.disableParallel && emittedToolUse && !slot.started) {
 			discardToolSlot(slot)
 			return
 		}
 		slotComplete := slot.progress.complete()
-		// 若因 length 截断结束：未开块且参数为空/未闭合的残缺工具直接丢弃，严禁伪造 "{}" 或误判为完整 tool_use。
+		// 若因 length 截断结束：未开块且参数为空/未闭合的残缺工具直接丢弃并记录截断标记，严禁伪造 "{}" 或误判为完整 tool_use。
 		if truncatedByLength && !slot.started && !slotComplete {
+			hasTruncatedToolUse = true
 			discardToolSlot(slot)
 			return
 		}
@@ -340,9 +353,12 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		}
 
 		if truncatedByLength {
-			// 已开块但遇 length 截断时绝不补发 "{}"，仅当已发出完整闭合 JSON 对象才计为可执行工具调用。
+			// 已开块但遇 length 截断时绝不补发 "{}"，仅当已发出完整闭合 JSON 对象才计为可执行工具调用；
+			// 任一已开块工具参数残缺时必须标记截断，保证响应保留 stop_reason="max_tokens"。
 			if slot.emittedArg && slotComplete {
 				completedToolUseCount++
+			} else {
+				hasTruncatedToolUse = true
 			}
 		} else {
 			if !slot.emittedArg {
@@ -470,6 +486,10 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 	}
 
 	handleToolDelta := func(tcm map[string]any) bool {
+		if meta.forbidAllTools {
+			// 禁止全部工具时在入口即丢弃所有工具分片（含空参头帧），避免残留未闭合槽位阻塞正文真流式输出。
+			return true
+		}
 		fn, _ := tcm["function"].(map[string]any)
 		tcID := strings.TrimSpace(anthropicStringField(tcm, "id"))
 		tcName := anthropicStringField(fn, "name")
@@ -499,10 +519,11 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		}
 		if slot == nil && hasIdx {
 			if existing := oaiIdxToSlot[rawIdx]; existing != nil {
-				// 识别常见开源后端「新工具复用 index: 0 但换新 id（或无 id 换新 name 且旧参数已闭合）」，自动拆新槽位。
+				// 识别常见开源后端「新工具复用 index: 0 但换新 id、无 id 换新 name 或无 id 同名续调带新参数」，自动拆新槽位。
 				reusedByNewID := tcID != "" && existing.rawID != "" && existing.rawID != tcID
 				reusedByNewName := tcID == "" && trimmedName != "" && existing.name != "" && trimmedName != existing.name && (existing.progress.complete() || existing.dropped)
-				if !reusedByNewID && !reusedByNewName {
+				reusedBySameName := tcID == "" && trimmedName != "" && existing.name != "" && trimmedName == existing.name && existing.progress.complete() && strings.TrimSpace(argChunk) != ""
+				if !reusedByNewID && !reusedByNewName && !reusedBySameName {
 					if existing.dropped {
 						return true
 					}
@@ -553,6 +574,15 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		}
 		lastToolSlot = slot
 
+		// 切到非队首槽位前，若队首为已收齐参数的零参工具，立刻清洗并闭合队首，
+		// 既在禁用并行时及时置真 emittedToolUse 拦截后续槽位，又在允许并行时释放单活块推进后续大工具直推。
+		if head := firstUnclosedToolSlot(); head != nil && head != slot && head.name != "" && isZeroParamTool(head.name) && head.progress.complete() {
+			finishToolSlot(head, false)
+			if slot.dropped {
+				return true
+			}
+		}
+
 		// 首个合法工具一旦开块，只接收它的后续分片。未开块就被过滤的工具不占名额。
 		if meta.disableParallel && emittedToolUse && !slot.started {
 			discardToolSlot(slot)
@@ -574,18 +604,23 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 			finishToolSlot(activeToolSlot, false)
 		}
 
-		// 严格零参数工具采用小缓冲延迟至闭合再清洗下发，防止流中泄漏 DSML 标签或同名垃圾键。
-		holdZeroParam := slot.name != "" && !slot.started && isZeroParamTool(slot.name) && slot.pendingArg.Len()+len(argChunk) <= maxZeroParamToolBufferBytes
-
-		// 仅当当前无其他活跃块、轮到队首未闭合槽位、已获得非空函数名且已有参数到达（且非零参延迟清洗）时立即开块直推。
-		if activeToolSlot == nil && !holdZeroParam {
+		// 仅当当前无其他活跃块、队首未闭合槽位已定名且收到非空白参数（且超出零参 16KiB 延迟清洗缓冲或非零参工具）时立即开块直推。
+		if activeToolSlot == nil {
 			head := firstUnclosedToolSlot()
-			if head != nil && head.name != "" && !isZeroParamTool(head.name) && (head == slot && argChunk != "" || head.pendingArg.Len() > 0) {
-				startToolSlot(head)
+			if head != nil && head.name != "" && head.progress.hasContent {
+				headNextBytes := head.pendingArg.Len()
+				if head == slot {
+					headNextBytes += len(argChunk)
+				}
+				headHoldZeroParam := !head.started && isZeroParamTool(head.name) && headNextBytes <= maxZeroParamToolBufferBytes
+				if !headHoldZeroParam {
+					startToolSlot(head)
+				}
 			}
 		}
 
-		if argChunk != "" {
+		// 未开块前忽略纯空白前导分片，避免跳过正常结束 "{}" 兜底或在 length 截断下误开空壳工具块。
+		if argChunk != "" && (slot.started || slot.progress.hasContent) {
 			if slot == activeToolSlot {
 				emitToolArgDelta(slot, argChunk)
 			} else {
@@ -641,18 +676,20 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 					total := reportedTokenCount(usage, "total_tokens")
 					if pt >= 0 {
 						promptTok = pt
-						hasReportedPrompt = true
+						hasDirectPrompt = true
+						hasResolvedPrompt = true
 					}
 					if ct >= 0 {
 						compTok = ct
-						hasReportedComp = true
+						hasDirectComp = true
+						hasResolvedComp = true
 					}
-					if !hasReportedComp && hasReportedPrompt && total >= promptTok {
+					if !hasDirectComp && hasResolvedPrompt && total >= promptTok {
 						compTok = total - promptTok
-						hasReportedComp = true
-					} else if !hasReportedPrompt && hasReportedComp && total >= compTok {
+						hasResolvedComp = true
+					} else if !hasDirectPrompt && hasResolvedComp && total >= compTok {
 						promptTok = total - compTok
-						hasReportedPrompt = true
+						hasResolvedPrompt = true
 					}
 				}
 				if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
@@ -743,12 +780,12 @@ func (s *Service) forwardAnthropicStreamWithMeta(
 		closeOpenBlockWithLength(isLengthTruncated)
 		flushPending()
 		closeSingleBlock()
-		if !hasReportedComp {
+		if !hasResolvedComp {
 			compTok = (accRunes + 2) / 3
 		}
 		hasExecutableToolUse := emittedToolUse
 		if isLengthTruncated {
-			hasExecutableToolUse = completedToolUseCount > 0
+			hasExecutableToolUse = completedToolUseCount > 0 && !hasTruncatedToolUse
 		}
 		stopReason := mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
 		emit("message_delta", map[string]any{

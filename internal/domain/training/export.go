@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 // finishArchiveRetryBase 归档最终写库失败时的指数退避基准间隔（单测可缩窄）。
@@ -78,6 +79,22 @@ func (s *Service) save(ctx context.Context, j Job) {
 	if s.isShuttingDown() || ctx.Err() != nil {
 		return
 	}
+	if j.SaveServer {
+		if s.voices == nil {
+			s.failUnlessShuttingDown(ctx, j.ID, "服务器未配置音色存放目录")
+			return
+		}
+		vdir := s.voices.VoiceLoraDir(j.VoiceID)
+		if vdir == "" {
+			s.failUnlessShuttingDown(ctx, j.ID, "服务器未配置音色存放目录")
+			return
+		}
+		// 导出前先核查控制面目标卷至少满足安全预留阈值，避免在无可用空间时白耗显卡导出时间。
+		if err := s.checkDiskSpace(filepath.Dir(vdir), 0); err != nil {
+			s.failUnlessShuttingDown(ctx, j.ID, "导出前磁盘校验失败："+err.Error())
+			return
+		}
+	}
 	args := map[string]any{"voice_id": j.VoiceID, "port": s.modelPort(ctx, j.NodeID, spec)}
 	if j.SaveDrive && j.DrivePath == "" && !registered {
 		args["drive_dir"] = j.Name + "-" + time.Now().In(time.FixedZone("CST", 8*3600)).Format("20060102-1504")
@@ -86,8 +103,30 @@ func (s *Service) save(ctx context.Context, j Job) {
 	if leaseErr := s.renewLease(ctx, j.ID, StatusSaving); leaseErr != nil {
 		return
 	}
-	out, err := s.runScript(ctx, j.NodeID, "export", j.ID, spec, args, 40*time.Minute)
+	exportCtx := ctx
+	if !j.SaveServer && j.VoiceID != "" {
+		// 仅存云盘场景下预分配音色编号仅供试听合成，导出脚本退出后立即清理远端私有音色缓存目录。
+		exportCtx = withCleanupVoiceCache(ctx, j.VoiceID)
+	}
+	out, err := s.runScript(exportCtx, j.NodeID, "export", j.ID, spec, args, 40*time.Minute)
 	if err != nil {
+		if errors.Is(err, errStageStopUnconfirmed) {
+			if lease, hasLease := leaseFrom(ctx); hasLease && lease.token != "" {
+				dbCtx, cancelDB := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				if s.isShuttingDown() || errors.Is(ctx.Err(), context.Canceled) {
+					_ = s.updateSaving(dbCtx, j.ID,
+						"owner_id = '', owner_heartbeat_at = '', owner_token = ?",
+						pendingExportResumePrefix+lease.token)
+				} else {
+					_ = s.updateSaving(dbCtx, j.ID,
+						"error = ?, message = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ?",
+						"导出训练结果失败："+core.RedactSecrets(err.Error()), "导出阶段连接中断，正在确认远端进程停止", pendingExportFailPrefix+lease.token)
+				}
+				cancelDB()
+				slog.Warn("导出阶段失败且未确认远端进程停止，保留节点占用待巡检回收", "job", j.ID, "error", core.RedactSecrets(err.Error()))
+				return
+			}
+		}
 		s.failUnlessShuttingDown(ctx, j.ID, "导出训练结果失败："+err.Error())
 		return
 	}
@@ -351,6 +390,7 @@ func (s *Service) downloadLora(ctx context.Context, j Job, out map[string]any, t
 	spec := specOf(j.Model)
 	// 只传输当前模型声明的权重和配置。额外文件既不创建也不下载。
 	names := []string{spec.WeightFile, spec.ConfigFile}
+	var totalNeed uint64
 	for i, name := range names {
 		meta, _ := files[name].(map[string]any)
 		size, _ := meta["size"].(float64)
@@ -363,6 +403,10 @@ func (s *Service) downloadLora(ctx context.Context, j Job, out map[string]any, t
 		if size <= 0 || size > float64(maxBytes) || float64(int64(size)) != size {
 			return fmt.Errorf("%s 缺失或大小超出允许范围", name)
 		}
+		totalNeed += uint64(int64(size))
+	}
+	if err := s.checkDiskSpace(tmp, totalNeed); err != nil {
+		return err
 	}
 	dctx, cancel := context.WithTimeout(ctx, 90*time.Minute)
 	defer cancel()

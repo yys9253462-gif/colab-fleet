@@ -154,3 +154,81 @@ assert 'mv -fT -- "$renewfile" "$ip_dir/auto-renew"' in body, "auto-renew 未使
 assert '> "$ip_dir/auto-renew"' not in body, "auto-renew 仍存在非原子截断重定向"
 print("通过 activate_ip_certificate 使用临时文件与 mv -fT 原子落盘 auto-renew")
 PY
+
+# 6) Caddy 首次启用失败回滚撤销开机自启（previously_enabled=0 -> disable --now；previously_enabled=1 -> stop）。
+for prev_en in 0 1; do
+  caddy_log="$work/caddy-en-$prev_en.calls"
+  : >"$caddy_log"
+  rc=0
+  (
+    set -euo pipefail
+    tmp="$work/caddy-en-$prev_en"
+    mkdir -p "$tmp"
+    printf '# before\n' >"$tmp/Caddyfile.before"
+    caddyfile="$work/caddy-en-$prev_en-Caddyfile"
+    site="$work/caddy-en-$prev_en-site.caddy"
+    printf '# after\n' >"$caddyfile"
+    ip_rollback=0 ip_nginx_challenge='' rollback_nginx=0 rollback_proxy=1
+    had_site=0 previously_active=0 previously_enabled=$prev_en preserve_tmp=0
+    systemctl() { printf '%s\n' "$*" >>"$caddy_log"; return 0; }
+    source <(sed -n '/^say() /p; /^cleanup() {$/,/^}$/p' "$script")
+    trap cleanup EXIT
+    exit 1
+  ) >/dev/null 2>&1 || rc=$?
+  [[ $rc == 1 ]]
+  if [[ $prev_en == 0 ]]; then
+    grep -Fxq 'disable --now caddy' "$caddy_log"
+  else
+    grep -Fxq 'stop caddy' "$caddy_log"
+    ! grep -Fq 'disable' "$caddy_log"
+  fi
+done
+echo '通过 Caddy 首次启用失败回滚按原开机自启状态精准撤销 enable'
+
+# 7) enable_ip 子壳在信号中断（SIGTERM）时必须触发 ip_nginx_cleanup 清理宿主机 Nginx 临时配置与目录。
+(
+  flag="$work/subshell-cleaned"
+  rm -f "$flag"
+  sub_pid=''
+  python3 -I - "$script" <<'PY'
+from pathlib import Path
+import sys
+body = Path(sys.argv[1]).read_text(encoding="utf-8").split("\nenable_ip() {\n", 1)[1].split("\n}\n", 1)[0]
+assert "ip_nginx_cleanup" in body and "EXIT" in body and "INT" in body and "TERM" in body, "enable_ip 子壳缺少清理与信号陷阱"
+PY
+  (
+    set -euo pipefail
+    ip_nginx_cleanup() { printf 'cleaned\n' >"$flag"; }
+    activate_ip_certificate() { sleep 20; }
+    trap 'if declare -F ip_nginx_cleanup >/dev/null; then ip_nginx_cleanup || true; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    activate_ip_certificate
+  ) &
+  sub_pid=$!
+  sleep 0.2
+  kill -TERM "$sub_pid"
+  wait "$sub_pid" || true
+  [[ -f $flag ]] || { echo '失败：子壳收到 SIGTERM 未触发 ip_nginx_cleanup' >&2; exit 1; }
+)
+echo '通过 enable_ip 子壳注册退出与信号陷阱，中断时触发宿主机 Nginx 临时校验清理'
+
+# 8) sync_panel_updates 委托已落盘新版 $app/install.sh --sync-panel-updates 执行单元同步。
+(
+  app="$work/delegated-app"
+  mkdir -p "$app"
+  marker_out="$work/delegated.out"
+  cat >"$app/install.sh" <<STUB
+#!/usr/bin/env bash
+# --sync-panel-updates
+printf '%s|%s|%s\n' "\$*" "\${COLAB_FLEET_HOLDING_LOCK:-0}" "\${COLAB_FLEET_SYNC_DELEGATED:-0}" >"$marker_out"
+STUB
+  chmod 700 "$app/install.sh"
+  action=upgrade
+  source <(sed -n '/^sync_panel_updates() {$/,/^}$/p' "$script")
+  exec 9>"$work/fake.lock"
+  sync_panel_updates
+  exec 9>&-
+  [[ $(cat "$marker_out") == '--sync-panel-updates|1|1' ]] || { echo "委托同步参数异常：$(cat "$marker_out")" >&2; exit 1; }
+)
+echo '通过 sync_panel_updates 委托新版已安装脚本立即落地单元模板同步'

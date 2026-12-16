@@ -179,8 +179,9 @@ func panelUpdateTasksIdle(ctx context.Context, store *db.Store) error {
 		return errors.New("无法核对抢卡、训练与模型部署任务，请稍后重试")
 	}
 	var busy bool
-	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE `+racer.UnsettledTaskSQL+`
+	err := store.Reader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE (`+racer.UnsettledTaskSQL+`
  AND (status='cancelled' OR max_attempts<>0 OR zero_cu_t4<>0 OR finished_at IS NOT NULL))
+ OR (`+racer.PendingWinnerSQL+`))
  OR EXISTS(SELECT 1 FROM training_jobs WHERE status IN ('preparing','training','saving'))
  OR EXISTS(SELECT 1 FROM recipe_deployments WHERE status IN ('deploying','starting','loading','downloading','pending','queued','stopping','reloading','reconfiguring'))`).Scan(&busy)
 	if err != nil {
@@ -233,6 +234,9 @@ func (a *Application) registerPanelUpdateRoutes(api huma.API) {
 
 func (a *Application) requestPanelInstall(ctx context.Context, tag string) (PanelUpdateStatus, error) {
 	var empty PanelUpdateStatus
+	if a.shuttingDown.Load() {
+		return empty, huma.Error503ServiceUnavailable("服务正在退出，暂不可提交更新请求")
+	}
 	if !officialPanelTag(tag) {
 		return empty, huma.Error400BadRequest("请选择完整正式版本标签")
 	}
@@ -261,6 +265,9 @@ func (a *Application) requestPanelInstall(ctx context.Context, tag string) (Pane
 	}
 	if err := panelUpdateTasksIdle(ctx, a.Store); err != nil {
 		return empty, huma.Error409Conflict(err.Error())
+	}
+	if a.shuttingDown.Load() {
+		return empty, huma.Error503ServiceUnavailable("服务正在退出，暂不可提交更新请求")
 	}
 	if err := c.enqueue(ctx, a.Settings, a.Store, tag); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

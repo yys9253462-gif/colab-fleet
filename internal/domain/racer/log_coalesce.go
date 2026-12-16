@@ -97,10 +97,19 @@ func earlierIsolation(a, b RacerLogEntry) bool {
 	return seq(a) < seq(b)
 }
 
-// 先保留最新状态，再分配计费告警、开始和恢复标记、各账号首次隔离及其最新状态的空间。
-// 其余位置从尾部补足；同一事件重复上报不会独占所有保护名额。
+func perAccountAlertLog(kind string) bool {
+	switch kind {
+	case "release_unconfirmed", "review_alert", "racer_wait_alert":
+		return true
+	}
+	return false
+}
+
+// 先保留最新状态，再分配各账号维度计费/等待告警、任务开始与恢复标记、各账号首次隔离及其最新状态的空间。
+// 其余位置从尾部补足；同一事件重复上报或单类多账号告警不会独占所有保护名额。
 func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 	keep := make([]bool, len(logs))
+	origLimit := limit
 	pin := func(i int) {
 		if limit > 0 && !keep[i] {
 			keep[i] = true
@@ -108,7 +117,11 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 		}
 	}
 	pin(len(logs) - 1)
-	latest := make(map[string]int)
+	latestGlobal := make(map[string]int)
+	type alertDimKey struct {
+		kind, accountID, nodeID string
+	}
+	latestAlerts := make(map[alertDimKey]int)
 	first := make(map[string]int)
 	states := make(map[string]int)
 	for i, ev := range logs {
@@ -119,13 +132,42 @@ func retainedLogIndices(logs []RacerLogEntry, limit int) []bool {
 		}
 		if ev.Type == "account_isolated" || ev.Type == "account_resumed" {
 			states[ev.AccountID] = i
+		} else if perAccountAlertLog(ev.Type) {
+			latestGlobal[ev.Type] = i
+			latestAlerts[alertDimKey{kind: ev.Type, accountID: ev.AccountID, nodeID: ev.NodeID}] = i
 		} else if criticalTaskLog(ev.Type) {
-			latest[ev.Type] = i
+			latestGlobal[ev.Type] = i
 		}
 	}
+	// 先保障每类关键里程碑与告警至少保留全局最新 1 条，避免单类多账号告警在窄尾部中挤掉其他关键类型。
 	for _, kind := range []string{"release_unconfirmed", "winner_pending", "task_started", "task_resumed", "review_alert", "racer_wait_alert"} {
-		if i, ok := latest[kind]; ok {
+		if i, ok := latestGlobal[kind]; ok {
 			pin(i)
+		}
+	}
+	// 再按 (Type, AccountID, NodeID) 维度倒序补齐多账号各自的最新关键告警，并限制单类与总告警占额上限以防挤占最新进度。
+	perKindCap := max(2, origLimit/4)
+	totalAlertCap := max(3, origLimit/2)
+	kindPinned := make(map[string]int)
+	totalPinned := 0
+	for i := range logs {
+		if keep[i] && perAccountAlertLog(logs[i].Type) {
+			kindPinned[logs[i].Type]++
+			totalPinned++
+		}
+	}
+	for _, kind := range []string{"release_unconfirmed", "review_alert", "racer_wait_alert"} {
+		for i := len(logs) - 1; i >= 0 && limit > 0 && kindPinned[kind] < perKindCap && totalPinned < totalAlertCap; i-- {
+			ev := logs[i]
+			if ev.Type != kind || keep[i] {
+				continue
+			}
+			key := alertDimKey{kind: ev.Type, accountID: ev.AccountID, nodeID: ev.NodeID}
+			if latestAlerts[key] == i {
+				pin(i)
+				kindPinned[kind]++
+				totalPinned++
+			}
 		}
 	}
 	for i, ev := range logs {

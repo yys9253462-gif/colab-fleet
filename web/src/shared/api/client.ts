@@ -279,10 +279,17 @@ export async function apiFetch<T>(
     throw new ApiError(res.status, detail, fieldErrors, retryAfterSeconds);
   }
 
-  // 只检查明确声明 JSON 正文的成功响应。缺失或损坏的正文不能当作空对象交给调用方。
+  // 非 204/205/HEAD 成功响应若正文非空但无法解析为 JSON（例如反代误返 200 HTML 首页），一律显式报错，拒绝静默返回空对象。
   if (parsed === null && res.status !== 204 && res.status !== 205 && options.method?.toUpperCase() !== "HEAD") {
+    const trimmed = rawText.trim();
     const mediaType = res.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
-    if ((mediaType === "application/json" || mediaType?.endsWith("+json")) && rawText.trim() !== "null") {
+    if (trimmed !== "" && trimmed !== "null") {
+      if (mediaType === "text/html" || /^<!doctype\s+html|^<html\b/i.test(trimmed)) {
+        throw new ApiError(res.status, "接口返回了网页内容而非数据，请检查反向代理路径或后端服务配置");
+      }
+      throw new ApiError(res.status, "服务返回的数据不完整或格式有误，请检查反向代理或后端服务后重试");
+    }
+    if ((mediaType === "application/json" || mediaType?.endsWith("+json")) && trimmed === "") {
       throw new ApiError(res.status, "服务返回的数据不完整或格式有误，请重试");
     }
   }

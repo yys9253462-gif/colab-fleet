@@ -114,6 +114,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		}
 		defer tx.Rollback()
 
+		alreadyRecorded = false
 		if err := lockSettlementAccount(ctx, tx, s.store.Dialect, derefStr(node.AccountID)); err != nil {
 			return err
 		}
@@ -123,7 +124,10 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 		}
 		const stopGuard = ` AND created_at=? AND (? OR (TRIM(COALESCE(lock_holder,''))='' AND NOT EXISTS(
  SELECT 1 FROM training_jobs WHERE node_id=pool_nodes.id AND status IN ('preparing','training','saving') AND finished_at='')))`
-		transition, err := tx.ExecContext(ctx,
+		var liveName, liveGPUType string
+		var liveCUPerHour float64
+		var changed int64
+		scanErr := tx.QueryRowContext(ctx,
 			`UPDATE pool_nodes
 			 SET status = 'stopped',
 			     stopped_at = COALESCE(NULLIF(stopped_at, ''), ?),
@@ -131,17 +135,19 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			     keep_alive_enabled = 0, verified_stopped = ?,
 			     proxy_token_encrypted = CASE WHEN ? = 1 THEN '' ELSE proxy_token_encrypted END,
 			     jupyter_kernel_id = CASE WHEN ? = 1 THEN NULL ELSE jupyter_kernel_id END,
-			     gpu_revision=gpu_revision+1,gpu_sample_revision=gpu_revision+1,
- vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
+			     gpu_revision=gpu_revision+1, gpu_sample_revision=gpu_revision+1,
+			     heartbeat_revision=heartbeat_revision+1, heartbeat_sample_revision=heartbeat_revision+1, heartbeat_result_revision=heartbeat_revision+1,
+			     vram_used_gb = 0.0, gpu_util_percent = 0.0, vram_used_observed = FALSE, gpu_util_observed = FALSE,
 			     gpu_temperature_c = NULL, heartbeat_failed_at = NULL, last_keep_alive_error = NULL,
 			     updated_at = ?
-			 WHERE id = ? AND mode = ? AND status <> 'stopped'`+stopGuard, nowISO, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID, activeMode, node.CreatedAt, req.Force)
-		if err != nil {
-			return err
-		}
-		changed, err := transition.RowsAffected()
-		if err != nil {
-			return err
+			 WHERE id = ? AND mode = ? AND status <> 'stopped'`+stopGuard+`
+			 RETURNING name, gpu_type, cu_per_hour`,
+			nowISO, verifiedFlag, verifiedFlag, verifiedFlag, nowISO, node.ID, activeMode, node.CreatedAt, req.Force,
+		).Scan(&liveName, &liveGPUType, &liveCUPerHour)
+		if scanErr == nil {
+			changed = 1
+		} else if !errors.Is(scanErr, sql.ErrNoRows) {
+			return scanErr
 		}
 		plan = SettlementPlan{}
 		cascaded = 0
@@ -191,7 +197,7 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			var calcErr error
 			plan, calcErr = settleCloudNodeStopInTx(
 				ctx, tx, s.store.Dialect, node.ID, *node.AccountID, node.AccountAlias,
-				node.Name, node.GPUType, node.Mode, node.CUPerHour, node.CreatedAt, reason, now,
+				liveName, liveGPUType, node.Mode, liveCUPerHour, node.CreatedAt, reason, now,
 			)
 			if calcErr != nil {
 				return calcErr
@@ -211,8 +217,12 @@ func (s *Service) StopNode(ctx context.Context, nodeID string, req StopNodeReque
 			}
 		}
 
+		auditName := node.Name
+		if changed == 1 && strings.TrimSpace(liveName) != "" {
+			auditName = liveName
+		}
 		auditDetail := fmt.Sprintf("停用节点「%s」（本地账本补记 %.4f CU，防重扣跳过=%v，级联下线部署 %d 个）",
-			node.Name, plan.SettledCU, plan.DedupSkipped, cascaded)
+			auditName, plan.SettledCU, plan.DedupSkipped, cascaded)
 		if changed == 0 && confirmed == 1 {
 			auditDetail = fmt.Sprintf("完成未核实停机节点「%s」的云端停费二次复核确认（无重复结算）", node.Name)
 		}
@@ -349,12 +359,17 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 			if safeErr == "" {
 				safeErr = "连通探活超时或认证失败"
 			}
+			failNowISO := s.nowISO()
+			// 写回探活失败报错时同步校验五列连接配置快照，避免探活窗口内用户修正配置后仍被旧超时报错覆写。
 			_ = db.RunWithRetry(ctx, 3, func() error {
 				_, execErr := s.store.SQL.ExecContext(
 					ctx,
 					`UPDATE pool_nodes SET last_keep_alive_error = ?, updated_at = ?
-					 WHERE id = ? AND mode = ? AND source_type = 'ssh' AND status <> 'running'`,
-					safeErr, nowISO, node.ID, activeMode,
+					 WHERE id = ? AND mode = ? AND source_type = 'ssh' AND status <> 'running'
+					   AND COALESCE(ssh_host, '') = ? AND COALESCE(ssh_port, 22) = ?
+					   AND COALESCE(ssh_user, '') = ? AND COALESCE(ssh_auth_type, 'password') = ?
+					   AND COALESCE(ssh_credential_encrypted, '') = ?`,
+					safeErr, failNowISO, node.ID, activeMode, host, port, user, authType, credEnc,
 				)
 				return execErr
 			})
@@ -362,6 +377,7 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 		}
 	}
 
+	nowISO = s.nowISO()
 	if err := db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -371,10 +387,16 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 		var execRes sql.Result
 		var execErr error
 		if probedLive {
+			// 重新启用时同步推进心跳与遥测修订号，彻底作废停机前遗留的旧在途心跳回执。
 			execRes, execErr = tx.ExecContext(
 				ctx,
 				`UPDATE pool_nodes
 				 SET status = 'running', verified_stopped = 0, stopped_at = '', last_keep_alive_error = NULL, heartbeat_failed_at = NULL,
+				     heartbeat_revision = heartbeat_revision + 1,
+				     heartbeat_sample_revision = heartbeat_revision + 1,
+				     heartbeat_result_revision = heartbeat_revision + 1,
+				     gpu_revision = gpu_revision + 1,
+				     gpu_sample_revision = gpu_revision + 1,
 				     last_heartbeat_at = ?, updated_at = ?
 				 WHERE id = ? AND source_type = 'ssh' AND mode = ? AND status <> 'running'
 				   AND COALESCE(ssh_host, '') = ? AND COALESCE(ssh_port, 22) = ?
@@ -387,6 +409,11 @@ func (s *Service) StartNode(ctx context.Context, nodeID, actor string) (NodeOut,
 				ctx,
 				`UPDATE pool_nodes
 				 SET status = 'running', verified_stopped = 0, stopped_at = '', last_keep_alive_error = NULL, heartbeat_failed_at = NULL,
+				     heartbeat_revision = heartbeat_revision + 1,
+				     heartbeat_sample_revision = heartbeat_revision + 1,
+				     heartbeat_result_revision = heartbeat_revision + 1,
+				     gpu_revision = gpu_revision + 1,
+				     gpu_sample_revision = gpu_revision + 1,
 				     last_heartbeat_at = ?, updated_at = ?
 				 WHERE id = ? AND source_type = 'ssh' AND mode = ? AND status <> 'running'`,
 				nowISO, nowISO, node.ID, activeMode,
@@ -450,41 +477,36 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 			onlyAccounts[id] = true
 		}
 	}
-	nowISO := s.nowISO()
 	res := OrphanScanResult{
 		Items:     make([]OrphanNodeItem, 0),
 		Errors:    make([]string, 0),
-		ScannedAt: nowISO,
+		ScannedAt: s.nowISO(),
 	}
 	// 演练模式严禁外联真实谷歌云端或混入真实计费卡，立即安全短路返回空结果。
 	if activeMode != string(core.ModeLive) {
 		return res, nil
 	}
 
+	// 外层仅读取目标账号编号清单；单账号迭代开始时实时重查活跃状态、最新邮箱、同步修订号与当前时刻，
+	// 避免前序账号扫描耗时期间后序账号换绑邮箱或推进同步修订号导致错绑归属或静默丢单。
 	rows, err := s.store.Reader().QueryContext(
 		ctx,
-		`SELECT id, alias, email, sync_applied_revision FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid') ORDER BY created_at ASC`,
+		`SELECT id FROM accounts WHERE status = 'active' AND role IN ('compute', 'hybrid') ORDER BY created_at ASC`,
 	)
 	if err != nil {
 		return res, fmt.Errorf("查询活跃计算账号失败: %w", err)
 	}
-	type accPair struct {
-		id       string
-		alias    string
-		email    string
-		revision int64
-	}
-	var accs []accPair
+	var targetAccountIDs []string
 	for rows.Next() {
-		var a accPair
-		if scanErr := rows.Scan(&a.id, &a.alias, &a.email, &a.revision); scanErr != nil {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
 			_ = rows.Close()
 			return res, scanErr
 		}
-		if len(onlyAccounts) > 0 && !onlyAccounts[a.id] {
+		if len(onlyAccounts) > 0 && !onlyAccounts[id] {
 			continue
 		}
-		accs = append(accs, a)
+		targetAccountIDs = append(targetAccountIDs, id)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
@@ -494,8 +516,29 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 		return res, err
 	}
 
+	type accPair struct {
+		id       string
+		alias    string
+		email    string
+		revision int64
+	}
 	successfulChecks := 0
-	for _, acc := range accs {
+	for _, accID := range targetAccountIDs {
+		var acc accPair
+		acc.id = accID
+		qErr := s.store.Reader().QueryRowContext(
+			ctx,
+			`SELECT alias, email, sync_applied_revision FROM accounts WHERE id = ? AND status = 'active' AND role IN ('compute', 'hybrid')`,
+			accID,
+		).Scan(&acc.alias, &acc.email, &acc.revision)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			// 扫描前序账号期间该账号已被停用、变更角色或删除，跳过即可。
+			continue
+		}
+		if qErr != nil {
+			return res, fmt.Errorf("重读活跃计算账号信息失败: %w", qErr)
+		}
+		defaultKeepAliveInterval := s.resolveDefaultKeepAliveInterval(ctx)
 		candidates, err := s.scanCandidates(ctx, acc.id, activeMode)
 		if err != nil {
 			return res, err
@@ -525,6 +568,16 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				continue
 			}
 		}
+		// 远端拉取结束后先复核账号仍活跃且邮箱未换绑，防止拿旧邮箱清单污染新邮箱的独立观测或离线判定。
+		var afterStatus, afterEmail string
+		checkErr := s.store.Reader().QueryRowContext(ctx, `SELECT status, email FROM accounts WHERE id = ?`, acc.id).Scan(&afterStatus, &afterEmail)
+		if errors.Is(checkErr, sql.ErrNoRows) || (checkErr == nil && (afterStatus != "active" || !strings.EqualFold(strings.TrimSpace(afterEmail), strings.TrimSpace(acc.email)))) {
+			continue
+		}
+		if checkErr != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」复核邮箱归属失败：%s", acc.alias, SanitizeLogError(checkErr.Error(), 120)))
+			continue
+		}
 		if info != nil {
 			listed := make([]string, 0, len(remotes))
 			for _, rem := range remotes {
@@ -550,12 +603,15 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 				res.Errors = append(res.Errors, fmt.Sprintf("账号「%s」返回的云端实例缺少端点，无法登记", acc.alias))
 				continue
 			}
+			// 实时取当前时刻，避免长循环后的复活或无开卡时间纳管写入早于停机时刻的旧时间戳。
+			itemNow := s.nowUTC()
+			itemNowISO := itemNow.Format("2006-01-02T15:04:05Z")
 			// 能从官方 CLI 历史取到真实分配时间时用 node-adopt- 前缀（开卡时间准确），否则 node-orphan-（按发现时间）。
-			createdISO := nowISO
+			createdISO := itemNowISO
 			var runtimeStart string
 			newID := "node-orphan-" + uuid.NewString()[:10]
 			start, validStart := parseISOUTC(strings.TrimSpace(rem.CreatedAt))
-			if validStart && start.Unix() > 0 && !start.After(s.nowUTC().Add(time.Minute)) {
+			if validStart && start.Unix() > 0 && !start.After(itemNow.Add(time.Minute)) {
 				runtimeStart = start.UTC().Format(time.RFC3339)
 				createdISO = runtimeStart
 				newID = "node-adopt-" + uuid.NewString()[:10]
@@ -581,17 +637,27 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 			before := known[ep]
 			var registeredID string
 			writeErr := db.RunWithRetry(ctx, 3, func() error {
+				registeredID = ""
 				tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 				if txErr != nil {
 					return txErr
 				}
 				defer tx.Rollback()
+				// 写事务内先按账号行锁复核活跃态与邮箱未换绑（严格保持先 accounts 后 pool_nodes 的锁序），
+				// 若扫描期间已换绑邮箱或停用，直接放弃按旧快照写库。
+				accCheckSQL := "SELECT status, email FROM accounts WHERE id = ?"
 				if s.store.Dialect == db.DialectPostgres {
-					// PostgreSQL 的并发写入使用各自的快照。按账号互斥后再判断端点是否已登记。
-					var lockedID string
-					if err := tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE id = ? FOR UPDATE", acc.id).Scan(&lockedID); err != nil {
-						return err
+					accCheckSQL += " FOR UPDATE"
+				}
+				var curStatus, curEmail string
+				if err := tx.QueryRowContext(ctx, accCheckSQL, acc.id).Scan(&curStatus, &curEmail); err != nil {
+					if errors.Is(err, sql.ErrNoRows) {
+						return nil
 					}
+					return err
+				}
+				if curStatus != "active" || !strings.EqualFold(strings.TrimSpace(curEmail), strings.TrimSpace(acc.email)) {
+					return nil
 				}
 				effRuntimeStart := runtimeStart
 				effCreatedISO := createdISO
@@ -605,7 +671,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 					}
 					if polluted {
 						effRuntimeStart = ""
-						effCreatedISO = nowISO
+						effCreatedISO = itemNowISO
 						effNewID = "node-orphan-" + uuid.NewString()[:10]
 					}
 				}
@@ -614,16 +680,16 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						return err
 					}
 				}
-				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费，保留手动保活选择。
+				// 未核实的停机可能已做过本地结算。云端仍在线时恢复原卡，从这次确认开始计费，保留手动保活选择且不伪刷最近保活时间。
 				if before.status == "stopped" {
 					err := tx.QueryRowContext(ctx, `UPDATE pool_nodes SET status='running', stopped_at='', created_at=?, updated_at=?,
-						last_heartbeat_at=?, keep_alive_enabled=COALESCE(keep_alive_manual,1), last_keep_alive_at=CASE WHEN keep_alive_manual=0 THEN last_keep_alive_at ELSE ? END,
+						last_heartbeat_at=?, keep_alive_enabled=COALESCE(keep_alive_manual,1),
 						heartbeat_failed_at=NULL, last_keep_alive_error=NULL,
 						colab_presence_revision=colab_presence_revision+1, cli_session_name=COALESCE(NULLIF(?, ''), cli_session_name),
 						runtime_started_at=COALESCE(runtime_started_at, NULLIF(?, '')) WHERE id=? AND account_id=?
 						AND source_type='colab' AND mode=? AND TRIM(colab_endpoint)=? AND status='stopped'
 						AND verified_stopped=0 AND colab_presence_revision=? RETURNING id`,
-						nowISO, nowISO, nowISO, nowISO, strings.TrimSpace(rem.CLISessionName), effRuntimeStart, before.id, acc.id, activeMode, ep, before.revision).Scan(&registeredID)
+						itemNowISO, itemNowISO, itemNowISO, strings.TrimSpace(rem.CLISessionName), effRuntimeStart, before.id, acc.id, activeMode, ep, before.revision).Scan(&registeredID)
 					if errors.Is(err, sql.ErrNoRows) {
 						return tx.Commit()
 					}
@@ -631,32 +697,40 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						return err
 					}
 					if activeMode == string(core.ModeLive) {
-						if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
+						if err := BindNodeOwner(ctx, tx, acc.id, ep, acc.email); err != nil {
+							return err
+						}
+						if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, itemNowISO); err != nil {
 							return err
 						}
 					}
 					_ = writeAuditInTx(ctx, tx, actor, "pool.node_revived", registeredID, "ok",
 						fmt.Sprintf("云端巡检确认待复核节点「%s」仍在运行，已复活并恢复自动保活", before.name),
-						map[string]any{"account_id": acc.id, "colab_endpoint": ep}, nowISO)
+						map[string]any{"account_id": acc.id, "colab_endpoint": ep}, itemNowISO)
 					return tx.Commit()
 				}
-				// 历史遗留的游离卡仍采用原有升级逻辑，回执引用其已登记的节点。
+				// 历史遗留的游离卡仍采用原有升级逻辑，回执引用其已登记的节点，不伪刷最近保活时间。
 				var upgradedID string
 				upErr := tx.QueryRowContext(ctx, `UPDATE pool_nodes
-					SET status = 'running', stopped_at = '', keep_alive_enabled = COALESCE(keep_alive_manual,1), last_keep_alive_at = CASE WHEN keep_alive_manual=0 THEN last_keep_alive_at ELSE ? END, note = '',
+					SET status = 'running', stopped_at = '', keep_alive_enabled = COALESCE(keep_alive_manual,1), note = '',
 					    name = CASE WHEN name LIKE '游离实例%' THEN ? ELSE name END,
 					    allocated_region = COALESCE(NULLIF(allocated_region, ''), ?),
 					    cli_session_name = COALESCE(NULLIF(cli_session_name, ''), NULLIF(?, '')),
 					    created_at = CASE WHEN ? < created_at THEN ? ELSE created_at END, updated_at = ?
 					WHERE account_id = ? AND colab_endpoint = ? AND mode = ? AND source_type='colab' AND status = 'orphan'
 					RETURNING id`,
-					nowISO, nodeName, regionArg, strings.TrimSpace(rem.CLISessionName), effCreatedISO, effCreatedISO, nowISO,
+					nodeName, regionArg, strings.TrimSpace(rem.CLISessionName), effCreatedISO, effCreatedISO, itemNowISO,
 					acc.id, ep, activeMode).Scan(&upgradedID)
 				if upErr != nil && !errors.Is(upErr, sql.ErrNoRows) {
 					return upErr
 				}
-				// 上游响应晚于本地清理时，不能把之前见过的端点当作新显卡。
+				// 上游响应晚于本地清理时，不能把之前见过的端点当作新显卡；既有活跃老卡趁本次实机清单核验顺带补齐归属哈希。
 				if before.id != "" && upgradedID == "" {
+					if activeMode == string(core.ModeLive) {
+						if err := BindNodeOwner(ctx, tx, acc.id, ep, acc.email); err != nil {
+							return err
+						}
+					}
 					return tx.Commit()
 				}
 				// 本地此前没有记录时，扫描返回前也可能已收到同账号的退卡回执。
@@ -669,13 +743,13 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 						gpu_util_percent, cu_per_hour, status, endpoint_url, colab_endpoint, cli_session_name,
 						keep_alive_enabled, keep_alive_interval_seconds, last_keep_alive_at, allocated_region,
 						mode, verified_stopped, last_heartbeat_at, created_at, updated_at, runtime_started_at
-					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, 0.0, ?, 'running', ?, ?, ?, 1, 300, ?, ?, ?, 0, ?, ?, ?, NULLIF(?, '')
-					  FROM accounts WHERE id=? AND (? OR sync_applied_revision=?) AND NOT EXISTS (
+					) SELECT ?, ?, '', 'colab', ?, ?, ?, 0.0, 195.0, 0.0, 0.0, ?, 'running', ?, ?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, NULLIF(?, '')
+					  FROM accounts WHERE id=? AND status='active' AND (? OR sync_applied_revision=?) AND NOT EXISTS (
 						SELECT 1 FROM pool_nodes WHERE account_id = ? AND colab_endpoint = ? AND mode = ?
 						AND source_type='colab' AND status IN ('running', 'warm', 'orphan')
 					  )`,
 					effNewID, nodeName, acc.id, gpuType, vram, rate, rem.EndpointURL, ep, strings.TrimSpace(rem.CLISessionName),
-					nowISO, regionArg, activeMode, nowISO, effCreatedISO, nowISO, effRuntimeStart,
+					defaultKeepAliveInterval, itemNowISO, regionArg, activeMode, itemNowISO, effCreatedISO, itemNowISO, effRuntimeStart,
 					acc.id, activeMode != string(core.ModeLive), acc.revision, acc.id, ep, activeMode,
 				)
 				if execErr != nil {
@@ -692,7 +766,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 					if err := BindNodeOwner(ctx, tx, acc.id, ep, acc.email); err != nil {
 						return err
 					}
-					if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, nowISO); err != nil {
+					if err := RecalculateAccountBurnRateInTx(ctx, tx, acc.id, activeMode, itemNowISO); err != nil {
 						return err
 					}
 				}
@@ -737,7 +811,7 @@ func (s *Service) ScanAccountsForUntracked(ctx context.Context, accountIDs []str
 	}
 	err = writeAuditInTx(ctx, s.store.SQL, actor, "pool.orphan_scanned", "pool_nodes", status,
 		fmt.Sprintf("游离实例巡检已扫描 %d 个账号，暂缓 %d 个，实际登记 %d 个实例，出现 %d 项错误", res.ScannedAccounts, res.BusyAccounts, res.OrphansFound, len(res.Errors)),
-		map[string]any{"scanned_accounts": res.ScannedAccounts, "busy_accounts": res.BusyAccounts, "orphans_found": res.OrphansFound, "error_count": len(res.Errors)}, nowISO)
+		map[string]any{"scanned_accounts": res.ScannedAccounts, "busy_accounts": res.BusyAccounts, "orphans_found": res.OrphansFound, "error_count": len(res.Errors)}, s.nowISO())
 	if err != nil {
 		res.Errors = append(res.Errors, fmt.Sprintf("写入巡检审计失败：%s", SanitizeLogError(err.Error(), 120)))
 	}

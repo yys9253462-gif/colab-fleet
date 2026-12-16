@@ -123,6 +123,17 @@ const hasReconfigureTab = computed(() => {
 const isMiniMaxH3 = computed(() => /minimax[-_]?h3/i.test(props.deployment?.model_name || ""));
 
 const tuning = reactive({ ...EMPTY_TUNING });
+let applyingChatPreset = false;
+
+watch(
+  () => [tuning.temperature, tuning.thinking_mode, tuning.top_p, tuning.presence_penalty, tuning.max_tokens] as const,
+  () => {
+    if (!applyingChatPreset && protocol.value === "openai-chat" && tuning.preset) {
+      tuning.preset = "";
+    }
+  },
+  { flush: "sync" }
+);
 
 const reconfigQuant = ref("");
 const reconfigCtx = ref<number | null>(null);
@@ -162,25 +173,30 @@ const reconfigBlocked = computed(() => activeTab.value === "reconfigure" &&
   (Boolean(hardwareBlocked.value) || !reconfigVramCheck.value || (reconfigVramCheck.value.level === "blocked" && !forceOverrideReconfig.value)));
 
 function resetFromDeployment(dep: RecipeDeploymentOut): void {
-  const rt = dep.runtime_tuning || {};
-  tuning.preset = rt.preset || "";
-  tuning.override_client = Boolean(rt.override_client);
-  tuning.temperature = rt.temperature != null ? String(rt.temperature) : "";
-  tuning.thinking_mode = protocol.value === "openai-chat" ? rt.thinking_mode || "auto" : "auto";
-  tuning.top_p = rt.top_p != null ? String(rt.top_p) : "";
-  tuning.presence_penalty = rt.presence_penalty != null ? String(rt.presence_penalty) : "";
-  tuning.max_tokens = rt.max_tokens != null ? String(rt.max_tokens) : "";
-  tuning.frames = rt.frames ?? null;
-  tuning.fps = rt.fps ?? null;
-  tuning.steps = rt.steps != null ? String(rt.steps) : "";
-  tuning.resolution = rt.resolution || "";
-  tuning.guidance_scale = rt.guidance_scale != null ? String(rt.guidance_scale) : "";
-  tuning.seed = rt.seed != null ? String(rt.seed) : "";
-  tuning.n = rt.n ?? null;
-  const caps = audioCaps.value;
-  tuning.voice = persistedVoice(caps, rt.voice) ?? "";
-  tuning.speed = caps.speed && rt.speed != null ? String(rt.speed) : "";
-  tuning.response_format = !caps.builtin || rt.response_format === "wav" ? rt.response_format || "" : "";
+  applyingChatPreset = true;
+  try {
+    const rt = dep.runtime_tuning || {};
+    tuning.preset = rt.preset || "";
+    tuning.override_client = Boolean(rt.override_client);
+    tuning.temperature = rt.temperature != null ? String(rt.temperature) : "";
+    tuning.thinking_mode = protocol.value === "openai-chat" ? rt.thinking_mode || "auto" : "auto";
+    tuning.top_p = rt.top_p != null ? String(rt.top_p) : "";
+    tuning.presence_penalty = rt.presence_penalty != null ? String(rt.presence_penalty) : "";
+    tuning.max_tokens = rt.max_tokens != null ? String(rt.max_tokens) : "";
+    tuning.frames = rt.frames ?? null;
+    tuning.fps = rt.fps ?? null;
+    tuning.steps = rt.steps != null ? String(rt.steps) : "";
+    tuning.resolution = rt.resolution || "";
+    tuning.guidance_scale = rt.guidance_scale != null ? String(rt.guidance_scale) : "";
+    tuning.seed = rt.seed != null ? String(rt.seed) : "";
+    tuning.n = rt.n ?? null;
+    const caps = audioCaps.value;
+    tuning.voice = persistedVoice(caps, rt.voice) ?? "";
+    tuning.speed = caps.speed && rt.speed != null ? String(rt.speed) : "";
+    tuning.response_format = !caps.builtin || rt.response_format === "wav" ? rt.response_format || "" : "";
+  } finally {
+    applyingChatPreset = false;
+  }
 
   const params = (dep.params || {}) as Record<string, unknown>;
   origQuant.value = dep.quant_param_key && params[dep.quant_param_key] ? String(params[dep.quant_param_key]) : "";
@@ -204,24 +220,37 @@ watch(
 );
 
 function resetNeutral(): void {
-  Object.assign(tuning, EMPTY_TUNING);
+  applyingChatPreset = true;
+  try {
+    Object.assign(tuning, EMPTY_TUNING);
+  } finally {
+    applyingChatPreset = false;
+  }
 }
 
 function applyChatPreset(key: "coding" | "balanced" | "creative" | "fast_no_think"): void {
-  tuning.preset = key;
-  if (key === "coding") {
-    tuning.temperature = "0.2";
-    tuning.thinking_mode = "on";
-  } else if (key === "balanced") {
-    tuning.temperature = "0.7";
-    tuning.thinking_mode = "auto";
-  } else if (key === "creative") {
-    tuning.temperature = "0.95";
-    tuning.presence_penalty = "0.4";
-    tuning.thinking_mode = "auto";
-  } else {
-    tuning.temperature = "0.5";
-    tuning.thinking_mode = "off";
+  applyingChatPreset = true;
+  try {
+    tuning.preset = key;
+    // 切换快捷预设时统一清空非本预设的采样项，防止创意自由的高存在惩罚串入精准代码等模式。
+    tuning.top_p = "";
+    tuning.presence_penalty = "";
+    if (key === "coding") {
+      tuning.temperature = "0.2";
+      tuning.thinking_mode = "on";
+    } else if (key === "balanced") {
+      tuning.temperature = "0.7";
+      tuning.thinking_mode = "auto";
+    } else if (key === "creative") {
+      tuning.temperature = "0.95";
+      tuning.presence_penalty = "0.4";
+      tuning.thinking_mode = "auto";
+    } else {
+      tuning.temperature = "0.5";
+      tuning.thinking_mode = "off";
+    }
+  } finally {
+    applyingChatPreset = false;
   }
 }
 

@@ -75,8 +75,18 @@ func isMaskedWebhookURL(raw string) bool {
 }
 
 func hasWebhookPlaceholder(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && u.User != nil && u.User.Username() == "***" || strings.HasSuffix(raw, "/***") || strings.HasSuffix(raw, "?***")
+	clean := strings.TrimSpace(raw)
+	if strings.HasSuffix(clean, "/***") || strings.HasSuffix(clean, "?***") {
+		return true
+	}
+	u, err := url.Parse(clean)
+	if err != nil {
+		return false
+	}
+	// 基于解析后的路径与查询串拦截追加参数、子路径、额外键或锚点对脱敏掩码的篡改绕过。
+	return (u.User != nil && u.User.Username() == "***") ||
+		u.Path == "/***" || strings.HasPrefix(u.Path, "/***/") || strings.HasSuffix(u.Path, "/***") ||
+		u.RawQuery == "***" || strings.HasPrefix(u.RawQuery, "***&")
 }
 
 func checkWebhookPlaceholder(raw string) error {

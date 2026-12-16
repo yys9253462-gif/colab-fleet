@@ -120,8 +120,9 @@ func (c *allocationClaim) resolve(req racer.AllocateRequest, receipt colab.Alloc
 	if receipt.Started && (c.claim.Kind == "legacy" || c.claim.Kind == "public") && !completeWebRejection(receipt, err) {
 		return colab.ErrRuntimeCleanupUnconfirmed
 	}
-	// 超时复核暂时无新增、或代理中断，都不能证明创建请求没有到达云端。
-	if errors.Is(err, colab.ErrCLIProxyFailed) || errors.Is(err, colab.ErrCLITimeoutNoAllocation) {
+	// 已发往上游后的代理中断或超时复核暂时无新增，都不能证明创建请求未到达云端；
+	// 但代理桥确凿未转发上游（receipt.Started == false）时，可安全闭合未发出线索并交由上层触发代理熔断。
+	if (receipt.Started && errors.Is(err, colab.ErrCLIProxyFailed)) || errors.Is(err, colab.ErrCLITimeoutNoAllocation) {
 		return errors.Join(colab.ErrRuntimeCleanupUnconfirmed, err)
 	}
 	if receipt.Started && !errors.Is(err, colab.ErrNoCapacity) && !errors.Is(err, colab.ErrAuth) && !errors.Is(err, colab.ErrBillingRestricted) &&

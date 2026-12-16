@@ -144,6 +144,11 @@ const elapsedSeconds = computed(() =>
 );
 
 const elapsedBadgeText = computed(() => {
+  if (isStopped.value) {
+    return effectiveReadyAt.value || (effectiveBackendElapsed.value !== null && effectiveBackendElapsed.value > 0)
+      ? `启动耗时 ${formatHumanDuration(elapsedSeconds.value)}`
+      : "已停服";
+  }
   if (waitingForProbe.value) return effectiveReadyAt.value ? `启动耗时 ${formatHumanDuration(elapsedSeconds.value)}` : "启动耗时未知";
   if (isReady.value) return `总耗时 ${formatHumanDuration(elapsedSeconds.value)}`;
   if (isFailed.value) return `耗时 ${formatHumanDuration(elapsedSeconds.value)}`;
@@ -228,7 +233,9 @@ onBeforeUnmount(stopElapsedTimer);
           <span
             class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums"
             :class="
-              isReady
+              isStopped
+                ? 'border-nexus-border bg-nexus-surface text-nexus-muted'
+                : isReady
                 ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                 : isFailed
                 ? 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300'

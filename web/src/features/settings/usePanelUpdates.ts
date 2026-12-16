@@ -7,8 +7,54 @@ import { useUiStore } from "@/shared/stores/uiStore";
 
 export const panelInstallKey = ["system-updates", "install"] as const;
 
+interface InstallVerifyBaseline {
+  state: string;
+  tag: string;
+  message: string;
+}
+
 function installing(state?: string) {
   return state === "queued" || state === "running";
+}
+
+function normalizeVersionTag(raw?: string): string {
+  return (raw || "").trim().replace(/^v/i, "").split("+")[0];
+}
+
+/**
+ * 核对服务端最新状态是否证明本次目标版本标签已实际入队、运行或完成，防止旧升级记录误终结复核并吞掉断连报错。
+ */
+export function isTargetInstallAccepted(
+  data: PanelUpdateStatus | undefined,
+  targetTag: string,
+  baseline: InstallVerifyBaseline | null
+): boolean {
+  if (!data) return false;
+  const state = data.install_state;
+  const tag = (data.install_tag || "").trim();
+  const target = targetTag.trim();
+  if (installing(state) && (!target || tag === target)) return true;
+  if (target && data.current_version && normalizeVersionTag(data.current_version) === normalizeVersionTag(target)) {
+    return true;
+  }
+  if (!target) {
+    return state === "succeeded" || state === "failed";
+  }
+  if (tag !== target) {
+    return false;
+  }
+  if (state === "succeeded") {
+    return !baseline || baseline.tag !== target || baseline.state !== "succeeded";
+  }
+  if (state === "failed") {
+    return (
+      !baseline ||
+      baseline.tag !== target ||
+      baseline.state !== "failed" ||
+      (data.install_message || "") !== baseline.message
+    );
+  }
+  return false;
 }
 
 // 控制台共用一个轮询器和一次手动检查。只有管理员点击按钮才会 POST。
@@ -17,8 +63,11 @@ function createPanelUpdates() {
   const ui = useUiStore();
   const route = useRoute();
   const verifyingRequest = ref(false);
+  const verifyTargetTag = ref("");
+  const verifyUnconfirmed = ref(false);
   const verifyBaselineUpdatedAt = ref(0);
-  let consecutiveIdleChecks = 0;
+  let verifyBaseline: InstallVerifyBaseline | null = null;
+  let consecutiveUnconfirmedChecks = 0;
   const installPending = useIsMutating({ mutationKey: panelInstallKey });
   const query = useQuery({
     ...panelUpdateQuery,
@@ -35,29 +84,42 @@ function createPanelUpdates() {
   const waiting = computed(() => activeInstall.value || verifyingRequest.value || installPending.value > 0);
   const requestError = ref("");
 
-  function startInstallVerification(): void {
+  function startInstallVerification(targetTag = "", baseline?: InstallVerifyBaseline | null): void {
     verifyBaselineUpdatedAt.value = query.dataUpdatedAt.value;
-    consecutiveIdleChecks = 0;
+    verifyTargetTag.value = targetTag.trim();
+    verifyBaseline = baseline ?? {
+      state: status.value?.install_state || "idle",
+      tag: (status.value?.install_tag || "").trim(),
+      message: status.value?.install_message || ""
+    };
+    verifyUnconfirmed.value = false;
+    consecutiveUnconfirmedChecks = 0;
     verifyingRequest.value = true;
   }
 
-  function stopInstallVerification(): void {
+  function stopInstallVerification(clearUnconfirmed = false): void {
     verifyingRequest.value = false;
-    consecutiveIdleChecks = 0;
+    consecutiveUnconfirmedChecks = 0;
+    if (clearUnconfirmed) {
+      verifyUnconfirmed.value = false;
+      verifyTargetTag.value = "";
+      verifyBaseline = null;
+    }
   }
 
   watch(query.dataUpdatedAt, (updatedAt) => {
     if (!verifyingRequest.value) return;
     // 忽略进入断连复核态之前或同时刻返回的旧缓存刷新，避免提前熄灭复核态。
     if (updatedAt <= verifyBaselineUpdatedAt.value) return;
-    const state = status.value?.install_state;
-    if (installing(state) || state === "succeeded" || state === "failed") {
+    if (isTargetInstallAccepted(status.value, verifyTargetTag.value, verifyBaseline)) {
+      verifyUnconfirmed.value = false;
       stopInstallVerification();
       return;
     }
-    // 仅在连续 2 次新查询均返回空闲态（跨越轮询间隔）后，才确认服务端未受理并结束复核。
-    consecutiveIdleChecks += 1;
-    if (consecutiveIdleChecks >= 2) {
+    // 仅在连续 2 次新查询均未确认目标版本入队或完成（跨越轮询间隔）后，才判定服务端未受理并显式报错。
+    consecutiveUnconfirmedChecks += 1;
+    if (consecutiveUnconfirmedChecks >= 2) {
+      verifyUnconfirmed.value = true;
       stopInstallVerification();
     }
   });
@@ -100,7 +162,7 @@ function createPanelUpdates() {
   }
   return {
     query, status, checking, checkError, stale, available, checkNow, activeInstall, waiting,
-    verifyingRequest, startInstallVerification, stopInstallVerification
+    verifyingRequest, verifyTargetTag, verifyUnconfirmed, startInstallVerification, stopInstallVerification
   };
 }
 

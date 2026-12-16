@@ -547,7 +547,7 @@ class FakePOSIX:
     def open(self, path, flags, mode=0o777, dir_fd=None):
         p = self._resolve_dir_fd(path, dir_fd)
         self.open_flags.append((p, flags, dir_fd))
-        if self.toctou_swap and p == self.toctou_swap[0] and (flags & O_RDWR):
+        if self.toctou_swap and p == self.toctou_swap[0] and not (flags & O_CREAT) and not (flags & O_DIRECTORY):
             # 模拟写完暂存文件后，目标文件在 TOCTOU 窗口被替换为指向外部的符号链接！
             self.files.pop(p, None)
             self.symlinks[p] = self.toctou_swap[1]
@@ -749,7 +749,9 @@ results = {}
 fs1 = FakePOSIX()
 out, ec, et = run_script(fs1, cases['list'])
 assert ec is None and et is None, (ec, et)
-items = {it['name']: it for it in json.loads(out)}
+parsed_list = json.loads(out)
+raw_items = parsed_list['items'] if isinstance(parsed_list, dict) else parsed_list
+items = {it['name']: it for it in raw_items}
 assert items['real_dir']['is_dir'] is True and items['real_dir']['is_symlink'] is False
 assert items['escape_dir']['is_dir'] is False and items['escape_dir']['is_symlink'] is True
 assert items['inner_dir_link']['is_dir'] is False and items['inner_dir_link']['is_symlink'] is True

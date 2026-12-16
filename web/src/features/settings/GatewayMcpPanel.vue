@@ -4,7 +4,7 @@ import { computed, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
 import { ArrowRight, Bot, KeyRound, Lock, RefreshCw, ShieldAlert, ShieldCheck, Sparkles, Terminal } from "lucide-vue-next";
-import { apiFetch } from "@/shared/api/client";
+import { apiFetch, resolveApiUrl } from "@/shared/api/client";
 import { useUiStore } from "@/shared/stores/uiStore";
 import type { components } from "@/shared/api/schema.generated";
 import CopyButton from "@/shared/components/CopyButton.vue";
@@ -89,8 +89,12 @@ const mcpSnippetQuery = useQuery({
 });
 
 const browserOriginEndpoint = computed(() => {
-  if (typeof window === "undefined" || !window.location?.origin) return "";
-  return `${window.location.origin.replace(/\/+$/, "")}/mcp`;
+  if (typeof window === "undefined" || !window.location?.href) return "";
+  try {
+    return new URL(resolveApiUrl("/mcp"), window.location.href).href;
+  } catch {
+    return window.location.origin ? `${window.location.origin.replace(/\/+$/, "")}/mcp` : "";
+  }
 });
 
 const serverReportedEndpoint = computed(() => {

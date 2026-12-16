@@ -115,6 +115,7 @@ foreach ($key in $phases.Keys) {
     $rows[$key] = @{State=$state; Circle=$circle; Mark=$mark; Segment=$segment}
 }
 
+$script:windowTimer = $null
 $session = @{ Mode='idle'; Stage=''; Url=''; Worker=$null; Lock=$null; NextLine=$null; Clock=[Diagnostics.Stopwatch]::new()
     History=[Collections.Generic.Queue[string]]::new(); LastMessage=''; ExpandedBy=0
     Opened=$false; NativeRequested=$false; Wake=$null; OpenFailed=$false; StatusMessage=''; ReceivedProgress=$false }
@@ -252,12 +253,19 @@ function Get-WindowSignal([string]$directory) {
         return 'Local\ColabNexus-' + [BitConverter]::ToString($hash.ComputeHash($bytes)).Replace('-', '')
     } finally { $hash.Dispose() }
 }
+# 与 Go 启动器（os.UserCacheDir / resolveLocalAppDataDir）统一默认目录口径：优先 %LOCALAPPDATA%，缺失时回退系统目录。
+function Get-LocalAppDataDirectory {
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        try { return [IO.Path]::GetFullPath($env:LOCALAPPDATA.Trim()) } catch { return $env:LOCALAPPDATA.Trim() }
+    }
+    return [Environment]::GetFolderPath('LocalApplicationData')
+}
 # 原生模式按实际数据目录哈希派生唤醒事件，避免不同 COLAB_NEXUS_DATA_DIR 实例互相冲突或误唤醒。
 function Get-NativeSignalDirectory([string]$explicitDataDir) {
     $candidate = $explicitDataDir
     if ([string]::IsNullOrWhiteSpace($candidate)) { $candidate = $env:COLAB_NEXUS_DATA_DIR }
     if ([string]::IsNullOrWhiteSpace($candidate)) {
-        $appData = [Environment]::GetFolderPath('LocalApplicationData')
+        $appData = Get-LocalAppDataDirectory
         $candidate = Join-Path (Join-Path $appData 'ColabNexus') 'data'
     }
     try { $candidate = [IO.Path]::GetFullPath($candidate) } catch {}
@@ -281,6 +289,98 @@ function Request-ExistingWindow([string]$name) {
 function Start-WindowWorkerProcess([Diagnostics.ProcessStartInfo]$info) {
     # .NET Framework 4.x 在 UTF-8 代码页（CP65001）下重定向标准输入会自动向管道先发 3 字节 BOM，
     # 导致保活工作进程误读首字节。启动子进程前显式切为无 BOM 的 UTF8Encoding($false) 并于返回后恢复。
+    if (-not ('NexusWorkerJob' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public sealed class NexusWorkerJob : IDisposable {
+    private IntPtr _handle;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        public long PerProcessUserTimeLimit;
+        public long PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IO_COUNTERS {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr hJob, int infoType, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateJobObject(IntPtr hJob, uint uExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    private const int JobObjectExtendedLimitInformation = 9;
+    private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+    public NexusWorkerJob() {
+        _handle = CreateJobObject(IntPtr.Zero, null);
+        if (_handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        uint size = (uint)Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+        if (!SetInformationJobObject(_handle, JobObjectExtendedLimitInformation, ref info, size)) {
+            int err = Marshal.GetLastWin32Error();
+            CloseHandle(_handle);
+            _handle = IntPtr.Zero;
+            throw new Win32Exception(err);
+        }
+    }
+
+    public bool Assign(IntPtr processHandle) {
+        if (_handle == IntPtr.Zero || processHandle == IntPtr.Zero) return false;
+        return AssignProcessToJobObject(_handle, processHandle);
+    }
+
+    public void Terminate(uint exitCode) {
+        if (_handle != IntPtr.Zero) TerminateJobObject(_handle, exitCode);
+    }
+
+    public void Dispose() {
+        if (_handle != IntPtr.Zero) {
+            CloseHandle(_handle);
+            _handle = IntPtr.Zero;
+        }
+    }
+}
+'@
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $previousEncoding = $null
     $changed = $false
@@ -295,7 +395,17 @@ function Start-WindowWorkerProcess([Diagnostics.ProcessStartInfo]$info) {
         } catch {}
     }
     try {
-        return [Diagnostics.Process]::Start($info)
+        $proc = [Diagnostics.Process]::Start($info)
+        # 绑定 Win32 作业对象（JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE），取消关窗或窗口异常终止时自动回收整棵子进程树。
+        try {
+            $job = New-Object NexusWorkerJob
+            if ($job.Assign($proc.Handle)) {
+                $proc | Add-Member -NotePropertyName NexusJob -NotePropertyValue $job -Force
+            } else {
+                $job.Dispose()
+            }
+        } catch {}
+        return $proc
     } finally {
         if ($changed -and $null -ne $previousEncoding) {
             try { [Console]::InputEncoding = $previousEncoding } catch {}
@@ -310,7 +420,7 @@ function Start-Installation {
     Set-InstallState working '正在检查 WSL 环境' '正在识别本机已有的 Linux 发行版。'
     $worker = $null
     try {
-        $appData = [Environment]::GetFolderPath('LocalApplicationData')
+        $appData = Get-LocalAppDataDirectory
         $lockDirectory = [IO.Directory]::CreateDirectory((Join-Path $appData 'ColabNexus'))
         if (Request-ExistingWindow (Get-NativeWindowSignal $DataDir)) {
             $session.Mode = 'forwarded'
@@ -367,6 +477,9 @@ function Update-Window {
     }
     if ($session.NextLine -or -not $session.Worker.HasExited) { return }
     $code = $session.Worker.ExitCode
+    if ($session.Worker.PSObject.Properties['NexusJob'] -and $null -ne $session.Worker.NexusJob) {
+        try { $session.Worker.NexusJob.Dispose() } catch {}
+    }
     $session.Worker.Dispose(); $session.Worker = $null
     Release-InstallLock
     if ($code -eq 3010) { Set-InstallState restart '需要重启 Windows' '请先保存工作，重启电脑后再次打开云卡安装器。' }
@@ -417,7 +530,18 @@ $controls.DetailsToggle.Add_Click({
 $window.Add_Closing({
     param($sender,$eventArgs)
     if ($session.Mode -eq 'working' -and $session.Worker) {
-        if (-not (Confirm-CancelWorkingClose)) {
+        # 弹确认框期间先暂停 DispatcherTimer，避免后台就绪事件重入改变状态后被过期确认强关。
+        $wasTimerRunning = $null -ne $script:windowTimer -and $script:windowTimer.IsEnabled
+        if ($wasTimerRunning) { $script:windowTimer.Stop() }
+        $confirmed = $false
+        try {
+            $confirmed = Confirm-CancelWorkingClose
+        } finally {
+            if ($wasTimerRunning -and (-not $confirmed -or $session.Mode -ne 'working')) {
+                $script:windowTimer.Start()
+            }
+        }
+        if (-not $confirmed -or $session.Mode -ne 'working') {
             $eventArgs.Cancel = $true
             return
         }
@@ -451,15 +575,37 @@ $window.Add_Loaded({
     }
 })
 function Stop-WindowWorker($worker) {
+    $job = $null
+    if ($worker.PSObject.Properties['NexusJob']) { $job = $worker.NexusJob }
     try {
         try { $worker.StandardInput.BaseStream.Flush() } catch {}
         try { $worker.StandardInput.BaseStream.Close() } catch {}
         try { $worker.StandardInput.Close() } catch {}
-        if (-not $worker.WaitForExit(7000)) {
-            try { $worker.Kill() } catch { if (-not $worker.HasExited) { throw } }
+        if (-not $worker.WaitForExit(5000)) {
+            if ($null -ne $job) {
+                try { $job.Terminate(1) } catch {}
+            } else {
+                # 未绑定作业对象时回退至系统 taskkill /T /F 回收整棵子进程树，防止 wsl.exe 等孙进程孤儿化。
+                try {
+                    $taskkill = Join-Path ([Environment]::SystemDirectory) 'taskkill.exe'
+                    if (Test-Path -LiteralPath $taskkill) {
+                        $tkInfo = [Diagnostics.ProcessStartInfo]::new($taskkill, "/PID $($worker.Id) /T /F")
+                        $tkInfo.UseShellExecute = $false
+                        $tkInfo.CreateNoWindow = $true
+                        $tkProc = [Diagnostics.Process]::Start($tkInfo)
+                        try { [void]$tkProc.WaitForExit(3000) } finally { $tkProc.Dispose() }
+                    }
+                } catch {}
+            }
+            if (-not $worker.HasExited) {
+                try { $worker.Kill() } catch { if (-not $worker.HasExited) { throw } }
+            }
             if (-not $worker.WaitForExit(3000)) { throw '安装进程未能退出，请稍后再试。' }
         }
-    } finally { $worker.Dispose() }
+    } finally {
+        if ($null -ne $job) { try { $job.Dispose() } catch {} }
+        $worker.Dispose()
+    }
 }
 function Close-Launcher {
     if ($session.Worker) {
@@ -474,6 +620,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 $timer = [Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [TimeSpan]::FromMilliseconds(180)
 $timer.Add_Tick({ Update-Window })
+$script:windowTimer = $timer
 $timer.Start()
 try { [void]$window.ShowDialog() } finally {
     $timer.Stop()

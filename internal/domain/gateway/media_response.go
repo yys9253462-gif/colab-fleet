@@ -37,6 +37,7 @@ func simulationMediaItem(modality, model string) map[string]any {
 // Binary audio can legitimately be raw PCM, and silent recordings can produce an empty text transcription.
 func validateModelResponse(path, mediaType, format string, body []byte) error {
 	mediaType = strings.ToLower(strings.TrimSpace(strings.SplitN(mediaType, ";", 2)[0]))
+	format = strings.ToLower(strings.TrimSpace(format))
 	raw := bytes.TrimSpace(body)
 	// G-06：上游返回与请求契约不符的 200 脏响应/错页时必须置 ShouldTripCircuit=true，触发多节点故障切换与节点熔断。
 	bad := &UpstreamStatusError{
@@ -86,7 +87,7 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 		}
 		return bad
 	}
-	wantsWAV := path == "/v1/audio/speech" && strings.EqualFold(format, "wav")
+	wantsWAV := path == "/v1/audio/speech" && format == "wav"
 	switch path {
 	case "/v1/images/generations", "/v1/videos/generations":
 		kind := "image"
@@ -157,7 +158,7 @@ func validateModelResponse(path, mediaType, format string, body []byte) error {
 			bad.Message = "上游返回的 WAV 缺少可播放采样或文件结构不完整"
 			return bad
 		}
-		if isWAV && format != "" && !strings.EqualFold(format, "wav") {
+		if isWAV && format != "" && format != "wav" {
 			return bad
 		}
 		if !strings.HasPrefix(mediaType, "audio/") && mediaType != "application/octet-stream" && format != "pcm" &&

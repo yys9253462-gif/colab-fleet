@@ -574,7 +574,34 @@ func TokenForEndpoint(endpoint, token string) string {
 	return token
 }
 
-// CustomLauncherPrelude 复用内置引擎的运行目录与模型仓库初始化逻辑。
+func renderCustomLauncherPreludeSanitized(safeEndpoint, safeToken string) string {
+	return strings.NewReplacer("{{HF_ENDPOINT}}", normalizeHFEndpoint(safeEndpoint), "{{HF_TOKEN}}", TokenForEndpoint(safeEndpoint, safeToken)).Replace(mustReadAsset("hf_env.sh")) + "\n" + mustReadAsset("run_dir.sh") + "\n"
+}
+
+// RenderCustomLauncherPrelude 校验镜像地址与令牌安全边界后渲染自定义启动前导脚本，非法输入显式返回错误。
+func RenderCustomLauncherPrelude(endpoint, token string) (string, error) {
+	safeEndpoint, err := SanitizeHTTPSURL(endpoint)
+	if err != nil {
+		return "", err
+	}
+	safeToken, err := SanitizeShellValue(token, "hf_token")
+	if err != nil {
+		return "", err
+	}
+	return renderCustomLauncherPreludeSanitized(safeEndpoint, safeToken), nil
+}
+
+// CustomLauncherPrelude 复用内置引擎的运行目录与模型仓库初始化逻辑，并内置地址与令牌输入消毒。
+// 任意非法地址或含壳层注入元字符的令牌均被安全清空（非法地址同步清空令牌防泄露），绝不拼入脚本文本。
 func CustomLauncherPrelude(endpoint, token string) string {
-	return strings.NewReplacer("{{HF_ENDPOINT}}", normalizeHFEndpoint(endpoint), "{{HF_TOKEN}}", TokenForEndpoint(endpoint, token)).Replace(mustReadAsset("hf_env.sh")) + "\n" + mustReadAsset("run_dir.sh") + "\n"
+	safeEndpoint, epErr := SanitizeHTTPSURL(endpoint)
+	safeToken, tokErr := SanitizeShellValue(token, "hf_token")
+	if epErr != nil {
+		safeEndpoint = ""
+		safeToken = ""
+	}
+	if tokErr != nil {
+		safeToken = ""
+	}
+	return renderCustomLauncherPreludeSanitized(safeEndpoint, safeToken)
 }

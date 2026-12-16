@@ -13,6 +13,7 @@ import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vu
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu, maskAccountAlias, maskEmail, maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { ACCOUNT_RUNWAY_TIERS, GPU_TIER_SPECS, type GpuTierSpec } from "@/shared/utils/gpuTiers";
+import { isAccountCooling } from "../racer/racerAccounts";
 
 type AccountOut = components["schemas"]["AccountOut"];
 
@@ -117,8 +118,8 @@ const statusCounts = computed(() => {
   const list = props.accounts;
   return {
     all: list.length,
-    active: list.filter((a) => a.status === "active").length,
-    cooldown: list.filter((a) => a.status === "cooldown").length,
+    active: list.filter((a) => a.status === "active" && !isAccountCooling(a)).length,
+    cooldown: list.filter((a) => isAccountCooling(a)).length,
     issue: list.filter(isIssueAccount).length,
     expiring: list.filter((a) => (a.expiring_soon_cu || 0) > 0).length,
     unreported: list.filter((a) => a.cu_balance_reported === false).length
@@ -132,8 +133,8 @@ const hasActiveFilter = computed(
 const filteredAccounts = computed(() => {
   const kw = debouncedKeyword.value;
   const list = props.accounts.filter((acc) => {
-    if (statusFilter.value === "active" && acc.status !== "active") return false;
-    if (statusFilter.value === "cooldown" && acc.status !== "cooldown") return false;
+    if (statusFilter.value === "active" && (acc.status !== "active" || isAccountCooling(acc))) return false;
+    if (statusFilter.value === "cooldown" && !isAccountCooling(acc)) return false;
     if (statusFilter.value === "issue" && !isIssueAccount(acc)) return false;
     if (statusFilter.value === "expiring" && (acc.expiring_soon_cu || 0) <= 0) return false;
     if (statusFilter.value === "unreported" && acc.cu_balance_reported !== false) return false;
@@ -193,9 +194,10 @@ const accountIndex = computed(() => new Map(props.accounts.map((a, i) => [a.id, 
 
 const cards = computed(() => filteredAccounts.value.map(acc => ({
   acc,
+  cooling: isAccountCooling(acc),
   index: accountIndex.value.get(acc.id) ?? 0,
   tiers: resolveRunwayTiersForAccount(acc),
-  status: accountStatusMeta(acc.status),
+  status: accountStatusMeta(acc),
   balance: Number.isFinite(acc.cu_balance)
     ? acc.cu_balance.toLocaleString("zh-CN", { minimumFractionDigits: 1, maximumFractionDigits: 1 })
     : "--",
@@ -207,11 +209,24 @@ const maxBalanceRef = computed(() => {
   return Math.max(500, peak);
 });
 
-function accountStatusMeta(status: string): { label: string; tone: StatusTone } {
-  if (status === "active") return { label: "健康可用", tone: "success" };
-  if (status === "cooldown") return { label: "限流冷却", tone: "warning" };
-  if (status === "paused") return { label: "暂停调度", tone: "neutral" };
+function accountStatusMeta(acc: AccountOut): { label: string; tone: StatusTone } {
+  if (acc.status === "paused") return { label: "暂停调度", tone: "neutral" };
+  if (acc.status === "frozen" || acc.status === "expired") return { label: "冻结/异常", tone: "danger" };
+  if (isAccountCooling(acc)) return { label: "限流冷却", tone: "warning" };
+  if (acc.status === "active") return { label: "健康可用", tone: "success" };
   return { label: "冻结/异常", tone: "danger" };
+}
+
+function canQuickRaceAccount(acc: AccountOut): boolean {
+  return acc.status === "active" && !isAccountCooling(acc) && acc.active_gpu_count === 0 && acc.role !== "storage";
+}
+
+function quickRaceDisabledTitle(acc: AccountOut, fallback: string): string {
+  if (acc.role === "storage") return "纯存储号仅用于挂载云盘，如需抢卡请改为算力号或存算一体号";
+  if (acc.active_gpu_count > 0) return "此账号已有显卡";
+  if (isAccountCooling(acc)) return "此账号正处于限流冷却期，请先解除冷却";
+  if (acc.status !== "active") return "此账号当前处于暂停、冻结或过期状态，暂无法发起抢卡";
+  return fallback;
 }
 
 function balancePercent(cu: number): number {
@@ -351,7 +366,7 @@ function formatRunwayHours(cu: number, rate: number): string {
 
       <div v-else class="resource-grid">
         <article
-          v-for="({ acc, tiers, index, status, authorization, balance }, order) in cards"
+          v-for="({ acc, cooling, tiers, index, status, authorization, balance }, order) in cards"
           :key="acc.id"
           class="nexus-card-hover account-card"
           :data-planet="index % 6"
@@ -405,7 +420,7 @@ function formatRunwayHours(cu: number, rate: number): string {
               >
                 <Cpu class="size-3.5" />{{ acc.active_gpu_count }} 张显卡<ArrowUpRight class="size-3.5" />
               </button>
-              <span v-else-if="acc.status === 'active'" class="gpu-idle">
+              <span v-else-if="acc.status === 'active' && !cooling" class="gpu-idle">
                 <Cpu class="size-3.5" />空闲
               </span>
             </div>
@@ -445,9 +460,9 @@ function formatRunwayHours(cu: number, rate: number): string {
               >
                 <button
                   v-for="tier in tiers" :key="tier.tier" type="button"
-                  :disabled="acc.active_gpu_count > 0 || acc.role === 'storage'"
+                  :disabled="!canQuickRaceAccount(acc)"
                   :class="{ suggested: tier.recommended }"
-                  :title="acc.role === 'storage' ? '纯存储号仅用于挂载云盘，如需抢卡请改为算力号或存算一体号' : acc.active_gpu_count > 0 ? '此账号已有显卡' : `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`"
+                  :title="quickRaceDisabledTitle(acc, `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`)"
                   @click="emit('race-account', { account: acc, gpuTier: tier.tier })"
                 >
                   <span>{{ tier.label }}</span>
@@ -461,7 +476,7 @@ function formatRunwayHours(cu: number, rate: number): string {
 
           <footer class="action-group">
             <button
-              v-if="acc.status === 'active'" type="button"
+              v-if="acc.status === 'active' && !cooling" type="button"
               class="lead-action"
               :disabled="acc.active_gpu_count > 0 || acc.role === 'storage'"
               :title="acc.role === 'storage' ? '纯存储号仅用于挂载云盘，如需抢卡请先在编辑中改为算力号或存算一体号' : acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
@@ -471,7 +486,7 @@ function formatRunwayHours(cu: number, rate: number): string {
               {{ acc.role === "storage" ? "纯存储号" : acc.active_gpu_count > 0 ? "已有显卡" : "去抢卡" }}
             </button>
             <button
-              v-if="acc.status === 'cooldown'" type="button"
+              v-if="cooling" type="button"
               :disabled="clearingCooldownId === acc.id"
               class="lead-action cooldown"
               @click="emit('clear-cooldown', acc)"

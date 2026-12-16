@@ -104,7 +104,7 @@ func TestR5BackupExportImportDedupeSnippetsWarningsAndGatewayCacheHook(t *testin
 				ID:          "snip-2",
 				Title:       "CUDA 检查",
 				Command:     "python3 -c 'import torch; print(torch.cuda.is_available())'",
-				Category:    "diagnose",
+				Category:    "general",
 				Description: "检查 PyTorch CUDA",
 			},
 		},

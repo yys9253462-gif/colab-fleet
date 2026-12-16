@@ -6,6 +6,7 @@ import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect
 
@@ -84,7 +85,14 @@ class LayoutAndGatewayTest(unittest.TestCase):
                     search.press("Escape")
                     expect(search).to_have_value("")
                     expect(search).not_to_be_focused()
-                    self.assertTrue({"/api/recipes", "/api/recipes/deployments", "/api/pool/nodes"} <= reads)
+                    read_paths = {path.split("?", 1)[0] for path in reads}
+                    self.assertTrue({"/api/recipes", "/api/recipes/deployments", "/api/pool/nodes"} <= read_paths)
+                    # 部署列表查询须按活跃状态筛选，避免导航与配方页拉取全量历史记录。
+                    deployment_reads = [path for path in reads if path.split("?", 1)[0] == "/api/recipes/deployments"]
+                    self.assertTrue(deployment_reads)
+                    self.assertTrue(
+                        all(parse_qs(urlsplit(path).query).get("status") == ["active"] for path in deployment_reads)
+                    )
 
     def test_policy_draft_survives_tab_change(self):
         with simulation(BINARY) as (origin, password, browser, *_):

@@ -125,7 +125,7 @@ const runtimeByNode = computed(() => Object.fromEntries(props.nodes.map(node => 
 function balanceRunsOutBeforeExpiry(node: PoolNodeOut): boolean {
   const expiresAt = cloudNodeExpiryAt(node, nowMs.value);
   const hours = nodePoints(node)?.runwayHours;
-  return expiresAt != null && hours != null && hours > 0 && hours * 3_600_000 < expiresAt - nowMs.value;
+  return expiresAt != null && expiresAt > nowMs.value && hours != null && hours >= 0 && hours * 3_600_000 < expiresAt - nowMs.value;
 }
 const sourceFilter = ref<"all" | "colab" | "ssh">("all");
 const stateFilter = ref<PoolStateFilter>(props.initialStateFilter);

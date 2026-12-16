@@ -132,6 +132,8 @@ func (c *continuousRun) clearInventory(id string) bool {
 
 // 保留正在复核创建回执的账号隔离状态。只有纯预检失败才能在下轮重新取基线。
 func (c *continuousRun) waitingInventory(eligible []candidateAccount) (string, time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	now := c.svc.nowUTC()
 	allUnlocated := len(eligible) > 0
 	var earliest time.Duration

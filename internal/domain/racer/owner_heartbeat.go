@@ -29,10 +29,13 @@ func (s *Service) watchOwner(ctx context.Context, id string, cancel context.Canc
 		case <-ctx.Done():
 			return
 		case <-checkpoint.C:
-			// 另一副本可能在本实例处于最长五分钟退避时发出停止。先核对再刷日志。
+			// 另一副本可能在本实例处于最长五分钟退避时发出停止。先核对再刷日志；只读库查询套 4 秒独立超时，避免挂起阻塞续租与停派保护。
 			var status, owner string
 			var requested int64
-			if err := s.store.Reader().QueryRowContext(ctx, "SELECT status,owner_id,suspend_requested FROM racer_tasks WHERE id=?", id).Scan(&status, &owner, &requested); err == nil &&
+			readCtx, stopRead := context.WithTimeout(ctx, 4*time.Second)
+			err := s.store.Reader().QueryRowContext(readCtx, "SELECT status,owner_id,suspend_requested FROM racer_tasks WHERE id=?", id).Scan(&status, &owner, &requested)
+			stopRead()
+			if err == nil &&
 				(status == "cancelled" || requested > 0 || (owner != "" && owner != s.eventSource)) {
 				cancel()
 			}
@@ -199,7 +202,7 @@ func (s *Service) recoverStaleOwners(ctx context.Context, now time.Time) error {
 		var affected int64
 		recErr := db.RunWithRetry(ctx, 5, func() error {
 			result, execErr := s.store.SQL.ExecContext(ctx,
-				`UPDATE racer_tasks SET status='cancelled', finished_at=? WHERE id=? AND owner_heartbeat_at=? AND owner_id=? AND NOT (`+pendingWinnerSQL+`) AND `+UnsettledTaskSQL,
+				`UPDATE racer_tasks SET status=CASE WHEN status='succeeded' THEN 'succeeded' ELSE 'cancelled' END, finished_at=? WHERE id=? AND owner_heartbeat_at=? AND owner_id=? AND NOT (`+PendingWinnerSQL+`) AND `+UnsettledTaskSQL,
 				finishedAt, c.id, c.stamp, c.owner)
 			if execErr != nil {
 				return execErr

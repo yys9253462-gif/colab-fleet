@@ -26,9 +26,13 @@ const (
 	racerDuplicateStartWindow = 3 * time.Second
 	// ActiveTaskStatusesSQL 表示可继续派发或接收停止指令的状态，包含旧版 queued。
 	ActiveTaskStatusesSQL = "('pending', 'running', 'queued')"
-	// UnsettledTaskSQL 取消只停止派发，带执行者心跳的任务须等在途申请、退卡和终态落盘后才释放名额。
+	// UnsettledTaskSQL 取消只停止派发，带执行者心跳的任务、挂起后被手停的待登记胜卡任务，
+	// 以及胜卡已入池但尚在进行首胜后延迟补查的活跃收尾任务，均须等待终态落盘后才释放名额与清理保护。
 	// 兼容旧版没有心跳和结束时间的历史记录，不能把它们当成收尾任务。
-	UnsettledTaskSQL = "(status IN " + ActiveTaskStatusesSQL + " OR (status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>''))"
+	UnsettledTaskSQL = "(status IN " + ActiveTaskStatusesSQL +
+		" OR (status='cancelled' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>'')" +
+		" OR (status='cancelled' AND " + PendingWinnerSQL + ")" +
+		" OR (status='succeeded' AND finished_at IS NULL AND COALESCE(owner_heartbeat_at,'')<>''))"
 	// defaultSSEHeartbeatInterval SSE 实时事件流心跳与周期会话复核默认间隔。
 	defaultSSEHeartbeatInterval = 15 * time.Second
 	// shutdownCLIReleaseGrace 停机时若仍有实机 CLI 运行时释放正在收尾，追加的额外保护宽限窗口。
@@ -67,6 +71,11 @@ type historyClearBroadcast struct {
 	ClearedAt   string `json:"cleared_at"`
 }
 
+type winnerSettledBroadcast struct {
+	EventSource string `json:"event_source"`
+	TaskID      string `json:"task_id"`
+}
+
 // Service 管理抢卡任务生命周期、策略预设与事件流广播。
 type Service struct {
 	store            *db.Store
@@ -90,11 +99,14 @@ type Service struct {
 	eventSeqBase         int64
 	eventSeq             int64
 	activeCancels        map[string]context.CancelFunc
+	winnerCancels        map[string]context.CancelFunc
 	activeLogs           map[string]*activeTaskLog
 	activeReleases       map[uint64]*pendingReleaseRecord
 	releaseNextID        uint64
 	recentEventsByMode   map[string][]RacerLogEntry
 	lastClearedSeqByMode map[string]int64
+	evictedSeqByMode     map[string]int64
+	lastSeqByMode        map[string]int64
 	recentStarts         map[string]time.Time
 	recentAccountStarts  map[string]time.Time
 
@@ -185,6 +197,20 @@ func (s *Service) SetShutdownWait(baseWait, releaseGrace time.Duration) {
 	if releaseGrace >= 0 {
 		s.shutdownReleaseGrace = releaseGrace
 	}
+	s.mu.Unlock()
+}
+
+// IsClustered 返回当前抢卡服务是否启用多副本集群保护（Redis 总线或外部 PostgreSQL 数据库）。
+func (s *Service) IsClustered() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.clustered
+}
+
+// SetClustered 显式同步集群保护标记，确保与上层应用装配的集群判据保持一致。
+func (s *Service) SetClustered(clustered bool) {
+	s.mu.Lock()
+	s.clustered = clustered
 	s.mu.Unlock()
 }
 
@@ -415,6 +441,52 @@ func (s *Service) SetOnTasksStopped(fn func(taskIDs []string)) {
 	s.mu.Unlock()
 }
 
+func (s *Service) registerWinnerCancel(taskID string, cancel context.CancelFunc) {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" || cancel == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.winnerCancels == nil {
+		s.winnerCancels = make(map[string]context.CancelFunc)
+	}
+	s.winnerCancels[cleanID] = cancel
+	s.mu.Unlock()
+}
+
+func (s *Service) cancelLocalWinner(taskID string) {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" {
+		return
+	}
+	s.mu.Lock()
+	cancel := s.winnerCancels[cleanID]
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Service) publishWinnerSettled(ctx context.Context, taskID string) {
+	cleanID := strings.TrimSpace(taskID)
+	if cleanID == "" || s.bus == nil {
+		return
+	}
+	s.mu.RLock()
+	origin := s.eventSource
+	s.mu.RUnlock()
+	payload, err := json.Marshal(winnerSettledBroadcast{
+		EventSource: origin,
+		TaskID:      cleanID,
+	})
+	if err != nil {
+		return
+	}
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	_ = s.bus.Publish(pubCtx, TopicRacerWinnerSettled, payload)
+	cancel()
+}
+
 // CancelLocalTask 仅取消当前进程内正在执行的指定抢卡任务（taskID 为空时取消全部本地活跃任务），返回触发取消的个数。
 func (s *Service) CancelLocalTask(taskID string) int {
 	cleanID := strings.TrimSpace(taskID)
@@ -465,7 +537,8 @@ func NewService(
 	// JavaScript 安全整数范围内，另用完整来源标识隔离同时运行的控制面。
 	source := uuid.New()
 	initSeq := int64(binary.BigEndian.Uint64(source[:8]) >> 12)
-	_, clustered := eventBus.(*bus.RedisBus)
+	_, isRedis := eventBus.(*bus.RedisBus)
+	clustered := isRedis || (store != nil && store.Dialect == db.DialectPostgres)
 	svc := &Service{
 		clustered:            clustered,
 		eventSource:          source.String(),
@@ -478,10 +551,13 @@ func NewService(
 		allocator:            allocator,
 		regionProvider:       regionProvider,
 		activeCancels:        make(map[string]context.CancelFunc),
+		winnerCancels:        make(map[string]context.CancelFunc),
 		activeLogs:           make(map[string]*activeTaskLog),
 		activeReleases:       make(map[uint64]*pendingReleaseRecord),
 		recentEventsByMode:   make(map[string][]RacerLogEntry),
 		lastClearedSeqByMode: make(map[string]int64),
+		evictedSeqByMode:     make(map[string]int64),
+		lastSeqByMode:        make(map[string]int64),
 		recentStarts:         make(map[string]time.Time),
 		recentAccountStarts:  make(map[string]time.Time),
 		sseStreams:           make(map[uint64]*activeSSEStream),
@@ -518,6 +594,28 @@ func NewService(
 				}
 			}
 		}()
+		settledCh, unsubSettled := eventBus.Subscribe(shutdownCtx, TopicRacerWinnerSettled)
+		go func() {
+			defer unsubSettled()
+			for {
+				select {
+				case <-shutdownCtx.Done():
+					return
+				case ev, ok := <-settledCh:
+					if !ok {
+						return
+					}
+					var msg winnerSettledBroadcast
+					if json.Unmarshal(ev.Payload, &msg) != nil {
+						continue
+					}
+					if msg.EventSource != "" && msg.EventSource == svc.eventSource {
+						continue
+					}
+					svc.cancelLocalWinner(msg.TaskID)
+				}
+			}
+		}()
 	}
 	return svc
 }
@@ -539,11 +637,11 @@ func (s *Service) StopTask(ctx context.Context, taskID, actor string) (StopRacer
 			qErr error
 		)
 		if cleanID == "" {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+pendingWinnerSQL+`) THEN ? ELSE NULL END
-				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), activeMode)
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+PendingWinnerSQL+`) THEN ? ELSE NULL END
+				WHERE mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), activeMode)
 		} else {
-			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+pendingWinnerSQL+`) THEN ? ELSE NULL END
-				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+pendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), cleanID, activeMode)
+			rows, qErr = s.store.SQL.QueryContext(ctx, `UPDATE racer_tasks SET status='cancelled',finished_at=CASE WHEN COALESCE(owner_heartbeat_at,'')='' AND NOT (`+PendingWinnerSQL+`) THEN ? ELSE NULL END
+				WHERE id = ? AND mode = ? AND status IN `+ActiveTaskStatusesSQL+` RETURNING id, CASE WHEN `+PendingWinnerSQL+` THEN 1 ELSE 0 END`, core.UTCNowISO(), cleanID, activeMode)
 		}
 		if qErr != nil {
 			return qErr
@@ -764,7 +862,7 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 	for _, snap := range snapshots {
 		// 已确认的胜卡由执行者继续登记或重启后按端点恢复，不得抢先盖上结束时间。
 		var pending bool
-		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+pendingWinnerSQL+")", snap.id).Scan(&pending); err != nil || pending {
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM racer_tasks WHERE id=? AND "+PendingWinnerSQL+")", snap.id).Scan(&pending); err != nil || pending {
 			continue
 		}
 		logs := snap.logs
@@ -811,7 +909,12 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 		if resumable && s.suspendIfNeeded(snap.id, logs) {
 			continue
 		}
-		if err := s.persistTaskState(ctx, snap.id, "cancelled", logs, nil, 0, 0, 0, 0, nowISO); err != nil {
+		targetStatus := "cancelled"
+		var curStatus string
+		if err := s.store.Reader().QueryRowContext(ctx, "SELECT status FROM racer_tasks WHERE id=?", snap.id).Scan(&curStatus); err == nil && curStatus == "succeeded" {
+			targetStatus = "succeeded"
+		}
+		if err := s.persistTaskState(ctx, snap.id, targetStatus, logs, nil, 0, 0, 0, 0, nowISO); err != nil {
 			log.Printf("[星穹二代] 停机超时落盘任务 %s 终态失败：%v", snap.id, err)
 		}
 	}
@@ -820,6 +923,7 @@ func (s *Service) finalizeTimedOutTasksOnShutdown(initialActiveIDs []string) {
 func (s *Service) unregisterActiveTask(taskID string) {
 	s.mu.Lock()
 	delete(s.activeCancels, taskID)
+	delete(s.winnerCancels, taskID)
 	delete(s.activeLogs, taskID)
 	s.mu.Unlock()
 }
@@ -878,14 +982,24 @@ func (s *Service) publishTaskEvent(ctx context.Context, ev RacerLogEntry, checkp
 	if s.recentEventsByMode == nil {
 		s.recentEventsByMode = make(map[string][]RacerLogEntry)
 	}
+	if s.evictedSeqByMode == nil {
+		s.evictedSeqByMode = make(map[string]int64)
+	}
+	if s.lastSeqByMode == nil {
+		s.lastSeqByMode = make(map[string]int64)
+	}
 	buf := s.recentEventsByMode[ev.Mode]
 	if len(buf) >= DefaultReplayBufferSize {
+		if buf[0].Seq > s.evictedSeqByMode[ev.Mode] {
+			s.evictedSeqByMode[ev.Mode] = buf[0].Seq
+		}
 		copy(buf, buf[1:])
 		buf[len(buf)-1] = ev
 	} else {
 		buf = append(buf, ev)
 	}
 	s.recentEventsByMode[ev.Mode] = buf
+	s.lastSeqByMode[ev.Mode] = ev.Seq
 	// 在序号锁内入队，跨进程广播不占用抢卡、取消及多余卡释放路径。
 	local, _ := s.bus.(*bus.MemoryBus)
 	if local == nil && s.bus != nil && !s.broadcastClosed && (s.shutdownContext().Err() == nil || terminalBroadcast(ev.Type)) {

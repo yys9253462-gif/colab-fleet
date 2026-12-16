@@ -33,6 +33,12 @@ func (s *Service) publishTrainingSample(ctx context.Context, j Job, out map[stri
 		return nil, errors.New("本次导出没有可用的试听")
 	}
 	dir := s.jobDir(j.ID)
+	if err := s.checkDiskSpace(s.dataDir, uint64(int64(size))); err != nil {
+		return nil, errors.New("本次试听未保存：" + err.Error())
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, errors.New("本次试听未保存：无法创建任务目录")
+	}
 	tmp, err := os.CreateTemp(dir, ".sample-*.part")
 	if err != nil {
 		return nil, errors.New("本次试听未保存：无法创建临时文件")

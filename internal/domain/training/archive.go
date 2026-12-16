@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,9 @@ import (
 )
 
 var errIncompleteWeight = errors.New("训练结果归档不完整")
+
+// removeArchiveBackupFn 删除修复归档替换后的旧备份目录，测试可注入失败模拟验证告警降级。
+var removeArchiveBackupFn = os.RemoveAll
 
 type weightDownload struct {
 	file *os.File
@@ -128,7 +132,11 @@ func publishArchive(stage, target string, registered bool) (os.FileInfo, error) 
 	if err := os.Rename(stage, target); err != nil {
 		return nil, errors.Join(err, os.Rename(backup, target))
 	}
-	return nil, os.RemoveAll(backup)
+	if rmErr := removeArchiveBackupFn(backup); rmErr != nil {
+		// 新权重目录已原子切换生效，删旧备份失败仅记告警并留待启动孤儿清理回收，避免误标任务失败。
+		slog.Warn("归档已原子切换成功，清理旧备份目录失败将留待孤儿清理回收", "backup", backup, "error", rmErr)
+	}
+	return nil, nil
 }
 
 func archiveFileHash(path string) ([32]byte, error) {

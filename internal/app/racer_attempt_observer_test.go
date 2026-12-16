@@ -17,7 +17,7 @@ import (
 )
 
 func TestCLIReportsPerAcceleratorFallbackAndWin(t *testing.T) {
-	profileDir := t.TempDir()
+	profileDir := privateCLITempDir(t)
 	for name, contents := range map[string]string{"fixture-new-mode": "empty-g4", "fixture-sessions": ""} {
 		if err := os.WriteFile(filepath.Join(profileDir, name), []byte(contents), 0600); err != nil {
 			t.Fatal(err)

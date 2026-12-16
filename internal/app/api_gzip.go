@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -27,7 +29,7 @@ func (a *Application) apiGzipMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !requestAcceptsGzip(r.Header.Get("Accept-Encoding")) {
+		if !requestAcceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ",")) {
 			// 未携带压缩协商头时仅对白名单内容类型与 304 对称补齐 Vary: Accept-Encoding，
 			// 避免二进制下载等非压缩白名单响应两端策略不对称，同时防止反代按非压缩副本误复用缓存分桶。
 			vw := &apiVaryResponseWriter{ResponseWriter: w}
@@ -67,17 +69,21 @@ func isAPIGzipEligibleRequest(r *http.Request) bool {
 		strings.HasSuffix(p, "/terminal") {
 		return false
 	}
-	if strings.TrimSpace(r.Header.Get("Upgrade")) != "" {
-		return false
+	for _, v := range r.Header.Values("Upgrade") {
+		if strings.TrimSpace(v) != "" {
+			return false
+		}
 	}
-	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
-		return false
+	for _, v := range r.Header.Values("Accept") {
+		if strings.Contains(strings.ToLower(v), "text/event-stream") {
+			return false
+		}
 	}
 	return true
 }
 
 func shouldTryAPIGzip(r *http.Request) bool {
-	return isAPIGzipEligibleRequest(r) && requestAcceptsGzip(r.Header.Get("Accept-Encoding"))
+	return isAPIGzipEligibleRequest(r) && requestAcceptsGzip(strings.Join(r.Header.Values("Accept-Encoding"), ","))
 }
 
 func addVaryAcceptEncoding(h http.Header) {
@@ -105,7 +111,8 @@ func requestAcceptsGzip(header string) bool {
 			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
 			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
 				v := strings.TrimSpace(kv[1])
-				if v == "0" || v == "0.0" || v == "0.00" || v == "0.000" {
+				q, err := strconv.ParseFloat(v, 64)
+				if err != nil || math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 {
 					rejected = true
 				}
 			}
@@ -238,6 +245,7 @@ func (w *apiGzipResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *apiGzipResponseWriter) commitPlainHeader() {
+	w.wroteHeader = true
 	w.decided = true
 	w.useGzip = false
 	w.ResponseWriter.WriteHeader(w.statusCode)
@@ -247,6 +255,7 @@ func (w *apiGzipResponseWriter) decideAndFlushBuffer() error {
 	if w.decided {
 		return nil
 	}
+	w.wroteHeader = true
 	w.decided = true
 	ct := w.Header().Get("Content-Type")
 	if ct == "" && w.buf.Len() > 0 {

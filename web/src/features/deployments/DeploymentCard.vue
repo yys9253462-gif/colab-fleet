@@ -232,6 +232,15 @@ const diagnosis = computed(() => {
 
 const hostIsSsh = computed(() => isSshNode(props.hostNode));
 const hostSshEndpoint = computed(() => formatSshEndpoint(props.hostNode, ui.privacyMask));
+const hostVerifiedStopped = computed(() =>
+  Boolean(props.hostNode && props.hostNode.source_type === "colab" && props.hostNode.status === "stopped" && props.hostNode.verified_stopped)
+);
+const hostAccountMissing = computed(() =>
+  Boolean(props.hostNode && props.hostNode.source_type === "colab" && props.hostNode.account_missing && !hostVerifiedStopped.value)
+);
+const hostStoppedAccountMissing = computed(() =>
+  Boolean(props.hostNode && hostVerifiedStopped.value && (props.hostNode.account_missing || (!props.hostNode.account_alias && !props.accountPoints)))
+);
 
 const showKeepAliveBar = computed(
   () =>
@@ -506,6 +515,8 @@ onBeforeUnmount(() => {
             :account="accountPoints"
             :label="hostNode.account_alias"
             :linked="Boolean(hostNode.account_id)"
+            :account-missing="hostAccountMissing"
+            :stopped-account-missing="hostStoppedAccountMissing"
             :simulation="hostNode.mode === 'simulation'"
           />
         </section>

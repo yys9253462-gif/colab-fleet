@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -33,6 +34,18 @@ func cliLifetime(ctx context.Context) context.Context {
 	return context.WithoutCancel(ctx)
 }
 
+// cliSharedContext 构造脱离单路取消、但保留任务追踪键与停机信号的共享上下文，供批组共享预检使用。
+func cliSharedContext(ctx context.Context) context.Context {
+	base := cliLifetime(ctx)
+	if tasks := ctx.Value(cliTrackingKey{}); tasks != nil {
+		base = context.WithValue(base, cliTrackingKey{}, tasks)
+	}
+	if shutdown := ctx.Value(cliShutdownKey{}); shutdown != nil {
+		base = context.WithValue(base, cliShutdownKey{}, shutdown)
+	}
+	return base
+}
+
 // 显式直连出口不继承账号默认代理，也不更改其他协程正在复用的 profile。
 func (p *CLIProfile) directRunner() *CLIProfile {
 	r := &CLIProfile{bin: p.bin, home: p.home, directOnly: true}
@@ -47,8 +60,11 @@ type cliAllocationGroup struct {
 	ready                      chan struct{}
 	unlock                     func()
 	err                        error
+	profile                    *CLIProfile
 	priorNames, priorEndpoints map[string]bool
 	before                     *cliBillingBaseline
+	reviewedSnapshot           bool
+	snapshotLocal              map[string]CLIListedSession
 
 	active        int
 	sealed        bool
@@ -69,6 +85,7 @@ type cliAllocationGroup struct {
 	cancelledPending int
 	timeoutPending   map[string]string
 	verifiedNoExtra  bool
+	verifiedTimeout  bool // 仅当真正完成 60 秒 checkTimeout 核对并确认无新增时置真
 	once             sync.Once
 	recovered        map[string]CLIListedSession
 	checkErr         error
@@ -109,10 +126,10 @@ func (p *CLIProfile) joinWithReceipt(ctx context.Context, name string, dial Dial
 	if first {
 		g = &cliAllocationGroup{
 			ready: make(chan struct{}), drained: make(chan struct{}), released: make(chan struct{}),
-			reserved: map[string]bool{}, outstanding: map[string]bool{}, claimed: map[string]string{},
+			profile: p, reserved: map[string]bool{}, outstanding: map[string]bool{}, claimed: map[string]string{},
 		}
 		g.leader = ctx
-		preflightCtx, g.stopPreflight = context.WithCancel(cliLifetime(ctx))
+		preflightCtx, g.stopPreflight = context.WithCancel(cliSharedContext(ctx))
 		cliAllocations.byHome[p.home] = g
 	}
 	if g.reserved[name] {
@@ -192,6 +209,17 @@ func (p *CLIProfile) joinWithReceipt(ctx context.Context, name string, dial Dial
 		leave()
 		return nil, nil, g.err
 	}
+	// 非首路若启用了持久复核，必须确认本批已完成完整复核预检且自身基线快照匹配，严禁跳过校验。
+	if !first && receipt.canReview() {
+		if !g.reviewedSnapshot {
+			leave()
+			return nil, nil, ErrAllocationPreflight
+		}
+		if err := receipt.checkDispatchBaseline(g.before, g.snapshotLocal); err != nil {
+			leave()
+			return nil, nil, err
+		}
+	}
 	if g.priorNames[name] {
 		cliAllocations.Lock()
 		g.retryBlocked = true
@@ -223,7 +251,7 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	if err != nil {
 		return err
 	}
-	rows, err = p.checkLateBeforeBaseline(g.leader, dial, rows, local, receipt)
+	rows, err = p.checkLateBeforeBaseline(ctx, dial, rows, local, receipt)
 	if err != nil {
 		return err
 	}
@@ -241,21 +269,28 @@ func (g *cliAllocationGroup) snapshot(ctx context.Context, p *CLIProfile, dial D
 	if p.initialIdentity.Load() != nil && (receipt.canReview() || len(g.priorEndpoints) == len(rows)) {
 		reader := cliRecheckReader{profile: p, routes: []cliReadRoute{{dial: dial}}}
 		g.before, err = reader.readBaseline(ctx, rows, receipt.canReview())
-		if err != nil && receipt.canReview() {
+		if err != nil && (receipt.canReview() || isCLIUsagePassthroughErr(err)) {
 			return err
 		}
 	}
+	g.reviewedSnapshot = receipt.canReview()
+	g.snapshotLocal = maps.Clone(local)
 	return receipt.checkDispatchBaseline(g.before, local)
 }
 
 func (g *cliAllocationGroup) accept(name string, s CLIListedSession, cause error) (*CLIListedSession, error) {
 	cliAllocations.Lock()
-	defer cliAllocations.Unlock()
 	if s.Name != name || !cliEndpointValue.MatchString(s.Endpoint) || g.priorEndpoints[s.Endpoint] || g.claimed[s.Endpoint] != "" {
+		cliAllocations.Unlock()
 		return nil, unconfirmedCLIAllocation(name, cause, "实例归属冲突，不能将已有实例视为本次新卡")
 	}
 	g.claimed[s.Endpoint] = name
 	delete(g.outstanding, name)
+	profile, leader := g.profile, g.leader
+	cliAllocations.Unlock()
+	if profile != nil && leader != nil {
+		profile.lateGuard(leader).recordAccepted(profile, s)
+	}
 	return &s, nil
 }
 
@@ -336,11 +371,15 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		}
 		return session, err
 	}
-	if bridge != nil && cause != nil && !errors.Is(cause, context.DeadlineExceeded) {
+	if bridge != nil && cause != nil && !errors.Is(cause, context.DeadlineExceeded) && !errors.Is(cause, ErrCLIAllocationTimeout) {
 		var gateway *APIError
 		if dialErr := bridge.LastDialError(); dialErr != nil && !errors.As(cause, &gateway) {
 			cause = fmt.Errorf("%w：%s", ErrCLIProxyFailed, RedactSecrets(dialErr.Error()))
 			if !bridge.forwardedUpstream.Load() {
+				// 代理桥确凿 0 字节发往上游，还原回执 Started 标记以便上层安全闭合未发出线索并熔断坏代理。
+				if receipt != nil {
+					receipt.Started = false
+				}
 				return nil, g.confirmNoAllocation(name, cause, nil, leave, receipt)
 			}
 		}
@@ -358,8 +397,13 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		}
 		g.timeoutPending[name] = accelerator
 	}
-	// 首胜不会再强杀已发出的 new。进程自行退出而无回执时仍应核对仅有胜卡的情形。
-	if errors.Is(ctx.Err(), context.Canceled) && !errors.Is(cause, context.DeadlineExceeded) {
+	// 首胜不会再强杀已发出的 new。远端分配超时与 502/504 等网关异常不得计入 cancelledPeers，
+	// 避免绕过 60 秒核对或吞掉网关待核对告警。
+	var gateway *APIError
+	if errors.Is(ctx.Err(), context.Canceled) &&
+		!errors.Is(cause, context.DeadlineExceeded) &&
+		!errors.Is(cause, ErrCLIAllocationTimeout) &&
+		!errors.As(cause, &gateway) {
 		g.cancelledPending++
 	}
 	cliAllocations.Unlock()
@@ -380,10 +424,10 @@ func (p *CLIProfile) AllocateConcurrentWithReceipt(ctx context.Context, name, ac
 		}
 		return owned, err
 	}
-	if g.verifiedNoExtra {
-		if cliNewTimedOut(cause) {
-			return nil, ErrCLITimeoutNoAllocation
-		}
+	if g.verifiedTimeout && cliNewTimedOut(cause) {
+		return nil, ErrCLITimeoutNoAllocation
+	}
+	if g.verifiedNoExtra && !cliNewTimedOut(cause) {
 		if g.cancelledPending > 0 {
 			return nil, context.Canceled
 		}
@@ -461,8 +505,9 @@ func (g *cliAllocationGroup) reconcile(ctx context.Context, p *CLIProfile) {
 		allAccounted := len(g.outstanding) == len(g.pending)
 		// 清单命令可能删除未出现在云端的别名，必须同时核对查询之前的本地快照。
 		if onlyTimeouts && allAccounted && g.before != nil && len(g.claimed) == 0 && onlyKnownLocal(g.recovered, g.before.known) {
-			rows, g.verifiedNoExtra, g.checkErr = reader.checkTimeout(check, rows, g.before, cliTimeoutSampleInterval)
-			if g.verifiedNoExtra {
+			rows, g.verifiedTimeout, g.checkErr = reader.checkTimeout(check, rows, g.before, cliTimeoutSampleInterval)
+			if g.verifiedTimeout {
+				g.verifiedNoExtra = true
 				p.lateGuard(g.leader).remember(p, g.before, g.timeoutPending)
 			}
 		} else if (proxyLost || cancelledPeers) && allAccounted &&

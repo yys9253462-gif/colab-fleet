@@ -51,6 +51,11 @@ func (b *monitoredBus) Subscribe(ctx context.Context, topic string) (<-chan bus.
 	b.ctxs = append(b.ctxs, ctx)
 	return b.Bus.Subscribe(ctx, topic)
 }
+
+func (b *monitoredBus) SubscribeReady(ctx context.Context, topic string) (<-chan bus.Event, func(), error) {
+	b.ctxs = append(b.ctxs, ctx)
+	return bus.SubscribeReady(ctx, b.Bus, topic)
+}
 func TestCloseDrainsWorkersWithUncancelledCaller(t *testing.T) {
 	app := newTestApp(t, core.RoleWorker, core.ModeSimulation)
 	observer := &monitoredBus{Bus: app.Bus}

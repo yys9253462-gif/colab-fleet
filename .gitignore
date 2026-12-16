@@ -31,3 +31,7 @@ data/
 *.pem
 *.p12
 *.pfx
+
+# Python 字节码缓存
+__pycache__/
+*.py[cod]

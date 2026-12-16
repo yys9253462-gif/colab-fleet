@@ -70,7 +70,7 @@ func runDriveFixture(dir string) int {
 
 func driveMountFixture(t *testing.T) (*colabRuntimeBridge, *colab.CLIProfile, string, string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := privateCLITempDir(t)
 	store, err := db.Open(t.Context(), filepath.Join(dir, "test.db"), "")
 	if err != nil {
 		t.Fatal(err)

@@ -45,12 +45,13 @@ var (
 	ErrKeyExpired              = errors.New("当前网关接口密钥已过期，请续期或轮换密钥")
 	ErrKeyScopeDenied          = errors.New("当前网关密钥缺少访问该协议所需的作用域权限")
 	ErrModelNotAllowed         = errors.New("当前网关密钥未授权访问该模型")
-	ErrRateLimited          = errors.New("当前网关密钥请求频率超过每分钟限流上限，请稍后重试")
-	ErrInvalidConfig        = errors.New("网关配置参数不合法")
-	ErrInvalidRequest       = errors.New("请求参数格式不合法")
-	ErrModelNotFound        = errors.New("未找到与该模型匹配的在线部署，请确认模型已启动")
-	ErrModelModalityMismatch = errors.New("目标模型与当前请求接口协议不匹配，已拦截跨模态误路由")
-	ErrNoHealthyNodes       = errors.New("当前没有健康可用的推理节点，请检查节点在线状态或熔断冷却")
+	ErrRateLimited             = errors.New("当前网关密钥请求频率超过每分钟限流上限，请稍后重试")
+	ErrInvalidConfig           = errors.New("网关配置参数不合法")
+	ErrInvalidRequest          = errors.New("请求参数格式不合法")
+	ErrModelNotFound           = errors.New("未找到与该模型匹配的在线部署，请确认模型已启动")
+	ErrModelAmbiguous          = errors.New("短名匹配到多个不同组织的在线部署，请使用带组织前缀的完整模型名")
+	ErrModelModalityMismatch   = errors.New("目标模型与当前请求接口协议不匹配，已拦截跨模态误路由")
+	ErrNoHealthyNodes          = errors.New("当前没有健康可用的推理节点，请检查节点在线状态或熔断冷却")
 	ErrPlaygroundNotFound      = errors.New("试验场任务记录不存在")
 	ErrResponseTooLarge        = errors.New("上游响应体积超出网关安全上限，已中止接收以防截断损坏")
 	ErrPayloadTooLarge         = errors.New("请求体体积超出单次推理安全上限（4 MiB）")
@@ -82,6 +83,23 @@ type UpstreamStatusError struct {
 
 func (e *UpstreamStatusError) Error() string {
 	return e.Message
+}
+
+// AmbiguousModelError 表示短名同时命中多个不同组织的同模态在线部署，拒绝静默混池并提示完整名称。
+type AmbiguousModelError struct {
+	Model      string
+	Candidates []string
+}
+
+func (e *AmbiguousModelError) Error() string {
+	return fmt.Sprintf(
+		"模型短名「%s」同时匹配多个不同组织的在线部署（%s），请使用带组织前缀的完整模型名",
+		e.Model, strings.Join(e.Candidates, "、"),
+	)
+}
+
+func (e *AmbiguousModelError) Unwrap() error {
+	return ErrModelAmbiguous
 }
 
 // ModalityMismatchError 携带跨模态拦截的精确提示信息，供数据面透出 404 结构化错误。
@@ -246,17 +264,17 @@ type GatewayRequestLog struct {
 
 // GatewayUsageStats 汇总当前模式下网关的调用量、成功率、词元消耗与平均延迟。
 type GatewayUsageStats struct {
-	Mode                  string            `json:"mode" doc:"当前统计口径运行模式"`
-	WindowHours           int               `json:"window_hours" doc:"统计窗口小时数"`
-	TotalRequests         int64             `json:"total_requests" doc:"总请求次数"`
-	SuccessRequests       int64             `json:"success_requests" doc:"成功请求次数"`
-	ErrorRequests         int64             `json:"error_requests" doc:"失败请求次数"`
-	RateLimitedRequests   int64             `json:"rate_limited_requests" doc:"触发 429 限流次数"`
-	TotalPromptTokens     int64             `json:"total_prompt_tokens" doc:"累计输入词元"`
-	TotalCompletionTokens int64             `json:"total_completion_tokens" doc:"累计输出词元"`
-	AvgLatencyMS          float64           `json:"avg_latency_ms" doc:"平均端到端延迟毫秒"`
-	ProtocolCounts        map[string]int64  `json:"protocol_counts" doc:"按协议统计调用次数"`
-	OpenCircuitNodeIDs    []string          `json:"open_circuit_node_ids" doc:"当前处于熔断冷却中的节点列表"`
+	Mode                  string           `json:"mode" doc:"当前统计口径运行模式"`
+	WindowHours           int              `json:"window_hours" doc:"统计窗口小时数"`
+	TotalRequests         int64            `json:"total_requests" doc:"总请求次数"`
+	SuccessRequests       int64            `json:"success_requests" doc:"成功请求次数"`
+	ErrorRequests         int64            `json:"error_requests" doc:"失败请求次数"`
+	RateLimitedRequests   int64            `json:"rate_limited_requests" doc:"触发 429 限流次数"`
+	TotalPromptTokens     int64            `json:"total_prompt_tokens" doc:"累计输入词元"`
+	TotalCompletionTokens int64            `json:"total_completion_tokens" doc:"累计输出词元"`
+	AvgLatencyMS          float64          `json:"avg_latency_ms" doc:"平均端到端延迟毫秒"`
+	ProtocolCounts        map[string]int64 `json:"protocol_counts" doc:"按协议统计调用次数"`
+	OpenCircuitNodeIDs    []string         `json:"open_circuit_node_ids" doc:"当前处于熔断冷却中的节点列表"`
 }
 
 // GatewayRequestQuery 表示请求流水多维筛选与分页查询参数。

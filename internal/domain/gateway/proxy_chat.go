@@ -138,12 +138,13 @@ func (s *Service) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		writeOpenAIError(w, http.StatusBadRequest, baseErrMsg, "invalid_request_error", baseErrCode)
 		return
 	}
+	// 模型权限校验前置至高开销工具模式归一化之前，阻断未授权密钥消耗模式展开算力。
+	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-chat", started) {
+		return
+	}
 	normPayload, policy, prepErrCode, prepErrMsg := prepareChatRequestPayload(payload)
 	if prepErrMsg != "" {
 		writeOpenAIError(w, http.StatusBadRequest, prepErrMsg, "invalid_request_error", prepErrCode)
-		return
-	}
-	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-chat", started) {
 		return
 	}
 
@@ -390,7 +391,8 @@ func (s *Service) forwardChatStreamWithPolicy(
 
 	reader := bufio.NewReaderSize(resp.Body, 32*1024)
 	accRunes := 0
-	var usagePrompt, usageComp int
+	usagePrompt, usageComp := -1, -1
+	hasDirectPrompt, hasDirectComp := false, false
 	streamStatus := http.StatusOK
 	streamErrMsg := ""
 	streamErrType := ""
@@ -476,12 +478,22 @@ func (s *Service) forwardChatStreamWithPolicy(
 					choices, _ := chunk["choices"].([]any)
 					sawChoices = sawChoices || len(choices) > 0
 					timings.observeChunk(target.DeploymentID, chunk, sawChoices)
-					pt, ct := extractUsageInts(chunk)
-					if pt > 0 {
-						usagePrompt = pt
-					}
-					if ct > 0 {
-						usageComp = ct
+					if usage, ok := chunk["usage"].(map[string]any); ok {
+						pt, ct := reportedChatCounts(usage)
+						total := reportedTokenCount(usage, "total_tokens")
+						if pt >= 0 {
+							usagePrompt = pt
+							hasDirectPrompt = true
+						}
+						if ct >= 0 {
+							usageComp = ct
+							hasDirectComp = true
+						}
+						if !hasDirectComp && usagePrompt >= 0 && total >= usagePrompt {
+							usageComp = total - usagePrompt
+						} else if !hasDirectPrompt && usageComp >= 0 && total >= usageComp {
+							usagePrompt = total - usageComp
+						}
 					}
 					var preChunks []map[string]any
 					preChunks, normChanged, suppressCurrent = toolNorm.processChunk(chunkObj)
@@ -573,13 +585,15 @@ func (s *Service) forwardChatStreamWithPolicy(
 		}
 	}
 
-	if usagePrompt == 0 {
+	if usagePrompt < 0 {
 		usagePrompt = estimateChatPromptTokens(origPayload)
 	}
-	if usageComp == 0 {
+	if usageComp < 0 {
 		// 与 estimateTokens 同口径（约 3 字符一个词元），但不再为估算保留整段输出。
 		if accRunes > 0 {
 			usageComp = max(1, (accRunes+2)/3)
+		} else {
+			usageComp = 0
 		}
 	}
 	modelName, _ := origPayload["model"].(string)

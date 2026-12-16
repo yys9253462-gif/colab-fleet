@@ -3,9 +3,11 @@
 from contextlib import closing, redirect_stderr, redirect_stdout
 import importlib.util
 import io
+import json
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -34,7 +36,8 @@ def write_manifest(folder, *, legacy=False):
 def release(folder, version, schema=1, *, legacy=False, subsystem=2):
     folder.mkdir()
     files = {"README.md": b"demo", "go.mod": b"module example", "go.sum": b"",
-             "cmd/colab-nexus/main.go": b"package main", "web/package.json": b"{}",
+             "cmd/colab-nexus/main.go": b"package main",
+             "web/package.json": json.dumps({"version": version}).encode("utf-8"),
              "deploy/windows/start.cmd": b"cmd", "deploy/windows/使用说明.txt": b"help",
              "LICENSE": b"license", "install.sh": b"script", vr.NOTICES: b"notices"}
     for i in range(1, schema + 1):
@@ -64,7 +67,10 @@ def release(folder, version, schema=1, *, legacy=False, subsystem=2):
     with zipfile.ZipFile(folder / vr.SOURCE, "w") as archive:
         archive.comment = b"1" * 40
         for name in files.keys() - binaries - {vr.NOTICES}:
-            archive.writestr("colab-fleet-" + version + "/" + name, files[name])
+            zi = zipfile.ZipInfo("colab-fleet-" + version + "/" + name)
+            perm = 0o755 if name in vr.ENTRY_SHELL_SCRIPTS else 0o644
+            zi.external_attr = (stat.S_IFREG | perm) << 16
+            archive.writestr(zi, files[name])
     with zipfile.ZipFile(folder / vr.DESKTOP, "w") as archive:
         for name, source in windows_members.items():
             archive.writestr(name, files[source])

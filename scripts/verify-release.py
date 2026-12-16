@@ -42,7 +42,15 @@ BUILDINFO_MAGIC = b"\xff Go buildinf:"
 MODINFO_START = b"\x30\x77\xaf\x0c\x92\x74\x08\x02\x41\xe1\xc1\x07\xe6\xd6\x18\xe6"
 MODINFO_END = b"\xf9\x32\x43\x31\x86\x18\x20\x72\x00\x82\x42\x10\x41\x16\xd8\xf2"
 EXPECTED_MODULE = "github.com/yys9253462-gif/colab-nexus-v2"
+EXPECTED_VERSION_SYMBOL = EXPECTED_MODULE + "/internal/core.Version"
 REQUIRED_BUILD_TAGS = frozenset({"with_quic", "with_utls"})
+ENTRY_SHELL_SCRIPTS = ("install.sh", "i", "scripts/start.sh", "deploy/windows/install-wsl2-guest.sh")
+KEY_POWERSHELL_SCRIPTS = (
+    "deploy/windows/install-wsl2.ps1",
+    "deploy/windows/wsl2-window.ps1",
+    "scripts/build-release.ps1",
+    "scripts/start.ps1",
+)
 # 仅复用受信的本地导出规则，绝不从待验目录或 ZIP 加载脚本。
 is_public = runpy.run_path(str(Path(__file__).with_name("export-public-source.py")))["is_public"]
 
@@ -125,7 +133,7 @@ def git_listing(repo, commit):
     return result
 
 
-def check_source(folder, version, sums, repo, commit):
+def check_source(folder, version, sums, repo, commit, *, previous=False):
     prefix = f"colab-fleet-{version}/"
     with checked_zip(folder / SOURCE) as z:
         oid = z.comment.decode("ascii")
@@ -136,6 +144,14 @@ def check_source(folder, version, sums, repo, commit):
         require({"go.mod", "go.sum", "cmd/colab-nexus/main.go", "web/package.json", "README.md",
                  "LICENSE", "install.sh", "deploy/windows/start.cmd", "deploy/windows/使用说明.txt"}
                 <= files, "项目源码 ZIP 缺少必要文件")
+        if not previous:
+            try:
+                pkg_meta = json.loads(z.read(prefix + "web/package.json").decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"web/package.json 解析失败：{exc}") from exc
+            pkg_ver = pkg_meta.get("version") if isinstance(pkg_meta, dict) else None
+            require(pkg_ver == version,
+                    f"web/package.json 版本号（{pkg_ver}）与发行版本 {version} 不一致")
         migrations = sorted(int(m[1]) for name in files if
                             (m := re.fullmatch(r"internal/infra/db/migrations/(\d+)_.*\.sql", name)))
         require(migrations and migrations == list(range(1, len(migrations) + 1)), "迁移编号缺失或重复")
@@ -145,12 +161,22 @@ def check_source(folder, version, sums, repo, commit):
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             require(name not in sums or digest == sums[name], f"源码与独立附件不一致 {name}")
             refs[name] = digest
-        # 强制核验 Linux 安装脚本与短引导脚本均为纯 LF 且无 UTF-8 BOM。
-        for script_name in ("install.sh", "i"):
-            if script_name in files:
-                raw_script = z.read(prefix + script_name)
-                require(not raw_script.startswith(b"\xef\xbb\xbf"), f"Linux 脚本包含 UTF-8 BOM：{script_name}")
-                require(b"\r" not in raw_script, f"Linux 脚本包含 CR/CRLF 换行符：{script_name}")
+        # 强制核验全部 Shell 脚本与短引导脚本均为纯 LF 且无 UTF-8 BOM。
+        for script_name in sorted(n for n in files if n == "i" or n.endswith(".sh")):
+            raw_script = z.read(prefix + script_name)
+            require(not raw_script.startswith(b"\xef\xbb\xbf"), f"Linux 脚本包含 UTF-8 BOM：{script_name}")
+            require(b"\r" not in raw_script, f"Linux 脚本包含 CR/CRLF 换行符：{script_name}")
+        # 强制核验入口 Shell 脚本归档权限位含 POSIX 可执行位（0o111）。
+        if not previous:
+            for script_name in ENTRY_SHELL_SCRIPTS:
+                if script_name in files:
+                    unix_mode = z.getinfo(prefix + script_name).external_attr >> 16
+                    require((unix_mode & 0o111) == 0o111, f"入口脚本缺少可执行权限位（0o111）：{script_name}")
+            # 强制核验关键 PowerShell 脚本保留 UTF-8 BOM，避免 Windows PowerShell 5.1 中文解析乱码。
+            for ps_name in KEY_POWERSHELL_SCRIPTS:
+                if ps_name in files:
+                    raw_ps = z.read(prefix + ps_name)
+                    require(raw_ps.startswith(b"\xef\xbb\xbf"), f"PowerShell 脚本缺少 UTF-8 BOM：{ps_name}")
         if repo is not None:
             listing = git_listing(repo, oid)
             require(files == listing.keys(), "项目源码与 Git 提交文件清单不符")
@@ -295,16 +321,27 @@ def check_go_buildinfo(name, data, version, *, previous=False):
     main_path = info.get("path", "")
     require(mod_path == EXPECTED_MODULE or main_path.startswith(EXPECTED_MODULE + "/"),
             f"程序主模块路径不符 {name}")
+    build_settings = info["build"]
     if name in BINARIES:
-        raw_tags = info["build"].get("-tags", "")
+        raw_tags = build_settings.get("-tags", "")
         tags = {t.strip() for t in re.split(r"[\s,]+", raw_tags) if t.strip()}
         require(REQUIRED_BUILD_TAGS <= tags,
                 f"程序缺少必需的 Go 构建标签（with_quic,with_utls）{name}")
-    ldflags = info["build"].get("-ldflags", "")
-    if "Version=" in ldflags:
-        expected_v = f"Version=v{version}"
-        ok = expected_v in ldflags or (previous and f"Version={version}" in ldflags)
-        require(ok, f"程序构建信息中的内嵌版本标记不符 {name}")
+        require(build_settings.get("CGO_ENABLED") == "0",
+                f"程序未启用纯静态编译（CGO_ENABLED=0）{name}")
+        require(build_settings.get("-trimpath") == "true",
+                f"程序未启用路径裁剪（-trimpath=true）{name}")
+    ldflags = build_settings.get("-ldflags", "")
+    ver_pat = rf"v?{re.escape(version)}" if previous else rf"v{re.escape(version)}"
+    version_re = re.compile(
+        rf"(?:^|\s)-X(?:=|\s+)['\"]?{re.escape(EXPECTED_VERSION_SYMBOL)}={ver_pat}['\"]?(?=\s|$)"
+    )
+    if name in BINARIES:
+        require(bool(ldflags) and bool(version_re.search(ldflags)),
+                f"程序构建信息缺少或未匹配完整内嵌版本符号（{EXPECTED_VERSION_SYMBOL}）{name}")
+    elif ldflags and "Version=" in ldflags:
+        require(bool(version_re.search(ldflags)),
+                f"程序构建信息中的内嵌版本标记不符 {name}")
 
 
 def _valid_version_boundary(data, idx):
@@ -346,7 +383,7 @@ def verify(folder, version, *, trusted=None, compare=None, repo=None, commit=Non
     if compare is not None:
         require(not folder.samefile(compare), "比对目录与发行目录相同")
         read_manifest(compare, digest, assets=assets)
-    refs, schema = check_source(folder, version, sums, repo, commit)
+    refs, schema = check_source(folder, version, sums, repo, commit, previous=previous)
     check_packages(folder, refs, LEGACY_WINDOWS_MEMBERS if legacy else WINDOWS_MEMBERS)
     for name in (BINARIES | {LEGACY_CLOUD} if legacy else BINARIES):
         path = folder / name

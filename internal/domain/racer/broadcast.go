@@ -10,9 +10,17 @@ import (
 
 const broadcastCapacity = 256
 
+func highPriorityAlertBroadcast(kind string) bool {
+	switch kind {
+	case "release_unconfirmed", "review_alert", "racer_wait_alert":
+		return true
+	}
+	return false
+}
+
 func terminalBroadcast(kind string) bool {
 	switch kind {
-	case "winner_locked", "task_cancelled", "task_failed", "release_unconfirmed":
+	case "winner_locked", "task_cancelled", "task_failed", "release_unconfirmed", "review_alert", "racer_wait_alert":
 		return true
 	}
 	return false
@@ -57,10 +65,17 @@ func (s *Service) enqueueBroadcastLocked(ev RacerLogEntry) {
 			}
 		}
 		if drop < 0 {
-			if ev.Type != "release_unconfirmed" {
+			if !highPriorityAlertBroadcast(ev.Type) {
 				return
 			}
+			// 队列全部被终态/高危事件占满时，优先淘汰最老的非高危终态，尽量保全高危计费与等待告警。
 			drop = 0
+			for i, v := range q {
+				if !highPriorityAlertBroadcast(v.Type) {
+					drop = i
+					break
+				}
+			}
 		}
 		q = append(q[:drop], q[drop+1:]...)
 	}

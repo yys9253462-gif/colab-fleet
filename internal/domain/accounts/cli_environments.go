@@ -102,6 +102,9 @@ func cliExecutable() (string, error) {
 	return path, nil
 }
 
+// testBeforeCompleteCLILease 仅在单测中注入，用于在 completeCLIEnvironment 校验目录后、获取租约锁前确定性复现并发状态变化。
+var testBeforeCompleteCLILease func(id string)
+
 // 同名重建时回收已无登录进程的临期环境，外部终端仍持租约时不得删除目录。
 func (s *Service) expireShortCLIEnvironment(ctx context.Context, alias string) error {
 	var id, expires string
@@ -114,7 +117,9 @@ func (s *Service) expireShortCLIEnvironment(ctx context.Context, alias string) e
 		return err
 	}
 	expiry, ok := parseISOUTC(expires)
-	if !ok || expiry.Sub(s.now()) >= time.Minute {
+	rem := expiry.Sub(s.now())
+	// 仅处理 0 < 剩余时长 < 1 分钟的真正临期行；已过期行交由 cleanupCLIEnvironments 释放别名，避免残留锁阻断重建。
+	if !ok || rem <= 0 || rem >= time.Minute {
 		return nil
 	}
 	if !cliEnvironmentID.MatchString(id) {
@@ -131,9 +136,18 @@ func (s *Service) expireShortCLIEnvironment(ctx context.Context, alias string) e
 	if !ok {
 		return fmt.Errorf("%w：临期登录环境仍在使用，请先完成或取消原登录", ErrConflict)
 	}
-	defer lease.Close()
-	_, err = s.store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status IN ('pending','authenticating') AND login_revision=? AND expires_at=?`, id, revision, expires)
-	return err
+	res, err := s.store.SQL.ExecContext(ctx, `UPDATE cli_account_environments SET result_status='expired' WHERE id=? AND result_status IN ('pending','authenticating') AND login_revision=? AND expires_at=?`, id, revision, expires)
+	_ = lease.Close()
+	if err != nil {
+		return err
+	}
+	if affected, aErr := res.RowsAffected(); aErr == nil && affected > 0 {
+		// 临期环境标记过期并释放租约后，顺手回收其空置目录与记录。
+		if cleanErr := s.cleanupExpiredCLIEnvironment(ctx, id); cleanErr != nil {
+			slog.Warn("回收临期 CLI 环境目录失败，已跳过并等待后续清理", "environment_id", id, "error", colab.RedactSecrets(cleanErr.Error()))
+		}
+	}
+	return nil
 }
 
 func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnvironmentStart, error) {
@@ -152,11 +166,14 @@ func (s *Service) startCLIEnvironment(ctx context.Context, alias string) (CLIEnv
 	if err != nil {
 		return out, err
 	}
-	if err := s.expireShortCLIEnvironment(ctx, alias); err != nil {
-		return out, err
-	}
+	// 先回收失效或已过期的内存网页托管登录会话并清理已过期环境以释放同名别名，
+	// 再处理真正临期（0 < 剩余 < 1 分钟）环境，避免已过期环境的残留租约锁阻断重建。
+	s.pruneDeadCLIWebLogins()
 	if err := s.cleanupCLIEnvironments(ctx); err != nil {
 		slog.Warn("创建新 CLI 环境前清理过期目录部分失败，已跳过故障项并继续创建新环境", "error", colab.RedactSecrets(err.Error()))
+	}
+	if err := s.expireShortCLIEnvironment(ctx, alias); err != nil {
+		return out, err
 	}
 	id := "cli-" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	path := filepath.Join(root, id)
@@ -428,6 +445,9 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 		}
 		return out, err
 	}
+	if testBeforeCompleteCLILease != nil {
+		testBeforeCompleteCLILease(id)
+	}
 	lockPath := dir + ".login.lock"
 	lease, ok, err := colab.TryCLIEnvironmentLease(lockPath)
 	if err != nil {
@@ -448,6 +468,34 @@ func (s *Service) completeCLIEnvironment(ctx context.Context, id string) (CLIEnv
 		}
 	}
 	defer closeLease()
+
+	// 拿到租约锁后立即重读数据库记录并复核目录与完成/过期状态，避免抢锁间隙状态变化引起竞态误报或残留孤立锁文件。
+	record, err = readCLIEnvironment(ctx, s.store.SQL, id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// 若抢锁间隙环境已被过期清理删库删目录，必须先释放锁句柄再删除刚创建的孤立 .login.lock 文件。
+			closeLease()
+			_ = os.Remove(lockPath)
+		}
+		return out, err
+	}
+	if record.status == "registered" || record.status == "already_registered" {
+		if record.accountID == "" {
+			return out, ErrNotFound
+		}
+		return record.completion(), nil
+	}
+	if record.status == "expired" || record.expires <= formatISOUTC(s.now()) {
+		closeLease()
+		if cleanErr := s.cleanupCLIEnvironments(ctx); cleanErr != nil {
+			slog.Warn("核验已过期 CLI 环境时清理过期目录部分失败", "environment_id", id, "error", colab.RedactSecrets(cleanErr.Error()))
+		}
+		return out, fmt.Errorf("%w：CLI 登录环境已过期，请重新创建", ErrConflict)
+	}
+	dir, err = checkedCLIProfile(s.settings.DataDir, id)
+	if err != nil {
+		return out, err
+	}
 
 	// 若数据库停留在 authenticating 但已成功取得非阻塞文件租约锁，说明原登录进程已异常退出或归位遇锁忙，
 	// 立即自动归位为 pending，避免账号别名被无主 authenticating 僵尸态卡死 30 分钟。

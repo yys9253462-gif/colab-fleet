@@ -8,12 +8,13 @@ def train_voxcpm(job, args, rows, free):
     repo = ensure_repo("voxcpm2")
     batch, accum = (2, 8) if free >= 22 else (1, 16)
     steps = max(100, min(4000, int(args.get("steps") or 1000)))
+    lr = parse_learning_rate(args, 1e-4)
     man = job / "train.jsonl"
-    man.write_text("".join(json.dumps({"audio": str(job / r["audio"]), "text": r["text"]}, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    man.write_text("".join(json.dumps({"audio": str(resolve_job_audio(job, r["audio"])), "text": r["text"]}, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     ckpt = job / "ckpt"
     shutil.rmtree(ckpt, ignore_errors=True)
-    cfg = f"""pretrained_path: {model_dir}
-train_manifest: {man}
+    cfg = f"""pretrained_path: {json.dumps(str(model_dir))}
+train_manifest: {json.dumps(str(man))}
 val_manifest: ""
 sample_rate: 16000
 out_sample_rate: 48000
@@ -25,13 +26,13 @@ num_iters: {steps}
 log_interval: 10
 valid_interval: 1000000
 save_interval: {max(100, steps // 4)}
-learning_rate: {float(args.get("learning_rate") or 1e-4)}
+learning_rate: {lr!r}
 weight_decay: 0.01
 warmup_steps: {max(10, steps // 10)}
 max_steps: {steps}
 max_batch_tokens: 8192
 max_grad_norm: 1.0
-save_path: {ckpt}
+save_path: {json.dumps(str(ckpt))}
 tensorboard: ""
 lambdas:
   loss/diff: 1.0
@@ -45,7 +46,7 @@ lora:
   dropout: 0.0
 """
     (job / "lora.yaml").write_text(cfg, encoding="utf-8")
-    write_runner(job, [f'cd "{repo}"', f'"{sys.executable}" scripts/train_voxcpm_finetune.py --config_path "{job}/lora.yaml"'])
+    write_runner(job, [f"cd {shlex.quote(str(repo))}", f"{shlex.quote(sys.executable)} scripts/train_voxcpm_finetune.py --config_path {shlex.quote(str(job / 'lora.yaml'))}"])
     return {"steps": steps, "batch": batch}
 
 
@@ -66,7 +67,7 @@ def train_omnivoice(job, args, rows, free):
     man = job / "omni_train.jsonl"
     lines = []
     for i, r in enumerate(rows):
-        item = {"id": f"s{i:05d}", "audio_path": str(job / r["audio"]), "text": r["text"]}
+        item = {"id": f"s{i:05d}", "audio_path": str(resolve_job_audio(job, r["audio"])), "text": r["text"]}
         if lang:
             item["language_id"] = lang
         lines.append(json.dumps(item, ensure_ascii=False))
@@ -83,13 +84,13 @@ def train_omnivoice(job, args, rows, free):
     (job / "omni_data_cfg.json").write_text(json.dumps({"train": [{"manifest_path": [str(tok / "train/data.lst")]}]}))
     acc = Path(sys.executable).with_name("accelerate")
     write_runner(job, [
-        f'export PYTHONPATH="{repo}"',
+        f"export PYTHONPATH={shlex.quote(str(repo))}",
         'echo "[nexus] stage: tokenize"',
-        f'"{sys.executable}" -m omnivoice.scripts.extract_audio_tokens --input_jsonl "{man}" --tar_output_pattern "{tok}/train/audios/shard-%06d.tar"'
-        f' --jsonl_output_pattern "{tok}/train/txts/shard-%06d.jsonl" --tokenizer_path bosonai/higgs-audio-v2-tokenizer --nj_per_gpu 1 --shuffle True',
+        f"{shlex.quote(sys.executable)} -m omnivoice.scripts.extract_audio_tokens --input_jsonl {shlex.quote(str(man))} --tar_output_pattern {shlex.quote(str(tok / 'train/audios/shard-%06d.tar'))}"
+        f" --jsonl_output_pattern {shlex.quote(str(tok / 'train/txts/shard-%06d.jsonl'))} --tokenizer_path bosonai/higgs-audio-v2-tokenizer --nj_per_gpu 1 --shuffle True",
         'echo "[nexus] stage: train"',
-        f'"{acc}" launch --num_processes 1 --mixed_precision {precision} -m omnivoice.cli.train --train_config "{job}/omni_train_cfg.json"'
-        f' --data_config "{job}/omni_data_cfg.json" --output_dir "{out}"',
+        f"{shlex.quote(str(acc))} launch --num_processes 1 --mixed_precision {shlex.quote(precision)} -m omnivoice.cli.train --train_config {shlex.quote(str(job / 'omni_train_cfg.json'))}"
+        f" --data_config {shlex.quote(str(job / 'omni_data_cfg.json'))} --output_dir {shlex.quote(str(out))}",
     ])
     return {"steps": steps, "batch": 0}
 
@@ -105,26 +106,27 @@ def train_qwen(job, args, rows, free):
         fail("官方微调脚本结构已变化，无法安全修改注意力实现")
     (ft / "sft_nexus.py").write_text(patched, encoding="utf-8")
     # 参考音：选时长最接近 6 秒的一句（官方建议所有样本共用同一参考音）
+    lr = parse_learning_rate(args, 2e-5)
     best = min(rows, key=lambda r: abs(float(r.get("dur") or 6) - 6))
-    ref = str(job / best["audio"])
+    ref = str(resolve_job_audio(job, best["audio"]))
     raw = job / "qwen_raw.jsonl"
-    raw.write_text("".join(json.dumps({"audio": str(job / r["audio"]), "text": r["text"], "ref_audio": ref}, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    raw.write_text("".join(json.dumps({"audio": str(resolve_job_audio(job, r["audio"])), "text": r["text"], "ref_audio": ref}, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
     out = job / "qwen_out"
     shutil.rmtree(out, ignore_errors=True)
     base = CACHE / QWEN_BASE.replace("/", "_")
     tokz = CACHE / QWEN_TOKENIZER.replace("/", "_")
-    py = sys.executable
-    dl = (f'"{py}" -c "from huggingface_hub import snapshot_download as d; d(\'{QWEN_BASE}\', local_dir=\'{base}\');'
-          f' d(\'{QWEN_TOKENIZER}\', local_dir=\'{tokz}\')"')
+    py_q = shlex.quote(sys.executable)
+    dl = (f"NEXUS_QWEN_BASE_REPO={shlex.quote(QWEN_BASE)} NEXUS_QWEN_BASE_DIR={shlex.quote(str(base))} "
+          f"NEXUS_QWEN_TOK_REPO={shlex.quote(QWEN_TOKENIZER)} NEXUS_QWEN_TOK_DIR={shlex.quote(str(tokz))} "
+          f"{py_q} -c 'import os; from huggingface_hub import snapshot_download as d; "
+          'd(os.environ["NEXUS_QWEN_BASE_REPO"], local_dir=os.environ["NEXUS_QWEN_BASE_DIR"]); '
+          'd(os.environ["NEXUS_QWEN_TOK_REPO"], local_dir=os.environ["NEXUS_QWEN_TOK_DIR"])\'')
     write_runner(job, [
-        f'cd "{ft}"',
-        'echo "[nexus] stage: download"',
-        dl,
+        f"cd {shlex.quote(str(ft))}", 'echo "[nexus] stage: download"', dl,
         'echo "[nexus] stage: tokenize"',
-        f'"{py}" prepare_data.py --device cuda:0 --tokenizer_model_path "{tokz}" --input_jsonl "{raw}" --output_jsonl "{job}/qwen_codes.jsonl"',
+        f"{py_q} prepare_data.py --device cuda:0 --tokenizer_model_path {shlex.quote(str(tokz))} --input_jsonl {shlex.quote(str(raw))} --output_jsonl {shlex.quote(str(job / 'qwen_codes.jsonl'))}",
         'echo "[nexus] stage: train"',
-        f'"{py}" sft_nexus.py --init_model_path "{base}" --output_model_path "{out}" --train_jsonl "{job}/qwen_codes.jsonl"'
-        f' --batch_size 2 --lr {float(args.get("learning_rate") or 2e-5)} --num_epochs {epochs} --speaker_name {QWEN_SPEAKER}',
+        f"{py_q} sft_nexus.py --init_model_path {shlex.quote(str(base))} --output_model_path {shlex.quote(str(out))} --train_jsonl {shlex.quote(str(job / 'qwen_codes.jsonl'))} --batch_size 2 --lr {lr!r} --num_epochs {epochs} --speaker_name {shlex.quote(QWEN_SPEAKER)}",
     ])
     return {"steps": epochs, "batch": 2, "steps_per_epoch": math.ceil(len(rows) / 2)}
 
@@ -332,7 +334,7 @@ def cmd_export(job, args):
             if dst.is_symlink() or dst.resolve().parent != base.resolve():
                 raise RuntimeError("音色目录存在非法符号链接或路径逃逸")
             if not dst.exists():
-                dst.mkdir(mode=0o700)
+                dst.mkdir(mode=0o700, exist_ok=True)
             my_uid = os.getuid() if hasattr(os, "getuid") else None
             if dst.is_symlink() or not dst.is_dir() or (my_uid is not None and dst.lstat().st_uid != my_uid):
                 raise RuntimeError("音色目录属主或类型异常")
@@ -439,7 +441,7 @@ def legacy_prep_idle(job, proc=Path("/proc")):
             continue
         try:
             argv = (entry / "cmdline").read_bytes().split(b"\0")
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
             continue
         if os.fsencode(job) in argv and (b"prep" in argv or b"stage" in argv):
             return False
@@ -449,19 +451,14 @@ def legacy_prep_idle(job, proc=Path("/proc")):
 def cmd_cancel(job, args):
     if args and args.get("stage"):
         stop_stage(job, args["stage"], args.get("token", ""))
-        emit({"ok": True, "stopped": True})
-        return
+        emit({"ok": True, "stopped": True}); return
     stop_training(job)
-    marker = job / "stop_requested"
-    exit_file = job / "exit_code"
+    marker, exit_file = job / "stop_requested", job / "exit_code"
     completed = exit_file.is_file() and exit_file.read_text().strip() == "0"
     emit({"ok": True, "stopped": marker.is_file() and not completed})
 
-
 def cmd_cleanup(job, args):
-    stop_training(job)
-    shutil.rmtree(job)
-    emit({"ok": True})
+    stop_training(job); shutil.rmtree(job); emit({"ok": True})
 
 
 def main():
@@ -470,18 +467,19 @@ def main():
     cmd, job = sys.argv[1], Path(sys.argv[2])
     if not re.fullmatch(r"/content/nexus_train/train-[a-z0-9]{6,32}", str(job)):
         fail("任务目录不合法")
-    args = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
-    if cmd == "cancel" and args and args.get("verify_idle"):
-        emit({"ok": True, "idle": legacy_prep_idle(job)})
-        return
-    job.mkdir(parents=True, exist_ok=True)
-    if cmd == "stage":
-        run_stage(job, args["stage"], args["token"], sys.argv[4])
-    fn = {"prep": cmd_prep, "train": cmd_train, "status": cmd_status, "export": cmd_export,
-          "cancel": cmd_cancel, "cleanup": cmd_cleanup}.get(cmd)
-    if fn is None:
-        fail("未知子命令")
     try:
+        args = json.loads(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else {}
+        if cmd == "cancel" and args and args.get("verify_idle"):
+            emit({"ok": True, "idle": legacy_prep_idle(job)})
+            return
+        job.mkdir(parents=True, exist_ok=True)
+        if cmd == "stage":
+            run_stage(job, args["stage"], args["token"], sys.argv[4])
+            return
+        fn = {"prep": cmd_prep, "train": cmd_train, "status": cmd_status, "export": cmd_export,
+              "cancel": cmd_cancel, "cleanup": cmd_cleanup}.get(cmd)
+        if fn is None:
+            fail("未知子命令")
         fn(job, args)
     except SystemExit:
         raise

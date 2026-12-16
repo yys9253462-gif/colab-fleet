@@ -26,10 +26,24 @@ const (
 	MaxExecTimeoutSec = 600
 	// MaxRemoteFileSizeBytes 远程文件读写单次体积上限（10 MB）。
 	MaxRemoteFileSizeBytes = 10 * 1024 * 1024
+	// MaxRemoteListEntries 单次远端目录浏览最多返回的条目上限，防止海量目录撑爆输出缓冲或触发超时。
+	MaxRemoteListEntries = 2000
 	// MaxSimFileNodes 演练模式内存文件沙箱最多保留的节点数量（超出时按最近访问时间淘汰）。
 	MaxSimFileNodes = 64
 	// MaxSimFilesPerNode 演练模式单个节点沙箱内最多允许存放的文件与目录总数。
 	MaxSimFilesPerNode = 200
+	// MaxSimBytesPerNode 演练模式单个节点沙箱允许占用的内存正文总字节上限（32 MB）。
+	MaxSimBytesPerNode = 32 * 1024 * 1024
+	// MaxSimTotalBytes 演练模式全部节点沙箱允许占用的全局内存正文总字节上限（128 MB）。
+	MaxSimTotalBytes = 128 * 1024 * 1024
+	// DefaultMaxTerminalsPerSession 单个管理员会话允许同时保持的交互终端连接上限。
+	DefaultMaxTerminalsPerSession = 4
+	// DefaultMaxTerminalsPerNode 单个算力节点允许同时保持的交互终端连接上限。
+	DefaultMaxTerminalsPerNode = 8
+	// DefaultMaxTerminalsGlobal 单个控制面实例允许同时保持的全局交互终端连接上限。
+	DefaultMaxTerminalsGlobal = 32
+	// DefaultMaxConcurrentExecPerNode 单个节点允许同时在途执行的命令上限，防止打满远端并发会话配额。
+	DefaultMaxConcurrentExecPerNode = 4
 )
 
 var validSnippetCategories = map[string]bool{
@@ -57,6 +71,16 @@ var (
 	ErrExecutorUnavailable = errors.New("实时云端模式远端命令执行通道尚未就绪")
 	// ErrFileConflict 远端文件已被其他操作修改（乐观锁版本冲突）。
 	ErrFileConflict = errors.New("远端文件已被其他操作修改，请刷新最新内容后重试")
+	// ErrFileNotFound 远端目标文件或目录不存在。
+	ErrFileNotFound = errors.New("远端目标文件或目录不存在")
+	// ErrFileTooLarge 远端文件体积超出 10 MB 在线处理上限。
+	ErrFileTooLarge = errors.New("远端文件体积超出 10 MB 在线处理上限")
+	// ErrRemoteUnavailable 远端节点连接中断或执行超时，属于基础设施暂时不可用。
+	ErrRemoteUnavailable = errors.New("远端节点连接中断或执行超时，请稍后重试")
+	// ErrRemoteFileIO 远端文件读写或系统调用失败。
+	ErrRemoteFileIO = errors.New("远端文件操作执行失败，请检查节点磁盘空间或权限后重试")
+	// ErrNodeExecBusy 目标节点当前并发执行任务已达上限。
+	ErrNodeExecBusy = errors.New("目标节点当前并发执行命令已达上限，请等待在途命令完成后重试")
 )
 
 // NodeTarget 描述待执行命令的目标节点摘要。
@@ -136,9 +160,73 @@ func WithDefaultMode(mode core.RuntimeMode) Option {
 	}
 }
 
+// WithAllowedWSOrigins 配置交互终端允许的受信任来源白名单（如公网面板地址）。
+func WithAllowedWSOrigins(origins ...string) Option {
+	return func(s *Service) {
+		for _, o := range origins {
+			if trimmed := strings.TrimSpace(o); trimmed != "" {
+				s.allowedWSOrigins = append(s.allowedWSOrigins, trimmed)
+			}
+		}
+	}
+}
+
+// WithTerminalLimits 配置交互终端单会话、单节点与全局并发连接上限。
+func WithTerminalLimits(perSession, perNode, global int) Option {
+	return func(s *Service) {
+		if perSession > 0 {
+			s.maxTerminalsSession = perSession
+		}
+		if perNode > 0 {
+			s.maxTerminalsNode = perNode
+		}
+		if global > 0 {
+			s.maxTerminalsGlobal = global
+		}
+	}
+}
+
+// WithMaxConcurrentExecPerNode 配置单节点同时在途执行命令的并发上限。
+func WithMaxConcurrentExecPerNode(limit int) Option {
+	return func(s *Service) {
+		if limit > 0 {
+			s.maxExecPerNode = limit
+		}
+	}
+}
+
+// WithSimFileByteLimits 配置演练模式单节点与全局内存文件沙箱总字节上限。
+func WithSimFileByteLimits(perNode, total int64) Option {
+	return func(s *Service) {
+		if perNode > 0 {
+			s.simMaxNodeBytes = perNode
+		}
+		if total > 0 {
+			s.simMaxTotalBytes = total
+		}
+	}
+}
+
+type terminalRegMeta struct {
+	sessionHash string
+	nodeID      string
+}
+
 // Service 承载远程节点工作台与交互终端业务。
 type Service struct {
-	terminals   sync.Map // *terminalRegistration -> 会话哈希
+	termMu              sync.Mutex
+	termRegs            map[*terminalRegistration]terminalRegMeta
+	termBySession       map[string]int
+	termByNode          map[string]int
+	maxTerminalsSession int
+	maxTerminalsNode    int
+	maxTerminalsGlobal  int
+	allowedWSOrigins    []string
+
+	execMu         sync.Mutex
+	execByNode     map[string]int
+	maxExecPerNode int
+
 	store       *db.Store
 	executor    NodeExecutor
 	defaultMode core.RuntimeMode
@@ -150,19 +238,31 @@ type Service struct {
 	bgWG         sync.WaitGroup
 	shuttingDown bool
 
-	simFilesMu    sync.Mutex
-	simFiles      map[string]map[string]*simFileEntry
-	simFilesOrder map[string]uint64
-	simFilesSeq   uint64
+	simFilesMu       sync.Mutex
+	simFiles         map[string]map[string]*simFileEntry
+	simFilesOrder    map[string]uint64
+	simFilesSeq      uint64
+	simMaxNodeBytes  int64
+	simMaxTotalBytes int64
 }
 
 // NewService 创建远程节点工作台服务实例。
 func NewService(store *db.Store, opts ...Option) *Service {
 	s := &Service{
-		store:       store,
-		defaultMode: core.ModeLive,
-		shutdownCh:  make(chan struct{}),
-		simFiles:    make(map[string]map[string]*simFileEntry),
+		termRegs:            make(map[*terminalRegistration]terminalRegMeta),
+		termBySession:       make(map[string]int),
+		termByNode:          make(map[string]int),
+		maxTerminalsSession: DefaultMaxTerminalsPerSession,
+		maxTerminalsNode:    DefaultMaxTerminalsPerNode,
+		maxTerminalsGlobal:  DefaultMaxTerminalsGlobal,
+		execByNode:          make(map[string]int),
+		maxExecPerNode:      DefaultMaxConcurrentExecPerNode,
+		store:               store,
+		defaultMode:         core.ModeLive,
+		shutdownCh:          make(chan struct{}),
+		simFiles:            make(map[string]map[string]*simFileEntry),
+		simMaxNodeBytes:     MaxSimBytesPerNode,
+		simMaxTotalBytes:    MaxSimTotalBytes,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -270,8 +370,40 @@ func (s *Service) GetNode(ctx context.Context, nodeID string) (NodeTarget, error
 	return n, nil
 }
 
+func (s *Service) acquireNodeExecSlot(nodeID string) bool {
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+	if s.execByNode == nil {
+		s.execByNode = make(map[string]int)
+	}
+	limit := s.maxExecPerNode
+	if limit <= 0 {
+		limit = DefaultMaxConcurrentExecPerNode
+	}
+	if s.execByNode[nodeID] >= limit {
+		return false
+	}
+	s.execByNode[nodeID]++
+	return true
+}
+
+func (s *Service) releaseNodeExecSlot(nodeID string) {
+	s.execMu.Lock()
+	if cur := s.execByNode[nodeID]; cur <= 1 {
+		delete(s.execByNode, nodeID)
+	} else {
+		s.execByNode[nodeID] = cur - 1
+	}
+	s.execMu.Unlock()
+}
+
 // ExecCode 在指定节点执行命令或脚本，并将标准输出、错误与耗时持久化到 workbench_executions。
 func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) (ExecutionRecord, error) {
+	return s.execCodeWithRecord(ctx, nodeID, req, req.Language, req.Code)
+}
+
+// execCodeWithRecord 将发往远端执行器的目录包装命令与落盘历史的用户原始命令分离，防止执行历史被包装脚本污染。
+func (s *Service) execCodeWithRecord(ctx context.Context, nodeID string, req ExecRequest, recordLang, recordCode string) (ExecutionRecord, error) {
 	node, err := s.GetNode(ctx, nodeID)
 	if err != nil {
 		return ExecutionRecord{}, err
@@ -290,6 +422,17 @@ func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) 
 	if lang != "bash" && lang != "python" {
 		return ExecutionRecord{}, fmt.Errorf("%w: 仅支持 bash 或 python 执行语言", ErrInvalidInput)
 	}
+	histLang := strings.ToLower(strings.TrimSpace(recordLang))
+	if histLang == "" {
+		histLang = lang
+	}
+	if histLang != "bash" && histLang != "python" {
+		return ExecutionRecord{}, fmt.Errorf("%w: 仅支持 bash 或 python 执行语言", ErrInvalidInput)
+	}
+	histCode := recordCode
+	if strings.TrimSpace(histCode) == "" {
+		histCode = code
+	}
 	timeoutSec := req.TimeoutSeconds
 	if timeoutSec <= 0 {
 		timeoutSec = DefaultExecTimeoutSec
@@ -305,12 +448,21 @@ func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) 
 	if mode == core.ModeLive && node.Mode == string(core.ModeSimulation) {
 		return ExecutionRecord{}, ErrSimulationNode
 	}
+	if !s.acquireNodeExecSlot(node.ID) {
+		return ExecutionRecord{}, ErrNodeExecBusy
+	}
+	defer s.releaseNodeExecSlot(node.ID)
+
 	started := time.Now()
 	var out ExecOutput
 
-	// BUG-V2-05：演练模式绝对优先走安全隔离沙箱回显，绝不误走真实远端 SSH/Colab 隧道导致报错
+	// 演练模式绝对优先走安全隔离沙箱回显，绝不误走真实远端隧道导致报错。
 	if mode == core.ModeSimulation {
-		out = simulateExec(node, lang, code)
+		if histLang == "python" {
+			out = simulateExec(node, "python", histCode)
+		} else {
+			out = simulateExec(node, lang, code)
+		}
 	} else if s.executor != nil {
 		out, err = s.executor.Exec(ctx, node, lang, code, time.Duration(timeoutSec)*time.Second)
 		if err != nil {
@@ -328,8 +480,8 @@ func (s *Service) ExecCode(ctx context.Context, nodeID string, req ExecRequest) 
 	rec := ExecutionRecord{
 		ID:         "wbe-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		NodeID:     node.ID,
-		Language:   lang,
-		Code:       code,
+		Language:   histLang,
+		Code:       histCode,
 		ExitCode:   out.ExitCode,
 		Stdout:     out.Stdout,
 		Stderr:     out.Stderr,

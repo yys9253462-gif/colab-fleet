@@ -243,6 +243,13 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 
 		// 3. 按账号分布（近 N 天窗口，统一 UTC 排序键表达式与当前口径隔离）。
 		hTimelineKey := utcTimelineKeyForColumn("h.created_at")
+		aliasOrderSQL := `ORDER BY (` + hTimelineKey + `) DESC, h.id DESC LIMIT 1`
+		accountOrderSQL := `ORDER BY s.consumed DESC, s.account_key, s.legacy_alias`
+		if s.store.Dialect == db.DialectPostgres {
+			// 关系型数据库本地化排序与字节序存在差异，补充字节序排序规则与精确路径保持一致。
+			aliasOrderSQL = `ORDER BY (` + hTimelineKey + `) COLLATE "C" DESC, h.id COLLATE "C" DESC LIMIT 1`
+			accountOrderSQL = `ORDER BY s.consumed DESC, s.account_key COLLATE "C", s.legacy_alias COLLATE "C"`
+		}
 		err = querySummaryRows(
 			ctx,
 			tx,
@@ -258,10 +265,10 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 			       CASE WHEN s.account_key = '' THEN s.legacy_alias ELSE COALESCE(NULLIF(a.alias, ''),
 			           (SELECT h.account_alias FROM ledger_records h
 			            WHERE h.account_id = s.account_key AND h.mode = ? AND (`+hTimelineKey+`) < ? AND h.account_alias <> ''
-			            ORDER BY (`+hTimelineKey+`) DESC, h.id DESC LIMIT 1), '') END,
+			            `+aliasOrderSQL+`), '') END,
 			       s.consumed, s.entries
 			FROM spend s LEFT JOIN accounts a ON a.id = s.account_key
-			ORDER BY s.consumed DESC, s.account_key, s.legacy_alias`,
+			`+accountOrderSQL,
 			func(rows *sql.Rows) error {
 				var st AccountSpendStat
 				if err := rows.Scan(&st.AccountID, &st.AccountAlias, &st.ConsumedCU, &st.RecordsCount); err != nil {
@@ -309,6 +316,10 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 		}
 		var account string
 		var pending []legacyEstimate
+		legacyOffsetOrderSQL := `ORDER BY account_id, (` + utcTimelineKeySQL + `), CASE WHEN cu_consumed>0 THEN 0 ELSE 1 END, id`
+		if s.store.Dialect == db.DialectPostgres {
+			legacyOffsetOrderSQL = `ORDER BY account_id COLLATE "C", (` + utcTimelineKeySQL + `) COLLATE "C", CASE WHEN cu_consumed>0 THEN 0 ELSE 1 END, id COLLATE "C"`
+		}
 		err = querySummaryRows(
 			ctx, tx,
 			`SELECT account_id,gpu_type,COALESCE(node_id,''),cu_consumed,created_at
@@ -316,7 +327,7 @@ func (s *Service) GetSummary(ctx context.Context, modeParam string, days int) (L
 	         WHERE mode=? AND `+utcTimelineWindowSQL+` AND balance_adjustment_cu=0
 	           AND account_id IS NOT NULL AND account_id<>''
 	           AND ((note LIKE ? AND cu_consumed>0) OR (note LIKE ? AND cu_consumed<0))
-	         ORDER BY account_id, (`+utcTimelineKeySQL+`), CASE WHEN cu_consumed>0 THEN 0 ELSE 1 END, id`,
+	         `+legacyOffsetOrderSQL,
 			func(rows *sql.Rows) error {
 				var id, gpu, node, stamp string
 				var amount float64

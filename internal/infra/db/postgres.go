@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 const (
@@ -63,7 +66,9 @@ func ValidatePostgresDSN(rawDSN string) (string, error) {
 	if _, err := parsePostgresAddress(cleaned); err != nil {
 		return "", err
 	}
-	return cleaned, nil
+	// pgx/v5 严格要求小写协议头，校验通过后将 :// 之前协议头归一化为小写再透传驱动。
+	scheme, tail, _ := strings.Cut(cleaned, "://")
+	return strings.ToLower(scheme) + "://" + tail, nil
 }
 
 // 标准库只解析单主机。用户信息和查询参数只解析一次，校验与脱敏共用同一份主机列表。
@@ -206,73 +211,129 @@ func maskNonPostgresDSN(cleaned string) string {
 	return cleaned
 }
 
-// maskLibpqPasswordKV 对 libpq 风格键值对连接串中的 password/passwd/pwd 键值（支持单引号、双引号及反斜杠转义）执行原地脱敏。
+// maskLibpqPasswordKV 对 libpq 风格键值对连接串中的 password/passwd/pwd/sslpassword 键值
+// （支持单双引号转义、无引号反斜杠转义及分号防截断）执行原地脱敏。
 func maskLibpqPasswordKV(s string) (string, bool) {
-	var out strings.Builder
-	out.Grow(len(s))
-	i := 0
-	n := len(s)
-	maskedAny := false
+	return core.MaskLibpqSecretKV(s, "***", true)
+}
 
+// applyPostgresReadOnlyGuard 为只读连接注入不可被覆盖的会话只读保护，
+// 并在检测到 target_session_attrs=read-write 校验器时降级为 primary 选路，避免默认只读事务被误判为只读从库。
+func applyPostgresReadOnlyGuard(config *pgx.ConnConfig) {
+	if config == nil {
+		return
+	}
+	if config.RuntimeParams == nil {
+		config.RuntimeParams = make(map[string]string)
+	}
+	// 清理大小写/连字符变体后统一强制开启 default_transaction_read_only，防止查询串参数覆盖。
+	for k, v := range config.RuntimeParams {
+		normKey := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(k)), "-", "_")
+		switch normKey {
+		case "default_transaction_read_only", "transaction_read_only":
+			delete(config.RuntimeParams, k)
+		case "options":
+			cleanedOpts := stripReadOnlyOverrideFromPGOptions(v)
+			if cleanedOpts == "" {
+				delete(config.RuntimeParams, k)
+			} else {
+				config.RuntimeParams[k] = cleanedOpts
+			}
+		}
+	}
+	config.RuntimeParams["default_transaction_read_only"] = "on"
+
+	// 高可用连接串携带 target_session_attrs=read-write 时，pgx 握手后执行 show transaction_read_only，
+	// 与 default_transaction_read_only=on 冲突导致连主库必败；降级为 primary（pg_is_in_recovery()）选路。
+	if config.ValidateConnect != nil &&
+		reflect.ValueOf(config.ValidateConnect).Pointer() == reflect.ValueOf(pgconn.ValidateConnectTargetSessionAttrsReadWrite).Pointer() {
+		config.ValidateConnect = pgconn.ValidateConnectTargetSessionAttrsPrimary
+	}
+}
+
+// splitPGOptions 按 PostgreSQL 启动参数 pg_split_opts 规则拆分 options 片段，保留原始片段文本同时解码转义内容用于识别。
+type pgOptionToken struct {
+	raw     string
+	decoded string
+}
+
+func splitPGOptions(raw string) []pgOptionToken {
+	var tokens []pgOptionToken
+	n := len(raw)
+	i := 0
 	for i < n {
-		// 复制分隔空白或分号。
-		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == ';') {
-			out.WriteByte(s[i])
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
 			i++
 		}
 		if i >= n {
 			break
 		}
-		keyStart := i
-		for i < n && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != ';' {
+		start := i
+		var dec strings.Builder
+		for i < n && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
+			if raw[i] == '\\' && i+1 < n {
+				i++
+				dec.WriteByte(raw[i])
+				i++
+				continue
+			}
+			dec.WriteByte(raw[i])
 			i++
 		}
-		key := s[keyStart:i]
-		wsStart := i
-		for i < n && (s[i] == ' ' || s[i] == '\t') {
+		tokens = append(tokens, pgOptionToken{
+			raw:     raw[start:i],
+			decoded: dec.String(),
+		})
+	}
+	return tokens
+}
+
+func isReadOnlyGUCName(name string) bool {
+	norm := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(name)), "-", "_")
+	return norm == "default_transaction_read_only" || norm == "transaction_read_only"
+}
+
+// stripReadOnlyOverrideFromPGOptions 剥离 options 中任何试图修改 default_transaction_read_only 或 transaction_read_only 的 -c/-- 选项，
+// 其余合法运行时参数（如 search_path、statement_timeout）原样保留。
+func stripReadOnlyOverrideFromPGOptions(raw string) string {
+	tokens := splitPGOptions(raw)
+	if len(tokens) == 0 {
+		return ""
+	}
+	kept := make([]string, 0, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		dec := tokens[i].decoded
+		if dec == "-c" && i+1 < len(tokens) {
+			nextDec := tokens[i+1].decoded
+			if guc, _, hasEq := strings.Cut(nextDec, "="); hasEq && isReadOnlyGUCName(guc) {
+				i++ // 跳过配对的 <guc>=<val>
+				continue
+			}
+			kept = append(kept, tokens[i].raw, tokens[i+1].raw)
 			i++
-		}
-		if i >= n || s[i] != '=' {
-			out.WriteString(s[keyStart:i])
 			continue
 		}
-		// 写入键名、等号前的空白、等号本身及等号后的空白。
-		out.WriteString(s[keyStart:wsStart])
-		out.WriteString(s[wsStart : i+1])
-		i++ // 跳过 '='
-		for i < n && (s[i] == ' ' || s[i] == '\t') {
-			out.WriteByte(s[i])
-			i++
+		if strings.HasPrefix(dec, "-c") && len(dec) > 2 {
+			if guc, _, hasEq := strings.Cut(dec[2:], "="); hasEq && isReadOnlyGUCName(guc) {
+				continue
+			}
 		}
-		valStart := i
-		if i < n && (s[i] == '\'' || s[i] == '"') {
-			quote := s[i]
-			i++
-			for i < n {
-				if s[i] == '\\' && i+1 < n {
-					i += 2
+		if strings.HasPrefix(dec, "--") && len(dec) > 2 {
+			body := dec[2:]
+			if guc, _, hasEq := strings.Cut(body, "="); hasEq {
+				if isReadOnlyGUCName(guc) {
 					continue
 				}
-				if s[i] == quote {
+			} else if isReadOnlyGUCName(body) {
+				if i+1 < len(tokens) {
 					i++
-					break
 				}
-				i++
-			}
-		} else {
-			for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != ';' {
-				i++
+				continue
 			}
 		}
-		lowerKey := strings.ToLower(strings.TrimSpace(key))
-		if lowerKey == "password" || lowerKey == "passwd" || lowerKey == "pwd" {
-			out.WriteString("***")
-			maskedAny = true
-		} else {
-			out.WriteString(s[valStart:i])
-		}
+		kept = append(kept, tokens[i].raw)
 	}
-	return out.String(), maskedAny
+	return strings.Join(kept, " ")
 }
 
 // OpenPostgres 使用 pgx/v5/stdlib 驱动连接外部 PostgreSQL，完成连接池调优、探针验活与顺序版本迁移。
@@ -293,7 +354,7 @@ func OpenPostgresWithOptions(ctx context.Context, dsn string, opts PostgresPoolO
 		return nil, fmt.Errorf("初始化 PostgreSQL 驱动连接失败（%s）", masked)
 	}
 	if opts.ReadOnly {
-		config.RuntimeParams["default_transaction_read_only"] = "on"
+		applyPostgresReadOnlyGuard(config)
 	}
 	conn := sql.OpenDB(rebindingConnector{stdlib.GetConnector(*config)})
 

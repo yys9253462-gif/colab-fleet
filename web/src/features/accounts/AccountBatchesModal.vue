@@ -14,6 +14,7 @@ import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vu
 import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatShortTime, maskAccountAlias } from "@/shared/utils/format";
+import { isAccountCooling } from "../racer/racerAccounts";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type AccountBatchesSummary = components["schemas"]["AccountBatchesSummary"];
@@ -382,8 +383,22 @@ function remainingPct(item: CUBatchOut): number {
   return Math.max(0, Math.min(100, Math.round(pct)));
 }
 
+const canConsumeInRacer = computed(() => {
+  const acc = props.account;
+  return Boolean(acc && acc.role !== "storage" && acc.active_gpu_count === 0 && acc.status === "active" && !isAccountCooling(acc));
+});
+
+const consumeButtonLabel = computed(() => {
+  const acc = props.account;
+  if (!acc) return "去消纳";
+  if (acc.active_gpu_count > 0) return "已有显卡";
+  if (isAccountCooling(acc)) return "冷却中";
+  if (acc.status !== "active") return "不可调度";
+  return "去消纳";
+});
+
 function goConsumeInRacer(): void {
-  if (!props.account || props.account.active_gpu_count > 0) return;
+  if (!canConsumeInRacer.value || !props.account) return;
   draftStore.setRacerDraft({
     gpuTiers: [props.account.recommended_gpu || "L4-24GB", "T4-16GB"],
     accountIds: [props.account.id],
@@ -432,11 +447,11 @@ function goConsumeInRacer(): void {
             v-if="displayTotals.expiring > 0 && account?.role !== 'storage'"
             type="button"
             class="batch-action inline-flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 font-medium text-amber-800 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-300"
-            :disabled="Boolean(account?.active_gpu_count)"
+            :disabled="!canConsumeInRacer"
             @click="goConsumeInRacer"
           >
             <Zap class="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            {{ account?.active_gpu_count ? "已有显卡" : "去消纳" }}
+            {{ consumeButtonLabel }}
           </button>
         </dt>
         <dd :class="{ 'text-amber-800 dark:text-amber-300': displayTotals.expiring > 0 }">

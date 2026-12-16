@@ -517,11 +517,20 @@ func stageDesktopUpdate(ctx context.Context, s core.Settings, store *db.Store, t
 	if err != nil {
 		return err
 	}
+	var renewedUntil int64
 	defer func() {
 		if !handedOff {
 			release()
+			if renewedUntil > 0 {
+				releasePanelRacesByLease(store, renewedUntil)
+			}
 		}
 	}()
+	// 挂起收敛可能耗时最长 4 分钟；备份前续期至当前时间后 5 分钟，确保快照与后续就绪窗内不会提前解冻抢跑。
+	renewedUntil, err = renewPanelRacesSuspension(ctx, store)
+	if err != nil {
+		return fmt.Errorf("续期已挂起抢卡任务租约失败：%w", err)
+	}
 	backup, err := os.MkdirTemp(filepath.Join(s.DataDir, "desktop-updates"), "backup-*")
 	if err != nil {
 		return err

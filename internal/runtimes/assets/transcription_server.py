@@ -1,9 +1,12 @@
 """内置语音转写服务端。有界并发闸门、分块流式写入受限私有临时文件、单缓冲零拷贝解码并仅绑定本机回环。"""
 import asyncio
+import io
 import os
+import selectors
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -87,7 +90,7 @@ def resolve_private_temp_dir(env=None):
         if d.is_symlink():
             raise RuntimeError("语音转写私有临时目录存在非法符号链接")
         if not d.exists():
-            d.mkdir(mode=0o700)
+            d.mkdir(mode=0o700, exist_ok=True)
         if d.is_symlink() or not d.is_dir() or (my_uid is not None and d.lstat().st_uid != my_uid):
             raise RuntimeError("语音转写私有临时目录属主异常")
     base = chain[-1]
@@ -244,38 +247,116 @@ def decode_file(audio_path, exc_cls=None, max_pcm_bytes=MAX_PCM_BYTES, timeout_s
         raise err_type(422, "无法解码录音，请检查格式或时长")
 
     pcm = bytearray()
-    deadline = time.monotonic() + float(timeout_s)
-    try:
-        assert proc.stdout is not None
-        while True:
-            if time.monotonic() > deadline:
-                proc.kill()
-                proc.wait(timeout=5)
-                raise err_type(422, "录音解码超时，请检查格式或缩短时长")
-            chunk = proc.stdout.read(UPLOAD_CHUNK_BYTES)
-            if not chunk:
-                break
-            pcm.extend(chunk)
-            if len(pcm) > max_pcm_bytes:
-                proc.kill()
-                proc.wait(timeout=5)
-                raise err_type(422, "需要有效录音，单次最长 2 小时")
-        rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
-    except err_type:
-        raise
-    except (subprocess.SubprocessError, OSError, ValueError):
+    timeout_val = max(0.05, float(timeout_s))
+    deadline = time.monotonic() + timeout_val
+    timed_out = threading.Event()
+    sel = None
+
+    def _stop_proc():
         try:
             proc.kill()
+        except Exception:
+            pass
+        try:
             proc.wait(timeout=5)
         except Exception:
             pass
+
+    def _on_timeout():
+        timed_out.set()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except Exception:
+            pass
+
+    watchdog = threading.Timer(timeout_val, _on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        assert proc.stdout is not None
+        step_bytes = min(UPLOAD_CHUNK_BYTES, 65536)
+        raw_fd = None
+        if os.name == "posix":
+            try:
+                raw_fd = proc.stdout.fileno()
+            except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+                raw_fd = None
+        if raw_fd is not None:
+            sel = selectors.DefaultSelector()
+            sel.register(raw_fd, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if timed_out.is_set() or remaining <= 0:
+                    _stop_proc()
+                    raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+                events = sel.select(timeout=remaining)
+                if not events:
+                    _stop_proc()
+                    raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+                chunk = os.read(raw_fd, step_bytes)
+                if timed_out.is_set():
+                    _stop_proc()
+                    raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+                if not chunk:
+                    break
+                pcm.extend(chunk)
+                if len(pcm) > max_pcm_bytes:
+                    _stop_proc()
+                    raise err_type(422, "需要有效录音，单次最长 2 小时")
+        else:
+            read_fn = getattr(proc.stdout, "read1", proc.stdout.read)
+            while True:
+                if timed_out.is_set() or time.monotonic() > deadline:
+                    _stop_proc()
+                    raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+                chunk = read_fn(step_bytes)
+                if timed_out.is_set():
+                    _stop_proc()
+                    raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+                if not chunk:
+                    break
+                pcm.extend(chunk)
+                if len(pcm) > max_pcm_bytes:
+                    _stop_proc()
+                    raise err_type(422, "需要有效录音，单次最长 2 小时")
+        if timed_out.is_set():
+            _stop_proc()
+            raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+        rem_wait = deadline - time.monotonic()
+        if rem_wait <= 0:
+            _stop_proc()
+            raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+        rc = proc.wait(timeout=rem_wait)
+    except err_type:
+        raise
+    except subprocess.TimeoutExpired:
+        _stop_proc()
+        raise err_type(422, "录音解码超时，请检查格式或缩短时长")
+    except (subprocess.SubprocessError, OSError, ValueError):
+        _stop_proc()
+        if timed_out.is_set():
+            raise err_type(422, "录音解码超时，请检查格式或缩短时长")
         raise err_type(422, "无法解码录音，请检查格式或时长")
     finally:
+        watchdog.cancel()
+        if sel is not None:
+            try:
+                sel.close()
+            except Exception:
+                pass
         if proc.stdout is not None:
             try:
                 proc.stdout.close()
             except OSError:
                 pass
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn) and poll_fn() is None:
+            _stop_proc()
 
     if rc != 0:
         raise err_type(422, "无法解码录音，请检查格式或时长")

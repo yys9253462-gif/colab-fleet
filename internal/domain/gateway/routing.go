@@ -34,6 +34,39 @@ func protocolToModality(protocol string) string {
 	}
 }
 
+// requestedProtocolModality 将请求协议或操作名归一化为细粒度模态，严格保留音频合成与语音转写子模态隔离。
+func requestedProtocolModality(protocol string) string {
+	p := strings.ToLower(strings.TrimSpace(protocol))
+	switch p {
+	case "audio-speech", "openai-audio":
+		return "audio-speech"
+	case "audio-transcriptions", "openai-transcription", "openai-audio-transcriptions":
+		return "audio-transcriptions"
+	default:
+		return protocolToModality(p)
+	}
+}
+
+// effectiveTargetModality 结合请求模态返回部署实际提供的能力模态（音频子模态下区分合成与转写）。
+func effectiveTargetModality(t RouteTarget, reqMod string) string {
+	actual := t.Modality
+	if (reqMod == "audio-speech" || reqMod == "audio-transcriptions") && actual == "audio" {
+		switch protocol := strings.ToLower(strings.TrimSpace(t.GatewayProtocol)); protocol {
+		case "audio-speech", "audio-transcriptions":
+			return protocol
+		case "openai-transcription", "openai-audio-transcriptions":
+			return "audio-transcriptions"
+		default:
+			// 历史内置音频部署通过 openai-audio 提供语音合成；自定义通用音频上游可同时承接合成与转写。
+			if t.builtinAudio {
+				return "audio-speech"
+			}
+			return reqMod
+		}
+	}
+	return actual
+}
+
 // modelNameMatchLevel 判断已部署模型名与请求模型名的匹配等级（3=完全一致，2=去组织前缀一致，1=忽略大小写子串，0=不匹配）。
 func modelNameMatchLevel(deployed, requested string) int {
 	d := strings.TrimSpace(deployed)
@@ -131,7 +164,11 @@ func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) 
 	if nodeID == "" {
 		return
 	}
-	cfg, _ := s.GetConfig(ctx)
+	cfgCtx := context.Background()
+	if ctx != nil {
+		cfgCtx = context.WithoutCancel(ctx)
+	}
+	cfg, _ := s.GetConfig(cfgCtx)
 	threshold := max(1, cfg.CircuitBreakerThreshold)
 	cooldown := time.Duration(max(5, cfg.CircuitBreakerCooldownSeconds)) * time.Second
 
@@ -142,6 +179,12 @@ func (s *Service) RecordNodeFailure(ctx context.Context, nodeID, reason string) 
 	if !ok {
 		st = &circuitState{}
 		s.circuits[nodeID] = st
+	}
+	// 节点已处于有效熔断打开期时，仅刷新最新故障记录与时间，绝不顺延既有 openUntil，防止在途旧长任务超时连环锁死节点。
+	if !st.openUntil.IsZero() && now.Before(st.openUntil) {
+		st.lastFailureAt = now
+		st.lastErrText = RedactSecretText(reason)
+		return
 	}
 	// 熔断冷却期满自动恢复或连续失败间隔超出冷却窗口时复位失败计数，杜绝恢复后单次抖动秒熔断与慢累积误伤。
 	if (!st.openUntil.IsZero() && !now.Before(st.openUntil)) ||
@@ -289,11 +332,11 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 	}
 
 	reqMod := strings.ToLower(strings.TrimSpace(requestedModality))
-	audioOperation := reqMod == "audio-speech" || reqMod == "audio-transcriptions"
 	cleanModel := strings.TrimSpace(modelName)
 
 	sameModMatched := make([]RouteTarget, 0)
 	otherModMatch := ""
+	otherBestLevel := 0
 
 	denied := false
 	bestLevel := 0
@@ -302,25 +345,11 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 		if lvl == 0 {
 			continue
 		}
-		// 全名不跨组织匹配。先按匹配等级分组，再在组内应用路由策略。
-		if lvl < 3 && strings.Contains(cleanModel, "/") && strings.Contains(t.ModelName, "/") {
+		// 带组织前缀的完整模型名严禁退化匹配跨组织或无组织短名部署，确保全名隔离契约。
+		if lvl < 3 && strings.Contains(cleanModel, "/") {
 			continue
 		}
-		actual := t.Modality
-		if audioOperation && actual == "audio" {
-			switch protocol := strings.ToLower(strings.TrimSpace(t.GatewayProtocol)); protocol {
-			case "audio-speech", "audio-transcriptions":
-				actual = protocol
-			case "openai-transcription", "openai-audio-transcriptions":
-				actual = "audio-transcriptions"
-			default:
-				// Historical built-ins used openai-audio for synthesis. Generic custom upstreams may serve both endpoints.
-				actual = reqMod
-				if t.builtinAudio {
-					actual = "audio-speech"
-				}
-			}
-		}
+		actual := effectiveTargetModality(t, reqMod)
 		if !keyAllowsModelName(allowed, t.ModelName) {
 			// 未授权的异模态节点和无组织短名不能证明所请求的完整模型存在。
 			if actual == reqMod && (!strings.Contains(cleanModel, "/") || strings.Contains(t.ModelName, "/")) {
@@ -337,12 +366,22 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 				sameModMatched = sameModMatched[:0]
 			}
 			sameModMatched = append(sameModMatched, t)
-		} else if otherModMatch == "" {
+		} else if lvl > otherBestLevel {
+			// 为异模态候选维护最高匹配等级，确保精确匹配优先于短名匹配。
+			otherBestLevel = lvl
 			otherModMatch = actual
 		}
 	}
 
 	if len(sameModMatched) == 0 {
+		// 受限密钥以短名命中已授权异模态时，优先报告跨模态错误，防止被未授权他组织节点抢答 403 形成存在性侧信道。
+		if otherModMatch != "" && !strings.Contains(cleanModel, "/") {
+			return nil, cfg.RoutingStrategy, &ModalityMismatchError{
+				Model:             cleanModel,
+				RequestedModality: reqMod,
+				ActualModality:    otherModMatch,
+			}
+		}
 		if denied {
 			return nil, cfg.RoutingStrategy, ErrModelNotAllowed
 		}
@@ -354,6 +393,28 @@ func (s *Service) resolveModelTargetsWithConfig(ctx context.Context, cfg Gateway
 			}
 		}
 		return nil, cfg.RoutingStrategy, fmt.Errorf("%w：%s", ErrModelNotFound, cleanModel)
+	}
+
+	// 短名匹配筛选后若仍包含多个不同组织的规范全名，拒绝静默混池并提示客户端指定完整名称。
+	if bestLevel < 3 && len(sameModMatched) > 1 {
+		distinct := make(map[string]string, len(sameModMatched))
+		for _, t := range sameModMatched {
+			canon := strings.ToLower(strings.TrimSpace(t.ModelName))
+			if _, exists := distinct[canon]; !exists {
+				distinct[canon] = strings.TrimSpace(t.ModelName)
+			}
+		}
+		if len(distinct) > 1 {
+			candidates := make([]string, 0, len(distinct))
+			for _, name := range distinct {
+				candidates = append(candidates, name)
+			}
+			sort.Strings(candidates)
+			return nil, cfg.RoutingStrategy, &AmbiguousModelError{
+				Model:      cleanModel,
+				Candidates: candidates,
+			}
+		}
 	}
 
 	healthy := make([]RouteTarget, 0, len(sameModMatched))
@@ -417,10 +478,18 @@ func (s *Service) ListAvailableModels(ctx context.Context) ([]OpenAIModelObject,
 		return nil, err
 	}
 	nowUnix := time.Now().Unix()
-	seen := make(map[string]bool)
+	type modelModalityKey struct {
+		model    string
+		modality string
+	}
+	seen := make(map[modelModalityKey]bool)
 	out := make([]OpenAIModelObject, 0, len(all))
 	for _, t := range all {
-		key := strings.ToLower(t.ModelName)
+		// 按 (模型名小写, 模态) 组合去重，避免同名异模态部署被静默吞掉导致对应作用域密钥不可见。
+		key := modelModalityKey{
+			model:    strings.ToLower(strings.TrimSpace(t.ModelName)),
+			modality: strings.ToLower(strings.TrimSpace(t.Modality)),
+		}
 		if seen[key] {
 			continue
 		}
@@ -457,7 +526,8 @@ func (s *Service) resolveEndpoint(ctx context.Context, target RouteTarget) (stri
 		return "", fmt.Errorf("节点「%s」尚未就绪可用推理访问端点", target.NodeID)
 	}
 	u, err := url.Parse(base)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || u.Opaque != "" || strings.ContainsAny(base, "?#") {
 		return "", fmt.Errorf("推理端点格式无效")
 	}
 	host := strings.ToLower(strings.TrimRight(u.Hostname(), "."))
@@ -508,12 +578,16 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 	// BUG-88 核心铁律：若指定了模型且已匹配到部署，只定向探测这 1 个节点，绝不扫描全池其他无关节点。
 	var probeTargets []RouteTarget
 	if cleanModel != "" {
+		wantMod := ""
+		if !strings.EqualFold(cleanProto, "auto") {
+			wantMod = requestedProtocolModality(cleanProto)
+		}
 		best := 0
 		for _, t := range all {
-			if !strings.EqualFold(cleanProto, "auto") && t.Modality != protocolToModality(cleanProto) {
+			if wantMod != "" && effectiveTargetModality(t, wantMod) != wantMod {
 				continue
 			}
-			if lvl := modelNameMatchLevel(t.ModelName, cleanModel); lvl > best && (lvl == 3 || !strings.Contains(cleanModel, "/") || !strings.Contains(t.ModelName, "/")) {
+			if lvl := modelNameMatchLevel(t.ModelName, cleanModel); lvl > best && (lvl == 3 || !strings.Contains(cleanModel, "/")) {
 				best = lvl
 				probeTargets = []RouteTarget{t}
 				res.MatchedModel = t.ModelName
@@ -527,9 +601,9 @@ func (s *Service) PingGateway(ctx context.Context, model, protocol string) (Gate
 			return res, nil
 		}
 	} else if !strings.EqualFold(cleanProto, "auto") {
-		wantModality := protocolToModality(cleanProto)
+		wantMod := requestedProtocolModality(cleanProto)
 		for _, t := range all {
-			if t.Modality == wantModality || strings.EqualFold(t.GatewayProtocol, cleanProto) {
+			if effectiveTargetModality(t, wantMod) == wantMod {
 				probeTargets = append(probeTargets, t)
 			}
 		}

@@ -22,13 +22,46 @@ func WithCLIAllocationTracking(ctx context.Context) context.Context {
 	return context.WithValue(ctx, cliTrackingKey{}, &sync.Map{})
 }
 
-// 每个账号的字段只在该账号 CLI 文件锁内读写。账号目录复用时必须再次核对身份。
+// 每个账号的字段由互斥锁保护，确保在 Go 内存模型与并发检测下具备明确同步边界。账号目录复用时必须再次核对身份。
 type cliLateGuard struct {
-	owner     string
-	prior     map[string]string
-	pending   map[string]string // 已经连续复核无新增的申请名称及所请求的加速器
-	remaining map[string]int    // 无名回执仅消耗同档名额，不猜测它对应哪一路
-	overflow  bool
+	mu          sync.Mutex
+	owner       string
+	prior       map[string]string
+	pending     map[string]string // 已经连续复核无新增的申请名称及所请求的加速器
+	remaining   map[string]int    // 无名回执仅消耗同档名额，不猜测它对应哪一路
+	overflow    bool
+	poolMutated bool // 登记超时后本任务是否已合法接受新卡入池
+}
+
+func (g *cliLateGuard) hasPending() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.pending) > 0 || g.overflow
+}
+
+// recordAccepted 在确认本次合法新卡归属后同步登记进 prior 基线，避免跨轮被冻结旧基线误判冲突，
+// 同时标记卡池已发生合法变更，禁止后续仅凭卡型名额盲停无名 [?] 实例。
+func (g *cliLateGuard) recordAccepted(p *CLIProfile, s CLIListedSession) {
+	if g == nil || p == nil || s.Endpoint == "" || s.Name == "" {
+		return
+	}
+	owner := p.initialIdentity.Load()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.pending) == 0 {
+		return
+	}
+	if owner == nil || !strings.EqualFold(*owner, g.owner) {
+		return
+	}
+	if g.prior == nil {
+		g.prior = map[string]string{}
+	}
+	g.prior[s.Endpoint] = s.Name
+	g.poolMutated = true
 }
 
 func (p *CLIProfile) lateGuard(ctx context.Context) *cliLateGuard {
@@ -48,11 +81,17 @@ func (g *cliLateGuard) remember(p *CLIProfile, b *cliBillingBaseline, names map[
 	if owner == nil {
 		return
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if len(g.pending) == 0 {
 		g.owner = *owner
-		g.prior = b.known
+		g.prior = maps.Clone(b.known)
+		if g.prior == nil {
+			g.prior = map[string]string{}
+		}
 		g.pending = map[string]string{}
 		g.remaining = map[string]int{}
+		g.poolMutated = false
 	}
 	for name, accel := range names {
 		if _, seen := g.pending[name]; seen {
@@ -70,6 +109,12 @@ func (g *cliLateGuard) remember(p *CLIProfile, b *cliBillingBaseline, names map[
 // 同一任务中，明确别名必须来自本次超时申请。无名实例按同一账号和卡型的剩余名额判断。
 // 整份清单须先一致，任何一台归属冲突、卡型超额或旧端点消失时均不执行停卡。
 func (g *cliLateGuard) candidates(rows []CLIListedSession) ([]CLIListedSession, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.candidatesLocked(rows)
+}
+
+func (g *cliLateGuard) candidatesLocked(rows []CLIListedSession) ([]CLIListedSession, error) {
 	remaining := maps.Clone(g.remaining)
 	var matched []CLIListedSession
 	for _, s := range rows {
@@ -78,6 +123,10 @@ func (g *cliLateGuard) candidates(rows []CLIListedSession) ([]CLIListedSession, 
 				return nil, errCLIWrongSession
 			}
 			continue
+		}
+		// 跨轮已发生合法卡池变更时，禁止仅凭卡型名额盲停无名 [?] 实例，交由人工或持久复核处理。
+		if s.Name == "" && g.poolMutated {
+			return nil, errCLIWrongSession
 		}
 		accel := strings.ToUpper(s.Accelerator)
 		if !cliEndpointValue.MatchString(s.Endpoint) || remaining[accel] <= 0 || (s.Name != "" && g.pending[s.Name] != accel) {
@@ -92,7 +141,7 @@ func (g *cliLateGuard) candidates(rows []CLIListedSession) ([]CLIListedSession, 
 	return matched, nil
 }
 
-func (g *cliLateGuard) confirmed(s CLIListedSession) {
+func (g *cliLateGuard) confirmedLocked(s CLIListedSession) {
 	accel := strings.ToUpper(s.Accelerator)
 	if s.Name != "" {
 		delete(g.pending, s.Name)
@@ -105,14 +154,21 @@ func (g *cliLateGuard) confirmed(s CLIListedSession) {
 }
 
 func (g *cliLateGuard) clean(ctx context.Context, p *CLIProfile, dial DialContextFunc, rows []CLIListedSession, local map[string]CLIListedSession, receipt *AllocationReceipt) ([]CLIListedSession, error) {
-	if g == nil || len(g.pending) == 0 {
+	if g == nil {
+		return rows, nil
+	}
+	owner := p.initialIdentity.Load()
+	g.mu.Lock()
+	if len(g.pending) == 0 && !g.overflow {
+		g.mu.Unlock()
 		return rows, nil
 	}
 	if g.overflow {
+		g.mu.Unlock()
 		return nil, errCLIWrongSession
 	}
-	owner := p.initialIdentity.Load()
 	if owner == nil || !strings.EqualFold(*owner, g.owner) {
+		g.mu.Unlock()
 		return nil, errCLIWrongSession
 	}
 	// CLI sessions 可能自动裁掉别名。只在本地落盘的迟到会话不能被当成已知基线。
@@ -121,10 +177,12 @@ func (g *cliLateGuard) clean(ctx context.Context, p *CLIProfile, dial DialContex
 			continue
 		}
 		if ok, err := cliOwner(rows, name, item.Endpoint); err != nil || !ok {
+			g.mu.Unlock()
 			return nil, errCLIWrongSession
 		}
 	}
-	matched, err := g.candidates(rows)
+	matched, err := g.candidatesLocked(rows)
+	g.mu.Unlock()
 	if err != nil || len(matched) == 0 {
 		return rows, err
 	}
@@ -146,7 +204,12 @@ func (g *cliLateGuard) clean(ctx context.Context, p *CLIProfile, dial DialContex
 		if err := p.stopOnRouteLocked(check, s.Name, s.Endpoint, dial); err != nil {
 			return nil, err
 		}
-		g.confirmed(s)
+		g.mu.Lock()
+		g.confirmedLocked(s)
+		g.mu.Unlock()
+		if local != nil && s.Name != "" && local[s.Name].Endpoint == s.Endpoint {
+			delete(local, s.Name)
+		}
 		if receipt != nil {
 			receipt.LateReleases = append(receipt.LateReleases, s)
 		}
@@ -155,6 +218,8 @@ func (g *cliLateGuard) clean(ctx context.Context, p *CLIProfile, dial DialContex
 	if err != nil {
 		return nil, err
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	for _, s := range fresh {
 		if name, known := g.prior[s.Endpoint]; !known || s.Name != name {
 			return nil, errCLIWrongSession

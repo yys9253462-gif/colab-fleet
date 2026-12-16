@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
@@ -45,6 +44,23 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 	if settingsView.Webhooks == nil {
 		snap.Warnings = append(snap.Warnings, "已跳过告警通道配置：已存 JSON 无法解析为通道列表。")
 	}
+	// 与恢复预校验保持同一口径，跳过历史脏设置字段并记录警告，避免整份快照无法恢复。
+	if issue := validateBackupSiteTitle(snap.Settings.SiteTitle); issue != "" {
+		snap.Settings.SiteTitle = ""
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("已跳过系统设置中的站点标题，%s。", issue))
+	}
+	if issue := validateBackupMode(snap.Settings.Mode); issue != "" {
+		snap.Settings.Mode = ""
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("已跳过系统设置中的运行模式，%s。", issue))
+	}
+	if issue := validateBackupReconcileInterval(snap.Settings.BillingReconcileIntervalSeconds); issue != "" {
+		snap.Settings.BillingReconcileIntervalSeconds = 0
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("已跳过系统设置中的账单对账周期，%s。", issue))
+	}
+	if issue := validateBackupKeepAliveInterval(snap.Settings.KeepAliveDefaultIntervalSeconds); issue != "" {
+		snap.Settings.KeepAliveDefaultIntervalSeconds = 0
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("已跳过系统设置中的默认保活周期，%s。", issue))
+	}
 
 	// 尚未设置网关策略时沿用与推理网关相同的默认值。
 	gw := BackupGatewayConfigSection{
@@ -61,10 +77,12 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return RedactedBackupSnapshot{}, fmt.Errorf("读取网关策略失败: %w", err)
 	}
-	if normalized, ok := core.NormalizeRoutingStrategy(gw.RoutingStrategy); ok {
+	if normalized, issue := validateBackupGatewayConfig(gw); issue != "" {
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("已跳过网关策略配置，%s。", issue))
+	} else {
 		gw.RoutingStrategy = normalized
+		snap.GatewayConfig = &gw
 	}
-	snap.GatewayConfig = &gw
 
 	snap.RacerPresets, err = readBackupItems(ctx, reader, &snap.Warnings, `
 		SELECT id, name, description, gpu_tiers_json, min_vram_gb, COALESCE(account_ids_json, '[]'), poll_interval_seconds, max_rounds, continuous
@@ -100,14 +118,21 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 			if issue := item.restoreIssue(); issue != "" {
 				return backupRowWarning("工作台书签", item.ID, issue), nil
 			}
+			if normCat, ok := normalizeBackupSnippetCategory(item.Category); ok {
+				item.Category = normCat
+			}
 			changed := false
-			for _, field := range []*string{&item.Title, &item.Command, &item.Description, &item.Category} {
+			for _, field := range []*string{&item.Title, &item.Command, &item.Description} {
 				if clean, hit := sanitizeBackupString(*field); hit {
 					changed = true
 					*field = clean
 				}
 			}
 			if changed {
+				// 脱敏替换占位文本可能微调字符长度，复核单行校验确保导出快照可恢复。
+				if issue := item.restoreIssue(); issue != "" {
+					return backupRowWarning("工作台书签", item.ID, issue), nil
+				}
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("工作台书签 %q 中的疑似凭据已隐藏，恢复后请核对命令。", item.ID))
 			}
 			return "", nil
@@ -135,12 +160,23 @@ func (s *Service) ExportBackup(ctx context.Context, actor string) (RedactedBacku
 		if issue := item.restoreIssue(); issue != "" {
 			return backupRowWarning("自定义配方", item.ID, issue), nil
 		}
-		// 严格履行 redacted=true 安全契约：导出自定义配方时对 workflow_json 与 extracted_params 执行凭据脱敏。
+		// 严格履行已脱敏导出安全契约：同步对名称、说明、来源链接、工作流与提取参数执行凭据脱敏。
+		textRedacted := false
+		for _, field := range []*string{&item.Name, &item.Description, &item.SourceURL} {
+			if clean, hit := sanitizeBackupString(*field); hit {
+				textRedacted = true
+				*field = clean
+			}
+		}
 		wfClean, wfRedacted := sanitizeBackupWorkflow(item.Workflow)
 		epClean, epRedacted := sanitizeBackupExtractedParams(item.ExtractedParams)
 		item.Workflow = wfClean
 		item.ExtractedParams = epClean
-		if wfRedacted || epRedacted {
+		if textRedacted || wfRedacted || epRedacted {
+			// 脱敏替换占位文本可能引起字节长度上涨，复核单行恢复校验确保导出快照必然可恢复。
+			if issue := item.restoreIssue(); issue != "" {
+				return backupRowWarning("自定义配方", item.ID, issue), nil
+			}
 			snap.Warnings = append(snap.Warnings, fmt.Sprintf("已对自定义配方 %q 中的敏感凭据字段执行脱敏处理。", item.ID))
 		}
 		return "", nil
@@ -209,40 +245,26 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 
 	// 阶段一：全量静态预校验（零写库，任何异常立即返回 400 杜绝半落库撕裂）。
 	if snap.Settings != nil {
-		if hasDisallowedBackupControl(snap.Settings.SiteTitle, false) {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 站点标题包含非法控制字符", ErrInvalidLedgerInput)
+		if issue := validateBackupSiteTitle(snap.Settings.SiteTitle); issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: %s", ErrInvalidLedgerInput, issue)
 		}
-		if utf8.RuneCountInString(snap.Settings.SiteTitle) > 60 {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 站点标题不能超过 60 个字符", ErrInvalidLedgerInput)
+		if issue := validateBackupMode(snap.Settings.Mode); issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照%s：%s", ErrInvalidLedgerInput, issue, strings.ToLower(strings.TrimSpace(snap.Settings.Mode)))
 		}
-		m := strings.ToLower(strings.TrimSpace(snap.Settings.Mode))
-		if m != "" && m != "live" && m != "simulation" {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 快照运行模式不合法：%s", ErrInvalidLedgerInput, m)
+		if issue := validateBackupReconcileInterval(snap.Settings.BillingReconcileIntervalSeconds); issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照%s", ErrInvalidLedgerInput, issue)
 		}
-		if snap.Settings.BillingReconcileIntervalSeconds != 0 &&
-			(snap.Settings.BillingReconcileIntervalSeconds < 60 || snap.Settings.BillingReconcileIntervalSeconds > 86400) {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 快照对账周期超出 60~86400 合法范围", ErrInvalidLedgerInput)
-		}
-		if snap.Settings.KeepAliveDefaultIntervalSeconds != 0 &&
-			(snap.Settings.KeepAliveDefaultIntervalSeconds < 60 || snap.Settings.KeepAliveDefaultIntervalSeconds > 1800) {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 快照默认保活周期超出 60~1800 合法范围", ErrInvalidLedgerInput)
+		if issue := validateBackupKeepAliveInterval(snap.Settings.KeepAliveDefaultIntervalSeconds); issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照%s", ErrInvalidLedgerInput, issue)
 		}
 	}
 
 	var normalizedStrategy string
 	if snap.GatewayConfig != nil {
-		gw := snap.GatewayConfig
-		var ok bool
-		normalizedStrategy, ok = core.NormalizeRoutingStrategy(gw.RoutingStrategy)
-		if !ok {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 快照网关路由策略不受支持：%s", ErrInvalidLedgerInput, gw.RoutingStrategy)
-		}
-		// 与网关配置接口的上下限保持一致，防止导入手改快照造成重试风暴或超长超时。
-		if gw.CircuitBreakerThreshold < 1 || gw.CircuitBreakerThreshold > 50 ||
-			gw.CircuitBreakerCooldownSeconds < 5 || gw.CircuitBreakerCooldownSeconds > 3600 ||
-			gw.MaxRetries < 0 || gw.MaxRetries > 10 ||
-			gw.TimeoutSeconds < 5 || gw.TimeoutSeconds > 3600 {
-			return BackupRestoreResult{}, fmt.Errorf("%w: 快照网关熔断或超时参数越界", ErrInvalidLedgerInput)
+		var issue string
+		normalizedStrategy, issue = validateBackupGatewayConfig(*snap.GatewayConfig)
+		if issue != "" {
+			return BackupRestoreResult{}, fmt.Errorf("%w: 快照%s", ErrInvalidLedgerInput, issue)
 		}
 	}
 
@@ -449,9 +471,9 @@ func (s *Service) RestoreBackup(ctx context.Context, snap RedactedBackupSnapshot
 			for _, sn := range snap.WorkbenchSnippets {
 				cleanID := strings.TrimSpace(sn.ID)
 				cleanTitle := strings.TrimSpace(sn.Title)
-				cat := strings.ToLower(strings.TrimSpace(sn.Category))
-				if cat == "" {
-					cat = "general"
+				cat, ok := normalizeBackupSnippetCategory(sn.Category)
+				if !ok {
+					return fmt.Errorf("%w: 工作台命令书签分类不在合法白名单内", ErrInvalidLedgerInput)
 				}
 				if _, execErr := tx.ExecContext(
 					ctx,

@@ -96,17 +96,99 @@ function estimateTextTokens(text: string): number {
   return Math.ceil(cjk / 1.5 + other / 3.8);
 }
 
-const contextStats = computed(() => {
-  const turns = messages.value.filter((m) => m.role === "user").length;
-  let chars = systemPrompt.value.trim().length + inputText.value.trim().length;
-  let tokens =
-    (systemPrompt.value.trim() ? estimateTextTokens(systemPrompt.value.trim()) + 4 : 0) +
-    (inputText.value.trim() ? estimateTextTokens(inputText.value.trim()) : 0);
-  for (const m of messages.value) {
-    const body = `${m.content || ""}${m.reasoning || ""}`;
-    chars += body.length;
-    tokens += estimateTextTokens(body) + 4;
+const messageTokenCache = new Map<string, { text: string; chars: number; tokens: number }>();
+
+function formatToolCallsContextSummary(toolCalls: NonNullable<ChatMessage["toolCalls"]>): string {
+  return toolCalls
+    .map((tc) => `[工具调用 ${tc.name || "未命名函数"}] ${tc.argumentsText || "{}"}`)
+    .join("\n");
+}
+
+// 仅统计实际随请求发往上游的文本，剔除不发送的思考链（reasoning）。
+function messageContextText(m: ChatMessage): string {
+  if (m.content) return m.content;
+  if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+    return formatToolCallsContextSummary(m.toolCalls);
   }
+  return "";
+}
+
+function measureSettledMessage(m: ChatMessage): { chars: number; tokens: number } {
+  const text = messageContextText(m);
+  if (!text) return { chars: 0, tokens: 0 };
+  const cached = messageTokenCache.get(m.id);
+  if (cached && cached.text === text) {
+    return cached;
+  }
+  const next = { text, chars: text.length, tokens: estimateTextTokens(text) + 4 };
+  messageTokenCache.set(m.id, next);
+  return next;
+}
+
+// 已定稿历史消息单独缓存：按键输入或流式更新末条回复时不重扫历史。
+const settledHistoryStats = computed(() => {
+  const list = messages.value;
+  const end = streaming.value && list.length > 0 ? list.length - 1 : list.length;
+  let turns = 0;
+  let chars = 0;
+  let tokens = 0;
+  const activeIds = new Set<string>();
+  for (let i = 0; i < end; i += 1) {
+    const m = list[i];
+    activeIds.add(m.id);
+    if (m.role === "user") turns += 1;
+    const stat = measureSettledMessage(m);
+    chars += stat.chars;
+    tokens += stat.tokens;
+  }
+  if (messageTokenCache.size > activeIds.size + 16) {
+    for (const id of messageTokenCache.keys()) {
+      if (!activeIds.has(id)) messageTokenCache.delete(id);
+    }
+  }
+  return { turns, chars, tokens };
+});
+
+const streamingTailStats = computed(() => {
+  const list = messages.value;
+  if (!streaming.value || list.length === 0) return { turns: 0, chars: 0, tokens: 0 };
+  const tail = list[list.length - 1];
+  const text = messageContextText(tail);
+  return {
+    turns: tail.role === "user" ? 1 : 0,
+    chars: text.length,
+    tokens: text ? estimateTextTokens(text) + 4 : 0
+  };
+});
+
+const systemPromptStats = computed(() => {
+  const trimmed = systemPrompt.value.trim();
+  return {
+    chars: trimmed.length,
+    tokens: trimmed ? estimateTextTokens(trimmed) + 4 : 0
+  };
+});
+
+const inputStats = computed(() => {
+  const trimmed = inputText.value.trim();
+  return {
+    chars: trimmed.length,
+    tokens: trimmed ? estimateTextTokens(trimmed) : 0
+  };
+});
+
+const contextStats = computed(() => {
+  const turns = settledHistoryStats.value.turns + streamingTailStats.value.turns;
+  const chars =
+    systemPromptStats.value.chars +
+    inputStats.value.chars +
+    settledHistoryStats.value.chars +
+    streamingTailStats.value.chars;
+  const tokens =
+    systemPromptStats.value.tokens +
+    inputStats.value.tokens +
+    settledHistoryStats.value.tokens +
+    streamingTailStats.value.tokens;
   const tokenLabel = tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : String(tokens);
   return { turns, chars, tokens, tokenLabel };
 });
@@ -183,39 +265,68 @@ function toggleReasoning(msg: ChatMessage): void {
   msg.reasoningOpen = !msg.reasoningOpen;
 }
 
-async function sendMessage(overrideText?: string, skipPushUser = false): Promise<void> {
-  const prompt = (overrideText ?? inputText.value).trim();
-  if (!prompt || streaming.value) return;
+interface ValidatedSendParams {
+  model: string;
+  requestKey: string;
+  parsedTemp: number | undefined;
+  parsedTopP: number | undefined;
+  parsedMaxTokens: number | undefined;
+}
+
+interface RequestChatMessage {
+  role: string;
+  content: string;
+  tool_calls?: Array<{
+    id: string;
+    type: "function";
+    function: {
+      name: string;
+      arguments: string;
+    };
+  }>;
+}
+
+function validateSendPreconditions(): ValidatedSendParams | null {
   missingKeyError.value = false;
   deniedKey.value = false;
   const model = props.model.trim();
   const requestKey = props.apiKey.trim();
-  const sameTarget = () => props.model.trim() === model && props.apiKey.trim() === requestKey;
   if (!model) {
     errorText.value = "请先在上方选择或输入目标在线模型标识";
-    return;
+    return null;
   }
   if (!requestKey) {
     missingKeyError.value = true;
     errorText.value = "当前尚未配置统一网关接口密钥，点击右侧按钮即可一键签发临时会话密钥。";
-    return;
+    return null;
   }
 
   const parsedTemp = temperatureInput.value === "" ? undefined : Number(temperatureInput.value);
   if (parsedTemp !== undefined && (!Number.isFinite(parsedTemp) || parsedTemp < 0 || parsedTemp > 2)) {
     errorText.value = "采样温度须在 0 ~ 2 之间，留空则跟随在线模型热调默认。";
-    return;
+    return null;
   }
   const parsedTopP = topPInput.value === "" ? undefined : Number(topPInput.value);
   if (parsedTopP !== undefined && (!Number.isFinite(parsedTopP) || parsedTopP <= 0 || parsedTopP > 1)) {
     errorText.value = "核采样（Top-P）须在 0 ~ 1 之间（不含 0），留空则跟随在线模型热调默认。";
-    return;
+    return null;
   }
   const parsedMaxTokens = maxTokensInput.value === "" ? undefined : Math.round(Number(maxTokensInput.value));
   if (parsedMaxTokens !== undefined && (!Number.isFinite(parsedMaxTokens) || parsedMaxTokens < 1)) {
     errorText.value = "最大输出词元数须为正整数，留空则不截断输出。";
-    return;
+    return null;
   }
+
+  return { model, requestKey, parsedTemp, parsedTopP, parsedMaxTokens };
+}
+
+async function sendMessage(overrideText?: string, skipPushUser = false): Promise<void> {
+  const prompt = (overrideText ?? inputText.value).trim();
+  if (!prompt || streaming.value) return;
+  const validated = validateSendPreconditions();
+  if (!validated) return;
+  const { model, requestKey, parsedTemp, parsedTopP, parsedMaxTokens } = validated;
+  const sameTarget = () => props.model.trim() === model && props.apiKey.trim() === requestKey;
 
   errorText.value = "";
   editingMsgId.value = null;
@@ -244,12 +355,32 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
   messages.value.push(assistantMsg);
   scheduleScrollToBottom(true);
 
-  const reqMessages: Array<{ role: string; content: string }> = [];
+  const reqMessages: RequestChatMessage[] = [];
   if (systemPrompt.value.trim()) {
     reqMessages.push({ role: "system", content: systemPrompt.value.trim() });
   }
   for (const m of messages.value.slice(0, -1)) {
     if (m.role === "assistant" && !m.content && !m.toolCalls?.length) continue;
+    if (m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0) {
+      const content =
+        m.content ||
+        m.toolCalls
+          .map((tc) => `[工具调用 ${tc.name || "未命名函数"}] ${tc.argumentsText || "{}"}`)
+          .join("\n");
+      reqMessages.push({
+        role: "assistant",
+        content,
+        tool_calls: m.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: "function",
+          function: {
+            name: tc.name,
+            arguments: tc.argumentsText
+          }
+        }))
+      });
+      continue;
+    }
     reqMessages.push({ role: m.role, content: m.content });
   }
 
@@ -311,18 +442,29 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
       if (toolCalls) assistantMsg.toolCalls = toolCalls.map(call => ({ ...call }));
       scheduleScrollToBottom();
     };
-    // abort 事件同步派发，此时控制器仍归本次请求所有。先冲刷末帧，再允许下一轮接管。
+    // abort 事件同步派发，此时控制器仍归本次请求所有。先由 readChatReply 同步冲刷挂起前缀与思考耗时，再冲刷末帧，最后才允许下一轮接管。
     const flush = () => {
       if (frame) cancelAnimationFrame(frame);
       buffer.isThinking = false;
       if (myCtrl.signal.aborted) buffer.interrupted = true;
       paint();
     };
-    myCtrl.signal.addEventListener("abort", flush, { once: true });
-    try {
-      await readChatReply(res, buffer, started, () => {
+    const replyPromise = readChatReply(
+      res,
+      buffer,
+      started,
+      () => {
         if (!frame && !myCtrl.signal.aborted && !isUnmounted) frame = requestAnimationFrame(paint);
-      });
+      },
+      myCtrl.signal
+    );
+    if (myCtrl.signal.aborted) flush();
+    else myCtrl.signal.addEventListener("abort", flush, { once: true });
+    try {
+      await replyPromise;
+    } catch (streamErr) {
+      buffer.interrupted = true;
+      throw streamErr;
     } finally {
       myCtrl.signal.removeEventListener("abort", flush);
       if (!myCtrl.signal.aborted) flush();
@@ -345,6 +487,7 @@ async function sendMessage(overrideText?: string, skipPushUser = false): Promise
     }
   } catch (err) {
     if (isUnmounted || myCtrl.signal.aborted || abortCtrl !== myCtrl) return;
+    myCtrl.abort();
     if (sameTarget() && !(err instanceof DOMException && err.name === "AbortError")) errorText.value = translateNetworkError(err);
     if (!assistantMsg.content && !assistantMsg.reasoning && !assistantMsg.toolCalls?.length) {
       messages.value = messages.value.filter(m => m !== assistantMsg);
@@ -364,6 +507,8 @@ function regenerateLastAssistant(): void {
   const last = messages.value[messages.value.length - 1];
   const prev = messages.value[messages.value.length - 2];
   if (last.role !== "assistant" || prev.role !== "user") return;
+  if (!prev.content.trim()) return;
+  if (!validateSendPreconditions()) return;
   messages.value.pop();
   void sendMessage(prev.content, true);
 }
@@ -387,6 +532,8 @@ function cancelEditUserMessage(): void {
 function commitEditAndResend(index: number): void {
   const nextText = editingDraft.value.trim();
   if (!nextText || streaming.value) return;
+  if (index < 0 || index >= messages.value.length) return;
+  if (!validateSendPreconditions()) return;
   messages.value = messages.value.slice(0, index + 1);
   messages.value[index].content = nextText;
   editingMsgId.value = null;
@@ -497,7 +644,7 @@ onBeforeUnmount(() => {
           <span class="truncate text-sm font-semibold text-nexus-text" :title="model">{{ model || "未选择对话模型" }}</span>
           <span
             v-if="messages.length > 0 || contextStats.chars > 0"
-            :title="`启发式上下文估算（共 ${contextStats.chars} 字），仅供参考，助您预判是否接近上下文窗口上限`"
+            :title="`启发式上下文估算（共 ${contextStats.chars} 字，不含不随请求发送的思考链），仅供参考，助您预判是否接近上下文窗口上限`"
             class="nexus-display shrink-0 rounded-md bg-nexus-elevated px-2 py-0.5 text-xs text-nexus-secondary"
           >
             {{ contextStats.turns }} 轮 · 约 {{ contextStats.tokenLabel }} 词元
@@ -712,7 +859,7 @@ onBeforeUnmount(() => {
 
             <!-- 助手正文区：实时安全 Markdown 排版 + 流式生成脉冲光标 -->
             <template v-else-if="msg.content">
-              <ChatMarkdownView :content="msg.content" />
+              <ChatMarkdownView :content="msg.content" :streaming="streaming && idx === messages.length - 1" />
               <div
                 v-if="streaming && idx === messages.length - 1"
                 class="flex items-center gap-1.5 pt-0.5 text-[10px] text-sky-600 dark:text-sky-400"

@@ -85,12 +85,20 @@ export function usePlaygroundKey(
     }
   });
   function receiveDeploymentKey(id: string | undefined, name: string, key: string) {
-    incoming.value = { id, model: name, tab: tab.value, key: key.trim() };
+    incoming.value = { id, model: name.trim(), tab: tab.value, key: key.trim() };
+  }
+  // 首屏部署拉回后自动校正同模型的真实模态页签时，同步迁移一次性密钥的目标页签，避免误清。
+  function syncDeploymentKeyTab(name: string, nextTab: string) {
+    const draft = incoming.value;
+    if (draft && draft.model === name.trim()) {
+      incoming.value = { ...draft, tab: nextTab };
+    }
   }
   return {
     apiKeyInput,
     invalidateKey,
     receiveDeploymentKey,
+    syncDeploymentKeyTab,
     useDeploymentKey,
     usingDeploymentKey: computed(() => manual.value === null && !!deploymentKey.value),
     canUseDeploymentKey: computed(() => manual.value !== null && !!deploymentKey.value && manual.value.trim() !== deploymentKey.value)

@@ -142,6 +142,7 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 		timeout = defaultTunnelTimeout
 	}
 	hc := opts.HTTPClient
+	ownedHTTPClient := false
 	if hc == nil {
 		outboundProxy := opts.OutboundProxyURL
 		if opts.DialContext != nil {
@@ -152,6 +153,7 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 		if err != nil {
 			return nil, err
 		}
+		ownedHTTPClient = true
 	}
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
@@ -165,6 +167,9 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 		},
 	})
 	if err != nil {
+		if ownedHTTPClient {
+			hc.CloseIdleConnections()
+		}
 		if resp != nil {
 			switch resp.StatusCode {
 			case http.StatusUnauthorized, http.StatusForbidden:
@@ -210,6 +215,9 @@ func openNodeTunnel(ctx context.Context, opts TunnelConnectOptions) (*nodeTunnel
 	if err != nil {
 		lifeCancel()
 		_ = wsConn.Close(websocket.StatusInternalError, "ssh handshake failed")
+		if ownedHTTPClient {
+			hc.CloseIdleConnections()
+		}
 		return nil, fmt.Errorf("Colab 官方 SSH 隧道握手失败（%s）: %s", safeTarget, RedactSecrets(err.Error()))
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)

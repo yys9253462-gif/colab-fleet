@@ -32,7 +32,7 @@ func (s *Store) GuardTrainingReservation(ctx context.Context, nodeID string) (co
 				return err
 			}
 		}
-		if _, err = tx.ExecContext(ctx, "DELETE FROM training_node_guards WHERE expires_at <= ?", now.Unix()); err != nil {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM training_node_guards WHERE node_id = ? AND expires_at <= ?", nodeID, now.Unix()); err != nil {
 			return err
 		}
 		// 两种数据库都在写入时检查节点仍存在。缺卡返回 sql.ErrNoRows，不登记孤儿保护。

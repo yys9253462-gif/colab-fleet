@@ -58,12 +58,14 @@ func (l *dialerLease) release() {
 }
 
 type inflightDial struct {
-	gen     uint64
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	entry   *pooledDialer
-	err     error
+	nodeID   string
+	gen      uint64
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	canceled bool
+	entry    *pooledDialer
+	err      error
 }
 
 // dialerPool 管理单次抢卡任务期间按需创建与静态回退的全部代理拨号器：
@@ -216,9 +218,10 @@ func (p *dialerPool) acquireLease(ctx context.Context, cand *RegionCandidate) (*
 
 		curGen := p.currentGenLocked(nodeID)
 		call := p.inflight[nodeID]
-		if call == nil || call.gen != curGen {
+		if call == nil || call.gen != curGen || call.canceled {
 			callCtx, callCancel := context.WithCancel(context.Background())
 			call = &inflightDial{
+				nodeID:  nodeID,
 				gen:     curGen,
 				done:    make(chan struct{}),
 				cancel:  callCancel,
@@ -277,7 +280,13 @@ func (p *dialerPool) detachWaiter(call *inflightDial) {
 	}
 	p.mu.Lock()
 	call.waiters--
-	shouldCancel := call.waiters <= 0
+	shouldCancel := call.waiters <= 0 && !call.canceled
+	if shouldCancel {
+		call.canceled = true
+		if p.inflight[call.nodeID] == call {
+			delete(p.inflight, call.nodeID)
+		}
+	}
 	p.mu.Unlock()
 	if shouldCancel && call.cancel != nil {
 		call.cancel()
@@ -310,7 +319,7 @@ func (p *dialerPool) runSingleflightDial(nodeID string, cand *RegionCandidate, c
 		delete(p.inflight, nodeID)
 	}
 	switch {
-	case p.closed:
+	case p.closed || call.canceled:
 		call.err = context.Canceled
 		closeObsolete = closeFn
 	case p.gens[nodeID] != call.gen:

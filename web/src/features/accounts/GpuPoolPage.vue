@@ -2,7 +2,7 @@
 import InventoryWarning from "./InventoryWarning.vue";
 import { lazyModule } from "@/shared/lazyModule";
 import { deploymentListQuery } from "@/shared/api/deploymentList";
-import { computed, defineAsyncComponent, reactive, ref } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, reactive, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { CircleCheck, CircuitBoard, Radar, Server, TriangleAlert, X, Zap } from "lucide-vue-next";
@@ -83,7 +83,23 @@ const invalidateAll = useInvalidatePoolData();
 const activeDeploymentsQuery = useQuery({
   ...deploymentListQuery({ status: "active", limit: 200 }),
   staleTime: 20_000,
+  refetchInterval: 60_000,
   retry: 1
+});
+
+function refreshActiveDeploymentsIfStale(): void {
+  const updatedAt = activeDeploymentsQuery.dataUpdatedAt?.value ?? 0;
+  if (!updatedAt || Date.now() - updatedAt > 15_000) {
+    void activeDeploymentsQuery.refetch?.({ cancelRefetch: false });
+  }
+}
+
+let pageUnmounted = false;
+let batchHeartbeatController: AbortController | null = null;
+onBeforeUnmount(() => {
+  pageUnmounted = true;
+  batchHeartbeatController?.abort();
+  batchHeartbeatController = null;
 });
 
 const scanOrphansMutation = useMutation({
@@ -426,30 +442,34 @@ const stopConfirmBullets = computed<string[]>(() => {
 });
 
 async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
-  if (batchHeartbeating.value) return;
+  if (batchHeartbeating.value || pageUnmounted) return;
   const candidates = targetNodes.filter((n) => n.status === "running" || n.status === "warm");
   if (candidates.length === 0) {
     ui.notify("info", "当前暂无运行中或热池节点可探活");
     return;
   }
   const session = getStoredToken();
+  const controller = new AbortController();
+  batchHeartbeatController = controller;
   batchHeartbeating.value = true;
   let successCount = 0;
   let sessionGoneCount = 0;
   let failedCount = 0;
   try {
-    // 限流分批探活（每批 3 台），避免并发打满远端会话接口
+    // 限流分批探活（每批 3 台），避免并发打满远端会话接口；组件卸载时中止后续批次与在途请求
     const batchSize = 3;
     for (let i = 0; i < candidates.length; i += batchSize) {
+      if (pageUnmounted || controller.signal.aborted || session !== getStoredToken()) return;
       const slice = candidates.slice(i, i + batchSize);
       const settled = await Promise.allSettled(
         slice.map((node) =>
           apiFetch<HeartbeatResult>(`/api/pool/nodes/${encodeURIComponent(node.id)}/heartbeat`, {
-            method: "POST"
+            method: "POST",
+            signal: controller.signal
           })
         )
       );
-      if (session !== getStoredToken()) return;
+      if (pageUnmounted || controller.signal.aborted || session !== getStoredToken()) return;
       for (const result of settled) {
         if (result.status === "fulfilled" && result.value.ok) {
           successCount += 1;
@@ -460,6 +480,7 @@ async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
         }
       }
     }
+    if (pageUnmounted || controller.signal.aborted || session !== getStoredToken()) return;
     const tone = failedCount > 0 ? "error" : sessionGoneCount > 0 ? "info" : "success";
     ui.notify(
       tone,
@@ -468,6 +489,9 @@ async function runBatchHeartbeat(targetNodes: PoolNodeOut[]): Promise<void> {
     );
     invalidateAll();
   } finally {
+    if (batchHeartbeatController === controller) {
+      batchHeartbeatController = null;
+    }
     batchHeartbeating.value = false;
   }
 }
@@ -613,11 +637,11 @@ function openWorkbenchOnNode(node: PoolNodeOut): void {
         @ssh-pin-reset="invalidateAll"
         @toggle-keep-alive="(n) => keepAliveMutation.mutate(n)"
         @request-start="(n) => startNodeMutation.mutate(n)"
-        @request-stop="(n) => (pendingStopNode = n)"
+        @request-stop="(n) => { refreshActiveDeploymentsIfStale(); pendingStopNode = n; }"
         @reconcile="reconcileNode"
-        @request-reset="(n) => (pendingResetNode = n)"
+        @request-reset="(n) => { refreshActiveDeploymentsIfStale(); pendingResetNode = n; }"
         @request-delete="(n) => (pendingDeleteNode = n)"
-        @request-force-delete="(n) => (pendingForceDeleteNode = n)"
+        @request-force-delete="(n) => { refreshActiveDeploymentsIfStale(); pendingForceDeleteNode = n; }"
         @request-clear-stopped="(ids) => (pendingClearIds = ids)"
         @clear-account-filter="clearAccountFilter"
         @go-racer="router.push('/racer')"

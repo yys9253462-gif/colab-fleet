@@ -323,33 +323,44 @@ func applyNodeDeploymentTelemetryOverlay(node *NodeOut, ov nodeDeploymentOverlay
 
 // GetNode 读取单个节点脱敏详情。
 func (s *Service) GetNode(ctx context.Context, nodeID string) (NodeOut, error) {
+	node, _, err := s.getNodeSnapshot(ctx, nodeID)
+	return node, err
+}
+
+// getNodeSnapshot 原子读取单节点脱敏视图与加密安全外壳凭据快照（密文仅限包内比较并交换，不写入对外结构）。
+func (s *Service) getNodeSnapshot(ctx context.Context, nodeID string) (NodeOut, string, error) {
 	cleanID := strings.TrimSpace(nodeID)
 	if cleanID == "" {
-		return NodeOut{}, ErrNodeNotFound
+		return NodeOut{}, "", ErrNodeNotFound
 	}
 	rows, err := s.store.Reader().QueryContext(ctx, nodeSelectColumns+`WHERE n.id = ? LIMIT 1`, cleanID)
 	if err != nil {
-		return NodeOut{}, err
+		return NodeOut{}, "", err
 	}
 	defer rows.Close()
 	if !rows.Next() {
 		_ = rows.Close()
-		return NodeOut{}, ErrNodeNotFound
+		return NodeOut{}, "", ErrNodeNotFound
 	}
-	node, scanErr := s.scanNodeRow(rows)
+	node, sshCredEnc, scanErr := s.scanNodeRowWithCred(rows)
 	_ = rows.Close()
 	if scanErr != nil {
-		return NodeOut{}, scanErr
+		return NodeOut{}, "", scanErr
 	}
 	depOverlay := s.loadActiveDeploymentOverlayByNode(ctx, node.Mode)
 	applyNodeDeploymentTelemetryOverlay(&node, depOverlay[node.ID], node.Mode)
 	if s.remote.Load() != nil && depOverlay[node.ID].depCount == 0 && node.Mode == "live" && s.effectiveMode(ctx) == core.ModeLive {
 		s.observeRemoteNode(&node, false)
 	}
-	return node, nil
+	return node, sshCredEnc, nil
 }
 
 func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
+	n, _, err := s.scanNodeRowWithCred(rows)
+	return n, err
+}
+
+func (s *Service) scanNodeRowWithCred(rows *sql.Rows) (NodeOut, string, error) {
 	var (
 		n                                                           NodeOut
 		accountID, lockHolder, lockedAt, endpointURL                sql.NullString
@@ -371,7 +382,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 		&n.remoteEligible, &accountExists,
 	)
 	if err != nil {
-		return NodeOut{}, err
+		return NodeOut{}, "", err
 	}
 	n.AccountID = nullStrPtr(accountID)
 	n.VerifiedStopped = verifiedInt == 1
@@ -395,7 +406,7 @@ func (s *Service) scanNodeRow(rows *sql.Rows) (NodeOut, error) {
 	// 所有已确认停止的云端实例（含 CPU/TPU/新型号显卡）均允许清理，不再按 knownGPU 硬过滤（POOL-09）。
 	n.CanClearStoppedGPU = isRetainedStoppedCloud
 	n.VRAMPercent = CalcVRAMPercent(n.VRAMUsedGB, n.VRAMTotalGB)
-	return n, nil
+	return n, sshCredEnc.String, nil
 }
 
 // CreateSSHNode 纳管自有 SSH 显卡服务器，凭据一律经 AES-256-GCM 加密存储且响应零明文回显。
@@ -542,7 +553,10 @@ func (s *Service) guardClaimTrainingReservation(ctx context.Context, nodeID stri
 		if _, err = tx.ExecContext(ctx, "DELETE FROM training_node_guards WHERE expires_at <= ?", now.Unix()); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO training_node_guards(token,node_id,expires_at) VALUES (?,?,?)", token, nodeID, now.Add(6*time.Minute).Unix()); err != nil {
+		// 两种数据库均在写入保护记录时校验节点仍存在，缺卡返回 sql.ErrNoRows，避免登记孤儿保护。
+		var stored string
+		if err = tx.QueryRowContext(ctx, `INSERT INTO training_node_guards(token,node_id,expires_at)
+ SELECT ?,id,? FROM pool_nodes WHERE id=? RETURNING token`, token, now.Add(6*time.Minute).Unix(), nodeID).Scan(&stored); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -785,7 +799,7 @@ func (s *Service) unlockNodeAtomic(ctx context.Context, nodeID, expectedHolder, 
 
 // UpdateNode 局部更新节点名称、备注、自有 SSH 参数/加密凭据或实时遥测（严禁经本接口覆写独占锁）。
 func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeRequest, actor string) (NodeOut, error) {
-	existing, err := s.GetNode(ctx, nodeID)
+	existing, existingSSHCredEnc, err := s.getNodeSnapshot(ctx, nodeID)
 	if err != nil {
 		return NodeOut{}, err
 	}
@@ -831,8 +845,11 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		if *req.VRAMTotalGB <= 0 || *req.VRAMTotalGB > 1024 {
 			return NodeOut{}, fmt.Errorf("%w: 总显存必须在 1~1024 GB 之间", ErrInvalidInput)
 		}
-		sets = append(sets, "vram_total_gb = ?")
-		args = append(args, RoundFloat(*req.VRAMTotalGB, 2))
+		roundedVRAM := RoundFloat(*req.VRAMTotalGB, 2)
+		if roundedVRAM != RoundFloat(existing.VRAMTotalGB, 2) {
+			sets = append(sets, "vram_total_gb = ?")
+			args = append(args, roundedVRAM)
+		}
 	}
 	if req.VRAMUsedGB != nil {
 		if *req.VRAMUsedGB < 0 || *req.VRAMUsedGB > 1024 {
@@ -883,9 +900,20 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		return existing, nil
 	}
 
-	if req.VRAMTotalGB != nil || telemetryRequested {
-		sets = append(sets, "last_heartbeat_at = ?", "gpu_revision=gpu_revision+1", "gpu_sample_revision=gpu_revision+1")
+	// 仅真实在线遥测更新心跳时间；改配断隧道时同步推进心跳与遥测修订号以拦截旧连接在途回执。
+	if telemetryRequested {
+		sets = append(sets, "last_heartbeat_at = ?")
 		args = append(args, nowISO)
+	}
+	if telemetryRequested || needInvalidateTunnel {
+		sets = append(sets, "gpu_revision=gpu_revision+1", "gpu_sample_revision=gpu_revision+1")
+	}
+	if needInvalidateTunnel {
+		sets = append(sets,
+			"heartbeat_revision=heartbeat_revision+1",
+			"heartbeat_sample_revision=heartbeat_revision+1",
+			"heartbeat_result_revision=heartbeat_revision+1",
+		)
 	}
 	sets = append(sets, "updated_at = ?")
 	args = append(args, nowISO, existing.ID, activeMode)
@@ -903,11 +931,11 @@ func (s *Service) UpdateNode(ctx context.Context, nodeID string, req UpdateNodeR
 		} else if telemetryRequested {
 			whereClause += " AND status <> 'stopped'"
 		}
-		// 认证方式和凭据必须基于同一快照更新，避免并发修改令校验失效。
+		// 认证方式、连接地址与加密凭据五元组必须基于同一快照更新，避免并发修改导致主机与凭据错配。
 		writeArgs := args
 		if existing.SourceType == "ssh" && (req.SSHAuthType != nil || req.SSHCredential != nil || needInvalidateTunnel) {
-			whereClause += " AND COALESCE(ssh_auth_type,'')=? AND COALESCE(ssh_host,'')=? AND COALESCE(ssh_user,'')=? AND ssh_port=?"
-			writeArgs = append(args, derefStr(existing.SSHAuthType), derefStr(existing.SSHHost), derefStr(existing.SSHUser), existing.SSHPort)
+			whereClause += " AND COALESCE(ssh_auth_type,'')=? AND COALESCE(ssh_host,'')=? AND COALESCE(ssh_user,'')=? AND ssh_port=? AND COALESCE(ssh_credential_encrypted,'')=?"
+			writeArgs = append(args, derefStr(existing.SSHAuthType), derefStr(existing.SSHHost), derefStr(existing.SSHUser), existing.SSHPort, existingSSHCredEnc)
 		}
 		q := "UPDATE pool_nodes SET " + strings.Join(sets, ", ") + whereClause
 		res, execErr := tx.ExecContext(ctx, q, writeArgs...)

@@ -68,7 +68,8 @@ const drawerTab = ref<"keys" | "requests">("keys");
 const deleteTarget = ref<PolicyGatewayKey | null>(null);
 const rotateTarget = ref<PolicyGatewayKey | null>(null);
 const cleanDisabledOpen = ref(false);
-const renewingKeyId = ref("");
+const renewingKeyIds = ref<Set<string>>(new Set());
+const togglingKeyIds = ref<Set<string>>(new Set());
 
 const keysQuery = useQuery({
   queryKey: ["gateway-keys"],
@@ -152,7 +153,7 @@ function refreshKeys() {
 
 const quickRenewMutation = useMutation({
   mutationFn: (k: PolicyGatewayKey) => {
-    renewingKeyId.value = k.id;
+    renewingKeyIds.value.add(k.id);
     const nextIso = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
     return apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(k.id)}`, {
       method: "PATCH",
@@ -166,17 +167,25 @@ const quickRenewMutation = useMutation({
   onError: (err) => {
     ui.notify("error", "一键续期失败", err instanceof Error ? err.message : undefined);
   },
-  onSettled: () => {
-    renewingKeyId.value = "";
+  onSettled: (_data, _err, k) => {
+    renewingKeyIds.value.delete(k.id);
   }
 });
 
+function handleQuickRenew(k: PolicyGatewayKey): void {
+  if (renewingKeyIds.value.has(k.id)) return;
+  renewingKeyIds.value.add(k.id);
+  quickRenewMutation.mutate(k);
+}
+
 const toggleMutation = useMutation({
-  mutationFn: (k: PolicyGatewayKey) =>
-    apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(k.id)}`, {
+  mutationFn: (k: PolicyGatewayKey) => {
+    togglingKeyIds.value.add(k.id);
+    return apiFetch<PolicyGatewayKey>(`/api/gateway/keys/${encodeURIComponent(k.id)}`, {
       method: "PATCH",
       body: { enabled: !k.enabled }
-    }),
+    });
+  },
   onSuccess: (updated, old) => {
     if (!updated.enabled) retireKey(old);
     ui.notify("success", `密钥「${updated.name}」已${updated.enabled ? "启用" : "停用"}`);
@@ -184,8 +193,17 @@ const toggleMutation = useMutation({
   },
   onError: (err) => {
     ui.notify("error", "切换密钥状态失败", err instanceof Error ? err.message : undefined);
+  },
+  onSettled: (_data, _err, k) => {
+    togglingKeyIds.value.delete(k.id);
   }
 });
+
+function handleToggleKey(k: PolicyGatewayKey): void {
+  if (togglingKeyIds.value.has(k.id)) return;
+  togglingKeyIds.value.add(k.id);
+  toggleMutation.mutate(k);
+}
 
 const rotateMutation = useMutation({
   mutationFn: (k: PolicyGatewayKey) =>
@@ -244,10 +262,12 @@ const deleteMutation = useMutation({
   onSuccess: (res, id) => {
     const old = keys.value.find(k => k.id === id) ?? deleteTarget.value;
     if (old && old.id === id) retireKey(old);
-    if (editingKey.value && deleteTarget.value && editingKey.value.id === deleteTarget.value.id) {
+    if (editingKey.value?.id === id) {
       resetCreateForm();
     }
-    deleteTarget.value = null;
+    if (deleteTarget.value?.id === id) {
+      deleteTarget.value = null;
+    }
     ui.notify("success", res.message || "密钥已永久吊销删除");
     refreshKeys();
   },
@@ -491,11 +511,11 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                 <button
                   v-if="keyLifecycle(k).kind === 'expired' || keyLifecycle(k).kind === 'expiring'"
                   type="button"
-                  :disabled="renewingKeyId === k.id"
+                  :disabled="renewingKeyIds.has(k.id)"
                   class="inline-flex min-h-[32px] items-center rounded-md border border-amber-500/45 bg-amber-500/12 px-2 py-1 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
-                  @click="quickRenewMutation.mutate(k)"
+                  @click="handleQuickRenew(k)"
                 >
-                  {{ renewingKeyId === k.id ? "续期中" : "续 30 天" }}
+                  {{ renewingKeyIds.has(k.id) ? "续期中" : "续 30 天" }}
                 </button>
               </div>
             </div>
@@ -574,11 +594,12 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                 </button>
                 <button
                   type="button"
-                  class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-text hover:border-sky-500/45"
-                  @click="toggleMutation.mutate(k)"
+                  :disabled="togglingKeyIds.has(k.id)"
+                  class="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-nexus-border bg-nexus-elevated px-2.5 py-1 text-[11px] text-nexus-text hover:border-sky-500/45 disabled:opacity-50"
+                  @click="handleToggleKey(k)"
                 >
                   <Power class="h-3.5 w-3.5" />
-                  {{ k.enabled ? "停用" : "启用" }}
+                  {{ togglingKeyIds.has(k.id) ? "处理中" : k.enabled ? "停用" : "启用" }}
                 </button>
               </div>
               <button
@@ -689,12 +710,12 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                     <button
                       v-if="keyLifecycle(k).kind === 'expired' || keyLifecycle(k).kind === 'expiring'"
                       type="button"
-                      :disabled="renewingKeyId === k.id"
+                      :disabled="renewingKeyIds.has(k.id)"
                       title="一键续期 30 天并保持启用"
                       class="inline-flex min-h-[28px] items-center rounded-md border border-amber-500/45 bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
-                      @click="quickRenewMutation.mutate(k)"
+                      @click="handleQuickRenew(k)"
                     >
-                      {{ renewingKeyId === k.id ? "续期中..." : "续 30 天" }}
+                      {{ renewingKeyIds.has(k.id) ? "续期中..." : "续 30 天" }}
                     </button>
                   </div>
                   <div class="mt-0.5 text-[10px] text-nexus-muted tabular-nums">
@@ -725,9 +746,10 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                     </button>
                     <button
                       type="button"
-                      class="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-nexus-border bg-nexus-elevated p-1.5 text-nexus-muted hover:text-sky-500"
+                      :disabled="togglingKeyIds.has(k.id)"
+                      class="inline-flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-nexus-border bg-nexus-elevated p-1.5 text-nexus-muted hover:text-sky-500 disabled:opacity-50"
                       :title="k.enabled ? '停用密钥' : '启用密钥'"
-                      @click="toggleMutation.mutate(k)"
+                      @click="handleToggleKey(k)"
                     >
                       <Power class="h-3.5 w-3.5" />
                     </button>

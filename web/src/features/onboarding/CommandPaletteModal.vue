@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { maskAccountAlias } from "@/shared/utils/format";
+import { formatNodeLabel, maskAccountAlias } from "@/shared/utils/format";
+import { missingCloudReadings } from "@/features/accounts/remoteNode";
 import { defaultVramGb } from "../recipes/vramEstimate";
 // 全局超级指令面板（Ctrl+K / Cmd+K）：支持一键高频工具、实时索引 54 款开源模型、在线节点直达工作台、账号与导航页面搜索
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from "vue";
@@ -127,21 +128,21 @@ async function ensureDynamicIndex(): Promise<void> {
       queryClient
         .fetchQuery({
           queryKey: ["recipes-catalog"],
-          queryFn: () => apiFetch<{ items?: RecipeOut[] | null }>("/api/recipes"),
+          queryFn: ({ signal }) => apiFetch<{ items?: RecipeOut[] | null }>("/api/recipes", { signal }),
           staleTime: 60_000
         })
         .catch(() => null),
       queryClient
         .fetchQuery({
           queryKey: ["pool-nodes"],
-          queryFn: () => apiFetch<{ items?: PoolNodeOut[] | null }>("/api/pool/nodes"),
+          queryFn: ({ signal }) => apiFetch<{ items?: PoolNodeOut[] | null }>("/api/pool/nodes", { signal }),
           staleTime: 15_000
         })
         .catch(() => null),
       queryClient
         .fetchQuery({
           queryKey: ["accounts-summary"],
-          queryFn: () => apiFetch<{ items?: AccountOut[] | null }>("/api/accounts"),
+          queryFn: ({ signal }) => apiFetch<{ items?: AccountOut[] | null }>("/api/accounts", { signal }),
           staleTime: 15_000
         })
         .catch(() => null)
@@ -324,22 +325,32 @@ const allItems = computed<PaletteItem[]>(() => {
   });
 
   const nodeItems: PaletteItem[] = cachedNodes.value
-    .filter((n) => n.status === "running" || n.status === "warm")
-    .map((n) => ({
-      id: `node-${n.id}`,
-      group: "直达在线显卡工作台",
-      title: `${maskAccountAlias(n.name, ui.privacyMask)}（${n.gpu_type}）`,
-      subtitle: `显存 ${n.vram_used_gb.toFixed(1)} / ${n.vram_total_gb.toFixed(1)} GB · 点击进入远端工作台`,
-      keywords: `${n.name} ${n.gpu_type} ${n.status} 节点 显卡 工作台`,
-      badge: n.status === "running" ? "运行中" : "热池",
-      badgeTone: n.status === "running" ? "emerald" : "sky",
-      icon: Server,
-      iconClass: "text-emerald-500",
-      run: () => {
-        draftStore.setWorkbenchNodeDraft(n.id);
-        goPage("/workbench");
-      }
-    }));
+    .filter(
+      (n) =>
+        (n.status === "running" || n.status === "warm") &&
+        !(n.source_type === "colab" && Boolean(n.account_missing))
+    )
+    .map((n) => {
+      const displayLabel = formatNodeLabel(n, ui.privacyMask);
+      const telemetryMissing = missingCloudReadings(n);
+      return {
+        id: `node-${n.id}`,
+        group: "直达在线显卡工作台",
+        title: `${displayLabel}（${n.gpu_type}）`,
+        subtitle: telemetryMissing
+          ? "显存遥测待核实 · 点击进入远端工作台"
+          : `显存 ${n.vram_used_gb.toFixed(1)} / ${n.vram_total_gb.toFixed(1)} GB · 点击进入远端工作台`,
+        keywords: `${ui.privacyMask ? displayLabel : n.name} ${n.gpu_type} ${n.status} 节点 显卡 工作台`,
+        badge: n.status === "running" ? "运行中" : "热池",
+        badgeTone: n.status === "running" ? "emerald" : "sky",
+        icon: Server,
+        iconClass: "text-emerald-500",
+        run: () => {
+          draftStore.setWorkbenchNodeDraft(n.id);
+          goPage("/workbench");
+        }
+      };
+    });
 
   const accountItems: PaletteItem[] = cachedAccounts.value.map((acc) => ({
     id: `acc-${acc.id}`,

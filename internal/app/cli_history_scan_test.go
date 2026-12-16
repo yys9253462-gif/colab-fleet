@@ -14,7 +14,7 @@ func TestCLIScanDatesOnlyCurrentSessionLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	home := t.TempDir()
+	home := privateCLITempDir(t)
 	profile, err := colab.NewCLIProfile(exe, home)
 	if err != nil {
 		t.Fatal(err)

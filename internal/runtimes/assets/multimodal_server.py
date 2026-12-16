@@ -163,32 +163,52 @@ def _gen_audio_impl(req: _AudReq) -> Response:
 
 def _run_audio_forward_locked(pipe: Any, kind: str, req: _AudReq, req_steps: Optional[int]) -> bytes:
     global _KOKORO_ZH_PIPELINE
-    lora_id = getattr(req, "lora_id", None)
+    lora_id = (getattr(req, "lora_id", None) or "").strip() or None
     if lora_id and kind not in {"voxcpm", "omnivoice", "qwen_tts"}:
         raise HTTPException(status_code=422, detail="训练音色只能用于 VoxCPM2、OmniVoice 或 Qwen3-TTS")
-    if kind == "voxcpm":
-        _apply_voxcpm_lora(pipe, lora_id)
-    if kind == "omnivoice":
-        with _omnivoice_adapter(pipe, lora_id):
-            return _run_audio_forward_inner(pipe, kind, req, req_steps)
+    has_ref = bool((getattr(req, "reference_audio_b64", None) or "").strip())
+    raw_voice = (getattr(req, "voice", "") or "").strip()
+    has_custom_voice = raw_voice.lower() not in _DEFAULT_VOICE_ALIASES
+    # 全部廉价参数校验前置到任何模型/适配器显存加载与热切换之前，阻断非法请求引发显存抖动与缓存逐出。
     if kind == "qwen_tts" and lora_id:
+        if has_ref:
+            raise HTTPException(status_code=422, detail="训练音色不支持参考录音克隆，请省略 reference_audio_b64")
+        if has_custom_voice:
+            raise HTTPException(status_code=422, detail="训练音色使用固定训练说话人，请省略 voice")
+        if req.speed != 1 or req_steps is not None or req.seed is not None:
+            raise HTTPException(status_code=422, detail="训练音色不支持调整语速、步数或种子")
         tp = _qwen_trained_pipe(lora_id)
         speakers = list(tp.get_supported_speakers() or []) if hasattr(tp, "get_supported_speakers") else []
         if not speakers:
             raise HTTPException(status_code=422, detail="训练模型里没有说话人信息")
-        if req.speed != 1 or req_steps is not None or req.seed is not None:
-            raise HTTPException(status_code=422, detail="训练音色不支持调整语速、步数或种子")
         try:
             wavs, sr = tp.generate_custom_voice(text=req.input, language="Auto", speaker=speakers[0])
         except TypeError:
             wavs, sr = tp.generate_custom_voice(text=req.input, speaker=speakers[0])
         return _pcm_to_wav_bytes(wavs[0] if isinstance(wavs, list) else wavs, int(sr))
-    return _run_audio_forward_inner(pipe, kind, req, req_steps)
+    if has_ref and kind not in {"voxcpm", "omnivoice", "chatterbox"}:
+        raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、OmniVoice 或 Chatterbox")
+    if kind not in {"kokoro", "f5_tts", "omnivoice"} and req.speed != 1:
+        raise HTTPException(status_code=422, detail="该模型不支持调整语速，请省略 speed 或设为 1")
+    if kind in {"voxcpm", "f5_tts", "chatterbox", "transformers_tts"} and has_custom_voice:
+        raise HTTPException(status_code=422, detail="该模型使用默认音色，请省略 voice")
+    if req_steps is not None and kind not in {"voxcpm", "modular_minimax_music3"}:
+        raise HTTPException(status_code=422, detail="该模型不支持设置推理步数")
+    if req.seed is not None and kind != "modular_minimax_music3":
+        raise HTTPException(status_code=422, detail="该模型不支持设置随机种子")
+    ref_path = _reference_wav_path(req) if has_ref else None
+    if kind == "voxcpm":
+        _apply_voxcpm_lora(pipe, lora_id)
+    if kind == "omnivoice":
+        with _omnivoice_adapter(pipe, lora_id):
+            return _run_audio_forward_inner(pipe, kind, req, req_steps, ref_path=ref_path)
+    return _run_audio_forward_inner(pipe, kind, req, req_steps, ref_path=ref_path)
 
 
-def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Optional[int]) -> bytes:
+def _run_audio_forward_inner(pipe: Any, kind: str, req: _AudReq, req_steps: Optional[int], ref_path: Optional[str] = None) -> bytes:
     global _KOKORO_ZH_PIPELINE
-    ref_path = _reference_wav_path(req)
+    if ref_path is None:
+        ref_path = _reference_wav_path(req)
     ref_text = (req.reference_text or "").strip()
     if ref_path and kind not in {"voxcpm", "omnivoice", "chatterbox"}:
         raise HTTPException(status_code=422, detail="该模型不支持克隆音色，请使用 VoxCPM2、OmniVoice 或 Chatterbox")

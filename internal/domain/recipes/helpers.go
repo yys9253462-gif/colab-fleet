@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 )
 
 type rowScanner interface {
@@ -84,7 +86,18 @@ func extractTunableParams(wf map[string]any) []map[string]any {
 	return out
 }
 
-var secretTokenRe = regexp.MustCompile(`(?i)(sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|Bearer\s+[A-Za-z0-9._-]{8,})`)
+// boundarySecretKVRe 补齐等号或冒号紧邻词边界形式的敏感键值对脱敏（如嵌套日志中的 xxx=client_secret=...）。
+var boundarySecretKVRe = regexp.MustCompile(`(?i)(\b(?:x-api-key|client_secret|access_token|refresh_token)[ \t]*[:=][ \t]*)(?:\[已脱敏\]|[^\s&,'";]+)`)
+
+// redactSecrets 复用全局统一的 core.RedactSecrets 对远端报错、日志及配方导出文本中的全类凭据执行脱敏，并清理空字节与非法 UTF-8。
+func redactSecrets(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	clean := strings.ReplaceAll(strings.ToValidUTF8(raw, ""), "\x00", "")
+	clean = core.RedactSecrets(clean)
+	return boundarySecretKVRe.ReplaceAllString(clean, "${1}[已脱敏]")
+}
 
 func isSensitiveKey(keyHint string) bool {
 	lk := strings.ToLower(keyHint)
@@ -132,7 +145,7 @@ func sanitizeExportAny(v any, keyHint string) any {
 		}
 		return cp
 	case string:
-		return secretTokenRe.ReplaceAllString(x, "[已脱敏]")
+		return redactSecrets(x)
 	default:
 		return v
 	}

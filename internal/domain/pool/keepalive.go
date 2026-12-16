@@ -36,15 +36,16 @@ func (s *Service) ToggleKeepAlive(
 	if req.Enabled && node.Status != "running" && node.Status != "warm" {
 		return KeepAliveToggleResult{}, fmt.Errorf("%w: 仅运行中或热池节点支持开启自动保活", ErrNodeStateConflict)
 	}
-	interval := node.KeepAliveIntervalSeconds
-	if interval < MinKeepAliveIntervalSec || interval > MaxKeepAliveIntervalSec {
-		interval = s.resolveDefaultKeepAliveInterval(ctx)
-	}
+	var explicitInterval int
+	var defaultInterval int
 	if req.IntervalSeconds != nil {
 		if *req.IntervalSeconds < MinKeepAliveIntervalSec || *req.IntervalSeconds > MaxKeepAliveIntervalSec {
 			return KeepAliveToggleResult{}, fmt.Errorf("%w: 保活周期必须在 %d~%d 秒之间", ErrInvalidInput, MinKeepAliveIntervalSec, MaxKeepAliveIntervalSec)
 		}
-		interval = *req.IntervalSeconds
+		explicitInterval = *req.IntervalSeconds
+	} else {
+		// 在开启写事务前预读系统默认周期，避免单连接数据库在事务内嵌套读取引发阻塞。
+		defaultInterval = s.resolveDefaultKeepAliveInterval(ctx)
 	}
 
 	enabledInt := 0
@@ -52,27 +53,40 @@ func (s *Service) ToggleKeepAlive(
 		enabledInt = 1
 	}
 	nowISO := s.nowISO()
+	var appliedInterval int
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
-		updated, execErr := tx.ExecContext(
-			ctx,
-			`UPDATE pool_nodes
-			 SET keep_alive_enabled = ?, keep_alive_interval_seconds = ?, keep_alive_manual=?, updated_at = ?
-			 WHERE id = ? AND mode = ? AND (? = 0 OR status IN ('running', 'warm'))`,
-			enabledInt, interval, enabledInt, nowISO, node.ID, activeMode, enabledInt,
-		)
-		if execErr != nil {
-			return execErr
+		var scanErr error
+		if req.IntervalSeconds != nil {
+			scanErr = tx.QueryRowContext(
+				ctx,
+				`UPDATE pool_nodes
+				 SET keep_alive_enabled = ?, keep_alive_interval_seconds = ?, keep_alive_manual = ?, updated_at = ?
+				 WHERE id = ? AND mode = ? AND (? = 0 OR status IN ('running', 'warm'))
+				 RETURNING keep_alive_interval_seconds`,
+				enabledInt, explicitInterval, enabledInt, nowISO, node.ID, activeMode, enabledInt,
+			).Scan(&appliedInterval)
+		} else {
+			// 未显式传周期时保留库内合法原值（仅原值越界时回退默认值），防止并发纯开关请求把新周期覆写回旧值。
+			scanErr = tx.QueryRowContext(
+				ctx,
+				`UPDATE pool_nodes
+				 SET keep_alive_enabled = ?,
+				     keep_alive_interval_seconds = CASE
+				         WHEN keep_alive_interval_seconds >= ? AND keep_alive_interval_seconds <= ? THEN keep_alive_interval_seconds
+				         ELSE ?
+				     END,
+				     keep_alive_manual = ?, updated_at = ?
+				 WHERE id = ? AND mode = ? AND (? = 0 OR status IN ('running', 'warm'))
+				 RETURNING keep_alive_interval_seconds`,
+				enabledInt, MinKeepAliveIntervalSec, MaxKeepAliveIntervalSec, defaultInterval, enabledInt, nowISO, node.ID, activeMode, enabledInt,
+			).Scan(&appliedInterval)
 		}
-		count, execErr := updated.RowsAffected()
-		if execErr != nil {
-			return execErr
-		}
-		if count == 0 {
+		if errors.Is(scanErr, sql.ErrNoRows) {
 			var exists bool
 			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pool_nodes WHERE id = ?)", node.ID).Scan(&exists); err != nil {
 				return err
@@ -82,13 +96,16 @@ func (s *Service) ToggleKeepAlive(
 			}
 			return fmt.Errorf("%w: 节点状态已变更，无法开启自动保活", ErrNodeStateConflict)
 		}
+		if scanErr != nil {
+			return scanErr
+		}
 		actionMsg := "关闭"
 		if req.Enabled {
-			actionMsg = fmt.Sprintf("开启（周期 %d 秒）", interval)
+			actionMsg = fmt.Sprintf("开启（周期 %d 秒）", appliedInterval)
 		}
 		writeAuditInTx(ctx, tx, actor, "pool.keep_alive_updated", node.ID, "ok",
 			fmt.Sprintf("已为节点「%s」%s自动保活心跳", node.Name, actionMsg),
-			map[string]any{"enabled": req.Enabled, "interval_seconds": interval}, nowISO)
+			map[string]any{"enabled": req.Enabled, "interval_seconds": appliedInterval}, nowISO)
 		return tx.Commit()
 	})
 	if err != nil {
@@ -101,7 +118,7 @@ func (s *Service) ToggleKeepAlive(
 	}
 	msg := fmt.Sprintf("节点「%s」已关闭自动保活", updated.Name)
 	if req.Enabled {
-		msg = fmt.Sprintf("节点「%s」已开启每 %d 秒自动保活心跳", updated.Name, interval)
+		msg = fmt.Sprintf("节点「%s」已开启每 %d 秒自动保活心跳", updated.Name, appliedInterval)
 	}
 	return KeepAliveToggleResult{OK: true, Node: updated, Message: msg}, nil
 }

@@ -132,7 +132,7 @@ const scopedNodes = computed(() => {
     if (localSubId.value !== "ALL" && n.subscription_id !== localSubId.value) return false;
     if (!kw) return true;
     return (
-      n.name.toLowerCase().includes(kw) ||
+      maskAccountAlias(n.name, ui.privacyMask).toLowerCase().includes(kw) ||
       n.protocol.toLowerCase().includes(kw) ||
       protocolBadgeMeta(n.protocol).label.toLowerCase().includes(kw) ||
       n.region_label.toLowerCase().includes(kw) ||

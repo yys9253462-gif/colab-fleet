@@ -78,7 +78,13 @@ let isUnmounted = false;
 let applyingPrefill = false;
 let pendingHydrationPrefill: { id: number; text: string; params?: Record<string, unknown> } | null = null;
 
-const hasOverride = computed(() => Boolean(selection.value || speedInput.value !== "" || responseFormat.value));
+const hasOverride = computed(() =>
+  Boolean(
+    selection.value ||
+    (capabilities.value.speed && speedInput.value !== "") ||
+    (!capabilities.value.builtin && responseFormat.value)
+  )
+);
 
 function applyPrefill(p: { id: number; text: string; params?: Record<string, unknown> }): void {
   if (operation.value !== "speech") return;
@@ -91,7 +97,10 @@ function applyPrefill(p: { id: number; text: string; params?: Record<string, unk
     if (p.params) {
       const spd = Number(p.params.speed);
       speedInput.value = Number.isFinite(spd) && spd >= 0.25 && spd <= 4 ? spd : "";
-      const fmt = typeof p.params.response_format === "string" ? p.params.response_format.toLowerCase() : "";
+      const fmt =
+        !capabilities.value.builtin && typeof p.params.response_format === "string"
+          ? p.params.response_format.toLowerCase()
+          : "";
       responseFormat.value = fmt === "wav" || fmt === "mp3" ? fmt : "";
     }
   } finally {
@@ -130,6 +139,9 @@ watch(
         if (!props.deploymentPending && (nextRecipeId !== undefined || nextModel.trim())) {
           pendingHydrationPrefill = null;
         }
+      }
+      if (capabilities.value.builtin) {
+        responseFormat.value = "";
       }
       return;
     }
@@ -309,7 +321,7 @@ async function generateAudio(): Promise<void> {
   }
 
   const parsedSpeed = capabilities.value.speed && speedInput.value !== "" ? speedInput.value : undefined;
-  const requestedFormat = responseFormat.value;
+  const requestedFormat = !capabilities.value.builtin ? responseFormat.value : "";
   if (parsedSpeed !== undefined && (!Number.isFinite(parsedSpeed) || parsedSpeed < 0.25 || parsedSpeed > 4.0)) {
     errorText.value = "语速倍率须在 0.25 ~ 4.0 之间，留空将跟随在线热调默认。";
     return;
@@ -360,7 +372,10 @@ async function generateAudio(): Promise<void> {
     await verifyAudio(rawBlob);
     if (isUnmounted || abortCtrl !== controller) return;
     const contentType = (res.headers.get("content-type") || rawBlob.type || "").toLowerCase();
-    const isMP3 = contentType.includes("mpeg") || contentType.includes("mp3") || (!contentType.includes("wav") && body.response_format === "mp3");
+    const isMP3 =
+      contentType.includes("mpeg") ||
+      contentType.includes("mp3") ||
+      (!contentType.includes("wav") && (requestedFormat === "mp3" || responseFormat.value === "mp3"));
     const ext = isMP3 ? "mp3" : "wav";
     const fallbackMime = isMP3 ? "audio/mpeg" : "audio/wav";
     const safeType = sanitizeMediaMime(contentType, fallbackMime, "audio");

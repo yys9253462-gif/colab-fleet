@@ -10,12 +10,14 @@ const props = withDefaults(
     showLineNumbers?: boolean;
     wrapLines?: boolean;
     maxLines?: number;
+    plain?: boolean;
   }>(),
   {
     lang: "",
     showLineNumbers: false,
     wrapLines: false,
-    maxLines: 0
+    maxLines: 0,
+    plain: false
   }
 );
 
@@ -23,6 +25,10 @@ const visibleLines = computed(() => {
   const code = props.maxLines > 0
     ? props.code.split(/\r\n?|\n/, props.maxLines).join("\n")
     : props.code;
+  // 流式未闭合代码块先按纯文本分行直出，待围栏闭合或流结束后再执行语法着色。
+  if (props.plain) {
+    return (code || "").replace(/\r\n?/g, "\n").split("\n").map((line) => (line ? [{ kind: "plain" as const, text: line }] : []));
+  }
   return highlightCodeLines(code, props.lang);
 });
 const lineNoWidthClass = computed(() => {

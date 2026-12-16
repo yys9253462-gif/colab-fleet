@@ -105,6 +105,7 @@ const areaGradId = `nx-area-grad-${uid}`;
 const strokeGradId = `nx-stroke-grad-${uid}`;
 const barGradId = `nx-bar-grad-${uid}`;
 const peakBarGradId = `nx-peak-bar-grad-${uid}`;
+const refundBarGradId = `nx-refund-bar-grad-${uid}`;
 
 const hoveredIndex = ref<number | null>(null);
 const lockedIndex = ref<number | null>(null);
@@ -116,10 +117,11 @@ watch(() => props.data.map(item => item.label).join("\u0000"), () => {
 const palette = computed(() => COLOR_MAP[props.tone]);
 const viewHeight = computed(() => Math.max(112, props.height));
 
+// 保留跨日结算冲回产生的负值原貌，绝不静默截零，避免图表读数与累计净耗失真矛盾。
 const sanitizedPoints = computed(() =>
   props.data.map((item) => ({
     label: item.label,
-    value: Number.isFinite(item.value) ? Math.max(0, item.value) : 0,
+    value: Number.isFinite(item.value) ? item.value : 0,
     detail: item.detail
   }))
 );
@@ -129,12 +131,29 @@ const rawPeak = computed(() => {
   return Math.max(...sanitizedPoints.value.map((p) => p.value));
 });
 
-const allZero = computed(() => sanitizedPoints.value.length > 0 && rawPeak.value <= 0);
+const rawMin = computed(() => {
+  if (sanitizedPoints.value.length === 0) return 0;
+  return Math.min(...sanitizedPoints.value.map((p) => p.value));
+});
 
-const maxVal = computed(() => {
-  if (rawPeak.value <= 0) return 1;
+const hasNegative = computed(() => sanitizedPoints.value.some((p) => p.value < 0));
+
+const allZero = computed(
+  () => sanitizedPoints.value.length > 0 && sanitizedPoints.value.every((p) => p.value === 0)
+);
+
+const domainMax = computed(() => {
+  if (allZero.value) return 1;
+  if (rawPeak.value <= 0) return 0;
   return Math.ceil(rawPeak.value * 1.15 * 10) / 10;
 });
+
+const domainMin = computed(() => {
+  if (!hasNegative.value || allZero.value) return 0;
+  return Math.floor(rawMin.value * 1.15 * 10) / 10;
+});
+
+const domainSpan = computed(() => Math.max(0.01, domainMax.value - domainMin.value));
 
 const peakIndex = computed(() => {
   if (rawPeak.value <= 0) return -1;
@@ -143,6 +162,13 @@ const peakIndex = computed(() => {
 
 const plotWidth = computed(() => viewWidth.value - PAD_L - PAD_R);
 const plotH = computed(() => viewHeight.value - PAD_TOP - PAD_BOTTOM);
+
+function valueToY(value: number): number {
+  const ratio = (value - domainMin.value) / domainSpan.value;
+  return PAD_TOP + (1 - ratio) * plotH.value;
+}
+
+const zeroY = computed(() => (allZero.value ? PAD_TOP + plotH.value : valueToY(0)));
 
 const coords = computed(() => {
   const pts = sanitizedPoints.value;
@@ -156,8 +182,7 @@ const coords = computed(() => {
         : count === 1
         ? PAD_L + plotWidth.value / 2
         : PAD_L + (idx / denom) * plotWidth.value;
-    const ratio = allZero.value ? 0 : pt.value / maxVal.value;
-    const y = PAD_TOP + (1 - ratio) * plotH.value;
+    const y = allZero.value ? PAD_TOP + plotH.value : valueToY(pt.value);
     return { ...pt, x, y, index: idx };
   });
 });
@@ -241,7 +266,7 @@ const linePath = computed(() => {
 const areaPath = computed(() => {
   const pts = coords.value;
   if (pts.length === 0) return "";
-  const baselineY = (PAD_TOP + plotH.value).toFixed(1);
+  const baselineY = zeroY.value.toFixed(1);
   if (pts.length === 1) {
     const y = pts[0].y.toFixed(1);
     return `M ${PAD_L} ${baselineY} L ${PAD_L} ${y} L ${viewWidth.value - PAD_R} ${y} L ${viewWidth.value - PAD_R} ${baselineY} Z`;
@@ -255,17 +280,49 @@ const yTicks = computed(() => {
   if (allZero.value) {
     return [
       {
-        ratio: 0,
+        key: "zero",
         y: PAD_TOP + plotH.value,
-        label: "0.0"
+        label: "0.0",
+        isZero: true
       }
     ];
   }
-  return [0, 0.25, 0.5, 0.75, 1].map((ratio) => ({
-    ratio,
-    y: PAD_TOP + plotH.value * (1 - ratio),
-    label: (maxVal.value * ratio).toFixed(maxVal.value >= 100 ? 0 : 1)
-  }));
+  const absMax = Math.max(Math.abs(domainMax.value), Math.abs(domainMin.value));
+  const fixedDigits = absMax >= 100 ? 0 : 1;
+  const formatTick = (val: number) => (Math.abs(val) < 1e-9 ? 0 : val).toFixed(fixedDigits);
+
+  if (!hasNegative.value) {
+    return [0, 0.25, 0.5, 0.75, 1].map((ratio) => {
+      const val = domainMax.value * ratio;
+      return {
+        key: `pos-${ratio}`,
+        y: valueToY(val),
+        label: formatTick(val),
+        isZero: ratio === 0
+      };
+    });
+  }
+
+  const rawValues =
+    domainMax.value > 0
+      ? [domainMin.value, domainMin.value / 2, 0, domainMax.value / 2, domainMax.value]
+      : [domainMin.value, domainMin.value * 0.75, domainMin.value * 0.5, domainMin.value * 0.25, 0];
+
+  const ticks: Array<{ key: string; y: number; label: string; isZero: boolean }> = [];
+  for (let i = 0; i < rawValues.length; i++) {
+    const val = rawValues[i];
+    const y = valueToY(val);
+    const isZero = Math.abs(val) < 1e-9;
+    // 跳过纵向距离过近的非零刻度，防止文字重叠；零基线刻度始终保留。
+    if (!isZero && ticks.some((t) => Math.abs(t.y - y) < 12)) continue;
+    ticks.push({
+      key: `neg-${i}`,
+      y,
+      label: formatTick(val),
+      isZero
+    });
+  }
+  return ticks;
 });
 
 const activeIndex = computed(() => hoveredIndex.value ?? lockedIndex.value);
@@ -352,7 +409,16 @@ function handleChartKeydown(ev: KeyboardEvent): void {
         </div>
         <div v-else-if="activePoint" class="flex min-w-0 items-center gap-2 truncate">
           <span class="font-mono text-nexus-muted num-tabular">{{ activePoint.label }}</span>
-          <span class="font-mono font-semibold tabular-nums" :class="palette.badge">
+          <span
+            v-if="activePoint.value < 0"
+            class="shrink-0 rounded bg-emerald-500/15 px-1.5 py-[1px] text-[10px] font-semibold text-emerald-600 dark:text-emerald-400"
+          >
+            净冲回
+          </span>
+          <span
+            class="font-mono font-semibold tabular-nums"
+            :class="activePoint.value < 0 ? 'text-emerald-600 dark:text-emerald-400' : palette.badge"
+          >
             {{ formatVal(activePoint.value) }}
           </span>
           <span v-if="activePoint.detail" class="hidden truncate text-nexus-muted sm:inline">
@@ -367,7 +433,11 @@ function handleChartKeydown(ev: KeyboardEvent): void {
             <span class="h-2 w-2 rounded-sm bg-amber-500" />
             峰值日
           </span>
-          <span class="inline-flex items-center gap-1.5 font-medium"><i class="size-1.5 rounded-full" :style="{ background: palette.start }" />峰值 {{ formatVal(rawPeak) }}</span>
+          <span v-if="hasNegative" class="inline-flex items-center gap-1.5 font-medium text-emerald-600 dark:text-emerald-400">
+            <i class="size-1.5 rounded-full bg-emerald-500" />
+            净冲回 {{ formatVal(rawMin) }}
+          </span>
+          <span v-if="!hasNegative || rawPeak > 0" class="inline-flex items-center gap-1.5 font-medium"><i class="size-1.5 rounded-full" :style="{ background: palette.start }" />峰值 {{ formatVal(rawPeak) }}</span>
         </div>
       </div>
 
@@ -396,6 +466,10 @@ function handleChartKeydown(ev: KeyboardEvent): void {
               <stop offset="0%" stop-color="#fbbf24" />
               <stop offset="100%" stop-color="#f59e0b" />
             </linearGradient>
+            <linearGradient :id="refundBarGradId" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#10b981" stop-opacity="0.92" />
+              <stop offset="100%" stop-color="#059669" stop-opacity="0.72" />
+            </linearGradient>
           </defs>
 
           <g v-if="showGrid">
@@ -406,15 +480,15 @@ function handleChartKeydown(ev: KeyboardEvent): void {
               :y1="PAD_TOP" :y2="PAD_TOP + plotH"
               stroke="currentColor" stroke-opacity=".08" stroke-dasharray="3 4"
             />
-            <g v-for="tk in yTicks" :key="tk.ratio">
+            <g v-for="tk in yTicks" :key="tk.key">
               <line
                 :x1="PAD_L"
                 :x2="viewWidth - PAD_R"
                 :y1="tk.y"
                 :y2="tk.y"
                 stroke="currentColor"
-                :stroke-opacity="allZero ? 0.16 : 0.1"
-                stroke-dasharray="3 4"
+                :stroke-opacity="tk.isZero && hasNegative ? 0.34 : allZero ? 0.16 : 0.1"
+                :stroke-dasharray="tk.isZero && hasNegative ? undefined : '3 4'"
                 stroke-width="1"
               />
               <text
@@ -427,6 +501,16 @@ function handleChartKeydown(ev: KeyboardEvent): void {
               </text>
             </g>
           </g>
+          <line
+            v-if="!showGrid && hasNegative && !allZero"
+            :x1="PAD_L"
+            :x2="viewWidth - PAD_R"
+            :y1="zeroY"
+            :y2="zeroY"
+            stroke="currentColor"
+            stroke-opacity="0.3"
+            stroke-width="1"
+          />
 
           <!-- 全零周期只画实际零点，避免给没有用量的日期虚构高度。 -->
           <g v-if="allZero" :fill="palette.start">
@@ -451,11 +535,11 @@ function handleChartKeydown(ev: KeyboardEvent): void {
                 v-for="pt in coords"
                 :key="pt.index"
                 :x="pt.x - barWidth / 2"
-                :y="pt.value > 0 ? pt.y : PAD_TOP + plotH - 2"
+                :y="pt.value > 0 ? pt.y : pt.value < 0 ? zeroY : Math.min(PAD_TOP + plotH - 2, zeroY - 1)"
                 :width="barWidth"
-                :height="pt.value > 0 ? Math.max(3, PAD_TOP + plotH - pt.y) : 2"
+                :height="pt.value > 0 ? Math.max(3, zeroY - pt.y) : pt.value < 0 ? Math.max(3, pt.y - zeroY) : 2"
                 rx="4"
-                :fill="pt.index === peakIndex ? `url(#${peakBarGradId})` : `url(#${barGradId})`"
+                :fill="pt.value < 0 ? `url(#${refundBarGradId})` : pt.index === peakIndex ? `url(#${peakBarGradId})` : `url(#${barGradId})`"
                 :opacity="activeIndex === null || activeIndex === pt.index ? 1 : 0.42"
                 class="transition-opacity duration-150"
               />
@@ -472,9 +556,22 @@ function handleChartKeydown(ev: KeyboardEvent): void {
                 stroke-linejoin="round"
               />
 
+              <g v-if="hasNegative" aria-hidden="true" pointer-events="none">
+                <circle
+                  v-for="pt in coords.filter((item) => item.value < 0)"
+                  :key="`neg-dot-${pt.index}`"
+                  :cx="pt.x"
+                  :cy="pt.y"
+                  r="3.4"
+                  fill="#10b981"
+                  stroke="var(--nexus-card-bg)"
+                  stroke-width="1.5"
+                />
+              </g>
+
               <g v-if="!activePoint && !allZero && coords.length" aria-hidden="true" pointer-events="none">
-                <circle :cx="coords.at(-1)?.x" :cy="coords.at(-1)?.y" r="7" :fill="palette.end" fill-opacity=".14" />
-                <circle :cx="coords.at(-1)?.x" :cy="coords.at(-1)?.y" r="3.8" :fill="palette.end" stroke="var(--nexus-card-bg)" stroke-width="1.6" />
+                <circle :cx="coords.at(-1)?.x" :cy="coords.at(-1)?.y" r="7" :fill="(coords.at(-1)?.value ?? 0) < 0 ? '#10b981' : palette.end" fill-opacity=".14" />
+                <circle :cx="coords.at(-1)?.x" :cy="coords.at(-1)?.y" r="3.8" :fill="(coords.at(-1)?.value ?? 0) < 0 ? '#10b981' : palette.end" stroke="var(--nexus-card-bg)" stroke-width="1.6" />
               </g>
               <!-- 悬停/锁定十字微光辅助线与发光焦点环 -->
               <g v-if="activePoint">
@@ -483,7 +580,7 @@ function handleChartKeydown(ev: KeyboardEvent): void {
                   :x2="activePoint.x"
                   :y1="PAD_TOP"
                   :y2="PAD_TOP + plotH"
-                  :stroke="palette.start"
+                  :stroke="activePoint.value < 0 ? '#10b981' : palette.start"
                   stroke-opacity="0.45"
                   stroke-dasharray="3 3"
                   stroke-width="1"
@@ -493,17 +590,17 @@ function handleChartKeydown(ev: KeyboardEvent): void {
                   :x2="viewWidth - PAD_R"
                   :y1="activePoint.y"
                   :y2="activePoint.y"
-                  :stroke="palette.end"
+                  :stroke="activePoint.value < 0 ? '#10b981' : palette.end"
                   stroke-opacity="0.25"
                   stroke-dasharray="3 4"
                   stroke-width="1"
                 />
-                <circle :cx="activePoint.x" :cy="activePoint.y" r="9.5" :fill="palette.fill" fill-opacity="0.22" />
+                <circle :cx="activePoint.x" :cy="activePoint.y" r="9.5" :fill="activePoint.value < 0 ? '#10b981' : palette.fill" fill-opacity="0.22" />
                 <circle
                   :cx="activePoint.x"
                   :cy="activePoint.y"
                   r="4.3"
-                  :fill="palette.start"
+                  :fill="activePoint.value < 0 ? '#10b981' : palette.start"
                   stroke="#ffffff"
                   stroke-width="2"
                 />
@@ -546,13 +643,22 @@ function handleChartKeydown(ev: KeyboardEvent): void {
           <div class="flex items-center justify-between gap-2">
             <span class="font-mono text-[10px] text-nexus-muted num-tabular">{{ activePoint.label }}</span>
             <span
-              v-if="activePoint.index === peakIndex"
+              v-if="activePoint.value < 0"
+              class="rounded-md bg-emerald-500/15 px-1.5 py-[2px] text-[9px] font-semibold text-emerald-600 dark:text-emerald-300"
+            >
+              净冲回
+            </span>
+            <span
+              v-else-if="activePoint.index === peakIndex"
               class="rounded-md bg-amber-500/15 px-1.5 py-[2px] text-[9px] font-semibold text-amber-600 dark:text-amber-300"
             >
               峰值日
             </span>
           </div>
-          <div class="mt-0.5 font-mono text-xs font-semibold tabular-nums" :class="palette.badge">
+          <div
+            class="mt-0.5 font-mono text-xs font-semibold tabular-nums"
+            :class="activePoint.value < 0 ? 'text-emerald-600 dark:text-emerald-400' : palette.badge"
+          >
             {{ formatVal(activePoint.value) }}
           </div>
           <div v-if="activePoint.detail" class="mt-0.5 truncate text-[10px] text-nexus-muted">

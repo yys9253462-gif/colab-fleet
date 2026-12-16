@@ -90,7 +90,7 @@ func currentProxyResolver() proxyHostResolver {
 // 严格拦截云元数据（169.254/16、100.100.100.200、fd00:ec2::254）、链路本地、未指定、组播及可内嵌元数据 IP 的 IPv6 过渡段；
 // 保留合法本机回环代理（如 127.0.0.1:7890）与局域网私网代理。
 func validateOutboundProxyAddrAllowed(addr netip.Addr) error {
-	a := addr.Unmap()
+	a := addr.Unmap().WithZone("")
 	if !a.IsValid() {
 		return fmt.Errorf("%w：网络地址无效", ErrProxyAddressBlocked)
 	}
@@ -98,7 +98,7 @@ func validateOutboundProxyAddrAllowed(addr netip.Addr) error {
 		return fmt.Errorf("%w（%s）", ErrProxyAddressBlocked, a.String())
 	}
 	// 与标准 IPv4 回环代理相同，本机 IPv6 隧道也允许；不能把 ::1 当成 IPv4 兼容过渡地址。
-	if a.WithZone("") == netip.IPv6Loopback() {
+	if a == netip.IPv6Loopback() {
 		return nil
 	}
 	for _, pfx := range outboundProxyBlockedPrefixes {
@@ -142,7 +142,12 @@ func parseAndValidateOutboundProxyURL(raw string) (*url.URL, string, bool, error
 	}
 	parsed, err := url.Parse(clean)
 	if err != nil {
-		return nil, "", false, fmt.Errorf("代理地址格式无效: %w", err)
+		// 剥离 *url.Error 中携带的原始 URL，防止含账密或非法字符的代理字符串明文外泄至日志与前端。
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			return nil, "", false, fmt.Errorf("代理地址格式无效: %s", RedactSecrets(urlErr.Err.Error()))
+		}
+		return nil, "", false, errors.New("代理地址格式无效")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
 	switch scheme {

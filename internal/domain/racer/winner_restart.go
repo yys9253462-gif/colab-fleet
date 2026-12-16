@@ -106,8 +106,13 @@ func (p *pendingWinner) card(mode string) *AllocateResult {
 // 停止或升级只阻止新派发。已知胜卡使用独立的收尾上下文，复核只认原账号的那个端点。
 // 第二个结果为 false 表示正在停机或已转交其他执行者，调用方不得代写终态。
 func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry, bool) {
-	ctx := c.svc.shutdownContext()
+	ctx := c.winnerContext()
+	c.mu.Lock()
 	p := c.owned
+	c.mu.Unlock()
+	if p == nil {
+		return nil, false
+	}
 	q := c.request(p.AccountID)
 	// 遗留记录缺基线时只能用官方清单确认消失，不能仅凭同型号认领。
 	if q.Baseline != nil && !q.Baseline.Uncertain {
@@ -222,8 +227,10 @@ func resumeRecoveryWindow(raw, beat string, logs []RacerLogEntry, now time.Time)
 	}
 	last, _ := core.ParseUTCTimestamp(beat)
 	for _, e := range logs {
-		if t, ok := core.ParseUTCTimestamp(e.Timestamp); ok && t.After(last) && !t.After(now) {
-			last = t
+		for _, rawTS := range []string{e.Timestamp, e.LastTimestamp} {
+			if t, ok := core.ParseUTCTimestamp(rawTS); ok && t.After(last) && !t.After(now) {
+				last = t
+			}
 		}
 	}
 	// 心跳与突然退出间可能有一个心跳周期的误差。临界点重启至少留出一次完整复核和入池的预算。

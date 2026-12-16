@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -168,8 +169,7 @@ func (s *Service) LogRequest(ctx context.Context, entry GatewayRequestLog) {
 	if entry.StatusCode != 200 || (entry.Mode != "" && entry.Mode != string(core.ModeLive)) {
 		entry.timings = nativeTimings{}
 	}
-	if s.logWriter != nil {
-		s.logWriter.enqueue(entry)
+	if s.logWriter != nil && s.logWriter.enqueue(entry) {
 		return
 	}
 	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -180,10 +180,13 @@ func (s *Service) LogRequest(ctx context.Context, entry GatewayRequestLog) {
 	if entry.StatusCode != 200 || entry.Mode != string(core.ModeLive) {
 		entry.timings = nativeTimings{}
 	}
-	_ = db.RunWithRetry(logCtx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(logCtx, insertRequestLogSQL, entry.insertArgs()...)
-		return err
-	})
+	if err := db.RunWithRetry(logCtx, 3, func() error {
+		_, execErr := s.store.SQL.ExecContext(logCtx, insertRequestLogSQL, entry.insertArgs()...)
+		return execErr
+	}); err != nil {
+		s.recordDroppedRequestLogs(1)
+		slog.Warn("同步写入网关计量日志失败已丢弃", "log_id", entry.ID, "protocol", entry.Protocol, "error", RedactSecretText(err.Error()))
+	}
 }
 
 // GetUsageStats 按当前运行模式与时间窗口聚合网关调用计量统计。

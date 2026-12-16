@@ -58,8 +58,12 @@ class PackagingGuards(unittest.TestCase):
             self.assertTrue("pnpm install --frozen-lockfile --ignore-scripts" in source(name))
 
     def test_untracked_sources(self):
-        self.assertTrue("--exclude-standard" in source("export-public-source.py"))
-        self.assertTrue("--exclude-standard" in source("build-release.ps1"))
+        export_src = source("export-public-source.py")
+        build_src = source("build-release.ps1")
+        self.assertIn("--porcelain", export_src)
+        self.assertIn("--untracked-files=normal", export_src)
+        self.assertIn("--porcelain", build_src)
+        self.assertIn("--untracked-files=normal", build_src)
 
     def test_download_bound(self):
         m = script("export-public-source.py")
@@ -87,14 +91,24 @@ class PackagingGuards(unittest.TestCase):
         for name in ("deploy/install/test-cli-recovery.sh", "deploy/windows/test-wsl2-guest.sh"):
             self.assertIn(name, checks)
             self.assertEqual(verify.count(name), 1)
+        race_block = verify.split("if race:\n", 1)[1].split("cmd.extend(packages)", 1)[0]
+        self.assertIn('"-race"', race_block)
+        self.assertIn('"-timeout"', race_block)
+        self.assertIn('"25m"', race_block)
 
     def test_public_source_precedes_custom_output(self):
         plan = source("build-release.ps1")
         export = plan.index('"scripts/export-public-source.py"')
-        self.assertLess(plan.index("git -C $RepoRoot ls-files --others"), export)
+        self.assertLess(plan.index("Assert-CleanGitWorkTree"), export)
         self.assertLess(export, plan.index("foreach ($t in $targets)"))
         self.assertEqual(plan.count("$builtFiles.Add($projectSource)"), 1)
-        self.assertIn('"--others", "--exclude-standard", "-z"', source("export-public-source.py"))
+        self.assertIn('"-B", "-X", "utf8", "scripts/export-public-source.py"', plan)
+        self.assertIn('"-B", "-X", "utf8", "scripts/package-third-party.py"', plan)
+        self.assertIn("Read-SourceArchiveEntryBytes", plan)
+        self.assertIn("Assert-PureLfNoBom", plan)
+        self.assertIn("GetFullPath", plan)
+        self.assertIn(".TrimEnd('\\', '/')", plan)
+        self.assertIn('"status", "--porcelain", "--untracked-files=normal"', source("export-public-source.py"))
 
     def test_manual_unit_defaults(self):
         unit = source("../deploy/colab-nexus-v2.service.template")

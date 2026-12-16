@@ -180,7 +180,7 @@ func fetchSingleHop(
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return "", "", "", 0, fmt.Errorf("构造订阅请求失败：%s", SanitizeError(err.Error(), 140))
+		return "", "", "", 0, fmt.Errorf("构造订阅请求失败：%s", sanitizeFetchError(err, target, 140))
 	}
 	if stickySingbox {
 		req.Header.Set("User-Agent", "sing-box/"+EngineVersion)
@@ -198,7 +198,7 @@ func fetchSingleHop(
 			}
 			return "", "", "", 0, fmt.Errorf("拉取远程订阅超时（超过 %.0f 秒未响应），请检查订阅链接可达性", timeout.Seconds())
 		}
-		return "", "", "", 0, fmt.Errorf("拉取远程订阅网络异常：%s", SanitizeError(err.Error(), 160))
+		return "", "", "", 0, fmt.Errorf("拉取远程订阅网络异常：%s", sanitizeFetchError(err, target, 160))
 	}
 	defer resp.Body.Close()
 
@@ -213,7 +213,7 @@ func fetchSingleHop(
 	limited := io.LimitReader(resp.Body, maxBytes+1)
 	rawBytes, err := io.ReadAll(limited)
 	if err != nil {
-		return "", "", "", resp.StatusCode, fmt.Errorf("读取订阅响应内容失败：%s", SanitizeError(err.Error(), 140))
+		return "", "", "", resp.StatusCode, fmt.Errorf("读取订阅响应内容失败：%s", sanitizeFetchError(err, target, 140))
 	}
 	if int64(len(rawBytes)) > maxBytes {
 		return "", "", "", resp.StatusCode, errors.New("订阅内容超过 4 MB 安全体积上限，已中止下载")
@@ -311,4 +311,56 @@ func minDuration(a, b time.Duration) time.Duration {
 func osTimeout(err error) bool {
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// sanitizeFetchError 解包嵌套的 *url.Error 剥离原始及重定向后的订阅地址，
+// 并将可能残留的明文链接替换为脱敏展示后再交给 SanitizeError，严防令牌落库或经接口回显。
+func sanitizeFetchError(err error, target *url.URL, maxLen int) string {
+	if err == nil {
+		return ""
+	}
+	var rawURLs []string
+	if target != nil {
+		if s := strings.TrimSpace(target.String()); s != "" {
+			rawURLs = append(rawURLs, s)
+		}
+	}
+	cur := err
+	var lastOp string
+	for {
+		var ue *url.Error
+		if !errors.As(cur, &ue) || ue == nil {
+			break
+		}
+		if s := strings.TrimSpace(ue.URL); s != "" {
+			rawURLs = append(rawURLs, s)
+		}
+		if ue.Op != "" {
+			lastOp = ue.Op
+		}
+		if ue.Err == nil || ue.Err == cur {
+			cur = nil
+			break
+		}
+		cur = ue.Err
+	}
+	var msg string
+	if cur != nil {
+		msg = cur.Error()
+	} else if len(rawURLs) > 0 {
+		masked := MaskSubscriptionURL(rawURLs[len(rawURLs)-1])
+		if lastOp != "" {
+			msg = lastOp + " " + masked
+		} else {
+			msg = masked
+		}
+	} else {
+		msg = err.Error()
+	}
+	for _, raw := range rawURLs {
+		if raw != "" && strings.Contains(msg, raw) {
+			msg = strings.ReplaceAll(msg, raw, MaskSubscriptionURL(raw))
+		}
+	}
+	return SanitizeError(msg, maxLen)
 }

@@ -540,17 +540,58 @@ func vaultMarkerSnapshot(path string) (os.FileInfo, error) {
 	return f.Stat()
 }
 
+const vaultRetireDirSuffix = ".retire-"
+
+// reclaimStaleVaultRetireDir 安全回收超龄的崩溃残留回收目录：
+// 先校验目录修改时间确已超过阈值，再通过原子改名为唯一垃圾目录名后 RemoveAll，避免并发删掉其他节点刚重建的活跃回收目录。
+func reclaimStaleVaultRetireDir(claimPath string, staleAge time.Duration) bool {
+	if staleAge < 0 {
+		staleAge = 0
+	}
+	info, err := os.Lstat(claimPath)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if time.Since(info.ModTime()) < staleAge {
+		return false
+	}
+	suffix, randErr := RandomURLToken(6)
+	if randErr != nil {
+		suffix = strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	trashPath := claimPath + ".gc-" + suffix
+	if err := os.Rename(claimPath, trashPath); err != nil {
+		return false
+	}
+	_ = os.RemoveAll(trashPath)
+	return true
+}
+
 // 文件锁可能只在单机生效。对同代占位用目录的独占创建串行化回收和正常释放，
 // 再复核原文件身份和时刻。只删除已转移到本次私有目录的文件，避免删除新发布者的锁。
 func retireVaultInitMarker(path string, observed os.FileInfo, staleAge time.Duration) bool {
 	if observed == nil || !observed.Mode().IsRegular() {
 		return false
 	}
-	claim := fmt.Sprintf("%s.retire-%x", path, observed.ModTime().UnixNano())
+	claim := fmt.Sprintf("%s%s%x", path, vaultRetireDirSuffix, observed.ModTime().UnixNano())
 	if err := os.Mkdir(claim, 0700); err != nil {
-		return false
+		if !errors.Is(err, os.ErrExist) {
+			return false
+		}
+		// 若上次进程在创建回收目录后、重命名锁文件前崩溃，残留超龄回收目录会导致永久死锁；
+		// 核验目录确已超龄后将其原子移出并清理，随后重试独占创建。
+		retireAge := staleAge
+		if retireAge <= 0 {
+			retireAge = vaultLockStaleAge
+		}
+		if !reclaimStaleVaultRetireDir(claim, retireAge) {
+			return false
+		}
+		if retryErr := os.Mkdir(claim, 0700); retryErr != nil {
+			return false
+		}
 	}
-	defer os.Remove(claim)
+	defer os.RemoveAll(claim)
 	current, err := os.Lstat(path)
 	if err != nil || !os.SameFile(observed, current) || !current.ModTime().Equal(observed.ModTime()) ||
 		(staleAge > 0 && time.Since(current.ModTime()) < staleAge) {
@@ -562,6 +603,24 @@ func retireVaultInitMarker(path string, observed os.FileInfo, staleAge time.Dura
 	}
 	_ = os.Remove(retired)
 	return true
+}
+
+// releaseOwnVaultInitMarker 释放本进程持有的初始化锁，遇其他节点瞬时竞争同回收目录时执行有界短重试，
+// 避免直接放弃释锁而遗留新鲜锁阻塞后续启动。
+func releaseOwnVaultInitMarker(lockPath string, owned os.FileInfo) {
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if retireVaultInitMarker(lockPath, owned, 0) {
+			return
+		}
+		cur, err := os.Lstat(lockPath)
+		if err != nil || !os.SameFile(owned, cur) {
+			return
+		}
+		if attempt+1 < maxAttempts {
+			time.Sleep(exclusiveFallbackPollStep)
+		}
+	}
 }
 
 // publishMasterKeyLockedRename 在不支持硬链接的挂载卷上通过独立锁文件串行保护，再将已落盘的完整临时文件原子重命名为 master.key。
@@ -609,7 +668,7 @@ func publishMasterKeyLockedRename(dir, path, tmpPath string) error {
 			} else {
 				return errors.New("保险箱初始化锁已变更")
 			}
-			defer retireVaultInitMarker(lockPath, owned, 0)
+			defer releaseOwnVaultInitMarker(lockPath, owned)
 
 			if _, statErr := os.Stat(path); statErr == nil {
 				return nil
@@ -769,11 +828,21 @@ func cleanupStaleVaultTempFiles(dir, keyFile string) {
 			keySettled = true
 		}
 	}
+	retirePrefix := vaultInitLockName + vaultRetireDirSuffix
 	for _, entry := range entries {
+		name := entry.Name()
 		if entry.IsDir() {
+			// 清理崩溃残留的超龄 .vault.init.lock.retire-* 回收目录（含中途垃圾目录），防止冷启动死锁与目录堆积。
+			if strings.HasPrefix(name, retirePrefix) {
+				if info, infoErr := entry.Info(); infoErr == nil && now.Sub(info.ModTime()) >= lockStaleAge {
+					if guard, _ := openVaultGuard(dir); guard != nil {
+						reclaimStaleVaultRetireDir(filepath.Join(dir, name), lockStaleAge)
+						guard.Close()
+					}
+				}
+			}
 			continue
 		}
-		name := entry.Name()
 		if name == vaultInitLockName {
 			if info, infoErr := entry.Info(); infoErr == nil && info.Mode().IsRegular() && now.Sub(info.ModTime()) >= lockStaleAge {
 				if guard, _ := openVaultGuard(dir); guard != nil {

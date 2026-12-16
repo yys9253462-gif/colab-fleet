@@ -77,7 +77,7 @@ models:
       model_id: "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF"
       port: 8000
       health_path: "/v1/models"
-      quant_tag: "IQ4_XS"
+      quant_tag: "Q4_K_M"
       ctx_size: 16384
       packages: ["huggingface_hub"]
       start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_qwen38_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen38_ablit_{port}.log"
@@ -133,7 +133,7 @@ models:
       model_id: "Thaurock-z/DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF"
       port: 8000
       health_path: "/v1/models"
-      quant_tag: "IQ4_XS"
+      quant_tag: "Q4_K_M"
       ctx_size: 16384
       gpu_layers: 99
       packages: ["huggingface_hub"]
@@ -163,7 +163,7 @@ models:
       model_id: "mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF"
       port: 8000
       health_path: "/v1/models"
-      quant_tag: "IQ4_XS"
+      quant_tag: "Q4_K_M"
       ctx_size: 16384
       packages: ["huggingface_hub"]
       start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_dsv4_9b_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_dsv4_9b_unc_{port}.log"
@@ -219,7 +219,7 @@ models:
       model_id: "llmfan46/gemma-4-26B-A4B-it-ultra-uncensored-heretic-GGUF"
       port: 8000
       health_path: "/v1/models"
-      quant_tag: "IQ4_XS"
+      quant_tag: "Q4_K_M"
       ctx_size: 16384
       packages: ["huggingface_hub"]
       start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_gemma4_26b_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gemma4_26b_unc_{port}.log"
@@ -276,7 +276,7 @@ models:
       model_id: "llmfan46/Qwen3-Coder-Next-Uncensored-Heretic-GGUF"
       port: 8000
       health_path: "/v1/models"
-      quant_tag: "IQ4_XS"
+      quant_tag: "Q4_K_M"
       ctx_size: 16384
       packages: ["huggingface_hub"]
       start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_qwen3_coder_unc_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_qwen3_coder_unc_{port}.log"
@@ -304,7 +304,7 @@ models:
       model_id: "mradermacher/Huihui-GLM-4.7-Flash-abliterated-GGUF"
       port: 8000
       health_path: "/v1/models"
-      quant_tag: "IQ4_XS"
+      quant_tag: "Q4_K_M"
       ctx_size: 16384
       packages: ["huggingface_hub"]
       start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_glm47_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_glm47_ablit_{port}.log"
@@ -332,7 +332,7 @@ models:
       model_id: "bartowski/huihui-ai_Huihui-gpt-oss-20b-BF16-abliterated-GGUF"
       port: 8000
       health_path: "/v1/models"
-      quant_tag: "IQ4_XS"
+      quant_tag: "Q4_K_M"
       ctx_size: 16384
       packages: ["huggingface_hub"]
       start_command: "nohup llama-server --hf-repo \"{model_id}:{quant_tag}\" --host 127.0.0.1 --port {port} -c {ctx_size} -ngl 99 --jinja --reasoning-format auto > /tmp/nexus_gpt_oss20b_ablit_{port}.log 2>&1 &\nsleep 3 && tail -n 25 /tmp/nexus_gpt_oss20b_ablit_{port}.log"

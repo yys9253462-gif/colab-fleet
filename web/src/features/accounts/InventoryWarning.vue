@@ -5,7 +5,7 @@ import { apiFetch } from "@/shared/api/client";
 import { Check, ExternalLink, TriangleAlert } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
-import { maskAccountAlias } from "@/shared/utils/format";
+import { formatDateTime, maskAccountAlias } from "@/shared/utils/format";
 
 const props = defineProps<{
   accounts: components["schemas"]["AccountOut"][];
@@ -33,8 +33,11 @@ const pending = computed(() => props.accounts.filter((item) => item.inventory_wa
       <div v-if="winners?.length" class="mt-2">
         <p>以下胜卡未完成登记。请在 Colab 管理会话中核对，关闭提示不会停止云端计费。</p>
         <ul class="mt-1 space-y-1">
-          <li v-for="winner in winners" :key="winner.notice_id" class="flex flex-wrap items-center justify-between gap-2 py-1">
-            <span class="min-w-0">未定位实例 · <code>{{ ui.privacyMask ? "端点已隐藏" : winner.endpoint }}</code></span>
+          <li v-for="(winner, idx) in winners" :key="winner.notice_id || winner.endpoint || idx" class="flex flex-wrap items-center justify-between gap-2 py-1">
+            <span class="min-w-0">
+              未定位实例 · <code>{{ ui.privacyMask ? "端点已隐藏" : winner.endpoint }}</code>
+              <span v-if="winner.created_at" class="ml-1.5 text-xs opacity-85 num-tabular">· 登记于 {{ formatDateTime(winner.created_at) }}</span>
+            </span>
             <button v-if="winner.notice_id" type="button" class="nexus-btn-secondary text-xs"
               :disabled="acknowledge.isPending.value"
               @click="acknowledge.mutate(winner.notice_id)">

@@ -472,6 +472,8 @@ async function connectTerminal(isAutoRetry = false) {
           return;
         }
         if (frame.type === "system") {
+          // 后端内置 help/exit 等指令仅回复 system 帧后回到空闲态，收到回执时须立即解锁命令输入态。
+          if (runningCmd.value) stopCmdTimer(true);
           appendLine("system", frame.message || "终端消息");
           return;
         }
@@ -553,7 +555,17 @@ function recordHistory(cmd: string): void {
 }
 
 function cancelCommand() {
-  if (runningCmd.value && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "cancel" }));
+  if (!runningCmd.value) return;
+  if (ws?.readyState !== WebSocket.OPEN) {
+    stopCmdTimer(true);
+    return;
+  }
+  try {
+    ws.send(JSON.stringify({ type: "cancel" }));
+  } catch (err) {
+    stopCmdTimer(true);
+    appendLine("error", `发送取消指令失败：${err instanceof Error ? err.message : "连接已中断"}`);
+  }
 }
 
 function sendCommand(rawCmd?: string, options?: { forceBash?: boolean }): boolean {
@@ -566,13 +578,21 @@ function sendCommand(rawCmd?: string, options?: { forceBash?: boolean }): boolea
   const selectedLanguage = commandLanguage(language.value, Boolean(options?.forceBash));
   appendLine("input", `[${selectedLanguage}] $ ${cmd}`, undefined, true);
   startCmdTimer();
-  ws.send(
-    JSON.stringify({
-      type: "exec",
-      command: cmd,
-      language: selectedLanguage
-    })
-  );
+  try {
+    ws.send(
+      JSON.stringify({
+        type: "exec",
+        command: cmd,
+        language: selectedLanguage
+      })
+    );
+  } catch (err) {
+    stopCmdTimer(true);
+    const reason = err instanceof Error ? err.message : "终端连接已断开";
+    appendLine("error", `发送命令失败：${reason}`);
+    ui.notify("error", "命令发送失败", reason);
+    return false;
+  }
   // Python 模式下点击快捷排障（强制 Bash）不写入交互历史，避免后续按上键或反搜直发把 Shell 命令误送给 Python 解释器
   if (!(options?.forceBash && language.value !== "bash")) {
     recordHistory(cmd);

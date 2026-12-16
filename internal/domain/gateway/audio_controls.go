@@ -17,8 +17,12 @@ func validateSpeechTarget(t RouteTarget, payload map[string]any) error {
 		voice = v
 	}
 	if f := payload["response_format"]; f != nil {
-		if _, ok := f.(string); !ok {
+		s, ok := f.(string)
+		if !ok {
 			return errors.New("音频格式必须是字符串")
+		}
+		if s != "" && strings.TrimSpace(s) == "" {
+			return errors.New("音频格式不能为空白字符串")
 		}
 	}
 	if v := payload["speed"]; v != nil {

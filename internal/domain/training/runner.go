@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -43,6 +44,58 @@ fi`
 
 func shellQuote(v string) string { return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'" }
 
+var (
+	// errStageStopUnconfirmed 表示准备或导出阶段失败后尚未收到远端明确停止回执，禁止提前释放节点占用。
+	errStageStopUnconfirmed = errors.New("未确认远端阶段进程已停止")
+	// voiceCacheIDRe 严格限定可清理的远端私有音色缓存目录名，阻断路径穿越与命令注入。
+	voiceCacheIDRe = regexp.MustCompile(`^voice-[a-f0-9]{12}$`)
+)
+
+type cleanupVoiceCacheKey struct{}
+
+// withCleanupVoiceCache 为仅存云盘（save_server=0）导出、取消或清理命令附加远端私有音色缓存安全清理标识。
+func withCleanupVoiceCache(ctx context.Context, voiceID string) context.Context {
+	clean := strings.TrimSpace(voiceID)
+	if !voiceCacheIDRe.MatchString(clean) {
+		return ctx
+	}
+	return context.WithValue(ctx, cleanupVoiceCacheKey{}, clean)
+}
+
+func cleanupVoiceCacheFrom(ctx context.Context) string {
+	v, _ := ctx.Value(cleanupVoiceCacheKey{}).(string)
+	if !voiceCacheIDRe.MatchString(v) {
+		return ""
+	}
+	return v
+}
+
+// remoteVoiceCacheCleanupSnippet 生成逐级校验非符号链接与属主的远端私有音色缓存清理函数，
+// 在 save_server=0 场景试听生成完毕后立即回收 1~8 GiB 临时硬链接/权重副本。
+func remoteVoiceCacheCleanupSnippet(voiceID string) string {
+	return `_cleanup_tmp_voice_cache() {
+  H="${HOME:-}"
+  OK=0
+  if [ -n "$H" ] && [ "$H" != "/" ] && [ "$H" != "/tmp" ] && [ ! -L "$H" ] && [ -d "$H" ]; then
+    BASE="$H/.cache/colab-nexus/voice_loras"
+    OK=1
+    for d in "$H/.cache" "$H/.cache/colab-nexus" "$BASE"; do
+      if [ -L "$d" ] || [ ! -d "$d" ] || [ ! -O "$d" ]; then OK=0; break; fi
+    done
+  else
+    BASE="/tmp/colab-nexus-voice-loras-$(id -u)"
+    if [ ! -L "$BASE" ] && [ -d "$BASE" ] && [ -O "$BASE" ]; then OK=1; fi
+  fi
+  if [ "$OK" = "1" ]; then
+    TARGET="$BASE/` + voiceID + `"
+    if [ ! -L "$TARGET" ] && [ -d "$TARGET" ] && [ -O "$TARGET" ]; then
+      rm -rf -- "$TARGET" >/dev/null 2>&1 || true
+    fi
+  fi
+}
+`
+}
+
 // runScript 推送最新的节点脚本并执行一个子命令，返回脚本输出的 JSON。
 func (s *Service) runScript(ctx context.Context, nodeID, sub, jobID string, spec ModelSpec, args map[string]any, timeout time.Duration) (map[string]any, error) {
 	argJSON, err := json.Marshal(args)
@@ -50,14 +103,27 @@ func (s *Service) runScript(ctx context.Context, nodeID, sub, jobID string, spec
 		return nil, fmt.Errorf("训练参数无效：%w", err)
 	}
 	marker := "__NEXUS_VT_" + strings.ReplaceAll(uuid.NewString(), "-", "") + "__"
+	lease, hasLease := leaseFrom(ctx)
+	wrappedStage := (sub == "prep" || sub == "export") && hasLease && lease.token != ""
+	cleanupID := ""
+	if sub == "export" || sub == "cancel" || sub == "cleanup" {
+		cleanupID = cleanupVoiceCacheFrom(ctx)
+	}
 	// 每次执行使用独立目录，避免状态查询、手动取消和后台保存互相截断源码或覆盖日志。
-	stageCmd := pythonCmd(sub, spec) + "\n" + `"$PY" "$call"/voice_train.py ` + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + ` 2>"$call/stderr"
-rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 "$call/stderr" >&2; }; exit 0`
-	if sub == "prep" || sub == "export" {
-		if lease, ok := leaseFrom(ctx); ok {
-			opts, _ := json.Marshal(map[string]string{"stage": sub, "token": lease.token})
-			stageCmd = `export call; python3 "$call"/voice_train.py stage ` + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(opts)) + " " + shellQuote(stageCmd)
+	var stagePrefix, stageSuffix string
+	if cleanupID != "" {
+		stagePrefix = remoteVoiceCacheCleanupSnippet(cleanupID)
+		if wrappedStage {
+			// 独立阶段子壳拥有独立 EXIT/TERM 陷阱，不覆盖外层清理 $call 的陷阱。
+			stagePrefix += "trap '_cleanup_tmp_voice_cache' EXIT\ntrap '_cleanup_tmp_voice_cache; exit 143' TERM INT\n"
 		}
+		stageSuffix = "_cleanup_tmp_voice_cache; "
+	}
+	stageCmd := stagePrefix + pythonCmd(sub, spec) + "\n" + `"$PY" "$call"/voice_train.py ` + sub + " " + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(argJSON)) + ` 2>"$call/stderr"
+rc=$?; [ $rc -ne 0 ] && { echo "` + resultMark + `{\"ok\":false,\"error\":\"训练脚本异常退出（$rc）\"}"; tail -c 1500 "$call/stderr" >&2; }; ` + stageSuffix + `exit 0`
+	if wrappedStage {
+		opts, _ := json.Marshal(map[string]string{"stage": sub, "token": lease.token})
+		stageCmd = `export call; python3 "$call"/voice_train.py stage ` + shellQuote(remoteJobDir(jobID)) + " " + shellQuote(string(opts)) + " " + shellQuote(stageCmd)
 	}
 	cmd := `umask 077
 mkdir -p ` + remoteRoot + `/bin || exit 1
@@ -65,29 +131,53 @@ call=$(mktemp -d ` + remoteRoot + `/bin/call.XXXXXXXX) || exit 1
 trap 'rm -f -- "$call/voice_train.py" "$call/stderr" "$call/asr.log"; rmdir -- "$call" 2>/dev/null || true' EXIT
 cat > "$call/voice_train.py" <<'` + marker + "' || exit 1\n" + runtimes.VoiceTrainScript() + "\n" + marker + "\n" +
 		stageCmd
-	stdout, stderr, exitCode, err := s.nodes.ExecNodeCommand(ctx, nodeID, cmd, timeout)
-	if err != nil {
-		if (sub == "prep" || sub == "export") && ctx.Err() != nil {
-			if lease, ok := leaseFrom(ctx); ok && lease.token != "" {
-				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				_, _ = s.runScript(cleanCtx, nodeID, "cancel", jobID, spec, map[string]any{"stage": sub, "token": lease.token}, 10*time.Second)
-				cancel()
-			}
+	// 为 timeout 显式派生带截止时间的子上下文，避免外层无截止时间时超时无法取消并触发远端阶段回收。
+	execCtx := ctx
+	var cancelExec context.CancelFunc
+	if timeout > 0 {
+		execCtx, cancelExec = context.WithTimeout(ctx, timeout)
+	}
+	stdout, stderr, exitCode, err := s.nodes.ExecNodeCommand(execCtx, nodeID, cmd, timeout)
+	if cancelExec != nil {
+		cancelExec()
+	}
+	ensureStageStopped := func(cause error) error {
+		if !wrappedStage {
+			return cause
 		}
-		return nil, fmt.Errorf("连接显卡失败：%v", err)
+		// 若同实例 cancelPreparing 已在主动下发 confirmPrepStop，跳过重复并发取消。
+		if sub == "prep" && s.isPrepCancelInProgress(jobID) {
+			return cause
+		}
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		if cleanupID != "" {
+			cleanCtx = withCleanupVoiceCache(cleanCtx, cleanupID)
+		}
+		stopErr := s.confirmStageStop(cleanCtx, nodeID, sub, jobID, spec, lease.token)
+		cancel()
+		if stopErr != nil {
+			return fmt.Errorf("%s（%w：%s）", cause.Error(), errStageStopUnconfirmed, core.RedactSecrets(stopErr.Error()))
+		}
+		return cause
+	}
+	if err != nil {
+		baseErr := fmt.Errorf("连接显卡失败：%s", core.RedactSecrets(err.Error()))
+		return nil, ensureStageStopped(baseErr)
 	}
 	stdout = strings.TrimRight(stdout, "\r\n")
 	last := stdout[strings.LastIndexByte(stdout, '\n')+1:]
 	line, ok := strings.CutPrefix(last, resultMark)
 	if !ok || exitCode != 0 {
-		return nil, fmt.Errorf("显卡没有返回结果：%s", tailText(stderr+stdout, 400))
+		baseErr := fmt.Errorf("显卡没有返回结果：%s", tailText(stderr+stdout, 400))
+		return nil, ensureStageStopped(baseErr)
 	}
 	var out map[string]any
 	if err := json.Unmarshal([]byte(line), &out); err != nil {
-		return nil, fmt.Errorf("显卡返回的结果无法解析")
+		return nil, ensureStageStopped(errors.New("显卡返回的结果无法解析"))
 	}
 	if ok, _ := out["ok"].(bool); !ok {
 		msg, _ := out["error"].(string)
+		msg = core.RedactSecrets(strings.TrimSpace(msg))
 		if t := strings.TrimSpace(stderr); t != "" && strings.Contains(msg, "异常退出") {
 			msg += "：" + tailText(t, 600)
 		}
@@ -96,8 +186,11 @@ cat > "$call/voice_train.py" <<'` + marker + "' || exit 1\n" + runtimes.VoiceTra
 	return out, nil
 }
 
+// tailText 清洗非法字符与零字节、先执行全量凭据脱敏再按字符数截尾，防止边界切片泄露半截凭据。
 func tailText(s string, n int) string {
-	r := []rune(strings.TrimSpace(s))
+	cleaned := strings.ReplaceAll(strings.ToValidUTF8(s, ""), "\x00", "")
+	cleaned = core.RedactSecrets(strings.TrimSpace(cleaned))
+	r := []rune(cleaned)
 	if len(r) > n {
 		r = r[len(r)-n:]
 	}
@@ -245,24 +338,31 @@ func b2i(b bool) int {
 }
 
 func (s *Service) watch(id string, lease ownerLease) {
+	watchToken := lease.token
+	if watchToken == "" {
+		watchToken = "watch-" + uuid.NewString()
+	}
 	s.mu.Lock()
 	if s.isShuttingDown() {
 		s.mu.Unlock()
 		s.releaseOwnerLease(lease.bind(context.Background()), id, []string{StatusTraining, StatusSaving})
 		return
 	}
-	if s.watching[id] {
+	// 按当前活跃租约令牌去重，防止旧监控尚未完成退出清理时吞掉新租约的监控启动。
+	if s.watching[id] == watchToken {
 		s.mu.Unlock()
 		return
 	}
-	s.watching[id] = true
+	s.watching[id] = watchToken
 	s.bg.Add(1)
 	s.mu.Unlock()
 	go func() {
 		defer s.bg.Done()
 		defer func() {
 			s.mu.Lock()
-			delete(s.watching, id)
+			if s.watching[id] == watchToken {
+				delete(s.watching, id)
+			}
 			s.mu.Unlock()
 		}()
 		s.monitor(id, lease)
@@ -305,7 +405,7 @@ func (s *Service) monitor(id string, lease ownerLease) {
 		if err != nil {
 			failures++
 			if failures >= 9 {
-				failure = "连续 3 分钟连不上显卡，训练中断（显卡可能已被回收）：" + err.Error()
+				failure = "连续 3 分钟连不上显卡，训练中断（显卡可能已被回收）：" + core.RedactSecrets(err.Error())
 			}
 		} else {
 			failures = 0
@@ -321,7 +421,22 @@ func (s *Service) monitor(id string, lease ownerLease) {
 				writeErr = s.updateTraining(monCtx, id, "progress_step = ?, progress_total = ?, loss = ?, message = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
 					int(step), int(total), loss, specOf(j.Model).Label+" "+stage, s.sharedNowISO(monCtx))
 			case "done":
-				writeErr = s.updateTraining(monCtx, id, "status = ?, message = ?, progress_step = ?, loss = ?", StatusSaving, "训练完成，正在保存结果", int(total), loss)
+				progressTotal := int(total)
+				if progressTotal <= 0 {
+					progressTotal = j.ProgressTotal
+				}
+				progressStep := int(total)
+				if progressStep <= 0 && int(step) > 0 {
+					progressStep = int(step)
+				}
+				if progressStep <= 0 {
+					progressStep = progressTotal
+				}
+				writeErr = s.updateTraining(
+					monCtx, id,
+					"status = ?, message = ?, progress_step = ?, progress_total = ?, loss = ?, started_at = CASE WHEN started_at = '' THEN ? ELSE started_at END",
+					StatusSaving, "训练完成，正在保存结果", progressStep, progressTotal, loss, s.sharedNowISO(monCtx),
+				)
 				if writeErr == nil {
 					continue // 下一轮从已持久化的 saving 状态进入归档。
 				}

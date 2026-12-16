@@ -3,6 +3,7 @@ import { computed, inject, provide, reactive, ref, watch, type InjectionKey, typ
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
+import { useAuthStore } from "@/shared/stores/authStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 
 type Settings = components["schemas"]["SystemSettingsOut"];
@@ -31,6 +32,7 @@ function normalizedFields(fields: Fields): Fields {
 }
 
 function createSettingsDraft(enabled: Ref<boolean>) {
+  const auth = useAuthStore();
   const ui = useUiStore();
   const queryClient = useQueryClient();
   const query = useQuery({
@@ -85,6 +87,7 @@ function createSettingsDraft(enabled: Ref<boolean>) {
       Object.assign(form, editableFields(saved));
       proxyInput.value = "";
       queryClient.setQueryData(queryKey, saved);
+      auth.syncRuntimeMode(saved.mode);
       ui.applySystemSettings({ siteTitle: saved.site_title, privacyMaskDefault: saved.privacy_mask_default });
       ui.notify("success", "系统设置已保存");
       if (modeChanged) {

@@ -465,6 +465,7 @@ func TestPortCleanupExcludesSelfAndAncestorsBehavior(t *testing.T) {
 		harness := `set -e
 set -f
 TEST_SELF_PID=$$
+TEST_UID=$(id -u)
 printf '%s' "$TEST_SELF_PID" > "` + selfPidPOSIX + `"
 TEST_KILL_LOG="` + killLogPOSIX + `"
 : > "$TEST_KILL_LOG"
@@ -478,20 +479,18 @@ ps() {
     esac
     return 0
   fi
-  if [ "$1" = "-ef" ]; then
-    echo "root ${TEST_SELF_PID} 90001 0 00:00 ? 00:00:00 bash -c nexus_vllm_runner_8090.sh"
-    echo "root 90001 90002 0 00:00 ? 00:00:00 sshd uvicorn --port 8090"
-    echo "root 90002 1 0 00:00 ? 00:00:00 bash vllm.entrypoints --port 8090"
-    echo "root 77777 1 0 00:00 ? 00:00:00 python3 -m uvicorn app:app --port 8091"
+  case "$*" in
+    *"uid="*)
+      echo "${TEST_UID} ${TEST_SELF_PID} 90001 bash -c nexus_vllm_runner_8090.sh"
+      echo "${TEST_UID} 90001 90002 sshd uvicorn --port 8090"
+      echo "${TEST_UID} 90002 1 bash vllm.entrypoints --port 8090"
+      echo "${TEST_UID} 77777 1 python3 -m uvicorn app:app --port 8091"
+      echo "${TEST_UID} 55556 55555 python3 -m uvicorn worker"
+      echo "${TEST_UID} 90099 90001 sleep 999"
 ` + psEfExtra + `
-    return 0
-  fi
-  if [ "$1" = "-eo" ] && [ "$2" = "pid=,ppid=" ]; then
-    echo "55556 55555"
-    echo "90099 90001"
-    echo "${TEST_SELF_PID} 90001"
-    return 0
-  fi
+      return 0
+      ;;
+  esac
   return 0
 }
 kill() {
@@ -518,7 +517,7 @@ sleep() { return 0; }
 	}
 
 	// 场景 A：混合命中自身/祖先与真实旧进程 55555，必须精准杀 55555 与其子进程 55556，绝不误杀自身/祖先/兄弟/他口。
-	killLogA, selfPIDA := runScenario("mixed", `    echo "root 55555 1 0 00:00 ? 00:00:00 python3 -m uvicorn app:app --port 8090"`)
+	killLogA, selfPIDA := runScenario("mixed", `      echo "${TEST_UID} 55555 1 python3 -m uvicorn app:app --port 8090"`)
 	if !strings.Contains(killLogA, "-TERM") || !strings.Contains(killLogA, "-KILL") || !strings.Contains(killLogA, "55555") || !strings.Contains(killLogA, "55556") {
 		t.Fatalf("预期终止目标端口旧进程 55555 及其子进程 55556，实际 kill 记录:\n%s", killLogA)
 	}

@@ -366,6 +366,10 @@ func writeRouteError(w http.ResponseWriter, err error) int {
 }
 
 func classifyRouteError(err error) (int, string, string) {
+	var ambigErr *AmbiguousModelError
+	if errors.As(err, &ambigErr) || errors.Is(err, ErrModelAmbiguous) {
+		return http.StatusBadRequest, "invalid_request_error", "ambiguous_model"
+	}
 	var mmErr *ModalityMismatchError
 	if errors.As(err, &mmErr) {
 		return http.StatusNotFound, "invalid_request_error", "model_modality_mismatch"
@@ -587,27 +591,61 @@ func isInlineMediaURL(s string) bool {
 	return len(s) >= 5 && strings.EqualFold(s[:5], "data:")
 }
 
+type mediaCheckContext uint8
+
+const (
+	mediaCtxRoot mediaCheckContext = iota
+	mediaCtxMessagesList
+	mediaCtxMessageItem
+	mediaCtxMessageContentList
+	mediaCtxMessageContentBlock
+	mediaCtxOther
+)
+
 func inlineMediaOnly(value any) bool {
+	return inlineMediaOnlyCtx(value, mediaCtxRoot)
+}
+
+func inlineMediaOnlyCtx(value any, ctx mediaCheckContext) bool {
 	switch v := value.(type) {
 	case []any:
+		elemCtx := mediaCtxOther
+		switch ctx {
+		case mediaCtxMessagesList:
+			elemCtx = mediaCtxMessageItem
+		case mediaCtxMessageContentList:
+			elemCtx = mediaCtxMessageContentBlock
+		}
 		for _, elem := range v {
-			if !inlineMediaOnly(elem) {
+			if !inlineMediaOnlyCtx(elem, elemCtx) {
 				return false
 			}
 		}
 	case map[string]any:
-		kind, _ := v["type"].(string)
+		kind := strings.ToLower(strings.TrimSpace(asString(v["type"])))
 		role := strings.ToLower(strings.TrimSpace(asString(v["role"])))
 		for k, elem := range v {
-			switch strings.ToLower(k) {
-			case "tools", "functions", "tool_calls", "function_call",
-				"response_format", "guided_json", "structured_outputs",
+			lk := strings.ToLower(k)
+			switch lk {
+			case "tools", "functions", "response_format", "guided_json", "structured_outputs",
 				"metadata", "chat_template_kwargs", "tool_choice":
-				// 工具声明、调用参数、结构化输出定义与非媒体元数据属于业务结构，不能按多模态内容块解释。
-				continue
+				// 仅在请求根层级跳过工具声明、结构化输出定义与非媒体元数据，禁止在嵌套载荷内伪造同名键绕过校验。
+				if ctx == mediaCtxRoot {
+					continue
+				}
+			case "tool_calls":
+				// 仅在消息对象层级跳过历史工具调用参数。
+				if ctx == mediaCtxMessageItem {
+					continue
+				}
+			case "function_call":
+				// 仅在根层级（旧版工具选择）与消息对象层级（历史函数调用）跳过。
+				if ctx == mediaCtxRoot || ctx == mediaCtxMessageItem {
+					continue
+				}
 			case "content":
-				// role 为 tool/function 且直接以非数组 JSON 对象回传业务数据时，转发前会统一序列化为纯文本，不触发上游媒体抓取。
-				if (role == "tool" || role == "function") {
+				// 仅在消息对象层级且 role 为 tool/function 直接回传非媒体 JSON 对象时豁免（转发前会统一序列化为纯文本）。
+				if ctx == mediaCtxMessageItem && (role == "tool" || role == "function") {
 					if obj, ok := elem.(map[string]any); ok {
 						objTyp := strings.ToLower(strings.TrimSpace(asString(obj["type"])))
 						if objTyp != "image_url" && objTyp != "audio_url" && objTyp != "video_url" && objTyp != "image" {
@@ -616,7 +654,9 @@ func inlineMediaOnly(value any) bool {
 					}
 				}
 			case "input":
-				if kind == "tool_use" {
+				// 严格限定仅在 messages 内容块数组直接元素且 type 为 tool_use 时豁免工具入参，
+				// 彻底封堵顶层以 input 为主载荷的接口（如 /v1/embeddings）伪造 type:tool_use 绕过校验。
+				if ctx == mediaCtxMessageContentBlock && kind == "tool_use" {
 					continue
 				}
 			case "image_url", "audio_url", "video_url":
@@ -632,16 +672,32 @@ func inlineMediaOnly(value any) bool {
 				}
 			case "source":
 				if source, ok := elem.(map[string]any); ok {
-					typ, _ := source["type"].(string)
-					if strings.EqualFold(strings.TrimSpace(typ), "url") || kind == "image" && source["url"] != nil {
-						s, _ := source["url"].(string)
-						if !isInlineMediaURL(s) {
+					typ := strings.ToLower(strings.TrimSpace(asString(source["type"])))
+					rawURL, hasURL := source["url"]
+					if typ == "url" || (kind == "image" && hasURL && rawURL != nil) {
+						s, ok := rawURL.(string)
+						if !ok || !isInlineMediaURL(s) {
+							return false
+						}
+					} else if hasURL && rawURL != nil {
+						// 不限外层内容块类型（如 document/audio/video），只要 source.url 存在非空外链一律阻断。
+						if s, ok := rawURL.(string); ok {
+							if strings.TrimSpace(s) != "" && !isInlineMediaURL(s) {
+								return false
+							}
+						} else {
 							return false
 						}
 					}
 				}
 			}
-			if !inlineMediaOnly(elem) {
+			nextCtx := mediaCtxOther
+			if ctx == mediaCtxRoot && lk == "messages" {
+				nextCtx = mediaCtxMessagesList
+			} else if ctx == mediaCtxMessageItem && lk == "content" {
+				nextCtx = mediaCtxMessageContentList
+			}
+			if !inlineMediaOnlyCtx(elem, nextCtx) {
 				return false
 			}
 		}

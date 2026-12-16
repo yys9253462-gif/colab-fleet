@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -53,26 +54,106 @@ def is_ignored(rel_path, patterns):
                 return True
     return False
 
+def _has_symlink_in_chain(path):
+    p = Path(path)
+    for cur in (p, *p.parents):
+        if cur.is_symlink():
+            return True
+    return False
+
+def resolve_default_cache_dir(env=None, uid=None):
+    """返回当前用户私有隔离的 0700 多模态模型缓存目录，避免共享 /tmp 固定目录遭跨用户劫持或误删。"""
+    src = os.environ if env is None else env
+    my_uid = uid if uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
+    h = (src.get("HOME") or "").strip()
+    h_norm = h.rstrip("/\\") if len(h) > 1 else h
+    if h_norm:
+        hp = Path(h_norm)
+        if (
+            hp.is_absolute()
+            and ".." not in hp.parts
+            and not h_norm.startswith("//")
+            and hp not in (Path("/"), Path("/tmp"))
+            and not _has_symlink_in_chain(hp)
+            and hp.is_dir()
+        ):
+            if uid is not None or my_uid is None or hp.lstat().st_uid == my_uid:
+                return hp / ".cache" / "colab-nexus" / "mm_models"
+    u = my_uid if my_uid is not None else 0
+    if uid is not None or os.name == "posix":
+        return Path(f"/tmp/colab-nexus-mm-models-{u}")
+    return Path(tempfile.gettempdir()) / f"colab-nexus-mm-models-{u}"
+
+def ensure_safe_cache_root(raw_path, my_uid=None, create=True):
+    """全链校验缓存根目录非符号链接、属主一致且无组/他人写权限，按需以 0700 安全创建。"""
+    raw = str(raw_path or "").strip()
+    if not raw:
+        raise ValueError("模型缓存根目录为空")
+    norm = raw.rstrip("/\\") if len(raw) > 1 else raw
+    root = Path(norm)
+    if (
+        not root.is_absolute()
+        or ".." in root.parts
+        or norm.startswith("//")
+        or root in (Path("/"), Path("/tmp"))
+    ):
+        raise ValueError("模型缓存根目录路径非法")
+    uid = my_uid if my_uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
+    # 逐级从根到目标校验：绝不允许符号链接，也不允许非粘滞公共祖先他人可写。
+    chain = list(reversed((root, *root.parents)))
+    for anc in chain:
+        if anc.is_symlink():
+            raise ValueError(f"模型缓存目录链路存在非法符号链接: {anc}")
+        if anc != root and anc.exists():
+            st = anc.lstat()
+            if uid is not None and (st.st_mode & 0o1000) == 0 and (st.st_mode & 0o002) != 0:
+                raise ValueError(f"模型缓存父目录允许他人写入: {anc}")
+    if create:
+        missing = [p for p in chain if not p.exists()]
+        for d in missing:
+            if d.is_symlink():
+                raise ValueError(f"模型缓存目录存在非法符号链接: {d}")
+            d.mkdir(mode=0o700, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(d, 0o700)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("模型缓存根目录不存在或非合法目录")
+    if uid is not None:
+        st = root.lstat()
+        if st.st_uid != uid:
+            raise ValueError("模型缓存根目录属主与当前用户不一致")
+        if (st.st_mode & 0o022) != 0:
+            raise ValueError("模型缓存根目录存在组或他人写权限，已安全拦截")
+    return root
+
 def active_protected_dirs(cache_root, path_glob):
-    """扫描当前运行目录与历史 /tmp 中登记的活跃模型路径文件，避免共存下载清理误删在跑模型目录。"""
+    """扫描当前用户私有运行目录与历史 /tmp 中归属当前用户的活跃模型路径文件，避免误删在跑模型且防他人伪造。"""
     protected = set()
-    root_resolved = Path(cache_root).resolve()
+    root_path = Path(cache_root)
+    if _has_symlink_in_chain(root_path):
+        return protected
+    root_resolved = root_path.resolve()
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
     search_dirs = []
     run_dir = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
     if run_dir:
         search_dirs.append(Path(run_dir))
     home = (os.environ.get("HOME") or "").strip().rstrip("/")
-    if home and home != "/tmp" and not os.path.islink(home) and os.path.isdir(home):
+    if home and home != "/tmp" and not _has_symlink_in_chain(home) and os.path.isdir(home):
         search_dirs.append(Path(home) / ".cache" / "colab-nexus" / "run")
-    if hasattr(os, "getuid"):
-        search_dirs.append(Path(f"/tmp/colab-nexus-run-{os.getuid()}"))
+    if my_uid is not None:
+        search_dirs.append(Path(f"/tmp/colab-nexus-run-{my_uid}"))
     search_dirs.append(Path("/tmp"))
     for sdir in search_dirs:
         try:
-            if not sdir.is_dir() or sdir.is_symlink():
+            if _has_symlink_in_chain(sdir) or not sdir.is_dir():
+                continue
+            if sdir != Path("/tmp") and my_uid is not None and sdir.lstat().st_uid != my_uid:
                 continue
             for pf in sdir.glob(path_glob):
                 if pf.is_symlink() or not pf.is_file():
+                    continue
+                if my_uid is not None and pf.lstat().st_uid != my_uid:
                     continue
                 raw = pf.read_text(encoding="utf-8", errors="ignore").strip()
                 if not raw:
@@ -82,17 +163,53 @@ def active_protected_dirs(cache_root, path_glob):
                     continue
                 for cur in (cand, *cand.parents):
                     if cur.parent == root_resolved:
-                        protected.add(cur)
+                        if not cur.is_symlink() and (my_uid is None or not cur.exists() or cur.lstat().st_uid == my_uid):
+                            protected.add(cur)
                         break
         except OSError:
             continue
     return protected
 
 
+LEGACY_CACHE_ROOT = "/tmp/nexus_mm_models"
+
+
+def legacy_cache_root(my_uid):
+    """升级前版本的默认缓存目录。仅在未自定义缓存目录、目录存在、非符号链接且属于当前用户时返回。"""
+    p = Path(LEGACY_CACHE_ROOT)
+    try:
+        if p.is_symlink() or not p.is_dir():
+            return None
+        st = p.lstat()
+        if my_uid is not None and (st.st_uid != my_uid or (st.st_mode & 0o002) != 0):
+            return None
+        return p
+    except OSError:
+        return None
+
+
+def adopt_legacy_dir(legacy_root, target_dir, my_uid):
+    """新缓存目录尚无该模型时，把升级前旧目录里的同名模型整体移入，避免整份重新下载。"""
+    if legacy_root is None or target_dir.exists():
+        return
+    old = legacy_root / target_dir.name
+    try:
+        if old.is_symlink() or not old.is_dir():
+            return
+        if my_uid is not None and old.lstat().st_uid != my_uid:
+            return
+        if old.resolve() in active_protected_dirs(str(legacy_root), "nexus_mm_path_*.txt"):
+            return
+        os.rename(old, target_dir)
+        print(f"[星穹多模态] 复用升级前的模型缓存：{old.name}", flush=True)
+    except OSError:
+        pass
+
+
 def main():
     repo_id = (os.environ.get("NEXUS_MM_REPO") or "").strip()
     path_file = (os.environ.get("NEXUS_MM_PATH_FILE") or "").strip()
-    cache_root = (os.environ.get("NEXUS_MM_CACHE_DIR") or "/tmp/nexus_mm_models").strip()
+    raw_cache = (os.environ.get("NEXUS_MM_CACHE_DIR") or "").strip()
     raw_ignore = (os.environ.get("NEXUS_MM_IGNORE_PATTERNS") or "").strip()
     ignore_patterns = [p.strip() for p in raw_ignore.split(",") if p.strip()]
     prefer_fp16 = (os.environ.get("NEXUS_MM_PREFER_FP16_VARIANT") or "0").strip().lower() in {"1", "true", "yes"}
@@ -100,9 +217,23 @@ def main():
         raise ValueError("缺少必要的多模态仓库或输出路径环境变量")
 
     safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", repo_id).strip("_")[:100] or "mm_model"
-    target_dir = Path(cache_root) / safe_slug
-    if safe_slug in (".", "..") or target_dir.is_symlink():
+    if safe_slug in (".", ".."):
         raise ValueError("模型缓存目录不合法")
+    cache_root_path = ensure_safe_cache_root(raw_cache if raw_cache else resolve_default_cache_dir(), create=True)
+    cache_root = str(cache_root_path)
+    target_dir = cache_root_path / safe_slug
+    if target_dir.is_symlink() or target_dir.resolve().parent != cache_root_path.resolve():
+        raise ValueError("模型缓存目录不合法")
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    if target_dir.exists():
+        if not target_dir.is_dir():
+            raise ValueError("模型缓存目录不合法")
+        if my_uid is not None:
+            st_t = target_dir.lstat()
+            if st_t.st_uid != my_uid or (st_t.st_mode & 0o022) != 0:
+                raise ValueError("模型缓存子目录属主或权限异常")
+    legacy_root = None if raw_cache else legacy_cache_root(my_uid)
+    adopt_legacy_dir(legacy_root, target_dir, my_uid)
     try:
         import hf_transfer  # noqa: F401
     except Exception:
@@ -150,7 +281,11 @@ def main():
     except Exception:
         total_bytes = 0
 
-    target_dir.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(mode=0o700, exist_ok=True)
+    if target_dir.is_symlink() or not target_dir.is_dir() or (my_uid is not None and target_dir.lstat().st_uid != my_uid):
+        raise ValueError("模型缓存子目录安全校验失败")
+    if os.name == "posix":
+        os.chmod(target_dir, 0o700)
 
     # 只按本次需要且已完整落盘的文件计算已有体积：被忽略的文件与 .cache 里的半截下载不能抵扣剩余需求。
     if wanted_sizes:
@@ -167,19 +302,35 @@ def main():
     remain_needed = max(0, total_bytes - existing_bytes)
     free_bytes = shutil.disk_usage(str(target_dir)).free
     if remain_needed > 0 and free_bytes < int(remain_needed * 1.05):
-        # 空间不足时先按最久未使用顺序清理其他未在用模型的缓存目录（当前模型与共存运行中模型绝不删除），清够为止。
+        # 空间不足时先按最久未使用顺序清理其他未在用且归属当前用户的缓存目录，清够为止。
+        ensure_safe_cache_root(cache_root_path, my_uid=my_uid, create=False)
         protected = active_protected_dirs(cache_root, "nexus_mm_path_*.txt")
         protected.add(target_dir.resolve())
         others = []
-        for d in Path(cache_root).iterdir():
-            if d.is_dir() and not d.is_symlink() and d.resolve() not in protected:
+        # 升级前的 /tmp 旧缓存目录同样参与清理，否则旧版下载的大模型会一直占满磁盘。
+        roots = [(cache_root_path, protected)]
+        if legacy_root is not None:
+            roots.append((legacy_root, active_protected_dirs(str(legacy_root), "nexus_mm_path_*.txt")))
+        for root_dir, root_protected in roots:
+            root_resolved = root_dir.resolve()
+            for d in root_dir.iterdir():
+                if d.is_symlink() or not d.is_dir():
+                    continue
                 try:
-                    others.append((d.stat().st_mtime, d))
+                    st_d = d.lstat()
+                    if my_uid is not None and (st_d.st_uid != my_uid or (st_d.st_mode & 0o002) != 0):
+                        continue
+                    d_res = d.resolve()
+                    if d_res.parent != root_resolved or d_res in root_protected:
+                        continue
+                    others.append((st_d.st_mtime, d))
                 except OSError:
                     pass
         for _mt, d in sorted(others):
             if free_bytes >= int(remain_needed * 1.05):
                 break
+            if d.is_symlink() or (my_uid is not None and d.lstat().st_uid != my_uid):
+                continue
             print(f"[星穹多模态] 磁盘不足，清理最久未用的模型缓存：{d.name}", flush=True)
             shutil.rmtree(d, ignore_errors=True)
             free_bytes = shutil.disk_usage(str(target_dir)).free
@@ -227,9 +378,12 @@ def main():
         mon_thread.join(timeout=1.0)
 
     pf = Path(path_file)
-    if pf.is_symlink():
-        pf.unlink()
-    pf.write_text(str(target_dir.resolve()), encoding="utf-8")
+    if _has_symlink_in_chain(pf.parent) or pf.is_symlink():
+        raise ValueError("模型输出路径文件存在非法符号链接")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(pf), flags, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(str(target_dir.resolve()).encode("utf-8"))
     print(f"[星穹多模态] 权重下载就绪（{dir_bytes(target_dir) / (1024 ** 3):.2f} GB）：{target_dir.resolve()}", flush=True)
 
 if __name__ == "__main__":

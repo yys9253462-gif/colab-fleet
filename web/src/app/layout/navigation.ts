@@ -91,9 +91,40 @@ export const navGroups: NavGroup[] = [
   }
 ];
 
+const SHORTCUT_DIGIT_TO_CODE: Record<string, string> = {
+  "0": "Digit0",
+  "1": "Digit1",
+  "2": "Digit2",
+  "3": "Digit3",
+  "4": "Digit4",
+  "5": "Digit5",
+  "6": "Digit6",
+  "7": "Digit7",
+  "8": "Digit8",
+  "9": "Digit9",
+  "-": "Minus",
+  "=": "Equal"
+};
+
 export const navItems = [overviewItem, ...navGroups.flatMap((group) => group.items)];
 export const mobilePrimaryNav = navItems.filter((item) => item.mobilePrimary);
 export const shortcutRoutes = new Map<string, string>();
+export const shortcutCodeRoutes = new Map<string, string>();
 for (const item of navItems) {
-  if (item.shortcutDigit) shortcutRoutes.set(item.shortcutDigit, item.to);
+  if (item.shortcutDigit) {
+    shortcutRoutes.set(item.shortcutDigit, item.to);
+    const code = SHORTCUT_DIGIT_TO_CODE[item.shortcutDigit];
+    if (code) shortcutCodeRoutes.set(code, item.to);
+  }
+}
+
+/**
+ * 优先按物理键位（ev.code）映射切页快捷键，兼容 macOS Option 组合键产出特殊字符的场景。
+ */
+export function resolveShortcutRoute(ev: Pick<KeyboardEvent, "code" | "key">): string | undefined {
+  if (ev.code) {
+    const byCode = shortcutCodeRoutes.get(ev.code);
+    if (byCode) return byCode;
+  }
+  return shortcutRoutes.get(ev.key);
 }

@@ -283,7 +283,11 @@ watch(
     advancedOpen.value = false;
     for (const k of Object.keys(formParams)) delete formParams[k];
     for (const p of extractedParams.value) {
-      if (p.default !== undefined && p.default !== null) formParams[p.key] = p.default;
+      if (p.type === "boolean") {
+        formParams[p.key] = p.default === true || p.default === "true" || p.default === "1";
+      } else if (p.default !== undefined && p.default !== null) {
+        formParams[p.key] = p.default;
+      }
     }
     selectedNodeId.value = props.preferredNodeId || "";
     hasExplicitTarget = Boolean(selectedNodeId.value);
@@ -341,6 +345,15 @@ async function handleSubmit(): Promise<void> {
   } finally {
     deploying.value = false;
   }
+}
+
+function handleRetryDeploy(): void {
+  deployResult.value = null;
+  deployError.value = "";
+  confirmReplaceBusy.value = false;
+  forceOverride.value = false;
+  strategyInitializedNodeId = "";
+  ui.notify("info", "已返回部署向导，可降低量化档位、勾选替换模式或更换更大显卡后重试");
 }
 
 function goPlayground(): void {
@@ -405,7 +418,7 @@ function goRacer(): void {
       @close="emit('update:open', false)"
       @go-deployments="emit('update:open', false); void router.push('/deployments')"
       @go-playground="goPlayground"
-      @retry-deploy="() => { deployResult = null; deployError = ''; ui.notify('info', '已返回部署向导，可降低量化档位、勾选替换模式或更换更大显卡后重试'); }"
+      @retry-deploy="handleRetryDeploy"
     />
 
     <div v-else-if="recipe" class="space-y-4 text-xs">
@@ -657,22 +670,39 @@ function goRacer(): void {
             <ChevronDown v-else class="h-4 w-4 text-nexus-muted" />
           </button>
           <div v-if="advancedOpen" class="grid grid-cols-1 gap-3 border-t border-nexus-border p-3.5 sm:grid-cols-2">
-            <label v-for="p in otherParams" :key="p.key" class="block space-y-1">
-              <span class="text-nexus-muted">{{ p.label || p.key }}</span>
-              <select
-                v-if="p.options && p.options.length > 0"
-                v-model="formParams[p.key]"
-                class="nexus-select bg-nexus-surface py-1.5"
+            <div v-for="p in otherParams" :key="p.key" class="block space-y-1">
+              <label
+                v-if="p.type === 'boolean'"
+                class="flex min-h-[38px] cursor-pointer items-center justify-between gap-2 rounded-lg border border-nexus-border bg-nexus-surface px-3 py-1.5"
               >
-                <option v-for="opt in p.options" :key="opt" :value="opt">{{ opt }}</option>
-              </select>
-              <input
-                v-else
-                v-model="formParams[p.key]"
-                :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
-                class="nexus-input bg-nexus-surface py-1.5 font-mono"
-              />
-            </label>
+                <span class="text-nexus-text">{{ p.label || p.key }}</span>
+                <span class="inline-flex items-center gap-1.5 text-[11px] text-nexus-muted">
+                  <input
+                    :checked="Boolean(formParams[p.key])"
+                    type="checkbox"
+                    class="h-4 w-4 accent-sky-600"
+                    @change="formParams[p.key] = ($event.target as HTMLInputElement).checked"
+                  />
+                  <span>{{ formParams[p.key] ? "开启" : "关闭" }}</span>
+                </span>
+              </label>
+              <label v-else class="block space-y-1">
+                <span class="text-nexus-muted">{{ p.label || p.key }}</span>
+                <select
+                  v-if="p.options && p.options.length > 0"
+                  v-model="formParams[p.key]"
+                  class="nexus-select bg-nexus-surface py-1.5"
+                >
+                  <option v-for="opt in p.options" :key="opt" :value="opt">{{ opt }}</option>
+                </select>
+                <input
+                  v-else
+                  v-model="formParams[p.key]"
+                  :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
+                  class="nexus-input bg-nexus-surface py-1.5 font-mono"
+                />
+              </label>
+            </div>
           </div>
         </div>
 

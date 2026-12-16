@@ -126,7 +126,7 @@ func TestR29TrainingStartLeaseLostSkipsDuplicateWatch(t *testing.T) {
 		t.Fatal("启动期失去租约后 StartTraining 未及时退出")
 	}
 	svc.mu.Lock()
-	watching := svc.watching[testClaimID]
+	watching := svc.watching[testClaimID] != ""
 	svc.mu.Unlock()
 	if watching {
 		t.Fatal("启动期已失租，不应再拉起本地 watch 监控协程")

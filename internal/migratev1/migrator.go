@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -230,6 +231,9 @@ func Run(ctx context.Context, dstStore *db.Store, dstVault *core.Vault, opts Opt
 	}
 
 	if !opts.DryRun {
+		if !report.IntegrityOK {
+			return report, errors.New("一代迁移完整性校验未通过，事务已回滚")
+		}
 		reportJSON, _ := json.Marshal(report)
 		nowISO := core.UTCNowISO()
 		runID := "mig-" + uuid.NewString()[:12]
@@ -462,6 +466,27 @@ func migrateTable(
 	return tr, recoveredTokens, recoveredVaults, rows.Err()
 }
 
+type physicalOwnerGroup struct {
+	info   os.FileInfo
+	path   string
+	owners []string
+}
+
+func appendPhysicalOwner(groups *[]physicalOwnerGroup, path string, info os.FileInfo, accID string) {
+	for i := range *groups {
+		g := &(*groups)[i]
+		if os.SameFile(g.info, info) || (runtime.GOOS == "windows" && strings.EqualFold(g.path, path)) {
+			g.owners = append(g.owners, accID)
+			return
+		}
+	}
+	*groups = append(*groups, physicalOwnerGroup{
+		info:   info,
+		path:   path,
+		owners: []string{accID},
+	})
+}
+
 func detectAccountExternalPathCollisions(ctx context.Context, srcDB *sql.DB, hasProfileCol bool, srcDir string) error {
 	query := "SELECT id, '' FROM accounts"
 	if hasProfileCol {
@@ -473,8 +498,8 @@ func detectAccountExternalPathCollisions(ctx context.Context, srcDB *sql.DB, has
 	}
 	defer rows.Close()
 
-	profileOwners := make(map[string][]string)
-	vaultOwners := make(map[string][]string)
+	var vaultGroups []physicalOwnerGroup
+	var profileGroups []physicalOwnerGroup
 	for rows.Next() {
 		var accID, profDir string
 		if scanErr := rows.Scan(&accID, &profDir); scanErr != nil {
@@ -483,33 +508,31 @@ func detectAccountExternalPathCollisions(ctx context.Context, srcDB *sql.DB, has
 		safeID := sanitizeIdent(accID)
 		if safeID != "" {
 			vaultFile := filepath.Clean(filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", safeID)))
-			vaultOwners[vaultFile] = append(vaultOwners[vaultFile], accID)
+			if info, statErr := os.Stat(vaultFile); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				appendPhysicalOwner(&vaultGroups, vaultFile, info, accID)
+			}
 		}
 		resolvedProfileDir, resErr := resolveAccountProfileDir(srcDir, accID, profDir)
 		if resErr != nil {
 			continue
 		}
 		cleanProfileDir := filepath.Clean(resolvedProfileDir)
-		profileOwners[cleanProfileDir] = append(profileOwners[cleanProfileDir], accID)
+		if info, statErr := os.Stat(cleanProfileDir); statErr == nil && info.IsDir() {
+			appendPhysicalOwner(&profileGroups, cleanProfileDir, info, accID)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 
-	for vaultFile, owners := range vaultOwners {
-		if len(owners) <= 1 {
-			continue
-		}
-		if info, statErr := os.Stat(vaultFile); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
-			return fmt.Errorf("检测到多个账号（%s）清洗后映射到同一保险箱文件 %s，存在跨账号凭据串号风险，请先清理冲突后重试", strings.Join(owners, ", "), filepath.Base(vaultFile))
+	for _, g := range vaultGroups {
+		if len(g.owners) > 1 {
+			return fmt.Errorf("检测到多个账号（%s）清洗后映射到同一保险箱文件 %s，存在跨账号凭据串号风险，请先清理冲突后重试", strings.Join(g.owners, ", "), filepath.Base(g.path))
 		}
 	}
-	for profDir, owners := range profileOwners {
-		if len(owners) <= 1 {
-			continue
-		}
-		if info, statErr := os.Stat(profDir); statErr == nil && info.IsDir() {
-			return fmt.Errorf("检测到多个账号（%s）映射到同一外部隔离目录 %s，存在跨账号目录串号风险，请先明确设置 cli_profile_dir", strings.Join(owners, ", "), filepath.Base(profDir))
+	for _, g := range profileGroups {
+		if len(g.owners) > 1 {
+			return fmt.Errorf("检测到多个账号（%s）映射到同一外部隔离目录 %s，存在跨账号目录串号风险，请先明确设置 cli_profile_dir", strings.Join(g.owners, ", "), filepath.Base(g.path))
 		}
 	}
 	return nil
@@ -542,8 +565,12 @@ func resolveAccountProfileDir(srcDir, accID, cliProfileDir string) (string, erro
 		if cleanedRel == "." || cleanedRel == ".." || strings.HasPrefix(cleanedRel, ".."+string(filepath.Separator)) {
 			return "", fmt.Errorf("账号 %s 的 cli_profile_dir 路径无效: %q", accID, raw)
 		}
+		if strings.Contains(slashed, ":") || strings.Contains(cleanedRel, ":") {
+			return "", fmt.Errorf("账号 %s 的 cli_profile_dir 包含非法冒号或盘符相对路径: %q", accID, raw)
+		}
+		cleanedSlash := filepath.ToSlash(cleanedRel)
 		var candidate string
-		if strings.HasPrefix(slashed, "cli_profiles/") {
+		if cleanedSlash == "cli_profiles" || strings.HasPrefix(cleanedSlash, "cli_profiles/") {
 			candidate = filepath.Join(srcDir, cleanedRel)
 		} else {
 			candidate = filepath.Join(profilesRoot, cleanedRel)
@@ -626,9 +653,14 @@ func recoverAccountExternalCredentialsEx(
 
 	mergedChanged := false
 
-	// 1. 尝试恢复一代 data/vault/account_<id>.enc（仅补缺，严禁覆写库内较新凭据）
+	// 1. 尝试恢复一代 data/vault/account_<id>.enc（仅补缺，严禁覆写库内较新凭据；非不存在类读写故障必须报错中止）
 	vaultFile := filepath.Join(srcDir, "vault", fmt.Sprintf("account_%s.enc", safeID))
-	if rawBytes, readErr := os.ReadFile(vaultFile); readErr == nil && len(strings.TrimSpace(string(rawBytes))) > 0 {
+	rawBytes, readErr := os.ReadFile(vaultFile)
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return "", false, false, fmt.Errorf("读取一代保险箱文件 %s 失败: %w", vaultFile, readErr)
+		}
+	} else if len(strings.TrimSpace(string(rawBytes))) > 0 {
 		if srcVault == nil {
 			return "", false, false, fmt.Errorf("发现一代保险箱文件 %s 但缺少一代主密钥", vaultFile)
 		}
@@ -657,15 +689,18 @@ func recoverAccountExternalCredentialsEx(
 					mergedChanged = true
 				}
 			}
+			fromKeyring = true
 		} else {
-			_, hasRefresh := merged["refresh_token"]
-			_, hasAccess := merged["access_token"]
-			if existing, exists := merged["oauth_token_raw"]; shouldBackfillCredKey(existing, exists) && !hasRefresh && !hasAccess {
+			refreshVal, hasRefreshKey := merged["refresh_token"]
+			accessVal, hasAccessKey := merged["access_token"]
+			hasValidRefresh := !shouldBackfillCredKey(refreshVal, hasRefreshKey)
+			hasValidAccess := !shouldBackfillCredKey(accessVal, hasAccessKey)
+			if existing, exists := merged["oauth_token_raw"]; shouldBackfillCredKey(existing, exists) && !hasValidRefresh && !hasValidAccess {
 				merged["oauth_token_raw"] = tokJSON
 				mergedChanged = true
+				fromKeyring = true
 			}
 		}
-		fromKeyring = true
 	}
 
 	if !fromVault && !fromKeyring {
@@ -782,9 +817,14 @@ func reencryptSystemSettingValue(key, rawJSON string, srcVault, dstVault *core.V
 }
 
 func readV1ProfileOAuthToken(profileDir string, srcVault *core.Vault) (string, bool, error) {
-	// 2a. Fernet 加密版 keyring.enc（键名 google-colab-cli\x1foauth_token）
+	// 2a. Fernet 加密版 keyring.enc（键名 google-colab-cli\x1foauth_token；非不存在类读写故障必须中止）
 	encPath := filepath.Join(profileDir, "keyring.enc")
-	if rawBytes, err := os.ReadFile(encPath); err == nil && strings.TrimSpace(string(rawBytes)) != "" {
+	rawBytes, err := os.ReadFile(encPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false, fmt.Errorf("读取加密隔离钥匙串 %s 失败: %w", encPath, err)
+		}
+	} else if strings.TrimSpace(string(rawBytes)) != "" {
 		if srcVault == nil {
 			return "", false, fmt.Errorf("发现加密隔离钥匙串 %s 但缺少一代主密钥", encPath)
 		}
@@ -803,7 +843,11 @@ func readV1ProfileOAuthToken(profileDir string, srcVault *core.Vault) (string, b
 		filepath.Join(profileDir, "AppData", "Local", "Python Keyring", "keyring_pass.cfg"),
 	}
 	for _, p := range candidates {
-		if val, ok := parseKeyringPassINI(p, "google-colab-cli", "oauth_token"); ok {
+		val, ok, parseErr := parseKeyringPassINI(p, "google-colab-cli", "oauth_token")
+		if parseErr != nil {
+			return "", false, parseErr
+		}
+		if ok {
 			return val, true, nil
 		}
 	}
@@ -811,10 +855,14 @@ func readV1ProfileOAuthToken(profileDir string, srcVault *core.Vault) (string, b
 }
 
 // parseKeyringPassINI 解析 Python keyrings.alt PlaintextKeyring 的 INI 键值对，完整兼容多行折行续写与十六进制转义（如 _2D / _5F）。
-func parseKeyringPassINI(path, section, key string) (string, bool) {
+// 仅在文件不存在时放行返回 ( "", false, nil )，其余打开、读取或扫描超限故障一律包装路径报错。
+func parseKeyringPassINI(path, section, key string) (string, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", false
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("打开隔离钥匙串配置文件 %s 失败: %w", path, err)
 	}
 	defer f.Close()
 
@@ -863,10 +911,13 @@ func parseKeyringPassINI(path, section, key string) (string, bool) {
 		valBuilder.WriteString(strings.TrimSpace(trimmed[idx+1:]))
 		capturing = true
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		return "", false, fmt.Errorf("读取隔离钥匙串配置文件 %s 失败: %w", path, scanErr)
+	}
 
 	val := strings.TrimSpace(valBuilder.String())
 	if val == "" {
-		return "", false
+		return "", false, nil
 	}
 	// keyrings.alt 对长值常存标准 Base64（可能带换行折行），解码后为合法 JSON 则直接还原。
 	compact := strings.Map(func(r rune) rune {
@@ -878,10 +929,10 @@ func parseKeyringPassINI(path, section, key string) (string, bool) {
 	if decoded, decErr := base64.StdEncoding.DecodeString(compact); decErr == nil {
 		decStr := strings.TrimSpace(string(decoded))
 		if strings.HasPrefix(decStr, "{") && strings.HasSuffix(decStr, "}") {
-			return decStr, true
+			return decStr, true, nil
 		}
 	}
-	return val, true
+	return val, true, nil
 }
 
 // decodeKeyringEscaped 按 keyrings.alt.escape 规则将任意 _XX（不区分大小写十六进制编码，如 _2D/-、_5F/_）还原为原字符。
@@ -921,10 +972,15 @@ func resolveV1MasterKey(srcDir, explicitKey string) (string, error) {
 		return clean, nil
 	}
 	keyPath := filepath.Join(srcDir, "vault", "master.key")
-	if b, err := os.ReadFile(keyPath); err == nil {
-		if clean := strings.TrimSpace(string(b)); clean != "" {
-			return clean, nil
+	b, err := os.ReadFile(keyPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
 		}
+		return "", fmt.Errorf("读取一代保险箱主密钥文件 %s 失败: %w", keyPath, err)
+	}
+	if clean := strings.TrimSpace(string(b)); clean != "" {
+		return clean, nil
 	}
 	return "", nil
 }

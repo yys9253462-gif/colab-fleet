@@ -5460,9 +5460,21 @@ export interface components {
             path: string;
             /**
              * Format: int64
-             * @description 条目数量
+             * @description 已跳过的非 UTF-8 异常编码文件名数量
+             */
+            skipped_invalid?: number;
+            /**
+             * Format: int64
+             * @description 本次返回的条目数量
              */
             total: number;
+            /**
+             * Format: int64
+             * @description 目录内有效条目总数（截断前总数）
+             */
+            total_entries?: number;
+            /** @description 目录条目数超过单次浏览上限时是否已截断 */
+            truncated?: boolean;
         };
         RemoteFileMkdirInput: {
             /** @description 目录相对路径 */
@@ -10005,11 +10017,14 @@ export interface operations {
         parameters: {
             query?: {
                 ticket?: string;
+                mode?: "live" | "simulation";
+                last_event_id?: string;
                 replay?: number;
                 once?: boolean;
             };
             header?: {
                 Authorization?: string;
+                "Last-Event-ID"?: string;
             };
             path?: never;
             cookie?: never;
@@ -10027,6 +10042,13 @@ export interface operations {
             };
             /** @description 会话或票据无效 */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description 实时事件流并发连接已达上限 */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

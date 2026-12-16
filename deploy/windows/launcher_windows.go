@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -26,6 +27,7 @@ const (
 	missingWPFExitCode        = 41
 	nativeExitCode            = 42
 	desktopUpdatingLockMarker = "updating-0000-0000-0000-000000000000"
+	runtimeStaleGrace         = 10 * time.Second
 )
 
 func showDialog(message string, flags uint32) (int32, error) {
@@ -61,6 +63,18 @@ func Run(args []string, graphical bool) error {
 	return err
 }
 
+// resolveLocalAppDataDir 与 cmd/colab-nexus 的 os.UserCacheDir() 保持同一读取口径：
+// 优先读取非空环境变量 LOCALAPPDATA，缺失时回退至系统已知目录 FOLDERID_LocalAppData。
+func resolveLocalAppDataDir() (string, error) {
+	if raw := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); raw != "" {
+		if abs, err := filepath.Abs(raw); err == nil {
+			return abs, nil
+		}
+		return raw, nil
+	}
+	return windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+}
+
 // resolveDesktopDataDir 定位原生桌面实例使用的数据目录（与 runDesktop 保持一致）。
 func resolveDesktopDataDir(localAppData string) string {
 	if custom := strings.TrimSpace(os.Getenv("COLAB_NEXUS_DATA_DIR")); custom != "" {
@@ -69,7 +83,86 @@ func resolveDesktopDataDir(localAppData string) string {
 		}
 		return custom
 	}
-	return filepath.Join(localAppData, "ColabNexus", "data")
+	dataDir := filepath.Join(localAppData, "ColabNexus", "data")
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		return abs
+	}
+	return dataDir
+}
+
+func isRuntimeTempDirName(name string) bool {
+	return strings.HasPrefix(name, "ColabNexus-WSL2-") || strings.HasPrefix(name, "ColabNexus-Desktop-")
+}
+
+// cleanupStaleRuntimeDirs 在启动时清理先前强杀或断电遗留的非活跃临时脚本目录，同时避让正在运行的并发实例。
+func cleanupStaleRuntimeDirs(runtimeBase string) {
+	entries, err := os.ReadDir(runtimeBase)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isRuntimeTempDirName(name) || !entry.IsDir() {
+			continue
+		}
+		full := filepath.Join(runtimeBase, name)
+		info, err := os.Lstat(full)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		lockPath := filepath.Join(full, "runtime.lock")
+		lockFile, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
+		if err == nil {
+			lockErr := windows.LockFileEx(
+				windows.Handle(lockFile.Fd()),
+				windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+				0, 1, 0, new(windows.Overlapped),
+			)
+			if lockErr != nil {
+				_ = lockFile.Close()
+				continue
+			}
+			_ = windows.UnlockFileEx(windows.Handle(lockFile.Fd()), 0, 1, 0, new(windows.Overlapped))
+			_ = lockFile.Close()
+			_ = os.RemoveAll(full)
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) && now.Sub(info.ModTime()) >= runtimeStaleGrace {
+			_ = os.RemoveAll(full)
+		}
+	}
+}
+
+func prepareRuntimeDir(local, prefix string) (string, func(), error) {
+	runtimeBase := filepath.Join(local, "ColabNexus", "runtime")
+	if err := os.MkdirAll(runtimeBase, 0700); err != nil {
+		return "", nil, fmt.Errorf("创建运行时临时根目录失败：%w", err)
+	}
+	cleanupStaleRuntimeDirs(runtimeBase)
+	dir, err := os.MkdirTemp(runtimeBase, prefix)
+	if err != nil {
+		return "", nil, fmt.Errorf("创建安装临时目录失败：%w", err)
+	}
+	lockFile, err := os.OpenFile(filepath.Join(dir, "runtime.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("创建运行时临时锁文件失败：%w", err)
+	}
+	if err := windows.LockFileEx(
+		windows.Handle(lockFile.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, new(windows.Overlapped),
+	); err != nil {
+		_ = lockFile.Close()
+		_ = os.RemoveAll(dir)
+		return "", nil, fmt.Errorf("锁定运行时临时目录失败：%w", err)
+	}
+	cleanup := func() {
+		_ = lockFile.Close()
+		_ = os.RemoveAll(dir)
+	}
+	return dir, cleanup, nil
 }
 
 // isDesktopUpdating 只读无创检测指定数据目录是否正在被更新助手持锁替换可执行文件。
@@ -117,7 +210,7 @@ func lockDesktopWSL2(dir string) (*os.File, error) {
 }
 
 func runDesktopWSL2(checkOnly, graphical bool) error {
-	local, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+	local, err := resolveLocalAppDataDir()
 	if err != nil {
 		return fmt.Errorf("获取当前 Windows 用户目录失败：%w", err)
 	}
@@ -138,11 +231,11 @@ func runDesktopWSL2(checkOnly, graphical bool) error {
 		}
 		defer lock.Close()
 	}
-	dir, err := os.MkdirTemp(local, "ColabNexus-WSL2-")
+	dir, cleanupDir, err := prepareRuntimeDir(local, "ColabNexus-WSL2-")
 	if err != nil {
-		return fmt.Errorf("创建安装临时目录失败：%w", err)
+		return err
 	}
-	defer os.RemoveAll(dir)
+	defer cleanupDir()
 	cmd, err := desktopWSL2Process(dir, checkOnly, graphical)
 	if err != nil {
 		return err
@@ -241,15 +334,15 @@ func showNativePanel(ctx context.Context, url, dataDir string, noBrowser bool) e
 	if err != nil || port == 0 || url != prefix+strconv.FormatUint(port, 10)+"/" {
 		return errors.New("原生面板地址无效")
 	}
-	local, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+	local, err := resolveLocalAppDataDir()
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp(local, "ColabNexus-Desktop-")
+	dir, cleanupDir, err := prepareRuntimeDir(local, "ColabNexus-Desktop-")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer cleanupDir()
 	cmd, err := desktopWSL2Process(dir, false, true)
 	if err != nil {
 		return err

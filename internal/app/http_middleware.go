@@ -186,9 +186,31 @@ func extractClientSource(r *http.Request, settings core.Settings) string {
 			return peer
 		}
 	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		if norm, ok := parseForwardedIP(xri); ok && !settings.IsTrustedProxyAddr(norm) {
-			return norm
+	if lines := r.Header.Values("X-Real-IP"); len(lines) > 0 {
+		raw := strings.Join(lines, ",")
+		parts := strings.Split(raw, ",")
+		hasNonEmpty := false
+		for _, p := range parts {
+			if strings.TrimSpace(p) != "" {
+				hasNonEmpty = true
+				break
+			}
+		}
+		if hasNonEmpty {
+			for i := len(parts) - 1; i >= 0; i-- {
+				if strings.TrimSpace(parts[i]) == "" {
+					continue
+				}
+				norm, ok := parseForwardedIP(parts[i])
+				if !ok {
+					return peer
+				}
+				if settings.IsTrustedProxyAddr(norm) {
+					continue
+				}
+				return norm
+			}
+			return peer
 		}
 	}
 	return peer

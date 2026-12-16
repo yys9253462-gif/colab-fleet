@@ -52,7 +52,7 @@ func TestAPIAllocationDoesNotGuessA100VRAM(t *testing.T) {
 }
 
 func TestCLIAllocationDoesNotGuessA100VRAM(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateCLITempDir(t)
 	if err := os.WriteFile(filepath.Join(dir, "fixture-sessions"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}

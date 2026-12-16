@@ -22,7 +22,7 @@ import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerAccountPicker from "./RacerAccountPicker.vue";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
-import { balanceLabel, canRaceNormally, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
+import { balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
 import { GPU_TIERS, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration, racerProgress, recordRacerProgress } from "./taskStatus";
@@ -104,6 +104,73 @@ const modeLinks = [
 const currentModeLink = computed(() => modeLinks[zeroCUMode.value ? 2 : singleMode.value ? 1 : 0].to);
 const suppressSeedLogs = ref(false);
 const terminalClearToken = ref(0);
+// 记录清空终端时刻及各事件来源已见最大序号，确保断档补拉时过滤旧日志同时保留清屏后的新事件。
+const clearedSeqBySource = new Map<string, number>();
+const terminalClearedAt = ref(0);
+const clearedMaxSeenTimeMs = ref(0);
+const seenStreamWatermarks = new Map<string, { seq: number; timeMs: number }>();
+
+function noteStreamWatermark(entry: Partial<RacerLogEntry>): void {
+  const source = entry.event_source || "";
+  const seq = typeof entry.seq === "number" && Number.isSafeInteger(entry.seq) && entry.seq > 0 ? entry.seq : 0;
+  const ts = Date.parse(entry.last_timestamp || entry.timestamp || "");
+  const timeMs = Number.isFinite(ts) ? ts : 0;
+  if (!seq && !timeMs) return;
+  const prev = seenStreamWatermarks.get(source);
+  seenStreamWatermarks.set(source, {
+    seq: Math.max(prev?.seq ?? 0, seq),
+    timeMs: Math.max(prev?.timeMs ?? 0, timeMs)
+  });
+}
+
+function resetTerminalClearState(): void {
+  suppressSeedLogs.value = false;
+  clearedSeqBySource.clear();
+  terminalClearedAt.value = 0;
+  clearedMaxSeenTimeMs.value = 0;
+}
+
+function snapshotTerminalClearBoundary(): void {
+  clearedSeqBySource.clear();
+  let maxTime = 0;
+  const absorb = (entry: Partial<RacerLogEntry>) => {
+    const source = entry.event_source || "";
+    if (typeof entry.seq === "number" && Number.isSafeInteger(entry.seq) && entry.seq > 0) {
+      clearedSeqBySource.set(source, Math.max(clearedSeqBySource.get(source) ?? 0, entry.seq));
+    }
+    const ts = Date.parse(entry.last_timestamp || entry.timestamp || "");
+    if (Number.isFinite(ts) && ts > maxTime) maxTime = ts;
+  };
+  for (const [source, mark] of seenStreamWatermarks.entries()) {
+    if (mark.seq > 0) clearedSeqBySource.set(source, Math.max(clearedSeqBySource.get(source) ?? 0, mark.seq));
+    if (mark.timeMs > maxTime) maxTime = mark.timeMs;
+  }
+  for (const task of tasks.value) {
+    for (const entry of task.logs ?? []) absorb(entry);
+  }
+  for (const entry of taskLogsQuery.data.value?.logs ?? []) absorb(entry);
+  for (const entry of recoveredLogs.value) absorb(entry);
+  clearedMaxSeenTimeMs.value = maxTime;
+  terminalClearedAt.value = Date.now();
+}
+
+function isAfterTerminalClear(entry: RacerLogEntry): boolean {
+  if (!suppressSeedLogs.value) return true;
+  const source = entry.event_source || "";
+  const clearedSeq = clearedSeqBySource.get(source);
+  if (clearedSeq !== undefined && typeof entry.seq === "number" && entry.seq > 0) {
+    return entry.seq > clearedSeq;
+  }
+  const ts = Date.parse(entry.last_timestamp || entry.timestamp || "");
+  if (Number.isFinite(ts)) {
+    const cutoff = clearedMaxSeenTimeMs.value > 0
+      ? Math.min(terminalClearedAt.value || Infinity, clearedMaxSeenTimeMs.value + 1)
+      : terminalClearedAt.value;
+    if (cutoff > 0) return ts >= cutoff;
+  }
+  return clearedSeq === undefined;
+}
+
 const retryingTaskIds = ref(new Set<string>());
 const deletingTaskId = ref<string | null>(null);
 
@@ -195,7 +262,7 @@ const startMutation = useMutation({
   mutationFn: (body: StartRacerRequest) => apiFetch<RacerTaskOut>("/api/racer/start", { method: "POST", body }),
   onSuccess: (task, request) => {
     recordTask(task);
-    suppressSeedLogs.value = false;
+    resetTerminalClearState();
     selectedTaskId.value = task.id;
     ui.notify("success", request.zero_cu_t4 ? "已提交零余额 T4 申请" : "抢卡任务已启动", `任务号 ${task.id}`);
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
@@ -278,6 +345,7 @@ const clearHistoryMutation = useMutation({
   mutationFn: (payload: ClearRacerHistoryRequest) =>
     apiFetch<ClearRacerHistoryResult>("/api/racer/history/clear", { method: "POST", body: payload }),
   onSuccess: (res, vars) => {
+    snapshotTerminalClearBoundary();
     suppressSeedLogs.value = true;
     terminalClearToken.value += 1;
     if (vars.clear_finished_tasks) {
@@ -299,7 +367,7 @@ const retryTaskMutation = useMutation({
   },
   onSuccess: (newTask) => {
     recordTask(newTask);
-    suppressSeedLogs.value = false;
+    resetTerminalClearState();
     selectedTaskId.value = newTask.id;
     ui.notify("success", "已按原策略重新派发抢卡", `新任务号 ${newTask.id}`);
     void queryClient.invalidateQueries({ queryKey: ["racer-tasks"] });
@@ -336,7 +404,7 @@ const deleteTaskMutation = useMutation({
 });
 
 function selectTaskForReplay(taskId: string): void {
-  suppressSeedLogs.value = false;
+  resetTerminalClearState();
   selectedTaskId.value = taskId;
   terminalSection.value?.scrollIntoView({ block: "start" });
 }
@@ -356,10 +424,9 @@ const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gp
 const healthyAccounts = computed(() => freeAccounts.value.filter(canRaceNormally));
 // 仅显式选择时允许用官方 CLI 核实旧占用记录，单轮和零余额申请保持原限制。
 const recheckIds = computed(() => new Set(
-  requestMode.value === "live" && form.maxAttempts === 0
-    ? accounts.value.filter((acc) => acc.cli_managed && !acc.cli_web_oauth && acc.active_gpu_count > 0 &&
-        acc.status === "active" && !(acc.cu_balance_reported && acc.cu_balance <= 0)).map((acc) => acc.id)
-    : []
+  accounts.value
+    .filter((acc) => canRecheckOccupiedCLI(acc, requestMode.value, form.maxAttempts, false))
+    .map((acc) => acc.id)
 ));
 // 与后端 persistence.go 单选限制保持同源：公开网页授权账号不可参与默认全池，仅支持显式单选直连。
 const poolEligibleAccounts = computed(() => healthyAccounts.value.filter((acc) => !isPublicGrantAccount(acc)));
@@ -380,10 +447,9 @@ watch(
 const zeroCUAccounts = computed(() => {
   const mode = requestMode.value;
   if (!mode) return [];
-  const checkedAt = accountsQuery.dataUpdatedAt.value;
+  const checkedAt = accountsQuery.dataUpdatedAt.value || Date.now();
   return freeAccounts.value.filter((acc) =>
-    acc.status === "active" && acc.cu_balance_reported && acc.cu_balance === 0 &&
-    (!acc.cooldown_until || Date.parse(acc.cooldown_until) <= checkedAt) &&
+    acc.status === "active" && !isAccountCooling(acc, checkedAt) && acc.cu_balance_reported && acc.cu_balance === 0 &&
     (mode === "simulation" || (acc.cli_managed && !acc.cli_web_oauth))
   );
 });
@@ -402,20 +468,23 @@ const selectedAccountIds = computed(() =>
 const skippedAccountCount = computed(() =>
   form.accountIds === null ? 0 : form.accountIds.length - participating.value.length
 );
-const participatingHealthy = computed(() => participating.value.filter((acc) => acc.status === "active"));
+const participatingHealthy = computed(() =>
+  participating.value.filter((acc) => acc.status === "active" && !isAccountCooling(acc))
+);
 
 const totalComputeCu = computed(() => participatingHealthy.value.reduce(
   (sum, acc) => sum + (acc.cu_balance_reported === false ? 0 : acc.cu_balance),
   0
 ));
 const regions = computed(() => proxiesQuery.data.value?.regions ?? []);
+const proxiesReady = computed(() => Boolean(proxiesQuery.data.value) && !proxiesQuery.isError.value);
 const enabledRegionCodes = computed(() =>
   regions.value.filter((r) => r.enabled_nodes > 0).map((r) => r.region_code)
 );
 const validRegionCodes = computed(() =>
-  proxiesQuery.data.value
+  proxiesReady.value
     ? pruneUnavailableRegions(form.regionCodes, enabledRegionCodes.value)
-    : [...form.regionCodes]
+    : []
 );
 const healthyRegionsCount = computed(() => regions.value.filter((r) => r.healthy_nodes > 0).length);
 
@@ -424,9 +493,15 @@ const directOnly = computed(() => selectedPublicAccount.value);
 const mixedPublicAccounts = computed(() => selectedPublicAccount.value && participating.value.length > 1);
 const regionInputError = computed(() => {
   if (directOnly.value || !form.multiRegionEnabled) return "";
+  if (proxiesQuery.isError.value) {
+    return "代理池地区列表加载失败，暂无法校验已选代理地区，请重试加载或先关闭多国家区域并发。";
+  }
+  if (!proxiesQuery.data.value) {
+    return "正在加载代理池地区列表，请等待校验完成后再启动。";
+  }
   if (validRegionCodes.value.length > 20) return "最多选择 20 个地区，请减少勾选。";
   if (form.includeDirectRegion) return "";
-  if (proxiesQuery.data.value && enabledRegionCodes.value.length === 0) {
+  if (enabledRegionCodes.value.length === 0) {
     return "当前代理池没有已启用的可用地区，且已关闭本机直连；请先到「代理节点池」启用节点或允许本机直连。";
   }
   if (!validRegionCodes.value.length) {
@@ -463,16 +538,37 @@ watch(currentTasks, rows => {
 const tasks = computed(() => currentTasks.value.map(task => ({
   ...task, progress: racerProgress(task, liveProgress.get(task.id))
 })));
+const modeSwitchStale = ref(false);
 watch(streamMode, (next, old) => {
   if (!old || old === next) return;
   selectedTaskId.value = null;
-  suppressSeedLogs.value = false;
-  void tasksQuery.refetch();
+  resetTerminalClearState();
+  seenStreamWatermarks.clear();
+  modeSwitchStale.value = true;
+  void tasksQuery.refetch().then((res) => {
+    if (!res?.isError && streamMode.value === next) {
+      modeSwitchStale.value = false;
+    }
+  });
+});
+watch(() => tasksQuery.dataUpdatedAt?.value, () => {
+  if (!tasksQuery.isError.value && !tasksQuery.isFetching.value) {
+    modeSwitchStale.value = false;
+  }
+});
+const taskListModeMismatch = computed(() => {
+  const data = tasksQuery.data.value as (ListTasksOutputBody & { mode?: string }) | undefined;
+  if (!data || !streamMode.value) return false;
+  if (data.mode && data.mode !== streamMode.value) return true;
+  if (modeSwitchStale.value) return true;
+  return (data.items ?? []).some((task) => Boolean(task.mode && task.mode !== streamMode.value));
 });
 const { counts, recordLog, recordTask } = useRacerConcurrency(tasks);
 const runningTasks = computed(() => tasks.value.filter(isActiveRacerTask));
-const runningTasksCount = computed(
-  () => tasksQuery.data.value?.running_count ?? runningTasks.value.length
+const runningTasksCount = computed(() =>
+  taskListModeMismatch.value
+    ? runningTasks.value.length
+    : (tasksQuery.data.value?.running_count ?? runningTasks.value.length)
 );
 const selectedTask = computed(() => tasks.value.find(task => task.id === selectedTaskId.value));
 const activeRunningTask = computed(() =>
@@ -489,7 +585,12 @@ const stopAllDescription = computed(() => {
 });
 
 const draining = computed(() => isDrainingRacerTask(activeRunningTask.value));
+const pendingWinnerDraining = computed(() => draining.value && Boolean(activeRunningTask.value?.pending_winner));
 const drainingCount = computed(() => runningTasks.value.filter(isDrainingRacerTask).length);
+const pendingWinnerDrainingCount = computed(() =>
+  runningTasks.value.filter((task) => isDrainingRacerTask(task) && Boolean(task.pending_winner)).length
+);
+const normalDrainingCount = computed(() => Math.max(0, drainingCount.value - pendingWinnerDrainingCount.value));
 
 const stoppableCount = computed(() => Math.max(0, runningTasksCount.value - drainingCount.value));
 const raceStatusLabel = computed(() => {
@@ -500,13 +601,18 @@ const raceStatusLabel = computed(() => {
   return [
     racing ? `${racing} 任务竞速中` : "",
     waiting.length === 1 ? waiting[0].progress.label : waiting.length ? `${waiting.length} 等待中` : "",
-    drainingCount.value ? `${drainingCount.value} 收尾中` : ""
+    pendingWinnerDrainingCount.value ? `${pendingWinnerDrainingCount.value} 胜卡待登记` : "",
+    normalDrainingCount.value ? `${normalDrainingCount.value} 收尾中` : ""
   ].filter(Boolean).join(" · ");
 });
 
 const wonTasks = computed(() => tasks.value.filter(isWonTask));
 const winDurations = computed(() => new Map(wonTasks.value.map(task => [task.id, racerWinDuration(task)])));
-const totalWonCount = computed(() => tasksQuery.data.value?.won_count ?? wonTasks.value.length);
+const totalWonCount = computed(() =>
+  taskListModeMismatch.value
+    ? wonTasks.value.length
+    : (tasksQuery.data.value?.won_count ?? wonTasks.value.length)
+);
 const latestWonTask = computed(() => wonTasks.value[0] ?? null);
 
 function describeTask(t?: RacerTaskOut): string {
@@ -524,7 +630,7 @@ const overviewSummary = computed(() => {
   const meter = activeCounts.value;
   if (!meter) return selectedTask.value ? `回看 · ${selectedTask.value.name}` : "";
   return [
-    draining.value ? "核对在途申请与退卡回执" : meter.current == null ? "当前并发待更新" : `当前并发 ${meter.current} 路`,
+    pendingWinnerDraining.value ? "正在核对胜卡补登记" : draining.value ? "核对在途申请与退卡回执" : meter.current == null ? "当前并发待更新" : `当前并发 ${meter.current} 路`,
     meter.peak == null ? "" : `峰值 ${meter.peak} 路`,
     activePhase.value?.reason ? maskRacerText(activePhase.value.reason) : activeSummary.value,
     activePhase.value?.isolated.length ? `${activePhase.value.isolated.length} 个账号等待核对` : ""
@@ -561,8 +667,14 @@ async function recoverStreamGap(): Promise<void> {
     staleTime: 0
   })));
   if (generation !== gapGeneration || streamMode.value !== mode || selected !== selectedTaskId.value) return;
-  recoveredLogs.value = results.flatMap((result, index) => result.status === "fulfilled"
+  const recovered = results.flatMap((result, index) => result.status === "fulfilled"
     ? (result.value.logs ?? []).filter(log => log.task_id === targets[index].id && (!log.mode || log.mode === mode)) : []);
+  recoveredLogs.value = recovered;
+  for (const log of recovered) {
+    recordLog(log);
+    const state = log.task_id && liveProgress.get(log.task_id);
+    if (state) recordRacerProgress(state, log);
+  }
   if (fresh.isError || results.some(result => result.status === "rejected")) {
     ui.notify("error", "抢卡日志补拉未完成", "请重新打开对应任务查看保留的日志。");
   }
@@ -585,12 +697,15 @@ watch(() => taskLogsQuery.data.value, data => {
 const taskListWithHistory = computed(() => {
   const full = taskLogsQuery.data.value?.logs;
   if (!full || !historyKey.value) return tasks.value;
-  return tasks.value.map(task => task.id === historyKey.value
-    ? {
-        ...task,
-        truncated: taskLogsQuery.data.value?.truncated ?? full.length >= 500,
-        logs: [...full.filter(entry => entry.task_id === task.id), ...(task.logs ?? [])]
-      } : task);
+  return tasks.value.map(task => {
+    if (task.id !== historyKey.value) return task;
+    const merged = {
+      ...task,
+      truncated: taskLogsQuery.data.value?.truncated ?? full.length >= 500,
+      logs: [...full.filter(entry => entry.task_id === task.id), ...(task.logs ?? [])]
+    };
+    return { ...merged, progress: racerProgress(merged, liveProgress.get(task.id)) };
+  });
 });
 // 高频计数更新不重建历史日志，避免终端每次都排序、去重和滚动。
 const taskRows = computed(() => taskListWithHistory.value.map(task => {
@@ -619,10 +734,10 @@ const retryBlockReasons = computed(() => {
           }
         }
         const occupiedAliases = matched
-          .filter((acc) => acc.active_gpu_count > 0)
+          .filter((acc) => acc.active_gpu_count > 0 && !canRecheckOccupiedCLI(acc, requestMode.value, task.max_attempts, task.zero_cu_t4))
           .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
         const inactiveAliases = matched
-          .filter((acc) => acc.status !== "active")
+          .filter((acc) => acc.status !== "active" || isAccountCooling(acc))
           .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
         const zeroBalanceAliases = matched
           .filter((acc) => acc.cu_balance_reported && acc.cu_balance <= 0)
@@ -655,7 +770,7 @@ const retryBlockReasons = computed(() => {
 });
 
 const activeSeedLogs = computed<RacerLogEntry[]>(() => {
-  if (suppressSeedLogs.value) return [];
+  if (suppressSeedLogs.value) return recoveredLogs.value.filter(isAfterTerminalClear);
   const picked = selectedTaskId.value
     ? taskListWithHistory.value.find(task => task.id === selectedTaskId.value) : tasks.value[0];
   return [...recoveredLogs.value, ...(picked?.logs ?? [])];
@@ -759,6 +874,8 @@ function applyPreset(preset: PresetOut): void {
 const TERMINAL_RACE_EVENTS = new Set([
   "won",
   "winner_locked",
+  "winner_pending",
+  "review_alert",
   "failed",
   "task_failed",
   "stopped",
@@ -769,6 +886,7 @@ const TERMINAL_RACE_EVENTS = new Set([
 ]);
 
 function handleStreamEvent(ev: Partial<RacerLogEntry>): void {
+  noteStreamWatermark(ev);
   recordLog(ev);
   const state = ev.task_id && liveProgress.get(ev.task_id);
   if (state) recordRacerProgress(state, ev);
@@ -807,6 +925,13 @@ function deployWonTask(task: RacerTaskOut): void {
       :message="tasksQuery.error.value instanceof Error ? tasksQuery.error.value.message : undefined"
       :retrying="tasksQuery.isFetching.value"
       @retry="tasksQuery.refetch()"
+    />
+    <QueryErrorBanner
+      v-if="fullMode && proxiesQuery.isError.value"
+      title="代理池地区列表加载失败"
+      :message="proxiesQuery.error.value instanceof Error ? proxiesQuery.error.value.message : undefined"
+      :retrying="proxiesQuery.isFetching.value"
+      @retry="proxiesQuery.refetch()"
     />
     <header class="race-header">
       <nav aria-label="申请方式" class="race-modes">
@@ -911,7 +1036,7 @@ function deployWonTask(task: RacerTaskOut): void {
               <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-select min-h-11">
                 <option value="" disabled>选择用于本次申请的账号</option>
                 <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc)">
-                  {{ maskAccountAlias(acc.alias, ui.privacyMask) }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : balanceLabel(acc, true) }}
+                  {{ maskAccountAlias(acc.alias, ui.privacyMask) }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : isAccountCooling(acc) ? "限流冷却中" : balanceLabel(acc, true) }}
                 </option>
               </select>
             </label>
@@ -1014,6 +1139,8 @@ function deployWonTask(task: RacerTaskOut): void {
                 v-else
                 :regions="regions"
                 :input-error="regionInputError"
+                :loading="proxiesQuery.isLoading.value"
+                :load-error="proxiesQuery.isError.value"
                 :multi-region-enabled="form.multiRegionEnabled"
                 :region-codes="validRegionCodes"
                 :include-direct-region="form.includeDirectRegion"
@@ -1026,6 +1153,7 @@ function deployWonTask(task: RacerTaskOut): void {
                 @update:region-probe-concurrency="(v) => (form.regionProbeConcurrency = v)"
                 @update:auto-keep-alive="(v) => (form.autoKeepAlive = v)"
                 @manage-proxies="router.push('/proxies')"
+                @retry-proxies="proxiesQuery.refetch()"
               />
             </div>
 
@@ -1036,7 +1164,7 @@ function deployWonTask(task: RacerTaskOut): void {
             >
               <span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
                 <span class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-500" />
-                <span class="break-words">{{ activePhase?.label || (draining ? '收尾中' : activeRunningTask.status === 'queued' ? '排队中' : '竞速中') }} · {{ overviewSummary }}</span>
+                <span class="break-words">{{ activePhase?.label || (pendingWinnerDraining ? '胜卡待登记' : draining ? '收尾中' : activeRunningTask.status === 'queued' ? '排队中' : '竞速中') }} · {{ overviewSummary }}</span>
               </span>
               <button
                 v-if="!draining"
@@ -1105,6 +1233,7 @@ function deployWonTask(task: RacerTaskOut): void {
             :peak-concurrency="activeCounts?.peak"
             :queued="activeRunningTask?.status === 'queued'"
             :draining="draining"
+            :pending-winner="pendingWinnerDraining"
             :waiting-label="activePhase?.label"
             :active-started-at="activeRunningTask?.created_at"
             :clearing="clearHistoryMutation.isPending.value"

@@ -390,6 +390,8 @@ func translateAnthropicRequest(in map[string]any, stream bool, stripToolResultIm
 		}
 	} else if tcStr, ok := tcVal.(string); ok && tcStr == "none" {
 		res.forbidAllTools = true
+	} else if disableParallel {
+		res.disableParallel = true
 	}
 
 	res.payload = out
@@ -666,6 +668,51 @@ func sanitizeAnthropicToolID(raw string, used map[string]struct{}) string {
 			return candidate
 		}
 		candidate = fmt.Sprintf("%s_%d", base, suffix)
+	}
+}
+
+// parseStrictAnthropicToolInputObject 在非流式 length 截断场景下严格校验原始参数能否解析为完整 JSON 对象，
+// 拒绝空串、null、残缺截断串与非对象类型，防止伪造空对象 {} 并误标 tool_use。
+func parseStrictAnthropicToolInputObject(raw any) (map[string]any, bool) {
+	if raw == nil {
+		return nil, false
+	}
+	switch v := raw.(type) {
+	case map[string]any:
+		if v == nil {
+			return nil, false
+		}
+		return v, true
+	case string:
+		cur := strings.TrimSpace(v)
+		if cur == "" || cur == "null" {
+			return nil, false
+		}
+		// 最多解包两层以兼容双编码 JSON 对象字符串，但要求最终必须严格解析为完整对象。
+		for range 2 {
+			var decoded any
+			if err := json.Unmarshal([]byte(cur), &decoded); err != nil {
+				return nil, false
+			}
+			switch val := decoded.(type) {
+			case map[string]any:
+				if val == nil {
+					return nil, false
+				}
+				return val, true
+			case string:
+				next := strings.TrimSpace(val)
+				if next == "" || next == cur {
+					return nil, false
+				}
+				cur = next
+			default:
+				return nil, false
+			}
+		}
+		return nil, false
+	default:
+		return nil, false
 	}
 }
 
@@ -1151,6 +1198,8 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 		thinking, _ = msg["reasoning"].(string)
 	}
 
+	isLengthTruncated := strings.EqualFold(strings.TrimSpace(rawFinishReason), "length")
+	hasTruncatedTool := false
 	usedIDs := make(map[string]struct{})
 	appendToolCall := func(rawID string, fn map[string]any) {
 		if fn == nil || meta.forbidAllTools || (meta.disableParallel && len(toolUses) > 0) {
@@ -1166,7 +1215,18 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 				return
 			}
 		}
-		inputObj := normalizeAnthropicToolInputObject(fn["arguments"])
+		var inputObj map[string]any
+		if isLengthTruncated {
+			parsed, validObj := parseStrictAnthropicToolInputObject(fn["arguments"])
+			if !validObj {
+				// length 截断下的残缺或空参数绝不伪造 {}，亦不抢占禁用并行唯一名额。
+				hasTruncatedTool = true
+				return
+			}
+			inputObj = parsed
+		} else {
+			inputObj = normalizeAnthropicToolInputObject(fn["arguments"])
+		}
 		var schema map[string]any
 		if meta.toolSchemas != nil {
 			schema = meta.toolSchemas[name]
@@ -1200,6 +1260,7 @@ func extractOpenAIAssistantPartsWithMeta(resp map[string]any, meta anthropicTran
 		appendToolCall("", legacyFn)
 	}
 
-	stopReason = mapAnthropicStopReason(rawFinishReason, len(toolUses) > 0)
+	hasExecutableToolUse := len(toolUses) > 0 && !(isLengthTruncated && hasTruncatedTool)
+	stopReason = mapAnthropicStopReason(rawFinishReason, hasExecutableToolUse)
 	return thinking, text, toolUses, stopReason
 }

@@ -95,7 +95,7 @@ const matrixRequest = computed(() => {
     context_length: Math.max(1024, Math.round(Number(form.context_length) || 8192)),
     batch_size: form.batch_size,
     extra_overhead_gb: form.extra_overhead_gb,
-    estimated_disk_gb: Math.max(1, Number(form.estimated_disk_gb) || 10)
+    estimated_disk_gb: Math.min(2000, Math.max(1, Number(form.estimated_disk_gb) || 10))
   };
 });
 const { result, loading, error: errorText, retry } = useVramMatrix(matrixRequest);
@@ -228,7 +228,7 @@ function formatTierShortTitle(tier: GPUTierEvaluation): string {
             :disabled="Boolean(recipe)"
             type="number"
             min="1"
-            max="4096"
+            max="2000"
             class="nexus-input bg-nexus-surface py-1.5 font-mono tabular-nums"
           />
         </label>

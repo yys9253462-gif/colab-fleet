@@ -5,14 +5,21 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/proxycore"
+)
+
+const (
+	// probeSaveBatchSize 为测活结果分批落库的单事务最大更新条数，避免大池单事务长锁或超时回滚。
+	probeSaveBatchSize = 100
 )
 
 // ListNodes 按条件筛选查询全量脱敏代理节点列表。
@@ -198,6 +205,34 @@ func boolToInt(value bool) int {
 	return 0
 }
 
+func cancelledProbeOutcome(target probeTarget) singleProbeOutcome {
+	msg := "测活任务已取消"
+	return singleProbeOutcome{
+		item: NodeProbeItem{
+			NodeID:     target.id,
+			NodeName:   target.name,
+			RegionCode: target.regionCode,
+			OK:         false,
+			Error:      &msg,
+		},
+		cancelled:       true,
+		sanitizedErrMsg: msg,
+	}
+}
+
+// calcProbeSaveTimeout 按待写回节点规模动态计算写回超时预算，防止大池批量测活被硬编码 5 秒预算整批回滚。
+func calcProbeSaveTimeout(total int) time.Duration {
+	if total <= 0 {
+		return 5 * time.Second
+	}
+	batches := (total + probeSaveBatchSize - 1) / probeSaveBatchSize
+	budget := 5*time.Second + time.Duration(batches)*2*time.Second
+	if budget > 60*time.Second {
+		return 60 * time.Second
+	}
+	return budget
+}
+
 // TestNodes 并发受控批量测活已启用代理节点，落库延迟与脱敏诊断并返回汇总结果。
 func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor string) (*TestNodesResult, error) {
 	timeout := DefaultTestTimeout
@@ -220,138 +255,168 @@ func (s *Service) TestNodes(ctx context.Context, input TestNodesInput, actor str
 	}
 
 	outcomes := make([]singleProbeOutcome, len(candidates))
-	sem := make(chan struct{}, maxPositive(s.cfg.concurrency, DefaultTestConcurrency))
+	singleLimit := maxPositive(s.cfg.concurrency, DefaultTestConcurrency)
+	workerCount := singleLimit
+	if len(candidates) < workerCount {
+		workerCount = len(candidates)
+	}
+	serviceSem := s.serviceProbeSem()
+	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 
-	for idx, cand := range candidates {
-		// 在并发探测启动前即分配单调代际与起测时间戳，防止慢测活晚于后续快测活返回时乱序覆盖新健康态。
-		probeEpoch := s.probeSeq.Add(1)
-		startedAt := core.UTCNowISO()
+	// 采用固定数量工作协程池并叠加服务级并发上限，避免大池瞬时拉起海量协程。
+	for w := 0; w < workerCount; w++ {
 		wg.Add(1)
-		go func(i int, target probeTarget, epoch uint64, startISO string) {
+		go func() {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				msg := "测活任务已取消"
-				outcomes[i] = singleProbeOutcome{
-					item:            NodeProbeItem{NodeID: target.id, NodeName: target.name, RegionCode: target.regionCode, OK: false, Error: &msg},
-					cancelled:       true,
-					sanitizedErrMsg: msg,
-					startedAt:       startISO,
-					probeEpoch:      epoch,
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(candidates) {
+					return
 				}
-				return
+				target := candidates[i]
+				if ctx.Err() != nil {
+					outcomes[i] = cancelledProbeOutcome(target)
+					continue
+				}
+				select {
+				case serviceSem <- struct{}{}:
+				case <-ctx.Done():
+					outcomes[i] = cancelledProbeOutcome(target)
+					continue
+				}
+				// 仅在真正取得执行槽位、即将开测前按节点分配真实单调代际与起测时间戳，
+				// 既防止先起后回的慢测活反杀新结果，也防止排队期间被定向测活插队后新鲜实测被误判为旧结果丢弃。
+				func() {
+					defer func() { <-serviceSem }()
+					probeEpoch := s.probeSeq.Add(1)
+					startedAt := core.UTCNowISO()
+					oc := s.probeSingleNode(ctx, target, timeout)
+					oc.cfgEnc = target.cfgEnc
+					oc.startedAt = startedAt
+					oc.probeEpoch = probeEpoch
+					outcomes[i] = oc
+				}()
 			}
-			outcomes[i] = s.probeSingleNode(ctx, target, timeout)
-			// 记录测活所用配置快照、起测时间与单调代际：回写时仅当未被更新且无更晚测活已提交时才落库。
-			outcomes[i].cfgEnc = target.cfgEnc
-			outcomes[i].startedAt = startISO
-			outcomes[i].probeEpoch = epoch
-		}(idx, cand, probeEpoch, startedAt)
+		}()
 	}
 	wg.Wait()
 
 	healthy, failed, cancelledCount := 0, 0, 0
 	items := make([]NodeProbeItem, 0, len(outcomes))
+	writeTargets := make([]singleProbeOutcome, 0, len(outcomes))
+	for _, oc := range outcomes {
+		items = append(items, oc.item)
+		if oc.item.OK {
+			healthy++
+		} else {
+			failed++
+		}
+		if oc.cancelled {
+			cancelledCount++
+			// 尚未开跑就被取消的节点不覆盖数据库中原有测活记录。
+			continue
+		}
+		writeTargets = append(writeTargets, oc)
+	}
 
-	// 即使外层请求提前取消，仍通过独立短超时上下文把已测完节点的结果安全落库，避免丢失已完成测活成果。
-	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	// 写回前统一按节点编号升序排列，与批量治理等写事务保持一致锁序，降低数据库死锁概率。
+	sort.Slice(writeTargets, func(i, j int) bool {
+		if writeTargets[i].item.NodeID != writeTargets[j].item.NodeID {
+			return writeTargets[i].item.NodeID < writeTargets[j].item.NodeID
+		}
+		return writeTargets[i].probeEpoch < writeTargets[j].probeEpoch
+	})
+
+	// 即使外层请求提前取消，仍通过独立动态预算上下文把已测完节点分批安全落库，避免丢失已完成测活成果。
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), calcProbeSaveTimeout(len(writeTargets)))
 	defer cancelSave()
 
 	var disabledIDs []string
-	// 串行化本进程内测活结果回写决策，确保同秒并发测活严格按起测代际防乱序覆写。
-	s.probeCommitMu.Lock()
-	if s.probeCommitted == nil {
-		s.probeCommitted = make(map[string]uint64)
-	}
-	err = db.RunWithRetry(saveCtx, 5, func() error {
-		// 每次 SQLite 锁冲突重试前必须重置累计计数与结果切片，彻底根治重试翻倍统计（BUG-V2-13）。
-		healthy, failed, cancelledCount = 0, 0, 0
-		items = items[:0]
-		disabledIDs = disabledIDs[:0]
-		committedNow := make(map[string]uint64, len(outcomes))
+	for batch := range slices.Chunk(writeTargets, probeSaveBatchSize) {
+		var batchDisabled []string
+		// 按批次串行化本进程内测活结果回写决策，兼顾防乱序覆写与短事务快速释锁。
+		s.probeCommitMu.Lock()
+		if s.probeCommitted == nil {
+			s.probeCommitted = make(map[string]uint64)
+		}
+		batchErr := db.RunWithRetry(saveCtx, 5, func() error {
+			batchDisabled = batchDisabled[:0]
+			committedNow := make(map[string]uint64, len(batch))
 
-		tx, err := s.store.SQL.BeginTx(saveCtx, nil)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback() }()
-		for _, oc := range outcomes {
-			items = append(items, oc.item)
-			if oc.item.OK {
-				healthy++
-			} else {
-				failed++
+			tx, err := s.store.SQL.BeginTx(saveCtx, nil)
+			if err != nil {
+				return err
 			}
-			if oc.cancelled {
-				cancelledCount++
-				// 尚未开跑就被取消的节点不覆盖数据库中原有测活记录
-				continue
-			}
-			// 若本进程内已有更晚发起的并发测活结果提交，直接跳过避免旧超时结果反杀新健康状态。
-			if prevEpoch := s.probeCommitted[oc.item.NodeID]; oc.probeEpoch > 0 && prevEpoch > oc.probeEpoch {
-				continue
-			}
-			okInt := 0
-			if oc.item.OK {
-				okInt = 1
-			}
-			var latVal any
-			if oc.item.LatencyMs != nil {
-				latVal = *oc.item.LatencyMs
-			}
-			var errVal any
-			if oc.sanitizedErrMsg != "" {
-				errVal = oc.sanitizedErrMsg
-			}
-			nodeTestedAt := oc.startedAt
-			if nodeTestedAt == "" {
-				nodeTestedAt = core.UTCNowISO()
-			}
-			if oc.disableNode {
-				res, err := tx.ExecContext(saveCtx, `
-					UPDATE proxy_nodes
-					SET enabled = 0, latency_ms = ?, last_test_ok = 0, last_tested_at = ?, last_error = ?, updated_at = ?
-					WHERE id = ? AND config_encrypted = ?
-					  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?)
-				`, latVal, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt)
-				if err != nil {
-					return err
+			defer func() { _ = tx.Rollback() }()
+			for _, oc := range batch {
+				// 若本进程内已有更晚发起的并发测活结果提交，直接跳过避免旧超时结果反杀新健康状态。
+				if prevEpoch := s.probeCommitted[oc.item.NodeID]; oc.probeEpoch > 0 && prevEpoch > oc.probeEpoch {
+					continue
 				}
-				if aff, affErr := res.RowsAffected(); affErr == nil && aff > 0 {
-					disabledIDs = append(disabledIDs, oc.item.NodeID)
-					committedNow[oc.item.NodeID] = oc.probeEpoch
+				okInt := 0
+				if oc.item.OK {
+					okInt = 1
 				}
-			} else {
-				res, err := tx.ExecContext(saveCtx, `
-					UPDATE proxy_nodes
-					SET latency_ms = ?, last_test_ok = ?, last_tested_at = ?, last_error = ?, updated_at = ?
-					WHERE id = ? AND config_encrypted = ?
-					  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?)
-				`, latVal, okInt, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt)
-				if err != nil {
-					return err
+				var latVal any
+				if oc.item.LatencyMs != nil {
+					latVal = *oc.item.LatencyMs
 				}
-				if aff, affErr := res.RowsAffected(); affErr == nil && aff > 0 {
-					committedNow[oc.item.NodeID] = oc.probeEpoch
+				var errVal any
+				if oc.sanitizedErrMsg != "" {
+					errVal = oc.sanitizedErrMsg
+				}
+				nodeTestedAt := oc.startedAt
+				if nodeTestedAt == "" {
+					nodeTestedAt = core.UTCNowISO()
+				}
+				if oc.disableNode {
+					res, err := tx.ExecContext(saveCtx, `
+						UPDATE proxy_nodes
+						SET enabled = 0, latency_ms = ?, last_test_ok = 0, last_tested_at = ?, last_error = ?, updated_at = ?
+						WHERE id = ? AND config_encrypted = ?
+						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?)
+					`, latVal, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt)
+					if err != nil {
+						return err
+					}
+					if aff, affErr := res.RowsAffected(); affErr == nil && aff > 0 {
+						batchDisabled = append(batchDisabled, oc.item.NodeID)
+						committedNow[oc.item.NodeID] = oc.probeEpoch
+					}
+				} else {
+					res, err := tx.ExecContext(saveCtx, `
+						UPDATE proxy_nodes
+						SET latency_ms = ?, last_test_ok = ?, last_tested_at = ?, last_error = ?, updated_at = ?
+						WHERE id = ? AND config_encrypted = ?
+						  AND (last_tested_at IS NULL OR last_tested_at = '' OR last_tested_at <= ?)
+					`, latVal, okInt, nodeTestedAt, errVal, nodeTestedAt, oc.item.NodeID, oc.cfgEnc, nodeTestedAt)
+					if err != nil {
+						return err
+					}
+					if aff, affErr := res.RowsAffected(); affErr == nil && aff > 0 {
+						committedNow[oc.item.NodeID] = oc.probeEpoch
+					}
 				}
 			}
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		for nid, ep := range committedNow {
-			if ep > s.probeCommitted[nid] {
-				s.probeCommitted[nid] = ep
+			if err := tx.Commit(); err != nil {
+				return err
 			}
+			for nid, ep := range committedNow {
+				if ep > s.probeCommitted[nid] {
+					s.probeCommitted[nid] = ep
+				}
+			}
+			return nil
+		})
+		s.probeCommitMu.Unlock()
+		if batchErr != nil {
+			if len(disabledIDs) > 0 {
+				s.closeLiveDialers(disabledIDs...)
+			}
+			return nil, fmt.Errorf("写回代理节点测活结果失败: %w", batchErr)
 		}
-		return nil
-	})
-	s.probeCommitMu.Unlock()
-	if err != nil {
-		return nil, fmt.Errorf("写回代理节点测活结果失败: %w", err)
+		disabledIDs = append(disabledIDs, batchDisabled...)
 	}
 	if len(disabledIDs) > 0 {
 		s.closeLiveDialers(disabledIDs...)

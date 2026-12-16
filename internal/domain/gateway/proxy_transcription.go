@@ -58,6 +58,21 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		writeOpenAIError(w, http.StatusBadRequest, "待转写音频文件为空", "invalid_request_error", "empty_audio_file")
 		return
 	}
+	// 入口统一校验并归一化 response_format：拒绝重复字段及非法取值，防止诱导上游返回异构格式误熔断健康节点。
+	var normalizedFormat string
+	if fmtVals := r.MultipartForm.Value["response_format"]; len(fmtVals) > 0 {
+		if len(fmtVals) > 1 {
+			writeOpenAIError(w, http.StatusBadRequest, "语音转写请求只能提供单个 response_format 字段", "invalid_request_error", "duplicate_response_format")
+			return
+		}
+		rawFmt := fmtVals[0]
+		normalizedFormat = strings.ToLower(strings.TrimSpace(rawFmt))
+		if (rawFmt != "" && normalizedFormat == "") ||
+			(normalizedFormat != "" && !slices.Contains([]string{"json", "verbose_json", "text", "srt", "vtt"}, normalizedFormat)) {
+			writeOpenAIError(w, http.StatusUnprocessableEntity, "语音转写 response_format 仅支持 json、verbose_json、text、srt 和 vtt", "invalid_request_error", "unsupported_transcription_format")
+			return
+		}
+	}
 	if !s.enforceKeyModelAccess(w, r, key, modelName, "openai-audio-transcriptions", started) {
 		return
 	}
@@ -80,11 +95,6 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
 		target := targets[0]
-		format := r.PostFormValue("response_format")
-		if !slices.Contains([]string{"", "json", "verbose_json", "text", "srt", "vtt"}, format) {
-			writeOpenAIError(w, http.StatusUnprocessableEntity, "转写演练支持 json、verbose_json、text、srt 和 vtt", "invalid_request_error", "unsupported_transcription_format")
-			return
-		}
 		s.LogRequest(r.Context(), GatewayRequestLog{
 			Protocol: "openai-audio-transcriptions", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 			RoutingStrategy: strategy, StatusCode: http.StatusOK, Mode: string(core.ModeSimulation),
@@ -93,7 +103,7 @@ func (s *Service) handleAudioTranscriptions(w http.ResponseWriter, r *http.Reque
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Nexus-Node-Id", target.NodeID)
 		w.Header().Set("X-Nexus-Mode", string(core.ModeSimulation))
-		writeSimulatedTranscription(w, format)
+		writeSimulatedTranscription(w, normalizedFormat)
 		return
 	}
 
@@ -193,11 +203,31 @@ func (s *Service) forwardTranscriptionToTarget(
 	if bErr != nil {
 		return nil, "", nil, bErr
 	}
+	// 仅透传归一化后的单个 response_format，杜绝重复字段或大小写空白偏差导致上游返回格式与校验口径不一致。
+	normalizedFormat := ""
+	if fmtVals := formValues["response_format"]; len(fmtVals) > 0 {
+		if len(fmtVals) > 1 {
+			return nil, "", nil, &UpstreamStatusError{
+				StatusCode:        http.StatusBadRequest,
+				Message:           "语音转写请求只能提供单个 response_format 字段",
+				ErrorType:         "invalid_request_error",
+				ErrorCode:         "duplicate_response_format",
+				ShouldTripCircuit: false,
+			}
+		}
+		normalizedFormat = strings.ToLower(strings.TrimSpace(fmtVals[0]))
+	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	for k, vals := range formValues {
 		if k == "model" && strings.TrimSpace(target.ModelName) != "" {
 			vals = []string{target.ModelName}
+		}
+		if k == "response_format" {
+			if normalizedFormat == "" {
+				continue
+			}
+			vals = []string{normalizedFormat}
 		}
 		for _, v := range vals {
 			if err := mw.WriteField(k, v); err != nil {
@@ -241,11 +271,7 @@ func (s *Service) forwardTranscriptionToTarget(
 	if resp.StatusCode >= 400 {
 		return nil, "", resp.Header, ClassifyUpstreamHTTPStatus("语音转写引擎", resp.StatusCode, respBody)
 	}
-	format := ""
-	if v := formValues["response_format"]; len(v) > 0 {
-		format = v[0]
-	}
-	if err := validateModelResponse("/v1/audio/transcriptions", resp.Header.Get("Content-Type"), format, respBody); err != nil {
+	if err := validateModelResponse("/v1/audio/transcriptions", resp.Header.Get("Content-Type"), normalizedFormat, respBody); err != nil {
 		return nil, "", resp.Header, err
 	}
 	return respBody, resp.Header.Get("Content-Type"), resp.Header, nil

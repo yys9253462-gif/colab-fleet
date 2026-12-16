@@ -45,6 +45,7 @@ import StatusBadge, { type StatusTone } from "@/shared/components/StatusBadge.vu
 import { useDraftStore, type PlaygroundModality } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatCu, formatCuRate, formatDuration, formatShortTime } from "@/shared/utils/format";
+import { normalizePreflightScore, resolvePreflightGrade } from "@/shared/utils/preflightGrade";
 import QuickStartChecklist from "@/features/onboarding/QuickStartChecklist.vue";
 import type { PreflightReport } from "@/features/onboarding/HealthCheckModal.vue";
 
@@ -62,30 +63,30 @@ const queryClient = useQueryClient();
 
 const accountsQuery = useQuery({
   queryKey: ["accounts-summary"],
-  queryFn: () => apiFetch<AccountListSummary>("/api/accounts"),
+  queryFn: ({ signal }) => apiFetch<AccountListSummary>("/api/accounts", { signal }),
   refetchInterval: 20_000
 });
 
 const ledgerQuery = useQuery({
   queryKey: ["ledger-summary-30d"],
-  queryFn: () => apiFetch<LedgerSummaryOut>("/api/ledger/summary?days=30"),
+  queryFn: ({ signal }) => apiFetch<LedgerSummaryOut>("/api/ledger/summary?days=30", { signal }),
   refetchInterval: 30_000
 });
 
 const nodesQuery = useQuery({
   queryKey: ["pool-nodes"],
-  queryFn: () => apiFetch<ListNodesOutputBody>("/api/pool/nodes"),
+  queryFn: ({ signal }) => apiFetch<ListNodesOutputBody>("/api/pool/nodes", { signal }),
   refetchInterval: 15_000
 });
 
 const deploymentsQuery = useQuery({
-  ...deploymentListQuery(),
+  ...deploymentListQuery({ status: "active" }),
   refetchInterval: 20_000
 });
 
 const preflightQuery = useQuery({
   queryKey: ["system-preflight"],
-  queryFn: () => apiFetch<PreflightReport>("/api/system/preflight"),
+  queryFn: ({ signal }) => apiFetch<PreflightReport>("/api/system/preflight", { signal }),
   staleTime: 60_000
 });
 
@@ -153,9 +154,13 @@ const reportedBalanceCount = computed(
 
 const reportedTotalBalance = computed(() => accountsQuery.data.value?.total_cu_balance ?? 0);
 
+const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simulation");
 const usableBalance = computed(() => accountsQuery.data.value?.usable_cu_balance ?? 0);
 const allUnreported = computed(
   () => accountItems.value.length > 0 && unreportedBalanceCount.value === accountItems.value.length
+);
+const hasUnreportedWithZeroUsable = computed(
+  () => !allUnreported.value && unreportedBalanceCount.value > 0 && usableBalance.value <= 0
 );
 
 const balanceCardSubtitle = computed(() => {
@@ -171,12 +176,41 @@ const balanceCardSubtitle = computed(() => {
 
 const burnRate = computed(() => accountsQuery.data.value?.total_burn_rate_cu_per_hour ?? 0);
 const activeBillingCount = computed(() => accountsQuery.data.value?.active_billing_nodes_count ?? 0);
-const runwayHours = computed(() => accountsQuery.data.value?.pool_runway_hours_at_current_burn ?? null);
+const runwayHours = computed(() => {
+  if (isSimulationMode.value) return null;
+  return accountsQuery.data.value?.pool_runway_hours_at_current_burn ?? null;
+});
 const runwayLabel = computed(() => {
+  if (isSimulationMode.value) {
+    return burnRate.value > 0
+      ? "演练模式计量，不按真实余额折算续航"
+      : "演练模式 · 当前零消耗";
+  }
   if (burnRate.value <= 0) return "当前零消耗";
+  if (hasUnreportedWithZeroUsable.value) return "含未公开余额账号，待核对";
   if (runwayHours.value === null || !Number.isFinite(runwayHours.value)) return "待估算";
   if (runwayHours.value <= 0) return "余额已耗尽";
   return `预计续航 ${runwayHours.value.toFixed(1)} 小时`;
+});
+const burnWarning = computed(
+  () =>
+    !isSimulationMode.value &&
+    !allUnreported.value &&
+    !hasUnreportedWithZeroUsable.value &&
+    runwayHours.value !== null &&
+    runwayHours.value < 6 &&
+    burnRate.value > 0
+);
+const fleetPanelSubtitle = computed(() => {
+  if (isSimulationMode.value) {
+    return burnRate.value > 0
+      ? `仿真演练当前 ${activeBillingCount.value} 台计费卡运行中（速率 ${burnRate.value.toFixed(2)} 计算单元/时），不消耗真实余额`
+      : "仿真演练显卡池实时负载，不消耗真实云端算力额度";
+  }
+  if (hasUnreportedWithZeroUsable.value && burnRate.value > 0) {
+    return `当前 ${activeBillingCount.value} 台计费卡运行中，含未公开余额账号，请以官方控制台核对为准`;
+  }
+  return accountsQuery.data.value?.burn_forecast_text || "云端协作卡与自有主机的显存、负载和温度";
 });
 
 const todayConsumed = computed(() => ledgerQuery.data.value?.today_consumed_cu ?? 0);
@@ -213,33 +247,41 @@ const warningNodes = computed(() =>
   })
 );
 
+// 排除尚未回传遥测的认领云端节点，避免 0/总显存 拉低全池显存水位占比。
+const telemetryReadyOnlineNodes = computed(() =>
+  onlineNodes.value.filter((n) => !missingCloudReadings(n))
+);
 const fleetVramUsed = computed(() =>
-  onlineNodes.value.reduce((s, n) => s + (Number.isFinite(n.vram_used_gb) ? n.vram_used_gb : 0), 0)
+  telemetryReadyOnlineNodes.value.reduce((s, n) => s + (Number.isFinite(n.vram_used_gb) ? n.vram_used_gb : 0), 0)
 );
 const fleetVramTotal = computed(() =>
-  onlineNodes.value.reduce((s, n) => s + (Number.isFinite(n.vram_total_gb) ? n.vram_total_gb : 0), 0)
+  telemetryReadyOnlineNodes.value.reduce((s, n) => s + (Number.isFinite(n.vram_total_gb) ? n.vram_total_gb : 0), 0)
 );
 const fleetVramPct = computed(() =>
   fleetVramTotal.value > 0 ? Math.min(100, Math.round((fleetVramUsed.value / fleetVramTotal.value) * 100)) : 0
 );
 
-const expiringSoonTotal = computed(() => {
-  const fromPreflight = preflightQuery.data.value?.expiring_soon_cu ?? 0;
-  if (fromPreflight > 0) return fromPreflight;
-  return accountItems.value.reduce(
-    (sum, a) => sum + (Number.isFinite(a.expiring_soon_cu) ? a.expiring_soon_cu : 0),
-    0
-  );
-});
+// 临期算力统一基于轮询的 accountsQuery 按后端 preflightExpiry 相同口径汇总，排除冻结/暂停/禁用/过期与未公开余额账号，避免 60s 脏缓存与禁用号穿透。
+const DISABLED_ACCOUNT_STATUSES = new Set(["frozen", "paused", "disabled", "expired"]);
+const eligibleExpiringAccounts = computed(() =>
+  accountItems.value.filter(
+    (acc) =>
+      !DISABLED_ACCOUNT_STATUSES.has((acc.status || "").toLowerCase()) &&
+      acc.cu_balance_reported !== false &&
+      Number.isFinite(acc.expiring_soon_cu) &&
+      acc.expiring_soon_cu > 0
+  )
+);
 
-const expiringAccountsCount = computed(() => {
-  const fromPreflight = preflightQuery.data.value?.expiring_accounts_count ?? 0;
-  if (fromPreflight > 0) return fromPreflight;
-  return accountItems.value.filter((a) => (a.expiring_soon_cu || 0) > 0).length;
-});
+const expiringSoonTotal = computed(() =>
+  eligibleExpiringAccounts.value.reduce((sum, a) => sum + a.expiring_soon_cu, 0)
+);
+
+const expiringAccountsCount = computed(() => eligibleExpiringAccounts.value.length);
 
 const failedLoginsCount = computed(() => preflightQuery.data.value?.recent_failed_logins ?? 0);
-const readyScore = computed(() => preflightQuery.data.value?.ready_score ?? null);
+const readyScore = computed(() => normalizePreflightScore(preflightQuery.data.value?.ready_score));
+const readyGrade = computed(() => (readyScore.value === null ? null : resolvePreflightGrade(readyScore.value)));
 
 const allDeployments = computed(() => deploymentsQuery.data.value?.items ?? []);
 const totalDeploymentsCount = computed(
@@ -252,7 +294,7 @@ const isBrandNewWorkspace = computed(
     !nodesQuery.isLoading.value &&
     accountItems.value.length === 0 &&
     activePoolNodes.value.length === 0 &&
-    allDeployments.value.length === 0
+    totalDeploymentsCount.value === 0
 );
 const runningDeployments = computed(() =>
   allDeployments.value.filter((d) => {
@@ -437,7 +479,7 @@ function openPlaygroundWithDeployment(dep: RecipeDeploymentOut): void {
 }
 
 const expiringRaceAccounts = computed(() => accountItems.value.filter(
-  (acc) => acc.expiring_soon_cu > 0 && acc.active_gpu_count === 0 && acc.status === "active" && acc.role !== "storage"
+  (acc) => acc.cu_balance_reported !== false && acc.expiring_soon_cu > 0 && acc.active_gpu_count === 0 && acc.status === "active" && acc.role !== "storage"
 ));
 
 function consumeExpiringInRacer(): void {
@@ -483,11 +525,11 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
           <svg class="h-5 w-5 shrink-0" viewBox="0 0 24 24" fill="none" stroke-width="3" aria-hidden="true">
             <circle cx="12" cy="12" r="9" stroke="currentColor" opacity=".16" />
             <circle
-              v-if="readyScore !== null"
+              v-if="readyScore !== null && readyGrade"
               cx="12" cy="12" r="9" pathLength="100"
               stroke="currentColor" stroke-linecap="round" transform="rotate(-90 12 12)"
               :stroke-dasharray="`${readyScore} 100`"
-              :class="readyScore >= 85 ? 'text-teal-600 dark:text-teal-400' : readyScore >= 60 ? 'text-amber-500' : 'text-rose-500'"
+              :class="readyGrade.ringClass"
             />
           </svg>
           <span>{{ readyScore !== null ? `安全体检 · ${readyScore} 分` : "安全体检 · --" }}</span>
@@ -553,9 +595,9 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         :icon="Flame"
         :amount="burnRate.toFixed(2)"
         unit="计算单元/时"
-        :note="allUnreported ? '按当前计费流水汇总，部分账号未公开实时费率' : runwayLabel"
+        :note="allUnreported && !isSimulationMode ? '按当前计费流水汇总，部分账号未公开实时费率' : runwayLabel"
         :trend="activeBillingCount > 0 ? `${activeBillingCount} 卡计费` : ''"
-        :warning="!allUnreported && runwayHours !== null && runwayHours < 6 && burnRate > 0"
+        :warning="burnWarning"
         :loading="accountsQuery.isLoading.value"
       />
       <DashboardMetric
@@ -730,7 +772,7 @@ function openWorkbenchForNode(node: PoolNodeOut): void {
         <span class="panel-icon"><Cpu aria-hidden="true" /></span>
         <div>
           <h2>在线显卡池实时负载</h2>
-          <p>{{ accountsQuery.data.value?.burn_forecast_text || "云端协作卡与自有主机的显存、负载和温度" }}</p>
+          <p>{{ fleetPanelSubtitle }}</p>
         </div>
         <button type="button" class="panel-link" @click="router.push('/gpu-pool')">
           {{ retainedStoppedNodes.length > 0 ? `全部节点（活跃 ${activePoolNodes.length} · 保留 ${retainedStoppedNodes.length}）` : `全部节点（${activePoolNodes.length}）` }}<ArrowRight aria-hidden="true" />

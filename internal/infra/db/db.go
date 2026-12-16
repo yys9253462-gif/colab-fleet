@@ -128,6 +128,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := s.ensurePostgresDoublePrecisionFinancialColumns(ctx); err != nil {
 			return err
 		}
+		if err := s.ensurePostgresUTCTimelineCollateCIndexes(ctx); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -255,6 +258,116 @@ func (s *Store) upgradePostgresTableFinancialColumns(ctx context.Context, table 
 	alterSQL := fmt.Sprintf("ALTER TABLE %s %s", table, strings.Join(clauses, ", "))
 	if _, err := tx.ExecContext(ctx, alterSQL); err != nil {
 		return fmt.Errorf("升级 PostgreSQL 财务表 %s（%s）为 DOUBLE PRECISION 失败: %w", table, strings.Join(pending, ","), err)
+	}
+	return tx.Commit()
+}
+
+// postgresUTCTimelineKeySQL 与迁移 0025 及 ledger/timeline_order.go 中的时间线排序表达式严格等价。
+const postgresUTCTimelineKeySQL = `CASE WHEN length(created_at) >= 19
+ AND substr(created_at,5,1)='-' AND substr(created_at,8,1)='-'
+ AND substr(created_at,11,1) IN ('T',' ') AND substr(created_at,14,1)=':' AND substr(created_at,17,1)=':'
+ AND ltrim(substr(created_at,1,4)||substr(created_at,6,2)||substr(created_at,9,2)||
+           substr(created_at,12,2)||substr(created_at,15,2)||substr(created_at,18,2), '0123456789')=''
+ AND substr(created_at,6,2) BETWEEN '01' AND '12' AND substr(created_at,9,2) BETWEEN '01' AND '31'
+ AND substr(created_at,12,2)<='23' AND substr(created_at,15,2)<='59' AND substr(created_at,18,2)<='59'
+ AND (substr(created_at,20) IN ('','Z','+00:00','-00:00') OR
+      (substr(created_at,20,1) IN ('.',',') AND substr(created_at,21,1) BETWEEN '0' AND '9'
+       AND ltrim(substr(created_at,21),'0123456789') IN ('','Z','+00:00','-00:00')))
+ THEN CASE
+      WHEN substr(created_at,6,2) IN ('04','06','09','11') AND substr(created_at,9,2)='31' THEN created_at
+      WHEN substr(created_at,6,2)='02' AND (substr(created_at,9,2)>'29' OR
+          (substr(created_at,9,2)='29' AND (CAST(substr(created_at,1,4) AS INTEGER)%4<>0 OR
+              (substr(created_at,3,2)='00' AND CAST(substr(created_at,1,4) AS INTEGER)%400<>0)))) THEN created_at
+      ELSE replace(substr(created_at,1,19),' ','T') ||
+           rtrim(replace(replace(replace(replace(substr(created_at,20),'Z',''),'+00:00',''),'-00:00',''),',','.'),'.0') END
+ ELSE created_at END`
+
+type postgresTimelineIndexSpec struct {
+	Name            string
+	SkipLeadingCols int
+	CreateSQL       string
+}
+
+var postgresTimelineCollateCSpecs = []postgresTimelineIndexSpec{
+	{
+		Name:            "idx_ledger_mode_timeline",
+		SkipLeadingCols: 1,
+		CreateSQL:       `CREATE INDEX idx_ledger_mode_timeline ON ledger_records(mode, (` + postgresUTCTimelineKeySQL + `) COLLATE "C" DESC, id COLLATE "C" DESC)`,
+	},
+	{
+		Name:            "idx_audit_timeline",
+		SkipLeadingCols: 0,
+		CreateSQL:       `CREATE INDEX idx_audit_timeline ON audit_logs((` + postgresUTCTimelineKeySQL + `) COLLATE "C" DESC, id COLLATE "C" DESC)`,
+	},
+}
+
+func isPostgresTimelineIndexCollateC(ctx context.Context, q columnTypeQuerier, spec postgresTimelineIndexSpec) (bool, error) {
+	const checkQuery = `SELECT COALESCE((
+		SELECT bool_and(coll.collname = 'C')
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_index ix ON ix.indexrelid = c.oid
+		JOIN unnest(ix.indcollation) WITH ORDINALITY AS ic(colloid, ord) ON ic.ord > $2
+		JOIN pg_collation coll ON coll.oid = ic.colloid
+		WHERE n.nspname = current_schema() AND c.relname = $1
+	), FALSE)`
+	var aligned bool
+	err := q.QueryRowContext(ctx, checkQuery, spec.Name, spec.SkipLeadingCols).Scan(&aligned)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("查询 PostgreSQL 时间线索引 %s 排序规则失败: %w", spec.Name, err)
+	}
+	return aligned, nil
+}
+
+// ensurePostgresUTCTimelineCollateCIndexes 在 PostgreSQL 模式下将 0025 时间线表达式索引幂等对齐为 COLLATE "C"，
+// 避免非 "C" 默认排序规则库上 ORDER BY (...) COLLATE "C" DESC, id COLLATE "C" DESC 退化为全表扫描。
+func (s *Store) ensurePostgresUTCTimelineCollateCIndexes(ctx context.Context) error {
+	if s == nil || s.SQL == nil || s.Dialect != DialectPostgres {
+		return nil
+	}
+	for _, spec := range postgresTimelineCollateCSpecs {
+		aligned, err := isPostgresTimelineIndexCollateC(ctx, s.SQL, spec)
+		if err != nil {
+			return err
+		}
+		if aligned {
+			continue
+		}
+		if err := s.rebuildPostgresTimelineIndexCollateC(ctx, spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) rebuildPostgresTimelineIndexCollateC(ctx context.Context, spec postgresTimelineIndexSpec) error {
+	tx, err := s.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("启动时间线索引 %s 对齐事务失败: %w", spec.Name, err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, postgresFinancialAlterLockTimeoutSQL); err != nil {
+		return fmt.Errorf("设置时间线索引 %s 对齐 lock_timeout 失败: %w", spec.Name, err)
+	}
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1852143733, 25)"); err != nil {
+		return fmt.Errorf("获取时间线索引 %s 对齐咨询锁失败: %w", spec.Name, err)
+	}
+	aligned, err := isPostgresTimelineIndexCollateC(ctx, tx, spec)
+	if err != nil {
+		return err
+	}
+	if aligned {
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, "DROP INDEX IF EXISTS "+spec.Name); err != nil {
+		return fmt.Errorf("移除旧版时间线索引 %s 失败: %w", spec.Name, err)
+	}
+	if _, err := tx.ExecContext(ctx, spec.CreateSQL); err != nil {
+		return fmt.Errorf("重建 COLLATE \"C\" 时间线索引 %s 失败: %w", spec.Name, err)
 	}
 	return tx.Commit()
 }

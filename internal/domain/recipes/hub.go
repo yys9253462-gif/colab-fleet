@@ -204,7 +204,7 @@ func (s *Service) SearchHubModels(ctx context.Context, query, category, sortBy s
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return HubSearchResponse{}, fmt.Errorf("%w: 构造社区请求失败: %v", ErrHubUpstream, err)
+		return HubSearchResponse{}, fmt.Errorf("%w: 构造社区请求失败: %s", ErrHubUpstream, redactSecrets(err.Error()))
 	}
 	httpReq.Header.Set("Accept", "application/json")
 	httpReq.Header.Set("User-Agent", "colab-nexus-v2/1.0")
@@ -222,12 +222,12 @@ func (s *Service) SearchHubModels(ctx context.Context, query, category, sortBy s
 		if mirror {
 			hint = "请检查当前主机网络连接或出口代理设置"
 		}
-		return HubSearchResponse{}, fmt.Errorf("%w: 请求 %s 超时或网络不可达（%v），%s", ErrHubUpstream, base, err, hint)
+		return HubSearchResponse{}, fmt.Errorf("%w: 请求 %s 超时或网络不可达（%s），%s", ErrHubUpstream, base, redactSecrets(err.Error()), hint)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return HubSearchResponse{}, fmt.Errorf("%w: 读取社区响应体失败: %v", ErrHubUpstream, err)
+		return HubSearchResponse{}, fmt.Errorf("%w: 读取社区响应体失败: %s", ErrHubUpstream, redactSecrets(err.Error()))
 	}
 	if resp.StatusCode != http.StatusOK {
 		return HubSearchResponse{}, fmt.Errorf("%w: 开源社区返回状态码 %d（%s）", ErrHubUpstream, resp.StatusCode, trimSnippet(string(body), 160))
@@ -235,7 +235,7 @@ func (s *Service) SearchHubModels(ctx context.Context, query, category, sortBy s
 
 	var entries []hfModelPayload
 	if err := json.Unmarshal(body, &entries); err != nil {
-		return HubSearchResponse{}, fmt.Errorf("%w: 解析开源社区返回格式失败: %v", ErrHubUpstream, err)
+		return HubSearchResponse{}, fmt.Errorf("%w: 解析开源社区返回格式失败: %s", ErrHubUpstream, redactSecrets(err.Error()))
 	}
 
 	items := make([]HubModelItem, 0, limit)

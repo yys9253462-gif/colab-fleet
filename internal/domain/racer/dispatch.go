@@ -146,8 +146,23 @@ func (b *proxyCircuitBreaker) penalizeHardware(id string, slot *RegionExitSlot, 
 }
 
 // recordHealthy 在代理节点恢复正常通信后重置其连续故障次数。
-func (b *proxyCircuitBreaker) recordHealthy(nodeID string) {
+// 仅当冷却期已结束、且回执来自更新轮次与更新拨号器代际时才允许解除退避，
+// 防止同轮或旧代业务回执（429/503）当场解封刚熔断的坏节点并击穿指数退避。
+func (b *proxyCircuitBreaker) recordHealthy(nodeID string, round int, dialerGen uint64, now time.Time) {
 	if b == nil || strings.TrimSpace(nodeID) == "" {
+		return
+	}
+	entry, ok := b.entries[nodeID]
+	if !ok {
+		return
+	}
+	if now.Before(entry.until) {
+		return
+	}
+	if round <= entry.trippedRound {
+		return
+	}
+	if dialerGen != 0 && dialerGen <= entry.trippedGen {
 		return
 	}
 	delete(b.entries, nodeID)

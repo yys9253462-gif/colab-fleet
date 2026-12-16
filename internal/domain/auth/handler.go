@@ -309,6 +309,8 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 				)
 			case errors.Is(err, ErrRateLimitUnavailable):
 				return nil, huma.Error503ServiceUnavailable(ErrRateLimitUnavailable.Error())
+			case errors.Is(err, ErrUnauthorized):
+				return nil, huma.Error401Unauthorized(ErrUnauthorized.Error())
 			case errors.Is(err, ErrInvalidCredentials):
 				return nil, huma.Error400BadRequest("当前管理员口令不正确，请重新输入")
 			case isPasswordValidationError(err):
@@ -371,6 +373,9 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		}
 		n, err := svc.RevokeOtherSessions(ctx, raw)
 		if err != nil {
+			if errors.Is(err, ErrUnauthorized) {
+				return nil, huma.Error401Unauthorized(ErrUnauthorized.Error())
+			}
 			return nil, huma.Error500InternalServerError("吊销其余会话失败")
 		}
 		out := &revokeOtherOutput{}
@@ -511,8 +516,11 @@ func RegisterRoutes(api huma.API, svc *Service, ready ReadinessProvider) {
 		if strings.HasPrefix(currentHash, cleanPrefix) {
 			return nil, huma.Error409Conflict("不能直接踢出当前正在使用的会话，如需退出请点击安全注销")
 		}
-		affected, err := svc.RevokeSessionByPrefix(ctx, cleanPrefix)
+		affected, err := svc.RevokeSessionByPrefixWithCaller(ctx, raw, cleanPrefix)
 		if err != nil {
+			if errors.Is(err, ErrUnauthorized) {
+				return nil, huma.Error401Unauthorized(ErrUnauthorized.Error())
+			}
 			if errors.Is(err, errSessionPrefixLength) || errors.Is(err, errSessionPrefixFormat) {
 				return nil, huma.Error400BadRequest(err.Error())
 			}

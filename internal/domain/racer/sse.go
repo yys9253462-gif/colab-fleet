@@ -48,7 +48,7 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 
 		ctx := req.Context()
 		streamMode := resolveStreamMode(req, svc)
-		lastEpoch, lastEventID := parseLastEventCursor(req)
+		lastEpoch, lastMode, lastEventID := parseLastEventCursor(req)
 		rawReplay := strings.TrimSpace(req.URL.Query().Get("replay"))
 		hasExplicitReplay := rawReplay != ""
 		replayCount := parseQueryInt(rawReplay, 10, 0, DefaultReplayBufferSize)
@@ -72,6 +72,8 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 		seqBase := svc.eventSeqBase
 		localSource := svc.eventSource
 		clearedSeq := svc.lastClearedSeqByMode[streamMode]
+		evictedSeq := svc.evictedSeqByMode[streamMode]
+		lastModeSeq := svc.lastSeqByMode[streamMode]
 		svc.mu.RUnlock()
 		if !onceOnly && svc.bus != nil {
 			var subErr error
@@ -103,7 +105,8 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 		var gapOldestSeq int64
 		emitGap := false
 
-		sameEpoch := lastEventID > 0 && (lastEpoch == "" || lastEpoch == localSource)
+		sameMode := lastMode == "" || strings.EqualFold(lastMode, streamMode)
+		sameEpoch := lastEventID > 0 && sameMode && (lastEpoch == "" || lastEpoch == localSource)
 		matchedIdx := -1
 		if sameEpoch {
 			for i, ev := range history {
@@ -131,18 +134,42 @@ func MountSSE(r chi.Router, svc *Service, authSvc *auth.Service) {
 			}
 			replaySlice = delta
 		case sameEpoch && lastEventID > seqBase && lastEventID <= beforeSubscribe:
-			// 游标属于本实例本次启动，但未能命中缓冲：
-			// 若非主动清空导致且缓冲最旧序号已越过游标，说明断线期间缓冲发生环形覆盖断档，需下发 gap 提示补拉日志。
-			if len(history) > 0 && history[0].Seq > lastEventID && clearedSeq < lastEventID {
+			// 游标属于本实例本次启动，但未能命中本模式缓冲：
+			// 1. 仅当本模式自身发生过环形覆盖且挤出序号 >= lastEventID（且非清空历史导致）时才下发断档 gap，
+			//    避免跨模式携带上一模式较早序号时误报 resync_required；
+			// 2. 若本模式在 lastEventID 之后清空过历史，仅回放其后的新增事件；
+			// 3. 若游标不属于本模式最新已读（例如携带另一模式等于 beforeSubscribe 的序号），正常回放本模式历史，不得跳过。
+			switch {
+			case evictedSeq >= lastEventID && clearedSeq < lastEventID:
 				emitGap = true
-				gapOldestSeq = history[0].Seq
-			}
-			if replayCount > 0 && len(history) > 0 && !(lastEventID == beforeSubscribe && !emitGap) {
-				start := max(0, len(history)-replayCount)
-				replaySlice = history[start:]
+				if len(history) > 0 {
+					gapOldestSeq = history[0].Seq
+				}
+				if replayCount > 0 && len(history) > 0 {
+					start := max(0, len(history)-replayCount)
+					replaySlice = history[start:]
+				}
+			case clearedSeq >= lastEventID:
+				if replayCount > 0 && len(history) > 0 {
+					var newer []RacerLogEntry
+					for _, ev := range history {
+						if ev.Seq > lastEventID {
+							newer = append(newer, ev)
+						}
+					}
+					if len(newer) > replayCount {
+						newer = newer[len(newer)-replayCount:]
+					}
+					replaySlice = newer
+				}
+			default:
+				if replayCount > 0 && len(history) > 0 && !(lastEventID == lastModeSeq && len(history) == 0) {
+					start := max(0, len(history)-replayCount)
+					replaySlice = history[start:]
+				}
 			}
 		default:
-			// 首次连接、重启后带旧实例游标或携带异纪元游标：按首次连接回放最近 replayCount 条，绝不沿用外部游标屏蔽新事件。
+			// 首次连接、跨模式游标、重启后带旧实例游标或携带异纪元游标：按首次连接回放最近 replayCount 条，绝不沿用外部游标屏蔽新事件。
 			if replayCount > 0 && len(history) > 0 {
 				start := max(0, len(history)-replayCount)
 				replaySlice = history[start:]
@@ -341,32 +368,42 @@ func resolveStreamMode(req *http.Request, svc *Service) string {
 	return string(core.ModeLive)
 }
 
-// parseLastEventCursor 同时兼容纯数值 <seq> 游标与带纪元前缀的 <epoch>:<seq> 游标。
-func parseLastEventCursor(req *http.Request) (string, int64) {
+// parseLastEventCursor 同时兼容纯数值 <seq>、<mode>:<seq>、<epoch>:<seq> 与带模式标识的 <epoch>:<mode>:<seq> 游标。
+func parseLastEventCursor(req *http.Request) (string, string, int64) {
 	raw := strings.TrimSpace(req.Header.Get("Last-Event-ID"))
 	if raw == "" {
 		raw = strings.TrimSpace(req.URL.Query().Get("last_event_id"))
 	}
 	if raw == "" {
-		return "", 0
+		return "", "", 0
 	}
 	if idx := strings.LastIndex(raw, ":"); idx >= 0 {
-		epoch := strings.TrimSpace(raw[:idx])
+		prefix := strings.TrimSpace(raw[:idx])
 		seqRaw := strings.TrimSpace(raw[idx+1:])
-		if epoch == "" || seqRaw == "" {
-			return "", 0
+		if prefix == "" || seqRaw == "" {
+			return "", "", 0
 		}
 		v, err := strconv.ParseInt(seqRaw, 10, 64)
 		if err != nil || v <= 0 {
-			return "", 0
+			return "", "", 0
 		}
-		return epoch, v
+		if lower := strings.ToLower(prefix); lower == string(core.ModeLive) || lower == string(core.ModeSimulation) {
+			return "", lower, v
+		}
+		if sep := strings.LastIndex(prefix, ":"); sep >= 0 {
+			maybeEpoch := strings.TrimSpace(prefix[:sep])
+			maybeMode := strings.ToLower(strings.TrimSpace(prefix[sep+1:]))
+			if maybeEpoch != "" && (maybeMode == string(core.ModeLive) || maybeMode == string(core.ModeSimulation)) {
+				return maybeEpoch, maybeMode, v
+			}
+		}
+		return prefix, "", v
 	}
 	v, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || v <= 0 {
-		return "", 0
+		return "", "", 0
 	}
-	return "", v
+	return "", "", v
 }
 
 func verifyStreamAuth(req *http.Request, authSvc *auth.Service) (string, bool) {

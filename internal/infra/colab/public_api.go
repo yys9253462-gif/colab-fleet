@@ -79,37 +79,58 @@ func (c *Client) publicRequestWithReceipt(ctx context.Context, method, path stri
 	}
 	resp, err := receipt.send(c.httpClient, req)
 	if err != nil {
-		return fmt.Errorf("Colab REST %s %s: %w", method, path, err)
+		return wrapSanitizedNetErr(ctx, fmt.Sprintf("Colab REST %s %s", method, path), err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusPartialContent {
 		var response struct {
 			Error struct {
 				Code            int
 				Status, Message string
 			}
 		}
-		raw, readErr := receipt.readReply(resp, 64<<10)
+		// 非 2xx 时先读取完整原始正文，确认结构化 JSON 有效后再标记 HTTPComplete，避免代理/网关 HTML 错误误标为完整业务拒绝。
+		var nilReceipt *AllocationReceipt
+		raw, readErr := nilReceipt.readReply(resp, 64<<10)
 		if readErr != nil {
-			return fmt.Errorf("读取 Colab REST %s 错误响应失败: %w", path, readErr)
+			return wrapSanitizedReadErr(ctx, fmt.Sprintf("读取 Colab REST %s 错误响应", path), readErr)
 		}
 		decodeErr := json.Unmarshal(raw, &response)
-		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, response.Error.Status+" "+response.Error.Message)
-		if decodeErr == nil && resp.StatusCode == http.StatusNotFound {
-			status, code := response.Error.Status, response.Error.Code
-			apiErr.publicNotFound = (status == "NOT_FOUND" && (code == 0 || code == http.StatusNotFound)) ||
-				(status == "" && code == http.StatusNotFound)
+		errText := strings.TrimSpace(response.Error.Status + " " + response.Error.Message)
+		if decodeErr != nil || errText == "" {
+			errText = string(raw)
+		}
+		apiErr := classifyTunnelHTTPError(method, path, resp.StatusCode, errText)
+		if decodeErr == nil {
+			if receipt != nil {
+				receipt.HTTPComplete = true
+			}
+			if resp.StatusCode == http.StatusNotFound {
+				status, code := response.Error.Status, response.Error.Code
+				apiErr.publicNotFound = (status == "NOT_FOUND" && (code == 0 || code == http.StatusNotFound)) ||
+					(status == "" && code == http.StatusNotFound)
+			}
+			return apiErr
+		}
+		apiErr.unstructuredBody = true
+		if receipt != nil {
+			receipt.HTTPComplete = false
+			return errors.Join(apiErr, ErrInvalidAllocationReply)
 		}
 		return apiErr
 	}
 	if destination == nil {
+		// 即使不反序列化响应体（如 DELETE），也须完整读至 EOF 确认传输未中途断流并允许连接复用。
+		if _, err := receipt.readReply(resp, 64<<10); err != nil {
+			return wrapSanitizedReadErr(ctx, fmt.Sprintf("读取 Colab REST %s 响应", path), err)
+		}
 		return nil
 	}
 	// 读到完整 JSON 仍可能在响应结束前断流。只有完整接收后才能判作业务响应异常。
 	const maxBody = 4 << 20
 	raw, err := receipt.readReply(resp, maxBody)
 	if err != nil {
-		return fmt.Errorf("读取 Colab REST %s 响应失败: %w", path, err)
+		return wrapSanitizedReadErr(ctx, fmt.Sprintf("读取 Colab REST %s 响应", path), err)
 	}
 	if err := json.Unmarshal(raw, destination); err != nil {
 		return fmt.Errorf("%w：Colab REST %s 响应无效: %w", ErrInvalidAllocationReply, path, err)
@@ -150,14 +171,32 @@ func (a ListedAssignment) PublicHardwareSpec() GPUSpec {
 }
 
 func (c *Client) publicList(ctx context.Context, token string) ([]ListedAssignment, error) {
-	var list struct {
-		Runtimes []publicRuntime `json:"runtimes"`
+	type publicListBody struct {
+		Runtimes json.RawMessage `json:"runtimes"`
 	}
+	var list *publicListBody
 	if err := c.publicRequest(ctx, http.MethodGet, "/v1beta/runtimes", nil, token, nil, &list); err != nil {
 		return nil, err
 	}
-	out := make([]ListedAssignment, 0, len(list.Runtimes))
-	for _, runtime := range list.Runtimes {
+	if list == nil {
+		return nil, fmt.Errorf("%w：Colab REST 运行时清单响应为空（null）", ErrInvalidAllocationReply)
+	}
+	rawRuntimes := bytes.TrimSpace(list.Runtimes)
+	if len(rawRuntimes) == 0 {
+		return []ListedAssignment{}, nil
+	}
+	if bytes.Equal(rawRuntimes, []byte("null")) {
+		return nil, fmt.Errorf("%w：Colab REST 运行时清单字段 runtimes 为 null", ErrInvalidAllocationReply)
+	}
+	var items []*publicRuntime
+	if err := json.Unmarshal(rawRuntimes, &items); err != nil {
+		return nil, fmt.Errorf("%w：Colab REST 运行时清单格式无效: %w", ErrInvalidAllocationReply, err)
+	}
+	out := make([]ListedAssignment, 0, len(items))
+	for _, runtime := range items {
+		if runtime == nil {
+			return nil, fmt.Errorf("%w：Colab REST 运行时清单包含空项", ErrInvalidAllocationReply)
+		}
 		assignment, err := runtime.assignment()
 		if err != nil {
 			return nil, err
@@ -262,7 +301,9 @@ func (c *Client) publicAssign(ctx context.Context, token string, options AssignO
 	var op publicOperation
 	if err := c.publicRequestWithReceipt(ctx, http.MethodPost, "/v1beta/runtimes", query, token, map[string]any{"runtimeSpec": spec}, &op, options.Receipt); err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && (apiErr.StatusCode < 500 || options.Receipt.canReview() && errors.Is(err, ErrNoCapacity)) {
+		if errors.As(err, &apiErr) && !apiErr.unstructuredBody && !errors.Is(err, ErrInvalidAllocationReply) &&
+			((apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != http.StatusRequestTimeout) ||
+				(options.Receipt.canReview() && errors.Is(err, ErrNoCapacity))) {
 			return nil, err
 		}
 		if options.Receipt.canReview() {

@@ -243,4 +243,57 @@ if run purge; then echo '未拦截被替换的数据目录'; exit 1; fi
 rmdir lab/data
 mv lab/original lab/data
 if run purge && verify_gone; then echo '通过：删除组失败可继续'; else echo '失败：删除组失败后无法续清'; failed=1; fi
+
+# 1) 验证 WAL 模式停服无 -shm 时 purge_check_tasks 走临时副本，绝不在数据目录留下 -shm；
+#    并拦截 recipe_deployments='reconfiguring'、取消态活跃心跳及手停无心跳待补登记胜卡（review_json 含 "Owned":{）。
+fresh
+python3 -I - <<'PY'
+import sqlite3
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN owner_heartbeat_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN finished_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN review_json TEXT")
+    db.commit()
+PY
+rm -f lab/data/nexus_v2.db-wal lab/data/nexus_v2.db-shm
+# 空闲 WAL 库核查不得产生 -shm
+(
+  source ./functions
+  data=$work/lab/data
+  purge_check_tasks
+)
+[[ ! -e lab/data/nexus_v2.db-shm ]] || { echo '失败：purge_check_tasks 在原数据目录留下了 -shm'; failed=1; }
+for extra_reason in reconfiguring cancel-heartbeat pending-winner; do
+  fresh
+  python3 -I - "$extra_reason" <<'PY'
+import sqlite3, sys
+reason = sys.argv[1]
+with sqlite3.connect("lab/data/nexus_v2.db") as db:
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN owner_heartbeat_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN finished_at TEXT")
+    db.execute("ALTER TABLE racer_tasks ADD COLUMN review_json TEXT")
+    if reason == "reconfiguring":
+        db.execute("INSERT INTO recipe_deployments(status) VALUES ('reconfiguring')")
+    elif reason == "cancel-heartbeat":
+        db.execute("INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,review_json) VALUES ('cancelled','2026-12-15T00:00:00Z',NULL,'{}')")
+    elif reason == "pending-winner":
+        db.execute("""INSERT INTO racer_tasks(status,owner_heartbeat_at,finished_at,review_json) VALUES ('cancelled',NULL,NULL,'{"Owned":{"endpoint":"https://x"}}')""")
+    db.commit()
+PY
+  rm -f lab/data/nexus_v2.db-wal lab/data/nexus_v2.db-shm
+  if run purge; then echo "未拦截 $extra_reason"; failed=1; continue; fi
+  [[ ! -e lab/data/nexus_v2.db-shm ]] || { echo "拦截 $extra_reason 后在数据目录残留 -shm"; failed=1; }
+  verify_kept
+  echo "通过：安全拒绝 $extra_reason 且未污染 WAL 伴生文件"
+done
+
+# 2) 公网证书激活半截中断（已建 ip-acme / ip-validation / 续期单元但未写 auto-renew）时，卸载与彻底卸载须完整清理不阻塞。
+fresh
+run fixture-ip
+rm -f lab/app/ip-https/auto-renew lab/conf/ip-acme/account.pem
+run purge
+verify_gone
+echo '通过：公网证书半截中断残留续期单元与 ip-acme 可被彻底卸载完整清理'
 ((failed == 0))

@@ -326,12 +326,12 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			return txErr
 		}
 		defer tx.Rollback()
-		// 在触碰节点、余额、批次或账本前确认账号仍处于活跃态且这是最新的成功快照。
+		// 在触碰节点、余额、批次或账本前确认账号仍处于活跃态、登记邮箱未变更且这是最新的成功快照。
 		// 更新的请求若只取得失败回执，仍可接纳这里的成功数据，但保留它的诊断。
 		claim, err := tx.ExecContext(ctx, `UPDATE accounts SET sync_applied_revision=?, sync_balance_unavailable=?,
 			inventory_observation=CASE WHEN sync_revision=? THEN ? ELSE inventory_observation END,
 			last_error=CASE WHEN sync_revision=? THEN NULL ELSE last_error END, updated_at=?
-			WHERE id=? AND status='active' AND sync_applied_revision<?`, revision, unavailable, revision, observation.JSON(), revision, nowISO, accountID, revision)
+			WHERE id=? AND status='active' AND sync_applied_revision<? AND LOWER(TRIM(email))=LOWER(TRIM(?))`, revision, unavailable, revision, observation.JSON(), revision, nowISO, accountID, revision, email)
 		if err != nil {
 			return err
 		}

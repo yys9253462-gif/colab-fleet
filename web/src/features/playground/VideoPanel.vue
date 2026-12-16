@@ -46,6 +46,19 @@ interface VideoOutputItem {
 
 const MAX_VIDEOS = 8;
 
+const BASE_FPS_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 16, label: "16 帧/秒" },
+  { value: 24, label: "24 帧/秒" }
+];
+
+const BASE_RESOLUTION_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "960x544", label: "960×544 横屏" },
+  { value: "832x480", label: "832×480 轻快" },
+  { value: "1280x720", label: "1280×720 高清" }
+];
+
+const RESOLUTION_PATTERN = /^\d{2,4}x\d{2,4}$/i;
+
 const SAMPLE_PROMPTS = [
   { label: "金色海浪日落", text: "电影级航拍海面日落，金色海浪轻柔拍打礁石，几只海鸥顺风滑翔，伴有真实海浪声" },
   { label: "霓虹雨夜街景", text: "东京赛博雨夜街头，霓虹光影在积水中倒映闪烁，镜头缓慢推进，细腻雨滴声" }
@@ -86,6 +99,31 @@ const isMiniMaxH3 = computed(() => /minimax[-_]?h3/i.test(props.model || ""));
 const minSteps = computed(() => (isMiniMaxH3.value ? 2 : 1));
 const hasOverride = computed(() => Boolean(frames.value !== null || fps.value !== null || steps.value !== "" || resolution.value));
 
+const frameOptions = computed(() => {
+  const base = isMiniMaxH3.value ? [124, 192] : [25, 49, 81, 124];
+  if (frames.value !== null && !base.includes(frames.value)) {
+    return [...base, frames.value].sort((a, b) => a - b);
+  }
+  return base;
+});
+
+const fpsOptions = computed(() => {
+  const list = [...BASE_FPS_OPTIONS];
+  if (fps.value !== null && !list.some((o) => o.value === fps.value)) {
+    list.push({ value: fps.value, label: `${fps.value} 帧/秒（复用）` });
+    list.sort((a, b) => a.value - b.value);
+  }
+  return list;
+});
+
+const resolutionOptions = computed(() => {
+  const list = [...BASE_RESOLUTION_OPTIONS];
+  if (resolution.value && !list.some((o) => o.value === resolution.value)) {
+    list.push({ value: resolution.value, label: `${resolution.value}（复用）` });
+  }
+  return list;
+});
+
 watch(
   () => props.prefillPrompt?.id,
   () => {
@@ -96,12 +134,16 @@ watch(
     }
     if (p.params) {
       const fr = Number(p.params.frames);
-      frames.value = Number.isFinite(fr) && fr > 0 ? Math.round(fr) : null;
+      const roundedFrames = Number.isFinite(fr) && fr > 0 ? Math.round(fr) : null;
+      frames.value = roundedFrames !== null && isMiniMaxH3.value ? Math.max(124, roundedFrames) : roundedFrames;
       const f = Number(p.params.fps);
-      fps.value = Number.isFinite(f) && f > 0 ? Math.round(f) : null;
+      fps.value = Number.isFinite(f) && f >= 1 && f <= 120 ? Math.round(f) : null;
       const st = Number(p.params.steps);
-      steps.value = Number.isFinite(st) && st > 0 ? Math.round(st) : "";
-      resolution.value = typeof p.params.resolution === "string" ? p.params.resolution : "";
+      const roundedSteps = Number.isFinite(st) ? Math.round(st) : NaN;
+      steps.value = Number.isFinite(roundedSteps) && roundedSteps >= minSteps.value && roundedSteps <= 200 ? roundedSteps : "";
+      const rawRes = typeof p.params.resolution === "string" ? p.params.resolution.trim().toLowerCase() : "";
+      resolution.value =
+        BASE_RESOLUTION_OPTIONS.some((o) => o.value === rawRes) || RESOLUTION_PATTERN.test(rawRes) ? rawRes : "";
     }
   },
   { immediate: true }
@@ -431,7 +473,7 @@ onDeactivated(() => {
             跟随默认
           </button>
           <button
-            v-for="f in isMiniMaxH3 ? [124, 192] : [25, 49, 81, 124]"
+            v-for="f in frameOptions"
             :key="f"
             type="button"
             :aria-pressed="frames === f"
@@ -447,8 +489,7 @@ onDeactivated(() => {
           <span class="text-nexus-muted">帧率</span>
           <select v-model="fps" class="nexus-select py-1.5 font-mono">
             <option :value="null">自动默认</option>
-            <option :value="16">16 帧/秒</option>
-            <option :value="24">24 帧/秒</option>
+            <option v-for="opt in fpsOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
         </label>
         <label class="space-y-1">
@@ -466,9 +507,7 @@ onDeactivated(() => {
           <span class="text-nexus-muted">画幅</span>
           <select v-model="resolution" class="nexus-select py-1.5">
             <option value="">自动最优</option>
-            <option value="960x544">960×544 横屏</option>
-            <option value="832x480">832×480 轻快</option>
-            <option value="1280x720">1280×720 高清</option>
+            <option v-for="opt in resolutionOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
         </label>
       </div>

@@ -161,7 +161,11 @@ def _qwen_trained_pipe(lora_id: str) -> Any:
     base = Path(MODEL_DIR)
     for name in ("vocab.json", "merges.txt", "tokenizer_config.json", "preprocessor_config.json", "generation_config.json", "speech_tokenizer"):
         src, dst = base / name, d / name
-        if src.exists() and not dst.exists():
+        if not src.exists():
+            continue
+        if dst.is_symlink() and not dst.exists():
+            dst.unlink(missing_ok=True)
+        if not dst.exists():
             try:
                 dst.symlink_to(src)
             except OSError:

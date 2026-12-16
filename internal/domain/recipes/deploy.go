@@ -211,23 +211,30 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		stdout, stderr, exitCode, execErr := s.executor.ExecNodeCommand(ctx, node.ID, script, 180*time.Second)
 		if execErr != nil || exitCode != 0 {
 			logs = append(logs, fmt.Sprintf("[%s] 远端部署执行失败（退出码 %d）：%s %s", core.UTCNowISO(), exitCode, trimSnippet(stderr, 260), trimSnippet(stdout, 260)))
-			// 旧部署进程已在上面被清理，若不回写，库里仍是 running，网关会继续把流量路由到已死端口。
+			// 旧部署进程已在上面被清理，须先回写停服避免网关继续路由到已死端口，也避免同端口 checkNodePort 误拦自身旧部署。
 			var writeErr error
-			if len(replacedDeps) > 0 || strings.Contains(stdout, runtimes.PortGuardDoneMarker) {
+			if len(replacedDeps) > 0 {
 				_, writeErr = s.settleGPUChange(ctx, node.ID, mode, replacedDeps)
 			}
 			// 脚本可能在启动进程后才报错或失联。持有节点锁，独立核实端口仍无活跃部署再回收。
 			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
 			defer cancel()
 			var cleanupErr error
+			orphanCleaned := false
 			if checkErr := s.checkNodePort(cleanCtx, node.ID, mode, "", port); checkErr != nil {
 				cleanupErr = fmt.Errorf("未回收端口 %d，请核对占用情况: %w", port, checkErr)
 			} else if cleanErr := s.cleanDeploymentPort(cleanCtx, node.ID, port); cleanErr != nil {
 				cleanupErr = fmt.Errorf("下发失败后未能回收进程: %w", cleanErr)
-			} else if len(replacedDeps) == 0 && !strings.Contains(stdout, runtimes.PortGuardDoneMarker) {
-				_, writeErr = s.settleGPUChange(ctx, node.ID, mode, nil)
+			} else {
+				orphanCleaned = true
 			}
-			return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %v", exitCode, execErr), writeErr, cleanupErr)
+			// 必须在端口清理完成后再原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存样本。
+			if orphanCleaned || (len(replacedDeps) == 0 && strings.Contains(stdout, runtimes.PortGuardDoneMarker)) {
+				if _, postErr := s.settleGPUChange(cleanCtx, node.ID, mode, nil); postErr != nil {
+					writeErr = errors.Join(writeErr, postErr)
+				}
+			}
+			return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %s", exitCode, redactSecrets(fmt.Sprint(execErr))), writeErr, cleanupErr)
 		}
 		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。
 		var finish context.CancelFunc
@@ -306,8 +313,10 @@ INSERT INTO recipe_deployments (
 		if mode == string(core.ModeLive) {
 			s.bumpNodeEpoch(node.ID)
 			var extraErrs []error
-			if _, writeErr := s.settleGPUChange(ctx, node.ID, mode, replacedDeps); writeErr != nil {
-				extraErrs = append(extraErrs, writeErr)
+			if len(replacedDeps) > 0 {
+				if _, writeErr := s.settleGPUChange(ctx, node.ID, mode, replacedDeps); writeErr != nil {
+					extraErrs = append(extraErrs, writeErr)
+				}
 			}
 			// 远端已受理新进程但后续本地写库事务失败：尽力清理目标端口回收远端孤儿进程（仅当该端口无其他活跃部署占用时执行）。
 			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
@@ -320,6 +329,12 @@ INSERT INTO recipe_deployments (
 				} else {
 					orphanCleaned = true
 					s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "ok", fmt.Sprintf("写库失败后已自动清理节点 %s 端口 %d 孤儿进程", node.ID, port))
+				}
+			}
+			// 必须在端口清理完成后再原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存样本。
+			if orphanCleaned || len(replacedDeps) == 0 {
+				if _, writeErr := s.settleGPUChange(cleanCtx, node.ID, mode, nil); writeErr != nil {
+					extraErrs = append(extraErrs, writeErr)
 				}
 			}
 			if errors.Is(err, ErrNotFound) {
@@ -356,16 +371,40 @@ func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID str
 			return err
 		}
 		defer tx.Rollback()
-		var oldLogs, nodeID, mode string
-		readErr := tx.QueryRowContext(wctx, `SELECT COALESCE(logs_json,'[]'),node_id,mode FROM recipe_deployments WHERE id = ?`, depID).Scan(&oldLogs, &nodeID, &mode)
-		if errors.Is(readErr, sql.ErrNoRows) {
+		var oldLogs, nodeID, mode, status string
+		readErr := tx.QueryRowContext(wctx, `SELECT COALESCE(logs_json,'[]'),node_id,mode,status FROM recipe_deployments WHERE id = ?`, depID).Scan(&oldLogs, &nodeID, &mode, &status)
+		if errors.Is(readErr, sql.ErrNoRows) || (readErr == nil && !core.IsActiveDeploymentStatus(status)) {
 			return errDeploymentNoLongerActive
 		}
 		if readErr != nil {
 			return readErr
 		}
+		var revErr error
 		if _, err := advanceGPURevision(wctx, tx, nodeID, mode); err != nil {
-			return err
+			if !errors.Is(err, ErrConflict) {
+				return err
+			}
+			revErr = err
+		}
+		if revErr != nil {
+			// 并发节点停机可能在我们读取与锁节点之间完成了级联停服：重读部署状态，已失活则走温和冲突分支避免误报 500 写库失败。
+			var latestStatus string
+			qErr := tx.QueryRowContext(wctx, `SELECT status FROM recipe_deployments WHERE id = ?`, depID).Scan(&latestStatus)
+			if errors.Is(qErr, sql.ErrNoRows) || (qErr == nil && !core.IsActiveDeploymentStatus(latestStatus)) {
+				return errDeploymentNoLongerActive
+			}
+			if qErr != nil {
+				return qErr
+			}
+			// 节点已离线或移除但部署仍残留活跃态时允许跳过显卡版本推进，继续写回部署终态并回收密钥。
+			var nodeStatus, nodeMode string
+			nErr := tx.QueryRowContext(wctx, `SELECT status, mode FROM pool_nodes WHERE id = ?`, nodeID).Scan(&nodeStatus, &nodeMode)
+			if nErr != nil && !errors.Is(nErr, sql.ErrNoRows) {
+				return nErr
+			}
+			if nErr == nil && (nodeMode != mode || nodeStatus == "running" || nodeStatus == "warm") {
+				return revErr
+			}
 		}
 		var lines []string
 		_ = json.Unmarshal([]byte(oldLogs), &lines)
@@ -447,12 +486,17 @@ func defaultPortForProtocol(protocol string) int {
 	}
 }
 
+// trimSnippet 先执行凭据脱敏再按 Unicode 字符（rune）截断，避免截断中文多字节字符或截断后漏出半截凭据。
 func trimSnippet(s string, maxLen int) string {
-	clean := strings.TrimSpace(strings.ReplaceAll(s, "\r", " "))
-	if len(clean) <= maxLen {
+	clean := strings.TrimSpace(strings.ReplaceAll(redactSecrets(s), "\r", " "))
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) <= maxLen {
 		return clean
 	}
-	return clean[:maxLen] + "..."
+	return string(runes[:maxLen]) + "..."
 }
 
 // 自动选卡在锁竞争时跳过忙卡。仅在未下发任何命令前重选，显式指定节点不顺延。

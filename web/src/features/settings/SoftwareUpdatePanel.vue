@@ -20,9 +20,14 @@ const route = useRoute();
 const section = ref<HTMLElement | null>(null);
 const confirmTag = ref("");
 const {
-  query, status, activeInstall, verifyingRequest, checking, checkError, waiting,
+  query, status, activeInstall, verifyingRequest, verifyTargetTag, verifyUnconfirmed, checking, checkError, waiting,
   checkNow: requestCheck, startInstallVerification, stopInstallVerification
 } = usePanelUpdates();
+
+// 仅将无响应(0)与反代网关断连(502/504)视为面板重启断连；服务端明确返回的 500/503 携带真实业务原因须直接展示。
+function isUpdateDisconnectError(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 0 || error.status === 502 || error.status === 504);
+}
 function focusUpdate() {
   void nextTick(() => {
     if (route.hash !== "#software-updates") return;
@@ -43,17 +48,17 @@ const install = useMutation({
     return apiFetch<PanelUpdateStatus>(updateEndpoint + "/install", { method: "POST", body: { tag } });
   },
   onSuccess: async (result) => {
-    stopInstallVerification();
+    stopInstallVerification(true);
     await client.cancelQueries({ queryKey });
     client.setQueryData(queryKey, result);
   },
-  onError: async (error) => {
-    // 服务可能在响应抵达浏览器前重启。只重读状态并连续复核，避免旧缓存或单次瞬态空闲误报并解锁重复提交。
-    if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) {
+  onError: async (error, tag) => {
+    // 仅在网络无响应或网关断连(0/502/504)时进入断连复核；后端明确返回的 500/503 直接展示原始错误原因。
+    if (isUpdateDisconnectError(error)) {
       await client.cancelQueries({ queryKey });
-      startInstallVerification();
+      startInstallVerification(tag);
     } else {
-      stopInstallVerification();
+      stopInstallVerification(true);
     }
     await query.refetch();
   },
@@ -80,15 +85,17 @@ const badge = computed(() => {
 });
 const installError = computed(() => {
   const error = install.error.value;
-  if (error instanceof ApiError && (error.status === 0 || error.status >= 500)) {
-    if (!waiting.value && !query.isError.value && status.value?.install_state === "idle") {
-      return "连接曾中断。服务目前没有记录到安装任务，可重新检查版本后再试。";
+  if (isUpdateDisconnectError(error)) {
+    if (!waiting.value && !query.isError.value && verifyUnconfirmed.value) {
+      const target = verifyTargetTag.value ? `版本 ${verifyTargetTag.value} 的` : "";
+      return `连接曾中断。服务目前没有记录到${target}安装任务，可重新检查版本后再试。`;
     }
     return "";
   }
   return error?.message;
 });
 function checkNow() {
+  stopInstallVerification(true);
   install.reset();
   requestCheck();
 }
@@ -100,7 +107,7 @@ function confirmInstall() {
     confirmTag.value = "";
     return;
   }
-  stopInstallVerification();
+  stopInstallVerification(true);
   install.mutate(confirmTag.value);
 }
 function reloadPanel() {

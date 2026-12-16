@@ -143,6 +143,21 @@ func (b *colabRuntimeBridge) stopCLIVerification() {
 	}
 }
 
+// accountCLIForVerifiedOp 加载原生 CLIProfile 供随后立即在单次 .nexus-operation.lock 内重验 whoAmI 的路径使用：
+// 始终绕过 60 秒身份核验缓存结论；正常路径从账号服务实时重读目录与代理，同时兼容白盒测试夹具手工注入的轻量缓存项（dir == ""）。
+func (b *colabRuntimeBridge) accountCLIForVerifiedOp(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
+	if b.accounts == nil || accountID == "" {
+		return nil, nil
+	}
+	b.cliVerifyMu.Lock()
+	if cached, ok := b.cliVerifyCache[accountID]; ok && cached.profile != nil && cached.dir == "" && time.Now().Before(cached.expiresAt) {
+		b.cliVerifyMu.Unlock()
+		return cached.profile, nil
+	}
+	b.cliVerifyMu.Unlock()
+	return b.accountCLIUnverifiedFast(ctx, accountID)
+}
+
 // accountCLIUnverifiedFast 供已有存活复用隧道的热路径快速加载原生 CLIProfile，跳过外部 WhoAmI 联网往返。
 func (b *colabRuntimeBridge) accountCLIUnverifiedFast(ctx context.Context, accountID string) (*colab.CLIProfile, error) {
 	if b.accounts == nil || accountID == "" {
@@ -225,7 +240,7 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			return nil, errors.New("0 CU 档位只支持直连申请标准 T4")
 		}
 	}
-	var lastCapacityErr error = colab.ErrNoCapacity
+	var lastCapacityErr error
 	for i, accel := range accels {
 		if err := ctx.Err(); err != nil {
 			skipCardAttempts(req, accels, i, "当前出口已取消，尚未开始此档申请")
@@ -257,16 +272,19 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 				attempt.failed(resolveErr, false)
 				return nil, resolveErr
 			}
-			attempt.failed(err, !attempt.receipt.StopRetry && !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity))
-			if attempt.receipt.StopRetry && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrCLIProxyFailed)) {
+			canFallbackTier := !req.ZeroCUT4 && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrAcceleratorRejected))
+			attempt.failed(err, !attempt.receipt.StopRetry && canFallbackTier)
+			if attempt.receipt.StopRetry && (canFallbackTier || errors.Is(err, colab.ErrCLIProxyFailed)) {
 				if req.OnReviewClaim != nil {
 					return nil, fmt.Errorf("%w：同批已有实例、账号受限或待核对，暂停该账号追加申请", colab.ErrRuntimeCleanupUnconfirmed)
 				}
 				return nil, errors.New("同批已有实例、账号受限或待核对，暂停追加申请")
 			}
 		}
-		if !req.ZeroCUT4 && errors.Is(err, colab.ErrNoCapacity) {
+		if !req.ZeroCUT4 && (errors.Is(err, colab.ErrNoCapacity) || errors.Is(err, colab.ErrAcceleratorRejected)) {
 			if errors.Is(err, colab.ErrCLITimeoutNoAllocation) {
+				lastCapacityErr = err
+			} else if !errors.Is(lastCapacityErr, colab.ErrCLITimeoutNoAllocation) {
 				lastCapacityErr = err
 			}
 			continue
@@ -300,6 +318,9 @@ func allocateCLIForIdentity(ctx context.Context, cli *colab.CLIProfile, req race
 			DiskTotalGB: spec.DiskGB, CUPerHour: spec.CUPerHour, Mode: string(core.ModeLive),
 			CLISessionName: session.Name, ColabEndpoint: session.Endpoint, AllocatedRegion: req.RegionLabel,
 		}, nil
+	}
+	if lastCapacityErr == nil {
+		return nil, colab.ErrNoCapacity
 	}
 	return nil, lastCapacityErr
 }
@@ -357,6 +378,24 @@ func (b *colabRuntimeBridge) releaseAdoptedCLI(ctx context.Context, cli *colab.C
 		return false, fmt.Errorf("%w: %w", pool.ErrStopNotVerified, err)
 	}
 	return true, nil
+}
+
+// releaseCLIVerified 在单次账号锁内先核对登记邮箱一致再查找会话与执行停卡，避免外部切号误报已停机。
+func releaseCLIVerified(ctx context.Context, cli *colab.CLIProfile, registeredEmail string, req pool.ReleaseRuntimeRequest) (bool, error) {
+	session, err := cli.FindSessionVerified(ctx, req.ColabEndpoint, registeredEmail)
+	if err != nil {
+		return false, err
+	}
+	if session == nil {
+		return req.EnforceDoubleCheck, nil
+	}
+	if session.Name == "" || (req.CLISessionName != "" && req.CLISessionName != session.Name) {
+		return false, fmt.Errorf("%w: 本账号的 CLI 环境没有该实例的匹配会话", pool.ErrStopNotVerified)
+	}
+	if err := cli.StopVerified(ctx, session.Name, session.Endpoint, registeredEmail); err != nil {
+		return false, err
+	}
+	return req.EnforceDoubleCheck, nil
 }
 
 func releaseCLI(ctx context.Context, cli *colab.CLIProfile, req pool.ReleaseRuntimeRequest) (bool, error) {

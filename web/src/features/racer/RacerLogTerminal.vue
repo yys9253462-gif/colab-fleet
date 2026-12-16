@@ -26,6 +26,7 @@ const props = defineProps<{
   peakConcurrency?: number;
   queued?: boolean;
   draining?: boolean;
+  pendingWinner?: boolean;
   waitingLabel?: string;
   /** 最近一条活跃任务的创建时间（用于实时计时） */
   activeStartedAt?: string;
@@ -506,7 +507,7 @@ watch(
     </div>
 
     <div v-if="(runningCount ?? 0) > 0" class="terminal-progress">
-      <span class="terminal-target"><Activity aria-hidden="true" />{{ waitingLabel || (draining ? "收尾中" : queued ? "任务排队中" : "竞速中") }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
+      <span class="terminal-target"><Activity aria-hidden="true" />{{ waitingLabel || (draining && pendingWinner ? "胜卡待登记" : draining ? "收尾中" : queued ? "任务排队中" : "竞速中") }}{{ activeSummary ? ` · ${activeSummary}` : "" }}</span>
       <span class="terminal-meter num-tabular"
         title="当前并发是该任务此刻在途的申请数，峰值是该任务同时在途的最高申请数">
         <strong>{{ inFlight == null ? "当前并发待更新" : `当前并发 ${inFlight} 路` }}</strong>

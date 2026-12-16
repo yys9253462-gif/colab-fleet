@@ -8,7 +8,8 @@ import (
 )
 
 const (
-	cliTimeoutRecheckBudget  = 90 * time.Second
+	// 覆盖 60 秒跨时间窗采样及最多 9 次只读命令与 2 次换路的时间预算上限。
+	cliTimeoutRecheckBudget  = 60*time.Second + 11*cliReadWindow
 	cliTimeoutSampleInterval = 20 * time.Second
 )
 
@@ -32,9 +33,22 @@ type cliBillingBaseline struct {
 	rate  float64
 }
 
+// isCLIUsagePassthroughErr 判断用量读取错误是否属于认证失效、账单受限、代理中断或上下文终止，
+// 这类明确错误必须原样透传，绝不能抹平为普通用量滞后重读。
+func isCLIUsagePassthroughErr(err error) bool {
+	return errors.Is(err, ErrAuth) ||
+		errors.Is(err, ErrBillingRestricted) ||
+		errors.Is(err, ErrCLIProxyFailed) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
 func (r *cliRecheckReader) readUsage(ctx context.Context) (*CCUInfo, error) {
 	out, err := r.run(ctx, "usage")
 	if err != nil {
+		if isCLIUsagePassthroughErr(err) {
+			return nil, err
+		}
 		return nil, errCLIUsageUnavailable
 	}
 	info, err := parseCLIUsage(out)
@@ -52,6 +66,9 @@ func (r *cliRecheckReader) billingBaseline(ctx context.Context, rows []CLIListed
 func (r *cliRecheckReader) readBaseline(ctx context.Context, rows []CLIListedSession, knownAnonymous bool) (*cliBillingBaseline, error) {
 	info, err := r.readUsage(ctx)
 	if err != nil {
+		if isCLIUsagePassthroughErr(err) {
+			return nil, err
+		}
 		return nil, errors.Join(ErrAllocationPreflight, ErrCLIUsageRead)
 	}
 	if _, err := LegacyInventoryEndpoints(info, CLIAssignments(rows)); err != nil {
@@ -85,12 +102,22 @@ func (r *cliRecheckReader) checkTimeout(ctx context.Context, rows []CLIListedSes
 	var conflict error
 	for i := 0; i < 4; i++ {
 		if i > 0 {
-			timer := time.NewTimer(time.Until(start.Add(time.Duration(i) * interval)))
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return rows, false, ctx.Err()
-			case <-timer.C:
+			if interval > 0 {
+				wait := time.Until(start.Add(time.Duration(i) * interval))
+				minGap := interval / 2
+				if minGap <= 0 {
+					minGap = time.Millisecond
+				}
+				if wait < minGap {
+					wait = minGap
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return rows, false, ctx.Err()
+				case <-timer.C:
+				}
 			}
 			var err error
 			rows, err = r.sessions(ctx)

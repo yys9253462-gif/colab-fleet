@@ -38,13 +38,16 @@ func (s *Service) persistWinnerNode(
 	}
 	encToken := ""
 	tokenExpiresAt := ""
+	var encErr error
 	if w.res.ProxyToken != "" {
-		enc, encErr := s.encryptWinnerProxyToken(w.res.ProxyToken)
-		if encErr != nil {
-			return "", fmt.Errorf("%w: %w", errWinnerEncryption, encErr)
+		// 先尝试加密并暂存错误：若胜卡已被同步纳管进 pool_nodes，合并更新可直接保留既有密文，不因保险箱故障阻断已入池节点。
+		enc, err := s.encryptWinnerProxyToken(w.res.ProxyToken)
+		if err != nil {
+			encErr = fmt.Errorf("%w: %w", errWinnerEncryption, err)
+		} else {
+			encToken = enc
+			tokenExpiresAt = w.res.ProxyTokenExpiresAt
 		}
-		encToken = enc
-		tokenExpiresAt = w.res.ProxyTokenExpiresAt
 	}
 	zeroCUFlag := 0
 	var refreshedRate any
@@ -87,8 +90,14 @@ func (s *Service) persistWinnerNode(
 			if req.MaxAttempts == 0 && !req.ZeroCUT4 {
 				guard = "(" + guard + " OR (status='cancelled' AND finished_at IS NULL AND max_attempts=0 AND zero_cu_t4=0 AND owner_id<>''))"
 			}
+			// 若首胜后仍有被中断创建请求待延迟补查，保留 finished_at 为 NULL 以维持集群执行权续租与跨副本清理保护，
+			// 待补查释放与告警日志全部落盘后再由最终 persistTaskState 写入结束时间。
+			var winnerFinishedAt any = nowISO
+			if len(w.delayedWeb) > 0 {
+				winnerFinishedAt = nil
+			}
 			result, err := tx.ExecContext(ctx, `UPDATE racer_tasks SET status='succeeded', winner_account_id=?, winner_node_id=?, winner_gpu_type=?, winner_vram_gb=?, finished_at=?,review_json=COALESCE(NULLIF(?,''),review_json)
-				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+guard, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, nowISO, w.afterCommit, taskID, s.eventSource)
+				WHERE id=? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND `+guard, w.account.id, id, w.res.GPUType, w.res.VerifiedVRAMGB, winnerFinishedAt, w.afterCommit, taskID, s.eventSource)
 			if err != nil {
 				return err
 			}
@@ -180,6 +189,9 @@ func (s *Service) persistWinnerNode(
 				return err
 			}
 		}
+		if encErr != nil {
+			return encErr
+		}
 		_, execErr := tx.ExecContext(
 			ctx,
 			`INSERT INTO pool_nodes (
@@ -250,7 +262,7 @@ func (s *Service) persistTaskState(
 				     downgrade_rejections = ?, cooldown_skips = ?,
 				     logs_json = ?, logs_tail_json = ?, finished_at = ?
 				 WHERE id = ? AND (owner_id=? OR (owner_id='' AND suspend_requested=0)) AND (status IN `+ActiveTaskStatusesSQL+` OR status=? OR (status='cancelled' AND ?='failed'))
-                    AND NOT (status='cancelled' AND `+pendingWinnerSQL+`)
+                    AND NOT (status='cancelled' AND `+PendingWinnerSQL+`)
                     AND NOT (status='cancelled' AND finished_at IS NOT NULL AND logs_json LIKE '%"type":"release_unconfirmed"%')`,
 				status, winAcc, winNode, winGPU, winVRAM,
 				cancelledPeers, releasedDuplicates, downgradeRejects, cooldownSkips,
@@ -312,11 +324,11 @@ func (s *Service) persistTaskState(
 
 func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	var (
-		t                                   RacerTaskOut
-		accJSON, gpuJSON, regJSON, logsJSON string
-		probeConcurrency, includeDirectInt  int
-		winAcc, winNode, winGPU, finAt      sql.NullString
-		winVRAM                             sql.NullFloat64
+		t                                                  RacerTaskOut
+		accJSON, gpuJSON, regJSON, logsJSON, logsTailJSON string
+		probeConcurrency, includeDirectInt                 int
+		winAcc, winNode, winGPU, finAt                     sql.NullString
+		winVRAM                                            sql.NullFloat64
 	)
 	err := rows.Scan(
 		&t.ID, &t.Name, &t.Status, &accJSON, &gpuJSON,
@@ -325,7 +337,7 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 		&winAcc, &winNode, &winGPU, &winVRAM,
 		&t.CancelledPeersCount, &t.ReleasedDuplicatesCount,
 		&t.DowngradeRejections, &t.CooldownSkips,
-		&t.autoKeepAlive, &t.keepAliveIntervalSec, &t.ZeroCUT4, &logsJSON, &t.Mode, &t.CreatedAt, &finAt, &t.PendingWinner,
+		&t.autoKeepAlive, &t.keepAliveIntervalSec, &t.ZeroCUT4, &logsJSON, &logsTailJSON, &t.Mode, &t.CreatedAt, &finAt, &t.PendingWinner,
 	)
 	if err != nil {
 		return RacerTaskOut{}, err
@@ -340,7 +352,13 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	_ = json.Unmarshal([]byte(accJSON), &t.AccountIDs)
 	_ = json.Unmarshal([]byte(gpuJSON), &t.GPUPriority)
 	_ = json.Unmarshal([]byte(regJSON), &t.RegionCodes)
-	_ = json.Unmarshal([]byte(logsJSON), &t.Logs)
+	if err := json.Unmarshal([]byte(logsJSON), &t.Logs); err != nil {
+		// 主日志损坏时回退读取 logs_tail_json，防止重启恢复丢失最后时间戳与尾部日志并在刷库时覆盖销毁。
+		t.Logs = nil
+		if strings.TrimSpace(logsTailJSON) != "" {
+			_ = json.Unmarshal([]byte(logsTailJSON), &t.Logs)
+		}
+	}
 	if t.AccountIDs == nil {
 		t.AccountIDs = []string{}
 	}

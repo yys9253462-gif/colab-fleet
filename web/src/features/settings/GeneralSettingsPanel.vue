@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { formatBytes } from "@/shared/utils/format";
+import { normalizePreflightScore, resolvePreflightGrade } from "@/shared/utils/preflightGrade";
 import { computed } from "vue";
 import { useRouter } from "vue-router";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { Activity, Compass, Database, Globe, LockKeyhole, Monitor, Moon, Rows2, Rows3, SlidersHorizontal, Sun } from "lucide-vue-next";
+import { Activity, Compass, Database, Globe, LockKeyhole, Monitor, Moon, RefreshCw, Rows2, Rows3, SlidersHorizontal, Sun } from "lucide-vue-next";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import StatusBadge from "@/shared/components/StatusBadge.vue";
@@ -19,14 +20,12 @@ const ui = useUiStore();
 const queryClient = useQueryClient();
 const preflightQuery = useQuery({
   queryKey: ["system-preflight"],
-  queryFn: () => apiFetch<components["schemas"]["PreflightReportOut"]>("/api/system/preflight"),
+  queryFn: ({ signal }) => apiFetch<components["schemas"]["PreflightReportOut"]>("/api/system/preflight", { signal }),
   staleTime: 30_000
 });
 
-const preflightScore = computed(() => {
-  const raw = preflightQuery.data.value?.ready_score;
-  return typeof raw === "number" && Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw))) : null;
-});
+const preflightScore = computed(() => normalizePreflightScore(preflightQuery.data.value?.ready_score));
+const preflightGrade = computed(() => (preflightScore.value === null ? null : resolvePreflightGrade(preflightScore.value)));
 
 const onboardingWrites = useIsMutating({ mutationKey: onboardingProgressKey });
 const restoreOnboardingMutation = useMutation({
@@ -168,7 +167,7 @@ const restoreOnboardingMutation = useMutation({
     <section class="nexus-card status-panel lg:col-span-2">
       <div class="status-readings">
         <div class="score-tile">
-          <div class="score-gauge nexus-display" :class="{ warning: preflightScore !== null && preflightScore < 85, danger: preflightScore !== null && preflightScore < 60 }"
+          <div class="score-gauge nexus-display" :class="preflightGrade?.gaugeClass || ''"
             :style="{ '--score': (preflightScore ?? 0) + '%' }" :aria-label="preflightScore === null ? '尚无体检评分' : '体检评分 ' + preflightScore">
             <strong>{{ preflightScore ?? "—" }}</strong>
           </div>
@@ -181,26 +180,32 @@ const restoreOnboardingMutation = useMutation({
           <div class="flex flex-wrap items-center gap-2">
             <StatusBadge
               :label="
-                preflightScore === null
-                  ? (preflightQuery.isError.value ? '读取失败' : '读取中')
-                  : preflightScore >= 85
-                    ? '基线优秀'
-                    : preflightScore >= 60
-                      ? '建议关注'
-                      : '存在隐患'
+                preflightGrade
+                  ? preflightGrade.shortLabel
+                  : preflightQuery.isError.value
+                    ? '读取失败'
+                    : '读取中'
               "
               :tone="
-                preflightScore === null
-                  ? 'neutral'
-                  : preflightScore >= 85
-                    ? 'success'
-                    : preflightScore >= 60
-                      ? 'warning'
-                      : 'danger'
+                preflightGrade
+                  ? preflightGrade.badgeTone
+                  : preflightQuery.isError.value
+                    ? 'danger'
+                    : 'neutral'
               "
               size="xs"
               dot
             />
+            <button
+              v-if="preflightQuery.isError.value"
+              type="button"
+              :disabled="preflightQuery.isFetching.value"
+              class="inline-flex items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/10 px-2.5 py-0.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+              @click="void preflightQuery.refetch()"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'motion-safe:animate-spin': preflightQuery.isFetching.value }" />
+              {{ preflightQuery.isFetching.value ? "重试中..." : "重试体检" }}
+            </button>
             <button
               v-if="(preflightQuery.data.value?.expiring_soon_cu ?? 0) > 0"
               type="button"
@@ -328,6 +333,7 @@ const restoreOnboardingMutation = useMutation({
   background: conic-gradient(var(--tone) var(--score), #ffffff2e var(--score));
   padding: .3125rem;
 }
+.score-gauge.good { --tone: #7dd3fc; }
 .score-gauge.warning { --tone: #ffcb76; }
 .score-gauge.danger { --tone: #ff8ea6; }
 .score-gauge strong {

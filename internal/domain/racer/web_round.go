@@ -46,6 +46,15 @@ func (w *WebRound) Blocked(account string) bool {
 	return w.incomplete[account]
 }
 
+func (w *WebRound) hasRecheck(account string) bool {
+	if w == nil {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.recheck[account]
+}
+
 func (w *WebRound) Assigned(account, ep string) {
 	if w == nil || ep == "" {
 		return
@@ -66,8 +75,8 @@ func (w *WebRound) Known(account, ep string) bool {
 	return w.endpoints[[2]string{account, ep}]
 }
 
-// ExplainsCountLag 只允许同轮、同账号、基线之外的已知端点解释一次计数差。
-// 未列出的端点可解释计数偏多，已列出的端点可解释计数偏少，不能从两个方向重复抵扣。
+// ExplainsCountLag 只允许同轮、同账号、基线之外的已知端点解释同方向的计数差。
+// 未列出的已知端点数量可覆盖偏多计数（delta > 0），已列出的已知端点数量可覆盖偏少计数（delta < 0），严格禁止双向抵扣。
 // 此结果仅用于抑制即时误报，不能用于闭合线索、认领或释放。
 func (w *WebRound) ExplainsCountLag(id string, base *ReviewSnapshot, seen map[string]bool, count int) bool {
 	if w == nil || base == nil || base.Uncertain || count < 0 || count == len(seen) {
@@ -77,17 +86,18 @@ func (w *WebRound) ExplainsCountLag(id string, base *ReviewSnapshot, seen map[st
 	defer w.mu.RUnlock()
 	delta := count - len(seen)
 	missing := delta > 0
+	avail := 0
 	for key := range w.endpoints {
 		if key[0] != id || seen[key[1]] == missing || slices.Contains(base.Endpoints, key[1]) {
 			continue
 		}
-		if missing {
-			delta--
-		} else {
-			delta++
-		}
+		avail++
 	}
-	return delta == 0
+	need := delta
+	if need < 0 {
+		need = -need
+	}
+	return avail >= need
 }
 
 // Recheck 保留不完整申请的线索。限流或同轮胜出取消补查不等于已确认未分配。

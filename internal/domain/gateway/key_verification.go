@@ -195,7 +195,11 @@ func (s *Service) allowRPM(keyID string, limit int) (bool, int) {
 	cutoff := now.Add(-time.Minute)
 	s.rpmMu.Lock()
 	defer s.rpmMu.Unlock()
-	if now.Sub(s.rpmLastSweep) >= rpmWindowSweepInterval || len(s.rpmWindows) > 128 {
+	sweepInterval := rpmWindowSweepInterval
+	if len(s.rpmWindows) > rpmWindowHighWatermark {
+		sweepInterval = rpmWindowHighWatermarkSweepInterval
+	}
+	if now.Sub(s.rpmLastSweep) >= sweepInterval {
 		s.sweepExpiredRPMWindowsLocked(now, cutoff)
 	}
 	ts := s.rpmWindows[keyID]

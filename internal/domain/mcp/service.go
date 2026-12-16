@@ -2,10 +2,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -37,9 +39,13 @@ const (
 	maxUnauthAuditTrackedIPs = 1024
 	// maxAnonAuthAttemptsPerIPPerWindow 单来源 IP 在单窗口内允许触发匿名/无效鉴权尝试的上限（超限后在查库前直接返 429）。
 	maxAnonAuthAttemptsPerIPPerWindow = 60
-	// maxIdentifiedRejectAuditPerKeyPerWindow 已识别过期密钥 401 或 403/429 拒绝审计单键每窗口采样上限。
+	// maxAnonAuthInflightPerIP 单来源 IP 同时允许在途查库鉴权的并发槽位上限，防止突发并发穿透前置限流。
+	maxAnonAuthInflightPerIP = 8
+	// maxJSONRPCIDBytes 限制 JSON-RPC 2.0 请求编号 id 的最大字节数（字符串及数字均受此上限保护，防止响应反射放大）。
+	maxJSONRPCIDBytes = 256
+	// maxIdentifiedRejectAuditPerKeyPerWindow 已识别过期密钥 401 或已认证 403/429 拒绝审计单键每窗口采样上限。
 	maxIdentifiedRejectAuditPerKeyPerWindow = 10
-	// maxIdentifiedRejectAuditGlobalPerWindow 已识别过期密钥 401 或 403/429 拒绝审计独立全局上限（与匿名 401 桶完全隔离防饿死）。
+	// maxIdentifiedRejectAuditGlobalPerWindow 已识别过期密钥 401 或已认证 403/429 拒绝审计独立全局上限（与匿名桶完全隔离防饿死）。
 	maxIdentifiedRejectAuditGlobalPerWindow = 120
 )
 
@@ -269,12 +275,20 @@ func (l *unauthAuditLimiter) allow(source string) bool {
 	return true
 }
 
-// anonAuthRateLimiter 在 POST /mcp 鉴权查库前按来源 IP 对高频匿名/无效密钥探测实施前置限流。
+type anonAuthBucket struct {
+	windowStart time.Time
+	count       int
+	inflight    int
+}
+
+// anonAuthRateLimiter 在 POST /mcp 鉴权查库前按来源 IP 对高频匿名/无效密钥探测实施前置限流，
+// 并限制单来源同时在途查库的并发槽位，阻断突发高并发扫描同时穿透查库。
 type anonAuthRateLimiter struct {
-	mu       sync.Mutex
-	nowFn    func() time.Time
-	maxPerIP int
-	perIP    map[string]unauthAuditBucket
+	mu          sync.Mutex
+	nowFn       func() time.Time
+	maxPerIP    int
+	maxInflight int
+	perIP       map[string]anonAuthBucket
 }
 
 func newAnonAuthRateLimiter(maxPerIP int) *anonAuthRateLimiter {
@@ -282,8 +296,9 @@ func newAnonAuthRateLimiter(maxPerIP int) *anonAuthRateLimiter {
 		maxPerIP = maxAnonAuthAttemptsPerIPPerWindow
 	}
 	return &anonAuthRateLimiter{
-		maxPerIP: maxPerIP,
-		perIP:    make(map[string]unauthAuditBucket),
+		maxPerIP:    maxPerIP,
+		maxInflight: maxAnonAuthInflightPerIP,
+		perIP:       make(map[string]anonAuthBucket),
 	}
 }
 
@@ -294,7 +309,107 @@ func (l *anonAuthRateLimiter) now() time.Time {
 	return time.Now()
 }
 
-// allow 检查来源 IP 当前是否已达到匿名/无效鉴权上限；超限时返回 (false, retryAfterSec) 以在查库前直接拦截。
+// acquire 在进入数据库密钥核验前检查来源 IP 失败配额并申请一个在途并发查库槽位。
+// 放行时返回必须调用的 release(failed) 回调：鉴权通过传 false 释放槽位并清理空桶；鉴权返回 401/403 传 true 原子记失败并释放槽位。
+func (l *anonAuthRateLimiter) acquire(source string) (bool, int, func(failed bool)) {
+	noop := func(bool) {}
+	if l == nil || l.maxPerIP <= 0 {
+		return true, 0, noop
+	}
+	key := strings.TrimSpace(source)
+	if key == "" {
+		key = "unknown"
+	}
+	inflightCap := l.maxInflight
+	if inflightCap <= 0 {
+		inflightCap = maxAnonAuthInflightPerIP
+	}
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, exists := l.perIP[key]
+	if exists {
+		elapsed := now.Sub(b.windowStart)
+		if elapsed >= unauthAuditWindow {
+			b.windowStart = now
+			b.count = 0
+		} else if b.count >= l.maxPerIP {
+			rem := int((unauthAuditWindow - elapsed + time.Second - 1) / time.Second)
+			if rem < 1 {
+				rem = 1
+			}
+			return false, rem, noop
+		}
+		remaining := l.maxPerIP - b.count
+		if b.inflight >= inflightCap || b.inflight >= remaining {
+			return false, 1, noop
+		}
+	} else {
+		if len(l.perIP) >= maxUnauthAuditTrackedIPs {
+			for k, item := range l.perIP {
+				if item.inflight == 0 && now.Sub(item.windowStart) >= unauthAuditWindow {
+					delete(l.perIP, k)
+				}
+			}
+			if len(l.perIP) >= maxUnauthAuditTrackedIPs {
+				// 表满仍优先驱逐无在途请求的最旧窗口条目，避免新攻击源逃逸前置限流。
+				var oldestKey string
+				var oldestTime time.Time
+				for k, item := range l.perIP {
+					if item.inflight > 0 {
+						continue
+					}
+					if oldestKey == "" || item.windowStart.Before(oldestTime) {
+						oldestKey, oldestTime = k, item.windowStart
+					}
+				}
+				if oldestKey == "" {
+					return false, 1, noop
+				}
+				delete(l.perIP, oldestKey)
+			}
+		}
+		b = anonAuthBucket{windowStart: now}
+	}
+	b.inflight++
+	l.perIP[key] = b
+
+	var once sync.Once
+	release := func(failed bool) {
+		once.Do(func() {
+			doneNow := l.now()
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			cur, ok := l.perIP[key]
+			if !ok {
+				if !failed {
+					return
+				}
+				cur = anonAuthBucket{windowStart: doneNow}
+			} else {
+				if cur.inflight > 0 {
+					cur.inflight--
+				}
+				if doneNow.Sub(cur.windowStart) >= unauthAuditWindow {
+					cur.windowStart = doneNow
+					cur.count = 0
+				}
+			}
+			if failed {
+				cur.count++
+			}
+			if cur.count == 0 && cur.inflight == 0 {
+				delete(l.perIP, key)
+				return
+			}
+			l.perIP[key] = cur
+		})
+	}
+	return true, 0, release
+}
+
+// allow 检查来源 IP 当前是否已达到匿名/无效鉴权上限；超限时返回 (false, retryAfterSec)。
 func (l *anonAuthRateLimiter) allow(source string) (bool, int) {
 	if l == nil || l.maxPerIP <= 0 {
 		return true, 0
@@ -312,7 +427,13 @@ func (l *anonAuthRateLimiter) allow(source string) (bool, int) {
 	}
 	elapsed := now.Sub(b.windowStart)
 	if elapsed >= unauthAuditWindow {
-		delete(l.perIP, key)
+		if b.inflight == 0 {
+			delete(l.perIP, key)
+		} else {
+			b.windowStart = now
+			b.count = 0
+			l.perIP[key] = b
+		}
 		return true, 0
 	}
 	if b.count >= l.maxPerIP {
@@ -341,15 +462,17 @@ func (l *anonAuthRateLimiter) recordFailure(source string) {
 	if !exists {
 		if len(l.perIP) >= maxUnauthAuditTrackedIPs {
 			for k, item := range l.perIP {
-				if now.Sub(item.windowStart) >= unauthAuditWindow {
+				if item.inflight == 0 && now.Sub(item.windowStart) >= unauthAuditWindow {
 					delete(l.perIP, k)
 				}
 			}
 			if len(l.perIP) >= maxUnauthAuditTrackedIPs {
-				// 表满仍优先驱逐最旧窗口条目，避免新攻击源逃逸前置限流。
 				var oldestKey string
 				var oldestTime time.Time
 				for k, item := range l.perIP {
+					if item.inflight > 0 {
+						continue
+					}
 					if oldestKey == "" || item.windowStart.Before(oldestTime) {
 						oldestKey, oldestTime = k, item.windowStart
 					}
@@ -359,9 +482,10 @@ func (l *anonAuthRateLimiter) recordFailure(source string) {
 				}
 			}
 		}
-		b = unauthAuditBucket{windowStart: now}
+		b = anonAuthBucket{windowStart: now}
 	} else if now.Sub(b.windowStart) >= unauthAuditWindow {
-		b = unauthAuditBucket{windowStart: now}
+		b.windowStart = now
+		b.count = 0
 	}
 	b.count++
 	l.perIP[key] = b
@@ -418,6 +542,13 @@ func NewService(store *db.Store, opts ...Option) *Service {
 	return s
 }
 
+func (s *Service) acquireAnonAuthAttempt(source string) (bool, int, func(failed bool)) {
+	if s == nil || s.anonAuthLimiter == nil {
+		return true, 0, func(bool) {}
+	}
+	return s.anonAuthLimiter.acquire(source)
+}
+
 func (s *Service) allowAnonAuthAttempt(source string) (bool, int) {
 	if s == nil || s.anonAuthLimiter == nil {
 		return true, 0
@@ -432,7 +563,7 @@ func (s *Service) recordAnonAuthFailure(source string) {
 	s.anonAuthLimiter.recordFailure(source)
 }
 
-// DroppedUnauthAudits 返回因超频限流或非阻塞保护而主动丢弃的匿名未认证 401 审计记录计数。
+// DroppedUnauthAudits 返回因超频限流或非阻塞保护而主动丢弃的匿名未认证（含前置限流 429）审计记录计数。
 func (s *Service) DroppedUnauthAudits() int64 {
 	if s == nil {
 		return 0
@@ -440,7 +571,7 @@ func (s *Service) DroppedUnauthAudits() int64 {
 	return s.droppedUnauthAudits.Load()
 }
 
-// DroppedRejectAudits 返回因采样限流或非阻塞保护而主动丢弃的已识别过期 401 及 403/429 拒绝审计记录计数。
+// DroppedRejectAudits 返回因采样限流或非阻塞保护而主动丢弃的已识别密钥（过期 401 及已认证 403/429）审计记录计数。
 func (s *Service) DroppedRejectAudits() int64 {
 	if s == nil {
 		return 0
@@ -568,7 +699,16 @@ func ToolsSchema() []ToolDefinition {
 				"type": "object",
 				"properties": map[string]any{
 					"min_vram_gb":  map[string]any{"type": "number", "default": 16, "description": "所需最低显存（GB）"},
-					"gpu_priority": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "优先显卡型号顺序，如 [\"G4-Blackwell-96GB\",\"A100-80GB\",\"L4\"]"},
+					"gpu_priority": map[string]any{
+						"type":     "array",
+						"maxItems": maxClaimGPUPriorityItems,
+						"items": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+							"maxLength": maxClaimGPUPriorityItemRunes,
+						},
+						"description": "优先显卡型号顺序（最多 16 项，单项不超过 64 字符，自动去重），如 [\"G4-Blackwell-96GB\",\"A100-80GB\",\"L4\"]",
+					},
 					"holder":       map[string]any{"type": "string", "description": "可选独占锁持有人标识（留空则不加独占锁）"},
 				},
 				"additionalProperties": false,
@@ -686,22 +826,80 @@ func rpcErr(id any, code int, message string) []byte {
 
 // RuntimeMode 统一经由 core.ResolveRuntimeMode 读取当前生效运行模式（优先 runtime_mode，兜底 mode）。
 func (s *Service) RuntimeMode(ctx context.Context) core.RuntimeMode {
-	if s.store == nil || s.store.SQL == nil {
+	if s == nil {
+		return core.ModeLive
+	}
+	if s.store == nil || s.store.Reader() == nil {
 		return s.defaultMode
 	}
 	return core.ResolveRuntimeMode(ctx, s.store.Reader(), s.defaultMode)
 }
 
+// validateJSONRPCID 依据 JSON-RPC 2.0 规范校验请求编号 id：仅允许 null、合法数字（<=256 字节）或不超过 256 字节的字符串，
+// 拒绝布尔/数组/对象及超长载荷，防止响应体垃圾反射绕过。
+func validateJSONRPCID(raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	switch trimmed[0] {
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return json.RawMessage("null"), nil
+		}
+		return nil, errors.New("无效的请求编号 id")
+	case '"':
+		var strID string
+		if err := json.Unmarshal(trimmed, &strID); err != nil {
+			return nil, errors.New("无效的字符串请求编号 id")
+		}
+		if len(strID) > maxJSONRPCIDBytes || len(trimmed) > maxJSONRPCIDBytes*4 {
+			return nil, errors.New("请求编号 id 超出 256 字节上限")
+		}
+		if len(trimmed) <= maxJSONRPCIDBytes+2 {
+			return json.RawMessage(trimmed), nil
+		}
+		return strID, nil
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		if len(trimmed) > maxJSONRPCIDBytes {
+			return nil, errors.New("数字请求编号 id 超出 256 字节上限")
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var num json.Number
+		if err := dec.Decode(&num); err != nil {
+			return nil, errors.New("无效的数字请求编号 id")
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+			return nil, errors.New("无效的数字请求编号 id")
+		}
+		// 保留原始 JSON 数字切片，避免长整数经过 float64 丢失精度。
+		return json.RawMessage(trimmed), nil
+	default:
+		return nil, errors.New("请求编号 id 仅允许 null、数字或字符串")
+	}
+}
+
 // HandleJSONRPC 解析并执行单条 JSON-RPC 2.0 MCP 请求，返回响应字节流及是否为无需回包的通知。
 // 严格遵循 JSON-RPC 2.0：仅当请求对象中完全缺少 "id" 字段时视为通知（返 202 空体）；显式 "id": null 仍视为请求并回显 "id": null。
 func (s *Service) HandleJSONRPC(ctx context.Context, rawBody []byte) ([]byte, bool) {
+	if s == nil {
+		return rpcErr(nil, -32000, "MCP 服务尚未初始化，请稍后重试"), false
+	}
 	var req rpcRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		return rpcErr(nil, -32700, "JSON-RPC 报文解析失败，请检查请求体格式"), false
 	}
 	hasID := len(req.ID) > 0
-	// 外层解码已校验 JSON。保留原编号，避免长整数经过 float64 丢失精度。
-	idVal := req.ID
+	var idVal any
+	if hasID {
+		var idErr error
+		idVal, idErr = validateJSONRPCID(req.ID)
+		if idErr != nil {
+			return rpcErr(nil, -32600, "无效的 JSON-RPC 2.0 请求编号 id（仅允许 null、数字或不超过 256 字节的字符串）"), false
+		}
+	}
 	if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
 		return rpcErr(idVal, -32600, "无效的 JSON-RPC 2.0 请求（缺少 jsonrpc=2.0 或 method）"), false
 	}
@@ -753,10 +951,8 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 		return rpcErr(id, ErrCodeForbidden, fmt.Sprintf("当前密钥仅拥有只读 MCP 权限（mcp_read），禁止调用写操作或远端触达工具「%s」，请更换包含完整 mcp 作用域的密钥", sanitizeAuditMethod(toolName)))
 	}
 
-	if IsWriteTool(toolName) {
-		if err := validateWriteArguments(toolName, params.Arguments); err != nil {
-			return rpcOK(id, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": err.Error()}}})
-		}
+	if err := validateToolArguments(toolName, params.Arguments); err != nil {
+		return rpcOK(id, map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": err.Error()}}})
 	}
 	var data map[string]any
 	var err error
@@ -790,9 +986,10 @@ func (s *Service) handleToolCall(ctx context.Context, id any, rawParams json.Raw
 	}
 
 	if err != nil {
+		safeMsg := sanitizeToolError(toolName, err)
 		return rpcOK(id, map[string]any{
 			"isError": true,
-			"content": []map[string]any{{"type": "text", "text": err.Error()}},
+			"content": []map[string]any{{"type": "text", "text": safeMsg}},
 		})
 	}
 	pretty, _ := json.MarshalIndent(data, "", "  ")
@@ -842,17 +1039,22 @@ func (s *Service) recordMCPAudit(ctx context.Context, keyID, method string, stat
 }
 
 func (s *Service) recordMCPAuditWithSource(ctx context.Context, clientSource, keyID, method string, statusCode int, latencyMS int64, errMsg string) {
+	if s == nil {
+		return
+	}
 	cleanKeyID := strings.ReplaceAll(strings.ToValidUTF8(strings.TrimSpace(keyID), ""), "\x00", "")
 	cleanSource := strings.TrimSpace(clientSource)
 
-	isAnonUnauth := statusCode == http.StatusUnauthorized && cleanKeyID == ""
+	// 所有未识别身份的匿名拒绝与前置限流（401/403/429 且 cleanKeyID == ""）统一归入匿名限流桶，
+	// 确保 s.deniedAudit 仅服务于已识别密钥（cleanKeyID != ""）的 403/429 审计，杜绝无凭证洪峰饿死已认证安全审计。
+	isAnonUnauth := cleanKeyID == "" && (statusCode == http.StatusUnauthorized || statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden)
 	isExpiredKey := statusCode == http.StatusUnauthorized && cleanKeyID != ""
-	isDeniedOrLimited := statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests
+	isDeniedOrLimited := cleanKeyID != "" && (statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests)
 	isSampledReject := isAnonUnauth || isExpiredKey || isDeniedOrLimited
 
 	switch {
 	case isAnonUnauth:
-		// 匿名未认证 401 独立走来源 IP + 全局 30/min 限流池，绝不与已识别过期密钥共用配额。
+		// 匿名未认证 401 与无凭证前置限流 429 独立走来源 IP + 全局 30/min 匿名限流池，绝不消耗已识别拒绝桶配额。
 		if s.unauthAudit != nil && !s.unauthAudit.allow(cleanSource) {
 			s.droppedUnauthAudits.Add(1)
 			return
@@ -864,13 +1066,8 @@ func (s *Service) recordMCPAuditWithSource(ctx context.Context, clientSource, ke
 			return
 		}
 	case isDeniedOrLimited:
-		// 403 越权与 429 限流重放纳入独立采样限流，防止高频刷爆审计表或挤丢正常推理计量。
-		limitKey := cleanSource
-		if cleanKeyID != "" {
-			limitKey = fmt.Sprintf("key:%s:%d", cleanKeyID, statusCode)
-		} else {
-			limitKey = fmt.Sprintf("ip:%s:%d", cleanSource, statusCode)
-		}
+		// 已识别密钥的 403 越权与 429 限流纳入独立采样限流，防止高频刷爆审计表或挤丢正常推理计量。
+		limitKey := fmt.Sprintf("key:%s:%d", cleanKeyID, statusCode)
 		if s.deniedAudit != nil && !s.deniedAudit.allow(limitKey) {
 			s.droppedRejectAudits.Add(1)
 			return
@@ -878,8 +1075,8 @@ func (s *Service) recordMCPAuditWithSource(ctx context.Context, clientSource, ke
 	}
 
 	cleanMethod := sanitizeAuditMethod(method)
-	// 按字符截断错误信息并剥离 \x00：防止非法 UTF-8 或空字节导致 PostgreSQL 拒绝审计写入。
-	cleanErr := truncateValidUTF8(errMsg, maxMCPAuditErrRunes)
+	// 审计落库前统一执行凭据/连接串脱敏、空字节剥离与按字符截断，杜绝明文凭据残留及非法 UTF-8。
+	cleanErr := truncateValidUTF8(redactSensitiveErrorText(errMsg), maxMCPAuditErrRunes)
 
 	auditTimeout := 3 * time.Second
 	if isSampledReject && s.logRequest == nil {

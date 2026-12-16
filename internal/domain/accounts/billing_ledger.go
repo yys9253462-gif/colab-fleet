@@ -124,40 +124,7 @@ func reconcileLiveCUBalanceTx(
 			deltaConsumed := -diff
 			batches.Deduct(deltaConsumed)
 			if recordLedger && curBal > 0 && deltaConsumed > LiveBalanceSyncLedgerMinDelta {
-				previous, err := previousBalanceObservation(ctx, tx, accountID)
-				if err != nil {
-					return 0, err
-				}
-				// PostgreSQL's legacy batch columns use single precision. Retain
-				// the observed four-decimal amount when the batch differs only by
-				// that exact conversion. Local grants and settlements still count.
-				if !previous.at.IsZero() && curBal == round4(float64(float32(previous.balance))) {
-					curBal = previous.balance
-					deltaConsumed = round4(curBal - target)
-				}
-				elapsed := now.Sub(previous.at)
-				rate := math.Max(previous.rate, officialRate)
-				var delayedCard *stoppedBillingCandidate
-				// 两次观测均无在用卡时，除了检查本次观测区间内新建并停机的唯一卡外，
-				// 还必须回溯 72 小时停机保护窗（优先匹配存在未抵消停机估算冲回的唯一停机卡），
-				// 避免单卡停机估算后因中途同步推进观测时间、谷歌延迟出账时真实消耗掉入未确认余额调整。
-				if rate == 0 && !previous.at.IsZero() && elapsed >= 0 {
-					delayedCard, err = lookupStoppedNodeForDelayedBillingTx(ctx, tx, accountID, previous.at, now, deltaConsumed)
-					if err != nil {
-						return 0, err
-					}
-					if delayedCard != nil {
-						rate = delayedCard.rate
-					}
-				}
-				limit := rate*(elapsed+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
-				if delayedCard != nil && deltaConsumed > LiveBalanceSyncLedgerMinDelta && deltaConsumed <= delayedCard.maxAllowed {
-					loggedConsumed, err = writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), delayedCard)
-				} else if deltaConsumed > LiveBalanceSyncLedgerMinDelta && !previous.at.IsZero() && elapsed >= 0 && rate > 0 && deltaConsumed <= limit {
-					loggedConsumed, err = writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), nil)
-				} else if deltaConsumed > LiveBalanceSyncLedgerMinDelta {
-					err = writeAccountBalanceAdjustment(ctx, tx, accountID, curBal, target, nowISO)
-				}
+				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, curBal, target, officialRate, true, now, nowISO)
 				if err != nil {
 					return 0, err
 				}
@@ -166,10 +133,9 @@ func reconcileLiveCUBalanceTx(
 		if err := batches.SaveChanges(ctx, tx); err != nil {
 			return 0, err
 		}
-	} else if target > 0 {
-		// 历史批次可能已被全部清理为空（此时账号余额为 0，而累计授信保留着历史总额），
-		// 需按超出原余额的实际新增额度写入 newGrant，确保清批后新充值准确累加到累计授信；
-		// 对于尚未拆批的历史裸余额账号，仅计入超出原裸余额的新增部分，避免重复叠加。
+	} else {
+		// 历史批次可能已被全部清理为空，也可能是尚未拆批的裸余额历史/迁移导入账号。
+		// 无论官方余额是否降至 0，均先核对较原裸余额的下降额并按统一规则记入实扣或未确认调整流水。
 		var oldBalance, oldTotalGranted float64
 		if err := tx.QueryRowContext(
 			ctx,
@@ -178,27 +144,36 @@ func reconcileLiveCUBalanceTx(
 		).Scan(&oldBalance, &oldTotalGranted); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return 0, err
 		}
-		newGrant = round4(math.Max(0, target-round4(math.Max(0, oldBalance))))
-		if recordLedger && newGrant > 0 {
-			offset, err := offsetUnbilledSettlementsTx(ctx, tx, accountID, newGrant, nowISO)
+		oldBal := round4(math.Max(0, oldBalance))
+		if recordLedger && oldBal > 0 && round4(oldBal-target) > LiveBalanceSyncLedgerMinDelta {
+			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, oldBal, target, officialRate, false, now, nowISO)
 			if err != nil {
 				return 0, err
 			}
-			newGrant = round4(math.Max(0, newGrant-offset))
 		}
-		batchNote := "谷歌官方首次同步余额"
-		if oldTotalGranted > 0 && newGrant == 0 {
-			batchNote = "谷歌官方余额回补同步"
-		} else if oldTotalGranted > 0 {
-			batchNote = "谷歌官方余额增额同步"
-		}
-		if _, err := tx.ExecContext(
-			ctx,
-			`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			"batch-"+uuid.NewString()[:10], accountID, target, target, nowISO, expiresISO, batchNote,
-		); err != nil {
-			return 0, err
+		if target > 0 {
+			newGrant = round4(math.Max(0, target-oldBal))
+			if recordLedger && newGrant > 0 {
+				offset, err := offsetUnbilledSettlementsTx(ctx, tx, accountID, newGrant, nowISO)
+				if err != nil {
+					return 0, err
+				}
+				newGrant = round4(math.Max(0, newGrant-offset))
+			}
+			batchNote := "谷歌官方首次同步余额"
+			if oldTotalGranted > 0 && newGrant == 0 {
+				batchNote = "谷歌官方余额回补同步"
+			} else if oldTotalGranted > 0 {
+				batchNote = "谷歌官方余额增额同步"
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO cu_batches (id, account_id, granted_cu, remaining_cu, granted_at, expires_at, note)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				"batch-"+uuid.NewString()[:10], accountID, target, target, nowISO, expiresISO, batchNote,
+			); err != nil {
+				return 0, err
+			}
 		}
 	}
 
@@ -224,6 +199,59 @@ func reconcileLiveCUBalanceTx(
 		return 0, err
 	}
 	return loggedConsumed, nil
+}
+
+// recordLiveBalanceDropTx 按统一实扣与 72 小时延迟出账规则记录官方余额下降（覆盖有批次及无批次裸余额账号）。
+func recordLiveBalanceDropTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	curBal, target, officialRate float64,
+	fromBatches bool,
+	now time.Time,
+	nowISO string,
+) (float64, error) {
+	deltaConsumed := round4(curBal - target)
+	if curBal <= 0 || deltaConsumed <= LiveBalanceSyncLedgerMinDelta {
+		return 0, nil
+	}
+	previous, err := previousBalanceObservation(ctx, tx, accountID)
+	if err != nil {
+		return 0, err
+	}
+	// PostgreSQL 历史批次列为单精度浮点，仅当批次余额恰好源于该精度折损时保留四位小数观测值。
+	if fromBatches && !previous.at.IsZero() && curBal == round4(float64(float32(previous.balance))) {
+		curBal = previous.balance
+		deltaConsumed = round4(curBal - target)
+	}
+	elapsed := now.Sub(previous.at)
+	rate := math.Max(previous.rate, officialRate)
+	var delayedCard *stoppedBillingCandidate
+	// 两次观测均无在用卡时，除了检查本次观测区间内新建并停机的唯一卡外，
+	// 还必须回溯 72 小时停机保护窗（优先匹配存在未抵消停机估算冲回的唯一停机卡），
+	// 避免单卡停机估算后因中途同步推进观测时间、谷歌延迟出账时真实消耗掉入未确认余额调整。
+	if rate == 0 && !previous.at.IsZero() && elapsed >= 0 {
+		delayedCard, err = lookupStoppedNodeForDelayedBillingTx(ctx, tx, accountID, previous.at, now, deltaConsumed)
+		if err != nil {
+			return 0, err
+		}
+		if delayedCard != nil {
+			rate = delayedCard.rate
+		}
+	}
+	limit := rate*(elapsed+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
+	if delayedCard != nil && deltaConsumed > LiveBalanceSyncLedgerMinDelta && deltaConsumed <= delayedCard.maxAllowed {
+		return writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), delayedCard)
+	}
+	if deltaConsumed > LiveBalanceSyncLedgerMinDelta && !previous.at.IsZero() && elapsed >= 0 && rate > 0 && deltaConsumed <= limit {
+		return writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), nil)
+	}
+	if deltaConsumed > LiveBalanceSyncLedgerMinDelta {
+		if err := writeAccountBalanceAdjustment(ctx, tx, accountID, curBal, target, nowISO); err != nil {
+			return 0, err
+		}
+	}
+	return 0, nil
 }
 
 // 记录本次观测时当前秒已存在的停机估算。非 nil 空切片代表明确没有记录。

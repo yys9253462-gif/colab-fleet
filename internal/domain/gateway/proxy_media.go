@@ -291,14 +291,29 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	prepared := make([]preparedSpeechTarget, 0, len(targets))
 	var cloneUnsupportedMsg string
 	var paramUnsupportedErr error
+	cleanClientVoice := strings.TrimSpace(clientVoice)
 	for _, t := range targets {
 		effVoice := effectiveTargetVoice(clientVoice, t.Tuning)
 		var cloneVoice *resolvedVoice
 		var vErr error
 		controls := catalog.BuiltinAudioControls(t.ModelName)
-		// 支持自由描述且不支持克隆的内置模型，曲风不应作为本地音色名查询。
-		if !t.builtinAudio || controls.SupportsCustomVoice() || !controls.AcceptsVoice(effVoice) {
-			cloneVoice, vErr = lookupTargetVoice(effVoice)
+		// 仅内置音频部署联查本地「我的音色」库，非内置自定义模型直接透传原生音色名，防止重名误封杀 422。
+		if t.builtinAudio {
+			// 支持自由描述且不支持克隆的内置模型，曲风不应作为本地音色名查询。
+			if controls.SupportsCustomVoice() || !controls.AcceptsVoice(effVoice) {
+				cloneVoice, vErr = lookupTargetVoice(effVoice)
+			}
+			// 若过时热调音色既不被内置音色接受又不在本地音色库中（随后会被 compatibleAudioTuning 丢弃），
+			// 回退按客户端显式传入音色重查本地音色库，避免误拒客户端合法克隆/训练音色。
+			if vErr == nil && cloneVoice == nil && t.Tuning != nil && cleanClientVoice != "" {
+				tuneVoice := strings.TrimSpace(t.Tuning.Voice)
+				if tuneVoice != "" && strings.EqualFold(effVoice, tuneVoice) &&
+					!strings.EqualFold(effVoice, cleanClientVoice) &&
+					!controls.AcceptsVoice(effVoice) &&
+					(controls.SupportsCustomVoice() || !controls.AcceptsVoice(cleanClientVoice)) {
+					cloneVoice, vErr = lookupTargetVoice(cleanClientVoice)
+				}
+			}
 		}
 		if vErr != nil {
 			writeOpenAIError(w, http.StatusInternalServerError, "读取音色失败", "server_error", "voice_lookup_failed")
@@ -317,6 +332,12 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		delete(checkPayload, "reference_text")
 		// 先应用部署级调优覆写（确保 OverrideClient=true 对音色、格式、语速、步数与种子在校验前生效）。
 		ApplyTuningToAudioPayload(checkPayload, compatibleAudioTuning(t))
+		// 统一对字符串类型的 response_format 去首尾空白并转小写，确保转发上游与响应校验口径完全一致。
+		if rawFmt, ok := checkPayload["response_format"].(string); ok {
+			if normFmt := strings.ToLower(strings.TrimSpace(rawFmt)); normFmt != "" {
+				checkPayload["response_format"] = normFmt
+			}
+		}
 		if cloneVoice != nil {
 			delete(checkPayload, "voice") // 克隆或训练音色由参考录音/权重决定声音，按默认音色通过参数校验
 		}
@@ -348,7 +369,7 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.RuntimeMode(r.Context()) == core.ModeSimulation {
 		target := prepared[0].target
-		if f, _ := prepared[0].payload["response_format"].(string); f != "" && !strings.EqualFold(f, "wav") {
+		if f, _ := prepared[0].payload["response_format"].(string); strings.TrimSpace(f) != "" && !strings.EqualFold(strings.TrimSpace(f), "wav") {
 			writeOpenAIError(w, http.StatusUnprocessableEntity, "演练音频仅提供 WAV，请使用 response_format=wav", "invalid_request_error", "unsupported_audio_format")
 			return
 		}
@@ -427,6 +448,10 @@ func (s *Service) handleAudioSpeech(w http.ResponseWriter, r *http.Request) {
 		lastErr = callErr
 		var upErr *UpstreamStatusError
 		if errors.As(lastErr, &upErr) && !upErr.ShouldTripCircuit {
+			// 大权重触发后台上传返回 503 voice_uploading 且仍有备节点时，跳过熔断继续尝试已缓存权重的备节点。
+			if upErr.ErrorCode == "voice_uploading" && i+1 < maxAttempts {
+				continue
+			}
 			s.LogRequest(r.Context(), GatewayRequestLog{
 				Protocol: "openai-audio", Model: modelName, NodeID: target.NodeID, KeyID: key.ID,
 				RoutingStrategy: strategy, StatusCode: upErr.StatusCode, Mode: string(core.ModeLive),
@@ -518,6 +543,7 @@ func (s *Service) postJSONToTarget(
 		return nil, resp.Header, ClassifyUpstreamHTTPStatus(label, resp.StatusCode, raw)
 	}
 	format, _ := payload["response_format"].(string)
+	format = strings.ToLower(strings.TrimSpace(format))
 	if err := validateModelResponse(path, resp.Header.Get("Content-Type"), format, raw); err != nil {
 		return nil, resp.Header, err
 	}
@@ -581,16 +607,22 @@ func (s *Service) retryAfterLoraPush(ctx context.Context, callErr error, voice *
 		return &UpstreamStatusError{StatusCode: http.StatusServiceUnavailable, ErrorCode: "voice_uploading",
 			Message: fmt.Sprintf("正在把训练音色「%s」（%.1f GB）传到这张卡，约需 %d 分钟，请稍后重试", voice.name, float64(size)/(1<<30), mins)}, true
 	}
-	_, err, _ = s.voiceFlights.Do(target.NodeID+"|"+voice.id, func() (any, error) {
+	// 改用非阻塞通道等待共享推送：客户端取消时立即释放请求协程，后台共享推送仍以脱离取消的上下文完成。
+	ch := s.voiceFlights.DoChan(target.NodeID+"|"+voice.id, func() (any, error) {
 		pushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
 		defer cancel()
 		return nil, s.loraPusher(pushCtx, target.NodeID, voice.id, dir)
 	})
-	if err != nil {
-		return fmt.Errorf("把训练音色推送到节点失败：%w", err), true
+	select {
+	case <-ctx.Done():
+		return ctx.Err(), true
+	case res := <-ch:
+		if res.Err != nil {
+			return fmt.Errorf("把训练音色推送到节点失败：%w", res.Err), true
+		}
+		// 推送完成时调用方可能已经断开，此时跳过同一节点上的第二次推理。
+		return ctx.Err(), true
 	}
-	// 推送完成时调用方可能已经断开，此时跳过同一节点上的第二次推理。
-	return ctx.Err(), true
 }
 
 func dirSize(dir string) (int64, error) {

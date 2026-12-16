@@ -97,7 +97,7 @@ func init() {
 		},
 		{
 			"TW", "台湾", "🇹🇼", true,
-			[]string{"台湾", "台北", "彰化", "高雄", "台中", "新竹", "taiwan", "taipei"},
+			[]string{"中国台湾", "中國台灣", "中國臺灣", "台湾", "台灣", "臺灣", "台北", "彰化", "高雄", "台中", "新竹", "taiwan", "taipei"},
 			[]string{"twn", "tw", "tpe"},
 			nil,
 		},
@@ -236,13 +236,13 @@ func init() {
 		},
 		{
 			"HK", "香港", "🇭🇰", false,
-			[]string{"香港", "港线", "港铁", "hong kong", "hongkong"},
+			[]string{"中国香港", "中國香港", "香港", "港线", "港铁", "hong kong", "hongkong"},
 			[]string{"hkg", "hk"},
 			nil,
 		},
 		{
 			"MO", "澳门", "🇲🇴", false,
-			[]string{"澳门", "澳門", "macau", "macao"},
+			[]string{"中国澳门", "中國澳門", "澳门", "澳門", "macau", "macao"},
 			[]string{"mo", "mfm"},
 			nil,
 		},
@@ -386,20 +386,26 @@ func DetectRegion(name string) RegionMeta {
 		return flagMeta
 	}
 
-	lower := strings.ToLower(raw)
+	scanRaw := raw
+	scanLower := strings.ToLower(raw)
 	cnFallback := false
 	var preferred RegionMeta
 
-	// 2. 全局最长复合词优先匹配；若命中 CN（如“上海-US01”中的中转入口），暂存为兜底并优先寻找真实非 CN 目的地
+	// 2. 全局最长复合词优先匹配；若命中 CN 城市中转入口（如“上海-US01”），暂存为兜底并优先寻找真实非 CN 目的地。
+	// 非 ASCII 复合词命中后从扫描副本消费，防止“中国台湾”已归类为 TW 后又被子串“中国”反杀为受限区 CN。
 	for _, km := range keywordMatchers {
 		matched := false
 		if km.isASCII {
-			matched = km.re.MatchString(lower)
+			matched = km.re.MatchString(scanLower)
 		} else {
-			matched = strings.Contains(raw, km.plain) || strings.Contains(lower, km.plain)
+			matched = strings.Contains(scanRaw, km.plain) || strings.Contains(scanLower, km.plain)
 		}
 		if !matched {
 			continue
+		}
+		if !km.isASCII {
+			scanRaw = strings.ReplaceAll(scanRaw, km.plain, " ")
+			scanLower = strings.ReplaceAll(scanLower, km.plain, " ")
 		}
 		if km.meta.Code == "CN" && km.plain != "中国" && km.plain != "中国大陆" && km.plain != "中国内地" && km.plain != "china" {
 			cnFallback = true

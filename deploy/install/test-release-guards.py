@@ -3,7 +3,9 @@
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
+import json
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 import zipfile
@@ -33,10 +35,19 @@ def encode_uvarint(value):
 
 
 def make_go_buildinfo(*, go_version="go1.26.5", main_path=vr.EXPECTED_MODULE + "/cmd/colab-nexus",
-                      mod_path=vr.EXPECTED_MODULE, tags="with_quic,with_utls", extra_build=()):
+                      mod_path=vr.EXPECTED_MODULE, tags="with_quic,with_utls", version="2.2.29",
+                      cgo_enabled="0", trimpath="true", ldflags=None, extra_build=()):
     lines = [f"path\t{main_path}", f"mod\t{mod_path}\t(devel)\t", "build\t-buildmode=exe"]
+    if cgo_enabled is not None:
+        lines.append(f"build\tCGO_ENABLED={cgo_enabled}")
+    if trimpath is not None:
+        lines.append(f"build\t-trimpath={trimpath}")
     if tags is not None:
         lines.append(f"build\t-tags={tags}")
+    if ldflags is None:
+        ldflags = f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v{version} -X {vr.EXPECTED_MODULE}/internal/core.BuildTime=2026-12-15T00:00:00Z"'
+    if ldflags != "":
+        lines.append(f"build\t-ldflags={ldflags}")
     for item in extra_build:
         lines.append(f"build\t{item}")
     mod_blob = vr.MODINFO_START + ("\n".join(lines) + "\n").encode("utf-8") + vr.MODINFO_END
@@ -66,20 +77,26 @@ def make_binary(name, version, *, buildinfo=None, extra_body=None, real_sections
             head[56:58] = (1).to_bytes(2, "little")
         head = bytes(head)
     body = extra_body if extra_body is not None else (b"\0v" + version.encode("ascii") + b"\0")
-    bi = buildinfo if buildinfo is not None else make_go_buildinfo()
+    bi = buildinfo if buildinfo is not None else make_go_buildinfo(version=version)
     return head + name.encode("ascii") + body + bi
 
 
-def build_synthetic_release(folder, version, *, binary_overrides=None, script_overrides=None):
+def build_synthetic_release(folder, version, *, binary_overrides=None, script_overrides=None, mode_overrides=None):
     folder.mkdir(parents=True, exist_ok=True)
     files = {
         "README.md": b"demo\n",
         "go.mod": b"module github.com/yys9253462-gif/colab-nexus-v2\n",
         "go.sum": b"",
         "cmd/colab-nexus/main.go": b"package main\n",
-        "web/package.json": b"{}\n",
+        "web/package.json": json.dumps({"name": "colab-nexus-v2-web", "version": version}).encode("utf-8") + b"\n",
         "deploy/windows/start.cmd": b"cmd\r\n",
         "deploy/windows/使用说明.txt": b"help\n",
+        "deploy/windows/install-wsl2.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "deploy/windows/wsl2-window.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "deploy/windows/install-wsl2-guest.sh": b"#!/usr/bin/env bash\necho guest\n",
+        "scripts/build-release.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "scripts/start.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "scripts/start.sh": b"#!/usr/bin/env bash\necho start\n",
         "LICENSE": b"license\n",
         "install.sh": b"#!/usr/bin/env bash\necho ok\n",
         "i": b"#!/usr/bin/env bash\necho short\n",
@@ -89,6 +106,7 @@ def build_synthetic_release(folder, version, *, binary_overrides=None, script_ov
     if script_overrides:
         files.update(script_overrides)
     overrides = binary_overrides or {}
+    modes = mode_overrides or {}
     for name in vr.BINARIES:
         files[name] = overrides.get(name, make_binary(name, version))
     for name in (vr.ASSETS & files.keys()):
@@ -98,7 +116,11 @@ def build_synthetic_release(folder, version, *, binary_overrides=None, script_ov
         for name, content in files.items():
             if name in vr.BINARIES or name == vr.NOTICES:
                 continue
-            archive.writestr(f"colab-fleet-{version}/{name}", content)
+            zi = zipfile.ZipInfo(f"colab-fleet-{version}/{name}")
+            default_mode = 0o755 if name in vr.ENTRY_SHELL_SCRIPTS else 0o644
+            perm = modes.get(name, default_mode)
+            zi.external_attr = (stat.S_IFREG | perm) << 16
+            archive.writestr(zi, content)
     with zipfile.ZipFile(folder / vr.DESKTOP, "w") as archive:
         for arc_name, src_key in vr.WINDOWS_MEMBERS.items():
             archive.writestr(arc_name, files[src_key])
@@ -219,8 +241,10 @@ class VerifyReleaseHardening(unittest.TestCase):
         cases = [
             ("install-crlf", {"install.sh": b"#!/usr/bin/env bash\r\necho ok\r\n"}, "CR/CRLF"),
             ("install-bom", {"install.sh": b"\xef\xbb\xbf#!/usr/bin/env bash\necho ok\n"}, "BOM"),
-            ("short-crlf", {"i": b"#!/usr/bin/env bash\r\necho ok\r\n"}, "CR/CRLF"),
-            ("short-bom", {"i": b"\xef\xbb\xbf#!/usr/bin/env bash\necho ok\n"}, "BOM"),
+            ("short-crlf", {"i": b"#!/usr/bin/env bash\r\necho short\r\n"}, "CR/CRLF"),
+            ("short-bom", {"i": b"\xef\xbb\xbf#!/usr/bin/env bash\necho short\n"}, "BOM"),
+            ("guest-crlf", {"deploy/windows/install-wsl2-guest.sh": b"#!/usr/bin/env bash\r\necho g\r\n"}, "CR/CRLF"),
+            ("start-bom", {"scripts/start.sh": b"\xef\xbb\xbf#!/usr/bin/env bash\necho s\n"}, "BOM"),
         ]
         for label, overrides, expected in cases:
             with self.subTest(label=label):
@@ -228,6 +252,54 @@ class VerifyReleaseHardening(unittest.TestCase):
                 build_synthetic_release(folder, "2.2.29", script_overrides=overrides)
                 with self.assertRaisesRegex(ValueError, expected):
                     vr.verify(folder, "v2.2.29")
+
+    def test_ldflags_prefix_collision_missing_and_wrong_pkg_rejected(self):
+        cases = [
+            ("prefix-collision", "2.2.4", f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v2.2.45"'),
+            ("missing-ldflags", "2.2.29", ""),
+            ("missing-version-flag", "2.2.29", '"-s -w"'),
+            ("wrong-pkg-symbol", "2.2.29", '"-s -w -X wrong/pkg.Version=v2.2.29"'),
+            ("no-v-prefix-on-current", "2.2.29", f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=2.2.29"'),
+        ]
+        for label, ver, bad_ldflags in cases:
+            with self.subTest(label=label):
+                folder = self.root / f"ldflags-{label}"
+                bad_bin = make_binary(vr.AMD64, ver, buildinfo=make_go_buildinfo(version=ver, ldflags=bad_ldflags))
+                build_synthetic_release(folder, ver, binary_overrides={vr.AMD64: bad_bin})
+                with self.assertRaisesRegex(ValueError, "内嵌版本符号"):
+                    vr.verify(folder, "v" + ver)
+
+    def test_cgo_and_trimpath_enforced(self):
+        for label, kwargs, expected in [
+            ("cgo-enabled-1", {"cgo_enabled": "1"}, "CGO_ENABLED=0"),
+            ("cgo-missing", {"cgo_enabled": None}, "CGO_ENABLED=0"),
+            ("trimpath-false", {"trimpath": "false"}, "-trimpath=true"),
+            ("trimpath-missing", {"trimpath": None}, "-trimpath=true"),
+        ]:
+            with self.subTest(label=label):
+                folder = self.root / f"flags-{label}"
+                bad_bin = make_binary(vr.AMD64, "2.2.29", buildinfo=make_go_buildinfo(version="2.2.29", **kwargs))
+                build_synthetic_release(folder, "2.2.29", binary_overrides={vr.AMD64: bad_bin})
+                with self.assertRaisesRegex(ValueError, expected):
+                    vr.verify(folder, "v2.2.29")
+
+    def test_entry_script_exec_bits_ps1_bom_and_web_package_version_enforced(self):
+        for script_name in vr.ENTRY_SHELL_SCRIPTS:
+            with self.subTest(non_exec=script_name):
+                folder = self.root / ("noexec-" + script_name.replace("/", "_"))
+                build_synthetic_release(folder, "2.2.29", mode_overrides={script_name: 0o644})
+                with self.assertRaisesRegex(ValueError, "可执行权限位"):
+                    vr.verify(folder, "v2.2.29")
+        for ps_name in vr.KEY_POWERSHELL_SCRIPTS:
+            with self.subTest(no_bom=ps_name):
+                folder = self.root / ("nobom-" + ps_name.replace("/", "_"))
+                build_synthetic_release(folder, "2.2.29", script_overrides={ps_name: b"# missing bom\r\n"})
+                with self.assertRaisesRegex(ValueError, "UTF-8 BOM"):
+                    vr.verify(folder, "v2.2.29")
+        folder = self.root / "web-version-drift"
+        build_synthetic_release(folder, "2.2.29", script_overrides={"web/package.json": b'{"version":"2.2.28"}\n'})
+        with self.assertRaisesRegex(ValueError, r"web/package\.json"):
+            vr.verify(folder, "v2.2.29")
 
 
 class ComposeAndCaddyGuards(unittest.TestCase):
@@ -237,12 +309,31 @@ class ComposeAndCaddyGuards(unittest.TestCase):
         self.assertIn('subnet: "${NEXUS_BRIDGE_SUBNET:-172.28.0.0/24}"', compose)
         self.assertIn('gateway: "${NEXUS_BRIDGE_GATEWAY:-172.28.0.1}"', compose)
         self.assertNotIn('NEXUS_FRONT_PROXY:-127.0.0.1/32', compose)
+        self.assertNotIn('10.0.0.0/8', compose)
+        self.assertNotIn('172.16.0.0/12', compose)
+        self.assertNotIn('192.168.0.0/16', compose)
+        control_block = compose.split("  control:", 1)[1].split("  gateway:", 1)[0]
+        gateway_block = compose.split("  gateway:", 1)[1].split("  gateway-proxy:", 1)[0]
+        proxy_block = compose.split("  gateway-proxy:", 1)[1].split("  worker:", 1)[0]
+        self.assertIn('COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"', control_block)
+        self.assertIn('COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}/32"', gateway_block)
+        self.assertIn('ipv4_address: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}"', proxy_block)
         self.assertGreaterEqual(compose.count('COLAB_NEXUS_PUBLIC_BASE_URL:'), 2)
-        self.assertIn("condition: service_healthy", compose.split("gateway-proxy:", 1)[1])
+        self.assertIn("condition: service_healthy", proxy_block)
 
         gw_caddy = (REPO_ROOT / "deploy/gateway.Caddyfile").read_text(encoding="utf-8")
         self.assertIn("trusted_proxies static {$NEXUS_FRONT_PROXY:172.28.0.1/32}", gw_caddy)
         self.assertIn("header_up -X-Real-IP", gw_caddy)
+
+    def test_dockerfile_version_arg_and_proxy_bypass_healthcheck(self):
+        dockerfile = (REPO_ROOT / "deploy/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ARG VERSION=dev", dockerfile)
+        self.assertIn("-X github.com/yys9253462-gif/colab-nexus-v2/internal/core.Version=${VERSION}", dockerfile)
+        self.assertIn("python -I -c", dockerfile)
+        self.assertIn("ProxyHandler({})", dockerfile)
+        live_test = (REPO_ROOT / "deploy/test-container-live.sh").read_text(encoding="utf-8")
+        self.assertIn("ProxyHandler({})", live_test)
+        self.assertIn("python -I", live_test)
 
     def test_caddyfile_example_header_hygiene_and_streaming_isolation(self):
         example = (REPO_ROOT / "deploy/Caddyfile.example").read_text(encoding="utf-8")

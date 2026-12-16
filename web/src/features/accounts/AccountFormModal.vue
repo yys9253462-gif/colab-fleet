@@ -8,6 +8,7 @@ import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskPrivacyText, maskSensitive } from "@/shared/utils/format";
+import { isAccountCooling } from "../racer/racerAccounts";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type AccountCreateInput = components["schemas"]["AccountCreateInput"];
@@ -44,8 +45,13 @@ const form = reactive({
 });
 
 const confirmOwnerChange = ref(false);
-const changingEmail = computed(() => props.editing && !props.editing.cli_managed &&
-  form.email.trim().toLowerCase() !== props.editing.email.trim().toLowerCase());
+// 原生命令行托管账号及已绑定开放授权凭据的账号，后端拒绝直接修改邮箱。
+const emailLocked = computed(() =>
+  Boolean(props.editing && (props.editing.cli_managed || props.editing.cli_web_oauth || props.editing.has_credentials))
+);
+const editingCooling = computed(() => isAccountCooling(props.editing));
+const changingEmail = computed(() => Boolean(props.editing && !emailLocked.value &&
+  form.email.trim().toLowerCase() !== props.editing.email.trim().toLowerCase()));
 watch([() => form.email, () => props.editing?.id, () => props.open], () => { confirmOwnerChange.value = false; });
 
 const fieldErrors = reactive({
@@ -104,7 +110,7 @@ watch(
       form.tier = acc.tier || "pro";
       form.role = acc.role || "compute";
       form.cu_balance = acc.cu_balance;
-      form.status = acc.status || "active";
+      form.status = acc.status === "active" && isAccountCooling(acc) ? "cooldown" : (acc.status || "active");
       form.proxy_url = "";
       form.clear_proxy = false;
       form.note = acc.note || "";
@@ -135,16 +141,23 @@ const saveMutation = useMutation({
         throw new Error("该账号仍被其他账号用作存储号，请先解除绑定。");
       }
       const payload: AccountUpdateInput = {};
+      const isEmailLocked = Boolean(original.cli_managed || original.cli_web_oauth || original.has_credentials);
       if (cleanAlias !== original.alias.trim()) payload.alias = cleanAlias;
-      if (cleanEmail !== original.email.trim()) {
+      if (!isEmailLocked && cleanEmail !== original.email.trim()) {
         payload.email = cleanEmail;
         if (changingEmail.value && confirmOwnerChange.value) payload.confirm_node_owner_change = true;
       }
       if (form.tier !== (original.tier || "pro")) payload.tier = form.tier;
       if (form.role !== (original.role || "compute")) payload.role = form.role;
-      if (form.status !== (original.status || "active")) payload.status = form.status;
+      const wasCooling = isAccountCooling(original);
+      const initialDisplayStatus = original.status === "active" && wasCooling ? "cooldown" : (original.status || "active");
+      if (form.status !== initialDisplayStatus && form.status !== (original.status || "active")) {
+        payload.status = form.status;
+      }
       if (form.note.trim() !== (original.note || "").trim()) payload.note = form.note.trim();
-      if (form.clear_cooldown) payload.clear_cooldown = true;
+      if (form.clear_cooldown || (wasCooling && form.status === "active")) {
+        payload.clear_cooldown = true;
+      }
       if (form.clear_proxy) {
         payload.proxy_url = "";
         payload.clear_proxy = true;
@@ -234,7 +247,7 @@ function handleSubmit(): void {
         <div class="min-w-0">
           <div class="field-label">
             <label for="acc-email-input">谷歌邮箱</label>
-            <span v-if="editing?.cli_managed" class="inline-flex items-center gap-1 text-[11px] font-normal text-nexus-muted">
+            <span v-if="emailLocked" class="inline-flex items-center gap-1 text-[11px] font-normal text-nexus-muted">
               <LockKeyhole class="h-3 w-3" aria-hidden="true" />只读
             </span>
           </div>
@@ -242,16 +255,19 @@ function handleSubmit(): void {
             id="acc-email-input"
             v-model="form.email"
             type="email"
-            :readonly="editing?.cli_managed"
+            :readonly="emailLocked"
             aria-required="true"
             :aria-invalid="Boolean(fieldErrors.email)"
             :aria-describedby="fieldErrors.email ? 'acc-email-error' : undefined"
             placeholder="user@example.com"
             class="nexus-input"
-            :class="{ 'bg-nexus-elevated text-nexus-secondary': editing?.cli_managed }"
+            :class="{ 'bg-nexus-elevated text-nexus-secondary': emailLocked }"
             @input="fieldErrors.email = ''"
             @blur="form.email = form.email.trim()"
           />
+          <p v-if="emailLocked" class="mt-1 text-[11px] text-nexus-muted">
+            {{ editing?.cli_managed ? "原生命令行托管账号不支持直接修改邮箱，请重新授权或重建账号。" : "已绑定开放授权凭据的账号不支持直接修改邮箱，请重新授权或重建账号。" }}
+          </p>
           <label v-if="changingEmail" class="mt-2 flex items-start gap-2 rounded-lg bg-amber-500/10 p-3 leading-relaxed text-amber-800 dark:text-amber-200">
             <input v-model="confirmOwnerChange" type="checkbox" class="mt-0.5 shrink-0" />
             <span>确认变更登记邮箱，并更新关联显卡的登记身份。我已核对原邮箱下的会话，了解此操作不会转移或停止云端实例。</span>
@@ -362,7 +378,7 @@ function handleSubmit(): void {
         />
       </div>
 
-      <label v-if="isEdit && editing?.status === 'cooldown'" class="account-check flex cursor-pointer items-center gap-2">
+      <label v-if="isEdit && editingCooling" class="account-check flex cursor-pointer items-center gap-2">
         <input v-model="form.clear_cooldown" type="checkbox" class="h-4 w-4 rounded accent-sky-600" />
         <span>同时清除当前限流冷却倒计时</span>
       </label>

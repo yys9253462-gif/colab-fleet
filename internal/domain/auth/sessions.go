@@ -17,6 +17,10 @@ const (
 	sessionTokenPrefix = "nxs_"
 	minSessionTokenLen = 20
 	maxSessionTokenLen = 128
+
+	sqlVerifyCallerSession         = `SELECT 1 FROM admin_sessions WHERE token_hash = ? AND revoked = 0 AND expires_at > ?`
+	sqlVerifyCallerSessionPGUpdate = `SELECT 1 FROM admin_sessions WHERE token_hash = ? AND revoked = 0 AND expires_at > ? FOR UPDATE`
+	sqlVerifyCallerSessionPGShare  = `SELECT 1 FROM admin_sessions WHERE token_hash = ? AND revoked = 0 AND expires_at > ? FOR SHARE`
 )
 
 // isPlausibleSessionToken 预检管理员会话令牌基本格式（nxs_ 前缀、合法长度与安全字符集），
@@ -235,8 +239,41 @@ func (s *Service) ListSessions(ctx context.Context, currentRawToken string) ([]S
 	return items, rows.Err()
 }
 
+// verifyCallerSessionTx 在写事务内复核调用方自身会话仍未吊销且未过期，消除鉴权与写提交之间的 TOCTOU 竞态。
+// forUpdate=true 用于改密事务（在锁定 admin_auth 后持排他行锁）；forUpdate=false 用于会话吊销事务（持共享行锁防并发互踢归零）。
+func (s *Service) verifyCallerSessionTx(ctx context.Context, tx *sql.Tx, tokenHash, nowISO string, forUpdate bool) error {
+	query := sqlVerifyCallerSession
+	if s.isRealPostgres() {
+		if forUpdate {
+			query = sqlVerifyCallerSessionPGUpdate
+		} else {
+			query = sqlVerifyCallerSessionPGShare
+		}
+	}
+	var alive int
+	err := tx.QueryRowContext(ctx, query, tokenHash, nowISO).Scan(&alive)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrUnauthorized
+	}
+	return err
+}
+
 // RevokeSessionByPrefix 按脱敏哈希前缀吊销单个会话（仅接受十六进制字符防通配符注入），并同事务清理该会话未过期共享流票据。
 func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int64, error) {
+	return s.revokeSessionByPrefix(ctx, "", prefix)
+}
+
+// RevokeSessionByPrefixWithCaller 在校验调用方自身会话仍存活的同一写事务内，按脱敏哈希前缀吊销指定他端会话。
+// 若调用方会话已吊销或已过期，则整体回滚并返回 ErrUnauthorized（映射为 HTTP 401）。
+func (s *Service) RevokeSessionByPrefixWithCaller(ctx context.Context, callerRawToken, prefix string) (int64, error) {
+	cleanCaller := strings.TrimSpace(callerRawToken)
+	if cleanCaller == "" {
+		return 0, ErrUnauthorized
+	}
+	return s.revokeSessionByPrefix(ctx, core.HashToken(cleanCaller), prefix)
+}
+
+func (s *Service) revokeSessionByPrefix(ctx context.Context, callerHash, prefix string) (int64, error) {
 	clean, err := validateSessionPrefix(prefix)
 	if err != nil {
 		return 0, err
@@ -244,15 +281,33 @@ func (s *Service) RevokeSessionByPrefix(ctx context.Context, prefix string) (int
 	var revokedHashes []string
 	err = db.RunWithRetry(ctx, 5, func() error {
 		revokedHashes = nil
+		nowISO := core.UTCNowISO()
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
 
-		rows, queryErr := tx.QueryContext(ctx,
-			`UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? RETURNING token_hash`,
-			core.UTCNowISO(), core.UTCNowISO(), clean+"%")
+		// 严格按 admin_sessions -> control_stream_tickets 锁序：写事务首步复核调用方会话存活，阻断已失效设备反踢他人。
+		if callerHash != "" {
+			if verifyErr := s.verifyCallerSessionTx(ctx, tx, callerHash, nowISO, false); verifyErr != nil {
+				return verifyErr
+			}
+		}
+
+		var (
+			rows     *sql.Rows
+			queryErr error
+		)
+		if callerHash != "" {
+			rows, queryErr = tx.QueryContext(ctx,
+				`UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? AND token_hash <> ? RETURNING token_hash`,
+				nowISO, nowISO, clean+"%", callerHash)
+		} else {
+			rows, queryErr = tx.QueryContext(ctx,
+				`UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND expires_at > ? AND token_hash LIKE ? RETURNING token_hash`,
+				nowISO, nowISO, clean+"%")
+		}
 		if queryErr != nil {
 			return queryErr
 		}
@@ -353,21 +408,31 @@ func (s *Service) StartSessionCleanupWorker(ctx context.Context, interval time.D
 	}
 }
 
-// RevokeOtherSessions 吊销除当前会话外的全部其余设备会话，并在同事务内清理其余会话共享流票据后写入审计日志。
+// RevokeOtherSessions 吊销除当前会话外的全部其余设备会话，并在同事务内复核调用方会话存活、清理其余会话共享流票据后写入审计日志。
 func (s *Service) RevokeOtherSessions(ctx context.Context, currentRawToken string) (int64, error) {
-	keepHash := core.HashToken(strings.TrimSpace(currentRawToken))
+	cleanToken := strings.TrimSpace(currentRawToken)
+	if cleanToken == "" {
+		return 0, ErrUnauthorized
+	}
+	keepHash := core.HashToken(cleanToken)
 	var affected int64
 	err := db.RunWithRetry(ctx, 5, func() error {
 		affected = 0
+		nowISO := core.UTCNowISO()
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
 			return txErr
 		}
 		defer tx.Rollback()
 
+		// 严格按 admin_sessions -> control_stream_tickets 锁序：首步校验调用方会话仍存活，阻断并发互踢归零。
+		if verifyErr := s.verifyCallerSessionTx(ctx, tx, keepHash, nowISO, false); verifyErr != nil {
+			return verifyErr
+		}
+
 		res, execErr := tx.ExecContext(ctx,
 			`UPDATE admin_sessions SET revoked = 1, revoked_at=? WHERE revoked = 0 AND expires_at > ? AND token_hash <> ?`,
-			core.UTCNowISO(), core.UTCNowISO(), keepHash)
+			nowISO, nowISO, keepHash)
 		if execErr != nil {
 			return execErr
 		}
@@ -376,14 +441,8 @@ func (s *Service) RevokeOtherSessions(ctx context.Context, currentRawToken strin
 			return affErr
 		}
 		if s.shared() {
-			if keepHash == "" {
-				if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets`); delErr != nil {
-					return delErr
-				}
-			} else {
-				if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets WHERE session_hash <> ?`, keepHash); delErr != nil {
-					return delErr
-				}
+			if _, delErr := tx.ExecContext(ctx, `DELETE FROM control_stream_tickets WHERE session_hash <> ?`, keepHash); delErr != nil {
+				return delErr
 			}
 		}
 		if commitErr := tx.Commit(); commitErr != nil {

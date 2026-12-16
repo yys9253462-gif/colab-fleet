@@ -54,8 +54,11 @@ func TestPhase2GracefulShutdownDrainsSSEAndWSWithin2Seconds(t *testing.T) {
 	go func() { _ = srv.Serve(ln) }()
 
 	baseURL := "http://" + ln.Addr().String()
+	httpClient := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	defer httpClient.CloseIdleConnections()
+
 	// 1. 初始化管理员口令并获取令牌。
-	resp, err := http.Post(baseURL+"/api/auth/setup", "application/json", bytes.NewBufferString(`{"password":"Fake-Shutdown-Pass-1!"}`))
+	resp, err := httpClient.Post(baseURL+"/api/auth/setup", "application/json", bytes.NewBufferString(`{"password":"Fake-Shutdown-Pass-1!"}`))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("初始化管理员口令失败: err=%v resp=%v", err, resp)
 	}
@@ -76,12 +79,13 @@ func TestPhase2GracefulShutdownDrainsSSEAndWSWithin2Seconds(t *testing.T) {
 	patchReq, _ := http.NewRequest(http.MethodPatch, baseURL+"/api/settings", bytes.NewBufferString(`{"mode":"live"}`))
 	patchReq.Header.Set("Authorization", "Bearer "+loginOut.AccessToken)
 	patchReq.Header.Set("Content-Type", "application/json")
-	patchResp, err := http.DefaultClient.Do(patchReq)
+	patchResp, err := httpClient.Do(patchReq)
 	if err != nil || patchResp.StatusCode != http.StatusOK {
 		t.Fatalf("切换运行模式失败: err=%v resp=%v", err, patchResp)
 	}
+	_, _ = io.Copy(io.Discard, patchResp.Body)
 	patchResp.Body.Close()
-	healthResp, err := http.Get(baseURL + "/api/health")
+	healthResp, err := httpClient.Get(baseURL + "/api/health")
 	if err != nil || healthResp.StatusCode != http.StatusOK {
 		t.Fatalf("查询 /api/health 失败: err=%v resp=%v", err, healthResp)
 	}
@@ -98,14 +102,15 @@ func TestPhase2GracefulShutdownDrainsSSEAndWSWithin2Seconds(t *testing.T) {
 	patchBack, _ := http.NewRequest(http.MethodPatch, baseURL+"/api/settings", bytes.NewBufferString(`{"mode":"simulation"}`))
 	patchBack.Header.Set("Authorization", "Bearer "+loginOut.AccessToken)
 	patchBack.Header.Set("Content-Type", "application/json")
-	if r, e := http.DefaultClient.Do(patchBack); e == nil {
+	if r, e := httpClient.Do(patchBack); e == nil {
+		_, _ = io.Copy(io.Discard, r.Body)
 		r.Body.Close()
 	}
 
 	// 3. 建立活跃 SSE 长连接（GET /api/racer/stream）。
 	sseReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/racer/stream", nil)
 	sseReq.Header.Set("Authorization", "Bearer "+loginOut.AccessToken)
-	sseResp, err := http.DefaultClient.Do(sseReq)
+	sseResp, err := httpClient.Do(sseReq)
 	if err != nil || sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("连接 SSE 长流失败: err=%v resp=%v", err, sseResp)
 	}
@@ -129,15 +134,16 @@ func TestPhase2GracefulShutdownDrainsSSEAndWSWithin2Seconds(t *testing.T) {
 		t.Fatalf("读取工作台欢迎帧失败: %v", err)
 	}
 
-	// 5. 在同时挂着活跃 SSE + WS 情况下发起优雅停机，必须在 2 秒内零报错退出！
+	// 5. 在同时挂着活跃 SSE + WS 情况下发起优雅停机，必须在预算窗口内零报错退出！
+	shutTimeout, maxElapsed := phase2GracefulShutdownBudgets()
 	start := time.Now()
-	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.Background(), shutTimeout)
 	defer cancel()
 	if err := srv.Shutdown(shutCtx); err != nil {
 		t.Fatalf("优雅停机在活跃长连接下失败（耗时 %v）: %v", time.Since(start), err)
 	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("优雅停机耗时过长: %v > 2s", elapsed)
+	if elapsed := time.Since(start); elapsed > maxElapsed {
+		t.Fatalf("优雅停机耗时过长: %v > %v", elapsed, maxElapsed)
 	}
 }
 

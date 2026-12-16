@@ -16,6 +16,8 @@ const (
 	TopicRacerEvents = "racer.events"
 	// TopicRacerHistoryCleared 是清空抢卡实时事件流回放缓冲的跨副本同步广播主题。
 	TopicRacerHistoryCleared = "racer.history.cleared"
+	// TopicRacerWinnerSettled 是待登记胜卡已被结清或放弃后通知集群各副本秒级唤醒收尾协程的控制主题。
+	TopicRacerWinnerSettled = "racer.winner.settled"
 	// DefaultMaxSSEStreamsPerSession 单个管理员会话允许同时建立的最大 SSE 实时事件流并发数。
 	DefaultMaxSSEStreamsPerSession = 4
 	// DefaultMaxSSEStreamsGlobal 单个控制面实例允许同时建立的全局最大 SSE 实时事件流并发数。

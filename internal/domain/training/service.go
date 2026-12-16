@@ -20,12 +20,14 @@ import (
 )
 
 const (
-	remoteRoot     = "/content/nexus_train"
-	minSourceSec   = 60
-	maxSourceSec   = 15 * 60
-	maxSourceBytes = 45 << 20 // 15 分钟 24kHz 单声道 16 位约 43 MB
-	pollInterval   = 20 * time.Second
-	resultMark     = "__NEXUS_TRAIN__"
+	remoteRoot                = "/content/nexus_train"
+	minSourceSec              = 60
+	maxSourceSec              = 15 * 60
+	maxSourceBytes            = 45 << 20 // 15 分钟 24kHz 单声道 16 位约 43 MB
+	pollInterval              = 20 * time.Second
+	resultMark                = "__NEXUS_TRAIN__"
+	pendingExportFailPrefix   = "pending-export-fail:"
+	pendingExportResumePrefix = "pending-export-resume:"
 )
 
 var (
@@ -51,6 +53,27 @@ type prepEntry struct {
 	mu            sync.Mutex
 	cancel        context.CancelFunc
 	userCancelled bool
+	cancelling    bool
+}
+
+// markCancelIntent 在下发远端取消前先置本地取消意向，阻断后台整理协程抢先误标 failed。
+func (e *prepEntry) markCancelIntent() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.userCancelled = true
+	e.cancelling = true
+	e.mu.Unlock()
+}
+
+func (e *prepEntry) isCancelInProgress() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cancelling
 }
 
 func (e *prepEntry) markUserCancelled() {
@@ -59,6 +82,7 @@ func (e *prepEntry) markUserCancelled() {
 	}
 	e.mu.Lock()
 	e.userCancelled = true
+	e.cancelling = false
 	cancel := e.cancel
 	e.mu.Unlock()
 	if cancel != nil {
@@ -88,7 +112,7 @@ type Service struct {
 	instanceID       string
 	clusterOwnership bool
 	recoveryStarted  bool
-	watching         map[string]bool
+	watching         map[string]string
 	launching        map[string]bool
 	prep             map[string]*prepEntry
 	bg               sync.WaitGroup
@@ -97,6 +121,8 @@ type Service struct {
 	baseCtx          context.Context
 	baseCancel       context.CancelFunc
 	nowFn            func(context.Context) (time.Time, error)
+	diskFreeBytesFn  func(string) (uint64, error)
+	diskReserveBytes uint64
 }
 
 func NewService(store *db.Store, nodes NodeOps, drive DriveMounter, voices VoiceRegistry, dataDir string, mode core.RuntimeMode) *Service {
@@ -110,7 +136,7 @@ func NewService(store *db.Store, nodes NodeOps, drive DriveMounter, voices Voice
 		mode:             mode,
 		instanceID:       "train-ctrl-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
 		clusterOwnership: clusterMode,
-		watching:         map[string]bool{},
+		watching:         map[string]string{},
 		launching:        map[string]bool{},
 		prep:             map[string]*prepEntry{},
 		stop:             make(chan struct{}),
@@ -119,6 +145,13 @@ func NewService(store *db.Store, nodes NodeOps, drive DriveMounter, voices Voice
 	}
 	s.nodes = liveTrainingNodes{service: s, remote: nodes}
 	return s
+}
+
+func (s *Service) isPrepCancelInProgress(id string) bool {
+	s.mu.Lock()
+	entry := s.prep[id]
+	s.mu.Unlock()
+	return entry.isCancelInProgress()
 }
 
 // SetInstanceID 设置当前控制面实例唯一标识，用于多副本集群下区分训练任务归属。
@@ -187,11 +220,12 @@ func (s *Service) HasActiveTrainingOnNode(ctx context.Context, nodeID string) (b
 func (s *Service) jobDir(id string) string { return filepath.Join(s.dataDir, id) }
 func remoteJobDir(id string) string        { return remoteRoot + "/" + id }
 
-// Start 服务启动后恢复监控未结束的任务，并在多控制面模式下启动失联任务巡检。
+// Start 服务启动后先清理崩溃残留孤儿暂存文件，再恢复监控未结束的任务，并在多控制面模式下启动失联任务巡检。
 func (s *Service) Start(ctx context.Context) {
 	if s.isShuttingDown() {
 		return
 	}
+	s.cleanupOrphanArtifacts(ctx)
 	s.RecoverStaleJobs(ctx)
 	s.mu.Lock()
 	if s.recoveryStarted || s.isShuttingDown() {
@@ -222,6 +256,118 @@ func (s *Service) Start(ctx context.Context) {
 	}()
 }
 
+// cleanupOrphanArtifacts 在服务启动时清理未被活跃归档引用的孤儿暂存目录、试听残片及非准备任务的遗留原录音。
+func (s *Service) cleanupOrphanArtifacts(ctx context.Context) {
+	if s.isShuttingDown() || s.store == nil || s.store.SQL == nil {
+		return
+	}
+	now, clockErr := s.sharedNow(ctx)
+	if clockErr != nil {
+		now = time.Now().UTC()
+	}
+	activeSaving := map[string]bool{}
+	activePreparing := map[string]bool{}
+	anyActiveOtherSaving := false
+	clusterMode := s.isClusterOwnership()
+
+	rows, err := s.store.Reader().QueryContext(ctx,
+		`SELECT id, status, COALESCE(owner_id, ''), COALESCE(owner_heartbeat_at, '') FROM training_jobs WHERE status IN (?, ?) AND finished_at = ''`,
+		StatusPreparing, StatusSaving,
+	)
+	if err == nil {
+		for rows.Next() {
+			var id, st, ownerID, hb string
+			if rows.Scan(&id, &st, &ownerID, &hb) != nil {
+				continue
+			}
+			if st == StatusPreparing {
+				activePreparing[id] = true
+				continue
+			}
+			s.mu.Lock()
+			localWatch := s.watching[id] != ""
+			s.mu.Unlock()
+			freshCluster := false
+			if clusterMode && ownerID != "" {
+				if at, ok := core.ParseUTCTimestamp(hb); ok && now.Sub(at) < staleOwnerTimeout {
+					freshCluster = true
+				}
+			}
+			if localWatch || freshCluster {
+				activeSaving[id] = true
+				if freshCluster {
+					anyActiveOtherSaving = true
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if s.voices != nil {
+		if probe := s.voices.VoiceLoraDir("voice-000000000000"); probe != "" {
+			loraRoot := filepath.Dir(probe)
+			if entries, readErr := os.ReadDir(loraRoot); readErr == nil {
+				for _, ent := range entries {
+					name := ent.Name()
+					if !strings.HasPrefix(name, ".nexus-archive-") || ent.Type()&os.ModeSymlink != 0 {
+						continue
+					}
+					if anyActiveOtherSaving {
+						if !strings.HasSuffix(name, "-previous") {
+							continue
+						}
+						info, statErr := ent.Info()
+						if statErr != nil || time.Since(info.ModTime()) < 5*time.Minute {
+							continue
+						}
+					}
+					target := filepath.Join(loraRoot, name)
+					if rmErr := os.RemoveAll(target); rmErr != nil {
+						slog.Warn("启动清理孤儿归档暂存目录失败", "path", target, "error", rmErr)
+					}
+				}
+			}
+		}
+	}
+
+	if entries, readErr := os.ReadDir(s.dataDir); readErr == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() || ent.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			jobID := ent.Name()
+			if !jobIDRe.MatchString(jobID) {
+				continue
+			}
+			jobPath := filepath.Join(s.dataDir, jobID)
+			if !activeSaving[jobID] {
+				if files, fErr := os.ReadDir(jobPath); fErr == nil {
+					for _, f := range files {
+						fname := f.Name()
+						if f.Type()&os.ModeSymlink != 0 {
+							continue
+						}
+						if strings.HasPrefix(fname, ".sample-") && strings.HasSuffix(fname, ".part") {
+							partPath := filepath.Join(jobPath, fname)
+							if rmErr := os.Remove(partPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+								slog.Warn("启动清理孤儿试听临时文件失败", "path", partPath, "error", rmErr)
+							}
+						}
+					}
+				}
+			}
+			if !activePreparing[jobID] {
+				srcPath := filepath.Join(jobPath, "source.wav")
+				if info, lErr := os.Lstat(srcPath); lErr == nil && info.Mode().IsRegular() {
+					if rmErr := os.Remove(srcPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						slog.Warn("启动清理遗留本地原录音失败", "path", srcPath, "error", rmErr)
+					}
+				}
+			}
+		}
+	}
+}
+
 // RecoverStaleJobs 按实例归属与心跳状态安全恢复本机或失联实例遗留的未结束任务，
 // 绝不误杀其他存活控制面副本正在执行的 preparing 任务，也绝不重复拉起同一任务的归档监控。
 func (s *Service) RecoverStaleJobs(ctx context.Context) {
@@ -232,7 +378,8 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 	if err != nil || mode != core.ModeLive {
 		return
 	}
-	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, ''), j.owner_token, j.updated_at, j.node_id,j.model, n.id IS NULL, COALESCE(n.status='stopped' AND n.verified_stopped=1,FALSE)
+	rows, err := s.store.SQL.QueryContext(ctx, `SELECT j.id, j.status, COALESCE(j.owner_id, ''), COALESCE(j.owner_heartbeat_at, ''), j.owner_token, j.updated_at, j.node_id, j.model,
+ COALESCE(j.error, ''), COALESCE(j.voice_id, ''), j.save_server, n.id IS NULL, COALESCE(n.status='stopped' AND n.verified_stopped=1,FALSE)
  FROM training_jobs j LEFT JOIN pool_nodes n ON n.id = j.node_id
  WHERE j.status IN (?, ?, ?) AND (n.id IS NULL OR n.mode = ?)`, StatusPreparing, StatusTraining, StatusSaving, mode)
 	if err != nil {
@@ -240,13 +387,15 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 		return
 	}
 	type pend struct {
-		id, status, ownerID, heartbeat, token, updated, nodeID, model string
-		missing, stopped                                              bool
+		id, status, ownerID, heartbeat, token, updated, nodeID, model, errText, voiceID string
+		saveServer, missing, stopped                                                    bool
 	}
 	var list []pend
 	for rows.Next() {
 		var p pend
-		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat, &p.token, &p.updated, &p.nodeID, &p.model, &p.missing, &p.stopped) == nil {
+		var ss int
+		if rows.Scan(&p.id, &p.status, &p.ownerID, &p.heartbeat, &p.token, &p.updated, &p.nodeID, &p.model, &p.errText, &p.voiceID, &ss, &p.missing, &p.stopped) == nil {
+			p.saveServer = ss == 1
 			list = append(list, p)
 		}
 	}
@@ -266,10 +415,12 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			return
 		}
 		s.mu.Lock()
-		localPrep := s.prep[p.id] != nil
-		localWatch := s.watching[p.id] || s.launching[p.id]
+		prepEntryRef := s.prep[p.id]
+		localPrep := prepEntryRef != nil
+		localWatch := s.watching[p.id] != "" || s.launching[p.id]
 		s.mu.Unlock()
-		if (p.status == StatusPreparing && localPrep) || (p.status != StatusPreparing && localWatch) {
+		// 节点已删除或已确认停机时不再被本地挂起的 prepEntry 挡住，允许巡检立即收回破除 25 分钟僵尸态。
+		if (p.status == StatusPreparing && localPrep && !p.missing && !p.stopped) || (p.status != StatusPreparing && localWatch) {
 			continue
 		}
 
@@ -285,8 +436,9 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 				continue
 			}
 		}
-		// 多副本集群模式：若任务归属其他控制面实例且心跳仍在有效租期内，严格跳过绝不误杀或并发归档。
-		if clusterMode && p.ownerID != "" {
+		// 多副本集群模式：若任务归属其他控制面实例且心跳仍在有效租期内，严格跳过绝不误杀或并发归档；
+		// 但节点已删除或已确认停机的准备任务允许立即收回。
+		if clusterMode && p.ownerID != "" && !(p.status == StatusPreparing && (p.missing || p.stopped)) {
 			if at, ok := core.ParseUTCTimestamp(p.heartbeat); ok && now.Sub(at) < staleOwnerTimeout {
 				continue
 			}
@@ -303,6 +455,8 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 				msg = "原节点记录已被删除，已结束本地录音整理任务。远端状态未知，请人工核对远端进程与计费。"
 			} else if p.stopped {
 				msg = "节点已确认停机，录音整理已中断，请重新上传"
+			} else if trimmedErr := strings.TrimSpace(p.errText); trimmedErr != "" {
+				msg = core.RedactSecrets(trimmedErr)
 			}
 			if !jobIDRe.MatchString(p.id) {
 				slog.Warn("缺少可验证的原准备阶段标识，保留任务占用", "job", p.id)
@@ -316,6 +470,9 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 			}
 			if n, e := claim.RowsAffected(); e != nil || n != 1 {
 				continue
+			}
+			if prepEntryRef != nil && (p.missing || p.stopped) {
+				prepEntryRef.markUserCancelled()
 			}
 			p.ownerID, p.heartbeat = owner, nowISO
 			lease := ownerLease{owner, p.token}
@@ -353,6 +510,89 @@ func (s *Service) RecoverStaleJobs(ctx context.Context) {
 				slog.Error("回收中断的录音整理任务失败", "job", p.id, "error", err)
 			} else if changed > 0 {
 				slog.Warn("训练准备任务已按重启/失联策略回收", "job", p.id, "prev_owner", p.ownerID)
+			}
+			continue
+		}
+
+		// 处理导出阶段中断后尚未确认远端停止的 saving 任务：必须先按原阶段令牌确认停止，再决定回收失败或继续归档。
+		if p.status == StatusSaving && (strings.HasPrefix(p.token, pendingExportFailPrefix) || strings.HasPrefix(p.token, pendingExportResumePrefix)) {
+			isResume := strings.HasPrefix(p.token, pendingExportResumePrefix)
+			exportToken := strings.TrimPrefix(strings.TrimPrefix(p.token, pendingExportFailPrefix), pendingExportResumePrefix)
+			if !jobIDRe.MatchString(p.id) || exportToken == "" {
+				slog.Warn("缺少可验证的原导出阶段标识，保留任务占用", "job", p.id)
+				continue
+			}
+			owner := myID + "-recovery"
+			claim, err := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs SET owner_id=?,owner_heartbeat_at=? WHERE id=? AND node_id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=?`,
+				owner, nowISO, p.id, p.nodeID, StatusSaving, p.ownerID, p.heartbeat, p.token)
+			if err != nil {
+				slog.Warn("认领待确认停止的导出任务失败", "job", p.id, "error", err)
+				continue
+			}
+			if n, e := claim.RowsAffected(); e != nil || n != 1 {
+				continue
+			}
+			p.ownerID, p.heartbeat = owner, nowISO
+			lease := ownerLease{owner: owner, token: p.token}
+			stopCtx, cancel := context.WithTimeout(lease.bind(ctx), 15*time.Second)
+			if !p.saveServer && p.voiceID != "" {
+				stopCtx = withCleanupVoiceCache(stopCtx, p.voiceID)
+			}
+			if !p.missing && !p.stopped {
+				err = s.confirmStageStop(stopCtx, p.nodeID, "export", p.id, specOf(p.model), exportToken)
+			}
+			cancel()
+			if err != nil {
+				s.releaseOwnerLease(lease.bind(ctx), p.id, []string{StatusSaving})
+				slog.Warn("未确认中断的导出阶段已停止，保留节点占用", "job", p.id)
+				continue
+			}
+			if isResume && !p.missing && !p.stopped {
+				nextLease := s.newLease()
+				var claimed int64
+				err = db.RunWithRetry(ctx, 3, func() error {
+					res, e := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+     SET owner_id=?, owner_heartbeat_at=?, owner_token=?
+     WHERE id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=?`,
+						nextLease.owner, nowISO, nextLease.token, p.id, StatusSaving, p.ownerID, p.heartbeat, p.token)
+					if e != nil {
+						return e
+					}
+					claimed, e = res.RowsAffected()
+					return e
+				})
+				if err == nil && claimed == 1 {
+					s.watch(p.id, nextLease)
+				}
+				continue
+			}
+			msg := "导出阶段连接中断，远端已确认停止"
+			if p.missing {
+				msg = "原节点记录已被删除，已结束本地导出任务。远端状态未知，请人工核对远端进程与计费。"
+			} else if p.stopped {
+				msg = "节点已确认停机，导出阶段已中断"
+			} else if trimmedErr := strings.TrimSpace(p.errText); trimmedErr != "" {
+				msg = core.RedactSecrets(trimmedErr)
+			}
+			var changed int64
+			err = db.RunWithRetry(ctx, 3, func() error {
+				res, e := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+     SET status=?, error=?, message='', finished_at=?, owner_id='', owner_heartbeat_at='', owner_token='',
+     voice_id=CASE WHEN save_server=0 THEN '' ELSE voice_id END, updated_at=?
+     WHERE id=? AND status=? AND owner_id=? AND owner_heartbeat_at=? AND owner_token=? AND node_id=?
+       AND (NOT ? OR NOT EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id=training_jobs.node_id))
+       AND (NOT ? OR EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id=training_jobs.node_id AND n.mode='live' AND n.status='stopped' AND n.verified_stopped=1))`,
+					StatusFailed, msg, nowISO, nowISO, p.id, StatusSaving, p.ownerID, p.heartbeat, p.token, p.nodeID, p.missing, p.stopped)
+				if e != nil {
+					return e
+				}
+				changed, e = res.RowsAffected()
+				return e
+			})
+			if err != nil {
+				slog.Error("回收已确认停止的导出任务失败", "job", p.id, "error", err)
+			} else if changed > 0 {
+				slog.Warn("中断的导出任务已确认远端停止并释放节点", "job", p.id)
 			}
 			continue
 		}
@@ -490,7 +730,7 @@ func (s *Service) releaseOwnerLease(ctx context.Context, id string, statuses []s
 	}
 	lease, _ := leaseFrom(ctx)
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(statuses)), ",")
-	query := `UPDATE training_jobs SET owner_id = '', owner_heartbeat_at = '', owner_token = CASE WHEN status='preparing' THEN owner_token ELSE 'released' END WHERE id = ? AND owner_id = ? AND owner_token = ? AND status IN (` + placeholders + `)`
+	query := `UPDATE training_jobs SET owner_id = '', owner_heartbeat_at = '', owner_token = CASE WHEN status='preparing' OR owner_token LIKE 'pending-export-%' THEN owner_token ELSE 'released' END WHERE id = ? AND owner_id = ? AND owner_token = ? AND status IN (` + placeholders + `)`
 	args := make([]any, 0, 3+len(statuses))
 	args = append(args, id, lease.owner, lease.token)
 	for _, st := range statuses {
@@ -505,6 +745,7 @@ func (s *Service) releaseOwnerLease(ctx context.Context, id string, statuses []s
 }
 
 func (s *Service) fail(ctx context.Context, id, msg string) {
+	msg = core.RedactSecrets(msg)
 	slog.Warn("训练任务失败", "job", id, "error", msg)
 	// 仅保存云盘时，预分配的编号只用于显卡生成试听，并不对应服务器音色。
 	err := s.updateSaving(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
@@ -516,6 +757,7 @@ func (s *Service) fail(ctx context.Context, id, msg string) {
 }
 
 func (s *Service) failPreparing(ctx context.Context, id, msg string) {
+	msg = core.RedactSecrets(msg)
 	slog.Warn("录音整理任务失败", "job", id, "error", msg)
 	err := s.updatePreparing(ctx, id, `status = ?, error = ?, message = '', finished_at = ?,
 		owner_id = '', owner_heartbeat_at = '', owner_token = ''`, StatusFailed, msg, s.sharedNowISO(ctx))
@@ -591,6 +833,59 @@ func (s *Service) List(ctx context.Context) ([]Job, error) {
 	return out, rows.Err()
 }
 
+// nodeReclaimState 复用失联巡检的节点已删除或已确认停机判据，决定取消接口是否允许跳过远端探测直接本地收回。
+func (s *Service) nodeReclaimState(ctx context.Context, nodeID string) (missing, verifiedStopped bool, err error) {
+	var status string
+	var verified int
+	err = s.store.Reader().QueryRowContext(
+		ctx,
+		`SELECT status, COALESCE(verified_stopped, 0) FROM pool_nodes WHERE id = ? AND mode = 'live'`,
+		nodeID,
+	).Scan(&status, &verified)
+	if errors.Is(err, sql.ErrNoRows) {
+		var anyCount int
+		if cErr := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(1) FROM pool_nodes WHERE id = ?`, nodeID).Scan(&anyCount); cErr != nil {
+			return false, false, cErr
+		}
+		return anyCount == 0, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return false, status == "stopped" && verified == 1, nil
+}
+
+// reclaimCancelledByNodeState 在原子条件更新内复核节点已删除或已确认停机状态，随后将本地任务安全置为 cancelled。
+func (s *Service) reclaimCancelledByNodeState(ctx context.Context, j Job, status, msg string, missing, verifiedStopped bool) error {
+	var changed int64
+	err := db.RunWithRetry(ctx, 3, func() error {
+		now, clockErr := s.sharedNow(ctx)
+		if clockErr != nil {
+			return clockErr
+		}
+		nowISO := now.Format(time.RFC3339Nano)
+		res, execErr := s.store.SQL.ExecContext(ctx, `UPDATE training_jobs
+ SET status = ?, message = ?, finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = '',
+     voice_id = CASE WHEN save_server = 0 THEN '' ELSE voice_id END, updated_at = ?
+ WHERE id = ? AND status = ? AND owner_id = ? AND owner_token = ? AND node_id = ?
+   AND (NOT ? OR NOT EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id = training_jobs.node_id))
+   AND (NOT ? OR EXISTS (SELECT 1 FROM pool_nodes n WHERE n.id = training_jobs.node_id AND n.mode = 'live' AND n.status = 'stopped' AND n.verified_stopped = 1))`,
+			StatusCancelled, msg, nowISO, nowISO, j.ID, status, j.lease.owner, j.lease.token, j.NodeID, missing, verifiedStopped)
+		if execErr != nil {
+			return execErr
+		}
+		changed, execErr = res.RowsAffected()
+		return execErr
+	})
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return fmt.Errorf("%w: 训练状态或归属已变化，请刷新查看", ErrConflict)
+	}
+	return nil
+}
+
 // Cancel 停止准备中或训练中的任务。
 func (s *Service) Cancel(ctx context.Context, id string) error {
 	j, err := s.Get(ctx, id)
@@ -603,6 +898,29 @@ func (s *Service) Cancel(ctx context.Context, id string) error {
 	}
 	if j.Status != StatusTraining {
 		return fmt.Errorf("%w: 只能停止准备中或训练中的任务", ErrConflict)
+	}
+	missing, verifiedStopped, stateErr := s.nodeReclaimState(ctx, j.NodeID)
+	if stateErr != nil {
+		return stateErr
+	}
+	if missing || verifiedStopped {
+		msg := "节点已确认停机，已停止本地训练任务"
+		if missing {
+			msg = "原节点记录已被删除，已停止本地训练任务（远端状态未知，请人工核对远端进程与计费）"
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		err = s.reclaimCancelledByNodeState(dbCtx, j, StatusTraining, msg, missing, verifiedStopped)
+		if errors.Is(err, ErrConflict) {
+			latest, readErr := s.Get(dbCtx, id)
+			if readErr != nil {
+				return readErr
+			}
+			if latest.Status == StatusCancelled {
+				return nil
+			}
+		}
+		return err
 	}
 	if j.StartedAt == "" {
 		return fmt.Errorf("%w: 正在确认训练是否启动，请稍后重试", ErrConflict)
@@ -628,15 +946,78 @@ func (s *Service) cancelPreparing(ctx context.Context, j Job) error {
 	s.mu.Lock()
 	entry := s.prep[j.ID]
 	s.mu.Unlock()
-	// 远端先禁止本轮准备再清理同会话进程。缺少有效回执时不释放训练占用。
-	err := s.confirmPrepStop(ctx, j.NodeID, j.ID, j.Model, j.lease.token)
+	missing, verifiedStopped, stateErr := s.nodeReclaimState(ctx, j.NodeID)
+	if stateErr != nil {
+		return stateErr
+	}
+	// 节点已确认停机或已删除时跳过远端探测，立即中断本地阻塞协程并在原子更新内复核节点状态后收回。
+	if missing || verifiedStopped {
+		if entry != nil {
+			entry.markUserCancelled()
+		}
+		msg := "节点已确认停机，已停止本地录音整理任务"
+		if missing {
+			msg = "原节点记录已被删除，已停止本地录音整理任务（远端状态未知，请人工核对远端进程与计费）"
+		}
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		err := s.reclaimCancelledByNodeState(dbCtx, j, StatusPreparing, msg, missing, verifiedStopped)
+		if errors.Is(err, ErrConflict) {
+			latest, readErr := s.Get(dbCtx, j.ID)
+			if readErr != nil {
+				return readErr
+			}
+			if latest.Status == StatusCancelled {
+				return nil
+			}
+			return fmt.Errorf("%w: 录音整理已结束，请刷新查看结果", ErrConflict)
+		}
+		if err != nil {
+			return fmt.Errorf("记录取消录音整理状态失败：%w", err)
+		}
+		return nil
+	}
+	if j.lease.token == "" || j.lease.token == "released" {
+		return fmt.Errorf("%w: 缺少原准备阶段标识，无法安全确认停止", ErrConflict)
+	}
+	// 先在库内以取消归属占住 preparing 行（同时保留原 owner_token）并置本地取消意向，
+	// 彻底阻断远端强杀后同副本或跨副本后台 prep 协程抢先写 failed 导致返 409。
+	cancelOwner := s.getInstanceID() + "-cancel-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
+	nowISO := s.sharedNowISO(ctx)
+	if err := s.updatePreparing(ctx, j.ID, "owner_id = ?, owner_heartbeat_at = ?, message = ?", cancelOwner, nowISO, "正在停止录音整理"); err != nil {
+		if errors.Is(err, ErrConflict) {
+			latest, readErr := s.Get(ctx, j.ID)
+			if readErr != nil {
+				return readErr
+			}
+			if latest.Status == StatusCancelled {
+				return nil
+			}
+			if latest.Status != StatusPreparing {
+				return fmt.Errorf("%w: 录音整理已结束，请刷新查看结果", ErrConflict)
+			}
+			return fmt.Errorf("%w: 录音整理状态正在变更，请稍后重试", ErrConflict)
+		}
+		return fmt.Errorf("记录取消录音整理意向失败：%w", err)
+	}
+	if entry != nil {
+		entry.markCancelIntent()
+	}
+	cancelLease := ownerLease{owner: cancelOwner, token: j.lease.token}
+	cancelCtx := cancelLease.bind(ctx)
+	// 远端先禁止本轮准备再清理同会话进程。缺少有效回执时不释放训练占用，保留原阶段令牌供重试或巡检回收。
+	err := s.confirmPrepStop(cancelCtx, j.NodeID, j.ID, j.Model, j.lease.token)
 	if err != nil {
+		s.releaseOwnerLease(cancelCtx, j.ID, []string{StatusPreparing})
+		if entry != nil {
+			entry.markUserCancelled()
+		}
 		return err
 	}
 	if entry != nil {
 		entry.markUserCancelled()
 	}
-	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	dbCtx, cancel := context.WithTimeout(cancelLease.bind(context.WithoutCancel(ctx)), 10*time.Second)
 	defer cancel()
 	err = s.updatePreparing(dbCtx, j.ID,
 		"status = ?, message = '已停止', finished_at = ?, owner_id = '', owner_heartbeat_at = '', owner_token = ''",
@@ -694,6 +1075,12 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		return err
 	}
 	if count == 0 {
+		// 区分并发删除导致记录已不存在（404）与任务状态切入进行中（409）。
+		if _, getErr := s.Get(ctx, id); errors.Is(getErr, ErrNotFound) {
+			return ErrNotFound
+		} else if getErr != nil {
+			return getErr
+		}
 		return fmt.Errorf("%w: 任务进行中，请先停止", ErrConflict)
 	}
 	if err := os.RemoveAll(s.jobDir(id)); err != nil {
@@ -707,6 +1094,9 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 			defer s.bg.Done()
 			cctx, cancel := context.WithTimeout(s.baseCtx, 80*time.Second)
 			defer cancel()
+			if !j.SaveServer && j.VoiceID != "" {
+				cctx = withCleanupVoiceCache(cctx, j.VoiceID)
+			}
 			if _, err := s.runScript(cctx, j.NodeID, "cleanup", id, specOf(j.Model), nil, 80*time.Second); err != nil {
 				slog.Warn("训练记录已删除，未确认远端临时文件清理结果", "job", id)
 			}
@@ -714,18 +1104,30 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 	return nil
 }
-func (s *Service) confirmPrepStop(ctx context.Context, nodeID, id, model, token string) error {
-	if token == "" || token == "released" {
-		return fmt.Errorf("%w: 缺少原准备阶段标识，无法安全确认停止", ErrConflict)
+
+func (s *Service) confirmStageStop(ctx context.Context, nodeID, stage, id string, spec ModelSpec, token string) error {
+	label := "阶段"
+	switch stage {
+	case "prep":
+		label = "准备"
+	case "export":
+		label = "导出"
 	}
-	out, err := s.runScript(ctx, nodeID, "cancel", id, specOf(model), map[string]any{"stage": "prep", "token": token}, 15*time.Second)
+	if token == "" || token == "released" {
+		return fmt.Errorf("%w: 缺少原%s阶段标识，无法安全确认停止", ErrConflict, label)
+	}
+	out, err := s.runScript(ctx, nodeID, "cancel", id, spec, map[string]any{"stage": stage, "token": token}, 15*time.Second)
 	if err != nil {
-		return fmt.Errorf("未能确认远端准备进程停止：%w", err)
+		return fmt.Errorf("未能确认远端%s进程停止：%w", label, err)
 	}
 	if stopped, _ := out["stopped"].(bool); !stopped {
-		return fmt.Errorf("%w: 远端准备进程尚未停止", ErrConflict)
+		return fmt.Errorf("%w: 远端%s进程尚未停止", ErrConflict, label)
 	}
 	return nil
+}
+
+func (s *Service) confirmPrepStop(ctx context.Context, nodeID, id, model, token string) error {
+	return s.confirmStageStop(ctx, nodeID, "prep", id, specOf(model), token)
 }
 
 // 没有原始阶段令牌的旧任务不得尝试终止任意进程，只接受明确的空闲证明。

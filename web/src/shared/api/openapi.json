@@ -7230,10 +7230,24 @@
             "description": "当前相对目录路径",
             "type": "string"
           },
-          "total": {
-            "description": "条目数量",
+          "skipped_invalid": {
+            "description": "已跳过的非 UTF-8 异常编码文件名数量",
             "format": "int64",
             "type": "integer"
+          },
+          "total": {
+            "description": "本次返回的条目数量",
+            "format": "int64",
+            "type": "integer"
+          },
+          "total_entries": {
+            "description": "目录内有效条目总数（截断前总数）",
+            "format": "int64",
+            "type": "integer"
+          },
+          "truncated": {
+            "description": "目录条目数超过单次浏览上限时是否已截断",
+            "type": "boolean"
           }
         },
         "required": [
@@ -15021,6 +15035,24 @@
           },
           {
             "in": "query",
+            "name": "mode",
+            "schema": {
+              "enum": [
+                "live",
+                "simulation"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "last_event_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
             "name": "replay",
             "schema": {
               "type": "integer"
@@ -15039,6 +15071,13 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -15054,6 +15093,9 @@
           },
           "401": {
             "description": "会话或票据无效"
+          },
+          "429": {
+            "description": "实时事件流并发连接已达上限"
           },
           "503": {
             "description": "服务正在退出"

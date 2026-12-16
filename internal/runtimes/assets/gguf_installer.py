@@ -257,13 +257,98 @@ def fetch_releases_via_html():
             continue
     return out_rels
 
-def main():
-    install_root = Path("/opt/nexus-llama")
+def _has_symlink_in_chain(path):
+    p = Path(path)
+    for cur in (p, *p.parents):
+        if cur.is_symlink():
+            return True
+    return False
+
+def _is_safe_writable_dir(path, my_uid=None, create_mode=0o700):
+    p = Path(path)
+    raw = str(p)
+    if not p.is_absolute() or ".." in p.parts or raw.startswith("//") or p in (Path("/"), Path("/tmp")):
+        return False
+    chain = list(reversed((p, *p.parents)))
+    for anc in chain:
+        try:
+            if anc.is_symlink():
+                return False
+            if anc != p and anc.exists():
+                st_a = anc.lstat()
+                if my_uid is not None and (st_a.st_mode & 0o1000) == 0 and (st_a.st_mode & 0o002) != 0:
+                    return False
+        except OSError:
+            return False
     try:
-        install_root.mkdir(parents=True, exist_ok=True)
-    except PermissionError:
-        install_root = Path.home() / ".local" / "opt" / "nexus-llama"
-        install_root.mkdir(parents=True, exist_ok=True)
+        missing = [d for d in chain if not d.exists()]
+        for d in missing:
+            if d.is_symlink():
+                return False
+            d.mkdir(mode=create_mode, exist_ok=True)
+            if os.name == "posix":
+                os.chmod(d, create_mode)
+        if p.is_symlink() or not p.is_dir():
+            return False
+        if my_uid is not None:
+            st = p.lstat()
+            if st.st_uid != my_uid or (st.st_mode & 0o022) != 0:
+                return False
+        probe = tempfile.mkdtemp(prefix=".nexus-probe-", dir=str(p))
+        os.rmdir(probe)
+        return True
+    except OSError:
+        return False
+
+def resolve_install_root(primary=None, my_uid=None):
+    """安全选定 llama-server 安装目录：先核验系统目录非软链、属主合法且真可建子目录，否则回退用户私有 0700 目录。"""
+    uid = my_uid if my_uid is not None else (os.getuid() if hasattr(os, "getuid") else None)
+    prim = Path(primary) if primary is not None else Path("/opt/nexus-llama")
+    if _is_safe_writable_dir(prim, my_uid=uid, create_mode=0o700):
+        return prim
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = None
+    if home is not None and home.is_absolute() and home not in (Path("/"), Path("/tmp")) and not _has_symlink_in_chain(home) and home.is_dir():
+        fb = home / ".local" / "opt" / "nexus-llama"
+        if _is_safe_writable_dir(fb, my_uid=uid, create_mode=0o700):
+            if os.name == "posix":
+                os.chmod(fb, 0o700)
+            return fb
+    run_dir = (os.environ.get("NEXUS_RUN_DIR") or "").strip()
+    if run_dir:
+        fb_run = Path(run_dir) / "llama-bin"
+        if _is_safe_writable_dir(fb_run, my_uid=uid, create_mode=0o700):
+            return fb_run
+    u = uid if uid is not None else 0
+    fb_tmp = (Path(f"/tmp/colab-nexus-llama-{u}") if os.name == "posix" else Path(tempfile.gettempdir()) / f"colab-nexus-llama-{u}")
+    if _is_safe_writable_dir(fb_tmp, my_uid=uid, create_mode=0o700):
+        return fb_tmp
+    raise RuntimeError("未能找到当前用户安全可写的 llama-server 安装目录")
+
+def _write_safe_wrapper(wrapper_path, content, my_uid=None):
+    parent = wrapper_path.parent
+    if _has_symlink_in_chain(parent) or wrapper_path.is_symlink():
+        raise PermissionError(f"包装脚本目录或目标存在符号链接: {wrapper_path}")
+    if not parent.exists():
+        parent.mkdir(parents=True, mode=0o755, exist_ok=True)
+    if parent.is_symlink() or not parent.is_dir():
+        raise PermissionError(f"包装脚本父目录非法: {parent}")
+    if my_uid is not None:
+        st_p = parent.lstat()
+        if st_p.st_uid not in (0, my_uid) or (st_p.st_mode & 0o002) != 0:
+            raise PermissionError(f"包装脚本父目录属主或权限异常: {parent}")
+        if wrapper_path.exists() and wrapper_path.lstat().st_uid != my_uid:
+            raise PermissionError(f"包装脚本属主不属于当前用户: {wrapper_path}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(wrapper_path), flags, 0o755)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(content.encode("utf-8"))
+    os.chmod(wrapper_path, 0o755)
+
+def main():
+    install_root = resolve_install_root()
 
     drv_cuda = detect_driver_cuda()
     print(f"[引擎安装] 检测到宿主机驱动最高 CUDA 版本: {drv_cuda or '无GPU/CPU模式'}", flush=True)
@@ -292,10 +377,15 @@ def main():
     if safe_tag in ("", ".", "..") or (base_root / safe_tag).is_symlink():
         raise ValueError("安装缓存版本目录无效")
     install_root = base_root / safe_tag
+    my_uid = os.getuid() if hasattr(os, "getuid") else None
+    if install_root.is_symlink() or install_root.resolve().parent != base_root.resolve():
+        raise ValueError("安装缓存版本目录存在路径逃逸或符号链接")
     if install_root.exists():
+        if my_uid is not None and install_root.lstat().st_uid != my_uid:
+            raise PermissionError("版本安装目录属主异常")
         shutil.rmtree(install_root, ignore_errors=True)
-    install_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="nexus-llama-dl-") as td:
+    install_root.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="nexus-llama-dl-", dir=str(base_root)) as td:
         main_tgz = Path(td) / "main.tar.gz"
         download_stream(murl, main_tgz, asset_digest(releases, mname))
         safe_extract(main_tgz, install_root)
@@ -330,31 +420,17 @@ def main():
                 if str(bin_path.parent) not in lib_dirs:
                     lib_dirs.insert(0, str(bin_path.parent))
 
+        wrapper_content = (
+            "#!/usr/bin/env bash\n"
+            + f'export LD_LIBRARY_PATH={shlex.quote(":".join(lib_dirs))}:"${{LD_LIBRARY_PATH:-}}"\n'
+            + f'exec {shlex.quote(str(bin_path))} "$@"\n'
+        )
         wrapper_path = Path("/usr/local/bin/llama-server")
         try:
-            wrapper_path.parent.mkdir(parents=True, exist_ok=True)
-            test_w = wrapper_path
-            if test_w.is_symlink():
-                test_w.unlink()
-            test_w.write_text(
-                "#!/usr/bin/env bash\n"
-                + f'export LD_LIBRARY_PATH={shlex.quote(":".join(lib_dirs))}:"${{LD_LIBRARY_PATH:-}}"\n'
-                + f'exec {shlex.quote(str(bin_path))} "$@"\n',
-                encoding="utf-8",
-            )
-            os.chmod(test_w, 0o755)
-        except PermissionError:
+            _write_safe_wrapper(wrapper_path, wrapper_content, my_uid=my_uid)
+        except OSError:
             wrapper_path = Path.home() / ".local" / "bin" / "llama-server"
-            wrapper_path.parent.mkdir(parents=True, exist_ok=True)
-            if wrapper_path.is_symlink():
-                wrapper_path.unlink()
-            wrapper_path.write_text(
-                "#!/usr/bin/env bash\n"
-                + f'export LD_LIBRARY_PATH={shlex.quote(":".join(lib_dirs))}:"${{LD_LIBRARY_PATH:-}}"\n'
-                + f'exec {shlex.quote(str(bin_path))} "$@"\n',
-                encoding="utf-8",
-            )
-            os.chmod(wrapper_path, 0o755)
+            _write_safe_wrapper(wrapper_path, wrapper_content, my_uid=my_uid)
 
         ver_res = subprocess.run([str(wrapper_path), "--version"], capture_output=True, text=True, timeout=10, check=False)
         if ver_res.returncode == 0:

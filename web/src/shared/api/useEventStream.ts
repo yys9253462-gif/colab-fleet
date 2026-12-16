@@ -41,6 +41,8 @@ export interface UseEventStreamOptions<T = unknown> {
   baseDelayMs?: number;
   /** 重连退避上限毫秒数（默认 30000 毫秒） */
   maxDelayMs?: number;
+  /** 连接稳定存活超过该时长后再清零退避计数（默认 10000 毫秒，避免首包后断流引发 1 秒换票风暴） */
+  stableResetMs?: number;
   /** 收到任意事件回调 */
   onMessage?: (envelope: StreamEventEnvelope<T>) => void;
   /** 每次换票前同步执行，供调用方记录该连接所属的会话。 */
@@ -66,14 +68,16 @@ export interface UseEventStreamReturn<T = unknown> {
 }
 
 /**
- * 向后端申请一次性短时实时流票据（避免将长效会话令牌暴露在查询参数中）
+ * 向后端申请一次性短时实时流票据（避免将长效会话令牌暴露在查询参数中，支持外部取消信号）
  */
 export async function requestStreamTicket(
-  purpose: StreamTicketPurpose = "racer_sse"
+  purpose: StreamTicketPurpose = "racer_sse",
+  signal?: AbortSignal
 ): Promise<string> {
   const res = await apiFetch<StreamTicketModel>("/api/auth/stream-ticket", {
     method: "POST",
-    body: { purpose }
+    body: { purpose },
+    signal
   });
   const ticket = typeof res.ticket === "string" ? res.ticket.trim() : "";
   if (!ticket) {
@@ -126,21 +130,53 @@ export function useEventStream<T = unknown>(
   const maxRetries = Math.max(0, options.maxRetries ?? 8);
   const baseDelayMs = Math.max(200, options.baseDelayMs ?? 1000);
   const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 30_000);
+  const stableResetMs = Math.max(0, options.stableResetMs ?? 10_000);
 
+  type TimerHandle = ReturnType<typeof setTimeout> | number;
   let source: EventSource | null = null;
   let cursorTarget = "";
-  let retryTimer: number | null = null;
+  let retryTimer: TimerHandle | null = null;
+  let stableTimer: TimerHandle | null = null;
+  let ticketController: AbortController | null = null;
   let manualClosed = false;
   let generation = 0;
 
-  function clearRetryTimer(): void {
-    if (retryTimer !== null) {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
+  function scheduleTimer(fn: () => void, ms: number): TimerHandle | null {
+    if (typeof window !== "undefined" && typeof window.setTimeout === "function") {
+      return window.setTimeout(fn, ms);
+    }
+    if (typeof setTimeout === "function") {
+      return setTimeout(fn, ms);
+    }
+    return null;
+  }
+
+  function cancelTimer(handle: TimerHandle | null): void {
+    if (handle === null) return;
+    if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+      window.clearTimeout(handle as number);
+    } else if (typeof clearTimeout === "function") {
+      clearTimeout(handle as ReturnType<typeof setTimeout>);
     }
   }
 
+  function clearRetryTimer(): void {
+    cancelTimer(retryTimer);
+    retryTimer = null;
+  }
+
+  function clearStableTimer(): void {
+    cancelTimer(stableTimer);
+    stableTimer = null;
+  }
+
+  function abortTicketRequest(): void {
+    ticketController?.abort();
+    ticketController = null;
+  }
+
   function closeSourceOnly(): void {
+    clearStableTimer();
     if (source) {
       source.close();
       source = null;
@@ -190,7 +226,7 @@ export function useEventStream<T = unknown>(
     errorMessage.value = reason;
     const delay = calcBackoffDelay(retryCount.value, baseDelayMs, maxDelayMs);
     clearRetryTimer();
-    retryTimer = window.setTimeout(() => {
+    retryTimer = scheduleTimer(() => {
       retryTimer = null;
       if (!manualClosed && currentGen === generation) {
         void openConnection(currentGen);
@@ -202,6 +238,7 @@ export function useEventStream<T = unknown>(
     if (manualClosed || !["open", "connecting", "reconnecting"].includes(status.value)) return;
     generation += 1;
     clearRetryTimer();
+    abortTicketRequest();
     closeSourceOnly();
     status.value = "reconnecting";
     errorMessage.value = "当前浏览器已离线，网络恢复后将自动续连实时流";
@@ -210,6 +247,7 @@ export function useEventStream<T = unknown>(
   function handleWindowOnline(): void {
     if (manualClosed || status.value !== "reconnecting") return;
     clearRetryTimer();
+    abortTicketRequest();
     retryCount.value = 0;
     errorMessage.value = "";
     generation += 1;
@@ -218,6 +256,7 @@ export function useEventStream<T = unknown>(
 
   async function openConnection(currentGen: number): Promise<void> {
     closeSourceOnly();
+    abortTicketRequest();
     const targetPath = (toValue(options.url) || "").trim();
     if (!targetPath) {
       status.value = "error";
@@ -227,12 +266,15 @@ export function useEventStream<T = unknown>(
     }
 
     status.value = retryCount.value > 0 ? "reconnecting" : "connecting";
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    ticketController = controller;
     let ticket: string;
     try {
       options.onTicketRequest?.();
-      ticket = await requestStreamTicket(purpose);
+      ticket = await requestStreamTicket(purpose, controller?.signal);
     } catch (err) {
-      if (manualClosed || currentGen !== generation) return;
+      if (ticketController === controller) ticketController = null;
+      if (manualClosed || currentGen !== generation || controller?.signal.aborted) return;
       if (err instanceof ApiError && err.status === 401) {
         status.value = "error";
         errorMessage.value = "登录会话已失效，请重新登录后再连接实时流";
@@ -243,6 +285,7 @@ export function useEventStream<T = unknown>(
       scheduleReconnect(currentGen, msg);
       return;
     }
+    if (ticketController === controller) ticketController = null;
 
     if (manualClosed || currentGen !== generation) return;
 
@@ -264,9 +307,20 @@ export function useEventStream<T = unknown>(
 
     es.onopen = () => {
       if (currentGen !== generation) return;
-      retryCount.value = 0;
       errorMessage.value = "";
       status.value = "open";
+      // 仅当连接稳定存活超过稳定窗口后再归零退避计数，避免首包后立即断流引发无限 1 秒换票风暴。
+      clearStableTimer();
+      if (stableResetMs === 0) {
+        retryCount.value = 0;
+      } else {
+        stableTimer = scheduleTimer(() => {
+          stableTimer = null;
+          if (!manualClosed && currentGen === generation && status.value === "open") {
+            retryCount.value = 0;
+          }
+        }, stableResetMs);
+      }
       options.onOpen?.();
     };
 
@@ -294,6 +348,7 @@ export function useEventStream<T = unknown>(
   async function connect(): Promise<void> {
     manualClosed = false;
     clearRetryTimer();
+    abortTicketRequest();
     generation += 1;
     retryCount.value = 0;
     errorMessage.value = "";
@@ -304,6 +359,7 @@ export function useEventStream<T = unknown>(
     manualClosed = true;
     generation += 1;
     clearRetryTimer();
+    abortTicketRequest();
     closeSourceOnly();
     if (status.value !== "closed") {
       status.value = "closed";
@@ -329,6 +385,7 @@ export function useEventStream<T = unknown>(
     manualClosed = true;
     generation += 1;
     clearRetryTimer();
+    abortTicketRequest();
     closeSourceOnly();
     if (typeof window !== "undefined") {
       window.removeEventListener("offline", handleWindowOffline);

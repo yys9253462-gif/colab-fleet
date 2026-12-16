@@ -42,11 +42,12 @@ type cliProxyBridge struct {
 	connSem           chan struct{}
 	forwardedUpstream atomic.Bool
 
-	mu          sync.Mutex
-	closed      bool
-	lastDialErr error
-	conns       map[net.Conn]struct{}
-	wg          sync.WaitGroup
+	mu             sync.Mutex
+	closed         bool
+	lastDialErr    error
+	lastBlockedErr error
+	conns          map[net.Conn]struct{}
+	wg             sync.WaitGroup
 }
 
 type cliProxyBridgeOptions struct {
@@ -101,11 +102,19 @@ func (b *cliProxyBridge) ProxyURL() string {
 	return b.proxyURL
 }
 
-// LastDialError 返回最近一次经由区域代理拨号失败的底层错误（用于区分代理故障与谷歌业务错误）。
+// LastDialError 返回最近一次经由区域代理拨号或转发失败的底层错误（用于区分代理故障与谷歌业务错误）。
+// 若此前仅触发非白名单 HTTP 403 拦截且从未成功向白名单上游转发字节，则回退返回该拦截错误；
+// 一旦已向白名单上游转发字节，先前的 403 拦截不再覆写后续结果。
 func (b *cliProxyBridge) LastDialError() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.lastDialErr
+	if b.lastDialErr != nil {
+		return b.lastDialErr
+	}
+	if b.forwardedUpstream.Load() {
+		return nil
+	}
+	return b.lastBlockedErr
 }
 
 func (b *cliProxyBridge) recordDialError(err error) {
@@ -113,10 +122,27 @@ func (b *cliProxyBridge) recordDialError(err error) {
 		return
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	if b.lastDialErr == nil {
 		b.lastDialErr = err
 	}
-	b.mu.Unlock()
+}
+
+func (b *cliProxyBridge) recordBlockedError(err error) {
+	if err == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if b.lastBlockedErr == nil {
+		b.lastBlockedErr = err
+	}
 }
 
 func (b *cliProxyBridge) isClosed() bool {
@@ -277,7 +303,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 		rawTarget := resolveConnectTarget(req)
 		target, ok := isAllowedCLIProxyTarget(rawTarget, b.allowTestTarget)
 		if !ok {
-			b.recordDialError(fmt.Errorf("本地临时代理桥拦截非白名单目标（HTTP 403：%s）", RedactSecrets(rawTarget)))
+			b.recordBlockedError(fmt.Errorf("本地临时代理桥拦截非白名单目标（HTTP 403：%s）", RedactSecrets(rawTarget)))
 			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
 			return
 		}
@@ -319,7 +345,7 @@ func (b *cliProxyBridge) handleClient(client net.Conn) {
 	}
 	target, ok := isAllowedCLIProxyTarget(hostPort, b.allowTestTarget)
 	if !ok {
-		b.recordDialError(fmt.Errorf("本地临时代理桥拦截非白名单目标（HTTP 403：%s）", RedactSecrets(hostPort)))
+		b.recordBlockedError(fmt.Errorf("本地临时代理桥拦截非白名单目标（HTTP 403：%s）", RedactSecrets(hostPort)))
 		_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
 		return
 	}

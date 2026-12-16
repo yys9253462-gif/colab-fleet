@@ -68,7 +68,7 @@ func TestZeroCUT4RequiresExactOfficialBalance(t *testing.T) {
 		{"changed_identity", zero, "", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			profileDir := t.TempDir()
+			profileDir := privateCLITempDir(t)
 			for key, value := range map[string]string{"fixture-sessions": "", "fixture-before": tc.before, "fixture-after": tc.after} {
 				if err := os.WriteFile(filepath.Join(profileDir, key), []byte(value), 0600); err != nil {
 					t.Fatal(err)

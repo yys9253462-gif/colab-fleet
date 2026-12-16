@@ -71,6 +71,11 @@ func runProfileCLIFixture(args []string) int {
 		return 2
 	}
 	sessions := strings.TrimSpace(string(body))
+	if mode, err := os.ReadFile(filepath.Join(dir, "fixture-a45")); err == nil {
+		if rc, handled := runA45CLIFixture(dir, path, strings.TrimSpace(string(mode)), args); handled {
+			return rc
+		}
+	}
 	if _, err := os.Stat(filepath.Join(dir, "fixture-late-guard")); err == nil {
 		switch args[2] {
 		case "usage":
