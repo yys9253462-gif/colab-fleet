@@ -10,6 +10,7 @@ import { parse as parseSfc, compileTemplate } from "vue/compiler-sfc";
 import { renderToString } from "vue/server-renderer";
 import * as formatUtil from "../src/shared/utils/format.ts";
 import * as errorGuidance from "../src/features/playground/errorGuidance.ts";
+import * as gpuEligibility from "../src/features/accounts/gpuEligibility.ts";
 import * as racerAccounts from "../src/features/racer/racerAccounts.ts";
 import * as taskStatus from "../src/features/racer/taskStatus.ts";
 import * as tuningVoice from "../src/features/deployments/tuningVoice.ts";
@@ -988,6 +989,7 @@ async function withRacerPage(check) {
           "@/shared/stores/uiStore": { useUiStore: () => ui },
           "@/shared/utils/format": formatUtil,
           "./racerAccounts": racerAccounts,
+          "../accounts/gpuEligibility": gpuEligibility,
           "./useRacerDraft": racerDraftMod,
           "./taskStatus": taskStatus,
           "./useRacerConcurrency": { useRacerConcurrency: () => ({ counts: () => ({ current: 0, peak: 0 }), recordLog() {}, recordTask() {} }) }

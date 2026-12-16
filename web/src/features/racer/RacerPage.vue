@@ -21,6 +21,7 @@ import RacerLogTerminal from "./RacerLogTerminal.vue";
 import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerAccountPicker from "./RacerAccountPicker.vue";
+import { gpuEligibility } from "../accounts/gpuEligibility";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
 import { balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
 import { GPU_TIERS, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
@@ -215,6 +216,7 @@ function buildRequest(): StartRacerRequest {
     throw new Error("请先前往「账号」接入至少一个算力账号");
   }
   if (!participating.value.length) throw new Error("没有可参与抢卡的账号");
+  if (!permitted.value.length) throw new Error(permissionNote.value);
   if (mixedPublicAccounts.value) throw new Error("请单独选择一个通过云端公开接口申请的账号");
   if (numericInputError.value) throw new Error(numericInputError.value);
   if (regionInputError.value) throw new Error(regionInputError.value);
@@ -421,11 +423,15 @@ function maskRacerText(text: string | null | undefined): string {
 }
 const accounts = computed(() => allAccounts.value.filter((a) => a.role !== "storage"));
 const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gpu_count === 0));
-const healthyAccounts = computed(() => freeAccounts.value.filter(canRaceNormally));
+const accountsCheckedAt = computed(() => accountsQuery.dataUpdatedAt?.value || Date.now());
+const healthyAccounts = computed(() => {
+  const checkedAt = accountsCheckedAt.value;
+  return freeAccounts.value.filter(acc => canRaceNormally(acc, checkedAt));
+});
 // 仅显式选择时允许用官方 CLI 核实旧占用记录，单轮和零余额申请保持原限制。
 const recheckIds = computed(() => new Set(
   accounts.value
-    .filter((acc) => canRecheckOccupiedCLI(acc, requestMode.value, form.maxAttempts, false))
+    .filter((acc) => canRecheckOccupiedCLI(acc, requestMode.value, form.maxAttempts, false, accountsCheckedAt.value))
     .map((acc) => acc.id)
 ));
 // 与后端 persistence.go 单选限制保持同源：公开网页授权账号不可参与默认全池，仅支持显式单选直连。
@@ -444,22 +450,30 @@ watch(
   },
   { immediate: true }
 );
+function denied(account: Account, tier: string) {
+  if (requestMode.value !== "live") return false;
+  return gpuEligibility(account, tier) === "denied";
+}
+function hasTarget(account: Account, tiers: readonly string[]) {
+  return tiers.some(tier => !denied(account, tier));
+}
 const zeroCUAccounts = computed(() => {
   const mode = requestMode.value;
   if (!mode) return [];
-  const checkedAt = accountsQuery.dataUpdatedAt.value || Date.now();
+  const checkedAt = accountsCheckedAt.value;
   return freeAccounts.value.filter((acc) =>
     acc.status === "active" && !isAccountCooling(acc, checkedAt) && acc.cu_balance_reported && acc.cu_balance === 0 &&
-    (mode === "simulation" || (acc.cli_managed && !acc.cli_web_oauth))
+    (mode === "simulation" || (acc.cli_managed && !acc.cli_web_oauth && !denied(acc, "T4")))
   );
 });
 const singleSelected = computed(() => accounts.value.find((acc) => acc.id === singleAccount.value));
-const canStartSingle = computed(() => requestMode.value && singleSelected.value && canRaceNormally(singleSelected.value));
+const singleDenied = computed(() => !!singleSelected.value && denied(singleSelected.value, singleGpu.value));
+const canStartSingle = computed(() => requestMode.value && singleSelected.value && !singleDenied.value && canRaceNormally(singleSelected.value, accountsCheckedAt.value));
 
 const participating = computed(() => {
   const ids = form.accountIds;
   return ids === null ? poolEligibleAccounts.value : accounts.value.filter((acc) =>
-    ids.includes(acc.id) && (canRaceNormally(acc) || recheckIds.value.has(acc.id))
+    ids.includes(acc.id) && (canRaceNormally(acc, accountsCheckedAt.value) || recheckIds.value.has(acc.id))
   );
 });
 const selectedAccountIds = computed(() =>
@@ -468,9 +482,24 @@ const selectedAccountIds = computed(() =>
 const skippedAccountCount = computed(() =>
   form.accountIds === null ? 0 : form.accountIds.length - participating.value.length
 );
+// 不修改保存的优先级或全池范围，后端每轮按最新清单重新判断。
+const permitted = computed(() => participating.value.filter(acc => hasTarget(acc, form.gpuPriority)));
 const participatingHealthy = computed(() =>
-  participating.value.filter((acc) => acc.status === "active" && !isAccountCooling(acc))
+  permitted.value.filter((acc) => acc.status === "active" && !isAccountCooling(acc, accountsCheckedAt.value))
 );
+const permissionNote = computed(() => {
+  const tiers = form.gpuPriority;
+  if (requestMode.value !== "live" || !tiers.length || !participating.value.length) return "";
+  if (!permitted.value.length) return "所选账号均无当前档位的申请权限，请更换显卡、选择其他账号或同步权益。";
+  const messages: string[] = [];
+  for (const tier of tiers) {
+    const count = participating.value.filter(acc => denied(acc, tier)).length;
+    if (count) messages.push(`${tier.split("-")[0]} 跳过 ${count} 个无权限账号`);
+  }
+  const unknown = permitted.value.filter(acc => tiers.some(tier => gpuEligibility(acc, tier) === "unknown")).length;
+  if (unknown) messages.push(`${unknown} 个账号权限待核对，仍可尝试申请`);
+  return [...new Set(messages)].join(" · ");
+});
 
 const totalComputeCu = computed(() => participatingHealthy.value.reduce(
   (sum, acc) => sum + (acc.cu_balance_reported === false ? 0 : acc.cu_balance),
@@ -510,7 +539,7 @@ const regionInputError = computed(() => {
   return "";
 });
 const canStartRace = computed(() =>
-  Boolean(requestMode.value) && participating.value.length > 0 && !mixedPublicAccounts.value && form.gpuPriority.length > 0 &&
+  Boolean(requestMode.value) && permitted.value.length > 0 && !mixedPublicAccounts.value && form.gpuPriority.length > 0 &&
   !numericInputError.value && !regionInputError.value
 );
 
@@ -734,10 +763,10 @@ const retryBlockReasons = computed(() => {
           }
         }
         const occupiedAliases = matched
-          .filter((acc) => acc.active_gpu_count > 0 && !canRecheckOccupiedCLI(acc, requestMode.value, task.max_attempts, task.zero_cu_t4))
+          .filter((acc) => acc.active_gpu_count > 0 && !canRecheckOccupiedCLI(acc, requestMode.value, task.max_attempts, task.zero_cu_t4, accountsCheckedAt.value))
           .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
         const inactiveAliases = matched
-          .filter((acc) => acc.status !== "active" || isAccountCooling(acc))
+          .filter((acc) => acc.status !== "active" || isAccountCooling(acc, accountsCheckedAt.value))
           .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
         const zeroBalanceAliases = matched
           .filter((acc) => acc.cu_balance_reported && acc.cu_balance <= 0)
@@ -762,6 +791,14 @@ const retryBlockReasons = computed(() => {
         ? "当前仅剩公开接口直连账号，需单独选择账号启动，无法以全池模式重试。"
         : "当前全池没有空闲账号。";
     }
+    if (!reasons[task.id] && requestMode.value === "live" && task.gpu_priority?.length) {
+      const original = task.account_ids?.length
+        ? accounts.value.filter(a => task.account_ids?.includes(a.id))
+        : poolEligibleAccounts.value;
+      if (original.length && !original.some(a => hasTarget(a, task.gpu_priority!))) {
+        reasons[task.id] = "原任务的账号均无对应显卡权限，请更换档位或同步权益。";
+      }
+    }
     if (!reasons[task.id] && (!requestMode.value || (task.mode && task.mode !== requestMode.value))) {
       reasons[task.id] = "请先核对当前运行模式及对应的任务记录。";
     }
@@ -783,7 +820,7 @@ function toggleSelection(list: string[], id: string): void {
 }
 
 function toggleAccount(acc: Account): void {
-  if (!canRaceNormally(acc) && !recheckIds.value.has(acc.id)) return;
+  if (!canRaceNormally(acc, accountsCheckedAt.value) && !recheckIds.value.has(acc.id)) return;
   userResetPool.value = false;
   const ids = [...(selectedAccountIds.value ?? [])];
   toggleSelection(ids, acc.id);
@@ -1035,8 +1072,8 @@ function deployWonTask(task: RacerTaskOut): void {
               <span id="single-account-label">算力账号</span>
               <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-select min-h-11">
                 <option value="" disabled>选择用于本次申请的账号</option>
-                <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc)">
-                  {{ maskAccountAlias(acc.alias, ui.privacyMask) }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : isAccountCooling(acc) ? "限流冷却中" : balanceLabel(acc, true) }}
+                <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc, accountsCheckedAt)">
+                  {{ maskAccountAlias(acc.alias, ui.privacyMask) }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : isAccountCooling(acc, accountsCheckedAt) ? "限流冷却中" : balanceLabel(acc, true) }}
                 </option>
               </select>
             </label>
@@ -1056,9 +1093,15 @@ function deployWonTask(task: RacerTaskOut): void {
             <label class="block space-y-1.5">
               <span id="single-gpu-label">显卡型号</span>
               <select v-model="singleGpu" aria-labelledby="single-gpu-label" class="nexus-select min-h-11">
-                <option v-for="gpu in GPU_TIERS" :key="gpu.id" :value="gpu.id">{{ gpu.shortName }} ({{ gpu.vram }})</option>
+                <option v-for="gpu in GPU_TIERS" :key="gpu.id" :value="gpu.id"
+                  :disabled="!!singleSelected && denied(singleSelected, gpu.id)">
+                  {{ gpu.shortName }} ({{ gpu.vram }}){{ singleSelected && denied(singleSelected, gpu.id) ? " · 无权限" : "" }}
+                </option>
               </select>
             </label>
+            <p v-if="singleDenied" role="status" class="text-xs text-amber-700 dark:text-amber-300">
+              该账号没有所选显卡的申请权限，请选择其他型号或同步账号。
+            </p>
             <button type="button" class="nexus-btn-primary min-h-11 w-full" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
               <Play aria-hidden="true" class="h-4 w-4" />{{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
             </button>
@@ -1101,6 +1144,8 @@ function deployWonTask(task: RacerTaskOut): void {
               :sole-public-account-id="solePublicAccount?.id ?? null"
               :has-zero-balance="zeroCUAccounts.length > 0"
               :participating-count="participating.length"
+              :checked-at="accountsCheckedAt"
+              :gpu-targets="requestMode === 'live' ? form.gpuPriority : []"
               :skipped-account-count="skippedAccountCount"
               :mixed-public-accounts="mixedPublicAccounts"
               :is-zero-accounts="isZeroAccounts"
@@ -1108,6 +1153,11 @@ function deployWonTask(task: RacerTaskOut): void {
               @reset="resetAccountPool"
               @select-single="selectSingleAccount"
             />
+            <p v-if="permissionNote" role="status" data-testid="gpu-permission-note"
+              class="rounded-lg px-3 py-2 text-xs leading-relaxed"
+              :class="permitted.length ? 'bg-nexus-surface-secondary text-nexus-muted' : 'bg-amber-500/10 text-amber-800 dark:text-amber-200'">
+              {{ permissionNote }}
+            </p>
 
             <hr class="border-nexus-border/60" />
 

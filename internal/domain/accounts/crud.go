@@ -175,7 +175,8 @@ func (s *Service) createAccount(ctx context.Context, input AccountCreateInput, a
 				if _, err := tx.ExecContext(
 					ctx,
 					`UPDATE accounts
-					 SET credentials_encrypted=?,
+					 SET credentials_encrypted=?,colab_entitlements='{}',
+					     sync_revision=sync_revision+1,sync_applied_revision=sync_revision+1,
 					     last_error=NULL,
 					     status=CASE WHEN status='expired' THEN 'active' ELSE status END,
 					     updated_at=?
@@ -292,7 +293,7 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 				return err
 			}
 		}
-		var alias, email, tier, role, status, note, proxyEnc, credsEnc string
+		var alias, email, tier, role, status, note, proxyEnc, credsEnc, plan string
 		var cliManaged, oauthBound bool
 		var syncRevision, syncAppliedRevision int64
 		var storageID, proxyMasked, cooldownUntil sql.NullString
@@ -300,11 +301,11 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			ctx,
 			`SELECT alias, email, tier, role, storage_account_id, status, note,
 			        proxy_encrypted, proxy_url_masked, credentials_encrypted, cooldown_until,
-			        sync_revision, sync_applied_revision, `+ManagedCLIAccountSQL+`,
+			        sync_revision, sync_applied_revision, google_ai_plan, `+ManagedCLIAccountSQL+`,
 			        EXISTS(SELECT 1 FROM google_account_bindings b WHERE b.account_id = accounts.id)
 			 FROM accounts WHERE id = ?`+s.accountWriteLock(),
 			accountID,
-		).Scan(&alias, &email, &tier, &role, &storageID, &status, &note, &proxyEnc, &proxyMasked, &credsEnc, &cooldownUntil, &syncRevision, &syncAppliedRevision, &cliManaged, &oauthBound)
+		).Scan(&alias, &email, &tier, &role, &storageID, &status, &note, &proxyEnc, &proxyMasked, &credsEnc, &cooldownUntil, &syncRevision, &syncAppliedRevision, &plan, &cliManaged, &oauthBound)
 		if errors.Is(scanErr, sql.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -347,6 +348,16 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 				return fmt.Errorf("%w：邮箱「%s」已被其他账号使用，请勿重复配置", ErrConflict, MaskEmail(v))
 			}
 			email = v
+		}
+		if emailChanged {
+			plan = ""
+		}
+		if input.GoogleAIPlan != nil {
+			v, err := normalizePlan(*input.GoogleAIPlan)
+			if err != nil {
+				return err
+			}
+			plan = v
 		}
 		if input.Tier != nil {
 			v, err := normalizeTier(*input.Tier)
@@ -438,10 +449,11 @@ func (s *Service) UpdateAccount(ctx context.Context, accountID string, input Acc
 			`UPDATE accounts
 			 SET alias = ?, email = ?, tier = ?, role = ?, storage_account_id = ?, status = ?, note = ?,
 			     proxy_encrypted = ?, proxy_url_masked = ?, credentials_encrypted = ?, cooldown_until = ?,
-			     sync_revision = ?, sync_applied_revision = ?, updated_at = ?
+			     sync_revision = ?, sync_applied_revision = ?, updated_at = ?,google_ai_plan=?,
+ colab_entitlements=CASE WHEN ? THEN '{"verify_owner":true}' ELSE colab_entitlements END
 			 WHERE id = ?`,
 			alias, email, tier, role, storageID, status, note,
-			proxyEnc, proxyMasked, credsEnc, cooldownUntil, syncRevision, syncAppliedRevision, nowISO, accountID,
+			proxyEnc, proxyMasked, credsEnc, cooldownUntil, syncRevision, syncAppliedRevision, nowISO, plan, emailChanged || len(input.CredentialsJSON) > 0, accountID,
 		); execErr != nil {
 			return execErr
 		}

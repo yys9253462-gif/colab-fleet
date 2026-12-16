@@ -108,15 +108,19 @@ func logUnscheduledWinnerExits(emit emitAttemptLog, round int, eligible []candid
 		available[slot.RegionCode] = true
 	}
 	for _, account := range eligible {
+		accountCards := account.accelerators
+		if len(accountCards) == 0 {
+			accountCards = cards
+		}
 		for i := range slots {
 			slot := &slots[i]
 			if !scheduled[route{account.id, slot.RegionCode}] {
-				logSkippedCards(emit, DispatchTarget{Account: account, Slot: slot}, round, cards, 1, len(cards), "本轮未调度此出口，已有符合条件的显卡")
+				logSkippedCards(emit, DispatchTarget{Account: account, Slot: slot}, round, accountCards, 1, len(accountCards), "本轮未调度此出口，已有符合条件的显卡")
 			}
 		}
 		for _, code := range requested {
 			if !available[code] && !strings.EqualFold(code, "DIRECT") {
-				logSkippedCards(emit, DispatchTarget{Account: account, Slot: &RegionExitSlot{RegionCode: code}}, round, cards, 1, len(cards), "本轮调度时此出口没有可用线路")
+				logSkippedCards(emit, DispatchTarget{Account: account, Slot: &RegionExitSlot{RegionCode: code}}, round, accountCards, 1, len(accountCards), "本轮调度时此出口没有可用线路")
 			}
 		}
 	}

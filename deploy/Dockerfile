@@ -22,11 +22,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -tags "with_quic,with_utls" -trimpath -ldf
 
 # 真实账号的授权和云端连接由应用调用官方 CLI 及 OpenSSH 完成。
 FROM docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openssh-client tzdata \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --disable-pip-version-check 'google-colab-cli==0.8.1' keyrings.alt==5.0.2 \
-    && useradd --create-home --uid 10001 nexus
+COPY deploy/container-apt.sh /tmp/container-apt.sh
+RUN sh /tmp/container-apt.sh && rm /tmp/container-apt.sh
+RUN pip install --no-cache-dir --disable-pip-version-check 'google-colab-cli==0.8.1' keyrings.alt==5.0.2
+RUN useradd --create-home --uid 10001 nexus
 WORKDIR /app
 COPY --from=go-builder /out/colab-nexus /usr/local/bin/colab-nexus
 RUN install -d -o nexus -g nexus -m 0700 /app/data

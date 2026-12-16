@@ -1,11 +1,14 @@
 <script setup lang="ts">
 // 多账号保险库卡片网格子组件（搜索/状态快筛/余额临期排序、余额进度条、多档显卡续航速览与单号解冷）
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import {
-  ArrowUpDown, ArrowUpRight, Clock3, Cpu, Crown, Hourglass, Pencil, RefreshCw,
-  RotateCcw, Search, ShieldCheck, ShieldAlert, Sparkles, Terminal, Timer, X, Zap
+  ArrowUpDown, ArrowUpRight, ChevronRight, Clock3, Cpu, Crown, Hourglass, LockKeyhole, Pencil, RefreshCw,
+  RotateCcw, Search, ShieldCheck, ShieldAlert, Sparkles, Timer, X, Zap
 } from "lucide-vue-next";
 import AccountOrbit from "./AccountOrbit.vue";
+import AccountEntitlements from "./AccountEntitlements.vue";
+import { accountPlan, googlePlans } from "./accountPlans";
+import { gpuEligibility, gpuFamilies, preferredRaceTier } from "./gpuEligibility";
 import AccountMoreActions from "./AccountMoreActions.vue";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
@@ -57,6 +60,8 @@ function displayAlias(alias: string): string {
 }
 const searchKeyword = ref(props.initialKeyword || "");
 const debouncedKeyword = ref((props.initialKeyword || "").trim().toLowerCase());
+const planFilter = ref("");
+const gpuFilter = ref("");
 const statusFilter = ref<AccountCardFilter>(props.initialFilter || "all");
 const sortBy = ref<"default" | "balance_desc" | "expiring_desc">(
   props.initialFilter === "expiring" ? "expiring_desc" : "default"
@@ -127,7 +132,8 @@ const statusCounts = computed(() => {
 });
 
 const hasActiveFilter = computed(
-  () => Boolean(searchKeyword.value.trim()) || statusFilter.value !== "all" || sortBy.value !== "default"
+  () => Boolean(searchKeyword.value.trim() || planFilter.value || gpuFilter.value) ||
+    statusFilter.value !== "all" || sortBy.value !== "default"
 );
 
 const filteredAccounts = computed(() => {
@@ -138,6 +144,8 @@ const filteredAccounts = computed(() => {
     if (statusFilter.value === "issue" && !isIssueAccount(acc)) return false;
     if (statusFilter.value === "expiring" && (acc.expiring_soon_cu || 0) <= 0) return false;
     if (statusFilter.value === "unreported" && acc.cu_balance_reported !== false) return false;
+    if (planFilter.value && accountPlan(acc).filter !== planFilter.value) return false;
+    if (gpuFilter.value && gpuEligibility(acc, gpuFilter.value) !== "allowed") return false;
     if (!kw) return true;
     return (
       maskAccountAlias(acc.alias, ui.privacyMask).toLowerCase().includes(kw) ||
@@ -157,34 +165,32 @@ const filteredAccounts = computed(() => {
 function resetFilters(): void {
   searchKeyword.value = "";
   debouncedKeyword.value = "";
+  planFilter.value = "";
+  gpuFilter.value = "";
   statusFilter.value = "all";
   sortBy.value = "default";
 }
 
-const TIER_LABEL: Record<string, string> = {
-  free: "免费版",
-  pro: "专业版",
-  pro_plus: "专业加强版",
-  enterprise: "企业版"
-};
+function recommendation(acc: AccountOut): string {
+  const model = acc.recommended_gpu?.trim();
+  return model && gpuEligibility(acc, model) !== "denied" ? model : "";
+}
 
-// 动态组装账号续航速览梯队：始终覆盖基础 4 档 + 若推荐卡为 H100/A100-80G 等更高档则自动并入并高亮对齐
-function resolveRunwayTiersForAccount(acc: AccountOut): Array<{ tier: string; label: string; rate: number; recommended: boolean }> {
-  const rec = (acc.recommended_gpu || "").trim();
-  const baseList: GpuTierSpec[] = [...ACCOUNT_RUNWAY_TIERS];
-  const h100Spec = GPU_TIER_SPECS.find((s) => s.tier === "H100-80GB");
-  if (rec) {
+// 有硬件清单时并列展示全部可选档位。旧版账号仍沿用原四档与推荐型号。
+function resolveRunwayTiersForAccount(acc: AccountOut) {
+  const rec = recommendation(acc);
+  const rights = acc.entitlements;
+  const hasInventory = Array.isArray(rights?.eligible_gpus) || Boolean(rights?.ineligible_gpus?.length);
+  const baseList: GpuTierSpec[] = hasInventory ? [...GPU_TIER_SPECS] : [...ACCOUNT_RUNWAY_TIERS];
+  if (!hasInventory && rec) {
     const matched = GPU_TIER_SPECS.find((s) => s.tier.toLowerCase() === rec.toLowerCase());
-    if (matched && !baseList.some((b) => b.tier === matched.tier)) {
-      baseList.push(matched);
-    }
-  } else if (h100Spec && acc.cu_balance >= 200 && !baseList.some((b) => b.tier === h100Spec.tier)) {
-    baseList.push(h100Spec);
+    if (matched && !baseList.some((b) => b.tier === matched.tier)) baseList.push(matched);
   }
   return baseList.map((spec) => ({
     tier: spec.tier,
     label: spec.shortName,
     rate: spec.cuPerHour,
+    denied: gpuEligibility(acc, spec.tier) === "denied",
     recommended: Boolean(rec && spec.tier.toLowerCase() === rec.toLowerCase())
   }));
 }
@@ -197,12 +203,30 @@ const cards = computed(() => filteredAccounts.value.map(acc => ({
   cooling: isAccountCooling(acc),
   index: accountIndex.value.get(acc.id) ?? 0,
   tiers: resolveRunwayTiersForAccount(acc),
+  recommended: GPU_TIER_SPECS.find(spec => spec.tier === recommendation(acc))?.shortName,
+  plan: accountPlan(acc),
+  noEligibleTier: !preferredRaceTier(acc),
   status: accountStatusMeta(acc),
   balance: Number.isFinite(acc.cu_balance)
     ? acc.cu_balance.toLocaleString("zh-CN", { minimumFractionDigits: 1, maximumFractionDigits: 1 })
     : "--",
   authorization: acc.cli_web_oauth ? "本站网页授权" : acc.cli_managed ? "原生命令行授权" : acc.has_credentials ? "已绑定加密凭据" : "未绑定凭据"
 })));
+
+// 仅保存 ID。刷新账号列表后，详情、编辑均指向同一账号的最新值。
+const rightsId = ref<string | null>(null);
+const selected = computed(() => rightsId.value === null ? undefined :
+  cards.value.find(({ acc }) => acc.id === rightsId.value && acc.role !== "storage")
+);
+watch(selected, current => {
+  if (!current) rightsId.value = null;
+});
+async function editPlan() {
+  const account = selected.value?.acc;
+  rightsId.value = null;
+  await nextTick();
+  if (account) emit("edit", account);
+}
 
 const maxBalanceRef = computed(() => {
   const peak = props.accounts.reduce((acc, item) => Math.max(acc, item.cu_balance || 0), 0);
@@ -284,7 +308,7 @@ function formatRunwayHours(cu: number, rate: number): string {
     <div v-else class="space-y-3.5">
       <!-- 多账号轻量搜索、状态快筛与排序栏（账号数 >= 4 或存在筛选项时自动浮现，解决 25+ 账号翻找慢） -->
       <div
-        v-if="accounts.length >= 4 || hasActiveFilter"
+        v-if="accounts.length >= 4 || hasActiveFilter || accounts.some(a => a.entitlements)"
         class="nexus-card account-toolbar text-xs"
       >
         <div class="account-search relative min-w-0">
@@ -327,6 +351,19 @@ function formatRunwayHours(cu: number, rate: number): string {
           </button>
         </div>
 
+        <div class="access-filters">
+          <select v-model="planFilter" class="nexus-select" aria-label="按 Google AI 套餐筛选">
+            <option value="">全部 AI 套餐</option>
+            <option v-for="item in googlePlans" :key="item.value" :value="item.value">{{ item.label }}</option>
+            <option value="suggested">仅推测</option>
+            <option value="unknown">待确认</option>
+          </select>
+          <select v-model="gpuFilter" class="nexus-select" aria-label="按 GPU 申请资格筛选">
+            <option value="">全部 GPU 权限</option>
+            <option v-for="model in gpuFamilies" :key="model" :value="model">可申请 {{ model }}</option>
+          </select>
+        </div>
+
         <div class="account-order">
           <label class="relative min-w-0">
             <ArrowUpDown class="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-nexus-muted" />
@@ -366,7 +403,7 @@ function formatRunwayHours(cu: number, rate: number): string {
 
       <div v-else class="resource-grid">
         <article
-          v-for="({ acc, cooling, tiers, index, status, authorization, balance }, order) in cards"
+          v-for="({ acc, cooling, tiers, index, status, authorization, balance, recommended, plan, noEligibleTier }, order) in cards"
           :key="acc.id"
           class="nexus-card-hover account-card"
           :data-planet="index % 6"
@@ -387,18 +424,23 @@ function formatRunwayHours(cu: number, rate: number): string {
                 <span v-if="acc.proxy_url_masked"> · 代理 {{ maskSensitive(acc.proxy_url_masked, ui.privacyMask) }}</span>
               </div>
             </div>
-            <div class="account-access">
-              <span class="plan-name">
-                <Terminal v-if="acc.cli_managed" class="size-3.5" />
-                <Crown v-else class="size-3.5" />
-                {{ acc.cli_managed ? "独立环境" : TIER_LABEL[acc.tier] || acc.tier }}
+            <button v-if="acc.role !== 'storage'" type="button" class="plan-link" aria-haspopup="dialog"
+              :aria-label="`查看账号权益详情 · ${displayAlias(acc.alias)} · ${plan.label} ${plan.source}`"
+              @click="rightsId = acc.id">
+              <span class="plan-name" :data-plan="plan.filter">
+                <Crown class="size-3.5" aria-hidden="true" />
+                {{ plan.label }}
+                <small v-if="plan.source">{{ plan.source }}</small>
               </span>
-              <span class="auth-method" :title="authorization">
-                <ShieldCheck v-if="acc.has_credentials || acc.cli_managed" class="size-3.5 text-[var(--nexus-positive)]" />
-                <ShieldAlert v-else class="size-3.5 text-amber-600 dark:text-amber-400" />
-                {{ authorization }}
+              <span class="plan-hint">
+                <span v-if="acc.entitlements?.hardware_status === 'unavailable'" class="sync-warning">同步失败</span>
+                <span v-else-if="acc.entitlements?.hardware_status === 'ok' && !acc.entitlements.hardware_fresh">权限待更新</span>
+                权益详情<ChevronRight class="size-3.5" aria-hidden="true" />
               </span>
-            </div>
+            </button>
+            <span v-else class="auth-method">
+              <ShieldCheck class="size-3.5" aria-hidden="true" />{{ authorization }}
+            </span>
           </header>
 
           <div class="account-body">
@@ -420,6 +462,9 @@ function formatRunwayHours(cu: number, rate: number): string {
               >
                 <Cpu class="size-3.5" />{{ acc.active_gpu_count }} 张显卡<ArrowUpRight class="size-3.5" />
               </button>
+              <span v-else-if="!acc.cli_managed && !acc.has_credentials && !simulationMode && acc.role !== 'storage'" class="auth-method">
+                <ShieldAlert class="size-3.5" />{{ authorization }}
+              </span>
               <span v-else-if="acc.status === 'active' && !cooling" class="gpu-idle">
                 <Cpu class="size-3.5" />空闲
               </span>
@@ -448,25 +493,26 @@ function formatRunwayHours(cu: number, rate: number): string {
                 >
                   <Hourglass class="size-3" />临期 {{ formatCu(acc.expiring_soon_cu, 1) }}
                 </button>
-                <span v-else-if="acc.recommended_gpu && acc.cu_balance > 0" class="recommended">
-                  <Sparkles class="size-3.5" />推荐 {{ acc.recommended_gpu }}
+                <span v-else-if="recommended && acc.cu_balance > 0" class="recommended">
+                  <Sparkles class="size-3.5" />推荐 {{ recommended }}
                 </span>
               </div>
               <div
                 v-if="acc.cu_balance > 0"
                 class="account-tiers"
-                :class="{ 'has-five': tiers.length >= 5 }"
+                :class="{ 'has-five': tiers.length === 5, 'has-six': tiers.length === 6 }"
                 role="group" aria-label="各显卡档位预计可用时长"
               >
                 <button
                   v-for="tier in tiers" :key="tier.tier" type="button"
-                  :disabled="!canQuickRaceAccount(acc)"
-                  :class="{ suggested: tier.recommended }"
-                  :title="quickRaceDisabledTitle(acc, `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`)"
+                  :disabled="tier.denied || !canQuickRaceAccount(acc)"
+                  :class="{ suggested: tier.recommended, restricted: tier.denied }"
+                  :title="tier.denied ? '官方清单显示该账号暂无此型号的申请权限' : quickRaceDisabledTitle(acc, `点击以「${displayAlias(acc.alias)}」一键抢占 ${tier.tier}${tier.recommended ? '（当前余额推荐档位）' : ''}`)"
                   @click="emit('race-account', { account: acc, gpuTier: tier.tier })"
                 >
                   <span>{{ tier.label }}</span>
-                  <strong class="num-tabular">{{ formatRunwayHours(acc.cu_balance, tier.rate) }}</strong>
+                  <span v-if="tier.denied" class="tier-lock"><LockKeyhole class="size-3" aria-hidden="true" />无权限</span>
+                  <strong v-else class="num-tabular">{{ formatRunwayHours(acc.cu_balance, tier.rate) }}</strong>
                   <span v-if="tier.recommended" class="sr-only">推荐档位</span>
                 </button>
               </div>
@@ -478,12 +524,12 @@ function formatRunwayHours(cu: number, rate: number): string {
             <button
               v-if="acc.status === 'active' && !cooling" type="button"
               class="lead-action"
-              :disabled="acc.active_gpu_count > 0 || acc.role === 'storage'"
-              :title="acc.role === 'storage' ? '纯存储号仅用于挂载云盘，如需抢卡请先在编辑中改为算力号或存算一体号' : acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
+              :disabled="noEligibleTier || acc.active_gpu_count > 0 || acc.role === 'storage'"
+              :title="acc.role === 'storage' ? '纯存储号仅用于挂载云盘，如需抢卡请先在编辑中改为算力号或存算一体号' : acc.active_gpu_count > 0 ? '释放已有显卡后可再次抢卡' : noEligibleTier ? '当前没有可申请的显卡，请同步账号权限' : `使用「${displayAlias(acc.alias)}」预选进入多区域抢卡`"
               @click="emit('race-account', { account: acc })"
             >
               <Cpu v-if="acc.active_gpu_count > 0" /><Zap v-else />
-              {{ acc.role === "storage" ? "纯存储号" : acc.active_gpu_count > 0 ? "已有显卡" : "去抢卡" }}
+              {{ acc.role === "storage" ? "纯存储号" : acc.active_gpu_count > 0 ? "已有显卡" : noEligibleTier ? "暂无权限" : "去抢卡" }}
             </button>
             <button
               v-if="cooling" type="button"
@@ -511,6 +557,14 @@ function formatRunwayHours(cu: number, rate: number): string {
         </article>
       </div>
     </div>
+    <AccountEntitlements
+      v-if="selected"
+      :account="selected.acc"
+      :alias="displayAlias(selected.acc.alias)"
+      :authorization="selected.authorization"
+      @close="rightsId = null"
+      @edit="editPlan"
+    />
   </section>
 </template>
 

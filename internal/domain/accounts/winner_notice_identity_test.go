@@ -74,7 +74,10 @@ func TestR44PublicWinnerNeedsEndpointConfirmation(t *testing.T) {
 
 func TestR44OldWinnerSurvivesEmailChange(t *testing.T) {
 	fx := stagedSyncResponse{balance: 100}
-	svc, st, _, _ := newTestEnv(t, core.ModeLive, WithColabClientFactory(func(string) (ColabAPI, error) { return fx, nil }))
+	owner := &entitlementOAuth{email: "original@example.invalid"}
+	svc, st, _, _ := newTestEnv(t, core.ModeLive,
+		WithColabClientFactory(func(string) (ColabAPI, error) { return fx, nil }),
+		WithOAuthClientFactory(func(colab.OAuthConfig, string) (OAuthAPI, error) { return owner, nil }))
 	ctx := t.Context()
 	a, err := svc.CreateAccount(ctx, AccountCreateInput{Alias: "登记", Email: "original@example.invalid", Tier: "pro", Role: "compute", CredentialsJSON: map[string]any{"access_token": "fixture", "expires_at": time.Now().Add(time.Hour).Format(time.RFC3339)}}, "admin")
 	if err != nil {
@@ -86,6 +89,14 @@ func TestR44OldWinnerSurvivesEmailChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	addNotice44(t, st, "present", a.ID, "new", core.HashToken(updated), time.Now().Add(-time.Second))
+	if _, err = svc.SyncAccount(ctx, a.ID, "admin"); !errors.Is(err, ErrConflict) {
+		t.Fatal("登记邮箱变化后不得使用旧身份关闭提醒", err)
+	}
+	var closed int
+	if err = st.Reader().QueryRow(`SELECT count(*) FROM audit_logs WHERE action='pool.winner_reviewed' AND resource IN ('historic','present')`).Scan(&closed); err != nil || closed != 0 {
+		t.Fatal("未核实授权身份就关闭了提醒", err)
+	}
+	owner.email = updated
 	if _, err = svc.SyncAccount(ctx, a.ID, "admin"); err != nil {
 		t.Fatal(err)
 	}

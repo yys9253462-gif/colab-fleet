@@ -69,6 +69,7 @@ func (a *Application) StartWorkers(ctx context.Context) {
 	}
 	if a.Accounts != nil {
 		a.launchWorker(func() { a.Accounts.StartBillingReconciler(workerCtx) })
+		a.launchWorker(func() { a.Accounts.StartEntitlementRefresh(workerCtx) })
 	}
 	if a.Pool != nil {
 		a.launchWorker(func() { a.Pool.StartKeepAliveWorker(workerCtx, 30*time.Second) })

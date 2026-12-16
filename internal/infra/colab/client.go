@@ -78,10 +78,13 @@ func (e *APIError) Unwrap() error {
 
 // CCUInfo 表示 /tun/m/ccu-info 返回的官方计算单元余额与小时消耗率。
 type CCUInfo struct {
-	BalanceUnavailable    bool    `json:"-"`
-	CurrentBalance        float64 `json:"currentBalance"`
-	ConsumptionRateHourly float64 `json:"consumptionRateHourly"`
-	AssignmentsCount      int     `json:"assignmentsCount"`
+	Hardware              *HardwareEligibility `json:"-"`
+	SubscriptionTier      string               `json:"-"`
+	SubscriptionStatus    string               `json:"-"`
+	BalanceUnavailable    bool                 `json:"-"`
+	CurrentBalance        float64              `json:"currentBalance"`
+	ConsumptionRateHourly float64              `json:"consumptionRateHourly"`
+	AssignmentsCount      int                  `json:"assignmentsCount"`
 }
 
 // RuntimeProxyInfo 表示云端运行时的官方代理地址与访问令牌。
@@ -152,7 +155,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if baseURL == "" {
 		baseURL = DefaultColabBaseURL
 		if opts.PublicV1Beta {
-			baseURL = "https://colaboratory.googleapis.com"
+			baseURL = publicColabBaseURL
 		}
 	}
 	timeout := opts.Timeout
@@ -186,26 +189,19 @@ func (c *Client) GetCCUInfo(ctx context.Context, accessToken string) (*CCUInfo, 
 		if subscription.Tier == "" {
 			return nil, errors.New("Colab subscription 响应缺少订阅档位")
 		}
-		return &CCUInfo{BalanceUnavailable: true}, nil
+		info := &CCUInfo{BalanceUnavailable: true}
+		info.subscription(subscription.Tier)
+		return info, nil
 	}
 	raw, err := c.doTunnelRequest(ctx, http.MethodGet, "/tun/m/ccu-info", nil, nil, accessToken)
 	if err != nil {
 		return nil, err
 	}
-	// The tunnel API requires all three numbers. A missing or null balance is
-	// not a zero balance, and a missing count cannot verify that a GPU is gone.
-	var fields struct {
-		Balance *float64 `json:"currentBalance"`
-		Rate    *float64 `json:"consumptionRateHourly"`
-		Count   *int     `json:"assignmentsCount"`
+	info, err := parseCCUInfo(raw)
+	if err == nil && subscriptionRequested(ctx) {
+		c.probeSubscription(ctx, accessToken, info)
 	}
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, fmt.Errorf("解析谷歌计算单元余额响应失败: %w", err)
-	}
-	if fields.Balance == nil || fields.Rate == nil || fields.Count == nil || *fields.Count < 0 {
-		return nil, errors.New("Colab 未返回完整有效的余额、消耗率和实例数，本次对账未更新")
-	}
-	return &CCUInfo{CurrentBalance: *fields.Balance, ConsumptionRateHourly: *fields.Rate, AssignmentsCount: *fields.Count}, nil
+	return info, err
 }
 
 // ListAssignments 调用 GET /tun/m/assignments 查询当前账号云端所有活跃运行时实例。

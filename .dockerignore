@@ -10,6 +10,7 @@
 !web/**
 !deploy/
 !deploy/Dockerfile
+!deploy/container-apt.sh
 **/.env
 **/.env.*
 **/__pycache__

@@ -80,7 +80,15 @@ sudo colab-fleet --bind-domain panel.example.com
 | 云卡窗口还在下载依赖 | 首次安装官方 CLI 需要下载 Python 软件包。窗口中「打开面板」可用后即可先设口令。窗口显示云卡面板已就绪后，可到「账号」完成授权。 |
 | Windows 没有自动打开网页 | 双击统一启动器后查看窗口中的阶段和提示。面板就绪后可点「打开面板」，或点「复制地址」并粘贴到本机浏览器。 |
 
-VPS 回环端口默认为 8765，遇到占用会尝试附近端口，再由系统分配。重复安装和升级沿用已保存的端口。源码构建的单机 Docker 镜像已包含官方 CLI 和 SSH，构建时需要连接镜像仓库、Go 模块源和 Python 软件源。
+VPS 回环端口默认为 8765，遇到占用会尝试附近端口，再由系统分配。重复安装和升级沿用已保存的端口。源码构建的单机 Docker 镜像已包含官方 CLI 和 SSH，构建时需要连接镜像仓库、Node.js 包源、Go 模块源、Debian 软件源和 Python 软件源。
+
+### Docker Compose 构建退出 100
+
+从源码根目录运行 `docker compose --progress=plain -f deploy/docker-compose.yml build`，先看第一条 `Err:` 或 `E:`。如果日志仍把 `apt-get`、`pip` 和 `useradd` 连在同一步，请确认使用的是包含 `deploy/container-apt.sh` 的新版完整源码。
+
+- 更新索引或下载软件包失败时，构建会通过 HTTPS 重试，并自动切换到 Debian 官方备用源。请检查构建容器能否解析并通过 TCP 443 访问 `deb.debian.org`、`ftp.debian.org` 和 `security.debian.org`，以及构建代理是否生效。
+- 遇到证书、签名或时间错误时，先核对宿主机时间、网络代理和受信任的 CA。保留证书与仓库签名校验。遇到 `No space left on device` 时，检查 Docker 数据目录的空间和 inode。
+- 修复后重新执行原安装命令即可，无需删除数据卷。反馈问题时请提供脱敏后的首条错误和所在步骤，勿发送代理凭据或环境变量。
 
 ## 域名与证书
 

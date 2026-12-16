@@ -209,7 +209,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`, COALESCE(inventory_observation,'')
+		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`, COALESCE(inventory_observation,''), colab_entitlements, google_ai_plan
 		 FROM accounts
 		 ORDER BY created_at ASC`, mode,
 	)
@@ -218,7 +218,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 	}
 	type rawAcc struct {
 		activeGPUCount                                                             int
-		inventory                                                                  string
+		inventory, rightsJSON, plan                                                string
 		balanceReported, cliManaged, publicBinding                                 bool
 		id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
 		storageID, proxyMasked, cooldownUntil, lastError                           sql.NullString
@@ -231,7 +231,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		if scanErr := rows.Scan(
 			&r.id, &r.alias, &r.email, &r.tier, &r.role, &r.storageID, &r.status, &r.note,
 			&r.proxyMasked, &r.credsEnc, &r.cuBalance, &r.cuTotalGranted,
-			&r.observedAt, &r.officialSnapshot, &r.burnRate, &r.cooldownUntil, &r.lastError, &r.createdAt, &r.updatedAt, &r.balanceReported, &r.cliManaged, &r.publicBinding, &r.activeGPUCount, &r.inventory,
+			&r.observedAt, &r.officialSnapshot, &r.burnRate, &r.cooldownUntil, &r.lastError, &r.createdAt, &r.updatedAt, &r.balanceReported, &r.cliManaged, &r.publicBinding, &r.activeGPUCount, &r.inventory, &r.rightsJSON, &r.plan,
 		); scanErr != nil {
 			_ = rows.Close()
 			return nil, scanErr
@@ -293,6 +293,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 		}
 		item.setBalanceObservation(mode, r.observedAt, r.officialSnapshot)
 		item.InventoryWarning = inventoryWarning(mode, r.inventory)
+		item.applyEntitlements(mode, r.rightsJSON, r.plan, now)
 		items = append(items, item)
 		// 全池剩余与可调度余额统一口径：排除冻结/暂停/禁用/过期与未公开余额账号，与 /api/ledger/summary 保持 100% 同源一致。
 		isDisabled := r.status == "frozen" || r.status == "paused" || r.status == "disabled" || r.status == "expired"
@@ -333,7 +334,7 @@ func (s *Service) ListAccounts(ctx context.Context) (*AccountListSummary, error)
 func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut, error) {
 	now := s.now()
 	var activeGPUCount int
-	var inventory string
+	var inventory, rightsJSON, plan string
 	var id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
 	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
 	var balanceReported, cliManaged, publicBinding bool
@@ -345,13 +346,13 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`, COALESCE(inventory_observation,'')
+		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`, COALESCE(inventory_observation,''), colab_entitlements, google_ai_plan
 		 FROM accounts WHERE id = ?`,
 		mode, accountID,
 	).Scan(
 		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
 		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
-		&observedAt, &officialSnapshot, &burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount, &inventory,
+		&observedAt, &officialSnapshot, &burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount, &inventory, &rightsJSON, &plan,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -397,6 +398,7 @@ func (s *Service) GetAccount(ctx context.Context, accountID string) (*AccountOut
 	}
 	item.setBalanceObservation(mode, observedAt, officialSnapshot)
 	item.InventoryWarning = inventoryWarning(mode, inventory)
+	item.applyEntitlements(mode, rightsJSON, plan, now)
 	return item, nil
 }
 
@@ -430,7 +432,7 @@ func (s *Service) persistDirtyAccountBatches(ctx context.Context, accountIDs []s
 
 func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, accountID string, now time.Time, persistBatches bool) (*AccountOut, error) {
 	var activeGPUCount int
-	var inventory string
+	var inventory, rightsJSON, plan string
 	var id, alias, email, tier, role, status, note, credsEnc, createdAt, updatedAt string
 	var storageID, proxyMasked, cooldownUntil, lastError sql.NullString
 	var balanceReported, cliManaged, publicBinding bool
@@ -441,13 +443,13 @@ func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, account
 		ctx,
 		`SELECT id, alias, email, tier, role, storage_account_id, status, note,
 		        proxy_url_masked, credentials_encrypted, cu_balance, cu_total_granted,
-		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`, COALESCE(inventory_observation,'')
+		        last_cu_observed_at, last_cu_official_snapshot, burn_rate_per_hour, cooldown_until, last_error, created_at, updated_at, `+BalanceReportedSQL+`, `+ManagedCLIAccountSQL+`, `+publicAccountBindingSQL+`, `+OccupiedGPUCountSQL+`, COALESCE(inventory_observation,''), colab_entitlements, google_ai_plan
 		 FROM accounts WHERE id = ?`,
 		mode, accountID,
 	).Scan(
 		&id, &alias, &email, &tier, &role, &storageID, &status, &note,
 		&proxyMasked, &credsEnc, &cuBalance, &cuTotalGranted,
-		&observedAt, &officialSnapshot, &burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount, &inventory,
+		&observedAt, &officialSnapshot, &burnRate, &cooldownUntil, &lastError, &createdAt, &updatedAt, &balanceReported, &cliManaged, &publicBinding, &activeGPUCount, &inventory, &rightsJSON, &plan,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -497,6 +499,7 @@ func (s *Service) readAccountView(ctx context.Context, exec sqlExecutor, account
 	}
 	item.setBalanceObservation(mode, observedAt, officialSnapshot)
 	item.InventoryWarning = inventoryWarning(mode, inventory)
+	item.applyEntitlements(mode, rightsJSON, plan, now)
 	return item, nil
 }
 

@@ -1,0 +1,180 @@
+package accounts
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/bus"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
+)
+
+type accountSource struct {
+	client             ColabAPI
+	access, profileDir string
+	publicV1Beta       bool
+}
+
+// 余额同步和权益更新共用原有的身份校验、账号环境及代理选择。
+func (s *Service) accountSource(ctx context.Context, accountID, email string, verifyOwner bool) (accountSource, error) {
+	profileDir, err := s.NativeCLIProfile(ctx, accountID)
+	if err != nil {
+		return accountSource{}, err
+	}
+	var colabClient ColabAPI
+	var accessToken, proxyPlain string
+	var publicV1Beta bool
+	if profileDir != "" {
+		// CLI 账号的身份核验、用量与会话同步与运行期调用保持同一出口，避免同一谷歌账号在服务器真实 IP 与代理 IP 间来回切换。
+		var egress string
+		if egress, err = s.accountEgressProxy(ctx, accountID); err == nil {
+			colabClient, err = s.cliSyncProvider(ctx, profileDir, email, egress)
+		}
+	} else {
+		accessToken, proxyPlain, publicV1Beta, err = s.EnsureAccountAccess(ctx, accountID)
+		if err == nil {
+			if strings.TrimSpace(proxyPlain) == "" {
+				proxyPlain, err = s.resolveSystemDefaultProxy(ctx)
+			}
+			if err == nil && verifyOwner {
+				// 登记邮箱变更后，旧授权可能仍有效。只在正式重授权或重新验证同一邮箱后更新。
+				oauth, e := s.oauthFactory(s.resolveOAuthConfig(ctx), proxyPlain)
+				if e != nil {
+					return accountSource{}, fmt.Errorf("%w：无法验证当前登记邮箱，请重新授权", ErrConflict)
+				}
+				check, done := context.WithTimeout(ctx, 6*time.Second)
+				id, e := oauth.FetchUserInfo(check, accessToken)
+				done()
+				if e != nil || id == nil || !id.VerifiedEmail || !strings.EqualFold(strings.TrimSpace(id.Email), strings.TrimSpace(email)) {
+					return accountSource{}, fmt.Errorf("%w：当前授权与登记邮箱尚未核对一致，请重新授权", ErrConflict)
+				}
+			}
+			if err == nil {
+				colabClient, err = s.colabFactory(proxyPlain, publicV1Beta)
+			}
+		}
+	}
+	if err != nil {
+		return accountSource{}, err
+	}
+
+	return accountSource{client: colabClient, access: accessToken, profileDir: profileDir, publicV1Beta: publicV1Beta}, nil
+}
+
+// 闲置账号不做常规账单对账，也需要在升级后获得首份资格。这里不扫描实例、不改余额、不触发计费。
+func (s *Service) StartEntitlementRefresh(ctx context.Context) {
+	timer := time.NewTimer(20 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if err := s.refreshDueEntitlements(ctx); err != nil && ctx.Err() == nil {
+				// 仅记录失败类别，不记录授权信息或命令输出。
+				slog.Warn("账号权益定期检查暂未完成，将在下一轮重试")
+			}
+			timer.Reset(5 * time.Minute)
+		}
+	}
+}
+
+func (s *Service) refreshDueEntitlements(ctx context.Context) error {
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.settings.Mode)
+	if err != nil || mode != core.ModeLive {
+		return err
+	}
+	if s.lock != nil {
+		release, ok, err := bus.TryLockRenewing(ctx, s.lock, "accounts:entitlements", time.Minute, 30*time.Minute)
+		if err != nil || !ok {
+			return err
+		}
+		defer release()
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id,colab_entitlements FROM accounts WHERE status='active' AND role IN ('compute','hybrid')
+ AND (COALESCE(credentials_encrypted,'')<>'' OR `+ManagedCLIAccountSQL+`)
+ AND (colab_entitlements='{}' OR NOT EXISTS (SELECT 1 FROM pool_nodes p WHERE p.account_id=accounts.id AND p.source_type='colab' AND p.mode='live' AND p.status IN ('running','warm','orphan')))
+ ORDER BY created_at,id`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	now := s.now()
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		if decodeEntitlements(raw).refreshDue(now) {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		call, stop := context.WithTimeout(ctx, s.perAccountTimeout)
+		err := s.refreshEntitlement(call, id)
+		stop()
+		if err != nil && !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+			slog.Warn("账号权益刷新未完成，请在账号页查看最近一次同步状态")
+		}
+	}
+	return nil
+}
+
+func (s *Service) refreshEntitlement(ctx context.Context, id string) error {
+	unlock, err := s.lockAccountSync(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	mode, err := core.ReadRuntimeMode(ctx, s.store.Reader(), s.settings.Mode)
+	if err != nil || mode != core.ModeLive {
+		return err
+	}
+	var email, raw string
+	var revision int64
+	err = s.store.Reader().QueryRowContext(ctx, `SELECT email,colab_entitlements,sync_revision FROM accounts WHERE id=? AND status='active' AND role IN ('compute','hybrid')
+ AND (cooldown_until IS NULL OR cooldown_until<=?)`, id, formatISOUTC(s.now())).Scan(&email, &raw, &revision)
+	if err != nil {
+		return err
+	}
+	cache := decodeEntitlements(raw)
+	if !cache.refreshDue(s.now()) {
+		return nil
+	}
+	probe := cache.subscriptionDue(s.now())
+	source, err := s.accountSource(ctx, id, email, cache.VerifyOwner)
+	var info *colab.CCUInfo
+	if err == nil {
+		if probe {
+			ctx = colab.WithSubscriptionProbe(ctx)
+		}
+		info, err = source.client.GetCCUInfo(ctx, source.access)
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	if err != nil {
+		info = nil
+	}
+	value := cache.observe(info, s.now(), probe)
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
+	defer cancel()
+	return db.RunWithRetry(writeCtx, 3, func() error {
+		_, err := s.store.SQL.ExecContext(writeCtx, `UPDATE accounts SET colab_entitlements=? WHERE id=? AND sync_revision=? AND colab_entitlements=? AND status='active' AND email=?`, value, id, revision, raw, email)
+		return err
+	})
+}

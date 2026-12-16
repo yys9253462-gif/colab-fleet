@@ -40,6 +40,8 @@ curl -fsSL https://github.com/yys9253462-gif/colab-fleet/raw/main/i | bash
 docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
+构建时如遇 `exit code: 100`，请查看 [Compose 安装排错](deploy/README.md#docker-compose-构建退出-100)。
+
 在 Docker 主机打开 `http://127.0.0.1:8765`。装在远程服务器时，通过 [SSH 转发或 HTTPS](deploy/README.md#访问面板) 访问。
 
 ## 第一次打开面板

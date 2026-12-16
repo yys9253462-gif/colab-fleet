@@ -173,13 +173,22 @@ func (s *Service) importTransferAccount(ctx context.Context, tx *sql.Tx, acc tra
 	}
 	now := s.now()
 	nowISO := formatISOUTC(now)
+	// 保留用户的套餐标注，权限清单和订阅探测结果须在目的环境重新验证。
+	var plan string
+	if acc.GoogleAIPlan != "" {
+		v, err := normalizePlan(acc.GoogleAIPlan)
+		if err != nil {
+			return "", "", err
+		}
+		plan = v
+	}
 	accID := "acc-" + uuid.NewString()[:10]
 	if _, err := tx.ExecContext(ctx, `INSERT INTO accounts (
 			id, alias, email, tier, role, status, note, proxy_encrypted, proxy_url_masked, credentials_encrypted,
-			cu_balance, cu_total_granted, burn_rate_per_hour, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?)`,
+			cu_balance, cu_total_granted, burn_rate_per_hour, created_at, updated_at, google_ai_plan
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?)`,
 		accID, row.alias, row.email, row.tier, row.role, row.status, row.note, row.proxyEnc, row.proxyMasked, row.credsEnc,
-		round4(acc.CUBalance), round4(acc.CUTotalGranted), nowISO, nowISO); err != nil {
+		round4(acc.CUBalance), round4(acc.CUTotalGranted), nowISO, nowISO, plan); err != nil {
 		return "", "", err
 	}
 	for _, b := range row.batches {

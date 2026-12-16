@@ -112,6 +112,12 @@ class CLIAccountWaitTest(unittest.TestCase):
         page.set_default_timeout(4500)
         page.on("pageerror", lambda _: errors.append("浏览器脚本出错"))
         page.context.route(re.compile(r"^https?://(?!127\.0\.0\.1:)"), block)
+        # 演练服务本身不展示 CLI 入口。仅在此标签页模拟真实模式的空账号列表，
+        # 所有 CLI 路由仍由受控回执接管，外部请求仍拦截，演练库和模式保持不变。
+        page.route(origin + "/api/accounts", lambda route: route.fulfill(json={
+            "items": [], "total": 0, "mode": "live", "active_balance": 0,
+            "expiring_soon_cu": 0, "total_balance": 0
+        }))
         page.route(origin + "/api/accounts/cli/**", respond)
         page.goto(origin + "/#/accounts")
         page.evaluate(GATE)

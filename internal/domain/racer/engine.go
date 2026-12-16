@@ -18,6 +18,8 @@ import (
 )
 
 type candidateAccount struct {
+	gpuPriority      []string
+	accelerators     []string
 	id               string
 	alias            string
 	tier             string
@@ -93,7 +95,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	if len(priorities) == 0 {
 		priorities = []string{"A100-40GB", "L4-24GB", "T4-16GB"}
 	}
+	req.GPUPriority = priorities
 	cards := AcceleratorPriority(priorities)
+	var permissionSkips map[string]string
 	untilSuccess := req.MaxAttempts == 0 && !req.ZeroCUT4
 	var continuous *continuousRun
 	if untilSuccess {
@@ -380,6 +384,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	// 避免日志里只有一长串同样的 503 而看不出是新号未接受服务条款还是真没库存。
 	probedAccounts := make(map[string]bool) // 本任务实际发起过分配请求的账号，任务结束后做兜底核对
 	noCapacityStreak := make(map[string]int)
+	lastCapacityGPUs := make(map[string][]string)
 	noCapacityHinted := make(map[string]bool)
 
 	// 显存无法核实时优先轮换出口。六小时内没有再次失败的出口不再累计惩罚。
@@ -882,7 +887,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 		}
 		attempt++
-		eligible, skipped, loadErr := s.loadEligibleAccountsWithReader(taskCtx, s.store.Reader(), mode, req.AccountIDs, req.ZeroCUT4, &cooldownSkips, emit, attempt, s.cliVacancyCheck(mode, req, continuous))
+		eligible, skipped, loadErr := s.loadEligibleAccountsWithReader(taskCtx, s.store.Reader(), mode, req, &cooldownSkips, emit, attempt, s.cliVacancyCheck(mode, req, continuous))
 		if loadErr != nil && continuous != nil {
 			attempt--
 			if !waitFor("db", "等待数据库恢复，暂时无法加载账号", 0) {
@@ -899,6 +904,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 			break
 		}
+		for id, reason := range skipped.permissionSkips {
+			if permissionSkips[id] != reason {
+				delete(noCapacityStreak, id)
+				emit("gpu_skipped", reason, id, "", "", attempt)
+			}
+		}
+		permissionSkips = skipped.permissionSkips
 		if continuous != nil {
 			inventoryWait, inventoryDelay := continuous.waitingInventory(eligible)
 			hadEligible := len(eligible) > 0
@@ -906,6 +918,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if len(eligible) == 0 {
 				attempt--
 				key, reason := "accounts", "等待可用账号，当前账号已占用、余额不足、冷却中或需重新授权"
+				if skipped.deniedTargets != "" {
+					key, reason = "permissions", "等待账号权限更新，暂无可申请 "+skipped.deniedTargets+" 的账号"
+				}
 				if continuous.pending() {
 					key, reason = "review", "等待核对，相关账号正在复查实例与计费"
 				}
@@ -1007,9 +1022,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if tg.Slot != nil && !tg.Slot.IsDirect {
 				channel = tg.Slot.DisplayLabel()
 			}
-			routeSummaries = append(routeSummaries, fmt.Sprintf("%s·%s", tg.Account.alias, channel))
+			routeSummaries = append(routeSummaries, fmt.Sprintf("%s·%s → %s", tg.Account.alias, channel, tg.Account.gpuPriority[0]))
 		}
-		emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s → %s）", attempt, len(targets), strings.Join(routeSummaries, " / "), priorities[0]), "", "", "", attempt)
+		emit("probe", fmt.Sprintf("第 %d 轮：派发 %d 路申请（%s）", attempt, len(targets), strings.Join(routeSummaries, " / ")), "", "", "", attempt)
 
 		roundCtx, roundCancel := context.WithCancel(taskCtx)
 		cancelPending = roundCancel
@@ -1058,6 +1073,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			wg.Add(1)
 			go func(tg DispatchTarget) {
 				defer wg.Done()
+				cards := tg.Account.accelerators
 				workerDone := false
 				finishWorker := func() int32 {
 					if !workerDone {
@@ -1098,7 +1114,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					AccountID:      tg.Account.id,
 					AccountAlias:   tg.Account.alias,
 					AccountTier:    tg.Account.tier,
-					GPUPriority:    priorities,
+					GPUPriority:    slices.Clone(tg.Account.gpuPriority),
 					MinVRAMGB:      req.MinVRAMGB,
 					AttemptIndex:   attempt,
 					CLIBackoffMode: req.CLIBackoffMode,
@@ -1218,7 +1234,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 
 		roundNoCapacity := make(map[string]bool) // 账号 -> 本轮是否均已确认无卡
-		roundAlias := make(map[string]string)
 		type allocationKey struct{ accountID, endpoint string }
 		acknowledged := make(map[allocationKey]bool)
 
@@ -1264,7 +1279,6 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			}
 
 			if out.target.Account.id != "" {
-				roundAlias[out.target.Account.id] = out.target.Account.alias
 				// 分配器可对预检失败与创建失败返回同一错误；有逐卡明细时，统计只认实际创建回执。
 				isNoCap := isNoCapacityErr(out.err) && (!out.reportedAttempts || out.allCardsNoCapacity)
 				if prev, seen := roundNoCapacity[out.target.Account.id]; !seen {
@@ -1566,10 +1580,16 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			logUnscheduledWinnerExits(emitFinal, attempt, eligible, slots, targets, cards, regionCodes)
 		}
 
-		for accID, allNoCap := range roundNoCapacity {
-			if !allNoCap {
+		for _, account := range eligible {
+			accID := account.id
+			if !roundNoCapacity[accID] {
 				noCapacityStreak[accID] = 0
 				continue
+			}
+			// 一轮中的无货回执只对这个账号实际申请过的档位有效。
+			if !slices.Equal(lastCapacityGPUs[accID], account.gpuPriority) {
+				lastCapacityGPUs[accID] = account.gpuPriority
+				noCapacityStreak[accID] = 0
 			}
 			noCapacityStreak[accID]++
 			if noCapacityStreak[accID] >= noCapacityHintRounds && !noCapacityHinted[accID] {
@@ -1578,7 +1598,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 					"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
 						"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
 						"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
-					roundAlias[accID], noCapacityStreak[accID], priorities[0]), accID, "", "", attempt)
+					account.alias, noCapacityStreak[accID], account.gpuPriority[0]), accID, "", "", attempt)
 			}
 		}
 

@@ -9,6 +9,7 @@ import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskPrivacyText, maskSensitive } from "@/shared/utils/format";
 import { isAccountCooling } from "../racer/racerAccounts";
+import { accountPlan, googlePlans, manualPlan, monthlyLabel } from "./accountPlans";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type AccountCreateInput = components["schemas"]["AccountCreateInput"];
@@ -35,6 +36,7 @@ const form = reactive({
   alias: "",
   email: "",
   tier: "pro",
+  googleAI: "auto" as NonNullable<AccountUpdateInput["google_ai_plan"]>,
   role: "compute",
   cu_balance: 100,
   status: "active",
@@ -104,6 +106,7 @@ watch(
   ([isOpen, acc]) => {
     if (!isOpen) return;
     clearFieldErrors();
+    form.googleAI = acc ? manualPlan(acc) : "auto";
     if (acc) {
       form.alias = acc.alias;
       form.email = acc.email;
@@ -148,6 +151,7 @@ const saveMutation = useMutation({
         if (changingEmail.value && confirmOwnerChange.value) payload.confirm_node_owner_change = true;
       }
       if (form.tier !== (original.tier || "pro")) payload.tier = form.tier;
+      if (form.googleAI !== manualPlan(original)) payload.google_ai_plan = form.googleAI;
       if (form.role !== (original.role || "compute")) payload.role = form.role;
       const wasCooling = isAccountCooling(original);
       const initialDisplayStatus = original.status === "active" && wasCooling ? "cooldown" : (original.status || "active");
@@ -278,15 +282,31 @@ function handleSubmit(): void {
         </div>
       </div>
 
+      <div v-if="editing && form.role !== 'storage'" class="space-y-1.5">
+        <label for="acc-google-ai" class="field-label">Google AI 套餐</label>
+        <select id="acc-google-ai" v-model="form.googleAI" class="nexus-select">
+          <option value="auto">自动识别（清除手动标注）</option>
+          <option v-for="item in googlePlans" :key="item.value" :value="item.value">
+            {{ item.label }}{{ item.monthly ? " · " + monthlyLabel(item.monthly) : "" }}
+          </option>
+        </select>
+        <p v-if="form.googleAI === 'auto' && accountPlan(editing).filter === 'suggested'" class="text-xs text-nexus-muted">
+          根据已有记录推测为 {{ accountPlan(editing).label }}，请以 Google One 订阅页为准。
+        </p>
+        <p class="text-xs leading-relaxed text-nexus-muted">
+          <a class="text-nexus-accent underline" href="https://one.google.com/" target="_blank" rel="noopener noreferrer">前往 Google One 核对</a>，请确认登录的是此账号。手动标注只改变本地记录，月额度仅供参考。显卡权限以 Google 返回的清单为准。
+        </p>
+      </div>
+
       <div class="account-options grid gap-3 rounded-xl border border-nexus-border bg-nexus-elevated/65 p-3 sm:grid-cols-3">
         <div class="min-w-0">
-          <label for="acc-tier" class="field-label">{{ editing?.cli_managed ? "本地参考档位" : "订阅档位" }}</label>
+          <label for="acc-tier" class="field-label">本地参考档位（与订阅无关）</label>
           <select
             id="acc-tier"
             v-model="form.tier"
             class="nexus-select"
           >
-            <option value="free">免费版</option>
+            <option value="free">免费版（本地默认）</option>
             <option value="pro">专业版</option>
             <option value="pro_plus">专业加强版</option>
             <option value="enterprise">企业版</option>

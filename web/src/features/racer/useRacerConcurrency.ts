@@ -66,10 +66,12 @@ export function useRacerConcurrency(tasks: ComputedRef<Task[]>) {
         current = candidate;
       }
     }
-    if (isCount(source.peak_concurrency)) {
-      const nextPeak = peak ? Math.max(peak.count, source.peak_concurrency) : source.peak_concurrency;
-      if (!peak || nextPeak !== peak.count) {
-        peak = { count: nextPeak, seq, eventSource, timeMs };
+    // 同一来源的峰值已包含此前的并发记录。迟到的旧序号不能改写更新的快照。
+    // 重启后来源变化，仍需从旧进程的回放中取全周期最高值。
+    const sameSource = peak?.eventSource === eventSource;
+    if (isCount(source.peak_concurrency) && !(peak && sameSource && seq > 0 && seq < peak.seq)) {
+      if (!peak || source.peak_concurrency > peak.count || (sameSource && seq > peak.seq)) {
+        peak = { count: Math.max(peak?.count ?? 0, source.peak_concurrency), seq, eventSource, timeMs };
       }
     }
     if (current !== previous?.current || peak !== previous?.peak) meters.set(id, { current, peak });

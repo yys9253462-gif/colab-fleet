@@ -17,6 +17,7 @@ import { clearPendingOAuth, hasPendingCLI, loginChangedEvent, readPendingOAuth, 
 import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { isAccountCooling } from "../racer/racerAccounts";
+import { gpuEligibility, preferredRaceTier } from "./gpuEligibility";
 import { useAccountSummary, useInvalidatePoolData } from "./poolQueries";
 
 const AccountBatchesModal = defineAsyncComponent(lazyModule("AccountBatchesModal", () => import("./AccountBatchesModal.vue")));
@@ -289,7 +290,8 @@ const expiringAccounts = computed(() =>
   accounts.value.filter((acc) => Number.isFinite(acc.expiring_soon_cu) && acc.expiring_soon_cu > 0)
 );
 const expiringRaceAccounts = computed(() => expiringAccounts.value.filter(
-  (acc) => acc.active_gpu_count === 0 && acc.status === "active" && !isAccountCooling(acc) && acc.role !== "storage"
+  (acc) => acc.active_gpu_count === 0 && acc.status === "active" && !isAccountCooling(acc) &&
+    acc.role !== "storage" && preferredRaceTier(acc)
 ));
 const expiringTotalCu = computed(() =>
   expiringAccounts.value.reduce((sum, acc) => sum + acc.expiring_soon_cu, 0)
@@ -302,9 +304,10 @@ function focusExpiringAccounts(): void {
 function consumeExpiringAccounts(): void {
   const targets = expiringRaceAccounts.value;
   if (!targets.length) return;
-  const preferredTier = targets[0]?.recommended_gpu || "L4-24GB";
+  const gpuTiers = [...new Set(targets.map(preferredRaceTier).filter((tier): tier is string => Boolean(tier)))];
+  if (!gpuTiers.length) return;
   draftStore.setRacerDraft({
-    gpuTiers: [preferredTier],
+    gpuTiers,
     accountIds: targets.map((acc) => acc.id),
     sourceLabel: `临期算力优先消纳（${targets.length} 个账号）`
   });
@@ -329,7 +332,8 @@ function openBatches(acc: AccountOut): void {
 function raceWithAccount(payload: { account: AccountOut; gpuTier?: string }): void {
   const { account, gpuTier } = payload;
   if (account.active_gpu_count > 0 || account.role === "storage" || account.status !== "active" || isAccountCooling(account)) return;
-  const chosenTier = gpuTier || account.recommended_gpu || "L4-24GB";
+  const chosenTier = gpuTier || preferredRaceTier(account);
+  if (!chosenTier || gpuEligibility(account, chosenTier) === "denied") return;
   draftStore.setRacerDraft({
     gpuTiers: [chosenTier],
     accountIds: [account.id],
@@ -424,9 +428,9 @@ function viewNodesForAccount(acc: AccountOut): void {
       class="account-guide"
       tip-key="accounts_pool_guide"
       title="账号接入与余额管理"
-      summary="点击「批次」查看计算单元到期时间，点击显卡数量查看该账号的显卡。"
+      summary="点击账号右上角的「权益详情」查看可申请的显卡，点击「批次」查看计算单元到期时间。"
       :tips="[
-        '通过官方原生命令行接入账号，可单独或批量同步余额。',
+        '通过官方原生命令行接入账号，单独或批量同步余额及显卡申请资格。识别不到 Google AI 套餐时可在「编辑」中手动标注。',
         '账号凭据在本地加密保存。可在顶栏开启隐私模式，隐藏邮箱与代理信息。'
       ]"
     />

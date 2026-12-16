@@ -81,35 +81,36 @@ type CUBatchOut struct {
 
 // AccountOut 描述对前端安全脱敏后的单个账号视图（严禁回传密文凭据与明文代理账密）。
 type AccountOut struct {
-	InventoryWarning    string             `json:"inventory_warning,omitempty" doc:"官方计费或实例数与已定位云端会话不一致时的持续提示"`
-	ActiveGPUCount      int                `json:"active_gpu_count" doc:"当前模式下该账号在显卡池中运行、预热或待回收的云端显卡数量"`
-	CLIManaged          bool               `json:"cli_managed" doc:"账号通过独立的官方 Colab CLI 环境管理"`
-	CLIWebOAuth         bool               `json:"cli_web_oauth" doc:"官方 CLI 环境使用本站 Web 授权"`
-	CUBalanceReported   bool               `json:"cu_balance_reported" doc:"当前 Colab 接口是否提供真实 CU 余额和燃速"`
-	ID                  string             `json:"id" doc:"账号唯一标识"`
-	Alias               string             `json:"alias" doc:"账号展示别名"`
-	Email               string             `json:"email" doc:"谷歌账号邮箱"`
-	EmailMasked         string             `json:"email_masked" doc:"隐私脱敏邮箱"`
-	Tier                string             `json:"tier" doc:"订阅档位（free/pro/pro_plus/enterprise）"`
-	Role                string             `json:"role" doc:"账号角色（compute/storage/hybrid）"`
-	StorageAccountID    *string            `json:"storage_account_id,omitempty" doc:"存算分离绑定的独立存储账号标识"`
-	Status              string             `json:"status" doc:"账号运行状态（active/frozen/paused/cooldown/expired）"`
-	Note                string             `json:"note" doc:"账号备注"`
-	ProxyURLMasked      *string            `json:"proxy_url_masked,omitempty" doc:"脱敏后的独立出口代理地址"`
-	HasCredentials      bool               `json:"has_credentials" doc:"是否已加密托管开放授权凭据"`
-	CUBalanceObserved   *float64           `json:"cu_balance_observed,omitempty" doc:"上次成功同步的官方剩余计算单元，未观测或不可读时省略"`
-	CUBalanceObservedAt *string            `json:"cu_balance_observed_at,omitempty" doc:"上次成功取得官方余额的时间（UTC），与官方余额一起返回"`
-	CUBalance           float64            `json:"cu_balance" doc:"经 90 天批次校准后的当前可用计算单元余额"`
-	CUTotalGranted      float64            `json:"cu_total_granted" doc:"历史累计授信计算单元总量"`
-	ExpiringSoonCU      float64            `json:"expiring_soon_cu" doc:"14 天内即将过期的计算单元数量"`
-	BurnRatePerHour     float64            `json:"burn_rate_per_hour" doc:"当前每小时实时计算单元燃烧速率"`
-	EstimatedHoursByGPU map[string]float64 `json:"estimated_hours_by_gpu" doc:"按当前余额估算的各档显卡连续运行时长（小时）"`
-	RecommendedGPU      *string            `json:"recommended_gpu,omitempty" doc:"结合余额与订阅档位推荐的显卡型号"`
-	CooldownUntil       *string            `json:"cooldown_until,omitempty" doc:"限流冷却截止时间"`
-	LastError           *string            `json:"last_error,omitempty" doc:"最近一次同步或执行异常摘要"`
-	Batches             []CUBatchOut       `json:"batches" doc:"账号关联的计算单元批次明细"`
-	CreatedAt           string             `json:"created_at" doc:"创建时间"`
-	UpdatedAt           string             `json:"updated_at" doc:"最近更新时间"`
+	Entitlements        *AccountEntitlements `json:"entitlements,omitempty" doc:"订阅来源和硬件申请资格，独立于余额及本地参考档位"`
+	InventoryWarning    string               `json:"inventory_warning,omitempty" doc:"官方计费或实例数与已定位云端会话不一致时的持续提示"`
+	ActiveGPUCount      int                  `json:"active_gpu_count" doc:"当前模式下该账号在显卡池中运行、预热或待回收的云端显卡数量"`
+	CLIManaged          bool                 `json:"cli_managed" doc:"账号通过独立的官方 Colab CLI 环境管理"`
+	CLIWebOAuth         bool                 `json:"cli_web_oauth" doc:"官方 CLI 环境使用本站 Web 授权"`
+	CUBalanceReported   bool                 `json:"cu_balance_reported" doc:"当前 Colab 接口是否提供真实 CU 余额和燃速"`
+	ID                  string               `json:"id" doc:"账号唯一标识"`
+	Alias               string               `json:"alias" doc:"账号展示别名"`
+	Email               string               `json:"email" doc:"谷歌账号邮箱"`
+	EmailMasked         string               `json:"email_masked" doc:"隐私脱敏邮箱"`
+	Tier                string               `json:"tier" doc:"本地参考档位（free/pro/pro_plus/enterprise）"`
+	Role                string               `json:"role" doc:"账号角色（compute/storage/hybrid）"`
+	StorageAccountID    *string              `json:"storage_account_id,omitempty" doc:"存算分离绑定的独立存储账号标识"`
+	Status              string               `json:"status" doc:"账号运行状态（active/frozen/paused/cooldown/expired）"`
+	Note                string               `json:"note" doc:"账号备注"`
+	ProxyURLMasked      *string              `json:"proxy_url_masked,omitempty" doc:"脱敏后的独立出口代理地址"`
+	HasCredentials      bool                 `json:"has_credentials" doc:"是否已加密托管开放授权凭据"`
+	CUBalanceObserved   *float64             `json:"cu_balance_observed,omitempty" doc:"上次成功同步的官方剩余计算单元，未观测或不可读时省略"`
+	CUBalanceObservedAt *string              `json:"cu_balance_observed_at,omitempty" doc:"上次成功取得官方余额的时间（UTC），与官方余额一起返回"`
+	CUBalance           float64              `json:"cu_balance" doc:"经 90 天批次校准后的当前可用计算单元余额"`
+	CUTotalGranted      float64              `json:"cu_total_granted" doc:"历史累计授信计算单元总量"`
+	ExpiringSoonCU      float64              `json:"expiring_soon_cu" doc:"14 天内即将过期的计算单元数量"`
+	BurnRatePerHour     float64              `json:"burn_rate_per_hour" doc:"当前每小时实时计算单元燃烧速率"`
+	EstimatedHoursByGPU map[string]float64   `json:"estimated_hours_by_gpu" doc:"按当前余额估算的各档显卡连续运行时长（小时）"`
+	RecommendedGPU      *string              `json:"recommended_gpu,omitempty" doc:"结合余额与订阅档位推荐的显卡型号"`
+	CooldownUntil       *string              `json:"cooldown_until,omitempty" doc:"限流冷却截止时间"`
+	LastError           *string              `json:"last_error,omitempty" doc:"最近一次同步或执行异常摘要"`
+	Batches             []CUBatchOut         `json:"batches" doc:"账号关联的计算单元批次明细"`
+	CreatedAt           string               `json:"created_at" doc:"创建时间"`
+	UpdatedAt           string               `json:"updated_at" doc:"最近更新时间"`
 }
 
 // AccountListSummary 汇总全部账号及全池实时燃烧速率与续航预测。
@@ -140,6 +141,7 @@ type AccountCreateInput struct {
 
 // AccountUpdateInput 描述局部更新账号的请求体。
 type AccountUpdateInput struct {
+	GoogleAIPlan           *string        `json:"google_ai_plan,omitempty" enum:"auto,none,plus,pro,ultra_5x,ultra_20x" doc:"手动标记 Google AI 套餐，auto 取消手动标记"`
 	ConfirmNodeOwnerChange bool           `json:"confirm_node_owner_change,omitempty" doc:"明确确认修改登记邮箱及在用云端节点的绑定身份"`
 	Alias                  *string        `json:"alias,omitempty" doc:"新的账号展示别名"`
 	Email                  *string        `json:"email,omitempty" doc:"新的邮箱地址"`

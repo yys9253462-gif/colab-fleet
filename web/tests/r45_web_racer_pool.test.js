@@ -8,6 +8,8 @@ import * as vue from "vue";
 import { parse as parseSfc, compileTemplate } from "vue/compiler-sfc";
 import { renderToString } from "vue/server-renderer";
 import * as formatUtil from "../src/shared/utils/format.ts";
+import * as accountPlans from "../src/features/accounts/accountPlans.ts";
+import * as gpuEligibility from "../src/features/accounts/gpuEligibility.ts";
 import * as racerAccounts from "../src/features/racer/racerAccounts.ts";
 import * as taskStatus from "../src/features/racer/taskStatus.ts";
 import * as deployProgress from "../src/features/recipes/deployProgress.ts";
@@ -98,6 +100,8 @@ function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "./accountPlans") return accountPlans;
+      if (name === "./gpuEligibility" || name === "../accounts/gpuEligibility") return gpuEligibility;
       if (name === "lucide-vue-next") return iconProxy;
       if (name.endsWith(".css")) return {};
       if (name.endsWith(".vue")) return passthroughComponent(name.split("/").pop());
@@ -354,6 +358,17 @@ test("1651-P1-2：服务重启后新纪元随机序号更小时仍正常更新�
       timestamp: "2026-12-15T10:05:01Z",
       in_flight: 7,
       peak_concurrency: 7
+    });
+    assert.deepEqual({ ...meter.counts(tasks.value[0]) }, { current: 7, peak: 7 });
+
+    // 同一来源的旧快照不应把最新确认的并发峰值从 7 改成 9。
+    meter.recordLog({
+      task_id: "task-restart",
+      event_source: "epoch-new",
+      seq: 119,
+      timestamp: "2026-12-15T10:04:59Z",
+      in_flight: 9,
+      peak_concurrency: 9
     });
     assert.deepEqual({ ...meter.counts(tasks.value[0]) }, { current: 7, peak: 7 });
 

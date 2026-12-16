@@ -274,7 +274,7 @@ func (s *Service) managedCLIProfile(ctx context.Context, accountID string, nativ
 	return checkedCLIProfile(s.settings.DataDir, id)
 }
 
-type cliSyncAPI struct{ profile *colab.CLIProfile }
+type cliSyncAPI struct{ profile *colab.CLIAccountReader }
 
 func (s *Service) cliSyncProvider(ctx context.Context, dir, email, egressProxy string) (ColabAPI, error) {
 	bin, err := cliExecutable()
@@ -289,17 +289,25 @@ func (s *Service) cliSyncProvider(ctx context.Context, dir, email, egressProxy s
 	if e := profile.SetDefaultProxy(egressProxy); e != nil {
 		return nil, e
 	}
-	identity, err := profile.WhoAmI(ctx)
-	if err != nil {
-		return nil, errors.New("官方 Colab CLI 身份验证失败，请检查该账号的终端授权")
+	// 安装站点网页授权时只构造客户端，不读取用量，必须立即验证。
+	// 原生账号在实际读取用量和清单的同一把锁里核对一次身份。
+	if profile.UsesWebADC() {
+		identity, err := profile.WhoAmI(ctx)
+		if err != nil {
+			return nil, errors.New("官方 Colab CLI 身份验证失败，请检查该账号的终端授权")
+		}
+		if !strings.EqualFold(identity.Email, email) {
+			return nil, fmt.Errorf("%w：CLI 环境当前身份与登记邮箱不同", ErrConflict)
+		}
 	}
-	if !strings.EqualFold(identity.Email, email) {
-		return nil, fmt.Errorf("%w：CLI 环境当前身份与登记邮箱不同", ErrConflict)
-	}
-	return cliSyncAPI{profile}, nil
+	return cliSyncAPI{profile.AccountReader(email)}, nil
 }
 func (p cliSyncAPI) GetCCUInfo(ctx context.Context, _ string) (*colab.CCUInfo, error) {
-	return p.profile.Usage(ctx)
+	info, err := p.profile.UsageWithEntitlements(ctx)
+	if errors.Is(err, colab.ErrCLIIdentityMismatch) {
+		return nil, fmt.Errorf("%w：CLI 环境当前身份与登记邮箱不同", ErrConflict)
+	}
+	return info, err
 }
 func (p cliSyncAPI) ListAssignments(ctx context.Context, _ string) ([]colab.ListedAssignment, error) {
 	list, err := p.profile.Sessions(ctx)

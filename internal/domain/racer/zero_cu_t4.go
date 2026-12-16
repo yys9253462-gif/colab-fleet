@@ -30,6 +30,9 @@ func prepareZeroCUT4(req *StartRacerRequest) error {
 }
 
 func (a accountAvailability) reason(zeroCUT4 bool) string {
+	if a.deniedTargets != "" {
+		return fmt.Sprintf("当前可用账号均没有 %s 申请权限，请同步账号权益或选择其他显卡", a.deniedTargets)
+	}
 	if zeroCUT4 {
 		return "所选账号无法申请 0 CU 档位，请确认已接入算力账号、状态正常并已同步余额为 0 CU"
 	}

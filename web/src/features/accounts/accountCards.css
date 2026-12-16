@@ -49,6 +49,14 @@
   background: var(--nexus-accent-soft);
 }
 .account-filters [aria-pressed="true"] .num-tabular { color: white; background: var(--nexus-primary); }
+.access-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: .5rem;
+  min-width: 0;
+  flex: 0 1 20rem;
+}
+.access-filters select { min-height: 2.5rem; font-size: var(--main-type); width: 100%; min-width: 0; }
 .account-order { display: flex; flex-wrap: wrap; gap: .25rem .75rem; align-items: center; margin-left: auto; }
 .account-order select { padding-left: 2.125rem; }
 .account-order > span { white-space: nowrap; }
@@ -61,7 +69,7 @@
   --planet-main: #2864ed;
   --planet-light: #8bdcff;
   --planet-shadow: #303bd2;
-  --card-tint: color-mix(in srgb, var(--planet-main) 8%, transparent);
+  --card-tint: color-mix(in srgb, var(--planet-main) 9%, transparent);
   container: account / inline-size;
   display: flex;
   flex-direction: column;
@@ -82,11 +90,9 @@
   grid-template-columns: 3rem minmax(0, 1fr) auto;
   align-items: center;
   gap: .75rem;
-  padding: .9375rem var(--card-space) .8125rem;
+  padding: 1rem var(--card-space) .75rem;
   border-radius: var(--nexus-radius) var(--nexus-radius) 0 0;
-  background:
-    radial-gradient(ellipse 65% 125% at 0% 0%, var(--card-tint), transparent),
-    linear-gradient(180deg, var(--card-tint), transparent);
+  background: radial-gradient(ellipse 17rem 7rem at 0% 0%, var(--card-tint), transparent);
 }
 .account-symbol {
   display: grid;
@@ -95,8 +101,8 @@
   border-radius: 50%;
   background: var(--card-tint);
 }
-.identity, .account-access { min-width: 0; display: grid; gap: .25rem; }
-.identity-line, .plan-name, .auth-method, .gpu-link, .gpu-idle, .tier-caption > * {
+.identity { min-width: 0; display: grid; gap: .25rem; }
+.identity-line, .plan-name, .plan-hint, .auth-method, .gpu-link, .gpu-idle, .tier-lock, .tier-caption > * {
   display: inline-flex;
   align-items: center;
   gap: .35rem;
@@ -108,12 +114,37 @@
 }
 .identity-line > span:last-child { font-size: var(--detail-type); }
 .account-email, .auth-method, .gpu-idle { color: var(--nexus-muted); }
-.account-access { justify-items: end; text-align: right; font-size: var(--detail-type); }
-.plan-name { color: var(--nexus-secondary); font-weight: 600; font-size: var(--small-type); }
-.plan-name svg { color: var(--nexus-accent); }
+.plan-link {
+  min-width: 0;
+  display: grid;
+  gap: .125rem;
+  justify-items: end;
+  align-content: center;
+  text-align: right;
+  min-height: 2.75rem;
+  border-radius: var(--nexus-control-radius);
+  color: var(--nexus-secondary);
+}
+.plan-name, .plan-hint { justify-content: end; flex-wrap: wrap; overflow-wrap: anywhere; }
+.plan-name { color: var(--nexus-accent); font-weight: 650; font-size: var(--small-type); }
+.plan-name[data-plan="unknown"], .plan-name[data-plan="none"] { color: var(--nexus-secondary); }
+.plan-name svg, .plan-hint svg, .tier-lock svg { flex: none; }
+.plan-name small {
+  font-size: var(--detail-type);
+  color: var(--nexus-secondary);
+  font-weight: 500;
+  border-left: 1px solid var(--nexus-border-strong);
+  padding-inline-start: .35rem;
+  line-height: 1;
+}
+.plan-hint { gap: .125rem; color: var(--nexus-muted); }
+.plan-hint > span { margin-right: .3rem; }
+.sync-warning, .plan-name[data-plan="suggested"] small { @apply text-amber-800 dark:text-amber-300; }
+.plan-link:is(:hover, :focus-visible) .plan-hint { color: var(--nexus-accent); }
+.account-card button:focus-visible { outline: 2px solid var(--nexus-focus); outline-offset: 2px; }
 .account-body {
   flex: 1;
-  padding: .25rem var(--card-space) 1rem;
+  padding: .125rem var(--card-space) 1rem;
 }
 .credit-line, .tier-caption { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: .25rem .625rem; }
 .credit-line { min-height: 2.375rem; }
@@ -134,11 +165,11 @@
 }
 .gpu-idle { padding-inline: .25rem; }
 .balance-track {
-  height: .375rem;
+  height: .25rem;
   background: var(--nexus-elevated);
   border-radius: 2rem;
   overflow: hidden;
-  margin-block: .375rem .875rem;
+  margin-block: .5rem 1rem;
 }
 .balance-track span {
   display: block;
@@ -146,42 +177,50 @@
   border-radius: inherit;
   background: var(--nexus-primary);
 }
-.balance-track .regular { background: linear-gradient(to right, var(--nexus-primary), #37a1ff); }
+.balance-track .regular { background: var(--nexus-accent); }
 .balance-track .low { @apply bg-rose-500; }
 .balance-track .notice { @apply bg-amber-500; }
 .tier-caption { margin-bottom: .5rem; color: var(--nexus-muted); min-height: 1.375rem; }
 .tier-caption > span:first-child { color: var(--nexus-secondary); font-weight: 550; }
-.recommended { color: var(--nexus-accent); font-weight: 550; }
+.recommended { color: var(--nexus-accent); font-weight: 550; font-size: var(--detail-type); }
 .expiry { @apply rounded-md bg-amber-500/10 px-2 py-1 font-semibold text-amber-800 dark:text-amber-300; }
 .account-tiers {
+  --columns: 4;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: .375rem;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+  gap: .25rem;
+  background: var(--nexus-bg);
+  padding: .25rem;
+  border-radius: calc(var(--nexus-control-radius) + .25rem);
 }
-.account-tiers.has-five { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.account-tiers.has-five { --columns: 5; }
+.account-tiers.has-six { --columns: 6; }
 .account-tiers button {
   min-width: 0;
   display: grid;
   align-content: center;
   justify-items: center;
-  min-height: 3.625rem;
-  gap: .1875rem;
-  padding: .375rem .125rem;
+  min-height: 3.5rem;
+  gap: .25rem;
+  padding: .375rem .0625rem;
   color: var(--nexus-secondary);
   font-size: var(--detail-type);
   font-weight: 550;
   overflow-wrap: anywhere;
-  background: var(--nexus-bg);
   border: 1px solid transparent;
   border-radius: var(--nexus-control-radius);
+  line-height: 1.25;
 }
-.account-tiers strong { font: 620 calc(1rem * var(--nexus-font-scale))/1.15 var(--nexus-display); color: var(--nexus-text); }
+.account-tiers strong { font: 650 calc(1rem * var(--nexus-font-scale))/1.15 var(--nexus-display); color: var(--nexus-text); }
 .account-tiers .suggested {
-  background: var(--nexus-accent-soft);
-  border-color: rgb(var(--nexus-accent-rgb) / .42);
+  background: var(--nexus-surface);
+  border-color: rgb(var(--nexus-accent-rgb) / .32);
+  box-shadow: var(--nexus-shadow-control);
   font-weight: 650;
 }
 .account-tiers .suggested, .account-tiers .suggested strong { color: var(--nexus-accent); }
+.account-tiers .restricted:disabled { color: var(--nexus-muted); opacity: 1; }
+.tier-lock { min-height: calc(1.15rem * var(--nexus-font-scale)); gap: .1875rem; }
 .account-message {
   display: flex;
   gap: .625rem;
@@ -209,7 +248,7 @@
   align-items: center;
   gap: .375rem;
   flex: 1;
-  min-height: 2.375rem;
+  min-height: 2.75rem;
   padding: .25rem;
   border-radius: var(--nexus-control-radius);
   font-size: var(--main-type);
@@ -217,7 +256,7 @@
   white-space: nowrap;
 }
 .action-group > button svg { width: 1rem; height: 1rem; flex: none; }
-.action-group .more-actions { flex: 0 0 2.5rem; }
+.action-group .more-actions { flex: 0 0 2.75rem; }
 .action-group .lead-action {
   flex-grow: 1.35;
   padding-inline: .75rem;
@@ -240,7 +279,7 @@
   .account-filters button[aria-pressed="false"]:hover, .action-group button:not(.lead-action):enabled:hover,
   .gpu-link:hover { color: var(--nexus-accent); background: var(--nexus-elevated); }
   .action-group .lead-action:not(.cooldown):enabled:hover { background: var(--nexus-primary-hover); }
-  .account-tiers button:enabled:hover { border-color: var(--nexus-accent); box-shadow: var(--nexus-shadow-control); }
+  .account-tiers button:enabled:hover { border-color: var(--nexus-accent); background: var(--nexus-surface); box-shadow: var(--nexus-shadow-control); }
   .account-card:hover { border-color: color-mix(in srgb, var(--planet-main) 38%, var(--nexus-border)); }
   .expiry:hover, .cooldown:enabled:hover { @apply bg-amber-500/20; }
 }
@@ -251,12 +290,17 @@
   }
   .account-card { animation: account-enter .28s var(--nexus-ease) backwards; animation-delay: calc(var(--card-order) * 60ms); }
   .account-tiers button, .action-group button { transition: color var(--nexus-speed), background-color var(--nexus-speed), border-color var(--nexus-speed); }
+  .plan-hint svg { transition: transform var(--nexus-speed); }
+  .plan-link:hover .plan-hint svg { transform: translateX(.125rem); }
   .account-symbol { transition: transform .3s var(--nexus-ease); }
   .account-card:hover .account-symbol { transform: rotate(-9deg); }
 }
-@container directory (max-width: 65rem) {
+@container directory (max-width: 88rem) {
   .account-filters { order: 3; width: 100%; }
   .account-filters button { flex: 1; }
+}
+@container directory (max-width: 62rem) {
+  .access-filters { order: 2; flex-basis: 100%; }
 }
 @container directory (max-width: 41rem) {
   .account-search { flex: 1 0 100%; }
@@ -268,9 +312,27 @@
   .account-filters .num-tabular { font-size: var(--small-type); height: auto; background: none; color: inherit; }
   .account-toolbar { gap: .5rem; padding: .625rem; }
 }
+@container account (max-width: 35em) {
+  .account-tiers.has-six { --columns: 3; }
+}
+@container account (max-width: 36em) {
+  .account-header { grid-template-columns: 2.5rem minmax(0, 1fr); gap: .5rem; padding-bottom: .25rem; }
+  .plan-link, .auth-method { grid-column: 1 / -1; }
+  .plan-link {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: .375rem;
+    border-bottom: 1px solid var(--nexus-border);
+    border-radius: 0;
+    padding-block: .375rem;
+  }
+  .plan-name { justify-content: start; text-align: left; }
+  .plan-hint { margin-left: auto; }
+}
 @container account (max-width: 33em) {
   .account-header, .account-body, .action-group { --card-space: .875rem; }
-  .account-header { grid-template-columns: 2.5rem minmax(0, 1fr) auto; gap: .5rem; }
   .balance-amount { font-size: calc(1.625rem * var(--nexus-font-scale)); }
   .action-group > button { gap: .25rem; min-height: 2.75rem; font-size: var(--small-type); }
   .action-group .lead-action { padding-inline: .5rem; }
@@ -280,15 +342,14 @@
   .account-tiers.has-five button { grid-column: span 2; }
   .account-tiers.has-five button:nth-child(n+4) { grid-column: span 3; }
 }
-@container account (max-width: 25em) {
+@container account (max-width: 22.5em) {
   .identity-line { gap: .25rem; }
   .account-header { grid-template-columns: 2.375rem minmax(0, 1fr); }
-  .account-access { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: .25rem; }
   .plan-name { font-size: var(--detail-type); }
   .action-group > button { flex-direction: column; padding-inline: .1875rem; gap: .1875rem; }
-  .account-tiers:not(.has-five) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .account-tiers:not(.has-five) { --columns: 2; }
 }
 @media (pointer: coarse) {
-  .action-group > button, .account-filters button, .gpu-link, .credit-line, .expiry { min-height: 2.75rem; }
+  .action-group > button, .account-filters button, .access-filters select, .gpu-link, .credit-line, .expiry { min-height: 2.75rem; }
   .action-group .more-actions { flex-basis: 2.75rem; }
 }

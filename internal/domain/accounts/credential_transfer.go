@@ -111,6 +111,7 @@ type transferBatch struct {
 
 type transferAccount struct {
 	transferOrigin
+	GoogleAIPlan   string            `json:"google_ai_plan,omitempty"`
 	Alias          string            `json:"alias"`
 	Email          string            `json:"email"`
 	Tier           string            `json:"tier"`
@@ -477,7 +478,7 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 	}
 	defer reader.Rollback()
 	// ManagedCLIAccountSQL 引用 accounts 表名，这里不给账号表起别名。
-	rows, err := reader.QueryContext(ctx, `SELECT accounts.id, accounts.alias, accounts.email, accounts.tier, accounts.role, accounts.status, accounts.note,
+	rows, err := reader.QueryContext(ctx, `SELECT accounts.id, accounts.alias, accounts.email, accounts.tier, accounts.google_ai_plan, accounts.role, accounts.status, accounts.note,
 		COALESCE(st.email, ''), COALESCE(accounts.proxy_encrypted, ''), COALESCE(accounts.credentials_encrypted, ''),
 		accounts.cu_balance, accounts.cu_total_granted, CASE WHEN `+ManagedCLIAccountSQL+` THEN accounts.cli_profile_dir ELSE '' END`+transferOriginColumns+`
 		FROM accounts LEFT JOIN accounts st ON st.id = accounts.storage_account_id ORDER BY accounts.created_at, accounts.id`)
@@ -491,7 +492,7 @@ func (s *Service) ExportCredentials(ctx context.Context, passphrase, actor strin
 	var list []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.acc.Alias, &r.acc.Email, &r.acc.Tier, &r.acc.Role, &r.acc.Status, &r.acc.Note,
+		if err := rows.Scan(&r.id, &r.acc.Alias, &r.acc.Email, &r.acc.Tier, &r.acc.GoogleAIPlan, &r.acc.Role, &r.acc.Status, &r.acc.Note,
 			&r.acc.StorageEmail, &r.proxyEnc, &r.credsEnc, &r.acc.CUBalance, &r.acc.CUTotalGranted, &r.cliID,
 			&r.acc.BindingMode, &r.acc.SubjectHash, &r.acc.BalanceSynced, &r.acc.ObservedAt, &r.acc.OfficialSnapshot, &r.acc.ObservedBalance, &r.acc.ObservedRate); err != nil {
 			_ = rows.Close()

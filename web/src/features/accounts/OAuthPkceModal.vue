@@ -346,7 +346,7 @@ function backToStepOne(): void {
           />
         </div>
         <div>
-          <label class="auth-label" for="oauth-tier"><CreditCard aria-hidden="true" />订阅档位</label>
+          <label class="auth-label" for="oauth-tier"><CreditCard aria-hidden="true" />本地参考档位</label>
           <select id="oauth-tier" v-model="form.tier" class="nexus-select">
             <option value="free">免费版</option>
             <option value="pro">专业版</option>

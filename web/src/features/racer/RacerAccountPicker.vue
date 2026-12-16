@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { AlertTriangle, Check, Info, LockKeyhole, RotateCcw, UserPlus } from "lucide-vue-next";
+import { gpuEligibility } from "../accounts/gpuEligibility";
 import AccountOrbit from "@/features/accounts/AccountOrbit.vue";
 import { useRouter } from "vue-router";
 import type { components } from "@/shared/api/schema.generated";
@@ -10,7 +11,9 @@ import "./racerPicker.css";
 
 type Account = components["schemas"]["AccountOut"];
 
-defineProps<{
+const props = defineProps<{
+  checkedAt: number;
+  gpuTargets: string[];
   accounts: Account[];
   recheckIds: ReadonlySet<string>;
   selectedAccountIds: string[] | null;
@@ -27,6 +30,13 @@ defineProps<{
 const emit = defineEmits<{ toggle: [account: Account]; reset: []; "select-single": [accountId: string] }>();
 const router = useRouter();
 const ui = useUiStore();
+
+function permissionSummary(acc: Account): string {
+  const denied = props.gpuTargets.filter(tier => gpuEligibility(acc, tier) === "denied");
+  if (!denied.length) return "";
+  if (denied.length === props.gpuTargets.length) return "所选档位均无权限";
+  return "跳过 " + [...new Set(denied.map(t => t.split("-")[0]))].join("、");
+}
 
 function accountChannelTag(acc: Account): string {
   if (isPublicGrantAccount(acc)) return "公开直连";
@@ -65,7 +75,7 @@ function accountChannelTag(acc: Account): string {
         type="button"
         class="picker-option account-choice"
         :data-planet="index % 6"
-        :disabled="!canRaceNormally(acc) && !recheckIds.has(acc.id)"
+        :disabled="!canRaceNormally(acc, checkedAt) && !recheckIds.has(acc.id)"
         :aria-pressed="selectedAccountIds?.includes(acc.id) ?? false"
         @click="emit('toggle', acc)"
       >
@@ -74,13 +84,14 @@ function accountChannelTag(acc: Account): string {
           <strong>{{ maskAccountAlias(acc.alias, ui.privacyMask) }}</strong>
           <span v-if="recheckIds.has(acc.id)" class="occupied">核对占用 · {{ acc.active_gpu_count }} 张</span>
           <span v-else-if="acc.active_gpu_count > 0" class="occupied">已有显卡 · {{ acc.active_gpu_count }} 张</span>
-          <span v-else-if="isAccountCooling(acc)" class="occupied">限流冷却中</span>
+          <span v-else-if="isAccountCooling(acc, checkedAt)" class="occupied">限流冷却中</span>
           <span v-else class="account-balance num-tabular">{{ balanceLabel(acc, false) }}</span>
+          <span v-if="permissionSummary(acc)" class="occupied" :title="permissionSummary(acc)">{{ permissionSummary(acc) }}</span>
         </span>
         <span class="channel" :class="{ native: acc.cli_managed && !acc.cli_web_oauth }">
           {{ accountChannelTag(acc) }}
         </span>
-        <span v-if="canRaceNormally(acc) || recheckIds.has(acc.id)" class="picker-mark" aria-hidden="true">
+        <span v-if="canRaceNormally(acc, checkedAt) || recheckIds.has(acc.id)" class="picker-mark" aria-hidden="true">
           <Check v-if="selectedAccountIds?.includes(acc.id)" />
         </span>
         <LockKeyhole v-else aria-hidden="true" class="account-lock" />

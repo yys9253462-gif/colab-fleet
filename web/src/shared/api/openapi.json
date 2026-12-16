@@ -119,6 +119,107 @@
         ],
         "type": "object"
       },
+      "AccountEntitlements": {
+        "additionalProperties": false,
+        "properties": {
+          "eligible_gpus": {
+            "description": "官方允许的 GPU 系列，null 表示未知，空数组表示无可用系列",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "eligible_tpus": {
+            "description": "官方允许的 TPU 系列",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "google_ai_plan": {
+            "description": "独立的 Google AI 套餐标记，未确认时省略",
+            "type": "string"
+          },
+          "google_ai_source": {
+            "description": "Google AI 套餐来源，manual 或 unknown",
+            "type": "string"
+          },
+          "hardware_checked_at": {
+            "description": "上次成功读取硬件清单的时间",
+            "type": "string"
+          },
+          "hardware_fresh": {
+            "description": "本次是否有可用于派发的有效硬件信息",
+            "type": "boolean"
+          },
+          "hardware_status": {
+            "description": "最近一次硬件查询状态",
+            "type": "string"
+          },
+          "ineligible_gpus": {
+            "description": "官方明确排除的 GPU 系列",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "ineligible_tpus": {
+            "description": "官方明确排除的 TPU 系列",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "monthly_cu": {
+            "description": "符合条件的套餐每月参考额度，不计入余额",
+            "format": "int64",
+            "type": "integer"
+          },
+          "subscription_checked_at": {
+            "description": "上次成功确认 Colab 档位的时间",
+            "type": "string"
+          },
+          "subscription_status": {
+            "description": "官方订阅查询状态，查询失败不代表免费",
+            "type": "string"
+          },
+          "subscription_tier": {
+            "description": "最近一次官方确认的 Colab 档位",
+            "type": "string"
+          },
+          "suggested_plan": {
+            "description": "推测的套餐，仅供核对",
+            "type": "string"
+          },
+          "suggestion_reason": {
+            "description": "套餐推测的依据与限制",
+            "type": "string"
+          }
+        },
+        "required": [
+          "eligible_gpus",
+          "ineligible_gpus",
+          "eligible_tpus",
+          "ineligible_tpus",
+          "hardware_status",
+          "hardware_fresh",
+          "subscription_status",
+          "google_ai_source"
+        ],
+        "type": "object"
+      },
       "AccountListSummary": {
         "additionalProperties": false,
         "properties": {
@@ -257,6 +358,10 @@
             "description": "隐私脱敏邮箱",
             "type": "string"
           },
+          "entitlements": {
+            "$ref": "#/components/schemas/AccountEntitlements",
+            "description": "订阅来源和硬件申请资格，独立于余额及本地参考档位"
+          },
           "estimated_hours_by_gpu": {
             "additionalProperties": {
               "format": "double",
@@ -311,7 +416,7 @@
             "type": "string"
           },
           "tier": {
-            "description": "订阅档位（free/pro/pro_plus/enterprise）",
+            "description": "本地参考档位（free/pro/pro_plus/enterprise）",
             "type": "string"
           },
           "updated_at": {
@@ -400,6 +505,18 @@
           },
           "email": {
             "description": "新的邮箱地址",
+            "type": "string"
+          },
+          "google_ai_plan": {
+            "description": "手动标记 Google AI 套餐，auto 取消手动标记",
+            "enum": [
+              "auto",
+              "none",
+              "plus",
+              "pro",
+              "ultra_5x",
+              "ultra_20x"
+            ],
             "type": "string"
           },
           "note": {

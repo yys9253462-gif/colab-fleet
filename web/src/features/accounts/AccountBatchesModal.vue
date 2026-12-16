@@ -15,6 +15,7 @@ import { useDraftStore } from "@/shared/stores/draftStore";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatShortTime, maskAccountAlias } from "@/shared/utils/format";
 import { isAccountCooling } from "../racer/racerAccounts";
+import { gpuEligibility, preferredRaceTier } from "./gpuEligibility";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type AccountBatchesSummary = components["schemas"]["AccountBatchesSummary"];
@@ -385,7 +386,7 @@ function remainingPct(item: CUBatchOut): number {
 
 const canConsumeInRacer = computed(() => {
   const acc = props.account;
-  return Boolean(acc && acc.role !== "storage" && acc.active_gpu_count === 0 && acc.status === "active" && !isAccountCooling(acc));
+  return Boolean(acc && acc.role !== "storage" && acc.active_gpu_count === 0 && acc.status === "active" && !isAccountCooling(acc) && preferredRaceTier(acc));
 });
 
 const consumeButtonLabel = computed(() => {
@@ -394,13 +395,17 @@ const consumeButtonLabel = computed(() => {
   if (acc.active_gpu_count > 0) return "已有显卡";
   if (isAccountCooling(acc)) return "冷却中";
   if (acc.status !== "active") return "不可调度";
+  if (!preferredRaceTier(acc)) return "暂无显卡权限";
   return "去消纳";
 });
 
 function goConsumeInRacer(): void {
   if (!canConsumeInRacer.value || !props.account) return;
+  const tier = preferredRaceTier(props.account);
+  if (!tier) return;
+  const allowT4 = gpuEligibility(props.account, "T4") !== "denied";
   draftStore.setRacerDraft({
-    gpuTiers: [props.account.recommended_gpu || "L4-24GB", "T4-16GB"],
+    gpuTiers: tier !== "T4-16GB" && allowT4 ? [tier, "T4-16GB"] : [tier],
     accountIds: [props.account.id],
     sourceLabel: `优先消纳「${maskedAccountAlias.value}」90 天临期批次`
   });

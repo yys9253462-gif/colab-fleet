@@ -104,7 +104,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	vacancy := s.cliVacancyCheck(string(preMode), req, nil)
 	if vacancy != nil {
 		preCooldownSkips := 0
-		if _, _, preErr := s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), string(preMode), req.AccountIDs, req.ZeroCUT4, &preCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy); preErr != nil {
+		if _, _, preErr := s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), string(preMode), req, &preCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy); preErr != nil {
 			return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", preErr)
 		}
 		// 外部网络探测已在锁外完成；后续入锁与入事务仅凭 vacancy.verified / vacancy.failed 做零网络一致性复核。
@@ -185,7 +185,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 
 	// 先检查在途任务，再查其可能刚入池的赢家。任务结束与赢家节点入库在同一事务中提交。
 	tmpCooldownSkips := 0
-	eligible, skipped, err := s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), activeMode, req.AccountIDs, req.ZeroCUT4, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy)
+	eligible, skipped, err := s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), activeMode, req, &tmpCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy)
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
 	}
@@ -270,7 +270,7 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 			return fmt.Errorf("%w: 当前运行中的抢卡任务已达并发上限（%d 个），请等待旧任务停止并完成核对后再启动", ErrTaskConflict, maxConcurrentRacerTasks)
 		}
 		txCooldownSkips := 0
-		txEligible, txSkipped, err := s.loadEligibleAccountsWithReader(ctx, tx, activeMode, req.AccountIDs, req.ZeroCUT4, &txCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy)
+		txEligible, txSkipped, err := s.loadEligibleAccountsWithReader(ctx, tx, activeMode, req, &txCooldownSkips, func(string, string, string, string, string, int) {}, 0, vacancy)
 		if err != nil {
 			return fmt.Errorf("事务内复核候选算力账号失败: %w", err)
 		}

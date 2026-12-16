@@ -2,10 +2,12 @@
 # 在一次性容器中执行：podman run --rm -i --entrypoint sh <镜像> -s < deploy/test-container-live.sh
 set -eu
 command -v colab >/dev/null || { echo '镜像内缺少官方 Colab CLI' >&2; exit 1; }
-command -v ssh >/dev/null
+ssh -V
+[ -s /etc/ssl/certs/ca-certificates.crt ]
+[ -s /usr/share/zoneinfo/UTC ]
 python -I -c 'import keyrings.alt.file'
 colab version
-[ "$(id -u)" != 0 ]
+[ "$(id -u)" = 10001 ]
 [ -w "$COLAB_NEXUS_DATA_DIR" ]
 export COLAB_NEXUS_DATA_DIR="$(mktemp -d)"
 colab-nexus serve >/dev/null 2>&1 &

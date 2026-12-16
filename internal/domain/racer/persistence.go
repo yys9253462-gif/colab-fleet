@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -324,11 +325,11 @@ func (s *Service) persistTaskState(
 
 func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 	var (
-		t                                                  RacerTaskOut
+		t                                                 RacerTaskOut
 		accJSON, gpuJSON, regJSON, logsJSON, logsTailJSON string
-		probeConcurrency, includeDirectInt                 int
-		winAcc, winNode, winGPU, finAt                     sql.NullString
-		winVRAM                                            sql.NullFloat64
+		probeConcurrency, includeDirectInt                int
+		winAcc, winNode, winGPU, finAt                    sql.NullString
+		winVRAM                                           sql.NullFloat64
 	)
 	err := rows.Scan(
 		&t.ID, &t.Name, &t.Status, &accJSON, &gpuJSON,
@@ -399,11 +400,13 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 }
 
 type accountAvailability struct {
-	nextReady   time.Duration
-	zeroBalance int
-	cooling     int
-	occupied    []string
-	publicOnly  map[string]bool
+	permissionSkips map[string]string
+	deniedTargets   string
+	nextReady       time.Duration
+	zeroBalance     int
+	cooling         int
+	occupied        []string
+	publicOnly      map[string]bool
 }
 
 func (s *Service) loadEligibleAccounts(
@@ -415,15 +418,14 @@ func (s *Service) loadEligibleAccounts(
 	emit func(string, string, string, string, string, int),
 	attempt int,
 ) ([]candidateAccount, accountAvailability, error) {
-	return s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), mode, filterIDs, zeroCUT4, cooldownSkips, emit, attempt, nil)
+	return s.loadEligibleAccountsWithReader(ctx, s.store.Reader(), mode, StartRacerRequest{AccountIDs: filterIDs, ZeroCUT4: zeroCUT4}, cooldownSkips, emit, attempt, nil)
 }
 
 func (s *Service) loadEligibleAccountsWithReader(
 	ctx context.Context,
 	reader taskHistoryReader,
 	mode string,
-	filterIDs []string,
-	zeroCUT4 bool,
+	req StartRacerRequest,
 	cooldownSkips *int,
 	emit func(string, string, string, string, string, int),
 	attempt int,
@@ -434,7 +436,7 @@ func (s *Service) loadEligibleAccountsWithReader(
 		ctx,
 		`SELECT id, alias, tier, role, status, cu_balance, COALESCE(cooldown_until, ''), `+accounts.BalanceReportedSQL+`, `+accounts.ManagedCLIAccountSQL+`,
 		        EXISTS (SELECT 1 FROM google_account_bindings gb WHERE gb.account_id=accounts.id AND gb.mode=?),
-		        `+accounts.OccupiedGPUCountSQL+`
+		        `+accounts.OccupiedGPUCountSQL+`, colab_entitlements
 			 FROM accounts ORDER BY created_at ASC, id`, mode, mode,
 	)
 	if err != nil {
@@ -442,6 +444,7 @@ func (s *Service) loadEligibleAccountsWithReader(
 	}
 	defer rows.Close()
 
+	filterIDs, zeroCUT4 := req.AccountIDs, req.ZeroCUT4
 	filterSet := make(map[string]struct{}, len(filterIDs))
 	for _, id := range filterIDs {
 		if c := strings.TrimSpace(id); c != "" {
@@ -450,13 +453,19 @@ func (s *Service) loadEligibleAccountsWithReader(
 	}
 
 	nowISO := core.UTCNowISO()
+	now := s.nowUTC()
+	requested := req.GPUPriority
+	if mode == string(core.ModeLive) && len(requested) > 0 {
+		requested = dispatchableGPUChoices(requested)
+	}
 	eligible := make([]candidateAccount, 0)
 
 	for rows.Next() {
 		var a candidateAccount
 		var balanceReported, managedCLI, publicGrant bool
 		var occupiedGPUs int
-		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &managedCLI, &publicGrant, &occupiedGPUs); scanErr != nil {
+		var entitlements string
+		if scanErr := rows.Scan(&a.id, &a.alias, &a.tier, &a.role, &a.status, &a.cuBalance, &a.cooldownUntil, &balanceReported, &managedCLI, &publicGrant, &occupiedGPUs, &entitlements); scanErr != nil {
 			return nil, skipped, scanErr
 		}
 		if len(filterSet) > 0 {
@@ -466,6 +475,27 @@ func (s *Service) loadEligibleAccountsWithReader(
 		}
 		if publicGrant {
 			skipped.publicOnly[a.id] = true
+		}
+		// 在占用预检前过滤无权档位，避免无效的云端查询。
+		a.gpuPriority = requested
+		if mode == string(core.ModeLive) && len(requested) > 0 && a.status == "active" && a.role != "storage" {
+			a.gpuPriority = accounts.FilterAllowedGPUs(entitlements, requested, now)
+		}
+		if len(a.gpuPriority) > 0 {
+			a.accelerators = AcceleratorPriority(a.gpuPriority)
+		}
+		if !slices.Equal(a.gpuPriority, requested) {
+			if skipped.permissionSkips == nil {
+				skipped.permissionSkips = make(map[string]string)
+			}
+			dropped := slices.DeleteFunc(AcceleratorPriority(requested), func(card string) bool {
+				return slices.Contains(a.accelerators, card)
+			})
+			skipped.permissionSkips[a.id] = fmt.Sprintf("账号「%s」没有 %s 申请权限，已跳过这些档位", a.alias, strings.Join(dropped, "、"))
+			if len(a.gpuPriority) == 0 {
+				skipped.deniedTargets = strings.Join(dropped, "、")
+				continue
+			}
 		}
 		if occupiedGPUs > 0 {
 			if len(filterSet) == 0 || vacancy == nil || !managedCLI || publicGrant {

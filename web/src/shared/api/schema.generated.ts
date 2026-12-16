@@ -2376,6 +2376,41 @@ export interface components {
             /** @description 订阅档位（free/pro/pro_plus/enterprise，默认 pro） */
             tier?: string;
         };
+        AccountEntitlements: {
+            /** @description 官方允许的 GPU 系列，null 表示未知，空数组表示无可用系列 */
+            eligible_gpus: string[] | null;
+            /** @description 官方允许的 TPU 系列 */
+            eligible_tpus: string[] | null;
+            /** @description 独立的 Google AI 套餐标记，未确认时省略 */
+            google_ai_plan?: string;
+            /** @description Google AI 套餐来源，manual 或 unknown */
+            google_ai_source: string;
+            /** @description 上次成功读取硬件清单的时间 */
+            hardware_checked_at?: string;
+            /** @description 本次是否有可用于派发的有效硬件信息 */
+            hardware_fresh: boolean;
+            /** @description 最近一次硬件查询状态 */
+            hardware_status: string;
+            /** @description 官方明确排除的 GPU 系列 */
+            ineligible_gpus: string[] | null;
+            /** @description 官方明确排除的 TPU 系列 */
+            ineligible_tpus: string[] | null;
+            /**
+             * Format: int64
+             * @description 符合条件的套餐每月参考额度，不计入余额
+             */
+            monthly_cu?: number;
+            /** @description 上次成功确认 Colab 档位的时间 */
+            subscription_checked_at?: string;
+            /** @description 官方订阅查询状态，查询失败不代表免费 */
+            subscription_status: string;
+            /** @description 最近一次官方确认的 Colab 档位 */
+            subscription_tier?: string;
+            /** @description 推测的套餐，仅供核对 */
+            suggested_plan?: string;
+            /** @description 套餐推测的依据与限制 */
+            suggestion_reason?: string;
+        };
         AccountListSummary: {
             /**
              * Format: int64
@@ -2460,6 +2495,8 @@ export interface components {
             email: string;
             /** @description 隐私脱敏邮箱 */
             email_masked: string;
+            /** @description 订阅来源和硬件申请资格，独立于余额及本地参考档位 */
+            entitlements?: components["schemas"]["AccountEntitlements"];
             /** @description 按当前余额估算的各档显卡连续运行时长（小时） */
             estimated_hours_by_gpu: {
                 [key: string]: number;
@@ -2489,7 +2526,7 @@ export interface components {
             status: string;
             /** @description 存算分离绑定的独立存储账号标识 */
             storage_account_id?: string;
-            /** @description 订阅档位（free/pro/pro_plus/enterprise） */
+            /** @description 本地参考档位（free/pro/pro_plus/enterprise） */
             tier: string;
             /** @description 最近更新时间 */
             updated_at: string;
@@ -2525,6 +2562,11 @@ export interface components {
             };
             /** @description 新的邮箱地址 */
             email?: string;
+            /**
+             * @description 手动标记 Google AI 套餐，auto 取消手动标记
+             * @enum {string}
+             */
+            google_ai_plan?: "auto" | "none" | "plus" | "pro" | "ultra_5x" | "ultra_20x";
             /** @description 新的备注说明 */
             note?: string;
             /** @description 新的独立代理地址（空串表示清空） */

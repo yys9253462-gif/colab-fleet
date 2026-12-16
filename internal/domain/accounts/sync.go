@@ -190,9 +190,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 
 	// 短写操作预订请求顺序，跨进程也有序；访问上游时不占用数据库写连接。
 	var revision int64
+	var previousRights string
 	err = db.RunWithRetry(ctx, 5, func() error {
 		return s.store.SQL.QueryRowContext(ctx, `UPDATE accounts SET sync_revision=sync_revision+1
-			WHERE id=? AND status='active' RETURNING sync_revision`, accountID).Scan(&revision)
+			WHERE id=? AND status='active' RETURNING sync_revision,colab_entitlements`, accountID).Scan(&revision, &previousRights)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		var curStatus string
@@ -206,6 +207,8 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	if err != nil {
 		return nil, err
 	}
+	prior := decodeEntitlements(previousRights)
+	probe := prior.subscriptionDue(s.now())
 	defer func() {
 		if resultErr == nil || errors.Is(ctx.Err(), context.Canceled) {
 			return
@@ -217,35 +220,14 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 		}
-		s.recordAccountLastError(writeCtx, accountID, revision, resultErr)
+		s.recordAccountLastError(writeCtx, accountID, revision, resultErr, previousRights, prior.observe(nil, s.now(), probe))
 	}()
-	profileDir, err := s.NativeCLIProfile(ctx, accountID)
+	source, err := s.accountSource(ctx, accountID, email, prior.VerifyOwner)
 	if err != nil {
 		return nil, err
 	}
-	var colabClient ColabAPI
-	var accessToken, proxyPlain string
-	var publicV1Beta bool
-	if profileDir != "" {
-		// CLI 账号的身份核验、用量与会话同步与运行期调用保持同一出口，避免同一谷歌账号在服务器真实 IP 与代理 IP 间来回切换。
-		var egress string
-		if egress, err = s.accountEgressProxy(ctx, accountID); err == nil {
-			colabClient, err = s.cliSyncProvider(ctx, profileDir, email, egress)
-		}
-	} else {
-		accessToken, proxyPlain, publicV1Beta, err = s.EnsureAccountAccess(ctx, accountID)
-		if err == nil {
-			if strings.TrimSpace(proxyPlain) == "" {
-				proxyPlain, err = s.resolveSystemDefaultProxy(ctx)
-			}
-			if err == nil {
-				colabClient, err = s.colabFactory(proxyPlain, publicV1Beta)
-			}
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
+	profileDir, publicV1Beta := source.profileDir, source.publicV1Beta
+	colabClient, accessToken := source.client, source.access
 
 	snapshotAt := s.now()
 	snapshotStarted := formatISOUTC(snapshotAt)
@@ -272,7 +254,12 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	if err != nil {
 		return nil, err
 	}
-	ccuInfo, err := colabClient.GetCCUInfo(ctx, accessToken)
+	usageCtx := ctx
+	if probe {
+		usageCtx = colab.WithSubscriptionProbe(ctx)
+	}
+	usageCtx = colab.WithSyncInventory(usageCtx)
+	ccuInfo, err := colabClient.GetCCUInfo(usageCtx, accessToken)
 	if err != nil {
 		return nil, err
 	}
@@ -329,9 +316,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		// 在触碰节点、余额、批次或账本前确认账号仍处于活跃态、登记邮箱未变更且这是最新的成功快照。
 		// 更新的请求若只取得失败回执，仍可接纳这里的成功数据，但保留它的诊断。
 		claim, err := tx.ExecContext(ctx, `UPDATE accounts SET sync_applied_revision=?, sync_balance_unavailable=?,
+			colab_entitlements=CASE WHEN sync_revision=? AND colab_entitlements=? THEN ? ELSE colab_entitlements END,
 			inventory_observation=CASE WHEN sync_revision=? THEN ? ELSE inventory_observation END,
 			last_error=CASE WHEN sync_revision=? THEN NULL ELSE last_error END, updated_at=?
-			WHERE id=? AND status='active' AND sync_applied_revision<? AND LOWER(TRIM(email))=LOWER(TRIM(?))`, revision, unavailable, revision, observation.JSON(), revision, nowISO, accountID, revision, email)
+			WHERE id=? AND status='active' AND sync_applied_revision<? AND LOWER(TRIM(email))=LOWER(TRIM(?))`, revision, unavailable, revision, previousRights, prior.observe(ccuInfo, now, probe), revision, observation.JSON(), revision, nowISO, accountID, revision, email)
 		if err != nil {
 			return err
 		}
@@ -810,15 +798,15 @@ func (s *Service) listAccountColabNodes(ctx context.Context, accountID, mode str
 	return out, rows.Err()
 }
 
-func (s *Service) recordAccountLastError(ctx context.Context, accountID string, revision int64, syncErr error) {
+func (s *Service) recordAccountLastError(ctx context.Context, accountID string, revision int64, syncErr error, previousRights, rights string) {
 	if syncErr == nil {
 		return
 	}
 	msg := colab.RedactSecrets(syncErr.Error())
 	msg = truncateRunes(msg, 280)
 	_ = db.RunWithRetry(ctx, 3, func() error {
-		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET last_error=?, updated_at=?
-			WHERE id=? AND sync_revision=? AND sync_applied_revision<?`, msg, formatISOUTC(s.now()), accountID, revision, revision)
+		_, err := s.store.SQL.ExecContext(ctx, `UPDATE accounts SET last_error=?, updated_at=?,colab_entitlements=CASE WHEN colab_entitlements=? THEN ? ELSE colab_entitlements END
+			WHERE id=? AND sync_revision=? AND sync_applied_revision<?`, msg, formatISOUTC(s.now()), previousRights, rights, accountID, revision, revision)
 		return err
 	})
 }

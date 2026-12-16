@@ -71,6 +71,24 @@ func runProfileCLIFixture(args []string) int {
 		return 2
 	}
 	sessions := strings.TrimSpace(string(body))
+	if email, err := os.ReadFile(filepath.Join(dir, "fixture-sync-email")); err == nil {
+		if lease, ok, err := TryCLIEnvironmentLease(filepath.Join(dir, ".nexus-operation.lock")); err != nil || ok {
+			if lease != nil {
+				lease.Close()
+			}
+			return 2
+		}
+		f, err := os.OpenFile(filepath.Join(dir, "fixture-sync-commands"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return 2
+		}
+		fmt.Fprintln(f, args[2])
+		f.Close()
+		if args[2] == "whoami" {
+			fmt.Printf("Email: %s\nScopes: openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/colaboratory\n", email)
+			return 0
+		}
+	}
 	if mode, err := os.ReadFile(filepath.Join(dir, "fixture-a45")); err == nil {
 		if rc, handled := runA45CLIFixture(dir, path, strings.TrimSpace(string(mode)), args); handled {
 			return rc
