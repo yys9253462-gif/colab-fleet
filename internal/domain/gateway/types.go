@@ -40,7 +40,7 @@ var validKeyScopes = map[string]bool{
 // 网关标准领域错误集合。
 var (
 	ErrKeyNotFound             = errors.New("网关密钥不存在")
-	ErrKeyBindingChanged       = errors.New("密钥或固定状态已变化，请刷新列表后重新确认操作")
+	ErrKeyBindingChanged       = errors.New("密钥、固定状态或活跃部署已变化，请刷新列表后重新确认操作")
 	ErrKeyUnauthorized         = errors.New("网关接口密钥无效或已禁用")
 	ErrKeyVerifyUnavailable    = errors.New("网关鉴权存储暂不可用，请稍后重试")
 	ErrKeyExpired              = errors.New("当前网关接口密钥已过期，请续期或轮换密钥")
@@ -148,21 +148,22 @@ type DeploymentEndpointResolver func(ctx context.Context, deploymentID, nodeID, 
 
 // GatewayKey 表示管理员视角下的网关密钥信息（静态加密落盘，管理员接口按需解密回显明文；历史未加密存量密钥留空回退前缀）。
 type GatewayKey struct {
-	ID            string   `json:"id" doc:"密钥唯一编号"`
-	Name          string   `json:"name" doc:"密钥备注名称"`
-	KeyPrefix     string   `json:"key_prefix" doc:"密钥展示前缀"`
-	KeyVersion    string   `json:"key_version,omitempty" doc:"当前凭据的版本标识，轮换、编辑和删除前用于核对"`
-	RawKey        string   `json:"raw_key,omitempty" doc:"管理员视角解密回显的完整接口密钥（历史未加密存量密钥留空回退前缀）"`
-	Scopes        []string `json:"scopes" doc:"授权作用域列表"`
-	AllowedModels []string `json:"allowed_models" doc:"授权模型白名单（空数组表示不限模型）"`
-	FixedModel    string   `json:"fixed_model,omitempty" doc:"固定密钥绑定的完整模型标识"`
-	FixedMode     string   `json:"fixed_mode,omitempty" doc:"固定密钥或解除固定后保留的原密钥所限定的运行模式（live 或 simulation）"`
-	ExpiresAt     string   `json:"expires_at" doc:"过期时间（RFC3339 UTC；空字符串表示永不过期）"`
-	IsExpired     bool     `json:"is_expired" doc:"当前是否已过期"`
-	RateLimitRPM  int      `json:"rate_limit_rpm" doc:"每分钟请求限流上限"`
-	Enabled       bool     `json:"enabled" doc:"是否处于启用状态"`
-	LastUsedAt    string   `json:"last_used_at,omitempty" doc:"最近一次调用时间"`
-	CreatedAt     string   `json:"created_at" doc:"创建时间"`
+	ID                   string   `json:"id" doc:"密钥唯一编号"`
+	Name                 string   `json:"name" doc:"密钥备注名称"`
+	KeyPrefix            string   `json:"key_prefix" doc:"密钥展示前缀"`
+	KeyVersion           string   `json:"key_version,omitempty" doc:"当前凭据的版本标识，轮换、编辑和删除前用于核对"`
+	RawKey               string   `json:"raw_key,omitempty" doc:"管理员可查看已启用且可解密的完整密钥，已过期密钥仍不可用于鉴权"`
+	Scopes               []string `json:"scopes" doc:"授权作用域列表"`
+	AllowedModels        []string `json:"allowed_models" doc:"授权模型白名单（空数组表示不限模型）"`
+	FixedModel           string   `json:"fixed_model,omitempty" doc:"固定密钥绑定的完整模型标识"`
+	FixedMode            string   `json:"fixed_mode,omitempty" doc:"固定密钥或解除固定后保留的原密钥所限定的运行模式（live 或 simulation）"`
+	HasActiveDeployments *bool    `json:"has_active_deployments,omitempty" doc:"仅固定密钥返回，表示同模式同模型或直接引用此密钥的活跃部署是否存在"`
+	ExpiresAt            string   `json:"expires_at" doc:"过期时间（RFC3339 UTC；空字符串表示永不过期）"`
+	IsExpired            bool     `json:"is_expired" doc:"当前是否已过期"`
+	RateLimitRPM         int      `json:"rate_limit_rpm" doc:"每分钟请求限流上限"`
+	Enabled              bool     `json:"enabled" doc:"是否处于启用状态"`
+	LastUsedAt           string   `json:"last_used_at,omitempty" doc:"最近一次调用时间"`
+	CreatedAt            string   `json:"created_at" doc:"创建时间"`
 }
 
 // GatewayKeyCreateInput 创建网关密钥的入参。
@@ -188,6 +189,7 @@ type GatewayKeyPatchInput struct {
 	ExpiresAt     *string   `json:"expires_at,omitempty" doc:"可选过期时间（不传保持原值、传空串清空永不过期、非空需为 RFC3339）"`
 	RateLimitRPM  *int      `json:"rate_limit_rpm,omitempty" doc:"新每分钟限流上限"`
 	Enabled       *bool     `json:"enabled,omitempty" doc:"启停开关"`
+	Unpin         bool      `json:"unpin,omitempty" doc:"无活跃部署时解除固定并保留记录，需同时传 enabled=false、expected_binding=fixed 及 expected_key_version，不能混合其他修改"`
 }
 
 // GatewayConfig 描述网关全局路由与熔断器配置。

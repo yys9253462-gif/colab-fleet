@@ -196,7 +196,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		OperationID: "patch-gateway-key",
 		Method:      http.MethodPatch,
 		Path:        "/api/gateway/keys/{id}",
-		Summary:     "更新网关密钥备注、作用域、限速或启停状态",
+		Summary:     "更新网关密钥，或解除无活跃部署的固定密钥并停用",
 		Tags:        []string{"统一多协议网关"},
 	}, func(ctx context.Context, input *keyPatchReq) (*struct{ Body GatewayKey }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {

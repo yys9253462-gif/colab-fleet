@@ -159,6 +159,9 @@ func TestFixedKeyRotate(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"fixed_model":"org/demo"`) {
 		t.Error("轮换响应丢失固定标识")
 	}
+	if !strings.Contains(rec.Body.String(), `"has_active_deployments":true`) {
+		t.Error("轮换响应丢失活跃部署标识")
+	}
 	if _, err := h.gwSvc.VerifyGatewayKey(t.Context(), k.RawKey, "chat"); !errors.Is(err, gateway.ErrKeyUnauthorized) {
 		t.Error("旧密钥应立即失效")
 	}
@@ -257,8 +260,23 @@ func TestFixedKeyRotateExpectedBinding(t *testing.T) {
 	unpinGatewayKeyForTest(t, h, k.Key.ID)
 	check("fixed", 409)
 	check("independent", 200)
-	if k.Key.FixedMode != "" || k.Key.FixedModel != "" {
-		t.Error("主动轮换后的独立密钥不再继承固定限制")
+	if k.Key.FixedMode != "simulation" || k.Key.FixedModel != "" {
+		t.Error("解绑后原地轮换必须保留独立状态和模式限制")
+	}
+	live := gateway.NewService(h.store, gateway.WithDefaultMode(core.ModeLive))
+	if _, err := live.VerifyGatewayKey(t.Context(), k.RawKey, "chat"); !errors.Is(err, gateway.ErrKeyUnauthorized) {
+		t.Error("解绑后原地轮换不能放开跨模式访问")
+	}
+	seedSimNodeAndDep(t, h.store, "ours", "org/demo", "openai-chat")
+	seedSimNodeAndDep(t, h.store, "other", "org/DEMO", "openai-chat")
+	for _, tc := range []struct {
+		model string
+		want  int
+	}{{"org/demo", 200}, {"org/DEMO", 403}, {"other/demo", 403}} {
+		req := `{"model":"` + tc.model + `","messages":[{"role":"user","content":"hi"}]}`
+		if got := fixedKeyHTTP(h, k.RawKey, "POST", "/v1/chat/completions", req).Code; got != tc.want {
+			t.Errorf("解绑后轮换的新密钥访问 %s，HTTP %d，预期 %d", tc.model, got, tc.want)
+		}
 	}
 }
 

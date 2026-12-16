@@ -15,9 +15,17 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
+// 同模式、同模型的独立回退卡也算活跃部署。另按密钥编号检查，保护历史数据中的其他引用。
+const activeFixedDeploymentSQL = `(EXISTS (
+	SELECT 1 FROM recipe_deployments d WHERE d.mode=gateway_keys.fixed_mode AND d.model_name=gateway_keys.fixed_model
+	AND d.status IN (` + core.ActiveDeploymentStatusSQLIn + `)) OR EXISTS (
+	SELECT 1 FROM recipe_deployments d WHERE d.api_key_id=gateway_keys.id
+	AND d.status IN (` + core.ActiveDeploymentStatusSQLIn + `)))`
+
 const gatewayKeyColumns = `id, name, key_prefix, key_hash, COALESCE(key_encrypted, ''), scopes_json,
 	COALESCE(allowed_models_json, '[]'), COALESCE(expires_at, ''), rate_limit_rpm, enabled,
-	COALESCE(last_used_at, ''), created_at, fixed_model, fixed_mode`
+	COALESCE(last_used_at, ''), created_at, fixed_model, fixed_mode,
+	CASE WHEN fixed_model<>'' THEN ` + activeFixedDeploymentSQL + ` END`
 
 // 管理员读取与更新返回同一套字段，确保所有入口保留固定标识。
 func (s *Service) scanAdminKey(row interface{ Scan(...any) error }, now time.Time) (GatewayKey, error) {
@@ -27,7 +35,7 @@ func (s *Service) scanAdminKey(row interface{ Scan(...any) error }, now time.Tim
 	err := row.Scan(
 		&item.ID, &item.Name, &item.KeyPrefix, &keyHash, &keyEnc, &scopesJSON,
 		&allowedJSON, &item.ExpiresAt, &item.RateLimitRPM, &enabled,
-		&item.LastUsedAt, &item.CreatedAt, &item.FixedModel, &item.FixedMode,
+		&item.LastUsedAt, &item.CreatedAt, &item.FixedModel, &item.FixedMode, &item.HasActiveDeployments,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return GatewayKey{}, ErrKeyNotFound
@@ -38,7 +46,7 @@ func (s *Service) scanAdminKey(row interface{ Scan(...any) error }, now time.Tim
 	item.Enabled = enabled != 0
 	item.IsExpired = isKeyExpiredAt(item.ExpiresAt, now)
 	item.KeyVersion = core.GatewayKeyVersion(item.ID, keyHash)
-	if item.Enabled && !(item.IsExpired && (item.FixedModel != "" || item.FixedMode != "")) {
+	if item.Enabled {
 		item.RawKey = s.decryptKeyCiphertext(keyEnc, keyHash)
 	}
 	_ = json.Unmarshal([]byte(scopesJSON), &item.Scopes)
@@ -85,7 +93,7 @@ func (expected keyConfirmation) check(fixedModel, version string) error {
 	return nil
 }
 
-type keyBeforeEdit struct{ fixedMode, allowedJSON string }
+type keyBeforeEdit struct{ allowedJSON string }
 
 // 在锁内核对修改前的绑定和凭据，不解密旧密钥。旧客户端不传确认参数时保持兼容。
 func (s *Service) withKeyTransaction(ctx context.Context, id string, expected keyConfirmation, fn func(*sql.Tx, keyBeforeEdit) error) error {
@@ -100,11 +108,11 @@ func (s *Service) withKeyTransaction(ctx context.Context, id string, expected ke
 		}
 		var before keyBeforeEdit
 		var fixedModel, hash string
-		query := `SELECT fixed_model, fixed_mode, key_hash, COALESCE(allowed_models_json,'[]') FROM gateway_keys WHERE id=?`
+		query := `SELECT fixed_model, key_hash, COALESCE(allowed_models_json,'[]') FROM gateway_keys WHERE id=?`
 		if s.store.Dialect == db.DialectPostgres {
 			query += " FOR UPDATE"
 		}
-		err = tx.QueryRowContext(ctx, query, id).Scan(&fixedModel, &before.fixedMode, &hash, &before.allowedJSON)
+		err = tx.QueryRowContext(ctx, query, id).Scan(&fixedModel, &hash, &before.allowedJSON)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrKeyNotFound
 		}
@@ -247,6 +255,15 @@ func (s *Service) updateKey(ctx context.Context, id string, patch GatewayKeyPatc
 		set("enabled", enabled)
 	}
 
+	where := " WHERE id=?"
+	if patch.Unpin {
+		if patch.Enabled == nil || *patch.Enabled || len(columns) != 1 || expected.binding != "fixed" || expected.version == "" {
+			return GatewayKey{}, fmt.Errorf("%w: 解除固定需确认绑定和密钥版本，同时停用且不能混合其他修改", ErrInvalidRequest)
+		}
+		// 在修改时复核活跃部署，避免确认后新登记的卡被误停。保留模式限制以免重新启用时扩大授权。
+		where += " AND fixed_model<>'' AND NOT " + activeFixedDeploymentSQL
+		set("fixed_model", "")
+	}
 	if len(columns) == 0 {
 		item, err := s.GetKey(ctx, cleanID)
 		if err != nil {
@@ -260,8 +277,11 @@ func (s *Service) updateKey(ctx context.Context, id string, patch GatewayKeyPatc
 	args = append(args, cleanID)
 	var item GatewayKey
 	err := s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, before keyBeforeEdit) error {
-		row := tx.QueryRowContext(ctx, "UPDATE gateway_keys SET "+strings.Join(columns, ",")+" WHERE id=? RETURNING "+gatewayKeyColumns, args...)
+		row := tx.QueryRowContext(ctx, "UPDATE gateway_keys SET "+strings.Join(columns, ",")+where+" RETURNING "+gatewayKeyColumns, args...)
 		updated, err := s.scanAdminKey(row, time.Now().UTC())
+		if patch.Unpin && errors.Is(err, ErrKeyNotFound) {
+			return ErrKeyBindingChanged
+		}
 		if err != nil {
 			return err
 		}
@@ -298,9 +318,7 @@ func (s *Service) deleteKey(ctx context.Context, id string, expected keyConfirma
 	cleanID := strings.TrimSpace(id)
 	err := s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, _ keyBeforeEdit) error {
 		res, err := tx.ExecContext(ctx, `DELETE FROM gateway_keys WHERE id = ? AND (
-			fixed_model = '' OR (enabled = 0 AND NOT EXISTS (
-				SELECT 1 FROM recipe_deployments d WHERE d.api_key_id = gateway_keys.id
-				AND d.status IN (`+core.ActiveDeploymentStatusSQLIn+`))))`, cleanID)
+			fixed_model = '' OR (enabled = 0 AND NOT `+activeFixedDeploymentSQL+`))`, cleanID)
 		if err != nil {
 			return err
 		}
@@ -338,9 +356,8 @@ func (s *Service) rotateKey(ctx context.Context, id string, expected keyConfirma
 	}
 
 	var cur GatewayKey
-	err = s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, before keyBeforeEdit) error {
-		row := tx.QueryRowContext(ctx, `UPDATE gateway_keys SET key_hash = ?, key_prefix = ?, key_encrypted = ?,
-			fixed_mode = CASE WHEN fixed_model='' THEN '' ELSE fixed_mode END
+	err = s.withKeyTransaction(ctx, cleanID, expected, func(tx *sql.Tx, _ keyBeforeEdit) error {
+		row := tx.QueryRowContext(ctx, `UPDATE gateway_keys SET key_hash = ?, key_prefix = ?, key_encrypted = ?
 			WHERE id = ? RETURNING `+gatewayKeyColumns, keyHash, keyPrefix, keyEnc, cleanID)
 		updated, err := s.scanAdminKey(row, time.Now().UTC())
 		if err != nil {
@@ -349,7 +366,7 @@ func (s *Service) rotateKey(ctx context.Context, id string, expected keyConfirma
 		if !updated.Enabled {
 			return fmt.Errorf("%w: 已停用的网关密钥不允许轮换，请先启用后再操作", ErrInvalidRequest)
 		}
-		if updated.IsExpired && (updated.FixedModel != "" || before.fixedMode != "") {
+		if updated.IsExpired && (updated.FixedModel != "" || updated.FixedMode != "") {
 			return fmt.Errorf("%w: 密钥已过期，请先续期再轮换", ErrInvalidRequest)
 		}
 		query := "UPDATE recipe_deployments SET api_key_prefix = ? WHERE api_key_id = ?"

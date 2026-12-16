@@ -661,7 +661,7 @@ export interface paths {
         delete: operations["delete-gateway-key"];
         options?: never;
         head?: never;
-        /** 更新网关密钥备注、作用域、限速或启停状态 */
+        /** 更新网关密钥，或解除无活跃部署的固定密钥并停用 */
         patch: operations["patch-gateway-key"];
         trace?: never;
     };
@@ -3675,6 +3675,8 @@ export interface components {
             fixed_mode?: string;
             /** @description 固定密钥绑定的完整模型标识 */
             fixed_model?: string;
+            /** @description 仅固定密钥返回，表示同模式同模型或直接引用此密钥的活跃部署是否存在 */
+            has_active_deployments?: boolean;
             /** @description 密钥唯一编号 */
             id: string;
             /** @description 当前是否已过期 */
@@ -3692,7 +3694,7 @@ export interface components {
              * @description 每分钟请求限流上限
              */
             rate_limit_rpm: number;
-            /** @description 管理员视角解密回显的完整接口密钥（历史未加密存量密钥留空回退前缀） */
+            /** @description 管理员可查看已启用且可解密的完整密钥，已过期密钥仍不可用于鉴权 */
             raw_key?: string;
             /** @description 授权作用域列表 */
             scopes: string[] | null;
@@ -3734,6 +3736,8 @@ export interface components {
             rate_limit_rpm?: number;
             /** @description 新授权作用域列表 */
             scopes?: string[] | null;
+            /** @description 无活跃部署时解除固定并保留记录，需同时传 enabled=false、expected_binding=fixed 及 expected_key_version，不能混合其他修改 */
+            unpin?: boolean;
         };
         GatewayModelMetric: {
             /**

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/deployments"
@@ -13,6 +14,8 @@ import (
 
 type reloadKeyPlan struct {
 	key              modelCredential
+	fixed            bool
+	fallbackReason   string
 	issueIndependent bool
 	updateAllowed    bool
 }
@@ -30,8 +33,26 @@ func sameDeploymentKey(before, after RecipeDeploymentOut) bool {
 	return derefString(a.APIKeyID) == derefString(b.APIKeyID) && a.APIKeyPrefix == b.APIKeyPrefix
 }
 
+// 仅当预检通过的固定密钥在远端重载期间失效，才为这张卡签独立密钥。
+// 修改的是新密钥的策略副本，原记录及其他卡保持不变。权限、密文和有效期格式仍须验证。
+func (s *Service) planFixedReloadKey(k modelCredential, model, protocol, fallbackID string) (reloadKeyPlan, error) {
+	plan := reloadKeyPlan{key: k, fixed: true}
+	if k.id == fallbackID {
+		if k.enabled == 0 {
+			plan.key.enabled = 1
+			plan.fallbackReason = "停用"
+		}
+		if at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(k.expires)); err == nil && !at.After(s.nowUTC()) {
+			plan.key.expires = ""
+			plan.fallbackReason = "过期"
+		}
+		plan.issueIndependent = plan.fallbackReason != ""
+	}
+	return plan, s.validateModelKey(plan.key, model, protocol)
+}
+
 // 远端操作前预检，写库时按最新引用重算。不能用旧页面的固定状态判断原密钥能否迁移。
-func (s *Service) planReloadKey(ctx context.Context, q keyReader, dep RecipeDeploymentOut, oldID, model string) (reloadKeyPlan, error) {
+func (s *Service) planReloadKey(ctx context.Context, q keyReader, dep RecipeDeploymentOut, oldID, model, fallbackID string) (reloadKeyPlan, error) {
 	var plan reloadKeyPlan
 	if model != dep.ModelName {
 		if err := validateFixedModelName(model); err != nil {
@@ -42,15 +63,20 @@ func (s *Service) planReloadKey(ctx context.Context, q keyReader, dep RecipeDepl
 			return plan, err
 		}
 		if target.id != "" {
-			plan.key = target
-			return plan, s.validateModelKey(target, model, dep.TuningProtocol)
+			return s.planFixedReloadKey(target, model, dep.TuningProtocol, fallbackID)
 		}
 	}
 	previous, err := s.readModelKey(ctx, q, dep.Mode, dep.ModelName, "")
 	if err != nil {
 		return plan, err
 	}
-	if previous.id == "" && oldID != "" {
+	if previous.id != "" && previous.id == oldID {
+		plan, err = s.planFixedReloadKey(previous, dep.ModelName, dep.TuningProtocol, fallbackID)
+		plan.issueIndependent = plan.issueIndependent || model != dep.ModelName
+		return plan, err
+	}
+	// 其他卡仍可能使用旧固定密钥，本卡回退后再次重载要沿用它自己的独立密钥。
+	if oldID != "" {
 		previous, err = s.readModelKey(ctx, q, dep.Mode, dep.ModelName, oldID)
 		if err != nil {
 			return plan, err
@@ -94,8 +120,8 @@ func (plan reloadKeyPlan) apply(ctx context.Context, tx *sql.Tx, oldDepID, newDe
 				return modelCredential{}, fmt.Errorf("%w: 无法加密保存新模型密钥", ErrConflict)
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO gateway_keys(id,name,key_hash,key_prefix,key_encrypted,scopes_json,allowed_models_json,expires_at,rate_limit_rpm,enabled,created_at,fixed_mode)
-                SELECT ?,?,?,?,?,scopes_json,?,expires_at,rate_limit_rpm,enabled,?,fixed_mode FROM gateway_keys WHERE id=?`,
-				candidate.id, "模型专属 · "+newDepID, candidate.hash, candidate.prefix, candidate.encrypted, string(models), now, k.id); err != nil {
+                SELECT ?,?,?,?,?,scopes_json,?,NULLIF(?,''),rate_limit_rpm,?,?,fixed_mode FROM gateway_keys WHERE id=?`,
+				candidate.id, "模型专属 · "+newDepID, candidate.hash, candidate.prefix, candidate.encrypted, string(models), k.expires, k.enabled, now, k.id); err != nil {
 				return modelCredential{}, err
 			}
 			k = candidate

@@ -67,6 +67,7 @@ const queryClient = useQueryClient();
 
 const drawerTab = ref<"keys" | "requests">("keys");
 const deleteTarget = ref<PolicyGatewayKey | null>(null);
+const unpinTarget = ref<PolicyGatewayKey | null>(null);
 const rotateTarget = ref<PolicyGatewayKey | null>(null);
 const cleanDisabledOpen = ref(false);
 const renewingKeyIds = ref<Set<string>>(new Set());
@@ -309,8 +310,29 @@ function requestDelete(k: PolicyGatewayKey) {
 
 function fixedKeyLabel(k: PolicyGatewayKey) {
   const mode = k.fixed_mode === "simulation" ? "演练" : "真实";
+  if (k.fixed_model && k.has_active_deployments === false) {
+    return `固定于 ${k.fixed_model}，当前无部署（${mode}）`;
+  }
   return k.fixed_model ? `固定密钥 · ${mode} · ${k.fixed_model}` : `独立密钥 · 仅限${mode} · ${k.allowed_models?.[0] || ""}`;
 }
+
+const unpinMutation = useMutation({
+  mutationFn: (key: PolicyGatewayKey) =>
+    apiFetch<PolicyGatewayKey>(gatewayKeyPath(key), {
+      method: "PATCH",
+      body: { unpin: true, enabled: false }
+    }),
+  onSuccess: (updated, previous) => {
+    retireKey(previous);
+    unpinTarget.value = null;
+    refreshKeys(true, updated);
+    ui.notify("success", "已解除固定并停用密钥", "下次部署该模型时将使用独立密钥。");
+  },
+  onError: (err) => {
+    unpinTarget.value = null;
+    handleKeyError(err, "解除固定失败");
+  }
+});
 
 const deleteMutation = useMutation({
   mutationFn: (key: PolicyGatewayKey) =>
@@ -582,6 +604,16 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
             <p v-if="k.fixed_mode" class="break-all text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
               {{ fixedKeyLabel(k) }}
             </p>
+            <button
+              v-if="k.fixed_model && k.has_active_deployments === false"
+              type="button"
+              :disabled="unpinMutation.isPending.value || !k.key_version"
+              class="mt-1 inline-flex min-h-8 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 text-xs font-medium text-amber-800 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+              @click="unpinTarget = k"
+            >
+              <Power class="h-3 w-3" aria-hidden="true" />
+              解除固定并停用
+            </button>
             <!-- 移动端密钥明文/前缀直显与一键复制/填入试验场 -->
             <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-nexus-border/80 bg-nexus-elevated/60 px-2.5 py-1.5">
               <span
@@ -700,6 +732,16 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
                   <div v-if="k.fixed_mode" class="mt-1 max-w-[260px] break-all text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
                     {{ fixedKeyLabel(k) }}
                   </div>
+                  <button
+                    v-if="k.fixed_model && k.has_active_deployments === false"
+                    type="button"
+                    :disabled="unpinMutation.isPending.value || !k.key_version"
+                    class="mt-1 inline-flex min-h-8 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 text-xs font-medium text-amber-800 transition hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-300"
+                    @click="unpinTarget = k"
+                  >
+                    <Power class="h-3 w-3" aria-hidden="true" />
+                    解除固定并停用
+                  </button>
                   <div class="mt-1 flex flex-wrap items-center gap-1">
                     <template v-if="k.scopes && k.scopes.length > 0">
                       <span
@@ -843,12 +885,22 @@ function keyLifecycle(k: PolicyGatewayKeyLike) {
     </div>
 
     <ConfirmActionModal
+      :open="Boolean(unpinTarget)"
+      title="确认解除固定并停用"
+      :description="`将解除「${unpinTarget?.fixed_model || ''}」的固定密钥，并立即停用这把密钥。保留密钥记录，下次部署不再复用。`"
+      tone="danger"
+      confirm-label="确认解除并停用"
+      :loading="unpinMutation.isPending.value"
+      @update:open="(v) => { if (!v) unpinTarget = null; }"
+      @confirm="() => { if (unpinTarget) unpinMutation.mutate(unpinTarget); }"
+    />
+    <ConfirmActionModal
       :open="Boolean(rotateTarget)"
       title="确认原地轮换网关密钥"
       :description="rotateTarget?.fixed_model
         ? `「${rotateTarget.fixed_model}」的所有关联显卡将同步换用新密钥，此后部署也会复用。旧密钥立即失效，请同步更新外部客户端。`
         : rotateTarget?.fixed_mode
-        ? '本次仅轮换当前独立密钥。旧密钥立即失效，新密钥不再限定运行模式，模型白名单恢复普通匹配规则。'
+        ? '本次仅轮换当前独立密钥。旧密钥立即失效，新密钥保留原运行模式和模型限制。'
         : `即将为「${rotateTarget?.name || ''}」生成新明文密钥并保留原有作用域、白名单、有效期与限速配置，旧密钥将立即失效。`"
       tone="warning"
       confirm-label="确认轮换"

@@ -49,6 +49,75 @@ def copy_key(card):
 
 
 class DeploymentFixedKeyTest(unittest.TestCase):
+    def test_rotation_notice_retains_mode(self):
+        with session(1440) as (page, origin, api, headers):
+            dep = api.post("/api/recipes/deploy", headers=headers,
+                           data={"node_id": ALPHA, "recipe_id": RECIPE, "fixed_model_key": True}).json()
+            self.assertTrue(api.put("/api/recipes/deployments/" + dep["id"] + "/fixed-key",
+                                    headers=headers, data={"enabled": False}).ok)
+            page.goto(origin + "/#/playground")
+            page.get_by_title("打开网关密钥管理、状态码分布与调用流水抽屉").click()
+            page.get_by_title("原地轮换新密钥（旧密钥立即失效）").click()
+            dialog = page.get_by_role("dialog", name="确认原地轮换网关密钥")
+            expect(dialog).to_contain_text("保留原运行模式", timeout=2000)
+            with page.expect_response(lambda r: "/rotate?" in r.url) as rotated:
+                dialog.get_by_role("button", name="确认轮换", exact=True).click()
+            self.assertTrue(rotated.value.ok)
+            self.assertEqual(rotated.value.json()["key"]["fixed_mode"], dep["mode"])
+
+    def test_offline_fixed_key_can_be_unpinned_from_gateway(self):
+        for width in (1440, 390):
+            with self.subTest(width=width), session(width) as (page, origin, api, headers):
+                dep = api.post("/api/recipes/deploy", headers=headers,
+                               data={"node_id": ALPHA, "recipe_id": RECIPE, "fixed_model_key": True}).json()
+                access = dep["gateway_access"]
+                url = "/api/gateway/keys/" + access["api_key_id"]
+                self.assertTrue(api.post("/api/recipes/deployments/" + dep["id"] + "/stop", headers=headers, data={}).ok)
+                page.goto(origin + "/#/playground")
+                page.get_by_title("打开网关密钥管理、状态码分布与调用流水抽屉").click()
+                drawer = page.locator(".gateway-access")
+                action = drawer.get_by_role("button", name="解除固定并停用", exact=True)
+                expect(action).to_be_visible(timeout=3000)
+                expect(drawer).to_contain_text("固定于 " + dep["model_name"] + "，当前无部署")
+                action.click()
+                confirm = page.get_by_role("dialog", name="确认解除固定并停用")
+                expect(confirm).to_contain_text("保留")
+                with page.expect_response(lambda r: r.request.method == "PATCH" and urlsplit(r.url).path == url) as response:
+                    confirm.get_by_role("button", name="确认解除并停用").click()
+                self.assertEqual(response.value.status, 200)
+                self.assertTrue(parse_qs(urlsplit(response.value.url).query) == {
+                    "expected_binding": ["fixed"], "expected_key_version": [access["key_version"]]})
+                expect(action).to_have_count(0)
+                entry = next(k for k in api.get("/api/gateway/keys",headers=headers).json()["items"] if k["id"]==access["api_key_id"])
+                self.assertFalse(entry.get("enabled") or entry.get("fixed_model") or entry.get("raw_key"))
+                self.assertEqual(api.get("/v1/models",headers={"Authorization":"Bearer "+access["api_key"]}).status,401)
+
+    def test_offline_wizard_guidance(self):
+        with session(1440) as (page, origin, api, headers):
+            dep = api.post("/api/recipes/deploy", headers=headers,
+                           data={"node_id": ALPHA, "recipe_id": RECIPE, "fixed_model_key": True}).json()
+            self.assertTrue(api.post("/api/recipes/deployments/" + dep["id"] + "/stop", headers=headers, data={}).ok)
+            page.goto(origin + "/#/recipes")
+            open_kokoro(page)
+            dialog = page.get_by_role("dialog")
+            expect(switch(dialog)).to_have_attribute("aria-checked","true")
+            expect(dialog).to_contain_text("解除固定并停用",timeout=2000)
+            expect(dialog).to_contain_text("网关试验场")
+
+    def test_expired_fixed_key_is_visible_to_admin(self):
+        with session(1440) as (page, origin, api, headers):
+            dep = api.post("/api/recipes/deploy",headers=headers,
+                           data={"node_id": ALPHA,"recipe_id": RECIPE,"fixed_model_key": True}).json()
+            access=dep["gateway_access"]
+            self.assertTrue(api.patch("/api/gateway/keys/"+access["api_key_id"],headers=headers,
+                                      data={"expires_at":"2001-01-01T01:00:00Z"}).ok)
+            page.goto(origin+"/#/playground")
+            page.get_by_title("打开网关密钥管理、状态码分布与调用流水抽屉").click()
+            row=page.locator(".gateway-access tr").filter(has_text=dep["model_name"])
+            expect(row).to_contain_text("已过期")
+            self.assertTrue(access["api_key"] in row.inner_text(),"管理员应可查看已过期但启用的密钥")
+            expect(row.get_by_role("button", name="解除固定并停用")).to_have_count(0)
+
     def test_playground_discards_disabled_launch_key(self):
         with session(1440) as (page, origin, api, headers):
             dep = api.post("/api/recipes/deploy", headers=headers,

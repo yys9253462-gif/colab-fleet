@@ -179,7 +179,8 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	baseURL, endpointURL := s.buildGatewayURLs(publicOrigin, protocol)
 
 	// 密钥生成和加密必须早于旧服务的清理。
-	if err = s.checkModelKey(ctx, mode, modelName, protocol, req.FixedModelKey, req.ExpectedBinding); err != nil {
+	initialFixedVersion, err := s.checkModelKey(ctx, mode, modelName, protocol, req.FixedModelKey, req.ExpectedBinding)
+	if err != nil {
 		return RecipeDeploymentOut{}, err
 	}
 	candidate, rawKey, err := s.newModelCredential()
@@ -273,6 +274,7 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 	tuningBytes, _ := json.Marshal(initTuning)
 	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 
+	var adoptedFixedKey bool
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -295,13 +297,14 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		if err != nil {
 			return err
 		}
-		if err := checkDeployBinding(req.ExpectedBinding, req.FixedModelKey, k.id != ""); err != nil {
-			return err
-		}
+		// 下发期间另一张卡可能已开启、更换或重签固定密钥。仅接受当前可用且权限匹配的绑定。
+		adoptedFixedKey = k.id != "" && core.GatewayKeyVersion(k.id, k.hash) != initialFixedVersion
 		if k.id != "" {
 			if err = s.validateModelKey(k, modelName, protocol); err != nil {
 				return err
 			}
+		} else if err := checkDeployBinding(req.ExpectedBinding, req.FixedModelKey, false); err != nil {
+			return err
 		} else if req.FixedModelKey {
 			members, err := s.modelMembers(ctx, tx, mode, modelName)
 			if err != nil {
@@ -392,7 +395,11 @@ INSERT INTO recipe_deployments (
 
 	s.bumpNodeEpoch(node.ID)
 	s.writeAudit(ctx, actor, "recipe.deploy", depID, "ok", fmt.Sprintf("部署模型 %s 至节点 %s（模式 %s，替换旧部署 %d 个）", modelName, node.ID, mode, len(replacedDeps)))
-	return s.getDeploymentOut(ctx, depID, publicOrigin, issued)
+	out, err := s.getDeploymentOut(ctx, depID, publicOrigin, issued)
+	if err == nil && adoptedFixedKey && out.FixedModelKey && out.GatewayAccess.APIKey != nil {
+		out.GatewayAccess.KeyNotice = "已改用该模型的固定密钥。" + out.GatewayAccess.KeyNotice
+	}
+	return out, err
 }
 
 // markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口，

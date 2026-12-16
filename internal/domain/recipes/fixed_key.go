@@ -113,36 +113,34 @@ func (s *Service) validateModelKey(k modelCredential, model string, protocols ..
 	return nil
 }
 
-// 在远端部署前检查已知策略。真正绑定在下发成功后的事务里按最新状态决定。
-func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol string, want bool, expected ...string) error {
+// 返回预检时的固定密钥版本。真正绑定在下发成功后的事务里按最新状态决定。
+func (s *Service) checkModelKey(ctx context.Context, mode, model, protocol string, want bool, expected string) (string, error) {
 	if err := validateFixedModelName(model); err != nil {
-		return err
+		return "", err
 	}
 	if want && s.vault == nil {
-		return fmt.Errorf("%w: 需要启用密钥加密存储才能固定密钥", ErrConflict)
+		return "", fmt.Errorf("%w: 需要启用密钥加密存储才能固定密钥", ErrConflict)
 	}
 	q := s.store.Reader()
 	k, err := s.readModelKey(ctx, q, mode, model, "")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if len(expected) > 0 {
-		if err := checkDeployBinding(expected[0], want, k.id != ""); err != nil {
-			return err
-		}
+	if err := checkDeployBinding(expected, want, k.id != ""); err != nil {
+		return "", err
 	}
 	if k.id != "" {
-		return s.validateModelKey(k, model, protocol)
+		return core.GatewayKeyVersion(k.id, k.hash), s.validateModelKey(k, model, protocol)
 	}
 	if !want {
-		return nil
+		return "", nil
 	}
 	members, err := s.modelMembers(ctx, q, mode, model)
 	if err != nil || len(members) == 0 {
-		return err
+		return "", err
 	}
 	_, err = s.checkSharedKey(ctx, q, mode, model, members, members[0], protocol)
-	return err
+	return "", err
 }
 
 type modelMember struct{ id, key, protocol string }
@@ -323,16 +321,24 @@ func (s *Service) setFixedModelKey(ctx context.Context, depID string, enabled bo
 		if err != nil {
 			return err
 		}
-		if err = checkExpectedBinding(expected, k.id != ""); err != nil {
+		// 重载时固定密钥失效，本卡可能已单独签发，其他卡仍引用原固定密钥。
+		usesFixed := k.id != "" && chosen.key == k.id
+		if err = checkExpectedBinding(expected, usesFixed); err != nil {
 			return err
 		}
 		if err = checkKeyVersion(ctx, tx, chosen.key, expectedVersion); err != nil {
 			return err
 		}
-		if enabled && k.id == "" {
+		if enabled && !usesFixed {
+			if k.id != "" {
+				// 用户明确确认将本卡密钥用于整个模型。先释放唯一绑定，合并失败会一并回滚。
+				if _, err = tx.ExecContext(ctx, "UPDATE gateway_keys SET fixed_model='',enabled=0 WHERE id=?", k.id); err != nil {
+					return err
+				}
+			}
 			_, err = s.pinModelKey(ctx, tx, mode, model, members, chosen, "")
 		}
-		if !enabled && k.id != "" {
+		if !enabled && usesFixed {
 			err = s.unpinModelKey(ctx, tx, members, chosen, k)
 		}
 		if err != nil {

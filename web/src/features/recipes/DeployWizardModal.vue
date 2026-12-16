@@ -390,7 +390,8 @@ async function handleSubmit(): Promise<void> {
       }
     });
     deployResult.value = dep;
-    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `承载显卡：${formatDeploymentNode(dep, submittedNode, ui.privacyMask)}`);
+    const notice = dep.gateway_access?.key_notice?.startsWith("已改用该模型的固定密钥") ? "已改用该模型的固定密钥。" : "";
+    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `${notice}承载显卡：${formatDeploymentNode(dep, submittedNode, ui.privacyMask)}`);
     emit("deployed", dep, replaced);
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
@@ -697,11 +698,11 @@ function goRacer(): void {
               <button type="button" class="text-nexus-accent underline" @click="fixedRetry++">重新查询</button>
             </template>
             <template v-else-if="fixedUnavailable">
-              {{ fixedUnavailable }} 请在「试验场」的「密钥」中处理后重新查询。
+              {{ fixedUnavailable }} 请到「网关试验场」的「密钥」中处理。若当前无部署，可选择「解除固定并停用」，然后重新查询。
               <button type="button" class="text-nexus-accent underline" @click="fixedRetry++">重新查询</button>
             </template>
             <template v-else-if="fixedState === 'fixed'">
-              已开启。本次部署沿用该模型的固定密钥。需要关闭或重签时，请前往「在线模型」。
+              已开启，本次部署沿用固定密钥。有在线部署时可在「在线模型」管理。全部停服后，请到「网关试验场」的「密钥」中选择「解除固定并停用」。
             </template>
             <template v-else>
               开启后，当前运行模式下，模型标识相同的所有显卡共用一把密钥。停服保留，换卡部署自动沿用。

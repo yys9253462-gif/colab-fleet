@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
+	"github.com/yys9253462-gif/colab-nexus-v2/internal/domain/gateway"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/db"
 )
 
@@ -107,22 +108,241 @@ func TestFixedModelReloadRejectsInvalidKeyBeforeCleanup(t *testing.T) {
 }
 
 func TestFixedModelReloadRechecksPolicyAfterLaunch(t *testing.T) {
-	s, st, _, dep := modelKeyLiveFixture(t)
-	ctx := t.Context()
-	calls := 0
-	s.executor = cleanupExecutorFunc(func(string) (string, string, int, error) {
-		calls++
-		if calls == 1 {
-			if _, err := st.SQL.Exec("UPDATE gateway_keys SET enabled=0 WHERE id=?", *dep.GatewayAccess.APIKeyID); err != nil {
+	for _, tc := range []struct{ name, change, expires string }{
+		{"停用", "enabled=0,expires_at='2099-01-01T00:00:00Z'", "2099-01-01T00:00:00Z"},
+		{"过期", "expires_at='2001-01-01T00:00:00Z'", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, st, _, dep := modelKeyLiveFixture(t)
+			ctx := t.Context()
+			other, err := s.DeployRecipe(ctx, modelKeyRequest("b"), "", "test")
+			if err != nil {
 				t.Fatal(err)
 			}
+			calls := 0
+			s.executor = cleanupExecutorFunc(func(string) (string, string, int, error) {
+				calls++
+				if calls == 1 {
+					if _, err := st.SQL.Exec("UPDATE gateway_keys SET rate_limit_rpm=23,"+tc.change+" WHERE id=?", *dep.GatewayAccess.APIKeyID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return "ok", "", 0, nil
+			})
+			next, err := s.ReconfigureDeployment(ctx, dep.ID, DeploymentReconfigureRequest{Params: map[string]any{"steps": 31}, ForceOverride: true}, "", "test")
+			after := readTuningState(t, st, dep.ID)
+			if err != nil || calls != 1 || after.status != "stopped" || after.deployments != 3 || next.Deployment.Status != "starting" {
+				t.Fatalf("应保留已重载的进程，执行次数 %d，旧状态 %s，部署数 %d，错误 %v", calls, after.status, after.deployments, err)
+			}
+			d := next.Deployment
+			if !next.Restarted || next.PreservedAPIKey || d.FixedModelKey || d.GatewayAccess.APIKey == nil || sameDeploymentKey(dep, d) ||
+				!strings.Contains(next.Message, "独立密钥") || !strings.Contains(next.Message, "更新客户端密钥") ||
+				!strings.Contains(d.GatewayAccess.KeyNotice, "独立密钥") {
+				t.Fatal("重载应返回可用的独立密钥和客户端更新提示")
+			}
+			live := gateway.NewService(st, gateway.WithDefaultMode(core.ModeLive))
+			k, err := live.VerifyGatewayKey(ctx, *d.GatewayAccess.APIKey, "videos")
+			if err != nil || k.FixedModel != "" || k.FixedMode != dep.Mode || k.RateLimitRPM != 23 || k.ExpiresAt != tc.expires ||
+				len(k.AllowedModels) != 1 || k.AllowedModels[0] != dep.ModelName || len(k.Scopes) != 1 {
+				t.Fatal("独立密钥须通过网关鉴权，保留模式、模型、权限、限流和仍有效的期限", err)
+			}
+			sim := gateway.NewService(st, gateway.WithDefaultMode(core.ModeSimulation))
+			if _, err = sim.VerifyGatewayKey(ctx, *d.GatewayAccess.APIKey, "videos"); !errors.Is(err, gateway.ErrKeyUnauthorized) {
+				t.Fatal("独立密钥不能跨模式生效", err)
+			}
+			if _, err = live.VerifyGatewayKey(ctx, *dep.GatewayAccess.APIKey, "videos"); !errors.Is(err, gateway.ErrKeyUnauthorized) && !errors.Is(err, gateway.ErrKeyExpired) {
+				t.Fatal("旧固定密钥不得恢复可用", err)
+			}
+			sibling, err := s.getDeploymentOut(ctx, other.ID, "", nil)
+			if err != nil || !sameDeploymentKey(other, sibling) || !sibling.FixedModelKey || sibling.Status != other.Status ||
+				sibling.GatewayAccess.APIKey != nil || !strings.Contains(sibling.GatewayAccess.KeyUnavailableReason, tc.name) {
+				t.Fatal("不得更改其他卡的绑定或恢复失效密钥", err)
+			}
+		})
+	}
+}
+
+func TestFixedModelReloadFallbackRejectsInvalidPolicy(t *testing.T) {
+	for _, change := range []string{`enabled=0,scopes_json='["audio"]'`, `enabled=0,allowed_models_json='[]'`, "expires_at='invalid'"} {
+		t.Run(change, func(t *testing.T) {
+			s, st, _, dep := modelKeyLiveFixture(t)
+			calls := 0
+			s.executor = cleanupExecutorFunc(func(string) (string, string, int, error) {
+				calls++
+				if calls == 1 {
+					if _, err := st.SQL.Exec("UPDATE gateway_keys SET "+change+" WHERE id=?", *dep.GatewayAccess.APIKeyID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return "ok", "", 0, nil
+			})
+			_, err := s.ReconfigureDeployment(t.Context(), dep.ID, DeploymentReconfigureRequest{Params: map[string]any{"steps": 31}, ForceOverride: true}, "", "test")
+			if !errors.Is(err, ErrConflict) || calls != 2 || readTuningState(t, st, dep.ID).deployments != 1 {
+				t.Fatal("重载遇到策略异常时不能绕过授权另签密钥", err)
+			}
+		})
+	}
+}
+
+func TestFixedModelDeployAdoptsConcurrentBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, expected string
+		replace        bool
+	}{
+		{"开始时未固定", "independent", false},
+		{"旧客户端未传确认", "", false},
+		{"替换部署时固定密钥已换", "fixed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, st, _, dep := modelKeyLiveFixture(t)
+			ctx := t.Context()
+			req := modelKeyRequest("b")
+			originalID := dep.ID
+			if tc.replace {
+				other, err := s.DeployRecipe(ctx, req, "", "test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				req = modelKeyRequest("a")
+				req.ReplaceExisting = true
+				dep = other
+			} else if _, err := s.SetFixedModelKey(ctx, dep.ID, false, "", "test"); err != nil {
+				t.Fatal(err)
+			}
+			req.ExpectedBinding = tc.expected
+			req.FixedModelKey = false
+			calls, launch := 0, 1
+			if tc.replace {
+				launch++ // 先清理旧端口
+			}
+			var fixed RecipeDeploymentOut
+			s.executor = cleanupExecutorFunc(func(string) (string, string, int, error) {
+				calls++
+				if calls == launch {
+					if tc.replace {
+						if _, err := s.SetFixedModelKey(ctx, originalID, false, "", "test"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var err error
+					fixed, err = s.SetFixedModelKey(ctx, dep.ID, true, "", "test")
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				return "ok", "", 0, nil
+			})
+			next, err := s.DeployRecipe(ctx, req, "", "test")
+			if err != nil || calls != launch || next.Status != "starting" || !next.FixedModelKey || next.GatewayAccess.APIKey == nil ||
+				!sameDeploymentKey(fixed, next) || !strings.Contains(next.GatewayAccess.KeyNotice, "已改用该模型的固定密钥") {
+				t.Fatalf("应采用下发期间设置的固定密钥并提示，执行次数 %d，错误 %v", calls, err)
+			}
+			state := readTuningState(t, st, next.ID)
+			if state.enabledKeys != 1 || tc.replace && sameDeploymentKey(dep, next) {
+				t.Fatal("应仅沿用当前固定密钥，不能额外签发或保留被替换密钥")
+			}
+		})
+	}
+}
+
+func TestFixedModelDeployRejectsConcurrentInvalidPolicy(t *testing.T) {
+	for _, change := range []string{"enabled=0", "expires_at='2001-01-01T00:00:00Z'", `scopes_json='["audio"]'`} {
+		t.Run(change, func(t *testing.T) {
+			s, st, _, dep := modelKeyLiveFixture(t)
+			ctx := t.Context()
+			if _, err := s.SetFixedModelKey(ctx, dep.ID, false, "", "test"); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			s.executor = cleanupExecutorFunc(func(string) (string, string, int, error) {
+				calls++
+				if calls == 1 {
+					if _, err := s.SetFixedModelKey(ctx, dep.ID, true, "", "test"); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := st.SQL.Exec("UPDATE gateway_keys SET "+change+" WHERE id=?", *dep.GatewayAccess.APIKeyID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return "ok", "", 0, nil
+			})
+			req := modelKeyRequest("b")
+			req.ExpectedBinding, req.FixedModelKey = "independent", false
+			_, err := s.DeployRecipe(ctx, req, "", "test")
+			if !errors.Is(err, ErrConflict) || calls != 2 || readTuningState(t, st, dep.ID).deployments != 1 {
+				t.Fatal("不得采用下发期间出现的无效固定密钥", err)
+			}
+		})
+	}
+}
+
+func TestFixedModelFallbackCardOperations(t *testing.T) {
+	s, st := modelKeyFixture(t)
+	ctx := t.Context()
+	deploy := func(node string) RecipeDeploymentOut {
+		t.Helper()
+		req := modelKeyRequest(node)
+		req.FixedModelKey = false
+		d, err := s.DeployRecipe(ctx, req, "", "test")
+		if err != nil {
+			t.Fatal(err)
 		}
-		return "ok", "", 0, nil
-	})
-	_, err := s.ReconfigureDeployment(ctx, dep.ID, DeploymentReconfigureRequest{Params: map[string]any{"steps": 31}, ForceOverride: true}, "", "test")
-	after := readTuningState(t, st, dep.ID)
-	if !errors.Is(err, ErrConflict) || calls != 2 || after.status != "failed" || after.enabledKeys != 0 || after.deployments != 1 {
-		t.Fatalf("下发过程中密钥被停用应拒绝登记并回收孤立进程，执行次数 %d，旧状态 %s，部署数 %d，错误 %v", calls, after.status, after.deployments, err)
+		return d
+	}
+	// 直接构造回退后的混合状态，独立验证后续操作。
+	a, b := deploy("a"), deploy("b")
+	if _, err := st.SQL.Exec("UPDATE gateway_keys SET fixed_mode=?", a.Mode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.SQL.Exec("UPDATE gateway_keys SET fixed_model=?,enabled=0 WHERE id=?", b.ModelName, *b.GatewayAccess.APIKeyID); err != nil {
+		t.Fatal(err)
+	}
+	read := func(id string) RecipeDeploymentOut {
+		t.Helper()
+		d, err := s.getDeploymentOut(ctx, id, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	next, err := s.ReconfigureDeployment(ctx, a.ID, DeploymentReconfigureRequest{Params: map[string]any{"steps": 31}}, "", "test")
+	if err != nil || !next.PreservedAPIKey || next.Deployment.FixedModelKey {
+		t.Fatal("独立卡再次重载应保持原密钥", err)
+	}
+	a = next.Deployment
+	off, err := s.setFixedModelKey(ctx, a.ID, false, "", "test", "independent", a.GatewayAccess.KeyVersion)
+	if err != nil || off.FixedModelKey || !sameDeploymentKey(a, off) {
+		t.Fatal("独立卡关闭开关必须幂等", err)
+	}
+	rotated, err := s.rotateDeploymentKey(ctx, a.ID, true, "", "test", "independent", a.GatewayAccess.KeyVersion)
+	if err != nil || rotated.FixedModelKey || sameDeploymentKey(a, rotated) || rotated.GatewayAccess.APIKey == nil {
+		t.Fatal("独立卡应能单独重签", err)
+	}
+	if sibling := read(b.ID); !sameDeploymentKey(b, sibling) || !sibling.FixedModelKey || sibling.GatewayAccess.APIKey != nil {
+		t.Fatal("独立卡操作不可改变另一张卡的固定状态和停用状态")
+	}
+	k, err := s.readModelKey(ctx, st.Reader(), a.Mode, a.ModelName, *rotated.GatewayAccess.APIKeyID)
+	if err != nil || k.mode != a.Mode || s.validateModelKey(k, a.ModelName, a.TuningProtocol) != nil {
+		t.Fatal("重签后的独立卡须保留模式和模型限制", err)
+	}
+	if _, err = st.SQL.Exec(`CREATE TRIGGER fail_repin BEFORE UPDATE OF api_key_id ON recipe_deployments
+		WHEN OLD.node_id='b' BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.setFixedModelKey(ctx, a.ID, true, "", "test", "independent", rotated.GatewayAccess.KeyVersion); err == nil ||
+		!read(b.ID).FixedModelKey || read(a.ID).FixedModelKey || !sameDeploymentKey(rotated, read(a.ID)) {
+		t.Fatal("合并失败应完整保留原固定及独立密钥")
+	}
+	if _, err = st.SQL.Exec("DROP TRIGGER fail_repin"); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := s.setFixedModelKey(ctx, a.ID, true, "", "test", "independent", rotated.GatewayAccess.KeyVersion)
+	if err != nil || !pinned.FixedModelKey || !sameDeploymentKey(pinned, rotated) || !sameDeploymentKey(pinned, read(b.ID)) {
+		t.Fatal("用户主动选择独立卡开启后才合并", err)
+	}
+	var archived bool
+	if err := st.Reader().QueryRow("SELECT enabled=0 AND fixed_model='' FROM gateway_keys WHERE id=?", *b.GatewayAccess.APIKeyID).Scan(&archived); err != nil || !archived {
+		t.Fatal("旧固定密钥应保留为停用历史", err)
 	}
 }
 

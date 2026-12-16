@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -74,28 +75,61 @@ func TestFixedKeyRotateKeepsSharedRPM(t *testing.T) {
 }
 
 func TestFixedKeyExpiredAfterUnpin(t *testing.T) {
-	h := newGatewayHarness(t, core.ModeSimulation)
-	gateway.WithVault(core.NewVaultWithSecret(t.TempDir(), "fake-gateway-expiry"))(h.gwSvc)
-	k := createFixedModelKey(t, h, "org/Demo")
-	expired := "2020-01-01T00:00:00Z"
-	if _, err := h.gwSvc.UpdateKey(t.Context(), k.Key.ID, gateway.GatewayKeyPatchInput{ExpiresAt: &expired}); err != nil {
-		t.Fatal(err)
-	}
-	unpinGatewayKeyForTest(t, h, k.Key.ID)
-	list, err := h.gwSvc.ListKeys(t.Context())
-	if err != nil || len(list) != 1 || !list[0].IsExpired || list[0].RawKey != "" {
-		t.Error("取消固定后列表不能恢复回显过期密钥")
-	}
-	if next, err := h.gwSvc.RotateKey(t.Context(), k.Key.ID); !errors.Is(err, gateway.ErrInvalidRequest) || next.RawKey != "" {
-		t.Error("仍保留模式限制的过期密钥须先续期再轮换")
-	}
-	if _, err := h.gwSvc.VerifyGatewayKey(t.Context(), k.RawKey, "chat"); !errors.Is(err, gateway.ErrKeyExpired) {
-		t.Error("轮换被拒后应保留原到期状态")
-	}
-	future := ""
-	current, err := h.gwSvc.UpdateKey(t.Context(), k.Key.ID, gateway.GatewayKeyPatchInput{ExpiresAt: &future})
-	if err != nil || current.FixedMode != "simulation" || current.RawKey != k.RawKey {
-		t.Error("续期应恢复回显且保留原模式限制")
+	for _, binding := range []string{"fixed", "independent"} {
+		t.Run(binding, func(t *testing.T) {
+			h := newGatewayHarness(t, core.ModeSimulation)
+			gateway.WithVault(core.NewVaultWithSecret(t.TempDir(), "fake-gateway-expiry"))(h.gwSvc)
+			k := createFixedModelKey(t, h, "org/Demo")
+			if binding == "independent" {
+				unpinGatewayKeyForTest(t, h, k.Key.ID)
+			}
+			path := "/api/gateway/keys/" + k.Key.ID
+			for _, enabled := range []bool{true, false, true} {
+				check := func(source string, item gateway.GatewayKey) {
+					t.Helper()
+					wantKey := ""
+					if enabled {
+						wantKey = k.RawKey
+					}
+					if item.ID != k.Key.ID || !item.IsExpired || item.Enabled != enabled || item.RawKey != wantKey {
+						t.Errorf("%s 应按启停状态回显管理员密钥并标记已过期，enabled=%t", source, enabled)
+					}
+				}
+				body := `{"expires_at":"2020-01-01T00:00:00Z","enabled":` + strconv.FormatBool(enabled) + `}`
+				rec := fixedKeyHTTP(h, h.adminToken, "PATCH", path, body)
+				var patched gateway.GatewayKey
+				if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &patched) != nil {
+					t.Fatalf("更新密钥失败，HTTP %d", rec.Code)
+				}
+				check("PATCH", patched)
+				got, err := h.gwSvc.GetKey(t.Context(), k.Key.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				check("GetKey", got)
+				rec = fixedKeyHTTP(h, h.adminToken, "GET", "/api/gateway/keys", "")
+				var list struct{ Items []gateway.GatewayKey }
+				if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &list) != nil || len(list.Items) != 1 {
+					t.Fatalf("获取密钥列表失败，HTTP %d", rec.Code)
+				}
+				check("GET", list.Items[0])
+				rec = fixedKeyHTTP(h, k.RawKey, "GET", "/v1/models", "")
+				if rec.Code != 401 || enabled && !strings.Contains(rec.Body.String(), "key_expired") || strings.Contains(rec.Body.String(), k.RawKey) {
+					t.Errorf("过期或停用的密钥应拒绝鉴权且不得泄露，HTTP %d", rec.Code)
+				}
+			}
+			if next, err := h.gwSvc.RotateKey(t.Context(), k.Key.ID); !errors.Is(err, gateway.ErrInvalidRequest) || next.RawKey != "" {
+				t.Error("仍保留模式限制的过期密钥须先续期再轮换")
+			}
+			if _, err := h.gwSvc.VerifyGatewayKey(t.Context(), k.RawKey, "chat"); !errors.Is(err, gateway.ErrKeyExpired) {
+				t.Error("轮换被拒后应保留原到期状态")
+			}
+			future := ""
+			current, err := h.gwSvc.UpdateKey(t.Context(), k.Key.ID, gateway.GatewayKeyPatchInput{ExpiresAt: &future})
+			if err != nil || current.FixedMode != "simulation" || current.RawKey != k.RawKey || current.IsExpired {
+				t.Error("续期应保留密钥和原模式限制")
+			}
+		})
 	}
 }
 

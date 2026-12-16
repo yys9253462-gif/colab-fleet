@@ -3183,6 +3183,10 @@
             "description": "固定密钥绑定的完整模型标识",
             "type": "string"
           },
+          "has_active_deployments": {
+            "description": "仅固定密钥返回，表示同模式同模型或直接引用此密钥的活跃部署是否存在",
+            "type": "boolean"
+          },
           "id": {
             "description": "密钥唯一编号",
             "type": "string"
@@ -3213,7 +3217,7 @@
             "type": "integer"
           },
           "raw_key": {
-            "description": "管理员视角解密回显的完整接口密钥（历史未加密存量密钥留空回退前缀）",
+            "description": "管理员可查看已启用且可解密的完整密钥，已过期密钥仍不可用于鉴权",
             "type": "string"
           },
           "scopes": {
@@ -3339,6 +3343,10 @@
               "array",
               "null"
             ]
+          },
+          "unpin": {
+            "description": "无活跃部署时解除固定并保留记录，需同时传 enabled=false、expected_binding=fixed 及 expected_key_version，不能混合其他修改",
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -12129,7 +12137,7 @@
             "description": "Error"
           }
         },
-        "summary": "更新网关密钥备注、作用域、限速或启停状态",
+        "summary": "更新网关密钥，或解除无活跃部署的固定密钥并停用",
         "tags": [
           "统一多协议网关"
         ]

@@ -214,7 +214,7 @@ func TestFixedModelMixedScopesStayIndependent(t *testing.T) {
 	if err != nil || other.ModelName != first.ModelName {
 		t.Fatal("夹具未构造同名不同协议", err)
 	}
-	if err = s.checkModelKey(ctx, "simulation", first.ModelName, first.TuningProtocol, true); !errors.Is(err, ErrConflict) {
+	if _, err = s.checkModelKey(ctx, "simulation", first.ModelName, first.TuningProtocol, true, ""); !errors.Is(err, ErrConflict) {
 		t.Error("应在启动或替换进程之前拒绝已知不兼容的协议")
 	}
 	if _, err = s.SetFixedModelKey(ctx, first.ID, true, "", "test"); !errors.Is(err, ErrConflict) {

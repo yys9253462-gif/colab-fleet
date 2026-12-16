@@ -307,6 +307,8 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 
 	now := s.now()
 	nowISO := formatISOUTC(now)
+	// 新登记和重新纳管的计费窗口应包含本轮实扣，清单返回时间可能晚于余额采样。
+	billingStartISO := formatISOUTC(receivedAt)
 	var starts map[string]time.Time
 	if cli, ok := colabClient.(cliSyncAPI); ok {
 		starts = cli.runtimeStarts(ctx, assignments, candidates, now)
@@ -439,7 +441,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 					     mode = 'live', verified_stopped = 0,
 					     last_heartbeat_at = ?, updated_at = ?
 					 WHERE id = ? AND account_id=? AND mode='live' AND source_type='colab' AND status=? AND (status<>'stopped' OR verified_stopped=0)`,
-					accountID, rt.Accelerator == "A100", gpuLabel, rt.Accelerator == "A100", spec.VRAMGB, nowISO, spec.CUPerHour, officialZeroRate,
+					accountID, rt.Accelerator == "A100", gpuLabel, rt.Accelerator == "A100", spec.VRAMGB, billingStartISO, spec.CUPerHour, officialZeroRate,
 					ep, rt.CLISessionName,
 					proxyURL, proxyURL,
 					proxyURL, proxyURL,
@@ -474,7 +476,7 @@ func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manu
 					proxyURL, ep, proxyURL, pTokenEnc, pTokenExp, rt.CLISessionName,
 					// 同步发现的实例与抢卡胜出的卡一致：默认开启保活，并按机房标注区域。
 					nowISO, pool.RegionLabelFromEndpoint(ep),
-					nowISO, nowISO, nowISO,
+					nowISO, billingStartISO, nowISO,
 				); execErr != nil {
 					return execErr
 				}

@@ -323,19 +323,23 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 
 	modelName := resolveModelName(rec, mergedParams)
 	initialKeyID := derefString(dep.GatewayAccess.APIKeyID)
-	preflight, err := s.planReloadKey(ctx, s.store.Reader(), dep, initialKeyID, modelName)
+	preflight, err := s.planReloadKey(ctx, s.store.Reader(), dep, initialKeyID, modelName, "")
 	if err != nil {
 		return DeploymentReconfigureResponse{}, err
 	}
-	// 下发中其他卡也能改变绑定。跨模型时先备妥候选密钥，最终按事务中的实际状态决定是否使用。
+	// 先备妥跨模型或远端重载中固定密钥失效时的候选密钥，最终按事务中的实际状态决定是否使用。
+	var fallbackID string
+	if dep.Mode == string(core.ModeLive) && preflight.fixed {
+		fallbackID = preflight.key.id
+	}
 	var candidate modelCredential
-	if modelName != dep.ModelName && s.vault != nil {
+	if (modelName != dep.ModelName || fallbackID != "") && s.vault != nil {
 		candidate, _, err = s.newModelCredential()
 		if err != nil {
 			return DeploymentReconfigureResponse{}, err
 		}
 	}
-	if preflight.issueIndependent && candidate.encrypted == "" {
+	if (preflight.issueIndependent || fallbackID != "") && candidate.encrypted == "" {
 		return DeploymentReconfigureResponse{}, fmt.Errorf("%w: 无法加密保存新模型密钥", ErrConflict)
 	}
 	oldPort := resolveDeploymentPort(dep.Params, rec.WorkflowJSON, derefString(dep.AccessURL), dep.TuningProtocol)
@@ -429,6 +433,7 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 	baseURL, endpointURL := s.buildGatewayURLs(publicOrigin, dep.TuningProtocol)
 	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 
+	var fallbackReason string
 	err = db.RunWithRetry(ctx, 5, func() error {
 		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
 		if txErr != nil {
@@ -459,10 +464,11 @@ func (s *Service) ReconfigureDeployment(ctx context.Context, depID string, req D
 		if err != nil {
 			return err
 		}
-		plan, err := s.planReloadKey(ctx, tx, dep, oldKeyID.String, modelName)
+		plan, err := s.planReloadKey(ctx, tx, dep, oldKeyID.String, modelName, fallbackID)
 		if err != nil {
 			return err
 		}
+		fallbackReason = plan.fallbackReason
 		key, err := plan.apply(ctx, tx, dep.ID, newDepID, oldKeyID.String, modelName, now, candidate)
 		if err != nil {
 			return err
@@ -533,6 +539,11 @@ INSERT INTO recipe_deployments (
 	message := "已完成原地重载并完整保留原专属网关密钥与调用地址"
 	if !preserved {
 		message = "已完成原地重载，网关密钥已变化，请更新客户端配置"
+	}
+	if fallbackReason != "" && !rebuilt.FixedModelKey && derefString(rebuilt.GatewayAccess.APIKeyID) == candidate.id && rebuilt.GatewayAccess.APIKey != nil {
+		notice := "重载期间固定密钥已" + fallbackReason + "，已改用独立密钥，请更新客户端密钥。"
+		rebuilt.GatewayAccess.KeyNotice = notice
+		message = "已完成原地重载。" + notice
 	}
 	s.writeAudit(ctx, actor, "deployment.reconfigure", newDepID, "ok", fmt.Sprintf("原地重建 %s -> %s（保留原密钥=%v）", dep.ID, newDepID, preserved))
 	return DeploymentReconfigureResponse{
@@ -769,16 +780,15 @@ func (s *Service) rotateDeploymentKey(ctx context.Context, depID string, revokeP
 		if err != nil {
 			return err
 		}
-		if err = checkExpectedBinding(expected, fixed.id != ""); err != nil {
+		// 重载回退卡与原固定密钥可以同时存在，以本卡实际引用决定重签范围。
+		shared := fixed.id != "" && fixed.id == prevKeyID.String
+		if err = checkExpectedBinding(expected, shared); err != nil {
 			return err
 		}
 		if err = checkKeyVersion(ctx, tx, prevKeyID.String, expectedVersion); err != nil {
 			return err
 		}
-		if fixed.id != "" {
-			if fixed.id != prevKeyID.String {
-				return fmt.Errorf("%w: 模型密钥绑定已变化，请刷新后重试", ErrConflict)
-			}
+		if shared {
 			// 旧值无法解密时允许管理员修复，必须先验证新密文可用。
 			next := fixed
 			next.hash, next.encrypted = candidate.hash, candidate.encrypted
@@ -797,13 +807,14 @@ func (s *Service) rotateDeploymentKey(ctx context.Context, depID string, revokeP
 		inheritedAllowedJSON := string(allowedBytes)
 		var expArg any
 		inheritedRPM := 120
+		var previousMode string
 		inheritedScopes := string(scopesBytes)
 		if prevKeyID.Valid && prevKeyID.String != "" {
 			q := `SELECT COALESCE(allowed_models_json,'[]'), expires_at, rate_limit_rpm, fixed_mode,enabled,scopes_json FROM gateway_keys WHERE id = ?`
 			if s.store.Dialect == db.DialectPostgres {
 				q += " FOR UPDATE"
 			}
-			var allowed, previousMode, previousScopes string
+			var allowed, previousScopes string
 			var enabled int
 			var expires sql.NullString
 			err := tx.QueryRowContext(ctx, q, prevKeyID.String).Scan(&allowed, &expires, &inheritedRPM, &previousMode, &enabled, &previousScopes)
@@ -830,9 +841,9 @@ func (s *Service) rotateDeploymentKey(ctx context.Context, depID string, revokeP
 			}
 		}
 		if _, execErr := tx.ExecContext(ctx, `
-INSERT INTO gateway_keys (id, name, key_hash, key_prefix, key_encrypted, scopes_json, allowed_models_json, expires_at, rate_limit_rpm, enabled, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-			candidate.id, fmt.Sprintf("重签专属 · %s (%s)", dep.RecipeName, dep.ID), candidate.hash, candidate.prefix, candidate.encrypted, inheritedScopes, inheritedAllowedJSON, expArg, inheritedRPM, now,
+INSERT INTO gateway_keys (id, name, key_hash, key_prefix, key_encrypted, scopes_json, allowed_models_json, expires_at, rate_limit_rpm, enabled, created_at, fixed_mode)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+			candidate.id, fmt.Sprintf("重签专属 · %s (%s)", dep.RecipeName, dep.ID), candidate.hash, candidate.prefix, candidate.encrypted, inheritedScopes, inheritedAllowedJSON, expArg, inheritedRPM, now, previousMode,
 		); execErr != nil {
 			return execErr
 		}
