@@ -131,7 +131,7 @@ func (s *Service) refreshDueEntitlements(ctx context.Context) error {
 			slog.Warn("账号权益刷新未完成，请在账号页查看最近一次同步状态")
 		}
 	}
-	return nil
+	return s.backfillPlans(ctx)
 }
 
 func (s *Service) refreshEntitlement(ctx context.Context, id string) error {
@@ -170,7 +170,7 @@ func (s *Service) refreshEntitlement(ctx context.Context, id string) error {
 	if err != nil {
 		info = nil
 	}
-	value := cache.observe(info, s.now(), probe)
+	value := s.observeEntitlements(ctx, id, cache, info, s.now(), probe)
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 4*time.Second)
 	defer cancel()
 	return db.RunWithRetry(writeCtx, 3, func() error {

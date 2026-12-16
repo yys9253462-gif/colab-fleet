@@ -41,6 +41,132 @@ def eligibility_summary(api, headers):
 
 
 class AccountEntitlementsTest(unittest.TestCase):
+    def test_plan_projection_evidence_and_filters(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            view = eligibility_summary(api, headers)
+            ent = [item["entitlements"] for item in view["items"]]
+            next_at = "2027-01-08T19:15:00Z"
+            ent[0].update(plan_confidence="manual", plan_status="manual",
+                          plan_reason="到账记录与手动标注不一致，保留手动套餐。")
+            ent[1].update(plan_confidence="high", plan_status="recurring", matched_months=2,
+                          plan_reason="连续两个月的到账记录与此套餐吻合。",
+                          next_grant_at=next_at, next_grant_cu=1000, plan_evidence=[
+                              dict(observed_at="2026-12-08T19:15:00Z", net_cu=974.25, usage_cu=21.75,
+                                   expired_cu=4, estimated_cu=1000, usage_estimated=False),
+                              dict(observed_at="2026-11-08T19:10:00Z", net_cu=996.5, usage_cu=3.5,
+                                   expired_cu=0, estimated_cu=1000, usage_estimated=False),
+                              dict(observed_at="2026-10-08T19:10:00Z", net_cu=193.5, usage_cu=6.5,
+                                   expired_cu=0, estimated_cu=200, usage_estimated=True),
+                          ])
+            ent[2].update(plan_confidence="initial", plan_status="upgraded", suggested_plan="pro",
+                          plan_reason="本次到账比上月多。")
+            ent[3].clear()
+            ent[3].update(google_ai_source="unknown", plan_confidence="unknown", plan_status="overdue",
+                          plan_reason="已过预计日期，未发现新到账。", plan_evidence=ent[1]["plan_evidence"])
+            ent[4].update(plan_confidence="unknown", plan_status="insufficient", plan_reason="缺少历史账单。")
+            for width in (1440, 390, 320):
+                with self.subTest(width=width):
+                    ctx = login(browser, width, origin, password)
+                    try:
+                        page = ctx.new_page()
+                        page.set_default_timeout(4000)
+                        errors = []
+                        page.on("pageerror", lambda e: errors.append(type(e).__name__))
+                        if width == 1440:
+                            page.add_init_script("localStorage.setItem('nexus_v2_theme','light')")
+                        if width == 320:
+                            page.add_init_script("localStorage.setItem('nexus_v2_font_scale','135')")
+                        page.route(origin + "/api/accounts", lambda route: route.fulfill(json=view))
+                        page.goto(origin + "/#/accounts")
+                        cards = page.locator(".account-card")
+                        expect(cards).to_have_count(5)
+                        high = cards.nth(1)
+                        expect(high).to_contain_text("高可信推测", timeout=1500)
+                        expect(high).not_to_contain_text("预计下次到账")
+                        expect(high).not_to_contain_text("974.25")
+                        expect(cards.nth(2)).to_contain_text("初步推测")
+                        expect(cards.nth(3)).to_contain_text("待核对")
+                        heights = cards.evaluate_all("els => els.map(el => el.offsetHeight)")
+                        trigger = high.get_by_role("button", name="查看账号权益")
+                        trigger.click()
+                        dialog = page.get_by_role("dialog", name="账号权益")
+                        expect(dialog).to_contain_text("高可信推测")
+                        expect(dialog).to_contain_text("匹配 2 个月")
+                        expect(dialog).to_contain_text("识别依据")
+                        expect(dialog).to_contain_text(ent[1]["plan_reason"])
+                        expect(dialog).not_to_contain_text(ent[1]["suggestion_reason"])
+                        forecast = dialog.get_by_label("预计下次到账", exact=True)
+                        expect(forecast).to_contain_text("1,000 CU")
+                        expect(forecast.locator("time")).to_have_attribute("datetime", next_at)
+                        local = page.evaluate("iso => new Date(iso).toLocaleString('sv-SE').slice(0,16)", next_at)
+                        expect(forecast).to_contain_text(local)
+                        evidence = dialog.locator("details").filter(has_text="账单明细")
+                        evidence.locator("summary").press("Enter")
+                        rows = evidence.get_by_role("listitem")
+                        expect(rows).to_have_count(3)
+                        for text in ("余额净变动 974.25", "消耗 21.75", "到期 4", "估算到账 1,000 CU"):
+                            expect(rows.first).to_contain_text(text)
+                        expect(rows.last).to_contain_text("估算消耗 6.5")
+                        expect(rows.nth(1)).not_to_contain_text("到期")
+                        self.assertTrue(dialog.locator(".modal-body-scroll").evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+                        self.assertEqual(heights, cards.evaluate_all("els => els.map(el => el.offsetHeight)"))
+                        page.keyboard.press("Escape")
+                        expect(trigger).to_be_focused()
+                        for index, status in ((0, "手动标注"), (2, "可能升级"), (3, "待核对"), (4, "套餐待确认")):
+                            cards.nth(index).get_by_role("button", name="查看账号权益").click()
+                            expect(dialog).to_contain_text(status)
+                            expect(dialog).to_contain_text(ent[index]["plan_reason"])
+                            expect(dialog.get_by_label("预计下次到账", exact=True)).to_contain_text("暂无法预计")
+                            page.keyboard.press("Escape")
+                        plan_filter = page.get_by_label("按 Google AI 套餐筛选", exact=True)
+                        plan_filter.select_option("suggested")
+                        expect(cards).to_have_count(2)
+                        for value, label in (("pro", "手动"), ("high", "高可信推测"), ("initial", "初步推测"),
+                                             ("review", "待核对"), ("unknown", "套餐待确认")):
+                            plan_filter.select_option(value)
+                            expect(cards).to_have_count(1)
+                            expect(cards.first).to_contain_text(label)
+                        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))
+                        self.assertEqual(errors, [])
+                    finally:
+                        ctx.close()
+
+    def test_manual_forecast_privacy_and_conflicting_history(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            view = eligibility_summary(api, headers)
+            owner = view["items"][0]
+            owner.update(alias="模拟手动套餐账号")
+            owner["entitlements"].update(plan_status="manual", plan_confidence="manual",
+                                         plan_reason=f'{owner["alias"]} {owner["email"]} 与账单一致。',
+                                         next_grant_at="2027-01-01T02:00:00Z", next_grant_cu=200)
+            for item, status in zip(view["items"][1:], ("stale", "ambiguous")):
+                item["entitlements"] = dict(google_ai_source="unknown", plan_status=status, plan_confidence="unknown",
+                                            plan_reason="请在订阅页核对。")
+            ctx = login(browser, 390, origin, password)
+            try:
+                page = ctx.new_page()
+                page.add_init_script("localStorage.setItem('nexus_v2_privacy','1')")
+                page.route(origin + "/api/accounts", lambda route: route.fulfill(json=view))
+                page.goto(origin + "/#/accounts")
+                cards = page.locator(".account-card")
+                cards.first.get_by_role("button", name="查看账号权益").click()
+                dialog = page.get_by_role("dialog", name="账号权益")
+                expect(dialog).to_contain_text("手动标注")
+                expect(dialog).to_contain_text("与账单一致")
+                expect(dialog).not_to_contain_text(owner["alias"])
+                expect(dialog).not_to_contain_text(owner["email"])
+                expect(dialog.get_by_label("预计下次到账", exact=True)).to_contain_text("200 CU")
+                page.keyboard.press("Escape")
+                page.get_by_label("按 Google AI 套餐筛选", exact=True).select_option("review")
+                expect(cards).to_have_count(2)
+                expect(cards.first).to_contain_text("记录过旧")
+                expect(cards.last).to_contain_text("记录有歧义")
+                cards.last.get_by_role("button", name="查看账号权益").click()
+                expect(dialog.get_by_label("预计下次到账", exact=True)).to_contain_text("暂无法预计")
+                expect(dialog).to_contain_text("请在订阅页核对")
+            finally:
+                ctx.close()
+
     def test_official_access_filters_and_unknowns(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, _):
             view = eligibility_summary(api, headers)

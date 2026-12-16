@@ -7,7 +7,7 @@ import {
 } from "lucide-vue-next";
 import AccountOrbit from "./AccountOrbit.vue";
 import AccountEntitlements from "./AccountEntitlements.vue";
-import { accountPlan, googlePlans } from "./accountPlans";
+import { accountPlan, googlePlans, matchesPlanFilter } from "./accountPlans";
 import { gpuEligibility, gpuFamilies, preferredRaceTier } from "./gpuEligibility";
 import AccountMoreActions from "./AccountMoreActions.vue";
 import type { components } from "@/shared/api/schema.generated";
@@ -144,7 +144,7 @@ const filteredAccounts = computed(() => {
     if (statusFilter.value === "issue" && !isIssueAccount(acc)) return false;
     if (statusFilter.value === "expiring" && (acc.expiring_soon_cu || 0) <= 0) return false;
     if (statusFilter.value === "unreported" && acc.cu_balance_reported !== false) return false;
-    if (planFilter.value && accountPlan(acc).filter !== planFilter.value) return false;
+    if (planFilter.value && !matchesPlanFilter(acc, planFilter.value)) return false;
     if (gpuFilter.value && gpuEligibility(acc, gpuFilter.value) !== "allowed") return false;
     if (!kw) return true;
     return (
@@ -354,9 +354,16 @@ function formatRunwayHours(cu: number, rate: number): string {
         <div class="access-filters">
           <select v-model="planFilter" class="nexus-select" aria-label="按 Google AI 套餐筛选">
             <option value="">全部 AI 套餐</option>
-            <option v-for="item in googlePlans" :key="item.value" :value="item.value">{{ item.label }}</option>
-            <option value="suggested">仅推测</option>
-            <option value="unknown">待确认</option>
+            <optgroup label="已确认套餐">
+              <option v-for="item in googlePlans" :key="item.value" :value="item.value">{{ item.label }}</option>
+            </optgroup>
+            <optgroup label="自动识别">
+              <option value="suggested">全部推测</option>
+              <option value="high">高可信推测</option>
+              <option value="initial">初步推测</option>
+              <option value="review">待核对</option>
+              <option value="unknown">待确认</option>
+            </optgroup>
           </select>
           <select v-model="gpuFilter" class="nexus-select" aria-label="按 GPU 申请资格筛选">
             <option value="">全部 GPU 权限</option>
@@ -427,7 +434,7 @@ function formatRunwayHours(cu: number, rate: number): string {
             <button v-if="acc.role !== 'storage'" type="button" class="plan-link" aria-haspopup="dialog"
               :aria-label="`查看账号权益详情 · ${displayAlias(acc.alias)} · ${plan.label} ${plan.source}`"
               @click="rightsId = acc.id">
-              <span class="plan-name" :data-plan="plan.filter">
+              <span class="plan-name" :data-plan="plan.filter" :data-confidence="plan.confidence">
                 <Crown class="size-3.5" aria-hidden="true" />
                 {{ plan.label }}
                 <small v-if="plan.source">{{ plan.source }}</small>

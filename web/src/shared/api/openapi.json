@@ -182,10 +182,46 @@
               "null"
             ]
           },
+          "matched_months": {
+            "description": "最近连续匹配同一面额的月数，最多六个月",
+            "format": "int64",
+            "type": "integer"
+          },
           "monthly_cu": {
             "description": "符合条件的套餐每月参考额度，不计入余额",
             "format": "int64",
             "type": "integer"
+          },
+          "next_grant_at": {
+            "description": "预计下次到账日期的参考时刻，UTC，仅供参考",
+            "type": "string"
+          },
+          "next_grant_cu": {
+            "description": "预计下次到账额度，未计入余额",
+            "format": "int64",
+            "type": "integer"
+          },
+          "plan_confidence": {
+            "description": "当前判断可信度，unknown、initial、high、manual",
+            "type": "string"
+          },
+          "plan_evidence": {
+            "description": "最近三条可能的月度到账记录，按观察时间倒序",
+            "items": {
+              "$ref": "#/components/schemas/PlanEvidence"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "plan_reason": {
+            "description": "识别依据以及无法确认的原因",
+            "type": "string"
+          },
+          "plan_status": {
+            "description": "识别状态或疑似套餐变化",
+            "type": "string"
           },
           "subscription_checked_at": {
             "description": "上次成功确认 Colab 档位的时间",
@@ -5402,6 +5438,48 @@
             "type": "string"
           }
         },
+        "type": "object"
+      },
+      "PlanEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "estimated_cu": {
+            "description": "按证据还原的可能到账额度",
+            "format": "double",
+            "type": "number"
+          },
+          "expired_cu": {
+            "description": "可独立核实的官方过期额，当前接口未提供时填 0",
+            "format": "double",
+            "type": "number"
+          },
+          "net_cu": {
+            "description": "相邻两次官方余额的净增加量",
+            "format": "double",
+            "type": "number"
+          },
+          "observed_at": {
+            "description": "观察到余额增加的时间，不是官方发放时间",
+            "type": "string"
+          },
+          "usage_cu": {
+            "description": "该区间内单独记录的实扣，或按稳定费率估算的消耗",
+            "format": "double",
+            "type": "number"
+          },
+          "usage_estimated": {
+            "description": "是否使用费率估算",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "observed_at",
+          "net_cu",
+          "usage_cu",
+          "expired_cu",
+          "estimated_cu",
+          "usage_estimated"
+        ],
         "type": "object"
       },
       "PlaygroundTask": {

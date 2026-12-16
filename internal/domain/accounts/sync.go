@@ -302,6 +302,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	loggedConsumed := 0.0
 	superseded := false
 	unavailable := ccuInfo.BalanceUnavailable
+	nextRights := s.observeEntitlements(ctx, accountID, prior, ccuInfo, now, probe)
 	var stopped []string
 	observation := pool.InventoryObservation{Count: len(assignments), Rate: ccuInfo.ConsumptionRateHourly, ObservedAt: nowISO}
 	err = db.RunWithRetry(ctx, 5, func() error {
@@ -319,7 +320,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			colab_entitlements=CASE WHEN sync_revision=? AND colab_entitlements=? THEN ? ELSE colab_entitlements END,
 			inventory_observation=CASE WHEN sync_revision=? THEN ? ELSE inventory_observation END,
 			last_error=CASE WHEN sync_revision=? THEN NULL ELSE last_error END, updated_at=?
-			WHERE id=? AND status='active' AND sync_applied_revision<? AND LOWER(TRIM(email))=LOWER(TRIM(?))`, revision, unavailable, revision, previousRights, prior.observe(ccuInfo, now, probe), revision, observation.JSON(), revision, nowISO, accountID, revision, email)
+			WHERE id=? AND status='active' AND sync_applied_revision<? AND LOWER(TRIM(email))=LOWER(TRIM(?))`, revision, unavailable, revision, previousRights, nextRights, revision, observation.JSON(), revision, nowISO, accountID, revision, email)
 		if err != nil {
 			return err
 		}
@@ -552,6 +553,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		audit := map[string]any{"assignments_count": count, "balance_unavailable": unavailable}
 		if !unavailable {
 			audit["current_balance"] = ccuInfo.CurrentBalance
+			audit["observed_at"] = nowISO
 			audit["consumption_rate_hourly"] = officialRate
 			audit["logged_cu_consumed"] = loggedConsumed
 		}

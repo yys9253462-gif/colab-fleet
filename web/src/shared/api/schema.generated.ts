@@ -2397,9 +2397,29 @@ export interface components {
             ineligible_tpus: string[] | null;
             /**
              * Format: int64
+             * @description 最近连续匹配同一面额的月数，最多六个月
+             */
+            matched_months?: number;
+            /**
+             * Format: int64
              * @description 符合条件的套餐每月参考额度，不计入余额
              */
             monthly_cu?: number;
+            /** @description 预计下次到账日期的参考时刻，UTC，仅供参考 */
+            next_grant_at?: string;
+            /**
+             * Format: int64
+             * @description 预计下次到账额度，未计入余额
+             */
+            next_grant_cu?: number;
+            /** @description 当前判断可信度，unknown、initial、high、manual */
+            plan_confidence?: string;
+            /** @description 最近三条可能的月度到账记录，按观察时间倒序 */
+            plan_evidence?: components["schemas"]["PlanEvidence"][] | null;
+            /** @description 识别依据以及无法确认的原因 */
+            plan_reason?: string;
+            /** @description 识别状态或疑似套餐变化 */
+            plan_status?: string;
             /** @description 上次成功确认 Colab 档位的时间 */
             subscription_checked_at?: string;
             /** @description 官方订阅查询状态，查询失败不代表免费 */
@@ -4601,6 +4621,32 @@ export interface components {
             model?: string;
             /** @description 可选协议类型 */
             protocol?: string;
+        };
+        PlanEvidence: {
+            /**
+             * Format: double
+             * @description 按证据还原的可能到账额度
+             */
+            estimated_cu: number;
+            /**
+             * Format: double
+             * @description 可独立核实的官方过期额，当前接口未提供时填 0
+             */
+            expired_cu: number;
+            /**
+             * Format: double
+             * @description 相邻两次官方余额的净增加量
+             */
+            net_cu: number;
+            /** @description 观察到余额增加的时间，不是官方发放时间 */
+            observed_at: string;
+            /**
+             * Format: double
+             * @description 该区间内单独记录的实扣，或按稳定费率估算的消耗
+             */
+            usage_cu: number;
+            /** @description 是否使用费率估算 */
+            usage_estimated: boolean;
         };
         PlaygroundTask: {
             /** @description 产物元数据（时长/尺寸/媒体类型等） */

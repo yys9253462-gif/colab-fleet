@@ -3,7 +3,8 @@ import { computed } from "vue";
 import { Check, Clock3, Crown, LockKeyhole, Pencil, ShieldCheck } from "lucide-vue-next";
 import type { components } from "@/shared/api/schema.generated";
 import ModalDialog from "@/shared/components/ModalDialog.vue";
-import { formatDateTime } from "@/shared/utils/format";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { formatDateTime, maskPrivacyText } from "@/shared/utils/format";
 import { accountPlan, monthlyLabel } from "./accountPlans";
 import { gpuEligibility, gpuFamilies } from "./gpuEligibility";
 
@@ -13,6 +14,34 @@ const emit = defineEmits<{ edit: []; close: [] }>();
 
 const rights = computed(() => props.account.entitlements);
 const plan = computed(() => accountPlan(props.account));
+const ui = useUiStore();
+const planSummary = computed(() => {
+  const { source, filter } = plan.value;
+  if (filter !== "suggested") return source === "手动" ? "手动标注" : source || "可在 Google One 核对套餐";
+  const { plan_status: status, matched_months: months } = rights.value ?? {};
+  if (status === "upgraded") return source + " · 可能升级";
+  if (status === "downgraded") return source + " · 可能降级";
+  return months ? `${source} · 匹配 ${months} 个月` : source;
+});
+const planReason = computed(() => {
+  const reason = rights.value?.plan_reason || (plan.value.filter === "suggested" && rights.value?.suggestion_reason);
+  if (!reason) return plan.value.filter === "unknown" ? "历史记录不足，还无法识别 Google AI 套餐。" : "";
+  return maskPrivacyText(reason, ui.privacyMask, [
+    { value: props.account.alias, kind: "alias" },
+    { value: props.account.email, kind: "email" }
+  ]);
+});
+const forecast = computed(() => {
+  const { next_grant_at: at, next_grant_cu: amount } = rights.value ?? {};
+  if (!at || !Number.isFinite(Date.parse(at)) || !amount || !Number.isFinite(amount) || amount <= 0) return null;
+  if (["unknown", "review", "none"].includes(plan.value.filter)) return null;
+  return { at, amount };
+});
+const evidence = computed(() => rights.value?.plan_evidence?.slice(0, 3) ?? []);
+function cu(value: number | null | undefined) {
+  return value != null && Number.isFinite(value) ? value.toLocaleString("zh-CN", { maximumFractionDigits: 4 }) : "—";
+}
+
 const colabNames: Record<string, string> = {
   free: "Colab 免费版",
   pro: "Colab Pro",
@@ -60,17 +89,40 @@ const hardware = computed(() => [
         <span class="plan-symbol"><Crown class="size-5" aria-hidden="true" /></span>
         <div class="plan-title">
           <strong>{{ plan.label }}</strong>
-          <span>{{ plan.source === "手动" ? "手动标注" : plan.source || "可在 Google One 核对套餐" }}</span>
+          <span>{{ planSummary }}</span>
         </div>
         <div v-if="plan.monthly" class="plan-quota">
           <strong class="num-tabular">{{ monthlyLabel(plan.monthly) }}</strong>
           <span>每月参考额度</span>
         </div>
       </div>
-      <p v-if="plan.monthly" class="plan-note">试用期不含此额度，实际到账以 Google 为准。</p>
-      <p v-if="plan.filter === 'suggested' && rights?.suggestion_reason" class="plan-note">
-        {{ rights.suggestion_reason }}
-      </p>
+      <div v-if="plan.filter !== 'none'" class="plan-forecast" role="group" aria-label="预计下次到账">
+        <span>预计下次到账</span>
+        <template v-if="forecast">
+          <time :datetime="forecast.at" class="num-tabular">{{ formatDateTime(forecast.at).slice(0, 16) }}（本地时间）</time>
+          <strong class="num-tabular">{{ cu(forecast.amount) }} CU</strong>
+        </template>
+        <span v-else>暂无法预计</span>
+      </div>
+      <p v-if="planReason" class="plan-note"><strong>识别依据</strong>{{ planReason }}</p>
+      <p v-if="plan.monthly || forecast" class="plan-note">{{ plan.monthly ? "试用期不含此额度，" : "" }}实际到账以 Google 为准。</p>
+      <details v-if="evidence.length" class="plan-evidence">
+        <summary>账单明细 · 最近 {{ evidence.length }} 笔</summary>
+        <p>按余额净变动和同期消耗估算到账，只计入已核实的到期额度。记录按本地时区显示，实际到账可能更早。</p>
+        <ul class="num-tabular">
+          <li v-for="row in evidence" :key="row.observed_at">
+            <div>
+              <time :datetime="row.observed_at">{{ formatDateTime(row.observed_at).slice(0, 16) }}</time>
+              <strong>估算到账 {{ cu(row.estimated_cu) }} CU</strong>
+            </div>
+            <div>
+              <span>余额净变动 {{ cu(row.net_cu) }} CU</span>
+              <span>{{ row.usage_estimated ? "估算消耗" : "消耗" }} {{ cu(row.usage_cu) }} CU</span>
+              <span v-if="row.expired_cu > 0">已核实到期 {{ cu(row.expired_cu) }} CU</span>
+            </div>
+          </li>
+        </ul>
+      </details>
       <dl class="source-info">
         <dt>授权方式</dt><dd>{{ authorization }}</dd>
         <dt>Colab 订阅</dt>
@@ -150,7 +202,34 @@ const hardware = computed(() => [
   font-weight: 650;
 }
 .plan-quota strong { color: var(--nexus-accent); font-family: var(--nexus-display); }
-.plan-note { margin: .5rem 0 0; }
+.plan-forecast, .plan-evidence li > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .125rem .75rem;
+}
+.plan-forecast { margin-top: .875rem; }
+.plan-forecast time, .plan-forecast strong, .plan-evidence li > div:first-child { color: var(--nexus-text); }
+.plan-forecast strong, .plan-evidence li > div:first-child strong { margin-left: auto; font-weight: 650; }
+.plan-note { margin-top: .375rem; }
+.plan-note strong { color: var(--nexus-text); font-weight: 600; margin-right: .5em; }
+.plan-evidence summary {
+  cursor: pointer;
+  margin-block: .375rem;
+  border-radius: .375rem;
+  padding-block: .5rem;
+  font-weight: 550;
+  color: var(--nexus-accent);
+}
+.plan-evidence ul {
+  margin-top: .5rem;
+  background: var(--nexus-elevated);
+  border-radius: var(--nexus-control-radius);
+  padding-inline: .75rem;
+}
+.plan-evidence li { padding-block: .625rem; }
+.plan-evidence li + li { border-top: 1px solid var(--nexus-border); }
+.plan-evidence li > div + div { margin-top: .25rem; font-size: .925em; }
 .rights-body dl {
   display: grid;
   grid-template-columns: 6em minmax(0, 1fr);
@@ -183,6 +262,7 @@ const hardware = computed(() => [
   .plan-band { padding: .75rem; }
   .plan-symbol { display: none; }
   .plan-quota { text-align: left; }
+  .plan-forecast time { order: 1; flex-basis: 100%; }
   .rights-footer span { flex: 1 1 8rem; gap: .125rem .3rem; }
   .rights-footer time { width: 100%; }
 }

@@ -13,24 +13,37 @@ import (
 
 // Colab 档位、Google AI 订阅及硬件资格来自不同证据。只有硬件快照参与调度。
 type AccountEntitlements struct {
-	EligibleGPUs          []string `json:"eligible_gpus" doc:"官方允许的 GPU 系列，null 表示未知，空数组表示无可用系列"`
-	IneligibleGPUs        []string `json:"ineligible_gpus" doc:"官方明确排除的 GPU 系列"`
-	EligibleTPUs          []string `json:"eligible_tpus" doc:"官方允许的 TPU 系列"`
-	IneligibleTPUs        []string `json:"ineligible_tpus" doc:"官方明确排除的 TPU 系列"`
-	HardwareStatus        string   `json:"hardware_status" doc:"最近一次硬件查询状态"`
-	HardwareFresh         bool     `json:"hardware_fresh" doc:"本次是否有可用于派发的有效硬件信息"`
-	HardwareCheckedAt     string   `json:"hardware_checked_at,omitempty" doc:"上次成功读取硬件清单的时间"`
-	SubscriptionTier      string   `json:"subscription_tier,omitempty" doc:"最近一次官方确认的 Colab 档位"`
-	SubscriptionStatus    string   `json:"subscription_status" doc:"官方订阅查询状态，查询失败不代表免费"`
-	SubscriptionCheckedAt string   `json:"subscription_checked_at,omitempty" doc:"上次成功确认 Colab 档位的时间"`
-	GoogleAIPlan          string   `json:"google_ai_plan,omitempty" doc:"独立的 Google AI 套餐标记，未确认时省略"`
-	GoogleAISource        string   `json:"google_ai_source" doc:"Google AI 套餐来源，manual 或 unknown"`
-	MonthlyCU             int      `json:"monthly_cu,omitempty" doc:"符合条件的套餐每月参考额度，不计入余额"`
-	SuggestedPlan         string   `json:"suggested_plan,omitempty" doc:"推测的套餐，仅供核对"`
-	SuggestionReason      string   `json:"suggestion_reason,omitempty" doc:"套餐推测的依据与限制"`
+	PlanConfidence        string         `json:"plan_confidence,omitempty" doc:"当前判断可信度，unknown、initial、high、manual"`
+	PlanStatus            string         `json:"plan_status,omitempty" doc:"识别状态或疑似套餐变化"`
+	PlanReason            string         `json:"plan_reason,omitempty" doc:"识别依据以及无法确认的原因"`
+	MatchedMonths         int            `json:"matched_months,omitempty" doc:"最近连续匹配同一面额的月数，最多六个月"`
+	NextGrantAt           string         `json:"next_grant_at,omitempty" doc:"预计下次到账日期的参考时刻，UTC，仅供参考"`
+	NextGrantCU           int            `json:"next_grant_cu,omitempty" doc:"预计下次到账额度，未计入余额"`
+	PlanEvidence          []PlanEvidence `json:"plan_evidence,omitempty" doc:"最近三条可能的月度到账记录，按观察时间倒序"`
+	EligibleGPUs          []string       `json:"eligible_gpus" doc:"官方允许的 GPU 系列，null 表示未知，空数组表示无可用系列"`
+	IneligibleGPUs        []string       `json:"ineligible_gpus" doc:"官方明确排除的 GPU 系列"`
+	EligibleTPUs          []string       `json:"eligible_tpus" doc:"官方允许的 TPU 系列"`
+	IneligibleTPUs        []string       `json:"ineligible_tpus" doc:"官方明确排除的 TPU 系列"`
+	HardwareStatus        string         `json:"hardware_status" doc:"最近一次硬件查询状态"`
+	HardwareFresh         bool           `json:"hardware_fresh" doc:"本次是否有可用于派发的有效硬件信息"`
+	HardwareCheckedAt     string         `json:"hardware_checked_at,omitempty" doc:"上次成功读取硬件清单的时间"`
+	SubscriptionTier      string         `json:"subscription_tier,omitempty" doc:"最近一次官方确认的 Colab 档位"`
+	SubscriptionStatus    string         `json:"subscription_status" doc:"官方订阅查询状态，查询失败不代表免费"`
+	SubscriptionCheckedAt string         `json:"subscription_checked_at,omitempty" doc:"上次成功确认 Colab 档位的时间"`
+	GoogleAIPlan          string         `json:"google_ai_plan,omitempty" doc:"独立的 Google AI 套餐标记，未确认时省略"`
+	GoogleAISource        string         `json:"google_ai_source" doc:"Google AI 套餐来源，manual 或 unknown"`
+	MonthlyCU             int            `json:"monthly_cu,omitempty" doc:"符合条件的套餐每月参考额度，不计入余额"`
+	SuggestedPlan         string         `json:"suggested_plan,omitempty" doc:"推测的套餐，仅供核对"`
+	SuggestionReason      string         `json:"suggestion_reason,omitempty" doc:"套餐推测的依据与限制"`
 }
 
 type entitlementCache struct {
+	PlanHistory         int            `json:"plan_history_version,omitempty"`
+	LastRate            float64        `json:"last_cu_rate,omitempty"`
+	LastCount           int            `json:"last_assignment_count,omitempty"`
+	RecentGrants        []PlanEvidence `json:"recent_grants,omitempty"`
+	ConflictAt          string         `json:"grant_conflict_at,omitempty"`
+	pending             grantInterval
 	VerifyOwner         bool     `json:"verify_owner,omitempty"`
 	LastReportedBalance *float64 `json:"last_reported_balance,omitempty"`
 	LastBalanceAt       string   `json:"last_balance_at,omitempty"`
@@ -92,7 +105,7 @@ func (c entitlementCache) observe(info *colab.CCUInfo, now time.Time, probe bool
 		c.VerifyOwner = false
 	}
 	if info != nil && !info.BalanceUnavailable {
-		c.observeBalance(info.CurrentBalance, now, stamp)
+		c.observeBalance(info, now)
 	}
 	c.HardwareStatus = "unavailable"
 	if info != nil && info.Hardware != nil {
@@ -125,35 +138,6 @@ func (c entitlementCache) observe(info *colab.CCUInfo, now time.Time, probe bool
 	return string(raw)
 }
 
-// 只记录同一账号两次官方余额读数之间的净增量。初始余额和手工填写的批次不能证明订阅。
-func (c *entitlementCache) observeBalance(balance float64, now time.Time, stamp string) {
-	if c.LastReportedBalance != nil && recentObservation(c.LastBalanceAt, now, 72*time.Hour) {
-		delta := round4(balance - *c.LastReportedBalance)
-		if delta > 0 {
-			c.IntervalDays = 0
-			if t, ok := core.ParseUTCTimestamp(c.IncreaseAt); ok && c.IncreaseCU == delta {
-				if d := now.Sub(t).Hours() / 24; d >= 26 && d <= 35 {
-					c.IntervalDays = int(d + 0.5)
-				}
-			}
-			c.IncreaseAt, c.IncreaseCU = stamp, delta
-		}
-	}
-	c.LastReportedBalance, c.LastBalanceAt = &balance, stamp
-}
-
-func (c entitlementCache) recurringPlan(now time.Time) (string, string) {
-	if c.IntervalDays < 26 || c.IntervalDays > 35 || !recentObservation(c.IncreaseAt, now, 35*24*time.Hour) {
-		return "", ""
-	}
-	for plan, n := range planQuota {
-		if n > 0 && c.IncreaseCU == float64(n) {
-			return plan, fmt.Sprintf("相隔约 %d 天的两次官方余额净增量均为 %d CU，也可能来自充值或叠加订阅。", c.IntervalDays, n)
-		}
-	}
-	return "", ""
-}
-
 func (a *AccountOut) applyEntitlements(mode, raw, plan string, now time.Time) {
 	v := &AccountEntitlements{GoogleAISource: "unknown", HardwareStatus: "unknown", SubscriptionStatus: "unknown"}
 	a.Entitlements = v
@@ -177,9 +161,7 @@ func (a *AccountOut) applyEntitlements(mode, raw, plan string, now time.Time) {
 	if v.SubscriptionStatus == "ok" && !recentObservation(c.SubscriptionCheckedAt, now, 24*time.Hour) {
 		v.SubscriptionStatus = "unavailable"
 	}
-	if v.GoogleAISource == "unknown" {
-		v.SuggestedPlan, v.SuggestionReason = c.recurringPlan(now)
-	}
+	c.projectPlan(v, now)
 	if !v.HardwareFresh || v.EligibleGPUs == nil && v.IneligibleGPUs == nil {
 		return
 	}

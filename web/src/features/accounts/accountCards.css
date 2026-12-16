@@ -127,7 +127,7 @@
 }
 .plan-name, .plan-hint { justify-content: end; flex-wrap: wrap; overflow-wrap: anywhere; }
 .plan-name { color: var(--nexus-accent); font-weight: 650; font-size: var(--small-type); }
-.plan-name[data-plan="unknown"], .plan-name[data-plan="none"] { color: var(--nexus-secondary); }
+.plan-name:is([data-plan="unknown"], [data-plan="none"], [data-plan="review"]) { color: var(--nexus-secondary); }
 .plan-name svg, .plan-hint svg, .tier-lock svg { flex: none; }
 .plan-name small {
   font-size: var(--detail-type);
@@ -139,7 +139,9 @@
 }
 .plan-hint { gap: .125rem; color: var(--nexus-muted); }
 .plan-hint > span { margin-right: .3rem; }
-.sync-warning, .plan-name[data-plan="suggested"] small { @apply text-amber-800 dark:text-amber-300; }
+.sync-warning, .plan-name[data-plan="review"] small,
+.plan-name[data-plan="suggested"]:not([data-confidence="high"]) small { @apply text-amber-800 dark:text-amber-300; }
+.plan-name[data-confidence="high"] small { color: var(--nexus-accent); }
 .plan-link:is(:hover, :focus-visible) .plan-hint { color: var(--nexus-accent); }
 .account-card button:focus-visible { outline: 2px solid var(--nexus-focus); outline-offset: 2px; }
 .account-body {
