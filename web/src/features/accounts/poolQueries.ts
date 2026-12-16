@@ -1,9 +1,10 @@
 import { computed } from "vue";
 import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/vue-query";
-import { apiFetch } from "@/shared/api/client";
+import { ApiError, apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { isDiscoveredCloud } from "./remoteNode";
+import { setSyncDeadline, syncWaitSeconds } from "./manualSync";
 
 export function useAccountSummary(refetchInterval: number | false = false) {
   return useQuery({
@@ -51,6 +52,7 @@ export function useInvalidatePoolData() {
 }
 
 type Account = components["schemas"]["AccountOut"];
+export const syncAllKey = ["sync-all-accounts"];
 export function useAccountSync(maskMessage: (message?: string | null, account?: Account) => string) {
   const client = useQueryClient();
   const ui = useUiStore();
@@ -61,13 +63,20 @@ export function useAccountSync(maskMessage: (message?: string | null, account?: 
     filters: { mutationKey, status: "pending" },
     select: mutation => mutation.state.variables as string
   });
-  const syncingAccountIds = computed(() => new Set(pending.value));
+  const batches = useMutationState({
+    filters: { mutationKey: syncAllKey, status: "pending" },
+    select: mutation => mutation.state.variables as string[]
+  });
+  const syncingAll = computed(() => batches.value.length > 0);
+  const syncingAccountIds = computed(() => new Set([...pending.value, ...batches.value.flat()]));
   const mutation = useMutation({
     mutationKey,
     mutationFn: (id: string) => apiFetch<components["schemas"]["SyncAccountResult"]>(
       `/api/accounts/${encodeURIComponent(id)}/sync`, { method: "POST" }
     ),
-    onSuccess: (res) => {
+    onMutate: () => Date.now(),
+    onSuccess: (res, id, started) => {
+      setSyncDeadline(id, started + 30_000);
       const safeMsg = maskMessage(res.message, res.account);
       if (res.ccu_info?.balance_unavailable) {
         ui.notify("info", safeMsg || (res.account.cli_managed && !res.account.cli_web_oauth
@@ -77,15 +86,23 @@ export function useAccountSync(maskMessage: (message?: string | null, account?: 
         ui.notify("success", safeMsg || "账号余额与节点已同步");
       }
     },
-    onError: err => {
+    onError: (err, id) => {
       if (err?.name === "AbortError") return;
+      if (err instanceof ApiError && err.retryAfterSeconds) {
+        setSyncDeadline(id, Date.now() + err.retryAfterSeconds * 1000);
+        if (err.status === 429) {
+          ui.notify("info", `请 ${err.retryAfterSeconds} 秒后再同步该账号`, maskMessage(err.message));
+          return;
+        }
+      }
       ui.notify("error", "单号同步失败", maskMessage(err instanceof Error ? err.message : ""));
     },
     onSettled: invalidateAll
   });
   function syncAccount(id: string) {
+    if (syncWaitSeconds(id) || client.isMutating({ mutationKey: syncAllKey })) return;
     if (client.isMutating({ mutationKey, predicate: m => m.state.variables === id })) return;
     mutation.mutate(id);
   }
-  return { syncingAccountIds, syncAccount };
+  return { syncingAccountIds, syncAccount, syncingAll };
 }

@@ -1032,7 +1032,7 @@ func TestR29ACCP2_5PrecisionAndMultiCardAllocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	logged, err := writeBalanceSyncLedgerTx(ctx, tx, "m-acc", 10.0, 9.0, 1.0, 6.0, formatISOUTC(now), t0, nil)
+	logged, err := writeBalanceSyncLedgerTx(ctx, tx, "m-acc", 10.0, 9.0, 1.0, 6.0, formatISOUTC(now), formatISOUTC(now), t0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

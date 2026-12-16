@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"strconv"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/core"
@@ -331,13 +332,22 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		Method:      http.MethodPost,
 		Path:        "/api/accounts/{id}/sync",
 		Summary:     "同步单个账号的官方余额、实时燃速与云端实例",
+		Description: "同一账号每 30 秒可手动同步一次。冷却期间返回 429，Retry-After 响应头为剩余秒数。",
+		Errors:      []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusTooManyRequests, http.StatusBadGateway},
 		Tags:        []string{"账号保险库"},
 	}, func(ctx context.Context, input *accountIDInput) (*struct{ Body SyncAccountResult }, error) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		res, err := svc.SyncAccount(ctx, input.ID, "admin")
+		res, err := svc.syncAccount(ctx, input.ID, "admin", true)
 		if err != nil {
+			if wait, ok := err.(manualSyncCooldown); ok {
+				return nil, huma.ErrorWithHeaders(huma.NewError(http.StatusTooManyRequests, wait.Error()),
+					http.Header{"Retry-After": []string{strconv.Itoa(int(wait))}})
+			}
+			if wait := svc.manualSyncs.remaining(input.ID, svc.now()); wait > 0 && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrAccountFrozen) {
+				return nil, huma.ErrorWithHeaders(mapAccountError(err), http.Header{"Retry-After": []string{strconv.Itoa(wait)}})
+			}
 			return nil, mapAccountError(err)
 		}
 		return &struct{ Body SyncAccountResult }{Body: *res}, nil
@@ -357,7 +367,7 @@ func RegisterRoutes(api huma.API, svc *Service, authSvc *auth.Service) {
 		if _, err := auth.MustAuth(ctx, authSvc, input.Authorization); err != nil {
 			return nil, err
 		}
-		res, err := svc.SyncAllAccounts(ctx, input.Body, "admin")
+		res, err := svc.syncAllAccounts(ctx, input.Body, "admin", true)
 		if err != nil {
 			return nil, mapAccountError(err)
 		}

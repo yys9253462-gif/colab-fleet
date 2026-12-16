@@ -77,6 +77,21 @@ func reconcileLiveCUBalanceTx(
 	recordLedger bool,
 	now time.Time,
 ) (float64, error) {
+	return reconcileSampledCUBalanceTx(ctx, tx, accountID, liveBalance, officialRate, recordLedger, now, now)
+}
+
+// 节点归属、批次和停机抵扣仍以本轮清单处理时间为准。只有官方实扣流水
+// 归回对应的余额采样，避免清单稍晚返回时漏掉本轮刚确认停机或发现的卡。
+func reconcileSampledCUBalanceTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	accountID string,
+	liveBalance float64,
+	officialRate float64,
+	recordLedger bool,
+	now, receivedAt time.Time,
+) (float64, error) {
+	debitISO := formatISOUTC(receivedAt)
 	target := round4(math.Max(0, liveBalance))
 	nowISO := formatISOUTC(now)
 	expiresISO := formatISOUTC(now.AddDate(0, 0, 90))
@@ -124,7 +139,7 @@ func reconcileLiveCUBalanceTx(
 			deltaConsumed := -diff
 			batches.Deduct(deltaConsumed)
 			if recordLedger && curBal > 0 && deltaConsumed > LiveBalanceSyncLedgerMinDelta {
-				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, curBal, target, officialRate, true, now, nowISO)
+				loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, curBal, target, officialRate, true, now, nowISO, debitISO)
 				if err != nil {
 					return 0, err
 				}
@@ -146,7 +161,7 @@ func reconcileLiveCUBalanceTx(
 		}
 		oldBal := round4(math.Max(0, oldBalance))
 		if recordLedger && oldBal > 0 && round4(oldBal-target) > LiveBalanceSyncLedgerMinDelta {
-			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, oldBal, target, officialRate, false, now, nowISO)
+			loggedConsumed, err = recordLiveBalanceDropTx(ctx, tx, accountID, oldBal, target, officialRate, false, now, nowISO, debitISO)
 			if err != nil {
 				return 0, err
 			}
@@ -209,7 +224,7 @@ func recordLiveBalanceDropTx(
 	curBal, target, officialRate float64,
 	fromBatches bool,
 	now time.Time,
-	nowISO string,
+	nowISO, debitISO string,
 ) (float64, error) {
 	deltaConsumed := round4(curBal - target)
 	if curBal <= 0 || deltaConsumed <= LiveBalanceSyncLedgerMinDelta {
@@ -241,10 +256,10 @@ func recordLiveBalanceDropTx(
 	}
 	limit := rate*(elapsed+balancePostingGrace).Hours() + LiveBalanceSyncLedgerMinDelta
 	if delayedCard != nil && deltaConsumed > LiveBalanceSyncLedgerMinDelta && deltaConsumed <= delayedCard.maxAllowed {
-		return writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), delayedCard)
+		return writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, debitISO, formatISOUTC(previous.at), delayedCard)
 	}
 	if deltaConsumed > LiveBalanceSyncLedgerMinDelta && !previous.at.IsZero() && elapsed >= 0 && rate > 0 && deltaConsumed <= limit {
-		return writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, formatISOUTC(previous.at), nil)
+		return writeBalanceSyncLedgerTx(ctx, tx, accountID, curBal, target, deltaConsumed, officialRate, nowISO, debitISO, formatISOUTC(previous.at), nil)
 	}
 	if deltaConsumed > LiveBalanceSyncLedgerMinDelta {
 		if err := writeAccountBalanceAdjustment(ctx, tx, accountID, curBal, target, nowISO); err != nil {
@@ -550,7 +565,7 @@ func writeBalanceSyncLedgerTx(
 	tx *sql.Tx,
 	accountID string,
 	oldBal, newBal, deltaConsumed, officialRate float64,
-	nowISO, previousISO string,
+	nowISO, debitISO, previousISO string,
 	delayedCard *stoppedBillingCandidate,
 ) (float64, error) {
 	var alias string
@@ -795,7 +810,7 @@ func writeBalanceSyncLedgerTx(
 			estMin,
 			cuVal,
 			syncNote,
-			nowISO,
+			debitISO,
 		); err != nil {
 			return 0, err
 		}

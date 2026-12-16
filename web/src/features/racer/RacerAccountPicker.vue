@@ -98,7 +98,7 @@ function accountChannelTag(acc: Account): string {
           </span>
           <LockKeyhole v-else aria-hidden="true" class="account-lock" />
         </button>
-        <HardwareRecheck v-if="denied.length" :checked-at="acc.entitlements?.hardware_checked_at"
+        <HardwareRecheck v-if="denied.length" :account-id="acc.id" :checked-at="acc.entitlements?.hardware_checked_at"
           :pending="syncingAccountIds.has(acc.id)" @sync="emit('sync', acc.id)" />
       </div>
     </div>

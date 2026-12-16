@@ -18,7 +18,8 @@ import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { isAccountCooling } from "../racer/racerAccounts";
 import { gpuEligibility, preferredRaceTier } from "./gpuEligibility";
-import { useAccountSummary, useAccountSync, useInvalidatePoolData } from "./poolQueries";
+import { syncAllKey, useAccountSummary, useAccountSync, useInvalidatePoolData } from "./poolQueries";
+import { setSyncDeadline, syncWaitSeconds } from "./manualSync";
 
 const AccountBatchesModal = defineAsyncComponent(lazyModule("AccountBatchesModal", () => import("./AccountBatchesModal.vue")));
 const AccountFormModal = defineAsyncComponent(lazyModule("AccountFormModal", () => import("./AccountFormModal.vue")));
@@ -63,7 +64,7 @@ let pendingRestore = readPendingOAuth();
 const batchesAccountId = ref("");
 const batchesOpen = ref(false);
 const pendingDeleteAccount = ref<AccountOut | null>(null);
-const { syncingAccountIds, syncAccount } = useAccountSync(maskAccountMessage);
+const { syncingAccountIds, syncAccount, syncingAll } = useAccountSync(maskAccountMessage);
 const clearingCooldownId = ref<string | null>(null);
 
 watch(
@@ -168,12 +169,19 @@ onMounted(() => {
 onUnmounted(() => window.removeEventListener(loginChangedEvent, closeForLoginChange));
 
 const syncAllMutation = useMutation({
-  mutationFn: () =>
+  mutationKey: syncAllKey,
+  mutationFn: (_ids: string[]) =>
     apiFetch<SyncAllResult>("/api/accounts/sync-all", {
       method: "POST",
       body: { include_disabled: false }
     }),
   onSuccess: (res) => {
+    const now = Date.now();
+    for (const item of res.items ?? []) {
+      if ("retry_after_seconds" in item && typeof item.retry_after_seconds === "number") {
+        setSyncDeadline(item.account_id, now + item.retry_after_seconds * 1000);
+      }
+    }
     const safeMsg = maskAccountMessage(res.message);
     if (res.failed > 0) {
       ui.notify("error", res.succeeded > 0 ? "部分账号同步失败" : "批量同步失败", safeMsg);
@@ -240,6 +248,12 @@ const deleteAccountMutation = useMutation({
 });
 
 const accounts = computed(() => accountsQuery.data.value?.items ?? []);
+const syncTargets = computed(() => accounts.value.filter(a => a.status === "active" && a.role !== "storage").map(a => a.id));
+const canSyncAll = computed(() => !syncingAll.value && !syncingAccountIds.value.size && syncTargets.value.some(id => !syncWaitSeconds(id)));
+
+function syncAll() {
+  if (canSyncAll.value && !syncAllMutation.isPending.value) syncAllMutation.mutate(syncTargets.value);
+}
 const batchesAccount = computed(() => accounts.value.find((acc) => acc.id === batchesAccountId.value) ?? null);
 const isSimulationMode = computed(() => accountsQuery.data.value?.mode === "simulation");
 // 入门引导直达现有表单。打开表单本身不会创建授权环境，刷新和返回也不会再次弹窗。
@@ -340,12 +354,12 @@ function viewNodesForAccount(acc: AccountOut): void {
       <div class="account-actions text-xs" role="group" aria-label="账号操作">
         <button
           type="button"
-          :disabled="syncAllMutation.isPending.value"
-          :aria-busy="syncAllMutation.isPending.value"
+          :disabled="!canSyncAll"
+          :aria-busy="syncingAll"
           class="nexus-btn-secondary"
-          @click="syncAllMutation.mutate()"
+          @click="syncAll"
         >
-          <RefreshCw aria-hidden="true" :class="syncAllMutation.isPending.value ? 'animate-spin text-blue-500' : ''" />
+          <RefreshCw aria-hidden="true" :class="syncingAll ? 'animate-spin text-blue-500' : ''" />
           批量同步
         </button>
         <button

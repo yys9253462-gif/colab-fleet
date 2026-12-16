@@ -82,6 +82,7 @@ type Service struct {
 	perAccountTimeout   time.Duration
 	clock               func() time.Time
 
+	manualSyncs       manualSyncLimiter
 	accountSyncs      sync.Map // 仅保存正在同步的账号及其完成通知
 	tokenRefreshes    sync.Map // 仅保存正在刷新 OAuth 访问令牌的账号互斥通知（防临期并发重复刷新）
 	webADCSyncs       sync.Map // 仅保存正在同步网页命令行凭据文件的账号互斥通知（防轮换后并发争抢操作锁）

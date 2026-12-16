@@ -160,7 +160,7 @@ const hardware = computed(() => [
     <template #footer>
       <div class="rights-footer">
         <HardwareRecheck v-if="!fresh || denied.length || unknown.length || rights?.ineligible_tpus?.length"
-          :checked-at="rights?.hardware_checked_at" :pending="syncing" @sync="emit('sync')">
+          :account-id="account.id" :checked-at="rights?.hardware_checked_at" :pending="syncing" @sync="emit('sync')">
           上次同步 ·
         </HardwareRecheck>
         <span v-else><Clock3 class="size-3.5" aria-hidden="true" />上次同步

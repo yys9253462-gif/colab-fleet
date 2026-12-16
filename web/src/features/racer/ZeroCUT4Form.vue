@@ -45,7 +45,7 @@ const selected = computed(() => props.accounts.find((account) => account.id === 
           <option v-for="account in accounts" :key="account.id" :value="account.id">{{ maskAccountAlias(account.alias, ui.privacyMask) }} · 0 CU</option>
         </select>
       </label>
-      <HardwareRecheck v-for="account in denied" :key="account.id" :checked-at="account.entitlements?.hardware_checked_at"
+      <HardwareRecheck v-for="account in denied" :key="account.id" :account-id="account.id" :checked-at="account.entitlements?.hardware_checked_at"
         :pending="syncingAccountIds.has(account.id)" @sync="emit('sync', account.id)">
         {{ maskAccountAlias(account.alias, ui.privacyMask) }} · T4 无权限 ·
       </HardwareRecheck>

@@ -38,11 +38,12 @@ type AccountEntitlements struct {
 }
 
 type entitlementCache struct {
-	PlanHistory         int            `json:"plan_history_version,omitempty"`
-	LastRate            float64        `json:"last_cu_rate,omitempty"`
-	LastCount           int            `json:"last_assignment_count,omitempty"`
-	RecentGrants        []PlanEvidence `json:"recent_grants,omitempty"`
-	ConflictAt          string         `json:"grant_conflict_at,omitempty"`
+	PlanHistory         int               `json:"plan_history_version,omitempty"`
+	LastRate            float64           `json:"last_cu_rate,omitempty"`
+	LastCount           int               `json:"last_assignment_count,omitempty"`
+	RecentGrants        []PlanEvidence    `json:"recent_grants,omitempty"`
+	ConflictAt          string            `json:"grant_conflict_at,omitempty"`
+	DeferredBalance     []deferredBalance `json:"deferred_balance,omitempty"`
 	pending             grantInterval
 	VerifyOwner         bool     `json:"verify_owner,omitempty"`
 	LastReportedBalance *float64 `json:"last_reported_balance,omitempty"`
@@ -88,12 +89,11 @@ func (c entitlementCache) subscriptionDue(now time.Time) bool {
 }
 
 func (c entitlementCache) refreshDue(now time.Time) bool {
-	ttl := hardwareTTL
-	if c.HardwareStatus != "ok" {
-		ttl = time.Hour
-	}
-	if c.HardwareStatus == "unavailable" && (c.SubscriptionStatus == "ok" || c.SubscriptionStatus == "api_disabled" || c.SubscriptionStatus == "permission_denied") {
-		ttl = hardwareTTL
+	// 闲置账号的定期查询独立于排除名单的有效期，名单过期后按未知放行。
+	ttl := time.Hour
+	stableSubscription := c.SubscriptionStatus == "ok" || c.SubscriptionStatus == "api_disabled" || c.SubscriptionStatus == "permission_denied"
+	if c.HardwareStatus == "ok" || (c.HardwareStatus == "unavailable" && stableSubscription) {
+		ttl = 12 * time.Hour
 	}
 	return c.subscriptionDue(now) || !recentObservation(c.AttemptedAt, now, ttl)
 }

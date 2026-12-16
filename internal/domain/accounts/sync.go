@@ -122,7 +122,11 @@ func (s *Service) resolveSystemDefaultProxy(ctx context.Context) (string, error)
 }
 
 // SyncAccount 同步指定账号的谷歌官方计算单元余额、小时燃速与活跃云端协作实例。
-func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (result *SyncAccountResult, resultErr error) {
+func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (*SyncAccountResult, error) {
+	return s.syncAccount(ctx, accountID, actor, false)
+}
+
+func (s *Service) syncAccount(ctx context.Context, accountID, actor string, manual bool) (result *SyncAccountResult, resultErr error) {
 	var alias, status, email string
 	err := s.store.SQL.QueryRowContext(
 		ctx,
@@ -137,6 +141,11 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	}
 	if status != "active" {
 		return nil, fmt.Errorf("%w（当前状态：%s）", ErrAccountFrozen, status)
+	}
+	if manual {
+		if err := s.manualSyncs.begin(accountID, s.now()); err != nil {
+			return nil, err
+		}
 	}
 
 	mode := s.ResolveRuntimeMode(ctx)
@@ -502,7 +511,8 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		}
 
 		// 余额对齐与真实降幅 > 0.005 CU 自动记账（前缀「谷歌官方账单余额同步实扣」）。
-		loggedConsumed, err = reconcileLiveCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now)
+		// 扣费与审计必须使用同一个余额采样时刻。会话清单可能在数秒后才返回。
+		loggedConsumed, err = reconcileSampledCUBalanceTx(ctx, tx, accountID, ccuInfo.CurrentBalance, officialRate, true, now, receivedAt)
 		if err != nil {
 			return err
 		}

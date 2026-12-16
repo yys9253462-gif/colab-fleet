@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { RefreshCw } from "lucide-vue-next";
+import { computed } from "vue";
 import { formatDateTime } from "@/shared/utils/format";
+import { syncWaitSeconds } from "./manualSync";
 
-defineProps<{ checkedAt?: string; pending: boolean }>();
+const props = defineProps<{ accountId: string; checkedAt?: string; pending: boolean }>();
+const wait = computed(() => syncWaitSeconds(props.accountId));
 defineEmits<{ sync: [] }>();
 </script>
 
@@ -14,8 +17,8 @@ defineEmits<{ sync: [] }>();
       <time v-if="checkedAt" class="num-tabular" :datetime="checkedAt">{{ formatDateTime(checkedAt) }}</time>
       <template v-else>未知</template>
     </span>
-    <button type="button" :disabled="pending" :aria-busy="pending" @click="$emit('sync')">
-      <RefreshCw aria-hidden="true" class="size-3.5" :class="{ 'motion-safe:animate-spin': pending }" />立即重新核对
+    <button type="button" :disabled="pending || wait > 0" :aria-busy="pending" @click="$emit('sync')">
+      <RefreshCw aria-hidden="true" class="size-3.5" :class="{ 'motion-safe:animate-spin': pending }" />{{ wait ? `${wait} 秒后核对` : "立即重新核对" }}
     </button>
   </div>
 </template>

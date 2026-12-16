@@ -97,8 +97,24 @@ func TestHardwareTwoHourExpiryAndPeriodicRefresh(t *testing.T) {
 		t.Error("排除名单 2 小时后仍在拦截")
 	}
 	p.info.Hardware = &colab.HardwareEligibility{EligibleGPUs: []string{"H100"}}
+	for _, elapsed := range []time.Duration{0, 10*time.Hour - time.Second} {
+		*now = now.Add(elapsed)
+		if err := s.refreshDueEntitlements(t.Context()); err != nil || p.calls != 1 || p.lists != 1 {
+			t.Fatalf("排除名单过期不应提前刷新，12 小时内调用用量 %d 次、清单 %d 次：%v", p.calls, p.lists, err)
+		}
+	}
+	*now = now.Add(time.Second)
 	if err := s.refreshDueEntitlements(t.Context()); err != nil || p.calls != 2 || p.lists != 1 {
-		t.Error("后台未按两小时刷新硬件信息，或多做了清单请求", err)
+		t.Error("后台未按 12 小时刷新硬件信息，或多做了清单请求", err)
+	}
+}
+func TestUnavailableHardwareRefreshInterval(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, status := range []string{"ok", "api_disabled", "permission_denied"} {
+		c := decodeEntitlements(entitlementCache{}.observe(&colab.CCUInfo{SubscriptionTier: "pro", SubscriptionStatus: status}, now, true))
+		if c.refreshDue(now.Add(2*time.Hour)) || c.refreshDue(now.Add(12*time.Hour-time.Second)) || !c.refreshDue(now.Add(12*time.Hour)) {
+			t.Errorf("硬件不可用、订阅状态为 %s 时应每 12 小时刷新", status)
+		}
 	}
 }
 func TestRacerPermissionRefreshUsesAccountLock(t *testing.T) {

@@ -1,5 +1,6 @@
 """使用临时演练服务核对账号权益、筛选、快捷申请和手动确认套餐。"""
 
+import re
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -41,6 +42,54 @@ def eligibility_summary(api, headers):
 
 
 class AccountEntitlementsTest(unittest.TestCase):
+    def test_manual_sync_cooldown_across_pages(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            view = eligibility_summary(api, headers)
+            target = view["items"][0]
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                page.clock.install()
+                pending = []
+                page.route(origin + "/api/accounts", lambda route: route.fulfill(json=view))
+                page.route(origin + "/api/accounts/*/sync", lambda route: pending.append(route))
+                page.goto(origin + "/#/accounts")
+                cards = page.locator(".account-card")
+                check = cards.first.locator(".hardware-recheck button")
+                with page.expect_request("**/api/accounts/*/sync"):
+                    check.click()
+                pending[0].fulfill(json=dict(account=target, message="已同步"))
+                expect(check).to_have_text(re.compile(r"^([12]\d|30) 秒后核对$"))
+                expect(check).to_be_disabled()
+                expect(cards.first.locator(".action-group button").nth(1)).to_be_disabled()
+                expect(cards.nth(1).get_by_role("button", name="同步", exact=True)).to_be_enabled()
+                cards.first.get_by_role("button", name="查看账号权益").click()
+                expect(page.get_by_role("dialog").locator(".hardware-recheck button")).to_be_disabled()
+                page.keyboard.press("Escape")
+                page.evaluate("id => location.hash = '/racer?account=' + id + '&gpu=H100-80GB&single=1'", target["id"])
+                recheck = page.locator(".hardware-recheck button").first
+                expect(page.get_by_role("button", name="提交单次申请", exact=True)).to_be_visible()
+                expect(recheck).to_be_disabled()
+                self.assertEqual(len(pending), 1)
+                page.evaluate("location.hash = '/accounts'")
+                expect(check).to_be_disabled()
+                page.reload()
+                recheck = check
+                with page.expect_request("**/api/accounts/*/sync"):
+                    recheck.click()
+                pending[1].fulfill(status=429, headers={"Retry-After": "7"}, json=dict(detail="请稍后重试"))
+                expect(recheck).to_have_text("7 秒后核对")
+                expect(recheck).to_be_disabled()
+                page.clock.fast_forward(3000)
+                expect(recheck).to_have_text(re.compile(r"^[34] 秒后核对$"))
+                page.clock.fast_forward(4000)
+                expect(recheck).to_have_text("立即重新核对")
+                expect(recheck).to_be_enabled()
+                self.assertEqual(len(pending), 2)
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1"))
+            finally:
+                context.close()
+
     def test_recheck_denial_and_expired_inventory(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, _):
             view = eligibility_summary(api, headers)

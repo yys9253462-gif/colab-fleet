@@ -376,7 +376,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** 同步单个账号的官方余额、实时燃速与云端实例 */
+        /**
+         * 同步单个账号的官方余额、实时燃速与云端实例
+         * @description 同一账号每 30 秒可手动同步一次。冷却期间返回 429，Retry-After 响应头为剩余秒数。
+         */
         post: operations["sync-account"];
         delete?: never;
         options?: never;
@@ -6048,6 +6051,11 @@ export interface components {
             logged_cu_consumed: number;
             /** @description 是否同步成功 */
             ok: boolean;
+            /**
+             * Format: int64
+             * @description 本账号再次手动同步前的剩余秒数
+             */
+            retry_after_seconds?: number;
             /** @description 是否按规则跳过 */
             skipped: boolean;
             /** @description 账号状态 */
@@ -7420,8 +7428,62 @@ export interface operations {
                     "application/json": components["schemas"]["SyncAccountResult"];
                 };
             };
-            /** @description Error */
-            default: {
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ErrorModel"];
+                };
+            };
+            /** @description Bad Gateway */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

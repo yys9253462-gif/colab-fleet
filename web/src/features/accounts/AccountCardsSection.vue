@@ -8,6 +8,7 @@ import {
 import AccountOrbit from "./AccountOrbit.vue";
 import AccountEntitlements from "./AccountEntitlements.vue";
 import HardwareRecheck from "./HardwareRecheck.vue";
+import { syncWaitSeconds } from "./manualSync";
 import { accountPlan, googlePlans, matchesPlanFilter } from "./accountPlans";
 import { deniedFamilies, gpuEligibility, gpuFamilies, preferredRaceTier } from "./gpuEligibility";
 import AccountMoreActions from "./AccountMoreActions.vue";
@@ -528,7 +529,7 @@ function formatRunwayHours(cu: number, rate: number): string {
               </div>
               <div v-else class="account-message"><Clock3 /><span>当前余额为零，暂无付费显卡可用时长。</span></div>
             </template>
-            <HardwareRecheck v-if="acc.role !== 'storage' && denied.length"
+            <HardwareRecheck v-if="acc.role !== 'storage' && denied.length" :account-id="acc.id"
               :checked-at="acc.entitlements?.hardware_checked_at" :pending="syncingAccountIds.has(acc.id)"
               @sync="emit('sync', acc.id)">
               <span v-if="!acc.cu_balance_reported || acc.cu_balance <= 0">{{ denied.join("、") }} 无权限 · </span>
@@ -555,10 +556,12 @@ function formatRunwayHours(cu: number, rate: number): string {
               <RotateCcw :class="{ 'animate-spin': clearingCooldownId === acc.id }" />解除冷却
             </button>
             <button
-              type="button" :disabled="syncingAccountIds.has(acc.id)" :aria-busy="syncingAccountIds.has(acc.id)"
+              type="button" :disabled="syncingAccountIds.has(acc.id) || syncWaitSeconds(acc.id) > 0" :aria-busy="syncingAccountIds.has(acc.id)"
               @click="emit('sync', acc.id)"
             >
-              <RefreshCw :class="{ 'animate-spin text-nexus-accent': syncingAccountIds.has(acc.id) }" />同步
+              <RefreshCw :class="{ 'animate-spin text-nexus-accent': syncingAccountIds.has(acc.id) }" />
+              <span v-if="syncWaitSeconds(acc.id)" class="num-tabular">{{ syncWaitSeconds(acc.id) }}秒<span class="sr-only">后同步</span></span>
+              <template v-else>同步</template>
             </button>
             <button type="button" @click="emit('batches', acc)"><Clock3 />批次</button>
             <button type="button" @click="emit('edit', acc)"><Pencil />编辑</button>

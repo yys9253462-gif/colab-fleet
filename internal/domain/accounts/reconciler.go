@@ -22,6 +22,10 @@ const batchSyncMaxConcurrency = 3
 
 // SyncAllAccounts 并发限流一键批量同步多个账号（单号异常与超时严格隔离）。
 func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, actor string) (*SyncAllResult, error) {
+	return s.syncAllAccounts(ctx, input, actor, false)
+}
+
+func (s *Service) syncAllAccounts(ctx context.Context, input SyncAllInputBody, actor string, manual bool) (*SyncAllResult, error) {
 	start := time.Now()
 	mode := string(s.ResolveRuntimeMode(ctx))
 
@@ -103,13 +107,15 @@ func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 			callCtx, cancel := context.WithTimeout(ctx, s.perAccountTimeout)
 			defer cancel()
 
-			res, syncErr := s.SyncAccount(callCtx, row.id, actor)
+			res, syncErr := s.syncAccount(callCtx, row.id, actor, manual)
 			if syncErr != nil {
 				bal := round4(row.bal)
+				_, cooling := syncErr.(manualSyncCooldown)
 				items[i] = SyncAllItem{
 					AccountID: row.id,
 					Alias:     row.alias,
-					OK:        false,
+					OK:        cooling,
+					Skipped:   cooling,
 					CUBalance: &bal,
 					Status:    row.status,
 					Error:     colab.RedactSecrets(syncErr.Error()),
@@ -131,7 +137,12 @@ func (s *Service) SyncAllAccounts(ctx context.Context, input SyncAllInputBody, a
 	wg.Wait()
 
 	succeeded, failed, skipped := 0, 0, 0
-	for _, item := range items {
+	now := s.now()
+	for i, item := range items {
+		if manual {
+			// 等最后一个账号完成后统一计算，避免把长批次中的等待时间重复加给前面的账号。
+			items[i].RetryAfterSeconds = s.manualSyncs.remaining(item.AccountID, now)
+		}
 		switch {
 		case item.Skipped:
 			skipped++

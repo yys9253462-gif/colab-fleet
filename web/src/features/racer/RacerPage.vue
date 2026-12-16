@@ -1102,7 +1102,7 @@ function deployWonTask(task: RacerTaskOut): void {
                 </option>
               </select>
             </label>
-            <HardwareRecheck v-if="singleSelected && singleExcluded.length"
+            <HardwareRecheck v-if="singleSelected && singleExcluded.length" :account-id="singleSelected.id"
               :checked-at="singleSelected.entitlements?.hardware_checked_at" :pending="syncingAccountIds.has(singleSelected.id)"
               @sync="syncAccount(singleSelected.id)">
               <span class="text-amber-700 dark:text-amber-300">{{ singleExcluded.join("、") }} 无权限 · </span>
@@ -1325,7 +1325,7 @@ function deployWonTask(task: RacerTaskOut): void {
             @clear-history="confirmClearTasksOpen = true"
           >
             <template #retry-recheck="{ taskId }">
-              <HardwareRecheck v-for="acc in retryBlocks.restricted[taskId]" :key="acc.id"
+              <HardwareRecheck v-for="acc in retryBlocks.restricted[taskId]" :key="acc.id" :account-id="acc.id"
                 :checked-at="acc.entitlements?.hardware_checked_at" :pending="syncingAccountIds.has(acc.id)"
                 @sync="syncAccount(acc.id)">
                 {{ maskAccountAlias(acc.alias, ui.privacyMask) }} ·

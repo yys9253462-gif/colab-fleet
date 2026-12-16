@@ -234,15 +234,16 @@ type SyncAllInputBody struct {
 
 // SyncAllItem 描述批量同步中单个账号的执行结果。
 type SyncAllItem struct {
-	AccountID        string   `json:"account_id" doc:"账号标识"`
-	Alias            string   `json:"alias" doc:"账号别名"`
-	OK               bool     `json:"ok" doc:"是否同步成功"`
-	Skipped          bool     `json:"skipped" doc:"是否按规则跳过"`
-	CUBalance        *float64 `json:"cu_balance,omitempty" doc:"同步后的最新可用余额"`
-	Status           string   `json:"status" doc:"账号状态"`
-	SyncedNodesCount int      `json:"synced_nodes_count" doc:"活跃云端节点数量"`
-	LoggedCUConsumed float64  `json:"logged_cu_consumed" doc:"本次自动记录的实扣消耗"`
-	Error            string   `json:"error,omitempty" doc:"失败或跳过原因（已脱敏）"`
+	RetryAfterSeconds int      `json:"retry_after_seconds,omitempty" doc:"本账号再次手动同步前的剩余秒数"`
+	AccountID         string   `json:"account_id" doc:"账号标识"`
+	Alias             string   `json:"alias" doc:"账号别名"`
+	OK                bool     `json:"ok" doc:"是否同步成功"`
+	Skipped           bool     `json:"skipped" doc:"是否按规则跳过"`
+	CUBalance         *float64 `json:"cu_balance,omitempty" doc:"同步后的最新可用余额"`
+	Status            string   `json:"status" doc:"账号状态"`
+	SyncedNodesCount  int      `json:"synced_nodes_count" doc:"活跃云端节点数量"`
+	LoggedCUConsumed  float64  `json:"logged_cu_consumed" doc:"本次自动记录的实扣消耗"`
+	Error             string   `json:"error,omitempty" doc:"失败或跳过原因（已脱敏）"`
 }
 
 // SyncAllResult 描述批量同步的整体统计。

@@ -129,6 +129,7 @@ type Service struct {
 	onTaskFinished       func(accountIDs []string)
 	onTaskFinishedCtx    func(ctx context.Context, accountIDs []string)
 	permissionRefresh    func(context.Context, string) error
+	permissionWarnings   map[permissionWarningKey]time.Time
 	sessionValidator     func(ctx context.Context, sessionHash string) bool
 
 	// nowFunc 允许单元测试推进时钟以验证代理冷却退避与心跳超时逻辑。

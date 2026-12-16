@@ -8,6 +8,7 @@ import * as vue from "vue";
 import { parse as parseSfc, compileTemplate } from "vue/compiler-sfc";
 import { renderToString } from "vue/server-renderer";
 import * as formatUtil from "../src/shared/utils/format.ts";
+import * as manualSync from "../src/features/accounts/manualSync.ts";
 import * as accountPlans from "../src/features/accounts/accountPlans.ts";
 import * as gpuEligibility from "../src/features/accounts/gpuEligibility.ts";
 import * as racerAccounts from "../src/features/racer/racerAccounts.ts";
@@ -100,6 +101,7 @@ function runTranspiled(code, imports = {}, globals = {}) {
     exports,
     require(name) {
       if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "./manualSync") return manualSync;
       if (name === "./accountPlans") return accountPlans;
       if (name === "./gpuEligibility" || name === "../accounts/gpuEligibility") return gpuEligibility;
       if (name === "lucide-vue-next") return iconProxy;
@@ -227,7 +229,7 @@ test("1651-P1-1：isAccountCooling 识别冷却截止时间并贯通账号页、
           "ui", "displayAlias", "statusCounts", "statusFilter", "filteredAccounts", "cards",
           "canQuickRaceAccount", "quickRaceDisabledTitle", "hasActiveFilter", "searchKeyword",
           "sortBy", "maxBalanceRef", "balancePercent", "balanceBarTone", "formatRunwayHours",
-          "formatAccountLastError", "TIER_LABEL", "resetFilters"
+          "formatAccountLastError", "TIER_LABEL", "resetFilters", "syncWaitSeconds"
         ],
         {
           vue: { ...vue, onBeforeUnmount: () => {} },

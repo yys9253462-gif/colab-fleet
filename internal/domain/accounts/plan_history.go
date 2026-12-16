@@ -22,28 +22,25 @@ type planPosting struct {
 	at        time.Time
 	paid      float64
 	uncertain bool
+	// 仅用于识别 v2.2.48 的延迟落账，来自带采样时间和实扣额的同步审计。
+	auditEnd time.Time
 }
 
 func (s *Service) planPostings(ctx context.Context, id string, from, to time.Time) ([]planPosting, error) {
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT created_at,cu_consumed,balance_adjustment_cu,note
  FROM ledger_records WHERE account_id=? AND mode='live' AND created_at>=? AND created_at<?
- AND (balance_adjustment_cu<>0 OR cu_consumed<>0) ORDER BY created_at DESC LIMIT 24001`,
+ AND (balance_adjustment_cu<>0 OR cu_consumed<>0) ORDER BY created_at DESC`,
 		id, from.UTC().AddDate(0, 0, -1).Format(time.DateOnly), to.UTC().AddDate(0, 0, 2).Format(time.DateOnly))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []planPosting{}
-	n := 0
 	for rows.Next() {
 		var stamp, note string
 		var paid, adjust float64
 		if err := rows.Scan(&stamp, &paid, &adjust, &note); err != nil {
 			return nil, err
-		}
-		n++
-		if n > 24000 {
-			return []planPosting{{at: to, uncertain: true}}, nil
 		}
 		at, ok := parseISOUTC(stamp)
 		if !ok || !at.After(from) || at.After(to) {
@@ -52,7 +49,7 @@ func (s *Service) planPostings(ctx context.Context, id string, from, to time.Tim
 		// 同步实扣只在两次证据中间出现独立扣款时使用。停机估算、冲回、
 		// 原因未明的余额调整及其他账务修正均不当作实际使用量或官方过期。
 		clean := adjust == 0 && paid > 0 && strings.HasPrefix(note, LiveBalanceSyncLedgerNotePrefix)
-		out = append(out, planPosting{at, paid, !clean})
+		out = append(out, planPosting{at: at, paid: paid, uncertain: !clean})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -60,18 +57,45 @@ func (s *Service) planPostings(ctx context.Context, id string, from, to time.Tim
 	return out, nil
 }
 
+// 旧版对账单独记录了采样时刻、同步完成时刻和该次实扣总额。仅当两者之间
+// 恰好有同一结算时刻、合计金额完全相符的实扣，才将其归回这一采样，不按秒数猜测。
+func previousDebit(from time.Time, events []planPosting) time.Time {
+	for _, audit := range events {
+		if audit.auditEnd.IsZero() || !audit.at.Equal(from) {
+			continue
+		}
+		var at time.Time
+		var amount float64
+		for _, post := range events {
+			if !post.auditEnd.IsZero() || !post.at.After(from) || post.at.After(audit.auditEnd) {
+				continue
+			}
+			if post.uncertain || (!at.IsZero() && !post.at.Equal(at)) {
+				return time.Time{}
+			}
+			at = post.at
+			amount += post.paid
+		}
+		if round4(amount) == round4(audit.paid) {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
 func intervalCost(from, to time.Time, events []planPosting) grantInterval {
+	previous := previousDebit(from, events)
 	var r grantInterval
 	for _, e := range events {
-		if !e.at.After(from) || e.at.After(to) {
+		if !e.auditEnd.IsZero() || !e.at.After(from) || e.at.After(to) {
 			continue
 		}
 		if e.uncertain {
 			r.uncertain = true
 			continue
 		}
-		// 同一轮结算的时间可能早于写审计的时刻，留出边界，不重复加回。
-		if to.Sub(e.at) > time.Minute {
+		// 两端的同步实扣已反映在对应余额中，仅累加中间的独立实扣。
+		if e.at.Before(to) && !e.at.Equal(previous) {
 			r.paid += e.paid
 		}
 	}
@@ -80,9 +104,8 @@ func intervalCost(from, to time.Time, events []planPosting) grantInterval {
 
 func (s *Service) planAudit(ctx context.Context, id string, from, to time.Time, history bool) ([]planSample, []planPosting, time.Time, error) {
 	kinds := "'account.batch_add','account.batch_deleted','account.registered_email_changed','account.reauthorize'"
-	if history {
-		kinds += ",'account.sync_live'"
-	}
+	// 实时查询同样需要上期的同步回执，以便跨版本核对最后一笔旧流水。
+	kinds += ",'account.sync_live'"
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT action,created_at,metadata_json FROM audit_logs
  WHERE resource=? AND status='ok' AND action IN (`+kinds+`) AND created_at>=? AND created_at<?
  ORDER BY created_at DESC LIMIT 280000`, id, from.UTC().AddDate(0, 0, -1).Format(time.DateOnly), to.UTC().AddDate(0, 0, 2).Format(time.DateOnly))
@@ -116,14 +139,20 @@ func (s *Service) planAudit(ctx context.Context, id string, from, to time.Time, 
 				Rate        float64  `json:"consumption_rate_hourly"`
 				Count       int      `json:"assignments_count"`
 				At          string   `json:"observed_at"`
+				Paid        float64  `json:"logged_cu_consumed"`
 			}
 			if json.Unmarshal([]byte(body), &obs) != nil || obs.Unavailable || obs.Amount == nil || *obs.Amount < 0 {
 				continue
 			}
 			if observed, valid := parseISOUTC(obs.At); valid && !observed.After(at) {
+				if obs.Paid > 0 && observed.Before(at) && (history || observed.Equal(from)) {
+					markers = append(markers, planPosting{at: observed, paid: obs.Paid, auditEnd: at})
+				}
 				at = observed
 			}
-			samples = append(samples, planSample{at.UTC().Truncate(time.Second), *obs.Amount, obs.Rate, obs.Count})
+			if history {
+				samples = append(samples, planSample{at.UTC().Truncate(time.Second), *obs.Amount, obs.Rate, obs.Count})
+			}
 		}
 	}
 	return samples, markers, boundary, rows.Err()
@@ -150,8 +179,10 @@ func (s *Service) replayPlanHistory(ctx context.Context, id string, c *entitleme
 	}
 	old, valid := parseISOUTC(c.IncreaseAt)
 	legacy := valid && old.After(latest) && recentObservation(c.IncreaseAt, now, 35*24*time.Hour) && grantPlan(c.IncreaseCU) != ""
-	if t, ok := parseISOUTC(c.LastBalanceAt); ok && !t.Before(latest) && t.After(from) && !t.After(now) && c.LastReportedBalance != nil && !legacy {
+	if t, ok := parseISOUTC(c.LastBalanceAt); ok && t.After(boundary) && t.After(from) && !t.After(now) && c.LastReportedBalance != nil && !legacy {
+		// 上次历史回放超时时，新审计可能已经晚于缓存中的闲置采样。
 		samples = append(samples, planSample{t, *c.LastReportedBalance, c.LastRate, c.LastCount})
+		slices.SortFunc(samples, func(a, b planSample) int { return a.at.Compare(b.at) })
 	}
 	// 仅读取有正向变动的窗口。即使频繁调整余额，单账号回放也至多查最近 24 个窗口。
 	begin := 0
@@ -228,26 +259,84 @@ func (s *Service) replayPlanHistory(ctx context.Context, id string, c *entitleme
 	return nil
 }
 
+// 暂存无法核对的那次余额读数。下一次同步可能已经继续扣费，不能把两段
+// 用量并成一次估算。连续失败也按采样顺序重试，不保存原始响应。
+type deferredBalance struct {
+	At      string  `json:"at"`
+	Balance float64 `json:"balance"`
+	Rate    float64 `json:"rate"`
+	Count   int     `json:"count"`
+}
+
+func (s *Service) readPlanInterval(ctx context.Context, id string, c *entitlementCache, amount float64, now time.Time) error {
+	last, ok := parseISOUTC(c.LastBalanceAt)
+	if !ok || c.LastReportedBalance == nil || amount <= *c.LastReportedBalance || !now.After(last) || now.Sub(last) > maxGrantWindow {
+		return nil
+	}
+	_, markers, boundary, err := s.planAudit(ctx, id, last, now, false)
+	if err != nil {
+		return err
+	}
+	if boundary.After(last) {
+		c.pending.uncertain = true
+		return nil
+	}
+	entries, err := s.planPostings(ctx, id, last, now)
+	if err != nil {
+		return err
+	}
+	c.pending = intervalCost(last, now, append(markers, entries...))
+	return nil
+}
+
 func (s *Service) observeEntitlements(ctx context.Context, id string, c entitlementCache, info *colab.CCUInfo, now time.Time, probe bool) string {
 	if info != nil && c.VerifyOwner {
 		c.PlanHistory = 1
+		c.DeferredBalance = nil
 	}
-	if info != nil && !info.BalanceUnavailable {
+	if info == nil || info.BalanceUnavailable {
+		return c.observe(info, now, probe)
+	}
+	deferReading := func() string {
+		// 连续异常也不能跨过中间读数合并增额。极端情况下只保留最近 64 条，
+		// 用第一条重新建立基线，不对已缺失的区间作推测。
+		if len(c.DeferredBalance) >= 64 {
+			c.LastReportedBalance = nil
+			c.DeferredBalance = c.DeferredBalance[len(c.DeferredBalance)-63:]
+		}
+		c.DeferredBalance = append(c.DeferredBalance, deferredBalance{formatISOUTC(now), info.CurrentBalance, info.ConsumptionRateHourly, info.AssignmentsCount})
+		// 硬件清单和订阅照常更新，实际余额、对账仍由原同步路径处理。
+		onlyRights := *info
+		onlyRights.BalanceUnavailable = true
+		slog.Warn("套餐证据暂时无法读取，保留原余额采样并在下次同步重试")
+		return c.observe(&onlyRights, now, probe)
+	}
+	if c.PlanHistory == 0 {
 		read, done := context.WithTimeout(ctx, 3*time.Second)
-		defer done()
-		if err := s.replayPlanHistory(read, id, &c, now); err != nil {
-			slog.Warn("账号套餐历史暂时不可用，将在下轮重新核对")
-			c.pending.uncertain = true
+		err := s.replayPlanHistory(read, id, &c, now)
+		done()
+		if err != nil {
+			return deferReading()
 		}
-		if last, ok := parseISOUTC(c.LastBalanceAt); ok && c.LastReportedBalance != nil && info.CurrentBalance > *c.LastReportedBalance && now.Sub(last) <= maxGrantWindow {
-			_, markers, boundary, err := s.planAudit(read, id, last, now, false)
-			entries, e := s.planPostings(read, id, last, now)
-			if err != nil || e != nil || boundary.After(last) {
-				c.pending.uncertain = true
-			} else if !c.pending.uncertain {
-				c.pending = intervalCost(last, now, append(markers, entries...))
+	}
+	// 本轮区间补算共享一个预算，避免连续失败后长时间占用账号锁。
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for len(c.DeferredBalance) > 0 {
+		retry := c.DeferredBalance[0]
+		at, valid := parseISOUTC(retry.At)
+		last, _ := parseISOUTC(c.LastBalanceAt)
+		// 历史回放可能已经从同步审计中补齐该笔，不重复追加。
+		if valid && at.After(last) && !at.After(now) {
+			if err := s.readPlanInterval(ctx, id, &c, retry.Balance, at); err != nil {
+				return deferReading()
 			}
+			c.observeBalance(&colab.CCUInfo{CurrentBalance: retry.Balance, ConsumptionRateHourly: retry.Rate, AssignmentsCount: retry.Count}, at)
 		}
+		c.DeferredBalance = c.DeferredBalance[1:]
+	}
+	if err := s.readPlanInterval(ctx, id, &c, info.CurrentBalance, now); err != nil {
+		return deferReading()
 	}
 	return c.observe(info, now, probe)
 }
