@@ -146,6 +146,7 @@ func New(ctx context.Context, settings core.Settings) (*Application, error) {
 	clustered := isClusteredRuntime(store, settings)
 	racerSvc := racer.NewService(store, vault, evBus, settings.Mode, bridge, proxyAdapter)
 	racerSvc.SetClustered(clustered)
+	racerSvc.SetPermissionRefresh(accSvc.RefreshRacerPermissions)
 	// racer.MountSSE 默认在未覆盖 sessionValidator 时直接调用 authSvc.VerifySessionHash，
 	// 从而精确区分“确认会话失效（立即断流）”与“瞬时数据库超时（连续 2 次失败才断流）”，避免通过单 bool 钩子把瞬时库错折算成误踢。
 	lifetime, cancelRemote := context.WithCancel(ctx)

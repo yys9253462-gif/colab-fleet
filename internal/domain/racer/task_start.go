@@ -20,6 +20,21 @@ func (s *Service) StartTask(ctx context.Context, req StartRacerRequest, actor st
 	return s.startTask(ctx, req, actor, false)
 }
 
+// 事务前后使用相同的拒绝条件与逐账号说明。公开授权和占用冲突仍优先返回原错误类型。
+func (a accountAvailability) startError(req StartRacerRequest, eligible int) error {
+	selected := len(req.AccountIDs)
+	if (req.MultiRegionEnabled || selected > 1) && selected > 0 && len(a.publicOnly) > 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidRacerInput, a.reason(req.ZeroCUT4))
+	}
+	if a.occupied && (selected > 0 || eligible == 0 && a.cooling == 0) {
+		return fmt.Errorf("%w: %s。请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, a.reason(req.ZeroCUT4))
+	}
+	if eligible == 0 {
+		return fmt.Errorf("%w: %s", ErrInvalidRacerInput, a.reason(req.ZeroCUT4))
+	}
+	return nil
+}
+
 func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor string, retried bool) (RacerTaskOut, error) {
 	select {
 	case <-s.ShutdownCh():
@@ -109,7 +124,6 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		}
 		// 外部网络探测已在锁外完成；后续入锁与入事务仅凭 vacancy.verified / vacancy.failed 做零网络一致性复核。
 		vacancy.provider = nil
-		vacancy.reasons = nil
 	}
 
 	// 进程内互斥临界区：将并发上限校验、3 秒同参防重、单账号在途冲突检查与原子落库合并为严格串行操作，
@@ -189,17 +203,8 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 	if err != nil {
 		return RacerTaskOut{}, fmt.Errorf("检查候选算力账号失败: %w", err)
 	}
-	if (req.MultiRegionEnabled || len(reqAccSet) > 1) && len(reqAccSet) > 0 && len(skipped.publicOnly) > 0 {
-		return RacerTaskOut{}, fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发，且只选择一个公开授权账号", ErrInvalidRacerInput)
-	}
-	if len(skipped.occupied) > 0 && (len(reqAccSet) > 0 || len(eligible) == 0 && skipped.cooling == 0) {
-		return RacerTaskOut{}, vacancy.conflict(skipped.occupied)
-	}
-	if len(eligible) == 0 {
-		if skipped.cooling > 0 {
-			return RacerTaskOut{}, fmt.Errorf("%w: 当前暂无可用的空闲算力账号（%d 个处于限流冷却期），请先解除冷却或稍后重试", ErrInvalidRacerInput, skipped.cooling)
-		}
-		return RacerTaskOut{}, fmt.Errorf("%w: %s", ErrInvalidRacerInput, skipped.reason(req.ZeroCUT4))
+	if err := skipped.startError(req, len(eligible)); err != nil {
+		return RacerTaskOut{}, err
 	}
 	if conflictAcc, conflict := findRunningAccountConflict(runningSets, reqAccSet, skipped.publicOnly); conflict {
 		if conflictAcc != "" {
@@ -274,17 +279,8 @@ func (s *Service) startTask(ctx context.Context, req StartRacerRequest, actor st
 		if err != nil {
 			return fmt.Errorf("事务内复核候选算力账号失败: %w", err)
 		}
-		if (req.MultiRegionEnabled || len(reqAccSet) > 1) && len(reqAccSet) > 0 && len(txSkipped.publicOnly) > 0 {
-			return fmt.Errorf("%w: 通过公开 Colab API 申请时请关闭多地区并发，且只选择一个公开授权账号", ErrInvalidRacerInput)
-		}
-		if len(txSkipped.occupied) > 0 && (len(reqAccSet) > 0 || len(txEligible) == 0 && txSkipped.cooling == 0) {
-			return vacancy.conflict(txSkipped.occupied)
-		}
-		if len(txEligible) == 0 {
-			if txSkipped.cooling > 0 {
-				return fmt.Errorf("%w: 当前暂无可用的空闲算力账号（%d 个处于限流冷却期），请先解除冷却或稍后重试", ErrInvalidRacerInput, txSkipped.cooling)
-			}
-			return fmt.Errorf("%w: %s", ErrInvalidRacerInput, txSkipped.reason(req.ZeroCUT4))
+		if err := txSkipped.startError(req, len(txEligible)); err != nil {
+			return err
 		}
 		if conflictAcc, conflict := findRunningAccountConflict(txRunningSets, reqAccSet, txSkipped.publicOnly); conflict {
 			if conflictAcc != "" {

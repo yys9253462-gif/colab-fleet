@@ -16,9 +16,9 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-func setGPUGrant(t *testing.T, e *racerTestEnv, id string, allow []string, status string, age time.Duration) {
+func setGPUDenials(t *testing.T, e *racerTestEnv, id string, deny []string, status string, age time.Duration) {
 	t.Helper()
-	data, err := json.Marshal(map[string]any{"eligible_gpus": allow, "hardware_status": status, "hardware_checked_at": time.Now().UTC().Add(-age).Format(time.RFC3339Nano)})
+	data, err := json.Marshal(map[string]any{"ineligible_gpus": deny, "hardware_status": status, "hardware_checked_at": time.Now().UTC().Add(-age).Format(time.RFC3339Nano)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,9 +55,9 @@ func TestR46GPUDispatchPerAccount(t *testing.T) {
 				for _, id := range []string{"acc-r1", "acc-r2", "acc-r3"} {
 					registerTestCLIAccount(t, e, id)
 				}
-				setGPUGrant(t, e, "acc-r1", []string{"A100", "G4"}, "ok", 0)
-				setGPUGrant(t, e, "acc-r2", []string{"H100"}, "ok", 0)
-				setGPUGrant(t, e, "acc-r3", []string{"T4"}, "ok", 0)
+				setGPUDenials(t, e, "acc-r1", []string{"H100"}, "ok", 0)
+				setGPUDenials(t, e, "acc-r2", []string{"G4", "A100"}, "ok", 0)
+				setGPUDenials(t, e, "acc-r3", []string{"H100", "G4", "A100"}, "ok", 0)
 				requested := []string{"H100-80GB", "G4-Blackwell-96GB", "A100-80GB", "A100-40GB"}
 				off := false
 				req := StartRacerRequest{GPUPriority: slices.Clone(requested), MultiRegionEnabled: true, RegionCodes: []string{"JP", "US"}, RegionProbeConcurrency: 2, IncludeDirectRegion: &off, IntervalSeconds: 1, MaxAttempts: 3, ExecuteSync: true}
@@ -112,7 +112,7 @@ func TestR46GPURejectBeforeCreate(t *testing.T) {
 		if zero {
 			setZeroCUT4Fixture(t, e)
 		}
-		setGPUGrant(t, e, "acc-r1", []string{"L4"}, "ok", 0)
+		setGPUDenials(t, e, "acc-r1", []string{"T4"}, "ok", 0)
 		_, err := e.svc.StartTask(t.Context(), StartRacerRequest{AccountIDs: []string{"acc-r1"}, GPUPriority: []string{"T4-16GB"}, ZeroCUT4: zero, ExecuteSync: true, MaxAttempts: 1}, "test")
 		var n int
 		if e.store.Reader().QueryRow("SELECT COUNT(*) FROM racer_tasks").Scan(&n) != nil || !errors.Is(err, ErrInvalidRacerInput) || !strings.Contains(err.Error(), "权限") || !strings.Contains(err.Error(), "T4") || n != 0 || count.Load() != 0 {
@@ -130,12 +130,12 @@ func TestR46GPURetryReloadsGrants(t *testing.T) {
 		}
 		return nil, colab.ErrNoCapacity
 	}}, nil)
-	setGPUGrant(t, e, "acc-r1", []string{"A100"}, "ok", 0)
+	setGPUDenials(t, e, "acc-r1", []string{"H100"}, "ok", 0)
 	task, err := e.svc.StartTask(t.Context(), StartRacerRequest{GPUPriority: []string{"A100/H100"}, MaxAttempts: 1, ExecuteSync: true}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	setGPUGrant(t, e, "acc-r1", []string{"L4"}, "ok", 0)
+	setGPUDenials(t, e, "acc-r1", []string{"A100", "H100"}, "ok", 0)
 	if _, err = e.svc.RetryTask(t.Context(), task.ID, "test"); !errors.Is(err, ErrInvalidRacerInput) || starts.Load() != 1 {
 		t.Fatalf("重试没有按最新权限重新校验 %v", err)
 	}
@@ -152,19 +152,21 @@ func TestR46GPUUnlimitedWaitAndRecover(t *testing.T) {
 			return autoCard(r.AccountID, "new"), nil
 		}
 		e := newRacerTestEnv(t, a, nil)
-		setGPUGrant(t, e, "acc-r1", []string{"T4"}, "ok", 0)
+		setGPUDenials(t, e, "acc-r1", nil, "ok", 0)
 		task, err := e.svc.StartTask(t.Context(), StartRacerRequest{GPUPriority: []string{"T4-16GB"}, IntervalSeconds: 1}, "test")
 		if err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		setGPUGrant(t, e, "acc-r1", []string{"L4"}, "ok", 0)
+		setGPUDenials(t, e, "acc-r1", []string{"T4"}, "ok", 0)
 		checkWait := func(s *Service) {
 			t.Helper()
 			time.Sleep(8 * time.Second)
 			synctest.Wait()
 			row, err := s.GetTask(t.Context(), task.ID)
-			if err != nil || row.FinishedAt != nil || !isActiveTaskStatus(row.Status) || starts.Load() != 1 || !slices.ContainsFunc(row.Logs, func(l RacerLogEntry) bool { return l.Type == "round_waiting" && strings.Contains(l.Message, "权限") }) {
+			if err != nil || row.FinishedAt != nil || !isActiveTaskStatus(row.Status) || starts.Load() != 1 || !slices.ContainsFunc(row.Logs, func(l RacerLogEntry) bool {
+				return l.Type == "round_waiting" && strings.Contains(l.Message, "等待账号权限更新")
+			}) {
 				t.Errorf("无权限应等待，状态 %s，派发 %d 次，错误 %v", row.Status, starts.Load(), err)
 			}
 		}
@@ -176,7 +178,7 @@ func TestR46GPUUnlimitedWaitAndRecover(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkWait(next)
-		setGPUGrant(t, e, "acc-r1", []string{"T4"}, "ok", 0)
+		setGPUDenials(t, e, "acc-r1", nil, "ok", 0)
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		row, err := next.GetTask(t.Context(), task.ID)
@@ -205,7 +207,7 @@ func TestR46GPUUnknownAndSimulationDoNotBlock(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			setGPUGrant(t, e, "acc-r1", []string{"T4"}, status, age)
+			setGPUDenials(t, e, "acc-r1", []string{"G4"}, status, age)
 			_, err := e.svc.StartTask(t.Context(), StartRacerRequest{GPUPriority: []string{"G4-Blackwell-96GB"}, MaxAttempts: 1, ExecuteSync: true}, "test")
 			if err != nil || count.Load() != 1 {
 				t.Fatalf("未知权限或演练模式被错误拦截 %v", err)
@@ -218,7 +220,7 @@ func TestR46GPUCapacityHintResetsAfterPriorityChange(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a := &scriptedAllocator{}
 		e := newRacerTestEnv(t, a, nil)
-		setGPUGrant(t, e, "acc-r1", []string{"H100"}, "ok", 0)
+		setGPUDenials(t, e, "acc-r1", []string{"T4"}, "ok", 0)
 		a.fn = func(_ context.Context, req AllocateRequest) (*AllocateResult, error) {
 			want := "H100"
 			if req.AttemptIndex > 2 {
@@ -228,7 +230,7 @@ func TestR46GPUCapacityHintResetsAfterPriorityChange(t *testing.T) {
 				t.Errorf("第%d轮实发档位不正确 %v", req.AttemptIndex, req.GPUPriority)
 			}
 			if req.AttemptIndex == 2 {
-				data, _ := json.Marshal(map[string]any{"hardware_status": "ok", "hardware_checked_at": time.Now().UTC().Format(time.RFC3339Nano), "eligible_gpus": []string{"T4"}})
+				data, _ := json.Marshal(map[string]any{"hardware_status": "ok", "hardware_checked_at": time.Now().UTC().Format(time.RFC3339Nano), "ineligible_gpus": []string{"H100"}})
 				if _, err := e.store.SQL.Exec("UPDATE accounts SET colab_entitlements=? WHERE id='acc-r1'", string(data)); err != nil {
 					t.Error(err)
 				}
@@ -257,12 +259,12 @@ func TestR46GPUCapacityHintResetsAfterPriorityChange(t *testing.T) {
 func TestR46GPUDispatchDoesNotRetireInFlightWinner(t *testing.T) {
 	a := &scriptedAllocator{}
 	e := newRacerTestEnv(t, a, nil)
-	setGPUGrant(t, e, "acc-r1", []string{"T4"}, "ok", 0)
+	setGPUDenials(t, e, "acc-r1", []string{"H100"}, "ok", 0)
 	a.fn = func(_ context.Context, r AllocateRequest) (*AllocateResult, error) {
 		if !slices.Equal(r.GPUPriority, []string{"T4"}) {
 			t.Error("未按派发时的权限过滤")
 		}
-		data, _ := json.Marshal(map[string]any{"hardware_status": "ok", "hardware_checked_at": time.Now().UTC().Format(time.RFC3339Nano), "eligible_gpus": []string{"H100"}})
+		data, _ := json.Marshal(map[string]any{"hardware_status": "ok", "hardware_checked_at": time.Now().UTC().Format(time.RFC3339Nano), "ineligible_gpus": []string{"T4"}})
 		if _, err := e.store.SQL.Exec("UPDATE accounts SET colab_entitlements=? WHERE id='acc-r1'", string(data)); err != nil {
 			t.Error(err)
 		}
@@ -280,7 +282,7 @@ func TestR46GPUFilterLegacyFallback(t *testing.T) {
 		return nil, colab.ErrNoCapacity
 	}}
 	e := newRacerTestEnv(t, a, nil)
-	setGPUGrant(t, e, "acc-r1", []string{"L4"}, "ok", 0)
+	setGPUDenials(t, e, "acc-r1", []string{"G4", "T4", "H100"}, "ok", 0)
 	for _, choice := range [][]string{{"NONE"}, {"UNKNOWN"}, {"", "H100"}} {
 		if _, err := e.svc.StartTask(t.Context(), StartRacerRequest{GPUPriority: choice, ExecuteSync: true, MaxAttempts: 1}, "test"); !errors.Is(err, ErrInvalidRacerInput) {
 			t.Errorf("无权回退档位应被拦截 %v", choice)

@@ -229,6 +229,9 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		if key != "review" && key != "cooldown" && continuous.dueAlert(key) {
 			emit("racer_wait_alert", reason, "", "", "", attempt)
 		}
+		if key == "permissions" {
+			return continuous.waitForUpdate(delay, continuous.permissionReady)
+		}
 		return continuous.wait(delay)
 	}
 	announceReview := func(id, reason string) {
@@ -259,11 +262,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			if roundBlocked != nil {
 				roundBlocked[id] = true
 			}
+			gate := "auth"
 			reason := "账号需要重新授权，暂停该账号 10 分钟，其他账号继续。"
 			if errors.Is(err, colab.ErrBillingRestricted) {
+				gate = "billing"
 				reason = "账号存在账单限制，请检查订阅和余额，暂停该账号 10 分钟。"
 			}
-			continuous.cooldown(id, 10*time.Minute)
+			continuous.cooldownFor(id, 10*time.Minute, gate)
 			emit("account_isolated", reason, id, "", region, attempt)
 			if continuous.dueAlert("auth:" + id) {
 				emit("racer_wait_alert", fmt.Sprintf("账号「%s」%s", target.Account.alias, reason), id, "", region, attempt)
@@ -383,9 +388,7 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 	// 每个账号连续"全部区域都未分配到卡"的轮数：达到阈值时给出一次明确原因提示，
 	// 避免日志里只有一长串同样的 503 而看不出是新号未接受服务条款还是真没库存。
 	probedAccounts := make(map[string]bool) // 本任务实际发起过分配请求的账号，任务结束后做兜底核对
-	noCapacityStreak := make(map[string]int)
-	lastCapacityGPUs := make(map[string][]string)
-	noCapacityHinted := make(map[string]bool)
+	capacity := newCapacityHistory()
 
 	// 显存无法核实时优先轮换出口。六小时内没有再次失败的出口不再累计惩罚。
 	hardwarePenalty := func(card *AllocateResult, region string, target *DispatchTarget, why string) bool {
@@ -906,35 +909,52 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 		for id, reason := range skipped.permissionSkips {
 			if permissionSkips[id] != reason {
-				delete(noCapacityStreak, id)
+				delete(capacity.streak, id)
 				emit("gpu_skipped", reason, id, "", "", attempt)
 			}
 		}
 		permissionSkips = skipped.permissionSkips
 		if continuous != nil {
 			inventoryWait, inventoryDelay := continuous.waitingInventory(eligible)
-			hadEligible := len(eligible) > 0
-			eligible = slices.DeleteFunc(eligible, func(a candidateAccount) bool { return continuous.blocked(a.id) })
+			// 若全部为临时冷却或复核，沿用各自的提醒周期。混合原因仍须在等待提醒中逐一说明。
+			onlyTemporary := len(skipped.reasons) == skipped.cooling
+			eligible = slices.DeleteFunc(eligible, func(a candidateAccount) bool {
+				if reason := continuous.blockReason(a.id); reason != "" {
+					skipped.skip(a.alias, reason)
+					return true
+				}
+				return false
+			})
 			if len(eligible) == 0 {
 				attempt--
-				key, reason := "accounts", "等待可用账号，当前账号已占用、余额不足、冷却中或需重新授权"
-				if skipped.deniedTargets != "" {
-					key, reason = "permissions", "等待账号权限更新，暂无可申请 "+skipped.deniedTargets+" 的账号"
-				}
-				if continuous.pending() {
+				key, reason := "accounts", "等待可用账号"
+				if onlyTemporary && (continuous.pending() || inventoryWait != "") {
 					key, reason = "review", "等待核对，相关账号正在复查实例与计费"
-				}
-				delay := continuous.pause(key)
-				if !continuous.pending() && (skipped.cooling > 0 || hadEligible) {
+				} else if onlyTemporary && len(skipped.reasons) > 0 {
 					key, reason = "cooldown", "等待账号冷却结束"
-					if skipped.nextReady > 0 {
-						delay = min(delay, skipped.nextReady)
+				} else if len(skipped.deniedIDs) > 0 {
+					key = "permissions"
+					if len(skipped.deniedIDs) == len(skipped.reasons) {
+						reason = "等待账号权限更新"
 					}
 				}
+				delay := continuous.pause(key)
 				if inventoryWait != "" {
-					key, reason, delay = "review", inventoryWait, inventoryDelay
+					reason = inventoryWait
+					if inventoryDelay > 0 {
+						delay = inventoryDelay
+					}
+				}
+				if len(skipped.reasons) > 0 {
+					reason += "。" + strings.Join(skipped.reasons, "。")
+				}
+				if skipped.nextReady > 0 {
+					delay = min(delay, skipped.nextReady)
 				}
 				delay = continuous.limitDelay(delay)
+				if key == "permissions" {
+					delay = continuous.refreshPermissions(skipped.deniedIDs, delay)
+				}
 				if !waitFor(key, reason, delay) {
 					finalStatus = "cancelled"
 					break
@@ -944,20 +964,14 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		}
 		if len(eligible) == 0 {
 			if skipped.cooling > 0 && (untilSuccess || attempt < req.MaxAttempts) {
-				emit("round_waiting", fmt.Sprintf("第 %d 轮：暂无立即可探测账号（%d 个处于限流冷却），等待下一轮", attempt, skipped.cooling), "", "", "", attempt)
+				emit("round_waiting", fmt.Sprintf("第 %d 轮：%s。等待下一轮", attempt, strings.Join(skipped.reasons, "。")), "", "", "", attempt)
 				if !sleepWithCancel(taskCtx, interval) {
 					finalStatus = "cancelled"
 					break
 				}
 				continue
 			}
-			if skipped.cooling > 0 {
-				failureReason = fmt.Sprintf("第 %d 轮结束，%d 个账号仍处于限流冷却期，请稍后重试。", attempt, skipped.cooling)
-			} else if len(skipped.occupied) > 0 {
-				failureReason = fmt.Sprintf("账号「%s」已持有显卡，当前没有可申请的账号，抢卡已停止。", strings.Join(skipped.occupied, "、"))
-			} else {
-				failureReason = skipped.reason(req.ZeroCUT4)
-			}
+			failureReason = skipped.reason(req.ZeroCUT4)
 			break
 		}
 
@@ -1580,27 +1594,13 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 			logUnscheduledWinnerExits(emitFinal, attempt, eligible, slots, targets, cards, regionCodes)
 		}
 
-		for _, account := range eligible {
-			accID := account.id
-			if !roundNoCapacity[accID] {
-				noCapacityStreak[accID] = 0
-				continue
-			}
-			// 一轮中的无货回执只对这个账号实际申请过的档位有效。
-			if !slices.Equal(lastCapacityGPUs[accID], account.gpuPriority) {
-				lastCapacityGPUs[accID] = account.gpuPriority
-				noCapacityStreak[accID] = 0
-			}
-			noCapacityStreak[accID]++
-			if noCapacityStreak[accID] >= noCapacityHintRounds && !noCapacityHinted[accID] {
-				noCapacityHinted[accID] = true
-				emit("no_capacity_hint", fmt.Sprintf(
-					"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
-						"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
-						"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
-					account.alias, noCapacityStreak[accID], account.gpuPriority[0]), accID, "", "", attempt)
-			}
-		}
+		capacity.update(eligible, roundNoCapacity, func(account candidateAccount, rounds int) {
+			emit("no_capacity_hint", fmt.Sprintf(
+				"账号「%s」已连续 %d 轮在所有区域均未分配到 %s。如果是新绑定或首次用于抢卡的 Colab 账号，"+
+					"请先用该账号在浏览器打开 colab.research.google.com 接受服务条款并运行一次代码单元。"+
+					"已使用过的账号可稍后再试，或在显卡优先级中选择其他可用档位。",
+				account.alias, rounds, account.gpuPriority[0]), account.id, "", "", attempt)
+		})
 
 		if winner != nil {
 			if roundCancelledPeers > 0 {
@@ -1747,6 +1747,50 @@ func (s *Service) executeTask(taskCtx context.Context, taskID string, req StartR
 		fmt.Sprintf("抢卡任务「%s」结束（状态：%s，轮次：%d，取消并发：%d，释放重复：%d，降级拦截：%d）",
 			req.Name, finalStatus, attempt, cancelledPeers, releasedDuplicates, downgradeRejects), nowISO)
 
+}
+
+type capacityHistory struct {
+	streak   map[string]int
+	lastGPUs map[string][]string
+	hinted   map[string]bool
+}
+
+func newCapacityHistory() capacityHistory {
+	return capacityHistory{streak: make(map[string]int), lastGPUs: make(map[string][]string), hinted: make(map[string]bool)}
+}
+
+func (h capacityHistory) update(eligible []candidateAccount, roundNoCapacity map[string]bool, report func(candidateAccount, int)) {
+	positions := make(map[string]int, len(eligible))
+	for i := range eligible {
+		positions[eligible[i].id] = i
+	}
+	// 没有回执的账号本轮未派发。只有已派发且收到其他结果才会中断无货连计。
+	var hints []int
+	for id, noCapacity := range roundNoCapacity {
+		if !noCapacity {
+			delete(h.streak, id)
+			continue
+		}
+		index, ok := positions[id]
+		if !ok || len(eligible[index].gpuPriority) == 0 {
+			continue
+		}
+		priority := eligible[index].gpuPriority
+		if !slices.Equal(h.lastGPUs[id], priority) {
+			h.lastGPUs[id] = priority
+			h.streak[id] = 0
+		}
+		h.streak[id]++
+		if h.streak[id] >= noCapacityHintRounds && !h.hinted[id] {
+			h.hinted[id] = true
+			hints = append(hints, index)
+		}
+	}
+	// 提示沿用候选账号顺序，避免日志随 map 遍历顺序抖动。
+	slices.Sort(hints)
+	for _, i := range hints {
+		report(eligible[i], h.streak[eligible[i].id])
+	}
 }
 
 // noCapacityHintRounds 连续多少轮均无可用显卡 后提示可能原因。

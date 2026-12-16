@@ -41,6 +41,7 @@ type reviewRecord struct {
 	Claims         []ReviewClaim
 	Isolated       bool
 	Until          time.Time
+	AccessGate     string `json:",omitempty"`
 	Unknown        int
 	Hardware       map[string]hardwareFailure `json:",omitempty"`
 	A100Wait       map[string]measurementWait `json:",omitempty"`
@@ -84,6 +85,8 @@ type continuousRun struct {
 	vaultBlocked    bool
 	poolRejects     int
 	vacancyBackoff  map[string]time.Duration
+	permissionDue   map[string]time.Time
+	permissionReady chan struct{}
 }
 
 func newContinuousRun(ctx context.Context, s *Service, id, mode, owner string) *continuousRun {
@@ -95,7 +98,8 @@ func newContinuousRun(ctx context.Context, s *Service, id, mode, owner string) *
 		winnerCtx: winnerCtx, winnerCancel: winnerCancel, provider: p,
 		records: make(map[string]*reviewRecord), checking: make(map[string]bool),
 		events: make(chan reviewOutcome, 16), alerts: make(map[string]time.Time),
-		vacancyBackoff: make(map[string]time.Duration)}
+		vacancyBackoff: make(map[string]time.Duration),
+		permissionDue:  make(map[string]time.Time), permissionReady: make(chan struct{}, 1)}
 }
 
 func (c *continuousRun) nextVacancyBackoff(id string) time.Duration {
@@ -155,7 +159,7 @@ func (c *continuousRun) record(id string) *reviewRecord {
 }
 
 type reviewCheckpoint struct {
-	Owned        *pendingWinner           `json:",omitempty"`
+	Owned        *pendingWinner `json:",omitempty"`
 	Accounts     map[string]*reviewRecord
 	Alerts       map[string]time.Time
 	VaultBlocked bool `json:",omitempty"`
@@ -481,6 +485,7 @@ func (c *continuousRun) expireCooldowns() []string {
 	for id, rec := range c.records {
 		if !rec.Isolated && !rec.Until.IsZero() && !rec.Until.After(now) {
 			rec.Until = time.Time{}
+			rec.AccessGate = ""
 			resumed = append(resumed, id)
 		}
 	}
@@ -557,11 +562,37 @@ func (c *continuousRun) isolate(id string, until time.Time) {
 	}
 }
 func (c *continuousRun) blocked(id string) bool {
+	return c.blockReason(id) != ""
+}
+
+func (c *continuousRun) blockReason(id string) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.records[id]
-	return r != nil && (r.Isolated || r.Until.After(c.svc.nowUTC()))
+	if r == nil {
+		return ""
+	}
+	cooling := r.Until.After(c.svc.nowUTC())
+	if !r.Isolated && !cooling {
+		return ""
+	}
+	if cooling {
+		switch r.AccessGate {
+		case "auth":
+			return "需重新授权"
+		case "billing":
+			return "存在账单限制"
+		}
+	}
+	if r.Inventory.Kind != "" {
+		return r.Inventory.message()
+	}
+	if r.Isolated {
+		return "正在核对实例与计费"
+	}
+	return "正在冷却"
 }
+
 func (c *continuousRun) dueAlert(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -588,6 +619,10 @@ func (c *continuousRun) pause(key string) time.Duration {
 	return c.backoff
 }
 func (c *continuousRun) wait(delay time.Duration) bool {
+	return c.waitForUpdate(delay, nil)
+}
+
+func (c *continuousRun) waitForUpdate(delay time.Duration, refreshed <-chan struct{}) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -595,6 +630,8 @@ func (c *continuousRun) wait(delay time.Duration) bool {
 		return false
 	case event := <-c.events:
 		c.ready = append(c.ready, event)
+		return true
+	case <-refreshed:
 		return true
 	case <-timer.C:
 		return true
@@ -761,11 +798,16 @@ func (c *continuousRun) limitDelay(d time.Duration) time.Duration {
 	return d
 }
 func (c *continuousRun) cooldown(id string, d time.Duration) {
+	c.cooldownFor(id, d, "")
+}
+
+func (c *continuousRun) cooldownFor(id string, d time.Duration, gate string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r := c.record(id)
 	if until := c.svc.nowUTC().Add(d); until.After(r.Until) {
 		r.Until = until
+		r.AccessGate = gate
 	}
 	if c.saveLocked(c.ctx) != nil {
 		c.record(id).Isolated = true

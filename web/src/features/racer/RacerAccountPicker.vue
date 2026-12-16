@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { AlertTriangle, Check, Info, LockKeyhole, RotateCcw, UserPlus } from "lucide-vue-next";
-import { gpuEligibility } from "../accounts/gpuEligibility";
+import { computed } from "vue";
+import { deniedFamilies } from "../accounts/gpuEligibility";
+import HardwareRecheck from "../accounts/HardwareRecheck.vue";
 import AccountOrbit from "@/features/accounts/AccountOrbit.vue";
 import { useRouter } from "vue-router";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskAccountAlias } from "@/shared/utils/format";
-import { balanceLabel, canRaceNormally, isAccountCooling, isPublicGrantAccount } from "./racerAccounts";
+import { accountRestrictions, balanceLabel, canRaceNormally, isPublicGrantAccount } from "./racerAccounts";
 import "./racerPicker.css";
 
 type Account = components["schemas"]["AccountOut"];
@@ -16,6 +18,7 @@ const props = defineProps<{
   gpuTargets: string[];
   accounts: Account[];
   recheckIds: ReadonlySet<string>;
+  syncingAccountIds: ReadonlySet<string>;
   selectedAccountIds: string[] | null;
   healthyCount: number;
   poolEligibleCount: number;
@@ -27,16 +30,16 @@ const props = defineProps<{
   mixedPublicAccounts: boolean;
   isZeroAccounts: boolean;
 }>();
-const emit = defineEmits<{ toggle: [account: Account]; reset: []; "select-single": [accountId: string] }>();
+const emit = defineEmits<{ toggle: [account: Account]; reset: []; "select-single": [accountId: string]; sync: [id: string] }>();
 const router = useRouter();
 const ui = useUiStore();
 
-function permissionSummary(acc: Account): string {
-  const denied = props.gpuTargets.filter(tier => gpuEligibility(acc, tier) === "denied");
-  if (!denied.length) return "";
-  if (denied.length === props.gpuTargets.length) return "所选档位均无权限";
-  return "跳过 " + [...new Set(denied.map(t => t.split("-")[0]))].join("、");
-}
+const choices = computed(() => props.accounts.map(acc => {
+  const recheck = props.recheckIds.has(acc.id);
+  const denied = deniedFamilies(acc, props.gpuTargets);
+  const reasons = recheck ? [`核对占用 · ${acc.active_gpu_count} 张`] : accountRestrictions(acc, props.checkedAt);
+  return { acc, denied, summary: reasons.join(" · "), selectable: recheck || canRaceNormally(acc, props.checkedAt) };
+}));
 
 function accountChannelTag(acc: Account): string {
   if (isPublicGrantAccount(acc)) return "公开直连";
@@ -69,33 +72,35 @@ function accountChannelTag(acc: Account): string {
     </div>
 
     <div v-else class="account-options" :class="{ compact: accounts.every(a => a.alias.length <= 3) }">
-      <button
-        v-for="(acc, index) in accounts"
-        :key="acc.id"
-        type="button"
-        class="picker-option account-choice"
-        :data-planet="index % 6"
-        :disabled="!canRaceNormally(acc, checkedAt) && !recheckIds.has(acc.id)"
-        :aria-pressed="selectedAccountIds?.includes(acc.id) ?? false"
-        @click="emit('toggle', acc)"
-      >
-        <span class="account-symbol" aria-hidden="true"><AccountOrbit :index="index" /></span>
-        <span class="account-title">
-          <strong>{{ maskAccountAlias(acc.alias, ui.privacyMask) }}</strong>
-          <span v-if="recheckIds.has(acc.id)" class="occupied">核对占用 · {{ acc.active_gpu_count }} 张</span>
-          <span v-else-if="acc.active_gpu_count > 0" class="occupied">已有显卡 · {{ acc.active_gpu_count }} 张</span>
-          <span v-else-if="isAccountCooling(acc, checkedAt)" class="occupied">限流冷却中</span>
-          <span v-else class="account-balance num-tabular">{{ balanceLabel(acc, false) }}</span>
-          <span v-if="permissionSummary(acc)" class="occupied" :title="permissionSummary(acc)">{{ permissionSummary(acc) }}</span>
-        </span>
-        <span class="channel" :class="{ native: acc.cli_managed && !acc.cli_web_oauth }">
-          {{ accountChannelTag(acc) }}
-        </span>
-        <span v-if="canRaceNormally(acc, checkedAt) || recheckIds.has(acc.id)" class="picker-mark" aria-hidden="true">
-          <Check v-if="selectedAccountIds?.includes(acc.id)" />
-        </span>
-        <LockKeyhole v-else aria-hidden="true" class="account-lock" />
-      </button>
+      <div v-for="({ acc, denied, summary, selectable }, index) in choices" :key="acc.id" class="account-row">
+        <button
+          type="button"
+          class="picker-option account-choice"
+          :data-planet="index % 6"
+          :disabled="!selectable"
+          :aria-pressed="selectedAccountIds?.includes(acc.id) ?? false"
+          @click="emit('toggle', acc)"
+        >
+          <span class="account-symbol" aria-hidden="true"><AccountOrbit :index="index" /></span>
+          <span class="account-title">
+            <strong>{{ maskAccountAlias(acc.alias, ui.privacyMask) }}</strong>
+            <span>
+              <span v-if="summary" class="occupied">{{ summary }}</span>
+              <span v-else class="account-balance num-tabular">{{ balanceLabel(acc, false) }}</span>
+              <span v-if="denied.length" class="occupied"> · {{ denied.join("、") }} 无权限</span>
+            </span>
+          </span>
+          <span class="channel" :class="{ native: acc.cli_managed && !acc.cli_web_oauth }">
+            {{ accountChannelTag(acc) }}
+          </span>
+          <span v-if="selectable" class="picker-mark" aria-hidden="true">
+            <Check v-if="selectedAccountIds?.includes(acc.id)" />
+          </span>
+          <LockKeyhole v-else aria-hidden="true" class="account-lock" />
+        </button>
+        <HardwareRecheck v-if="denied.length" :checked-at="acc.entitlements?.hardware_checked_at"
+          :pending="syncingAccountIds.has(acc.id)" @sync="emit('sync', acc.id)" />
+      </div>
     </div>
 
     <p v-if="recheckIds.size > 0" class="picker-notice">
@@ -147,7 +152,10 @@ function accountChannelTag(acc: Account): string {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 19em), 1fr));
   gap: .5rem;
 }
+.account-row { min-width: 0; display: flex; flex-direction: column; }
+.account-row .hardware-recheck { margin-inline: .375rem; }
 .account-choice {
+  flex: 1;
   --planet-main: #2864ed;
   --planet-light: #8bdcff;
   --planet-shadow: #303bd2;
@@ -192,7 +200,7 @@ function accountChannelTag(acc: Account): string {
 .account-choice:disabled .account-symbol { filter: saturate(.45); }
 .account-choice:disabled .account-symbol::after { background: #f59e0b; }
 .account-choice:disabled .channel { background: var(--nexus-elevated); color: var(--nexus-secondary); }
-.occupied { @apply text-amber-800 dark:text-amber-300; }
+.occupied { @apply inline-block text-amber-800 dark:text-amber-300; }
 .account-lock { width: .94rem; height: .94rem; color: var(--nexus-muted); }
 @container picker (max-width: 46em) {
   .account-choice { grid-template-columns: 1.75rem minmax(0, 1fr) auto 1rem; padding: .5rem; gap: .375rem; }

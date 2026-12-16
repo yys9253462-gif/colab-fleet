@@ -7,14 +7,14 @@ set_mirrors() {
     for file in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
         [ -f "$file" ] || continue
         sed -i -E \
-            -e "s|https?://deb[.]debian[.]org/debian-security|https://$2/debian-security|g" \
-            -e "s#https?://deb[.]debian[.]org/debian([/[:space:]]|$)#https://$1/debian\\1#g" \
+            -e "s#https?://(deb|security)[.]debian[.]org/debian-security([/[:space:]]|$)#$2/debian-security\\2#g" \
+            -e "s#https?://(deb|ftp)[.]debian[.]org/debian([/[:space:]]|$)#$1/debian\\2#g" \
             "$file"
     done
 }
 
 run_container_apt() {
-    apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=15 "$@"
+    apt-get -o Acquire::Retries=2 -o Acquire::https::Timeout=15 -o Acquire::http::Timeout=15 "$@"
 }
 
 install_system_packages() {
@@ -31,14 +31,25 @@ install_system_packages() {
     fi
 }
 
-set_mirrors deb.debian.org deb.debian.org
-if ! install_system_packages; then
-    echo "改用 Debian 官方备用源重试。" >&2
-    rm -rf /var/lib/apt/lists/*
-    set_mirrors ftp.debian.org security.debian.org
-    if ! install_system_packages; then
-        echo "请检查构建容器的 DNS、HTTPS 出站和代理设置，再核对系统时间与磁盘空间。未继续安装 Colab CLI。" >&2
-        exit 100
+primary=https://deb.debian.org
+for mirror in primary backup http; do
+    case "$mirror" in
+        primary) set_mirrors "$primary" "$primary" ;;
+        backup)
+            echo "改用 Debian 官方 HTTPS 备用源重试。" >&2
+            set_mirrors https://ftp.debian.org https://security.debian.org
+            ;;
+        http)
+            echo "最后一次尝试临时使用 Debian 官方 HTTP 源，仍校验 Release 签名。" >&2
+            set_mirrors http://deb.debian.org http://deb.debian.org
+            ;;
+    esac
+    if install_system_packages; then
+        set_mirrors "$primary" "$primary"
+        rm -rf /var/lib/apt/lists/*
+        exit 0
     fi
-fi
-rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/*
+done
+echo "请检查构建容器的 DNS、HTTPS 出站和代理设置，再核对系统时间与磁盘空间。未继续安装 Colab CLI。" >&2
+exit 100

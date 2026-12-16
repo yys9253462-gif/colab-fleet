@@ -99,7 +99,6 @@ func (s *Service) refreshDueEntitlements(ctx context.Context) error {
 	}
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id,colab_entitlements FROM accounts WHERE status='active' AND role IN ('compute','hybrid')
  AND (COALESCE(credentials_encrypted,'')<>'' OR `+ManagedCLIAccountSQL+`)
- AND (colab_entitlements='{}' OR NOT EXISTS (SELECT 1 FROM pool_nodes p WHERE p.account_id=accounts.id AND p.source_type='colab' AND p.mode='live' AND p.status IN ('running','warm','orphan')))
  ORDER BY created_at,id`)
 	if err != nil {
 		return err
@@ -135,6 +134,18 @@ func (s *Service) refreshDueEntitlements(ctx context.Context) error {
 }
 
 func (s *Service) refreshEntitlement(ctx context.Context, id string) error {
+	return s.refreshAccountRights(ctx, id, false)
+}
+
+// RefreshRacerPermissions 供不限轮数抢卡在等待时补查。沿用账号锁和既有出口，
+// 跳过定期刷新间隔，仅取用量和硬件，不请求额外的订阅信息或处理会话清单。
+func (s *Service) RefreshRacerPermissions(ctx context.Context, id string) error {
+	call, cancel := context.WithTimeout(ctx, s.perAccountTimeout)
+	defer cancel()
+	return s.refreshAccountRights(call, id, true)
+}
+
+func (s *Service) refreshAccountRights(ctx context.Context, id string, waiting bool) error {
 	unlock, err := s.lockAccountSync(ctx, id)
 	if err != nil {
 		return err
@@ -152,10 +163,10 @@ func (s *Service) refreshEntitlement(ctx context.Context, id string) error {
 		return err
 	}
 	cache := decodeEntitlements(raw)
-	if !cache.refreshDue(s.now()) {
+	if !waiting && !cache.refreshDue(s.now()) {
 		return nil
 	}
-	probe := cache.subscriptionDue(s.now())
+	probe := !waiting && cache.subscriptionDue(s.now())
 	source, err := s.accountSource(ctx, id, email, cache.VerifyOwner)
 	var info *colab.CCUInfo
 	if err == nil {
@@ -168,6 +179,9 @@ func (s *Service) refreshEntitlement(ctx context.Context, id string) error {
 		return ctx.Err()
 	}
 	if err != nil {
+		if waiting {
+			return err
+		}
 		info = nil
 	}
 	value := s.observeEntitlements(ctx, id, cache, info, s.now(), probe)

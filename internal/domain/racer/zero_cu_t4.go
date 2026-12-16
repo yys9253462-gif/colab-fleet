@@ -30,14 +30,18 @@ func prepareZeroCUT4(req *StartRacerRequest) error {
 }
 
 func (a accountAvailability) reason(zeroCUT4 bool) string {
-	if a.deniedTargets != "" {
-		return fmt.Sprintf("当前可用账号均没有 %s 申请权限，请同步账号权益或选择其他显卡", a.deniedTargets)
+	if len(a.reasons) > 0 {
+		reason := strings.Join(a.reasons, "。")
+		if len(a.deniedIDs) > 0 {
+			reason += "。请同步账号权益或选择其他显卡"
+		}
+		if !zeroCUT4 && a.zeroBalance > 0 {
+			reason += "。零余额账号可以尝试「0 CU · 尝试 T4」"
+		}
+		return reason
 	}
 	if zeroCUT4 {
 		return "所选账号无法申请 0 CU 档位，请确认已接入算力账号、状态正常并已同步余额为 0 CU"
-	}
-	if a.zeroBalance > 0 {
-		return fmt.Sprintf("有 %d 个算力账号的余额为 0 CU，普通抢卡没有可用账号。可以选择「0 CU · 尝试 T4」并指定一个账号。", a.zeroBalance)
 	}
 	return "当前暂无可用的健康算力账号，请先在「账号」页接入账号后再启动抢卡"
 }

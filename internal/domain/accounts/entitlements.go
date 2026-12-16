@@ -20,7 +20,7 @@ type AccountEntitlements struct {
 	NextGrantAt           string         `json:"next_grant_at,omitempty" doc:"预计下次到账日期的参考时刻，UTC，仅供参考"`
 	NextGrantCU           int            `json:"next_grant_cu,omitempty" doc:"预计下次到账额度，未计入余额"`
 	PlanEvidence          []PlanEvidence `json:"plan_evidence,omitempty" doc:"最近三条可能的月度到账记录，按观察时间倒序"`
-	EligibleGPUs          []string       `json:"eligible_gpus" doc:"官方允许的 GPU 系列，null 表示未知，空数组表示无可用系列"`
+	EligibleGPUs          []string       `json:"eligible_gpus" doc:"官方已列明可用的 GPU 系列，未列明的系列按未知处理"`
 	IneligibleGPUs        []string       `json:"ineligible_gpus" doc:"官方明确排除的 GPU 系列"`
 	EligibleTPUs          []string       `json:"eligible_tpus" doc:"官方允许的 TPU 系列"`
 	IneligibleTPUs        []string       `json:"ineligible_tpus" doc:"官方明确排除的 TPU 系列"`
@@ -88,12 +88,12 @@ func (c entitlementCache) subscriptionDue(now time.Time) bool {
 }
 
 func (c entitlementCache) refreshDue(now time.Time) bool {
-	ttl := 12 * time.Hour
+	ttl := hardwareTTL
 	if c.HardwareStatus != "ok" {
 		ttl = time.Hour
 	}
 	if c.HardwareStatus == "unavailable" && (c.SubscriptionStatus == "ok" || c.SubscriptionStatus == "api_disabled" || c.SubscriptionStatus == "permission_denied") {
-		ttl = 12 * time.Hour
+		ttl = hardwareTTL
 	}
 	return c.subscriptionDue(now) || !recentObservation(c.AttemptedAt, now, ttl)
 }
@@ -185,7 +185,9 @@ func (a *AccountOut) applyEntitlements(mode, raw, plan string, now time.Time) {
 	}
 	a.RecommendedGPU = nil
 	for _, tier := range candidates {
-		if c.permits(colab.ToAccelerator(tier)) {
+		family := colab.ToAccelerator(tier)
+		// 只推荐可用表中的机型，缺失项保留手动尝试机会。
+		if c.permits(family) && (v.EligibleGPUs == nil || slices.Contains(v.EligibleGPUs, family)) {
 			a.RecommendedGPU = &tier
 			break
 		}

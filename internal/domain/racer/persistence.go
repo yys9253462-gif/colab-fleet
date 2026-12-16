@@ -401,12 +401,17 @@ func scanRacerTask(rows *sql.Rows) (RacerTaskOut, error) {
 
 type accountAvailability struct {
 	permissionSkips map[string]string
-	deniedTargets   string
+	deniedIDs       []string
+	reasons         []string
 	nextReady       time.Duration
 	zeroBalance     int
 	cooling         int
-	occupied        []string
+	occupied        bool
 	publicOnly      map[string]bool
+}
+
+func (a *accountAvailability) skip(alias, cause string) {
+	a.reasons = append(a.reasons, fmt.Sprintf("账号「%s」%s", alias, cause))
 }
 
 func (s *Service) loadEligibleAccounts(
@@ -475,6 +480,10 @@ func (s *Service) loadEligibleAccountsWithReader(
 		}
 		if publicGrant {
 			skipped.publicOnly[a.id] = true
+			if len(filterSet) != 1 || req.MultiRegionEnabled {
+				skipped.skip(a.alias, "为公开授权账号，需关闭多地区并发并单独选择")
+				continue
+			}
 		}
 		// 在占用预检前过滤无权档位，避免无效的云端查询。
 		a.gpuPriority = requested
@@ -493,39 +502,62 @@ func (s *Service) loadEligibleAccountsWithReader(
 			})
 			skipped.permissionSkips[a.id] = fmt.Sprintf("账号「%s」没有 %s 申请权限，已跳过这些档位", a.alias, strings.Join(dropped, "、"))
 			if len(a.gpuPriority) == 0 {
-				skipped.deniedTargets = strings.Join(dropped, "、")
+				skipped.skip(a.alias, "没有 "+strings.Join(dropped, "、")+" 申请权限")
+				if occupiedGPUs == 0 && a.cooldownUntil <= nowISO {
+					skipped.deniedIDs = append(skipped.deniedIDs, a.id)
+				}
 				continue
 			}
 		}
 		if occupiedGPUs > 0 {
 			if len(filterSet) == 0 || vacancy == nil || !managedCLI || publicGrant {
-				skipped.occupied = append(skipped.occupied, a.alias)
+				skipped.occupied = true
+				skipped.skip(a.alias, "已持有显卡")
 				continue
 			}
 			a.requireVacantCLI = true
 		}
-		// 公开网页授权账号受上游 API 限制需显式单选；原生命令行账号即使尚未首次同步余额也允许参与全池/多号抢卡。
-		if a.status != "active" || a.role == "storage" {
+		if a.role == "storage" {
+			if len(filterSet) > 0 {
+				skipped.skip(a.alias, "是存储账号，不能申请显卡")
+			}
 			continue
 		}
-		if publicGrant && len(filterSet) != 1 {
+		if a.status != "active" {
+			reason := "当前不可用"
+			switch a.status {
+			case "expired":
+				reason = "需重新授权"
+			case "paused", "disabled":
+				reason = "已停用"
+			case "frozen":
+				reason = "已冻结"
+			}
+			skipped.skip(a.alias, reason)
 			continue
 		}
 		if zeroCUT4 {
 			if !balanceReported || a.cuBalance != 0 || publicGrant || (mode == string(core.ModeLive) && !managedCLI) {
+				skipped.skip(a.alias, "不符合 0 CU 档位要求，请确认已通过官方 CLI 接入并已同步余额为 0 CU")
 				continue
 			}
 		} else if balanceReported && a.cuBalance <= 0 {
 			if a.cuBalance == 0 {
 				skipped.zeroBalance++
+				skipped.skip(a.alias, "余额为 0 CU")
+			} else {
+				skipped.skip(a.alias, "余额不足")
 			}
 			continue
 		}
+		// 原生命令行账号尚未首次同步余额时，仍允许参加普通抢卡。
 		if !balanceReported && !managedCLI && !publicGrant && (mode != string(core.ModeSimulation) || a.cuBalance <= 0) {
+			skipped.skip(a.alias, "尚未同步余额")
 			continue
 		}
 		if a.cooldownUntil != "" && a.cooldownUntil > nowISO {
 			skipped.cooling++
+			skipped.skip(a.alias, "处于限流冷却期")
 			if until, err := time.Parse(time.RFC3339, a.cooldownUntil); err == nil {
 				if d := time.Until(until); d > 0 && (skipped.nextReady == 0 || d < skipped.nextReady) {
 					skipped.nextReady = d
@@ -547,8 +579,8 @@ func (s *Service) loadEligibleAccountsWithReader(
 		if a.requireVacantCLI {
 			owner, reason := vacancy.verify(ctx, reader, a.id)
 			if reason != "" {
-				skipped.occupied = append(skipped.occupied, a.alias)
-				vacancy.reasons = append(vacancy.reasons, fmt.Sprintf("账号「%s」核对未通过，%s", a.alias, reason))
+				skipped.occupied = true
+				skipped.skip(a.alias, "核对未通过，"+reason)
 				if reason == changedOwner && vacancy.provider != nil && (vacancy.run == nil || vacancy.run.dueAlert("owner:"+a.id)) {
 					s.warnVacancyOwner(ctx, a.id)
 				}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -20,7 +19,6 @@ type cliVacancyCheck struct {
 	run      *continuousRun
 	verified map[string][]poolIdentity
 	failed   map[string]string
-	reasons  []string
 }
 type poolIdentity struct{ id, endpoint, updated, owner string }
 
@@ -46,13 +44,6 @@ func (s *Service) cliVacancyCheck(mode string, req StartRacerRequest, run *conti
 		failed:   make(map[string]string),
 	}
 }
-func (v *cliVacancyCheck) conflict(aliases []string) error {
-	if v != nil && len(v.reasons) > 0 {
-		return fmt.Errorf("%w：%s", ErrTaskConflict, strings.Join(v.reasons, "。"))
-	}
-	return fmt.Errorf("%w: 账号「%s」已持有显卡，请到显卡池查看，或选择其他空闲账号", ErrTaskConflict, strings.Join(aliases, "、"))
-}
-
 func (s *Service) warnVacancyOwner(ctx context.Context, id string) {
 	if s.bus == nil {
 		return

@@ -22,8 +22,12 @@ export function gpuEligibility(acc: AccountOut, tier: string): Eligibility {
   const target = family(tier);
   if (!gpuFamilies.some(name => name === target)) return "unknown";
   if (rights.ineligible_gpus?.some(name => family(name) === target)) return "denied";
-  if (!Array.isArray(rights.eligible_gpus)) return "unknown";
-  return rights.eligible_gpus.some(name => family(name) === target) ? "allowed" : "denied";
+  // 允许清单可能只返回部分型号。没列出的系列仍可尝试申请。
+  return rights.eligible_gpus?.some(name => family(name) === target) ? "allowed" : "unknown";
+}
+
+export function deniedFamilies(acc: AccountOut, tiers: readonly string[] = gpuFamilies): string[] {
+  return [...new Set(tiers.filter(tier => gpuEligibility(acc, tier) === "denied").map(family))];
 }
 
 // 优先使用后端推荐，失效时先选有资格的型号。未知权限仍允许用户尝试。

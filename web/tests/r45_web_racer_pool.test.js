@@ -609,6 +609,7 @@ async function mountRacerPage(options = {}) {
         "@/shared/stores/uiStore": { useUiStore: () => ui },
         "@/shared/utils/format": formatUtil,
         "./racerAccounts": racerAccounts,
+        "../accounts/poolQueries": { useAccountSync: () => ({ syncingAccountIds: vue.ref(new Set()), syncAccount() {} }) },
         "./useRacerDraft": racerDraftMod,
         "./taskStatus": taskStatus,
         "./useRacerConcurrency": { useRacerConcurrency }
@@ -810,7 +811,7 @@ test("1651-P2-1：演练模式隐藏原生命令行授权；CLIAccountModal 首�
           "pendingDeleteAccount", "ui", "openCLIModal", "openCreateAccount", "raceWithAccount",
           "focusExpiringAccounts", "consumeExpiringAccounts", "openBatches", "openEditAccount",
           "handleReauthorize", "viewNodesForAccount", "openOAuth", "invalidateAll",
-          "syncOneMutation", "clearCooldownMutation"
+          "syncAccount", "clearCooldownMutation"
         ],
         {
           vue: { ...vue, onMounted: () => {}, onUnmounted: () => {} },
@@ -829,6 +830,7 @@ test("1651-P2-1：演练模式隐藏原生命令行授权；CLIAccountModal 首�
           },
           "../racer/racerAccounts": racerAccounts,
           "./poolQueries": {
+            useAccountSync: () => ({ syncingAccountIds: vue.ref(new Set()), syncAccount() {} }),
             useAccountSummary: () => ({ data: accountsData, isLoading: vue.ref(false), isError: vue.ref(false), isFetching: vue.ref(false), refetch() {} }),
             useInvalidatePoolData: () => () => {}
           }

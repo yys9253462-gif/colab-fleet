@@ -21,9 +21,11 @@ import RacerLogTerminal from "./RacerLogTerminal.vue";
 import RacerPresetsModal from "./RacerPresetsModal.vue";
 import RacerRegionPicker from "./RacerRegionPicker.vue";
 import RacerAccountPicker from "./RacerAccountPicker.vue";
-import { gpuEligibility } from "../accounts/gpuEligibility";
+import HardwareRecheck from "../accounts/HardwareRecheck.vue";
+import { deniedFamilies, gpuEligibility } from "../accounts/gpuEligibility";
+import { useAccountSync } from "../accounts/poolQueries";
 import RacerGpuPriority from "./RacerGpuPriority.vue";
-import { balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
+import { accountRestrictions, balanceLabel, canRaceNormally, canRecheckOccupiedCLI, isAccountCooling, isPublicGrantAccount, publicBalanceUnreported } from "./racerAccounts";
 import { GPU_TIERS, pruneUnavailableRegions, useRacerDraft } from "./useRacerDraft";
 import RacerTaskList from "./RacerTaskList.vue";
 import { isActiveRacerTask, isDrainingRacerTask, isWonTask, racerWinDuration, racerProgress, recordRacerProgress } from "./taskStatus";
@@ -415,12 +417,14 @@ const allAccounts = computed(() => accountsQuery.data.value?.items ?? []);
 const privacyTargets = computed(() =>
   allAccounts.value.flatMap((acc) => [
     { value: acc.alias, kind: "alias" as const },
-    { value: acc.email, kind: "email" as const }
+    { value: acc.email, kind: "email" as const },
+    { value: acc.proxy_url_masked, kind: "sensitive" as const }
   ])
 );
 function maskRacerText(text: string | null | undefined): string {
   return maskPrivacyText(text, ui.privacyMask, privacyTargets.value);
 }
+const { syncAccount, syncingAccountIds } = useAccountSync(maskRacerText);
 const accounts = computed(() => allAccounts.value.filter((a) => a.role !== "storage"));
 const freeAccounts = computed(() => accounts.value.filter((acc) => acc.active_gpu_count === 0));
 const accountsCheckedAt = computed(() => accountsQuery.dataUpdatedAt?.value || Date.now());
@@ -457,17 +461,21 @@ function denied(account: Account, tier: string) {
 function hasTarget(account: Account, tiers: readonly string[]) {
   return tiers.some(tier => !denied(account, tier));
 }
-const zeroCUAccounts = computed(() => {
+const zeroCUCandidates = computed(() => {
   const mode = requestMode.value;
   if (!mode) return [];
   const checkedAt = accountsCheckedAt.value;
   return freeAccounts.value.filter((acc) =>
     acc.status === "active" && !isAccountCooling(acc, checkedAt) && acc.cu_balance_reported && acc.cu_balance === 0 &&
-    (mode === "simulation" || (acc.cli_managed && !acc.cli_web_oauth && !denied(acc, "T4")))
+    (mode === "simulation" || (acc.cli_managed && !acc.cli_web_oauth))
   );
 });
+const zeroCUAccounts = computed(() => zeroCUCandidates.value.filter(acc => !denied(acc, "T4")));
+const zeroCUDenied = computed(() => zeroCUCandidates.value.filter(acc => denied(acc, "T4")));
 const singleSelected = computed(() => accounts.value.find((acc) => acc.id === singleAccount.value));
 const singleDenied = computed(() => !!singleSelected.value && denied(singleSelected.value, singleGpu.value));
+const singleExcluded = computed(() => singleSelected.value && requestMode.value === "live"
+  ? deniedFamilies(singleSelected.value) : []);
 const canStartSingle = computed(() => requestMode.value && singleSelected.value && !singleDenied.value && canRaceNormally(singleSelected.value, accountsCheckedAt.value));
 
 const participating = computed(() => {
@@ -490,7 +498,7 @@ const participatingHealthy = computed(() =>
 const permissionNote = computed(() => {
   const tiers = form.gpuPriority;
   if (requestMode.value !== "live" || !tiers.length || !participating.value.length) return "";
-  if (!permitted.value.length) return "所选账号均无当前档位的申请权限，请更换显卡、选择其他账号或同步权益。";
+  if (!permitted.value.length) return `符合其他条件的 ${participating.value.length} 个账号均无当前档位的申请权限，请更换型号或重新核对清单。`;
   const messages: string[] = [];
   for (const tier of tiers) {
     const count = participating.value.filter(acc => denied(acc, tier)).length;
@@ -743,68 +751,60 @@ const taskRows = computed(() => taskListWithHistory.value.map(task => {
     ? task : { ...task, in_flight: meter.current, peak_concurrency: meter.peak };
 }));
 
-const retryBlockReasons = computed(() => {
+// 保留原任务重试规则。指定账号须能按原参数重试，全池只需至少一个可用账号。
+const retryBlocks = computed(() => {
   const reasons: Record<string, string> = {};
-  const allById = new Map(allAccounts.value.map((acc) => [acc.id, acc]));
+  const restricted: Record<string, Account[]> = {};
+  const allById = new Map(allAccounts.value.map(acc => [acc.id, acc]));
+  const checkedAt = accountsCheckedAt.value;
   for (const task of tasks.value) {
     if (isActiveRacerTask(task)) continue;
-    if (task.zero_cu_t4 && accountsQuery.data.value && !zeroCUAccounts.value.some((acc) => task.account_ids?.includes(acc.id))) {
-      reasons[task.id] = "原账号当前不符合零余额 T4 的申请条件。";
-    } else if (task.account_ids?.length) {
-      if (accountsQuery.data.value) {
-        const missingOrStorage: string[] = [];
-        const matched: Account[] = [];
-        for (const id of task.account_ids) {
-          const found = allById.get(id);
-          if (!found || found.role === "storage") {
-            missingOrStorage.push(found ? maskAccountAlias(found.alias, ui.privacyMask) : id);
-          } else {
-            matched.push(found);
-          }
-        }
-        const occupiedAliases = matched
-          .filter((acc) => acc.active_gpu_count > 0 && !canRecheckOccupiedCLI(acc, requestMode.value, task.max_attempts, task.zero_cu_t4, accountsCheckedAt.value))
-          .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
-        const inactiveAliases = matched
-          .filter((acc) => acc.status !== "active" || isAccountCooling(acc, accountsCheckedAt.value))
-          .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
-        const zeroBalanceAliases = matched
-          .filter((acc) => acc.cu_balance_reported && acc.cu_balance <= 0)
-          .map((acc) => maskAccountAlias(acc.alias, ui.privacyMask));
-        const hasPublic = matched.some(isPublicGrantAccount);
-        const multiRegionTask = (task.region_codes?.length ?? 0) > 0;
-
-        if (missingOrStorage.length > 0) {
-          reasons[task.id] = "原任务指定账号已删除或已改为纯存储号，请重新选择参与账号。";
-        } else if (occupiedAliases.length > 0) {
-          reasons[task.id] = `${occupiedAliases.join("、")} 已有显卡，请重新选择参与账号。`;
-        } else if (inactiveAliases.length > 0) {
-          reasons[task.id] = `${inactiveAliases.join("、")} 当前处于冷却、暂停或冻结状态，暂无法重试。`;
-        } else if (!task.zero_cu_t4 && zeroBalanceAliases.length > 0) {
-          reasons[task.id] = `${zeroBalanceAliases.join("、")} 当前余额已归零，请充值、换号或使用零余额 T4 通道。`;
-        } else if (hasPublic && (matched.length > 1 || multiRegionTask)) {
-          reasons[task.id] = "包含云端公开接口直连账号的任务仅支持单账号直连，无法按原多账号或多区域参数重试。";
-        }
-      }
-    } else if (accountsQuery.data.value && !poolEligibleAccounts.value.length) {
-      reasons[task.id] = publicOnlyAccounts.value.length
-        ? "当前仅剩公开接口直连账号，需单独选择账号启动，无法以全池模式重试。"
-        : "当前全池没有空闲账号。";
-    }
-    if (!reasons[task.id] && requestMode.value === "live" && task.gpu_priority?.length) {
-      const original = task.account_ids?.length
-        ? accounts.value.filter(a => task.account_ids?.includes(a.id))
-        : poolEligibleAccounts.value;
-      if (original.length && !original.some(a => hasTarget(a, task.gpu_priority!))) {
-        reasons[task.id] = "原任务的账号均无对应显卡权限，请更换档位或同步权益。";
-      }
-    }
-    if (!reasons[task.id] && (!requestMode.value || (task.mode && task.mode !== requestMode.value))) {
+    if (!requestMode.value || (task.mode && task.mode !== requestMode.value)) {
       reasons[task.id] = "请先核对当前运行模式及对应的任务记录。";
+      continue;
+    }
+    const ids = task.account_ids;
+    const specified = !!ids?.length;
+    const matched = specified ? ids.map(id => allById.get(id)).filter(
+      (acc): acc is Account => !!acc && acc.role !== "storage"
+    ) : accounts.value.filter(acc => !isPublicGrantAccount(acc));
+    const candidates = specified ? matched : poolEligibleAccounts.value;
+    const tiers = task.zero_cu_t4 ? ["T4"] : task.gpu_priority ?? [];
+    const blocks: string[] = [];
+    if (task.zero_cu_t4 && !zeroCUAccounts.value.some(acc => ids?.includes(acc.id))) {
+      blocks.push("原账号当前不符合零余额 T4 的申请条件");
+    }
+    if (specified) {
+      if (matched.length !== ids.length) blocks.push("原任务指定账号已删除或已改为纯存储号");
+      if (!task.zero_cu_t4 && matched.some(isPublicGrantAccount) && (matched.length > 1 || task.region_codes?.length)) {
+        blocks.push("云端公开接口账号仅支持单账号直连");
+      }
+    } else if (!candidates.length) {
+      blocks.push(publicOnlyAccounts.value.length ? "公开接口直连账号需单独选择" : "当前全池没有空闲账号");
+    }
+    const allDenied = tiers.length && candidates.length && !candidates.some(acc => hasTarget(acc, tiers));
+    if (!specified && !blocks.length && !allDenied) continue;
+    let blocked = blocks.length > 0 || Boolean(allDenied);
+    const deniedAccounts: Account[] = [];
+    for (const acc of matched) {
+      const canCheck = specified && canRecheckOccupiedCLI(acc, requestMode.value, task.max_attempts, task.zero_cu_t4, checkedAt);
+      const labels = canCheck ? [] : accountRestrictions(acc, checkedAt, task.zero_cu_t4);
+      if (labels.length) blocked = true;
+      if (tiers.length && !hasTarget(acc, tiers)) {
+        labels.push(`${deniedFamilies(acc, tiers).join("、")} 无权限`);
+        deniedAccounts.push(acc);
+      }
+      if (labels.length) blocks.push(`${maskAccountAlias(acc.alias, ui.privacyMask)} ${labels.join("、")}`);
+    }
+    // 有其他可用账号时，单个账号档位受限不妨碍按原参数启动。
+    if (blocked && blocks.length) {
+      reasons[task.id] = blocks.join("。") + "。";
+      if (deniedAccounts.length) restricted[task.id] = deniedAccounts;
     }
   }
-  return reasons;
+  return { reasons, restricted };
 });
+const retryBlockReasons = computed(() => retryBlocks.value.reasons);
 
 const activeSeedLogs = computed<RacerLogEntry[]>(() => {
   if (suppressSeedLogs.value) return recoveredLogs.value.filter(isAfterTerminalClear);
@@ -1053,6 +1053,9 @@ function deployWonTask(task: RacerTaskOut): void {
         <ZeroCUT4Form
           v-if="zeroCUMode"
           :accounts="zeroCUAccounts"
+          :denied="zeroCUDenied"
+          :syncing-account-ids="syncingAccountIds"
+          @sync="syncAccount"
           :simulation="accountsQuery.data.value?.mode === 'simulation'"
           :loading="accountsQuery.isLoading.value"
           :unavailable="accountsQuery.isError.value"
@@ -1073,7 +1076,7 @@ function deployWonTask(task: RacerTaskOut): void {
               <select v-model="singleAccount" aria-labelledby="single-account-label" class="nexus-select min-h-11">
                 <option value="" disabled>选择用于本次申请的账号</option>
                 <option v-for="acc in accounts" :key="acc.id" :value="acc.id" :disabled="!canRaceNormally(acc, accountsCheckedAt)">
-                  {{ maskAccountAlias(acc.alias, ui.privacyMask) }} · {{ acc.active_gpu_count > 0 ? `已有显卡 · ${acc.active_gpu_count} 张` : isAccountCooling(acc, accountsCheckedAt) ? "限流冷却中" : balanceLabel(acc, true) }}
+                  {{ maskAccountAlias(acc.alias, ui.privacyMask) }} · {{ accountRestrictions(acc, accountsCheckedAt).join(" · ") || balanceLabel(acc, true) }}
                 </option>
               </select>
             </label>
@@ -1099,9 +1102,13 @@ function deployWonTask(task: RacerTaskOut): void {
                 </option>
               </select>
             </label>
-            <p v-if="singleDenied" role="status" class="text-xs text-amber-700 dark:text-amber-300">
-              该账号没有所选显卡的申请权限，请选择其他型号或同步账号。
-            </p>
+            <HardwareRecheck v-if="singleSelected && singleExcluded.length"
+              :checked-at="singleSelected.entitlements?.hardware_checked_at" :pending="syncingAccountIds.has(singleSelected.id)"
+              @sync="syncAccount(singleSelected.id)">
+              <span class="text-amber-700 dark:text-amber-300">{{ singleExcluded.join("、") }} 无权限 · </span>
+            </HardwareRecheck>
+            <p v-if="singleSelected && requestMode === 'live' && gpuEligibility(singleSelected, singleGpu) === 'unknown'"
+              role="status" class="text-xs text-nexus-muted">所选型号权限待核对，仍可尝试申请。</p>
             <button type="button" class="nexus-btn-primary min-h-11 w-full" :disabled="!canStartSingle || startMutation.isPending.value" @click="triggerStartRacer">
               <Play aria-hidden="true" class="h-4 w-4" />{{ startMutation.isPending.value ? "提交中…" : "提交单次申请" }}
             </button>
@@ -1136,6 +1143,8 @@ function deployWonTask(task: RacerTaskOut): void {
 
             <RacerAccountPicker
               :recheck-ids="recheckIds"
+              :syncing-account-ids="syncingAccountIds"
+              @sync="syncAccount"
               :accounts="accounts"
               :selected-account-ids="selectedAccountIds"
               :healthy-count="healthyAccounts.length"
@@ -1314,7 +1323,15 @@ function deployWonTask(task: RacerTaskOut): void {
             @delete-task="(task) => (pendingDeleteTask = task)"
             @deploy="deployWonTask"
             @clear-history="confirmClearTasksOpen = true"
-          />
+          >
+            <template #retry-recheck="{ taskId }">
+              <HardwareRecheck v-for="acc in retryBlocks.restricted[taskId]" :key="acc.id"
+                :checked-at="acc.entitlements?.hardware_checked_at" :pending="syncingAccountIds.has(acc.id)"
+                @sync="syncAccount(acc.id)">
+                {{ maskAccountAlias(acc.alias, ui.privacyMask) }} ·
+              </HardwareRecheck>
+            </template>
+          </RacerTaskList>
         </div>
       </div>
     </div>

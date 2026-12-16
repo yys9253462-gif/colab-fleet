@@ -254,7 +254,10 @@ function taskRounds(task: RacerTaskOut): number {
             </p>
           </div>
         </div>
-        <p v-if="retryBlockReasons[task.id]" class="blocked-reason">{{ retryBlockReasons[task.id] }}</p>
+        <div v-if="retryBlockReasons[task.id]" class="blocked-reason">
+          <p>{{ retryBlockReasons[task.id] }}</p>
+          <div @click.stop><slot name="retry-recheck" :task-id="task.id" /></div>
+        </div>
         <p v-if="task.zero_cu_t4 && task.status === 'failed'" class="quota-failure">
           {{ maskTaskText(task.logs?.find(entry => entry.type === "task_failed")?.message) }}
         </p>

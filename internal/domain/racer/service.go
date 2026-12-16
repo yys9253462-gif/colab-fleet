@@ -128,6 +128,7 @@ type Service struct {
 	onHistoryCleared     func(mode string)
 	onTaskFinished       func(accountIDs []string)
 	onTaskFinishedCtx    func(ctx context.Context, accountIDs []string)
+	permissionRefresh    func(context.Context, string) error
 	sessionValidator     func(ctx context.Context, sessionHash string) bool
 
 	// nowFunc 允许单元测试推进时钟以验证代理冷却退避与心跳超时逻辑。
@@ -158,6 +159,13 @@ func (s *Service) SetOnTaskFinishedWithContext(fn func(ctx context.Context, acco
 	s.mu.Lock()
 	s.onTaskFinishedCtx = fn
 	s.onTaskFinished = nil
+	s.mu.Unlock()
+}
+
+// SetPermissionRefresh 注册账号服务的权益补查。由账号服务在原账号锁内同步并更新权限缓存。
+func (s *Service) SetPermissionRefresh(fn func(context.Context, string) error) {
+	s.mu.Lock()
+	s.permissionRefresh = fn
 	s.mu.Unlock()
 }
 

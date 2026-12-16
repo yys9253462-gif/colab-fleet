@@ -209,6 +209,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	}
 	prior := decodeEntitlements(previousRights)
 	probe := prior.subscriptionDue(s.now())
+	var nextRights string
 	defer func() {
 		if resultErr == nil || errors.Is(ctx.Err(), context.Canceled) {
 			return
@@ -220,7 +221,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 			writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 		}
-		s.recordAccountLastError(writeCtx, accountID, revision, resultErr, previousRights, prior.observe(nil, s.now(), probe))
+		if nextRights == "" {
+			nextRights = prior.observe(nil, s.now(), probe)
+		}
+		s.recordAccountLastError(writeCtx, accountID, revision, resultErr, previousRights, nextRights)
 	}()
 	source, err := s.accountSource(ctx, accountID, email, prior.VerifyOwner)
 	if err != nil {
@@ -263,6 +267,10 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	if err != nil {
 		return nil, err
 	}
+	// 用量与硬件是同一份官方回执，即使随后会话清单失败也保留新权限。
+	// 仍由原有版本条件保护写入，不能提前改变账本余额和节点状态。
+	receivedAt := s.now()
+	nextRights = s.observeEntitlements(ctx, accountID, prior, ccuInfo, receivedAt, probe)
 	assignments, err := colabClient.ListAssignments(ctx, accessToken)
 	if err != nil {
 		return nil, s.recordIncompleteInventory(ctx, accountID, revision, ccuInfo, nil, err)
@@ -302,7 +310,6 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 	loggedConsumed := 0.0
 	superseded := false
 	unavailable := ccuInfo.BalanceUnavailable
-	nextRights := s.observeEntitlements(ctx, accountID, prior, ccuInfo, now, probe)
 	var stopped []string
 	observation := pool.InventoryObservation{Count: len(assignments), Rate: ccuInfo.ConsumptionRateHourly, ObservedAt: nowISO}
 	err = db.RunWithRetry(ctx, 5, func() error {
@@ -553,7 +560,7 @@ func (s *Service) SyncAccount(ctx context.Context, accountID, actor string) (res
 		audit := map[string]any{"assignments_count": count, "balance_unavailable": unavailable}
 		if !unavailable {
 			audit["current_balance"] = ccuInfo.CurrentBalance
-			audit["observed_at"] = nowISO
+			audit["observed_at"] = formatISOUTC(receivedAt)
 			audit["consumption_rate_hourly"] = officialRate
 			audit["logged_cu_consumed"] = loggedConsumed
 		}

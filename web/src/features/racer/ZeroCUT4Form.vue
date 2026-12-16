@@ -2,18 +2,21 @@
 import { computed, ref } from "vue";
 import { HeartPulse, Info, LoaderCircle, TriangleAlert, UserRound, Zap } from "lucide-vue-next";
 import GpuIllustration from "@/features/accounts/GpuIllustration.vue";
+import HardwareRecheck from "../accounts/HardwareRecheck.vue";
 import type { components } from "@/shared/api/schema.generated";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { maskAccountAlias } from "@/shared/utils/format";
 
 const props = defineProps<{
   accounts: components["schemas"]["AccountOut"][];
+  denied: components["schemas"]["AccountOut"][];
+  syncingAccountIds: ReadonlySet<string>;
   simulation: boolean;
   loading: boolean;
   unavailable: boolean;
   pending: boolean;
 }>();
-const emit = defineEmits<{ submit: [accountId: string, autoKeepAlive: boolean] }>();
+const emit = defineEmits<{ submit: [accountId: string, autoKeepAlive: boolean]; sync: [id: string] }>();
 const ui = useUiStore();
 const accountId = ref("");
 const autoKeepAlive = ref(true);
@@ -42,7 +45,11 @@ const selected = computed(() => props.accounts.find((account) => account.id === 
           <option v-for="account in accounts" :key="account.id" :value="account.id">{{ maskAccountAlias(account.alias, ui.privacyMask) }} · 0 CU</option>
         </select>
       </label>
-      <p v-if="!loading && !unavailable && !accounts.length" role="status" class="zero-note">
+      <HardwareRecheck v-for="account in denied" :key="account.id" :checked-at="account.entitlements?.hardware_checked_at"
+        :pending="syncingAccountIds.has(account.id)" @sync="emit('sync', account.id)">
+        {{ maskAccountAlias(account.alias, ui.privacyMask) }} · T4 无权限 ·
+      </HardwareRecheck>
+      <p v-if="!loading && !unavailable && !accounts.length && !denied.length" role="status" class="zero-note">
         暂无符合条件的账号。请在<RouterLink to="/accounts" class="font-semibold text-nexus-accent underline underline-offset-2">账号页</RouterLink>同步余额。账号须健康、空闲且余额为 0 CU<span v-if="!simulation">，并已通过原生命令行授权</span>。
       </p>
       <div class="zero-monitor">

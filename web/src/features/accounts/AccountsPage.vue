@@ -18,7 +18,7 @@ import AccountOverview from "./AccountOverview.vue";
 import AccountCardsSection, { type AccountCardFilter } from "./AccountCardsSection.vue";
 import { isAccountCooling } from "../racer/racerAccounts";
 import { gpuEligibility, preferredRaceTier } from "./gpuEligibility";
-import { useAccountSummary, useInvalidatePoolData } from "./poolQueries";
+import { useAccountSummary, useAccountSync, useInvalidatePoolData } from "./poolQueries";
 
 const AccountBatchesModal = defineAsyncComponent(lazyModule("AccountBatchesModal", () => import("./AccountBatchesModal.vue")));
 const AccountFormModal = defineAsyncComponent(lazyModule("AccountFormModal", () => import("./AccountFormModal.vue")));
@@ -27,7 +27,6 @@ const OAuthPkceModal = defineAsyncComponent(lazyModule("OAuthPkceModal", () => i
 
 type AccountOut = components["schemas"]["AccountOut"];
 type SyncAllResult = components["schemas"]["SyncAllResult"];
-type SyncAccountResult = components["schemas"]["SyncAccountResult"];
 type DeleteAccountOutBody = components["schemas"]["DeleteAccountOutBody"];
 
 interface ClearCooldownResult {
@@ -64,7 +63,7 @@ let pendingRestore = readPendingOAuth();
 const batchesAccountId = ref("");
 const batchesOpen = ref(false);
 const pendingDeleteAccount = ref<AccountOut | null>(null);
-const syncingAccountIds = ref(new Set<string>());
+const { syncingAccountIds, syncAccount } = useAccountSync(maskAccountMessage);
 const clearingCooldownId = ref<string | null>(null);
 
 watch(
@@ -128,7 +127,8 @@ function maskAccountMessage(text: string | null | undefined, acc?: Partial<Accou
     ] : []),
     ...accounts.value.flatMap((item) => [
       { value: item.alias, kind: "alias" as const },
-      { value: item.email, kind: "email" as const }
+      { value: item.email, kind: "email" as const },
+      { value: item.proxy_url_masked, kind: "sensitive" as const }
     ])
   ];
   return maskPrivacyText(text, ui.privacyMask, targets);
@@ -188,38 +188,6 @@ const syncAllMutation = useMutation({
   }
 });
 const failedSyncItems = computed(() => (syncAllMutation.data.value?.items ?? []).filter((item) => !item.ok && !item.skipped));
-
-const syncOneMutation = useMutation({
-  mutationFn: (id: string) => {
-    syncingAccountIds.value.add(id);
-    return apiFetch<SyncAccountResult>(`/api/accounts/${encodeURIComponent(id)}/sync`, {
-      method: "POST"
-    });
-  },
-  onSuccess: (res) => {
-    const safeMsg = maskAccountMessage(res.message, res.account);
-    if (res.ccu_info?.balance_unavailable) {
-      ui.notify(
-        "info",
-        safeMsg ||
-          (res.account.cli_managed && !res.account.cli_web_oauth
-            ? "命令行账本余额待同步。"
-            : "已同步云端实例，云端公开接口未提供计算单元余额。")
-      );
-    } else {
-      ui.notify("success", safeMsg || "账号余额与节点已同步");
-    }
-    invalidateAll();
-  },
-  onError: (err, id) => {
-    if (err?.name === "AbortError") return;
-    const target = accounts.value.find((a) => a.id === id) ?? null;
-    ui.notify("error", "单号同步失败", maskAccountMessage(err instanceof Error ? err.message : "", target));
-  },
-  onSettled: (_data, _error, id) => {
-    syncingAccountIds.value.delete(id);
-  }
-});
 
 const clearCooldownMutation = useMutation({
   mutationFn: (acc: AccountOut) => {
@@ -495,7 +463,7 @@ function viewNodesForAccount(acc: AccountOut): void {
       :clearing-cooldown-id="clearingCooldownId"
       :initial-filter="initialAccountFilter"
       :initial-keyword="initialAccountKeyword"
-      @sync="(id) => syncOneMutation.mutate(id)"
+      @sync="syncAccount"
       @clear-cooldown="(acc) => clearCooldownMutation.mutate(acc)"
       @batches="openBatches"
       @edit="openEditAccount"

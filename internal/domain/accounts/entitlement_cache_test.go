@@ -22,10 +22,10 @@ func TestGPUFilterEvidence(t *testing.T) {
 		status, stamp   string
 		want            []string
 	}{
-		{"实测仅四个系列", []string{"T4", "L4", "A100", "G4"}, nil, "ok", at, priority[1:]},
-		{"冲突时否定优先", []string{"H100", "A100"}, []string{"H100"}, "ok", at, priority[1:3]},
+		{"可用表缺少H100仍放行", []string{"T4", "L4", "A100", "G4"}, nil, "ok", at, priority},
+		{"冲突时否定优先", []string{"H100", "A100"}, []string{"H100"}, "ok", at, priority[1:]},
 		{"只有负表", nil, []string{"H100"}, "ok", at, priority[1:]},
-		{"显式空表", []string{}, nil, "ok", at, nil},
+		{"显式空表", []string{}, nil, "ok", at, priority},
 		{"缺少列表", nil, nil, "ok", at, priority},
 		{"最近失败", []string{}, nil, "unavailable", at, priority},
 		{"时间过期", []string{}, nil, "ok", now.Add(-24 * time.Hour).Format(time.RFC3339), priority},

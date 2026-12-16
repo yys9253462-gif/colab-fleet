@@ -990,6 +990,7 @@ async function withRacerPage(check) {
           "@/shared/utils/format": formatUtil,
           "./racerAccounts": racerAccounts,
           "../accounts/gpuEligibility": gpuEligibility,
+          "../accounts/poolQueries": { useAccountSync: () => ({ syncingAccountIds: vue.ref(new Set()), syncAccount() {} }) },
           "./useRacerDraft": racerDraftMod,
           "./taskStatus": taskStatus,
           "./useRacerConcurrency": { useRacerConcurrency: () => ({ counts: () => ({ current: 0, peak: 0 }), recordLog() {}, recordTask() {} }) }
@@ -998,11 +999,38 @@ async function withRacerPage(check) {
     );
 
     await vue.nextTick();
-    await check({ racer, draftState, route, accountsData });
+    await check({ racer, draftState, route, accountsData, ui });
   } finally {
     scope.stop();
   }
 }
+
+test("重试同时说明原账号的权限、授权和余额限制，隐私模式遮盖各账号别名", () =>
+  withRacerPage(({ racer, accountsData, ui }) => {
+    const account = accountsData.value.items[0];
+    accountsData.value.items = [
+      { ...account, alias: "受限主力账号", entitlements: { hardware_fresh: true, hardware_status: "ok", ineligible_gpus: ["H100"] } },
+      { ...account, id: "expired", alias: "需授权备用账号", status: "expired" },
+      { ...account, id: "zero", alias: "余额耗尽账号", cu_balance: 0 }
+    ];
+    const ids = accountsData.value.items.map(a => a.id);
+    racer.tasksQuery.data.value.items = [
+      { id: "mixed", status: "failed", mode: "live", account_ids: ids, gpu_priority: ["H100-80GB"] },
+      { id: "pool", status: "failed", mode: "live", gpu_priority: ["H100-80GB"] }
+    ];
+    const reasons = racer.retryBlockReasons;
+    for (const task of ["mixed", "pool"]) {
+      assert.match(reasons.value[task], /受限主力账号.*无权限/);
+      assert.match(reasons.value[task], /需授权备用账号.*需重新授权/);
+      assert.match(reasons.value[task], /余额耗尽账号.*余额为 0/);
+    }
+    ui.privacyMask = true;
+    for (const acc of accountsData.value.items) assert.ok(!reasons.value.mixed.includes(acc.alias));
+    accountsData.value.items[0].entitlements.hardware_fresh = false;
+    assert.equal(reasons.value.pool, undefined, "清单过期不阻止全池重试");
+    assert.doesNotMatch(reasons.value.mixed, /无权限/);
+  })
+);
 
 test("零余额 T4 允许合格原账号重试，普通任务仍拦截零余额账号", () =>
   withRacerPage(({ racer, accountsData }) => {
@@ -1016,7 +1044,7 @@ test("零余额 T4 允许合格原账号重试，普通任务仍拦截零余额�
     assert.equal(reasons.value.normal, undefined);
     assert.match(reasons.value.zero, /不符合零余额 T4/);
     account.cu_balance = 0;
-    assert.match(reasons.value.normal, /余额已归零/);
+    assert.match(reasons.value.normal, /余额为 0 CU/);
     assert.equal(reasons.value.zero, undefined, "已同步为零且空闲的原账号应可单次重试标准 T4");
     account.active_gpu_count = 1;
     assert.match(reasons.value.zero, /不符合零余额 T4/);

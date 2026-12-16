@@ -6,11 +6,12 @@ import ModalDialog from "@/shared/components/ModalDialog.vue";
 import { useUiStore } from "@/shared/stores/uiStore";
 import { formatDateTime, maskPrivacyText } from "@/shared/utils/format";
 import { accountPlan, monthlyLabel } from "./accountPlans";
-import { gpuEligibility, gpuFamilies } from "./gpuEligibility";
+import { deniedFamilies, gpuEligibility, gpuFamilies } from "./gpuEligibility";
+import HardwareRecheck from "./HardwareRecheck.vue";
 
 type AccountOut = components["schemas"]["AccountOut"];
-const props = defineProps<{ account: AccountOut; alias: string; authorization: string }>();
-const emit = defineEmits<{ edit: []; close: [] }>();
+const props = defineProps<{ account: AccountOut; alias: string; authorization: string; syncing: boolean }>();
+const emit = defineEmits<{ edit: []; close: []; sync: [] }>();
 
 const rights = computed(() => props.account.entitlements);
 const plan = computed(() => accountPlan(props.account));
@@ -62,22 +63,25 @@ const fresh = computed(() => rights.value?.hardware_status === "ok" && rights.va
 const available = computed(() => {
   const list = rights.value?.eligible_gpus;
   if (!list) return null;
-  const denied = new Set(rights.value?.ineligible_gpus);
-  return list.filter(name => !denied.has(name));
+  return fresh.value
+    ? list.filter(name => gpuEligibility(props.account, name) !== "denied")
+    : list.filter(name => !rights.value?.ineligible_gpus?.includes(name));
 });
 const denied = computed(() => fresh.value
-  ? gpuFamilies.filter(name => gpuEligibility(props.account, name) === "denied")
+  ? deniedFamilies(props.account)
   : rights.value?.ineligible_gpus ?? []);
+const unknown = computed(() => fresh.value
+  ? gpuFamilies.filter(name => gpuEligibility(props.account, name) === "unknown") : []);
 const hardwareLabel = computed(() => {
   if (fresh.value) return "Google 官方清单";
   if (rights.value?.hardware_checked_at) return "历史记录 · 待更新";
   return "待同步";
 });
 const hardware = computed(() => [
-  { label: "可申请 GPU", items: available.value, locked: false },
-  { label: "无权限 GPU", items: denied.value, locked: true },
-  { label: "可申请 TPU", items: rights.value?.eligible_tpus, locked: false },
-  { label: "无权限 TPU", items: rights.value?.ineligible_tpus, locked: true }
+  { label: fresh.value ? "可申请 GPU" : "上次允许 GPU", items: available.value, locked: false },
+  { label: fresh.value ? "无权限 GPU" : "上次排除 GPU", items: denied.value, locked: true },
+  { label: fresh.value ? "可申请 TPU" : "上次允许 TPU", items: rights.value?.eligible_tpus, locked: false },
+  { label: fresh.value ? "无权限 TPU" : "上次排除 TPU", items: rights.value?.ineligible_tpus, locked: true }
 ].filter(row => !row.locked || row.items?.length));
 </script>
 
@@ -142,19 +146,24 @@ const hardware = computed(() => [
             <dd>
               <span v-if="!row.items?.length">{{ row.items ? "暂无" : "未知" }}</span>
               <span v-for="code in row.items" :key="code" class="device" :class="{ allowed: !row.locked }">
-                <LockKeyhole v-if="row.locked" aria-hidden="true" />
+                <LockKeyhole v-if="fresh && row.locked" aria-hidden="true" />
                 <Check v-else-if="fresh" aria-hidden="true" />
                 {{ code }}
               </span>
             </dd>
           </template>
         </dl>
-        <p>{{ fresh ? "可申请不代表有库存，A100 显存以分配结果为准。" : "当前权限待核对，仍可尝试申请。可回到账号卡片点击「同步」。" }}</p>
+        <p v-if="unknown.length">{{ unknown.join("、") }} 权限待核对，仍可尝试申请。</p>
+        <p>{{ fresh ? "可申请不代表有库存，A100 显存以分配结果为准。" : "当前权限待核对，仍可尝试申请。" }}</p>
       </section>
     </div>
     <template #footer>
       <div class="rights-footer">
-        <span><Clock3 class="size-3.5" aria-hidden="true" />上次同步
+        <HardwareRecheck v-if="!fresh || denied.length || unknown.length || rights?.ineligible_tpus?.length"
+          :checked-at="rights?.hardware_checked_at" :pending="syncing" @sync="emit('sync')">
+          上次同步 ·
+        </HardwareRecheck>
+        <span v-else><Clock3 class="size-3.5" aria-hidden="true" />上次同步
           <time class="num-tabular">{{ rights?.hardware_checked_at ? formatDateTime(rights.hardware_checked_at) : "尚未成功同步" }}</time>
         </span>
         <button type="button" class="nexus-btn-primary" @click="emit('edit')">

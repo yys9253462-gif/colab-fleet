@@ -80,7 +80,7 @@ func (p *CLIProfile) usageWithEntitlementsLocked(ctx context.Context) (*CCUInfo,
 		}
 		old, err := p.usage(ctx)
 		if err == nil {
-			old.SubscriptionStatus = info.SubscriptionStatus
+			old.SubscriptionStatus = "unavailable"
 		}
 		return old, err
 	}

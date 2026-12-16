@@ -55,7 +55,7 @@ def usage(client):
 
 
 def collect(adc, probe, emit):
-    # 只在导入失败或原有 SDK 缺少该能力时退回 colab usage。已发送请求后不能重复查账。
+    # 缺少 SDK 或私有调用不兼容时由 Go 退回 colab usage。真实 HTTP 错误不得被重试掩盖。
     try:
         from colab_cli.auth import AuthProvider, get_credentials
         from colab_cli.client import Client, Prod
@@ -67,7 +67,13 @@ def collect(adc, probe, emit):
         raise ValueError()
     session = get_credentials(provider=AuthProvider.ADC if adc else AuthProvider.OAUTH2)
     if not adc:
-        emit(usage(Client(Prod(), session)))
+        try:
+            info = usage(Client(Prod(), session))
+        except (TypeError, AttributeError) as exc:
+            if getattr(exc, "response", None) is not None:
+                raise
+            raise SystemExit(78) from None
+        emit(info)
     if probe:
         emit(subscription(session))
 

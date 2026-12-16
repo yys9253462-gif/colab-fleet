@@ -2377,7 +2377,7 @@ export interface components {
             tier?: string;
         };
         AccountEntitlements: {
-            /** @description 官方允许的 GPU 系列，null 表示未知，空数组表示无可用系列 */
+            /** @description 官方已列明可用的 GPU 系列，未列明的系列按未知处理 */
             eligible_gpus: string[] | null;
             /** @description 官方允许的 TPU 系列 */
             eligible_tpus: string[] | null;

@@ -62,3 +62,16 @@ export function balanceLabel(acc: Account, single: boolean): string {
   if (acc.cu_balance_reported === false) return acc.cli_managed ? "待同步" : "未公开";
   return single ? `${acc.cu_balance.toFixed(1)} 计算单元` : `${acc.cu_balance.toFixed(0)} 计算单元`;
 }
+
+/** 同一账号可以同时受占用、授权和余额限制，硬件清单由调用方按选中档位另行核对。 */
+export function accountRestrictions(acc: Account, nowMs: number, zeroCuT4 = false): string[] {
+  const reasons: string[] = [];
+  if (acc.active_gpu_count > 0) reasons.push(`已有显卡 · ${acc.active_gpu_count} 张`);
+  if (acc.status === "expired") reasons.push("需重新授权");
+  else if (acc.status === "paused") reasons.push("暂停调度");
+  else if (acc.status === "frozen") reasons.push("账号冻结");
+  else if (acc.status !== "active" && acc.status !== "cooldown") reasons.push("账号不可用");
+  if (isAccountCooling(acc, nowMs)) reasons.push("限流冷却中");
+  if (!zeroCuT4 && acc.cu_balance_reported && acc.cu_balance <= 0) reasons.push("余额为 0 CU");
+  return reasons;
+}

@@ -86,7 +86,8 @@ VPS 回环端口默认为 8765，遇到占用会尝试附近端口，再由系�
 
 从源码根目录运行 `docker compose --progress=plain -f deploy/docker-compose.yml build`，先看第一条 `Err:` 或 `E:`。如果日志仍把 `apt-get`、`pip` 和 `useradd` 连在同一步，请确认使用的是包含 `deploy/container-apt.sh` 的新版完整源码。
 
-- 更新索引或下载软件包失败时，构建会通过 HTTPS 重试，并自动切换到 Debian 官方备用源。请检查构建容器能否解析并通过 TCP 443 访问 `deb.debian.org`、`ftp.debian.org` 和 `security.debian.org`，以及构建代理是否生效。
+- 构建先通过 HTTPS 访问 `deb.debian.org`，失败后切换到官方 HTTPS 备用源 `ftp.debian.org` 和 `security.debian.org`。两轮均失败时，最后一轮临时使用 `http://deb.debian.org`，仍按 `Signed-By` 指定的密钥校验 Release 签名。每轮失败后都会清空索引。安装成功后，常规源和安全更新源都会恢复到 `https://deb.debian.org`。
+- 三轮都失败时，请检查构建容器的 DNS、上述域名的 HTTPS 出站（TCP 443）和构建代理设置。HTTP 回退仅用于安装 Debian 软件包，后续安装 Colab CLI 仍需能访问 Python 软件源。
 - 遇到证书、签名或时间错误时，先核对宿主机时间、网络代理和受信任的 CA。保留证书与仓库签名校验。遇到 `No space left on device` 时，检查 Docker 数据目录的空间和 inode。
 - 修复后重新执行原安装命令即可，无需删除数据卷。反馈问题时请提供脱敏后的首条错误和所在步骤，勿发送代理凭据或环境变量。
 

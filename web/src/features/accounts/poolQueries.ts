@@ -1,6 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/vue-query";
+import { computed } from "vue";
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { apiFetch } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema.generated";
+import { useUiStore } from "@/shared/stores/uiStore";
 import { isDiscoveredCloud } from "./remoteNode";
 
 export function useAccountSummary(refetchInterval: number | false = false) {
@@ -41,11 +43,49 @@ export function useInvalidatePoolData() {
   const client = useQueryClient();
   return () => {
     // 同步或释放显卡后，账号余额、账本和关联部署也可能发生变化。
-    for (const key of [
+    return Promise.all([
       "accounts-summary", "pool-nodes", "ledger-summary", "ledger-summary-30d",
       "ledger-records", "recipe-deployments"
-    ]) {
-      void client.invalidateQueries({ queryKey: [key] });
-    }
+    ].map(key => client.invalidateQueries({ queryKey: [key] })));
   };
+}
+
+type Account = components["schemas"]["AccountOut"];
+export function useAccountSync(maskMessage: (message?: string | null, account?: Account) => string) {
+  const client = useQueryClient();
+  const ui = useUiStore();
+  const invalidateAll = useInvalidatePoolData();
+  // 两个页面和详情弹窗共用单号同步，切换页面也保留进行中的状态。
+  const mutationKey = ["sync-account"];
+  const pending = useMutationState({
+    filters: { mutationKey, status: "pending" },
+    select: mutation => mutation.state.variables as string
+  });
+  const syncingAccountIds = computed(() => new Set(pending.value));
+  const mutation = useMutation({
+    mutationKey,
+    mutationFn: (id: string) => apiFetch<components["schemas"]["SyncAccountResult"]>(
+      `/api/accounts/${encodeURIComponent(id)}/sync`, { method: "POST" }
+    ),
+    onSuccess: (res) => {
+      const safeMsg = maskMessage(res.message, res.account);
+      if (res.ccu_info?.balance_unavailable) {
+        ui.notify("info", safeMsg || (res.account.cli_managed && !res.account.cli_web_oauth
+          ? "命令行账本余额待同步。"
+          : "已同步云端实例，云端公开接口未提供计算单元余额。"));
+      } else {
+        ui.notify("success", safeMsg || "账号余额与节点已同步");
+      }
+    },
+    onError: err => {
+      if (err?.name === "AbortError") return;
+      ui.notify("error", "单号同步失败", maskMessage(err instanceof Error ? err.message : ""));
+    },
+    onSettled: invalidateAll
+  });
+  function syncAccount(id: string) {
+    if (client.isMutating({ mutationKey, predicate: m => m.state.variables === id })) return;
+    mutation.mutate(id);
+  }
+  return { syncingAccountIds, syncAccount };
 }

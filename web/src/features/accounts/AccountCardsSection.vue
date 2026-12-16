@@ -7,8 +7,9 @@ import {
 } from "lucide-vue-next";
 import AccountOrbit from "./AccountOrbit.vue";
 import AccountEntitlements from "./AccountEntitlements.vue";
+import HardwareRecheck from "./HardwareRecheck.vue";
 import { accountPlan, googlePlans, matchesPlanFilter } from "./accountPlans";
-import { gpuEligibility, gpuFamilies, preferredRaceTier } from "./gpuEligibility";
+import { deniedFamilies, gpuEligibility, gpuFamilies, preferredRaceTier } from "./gpuEligibility";
 import AccountMoreActions from "./AccountMoreActions.vue";
 import type { components } from "@/shared/api/schema.generated";
 import EmptyState from "@/shared/components/EmptyState.vue";
@@ -203,6 +204,7 @@ const cards = computed(() => filteredAccounts.value.map(acc => ({
   cooling: isAccountCooling(acc),
   index: accountIndex.value.get(acc.id) ?? 0,
   tiers: resolveRunwayTiersForAccount(acc),
+  denied: deniedFamilies(acc),
   recommended: GPU_TIER_SPECS.find(spec => spec.tier === recommendation(acc))?.shortName,
   plan: accountPlan(acc),
   noEligibleTier: !preferredRaceTier(acc),
@@ -235,7 +237,8 @@ const maxBalanceRef = computed(() => {
 
 function accountStatusMeta(acc: AccountOut): { label: string; tone: StatusTone } {
   if (acc.status === "paused") return { label: "暂停调度", tone: "neutral" };
-  if (acc.status === "frozen" || acc.status === "expired") return { label: "冻结/异常", tone: "danger" };
+  if (acc.status === "expired") return { label: "需重新授权", tone: "danger" };
+  if (acc.status === "frozen") return { label: "冻结/异常", tone: "danger" };
   if (isAccountCooling(acc)) return { label: "限流冷却", tone: "warning" };
   if (acc.status === "active") return { label: "健康可用", tone: "success" };
   return { label: "冻结/异常", tone: "danger" };
@@ -410,7 +413,7 @@ function formatRunwayHours(cu: number, rate: number): string {
 
       <div v-else class="resource-grid">
         <article
-          v-for="({ acc, cooling, tiers, index, status, authorization, balance, recommended, plan, noEligibleTier }, order) in cards"
+          v-for="({ acc, cooling, tiers, denied, index, status, authorization, balance, recommended, plan, noEligibleTier }, order) in cards"
           :key="acc.id"
           class="nexus-card-hover account-card"
           :data-planet="index % 6"
@@ -525,6 +528,11 @@ function formatRunwayHours(cu: number, rate: number): string {
               </div>
               <div v-else class="account-message"><Clock3 /><span>当前余额为零，暂无付费显卡可用时长。</span></div>
             </template>
+            <HardwareRecheck v-if="acc.role !== 'storage' && denied.length"
+              :checked-at="acc.entitlements?.hardware_checked_at" :pending="syncingAccountIds.has(acc.id)"
+              @sync="emit('sync', acc.id)">
+              <span v-if="!acc.cu_balance_reported || acc.cu_balance <= 0">{{ denied.join("、") }} 无权限 · </span>
+            </HardwareRecheck>
           </div>
 
           <footer class="action-group">
@@ -569,6 +577,8 @@ function formatRunwayHours(cu: number, rate: number): string {
       :account="selected.acc"
       :alias="displayAlias(selected.acc.alias)"
       :authorization="selected.authorization"
+      :syncing="syncingAccountIds.has(selected.acc.id)"
+      @sync="emit('sync', selected.acc.id)"
       @close="rightsId = null"
       @edit="editPlan"
     />

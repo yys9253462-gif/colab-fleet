@@ -10,7 +10,7 @@ import (
 	"github.com/yys9253462-gif/colab-nexus-v2/internal/infra/colab"
 )
 
-const hardwareTTL = 24 * time.Hour
+const hardwareTTL = 2 * time.Hour
 
 type hardwareSnapshot struct {
 	EligibleGPUs      []string `json:"eligible_gpus"`
@@ -30,12 +30,13 @@ func (h hardwareSnapshot) fresh(now time.Time) bool {
 	return h.HardwareStatus == "ok" && recentObservation(h.HardwareCheckedAt, now, hardwareTTL)
 }
 
+// 只有官方明确排除的系列才禁止派发。可用列表可能只返回一部分。
 func (h hardwareSnapshot) permits(family string) bool {
 	switch family {
 	case "T4", "L4", "A100", "H100", "G4":
-		return !slices.Contains(h.IneligibleGPUs, family) && (h.EligibleGPUs == nil || slices.Contains(h.EligibleGPUs, family))
+		return !slices.Contains(h.IneligibleGPUs, family)
 	case "V5E1", "V6E1":
-		return !slices.Contains(h.IneligibleTPUs, family) && (h.EligibleTPUs == nil || slices.Contains(h.EligibleTPUs, family))
+		return !slices.Contains(h.IneligibleTPUs, family)
 	}
 	return true
 }

@@ -58,3 +58,34 @@ func TestR13MixedErrorsDoNotTriggerHint(t *testing.T) {
 		}
 	}
 }
+
+func TestR48GPUCapacitySkippedRoundKeepsStreak(t *testing.T) {
+	eligible := []candidateAccount{{id: "A", gpuPriority: []string{"H100"}}, {id: "B", gpuPriority: []string{"T4"}}}
+	capacity := newCapacityHistory()
+	var hints []string
+	for _, receipts := range []map[string]bool{
+		{"A": true, "B": true},
+		{"A": true, "B": true},
+		{"B": false}, // A 本轮未派发，B 有其他回执。
+		{"A": true, "B": true},
+	} {
+		capacity.update(eligible, receipts, func(a candidateAccount, rounds int) {
+			hints = append(hints, a.id)
+		})
+	}
+	if capacity.streak["A"] != 3 || capacity.streak["B"] != 1 || len(hints) != 1 || hints[0] != "A" {
+		t.Fatalf("仅实际收到其他回执的账号应清零。连续无货 %v，提示 %v", capacity.streak, hints)
+	}
+}
+
+func TestR48GPUCapacityHintOrderAndUnknownAccounts(t *testing.T) {
+	eligible := []candidateAccount{{id: "B", gpuPriority: []string{"T4"}}, {id: "A", gpuPriority: []string{"H100"}}, {id: "empty"}}
+	history := newCapacityHistory()
+	var hints []string
+	for range noCapacityHintRounds + 1 {
+		history.update(eligible, map[string]bool{"A": true, "B": true, "missing": true, "empty": true}, func(a candidateAccount, _ int) { hints = append(hints, a.id) })
+	}
+	if strings.Join(hints, ",") != "B,A" || len(history.streak) != 2 {
+		t.Fatalf("只能按原派发顺序提示已知账号一次。连续无货 %v，提示 %v", history.streak, hints)
+	}
+}

@@ -2,7 +2,7 @@
 
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from playwright.sync_api import expect
 
@@ -41,6 +41,53 @@ def eligibility_summary(api, headers):
 
 
 class AccountEntitlementsTest(unittest.TestCase):
+    def test_recheck_denial_and_expired_inventory(self):
+        with simulation(BINARY) as (origin, password, browser, api, headers, _):
+            view = eligibility_summary(api, headers)
+            restricted, stale, mixed = view["items"][:3]
+            now = datetime.now(timezone.utc)
+            checked = (now - timedelta(minutes=42)).isoformat()
+            restricted["entitlements"].update(hardware_checked_at=checked)
+            stale["entitlements"].update(hardware_checked_at=(now - timedelta(hours=3)).isoformat(),
+                                         hardware_fresh=False, ineligible_gpus=["H100"])
+            mixed.update(status="expired", cu_balance=0, cu_balance_reported=True)
+            mixed["entitlements"].update(hardware_status="ok", hardware_fresh=True, ineligible_gpus=["H100"])
+            context = login(browser, 390, origin, password)
+            try:
+                page = context.new_page()
+                pending = []
+                page.route(origin + "/api/accounts", lambda route: route.fulfill(json=view))
+                page.route(origin + "/api/accounts/*/sync", lambda route: pending.append(route))
+                page.goto(origin + "/#/accounts")
+                cards = page.locator(".account-card")
+                expect(cards).to_have_count(5)
+                locked = cards.first.locator(".account-tiers button").filter(has_text="H100")
+                expect(locked).to_be_disabled()
+                expect(cards.nth(1)).to_contain_text("权限待更新")
+                expect(cards.nth(1).locator(".account-tiers button").filter(has_text="H100")).to_be_enabled()
+                cards.nth(1).get_by_role("button", name="查看账号权益").click()
+                detail = page.get_by_role("dialog", name="账号权益")
+                expect(detail).to_contain_text("仍可尝试申请")
+                expect(detail).not_to_contain_text("无权限 GPU")
+                page.keyboard.press("Escape")
+                for reason in ("需重新授权", "余额为零", "H100 无权限"):
+                    expect(cards.nth(2)).to_contain_text(reason)
+                expect(cards.first.locator("time").filter(has_text="-")).to_have_attribute("datetime", checked)
+                check = cards.first.get_by_role("button", name="立即重新核对", exact=True)
+                with page.expect_request("**/api/accounts/*/sync"):
+                    check.evaluate("el => { el.click(); el.click() }")
+                expect(check).to_be_disabled()
+                expect(cards.first.get_by_role("button", name="同步", exact=True)).to_be_disabled()
+                self.assertEqual([r.request.method for r in pending], ["POST"])
+                self.assertEqual(pending[0].request.url, origin + "/api/accounts/" + restricted["id"] + "/sync")
+                restricted["entitlements"].update(eligible_gpus=["T4"], ineligible_gpus=[])
+                pending[0].fulfill(json=dict(account=restricted, message="已同步"))
+                expect(locked).to_be_enabled()
+                expect(check).to_have_count(0)
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth+1"))
+            finally:
+                context.close()
+
     def test_plan_projection_evidence_and_filters(self):
         with simulation(BINARY) as (origin, password, browser, api, headers, _):
             view = eligibility_summary(api, headers)
@@ -220,13 +267,13 @@ class AccountEntitlementsTest(unittest.TestCase):
                         expect(rights).to_contain_text("测试发放记录")
                         rights.get_by_role("button", name="关闭弹窗").click()
                         expect(rights).to_have_count(0)
-                        expect(second.locator(".account-tiers button").filter(has_text="A100-40G")).to_be_disabled()
-                        expect(second.locator(".account-tiers button").filter(has_text="A100-80G")).to_be_disabled()
+                        expect(second.locator(".account-tiers button").filter(has_text="A100-40G")).to_be_enabled()
+                        expect(second.locator(".account-tiers button").filter(has_text="A100-80G")).to_be_enabled()
                         expect(second.locator(".account-tiers button").filter(has_text="H100")).to_be_enabled()
                         expect(cards.nth(2)).to_contain_text("同步失败")
                         expect(cards.nth(2)).to_contain_text("套餐待确认")
                         expect(cards.nth(2).locator(".account-tiers button").filter(has_text="H100")).to_be_enabled()
-                        expect(cards.nth(3).locator(".lead-action")).to_be_disabled()
+                        expect(cards.nth(3).locator(".lead-action")).to_be_enabled()
                         expect(cards.nth(3).locator(".plan-name")).to_contain_text("官方")
                         expect(cards.nth(4).locator(".account-tiers button").filter(has_text="G4")).to_be_disabled()
                         expect(cards.nth(4).locator(".account-tiers button").filter(has_text="L4")).to_be_enabled()
