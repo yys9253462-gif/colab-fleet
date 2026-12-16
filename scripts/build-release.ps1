@@ -102,7 +102,8 @@ function Invoke-GitCapture {
 function Assert-CleanGitWorkTree {
     param([string]$FailureMessage)
     $status = Invoke-GitCapture -Arguments @("status", "--porcelain", "--untracked-files=normal")
-    $hasDirty = ($status.Output | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0
+    # PowerShell 5.1 严格模式下空结果是 $null，没有 Count 属性，须包成数组。
+    $hasDirty = @($status.Output | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0
     if ($status.ExitCode -ne 0 -or $hasDirty) {
         throw $FailureMessage
     }
