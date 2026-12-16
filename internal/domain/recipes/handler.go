@@ -51,7 +51,12 @@ func mapServiceError(err error) error {
 	if err == nil {
 		return nil
 	}
+	var launch *deploymentLaunchError
 	switch {
+	case errors.As(err, &launch):
+		// 只展示固定的诊断文案。连带的清理及数据库错误也不能原样下发。
+		log.Printf("[recipes] %s", launch.Error())
+		return huma.Error500InternalServerError(launch.Error())
 	case errors.Is(err, errReloadWriteFailed):
 		return huma.Error500InternalServerError(errReloadWriteFailed.Error())
 	case errors.Is(err, ErrNotFound), errors.Is(err, sql.ErrNoRows):

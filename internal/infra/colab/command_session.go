@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -103,6 +104,20 @@ func (m *TunnelManager) acquireCommandSession(ctx context.Context, nodeID, host 
 	}
 }
 
+// OpenSSH 通常用登录 shell -c 执行命令。4 KiB 页的 Linux 上单个参数
+// 最多 128 KiB（含结尾 NUL）。为长启动脚本预留余量，文件上传和普通命令不变。
+// Bash 在读到整个命令组的结束标记后才开始执行；断流时不能先运行前半段的
+// 端口清理。组内默认输入来自空设备，防止子命令意外读走后面的脚本内容。
+func launcherTransport(command string, stdin io.Reader) (string, io.Reader) {
+	const inlineLimit = 96 << 10
+	if stdin != nil || len(command) < inlineLimit ||
+		(!strings.HasPrefix(command, "#!/usr/bin/env bash\n") && !strings.HasPrefix(command, "#!/bin/bash\n")) ||
+		strings.IndexByte(command, 0) >= 0 {
+		return command, stdin
+	}
+	return "exec bash -s", io.MultiReader(strings.NewReader("{\n"), strings.NewReader(command), strings.NewReader("\n} </dev/null\n"))
+}
+
 func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, label, command string, stdin io.Reader, stdout io.Writer) (*ExecResult, error) {
 	defer tun.adjustActiveChannels(-1)
 	defer sess.Close()
@@ -117,7 +132,7 @@ func runCommandSession(ctx context.Context, tun *nodeTunnel, sess *ssh.Session, 
 		sess.Stdout = stream
 	}
 	sess.Stderr = stderrBuf
-	sess.Stdin = stdin
+	command, sess.Stdin = launcherTransport(command, stdin)
 	stop := context.AfterFunc(ctx, func() {
 		_ = sess.Signal(ssh.SIGKILL)
 		_ = sess.Close()

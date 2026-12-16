@@ -210,7 +210,6 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 		}
 		stdout, stderr, exitCode, execErr := s.executor.ExecNodeCommand(ctx, node.ID, script, 180*time.Second)
 		if execErr != nil || exitCode != 0 {
-			logs = append(logs, fmt.Sprintf("[%s] 远端部署执行失败（退出码 %d）：%s %s", core.UTCNowISO(), exitCode, trimSnippet(stderr, 260), trimSnippet(stdout, 260)))
 			// 旧部署进程已在上面被清理，须先回写停服避免网关继续路由到已死端口，也避免同端口 checkNodePort 误拦自身旧部署。
 			var writeErr error
 			if len(replacedDeps) > 0 {
@@ -234,7 +233,8 @@ func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, pub
 					writeErr = errors.Join(writeErr, postErr)
 				}
 			}
-			return RecipeDeploymentOut{}, errors.Join(fmt.Errorf("远端节点部署脚本执行失败（退出码 %d）: %s", exitCode, redactSecrets(fmt.Sprint(execErr))), writeErr, cleanupErr)
+			launchErr := describeLaunchFailure(port, exitCode, stderr, execErr, writeErr != nil || cleanupErr != nil)
+			return RecipeDeploymentOut{}, errors.Join(launchErr, writeErr, cleanupErr)
 		}
 		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。
 		var finish context.CancelFunc
